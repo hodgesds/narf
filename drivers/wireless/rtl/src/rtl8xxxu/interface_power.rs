@@ -12,6 +12,12 @@ pub(super) struct Admin {
     event: Option<OpenStopEvent>,
     generation: u64,
     running: bool,
+    /// System sleep owns the radio: administrative events are recorded
+    /// (latest wins) but no worker runs until `system_resume`.
+    sleeping: bool,
+    /// IFF_UP at `system_park` time; resume restores it with a fresh
+    /// init unless a later administrative event superseded it.
+    was_open: bool,
 }
 impl Admin {
     pub(super) const fn new() -> Self {
@@ -20,6 +26,8 @@ impl Admin {
             event: None,
             generation: 0,
             running: false,
+            sleeping: false,
+            was_open: false,
         }
     }
 }
@@ -159,8 +167,10 @@ impl<C: ControlIo + 'static, B: PacketIo + 'static, E: Environment + 'static> De
                 crate::platform::net::iface::withdraw_link_metadata_for(binding);
             }
             admin.event = Some(event);
-            let spawn = !admin.running;
-            admin.running = true;
+            // While system sleep owns the radio the event is only
+            // recorded; `system_resume` applies the latest one.
+            let spawn = !admin.running && !admin.sleeping;
+            admin.running = admin.running || spawn;
             spawn
         };
         if spawn {
@@ -190,6 +200,101 @@ impl<C: ControlIo + 'static, B: PacketIo + 'static, E: Environment + 'static> De
             state.epoch = 0;
             self.closed.store(false, Ordering::Release);
         }
+    }
+    /// System-sleep prepare: the administrative DOWN park (disconnect,
+    /// cache/nonce/PTK cleared by `Service::park`, radio power-off),
+    /// whatever the target — rtl8xxxu has no WoWLAN to arm (Linux
+    /// `rtl8xxxu_driver` has no `.suspend`; the USB core forced-unbinds
+    /// it, and this park is that quiesce ahead of re-enumeration).
+    /// A terminal device has nothing live to park. `Busy` while an
+    /// administrative transition runs: the coordinator aborts and the
+    /// device stays usable.
+    pub(in crate::rtl8xxxu) async fn system_park(self: &Arc<Self>) -> Result<(), WirelessError> {
+        {
+            let mut admin = self.admin.lock();
+            if admin.sleeping {
+                return Ok(());
+            }
+            if admin.running {
+                return Err(WirelessError::Busy);
+            }
+            admin.was_open = admin.binding.is_none()
+                || admin
+                    .event
+                    .as_ref()
+                    .is_some_and(|event| event.up() && event.current());
+            admin.sleeping = true;
+        }
+        if self.failed.load(Ordering::Acquire) {
+            return Ok(());
+        }
+        self.closed.store(true, Ordering::Release);
+        self.bssid.store(0, Ordering::Release);
+        self.up.store(false, Ordering::Release);
+        *self.rx.lock() = None;
+        self.publish_carrier(false);
+        let mut state = self.state.lock().await;
+        state.clear_transmit();
+        let result = state.service.park().await;
+        if result.is_err() {
+            state.clear_transmit();
+            drop(state);
+            self.close();
+            self.admin.lock().sleeping = false;
+            return Err(WirelessError::HardwareError);
+        }
+        Ok(())
+    }
+    /// Paired resume: a fresh init (`park` + `resume_parked`, the IFF_UP
+    /// path) when the interface was open at park time or a later
+    /// administrative UP superseded it; otherwise it stays parked DOWN.
+    /// No association, key or nonce survives: the station rejoins fresh.
+    pub(in crate::rtl8xxxu) async fn system_resume(self: &Arc<Self>) -> Result<(), WirelessError> {
+        let (generation, want_open) = {
+            let admin = self.admin.lock();
+            if !admin.sleeping {
+                return Ok(());
+            }
+            let want_open = admin
+                .event
+                .as_ref()
+                .map_or(admin.was_open, |event| event.up() && event.current());
+            (admin.generation, want_open)
+        };
+        let mut result = Ok(());
+        if want_open && !self.failed.load(Ordering::Acquire) {
+            let mut state = self.state.lock().await;
+            state.clear_transmit();
+            result = match state.service.park().await {
+                Ok(()) => state.service.resume_parked().await,
+                Err(error) => Err(error),
+            };
+            if result.is_ok() && !self.failed.load(Ordering::Acquire) {
+                state.epoch = 0;
+                self.closed.store(false, Ordering::Release);
+            } else {
+                state.clear_transmit();
+            }
+        }
+        // An administrative event recorded during the wake is applied by
+        // the ordinary worker now that sleep no longer owns the radio.
+        let spawn = {
+            let mut admin = self.admin.lock();
+            admin.sleeping = false;
+            let spawn = admin.generation != generation && !admin.running;
+            admin.running = admin.running || spawn;
+            spawn
+        };
+        if result.is_err() {
+            self.close();
+        }
+        if spawn {
+            let device = self.clone();
+            crate::platform::scheduler::spawn(async move {
+                device.run_admin().await;
+            });
+        }
+        result.map_err(|_| WirelessError::HardwareError)
     }
     async fn run_admin(self: Arc<Self>) {
         loop {
