@@ -32,6 +32,7 @@
 #![cfg_attr(not(any(test, feature = "kernel-test")), allow(dead_code))]
 
 use super::eeprom::Identity;
+use crate::ath9k::identity::RegisterIo;
 use crate::ath9k::mac::{self as shared, Clock};
 use crate::ath9k::packet::{Error, Port};
 
@@ -107,8 +108,11 @@ pub(in crate::ath9k) fn rf_silent(image: &[u8]) -> Result<Option<RfKill>, Error>
 
 /// `main.c::ath_is_rfkill_set`: `ath9k_hw_gpio_get` (AR9300: the
 /// `AR_GPIO_IN` bit) against the polarity.
-pub(in crate::ath9k) fn rf_kill_asserted(io: &impl Port, kill: RfKill) -> Result<bool, Error> {
-    let value = io.read(AR_GPIO_IN)?;
+pub(in crate::ath9k) fn rf_kill_asserted(
+    io: &mut impl RegisterIo,
+    kill: RfKill,
+) -> Result<bool, Error> {
+    let value = io.read32(AR_GPIO_IN);
     if value == u32::MAX {
         return Err(Error::Access);
     }

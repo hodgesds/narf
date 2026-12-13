@@ -39,6 +39,16 @@ impl Port for &Regs {
     }
 }
 
+impl RegisterIo for Regs {
+    fn read32(&mut self, register: u64) -> u32 {
+        self.0.borrow().get(&register).copied().unwrap_or(0)
+    }
+    fn write32(&mut self, register: u64, value: u32) {
+        self.1.borrow_mut().push(register);
+        self.0.borrow_mut().insert(register, value);
+    }
+}
+
 fn identity(op_flags: u8) -> Identity {
     Identity {
         mac: MAC,
@@ -72,8 +82,15 @@ fn check() -> Result<(), &'static str> {
     let mut image = vec![0u8; 64];
     // RF-silent enabled on GPIO 3, active high.
     image[RF_SILENT] = 1 | 2 | (3 << 2);
-    let r = regs();
+    let mut r = regs();
     let kill = prepare(&&r, &identity(3), &image, MAC, true).map_err(|_| "prepare fault")?;
+    let asserted = rf_kill_asserted(
+        &mut r,
+        kill.unwrap_or(RfKill {
+            gpio: 0,
+            polarity: false,
+        }),
+    );
     let reg = |a: u64| r.0.borrow().get(&a).copied().unwrap_or(0);
     if kill
         != Some(RfKill {
@@ -81,16 +98,7 @@ fn check() -> Result<(), &'static str> {
             polarity: true,
         })
         || reg(AR_GPIO_OE_OUT) != 0xffff & !(3 << 6)
-        || !matches!(
-            rf_kill_asserted(
-                &&r,
-                kill.unwrap_or(RfKill {
-                    gpio: 0,
-                    polarity: false
-                })
-            ),
-            Ok(true)
-        )
+        || !matches!(asserted, Ok(true))
     {
         return Err("AR9300 RF-silent GPIO decode/input differs");
     }

@@ -184,8 +184,8 @@ fn report_rf_kill(o: &Owner) {
     let (Some(kill), Some(name)) = (o.rf_kill, *WOW_NETDEV.lock()) else {
         return;
     };
-    let io = ar9003::antenna::manual::Registers::new(o.mmio, o.cap, o.manual.clone());
-    if let Ok(asserted) = ar9003::mac::rf_kill_asserted(&io, kill) {
+    let mut io = ar9003::antenna::manual::Registers::new(o.mmio, o.cap, o.manual.clone());
+    if let Ok(asserted) = ar9003::mac::rf_kill_asserted(&mut io, kill) {
         let wiphy = name.bytes().fold(0xcbf2_9ce4_8422_2325u64, |hash, byte| {
             (hash ^ byte as u64).wrapping_mul(0x0000_0100_0000_01b3)
         });
