@@ -39,6 +39,8 @@ pub use narf_drivers_net_e1000::e1000;
 pub use narf_drivers_net_enic::enic;
 #[cfg(feature = "forcedeth")]
 pub use narf_drivers_net_forcedeth::forcedeth;
+#[cfg(feature = "genet")]
+pub use narf_drivers_net_genet::genet;
 #[cfg(feature = "i40e")]
 pub use narf_drivers_net_i40e::i40e;
 #[cfg(feature = "igb")]
@@ -76,6 +78,7 @@ pub use narf_drivers_net_core::*;
     feature = "e1000",
     feature = "enic",
     feature = "forcedeth",
+    feature = "genet",
     feature = "i40e",
     feature = "igb",
     feature = "igc",
@@ -136,6 +139,8 @@ pub const SELECTED_INITCALL_NAMES: &[&str] = &[
     "bnxt",
     #[cfg(feature = "enic")]
     "enic",
+    #[cfg(feature = "genet")]
+    "genet",
     #[cfg(feature = "realtek")]
     "rtl8127-phy-firmware",
     #[cfg(feature = "realtek")]
@@ -206,6 +211,7 @@ pub fn register_initcalls() {
         feature = "e1000",
         feature = "enic",
         feature = "forcedeth",
+        feature = "genet",
         feature = "i40e",
         feature = "igc",
         feature = "ixgbe",
@@ -301,6 +307,11 @@ pub fn register_initcalls() {
     #[cfg(feature = "enic")]
     narf_init::register(Stage::Subsys, "enic", || {
         narf_drivers_net_enic::register();
+        InitResult::Ok
+    });
+    #[cfg(feature = "genet")]
+    narf_init::register(Stage::Subsys, "genet", || {
+        narf_drivers_net_genet::register();
         InitResult::Ok
     });
 }

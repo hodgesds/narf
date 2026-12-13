@@ -500,6 +500,7 @@ const BASELINE_X86_64: [&[&str]; 8] = [
         "forcedeth",
         "bnxt",
         "enic",
+        "genet",
         "iwlwifi",
         "mt76",
         "cyw43439",
@@ -793,7 +794,7 @@ const BASELINE: Option<&[&[&str]; 8]> = None;
 // ── group-owned names ─────────────────────────────────────────────
 
 /// Names the net facade registers when frame's `drivers-net` group
-/// is selected: the seventeen per-driver Subsys registrations from
+/// is selected: the eighteen per-driver Subsys registrations from
 /// `narf_drivers_net::register_initcalls` (in the facade's own
 /// order) plus the Late Realtek PHY-firmware patches from
 /// `register_late_firmware_initcalls` (rtl8127, then rtl8125, then
@@ -821,6 +822,7 @@ const NET_GROUP_NAMES: &[&str] = &[
     "forcedeth",
     "bnxt",
     "enic",
+    "genet",
     "rtl8127-phy-firmware",
     "rtl8125-phy-firmware",
     "rtl8126-phy-firmware",

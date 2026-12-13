@@ -1,0 +1,48 @@
+# genet — Broadcom GENET v5 Ethernet (BCM2711 / Raspberry Pi 4), built-in.
+# DT platform device only (brcm,bcm2711-genet-v5); no PCI id table and no
+# loadable-module build yet — the module DT datapath export does not exist
+# (bus/src/module_dt.rs is registration-only), so unlike the PCI families
+# this crate ships the built-in build only.
+[package]
+name         = "narf-drivers-net-genet"
+description  = "Broadcom GENET v5 Ethernet (BCM2711) — built-in DT platform driver."
+version.workspace      = true
+edition.workspace      = true
+rust-version.workspace = true
+license.workspace      = true
+repository.workspace   = true
+
+[lib]
+name = "narf_drivers_net_genet"
+path = "src/lib.rs"
+
+[features]
+default = ["builtin"]
+# Gating so the `narf_driver!` macro's `#[cfg(feature = "module")]`
+# doesn't trigger the unexpected_cfgs lint. No module build is
+# wired: nothing enables this and there is no module probe.
+module = []
+builtin = [
+    "dep:narf-drivers-net-core", "dep:narf-bus", "dep:narf-console",
+    "dep:narf-drivers", "dep:narf-firmware-fdt", "dep:narf-io",
+    "dep:narf-kernel-test", "dep:narf-lib", "dep:narf-memory",
+    "dep:narf-net", "dep:narf-scheduler", "dep:narf-time",
+]
+
+[dependencies]
+narf-driver-macros = { path = "../../../driver-macros" }
+narf-drivers-net-core = { path = "../core", optional = true }
+narf-bus          = { path = "../../../bus", optional = true }
+narf-console      = { path = "../../../console", optional = true }
+narf-drivers      = { path = "../..", optional = true }
+narf-firmware-fdt = { path = "../../../firmware/fdt", optional = true }
+narf-io           = { path = "../../../io", optional = true }
+narf-kernel-test  = { path = "../../../verification/kernel-test", optional = true }
+narf-lib          = { path = "../../../lib", optional = true }
+narf-memory       = { path = "../../../memory", optional = true }
+narf-net          = { path = "../../../net", optional = true }
+narf-scheduler    = { path = "../../../scheduler", optional = true }
+narf-time         = { path = "../../../time", optional = true }
+
+[lints]
+workspace = true

@@ -29,12 +29,12 @@
 //!   build wiring to build and stage. `"m"` is valid only for keys
 //!   whose driver crate is dual-build with a REAL datapath
 //!   ([`MODULE_CRATES`]); `"m"` on any other key is a hard error
-//!   naming the driver — its module crate is registration-only and
-//!   its probe returns `-ENOSYS`, so no `.ko` could drive the
+//!   naming the driver — its module crate is registration-only (or,
+//!   for `genet`, nonexistent) and its probe returns `-ENOSYS`, so no `.ko` could drive the
 //!   hardware. Never silently `"n"` or `"y"`.
 //!
 //! Key validity is closed per table, grounded in the facades'
-//! manifests at the build's tip: `[drivers.net]` is the 17
+//! manifests at the build's tip: `[drivers.net]` is the 18
 //! per-driver features of `narf-drivers-net`, `[drivers.storage]`
 //! is the 7 per-driver features of `narf-drivers-storage` PLUS the
 //! special key `nvme`, which maps to the standalone dual-build
@@ -117,7 +117,7 @@ use anyhow::{bail, Context, Result};
 /// no group owns.
 pub const CORE_FEATURES: &[&str] = &["user-task-smp"];
 
-/// Per-driver keys of `[drivers.net]`: the 17 per-driver features
+/// Per-driver keys of `[drivers.net]`: the 18 per-driver features
 /// of `narf-drivers-net` (`drivers/net/Cargo.toml`, `default` list).
 pub const NET_KEYS: &[&str] = &[
     "aqc1xx",
@@ -127,6 +127,7 @@ pub const NET_KEYS: &[&str] = &[
     "e1000",
     "enic",
     "forcedeth",
+    "genet",
     "i40e",
     "igb",
     "igc",
@@ -155,7 +156,7 @@ pub const STORAGE_KEYS: &[&str] = &[
 /// brings the device up (BAR/DMA, rings, netif/block publish)
 /// instead of returning `-ENOSYS`.
 ///
-/// Valid `"m"` keys (12 of 25):
+/// Valid `"m"` keys (12 of 26):
 /// * net `aqc1xx` — full Linux-ported Atlantic driver over the
 ///   module backend (`aq_pci_probe`, rings, 1 ms poller).
 /// * net `e1000` — the reference copy-mode datapath (753-line
@@ -183,10 +184,12 @@ pub const STORAGE_KEYS: &[&str] = &[
 ///   one TX/RX queue pair, MSI-X or polled, `network::publish`).
 /// * storage `nvme` — polled NVMe host, publishes namespaces.
 ///
-/// NOT valid `"m"` (13 keys): every other net key (`atheros`,
-/// `bnxt`, `cxgb4`, `enic`, `mlx5`, `tg3`) and every storage-facade
+/// NOT valid `"m"` (14 keys): every other net key (`atheros`,
+/// `bnxt`, `cxgb4`, `enic`, `genet`, `mlx5`, `tg3`) and every
+/// storage-facade
 /// key (`ahci`, `megaraid`, `mpt3sas`, `rtsx`, `sdhci`,
-/// `smartpqi`, `vmd`). Each has a `module` feature and a
+/// `smartpqi`, `vmd`). `genet` has no module build at all
+/// (DT-only, built-in); each other key has a `module` feature and a
 /// `module_probe.rs`, but the probe is registration-only: it
 /// registers the primary PCI id and returns `-ENOSYS` on probe,
 /// because the device datapath ABI for its class is not yet
