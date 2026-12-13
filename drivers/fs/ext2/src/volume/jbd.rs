@@ -306,7 +306,25 @@ impl<B: BlockDevice + 'static> Ext2Volume<B> {
             return;
         }
         if let Some(jbd) = self.jbd.as_ref() {
-            jbd.held.lock().insert(start, start + len);
+            // Merge with every held range this one overlaps or touches,
+            // keeping the ranges disjoint: `block_held` consults only
+            // the range starting at or before the block, so a nested
+            // range inserted inside a wider one (a single-block free
+            // inside a truncate's range, say) would shadow the wider
+            // range's tail and let the allocator reuse a block the
+            // committed state still references.
+            let mut held = jbd.held.lock();
+            let (mut lo, mut hi) = (start, start + len);
+            held.retain(|&s, &mut e| {
+                if s <= hi && lo <= e {
+                    lo = lo.min(s);
+                    hi = hi.max(e);
+                    false
+                } else {
+                    true
+                }
+            });
+            held.insert(lo, hi);
         }
     }
 
