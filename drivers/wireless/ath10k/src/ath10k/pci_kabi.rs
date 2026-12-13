@@ -17,6 +17,12 @@
 //!
 //! Every PCIe id the built-in driver binds is registered except AR9462
 //! (168c:0034), which the built-in probe only refuses as ath9k's.
+//!
+//! System sleep is registered with `narf_register_device_pm` after the
+//! poller and before the boot task: suspend/resume run the same cold,
+//! non-WoW `pci::suspend`/`pci::resume` the built-in async system-PM
+//! object runs, polled on the module executor
+//! ([`super::module_pm::PolledPm`]).
 
 use core::fmt::Write as _;
 
@@ -42,6 +48,7 @@ mod ffi {
         pub fn narf_bar_map(dev: u64, bar_idx: u8) -> u64;
         pub fn narf_bar_len(dev: u64, bar: u64, out_len: *mut u64) -> i32;
         pub fn narf_spawn_poller(dev: u64, callback: usize, cookie: u64) -> i32;
+        pub fn narf_register_device_pm(dev: u64, callback: usize, cookie: u64) -> i32;
         pub fn narf_dma_retain_on_teardown(dev: u64, retain: u32) -> i32;
     }
 }
@@ -88,6 +95,51 @@ pub fn register_pci_driver() {
 extern "C" fn poll(_cookie: u64) -> i32 {
     let _ = platform::EXEC.run();
     0
+}
+
+/// The device PM callback's suspend/resume state.
+static PM: super::module_pm::PolledPm = super::module_pm::PolledPm::new();
+
+/// `narf_register_device_pm`'s callback: Linux `ath10k_pci_pm_ops`
+/// without WoWLAN. Suspend and resume run on the executor and are
+/// polled ([`super::module_pm::PolledPm`], the ath11k contract); each
+/// poll drives the executor so the suspend retire runs to completion
+/// between the kernel's calls. Resume schedules the fresh-ROM boot
+/// (`pci::resume`), as the built-in resume does. SHUTDOWN does
+/// nothing: the built-in driver registers no shutdown hook. Unknown
+/// events fail closed with `-EINVAL`.
+extern "C" fn device_pm_c(_cookie: u64, event: u32, _arg: u32) -> i32 {
+    use super::module_pm::{action, Action, IN_PROGRESS};
+    match action(event) {
+        Action::Suspend | Action::Resume => {
+            let rc = PM.poll(event, || {
+                let spawned = platform::EXEC.spawn(async move {
+                    let rc = if event == super::module_pm::event::SUSPEND {
+                        match super::pci::suspend().await {
+                            Ok(()) => 0,
+                            Err(super::pm::SuspendError::Busy) => -16,
+                            Err(_) => -5,
+                        }
+                    } else {
+                        // Nothing parked (no completed suspend) resumes
+                        // trivially, as the built-in resume does.
+                        let _ = super::pci::resume();
+                        0
+                    };
+                    PM.finish(event, rc);
+                });
+                if spawned.is_err() {
+                    PM.finish(event, -16);
+                }
+            });
+            if rc == IN_PROGRESS {
+                let _ = platform::EXEC.run();
+            }
+            rc
+        }
+        Action::Shutdown => 0,
+        Action::Reject => super::module_pm::reject_errno(),
+    }
 }
 
 /// The function's identity (`narf_pci_identity`).
@@ -206,6 +258,16 @@ fn probe_device(dev: u64) -> i32 {
     // retires the poller before unmapping it.
     if unsafe { ffi::narf_spawn_poller(dev, poll as usize, 0) } != 0 {
         return EIO;
+    }
+    // SAFETY: `device_pm_c` is a valid callback of the documented
+    // signature in this image; the kernel retires it with the device
+    // context, before unload unmaps it.
+    let pm = unsafe { ffi::narf_register_device_pm(dev, device_pm_c as usize, 0) };
+    if pm != 0 {
+        let _ = writeln!(
+            Console,
+            "  ath10k.ko: no system PM ({pm}); suspend will not save the radio"
+        );
     }
     let cap: Cap<BusDeviceCap, Write> = Cap::probe_grant();
     platform::spawn(super::pci::boot_task(device, cap, mmio, hw_rev, revision));
