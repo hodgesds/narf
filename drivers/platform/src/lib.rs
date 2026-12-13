@@ -55,8 +55,9 @@ pub mod battery_hook;
 pub mod bcm2835_cprman;
 /// VideoCore mailbox + firmware property interface
 /// (`brcm,bcm2835-mbox`, Pi 4): framebuffer and firmware-clock
-/// tags over the property channel. Polling only; no coherent
-/// buffer allocator yet, so consumers supply the bus address.
+/// tags over the property channel. Polling only; the firmware
+/// clock provider registers live when the tree states the
+/// firmware-clocks node, the firmware link, and `dma-ranges`.
 pub mod bcm2835_mbox;
 #[cfg(target_arch = "x86_64")]
 pub mod buttons;

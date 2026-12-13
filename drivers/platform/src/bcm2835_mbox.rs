@@ -32,9 +32,16 @@
 //! firmware clock rate query/set. [`FirmwareClockProvider`] is
 //! the clock-framework (#1052) provider over those tags: a
 //! consumer clock whose specifier is a [`ClockId`] reads and
-//! sets its rate through the firmware. It is not registered
-//! live yet — registration needs the DMA-coherent property
-//! buffer below — so Pi consumers still defer on the CPRMAN.
+//! sets its rate through the firmware. The probe registers it
+//! live under the `raspberrypi,firmware-clocks` node's phandle
+//! when the tree carries that node, the firmware node links to
+//! this mailbox, and an ancestor `dma-ranges` describes the
+//! VideoCore bus alias for RAM — the three facts the live
+//! transport needs, none of them guessed. Without any one of
+//! them nothing registers and consumers defer, exactly as
+//! before. CPRMAN consumers are unaffected either way: the
+//! firmware clocks are a second provider (ARM/core/V3D/…),
+//! not a substitute for the CPRMAN generators.
 //! The SDHCI DT probe deliberately does not depend on this
 //! (firmware leaves the EMMC2 clock running; divider from
 //! CAPABILITIES), and the PL011 console keeps the firmware's line
@@ -42,16 +49,24 @@
 //!
 //! What this slice does not do, by design — each item is a real
 //! gap, not a silent assumption:
-//! - DMA-coherent buffer allocation and bus-address translation.
-//!   Linux allocates with `dma_alloc_coherent` and hands the
-//!   firmware the resulting bus address. NARF has no coherent
-//!   allocator a driver can call yet, and the VideoCore bus alias
-//!   for ARM RAM is not modelled anywhere in tree, so this module
-//!   never invents a translation: the caller supplies the bus
-//!   address of a buffer it owns (see
-//!   [`transact_property_bus`]'s safety contract) and the
-//!   framebuffer address the firmware returns is reported raw, as
-//!   a bus address, never dereferenced or rebased here.
+//! - Bus-address translation beyond `dma-ranges`. The live
+//!   transport allocates its property buffer with
+//!   `narf_io::alloc_coherent_masked` (masked to the
+//!   `dma-ranges` window, so the buffer lands in RAM the
+//!   VideoCore can reach — the lower 1 GiB on the Pi 4) and
+//!   translates its physical address through the tree's
+//!   `dma-ranges` (`<0xc0000000 0x0 0x00000000 0x40000000>` on
+//!   BCM2711: bus = phys + 0xc000_0000). No `dma-ranges`, no
+//!   live registration: the alias is never invented. The
+//!   buddy allocation is write-back, so the transport syncs
+//!   for the device before submitting and for the CPU after
+//!   the reply (`DmaBuffer::sync_for_device`/`sync_for_cpu`),
+//!   where Linux's `dma_alloc_coherent` mapping is
+//!   non-cacheable and needs neither. The framebuffer address
+//!   the firmware returns is still reported raw, as a bus
+//!   address, never dereferenced or rebased here; translating
+//!   it back for a framebuffer consumer is that consumer's
+//!   slice, with [`DmaRange::to_cpu`] as the inverse.
 //! - Interrupts. The DT `interrupts` specifier is parsed and
 //!   recorded, not bound; transactions poll with a caller-supplied
 //!   budget (no invented timeout). [`Mailbox::set_irq_enable`]
@@ -59,9 +74,19 @@
 //!   the probe does not enable it until an IRQ consumer exists.
 //! - The UART clock rate. Whether Pi 4 UARTCLK is 48 MHz or
 //!   54 MHz stays unresolved: nothing here hardcodes either
-//!   value. [`ClockId::Uart`] through [`FirmwareClockProvider`]
-//!   (`GET_CLOCK_RATE`) is how the firmware gets asked instead
-//!   of guessing, once the provider can register live.
+//!   value. [`ClockId::Uart`] through the live
+//!   [`FirmwareClockProvider`] (`GET_CLOCK_RATE`) asks the
+//!   firmware instead of guessing, and the CPRMAN provider
+//!   reads the programmed divider back; the first hardware
+//!   run should check the two answers agree.
+//! - Clock state (`SET_CLOCK_STATE` prepare/unprepare).
+//!   Current Linux turns firmware clocks on/off in
+//!   prepare/unprepare and marks the ones that must never go
+//!   off critical; which ids are critical on the Pi 4 is a
+//!   hardware question this lane cannot answer, so prepare
+//!   stays a no-op (pre-2025 Linux behaviour, clocks left as
+//!   firmware set them) rather than risk gating the core or
+//!   UART clock off under a consumer.
 //! - Tags beyond framebuffer + clock rate (board serial/MAC,
 //!   power domains, temperature, voltage). The tag buffer
 //!   builder/parser is generic, so they are additions, not
@@ -74,6 +99,8 @@
 //!   against a register model.
 
 use alloc::string::String;
+use alloc::sync::Arc;
+use alloc::vec::Vec;
 use core::fmt::Write as _;
 
 use narf_firmware_fdt as fdt;
@@ -83,6 +110,11 @@ use narf_lib::sync::IrqSafeSpinLock;
 pub const COMPATIBLE: &str = "brcm,bcm2835-mbox";
 /// The devicetree compatible of the firmware property client node.
 pub const FIRMWARE_COMPATIBLE: &str = "raspberrypi,firmware";
+/// The devicetree compatible of the firmware-clocks provider
+/// node (a child of the firmware node in Linux's
+/// `bcm2835-rpi-common.dtsi`): consumers name its phandle in
+/// `clocks`, with a [`ClockId`] as the specifier cell.
+pub const FIRMWARE_CLOCKS_COMPATIBLE: &str = "raspberrypi,firmware-clocks";
 
 /// `ARM_0_MAIL0`: mailbox 0, VideoCore → ARM.
 pub const MAIL0_RD: usize = 0x00;
@@ -267,6 +299,17 @@ pub enum Error {
     },
     /// Framebuffer allocate answered a zero base or size.
     FramebufferNotAllocated,
+    /// No ancestor `dma-ranges` describes a bus alias for RAM,
+    /// so no bus address can be stated for a property buffer.
+    NoDmaRange,
+    /// The allocated property buffer's physical address falls
+    /// outside every `dma-ranges` window.
+    BufferOutsideDmaRange(u64),
+    /// A transaction timed out and its reply could not be
+    /// drained; the mailbox may still answer into the old
+    /// buffer, so the live transport refuses further work
+    /// rather than risk completing the wrong transaction.
+    Poisoned,
 }
 
 /// Encode a mailbox message (`MBOX_MSG`): payload in the upper
@@ -783,6 +826,88 @@ pub fn decode_word(words: &[u32], tag_id: u32) -> Result<u32, Error> {
     Ok(value_words(&view, 1)?[0])
 }
 
+/// One `dma-ranges` window: CPU physical addresses
+/// `cpu..cpu + size` are reachable by the VideoCore at bus
+/// addresses `bus..bus + size` (Linux `of_dma_get_range`).
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub struct DmaRange {
+    /// Child (bus) base.
+    pub bus: u64,
+    /// Parent (CPU physical) base.
+    pub cpu: u64,
+    /// Window size in bytes.
+    pub size: u64,
+}
+
+impl DmaRange {
+    /// CPU physical → bus, when inside the window.
+    pub fn to_bus(&self, cpu: u64) -> Option<u32> {
+        let offset = cpu.checked_sub(self.cpu)?;
+        if offset >= self.size {
+            return None;
+        }
+        u32::try_from(self.bus.checked_add(offset)?).ok()
+    }
+
+    /// Bus → CPU physical, when inside the window.
+    pub fn to_cpu(&self, bus: u64) -> Option<u64> {
+        let offset = bus.checked_sub(self.bus)?;
+        if offset >= self.size {
+            return None;
+        }
+        self.cpu.checked_add(offset)
+    }
+}
+
+/// Translate a CPU physical address through `ranges`.
+pub fn dma_to_bus(ranges: &[DmaRange], cpu: u64) -> Option<u32> {
+    ranges.iter().find_map(|range| range.to_bus(cpu))
+}
+
+/// Parse a `dma-ranges` property: entries of
+/// `<child-bus parent-cpu size>` with the given cell counts
+/// (the bus node's `#address-cells`, its parent's, and the
+/// bus node's `#size-cells`). A malformed property (partial
+/// entry, zero size, cell counts a `u64` cannot hold) yields
+/// no ranges at all rather than a partial translation.
+pub fn parse_dma_ranges(
+    raw: &[u8],
+    child_cells: u32,
+    parent_cells: u32,
+    size_cells: u32,
+) -> Vec<DmaRange> {
+    let entry_cells = child_cells + parent_cells + size_cells;
+    if entry_cells == 0
+        || child_cells > 2
+        || parent_cells > 2
+        || size_cells > 2
+        || raw.is_empty()
+        || raw.len() % 4 != 0
+        || (raw.len() / 4) % entry_cells as usize != 0
+    {
+        return Vec::new();
+    }
+    let cells: Vec<u32> = cells_of(raw).collect();
+    let read = |at: usize, count: u32| -> u64 {
+        cells[at..at + count as usize]
+            .iter()
+            .fold(0u64, |acc, &cell| (acc << 32) | u64::from(cell))
+    };
+    let mut ranges = Vec::new();
+    let mut at = 0usize;
+    while at < cells.len() {
+        let bus = read(at, child_cells);
+        let cpu = read(at + child_cells as usize, parent_cells);
+        let size = read(at + (child_cells + parent_cells) as usize, size_cells);
+        if size == 0 {
+            return Vec::new();
+        }
+        ranges.push(DmaRange { bus, cpu, size });
+        at += entry_cells as usize;
+    }
+    ranges
+}
+
 /// One parsed DT mailbox node, `reg` translated to a CPU
 /// physical address through ancestor `ranges` (Pi 4:
 /// `mailbox@7e00b880` under `/soc` → `0xfe00b880`).
@@ -804,6 +929,15 @@ pub struct DtMailbox {
     /// without it; the link is what makes the property client
     /// the node's owner in Linux.
     pub firmware_linked: bool,
+    /// Phandle of the enabled `raspberrypi,firmware-clocks`
+    /// node (`#clock-cells = <1>`), when the tree carries one:
+    /// the registry key the live firmware clock provider
+    /// registers under.
+    pub firmware_clocks_phandle: Option<u32>,
+    /// The nearest ancestor `dma-ranges` windows (the `/soc`
+    /// bus alias for RAM). Empty when the tree states none:
+    /// no live registration then.
+    pub dma_ranges: Vec<DmaRange>,
 }
 
 /// Why DT discovery declined.
@@ -834,12 +968,71 @@ pub fn find_dt(blob: &[u8]) -> Result<DtMailbox, DtError> {
     let mut found: Option<Result<DtMailbox, DtError>> = None;
     let mut mailbox_phandle: Option<u32> = None;
     let mut firmware_mboxes: Option<u32> = None;
+    let mut firmware_clocks_phandle: Option<u32> = None;
+    // `dma-ranges` of the mailbox node's nearest ancestor,
+    // captured during the walk (see below).
+    let mut mailbox_dma_ranges: Vec<DmaRange> = Vec::new();
+    // Ancestor stack for `dma-ranges`: entry `d` is the
+    // parsed windows of the node at depth `d` on the current
+    // path, with the cell counts that govern its entries.
+    // A node's own windows govern its children, so the
+    // mailbox's translation comes from the deepest entry
+    // above it.
+    let mut dma_stack: Vec<Vec<DmaRange>> = Vec::new();
     fdt::walk_with_translation(blob, |path, props, cells, translator| {
+        let depth = path.depth() as usize;
+        // Maintain the ancestor `dma-ranges` stack for every
+        // node, enabled or not: a disabled bus node still
+        // describes the alias its children would use, and
+        // sibling subtrees must not inherit each other's.
+        // Entries above this node's depth are its ancestors;
+        // anything at or below it is a previous sibling
+        // subtree and must not leak into this one.
+        dma_stack.truncate(depth.saturating_sub(1));
+        let mut own_dma_ranges = Vec::new();
+        {
+            let mut address_cells = None;
+            let mut size_cells = None;
+            let mut raw_ranges = None;
+            for (name, value) in props {
+                match name {
+                    "#address-cells" => {
+                        address_cells = value
+                            .get(..4)
+                            .map(|c| u32::from_be_bytes([c[0], c[1], c[2], c[3]]));
+                    }
+                    "#size-cells" => {
+                        size_cells = value
+                            .get(..4)
+                            .map(|c| u32::from_be_bytes([c[0], c[1], c[2], c[3]]));
+                    }
+                    "dma-ranges" => raw_ranges = Some(value),
+                    _ => {}
+                }
+            }
+            if let Some(raw) = raw_ranges {
+                // Entry layout: child address in this node's
+                // `#address-cells`, parent address in the
+                // parent's (`cells`, as passed to the walk),
+                // size in this node's `#size-cells`. Missing
+                // declarations take the DTSpec defaults the
+                // fdt crate uses.
+                own_dma_ranges = parse_dma_ranges(
+                    raw,
+                    address_cells.unwrap_or(fdt::Cells::DEFAULT.address),
+                    cells.address,
+                    size_cells.unwrap_or(fdt::Cells::DEFAULT.size),
+                );
+            }
+        }
         if fdt::node_status(props) != fdt::Status::Okay {
+            dma_stack.push(own_dma_ranges);
             return;
         }
         let mut is_mailbox = false;
         let mut is_firmware = false;
+        let mut is_firmware_clocks = false;
+        let mut clock_cells = None;
         let mut reg = None;
         let mut interrupts = None;
         let mut mbox_cells = None;
@@ -850,6 +1043,12 @@ pub fn find_dt(blob: &[u8]) -> Result<DtMailbox, DtError> {
                 "compatible" => {
                     is_mailbox = fdt::compatible_matches(value, COMPATIBLE);
                     is_firmware = fdt::compatible_matches(value, FIRMWARE_COMPATIBLE);
+                    is_firmware_clocks = fdt::compatible_matches(value, FIRMWARE_CLOCKS_COMPATIBLE);
+                }
+                "#clock-cells" => {
+                    clock_cells = value
+                        .get(..4)
+                        .map(|c| u32::from_be_bytes([c[0], c[1], c[2], c[3]]));
                 }
                 "reg" => reg = translator.translate_reg(cells, value, 0),
                 "interrupts" => interrupts = Some(value),
@@ -870,9 +1069,20 @@ pub fn find_dt(blob: &[u8]) -> Result<DtMailbox, DtError> {
         if is_firmware && firmware_mboxes.is_none() {
             firmware_mboxes = mboxes;
         }
+        if is_firmware_clocks && clock_cells == Some(1) && firmware_clocks_phandle.is_none() {
+            firmware_clocks_phandle = phandle;
+        }
         if !is_mailbox || found.is_some() {
+            dma_stack.push(own_dma_ranges);
             return;
         }
+        mailbox_dma_ranges = dma_stack
+            .iter()
+            .rev()
+            .find(|ranges| !ranges.is_empty())
+            .cloned()
+            .unwrap_or_default();
+        dma_stack.push(own_dma_ranges);
         mailbox_phandle = phandle;
         let mut full = String::new();
         for i in 0..path.depth() as usize {
@@ -886,6 +1096,8 @@ pub fn find_dt(blob: &[u8]) -> Result<DtMailbox, DtError> {
         (Some(phandle), Some(mboxes)) => phandle == mboxes,
         _ => false,
     };
+    node.firmware_clocks_phandle = firmware_clocks_phandle;
+    node.dma_ranges = mailbox_dma_ranges;
     Ok(node)
 }
 
@@ -916,16 +1128,16 @@ fn parse_dt_node(
         interrupts: specifier,
         interrupt_cells: raw.len() / 4,
         firmware_linked: false,
+        firmware_clocks_phandle: None,
+        dma_ranges: Vec::new(),
     })
 }
 
 /// The firmware property transaction seam a
 /// [`FirmwareClockProvider`] runs over: one clock-rate query or
 /// set per call, answered by the VideoCore. The live
-/// implementation needs a DMA-coherent property buffer and its
-/// bus address (module docs), which do not exist yet, so today
-/// this is implemented by fixture transports in tests; the
-/// provider logic above it is the production shape.
+/// implementation is [`LiveFirmwareTransport`]; fixture
+/// transports in tests implement the same seam.
 pub trait FirmwareClockTransport: Send + Sync {
     /// `GET_CLOCK_RATE` for `clock`: the rate in Hz the
     /// firmware reports.
@@ -990,6 +1202,189 @@ impl<T: FirmwareClockTransport> narf_clk::ClockProvider for FirmwareClockProvide
     }
 }
 
+/// Property buffer size for the live transport. One clock
+/// tag needs 24 bytes; 4 KiB leaves room for the multi-tag
+/// lists a framebuffer consumer will submit through the same
+/// buffer discipline, and is one page on the Pi's 4 KiB
+/// granule. It is a capacity choice, not a hardware constant.
+pub const PROPERTY_BUFFER_BYTES: usize = 4096;
+
+/// Poll budget for one live property transaction, in mailbox
+/// status reads per phase. The firmware normally answers in
+/// microseconds; this bound exists so a wedged VideoCore
+/// surfaces as [`Error::Timeout`] (then a drain attempt, then
+/// [`Error::Poisoned`]) instead of spinning a consumer's
+/// probe forever. It is a bound, not a timing claim — the
+/// module's caller-budget rule is preserved by keeping the
+/// number here, named, where a hardware run can tune it.
+pub const PROPERTY_POLL_BUDGET: u32 = 1_000_000;
+
+struct LiveInner {
+    /// The coherent property buffer, allocated on first use
+    /// (probe context may run before the buddy allocator can
+    /// serve a masked allocation; first consumer use may not).
+    buffer: Option<narf_io::DmaBuffer>,
+    /// Its VideoCore bus address, translated at allocation.
+    bus_addr: u32,
+    poisoned: bool,
+}
+
+/// The live [`FirmwareClockTransport`]: one coherent property
+/// buffer, submitted on the bound mailbox, serialised on a
+/// lock as Linux's firmware client serialises on its
+/// transaction lock. Constructed by the probe only when the
+/// tree states everything it needs (module docs); the buffer
+/// itself allocates lazily on the first transaction.
+pub struct LiveFirmwareTransport {
+    dma_ranges: Vec<DmaRange>,
+    inner: IrqSafeSpinLock<LiveInner>,
+}
+
+impl core::fmt::Debug for LiveFirmwareTransport {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("LiveFirmwareTransport")
+            .field("dma_ranges", &self.dma_ranges)
+            .finish_non_exhaustive()
+    }
+}
+
+impl LiveFirmwareTransport {
+    /// `None` without a `dma-ranges` window: no alias is
+    /// invented for a tree that does not state one.
+    pub fn new(dma_ranges: Vec<DmaRange>) -> Option<Self> {
+        if dma_ranges.is_empty() {
+            return None;
+        }
+        Some(Self {
+            dma_ranges,
+            inner: IrqSafeSpinLock::new(LiveInner {
+                buffer: None,
+                bus_addr: 0,
+                poisoned: false,
+            }),
+        })
+    }
+
+    fn ensure_buffer(&self, inner: &mut LiveInner) -> Result<(), Error> {
+        if inner.buffer.is_some() {
+            return Ok(());
+        }
+        // Mask to the lowest window end so the allocation
+        // lands in RAM the VideoCore can reach; the exact
+        // window is then verified by translation.
+        let mask = self
+            .dma_ranges
+            .iter()
+            .map(|range| range.cpu + range.size - 1)
+            .min()
+            .ok_or(Error::NoDmaRange)?;
+        let buffer = narf_io::alloc_coherent_masked(
+            PROPERTY_BUFFER_BYTES,
+            narf_lib::id::DomainId::DRIVER_0,
+            mask,
+        )
+        .map_err(|_| Error::BufferTooSmall)?;
+        let phys = buffer.phys_addr().raw();
+        let bus_addr =
+            dma_to_bus(&self.dma_ranges, phys).ok_or(Error::BufferOutsideDmaRange(phys))?;
+        if bus_addr & CHANNEL_MASK != 0 {
+            return Err(Error::MisalignedBusAddress(bus_addr));
+        }
+        inner.bus_addr = bus_addr;
+        inner.buffer = Some(buffer);
+        Ok(())
+    }
+
+    /// Build one clock tag in the buffer, submit it, and
+    /// return the decoded rate. `set` carries
+    /// `(rate_hz, skip_turbo)` for `SET_CLOCK_RATE`.
+    fn transact_clock(&self, clock: ClockId, set: Option<(u32, bool)>) -> Result<u32, Error> {
+        let mut inner = self.inner.lock();
+        if inner.poisoned {
+            return Err(Error::Poisoned);
+        }
+        self.ensure_buffer(&mut inner)?;
+        let bus_addr = inner.bus_addr;
+        // The buffer borrow ends with this block so the
+        // timeout path can mark the transport poisoned.
+        let outcome = {
+            let buffer = inner.buffer.as_ref().ok_or(Error::NotBound)?;
+            let words_len = buffer.len() / 4;
+            // SAFETY: the buffer is this transport's exclusive
+            // coherent allocation, held under `inner` for the
+            // whole transaction; the firmware writes it only
+            // between the mailbox submit and its reply, which
+            // this call waits for (or drains/poisons on
+            // timeout) before the slice is read. The CPU view
+            // is the direct map of the same physical pages
+            // whose bus address was translated from
+            // `dma-ranges`.
+            let words =
+                unsafe { core::slice::from_raw_parts_mut(buffer.cpu_mut_ptr::<u32>(), words_len) };
+            let tag_id = match set {
+                Some((rate_hz, skip_turbo)) => {
+                    let mut builder = PropertyBuffer::new(words)?;
+                    builder.set_clock_rate(clock, rate_hz, skip_turbo)?;
+                    let _ = builder.finish();
+                    tag::SET_CLOCK_RATE
+                }
+                None => {
+                    let mut builder = PropertyBuffer::new(words)?;
+                    builder.get_clock_rate(clock)?;
+                    let _ = builder.finish();
+                    tag::GET_CLOCK_RATE
+                }
+            };
+            // The buddy allocation is write-back: clean it to
+            // the point of coherency before the VideoCore
+            // reads it, invalidate after its reply. Linux's
+            // non-cacheable coherent mapping needs neither;
+            // ours does.
+            buffer.sync_for_device(0, buffer.len(), narf_io::DmaDirection::Bidirectional);
+            // SAFETY: `bus_addr` is the translated bus address
+            // of the live buffer above, 16-byte aligned
+            // (checked at allocation), held under `inner` so
+            // no other agent uses it concurrently.
+            let result = unsafe { transact_property_bus(bus_addr, PROPERTY_POLL_BUDGET) };
+            match result {
+                Ok(_payload) => {
+                    buffer.sync_for_cpu(0, buffer.len(), narf_io::DmaDirection::Bidirectional);
+                    decode_clock_rate(words, tag_id, clock)
+                }
+                Err(error) => Err(error),
+            }
+        };
+        if let Err(Error::Timeout) = outcome {
+            // The reply may yet land in this buffer. Drain it
+            // before any reuse; if it never comes, poison the
+            // transport rather than let a late reply complete
+            // the next transaction.
+            let drained = {
+                let mut guard = BOUND.lock();
+                match guard.as_mut() {
+                    Some(mailbox) => mailbox.drain(PROPERTY_POLL_BUDGET),
+                    None => Err(Error::NotBound),
+                }
+            };
+            if drained.is_err() {
+                inner.poisoned = true;
+            }
+        }
+        outcome
+    }
+}
+
+impl FirmwareClockTransport for LiveFirmwareTransport {
+    fn get_clock_rate(&self, clock: ClockId) -> Result<u32, Error> {
+        self.transact_clock(clock, None)
+    }
+
+    fn set_clock_rate(&self, clock: ClockId, rate_hz: u32) -> Result<u32, Error> {
+        // Skip-turbo always, as clk-raspberrypi.c does.
+        self.transact_clock(clock, Some((rate_hz, true)))
+    }
+}
+
 static BOUND: IrqSafeSpinLock<Option<Mailbox<Mmio>>> = IrqSafeSpinLock::new(None);
 static BOUND_DT: IrqSafeSpinLock<Option<DtMailbox>> = IrqSafeSpinLock::new(None);
 
@@ -1010,10 +1405,10 @@ pub fn dt_info() -> Option<DtMailbox> {
 /// 16-byte-aligned property buffer (built with
 /// [`PropertyBuffer`]) that stays valid and coherent with the
 /// VideoCore for the whole call, and no other agent may use that
-/// buffer concurrently. This module cannot check any of that:
-/// coherent allocation and bus translation do not exist in tree
-/// yet (see the module notes), so the caller owns the contract
-/// exactly as a DMA caller would.
+/// buffer concurrently. [`LiveFirmwareTransport`] is the caller
+/// that discharges this contract (coherent allocation,
+/// `dma-ranges` translation, cache sync, serialisation); any
+/// other caller owns it exactly as a DMA caller would.
 pub unsafe fn transact_property_bus(bus_addr: u32, max_polls: u32) -> Result<u32, Error> {
     let mut guard = BOUND.lock();
     let mailbox = guard.as_mut().ok_or(Error::NotBound)?;
@@ -1060,9 +1455,19 @@ fn dt_probe(blob: &'static [u8], path: &str) -> Result<(), narf_bus::ProbeError>
     // Polling only: leave the receive interrupt disabled until an
     // IRQ consumer exists, whatever state firmware left it in.
     mailbox.set_irq_enable(false);
+    // Live firmware clock provider: register only when the
+    // tree states everything the transport needs — a linked
+    // firmware node, a firmware-clocks provider node for
+    // consumers to name, and a `dma-ranges` bus alias.
+    // Anything missing leaves consumers deferring, as before.
+    let live_clocks = match (node.firmware_linked, node.firmware_clocks_phandle) {
+        (true, Some(phandle)) => LiveFirmwareTransport::new(node.dma_ranges.clone())
+            .map(|transport| (phandle, transport)),
+        _ => None,
+    };
     let _ = writeln!(
         narf_console::Writer,
-        "  bcm2835-mbox {}: bound at {:#x}, firmware node {}",
+        "  bcm2835-mbox {}: bound at {:#x}, firmware node {}, firmware clocks {}",
         node.path,
         node.reg,
         if node.firmware_linked {
@@ -1070,9 +1475,17 @@ fn dt_probe(blob: &'static [u8], path: &str) -> Result<(), narf_bus::ProbeError>
         } else {
             "not linked"
         },
+        if live_clocks.is_some() {
+            "live"
+        } else {
+            "not registered (tree does not state node/link/dma-ranges)"
+        },
     );
     *BOUND_DT.lock() = Some(node);
     *BOUND.lock() = Some(mailbox);
+    if let Some((phandle, transport)) = live_clocks {
+        narf_clk::register_provider(phandle, Arc::new(FirmwareClockProvider::new(transport)));
+    }
     Ok(())
 }
 
