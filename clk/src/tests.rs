@@ -16,7 +16,8 @@ use narf_kernel_test::{kernel_test_in, TestResult};
 
 /// A provider that records every transition, so refcounting is
 /// observable rather than assumed.
-#[derive(Default)]
+// NOTE: no `#[derive(Default)]` — `IrqSafeSpinLock` has no
+// `Default` impl, so `new()` constructs each lock explicitly.
 struct MockProvider {
     rate_hz: u64,
     prepares: IrqSafeSpinLock<u32>,
@@ -29,7 +30,10 @@ impl MockProvider {
     fn new(rate_hz: u64) -> Arc<Self> {
         Arc::new(Self {
             rate_hz,
-            ..Self::default()
+            prepares: IrqSafeSpinLock::new(0),
+            unprepares: IrqSafeSpinLock::new(0),
+            enables: IrqSafeSpinLock::new(0),
+            disables: IrqSafeSpinLock::new(0),
         })
     }
 }
