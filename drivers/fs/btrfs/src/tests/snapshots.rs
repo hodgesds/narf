@@ -541,7 +541,7 @@ fn smoke_btrfs_sharing_walk_deferred_for_read_only() -> TestResult {
     {
         return TestResult::Fail("the deferred sharing walk did not run");
     }
-    if vol.remount_read_write().is_err() || !vol.supports_writes() {
+    if !matches!(poll_once(vol.remount_read_write()), Some(Ok(()))) || !vol.supports_writes() {
         return TestResult::Fail("remount rw after the walk failed");
     }
     let rw = match mount_id(&dev, ROOT_SV) {

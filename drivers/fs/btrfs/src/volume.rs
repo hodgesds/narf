@@ -2112,10 +2112,22 @@ impl<B: BlockDevice + 'static> BtrfsVolume<B> {
     /// writable again, refused (`ReadOnly` → EROFS) exactly where a
     /// read-write mount would be, and clear this mount's own read-only
     /// request.
-    pub fn remount_read_write(self: &Arc<Self>) -> Result<(), FsError> {
+    ///
+    /// A core that was read-only skipped orphan recovery at mount
+    /// (`recover_orphans` admits no writes there), so the flip runs it, as
+    /// Linux's remount to read-write runs the recovery a read-only mount
+    /// deferred. Without it the orphan items a crash left behind — and the
+    /// extents they retain — survive every later write until a fresh
+    /// writable mount. A pending tree-log still refuses the flip in
+    /// [`Self::make_writable`]: replaying it is a writable mount's work.
+    pub async fn remount_read_write(self: &Arc<Self>) -> Result<(), FsError> {
+        let was_read_only = self.core_read_only();
         self.make_writable()?;
         self.view_read_only
             .store(false, core::sync::atomic::Ordering::Release);
+        if was_read_only {
+            self.recover_orphans().await?;
+        }
         Ok(())
     }
 
