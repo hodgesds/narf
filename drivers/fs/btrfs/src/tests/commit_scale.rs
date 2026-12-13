@@ -303,10 +303,7 @@ fn smoke_btrfs_mass_delete_commits_in_bounded_batches() -> TestResult {
     }
     let before = vol.committed_generation();
     for i in 0..FILES {
-        if !matches!(
-            poll_once(dir.unlink(&alloc::format!("f{i}"))),
-            Some(Ok(()))
-        ) {
+        if !matches!(poll_once(dir.unlink(&alloc::format!("f{i}"))), Some(Ok(()))) {
             return TestResult::Fail("mass-delete: unlink failed");
         }
     }
