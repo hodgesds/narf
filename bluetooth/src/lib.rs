@@ -93,6 +93,7 @@ pub mod devfs_bridge;
 pub mod sysfs_bridge;
 
 mod debugfs;
+mod module_transport;
 
 mod tests;
 
@@ -129,6 +130,8 @@ pub fn bootstrap_bluetooth_authority() -> Cap<Bluetooth, Grant> {
 /// their pump from `pump::notify_controller_ready`.
 pub fn register_initcalls() {
     use narf_init::{InitResult, Stage};
+    controller::install_driver_authority(bootstrap_bluetooth_authority());
+    module_transport::install();
     // Stage: opt-in H5 boot bind (`bt-h5=<uart-name>`, issue #1580
     // items 1–2). Runs before `bluetooth-bringup` (registered later
     // by bare_main) so the bound transport is in the registry when

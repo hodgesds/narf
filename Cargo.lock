@@ -958,6 +958,7 @@ dependencies = [
  "narf-kernel-test",
  "narf-lib",
  "narf-memory",
+ "narf-modules",
  "narf-power",
  "narf-scheduler",
  "narf-time",
@@ -1329,6 +1330,7 @@ dependencies = [
  "narf-io",
  "narf-kernel-test",
  "narf-lib",
+ "narf-module-rt",
  "narf-power",
  "narf-scheduler",
  "narf-time",
@@ -2997,7 +2999,6 @@ dependencies = [
  "narf-memory",
  "narf-module-rt",
  "narf-net",
- "narf-net-aqm",
  "narf-net-queue",
  "narf-power",
  "narf-scheduler",
@@ -3373,6 +3374,7 @@ dependencies = [
  "narf-rcu",
  "narf-scheduler",
  "narf-time",
+ "narf-virt",
  "zeroize",
 ]
 
@@ -3720,6 +3722,10 @@ version = "7.0.0"
 dependencies = [
  "narf-user-runtime",
 ]
+
+[[package]]
+name = "narf-linux-kvm-uapi"
+version = "7.0.0"
 
 [[package]]
 name = "narf-linux-perf-uapi"
@@ -4135,6 +4141,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "narf-virt"
+version = "7.0.0"
+dependencies = [
+ "narf-arch",
+]
+
+[[package]]
 name = "narf-wifi-fixtures"
 version = "7.0.0"
 dependencies = [
@@ -4163,6 +4176,7 @@ dependencies = [
  "narf-kernel-test",
  "narf-lib",
  "narf-net",
+ "narf-net-aqm",
  "narf-net-queue",
  "narf-scheduler",
  "narf-time",

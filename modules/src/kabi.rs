@@ -2373,6 +2373,31 @@ kernel_abi! {
         narf_firmware::module_fetch::close(crate::symbols::current_execution_id().0, handle)
     }
 
+    /// Publish an HCI transport on a module-owned PCI Bluetooth function.
+    /// HCI initialization runs asynchronously. Control operation 0 reports
+    /// pending (`-EAGAIN`), ready (0), or failed (`-EIO`).
+    ///
+    /// # Safety
+    /// Send and receive are C functions taking (device token, H4 packet
+    /// type, buffer, length). The packet type is separate from the buffer.
+    /// Send returns 0 or a negative errno. Receive returns the byte count,
+    /// 0 for an empty queue, or a negative errno. The buffers are borrowed
+    /// for the call only. Both addresses must refer to this module's text.
+    requires narf_capabilities::CapKind::Bluetooth;
+    fn narf_hci_register(dev: u64, send: usize, receive: usize) -> i32 {
+        crate::kabi_hci::register(crate::symbols::current_execution_id().0, dev, send, receive)
+    }
+
+    /// Operate on the calling module's HCI transport: 0 status,
+    /// 1 park for system suspend, 2 resume, 3 unregister.
+    ///
+    /// # Safety
+    /// The caller must use its module execution context.
+    requires narf_capabilities::CapKind::Bluetooth;
+    fn narf_hci_control(dev: u64, op: u32) -> i32 {
+        crate::kabi_hci::control(crate::symbols::current_execution_id().0, dev, op)
+    }
+
     // ── Device datapath: USB transfers (URB-style) ──────────────────
     //
     // `dev` is the token a USB probe (`narf_register_usb_driver`) received.

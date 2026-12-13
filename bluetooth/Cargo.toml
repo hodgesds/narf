@@ -12,6 +12,7 @@ name = "narf_bluetooth"
 path = "src/lib.rs"
 
 [dependencies]
+narf-modules      = { path = "../modules" }
 narf-lib          = { path = "../lib" }
 narf-memory       = { path = "../memory" }
 narf-capabilities = { path = "../capabilities" }

@@ -52,7 +52,7 @@ narf_driver! {
         license: "GPL-2.0-or-later",
         author: "narf",
         description: "ThinkPad LED driver (kbdlight, mute/micmute, safe generic LEDs)",
-        target_domain: "platform",
+        target_domain: "input",
         required_caps: "PlatformDriver:Write",
     },
     register: do_register,

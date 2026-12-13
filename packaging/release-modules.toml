@@ -1,0 +1,22 @@
+# SPDX-License-Identifier: GPL-2.0-or-later
+# SPDX-FileCopyrightText: NARF contributors
+# Linux kernel credits: see LICENSES.md.
+
+version = 1
+
+# Stage these modules as release artifacts. The release kernel uses
+# the built-in drivers for PCI probing.
+[[component]]
+manifest = "../drivers/net/realtek"
+mode = "module"
+autoload = false
+
+[[component]]
+manifest = "../drivers/nvme"
+mode = "module"
+autoload = false
+
+[[component]]
+manifest = "../drivers/bluetooth/btintel-pcie"
+mode = "module"
+autoload = false

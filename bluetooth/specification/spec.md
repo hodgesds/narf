@@ -178,14 +178,20 @@ vendor-quirk paths also consult explicitly cited upstream Linux GPL sources.
 
 ## Public interface
 
-Controller drivers are not part of this crate. They plug into the
-public `transport` / `controller` / `pm` registries from their own
-crates: btusb from `narf-drivers-bluetooth-btusb` and the Intel PCIe
-controller from `narf-drivers-bluetooth-btintel-pcie` (both dual-build:
-built-in, or a registration-only loadable `.ko`). That crate owns the `btintel-pcie`
-Stage::Subsys and `btintel-pcie-firmware` Stage::Late initcalls, which
-`frame` registers; `narf-bluetooth` no longer exports
-`register_firmware_initcalls` or a `btintel_pcie` module.
+Controller drivers plug into the public `transport`, `controller` and `pm`
+registries. USB Bluetooth lives in `narf-drivers-bluetooth-btusb`. Intel PCIe
+Bluetooth lives in `narf-drivers-bluetooth-btintel-pcie` and can bind through
+built-in initcalls or `btintel_pcie.ko`. Both PCIe builds share the controller's
+DMA rings and firmware setup. The x86_64 `module-only` feature suppresses
+built-in PCIe registrations so the module can own the function at boot.
+
+The PCIe module registers its HCI transport after the operational firmware
+starts. The Bluetooth host runs the mandatory command sequence in task context
+and publishes a ready controller through the same sysfs, mgmt, and pump
+registries as a built-in transport. The module uses the fixed BIOS DSBR query
+and the firmware registry's owner-scoped blob API. HCI traffic is a bounded
+copy of one command, event, ACL or SCO packet across the device ABI. The
+transport is withdrawn before retiring the device context on remove or unload.
 
 `btusb_quirks::identify` includes the MT7922 USB alias `0e8d:0616`.
 Selecting the MediaTek family requires USB setup to verify runtime chip/ROM
@@ -549,9 +555,9 @@ identity and complete firmware/protocol enable before generic HCI commands.
   parses milliseconds (0 = never autosuspend) and calls
   `pm::set_idle_timeout_ms`, rejecting negative / non-numeric /
   out-of-range input with `EINVAL`.
-  Out of scope here: PCIe controllers (`btintel_pcie` never enters
-  the HCI controller registry, so it has no index to key this
-  state off) — follow-up.
+  The PCIe module also parks the published HCI index before its D3 handshake.
+  If power loss returns the controller to ROM, its device poller re-arms the
+  rings, reloads firmware and resumes the same HCI transport.
 
 ## Scope
 

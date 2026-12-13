@@ -479,6 +479,22 @@ pub fn controller_count() -> usize {
         .count()
 }
 
+static DRIVER_AUTHORITY: narf_lib::sync::IrqSafeSpinLock<Option<Cap<Bluetooth, Grant>>> =
+    narf_lib::sync::IrqSafeSpinLock::new(None);
+
+pub(crate) fn install_driver_authority(cap: Cap<Bluetooth, Grant>) {
+    *DRIVER_AUTHORITY.lock() = Some(cap);
+}
+
+/// Run the mandatory HCI commands for a driver that has already started
+/// its transport. The caller owns publication and teardown.
+pub fn initialize_driver_transport(
+    transport: Arc<dyn HciTransport>,
+) -> Result<ControllerInfo, BringupError> {
+    let cap = (*DRIVER_AUTHORITY.lock()).ok_or(BringupError::AuthorityRevoked)?;
+    Controller::new(transport).bring_up(&cap)
+}
+
 /// Adopt a transport whose driver already completed the mandatory HCI
 /// bring-up asynchronously.
 ///
