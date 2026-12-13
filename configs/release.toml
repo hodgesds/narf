@@ -1,16 +1,17 @@
 # The x86_64 release EFI build selects this preset with --config release.
 # Keys set to "m" build an ABI-stamped module and stage it for autoload.
 # Unspecified keys default to "y" and build into the kernel.
-# The built-in Realtek and NVMe drivers cover RTL8127 and physical NVMe
-# controllers. packaging/release-modules.toml stages the Realtek, NVMe and
-# Intel PCIe Bluetooth module artifacts with autoload disabled.
+# The release composition also autoloads Realtek and Intel PCIe Bluetooth.
+# The release kernel's Realtek feature selection retains built-in support
+# for older devices outside the RTL8125 and RTL8127 module matches.
 
 [drivers.net]
 aqc1xx = "m"
 e1000 = "m"
+i40e = "m"
 igc = "m"
 mlx4 = "m"
 realtek = "y"
 
 [drivers.storage]
-nvme = "y"
+nvme = "m"

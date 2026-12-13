@@ -3283,7 +3283,7 @@ const FORCEDETH_MODULE_MATCHES: [(u16, u16, &str); 40] = {
 };
 
 // The physical packet paths are exercised by the driver crates' host KABI
-// models. QEMU does not emulate these NICs (RTL8125, ConnectX-3,
+// models. QEMU does not emulate these NICs (RTL8125/RTL8127, ConnectX-3,
 // nForce) and the test VM carries no RTL8139: this test instead loads
 // the actual ET_REL artifacts, resolves their imports, invokes probe
 // rejection and unloads.
@@ -3302,9 +3302,10 @@ fn e2e_wired_module_images() -> TestResult {
         (
             "realtek",
             &[
-                (0x10ec, 0x8125, "rtl8125"),
-                (0x10ec, 0x3000, "rtl8125b"),
-                (0x10ec, 0x2502, "rtl8125-oem"),
+                (0x10ec, 0x8125, "rtl8125-module"),
+                (0x10ec, 0x3000, "rtl8125b-module"),
+                (0x10ec, 0x2502, "rtl8125-oem-module"),
+                (0x10ec, 0x8127, "rtl8127-module"),
             ][..],
         ),
         (

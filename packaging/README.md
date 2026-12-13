@@ -203,25 +203,26 @@ jobs succeed.
 
 The [x86_64 release workflow](../.github/workflows/release.yml) passes
 `--config release` to select [configs/release.toml](../configs/release.toml).
-The preset selects four module-only Ethernet drivers (e1000, igc, aqc1xx and
-mlx4). The image autoloads those and the 12 explicit `--module-crate`
-entries. Realtek, NVMe and Intel PCIe Bluetooth link into the kernel. The
-workflow also passes `--composition packaging/release-modules.toml` to stage
-their module artifacts with autoload disabled. All 19 modules in the EFI
-initramfs are stamped with the release kernel ABI.
+The preset selects aqc1xx, e1000, i40e, igc, mlx4 and NVMe as modules. The
+workflow passes `--composition packaging/release-modules.toml` to stage
+Realtek and Intel PCIe Bluetooth, and adds twelve `--module-crate` entries.
+All 20 modules are stamped with the release kernel ABI and autoload from
+the EFI initramfs. Feature flags give the Realtek module the RTL8125 and
+RTL8127 matches and give the Intel modules the Wi-Fi and Bluetooth matches.
 
-The x86_64 package set takes the ABI-stamped copies of those seven modules
-from the image build and the other 12 from the standalone `build-module`
-step. The aarch64 EFI image uses built-in drivers and the standalone step
-builds all 24 modules for its packages, including forcedeth, i40e, igb,
-ixgbe, rtl8139 and vmxnet3. Standalone builds omit `--kernel-abi`.
+The x86_64 package set takes the ABI-stamped copies of the eight preset
+and composition modules from the image build and the other 12 from the
+standalone `build-module` step. The aarch64 EFI image uses built-in drivers.
+The standalone step builds all 24 modules for its packages, including
+forcedeth, i40e, igb, ixgbe, rtl8139 and vmxnet3. Standalone builds omit
+`--kernel-abi`.
 
 The workflow uploads the verified sets as `release-modules-x86_64` and
 `release-modules-aarch64`. The packages job passes them to
 `build-release.sh --modules-dir` for installation under
 `/usr/lib/narf/modules/<version>/`. The script fails if the specified
 directory is missing or contains no `.ko` files. The publish job stages
-19 x86_64 and 24 aarch64 files as `<stem>-<arch>.ko` assets in the
+20 x86_64 and 24 aarch64 files as `<stem>-<arch>.ko` assets in the
 consolidated `SHA256SUMS`.
 
 ## Crate version pull requests

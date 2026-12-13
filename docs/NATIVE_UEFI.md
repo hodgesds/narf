@@ -82,21 +82,28 @@ copy has non-loadable symbol/debug sections stripped.
 
 The [x86_64 release workflow](../.github/workflows/release.yml) passes
 `--config release` to read [configs/release.toml](../configs/release.toml).
-The preset builds e1000, igc, aqc1xx and mlx4 as modules. It builds Realtek
-and NVMe into the kernel for RTL8127 support and physical NVMe boot.
+The preset builds aqc1xx, e1000, i40e, igc, mlx4 and NVMe as modules.
+NVMe autoloads before root discovery so it can publish the boot disk.
 
-The release EFI image stages 19 unsigned modules, each stamped with the
-kernel ABI. The embedded `modules_load=` list autoloads 16 before PCI
+The release EFI image stages 20 unsigned modules, each stamped with the
+kernel ABI. The embedded `modules_load=` list autoloads them before PCI
 probing. The workflow uses [release-modules.toml](../packaging/release-modules.toml)
-to stage the Realtek, NVMe and Intel PCIe Bluetooth modules with
-`autoload = false`. Their built-in drivers own PCI probing in the release
-kernel.
+to stage Realtek and Intel PCIe Bluetooth alongside the preset modules and
+the explicit `--module-crate` entries. The release kernel gives the Realtek
+module the RTL8125 and RTL8127 matches and gives `iwlwifi.ko` and
+`btintel_pcie.ko` the Intel radio matches. The built-in Realtek drivers
+still cover the other PCI IDs.
 
 For a local build, `cargo narf build efi-image --config release` uses the
 same driver preset. A local config can also select supported drivers
 with `"m"` to build, stamp and stage them for autoload. See the
 [administrator guide](ADMINISTRATOR_GUIDE.md#release-module-set-v700-and-later)
 for the full release module set and package layout.
+
+On the MS-03, import `rtl_nic/rtl8127a-1.fw` and the Intel radio firmware
+with `cargo narf firmware import-firmware`. Use `--initramfs-firmware` to
+include them in a local image or install them in the firmware registry from
+the mounted root filesystem.
 
 The aarch64 release EFI image uses built-in drivers and carries no
 initramfs. Its 24 modules ship in installed packages and as release assets.

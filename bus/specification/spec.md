@@ -530,6 +530,9 @@ Stage-5 work; `dispatch_event` is the seam they will feed.
 Separately compiled modules cross the bus boundary through C-ABI callbacks
 and opaque integers; `BusDevice`, `MmioRegion`, `DmaBuffer`, and their typed
 capabilities remain kernel-owned Rust objects.
+Modules can register an exact vendor/device match or an exact PCI class
+triple. The class match uses the same per-device capability and module call
+gate as the vendor/device match. The bus tries more specific matches first.
 Returning `-ENODEV` from a module PCI probe releases its device context
 and tries the next matching driver. Other failures terminate that device's
 probe sequence.
@@ -544,6 +547,14 @@ pub unsafe fn register_module_pci_driver(
     name: &str,
     vendor: u16,
     device: u16,
+    probe: usize,
+) -> i32;
+pub unsafe fn register_module_pci_class_driver(
+    owner: u64,
+    name: &str,
+    class: u8,
+    subclass: u8,
+    prog_if: u8,
     probe: usize,
 ) -> i32;
 

@@ -367,15 +367,19 @@ multipath / fabrics (defer).
   per instance (`DevicePmOps`).
 - Loadable module (`--no-default-features --features module`,
   `src/module_probe.rs`): a polled NVMe host written only against KSYMTAB
-  exports. It matches QEMU's `1b36:0010`, resets the controller, builds one
-  admin and one I/O queue pair (depth 16, no interrupts; completions waited
-  with `narf_dma_wait8`), identifies namespace 1, and registers the first
-  free `nvme<N>n1` with `narf_blk_register` (block datapath ABI). Data moves
-  through a 64 KiB module DMA buffer with a fixed PRP list, bounded by MDTS;
-  the identify VWC bit sets the disk's volatile-cache flag (flush issues NVM
-  Flush). Feature `nvme-module-only` keeps the built-in crate but withdraws
-  its PCI matches, so a module loaded before PCI probing binds the
-  controller (`cargo narf smoke nvme-module-block-smoke`).
+  exports. It matches PCI class `01:08:02`, prepares the function and resets
+  the controller. It builds one admin and one I/O queue pair (depth 16,
+  completions polled with `narf_dma_wait8`), identifies namespace 1, and
+  registers the first free `nvme<N>n1` with `narf_blk_register` (block
+  datapath ABI). Data moves through a 64 KiB module DMA buffer with a fixed
+  PRP list, bounded by MDTS. The identify VWC bit sets the disk's
+  volatile-cache flag (flush issues NVM Flush). Remove and unload disable
+  the controller. Power-off and restart request normal shutdown before
+  disabling it. Queue buffers stay retained until the controller
+  acknowledges disable. The x86_64 `release` preset
+  selects `nvme = "m"` so the module can publish the root device before root
+  discovery. `cargo narf smoke nvme-module-block-smoke` exercises the polled
+  datapath in QEMU with the built-in PCI matches suppressed.
 
 ## 4. Invariants & safety properties
 
