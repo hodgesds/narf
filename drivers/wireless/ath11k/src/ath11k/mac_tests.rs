@@ -5380,7 +5380,10 @@ fn smoke_ath11k_mac_first_beacon_ps() -> TestResult {
             .position(|w| w == [0x2d, 26])
             .ok_or("HT capabilities IE")?;
         let ht_cap = u16::from_le_bytes([assoc[ht + 2], assoc[ht + 3]]);
-        ensure!((ht_cap >> 2) & 0x3 == 3, "SMPS disabled with power save off");
+        ensure!(
+            (ht_cap >> 2) & 0x3 == 3,
+            "SMPS disabled with power save off"
+        );
         w.lock()
             .events
             .push_back(mgmt_rx_event(6, 50, 2437, 0, &beacon_dtim(&BSSID, 0)));
