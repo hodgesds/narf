@@ -122,6 +122,8 @@ struct Disk {
     inode_writes: AtomicUsize,
     /// Fail every page write with EIO.
     fail: AtomicBool,
+    /// Fail every `->write_inode` with EIO.
+    fail_inode: AtomicBool,
 }
 
 impl Disk {
@@ -179,6 +181,7 @@ impl Fixture {
                 writes: AtomicUsize::new(0),
                 inode_writes: AtomicUsize::new(0),
                 fail: AtomicBool::new(false),
+                fail_inode: AtomicBool::new(false),
             }),
             knobs,
             base,
@@ -269,7 +272,14 @@ impl InodeWritebackOps for Node {
 
     fn write_inode<'a>(&'a self, _wbc: &'a WritebackControl) -> FsFuture<'a, ()> {
         self.disk.inode_writes.fetch_add(1, Ordering::AcqRel);
-        Box::pin(async { Ok(()) })
+        let fail = self.disk.fail_inode.load(Ordering::Acquire);
+        Box::pin(async move {
+            if fail {
+                Err(FsError::Io(narf_block::BlockError::IOError))
+            } else {
+                Ok(())
+            }
+        })
     }
 
     /// A store through a mapping moved the file's times (`page_mkwrite` →
@@ -1564,6 +1574,45 @@ fn smoke_writeback_error_is_reported_once() -> TestResult {
 kernel_test_in!(
     "filesystem/writeback",
     smoke_writeback_error_is_reported_once
+);
+
+/// A failed `->write_inode` in a background pass keeps the inode dirty
+/// and records the error for `fsync`/`syncfs`, exactly as a failed page
+/// write does. Clearing the dirty state let the pass lose a deferred
+/// inode and a later `fsync` report success over metadata that never
+/// reached the device.
+fn smoke_writeback_inode_error_is_kept_dirty_and_reported() -> TestResult {
+    let fx = Fixture::new("wb-test-inode-error");
+    let node = Node::new(&fx, 1);
+    node.note_mapped_store();
+    fx.disk.fail_inode.store(true, Ordering::Release);
+    poll(writeback::writeback_inodes_sb(&fx.bdi, WbReason::Sync));
+    if fx.disk.inode_writes.load(Ordering::Acquire) != 1 {
+        return TestResult::Fail("the background pass did not try to write the inode");
+    }
+    if node.wb.state() & I_DIRTY == 0 {
+        return TestResult::Fail("a failed write_inode left the inode clean");
+    }
+    let io = Err(FsError::Io(narf_block::BlockError::IOError));
+    if node.wb.check_errors() != io || node.wb.check_errors().is_err() {
+        return TestResult::Fail("fsync did not report the inode write error exactly once");
+    }
+    if fx.bdi.check_errors() != io || fx.bdi.check_errors().is_err() {
+        return TestResult::Fail("syncfs did not report the inode write error exactly once");
+    }
+    // Still dirty, so the next sync retries the inode write itself.
+    fx.disk.fail_inode.store(false, Ordering::Release);
+    if poll(writeback::sync_inode_metadata(&node.wb, true)) != Some(Ok(())) {
+        return TestResult::Fail("the retried inode write failed");
+    }
+    if fx.disk.inode_writes.load(Ordering::Acquire) != 2 || node.wb.state() & I_DIRTY != 0 {
+        return TestResult::Fail("the inode was not rewritten and cleaned by the retry");
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "filesystem/writeback",
+    smoke_writeback_inode_error_is_kept_dirty_and_reported
 );
 
 /// An integrity writeback that keeps hitting `OutOfMemory` gives up after
