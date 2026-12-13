@@ -822,6 +822,17 @@ kernel_test_in!("drivers/fs/btrfs", smoke_btrfs_last_unmount_commits);
 // ── Finding 8: superblock backup roots and uuid_tree_generation ─────
 
 fn smoke_btrfs_commit_updates_backup_roots() -> TestResult {
+    // Rotation overwrites the slot after the newest generation, never
+    // the newest itself — including when no slot holds the generation
+    // being replaced (a superblock recovered from a mirror or backup).
+    use crate::write::next_backup_slot;
+    if next_backup_slot(&[10, 11, 12, 13]) != 0
+        || next_backup_slot(&[13, 10, 11, 12]) != 1
+        || next_backup_slot(&[0, 0, 0, 0]) != 1
+        || next_backup_slot(&[7, 7, 3, 3]) != 1
+    {
+        return TestResult::Fail("backup slot rotation does not follow the newest generation");
+    }
     let dev = writable_sparse(FIXTURE_BGT_SPARSE);
     let vol = match mount_writable(dev.clone()) {
         Ok(v) if v.supports_writes() => v,
