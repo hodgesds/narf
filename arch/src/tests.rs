@@ -5990,6 +5990,172 @@ fn smoke_arch_xsave_avx512_evex_no_ud() -> TestResult {
 kernel_test_in!("arch/xsave", smoke_arch_xsave_avx512_evex_no_ud);
 
 #[cfg(target_arch = "x86_64")]
+fn smoke_arch_kernel_fpu_grant_matrix() -> TestResult {
+    // Pure grant logic: every refusal tier and the AVX-512
+    // all-or-nothing group, from register/mask snapshots alone.
+    use crate::x86_64::cr::CR4_OSXSAVE;
+    use crate::x86_64::kernel_fpu::{evaluate, Refusal, SaveKind, SimdLevel};
+    use crate::x86_64::sse::CR4_OSFXSR;
+    use crate::x86_64::xsave;
+
+    let full = xsave::XSAVE_X87
+        | xsave::XSAVE_SSE
+        | xsave::XSAVE_AVX
+        | xsave::XSAVE_AVX512_GROUP
+        | xsave::XSAVE_PKRU;
+    let cr4_all = CR4_OSFXSR | CR4_OSXSAVE;
+    if SimdLevel::Avx512.required_xcr0_mask()
+        != xsave::XSAVE_X87
+            | xsave::XSAVE_SSE
+            | xsave::XSAVE_AVX
+            | xsave::XSAVE_AVX512_OPMASK
+            | xsave::XSAVE_AVX512_ZMM_HI
+            | xsave::XSAVE_AVX512_HI16
+    {
+        return TestResult::Fail("AVX-512 required mask is not the full group");
+    }
+    for level in [SimdLevel::Sse, SimdLevel::Avx, SimdLevel::Avx512] {
+        if evaluate(level, 0, cr4_all, full) != Ok(SaveKind::Xsave) {
+            return TestResult::Fail("full XCR0 mask must grant every level via XSAVE");
+        }
+    }
+    // A partial AVX-512 group refuses Avx512 but still grants Avx.
+    let partial =
+        xsave::XSAVE_X87 | xsave::XSAVE_SSE | xsave::XSAVE_AVX | xsave::XSAVE_AVX512_OPMASK;
+    if evaluate(SimdLevel::Avx, 0, cr4_all, partial) != Ok(SaveKind::Xsave) {
+        return TestResult::Fail("partial AVX-512 group must still grant AVX");
+    }
+    if !matches!(
+        evaluate(SimdLevel::Avx512, 0, cr4_all, partial),
+        Err(Refusal::ComponentsNotEnabled { .. })
+    ) {
+        return TestResult::Fail("partial AVX-512 group must refuse AVX-512");
+    }
+    // No XSAVE tier: SSE via FXSAVE, wider levels refused.
+    if evaluate(SimdLevel::Sse, 0, CR4_OSFXSR, 0) != Ok(SaveKind::Fxsave) {
+        return TestResult::Fail("SSE must grant via FXSAVE without XSAVE");
+    }
+    if evaluate(SimdLevel::Avx512, 0, CR4_OSFXSR, full) != Err(Refusal::OsXsaveClear) {
+        return TestResult::Fail("AVX-512 without OSXSAVE must refuse as OsXsaveClear");
+    }
+    if evaluate(SimdLevel::Sse, 0, CR4_OSXSAVE, full) != Err(Refusal::OsFxsrClear) {
+        return TestResult::Fail("SSE without OSFXSR must refuse as OsFxsrClear");
+    }
+    // CR0.EM (bit 2) refuses every level before any other check.
+    if evaluate(SimdLevel::Sse, 1 << 2, cr4_all, full) != Err(Refusal::EmulationEnabled) {
+        return TestResult::Fail("CR0.EM must refuse SSE");
+    }
+    TestResult::Pass
+}
+#[cfg(target_arch = "x86_64")]
+kernel_test_in!("arch/kernel_fpu", smoke_arch_kernel_fpu_grant_matrix);
+
+#[cfg(target_arch = "x86_64")]
+fn smoke_arch_kernel_fpu_nesting_and_ts() -> TestResult {
+    // Live section: depth counts nesting, only the outermost section
+    // saves/restores, and CR0.TS returns to its entry state.
+    use crate::x86_64::cr::{read_cr0, CR0_TS};
+    use crate::x86_64::kernel_fpu::{self, SimdLevel};
+
+    if kernel_fpu::depth() != 0 || kernel_fpu::in_kernel_fpu() {
+        return TestResult::Fail("kernel-FPU depth nonzero outside a section");
+    }
+    if !kernel_fpu::available(SimdLevel::Sse) {
+        return TestResult::Skip("SSE section not grantable on this host");
+    }
+    // SAFETY: MOV from CR0 at CPL0; boot set CR4.OSFXSR.
+    let ts_before = unsafe { read_cr0() } & CR0_TS;
+    let nested = kernel_fpu::with_simd(SimdLevel::Sse, || {
+        let outer = kernel_fpu::depth();
+        let inner = kernel_fpu::with_simd(SimdLevel::Sse, kernel_fpu::depth);
+        (outer, inner, kernel_fpu::depth())
+    });
+    if nested != Ok((1, Ok(2), 1)) {
+        return TestResult::Fail("nested kernel-FPU depth did not count 1/2/1");
+    }
+    if kernel_fpu::depth() != 0 {
+        return TestResult::Fail("kernel-FPU depth did not unwind to zero");
+    }
+    // SAFETY: as above.
+    let ts_after = unsafe { read_cr0() } & CR0_TS;
+    if ts_after != ts_before {
+        return TestResult::Fail("kernel-FPU section changed CR0.TS");
+    }
+    TestResult::Pass
+}
+#[cfg(target_arch = "x86_64")]
+kernel_test_in!("arch/kernel_fpu", smoke_arch_kernel_fpu_nesting_and_ts);
+
+#[cfg(target_arch = "x86_64")]
+fn smoke_arch_kernel_fpu_preserves_ymm() -> TestResult {
+    // State preservation: a YMM value live before the section must
+    // survive a section that zeroes the register. Non-destructive:
+    // the surrounding live image is saved first and restored last.
+    use crate::x86_64::kernel_fpu::{self, SimdLevel};
+    use crate::x86_64::xsave;
+
+    if !kernel_fpu::available(SimdLevel::Avx) {
+        return TestResult::Skip("AVX section not grantable on this host");
+    }
+    let expected = [
+        0x00, 0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88, 0x99, 0xaa, 0xbb, 0xcc, 0xdd, 0xee,
+        0xff, 0xf0, 0xe1, 0xd2, 0xc3, 0xb4, 0xa5, 0x96, 0x87, 0x78, 0x69, 0x5a, 0x4b, 0x3c, 0x2d,
+        0x1e, 0x0f,
+    ];
+    let mut live = AlignedFpuArea([0u8; xsave::FPU_AREA_SIZE]);
+    let mut observed = [0u8; 32];
+    // SAFETY: boot enabled CR4.OSFXSR/OSXSAVE and the AVX XCR0
+    // component (available() just granted it); buffers are
+    // FPU_AREA_SIZE and 64-byte aligned. TS is cleared by
+    // materializing through the guard's own save path first: the
+    // outer with_simd section makes the register file safe to touch,
+    // and the pattern load/clobber/readback all happen inside it or
+    // inside a nested section.
+    let outcome = kernel_fpu::with_simd(SimdLevel::Avx, || {
+        // SAFETY: inside a granted AVX section; TS clear.
+        unsafe {
+            xsave::fpu_save(live.0.as_mut_ptr());
+            core::arch::asm!(
+                "vmovdqu ymm0, [{src}]",
+                src = in(reg) expected.as_ptr(),
+                out("ymm0") _,
+                options(nostack, preserves_flags),
+            );
+        }
+        let inner = kernel_fpu::with_simd(SimdLevel::Avx, || {
+            // SAFETY: inside a nested granted AVX section.
+            unsafe {
+                core::arch::asm!(
+                    "vpxor ymm0, ymm0, ymm0",
+                    out("ymm0") _,
+                    options(nomem, nostack, preserves_flags),
+                );
+            }
+        });
+        // SAFETY: still inside the outer section; read the register
+        // the nested section clobbered, then restore the live image.
+        unsafe {
+            core::arch::asm!(
+                "vmovdqu [{dst}], ymm0",
+                dst = in(reg) observed.as_mut_ptr(),
+                options(nostack, preserves_flags),
+            );
+            xsave::fpu_restore(live.0.as_ptr());
+        }
+        inner
+    });
+    if outcome != Ok(Ok(())) {
+        return TestResult::Fail("AVX kernel-FPU section was refused after available()");
+    }
+    if observed != expected {
+        return TestResult::Fail("nested kernel-FPU section did not preserve YMM0");
+    }
+    TestResult::Pass
+}
+#[cfg(target_arch = "x86_64")]
+kernel_test_in!("arch/kernel_fpu", smoke_arch_kernel_fpu_preserves_ymm);
+
+#[cfg(target_arch = "x86_64")]
 fn smoke_arch_pmu_version_implies_counters() -> TestResult {
     // Architectural PMU version >= 1 implies a non-zero number of
     // general-purpose counters per logical processor.

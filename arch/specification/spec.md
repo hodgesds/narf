@@ -903,6 +903,40 @@ pub mod xsave {
     pub fn avx512_enabled() -> bool;
     pub unsafe fn saved_avx512(buf: *const u8) -> bool;
 }
+
+#[cfg(target_arch = "x86_64")]
+pub mod kernel_fpu {
+    /// Widest FP/SIMD encoding class a kernel section may execute;
+    /// levels are cumulative (Sse < Avx < Avx512).
+    pub enum SimdLevel { Sse, Avx, Avx512 }
+    impl SimdLevel {
+        /// XCR0 components the level requires; the AVX-512 opmask /
+        /// ZMM_Hi256 / Hi16_ZMM group is all-or-nothing.
+        pub const fn required_xcr0_mask(self) -> u64;
+    }
+    /// Why a section was refused; the closure did not run.
+    pub enum Refusal {
+        EmulationEnabled,
+        OsFxsrClear,
+        OsXsaveClear,
+        ComponentsNotEnabled { required: u64, enabled: u64 },
+        NestedTooDeep,
+    }
+    /// Run `f` with the FP/SIMD register file free up to `level`,
+    /// preserving the interrupted image exactly (full enabled-mask
+    /// XSAVE/XRSTOR, FXSAVE tier for SSE without XSAVE).
+    /// Interrupts are masked for the section; nesting is counted
+    /// per CPU and only the outermost section saves/restores;
+    /// CR0.TS returns to its entry state.
+    pub fn with_simd<R>(level: SimdLevel, f: impl FnOnce() -> R)
+        -> Result<R, Refusal>;
+    /// Whether `with_simd` would grant `level` now (probe once and
+    /// cache the dispatch decision).
+    pub fn available(level: SimdLevel) -> bool;
+    pub fn enabled_mask() -> u64;
+    pub fn depth() -> u32;
+    pub fn in_kernel_fpu() -> bool;
+}
 ```
 
 ## 4. Invariants & safety properties
@@ -988,6 +1022,19 @@ pub mod xsave {
   the release-published XCR0 mask, and restores the resulting standard-format
   image with the same XRSTOR path as XSAVE.
   Callers must not reach around the HAL to raw `asm!`.
+- **Kernel SIMD use goes through `kernel_fpu::with_simd`.** The
+  kernel is soft-float; the only sanctioned way for kernel code to
+  execute FP/SIMD instructions is a granted section, which masks
+  interrupts (no preemption, migration, or same-CPU re-entry, so a
+  switch can never save kernel-clobbered registers as a user image),
+  saves/restores the full boot-enabled XSAVE mask (FXSAVE tier for
+  SSE on a no-XSAVE CPU), counts nesting per CPU with only the
+  outermost section saving, restores CR0.TS to its entry state so
+  the scheduler's lazy user-FPU protocol is untouched, and refuses
+  — without running the closure — any level whose CR0.EM /
+  CR4.OSFXSR / CR4.OSXSAVE / XCR0-component requirements are not
+  met. Sections are short and bounded, never entered from NMI, and
+  the closure must not sleep, block, or unwind across the boundary.
 - **CR0.TS transitions are fenced architecture operations.** `read_cr0`, the
   read-modify-write that sets TS, and `clts` carry the same compiler-fence
   discipline as other privileged state transitions. Callers may cache the

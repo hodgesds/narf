@@ -410,9 +410,7 @@ pub unsafe fn fpu_save(buf: *mut u8) {
         }
     } else {
         // SAFETY: buf ≥ 512 bytes, 16-byte aligned (64 ⊇ 16); CR4.OSFXSR set.
-        unsafe {
-            core::arch::asm!("fxsave [{p}]", p = in(reg) buf, options(nostack, preserves_flags));
-        }
+        unsafe { fxsave(buf) };
     }
 }
 
@@ -454,8 +452,35 @@ pub unsafe fn fpu_restore(buf: *const u8) {
         unsafe { xrstor(buf, mask) };
     } else {
         // SAFETY: buf is a valid FXSAVE image; CR4.OSFXSR set.
-        unsafe {
-            core::arch::asm!("fxrstor [{p}]", p = in(reg) buf, options(nostack, preserves_flags));
-        }
+        unsafe { fxrstor(buf) };
+    }
+}
+
+/// Legacy `FXSAVE` of the x87 + SSE state (512-byte image). The
+/// no-XSAVE tier of [`fpu_save`], exposed crate-internally for the
+/// kernel-FPU guard, which must select the save instruction from its
+/// own grant decision rather than the boot mask alone.
+///
+/// # Safety
+/// `buf` is at least 512 bytes and 16-byte aligned; `CR4.OSFXSR`
+/// set and `CR0.TS`/`CR0.EM` clear.
+#[inline]
+pub(crate) unsafe fn fxsave(buf: *mut u8) {
+    // SAFETY: caller-asserted buffer and control-register state.
+    unsafe {
+        core::arch::asm!("fxsave [{p}]", p = in(reg) buf, options(nostack, preserves_flags));
+    }
+}
+
+/// Legacy `FXRSTOR`; mirror of [`fxsave`].
+///
+/// # Safety
+/// `buf` was produced by a matching [`fxsave`]; `CR4.OSFXSR` set and
+/// `CR0.TS`/`CR0.EM` clear.
+#[inline]
+pub(crate) unsafe fn fxrstor(buf: *const u8) {
+    // SAFETY: caller-asserted image and control-register state.
+    unsafe {
+        core::arch::asm!("fxrstor [{p}]", p = in(reg) buf, options(nostack, preserves_flags));
     }
 }
