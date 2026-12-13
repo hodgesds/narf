@@ -480,3 +480,37 @@ kernel_test_in!(
     "drivers/wireless/iwlwifi/gen3/wowlan",
     smoke_gen3_wowlan_net_detect_scans_in_d3_and_reports_the_match
 );
+
+fn smoke_gen3_freeze_refuses_wowlan_and_suspends_cold() -> TestResult {
+    check(|| {
+        let guard =
+            gen3_station_tests::setup(gen3_station_tests::Case::Ty, true, None, None, Fault::None)?;
+        associated(&guard)?;
+        let device = guard.device();
+        device.wowlan.model_set_capable(Some(MVM));
+        device
+            .set_wowlan(Some(wake_config()))
+            .map_err(|_| "Gen3 freeze WoWLAN configuration refused")?;
+        let start = command_count();
+        // S4 freeze: WoWLAN must not arm even though it is configured
+        // and the station is associated; the cold quiesce/stop runs.
+        run(device.system_suspend_target(false), service)?
+            .map_err(|_| "Gen3 freeze suspend failed")?;
+        require(
+            !device.wowlan.in_d3()
+                && device.suspended.load(Ordering::Acquire)
+                && !device.link_up()
+                && d3_commands(start).is_empty(),
+            "freeze armed WoWLAN instead of suspending cold",
+        )?;
+        run(device.system_resume(), service)?.map_err(|_| "Gen3 freeze resume failed")?;
+        require(
+            !device.suspended.load(Ordering::Acquire) && !device.link_up(),
+            "freeze resume did not restart unassociated",
+        )
+    })
+}
+kernel_test_in!(
+    "drivers/wireless/iwlwifi/gen3/wowlan",
+    smoke_gen3_freeze_refuses_wowlan_and_suspends_cold
+);

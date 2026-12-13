@@ -13,12 +13,16 @@
 //! millisecond (the device's poller and vector upcalls keep running) until
 //! the work's result comes back.
 //!
-//! The work is the built-in non-WoWLAN path, as Linux runs it when no
-//! WoWLAN configuration is set: mac80211's quiesce leaves the BSS (cfg80211
-//! reports the locally generated disconnect), then `iwl_mld_mac80211_stop`
-//! / `iwl_mvm_mac_stop` stops the transport; resume restarts the firmware
+//! The work is the built-in path: with a WoWLAN configuration an
+//! associated station enters D3 on a suspend target (s2idle/S3);
+//! otherwise mac80211's quiesce leaves the BSS (cfg80211 reports the
+//! locally generated disconnect), then `iwl_mld_mac80211_stop` /
+//! `iwl_mvm_mac_stop` stops the transport; resume restarts the firmware
 //! through the radio's recovery owner (`ieee80211_reconfig`) and the
-//! station starts unassociated.
+//! station starts unassociated. The callback's target code
+//! (`module_pm::target`, ACPI numbering) selects this: S4 freeze
+//! refuses WoWLAN and always takes the cold path, as Linux freeze
+//! never arms it.
 //!
 //! SHUTDOWN does nothing: Linux's `iwl_pci_driver` has no `.shutdown`, and
 //! neither has the built-in driver.
@@ -59,7 +63,7 @@ pub(super) fn register(dev: u64) -> bool {
 
 /// One polled phase (`ath11k::ko_policy::PolledPm`'s contract): start it
 /// once, then report `IN_PROGRESS` until it finished.
-fn poll(event: u32) -> i32 {
+fn poll(event: u32, target: u32) -> i32 {
     {
         let mut phase = PHASE.lock();
         match *phase {
@@ -74,7 +78,9 @@ fn poll(event: u32) -> i32 {
     }
     let spawned = super::EXEC.spawn(async move {
         let rc = if event == SUSPEND {
-            suspend().await
+            // `module_pm::target` codes: 0 = s2idle, 3 = S3, 4 = S4.
+            // Only the suspend targets may arm WoWLAN.
+            suspend(matches!(target, 0 | 3)).await
         } else {
             resume().await
         };
@@ -98,20 +104,25 @@ fn poll(event: u32) -> i32 {
     }
 }
 
-extern "C" fn callback(_cookie: u64, event: u32, _target: u32) -> i32 {
+extern "C" fn callback(_cookie: u64, event: u32, target: u32) -> i32 {
     match event {
-        SUSPEND | RESUME => poll(event),
+        // An unknown suspend target is refused rather than guessed:
+        // arming WoWLAN for freeze would be the failure this prevents.
+        SUSPEND if !matches!(target, 0 | 3 | 4) => EINVAL,
+        SUSPEND | RESUME => poll(event, target),
         SHUTDOWN => 0,
         _ => EINVAL,
     }
 }
 
 /// The bound radio's suspend: 0 or a negative errno (`-EBUSY` retryable).
-async fn suspend() -> i32 {
-    if let Some(rc) = super::netdev::system_suspend().await {
+async fn suspend(wow_allowed: bool) -> i32 {
+    if let Some(rc) = super::netdev::system_suspend(wow_allowed).await {
         return rc;
     }
-    super::mvm_netdev::system_suspend().await.unwrap_or(0)
+    super::mvm_netdev::system_suspend(wow_allowed)
+        .await
+        .unwrap_or(0)
 }
 
 async fn resume() -> i32 {

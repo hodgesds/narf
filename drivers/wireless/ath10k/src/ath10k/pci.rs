@@ -468,6 +468,15 @@ static SUSPEND_PINNED: IrqSafeSpinLock<u8> = IrqSafeSpinLock::new(0);
 /// module build carries no WoWLAN, so its suspend is always this cold
 /// path and no wake source is armed.
 pub async fn suspend() -> Result<(), super::pm::SuspendError> {
+    suspend_target(narf_power::system_pm::SystemSleepState::S3).await
+}
+
+/// Target-aware [`suspend`]: S4 freeze (and S5) refuse WoWLAN and take
+/// the cold retire/park path; s2idle/S3 are unchanged.
+#[cfg(feature = "builtin")]
+pub async fn suspend_target(
+    target: narf_power::system_pm::SystemSleepState,
+) -> Result<(), super::pm::SuspendError> {
     let mut session = SESSION.lock().await;
     let facts = super::pm::Facts {
         device: CONTROLLER.lock().is_some(),
@@ -483,16 +492,19 @@ pub async fn suspend() -> Result<(), super::pm::SuspendError> {
     if let DriverSession::Radio(radio) = owner {
         // mac80211 with a WoWLAN configuration calls `ath10k_wow_op_suspend`
         // first; its failure ("return 1") falls back to the stop below.
-        if let Some(device) = super::interface::active_for(&radio.radio) {
-            if let Ok(Some((arming, holder))) = device.wow_suspend() {
-                crate::ath10k::platform::spawn(holder);
-                if let Ok(armed) = arming.armed().await {
-                    *WOW.lock() = Some(armed);
-                    let _ = writeln!(
-                        crate::ath10k::platform::Console,
-                        "  ath10k: suspended (WoWLAN armed)"
-                    );
-                    return Ok(());
+        // Freeze never arms WoWLAN: cold retire only.
+        if target.wowlan_allowed() {
+            if let Some(device) = super::interface::active_for(&radio.radio) {
+                if let Ok(Some((arming, holder))) = device.wow_suspend() {
+                    crate::ath10k::platform::spawn(holder);
+                    if let Ok(armed) = arming.armed().await {
+                        *WOW.lock() = Some(armed);
+                        let _ = writeln!(
+                            crate::ath10k::platform::Console,
+                            "  ath10k: suspended (WoWLAN armed)"
+                        );
+                        return Ok(());
+                    }
                 }
             }
         }

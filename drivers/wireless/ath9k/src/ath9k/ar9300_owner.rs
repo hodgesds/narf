@@ -1649,6 +1649,20 @@ async fn retire(o: &mut Owner) -> bool {
 /// `CONTROL` and reports Busy.
 #[cfg(feature = "builtin")]
 pub(super) fn pm_suspend() -> Result<(), narf_power::device_pm::DeviceSuspendError> {
+    pm_suspend_target(true)
+}
+
+/// Hibernation freeze/poweroff: WoW is refused (Linux freeze never
+/// arms it), so the AR9462 takes the cold retire/FULL_SLEEP path even
+/// with a WoWLAN configuration set. Idempotent across the freeze ->
+/// poweroff pair.
+#[cfg(feature = "builtin")]
+pub(super) fn pm_freeze() -> Result<(), narf_power::device_pm::DeviceSuspendError> {
+    pm_suspend_target(false)
+}
+
+#[cfg(feature = "builtin")]
+fn pm_suspend_target(wow_allowed: bool) -> Result<(), narf_power::device_pm::DeviceSuspendError> {
     use narf_power::device_pm::DeviceSuspendError;
     let _control = CONTROL.try_lock().ok_or(DeviceSuspendError::Busy)?;
     let Some(owner) = OWNER.lock().clone() else {
@@ -1656,6 +1670,10 @@ pub(super) fn pm_suspend() -> Result<(), narf_power::device_pm::DeviceSuspendErr
     };
     let mut o = owner.try_lock().ok_or(DeviceSuspendError::Busy)?;
     if o.removed {
+        return Ok(());
+    }
+    if o.suspended && !o.wow_sleeping {
+        // Already cold-suspended (freeze, then poweroff): nothing to redo.
         return Ok(());
     }
     if o.pinned {
@@ -1675,8 +1693,8 @@ pub(super) fn pm_suspend() -> Result<(), narf_power::device_pm::DeviceSuspendErr
     // mac80211 `ieee80211_suspend` -> `ath9k_suspend` with a WoWLAN
     // configuration, then `ath_pci_suspend` bypassed ("WOW is enabled").
     // Linux's `ret = 1` (no association, no trigger) and a failed arming
-    // fall back to the ordinary suspend below.
-    if wow_suspend(&mut o)? {
+    // fall back to the ordinary suspend below. Freeze refuses WoW.
+    if wow_allowed && wow_suspend(&mut o)? {
         return Ok(());
     }
     if let Some(station) = o.station.clone() {

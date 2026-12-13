@@ -147,8 +147,16 @@ struct SystemPm;
 #[cfg(feature = "builtin")]
 impl narf_power::system_pm::AsyncSystemPm for SystemPm {
     fn prepare_suspend<'a>(&'a self) -> narf_power::system_pm::SystemPmFuture<'a> {
-        alloc::boxed::Box::pin(async {
-            crate::cyw43439::interface::suspend_pcie()
+        self.prepare_suspend_target(narf_power::system_pm::SystemSleepState::S3)
+    }
+    /// S4 freeze (and S5) refuse WoWL and take the cold link-down
+    /// path; s2idle/S3 unchanged.
+    fn prepare_suspend_target<'a>(
+        &'a self,
+        target: narf_power::system_pm::SystemSleepState,
+    ) -> narf_power::system_pm::SystemPmFuture<'a> {
+        alloc::boxed::Box::pin(async move {
+            crate::cyw43439::interface::suspend_pcie_target(target.wowlan_allowed())
                 .await
                 .map_err(pm_error)
         })
