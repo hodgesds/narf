@@ -3647,7 +3647,7 @@ impl<B: BlockDevice + 'static> BtrfsVolume<B> {
                 };
                 if best
                     .as_ref()
-                    .is_none_or(|(_, current, _, _)| decoded.generation > current.generation)
+                    .is_none_or(|(_, current, _, _)| superblock_preferred(&decoded, current))
                 {
                     let start = format::SUPERBLOCK_DEV_ITEM_OFFSET;
                     let mut dev_item = [0u8; format::SUPERBLOCK_DEV_ITEM_SIZE];
@@ -3707,7 +3707,7 @@ impl<B: BlockDevice + 'static> BtrfsVolume<B> {
             }
             if selected
                 .as_ref()
-                .is_none_or(|(_, _, current, _)| candidate.generation > current.generation)
+                .is_none_or(|(_, _, current, _)| superblock_preferred(&candidate, current))
             {
                 selected = Some((candidate.devid, offset, candidate, flags));
             }
@@ -5917,17 +5917,37 @@ impl<B: BlockDevice + 'static> BtrfsVolume<B> {
     }
 }
 
+/// Whether superblock copy `candidate` supersedes `current` at mount: the
+/// newer generation wins, and at one generation the copy naming a tree-log
+/// wins. A log sync rewrites only the primary copy of each member, at the
+/// last commit's generation (`write_log_superblock`, Linux
+/// `write_all_supers(fs_info, 1)` from `btrfs_sync_log`), so a power cut
+/// between members leaves one member naming the log and another not, at the
+/// same generation. Picking the log-less copy by scan order would drop
+/// every fsync the log made durable; the log's blocks were flushed before
+/// the first log superblock went out, so replaying it is safe.
+pub(crate) fn superblock_preferred(candidate: &Superblock, current: &Superblock) -> bool {
+    candidate.generation > current.generation
+        || (candidate.generation == current.generation
+            && candidate.log_root != 0
+            && current.log_root == 0)
+}
+
 /// Compare the shared part of two member superblocks. The checksum and embedded
 /// dev_item fields are intentionally member-specific; every other decoded field
-/// must describe the same transaction before the array is safe to write.
-fn same_common_superblock(left: &Superblock, right: &Superblock) -> bool {
+/// must describe the same transaction before the array is safe to write. The
+/// log pointer is the one exception: an interrupted log sync leaves it set
+/// on some members and clear on others at one generation (see
+/// [`superblock_preferred`]), and the replay commit that follows rewrites
+/// every member's superblock, healing the difference. Counting it as an
+/// inconsistency instead made the filesystem degraded — read-only, log
+/// unreplayed — for exactly the crash the log exists to survive.
+pub(crate) fn same_common_superblock(left: &Superblock, right: &Superblock) -> bool {
     left.fsid == right.fsid
         && left.magic == right.magic
         && left.generation == right.generation
         && left.root == right.root
         && left.chunk_root == right.chunk_root
-        && left.log_root == right.log_root
-        && left.log_root_level == right.log_root_level
         && left.total_bytes == right.total_bytes
         && left.bytes_used == right.bytes_used
         && left.num_devices == right.num_devices

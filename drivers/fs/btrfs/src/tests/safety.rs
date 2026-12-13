@@ -655,6 +655,46 @@ fn smoke_btrfs_root_admin_refused_read_only() -> TestResult {
 }
 kernel_test_in!("drivers/fs/btrfs", smoke_btrfs_root_admin_refused_read_only);
 
+/// At one generation the superblock copy naming a tree-log supersedes a
+/// log-less copy, in either scan order, and the log pointer alone does not
+/// make two members inconsistent: a log sync writes primaries member by
+/// member at the commit's generation, so a power cut between members
+/// leaves exactly that split, and mount must replay the log rather than
+/// drop it or refuse writes as degraded.
+fn smoke_btrfs_log_superblock_wins_generation_tie() -> TestResult {
+    use crate::volume::{same_common_superblock, superblock_preferred};
+    let dev = writable_sparse(FIXTURE_MANYFILES_SPARSE);
+    let vol = match mount_writable(dev) {
+        Ok(v) => v,
+        _ => return TestResult::Fail("manyfiles fixture did not mount writable"),
+    };
+    let plain = vol.superblock();
+    let mut logged = plain.clone();
+    logged.log_root = 0x10_0000;
+    logged.log_root_level = 0;
+    if !superblock_preferred(&logged, &plain) || superblock_preferred(&plain, &logged) {
+        return TestResult::Fail("the log copy does not win the generation tie");
+    }
+    if !same_common_superblock(&logged, &plain) {
+        return TestResult::Fail("a log-only difference counts as inconsistent members");
+    }
+    let mut newer = plain.clone();
+    newer.generation += 1;
+    if !superblock_preferred(&newer, &logged) || superblock_preferred(&logged, &newer) {
+        return TestResult::Fail("a newer generation does not win over a log copy");
+    }
+    let mut diverged = logged.clone();
+    diverged.bytes_used += 4096;
+    if same_common_superblock(&diverged, &plain) {
+        return TestResult::Fail("a real divergence counts as consistent members");
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "drivers/fs/btrfs",
+    smoke_btrfs_log_superblock_wins_generation_tie
+);
+
 // ── Finding 5: no chunk growth on a production root; dev size cap ───
 
 fn smoke_btrfs_root_rw_never_grows() -> TestResult {
