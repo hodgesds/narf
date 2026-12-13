@@ -252,3 +252,86 @@ kernel_test_in!(
     "drivers/fs/btrfs",
     smoke_btrfs_commit_cost_tracks_change_not_tree_size
 );
+
+/// A mass delete commits as it goes, in bounded transactions, rather
+/// than accumulating one batch until the metadata reserve or the
+/// commit interval stops it: staging snapshots the batch's COW state
+/// and the commit freezes the transaction while it records the batch,
+/// so an unbounded batch makes each unlink slower than the last and
+/// the eventual commit long enough to look like a hang (Linux
+/// throttles delayed refs the same way). The files are gone, and the
+/// filesystem still writes, afterwards.
+fn smoke_btrfs_mass_delete_commits_in_bounded_batches() -> TestResult {
+    const FILES: usize = 2600;
+    let vol = match mount_writable(writable_sparse(FIXTURE_TALL_SPARSE)) {
+        Ok(v) => v,
+        Err(_) => return TestResult::Fail("mass-delete fixture did not mount"),
+    };
+    if poll_once(vol.switch_to_subvol(&crate::volume::Subvol::Name("@".into())))
+        .is_none_or(|r| r.is_err())
+    {
+        return TestResult::Fail("subvol @ did not resolve");
+    }
+    for kind in [
+        format::BLOCK_GROUP_DATA,
+        format::BLOCK_GROUP_DATA,
+        format::BLOCK_GROUP_METADATA,
+        format::BLOCK_GROUP_METADATA,
+    ] {
+        if !matches!(
+            poll_once(crate::write::alloc_chunk(&vol, kind)),
+            Some(Ok(()))
+        ) {
+            return TestResult::Fail("mass-delete: chunk allocation failed");
+        }
+    }
+    let dir = match poll_once(vol.root().mkdir("mass")) {
+        Some(Ok(dir)) => dir,
+        _ => return TestResult::Fail("mass-delete: mkdir failed"),
+    };
+    for i in 0..FILES {
+        let file = match poll_once(dir.create(&alloc::format!("f{i}"))) {
+            Some(Ok(file)) => file,
+            _ => return TestResult::Fail("mass-delete: create failed"),
+        };
+        if !matches!(poll_once(file.write(0, &[0x6d; 4096])), Some(Ok(4096))) {
+            return TestResult::Fail("mass-delete: write failed");
+        }
+    }
+    if !matches!(poll_once(vol.sync_to_disk()), Some(Ok(()))) {
+        return TestResult::Fail("mass-delete: could not commit the files");
+    }
+    let before = vol.committed_generation();
+    for i in 0..FILES {
+        if !matches!(poll_once(dir.unlink(&alloc::format!("f{i}"))), Some(Ok(()))) {
+            return TestResult::Fail("mass-delete: unlink failed");
+        }
+    }
+    // Commits happened during the delete, not only at the sync below:
+    // no single transaction carried the whole tree away.
+    if vol.committed_generation() < before + 2 {
+        return TestResult::Fail("mass-delete: one transaction carried the whole delete");
+    }
+    if !matches!(poll_once(vol.sync_to_disk()), Some(Ok(()))) {
+        return TestResult::Fail("mass-delete: final sync failed");
+    }
+    for i in [0, FILES / 2, FILES - 1] {
+        if !matches!(
+            poll_once(dir.lookup_async(&alloc::format!("f{i}"))),
+            Some(Err(_))
+        ) {
+            return TestResult::Fail("mass-delete: a deleted file is still there");
+        }
+    }
+    if !matches!(poll_once(dir.create("after")), Some(Ok(_)))
+        || !matches!(poll_once(vol.sync_to_disk()), Some(Ok(())))
+    {
+        return TestResult::Fail("mass-delete: the filesystem stopped writing");
+    }
+    TestResult::Pass
+}
+
+kernel_test_in!(
+    "drivers/fs/btrfs",
+    smoke_btrfs_mass_delete_commits_in_bounded_batches
+);
