@@ -390,7 +390,7 @@ fn smoke_brcmstb_enumerate_and_bridge() -> TestResult {
     // window 0xc0000000..=0xffffffff, command MEM|BUS_MASTER.
     if fake.regs[0x18 / 4] != 0x0001_0100
         || fake.regs[0x20 / 4] != 0xfff0_c000
-        || fake.regs[0x04 / 4] & 0x6 != 0x6
+        || fake.regs[1] & 0x6 != 0x6 // command register, offset 0x04
     {
         return TestResult::Fail("bridge header programming mismatch");
     }
