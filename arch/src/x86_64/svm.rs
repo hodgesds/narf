@@ -2293,6 +2293,20 @@ fn emulate_msr(vmcb: &mut Vmcb, vcpu: &mut Vcpu, write: bool) -> bool {
 /// MSR/CPUID policy is whitelist, and unknown exits surface
 /// verbatim instead of being emulated by guesswork.
 pub fn dispatch_exit(vmcb: &mut Vmcb, vcpu: &mut Vcpu, memslot: &Memslot) -> Dispatch {
+    dispatch_exit_with(vmcb, vcpu, &|gpa| memslot.contains(gpa))
+}
+
+/// [`dispatch_exit`] against a multi-slot memslot set:
+/// `in_memslot` answers whether a guest-physical address is
+/// backed by RAM (any installed slot). The KVM backend
+/// (`virt/src/backend.rs`) passes its registry lookup so an
+/// NPF in a hole between two slots is MMIO, never
+/// misclassified as an in-RAM fault by a bounding range.
+pub fn dispatch_exit_with(
+    vmcb: &mut Vmcb,
+    vcpu: &mut Vcpu,
+    in_memslot: &dyn Fn(u64) -> bool,
+) -> Dispatch {
     let exit_code = vmcb.control.exit_code;
     let info1 = vmcb.control.exit_info_1;
     let info2 = vmcb.control.exit_info_2;
@@ -2312,7 +2326,7 @@ pub fn dispatch_exit(vmcb: &mut Vmcb, vcpu: &mut Vcpu, memslot: &Memslot) -> Dis
         }
         ExitReason::Npf => {
             let npf = decode_npf(info1, info2);
-            if memslot.contains(npf.gpa) {
+            if in_memslot(npf.gpa) {
                 vcpu.state = VcpuState::Faulted;
                 Dispatch::Exit(Exit::NpfInMemslot(npf))
             } else {

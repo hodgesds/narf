@@ -197,6 +197,13 @@ impl MemslotRegistry {
             .find(|s| s.slot == slot)
     }
 
+    /// Iterate the installed slots. The backend's EPT/NPT
+    /// sync diffs this against its applied set before every
+    /// guest entry.
+    pub fn iter(&self) -> impl Iterator<Item = &Memslot> {
+        self.entries.iter().map(|e| &e.slot)
+    }
+
     pub fn lookup_gpa(&self, gpa: u64) -> Option<&Memslot> {
         self.entries
             .iter()
