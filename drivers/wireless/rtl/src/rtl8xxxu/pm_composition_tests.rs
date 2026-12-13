@@ -499,3 +499,50 @@ kernel_test_in!(
     "drivers/wireless/rtl8xxxu/runtime_pm",
     smoke_rtl8188eu_pm_failed_native_bulk_stop_retains_original_receive_receipt
 );
+
+fn system_sleep_cycle() -> Result<(), &'static str> {
+    let h = Harness::new(false)?;
+    h.request(true)?;
+    h.settle()?;
+    h.join()?;
+    // System-sleep prepare is the administrative park: association and
+    // keys retired, radio powered off, admission closed.
+    drive(h.device.system_park())?.map_err(|_| "PM system park")?;
+    ensure!(
+        h.parked() && send_pm(&[0; 60], narf_net::TxMeta::default()).is_err(),
+        "PM system park did not retire the station and power off"
+    );
+    // A second prepare is a no-op; an administrative DOWN recorded
+    // during sleep supersedes the pre-sleep UP, so resume stays parked.
+    drive(h.device.system_park())?.map_err(|_| "PM repeated system park")?;
+    h.request(false)?;
+    drive(h.device.system_resume())?.map_err(|_| "PM system resume staying DOWN")?;
+    h.settle()?;
+    ensure!(
+        h.parked(),
+        "PM resume woke a radio the operator took DOWN during sleep"
+    );
+    // UP, sleep, resume: fresh init back to a receiving radio with no
+    // association carried over, then a fresh join works.
+    h.request(true)?;
+    h.settle()?;
+    drive(h.device.system_park())?.map_err(|_| "PM second system park")?;
+    ensure!(h.parked(), "PM second system park did not park");
+    drive(h.device.system_resume())?.map_err(|_| "PM system resume wake")?;
+    ensure!(
+        h.firmware.status().stage == FirmwareStage::Receiving && !h.device.link_up(),
+        "PM resume did not fresh-init an unassociated radio"
+    );
+    h.join()?;
+    h.request(false)?;
+    h.settle()?;
+    ensure!(h.parked(), "PM system-sleep cleanup did not park");
+    Ok(())
+}
+fn smoke_rtl8188eu_pm_system_sleep_park_and_fresh_resume() -> TestResult {
+    system_sleep_cycle().map_or_else(TestResult::Fail, |_| TestResult::Pass)
+}
+kernel_test_in!(
+    "drivers/wireless/rtl8xxxu/runtime_pm",
+    smoke_rtl8188eu_pm_system_sleep_park_and_fresh_resume
+);

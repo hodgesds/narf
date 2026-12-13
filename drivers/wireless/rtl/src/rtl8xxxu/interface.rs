@@ -403,9 +403,16 @@ impl<C: ControlIo, B: PacketIo, E: Environment> Device<C, B, E> {
         progress
     }
 }
+type PmFuture<'a> =
+    core::pin::Pin<Box<dyn core::future::Future<Output = Result<(), WirelessError>> + Send + 'a>>;
 trait Endpoint: Send + Sync {
     fn send(&self, bytes: &[u8], meta: crate::platform::net::TxMeta) -> Result<(), ()>;
     fn drain(&self) -> bool;
+    fn system_park(self: Arc<Self>) -> PmFuture<'static>;
+    fn system_resume(self: Arc<Self>) -> PmFuture<'static>;
+    /// Disconnect: close admission terminally, return the netdev name
+    /// for registry withdrawal.
+    fn withdraw(&self) -> String;
 }
 impl<C: ControlIo + 'static, B: PacketIo + 'static, E: Environment + 'static> Endpoint
     for Device<C, B, E>
@@ -416,9 +423,56 @@ impl<C: ControlIo + 'static, B: PacketIo + 'static, E: Environment + 'static> En
     fn drain(&self) -> bool {
         Device::drain(self)
     }
+    fn system_park(self: Arc<Self>) -> PmFuture<'static> {
+        Box::pin(async move { Device::system_park(&self).await })
+    }
+    fn system_resume(self: Arc<Self>) -> PmFuture<'static> {
+        Box::pin(async move { Device::system_resume(&self).await })
+    }
+    fn withdraw(&self) -> String {
+        self.close();
+        self.name.clone()
+    }
 }
 static ACTIVE: IrqSafeSpinLock<Option<Arc<dyn Endpoint>>> = IrqSafeSpinLock::new(None);
 static CLAIMED: AtomicBool = AtomicBool::new(false);
+/// The USB function (controller, slot) the claim belongs to, built in:
+/// a disconnect of any other dongle must not withdraw this station.
+#[cfg(feature = "builtin")]
+static ACTIVE_IDENTITY: IrqSafeSpinLock<Option<(u8, u8)>> = IrqSafeSpinLock::new(None);
+
+/// System-sleep prepare of the published RTL8188EU station, if any
+/// (`system_sleep.rs` fan-out).
+pub(crate) async fn system_park_active() -> Result<(), WirelessError> {
+    match ACTIVE.lock().clone() {
+        Some(active) => active.system_park().await,
+        None => Ok(()),
+    }
+}
+/// Paired resume of the published RTL8188EU station, if it is still
+/// bound (a re-enumeration disconnect withdraws it first, and the fresh
+/// probe publishes a new DOWN netdev instead).
+pub(crate) async fn system_resume_active() -> Result<(), WirelessError> {
+    match ACTIVE.lock().clone() {
+        Some(active) => active.system_resume().await,
+        None => Ok(()),
+    }
+}
+/// USB disconnect of `(controller, slot)`: if the claim is that
+/// function's, withdraw the station and release the singleton so a
+/// re-probe (replug or sleep re-enumeration) attaches fresh. Returns
+/// the netdev name to unregister, if one was published. The caller
+/// removes the `DEVICES` entry first, so an attach still in flight
+/// fails its publication check instead of publishing a stale station.
+#[cfg(feature = "builtin")]
+pub(crate) fn withdraw_active(controller: u8, slot_id: u8) -> Option<String> {
+    if *ACTIVE_IDENTITY.lock() != Some((controller, slot_id)) {
+        return None;
+    }
+    *ACTIVE_IDENTITY.lock() = None;
+    CLAIMED.store(false, Ordering::Release);
+    ACTIVE.lock().take().map(|active| active.withdraw())
+}
 fn send(bytes: &[u8], meta: crate::platform::net::TxMeta) -> Result<(), ()> {
     let active = ACTIVE.lock().clone().ok_or(())?;
     active.send(bytes, meta)
@@ -474,6 +528,7 @@ pub async fn wait_attach(
         if firmware.status().stage != super::firmware_transport::Stage::RadioReady
             || firmware.calibration().is_none()
             || CLAIMED.load(Ordering::Acquire)
+            || !super::still_bound(&firmware)
         {
             return Err(service_runtime::Error::State);
         }
@@ -534,6 +589,11 @@ pub async fn attach(
     CLAIMED
         .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
         .map_err(|_| service_runtime::Error::State)?;
+    #[cfg(feature = "builtin")]
+    {
+        *ACTIVE_IDENTITY.lock() = Some((usb.controller().id(), usb.slot_id()));
+    }
+    let _bound = firmware.clone();
     let mut receiver =
         Receiver::new(firmware, UsbIo::new(usb), receive).map_err(service_runtime::Error::Radio)?;
     crate::future_heap::build(|| receiver.prepare_profile(profile))
@@ -552,6 +612,12 @@ pub async fn attach(
     let device = Arc::new(Device::from_boxed_service(name, service));
     #[cfg(feature = "builtin")]
     {
+        // A disconnect during attach removed the DEVICES entry (and
+        // released the claim): never publish the stale station.
+        if !super::still_bound(&_bound) {
+            device.close();
+            return Err(service_runtime::Error::State);
+        }
         crate::platform::net::registry()
             .register(&authority, Registered(device.clone()))
             .map_err(|_| service_runtime::Error::Profile)?;
@@ -580,7 +646,9 @@ pub async fn attach(
     crate::watchdog_work::start(&device, WATCHDOG_MS);
     let worker = device.clone();
     crate::platform::scheduler::spawn(async move {
-        loop {
+        // A withdrawn/terminal station releases its worker so a
+        // re-probe does not accumulate dead owners.
+        while !worker.failed.load(Ordering::Acquire) {
             worker.drain();
             worker.maintain().await;
             crate::platform::time::sleep_cycles(crate::platform::time::wall::ns_to_cycles(

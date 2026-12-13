@@ -1863,6 +1863,14 @@ cold park/wake above and accepted by the native software gates);
 LPS/IPS/WoWLAN/USB autosuspend/LPM
 are inapplicable to this family; RTL8192EU/RTL8723BU follow the same
 start/stop/park path through the gen2 composition above.
+System sleep follows the Linux forced-unbind story: the family registers
+an async system-PM hook whose prepare is that administrative cold park
+for every target (s2idle/S3/S4 freeze; no WoWLAN exists to arm) and
+whose resume is the fresh-init wake restoring the pre-sleep IFF_UP
+state, while a USB disconnect (replug or sleep re-enumeration) removes
+the DEVICES entry, withdraws the station and netdev and releases the
+attach singleton so the fresh probe attaches a new DOWN netdev. No
+association or key survives either path.
 The repository's matched8821CU/8822BU profiles need the actual upstream
 `rtw88/rtw8821cu.c`/`rtw8822bu.c` USB transport and C21/C22B radio semantics;
 EU descriptor/register helpers cannot establish those VHT runtimes. The
