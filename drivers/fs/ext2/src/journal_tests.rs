@@ -1715,3 +1715,87 @@ kernel_test_in!(
     "drivers/fs/ext2/journal",
     smoke_ext4_ordered_commit_waits_inflight_data
 );
+
+/// A mass delete must not drain every queued orphan into one
+/// transaction: a transaction already at its limit commits before
+/// the drain, releases commit between themselves when they refill
+/// it, and an aged transaction commits at the next operation even
+/// if kjournald2's timer was starved by the deleter retaking the
+/// lock. Without the commit-before-drain, the eviction below is
+/// checkpointed by the same commit as the filler that filled the
+/// transaction; with it, the eviction lands in the next transaction
+/// and only the aged commit checkpoints it.
+fn smoke_ext4_orphan_drain_commits_between_transactions() -> TestResult {
+    let mut image = ext3_image(false, 1, 0x8000 | 0o600);
+    empty_log(&mut image);
+    for bit in 0..28usize {
+        image[3 * FS_BS + bit / 8] |= 1 << (bit % 8);
+    }
+    for bit in 0..12usize {
+        image[4 * FS_BS + bit / 8] |= 1 << (bit % 8);
+    }
+    put_le32(&mut image, 1024 + 12, 100); // s_free_blocks_count
+    put_le32(&mut image, 1024 + 16, 20); // s_free_inodes_count
+    put_le16(&mut image, 2 * FS_BS + 12, 100); // bg_free_blocks_count
+    put_le16(&mut image, 2 * FS_BS + 14, 20); // bg_free_inodes_count
+    let device = RamBlockDevice::from_image(512, image);
+    let Ok(volume) = run(Ext2Volume::mount(device.clone(), DomainId::DRIVER_0)) else {
+        return TestResult::Fail("mount failed");
+    };
+    if !volume.journaling() {
+        return TestResult::Fail("a read-write mount must journal");
+    }
+    volume.__test_set_transaction_limit(8);
+    let root = volume.root();
+    let Ok(file) = run(root.create("victim")) else {
+        return TestResult::Fail("create failed");
+    };
+    if run(file.write(0, b"victim-data")).is_err() || run(root.unlink("victim")).is_err() {
+        return TestResult::Fail("write or unlink failed");
+    }
+    // The last reference drops: the orphan queues for the next
+    // inode update. Inode 13 is the first the allocator hands out
+    // over the bitmap above (bit 12 of the inode bitmap).
+    drop(file);
+    let victim_bit = |img: &[u8]| img[4 * FS_BS + 1] & (1 << 4) != 0;
+    if !victim_bit(&device.snapshot()) {
+        return TestResult::Fail("the orphan inode must start allocated on the device");
+    }
+    // Fill the running transaction past its limit with distinct
+    // metadata blocks.
+    let filler = vec![0x5Au8; FS_BS];
+    for block in 60..68u64 {
+        if run(volume.write_block(block, &filler)).is_err() {
+            return TestResult::Fail("filler journal write failed");
+        }
+    }
+    if device.snapshot()[60 * FS_BS..61 * FS_BS] == filler[..] {
+        return TestResult::Fail("filler reached the device before any commit");
+    }
+    // The next operation commits the full transaction first, then
+    // drains the orphan into a fresh one.
+    let guard = run(volume.lock_inode_updates());
+    let img = device.snapshot();
+    if img[60 * FS_BS..61 * FS_BS] != filler[..] {
+        return TestResult::Fail("the full transaction must commit before the drain");
+    }
+    if !victim_bit(&img) || !volume.has_running_blocks() {
+        return TestResult::Fail(
+            "the orphan eviction must land in the next transaction, not the full one",
+        );
+    }
+    drop(guard);
+    // Aged past the commit interval with the timer starved: the
+    // next operation commits it itself.
+    volume.__test_age_journal();
+    let guard = run(volume.lock_inode_updates());
+    if victim_bit(&device.snapshot()) || volume.has_running_blocks() {
+        return TestResult::Fail("an aged transaction must commit at the next operation");
+    }
+    drop(guard);
+    TestResult::Pass
+}
+kernel_test_in!(
+    "drivers/fs/ext2/journal",
+    smoke_ext4_orphan_drain_commits_between_transactions
+);
