@@ -1,0 +1,440 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
+//! Fixture smokes: property tag encode/decode against the Linux
+//! tag layouts, the mailbox protocol state machine against a
+//! register model, and DT discovery against a Pi 4 shaped tree
+//! (Linux `bcm283x.dtsi` / `bcm2711.dtsi` node values).
+
+use alloc::collections::VecDeque;
+use alloc::sync::Arc;
+use alloc::vec::Vec;
+
+use narf_firmware_fdt::pci::tests::{build_rooted, TreeNode};
+use narf_kernel_test::{kernel_test_in, TestResult};
+use narf_lib::sync::IrqSafeSpinLock;
+
+use super::*;
+
+/// A mailbox register model: status bits derive from a scripted
+/// transmit-full countdown and a reply queue. Writing
+/// `MAIL1_WRT` optionally enqueues the echo reply a firmware
+/// would send, optionally preceded by scripted strays.
+#[derive(Debug)]
+struct Model {
+    inner: IrqSafeSpinLock<ModelInner>,
+}
+
+#[derive(Debug, Default)]
+struct ModelInner {
+    /// `MAIL1_STA` reads reporting FULL before clearing.
+    tx_full_reads: u32,
+    /// Replies waiting in mailbox 0.
+    replies: VecDeque<u32>,
+    /// Strays to enqueue ahead of the echo reply.
+    strays: Vec<u32>,
+    /// Whether a write enqueues its echo reply.
+    auto_reply: bool,
+    /// Every `(offset, value)` write, in order.
+    writes: Vec<(usize, u32)>,
+    /// Last config-register write.
+    config: u32,
+}
+
+impl Model {
+    fn new() -> Arc<Self> {
+        Arc::new(Self {
+            inner: IrqSafeSpinLock::new(ModelInner::default()),
+        })
+    }
+}
+
+struct Shared(Arc<Model>);
+
+impl MboxIo for Shared {
+    fn read32(&self, off: usize) -> u32 {
+        let mut inner = self.0.inner.lock();
+        match off {
+            MAIL1_STA => {
+                if inner.tx_full_reads > 0 {
+                    inner.tx_full_reads -= 1;
+                    STATUS_FULL
+                } else {
+                    0
+                }
+            }
+            MAIL0_STA => {
+                if inner.replies.is_empty() {
+                    STATUS_EMPTY
+                } else {
+                    0
+                }
+            }
+            MAIL0_RD => inner.replies.pop_front().unwrap_or(0),
+            MAIL0_CNF => inner.config,
+            _ => 0,
+        }
+    }
+
+    fn write32(&self, off: usize, val: u32) {
+        let mut inner = self.0.inner.lock();
+        inner.writes.push((off, val));
+        match off {
+            MAIL1_WRT => {
+                if inner.auto_reply {
+                    let strays = core::mem::take(&mut inner.strays);
+                    inner.replies.extend(strays);
+                    inner.replies.push_back(val);
+                }
+            }
+            MAIL0_CNF => inner.config = val,
+            _ => {}
+        }
+    }
+}
+
+fn smoke_mbox_tag_encode() -> TestResult {
+    // Clock rate query + framebuffer mode/allocate in one buffer,
+    // the bare-metal bring-up shape. Words pinned exactly: header,
+    // tag headers (value size = max(request, response)), values,
+    // end tag.
+    let mut words = [0u32; 40];
+    let used = {
+        let mut buf = match PropertyBuffer::new(&mut words) {
+            Ok(b) => b,
+            Err(_) => return TestResult::Fail("buffer rejected"),
+        };
+        if buf.get_clock_rate(ClockId::Uart).is_err()
+            || buf.framebuffer_set_physical(1920, 1080).is_err()
+            || buf.framebuffer_set_virtual(1920, 1080).is_err()
+            || buf.framebuffer_set_depth(32).is_err()
+            || buf.framebuffer_allocate(4096).is_err()
+            || buf.framebuffer_get_pitch().is_err()
+        {
+            return TestResult::Fail("tag push failed");
+        }
+        buf.finish()
+    };
+    let expect: [u32; 31] = [
+        31 * 4,
+        STATUS_REQUEST,
+        tag::GET_CLOCK_RATE,
+        8,
+        4,
+        2, // UART clock id; the rate itself is never hardcoded
+        0,
+        tag::FRAMEBUFFER_SET_PHYSICAL_WIDTH_HEIGHT,
+        8,
+        8,
+        1920,
+        1080,
+        tag::FRAMEBUFFER_SET_VIRTUAL_WIDTH_HEIGHT,
+        8,
+        8,
+        1920,
+        1080,
+        tag::FRAMEBUFFER_SET_DEPTH,
+        4,
+        4,
+        32,
+        tag::FRAMEBUFFER_ALLOCATE,
+        8,
+        4,
+        4096,
+        0,
+        tag::FRAMEBUFFER_GET_PITCH,
+        4,
+        0,
+        0,
+        TAG_END,
+    ];
+    if used != 31 || words[..31] != expect {
+        return TestResult::Fail("encoded buffer mismatch");
+    }
+    // Set-clock-rate carries the skip-turbo word.
+    let mut words = [0u32; 12];
+    let used = {
+        let mut buf = PropertyBuffer::new(&mut words).unwrap();
+        if buf
+            .set_clock_rate(ClockId::Emmc2, 200_000_000, true)
+            .is_err()
+        {
+            return TestResult::Fail("set clock rate push failed");
+        }
+        buf.finish()
+    };
+    if used != 9
+        || words[2] != tag::SET_CLOCK_RATE
+        || words[3] != 12
+        || words[4] != 12
+        || words[5..8] != [12, 200_000_000, 1]
+        || words[8] != TAG_END
+    {
+        return TestResult::Fail("set clock rate encoding mismatch");
+    }
+    // A buffer too small for the tag plus end tag is refused,
+    // not truncated.
+    let mut tiny = [0u32; 6];
+    let mut buf = PropertyBuffer::new(&mut tiny).unwrap();
+    if buf.get_clock_rate(ClockId::Core) != Err(Error::BufferTooSmall) {
+        return TestResult::Fail("oversized tag accepted");
+    }
+    // Clock ids round-trip; unmodelled ids do not decode.
+    if ClockId::from_raw(1) != Some(ClockId::Emmc)
+        || ClockId::from_raw(12) != Some(ClockId::Emmc2)
+        || ClockId::from_raw(0).is_some()
+        || ClockId::from_raw(15).is_some()
+    {
+        return TestResult::Fail("clock id decode mismatch");
+    }
+    TestResult::Pass
+}
+kernel_test_in!("drivers/platform/bcm2835_mbox", smoke_mbox_tag_encode);
+
+/// Simulate the firmware answering `words` in place: success
+/// code, per-tag response bit + length, and the value words the
+/// caller patches in before calling.
+fn firmware_answer(words: &mut [u32]) {
+    words[1] = STATUS_SUCCESS;
+    let mut at = 2;
+    while words[at] != TAG_END {
+        let buf_size = words[at + 1];
+        words[at + 2] = TAG_RESPONSE_BIT | buf_size;
+        at += 3 + (buf_size / 4) as usize;
+    }
+}
+
+fn smoke_mbox_tag_decode() -> TestResult {
+    let mut words = [0u32; 40];
+    let used = {
+        let mut buf = PropertyBuffer::new(&mut words).unwrap();
+        let _ = buf.get_clock_rate(ClockId::Uart);
+        let _ = buf.framebuffer_allocate(4096);
+        let _ = buf.framebuffer_get_pitch();
+        buf.finish()
+    };
+    // Unprocessed buffer: still the request code.
+    if decode_clock_rate(&words[..used], tag::GET_CLOCK_RATE, ClockId::Uart)
+        != Err(Error::NotProcessed)
+    {
+        return TestResult::Fail("request buffer decoded as response");
+    }
+    // Firmware values: UART rate as reported (fixture value, not
+    // a claim about hardware), framebuffer base/size, pitch.
+    words[6] = 48_000_000;
+    words[10] = 0x3c00_0000;
+    words[11] = 1920 * 1080 * 4;
+    words[15] = 1920 * 4;
+    firmware_answer(&mut words[..used]);
+    if decode_clock_rate(&words[..used], tag::GET_CLOCK_RATE, ClockId::Uart) != Ok(48_000_000) {
+        return TestResult::Fail("clock rate decode mismatch");
+    }
+    if decode_clock_rate(&words[..used], tag::GET_CLOCK_RATE, ClockId::Core)
+        != Err(Error::ClockMismatch { want: 4, got: 2 })
+    {
+        return TestResult::Fail("clock mismatch not refused");
+    }
+    match decode_framebuffer_allocate(&words[..used]) {
+        Ok(fb) if fb.bus_addr == 0x3c00_0000 && fb.size == 1920 * 1080 * 4 => {}
+        _ => return TestResult::Fail("framebuffer allocate decode mismatch"),
+    }
+    if decode_word(&words[..used], tag::FRAMEBUFFER_GET_PITCH) != Ok(1920 * 4) {
+        return TestResult::Fail("pitch decode mismatch");
+    }
+    if decode_dimensions(&words[..used], tag::FRAMEBUFFER_GET_PHYSICAL_WIDTH_HEIGHT)
+        != Err(Error::TagAbsent(tag::FRAMEBUFFER_GET_PHYSICAL_WIDTH_HEIGHT))
+    {
+        return TestResult::Fail("absent tag not reported");
+    }
+    // Firmware error code.
+    words[1] = STATUS_ERROR;
+    if decode_word(&words[..used], tag::FRAMEBUFFER_GET_PITCH) != Err(Error::FirmwareError) {
+        return TestResult::Fail("firmware error not reported");
+    }
+    words[1] = STATUS_SUCCESS;
+    // A tag without the response bit is malformed, not a value.
+    words[4] = 4;
+    if decode_clock_rate(&words[..used], tag::GET_CLOCK_RATE, ClockId::Uart)
+        != Err(Error::MalformedTag(tag::GET_CLOCK_RATE))
+    {
+        return TestResult::Fail("tag without response bit accepted");
+    }
+    // Zero framebuffer base is a refusal, not an allocation.
+    words[4] = TAG_RESPONSE_BIT | 8;
+    words[10] = 0;
+    if decode_framebuffer_allocate(&words[..used]) != Err(Error::FramebufferNotAllocated) {
+        return TestResult::Fail("zero framebuffer accepted");
+    }
+    // Header size past the slice is malformed.
+    words[0] = 0x1000;
+    if parse_response(&words[..used]).is_ok() {
+        return TestResult::Fail("oversized buffer accepted");
+    }
+    TestResult::Pass
+}
+kernel_test_in!("drivers/platform/bcm2835_mbox", smoke_mbox_tag_decode);
+
+fn smoke_mbox_state_machine() -> TestResult {
+    let model = Model::new();
+    let mut mbox = Mailbox::new(Shared(model.clone()));
+    // Misaligned bus address never reaches the hardware.
+    if mbox.try_send(0x1000_0004) != Err(Error::MisalignedBusAddress(0x1000_0004))
+        || mbox.state() != State::Idle
+        || !model.inner.lock().writes.is_empty()
+    {
+        return TestResult::Fail("misaligned send not refused cleanly");
+    }
+    // Full FIFO: send reports not-sent and stays idle, then
+    // succeeds once the FIFO drains.
+    model.inner.lock().tx_full_reads = 2;
+    model.inner.lock().auto_reply = true;
+    // Strays ahead of the real reply: wrong channel, then wrong
+    // payload on the right channel.
+    model.inner.lock().strays = alloc::vec![
+        encode_message(9, 0x1000_0000).unwrap(),
+        encode_message(CHANNEL_PROPERTY, 0x2000_0000).unwrap(),
+    ];
+    if mbox.transact(0x1000_0000, 8) != Ok(0x1000_0000) {
+        return TestResult::Fail("transact did not complete");
+    }
+    if mbox.state() != State::Idle || mbox.strays() != 2 {
+        return TestResult::Fail("strays not discarded/counted");
+    }
+    let writes = model.inner.lock().writes.clone();
+    if writes != alloc::vec![(MAIL1_WRT, 0x1000_0000 | CHANNEL_PROPERTY)] {
+        return TestResult::Fail("mailbox write mismatch");
+    }
+    // Timeout leaves the transaction outstanding; a second send
+    // is Busy until drain consumes the late reply.
+    model.inner.lock().auto_reply = false;
+    if mbox.transact(0x1000_0000, 4) != Err(Error::Timeout)
+        || mbox.state()
+            != (State::Awaiting {
+                bus_addr: 0x1000_0000,
+            })
+    {
+        return TestResult::Fail("timeout did not leave transaction outstanding");
+    }
+    if mbox.try_send(0x1000_0000) != Err(Error::Busy) {
+        return TestResult::Fail("second send while awaiting not busy");
+    }
+    if mbox.drain(2) != Err(Error::Timeout) {
+        return TestResult::Fail("drain without reply succeeded");
+    }
+    model
+        .inner
+        .lock()
+        .replies
+        .push_back(encode_message(CHANNEL_PROPERTY, 0x1000_0000).unwrap());
+    if mbox.drain(2).is_err() || mbox.state() != State::Idle {
+        return TestResult::Fail("drain did not consume late reply");
+    }
+    // Permanently full FIFO: TxFull, still idle.
+    model.inner.lock().tx_full_reads = 100;
+    if mbox.transact(0x1000_0000, 4) != Err(Error::TxFull) || mbox.state() != State::Idle {
+        return TestResult::Fail("full FIFO not reported as TxFull");
+    }
+    // IRQ config bit, Linux startup/shutdown values.
+    mbox.set_irq_enable(true);
+    if model.inner.lock().config != CONFIG_IRQ_ENABLE {
+        return TestResult::Fail("irq enable write mismatch");
+    }
+    mbox.set_irq_enable(false);
+    if model.inner.lock().config != 0 {
+        return TestResult::Fail("irq disable write mismatch");
+    }
+    TestResult::Pass
+}
+kernel_test_in!("drivers/platform/bcm2835_mbox", smoke_mbox_state_machine);
+
+fn be(cells: &[u32]) -> Vec<u8> {
+    cells.iter().flat_map(|c| c.to_be_bytes()).collect()
+}
+
+/// Pi 4 shape: `/soc` 1/1 cells with the `bcm2711.dtsi` ranges
+/// windows; `mailbox@7e00b880` (`reg = <0x7e00b880 0x40>`,
+/// GIC `interrupts = <0 33 4>`, `#mbox-cells = <0>`) and the
+/// `raspberrypi,firmware` node linking back via `mboxes`.
+fn pi4_tree(mailbox_status: &'static [u8], mbox_cells: u32) -> Vec<u8> {
+    let two = be(&[2]);
+    let one = be(&[1]);
+    let soc_ranges = be(&[
+        0x7e00_0000,
+        0,
+        0xfe00_0000,
+        0x0180_0000, //
+        0x7c00_0000,
+        0,
+        0xfc00_0000,
+        0x0200_0000, //
+        0x4000_0000,
+        0,
+        0xff80_0000,
+        0x0080_0000,
+    ]);
+    let phandle = be(&[0x31]);
+    let reg = be(&[0x7e00_b880, 0x40]);
+    let irq = be(&[0, 33, 4]);
+    let cells = be(&[mbox_cells]);
+    let soc_children = [
+        TreeNode {
+            name: "mailbox@7e00b880",
+            props: &[
+                ("compatible", b"brcm,bcm2835-mbox\0"),
+                ("reg", &reg[..]),
+                ("interrupts", &irq[..]),
+                ("#mbox-cells", &cells[..]),
+                ("phandle", &phandle[..]),
+                ("status", mailbox_status),
+            ],
+            children: &[],
+        },
+        TreeNode {
+            name: "firmware",
+            props: &[
+                ("compatible", b"raspberrypi,firmware\0"),
+                ("mboxes", &phandle[..]),
+                ("#power-domain-cells", &one[..]),
+            ],
+            children: &[],
+        },
+    ];
+    build_rooted(
+        &[("#address-cells", &two[..]), ("#size-cells", &one[..])],
+        &[TreeNode {
+            name: "soc",
+            props: &[
+                ("#address-cells", &one[..]),
+                ("#size-cells", &one[..]),
+                ("ranges", &soc_ranges[..]),
+            ],
+            children: &soc_children,
+        }],
+    )
+}
+
+fn smoke_mbox_dt_parse_pi4() -> TestResult {
+    let blob = pi4_tree(b"okay\0", 0);
+    let node = match find_dt(&blob) {
+        Ok(n) => n,
+        Err(_) => return TestResult::Fail("pi4 mailbox node did not parse"),
+    };
+    if node.path != "/soc/mailbox@7e00b880"
+        || node.reg != 0xfe00_b880
+        || node.reg_size != 0x40
+        || node.interrupts != [0, 33, 4]
+        || node.interrupt_cells != 3
+        || !node.firmware_linked
+    {
+        return TestResult::Fail("pi4 mailbox parse mismatch");
+    }
+    if find_dt(&pi4_tree(b"disabled\0", 0)) != Err(DtError::NotFound) {
+        return TestResult::Fail("disabled mailbox node parsed");
+    }
+    if find_dt(&pi4_tree(b"okay\0", 1)) != Err(DtError::BadMboxCells) {
+        return TestResult::Fail("nonzero #mbox-cells accepted");
+    }
+    TestResult::Pass
+}
+kernel_test_in!("drivers/platform/bcm2835_mbox", smoke_mbox_dt_parse_pi4);
