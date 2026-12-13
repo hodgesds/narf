@@ -10597,7 +10597,9 @@ impl<P: WmiPort, D: DataPort> Mac<P, D> {
                 break;
             }
             let slice = (scan_deadline - now).min(10) as u32;
-            let _ = self.wait_for(slice, |s| s.scan.completed.then_some(())).await;
+            let _ = self
+                .wait_for(slice, |s| s.scan.completed.then_some(()))
+                .await;
             self.process_back().await;
             self.station_beacon_changes().await;
         }
