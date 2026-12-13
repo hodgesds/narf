@@ -262,6 +262,30 @@ debug           = 0
 overflow-checks = false         # release trusts bounds; debug always checks
 incremental     = false
 
+# ─── Native profile ─────────────────────────────────────────────────
+# Opt-in only (`cargo narf build build --native`); release builds
+# NEVER default to this. Maximum optimization for the build host's
+# own CPU: `cargo narf` appends `-C target-cpu=native` (with the
+# kernel SIMD guard — see `native_rustflags` in cargo-narf) and
+# selects this profile. codegen-units=1 trades much longer,
+# single-threaded-per-crate builds for better inlining/optimization
+# within each crate. LTO stays OFF for the same reason as release
+# (fat OOMs build hosts, thin mis-relocates compiler-builtins
+# under code-model=kernel + plt=no) — native does not re-litigate
+# that. The artifact is NOT reproducible and NOT portable: it may
+# use instructions/scheduling for this exact CPU and can #UD on
+# older hardware. Never ship it as a release image.
+[profile.native]
+inherits        = "release"
+opt-level       = 3
+lto             = false
+codegen-units   = 1
+panic           = "abort"
+strip           = "debuginfo"
+debug           = 0
+overflow-checks = false
+incremental     = false
+
 [profile.dev]
 opt-level       = 1             # -O1 — unoptimised kernel code won't boot under QEMU in reasonable time
 lto             = false
