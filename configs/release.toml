@@ -3,7 +3,7 @@
 # (`cargo narf build efi-image --config release` in release.yml);
 # the aarch64 release image is NOT config-driven
 # (`build_aarch64_uefi_image` bails on any module composition),
-# so it keeps today's all-built-in shape with the fixed 23-crate
+# so it keeps today's all-built-in shape with the fixed 24-crate
 # standalone build-module step.
 #
 # Six keys are "m": those drivers stop being built in and ship as
@@ -13,8 +13,8 @@
 # only the deviations are listed here — and nothing is "n".
 # These six are the valid "m" keys from the lane-1 census
 # (dual-build crates with a real datapath). `forcedeth`, `i40e`,
-# igb (a single-queue module port), `ixgbe` (82599/X540) and
-# `vmxnet3` have since become valid "m" keys too, but all stay "y"
+# igb (a single-queue module port), `ixgbe` (82599/X540), `rtl8139`
+# and `vmxnet3` have since become valid "m" keys too, but all stay "y"
 # here — igb keeping the full built-in driver until that switch is
 # confirmed like the D1 flag below, ixgbe until it is validated on
 # hardware and confirmed; their `.ko` files ship only in the

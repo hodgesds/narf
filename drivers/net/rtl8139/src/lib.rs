@@ -4,10 +4,12 @@
 
 //! Realtek RTL8139 NIC — dual-build (built-in or loadable `.ko`).
 //!
-//! See `narf-drivers-net-e1000` for the reference pattern. The real driver in
-//! [`rtl8139`] compiles only for the built-in build; the `module` build registers
-//! through the `narf_register_pci_driver` KSYMTAB export (registration-only
-//! until the device datapath ABI lands).
+//! See `narf-drivers-net-e1000` for the reference pattern. The built-in
+//! driver in [`rtl8139`] compiles only for the built-in build. The `module`
+//! build carries its own datapath (`module_probe`) over the device KABI and
+//! the shared wired-NIC module platform: 32-bit DMA for the RX ring and the
+//! four TX buffers, queued TX, INTx with a polled fallback, and the Linux
+//! 8139too receive-error and watchdog recovery sequences.
 
 #![no_std]
 #![forbid(unsafe_op_in_unsafe_fn)]
@@ -15,7 +17,6 @@
 
 use narf_driver_macros::narf_driver;
 
-#[cfg(feature = "builtin")]
 extern crate alloc;
 
 #[cfg(feature = "builtin")]
@@ -23,6 +24,10 @@ pub use narf_drivers_net_core::*;
 
 #[cfg(feature = "builtin")]
 pub mod rtl8139;
+
+#[cfg(feature = "module")]
+#[path = "../../module_platform.rs"]
+pub(crate) mod platform;
 
 #[cfg(feature = "module")]
 mod module_probe;
@@ -35,16 +40,27 @@ narf_driver! {
         author: "narf",
         description: "Realtek RTL8139 NIC",
         target_domain: "net",
+        required_caps: "BusDevice:Write,NetIface:Write,DmaBuffer:Write",
     },
-    register: do_register,
+    register: do_register => i32,
+    exit: module_probe::exit,
 }
 
 #[cfg(feature = "builtin")]
-fn do_register() {
+fn do_register() -> i32 {
     rtl8139::register_pci_driver();
+    0
 }
 
 #[cfg(feature = "module")]
-fn do_register() {
-    module_probe::register();
+fn do_register() -> i32 {
+    module_probe::register()
 }
+
+#[cfg(all(test, feature = "module"))]
+extern crate std;
+#[cfg(all(test, feature = "module"))]
+#[path = "../../module_test_support.rs"]
+mod module_test_support;
+#[cfg(all(test, feature = "module"))]
+mod module_tests;

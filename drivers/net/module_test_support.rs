@@ -4,8 +4,8 @@
 
 //! Host KABI/device model for the *compiled module* paths. Bus addresses are
 //! deliberately unrelated to CPU pointers. Register layouts are checked
-//! against Linux r8169_main.c / mlx4 / igb / vmxnet3_defs.h (not
-//! driver encoder round trips).
+//! against Linux r8169_main.c / 8139too.c / mlx4 / igb /
+//! vmxnet3_defs.h (not driver encoder round trips).
 #![allow(dead_code)]
 extern crate std;
 use core::sync::atomic::{AtomicU64, Ordering};
@@ -139,6 +139,18 @@ pub struct Model {
     pub vmx_tx_comp: (usize, u32),
     pub vmx_rx: (usize, u32),
     pub vmx_rx_comp: (usize, u32),
+    pub pci_command: u16,
+    pub pci_commands: Vec<(u16, u16)>,
+    pub intx_cb: usize,
+    pub intx_fail: bool,
+    pub intx_unmasks: usize,
+    pub intx_released: bool,
+    pub rtl8139_rx_write: usize,
+    pub rtl8139_revid: u32,
+    pub rtl8139_resets: usize,
+    pub rtl8139_rx_restarts: usize,
+    pub rtl8139_tx_hold: bool,
+    pub rtl8139_tx_abort: bool,
 }
 impl Model {
     pub fn reg(&self, bar: u64, off: u64) -> u32 {
@@ -462,6 +474,126 @@ impl Model {
             0x3818 if self.auto_tx => self.complete_igb(),
             _ => {}
         }
+    }
+    /// RTL8139C (Linux `rtl_chip_info` "RTL-8139C") behind BAR1, which the
+    /// model maps as handle 2. Link up at 100 Mb/s, autonegotiated full
+    /// duplex; Config3 Magic and Config4 LWPTN left set as a BIOS might.
+    pub fn setup_rtl8139(&mut self) {
+        self.vendor = 0x10ec;
+        self.device = 0x8139;
+        self.auto_tx = true;
+        self.rtl8139_revid = 0x7400_0000;
+        for (i, b) in [0x52u8, 0x54, 0x00, 0x12, 0x34, 0x56].iter().enumerate() {
+            self.regs.insert((2, i as u64), u32::from(*b));
+        }
+        for i in 0..4 {
+            self.regs.insert((2, 0x10 + 4 * i), 0x2000);
+        }
+        self.regs.insert((2, 0x38), 0xfff0);
+        self.regs.insert((2, 0x58), 0);
+        self.regs.insert((2, 0x59), 0x20);
+        self.regs.insert((2, 0x5a), 0x04);
+        self.regs.insert((2, 0x62), 0x3100);
+        self.regs.insert((2, 0x66), 0x05e1);
+        self.regs.insert((2, 0x68), 0x05e1);
+    }
+    /// 8139too-visible register reads: ChipCmd reports RxBufEmpty from the
+    /// chip's write offset against CAPR + 16; the TxConfig revision bits
+    /// are read-only.
+    fn rtl8139_read(&self, bar: u64, off: u64) -> u32 {
+        match off {
+            0x37 => {
+                let capr = (self.reg(bar, 0x38) & 0xffff) as usize;
+                let empty = (capr + 16) % 65536 == self.rtl8139_rx_write;
+                (self.reg(bar, off) & 0x1c) | u32::from(empty)
+            }
+            0x40 => (self.reg(bar, off) & !0x7cc0_0000) | self.rtl8139_revid,
+            _ => self.reg(bar, off),
+        }
+    }
+    fn rtl8139_write(&mut self, bar: u64, off: u64, value: u32) {
+        let old = self.reg(bar, off);
+        self.regs.insert((bar, off), value);
+        match off {
+            0x37 if value & 0x10 != 0 => {
+                self.rtl8139_resets += 1;
+                if self.stuck_reset {
+                    return;
+                }
+                self.regs.insert((bar, off), 0);
+                for i in 0..4 {
+                    self.regs.insert((bar, 0x10 + 4 * i), 0x2000);
+                }
+                self.regs.insert((bar, 0x3c), 0);
+                self.regs.insert((bar, 0x3e), 0);
+                self.regs.insert((bar, 0x38), 0xfff0);
+                self.rtl8139_rx_write = 0;
+            }
+            0x37 => {
+                if old & 0x08 != 0 && value & 0x08 == 0 {
+                    // A stopped receiver restarts at the ring start.
+                    self.rtl8139_rx_restarts += 1;
+                    self.rtl8139_rx_write = 0;
+                }
+                self.regs.insert((bar, off), value & 0x0c);
+            }
+            0x3e => {
+                self.regs.insert((bar, off), old & !value);
+            }
+            // QEMU rtl8139_RxConfig_write: the RX ring restarts.
+            0x44 => self.rtl8139_rx_write = 0,
+            0x10 | 0x14 | 0x18 | 0x1c if value & 0x2000 == 0 => {
+                assert_eq!(self.reg(bar, 0x37) & 0x04, 0x04, "TX posted while disabled");
+                if !self.auto_tx || self.rtl8139_tx_hold {
+                    return;
+                }
+                let bus = u64::from(self.reg(bar, 0x20 + (off - 0x10)));
+                let len = (value & 0x1fff) as usize;
+                // SAFETY: TxAddr names a live model-owned DMA buffer slot.
+                let frame = unsafe { core::slice::from_raw_parts(self.ptr(bus), len) }.to_vec();
+                self.sent.push(frame);
+                let (done, irq) = if core::mem::take(&mut self.rtl8139_tx_abort) {
+                    (0x4000_2000, 0x08)
+                } else {
+                    (0x0000_a000, 0x04)
+                };
+                self.regs.insert((bar, off), value | done);
+                let isr = self.reg(bar, 0x3e) | irq;
+                self.regs.insert((bar, 0x3e), isr);
+            }
+            _ => {}
+        }
+    }
+    fn rtl8139_ring(&self) -> u64 {
+        u64::from(self.reg(2, 0x30))
+    }
+    /// One received frame at the chip's write offset (status ROK, four
+    /// CRC bytes), wrapping at 64 KiB like a receiver without RxCfgWrap.
+    pub fn inject_rtl8139(&mut self, frame: &[u8]) {
+        let ring = self.rtl8139_ring();
+        let at = self.rtl8139_rx_write;
+        let size = frame.len() + 4;
+        self.rtl8139_header(1 | ((size as u32) << 16));
+        for (i, byte) in frame.iter().chain([0u8; 4].iter()).enumerate() {
+            // SAFETY: offsets taken modulo the ring stay inside the live
+            // model-owned RX allocation.
+            unsafe { *self.ptr(ring + ((at + 4 + i) % 65536) as u64) = *byte };
+        }
+        self.rtl8139_rx_write = ((at + size + 4 + 3) & !3) % 65536;
+    }
+    /// A bare RX header at the chip's write offset (early RX, bad status).
+    pub fn rtl8139_header(&mut self, header: u32) {
+        let ring = self.rtl8139_ring();
+        let at = self.rtl8139_rx_write;
+        // SAFETY: a 4-byte-aligned header offset inside the RX allocation.
+        unsafe {
+            self.ptr(ring + at as u64)
+                .cast::<u32>()
+                .write_unaligned(header.to_le())
+        };
+        self.rtl8139_rx_write = (at + 16) % 65536;
+        let isr = self.reg(2, 0x3e) | 1;
+        self.regs.insert((2, 0x3e), isr);
     }
     pub fn setup_mlx4(&mut self) {
         self.vendor = 0x15b3;
@@ -1016,12 +1148,45 @@ extern "C" fn narf_dma_retain_on_teardown(_: u64, r: u32) -> i32 {
 }
 #[unsafe(no_mangle)]
 unsafe extern "C" fn narf_pci_command(_: u64, clear: u16, set: u16, out: *mut u16) -> i32 {
-    MODEL.lock().unwrap().pci_commands.push((clear, set));
+    let mut m = MODEL.lock().unwrap();
+    m.pci_commands.push((clear, set));
+    m.pci_command = (m.pci_command & !clear) | set;
     // SAFETY: this mock implements the KABI contract; the driver supplies live, aligned outputs and in-bounds buffers.
     unsafe {
-        out.write(set);
+        out.write(m.pci_command);
     }
     0
+}
+#[unsafe(no_mangle)]
+unsafe extern "C" fn narf_pci_intx_bind(_: u64, cb: usize, _: u64, vector: *mut u16) -> i32 {
+    let mut m = MODEL.lock().unwrap();
+    if m.intx_fail {
+        return -6;
+    }
+    m.intx_cb = cb;
+    // SAFETY: caller provides a live output.
+    unsafe { vector.write(33) };
+    0
+}
+#[unsafe(no_mangle)]
+extern "C" fn narf_pci_intx_unmask(_: u64) -> i32 {
+    MODEL.lock().unwrap().intx_unmasks += 1;
+    0
+}
+#[unsafe(no_mangle)]
+extern "C" fn narf_pci_intx_release(_: u64) -> i32 {
+    let mut m = MODEL.lock().unwrap();
+    m.intx_released = true;
+    m.intx_cb = 0;
+    0
+}
+/// Deliver the bound INTx line once (the kernel's task-context upcall).
+pub fn intx(token: u64) -> i32 {
+    let cb = MODEL.lock().unwrap().intx_cb;
+    assert_ne!(cb, 0, "no INTx handler bound");
+    // SAFETY: the driver bound this exact KABI callback signature.
+    let cb: extern "C" fn(u64) -> i32 = unsafe { core::mem::transmute(cb) };
+    cb(token)
 }
 #[unsafe(no_mangle)]
 extern "C" fn narf_bar_map_control(_: u64, bar: u8) -> u64 {
@@ -1046,6 +1211,9 @@ fn read(bar: u64, off: u64) -> u32 {
             return value;
         }
     }
+    if m.vendor == 0x10ec && m.device == 0x8139 {
+        return m.rtl8139_read(bar, off);
+    }
     if m.vendor == 0x10ec && off == 0x40 {
         // TxConfig's chip-identification bits are read-only on silicon.
         return (m.reg(bar, off) & !(0xfcf << 20)) | (m.rtl_xid << 20);
@@ -1067,6 +1235,11 @@ fn read(bar: u64, off: u64) -> u32 {
 fn write(bar: u64, off: u64, value: u32, width: usize) {
     let mut m = MODEL.lock().unwrap();
     assert_eq!(m.power_state, 0, "MMIO write in D3 at {off:x}");
+    if m.vendor == 0x10ec && m.device == 0x8139 {
+        m.rtl_writes.push((off, value, width));
+        m.rtl8139_write(bar, off, value);
+        return;
+    }
     let old = m.reg(bar, off);
     m.regs.insert((bar, off), value);
     let write_hook = m.write_hook;
@@ -1226,11 +1399,14 @@ unsafe extern "C" fn narf_dma_alloc_mapped(
     assert!(!ptr.is_null());
     let mut m = MODEL.lock().unwrap();
     m.dma_bits.push(bits);
-    let address = if bits <= 32 {
-        // Masked allocations come from a window below 4 GiB.
+    let address = if bits < 64 {
+        // A masked request gets a window that really fits the mask.
         let address = 0x1000_0000 + m.next_low_dma;
         m.next_low_dma += len.next_multiple_of(4096) as u64;
-        assert!(address + len as u64 <= 1 << bits);
+        assert!(
+            address + len as u64 <= 1 << bits,
+            "model DMA window exhausted"
+        );
         address
     } else {
         let address = 0x100000000 + m.next_dma;
