@@ -122,6 +122,7 @@ fn shell(name: String, station: Station<TestAdapter>) -> Arc<ModelDevice> {
         vht_capabilities,
         wowl,
         wowlan: IrqSafeSpinLock::new(None),
+        wowl_armed: AtomicBool::new(false),
         wakeup: IrqSafeSpinLock::new(None),
         up: AtomicBool::new(false),
         power_save: AtomicU8::new(0),
