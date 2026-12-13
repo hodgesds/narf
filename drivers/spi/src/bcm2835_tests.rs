@@ -16,9 +16,17 @@ use narf_kernel_test::{kernel_test_in, TestResult};
 
 /// Loopback model: bytes written to the FIFO reappear on reads;
 /// CS reports TXD/RXD/DONE. CS/DLEN/CLK writes are recorded.
-#[derive(Debug, Default)]
+#[derive(Debug)]
 struct Model {
     inner: IrqSafeSpinLock<ModelInner>,
+}
+
+impl Default for Model {
+    fn default() -> Self {
+        Self {
+            inner: IrqSafeSpinLock::new(ModelInner::default()),
+        }
+    }
 }
 
 #[derive(Debug, Default)]

@@ -18,9 +18,17 @@ use narf_kernel_test::{kernel_test_in, TestResult};
 /// Behavioural register model: flat storage, except GPSET/GPCLR
 /// writes set/clear the matching GPLEV bits and GPEDS writes clear
 /// the bits written as 1.
-#[derive(Debug, Default)]
+#[derive(Debug)]
 struct Model {
     regs: IrqSafeSpinLock<[u32; 64]>,
+}
+
+impl Default for Model {
+    fn default() -> Self {
+        Self {
+            regs: IrqSafeSpinLock::new([0; 64]),
+        }
+    }
 }
 
 impl Model {

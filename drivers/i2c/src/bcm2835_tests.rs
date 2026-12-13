@@ -18,9 +18,17 @@ use narf_kernel_test::{kernel_test_in, TestResult};
 /// TXD/RXD/DONE ready unless `nack` is set, in which case ERR is
 /// raised once a transfer starts. Control/address/length writes
 /// are recorded for assertions.
-#[derive(Debug, Default)]
+#[derive(Debug)]
 struct Model {
     inner: IrqSafeSpinLock<ModelInner>,
+}
+
+impl Default for Model {
+    fn default() -> Self {
+        Self {
+            inner: IrqSafeSpinLock::new(ModelInner::default()),
+        }
+    }
 }
 
 #[derive(Debug, Default)]
