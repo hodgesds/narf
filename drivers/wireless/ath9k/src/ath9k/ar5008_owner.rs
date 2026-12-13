@@ -41,7 +41,8 @@ use super::{
 };
 #[cfg(feature = "module")]
 use crate::ath9k::platform::compat::{
-    narf_bus, narf_capabilities, narf_console, narf_lib, narf_net, narf_scheduler, narf_time,
+    narf_bus, narf_capabilities, narf_console, narf_lib, narf_net, narf_power, narf_scheduler,
+    narf_time,
 };
 // The singleton reservation probe takes and remove releases.
 use super::CLAIMED_ADDRESS;
@@ -738,7 +739,6 @@ async fn retire(o: &mut Owner) -> bool {
 /// (`pcie_pm::configure_ar5008` D3 word, ASPM AR5418 only) and FULL_SLEEP,
 /// which keeps the AR5416 RTC out of reset (`identity::sleep_ar5008`). A generation reset in flight
 /// holds `CONTROL` and reports Busy.
-#[cfg(feature = "builtin")]
 pub(super) fn pm_suspend() -> Result<(), narf_power::device_pm::DeviceSuspendError> {
     use narf_power::device_pm::DeviceSuspendError;
     let _control = CONTROL.try_lock().ok_or(DeviceSuspendError::Busy)?;
@@ -785,16 +785,18 @@ pub(super) fn pm_suspend() -> Result<(), narf_power::device_pm::DeviceSuspendErr
 /// suspend reset, then a warm generation reset (power-on reset, identical
 /// revision/radio/identity/map, INI/PLL/RF and board values, three-chain TX
 /// power, calibration) republishes the station at the retained primary.
-#[cfg(feature = "builtin")]
-pub(super) fn pm_resume() -> Result<(), narf_power::device_pm::DeviceSuspendError> {
+/// `pm_resume`'s synchronous half plus the reset work it schedules
+/// (`super::PmResumeWork`); `None` when there is nothing to resume.
+pub(super) fn pm_resume_work(
+) -> Result<Option<super::PmResumeWork>, narf_power::device_pm::DeviceSuspendError> {
     use narf_power::device_pm::DeviceSuspendError;
     let Some(owner) = OWNER.lock().clone() else {
-        return Ok(());
+        return Ok(None);
     };
     {
         let mut o = owner.try_lock().ok_or(DeviceSuspendError::Busy)?;
         if !o.suspended || o.removed {
-            return Ok(());
+            return Ok(None);
         }
         let (cap, device) = (o.cap, o.device);
         let value = identity::invoke(&cap, || narf_bus::pci::read_config32(&cap, &device, 0x40))
@@ -809,14 +811,27 @@ pub(super) fn pm_resume() -> Result<(), narf_power::device_pm::DeviceSuspendErro
         }
         o.suspended = false;
     }
-    narf_scheduler::spawn(async move {
-        if let Err(error) = reset(&owner, None, None).await {
-            let _ = writeln!(
-                narf_console::Writer,
-                "ath9k: AR5008 resume reset closed: {:?}",
-                error
-            );
+    Ok(Some(alloc::boxed::Box::pin(async move {
+        match reset(&owner, None, None).await {
+            Ok(()) => Ok(()),
+            Err(error) => {
+                let _ = writeln!(
+                    narf_console::Writer,
+                    "ath9k: AR5008 resume reset closed: {:?}",
+                    error
+                );
+                Err(())
+            }
         }
-    });
+    })))
+}
+
+#[cfg(feature = "builtin")]
+pub(super) fn pm_resume() -> Result<(), narf_power::device_pm::DeviceSuspendError> {
+    if let Some(work) = pm_resume_work()? {
+        narf_scheduler::spawn(async move {
+            let _ = work.await;
+        });
+    }
     Ok(())
 }

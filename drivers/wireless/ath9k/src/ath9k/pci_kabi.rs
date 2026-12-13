@@ -19,9 +19,11 @@
 //!    on and the policy read back (`map_bar_control`).
 //! 4. Packet DMA is retained on teardown from the start: the driver proves
 //!    its own DMA stop before every reset, but a module unload cannot.
-//! 5. The 1 ms device poller (the executor's heartbeat), then the owner's
-//!    `bring_up`: identity and EEPROM, board admission, INI/PLL/RF, the PCIe
-//!    workarounds, and the calibration → packet → station → netdev task.
+//! 5. The 1 ms device poller (the executor's heartbeat) and the device-PM
+//!    callback (`narf_register_device_pm`, so system sleep quiesces the
+//!    module-owned radio), then the owner's `bring_up`: identity and
+//!    EEPROM, board admission, INI/PLL/RF, the PCIe workarounds, and the
+//!    calibration → packet → station → netdev task.
 //!
 //! One radio at a time, like the built-in singleton (`CLAIMED_ADDRESS`).
 //! Bus mastering is never enabled here: the packet owner turns it on itself
@@ -53,6 +55,7 @@ mod ffi {
         pub fn narf_bar_len(dev: u64, bar: u64, out_len: *mut u64) -> i32;
         pub fn narf_pci_command(dev: u64, clear: u16, set: u16, out_prev: *mut u16) -> i32;
         pub fn narf_spawn_poller(dev: u64, callback: usize, cookie: u64) -> i32;
+        pub fn narf_register_device_pm(dev: u64, callback: usize, cookie: u64) -> i32;
         pub fn narf_dma_retain_on_teardown(dev: u64, retain: u32) -> i32;
     }
 }
@@ -105,6 +108,12 @@ fn owner_for(id: &DeviceId) -> Option<Owner> {
 /// The bound function and its owner, for [`exit`].
 static BOUND: SpinLock<Option<(Owner, BusDevice)>> = SpinLock::new(None);
 
+/// The owner a system-sleep transition dispatches to, set before
+/// `bring_up` (a suspend during bring-up still reaches the owner's
+/// `pm_suspend`, which answers for whatever state exists) and cleared
+/// on a failed probe or at exit.
+static PM_OWNER: SpinLock<Option<Owner>> = SpinLock::new(None);
+
 /// How long [`exit`] drives the owner's removal before leaving its DMA
 /// retained.
 const REMOVE_BUDGET_MS: u64 = 5_000;
@@ -140,6 +149,93 @@ pub fn register() {
 extern "C" fn poll(_cookie: u64) -> i32 {
     let _ = platform::EXEC.run();
     0
+}
+
+/// The device PM callback's suspend/resume state.
+static PM: super::module_pm::PolledPm = super::module_pm::PolledPm::new();
+
+/// One owner's cold suspend (the built-in sync device-PM fn-ptr) as
+/// the callback's errno: `-EBUSY` is the retryable abort.
+fn pm_suspend(owner: Owner) -> i32 {
+    use super::platform::compat::narf_power::device_pm::DeviceSuspendError;
+    let result = match owner {
+        Owner::Ar9285 => super::pm_suspend(),
+        Owner::Ar5008 => super::ar5008_owner::pm_suspend(),
+        Owner::Ar9280 => super::ar9280_owner::pm_suspend(),
+        Owner::Ar9287 => super::ar9287_owner::pm_suspend(),
+        Owner::Ar9300 => super::ar9300_owner::pm_suspend(),
+    };
+    match result {
+        Ok(()) => 0,
+        Err(DeviceSuspendError::Busy) => EBUSY,
+        Err(_) => EIO,
+    }
+}
+
+/// One owner's resume work (config 0x41 cleared synchronously, then
+/// the generation reset), awaited to completion by the callback.
+fn pm_resume_work(
+    owner: Owner,
+) -> Result<
+    Option<super::PmResumeWork>,
+    super::platform::compat::narf_power::device_pm::DeviceSuspendError,
+> {
+    match owner {
+        Owner::Ar9285 => super::pm_resume_work(),
+        Owner::Ar5008 => super::ar5008_owner::pm_resume_work(),
+        Owner::Ar9280 => super::ar9280_owner::pm_resume_work(),
+        Owner::Ar9287 => super::ar9287_owner::pm_resume_work(),
+        Owner::Ar9300 => super::ar9300_owner::pm_resume_work(),
+    }
+}
+
+/// `narf_register_device_pm`'s callback: Linux `ath_pci_suspend` /
+/// `ath_pci_resume` without WoWLAN (the module advertises none and
+/// arms no wake source). Suspend and resume run on the executor and
+/// are polled ([`super::module_pm::PolledPm`], the ath11k contract);
+/// each poll drives the executor so the work — the station retire and
+/// FULL_SLEEP, then resume's generation reset — runs to completion
+/// between the kernel's calls. SHUTDOWN does nothing: the built-in
+/// driver registers no shutdown hook. Unknown events fail closed
+/// with `-EINVAL`.
+extern "C" fn device_pm_c(_cookie: u64, event: u32, _arg: u32) -> i32 {
+    use super::module_pm::{action, Action, IN_PROGRESS};
+    match action(event) {
+        Action::Suspend | Action::Resume => {
+            let Some(owner) = *PM_OWNER.lock() else {
+                return 0;
+            };
+            let rc = PM.poll(event, || {
+                let spawned = platform::EXEC.spawn(async move {
+                    let rc = if event == super::module_pm::event::SUSPEND {
+                        pm_suspend(owner)
+                    } else {
+                        match pm_resume_work(owner) {
+                            Ok(Some(work)) => match work.await {
+                                Ok(()) => 0,
+                                Err(()) => EIO,
+                            },
+                            Ok(None) => 0,
+                            Err(
+                                super::platform::compat::narf_power::device_pm::DeviceSuspendError::Busy,
+                            ) => EBUSY,
+                            Err(_) => EIO,
+                        }
+                    };
+                    PM.finish(event, rc);
+                });
+                if spawned.is_err() {
+                    PM.finish(event, EBUSY);
+                }
+            });
+            if rc == IN_PROGRESS {
+                let _ = platform::EXEC.run();
+            }
+            rc
+        }
+        Action::Shutdown => 0,
+        Action::Reject => super::module_pm::reject_errno(),
+    }
 }
 
 /// The function's identity (`narf_pci_identity`).
@@ -245,13 +341,24 @@ fn probe_device(dev: u64) -> i32 {
             return EIO;
         }
     };
-    // SAFETY: argument-only calls on our probe token; `poll` is a valid
-    // extern "C" fn in this image, which the kernel retires before unmap.
+    // SAFETY: argument-only calls on our probe token; `poll` and
+    // `device_pm_c` are valid extern "C" fns in this image, which the
+    // kernel retires before unmap.
     unsafe {
         let _ = ffi::narf_dma_retain_on_teardown(dev, 1);
         if ffi::narf_spawn_poller(dev, poll as usize, 0) != 0 {
             return EIO;
         }
+    }
+    *PM_OWNER.lock() = Some(owner);
+    // SAFETY: `device_pm_c` is a valid callback of the documented
+    // signature in this image; the kernel retires it with the device
+    // context, before unload unmaps it.
+    let pm = unsafe { ffi::narf_register_device_pm(dev, device_pm_c as usize, 0) };
+    if pm != 0 {
+        log(format_args!(
+            "no system PM ({pm}); suspend will not save the radio"
+        ));
     }
     let cap = Cap::new(dev);
     let result = match owner {
@@ -277,6 +384,7 @@ fn probe_device(dev: u64) -> i32 {
             0
         }
         Err(error) => {
+            *PM_OWNER.lock() = None;
             log(format_args!("{owner:?} bring-up failed: {error:?}"));
             ENODEV
         }
@@ -290,6 +398,7 @@ fn probe_device(dev: u64) -> i32 {
 /// Only a proven stop lifts the teardown DMA retention; otherwise the
 /// buffers stay quarantined after the image is gone.
 pub fn exit() {
+    *PM_OWNER.lock() = None;
     let bound = BOUND.lock().take();
     if let Some((owner, device)) = bound {
         let dev = platform::device();

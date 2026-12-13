@@ -1647,7 +1647,6 @@ async fn retire(o: &mut Owner) -> bool {
 /// `ath9k_hw_init_pll`) and `ath9k_hw_setpower(FULL_SLEEP)`
 /// (`ar9003::disable_and_sleep`). A generation reset in flight holds
 /// `CONTROL` and reports Busy.
-#[cfg(feature = "builtin")]
 pub(super) fn pm_suspend() -> Result<(), narf_power::device_pm::DeviceSuspendError> {
     pm_suspend_target(true)
 }
@@ -1661,7 +1660,10 @@ pub(super) fn pm_freeze() -> Result<(), narf_power::device_pm::DeviceSuspendErro
     pm_suspend_target(false)
 }
 
-#[cfg(feature = "builtin")]
+/// Shared suspend body for built-in suspend/freeze and the module's
+/// cold suspend (`pm_suspend`; the WoW branch below is compiled out
+/// there, so `wow_allowed` is unused in that build).
+#[cfg_attr(not(feature = "builtin"), allow(unused_variables))]
 fn pm_suspend_target(wow_allowed: bool) -> Result<(), narf_power::device_pm::DeviceSuspendError> {
     use narf_power::device_pm::DeviceSuspendError;
     let _control = CONTROL.try_lock().ok_or(DeviceSuspendError::Busy)?;
@@ -1693,7 +1695,11 @@ fn pm_suspend_target(wow_allowed: bool) -> Result<(), narf_power::device_pm::Dev
     // mac80211 `ieee80211_suspend` -> `ath9k_suspend` with a WoWLAN
     // configuration, then `ath_pci_suspend` bypassed ("WOW is enabled").
     // Linux's `ret = 1` (no association, no trigger) and a failed arming
-    // fall back to the ordinary suspend below. Freeze refuses WoW.
+    // fall back to the ordinary suspend below. The module build carries
+    // no WoWLAN (not advertised, no wake source armed), so ath9k.ko
+    // always takes the cold suspend below: the wake side fails closed.
+    // Freeze refuses WoW too (`wow_allowed` is false from `pm_freeze`).
+    #[cfg(feature = "builtin")]
     if wow_allowed && wow_suspend(&mut o)? {
         return Ok(());
     }
@@ -1891,16 +1897,18 @@ fn wow_resume(o: &mut Owner) -> Result<(), narf_power::device_pm::DeviceSuspendE
 /// suspend reset, then a generation reset (COLD after FULL_SLEEP, identical
 /// `AR_SREV`, INI/PLL/RF and board values, AR9300 TX power, calibration)
 /// republishes the station at the retained primary.
-#[cfg(feature = "builtin")]
-pub(super) fn pm_resume() -> Result<(), narf_power::device_pm::DeviceSuspendError> {
+/// `pm_resume`'s synchronous half plus the reset work it schedules
+/// (`super::PmResumeWork`); `None` when there is nothing to resume.
+pub(super) fn pm_resume_work(
+) -> Result<Option<super::PmResumeWork>, narf_power::device_pm::DeviceSuspendError> {
     use narf_power::device_pm::DeviceSuspendError;
     let Some(owner) = OWNER.lock().clone() else {
-        return Ok(());
+        return Ok(None);
     };
     {
         let mut o = owner.try_lock().ok_or(DeviceSuspendError::Busy)?;
         if !o.suspended || o.removed {
-            return Ok(());
+            return Ok(None);
         }
         let (cap, device) = (o.cap, o.device);
         let value = identity::invoke(&cap, || narf_bus::pci::read_config32(&cap, &device, 0x40))
@@ -1916,18 +1924,31 @@ pub(super) fn pm_resume() -> Result<(), narf_power::device_pm::DeviceSuspendErro
         // `ath_pci_resume` runs for a WoW resume too; `ath9k_resume` then
         // keeps the generation instead of the reset below.
         if o.wow_sleeping {
-            return wow_resume(&mut o);
+            return wow_resume(&mut o).map(|()| None);
         }
         o.suspended = false;
     }
-    narf_scheduler::spawn(async move {
-        if let Err(error) = reset(&owner, None, None).await {
-            let _ = writeln!(
-                narf_console::Writer,
-                "ath9k: AR9003 resume reset closed: {:?}",
-                error
-            );
+    Ok(Some(alloc::boxed::Box::pin(async move {
+        match reset(&owner, None, None).await {
+            Ok(()) => Ok(()),
+            Err(error) => {
+                let _ = writeln!(
+                    narf_console::Writer,
+                    "ath9k: AR9003 resume reset closed: {:?}",
+                    error
+                );
+                Err(())
+            }
         }
-    });
+    })))
+}
+
+#[cfg(feature = "builtin")]
+pub(super) fn pm_resume() -> Result<(), narf_power::device_pm::DeviceSuspendError> {
+    if let Some(work) = pm_resume_work()? {
+        narf_scheduler::spawn(async move {
+            let _ = work.await;
+        });
+    }
     Ok(())
 }

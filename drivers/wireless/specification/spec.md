@@ -2518,18 +2518,20 @@ driver.
     or in-driver WPA2-PSK, as built in; SAE is not advertised.
   - A carrier loss the netdev reports (the built-in `notify_disconnect`)
     goes out as `DISCONNECTED`.
+- **System PM.** Probe registers `narf_register_device_pm`; suspend and
+  resume are polled on the module executor (`module_pm.rs`) and dispatch
+  to the bound owner's cold, non-WoW `pm_suspend`/`pm_resume_work`
+  (station retired, chip in FULL_SLEEP; resume clears the PCI
+  retry-timeout byte at config `0x40` through the shared
+  `narf_pci_config_write32`, which covers only the device-specific
+  region `0x40..0x100`, then the generation reset runs to completion
+  before RESUME answers). The AR9300 WoW arming branch is built-in
+  only: the module arms no wake source and always suspends cold.
 - **Not carried (built-in only).**
-  - System suspend/resume: there is no module device-PM export, so the
-    owners' `pm_suspend`/`pm_resume` and their PCI retry-timeout write
-    (`0x40`) stay built in.
   - WoW, nl80211 power-save control and the userspace SME: the `WIFI` v2
     host carries none of them.
   - Hot removal while loaded: the bus has no module remove callback, so
     removal is unload.
-
-  ath9k.ko makes no config-space writes. Its only one, that retry-timeout
-  clear, is in the system-PM path; the shared `narf_pci_config_write32`
-  covers only the device-specific region `0x40..0x100`.
 - **Proof.** `modules/e2e/ath9k` loads the real `.ko`. It checks:
   - the relocations resolve and init runs;
   - exactly the fifteen ath9k ids are claimed, and none of ath10k's;

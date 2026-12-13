@@ -31,10 +31,16 @@
 //!   detects (the built-in `notify_disconnect`) is reported as
 //!   `DISCONNECTED` ([`link_lost`]).
 //!
+//! System suspend/resume is carried: `narf_register_device_pm`
+//! (`pci_kabi.rs`) runs the bound owner's cold, non-WoW
+//! `pm_suspend`/`pm_resume` (station retired, chip in FULL_SLEEP;
+//! resume's generation reset republishes the station, which reports
+//! the disconnect through [`link_lost`]).
+//!
 //! Not carried (built-in only): nl80211 power-save control, WoW and the
-//! userspace SME (the `WIFI` v2 host carries none of them), and system
-//! suspend/resume (no module device-PM export). Device removal is module
-//! unload (`narf_module_exit`).
+//! userspace SME (the `WIFI` v2 host carries none of them; no wake
+//! source is armed, so suspend is always the cold path). Device
+//! removal is module unload (`narf_module_exit`).
 
 use alloc::vec::Vec;
 use core::fmt::Write as _;
