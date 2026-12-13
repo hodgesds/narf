@@ -92,6 +92,9 @@ impl Args {
     fn build_args(&self) -> BuildArgs {
         let mut build = BuildArgs {
             arch: self.arch,
+            // efi-image is x86_64-only (see `run`); `raspi4b` requires
+            // aarch64, so the generic baseline is the only board here.
+            board: Board::Generic,
             debug: self.debug,
             package: "narf-frame".into(),
             features: self.features.clone(),
@@ -407,6 +410,7 @@ mod tests {
             panic!("wrong command")
         };
         assert_eq!(args.cmdline, "narf.disks=all");
+        assert_eq!(args.build_args().board, Board::Generic);
     }
 
     #[test]
