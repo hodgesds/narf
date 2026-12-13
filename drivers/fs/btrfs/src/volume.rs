@@ -82,6 +82,11 @@ struct VolumeDevice<B: BlockDevice> {
     rmw: Mutex<()>,
 }
 
+/// One member device as scanned at mount: the device, the offset of the
+/// superblock copy that decoded, that superblock, and its flags. Mount
+/// member selection keys these by devid.
+type ScannedMember<B> = (Arc<VolumeDevice<B>>, u64, Superblock, u64);
+
 impl<B: BlockDevice> VolumeDevice<B> {
     fn new(
         device: Arc<B>,
@@ -3701,8 +3706,7 @@ impl<B: BlockDevice + 'static> BtrfsVolume<B> {
         // generation (the removed member). Excess at the newest
         // generation is still refused: nothing on disk says which of
         // them the filesystem means.
-        let mut members: BTreeMap<u64, (Arc<VolumeDevice<B>>, u64, Superblock, u64)> =
-            BTreeMap::new();
+        let mut members: BTreeMap<u64, ScannedMember<B>> = BTreeMap::new();
         let mut inconsistent_members = false;
         for (member, offset, candidate, flags) in scanned {
             if candidate.fsid != source_fsid {
