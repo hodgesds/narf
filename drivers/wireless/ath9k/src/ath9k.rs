@@ -8,7 +8,8 @@
 
 #[cfg(feature = "module")]
 use crate::ath9k::platform::compat::{
-    narf_bus, narf_capabilities, narf_console, narf_lib, narf_net, narf_scheduler, narf_time,
+    narf_bus, narf_capabilities, narf_console, narf_lib, narf_net, narf_power, narf_scheduler,
+    narf_time,
 };
 use alloc::sync::Arc;
 use core::fmt::Write as _;
@@ -38,6 +39,9 @@ mod initvals_ar9287;
 mod interface;
 mod irq;
 mod mac;
+/// The module build's polled device-PM protocol; always compiled so
+/// the kernel tests can pin it.
+pub(crate) mod module_pm;
 mod packet;
 mod packet_native;
 mod pcie_pm;
@@ -819,12 +823,19 @@ async fn supervise(owner: Arc<Retained>) {
     }
 }
 
+/// The generation-reset work a resume schedules: built in,
+/// `pm_resume` spawns it and returns (the sync device-PM fn-ptr
+/// contract); in ath9k.ko the polled device-PM callback awaits it, so
+/// RESUME completes only when the station is republished or the reset
+/// failed. `Err(())` is a failed reset, already logged by the work.
+pub(super) type PmResumeWork =
+    core::pin::Pin<alloc::boxed::Box<dyn core::future::Future<Output = Result<(), ()>> + Send>>;
+
 /// `pci.c::ath_pci_suspend`. The station generation is retired first (as
 /// mac80211 stops interfaces before PCI suspend), its DMA-stop proof is
 /// required, then the chip is disabled and forced into FULL_SLEEP. A held
 /// owner lock reports Busy so the orchestrator aborts; unproven DMA pins the
 /// owner and fails suspend rather than powering down a mastering device.
-#[cfg(feature = "builtin")]
 fn pm_suspend() -> Result<(), narf_power::device_pm::DeviceSuspendError> {
     use narf_power::device_pm::DeviceSuspendError;
     let _control = CONTROL.try_lock().ok_or(DeviceSuspendError::Busy)?;
@@ -883,16 +894,17 @@ fn pm_suspend() -> Result<(), narf_power::device_pm::DeviceSuspendError> {
 /// `pci.c::ath_pci_resume`: re-disable PCI RETRY_TIMEOUT (config 0x41) that
 /// suspend reset, then a generation reset (power-on reset, identical EEPROM,
 /// INI/PLL/RF, calibration) republishes the station.
-#[cfg(feature = "builtin")]
-fn pm_resume() -> Result<(), narf_power::device_pm::DeviceSuspendError> {
+/// `pm_resume`'s synchronous half plus the reset work it schedules
+/// ([`PmResumeWork`]); `None` when there is nothing to resume.
+fn pm_resume_work() -> Result<Option<PmResumeWork>, narf_power::device_pm::DeviceSuspendError> {
     use narf_power::device_pm::DeviceSuspendError;
     let Some(owner) = CONTROLLER.lock().clone() else {
-        return Ok(());
+        return Ok(None);
     };
     {
         let mut controller = owner.state.try_lock().ok_or(DeviceSuspendError::Busy)?;
         if !controller.suspended {
-            return Ok(());
+            return Ok(None);
         }
         let (cap, device) = (controller._cap, controller._device);
         let value = identity::invoke(&cap, || narf_bus::pci::read_config32(&cap, &device, 0x40))
@@ -907,15 +919,28 @@ fn pm_resume() -> Result<(), narf_power::device_pm::DeviceSuspendError> {
         }
         controller.suspended = false;
     }
-    narf_scheduler::spawn(async move {
-        if let Err(error) = idle::system_resume(&owner).await {
-            let _ = writeln!(
-                narf_console::Writer,
-                "ath9k: resume reset closed: {:?}",
-                error
-            );
+    Ok(Some(alloc::boxed::Box::pin(async move {
+        match idle::system_resume(&owner).await {
+            Ok(()) => Ok(()),
+            Err(error) => {
+                let _ = writeln!(
+                    narf_console::Writer,
+                    "ath9k: resume reset closed: {:?}",
+                    error
+                );
+                Err(())
+            }
         }
-    });
+    })))
+}
+
+#[cfg(feature = "builtin")]
+fn pm_resume() -> Result<(), narf_power::device_pm::DeviceSuspendError> {
+    if let Some(work) = pm_resume_work()? {
+        narf_scheduler::spawn(async move {
+            let _ = work.await;
+        });
+    }
     Ok(())
 }
 

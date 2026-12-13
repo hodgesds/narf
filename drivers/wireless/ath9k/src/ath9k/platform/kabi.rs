@@ -1507,8 +1507,10 @@ pub mod compat {
         }
     }
 
-    /// `narf_power`: the suspend callback's error type (system PM is not
-    /// carried by the module; the callbacks are never registered).
+    /// `narf_power`: the suspend callback's error type. The module
+    /// registers its system-PM callback over the KABI
+    /// (`narf_register_device_pm`, `pci_kabi.rs`); only the error type
+    /// the owners' `pm_suspend`/`pm_resume` share crosses here.
     pub mod narf_power {
         pub mod device_pm {
             #[derive(Clone, Copy, Debug, PartialEq, Eq)]
