@@ -1214,14 +1214,15 @@ const SNB_HW_CACHE_EXTRA_REGS: CacheTable = {
     let dram_any = (1 << 22) | (0xff << 23) | (0x3f << 31);
     let dram_remote = (0xff << 23) | (0x3f << 31);
     let l3_miss = dram_any | (1 << 37);
-    for (op, dmnd) in [
-        (0, (1 << 0) | (1 << 7)),
-        (1, (1 << 1) | (1 << 8)),
-        (2, (1 << 4) | (1 << 5)),
-    ] {
-        t[LL][op] = [dmnd | (1 << 16), dmnd | l3_miss];
-        t[NODE][op] = [dmnd | dram_any, dmnd | dram_remote];
-    }
+    let dmnd_read = (1 << 0) | (1 << 7);
+    let dmnd_write = (1 << 1) | (1 << 8);
+    let dmnd_prefetch = (1 << 4) | (1 << 5);
+    t[LL][0] = [dmnd_read | (1 << 16), dmnd_read | l3_miss];
+    t[NODE][0] = [dmnd_read | dram_any, dmnd_read | dram_remote];
+    t[LL][1] = [dmnd_write | (1 << 16), dmnd_write | l3_miss];
+    t[NODE][1] = [dmnd_write | dram_any, dmnd_write | dram_remote];
+    t[LL][2] = [dmnd_prefetch | (1 << 16), dmnd_prefetch | l3_miss];
+    t[NODE][2] = [dmnd_prefetch | dram_any, dmnd_prefetch | dram_remote];
     t
 };
 
@@ -1295,10 +1296,24 @@ const NEHALEM_HW_CACHE_EXTRA_REGS: CacheTable = {
     let mut t = [[[0; 2]; 3]; 7];
     let l3_hit = (1 << 8) | (1 << 9) | (1 << 10);
     let l3_miss = (1 << 12) | (1 << 13) | (1 << 14) | (1 << 15);
-    for (op, dmnd) in [(0, 1), (1, (1 << 1) | (1 << 3)), (2, (1 << 4) | (1 << 5))] {
-        t[LL][op] = [dmnd | l3_hit | l3_miss, dmnd | l3_miss];
-        t[NODE][op] = [dmnd | (1 << 12) | (1 << 14) | (1 << 13), dmnd | (1 << 13)];
-    }
+    let dmnd_read = 1;
+    let dmnd_write = (1 << 1) | (1 << 3);
+    let dmnd_prefetch = (1 << 4) | (1 << 5);
+    t[LL][0] = [dmnd_read | l3_hit | l3_miss, dmnd_read | l3_miss];
+    t[NODE][0] = [
+        dmnd_read | (1 << 12) | (1 << 14) | (1 << 13),
+        dmnd_read | (1 << 13),
+    ];
+    t[LL][1] = [dmnd_write | l3_hit | l3_miss, dmnd_write | l3_miss];
+    t[NODE][1] = [
+        dmnd_write | (1 << 12) | (1 << 14) | (1 << 13),
+        dmnd_write | (1 << 13),
+    ];
+    t[LL][2] = [dmnd_prefetch | l3_hit | l3_miss, dmnd_prefetch | l3_miss];
+    t[NODE][2] = [
+        dmnd_prefetch | (1 << 12) | (1 << 14) | (1 << 13),
+        dmnd_prefetch | (1 << 13),
+    ];
     t
 };
 
@@ -1384,9 +1399,12 @@ const GLM_HW_CACHE_EVENT_IDS: CacheTable = [
 const GLM_HW_CACHE_EXTRA_REGS: CacheTable = {
     let mut t = [[[0; 2]; 3]; 7];
     let llc_miss = (1 << 33) | (1 << 34) | (1 << 36) | (1 << 37);
-    for (op, dmnd) in [(0, 1), (1, 2), (2, (1 << 4) | (1 << 5))] {
-        t[LL][op] = [dmnd | (1 << 16), dmnd | llc_miss];
-    }
+    t[LL][0] = [1 | (1 << 16), 1 | llc_miss];
+    t[LL][1] = [2 | (1 << 16), 2 | llc_miss];
+    t[LL][2] = [
+        ((1 << 4) | (1 << 5)) | (1 << 16),
+        ((1 << 4) | (1 << 5)) | llc_miss,
+    ];
     t
 };
 
