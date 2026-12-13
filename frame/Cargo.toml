@@ -379,6 +379,7 @@ kernel-test  = [
     "narf-drivers-leds/kernel-test",
     "narf-drivers-backlight/kernel-test",
     "narf-drivers-watchdog/kernel-test",
+    "narf-drivers-crypto/kernel-test",
     "narf-drivers-fs-btrfs/kernel-test",
     "narf-pmbus/kernel-test",
     "narf-spdm/kernel-test",

@@ -427,6 +427,17 @@ pub fn capture() {
 // head is the judge: if the census smoke fails there, this
 // correction is wrong, not the snapshot.
 //
+// DELTA (2026-12-13, #3573 Pi thermal/watchdog/RNG lane): three
+// Subsys registrations added, all unconditional DT-match
+// registrations that touch no hardware at registration time:
+// `hwmon-bcm-thermal` (directly after `hwmon-spd5118`, its
+// registration order in `drivers/hwmon/src/lib.rs`),
+// `watchdog-bcm2835` and `rng200-bcm2711` (frame calls the
+// watchdog and crypto crates directly after hwmon, so they slot
+// before `serial-8250`). Subsys is now 179. Derived from the
+// registration sites and frame's crate call order, not a fresh
+// capture; CI's census smoke is the judge.
+//
 // The recording is reality, not an ideal: on x86_64 the `arch` stage
 // is empty and `ipmi`, `itco_wdt`, and `usb-r8152` each register
 // twice at Subsys (pre-existing duplicate registrations; the census
@@ -584,6 +595,9 @@ const BASELINE_X86_64: [&[&str]; 8] = [
         "hwmon-dell-smm",
         "hwmon-jc42",
         "hwmon-spd5118",
+        "hwmon-bcm-thermal",
+        "watchdog-bcm2835",
+        "rng200-bcm2711",
         "serial-8250",
         "serial-lpss",
         "serial-pci",
@@ -623,7 +637,7 @@ const BASELINE_X86_64: [&[&str]; 8] = [
         "itco_wdt",
         "pl011",
         "psmouse",
-    ], // subsys: 176
+    ], // subsys: 179
     &[
         "modules-sysfs",
         "devfs-mount",

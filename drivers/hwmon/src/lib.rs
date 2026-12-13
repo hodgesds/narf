@@ -27,6 +27,7 @@
 extern crate alloc;
 
 pub mod applesmc;
+pub mod bcm_thermal;
 pub mod cooling;
 pub mod coretemp;
 pub mod dell_smm;
@@ -265,6 +266,10 @@ pub fn register_initcalls() {
     });
     narf_init::register(Stage::Subsys, "hwmon-spd5118", || {
         spd5118::register_initcalls();
+        InitResult::Ok
+    });
+    narf_init::register(Stage::Subsys, "hwmon-bcm-thermal", || {
+        bcm_thermal::register_dt_driver();
         InitResult::Ok
     });
     // Stage::Late: sysfs bridge runs after all Stage::Subsys driver probes.
