@@ -1180,6 +1180,12 @@ pub unsafe extern "C" fn _start_rust(raw: RawBootInfo) -> ! {
             // (zmm) state is lost across a context switch — glibc, which uses
             // zmm in startup, then faults on a corrupted pointer.
             narf_arch::x86_64::xsave::init_task_fpu();
+            // Probe memcpy/memset/memmove dispatch capabilities now
+            // that XCR0 is set, so the first large copy does not pay
+            // CPUID and AVX/AVX-512 selection is confirmed against
+            // the live XCR0. Vector paths stay dormant until the
+            // kernel SIMD guard registers (see x86_64::memops).
+            narf_arch::x86_64::memops::init();
 
             let c = narf_arch::x86_64::xsave::caps();
             let enabled = narf_arch::x86_64::xsave::read_xcr0();

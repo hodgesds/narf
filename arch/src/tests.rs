@@ -7943,3 +7943,151 @@ fn smoke_s3_resume_context_saves_replayable_efer() -> TestResult {
 }
 #[cfg(target_arch = "x86_64")]
 kernel_test_in!("arch/s3", smoke_s3_resume_context_saves_replayable_efer);
+
+/// CPUID-selected memcpy/memset/memmove (`x86_64::memops`): the
+/// selection table is pure, and the scalar/`rep`/dispatched paths
+/// are exercised across every threshold and several alignments,
+/// including overlapping `memmove` in both directions. The vector
+/// variants are deliberately not called here: no kernel SIMD guard
+/// is registered yet, so dispatch must never select them, and
+/// running them bare would clobber user vector state. They are
+/// fixture-validated on the host, where the process owns the
+/// registers; when the guard lane registers, this smoke gains a
+/// guarded arm.
+#[cfg(target_arch = "x86_64")]
+fn smoke_memops_dispatch_and_correctness() -> TestResult {
+    use crate::x86_64::memops::{self, Caps, Path, SimdWidth};
+
+    // Selection table (pure; no hardware involved).
+    let none = Caps::default();
+    let erms = Caps {
+        erms: true,
+        sse2: true,
+        ..Caps::default()
+    };
+    let fast = Caps {
+        erms: true,
+        fsrm: true,
+        fsrs: true,
+        sse2: true,
+        avx: true,
+        avx512: true,
+    };
+    let table: [(Path, Path); 12] = [
+        (memops::select_copy(31, fast, true), Path::Scalar),
+        (memops::select_copy(32, fast, false), Path::Rep),
+        (memops::select_copy(2047, erms, false), Path::Scalar),
+        (memops::select_copy(2048, erms, false), Path::Rep),
+        (memops::select_copy(255, erms, true), Path::Scalar),
+        (
+            memops::select_copy(256, erms, true),
+            Path::Vector(SimdWidth::Sse2),
+        ),
+        // No guard registered: vector is never selected.
+        (memops::select_copy(256, erms, false), Path::Scalar),
+        (memops::select_copy(1_000_000, none, false), Path::Scalar),
+        (memops::select_set(32, fast, false), Path::Rep),
+        (memops::select_set(511, erms, false), Path::Scalar),
+        (memops::select_set(512, erms, false), Path::Rep),
+        (memops::select_move_backward(2048, erms), Path::RepBackward),
+    ];
+    for (got, want) in table {
+        if got != want {
+            return TestResult::Fail("memops selection table mismatch");
+        }
+    }
+
+    const N: usize = 8192 + 128;
+    static mut SRC: [u8; N] = [0; N];
+    static mut DST: [u8; N] = [0; N];
+    // SAFETY: this smoke is the only user of SRC/DST and kernel
+    // tests run one at a time on the boot CPU.
+    let (src, dst) = {
+        (
+            core::ptr::addr_of_mut!(SRC).cast::<u8>(),
+            core::ptr::addr_of_mut!(DST).cast::<u8>(),
+        )
+    };
+    let fill = |p: *mut u8, byte: u8| {
+        for i in 0..N {
+            // SAFETY: p is SRC or DST, both N bytes.
+            unsafe { p.add(i).write(byte) };
+        }
+    };
+    let pattern = |p: *mut u8| {
+        for i in 0..N {
+            // SAFETY: as above.
+            unsafe { p.add(i).write((i as u8).wrapping_mul(37).wrapping_add(11)) };
+        }
+    };
+    const SIZES: [usize; 30] = [
+        0, 1, 2, 3, 4, 5, 7, 8, 9, 15, 16, 17, 31, 32, 33, 63, 64, 65, 127, 128, 255, 256, 257,
+        511, 512, 513, 1024, 2047, 2048, 4096,
+    ];
+    for &len in &SIZES {
+        for &(da, sa) in &[(0usize, 0usize), (1, 3), (7, 13), (63, 1)] {
+            pattern(src);
+            fill(dst, 0xEE);
+            // SAFETY: buffers are N bytes; da/sa + len <= N for
+            // every size above.
+            unsafe { memops::copy_bytes(dst.add(da), src.add(sa), len) };
+            for i in 0..len {
+                // SAFETY: in-bounds reads of SRC/DST.
+                let (got, want) = unsafe { (dst.add(da + i).read(), src.add(sa + i).read()) };
+                if got != want {
+                    return TestResult::Fail("memops copy_bytes mismatch");
+                }
+            }
+            // SAFETY: in-bounds reads.
+            unsafe {
+                if da > 0 && dst.add(da - 1).read() != 0xEE {
+                    return TestResult::Fail("memops copy_bytes head clobber");
+                }
+                if dst.add(da + len).read() != 0xEE {
+                    return TestResult::Fail("memops copy_bytes tail clobber");
+                }
+            }
+            fill(dst, 0xEE);
+            // SAFETY: as above.
+            unsafe { memops::set_bytes(dst.add(da), 0x5A, len) };
+            for i in 0..len {
+                // SAFETY: in-bounds read.
+                if unsafe { dst.add(da + i).read() } != 0x5A {
+                    return TestResult::Fail("memops set_bytes mismatch");
+                }
+            }
+            // SAFETY: in-bounds read.
+            if unsafe { dst.add(da + len).read() } != 0xEE {
+                return TestResult::Fail("memops set_bytes tail clobber");
+            }
+        }
+        // Overlapping memmove, both directions.
+        for off in [-70i32, -33, -1, 1, 7, 33, 70] {
+            pattern(src);
+            fill(dst, 0);
+            // Expected image built byte-wise from the pattern.
+            let base = 80usize;
+            let dst_i = (base as i32 + off) as usize;
+            if dst_i + len > N {
+                continue;
+            }
+            // SAFETY: SRC holds the pattern; copy it to DST first
+            // with the scalar path, then move within DST.
+            unsafe {
+                memops::scalar_copy(dst, src, N);
+                memops::move_bytes(dst.add(dst_i), dst.add(base), len);
+            }
+            for i in 0..len {
+                // SAFETY: in-bounds reads; SRC is the untouched
+                // pattern the move must reproduce.
+                let (got, want) = unsafe { (dst.add(dst_i + i).read(), src.add(base + i).read()) };
+                if got != want {
+                    return TestResult::Fail("memops move_bytes overlap mismatch");
+                }
+            }
+        }
+    }
+    TestResult::Pass
+}
+#[cfg(target_arch = "x86_64")]
+kernel_test_in!("arch/memops", smoke_memops_dispatch_and_correctness);
