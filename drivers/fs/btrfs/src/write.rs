@@ -1372,11 +1372,21 @@ fn fs_commit_from(out: CowOut, gen: u64, csum_type: u16) -> Result<FsCommit, FsE
 ///  * an explicit request — `sync`/`syncfs`, an `fsync` the tree-log cannot
 ///    serve, administrative work, unmount.
 ///
-/// There is no bound on the number of operations: Linux has none (a
-/// transaction's size is bounded by the space its delayed refs and dirty
-/// metadata may reserve), and the cap this driver had (512 operations) made
-/// a busy desktop commit about once a second, every commit closing the
-/// transaction to all writers while it froze.
+/// There is no bound on the number of operations as such: Linux has none
+/// (a transaction's size is bounded by the space its delayed refs and
+/// dirty metadata may reserve), and the cap this driver had (512
+/// operations) made a busy desktop commit about once a second, every
+/// commit closing the transaction to all writers while it froze. What is
+/// bounded is the batch's recorded load ([`BATCH_LOAD_LIMIT`]): staging
+/// snapshots the COW and allocator state for rollback, and the commit
+/// freezes the transaction for as long as recording the batch takes, so
+/// both costs grow with what the batch holds. A mass delete on a
+/// filesystem with ample free metadata otherwise accumulates one
+/// transaction until the reserve or the commit interval stops it, each
+/// unlink slower than the last and the eventual freeze long enough to
+/// look like a hang. Linux throttles the same backlog
+/// (`btrfs_should_throttle` on delayed refs, the cleaner committing a
+/// transaction whose delayed refs pile up).
 ///
 /// The batch owns the three things that must be shared across its operations
 /// rather than rebuilt per operation:
@@ -1397,6 +1407,14 @@ pub(crate) struct SubvolBatch {
     qgroup: Option<Vec<QgroupCharge>>,
     ops: usize,
 }
+
+/// Recorded load one batch may accumulate before it commits: pending and
+/// freed fs-tree blocks, plus dropped, added and new data references —
+/// the entries staging snapshots and the commit records. Sized so a
+/// mass delete commits every thousand-odd files (Linux's delayed-ref
+/// throttle is the same order), not so small that ordinary work commits
+/// constantly.
+const BATCH_LOAD_LIMIT: usize = 1024;
 
 #[derive(Clone, Debug)]
 pub(crate) struct FsBatch {
@@ -1443,7 +1461,8 @@ pub(crate) struct FsBatch {
     /// The operation about to be staged only releases space (unlink, rmdir,
     /// eviction) and may borrow the global reserve. Consumed by staging.
     op_reclaims: bool,
-    /// An operation borrowed the global reserve: commit before accepting
+    /// An operation borrowed the global reserve, or the batch's recorded
+    /// load reached [`BATCH_LOAD_LIMIT`]: commit before accepting
     /// anything else.
     force_commit: bool,
     /// Ranges this batch allocated and dropped again before any commit
@@ -1465,7 +1484,8 @@ impl FsBatch {
     }
 
     /// Whether the transaction must commit before it takes another
-    /// operation: one of its operations borrowed the global reserve.
+    /// operation: one of its operations borrowed the global reserve, or
+    /// its recorded load reached [`BATCH_LOAD_LIMIT`].
     pub(crate) fn must_commit(&self) -> bool {
         self.force_commit
     }
@@ -2204,6 +2224,22 @@ async fn batch_stage_refs<B: BlockDevice + 'static>(
         *slot = slot.saturating_add(bytes);
     }
     batch.ops += 1;
+    // Bound the recorded load (see `BATCH_LOAD_LIMIT`): the operation
+    // that reaches it commits the batch, as one that borrowed the
+    // global reserve does. Log replay stages through here too and
+    // flushes nothing itself — replay is one transaction — so the flag
+    // simply makes the next ordinary operation commit first.
+    let load = batch.dropped_data.len()
+        + batch.added_data.len()
+        + batch.new_data.len()
+        + batch
+            .trees
+            .values()
+            .map(|tree| tree.cow.pending.len() + tree.cow.freed.len())
+            .sum::<usize>();
+    if load >= BATCH_LOAD_LIMIT {
+        batch.force_commit = true;
+    }
     // Return what this batch allocated and dropped again to its allocator,
     // once no lock-free reader can still reach it through a root sampled
     // before the drop. While readers run the ranges stay queued; a later
@@ -3552,9 +3588,14 @@ impl<'a, B: BlockDevice + 'static> PathCow<'a, B> {
     /// next operation touched rather than the whole accumulated path.
     pub(crate) fn suspend(mut self) -> (CowState, Vec<(u64, Vec<u8>, u8)>) {
         let dirty = core::mem::take(&mut self.state.dirty);
-        // Everything pending is about to be published to readers.
-        let published: Vec<u64> = self.state.pending.keys().copied().collect();
-        self.state.sealed.extend(published);
+        // Everything pending is about to be published to readers, so
+        // none of it may be rewritten in place again. Only the dirty
+        // blocks need sealing here: every other pending block was
+        // sealed by the suspend that published it, and a block made or
+        // changed since is dirty by construction (`store`, `cow_node`).
+        // Sealing all of `pending` made every operation of a batch pay
+        // for every block the batch had touched so far.
+        self.state.sealed.extend(dirty.iter().copied());
         let out: Vec<(u64, Vec<u8>, u8)> = dirty
             .into_iter()
             .filter_map(|addr| {
