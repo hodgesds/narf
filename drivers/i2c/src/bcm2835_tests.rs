@@ -214,8 +214,8 @@ fn smoke_bcm_i2c_nack_and_divider() -> TestResult {
     // Divider: ceil to even; unrepresentable rates refused.
     if divider_for(250_000_000, 100_000) != Some(2500)
         || divider_for(250_000_000, 400_000) != Some(626)
-        || divider_for(250_000_000, 100) != None
-        || divider_for(0, 100_000) != None
+        || divider_for(250_000_000, 100).is_some()
+        || divider_for(0, 100_000).is_some()
     {
         return TestResult::Fail("divider computation mismatch");
     }

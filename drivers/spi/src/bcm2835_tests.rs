@@ -188,8 +188,8 @@ fn smoke_bcm_spi_freq_needs_core_clock() -> TestResult {
     }
     if divider_for(250_000_000, 125_000_000) != Some(2)
         || divider_for(250_000_000, 31_250_000) != Some(8)
-        || divider_for(250_000_000, 100) != None
-        || divider_for(0, 1_000_000) != None
+        || divider_for(250_000_000, 100).is_some()
+        || divider_for(0, 1_000_000).is_some()
     {
         return TestResult::Fail("divider computation mismatch");
     }
