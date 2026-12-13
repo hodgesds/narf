@@ -404,9 +404,10 @@ three. The USB datapath exports (`narf_usb_*`) require `BusDevice`. Their
 optionally reported through a completion callback (task context, the
 module's domain) and collected with `narf_usb_poll`. `drivers/usb/ftdi` is the
 worked example: a USB-serial driver built entirely from completions;
-`drivers/usb/ch341` is a second one, for WCH CH340/CH341, and
+`drivers/usb/ch341` is a second one, for WCH CH340/CH341,
 `drivers/usb/cp210x` another (vendor control OUT with a data stage,
-interface-indexed requests). The block
+interface-indexed requests), and `drivers/usb/pl2303` another, with a
+control-OUT data stage (`SET_LINE_CODING`). The block
 exports (`narf_blk_*`) require `BlockDevice`. A registered disk joins the
 block registry (`/dev/<name>`, partitions, filesystems). Each request runs
 synchronously: the kernel calls the module's

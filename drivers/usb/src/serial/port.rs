@@ -320,14 +320,12 @@ pub fn configure_plan(
             plan.push(ControlXfer::with_data(rt, req, wv, wi, &coding));
             // SET_CONTROL_LINE_STATE (CDC PSTN §6.3.12, the form
             // pl2303 uses): wValue bit 0 = DTR, bit 1 = RTS.
-            let mut lines: u16 = 0;
-            if settings.dtr {
-                lines |= 0x0001;
-            }
-            if settings.rts {
-                lines |= 0x0002;
-            }
-            plan.push(ControlXfer::new(0x21, 0x22, lines, iface as u16));
+            plan.push(ControlXfer::new(
+                pl2303::SET_CONTROL_REQUEST_TYPE,
+                pl2303::SET_CONTROL_REQUEST,
+                pl2303::encode_control_lines(settings.dtr, settings.rts),
+                iface as u16,
+            ));
         }
         ChipFamily::Ch341 => {
             if settings.baud == 0 || ch341::calc_divisor(settings.baud).is_none() {
@@ -438,16 +436,12 @@ pub fn modem_plan(family: ChipFamily, iface: u8, dtr: bool, rts: bool) -> Vec<Co
             cp210x::encode_modem_ctrl(dtr, rts),
             iface as u16,
         )],
-        ChipFamily::Pl2303 => {
-            let mut lines: u16 = 0;
-            if dtr {
-                lines |= 0x0001;
-            }
-            if rts {
-                lines |= 0x0002;
-            }
-            alloc::vec![ControlXfer::new(0x21, 0x22, lines, iface as u16)]
-        }
+        ChipFamily::Pl2303 => alloc::vec![ControlXfer::new(
+            pl2303::SET_CONTROL_REQUEST_TYPE,
+            pl2303::SET_CONTROL_REQUEST,
+            pl2303::encode_control_lines(dtr, rts),
+            iface as u16,
+        )],
         ChipFamily::Ch341 => alloc::vec![ControlXfer::new(
             ch341::RT_HOST_TO_DEV_VENDOR,
             ch341::REQ_MODEM_CTRL,

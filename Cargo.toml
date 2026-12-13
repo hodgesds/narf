@@ -179,6 +179,7 @@ members = [
     "drivers/usb/ch341",
     "drivers/usb/cp210x",
     "drivers/usb/ftdi",
+    "drivers/usb/pl2303",
     "drivers/usb/storage",
     "drivers/sdio",
     "drivers/sound",
