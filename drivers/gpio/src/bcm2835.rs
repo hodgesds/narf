@@ -38,11 +38,11 @@
 //!   `#gpio-cells` recorded, controller registered by node path.
 //!
 //! What this slice does not do, by design / unresolved:
-//! - Bank IRQ binding: the two GIC specifiers are parsed and
-//!   recorded, not bound (no DT interrupt-parent resolution into a
-//!   vector exists for platform drivers yet; the SDHCI DT probe
-//!   records-and-polls the same way). `handle_irq` is the demux a
-//!   future binding calls.
+//! - Bank IRQ binding: both specifiers resolve through the node's
+//!   interrupt-parent chain to GIC SPIs and are requested at probe
+//!   (`narf_interrupts::of_irq::request_of_gic_spi`, Linux
+//!   `irq_of_parse_and_map` + `request_irq`); `handle_irq` is the
+//!   demux and clears `GPEDS`, so the level lines are unmasked.
 //! - Consumer `pinctrl-0` resolution: pin groups are parsed and
 //!   applicable, but nothing walks a consumer's `pinctrl-0` phandle
 //!   to the group yet, so firmware pin state still covers boot
@@ -625,6 +625,23 @@ impl<R: BcmRegs> GpioController for BcmGpio<R> {
     }
 }
 
+/// Bound bank lines, kept for the kernel's lifetime.
+static IRQ_LINES: IrqSafeSpinLock<Vec<narf_interrupts::shared_intx::SharedLine>> =
+    IrqSafeSpinLock::new(Vec::new());
+
+/// Bank IRQ action: demux `GPEDS` (clears the pending bits, which
+/// drops the level line) into the per-pin handlers.
+fn gpio_bank_irq(cookie: u64) -> narf_interrupts::dispatch::IrqStatus {
+    // SAFETY: cookie is the registry-owned `Arc<BcmGpio<MmioRegs>>`
+    // installed by `dt_probe`; it is never freed.
+    let ctrl = unsafe { &*(cookie as *const BcmGpio<MmioRegs>) };
+    if ctrl.handle_irq() == 0 {
+        narf_interrupts::dispatch::IrqStatus::None
+    } else {
+        narf_interrupts::dispatch::IrqStatus::Handled
+    }
+}
+
 /// Register the DT match. The Stage::Device `probe_all_dt` walk
 /// binds enabled nodes.
 pub fn register_dt_driver() {
@@ -663,6 +680,35 @@ fn dt_probe(blob: &'static [u8], path: &str) -> Result<(), narf_bus::ProbeError>
     // controller.
     let regs = unsafe { MmioRegs::new(region.va()) };
     let ctrl = Arc::new(BcmGpio::new(String::from(path), node.chip, regs));
+    // Drop stale GPEDS events, then bind both bank IRQs. The
+    // controller Arc is kept by the registry (and IRQ_LINES'
+    // cookie names it), so the handler's pointer stays live.
+    let _ = ctrl.handle_irq();
+    let cookie = Arc::as_ptr(&ctrl) as u64;
+    for index in 0..2 {
+        // SAFETY: GIC init precedes Device-stage DT probes; cookie
+        // is the registry-owned controller above.
+        match unsafe {
+            narf_interrupts::of_irq::request_of_gic_spi(
+                blob,
+                path,
+                index,
+                "bcm2835-gpio",
+                cookie,
+                gpio_bank_irq,
+                false,
+            )
+        } {
+            Ok(line) => IRQ_LINES.lock().push(line),
+            Err(e) => {
+                use core::fmt::Write as _;
+                let _ = writeln!(
+                    narf_console::Writer,
+                    "  bcm2835-gpio: bank IRQ {index} not bound: {e:?}"
+                );
+            }
+        }
+    }
     crate::registry::register_unique(ctrl);
     Ok(())
 }

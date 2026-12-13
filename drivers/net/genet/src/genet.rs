@@ -20,10 +20,13 @@
 //! uses the simplest setup Linux also supports: every descriptor
 //! assigned to the default queue (16), RGMII/RGMII-RXID to the
 //! external GPHY, Clause-22 MDIO through `UMAC_MDIO_CMD`, and a
-//! polled datapath. The DT `interrupts` (GIC_SPI 157/158) are
-//! parsed and recorded but not bound — no GENET IRQ/NAPI path yet,
-//! so RX is drained by a polling pump exactly as the polled PCI
-//! families do.
+//! polled datapath. The DT `interrupts` (GIC_SPI 157/158) resolve
+//! through the interrupt-parent chain and are bound to dispatch
+//! vectors at probe with `IRQF_NO_AUTOEN`: no GENET INTRL2 mask /
+//! NAPI path exists yet to quiesce the level sources, so the lines
+//! stay masked at the GIC and RX is drained by a polling pump
+//! exactly as the polled PCI families do. Enabling them is the
+//! INTRL2/NAPI slice, via `SharedLine::enable`.
 //!
 //! What this slice does not do, by design:
 //! - Multi-queue, RSS, checksum/TSO offload, VLAN filtering, WoL,
@@ -905,6 +908,21 @@ impl Genet {
 
 static CONTROLLER: IrqSafeSpinLock<Option<Arc<Genet>>> = IrqSafeSpinLock::new(None);
 
+/// Bound DT interrupt lines (masked, NO_AUTOEN), kept for the
+/// kernel's lifetime.
+static IRQ_LINES: IrqSafeSpinLock<alloc::vec::Vec<narf_interrupts::shared_intx::SharedLine>> =
+    IrqSafeSpinLock::new(alloc::vec::Vec::new());
+
+/// Deliveries seen if a line is ever unmasked before the INTRL2
+/// slice lands; the source cannot be cleared here, so this reports
+/// `None` and the dispatcher's unhandled-IRQ guard masks it.
+static IRQ_COUNT: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+
+fn genet_irq(_cookie: u64) -> narf_interrupts::dispatch::IrqStatus {
+    IRQ_COUNT.fetch_add(1, Ordering::AcqRel);
+    narf_interrupts::dispatch::IrqStatus::None
+}
+
 fn genet_send_frame(_cookie: u64, frame: &[u8], _meta: narf_net::TxMeta) -> Result<(), ()> {
     let dev = CONTROLLER.lock().clone().ok_or(())?;
     dev.tx(frame).map_err(|_| ())
@@ -987,6 +1005,27 @@ fn dt_probe(blob: &'static [u8], path: &str) -> Result<(), narf_bus::ProbeError>
             return Err(narf_bus::ProbeError::BadDevice);
         }
     };
+    // Bind both DT interrupts to vectors, masked (NO_AUTOEN, see
+    // module docs): resolution failure is logged, not fatal to the
+    // polled datapath.
+    for index in 0..2 {
+        // SAFETY: GIC init precedes Device-stage DT probes; the
+        // handler only counts, and NO_AUTOEN keeps the line masked
+        // until an INTRL2/NAPI slice can quiesce the source.
+        match unsafe {
+            narf_interrupts::of_irq::request_of_gic_spi(
+                blob, path, index, "genet", 0, genet_irq, true,
+            )
+        } {
+            Ok(line) => IRQ_LINES.lock().push(line),
+            Err(e) => {
+                let _ = writeln!(
+                    narf_console::Writer,
+                    "  genet: IRQ {index} not bound: {e:?}"
+                );
+            }
+        }
+    }
     let initial: LinkSample = dev.link().to_link_sample();
     *CONTROLLER.lock() = Some(dev.clone());
     narf_drivers::record_bound(narf_drivers::BoundDriver {

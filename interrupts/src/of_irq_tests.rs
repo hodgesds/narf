@@ -326,3 +326,98 @@ kernel_test_in!(
     "interrupts",
     smoke_interrupts_of_irq_parse_one_and_parent_climbing
 );
+
+/// Raspi4b/BCM2711 shape (tracker #3565): root `interrupt-parent`
+/// names the GIC-400, `/soc` inherits it, and the platform devices
+/// the Pi lanes merged carry the specifiers their fixtures pin —
+/// GENET `<0 157 4> <0 158 4>`, GPIO `<0 113 4> <0 114 4>`, EMMC2
+/// `<0 126 4>`, PCIe `<0 148 4>`. `resolve_gic_spi_by_path` must
+/// give INTID = 32 + SPI, level. The legacy Arasan host's
+/// `<2 30>` under the BCM2835 intc (two cells, not a GIC) must be
+/// refused, not misread. A PCIe `interrupt-map` nexus (INTx pin to
+/// GIC) must still follow through `pci_intx`.
+fn smoke_interrupts_of_irq_raspi4b_gic400_binding() -> TestResult {
+    use super::resolve_gic_spi_by_path;
+    const INTC: u32 = 5;
+    let dev = |name: &'static str, props: Vec<(&'static str, Vec<u8>)>| Node {
+        name,
+        props,
+        children: Vec::new(),
+    };
+    let gic400 = Node {
+        name: "interrupt-controller@40041000",
+        props: alloc::vec![
+            ("compatible", b"arm,gic-400\0".to_vec()),
+            ("interrupt-controller", Vec::new()),
+            ("#interrupt-cells", cells(&[3])),
+            ("#address-cells", cells(&[2])),
+            ("phandle", cells(&[GIC])),
+        ],
+        children: Vec::new(),
+    };
+    let legacy = dev(
+        "interrupt-controller@7e00b200",
+        alloc::vec![
+            ("compatible", b"brcm,bcm2836-armctrl-ic\0".to_vec()),
+            ("interrupt-controller", Vec::new()),
+            ("#interrupt-cells", cells(&[2])),
+            ("phandle", cells(&[INTC])),
+        ],
+    );
+    let soc = Node {
+        name: "soc",
+        props: alloc::vec![
+            ("#address-cells", cells(&[1])),
+            ("#size-cells", cells(&[1])),
+            ("ranges", Vec::new()),
+        ],
+        children: alloc::vec![
+            dev(
+                "ethernet@7d580000",
+                alloc::vec![("interrupts", cells(&[0, 157, 4, 0, 158, 4]))]
+            ),
+            dev(
+                "gpio@7e200000",
+                alloc::vec![("interrupts", cells(&[0, 113, 4, 0, 114, 4]))]
+            ),
+            dev(
+                "mmc@7e340000",
+                alloc::vec![("interrupts", cells(&[0, 126, 4]))]
+            ),
+            dev(
+                "mmc@7e300000",
+                alloc::vec![
+                    ("interrupt-parent", cells(&[INTC])),
+                    ("interrupts", cells(&[2, 30])),
+                ]
+            ),
+        ],
+    };
+    let mut pcie = bridge(&[0x0000, 0, 0, 1, GIC, 0, 0, 0, 111, 4]);
+    pcie.name = "pcie@7d500000";
+    pcie.props.push(("interrupts", cells(&[0, 148, 4])));
+    let root_props = alloc::vec![("interrupt-parent", cells(&[GIC]))];
+    let blob = build_with_root(root_props, alloc::vec![gic400, legacy, soc, pcie]);
+    let cases: [(&str, usize, Option<(u32, bool)>); 8] = [
+        ("/soc/ethernet@7d580000", 0, Some((189, true))),
+        ("/soc/ethernet@7d580000", 1, Some((190, true))),
+        ("/soc/gpio@7e200000", 0, Some((145, true))),
+        ("/soc/gpio@7e200000", 1, Some((146, true))),
+        ("/soc/mmc@7e340000", 0, Some((158, true))),
+        ("/pcie@7d500000", 0, Some((180, true))),
+        // Legacy two-cell intc specifier: refused, not an SPI.
+        ("/soc/mmc@7e300000", 0, None),
+        ("/soc/ethernet@7d580000", 2, None),
+    ];
+    for (path, index, want) in cases {
+        if resolve_gic_spi_by_path(&blob, path, index) != want {
+            return TestResult::Fail("raspi4b GIC-400 resolution differs from the DT specifiers");
+        }
+    }
+    // INTx through the PCIe node's interrupt-map nexus to the GIC.
+    if pci_intx(&blob, 0, 0, 0x00, 1).as_ref().and_then(gic_spi) != Some((143, true)) {
+        return TestResult::Fail("PCIe interrupt-map INTx must reach the GIC-400");
+    }
+    TestResult::Pass
+}
+kernel_test_in!("interrupts", smoke_interrupts_of_irq_raspi4b_gic400_binding);

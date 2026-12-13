@@ -42,8 +42,13 @@
 //!   reaches only the first GiB) is not modelled, so the DT host
 //!   is PIO-only until DMA-range allocation exists. SDMA/ADMA
 //!   buffers above the window would corrupt silently; PIO cannot.
-//! - Interrupts: parsed and recorded, not bound. The core polls
-//!   (card detect included), exactly as the PCI probe does.
+//! - Interrupts: resolved through the interrupt-parent chain and
+//!   bound to a dispatch vector with `IRQF_NO_AUTOEN` (signal
+//!   enables masked first); the core still polls (card detect
+//!   included), exactly as the PCI probe does, and owns clearing
+//!   interrupt status. The legacy Arasan host's two-cell BCM2835
+//!   intc specifier does not resolve to a GIC SPI and is not bound
+//!   (that cascade is its own slice).
 
 use narf_firmware_fdt as fdt;
 use narf_lib::sync::IrqSafeSpinLock;
@@ -344,6 +349,27 @@ impl<T: SdhciTransport> SdhciTransport for Iproc32Transport<T> {
     }
 }
 
+/// Bound DT interrupt line (masked, NO_AUTOEN), kept for the
+/// kernel's lifetime.
+static IRQ_LINES: IrqSafeSpinLock<alloc::vec::Vec<narf_interrupts::shared_intx::SharedLine>> =
+    IrqSafeSpinLock::new(alloc::vec::Vec::new());
+
+/// Deliveries seen if the line is unmasked before an IRQ-driven
+/// core lands. Status is deliberately not cleared: the polling
+/// core owns it and clearing here would steal completions.
+static IRQ_COUNT: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+
+fn sdhci_irq(cookie: u64) -> narf_interrupts::dispatch::IrqStatus {
+    // SAFETY: cookie is the probe's ioremapped SDHCI window
+    // (0x30 = Normal + Error Interrupt Status, 32-bit-only host).
+    let status = unsafe { core::ptr::read_volatile((cookie + 0x30) as *const u32) };
+    if status == 0 {
+        return narf_interrupts::dispatch::IrqStatus::None;
+    }
+    IRQ_COUNT.fetch_add(1, core::sync::atomic::Ordering::AcqRel);
+    narf_interrupts::dispatch::IrqStatus::Handled
+}
+
 /// Register the DT match. The Stage::Device `probe_all_dt` walk
 /// binds enabled nodes.
 pub fn register_dt_driver() {
@@ -385,8 +411,9 @@ fn dt_probe(blob: &'static [u8], path: &str) -> Result<(), narf_bus::ProbeError>
             prefetchable: false,
         },
     };
+    let irq_va = mmio.virt;
     let io = alloc::sync::Arc::new(Iproc32Transport::new(MmioTransport { region: mmio }));
-    let dev = match Sdhci::bring_up_transport(io, host.broken_cd, true) {
+    let dev = match Sdhci::bring_up_transport(io.clone(), host.broken_cd, true) {
         Ok(d) => d,
         Err(e) => {
             let _ = writeln!(
@@ -398,6 +425,25 @@ fn dt_probe(blob: &'static [u8], path: &str) -> Result<(), narf_bus::ProbeError>
             return Err(narf_bus::ProbeError::BadDevice);
         }
     };
+    // Mask the SDHCI signal enables (0x38: Normal + Error Interrupt
+    // Signal Enable, in-tree `drivers/sdio` SIGNAL_ENABLE) so the
+    // polled core's status bits cannot assert the line, then bind
+    // the DT interrupt masked (NO_AUTOEN). Failure is logged, not
+    // fatal: polling is the datapath either way.
+    io.write32(0x38, 0);
+    // SAFETY: GIC init precedes Device-stage DT probes; cookie is
+    // the ioremapped window, live for the kernel's lifetime, and
+    // NO_AUTOEN keeps the line masked.
+    match unsafe {
+        narf_interrupts::of_irq::request_of_gic_spi(
+            blob, path, 0, "sdhci-dt", irq_va, sdhci_irq, true,
+        )
+    } {
+        Ok(line) => IRQ_LINES.lock().push(line),
+        Err(e) => {
+            let _ = writeln!(narf_console::Writer, "  sdhci-dt: IRQ not bound: {e:?}");
+        }
+    }
     *CONTROLLER.lock() = Some(dev);
     let is_emmc = publish_installed();
     narf_drivers::record_bound(narf_drivers::BoundDriver {

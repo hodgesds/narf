@@ -42,6 +42,13 @@ use crate::uart_8250::UartBase;
 pub const REG_DR: usize = 0x000;
 /// Flag register — offset +0x018.
 pub const REG_FR: usize = 0x018;
+/// Interrupt mask set/clear — offset +0x038 (PL011 TRM register
+/// summary; Linux `UART011_IMSC` in amba-pl011.c).
+pub const REG_IMSC: usize = 0x038;
+/// Masked interrupt status — offset +0x040 (`UART011_MIS`).
+pub const REG_MIS: usize = 0x040;
+/// Interrupt clear — offset +0x044 (`UART011_ICR`).
+pub const REG_ICR: usize = 0x044;
 
 // ── Register bit fields ─────────────────────────────────────────────
 
@@ -204,6 +211,7 @@ fn register_pl011s() {
                 PL011_NAMES[index],
             ) {
                 registered += 1;
+                bind_pl011_irq(blob, node.base);
             }
         }
     }
@@ -214,6 +222,90 @@ fn register_pl011s() {
             115_200,
             PL011_NAME,
         );
+    }
+}
+
+/// Bound PL011 lines, kept for the kernel's lifetime.
+#[cfg(target_arch = "aarch64")]
+static IRQ_LINES: narf_lib::sync::IrqSafeSpinLock<
+    alloc::vec::Vec<narf_interrupts::shared_intx::SharedLine>,
+> = narf_lib::sync::IrqSafeSpinLock::new(alloc::vec::Vec::new());
+
+/// PL011 IRQ action: clear whatever masked status asserted
+/// (`pl011_int`'s ICR write). The port is polled and `IMSC` is
+/// masked at bind, so this only fires if a later slice unmasks a
+/// source; clearing keeps the level line from storming meanwhile.
+#[cfg(target_arch = "aarch64")]
+fn pl011_irq(cookie: u64) -> narf_interrupts::dispatch::IrqStatus {
+    // SAFETY: cookie is the probe's ioremapped PL011 window, live
+    // for the kernel's lifetime.
+    let mis = unsafe { narf_arch::mmio::read32(cookie + REG_MIS as u64) };
+    if mis == 0 {
+        return narf_interrupts::dispatch::IrqStatus::None;
+    }
+    // SAFETY: as above; ICR is write-1-to-clear.
+    unsafe { narf_arch::mmio::write32(cookie + REG_ICR as u64, mis) };
+    narf_interrupts::dispatch::IrqStatus::Handled
+}
+
+/// Resolve the PL011 at `base` in `blob` through its
+/// interrupt-parent chain and bind its GIC SPI (Linux
+/// `irq_of_parse_and_map` + `request_irq`). `IMSC` is masked
+/// first — the byte port is polled — so unmasking the GIC line
+/// cannot storm; an IRQ-driven RX slice unmasks sources in `IMSC`
+/// when it lands. Failure is logged, not fatal.
+#[cfg(target_arch = "aarch64")]
+fn bind_pl011_irq(blob: &[u8], base: u64) {
+    let mut path = None;
+    narf_firmware_fdt::walk_with_translation(blob, |node_path, props, cells, tr| {
+        if path.is_some()
+            || narf_firmware_fdt::node_status(props) != narf_firmware_fdt::Status::Okay
+        {
+            return;
+        }
+        let mut ours = false;
+        let mut reg = None;
+        for (name, value) in props {
+            match name {
+                "compatible" => {
+                    ours = narf_firmware_fdt::compatible_matches(
+                        value,
+                        narf_firmware_fdt::console::PL011_COMPATIBLE,
+                    );
+                }
+                "reg" => reg = tr.translate_reg(cells, value, 0),
+                _ => {}
+            }
+        }
+        if ours && reg.is_some_and(|(addr, _)| addr == base) {
+            let mut full = alloc::string::String::new();
+            for i in 0..node_path.depth() as usize {
+                full.push('/');
+                full.push_str(node_path.segment(i).unwrap_or(""));
+            }
+            path = Some(full);
+        }
+    });
+    let Some(path) = path else { return };
+    let Some(va) = crate::registry::uarts()
+        .into_iter()
+        .find(|u| u.base == crate::uart_8250::UartBase::Mmio(PhysAddr::new(base)))
+        .and_then(|u| u.virt)
+    else {
+        return;
+    };
+    // SAFETY: `va` is the registry's live ioremap of this PL011;
+    // masking IMSC is the polled port's own source control.
+    unsafe { narf_arch::mmio::write32(va + REG_IMSC as u64, 0) };
+    // SAFETY: GIC init precedes the Subsys-stage serial initcall;
+    // cookie is the live mapping above and the handler clears ICR.
+    match unsafe {
+        narf_interrupts::of_irq::request_of_gic_spi(blob, &path, 0, "pl011", va, pl011_irq, false)
+    } {
+        Ok(line) => IRQ_LINES.lock().push(line),
+        Err(e) => {
+            let _ = writeln!(Writer, "  serial-pl011: IRQ not bound: {e:?}");
+        }
     }
 }
 
@@ -255,8 +347,9 @@ fn register_pl011(base_raw: u64, clock_hz: u32, baud: u32, name: &'static str) -
         // 8250 concept and unused by the PL011 handle.
         reg_shift: 0,
         clock_hz,
-        // The PL011 IRQ is a GIC SPI, not an ISA-style line; the
-        // byte port is polled and never uses it.
+        // The PL011 IRQ is a GIC SPI, not an ISA-style line; it is
+        // bound separately (see `bind_pl011_irq`), not through this
+        // ISA-shaped field. The byte port is polled.
         irq: None,
         name,
         baud,

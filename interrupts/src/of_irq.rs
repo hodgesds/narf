@@ -67,6 +67,27 @@ impl NodeId {
         found
     }
 
+    /// The node at a full DT path (`"/soc/gpio@7e200000"`; `"/"` is
+    /// the root), the shape the bus DT-match probe hands drivers.
+    pub fn by_path_str(blob: &[u8], path: &str) -> Option<Self> {
+        if path == "/" {
+            return Some(Self::ROOT);
+        }
+        let mut segments = [""; fdt::MAX_PATH_DEPTH];
+        let mut count = 0usize;
+        for segment in path.split('/').filter(|s| !s.is_empty()) {
+            if count >= segments.len() {
+                return None;
+            }
+            segments[count] = segment;
+            count += 1;
+        }
+        if count == 0 {
+            return None;
+        }
+        Self::by_path(blob, &segments[..count])
+    }
+
     /// `of_get_parent`.
     fn parent(self, blob: &[u8]) -> Option<Self> {
         if self == Self::ROOT {
@@ -600,6 +621,81 @@ pub fn gic_spi(irq: &OfIrq) -> Option<(u32, bool)> {
         4 => Some((intid, true)),
         _ => None,
     }
+}
+
+/// Linux `irq_of_parse_and_map(device, index)` restricted to the
+/// controller NARF can actually deliver: parse through every
+/// `interrupt-parent` / `interrupt-map` nexus, then require the final
+/// controller to be a supported GIC and its specifier a GIC SPI.
+/// A legacy cascaded controller (the BCM2835 `intc`, two cells) is
+/// refused rather than misread as an SPI: binding it needs that
+/// controller's own demux, a separate slice. Returns
+/// `(INTID, level)`.
+pub fn resolve_gic_spi(blob: &[u8], device: NodeId, index: usize) -> Option<(u32, bool)> {
+    let irq = of_irq_parse_one(blob, device, index)?;
+    if !is_gic(blob, irq.controller) {
+        return None;
+    }
+    gic_spi(&irq)
+}
+
+/// [`resolve_gic_spi`] for the node at a full DT `path`
+/// (`"/soc/gpio@7e200000"`, the bus DT-match probe contract).
+pub fn resolve_gic_spi_by_path(blob: &[u8], path: &str, index: usize) -> Option<(u32, bool)> {
+    resolve_gic_spi(blob, NodeId::by_path_str(blob, path)?, index)
+}
+
+/// Why [`request_of_gic_spi`] did not bind.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum RequestError {
+    /// No such node, no interrupt at `index`, or it does not resolve
+    /// to a GIC SPI (see [`resolve_gic_spi`]).
+    NoIrq,
+    /// The SPI's shared line refused (`request_irq` errno inside).
+    Line(crate::shared_intx::Error),
+}
+
+/// `irq_of_parse_and_map` + `request_irq(irq, handler, IRQF_SHARED,
+/// name, cookie)` for the DT node at `path`: resolve interrupt
+/// `index` through its interrupt-parent chain / interrupt-map to a
+/// GIC SPI, reserve that SPI's dispatch vector, install `handler`,
+/// and (unless `no_autoen`, Linux `IRQF_NO_AUTOEN`) unmask the line.
+/// The returned line must be kept for the binding's lifetime.
+///
+/// # Safety
+/// The GIC is initialized (initcall order: interrupt controller
+/// before device probes), and `handler`/`cookie` stay valid while
+/// the returned line lives; with `no_autoen == false` the handler
+/// quiesces its device before returning `Handled`.
+pub unsafe fn request_of_gic_spi(
+    blob: &[u8],
+    path: &str,
+    index: usize,
+    name: &'static str,
+    cookie: u64,
+    handler: crate::dispatch::SyncHandler,
+    no_autoen: bool,
+) -> Result<crate::shared_intx::SharedLine, RequestError> {
+    let (intid, level) = resolve_gic_spi_by_path(blob, path, index).ok_or(RequestError::NoIrq)?;
+    // SAFETY: caller contract; `intid` is where this node's
+    // interrupt resolves in the boot tree.
+    let line = unsafe {
+        crate::shared_intx::SharedLine::get_spi(
+            intid,
+            crate::shared_intx::Trigger {
+                level,
+                active_low: false,
+            },
+        )
+    }
+    .map_err(RequestError::Line)?;
+    if no_autoen {
+        line.request_irq_no_autoen(name, cookie, handler)
+    } else {
+        line.request_irq(name, cookie, handler)
+    }
+    .map_err(RequestError::Line)?;
+    Ok(line)
 }
 
 #[path = "of_irq_tests.rs"]

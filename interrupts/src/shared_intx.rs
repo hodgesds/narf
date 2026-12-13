@@ -315,6 +315,42 @@ impl SharedLine {
         Ok(())
     }
 
+    /// `request_irq(..., IRQF_SHARED | IRQF_NO_AUTOEN, ...)`: install
+    /// the action but leave the line masked at the controller. For a
+    /// device whose interrupt source this driver cannot yet quiesce
+    /// (its mask register / datapath is a later slice): the vector and
+    /// handler are bound, so enabling later is [`Self::enable`], but a
+    /// level source nobody can clear cannot storm the CPU meanwhile.
+    pub fn request_irq_no_autoen(
+        &self,
+        name: &'static str,
+        cookie: u64,
+        handler: SyncHandler,
+    ) -> Result<(), Error> {
+        let mut d = DESCS.lock();
+        let desc = d
+            .iter_mut()
+            .find(|x| x.source == self.source)
+            .ok_or(Error::Route)?;
+        desc.actions.push((name, cookie));
+        drop(d);
+        dispatch::install_handler_named(self.vector, name, cookie, handler);
+        Ok(())
+    }
+
+    /// `enable_irq(irq)` for a line bound with
+    /// [`Self::request_irq_no_autoen`]: unmask at the controller.
+    /// The caller must have armed the device-side source masking /
+    /// handler quiesce first, exactly as Linux requires.
+    pub fn enable(&self) {
+        hw_mask(self.source, false);
+    }
+
+    /// `disable_irq(irq)`: mask at the controller, actions stay.
+    pub fn disable(&self) {
+        hw_mask(self.source, true);
+    }
+
     /// `free_irq(irq, dev_id)`: remove the action and wait for a running
     /// handler (`synchronize_irq`); the last action masks the line
     /// (`irq_shutdown`).
