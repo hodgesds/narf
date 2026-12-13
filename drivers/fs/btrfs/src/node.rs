@@ -1074,7 +1074,16 @@ impl<B: BlockDevice + 'static> BtrfsNode<B> {
             // back: its anchor came too late to stop it, and the name it
             // came by is gone or going.
             match &result {
-                Ok(node) if vol.is_evicting(tree, node.ino) => vol.note_lookup_retry(),
+                Ok(node) if vol.is_evicting(tree, node.ino) => {
+                    vol.note_lookup_retry();
+                    // Yield before retrying: the eviction this lookup
+                    // is waiting out may be queued on this CPU, and a
+                    // retry loop whose tree reads complete from cache
+                    // never lets it run — the lookup spins, the
+                    // eviction starves, and a delete that is making
+                    // progress looks hung.
+                    crate::write::step_break().await;
+                }
                 _ => return result,
             }
         }

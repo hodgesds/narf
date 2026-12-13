@@ -5370,7 +5370,14 @@ impl<B: BlockDevice + 'static> BtrfsVolume<B> {
         if self.inode_is_open(tree, ino) {
             return false;
         }
-        self.evicting.lock().insert((tree, ino));
+        // Already claimed is not claimed again: a second eviction of
+        // the same inode interleaving steps with the first would drop
+        // the same extents twice. The reaper lock keeps the ordinary
+        // paths apart; this keeps a leaked or re-entered claim from
+        // silently becoming two evictions.
+        if !self.evicting.lock().insert((tree, ino)) {
+            return false;
+        }
         core::sync::atomic::fence(core::sync::atomic::Ordering::SeqCst);
         if self.inode_is_open(tree, ino) {
             self.end_eviction(tree, ino);
