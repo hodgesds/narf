@@ -62,8 +62,10 @@ use narf_linux_perf_uapi::{
 use narf_linux_perf_uapi::{PERF_ATTR_FLAG_INHERIT_THREAD, PERF_SAMPLE_CGROUP, PERF_SAMPLE_MAX};
 #[cfg(target_arch = "aarch64")]
 use narf_linux_perf_uapi::{
-    PERF_COUNT_HW_BRANCH_INSTRUCTIONS, PERF_COUNT_HW_BRANCH_MISSES, PERF_COUNT_HW_CACHE_MISSES,
-    PERF_COUNT_HW_CPU_CYCLES, PERF_COUNT_HW_INSTRUCTIONS,
+    PERF_COUNT_HW_BRANCH_INSTRUCTIONS, PERF_COUNT_HW_BRANCH_MISSES, PERF_COUNT_HW_BUS_CYCLES,
+    PERF_COUNT_HW_CACHE_MISSES, PERF_COUNT_HW_CACHE_REFERENCES, PERF_COUNT_HW_CPU_CYCLES,
+    PERF_COUNT_HW_INSTRUCTIONS, PERF_COUNT_HW_STALLED_CYCLES_BACKEND,
+    PERF_COUNT_HW_STALLED_CYCLES_FRONTEND, PERF_TYPE_HW_CACHE,
 };
 use sched::{FlexibleSchedIn, SchedState, Slot, NO_TASK};
 
@@ -7418,17 +7420,93 @@ fn check_core_event_open(
     )
 }
 
+/// Linux `armv8_pmuv3_perf_map` (arch/arm64/kernel/perf_event.c): the
+/// generic hardware ids on the architectural PMUv3 events. Ref-cycles
+/// has no entry (unsupported). Event codes: INST_RETIRED 0x08,
+/// L1D_CACHE 0x04, L1D_CACHE_REFILL 0x03, PC_WRITE_RETIRED 0x0c,
+/// BR_MIS_PRED 0x10, BUS_CYCLES 0x1d, STALL_FRONTEND 0x23,
+/// STALL_BACKEND 0x24.
+#[cfg(target_arch = "aarch64")]
+const ARMV8_PMUV3_PERF_MAP: [Option<u16>; 10] = [
+    None,       // cpu-cycles: the dedicated cycle counter
+    Some(0x08), // instructions
+    Some(0x04), // cache-references
+    Some(0x03), // cache-misses
+    Some(0x0c), // branch-instructions
+    Some(0x10), // branch-misses
+    Some(0x1d), // bus-cycles
+    Some(0x23), // stalled-cycles-frontend
+    Some(0x24), // stalled-cycles-backend
+    None,       // ref-cycles: no PMUv3 mapping
+];
+
+/// Linux `armv8_pmuv3_perf_cache_map`: [type][op][result], rows L1D,
+/// L1I, LL, DTLB, ITLB, BPU, NODE; `None` is unsupported
+/// (`PERF_CACHE_MAP_ALL_UNSUPPORTED` default). L1I_CACHE 0x14,
+/// L1I_CACHE_REFILL 0x01, L1D_TLB 0x25, L1D_TLB_REFILL 0x05,
+/// L1I_TLB 0x26, L1I_TLB_REFILL 0x02, BR_PRED 0x12, BR_MIS_PRED 0x10.
+/// Per-core maps (A53/A57/Thunder/Vulcan) differ in the impdef rows;
+/// NARF has no MIDR-based PMU selection yet, so the architectural map
+/// is the one used, as Linux does for an unknown PMUv3 part.
+#[cfg(target_arch = "aarch64")]
+const ARMV8_PMUV3_PERF_CACHE_MAP: [[[Option<u16>; 2]; 3]; 7] = [
+    // L1D
+    [
+        [Some(0x04), Some(0x03)],
+        [Some(0x04), Some(0x03)],
+        [None, None],
+    ],
+    // L1I
+    [[Some(0x14), Some(0x01)], [None, None], [None, None]],
+    // LL
+    [[None, None], [None, None], [None, None]],
+    // DTLB
+    [[Some(0x25), Some(0x05)], [None, None], [None, None]],
+    // ITLB
+    [[Some(0x26), Some(0x02)], [None, None], [None, None]],
+    // BPU
+    [
+        [Some(0x12), Some(0x10)],
+        [Some(0x12), Some(0x10)],
+        [None, None],
+    ],
+    // NODE
+    [[None, None], [None, None], [None, None]],
+];
+
 #[cfg(target_arch = "aarch64")]
 fn aarch_pmu_event(attr: &PerfEventAttr) -> Option<AarchPmuEvent> {
     let event = match attr.type_ {
-        PERF_TYPE_HARDWARE => match attr.config {
-            PERF_COUNT_HW_CPU_CYCLES => return Some(AarchPmuEvent::Cycle),
-            PERF_COUNT_HW_INSTRUCTIONS => 0x08,
-            PERF_COUNT_HW_CACHE_MISSES => 0x03,
-            PERF_COUNT_HW_BRANCH_INSTRUCTIONS => 0x0c,
-            PERF_COUNT_HW_BRANCH_MISSES => 0x10,
-            _ => return None,
-        },
+        PERF_TYPE_HARDWARE => {
+            if attr.config == PERF_COUNT_HW_CPU_CYCLES {
+                return Some(AarchPmuEvent::Cycle);
+            }
+            // Keep the named ids referenced so the map order above is
+            // checked against the uapi values at compile time.
+            const _: () = assert!(
+                PERF_COUNT_HW_INSTRUCTIONS == 1
+                    && PERF_COUNT_HW_CACHE_REFERENCES == 2
+                    && PERF_COUNT_HW_CACHE_MISSES == 3
+                    && PERF_COUNT_HW_BRANCH_INSTRUCTIONS == 4
+                    && PERF_COUNT_HW_BRANCH_MISSES == 5
+                    && PERF_COUNT_HW_BUS_CYCLES == 6
+                    && PERF_COUNT_HW_STALLED_CYCLES_FRONTEND == 7
+                    && PERF_COUNT_HW_STALLED_CYCLES_BACKEND == 8
+            );
+            ARMV8_PMUV3_PERF_MAP.get(attr.config as usize).copied()??
+        }
+        PERF_TYPE_HW_CACHE => {
+            let (ty, op, result) = (
+                (attr.config & 0xff) as usize,
+                ((attr.config >> 8) & 0xff) as usize,
+                ((attr.config >> 16) & 0xff) as usize,
+            );
+            ARMV8_PMUV3_PERF_CACHE_MAP
+                .get(ty)?
+                .get(op)?
+                .get(result)
+                .copied()??
+        }
         PERF_TYPE_RAW if attr.config <= u16::MAX as u64 => attr.config as u16,
         _ => return None,
     };
