@@ -813,7 +813,7 @@ pub(super) fn pm_resume_work(
     }
     Ok(Some(alloc::boxed::Box::pin(async move {
         match reset(&owner, None, None).await {
-            Ok(()) => Ok(()),
+            Ok(_report) => Ok(()),
             Err(error) => {
                 let _ = writeln!(
                     narf_console::Writer,
