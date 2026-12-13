@@ -180,6 +180,9 @@ pub struct Device<R: Fullmac> {
     wowl: Option<super::station::wowl::Features>,
     /// nl80211 SET_WOWLAN triggers armed at the next system suspend.
     wowlan: IrqSafeSpinLock<Option<narf_wireless::WowlanConfig>>,
+    /// Sync-readable mirror of the station's WoWL-armed state, for the
+    /// PCI bus PM shim (the station itself sits behind the async mutex).
+    wowl_armed: AtomicBool,
     /// Wake report of the last WoWL resume (`cfg80211_report_wowlan_wakeup`).
     wakeup: IrqSafeSpinLock<Option<super::station::wowl::Wakeup>>,
     up: AtomicBool,
@@ -268,6 +271,9 @@ trait Endpoint: Send + Sync {
     fn suspend(&self, wow_allowed: bool) -> PmFuture<'_>;
     fn resume(&self) -> PmFuture<'_>;
     fn wowlan_wakeup(&self) -> Option<super::station::wowl::Wakeup>;
+    fn wowl_armed(&self) -> bool {
+        false
+    }
 }
 /// System-suspend prepare for the attached PCIe FullMAC owner, if any:
 /// Linux `brcmf_cfg80211_suspend` without WoWL (`brcmf_link_down` on a
@@ -292,6 +298,13 @@ pub fn last_wowlan_wakeup_pcie() -> Option<super::station::wowl::Wakeup> {
     ACTIVE_PCIE.lock().clone()?.wowlan_wakeup()
 }
 /// Paired resume for [`suspend_pcie`].
+/// Whether the PCIe owner's WoWL is armed (PCI bus PM gating).
+pub fn pcie_wowl_armed() -> bool {
+    ACTIVE_PCIE
+        .lock()
+        .clone()
+        .is_some_and(|active| active.wowl_armed())
+}
 pub async fn resume_pcie() -> Result<(), Error> {
     let active = ACTIVE_PCIE.lock().clone();
     match active {
@@ -415,6 +428,7 @@ pub async fn attach_runtime<R: Fullmac + 'static>(
         vht_capabilities: station.vht_capabilities(),
         wowl: station.wowl(),
         wowlan: IrqSafeSpinLock::new(None),
+        wowl_armed: AtomicBool::new(false),
         wakeup: IrqSafeSpinLock::new(None),
         state: Mutex::new(State {
             station,
@@ -1090,6 +1104,8 @@ impl<R: Fullmac + 'static> Endpoint for Device<R> {
                     if result.is_err() {
                         // The transport stays UP; undo WoWL for the unwind.
                         let _ = state.station.wowl_resume().await;
+                    } else {
+                        self.wowl_armed.store(true, Ordering::Release);
                     }
                     return result;
                 }
@@ -1106,6 +1122,9 @@ impl<R: Fullmac + 'static> Endpoint for Device<R> {
     fn wowlan_wakeup(&self) -> Option<super::station::wowl::Wakeup> {
         self.last_wowlan_wakeup()
     }
+    fn wowl_armed(&self) -> bool {
+        self.wowl_armed.load(Ordering::Acquire)
+    }
     fn resume(&self) -> PmFuture<'_> {
         alloc::boxed::Box::pin(async move {
             let mut state = self.state.lock().await;
@@ -1115,6 +1134,7 @@ impl<R: Fullmac + 'static> Endpoint for Device<R> {
                 self.link(None);
                 return result;
             }
+            self.wowl_armed.store(false, Ordering::Release);
             if state.station.wowl_armed() {
                 // brcmf_cfg80211_resume: report and clear the wake reason.
                 match state.station.wowl_resume().await {

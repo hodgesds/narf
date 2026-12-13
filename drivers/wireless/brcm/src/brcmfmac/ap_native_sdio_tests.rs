@@ -62,6 +62,7 @@ fn sdio_shell(name: String, station: Station<SdioRuntime>) -> Arc<SdioDevice> {
         vht_capabilities,
         wowl: None,
         wowlan: narf_lib::sync::IrqSafeSpinLock::new(None),
+        wowl_armed: AtomicBool::new(false),
         wakeup: narf_lib::sync::IrqSafeSpinLock::new(None),
         up: AtomicBool::new(false),
         power_save: AtomicU8::new(0),
