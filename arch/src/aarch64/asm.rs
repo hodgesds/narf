@@ -119,51 +119,109 @@ pub unsafe fn idle_halt_then_disable() {
     }
 }
 
-/// 128-bit atomic compare-and-swap via `CASP`.
+/// 128-bit atomic compare-and-swap.
+///
+/// On the generic aarch64 baseline this is one `CASPAL` (ARMv8.1
+/// LSE). On a no-LSE build (`--board raspi4b`: Cortex-A72,
+/// ARMv8.0) it is the architecturally equivalent exclusive-pair
+/// loop — `LDXP`/`STXP` are base ARMv8.0 — with acquire on the
+/// load and release on the store, matching `CASPAL`'s
+/// acquire-release semantics. The selection is compile-time
+/// (`target_feature = "lse"`), so a Pi image contains no LSE
+/// instruction on this path at all.
 ///
 /// # Safety
 /// `ptr` must be 16-byte aligned and point to valid, writable memory.
-/// This implementation requires ARMv8.1-LSE support.
 #[inline(always)]
 pub unsafe fn cas128(ptr: *mut u128, old: u128, new: u128) -> Result<u128, u128> {
-    let old_low = old as u64;
-    let old_high = (old >> 64) as u64;
-    let new_low = new as u64;
-    let new_high = (new >> 64) as u64;
+    #[cfg(target_feature = "lse")]
+    {
+        let old_low = old as u64;
+        let old_high = (old >> 64) as u64;
+        let new_low = new as u64;
+        let new_high = (new >> 64) as u64;
 
-    let res_low: u64;
-    let res_high: u64;
+        let res_low: u64;
+        let res_high: u64;
 
-    compiler_fence(Ordering::SeqCst);
-    // SAFETY: CASP (with acquire-release semantics: CASPAL) is valid
-    // on ARMv8.1+ CPUs. NARF's aarch64 baseline includes LSE.
-    // ptr alignment is the caller's responsibility.
-    // Rust's `asm!` disallows `name = inout("xN")` syntax — when a
-    // register is explicit you reference it by register name directly
-    // in the template. CASP needs specific pairs (x0+x1 for the old
-    // value, x2+x3 for the new) so we bind those by position.
-    // SAFETY: CASP (with acquire-release semantics: CASPAL) is valid
-    // on ARMv8.1+ CPUs. NARF's aarch64 baseline includes LSE.
-    // ptr alignment is the caller's responsibility.
-    // SAFETY: Valid memory or trusted environment
-    unsafe {
-        asm!(
-            "caspal x0, x1, x2, x3, [{ptr}]",
-            inout("x0") old_low  => res_low,
-            inout("x1") old_high => res_high,
-            in("x2")    new_low,
-            in("x3")    new_high,
-            ptr = in(reg) ptr,
-            options(nostack),
-        );
+        compiler_fence(Ordering::SeqCst);
+        // SAFETY: CASPAL is valid on ARMv8.1+ CPUs, and this arm
+        // only compiles when the build baseline includes LSE.
+        // ptr alignment is the caller's responsibility.
+        // Rust's `asm!` disallows `name = inout("xN")` syntax —
+        // when a register is explicit you reference it by register
+        // name directly in the template. CASP needs specific pairs
+        // (x0+x1 for the old value, x2+x3 for the new) so we bind
+        // those by position.
+        unsafe {
+            asm!(
+                "caspal x0, x1, x2, x3, [{ptr}]",
+                inout("x0") old_low  => res_low,
+                inout("x1") old_high => res_high,
+                in("x2")    new_low,
+                in("x3")    new_high,
+                ptr = in(reg) ptr,
+                options(nostack),
+            );
+        }
+        compiler_fence(Ordering::SeqCst);
+
+        let res = (res_low as u128) | ((res_high as u128) << 64);
+        if res == old {
+            Ok(res)
+        } else {
+            Err(res)
+        }
     }
-    compiler_fence(Ordering::SeqCst);
+    #[cfg(not(target_feature = "lse"))]
+    {
+        // Exclusive-pair loop. `ldaxp` loads the current pair and
+        // marks the reservation; if it is not `old`, clear the
+        // reservation (`clrex`) and report the snapshot. If it is
+        // `old`, `stlxp` stores the new pair with release
+        // semantics, failing (status != 0) iff the reservation was
+        // lost — retry from the load. A failed store therefore
+        // never reports a stale `Err`: the loop only exits with a
+        // value actually observed in memory.
+        let res_low: u64;
+        let res_high: u64;
+        compiler_fence(Ordering::SeqCst);
+        // SAFETY: LDXP/STXP pair atomics are base ARMv8.0; ptr is
+        // 16-byte aligned per the caller contract. The status
+        // register is a plain output; the pair registers are
+        // written by the load before any read.
+        unsafe {
+            asm!(
+                "2:",
+                "ldaxp {res_low}, {res_high}, [{ptr}]",
+                "cmp {res_low}, {old_low}",
+                "ccmp {res_high}, {old_high}, #0, eq",
+                "b.ne 3f",
+                "stlxp {status:w}, {new_low}, {new_high}, [{ptr}]",
+                "cbnz {status:w}, 2b",
+                "b 4f",
+                "3:",
+                "clrex",
+                "4:",
+                ptr = in(reg) ptr,
+                old_low = in(reg) old as u64,
+                old_high = in(reg) (old >> 64) as u64,
+                new_low = in(reg) new as u64,
+                new_high = in(reg) (new >> 64) as u64,
+                res_low = out(reg) res_low,
+                res_high = out(reg) res_high,
+                status = out(reg) _,
+                options(nostack),
+            );
+        }
+        compiler_fence(Ordering::SeqCst);
 
-    let res = (res_low as u128) | ((res_high as u128) << 64);
-    if res == old {
-        Ok(res)
-    } else {
-        Err(res)
+        let res = (res_low as u128) | ((res_high as u128) << 64);
+        if res == old {
+            Ok(res)
+        } else {
+            Err(res)
+        }
     }
 }
 

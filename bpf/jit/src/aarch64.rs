@@ -1382,6 +1382,22 @@ fn emit_atomic_mem(
     addr: u8,
     s: u8,
 ) -> Result<(), JitError> {
+    // The RMW forms below are ARMv8.1 LSE instructions. A no-LSE
+    // kernel build (`--board raspi4b`, Cortex-A72) must never emit
+    // them: refuse, and the program runs interpreted — complete,
+    // just slower. `LDAR`/`STLR` (load-acquire / store-release)
+    // are base ARMv8.0 and stay emitted. The gate is scoped to
+    // aarch64 targets so the host-compiled encoder tests (x86_64
+    // host, where `target_feature = "lse"` is simply absent) keep
+    // pinning the LSE encodings.
+    if cfg!(all(target_arch = "aarch64", not(target_feature = "lse")))
+        && !matches!(op, AtomicOp::LoadAcquire | AtomicOp::StoreRelease)
+    {
+        return Err(JitError::Unsupported {
+            at,
+            what: "atomic RMW needs LSE; this build has none (interpreted fallback)",
+        });
+    }
     let wide = size == Size::Dw;
     // `<ldop>AL Rs=s, Rt=rt, [addr]`.
     let rmw = |e: &mut Emit, base: u32, rt: u8| {

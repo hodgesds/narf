@@ -557,6 +557,16 @@ kernel IPC. CI checks both native-ring feature configurations.
 ### aarch64
 - Kernel target: `aarch64-unknown-none`; EFI loader target:
   `aarch64-unknown-uefi`.
+- CPU baseline is a board axis (`cargo narf --board`), separate
+  from the target triple: `generic` (default) builds with
+  `-C target-feature=+lse` (ARMv8.1 LSE atomics); `raspi4b`
+  (Raspberry Pi 4, Cortex-A72, ARMv8.0) builds the same target
+  with `-lse`, so compiler atomics lower to LL/SC loops and
+  `cfg(target_feature = "lse")` fallbacks are selected. Every
+  other aarch64 target is unchanged. `.cargo/config.toml`
+  carries the generic baseline only; the Pi build exists solely
+  through `cargo narf --arch=aarch64 --board=raspi4b` (kernel
+  and `.ko` modules alike).
 - Linker script places kernel per platform (QEMU virt at `0x4008_0000`).
 - Bootloader: U-Boot/direct FDT or the AA64 removable-media EFI loader;
   devicetree consumed by `boot/`.
