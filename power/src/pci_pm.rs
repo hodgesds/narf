@@ -901,6 +901,16 @@ impl PciDevPm {
         self.d3cold_allowed.store(allowed, Ordering::Release);
     }
 
+    /// Wake can be signalled from D3cold: the function asserts PME from
+    /// D3cold (`pme_support` bit4) and the platform companion carries a
+    /// valid wake route (`adev->wakeup.flags.valid`, `_PRW`/`_DSW`), so
+    /// arming wake and then removing main power still wakes the system.
+    /// Either half missing means D3cold would swallow the wake event.
+    pub fn wake_from_d3cold_supported(&self) -> bool {
+        self.pci_pme_capable(PciState::D3Cold)
+            && self.platform.as_ref().is_some_and(|p| p.wakeup_valid())
+    }
+
     /// `platform_pci_set_wakeup`.
     fn platform_pci_set_wakeup(&self, enable: bool) -> i32 {
         self.platform.as_ref().map_or(0, |p| p.set_wakeup(enable))
@@ -1439,11 +1449,12 @@ impl DevicePmOps for PciSystemPm {
 /// enters the target D-state either way. `.resume` runs after
 /// `pci_pm_resume_noirq` restored D0 and config, before the async resume.
 ///
-/// D3cold policy: no wifi driver in tree carries a Linux
-/// `pci_d3cold_disable` equivalent, so a WoW-armed function is capped at
-/// D3hot (`d3cold_allowed` off for that transition) and a cold suspend
-/// keeps the platform default. Flagged for Daniel in the PR; revisit per
-/// driver when a Linux policy is grounded.
+/// D3cold policy (Daniel, 2026-12-13): a WoW-armed function may enter
+/// D3cold where wake from D3cold is supported
+/// ([`PciDevPm::wake_from_d3cold_supported`]: PME from D3cold plus a
+/// valid ACPI `_DSW` wake route); where it is not, the transition is
+/// capped at D3hot (`d3cold_allowed` off) so WoW is never armed into a
+/// state that cannot wake. A cold suspend keeps the platform default.
 pub struct AsyncPreparedPm {
     cap: Cap<BusDeviceCap, Write>,
     device: BusDevice,
@@ -1478,7 +1489,8 @@ impl AsyncPreparedPm {
             f()?;
         }
         let wow = wake && (self.wow_armed)();
-        self.pci.set_d3cold_allowed(!wow);
+        self.pci
+            .set_d3cold_allowed(!wow || self.pci.wake_from_d3cold_supported());
         // The async phase may already have entered D3hot itself (mt76 /
         // rtw WoW); refresh `current_state` from PMCSR so the noirq
         // `pci_prepare_to_sleep` arms PME/_DSW without re-entering D3.

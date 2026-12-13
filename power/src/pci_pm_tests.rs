@@ -756,12 +756,16 @@ kernel_test_in!("power", smoke_power_pci_dev_wait_no_d3_and_no_d1d2);
 // ---- AsyncPreparedPm (wifi bus-PM wiring, #3627) ----
 
 /// A power-manageable platform: D3cold when allowed, else D3hot; records
-/// wake and power transitions in the shared log.
-struct PlatformPm(Log);
+/// wake and power transitions in the shared log. The bool is the ACPI
+/// companion's wake validity (`_PRW`/`_DSW` route present).
+struct PlatformPm(Log, bool);
 impl PciPlatformWake for PlatformPm {
     fn set_wakeup(&self, enable: bool) -> i32 {
         self.0.lock().push(Op::Platform(enable));
         0
+    }
+    fn wakeup_valid(&self) -> bool {
+        self.1
     }
     fn power_manageable(&self) -> bool {
         true
@@ -798,17 +802,17 @@ impl Drop for ShimFixture {
     }
 }
 
-fn shim_fixture(slot: u8, pmcsr: u16) -> ShimFixture {
+fn shim_fixture(slot: u8, pmcsr: u16, pme: u8, wake_valid: bool) -> ShimFixture {
     let cap = Cap::<BusDeviceCap, Write>::bootstrap();
     let log: Log = Arc::new(IrqSafeSpinLock::new(Vec::new()));
     let model = Arc::new(Model {
-        // PME from D3hot and D3cold.
-        pmc: Some(pmc(0b11000)),
+        pmc: Some(pmc(pme)),
         pmcsr: IrqSafeSpinLock::new(pmcsr),
         log: log.clone(),
     });
     let io: Arc<dyn PciSleepIo> = model.clone();
-    let platform: Option<Arc<dyn PciPlatformWake>> = Some(Arc::new(PlatformPm(log.clone())));
+    let platform: Option<Arc<dyn PciPlatformWake>> =
+        Some(Arc::new(PlatformPm(log.clone(), wake_valid)));
     let pci = PciDevPm::with_io(cap, device(slot), io, platform, true);
     let wow = Arc::new(core::sync::atomic::AtomicBool::new(false));
     let wow_read = wow.clone();
@@ -832,26 +836,27 @@ fn shim_fixture(slot: u8, pmcsr: u16) -> ShimFixture {
     }
 }
 
-fn smoke_power_pci_pm_async_prepared_wow_arms_pme_d3hot_only() -> TestResult {
-    let f = shim_fixture(51, 0x0000);
+fn smoke_power_pci_pm_async_prepared_wow_arms_pme_d3cold_when_wake_supported() -> TestResult {
+    // PME from D3hot and D3cold, valid ACPI wake route: WoW may D3cold.
+    let f = shim_fixture(51, 0x0000, 0b11000, true);
     f.wow.store(true, Ordering::Release);
     if !f.layer.may_wakeup() || suspend3(&f.layer).is_err() {
         return TestResult::Fail("WoW-armed async-prepared suspend failed");
     }
     let log = taken(&f.log);
-    // Save before the D3hot entry; PME_En set; platform wake armed once;
-    // D3cold never chosen for a WoW-armed function.
+    // Save before the native D3hot entry; PME_En set; platform wake armed
+    // once; then the platform transition removes main power (D3cold).
     let save = log.iter().position(|op| *op == Op::Save);
     let d3 = log.iter().position(|op| *op == Op::Write(0x0103));
     if save.is_none()
         || d3.is_none()
         || save > d3
         || log.iter().filter(|op| **op == Op::Platform(true)).count() != 1
-        || log.contains(&Op::Driver("platform-d3cold"))
+        || !log.contains(&Op::Driver("platform-d3cold"))
         || *f.model.pmcsr.lock() & 0x0103 != 0x0103
         || !f.pci.device_may_wakeup()
     {
-        return TestResult::Fail("WoW suspend must save, arm PME/_DSW and enter D3hot only");
+        return TestResult::Fail("WoW suspend must save, arm PME/_DSW and may enter D3cold");
     }
     if resume3(&f.layer).is_err() {
         return TestResult::Fail("WoW resume failed");
@@ -868,11 +873,11 @@ fn smoke_power_pci_pm_async_prepared_wow_arms_pme_d3hot_only() -> TestResult {
 }
 kernel_test_in!(
     "power",
-    smoke_power_pci_pm_async_prepared_wow_arms_pme_d3hot_only
+    smoke_power_pci_pm_async_prepared_wow_arms_pme_d3cold_when_wake_supported
 );
 
 fn smoke_power_pci_pm_async_prepared_cold_no_pme_platform_d3cold() -> TestResult {
-    let f = shim_fixture(52, 0x0000);
+    let f = shim_fixture(52, 0x0000, 0b11000, true);
     if f.layer.may_wakeup() || suspend3(&f.layer).is_err() {
         return TestResult::Fail("cold async-prepared suspend failed");
     }
@@ -896,16 +901,18 @@ kernel_test_in!(
 
 fn smoke_power_pci_pm_async_prepared_self_d3hot_reconciles() -> TestResult {
     // mt76/rtw WoW: the async phase already armed PME and entered D3hot.
-    let f = shim_fixture(53, 0x0103);
+    let f = shim_fixture(53, 0x0103, 0b11000, true);
     f.wow.store(true, Ordering::Release);
     if suspend3(&f.layer).is_err() {
         return TestResult::Fail("self-D3hot suspend failed");
     }
     let log = taken(&f.log);
     // The bus layer still saves and arms the platform route once, but does
-    // not re-enter D3hot (no D3hot transition delay) or drop PME_En.
+    // not re-enter D3hot (no D3hot transition delay) or drop PME_En; wake
+    // from D3cold is supported here, so it deepens to platform D3cold.
     if !log.contains(&Op::Save)
         || log.iter().filter(|op| **op == Op::Platform(true)).count() != 1
+        || !log.contains(&Op::Driver("platform-d3cold"))
         || log.contains(&Op::Delay(super::PCI_PM_D3HOT_WAIT_US))
         || *f.model.pmcsr.lock() & 0x0103 != 0x0103
     {
@@ -919,4 +926,33 @@ fn smoke_power_pci_pm_async_prepared_self_d3hot_reconciles() -> TestResult {
 kernel_test_in!(
     "power",
     smoke_power_pci_pm_async_prepared_self_d3hot_reconciles
+);
+
+fn smoke_power_pci_pm_async_prepared_wow_d3hot_when_wake_from_d3cold_unsupported() -> TestResult {
+    // Either missing half caps WoW at D3hot: no PME from D3cold
+    // (pme_support D3hot only), or no valid ACPI wake route.
+    for (slot, pme, wake_valid) in [(54, 0b01000, true), (55, 0b11000, false)] {
+        let f = shim_fixture(slot, 0x0000, pme, wake_valid);
+        f.wow.store(true, Ordering::Release);
+        if suspend3(&f.layer).is_err() {
+            return TestResult::Fail("WoW fallback suspend failed");
+        }
+        let log = taken(&f.log);
+        if log.contains(&Op::Driver("platform-d3cold"))
+            || !log.contains(&Op::Driver("platform-d3hot"))
+            || log.iter().filter(|op| **op == Op::Platform(true)).count() != 1
+            || *f.model.pmcsr.lock() & 0x0103 != 0x0103
+            || f.pci.current_state() != PciState::D3Hot
+        {
+            return TestResult::Fail("WoW without D3cold wake must cap at D3hot");
+        }
+        if resume3(&f.layer).is_err() || f.pci.current_state() != PciState::D0 {
+            return TestResult::Fail("WoW fallback resume must return to D0");
+        }
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "power",
+    smoke_power_pci_pm_async_prepared_wow_d3hot_when_wake_from_d3cold_unsupported
 );
