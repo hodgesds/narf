@@ -4,9 +4,9 @@
 
 //! The superblock across a read-write mount, and the write gate.
 //!
-//! NARF writes ext4 metadata in place, never through the journal. It keeps
-//! the superblock the way Linux ext4 does when it has no journal
-//! (`fs/ext4/super.c`):
+//! On a journaled read-write mount NARF writes ext4 metadata through the
+//! journal (`jbd.rs`); without one it writes in place. Either way it keeps
+//! the superblock the way Linux ext4 does (`fs/ext4/super.c`):
 //!
 //! - **Mount read-write** (`ext4_setup_super`): clear `EXT4_VALID_FS`, bump
 //!   `s_mnt_count`, set `s_mtime`, give `s_max_mnt_count` its default, and
@@ -416,7 +416,6 @@ impl<B: BlockDevice + 'static> Ext2Volume<B> {
             );
             return Err(FsError::InvalidData);
         }
-        self.read_only.store(false, Ordering::Release);
         // `__ext4_remount` starts the journal on the way to read-write
         // (`ext4_load_journal` ran at mount; `jbd2_journal_start_commit`
         // and the commit timer follow the writable state). A volume
@@ -427,15 +426,23 @@ impl<B: BlockDevice + 'static> Ext2Volume<B> {
         // to replay. This is the usual boot shape (root mounted `ro`,
         // then remounted `rw`), so it must not depend on how the
         // volume was first mounted.
-        if let Err(error) = self.journal_start().await {
-            self.read_only.store(true, Ordering::Release);
-            return Err(error);
+        // Start the journal and mark the superblock dirty while
+        // ordinary writes are still refused, so `RECOVER` is on media
+        // (FUA + flush in `sb_update`) before any writer can start a
+        // transaction; only then let writes in. A journal already
+        // running (remount read-only, then read-write again) is left
+        // as it is, including on a `setup_super` failure.
+        let journal_started = !self.journaling();
+        if journal_started {
+            self.journal_start().await?;
         }
         if let Err(error) = self.setup_super().await {
-            self.journal_disable();
-            self.read_only.store(true, Ordering::Release);
+            if journal_started {
+                self.journal_disable();
+            }
             return Err(error);
         }
+        self.read_only.store(false, Ordering::Release);
         Ok(())
     }
 

@@ -1456,15 +1456,17 @@ impl<B: BlockDevice + 'static> Ext2Volume<B> {
     /// write that depends on them ([`sb_state`]). The caller reconciles
     /// the running transaction's copy itself
     /// ([`Self::patch_running_sb`]): copying `src` over it wholesale
-    /// would roll back the transaction's uncommitted counters.
+    /// would roll back the transaction's uncommitted counters. No
+    /// read-only check: the only caller is `sb_update`, whose callers
+    /// are the state changes themselves (`setup_super` on a remount
+    /// read-write runs while the volume still refuses ordinary writes,
+    /// so `RECOVER` is on media before any writer is let in); each
+    /// caller gates itself.
     pub(crate) async fn write_byte_range_fua(
         &self,
         byte_off: u64,
         src: &[u8],
     ) -> Result<(), FsError> {
-        if self.is_read_only() {
-            return Err(FsError::ReadOnly);
-        }
         let result = self.write_byte_range_device(byte_off, src, true).await;
         let first_page = byte_off / PAGE_SIZE as u64;
         let end_page = (byte_off + src.len() as u64).div_ceil(PAGE_SIZE as u64);
