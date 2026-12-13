@@ -2389,8 +2389,15 @@ kernel-free.
   compiled unchanged, but its `narf_wireless::ap_control` authorities are
   unconstructible in the module (a private uninhabited field), so nothing in
   the `.ko` can start those paths.
-- **Not carried (built-in only).** AP/P2P/ROC, WoW and system PM
-  (suspend/resume), power-save control, the userspace SME, DT/NVMEM
+- **System PM.** Probe registers `narf_register_device_pm`; suspend and
+  resume are polled on the module executor (`module_pm.rs`). Suspend is
+  the cold, non-WoW `pci::suspend` (generation retired with its
+  DMA-stop proof, function parked); resume is `pci::resume` (config
+  0x41 cleared, fresh-ROM boot scheduled, netdev rebound and the
+  retained association replayed as after recovery).
+- **Not carried (built-in only).** AP/P2P/ROC, WoW (not advertised, no
+  wake source armed; suspend never takes the WoW path), power-save
+  control, the userspace SME, DT/NVMEM
   calibration and the PCI-only diagnostic entry points (`pci::scan_passive`
   … `pci::poll_ethernet`).
 - **KABI.** Only shared exports; ath10k adds none of its own.

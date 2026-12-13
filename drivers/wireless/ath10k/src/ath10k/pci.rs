@@ -458,14 +458,15 @@ async fn retire_owner(
     }
 }
 
-#[cfg(feature = "builtin")]
 static PARKED: IrqSafeSpinLock<Option<(super::boot::Restart, u32)>> = IrqSafeSpinLock::new(None);
-#[cfg(feature = "builtin")]
 static SUSPEND_PINNED: IrqSafeSpinLock<u8> = IrqSafeSpinLock::new(0);
 
 /// System suspend without WoWLAN (`pm.rs`): retire the live generation and
 /// park the function identity for [`resume`]. A refusal leaves it usable.
-#[cfg(feature = "builtin")]
+/// Both builds run this: built in through the async system-PM registry,
+/// in ath10k.ko through `narf_register_device_pm` (`pci_kabi.rs`). The
+/// module build carries no WoWLAN, so its suspend is always this cold
+/// path and no wake source is armed.
 pub async fn suspend() -> Result<(), super::pm::SuspendError> {
     let mut session = SESSION.lock().await;
     let facts = super::pm::Facts {
@@ -478,6 +479,7 @@ pub async fn suspend() -> Result<(), super::pm::SuspendError> {
         return Ok(());
     }
     let owner = session.as_mut().ok_or(super::pm::SuspendError::Busy)?;
+    #[cfg(feature = "builtin")]
     if let DriverSession::Radio(radio) = owner {
         // mac80211 with a WoWLAN configuration calls `ath10k_wow_op_suspend`
         // first; its failure ("return 1") falls back to the stop below.
@@ -568,7 +570,6 @@ pub async fn resume_async() -> bool {
 
 /// `ath10k_pci_resume` + `ath10k_start`: clear config 0x41 and schedule a
 /// fresh-ROM boot of the parked function. `false` when nothing was parked.
-#[cfg(feature = "builtin")]
 pub fn resume() -> bool {
     let Some((parked, revision)) = PARKED.lock().take() else {
         return false;
@@ -577,7 +578,6 @@ pub fn resume() -> bool {
     true
 }
 
-#[cfg(feature = "builtin")]
 fn restart_parked(parked: super::boot::Restart, revision: u32) {
     let (cap, device) = (parked.cap, parked.device);
     let read = crate::ath10k::platform::pci::invoke(&cap, || {

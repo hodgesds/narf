@@ -44,7 +44,16 @@
 //! retained radio owner (`Radio::disconnect_station`); a later association
 //! needs a fresh generation.
 //!
-//! Not carried (built-in only): AP/P2P/ROC, WoW and system PM, power-save
+//! - **system PM** — `narf_register_device_pm` (`pci_kabi.rs`) delivers
+//!   suspend/resume: the cold, non-WoW cycle (`pci::suspend` retires
+//!   the live generation with its DMA-stop proof and parks the
+//!   function; `pci::resume` clears config 0x41 and schedules the
+//!   fresh-ROM boot, whose `wait_publish` rebinds this netdev and
+//!   replays the retained association as after recovery). WoWLAN stays
+//!   built-in only: it is not advertised, no wake source is armed, and
+//!   suspend never takes the WoW path (the wake side fails closed).
+//!
+//! Not carried (built-in only): AP/P2P/ROC, WoW, power-save
 //! control (the awake default is still submitted) and the userspace SME.
 //! The regulatory domain is the kernel's live one (`platform::reg`).
 

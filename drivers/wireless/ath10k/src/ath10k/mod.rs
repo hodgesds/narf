@@ -102,6 +102,9 @@ mod iface_module;
 #[cfg(feature = "builtin")]
 mod interface;
 mod irq;
+/// The module build's polled device-PM protocol; always compiled so
+/// the kernel tests can pin it.
+pub mod module_pm;
 pub mod pci;
 #[cfg(feature = "module")]
 mod pci_kabi;
