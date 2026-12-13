@@ -146,6 +146,7 @@ pub const ESHUTDOWN: i32 = 108;
 
 pub const ETIMEDOUT: i32 = 110;
 pub const ENOSPC: i32 = 28;
+pub const ENOMEM: i32 = 12;
 pub const EIO: i32 = 5;
 pub const ENOTCONN: i32 = 107;
 pub const ENOENT: i32 = 2;
@@ -509,6 +510,22 @@ pub const EAPOL_QUEUE_MAX: usize = 16;
 pub const RX_QUEUE_MAX: usize = 1024;
 /// `ATH11K_FLUSH_TIMEOUT` (5 s).
 pub const ATH11K_FLUSH_TIMEOUT_MS: u32 = 5000;
+/// TX in-flight bound: frames the hardware/firmware may own before
+/// [`Rt::tx_push_for`] stops dequeuing from the software TXQs. Stock
+/// Linux ath11k advertises no AQL, so mac80211 hands it every queued
+/// frame and the backlog sits in the TCL ring (512 entries on
+/// WCN6855), past fq_codel. NARF's TXQs are the AQM, so the backlog
+/// must stay there: 128 frames is a quarter of that ring and still
+/// several A-MPDUs of aggregation headroom. Completions refill the
+/// bound from [`Rt::service`].
+pub const TX_INFLIGHT_MAX_FRAMES: usize = 128;
+/// Byte half of the TX in-flight bound (see
+/// [`TX_INFLIGHT_MAX_FRAMES`]): a frame-count bound alone lets 128
+/// full-size MSDUs queue ~192 KiB in firmware, and a byte bound
+/// alone lets small frames fill the ring. Whichever binds first
+/// stops the dequeue; the check runs before a frame leaves the TXQ,
+/// so one frame may overshoot the byte bound, never a queue-full.
+pub const TX_INFLIGHT_MAX_BYTES: usize = 256 * 1024;
 
 fn log(args: core::fmt::Arguments<'_>) {
     let _ = writeln!(crate::ath11k::platform::Console, "  ath11k: {}", args);
@@ -2035,6 +2052,7 @@ impl<Io: RtIo, Irq: DpIrq, Q: RtQmi> Rt<Io, Irq, Q> {
             NAPI_BUDGET
         };
         let start = self.napi_next_group;
+        let mut tx_done_total = 0usize;
         for offset in 0..ATH11K_EXT_IRQ_GRP_NUM_MAX {
             let grp = (start + offset) % ATH11K_EXT_IRQ_GRP_NUM_MAX;
             if !group_has_rings(&mask, grp) {
@@ -2051,6 +2069,7 @@ impl<Io: RtIo, Irq: DpIrq, Q: RtQmi> Rt<Io, Irq, Q> {
                 self.dp
                     .service_srng(&mut hif.ce.hal, &hif.io, grp, allowance)
             };
+            tx_done_total += out.tx_done.len();
             let work = out.work_done as usize + out.tx_done.len() + out.reo_status.len();
             if work != 0 && !fired {
                 self.stats.dp_polled_without_irq += 1;
@@ -2068,6 +2087,24 @@ impl<Io: RtIo, Irq: DpIrq, Q: RtQmi> Rt<Io, Irq, Q> {
             self.napi_scheduled = still_scheduled;
             self.stats.dp_napi_resched += still_scheduled.count_ones();
             self.core.hif.irq.reschedule_dp(still_scheduled);
+        }
+        // TX completions reaped above freed in-flight room: refill it
+        // from the software TXQs in the same pass, so a backlog held
+        // by the in-flight bound drains on completions alone and
+        // never waits for the next enqueue or wake. Gated on a
+        // completion actually reaping: a pass with none has no new
+        // room to spend.
+        for vdev_id in 0..self.vdevs.len() as u32 {
+            if tx_done_total == 0 {
+                break;
+            }
+            if self
+                .vdevs
+                .get(vdev_id as usize)
+                .is_some_and(|vdev| vdev.txq.backlog() != 0)
+            {
+                self.tx_push_for(vdev_id);
+            }
         }
         self.route_monitor_rx();
         for failure in self.dp.take_mic_failures() {
@@ -2597,13 +2634,20 @@ impl<Io: RtIo, Irq: DpIrq, Q: RtQmi> Rt<Io, Irq, Q> {
         Ok(id)
     }
 
-    /// `ieee80211_handle_wake_tx_queue`: hand every frame whose hardware
+    /// `ieee80211_handle_wake_tx_queue`: hand frames whose hardware
     /// queue is not stopped to `ath11k_mac_op_tx` → `ath11k_dp_tx`, VO
-    /// first. Within an AC the active TID TXQs and their fq_codel flows are
-    /// scheduled fairly. A frame the DP refuses (`-ENOSPC` with the TX IDR full,
-    /// `-ENOMEM` with the TCL ring full) is freed, as
-    /// `ath11k_mac_op_tx` does with `ieee80211_free_txskb`. Returns the
-    /// frames the DP accepted.
+    /// first, until the TX in-flight bound
+    /// ([`TX_INFLIGHT_MAX_FRAMES`] / [`TX_INFLIGHT_MAX_BYTES`]) is
+    /// reached. Within an AC the active TID TXQs and their fq_codel
+    /// flows are scheduled fairly, and the backlog past the bound
+    /// stays in those TXQs where fq_codel can see it instead of
+    /// queueing in firmware. A frame the DP refuses for a full TX IDR
+    /// (`-ENOSPC`) or TCL ring (`-ENOMEM`) is freed, as
+    /// `ath11k_mac_op_tx` does with `ieee80211_free_txskb`, and the
+    /// round ends there: the frames behind it stay queued for the
+    /// completion-driven refill in [`Rt::service`] rather than being
+    /// dequeued and freed one by one. Returns the frames the DP
+    /// accepted.
     pub fn tx_push(&mut self) -> u32 {
         self.tx_push_for(0)
     }
@@ -2611,7 +2655,18 @@ impl<Io: RtIo, Irq: DpIrq, Q: RtQmi> Rt<Io, Irq, Q> {
     pub fn tx_push_for(&mut self, vdev_id: u32) -> u32 {
         let mut sent = 0;
         let now = self.now_ms();
+        // Hardware room for this round, read once: only this round's
+        // submissions consume it, so it is spent locally.
+        let mut room = self.dp.tx_room(&mut self.core.hif.ce.hal);
         loop {
+            if room == 0 {
+                break;
+            }
+            let (inflight_frames, inflight_bytes) = self.dp.tx_inflight();
+            if inflight_frames >= TX_INFLIGHT_MAX_FRAMES || inflight_bytes >= TX_INFLIGHT_MAX_BYTES
+            {
+                break;
+            }
             let (f, dropped) = match self.vdev_mut(vdev_id) {
                 Some(vdev) => {
                     let f = vdev.txq.dequeue(now).map(|(_, frame)| frame);
@@ -2631,6 +2686,7 @@ impl<Io: RtIo, Irq: DpIrq, Q: RtQmi> Rt<Io, Irq, Q> {
             match self.tx_eth_for_owner(vdev_id, &f.eth, f.csum_partial, f.no_encrypt, f.host) {
                 Ok(submitted) => {
                     sent += 1;
+                    room -= 1;
                     if let Some(id) = f.ack_id {
                         if let Some(slot) = self
                             .vdev_mut(vdev_id)
@@ -2640,9 +2696,14 @@ impl<Io: RtIo, Irq: DpIrq, Q: RtQmi> Rt<Io, Irq, Q> {
                         }
                     }
                 }
-                Err(_) => {
+                Err(e) => {
                     self.host_tx_complete(f.host);
                     self.ack_dropped(vdev_id, f.ack_id);
+                    if e == ENOSPC || e == ENOMEM {
+                        // Hardware full: end the round with the rest
+                        // still queued (see the doc comment).
+                        break;
+                    }
                 }
             }
         }
