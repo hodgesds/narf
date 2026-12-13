@@ -547,3 +547,50 @@ kernel_test_in!(
     "drivers/wireless/ath11k",
     smoke_ath11k_requested_waiter_cannot_cross_vdev_slot_reuse
 );
+
+fn smoke_ath11k_tx_backlog_held_in_txq_and_refilled_on_completion() -> TestResult {
+    check(|| {
+        let u = up(wpa2_cfg())?;
+        connect(&u)?;
+        let eth = ipv4_frame(&GW, &OWN, 0, &[1]);
+        // Far more than the fixture's 8-entry TCL ring (7 usable) and
+        // than one dequeue round may hand the hardware: the rest must
+        // stay in the software TXQ, not be dequeued and freed.
+        run!(u
+            .shared
+            .enqueue_host_tx_batch_for(0, (0..40).map(|ticket| (ticket, eth.clone())).collect()));
+        ensure!(
+            run!(u.shared.lock()).vdev(0).unwrap().txq.backlog() != 0,
+            "backlog was not held in the software TXQ"
+        );
+        ensure!(
+            run!(u.shared.lock()).stats.tx_queue_dropped == 0,
+            "held backlog was dropped instead of queued"
+        );
+        // No further enqueue: completions alone must refill the
+        // hardware until every owner terminates exactly once.
+        let mut completed = Vec::new();
+        for _ in 0..40 {
+            pump(&u, 1);
+            completed.extend(run!(u.shared.take_host_tx_done_for(0)));
+            if completed.len() == 40 {
+                break;
+            }
+        }
+        completed.sort_unstable();
+        ensure!(
+            completed == (0..40).collect::<Vec<_>>(),
+            "completion refill did not drain the held backlog"
+        );
+        ensure!(
+            run!(u.shared.lock()).vdev(0).unwrap().txq.backlog() == 0
+                && run!(u.shared.lock()).stats.tx_queue_dropped == 0,
+            "drained backlog left residue or drops"
+        );
+        Ok(())
+    })
+}
+kernel_test_in!(
+    "drivers/wireless/ath11k",
+    smoke_ath11k_tx_backlog_held_in_txq_and_refilled_on_completion
+);

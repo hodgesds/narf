@@ -3158,6 +3158,46 @@ impl Dp {
         }
     }
 
+    /// Frames and bytes the hardware/firmware still owns across every
+    /// TCL ring (the `txbuf` IDRs). This is the occupancy the runtime's
+    /// TX in-flight bound checks before dequeuing more from the
+    /// software TXQs; it is derived from the IDRs so it cannot drift
+    /// from the buffers actually awaiting a WBM release.
+    pub fn tx_inflight(&self) -> (usize, usize) {
+        let mut frames = 0usize;
+        let mut bytes = 0usize;
+        for ring in &self.tx_ring {
+            frames += ring.txbuf.len();
+            for id in ring.txbuf.ids() {
+                if let Some(buf) = ring.txbuf.find(id) {
+                    bytes += buf.len as usize;
+                }
+            }
+        }
+        (frames, bytes)
+    }
+
+    /// TCL entries [`Dp::tx`] can still take across every TX ring,
+    /// capped by each ring's free MSDU ids. The runtime checks this
+    /// once per dequeue round so a frame leaves the software TXQ
+    /// only when the hardware can take it; without the check a full
+    /// ring frees the dequeued frame, and every refill round would
+    /// free another. Syncs each ring's cached tail pointer, as
+    /// `ath11k_hal_srng_access_begin` does before
+    /// `ath11k_hal_srng_src_num_free`; publishes nothing.
+    pub fn tx_room(&self, hal: &mut Hal) -> usize {
+        let mut room = 0usize;
+        for ring in &self.tx_ring {
+            let id = ring.tcl_data_ring.ring_id;
+            hal.access_begin(id);
+            let free = hal.src_num_free(id, false) as usize;
+            let ids =
+                (DP_TX_IDR_SIZE - 1) as usize - ring.txbuf.len().min(DP_TX_IDR_SIZE as usize - 1);
+            room += free.min(ids);
+        }
+        room
+    }
+
     pub fn detach_host_tx(&mut self, vdev_id: u32) {
         for ring in &mut self.tx_ring {
             let ids: Vec<_> = ring.txbuf.ids().collect();
