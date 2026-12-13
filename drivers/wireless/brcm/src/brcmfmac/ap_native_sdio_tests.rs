@@ -961,7 +961,7 @@ fn policy_and_pm() -> Result<(), &'static str> {
     };
     // SDIO system resume is a separate open feature. Refusal cannot retain
     // the old AP; no synthetic card-power/reset/resume receipt is supplied.
-    if ready(Endpoint::suspend(&*b.device))?.is_ok()
+    if ready(Endpoint::suspend(&*b.device, true))?.is_ok()
         || original.current().is_ok()
         || b.device.link_up()
         || b.bus.change(|profile| profile.active)

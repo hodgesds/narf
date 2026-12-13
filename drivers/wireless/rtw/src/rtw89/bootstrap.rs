@@ -1333,7 +1333,7 @@ mod tests {
         install(second.clone());
         first.set_stage(Stage::Suspended);
         second.set_stage(Stage::Station);
-        if ready(suspend_all(0)) != Some(Err(DevicePmError::Busy))
+        if ready(suspend_all(0, true)) != Some(Err(DevicePmError::Busy))
             || first.suspended.load(Ordering::Acquire)
             || second.suspended.load(Ordering::Acquire)
             || OWNERS.lock().suspending
@@ -1343,7 +1343,7 @@ mod tests {
         }
         // Cancellation after the first owner parks and the second awaits its
         // supervisor must withdraw both requests and the new-probe barrier.
-        let mut future = alloc::boxed::Box::pin(suspend_all(SUSPEND_MS));
+        let mut future = alloc::boxed::Box::pin(suspend_all(SUSPEND_MS, true));
         let pending = future
             .as_mut()
             .poll(&mut core::task::Context::from_waker(
@@ -1360,7 +1360,7 @@ mod tests {
             return TestResult::Fail("cancelled multi-function suspend retained requests");
         }
         second.set_stage(Stage::Suspended);
-        if ready(suspend_all(0)) != Some(Ok(()))
+        if ready(suspend_all(0, true)) != Some(Ok(()))
             || !first.suspended.load(Ordering::Acquire)
             || !second.suspended.load(Ordering::Acquire)
             || Reservation::claim(other_device(27).addr).is_ok()

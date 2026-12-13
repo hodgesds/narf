@@ -318,7 +318,7 @@ fn smoke_brcmf_cold_resume_swaps_generation_and_keeps_netdev() -> TestResult {
     };
     harness.bus.d3_ack(true);
     let generation = Generation::with_publisher(harness.device.clone(), publisher());
-    if narf_scheduler::block_on(Endpoint::suspend(&*harness.device)).is_err() {
+    if narf_scheduler::block_on(Endpoint::suspend(&*harness.device, true)).is_err() {
         return TestResult::Fail("D3 suspend failed");
     }
     harness.bus.power_lost();
@@ -341,7 +341,7 @@ fn smoke_brcmf_cold_resume_swaps_generation_and_keeps_netdev() -> TestResult {
         return TestResult::Fail("cold resume did not publish a fresh unjoined generation");
     }
     // A second suspend/resume of the rebooted firmware resumes hot.
-    if narf_scheduler::block_on(Endpoint::suspend(&*device)).is_err() {
+    if narf_scheduler::block_on(Endpoint::suspend(&*device, true)).is_err() {
         return TestResult::Fail("rebooted generation refused D3");
     }
     harness.bus.d0_alive();
