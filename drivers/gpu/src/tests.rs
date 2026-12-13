@@ -13487,6 +13487,126 @@ fn gem_create_flags_on(
     Ok(u32::from_le_bytes(create[0..4].try_into().unwrap()))
 }
 
+#[cfg(feature = "amdgpu")]
+fn amdgpu_vm_reuses_only_current_empty_fence_scans() -> TestResult {
+    use alloc::sync::Arc;
+    use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+    use narf_filesystem::{dma_buf::DmaResvUsage, DrmFence};
+
+    struct Fence {
+        done: AtomicBool,
+        samples: AtomicU64,
+    }
+    impl Fence {
+        fn pending() -> Arc<Self> {
+            Arc::new(Self {
+                done: AtomicBool::new(false),
+                samples: AtomicU64::new(0),
+            })
+        }
+    }
+    impl DrmFence for Fence {
+        fn is_signalled(&self) -> bool {
+            self.samples.fetch_add(1, Ordering::Relaxed);
+            self.done.load(Ordering::Acquire)
+        }
+        fn wait(&self, _: u64) -> bool {
+            self.is_signalled()
+        }
+    }
+
+    const CARD: u32 = 0xfeed_0418;
+    let vm = crate::amdgpu_vm::VmState::for_card(CARD);
+    let gem = crate::amdgpu_gem::GemState::for_card(CARD);
+    let handle = gem_create_on(&gem, 4096, crate::amdgpu_uapi::AMDGPU_GEM_DOMAIN_GTT).unwrap();
+    let object = gem.object(handle).unwrap();
+    let first = Fence::pending();
+    object
+        .dma_buf()
+        .resv
+        .add_fence(first.clone(), DmaResvUsage::Kernel);
+    assert!(vm.kernel_fences().is_empty());
+    {
+        let gate = crate::amdgpu_gem::try_placement(CARD).unwrap();
+        vm.map_kernel_object(
+            &gate,
+            handle,
+            object.clone(),
+            0x2_0000_0000,
+            crate::amdgpu_uapi::AMDGPU_VM_PAGE_READABLE,
+        )
+        .unwrap();
+    }
+    assert_eq!(
+        vm.kernel_fences().len(),
+        1,
+        "already-fenced BO newly mapped"
+    );
+
+    first.done.store(true, Ordering::Release);
+    assert!(vm.kernel_fences().is_empty());
+    let samples = first.samples.load(Ordering::Relaxed);
+    // Ordinary render traffic elsewhere must leave a clean VM alone.
+    let other = narf_filesystem::dma_buf::DmaResv::new();
+    other.add_fence(Fence::pending(), DmaResvUsage::Write);
+    for _ in 0..16 {
+        assert!(vm.kernel_fences().is_empty());
+    }
+    assert_eq!(
+        first.samples.load(Ordering::Relaxed),
+        samples,
+        "clean submits visited a mapped BO"
+    );
+
+    let late = Fence::pending();
+    object
+        .dma_buf()
+        .resv
+        .add_fence(late.clone(), DmaResvUsage::Kernel);
+    assert_eq!(
+        vm.kernel_fences().len(),
+        1,
+        "late KERNEL addition on an existing mapping"
+    );
+    late.done.store(true, Ordering::Release);
+    assert!(vm.kernel_fences().is_empty());
+
+    // A driver callback can add another VM dependency while an unlocked scan
+    // is finishing. The old scan must not install a clean result over it.
+    struct Publish {
+        vm: crate::amdgpu_vm::VmState,
+        next: Arc<Fence>,
+    }
+    impl DrmFence for Publish {
+        fn is_signalled(&self) -> bool {
+            self.vm.depend_on(alloc::vec![self.next.clone()]);
+            true
+        }
+        fn wait(&self, _: u64) -> bool {
+            self.is_signalled()
+        }
+    }
+    let next = Fence::pending();
+    vm.depend_on(alloc::vec![Arc::new(Publish {
+        vm: vm.clone(),
+        next: next.clone()
+    })]);
+    let _ = vm.kernel_fences();
+    assert_eq!(
+        vm.kernel_fences().len(),
+        1,
+        "VM dependency added during a scan"
+    );
+    next.done.store(true, Ordering::Release);
+    assert!(vm.kernel_fences().is_empty());
+    TestResult::Pass
+}
+#[cfg(feature = "amdgpu")]
+kernel_test_in!(
+    "drivers/gpu/amdgpu_vm",
+    amdgpu_vm_reuses_only_current_empty_fence_scans
+);
+
 /// GEM_VA `op` of `size` bytes of `handle` at `offset`, at `va`.
 #[cfg(feature = "amdgpu")]
 fn gem_va_on(

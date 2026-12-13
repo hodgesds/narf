@@ -217,6 +217,10 @@ impl Drop for DmaResvRetired {
     }
 }
 
+// A VM can import buffers from several exporters. Only publishing KERNEL work
+// invalidates its observation that all mapped reservations are clear.
+static KERNEL_FENCE_EPOCH: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+
 /// Linux `struct dma_resv`: the implicit-sync fences attached to one buffer.
 pub struct DmaResv {
     fences: IrqSafeSpinLock<Vec<ReservationEntry>>,
@@ -310,6 +314,12 @@ impl DmaResv {
                 fences.push(entry);
             }
         }
+        if additions
+            .iter()
+            .any(|(_, usage)| *usage == DmaResvUsage::Kernel)
+        {
+            KERNEL_FENCE_EPOCH.fetch_add(1, core::sync::atomic::Ordering::Release);
+        }
         self.generation
             .fetch_add(additions.len() as u64, core::sync::atomic::Ordering::AcqRel);
         DmaResvRetired(retired)
@@ -322,6 +332,13 @@ impl DmaResv {
         let snapshot = self.snapshot();
         drop(self.add_prepared(&snapshot, &[(prepared, usage)]));
     }
+    /// Changes when any reservation publishes KERNEL work, including replacements.
+    /// Sample before checking a set of buffers. An empty result remains valid
+    /// while both this epoch and membership of that set remain unchanged.
+    pub fn kernel_fence_epoch() -> u64 {
+        KERNEL_FENCE_EPOCH.load(core::sync::atomic::Ordering::Acquire)
+    }
+
     pub fn generation(&self) -> u64 {
         let _fences = self.fences.lock();
         self.generation.load(core::sync::atomic::Ordering::Acquire)
