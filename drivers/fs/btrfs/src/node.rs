@@ -2157,6 +2157,7 @@ impl<B: BlockDevice + 'static> BtrfsVolume<B> {
         // `ssd` (asked for or device-derived) stays unless `nossd` is given.
         parsed.ssd = parsed.ssd.or(current.ssd);
         parsed.notreelog = parsed.notreelog.or(current.notreelog);
+        parsed.fatal_errors_panic = parsed.fatal_errors_panic.or(current.fatal_errors_panic);
         self.set_mount_options(parsed);
         Ok(())
     }

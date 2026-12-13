@@ -88,6 +88,11 @@ pub struct MountOptions {
     /// instead of writing a log tree. `treelog` is `Some(false)`; `None` =
     /// neither given, which leaves the filesystem's setting as it is.
     pub notreelog: Option<bool>,
+    /// `fatal_errors=panic` (`Some(true)`) or `fatal_errors=bug`
+    /// (`Some(false)`): panic instead of going read-only when a
+    /// transaction aborts. `None` = not given, which leaves the
+    /// filesystem's setting as it is.
+    pub fatal_errors_panic: Option<bool>,
 }
 
 fn parse_compress(value: Option<&str>, force: bool) -> Result<Option<Compression>, FsError> {
@@ -154,7 +159,12 @@ pub fn parse(options: &str) -> Result<MountOptions, FsError> {
                 | "defaults",
                 None,
             ) => {}
-            ("errors", Some("continue" | "remount-ro" | "panic")) => {}
+            // Linux btrfs has no `errors=` (that is ext4's); the fatal
+            // error action is `fatal_errors=bug|panic`. Accepting the
+            // ext4 spelling as a no-op silently dropped a requested
+            // panic, so it falls through to the refusal below.
+            ("fatal_errors", Some("panic")) => out.fatal_errors_panic = Some(true),
+            ("fatal_errors", Some("bug")) => out.fatal_errors_panic = Some(false),
             ("compress", v) => out.compress = parse_compress(v, false)?,
             ("compress-force", v) => out.compress = parse_compress(v, true)?,
             ("discard", None | Some("sync")) => out.discard = Some(Discard::Sync),
@@ -243,6 +253,9 @@ impl MountOptions {
         }
         if self.notreelog == Some(true) {
             out.push_str(",notreelog");
+        }
+        if self.fatal_errors_panic == Some(true) {
+            out.push_str(",fatal_errors=panic");
         }
         out
     }

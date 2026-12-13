@@ -2290,12 +2290,16 @@ impl FlushOrigin {
     }
 }
 
-/// `btrfs.fatal_errors=panic` on the kernel command line: panic when a
-/// transaction is aborted instead of continuing read-only, as Linux's
-/// `fatal_errors=panic` mount option does. An aborted root filesystem
-/// otherwise leaves a machine that looks hung, with the reason only on a
-/// console nobody is watching; a panic puts it on the screen.
-fn fatal_errors_panic() -> bool {
+/// Panic when a transaction is aborted instead of continuing read-only:
+/// Linux's `fatal_errors=panic` mount option, or `btrfs.fatal_errors=panic`
+/// on the kernel command line for a root filesystem mounted before options
+/// can be given. An aborted root filesystem otherwise leaves a machine
+/// that looks hung, with the reason only on a console nobody is watching;
+/// a panic puts it on the screen.
+fn fatal_errors_panic<B: BlockDevice + 'static>(vol: &BtrfsVolume<B>) -> bool {
+    if vol.fatal_errors_panics() {
+        return true;
+    }
     use core::sync::atomic::{AtomicU8, Ordering};
     static CACHED: AtomicU8 = AtomicU8::new(0);
     match CACHED.load(Ordering::Relaxed) {
@@ -2367,7 +2371,7 @@ async fn commit_batch<B: BlockDevice + 'static>(
                  btrfs:   boot with btrfs.fatal_errors=panic to stop here instead\n\
                  btrfs: ================================================================"
             );
-            if fatal_errors_panic() {
+            if fatal_errors_panic(vol) {
                 panic!(
                     "btrfs: transaction commit failed ({error:?}), {silent_losses} operation(s) lost; btrfs.fatal_errors=panic"
                 );
