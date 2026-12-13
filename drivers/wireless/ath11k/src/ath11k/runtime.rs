@@ -49,8 +49,11 @@
 //! introduced; this scheduling adaptation copies no Linux C implementation.
 //! The same reference's `pcic.c::ath11k_pcic_ext_grp_napi_poll` and
 //! `dp_rx.c::ath11k_dp_rx_process_received_packets` bound RX before delivery.
-//! NARF adapts that work-owner budget to its one shared runtime lock: one
-//! aggregate NAPI_BUDGET, with deferred groups retained and fairly rotated.
+//! NARF adapts that work-owner budget to its one shared runtime lock: each
+//! ext group keeps its own NAPI_BUDGET poll (the four WCN6855 RX groups
+//! 7-10 are four Linux NAPI owners), bounded in total by DP_SERVICE_BUDGET
+//! so one locked step stays finite, with deferred groups retained and
+//! fairly rotated.
 //! A prior staged Ethernet batch owns that RX turn until delivery drains it;
 //! unrelated control/TX callers may still service CE and reclaim TX, but must
 //! not manufacture additional RX batches behind the delivery owner.
@@ -489,8 +492,17 @@ fn he_ru_alloc(tones: u16) -> u8 {
     }
 }
 
-/// `NAPI_POLL_WEIGHT`.
+/// `NAPI_POLL_WEIGHT`: one ext group's poll budget, as in Linux
+/// `ath11k_pcic_ext_grp_napi_poll` (one NAPI owner per group).
 pub const NAPI_BUDGET: u32 = 64;
+/// Bound on one locked service step across all ext groups: the four RX
+/// groups' budgets. Linux runs those owners independently; NARF
+/// serializes them under the runtime lock, so the step total -- not each
+/// group's allowance -- is what the lock bound caps. Sharing a single
+/// 64-frame allowance across every group instead made one service turn
+/// reap a quarter of a Linux round and left the other RX rings for a
+/// later executor turn.
+pub const DP_SERVICE_BUDGET: u32 = NAPI_BUDGET * 4;
 /// `ATH11K_MON_TIMER_INTERVAL` (ms).
 pub const ATH11K_MON_TIMER_INTERVAL: u64 = 10;
 /// `DP_MON_SERVICE_BUDGET`.
@@ -1222,8 +1234,8 @@ pub struct Rt<Io: RtIo, Irq: DpIrq, Q: RtQmi> {
     /// Ext groups left scheduled after filling or deferring their RX poll.
     /// Their next poll is not a fresh interrupt.
     napi_scheduled: u32,
-    /// First group after the last shared-budget exhaustion. Earlier busy
-    /// rings cannot consume every later pass before higher groups run.
+    /// First group deferred by the last step bound. Earlier busy rings
+    /// cannot consume every later pass before higher groups run.
     napi_next_group: usize,
     qmi_service_at: u64,
     /// A firmware crash / restart the transport reported, not yet acted
@@ -2038,20 +2050,23 @@ impl<Io: RtIo, Irq: DpIrq, Q: RtQmi> Rt<Io, Irq, Q> {
         let pending = self.core.hif.irq.take_dp_pending();
         let was_scheduled = core::mem::take(&mut self.napi_scheduled);
         let mut still_scheduled = 0u32;
-        // Linux gives each NAPI owner a bounded RX allowance before handing
-        // packets upward. NARF multiplexes all groups under one runtime lock,
-        // so that allowance must cover the whole locked step. Resume after
-        // the exhausting group next time; a hot low group cannot starve RX.
-        // A completed Linux NAPI batch is delivered before that owner polls
-        // again. Our other TX/control callers share this service entrypoint:
-        // any prior Ethernet delivery batch must drain before another RX
-        // allowance is admitted. TX/CE/WMI retain progress at zero allowance.
+        // Linux gives each ext group's NAPI owner its own bounded RX
+        // allowance before handing packets upward. NARF multiplexes all
+        // groups under one runtime lock, so each group keeps that
+        // allowance and DP_SERVICE_BUDGET bounds the whole locked step.
+        // Resume at a group the step bound deferred; a hot low group
+        // cannot starve RX. A completed Linux NAPI batch is delivered
+        // before that owner polls again. Our other TX/control callers
+        // share this service entrypoint: any prior Ethernet delivery
+        // batch must drain before another RX allowance is admitted.
+        // TX/CE/WMI retain progress at zero allowance.
         let mut remaining = if self.vdevs.iter().any(|vdev| !vdev.link.data_rx.is_empty()) {
             0
         } else {
-            NAPI_BUDGET
+            DP_SERVICE_BUDGET
         };
         let start = self.napi_next_group;
+        let mut deferred = false;
         let mut tx_done_total = 0usize;
         for offset in 0..ATH11K_EXT_IRQ_GRP_NUM_MAX {
             let grp = (start + offset) % ATH11K_EXT_IRQ_GRP_NUM_MAX;
@@ -2062,7 +2077,7 @@ impl<Io: RtIo, Irq: DpIrq, Q: RtQmi> Rt<Io, Irq, Q> {
             if fired && was_scheduled & (1 << grp) == 0 {
                 self.stats.dp_irqs[grp] += 1;
             }
-            let allowance = remaining;
+            let allowance = remaining.min(NAPI_BUDGET);
             let out = {
                 let hif = &mut self.core.hif;
                 // Zero RX allowance still reclaims this group's TX ownership.
@@ -2078,8 +2093,11 @@ impl<Io: RtIo, Irq: DpIrq, Q: RtQmi> Rt<Io, Irq, Q> {
             if allowance == 0 || out.work_done >= allowance {
                 still_scheduled |= 1 << grp;
             }
-            if allowance != 0 && remaining == 0 {
-                self.napi_next_group = (grp + 1) % ATH11K_EXT_IRQ_GRP_NUM_MAX;
+            if allowance == 0 && remaining == 0 && !deferred {
+                // First group deferred by the step bound (or a staged
+                // batch): resume rotation here so it polls first next pass.
+                deferred = true;
+                self.napi_next_group = grp;
             }
             self.handle_dp_output(out, now);
         }
