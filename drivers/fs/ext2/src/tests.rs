@@ -3196,6 +3196,89 @@ kernel_test_in!(
     smoke_ext4_extent_write_converts_unwritten
 );
 
+/// `data=ordered` for an unwritten-extent conversion in an external
+/// leaf block: converting it changes neither `i_blocks` nor the inode
+/// root, so an allocation-only ordered queue missed it and a journal
+/// commit (here the root directory's `fsync`, as a timer commit would)
+/// made the converted block file data while the written bytes were
+/// still only in the page cache — after a power cut the file would
+/// read back the zero-fill instead of the write. The commit must
+/// write the inode's dirty data first.
+fn smoke_ext4_ordered_conversion_in_external_leaf() -> TestResult {
+    use narf_block::ram::RamBlockDevice;
+    use narf_filesystem::FsInstance;
+    use narf_lib::id::DomainId;
+
+    use crate::volume::Ext2Volume;
+
+    // The journal fixture (empty log), turned into an ext4 volume whose
+    // file (inode 12, named "ondisk" by the fixture's root) has a
+    // depth-1 extent tree: leaf block 40 holds a written extent over
+    // block 41 and a 3-block unwritten extent over blocks 42..=44.
+    let mut image = crate::journal_tests::ext3_image(false, 1, 0x8000 | 0o600);
+    crate::journal_tests::empty_log(&mut image);
+    put_u32(&mut image, 1024 + 96, 0x2 | 0x40); // filetype | EXTENTS
+    let file_off = 5 * 1024 + 11 * 128;
+    put_u16(&mut image, file_off, 0x8000 | 0o644);
+    put_u32(&mut image, file_off + 4, 4 * 1024); // i_size
+    put_u16(&mut image, file_off + 26, 1); // i_links_count
+    put_u32(&mut image, file_off + 28, 10); // i_blocks: leaf + 4 data
+    put_u32(&mut image, file_off + 32, 0x0008_0000); // EXT4_EXTENTS_FL
+    let ib = file_off + 40;
+    put_u16(&mut image, ib, 0xF30A); // eh_magic
+    put_u16(&mut image, ib + 2, 1); // eh_entries
+    put_u16(&mut image, ib + 4, 4); // eh_max
+    put_u16(&mut image, ib + 6, 1); // eh_depth
+    put_u32(&mut image, ib + 12, 0); // ei_block
+    put_u32(&mut image, ib + 16, 40); // ei_leaf_lo
+    let leaf = 40 * 1024;
+    put_u16(&mut image, leaf, 0xF30A);
+    put_u16(&mut image, leaf + 2, 2);
+    put_u16(&mut image, leaf + 4, 84);
+    put_u16(&mut image, leaf + 6, 0);
+    put_u32(&mut image, leaf + 12, 0); // ee_block
+    put_u16(&mut image, leaf + 16, 1); // ee_len
+    put_u32(&mut image, leaf + 20, 41); // ee_start_lo
+    put_u32(&mut image, leaf + 24, 1);
+    put_u16(&mut image, leaf + 28, 3 + 0x8000); // unwritten
+    put_u32(&mut image, leaf + 32, 42);
+    for b in &mut image[42 * 1024..43 * 1024] {
+        *b = 0xAA;
+    }
+    let device = RamBlockDevice::from_image(512, image);
+    let volume = match poll_once(Ext2Volume::mount(device.clone(), DomainId::DRIVER_0)) {
+        Some(Ok(v)) => v,
+        _ => return TestResult::Fail("journaled extent fixture did not mount"),
+    };
+    if !volume.journaling() {
+        return TestResult::Fail("the fixture mount is not journaling");
+    }
+    let root = volume.root();
+    let file = match poll_once(root.lookup_async("ondisk")) {
+        Some(Ok(f)) => f,
+        _ => return TestResult::Fail("lookup of the extent file failed"),
+    };
+    if !matches!(poll_once(file.write(1024 + 5, b"XY")), Some(Ok(2))) {
+        return TestResult::Fail("writing into the unwritten extent failed");
+    }
+    // Commit the transaction without syncing the file itself: the
+    // ordered queue is what must put the data on the device first.
+    if !matches!(poll_once(root.fsync(false)), Some(Ok(()))) {
+        return TestResult::Fail("root fsync (the commit) failed");
+    }
+    let img = device.snapshot();
+    if &img[42 * 1024 + 5..42 * 1024 + 7] != b"XY" {
+        return TestResult::Fail(
+            "the commit exposed the converted block before its data reached the device",
+        );
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "drivers/fs/ext2",
+    smoke_ext4_ordered_conversion_in_external_leaf
+);
+
 /// A full volume answers `NoSpace` (-ENOSPC), the answer `ext4_mb_new_blocks`
 /// gives — not the `Unsupported` (-EINVAL) the driver gave for every grow.
 fn smoke_ext4_extent_grow_on_full_volume_is_enospc() -> TestResult {
