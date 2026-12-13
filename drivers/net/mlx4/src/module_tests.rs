@@ -148,6 +148,30 @@ fn module_linux_pf_bringup_large_firmware_packets_and_stalled_commands() {
         assert_eq!(receive_qpn(&m, [2, 1, 2, 3, 4, 6]), None);
         assert_eq!(hw::be32(&m.mlx4_groups[&40]) >> 6, 128);
     }
+    // A failed periodic QUERY_PORT returns no new port state. Withdrawing
+    // carrier here would deactivate the live device's transmit queue.
+    let query_port = crate::mlx4::cmd::CmdOp::QueryPort as u16;
+    let before = {
+        let mut m = hw::MODEL.lock().unwrap();
+        m.fail_op = query_port;
+        m.commands.len()
+    };
+    hw::CLOCK.fetch_add(1_000_000_000, Ordering::Relaxed);
+    assert_eq!(hw::poll(1), 0);
+    {
+        let mut m = hw::MODEL.lock().unwrap();
+        assert_eq!(&m.commands[before..], &[(query_port, 1)]);
+        assert!(m.carrier, "unavailable port sample withdrew carrier");
+        assert_eq!((m.speed, m.duplex), (10_000, 2));
+        m.fail_op = 0;
+    }
+    for link_down in [true, false] {
+        hw::MODEL.lock().unwrap().mlx4_link_down = link_down;
+        hw::CLOCK.fetch_add(1_000_000_000, Ordering::Relaxed);
+        assert_eq!(hw::poll(1), 0);
+        let m = hw::MODEL.lock().unwrap();
+        assert_eq!(m.carrier, !link_down, "fresh port sample must take effect");
+    }
     let mut frame = [0u8; 60];
     // Padded ARP reply from a gateway to this port's unicast address.
     frame[..6].copy_from_slice(&[2, 1, 2, 3, 4, 5]);
@@ -351,13 +375,21 @@ fn module_linux_pf_bringup_large_firmware_packets_and_stalled_commands() {
         assert_eq!(m.rx[1], request);
         assert_eq!(m.rx[2], frame);
         let db = m.ptr(hw::be64(&m.qp_context[0xa0..]));
-        // SAFETY: this is the model's live, aligned receive doorbell.
         assert_eq!(
+            // SAFETY: this is the model's live, aligned receive doorbell.
             unsafe { u32::from_be(db.cast::<u32>().read()) },
             DEPTH as u32 + 4
         );
     }
-    // Fresh model HCR after previous completed toggle: cold interface at zero.
+    // A command that times out after bring-up leaves the controller failed.
+    hw::MODEL.lock().unwrap().stuck_hcr = true;
+    hw::CLOCK.fetch_add(1_000_000_000, Ordering::Relaxed);
+    hw::STEP.store(1_000_000, Ordering::Relaxed);
+    assert_eq!(hw::poll(1), 0);
+    assert!(!hw::MODEL.lock().unwrap().carrier);
+    assert_eq!(hw::poll(1), -5);
+
+    // Fresh model HCR after previous controller: cold interface at zero.
     for (token, stuck, stale) in [(2, true, false), (3, false, true)] {
         {
             let mut m = hw::MODEL.lock().unwrap();
