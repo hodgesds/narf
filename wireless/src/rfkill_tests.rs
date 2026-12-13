@@ -49,6 +49,9 @@ fn smoke_wiphy_rfkill_registration_and_block() -> TestResult {
     if !set_soft_blocked(100, true) || !blocked(EARLY) || blocked(LATE) {
         return TestResult::Fail("soft block did not reach exactly its wiphy");
     }
+    if wowlan_arm_allowed(EARLY) || !wowlan_arm_allowed(LATE) {
+        return TestResult::Fail("WoWLAN arm gate does not follow the soft block");
+    }
     if !set_soft_blocked(100, false) || blocked(EARLY) {
         return TestResult::Fail("soft block not cleared");
     }
@@ -74,6 +77,9 @@ fn smoke_wiphy_rfkill_hardware_block() -> TestResult {
     HARD.lock().clear();
     const PHY: u64 = 0x51_0003;
     set_hw_blocked(PHY, true);
+    if wowlan_arm_allowed(PHY) {
+        return TestResult::Fail("WoWLAN arm gate ignores the hardware block");
+    }
     if !blocked(PHY) || !hw_blocked(PHY) || !REGISTERED.lock().is_empty() {
         return TestResult::Fail("early hardware block not kept or registered early");
     }

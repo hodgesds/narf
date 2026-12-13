@@ -1096,7 +1096,12 @@ impl<R: Fullmac + 'static> Endpoint for Device<R> {
             } else {
                 None
             };
-            if let Some(config) = wowlan.filter(|_| self.wowl.is_some()) {
+            // An rfkill-blocked radio must not arm WoWL: fall through
+            // to the ordinary suspend below.
+            if let Some(config) = wowlan.filter(|_| {
+                self.wowl.is_some()
+                    && narf_wireless::rfkill::wowlan_arm_allowed(WirelessNetIface::wiphy_id(self))
+            }) {
                 let mut state = self.state.lock().await;
                 state.clear_transmit();
                 if state.station.wowl_suspend(&config).await.is_ok() {

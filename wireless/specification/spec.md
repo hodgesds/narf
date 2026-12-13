@@ -2557,6 +2557,10 @@ radio named `phyN`:
 - While the wiphy is blocked, every nl80211 do-operation on its netdevs
   other than DISCONNECT is -ERFKILL: that radio's interfaces are shut down
   (`cfg80211_rfkill_block_work`).
+- `wowlan_arm_allowed(wiphy)` is the WoWLAN arm gate: a blocked radio
+  (soft or hard) does not arm wake triggers at suspend, in particular
+  the disconnected net-detect wake, and the family suspend prepare
+  falls back to the ordinary cold suspend instead.
 - Tests: `wireless/rfkill` (`smoke_wiphy_rfkill_hardware_block` for the
   hardware block) and
   `smoke_nl80211_rfkill_blocked_wiphy_refuses_scan_and_connect`.
