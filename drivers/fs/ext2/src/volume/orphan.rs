@@ -24,7 +24,7 @@
 //! The orphan file never grows or shrinks, as on Linux ("For now we don't
 //! grow or shrink orphan file").
 
-use alloc::collections::BTreeMap;
+use alloc::collections::{BTreeMap, BTreeSet};
 use alloc::vec;
 use alloc::vec::Vec;
 
@@ -65,8 +65,15 @@ pub(crate) struct Orphans {
     csum_seed: u32,
     /// Tracked inodes and where each is recorded.
     slots: BTreeMap<u32, Slot>,
-    /// The on-disk list, head first.
-    list: Vec<u32>,
+    /// The on-disk list as a doubly linked list keyed by inode:
+    /// `(newer, older)`, where `older` is the `NEXT_ORPHAN` its
+    /// `i_dtime` names and `newer` is the inode whose `i_dtime`
+    /// names it. A Vec with the head at index 0 made every add and
+    /// delete O(list) — quadratic over a mass delete that spills
+    /// past the orphan file while the deleted nodes stay live.
+    list: BTreeMap<u32, (Option<u32>, Option<u32>)>,
+    /// The list head (`s_last_orphan` as this mount tracks it).
+    list_head: Option<u32>,
 }
 
 impl<B: BlockDevice + 'static> Ext2Volume<B> {
@@ -208,14 +215,23 @@ impl<B: BlockDevice + 'static> Ext2Volume<B> {
                 return Ok(());
             }
         }
-        // The orphan list.
-        let inodes_count = self.superblock.inodes_count;
-        if inode.dtime == 0 || inode.dtime > inodes_count {
-            inode.dtime = self.last_orphan().await?;
-            self.set_last_orphan(ino).await?;
-        }
+        // The orphan list (`ext4_orphan_add`'s list half): always
+        // thread it at the head. Gating this on `i_dtime` looking
+        // like a deletion time left an inode whose `i_dtime` held a
+        // small in-range value tracked in memory only — never on
+        // the on-disk list — so a crash leaked it, links at zero
+        // with its blocks still allocated, for e2fsck to find.
+        inode.dtime = self.last_orphan().await?;
+        self.set_last_orphan(ino).await?;
+        let next = (inode.dtime != 0).then_some(inode.dtime);
         let mut orphans = self.orphans_state.lock();
-        orphans.list.insert(0, ino);
+        orphans.list_head = Some(ino);
+        if let Some(next) = next {
+            if let Some(entry) = orphans.list.get_mut(&next) {
+                entry.0 = Some(ino);
+            }
+        }
+        orphans.list.insert(ino, (None, next));
         orphans.slots.insert(ino, Slot::List);
         Ok(())
     }
@@ -223,32 +239,58 @@ impl<B: BlockDevice + 'static> Ext2Volume<B> {
     /// `ext4_orphan_del`. The caller holds `inode_update_lock` and writes
     /// `inode` afterwards (`i_dtime` is cleared for a list entry).
     pub(crate) async fn orphan_del(&self, ino: u32, inode: &mut Inode) -> Result<(), FsError> {
-        let slot = self.orphans_state.lock().slots.remove(&ino);
+        // The slot is dropped only once the record is off the disk:
+        // removing it first meant a failed write left the entry
+        // recorded on disk but untracked in memory, so nothing in
+        // this mount would ever retry or release it.
+        let slot = self.orphans_state.lock().slots.get(&ino).copied();
         match slot {
             None => Ok(()),
             Some(Slot::File(idx)) => {
                 self.write_orphan_entry(idx, 0).await?;
                 let per = self.inodes_per_orphan_block();
-                self.orphans_state.lock().free[idx as usize / per] += 1;
+                let mut orphans = self.orphans_state.lock();
+                orphans.slots.remove(&ino);
+                orphans.free[idx as usize / per] += 1;
                 Ok(())
             }
             Some(Slot::List) => {
                 let next = inode.dtime;
-                let pos = {
-                    let mut orphans = self.orphans_state.lock();
-                    let pos = orphans.list.iter().position(|&i| i == ino);
-                    if let Some(p) = pos {
-                        orphans.list.remove(p);
-                    }
-                    pos
-                };
-                match pos {
-                    Some(0) | None => self.set_last_orphan(next).await?,
-                    Some(p) => {
-                        let prev = self.orphans_state.lock().list[p - 1];
-                        let mut prev_inode = self.read_inode(prev).await?;
+                let prev = self
+                    .orphans_state
+                    .lock()
+                    .list
+                    .get(&ino)
+                    .and_then(|entry| entry.0)
+                    .filter(|&prev| prev != ino);
+                match prev {
+                    None => self.set_last_orphan(next).await?,
+                    Some(prev) => {
+                        // The authoritative inode, not the disk copy:
+                        // the newer orphan may be live with a cached
+                        // inode ahead of disk (times a mapping store
+                        // moved), and writing the stale copy back
+                        // rolls it back.
+                        let mut prev_inode = self.authoritative_inode(prev).await?;
                         prev_inode.dtime = next;
                         self.write_inode(prev, &prev_inode).await?;
+                    }
+                }
+                let mut orphans = self.orphans_state.lock();
+                orphans.slots.remove(&ino);
+                if let Some((prev, next)) = orphans.list.remove(&ino) {
+                    if orphans.list_head == Some(ino) {
+                        orphans.list_head = next;
+                    }
+                    if let Some(prev) = prev {
+                        if let Some(entry) = orphans.list.get_mut(&prev) {
+                            entry.1 = next;
+                        }
+                    }
+                    if let Some(next) = next {
+                        if let Some(entry) = orphans.list.get_mut(&next) {
+                            entry.0 = prev;
+                        }
                     }
                 }
                 inode.dtime = 0;
@@ -444,9 +486,26 @@ impl<B: BlockDevice + 'static> Ext2Volume<B> {
         }
         let mut counts = (0u32, 0u32);
         // The list, head first: each release moves `s_last_orphan` on.
+        // A list that revisits an inode is a cycle (a corrupt
+        // `NEXT_ORPHAN`): a links>0 truncate orphan in one would
+        // otherwise be processed forever, since truncating it
+        // succeeds every time and never records an error. End the
+        // list there, as a bad orphan ends it.
+        let mut seen = BTreeSet::new();
         loop {
             let ino = self.last_orphan().await?;
             if ino == 0 {
+                break;
+            }
+            if !seen.insert(ino) {
+                self.fs_error(super::sb_state::ErrorSite {
+                    func: "ext4_orphan_cleanup",
+                    ino,
+                    block: 0,
+                    errno: 0,
+                })
+                .await;
+                let _ = self.set_last_orphan(0).await;
                 break;
             }
             // An error during the cleanup skips the rest.
@@ -459,11 +518,21 @@ impl<B: BlockDevice + 'static> Ext2Volume<B> {
                 break;
             };
             {
+                let next = (inode.dtime != 0).then_some(inode.dtime);
                 let mut orphans = self.orphans_state.lock();
-                orphans.list.insert(0, ino);
+                orphans.list_head = Some(ino);
+                orphans.list.insert(ino, (None, next));
                 orphans.slots.insert(ino, Slot::List);
             }
             self.process_orphan(ino, inode, &mut counts).await;
+            // One orphan per transaction at most once the limit is
+            // reached: a crash during a mass delete can leave
+            // thousands recorded, and releasing them all into the
+            // one transaction `journal_flush` commits at the end
+            // outgrows the log and aborts the journal instead.
+            if self.journal_due() {
+                self.journal_commit().await?;
+            }
         }
         // Then every slot of the orphan file. A bad one stays.
         let per = self.inodes_per_orphan_block();
@@ -483,6 +552,9 @@ impl<B: BlockDevice + 'static> Ext2Volume<B> {
                 let idx = (block_index * per + entry) as u32;
                 self.orphans_state.lock().slots.insert(ino, Slot::File(idx));
                 self.process_orphan(ino, inode, &mut counts).await;
+                if self.journal_due() {
+                    self.journal_commit().await?;
+                }
             }
         }
         let plural = |n: u32| if n == 1 { "" } else { "s" };
@@ -609,7 +681,10 @@ impl<B: BlockDevice + 'static> Ext2Volume<B> {
             {
                 let mut orphans = self.orphans_state.lock();
                 orphans.slots.remove(&ino);
-                orphans.list.retain(|&i| i != ino);
+                orphans.list.remove(&ino);
+                if orphans.list_head == Some(ino) {
+                    orphans.list_head = None;
+                }
             }
             self.fs_error(super::sb_state::ErrorSite {
                 func: "ext4_orphan_cleanup",

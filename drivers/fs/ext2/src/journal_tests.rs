@@ -1876,3 +1876,90 @@ kernel_test_in!(
     "drivers/fs/ext2/journal",
     smoke_ext4_ordered_commit_skips_deleted_inode_data
 );
+
+/// `ext4_orphan_add` threads an unlinked-but-open inode onto the
+/// orphan list unconditionally. Gating that on `i_dtime` not looking
+/// like an in-range inode number left such an inode tracked in
+/// memory only: a crash leaked it at links=0 with its blocks
+/// allocated. The second unlink also exercises deleting the older
+/// list entry first, which rewrites the newer orphan's `NEXT_ORPHAN`.
+fn smoke_ext4_orphan_add_always_threads_the_list() -> TestResult {
+    let mut image = ext3_image(false, 1, 0x8000 | 0o600);
+    empty_log(&mut image);
+    for bit in 0..28usize {
+        image[3 * FS_BS + bit / 8] |= 1 << (bit % 8);
+    }
+    for bit in 0..12usize {
+        image[4 * FS_BS + bit / 8] |= 1 << (bit % 8);
+    }
+    put_le32(&mut image, 1024 + 12, 100);
+    put_le32(&mut image, 1024 + 16, 20);
+    put_le16(&mut image, 2 * FS_BS + 12, 100);
+    put_le16(&mut image, 2 * FS_BS + 14, 20);
+    let device = RamBlockDevice::from_image(512, image);
+    let Ok(volume) = run(Ext2Volume::mount(device.clone(), DomainId::DRIVER_0)) else {
+        return TestResult::Fail("mount failed");
+    };
+    let root = volume.root();
+    let (Ok(file_a), Ok(file_b)) = (run(root.create("a")), run(root.create("b"))) else {
+        return TestResult::Fail("create failed");
+    };
+    let Ok(root_inode) = run(volume.read_inode(2)) else {
+        return TestResult::Fail("root inode read failed");
+    };
+    let (Ok((ino_a, _)), Ok((ino_b, _))) = (
+        run(volume.dir_lookup(2, &root_inode, b"a")),
+        run(volume.dir_lookup(2, &root_inode, b"b")),
+    ) else {
+        return TestResult::Fail("lookup of created files failed");
+    };
+    // An in-range i_dtime on the older orphan: the value the old
+    // gate mistook for an existing NEXT_ORPHAN and skipped the
+    // on-disk threading for.
+    {
+        let _guard = run(volume.lock_inode_updates());
+        let Ok(mut inode_a) = run(volume.read_inode(ino_a)) else {
+            return TestResult::Fail("inode read failed");
+        };
+        inode_a.dtime = 2;
+        if run(volume.write_inode(ino_a, &inode_a)).is_err() {
+            return TestResult::Fail("inode write failed");
+        }
+    }
+    if run(root.unlink("a")).is_err() || run(root.unlink("b")).is_err() {
+        return TestResult::Fail("unlink failed");
+    }
+    if run(volume.last_orphan()) != Ok(ino_b) {
+        return TestResult::Fail("both orphans must be threaded on the on-disk list");
+    }
+    let (Ok(a), Ok(b)) = (run(volume.read_inode(ino_a)), run(volume.read_inode(ino_b))) else {
+        return TestResult::Fail("orphan inode read failed");
+    };
+    if a.links_count != 0 || a.dtime != 0 || b.links_count != 0 || b.dtime != ino_a {
+        return TestResult::Fail("orphan list links must name the next orphan");
+    }
+    // Release the older orphan first: the newer one's NEXT_ORPHAN
+    // is rewritten to skip it, and the head does not move.
+    drop(file_a);
+    {
+        let _guard = run(volume.lock_inode_updates());
+    }
+    let Ok(b) = run(volume.read_inode(ino_b)) else {
+        return TestResult::Fail("newer orphan read failed");
+    };
+    if run(volume.last_orphan()) != Ok(ino_b) || b.dtime != 0 {
+        return TestResult::Fail("deleting the older orphan must rethread the newer one");
+    }
+    drop(file_b);
+    {
+        let _guard = run(volume.lock_inode_updates());
+    }
+    if run(volume.last_orphan()) != Ok(0) {
+        return TestResult::Fail("the orphan list must empty once both are released");
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "drivers/fs/ext2/journal",
+    smoke_ext4_orphan_add_always_threads_the_list
+);
