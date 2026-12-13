@@ -10572,15 +10572,36 @@ impl<P: WmiPort, D: DataPort> Mac<P, D> {
             self.scan_11d_start(vdev_id).await;
         }
         r?;
-        // Wait for COMPLETED; the timeout work aborts the scan.
-        if self
-            .wait_for(scan_timeout, |s| s.scan.completed.then_some(()))
-            .await
-            .is_none()
-        {
-            let e = MacError::new(step::SCAN_TIMEOUT, 0, errno::ETIMEDOUT);
-            e.report("hw scan (no completion)");
-            self.scan_abort().await;
+        // Wait for COMPLETED; the timeout work aborts the scan. The
+        // wait is sliced so station deferred work that mac80211 runs
+        // on its own workqueues during a firmware scan is not stalled
+        // for the whole scan here, where the scan holds the mac: an
+        // ADDBA Request from the AP (`process_back`) and beacon-driven
+        // rate-control / TX-power updates (`station_beacon_changes`)
+        // are drained between slices. Channel-switch, AP and
+        // regulatory deferred work stays for `poll`: it restarts the
+        // vdev or resends the channel list and must not run against
+        // a running firmware scan.
+        let scan_deadline = self.wmi.now_ms() + scan_timeout as u64;
+        loop {
+            if self.scan.completed {
+                self.process_back().await;
+                self.station_beacon_changes().await;
+                break;
+            }
+            let now = self.wmi.now_ms();
+            if now >= scan_deadline {
+                let e = MacError::new(step::SCAN_TIMEOUT, 0, errno::ETIMEDOUT);
+                e.report("hw scan (no completion)");
+                self.scan_abort().await;
+                break;
+            }
+            let slice = (scan_deadline - now).min(10) as u32;
+            let _ = self
+                .wait_for(slice, |s| s.scan.completed.then_some(()))
+                .await;
+            self.process_back().await;
+            self.station_beacon_changes().await;
         }
         let now = self.wmi.now_ms();
         Ok(self
