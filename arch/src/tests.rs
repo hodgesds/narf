@@ -6088,33 +6088,30 @@ kernel_test_in!("arch/kernel_fpu", smoke_arch_kernel_fpu_nesting_and_ts);
 
 #[cfg(target_arch = "x86_64")]
 fn smoke_arch_kernel_fpu_preserves_ymm() -> TestResult {
-    // State preservation: a YMM value live before the section must
-    // survive a section that zeroes the register. Non-destructive:
-    // the surrounding live image is saved first and restored last.
+    use crate::x86_64::cr::{clear_task_switched, read_cr0, set_task_switched, CR0_TS};
     use crate::x86_64::kernel_fpu::{self, SimdLevel};
     use crate::x86_64::xsave;
 
     if !kernel_fpu::available(SimdLevel::Avx) {
         return TestResult::Skip("AVX section not grantable on this host");
     }
-    let expected = [
+    let expected: [u8; 32] = [
         0x00, 0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88, 0x99, 0xaa, 0xbb, 0xcc, 0xdd, 0xee,
         0xff, 0xf0, 0xe1, 0xd2, 0xc3, 0xb4, 0xa5, 0x96, 0x87, 0x78, 0x69, 0x5a, 0x4b, 0x3c, 0x2d,
         0x1e, 0x0f,
     ];
     let mut live = AlignedFpuArea([0u8; xsave::FPU_AREA_SIZE]);
     let mut observed = [0u8; 32];
-    // SAFETY: boot enabled CR4.OSFXSR/OSXSAVE and the AVX XCR0
-    // component (available() just granted it); buffers are
-    // FPU_AREA_SIZE and 64-byte aligned. TS is cleared by
-    // materializing through the guard's own save path first: the
-    // outer with_simd section makes the register file safe to touch,
-    // and the pattern load/clobber/readback all happen inside it or
-    // inside a nested section.
-    let outcome = kernel_fpu::with_simd(SimdLevel::Avx, || {
-        // SAFETY: inside a granted AVX section; TS clear.
+    let outcome = narf_lib::sync::without_interrupts(|| {
+        let mask = xsave::task_xfeatures();
+        // SAFETY: the kernel test runs at CPL0.
+        let ts_was_armed = unsafe { read_cr0() } & CR0_TS != 0;
+        // SAFETY: IRQs stay masked from setup through cleanup on this CPU.
+        // The AVX grant implies XSAVE is usable and the enabled mask fits
+        // the aligned buffer. Save the original image before seeding YMM0.
         unsafe {
-            xsave::fpu_save(live.0.as_mut_ptr());
+            clear_task_switched();
+            xsave::xsave(live.0.as_mut_ptr(), mask);
             core::arch::asm!(
                 "vmovdqu ymm0, [{src}]",
                 src = in(reg) expected.as_ptr(),
@@ -6122,33 +6119,38 @@ fn smoke_arch_kernel_fpu_preserves_ymm() -> TestResult {
                 options(nostack, preserves_flags),
             );
         }
-        let inner = kernel_fpu::with_simd(SimdLevel::Avx, || {
-            // SAFETY: inside a nested granted AVX section.
-            unsafe {
-                core::arch::asm!(
-                    "vpxor ymm0, ymm0, ymm0",
-                    out("ymm0") _,
-                    options(nomem, nostack, preserves_flags),
-                );
-            }
+        let result = kernel_fpu::with_simd(SimdLevel::Avx, || {
+            kernel_fpu::with_simd(SimdLevel::Avx, || {
+                // SAFETY: AVX is granted and TS is clear inside the guard.
+                unsafe {
+                    core::arch::asm!(
+                        "vpxor ymm0, ymm0, ymm0",
+                        out("ymm0") _,
+                        options(nomem, nostack, preserves_flags),
+                    );
+                }
+            })
         });
-        // SAFETY: still inside the outer section; read the register
-        // the nested section clobbered, then restore the live image.
+        // SAFETY: the outermost guard has exited. Read the entire YMM0
+        // before restoring the original XSAVE image and entry TS state.
         unsafe {
             core::arch::asm!(
                 "vmovdqu [{dst}], ymm0",
                 dst = in(reg) observed.as_mut_ptr(),
                 options(nostack, preserves_flags),
             );
-            xsave::fpu_restore(live.0.as_ptr());
+            xsave::xrstor(live.0.as_ptr(), mask);
+            if ts_was_armed {
+                set_task_switched();
+            }
         }
-        inner
+        result
     });
     if outcome != Ok(Ok(())) {
         return TestResult::Fail("AVX kernel-FPU section was refused after available()");
     }
     if observed != expected {
-        return TestResult::Fail("nested kernel-FPU section did not preserve YMM0");
+        return TestResult::Fail("outermost kernel-FPU section did not restore YMM0");
     }
     TestResult::Pass
 }
