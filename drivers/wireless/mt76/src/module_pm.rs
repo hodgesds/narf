@@ -130,6 +130,8 @@ impl Default for PolledPm {
     }
 }
 
-#[cfg(feature = "kernel-test")]
+// mt76 gates its kernel tests on `builtin` (which already depends on
+// narf-kernel-test), unlike siblings with a dedicated kernel-test feature.
+#[cfg(feature = "builtin")]
 #[path = "module_pm_tests.rs"]
 mod tests;
