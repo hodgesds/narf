@@ -1193,6 +1193,10 @@ impl crate::BlockQueue for PolicyQueue {
         io.completion(self.inner.submit(req))
     }
     /// Forwarded even when writes are refused, as the sync `flush` is.
+    /// Sequenced behind the dispatch stage (Linux `REQ_PREFLUSH`): the
+    /// flush reaches the driver only after every request plugged or
+    /// waiting on a tag ahead of it has been dispatched, so it cannot
+    /// overtake queued writes and order nothing.
     fn flush(&self) -> crate::BoxedResult {
         if self.cache_disabled() {
             // `submit_bio_noacct`: an empty flush on a queue without a
@@ -1203,8 +1207,25 @@ impl crate::BlockQueue for PolicyQueue {
             return self.inner.flush();
         }
         let io = self.accounting.start(Operation::Flush, 0);
-        let future = self.inner.flush();
-        Box::pin(async move { io.finish(future.await) })
+        // A queue that does not stage forwards to the layer that does.
+        let barrier = self
+            .knobs
+            .as_ref()
+            .filter(|k| self.staged && k.ready())
+            .map(|k| k.stage.flush_barrier(k));
+        match barrier {
+            Some(barrier) if !barrier.dispatched() => {
+                let inner = self.inner.clone();
+                Box::pin(async move {
+                    barrier.await;
+                    io.finish(inner.flush().await)
+                })
+            }
+            _ => {
+                let future = self.inner.flush();
+                Box::pin(async move { io.finish(future.await) })
+            }
+        }
     }
     fn cancel(&self, tag: u64) -> crate::BoxedCancel {
         self.inner.cancel(tag)
@@ -1338,6 +1359,9 @@ impl BlockDeviceSync for PolicyGuard {
     }
     /// Forwarded even when writes are refused: a flush carries no data and
     /// changes no media contents, it only drains the device's own cache.
+    /// Sequenced behind the dispatch stage as the queued `flush` is, so
+    /// it cannot overtake writes still plugged or waiting on tags; a
+    /// guard that does not stage forwards to the layer that does.
     fn flush(&self) -> Result<(), BlockIoError> {
         if self.ready_knobs().is_some_and(|k| k.cache_disabled()) {
             // Declared write-through: the flush completes at once
@@ -1346,6 +1370,9 @@ impl BlockDeviceSync for PolicyGuard {
         }
         if !self.has_real_flush() {
             return self.inner.flush();
+        }
+        if let Some(k) = self.enforcing().cloned() {
+            k.stage.flush_barrier(&k).wait_sync();
         }
         self.accounting
             .start(Operation::Flush, 0)
