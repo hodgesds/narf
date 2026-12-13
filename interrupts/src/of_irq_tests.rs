@@ -17,6 +17,10 @@ use narf_kernel_test::{kernel_test_in, TestResult};
 
 use super::{gic_spi, is_gic, pci_intx};
 
+/// One raspi4b GIC-400 resolution case: DT path, interrupt index, and the
+/// expected `(SPI vector, level-triggered)` result (`None` = refused).
+type GicSpiCase = (&'static str, usize, Option<(u32, bool)>);
+
 struct Node<'a> {
     name: &'a str,
     props: Vec<(&'a str, Vec<u8>)>,
@@ -398,7 +402,7 @@ fn smoke_interrupts_of_irq_raspi4b_gic400_binding() -> TestResult {
     pcie.props.push(("interrupts", cells(&[0, 148, 4])));
     let root_props = alloc::vec![("interrupt-parent", cells(&[GIC]))];
     let blob = build_with_root(root_props, alloc::vec![gic400, legacy, soc, pcie]);
-    let cases: [(&str, usize, Option<(u32, bool)>); 8] = [
+    let cases: [GicSpiCase; 8] = [
         ("/soc/ethernet@7d580000", 0, Some((189, true))),
         ("/soc/ethernet@7d580000", 1, Some((190, true))),
         ("/soc/gpio@7e200000", 0, Some((145, true))),
