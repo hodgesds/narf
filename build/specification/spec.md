@@ -58,17 +58,19 @@ kernel IPC. CI checks both native-ring feature configurations.
 - Commands with common kernel build arguments accept
   `--composition FILE`, repeatable `--builtin-crate MANIFEST`, and repeatable
   `--module-crate MANIFEST`. The versioned composition selects Cargo packages
-  outside the NARF workspace as linked built-ins or ABI-stamped modules. All
-  generated Cargo manifests, registrars, lockfiles, and artifacts live below
+  as linked built-ins or ABI-stamped modules. All generated Cargo manifests,
+  registrars, lockfiles, and artifacts live below
   `target/narf-compositions/`; source manifests are never rewritten.
 - Built-ins are dependencies of a generated standalone copy of the frame
   manifest and compile in the same Cargo graph. A generated registrar calls
   the selected direct entry as the body of its declared init stage (the entry
   must not register another call into that same stage), with a compile-time
   `DomainId` argument when requested. Modules build through the relocatable
-  `.ko` pipeline, are staged for QEMU/x86_64 media, and produce
-  `modules_load` plus per-path `modules_domains` boot arguments. Public keys
-  selected by signed module entries augment the build-time module trust store.
+  `.ko` pipeline and are staged for QEMU and x86_64 media. Entries with autoload
+  enabled contribute `modules_load` and any per-path `modules_domains` boot
+  arguments. Use `autoload = false` to stage a module for manual loading.
+  Public keys selected by signed module entries augment the build-time module
+  trust store.
 - `cargo narf build build-module --manifest-path PATH --package NAME ...` builds an
   out-of-tree module without adding it to the repository workspace.
   The `.ko` is one `ld -r` of the crate's objects plus the archive members
@@ -84,41 +86,32 @@ kernel IPC. CI checks both native-ring feature configurations.
   (design `narf-configurable-drivers-design.md` §5.1/§5.2,
   loader/resolver/validator/translator in
   `build/cargo-narf/src/dev/configs.rs`). A bare word is a preset name
-  resolving to `configs/<name>.toml` under the repo root: `all`
-  (every driver built in — the configuration production and
-  release builds use, observably identical to no `--config`) or
-  `minimal` (`--no-default-features` plus the always-on core
-  features; the net and storage driver groups are neither compiled
-  into the kernel nor registered). An argument containing `/` or
-  ending in `.toml` is a path, used as-is whether it lives inside
-  the repo or outside it, relative to the cwd. The file lists
+  resolving to `configs/<name>.toml` under the repo root. The `all` preset
+  selects the default built-in drivers. The `minimal` preset omits the
+  configurable net and storage drivers. The x86_64 EFI release uses `release`
+  with `packaging/release-modules.toml` to stage additional module artifacts.
+  An argument containing `/` or ending in `.toml` is a path relative to
+  the current working directory. The file lists
   `[drivers.*]` tables with `"y"` / `"n"` / `"m"` per driver
-  (lane 1: `[drivers.net]` 17 keys, `[drivers.storage]` 7 keys
-  plus the special `nvme` key mapping to the standalone
-  `drivers/nvme` crate; `[drivers.gpu]` lands in lane 2);
-  unspecified keys default to `"y"`, an empty file means all
-  `"y"`, and unknown tables/keys/values are hard errors. `"m"`
-  builds the driver as a loadable module instead of building it
-  in: the same invocation runs `build-module` for the driver's
-  module crate, stamped with the ABI of the kernel being built,
-  stages the `.ko` in the composition's module set, and autoloads
-  it via the embedded `modules_load=` (design §5.6). Only eleven
-  keys accept `"m"` — net `aqc1xx`, `e1000`, `forcedeth`, `i40e`,
-  `igb`, `igc`, `ixgbe`, `mlx4`, `realtek`, `rtl8139`, `vmxnet3`,
-  and storage `nvme`; `"m"` on any other net/storage
-  key is a hard error naming the driver, because its module crate
-  has no real datapath. `auto` is reserved for the lane-5
-  test-config generator. `--config` unions with `--features`:
-  `--features` can only add, never turn an `"m"` driver back into
-  a built-in. Configs select `narf-frame` driver features only
-  — the per-driver facade features are selected through the
-  TOML file, not by hand.
+  (`[drivers.net]` with 18 keys and `[drivers.storage]` with eight, including
+  `nvme` for the standalone `drivers/nvme` crate). Unspecified keys default
+  to `"y"` and unknown tables, keys, or values fail validation. With `"m"`,
+  the same invocation builds the driver's `.ko`, stamps it for the kernel ABI,
+  and stages it for autoload via the embedded `modules_load=` (design §5.6).
+  Twelve keys accept `"m"`. The net keys are `aqc1xx`, `e1000`, `forcedeth`,
+  `i40e`, `igb`, `igc`, `ixgbe`, `mlx4`, `realtek`, `rtl8139` and `vmxnet3`.
+  The storage key is `nvme`. Selecting `"m"` for another driver fails
+  validation and reports the driver name. `auto` is reserved for the lane-5
+  test-config generator. The build combines the features selected by the TOML
+  with extra `--features` flags. Select per-driver features through the TOML
+  to keep the built-in and module selections consistent.
 - `cargo narf test test` (kernel-test features) stages its module fixtures in the
   initramfs: `lib/modules/{narf_test_module,narf_module_rt_smoke,
   narf_drivers_net_e1000}.ko` raw, `narf_test_module.ko.lz4`, and the
   whole-driver fixtures as `lib/modules/test-fixtures/<name>.ko.lz4`
-  envelopes (intel_gpu, ath9k, ath10k, ath11k, brcmfmac, iwlwifi, mt76, rtl,
-  rtw88), because the archive stays resident in guest RAM for the whole boot.
+  envelopes (for example `intel_gpu`, `btintel_pcie`, `ath9k`, `ath10k`,
+  `ath11k`, `brcmfmac`, `iwlwifi`, `mt76`, `rtl` and `rtw88`), because the
+  archive stays resident in guest RAM for the whole boot.
   The kernel-test phase also enables `narf-modules/firmware-test` for native
   bound-PCI BIOS KABI fixtures; the production boot phase strips that feature.
 

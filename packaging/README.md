@@ -201,12 +201,14 @@ jobs succeed.
 
 ## Release kernel modules
 
-The x86_64 release build stages 19 modules in the native EFI initramfs.
-`configs/release.toml` selects four module-only Ethernet drivers (e1000,
-igc, aqc1xx and mlx4). The image autoloads those and the 12 explicit
-`--module-crate` entries. Realtek, NVMe and Intel PCIe Bluetooth link into
-the kernel. The image build stages their module artifacts through
-`packaging/release-modules.toml` with autoload disabled.
+The [x86_64 release workflow](../.github/workflows/release.yml) passes
+`--config release` to select [configs/release.toml](../configs/release.toml).
+The preset selects four module-only Ethernet drivers (e1000, igc, aqc1xx and
+mlx4). The image autoloads those and the 12 explicit `--module-crate`
+entries. Realtek, NVMe and Intel PCIe Bluetooth link into the kernel. The
+workflow also passes `--composition packaging/release-modules.toml` to stage
+their module artifacts with autoload disabled. All 19 modules in the EFI
+initramfs are stamped with the release kernel ABI.
 
 The x86_64 package set takes the ABI-stamped copies of those seven modules
 from the image build and the other 12 from the standalone `build-module`
@@ -217,9 +219,10 @@ ixgbe, rtl8139 and vmxnet3. Standalone builds omit `--kernel-abi`.
 The workflow uploads the verified sets as `release-modules-x86_64` and
 `release-modules-aarch64`. The packages job passes them to
 `build-release.sh --modules-dir` for installation under
-`/usr/lib/narf/modules/<version>/`. The publish job stages 19 x86_64 and
-24 aarch64 files as `<stem>-<arch>.ko` assets in the consolidated
-`SHA256SUMS`.
+`/usr/lib/narf/modules/<version>/`. The script fails if the specified
+directory is missing or contains no `.ko` files. The publish job stages
+19 x86_64 and 24 aarch64 files as `<stem>-<arch>.ko` assets in the
+consolidated `SHA256SUMS`.
 
 ## Crate version pull requests
 

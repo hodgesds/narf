@@ -81,12 +81,11 @@ passed as a comma-separated `--features` list. Do not enable development-only
 features such as `firmware-allow-unsigned` or `module-allow-unsigned` on a
 production image.
 
-Per-driver selection with `--config` (a TOML file naming drivers `y`/`n`/`"m"`,
-with `configs/all.toml` selecting everything built in and
-`configs/minimal.toml` selecting nothing) is on main (merged in PR #2537)
-and ships in v7.0.0. Driver selection is the config file when one is
-passed, otherwise the build's default set plus `--features` and
-`--hw-profile`.
+Use `--config` with a preset name or TOML path to select network and storage
+drivers. Set a driver to `"y"` to build it in, `"n"` to omit it, or `"m"`
+to build it as a module. The `all` preset builds in every configurable
+driver, and `minimal` omits the configurable network and storage drivers.
+Without `--config`, the build uses its default selections.
 
 ### `"m"`: build a driver as a loadable module
 
@@ -97,32 +96,24 @@ for the kernel being built; and the `.ko` is staged in the initramfs and
 autoloaded at boot via the embedded `modules_load=`, exactly as a
 release-shipped module loads. `"m"` is never a silent `"n"` or `"y"`.
 
-Only twelve keys accept `"m"` today — net `aqc1xx`, `e1000`,
-`forcedeth`, `i40e`, `igb`, `igc`, `ixgbe` (82599/X540 only;
-X550/X550EM/E610 stay built-in only), `mlx4`, `realtek`, `rtl8139`,
-`vmxnet3`, and storage `nvme` — because only those have a dual-build
-crate with a real in-module datapath. `"m"` on any of the other 13
-net/storage keys is a hard error naming the driver: their module
-crates are registration-only and would refuse every device. GPU
-keys do not exist yet.
+Twelve keys accept `"m"` today. The net keys are `aqc1xx`, `e1000`,
+`forcedeth`, `i40e`, `igb`, `igc`, `ixgbe` (82599/X540), `mlx4`, `realtek`
+(RTL8125 family), `rtl8139` and `vmxnet3`. The storage key is `nvme`.
+X550, X550EM and E610 use the built-in ixgbe driver. Selecting `"m"` for
+another driver fails validation and reports the driver name.
 
-When a driver is `"m"` while its group still has `"y"` siblings, the
-built-in crate does not claim the device: the `*-module-only` feature (or
-its equivalent) is engaged for that driver — `e1000`, `mlx4`, `realtek`
-(RTL8125 only), `nvme`, plus `igc`, `aqc1xx`, `forcedeth`, `igb`,
-`rtl8139` and `vmxnet3` — so the early-loaded `.ko` owns the device.
-A raw `--features` flag cannot turn an `"m"` driver back into a
-built-in; the module set comes from the TOML only.
+The preset adds built-in driver features for its `"y"` keys. Use the TOML
+to select the drivers when combining `--config` with other Cargo features.
 
 `cargo narf build image --arch aarch64` with a config containing `"m"`
 fails loudly: the aarch64 UEFI image path cannot stage modules yet. That
 is the pre-existing limitation, the same as for `--module-crate` there;
 QEMU run/test/boot-smoke on aarch64 are unaffected.
 
-The shipped `all`/`minimal` presets carry no `"m"` keys:
-`configs/all.toml` stays all `"y"`, `configs/minimal.toml` stays all
-`"n"`. The one shipped config that does is `configs/release.toml` —
-see the release module set below; it exists once PR #3134 lands.
+The x86_64 release workflow passes `--config release` to read
+[configs/release.toml](../configs/release.toml). See the
+[release module set](#release-module-set-v700-and-later) for the drivers
+it builds as modules and the extra artifacts staged by the release build.
 
 ## Build a distribution composition
 
@@ -272,7 +263,8 @@ The x86_64 release stages 19 unsigned modules in the EFI initramfs. The
 image build ABI-stamps them for its kernel. It autoloads 16 via
 `modules_load=` before PCI probing.
 
-- `configs/release.toml` selects e1000, igc, aqc1xx and mlx4 as module-only drivers.
+- [configs/release.toml](../configs/release.toml) selects e1000, igc, aqc1xx
+  and mlx4 as module-only drivers.
 - The image also stages and autoloads ath9k, ath10k, ath11k, iwlwifi, mt76,
   brcm, rtw, rtl, ftdi, usb-storage, thinkpad-led and audio-micmute.
 - Realtek and NVMe are built in for RTL8127 and physical NVMe support,
@@ -281,9 +273,10 @@ image build ABI-stamps them for its kernel. It autoloads 16 via
 - Intel PCIe Bluetooth is built in on x86_64. The same composition
   stages `btintel_pcie` with autoload disabled.
 
-The aarch64 release EFI image uses built-in drivers. Its packages and
-release assets ship 24 modules, including forcedeth, i40e, igb,
-ixgbe, rtl8139 and vmxnet3. Intel PCIe Bluetooth ships for x86_64.
+The aarch64 release EFI image uses built-in drivers and carries no
+initramfs. Its packages and release assets ship 24 modules, including
+forcedeth, i40e, igb, ixgbe, rtl8139 and vmxnet3. The Intel PCIe Bluetooth
+module ships for x86_64.
 
 Packages install modules under `/usr/lib/narf/modules/<version>/`. Release
 assets use the name `<stem>-<arch>.ko`. On x86_64, packages and assets use

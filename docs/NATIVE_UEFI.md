@@ -80,17 +80,26 @@ copy has non-loadable symbol/debug sections stripped.
 
 ## Release kernel modules
 
-The x86_64 release EFI image stages 18 unsigned modules, stamped for the
-release kernel, and autoloads 16 before PCI probing. The release driver preset
-builds e1000, igc, aqc1xx and mlx4 as modules. It builds Realtek and NVMe into
-the kernel so the wider PCI ID tables cover the RTL8127 and physical NVMe
-controllers during boot. The release composition also stages their module
-artifacts with autoload disabled. See the
-[administrator guide](ADMINISTRATOR_GUIDE.md#release-module-set-v700-and-later)
-for the full module set and package layout.
+The [x86_64 release workflow](../.github/workflows/release.yml) passes
+`--config release` to read [configs/release.toml](../configs/release.toml).
+The preset builds e1000, igc, aqc1xx and mlx4 as modules. It builds Realtek
+and NVMe into the kernel for RTL8127 support and physical NVMe boot.
 
-The aarch64 release kernel uses built-in drivers. Its 24 modules ship in
-installed packages and as release assets.
+The release EFI image stages 19 unsigned modules, each stamped with the
+kernel ABI. The embedded `modules_load=` list autoloads 16 before PCI
+probing. The workflow uses [release-modules.toml](../packaging/release-modules.toml)
+to stage the Realtek, NVMe and Intel PCIe Bluetooth modules with
+`autoload = false`. Their built-in drivers own PCI probing in the release
+kernel.
+
+For a local build, `cargo narf build efi-image --config release` uses the
+same driver preset. A local config can also select supported drivers
+with `"m"` to build, stamp and stage them for autoload. See the
+[administrator guide](ADMINISTRATOR_GUIDE.md#release-module-set-v700-and-later)
+for the full release module set and package layout.
+
+The aarch64 release EFI image uses built-in drivers and carries no
+initramfs. Its 24 modules ship in installed packages and as release assets.
 
 ## Boot configuration and firmware
 
