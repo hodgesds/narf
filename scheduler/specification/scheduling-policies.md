@@ -70,7 +70,7 @@ create a false negative. A stale higher-class bit only forces the validated
 path.
 
 Before returning through the executor, the core may directly enter that exact
-wakee only for the built-in class/FIFO policies and a default-class,
+wakee only for the built-in class/FIFO/EEVDF policies and a default-class,
 normal-priority stackful task with no period, budget cap, or donation. A local
 target remains resident under a home-run-queue claim. A remote target stays on
 its authoritative home and runs through ordinary executor dispatch; direct
@@ -201,8 +201,14 @@ through `install_builtin_policy(name)` — the same rolling swap, restricted
 to the four built-ins, with unknown names refused (`UnknownPolicy`) before
 any state changes; it mints no capability (see #2683 for the open
 cap-gated-path design point). The default (installed by
-`install_default_if_unset`) is `class`; `fifo` remains available as the naive,
-zero-accounting reference and for A/B measurement.
+`install_default_if_unset`) is `eevdf` (Phase-5 flip, 2026-12-13,
+resolving #3137; the direct-handoff gate admits EEVDF, so #3112's pipe
+sync handoff stays on); `class` remains selectable, and `fifo` remains
+available as the naive, zero-accounting reference and for A/B
+measurement. The writable debugfs `sched/steal_strategy` knob likewise
+selects among the built-in steal strategies
+(`numa-aware|llc-aware|pick2|random`) via
+`install_builtin_steal_strategy(name)`, unknown names refused.
 
 ## 7. Checklist for a new policy
 1. `impl Scheduler`; keep `pick_next` a single allocation-free O(n) scan.
@@ -220,7 +226,7 @@ zero-accounting reference and for A/B measurement.
 
 ## Live user FIFO/RR policies
 
-The boot default is `ClassScheduler`. Linux policy setters publish core-owned
+The boot default is `EevdfScheduler`. Linux policy setters publish core-owned
 user configuration after credential checks. FIFO/RR outrank ordinary work and
 retain a stable `TaskMeta::rt_order`; the core also validates this RT contract
 for external policies. An equal-priority wake cannot jump an older FIFO turn.

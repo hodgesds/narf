@@ -6,9 +6,9 @@
 //!
 //! Drives the [`crate::debugfs::DebugFs`] `FsInstance`/`DirOps`/`FileOps`
 //! surface directly (no VFS): the `wake_next` / `wake_preempt` feature flags
-//! and the `policy` selector round-trip through write→state→read, and the
-//! read-only reflectors (`quantum_unit`, `steal_strategy`, `classes`)
-//! render a value yet reject writes.
+//! and the `policy` / `steal_strategy` selectors round-trip through
+//! write→state→read, and the read-only reflectors (`quantum_unit`,
+//! `classes`) render a value yet reject writes.
 
 extern crate alloc;
 
@@ -107,7 +107,7 @@ fn smoke_debugfs_wake_next_toggle() -> TestResult {
 kernel_test_in!("filesystem/debugfs", smoke_debugfs_wake_next_toggle);
 
 fn smoke_debugfs_reflectors_are_read_only() -> TestResult {
-    for name in ["quantum_unit", "steal_strategy", "classes"] {
+    for name in ["quantum_unit", "classes"] {
         let file = match sched_knob(name) {
             Some(f) => f,
             None => return TestResult::Fail("reflector knob missing"),
@@ -257,6 +257,88 @@ fn smoke_debugfs_policy_write_selects() -> TestResult {
 }
 kernel_test_in!("filesystem/debugfs", smoke_debugfs_policy_write_selects);
 
+// The `steal_strategy` selector is writable like `policy`: writing a
+// built-in name installs it live (read-back brackets it first, mode
+// 0644), an unknown name is EINVAL and changes nothing. Restores the
+// previously installed strategy.
+fn smoke_debugfs_steal_strategy_write_selects() -> TestResult {
+    let file = match sched_knob("steal_strategy") {
+        Some(f) => f,
+        None => return TestResult::Fail("sched/steal_strategy knob missing"),
+    };
+    if file.stat().mode.perms != 0o644 {
+        return TestResult::Fail("sched/steal_strategy mode is not 0644");
+    }
+    let initial = match narf_scheduler::current_steal_strategy_name() {
+        Some(name) => name,
+        None => return TestResult::Fail("no steal strategy installed"),
+    };
+    let other = if initial == "llc-aware" {
+        "numa-aware"
+    } else {
+        "llc-aware"
+    };
+    let mut input = String::from(other);
+    input.push('\n');
+    if poll_once(file.write(0, input.as_bytes())).map(|r| r.is_ok()) != Some(true) {
+        return TestResult::Fail("write of a built-in steal strategy failed");
+    }
+    if narf_scheduler::current_steal_strategy_name() != Some(other) {
+        let _ = narf_scheduler::install_builtin_steal_strategy(initial);
+        return TestResult::Fail("steal_strategy write did not install the named strategy");
+    }
+    let mut expected = String::from("[");
+    expected.push_str(other);
+    expected.push(']');
+    if !read_str(&file).starts_with(&expected) {
+        let _ = narf_scheduler::install_builtin_steal_strategy(initial);
+        return TestResult::Fail("steal_strategy read did not bracket the installed strategy");
+    }
+    match poll_once(file.write(0, b"bogus")) {
+        Some(Err(FsError::InvalidData)) => {}
+        _ => {
+            let _ = narf_scheduler::install_builtin_steal_strategy(initial);
+            return TestResult::Fail("steal_strategy write accepted an unknown name");
+        }
+    }
+    if narf_scheduler::current_steal_strategy_name() != Some(other) {
+        let _ = narf_scheduler::install_builtin_steal_strategy(initial);
+        return TestResult::Fail("rejected steal_strategy write changed the strategy");
+    }
+    if narf_scheduler::install_builtin_steal_strategy(initial).is_err()
+        || narf_scheduler::current_steal_strategy_name() != Some(initial)
+    {
+        return TestResult::Fail("steal_strategy test did not restore the initial strategy");
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "filesystem/debugfs",
+    smoke_debugfs_steal_strategy_write_selects
+);
+
+// Boolean knobs reject unknown values with EINVAL (Linux `kstrtobool`),
+// never a lenient no-op reporting success.
+fn smoke_debugfs_bool_knob_rejects_unknown() -> TestResult {
+    let file = match sched_knob("wake_next") {
+        Some(f) => f,
+        None => return TestResult::Fail("sched/wake_next knob missing"),
+    };
+    let initial = narf_scheduler::wake_next_enabled();
+    match poll_once(file.write(0, b"bogus\n")) {
+        Some(Err(FsError::InvalidData)) => {}
+        _ => return TestResult::Fail("wake_next write accepted an unknown value"),
+    }
+    if narf_scheduler::wake_next_enabled() != initial {
+        return TestResult::Fail("rejected wake_next write changed state");
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "filesystem/debugfs",
+    smoke_debugfs_bool_knob_rejects_unknown
+);
+
 // The `classes` file tracks the `policy` file: under the ClassScheduler it
 // lists the dispatched classes in rank order; under any other policy it
 // reads "(none)" (no other in-tree policy dispatches `SchedClass`).
@@ -271,7 +353,9 @@ fn smoke_debugfs_classes_matches_policy() -> TestResult {
     };
     let value = read_str(&file);
     if policy.starts_with("[class]") {
-        if value != "[realtime] interactive default batch idle\n" {
+        // Rank order, bracket on the class new tasks get — never on
+        // realtime, which requires explicit admission.
+        if value != "realtime interactive [default] batch idle\n" {
             return TestResult::Fail("classes did not list the ClassScheduler classes");
         }
     } else if value != "(none)\n" {

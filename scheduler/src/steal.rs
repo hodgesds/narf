@@ -196,6 +196,9 @@ impl CapType for Steal {
 pub enum StealError {
     /// The install cap has been revoked.
     CapRevoked,
+    /// [`install_builtin_steal_strategy`] was given a name that is not
+    /// one of the built-in strategies.
+    UnknownStrategy,
 }
 
 impl From<CapError> for StealError {
@@ -594,6 +597,28 @@ pub fn install_steal_strategy<S: StealStrategy>(
 ) -> Result<(), StealError> {
     cap.check_live()?;
     let replacement: Arc<dyn StealStrategy> = Arc::from(Box::new(s) as Box<dyn StealStrategy>);
+    for slot in &STEAL {
+        *slot.lock() = Some(replacement.clone());
+    }
+    Ok(())
+}
+
+/// Install one of the built-in steal strategies by name, for kernel
+/// code that holds no userspace capability (the debugfs
+/// `sched/steal_strategy` knob). Mirrors
+/// `policy::install_builtin_policy`: unknown names are refused with
+/// [`StealError::UnknownStrategy`] before any state changes, and no
+/// capability is minted per call (each mint consumes an object-table
+/// entry); access control is the debugfs file's mode. The swap takes
+/// effect on the next steal snapshot on every CPU.
+pub fn install_builtin_steal_strategy(name: &str) -> Result<(), StealError> {
+    let replacement: Arc<dyn StealStrategy> = match name {
+        "numa-aware" => Arc::new(NumaAwareSteal),
+        "llc-aware" => Arc::new(LlcAwareSteal),
+        "pick2" => Arc::new(Pick2Steal::new()),
+        "random" => Arc::new(RandomSteal),
+        _ => return Err(StealError::UnknownStrategy),
+    };
     for slot in &STEAL {
         *slot.lock() = Some(replacement.clone());
     }
