@@ -1258,6 +1258,13 @@ impl<B: BlockDevice + 'static> Ext2Volume<B> {
         // from under.
         let before = target;
         target.links_count += 1;
+        // A live node may carry dirty data a commit skipped while
+        // the inode was unlinked (`write_ordered_data`): linking it
+        // again makes that data reachable, so this transaction
+        // orders it before the link can commit.
+        if let Some(node) = self.icache_get(target_ino) {
+            node.queue_ordered();
+        }
         // ctime changes on the target (link count changed); parent
         // dir's mtime + ctime change because its dirent list grew.
         target.touch_ctime(now);

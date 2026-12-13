@@ -1799,3 +1799,80 @@ kernel_test_in!(
     "drivers/fs/ext2/journal",
     smoke_ext4_orphan_drain_commits_between_transactions
 );
+
+/// `data=ordered` for an inode whose last link is gone: the commit
+/// must not write its dirty pages out under `inode_update_lock`
+/// before checkpointing the transaction that deletes it. A commit
+/// during `rm -rf` of a just-written tree otherwise writes the very
+/// data being deleted while every other operation waits on the
+/// lock. The data block is gated at the device: a commit that
+/// tries to write it parks, one that skips it completes.
+fn smoke_ext4_ordered_commit_skips_deleted_inode_data() -> TestResult {
+    use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+    let mut image = ext3_image(false, 1, 0x8000 | 0o600);
+    empty_log(&mut image);
+    for bit in 0..28usize {
+        image[3 * FS_BS + bit / 8] |= 1 << (bit % 8);
+    }
+    for bit in 0..12usize {
+        image[4 * FS_BS + bit / 8] |= 1 << (bit % 8);
+    }
+    put_le32(&mut image, 1024 + 12, 100);
+    put_le32(&mut image, 1024 + 16, 20);
+    put_le16(&mut image, 2 * FS_BS + 12, 100);
+    put_le16(&mut image, 2 * FS_BS + 14, 20);
+    let ram = RamBlockDevice::from_image(512, image);
+    let device = Arc::new(GatedDataRam {
+        inner: ram.clone(),
+        hold_from: AtomicU64::new(u64::MAX),
+        held: AtomicBool::new(false),
+    });
+    let Ok(volume) = run(Ext2Volume::mount(device.clone(), DomainId::DRIVER_0)) else {
+        return TestResult::Fail("mount failed");
+    };
+    let root = volume.root();
+    let Ok(file) = run(root.create("deleted")) else {
+        return TestResult::Fail("create failed");
+    };
+    // The allocating write puts the inode on the ordered list; its
+    // data block is the first free block, 28. Unlinking while the
+    // handle is held records it as an orphan in the same
+    // transaction.
+    if run(file.write(0, b"deleted-data")).is_err() || run(root.unlink("deleted")).is_err() {
+        return TestResult::Fail("write or unlink failed");
+    }
+    device.hold_from.store(28 * FS_BS as u64, Ordering::Release);
+    let mut commit = alloc::boxed::Box::pin(async {
+        let _update = volume.lock_inode_updates().await;
+        volume.journal_commit().await
+    });
+    let committed = poll_once(&mut commit);
+    let data_on_device = &ram.snapshot()[28 * FS_BS..28 * FS_BS + 12] == b"deleted-data";
+    device.hold_from.store(u64::MAX, Ordering::Release);
+    match committed {
+        Some(Ok(())) if !data_on_device => {}
+        Some(_) => return TestResult::Fail("commit of a deleted inode must succeed"),
+        None => {
+            let _ = run(commit);
+            return TestResult::Fail(
+                "the commit wrote a deleted inode's dirty data before checkpointing",
+            );
+        }
+    }
+    // The orphan still releases normally once the handle drops.
+    drop(file);
+    {
+        let _guard = run(volume.lock_inode_updates());
+        if run(volume.journal_commit()).is_err() {
+            return TestResult::Fail("commit after orphan release failed");
+        }
+    }
+    if run(volume.last_orphan()) != Ok(0) {
+        return TestResult::Fail("the orphan must release after its last reference");
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "drivers/fs/ext2/journal",
+    smoke_ext4_ordered_commit_skips_deleted_inode_data
+);
