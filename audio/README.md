@@ -25,9 +25,10 @@ controller and codec path — CORB/RIRB command rings, stream descriptors,
 the codec widget graph, and pin routing driven from BIOS pin defaults —
 and the AMD Phoenix ACP 6.3 audio co-processor path for
 digital-microphone (PDM) capture. The Realtek ALC codec fixup tables
-(per-chip coef init sequences and per-laptop pin quirks) are staged in
-`hda::quirks`, rescued from the legacy sound-crate codec layer in #783
-and awaiting consumption by the codec-fixup work in #776. The SBC/mSBC
+in `hda::quirks` are consumed by the live path: verified per-chip
+coef init (ALC256 family, ALC282/283, ALC897) and verified per-laptop
+pin quirks apply at probe/resume; the rescued unverified table is
+staged data the live path never consults. The SBC/mSBC
 Bluetooth audio codecs also live here. Native PCM and mixer endpoints
 are published through `narf-drivers-sound`'s card and file bridge;
 VirtIO retains precedence as a backend when present.
@@ -40,7 +41,9 @@ native profile is analog HDA plus ACP PDM, with the ATI HDMI codec
 side (`hda::hdmi`) for display audio and SoundWire manager + codec
 attachment for ACP platforms (audio spec §3.2), with per-vendor
 SoundWire codec profiles (RT711 jack, RT1316 smart-amp) selected by
-SoundWire ID; HDA vendor fixups (#776) and DSP firmware execution
-are out of this profile. The crate is `no_std`.
+SoundWire ID; non-Realtek codec patch drivers and DSP (SOF)
+firmware/topology/IPC execution are out of this profile — there is
+no SOF surface in-tree, and a DSP-configured Intel function binds
+as legacy HDA with its DSP-owned links unsupported. The crate is `no_std`.
 
 - Spec: [`specification/spec.md`](./specification/spec.md)
