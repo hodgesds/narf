@@ -18,7 +18,8 @@
 //!
 //! - `0x1312` (prescaler high) + `0x0F2C` (divisor low) — baud rate
 //! - `0x2518` (line control) — parity / stop / data bits via the
-//!   LCR byte in the high half of `wIndex`
+//!   LCR byte in the low byte of `wIndex` (`CH341_REG_LCR2`, the high
+//!   byte, is always written as zero)
 //!
 //! Modem signals are set via `CH341_REQ_MODEM_CTRL` (`0xA4`).
 //!
@@ -76,7 +77,7 @@ pub use narf_drivers_usb_ch341::codec::{
 
 /// Encode data-bits / parity / stop-bits into the CH341 LCR byte.
 ///
-/// The LCR byte is placed in the high byte of `wIndex` for the
+/// The LCR byte is placed in the low byte of `wIndex` for the
 /// `REG_LCR` write request.  TX and RX are always enabled.
 ///
 /// Mirrors `ch341_set_baudrate_lcr` parity / stop / data-bits
@@ -119,8 +120,9 @@ pub fn encode_lcr(data_bits: DataBits, parity: Parity, stop_bits: StopBits) -> u
 
 /// Build the `(wValue, wIndex)` pair for a line-control write.
 ///
-/// `wIndex` packs the LCR byte in bits 15:8 and 0 in bits 7:0.
-/// Linux: ch341_set_baudrate_lcr l.282 → wValue=0x2518, wIndex=lcr<<8
+/// `wIndex` carries the LCR byte in bits 7:0 and 0 (the unused
+/// `CH341_REG_LCR2`) in bits 15:8.
+/// Linux: ch341_set_baudrate_lcr l.282 → wValue=0x2518, wIndex=lcr
 pub fn lcr_control_word(data_bits: DataBits, parity: Parity, stop_bits: StopBits) -> (u16, u16) {
     lcr_write(encode_lcr(data_bits, parity, stop_bits))
 }
@@ -312,6 +314,21 @@ pub mod tests {
         TestResult::Pass
     }
     kernel_test_in!("drivers/usb/serial/ch341", smoke_ch341_lcr_even_parity);
+
+    fn smoke_ch341_lcr_word_low_byte() -> TestResult {
+        // Linux writes the LCR byte as the whole `wIndex`; the high byte
+        // feeds the unused LCR2 register and must stay zero.
+        let (reg, index) = lcr_control_word(DataBits::Seven, Parity::Even, StopBits::Two);
+        let lcr = encode_lcr(DataBits::Seven, Parity::Even, StopBits::Two);
+        if reg != REG_LCR {
+            return TestResult::Fail("LCR write must address REG_LCR");
+        }
+        if index != u16::from(lcr) {
+            return TestResult::Fail("LCR byte must be the low byte of wIndex");
+        }
+        TestResult::Pass
+    }
+    kernel_test_in!("drivers/usb/serial/ch341", smoke_ch341_lcr_word_low_byte);
 
     fn smoke_ch341_baud_control_words() -> TestResult {
         match baud_control_words(9600) {

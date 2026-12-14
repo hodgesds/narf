@@ -31,7 +31,8 @@
 //!
 //! - `0x1312` (prescaler high) + `0x0F2C` (divisor low) — baud rate
 //! - `0x2518` (line control) — parity / stop / data bits via the
-//!   LCR byte in the high half of `wIndex`
+//!   LCR byte in the low byte of `wIndex` (`CH341_REG_LCR2`, the high
+//!   byte, is always written as zero)
 //!
 //! Modem signals are set via `CH341_REQ_MODEM_CTRL` (`0xA4`).
 //!
@@ -299,10 +300,16 @@ pub const fn baud_control_words(baud: u32) -> Option<[(u16, u16); 2]> {
 
 /// Build the `(wValue, wIndex)` pair that writes the LCR byte `lcr`.
 ///
-/// `wIndex` packs the LCR byte in bits 15:8 and 0 in bits 7:0.
-/// Linux: ch341.c `ch341_set_baudrate_lcr` → wValue=0x2518.
+/// `wValue` addresses `CH341_REG_LCR2 << 8 | CH341_REG_LCR`, and the
+/// chip takes the data byte for the low register (`REG_LCR`, 0x18)
+/// from bits 7:0 of `wIndex` and the one for `CH341_REG_LCR2` (0x25)
+/// from bits 15:8. LCR2 is unused on version 0x30+ parts and must be
+/// zero, so `wIndex` is the bare LCR byte.
+/// Linux: ch341.c `ch341_set_baudrate_lcr` →
+/// `ch341_control_out(dev, CH341_REQ_WRITE_REG,
+/// CH341_REG_LCR2 << 8 | CH341_REG_LCR, lcr)`.
 pub const fn lcr_write(lcr: u8) -> (u16, u16) {
-    (REG_LCR, (lcr as u16) << 8)
+    (REG_LCR, lcr as u16)
 }
 
 // ── Modem control ─────────────────────────────────────────────────
@@ -385,7 +392,18 @@ mod tests {
     #[test]
     fn lcr_8n1_and_its_write() {
         assert_eq!(LCR_8N1, 0xC3);
-        assert_eq!(lcr_write(LCR_8N1), (0x2518, 0xC300));
+        assert_eq!(lcr_write(LCR_8N1), (0x2518, 0x00C3));
+    }
+
+    #[test]
+    fn lcr_write_keeps_lcr2_zero() {
+        // Every LCR value lands in the low byte; the LCR2 byte stays 0.
+        for lcr in 0..=u8::MAX {
+            let (reg, index) = lcr_write(lcr);
+            assert_eq!(reg, REG_LCR);
+            assert_eq!(index, lcr as u16);
+            assert_eq!(index >> 8, 0);
+        }
     }
 
     #[test]
