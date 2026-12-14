@@ -63,11 +63,16 @@
 //!
 //! - `KVM_RUN` dispatch still reaches the `NoBackend`
 //!   execution stub (`ENOSYS` + `FAIL_ENTRY` image) until the
-//!   KVM_RUN wiring lane installs a vendor `VcpuBackend`. It
-//!   also runs under the global host lock below, which is
-//!   only sound while dispatch cannot block; that lane must
-//!   move to per-VM locking (or drop the lock around entry)
-//!   before a real run loop parks here.
+//!   KVM_RUN wiring lane installs a vendor `VcpuBackend`.
+//!   Locking is per-VM (seam 2/5): the global lock below is
+//!   only the VM registry (lookup/create/destroy, held
+//!   briefly, never across dispatch), system-fd queries are
+//!   stateless and lock-free, and VM/vCPU dispatch — `KVM_RUN`
+//!   included — runs under the target VM's own lock, so one
+//!   VM cannot serialize another's ioctls. The remaining
+//!   half for a parking run loop is dropping (or sleepably
+//!   holding) that per-VM lock around guest entry; the
+//!   granularity it needs is now in place.
 //! - `KVM_SET_USER_MEMORY_REGION` answers `ENOSYS`: dispatch
 //!   uses `NoPinValidator` until the pin path holds real pins
 //!   (`PinToken` carries no pin yet, so succeeding would be a
@@ -85,12 +90,14 @@ use alloc::vec::Vec;
 use core::sync::atomic::{AtomicU8, Ordering};
 
 use narf_lib::sync::IrqSafeSpinLock;
-use narf_virt::abi::{get_u32, Errno, KVM_RUN};
+use narf_virt::abi::{get_u32, Errno, KVM_CHECK_EXTENSION, KVM_RUN};
 use narf_virt::chardev::{
     check_user_ptr, marshal_plan, open_gate, run_mmap_max_prot, validate_run_mmap, variable_len,
     FdKind, MarshalPlan, KVM_NODE, PAGE_SIZE, VCPU_MMAP_SIZE,
 };
-use narf_virt::host::{Fd as HostFd, KvmHost};
+use narf_virt::host::{KvmHost, Vm};
+use narf_virt::memslot::NoPinValidator;
+use narf_virt::vcpu::NoBackend;
 
 use crate::{
     caller_capable, FileOps, FileType, FsError, FsFuture, IoctlContext, MmapBacking, Mode, Stat,
@@ -133,16 +140,117 @@ pub fn backend_present() -> bool {
     }
 }
 
-/// The one KVM host behind the node. Lazily constructed on
-/// first ioctl (lazy-use rule: nothing allocates at boot or
-/// at node registration). The lock is held only across
-/// dispatch itself — never across user copies or fd install,
-/// which take their own locks in the syscall layer.
-static KVM_HOST: IrqSafeSpinLock<Option<KvmHost>> = IrqSafeSpinLock::new(None);
+/// One VM behind its own lock. The `Arc` is the reference a
+/// dispatch holds after the registry lock drops: destroying
+/// (unregistering) a VM while a dispatch is in flight keeps
+/// the object alive until that dispatch finishes, exactly
+/// like an fd reference in Linux, and the stale id then
+/// answers the unknown-VM `EINVAL` for new ioctls.
+type VmHandle = Arc<IrqSafeSpinLock<Vm>>;
 
-fn with_host<R>(host: &IrqSafeSpinLock<Option<KvmHost>>, f: impl FnOnce(&mut KvmHost) -> R) -> R {
-    let mut guard = host.lock();
-    f(guard.get_or_insert_with(KvmHost::new))
+/// The VM registry: the only state the global lock protects.
+/// It maps ids to per-VM handles and allocates ids (never
+/// reused). It is held only to look up, create, or destroy a
+/// VM — never across dispatch, user copies, or fd install.
+///
+/// Lock order: registry -> (drop) -> per-VM. Lookup clones
+/// the handle under the registry lock and releases it before
+/// the per-VM lock is taken, so the two are never held at
+/// once and no inversion is possible; per-VM dispatch never
+/// reaches back for the registry. System-fd queries take no
+/// lock (stateless in `narf-virt`), and backend enablement
+/// is the `BACKEND_PRESENT` atomic above. That is the whole
+/// global surface: registry + enable.
+#[derive(Debug, Default)]
+struct KvmRegistry {
+    vms: Vec<(u32, VmHandle)>,
+    next_vm_id: u32,
+}
+
+impl KvmRegistry {
+    fn create_vm(&mut self) -> (u32, VmHandle) {
+        let id = self.next_vm_id;
+        self.next_vm_id += 1;
+        let handle: VmHandle = Arc::new(IrqSafeSpinLock::new(Vm::new(id)));
+        self.vms.push((id, Arc::clone(&handle)));
+        (id, handle)
+    }
+
+    fn lookup(&self, id: u32) -> Option<VmHandle> {
+        self.vms
+            .iter()
+            .find(|(vm_id, _)| *vm_id == id)
+            .map(|(_, handle)| Arc::clone(handle))
+    }
+
+    fn destroy_vm(&mut self, id: u32) -> bool {
+        let before = self.vms.len();
+        self.vms.retain(|(vm_id, _)| *vm_id != id);
+        self.vms.len() != before
+    }
+}
+
+/// The one registry behind the node. Lazily constructed on
+/// first use (lazy-use rule: nothing allocates at boot or at
+/// node registration).
+static KVM_REGISTRY: IrqSafeSpinLock<Option<KvmRegistry>> = IrqSafeSpinLock::new(None);
+
+fn with_registry<R>(
+    registry: &IrqSafeSpinLock<Option<KvmRegistry>>,
+    f: impl FnOnce(&mut KvmRegistry) -> R,
+) -> R {
+    let mut guard = registry.lock();
+    f(guard.get_or_insert_with(KvmRegistry::default))
+}
+
+/// Brief registry lookup: clone the VM's handle, drop the
+/// global lock, then dispatch under the per-VM lock alone.
+fn lookup_vm(registry: &IrqSafeSpinLock<Option<KvmRegistry>>, id: u32) -> Option<VmHandle> {
+    with_registry(registry, |r| r.lookup(id))
+}
+
+fn destroy_vm(registry: &IrqSafeSpinLock<Option<KvmRegistry>>, id: u32) -> bool {
+    with_registry(registry, |r| r.destroy_vm(id))
+}
+
+fn destroy_vcpu(registry: &IrqSafeSpinLock<Option<KvmRegistry>>, vm: u32, vcpu: u32) -> bool {
+    match lookup_vm(registry, vm) {
+        Some(handle) => handle.lock().destroy_vcpu(vcpu),
+        None => false,
+    }
+}
+
+/// Route one ioctl to its lock granularity: system queries
+/// lock-free, VM/vCPU ioctls under the target VM's lock.
+/// `KVM_CREATE_VM` never reaches here (the fd-creating path
+/// allocates through the registry); `KVM_CHECK_EXTENSION`
+/// on a VM fd is answered before lookup, preserving the
+/// dispatch layer's unknown-VM behaviour.
+fn dispatch_routed(
+    registry: &IrqSafeSpinLock<Option<KvmRegistry>>,
+    file: &KvmFile,
+    cmd: u32,
+    arg: u64,
+    buf: Option<&mut [u8]>,
+) -> Result<i64, Errno> {
+    match file.kind {
+        FdKind::System => {
+            KvmHost::dispatch_system_query(cmd, arg, buf).unwrap_or(Err(Errno::Einval))
+        }
+        FdKind::Vm => {
+            if cmd == KVM_CHECK_EXTENSION {
+                return Ok(KvmHost::check_extension_for(arg as u32, Some(file.vm)));
+            }
+            let handle = lookup_vm(registry, file.vm).ok_or(Errno::Einval)?;
+            let mut vm = handle.lock();
+            vm.dispatch(cmd, arg, buf, &NoPinValidator)
+        }
+        FdKind::Vcpu => {
+            let handle = lookup_vm(registry, file.vm).ok_or(Errno::Einval)?;
+            let mut vm = handle.lock();
+            vm.dispatch_vcpu(file.vcpu, cmd, arg, buf, &mut NoBackend, 0)
+        }
+    }
 }
 
 /// `narf-virt` errno to the filesystem layer's error, 1:1 by
@@ -302,7 +410,7 @@ impl Drop for RunFrames {
 }
 
 /// One open KVM file description: the system node, a VM, or a
-/// vCPU. The IDs name objects in the global [`KvmHost`]; the
+/// vCPU. The IDs name objects in the global registry; the
 /// fd itself is the only handle a VMM gets, exactly as in
 /// Linux where the anon-inode fd owns the reference. A vCPU
 /// file also owns its frame-backed run area once mmap'd.
@@ -356,25 +464,14 @@ impl KvmFile {
         }
     }
 
-    fn host_fd(&self) -> HostFd {
-        match self.kind {
-            FdKind::System => HostFd::System,
-            FdKind::Vm => HostFd::Vm(self.vm),
-            FdKind::Vcpu => HostFd::Vcpu {
-                vm: self.vm,
-                vcpu: self.vcpu,
-            },
-        }
-    }
-
     /// The fd's frame-backed run area, allocating and seeding
     /// it on first use. `ENODEV` for a non-vCPU fd or a vCPU
-    /// the host no longer has (no page for a dead vCPU);
+    /// the registry no longer has (no page for a dead vCPU);
     /// `ENOMEM` when the frames cannot be allocated. Repeat
     /// mmaps of one fd share the same frames, as Linux's do.
     fn ensure_run_frames(
         &self,
-        host: &IrqSafeSpinLock<Option<KvmHost>>,
+        registry: &IrqSafeSpinLock<Option<KvmRegistry>>,
     ) -> Result<Arc<RunFrames>, FsError> {
         if self.kind != FdKind::Vcpu {
             return Err(FsError::NoDevice);
@@ -387,9 +484,10 @@ impl KvmFile {
         // mapping) keeps its exit state, and an unknown vCPU
         // fails before any frame is taken.
         let mut image = alloc::vec![0u8; VCPU_MMAP_SIZE];
-        let known = with_host(host, |h| {
-            h.copy_run_area_out(self.vm, self.vcpu, &mut image)
-        });
+        let known = match lookup_vm(registry, self.vm) {
+            Some(handle) => handle.lock().copy_run_area_out(self.vcpu, &mut image),
+            None => false,
+        };
         if !known {
             return Err(FsError::NoDevice);
         }
@@ -401,21 +499,21 @@ impl KvmFile {
         Ok(Arc::clone(slot.get_or_insert(area)))
     }
 
-    /// `mmap_backing` against an explicit host, so fixtures
-    /// can drive it against an isolated one. Length/offset
+    /// `mmap_backing` against an explicit registry, so
+    /// fixtures can drive it against an isolated one. Length/offset
     /// rules mirror `validate_run_mmap` (which `sys_mmap` has
     /// already run with prot/flags); a short mapping gets the
     /// leading frames of the one area.
     fn run_backing(
         &self,
-        host: &IrqSafeSpinLock<Option<KvmHost>>,
+        registry: &IrqSafeSpinLock<Option<KvmRegistry>>,
         offset: u64,
         len: usize,
     ) -> Result<MmapBacking, FsError> {
         if offset != 0 || len == 0 || len % PAGE_SIZE != 0 || len > VCPU_MMAP_SIZE {
             return Err(FsError::InvalidData);
         }
-        let area = self.ensure_run_frames(host)?;
+        let area = self.ensure_run_frames(registry)?;
         Ok(MmapBacking {
             frames: area.addrs[..len / PAGE_SIZE].to_vec(),
             lifetime: Some(area as Arc<dyn crate::MmapLifetime>),
@@ -424,11 +522,11 @@ impl KvmFile {
     }
 
     /// Synchronous ioctl body; `ioctl_user` boxes it. Split
-    /// out (with the host lock as a parameter) so fixtures can
-    /// drive marshalling against an isolated host.
+    /// out (with the registry as a parameter) so fixtures can
+    /// drive marshalling against an isolated registry.
     fn dispatch_ioctl(
         &self,
-        host: &IrqSafeSpinLock<Option<KvmHost>>,
+        registry: &IrqSafeSpinLock<Option<KvmRegistry>>,
         cmd: u32,
         arg: u64,
         context: &dyn IoctlContext,
@@ -443,22 +541,34 @@ impl KvmFile {
                 // reservation on any error below is
                 // `put_unused_fd`.
                 let reservation = context.reserve_fd(true)?;
-                let destroy = |host: &IrqSafeSpinLock<Option<KvmHost>>, id: u32| {
-                    with_host(host, |h| match new_kind {
-                        FdKind::Vm => h.destroy_vm(id),
-                        FdKind::Vcpu => h.destroy_vcpu(self.vm, id),
+                let destroy = |registry: &IrqSafeSpinLock<Option<KvmRegistry>>, id: u32| {
+                    match new_kind {
+                        FdKind::Vm => destroy_vm(registry, id),
+                        FdKind::Vcpu => destroy_vcpu(registry, self.vm, id),
                         FdKind::System => false,
-                    });
+                    };
                 };
-                let id = with_host(host, |h| h.dispatch(self.host_fd(), cmd, arg, None))
-                    .map_err(map_errno)?;
+                // KVM_CREATE_VM is the one registry-mutating
+                // ioctl: allocate + insert under the brief
+                // global lock. Only on the system fd — on a
+                // VM/vCPU fd it is the wrong-kind EINVAL the
+                // per-VM dispatch answers. KVM_CREATE_VCPU
+                // dispatches under the target VM's own lock.
+                let id = if new_kind == FdKind::Vm && self.kind == FdKind::System {
+                    if arg != 0 {
+                        return Err(map_errno(Errno::Einval));
+                    }
+                    with_registry(registry, |r| r.create_vm().0 as i64)
+                } else {
+                    dispatch_routed(registry, self, cmd, arg, None).map_err(map_errno)?
+                };
                 let id = u32::try_from(id).map_err(|_| FsError::InvalidData)?;
                 let file = match new_kind {
                     FdKind::Vm => KvmFile::vm(id),
                     FdKind::Vcpu => KvmFile::vcpu(self.vm, id),
                     // marshal_plan only creates VM/vCPU fds.
                     FdKind::System => {
-                        destroy(host, id);
+                        destroy(registry, id);
                         return Err(FsError::InvalidData);
                     }
                 };
@@ -472,7 +582,7 @@ impl KvmFile {
                         // install destroys the object, so the
                         // VMM's fd limit cannot leak VMs it
                         // can never name.
-                        destroy(host, id);
+                        destroy(registry, id);
                         Err(error)
                     }
                 }
@@ -483,7 +593,9 @@ impl KvmFile {
                 // marshalled exit back to the shared page after
                 // dispatch — on error too, since EINTR/ENOSYS
                 // still carry an exit image (INTR / FAIL_ENTRY)
-                // the VMM reads from its mapping.
+                // the VMM reads from its mapping. The copies
+                // take the per-VM lock separately from dispatch,
+                // so no lock is held across the two.
                 let area = if cmd == KVM_RUN {
                     self.run.lock().clone()
                 } else {
@@ -492,14 +604,18 @@ impl KvmFile {
                 if let Some(area) = &area {
                     let mut image = alloc::vec![0u8; VCPU_MMAP_SIZE];
                     area.read_all(&mut image);
-                    with_host(host, |h| h.copy_run_area_in(self.vm, self.vcpu, &image));
+                    if let Some(handle) = lookup_vm(registry, self.vm) {
+                        handle.lock().copy_run_area_in(self.vcpu, &image);
+                    }
                 }
-                let result = with_host(host, |h| h.dispatch(self.host_fd(), cmd, arg, None));
+                let result = dispatch_routed(registry, self, cmd, arg, None);
                 if let Some(area) = &area {
                     let mut image = alloc::vec![0u8; VCPU_MMAP_SIZE];
-                    if with_host(host, |h| {
-                        h.copy_run_area_out(self.vm, self.vcpu, &mut image)
-                    }) {
+                    let known = match lookup_vm(registry, self.vm) {
+                        Some(handle) => handle.lock().copy_run_area_out(self.vcpu, &mut image),
+                        None => false,
+                    };
+                    if known {
                         area.write_all(&image);
                     }
                 }
@@ -509,9 +625,7 @@ impl KvmFile {
             MarshalPlan::Struct { size, copy_out } => {
                 let mut buf = alloc::vec![0u8; size];
                 context.read(arg, &mut buf)?;
-                let result = with_host(host, |h| {
-                    h.dispatch(self.host_fd(), cmd, arg, Some(&mut buf))
-                });
+                let result = dispatch_routed(registry, self, cmd, arg, Some(&mut buf));
                 if copy_out {
                     // Copy out even on dispatch error: the
                     // E2BIG list ioctls report the needed count
@@ -538,9 +652,7 @@ impl KvmFile {
                     let entries_addr = arg.checked_add(header as u64).ok_or(FsError::BadAddress)?;
                     context.read(entries_addr, &mut buf[header..])?;
                 }
-                let result = with_host(host, |h| {
-                    h.dispatch(self.host_fd(), cmd, arg, Some(&mut buf))
-                });
+                let result = dispatch_routed(registry, self, cmd, arg, Some(&mut buf));
                 if copy_out {
                     context.write(arg, &buf)?;
                 }
@@ -609,7 +721,7 @@ impl FileOps for KvmFile {
         context: &'a dyn IoctlContext,
     ) -> FsFuture<'a, u64> {
         let file = self.clone();
-        Box::pin(async move { file.dispatch_ioctl(&KVM_HOST, cmd, arg, context) })
+        Box::pin(async move { file.dispatch_ioctl(&KVM_REGISTRY, cmd, arg, context) })
     }
 
     fn validate_mmap(
@@ -632,11 +744,11 @@ impl FileOps for KvmFile {
         // The fd retains the frame owner, so frames handed out
         // here stay live for the mapping's whole life even
         // without the lifetime token `mmap_backing` adds.
-        Ok(self.run_backing(&KVM_HOST, offset, len)?.frames)
+        Ok(self.run_backing(&KVM_REGISTRY, offset, len)?.frames)
     }
 
     fn mmap_backing(&self, offset: u64, len: usize) -> Result<MmapBacking, FsError> {
-        self.run_backing(&KVM_HOST, offset, len)
+        self.run_backing(&KVM_REGISTRY, offset, len)
     }
 
     fn mmap_is_ram(&self) -> bool {
@@ -757,7 +869,7 @@ mod tests {
         }
     }
 
-    fn isolated_host() -> IrqSafeSpinLock<Option<KvmHost>> {
+    fn isolated_registry() -> IrqSafeSpinLock<Option<KvmRegistry>> {
         IrqSafeSpinLock::new(None)
     }
 
@@ -826,16 +938,19 @@ mod tests {
 
     #[test]
     fn scalar_and_fd_creating_ioctls_marshal() {
-        let host = isolated_host();
+        let registry = isolated_registry();
         let ctx = TestContext::new(4096, false);
         let system = KvmFile::system();
         assert_eq!(
-            system.dispatch_ioctl(&host, KVM_GET_API_VERSION, 0, &ctx),
+            system.dispatch_ioctl(&registry, KVM_GET_API_VERSION, 0, &ctx),
             Ok(12)
         );
         // CREATE_VM installs a kvm-vm anon fd and returns its
         // number, not the internal VM id.
-        assert_eq!(system.dispatch_ioctl(&host, KVM_CREATE_VM, 0, &ctx), Ok(42));
+        assert_eq!(
+            system.dispatch_ioctl(&registry, KVM_CREATE_VM, 0, &ctx),
+            Ok(42)
+        );
         // Reserve-first install: O_CLOEXEC captured at reserve,
         // O_RDWR status flags at install (Linux anon-inode fd).
         assert_eq!(
@@ -846,89 +961,92 @@ mod tests {
         // installs kvm-vcpu, and RUN is honest ENOSYS with no
         // execution backend wired.
         let vm = KvmFile::vm(0);
-        assert_eq!(vm.dispatch_ioctl(&host, KVM_CREATE_VCPU, 0, &ctx), Ok(42));
         assert_eq!(
-            KvmFile::vcpu(0, 0).dispatch_ioctl(&host, KVM_RUN, 0, &ctx),
+            vm.dispatch_ioctl(&registry, KVM_CREATE_VCPU, 0, &ctx),
+            Ok(42)
+        );
+        assert_eq!(
+            KvmFile::vcpu(0, 0).dispatch_ioctl(&registry, KVM_RUN, 0, &ctx),
             Err(FsError::NotImplemented)
         );
         // Wrong kind and unknown ioctl keep dispatch errnos.
         assert_eq!(
-            system.dispatch_ioctl(&host, KVM_CREATE_VCPU, 0, &ctx),
+            system.dispatch_ioctl(&registry, KVM_CREATE_VCPU, 0, &ctx),
             Err(FsError::InvalidData)
         );
         assert_eq!(
-            system.dispatch_ioctl(&host, 0xAEFF, 0, &ctx),
+            system.dispatch_ioctl(&registry, 0xAEFF, 0, &ctx),
             Err(FsError::NotATty)
         );
     }
 
     #[test]
     fn fd_install_failure_rolls_back_vm() {
-        let host = isolated_host();
+        let registry = isolated_registry();
         let ctx = TestContext::new(4096, true);
         assert_eq!(
-            KvmFile::system().dispatch_ioctl(&host, KVM_CREATE_VM, 0, &ctx),
+            KvmFile::system().dispatch_ioctl(&registry, KVM_CREATE_VM, 0, &ctx),
             Err(FsError::OutOfMemory)
         );
         // The created VM (id 0) was destroyed: naming it now
         // is the dispatch layer's unknown-VM EINVAL.
         let ok_ctx = TestContext::new(4096, false);
         assert_eq!(
-            KvmFile::vm(0).dispatch_ioctl(&host, KVM_CREATE_VCPU, 0, &ok_ctx),
+            KvmFile::vm(0).dispatch_ioctl(&registry, KVM_CREATE_VCPU, 0, &ok_ctx),
             Err(FsError::InvalidData)
         );
     }
 
     #[test]
     fn fd_reserve_failure_is_emfile_and_creates_nothing() {
-        let host = isolated_host();
+        let registry = isolated_registry();
         let ctx = TestContext::reserve_fails(4096);
         // EMFILE is reported before dispatch: no VM exists
         // afterwards, so naming VM id 0 is unknown-VM EINVAL
         // and nothing was installed.
         assert_eq!(
-            KvmFile::system().dispatch_ioctl(&host, KVM_CREATE_VM, 0, &ctx),
+            KvmFile::system().dispatch_ioctl(&registry, KVM_CREATE_VM, 0, &ctx),
             Err(FsError::TooManyOpenFiles)
         );
         assert!(ctx.installed.lock().is_empty());
         let ok_ctx = TestContext::new(4096, false);
         assert_eq!(
-            KvmFile::vm(0).dispatch_ioctl(&host, KVM_CREATE_VCPU, 0, &ok_ctx),
+            KvmFile::vm(0).dispatch_ioctl(&registry, KVM_CREATE_VCPU, 0, &ok_ctx),
             Err(FsError::InvalidData)
         );
     }
 
     #[test]
     fn struct_and_variable_ioctls_copy_through() {
-        let host = isolated_host();
+        let registry = isolated_registry();
         let ctx = TestContext::new(4096, false);
         let system = KvmFile::system();
         system
-            .dispatch_ioctl(&host, KVM_CREATE_VM, 0, &ctx)
+            .dispatch_ioctl(&registry, KVM_CREATE_VM, 0, &ctx)
             .unwrap();
         KvmFile::vm(0)
-            .dispatch_ioctl(&host, KVM_CREATE_VCPU, 0, &ctx)
+            .dispatch_ioctl(&registry, KVM_CREATE_VCPU, 0, &ctx)
             .unwrap();
         // GET_REGS: struct copy-out lands in user memory
         // (arg is an offset into the fixture window; 0 would
         // be the null pointer the bridge refuses).
         assert_eq!(
-            KvmFile::vcpu(0, 0).dispatch_ioctl(&host, KVM_GET_REGS, 16, &ctx),
+            KvmFile::vcpu(0, 0).dispatch_ioctl(&registry, KVM_GET_REGS, 16, &ctx),
             Ok(0)
         );
         assert_eq!(
-            KvmFile::vcpu(0, 0).dispatch_ioctl(&host, KVM_GET_REGS, 0, &ctx),
+            KvmFile::vcpu(0, 0).dispatch_ioctl(&registry, KVM_GET_REGS, 0, &ctx),
             Err(FsError::BadAddress)
         );
         // Dispatch at an out-of-window address faults.
         assert_eq!(
-            KvmFile::vcpu(0, 0).dispatch_ioctl(&host, KVM_GET_REGS, 8192, &ctx),
+            KvmFile::vcpu(0, 0).dispatch_ioctl(&registry, KVM_GET_REGS, 8192, &ctx),
             Err(FsError::BadAddress)
         );
         // Variable list with zero capacity: E2BIG, and the
         // needed count is copied back in the header.
         assert_eq!(
-            system.dispatch_ioctl(&host, KVM_GET_MSR_INDEX_LIST, 512, &ctx),
+            system.dispatch_ioctl(&registry, KVM_GET_MSR_INDEX_LIST, 512, &ctx),
             Err(FsError::ArgumentListTooLong)
         );
         let needed = get_u32(&ctx.user.lock(), 512);
@@ -937,28 +1055,28 @@ mod tests {
 
     #[test]
     fn run_area_mmap_is_frame_backed_and_run_syncs_exit() {
-        let host = isolated_host();
+        let registry = isolated_registry();
         let ctx = TestContext::new(4096, false);
         let system = KvmFile::system();
         // Size parity: the ioctl answer is exactly the area a
         // vCPU fd mmaps (Linux x86 three pages).
         assert_eq!(
-            system.dispatch_ioctl(&host, KVM_GET_VCPU_MMAP_SIZE, 0, &ctx),
+            system.dispatch_ioctl(&registry, KVM_GET_VCPU_MMAP_SIZE, 0, &ctx),
             Ok(VCPU_MMAP_SIZE as u64)
         );
         assert_eq!(VCPU_MMAP_SIZE, 12288);
         system
-            .dispatch_ioctl(&host, KVM_CREATE_VM, 0, &ctx)
+            .dispatch_ioctl(&registry, KVM_CREATE_VM, 0, &ctx)
             .unwrap();
         KvmFile::vm(0)
-            .dispatch_ioctl(&host, KVM_CREATE_VCPU, 0, &ctx)
+            .dispatch_ioctl(&registry, KVM_CREATE_VCPU, 0, &ctx)
             .unwrap();
         let vcpu = KvmFile::vcpu(0, 0);
 
         // Full-area mmap: three distinct page-aligned frames
         // with a lifetime owner; a repeat mmap and a one-page
         // mmap share the same leading frames.
-        let backing = vcpu.run_backing(&host, 0, VCPU_MMAP_SIZE).unwrap();
+        let backing = vcpu.run_backing(&registry, 0, VCPU_MMAP_SIZE).unwrap();
         assert_eq!(backing.frames.len(), 3);
         assert!(backing.lifetime.is_some());
         for (i, frame) in backing.frames.iter().enumerate() {
@@ -966,28 +1084,34 @@ mod tests {
             assert!(!backing.frames[..i].contains(frame));
         }
         assert_eq!(
-            vcpu.run_backing(&host, 0, VCPU_MMAP_SIZE).unwrap().frames,
+            vcpu.run_backing(&registry, 0, VCPU_MMAP_SIZE)
+                .unwrap()
+                .frames,
             backing.frames
         );
         assert_eq!(
-            vcpu.run_backing(&host, 0, PAGE_SIZE).unwrap().frames,
+            vcpu.run_backing(&registry, 0, PAGE_SIZE).unwrap().frames,
             backing.frames[..1]
         );
         // Malformed and wrong-kind mappings keep honest errnos.
         assert_eq!(
-            vcpu.run_backing(&host, 0, VCPU_MMAP_SIZE + PAGE_SIZE).err(),
+            vcpu.run_backing(&registry, 0, VCPU_MMAP_SIZE + PAGE_SIZE)
+                .err(),
             Some(FsError::InvalidData)
         );
         assert_eq!(
-            vcpu.run_backing(&host, PAGE_SIZE as u64, PAGE_SIZE).err(),
+            vcpu.run_backing(&registry, PAGE_SIZE as u64, PAGE_SIZE)
+                .err(),
             Some(FsError::InvalidData)
         );
         assert_eq!(
-            KvmFile::vm(0).run_backing(&host, 0, PAGE_SIZE).err(),
+            KvmFile::vm(0).run_backing(&registry, 0, PAGE_SIZE).err(),
             Some(FsError::NoDevice)
         );
         assert_eq!(
-            KvmFile::vcpu(0, 99).run_backing(&host, 0, PAGE_SIZE).err(),
+            KvmFile::vcpu(0, 99)
+                .run_backing(&registry, 0, PAGE_SIZE)
+                .err(),
             Some(FsError::NoDevice)
         );
 
@@ -995,9 +1119,9 @@ mod tests {
         // exit image (reason 9 at kvm_run offset 8, hardware
         // failure reason = ENOSYS at union offset 32) is in
         // the shared page afterwards.
-        let area = vcpu.ensure_run_frames(&host).unwrap();
+        let area = vcpu.ensure_run_frames(&registry).unwrap();
         assert_eq!(
-            vcpu.dispatch_ioctl(&host, KVM_RUN, 0, &ctx),
+            vcpu.dispatch_ioctl(&registry, KVM_RUN, 0, &ctx),
             Err(FsError::NotImplemented)
         );
         let mut page = alloc::vec![0u8; VCPU_MMAP_SIZE];
@@ -1011,10 +1135,57 @@ mod tests {
         page[1] = 1;
         area.write_all(&page);
         assert_eq!(
-            vcpu.dispatch_ioctl(&host, KVM_RUN, 0, &ctx),
+            vcpu.dispatch_ioctl(&registry, KVM_RUN, 0, &ctx),
             Err(FsError::Interrupted)
         );
         area.read_all(&mut page);
         assert_eq!(get_u32(&page, 8), 10); // KVM_EXIT_INTR
+    }
+
+    #[test]
+    fn per_vm_lock_does_not_block_other_vm_or_registry() {
+        // Seam 2/5 concurrency fixture: with VM 0's lock held
+        // (as a long KVM_RUN would hold it), another VM's
+        // ioctls, system queries, and registry creation all
+        // proceed; only same-VM dispatch contends.
+        let registry = isolated_registry();
+        let ctx = TestContext::new(4096, false);
+        let system = KvmFile::system();
+        assert_eq!(
+            system.dispatch_ioctl(&registry, KVM_CREATE_VM, 0, &ctx),
+            Ok(42)
+        );
+        assert_eq!(
+            system.dispatch_ioctl(&registry, KVM_CREATE_VM, 0, &ctx),
+            Ok(42)
+        );
+        let vm0 = lookup_vm(&registry, 0).expect("vm 0 registered");
+        let _held = vm0.lock();
+        // Same VM contends...
+        assert!(vm0.try_lock().is_none());
+        // ...but VM 1 dispatches under its own lock.
+        assert_eq!(
+            KvmFile::vm(1).dispatch_ioctl(&registry, KVM_CREATE_VCPU, 0, &ctx),
+            Ok(42)
+        );
+        assert_eq!(
+            KvmFile::vcpu(1, 0).dispatch_ioctl(&registry, KVM_RUN, 0, &ctx),
+            Err(FsError::NotImplemented)
+        );
+        // Registry and stateless system queries proceed too.
+        assert_eq!(
+            system.dispatch_ioctl(&registry, KVM_CREATE_VM, 0, &ctx),
+            Ok(42)
+        );
+        assert_eq!(
+            system.dispatch_ioctl(&registry, KVM_GET_API_VERSION, 0, &ctx),
+            Ok(12)
+        );
+        // Unknown VM is still the dispatch EINVAL, answered
+        // from the registry without touching VM 0's lock.
+        assert_eq!(
+            KvmFile::vm(99).dispatch_ioctl(&registry, KVM_CREATE_VCPU, 0, &ctx),
+            Err(FsError::InvalidData)
+        );
     }
 }

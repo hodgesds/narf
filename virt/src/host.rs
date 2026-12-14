@@ -22,6 +22,19 @@
 //! (copy_from_user, fd allocation, mmap of the run area) wires
 //! it to real syscalls in a follow-up; keeping dispatch pure is
 //! what makes the ABI fixture-testable without a booted kernel.
+//!
+//! Locking granularity (seam 2/5, tracker #3436): dispatch is
+//! split so the bridge never needs one lock for the whole
+//! host. System-fd queries are stateless
+//! ([`KvmHost::dispatch_system_query`]), VM creation is the
+//! registry's job, and every VM/vCPU ioctl dispatches on a
+//! single [`Vm`] ([`Vm::dispatch`] / [`Vm::dispatch_vcpu`])
+//! under that VM's own lock in the bridge. [`KvmHost`] remains
+//! the single-threaded composition fixtures drive; the wired
+//! bridge (`filesystem/src/devfs_kvm.rs`) holds only a brief
+//! registry lock for lookup/create/destroy and a per-VM lock
+//! for dispatch, so one VM's `KVM_RUN` cannot serialize
+//! another VM's ioctls behind it.
 
 use alloc::vec::Vec;
 
@@ -105,7 +118,11 @@ pub struct Vm {
 }
 
 impl Vm {
-    fn new(id: u32) -> Self {
+    /// Construct a VM for a registry to own. The id is the
+    /// registry's allocation; ids are never reused, so a stale
+    /// fd naming a destroyed VM keeps answering the
+    /// unknown-VM `EINVAL`.
+    pub fn new(id: u32) -> Self {
         Self {
             id,
             memslots: MemslotRegistry::new(),
@@ -119,37 +136,6 @@ impl Vm {
     pub fn vcpu_mut(&mut self, id: u32) -> Option<&mut Vcpu> {
         self.vcpus.iter_mut().find(|v| v.id == id)
     }
-}
-
-/// The host: all VMs created through one system fd. In the
-/// kernel this hangs off the chardev; here it is a plain value
-/// so fixtures can drive the whole ABI.
-#[derive(Debug, Default)]
-pub struct KvmHost {
-    vms: Vec<Vm>,
-    next_vm_id: u32,
-}
-
-impl KvmHost {
-    pub fn new() -> Self {
-        Self::default()
-    }
-
-    pub fn vm_mut(&mut self, id: u32) -> Option<&mut Vm> {
-        self.vms.iter_mut().find(|v| v.id == id)
-    }
-
-    /// Destroy a VM and its vCPUs. The chardev bridge calls
-    /// this to roll back `KVM_CREATE_VM` when fd installation
-    /// fails, and it is the shape VM-fd close will take once
-    /// close reaches dispatch. Returns whether the VM
-    /// existed; ids are never reused, so a stale fd naming a
-    /// destroyed VM keeps answering the unknown-VM `EINVAL`.
-    pub fn destroy_vm(&mut self, id: u32) -> bool {
-        let before = self.vms.len();
-        self.vms.retain(|v| v.id != id);
-        self.vms.len() != before
-    }
 
     /// Copy a vCPU's `kvm_run` area out to `dst` (truncated to
     /// the shorter length). The chardev bridge uses this to
@@ -157,8 +143,8 @@ impl KvmHost {
     /// mmaps; `false` when the VM/vCPU does not exist, so a
     /// stale fd answers `ENODEV` instead of mapping a page for
     /// a vCPU that is gone.
-    pub fn copy_run_area_out(&mut self, vm_id: u32, vcpu_id: u32, dst: &mut [u8]) -> bool {
-        let Some(vcpu) = self.vm_mut(vm_id).and_then(|vm| vm.vcpu_mut(vcpu_id)) else {
+    pub fn copy_run_area_out(&mut self, vcpu_id: u32, dst: &mut [u8]) -> bool {
+        let Some(vcpu) = self.vcpu_mut(vcpu_id) else {
             return false;
         };
         let n = dst.len().min(vcpu.run_area.len());
@@ -170,10 +156,10 @@ impl KvmHost {
     /// the shorter length): the VMM-written fields
     /// (`immediate_exit`, `request_interrupt_window`, PIO data
     /// on an IO-in completion) from the shared page, taken in
-    /// before `KVM_RUN` dispatch. `false` when the VM/vCPU
+    /// before `KVM_RUN` dispatch. `false` when the vCPU
     /// does not exist.
-    pub fn copy_run_area_in(&mut self, vm_id: u32, vcpu_id: u32, src: &[u8]) -> bool {
-        let Some(vcpu) = self.vm_mut(vm_id).and_then(|vm| vm.vcpu_mut(vcpu_id)) else {
+    pub fn copy_run_area_in(&mut self, vcpu_id: u32, src: &[u8]) -> bool {
+        let Some(vcpu) = self.vcpu_mut(vcpu_id) else {
             return false;
         };
         let n = src.len().min(vcpu.run_area.len());
@@ -183,153 +169,22 @@ impl KvmHost {
 
     /// Destroy one vCPU, the `KVM_CREATE_VCPU` install-failure
     /// rollback. Returns whether it existed.
-    pub fn destroy_vcpu(&mut self, vm_id: u32, vcpu_id: u32) -> bool {
-        match self.vm_mut(vm_id) {
-            Some(vm) => {
-                let before = vm.vcpus.len();
-                vm.vcpus.retain(|v| v.id != vcpu_id);
-                vm.vcpus.len() != before
-            }
-            None => false,
-        }
+    pub fn destroy_vcpu(&mut self, vcpu_id: u32) -> bool {
+        let before = self.vcpus.len();
+        self.vcpus.retain(|v| v.id != vcpu_id);
+        self.vcpus.len() != before
     }
+}
 
-    /// `KVM_CHECK_EXTENSION` answers. Only implemented surface
-    /// is advertised; see the spec for the full table and the
-    /// reasoning per capability. `vm` is `Some` for the VM-fd
-    /// form (KVM_CAP_CHECK_EXTENSION_VM).
-    pub fn check_extension(&self, cap: u32, _vm: Option<u32>) -> i64 {
-        match cap {
-            KVM_CAP_USER_MEMORY => 1,
-            KVM_CAP_EXT_CPUID => 1,
-            KVM_CAP_CLOCKSOURCE => 1,
-            KVM_CAP_ADJUST_CLOCK => 1,
-            KVM_CAP_MP_STATE => 1,
-            KVM_CAP_USER_NMI => 1,
-            KVM_CAP_DESTROY_MEMORY_REGION_WORKS => 1,
-            KVM_CAP_READONLY_MEM => 1,
-            KVM_CAP_CHECK_EXTENSION_VM => 1,
-            KVM_CAP_NR_VCPUS => MAX_VCPUS as i64,
-            KVM_CAP_MAX_VCPUS => MAX_VCPUS as i64,
-            KVM_CAP_NR_MEMSLOTS => MAX_MEMSLOTS as i64,
-            // Not implemented yet, however close the foundations
-            // are: in-kernel irqchip/PIT, irqfd/ioeventfd eventfd
-            // wiring, GSI routing delivery, coalesced MMIO, TSC
-            // scaling applied by a backend, HLT exit delivery
-            // (needs the execution loop), signal-MSI delivery.
-            KVM_CAP_IRQCHIP
-            | KVM_CAP_HLT
-            | KVM_CAP_PIT
-            | KVM_CAP_COALESCED_MMIO
-            | KVM_CAP_IRQ_ROUTING
-            | KVM_CAP_IRQFD
-            | KVM_CAP_IOEVENTFD
-            | KVM_CAP_IOEVENTFD_NO_LENGTH
-            | KVM_CAP_IRQFD_RESAMPLE
-            | KVM_CAP_TSC_CONTROL
-            | KVM_CAP_GET_TSC_KHZ
-            | KVM_CAP_SIGNAL_MSI => 0,
-            _ => 0,
-        }
-    }
-
-    fn create_vm(&mut self) -> u32 {
-        let id = self.next_vm_id;
-        self.next_vm_id += 1;
-        self.vms.push(Vm::new(id));
-        id
-    }
-
-    /// Dispatch one ioctl. `arg` is the scalar argument;
-    /// `buf` stands in for the user pointer for struct ioctls
-    /// (in, out, or both, per the ioctl). Returns the Linux
-    /// return value (fd number, count, version, ...) or an
-    /// errno. The pin validator is the VM-creation-time
-    /// injection point for memslot pinning; dispatch passes the
-    /// honest [`NoPinValidator`] unless the caller supplies one
-    /// via [`Self::dispatch_with_pins`].
+impl Vm {
+    /// Dispatch one VM-fd ioctl on this VM alone. The bridge
+    /// calls this under the VM's own lock; no other VM's state
+    /// is reachable from here, which is what makes the
+    /// per-VM lock granularity sound. `KVM_CHECK_EXTENSION`
+    /// is answered statelessly (the bridge may also answer it
+    /// before lookup, preserving the unknown-VM behaviour).
     pub fn dispatch(
         &mut self,
-        fd: Fd,
-        cmd: u32,
-        arg: u64,
-        buf: Option<&mut [u8]>,
-    ) -> KvmResult<i64> {
-        self.dispatch_with_pins(fd, cmd, arg, buf, &NoPinValidator, &mut NoBackend, 0)
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    pub fn dispatch_with_pins(
-        &mut self,
-        fd: Fd,
-        cmd: u32,
-        arg: u64,
-        buf: Option<&mut [u8]>,
-        pins: &dyn PinValidator,
-        backend: &mut dyn VcpuBackend,
-        now_ns: u64,
-    ) -> KvmResult<i64> {
-        // Wrong type byte: not a KVM ioctl at all.
-        if (cmd >> 8) & 0xff != KVMIO {
-            return Err(Errno::Enotty);
-        }
-        match fd {
-            Fd::System => self.dispatch_system(cmd, arg, buf),
-            Fd::Vm(vm) => self.dispatch_vm(vm, cmd, arg, buf, pins),
-            Fd::Vcpu { vm, vcpu } => self.dispatch_vcpu(vm, vcpu, cmd, arg, buf, backend, now_ns),
-        }
-    }
-
-    fn dispatch_system(&mut self, cmd: u32, arg: u64, buf: Option<&mut [u8]>) -> KvmResult<i64> {
-        match cmd {
-            KVM_GET_API_VERSION => {
-                if arg != 0 {
-                    return Err(Errno::Einval);
-                }
-                Ok(KVM_API_VERSION as i64)
-            }
-            KVM_CREATE_VM => {
-                // arg is the VM type; only type 0 exists on x86.
-                if arg != 0 {
-                    return Err(Errno::Einval);
-                }
-                Ok(self.create_vm() as i64)
-            }
-            KVM_CHECK_EXTENSION => Ok(self.check_extension(arg as u32, None)),
-            KVM_GET_VCPU_MMAP_SIZE => {
-                if arg != 0 {
-                    return Err(Errno::Einval);
-                }
-                Ok(VCPU_MMAP_SIZE as i64)
-            }
-            KVM_GET_MSR_INDEX_LIST | KVM_GET_MSR_FEATURE_INDEX_LIST => {
-                let buf = buf.ok_or(Errno::Efault)?;
-                write_msr_list(buf)
-            }
-            KVM_GET_SUPPORTED_CPUID | KVM_GET_EMULATED_CPUID => {
-                let buf = buf.ok_or(Errno::Efault)?;
-                write_supported_cpuid(buf)
-            }
-            // Known VM/vCPU ioctls on the system fd: wrong kind.
-            KVM_CREATE_VCPU
-            | KVM_SET_USER_MEMORY_REGION
-            | KVM_RUN
-            | KVM_GET_REGS
-            | KVM_SET_REGS
-            | KVM_GET_SREGS
-            | KVM_SET_SREGS
-            | KVM_INTERRUPT
-            | KVM_GET_MSRS
-            | KVM_SET_MSRS
-            | KVM_SET_CPUID2
-            | KVM_GET_CPUID2 => Err(Errno::Einval),
-            _ => Err(Errno::Enotty),
-        }
-    }
-
-    fn dispatch_vm(
-        &mut self,
-        vm_id: u32,
         cmd: u32,
         arg: u64,
         buf: Option<&mut [u8]>,
@@ -337,19 +192,18 @@ impl KvmHost {
     ) -> KvmResult<i64> {
         // CHECK_EXTENSION is valid on VM fds too.
         if cmd == KVM_CHECK_EXTENSION {
-            return Ok(self.check_extension(arg as u32, Some(vm_id)));
+            return Ok(KvmHost::check_extension_for(arg as u32, Some(self.id)));
         }
-        let vm = self.vm_mut(vm_id).ok_or(Errno::Einval)?;
         match cmd {
             KVM_CREATE_VCPU => {
                 let id = arg as u32;
                 if id >= MAX_VCPUS {
                     return Err(Errno::Einval);
                 }
-                if vm.vcpus.iter().any(|v| v.id == id) {
+                if self.vcpus.iter().any(|v| v.id == id) {
                     return Err(Errno::Eexist);
                 }
-                vm.vcpus.push(Vcpu::new(id));
+                self.vcpus.push(Vcpu::new(id));
                 Ok(id as i64)
             }
             KVM_SET_USER_MEMORY_REGION => {
@@ -364,7 +218,7 @@ impl KvmHost {
                     memory_size: get_u64(buf, 16),
                     userspace_addr: get_u64(buf, 24),
                 };
-                vm.memslots.set(region, pins)?;
+                self.memslots.set(region, pins)?;
                 Ok(0)
             }
             KVM_CREATE_IRQCHIP => {
@@ -383,15 +237,15 @@ impl KvmHost {
                     irq: get_u32(buf, 0),
                     level: get_u32(buf, 4),
                 };
-                if let Some(irq) = vm.irq.set_gsi_level(level.irq, level.level != 0) {
-                    queue_on_first_vcpu(vm, irq);
+                if let Some(irq) = self.irq.set_gsi_level(level.irq, level.level != 0) {
+                    queue_on_first_vcpu(self, irq);
                 }
                 Ok(0)
             }
             KVM_SET_GSI_ROUTING => {
                 let buf = buf.ok_or(Errno::Efault)?;
                 let entries = read_routing(buf)?;
-                vm.irq.set_routing(entries)?;
+                self.irq.set_routing(entries)?;
                 Ok(0)
             }
             KVM_IRQFD => {
@@ -406,7 +260,7 @@ impl KvmHost {
                     resamplefd: get_u32(buf, 12),
                     pad: [0; 16],
                 };
-                vm.irq.irqfd(&req)?;
+                self.irq.irqfd(&req)?;
                 Ok(0)
             }
             KVM_IOEVENTFD => {
@@ -422,7 +276,7 @@ impl KvmHost {
                     flags: get_u32(buf, 24),
                     pad: [0; 36],
                 };
-                vm.irq.ioeventfd(&req)?;
+                self.irq.ioeventfd(&req)?;
                 Ok(0)
             }
             KVM_SIGNAL_MSI => {
@@ -438,8 +292,8 @@ impl KvmHost {
                     devid: get_u32(buf, 16),
                     pad: [0; 12],
                 };
-                let irq = vm.irq.signal_msi(&msi);
-                queue_on_first_vcpu(vm, irq);
+                let irq = self.irq.signal_msi(&msi);
+                queue_on_first_vcpu(self, irq);
                 Ok(0)
             }
             KVM_SET_CLOCK => {
@@ -452,8 +306,8 @@ impl KvmHost {
                 if flags & !(KVM_CLOCK_TSC_STABLE | KVM_CLOCK_REALTIME | KVM_CLOCK_HOST_TSC) != 0 {
                     return Err(Errno::Einval);
                 }
-                vm.clock.set_clock(clock, get_u64(buf, 32));
-                vm.clock.tsc_stable = flags & KVM_CLOCK_TSC_STABLE != 0;
+                self.clock.set_clock(clock, get_u64(buf, 32));
+                self.clock.tsc_stable = flags & KVM_CLOCK_TSC_STABLE != 0;
                 Ok(0)
             }
             KVM_GET_CLOCK => {
@@ -464,8 +318,8 @@ impl KvmHost {
                 for b in buf[..48].iter_mut() {
                     *b = 0;
                 }
-                put_u64(buf, 0, vm.clock.clock_ns);
-                if vm.clock.tsc_stable {
+                put_u64(buf, 0, self.clock.clock_ns);
+                if self.clock.tsc_stable {
                     put_u32(buf, 8, KVM_CLOCK_TSC_STABLE);
                 }
                 Ok(0)
@@ -476,12 +330,12 @@ impl KvmHost {
                 // scaling needs a backend, so the capability
                 // stays 0 while the value is stored honestly.
                 if cmd == KVM_GET_TSC_KHZ {
-                    Ok(vm.host_tsc_khz as i64)
+                    Ok(self.host_tsc_khz as i64)
                 } else {
                     if arg == 0 || arg > u32::MAX as u64 {
                         return Err(Errno::Einval);
                     }
-                    for vcpu in vm.vcpus.iter_mut() {
+                    for vcpu in self.vcpus.iter_mut() {
                         vcpu.tsc.guest_tsc_khz = arg as u32;
                     }
                     Ok(0)
@@ -493,11 +347,21 @@ impl KvmHost {
             _ => Err(Errno::Enotty),
         }
     }
+}
 
+impl Vm {
+    /// Dispatch one vCPU-fd ioctl on this VM alone, under the
+    /// VM's own lock in the bridge. `KVM_RUN` therefore holds
+    /// only this VM's lock: other VMs' vCPUs and ioctls
+    /// proceed concurrently, while same-VM ioctls serialize
+    /// against the run exactly as they did under the old
+    /// global host lock. A run loop that parks must still
+    /// drop or sleepably hold this lock around guest entry —
+    /// that is the KVM_RUN wiring lane's half; the granularity
+    /// it needs is this one.
     #[allow(clippy::too_many_arguments)]
-    fn dispatch_vcpu(
+    pub fn dispatch_vcpu(
         &mut self,
-        vm_id: u32,
         vcpu_id: u32,
         cmd: u32,
         arg: u64,
@@ -505,12 +369,11 @@ impl KvmHost {
         backend: &mut dyn VcpuBackend,
         now_ns: u64,
     ) -> KvmResult<i64> {
-        let vm = self.vm_mut(vm_id).ok_or(Errno::Einval)?;
         // Split borrow: KVM_RUN hands the backend the VM's
         // memslot registry alongside the vCPU.
         let Vm {
             memslots, vcpus, ..
-        } = vm;
+        } = self;
         let vcpu = vcpus
             .iter_mut()
             .find(|v| v.id == vcpu_id)
@@ -642,6 +505,255 @@ impl KvmHost {
     }
 }
 
+/// The host: all VMs created through one system fd. In the
+/// kernel this hangs off the chardev; here it is a plain value
+/// so fixtures can drive the whole ABI.
+#[derive(Debug, Default)]
+pub struct KvmHost {
+    vms: Vec<Vm>,
+    next_vm_id: u32,
+}
+
+impl KvmHost {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn vm_mut(&mut self, id: u32) -> Option<&mut Vm> {
+        self.vms.iter_mut().find(|v| v.id == id)
+    }
+
+    /// [`Vm::copy_run_area_out`] by VM id, for fixtures
+    /// driving the composed host.
+    pub fn copy_run_area_out(&mut self, vm_id: u32, vcpu_id: u32, dst: &mut [u8]) -> bool {
+        match self.vm_mut(vm_id) {
+            Some(vm) => vm.copy_run_area_out(vcpu_id, dst),
+            None => false,
+        }
+    }
+
+    /// [`Vm::copy_run_area_in`] by VM id, for fixtures
+    /// driving the composed host.
+    pub fn copy_run_area_in(&mut self, vm_id: u32, vcpu_id: u32, src: &[u8]) -> bool {
+        match self.vm_mut(vm_id) {
+            Some(vm) => vm.copy_run_area_in(vcpu_id, src),
+            None => false,
+        }
+    }
+
+    /// Destroy a VM and its vCPUs. The chardev bridge calls
+    /// this to roll back `KVM_CREATE_VM` when fd installation
+    /// fails, and it is the shape VM-fd close will take once
+    /// close reaches dispatch. Returns whether the VM
+    /// existed; ids are never reused, so a stale fd naming a
+    /// destroyed VM keeps answering the unknown-VM `EINVAL`.
+    pub fn destroy_vm(&mut self, id: u32) -> bool {
+        let before = self.vms.len();
+        self.vms.retain(|v| v.id != id);
+        self.vms.len() != before
+    }
+
+    /// Destroy one vCPU, the `KVM_CREATE_VCPU` install-failure
+    /// rollback. Returns whether it existed.
+    pub fn destroy_vcpu(&mut self, vm_id: u32, vcpu_id: u32) -> bool {
+        match self.vm_mut(vm_id) {
+            Some(vm) => vm.destroy_vcpu(vcpu_id),
+            None => false,
+        }
+    }
+
+    /// `KVM_CHECK_EXTENSION` answers. Only implemented surface
+    /// is advertised; see the spec for the full table and the
+    /// reasoning per capability. `vm` is `Some` for the VM-fd
+    /// form (KVM_CAP_CHECK_EXTENSION_VM).
+    pub fn check_extension(&self, cap: u32, vm: Option<u32>) -> i64 {
+        Self::check_extension_for(cap, vm)
+    }
+
+    /// Stateless form of [`Self::check_extension`]: the answer
+    /// depends on no host or VM state, so the bridge answers
+    /// it without taking any lock.
+    pub fn check_extension_for(cap: u32, _vm: Option<u32>) -> i64 {
+        match cap {
+            KVM_CAP_USER_MEMORY => 1,
+            KVM_CAP_EXT_CPUID => 1,
+            KVM_CAP_CLOCKSOURCE => 1,
+            KVM_CAP_ADJUST_CLOCK => 1,
+            KVM_CAP_MP_STATE => 1,
+            KVM_CAP_USER_NMI => 1,
+            KVM_CAP_DESTROY_MEMORY_REGION_WORKS => 1,
+            KVM_CAP_READONLY_MEM => 1,
+            KVM_CAP_CHECK_EXTENSION_VM => 1,
+            KVM_CAP_NR_VCPUS => MAX_VCPUS as i64,
+            KVM_CAP_MAX_VCPUS => MAX_VCPUS as i64,
+            KVM_CAP_NR_MEMSLOTS => MAX_MEMSLOTS as i64,
+            // Not implemented yet, however close the foundations
+            // are: in-kernel irqchip/PIT, irqfd/ioeventfd eventfd
+            // wiring, GSI routing delivery, coalesced MMIO, TSC
+            // scaling applied by a backend, HLT exit delivery
+            // (needs the execution loop), signal-MSI delivery.
+            KVM_CAP_IRQCHIP
+            | KVM_CAP_HLT
+            | KVM_CAP_PIT
+            | KVM_CAP_COALESCED_MMIO
+            | KVM_CAP_IRQ_ROUTING
+            | KVM_CAP_IRQFD
+            | KVM_CAP_IOEVENTFD
+            | KVM_CAP_IOEVENTFD_NO_LENGTH
+            | KVM_CAP_IRQFD_RESAMPLE
+            | KVM_CAP_TSC_CONTROL
+            | KVM_CAP_GET_TSC_KHZ
+            | KVM_CAP_SIGNAL_MSI => 0,
+            _ => 0,
+        }
+    }
+
+    fn create_vm(&mut self) -> u32 {
+        let id = self.next_vm_id;
+        self.next_vm_id += 1;
+        self.vms.push(Vm::new(id));
+        id
+    }
+
+    /// Dispatch one ioctl. `arg` is the scalar argument;
+    /// `buf` stands in for the user pointer for struct ioctls
+    /// (in, out, or both, per the ioctl). Returns the Linux
+    /// return value (fd number, count, version, ...) or an
+    /// errno. The pin validator is the VM-creation-time
+    /// injection point for memslot pinning; dispatch passes the
+    /// honest [`NoPinValidator`] unless the caller supplies one
+    /// via [`Self::dispatch_with_pins`].
+    pub fn dispatch(
+        &mut self,
+        fd: Fd,
+        cmd: u32,
+        arg: u64,
+        buf: Option<&mut [u8]>,
+    ) -> KvmResult<i64> {
+        self.dispatch_with_pins(fd, cmd, arg, buf, &NoPinValidator, &mut NoBackend, 0)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn dispatch_with_pins(
+        &mut self,
+        fd: Fd,
+        cmd: u32,
+        arg: u64,
+        buf: Option<&mut [u8]>,
+        pins: &dyn PinValidator,
+        backend: &mut dyn VcpuBackend,
+        now_ns: u64,
+    ) -> KvmResult<i64> {
+        // Wrong type byte: not a KVM ioctl at all.
+        if (cmd >> 8) & 0xff != KVMIO {
+            return Err(Errno::Enotty);
+        }
+        match fd {
+            Fd::System => self.dispatch_system(cmd, arg, buf),
+            Fd::Vm(vm) => self.dispatch_vm(vm, cmd, arg, buf, pins),
+            Fd::Vcpu { vm, vcpu } => self.dispatch_vcpu(vm, vcpu, cmd, arg, buf, backend, now_ns),
+        }
+    }
+
+    fn dispatch_system(&mut self, cmd: u32, arg: u64, buf: Option<&mut [u8]>) -> KvmResult<i64> {
+        if cmd == KVM_CREATE_VM {
+            // arg is the VM type; only type 0 exists on x86.
+            if arg != 0 {
+                return Err(Errno::Einval);
+            }
+            return Ok(self.create_vm() as i64);
+        }
+        // Only KVM_CREATE_VM is stateful on the system fd.
+        Self::dispatch_system_query(cmd, arg, buf).unwrap_or(Err(Errno::Einval))
+    }
+
+    /// Stateless system-fd dispatch: every system ioctl except
+    /// `KVM_CREATE_VM`, which returns `None` because creating a
+    /// VM is the caller's registry operation (id allocation +
+    /// insertion under the brief registry lock in the bridge).
+    /// Everything else — API version, extension answers, MSR /
+    /// CPUID lists, mmap size, wrong-kind refusals — touches
+    /// no host state and needs no lock at all.
+    pub fn dispatch_system_query(
+        cmd: u32,
+        arg: u64,
+        buf: Option<&mut [u8]>,
+    ) -> Option<KvmResult<i64>> {
+        let result = match cmd {
+            KVM_CREATE_VM => return None,
+            KVM_GET_API_VERSION => {
+                if arg != 0 {
+                    Err(Errno::Einval)
+                } else {
+                    Ok(KVM_API_VERSION as i64)
+                }
+            }
+            KVM_CHECK_EXTENSION => Ok(Self::check_extension_for(arg as u32, None)),
+            KVM_GET_VCPU_MMAP_SIZE => {
+                if arg != 0 {
+                    Err(Errno::Einval)
+                } else {
+                    Ok(VCPU_MMAP_SIZE as i64)
+                }
+            }
+            KVM_GET_MSR_INDEX_LIST | KVM_GET_MSR_FEATURE_INDEX_LIST => match buf {
+                Some(buf) => write_msr_list(buf),
+                None => Err(Errno::Efault),
+            },
+            KVM_GET_SUPPORTED_CPUID | KVM_GET_EMULATED_CPUID => match buf {
+                Some(buf) => write_supported_cpuid(buf),
+                None => Err(Errno::Efault),
+            },
+            // Known VM/vCPU ioctls on the system fd: wrong kind.
+            KVM_CREATE_VCPU
+            | KVM_SET_USER_MEMORY_REGION
+            | KVM_RUN
+            | KVM_GET_REGS
+            | KVM_SET_REGS
+            | KVM_GET_SREGS
+            | KVM_SET_SREGS
+            | KVM_INTERRUPT
+            | KVM_GET_MSRS
+            | KVM_SET_MSRS
+            | KVM_SET_CPUID2
+            | KVM_GET_CPUID2 => Err(Errno::Einval),
+            _ => Err(Errno::Enotty),
+        };
+        Some(result)
+    }
+
+    fn dispatch_vm(
+        &mut self,
+        vm_id: u32,
+        cmd: u32,
+        arg: u64,
+        buf: Option<&mut [u8]>,
+        pins: &dyn PinValidator,
+    ) -> KvmResult<i64> {
+        // CHECK_EXTENSION is answered before the existence
+        // check, as before the per-VM split: it is stateless.
+        if cmd == KVM_CHECK_EXTENSION {
+            return Ok(Self::check_extension_for(arg as u32, Some(vm_id)));
+        }
+        let vm = self.vm_mut(vm_id).ok_or(Errno::Einval)?;
+        vm.dispatch(cmd, arg, buf, pins)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn dispatch_vcpu(
+        &mut self,
+        vm_id: u32,
+        vcpu_id: u32,
+        cmd: u32,
+        arg: u64,
+        buf: Option<&mut [u8]>,
+        backend: &mut dyn VcpuBackend,
+        now_ns: u64,
+    ) -> KvmResult<i64> {
+        let vm = self.vm_mut(vm_id).ok_or(Errno::Einval)?;
+        vm.dispatch_vcpu(vcpu_id, cmd, arg, buf, backend, now_ns)
+    }
+}
 fn queue_on_first_vcpu(vm: &mut Vm, irq: PendingIrq) {
     // MSI destination decoding needs the LAPIC model (P3b).
     // Until then the message is queued on the first vCPU so it
@@ -1070,6 +1182,39 @@ mod tests {
         assert_eq!(
             host.dispatch(fd, KVM_SET_MP_STATE, 0, Some(&mut mp)),
             Err(Errno::Einval)
+        );
+    }
+
+    #[test]
+    fn per_vm_dispatch_needs_no_host() {
+        // Seam 2/5: VM/vCPU dispatch is a method on the VM
+        // alone, so the bridge can lock per VM. Two VMs driven
+        // independently share nothing.
+        let mut a = Vm::new(0);
+        let mut b = Vm::new(1);
+        assert_eq!(a.dispatch(KVM_CREATE_VCPU, 0, None, &NoPinValidator), Ok(0));
+        assert_eq!(b.dispatch(KVM_CREATE_VCPU, 0, None, &NoPinValidator), Ok(0));
+        // Destroying a's vCPU leaves b's intact.
+        assert!(a.destroy_vcpu(0));
+        let mut regs = alloc::vec![0u8; KVM_REGS_SIZE];
+        assert_eq!(
+            a.dispatch_vcpu(0, KVM_GET_REGS, 0, Some(&mut regs), &mut NoBackend, 0),
+            Err(Errno::Einval)
+        );
+        assert_eq!(
+            b.dispatch_vcpu(0, KVM_GET_REGS, 0, Some(&mut regs), &mut NoBackend, 0),
+            Ok(0)
+        );
+        // System queries are stateless; only CREATE_VM is the
+        // registry's (None), everything else answers lock-free.
+        assert_eq!(KvmHost::dispatch_system_query(KVM_CREATE_VM, 0, None), None);
+        assert_eq!(
+            KvmHost::dispatch_system_query(KVM_GET_API_VERSION, 0, None),
+            Some(Ok(KVM_API_VERSION as i64))
+        );
+        assert_eq!(
+            KvmHost::dispatch_system_query(KVM_RUN, 0, None),
+            Some(Err(Errno::Einval))
         );
     }
 }
