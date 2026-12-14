@@ -14176,6 +14176,45 @@ fn smoke_mempolicy_allowed_mask_is_hard_boundary() -> TestResult {
 #[cfg(target_arch = "x86_64")]
 kernel_test_in!("memory", smoke_mempolicy_allowed_mask_is_hard_boundary);
 
+#[cfg(target_arch = "x86_64")]
+fn smoke_mempolicy_interleave_mask_is_hard_boundary() -> TestResult {
+    if !crate::is_numa_aware() || crate::node_free(1) == 0 {
+        return TestResult::Skip("requires two NUMA memory nodes");
+    }
+    // Unconstrained allowed mask: interleave {1} must still land
+    // on node 1, never spill to node 0.
+    let before = crate::node_free(1);
+    let policy = crate::Mempolicy {
+        mode: crate::MPOL_INTERLEAVE,
+        nodemask: 0b10,
+        allowed: u64::MAX,
+        home_node: u32::MAX,
+        interleave_index: 0,
+    };
+    let frame = match crate::mempolicy::alloc_frame_with(policy, 0) {
+        Ok(frame) => frame,
+        Err(_) => return TestResult::Fail("interleave allocation failed"),
+    };
+    if crate::node_free(1) + 1 != before {
+        return TestResult::Fail("interleave escaped its nodemask");
+    }
+    let _leaked_frame = frame;
+    // Empty BIND mask allocates nowhere.
+    let bind = crate::Mempolicy {
+        mode: crate::MPOL_BIND,
+        nodemask: 0,
+        allowed: u64::MAX,
+        home_node: u32::MAX,
+        interleave_index: 0,
+    };
+    if crate::mempolicy::alloc_frame_with(bind, 0).is_ok() {
+        return TestResult::Fail("empty BIND mask allocated anywhere");
+    }
+    TestResult::Pass
+}
+#[cfg(target_arch = "x86_64")]
+kernel_test_in!("memory", smoke_mempolicy_interleave_mask_is_hard_boundary);
+
 fn smoke_mempolicy_active_default_sentinel_round_trip() -> TestResult {
     let custom = crate::Mempolicy {
         mode: crate::MPOL_PREFERRED,
