@@ -464,11 +464,13 @@ pub mod irq_remap {
   The software `Identity` mode alone does not prove firmware translation was
   disabled or programmed as passthrough.
 - **VT-d DMA.** The legacy backend requires a complete DMAR topology
-  for PCI segment 0 and DRHDs that support four-level second-stage tables.
-  The explicit PCI scopes take precedence over the include-all unit.
-  Each unit initially blocks its requesters. Attach publishes a context
-  pointing at the driver's second-stage table after mapping that
-  requester's firmware RMRRs. The IOVA allocator uses the smallest guest
+  for PCI segment 0 and DRHDs that support four-level second-stage tables
+  and hardware passthrough. The explicit PCI scopes take precedence over
+  the include-all unit. Requesters begin with passthrough contexts so
+  drivers that still allocate physical DMA addresses can boot. Attach
+  blocks and drains that requester before publishing the driver's
+  second-stage table with any required firmware RMRRs. Detach leaves
+  the requester blocked. The IOVA allocator uses the smallest guest
   address width reported by the units. Non-snooping table walkers see
   cache-cleaned writes. Context changes, detach and DMA unmap wait for
   queued invalidations with DMA drains where the hardware exposes them.

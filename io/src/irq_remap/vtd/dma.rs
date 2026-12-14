@@ -13,7 +13,7 @@ use core::sync::atomic::{fence, Ordering};
 
 use narf_acpi::{DmarScope, DMAR_SCOPE_BRIDGE, DMAR_SCOPE_ENDPOINT};
 use narf_arch::x86_64::vtd::{
-    ContextEntry, QiDesc, RootEntry, CTX_AW_48BIT, QI_GRAN_DOMAIN, QI_GRAN_GLOBAL,
+    ContextEntry, QiDesc, RootEntry, CTX_AW_48BIT, CTX_AW_MASK, QI_GRAN_DOMAIN, QI_GRAN_GLOBAL,
 };
 
 use crate::{
@@ -35,6 +35,7 @@ const CAP_CACHING: u64 = 1 << 7;
 const CAP_DRAIN_READ: u64 = 1 << 55;
 const CAP_DRAIN_WRITE: u64 = 1 << 54;
 const ECAP_COHERENT: u64 = 1;
+const ECAP_PASSTHROUGH: u64 = 1 << 6;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum EnableError {
@@ -47,16 +48,26 @@ pub enum EnableError {
 
 pub(super) struct Root {
     top: Pages,
+    identity: Pages,
     contexts: Vec<(u8, Pages)>,
     failed: bool,
 }
 
 impl Root {
-    fn new() -> Result<Self, IoError> {
+    fn new(identity_domain: u16, unit_cap: u64) -> Result<Self, IoError> {
         let top = Pages::new(0)?;
-        clean_page(&top);
+        let identity = Pages::new(0)?;
+        let mut context = ContextEntry::passthrough(identity_domain);
+        // Passthrough uses the unit's largest supported address width.
+        // The caller has already checked that SAGAW includes four levels.
+        let largest_aw = ((unit_cap >> 8) & 0x1f).ilog2();
+        context.hi = (context.hi & !CTX_AW_MASK) | u64::from(largest_aw);
+        let bus_entry = RootEntry::present(identity.phys);
+        initialize_page(&identity, context.lo, context.hi);
+        initialize_page(&top, bus_entry.lo, bus_entry.hi);
         Ok(Self {
             top,
+            identity,
             contexts: Vec::new(),
             failed: false,
         })
@@ -70,12 +81,28 @@ impl Root {
             .try_reserve(1)
             .map_err(|_| IoError::NoMemory)?;
         let context = Pages::new(0)?;
+        let src = narf_memory::PhysAddr::new(self.identity.phys).kernel_ptr::<u8>();
+        let dst = narf_memory::PhysAddr::new(context.phys).kernel_mut_ptr::<u8>();
+        // SAFETY: the immutable default and new bus context are distinct
+        // owned pages. All requester entries are preserved until changed
+        // individually under the unit lock.
+        unsafe { core::ptr::copy_nonoverlapping(src, dst, 4096) };
         clean_page(&context);
         let entry = RootEntry::present(context.phys);
         store_entry(&self.top, bus, entry.lo, entry.hi);
         self.contexts.push((bus, context));
         Ok(&self.contexts.last().expect("context just inserted").1)
     }
+}
+
+fn initialize_page(page: &Pages, lo: u64, hi: u64) {
+    let entries = narf_memory::PhysAddr::new(page.phys).kernel_mut_ptr::<[u64; 2]>();
+    for index in 0..256 {
+        // SAFETY: each entry belongs to a newly allocated page. It is
+        // published to the device only after the full page is visible.
+        unsafe { entries.add(index).write([lo, hi]) };
+    }
+    clean_page(page);
 }
 
 fn clean_page(page: &Pages) {
@@ -87,8 +114,9 @@ fn store_entry(page: &Pages, index: u8, lo: u64, hi: u64) {
     let entry =
         narf_memory::PhysAddr::new(page.phys + u64::from(index) * 16).kernel_mut_ptr::<u64>();
     // SAFETY: the index names one of the 256 records in the owned page.
-    // The caller serializes writers and only installs over a blocked entry
-    // or clears the present bit. The walker consumes hi only when present.
+    // The caller serializes writers. A root pointer can be redirected to a
+    // copy of its context table, or a context can be cleared or installed
+    // over an absent entry. The walker consumes hi when present.
     unsafe {
         if lo & 1 != 0 {
             entry.add(1).write_volatile(hi);
@@ -153,13 +181,24 @@ impl Unit {
         if root.failed || self.regs.read32(DMAR_GSTS_REG) & DMA_GSTS_TES == 0 {
             return Err(IoError::Timeout);
         }
+        self.flush_write_buffer()?;
         let page = root.context(bdf.bus())?;
-        store_entry(page, bdf.devfn(), entry.lo, entry.hi);
-        if self.invalidate_contexts(Some(domain)).is_err() {
+        let index = bdf.devfn();
+        store_entry(page, index, 0, 0);
+        let result = (|| {
+            if entry.is_present() {
+                // Before replacing a default passthrough context, drain
+                // DMA and forget its cached domain as well as the new one.
+                self.invalidate_contexts(None)?;
+                store_entry(page, index, entry.lo, entry.hi);
+            }
+            self.invalidate_contexts(Some(domain))
+        })();
+        if result.is_err() {
             // A failed attach is never recorded by the DMA core. Clear the
             // entry and mark the unit unusable. The caller keeps any page
             // table the hardware could have cached.
-            store_entry(page, bdf.devfn(), 0, 0);
+            store_entry(page, index, 0, 0);
             root.failed = true;
             return Err(IoError::Timeout);
         }
@@ -265,7 +304,6 @@ impl IommuHw for VtdDma<'_> {
             return Err(IoError::DomainMismatch);
         }
         let unit = self.unit(bdf)?;
-        unit.flush_write_buffer()?;
         unit.program_context(
             bdf,
             ContextEntry::legacy(root, domain, CTX_AW_48BIT),
@@ -289,7 +327,8 @@ impl IommuHw for VtdDma<'_> {
         for unit in &self.chip.units {
             if unit.cap & CAP_CACHING != 0 {
                 unit.flush_domain(domain)?;
-            } else {
+            } else if unit.cap & CAP_RWBF != 0 {
+                let _dma = unit.dma_root.lock();
                 unit.flush_write_buffer()?;
             }
         }
@@ -346,16 +385,23 @@ pub(crate) fn enable() -> Result<&'static dyn IommuHw, EnableError> {
     for unit in &chip.units {
         let bits = ((unit.cap >> 16) & 0x3f) as u8 + 1;
         let nd = unit.cap & 7;
-        if unit.cap & CAP_48_BIT == 0 || bits < 32 || nd > 6 {
+        if unit.cap & CAP_48_BIT == 0
+            || unit.regs.read64(DMAR_ECAP_REG) & ECAP_PASSTHROUGH == 0
+            || bits < 32
+            || nd > 6
+        {
             return Err(EnableError::UnsupportedUnit);
         }
         iova_bits = iova_bits.min(bits);
         domain_limit = domain_limit.min(1 << (4 + 2 * nd));
     }
+    // Reserve the highest supported ID for the startup passthrough context.
+    // Domain zero stays reserved for VT-d caching mode.
+    domain_limit -= 1;
     let roots = chip
         .units
         .iter()
-        .map(|_| Root::new())
+        .map(|unit| Root::new(domain_limit as u16, unit.cap))
         .collect::<Result<Vec<_>, _>>()
         .map_err(|_| EnableError::NoMemory)?;
     // Publish ownership before loading any root pointer. Even on failure,
