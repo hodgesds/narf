@@ -8432,9 +8432,13 @@ fn wake_place_and_kick(cell: *const WakeCell, home: u32, task: u64, notified: Op
     // task) is placed by priority, not by idle-sibling search: it may
     // preempt a busy fair CPU, so neither the backlog gate nor wake
     // affinity below may keep it queued behind the stronger RT task.
-    // SAFETY: the live waker pins `cell` through this call, as
-    // `try_migrate_wakee_to` already relies on.
     let rt_priority = {
+        // SAFETY: every caller pins `cell` for this call — `wake_raw` owns
+        // the WakeCell Arc, `wake_by_ref_impl`'s caller holds a live Waker
+        // (hence a live Arc), and `wake_preempt_task`'s consumed Waker owns
+        // its Arc until it returns — the same pin `try_migrate_wakee_to`
+        // already relies on. Only the atomic `user_rt`/`rt_priority`
+        // publications are read through the shared reference.
         let cell = unsafe { &*cell };
         if cell.user_rt.load(Ordering::Acquire) {
             let raw = cell.rt_priority.load(Ordering::Acquire);

@@ -1036,6 +1036,11 @@ pub(crate) fn __reset_balance_state_for_test() {
     }
 }
 
+/// Fair-balance shed ranking for [`periodic_balance_pass`]: larger sheds
+/// first — (budget-eligibility tier, class rank, `Reverse(vruntime)` so the
+/// earliest virtual deadline is largest, negated raw priority).
+type FairShedKey = (u8, u8, core::cmp::Reverse<u64>, i16);
+
 /// One balance pass for `ctx.cpu`: RT push/pull first (see
 /// [`periodic_balance_tick`]), then fair balance — the least-loaded peer
 /// (idle preferred) and, only on a clear imbalance, the best runnable,
@@ -1166,7 +1171,7 @@ fn periodic_balance_pass(ctx: &CpuSchedContext, queue: &RunQueue<'_>) {
     // was pushed above, and an unblocked RT/DL task preempts this CPU's
     // current at the next round.
     let mut my = 0u32;
-    let mut shed: Option<(TaskHandle, (u8, u8, core::cmp::Reverse<u64>, i16))> = None;
+    let mut shed: Option<(TaskHandle, FairShedKey)> = None;
     for (handle, meta) in queue.iter_meta() {
         if !meta.runnable {
             continue;
