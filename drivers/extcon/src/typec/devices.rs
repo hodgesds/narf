@@ -29,6 +29,12 @@
 //! `typec_plug_set_num_altmodes`) and `drivers/base/core.c`
 //! (`get_device_parent`, `device_add_class_symlinks`, `dev_uevent`).
 //!
+//! The writable role attributes follow `typec_attr_is_visible`: `power_role`
+//! needs `pr_set`, `vconn_source` `vconn_set`, `preferred_role` `try_role`
+//! (read-only without it), and `port_type` is hidden without
+//! `port_type_set`. No NARF port driver offers `vconn_set`,
+//! `port_type_set` or `try_role` yet.
+//!
 //! LINUX-GAP: ports sit under `/sys/devices/virtual/typec`. On Linux their
 //! parent is the port controller (the UCSI ACPI platform device, the
 //! TCPC's I2C client), which NARF does not publish in sysfs; a caller that
@@ -46,21 +52,27 @@
 
 extern crate alloc;
 
+use alloc::boxed::Box;
 use alloc::format;
 use alloc::string::{String, ToString};
 use alloc::sync::{Arc, Weak};
 use alloc::vec::Vec;
+use core::future::Future;
+use core::pin::Pin;
 
 use narf_filesystem::sysfs::{
     class_register, get_or_create_child, get_root, kobject_add_attr, kobject_add_uevent_attr,
-    kobject_emit_uevent, kobject_notify, Kobject,
+    kobject_add_writable_attr, kobject_emit_uevent, kobject_notify, Kobject,
 };
 use narf_filesystem::uevent::UeventAction;
-use narf_lib::errno::{EEXIST, EINVAL, ENODEV};
+use narf_filesystem::FsError;
+use narf_lib::errno::{EEXIST, EINVAL, EIO, ENODEV, EOPNOTSUPP};
 
 use super::altmodes::AltmodeParent;
 use super::{ConnectorState, Orientation, PortDataCaps, TypecConnector, TypecDataRole};
 use crate::fwnode::{relative_link, software_node_notify, software_node_notify_remove};
+use crate::usb_role::sysfs::store_error;
+use crate::usb_role::{kstrtobool, sysfs_streq};
 
 // ── Capability and state types ────────────────────────────────────────
 
@@ -68,11 +80,11 @@ use crate::fwnode::{relative_link, software_node_notify, software_node_notify_re
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub enum PortType {
     /// `TYPEC_PORT_SRC`.
-    Src,
+    Src = 0,
     /// `TYPEC_PORT_SNK`.
-    Snk,
+    Snk = 1,
     /// `TYPEC_PORT_DRP`.
-    Drp,
+    Drp = 2,
 }
 
 /// `enum typec_role`.
@@ -81,6 +93,20 @@ pub enum TypecRole {
     Sink,
     Source,
 }
+
+/// A port-driver role operation in progress (`typec_operations`): the
+/// swap may sleep, so the class awaits it with no locks held, as for
+/// `dr_set`. Errors are positive Linux errnos.
+pub type RoleOpFuture = Pin<Box<dyn Future<Output = Result<(), i64>> + Send + 'static>>;
+/// `typec_operations.pr_set`.
+pub type PowerRoleSetFn = Arc<dyn Fn(TypecRole) -> RoleOpFuture + Send + Sync>;
+/// `typec_operations.vconn_set`.
+pub type VconnSetFn = Arc<dyn Fn(TypecRole) -> RoleOpFuture + Send + Sync>;
+/// `typec_operations.port_type_set`.
+pub type PortTypeSetFn = Arc<dyn Fn(PortType) -> RoleOpFuture + Send + Sync>;
+/// `typec_operations.try_role`; `None` clears the preference
+/// (`TYPEC_NO_PREFERRED_ROLE`).
+pub type TryRoleFn = Arc<dyn Fn(Option<TypecRole>) -> RoleOpFuture + Send + Sync>;
 
 /// `enum typec_pwr_opmode`.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
@@ -312,6 +338,168 @@ pub fn power_role_show(port_type: PortType, role: TypecRole) -> String {
     s.to_string()
 }
 
+/// `typec_roles[]`, indexed by `enum typec_role`.
+pub const TYPEC_ROLES: [&str; 2] = ["sink", "source"];
+
+/// `typec_port_power_roles[]`, indexed by `enum typec_port_type`.
+pub const TYPEC_PORT_TYPES: [&str; 3] = ["source", "sink", "dual"];
+
+/// `preferred_role_show`: nothing without a preferred role.
+pub fn preferred_role_show(prefer: Option<TypecRole>) -> String {
+    match prefer {
+        Some(TypecRole::Sink) => "sink\n".to_string(),
+        Some(TypecRole::Source) => "source\n".to_string(),
+        None => String::new(),
+    }
+}
+
+/// `port_type_show`: a fixed-role port shows only its type; a dual-role
+/// port lists all three with the current one bracketed
+/// (`typec_port_types_drp[]`).
+pub fn port_type_show(fixed: PortType, current: PortType) -> String {
+    if fixed != PortType::Drp {
+        return format!("[{}]\n", TYPEC_PORT_TYPES[fixed as usize]);
+    }
+    match current {
+        PortType::Src => "[source] sink dual\n",
+        PortType::Snk => "source [sink] dual\n",
+        PortType::Drp => "source sink [dual]\n",
+    }
+    .to_string()
+}
+
+fn parse_role(buf: &[u8]) -> Option<TypecRole> {
+    let buf = buf.split(|b| *b == 0).next().unwrap_or(&[]);
+    TYPEC_ROLES
+        .iter()
+        .position(|r| sysfs_streq(buf, r))
+        .map(|i| {
+            if i == 0 {
+                TypecRole::Sink
+            } else {
+                TypecRole::Source
+            }
+        })
+}
+
+/// `power_role_store`: `-EOPNOTSUPP` without a PD revision or a `pr_set`,
+/// `-EIO` without a PD contract, `-EINVAL` for anything but
+/// `sink`/`source`, `-EOPNOTSUPP` on a port that is not dual-role, else
+/// the port driver's answer.
+pub fn power_role_store(conn: &TypecConnector, buf: &[u8]) -> Result<(), i64> {
+    let (op, pd_revision, opmode, port_type) = {
+        let g = conn.inner.lock();
+        (
+            g.pr_set.clone(),
+            g.cap.pd_revision,
+            g.pwr_opmode,
+            g.port_type,
+        )
+    };
+    if pd_revision == 0 {
+        return Err(EOPNOTSUPP);
+    }
+    let op = op.ok_or(EOPNOTSUPP)?;
+    if opmode != PwrOpMode::Pd {
+        return Err(EIO);
+    }
+    let role = parse_role(buf).ok_or(EINVAL)?;
+    if port_type != PortType::Drp {
+        return Err(EOPNOTSUPP);
+    }
+    narf_filesystem::wait_sync(op(role))
+}
+
+/// `vconn_source_store`: `-EOPNOTSUPP` without a PD revision or a
+/// `vconn_set`, `-EINVAL` for a non-boolean, else the driver's answer.
+pub fn vconn_source_store(conn: &TypecConnector, buf: &[u8]) -> Result<(), i64> {
+    let (op, pd_revision) = {
+        let g = conn.inner.lock();
+        (g.vconn_set.clone(), g.cap.pd_revision)
+    };
+    if pd_revision == 0 {
+        return Err(EOPNOTSUPP);
+    }
+    let op = op.ok_or(EOPNOTSUPP)?;
+    let buf = buf.split(|b| *b == 0).next().unwrap_or(&[]);
+    let source = kstrtobool(buf).ok_or(EINVAL)?;
+    narf_filesystem::wait_sync(op(if source {
+        TypecRole::Source
+    } else {
+        TypecRole::Sink
+    }))
+}
+
+/// `preferred_role_store`: `-EOPNOTSUPP` without a `try_role` or on a
+/// port that is not dual-role, `-EINVAL` for anything but
+/// `sink`/`source`/`none`; the preference is recorded only when the
+/// driver accepts it, and an unchanged preference is a no-op.
+pub fn preferred_role_store(conn: &TypecConnector, buf: &[u8]) -> Result<(), i64> {
+    let (op, port_type, prefer) = {
+        let g = conn.inner.lock();
+        (g.try_role.clone(), g.port_type, g.prefer_role)
+    };
+    let op = op.ok_or(EOPNOTSUPP)?;
+    if port_type != PortType::Drp {
+        return Err(EOPNOTSUPP);
+    }
+    let buf = buf.split(|b| *b == 0).next().unwrap_or(&[]);
+    let role = if sysfs_streq(buf, "none") {
+        None
+    } else {
+        Some(parse_role(buf).ok_or(EINVAL)?)
+    };
+    if role == prefer {
+        return Ok(());
+    }
+    narf_filesystem::wait_sync(op(role))?;
+    let node = {
+        let mut g = conn.inner.lock();
+        g.prefer_role = role;
+        g.class.node.clone()
+    };
+    if let Some(node) = node {
+        notify_change(&node, "preferred_role");
+    }
+    Ok(())
+}
+
+/// `port_type_store`: `-EOPNOTSUPP` without a `port_type_set` or on a
+/// fixed-role port, `-EINVAL` for anything but `source`/`sink`/`dual`;
+/// the new type is recorded only when the driver accepts it, and an
+/// unchanged type is a no-op.
+pub fn port_type_store(conn: &TypecConnector, buf: &[u8]) -> Result<(), i64> {
+    let (op, fixed, current) = {
+        let g = conn.inner.lock();
+        (g.port_type_set.clone(), g.cap.port_type, g.port_type)
+    };
+    let op = op.ok_or(EOPNOTSUPP)?;
+    if fixed != PortType::Drp {
+        return Err(EOPNOTSUPP);
+    }
+    let buf = buf.split(|b| *b == 0).next().unwrap_or(&[]);
+    let port_type = match TYPEC_PORT_TYPES.iter().position(|t| sysfs_streq(buf, t)) {
+        Some(0) => PortType::Src,
+        Some(1) => PortType::Snk,
+        Some(_) => PortType::Drp,
+        None => return Err(EINVAL),
+    };
+    if port_type == current {
+        return Ok(());
+    }
+    narf_filesystem::wait_sync(op(port_type))?;
+    let node = {
+        let mut g = conn.inner.lock();
+        g.port_type = port_type;
+        g.class.node.clone()
+    };
+    if let Some(node) = node {
+        kobject_notify(&node, "power_role");
+        notify_change(&node, "port_type");
+    }
+    Ok(())
+}
+
 /// `supported_accessory_modes_show`.
 pub fn supported_accessory_modes_show(accessory: &[Accessory]) -> String {
     let names: Vec<&str> = accessory
@@ -459,6 +647,38 @@ fn port_attr(
     });
 }
 
+/// A port attribute that is writable (0644) only when the port driver
+/// offers the operation behind it (`typec_attr_is_visible`), else 0444.
+fn port_attr_rw(
+    node: &Kobject,
+    conn: &Arc<TypecConnector>,
+    name: &'static str,
+    writable: bool,
+    show: fn(&ConnectorState) -> String,
+    store: fn(&TypecConnector, &[u8]) -> Result<(), i64>,
+) {
+    if !writable {
+        port_attr(node, conn, name, show);
+        return;
+    }
+    let show_weak = Arc::downgrade(conn);
+    let store_weak = Arc::downgrade(conn);
+    kobject_add_writable_attr(
+        node,
+        name,
+        move || {
+            show_weak
+                .upgrade()
+                .map(|c| show(&c.inner.lock()))
+                .unwrap_or_default()
+        },
+        move |buf| {
+            let c = store_weak.upgrade().ok_or(FsError::NoDevice)?;
+            store(&c, buf).map_err(store_error)
+        },
+    );
+}
+
 fn partner_attr(
     node: &Kobject,
     conn: &Arc<TypecConnector>,
@@ -524,7 +744,7 @@ fn plug_altmodes_attr(node: &Kobject, conn: &Weak<TypecConnector>, index: u8) {
 /// then any partner and cable already registered. Requires a port number
 /// (see `crate::typec_class::typec_register`); idempotent.
 pub(crate) fn publish_port(conn: &Arc<TypecConnector>) {
-    let (id, parent, fwnode, writable_dr, cap) = {
+    let (id, parent, fwnode, writable_dr, cap, ops) = {
         let g = conn.inner.lock();
         if g.class.node.is_some() {
             return;
@@ -538,6 +758,12 @@ pub(crate) fn publish_port(conn: &Arc<TypecConnector>) {
             g.fwnode.clone(),
             g.cap.data == PortDataCaps::Drd && g.dr_set.is_some(),
             g.cap.clone(),
+            (
+                g.pr_set.is_some(),
+                g.vconn_set.is_some(),
+                g.port_type_set.is_some(),
+                g.try_role.is_some(),
+            ),
         )
     };
     let name = port_name(id);
@@ -553,18 +779,40 @@ pub(crate) fn publish_port(conn: &Arc<TypecConnector>) {
         parent.as_ref(),
         format!("DEVTYPE=typec_port\nTYPEC_PORT={name}\n"),
     );
-    // typec_attrs, typec_attr_is_visible. NARF port drivers offer only
-    // dr_set: power_role, vconn_source and preferred_role are 0444 and
-    // port_type (port_type_set) is hidden.
+    // typec_attrs, typec_attr_is_visible: an attribute is writable only
+    // when the port driver offers the operation behind it, and port_type
+    // is hidden without port_type_set.
+    let (has_pr, has_vconn, has_port_type, has_try) = ops;
     super::data_role::add_data_role_attr(&node, conn, writable_dr);
     port_attr(&node, conn, "power_operation_mode", |g| {
         format!("{}\n", pwr_opmode_name(g.pwr_opmode))
     });
-    port_attr(&node, conn, "power_role", |g| {
-        power_role_show(g.cap.port_type, g.pwr_role)
-    });
-    // preferred_role_show: nothing without a preferred role.
-    port_attr(&node, conn, "preferred_role", |_| String::new());
+    port_attr_rw(
+        &node,
+        conn,
+        "power_role",
+        has_pr,
+        |g| power_role_show(g.port_type, g.pwr_role),
+        power_role_store,
+    );
+    port_attr_rw(
+        &node,
+        conn,
+        "preferred_role",
+        has_try,
+        |g| preferred_role_show(g.prefer_role),
+        preferred_role_store,
+    );
+    if has_port_type {
+        port_attr_rw(
+            &node,
+            conn,
+            "port_type",
+            true,
+            |g| port_type_show(g.cap.port_type, g.port_type),
+            port_type_store,
+        );
+    }
     port_attr(&node, conn, "supported_accessory_modes", |g| {
         supported_accessory_modes_show(&g.cap.accessory)
     });
@@ -574,9 +822,14 @@ pub(crate) fn publish_port(conn: &Arc<TypecConnector>) {
     port_attr(&node, conn, "usb_typec_revision", |g| {
         revision_show(g.cap.revision)
     });
-    port_attr(&node, conn, "vconn_source", |g| {
-        yes_no(g.vconn_role == TypecRole::Source)
-    });
+    port_attr_rw(
+        &node,
+        conn,
+        "vconn_source",
+        has_vconn,
+        |g| yes_no(g.vconn_role == TypecRole::Source),
+        vconn_source_store,
+    );
     if cap.orientation_aware {
         port_attr(&node, conn, "orientation", |g| {
             format!("{}\n", orientation_name(g.orientation))
@@ -1076,12 +1329,40 @@ impl TypecConnector {
         g.typec_data_role = TypecDataRole::initial(cap.data);
         g.pwr_role = cap.initial_pwr_role();
         g.vconn_role = cap.initial_vconn_role();
+        g.port_type = cap.port_type;
+        g.prefer_role = None;
         g.cap = cap;
     }
 
     /// The port's `typec_capability`.
     pub fn capability(&self) -> TypecCapability {
         self.inner.lock().cap.clone()
+    }
+
+    /// Install the port driver's `typec_operations.pr_set`.
+    pub fn set_pr_set(&self, op: Option<PowerRoleSetFn>) {
+        self.inner.lock().pr_set = op;
+    }
+    /// Install the port driver's `typec_operations.vconn_set`.
+    pub fn set_vconn_set(&self, op: Option<VconnSetFn>) {
+        self.inner.lock().vconn_set = op;
+    }
+    /// Install the port driver's `typec_operations.port_type_set`.
+    pub fn set_port_type_set(&self, op: Option<PortTypeSetFn>) {
+        self.inner.lock().port_type_set = op;
+    }
+    /// Install the port driver's `typec_operations.try_role`.
+    pub fn set_try_role(&self, op: Option<TryRoleFn>) {
+        self.inner.lock().try_role = op;
+    }
+    /// `typec_port.port_type`: the current type, which `port_type` writes
+    /// move away from the capability's fixed type.
+    pub fn port_type(&self) -> PortType {
+        self.inner.lock().port_type
+    }
+    /// `typec_port.prefer_role`.
+    pub fn preferred_role(&self) -> Option<TypecRole> {
+        self.inner.lock().prefer_role
     }
 
     /// The port's class name (`port<N>`) once registered.
