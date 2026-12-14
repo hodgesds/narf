@@ -677,8 +677,8 @@ fn send_nosignal(fd: u64, buf: &[u8]) -> Result<i64, &'static str> {
 }
 
 /// A writer parked on EPOLLOUT with a full send ring must wake when the
-/// peer shuts down its read side: Linux `unix_poll` reports the socket
-/// writable-for-error (OUT|HUP) and the next send is EPIPE. Clearing
+/// peer shuts down its read side. NARF wakes the writer with OUT so it can
+/// observe EPIPE, even with a full ring. The read half stays open. Clearing
 /// POLLOUT for a full-but-closed ring stranded the writer forever —
 /// the closed ring never publishes again — so a WebSocket client over
 /// the socket hung until its peer tore the connection down.
@@ -701,8 +701,8 @@ fn smoke_abi_unix_stream_full_writer_wakes_on_peer_shutdown_rd() -> TestResult {
         if shut? != 0 {
             return Err("shutdown(SHUT_RD) failed");
         }
-        if revents? & (POLLOUT | POLLHUP) != POLLOUT | POLLHUP {
-            return Err("full writer not woken OUT|HUP by peer shutdown(SHUT_RD)");
+        if revents? != POLLOUT {
+            return Err("full writer must see OUT alone on peer shutdown(SHUT_RD)");
         }
         if next? != EPIPE_ERR {
             return Err("send after peer shutdown(SHUT_RD) was not EPIPE");
@@ -713,6 +713,39 @@ fn smoke_abi_unix_stream_full_writer_wakes_on_peer_shutdown_rd() -> TestResult {
 kernel_test_in!(
     "syscall_abi/unix_stream",
     smoke_abi_unix_stream_full_writer_wakes_on_peer_shutdown_rd
+);
+
+/// Linux net/unix/af_unix.c:unix_poll distinguishes receive EOF from a
+/// full shutdown. A journald stdout writer can disable reads and keep sending.
+fn smoke_abi_unix_stream_poll_half_close() -> TestResult {
+    with_setup(|| {
+        const RDHUP: u16 = crate::epoll::EPOLLRDHUP as u16;
+        let mask = POLLIN | RDHUP;
+        let (log, writer) = stream_pair()?;
+        if shutdown(writer, SHUT_RD)? != 0 || poll_revents(log, mask)? != 0 {
+            return Err("an idle one-way log stream woke its reader");
+        }
+        if send_nosignal(writer, b"x")? != 1 || poll_revents(log, mask)? != POLLIN {
+            return Err("a half-closed writer could not deliver readable data");
+        }
+        let mut buf = [0; 1];
+        if recv(log, &mut buf, MSG_DONTWAIT)? != 1 || poll_revents(log, mask)? != 0 {
+            return Err("draining the log stream did not restore quiet readiness");
+        }
+        if poll_revents(writer, mask)? != POLLIN | RDHUP {
+            return Err("receive-only shutdown did not report EOF and RDHUP");
+        }
+        if shutdown(log, SHUT_RD)? != 0 || poll_revents(log, mask)? != POLLIN | RDHUP | POLLHUP {
+            return Err("two opposite half-closes did not deliver terminal HUP");
+        }
+        close(log);
+        close(writer);
+        Ok(())
+    })
+}
+kernel_test_in!(
+    "syscall_abi/unix_stream",
+    smoke_abi_unix_stream_poll_half_close
 );
 
 /// Peer closes with our data unread: Linux `unix_release_sock` latches

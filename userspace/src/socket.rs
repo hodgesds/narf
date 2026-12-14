@@ -4870,10 +4870,9 @@ impl SocketFile {
     /// the actual registration (`arm` vs `arm_persistent`) and returns the bits
     /// that cell reports ready (0 = registered-and-pending).
     ///
-    /// A connected stream folds POLL_HUP into both rx (POLL_IN) and tx (POLL_OUT)
-    /// so a peer close — which closes the peer's rings, i.e. OUR rx (via its tx)
-    /// and OUR tx (via its rx) — wakes a reader AND a writer. An interest
-    /// naming neither direction arms only the hangup ([`Self::arm_hangup`]).
+    /// On a connected Unix socket, the receive ring supplies readable data,
+    /// receive EOF and full hangup. The send ring supplies writability and
+    /// reset. ERR and HUP are monitored even for an empty interest mask.
     /// Returns `None` for states with no cell (raw netlink / bypass), so the
     /// caller keeps the legacy full-scan + backstop path.
     fn arm_cells<F: FnMut(&narf_lib::readiness::Readiness, u32) -> u32>(
@@ -4884,8 +4883,16 @@ impl SocketFile {
     ) -> Option<u32> {
         let want_in = interest & narf_filesystem::POLL_IN != 0;
         let want_out = interest & narf_filesystem::POLL_OUT != 0;
-        if !want_in && !want_out {
-            return self.arm_hangup(&mut arm_one, one_shot_id);
+        if !want_in
+            && !want_out
+            && !matches!(
+                &*self.state.lock(),
+                SocketState::UnixConnected { .. }
+                    | SocketState::InetConnected { .. }
+                    | SocketState::Inet6Connected { .. }
+            )
+        {
+            return None;
         }
         if self.is_inet_icmp_echo() {
             return self.icmp_echo_socket().map(|echo| {
@@ -4980,28 +4987,29 @@ impl SocketFile {
             // latches POLL_IN|POLL_HUP into the cell, so the arm still observes
             // readiness rather than parking on a dead ring.
             Arm::Connected(rx, tx) => {
-                let mut ready = 0u32;
-                if want_in {
-                    ready |= arm_one(
-                        rx.readiness(),
-                        narf_filesystem::POLL_IN | narf_filesystem::POLL_HUP,
-                    );
+                use narf_filesystem::{POLL_ERR, POLL_HUP, POLL_IN, POLL_OUT, POLL_RDNORM};
+                let (rx_mask, tx_mask) = if self.domain == AF_UNIX {
+                    // Each cell is shared with the opposite endpoint. EOF is
+                    // meaningful only on our rx, and a reset only on our tx.
+                    (
+                        POLL_HUP | (interest & (POLL_IN | POLL_RDNORM | crate::epoll::EPOLLRDHUP)),
+                        POLL_ERR | (interest & POLL_OUT),
+                    )
+                } else if !want_in && !want_out {
+                    (POLL_HUP, 0)
+                } else {
+                    (
+                        if want_in { POLL_IN | POLL_HUP } else { 0 },
+                        POLL_ERR | POLL_HUP | (interest & POLL_OUT),
+                    )
+                };
+                let mut ready = 0;
+                if rx_mask != 0 {
+                    ready |= arm_one(rx.readiness(), rx_mask);
                 }
-                // Always arm the send ring for ERR|HUP: epoll forces
-                // those bits into every registration, and a peer
-                // read-side close/reset publishes only on this ring.
-                // Arming it only for POLL_OUT interest left an
-                // IN-only waiter deaf to the reset.
-                ready |= arm_one(
-                    tx.readiness(),
-                    narf_filesystem::POLL_ERR
-                        | narf_filesystem::POLL_HUP
-                        | if want_out {
-                            narf_filesystem::POLL_OUT
-                        } else {
-                            0
-                        },
-                );
+                if tx_mask != 0 {
+                    ready |= arm_one(tx.readiness(), tx_mask);
+                }
                 if ready != 0 {
                     if let Some(id) = one_shot_id {
                         rx.readiness().disarm(id);
@@ -5144,38 +5152,6 @@ impl SocketFile {
         }
     }
 
-    /// [`Self::arm_cells`] for an interest naming neither direction: Xorg's
-    /// `EPOLL_CTL_ADD` with `events = 0`, made before it picks the events it
-    /// wants, or a client it muted by modifying the registration to `EPOLLET`
-    /// alone. Linux `ep_insert` hooks the file's wait queue whatever the
-    /// mask, and `do_epoll_ctl` always adds `EPOLLERR | EPOLLHUP`, so such a
-    /// registration still sleeps on the socket and the peer's close reaches
-    /// the waiter. A connected stream publishes that hangup on its receive
-    /// ring, which the peer's close closes, so arm that ring's cell for
-    /// POLL_HUP: the registration stays on the durable ready-list path
-    /// instead of the polled fallback set. Other states publish no hangup on
-    /// a durable cell and keep the fallback.
-    fn arm_hangup<F: FnMut(&narf_lib::readiness::Readiness, u32) -> u32>(
-        &self,
-        arm_one: &mut F,
-        one_shot_id: Option<u64>,
-    ) -> Option<u32> {
-        let rx = match &*self.state.lock() {
-            SocketState::UnixConnected { rx, .. }
-            | SocketState::InetConnected { rx, .. }
-            | SocketState::Inet6Connected { rx, .. } => rx.clone(),
-            _ => return None,
-        };
-        // Armed off the state lock, as the directional arm is.
-        let ready = arm_one(rx.readiness(), narf_filesystem::POLL_HUP);
-        if ready != 0 {
-            if let Some(id) = one_shot_id {
-                rx.readiness().disarm(id);
-            }
-        }
-        Some(ready)
-    }
-
     /// Publish the current accept readiness level while the caller holds the
     /// listener's state lock. Keeping the state sample and the readiness
     /// update in that order prevents a connect that enqueues after an accept
@@ -5273,17 +5249,20 @@ impl SocketFile {
                 // hung-up client fd — epoll kept returning it ready, but with
                 // no POLLIN dbus never entered its read/disconnect path and
                 // looped forever, wedging the whole session bus (Plasma stall).
-                if rx.has_data() || rx.is_closed() {
+                let rx_closed = rx.is_closed();
+                if rx.has_data() || rx_closed {
                     bits |= narf_filesystem::POLL_IN;
+                    if self.domain == AF_UNIX {
+                        bits |= narf_filesystem::POLL_RDNORM;
+                    }
                 }
-                // A reader-closed send ring is writable-for-error even
-                // when full: the parked writer must wake for EPIPE /
-                // ECONNRESET instead of waiting on space that a closed
-                // ring will never free.
                 if tx.has_space() || tx.is_closed() {
                     bits |= narf_filesystem::POLL_OUT;
                 }
-                if rx.is_closed() || tx.reader_closed() {
+                if self.domain == AF_UNIX && rx_closed {
+                    bits |= crate::epoll::EPOLLRDHUP;
+                }
+                if rx_closed && (self.domain != AF_UNIX || tx.is_closed()) {
                     bits |= narf_filesystem::POLL_HUP;
                 }
                 // `unix_poll`: a pending `sk_err` (peer closed with
@@ -10243,13 +10222,9 @@ impl SocketFile {
                 let state = self.state.lock();
                 match &*state {
                     SocketState::UnixConnected { tx, rx, .. } => {
-                        if how == SHUT_WR || how == SHUT_RDWR {
-                            tx.close();
-                        }
-                        if how == SHUT_RD || how == SHUT_RDWR {
-                            rx.close_by_reader(false);
-                        }
+                        let (rx, tx) = (rx.clone(), tx.clone());
                         drop(state);
+                        RingBuf::shutdown_unix(&rx, &tx, how);
                         // Explicit shutdown must wake an infinite-timeout
                         // poll/epoll waiter just like final descriptor close.
                         narf_net::readiness::notify(0);
@@ -12710,8 +12685,10 @@ impl Drop for SocketFile {
             SocketState::UnixConnected { tx, rx, .. }
                 if self.kind == SOCK_STREAM || self.kind == SOCK_SEQPACKET =>
             {
-                tx.close();
-                rx.close_reader();
+                if rx.has_data() {
+                    rx.reset.store(true, Ordering::Release);
+                }
+                RingBuf::shutdown_unix(rx, tx, SHUT_RDWR);
                 true
             }
             SocketState::UnixConnected { tx, rx, .. }
@@ -12736,7 +12713,7 @@ impl Drop for SocketFile {
 #[derive(Debug)]
 pub struct RingBuf {
     inner: IrqSafeSpinLock<RingInner>,
-    closed: AtomicBool,
+    shutdown: AtomicU8,
     /// The reading endpoint closed with data still queued: its writer's
     /// `sk_err` is ECONNRESET until consumed (see
     /// [`SocketFile::take_unix_reset`]). Consumed by `SO_ERROR` and by a
@@ -12746,14 +12723,6 @@ pub struct RingBuf {
     /// (`unix_stream_read_generic` → `sock_error`), from SO_ERROR, and
     /// from a blocking send woken from its wait — once, like `sk_err`.
     reset: AtomicBool,
-    /// The endpoint that READS this ring shut down its read side or
-    /// closed: the writer's poll must report OUT|HUP (and ERR when
-    /// `reset` is latched) even when the ring is full, or a writer
-    /// parked on EPOLLOUT after WouldBlock is stranded forever — the
-    /// closed ring never publishes again. Distinct from `closed`,
-    /// which the writer's own SHUT_WR also sets and which must not
-    /// HUP its own poll.
-    reader_closed: AtomicBool,
     /// Whether the endpoint receiving from this ring currently requests
     /// automatic Unix credentials. The sender samples it at send time, just
     /// like Linux's `unix_maybe_add_creds(sk, other)`.
@@ -12769,8 +12738,9 @@ pub struct RingBuf {
     /// Durable per-ring readiness cell — the sole readiness mechanism (there is
     /// no edge token). A RingBuf is SHARED: it
     /// is one endpoint's `rx` and the peer's `tx`, so its cell carries the full
-    /// triple — POLL_IN (buffered data, or closed → EOF), POLL_OUT (has space),
-    /// POLL_HUP (closed). The reader arms POLL_IN|POLL_HUP; the writer arms
+    /// directional levels — input for queued data or EOF, output for space or
+    /// a failed send, RDHUP for receive EOF, and HUP for terminal close.
+    /// The reader arms its input bits and HUP; the writer arms
     /// POLL_OUT — both on the SAME cell, so a write that fills the ring wakes
     /// the reader and a read that drains it wakes the writer, with no
     /// cross-endpoint plumbing. Fused arm/set under one lock makes the lost
@@ -12785,7 +12755,7 @@ struct RingSample {
     seq: u64,
     data: bool,
     space: bool,
-    closed: bool,
+    shutdown: u8,
     reset: bool,
 }
 
@@ -12927,9 +12897,8 @@ impl RingBuf {
                 stream_wmem: 0,
                 sndbuf: UNIX_DEFAULT_SNDBUF,
             }),
-            closed: AtomicBool::new(false),
+            shutdown: AtomicU8::new(0),
             reset: AtomicBool::new(false),
-            reader_closed: AtomicBool::new(false),
             capture_credentials: AtomicBool::new(false),
             owner_task: AtomicU64::new(0),
             // A fresh ring is empty: writable (has space), not readable, not
@@ -13012,35 +12981,41 @@ impl RingBuf {
             seq,
             data,
             space,
-            closed,
+            shutdown,
             reset,
         } = sample;
+        let closed = shutdown & Self::DIRECTION_CLOSED != 0;
         let readable = data || closed;
         // A closed ring reports OUT even when full: a writer parked on
         // EPOLLOUT must wake to discover EPIPE/ECONNRESET. Clearing OUT
         // for a full-but-closed ring stranded it — no further publish
         // ever comes from a closed ring.
         let writable = space || closed;
-        let add = (if readable {
-            narf_filesystem::POLL_IN
+        use narf_filesystem::{POLL_ERR, POLL_HUP, POLL_IN, POLL_OUT, POLL_RDNORM};
+        let event = if event & POLL_IN != 0 {
+            event | POLL_RDNORM
         } else {
-            0
-        }) | (if writable {
-            narf_filesystem::POLL_OUT
-        } else {
-            0
-        }) | (if closed { narf_filesystem::POLL_HUP } else { 0 })
-            | (if reset { narf_filesystem::POLL_ERR } else { 0 });
-        let clear = (if readable {
-            0
-        } else {
-            narf_filesystem::POLL_IN
-        }) | (if writable {
-            0
-        } else {
-            narf_filesystem::POLL_OUT
-        }) | (if closed { 0 } else { narf_filesystem::POLL_HUP })
-            | (if reset { 0 } else { narf_filesystem::POLL_ERR });
+            event
+        };
+        let mut add = 0;
+        if readable {
+            add |= POLL_IN | POLL_RDNORM;
+        }
+        if writable {
+            add |= POLL_OUT;
+        }
+        if closed {
+            add |= crate::epoll::EPOLLRDHUP;
+        }
+        if shutdown & Self::HUNG_UP != 0 {
+            add |= POLL_HUP;
+        }
+        if reset {
+            add |= POLL_ERR;
+        }
+        let clear =
+            (POLL_IN | POLL_RDNORM | POLL_OUT | POLL_HUP | crate::epoll::EPOLLRDHUP | POLL_ERR)
+                & !add;
         if closed {
             // Every blocked reader/writer must observe EOF/EPIPE, even if no
             // remaining data operation can relay the wake to another waiter.
@@ -13081,7 +13056,7 @@ impl RingBuf {
             seq: g.sample_seq,
             data: !g.buf.is_empty() || !g.packets.is_empty(),
             space: g.has_space(),
-            closed: self.closed.load(Ordering::Acquire),
+            shutdown: self.shutdown.load(Ordering::Acquire),
             reset: self.reset.load(Ordering::Acquire),
         }
     }
@@ -13486,32 +13461,33 @@ impl RingBuf {
         Some((copied, full))
     }
 
+    const DIRECTION_CLOSED: u8 = 1;
+    const HUNG_UP: u8 = 2;
+
     fn is_closed(&self) -> bool {
-        self.closed.load(Ordering::Acquire)
+        self.shutdown.load(Ordering::Acquire) & Self::DIRECTION_CLOSED != 0
     }
 
-    /// [`Self::close`] by the endpoint that READS this ring. Unread data
-    /// left behind resets the writer (`unix_release_sock`). Latched before
-    /// the close publishes POLL_HUP, so a writer woken by it sees the reset.
-    fn close_reader(&self) {
-        self.close_by_reader(true);
-    }
-
-    /// [`Self::close`] by the reading endpoint. `reset_if_unread` is
-    /// the final-close rule (`unix_release_sock`); an explicit
-    /// `shutdown(SHUT_RD)` latches no reset — the peer's next send is
-    /// EPIPE — but still marks the ring reader-closed so the writer's
-    /// poll reports OUT|HUP even when the ring is full.
-    fn close_by_reader(&self, reset_if_unread: bool) {
-        if reset_if_unread && self.has_data() {
-            self.reset.store(true, Ordering::Release);
+    /// Linux net/unix/af_unix.c: unix_shutdown and unix_poll. The two
+    /// directions are shared in reverse order at the peer. Only the second
+    /// half-close publishes HUP, including when both peers close concurrently.
+    fn shutdown_unix(rx: &Self, tx: &Self, how: u32) {
+        if how == SHUT_RDWR {
+            // Both directional closures must be visible before the first
+            // terminal HUP is delivered to either endpoint.
+            rx.mark_closed(Self::DIRECTION_CLOSED);
+            tx.close();
+            rx.close();
+            return;
         }
-        self.reader_closed.store(true, Ordering::Release);
-        self.close();
-    }
-
-    fn reader_closed(&self) -> bool {
-        self.reader_closed.load(Ordering::Acquire)
+        let (direction, other) = if how == SHUT_RD { (rx, tx) } else { (tx, rx) };
+        direction.mark_closed(Self::DIRECTION_CLOSED);
+        // Paired with the SeqCst fetch_or in mark_closed: at least one
+        // concurrent closer must see the other direction already closed.
+        if other.shutdown.load(Ordering::SeqCst) & Self::DIRECTION_CLOSED != 0 {
+            direction.close();
+            other.close();
+        }
     }
 
     fn reset_pending(&self) -> bool {
@@ -13528,14 +13504,13 @@ impl RingBuf {
     }
 
     fn close(&self) {
-        if !self.closed.swap(true, Ordering::AcqRel) {
-            // Closing latches POLL_IN (EOF) + POLL_HUP so a reader parked on
-            // this ring wakes to a 0-byte read; POLL_OUT stays set so a parked
-            // writer wakes to discover EPIPE. Ordering matters: set closed
-            // (swap above), THEN sync so sync_readiness observes closed=true.
-            self.sync_readiness(
-                narf_filesystem::POLL_IN | narf_filesystem::POLL_OUT | narf_filesystem::POLL_HUP,
-            );
+        self.mark_closed(Self::DIRECTION_CLOSED | Self::HUNG_UP);
+    }
+
+    fn mark_closed(&self, flags: u8) {
+        let old = self.shutdown.fetch_or(flags, Ordering::SeqCst);
+        if old & flags != flags || self.reset_pending() {
+            self.sync_readiness(narf_filesystem::POLL_HUP);
         }
     }
 

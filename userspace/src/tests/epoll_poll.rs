@@ -1239,7 +1239,35 @@ fn smoke_epoll_socket_shutdown_reports_in_and_hup() -> TestResult {
         Syscall::SocketShutdown,
         SyscallArgs {
             arg0: sv[0] as u64,
-            arg1: crate::socket::SHUT_RDWR as u64,
+            arg1: crate::socket::SHUT_RD as u64,
+            ..SyscallArgs::default()
+        },
+    )
+    .value
+        != 0
+    {
+        return TestResult::Fail("peer read-side shutdown failed");
+    }
+    if call(
+        Syscall::EpollWait,
+        SyscallArgs {
+            arg0: epfd as u64,
+            arg1: out.as_mut_ptr() as u64,
+            arg2: 1,
+            arg3: 0,
+            ..SyscallArgs::default()
+        },
+    )
+    .value
+        != 0
+    {
+        return TestResult::Fail("peer SHUT_RD woke read-only epoll interest");
+    }
+    if call(
+        Syscall::SocketShutdown,
+        SyscallArgs {
+            arg0: sv[0] as u64,
+            arg1: crate::socket::SHUT_WR as u64,
             ..SyscallArgs::default()
         },
     )
