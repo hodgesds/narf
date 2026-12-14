@@ -33,6 +33,24 @@
 //! path is `write_batch`, and the swap-entry PTE encoding records
 //! enough to find the neighbouring slots for readahead.
 //!
+//! # Folios and memory-hierarchy tiers
+//!
+//! The bulk unit is a **folio**: [`SwapFolio`] names an order-aligned
+//! run of `2^order` pages swapped out, faulted in, or moved as one
+//! logical unit (chunked only by the batch knob). A single-page fault
+//! still faults in exactly one page ([`swap_in_pte`]); bulk is the
+//! default for reclaim and readahead, never a fault-latency tax.
+//!
+//! Swap areas are **tier-labelled and capacity-bounded**
+//! ([`SwapTier`], [`add_swap_area_tiered`]): compressed RAM, fast
+//! block, block, slow block, remote memory. [`move_swap_batch`] /
+//! [`move_swap_folio`] migrate already-swapped folios between tiers
+//! in bulk — demotion (zram writeback to NVMe) and promotion —
+//! without faulting them in: one backend read vector, one write
+//! vector, one PTE transaction, then the old slots retire. Linux ABI
+//! parity (swapon priorities, swap PTEs, `/proc/swaps` shape via
+//! [`swap_area_descs`]) is preserved regardless of these internals.
+//!
 //! # Backend choice: compressed-RAM
 //!
 //! v1 targets a **compressed-RAM** backend (`ZramBackend`) built on the
@@ -562,6 +580,10 @@ impl SwapBackend for ZramBackend {
 /// is the follow-up if fragmentation ever bites.
 #[derive(Debug)]
 struct SlotAllocator {
+    /// Hard capacity in pages (`None` = unbounded legacy area). A
+    /// bounded area reports full exactly like a Linux swap area of
+    /// that size, so priority fill and OOM see a real limit.
+    capacity: Option<u64>,
     /// Next never-yet-allocated slot index. Slots `>= high_water` are
     /// implicitly free.
     high_water: u64,
@@ -573,6 +595,15 @@ struct SlotAllocator {
 impl SlotAllocator {
     const fn new() -> Self {
         Self {
+            capacity: None,
+            high_water: 0,
+            free: Vec::new(),
+        }
+    }
+
+    const fn with_capacity(capacity_pages: u64) -> Self {
+        Self {
+            capacity: Some(capacity_pages),
             high_water: 0,
             free: Vec::new(),
         }
@@ -609,7 +640,7 @@ impl SlotAllocator {
         // offset budget so every slot in the run is encodable.
         let base = self.high_water;
         let top = base.checked_add(n as u64).ok_or(SwapError::NoSlots)?;
-        if top > SwapPte::MAX_OFFSET {
+        if top > SwapPte::MAX_OFFSET || self.capacity.is_some_and(|capacity| top > capacity) {
             return Err(SwapError::NoSlots);
         }
         self.high_water = top;
@@ -675,12 +706,71 @@ impl SlotAllocator {
 /// (mirrors Linux's `MAX_SWAPFILES`-class budget).
 pub const MAX_SWAP_AREAS: usize = SwapPte::MAX_TYPE as usize + 1;
 
+/// Memory-hierarchy tier of a swap area, fastest first. Priority
+/// (Linux `swapon -p`) still decides fill order; the tier names
+/// *what kind* of storage it is so demotion/promotion policy and
+/// diagnostics can reason about the hierarchy (DRAM-compressed,
+/// NVMe, SATA, remote/CXL memory) instead of guessing from priority.
+#[derive(Copy, Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum SwapTier {
+    /// Compressed RAM (zram/zswap front tier).
+    CompressedRam,
+    /// Fast block storage (NVMe-class).
+    FastBlock,
+    /// Ordinary block storage.
+    Block,
+    /// Slow block storage (SATA/HDD-class).
+    SlowBlock,
+    /// Remote memory (CXL / far NUMA) used as swap.
+    RemoteMemory,
+}
+
+impl SwapTier {
+    /// Hierarchy rank: lower is faster/closer.
+    pub const fn rank(self) -> u8 {
+        match self {
+            SwapTier::CompressedRam => 0,
+            SwapTier::FastBlock => 1,
+            SwapTier::Block => 2,
+            SwapTier::SlowBlock => 3,
+            SwapTier::RemoteMemory => 4,
+        }
+    }
+
+    /// Stable name for `/proc/swaps`-style diagnostics.
+    pub const fn name(self) -> &'static str {
+        match self {
+            SwapTier::CompressedRam => "compressed-ram",
+            SwapTier::FastBlock => "fast-block",
+            SwapTier::Block => "block",
+            SwapTier::SlowBlock => "slow-block",
+            SwapTier::RemoteMemory => "remote-memory",
+        }
+    }
+}
+
+/// Snapshot of one swap area: the `/proc/swaps` row shape plus tier.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub struct SwapAreaDesc {
+    pub swap_type: u8,
+    pub tier: SwapTier,
+    pub priority: i32,
+    /// `None` = unbounded legacy area.
+    pub capacity_pages: Option<u64>,
+    pub resident: u64,
+    pub pages_out: u64,
+    pub pages_in: u64,
+    /// Pages migrated into this area by bulk tier moves.
+    pub pages_moved_in: u64,
+}
+
 /// One swap area: a backing store, its own slot allocator, a priority, and
 /// per-area counters. Higher `priority` is preferred by the swap-out allocator
 /// (Linux `swapon -p`); an area's index is the `swap_type` stamped into its
 /// pages' PTEs.
 struct SwapArea {
     backend: Arc<dyn SwapBackend>,
+    tier: SwapTier,
     slots: SlotAllocator,
     /// Read only by the x86_64 swap-out allocator; aarch64 paging is a stub.
     #[cfg_attr(not(target_arch = "x86_64"), allow(dead_code))]
@@ -691,17 +781,33 @@ struct SwapArea {
     pages_out: u64,
     /// Total pages ever faulted back in, for `swap_stats`.
     pages_in: u64,
+    /// Total pages migrated in from another tier, for `swap_stats`.
+    pages_moved_in: u64,
 }
 
 impl SwapArea {
     fn new(backend: Arc<dyn SwapBackend>, priority: i32) -> Self {
+        Self::tiered(backend, priority, SwapTier::CompressedRam, None)
+    }
+
+    fn tiered(
+        backend: Arc<dyn SwapBackend>,
+        priority: i32,
+        tier: SwapTier,
+        capacity_pages: Option<u64>,
+    ) -> Self {
         Self {
             backend,
-            slots: SlotAllocator::new(),
+            tier,
+            slots: match capacity_pages {
+                Some(capacity) => SlotAllocator::with_capacity(capacity),
+                None => SlotAllocator::new(),
+            },
             priority,
             resident: 0,
             pages_out: 0,
             pages_in: 0,
+            pages_moved_in: 0,
         }
     }
 }
@@ -799,6 +905,11 @@ pub struct SwapStats {
     pub pages_out: u64,
     /// Total page-in events since boot.
     pub pages_in: u64,
+    /// Total pages migrated between tiers since boot.
+    pub pages_moved: u64,
+    /// Sum of bounded areas' capacities; `None` if any area is
+    /// unbounded (total swap size is then not a finite number).
+    pub capacity_pages: Option<u64>,
     /// Configured batch size at snapshot time.
     pub batch_pages: usize,
 }
@@ -825,6 +936,52 @@ pub fn add_swap_area<B: SwapBackend>(backend: B, priority: i32) -> Option<u8> {
         }
     }
     None
+}
+
+/// Register a tier-labelled, capacity-bounded swap area. This is the
+/// form `swapon(2)` will use: the area fills by priority, reports
+/// full at `capacity_pages`, and bulk tier moves can target it by
+/// the returned `swap_type`.
+pub fn add_swap_area_tiered<B: SwapBackend>(
+    backend: B,
+    priority: i32,
+    tier: SwapTier,
+    capacity_pages: u64,
+) -> Option<u8> {
+    let mut swap = SWAP.lock();
+    for i in 0..MAX_SWAP_AREAS {
+        if swap.areas[i].is_none() {
+            swap.areas[i] = Some(SwapArea::tiered(
+                Arc::new(backend),
+                priority,
+                tier,
+                Some(capacity_pages),
+            ));
+            return Some(i as u8);
+        }
+    }
+    None
+}
+
+/// Snapshot every installed area, lowest `swap_type` first.
+pub fn swap_area_descs() -> Vec<SwapAreaDesc> {
+    let swap = SWAP.lock();
+    let mut descs = Vec::new();
+    for (i, area) in swap.areas.iter().enumerate() {
+        if let Some(area) = area {
+            descs.push(SwapAreaDesc {
+                swap_type: i as u8,
+                tier: area.tier,
+                priority: area.priority,
+                capacity_pages: area.slots.capacity,
+                resident: area.resident,
+                pages_out: area.pages_out,
+                pages_in: area.pages_in,
+                pages_moved_in: area.pages_moved_in,
+            });
+        }
+    }
+    descs
 }
 
 /// Explicitly install the default compressed-RAM backend as the primary area
@@ -856,6 +1013,7 @@ pub fn swap_stats() -> SwapStats {
         batch_pages: swap_batch_pages(),
         ..SwapStats::default()
     };
+    let mut capacity: Option<u64> = Some(0);
     for area in swap.areas.iter().flatten() {
         let (hw, free) = area.slots.stats();
         stats.resident += area.resident;
@@ -863,7 +1021,13 @@ pub fn swap_stats() -> SwapStats {
         stats.slots_free += free;
         stats.pages_out += area.pages_out;
         stats.pages_in += area.pages_in;
+        stats.pages_moved += area.pages_moved_in;
+        capacity = match (capacity, area.slots.capacity) {
+            (Some(total), Some(area_capacity)) => Some(total + area_capacity),
+            _ => None,
+        };
     }
+    stats.capacity_pages = capacity;
     stats
 }
 
@@ -1668,6 +1832,335 @@ pub fn swap_in_pte(
     restored.first().copied().ok_or(SwapError::MapFailed)
 }
 
+// ── Folios: the bulk unit ──────────────────────────────────────────
+
+/// A folio: an order-aligned run of `2^order` pages swapped, faulted
+/// in, or tier-moved as one logical unit. Order 0 is a single page;
+/// order 9 is 512 pages (2 MiB, the batch ceiling). Large folios
+/// stay whole through reclaim and tier migration instead of being
+/// split into per-page submissions; only the batch knob chunks the
+/// backend vectors, and a single-page fault still faults in one
+/// page via [`swap_in_pte`].
+#[cfg(target_arch = "x86_64")]
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub struct SwapFolio {
+    pub pml4_phys: PhysAddr,
+    /// Order-aligned base virtual address.
+    pub base: crate::VirtAddr,
+    pub order: u8,
+}
+
+#[cfg(target_arch = "x86_64")]
+impl SwapFolio {
+    pub const MAX_ORDER: u8 = 9;
+
+    pub fn new(pml4_phys: PhysAddr, base: crate::VirtAddr, order: u8) -> Option<Self> {
+        let folio = Self {
+            pml4_phys,
+            base,
+            order,
+        };
+        if order > Self::MAX_ORDER {
+            return None;
+        }
+        let bytes = (folio.pages() as u64).checked_mul(ZPAGE_SIZE as u64)?;
+        if base.as_u64() % bytes != 0 {
+            return None;
+        }
+        base.as_u64().checked_add(bytes)?;
+        Some(folio)
+    }
+
+    pub const fn pages(self) -> usize {
+        1usize << self.order
+    }
+
+    fn virt_at(self, index: usize) -> crate::VirtAddr {
+        crate::VirtAddr::new(self.base.as_u64() + index as u64 * ZPAGE_SIZE as u64)
+    }
+
+    pub fn victims(self) -> Vec<SwapVictim> {
+        (0..self.pages())
+            .map(|index| SwapVictim {
+                pml4_phys: self.pml4_phys,
+                virt: self.virt_at(index),
+            })
+            .collect()
+    }
+
+    pub fn requests(self, flags: crate::paging::PtFlags) -> Vec<SwapInRequest> {
+        (0..self.pages())
+            .map(|index| SwapInRequest {
+                pml4_phys: self.pml4_phys,
+                virt: self.virt_at(index),
+                flags,
+            })
+            .collect()
+    }
+}
+
+/// Swap a whole folio out as one logical unit, chunked only by the
+/// batch knob. Partial progress is reported, never lost.
+///
+/// # Safety
+/// Same backing-ownership contract as [`swap_out_batch`] for every
+/// page of the folio.
+#[cfg(target_arch = "x86_64")]
+pub unsafe fn swap_out_folio(folio: SwapFolio) -> SwapBatchReport {
+    let mut report = SwapBatchReport {
+        planned_pages: folio.pages(),
+        ..SwapBatchReport::default()
+    };
+    let victims = folio.victims();
+    for chunk in victims.chunks(swap_batch_pages()) {
+        report.attempted_pages += chunk.len();
+        report.submissions += 1;
+        // SAFETY: forwarded folio contract.
+        match unsafe { swap_out_batch(chunk) } {
+            Ok(done) => report.swapped_pages += done,
+            Err(error) => {
+                report.error = Some(error);
+                return report;
+            }
+        }
+    }
+    report
+}
+
+/// Fault a whole folio back in as one logical unit (chunk-atomic).
+/// The single-page fault path remains [`swap_in_pte`].
+#[cfg(target_arch = "x86_64")]
+pub fn swap_in_folio(
+    folio: SwapFolio,
+    flags: crate::paging::PtFlags,
+) -> Result<Vec<PhysAddr>, SwapError> {
+    let requests = folio.requests(flags);
+    let mut frames = Vec::with_capacity(requests.len());
+    for chunk in requests.chunks(swap_batch_pages()) {
+        frames.extend(swap_in_batch(chunk)?);
+    }
+    Ok(frames)
+}
+
+// ── Bulk tier migration ────────────────────────────────────────────
+
+/// One already-swapped page named for a bulk tier move.
+#[cfg(target_arch = "x86_64")]
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub struct SwapMoveRequest {
+    pub pml4_phys: PhysAddr,
+    pub virt: crate::VirtAddr,
+}
+
+#[cfg(target_arch = "x86_64")]
+#[derive(Copy, Clone)]
+struct SwapMoveCommit {
+    virt: crate::VirtAddr,
+    expected_raw: u64,
+    new_raw: u64,
+}
+
+/// Atomically repoint same-root swap leaves at their new entries.
+/// Validates every expected raw value before publishing any.
+#[cfg(target_arch = "x86_64")]
+unsafe fn commit_swap_move_batch(
+    root: PhysAddr,
+    entries: &[SwapMoveCommit],
+) -> Result<(), SwapError> {
+    use core::sync::atomic::AtomicU64;
+    let _guard = crate::paging::pt_lock_for(root).lock();
+    for entry in entries {
+        let leaf = walk_to_leaf(root, entry.virt).ok_or(SwapError::MapFailed)?;
+        // SAFETY: root lock held; leaf is a live aligned u64 slot.
+        if unsafe { core::ptr::read_volatile(leaf) } != entry.expected_raw {
+            return Err(SwapError::MapFailed);
+        }
+    }
+    for entry in entries {
+        let leaf = walk_to_leaf(root, entry.virt).ok_or(SwapError::MapFailed)?;
+        // SAFETY: validated above under the same root lock.
+        let slot = unsafe { &*(leaf as *const AtomicU64) };
+        slot.store(entry.new_raw, Ordering::Release);
+    }
+    Ok(())
+}
+
+/// Migrate a batch of already-swapped pages to `target_type` in
+/// bulk, without faulting them in: one grouped backend read vector,
+/// one target write vector, one PTE transaction, then the old slots
+/// retire. Pages already in the target area are skipped. Returns
+/// pages moved. This is the demotion/promotion primitive for the
+/// memory hierarchy (zram writeback, CXL/NVMe tiering); policy
+/// decides *when*, this decides *how fast*.
+///
+/// # Safety
+/// The caller must exclude concurrent fault-in/teardown for every
+/// named VA for the duration (e.g. the AddressSpace `Loading`
+/// transition), exactly as for [`swap_out_batch`]. A racing fault
+/// that slips through fails the PTE commit and the move rolls back,
+/// but that fault may observe an error instead of retrying.
+#[cfg(target_arch = "x86_64")]
+pub unsafe fn move_swap_batch(
+    requests: &[SwapMoveRequest],
+    target_type: u8,
+) -> Result<usize, SwapError> {
+    if requests.is_empty() {
+        return Ok(0);
+    }
+    if requests.len() > swap_batch_pages() {
+        return Err(SwapError::InvalidBatch);
+    }
+    let root = requests[0].pml4_phys;
+    for (index, request) in requests.iter().enumerate() {
+        if request.pml4_phys != root || request.virt.as_u64() & (ZPAGE_SIZE as u64 - 1) != 0 {
+            return Err(SwapError::InvalidBatch);
+        }
+        if requests[..index]
+            .iter()
+            .any(|prior| prior.virt == request.virt)
+        {
+            return Err(SwapError::InvalidBatch);
+        }
+    }
+    let expected: Vec<(u64, SwapPte)> = {
+        let _guard = crate::paging::pt_lock_for(root).lock();
+        let mut entries = Vec::with_capacity(requests.len());
+        for request in requests {
+            let raw = read_leaf_pte(root, request.virt).ok_or(SwapError::SlotNotFound)?;
+            let entry = SwapPte::decode(raw).ok_or(SwapError::SlotNotFound)?;
+            entries.push((raw, entry));
+        }
+        entries
+    };
+    // Pages already in the target tier stay put.
+    let moving: Vec<usize> = expected
+        .iter()
+        .enumerate()
+        .filter(|(_, (_, entry))| entry.swap_type != target_type)
+        .map(|(index, _)| index)
+        .collect();
+    if moving.is_empty() {
+        return Ok(0);
+    }
+    let n = moving.len();
+
+    let (base, backend) = {
+        let mut swap = SWAP.lock();
+        let area = swap.area_mut(target_type).ok_or(SwapError::SlotNotFound)?;
+        let base = area.slots.alloc_run(n)?;
+        (base, area.backend.clone())
+    };
+    let target_slots: Vec<SwapSlot> = (0..n as u64).map(|k| SwapSlot(base + k)).collect();
+    let rollback = |backend: &Arc<dyn SwapBackend>| {
+        backend.discard_batch(&target_slots);
+        let mut swap = SWAP.lock();
+        if let Some(area) = swap.area_mut(target_type) {
+            area.slots.free_slots(&target_slots);
+        }
+    };
+
+    // Bounce through temp frames: read old tier grouped by area,
+    // write target tier as one vector. Frames never publish.
+    let mut frames = Vec::with_capacity(n);
+    for _ in 0..n {
+        match crate::mempolicy::alloc_frame_policied(crate::frame::local_node()) {
+            Ok(frame) => frames.push(frame),
+            Err(error) => {
+                for frame in frames {
+                    crate::frame::free_frame(frame);
+                }
+                rollback(&backend);
+                return Err(match error {
+                    crate::FrameAllocError::ReservePressure(ticket) => {
+                        SwapError::ReclaimPressure(ticket)
+                    }
+                    _ => SwapError::MapFailed,
+                });
+            }
+        }
+    }
+    let phys: Vec<PhysAddr> = frames.iter().map(|frame| frame.start_address()).collect();
+    let old_entries: Vec<(u64, SwapPte)> = moving.iter().map(|&index| expected[index]).collect();
+    let result = read_pages_by_area(&old_entries, &phys)
+        .and_then(|()| backend.write_batch(&target_slots, &phys));
+    if let Err(error) = result {
+        for frame in frames {
+            crate::frame::free_frame(frame);
+        }
+        rollback(&backend);
+        return Err(error);
+    }
+
+    let commits: Vec<SwapMoveCommit> = moving
+        .iter()
+        .enumerate()
+        .map(|(slot_index, &index)| SwapMoveCommit {
+            virt: requests[index].virt,
+            expected_raw: expected[index].0,
+            new_raw: SwapPte {
+                swap_type: target_type,
+                offset: base + slot_index as u64,
+            }
+            .encode(),
+        })
+        .collect();
+    // SAFETY: same-root validated requests; caller exclusion contract.
+    if unsafe { commit_swap_move_batch(root, &commits) }.is_err() {
+        for frame in frames {
+            crate::frame::free_frame(frame);
+        }
+        rollback(&backend);
+        return Err(SwapError::MapFailed);
+    }
+    for frame in frames {
+        crate::frame::free_frame(frame);
+    }
+
+    // Old backing retires; residency transfers to the target area.
+    // Cgroup charge is unchanged: the pages are still swapped.
+    let old_ptes: Vec<SwapPte> = old_entries.iter().map(|(_, entry)| *entry).collect();
+    retire_slots_by_area(&old_ptes, /* count_in */ false);
+    {
+        let mut swap = SWAP.lock();
+        if let Some(area) = swap.area_mut(target_type) {
+            area.resident += n as u64;
+            area.pages_moved_in += n as u64;
+        }
+    }
+    Ok(n)
+}
+
+/// Migrate a whole folio to another tier as one logical unit.
+///
+/// # Safety
+/// Same exclusion contract as [`move_swap_batch`].
+#[cfg(target_arch = "x86_64")]
+pub unsafe fn move_swap_folio(folio: SwapFolio, target_type: u8) -> SwapBatchReport {
+    let mut report = SwapBatchReport {
+        planned_pages: folio.pages(),
+        ..SwapBatchReport::default()
+    };
+    let requests: Vec<SwapMoveRequest> = (0..folio.pages())
+        .map(|index| SwapMoveRequest {
+            pml4_phys: folio.pml4_phys,
+            virt: folio.virt_at(index),
+        })
+        .collect();
+    for chunk in requests.chunks(swap_batch_pages()) {
+        report.attempted_pages += chunk.len();
+        report.submissions += 1;
+        // SAFETY: forwarded folio exclusion contract.
+        match unsafe { move_swap_batch(chunk, target_type) } {
+            Ok(done) => report.swapped_pages += done,
+            Err(error) => {
+                report.error = Some(error);
+                return report;
+            }
+        }
+    }
+    report
+}
+
 /// Drop a swapped-out page's backing without faulting it in. Called
 /// when a mapping carrying a swap PTE is torn down (munmap / process
 /// exit): the owner has already cleared/abandoned the PTE, so we only
@@ -2385,6 +2878,142 @@ mod tests {
     }
     #[cfg(target_arch = "x86_64")]
     kernel_test_in!("memory/swap", smoke_swap_multi_area_priority);
+
+    // ── 4c. Tiered areas, capacity, folio, bulk tier move ────────
+
+    fn smoke_swap_tier_capacity_and_folio() -> TestResult {
+        // Capacity-bounded allocator reports full at its size.
+        let mut a = SlotAllocator::with_capacity(4);
+        if a.alloc_run(4) != Ok(0) || a.alloc_run(1).is_ok() {
+            return TestResult::Fail("capacity allocator did not bound at 4");
+        }
+        a.free_slot(2);
+        if a.alloc_run(1) != Ok(2) {
+            return TestResult::Fail("capacity allocator did not reuse freed slot");
+        }
+        if SwapTier::CompressedRam.rank() >= SwapTier::FastBlock.rank()
+            || SwapTier::FastBlock.rank() >= SwapTier::RemoteMemory.rank()
+        {
+            return TestResult::Fail("tier ranks not ordered fast to slow");
+        }
+        // Folio alignment/order validation (x86_64 descriptor).
+        #[cfg(target_arch = "x86_64")]
+        {
+            let root = PhysAddr::new(0x1000);
+            let folio = match SwapFolio::new(root, crate::VirtAddr::new(0x20_0000), 4) {
+                Some(folio) if folio.pages() == 16 => folio,
+                _ => return TestResult::Fail("order-4 folio rejected"),
+            };
+            if folio.victims().len() != 16
+                || SwapFolio::new(root, crate::VirtAddr::new(0x20_1000), 4).is_some()
+                || SwapFolio::new(root, crate::VirtAddr::new(0), SwapFolio::MAX_ORDER + 1).is_some()
+            {
+                return TestResult::Fail("folio alignment/order validation wrong");
+            }
+        }
+        TestResult::Pass
+    }
+    kernel_test_in!("memory/swap", smoke_swap_tier_capacity_and_folio);
+
+    /// Bulk tier move: swap out to the high-priority tier, migrate
+    /// the folio to the other area without faulting in, verify PTE
+    /// types flip, contents survive fault-in, and a single-page
+    /// fault-in still restores exactly one page.
+    #[cfg(target_arch = "x86_64")]
+    fn smoke_swap_bulk_tier_move() -> TestResult {
+        use crate::paging::{map_4kb, PageTable, PtFlags};
+        use crate::{alloc_frame, free_frame, VirtAddr};
+
+        __reset_for_test();
+        install_backend(ZramBackend::new());
+        let fast = match add_swap_area_tiered(ZramBackend::new(), 100, SwapTier::CompressedRam, 64)
+        {
+            Some(ty) => ty,
+            None => return TestResult::Fail("add_swap_area_tiered failed"),
+        };
+        let descs = swap_area_descs();
+        if descs.len() != 2
+            || descs[fast as usize].capacity_pages != Some(64)
+            || swap_stats().capacity_pages.is_some()
+        {
+            return TestResult::Fail("area descriptors/capacity wrong");
+        }
+
+        let pml4 = match alloc_frame() {
+            Ok(f) => f.start_address(),
+            Err(_) => return TestResult::Skip("frame allocator not initialised"),
+        };
+        PageTable::zero_at(pml4.kernel_mut_ptr::<PageTable>());
+        const N: usize = 4;
+        let base_va = 0x0000_0200_0000_0000u64;
+        let flags = PtFlags::WRITABLE | PtFlags::USER;
+        for i in 0..N {
+            let frame = match alloc_frame() {
+                Ok(f) => f,
+                Err(_) => return TestResult::Fail("alloc_frame failed"),
+            };
+            let phys = frame.start_address();
+            // SAFETY: isolated test root; fresh exclusive frame.
+            unsafe {
+                if map_4kb(
+                    pml4,
+                    VirtAddr::new(base_va + i as u64 * 0x1000),
+                    phys,
+                    flags,
+                )
+                .is_err()
+                {
+                    return TestResult::Fail("map_4kb failed");
+                }
+                core::ptr::write_bytes(phys.kernel_mut_ptr::<u8>(), 0x70 + i as u8, ZPAGE_SIZE);
+            }
+        }
+        let folio = match SwapFolio::new(pml4, VirtAddr::new(base_va), 2) {
+            Some(folio) => folio,
+            None => return TestResult::Fail("folio construction failed"),
+        };
+        // SAFETY: isolated test page table solely owns every frame.
+        let out = unsafe { swap_out_folio(folio) };
+        if out.error.is_some() || out.swapped_pages != N {
+            return TestResult::Fail("swap_out_folio incomplete");
+        }
+        // Demote the whole folio to area 0 in bulk.
+        // SAFETY: no concurrent fault/teardown in this test.
+        let moved = unsafe { move_swap_folio(folio, 0) };
+        if moved.error.is_some() || moved.swapped_pages != N {
+            return TestResult::Fail("move_swap_folio incomplete");
+        }
+        if swap_stats().resident != N as u64 || swap_stats().pages_moved != N as u64 {
+            return TestResult::Fail("resident/moved accounting wrong after tier move");
+        }
+        for i in 0..N {
+            let raw = match read_leaf_pte(pml4, VirtAddr::new(base_va + i as u64 * 0x1000)) {
+                Some(r) => r,
+                None => return TestResult::Fail("leaf vanished after tier move"),
+            };
+            match SwapPte::decode(raw) {
+                Some(entry) if entry.swap_type == 0 => {}
+                _ => return TestResult::Fail("PTE did not move to target tier"),
+            }
+        }
+        // Single-page fault-in restores exactly the faulting page.
+        let one = match swap_in_pte(pml4, VirtAddr::new(base_va), flags) {
+            Ok(phys) => phys,
+            Err(_) => return TestResult::Fail("single-page fault-in failed"),
+        };
+        // SAFETY: freshly restored exclusive frame.
+        let ok = unsafe {
+            (0..ZPAGE_SIZE).all(|k| core::ptr::read_volatile(one.kernel_ptr::<u8>().add(k)) == 0x70)
+        };
+        free_frame(crate::frame::PhysFrame::new(one));
+        if !ok || swap_stats().resident != (N - 1) as u64 {
+            return TestResult::Fail("single-page fault-in wrong");
+        }
+        __reset_for_test();
+        TestResult::Pass
+    }
+    #[cfg(target_arch = "x86_64")]
+    kernel_test_in!("memory/swap", smoke_swap_bulk_tier_move);
 
     // ── 5. Batch knob clamps + round-trips ───────────────────────
 

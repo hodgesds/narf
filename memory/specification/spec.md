@@ -491,6 +491,28 @@ pub unsafe fn swap_out_batch(victims: &[SwapVictim]) -> Result<usize, SwapError>
 pub unsafe fn swap_out_plan(plan: &ReclaimBatchPlan) -> SwapBatchReport;
 #[cfg(target_arch = "x86_64")]
 pub fn swap_in_batch(requests: &[SwapInRequest]) -> Result<Vec<PhysAddr>, SwapError>;
+/// Bulk is the default unit: a folio is an order-aligned run swapped,
+/// faulted in, or tier-moved whole (chunked only by the batch knob).
+/// Single-page fault-in (`swap_in_pte`) is preserved.
+#[cfg(target_arch = "x86_64")]
+pub struct SwapFolio { pub pml4_phys: PhysAddr, pub base: VirtAddr, pub order: u8 }
+#[cfg(target_arch = "x86_64")]
+pub unsafe fn swap_out_folio(folio: SwapFolio) -> SwapBatchReport;
+#[cfg(target_arch = "x86_64")]
+pub fn swap_in_folio(folio: SwapFolio, flags: PtFlags) -> Result<Vec<PhysAddr>, SwapError>;
+/// Areas are tier-labelled and capacity-bounded; bulk tier moves
+/// migrate swapped folios between hierarchy tiers without fault-in.
+pub enum SwapTier { CompressedRam, FastBlock, Block, SlowBlock, RemoteMemory }
+pub fn add_swap_area_tiered<B: SwapBackend>(
+    backend: B, priority: i32, tier: SwapTier, capacity_pages: u64,
+) -> Option<u8>;
+pub fn swap_area_descs() -> Vec<SwapAreaDesc>;
+#[cfg(target_arch = "x86_64")]
+pub unsafe fn move_swap_batch(
+    requests: &[SwapMoveRequest], target_type: u8,
+) -> Result<usize, SwapError>;
+#[cfg(target_arch = "x86_64")]
+pub unsafe fn move_swap_folio(folio: SwapFolio, target_type: u8) -> SwapBatchReport;
 
 /// `SwapError::ReclaimPressure(ticket)` distinguishes a reserve-gated
 /// swap-in allocation from malformed mappings, missing slots, and backend
