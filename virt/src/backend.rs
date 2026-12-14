@@ -40,15 +40,23 @@
 //!   emulation failure — and faults the vCPU until reset,
 //!   never a fabricated MMIO exit with invented length/data.
 //!
-//! Honest seams that remain outside this module: the
-//! chardev bridge that constructs one backend per VM,
-//! allocates/pins the VMCB/IOPM/MSRPM/SLAT pages, drives
-//! per-CPU SVM enablement through [`crate::svm_cpu`]
-//! (lazy HSAVE + `EFER.SVME` on first vCPU residency on a
-//! CPU via [`ensure_svm_enabled_for_run`], released on
-//! migration/teardown/hotplug drain), and supplies the
-//! memory manager's pin authority (until then the bridge
-//! passes `NoPinAuthority` and memslot sync refuses every
+//! The chardev bridge ([`SvmBridge`], seam 1/5 of tracker
+//! #3436) now constructs one real [`SvmRunBackend`] per
+//! vCPU on the `KVM_CREATE_VCPU` path: it allocates the
+//! VMCB/host-VMCB/IOPM/MSRPM/SLAT pages from an injected
+//! page source, initialises the permission bitmaps
+//! deny-all, and allocates the ASID. Per-CPU SVM
+//! enablement also exists ([`crate::svm_cpu`]: lazy HSAVE
+//! and `EFER.SVME` on first vCPU residency on a CPU via
+//! [`ensure_svm_enabled_for_run`], released on
+//! migration/teardown/hotplug drain). Honest seams that
+//! remain outside this module: the bridge driving that
+//! enablement acquire/release around vCPU residencies
+//! (until it does, the bridge refuses `KVM_RUN` with
+//! `ENOSYS` rather than entering a guest on a CPU where
+//! SVM may not be enabled) and the memory manager's pin
+//! authority (until then the bridge passes
+//! `NoPinAuthority` and memslot sync refuses every
 //! slot — no guest runs on unpinned memory); vCPU
 //! migration itself (the residency must be released on
 //! the old CPU and acquired on the new one, and the
@@ -72,10 +80,12 @@ use alloc::vec::Vec;
 use narf_arch::x86_64::kvm_backend::{
     apply_memslot, remove_memslot, select_backend,
     translate_svm_exit as backend_translate_svm_exit, BackendCaps, BackendError, BackendExit,
-    BackendPolicy, MapError, MemslotDesc, PinAuthority, PinError, PinPolicy,
+    BackendPolicy, MapError, MemslotDesc, NoPinAuthority, PinAuthority, PinError, PinPolicy,
     SystemEvent as BackendSystemEvent, Vendor,
 };
-use narf_arch::x86_64::slat::{EptCodec, NptCodec, PagePool, SlatBuilder, SlatCodec, SlatError};
+use narf_arch::x86_64::slat::{
+    EptCodec, NptCodec, PagePool, SlatBuilder, SlatCodec, SlatError, ENTRIES_PER_TABLE,
+};
 use narf_arch::x86_64::svm::{
     self, Dispatch, EventType, Exit as SvmExit, GuestConfig, NptRoot, SvmCaps, Vmcb, VmcbSeg,
     XsaveAreas,
@@ -1532,6 +1542,366 @@ impl VcpuBackend for VmxRunBackendUnavailable {
     }
 }
 
+// ── Chardev bridge: constructing the backend (seam 1/5) ─────
+
+/// SLAT table pages allocated per vCPU at construction.
+/// Memslot sync that outgrows the pool answers `ENOMEM`
+/// (`SlatError::OutOfTables`) rather than allocating under
+/// the run lock; growing it is pin-authority-seam work.
+pub const BRIDGE_SLAT_PAGES: usize = 32;
+
+/// One contiguous block of pinned, exclusively-owned pages
+/// from a [`BridgePageSource`]. The bridge owns every block
+/// for the backend's lifetime and returns it to the source
+/// on removal, after the backend is dropped.
+#[derive(Debug)]
+pub struct BridgePages {
+    ptr: *mut u8,
+    pa: u64,
+    pages: usize,
+}
+
+impl BridgePages {
+    /// # Safety
+    /// `ptr` must point at `pages` contiguous 4 KiB pages
+    /// whose physical base is `pa` (page-aligned, nonzero),
+    /// exclusively owned by the caller and mapped writable
+    /// in the kernel until handed back to `free_pages`. No
+    /// other owner may alias the pages while the bridge
+    /// holds them: the VMCB/NPT roots inside are
+    /// hardware-visible state.
+    pub unsafe fn new(ptr: *mut u8, pa: u64, pages: usize) -> Self {
+        Self { ptr, pa, pages }
+    }
+
+    pub fn ptr(&self) -> *mut u8 {
+        self.ptr
+    }
+
+    pub fn pa(&self) -> u64 {
+        self.pa
+    }
+
+    pub fn pages(&self) -> usize {
+        self.pages
+    }
+
+    fn zero(&mut self) {
+        // SAFETY: constructor contract — owned, writable,
+        // `pages * 4096` bytes at `ptr`.
+        unsafe { core::ptr::write_bytes(self.ptr, 0, self.pages * 4096) };
+    }
+}
+
+/// Where the bridge gets pinned pages. Production is the
+/// frame allocator (filesystem adapter); fixtures supply
+/// boxed buffers with invented physical addresses, sound
+/// because construction never executes `VMRUN` — only the
+/// enablement seam may enter a guest, and it owns proving
+/// the pages are real.
+pub trait BridgePageSource: core::fmt::Debug {
+    /// Allocate `pages` contiguous pinned pages, or `None`
+    /// for `ENOMEM`. Contents unspecified; the bridge
+    /// zeroes/initialises everything hardware-visible.
+    fn alloc_pages(&mut self, pages: usize) -> Option<BridgePages>;
+    /// Return a block allocated here, exactly once, after
+    /// its backend is gone.
+    fn free_pages(&mut self, pages: BridgePages);
+}
+
+/// [`PagePool`] over one bridge-allocated block: table `i`
+/// is page `i`, physical address `pa + i * 4096`. The block
+/// outlives the pool (the entry owns both, backend first).
+#[derive(Debug)]
+pub struct BridgeSlatPool {
+    ptr: *mut u8,
+    pa: u64,
+    capacity: usize,
+    used: usize,
+}
+
+impl BridgeSlatPool {
+    fn new(block: &BridgePages) -> Self {
+        Self {
+            ptr: block.ptr,
+            pa: block.pa,
+            capacity: block.pages,
+            used: 0,
+        }
+    }
+}
+
+impl PagePool for BridgeSlatPool {
+    fn alloc(&mut self) -> Option<usize> {
+        if self.used >= self.capacity {
+            return None;
+        }
+        let idx = self.used;
+        self.used += 1;
+        Some(idx)
+    }
+
+    fn phys(&self, idx: usize) -> u64 {
+        self.pa + (idx as u64) * 4096
+    }
+
+    fn resolve(&self, phys: u64) -> Option<usize> {
+        if phys < self.pa || phys & 0xfff != 0 {
+            return None;
+        }
+        let idx = ((phys - self.pa) / 4096) as usize;
+        (idx < self.used).then_some(idx)
+    }
+
+    fn table(&self, idx: usize) -> &[u64; ENTRIES_PER_TABLE] {
+        // SAFETY: `idx` comes from `alloc`/`resolve`, naming
+        // a page inside the owned, exclusively-held block.
+        unsafe { &*self.ptr.add(idx * 4096).cast::<[u64; ENTRIES_PER_TABLE]>() }
+    }
+
+    fn table_mut(&mut self, idx: usize) -> &mut [u64; ENTRIES_PER_TABLE] {
+        // SAFETY: as `table`; `&mut self` excludes aliasing.
+        unsafe { &mut *self.ptr.add(idx * 4096).cast::<[u64; ENTRIES_PER_TABLE]>() }
+    }
+}
+
+/// One constructed vCPU backend plus what it borrows: page
+/// blocks (returned after the backend drops) and its ASID.
+struct BridgeEntry {
+    vm: u32,
+    vcpu: u32,
+    asid: u32,
+    backend: SvmRunBackend<BridgeSlatPool, NoPinAuthority>,
+    blocks: Vec<BridgePages>,
+}
+
+impl core::fmt::Debug for BridgeEntry {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("BridgeEntry")
+            .field("vm", &self.vm)
+            .field("vcpu", &self.vcpu)
+            .field("asid", &self.asid)
+            .finish_non_exhaustive()
+    }
+}
+
+/// The chardev bridge's backend registry: one real
+/// [`SvmRunBackend`] per created vCPU, constructed on the
+/// `KVM_CREATE_VCPU` path, destroyed with the vCPU/VM.
+///
+/// Construction is where vendor honesty lives: SVM
+/// selectable constructs (allocation failure is `ENOMEM`
+/// with pages and ASID rolled back); a VMX-only host is
+/// `ENOSYS` (VMX entry unwired — minting a vCPU that can
+/// never run would advertise a dead hypervisor); no usable
+/// backend is the selection errno (`ENODEV` absent,
+/// `EPERM` firmware-disabled).
+///
+/// `KVM_RUN` stays `ENOSYS` ([`Self::run_backend`] returns
+/// `None`) until per-CPU SVM enablement (HSAVE/`EFER.SVME`
+/// plus migration/locking rules) lands: a constructed
+/// backend is necessary, not sufficient, to execute
+/// `VMRUN` soundly, and this seam does not fake it.
+#[derive(Debug)]
+pub struct SvmBridge<S: BridgePageSource> {
+    source: S,
+    entries: Vec<BridgeEntry>,
+    used_asids: Vec<u32>,
+}
+
+impl<S: BridgePageSource> SvmBridge<S> {
+    pub fn new(source: S) -> Self {
+        Self {
+            source,
+            entries: Vec::new(),
+            used_asids: Vec::new(),
+        }
+    }
+
+    pub fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+
+    pub fn contains(&self, vm: u32, vcpu: u32) -> bool {
+        self.entries.iter().any(|e| e.vm == vm && e.vcpu == vcpu)
+    }
+
+    /// ASID of a constructed vCPU, for fixtures/reporting.
+    pub fn asid(&self, vm: u32, vcpu: u32) -> Option<u32> {
+        self.entries
+            .iter()
+            .find(|e| e.vm == vm && e.vcpu == vcpu)
+            .map(|e| e.asid)
+    }
+
+    fn alloc_asid(&self, n_asids: u32) -> Option<u32> {
+        // ASID 0 is the host's; guests use 1..n_asids.
+        (1..n_asids).find(|a| !self.used_asids.contains(a))
+    }
+
+    /// Construct the backend for a just-created vCPU.
+    /// Selection is [`select_vendor`]'s, so the bridge and
+    /// the devfs node-visibility predicate never disagree
+    /// about whether a backend exists.
+    pub fn create_vcpu(
+        &mut self,
+        vm: u32,
+        vcpu: u32,
+        svm: Option<&SvmCaps>,
+        vmx: Option<&VmxCaps>,
+    ) -> KvmResult<()> {
+        if self.contains(vm, vcpu) {
+            return Err(Errno::Eexist);
+        }
+        let caps = select_vendor(svm, vmx)?;
+        if caps.vendor != Vendor::Svm {
+            return Err(Errno::Enosys);
+        }
+        let svm_caps = svm.copied().ok_or(Errno::Enodev)?;
+        let asid = self.alloc_asid(svm_caps.n_asids).ok_or(Errno::Enospc)?;
+
+        // Allocate every block first; any failure rolls the
+        // whole construction back (pages returned, ASID
+        // never recorded).
+        let sizes = [
+            1,                      // VMCB
+            1,                      // host VMCB
+            svm::IOPM_SIZE / 4096,  // IOPM (12 KiB)
+            svm::MSRPM_SIZE / 4096, // MSRPM (8 KiB)
+            BRIDGE_SLAT_PAGES,      // NPT tables
+        ];
+        let mut blocks: Vec<BridgePages> = Vec::new();
+        for pages in sizes {
+            match self.source.alloc_pages(pages) {
+                Some(mut block) => {
+                    block.zero();
+                    blocks.push(block);
+                }
+                None => {
+                    for block in blocks {
+                        self.source.free_pages(block);
+                    }
+                    return Err(Errno::Enomem);
+                }
+            }
+        }
+        // Permission bitmaps deny-all before any entry can
+        // exist: default-deny is the construction state.
+        // SAFETY: blocks[2]/[3] are the owned IOPM/MSRPM
+        // allocations, exactly IOPM_SIZE/MSRPM_SIZE.
+        unsafe {
+            svm::init_iopm_deny_all(&mut *blocks[2].ptr.cast::<[u8; svm::IOPM_SIZE]>());
+            svm::init_msrpm_deny_all(&mut *blocks[3].ptr.cast::<[u8; svm::MSRPM_SIZE]>());
+        }
+        let slat = match SvmSlat::new(
+            BridgeSlatPool::new(&blocks[4]),
+            NoPinAuthority,
+            caps.cache_byte(),
+            Vec::new(),
+        ) {
+            Ok(slat) => slat,
+            Err(_) => {
+                for block in blocks {
+                    self.source.free_pages(block);
+                }
+                return Err(Errno::Enomem);
+            }
+        };
+        // SAFETY: blocks are pinned, exclusively owned and
+        // held in the entry for the backend's whole life;
+        // bitmaps deny-all above; ASID allocated and unique.
+        // SVM enablement on the executing CPU remains a
+        // precondition of `run`, and `run_backend` withholds
+        // the backend until that seam lands, so no `VMRUN`
+        // can execute against this construction yet. XSAVE
+        // areas are `None` likewise: required before a
+        // general guest runs, supplied by that seam.
+        let backend = unsafe {
+            SvmRunBackend::new(
+                svm_caps,
+                slat,
+                blocks[0].ptr.cast::<Vmcb>(),
+                blocks[0].pa,
+                blocks[1].pa,
+                blocks[2].pa,
+                blocks[3].pa,
+                asid,
+                None,
+            )
+        };
+        let backend = match backend {
+            Ok(backend) => backend,
+            Err(e) => {
+                for block in blocks {
+                    self.source.free_pages(block);
+                }
+                return Err(e);
+            }
+        };
+        self.used_asids.push(asid);
+        self.entries.push(BridgeEntry {
+            vm,
+            vcpu,
+            asid,
+            backend,
+            blocks,
+        });
+        Ok(())
+    }
+
+    /// Destroy one vCPU's backend (close / install
+    /// rollback): backend dropped first, then pages return
+    /// to the source and the ASID frees for reuse.
+    pub fn remove_vcpu(&mut self, vm: u32, vcpu: u32) -> bool {
+        let Some(pos) = self
+            .entries
+            .iter()
+            .position(|e| e.vm == vm && e.vcpu == vcpu)
+        else {
+            return false;
+        };
+        let entry = self.entries.remove(pos);
+        self.used_asids.retain(|a| *a != entry.asid);
+        let BridgeEntry {
+            backend, blocks, ..
+        } = entry;
+        drop(backend);
+        for block in blocks {
+            self.source.free_pages(block);
+        }
+        true
+    }
+
+    /// Destroy every backend of a VM. Returns the count.
+    pub fn remove_vm(&mut self, vm: u32) -> usize {
+        let vcpus: Vec<u32> = self
+            .entries
+            .iter()
+            .filter(|e| e.vm == vm)
+            .map(|e| e.vcpu)
+            .collect();
+        let count = vcpus.len();
+        for vcpu in vcpus {
+            self.remove_vcpu(vm, vcpu);
+        }
+        count
+    }
+
+    /// The backend `KVM_RUN` may execute on, if any. `None`
+    /// today even for a constructed vCPU: per-CPU SVM
+    /// enablement and migration/locking are the next seam,
+    /// and entering without them faults or corrupts host
+    /// state. The caller answers `ENOSYS` via `NoBackend`;
+    /// exactly this place changes when enablement lands.
+    pub fn run_backend(&mut self, _vm: u32, _vcpu: u32) -> Option<&mut dyn VcpuBackend> {
+        None
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2210,5 +2580,160 @@ mod tests {
         ));
         assert_eq!({ vmcb.save.rax }, 0x1122_3344);
         assert_eq!({ vmcb.save.rip }, rip_before + 2);
+    }
+
+    /// Fixture page source: boxed buffers, invented PAs,
+    /// alloc/free accounting so rollback is observable.
+    #[derive(Debug, Default)]
+    struct FixtureSource {
+        next_pa: u64,
+        calls: usize,
+        fail_on_call: Option<usize>,
+        frees: usize,
+        live_pages: usize,
+    }
+
+    impl BridgePageSource for FixtureSource {
+        fn alloc_pages(&mut self, pages: usize) -> Option<BridgePages> {
+            let call = self.calls;
+            self.calls += 1;
+            if self.fail_on_call == Some(call) {
+                return None;
+            }
+            if self.next_pa == 0 {
+                self.next_pa = 0x1000_0000;
+            }
+            let pa = self.next_pa;
+            self.next_pa += (pages as u64) * 4096;
+            self.live_pages += pages;
+            let buf = alloc::vec![0u64; pages * 512].into_boxed_slice();
+            let ptr = alloc::boxed::Box::leak(buf).as_mut_ptr().cast::<u8>();
+            // SAFETY: leaked boxed buffer of `pages * 4096`
+            // bytes, exclusively owned until `free_pages`
+            // reconstructs and drops it; PA is invented but
+            // construction never executes VMRUN.
+            Some(unsafe { BridgePages::new(ptr, pa, pages) })
+        }
+
+        fn free_pages(&mut self, pages: BridgePages) {
+            self.frees += 1;
+            self.live_pages -= pages.pages;
+            // SAFETY: reconstructs the exact boxed slice
+            // leaked in `alloc_pages`, once.
+            drop(unsafe {
+                alloc::boxed::Box::from_raw(core::ptr::slice_from_raw_parts_mut(
+                    pages.ptr.cast::<u64>(),
+                    pages.pages * 512,
+                ))
+            });
+        }
+    }
+
+    #[test]
+    fn bridge_constructs_real_svm_backend_per_vcpu() {
+        let caps = fixture_caps();
+        let mut bridge = SvmBridge::new(FixtureSource::default());
+        bridge.create_vcpu(0, 0, Some(&caps), None).unwrap();
+        bridge.create_vcpu(0, 1, Some(&caps), None).unwrap();
+        assert_eq!(bridge.len(), 2);
+        // Distinct nonzero ASIDs; duplicate creation refused.
+        assert_eq!(bridge.asid(0, 0), Some(1));
+        assert_eq!(bridge.asid(0, 1), Some(2));
+        assert_eq!(
+            bridge.create_vcpu(0, 0, Some(&caps), None),
+            Err(Errno::Eexist)
+        );
+        // Constructed but not runnable until enablement.
+        assert!(bridge.run_backend(0, 0).is_none());
+        // Removal frees pages and the ASID for reuse.
+        let live_before = bridge.source.live_pages;
+        assert!(bridge.remove_vcpu(0, 0));
+        assert!(!bridge.remove_vcpu(0, 0));
+        assert!(bridge.source.live_pages < live_before);
+        bridge.create_vcpu(1, 0, Some(&caps), None).unwrap();
+        assert_eq!(bridge.asid(1, 0), Some(1), "ASID reused");
+        assert_eq!(bridge.remove_vm(0), 1);
+        assert_eq!(bridge.remove_vm(1), 1);
+        assert!(bridge.is_empty());
+        assert_eq!(bridge.source.live_pages, 0, "no leaked pages");
+    }
+
+    #[test]
+    fn bridge_refuses_honestly_without_svm() {
+        let mut bridge = SvmBridge::new(FixtureSource::default());
+        // Nothing probed / SVM absent: ENODEV, no entry.
+        assert_eq!(bridge.create_vcpu(0, 0, None, None), Err(Errno::Enodev));
+        let absent = SvmCaps::default();
+        assert_eq!(
+            bridge.create_vcpu(0, 0, Some(&absent), None),
+            Err(Errno::Enodev)
+        );
+        // Firmware-disabled SVM: EPERM. NP absent: ENODEV.
+        let disabled = SvmCaps {
+            disabled: true,
+            ..fixture_caps()
+        };
+        assert_eq!(
+            bridge.create_vcpu(0, 0, Some(&disabled), None),
+            Err(Errno::Eperm)
+        );
+        let no_np = SvmCaps {
+            np: false,
+            ..fixture_caps()
+        };
+        assert_eq!(
+            bridge.create_vcpu(0, 0, Some(&no_np), None),
+            Err(Errno::Enodev)
+        );
+        // VMX-only host: ENOSYS (entry unwired), no entry.
+        let vmx = VmxCaps {
+            supported: true,
+            vmxon_outside_smx: true,
+            ept_supported: true,
+            ..VmxCaps::default()
+        };
+        assert_eq!(
+            bridge.create_vcpu(0, 0, None, Some(&vmx)),
+            Err(Errno::Enosys)
+        );
+        assert!(bridge.is_empty());
+        assert_eq!(bridge.source.live_pages, 0);
+    }
+
+    #[test]
+    fn bridge_alloc_failure_rolls_back_pages_and_asid() {
+        let caps = fixture_caps();
+        // Fail the third block (IOPM): the first two blocks
+        // must return to the source, no entry, ASID 1 free.
+        let mut bridge = SvmBridge::new(FixtureSource {
+            fail_on_call: Some(2),
+            ..FixtureSource::default()
+        });
+        assert_eq!(
+            bridge.create_vcpu(0, 0, Some(&caps), None),
+            Err(Errno::Enomem)
+        );
+        assert!(bridge.is_empty());
+        assert_eq!(bridge.source.live_pages, 0);
+        assert_eq!(bridge.source.frees, 2);
+        bridge.source.fail_on_call = None;
+        bridge.create_vcpu(0, 0, Some(&caps), None).unwrap();
+        assert_eq!(bridge.asid(0, 0), Some(1));
+    }
+
+    #[test]
+    fn bridge_asid_exhaustion_is_enospc() {
+        // n_asids = 2 leaves exactly one guest ASID.
+        let caps = SvmCaps {
+            n_asids: 2,
+            ..fixture_caps()
+        };
+        let mut bridge = SvmBridge::new(FixtureSource::default());
+        bridge.create_vcpu(0, 0, Some(&caps), None).unwrap();
+        assert_eq!(
+            bridge.create_vcpu(0, 1, Some(&caps), None),
+            Err(Errno::Enospc)
+        );
+        assert_eq!(bridge.len(), 1);
     }
 }
