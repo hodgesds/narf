@@ -423,7 +423,10 @@ pub fn async_event_is_ns_change(cmd_specific: u32) -> bool {
 
 /// Typed, fully-decoded IDENTIFY CONTROLLER data structure.
 ///
-/// Layout per NVMe Base Spec 2.0c §5.17.2.1 (table 111).
+/// Layout per NVMe Base Spec 2.0c §5.17.2.1 (table 111), matching
+/// Linux `include/linux/nvme.h` `struct nvme_id_ctrl` field offsets
+/// (oacs 256, acl 258, aerl 259, frmw 260, npss 263, apsta 265,
+/// sanicap 328, anatt 342, anacap 343, sqes 512, nn 516, oncs 520).
 /// Only fields needed for bring-up + diagnostics are named here;
 /// the 4 KiB buffer is not kept — callers decode into this struct
 /// then drop the DMA buffer.
@@ -445,34 +448,47 @@ pub struct IdentifyControllerData {
     pub mdts: u8,
     /// Controller ID (bytes 78..79).
     pub cntlid: u16,
-    /// Optional Admin Command Support bitmap (bytes 260..261).
+    /// Optional Admin Command Support bitmap (bytes 256..257).
     /// Bit 0 = Security Send/Receive; bit 1 = Format NVM; bit 2 = FW Activate.
     pub oacs: u16,
-    /// Abort Command Limit (byte 262): max concurrent aborts - 1.
+    /// Abort Command Limit (byte 258): max concurrent aborts - 1.
     pub acl: u8,
-    /// Asynchronous Event Request Limit (byte 263): max in-flight AERs - 1.
+    /// Asynchronous Event Request Limit (byte 259): max in-flight AERs - 1.
     pub aerl: u8,
-    /// Firmware Updates (byte 264): slot count + activation sans reset.
+    /// Firmware Updates (byte 260): slot count + activation sans reset.
     pub frmw: u8,
-    /// Number of Power States Supported (byte 295): zero-based count.
+    /// Number of Power States Supported (byte 263): zero-based count
+    /// (NPSS + 1 states, PSD entries at bytes 2048..3071).
     pub npss: u8,
+    /// Autonomous Power State Transition Attributes (byte 265):
+    /// bit 0 = APST supported (Linux `nvme_id_ctrl.apsta`).
+    pub apsta: u8,
+    /// Sanitize Capabilities (bytes 328..331): bit 0 = Crypto Erase,
+    /// bit 1 = Block Erase, bit 2 = Overwrite (Linux `sanicap`).
+    pub sanicap: u32,
+    /// ANA Transition Time (byte 342, seconds; 0 = not reported).
+    pub anatt: u8,
+    /// ANA Capabilities (byte 343): which ANA states the controller
+    /// reports; zero = no ANA / no multipath (Linux `anacap`).
+    pub anacap: u8,
     /// SQ Entry Size (byte 512): bits[3:0]=min, bits[7:4]=max (log2).
     pub sqes: u8,
     /// CQ Entry Size (byte 513).
     pub cqes: u8,
-    /// Maximum Outstanding Commands (bytes 514..515).
-    pub maxcmd: u16,
     /// Number of Namespaces (bytes 516..519).
     pub nn: u32,
+    /// Optional NVM Command Support (bytes 520..521): bit 2 = Dataset
+    /// Management, bit 3 = Write Zeroes (Linux `oncs`).
+    pub oncs: u16,
 }
 
 impl IdentifyControllerData {
     /// Decode a 4-KiB IDENTIFY CONTROLLER buffer.
     ///
-    /// Returns `None` if `buf` is shorter than the minimum 520 bytes
-    /// needed to reach the `nn` field at offset 516.
+    /// Returns `None` if `buf` is shorter than the minimum 522 bytes
+    /// needed to reach the `oncs` field at offset 520.
     pub fn parse(buf: &[u8]) -> Option<Self> {
-        if buf.len() < 520 {
+        if buf.len() < 522 {
             return None;
         }
         let mut sn = [0u8; 20];
@@ -489,21 +505,42 @@ impl IdentifyControllerData {
             fr,
             mdts: buf[77],
             cntlid: u16::from_le_bytes([buf[78], buf[79]]),
-            oacs: u16::from_le_bytes([buf[260], buf[261]]),
-            acl: buf[262],
-            aerl: buf[263],
-            frmw: buf[264],
-            npss: buf[295],
+            oacs: u16::from_le_bytes([buf[256], buf[257]]),
+            acl: buf[258],
+            aerl: buf[259],
+            frmw: buf[260],
+            npss: buf[263],
+            apsta: buf[265],
+            sanicap: u32::from_le_bytes([buf[328], buf[329], buf[330], buf[331]]),
+            anatt: buf[342],
+            anacap: buf[343],
             sqes: buf[512],
             cqes: buf[513],
-            maxcmd: u16::from_le_bytes([buf[514], buf[515]]),
             nn: u32::from_le_bytes([buf[516], buf[517], buf[518], buf[519]]),
+            oncs: u16::from_le_bytes([buf[520], buf[521]]),
         })
     }
 
     /// True if the controller advertises Format NVM support (OACS bit 1).
     pub fn supports_format_nvm(&self) -> bool {
         (self.oacs & (1 << 1)) != 0
+    }
+
+    /// True if Autonomous Power State Transitions are supported
+    /// (APSTA bit 0; Linux `nvme_configure_apst` gates on this).
+    pub fn supports_apst(&self) -> bool {
+        self.apsta & 1 != 0
+    }
+
+    /// True if any Sanitize action is advertised (SANICAP bits 2..0).
+    pub fn supports_sanitize(&self) -> bool {
+        self.sanicap & 0x7 != 0
+    }
+
+    /// True if Asymmetric Namespace Access is reported (ANACAP != 0;
+    /// Linux only enables multipath ANA handling then).
+    pub fn supports_ana(&self) -> bool {
+        self.anacap != 0
     }
 }
 
@@ -518,15 +555,19 @@ pub fn encode_identify_controller(d: &IdentifyControllerData) -> Vec<u8> {
     buf[64..72].copy_from_slice(&d.fr);
     buf[77] = d.mdts;
     buf[78..80].copy_from_slice(&d.cntlid.to_le_bytes());
-    buf[260..262].copy_from_slice(&d.oacs.to_le_bytes());
-    buf[262] = d.acl;
-    buf[263] = d.aerl;
-    buf[264] = d.frmw;
-    buf[295] = d.npss;
+    buf[256..258].copy_from_slice(&d.oacs.to_le_bytes());
+    buf[258] = d.acl;
+    buf[259] = d.aerl;
+    buf[260] = d.frmw;
+    buf[263] = d.npss;
+    buf[265] = d.apsta;
+    buf[328..332].copy_from_slice(&d.sanicap.to_le_bytes());
+    buf[342] = d.anatt;
+    buf[343] = d.anacap;
     buf[512] = d.sqes;
     buf[513] = d.cqes;
-    buf[514..516].copy_from_slice(&d.maxcmd.to_le_bytes());
     buf[516..520].copy_from_slice(&d.nn.to_le_bytes());
+    buf[520..522].copy_from_slice(&d.oncs.to_le_bytes());
     buf
 }
 
