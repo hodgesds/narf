@@ -612,14 +612,30 @@ fn drop_stale_registration() {
 /// fails that probe step but still registers a node — or decoded
 /// normally by the IRQ handler. Either way no key is duplicated.
 ///
-/// REMAINDER: held-modifier state is not cleared — a key held
-/// across the power-cycle still reads as held until its release
-/// arrives (or never arrives, if the keyboard forgot it).
+/// Held-modifier and decoder state are cleared before the
+/// re-probe: a key held across the power-cycle may never deliver
+/// its release, and a half-consumed E0/E1 sequence from the old
+/// device must not prefix the new device's first scancode.
 pub unsafe fn reprobe() -> Result<(), InitError> {
+    clear_decoder_state();
     drop_stale_registration();
     // SAFETY: same exclusive-port-ownership contract as `init`;
     // the caller upholds it.
     unsafe { init() }
+}
+
+/// Clear held-modifier + E0/E1 decoder state (see `reprobe`).
+fn clear_decoder_state() {
+    STATE.extended.store(false, Ordering::Release);
+    STATE.e1_stage.store(E1_IDLE, Ordering::Release);
+    narf_input::reset_modifiers();
+}
+
+/// Test hook: run the decoder-state clear `reprobe()` performs,
+/// without touching the I/O ports.
+#[doc(hidden)]
+pub fn __clear_decoder_state_for_test() {
+    clear_decoder_state();
 }
 
 /// Test hook: seed a keyboard registration the way `init()` does,
