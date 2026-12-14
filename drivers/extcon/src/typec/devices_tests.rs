@@ -18,7 +18,7 @@ use alloc::vec::Vec;
 use narf_filesystem::sysfs::{class_register, get_root, Kobject};
 use narf_filesystem::uevent::{UeventAction, UeventEnv, UeventReader};
 use narf_kernel_test::{kernel_test_in, TestResult};
-use narf_lib::errno::{EEXIST, EINVAL, ENODEV};
+use narf_lib::errno::{EEXIST, EINVAL, ENODEV, EOPNOTSUPP};
 use narf_usbpd::tcpc::{CcState, CcStatus};
 
 use super::*;
@@ -462,3 +462,132 @@ fn smoke_typec_port_state_changes() -> TestResult {
     finish(r)
 }
 kernel_test_in!("drivers/extcon/typec-class", smoke_typec_port_state_changes);
+
+/// The writable role attributes (`typec_attr_is_visible`, the
+/// `power_role` / `vconn_source` / `preferred_role` / `port_type`
+/// stores): writable only with the port driver's operation, Linux's
+/// error order, and the recorded state following only accepted writes.
+fn smoke_typec_role_ops() -> TestResult {
+    reset();
+    let r = (|| {
+        use core::sync::atomic::{AtomicUsize, Ordering};
+        let calls = Arc::new(AtomicUsize::new(0));
+        let op = |calls: &Arc<AtomicUsize>| {
+            let calls = calls.clone();
+            move |_: TypecRole| {
+                calls.fetch_add(1, Ordering::SeqCst);
+                let ok: RoleOpFuture = alloc::boxed::Box::pin(core::future::ready(Ok(())));
+                ok
+            }
+        };
+        let conn = Arc::new(TypecConnector::new("typec-r0"));
+        conn.set_capability(full_caps());
+        conn.set_pr_set(Some(Arc::new(op(&calls))));
+        conn.set_vconn_set(Some(Arc::new(op(&calls))));
+        let try_calls = calls.clone();
+        conn.set_try_role(Some(Arc::new(move |_: Option<TypecRole>| {
+            try_calls.fetch_add(1, Ordering::SeqCst);
+            let ok: RoleOpFuture = alloc::boxed::Box::pin(core::future::ready(Ok(())));
+            ok
+        })));
+        let pt_calls = calls.clone();
+        conn.set_port_type_set(Some(Arc::new(move |_: PortType| {
+            pt_calls.fetch_add(1, Ordering::SeqCst);
+            let ok: RoleOpFuture = alloc::boxed::Box::pin(core::future::ready(Ok(())));
+            ok
+        })));
+        typec_register(conn.clone());
+        let port = node_at(&port_path(&[])).ok_or("port node missing")?;
+        for attr in ["power_role", "vconn_source", "preferred_role", "port_type"] {
+            if !port.attr_is_writable(attr) {
+                return Err("role attribute not writable with its operation");
+            }
+        }
+        if show(&port, "port_type").as_deref() != Some("source sink [dual]\n")
+            || show(&port, "preferred_role").as_deref() != Some("")
+        {
+            return Err("port_type/preferred_role initial show wrong");
+        }
+        // power_role: -EIO before a PD contract, then the driver's answer.
+        if port
+            .attr_store("power_role", b"source\n")
+            .and_then(Result::err)
+            .is_none()
+            || calls.load(Ordering::SeqCst) != 0
+        {
+            return Err("power_role accepted without a PD contract");
+        }
+        conn.typec_set_pwr_opmode(PwrOpMode::Pd);
+        port.attr_store("power_role", b"source\n")
+            .ok_or("power_role not writable")?
+            .map_err(|_| "power_role store failed")?;
+        if port
+            .attr_store("power_role", b"bogus\n")
+            .and_then(Result::err)
+            .is_none()
+        {
+            return Err("bogus power_role accepted");
+        }
+        // vconn_source takes kstrtobool values only.
+        port.attr_store("vconn_source", b"yes\n")
+            .ok_or("vconn_source not writable")?
+            .map_err(|_| "vconn_source store failed")?;
+        if port
+            .attr_store("vconn_source", b"maybe\n")
+            .and_then(Result::err)
+            .is_none()
+        {
+            return Err("non-boolean vconn_source accepted");
+        }
+        // preferred_role records only accepted writes; "none" clears it.
+        port.attr_store("preferred_role", b"source\n")
+            .ok_or("preferred_role not writable")?
+            .map_err(|_| "preferred_role store failed")?;
+        if show(&port, "preferred_role").as_deref() != Some("source\n")
+            || conn.preferred_role() != Some(TypecRole::Source)
+        {
+            return Err("preferred_role not recorded");
+        }
+        port.attr_store("preferred_role", b"none\n")
+            .ok_or("preferred_role not writable")?
+            .map_err(|_| "preferred_role clear failed")?;
+        if conn.preferred_role().is_some()
+            || port
+                .attr_store("preferred_role", b"host\n")
+                .and_then(Result::err)
+                .is_none()
+        {
+            return Err("preferred_role clear/parse wrong");
+        }
+        // port_type moves the current type and the power_role format; an
+        // unchanged write does not call the driver again.
+        let before = calls.load(Ordering::SeqCst);
+        port.attr_store("port_type", b"source\n")
+            .ok_or("port_type not writable")?
+            .map_err(|_| "port_type store failed")?;
+        port.attr_store("port_type", b"source\n")
+            .ok_or("port_type not writable")?
+            .map_err(|_| "unchanged port_type store failed")?;
+        if show(&port, "port_type").as_deref() != Some("[source] sink dual\n")
+            || show(&port, "power_role").as_deref() != Some("[sink]\n")
+            || conn.port_type() != PortType::Src
+            || calls.load(Ordering::SeqCst) != before + 1
+        {
+            return Err("port_type change not recorded once");
+        }
+        // Without the operations the stores answer -EOPNOTSUPP.
+        let bare = TypecConnector::new("typec-r1");
+        bare.set_capability(full_caps());
+        bare.typec_set_pwr_opmode(PwrOpMode::Pd);
+        if power_role_store(&bare, b"source") != Err(EOPNOTSUPP)
+            || vconn_source_store(&bare, b"yes") != Err(EOPNOTSUPP)
+            || preferred_role_store(&bare, b"source") != Err(EOPNOTSUPP)
+            || port_type_store(&bare, b"dual") != Err(EOPNOTSUPP)
+        {
+            return Err("role store without operation not -EOPNOTSUPP");
+        }
+        Ok(())
+    })();
+    finish(r)
+}
+kernel_test_in!("drivers/extcon/typec-class", smoke_typec_role_ops);
