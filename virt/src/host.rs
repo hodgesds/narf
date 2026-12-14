@@ -151,6 +151,36 @@ impl KvmHost {
         self.vms.len() != before
     }
 
+    /// Copy a vCPU's `kvm_run` area out to `dst` (truncated to
+    /// the shorter length). The chardev bridge uses this to
+    /// seed and refresh the frame-backed shared page a VMM
+    /// mmaps; `false` when the VM/vCPU does not exist, so a
+    /// stale fd answers `ENODEV` instead of mapping a page for
+    /// a vCPU that is gone.
+    pub fn copy_run_area_out(&mut self, vm_id: u32, vcpu_id: u32, dst: &mut [u8]) -> bool {
+        let Some(vcpu) = self.vm_mut(vm_id).and_then(|vm| vm.vcpu_mut(vcpu_id)) else {
+            return false;
+        };
+        let n = dst.len().min(vcpu.run_area.len());
+        dst[..n].copy_from_slice(&vcpu.run_area[..n]);
+        true
+    }
+
+    /// Copy `src` into a vCPU's `kvm_run` area (truncated to
+    /// the shorter length): the VMM-written fields
+    /// (`immediate_exit`, `request_interrupt_window`, PIO data
+    /// on an IO-in completion) from the shared page, taken in
+    /// before `KVM_RUN` dispatch. `false` when the VM/vCPU
+    /// does not exist.
+    pub fn copy_run_area_in(&mut self, vm_id: u32, vcpu_id: u32, src: &[u8]) -> bool {
+        let Some(vcpu) = self.vm_mut(vm_id).and_then(|vm| vm.vcpu_mut(vcpu_id)) else {
+            return false;
+        };
+        let n = src.len().min(vcpu.run_area.len());
+        vcpu.run_area[..n].copy_from_slice(&src[..n]);
+        true
+    }
+
     /// Destroy one vCPU, the `KVM_CREATE_VCPU` install-failure
     /// rollback. Returns whether it existed.
     pub fn destroy_vcpu(&mut self, vm_id: u32, vcpu_id: u32) -> bool {
@@ -881,6 +911,27 @@ mod tests {
             host.dispatch(Fd::Vm(vm), KVM_CREATE_IRQCHIP, 0, None),
             Err(Errno::Enosys)
         );
+    }
+
+    #[test]
+    fn run_area_copy_in_out_round_trips() {
+        let (mut host, vm, vcpu) = host_with_vm_vcpu();
+        // VMM-written image in (immediate_exit at offset 1),
+        // then KVM_RUN answers EINTR and the exit image copies
+        // back out with KVM_EXIT_INTR (10) at offset 8.
+        let mut image = alloc::vec![0u8; VCPU_MMAP_SIZE];
+        image[1] = 1;
+        assert!(host.copy_run_area_in(vm, vcpu, &image));
+        assert_eq!(
+            host.dispatch(Fd::Vcpu { vm, vcpu }, KVM_RUN, 0, None),
+            Err(Errno::Eintr)
+        );
+        let mut out = alloc::vec![0u8; VCPU_MMAP_SIZE];
+        assert!(host.copy_run_area_out(vm, vcpu, &mut out));
+        assert_eq!(get_u32(&out, 8), 10);
+        // Unknown VM/vCPU: false, never a panic or a stale page.
+        assert!(!host.copy_run_area_in(vm, 99, &image));
+        assert!(!host.copy_run_area_out(99, vcpu, &mut out));
     }
 
     #[test]
