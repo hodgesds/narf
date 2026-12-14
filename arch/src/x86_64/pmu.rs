@@ -270,12 +270,15 @@ pub fn caps() -> PmuCaps {
 //   [22]   Counter enable
 //   [23]   Invert counter mask
 //   [31:24]Counter mask (cmask)
+//   [35:32]Event select high nibble (AMD only: 12-bit event select;
+//           Intel raw configs mask these bits out before decode)
 
 /// Event-select structure.  `encode()` produces the 64-bit value
 /// written to IA32_PERFEVTSEL (Intel) or MSR_F15H_PERF_CTL (AMD).
 #[derive(Copy, Clone, Debug, Default)]
 pub struct PerfEvtSel {
-    pub event_select: u8,
+    /// 12-bit on AMD (bits 7:0 + 35:32 of PerfEvtSel), 8-bit on Intel.
+    pub event_select: u16,
     pub umask: u8,
     pub usr: bool,
     pub os: bool,
@@ -291,7 +294,9 @@ impl PerfEvtSel {
     /// enable) is set automatically when at least one of `usr`/`os`
     /// is requested.
     pub fn encode(&self) -> u64 {
-        let mut v = self.event_select as u64 | ((self.umask as u64) << 8);
+        let mut v = (self.event_select as u64 & 0xff)
+            | (((self.event_select as u64 >> 8) & 0xf) << 32)
+            | ((self.umask as u64) << 8);
         if self.usr {
             v |= 1 << 16;
         }
@@ -318,7 +323,7 @@ impl PerfEvtSel {
     }
 
     /// Build from raw `(event_select, umask)` with OS+USR counting.
-    pub const fn os_usr(event_select: u8, umask: u8) -> Self {
+    pub const fn os_usr(event_select: u16, umask: u8) -> Self {
         Self {
             event_select,
             umask,
@@ -460,7 +465,7 @@ pub mod amd_event {
 
 impl PerfEvtSel {
     /// Internal builder used by const `amd_event` / `arch_event` fns.
-    const fn os_usr_raw(event_select: u8, umask: u8, os: bool, usr: bool) -> Self {
+    const fn os_usr_raw(event_select: u16, umask: u8, os: bool, usr: bool) -> Self {
         Self {
             event_select,
             umask,
@@ -2137,10 +2142,12 @@ pub unsafe fn clear_dirty_counters() {
 
 // ── Internal helpers ───────────────────────────────────────────────
 
-/// Decode a raw event-select value.
+/// Decode a raw event-select value. The AMD 12-bit event select keeps
+/// its high nibble from bits 35:32; Intel callers pass a value already
+/// masked by `X86_RAW_EVENT_MASK`, so those bits are zero there.
 fn raw_evtsel(v: u64) -> PerfEvtSel {
     PerfEvtSel {
-        event_select: (v & 0xFF) as u8,
+        event_select: ((v & 0xFF) | (((v >> 32) & 0xF) << 8)) as u16,
         umask: ((v >> 8) & 0xFF) as u8,
         usr: v & (1 << 16) != 0,
         os: v & (1 << 17) != 0,
@@ -2571,6 +2578,17 @@ pub mod tests {
         if sel_no_rings.encode() & (1 << 22) != 0 {
             return TestResult::Fail("EN set with usr=os=false");
         }
+        // AMD 12-bit event select: PMCx120 (Zen 4 ref-cycles) encodes
+        // its high nibble in bits 35:32 and raw decode recovers it;
+        // truncating to the low byte would program PMCx020 instead.
+        let ref_cycles = raw_evtsel(0x1_0000_0120);
+        if ref_cycles.event_select != 0x120
+            || ref_cycles.umask != 0x01
+            || ref_cycles.encode() & 0xf_ffff_ffff != 0x1_0000_0120
+            || raw_evtsel(0xf_0000_00ff).event_select != 0xfff
+        {
+            return TestResult::Fail("AMD 12-bit event select round-trip");
+        }
         TestResult::Pass
     }
     kernel_test_in!("arch/pmu", smoke_pmu_evtsel_encode);
@@ -2753,6 +2771,8 @@ pub mod tests {
     const ADL_EDX: u32 = 0x8603;
     const ADL_MODEL: PmuModel = PmuModel {
         amd: false,
+        family: 6,
+        model: 0x9a,
         version: 5,
         events_maskl: 0,
     };

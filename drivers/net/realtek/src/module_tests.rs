@@ -354,6 +354,51 @@ fn module_firmware_packet_io_and_failures() {
     drop(nic);
     revision_and_power_matrix(&frame);
     full_control_and_offload_test();
+    rtl8127_copper_module(&frame);
+}
+
+fn rtl8127_copper_module(frame: &[u8; 60]) {
+    const TOKEN: u64 = 8127;
+    {
+        let mut m = hw::MODEL.lock().unwrap();
+        assert!(m.pci_ids.contains(&(0x10ec, 0x8127)));
+        m.regs.clear();
+        m.ocp.clear();
+        m.setup_realtek();
+        m.device = 0x8127;
+        m.rtl_xid = 0x6c9;
+        m.ocp.insert(0xa434, 0x0208); // 10GBASE-T full duplex.
+        m.regs.insert((3, 0xd8), 2); // Left in RSS descriptor mode by firmware.
+        m.firmware = 0x1000_0000_u32.to_le_bytes().to_vec();
+        m.fw_missing = false;
+        m.short_read = false;
+        m.stuck_reset = false;
+        m.power_state = 0;
+        m.pm_fail = None;
+        m.csi_stuck = false;
+        m.rtl_phy_reset_stuck = false;
+        m.tx_pending.clear();
+        m.msix_missing = true;
+        m.aspm = false;
+    }
+    assert_eq!(hw::probe(TOKEN), 0);
+    assert_eq!(hw::poll(TOKEN), 0);
+    {
+        let m = hw::MODEL.lock().unwrap();
+        assert_eq!(m.firmware_names.last().unwrap(), "rtl_nic/rtl8127a-1.fw");
+        assert_eq!(m.ocp[&0xe614] & 0xf00, 0xf00);
+        assert_eq!(m.ocp[&0xa5d4] & 0x1180, 0x1180);
+        assert_eq!(m.reg(3, 0xd8) & 2, 0);
+        assert_eq!((m.speed, m.duplex), (10_000, 2));
+    }
+    assert_eq!(hw::transmit(TOKEN, frame), 0);
+    hw::MODEL.lock().unwrap().inject_rtl(frame, 0, 0);
+    assert_eq!(hw::poll(TOKEN), 0);
+    assert_eq!(hw::MODEL.lock().unwrap().rx.last(), Some(&frame.to_vec()));
+    assert_eq!(hw::remove(TOKEN), 0);
+    let m = hw::MODEL.lock().unwrap();
+    assert_eq!(m.reg(3, 0x37) & 0x1c, 0);
+    assert!(!m.retain);
 }
 
 // One model owner: exercises the compiled module callbacks rather than a

@@ -20,17 +20,38 @@ pub(super) struct Policy {
     accept: u32,
 }
 impl Policy {
-    pub fn new(mac: [u8; 6]) -> Self {
+    pub fn new(mac: [u8; 6], kind: ChipKind) -> Self {
         Self {
-            advertised: 0x3f,
+            advertised: advertised_modes(kind),
             flags: 0x7f,
             speed: 0,
-            eee_adv: 0x38,
+            eee_adv: if kind == ChipKind::Rtl8127A {
+                0xf8
+            } else {
+                0x38
+            },
             mac,
             filter: [u32::MAX; 2],
             accept: RCR_APM | RCR_AB | RCR_AM,
         }
     }
+}
+
+fn advertised_modes(kind: ChipKind) -> u32 {
+    if kind == ChipKind::Rtl8127A {
+        0xff
+    } else {
+        0x3f
+    }
+}
+
+// Linux v7.4-rc6 drivers/net/phy/realtek/realtek_main.c, rtl822x_config_aneg,
+// and include/uapi/linux/mdio.h. Added the VER_80 advertisement on 2026-12-13.
+pub(super) fn multigig_advertisement(kind: ChipKind, advertised: u32) -> u16 {
+    let advertised = advertised & advertised_modes(kind);
+    (if advertised & 32 != 0 { 0x0080 } else { 0 })
+        | (if advertised & 64 != 0 { 0x0100 } else { 0 })
+        | (if advertised & 128 != 0 { 0x1000 } else { 0 })
 }
 fn multicast_bit(mac: &[u8]) -> u32 {
     let mut crc = u32::MAX;
@@ -76,6 +97,8 @@ impl RtlNic {
                     (u32::from(a & 2 != 0) << 3)
                         | (u32::from(a & 4 != 0) << 4)
                         | (u32::from(c & 1 != 0) << 5)
+                        | (u32::from(c & 2 != 0) << 6)
+                        | (u32::from(a & 8 != 0) << 7)
                 };
                 p::put(
                     b,
@@ -97,6 +120,8 @@ impl RtlNic {
                     100 => 8,
                     1000 => 16,
                     2500 => 32,
+                    5000 => 64,
+                    10000 => 128,
                     _ => 0,
                 };
                 let active =
@@ -123,7 +148,7 @@ impl RtlNic {
                 let wake = p::get(b, 12);
                 if next.flags & !0x7f != 0
                     || next.eee_adv & !self.eee_modes() != 0
-                    || next.advertised & !0x3f != 0
+                    || next.advertised & !advertised_modes(self.chip_kind) != 0
                     || wake & !0x2f != 0
                     || (next.flags & p::AN != 0 && next.advertised == 0)
                     || (next.flags & p::AN == 0
@@ -249,10 +274,10 @@ impl RtlNic {
         }
     }
     fn eee_modes(&self) -> u32 {
-        if self.chip_kind == ChipKind::Rtl8125A {
-            0x18
-        } else {
-            0x38
+        match self.chip_kind {
+            ChipKind::Rtl8125A => 0x18,
+            ChipKind::Rtl8127A => 0xf8,
+            _ => 0x38,
         }
     }
     pub(super) fn tx_lpi_enabled(&self) -> bool {
@@ -281,12 +306,18 @@ impl RtlNic {
             9,
             (phy.mdio_read(9)? & !0x300) | if adv & 16 != 0 { 0x200 } else { 0 },
         )?;
-        phy.phy_ocp_modify(0xa5d4, 1 << 7, if adv & 32 != 0 { 1 << 7 } else { 0 })?;
+        phy.phy_ocp_modify(
+            0xa5d4,
+            multigig_advertisement(self.chip_kind, u32::MAX),
+            multigig_advertisement(self.chip_kind, adv),
+        )?;
         phy.advertise_eee(if policy.flags & p::EEE != 0 {
             let mut caps = self.eee_caps();
             caps.fd_100 &= policy.eee_adv & 8 != 0;
             caps.fd_1000 &= policy.eee_adv & 16 != 0;
             caps.fd_2500 &= policy.eee_adv & 32 != 0;
+            caps.fd_5000 &= policy.eee_adv & 64 != 0;
+            caps.fd_10000 &= policy.eee_adv & 128 != 0;
             caps
         } else {
             crate::features::EeeCaps::default()

@@ -146,6 +146,7 @@ members = [
     "hid",
     "usbpd",
     "pwm",
+    "clk",
     "pinctrl",
     "shmem",
     "compat/relibc",

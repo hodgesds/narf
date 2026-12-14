@@ -143,6 +143,11 @@ impl Device {
     /// Linux's negative return aborts the system suspend and the station is
     /// lost (the transport repair runs).
     pub(super) async fn wowlan_system_suspend(&self) -> Result<bool, WirelessError> {
+        // An rfkill-blocked radio must not arm WoWLAN (including the
+        // unassociated net-detect wake): ordinary suspend.
+        if !narf_wireless::rfkill::wowlan_arm_allowed(WirelessNetIface::wiphy_id(self)) {
+            return Ok(false);
+        }
         let Some(api) = self.wowlan.capable() else {
             return Ok(false);
         };

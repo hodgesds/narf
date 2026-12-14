@@ -1,5 +1,10 @@
 # drivers/net/realtek — Realtek r8169/RTL8125/RTL8126/RTL8127 NIC family
 
+The x86_64 release uses the loadable Realtek driver for RTL8125-family
+devices and RTL8127A. The RTL8127A module uses a single TX/RX queue pair
+and requires `rtl_nic/rtl8127a-1.fw` in the firmware registry. The release
+keeps the older Realtek drivers built in.
+
 One crate for the whole Realtek PCIe family, because the drivers form
 a dependency chain (`rtl8127` → `rtl8126` → `rtl8125` → `r8169`)
 sharing the `rtl_phy` helpers — in-crate references instead of four

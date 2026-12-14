@@ -178,6 +178,14 @@ pub fn blocked(wiphy: u64) -> bool {
         .any(|phy| phy.wiphy == wiphy && (phy.blocked || phy.hard))
 }
 
+/// Whether WoWLAN may arm on this wiphy: an rfkill-blocked radio (soft
+/// or hard) must not wake the host, so the suspend prepare paths check
+/// this and fall back to the ordinary (cold) suspend instead of arming,
+/// as mac80211's suspend does for a blocked interface.
+pub fn wowlan_arm_allowed(wiphy: u64) -> bool {
+    !blocked(wiphy)
+}
+
 /// Whether the driver reports a hardware block for the wiphy.
 pub fn hw_blocked(wiphy: u64) -> bool {
     PHYS.lock().iter().any(|phy| phy.wiphy == wiphy && phy.hard)

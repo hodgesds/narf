@@ -350,6 +350,33 @@ impl FlexibleSchedIn {
         self.rotate_necessary = true;
         false
     }
+
+    /// Visit a group whose leader is already ACTIVE but an enabled member
+    /// is not on a counter yet. Adding that member is not adding a new
+    /// group to the PMU, so it is tried even after `can_add_hw` cleared:
+    /// with the counters full of group leaders (a `perf stat -d` metric
+    /// set opens more leaders than a 6-counter AMD PMU has counters),
+    /// the merge walk otherwise stops at the first waiting leader and
+    /// the member — instructions in a `{cpu-cycles, instructions}`
+    /// group — is only ever reached by rotation, counting exactly zero
+    /// whenever rotation does not run. A failed addition still marks
+    /// rotation necessary; a successful one does not clear it, because
+    /// the earlier waiting group still needs its turn.
+    pub(crate) fn visit_member_addition(
+        &mut self,
+        leader_active: bool,
+        group_sched_in: impl FnOnce() -> bool,
+    ) -> bool {
+        if !leader_active {
+            return self.visit(group_sched_in);
+        }
+        if group_sched_in() {
+            return true;
+        }
+        self.can_add_hw = false;
+        self.rotate_necessary = true;
+        false
+    }
 }
 
 /// Whether a group still needs a `group_sched_in` pass on a CPU: its leader

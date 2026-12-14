@@ -1071,9 +1071,8 @@ mod tests {
     /// The 12 keyless crates of the release `.ko` set as
     /// `--module-crate` manifest paths (release.yml's x86_64
     /// efi-image step): 8 wireless, 2 usb, thinkpad-led,
-    /// audio-micmute. They have no config keys in lane 1, so they
-    /// cannot be `"m"` — they stay built in, and their `.ko` files
-    /// keep coming from the fixed build-module step.
+    /// audio-micmute. The workflow also builds these crates as
+    /// standalone package modules.
     const RELEASE_KEYLESS_MANIFESTS: &[&str] = &[
         "drivers/wireless/ath9k",
         "drivers/wireless/ath10k",
@@ -1106,6 +1105,13 @@ mod tests {
         "narf-drivers-leds-audio-micmute",
     ];
 
+    /// USB serial modules distributed for explicit use on either architecture.
+    const RELEASE_PACKAGE_ONLY_USB_SERIAL: &[&str] = &[
+        "narf-drivers-usb-ch341",
+        "narf-drivers-usb-cp210x",
+        "narf-drivers-usb-pl2303",
+    ];
+
     /// The manifest path of one config `"m"` module crate, mirroring
     /// `config_module_manifest` in `dev.rs` (net keys live under
     /// `drivers/net/`, `nvme` is the standalone `drivers/nvme`
@@ -1121,7 +1127,7 @@ mod tests {
     }
 
     #[test]
-    fn release_preset_keeps_realtek_and_nvme_built_in() {
+    fn release_preset_builds_storage_and_ethernet_modules() {
         // The shipped file itself, never a hardcoded copy: this
         // fails if `configs/release.toml` drifts.
         let root = workspace_root();
@@ -1133,7 +1139,7 @@ mod tests {
             STORAGE_KEYS.len(),
             "storage keys complete"
         );
-        let module_keys = ["aqc1xx", "e1000", "igc", "mlx4"];
+        let module_keys = ["aqc1xx", "e1000", "i40e", "igc", "mlx4"];
         for (key, selection) in &config.net {
             let expected = if module_keys.contains(key) {
                 Selection::Module
@@ -1143,7 +1149,12 @@ mod tests {
             assert_eq!(*selection, expected, "net key {key:?} selection");
         }
         for (key, selection) in &config.storage {
-            assert_eq!(*selection, Selection::Yes, "storage key {key:?} selection");
+            let expected = if *key == "nvme" {
+                Selection::Module
+            } else {
+                Selection::Yes
+            };
+            assert_eq!(*selection, expected, "storage key {key:?} selection");
         }
 
         let resolved = resolve("release", &root).expect("configs/release.toml resolves");
@@ -1165,6 +1176,11 @@ mod tests {
                 },
                 ModuleSelection {
                     group: "net",
+                    key: "i40e",
+                    package: "narf-drivers-net-i40e",
+                },
+                ModuleSelection {
+                    group: "net",
                     key: "igc",
                     package: "narf-drivers-net-igc",
                 },
@@ -1173,13 +1189,20 @@ mod tests {
                     key: "mlx4",
                     package: "narf-drivers-net-mlx4",
                 },
+                ModuleSelection {
+                    group: "storage",
+                    key: "nvme",
+                    package: "narf-drivers-nvme",
+                },
             ]
         );
         let removed = [
             "narf-drivers-net/aqc1xx",
             "narf-drivers-net/e1000",
+            "narf-drivers-net/i40e",
             "narf-drivers-net/igc",
             "narf-drivers-net/mlx4",
+            "drivers-nvme",
         ];
         let expected: Vec<String> = all_features()
             .into_iter()
@@ -1189,7 +1212,7 @@ mod tests {
     }
 
     #[test]
-    fn release_composition_stages_optional_modules_with_autoload_disabled() {
+    fn release_composition_autoloads_the_preset_and_composed_modules() {
         use crate::dev::{composition, config_module_crates};
 
         let root = workspace_root();
@@ -1199,26 +1222,19 @@ mod tests {
         let plan = composition::load(&root, Some(&manifest), &[], &config_modules, true)
             .expect("load release module composition");
 
-        let optional_modules: Vec<_> = plan
-            .modules()
-            .filter(|component| !component.autoload)
-            .map(|component| component.package.as_str())
-            .collect();
-        assert_eq!(
-            optional_modules,
-            [
-                "narf-drivers-net-realtek",
-                "narf-drivers-nvme",
-                "narf-drivers-bluetooth-btintel-pcie",
-            ]
-        );
+        assert_eq!(plan.modules().count(), 8);
+        assert!(plan.modules().all(|component| component.autoload));
         assert_eq!(
             composition::boot_arguments(&plan),
             [concat!(
-                "modules_load=lib/modules/narf_drivers_net_aqc1xx.ko,",
+                "modules_load=lib/modules/narf_drivers_net_realtek.ko,",
+                "lib/modules/narf_drivers_bluetooth_btintel_pcie.ko,",
+                "lib/modules/narf_drivers_net_aqc1xx.ko,",
                 "lib/modules/narf_drivers_net_e1000.ko,",
+                "lib/modules/narf_drivers_net_i40e.ko,",
                 "lib/modules/narf_drivers_net_igc.ko,",
-                "lib/modules/narf_drivers_net_mlx4.ko"
+                "lib/modules/narf_drivers_net_mlx4.ko,",
+                "lib/modules/narf_drivers_nvme.ko"
             )]
         );
     }
@@ -1274,7 +1290,7 @@ mod tests {
             .map(|(group, key, _)| module_crate_manifest(group, key))
             .collect();
 
-        // Release config and composition supply seven modules. The
+        // Release config and composition supply eight modules. The
         // explicit list supplies the 12 keyless crates.
         let efi = release_yml_step(&text, "Build native EFI image (x86_64)");
         assert!(
@@ -1283,8 +1299,16 @@ mod tests {
         );
         assert!(
             efi.contains("--composition packaging/release-modules.toml"),
-            "x86_64 efi-image must stage the optional release modules"
+            "x86_64 efi-image must stage the composed release modules"
         );
+        for feature in [
+            "narf-drivers-net/rtl8125-module-only",
+            "narf-drivers-net/rtl8127-module-only",
+            "narf-drivers-bluetooth-btintel-pcie/module-only",
+            "narf-drivers-wireless/iwlwifi-module-only",
+        ] {
+            assert!(efi.contains(feature), "release efi-image needs {feature}");
+        }
         let efi_list = release_yml_list_items(efi);
         assert_eq!(
             efi_list.len(),
@@ -1308,22 +1332,19 @@ mod tests {
             );
         }
 
-        // x86_64 standalone step: exactly the same 12, as package
-        // names, and none of the 11 — building the config-driven
-        // ones twice (once ABI-stamped, once not) would stage the
-        // non-ABI-stamped copy into packages.
+        // The standalone step adds the package-only serial modules. The
+        // preset and composition modules are supplied by the image build.
+        let standalone_packages: Vec<String> = RELEASE_KEYLESS_PACKAGES
+            .iter()
+            .chain(RELEASE_PACKAGE_ONLY_USB_SERIAL)
+            .map(ToString::to_string)
+            .collect();
         let x86 = release_yml_step(&text, "Build .ko modules (x86_64)");
         let x86_list = release_yml_list_items(x86);
-        assert_eq!(x86_list.len(), 12, "x86_64 standalone list: {x86_list:?}");
         assert_eq!(
             sorted(x86_list.clone()),
-            sorted(
-                RELEASE_KEYLESS_PACKAGES
-                    .iter()
-                    .map(|s| s.to_string())
-                    .collect()
-            ),
-            "x86_64 standalone list must be exactly the 12 keyless crates"
+            sorted(standalone_packages.clone()),
+            "x86_64 standalone builds must include the EFI and package-only crates"
         );
         for package in &module_packages {
             assert!(
@@ -1332,33 +1353,25 @@ mod tests {
             );
         }
 
-        // The aarch64 image takes no config, so its supported config
-        // modules still come from this standalone build.
-        let aarch64_module_packages: Vec<_> = module_packages
-            .into_iter()
-            .filter(|&package| package != "narf-accel")
-            .collect();
+        // The aarch64 image build takes no module composition. Build
+        // its supported config modules alongside the package-only set.
         let aarch64 = release_yml_step(&text, "Build .ko modules (aarch64)");
         assert!(
             !aarch64.contains("--config"),
             "aarch64 build-module step takes no --config"
         );
         let aarch64_list = release_yml_list_items(aarch64);
-        assert_eq!(
-            aarch64_list.len(),
-            RELEASE_KEYLESS_PACKAGES.len() + aarch64_module_packages.len(),
-            "aarch64 standalone list: {aarch64_list:?}"
+        let mut expected_aarch64 = standalone_packages;
+        expected_aarch64.extend(
+            module_packages
+                .into_iter()
+                .filter(|&package| package != "narf-accel")
+                .map(ToString::to_string),
         );
-        let mut expected_aarch64: Vec<String> = RELEASE_KEYLESS_PACKAGES
-            .iter()
-            .map(|s| s.to_string())
-            .chain(aarch64_module_packages.iter().map(|s| s.to_string()))
-            .collect();
-        expected_aarch64.sort();
         assert_eq!(
-            sorted(aarch64_list.clone()),
-            expected_aarch64,
-            "aarch64 standalone list must include each supported module crate"
+            sorted(aarch64_list),
+            sorted(expected_aarch64),
+            "aarch64 standalone builds must include every release module for the architecture"
         );
     }
 
@@ -1392,9 +1405,11 @@ mod tests {
             stage.contains(r#"dest="assets/$stem-$arch.ko""#),
             "staging step must name assets <stem>-<arch>.ko: {stage}"
         );
-        assert!(
-            stage.contains("-eq 43"),
-            "staging step must check 43 staged assets (19 x86_64 + 24 aarch64): {stage}"
-        );
+        for check in ["x86_64) want=23", "aarch64) want=27", "-eq 50"] {
+            assert!(
+                stage.contains(check),
+                "staging step must check {check}: {stage}"
+            );
+        }
     }
 }

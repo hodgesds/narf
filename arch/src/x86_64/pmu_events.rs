@@ -9,14 +9,23 @@
 //! routed to a core PMU by [`super::pmu_hybrid::Topology::route`], into an
 //! [`HwEvent`] or the error Linux reports.
 //!
-//! Per core PMU (Alder Lake / Raptor Lake, `intel_pmu_init` case
-//! `INTEL_ALDERLAKE*`):
+//! Per core PMU (Linux `intel_pmu_init` model switch; model numbers
+//! from `arch/x86/include/asm/intel-family.h`):
 //!
 //! | PMU        | init                 | cache table                     | extra regs            | constraints                    |
 //! |------------|----------------------|---------------------------------|-----------------------|--------------------------------|
 //! | `cpu_core` | `intel_pmu_init_glc` | `glc_hw_cache_event_ids` + `glc_hw_cache_extra_regs` | `intel_glc_extra_regs` | `intel_glc_event_constraints` |
 //! | `cpu_atom` | `intel_pmu_init_grt` | `glp_hw_cache_event_ids` (ITLB read access = -1) + `tnt_hw_cache_extra_regs` | `intel_grt_extra_regs` | `intel_grt_event_constraints` |
-//! | `cpu`      | generic arch perfmon (`default:`) | none (NARF keeps the architectural LLC pair, see [`resolve_cache`]) | none | `intel_gen_event_constraints` (v2-v4) / `intel_v5_gen_event_constraints` (v5+) |
+//! | `cpu`      | per-model case (Core, Core2, Nehalem, Westmere, Sandy/Ivy Bridge, Haswell, Broadwell, Skylake/Kaby/Coffee/Comet, Ice/Tiger/Rocket Lake, Sapphire/Emerald Rapids, Bonnell/Saltwell, Silvermont/Airmont, Goldmont(+), Tremont, Knights Landing/Mill) | that case's `*_hw_cache_event_ids` + `*_hw_cache_extra_regs` | that case's `*_extra_regs` | that case's `*_event_constraints` |
+//! | `cpu` (unknown model) | generic arch perfmon (`default:`) | none (NARF keeps the architectural LLC pair, see [`resolve_cache`]) | none | `intel_gen_event_constraints` (v2-v4) / `intel_v5_gen_event_constraints` (v5+) |
+//!
+//! Stalled-cycles generic ids are set only by the Nehalem/Westmere and
+//! Sandy/Ivy Bridge cases, as in Linux. Post-Sapphire-Rapids server and
+//! hybrid parts beyond Alder Lake (Granite Rapids, Raptor/Meteor/Arrow/
+//! Lunar/Panther Lake, Crestmont) have their own Linux tables
+//! (`intel_rwc_extra_regs`, `intel_lnc_*`, `intel_cmt_*`, ...) that are
+//! not copied here; hybrid parts still route through the GLC/GRT PMUs
+//! above and unknown non-hybrid models through the generic map.
 //!
 //! The constraint of an event is encoded into [`HwEvent::class`] as Linux's
 //! static `struct event_constraint` (before `intel_pmu_check_event_constraints`
@@ -58,6 +67,14 @@ pub const X86_RAW_EVENT_MASK: u64 = ARCH_PERFMON_EVENTSEL_EVENT
     | ARCH_PERFMON_EVENTSEL_EDGE
     | ARCH_PERFMON_EVENTSEL_INV
     | ARCH_PERFMON_EVENTSEL_CMASK;
+/// `AMD64_EVENTSEL_EVENT`: AMD PerfEvtSel carries a 12-bit event select,
+/// bits 7:0 plus bits 35:32 (Linux `AMD64_EVENTSEL_EVENT`).
+pub const AMD64_EVENTSEL_EVENT: u64 = ARCH_PERFMON_EVENTSEL_EVENT | (0xf << 32);
+/// `AMD64_RAW_EVENT_MASK`: the Intel raw mask plus the high event-select
+/// nibble. Dropping bits 35:32 truncated every AMD event above 0x0ff
+/// (Zen 4 reference cycles PMCx120, the PMCxFFF merge event) to its low
+/// byte.
+pub const AMD64_RAW_EVENT_MASK: u64 = X86_RAW_EVENT_MASK | (0xf << 32);
 /// `X86_ALL_EVENT_FLAGS`: the filters a topdown event may not carry.
 pub const X86_ALL_EVENT_FLAGS: u64 = ARCH_PERFMON_EVENTSEL_EDGE
     | ARCH_PERFMON_EVENTSEL_INV
@@ -105,8 +122,14 @@ pub const ANY_GP: u16 = 0xffff;
 /// constraint set from (CPUID leaf 0xA and the vendor).
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub struct PmuModel {
-    /// AMD/Hygon part (`amd_pmu_init`); every other field is unused.
+    /// AMD/Hygon part (`amd_pmu_init`).
     pub amd: bool,
+    /// Display family (CPUID.1:EAX, extended family folded in). Selects
+    /// the AMD event map and cache table the way Linux's
+    /// `amd_pmu_event_map` / `amd_hw_cache_event_ids_f17h` selection does.
+    pub family: u8,
+    /// Display model (CPUID.1:EAX, extended model folded in).
+    pub model: u8,
     /// `x86_pmu.version` (CPUID.0AH:EAX[7:0]).
     pub version: u8,
     /// `x86_pmu.events_maskl` (CPUID.0AH:EBX): bit N set = architectural
@@ -133,8 +156,24 @@ impl PmuModel {
         } else {
             (0, 0)
         };
+        // SAFETY: leaf 1 is always defined.
+        let sig = unsafe { cpuid(1, 0) }.0;
+        let base_family = ((sig >> 8) & 0xf) as u8;
+        let family = if base_family == 0xf {
+            base_family.wrapping_add(((sig >> 20) & 0xff) as u8)
+        } else {
+            base_family
+        };
+        let base_model = ((sig >> 4) & 0xf) as u8;
+        let model = if base_family == 0x6 || base_family == 0xf {
+            base_model | ((((sig >> 16) & 0xf) as u8) << 4)
+        } else {
+            base_model
+        };
         Self {
             amd,
+            family,
+            model,
             version: (eax & 0xff) as u8,
             events_maskl: ebx,
         }
@@ -169,19 +208,142 @@ const INTEL_ARCH_EVENTS_MAP: [usize; 7] = [
     5, // branch misses
 ];
 
-/// `amd_zen1/2_perfmon_event_map` ids 0..=5 (identical across Zen
-/// generations); NARF leaves the generation-specific stalled-cycles and
-/// reference-cycles entries unmapped.
-const AMD_ZEN_PERFMON_EVENT_MAP: [u64; PERF_COUNT_HW_MAX as usize] =
-    [0x0076, 0x00c0, 0xff60, 0x0964, 0x00c2, 0x00c3, 0, 0, 0, 0];
+/// `amd_perfmon_event_map` (pre-Zen, family < 0x17): index =
+/// `enum perf_hw_id` (cycles, instructions, cache-references,
+/// cache-misses, branches, branch-misses, bus-cycles,
+/// stalled-frontend, stalled-backend, ref-cycles).
+const AMD_LEGACY_PERFMON_EVENT_MAP: [u64; PERF_COUNT_HW_MAX as usize] = [
+    0x0076, 0x00c0, 0x077d, 0x077e, 0x00c2, 0x00c3, 0, 0x00d0, 0x00d1, 0,
+];
+/// `amd_zen1_perfmon_event_map` (family 17h/18h).
+const AMD_ZEN1_PERFMON_EVENT_MAP: [u64; PERF_COUNT_HW_MAX as usize] = [
+    0x0076, 0x00c0, 0xff60, 0x0964, 0x00c2, 0x00c3, 0, 0x0287, 0x0187, 0,
+];
+/// `amd_zen2_perfmon_event_map`: stalled-frontend is PMCx0A9 and there is
+/// no stalled-backend entry (PMCx087 is unsupported on Zen 2+, Linux
+/// removed the mapping rather than report a wrong count).
+const AMD_ZEN2_PERFMON_EVENT_MAP: [u64; PERF_COUNT_HW_MAX as usize] = [
+    0x0076, 0x00c0, 0xff60, 0x0964, 0x00c2, 0x00c3, 0, 0x00a9, 0, 0,
+];
+/// `amd_zen4_perfmon_event_map`: adds reference cycles PMCx120, whose
+/// 12-bit event select encodes as bit 32 plus low byte 0x20, umask 0x01
+/// (`0x1_0000_0120`).
+const AMD_ZEN4_PERFMON_EVENT_MAP: [u64; PERF_COUNT_HW_MAX as usize] = [
+    0x0076,
+    0x00c0,
+    0xff60,
+    0x0964,
+    0x00c2,
+    0x00c3,
+    0,
+    0x00a9,
+    0,
+    0x1_0000_0120,
+];
+
+/// Linux `amd_pmu_event_map`: Zen 4 (family 19h models 60h-7fh, or
+/// family 1ah+) gets the Zen 4 map, family 19h the Zen 2 map, family
+/// 17h/18h the Zen 1 map, older parts the legacy map. Linux keys Zen 2
+/// (family 17h models 31h+) off `X86_FEATURE_ZEN2`; NARF has no such
+/// feature bit, so Zen 2 parts take the Zen 1 stalled-cycles entries
+/// until one exists.
+fn amd_event_map(model: PmuModel) -> [u64; PERF_COUNT_HW_MAX as usize] {
+    if model.family >= 0x1a || (model.family == 0x19 && model.model >= 0x60) {
+        AMD_ZEN4_PERFMON_EVENT_MAP
+    } else if model.family >= 0x19 {
+        AMD_ZEN2_PERFMON_EVENT_MAP
+    } else if model.family >= 0x17 {
+        AMD_ZEN1_PERFMON_EVENT_MAP
+    } else {
+        AMD_LEGACY_PERFMON_EVENT_MAP
+    }
+}
+
+/// The `intel_pmu_init` case a non-hybrid Intel part falls into
+/// (family 6 model numbers from `asm/intel-family.h`).
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+enum IntelUarch {
+    Generic,
+    Core,
+    Core2,
+    Nehalem,
+    Westmere,
+    SandyBridge,
+    SandyBridgeX,
+    IvyBridge,
+    IvyBridgeX,
+    Haswell,
+    Broadwell,
+    Skylake,
+    Icelake,
+    SapphireRapids,
+    Bonnell,
+    Silvermont,
+    Goldmont,
+    GoldmontPlus,
+    Tremont,
+    KnightsLanding,
+}
+
+fn intel_uarch(model: PmuModel) -> IntelUarch {
+    if model.family != 6 {
+        return IntelUarch::Generic;
+    }
+    match model.model {
+        0x0e => IntelUarch::Core, // CORE_YONAH
+        0x0f | 0x16 | 0x17 | 0x1d => IntelUarch::Core2,
+        0x1e | 0x1a | 0x2e => IntelUarch::Nehalem,
+        0x25 | 0x2c | 0x2f => IntelUarch::Westmere,
+        0x2a => IntelUarch::SandyBridge,
+        0x2d => IntelUarch::SandyBridgeX,
+        0x3a => IntelUarch::IvyBridge,
+        0x3e => IntelUarch::IvyBridgeX,
+        0x3c | 0x3f | 0x45 | 0x46 => IntelUarch::Haswell,
+        0x3d | 0x47 | 0x4f | 0x56 => IntelUarch::Broadwell,
+        // SKYLAKE_L/SKYLAKE/SKYLAKE_X, KABYLAKE_L/KABYLAKE (Coffee Lake
+        // shares the model), COMETLAKE_L/COMETLAKE.
+        0x4e | 0x5e | 0x55 | 0x8e | 0x9e | 0xa6 | 0xa5 => IntelUarch::Skylake,
+        // ICELAKE_X/D/L, ICELAKE, TIGERLAKE_L, TIGERLAKE, ROCKETLAKE.
+        0x6a | 0x6c | 0x7e | 0x7d | 0x8c | 0x8d | 0xa7 => IntelUarch::Icelake,
+        // SAPPHIRERAPIDS_X; EMERALDRAPIDS_X takes the Sapphire Rapids
+        // cache/extra/constraint tables in Linux.
+        0x8f | 0xcf => IntelUarch::SapphireRapids,
+        0x1c | 0x26 | 0x36 | 0x27 | 0x35 => IntelUarch::Bonnell,
+        0x37 | 0x4d | 0x4a | 0x4c => IntelUarch::Silvermont,
+        0x5c | 0x5f => IntelUarch::Goldmont,
+        0x7a => IntelUarch::GoldmontPlus,
+        0x86 | 0x96 | 0x9c => IntelUarch::Tremont,
+        0x57 | 0x85 => IntelUarch::KnightsLanding,
+        _ => IntelUarch::Generic,
+    }
+}
 
 /// The generic-event map `pmu` uses on `model` (Linux `x86_pmu.event_map`
 /// after `intel_pmu_ref_cycles_ext` and `intel_arch_events_quirk`).
 pub fn hardware_event_map(model: PmuModel, pmu: CorePmu) -> [u64; PERF_COUNT_HW_MAX as usize] {
     if model.amd {
-        return AMD_ZEN_PERFMON_EVENT_MAP;
+        return amd_event_map(model);
     }
     let mut map = INTEL_PERFMON_EVENT_MAP;
+    // Only the Nehalem/Westmere and Sandy/Ivy Bridge cases set the
+    // stalled-cycles entries (event/umask/inv/cmask=1); Ivy Bridge sets
+    // frontend only. Encoded: cmask 1 << 24, inv 1 << 23.
+    if pmu == CorePmu::Cpu {
+        match intel_uarch(model) {
+            IntelUarch::Nehalem | IntelUarch::Westmere => {
+                map[7] = 0x0180_010e; // event=0x0e,umask=0x01,inv=1,cmask=1
+                map[8] = 0x0180_3fb1; // event=0xb1,umask=0x3f,inv=1,cmask=1
+            }
+            IntelUarch::SandyBridge | IntelUarch::SandyBridgeX => {
+                map[7] = 0x0180_010e;
+                map[8] = 0x0180_01b1; // event=0xb1,umask=0x01,inv=1,cmask=1
+            }
+            IntelUarch::IvyBridge | IntelUarch::IvyBridgeX => {
+                map[7] = 0x0180_010e;
+            }
+            _ => {}
+        }
+    }
     // intel_pmu_ref_cycles_ext (called from intel_pmu_init_glc/_grt): when
     // the architectural reference-cycles event (EBX bit 2) is available,
     // REF_CPU_CYCLES uses CPU_CLK_UNHALTED.REF_TSC_P (0x013c), which may
@@ -278,6 +440,216 @@ const fn uevent(code: u64, n: u64) -> Constraint {
     }
 }
 
+/// `INTEL_UBIT_EVENT_CONSTRAINT(c, n)`: match the event code plus the
+/// umask bits set in `c`.
+const fn ubit(code: u64, n: u64) -> Constraint {
+    Constraint {
+        code,
+        size: 0,
+        cmask: ARCH_PERFMON_EVENTSEL_EVENT | code,
+        idxmsk: n,
+    }
+}
+
+/// `intel_core_event_constraints` (Yonah). No fixed-counter entries:
+/// architectural perfmon v1 has none.
+const INTEL_CORE_EVENT_CONSTRAINTS: &[Constraint] = &[
+    event(0x11, 0x2),
+    event(0x12, 0x2),
+    event(0x13, 0x2),
+    event(0x14, 0x1),
+    event(0x19, 0x2),
+    event(0xc1, 0x1),
+];
+
+/// `intel_core2_event_constraints`.
+const INTEL_CORE2_EVENT_CONSTRAINTS: &[Constraint] = &[
+    fixed(0x00c0, 0),
+    fixed(0x003c, 1),
+    fixed(0x0300, 2),
+    event(0x10, 0x1),
+    event(0x11, 0x2),
+    event(0x12, 0x2),
+    event(0x13, 0x2),
+    event(0x14, 0x1),
+    event(0x18, 0x1),
+    event(0x19, 0x2),
+    event(0xa1, 0x1),
+    event(0xc9, 0x1),
+    event(0xcb, 0x1),
+];
+
+/// `intel_nehalem_event_constraints`.
+const INTEL_NEHALEM_EVENT_CONSTRAINTS: &[Constraint] = &[
+    fixed(0x00c0, 0),
+    fixed(0x003c, 1),
+    fixed(0x0300, 2),
+    event(0x40, 0x3),
+    event(0x41, 0x3),
+    event(0x42, 0x3),
+    event(0x43, 0x3),
+    event(0x48, 0x3),
+    event(0x4e, 0x3),
+    event(0x51, 0x3),
+    event(0x63, 0x3),
+];
+
+/// `intel_westmere_event_constraints`.
+const INTEL_WESTMERE_EVENT_CONSTRAINTS: &[Constraint] = &[
+    fixed(0x00c0, 0),
+    fixed(0x003c, 1),
+    fixed(0x0300, 2),
+    event(0x51, 0x3),
+    event(0x60, 0x1),
+    event(0x63, 0x3),
+    event(0xb3, 0x1),
+];
+
+/// `intel_snb_event_constraints`. The 0xd0-0xd3 entries are
+/// `INTEL_EXCLEVT_CONSTRAINT` in Linux: same counter mask, plus HT
+/// exclusivity (`PERF_X86_EVENT_EXCL`) under `intel_ht_bug`, which
+/// [`CounterClass`] does not model.
+const INTEL_SNB_EVENT_CONSTRAINTS: &[Constraint] = &[
+    fixed(0x00c0, 0),
+    fixed(0x003c, 1),
+    fixed(0x0300, 2),
+    uevent(0x04a3, 0xf),
+    uevent(0x05a3, 0xf),
+    uevent(0x02a3, 0x4),
+    uevent(0x06a3, 0x4),
+    event(0x48, 0x4),
+    uevent(0x01c0, 0x2),
+    event(0xcd, 0x8),
+    uevent(0x04a3, 0xf),
+    uevent(0x02a3, 0x4),
+    event(0xd0, 0xf),
+    event(0xd1, 0xf),
+    event(0xd2, 0xf),
+    event(0xd3, 0xf),
+];
+
+/// `intel_ivb_event_constraints` (0xd0-0xd3 exclusive as on Sandy
+/// Bridge, see above).
+const INTEL_IVB_EVENT_CONSTRAINTS: &[Constraint] = &[
+    fixed(0x00c0, 0),
+    fixed(0x003c, 1),
+    fixed(0x0300, 2),
+    uevent(0x0148, 0x4),
+    uevent(0x0279, 0xf),
+    uevent(0x019c, 0xf),
+    uevent(0x02a3, 0xf),
+    uevent(0x04a3, 0xf),
+    uevent(0x05a3, 0xf),
+    uevent(0x06a3, 0xf),
+    uevent(0x08a3, 0x4),
+    uevent(0x0ca3, 0x4),
+    uevent(0x01c0, 0x2),
+    event(0xd0, 0xf),
+    event(0xd1, 0xf),
+    event(0xd2, 0xf),
+    event(0xd3, 0xf),
+];
+
+/// `intel_hsw_event_constraints` (0xd0-0xd3 exclusive, see Sandy
+/// Bridge note).
+const INTEL_HSW_EVENT_CONSTRAINTS: &[Constraint] = &[
+    fixed(0x00c0, 0),
+    fixed(0x003c, 1),
+    fixed(0x0300, 2),
+    uevent(0x0148, 0x4),
+    uevent(0x01c0, 0x2),
+    event(0xcd, 0x8),
+    uevent(0x08a3, 0x4),
+    uevent(0x0ca3, 0x4),
+    uevent(0x04a3, 0xf),
+    event(0xd0, 0xf),
+    event(0xd1, 0xf),
+    event(0xd2, 0xf),
+    event(0xd3, 0xf),
+];
+
+/// `intel_bdw_event_constraints`.
+const INTEL_BDW_EVENT_CONSTRAINTS: &[Constraint] = &[
+    fixed(0x00c0, 0),
+    fixed(0x003c, 1),
+    fixed(0x0300, 2),
+    uevent(0x0148, 0x4),
+    ubit(0x08a3, 0x4),
+    event(0xd0, 0xf),
+    event(0xd1, 0xf),
+    event(0xd2, 0xf),
+    event(0xcd, 0xf),
+];
+
+/// `intel_skl_event_constraints`.
+const INTEL_SKL_EVENT_CONSTRAINTS: &[Constraint] = &[
+    fixed(0x00c0, 0),
+    fixed(0x003c, 1),
+    fixed(0x0300, 2),
+    uevent(0x01c0, 0x2),
+    event(0xd0, 0xf),
+    event(0xd1, 0xf),
+    event(0xd2, 0xf),
+    event(0xcd, 0xf),
+    event(0xc6, 0xf),
+];
+
+/// `intel_icl_event_constraints`.
+const INTEL_ICL_EVENT_CONSTRAINTS: &[Constraint] = &[
+    fixed(0x00c0, 0),
+    fixed(0x01c0, 0),
+    fixed(0x003c, 1),
+    fixed(0x0300, 2),
+    fixed(0x0400, 3),
+    metric(0x8000, 0),
+    metric(0x8100, 1),
+    metric(0x8200, 2),
+    metric(0x8300, 3),
+    event_range(0x03, 0x0a, 0xf),
+    event_range(0x1f, 0x28, 0xf),
+    event(0x32, 0xf),
+    event_range(0x48, 0x54, 0xf),
+    event_range(0x60, 0x8b, 0xf),
+    uevent(0x04a3, 0xff),
+    uevent(0x10a3, 0xff),
+    uevent(0x14a3, 0xff),
+    event(0xa3, 0xf),
+    event_range(0xa8, 0xb0, 0xf),
+    event_range(0xb7, 0xbd, 0xf),
+    event_range(0xd0, 0xe6, 0xf),
+    event_range(0xf0, 0xf4, 0xf),
+];
+
+/// `intel_spr_event_constraints` (Sapphire/Emerald Rapids; the Golden
+/// Cove table below differs in the PREC_DIST and REF_TSC_P entries).
+const INTEL_SPR_EVENT_CONSTRAINTS: &[Constraint] = &[
+    fixed(0x00c0, 0),
+    fixed(0x01c0, 0),
+    fixed(0x003c, 1),
+    fixed(0x0300, 2),
+    fixed(0x0400, 3),
+    metric(0x8000, 0),
+    metric(0x8100, 1),
+    metric(0x8200, 2),
+    metric(0x8300, 3),
+    metric(0x8400, 4),
+    metric(0x8500, 5),
+    metric(0x8600, 6),
+    metric(0x8700, 7),
+    event(0x2e, 0xff),
+    event(0x3c, 0xff),
+    event_range(0x01, 0x8f, 0xf),
+    uevent(0x01a3, 0xf),
+    uevent(0x02a3, 0xf),
+    uevent(0x08a3, 0xf),
+    uevent(0x04a4, 0x1),
+    uevent(0x08a4, 0x1),
+    uevent(0x02cd, 0x1),
+    event(0xce, 0x1),
+    event_range(0xd0, 0xdf, 0xf),
+    event_range(0x90, 0xfe, 0xff),
+];
+
 /// `intel_glc_event_constraints` (Golden Cove, `cpu_core`).
 const INTEL_GLC_EVENT_CONSTRAINTS: &[Constraint] = &[
     fixed(0x00c0, 0),  // INST_RETIRED.ANY
@@ -319,7 +691,13 @@ const INTEL_GRT_EVENT_CONSTRAINTS: &[Constraint] = &[
     fixed(0x013c, 2), // CPU_CLK_UNHALTED.REF_TSC_P
 ];
 
-/// `intel_gen_event_constraints` (generic architectural perfmon v2-v4).
+/// `intel_slm_event_constraints` (Silvermont/Airmont, Goldmont(+),
+/// Tremont, Knights Landing/Mill: fixed counters only).
+const INTEL_SLM_EVENT_CONSTRAINTS: &[Constraint] =
+    &[fixed(0x00c0, 0), fixed(0x003c, 1), fixed(0x0300, 2)];
+
+/// `intel_gen_event_constraints` (generic architectural perfmon v2-v4,
+/// and Bonnell/Saltwell).
 const INTEL_GEN_EVENT_CONSTRAINTS: &[Constraint] = &[
     fixed(0x00c0, 0), // INST_RETIRED.ANY
     fixed(0x003c, 1), // CPU_CLK_UNHALTED.CORE
@@ -354,10 +732,29 @@ fn constraint_table(model: PmuModel, pmu: CorePmu) -> &'static [Constraint] {
         _ if model.amd => &[],
         CorePmu::Core => INTEL_GLC_EVENT_CONSTRAINTS,
         CorePmu::Atom => INTEL_GRT_EVENT_CONSTRAINTS,
-        CorePmu::Cpu => match model.version {
-            0 | 1 => &[],
-            2..=4 => INTEL_GEN_EVENT_CONSTRAINTS,
-            _ => INTEL_V5_GEN_EVENT_CONSTRAINTS,
+        CorePmu::Cpu => match intel_uarch(model) {
+            IntelUarch::Core => INTEL_CORE_EVENT_CONSTRAINTS,
+            IntelUarch::Core2 => INTEL_CORE2_EVENT_CONSTRAINTS,
+            IntelUarch::Nehalem => INTEL_NEHALEM_EVENT_CONSTRAINTS,
+            IntelUarch::Westmere => INTEL_WESTMERE_EVENT_CONSTRAINTS,
+            IntelUarch::SandyBridge | IntelUarch::SandyBridgeX => INTEL_SNB_EVENT_CONSTRAINTS,
+            IntelUarch::IvyBridge | IntelUarch::IvyBridgeX => INTEL_IVB_EVENT_CONSTRAINTS,
+            IntelUarch::Haswell => INTEL_HSW_EVENT_CONSTRAINTS,
+            IntelUarch::Broadwell => INTEL_BDW_EVENT_CONSTRAINTS,
+            IntelUarch::Skylake => INTEL_SKL_EVENT_CONSTRAINTS,
+            IntelUarch::Icelake => INTEL_ICL_EVENT_CONSTRAINTS,
+            IntelUarch::SapphireRapids => INTEL_SPR_EVENT_CONSTRAINTS,
+            IntelUarch::Bonnell => INTEL_GEN_EVENT_CONSTRAINTS,
+            IntelUarch::Silvermont
+            | IntelUarch::Goldmont
+            | IntelUarch::GoldmontPlus
+            | IntelUarch::Tremont
+            | IntelUarch::KnightsLanding => INTEL_SLM_EVENT_CONSTRAINTS,
+            IntelUarch::Generic => match model.version {
+                0 | 1 => &[],
+                2..=4 => INTEL_GEN_EVENT_CONSTRAINTS,
+                _ => INTEL_V5_GEN_EVENT_CONSTRAINTS,
+            },
         },
     }
 }
@@ -517,13 +914,122 @@ const INTEL_GRT_EXTRA_REGS: &[ExtraReg] = &[
     ),
 ];
 
-/// `hybrid(pmu, extra_regs)`; the generic `cpu` PMU has none.
+/// `INTEL_UEVENT_PEBS_LDLAT_EXTRA_REG(event)`.
+const fn ldlat_extra_reg(event: u64) -> ExtraReg {
+    uevent_extra_reg(event, MSR_PEBS_LD_LAT_THRESHOLD, 0xffff, ExtraRegIdx::Ldlat)
+}
+
+/// `intel_nehalem_extra_regs` (no RSP_1: `PMU_FL_HAS_RSP_1` unset).
+const INTEL_NEHALEM_EXTRA_REGS: &[ExtraReg] = &[
+    uevent_extra_reg(0x01b7, MSR_OFFCORE_RSP_0, 0xffff, ExtraRegIdx::Rsp0),
+    ldlat_extra_reg(0x100b),
+];
+
+/// `intel_westmere_extra_regs`.
+const INTEL_WESTMERE_EXTRA_REGS: &[ExtraReg] = &[
+    uevent_extra_reg(0x01b7, MSR_OFFCORE_RSP_0, 0xffff, ExtraRegIdx::Rsp0),
+    uevent_extra_reg(0x01bb, MSR_OFFCORE_RSP_1, 0xffff, ExtraRegIdx::Rsp1),
+    ldlat_extra_reg(0x100b),
+];
+
+/// `intel_knl_extra_regs`.
+const INTEL_KNL_EXTRA_REGS: &[ExtraReg] = &[
+    uevent_extra_reg(0x01b7, MSR_OFFCORE_RSP_0, 0x79_9ffb_b6e7, ExtraRegIdx::Rsp0),
+    uevent_extra_reg(0x02b7, MSR_OFFCORE_RSP_1, 0x39_9ffb_ffe7, ExtraRegIdx::Rsp1),
+];
+
+/// `intel_snb_extra_regs`.
+const INTEL_SNB_EXTRA_REGS: &[ExtraReg] = &[
+    uevent_extra_reg(0x01b7, MSR_OFFCORE_RSP_0, 0x3f_807f_8fff, ExtraRegIdx::Rsp0),
+    uevent_extra_reg(0x01bb, MSR_OFFCORE_RSP_1, 0x3f_807f_8fff, ExtraRegIdx::Rsp1),
+    ldlat_extra_reg(0x01cd),
+];
+
+/// `intel_snbep_extra_regs` (Sandy/Ivy Bridge X, Haswell, Broadwell).
+const INTEL_SNBEP_EXTRA_REGS: &[ExtraReg] = &[
+    uevent_extra_reg(0x01b7, MSR_OFFCORE_RSP_0, 0x3f_ffff_8fff, ExtraRegIdx::Rsp0),
+    uevent_extra_reg(0x01bb, MSR_OFFCORE_RSP_1, 0x3f_ffff_8fff, ExtraRegIdx::Rsp1),
+    ldlat_extra_reg(0x01cd),
+];
+
+/// `intel_skl_extra_regs`.
+const INTEL_SKL_EXTRA_REGS: &[ExtraReg] = &[
+    uevent_extra_reg(0x01b7, MSR_OFFCORE_RSP_0, 0x3f_ffff_8fff, ExtraRegIdx::Rsp0),
+    uevent_extra_reg(0x01bb, MSR_OFFCORE_RSP_1, 0x3f_ffff_8fff, ExtraRegIdx::Rsp1),
+    ldlat_extra_reg(0x01cd),
+    uevent_extra_reg(0x01c6, MSR_PEBS_FRONTEND, 0x7f_ff17, ExtraRegIdx::Fe),
+];
+
+/// `intel_icl_extra_regs`.
+const INTEL_ICL_EXTRA_REGS: &[ExtraReg] = &[
+    uevent_extra_reg(0x01b7, MSR_OFFCORE_RSP_0, 0x3f_ffff_bfff, ExtraRegIdx::Rsp0),
+    uevent_extra_reg(0x01bb, MSR_OFFCORE_RSP_1, 0x3f_ffff_bfff, ExtraRegIdx::Rsp1),
+    ldlat_extra_reg(0x01cd),
+    uevent_extra_reg(0x01c6, MSR_PEBS_FRONTEND, 0x7f_ff17, ExtraRegIdx::Fe),
+];
+
+/// `intel_spr_extra_regs`.
+const INTEL_SPR_EXTRA_REGS: &[ExtraReg] = &[
+    uevent_extra_reg(0x012a, MSR_OFFCORE_RSP_0, 0x3f_ffff_ffff, ExtraRegIdx::Rsp0),
+    uevent_extra_reg(0x012b, MSR_OFFCORE_RSP_1, 0x3f_ffff_ffff, ExtraRegIdx::Rsp1),
+    ldlat_extra_reg(0x01cd),
+    uevent_extra_reg(0x01c6, MSR_PEBS_FRONTEND, 0x7f_ff17, ExtraRegIdx::Fe),
+    uevent_extra_reg(0x40ad, MSR_PEBS_FRONTEND, 0x7, ExtraRegIdx::Fe),
+    uevent_extra_reg(0x04c2, MSR_PEBS_FRONTEND, 0x8, ExtraRegIdx::Fe),
+];
+
+/// `intel_slm_extra_regs`.
+const INTEL_SLM_EXTRA_REGS: &[ExtraReg] = &[
+    uevent_extra_reg(0x01b7, MSR_OFFCORE_RSP_0, 0x76_8005_ffff, ExtraRegIdx::Rsp0),
+    uevent_extra_reg(0x02b7, MSR_OFFCORE_RSP_1, 0x36_8005_ffff, ExtraRegIdx::Rsp1),
+];
+
+/// `intel_glm_extra_regs` (Goldmont and Goldmont Plus).
+const INTEL_GLM_EXTRA_REGS: &[ExtraReg] = &[
+    uevent_extra_reg(0x01b7, MSR_OFFCORE_RSP_0, 0x76_0005_ffbf, ExtraRegIdx::Rsp0),
+    uevent_extra_reg(0x02b7, MSR_OFFCORE_RSP_1, 0x36_0005_ffbf, ExtraRegIdx::Rsp1),
+];
+
+/// `intel_tnt_extra_regs`.
+const INTEL_TNT_EXTRA_REGS: &[ExtraReg] = &[
+    uevent_extra_reg(
+        0x01b7,
+        MSR_OFFCORE_RSP_0,
+        0x800f_f0ff_ffff_9fff,
+        ExtraRegIdx::Rsp0,
+    ),
+    uevent_extra_reg(
+        0x02b7,
+        MSR_OFFCORE_RSP_1,
+        0x00ff_0fff_ffff_9fff,
+        ExtraRegIdx::Rsp1,
+    ),
+];
+
+/// `hybrid(pmu, extra_regs)`, and the per-model `x86_pmu.extra_regs`
+/// for the non-hybrid `cpu` PMU (none on Core/Core2/Bonnell/generic).
 pub fn extra_regs(model: PmuModel, pmu: CorePmu) -> &'static [ExtraReg] {
     match pmu {
         _ if model.amd => &[],
         CorePmu::Core => INTEL_GLC_EXTRA_REGS,
         CorePmu::Atom => INTEL_GRT_EXTRA_REGS,
-        CorePmu::Cpu => &[],
+        CorePmu::Cpu => match intel_uarch(model) {
+            IntelUarch::Nehalem => INTEL_NEHALEM_EXTRA_REGS,
+            IntelUarch::Westmere => INTEL_WESTMERE_EXTRA_REGS,
+            IntelUarch::SandyBridge | IntelUarch::IvyBridge => INTEL_SNB_EXTRA_REGS,
+            IntelUarch::SandyBridgeX
+            | IntelUarch::IvyBridgeX
+            | IntelUarch::Haswell
+            | IntelUarch::Broadwell => INTEL_SNBEP_EXTRA_REGS,
+            IntelUarch::Skylake => INTEL_SKL_EXTRA_REGS,
+            IntelUarch::Icelake => INTEL_ICL_EXTRA_REGS,
+            IntelUarch::SapphireRapids => INTEL_SPR_EXTRA_REGS,
+            IntelUarch::Silvermont => INTEL_SLM_EXTRA_REGS,
+            IntelUarch::Goldmont | IntelUarch::GoldmontPlus => INTEL_GLM_EXTRA_REGS,
+            IntelUarch::Tremont => INTEL_TNT_EXTRA_REGS,
+            IntelUarch::KnightsLanding => INTEL_KNL_EXTRA_REGS,
+            IntelUarch::Generic | IntelUarch::Core | IntelUarch::Core2 | IntelUarch::Bonnell => &[],
+        },
     }
 }
 
@@ -637,6 +1143,298 @@ const TNT_HW_CACHE_EXTRA_REGS: CacheTable = {
     t
 };
 
+/// `skl_hw_cache_event_ids` (Skylake/Kaby/Coffee/Comet Lake; Ice/Tiger/
+/// Rocket Lake reuse it with ITLB read access overridden to -1, see
+/// [`ICL_HW_CACHE_EVENT_IDS`]).
+const SKL_HW_CACHE_EVENT_IDS: CacheTable = [
+    [[0x81d0, 0x151], [0x82d0, 0], [0, 0]],
+    [[0, 0x283], [-1, -1], [0, 0]],
+    [[0x1b7, 0x1b7], [0x1b7, 0x1b7], [0, 0]],
+    [[0x81d0, 0xe08], [0x82d0, 0xe49], [0, 0]],
+    [[0x2085, 0xe85], [-1, -1], [-1, -1]],
+    [[0xc4, 0xc5], [-1, -1], [-1, -1]],
+    [[0x1b7, 0x1b7], [0x1b7, 0x1b7], [0, 0]],
+];
+
+/// `skl_hw_cache_extra_regs`: SKL_DEMAND_DATA_RD/RFO bits 0/1,
+/// SKL_ANY_RESPONSE bit 16, SKL_SUPPLIER_NONE bit 17, SKL_L3_MISS bits
+/// 26-29, SKL_ANY_SNOOP bits 30-37, SKL_SNOOP_DRAM bits 30-36.
+const SKL_HW_CACHE_EXTRA_REGS: CacheTable = {
+    let mut t = [[[0; 2]; 3]; 7];
+    let any_snoop = 0xff << 30;
+    let snoop_dram = 0x7f << 30;
+    let l3_miss = 0xf << 26;
+    t[LL][0] = [
+        1 | (1 << 16) | any_snoop,
+        1 | l3_miss | any_snoop | (1 << 17),
+    ];
+    t[LL][1] = [
+        2 | (1 << 16) | any_snoop,
+        2 | l3_miss | any_snoop | (1 << 17),
+    ];
+    t[NODE][0] = [1 | (1 << 26) | snoop_dram, 1 | (0x7 << 27) | snoop_dram];
+    t[NODE][1] = [2 | (1 << 26) | snoop_dram, 2 | (0x7 << 27) | snoop_dram];
+    t
+};
+
+/// `skl_hw_cache_event_ids` with the Ice Lake case's override
+/// `[C(ITLB)][C(OP_READ)][C(RESULT_ACCESS)] = -1`.
+const ICL_HW_CACHE_EVENT_IDS: CacheTable = {
+    let mut t = SKL_HW_CACHE_EVENT_IDS;
+    t[4][0][0] = -1;
+    t
+};
+
+/// `snb_hw_cache_event_ids` (Sandy Bridge; Ivy Bridge overrides DTLB
+/// read miss, see [`IVB_HW_CACHE_EVENT_IDS`]).
+const SNB_HW_CACHE_EVENT_IDS: CacheTable = [
+    [[0xf1d0, 0x151], [0xf2d0, 0x851], [0, 0x24e]],
+    [[0, 0x280], [-1, -1], [0, 0]],
+    [[0x1b7, 0x1b7], [0x1b7, 0x1b7], [0x1b7, 0x1b7]],
+    [[0x81d0, 0x108], [0x82d0, 0x149], [0, 0]],
+    [[0x1085, 0x185], [-1, -1], [-1, -1]],
+    [[0xc4, 0xc5], [-1, -1], [-1, -1]],
+    [[0x1b7, 0x1b7], [0x1b7, 0x1b7], [0x1b7, 0x1b7]],
+];
+
+/// `snb_hw_cache_event_ids` with the Ivy Bridge override
+/// `[C(DTLB)][C(OP_READ)][C(RESULT_MISS)] = 0x8108`.
+const IVB_HW_CACHE_EVENT_IDS: CacheTable = {
+    let mut t = SNB_HW_CACHE_EVENT_IDS;
+    t[3][0][1] = 0x8108;
+    t
+};
+
+/// `snb_hw_cache_extra_regs`: SNB_DMND_READ bits 0+7, SNB_DMND_WRITE
+/// bits 1+8, SNB_DMND_PREFETCH bits 4+5, SNB_L3_ACCESS bit 16,
+/// SNB_DRAM_ANY = local bit 22 | remote bits 23-30 | SNB_SNP_ANY bits
+/// 31-36, SNB_L3_MISS = SNB_DRAM_ANY | non-DRAM bit 37.
+const SNB_HW_CACHE_EXTRA_REGS: CacheTable = {
+    let mut t = [[[0; 2]; 3]; 7];
+    let dram_any = (1 << 22) | (0xff << 23) | (0x3f << 31);
+    let dram_remote = (0xff << 23) | (0x3f << 31);
+    let l3_miss = dram_any | (1 << 37);
+    let dmnd_read = (1 << 0) | (1 << 7);
+    let dmnd_write = (1 << 1) | (1 << 8);
+    let dmnd_prefetch = (1 << 4) | (1 << 5);
+    t[LL][0] = [dmnd_read | (1 << 16), dmnd_read | l3_miss];
+    t[NODE][0] = [dmnd_read | dram_any, dmnd_read | dram_remote];
+    t[LL][1] = [dmnd_write | (1 << 16), dmnd_write | l3_miss];
+    t[NODE][1] = [dmnd_write | dram_any, dmnd_write | dram_remote];
+    t[LL][2] = [dmnd_prefetch | (1 << 16), dmnd_prefetch | l3_miss];
+    t[NODE][2] = [dmnd_prefetch | dram_any, dmnd_prefetch | dram_remote];
+    t
+};
+
+/// `hsw_hw_cache_event_ids` (Haswell and Broadwell).
+const HSW_HW_CACHE_EVENT_IDS: CacheTable = [
+    [[0x81d0, 0x151], [0x82d0, 0], [0, 0]],
+    [[0, 0x280], [-1, -1], [0, 0]],
+    [[0x1b7, 0x1b7], [0x1b7, 0x1b7], [0, 0]],
+    [[0x81d0, 0x108], [0x82d0, 0x149], [0, 0]],
+    [[0x6085, 0x185], [-1, -1], [-1, -1]],
+    [[0xc4, 0xc5], [-1, -1], [-1, -1]],
+    [[0x1b7, 0x1b7], [0x1b7, 0x1b7], [0, 0]],
+];
+
+/// `hsw_hw_cache_extra_regs`: HSW_DEMAND_READ/WRITE bits 0/1,
+/// HSW_LLC_ACCESS bit 16, HSW_L3_MISS bits 22+27+28+29,
+/// HSW_ANY_SNOOP bits 31-37, HSW_SNOOP_DRAM bits 31-36.
+const HSW_HW_CACHE_EXTRA_REGS: CacheTable = {
+    let mut t = [[[0; 2]; 3]; 7];
+    let any_snoop = 0x7f << 31;
+    let snoop_dram = 0x3f << 31;
+    let l3_miss = (1 << 22) | (0x7 << 27);
+    t[LL][0] = [1 | (1 << 16), 1 | l3_miss | any_snoop];
+    t[LL][1] = [2 | (1 << 16), 2 | l3_miss | any_snoop];
+    t[NODE][0] = [1 | (1 << 22) | snoop_dram, 1 | (0x7 << 27) | snoop_dram];
+    t[NODE][1] = [2 | (1 << 22) | snoop_dram, 2 | (0x7 << 27) | snoop_dram];
+    t
+};
+
+/// Broadwell's `hsw_hw_cache_extra_regs` with the four overrides Linux
+/// applies in the Broadwell case (L3_MISS_LOCAL is bit 26 there, not
+/// bit 22, and the snoop mask drops non-DRAM bit 37).
+const BDW_HW_CACHE_EXTRA_REGS: CacheTable = {
+    let mut t = HSW_HW_CACHE_EXTRA_REGS;
+    let snoop_dram = 0x3f << 31;
+    let bdw_l3_miss = 0xf << 26;
+    t[LL][0][1] = 1 | bdw_l3_miss | snoop_dram;
+    t[LL][1][1] = 2 | bdw_l3_miss | snoop_dram;
+    t[NODE][0][0] = 1 | (1 << 26) | snoop_dram;
+    t[NODE][1][0] = 2 | (1 << 26) | snoop_dram;
+    t
+};
+
+/// `westmere_hw_cache_event_ids` (extra regs are Nehalem's).
+const WESTMERE_HW_CACHE_EVENT_IDS: CacheTable = [
+    [[0x10b, 0x151], [0x20b, 0x251], [0x14e, 0x24e]],
+    [[0x380, 0x280], [-1, -1], [0, 0]],
+    [[0x1b7, 0x1b7], [0x1b7, 0x1b7], [0x1b7, 0x1b7]],
+    [[0x10b, 0x108], [0x20b, 0x10c], [0, 0]],
+    [[0x1c0, 0x185], [-1, -1], [-1, -1]],
+    [[0xc4, 0x3e8], [-1, -1], [-1, -1]],
+    [[0x1b7, 0x1b7], [0x1b7, 0x1b7], [0x1b7, 0x1b7]],
+];
+
+/// `nehalem_hw_cache_event_ids`.
+const NEHALEM_HW_CACHE_EVENT_IDS: CacheTable = [
+    [[0x10b, 0x151], [0x20b, 0x251], [0x14e, 0x24e]],
+    [[0x380, 0x280], [-1, -1], [0, 0]],
+    [[0x1b7, 0x1b7], [0x1b7, 0x1b7], [0x1b7, 0x1b7]],
+    [[0xf40, 0x108], [0xf41, 0x10c], [0, 0]],
+    [[0x1c0, 0x20c8], [-1, -1], [-1, -1]],
+    [[0xc4, 0x3e8], [-1, -1], [-1, -1]],
+    [[0x1b7, 0x1b7], [0x1b7, 0x1b7], [0x1b7, 0x1b7]],
+];
+
+/// `nehalem_hw_cache_extra_regs` (also Westmere's): NHM_DMND_READ bit
+/// 0, NHM_DMND_WRITE bits 1+3, NHM_DMND_PREFETCH bits 4+5, NHM_L3_HIT
+/// bits 8+9+10, NHM_L3_MISS bits 12+13+14+15, NHM_LOCAL bits 12+14,
+/// NHM_REMOTE bit 13.
+const NEHALEM_HW_CACHE_EXTRA_REGS: CacheTable = {
+    let mut t = [[[0; 2]; 3]; 7];
+    let l3_hit = (1 << 8) | (1 << 9) | (1 << 10);
+    let l3_miss = (1 << 12) | (1 << 13) | (1 << 14) | (1 << 15);
+    let dmnd_read = 1;
+    let dmnd_write = (1 << 1) | (1 << 3);
+    let dmnd_prefetch = (1 << 4) | (1 << 5);
+    t[LL][0] = [dmnd_read | l3_hit | l3_miss, dmnd_read | l3_miss];
+    t[NODE][0] = [
+        dmnd_read | (1 << 12) | (1 << 14) | (1 << 13),
+        dmnd_read | (1 << 13),
+    ];
+    t[LL][1] = [dmnd_write | l3_hit | l3_miss, dmnd_write | l3_miss];
+    t[NODE][1] = [
+        dmnd_write | (1 << 12) | (1 << 14) | (1 << 13),
+        dmnd_write | (1 << 13),
+    ];
+    t[LL][2] = [dmnd_prefetch | l3_hit | l3_miss, dmnd_prefetch | l3_miss];
+    t[NODE][2] = [
+        dmnd_prefetch | (1 << 12) | (1 << 14) | (1 << 13),
+        dmnd_prefetch | (1 << 13),
+    ];
+    t
+};
+
+/// `core2_hw_cache_event_ids` (NODE row is all zero in Linux).
+const CORE2_HW_CACHE_EVENT_IDS: CacheTable = [
+    [[0xf40, 0x140], [0xf41, 0x141], [0x104e, 0]],
+    [[0x80, 0x81], [-1, -1], [0, 0]],
+    [[0x4f29, 0x4129], [0x4f2a, 0x412a], [0, 0]],
+    [[0xf40, 0x208], [0xf41, 0x808], [0, 0]],
+    [[0xc0, 0x1282], [-1, -1], [-1, -1]],
+    [[0xc4, 0xc5], [-1, -1], [-1, -1]],
+    [[0, 0], [0, 0], [0, 0]],
+];
+
+/// `atom_hw_cache_event_ids` (Bonnell/Saltwell; NODE all zero).
+const ATOM_HW_CACHE_EVENT_IDS: CacheTable = [
+    [[0x2140, 0], [0x2240, 0], [0, 0]],
+    [[0x380, 0x280], [-1, -1], [0, 0]],
+    [[0x4f29, 0x4129], [0x4f2a, 0x412a], [0, 0]],
+    [[0x2140, 0x508], [0x2240, 0x608], [0, 0]],
+    [[0xc0, 0x282], [-1, -1], [-1, -1]],
+    [[0xc4, 0xc5], [-1, -1], [-1, -1]],
+    [[0, 0], [0, 0], [0, 0]],
+];
+
+/// `slm_hw_cache_event_ids` (Silvermont/Airmont; Knights Landing/Mill
+/// reuse it; NODE all zero).
+const SLM_HW_CACHE_EVENT_IDS: CacheTable = [
+    [[0, 0x104], [0, 0], [0, 0]],
+    [[0x380, 0x280], [-1, -1], [0, 0]],
+    [[0x1b7, 0], [0x1b7, 0x1b7], [0x1b7, 0x1b7]],
+    [[0, 0x804], [0, 0], [0, 0]],
+    [[0xc0, 0x40205], [-1, -1], [-1, -1]],
+    [[0xc4, 0xc5], [-1, -1], [-1, -1]],
+    [[0, 0], [0, 0], [0, 0]],
+];
+
+/// `slm_hw_cache_extra_regs`: SLM_DMND_READ/WRITE bits 0/1,
+/// SLM_DMND_PREFETCH bits 4+5, SLM_LLC_ACCESS bit 16, SLM_LLC_MISS =
+/// snoop bits 31+33+34+36 | non-DRAM bit 37. LL read miss is 0 in
+/// both Linux tables.
+const SLM_HW_CACHE_EXTRA_REGS: CacheTable = {
+    let mut t = [[[0; 2]; 3]; 7];
+    let llc_miss = (1 << 31) | (1 << 33) | (1 << 34) | (1 << 36) | (1 << 37);
+    t[LL][0] = [1 | (1 << 16), 0];
+    t[LL][1] = [2 | (1 << 16), 2 | llc_miss];
+    t[LL][2] = [
+        ((1 << 4) | (1 << 5)) | (1 << 16),
+        ((1 << 4) | (1 << 5)) | llc_miss,
+    ];
+    t
+};
+
+/// `knl_hw_cache_extra_regs`: like Silvermont's, with KNL_L2_MISS =
+/// other-tile L2 hit bits 19+20 | DRAM bits 21-24 | SNB_SNP_ANY bits
+/// 31-36 | non-DRAM bit 37.
+const KNL_HW_CACHE_EXTRA_REGS: CacheTable = {
+    let mut t = [[[0; 2]; 3]; 7];
+    let l2_miss = (1 << 19) | (1 << 20) | (0xf << 21) | (0x3f << 31) | (1 << 37);
+    t[LL][0] = [1 | (1 << 16), 0];
+    t[LL][1] = [2 | (1 << 16), 2 | l2_miss];
+    t[LL][2] = [
+        ((1 << 4) | (1 << 5)) | (1 << 16),
+        ((1 << 4) | (1 << 5)) | l2_miss,
+    ];
+    t
+};
+
+/// `glm_hw_cache_event_ids` (Goldmont; NODE all zero).
+const GLM_HW_CACHE_EVENT_IDS: CacheTable = [
+    [[0x81d0, 0], [0x82d0, 0], [0, 0]],
+    [[0x380, 0x280], [-1, -1], [0, 0]],
+    [[0x1b7, 0x1b7], [0x1b7, 0x1b7], [0x1b7, 0x1b7]],
+    [[0x81d0, 0], [0x82d0, 0], [0, 0]],
+    [[0xc0, 0x481], [-1, -1], [-1, -1]],
+    [[0xc4, 0xc5], [-1, -1], [-1, -1]],
+    [[0, 0], [0, 0], [0, 0]],
+];
+
+/// `glm_hw_cache_extra_regs`: GLM_DEMAND_READ/WRITE bits 0/1,
+/// GLM_DEMAND_PREFETCH bits 4+5, GLM_LLC_ACCESS bit 16, GLM_LLC_MISS
+/// = snoop bits 33+34+36 | non-DRAM bit 37.
+const GLM_HW_CACHE_EXTRA_REGS: CacheTable = {
+    let mut t = [[[0; 2]; 3]; 7];
+    let llc_miss = (1 << 33) | (1 << 34) | (1 << 36) | (1 << 37);
+    t[LL][0] = [1 | (1 << 16), 1 | llc_miss];
+    t[LL][1] = [2 | (1 << 16), 2 | llc_miss];
+    t[LL][2] = [
+        ((1 << 4) | (1 << 5)) | (1 << 16),
+        ((1 << 4) | (1 << 5)) | llc_miss,
+    ];
+    t
+};
+
+/// `glp_hw_cache_event_ids` (Goldmont Plus; Tremont and the Gracemont
+/// `cpu_atom` PMU reuse it with ITLB read access overridden to -1).
+const GLP_HW_CACHE_EVENT_IDS: CacheTable = [
+    [[0x81d0, 0], [0x82d0, 0], [0, 0]],
+    [[0x380, 0x280], [-1, -1], [0, 0]],
+    [[0x1b7, 0x1b7], [0x1b7, 0x1b7], [0, 0]],
+    [[0x81d0, 0xe08], [0x82d0, 0xe49], [0, 0]],
+    [[0xc0, 0x481], [-1, -1], [-1, -1]],
+    [[0xc4, 0xc5], [-1, -1], [-1, -1]],
+    [[0, 0], [0, 0], [0, 0]],
+];
+
+/// `glp_hw_cache_extra_regs` (Goldmont Plus; LL prefetch is 0).
+const GLP_HW_CACHE_EXTRA_REGS: CacheTable = {
+    let mut t = GLM_HW_CACHE_EXTRA_REGS;
+    t[LL][2] = [0, 0];
+    t
+};
+
+/// `glp_hw_cache_event_ids` with Tremont's override
+/// `[C(ITLB)][C(OP_READ)][C(RESULT_ACCESS)] = -1`.
+const TNT_HW_CACHE_EVENT_IDS: CacheTable = {
+    let mut t = GLP_HW_CACHE_EVENT_IDS;
+    t[4][0][0] = -1;
+    t
+};
+
 /// The generic `cpu` table. Linux's generic architectural perfmon has no
 /// cache table (every entry 0, `-ENOENT`); NARF keeps the architectural
 /// LLC reference/miss events for LL read access/miss, as before hybrid
@@ -649,12 +1447,65 @@ const GENERIC_HW_CACHE_EVENT_IDS: CacheTable = {
 
 const NO_CACHE_EXTRA_REGS: CacheTable = [[[0; 2]; 3]; 7];
 
-/// `hybrid_var(pmu, hw_cache_event_ids)` and `hw_cache_extra_regs`.
-fn cache_tables(pmu: CorePmu) -> (&'static CacheTable, &'static CacheTable) {
+/// `amd_hw_cache_event_ids` (pre-Zen): rows L1D, L1I, LL, DTLB, ITLB,
+/// BPU, NODE; each row read/write/prefetch x access/miss.
+const AMD_HW_CACHE_EVENT_IDS: CacheTable = [
+    [[0x0040, 0x0141], [0, 0], [0x0267, 0x0167]],
+    [[0x0080, 0x0081], [-1, -1], [0x014b, 0]],
+    [[0x037d, 0x037e], [0x017f, 0], [0, 0]],
+    [[0x0040, 0x0746], [0, 0], [0, 0]],
+    [[0x0080, 0x0385], [-1, -1], [-1, -1]],
+    [[0x00c2, 0x00c3], [-1, -1], [-1, -1]],
+    [[0xb8e9, 0x98e9], [-1, -1], [-1, -1]],
+];
+
+/// `amd_hw_cache_event_ids_f17h` (Zen, family 17h+). LL and NODE have no
+/// core-PMU mapping on Zen (all zero), so `LLC-loads:H` stays `-ENOENT`
+/// exactly as on Linux; L1D/L1I/DTLB/ITLB/BPU resolve.
+const AMD_F17H_HW_CACHE_EVENT_IDS: CacheTable = [
+    [[0x0040, 0xc860], [0, 0], [0xff5a, 0]],
+    [[0x0080, 0x0081], [-1, -1], [0, 0]],
+    [[0, 0], [0, 0], [0, 0]],
+    [[0xff45, 0xf045], [0, 0], [0, 0]],
+    [[0x0084, 0xff85], [-1, -1], [-1, -1]],
+    [[0x00c2, 0x00c3], [-1, -1], [-1, -1]],
+    [[0, 0], [-1, -1], [-1, -1]],
+];
+
+/// `hybrid_var(pmu, hw_cache_event_ids)` and `hw_cache_extra_regs`,
+/// and the per-model tables for the non-hybrid `cpu` PMU. Sapphire/
+/// Emerald Rapids share the Golden Cove cache tables in Linux
+/// (`spr_hw_cache_event_ids`/`spr_hw_cache_extra_regs` carry the same
+/// values as the `glc_` pair).
+fn cache_tables(model: PmuModel, pmu: CorePmu) -> (&'static CacheTable, &'static CacheTable) {
     match pmu {
         CorePmu::Core => (&GLC_HW_CACHE_EVENT_IDS, &GLC_HW_CACHE_EXTRA_REGS),
         CorePmu::Atom => (&GRT_HW_CACHE_EVENT_IDS, &TNT_HW_CACHE_EXTRA_REGS),
-        CorePmu::Cpu => (&GENERIC_HW_CACHE_EVENT_IDS, &NO_CACHE_EXTRA_REGS),
+        CorePmu::Cpu => match intel_uarch(model) {
+            IntelUarch::Core2 => (&CORE2_HW_CACHE_EVENT_IDS, &NO_CACHE_EXTRA_REGS),
+            IntelUarch::Nehalem => (&NEHALEM_HW_CACHE_EVENT_IDS, &NEHALEM_HW_CACHE_EXTRA_REGS),
+            IntelUarch::Westmere => (&WESTMERE_HW_CACHE_EVENT_IDS, &NEHALEM_HW_CACHE_EXTRA_REGS),
+            IntelUarch::SandyBridge | IntelUarch::SandyBridgeX => {
+                (&SNB_HW_CACHE_EVENT_IDS, &SNB_HW_CACHE_EXTRA_REGS)
+            }
+            IntelUarch::IvyBridge | IntelUarch::IvyBridgeX => {
+                (&IVB_HW_CACHE_EVENT_IDS, &SNB_HW_CACHE_EXTRA_REGS)
+            }
+            IntelUarch::Haswell => (&HSW_HW_CACHE_EVENT_IDS, &HSW_HW_CACHE_EXTRA_REGS),
+            IntelUarch::Broadwell => (&HSW_HW_CACHE_EVENT_IDS, &BDW_HW_CACHE_EXTRA_REGS),
+            IntelUarch::Skylake => (&SKL_HW_CACHE_EVENT_IDS, &SKL_HW_CACHE_EXTRA_REGS),
+            IntelUarch::Icelake => (&ICL_HW_CACHE_EVENT_IDS, &SKL_HW_CACHE_EXTRA_REGS),
+            IntelUarch::SapphireRapids => (&GLC_HW_CACHE_EVENT_IDS, &GLC_HW_CACHE_EXTRA_REGS),
+            IntelUarch::Bonnell => (&ATOM_HW_CACHE_EVENT_IDS, &NO_CACHE_EXTRA_REGS),
+            IntelUarch::Silvermont => (&SLM_HW_CACHE_EVENT_IDS, &SLM_HW_CACHE_EXTRA_REGS),
+            IntelUarch::Goldmont => (&GLM_HW_CACHE_EVENT_IDS, &GLM_HW_CACHE_EXTRA_REGS),
+            IntelUarch::GoldmontPlus => (&GLP_HW_CACHE_EVENT_IDS, &GLP_HW_CACHE_EXTRA_REGS),
+            IntelUarch::Tremont => (&TNT_HW_CACHE_EVENT_IDS, &TNT_HW_CACHE_EXTRA_REGS),
+            IntelUarch::KnightsLanding => (&SLM_HW_CACHE_EVENT_IDS, &KNL_HW_CACHE_EXTRA_REGS),
+            IntelUarch::Generic | IntelUarch::Core => {
+                (&GENERIC_HW_CACHE_EVENT_IDS, &NO_CACHE_EXTRA_REGS)
+            }
+        },
     }
 }
 
@@ -702,7 +1553,8 @@ pub fn resolve_cache(pmu: CorePmu, config: u64) -> Result<HwEvent, ResolveError>
 /// the matching `hw_cache_extra_regs` value becomes `extra` when the event
 /// has an extra register (`x86_pmu_extra_regs`).
 ///
-/// AMD cache events are not mapped here (`-EOPNOTSUPP`).
+/// AMD uses `amd_hw_cache_event_ids_f17h` on family 17h+ and the legacy
+/// `amd_hw_cache_event_ids` below it (Linux `amd_pmu_init`).
 pub fn resolve_cache_on(
     model: PmuModel,
     pmu: CorePmu,
@@ -716,9 +1568,27 @@ pub fn resolve_cache_on(
         return Err(ResolveError::Inval);
     }
     if model.amd {
-        return Err(ResolveError::OpNotSupp);
+        let ids = if model.family >= 0x17 {
+            &AMD_F17H_HW_CACHE_EVENT_IDS
+        } else {
+            &AMD_HW_CACHE_EVENT_IDS
+        };
+        let (ty, op, result) = (ty as usize, op as usize, result as usize);
+        return match ids[ty][op][result] {
+            0 => Err(ResolveError::NoEnt),
+            -1 => Err(ResolveError::Inval),
+            val => Ok(HwEvent {
+                pmu,
+                evtsel: val as u64,
+                extra: 0,
+                class: CounterClass::Counter {
+                    gp_mask: ANY_GP,
+                    fixed: None,
+                },
+            }),
+        };
     }
-    let (ids, extras) = cache_tables(pmu);
+    let (ids, extras) = cache_tables(model, pmu);
     let (ty, op, result) = (ty as usize, op as usize, result as usize);
     let val = match ids[ty][op][result] {
         0 => return Err(ResolveError::NoEnt),
@@ -786,11 +1656,11 @@ pub fn resolve_raw_on(
     config2: u64,
 ) -> Result<HwEvent, ResolveError> {
     let _ = config2;
-    let evtsel = config & X86_RAW_EVENT_MASK;
     if model.amd {
+        // amd_pmu_hw_config: hw.config |= attr.config & AMD64_RAW_EVENT_MASK.
         return Ok(HwEvent {
             pmu,
-            evtsel,
+            evtsel: config & AMD64_RAW_EVENT_MASK,
             extra: 0,
             class: CounterClass::Counter {
                 gp_mask: ANY_GP,
@@ -798,6 +1668,7 @@ pub fn resolve_raw_on(
             },
         });
     }
+    let evtsel = config & X86_RAW_EVENT_MASK;
     if evtsel == INTEL_FIXED_VLBR_EVENT {
         return Err(ResolveError::OpNotSupp);
     }
@@ -834,6 +1705,8 @@ mod tests {
     /// i3-1220P: CPUID.0AH EAX=0x07300605 EBX=0.
     const ADL: PmuModel = PmuModel {
         amd: false,
+        family: 6,
+        model: 0x9a,
         version: 5,
         events_maskl: 0,
     };
@@ -879,11 +1752,44 @@ mod tests {
         {
             return TestResult::Fail("intel_arch_events_quirk");
         }
-        let amd = PmuModel { amd: true, ..ADL };
-        if resolve_hardware_on(amd, CorePmu::Cpu, 0).map(|e| e.evtsel) != Ok(0x0076)
-            || resolve_hardware_on(amd, CorePmu::Cpu, 6) != Err(ResolveError::NoEnt)
+        // Zen 4 (family 19h model 61h): stalled-frontend PMCx0A9,
+        // stalled-backend unmapped, ref-cycles PMCx120 with the 12-bit
+        // event select in bit 32.
+        let zen4 = PmuModel {
+            amd: true,
+            family: 0x19,
+            model: 0x61,
+            ..ADL
+        };
+        if resolve_hardware_on(zen4, CorePmu::Cpu, 0).map(|e| e.evtsel) != Ok(0x0076)
+            || resolve_hardware_on(zen4, CorePmu::Cpu, 1).map(|e| e.evtsel) != Ok(0x00c0)
+            || resolve_hardware_on(zen4, CorePmu::Cpu, 6) != Err(ResolveError::NoEnt)
+            || resolve_hardware_on(zen4, CorePmu::Cpu, 7).map(|e| e.evtsel) != Ok(0x00a9)
+            || resolve_hardware_on(zen4, CorePmu::Cpu, 8) != Err(ResolveError::NoEnt)
+            || resolve_hardware_on(zen4, CorePmu::Cpu, 9).map(|e| e.evtsel) != Ok(0x1_0000_0120)
         {
-            return TestResult::Fail("AMD Zen generic map");
+            return TestResult::Fail("AMD Zen 4 generic map");
+        }
+        // Zen 3 (family 19h model 21h): Zen 2 map, no ref-cycles.
+        let zen3 = PmuModel {
+            model: 0x21,
+            ..zen4
+        };
+        if resolve_hardware_on(zen3, CorePmu::Cpu, 7).map(|e| e.evtsel) != Ok(0x00a9)
+            || resolve_hardware_on(zen3, CorePmu::Cpu, 9) != Err(ResolveError::NoEnt)
+        {
+            return TestResult::Fail("AMD Zen 2 generic map");
+        }
+        // Zen 1 (family 17h): stalled pair 0x287/0x187.
+        let zen1 = PmuModel {
+            family: 0x17,
+            model: 0x01,
+            ..zen4
+        };
+        if resolve_hardware_on(zen1, CorePmu::Cpu, 7).map(|e| e.evtsel) != Ok(0x0287)
+            || resolve_hardware_on(zen1, CorePmu::Cpu, 8).map(|e| e.evtsel) != Ok(0x0187)
+        {
+            return TestResult::Fail("AMD Zen 1 generic map");
         }
         TestResult::Pass
     }
@@ -894,6 +1800,15 @@ mod tests {
     fn cache_tables_match_linux() -> TestResult {
         let c = |pmu, ty: u64, op: u64, res: u64| {
             resolve_cache_on(ADL, pmu, ty | (op << 8) | (res << 16))
+        };
+        let zen4 = PmuModel {
+            amd: true,
+            family: 0x19,
+            model: 0x61,
+            ..ADL
+        };
+        let amd_cache = |ty: u64, op: u64, res: u64| {
+            resolve_cache_on(zen4, CorePmu::Cpu, ty | (op << 8) | (res << 16)).map(|e| e.evtsel)
         };
         let core_ll_miss = c(CorePmu::Core, 2, 0, 1);
         let atom_ll_wr_miss = c(CorePmu::Atom, 2, 1, 1);
@@ -922,7 +1837,22 @@ mod tests {
             && c(CorePmu::Atom, 2, 0, 0).map(|e| e.extra) == Ok(0x10001)
             // generic cpu keeps the architectural LLC pair, else ENOENT.
             && c(CorePmu::Cpu, 2, 0, 1).map(|e| e.evtsel) == Ok(0x412e)
-            && c(CorePmu::Cpu, 0, 0, 0) == Err(ResolveError::NoEnt);
+            && c(CorePmu::Cpu, 0, 0, 0) == Err(ResolveError::NoEnt)
+            // amd_hw_cache_event_ids_f17h (Zen 4): L1D/L1I/DTLB/ITLB/BPU
+            // resolve, LL/NODE read are ENOENT, write rows EINVAL.
+            && amd_cache(0, 0, 0) == Ok(0x0040)
+            && amd_cache(0, 0, 1) == Ok(0xc860)
+            && amd_cache(1, 0, 0) == Ok(0x0080)
+            && amd_cache(1, 0, 1) == Ok(0x0081)
+            && amd_cache(2, 0, 0) == Err(ResolveError::NoEnt)
+            && amd_cache(2, 0, 1) == Err(ResolveError::NoEnt)
+            && amd_cache(3, 0, 0) == Ok(0xff45)
+            && amd_cache(3, 0, 1) == Ok(0xf045)
+            && amd_cache(4, 0, 0) == Ok(0x0084)
+            && amd_cache(4, 0, 1) == Ok(0xff85)
+            && amd_cache(5, 0, 1) == Ok(0x00c3)
+            && amd_cache(1, 1, 0) == Err(ResolveError::Inval)
+            && amd_cache(6, 0, 0) == Err(ResolveError::NoEnt);
         if !ok {
             return TestResult::Fail("hw_cache_event_ids semantics");
         }
@@ -1007,13 +1937,93 @@ mod tests {
             && atom(0x0400, 0, 1).map(|e| e.class) == Ok(gp(ANY_GP, None))
             && atom(0x00c2, 0, 0).map(|e| e.class) == Ok(gp(ANY_GP, None))
             && atom(0x0673, 0, 0).map(|e| e.class) == Ok(gp(ANY_GP, None))
-            && core(INTEL_FIXED_VLBR_EVENT, 0, 0) == Err(ResolveError::OpNotSupp);
+            && core(INTEL_FIXED_VLBR_EVENT, 0, 0) == Err(ResolveError::OpNotSupp)
+            // AMD raw keeps the 12-bit event select (bits 35:32) and
+            // drops everything outside AMD64_RAW_EVENT_MASK.
+            && resolve_raw_on(
+                PmuModel {
+                    amd: true,
+                    family: 0x19,
+                    model: 0x61,
+                    ..ADL
+                },
+                CorePmu::Cpu,
+                0x1_0000_0120 | (1 << 40),
+                0,
+                0,
+            )
+            .map(|e| e.evtsel)
+                == Ok(0x1_0000_0120);
         if !ok {
             return TestResult::Fail("raw config resolution");
         }
         TestResult::Pass
     }
     kernel_test_in!("arch/x86_64/pmu", raw_resolution_matches_linux);
+
+    /// Per-model Intel tables (Linux `intel_pmu_init` cases): stalled
+    /// entries, cache ids/extras, constraints, extra regs.
+    fn intel_uarch_tables_match_linux() -> TestResult {
+        let m = |model: u8| PmuModel { model, ..ADL };
+        let hw = |model: u8, id: u64| resolve_hardware_on(m(model), CorePmu::Cpu, id);
+        let cache = |model: u8, ty: u64, op: u64, res: u64| {
+            resolve_cache_on(m(model), CorePmu::Cpu, ty | (op << 8) | (res << 16))
+        };
+        let ok =
+            // Nehalem/Westmere stalled pair, Sandy Bridge umask differs,
+            // Ivy Bridge frontend only, Skylake none.
+            hw(0x1e, 7).map(|e| e.evtsel) == Ok(0x0180_010e)
+            && hw(0x1e, 8).map(|e| e.evtsel) == Ok(0x0180_3fb1)
+            && hw(0x2a, 8).map(|e| e.evtsel) == Ok(0x0180_01b1)
+            && hw(0x3a, 7).map(|e| e.evtsel) == Ok(0x0180_010e)
+            && hw(0x3a, 8) == Err(ResolveError::NoEnt)
+            && hw(0x5e, 7) == Err(ResolveError::NoEnt)
+            // Skylake cache: L1D miss, LL offcore extra, ITLB access.
+            && cache(0x5e, 0, 0, 1).map(|e| e.evtsel) == Ok(0x151)
+            && cache(0x5e, 2, 0, 0).map(|e| (e.evtsel, e.extra))
+                == Ok((0x1b7, 1 | (1 << 16) | (0xff << 30)))
+            && cache(0x5e, 4, 0, 0).map(|e| e.evtsel) == Ok(0x2085)
+            // Ice Lake reuses Skylake ids with ITLB read access -1.
+            && cache(0x7e, 4, 0, 0) == Err(ResolveError::Inval)
+            && cache(0x7e, 0, 0, 1).map(|e| e.evtsel) == Ok(0x151)
+            // Ivy Bridge DTLB read-miss override; Sandy Bridge original.
+            && cache(0x3a, 3, 0, 1).map(|e| e.evtsel) == Ok(0x8108)
+            && cache(0x2a, 3, 0, 1).map(|e| e.evtsel) == Ok(0x108)
+            // Broadwell LL miss extra uses bit 26, Haswell bit 22.
+            && cache(0x3d, 2, 0, 1).map(|e| e.extra)
+                == Ok(1 | (0xf << 26) | (0x3f << 31))
+            && cache(0x3c, 2, 0, 1).map(|e| e.extra)
+                == Ok(1 | (1 << 22) | (0x7 << 27) | (0x7f << 31))
+            // Sapphire Rapids LL is the offcore 0x12a pair.
+            && cache(0x8f, 2, 0, 1).map(|e| (e.evtsel, e.extra))
+                == Ok((0x12a, 0x3f_bfc0_0001))
+            // Silvermont LL read miss unmapped; Tremont ITLB access -1.
+            && cache(0x37, 2, 0, 1) == Err(ResolveError::NoEnt)
+            && cache(0x96, 4, 0, 0) == Err(ResolveError::Inval)
+            && cache(0x7a, 4, 0, 0).map(|e| e.evtsel) == Ok(0xc0)
+            // Constraints: Sandy Bridge 0xd0 bottom-4, Skylake 0xc6
+            // bottom-4, Ice Lake range, Core2 fixed, Yonah none.
+            && constraint_class(m(0x2a), CorePmu::Cpu, 0x81d0) == gp(0xf, None)
+            && constraint_class(m(0x5e), CorePmu::Cpu, 0x01c6) == gp(0xf, None)
+            && constraint_class(m(0x7e), CorePmu::Cpu, 0x81d0) == gp(0xf, None)
+            && constraint_class(m(0x0f), CorePmu::Cpu, 0x00c0) == gp(ANY_GP, Some(0))
+            && constraint_class(m(0x0e), CorePmu::Cpu, 0x00c0) == gp(ANY_GP, None)
+            && constraint_class(m(0x0e), CorePmu::Cpu, 0x0011) == gp(0x2, None)
+            // Extra regs: Sandy Bridge RSP mask, Skylake FE, Nehalem
+            // has no RSP_1, Silvermont RSP_1 is 0x02b7.
+            && extra_reg_for(m(0x2a), CorePmu::Cpu, 0x01b7).map(|e| e.valid_mask)
+                == Some(0x3f_807f_8fff)
+            && extra_reg_for(m(0x5e), CorePmu::Cpu, 0x01c6).map(|e| e.valid_mask)
+                == Some(0x7f_ff17)
+            && extra_reg_for(m(0x1e), CorePmu::Cpu, 0x01bb).is_none()
+            && extra_reg_for(m(0x37), CorePmu::Cpu, 0x02b7).map(|e| e.idx)
+                == Some(ExtraRegIdx::Rsp1);
+        if !ok {
+            return TestResult::Fail("intel per-model perf tables");
+        }
+        TestResult::Pass
+    }
+    kernel_test_in!("arch/x86_64/pmu", intel_uarch_tables_match_linux);
 
     /// intel_alt_er: offcore events may move between RSP_0 and RSP_1 when
     /// config1 is valid for the other register.

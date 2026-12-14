@@ -451,7 +451,8 @@ fn order_module_network_devices(devices: &mut [BusDevice], matches: &[ModuleThun
             }
             let module = matches
                 .iter()
-                .find(|m| (m.vendor, m.device) == (device.id.vendor, device.id.device))?;
+                .filter(|entry| entry.kind.matches(device))
+                .max_by_key(|entry| entry.kind.specificity())?;
             let rank = matches.iter().position(|m| m.owner == module.owner)?;
             Some((device, rank))
         })
@@ -473,8 +474,7 @@ fn smoke_module_network_attach_order() -> narf_kernel_test::TestResult {
     }
     let driver = |owner, vendor, device| ModuleThunk {
         owner,
-        device,
-        vendor,
+        kind: MatchKind::VendorDevice { vendor, device },
         name: "fixture",
         thunk: probe,
     };
@@ -741,11 +741,9 @@ fn log_probe_failure(_m: &PciMatch, _d: &BusDevice, _e: ProbeError) {}
 // separately-compiled C-ABI thunk, and `BusDevice` / `Cap` are `repr(Rust)`
 // and cannot cross an ABI boundary. So a module registers through
 // `register_module_pci_driver` (reached from the kernel-ABI export
-// `narf_register_pci_driver`), which records the thunk in a side table keyed
-// by `(vendor, device)` and installs ONE shared `PciProbeFn` —
-// `module_probe_trampoline` — against the match. At probe time the trampoline
-// looks the thunk back up by the discovered device's IDs and calls it with a
-// stable device token. The in-tree `PciMatch` probe path above is untouched.
+// `narf_register_pci_driver`) or registers a full PCI class match. Each
+// registration records a thunk keyed by its match and installs a kernel
+// trampoline. The trampoline calls the thunk with a stable device token.
 
 /// C-ABI probe thunk a loadable module supplies. `dev_token` encodes the
 /// device's bus address (see [`addr_token`]); `reserved` is 0 today. A `0`
@@ -1034,8 +1032,7 @@ fn call_module_tx(
 struct ModuleThunk {
     owner: u64,
     name: &'static str,
-    vendor: u16,
-    device: u16,
+    kind: MatchKind,
     thunk: ModuleProbeFn,
 }
 
@@ -1049,7 +1046,7 @@ pub fn module_pci_driver_registered(vendor: u16, device: u16) -> bool {
     MODULE_THUNKS
         .lock()
         .iter()
-        .any(|entry| entry.vendor == vendor && entry.device == device)
+        .any(|entry| entry.kind == MatchKind::VendorDevice { vendor, device })
 }
 
 /// Kernel-owned intern table for module-supplied driver names. A module's
@@ -3110,11 +3107,8 @@ fn module_netif_register_inner(
     let driver = MODULE_THUNKS
         .lock()
         .iter()
-        .find(|thunk| {
-            thunk.owner == owner
-                && thunk.vendor == device.id.vendor
-                && thunk.device == device.id.device
-        })
+        .filter(|thunk| thunk.owner == owner && thunk.kind.matches(&device))
+        .max_by_key(|thunk| thunk.kind.specificity())
         .map_or("module", |thunk| thunk.name);
     narf_net::iface::set_driver_info(&name, driver, None, bus_info);
     let Some(ifindex) = narf_net::iface::ifindex_of(&name) else {
@@ -3551,17 +3545,45 @@ pub fn module_netif_monitor_end(owner: u64, dev: u64, token: u64) -> i32 {
     0
 }
 
-/// The single `PciProbeFn` installed for every module-registered match.
-/// Dispatches to the module's thunk by the discovered device's IDs.
 fn module_probe_trampoline(
     device: BusDevice,
     cap: Cap<BusDeviceCap, Write>,
 ) -> Result<(), ProbeError> {
-    let (vid, did) = (device.id.vendor, device.id.device);
+    probe_module_match(
+        MatchKind::VendorDevice {
+            vendor: device.id.vendor,
+            device: device.id.device,
+        },
+        device,
+        cap,
+    )
+}
+
+fn module_class_probe_trampoline(
+    device: BusDevice,
+    cap: Cap<BusDeviceCap, Write>,
+) -> Result<(), ProbeError> {
+    let class = device.id.class;
+    probe_module_match(
+        MatchKind::ClassFull {
+            class: (class >> 16) as u8,
+            subclass: (class >> 8) as u8,
+            prog_if: class as u8,
+        },
+        device,
+        cap,
+    )
+}
+
+fn probe_module_match(
+    kind: MatchKind,
+    device: BusDevice,
+    cap: Cap<BusDeviceCap, Write>,
+) -> Result<(), ProbeError> {
     let thunk = MODULE_THUNKS
         .lock()
         .iter()
-        .find(|t| t.vendor == vid && t.device == did)
+        .find(|t| t.kind == kind)
         .map(|t| (t.owner, t.thunk));
     let Some((owner, f)) = thunk else {
         return Err(ProbeError::NotForThisDriver);
@@ -3599,6 +3621,54 @@ pub unsafe fn register_module_pci_driver(
     device: u16,
     probe: usize,
 ) -> i32 {
+    // SAFETY: the caller supplies the probe thunk and keeps it mapped.
+    unsafe {
+        register_module_match(
+            owner,
+            name,
+            MatchKind::VendorDevice { vendor, device },
+            probe,
+            module_probe_trampoline,
+        )
+    }
+}
+
+/// Register a loadable module for one exact PCI class triple.
+///
+/// # Safety
+/// `probe` must be a valid [`ModuleProbeFn`] and stay mapped for the
+/// lifetime of the registration.
+pub unsafe fn register_module_pci_class_driver(
+    owner: u64,
+    name: &str,
+    class: u8,
+    subclass: u8,
+    prog_if: u8,
+    probe: usize,
+) -> i32 {
+    // SAFETY: the caller supplies the probe thunk and keeps it mapped.
+    unsafe {
+        register_module_match(
+            owner,
+            name,
+            MatchKind::ClassFull {
+                class,
+                subclass,
+                prog_if,
+            },
+            probe,
+            module_class_probe_trampoline,
+        )
+    }
+}
+
+unsafe fn register_module_match(
+    owner: u64,
+    name: &str,
+    kind: MatchKind,
+    probe: usize,
+    trampoline: PciProbeFn,
+) -> i32 {
     if probe == 0 {
         return -22; // -EINVAL
     }
@@ -3607,13 +3677,8 @@ pub unsafe fn register_module_pci_driver(
     let thunk: ModuleProbeFn = unsafe { core::mem::transmute(probe) };
     let name = intern_name(name);
     {
-        // Dedup on `(vendor, device)` so a re-registration replaces the thunk
-        // and its owner rather than growing the table.
         let mut g = MODULE_THUNKS.lock();
-        if let Some(pos) = g
-            .iter()
-            .position(|t| t.vendor == vendor && t.device == device)
-        {
+        if let Some(pos) = g.iter().position(|t| t.kind == kind) {
             if g[pos].owner != owner {
                 return -16; // -EBUSY: another module owns this match.
             }
@@ -3624,16 +3689,15 @@ pub unsafe fn register_module_pci_driver(
             g.push(ModuleThunk {
                 owner,
                 name,
-                vendor,
-                device,
+                kind,
                 thunk,
             });
         }
     }
     register(PciMatch {
         name,
-        kind: MatchKind::VendorDevice { vendor, device },
-        probe: module_probe_trampoline,
+        kind,
+        probe: trampoline,
     });
     0
 }
@@ -3647,7 +3711,7 @@ pub fn unregister_module_pci_drivers(owner: u64) {
         let mut thunks = MODULE_THUNKS.lock();
         let mut owned = Vec::new();
         for thunk in thunks.iter().filter(|t| t.owner == owner) {
-            owned.push((thunk.name, thunk.vendor, thunk.device));
+            owned.push((thunk.name, thunk.kind));
         }
         thunks.retain(|t| t.owner != owner);
         owned
@@ -3661,10 +3725,10 @@ pub fn unregister_module_pci_drivers(owner: u64) {
             let mut g = BOUND.lock();
             let released = g
                 .iter()
-                .filter(|b| owned_matches.iter().any(|(name, _, _)| b.name == *name))
+                .filter(|b| owned_matches.iter().any(|(name, _)| b.name == *name))
                 .map(|b| (b.device, b.name))
                 .collect();
-            g.retain(|b| !owned_matches.iter().any(|(name, _, _)| b.name == *name));
+            g.retain(|b| !owned_matches.iter().any(|(name, _)| b.name == *name));
             released
         };
         for (device, name) in released {
@@ -3672,14 +3736,11 @@ pub fn unregister_module_pci_drivers(owner: u64) {
             crate::pci_events::emit(crate::pci_events::PciEvent::Unbound(device, name));
         }
         REGISTRY.lock().retain(|entry| {
-            !owned_matches.iter().any(|(name, vendor, device)| {
+            !owned_matches.iter().any(|(name, kind)| {
                 entry.name == *name
-                    && entry.kind
-                        == (MatchKind::VendorDevice {
-                            vendor: *vendor,
-                            device: *device,
-                        })
-                    && entry.probe as usize == module_probe_trampoline as usize
+                    && entry.kind == *kind
+                    && (entry.probe as usize == module_probe_trampoline as usize
+                        || entry.probe as usize == module_class_probe_trampoline as usize)
             })
         });
         crate::pci_events::emit(crate::pci_events::PciEvent::DriversChanged);
@@ -3710,7 +3771,7 @@ pub fn __module_thunk_for_test(vendor: u16, device: u16) -> Option<ModuleProbeFn
     MODULE_THUNKS
         .lock()
         .iter()
-        .find(|t| t.vendor == vendor && t.device == device)
+        .find(|t| t.kind == MatchKind::VendorDevice { vendor, device })
         .map(|t| t.thunk)
 }
 

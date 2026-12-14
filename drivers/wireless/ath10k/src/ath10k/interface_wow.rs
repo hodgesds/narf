@@ -129,6 +129,9 @@ impl<T: Hif + HostMemory + HttMemory + Send + 'static> Device<T> {
         if self.wow.support.is_none()
             || self.mode.load(Ordering::Acquire) != 2
             || self.closed.load(Ordering::Acquire)
+            // An rfkill-blocked radio must not arm WoW (in particular
+            // the disconnected net-detect wake): ordinary suspend.
+            || !narf_wireless::rfkill::wowlan_arm_allowed(self.wiphy)
         {
             return Ok(None);
         }

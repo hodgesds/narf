@@ -47,3 +47,15 @@ the poller sees it. The controller itself is never uninstalled: only
 the card state toggles, so the install-once address invariant holds.
 
 - Spec: [`../specification/spec.md`](../specification/spec.md)
+
+DT hosts (Pi 4 EMMC2, #3565): the probe binds the GIC SPI
+`NO_AUTOEN` while bring-up polls, then unmasks the SDHCI signal
+enables and the line for IRQ-driven completion — the handler
+clears the level source and latches Normal/Error status for the
+core's waiters, which consume latched-or-hardware bits exactly
+once (an unbound host, and the PCI probe, keep polling). DMA on
+EMMC2 is admitted only inside the bus `dma-ranges` window
+(parsed from the tree; Pi 4: first GiB of CPU RAM at bus offset
+`0xc0000000`): buffers are allocation-masked to the window,
+verified inside it, and programmed at translated bus addresses,
+falling back to PIO when no buffer can be placed there.

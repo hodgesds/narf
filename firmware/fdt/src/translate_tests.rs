@@ -170,3 +170,141 @@ fn smoke_fdt_node_reg_by_path() -> TestResult {
     TestResult::Pass
 }
 kernel_test_in!("firmware/fdt", smoke_fdt_node_reg_by_path);
+
+/// `dma-ranges` windows (Linux `of_dma_get_range`): the Pi 4
+/// emmc2bus shape (2-cell child/parent), the /soc shape (1-cell
+/// child), an empty identity property, a bus with no property,
+/// and nearest-ancestor wins.
+fn smoke_fdt_dma_ranges() -> TestResult {
+    let two = be(&[2]);
+    let one = be(&[1]);
+    let emmc2bus_ranges = be(&[0, 0x7e00_0000, 0, 0xfe00_0000, 0x0180_0000]);
+    let emmc2bus_dma = be(&[0, 0xc000_0000, 0, 0, 0x4000_0000]);
+    let soc_dma = be(&[0xc000_0000, 0, 0, 0x4000_0000]);
+    let outer_dma = be(&[0x8000_0000, 0, 0x2000_0000]);
+    let inner_dma = be(&[0x4000_0000, 0x1000_0000, 0x1000_0000]);
+    let reg = be(&[0x1000, 0x100]);
+    let emmc2_reg = be(&[0, 0x7e34_0000, 0x100]);
+    let blob = build_rooted(
+        &[("#address-cells", &two[..]), ("#size-cells", &one[..])],
+        &[
+            TreeNode {
+                name: "emmc2bus",
+                props: &[
+                    ("#address-cells", &two[..]),
+                    ("#size-cells", &one[..]),
+                    ("ranges", &emmc2bus_ranges[..]),
+                    ("dma-ranges", &emmc2bus_dma[..]),
+                ],
+                children: &[TreeNode {
+                    name: "mmc@7e340000",
+                    props: &[("reg", &emmc2_reg[..])],
+                    children: &[],
+                }],
+            },
+            TreeNode {
+                name: "soc",
+                props: &[
+                    ("#address-cells", &one[..]),
+                    ("#size-cells", &one[..]),
+                    ("ranges", EMPTY),
+                    ("dma-ranges", &soc_dma[..]),
+                ],
+                children: &[TreeNode {
+                    name: "serial@1000",
+                    props: &[("reg", &reg[..])],
+                    children: &[],
+                }],
+            },
+            TreeNode {
+                name: "flat",
+                props: &[
+                    ("#address-cells", &one[..]),
+                    ("#size-cells", &one[..]),
+                    ("ranges", EMPTY),
+                    ("dma-ranges", EMPTY),
+                ],
+                children: &[TreeNode {
+                    name: "child@1000",
+                    props: &[("reg", &reg[..])],
+                    children: &[],
+                }],
+            },
+            TreeNode {
+                name: "opaque",
+                props: &[
+                    ("#address-cells", &one[..]),
+                    ("#size-cells", &one[..]),
+                    ("ranges", EMPTY),
+                ],
+                children: &[TreeNode {
+                    name: "dev@1000",
+                    props: &[("reg", &reg[..])],
+                    children: &[],
+                }],
+            },
+            TreeNode {
+                name: "outer",
+                props: &[
+                    ("#address-cells", &one[..]),
+                    ("#size-cells", &one[..]),
+                    ("ranges", EMPTY),
+                    ("dma-ranges", &outer_dma[..]),
+                ],
+                children: &[TreeNode {
+                    name: "inner",
+                    props: &[
+                        ("#address-cells", &one[..]),
+                        ("#size-cells", &one[..]),
+                        ("ranges", EMPTY),
+                        ("dma-ranges", &inner_dma[..]),
+                    ],
+                    children: &[TreeNode {
+                        name: "leaf@1000",
+                        props: &[("reg", &reg[..])],
+                        children: &[],
+                    }],
+                }],
+            },
+        ],
+    );
+    let pi_window = fdt::DmaRange {
+        bus_addr: 0xc000_0000,
+        cpu_addr: 0,
+        size: 0x4000_0000,
+    };
+    let mut seen = 0u32;
+    let mut bad = false;
+    fdt::walk_with_translation(&blob, |path, _props, _cells, tr| {
+        let want = match path.last_segment() {
+            "mmc@7e340000" | "serial@1000" => Some(pi_window),
+            "child@1000" => Some(fdt::DmaRange {
+                bus_addr: 0,
+                cpu_addr: 0,
+                size: u64::MAX,
+            }),
+            "dev@1000" => None,
+            "leaf@1000" => Some(fdt::DmaRange {
+                bus_addr: 0x4000_0000,
+                cpu_addr: 0x1000_0000,
+                size: 0x1000_0000,
+            }),
+            _ => return,
+        };
+        seen += 1;
+        if tr.dma_range() != want {
+            bad = true;
+        }
+    });
+    if bad || seen != 5 {
+        return TestResult::Fail("dma-ranges window mismatch");
+    }
+    if pi_window.translate_cpu(0x1000, 512) != Some(0xc000_1000)
+        || pi_window.translate_cpu(0x4000_0000, 512).is_some()
+        || pi_window.cpu_end_mask() != 0x3fff_ffff
+    {
+        return TestResult::Fail("dma-ranges translation mismatch");
+    }
+    TestResult::Pass
+}
+kernel_test_in!("firmware/fdt", smoke_fdt_dma_ranges);

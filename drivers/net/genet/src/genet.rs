@@ -19,11 +19,26 @@
 //! living in MMIO registers. Like U-Boot's Pi 4 driver this slice
 //! uses the simplest setup Linux also supports: every descriptor
 //! assigned to the default queue (16), RGMII/RGMII-RXID to the
-//! external GPHY, Clause-22 MDIO through `UMAC_MDIO_CMD`, and a
-//! polled datapath. The DT `interrupts` (GIC_SPI 157/158) are
-//! parsed and recorded but not bound — no GENET IRQ/NAPI path yet,
-//! so RX is drained by a polling pump exactly as the polled PCI
-//! families do.
+//! external GPHY, Clause-22 MDIO through `UMAC_MDIO_CMD`, and
+//! INTRL2 interrupt handling with a NAPI poll. The DT `interrupts`
+//! (GIC_SPI 157/158) resolve through the interrupt-parent chain
+//! and are bound to dispatch vectors at probe with
+//! `IRQF_NO_AUTOEN`; the lines are unmasked at the GIC only after
+//! both INTRL2 instances are masked and cleared and the one
+//! source set this datapath can quiesce — default-queue RX/TX DMA
+//! done on INTRL2_0 — is armed, exactly the order Linux
+//! `bcmgenet_intr_disable` / `init_umac` / `bcmgenet_open` use.
+//! INTRL2_1 carries the priority queues 0–15, none of which are
+//! assigned descriptors here, so it stays fully masked (its GIC
+//! line is enabled, as Linux requests both IRQs, but no source
+//! can assert it). The hard-IRQ handler masks the DMA-done bits
+//! and clears the latched status before returning, then the NAPI
+//! pump polls the ring under the shared softirq budget and
+//! re-arms the bits on completion (`bcmgenet_isr0` →
+//! `bcmgenet_rx_poll` / `bcmgenet_tx_poll`). If the INTRL2_0 line
+//! cannot be bound the sources stay masked and the pump falls
+//! back to timed polling, so a binding failure degrades latency,
+//! never correctness.
 //!
 //! What this slice does not do, by design:
 //! - Multi-queue, RSS, checksum/TSO offload, VLAN filtering, WoL,
@@ -75,6 +90,33 @@ const RGMII_LINK: u32 = 1 << 4;
 const OOB_DISABLE: u32 = 1 << 5;
 const RGMII_MODE_EN: u32 = 1 << 6;
 const ID_MODE_DIS: u32 = 1 << 16;
+
+/// INTRL2 interrupt-controller blocks (Linux `GENET_INTRL2_0_OFF`
+/// / `GENET_INTRL2_1_OFF`). Instance 0 carries the MAC and
+/// default-queue (16) DMA events; instance 1 carries the
+/// priority-queue 0–15 DMA events, unused by this datapath.
+const GENET_INTRL2_0_OFF: u64 = 0x0200;
+const GENET_INTRL2_1_OFF: u64 = 0x0240;
+/// INTRL2 register offsets within either instance (Linux
+/// `INTRL2_CPU_*`): latched status, set/clear, mask status, and
+/// the write-1-to-mask / write-1-to-unmask registers.
+const INTRL2_CPU_STAT: u64 = 0x00;
+const INTRL2_CPU_CLEAR: u64 = 0x08;
+const INTRL2_CPU_MASK_STATUS: u64 = 0x0c;
+const INTRL2_CPU_MASK_SET: u64 = 0x10;
+const INTRL2_CPU_MASK_CLEAR: u64 = 0x14;
+/// INTRL2_0 default-queue DMA-done bits (Linux
+/// `UMAC_IRQ_RXDMA_DONE` = `UMAC_IRQ_RXDMA_MBDONE`,
+/// `UMAC_IRQ_TXDMA_DONE` = `UMAC_IRQ_TXDMA_MBDONE`): the mbuf-done
+/// threshold crossing, programmed to one frame per interrupt in
+/// ring init. The PDONE/BDONE bits are not enabled, as in Linux.
+const UMAC_IRQ_RXDMA_DONE: u32 = 1 << 13;
+const UMAC_IRQ_TXDMA_DONE: u32 = 1 << 16;
+/// Every INTRL2_0 source this driver arms. Link/PHY-detect, WoL
+/// and MDIO events stay masked: link is observed by polling the
+/// PHY (the pump's fallback cadence) and WoL/EEE are out of
+/// scope, so no enabled source lacks a quiesce path.
+const INTRL2_0_ENABLE: u32 = UMAC_IRQ_RXDMA_DONE | UMAC_IRQ_TXDMA_DONE;
 
 const GENET_RBUF_OFF: u64 = 0x0300;
 const RBUF_CTRL: u64 = GENET_RBUF_OFF;
@@ -298,6 +340,64 @@ pub const fn rev_is_v5(sys_rev_ctrl: u32) -> bool {
     (sys_rev_ctrl >> 24) & 0x0f == 6
 }
 
+// ── INTRL2 handling (Linux bcmgenet_intr_disable / isr0 / isr1) ──
+
+/// The unmasked latched events of one INTRL2 instance: Linux
+/// reads `INTRL2_CPU_STAT & ~INTRL2_CPU_MASK_STATUS` in both ISRs,
+/// so a bit latched while masked never schedules work.
+pub const fn intrl2_status(stat: u32, mask_status: u32) -> u32 {
+    stat & !mask_status
+}
+
+/// Linux `bcmgenet_intr_disable`: mask every source of both
+/// instances, clear every latched event, then write 0 to
+/// mask-clear (the sequence as Linux writes it). Run before the
+/// DMA/MAC enables in bring-up, so no level source can assert
+/// while the GIC lines are still unbound.
+pub fn intrl2_disable_all<I: GenetIo>(io: &I) {
+    for base in [GENET_INTRL2_0_OFF, GENET_INTRL2_1_OFF] {
+        io.write32(base + INTRL2_CPU_MASK_SET, 0xffff_ffff);
+        io.write32(base + INTRL2_CPU_CLEAR, 0xffff_ffff);
+        io.write32(base + INTRL2_CPU_MASK_CLEAR, 0);
+    }
+}
+
+/// Arm the default-queue DMA-done sources on INTRL2_0 (the
+/// `init_umac` mask-clear, restricted to the bits this datapath
+/// services): drop any stale latch first, then unmask. The
+/// caller unmasks the GIC line only after this, and the pump's
+/// first poll drains whatever the stale latch represented.
+pub fn intrl2_0_enable<I: GenetIo>(io: &I) {
+    io.write32(GENET_INTRL2_0_OFF + INTRL2_CPU_CLEAR, INTRL2_0_ENABLE);
+    io.write32(GENET_INTRL2_0_OFF + INTRL2_CPU_MASK_CLEAR, INTRL2_0_ENABLE);
+}
+
+/// One hard-IRQ pass over an INTRL2 instance, returning the
+/// unmasked latched status it serviced (0 = not ours / spurious).
+/// The scheduled sources (`napi_bits`) are masked before the
+/// latch is cleared, so the level line is quiesced before the
+/// handler returns and cannot re-assert until the NAPI poll
+/// completes and re-arms them; events outside `napi_bits` are
+/// cleared without scheduling, since no source outside the armed
+/// set can be unmasked in the first place. Linux `bcmgenet_isr0`
+/// masks the same bits through `bcmgenet_rx/tx_ring16_int_disable`
+/// under `napi_schedule_prep`; masking unconditionally is the
+/// same state when the pump is already scheduled.
+pub fn intrl2_handle<I: GenetIo>(io: &I, base: u64, napi_bits: u32) -> u32 {
+    let status = intrl2_status(
+        io.read32(base + INTRL2_CPU_STAT),
+        io.read32(base + INTRL2_CPU_MASK_STATUS),
+    );
+    if status == 0 {
+        return 0;
+    }
+    if status & napi_bits != 0 {
+        io.write32(base + INTRL2_CPU_MASK_SET, status & napi_bits);
+    }
+    io.write32(base + INTRL2_CPU_CLEAR, status);
+    status
+}
+
 // ── DT parsing ────────────────────────────────────────────────────
 
 /// PHY interface mode from the DT `phy-mode` property. Only the
@@ -326,7 +426,8 @@ pub struct DtNode {
     pub reg: u64,
     pub reg_size: u64,
     /// Raw `interrupts` specifier cells: two GIC specifiers
-    /// (`<0 157 4>`, `<0 158 4>` on the Pi 4), recorded, not bound.
+    /// (`<0 157 4>`, `<0 158 4>` on the Pi 4); binding resolves
+    /// them through the interrupt-parent chain at probe.
     pub interrupts: [u32; 6],
     pub interrupt_cells: usize,
     pub phy_mode: PhyMode,
@@ -681,6 +782,11 @@ impl Genet {
             RDMA_XON_XOFF_THRESH,
             (DMA_FC_THRESH_LO << 16) | DMA_FC_THRESH_HI,
         );
+        // One frame per RXDMA mbuf-done interrupt (Linux programs
+        // `DMA_MBUF_DONE_THRESH = 1` for the per-packet interrupt;
+        // its DIM coalescing that later raises this is not
+        // modelled). The TX ring already programs the same 1.
+        io.write32(RDMA_RING_REG_BASE + DMA_MBUF_DONE_THRESH, 1);
         io.write32(RDMA_REG_BASE + DMA_RING_CFG, 1 << DEFAULT_Q);
         for i in 0..TOTAL_DESCS {
             let addr = self.buf_addr(&self.rx_bufs, i);
@@ -787,16 +893,43 @@ impl Genet {
         Ok(())
     }
 
+    /// Whether the RX ring holds an unconsumed descriptor (the
+    /// producer index has advanced past the consumer index).
+    pub fn rx_pending(&self) -> bool {
+        let cons = self.state.lock().rx_cons;
+        self.io.read32(RDMA_PROD_INDEX) & 0xffff != cons & 0xffff
+    }
+
+    /// NAPI completion (`bcmgenet_rx_poll` / `bcmgenet_tx_poll`
+    /// re-enabling the ring-16 interrupts after
+    /// `napi_complete_done`): unmask the DMA-done sources the ISR
+    /// masked. A frame that landed while they were masked has its
+    /// status bit latched, so unmasking re-asserts the level line
+    /// and the next IRQ schedules the next poll — no wakeup is
+    /// lost between drain and re-arm.
+    pub fn napi_complete(&self) {
+        self.io
+            .write32(GENET_INTRL2_0_OFF + INTRL2_CPU_MASK_CLEAR, INTRL2_0_ENABLE);
+    }
+
     /// Drain one received frame into `out`, returning its length
     /// (0 when the ring is empty or the descriptor was dropped as
     /// an error/runt). The descriptor is re-armed and the consumer
     /// index advanced either way, so a bad frame cannot wedge the
     /// ring.
     pub fn rx(&self, out: &mut [u8]) -> usize {
+        self.rx_desc(out).unwrap_or(0)
+    }
+
+    /// One NAPI poll step: consume one descriptor, returning the
+    /// delivered frame length (`Some(0)` for a dropped
+    /// error/runt descriptor, which still counts as poll work),
+    /// or `None` when the ring is empty.
+    pub fn rx_desc(&self, out: &mut [u8]) -> Option<usize> {
         let mut state = self.state.lock();
         let prod = self.io.read32(RDMA_PROD_INDEX);
         if prod & 0xffff == state.rx_cons & 0xffff {
-            return 0;
+            return None;
         }
         let index = (state.rx_cons as usize) & (TOTAL_DESCS - 1);
         let desc = GENET_RX_OFF + index as u64 * DMA_DESC_SIZE;
@@ -824,7 +957,7 @@ impl Genet {
         state.rx_cons = state.rx_cons.wrapping_add(1) & 0xffff;
         compiler_fence(Ordering::SeqCst);
         self.io.write32(RDMA_CONS_INDEX, state.rx_cons);
-        copied
+        Some(copied)
     }
 
     /// Bring the controller up over the ioremapped window
@@ -836,6 +969,12 @@ impl Genet {
         if !rev_is_v5(io.read32(SYS_REV_CTRL)) {
             return Err(GenetError::UnsupportedRevision);
         }
+        // Quiesce every interrupt source before anything else can
+        // assert one (Linux `bcmgenet_intr_disable` in
+        // `init_umac`): firmware may have left sources unmasked
+        // and latched, and the GIC lines are not bound yet. The
+        // DMA-done sources are armed in `dt_probe`, after binding.
+        intrl2_disable_all(&io);
         io.write32(SYS_PORT_CTRL, PORT_MODE_EXT_GPHY);
         Self::umac_reset(&io);
         let mac = match node.mac {
@@ -905,17 +1044,121 @@ impl Genet {
 
 static CONTROLLER: IrqSafeSpinLock<Option<Arc<Genet>>> = IrqSafeSpinLock::new(None);
 
+/// Bound DT interrupt lines, kept for the kernel's lifetime.
+/// Index 0 is INTRL2_0 (default queue), index 1 INTRL2_1
+/// (priority queues); a slot stays `None` when that line could
+/// not be bound.
+static IRQ_LINES: IrqSafeSpinLock<[Option<narf_interrupts::shared_intx::SharedLine>; 2]> =
+    IrqSafeSpinLock::new([None, None]);
+
+/// The register window the hard-IRQ handler services, published
+/// before the lines are unmasked at the GIC and never cleared
+/// (the controller lives for the kernel's lifetime). A copy of
+/// the same `MmioIo` the controller owns; INTRL2 registers are
+/// touched from IRQ context, the pump, and probe only, and every
+/// access is a single aligned 32-bit read/write, so no lock is
+/// held across them.
+static IRQ_MMIO: IrqSafeSpinLock<Option<MmioIo>> = IrqSafeSpinLock::new(None);
+
+/// INTRL2_0 status latched by the ISR for the pump (Linux
+/// `irq0_stat`): diagnostic only — the ring producer index, not
+/// this word, decides what the NAPI poll drains.
+static IRQ0_STAT: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
+
+/// Hard-IRQ handler for both lines; the cookie is the INTRL2
+/// instance index. INTRL2_0 masks the DMA-done sources and
+/// clears the latch (`bcmgenet_isr0` scheduling the ring-16 RX
+/// and TX NAPI polls); the pump is woken through the dispatch
+/// vector's waiter. INTRL2_1 has no armed source, so anything
+/// latched there is cleared and counted handled without
+/// scheduling (`bcmgenet_isr1` with no priority queue enabled).
+/// A delivery with no unmasked latched event is not ours and
+/// reports `None` for the dispatcher's spurious-IRQ accounting.
+fn genet_irq(cookie: u64) -> narf_interrupts::dispatch::IrqStatus {
+    use narf_interrupts::dispatch::IrqStatus;
+    let Some(io) = *IRQ_MMIO.lock() else {
+        return IrqStatus::None;
+    };
+    let (base, napi_bits) = if cookie == 0 {
+        (GENET_INTRL2_0_OFF, INTRL2_0_ENABLE)
+    } else {
+        (GENET_INTRL2_1_OFF, 0)
+    };
+    let status = intrl2_handle(&io, base, napi_bits);
+    if status == 0 {
+        return IrqStatus::None;
+    }
+    if cookie == 0 {
+        IRQ0_STAT.fetch_or(status, Ordering::AcqRel);
+    }
+    IrqStatus::Handled
+}
+
+/// INTRL2_0 events the ISR has serviced since probe (Linux
+/// `irq0_stat` accumulation), for diagnostics.
+pub fn irq0_stat() -> u32 {
+    IRQ0_STAT.load(Ordering::Acquire)
+}
+
 fn genet_send_frame(_cookie: u64, frame: &[u8], _meta: narf_net::TxMeta) -> Result<(), ()> {
     let dev = CONTROLLER.lock().clone().ok_or(())?;
     dev.tx(frame).map_err(|_| ())
 }
 
-/// Polled RX pump + link observer (no IRQ binding yet): drains
-/// the ring into the kernel stack and republishes carrier/speed
-/// on PHY transitions, reprogramming the UMAC speed field to
-/// match (Linux `bcmgenet_adjust_link` on link change).
-async fn rx_pump(dev: Arc<Genet>) {
+/// One NAPI poll (`bcmgenet_rx_poll` over the default queue):
+/// at most `DEFAULT_BUDGET` descriptors handed to the stack.
+/// TX completion needs no reclaim — the TX buffers are the
+/// static ring and hardware advancing `TDMA_CONS_INDEX` is the
+/// completion — so a TX-done wake simply polls RX and completes.
+/// Returns the descriptors consumed and whether the ring may
+/// hold more.
+fn genet_napi_poll(dev: &Genet) -> (u32, bool) {
     let mut buf = [0u8; BUF_LENGTH];
+    let mut processed = 0;
+    while processed < narf_net::napi::DEFAULT_BUDGET {
+        match dev.rx_desc(&mut buf) {
+            Some(0) => processed += 1,
+            Some(n) => {
+                processed += 1;
+                crate::publish::deliver_rx(dev.ifname(), &mut buf[..n]);
+            }
+            None => break,
+        }
+    }
+    (processed, dev.rx_pending())
+}
+
+/// The receive deferral task (ksoftirqd): takes the ring over
+/// when the pump's softirq run ends with work left, polls it in
+/// bounded runs while sharing the CPU, and hands it back once
+/// it drains. The DMA-done sources stay masked throughout; the
+/// pump re-arms them on completion.
+async fn rx_deferral(dev: Arc<Genet>, handoff: Arc<narf_net::napi::SoftirqHandoff>) {
+    loop {
+        handoff.taken().await;
+        let poll = || genet_napi_poll(&dev);
+        narf_net::napi::deferral_run(poll, &handoff, narf_time::monotonic_ns).await;
+    }
+}
+
+/// NAPI pump + link observer: waits on the INTRL2_0 vector,
+/// polls the ring under the shared softirq budget, re-arms the
+/// DMA-done sources on completion, and republishes
+/// carrier/speed on PHY transitions, reprogramming the UMAC
+/// speed field to match (Linux `bcmgenet_adjust_link` on link
+/// change). The waiter's deadline is the link-observer cadence
+/// and the lost-interrupt safety net; with no bound vector the
+/// pump polls on the shorter fallback instead and the sources
+/// stay masked, so nothing can storm.
+async fn rx_pump(
+    dev: Arc<Genet>,
+    irq_vector: Option<u8>,
+    deferral_task: bool,
+    handoff: Arc<narf_net::napi::SoftirqHandoff>,
+) {
+    use narf_net::napi::{deferral_run, softirq_run, SoftirqEnd};
+    const IRQ_FALLBACK_MS: u64 = 10;
+    let poll_fallback_cycles = narf_time::ns_to_cycles(1_000_000);
     let mut last = dev.link();
     loop {
         let link = dev.link();
@@ -926,14 +1169,51 @@ async fn rx_pump(dev: Arc<Genet>) {
             publish_link(dev.ifname(), link.to_link_sample());
             last = link;
         }
-        loop {
-            let n = dev.rx(&mut buf);
-            if n == 0 {
-                break;
+        // Build the IRQ waiter BEFORE polling: it snapshots the
+        // vector's fire count, so an interrupt racing the drain
+        // or the completion re-arm either makes the waiter
+        // immediately ready or invokes its waker.
+        let irq_waiter = irq_vector.map(|vector| {
+            narf_interrupts::wait_for_irq_until(
+                vector,
+                narf_time::Deadline::after_ms(IRQ_FALLBACK_MS),
+            )
+        });
+        let end = softirq_run(
+            || genet_napi_poll(&dev),
+            || {
+                // `napi_complete_done` + ring-16 int-enable. The
+                // recheck is the ring itself: a descriptor that
+                // landed during the re-arm is polled in this run
+                // rather than waiting for its IRQ, and the ISR
+                // masking the sources again in the meantime is
+                // harmless — completion re-arms after the drain.
+                // With no bound vector the sources were never
+                // armed and stay masked (timed polling only).
+                if irq_vector.is_some() {
+                    dev.napi_complete();
+                }
+                dev.rx_pending()
+            },
+            &handoff,
+            narf_time::monotonic_ns,
+        )
+        .await;
+        if end == SoftirqEnd::Deferred {
+            if deferral_task {
+                handoff.returned().await;
+            } else {
+                let poll = || genet_napi_poll(&dev);
+                deferral_run(poll, &handoff, narf_time::monotonic_ns).await;
             }
-            crate::publish::deliver_rx(dev.ifname(), &mut buf[..n]);
+            continue;
         }
-        narf_scheduler::yield_now().await;
+        match irq_waiter {
+            Some(waiter) => {
+                let _ = waiter.await;
+            }
+            None => narf_time::sleep_cycles(poll_fallback_cycles).await,
+        }
     }
 }
 
@@ -987,6 +1267,44 @@ fn dt_probe(blob: &'static [u8], path: &str) -> Result<(), narf_bus::ProbeError>
             return Err(narf_bus::ProbeError::BadDevice);
         }
     };
+    // Publish the register window for the hard-IRQ handler
+    // before binding: the handler services INTRL2 through it,
+    // and no line is unmasked until it is set.
+    *IRQ_MMIO.lock() = Some(dev.io);
+    // Bind both DT interrupts to vectors, masked (NO_AUTOEN, see
+    // module docs): resolution failure is logged, not fatal —
+    // without the INTRL2_0 line the sources stay masked and the
+    // pump polls on its fallback cadence. The cookie is the
+    // INTRL2 instance index.
+    let mut vectors: [Option<u8>; 2] = [None, None];
+    for (index, vector) in vectors.iter_mut().enumerate() {
+        // SAFETY: GIC init precedes Device-stage DT probes; the
+        // handler quiesces its INTRL2 instance before returning,
+        // and NO_AUTOEN keeps the line masked at the GIC until
+        // the sources are armed below.
+        match unsafe {
+            narf_interrupts::of_irq::request_of_gic_spi(
+                blob,
+                path,
+                index,
+                "genet",
+                index as u64,
+                genet_irq,
+                true,
+            )
+        } {
+            Ok(line) => {
+                *vector = Some(line.vector());
+                IRQ_LINES.lock()[index] = Some(line);
+            }
+            Err(e) => {
+                let _ = writeln!(
+                    narf_console::Writer,
+                    "  genet: IRQ {index} not bound: {e:?}"
+                );
+            }
+        }
+    }
     let initial: LinkSample = dev.link().to_link_sample();
     *CONTROLLER.lock() = Some(dev.clone());
     narf_drivers::record_bound(narf_drivers::BoundDriver {
@@ -998,10 +1316,48 @@ fn dt_probe(blob: &'static [u8], path: &str) -> Result<(), narf_bus::ProbeError>
     });
     let name = publish_netdev_with_context(dev.mac(), 0, genet_send_frame, initial);
     dev.ifname.set(name);
+    // Arm the DMA-done sources only when their line is bound,
+    // while the GIC still masks it; the pump's first poll drains
+    // anything already in the ring, and completion re-arms.
+    if vectors[0].is_some() {
+        intrl2_0_enable(&dev.io);
+    }
+    // Spawn the NAPI pump and its deferral task before unmasking
+    // at the GIC, so the first delivery already has a waiter.
+    // The pump runs at softirq priority on the boot CPU (the
+    // e1000 single-vector precedent); the waiter is keyed by
+    // vector, so delivery to another CPU still wakes it.
+    let handoff = Arc::new(narf_net::napi::SoftirqHandoff::new());
+    let cpu = narf_scheduler::affinity::CpuId::BOOT.0;
+    let deferral = narf_net::napi::rx_deferral_spec(cpu);
+    let deferral_task = deferral.is_some();
+    if let Some(spec) = deferral {
+        let deferral_dev = dev.clone();
+        let deferral_handoff = handoff.clone();
+        narf_scheduler::spawn_with_spec(
+            async move {
+                rx_deferral(deferral_dev, deferral_handoff).await;
+            },
+            spec,
+        );
+    }
     let pump_dev = dev.clone();
-    narf_scheduler::spawn(async move {
-        rx_pump(pump_dev).await;
-    });
+    narf_scheduler::spawn_with_spec(
+        async move {
+            rx_pump(pump_dev, vectors[0], deferral_task, handoff).await;
+        },
+        narf_net::napi::rx_pump_spec(cpu),
+    );
+    // Unmask at the GIC last (Linux `bcmgenet_open` requesting
+    // both IRQs after `init_umac` armed the sources): INTRL2_0
+    // can now assert only on a DMA-done event the handler
+    // quiesces, and INTRL2_1 has every source masked.
+    {
+        let lines = IRQ_LINES.lock();
+        for line in lines.iter().flatten() {
+            line.enable();
+        }
+    }
     Ok(())
 }
 

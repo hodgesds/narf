@@ -223,6 +223,12 @@ which parts of this ABI) it may use.
 
 ## Cap threading
 
+`narf_register_pci_driver` registers a vendor/device pair.
+`narf_register_pci_class_driver` registers an exact class, subclass and
+programming interface. For example, `nvme.ko` registers `01:08:02` for
+standard PCI NVMe controllers. Both match types retire with the registering
+module and receive the same owner-scoped device token.
+
 `module_probe_trampoline` **stores** the `Cap<BusDeviceCap, Write>` in the
 device context keyed by `dev_token` before calling the module's probe, and
 removes it when the module unloads. Every device export looks the context
@@ -735,12 +741,11 @@ reach both the bus DMA table and the block registry.
   the disks registered for that one device are retired the same way, so an
   unplugged stick's disk disappears instead of failing in place.
 
-The reference driver is deliberately small: one admin and one I/O queue,
-polled with `narf_dma_wait8`, namespace 1 only, a 64 KiB data buffer with a
-fixed PRP list. The built-in driver (MSI-X, every namespace, AER, power
-states) stays the default. `narf-drivers-nvme/nvme-module-only` withdraws
-the built-in PCI matches so a module loaded before PCI probing binds the
-controller.
+The NVMe module uses one admin and one I/O queue, polled with `narf_dma_wait8`,
+and publishes namespace 1. It uses a 64 KiB data buffer and a fixed PRP list.
+The x86_64 release preset selects this module for PCI probing and root
+discovery. The built-in driver provides MSI-X, multiple namespaces, AER and
+device power states in builds that select it.
 
 Proof: `nvme-module-block-smoke` serves a purpose-built 32 KiB image with a
 host-only marker in sector 1. The guest shell writes a token into sector 0

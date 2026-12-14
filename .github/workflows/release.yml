@@ -178,19 +178,14 @@ jobs:
           components: rust-src llvm-tools-preview
       # ── Ship the .ko set in the EFI initramfs (issue #3126; Refs #1045) ──
       # The x86_64 release image uses `configs/release.toml`.
-      # Four drivers (aqc1xx, e1000, igc, mlx4) are module-only. Realtek
-      # and NVMe are built in for their wider device coverage. The
-      # composition stages their .ko files and Intel PCIe Bluetooth with
-      # autoload disabled. Intel PCIe Bluetooth also stays built in.
-      # The other 12 crates stay as explicit --module-crate entries
-      # below and keep their standalone build-module step. The image
-      # build ABI-stamps all 19 initramfs copies and adds the 16
-      # autoloaded modules to modules_load=. The aarch64 image
-      # invocation below takes NO `--config` and NO `--module-crate`:
-      # `build_aarch64_uefi_image` bails on any module composition
-      # ("aarch64 UEFI images do not yet carry an initramfs"), so the
-      # aarch64 `.ko` set ships via the packages stage + publish
-      # artifact only, all 24 from the standalone step.
+      # The preset and composition select eight modules. Module-only features
+      # give the loaded Realtek, Intel Wi-Fi and Intel PCIe Bluetooth drivers
+      # ownership of their device matches. The twelve explicit module crates
+      # also have standalone package builds. The image ABI-stamps all twenty
+      # initramfs copies and adds them to modules_load=. CH341, CP210x and
+      # PL2303 ship as standalone opt-in modules for both architectures.
+      # The aarch64 EFI image carries no initramfs. Its 27 modules ship
+      # through packages and release assets.
       - name: Build native EFI image (x86_64)
         run: |
           set -euo pipefail
@@ -212,6 +207,7 @@ jobs:
           done
           SOURCE_DATE_EPOCH="$(git log -1 --format=%ct)" cargo narf build efi-image \
             --config release --composition packaging/release-modules.toml \
+            --features narf-drivers-net/rtl8125-module-only,narf-drivers-net/rtl8127-module-only,narf-drivers-bluetooth-btintel-pcie/module-only,narf-drivers-wireless/iwlwifi-module-only \
             --allow-unsigned-modules "${module_args[@]}"
       - run: cd target && sha256sum narf-x86_64.efi >narf-x86_64.efi.sha256
       - uses: actions/upload-artifact@v4
@@ -221,25 +217,13 @@ jobs:
             target/narf-x86_64.efi
             target/narf-x86_64.efi.sha256
       # ── Loadable .ko modules (issue #3126; Refs #1045) ──────────
-      # The seven config/composition modules come from the efi-image build
+      # The eight config/composition modules come from the efi-image build
       # above so packages receive the ABI-stamped copies.
-      # This step builds only the 12 keyless crates (8 wireless,
-      # 2 usb, thinkpad-led, audio-micmute), mirroring CI's
-      # build-module job (.github/workflows/ci.yml:160-213) — same
-      # invocation, plus the crates whose module side gained a real
-      # datapath since CI's list was fixed (#2860): thinkpad-led
-      # and leds-audio-micmute.
-      # The 22 registration-only crates (their `.ko` registers ids
-      # and then refuses every device, -ENOSYS/-ENODEV) and
-      # forcedeth, i40e, igb, ixgbe, rtl8139 and vmxnet3 (real
-      # datapaths, but built in on x86_64) are
-      # deliberately NOT built here; GPU has no `module` feature at
-      # all (#1027). `.ko` files land in
-      # `target/<triple>/release/*.ko`; one artifact per arch, with
-      # the fixed names the shipping lane relies on. The x86_64
-      # `release-modules-x86_64` artifact gains the seven EFI-built
-      # `.ko` files in the union step below, which copies them from
-      # the efi-image composition output alongside these 12.
+      # This step builds the twelve explicit EFI modules and three
+      # package-only USB serial modules. It uses the same standalone
+      # build-module invocation as CI.
+      # The union step copies the eight EFI-built modules alongside
+      # these fifteen standalone builds for `release-modules-x86_64`.
       - name: Build .ko modules (x86_64)
         run: |
           set -euo pipefail
@@ -252,7 +236,10 @@ jobs:
             narf-drivers-wireless-brcm \
             narf-drivers-wireless-rtw \
             narf-drivers-wireless-rtl \
+            narf-drivers-usb-ch341 \
+            narf-drivers-usb-cp210x \
             narf-drivers-usb-ftdi \
+            narf-drivers-usb-pl2303 \
             narf-drivers-usb-storage \
             narf-drivers-platform-thinkpad-led \
             narf-drivers-leds-audio-micmute; do
@@ -263,17 +250,14 @@ jobs:
           mkdir -p target/modules-x86_64
           cp target/x86_64-unknown-none/release/*.ko target/modules-x86_64/
       # ── Union the config-driven .ko files into the release set ──
-      # The four module-only drivers and three optional module artifacts
+      # The six preset modules and two composition modules
       # are ABI-stamped by the efi-image invocation above. The
       # composition key is a content hash (`composition_key` in
       # build/cargo-narf/src/dev/composition.rs: blake3 over the plan,
       # first 16 hex chars), so glob for it — never hardcode it. The
-      # composition dir holds all 19 plan modules (the 12 explicit
-      # --module-crate entries too); copy the seven config/composition
-      # stems, then fail loudly unless the union is exactly the 19
-      # expected files. x86_64-only: aarch64 takes no --config
-      # (`build_aarch64_uefi_image` bails on any module composition),
-      # so its 24 all come from its standalone step below.
+      # composition dir holds all 20 EFI modules. Copy the eight preset
+      # and composition stems, then check the union against the 23
+      # expected files.
       - name: Union config-driven .ko files (x86_64)
         run: |
           set -euo pipefail
@@ -286,12 +270,13 @@ jobs:
             exit 1
           }
           comp_dir="${comp_dirs[0]}"
-          # The seven stems from configs/release.toml and
+          # The eight stems from configs/release.toml and
           # packaging/release-modules.toml, named after their Rust libraries.
           config_stems=(
             narf_drivers_bluetooth_btintel_pcie.ko
             narf_drivers_net_aqc1xx.ko
             narf_drivers_net_e1000.ko
+            narf_drivers_net_i40e.ko
             narf_drivers_net_igc.ko
             narf_drivers_net_mlx4.ko
             narf_drivers_net_realtek.ko
@@ -304,7 +289,7 @@ jobs:
             }
             cp "$comp_dir/$stem" target/modules-x86_64/
           done
-          # The union must be exactly these 19 files — no missing, no
+          # The union must be exactly these 23 files — no missing, no
           # extra, no duplicates. A stale or renamed file fails here,
           # before the artifact upload, instead of shipping a wrong
           # modules set to packages.
@@ -313,12 +298,16 @@ jobs:
             narf_drivers_leds_audio_micmute.ko
             narf_drivers_net_aqc1xx.ko
             narf_drivers_net_e1000.ko
+            narf_drivers_net_i40e.ko
             narf_drivers_net_igc.ko
             narf_drivers_net_mlx4.ko
             narf_drivers_net_realtek.ko
             narf_drivers_nvme.ko
             narf_drivers_platform_thinkpad_led.ko
+            narf_drivers_usb_ch341.ko
+            narf_drivers_usb_cp210x.ko
             narf_drivers_usb_ftdi.ko
+            narf_drivers_usb_pl2303.ko
             narf_drivers_usb_storage.ko
             narf_drivers_wireless_ath10k.ko
             narf_drivers_wireless_ath11k.ko
@@ -333,15 +322,15 @@ jobs:
           for f in target/modules-x86_64/*.ko; do
             actual+=("$(basename "$f")")
           done
-          [[ ${#actual[@]} -eq 19 ]] || {
-            echo "expected 19 .ko files in target/modules-x86_64, found ${#actual[@]}: ${actual[*]}" >&2
+          [[ ${#actual[@]} -eq 23 ]] || {
+            echo "expected 23 .ko files in target/modules-x86_64, found ${#actual[@]}: ${actual[*]}" >&2
             exit 1
           }
           diff <(printf '%s\n' "${expected[@]}") <(printf '%s\n' "${actual[@]}" | sort) || {
-            echo "target/modules-x86_64 does not match the expected 19-file set" >&2
+            echo "target/modules-x86_64 does not match the expected 23-file set" >&2
             exit 1
           }
-          echo "release-modules-x86_64: 19 files (12 standalone + 7 ABI-stamped)"
+          echo "release-modules-x86_64: 23 files (15 standalone + 8 ABI-stamped)"
       - uses: actions/upload-artifact@v4
         with:
           name: release-modules-x86_64
@@ -359,8 +348,8 @@ jobs:
             target/narf-frame-aarch64.efi-elf
             target/narf-uefi-aarch64/narf.efi
       # The aarch64 release UEFI image uses built-in drivers. This standalone
-      # step builds all 24 package and release modules without an ABI stamp,
-      # including all 12 drivers that support a TOML "m" selection.
+      # step builds all 27 package and release modules without an ABI stamp,
+      # including every driver that supports a TOML "m" selection.
       - name: Build .ko modules (aarch64)
         run: |
           set -euo pipefail
@@ -385,7 +374,10 @@ jobs:
             narf-drivers-net-rtl8139 \
             narf-drivers-net-vmxnet3 \
             narf-drivers-nvme \
+            narf-drivers-usb-ch341 \
+            narf-drivers-usb-cp210x \
             narf-drivers-usb-ftdi \
+            narf-drivers-usb-pl2303 \
             narf-drivers-usb-storage \
             narf-drivers-platform-thinkpad-led \
             narf-drivers-leds-audio-micmute; do
@@ -471,7 +463,7 @@ jobs:
           name: release-native-efi
           path: assets
       # The per-arch `.ko` sets built by the kernel job (issue #3126).
-      # The x86_64 set contains 19 files and the aarch64 set contains 24.
+      # The x86_64 set contains 23 files and the aarch64 set contains 27.
       # Many names are shared, including narf_drivers_nvme.ko. Download each
       # set into its own directory, then stage assets/<stem>-<arch>.ko so the
       # consolidated SHA256SUMS covers both architectures.
@@ -489,8 +481,8 @@ jobs:
           shopt -s nullglob
           for arch in x86_64 aarch64; do
             case "$arch" in
-              x86_64) want=19 ;;
-              aarch64) want=24 ;;
+              x86_64) want=23 ;;
+              aarch64) want=27 ;;
             esac
             files=(release-modules/"$arch"/*.ko)
             [[ ${#files[@]} -eq $want ]] || {
@@ -508,8 +500,8 @@ jobs:
             done
           done
           staged=(assets/*.ko)
-          [[ ${#staged[@]} -eq 43 ]] || {
-            echo "expected 43 staged .ko assets (19 x86_64 + 24 aarch64), found ${#staged[@]}" >&2
+          [[ ${#staged[@]} -eq 50 ]] || {
+            echo "expected 50 staged .ko assets (23 x86_64 + 27 aarch64), found ${#staged[@]}" >&2
             exit 1
           }
       - name: Write consolidated package checksums

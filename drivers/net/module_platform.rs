@@ -43,6 +43,8 @@ mod module {
             ) -> i32;
             pub fn narf_pci_identity(dev: u64, out: *mut u8, len: usize) -> i32;
             pub fn narf_pci_prepare_probe(dev: u64) -> i32;
+            pub fn narf_pci_register_remove(dev: u64, callback: usize, cookie: u64) -> i32;
+            pub fn narf_pci_register_shutdown(dev: u64, callback: usize, cookie: u64) -> i32;
             pub fn narf_pci_power(dev: u64, op: u32, arg: u32) -> i32;
             pub fn narf_device_pm_register(dev: u64, callback: usize) -> i32;
             pub fn narf_mlx4_reset(dev: u64) -> i32;
@@ -373,6 +375,7 @@ mod module {
         }
     }
     pub mod console {
+        #[allow(unused_imports)] // Only drivers that format console messages use this alias.
         pub use narf_module_rt::console::Console as Writer;
     }
 
@@ -507,6 +510,12 @@ pub mod network {
     fn lookup(token: u64) -> Option<Arc<Bound>> {
         DEVICES.lock().iter().find(|d| d.token == token).cloned()
     }
+
+    #[allow(dead_code)] // Used by drivers with a module-side detach callback.
+    pub fn forget(token: u64) {
+        DEVICES.lock().retain(|entry| entry.token != token);
+    }
+
     struct Busy<'a>(&'a AtomicBool);
     impl Drop for Busy<'_> {
         fn drop(&mut self) {

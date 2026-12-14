@@ -28,6 +28,7 @@ pub struct Model {
     pub dma: BTreeMap<u64, (usize, usize)>,
     pub next_dma: u64,
     pub probe: usize,
+    pub remove: BTreeMap<u64, (usize, u64)>,
     pub tx: usize,
     pub tx_metadata: bool,
     pub control: usize,
@@ -125,7 +126,6 @@ pub struct Model {
     pub fd_tx_error: bool,
     pub fd_mac_resets: usize,
     pub fd_txrx_resets: usize,
-    pub pci_commands: Vec<(u16, u16)>,
     pub igb_resets: usize,
     /// vmxnet3: every MMIO write as (BAR handle, offset, value), in order.
     pub vmx_writes: Vec<(u64, u64, u32)>,
@@ -1662,6 +1662,29 @@ pub fn probe(token: u64) -> i32 {
     let callback: extern "C" fn(u64, u64) -> i32 = unsafe { core::mem::transmute(address) };
     callback(token, 0)
 }
+
+pub fn remove(token: u64) -> i32 {
+    let (address, cookie) = MODEL.lock().unwrap().remove.remove(&token).unwrap();
+    // SAFETY: the driver registered this callback with the C remove signature.
+    let callback: extern "C" fn(u64) -> i32 = unsafe { core::mem::transmute(address) };
+    callback(cookie)
+}
+
+#[unsafe(no_mangle)]
+extern "C" fn narf_pci_register_remove(token: u64, callback: usize, cookie: u64) -> i32 {
+    MODEL
+        .lock()
+        .unwrap()
+        .remove
+        .insert(token, (callback, cookie));
+    0
+}
+
+#[unsafe(no_mangle)]
+extern "C" fn narf_pci_register_shutdown(_token: u64, _callback: usize, _cookie: u64) -> i32 {
+    0
+}
+
 pub fn poll(token: u64) -> i32 {
     let address = MODEL.lock().unwrap().poll;
     // SAFETY: address was registered by this driver with exactly this C callback signature.

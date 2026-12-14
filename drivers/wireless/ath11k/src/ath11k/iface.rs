@@ -944,6 +944,11 @@ impl<Io: RtIo, Irq: DpIrq, Q: RtQmi> Ath11kNetdev<Io, Irq, Q> {
             if dev.wowlan.lock().is_none() {
                 continue;
             }
+            // An rfkill-blocked radio must not arm WoW: no prepared
+            // vifs, so the caller takes the ordinary suspend.
+            if !narf_wireless::rfkill::wowlan_arm_allowed(dev.wiphy_id()) {
+                continue;
+            }
             let open = dev.mac.lock().await.vif().is_some();
             if !open {
                 continue;

@@ -229,6 +229,7 @@ fn smoke_fdt_pl011_nodes_enumeration() -> TestResult {
         base: 0,
         size: 0,
         clock_hz: None,
+        clock: None,
     };
     // Pi 4 shape: the disabled PL011 and the mini UART are skipped, the
     // enabled pair comes back translated through /soc in tree order,
@@ -239,6 +240,10 @@ fn smoke_fdt_pl011_nodes_enumeration() -> TestResult {
         || out[0].base != 0xfe20_1000
         || out[1].base != 0xfe20_1600
         || out[..n].iter().any(|node| node.clock_hz.is_some())
+        // The uartclk specifier is recorded for clock-framework
+        // resolution even though the tree states no rate: the
+        // fixture's <&clocks 2> entry, picked by name.
+        || out[..n].iter().any(|node| node.clock != Some((0x10, 2)))
     {
         return TestResult::Fail("Pi 4 PL011 enumeration through /soc ranges");
     }
@@ -259,6 +264,10 @@ fn smoke_fdt_pl011_nodes_enumeration() -> TestResult {
         || out[..n]
             .iter()
             .any(|node| node.clock_hz != Some(24_000_000))
+        // Both nodes resolve uartclk to the same fixed-clock
+        // provider (phandle 0x20, no specifier cells), the second
+        // by name despite listing apb_pclk first.
+        || out[..n].iter().any(|node| node.clock != Some((0x20, 0)))
     {
         return TestResult::Fail("QEMU virt PL011 enumeration with uartclk");
     }

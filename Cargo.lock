@@ -1131,6 +1131,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "narf-clk"
+version = "7.0.0"
+dependencies = [
+ "narf-capabilities",
+ "narf-firmware-fdt",
+ "narf-kernel-test",
+ "narf-lib",
+]
+
+[[package]]
 name = "narf-compat-relibc"
 version = "7.0.0"
 dependencies = [
@@ -1683,6 +1693,7 @@ dependencies = [
  "narf-block",
  "narf-bus",
  "narf-capabilities",
+ "narf-clk",
  "narf-console",
  "narf-filesystem",
  "narf-firmware-fdt",
@@ -1987,6 +1998,7 @@ dependencies = [
  "narf-drivers",
  "narf-drivers-net-core",
  "narf-firmware-fdt",
+ "narf-interrupts",
  "narf-io",
  "narf-kernel-test",
  "narf-lib",
@@ -2314,6 +2326,7 @@ dependencies = [
  "narf-boot",
  "narf-bus",
  "narf-capabilities",
+ "narf-clk",
  "narf-console",
  "narf-crypto",
  "narf-drivers",
@@ -2425,10 +2438,12 @@ dependencies = [
  "narf-arch",
  "narf-bus",
  "narf-capabilities",
+ "narf-clk",
  "narf-console",
  "narf-drivers",
  "narf-firmware-fdt",
  "narf-init",
+ "narf-input",
  "narf-interrupts",
  "narf-kernel-test",
  "narf-lib",
@@ -2464,6 +2479,7 @@ dependencies = [
  "narf-arch",
  "narf-bus",
  "narf-capabilities",
+ "narf-clk",
  "narf-console",
  "narf-drivers",
  "narf-firmware-fdt",
@@ -2617,6 +2633,7 @@ dependencies = [
  "narf-block",
  "narf-bus",
  "narf-capabilities",
+ "narf-clk",
  "narf-console",
  "narf-crypto",
  "narf-driver-macros",
@@ -3453,6 +3470,7 @@ dependencies = [
  "narf-bpf-leds",
  "narf-bus",
  "narf-capabilities",
+ "narf-clk",
  "narf-console",
  "narf-crypto",
  "narf-drivers",

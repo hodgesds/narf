@@ -16,15 +16,9 @@
 //! command and waits on the completion queue's phase bit with
 //! `narf_dma_wait8`. No interrupts are used.
 //!
-//! This is deliberately the smallest correct NVMe host, the module-ABI proof
-//! for storage. The built-in driver (`imp`) remains the full one: multiple
-//! queues, MSI-X, every namespace, AER, power states and shutdown.
+//! The standard PCI NVMe class covers physical controllers and emulators.
 
 use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
-
-/// QEMU's emulated NVMe controller (Red Hat, Inc.).
-const VENDOR: u16 = 0x1B36;
-const DEVICE: u16 = 0x0010;
 
 // Controller registers (NVMe 1.4 §3.1).
 const REG_CAP: u64 = 0x00;
@@ -36,9 +30,12 @@ const REG_ACQ: u64 = 0x30;
 const DOORBELL_BASE: u64 = 0x1000;
 
 const CC_EN: u32 = 1 << 0;
+const CC_SHN_NORMAL: u32 = 1 << 14;
 /// 64-byte submission entries (2^6) and 16-byte completion entries (2^4).
 const CC_IOSQES_IOCQES: u32 = (6 << 16) | (4 << 20);
 const CSTS_RDY: u32 = 1 << 0;
+const CSTS_SHST_MASK: u32 = 3 << 2;
+const CSTS_SHST_COMPLETE: u32 = 2 << 2;
 
 // Admin opcodes.
 const ADMIN_CREATE_SQ: u32 = 0x01;
@@ -85,15 +82,19 @@ const PCI_CMD_MEM_SPACE: u16 = 1 << 1;
 const PCI_CMD_BUS_MASTER: u16 = 1 << 2;
 
 unsafe extern "C" {
-    fn narf_register_pci_driver(
+    fn narf_register_pci_class_driver(
         name: *const u8,
         name_len: usize,
-        vendor: u16,
-        device: u16,
+        class: u8,
+        subclass: u8,
+        prog_if: u8,
         probe: usize,
     ) -> i32;
     fn narf_printk(ptr: *const u8, len: usize) -> i32;
+    fn narf_pci_prepare_probe(dev: u64) -> i32;
     fn narf_pci_enable(dev: u64, cmd_bits: u16) -> i32;
+    fn narf_pci_register_remove(dev: u64, callback: usize, cookie: u64) -> i32;
+    fn narf_pci_register_shutdown(dev: u64, callback: usize, cookie: u64) -> i32;
     fn narf_bar_map(dev: u64, bar_idx: u8) -> u64;
     fn narf_mmio_read32(dev: u64, bar: u64, off: u64, out: *mut u32) -> i32;
     fn narf_mmio_write32(dev: u64, bar: u64, off: u64, value: u32) -> i32;
@@ -106,6 +107,7 @@ unsafe extern "C" {
         timeout_ns: u64,
     ) -> i32;
     fn narf_dma_alloc(dev: u64, len: usize) -> u64;
+    fn narf_dma_retain_on_teardown(dev: u64, retain: u32) -> i32;
     fn narf_dma_addr(dev: u64, dma: u64, off: u64, out: *mut u64) -> i32;
     fn narf_dma_write(dev: u64, dma: u64, off: u64, src: *const u8, len: usize) -> i32;
     fn narf_dma_read(dev: u64, dma: u64, off: u64, dst: *mut u8, len: usize) -> i32;
@@ -174,6 +176,8 @@ struct Controller {
     page1_addr: AtomicU64,
     prp_list_addr: AtomicU64,
     lba_size: AtomicU32,
+    reset_waits: AtomicU32,
+    dma_published: AtomicBool,
     /// Serialises commands; the kernel already serialises requests per disk,
     /// so this only guards against a probe racing its own first request.
     busy: AtomicBool,
@@ -192,6 +196,8 @@ impl Controller {
             page1_addr: AtomicU64::new(0),
             prp_list_addr: AtomicU64::new(0),
             lba_size: AtomicU32::new(0),
+            reset_waits: AtomicU32::new(1),
+            dma_published: AtomicBool::new(false),
             busy: AtomicBool::new(false),
             ready: AtomicBool::new(false),
         }
@@ -200,7 +206,7 @@ impl Controller {
 
 /// Module builds have no allocator. Slots are never recycled while module
 /// text is live, so a stale cookie cannot reach a newer controller.
-const MAX_CONTROLLERS: usize = 4;
+const MAX_CONTROLLERS: usize = 16;
 static CONTROLLERS: [Controller; MAX_CONTROLLERS] = [const { Controller::new() }; MAX_CONTROLLERS];
 
 /// Zeroes for clearing queue memory (in `.rodata`; a stack array would
@@ -240,9 +246,13 @@ fn mmio_write64(dev: u64, bar: u64, off: u64, value: u64) -> Result<(), i32> {
 /// Wait for `CSTS.RDY == expected` for up to `waits` seconds.
 fn wait_ready(dev: u64, bar: u64, expected: bool, waits: u32) -> Result<(), i32> {
     let want = if expected { CSTS_RDY } else { 0 };
+    wait_status(dev, bar, CSTS_RDY, want, waits)
+}
+
+fn wait_status(dev: u64, bar: u64, mask: u32, expected: u32, waits: u32) -> Result<(), i32> {
     for _ in 0..waits {
         // SAFETY: CSTS is a read-only status register.
-        match unsafe { narf_mmio_wait32(dev, bar, REG_CSTS, CSTS_RDY, want, WAIT_NS) } {
+        match unsafe { narf_mmio_wait32(dev, bar, REG_CSTS, mask, expected, WAIT_NS) } {
             0 => return Ok(()),
             ETIMEDOUT => continue,
             rc => return Err(rc),
@@ -405,10 +415,11 @@ fn bring_up(ctrl: &Controller, dev: u64, bar: u64) -> Result<(u32, u64, u32, boo
     let waits = ((cap_lo >> 24) & 0xFF).div_ceil(2).max(1) + 1;
     let stride = 4u64 << (cap_hi & 0xF);
     let mqes = (cap_lo & 0xFFFF) + 1;
-    if mqes < QUEUE_DEPTH || (cap_hi >> 5) & 1 == 0 {
-        // Too shallow, or no NVM command set (CAP.CSS bit 0 = bit 37).
+    if mqes < QUEUE_DEPTH || (cap_hi >> 5) & 1 == 0 || (cap_hi >> 16) & 0xF != 0 {
+        // This queue layout requires NVM commands and 4 KiB pages.
         return Err(ENODEV);
     }
+    ctrl.reset_waits.store(waits, Ordering::Relaxed);
 
     // Reset: clear CC.EN and wait for CSTS.RDY to drop.
     mmio_write(dev, bar, REG_CC, 0)?;
@@ -465,6 +476,12 @@ fn bring_up(ctrl: &Controller, dev: u64, bar: u64) -> Result<(u32, u64, u32, boo
 
     // Admin queue, then enable (NVM command set, 4 KiB pages, round robin).
     let depth = QUEUE_DEPTH - 1;
+    // SAFETY: retain before exposing queue addresses to this controller.
+    let retain = unsafe { narf_dma_retain_on_teardown(dev, 1) };
+    if retain != 0 {
+        return Err(retain);
+    }
+    ctrl.dma_published.store(true, Ordering::Release);
     mmio_write(dev, bar, REG_AQA, (depth << 16) | depth)?;
     mmio_write64(dev, bar, REG_ASQ, dma_addr(dev, admin_sq, 0)?)?;
     mmio_write64(dev, bar, REG_ACQ, dma_addr(dev, admin_cq, 0)?)?;
@@ -525,8 +542,10 @@ fn bring_up(ctrl: &Controller, dev: u64, bar: u64) -> Result<(u32, u64, u32, boo
     let capacity = dma_read_u64(dev, data, 0)?;
     let flbas = dma_read_u8(dev, data, 26)?;
     let format = u64::from((flbas & 0xF) | ((flbas >> 1) & 0x30));
-    let lbads = dma_read_u8(dev, data, 128 + 4 * format + 2)?;
-    if capacity == 0 || !(9..=12).contains(&lbads) {
+    let lbaf = 128 + 4 * format;
+    let metadata = dma_read_u8(dev, data, lbaf)? | dma_read_u8(dev, data, lbaf + 1)?;
+    let lbads = dma_read_u8(dev, data, lbaf + 2)?;
+    if capacity == 0 || metadata != 0 || !(9..=12).contains(&lbads) {
         return Err(ENODEV);
     }
     let lba_size = 1u32 << lbads;
@@ -609,7 +628,12 @@ extern "C" fn on_request(cookie: u64, request: u64, op: u32, lba: u64, count: u3
     {
         return EBUSY;
     }
-    let rc = match run_request(ctrl, request, op, lba, count) {
+    let result = if ctrl.ready.load(Ordering::Acquire) {
+        run_request(ctrl, request, op, lba, count)
+    } else {
+        Err(ENODEV)
+    };
+    let rc = match result {
         Ok(()) => 0,
         Err(rc) => {
             if rc == ETIMEDOUT {
@@ -702,16 +726,63 @@ fn reserve(dev: u64) -> Result<usize, i32> {
     Err(ENOSPC)
 }
 
-/// C-ABI probe thunk.
-extern "C" fn probe_c(dev: u64, _reserved: u64) -> i32 {
-    let slot = match reserve(dev) {
-        Ok(slot) => slot,
-        Err(rc) => return rc,
-    };
-    let Some(ctrl) = CONTROLLERS.get(slot) else {
-        return ENOSPC;
-    };
+fn stop_controller(ctrl: &Controller, shutdown: bool) -> Result<(), i32> {
+    let ready = ctrl.ready.swap(false, Ordering::AcqRel);
+    if !ctrl.dma_published.load(Ordering::Acquire) {
+        return Ok(());
+    }
+    if ctrl
+        .busy
+        .compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed)
+        .is_err()
+    {
+        // Teardown retains the DMA buffers if an in-flight command
+        // prevented us from establishing a terminal hardware state.
+        return Err(EBUSY);
+    }
+    let dev = ctrl.dev.load(Ordering::Relaxed);
+    let bar = ctrl.bar.load(Ordering::Relaxed);
+    let waits = ctrl.reset_waits.load(Ordering::Relaxed);
+    let result = (|| {
+        let shutdown_result = if shutdown && ready {
+            mmio_write(dev, bar, REG_CC, CC_EN | CC_IOSQES_IOCQES | CC_SHN_NORMAL).and_then(|()| {
+                wait_status(dev, bar, CSTS_SHST_MASK, CSTS_SHST_COMPLETE, waits.min(5))
+            })
+        } else {
+            Ok(())
+        };
+        mmio_write(dev, bar, REG_CC, 0)?;
+        wait_ready(dev, bar, false, waits)?;
+        // SAFETY: the controller acknowledged disable before this handoff.
+        let rc = unsafe { narf_dma_retain_on_teardown(dev, 0) };
+        if rc != 0 {
+            return Err(rc);
+        }
+        ctrl.dma_published.store(false, Ordering::Release);
+        shutdown_result
+    })();
+    ctrl.busy.store(false, Ordering::Release);
+    result
+}
+
+extern "C" fn remove(cookie: u64) -> i32 {
+    CONTROLLERS.get(cookie as usize).map_or(ENODEV, |ctrl| {
+        stop_controller(ctrl, false).map_or_else(|rc| rc, |()| 0)
+    })
+}
+
+extern "C" fn shutdown(cookie: u64, _state: u32) -> i32 {
+    CONTROLLERS.get(cookie as usize).map_or(ENODEV, |ctrl| {
+        stop_controller(ctrl, true).map_or_else(|rc| rc, |()| 0)
+    })
+}
+
+fn probe(ctrl: &Controller, slot: usize, dev: u64) -> i32 {
     // SAFETY: kernel export; `dev` is the call-gated token of this probe.
+    if unsafe { narf_pci_prepare_probe(dev) } != 0 {
+        return EIO;
+    }
+    // SAFETY: the prepared context exclusively owns this function.
     if unsafe { narf_pci_enable(dev, PCI_CMD_MEM_SPACE | PCI_CMD_BUS_MASTER) } != 0 {
         return EIO;
     }
@@ -729,6 +800,15 @@ extern "C" fn probe_c(dev: u64, _reserved: u64) -> i32 {
         }
     };
     ctrl.lba_size.store(lba_size, Ordering::Relaxed);
+    // SAFETY: the callbacks are retained by the owner of this probe token.
+    if unsafe { narf_pci_register_remove(dev, remove as *const () as usize, slot as u64) } != 0 {
+        return EIO;
+    }
+    // SAFETY: this shutdown callback has the same lifetime as the remove callback.
+    if unsafe { narf_pci_register_shutdown(dev, shutdown as *const () as usize, slot as u64) } != 0
+    {
+        return EIO;
+    }
     ctrl.ready.store(true, Ordering::Release);
 
     let flags = if volatile_cache {
@@ -737,20 +817,23 @@ extern "C" fn probe_c(dev: u64, _reserved: u64) -> i32 {
         0
     };
     let geometry = [u64::from(lba_size), capacity, u64::from(max_blocks), flags];
-    // `nvme<N>n1`: the first free controller number, 0..=9.
-    let mut name = *b"nvme0n1";
+    let mut name = *b"nvme00n1";
     let mut rc = EEXIST;
-    for n in 0..10u8 {
-        if let Some(digit) = name.get_mut(4) {
-            *digit = b'0' + n;
-        }
+    let mut name_len = 0;
+    for n in 0..MAX_CONTROLLERS as u8 {
+        name = if n < 10 {
+            [b'n', b'v', b'm', b'e', b'0' + n, b'n', b'1', 0]
+        } else {
+            [b'n', b'v', b'm', b'e', b'1', b'0' + n - 10, b'n', b'1']
+        };
+        name_len = if n < 10 { 7 } else { 8 };
         // SAFETY: `name` and `geometry` are live locals; `on_request` stays
         // mapped until the kernel retires this module's disks at unload.
         rc = unsafe {
             narf_blk_register(
                 dev,
                 name.as_ptr(),
-                name.len(),
+                name_len,
                 geometry.as_ptr(),
                 on_request as usize,
                 slot as u64,
@@ -766,16 +849,48 @@ extern "C" fn probe_c(dev: u64, _reserved: u64) -> i32 {
         return rc;
     }
     log(b"nvme(.ko): polled controller live, registered ");
-    log(&name);
+    if let Some(name) = name.get(..name_len) {
+        log(name);
+    }
     log(b"\n");
     0
 }
 
-/// Register the QEMU NVMe match through the kernel ABI.
-pub fn register() {
-    const NAME: &[u8] = b"nvme-qemu";
+extern "C" fn probe_c(dev: u64, _reserved: u64) -> i32 {
+    let slot = match reserve(dev) {
+        Ok(slot) => slot,
+        Err(rc) => return rc,
+    };
+    let Some(ctrl) = CONTROLLERS.get(slot) else {
+        return ENOSPC;
+    };
+    let rc = probe(ctrl, slot, dev);
+    if rc != 0 {
+        let _ = stop_controller(ctrl, false);
+        ctrl.bar.store(0, Ordering::Relaxed);
+        ctrl.dma_published.store(false, Ordering::Relaxed);
+        ctrl.dev.store(0, Ordering::Release);
+    }
+    rc
+}
+
+pub fn register() -> i32 {
+    const NAME: &[u8] = b"nvme-module";
     // SAFETY: `NAME` is 'static; `probe_c` is a valid extern "C" fn.
     unsafe {
-        narf_register_pci_driver(NAME.as_ptr(), NAME.len(), VENDOR, DEVICE, probe_c as usize);
+        narf_register_pci_class_driver(
+            NAME.as_ptr(),
+            NAME.len(),
+            0x01,
+            0x08,
+            0x02,
+            probe_c as *const () as usize,
+        )
+    }
+}
+
+pub fn exit() {
+    for ctrl in &CONTROLLERS {
+        let _ = stop_controller(ctrl, true);
     }
 }

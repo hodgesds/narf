@@ -160,10 +160,12 @@ pub fn register_late_firmware_initcalls() {
     #[cfg(feature = "realtek")]
     {
         use narf_init::{InitResult, Stage};
+        #[cfg(not(feature = "rtl8127-module-only"))]
         narf_init::register(Stage::Late, "rtl8127-phy-firmware", || {
             narf_drivers_net_realtek::configure_rtl8127_phy_late();
             InitResult::Ok
         });
+        #[cfg(not(feature = "rtl8125-module-only"))]
         narf_init::register(Stage::Late, "rtl8125-phy-firmware", || {
             narf_drivers_net_realtek::configure_rtl8125_phy_late();
             InitResult::Ok

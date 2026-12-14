@@ -321,6 +321,40 @@ kernel_abi! {
         unsafe { narf_bus::register_module_pci_driver(owner, name, vendor, device, probe) }
     }
 
+    /// Register a loadable PCI driver for one exact class, subclass and
+    /// programming interface. The probe receives the same owner-scoped
+    /// device context as a vendor/device match.
+    ///
+    /// # Safety
+    /// `name` must point to `name_len` readable bytes for this call, and
+    /// `probe` must be a module probe callback that stays mapped while
+    /// the registration is live.
+    requires narf_capabilities::CapKind::BusDevice;
+    fn narf_register_pci_class_driver(
+        name: *const u8,
+        name_len: usize,
+        class: u8,
+        subclass: u8,
+        prog_if: u8,
+        probe: usize,
+    ) -> i32 {
+        if name.is_null() || name_len == 0 || probe == 0 {
+            return -22;
+        }
+        // SAFETY: the caller supplies a readable name for this call.
+        let bytes = unsafe { core::slice::from_raw_parts(name, name_len) };
+        let Ok(name) = core::str::from_utf8(bytes) else {
+            return -22;
+        };
+        let owner = crate::symbols::current_init_id().0;
+        // SAFETY: the module keeps the callback mapped until its match retires.
+        unsafe {
+            narf_bus::driver_match::register_module_pci_class_driver(
+                owner, name, class, subclass, prog_if, probe,
+            )
+        }
+    }
+
     /// Register a USB class-driver match for this module. `match_flags`
     /// selects which fields are compared, as Linux `usb_device_id`:
     /// bit 0 `(idVendor, idProduct)`, bit 1 interface class, bit 2 interface

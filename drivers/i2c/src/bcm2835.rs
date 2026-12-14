@@ -29,14 +29,17 @@
 //!   as two transfers with a STOP between, which some register-
 //!   addressed devices tolerate and some do not. Flagged, not
 //!   hidden: callers needing atomicity must not rely on it here.
-//! - Clock rate: `clocks` and `clock-frequency` are parsed and
-//!   recorded, but there is no clock framework to read the core
-//!   clock rate from (#1052), so the probe cannot compute `DIV`.
-//!   The firmware-programmed divider is left in place (the same
-//!   posture as the PL011 console and SDHCI DT probes). When a
-//!   core rate is known, [`BcmI2c::with_core_clock`] programs
-//!   `DIV` from it; `DEL`/`CLKT` timing derivation from the core
-//!   rate is not modelled and those registers are left alone.
+//! - Clock rate: the probe resolves `clocks` through the clock
+//!   framework (#1052), prepare/enables it, and when the
+//!   provider states a core rate and the node declares
+//!   `clock-frequency`, programs `DIV` from both
+//!   ([`BcmI2c::with_core_clock`]). On the Pi 4 the provider is
+//!   the CPRMAN, which has no clock provider yet, so resolution
+//!   defers and the firmware-programmed divider is left in place
+//!   (the same posture as the PL011 console and SDHCI DT
+//!   probes) — no core rate is invented. `DEL`/`CLKT` timing
+//!   derivation from the core rate is not modelled and those
+//!   registers are left alone.
 //! - Interrupts: parsed and recorded, not bound; transfers poll.
 //! - 10-bit addressing, DMA, and the BSC slave mode.
 
@@ -249,6 +252,10 @@ fn parse_props(
 pub struct BcmI2c<R: BcmRegs> {
     name: String,
     regs: R,
+    /// The resolved core clock, held prepared/enabled for the
+    /// life of the adapter; `None` when resolution deferred
+    /// (Pi 4 CPRMAN) and the firmware divider stands.
+    clock: Option<narf_clk::Clock>,
     /// Serialises transfers; held only across polled register
     /// work, never across an await.
     lock: IrqSafeSpinLock<()>,
@@ -259,6 +266,7 @@ impl<R: BcmRegs> BcmI2c<R> {
         let bus = Self {
             name,
             regs,
+            clock: None,
             lock: IrqSafeSpinLock::new(()),
         };
         bus.reset();
@@ -275,6 +283,12 @@ impl<R: BcmRegs> BcmI2c<R> {
         let bus = Self::new(name, regs);
         bus.regs.write32(REG_DIV, divider);
         Some(bus)
+    }
+
+    /// The resolved core clock held by this adapter, when the
+    /// probe's clock-framework resolution succeeded.
+    pub fn clock(&self) -> Option<&narf_clk::Clock> {
+        self.clock.as_ref()
     }
 
     /// Disable interrupts, clear the FIFO, enable the controller:
@@ -423,8 +437,42 @@ fn dt_probe(blob: &'static [u8], path: &str) -> Result<(), narf_bus::ProbeError>
     // SAFETY: region.va() is the live mapping just made; the
     // mapping is cache-owned and outlives the registered bus.
     let regs = unsafe { MmioRegs::new(region.va()) };
-    let bus = Arc::new(BcmI2c::new(String::from(path), regs));
-    crate::registry::register_unique(bus);
+    // Clock framework (#1052): register the tree's fixed clocks,
+    // then resolve this node's core clock. Deferred (the Pi 4
+    // CPRMAN has no provider yet) or a provider that cannot
+    // state a rate leaves the firmware divider in place.
+    narf_clk::register_dt_fixed_clocks(blob);
+    let clock = node.clock.and_then(|(phandle, specifier)| {
+        let clock = narf_clk::lookup_recorded(phandle, specifier).ok()?;
+        clock.prepare_enable().ok()?;
+        Some(clock)
+    });
+    let core_hz = clock
+        .as_ref()
+        .and_then(|clock| clock.rate().ok())
+        .filter(|&rate| rate != 0 && rate <= u64::from(u32::MAX))
+        .map(|rate| rate as u32);
+    // Program DIV only when both rates are known and the
+    // divider fits; otherwise the firmware divider stands.
+    let program_div = match (core_hz, node.clock_frequency) {
+        (Some(core_hz), Some(bus_hz)) => divider_for(core_hz, bus_hz).is_some(),
+        _ => false,
+    };
+    let mut bus = if program_div {
+        // Both rates checked above; with_core_clock re-derives
+        // the same divider, so it cannot refuse here.
+        BcmI2c::with_core_clock(
+            String::from(path),
+            regs,
+            core_hz.unwrap_or(0),
+            node.clock_frequency.unwrap_or(0),
+        )
+        .expect("divider checked representable above")
+    } else {
+        BcmI2c::new(String::from(path), regs)
+    };
+    bus.clock = clock;
+    crate::registry::register_unique(Arc::new(bus));
     Ok(())
 }
 

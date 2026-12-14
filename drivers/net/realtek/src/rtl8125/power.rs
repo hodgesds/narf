@@ -1,6 +1,10 @@
-// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-License-Identifier: GPL-2.0-only
+// Copyright (c) 2002 ShuChen <shuchen@realtek.com.tw>
+// Copyright (c) 2003 - 2007 Francois Romieu <romieu@fr.zoreil.com>
+// Copyright (c) a lot of people too. Please respect their work.
 // SPDX-FileCopyrightText: NARF contributors
-// Linux driver family: drivers/net/ethernet/realtek/. See LICENSES.md.
+// Linux source: drivers/net/ethernet/realtek/r8169_main.c (v7.4-rc6).
+// Modified for NARF on 2026-12-13. See LICENSES.md.
 
 //! Linux r8169 down/up, rtlgen_resume, WoL and revision-specific PM.
 //! Control ownership spans the transition; no IRQ-off lock spans a wait.
@@ -279,8 +283,12 @@ impl RtlNic {
             .map_err(NicError::Phy)?;
         let gig = phy.mdio_read(9).map_err(NicError::Phy)?;
         phy.mdio_write(9, gig & !0x0300).map_err(NicError::Phy)?;
-        phy.phy_ocp_modify(0xa5d4, 1 << 7, 0)
-            .map_err(NicError::Phy)?;
+        phy.phy_ocp_modify(
+            0xa5d4,
+            super::control::multigig_advertisement(self.chip_kind, u32::MAX),
+            0,
+        )
+        .map_err(NicError::Phy)?;
         phy.mdio_write(0, 0x1200).map_err(NicError::Phy)
     }
     pub(super) fn initialize_management(&self) -> Result<(), NicError> {
@@ -328,8 +336,9 @@ impl RtlNic {
         if self.bus_power(5, 0)? == 0 {
             return Ok(());
         }
-        // Linux VER_61..66 LTR table; follow existing endpoint/parent policy.
-        for (addr, value) in [
+        // Linux v7.4-rc6 drivers/net/ethernet/realtek/r8169_main.c,
+        // rtl_enable_ltr. The VER_80 table was added on 2026-12-13.
+        let ltr_8125 = [
             (0xcdd0, 0x9003),
             (0xcdd2, 0x889c),
             (0xcdd8, 0x9003),
@@ -343,13 +352,39 @@ impl RtlNic {
             (0xcdee, 0x9003),
             (0xcdf0, 0x8c09),
             (0xcdf2, 0x9003),
-        ] {
+        ];
+        let ltr_8127 = [
+            (0xcdd0, 0x9003),
+            (0xcdd2, 0x8c09),
+            (0xcdd8, 0x9003),
+            (0xcdd4, 0x9003),
+            (0xcdda, 0x9003),
+            (0xcdd6, 0x9003),
+            (0xcddc, 0x9003),
+            (0xcde8, 0x887a),
+            (0xcdea, 0x9003),
+            (0xcdec, 0x8c09),
+            (0xcdee, 0x9003),
+            (0xcdf0, 0x8a62),
+            (0xcdf2, 0x9003),
+            (0xcdf4, 0x883e),
+            (0xcdf6, 0x9003),
+            (0xcdf8, 0x8849),
+            (0xcdfa, 0x9003),
+        ];
+        let ver80 = self.chip_kind == ChipKind::Rtl8127A;
+        let ltr: &[(u32, u16)] = if ver80 { &ltr_8127 } else { &ltr_8125 };
+        for &(addr, value) in ltr {
             phy.mac_ocp_write(addr, value).map_err(NicError::Phy)?;
         }
         for (addr, clear, set) in [
             (0xe034, 0, 0xc000),
             (0xe0a2, 0, 1),
-            (0xe032, 3, 0x4001),
+            (
+                0xe032,
+                if ver80 { 0 } else { 3 },
+                if ver80 { 0x4000 } else { 0x4001 },
+            ),
             (0xe094, 0xff00, 0),
             (0xe092, 0xff, 4),
         ] {
@@ -361,7 +396,14 @@ impl RtlNic {
         }
         // SAFETY: start_hardware holds the config write window and control gate.
         unsafe {
-            self.mmio.write8(0x53, self.mmio.read8(0x53) | 0x80);
+            if ver80 {
+                self.mmio.write8(
+                    REG_INT_CFG0_8125,
+                    self.mmio.read8(REG_INT_CFG0_8125) | INT_CFG0_CLKREQEN,
+                );
+            } else {
+                self.mmio.write8(0x53, self.mmio.read8(0x53) | 0x80);
+            }
             self.mmio.write8(0x56, self.mmio.read8(0x56) | 1);
         }
         Ok(())

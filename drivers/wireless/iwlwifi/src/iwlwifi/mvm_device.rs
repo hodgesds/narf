@@ -1031,8 +1031,11 @@ impl Device {
         // configuration: an associated station enters D3; an idle one makes
         // `__iwl_mvm_suspend` return 1 (no net-detect) and falls through to
         // the ordinary quiesce/stop below. A D3 entry failure aborts suspend.
-        // Freeze never arms WoWLAN or net-detect.
-        let wake = if wow_allowed {
+        // Freeze never arms WoWLAN or net-detect; neither does an
+        // rfkill-blocked radio (including the net-detect wake).
+        let wake = if wow_allowed
+            && narf_wireless::rfkill::wowlan_arm_allowed(WirelessNetIface::wiphy_id(self))
+        {
             self.wowlan_capable.as_ref().and_then(|api| {
                 let config = self.wowlan.lock();
                 let mut wake = super::mvm_d3::Wake::from_config(config.as_ref()?, api).ok()?;

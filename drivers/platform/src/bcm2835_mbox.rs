@@ -29,10 +29,13 @@
 //! whose bus address rides in the upper 28 bits of the message).
 //! This module carries both halves in one place, in the shape the
 //! consumers need next: framebuffer allocation/mode-set and
-//! firmware clock rate query/set. It does not build the clock
-//! framework (#1052): [`ClockId`] + the clock tags are the
-//! firmware-provider half that framework will plug into, nothing
-//! more. The SDHCI DT probe deliberately does not depend on this
+//! firmware clock rate query/set. [`FirmwareClockProvider`] is
+//! the clock-framework (#1052) provider over those tags: a
+//! consumer clock whose specifier is a [`ClockId`] reads and
+//! sets its rate through the firmware. It is not registered
+//! live yet — registration needs the DMA-coherent property
+//! buffer below — so Pi consumers still defer on the CPRMAN.
+//! The SDHCI DT probe deliberately does not depend on this
 //! (firmware leaves the EMMC2 clock running; divider from
 //! CAPABILITIES), and the PL011 console keeps the firmware's line
 //! settings, so nothing at boot blocks on a mailbox transaction.
@@ -55,9 +58,10 @@
 //!   exposes the config bit Linux's startup/shutdown write, but
 //!   the probe does not enable it until an IRQ consumer exists.
 //! - The UART clock rate. Whether Pi 4 UARTCLK is 48 MHz or
-//!   54 MHz stays unresolved in this slice: nothing here hardcodes
-//!   either value. [`ClockId::Uart`] + `GET_CLOCK_RATE` is how a
-//!   later slice asks the firmware instead of guessing.
+//!   54 MHz stays unresolved: nothing here hardcodes either
+//!   value. [`ClockId::Uart`] through [`FirmwareClockProvider`]
+//!   (`GET_CLOCK_RATE`) is how the firmware gets asked instead
+//!   of guessing, once the provider can register live.
 //! - Tags beyond framebuffer + clock rate (board serial/MAC,
 //!   power domains, temperature, voltage). The tag buffer
 //!   builder/parser is generic, so they are additions, not
@@ -913,6 +917,77 @@ fn parse_dt_node(
         interrupt_cells: raw.len() / 4,
         firmware_linked: false,
     })
+}
+
+/// The firmware property transaction seam a
+/// [`FirmwareClockProvider`] runs over: one clock-rate query or
+/// set per call, answered by the VideoCore. The live
+/// implementation needs a DMA-coherent property buffer and its
+/// bus address (module docs), which do not exist yet, so today
+/// this is implemented by fixture transports in tests; the
+/// provider logic above it is the production shape.
+pub trait FirmwareClockTransport: Send + Sync {
+    /// `GET_CLOCK_RATE` for `clock`: the rate in Hz the
+    /// firmware reports.
+    fn get_clock_rate(&self, clock: ClockId) -> Result<u32, Error>;
+    /// `SET_CLOCK_RATE` for `clock`: the rate in Hz the
+    /// firmware actually set.
+    fn set_clock_rate(&self, clock: ClockId, rate_hz: u32) -> Result<u32, Error>;
+}
+
+/// Clock-framework provider over the firmware clock tags
+/// (Linux `clk-raspberrypi.c`): the specifier cell is a
+/// [`ClockId`], rate query/set are mailbox property
+/// transactions, and there is no gate — firmware clocks are
+/// always running, so prepare/enable keep the framework
+/// defaults. `SET_CLOCK_RATE` always passes skip-turbo, as the
+/// Linux driver does (turbo would move several clocks at once).
+pub struct FirmwareClockProvider<T: FirmwareClockTransport> {
+    transport: T,
+}
+
+impl<T: FirmwareClockTransport> FirmwareClockProvider<T> {
+    pub fn new(transport: T) -> Self {
+        Self { transport }
+    }
+
+    fn clock_id(specifier: &[u32]) -> Result<ClockId, narf_clk::ClockError> {
+        specifier
+            .first()
+            .and_then(|&raw| ClockId::from_raw(raw))
+            .ok_or(narf_clk::ClockError::InvalidSpecifier)
+    }
+}
+
+impl<T: FirmwareClockTransport> core::fmt::Debug for FirmwareClockProvider<T> {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("FirmwareClockProvider")
+            .finish_non_exhaustive()
+    }
+}
+
+impl<T: FirmwareClockTransport> narf_clk::ClockProvider for FirmwareClockProvider<T> {
+    fn rate(&self, specifier: &[u32]) -> Result<u64, narf_clk::ClockError> {
+        let clock = Self::clock_id(specifier)?;
+        let rate_hz = self
+            .transport
+            .get_clock_rate(clock)
+            .map_err(|_| narf_clk::ClockError::Hardware)?;
+        if rate_hz == 0 {
+            return Err(narf_clk::ClockError::RateUnknown);
+        }
+        Ok(u64::from(rate_hz))
+    }
+
+    fn set_rate(&self, specifier: &[u32], rate_hz: u64) -> Result<u64, narf_clk::ClockError> {
+        let clock = Self::clock_id(specifier)?;
+        let rate_hz = u32::try_from(rate_hz).map_err(|_| narf_clk::ClockError::Unsupported)?;
+        let achieved = self
+            .transport
+            .set_clock_rate(clock, rate_hz)
+            .map_err(|_| narf_clk::ClockError::Hardware)?;
+        Ok(u64::from(achieved))
+    }
 }
 
 static BOUND: IrqSafeSpinLock<Option<Mailbox<Mmio>>> = IrqSafeSpinLock::new(None);

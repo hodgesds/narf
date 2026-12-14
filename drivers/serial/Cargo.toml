@@ -21,9 +21,11 @@ narf-acpi         = { path = "../../acpi" }
 narf-aml          = { path = "../../aml" }
 narf-memory       = { path = "../../memory" }
 narf-init         = { path = "../../init" }
+narf-input        = { path = "../../input" }
 narf-console      = { path = "../../console" }
 narf-interrupts   = { path = "../../interrupts" }
 narf-firmware-fdt = { path = "../../firmware/fdt" }
+narf-clk          = { path = "../../clk" }
 narf-kernel-test  = { path = "../../verification/kernel-test" }
 
 [features]

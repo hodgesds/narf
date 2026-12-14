@@ -93,6 +93,7 @@ narf-accel           = { path = "../accel" }
 narf-tpm             = { path = "../tpm" }
 narf-i3c             = { path = "../i3c" }
 narf-pwm             = { path = "../pwm" }
+narf-clk             = { path = "../clk" }
 narf-drivers-pwm-lpss = { path = "../drivers/pwm-lpss" }
 narf-drivers-leds      = { path = "../drivers/leds" }
 narf-drivers-backlight = { path = "../drivers/backlight" }
@@ -376,6 +377,7 @@ kernel-test  = [
     "narf-drivers-i2c/kernel-test",
     "narf-drivers-gpio/kernel-test",
     "narf-pwm/kernel-test",
+    "narf-clk/kernel-test",
     "narf-drivers-pwm-lpss/kernel-test",
     "narf-drivers-leds/kernel-test",
     "narf-drivers-backlight/kernel-test",

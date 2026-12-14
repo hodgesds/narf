@@ -621,7 +621,10 @@ fn with_test_nic(check: impl FnOnce(super::RtlNic) -> TestResult) -> TestResult 
         chip_kind: ChipKind::Rtl8125A,
         mtu: IrqSafeSpinLock::new(1500),
         wol_opts: IrqSafeSpinLock::new(crate::features::WolOpts::NONE),
-        policy: IrqSafeSpinLock::new(super::control::Policy::new([2, 0, 0, 0, 0, 1])),
+        policy: IrqSafeSpinLock::new(super::control::Policy::new(
+            [2, 0, 0, 0, 0, 1],
+            ChipKind::Rtl8125A,
+        )),
         counter_dma: None,
         link_up: false,
         suspended: AtomicBool::new(false),
