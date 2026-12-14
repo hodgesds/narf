@@ -34,6 +34,29 @@ pub struct NsIds {
     pub eui64: Option<[u8; 8]>,
     pub nguid: Option<[u8; 16]>,
     pub uuid: Option<[u8; 16]>,
+    /// Command Set Identifier from the CSI descriptor (NIDT 4), when
+    /// the controller reported one: [`CSI_NVM`], [`CSI_KV`] or
+    /// [`CSI_ZONED`]. `None` = no descriptor (pre-1.3 controller, or
+    /// the descriptor read failed) — treated as NVM, as Linux
+    /// `nvme_identify_ns_descs` defaults `ids.csi` to NVM.
+    pub csi: Option<u8>,
+}
+
+/// CSI values (NVMe Base Spec, Command Set Identifier): the NVM
+/// command set this driver speaks.
+pub const CSI_NVM: u8 = 0x00;
+/// Key Value command set — not a block device.
+pub const CSI_KV: u8 = 0x01;
+/// Zoned Namespace command set — sequential-write zones; registering
+/// it as a plain random-write block device would corrupt its write
+/// pointer discipline, so it is skipped until ZNS support lands
+/// (Linux registers it zoned, `nvme_update_zone_info`).
+pub const CSI_ZONED: u8 = 0x02;
+
+/// Whether a namespace with these ids may be registered as a plain
+/// NVM block device.
+pub fn csi_is_nvm(ids: &NsIds) -> bool {
+    matches!(ids.csi, None | Some(CSI_NVM))
 }
 
 fn nonzero<const N: usize>(b: &[u8]) -> Option<[u8; N]> {
@@ -53,6 +76,7 @@ pub fn ids_from_identify_ns(id_ns: &[u8]) -> NsIds {
         nguid: id_ns.get(104..120).and_then(nonzero::<16>),
         eui64: id_ns.get(120..128).and_then(nonzero::<8>),
         uuid: None,
+        csi: None,
     }
 }
 
@@ -60,6 +84,7 @@ pub fn ids_from_identify_ns(id_ns: &[u8]) -> NsIds {
 const NIDT_EUI64: u8 = 1;
 const NIDT_NGUID: u8 = 2;
 const NIDT_UUID: u8 = 3;
+const NIDT_CSI: u8 = 4;
 
 /// Decode a Namespace Identification Descriptor list (Identify CNS 0x03)
 /// into `ids`, overriding what Identify Namespace reported. Mirrors Linux
@@ -82,8 +107,9 @@ pub fn apply_ns_descriptors(list: &[u8], ids: &mut NsIds) {
             (NIDT_EUI64, 8) => ids.eui64 = nonzero::<8>(nid).or(ids.eui64),
             (NIDT_NGUID, 16) => ids.nguid = nonzero::<16>(nid).or(ids.nguid),
             (NIDT_UUID, 16) => ids.uuid = nonzero::<16>(nid).or(ids.uuid),
-            (NIDT_EUI64 | NIDT_NGUID | NIDT_UUID, _) => break,
-            // CSI and later types: skip.
+            (NIDT_CSI, 1) => ids.csi = Some(nid[0]),
+            (NIDT_EUI64 | NIDT_NGUID | NIDT_UUID | NIDT_CSI, _) => break,
+            // Later types: skip.
             _ => {}
         }
         pos += 4 + nidl;
@@ -114,6 +140,9 @@ pub enum NsSkip {
     ZeroCapacity,
     /// LBA format NARF cannot drive (Linux registers a zero-capacity disk).
     UnusableFormat,
+    /// Non-NVM command set (ZNS/KV): not registered as a plain block
+    /// device until its command set is implemented.
+    UnsupportedCsi,
 }
 
 /// Decide whether an Identify Namespace page describes a namespace to

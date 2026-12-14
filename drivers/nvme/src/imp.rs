@@ -4425,6 +4425,18 @@ fn scan_namespaces(
                 Err(_) => {}
             }
         }
+        if !ns::csi_is_nvm(&info.ids) {
+            // ZNS/KV namespace: no plain block registration (see
+            // `ns::CSI_ZONED`); a zoned device driven random-write
+            // would violate its sequential-write requirement.
+            let _ = writeln!(
+                narf_console::Writer,
+                "nvme: nsid {nsid} skipped: {:?} (csi {:?})",
+                ns::NsSkip::UnsupportedCsi,
+                info.ids.csi
+            );
+            continue;
+        }
         out.push(info);
     }
     drop(page);

@@ -506,6 +506,25 @@ fn smoke_nvme_namespace_scan_decode() -> TestResult {
     if ids.eui64 != Some([9; 8]) || ids.nguid != Some([8; 16]) || ids.uuid != Some([7; 16]) {
         return TestResult::Fail("descriptor list decode wrong");
     }
+    if ids.csi != Some(ns::CSI_NVM) || !ns::csi_is_nvm(&ids) {
+        return TestResult::Fail("CSI descriptor decode wrong");
+    }
+    // A zoned (CSI=2) or KV (CSI=1) namespace must not register as a
+    // plain block device; no descriptor defaults to NVM.
+    for csi in [ns::CSI_KV, ns::CSI_ZONED] {
+        let mut zlist = vec![0u8; 64];
+        zlist[0] = 4; // NIDT CSI
+        zlist[1] = 1;
+        zlist[4] = csi;
+        let mut zids = NsIds::default();
+        ns::apply_ns_descriptors(&zlist, &mut zids);
+        if zids.csi != Some(csi) || ns::csi_is_nvm(&zids) {
+            return TestResult::Fail("non-NVM CSI accepted as plain namespace");
+        }
+    }
+    if !ns::csi_is_nvm(&NsIds::default()) {
+        return TestResult::Fail("absent CSI must default to NVM");
+    }
     // A wrong-length descriptor ends the walk, keeping earlier ids.
     let mut bad = vec![0u8; 64];
     bad[0] = 3;
@@ -773,6 +792,7 @@ fn verdict_ns(nsid: u32, eui: u8) -> NamespaceInfo {
             eui64: Some([eui; 8]),
             nguid: None,
             uuid: None,
+            csi: None,
         },
     }
 }

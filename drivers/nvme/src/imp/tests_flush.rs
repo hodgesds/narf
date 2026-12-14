@@ -594,6 +594,7 @@ fn smoke_nvme_suspend_identity_match() -> TestResult {
             eui64: Some([1, 2, 3, 4, 5, 6, 7, 8]),
             nguid: None,
             uuid: None,
+            csi: None,
         },
     };
     let snap = super::SuspendSnapshot {
