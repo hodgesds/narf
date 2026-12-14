@@ -500,6 +500,7 @@ pub enum Errno {
     Enomem = 12,
     Eacces = 13,
     Efault = 14,
+    Ebusy = 16,
     Eexist = 17,
     Enodev = 19,
     Einval = 22,

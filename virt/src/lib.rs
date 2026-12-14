@@ -38,6 +38,11 @@
 //!   a CPU, refcounted, disabled on last release, teardown
 //!   and drained hotplug-offline; honest SVMDIS/no-SVM
 //!   refusal before any allocation.
+//! - `residency` (x86_64): `KVM_RUN` residency wiring —
+//!   the honest run gate (pin authority + XSAVE areas),
+//!   the production HSAVE allocator, and the per-run
+//!   checkout contract that keeps enable/entry/disable on
+//!   one pinned CPU until a preempt notifier exists.
 //! - `backend` (x86_64): the `KVM_RUN` wiring — SVM live
 //!   path (memslot→NPT sync, state sync, VMRUN loop, exit
 //!   translation incl. decoded MMIO), VMX exit translation
@@ -66,12 +71,12 @@
 //! What is NOT here: VMX entry wiring in the backend
 //! (VMLAUNCH lives in #3545; the backend's VMX entry is
 //! honest `ENOSYS` until it is wired through), in-kernel
-//! irqchip/PIT (P3b), the bridge driving `svm_cpu`
-//! acquire/release around vCPU residencies (the bridge
-//! now constructs a real SVM backend per vCPU on
-//! `KVM_CREATE_VCPU`, but `KVM_RUN` stays `ENOSYS` until
-//! that wiring plus migration rules land), the memory
-//! manager's pin authority, eventfd
+//! irqchip/PIT (P3b), guest entry itself (the bridge
+//! constructs a real SVM backend per vCPU on
+//! `KVM_CREATE_VCPU` and drives `svm_cpu` residency
+//! acquire/release around `KVM_RUN` checkout, but the run
+//! gate keeps `KVM_RUN` at `ENOSYS` until the memory
+//! manager's pin authority and XSAVE areas land), eventfd
 //! subsystem hookup, hardware validation. The devfs node
 //! is registered by the filesystem adapter above, visible
 //! only with a selectable backend. Nothing in this crate
@@ -90,6 +95,8 @@ pub mod clock;
 pub mod host;
 pub mod irq;
 pub mod memslot;
+#[cfg(target_arch = "x86_64")]
+pub mod residency;
 #[cfg(target_arch = "x86_64")]
 pub mod svm_cpu;
 pub mod vcpu;
