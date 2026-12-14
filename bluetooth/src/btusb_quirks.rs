@@ -143,6 +143,76 @@ pub const QUIRK_TABLE: &[QuirkMatch] = &[
         product: 0x9309,
         quirk: Quirk::QualcommWcn6855,
     }, // USI WCN6855 2.1 bring-up target
+    // Further WCN6855 module IDs from Linux btusb.c quirks_table
+    // (BTUSB_QCA_WCN6855 | BTUSB_WIDEBAND_SPEECH): QCNFA765-class
+    // modules enumerate under these OEM IDs and need the same DFU
+    // rampatch/NVM setup; without the quirk they bind generic HCI
+    // in ROM state (issue #3748).
+    QuirkMatch {
+        vendor: 0x0489,
+        product: 0xe0c7,
+        quirk: Quirk::QualcommWcn6855,
+    },
+    QuirkMatch {
+        vendor: 0x0489,
+        product: 0xe0c9,
+        quirk: Quirk::QualcommWcn6855,
+    },
+    QuirkMatch {
+        vendor: 0x0489,
+        product: 0xe0ca,
+        quirk: Quirk::QualcommWcn6855,
+    },
+    QuirkMatch {
+        vendor: 0x0489,
+        product: 0xe0cb,
+        quirk: Quirk::QualcommWcn6855,
+    },
+    QuirkMatch {
+        vendor: 0x0489,
+        product: 0xe0cc,
+        quirk: Quirk::QualcommWcn6855,
+    },
+    QuirkMatch {
+        vendor: 0x0489,
+        product: 0xe0ce,
+        quirk: Quirk::QualcommWcn6855,
+    },
+    QuirkMatch {
+        vendor: 0x0489,
+        product: 0xe0d0,
+        quirk: Quirk::QualcommWcn6855,
+    },
+    QuirkMatch {
+        vendor: 0x0489,
+        product: 0xe0d6,
+        quirk: Quirk::QualcommWcn6855,
+    },
+    QuirkMatch {
+        vendor: 0x0489,
+        product: 0xe0de,
+        quirk: Quirk::QualcommWcn6855,
+    },
+    QuirkMatch {
+        vendor: 0x0489,
+        product: 0xe0df,
+        quirk: Quirk::QualcommWcn6855,
+    },
+    QuirkMatch {
+        vendor: 0x0489,
+        product: 0xe0e3,
+        quirk: Quirk::QualcommWcn6855,
+    },
+    QuirkMatch {
+        vendor: 0x0cf3,
+        product: 0xe600,
+        quirk: Quirk::QualcommWcn6855,
+    },
+    QuirkMatch {
+        vendor: 0x28de,
+        product: 0x1401,
+        quirk: Quirk::QualcommWcn6855,
+    },
     // MediaTek MT7921 / MT7922. Linux matches vendor 0e8d with the
     // Bluetooth interface triple; its USB PID need not equal the chip ID.
     QuirkMatch {
@@ -304,6 +374,39 @@ impl VendorIdentity {
 mod selftest {
     use super::*;
     const _: () = assert!(QUIRK_TABLE.len() > 10);
+    // Every WCN6855 OEM ID above must resolve to the QCA quirk
+    // (issue #3748); a typo'd PID would silently bind generic.
+    const _: () = {
+        let ids: [(u16, u16); 13] = [
+            (0x0489, 0xe0c7),
+            (0x0489, 0xe0c9),
+            (0x0489, 0xe0ca),
+            (0x0489, 0xe0cb),
+            (0x0489, 0xe0cc),
+            (0x0489, 0xe0ce),
+            (0x0489, 0xe0d0),
+            (0x0489, 0xe0d6),
+            (0x0489, 0xe0de),
+            (0x0489, 0xe0df),
+            (0x0489, 0xe0e3),
+            (0x0cf3, 0xe600),
+            (0x28de, 0x1401),
+        ];
+        let mut i = 0;
+        while i < ids.len() {
+            let mut j = 0;
+            let mut found = false;
+            while j < QUIRK_TABLE.len() {
+                if QUIRK_TABLE[j].vendor == ids[i].0 && QUIRK_TABLE[j].product == ids[i].1 {
+                    found = matches!(QUIRK_TABLE[j].quirk, Quirk::QualcommWcn6855);
+                    break;
+                }
+                j += 1;
+            }
+            assert!(found);
+            i += 1;
+        }
+    };
     // Compile-time sanity: VID 0x8087 is Intel.
     const _: () = {
         let mut i = 0;
