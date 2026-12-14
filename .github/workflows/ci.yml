@@ -506,6 +506,74 @@ jobs:
           NARF_QEMU_CPU: "max,-x2apic"
         run: cargo narf test boot-smoke --arch=x86_64
 
+  # The release image is the one configuration no CI job boots:
+  # configs/release.toml selects six drivers as "m" (aqc1xx, e1000,
+  # i40e, igc, mlx4, nvme), packaging/release-modules.toml adds two
+  # more autoload modules, and release.yml builds twelve further
+  # module crates into the initramfs -- but boot-smoke above builds
+  # the default all-built-in config, so a broken release composition
+  # (module ABI stamp, autoload list, module-only feature ownership)
+  # would first surface in the release run itself. This job boots
+  # the exact release.yml kernel-job invocation plus --smoke, so the
+  # shipped composition is exercised on every kernel change.
+  # x86_64 only: efi-image is x86_64-only and the aarch64 release
+  # image carries no initramfs modules.
+  release-smoke:
+    name: release-config boot-smoke / x86_64
+    needs: [changes, lint-gate]
+    if: ${{ !cancelled() && needs.lint-gate.result == 'success' && needs.changes.outputs.run_boot_smoke == 'true' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v5
+
+      - name: Set up Rust + shared compiler cache
+        uses: ./.github/actions/setup-rust-cache
+        with:
+          components: rust-src llvm-tools-preview
+
+      - name: Install host build deps
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            qemu-system-x86 \
+            cpio \
+            mtools \
+            dosfstools \
+            e2fsprogs \
+            ovmf
+
+      - name: Set up newer QEMU (past the 8.2 instability)
+        uses: ./.github/actions/setup-qemu
+
+      # Keep this invocation in lockstep with the release.yml kernel
+      # job's "Build native EFI image (x86_64)" step; --smoke is the
+      # only addition (boot-smoke feature + OVMF boot + clean
+      # shutdown required).
+      - name: Release-config EFI image boot (OVMF -> NARF, modules autoload)
+        run: |
+          set -euo pipefail
+          module_args=()
+          for crate in \
+            drivers/wireless/ath9k \
+            drivers/wireless/ath10k \
+            drivers/wireless/ath11k \
+            drivers/wireless/iwlwifi \
+            drivers/wireless/mt76 \
+            drivers/wireless/brcm \
+            drivers/wireless/rtw \
+            drivers/wireless/rtl \
+            drivers/usb/ftdi \
+            drivers/usb/storage \
+            drivers/platform/thinkpad_led \
+            drivers/leds/audio_micmute; do
+            module_args+=(--module-crate "$crate")
+          done
+          cargo narf build efi-image --smoke \
+            --config release --composition packaging/release-modules.toml \
+            --features narf-drivers-net/rtl8125-module-only,narf-drivers-net/rtl8127-module-only,narf-drivers-bluetooth-btintel-pcie/module-only,narf-drivers-wireless/iwlwifi-module-only \
+            --allow-unsigned-modules "${module_args[@]}"
+
   # ── musl-demo, split into a build-once job + a per-subsystem-group matrix ──
   # The ~80 musl/linux-compat cases are bucketed into coarse subsystem groups
   # (gui, net, signals, ipc, fs, mem, process, linux-compat). `musl-build`
