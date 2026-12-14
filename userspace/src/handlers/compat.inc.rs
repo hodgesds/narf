@@ -11284,7 +11284,14 @@ pub fn proc_task_info(
     use narf_filesystem::procfs::ProcVma;
     use narf_memory::RegionPerms;
     let mut vmas = alloc::vec::Vec::new();
-    if matches!(query, TaskInfoQuery::Maps | TaskInfoQuery::Vmas) {
+    // A maps chunk is one bounded step of the traversal; the whole
+    // snapshot remains for smaps/numa_maps, whose accounting is
+    // whole-mm by shape.
+    let maps_chunk = match query {
+        TaskInfoQuery::MapsChunk { from, limit } => Some((from, limit as usize)),
+        _ => None,
+    };
+    if matches!(query, TaskInfoQuery::Maps | TaskInfoQuery::Vmas) || maps_chunk.is_some() {
         if let Some(as_arc) = &as_arc {
             let image_mappings = proc_image_mappings_snapshot(tid);
             let start_brk = handler_sys_brk::brk_arena(as_arc).0;
@@ -11294,7 +11301,6 @@ pub fn proc_task_info(
             // does. Consulted before the exec image table: an owner row is
             // authoritative for its range, while the exec table is never
             // retired by a later munmap.
-            let owners = crate::mapped_file::proc_mappings_snapshot(as_arc.identity());
             // `d_path` renders relative to the READER's root
             // (`current->fs->root`); a path outside it stays absolute.
             // LINUX-GAP: `d_path` appends " (deleted)" once the dentry is
@@ -11321,10 +11327,27 @@ pub fn proc_task_info(
                 Maps(alloc::vec::Vec<narf_memory::RegionMetadata>),
                 Numa(alloc::vec::Vec<narf_memory::NumaRegionSnapshot>),
             }
-            let snapshot = if query == TaskInfoQuery::Maps {
+            let snapshot = if let Some((from, limit)) = maps_chunk {
+                RegionSnapshot::Maps(as_arc.regions_metadata_snapshot_from(from, limit))
+            } else if query == TaskInfoQuery::Maps {
                 RegionSnapshot::Maps(as_arc.regions_metadata_snapshot())
             } else {
                 RegionSnapshot::Numa(as_arc.numa_regions_snapshot())
+            };
+            // A chunk consults only the owner rows overlapping it;
+            // cloning the whole owner table per chunk would put the
+            // unbounded cost back, once per bounded step.
+            let owners = match (&snapshot, maps_chunk) {
+                (RegionSnapshot::Maps(regions), Some(_)) => match (regions.first(), regions.last())
+                {
+                    (Some(first), Some(last)) => crate::mapped_file::proc_mappings_snapshot_range(
+                        as_arc.identity(),
+                        first.base.as_u64(),
+                        last.base.as_u64().saturating_add(last.len),
+                    ),
+                    _ => alloc::vec::Vec::new(),
+                },
+                _ => crate::mapped_file::proc_mappings_snapshot(as_arc.identity()),
             };
             let _ = vmas.try_reserve(match &snapshot {
                 RegionSnapshot::Maps(regions) => regions.len(),

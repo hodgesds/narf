@@ -10389,6 +10389,74 @@ impl AddressSpace {
         out
     }
 
+    /// The first `limit` regions starting at or after `from`, in base
+    /// order: one bounded step of a `/proc/<pid>/maps` traversal, the
+    /// `m_next` walk of Linux's `fs/proc/task_mmu.c` seq_file. A maps
+    /// read resumes from the last base it rendered instead of
+    /// snapshotting every VMA of a many-mapping process before the
+    /// first byte. Base regions seek through the ordered index, so
+    /// their cost is the chunk, not the table; the huge table is
+    /// unordered, so its candidates are collected and sorted (huge
+    /// regions are at least 2 MiB each, so that table stays short
+    /// next to the base one). Tables are observed separately, as in
+    /// [`Self::regions_metadata_snapshot`]: a diagnostic view, not a
+    /// transaction spanning concurrent mmap. A short return (fewer
+    /// than `limit`) means the traversal is exhausted, barring a
+    /// failed reserve, which degrades to a short chunk the caller
+    /// treats as the end rather than aborting a diagnostic read.
+    pub fn regions_metadata_snapshot_from(&self, from: u64, limit: usize) -> Vec<RegionMetadata> {
+        let mut out = Vec::new();
+        if limit == 0 || out.try_reserve(limit).is_err() {
+            return out;
+        }
+        // Huge candidates at or after `from`, sorted and cut to the
+        // chunk: only the `limit` smallest can survive the merge.
+        let mut huge_candidates = Vec::new();
+        {
+            let huge = self.huge_regions.lock();
+            if huge_candidates.try_reserve(huge.len()).is_ok() {
+                huge_candidates.extend(huge.iter().filter(|r| r.base.as_u64() >= from).map(|r| {
+                    RegionMetadata {
+                        base: r.base,
+                        len: r.len,
+                        perms: r.perms,
+                        kernel_page_kb: r.size.bytes() >> 10,
+                    }
+                }));
+            }
+        }
+        huge_candidates.sort_unstable_by_key(|r| r.base.as_u64());
+        huge_candidates.truncate(limit);
+        // Merge the two base-ordered streams, taking `limit` in all.
+        let regions = self.regions.lock();
+        let mut base_iter = regions
+            .by_base
+            .range(from, u64::MAX)
+            .map(|(_, entry)| &entry.region)
+            .peekable();
+        let mut huge_iter = huge_candidates.iter().peekable();
+        while out.len() < limit {
+            let take_huge = match (base_iter.peek(), huge_iter.peek()) {
+                (Some(base), Some(huge)) => huge.base.as_u64() < base.base.as_u64(),
+                (None, Some(_)) => true,
+                (Some(_), None) => false,
+                (None, None) => break,
+            };
+            if take_huge {
+                out.push(*huge_iter.next().expect("peeked huge region"));
+            } else {
+                let r = base_iter.next().expect("peeked base region");
+                out.push(RegionMetadata {
+                    base: r.base,
+                    len: r.len,
+                    perms: r.perms,
+                    kernel_page_kb: 4,
+                });
+            }
+        }
+        out
+    }
+
     /// Snapshot region-level NUMA residency without cloning or transferring
     /// ownership of any physical backing.
     pub fn numa_regions_snapshot(&self) -> Vec<NumaRegionSnapshot> {

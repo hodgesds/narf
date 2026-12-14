@@ -651,6 +651,46 @@ pub(crate) fn proc_mappings_snapshot(address_space_id: u64) -> Vec<ProcMapping> 
     snapshot
 }
 
+/// [`proc_mappings_snapshot`] cut to the owners a bounded maps chunk
+/// can consult: the row covering `lo` (a VMA split off it reports its
+/// file offset from that row) plus every row starting before `hi`.
+/// Owners are base-sorted and disjoint, so this is two binary
+/// searches and a copy of the overlapping rows — a chunked maps read
+/// must not clone the whole owner table (an `Arc` bump per row) for
+/// every chunk it renders.
+pub(crate) fn proc_mappings_snapshot_range(
+    address_space_id: u64,
+    lo: u64,
+    hi: u64,
+) -> Vec<ProcMapping> {
+    let Some(bucket) = existing_mapping_owners(address_space_id) else {
+        return Vec::new();
+    };
+    let owners = bucket.lock();
+    let mut start = owners.partition_point(|owner| owner.base <= lo);
+    if start > 0 {
+        let predecessor = &owners[start - 1];
+        if lo < predecessor.base.saturating_add(predecessor.len) {
+            start -= 1;
+        }
+    }
+    let end = owners.partition_point(|owner| owner.base < hi).max(start);
+    let rows = &owners[start..end];
+    let mut snapshot = Vec::new();
+    if snapshot.try_reserve_exact(rows.len()).is_err() {
+        return Vec::new();
+    }
+    snapshot.extend(rows.iter().map(|owner| ProcMapping {
+        base: owner.base,
+        len: owner.len,
+        file_offset: owner.file_offset,
+        provenance: owner.provenance.clone(),
+        vm_flags: owner.vm_flags,
+        madvise: owner.madvise,
+    }));
+    snapshot
+}
+
 /// The driver `vm_flags` of the owner row covering `va`; none without one.
 pub(crate) fn vm_flags_at(address_space_id: u64, va: u64) -> narf_filesystem::MmapVmFlags {
     existing_mapping_owners(address_space_id)
