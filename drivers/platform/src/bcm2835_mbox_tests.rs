@@ -373,6 +373,10 @@ fn pi4_tree(mailbox_status: &'static [u8], mbox_cells: u32) -> Vec<u8> {
         0xff80_0000,
         0x0080_0000,
     ]);
+    // BCM2711 `/soc` dma-ranges: child 1 cell, parent 2
+    // cells, size 1 cell — RAM 0..1 GiB at bus +0xc000_0000.
+    let dma_ranges = be(&[0xc000_0000, 0, 0, 0x4000_0000]);
+    let clocks_phandle = be(&[0x32]);
     let phandle = be(&[0x31]);
     let reg = be(&[0x7e00_b880, 0x40]);
     let irq = be(&[0, 33, 4]);
@@ -397,7 +401,15 @@ fn pi4_tree(mailbox_status: &'static [u8], mbox_cells: u32) -> Vec<u8> {
                 ("mboxes", &phandle[..]),
                 ("#power-domain-cells", &one[..]),
             ],
-            children: &[],
+            children: &[TreeNode {
+                name: "clocks",
+                props: &[
+                    ("compatible", b"raspberrypi,firmware-clocks\0"),
+                    ("#clock-cells", &one[..]),
+                    ("phandle", &clocks_phandle[..]),
+                ],
+                children: &[],
+            }],
         },
     ];
     build_rooted(
@@ -408,6 +420,7 @@ fn pi4_tree(mailbox_status: &'static [u8], mbox_cells: u32) -> Vec<u8> {
                 ("#address-cells", &one[..]),
                 ("#size-cells", &one[..]),
                 ("ranges", &soc_ranges[..]),
+                ("dma-ranges", &dma_ranges[..]),
             ],
             children: &soc_children,
         }],
@@ -426,6 +439,13 @@ fn smoke_mbox_dt_parse_pi4() -> TestResult {
         || node.interrupts != [0, 33, 4]
         || node.interrupt_cells != 3
         || !node.firmware_linked
+        || node.firmware_clocks_phandle != Some(0x32)
+        || node.dma_ranges
+            != [DmaRange {
+                bus: 0xc000_0000,
+                cpu: 0,
+                size: 0x4000_0000,
+            }]
     {
         return TestResult::Fail("pi4 mailbox parse mismatch");
     }
@@ -514,3 +534,38 @@ kernel_test_in!(
     "drivers/platform/bcm2835_mbox",
     smoke_mbox_firmware_clock_provider
 );
+
+fn smoke_mbox_dma_ranges() -> TestResult {
+    // Pi 4 shape (1/2/1 cells) and BCM283x shape (1/1/1).
+    let pi4 = parse_dma_ranges(&be(&[0xc000_0000, 0, 0, 0x4000_0000]), 1, 2, 1);
+    if pi4.len() != 1 || dma_to_bus(&pi4, 0x1000_0000) != Some(0xd000_0000) {
+        return TestResult::Fail("pi4 dma-ranges translation mismatch");
+    }
+    if dma_to_bus(&pi4, 0x4000_0000).is_some() {
+        return TestResult::Fail("address past dma-ranges window translated");
+    }
+    if pi4[0].to_cpu(0xd000_0000) != Some(0x1000_0000) {
+        return TestResult::Fail("dma-ranges inverse translation mismatch");
+    }
+    let bcm283x = parse_dma_ranges(&be(&[0xc000_0000, 0, 0x3f00_0000]), 1, 1, 1);
+    if bcm283x.len() != 1 || dma_to_bus(&bcm283x, 0x1000) != Some(0xc000_1000) {
+        return TestResult::Fail("bcm283x dma-ranges translation mismatch");
+    }
+    // Malformed properties yield no ranges, never a partial
+    // translation: partial entry, zero size, empty.
+    if !parse_dma_ranges(&be(&[0xc000_0000, 0]), 1, 2, 1).is_empty()
+        || !parse_dma_ranges(&be(&[0xc000_0000, 0, 0, 0]), 1, 2, 1).is_empty()
+        || !parse_dma_ranges(&[], 1, 2, 1).is_empty()
+    {
+        return TestResult::Fail("malformed dma-ranges accepted");
+    }
+    // No ranges, no live transport: the alias is not invented.
+    if LiveFirmwareTransport::new(Vec::new()).is_some() {
+        return TestResult::Fail("live transport built without dma-ranges");
+    }
+    if LiveFirmwareTransport::new(pi4).is_none() {
+        return TestResult::Fail("live transport refused with dma-ranges");
+    }
+    TestResult::Pass
+}
+kernel_test_in!("drivers/platform/bcm2835_mbox", smoke_mbox_dma_ranges);
