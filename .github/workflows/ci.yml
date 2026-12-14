@@ -12,10 +12,16 @@ on:
     - cron: "0 6 * * *"
   workflow_dispatch: {}
 
-# A newer PR revision supersedes queued/running work for the old revision.
+# A newer PR revision or main tip supersedes queued/running work for the
+# old revision/tip. For main, GHA's single pending slot already drops
+# intermediate pushes (69/75 completed push runs cancelled in the #3806
+# sample, mostly while pending), so a stale *running* main run only burns
+# runners that could be judging the live tip -- cancel it too.
+# schedule/workflow_dispatch keep cancel-in-progress false: a nightly or
+# manual run does not itself cancel in-progress work.
 concurrency:
   group: ci-${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
-  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' || github.event_name == 'push' }}
 
 env:
   CARGO_TERM_COLOR: always
@@ -648,14 +654,26 @@ jobs:
 
       - name: Enumerate subsystem groups
         id: groups
+        env:
+          CI_EVENT: ${{ github.event_name }}
         # Fail loudly on an empty or malformed result: the old step invoked
         # a top-level `musl-demo` subcommand that does not exist (the CLI is
         # `cargo narf smoke musl-demo` since the #2601 refactor), and the
         # `$(...)` swallowed the clap error, so the matrix silently ran zero
         # jobs. A future CLI move must break this job, not drop coverage.
+        #
+        # Tier (#3806): `linux-compat` is excluded on pull_request only.
+        # In the measured sample it timed out 31/31 at its 30m cap, never
+        # completed once, and burned 931 runner-minutes for no signal, so
+        # per-PR it is pure queue cost. It still runs on push (main),
+        # schedule (nightly) and workflow_dispatch, where a completion --
+        # or a continued timeout -- is the verdict that matters. Filter
+        # here, in the enumeration step, rather than via matrix `exclude:`
+        # (whose values cannot reliably carry the event condition); the
+        # validation below still fails loudly if filtering empties the list.
         run: |
           groups="$(cargo narf smoke musl-demo --list-groups)"
-          python3 -c 'import json, sys; g = json.loads(sys.argv[1]); assert isinstance(g, list) and g and all(isinstance(x, str) and x for x in g), "empty or malformed group list"' "$groups"
+          groups="$(python3 -c 'import json, sys; g = json.loads(sys.argv[1]); assert isinstance(g, list) and g and all(isinstance(x, str) and x for x in g), "empty or malformed group list"; g = [x for x in g if not (sys.argv[2] == "pull_request" and x == "linux-compat")]; assert g, "empty group list after PR tier filter"; print(json.dumps(g))' "$groups" "$CI_EVENT")"
           echo "groups=$groups" >> "$GITHUB_OUTPUT"
 
   musl-demo:
