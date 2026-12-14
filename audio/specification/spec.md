@@ -87,7 +87,10 @@ graph.
 
 HDA registers one sound card per usable controller with at most one exclusive
 playback lease and one exclusive capture lease. Both directions support
-S16LE/S32LE stereo 48 kHz when codec capabilities allow it. Buffers contain
+S16LE/S32LE stereo at the codec's advertised analog rates
+(44.1–192 kHz from `AC_PAR_PCM` bits 5..10, Linux
+`snd_hdac_query_supported_pcm`; 48 kHz fallback when the query
+finds none). Buffers contain
 2–256 periods, each a multiple of 128 bytes, with total size 4–256 KiB.
 Subsystem identity uses the codec root parameter first, then the audio
 function group's GET_SUBSYSTEM_ID verb when the parameter is zero or invalid
@@ -148,7 +151,7 @@ only while that sink advertises 20/24-bit LPCM, and the 44.1–192 kHz rates
 its SADs carry (`snd_hdmi_eld_update_pcm_info`; 48 kHz if none, no 32 kHz);
 with no sink the converter's own limits apply. Queried with no PCM named
 (`PcmDevice::capabilities` with nothing open) the limits intersect every
-attached sink. Analog codecs stay at 48 kHz.
+attached sink. Analog rates are the codec's `AC_PAR_PCM` set above.
 
 Intel HDMI/DP display codecs (Linux `intelhdmi.c`'s ids and models; the TGL
 pin/port map that ADL-P through Nova Lake share) bind only when the Intel
@@ -337,7 +340,8 @@ controller-agnostic.
 ### 3.3 Registration and service
 
 The registered `PcmDevice::capabilities` supplies ALSA negotiation constraints.
-HDA exposes S16LE/S32LE, 48 kHz stereo, 128-byte period alignment and a
+HDA exposes S16LE/S32LE, the codec's analog rates (HDMI/DP rates
+from the sink ELD), stereo analog, 128-byte period alignment and a
 4–256 KiB buffer. ACP 6.3 exposes its implemented S32LE, 48 kHz stereo,
 512–1024 frame periods, four periods and 16–32 KiB buffer. Refine queries
 are side-effect-free; actual configuration still validates in the engine.

@@ -9,7 +9,7 @@
 use super::*;
 use crate::hda_codec::{self, AudioPath, WidgetType};
 use alloc::vec::Vec;
-use narf_drivers_sound::format::{pack_sdfmt, HwParams, SampleFormat};
+use narf_drivers_sound::format::{pack_sdfmt, HwParams, SampleFormat, SampleRate};
 
 #[derive(Debug, Clone)]
 pub(super) struct Path {
@@ -73,6 +73,77 @@ impl IntelHda {
     /// (sound/pci/hda/hda_codec.c) to build a PCM's format constraint. Shared
     /// by the capability query and by `configure_paths`'s enforcement so the
     /// set a card ADVERTISES and the set it ACCEPTS are the same set.
+    /// The `AC_PAR_PCM` rate bit for `rate`. Linux
+    /// `snd_hdac_query_supported_pcm` (`sound/hda/core/device.c`)
+    /// walks `rate_bits[]` in order — 8k, 11.025k, 16k, 22.05k, 32k,
+    /// 44.1k, 48k, 88.2k, 96k, 176.4k, 192k — testing bit `i` of the
+    /// parameter word, so the rates the sound core can name sit at
+    /// bits 5..=10.
+    pub(super) fn pcm_rate_bit(rate: SampleRate) -> u32 {
+        1 << match rate {
+            SampleRate::R44100 => 5,
+            SampleRate::R48000 => 6,
+            SampleRate::R88200 => 7,
+            SampleRate::R96000 => 8,
+            SampleRate::R176400 => 9,
+            SampleRate::R192000 => 10,
+        }
+    }
+
+    /// Rates every routed converter in `capture`'s direction can
+    /// configure, from the same `AC_PAR_PCM` word as
+    /// [`Self::query_supported_formats`]. Empty when the direction
+    /// has no usable path or the query fails; callers fall back to
+    /// 48 kHz rather than offering nothing. ATI HDMI converters
+    /// under-advertise and are skipped — their rates come from the
+    /// sink's ELD, as in Linux.
+    pub(super) fn query_supported_rates(&self, capture: bool) -> Vec<SampleRate> {
+        let input = self.input.lock().clone();
+        let paths: Vec<&Path> = if capture {
+            input.iter().collect()
+        } else {
+            self.outputs.iter().collect()
+        };
+        if paths.is_empty() {
+            return Vec::new();
+        }
+        let mut supported = alloc::vec![
+            SampleRate::R44100,
+            SampleRate::R48000,
+            SampleRate::R88200,
+            SampleRate::R96000,
+            SampleRate::R176400,
+            SampleRate::R192000,
+        ];
+        for path in paths {
+            let Some(graph) = self.graphs.get(path.codec) else {
+                return Vec::new();
+            };
+            if hda_codec::is_ati_hdmi(graph) {
+                continue;
+            }
+            let Some(converter) = graph.widget(path.nodes.converter_nid) else {
+                return Vec::new();
+            };
+            let caps_nid = if converter.caps.format_override() {
+                converter.nid
+            } else {
+                graph.afg_nid
+            };
+            let (Ok(pcm), Ok(formats)) = (
+                self.verb(graph.addr, caps_nid, VERB_GET_PARAMETER | 0x0a),
+                self.verb(graph.addr, caps_nid, VERB_GET_PARAMETER | 0x0b),
+            ) else {
+                return Vec::new();
+            };
+            if formats & 1 == 0 {
+                return Vec::new();
+            }
+            supported.retain(|rate| pcm & Self::pcm_rate_bit(*rate) != 0);
+        }
+        supported
+    }
+
     fn pcm_size_bit(format: SampleFormat) -> Option<u32> {
         match format {
             SampleFormat::S16LE => Some(1 << 17),
@@ -128,10 +199,10 @@ impl IntelHda {
             ) else {
                 return Vec::new();
             };
-            // Bit 6 is the 48 kHz rate, bit 0 of the stream-formats word is
-            // PCM — the same two gates `configure_paths` applies before it
-            // looks at the size bits.
-            if pcm & (1 << 6) == 0 || formats & 1 == 0 {
+            // Bit 0 of the stream-formats word is PCM. Rates are
+            // queried separately (`query_supported_rates`); a codec
+            // without 48 kHz still has formats worth advertising.
+            if formats & 1 == 0 {
                 return Vec::new();
             }
             supported
@@ -213,7 +284,7 @@ impl IntelHda {
         if !ati {
             let pcm = self.verb(cad, caps_nid, VERB_GET_PARAMETER | 0x0a)?;
             let formats = self.verb(cad, caps_nid, VERB_GET_PARAMETER | 0x0b)?;
-            if pcm & (1 << 6) == 0 || pcm & bits == 0 || formats & 1 == 0 {
+            if pcm & Self::pcm_rate_bit(params.rate) == 0 || pcm & bits == 0 || formats & 1 == 0 {
                 return Err(HdaError::NoOutputStream);
             }
         }
