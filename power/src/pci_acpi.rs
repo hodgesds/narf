@@ -321,6 +321,18 @@ impl PciPlatformWake for AcpiPciPlatform {
         }
     }
 
+    fn d3cold_supported(&self) -> bool {
+        self.pr3_present() == Some(true) && !narf_bus::pm_qos::no_power_off(&self.device)
+    }
+
+    fn pr3_present(&self) -> Option<bool> {
+        Some(
+            self.companion
+                .as_ref()
+                .is_some_and(|c| c.power_manageable() && c.state_valid(ACPI_STATE_D3_COLD)),
+        )
+    }
+
     /// `acpi_pci_choose_state`: the deepest state ACPI allows for the
     /// system's target state, up to D3cold when it is allowed; `None` is
     /// `PCI_POWER_ERROR`.
@@ -482,6 +494,15 @@ impl PciPlatformWake for DeferredAcpiPciPlatform {
     fn choose_state(&self, may_wakeup: bool, d3cold_allowed: bool) -> Option<PciState> {
         self.get()
             .and_then(|p| p.choose_state(may_wakeup, d3cold_allowed))
+    }
+    fn d3cold_supported(&self) -> bool {
+        self.get().is_some_and(|p| p.d3cold_supported())
+    }
+    fn pr3_present(&self) -> Option<bool> {
+        if pci_wake::delegated_authority().is_err() {
+            return None;
+        }
+        Some(self.get().is_some_and(|p| p.pr3_present() == Some(true)))
     }
     /// Kept for the resolution, or added now when already resolved.
     fn power_add_dependent(&self, key: u64, resume: crate::acpi_device_pm::DependentResume) {

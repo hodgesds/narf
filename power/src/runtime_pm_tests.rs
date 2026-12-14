@@ -23,7 +23,7 @@ use narf_lib::sync::IrqSafeSpinLock;
 use crate::runtime_pm::{
     ManualEnv, RpmEnv, RpmError, RpmFuture, RpmOk, RpmStatus, RuntimePmDevice, RuntimePmOps,
 };
-use crate::runtime_pm_pci::{register_with_io, PciPlatformPm, PciPmIo, PciTarget};
+use crate::runtime_pm_pci::{register_with_io, GatedPlatformPm, PciPlatformPm, PciPmIo, PciTarget};
 
 fn run<T>(f: impl Future<Output = T>) -> T {
     narf_scheduler::block_on_spin(f)
@@ -491,6 +491,102 @@ fn runtime_pm_pci_d3_and_state_save() -> TestResult {
     TestResult::Pass
 }
 kernel_test_in!("power/runtime", runtime_pm_pci_d3_and_state_save);
+
+/// A platform half that can remove power (`_PR3` resources present).
+struct WakePlatform {
+    log: Log,
+    supported: AtomicBool,
+}
+impl crate::pci_pm::PciPlatformWake for WakePlatform {
+    fn set_wakeup(&self, _enable: bool) -> i32 {
+        0
+    }
+    fn set_power_state(&self, state: crate::pci_pm::PciState) -> i32 {
+        log(
+            &self.log,
+            match state {
+                crate::pci_pm::PciState::D3Cold => "plat:off",
+                crate::pci_pm::PciState::D0 => "plat:on",
+                _ => "plat:other",
+            },
+        );
+        0
+    }
+    fn d3cold_supported(&self) -> bool {
+        self.supported.load(Ordering::Acquire)
+    }
+    fn pr3_present(&self) -> Option<bool> {
+        Some(self.supported.load(Ordering::Acquire))
+    }
+}
+
+fn runtime_pm_pci_gated_platform_selects_d3cold_only_when_allowed() -> TestResult {
+    // (gate open, platform supports, parks to D3cold)
+    for (gate, supported, cold) in [
+        (false, true, false),
+        (true, false, false),
+        (true, true, true),
+    ] {
+        let env = ManualEnv::new();
+        let l = new_log();
+        let model = Arc::new(PciModel {
+            log: l.clone(),
+            state: IrqSafeSpinLock::new(Some(PciPowerState::D0)),
+            gone_after_suspend: AtomicBool::new(false),
+            fail_save: AtomicBool::new(false),
+        });
+        let wake = Arc::new(WakePlatform {
+            log: l.clone(),
+            supported: AtomicBool::new(supported),
+        });
+        let platform = GatedPlatformPm::new(wake);
+        platform.set_allowed(gate);
+        if platform.platform_d3cold_supported() != supported
+            || platform.pr3_present() != Some(supported)
+        {
+            return TestResult::Fail("gated platform misreported its platform half");
+        }
+        let driver = Ops::new("drv", &l);
+        let env_dyn: Arc<dyn RpmEnv> = env.clone();
+        let node = register_with_io(
+            "gpu",
+            model.clone(),
+            driver.clone(),
+            Some(platform.clone() as Arc<dyn PciPlatformPm>),
+            None,
+            env_dyn,
+        )
+        .unwrap();
+        node.device.allow();
+        node.device.put_noidle();
+        if run(node.device.suspend()).is_err() {
+            return TestResult::Fail("gated park refused");
+        }
+        let want = if cold {
+            PciTarget::D3Cold
+        } else {
+            PciTarget::D3Hot
+        };
+        if node.pci.current() != want {
+            return TestResult::Fail("gate/platform combination selected the wrong D-state");
+        }
+        let down = taken(&l);
+        if down.iter().any(|e| e == "plat:off") != cold {
+            return TestResult::Fail("power was removed without a proven, allowed route");
+        }
+        // Resume powers back on only from D3cold, before D0.
+        let _ = run(node.device.get_sync());
+        let up = taken(&l);
+        if up.iter().any(|e| e == "plat:on") != cold || node.pci.current() != PciTarget::D0 {
+            return TestResult::Fail("resume did not restore platform power exactly from D3cold");
+        }
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "power/runtime",
+    runtime_pm_pci_gated_platform_selects_d3cold_only_when_allowed
+);
 
 fn runtime_pm_pci_failures() -> TestResult {
     let env = ManualEnv::new();
