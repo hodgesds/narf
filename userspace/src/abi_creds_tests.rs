@@ -3978,6 +3978,7 @@ fn smoke_abi_caps_clone_new_namespaces_need_sys_admin() -> TestResult {
         const CLONE_NEWUSER: u64 = 0x1000_0000;
         const CLONE_NEWPID: u64 = 0x2000_0000;
         const CLONE_NEWNET: u64 = 0x4000_0000;
+        const CLONE_NEWTIME: u64 = 0x0000_0080;
 
         install_test_address_space()?;
         narf_scheduler::__reset_queues_for_test();
@@ -3994,6 +3995,7 @@ fn smoke_abi_caps_clone_new_namespaces_need_sys_admin() -> TestResult {
             CLONE_NEWPID,
             CLONE_NEWNET,
             CLONE_NEWCGROUP,
+            CLONE_NEWTIME,
         ] {
             match clone_child(flag) {
                 Err(-1) => {}
@@ -4005,11 +4007,21 @@ fn smoke_abi_caps_clone_new_namespaces_need_sys_admin() -> TestResult {
             }
         }
         match clone_child(CLONE_NEWUSER | CLONE_NEWNS | CLONE_NEWUTS) {
+            Ok(child) => release_clone_child(child),
+            Err(_) => {
+                return Err("clone(CLONE_NEWUSER|CLONE_NEWNS|CLONE_NEWUTS) was refused");
+            }
+        }
+        // Past the capability gate (capable in the new user namespace),
+        // CLONE_NEWTIME is copy_time_ns's -EINVAL: no time namespace, and
+        // no child.
+        match clone_child(CLONE_NEWUSER | CLONE_NEWTIME) {
+            Err(-22) => Ok(()),
             Ok(child) => {
                 release_clone_child(child);
-                Ok(())
+                Err("clone(CLONE_NEWUSER|CLONE_NEWTIME) silently succeeded")
             }
-            Err(_) => Err("clone(CLONE_NEWUSER|CLONE_NEWNS|CLONE_NEWUTS) was refused"),
+            Err(_) => Err("clone(CLONE_NEWUSER|CLONE_NEWTIME): want -EINVAL"),
         }
     })
 }
@@ -4033,6 +4045,41 @@ fn smoke_abi_caps_unshare_einval_precedes_eperm() -> TestResult {
     })
 }
 kernel_test_in!("syscall_abi", smoke_abi_caps_unshare_einval_precedes_eperm);
+
+/// NARF has no time namespace, so CLONE_NEWTIME gets Linux's
+/// CONFIG_TIME_NS=n answer (`copy_time_ns` -> -EINVAL) instead of the old
+/// silent success — a runtime probing for time isolation must not conclude
+/// it exists. Order matches Linux: the CAP_SYS_ADMIN gate in
+/// `unshare_nsproxy_namespaces`/`copy_namespaces` runs first, so an
+/// unprivileged caller without CLONE_NEWUSER sees -EPERM, while
+/// CLONE_NEWUSER|CLONE_NEWTIME (capable in the new user namespace) and a
+/// privileged caller see -EINVAL and nothing changes.
+fn smoke_abi_caps_newtime_is_einval_not_silent_success() -> TestResult {
+    with_setup(|| {
+        const CLONE_NEWTIME: u64 = 0x0000_0080;
+        const CLONE_NEWUSER: u64 = 0x1000_0000;
+        // Privileged: past the capability gate, refused by copy_time_ns.
+        match call(Syscall::Unshare.raw(), a0(CLONE_NEWTIME)) {
+            Some(-22) => {}
+            Some(0) => return Err("unshare(CLONE_NEWTIME) silently succeeded"),
+            _ => return Err("privileged unshare(CLONE_NEWTIME): want -EINVAL"),
+        }
+        drop_all_caps();
+        match call(Syscall::Unshare.raw(), a0(CLONE_NEWTIME)) {
+            Some(-1) => {}
+            _ => return Err("unprivileged unshare(CLONE_NEWTIME): want -EPERM"),
+        }
+        match call(Syscall::Unshare.raw(), a0(CLONE_NEWUSER | CLONE_NEWTIME)) {
+            Some(-22) => Ok(()),
+            Some(0) => Err("unshare(CLONE_NEWUSER|CLONE_NEWTIME) silently succeeded"),
+            _ => Err("unshare(CLONE_NEWUSER|CLONE_NEWTIME): want -EINVAL"),
+        }
+    })
+}
+kernel_test_in!(
+    "syscall_abi",
+    smoke_abi_caps_newtime_is_einval_not_silent_success
+);
 
 fn smoke_abi_caps_setns_ebadf_precedes_eperm() -> TestResult {
     with_setup(|| {

@@ -109,6 +109,23 @@ pub(crate) fn sys_unshare(ctx: &mut dyn TrapContext) {
         return;
     }
 
+    // NARF has no time namespace. Linux built without CONFIG_TIME_NS
+    // answers exactly this: `check_unshare_flags` accepts CLONE_NEWTIME,
+    // `unshare_nsproxy_namespaces` applies the CAP_SYS_ADMIN gate, then
+    // `copy_time_ns` returns -EINVAL. Silently succeeding (the old
+    // behaviour) told a probing runtime the isolation existed. The check
+    // runs before CLONE_NEWUSER is applied so a refused call changes
+    // nothing, as Linux's uncommitted new_cred does; with CLONE_NEWUSER
+    // the capability gate passes by construction in the new namespace.
+    if flags & CLONE_NEWTIME != 0 {
+        if flags & CLONE_NEWUSER == 0 && !capable_in_own_ns(CAP_SYS_ADMIN) {
+            ctx.set_return(errno_ret(EPERM));
+        } else {
+            ctx.set_return(errno_ret(EINVAL));
+        }
+        return;
+    }
+
     let mut any = false;
 
     // `ksys_unshare` builds the new credential BEFORE the capability check
