@@ -59,6 +59,10 @@ pub mod mt7921;
 /// The CONNAC3 UNI MCU layer (kernel-free; its smokes are built-in only).
 pub mod mt7925;
 
+/// MT7996-family admission (classification + park-and-refuse;
+/// no PCI registration until DMA/MCU slices land, #3754).
+pub mod mt7996;
+
 #[cfg(feature = "builtin")]
 pub mod iface;
 
