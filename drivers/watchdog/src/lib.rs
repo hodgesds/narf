@@ -38,8 +38,9 @@
 //!   it and reports `no_reboot_control: false`. See the spec §8.
 //! - PCI TCOBASE probe route (SMBus device config offset 0x50):
 //!   the probe is WDDT-driven only in this lane. See the spec §8.
-//! - SBSA / SP805 watchdogs: embedded-programme scope, not this
-//!   lane (issue #1057's census scope).
+//! - SP805 watchdog: still absent (issue #1057 remainder). The
+//!   SBSA GWDT register model lives in [`sbsa`]; its GTDT/DT
+//!   probe wiring is the follow-on slice (#3755).
 //! - SMI_EN / TCO_EN manipulation: BIOS/vendor territory, out of
 //!   scope (Linux keeps it behind vendor support, same here).
 
@@ -52,6 +53,7 @@ extern crate alloc;
 pub mod bcm2835;
 pub mod class;
 pub mod itco;
+pub mod sbsa;
 
 #[cfg(any(test, feature = "kernel-test"))]
 mod tests;
