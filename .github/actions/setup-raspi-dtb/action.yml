@@ -1,0 +1,33 @@
+name: "Set up Raspberry Pi 4 DTB"
+description: >
+  Fetch the pinned bcm2711-rpi-4-b.dtb the QEMU raspi4b boot smoke
+  boots with, verify its SHA-256, and export its path as
+  NARF_RASPI4B_DTB. QEMU's raspi4b machine generates no device tree
+  of its own, so — exactly as the Pi firmware does on hardware —
+  the DTB has to come from outside. The blob is the one the
+  Raspberry Pi firmware repository ships in boot/, pinned to a
+  reviewed commit the way setup-limine pins its bootloader, rather
+  than a moving distribution build.
+
+runs:
+  using: "composite"
+  steps:
+    - name: Fetch pinned bcm2711-rpi-4-b.dtb
+      shell: bash
+      run: |
+        set -euo pipefail
+
+        readonly dtb_commit=f2491b71ed49880cc8285e41e03f81b163c6cd59
+        readonly dtb_sha256=9b572c00662cd3acab6a2b1ae5187bfb30faa78c3d3f0ded17e6910a5541d8fb
+        readonly dtb_path="${RUNNER_TEMP}/bcm2711-rpi-4-b-${dtb_commit}.dtb"
+
+        if [[ ! -f "${dtb_path}" ]]; then
+          curl -fsSL \
+            "https://raw.githubusercontent.com/raspberrypi/firmware/${dtb_commit}/boot/bcm2711-rpi-4-b.dtb" \
+            -o "${dtb_path}.tmp"
+          mv "${dtb_path}.tmp" "${dtb_path}"
+        fi
+
+        echo "${dtb_sha256}  ${dtb_path}" | sha256sum --check --strict
+
+        echo "NARF_RASPI4B_DTB=${dtb_path}" >> "${GITHUB_ENV}"

@@ -562,7 +562,15 @@ kernel IPC. CI checks both native-ring feature configurations.
   other aarch64 target is unchanged. `.cargo/config.toml`
   carries the generic baseline only; the Pi build exists solely
   through `cargo narf --arch=aarch64 --board=raspi4b` (kernel
-  and `.ko` modules alike).
+  and `.ko` modules alike). `cargo narf test boot-smoke
+  --arch=aarch64 --board=raspi4b` additionally boots that build
+  on QEMU's `raspi4b` machine: the ELF is flattened to the raw
+  arm64 `Image` the board loads, the DTB comes from
+  `NARF_RASPI4B_DTB` (QEMU generates none for this machine; CI
+  fetches the pinned firmware `bcm2711-rpi-4-b.dtb`), and the
+  verdict is marker-based (Stage 1 banner + 4 CPUs online)
+  because the board has no PSCI power-off. Early boot only —
+  no SD/rootfs, network, or power-off coverage.
 - Linker script places kernel per platform (QEMU virt at `0x4008_0000`).
 - Bootloader: U-Boot/direct FDT or the AA64 removable-media EFI loader;
   devicetree consumed by `boot/`.
