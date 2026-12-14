@@ -51,6 +51,90 @@ fn smoke_header_round_trip() -> TestResult {
 }
 kernel_test_in!("usbpd/message", smoke_header_round_trip);
 
+fn smoke_ctrl_data_msg_tables() -> TestResult {
+    // Control table (§6.3.1 table 6-5, Linux pd.h pd_ctrl_msg_type):
+    // the Revision 3.x requests a partner can send in Ready must
+    // decode distinctly — an engine that cannot name
+    // Get_Source_Cap_Extended (17) cannot answer it Not_Supported
+    // and instead mistakes it for an unknown message.
+    let table = [
+        (0x01, CtrlMsg::GoodCrc),
+        (0x0D, CtrlMsg::SoftReset),
+        (0x0E, CtrlMsg::DataReset),
+        (0x0F, CtrlMsg::DataResetComplete),
+        (0x10, CtrlMsg::NotSupported),
+        (0x11, CtrlMsg::GetSourceCapExt),
+        (0x12, CtrlMsg::GetStatus),
+        (0x13, CtrlMsg::FrSwap),
+        (0x14, CtrlMsg::GetPpsStatus),
+        (0x15, CtrlMsg::GetCountryCodes),
+        (0x16, CtrlMsg::GetSinkCapExt),
+        (0x18, CtrlMsg::GetRevision),
+    ];
+    for (raw, want) in table {
+        if CtrlMsg::from_u8(raw) != Some(want) || want as u8 != raw {
+            return TestResult::Fail("control message table drift");
+        }
+    }
+    // Reserved control values decode to None: 0, 23, 25..=31.
+    for raw in [0x00u8, 0x17, 0x19, 0x1F] {
+        if CtrlMsg::from_u8(raw).is_some() {
+            return TestResult::Fail("reserved control type must not decode");
+        }
+    }
+    // Data table: Battery_Status (5) and Get_Country_Info (7) were
+    // named in the enum but missing from from_u8, so both decoded
+    // as unknown; Revision (12, Linux PD_DATA_REVISION) is new.
+    let data = [
+        (0x05, DataMsg::BatteryStatus),
+        (0x07, DataMsg::GetCountryInfo),
+        (0x0C, DataMsg::Revision),
+    ];
+    for (raw, want) in data {
+        if DataMsg::from_u8(raw) != Some(want) || want as u8 != raw {
+            return TestResult::Fail("data message table drift");
+        }
+    }
+    for raw in [0x00u8, 0x0B, 0x0D, 0x0E] {
+        if DataMsg::from_u8(raw).is_some() {
+            return TestResult::Fail("reserved data type must not decode");
+        }
+    }
+    TestResult::Pass
+}
+kernel_test_in!("usbpd/message", smoke_ctrl_data_msg_tables);
+
+fn smoke_revision_negotiation() -> TestResult {
+    use crate::message::RevisionDataObject;
+    // Lowest common revision (§6.2.1.1.5); Rev 1.0 unsupported on
+    // either side (Linux tcpm rejects it rather than negotiating).
+    if SpecRev::R3_0.negotiate(SpecRev::R3_0) != Some(SpecRev::R3_0)
+        || SpecRev::R3_0.negotiate(SpecRev::R2_0) != Some(SpecRev::R2_0)
+        || SpecRev::R2_0.negotiate(SpecRev::R3_0) != Some(SpecRev::R2_0)
+        || SpecRev::R3_0.negotiate(SpecRev::R1_0).is_some()
+        || SpecRev::R1_0.negotiate(SpecRev::R3_0).is_some()
+    {
+        return TestResult::Fail("revision negotiation drift");
+    }
+    // Linux tcpm unsupported-message reply: Not_Supported only
+    // from Rev 3.0, Reject before it.
+    if SpecRev::R3_0.unsupported_reply() != CtrlMsg::NotSupported
+        || SpecRev::R2_0.unsupported_reply() != CtrlMsg::Reject
+    {
+        return TestResult::Fail("unsupported reply drift");
+    }
+    // RMDO byte pin: Revision 3.1 Version 1.8 is 0x3118_0000
+    // (Linux pd.h RMDO(3, 1, 1, 8)); reserved low bits ignored.
+    if RevisionDataObject::CURRENT.encode() != 0x3118_0000
+        || RevisionDataObject::decode(0x3118_0000) != RevisionDataObject::CURRENT
+        || RevisionDataObject::decode(0x3118_FFFF) != RevisionDataObject::CURRENT
+    {
+        return TestResult::Fail("RMDO codec drift");
+    }
+    TestResult::Pass
+}
+kernel_test_in!("usbpd/message", smoke_revision_negotiation);
+
 fn smoke_fixed_pdo_round_trip() -> TestResult {
     // 5V / 3A — the canonical USB-PD baseline (§6.4.1.3.1).
     let pdo = SourcePdo::Fixed {
@@ -1283,10 +1367,14 @@ fn smoke_enter_usb_message_byte_pin() -> TestResult {
     if back_objs.len() != 1 || EnterUsbDataObject::decode(back_objs[0]) != Some(eudo) {
         return TestResult::Fail("EUDO round-trip drift");
     }
-    // The remaining undecodable data types stay undecodable; only
-    // 0x08 was fixed by this lane.
-    if DataMsg::from_u8(0x05).is_some() || DataMsg::from_u8(0x07).is_some() {
-        return TestResult::Fail("BatteryStatus/GetCountryInfo must still decode to None");
+    // Battery_Status (0x05) and Get_Country_Info (0x07) decode to
+    // their named types (Linux PD_DATA_BATTERY_STATUS /
+    // PD_DATA_GET_COUNTRY_INFO); the completed data table is pinned
+    // in smoke_ctrl_data_msg_tables.
+    if DataMsg::from_u8(0x05) != Some(DataMsg::BatteryStatus)
+        || DataMsg::from_u8(0x07) != Some(DataMsg::GetCountryInfo)
+    {
+        return TestResult::Fail("BatteryStatus/GetCountryInfo must decode to named types");
     }
     TestResult::Pass
 }

@@ -33,6 +33,41 @@ pub enum SpecRev {
     R3_0 = 0b10,
 }
 
+impl SpecRev {
+    /// Lowest common revision with a partner advertising `partner`
+    /// (§6.2.1.1.5): ports communicate at the lower of their two
+    /// Specification Revisions. Revision 1.0 is not supported —
+    /// Linux tcpm likewise refuses to negotiate down to it
+    /// (`drivers/usb/typec/tcpm/tcpm.c`: a Rev 1.0 header is
+    /// rejected, a lower-than-max revision becomes
+    /// `negotiated_rev`) — so either side naming R1_0 yields
+    /// `None` for the caller to answer Reject / Soft_Reset.
+    /// Revision 3.1 shares the R3_0 header encoding (the 3.1
+    /// distinction travels in the Revision message, see
+    /// [`RevisionDataObject`]), so this never returns a value
+    /// above R3_0.
+    pub fn negotiate(self, partner: SpecRev) -> Option<SpecRev> {
+        match (self, partner) {
+            (SpecRev::R1_0, _) | (_, SpecRev::R1_0) => None,
+            (SpecRev::R2_0, _) | (_, SpecRev::R2_0) => Some(SpecRev::R2_0),
+            (SpecRev::R3_0, SpecRev::R3_0) => Some(SpecRev::R3_0),
+        }
+    }
+
+    /// Reply to an unsupported or unrecognized message at this
+    /// negotiated revision. Linux tcpm's rule, repeated through
+    /// `tcpm_pd_ctrl_request` / `tcpm_pd_data_request`:
+    /// `negotiated_rev < PD_REV30 ? PD_CTRL_REJECT :
+    /// PD_CTRL_NOT_SUPP` — Not_Supported only exists from
+    /// Revision 3.0, earlier partners get Reject.
+    pub fn unsupported_reply(self) -> CtrlMsg {
+        match self {
+            SpecRev::R3_0 => CtrlMsg::NotSupported,
+            SpecRev::R1_0 | SpecRev::R2_0 => CtrlMsg::Reject,
+        }
+    }
+}
+
 /// Port Data Role (§6.2.1.1.6).
 #[repr(u8)]
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
@@ -49,9 +84,10 @@ pub enum PowerRole {
     Source = 1,
 }
 
-/// Standard Control message types (§6.3.1, table 6-5). Only the
-/// values the sink-role state machine actually consumes during a
-/// power-contract negotiation; extended later.
+/// Standard Control message types (§6.3.1, table 6-5; values match
+/// Linux `include/linux/usb/pd.h` `enum pd_ctrl_msg_type`). 0 is
+/// reserved, 23 is reserved in Linux's table, and 25..=31 are
+/// reserved — all decode to `None`.
 #[repr(u8)]
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub enum CtrlMsg {
@@ -71,6 +107,34 @@ pub enum CtrlMsg {
     VconnSwap = 0x0B,
     Wait = 0x0C,
     SoftReset = 0x0D,
+    /// Data_Reset (§6.3.14): USB data-path reset, Revision 3.1.
+    DataReset = 0x0E,
+    /// Data_Reset_Complete (§6.3.14), Revision 3.1.
+    DataResetComplete = 0x0F,
+    /// Not_Supported (§6.3.15): the Revision 3.0+ answer to an
+    /// unsupported message; see [`SpecRev::unsupported_reply`].
+    NotSupported = 0x10,
+    /// Get_Source_Cap_Extended (§6.3.16): answered with the
+    /// Source_Capabilities_Extended extended message.
+    GetSourceCapExt = 0x11,
+    /// Get_Status (§6.3.17): answered with the Status extended
+    /// message.
+    GetStatus = 0x12,
+    /// FR_Swap (§6.3.18): Fast Role Swap signal from a sink whose
+    /// source lost power.
+    FrSwap = 0x13,
+    /// Get_PPS_Status (§6.3.19): answered with the PPS_Status
+    /// extended message.
+    GetPpsStatus = 0x14,
+    /// Get_Country_Codes (§6.3.20): answered with the
+    /// Country_Codes extended message.
+    GetCountryCodes = 0x15,
+    /// Get_Sink_Cap_Extended: answered with the
+    /// Sink_Capabilities_Extended extended message.
+    GetSinkCapExt = 0x16,
+    /// Get_Revision: answered with the Revision data message
+    /// ([`DataMsg::Revision`]) carrying a [`RevisionDataObject`].
+    GetRevision = 0x18,
 }
 
 impl CtrlMsg {
@@ -89,6 +153,16 @@ impl CtrlMsg {
             0x0B => CtrlMsg::VconnSwap,
             0x0C => CtrlMsg::Wait,
             0x0D => CtrlMsg::SoftReset,
+            0x0E => CtrlMsg::DataReset,
+            0x0F => CtrlMsg::DataResetComplete,
+            0x10 => CtrlMsg::NotSupported,
+            0x11 => CtrlMsg::GetSourceCapExt,
+            0x12 => CtrlMsg::GetStatus,
+            0x13 => CtrlMsg::FrSwap,
+            0x14 => CtrlMsg::GetPpsStatus,
+            0x15 => CtrlMsg::GetCountryCodes,
+            0x16 => CtrlMsg::GetSinkCapExt,
+            0x18 => CtrlMsg::GetRevision,
             _ => return None,
         })
     }
@@ -112,6 +186,9 @@ pub enum DataMsg {
     /// EPR_Mode (§6.4.10): sink or source, SOP only. Carries one
     /// EPR Mode Data Object (EPRMDO, table 6.51).
     EprMode = 0x0A,
+    /// Revision: answer to Get_Revision, carries one
+    /// [`RevisionDataObject`] (Linux `PD_DATA_REVISION`).
+    Revision = 0x0C,
     VendorDefined = 0x0F,
 }
 
@@ -122,10 +199,13 @@ impl DataMsg {
             0x02 => DataMsg::Request,
             0x03 => DataMsg::Bist,
             0x04 => DataMsg::SinkCapabilities,
+            0x05 => DataMsg::BatteryStatus,
             0x06 => DataMsg::Alert,
+            0x07 => DataMsg::GetCountryInfo,
             0x08 => DataMsg::EnterUsb,
             0x09 => DataMsg::EprRequest,
             0x0A => DataMsg::EprMode,
+            0x0C => DataMsg::Revision,
             0x0F => DataMsg::VendorDefined,
             _ => return None,
         })
@@ -215,6 +295,52 @@ impl Header {
             message_id: ((raw >> 9) & 0x7) as u8,
             num_data_objects: ((raw >> 12) & 0x7) as u8,
             extended: (raw >> 15) & 0x1 != 0,
+        }
+    }
+}
+
+/// Revision Message Data Object (RMDO) — the single data object
+/// of a Revision message ([`DataMsg::Revision`]), sent in answer
+/// to Get_Revision once an explicit contract exists. This is how
+/// a port reports Revision 3.1: the header's Specification
+/// Revision field only distinguishes 2.0 from 3.x
+/// ([`SpecRev::negotiate`]), so the exact revision/version pair
+/// travels here. Layout matches Linux `include/linux/usb/pd.h`
+/// `RMDO()`: bits 31..28 Revision Major, 27..24 Revision Minor,
+/// 23..20 Version Major, 19..16 Version Minor, 15..0 reserved
+/// zero. Each field is one BCD-style digit; encode masks to the
+/// 4-bit field, decode ignores the reserved bits.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub struct RevisionDataObject {
+    pub revision_major: u8,
+    pub revision_minor: u8,
+    pub version_major: u8,
+    pub version_minor: u8,
+}
+
+impl RevisionDataObject {
+    /// The revision this crate implements: USB-PD Revision 3.1,
+    /// Version 1.8 (see the crate-level spec sources).
+    pub const CURRENT: Self = Self {
+        revision_major: 3,
+        revision_minor: 1,
+        version_major: 1,
+        version_minor: 8,
+    };
+
+    pub fn encode(&self) -> u32 {
+        (((self.revision_major & 0xF) as u32) << 28)
+            | (((self.revision_minor & 0xF) as u32) << 24)
+            | (((self.version_major & 0xF) as u32) << 20)
+            | (((self.version_minor & 0xF) as u32) << 16)
+    }
+
+    pub fn decode(raw: u32) -> Self {
+        Self {
+            revision_major: ((raw >> 28) & 0xF) as u8,
+            revision_minor: ((raw >> 24) & 0xF) as u8,
+            version_major: ((raw >> 20) & 0xF) as u8,
+            version_minor: ((raw >> 16) & 0xF) as u8,
         }
     }
 }
