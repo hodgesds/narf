@@ -59,6 +59,8 @@ mod kaslr_knob;
 /// of CI jobs/subsystems a diff can affect. Its pure core is unit-tested.
 mod net_robust;
 mod passthrough;
+/// QEMU `raspi4b` boot smoke for `--board raspi4b` (tracker #3565).
+mod raspi4b;
 mod relocs;
 mod usb_image;
 mod wifi_firmware;
@@ -1492,9 +1494,13 @@ pub(crate) struct BuildArgs {
     /// store-exclusive loops and `cfg(target_feature = "lse")`
     /// fallbacks (the `cas128` LDXP/STXP path, BPF JIT atomics
     /// running interpreted) are selected. Requires
-    /// `--arch=aarch64`; conflicts with `--native`. This selects
-    /// the CPU baseline only — QEMU machine/DTB selection for
-    /// `raspi4b` boot is tracker #3565's separate work.
+    /// `--arch=aarch64`; conflicts with `--native`. For
+    /// `test boot-smoke` the board also selects the QEMU machine:
+    /// `raspi4b` boots the flattened arm64 `Image` on
+    /// `-machine raspi4b` with an external DTB (see
+    /// `raspi4b::boot_smoke`); every other command still boots on
+    /// the generic `virt` machine, so the `-lse` baseline can be
+    /// exercised there too.
     #[arg(long, value_enum, default_value_t = Board::Generic)]
     board: Board,
 
@@ -8289,6 +8295,9 @@ fn boot_smoke_cmd(args: &BuildArgs) -> Result<()> {
     // ACPI S5 / PSCI SYSTEM_OFF transition after the real init flow drains.
     // Same pattern as the kernel-test harness — no kill-after-timeout
     // race; QEMU exits naturally on success or stays alive on hang.
+    // The raspi4b board has no PSCI to power off through and loads a
+    // raw Image rather than the ELF, so its smoke is the marker-based
+    // harness in `raspi4b::boot_smoke` (same build, same feature).
     let mut args = args.clone();
     ensure_feature(&mut args.features, "boot-smoke");
 
@@ -8301,6 +8310,10 @@ fn boot_smoke_cmd(args: &BuildArgs) -> Result<()> {
             "expected kernel binary at {} — did `cargo build` succeed?",
             kernel.display()
         );
+    }
+
+    if args.board == Board::Raspi4b {
+        return raspi4b::boot_smoke(&args, &root, &kernel, boot_smoke_timeout_secs());
     }
 
     let qemu = args.arch.qemu_bin();

@@ -431,6 +431,20 @@ jobs:
       - name: cargo narf test boot-smoke
         run: cargo narf test boot-smoke --arch=${{ matrix.arch }}
 
+      # Pi 4 board boot: the same boot-smoke build at the Cortex-A72
+      # (-lse) baseline, flattened to the raw arm64 Image and booted
+      # on QEMU's raspi4b machine with the firmware DTB (QEMU
+      # generates none for this machine). Marker-judged — the board
+      # has no PSCI power-off to exit through. See
+      # build/cargo-narf/src/dev/raspi4b.rs (tracker #3565).
+      - name: Set up Raspberry Pi 4 DTB
+        if: matrix.arch == 'aarch64'
+        uses: ./.github/actions/setup-raspi-dtb
+
+      - name: cargo narf test boot-smoke (raspi4b)
+        if: matrix.arch == 'aarch64'
+        run: cargo narf test boot-smoke --arch=aarch64 --board=raspi4b
+
       - name: cargo narf build iso-boot (firmware UEFI)
         run: cargo narf build iso-boot --arch=${{ matrix.arch }}
 
