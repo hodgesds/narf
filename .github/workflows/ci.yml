@@ -39,6 +39,24 @@ env:
   # relay it live so a long guest run has visible forward progress in Actions.
   XTASK_QEMU_SERIAL_TEE: "1"
 
+# Job timeouts right-sized 2026-12-14 from measured durations (100 completed
+# runs / 1,782 jobs, #3806): jobs with no timeout-minutes defaulted to 360m
+# even though changes (med 1.9m, p90 2.5m, max 2.8m), fmt (0.9/1.0/1.1m),
+# clippy-kernel (p90 ~10m, max 14.1m), clippy-host (max 2.8m, n=6),
+# lint-gate (0.1m), host-tests (max 3.6m), packaging (max 1.7m),
+# uefi-loader (max 0.9m, n=4) and feature-matrix (max 2.3m) finish in
+# minutes -- a hang there now fails fast instead of holding a runner for
+# 6h. Caps keep generous cold-cache/toolchain-install slack over max.
+# boot-smoke (med 86m x86_64 / 76m aarch64, p90 110/93m, max 111m) also had
+# no cap; 120m is a cap only, not a strangle -- revisit once the ESP
+# disk-full fix (#3745) lands and durations drop. build-module 30->20m
+# (p90 ~7m, max 7.3m), musl-build 45->40m (p90 21.4m, max 22.9m) and
+# net-smoke 45->40m (p90 27.6m, max 28.5m) keep cold-cache slack.
+# Deliberately unchanged: kernel-test 90m (cap already hit 15/44 x86_64
+# legs -- tightening would cancel healthy legs), kernel-test-gpu 75m
+# (build-bound, max 62.6m), musl-demo 30m (linux-compat tiering is the
+# fix, not a shorter cap), task87-repro 75m and stress-ng-kasan 90m
+# (nightly-only, non-blocking, no executed sample to size from).
 jobs:
   # Change-based CI gate. Computes which jobs + kernel-test subsystems the
   # diff can affect (crate reverse-dependency closure, see
@@ -62,6 +80,7 @@ jobs:
   changes:
     name: compute affected
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     outputs:
       full: ${{ steps.affected.outputs.full }}
       docs_only: ${{ steps.affected.outputs.docs_only }}
@@ -116,6 +135,7 @@ jobs:
   fmt:
     name: cargo fmt --check
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     steps:
       - uses: actions/checkout@v5
 
@@ -132,6 +152,7 @@ jobs:
     needs: [changes, lint-gate]
     if: ${{ !cancelled() && needs.lint-gate.result == 'success' && needs.changes.outputs.docs_only != 'true' && needs.changes.outputs.module_only != 'true' }}
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@v5
 
@@ -146,6 +167,7 @@ jobs:
     needs: [changes, lint-gate]
     if: ${{ !cancelled() && needs.lint-gate.result == 'success' && needs.changes.outputs.docs_only != 'true' && needs.changes.outputs.module_only != 'true' }}
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@v5
 
@@ -187,7 +209,7 @@ jobs:
       fail-fast: false
       matrix:
         arch: [x86_64, aarch64]
-    timeout-minutes: 30
+    timeout-minutes: 20
     # On a module-only diff, `cargo narf build build-module` skips every
     # crate the diff did not change (`CI_BUILD_MODULE_CRATES`, the
     # planner's `module_crates`), so only the touched `.ko`s build. Empty
@@ -262,6 +284,7 @@ jobs:
     needs: changes
     if: needs.changes.outputs.run_clippy == 'true'
     runs-on: ubuntu-latest
+    timeout-minutes: 25
     strategy:
       fail-fast: false
       matrix:
@@ -288,6 +311,7 @@ jobs:
     needs: changes
     if: needs.changes.outputs.host_clippy_crates != '[]'
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@v5
       - uses: ./.github/actions/setup-rust-cache
@@ -338,6 +362,7 @@ jobs:
     needs: [fmt, clippy-kernel, clippy-host]
     if: always()
     runs-on: ubuntu-latest
+    timeout-minutes: 5
     steps:
       - name: Fail if any lint gate failed
         run: |
@@ -357,6 +382,7 @@ jobs:
     needs: [changes, lint-gate]
     if: ${{ !cancelled() && needs.lint-gate.result == 'success' && needs.changes.outputs.run_uefi == 'true' }}
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@v5
       - uses: ./.github/actions/setup-rust-cache
@@ -378,6 +404,7 @@ jobs:
     needs: [changes, lint-gate]
     if: ${{ !cancelled() && needs.lint-gate.result == 'success' && needs.changes.outputs.run_boot_smoke == 'true' }}
     runs-on: ubuntu-latest
+    timeout-minutes: 120
     strategy:
       fail-fast: false
       matrix:
@@ -517,7 +544,7 @@ jobs:
     needs: [changes, lint-gate]
     if: ${{ !cancelled() && needs.lint-gate.result == 'success' && needs.changes.outputs.run_musl_demo == 'true' }}
     runs-on: ubuntu-latest
-    timeout-minutes: 45
+    timeout-minutes: 40
     outputs:
       groups: ${{ steps.groups.outputs.groups }}
     steps:
@@ -617,7 +644,7 @@ jobs:
     needs: [changes, lint-gate]
     if: ${{ !cancelled() && needs.lint-gate.result == 'success' && needs.changes.outputs.run_net_smoke == 'true' }}
     runs-on: ubuntu-latest
-    timeout-minutes: 45
+    timeout-minutes: 40
     steps:
       - uses: actions/checkout@v5
 
@@ -1221,6 +1248,7 @@ jobs:
     needs: [changes, lint-gate]
     if: ${{ !cancelled() && needs.lint-gate.result == 'success' && needs.changes.outputs.run_feature_matrix == 'true' }}
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     strategy:
       fail-fast: false
       matrix:
