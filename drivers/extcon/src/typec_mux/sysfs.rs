@@ -48,10 +48,10 @@ pub fn typec_mux_class_init() {
     let _ = class_dir();
 }
 
-fn virtual_container() -> Arc<Kobject> {
+fn virtual_container(class: &str) -> Arc<Kobject> {
     let devices = get_or_create_child(&get_root(), "devices");
     let virt = get_or_create_child(&devices, "virtual");
-    get_or_create_child(&virt, "typec_mux")
+    get_or_create_child(&virt, class)
 }
 
 /// The `uevent` body (`dev_uevent`: the device type's name).
@@ -61,17 +61,17 @@ pub fn uevent_body(devtype: &str) -> String {
 
 /// Create the device's node, link it into the class and announce it with
 /// `KOBJ_ADD`. Idempotent.
-pub(super) fn publish(dev: &ClassDevice, parent: Option<&Arc<Kobject>>) {
+pub(crate) fn publish(dev: &ClassDevice, parent: Option<&Arc<Kobject>>) {
     if dev.kobj.lock().is_some() {
         return;
     }
     let container = match parent {
-        Some(p) => get_or_create_child(p, "typec_mux"),
-        None => virtual_container(),
+        Some(p) => get_or_create_child(p, dev.class_name()),
+        None => virtual_container(dev.class_name()),
     };
     let node = get_or_create_child(&container, dev.name());
     kobject_add_uevent_attr(&node, uevent_body(dev.devtype()));
-    let class = class_dir();
+    let class = class_register(dev.class_name());
     node.add_symlink("subsystem", relative_link(&node, &class));
     if let Some(p) = parent {
         node.add_symlink("device", relative_link(&node, p));
@@ -93,7 +93,7 @@ pub(super) fn publish(dev: &ClassDevice, parent: Option<&Arc<Kobject>>) {
 
 /// Undo [`publish`]: `KOBJ_REMOVE`, the class link, the node, and the glue
 /// directory once empty (`cleanup_glue_dir`).
-pub(super) fn unpublish(dev: &ClassDevice) {
+pub(crate) fn unpublish(dev: &ClassDevice) {
     let Some(node) = dev.kobj.lock().take() else {
         return;
     };
@@ -101,16 +101,18 @@ pub(super) fn unpublish(dev: &ClassDevice) {
     if let Some(fwnode) = dev.fwnode() {
         software_node_notify_remove(&node, fwnode);
     }
-    class_dir().remove_symlink(dev.name());
+    class_register(dev.class_name()).remove_symlink(dev.name());
     let container = match dev.parent.lock().take() {
-        Some(parent) => parent.get_child("typec_mux").map(|c| (Some(parent), c)),
-        None => Some((None, virtual_container())),
+        Some(parent) => parent
+            .get_child(dev.class_name())
+            .map(|c| (Some(parent), c)),
+        None => Some((None, virtual_container(dev.class_name()))),
     };
     if let Some((parent, container)) = container {
         container.remove_child(dev.name());
         if let Some(parent) = parent {
             if container.child_names().is_empty() {
-                parent.remove_child("typec_mux");
+                parent.remove_child(dev.class_name());
             }
         }
     }
