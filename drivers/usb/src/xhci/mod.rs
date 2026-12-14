@@ -2679,10 +2679,12 @@ impl Xhci {
     async fn port_reset_once(&self, port: u8, off: u64) -> Result<u32, XhciError> {
         // SAFETY: identity-mapped MMIO; off bounded by caller.
         let cur = unsafe { self.mmio.read32(off) };
-        // Assert PR + keep PP. Mask RW1C change bits to 0 so this
-        // write doesn't accidentally clear them, and skip PED
-        // (RW1C, leave 0).
-        let to_write = (cur & !PORTSC_CHG_MASK) & !PORTSC_PED | PORTSC_PR | PORTSC_PP;
+        // A USB3 port in Inactive/ComplianceMode needs a warm
+        // reset (WPR) to retrain the link; a hot reset (PR) never
+        // brings it to PED/U0 (Linux xhci-hub.c, #3747). The write
+        // is neutral: no change bit cleared, PED/PR/LWS not echoed.
+        let kind = op::port_reset_kind(cur, self.port_protocols[port as usize] == 3);
+        let to_write = op::port_reset_write_value(cur, kind);
         // SAFETY: same.
         unsafe {
             self.mmio.write32(off, to_write);
@@ -2697,7 +2699,7 @@ impl Xhci {
             }
             // SAFETY: same.
             let v = unsafe { self.mmio.read32(off) };
-            if v & PORTSC_PR == 0 && v & PORTSC_PRC != 0 {
+            if op::port_reset_complete(v, kind) {
                 // Ack PRC + CSC together. CSC (RW1C, bit 17) latches
                 // on the connect that triggered this reset; leaving
                 // it asserted livelocks a level-triggered INTx
@@ -2711,8 +2713,10 @@ impl Xhci {
                 // The writeback must not carry PED: it is RW1C and the
                 // reset just set it, so echoing it disables the port
                 // the controller enabled (`xhci_port_state_to_neutral`).
-                let ack =
-                    op::PortStatus::clear_changes_value(v, PORTSC_PRC | PORTSC_CSC | PORTSC_PEC);
+                let ack = op::PortStatus::clear_changes_value(
+                    v,
+                    PORTSC_PRC | PORTSC_CSC | PORTSC_PEC | op::PORTSC_WRC,
+                );
                 // SAFETY: same.
                 unsafe {
                     self.mmio.write32(off, ack);
