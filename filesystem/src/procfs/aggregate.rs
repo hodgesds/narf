@@ -11,7 +11,7 @@
 //!   /proc/diskstats     — per-block-device I/O counters
 //!   /proc/interrupts    — per-IRQ per-CPU fire counts
 //!   /proc/softirqs      — per-softirq-type per-CPU counters
-//!   /proc/swaps         — swap area list (header only — no area is enabled)
+//!   /proc/swaps         — swap area list (capacity-bounded areas)
 //!   /proc/modules       — loadable kernel modules (deferred: LKM agent)
 //!   /proc/iomem         — physical memory layout (deferred: MM wiring)
 //!   /proc/ioports       — I/O port allocations (deferred: IO crate)
@@ -316,25 +316,36 @@ fn gen_softirqs() -> Vec<u8> {
 //
 // Linux: mm/swapfile.c swap_show
 //
-// Header only, which is what Linux shows when no swap area is enabled —
-// and no boot path in this tree enables one. NARF DOES have a swap
-// subsystem (`narf_memory::swap`: slot allocator, prioritized areas, a
-// compressed-RAM backend, reclaim integration); it is opt-in behind the
-// `zram` boot flag, and nothing passes that flag. The comment here used to
-// read "NARF has no swap space", which sent at least one reader looking
-// for a subsystem that was in front of them.
-//
-// Listing real areas needs one thing the subsystem does not have: a per-
-// area CAPACITY. `SwapBackend` exposes no size, `SlotAllocator` has no
-// bound (`high_water` grows on demand), and the zpool is unbounded — so
-// there is no honest value for the `Size` column. The high-water mark
-// equals `Used` until pages fault back in, which `free` would read as swap
-// 100% full; zero is worse, since parsers divide by it. Give areas a
-// capacity first, then this can render them.
+// Tiered areas (#3699) carry a capacity, so they can render honestly:
+// Size = capacity, Used = resident pages, both in KiB as Linux prints.
+// Legacy unbounded areas (the boot-flag zram area) have no finite Size;
+// inventing one (or printing Used as Size, which `free` reads as 100%
+// full) would be a fabricated number, so they are omitted until the
+// default area gets a capacity policy. Filename/Type name the tier and
+// swap_type — NARF areas are not files or partitions and do not claim
+// to be.
+fn render_swaps(descs: &[narf_memory::SwapAreaDesc]) -> Vec<u8> {
+    let mut s = String::from("Filename\t\t\t\tType\t\tSize\t\tUsed\t\tPriority\n");
+    for d in descs {
+        let Some(capacity) = d.capacity_pages else {
+            continue;
+        };
+        let _ = writeln!(
+            s,
+            "{}-{}\t\t{}\t\t{}\t\t{}\t\t{}",
+            d.tier.name(),
+            d.swap_type,
+            d.tier.name(),
+            capacity.saturating_mul(4),
+            d.resident.saturating_mul(4),
+            d.priority
+        );
+    }
+    s.into_bytes()
+}
+
 fn gen_swaps() -> Vec<u8> {
-    "Filename\t\t\t\tType\t\tSize\t\tUsed\t\tPriority\n"
-        .as_bytes()
-        .to_vec()
+    render_swaps(&narf_memory::swap_area_descs())
 }
 
 // ── /proc/modules ────────────────────────────────────────────────────
@@ -1816,6 +1827,47 @@ fn smoke_swaps_header_only() -> TestResult {
     }
 }
 kernel_test_in!("filesystem/procfs/aggregate", smoke_swaps_header_only);
+
+/// Bounded tiered areas render with KiB Size/Used; unbounded areas are
+/// omitted rather than given a fabricated Size.
+fn smoke_swaps_renders_bounded_areas() -> TestResult {
+    let descs = [
+        narf_memory::SwapAreaDesc {
+            swap_type: 1,
+            tier: narf_memory::SwapTier::FastBlock,
+            priority: 5,
+            capacity_pages: Some(1024),
+            resident: 16,
+            pages_out: 16,
+            pages_in: 0,
+            pages_moved_in: 0,
+        },
+        narf_memory::SwapAreaDesc {
+            swap_type: 0,
+            tier: narf_memory::SwapTier::CompressedRam,
+            priority: 0,
+            capacity_pages: None,
+            resident: 8,
+            pages_out: 8,
+            pages_in: 0,
+            pages_moved_in: 0,
+        },
+    ];
+    let Ok(text) = String::from_utf8(render_swaps(&descs)) else {
+        return TestResult::Fail("swaps render not utf-8");
+    };
+    if !text.contains("fast-block-1") || !text.contains("4096") || !text.contains("64") {
+        return TestResult::Fail("bounded swap area row missing or wrong KiB");
+    }
+    if text.contains("compressed-ram-0") {
+        return TestResult::Fail("unbounded area rendered with fabricated size");
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "filesystem/procfs/aggregate",
+    smoke_swaps_renders_bounded_areas
+);
 
 /// /proc/slabinfo: version 2.1 header.
 fn smoke_slabinfo_version_header() -> TestResult {
