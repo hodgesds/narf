@@ -102,6 +102,22 @@ such controllers; it never starts, resets, or speaks to the ICM firmware.
   drops the transport when the session ends or the peer leaves the
   topology; CM exit disconnects every bound path
   (`Control::release_all_data_links`).
+- `security::SecurityLevel` is the Linux domain security-level model
+  (`none`/`user`/`secure`/`dponly`/`usbonly`/`nopcie`, exact sysfs
+  strings from `Documentation/ABI/testing/sysfs-bus-thunderbolt`),
+  with `security::SOFTWARE_CM_LEVEL` recording that the Linux
+  software CM advertises `user`. `SecurityLevel::admits` gates only
+  PCIe tunnels (the DMA-master path): DP/USB are never gated,
+  `user`/`secure` wait for authorization, `dponly`/`nopcie` never
+  admit PCIe, `usbonly` admits only the dock's own depth-1 link.
+  `security::DeviceAuth` mirrors the device `authorized`/`boot`/`key`
+  attributes (32-byte hex key staging, empty clears; `authorized`
+  writes 0/1/2 interpreted against staged key and domain
+  deauthorization support), and `security::BootAcl` the domain
+  `boot_acl` full-list semantics (capacity visible as empty slots).
+  This is the policy model only: no default level is wired into
+  `reconcile` yet, so tunnel behaviour is unchanged until the sysfs
+  surface exists to authorize through (§8).
 - `register_initcalls()` registers PCI discovery at Device and starts one
   task per natively managed controller at Late. MSI-X wakes the task, with bounded timed
   polling when MSI-X is unavailable. No config transaction holds a spinlock
