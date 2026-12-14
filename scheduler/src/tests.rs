@@ -4798,15 +4798,15 @@ kernel_test_in!(
 );
 
 // The `on_tick` hook is an OVERHEAD-gated DECISION: `policy_wants_tick()` is
-// false for the plain in-tree ZST policies (Fifo/Priority/Eevdf ride the core
+// false for the plain in-tree ZST policies (Fifo/Priority ride the core
 // slice mechanism, so the tick path skips the whole hook) and true for a policy
-// that overrides it — including the default `ClassScheduler`, which now takes the
-// tick to run the periodic load balancer. The gate only skips the hook — it
-// never gates the resched STATE.
+// that overrides it — including `ClassScheduler` and the boot-default
+// `EevdfScheduler`, which take the tick to run the periodic balance pass.
+// The gate only skips the hook — it never gates the resched STATE.
 fn smoke_scheduler_policy_wants_tick_reflects_policy() -> TestResult {
     use crate::{
-        install_scheduler, ClassScheduler, CpuId, CpuSchedContext, FifoScheduler, RunQueue,
-        SchedPolicy, Scheduler, TaskHandle,
+        install_scheduler, ClassScheduler, CpuId, CpuSchedContext, EevdfScheduler, FifoScheduler,
+        RunQueue, SchedPolicy, Scheduler, TaskHandle,
     };
     use narf_capabilities::{Cap, Grant};
 
@@ -4840,6 +4840,15 @@ fn smoke_scheduler_policy_wants_tick_reflects_policy() -> TestResult {
     }
     if !crate::policy_wants_tick() {
         return TestResult::Fail("ClassScheduler balances on tick and should want the hook");
+    }
+    // EevdfScheduler (the boot default) balances on tick too → the hook runs.
+    if install_scheduler(&cap, EevdfScheduler).is_err() {
+        let _ = install_scheduler(&cap, ClassScheduler);
+        return TestResult::Fail("install(Eevdf) failed");
+    }
+    if !crate::policy_wants_tick() {
+        let _ = install_scheduler(&cap, ClassScheduler);
+        return TestResult::Fail("EevdfScheduler balances on tick and should want the hook");
     }
     // A custom policy that overrides on_tick → the hook runs for it too.
     if install_scheduler(&cap, TicksAndReschedules).is_err() {

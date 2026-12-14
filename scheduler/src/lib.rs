@@ -1695,6 +1695,11 @@ pub(crate) struct WakeCell {
     /// built-in default class, no capability/budget gate, and stackful state.
     direct_eligible: AtomicBool,
     user_rt: AtomicBool,
+    /// Published `sched_priority` (1..=99) while `user_rt` holds, 0
+    /// otherwise. Written by `user_policy` wherever it publishes
+    /// `user_rt`, so the raw-waker path can place an RT wake without
+    /// taking the home queue lock to find the slot's spec.
+    rt_priority: core::sync::atomic::AtomicI8,
     /// Excludes executor dispatch/work stealing while another task is directly
     /// running this continuation. Protected by the home run-queue lock when it
     /// transitions false->true; cleared before control returns to the executor.
@@ -2223,6 +2228,7 @@ fn new_wake_cell_with_cputime(
         wake_halt_gen: AtomicU64::new(0),
         stackful: AtomicPtr::new(core::ptr::null_mut()),
         user_rt: AtomicBool::new(false),
+        rt_priority: core::sync::atomic::AtomicI8::new(0),
         idle_worker: AtomicBool::new(false),
         direct_eligible: AtomicBool::new(direct_eligible),
         direct_claimed: AtomicBool::new(false),
@@ -2437,11 +2443,15 @@ fn bump_vfloor(cpu: usize, v: u64) {
 /// dispatch and reused by every wake-preemption check during that dispatch — so
 /// the check never rebuilds it from the (unreachable) `TaskSlot` or allocates.
 /// It exists because the check runs LATER, in the task's own-stack syscall-exit
-/// where the slot is detached. Publish and read are both on the SAME CPU and
-/// never concurrent (the read happens while the task is dispatched), so relaxed
-/// atomics plus an id guard (a mismatch = stale snapshot) suffice.
+/// where the slot is detached. Same-CPU reads are never concurrent with the
+/// publish, so relaxed atomics plus an id guard suffice there. Cross-CPU
+/// readers (RT push/pull placement, [`current_priority`]) additionally
+/// validate `seq`: the publisher bumps it odd before the fields and even
+/// after (a seqlock), so a remote reader never pairs one dispatch's id with
+/// another's class/priority.
 #[repr(align(64))]
 struct CurrentSched {
+    seq: AtomicU64,
     id: core::sync::atomic::AtomicU64,
     vruntime: core::sync::atomic::AtomicU64,
     vdeadline: core::sync::atomic::AtomicU64,
@@ -2450,6 +2460,7 @@ struct CurrentSched {
 }
 static CURRENT_SCHED: [CurrentSched; narf_lib::percpu::MAX_CPUS] = [const {
     CurrentSched {
+        seq: AtomicU64::new(0),
         id: core::sync::atomic::AtomicU64::new(0),
         vruntime: core::sync::atomic::AtomicU64::new(0),
         vdeadline: core::sync::atomic::AtomicU64::new(0),
@@ -2626,6 +2637,8 @@ fn publish_current_sched(cpu: usize, slot: &TaskSlot) {
         cputime.note_vruntime(slot.vruntime);
     }
     let s = &CURRENT_SCHED[cpu];
+    // Seqlock write side (see [`CurrentSched`]): odd while the fields move.
+    s.seq.fetch_add(1, Ordering::AcqRel);
     s.vruntime.store(slot.vruntime, Ordering::Relaxed);
     s.vdeadline.store(
         slot.vruntime.wrapping_add(EEVDF_BASE_SLICE),
@@ -2638,6 +2651,7 @@ fn publish_current_sched(cpu: usize, slot: &TaskSlot) {
     // id LAST: a same-CPU reader that sees the matching id has, by program
     // order, also seen the fields above.
     s.id.store(slot.id.raw(), Ordering::Relaxed);
+    s.seq.fetch_add(1, Ordering::Release);
 }
 
 /// Same-CPU dispatch identity used while a direct transfer suspends its root.
@@ -2654,11 +2668,157 @@ pub(crate) fn current_sched_snapshot(cpu: usize) -> policy::CurrentTask {
 
 pub(crate) fn publish_sched_snapshot(cpu: usize, saved: policy::CurrentTask) {
     let s = &CURRENT_SCHED[cpu];
+    s.seq.fetch_add(1, Ordering::AcqRel);
     s.vruntime.store(saved.vruntime, Ordering::Relaxed);
     s.vdeadline.store(saved.vdeadline, Ordering::Relaxed);
     s.class_rank.store(saved.class.rank(), Ordering::Relaxed);
     s.priority.store(saved.priority.raw(), Ordering::Relaxed);
     s.id.store(saved.id.raw(), Ordering::Relaxed);
+    s.seq.fetch_add(1, Ordering::Release);
+}
+
+/// What another CPU can know about the task running on one CPU: Linux's
+/// `rq->curr` priority as `find_lowest_rq` reads it. `Idle` is no task
+/// current (the weakest possible occupant); `Unknown` is a snapshot that
+/// would not validate (a dispatch in flight, or a nested pump whose outer
+/// task is current again) — placement must not choose an unknown CPU over
+/// a known weaker one, nor push off a home it cannot prove is blocked.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub(crate) enum CurrentPriority {
+    Idle,
+    Known(SchedClass, Priority),
+    Unknown,
+}
+
+/// Cross-CPU read of `cpu`'s published current priority. Validates the
+/// [`CurrentSched`] seqlock and that the snapshot still names the task
+/// `CURRENT_TASK` says is running there, so a task that has since blocked
+/// or exited reads `Idle`/`Unknown`, never its stale priority.
+pub(crate) fn current_priority(cpu: usize) -> CurrentPriority {
+    let Some(s) = CURRENT_SCHED.get(cpu) else {
+        return CurrentPriority::Unknown;
+    };
+    let running = CURRENT_TASK[cpu].0.load(Ordering::Acquire);
+    if running == TaskId::NONE.raw() {
+        return CurrentPriority::Idle;
+    }
+    for _ in 0..4 {
+        let seq = s.seq.load(Ordering::Acquire);
+        if seq % 2 != 0 {
+            core::hint::spin_loop();
+            continue;
+        }
+        let id = s.id.load(Ordering::Relaxed);
+        let class = SchedClass::from_rank(s.class_rank.load(Ordering::Relaxed));
+        let priority = Priority(s.priority.load(Ordering::Relaxed));
+        if s.seq.load(Ordering::Acquire) != seq {
+            continue;
+        }
+        if id != running || CURRENT_TASK[cpu].0.load(Ordering::Acquire) != running {
+            return CurrentPriority::Unknown;
+        }
+        return CurrentPriority::Known(class, priority);
+    }
+    CurrentPriority::Unknown
+}
+
+/// Whether a task of (`class`, `priority`) would preempt `current`:
+/// strictly higher class, or same class at a strictly stronger priority
+/// (numerically lower raw; RT99 is `Priority(-99)`). An idle CPU is
+/// preempted by anything; an unknown one by nothing we can prove.
+#[inline]
+pub(crate) fn priority_outranks(
+    class: SchedClass,
+    priority: Priority,
+    current: CurrentPriority,
+) -> bool {
+    match current {
+        CurrentPriority::Idle => true,
+        CurrentPriority::Unknown => false,
+        CurrentPriority::Known(c, p) => {
+            class.rank() > c.rank() || (class == c && priority.raw() < p.raw())
+        }
+    }
+}
+
+/// Whether `current` keeps a task of (`class`, `priority`) from running:
+/// it outranks the task, or matches it in class and priority — an equal
+/// RT task ahead in FIFO order blocks just as a stronger one does, which
+/// is why Linux pushes an RT wakee off a CPU running its own priority
+/// when a lower-priority CPU exists.
+#[inline]
+pub(crate) fn priority_blocked_by(
+    class: SchedClass,
+    priority: Priority,
+    current: CurrentPriority,
+) -> bool {
+    match current {
+        CurrentPriority::Known(c, p) => {
+            c.rank() > class.rank() || (c == class && p.raw() <= priority.raw())
+        }
+        CurrentPriority::Idle | CurrentPriority::Unknown => false,
+    }
+}
+
+/// The weakest occupant a task of (`class`, `priority`) can preempt, among
+/// `candidates` (CPU, published current): Linux `find_lowest_rq`. Idle
+/// CPUs are weakest, then lower class, then weaker priority; ties keep
+/// the first (lowest-numbered) candidate. Pure so the RT placement
+/// fixture is testable without live CPUs.
+fn lowest_priority_cpu(
+    candidates: impl Iterator<Item = (usize, CurrentPriority)>,
+    class: SchedClass,
+    priority: Priority,
+) -> Option<usize> {
+    // Weakness key, larger is weaker: idle CPU first, then inverse class
+    // rank, then the raw priority (higher raw = weaker).
+    let weakness = |current: CurrentPriority| match current {
+        CurrentPriority::Idle => (1u8, u8::MAX, i8::MAX),
+        CurrentPriority::Known(c, p) => (0, u8::MAX - c.rank(), p.raw()),
+        CurrentPriority::Unknown => (0, 0, i8::MIN),
+    };
+    let mut best: Option<(usize, (u8, u8, i8))> = None;
+    for (cpu, current) in candidates {
+        if !priority_outranks(class, priority, current) {
+            continue;
+        }
+        let key = weakness(current);
+        if best.is_none_or(|(_, best_key)| key > best_key) {
+            best = Some((cpu, key));
+        }
+    }
+    best.map(|(cpu, _)| cpu)
+}
+
+/// [`lowest_priority_cpu`] over the live CPUs in `allowed` other than
+/// `exclude` that take part in scheduling.
+pub(crate) fn lowest_priority_allowed(
+    exclude: usize,
+    allowed: CpuMask,
+    class: SchedClass,
+    priority: Priority,
+) -> Option<usize> {
+    lowest_priority_cpu(
+        allowed
+            .without(exclude)
+            .iter()
+            .filter(|&cpu| cpu_schedulable(cpu))
+            .map(|cpu| (cpu, current_priority(cpu))),
+        class,
+        priority,
+    )
+}
+
+/// Where an RT task of `priority` homed on `home` should run instead:
+/// `None` while it can preempt (or is already running ahead of) home's
+/// current task; otherwise the lowest-priority allowed CPU it can
+/// preempt — busy fair CPUs included, not only idle siblings (Linux
+/// `select_task_rq_rt` / `find_lowest_rq`).
+fn rt_wake_target(home: usize, allowed: CpuMask, priority: Priority) -> Option<usize> {
+    if !priority_blocked_by(SchedClass::Realtime, priority, current_priority(home)) {
+        return None;
+    }
+    lowest_priority_allowed(home, allowed, SchedClass::Realtime, priority)
 }
 
 /// Boolean adapter for callers that do not retain a deferred wake decision.
@@ -3108,19 +3268,35 @@ pub fn migrate_task(handle: policy::TaskHandle, to: CpuId) {
 /// Whether `slot` may be pushed off its CPU to `to`: `to` must be in the task's
 /// affinity, a user/address-space task only migrates once user-task SMP is enabled
 /// (mirroring the steal floor), and — like the pull side (`try_steal_from`) — a
-/// just-run, cache-hot task is left in place rather than bounced.
+/// just-run, cache-hot task is left in place rather than bounced. A realtime
+/// task is exempt from the cache-hot window: `migration_cost` must not keep
+/// an RT task queued behind a stronger RT task while a weaker CPU runs fair
+/// work (Linux's RT push/pull has no `task_hot` gate). An admitted RT
+/// reservation stays pinned to its admission CPU.
 fn push_migratable(slot: &TaskSlot, to: CpuId, now: u64) -> bool {
+    if slot.rt_reservation.is_some() {
+        return false;
+    }
     if slot.awake.mm.is_user() && !user_task_smp_enabled() {
         return false;
     }
     if !slot.spec.affinity.allowed.contains(to) {
         return false;
     }
-    !task_is_migration_hot(
-        slot.awake.last_run_cycles.load(Ordering::Acquire),
-        now,
-        tunables::migration_cost_cycles(),
-    )
+    !migration_hot_for(slot, now, tunables::migration_cost_cycles())
+}
+
+/// The cache-hot test as migration paths apply it: every class but
+/// realtime and deadline (Linux's RT/DL push/pull has no `task_hot`
+/// gate). See [`push_migratable`].
+#[inline]
+fn migration_hot_for(slot: &TaskSlot, now: u64, migration_cost: u64) -> bool {
+    !matches!(slot.spec.class, SchedClass::Realtime | SchedClass::Deadline)
+        && task_is_migration_hot(
+            slot.awake.last_run_cycles.load(Ordering::Acquire),
+            now,
+            migration_cost,
+        )
 }
 
 /// Executor-round handler for a pending [`migrate_task`] on `cpu`: dequeue the
@@ -4779,6 +4955,9 @@ pub fn __reset_queues_for_test() {
         *pending.lock() = None;
         MIGRATE_PENDING[cpu].store(false, Ordering::Release);
     }
+    for pending in RT_PULL_PENDING.iter() {
+        pending.store(0, Ordering::Relaxed);
+    }
     for state in ACTIVE_BALANCE.iter() {
         state.push_cpu.store(0, Ordering::Relaxed);
         state.failed.store(0, Ordering::Relaxed);
@@ -6388,12 +6567,39 @@ fn park_slot(
 /// Push `slot` onto `cpu`'s ready queue. Panics if `init()` hasn't run.
 fn enqueue_on(cpu: usize, mut slot: TaskSlot, mut reason: policy::TaskEnqueueReason) {
     // A [`wake_on`] destination: one relaxed load unless one is pending.
-    let cpu = if slot.awake.wake_cpu.load(Ordering::Relaxed) == NO_WAKE_CPU {
-        cpu
-    } else {
+    let explicit_wake_cpu = slot.awake.wake_cpu.load(Ordering::Relaxed) != NO_WAKE_CPU;
+    let cpu = if explicit_wake_cpu {
         take_wake_cpu(&slot, cpu, &mut reason)
+    } else {
+        cpu
     };
     user_policy::refresh(&mut slot, cpu);
+    // RT push at the one boundary that knows the slot (Linux
+    // `select_task_rq_rt` on wake, `push_rt_tasks` thereafter): a runnable
+    // RT task that cannot run on `cpu` — a stronger or equal RT task is
+    // current there — goes to the lowest-priority allowed CPU it can
+    // preempt, busy fair CPUs included, instead of queueing behind the
+    // stronger RT task while fair work runs elsewhere. An explicit
+    // `wake_on` destination wins; an admitted reservation is pinned by
+    // its single-CPU affinity and never retargets. The recursive call
+    // cannot bounce back: at the destination the task preempts the
+    // published current, so it is not blocked there.
+    if !explicit_wake_cpu
+        && slot.spec.class == SchedClass::Realtime
+        && slot.rt_reservation.is_none()
+        && STEAL_ENABLED.load(Ordering::Acquire)
+        && slot.awake.executor_runnable()
+        && (!slot.awake.mm.is_user() || user_task_smp_enabled())
+        && slot_is_dispatchable(&slot, narf_time::now_cycles())
+    {
+        refresh_slot_affinity(&mut slot);
+        if let Some(target) =
+            rt_wake_target(cpu, slot.spec.affinity.allowed.mask(), slot.spec.priority)
+        {
+            enqueue_on(target, slot, policy::TaskEnqueueReason::Migrated);
+            return;
+        }
+    }
     // A selection that requeues before execution has spent no CPU credit.
     // Executed picks have already consumed this marker at their charge site.
     slot.dispatch_reason = policy::DispatchReason::Policy;
@@ -8063,16 +8269,31 @@ pub fn wake_preempt_task(waker: Waker, expected_task: u64) {
     stackful::note_urgent_wake_preempt(expected_task);
 }
 
+/// Whether the wake-time move may take `slot` to `dest`: the plain
+/// direct-handoff shape, or a realtime task the RT placement chose —
+/// runnable and dispatchable (not throttled), affinity-permitted, its
+/// published scheduling still current, a user task only under user-task
+/// SMP, and never an admitted reservation (pinned to its admission CPU).
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+fn wakee_migratable(slot: &TaskSlot, dest: CpuId) -> bool {
+    direct_handoff_slot_eligible(slot, dest)
+        || (slot.spec.class == SchedClass::Realtime
+            && slot.rt_reservation.is_none()
+            && user_policy::up_to_date(slot)
+            && slot.spec.affinity.allowed.contains(dest)
+            && (!slot.awake.mm.is_user() || user_task_smp_enabled())
+            && slot_is_dispatchable(slot, narf_time::now_cycles()))
+}
+
 /// Non-blocking core migrate: move the wakee identified by `cell` from `home`'s
 /// ready queue onto `target`'s, notifying the policy of the Dequeued(Migrated)
 /// transition (the paired Enqueued fires inside `enqueue_on`). Returns `true`
 /// iff the slot moved — in which case `enqueue_on`'s remote path has already
-/// kicked `target` (the `ttwu_queue_wakelist` IPI). The `direct_handoff_slot_eligible`
-/// gate makes this conservative and proven-safe: it moves only a plain, runnable,
-/// affinity-permitted task (Default class, NORMAL prio, unthrottled, no
-/// donation) — RT/budgeted/pinned tasks stay put (their affinity or class
-/// blocks selection anyway). Non-blocking (`try_lock`): any contention returns
-/// `false` so the caller falls back to kicking `home`, so a wake is never lost.
+/// kicked `target` (the `ttwu_queue_wakelist` IPI). The [`wakee_migratable`]
+/// gate makes this conservative and proven-safe: a plain runnable task, or
+/// an RT task placed by priority. Non-blocking (`try_lock`): any contention
+/// returns `false` so the caller falls back to kicking `home` (and, for RT,
+/// asking `target` to pull), so a wake is never lost.
 /// This is the same non-blocking move as [`try_sync_wake_affine`], generalized
 /// to a policy-selected `target` instead of the waker's CPU.
 // Out of line: moves a 688-byte `TaskSlot` through `Option` layers, and
@@ -8094,8 +8315,7 @@ fn try_migrate_wakee_to(home: u32, target: u32, cell: *const WakeCell) -> bool {
             let mut ready = READY[source].try_lock()?;
             let queue = ready.as_mut()?;
             let position = queue.iter().position(|slot| {
-                core::ptr::eq(Arc::as_ptr(&slot.awake), cell)
-                    && direct_handoff_slot_eligible(slot, dest)
+                core::ptr::eq(Arc::as_ptr(&slot.awake), cell) && wakee_migratable(slot, dest)
             });
             position.and_then(|position| queue.remove(position))
         };
@@ -8117,7 +8337,7 @@ fn try_migrate_wakee_to(home: u32, target: u32, cell: *const WakeCell) -> bool {
         let slots = parked.as_mut()?;
         // SAFETY: the wake path's live Waker pins cell through this call.
         let (index, entry) = slots.for_cell(source, unsafe { &*cell })?;
-        if !direct_handoff_slot_eligible(&entry.slot, dest) {
+        if !wakee_migratable(&entry.slot, dest) {
             return None;
         }
         let id = entry.slot.id;
@@ -8162,7 +8382,10 @@ fn notify_wake_cpu_once(cpu: u32, notified: Option<u32>) {
 ///   round, cache-hot. Only a backlog of fresh wakes since its last round
 ///   (`WAKE_PRESSURE` ≥ 2) asks for an idle sibling.
 /// - **Running another task** (Linux: `prev` is busy): ask for an idle,
-///   allowed sibling and move the task there.
+///   allowed sibling and move the task there. An RT wakee blocked by a
+///   stronger or equal RT current instead goes to the lowest-priority
+///   allowed CPU it can preempt, busy fair CPUs included (Linux
+///   `select_task_rq_rt`), or that CPU is asked to pull it.
 /// - **Not rescheduling** ([`cpu_not_rescheduling`]: awake, no scheduling
 ///   point for `NOT_RESCHEDULING_NS`, perhaps with interrupts masked, so an
 ///   IPI to it does nothing): the task must not stay. Move it to an idle
@@ -8205,6 +8428,28 @@ fn wake_place_and_kick(cell: *const WakeCell, home: u32, task: u64, notified: Op
         notify_wake_cpu_once(home, notified);
         return;
     }
+    // An RT wakee blocked by home's current task (a stronger or equal RT
+    // task) is placed by priority, not by idle-sibling search: it may
+    // preempt a busy fair CPU, so neither the backlog gate nor wake
+    // affinity below may keep it queued behind the stronger RT task.
+    let rt_priority = {
+        // SAFETY: every caller pins `cell` for this call — `wake_raw` owns
+        // the WakeCell Arc, `wake_by_ref_impl`'s caller holds a live Waker
+        // (hence a live Arc), and `wake_preempt_task`'s consumed Waker owns
+        // its Arc until it returns — the same pin `try_migrate_wakee_to`
+        // already relies on. Only the atomic `user_rt`/`rt_priority`
+        // publications are read through the shared reference.
+        let cell = unsafe { &*cell };
+        if cell.user_rt.load(Ordering::Acquire) {
+            let raw = cell.rt_priority.load(Ordering::Acquire);
+            (1..=99).contains(&raw).then_some(Priority(-raw))
+        } else {
+            None
+        }
+    };
+    let rt_blocked = rt_priority.is_some_and(|priority| {
+        priority_blocked_by(SchedClass::Realtime, priority, current_priority(h))
+    });
     let me = narf_lib::percpu::current_cpu();
     let remote = h != me;
     let not_rescheduling = remote && cpu_not_rescheduling(h, narf_time::now_cycles());
@@ -8221,7 +8466,7 @@ fn wake_place_and_kick(cell: *const WakeCell, home: u32, task: u64, notified: Op
     // wake too, so `< 2` means "only this wake". Without that gate the
     // futexbench5 cold-wake chain regressed 3.7 -> 9.5 µs/wake.
     let backlog = WAKE_PRESSURE[h].load(Ordering::Acquire) >= 2;
-    if !not_rescheduling && !running_other && !backlog {
+    if !not_rescheduling && !running_other && !backlog && !rt_blocked {
         notify_wake_cpu_once(home, notified);
         return;
     }
@@ -8232,7 +8477,9 @@ fn wake_place_and_kick(cell: *const WakeCell, home: u32, task: u64, notified: Op
     // local wake when there is no backlog; this covers the backlogged case
     // too, where migration would only move the consumer away from its
     // producer. Only scan for an idle CPU when the wakee's home is elsewhere.
-    if h == me {
+    // A blocked RT wakee is the exception: the producer keeping the CPU is
+    // exactly what blocks it.
+    if h == me && !rt_blocked {
         notify_wake_cpu_once(home, notified);
         return;
     }
@@ -8265,6 +8512,34 @@ fn wake_place_and_kick(cell: *const WakeCell, home: u32, task: u64, notified: Op
         }
         cpu_available_idle(c.0 as usize)
     };
+    // RT placement (Linux `select_task_rq_rt`): the lowest-priority
+    // allowed CPU the wakee can preempt, busy fair CPUs included. Move
+    // it there now; if the move cannot be taken from here (a contended
+    // queue, a slot staged where the move does not reach), ask that CPU
+    // to pull it at its next executor round instead (Linux
+    // `pull_rt_task`), and kick it so a fair task there yields promptly.
+    if rt_blocked {
+        let priority = rt_priority.expect("rt_blocked implies an RT wakee");
+        let allowed_mask = allowed_set.map_or(CpuMask::FULL, |set| set.mask());
+        if let Some(t) = lowest_priority_allowed(h, allowed_mask, SchedClass::Realtime, priority) {
+            if try_migrate_wakee_to(home, t as u32, cell) {
+                note_wake_placement(WakePlacement::Moved);
+                schedstat::note_ttwu_move(home, t as u32, t == me);
+                return;
+            }
+            request_rt_pull(t, h);
+            notify_wake_cpu_once(home, notified);
+            if t != me {
+                resched_remote_force(t as u32);
+            }
+            note_wake_placement(WakePlacement::PullKick);
+            return;
+        }
+        // No allowed CPU it can preempt: it queues at home, ahead of
+        // everything there but the stronger RT task.
+        notify_wake_cpu_once(home, notified);
+        return;
+    }
     let home_id = crate::affinity::CpuId(home);
     let waker = crate::affinity::CpuId(me as u32);
     let target = policy::try_with_scheduler(home_id, |scheduler| {
@@ -9309,6 +9584,11 @@ pub fn run_until_empty() {
         // the preemption. One relaxed load of this CPU's own line otherwise.
         if ACTIVE_BALANCE[cpu].push_cpu.load(Ordering::Relaxed) != 0 {
             run_pending_active_push(cpu);
+        }
+        // An RT pull a wake or the balance tick asked this CPU to make:
+        // one relaxed load of this CPU's own line when none is pending.
+        if RT_PULL_PENDING[cpu].load(Ordering::Relaxed) != 0 {
+            run_pending_rt_pull(cpu);
         }
         // Bound this round's number of polls by its initial queue length.
         // Pending wakes are activated before each selection, so policy may
@@ -10718,6 +10998,102 @@ fn try_steal_from(victim: usize, cpu: usize, strategy: &dyn crate::steal::StealS
     try_steal_counted(victim, cpu, strategy).is_some()
 }
 
+/// Which tasks a steal/pull may take. `Any` is the idle thief's search.
+/// `RealtimePull` is a busy-but-weaker CPU pulling only an RT task that
+/// would preempt its current task (Linux `pull_rt_task`): taking a fair
+/// task there would just move queueing from one busy CPU to another.
+#[derive(Copy, Clone)]
+enum StealMode {
+    Any,
+    RealtimePull(CurrentPriority),
+}
+
+impl StealMode {
+    fn admits(self, slot: &TaskSlot) -> bool {
+        match self {
+            StealMode::Any => true,
+            StealMode::RealtimePull(current) => {
+                slot.spec.class == SchedClass::Realtime
+                    && priority_outranks(SchedClass::Realtime, slot.spec.priority, current)
+            }
+        }
+    }
+}
+
+/// Ordering key for choosing WHICH task a thief takes: the task that
+/// would run first on the victim — eligibility tier, then class, then
+/// within DL the earliest absolute deadline (EDF), within RT the
+/// stronger priority (deadline, then FIFO order), within fair the
+/// earliest effective virtual deadline (vruntime with the
+/// sleeper-credit clamp, then nice). Stealing the first non-hot slot
+/// instead left an RT99 queued behind an idle-class task an idle CPU
+/// took first.
+#[derive(Copy, Clone)]
+struct StealKey {
+    tier: u8,
+    class: SchedClass,
+    priority: Priority,
+    vruntime: u64,
+    rt_order: i64,
+    deadline: Option<u64>,
+}
+
+fn steal_key(slot: &TaskSlot, eligibility: BudgetEligibility, victim: usize) -> StealKey {
+    StealKey {
+        tier: match eligibility {
+            BudgetEligibility::Eligible => 2,
+            BudgetEligibility::Borrowable => 1,
+            BudgetEligibility::Throttled => 0,
+        },
+        class: slot.spec.class,
+        priority: slot.spec.priority,
+        vruntime: slot
+            .sched_vruntime()
+            .max(vfloor(victim).saturating_sub(EEVDF_BASE_SLICE)),
+        rt_order: user_policy::order(slot),
+        // Mirror `TaskMeta::from_slot_at`: a DL task's absolute CBS
+        // deadline is its EDF key; native budgeted tasks keep their
+        // spec deadline.
+        deadline: user_policy::dl_abs_deadline(slot).or(slot.spec.budget.deadline_cycles),
+    }
+}
+
+/// Is `a` a strictly better steal than `b`? See [`StealKey`]. Ties keep
+/// the earlier queue position (the caller only replaces on `true`).
+fn steal_better(a: StealKey, b: StealKey) -> bool {
+    if a.tier != b.tier {
+        return a.tier > b.tier;
+    }
+    if a.class.rank() != b.class.rank() {
+        return a.class.rank() > b.class.rank();
+    }
+    if a.class == SchedClass::Deadline {
+        // EDF: earliest absolute deadline first; an unarmed DL task
+        // (`None`) orders after an armed one, as in the EEVDF pick.
+        return match (a.deadline, b.deadline) {
+            (Some(x), Some(y)) if x != y => x < y,
+            (Some(_), None) => true,
+            (None, Some(_)) => false,
+            _ => a.rt_order < b.rt_order,
+        };
+    }
+    if a.class == SchedClass::Realtime {
+        if a.priority != b.priority {
+            return a.priority.raw() < b.priority.raw();
+        }
+        return match (a.deadline, b.deadline) {
+            (Some(x), Some(y)) if x != y => x < y,
+            (Some(_), None) => true,
+            (None, Some(_)) => false,
+            _ => a.rt_order < b.rt_order,
+        };
+    }
+    if a.vruntime != b.vruntime {
+        return a.vruntime < b.vruntime;
+    }
+    a.priority.raw() < b.priority.raw()
+}
+
 /// [`try_steal_from`], returning on success how many tasks the victim had
 /// runnable before the move (its dispatchable queued tasks, plus one when it
 /// is busy); 0 when the task came from its staged wakes.
@@ -10725,6 +11101,15 @@ fn try_steal_counted(
     victim: usize,
     cpu: usize,
     strategy: &dyn crate::steal::StealStrategy,
+) -> Option<usize> {
+    try_steal_counted_mode(victim, cpu, strategy, StealMode::Any)
+}
+
+fn try_steal_counted_mode(
+    victim: usize,
+    cpu: usize,
+    strategy: &dyn crate::steal::StealStrategy,
+    mode: StealMode,
 ) -> Option<usize> {
     let thief = crate::affinity::CpuId(cpu as u32);
     let victim_id = crate::affinity::CpuId(victim as u32);
@@ -10755,7 +11140,9 @@ fn try_steal_counted(
             Some(q) => q,
             None => return None,
         };
-        // Linear scan for the first slot the strategy permits. The
+        // Linear scan for the BEST slot the strategy permits ([`StealKey`]:
+        // an RT task ahead of fair/idle work, the earliest fair deadline
+        // among peers), not the first non-hot one. The
         // default impl respects `affinity.allowed`; custom impls may
         // refuse on class/priority/id. Keep one runnable task on the victim:
         // otherwise every idle sibling can race the owner for a freshly-woken
@@ -10772,20 +11159,31 @@ fn try_steal_counted(
         // `nr_balance_failed > cache_nice_tries`).
         let stalled = cpu_not_rescheduling(victim, now);
         let mut dispatchable = 0usize;
-        let mut pos = None;
+        let mut pos: Option<(usize, StealKey)> = None;
         for (index, slot) in q.iter().enumerate() {
-            if !slot_is_dispatchable(slot, now) {
+            if !slot.awake.executor_runnable() {
+                continue;
+            }
+            let eligibility = user_policy::budget_view(slot, now).eligibility;
+            if eligibility == BudgetEligibility::Throttled {
                 continue;
             }
             dispatchable += 1;
-            let last_run = slot.awake.last_run_cycles.load(Ordering::Acquire);
-            if pos.is_none() && (stalled || !task_is_migration_hot(last_run, now, migration_cost)) {
-                let meta = crate::policy::TaskMeta::from_slot(slot);
-                if strategy.allow_steal(thief, &meta) {
-                    pos = Some(index);
-                }
+            // RT tasks are exempt from the cache-hot window
+            // ([`migration_hot_for`]); a stalled victim lifts it for all.
+            if !mode.admits(slot) || (!stalled && migration_hot_for(slot, now, migration_cost)) {
+                continue;
+            }
+            let key = steal_key(slot, eligibility, victim);
+            if pos.is_some_and(|(_, best)| !steal_better(key, best)) {
+                continue;
+            }
+            let meta = crate::policy::TaskMeta::from_slot_at(slot, now);
+            if strategy.allow_steal(thief, &meta) {
+                pos = Some((index, key));
             }
         }
+        let pos = pos.map(|(index, _)| index);
         ready_dispatchable = Some(dispatchable);
         ready_runnable = dispatchable + usize::from(victim_running || stalled);
         if !victim_has_stealable_surplus(victim_running || stalled, dispatchable) {
@@ -10839,7 +11237,9 @@ fn try_steal_counted(
     // contended, which means its owner or another thief is at it right now),
     // look at the wakes the victim has staged but not yet activated.
     match ready_dispatchable {
-        Some(dispatchable) => try_steal_staged(victim, cpu, strategy, dispatchable).then_some(0),
+        Some(dispatchable) => {
+            try_steal_staged(victim, cpu, strategy, dispatchable, mode).then_some(0)
+        }
         None => None,
     }
 }
@@ -10978,6 +11378,7 @@ fn try_steal_staged(
     cpu: usize,
     strategy: &dyn crate::steal::StealStrategy,
     ready_dispatchable: usize,
+    mode: StealMode,
 ) -> bool {
     let enqueued = WAKE_INBOX_LEN[victim].load(Ordering::Acquire);
     let woken = PARKED_WAKE_INBOX[victim].len.load(Ordering::Acquire);
@@ -11018,15 +11419,21 @@ fn try_steal_staged(
     // shortly. A stalled victim gives it nothing back: the task waits however
     // warm its cache is (Linux likewise migrates a hot task once balancing on
     // its behalf keeps failing, `nr_balance_failed > cache_nice_tries`).
-    let stealable = |slot: &TaskSlot| {
-        slot_is_dispatchable(slot, now)
-            && (stalled
-                || !task_is_migration_hot(
-                    slot.awake.last_run_cycles.load(Ordering::Acquire),
-                    now,
-                    migration_cost,
-                ))
-            && strategy.allow_steal(thief, &crate::policy::TaskMeta::from_slot_at(slot, now))
+    // RT tasks are exempt either way ([`migration_hot_for`]). Returns the
+    // slot's steal key when it may be taken, so each holding place yields
+    // its best candidate rather than its first.
+    let stealable = |slot: &TaskSlot| -> Option<StealKey> {
+        if !slot.awake.executor_runnable() || !mode.admits(slot) {
+            return None;
+        }
+        let eligibility = user_policy::budget_view(slot, now).eligibility;
+        if eligibility == BudgetEligibility::Throttled
+            || (!stalled && migration_hot_for(slot, now, migration_cost))
+            || !strategy.allow_steal(thief, &crate::policy::TaskMeta::from_slot_at(slot, now))
+        {
+            return None;
+        }
+        Some(steal_key(slot, eligibility, victim))
     };
 
     // Woken parked tasks first, found through their activation nodes: judging
@@ -11091,8 +11498,13 @@ fn try_steal_staged(
                     continue;
                 }
                 real += 1;
-                if candidate.is_none() && stealable(&entry.slot) {
-                    candidate = Some((index, entry.slot.id, *node));
+                if let Some(key) = stealable(&entry.slot) {
+                    let better = candidate
+                        .as_ref()
+                        .is_none_or(|(_, _, _, best)| steal_better(key, *best));
+                    if better {
+                        candidate = Some((index, entry.slot.id, *node, key));
+                    }
                 }
             }
             // Nodes outside this window are taken at face value.
@@ -11103,8 +11515,8 @@ fn try_steal_staged(
             if !floor_allows(runnable) {
                 return (false, None);
             }
-            let taken =
-                candidate.and_then(|(index, id, node)| Some((slots.take(index, id)?.slot, node)));
+            let taken = candidate
+                .and_then(|(index, id, node, _)| Some((slots.take(index, id)?.slot, node)));
             (true, taken)
         });
         // The slot is the thief's now and its parked token is clear, so
@@ -11161,12 +11573,15 @@ fn try_steal_staged(
     let taken = WAKE_INBOX[victim].try_lock().and_then(|mut inbox| {
         let len = inbox.len();
         let start = staged_window_start(&watch.inbox_skip, len, usize::MAX);
-        let position = inbox
-            .iter()
-            .enumerate()
-            .skip(start)
-            .take(STAGED_STEAL_SCAN)
-            .find_map(|(position, (slot, _))| stealable(slot).then_some(position));
+        let mut best: Option<(usize, StealKey)> = None;
+        for (position, (slot, _)) in inbox.iter().enumerate().skip(start).take(STAGED_STEAL_SCAN) {
+            if let Some(key) = stealable(slot) {
+                if best.is_none_or(|(_, best_key)| steal_better(key, best_key)) {
+                    best = Some((position, key));
+                }
+            }
+        }
+        let position = best.map(|(position, _)| position);
         staged_window_advance(
             &watch.inbox_skip,
             start,
@@ -11188,6 +11603,111 @@ fn try_steal_staged(
     note_staged_pull();
     enqueue_on(cpu, slot, reason);
     true
+}
+
+/// A pending RT pull per CPU: victim CPU + 1, zero when none. Recorded
+/// by a wake that could not move its RT wakee, or by the periodic
+/// balance pass on a CPU running weaker work; carried out at that CPU's
+/// next executor round, where taking the victim's queue locks and
+/// enqueueing locally are legal (the tick/wake contexts that record it
+/// must not). Linux runs the same deferral through `SCHED_SOFTIRQ`.
+static RT_PULL_PENDING: [AtomicU32; narf_lib::percpu::MAX_CPUS] =
+    [const { AtomicU32::new(0) }; narf_lib::percpu::MAX_CPUS];
+
+/// Ask `cpu` to pull a blocked RT task from `victim` at its next
+/// executor round, and request a reschedule so a weaker task running
+/// there yields to that round promptly.
+pub(crate) fn request_rt_pull(cpu: usize, victim: usize) {
+    if cpu >= RT_PULL_PENDING.len() || victim >= RT_PULL_PENDING.len() || cpu == victim {
+        return;
+    }
+    RT_PULL_PENDING[cpu].store(victim as u32 + 1, Ordering::Release);
+    NEED_RESCHED[cpu].store(true, Ordering::Release);
+}
+
+/// Executor-round half of [`request_rt_pull`]: take the best RT task on
+/// `victim` that would preempt this CPU's current task. Revalidated
+/// against the live current priority — if this CPU has since dispatched
+/// stronger work, nothing is pulled.
+fn run_pending_rt_pull(cpu: usize) {
+    let victim = RT_PULL_PENDING[cpu].swap(0, Ordering::AcqRel);
+    if victim == 0 || !STEAL_ENABLED.load(Ordering::Acquire) {
+        return;
+    }
+    let current = current_priority(cpu);
+    if current == CurrentPriority::Unknown {
+        return;
+    }
+    if let Some(strategy) = crate::steal::snapshot() {
+        let _ = try_steal_counted_mode(
+            victim as usize - 1,
+            cpu,
+            strategy.as_ref(),
+            StealMode::RealtimePull(current),
+        );
+    }
+}
+
+/// The victim a periodic RT pull should take from, for a CPU running
+/// (`class`, `priority`): another CPU whose current RT or DL task
+/// blocks a queued RT task that would preempt this CPU and may run
+/// here. The strongest such queued RT task wins. Bounded and
+/// non-blocking for the tick: only CPUs publishing an RT/DL current
+/// and an RT class bit are scanned, each queue under `try_lock`, at
+/// most 128 entries — the push side (wake/enqueue/tick on the
+/// overloaded CPU) covers anything this scan cannot see.
+pub(crate) fn rt_pull_victim(cpu: usize, class: SchedClass, priority: Priority) -> Option<usize> {
+    // An RT or DL current here cannot be preempted by a queued RT task.
+    if matches!(class, SchedClass::Realtime | SchedClass::Deadline)
+        || !STEAL_ENABLED.load(Ordering::Acquire)
+    {
+        return None;
+    }
+    let now = narf_time::now_cycles();
+    let mut best: Option<(usize, Priority)> = None;
+    for victim in narf_lib::smp::online_bitmap().without(cpu).iter() {
+        let CurrentPriority::Known(victim_class, victim_priority) = current_priority(victim) else {
+            continue;
+        };
+        if !matches!(victim_class, SchedClass::Realtime | SchedClass::Deadline)
+            || RUNNABLE_STATE[victim].class_mask.load(Ordering::Acquire)
+                & (1u8 << SchedClass::Realtime.rank())
+                == 0
+        {
+            continue;
+        }
+        let Some(queue) = READY[victim].try_lock() else {
+            continue;
+        };
+        let Some(queue) = queue.as_ref() else {
+            continue;
+        };
+        for slot in queue.iter().take(128) {
+            if slot.spec.class != SchedClass::Realtime
+                || slot.rt_reservation.is_some()
+                || !slot.spec.affinity.allowed.contains(CpuId(cpu as u32))
+                || (slot.awake.mm.is_user() && !user_task_smp_enabled())
+                || !priority_blocked_by(
+                    SchedClass::Realtime,
+                    slot.spec.priority,
+                    CurrentPriority::Known(victim_class, victim_priority),
+                )
+                || !priority_outranks(
+                    SchedClass::Realtime,
+                    slot.spec.priority,
+                    CurrentPriority::Known(class, priority),
+                )
+                || !slot_is_dispatchable(slot, now)
+            {
+                continue;
+            }
+            if best.is_none_or(|(_, best_priority)| slot.spec.priority.raw() < best_priority.raw())
+            {
+                best = Some((victim, slot.spec.priority));
+            }
+        }
+    }
+    best.map(|(victim, _)| victim)
 }
 
 #[inline]
@@ -11920,6 +12440,7 @@ fn block_on_inner<F: Future>(mut fut: F, allow_halt: bool) -> F::Output {
         wake_halt_gen: AtomicU64::new(0),
         stackful: AtomicPtr::new(core::ptr::null_mut()),
         user_rt: AtomicBool::new(false),
+        rt_priority: core::sync::atomic::AtomicI8::new(0),
         idle_worker: AtomicBool::new(false),
         direct_eligible: AtomicBool::new(false),
         direct_claimed: AtomicBool::new(false),
