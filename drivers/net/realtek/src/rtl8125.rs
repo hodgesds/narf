@@ -1782,7 +1782,7 @@ impl RtlNic {
                 &mut regs,
                 opts,
                 crate::features::WolMagic::MacOcpC0b6,
-                crate::features::WolPmeReg::Config2,
+                crate::features::WolPmeReg::Config2PmeSignal,
             );
             if !self.dash.load(Ordering::Acquire) {
                 let pll = self.mmio.read8(0x6f) | 0x40;
