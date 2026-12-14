@@ -22,10 +22,10 @@
 use alloc::vec::Vec;
 
 use crate::abi::{
-    get_u64, put_u32, put_u64, Errno, KvmCpuidEntry2, KvmMsrEntry, KvmResult, KVM_CPUID_FEATURES,
-    KVM_CPUID_SIGNATURE, KVM_FEATURES_IMPLEMENTED, KVM_MSR_ENABLED, MSR_KVM_POLL_CONTROL,
-    MSR_KVM_PV_EOI_EN, MSR_KVM_STEAL_TIME, MSR_KVM_SYSTEM_TIME, MSR_KVM_SYSTEM_TIME_NEW,
-    MSR_KVM_WALL_CLOCK, MSR_KVM_WALL_CLOCK_NEW,
+    get_u32, get_u64, put_u32, put_u64, Errno, KvmCpuidEntry2, KvmMsrEntry, KvmResult,
+    KVM_CPUID_FEATURES, KVM_CPUID_SIGNATURE, KVM_FEATURES_IMPLEMENTED, KVM_MAX_XCRS,
+    KVM_MSR_ENABLED, MSR_KVM_POLL_CONTROL, MSR_KVM_PV_EOI_EN, MSR_KVM_STEAL_TIME,
+    MSR_KVM_SYSTEM_TIME, MSR_KVM_SYSTEM_TIME_NEW, MSR_KVM_WALL_CLOCK, MSR_KVM_WALL_CLOCK_NEW,
 };
 use crate::clock::{StealTime, TscState};
 use crate::irq::PendingIrq;
@@ -302,6 +302,236 @@ impl Sregs {
     }
 }
 
+/// FPU/XSAVE state as the 4096-byte `kvm_xsave` image
+/// (`region[1024]`, `asm/kvm.h`). This is the single storage
+/// for both `KVM_GET/SET_XSAVE` and `KVM_GET/SET_FPU`: the
+/// first 512 bytes are the legacy FXSAVE area, and
+/// `kvm_fpu` is a field-wise view of it, so a SET_FPU is
+/// visible to a later GET_XSAVE and vice versa, as in Linux
+/// where both ioctls read/write the one guest FPU state.
+/// The flexible `extra[]` tail (`KVM_CAP_XSAVE2`) is not
+/// stored or transferred; the cap answers 0.
+///
+/// Legacy-area offsets (FXSAVE format): fcw 0, fsw 2, ftw 4,
+/// fop 6, fip 8, fdp 16, mxcsr 24, mxcsr_mask 28, st/mm
+/// registers 32..160, xmm 160..416. XSAVE header at 512:
+/// xstate_bv 512, xcomp_bv 520, reserved 528..576.
+///
+/// Storage-model honesty: the execution backend does not
+/// yet load this image on guest entry (the SVM backend's
+/// XSAVE areas are caller-supplied, `backend.rs`), so
+/// `KVM_CAP_XSAVE` answers 0 until that sync lands — the
+/// same stored-but-not-applied rule as `KVM_CAP_TSC_CONTROL`.
+/// The ioctls themselves round-trip exactly, which is what
+/// VMM state save/restore needs from this layer.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub struct XsaveState {
+    pub image: [u8; 4096],
+}
+
+impl Default for XsaveState {
+    /// Architectural reset image: FCW 0x037f, MXCSR 0x1f80,
+    /// everything else zero, including the XSAVE header
+    /// (xstate_bv 0 = every component in its init state).
+    fn default() -> Self {
+        let mut image = [0u8; 4096];
+        image[0..2].copy_from_slice(&0x037fu16.to_le_bytes());
+        put_u32(&mut image, 24, 0x1f80);
+        Self { image }
+    }
+}
+
+impl XsaveState {
+    pub fn xstate_bv(&self) -> u64 {
+        get_u64(&self.image, 512)
+    }
+
+    pub fn write_to(&self, buf: &mut [u8]) {
+        buf[..4096].copy_from_slice(&self.image);
+    }
+
+    /// Store a `kvm_xsave` image verbatim, with the one
+    /// architecturally certain check this layer can make
+    /// without the host's supported-feature mask: the XSAVE
+    /// header's reserved bytes (528..576) must be zero, or
+    /// XRSTOR would #GP on entry. xstate_bv/xcomp_bv feature
+    /// validation against the host mask belongs to the
+    /// backend entry path, like the full SREGS checks.
+    pub fn set_from(&mut self, buf: &[u8]) -> KvmResult<()> {
+        if buf[528..576].iter().any(|&b| b != 0) {
+            return Err(Errno::Einval);
+        }
+        self.image.copy_from_slice(&buf[..4096]);
+        Ok(())
+    }
+
+    /// Marshal the `kvm_fpu` view (416 bytes; offsets in
+    /// `abi::KvmFpu`) out of the legacy area. pad1/pad2
+    /// marshal as zero.
+    pub fn write_fpu(&self, buf: &mut [u8]) {
+        for b in &mut buf[..416] {
+            *b = 0;
+        }
+        // fpr[8][16] <- st/mm area, xmm[16][16] <- xmm area.
+        buf[0..128].copy_from_slice(&self.image[32..160]);
+        buf[128..132].copy_from_slice(&self.image[0..4]); // fcw, fsw
+        buf[132] = self.image[4]; // ftwx
+        buf[134..136].copy_from_slice(&self.image[6..8]); // last_opcode
+        buf[136..152].copy_from_slice(&self.image[8..24]); // last_ip, last_dp
+        buf[152..408].copy_from_slice(&self.image[160..416]); // xmm
+        buf[408..412].copy_from_slice(&self.image[24..28]); // mxcsr
+    }
+
+    /// Store a `kvm_fpu` view into the legacy area. Bytes
+    /// `kvm_fpu` does not carry — mxcsr_mask, the legacy
+    /// reserved/software area, the XSAVE header and every
+    /// extended component past 512 — are preserved, so a
+    /// SET_FPU never silently drops extended state a VMM
+    /// installed with SET_XSAVE. pad1/pad2 are ignored.
+    pub fn set_fpu(&mut self, buf: &[u8]) {
+        self.image[32..160].copy_from_slice(&buf[0..128]);
+        self.image[0..4].copy_from_slice(&buf[128..132]);
+        self.image[4] = buf[132];
+        self.image[5] = 0;
+        self.image[6..8].copy_from_slice(&buf[134..136]);
+        self.image[8..24].copy_from_slice(&buf[136..152]);
+        self.image[160..416].copy_from_slice(&buf[152..408]);
+        self.image[24..28].copy_from_slice(&buf[408..412]);
+    }
+}
+
+/// One stored XCR entry (`kvm_xcr` without its reserved
+/// word, which always marshals as zero).
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
+pub struct XcrEntry {
+    pub xcr: u32,
+    pub value: u64,
+}
+
+/// `kvm_xcrs` storage: up to [`KVM_MAX_XCRS`] entries,
+/// round-tripped verbatim (index and value). Linux today
+/// only ever reports XCR0 and validates values against the
+/// host feature mask on SET; this layer has no host mask,
+/// so value validation is the backend entry path's job,
+/// and `KVM_CAP_XCRS` answers 0 until the backend applies
+/// XCR0 on entry (stored-but-not-applied, as XSAVE above).
+/// What is validated here is the wire shape: `nr_xcrs`
+/// above 16 and a nonzero `flags` are `EINVAL`. Reserved
+/// words and padding marshal as zero, entries past
+/// `nr_xcrs` marshal as zero.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub struct XcrsState {
+    pub nr_xcrs: u32,
+    pub entries: [XcrEntry; KVM_MAX_XCRS],
+}
+
+impl Default for XcrsState {
+    /// Reset state: one entry, XCR0 = 1 (x87 only), the
+    /// architectural XCR0 reset value.
+    fn default() -> Self {
+        let mut entries = [XcrEntry::default(); KVM_MAX_XCRS];
+        entries[0] = XcrEntry { xcr: 0, value: 1 };
+        Self {
+            nr_xcrs: 1,
+            entries,
+        }
+    }
+}
+
+impl XcrsState {
+    /// The stored XCR0 value, if an entry for index 0 is
+    /// present (last one wins, matching sequential apply).
+    pub fn xcr0(&self) -> Option<u64> {
+        self.entries[..self.nr_xcrs as usize]
+            .iter()
+            .rev()
+            .find(|e| e.xcr == 0)
+            .map(|e| e.value)
+    }
+
+    pub fn write_to(&self, buf: &mut [u8]) {
+        for b in &mut buf[..392] {
+            *b = 0;
+        }
+        put_u32(buf, 0, self.nr_xcrs);
+        // flags (4), reserved words and padding stay zero.
+        for (i, e) in self.entries[..self.nr_xcrs as usize].iter().enumerate() {
+            let off = 8 + i * 16;
+            put_u32(buf, off, e.xcr);
+            put_u64(buf, off + 8, e.value);
+        }
+    }
+
+    pub fn set_from(&mut self, buf: &[u8]) -> KvmResult<()> {
+        let nr = get_u32(buf, 0);
+        if nr as usize > KVM_MAX_XCRS || get_u32(buf, 4) != 0 {
+            return Err(Errno::Einval);
+        }
+        let mut entries = [XcrEntry::default(); KVM_MAX_XCRS];
+        for (i, e) in entries[..nr as usize].iter_mut().enumerate() {
+            let off = 8 + i * 16;
+            e.xcr = get_u32(buf, off);
+            e.value = get_u64(buf, off + 8);
+        }
+        self.nr_xcrs = nr;
+        self.entries = entries;
+        Ok(())
+    }
+}
+
+/// `kvm_debugregs` storage: DR0..DR3, DR6, DR7. flags must
+/// be cleared on SET (api.rst §4.34) and DR6/DR7 must fit
+/// in 32 bits, both `EINVAL` as in Linux; flags/reserved
+/// marshal as zero. The backend does not yet load these
+/// on guest entry, so `KVM_CAP_DEBUGREGS` answers 0
+/// (stored-but-not-applied, as XSAVE above).
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub struct DebugregsState {
+    pub db: [u64; 4],
+    pub dr6: u64,
+    pub dr7: u64,
+}
+
+impl Default for DebugregsState {
+    /// Reset state: DR6 reserved bits read as 1
+    /// (0xffff0ff0), DR7 bit 10 reads as 1 (0x400).
+    fn default() -> Self {
+        Self {
+            db: [0; 4],
+            dr6: 0xffff_0ff0,
+            dr7: 0x400,
+        }
+    }
+}
+
+impl DebugregsState {
+    pub fn write_to(&self, buf: &mut [u8]) {
+        for b in &mut buf[..128] {
+            *b = 0;
+        }
+        for (i, v) in self.db.iter().enumerate() {
+            put_u64(buf, i * 8, *v);
+        }
+        put_u64(buf, 32, self.dr6);
+        put_u64(buf, 40, self.dr7);
+        // flags (48) and reserved (56..128) stay zero.
+    }
+
+    pub fn set_from(&mut self, buf: &[u8]) -> KvmResult<()> {
+        let dr6 = get_u64(buf, 32);
+        let dr7 = get_u64(buf, 40);
+        if get_u64(buf, 48) != 0 || dr6 > u32::MAX as u64 || dr7 > u32::MAX as u64 {
+            return Err(Errno::Einval);
+        }
+        for (i, v) in self.db.iter_mut().enumerate() {
+            *v = get_u64(buf, i * 8);
+        }
+        self.dr6 = dr6;
+        self.dr7 = dr7;
+        Ok(())
+    }
+}
+
 /// MSR allowlist: default-deny. Everything not listed here is
 /// refused by GET/SET_MSRS (Linux returns the count processed
 /// before the first refusal; dispatch preserves that). The list
@@ -524,6 +754,11 @@ pub struct Vcpu {
     pub id: u32,
     pub regs: Regs,
     pub sregs: Sregs,
+    /// FPU/XSAVE image; `kvm_fpu` is a view of its legacy
+    /// area (see [`XsaveState`]).
+    pub xsave: XsaveState,
+    pub xcrs: XcrsState,
+    pub debugregs: DebugregsState,
     pub msrs: MsrState,
     pub cpuid: Vec<KvmCpuidEntry2>,
     pub thread_state: VcpuThreadState,
@@ -545,6 +780,9 @@ impl Vcpu {
             id,
             regs: Regs::default(),
             sregs: Sregs::default(),
+            xsave: XsaveState::default(),
+            xcrs: XcrsState::default(),
+            debugregs: DebugregsState::default(),
             msrs: MsrState::default(),
             cpuid: Vec::new(),
             thread_state: VcpuThreadState::Runnable,

@@ -64,7 +64,19 @@ Linux count-processed semantics, paravirt page registration),
 `SET_CPUID2` / `GET_CPUID2` (nested VMX/SVM stripped, KVM
 signature + implemented-feature mask forced), `INTERRUPT`
 (vector < 256), `NMI`, `GET/SET_MP_STATE` (RUNNABLE/HALTED
-only), `GET/SET_TSC_KHZ`.
+only), `GET/SET_TSC_KHZ`, `GET/SET_FPU`, `GET/SET_XSAVE`,
+`GET/SET_XCRS`, `GET/SET_DEBUGREGS` (slice 3 state
+save/restore, storage model: `kvm_fpu` 416 B is a view of
+the 4096 B `kvm_xsave` legacy FXSAVE area so the two pairs
+stay coherent and SET_FPU preserves extended state;
+`kvm_xcrs` 392 B, `nr_xcrs` > 16 or nonzero flags →
+`EINVAL`; `kvm_debugregs` 128 B, nonzero flags or
+DR6/DR7 past 32 bits → `EINVAL`; XSAVE header reserved
+bytes nonzero → `EINVAL`. Reset images: FCW 0x037f /
+MXCSR 0x1f80, XCR0 = 1, DR6 0xffff0ff0 / DR7 0x400. The
+XSAVE2 `extra[]` tail is not stored or transferred.
+Backend entry does not yet apply this state, so the caps
+below stay 0 — stored-but-not-applied, like TSC).
 
 Exit marshalling covers IO (data at PIO page offset 4096),
 MMIO, HLT, SHUTDOWN, FAIL_ENTRY, INTR, SYSTEM_EVENT,
@@ -130,6 +142,8 @@ Advertised (implemented above): `USER_MEMORY`, `EXT_CPUID`,
 Not advertised (0), foundations notwithstanding: `IRQCHIP`,
 `PIT`, `HLT`, `COALESCED_MMIO`, `IRQ_ROUTING`, `IRQFD`,
 `IOEVENTFD`, `IOEVENTFD_NO_LENGTH`, `IRQFD_RESAMPLE`,
+`DEBUGREGS`, `XSAVE`, `XCRS`, `XSAVE2` (state ioctls
+round-trip stored state; backend entry sync pending),
 `TSC_CONTROL`, `GET_TSC_KHZ`, `SIGNAL_MSI`, everything else.
 These flip only when guest-visible delivery works end to end.
 

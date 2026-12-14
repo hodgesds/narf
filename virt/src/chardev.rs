@@ -612,6 +612,25 @@ mod tests {
                 copy_out: true
             })
         );
+        // vCPU state structs (slice 3): fixed-size plans from
+        // the encoding, GET copies out, SET copies in only.
+        // XSAVE is the fixed 4096-byte region — no XSAVE2
+        // extra[] tail is ever copied.
+        for (cmd, size, copy_out) in [
+            (KVM_GET_FPU, 416, true),
+            (KVM_SET_FPU, 416, false),
+            (KVM_GET_DEBUGREGS, 128, true),
+            (KVM_SET_DEBUGREGS, 128, false),
+            (KVM_GET_XSAVE, 4096, true),
+            (KVM_SET_XSAVE, 4096, false),
+            (KVM_GET_XCRS, 392, true),
+            (KVM_SET_XCRS, 392, false),
+        ] {
+            assert_eq!(
+                marshal_plan(cmd),
+                Ok(MarshalPlan::Struct { size, copy_out })
+            );
+        }
         // Non-KVM type byte is not ours.
         assert_eq!(marshal_plan(0x5401), Err(Errno::Enotty));
     }
