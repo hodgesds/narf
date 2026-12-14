@@ -478,10 +478,21 @@ mod tests {
     use narf_kernel_test::{kernel_test_in, TestResult};
 
     /// In-memory block tier recording what reached it.
-    #[derive(Debug, Default)]
+    #[derive(Debug)]
     struct MockBlock {
         pages: IrqSafeSpinLock<Vec<Option<[u8; ZPAGE_SIZE]>>>,
         writes: IrqSafeSpinLock<u64>,
+    }
+
+    // NOTE: IrqSafeSpinLock has no Default impl, so MockBlock cannot
+    // derive Default; construct the locks explicitly instead.
+    impl Default for MockBlock {
+        fn default() -> Self {
+            Self {
+                pages: IrqSafeSpinLock::new(Vec::new()),
+                writes: IrqSafeSpinLock::new(0),
+            }
+        }
     }
 
     impl SwapBackend for MockBlock {
