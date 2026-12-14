@@ -41,6 +41,23 @@
 //! - `read`/`write` refuse with `EINVAL` (Linux defines
 //!   neither on any KVM fd); run-area mmap validation and the
 //!   RW-never-exec `mmap_max_prot` cap follow the model.
+//! - The vCPU run area is frame-backed: the first mmap of a
+//!   vCPU fd allocates the full `KVM_GET_VCPU_MMAP_SIZE`
+//!   (12288, three frames — `kvm_run`, PIO, coalesced) lazily,
+//!   seeds it from the dispatch layer's run-area image, and
+//!   hands the frames to `sys_mmap` as a borrowed `MAP_SHARED`
+//!   mapping with the frame owner as its lifetime token, so
+//!   munmap frees nothing and the frames retire only when the
+//!   fd and every mapping are gone. `KVM_RUN` syncs the shared
+//!   page in before dispatch (VMM-written `immediate_exit` /
+//!   PIO data) and back out after, on success and on error, so
+//!   the exit reason and union fields the dispatch layer
+//!   marshalled are what the VMM reads from its mapping. The
+//!   sync is around the dispatch call, not a live alias during
+//!   guest entry: a signal-handler `immediate_exit` store
+//!   mid-run is seen at the next `KVM_RUN`, not by a running
+//!   backend — that needs the run area itself frame-backed in
+//!   `narf-virt`, which the per-VM locking seam should fold in.
 //!
 //! Honest seams that remain, by design:
 //!
@@ -55,12 +72,11 @@
 //!   uses `NoPinValidator` until the pin path holds real pins
 //!   (`PinToken` carries no pin yet, so succeeding would be a
 //!   false assertion to the EPT/NPT builder).
-//! - Run-area `mmap_frames` answers `ENODEV` until the vCPU
-//!   run area is frame-backed; returning `Unsupported` would
-//!   fall through to the generic file-copy mmap and silently
-//!   break exit-state sharing, so the refusal is explicit.
-//!   Validation still runs first, so malformed mappings get
-//!   their modelled errno, not `ENODEV`.
+//! - A vCPU fd naming a vCPU the host no longer has answers
+//!   mmap with `ENODEV` (never `Unsupported`, which would fall
+//!   through to the generic file-copy mmap and silently break
+//!   exit-state sharing). Validation still runs first, so
+//!   malformed mappings get their modelled errno, not `ENODEV`.
 
 use alloc::boxed::Box;
 use alloc::sync::Arc;
@@ -69,15 +85,16 @@ use alloc::vec::Vec;
 use core::sync::atomic::{AtomicU8, Ordering};
 
 use narf_lib::sync::IrqSafeSpinLock;
-use narf_virt::abi::{get_u32, Errno};
+use narf_virt::abi::{get_u32, Errno, KVM_RUN};
 use narf_virt::chardev::{
     check_user_ptr, marshal_plan, open_gate, run_mmap_max_prot, validate_run_mmap, variable_len,
-    FdKind, MarshalPlan, KVM_NODE,
+    FdKind, MarshalPlan, KVM_NODE, PAGE_SIZE, VCPU_MMAP_SIZE,
 };
 use narf_virt::host::{Fd as HostFd, KvmHost};
 
 use crate::{
-    caller_capable, FileOps, FileType, FsError, FsFuture, IoctlContext, Mode, Stat, INSTALL_O_RDWR,
+    caller_capable, FileOps, FileType, FsError, FsFuture, IoctlContext, MmapBacking, Mode, Stat,
+    INSTALL_O_RDWR,
 };
 
 /// Linux `CAP_SYS_ADMIN` (`include/linux/capability.h`), the
@@ -152,15 +169,160 @@ fn map_errno(errno: Errno) -> FsError {
     }
 }
 
+/// The frame-backed `kvm_run` area of one vCPU fd: the full
+/// `VCPU_MMAP_SIZE` in real allocator frames, allocated lazily
+/// on first mmap (nothing at `KVM_CREATE_VCPU`, per the
+/// lazy-use rule) and freed only when the fd and every mapping
+/// holding the lifetime token are gone — Linux frees the run
+/// pages with the vCPU, and a mapping that outlives the fd
+/// must never alias a recycled frame.
+struct RunFrames {
+    /// Physical frame addresses, in mapping order.
+    addrs: Vec<u64>,
+    #[cfg(not(test))]
+    frames: Vec<narf_memory::PhysFrame>,
+    /// Unit-test double: the frame allocator is uninitialised
+    /// in ring-3 fixtures, so the bytes live on the heap and
+    /// `addrs` are synthetic page-aligned addresses no test
+    /// dereferences. The alloc/free path itself is kernel-only
+    /// and CI-judged.
+    #[cfg(test)]
+    heap: IrqSafeSpinLock<Vec<u8>>,
+}
+
+impl RunFrames {
+    /// Allocate the whole area, zeroed. `ENOMEM` on any frame
+    /// failure, with the frames already taken freed again.
+    fn allocate() -> Result<Self, FsError> {
+        #[cfg(not(test))]
+        {
+            let mut frames = Vec::new();
+            for _ in 0..VCPU_MMAP_SIZE / PAGE_SIZE {
+                match narf_memory::alloc_frame() {
+                    Ok(frame) => frames.push(frame),
+                    Err(_) => {
+                        for frame in frames {
+                            narf_memory::free_frame(frame);
+                        }
+                        return Err(FsError::OutOfMemory);
+                    }
+                }
+            }
+            let addrs = frames
+                .iter()
+                .map(|frame| frame.start_address().raw())
+                .collect();
+            let area = Self { addrs, frames };
+            area.write_all(&alloc::vec![0u8; VCPU_MMAP_SIZE]);
+            Ok(area)
+        }
+        #[cfg(test)]
+        {
+            Ok(Self {
+                addrs: (0..VCPU_MMAP_SIZE / PAGE_SIZE)
+                    .map(|i| 0x1000_0000 + (i as u64) * PAGE_SIZE as u64)
+                    .collect(),
+                heap: IrqSafeSpinLock::new(alloc::vec![0u8; VCPU_MMAP_SIZE]),
+            })
+        }
+    }
+
+    /// Copy `src` over the start of the area (the dispatch
+    /// layer's run-area image, `VCPU_MMAP_SIZE` bytes).
+    fn write_all(&self, src: &[u8]) {
+        #[cfg(not(test))]
+        {
+            for (i, frame) in self.frames.iter().enumerate() {
+                let start = i * PAGE_SIZE;
+                let Some(chunk) = src.get(start..start + PAGE_SIZE) else {
+                    break;
+                };
+                // SAFETY: the frame is ours for the whole life
+                // of `self` (freed only in `Drop`), the chunk is
+                // exactly one page, and `kernel_mut_ptr` is the
+                // direct-map alias every frame owner writes
+                // through. A concurrent VMM store through its
+                // mapping races this copy exactly as it races
+                // Linux's exit marshalling; the bytes are plain
+                // data, never pointers the kernel dereferences.
+                unsafe {
+                    core::ptr::copy_nonoverlapping(
+                        chunk.as_ptr(),
+                        frame.start_address().kernel_mut_ptr::<u8>(),
+                        PAGE_SIZE,
+                    );
+                }
+            }
+        }
+        #[cfg(test)]
+        {
+            let mut heap = self.heap.lock();
+            let n = src.len().min(heap.len());
+            heap[..n].copy_from_slice(&src[..n]);
+        }
+    }
+
+    /// Copy the area into `dst` (the VMM-written fields, taken
+    /// in before `KVM_RUN` dispatch).
+    fn read_all(&self, dst: &mut [u8]) {
+        #[cfg(not(test))]
+        {
+            for (i, frame) in self.frames.iter().enumerate() {
+                let start = i * PAGE_SIZE;
+                let Some(chunk) = dst.get_mut(start..start + PAGE_SIZE) else {
+                    break;
+                };
+                // SAFETY: as `write_all` — our frame, one page,
+                // direct-map alias, plain-data bytes.
+                unsafe {
+                    core::ptr::copy_nonoverlapping(
+                        frame.start_address().kernel_ptr::<u8>(),
+                        chunk.as_mut_ptr(),
+                        PAGE_SIZE,
+                    );
+                }
+            }
+        }
+        #[cfg(test)]
+        {
+            let heap = self.heap.lock();
+            let n = dst.len().min(heap.len());
+            dst[..n].copy_from_slice(&heap[..n]);
+        }
+    }
+}
+
+#[cfg(not(test))]
+impl Drop for RunFrames {
+    fn drop(&mut self) {
+        for frame in self.frames.drain(..) {
+            narf_memory::free_frame(frame);
+        }
+    }
+}
+
 /// One open KVM file description: the system node, a VM, or a
 /// vCPU. The IDs name objects in the global [`KvmHost`]; the
 /// fd itself is the only handle a VMM gets, exactly as in
-/// Linux where the anon-inode fd owns the reference.
-#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+/// Linux where the anon-inode fd owns the reference. A vCPU
+/// file also owns its frame-backed run area once mmap'd.
+#[derive(Clone)]
 pub struct KvmFile {
     kind: FdKind,
     vm: u32,
     vcpu: u32,
+    run: Arc<IrqSafeSpinLock<Option<Arc<RunFrames>>>>,
+}
+
+impl core::fmt::Debug for KvmFile {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("KvmFile")
+            .field("kind", &self.kind)
+            .field("vm", &self.vm)
+            .field("vcpu", &self.vcpu)
+            .field("run_mapped", &self.run.lock().is_some())
+            .finish()
+    }
 }
 
 impl KvmFile {
@@ -172,6 +334,7 @@ impl KvmFile {
             kind: FdKind::System,
             vm: 0,
             vcpu: 0,
+            run: Arc::new(IrqSafeSpinLock::new(None)),
         }
     }
 
@@ -180,6 +343,7 @@ impl KvmFile {
             kind: FdKind::Vm,
             vm: id,
             vcpu: 0,
+            run: Arc::new(IrqSafeSpinLock::new(None)),
         }
     }
 
@@ -188,10 +352,11 @@ impl KvmFile {
             kind: FdKind::Vcpu,
             vm,
             vcpu: id,
+            run: Arc::new(IrqSafeSpinLock::new(None)),
         }
     }
 
-    fn host_fd(self) -> HostFd {
+    fn host_fd(&self) -> HostFd {
         match self.kind {
             FdKind::System => HostFd::System,
             FdKind::Vm => HostFd::Vm(self.vm),
@@ -202,11 +367,67 @@ impl KvmFile {
         }
     }
 
+    /// The fd's frame-backed run area, allocating and seeding
+    /// it on first use. `ENODEV` for a non-vCPU fd or a vCPU
+    /// the host no longer has (no page for a dead vCPU);
+    /// `ENOMEM` when the frames cannot be allocated. Repeat
+    /// mmaps of one fd share the same frames, as Linux's do.
+    fn ensure_run_frames(
+        &self,
+        host: &IrqSafeSpinLock<Option<KvmHost>>,
+    ) -> Result<Arc<RunFrames>, FsError> {
+        if self.kind != FdKind::Vcpu {
+            return Err(FsError::NoDevice);
+        }
+        if let Some(area) = self.run.lock().as_ref() {
+            return Ok(Arc::clone(area));
+        }
+        // Seed from the dispatch layer's image first: a vCPU
+        // that already ran (or was written by an earlier
+        // mapping) keeps its exit state, and an unknown vCPU
+        // fails before any frame is taken.
+        let mut image = alloc::vec![0u8; VCPU_MMAP_SIZE];
+        let known = with_host(host, |h| {
+            h.copy_run_area_out(self.vm, self.vcpu, &mut image)
+        });
+        if !known {
+            return Err(FsError::NoDevice);
+        }
+        let area = Arc::new(RunFrames::allocate()?);
+        area.write_all(&image);
+        let mut slot = self.run.lock();
+        // A racing first mmap wins; both callers must share one
+        // area or their mappings would diverge.
+        Ok(Arc::clone(slot.get_or_insert(area)))
+    }
+
+    /// `mmap_backing` against an explicit host, so fixtures
+    /// can drive it against an isolated one. Length/offset
+    /// rules mirror `validate_run_mmap` (which `sys_mmap` has
+    /// already run with prot/flags); a short mapping gets the
+    /// leading frames of the one area.
+    fn run_backing(
+        &self,
+        host: &IrqSafeSpinLock<Option<KvmHost>>,
+        offset: u64,
+        len: usize,
+    ) -> Result<MmapBacking, FsError> {
+        if offset != 0 || len == 0 || len % PAGE_SIZE != 0 || len > VCPU_MMAP_SIZE {
+            return Err(FsError::InvalidData);
+        }
+        let area = self.ensure_run_frames(host)?;
+        Ok(MmapBacking {
+            frames: area.addrs[..len / PAGE_SIZE].to_vec(),
+            lifetime: Some(area as Arc<dyn crate::MmapLifetime>),
+            memory_type: narf_memory::MemoryType::WriteBack,
+        })
+    }
+
     /// Synchronous ioctl body; `ioctl_user` boxes it. Split
     /// out (with the host lock as a parameter) so fixtures can
     /// drive marshalling against an isolated host.
     fn dispatch_ioctl(
-        self,
+        &self,
         host: &IrqSafeSpinLock<Option<KvmHost>>,
         cmd: u32,
         arg: u64,
@@ -257,8 +478,32 @@ impl KvmFile {
                 }
             }
             MarshalPlan::Scalar | MarshalPlan::Run => {
-                let result = with_host(host, |h| h.dispatch(self.host_fd(), cmd, arg, None))
-                    .map_err(map_errno)?;
+                // KVM_RUN against a mapped run area: take the
+                // VMM-written fields in first, and publish the
+                // marshalled exit back to the shared page after
+                // dispatch — on error too, since EINTR/ENOSYS
+                // still carry an exit image (INTR / FAIL_ENTRY)
+                // the VMM reads from its mapping.
+                let area = if cmd == KVM_RUN {
+                    self.run.lock().clone()
+                } else {
+                    None
+                };
+                if let Some(area) = &area {
+                    let mut image = alloc::vec![0u8; VCPU_MMAP_SIZE];
+                    area.read_all(&mut image);
+                    with_host(host, |h| h.copy_run_area_in(self.vm, self.vcpu, &image));
+                }
+                let result = with_host(host, |h| h.dispatch(self.host_fd(), cmd, arg, None));
+                if let Some(area) = &area {
+                    let mut image = alloc::vec![0u8; VCPU_MMAP_SIZE];
+                    if with_host(host, |h| {
+                        h.copy_run_area_out(self.vm, self.vcpu, &mut image)
+                    }) {
+                        area.write_all(&image);
+                    }
+                }
+                let result = result.map_err(map_errno)?;
                 u64::try_from(result).map_err(|_| FsError::InvalidData)
             }
             MarshalPlan::Struct { size, copy_out } => {
@@ -363,7 +608,7 @@ impl FileOps for KvmFile {
         arg: u64,
         context: &'a dyn IoctlContext,
     ) -> FsFuture<'a, u64> {
-        let file = *self;
+        let file = self.clone();
         Box::pin(async move { file.dispatch_ioctl(&KVM_HOST, cmd, arg, context) })
     }
 
@@ -383,12 +628,21 @@ impl FileOps for KvmFile {
         run_mmap_max_prot()
     }
 
-    fn mmap_frames(&self, _offset: u64, _len: usize) -> Result<Vec<u64>, FsError> {
-        // Explicit ENODEV until the run area is frame-backed;
-        // see module docs. Validation already ran, so a
-        // well-formed mapping reaches here and fails honestly
-        // instead of aliasing a private copy.
-        Err(FsError::NoDevice)
+    fn mmap_frames(&self, offset: u64, len: usize) -> Result<Vec<u64>, FsError> {
+        // The fd retains the frame owner, so frames handed out
+        // here stay live for the mapping's whole life even
+        // without the lifetime token `mmap_backing` adds.
+        Ok(self.run_backing(&KVM_HOST, offset, len)?.frames)
+    }
+
+    fn mmap_backing(&self, offset: u64, len: usize) -> Result<MmapBacking, FsError> {
+        self.run_backing(&KVM_HOST, offset, len)
+    }
+
+    fn mmap_is_ram(&self) -> bool {
+        // Ordinary allocator frames, retired via `free_frame`
+        // when the owner drops.
+        self.kind == FdKind::Vcpu
     }
 }
 
@@ -397,7 +651,7 @@ mod tests {
     use super::*;
     use narf_virt::abi::{
         KVM_CREATE_VCPU, KVM_CREATE_VM, KVM_GET_API_VERSION, KVM_GET_MSR_INDEX_LIST, KVM_GET_REGS,
-        KVM_RUN,
+        KVM_GET_VCPU_MMAP_SIZE, KVM_RUN,
     };
     use narf_virt::chardev::{
         MAP_PRIVATE, MAP_SHARED, PAGE_SIZE, PROT_EXEC, PROT_READ, PROT_WRITE,
@@ -565,7 +819,7 @@ mod tests {
             Err(FsError::NoDevice)
         );
         assert_eq!(vcpu.mmap_max_prot(0) & PROT_EXEC, 0);
-        // Frame backing is the KVM_RUN lane seam: explicit
+        // A vCPU the (global) host does not have: explicit
         // ENODEV, never a silent private copy.
         assert_eq!(vcpu.mmap_frames(0, PAGE_SIZE), Err(FsError::NoDevice));
     }
@@ -679,5 +933,88 @@ mod tests {
         );
         let needed = get_u32(&ctx.user.lock(), 512);
         assert!(needed > 0);
+    }
+
+    #[test]
+    fn run_area_mmap_is_frame_backed_and_run_syncs_exit() {
+        let host = isolated_host();
+        let ctx = TestContext::new(4096, false);
+        let system = KvmFile::system();
+        // Size parity: the ioctl answer is exactly the area a
+        // vCPU fd mmaps (Linux x86 three pages).
+        assert_eq!(
+            system.dispatch_ioctl(&host, KVM_GET_VCPU_MMAP_SIZE, 0, &ctx),
+            Ok(VCPU_MMAP_SIZE as u64)
+        );
+        assert_eq!(VCPU_MMAP_SIZE, 12288);
+        system
+            .dispatch_ioctl(&host, KVM_CREATE_VM, 0, &ctx)
+            .unwrap();
+        KvmFile::vm(0)
+            .dispatch_ioctl(&host, KVM_CREATE_VCPU, 0, &ctx)
+            .unwrap();
+        let vcpu = KvmFile::vcpu(0, 0);
+
+        // Full-area mmap: three distinct page-aligned frames
+        // with a lifetime owner; a repeat mmap and a one-page
+        // mmap share the same leading frames.
+        let backing = vcpu.run_backing(&host, 0, VCPU_MMAP_SIZE).unwrap();
+        assert_eq!(backing.frames.len(), 3);
+        assert!(backing.lifetime.is_some());
+        for (i, frame) in backing.frames.iter().enumerate() {
+            assert_eq!(frame % PAGE_SIZE as u64, 0);
+            assert!(!backing.frames[..i].contains(frame));
+        }
+        assert_eq!(
+            vcpu.run_backing(&host, 0, VCPU_MMAP_SIZE).unwrap().frames,
+            backing.frames
+        );
+        assert_eq!(
+            vcpu.run_backing(&host, 0, PAGE_SIZE).unwrap().frames,
+            backing.frames[..1]
+        );
+        // Malformed and wrong-kind mappings keep honest errnos.
+        assert_eq!(
+            vcpu.run_backing(&host, 0, VCPU_MMAP_SIZE + PAGE_SIZE).err(),
+            Some(FsError::InvalidData)
+        );
+        assert_eq!(
+            vcpu.run_backing(&host, PAGE_SIZE as u64, PAGE_SIZE).err(),
+            Some(FsError::InvalidData)
+        );
+        assert_eq!(
+            KvmFile::vm(0).run_backing(&host, 0, PAGE_SIZE).err(),
+            Some(FsError::NoDevice)
+        );
+        assert_eq!(
+            KvmFile::vcpu(0, 99).run_backing(&host, 0, PAGE_SIZE).err(),
+            Some(FsError::NoDevice)
+        );
+
+        // KVM_RUN with no backend: ENOSYS, and the FAIL_ENTRY
+        // exit image (reason 9 at kvm_run offset 8, hardware
+        // failure reason = ENOSYS at union offset 32) is in
+        // the shared page afterwards.
+        let area = vcpu.ensure_run_frames(&host).unwrap();
+        assert_eq!(
+            vcpu.dispatch_ioctl(&host, KVM_RUN, 0, &ctx),
+            Err(FsError::NotImplemented)
+        );
+        let mut page = alloc::vec![0u8; VCPU_MMAP_SIZE];
+        area.read_all(&mut page);
+        assert_eq!(get_u32(&page, 8), 9); // KVM_EXIT_FAIL_ENTRY
+        assert_eq!(get_u32(&page, 32), 38); // ENOSYS, low half
+
+        // VMM-written immediate_exit (offset 1) is taken in:
+        // KVM_RUN answers EINTR and the shared page carries
+        // KVM_EXIT_INTR (10).
+        page[1] = 1;
+        area.write_all(&page);
+        assert_eq!(
+            vcpu.dispatch_ioctl(&host, KVM_RUN, 0, &ctx),
+            Err(FsError::Interrupted)
+        );
+        area.read_all(&mut page);
+        assert_eq!(get_u32(&page, 8), 10); // KVM_EXIT_INTR
     }
 }
