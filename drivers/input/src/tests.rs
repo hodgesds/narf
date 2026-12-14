@@ -204,6 +204,39 @@ fn smoke_i8042_modifier_tracking() -> TestResult {
 }
 kernel_test_in!("drivers/input", smoke_i8042_modifier_tracking);
 
+fn smoke_i8042_reprobe_clears_held_modifiers() -> TestResult {
+    // Shift held across a power-cycle never delivers its release;
+    // the re-probe clear must stop later keys reading as shifted.
+    use crate::i8042;
+    use narf_input::{
+        __reset_global_ring_for_test, current_modifiers, init_global_ring, pop_global, InputEvent,
+        KeyCode, Modifiers,
+    };
+    init_global_ring(8);
+    __reset_global_ring_for_test();
+    i8042::__reset_for_test();
+    i8042::feed_bytes_for_test(&[0x2A]); // LeftShift make, no release
+    if !current_modifiers().contains(Modifiers::SHIFT) {
+        return TestResult::Fail("shift make must set SHIFT");
+    }
+    i8042::__clear_decoder_state_for_test();
+    if current_modifiers().contains(Modifiers::SHIFT) {
+        return TestResult::Fail("re-probe clear must drop held SHIFT");
+    }
+    __reset_global_ring_for_test();
+    i8042::feed_bytes_for_test(&[0x1E, 0x9E]); // A make/break
+    match pop_global() {
+        Some(InputEvent::Key(k)) => {
+            if k.code != KeyCode::A || k.modifiers.contains(Modifiers::SHIFT) {
+                return TestResult::Fail("A after re-probe must be unshifted");
+            }
+        }
+        _ => return TestResult::Fail("missing A event after re-probe clear"),
+    }
+    TestResult::Pass
+}
+kernel_test_in!("drivers/input", smoke_i8042_reprobe_clears_held_modifiers);
+
 /// Pop the next global-ring event, expecting a key event for
 /// `want` with pressed state `pressed`. Shared by the i8042 E0/E1
 /// smokes below.

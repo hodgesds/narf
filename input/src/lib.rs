@@ -1186,12 +1186,21 @@ pub fn push_key(code: KeyCode, pressed: bool) -> bool {
     }))
 }
 
+/// Clear global modifier state to zero. Keyboard drivers call
+/// this when the device is re-probed or power-cycled: a modifier
+/// held across the cycle may never deliver its release, and
+/// without the clear every later key reads as shifted/controlled
+/// forever (Linux atkbd re-syncs state on reconnect).
+pub fn reset_modifiers() {
+    MODIFIER_STATE.store(0, core::sync::atomic::Ordering::Release);
+}
+
 /// Test-only: reset global modifier state to zero. Smoke tests
 /// that exercise modifier transitions call this to avoid bleed
 /// from a previous test's residual shift / capslock state.
 #[doc(hidden)]
 pub fn __reset_modifiers_for_test() {
-    MODIFIER_STATE.store(0, core::sync::atomic::Ordering::Release);
+    reset_modifiers();
 }
 
 /// Push an event onto the appropriate per-class ring. Silently
