@@ -187,8 +187,13 @@ impl Queue {
     }
 
     fn result(&mut self, id: u64) -> i32 {
-        if self.completion.is_some_and(|(job, _)| job == id) {
-            return self.completion.take().map_or(EINVAL, |(_, status)| status);
+        if let Some((job, status)) = self.completion {
+            if job == id {
+                if status != ENOTRECOVERABLE {
+                    self.completion = None;
+                }
+                return status;
+            }
         }
         if self.pending.as_ref().is_some_and(|job| job.id == id) {
             return EAGAIN;
@@ -199,8 +204,8 @@ impl Queue {
     fn abort(&mut self, id: u64) -> i32 {
         if self.pending.as_ref().is_some_and(|job| job.id == id) {
             let blocked = self.fail(EIO);
-            self.completion = None;
             if blocked {
+                self.completion = None;
                 0
             } else {
                 ENOTRECOVERABLE
