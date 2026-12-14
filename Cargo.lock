@@ -1997,6 +1997,7 @@ dependencies = [
  "narf-drivers",
  "narf-drivers-net-core",
  "narf-firmware-fdt",
+ "narf-interrupts",
  "narf-io",
  "narf-kernel-test",
  "narf-lib",

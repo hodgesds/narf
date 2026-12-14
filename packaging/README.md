@@ -211,9 +211,11 @@ the EFI initramfs. Feature flags give the Realtek module the RTL8125 and
 RTL8127 matches and give the Intel modules the Wi-Fi and Bluetooth matches.
 
 The x86_64 package set takes the ABI-stamped copies of the eight preset
-and composition modules from the image build and the other 12 from the
-standalone `build-module` step. The aarch64 EFI image uses built-in drivers.
-The standalone step builds all 24 modules for its packages, including
+and composition modules from the image build and the other 15 from the
+standalone `build-module` step. Both architectures ship CH341, CP210x
+and PL2303 as opt-in USB serial modules in packages and release assets.
+The aarch64 EFI image uses built-in drivers.
+The standalone step builds all 27 modules for its packages, including
 forcedeth, i40e, igb, ixgbe, rtl8139 and vmxnet3. Standalone builds omit
 `--kernel-abi`.
 
@@ -222,7 +224,7 @@ The workflow uploads the verified sets as `release-modules-x86_64` and
 `build-release.sh --modules-dir` for installation under
 `/usr/lib/narf/modules/<version>/`. The script fails if the specified
 directory is missing or contains no `.ko` files. The publish job stages
-20 x86_64 and 24 aarch64 files as `<stem>-<arch>.ko` assets in the
+23 x86_64 and 27 aarch64 files as `<stem>-<arch>.ko` assets in the
 consolidated `SHA256SUMS`.
 
 ## Crate version pull requests

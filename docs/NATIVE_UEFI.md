@@ -105,8 +105,11 @@ with `cargo narf firmware import-firmware`. Use `--initramfs-firmware` to
 include them in a local image or install them in the firmware registry from
 the mounted root filesystem.
 
+CH341, CP210x and PL2303 modules ship in packages and release assets on
+both architectures as opt-in modules for custom kernels.
+
 The aarch64 release EFI image uses built-in drivers and carries no
-initramfs. Its 24 modules ship in installed packages and as release assets.
+initramfs. Its 27 modules ship in installed packages and as release assets.
 
 ## Boot configuration and firmware
 

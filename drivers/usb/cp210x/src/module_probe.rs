@@ -273,8 +273,8 @@ fn parse_config(cfg: &[u8]) -> Option<(u8, u8, u8, u8)> {
         let Some((d, tail)) = rest.split_at_checked(len) else {
             break;
         };
-        match d {
-            &[_, 0x04, number, _, _, class, ..] if len >= 9 => {
+        match *d {
+            [_, 0x04, number, _, _, class, ..] if len >= 9 => {
                 if is_vendor && bulk_in != 0 && bulk_out != 0 {
                     break; // The previous interface completed a port.
                 }
@@ -283,7 +283,7 @@ fn parse_config(cfg: &[u8]) -> Option<(u8, u8, u8, u8)> {
                 bulk_in = 0;
                 bulk_out = 0;
             }
-            &[_, 0x05, address, attributes, ..] if len >= 7 && is_vendor => {
+            [_, 0x05, address, attributes, ..] if len >= 7 && is_vendor => {
                 if attributes & 0x03 == 2 {
                     if address & 0x80 != 0 && bulk_in == 0 {
                         bulk_in = address;

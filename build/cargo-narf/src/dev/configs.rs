@@ -1046,9 +1046,8 @@ mod tests {
     /// The 12 keyless crates of the release `.ko` set as
     /// `--module-crate` manifest paths (release.yml's x86_64
     /// efi-image step): 8 wireless, 2 usb, thinkpad-led,
-    /// audio-micmute. They have no config keys in lane 1, so they
-    /// cannot be `"m"` — they stay built in, and their `.ko` files
-    /// keep coming from the fixed build-module step.
+    /// audio-micmute. The workflow also builds these crates as
+    /// standalone package modules.
     const RELEASE_KEYLESS_MANIFESTS: &[&str] = &[
         "drivers/wireless/ath9k",
         "drivers/wireless/ath10k",
@@ -1079,6 +1078,13 @@ mod tests {
         "narf-drivers-usb-storage",
         "narf-drivers-platform-thinkpad-led",
         "narf-drivers-leds-audio-micmute",
+    ];
+
+    /// USB serial modules distributed for explicit use on either architecture.
+    const RELEASE_PACKAGE_ONLY_USB_SERIAL: &[&str] = &[
+        "narf-drivers-usb-ch341",
+        "narf-drivers-usb-cp210x",
+        "narf-drivers-usb-pl2303",
     ];
 
     /// The manifest path of one config `"m"` module crate, mirroring
@@ -1300,22 +1306,19 @@ mod tests {
             );
         }
 
-        // x86_64 standalone step: exactly the same 12, as package
-        // names, and none of the 11 — building the config-driven
-        // ones twice (once ABI-stamped, once not) would stage the
-        // non-ABI-stamped copy into packages.
+        // The standalone step adds the package-only serial modules. The
+        // preset and composition modules are supplied by the image build.
+        let standalone_packages: Vec<String> = RELEASE_KEYLESS_PACKAGES
+            .iter()
+            .chain(RELEASE_PACKAGE_ONLY_USB_SERIAL)
+            .map(ToString::to_string)
+            .collect();
         let x86 = release_yml_step(&text, "Build .ko modules (x86_64)");
         let x86_list = release_yml_list_items(x86);
-        assert_eq!(x86_list.len(), 12, "x86_64 standalone list: {x86_list:?}");
         assert_eq!(
             sorted(x86_list.clone()),
-            sorted(
-                RELEASE_KEYLESS_PACKAGES
-                    .iter()
-                    .map(|s| s.to_string())
-                    .collect()
-            ),
-            "x86_64 standalone list must be exactly the 12 keyless crates"
+            sorted(standalone_packages.clone()),
+            "x86_64 standalone builds must include the EFI and package-only crates"
         );
         for package in &module_packages {
             assert!(
@@ -1324,32 +1327,20 @@ mod tests {
             );
         }
 
-        // aarch64 standalone step: the 12 keyless crates plus every
-        // `MODULE_CRATES` row (24) — the aarch64 `image` build takes
-        // no `--config` (`build_aarch64_uefi_image` bails on any
-        // module composition), so its 12 config-key crates must still
-        // come from this step, non-ABI-stamped.
+        // The aarch64 image build takes no module composition, so every
+        // config-selectable module also comes from the standalone step.
         let aarch64 = release_yml_step(&text, "Build .ko modules (aarch64)");
         assert!(
             !aarch64.contains("--config"),
             "aarch64 build-module step takes no --config"
         );
         let aarch64_list = release_yml_list_items(aarch64);
-        assert_eq!(
-            aarch64_list.len(),
-            RELEASE_KEYLESS_PACKAGES.len() + module_packages.len(),
-            "aarch64 standalone list: {aarch64_list:?}"
-        );
-        let mut expected_aarch64: Vec<String> = RELEASE_KEYLESS_PACKAGES
-            .iter()
-            .map(|s| s.to_string())
-            .chain(module_packages.iter().map(|s| s.to_string()))
-            .collect();
-        expected_aarch64.sort();
+        let mut expected_aarch64 = standalone_packages;
+        expected_aarch64.extend(module_packages.iter().map(ToString::to_string));
         assert_eq!(
             sorted(aarch64_list.clone()),
-            expected_aarch64,
-            "aarch64 standalone list must be the keyless crates plus every module crate"
+            sorted(expected_aarch64),
+            "aarch64 standalone builds must include every release module for the architecture"
         );
         for package in &module_packages {
             assert!(
@@ -1389,9 +1380,11 @@ mod tests {
             stage.contains(r#"dest="assets/$stem-$arch.ko""#),
             "staging step must name assets <stem>-<arch>.ko: {stage}"
         );
-        assert!(
-            stage.contains("-eq 44"),
-            "staging step must check 44 staged assets (20 x86_64 + 24 aarch64): {stage}"
-        );
+        for check in ["x86_64) want=23", "aarch64) want=27", "-eq 50"] {
+            assert!(
+                stage.contains(check),
+                "staging step must check {check}: {stage}"
+            );
+        }
     }
 }

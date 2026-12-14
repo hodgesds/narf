@@ -274,14 +274,22 @@ PCI probing.
   the Wi-Fi and Bluetooth matches. Other Realtek matches use built-in drivers.
 
 The aarch64 release EFI image uses built-in drivers and carries no
-initramfs. Its packages and release assets ship 24 modules, including
+initramfs. Its packages and release assets ship 27 modules, including
 forcedeth, i40e, igb, ixgbe, rtl8139 and vmxnet3. The Intel PCIe Bluetooth
 module ships for x86_64.
+
+Both architectures ship CH341, CP210x and PL2303 as optional modules in
+packages and release assets. The default release uses the built-in drivers
+for these devices. A custom kernel can give the module ownership with
+`narf-drivers-usb/ch341-module-only`, `narf-drivers-usb/cp210x-module-only`
+or `narf-drivers-usb/pl2303-module-only` and load the corresponding module
+before USB enumeration. The modules initialize ports at 115200 8N1 and
+cache termios changes without applying them to the adapter.
 
 Packages install modules under `/usr/lib/narf/modules/<version>/`. Release
 assets use the name `<stem>-<arch>.ko`. On x86_64, packages and assets use
 the image build's ABI-stamped copies for the six preset drivers, Realtek
-and Intel PCIe Bluetooth. The other 12 x86_64 modules and all 24 aarch64
+and Intel PCIe Bluetooth. The other 15 x86_64 modules and all 27 aarch64
 modules use standalone builds without a `--kernel-abi` stamp.
 When loading an optional module on a compatible kernel, per-symbol CRCs
 are checked, dependencies must already be live, and the domain rules above
