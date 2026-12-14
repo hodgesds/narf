@@ -398,3 +398,62 @@ kernel_test_in!(
     "drivers/usbpd/tcpm-usb-role",
     smoke_tcpm_attach_drives_role_switch
 );
+
+/// `ucsi_dr_swap`: SET_UOR through the PPM's command path, a no-op when
+/// the partner type already implies the role, `-ENOTCONN` detached.
+fn smoke_ucsi_dr_swap() -> TestResult {
+    use crate::ucsi_altmodes::{register_ppm, unregister_ppm, PpmCommands, PpmFuture};
+    use crate::usb_role::{ucsi_cmd_set_uor, ucsi_dr_set, PARTNER_TYPE_UFP};
+    use narf_lib::errno::ENOTCONN;
+    struct FakePpm(IrqSafeSpinLock<Vec<u64>>);
+    impl PpmCommands for FakePpm {
+        fn command<'a>(&'a self, command: u64, _data: &'a mut [u8]) -> PpmFuture<'a> {
+            self.0.lock().push(command);
+            alloc::boxed::Box::pin(core::future::ready(Ok(0)))
+        }
+    }
+    reset();
+    let r = (|| {
+        // UCSI_SET_UOR | connector 2 | host (1 << 23) | accept swaps.
+        if ucsi_cmd_set_uor(2, TypecDataRole::Host) != 0x09 | (2 << 16) | (1 << 23) | (1 << 25)
+            || ucsi_cmd_set_uor(1, TypecDataRole::Device)
+                != 0x09 | (1 << 16) | (2 << 23) | (1 << 25)
+        {
+            return Err("SET_UOR encoding wrong");
+        }
+        let ppm = Arc::new(FakePpm(IrqSafeSpinLock::new(Vec::new())));
+        register_ppm(PPM, ppm.clone());
+        let dr_set = ucsi_dr_set(PPM.to_string(), 2);
+        // No published connector: -ENOTCONN, nothing sent.
+        if wait(dr_set(TypecDataRole::Device)) != Err(ENOTCONN) || !ppm.0.lock().is_empty() {
+            return Err("dr_swap without a partner not -ENOTCONN");
+        }
+        let mut c = Connector::new(PPM, 2);
+        c.available = true;
+        c.connected = true;
+        c.partner_type = PARTNER_TYPE_UFP;
+        wait(publish(&c));
+        // Partner is UFP, so the port is already host: no command.
+        if wait(dr_set(TypecDataRole::Host)) != Ok(()) || !ppm.0.lock().is_empty() {
+            return Err("dr_swap to the current role sent a command");
+        }
+        if wait(dr_set(TypecDataRole::Device)) != Ok(())
+            || ppm.0.lock().as_slice() != [ucsi_cmd_set_uor(2, TypecDataRole::Device)]
+        {
+            return Err("dr_swap did not send SET_UOR for device");
+        }
+        // The created class connector carries the dr_set.
+        let typec = typec_of(2).ok_or("class connector missing")?;
+        if !typec.has_dr_set() {
+            return Err("UCSI port has no dr_set");
+        }
+        unregister_ppm(PPM);
+        Ok(())
+    })();
+    reset();
+    match r {
+        Ok(()) => TestResult::Pass,
+        Err(e) => TestResult::Fail(e),
+    }
+}
+kernel_test_in!("drivers/usbpd/ucsi", smoke_ucsi_dr_swap);
