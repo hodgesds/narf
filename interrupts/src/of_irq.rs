@@ -628,9 +628,9 @@ pub fn gic_spi(irq: &OfIrq) -> Option<(u32, bool)> {
 /// `interrupt-parent` / `interrupt-map` nexus, then require the final
 /// controller to be a supported GIC and its specifier a GIC SPI.
 /// A legacy cascaded controller (the BCM2835 `intc`, two cells) is
-/// refused rather than misread as an SPI: binding it needs that
-/// controller's own demux, a separate slice. Returns
-/// `(INTID, level)`.
+/// refused rather than misread as an SPI: bind it through
+/// [`resolve_armctrl`] / `bcm2835_intc::request_child` instead.
+/// Returns `(INTID, level)`.
 pub fn resolve_gic_spi(blob: &[u8], device: NodeId, index: usize) -> Option<(u32, bool)> {
     let irq = of_irq_parse_one(blob, device, index)?;
     if !is_gic(blob, irq.controller) {
@@ -643,6 +643,43 @@ pub fn resolve_gic_spi(blob: &[u8], device: NodeId, index: usize) -> Option<(u32
 /// (`"/soc/gpio@7e200000"`, the bus DT-match probe contract).
 pub fn resolve_gic_spi_by_path(blob: &[u8], path: &str, index: usize) -> Option<(u32, bool)> {
     resolve_gic_spi(blob, NodeId::by_path_str(blob, path)?, index)
+}
+
+/// Whether `phandle` is a BCM2835/BCM2836 ARMCTRL legacy
+/// controller (`crate::bcm2835_intc::DT_COMPATIBLE`).
+pub fn is_armctrl(blob: &[u8], phandle: u32) -> bool {
+    let mut armctrl = false;
+    fdt::for_phandle(blob, phandle, |_, props, _| {
+        for (name, value) in props {
+            if name == "compatible"
+                && crate::bcm2835_intc::DT_COMPATIBLE
+                    .iter()
+                    .any(|c| fdt::compatible_matches(value, c))
+            {
+                armctrl = true;
+            }
+        }
+    });
+    armctrl
+}
+
+/// Resolve interrupt `index` of `device` to an ARMCTRL hwirq:
+/// parse through the interrupt-parent chain, require the final
+/// controller to be ARMCTRL, and translate its two-cell
+/// specifier with Linux `armctrl_xlate` range checks. This is
+/// the cascade counterpart of [`resolve_gic_spi`], which keeps
+/// refusing these specifiers.
+pub fn resolve_armctrl(blob: &[u8], device: NodeId, index: usize) -> Option<u32> {
+    let irq = of_irq_parse_one(blob, device, index)?;
+    if irq.count != 2 || !is_armctrl(blob, irq.controller) {
+        return None;
+    }
+    crate::bcm2835_intc::xlate(irq.args[0], irq.args[1])
+}
+
+/// [`resolve_armctrl`] for the node at a full DT `path`.
+pub fn resolve_armctrl_by_path(blob: &[u8], path: &str, index: usize) -> Option<u32> {
+    resolve_armctrl(blob, NodeId::by_path_str(blob, path)?, index)
 }
 
 /// Why [`request_of_gic_spi`] did not bind.

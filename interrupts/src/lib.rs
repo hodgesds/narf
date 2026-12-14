@@ -21,6 +21,7 @@
 extern crate alloc;
 
 pub mod affinity;
+pub mod bcm2835_intc;
 pub mod dispatch;
 pub mod gic_dt;
 pub mod irq_desc;
