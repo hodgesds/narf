@@ -200,9 +200,11 @@ mod tests {
     use narf_kernel_test::{kernel_test_in, TestResult};
 
     fn smoke_ath11k_stats_debugfs_render() -> TestResult {
-        let mut dp = DpStats::default();
-        dp.rx_delivered = 41;
-        dp.rx_buf_alloc_fail = 7;
+        let mut dp = DpStats {
+            rx_delivered: 41,
+            rx_buf_alloc_fail: 7,
+            ..Default::default()
+        };
         dp.tx_desc_na[2] = 3;
         dp.reo_error[15] = 9;
         let text = render_dp_stats(&dp);
@@ -227,11 +229,13 @@ mod tests {
             return TestResult::Fail("soc_dp_stats render duplicates a counter");
         }
 
-        let mut rt = RtStats::default();
-        rt.passes = 100;
+        let mut rt = RtStats {
+            passes: 100,
+            rx_data: 40,
+            rx_queue_full: 1,
+            ..Default::default()
+        };
         rt.dp_irqs[7] = 55;
-        rt.rx_data = 40;
-        rt.rx_queue_full = 1;
         let text = render_rt_stats(&rt);
         for want in [
             "passes 100\n",
