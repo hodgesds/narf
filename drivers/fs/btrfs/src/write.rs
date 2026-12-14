@@ -7228,6 +7228,24 @@ pub(crate) fn touch_times(item: &mut [u8], mtime: bool) {
     }
 }
 
+/// Stamp a raw inode item as updated by transaction `gen`, as
+/// `btrfs_update_inode` does for a metadata change: `transid` advances,
+/// `sequence` increments, and ctime (plus mtime when `mtime`) moves to
+/// now. Namespace operations owe this to every inode they change — the
+/// parent directory (mtime+ctime, `btrfs_add_link` / `btrfs_del_dir_entry`)
+/// and the inode whose name or link count changed (ctime,
+/// `inode_set_ctime_current` in `btrfs_link` / `btrfs_unlink` /
+/// `btrfs_rename2`) — and an xattr write owes it to its inode
+/// (`btrfs_setxattr_trans`). Leaving the times stale made a directory's
+/// `st_mtim` deny entries had come and gone (#3610).
+fn stamp_inode_update(item: &mut [u8], gen: u64, mtime: bool) -> Result<(), FsError> {
+    item[8..16].copy_from_slice(&gen.to_le_bytes()); // transid
+    let seq = le64(item, 72)?;
+    item[72..80].copy_from_slice(&(seq + 1).to_le_bytes()); // sequence
+    touch_times(item, mtime);
+    Ok(())
+}
+
 /// One `setattr` (chmod / chown / utimensat). `None` leaves a field alone.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct AttrChange {
@@ -8635,7 +8653,8 @@ pub async fn unlink_file<B: BlockDevice + 'static>(
     let gen = batch_gen(vol).await?;
     let mut edits = Vec::new();
     let mut ci = ci_body;
-    ci[8..16].copy_from_slice(&gen.to_le_bytes());
+    // Losing a name is a metadata change: ctime moves (`btrfs_unlink`).
+    stamp_inode_update(&mut ci, gen, false)?;
     ci[40..44].copy_from_slice(&cinode.nlink.saturating_sub(1).to_le_bytes());
     edits.push(Edit::Upsert(
         BtrfsKey::new(child_ino, format::INODE_ITEM_KEY, 0),
@@ -8646,7 +8665,8 @@ pub async fn unlink_file<B: BlockDevice + 'static>(
         edits.push(Edit::Upsert(crate::orphans::key(child_ino), Vec::new()));
     }
 
-    // Shrink the parent dir inode by this entry's name length; bump transid+seq.
+    // Shrink the parent dir inode by this entry's name length; its
+    // mtime/ctime move with the entry's removal (`btrfs_del_dir_entry`).
     let mut pinode = btree::find_item(
         vol,
         fs_root,
@@ -8655,15 +8675,13 @@ pub async fn unlink_file<B: BlockDevice + 'static>(
     .await?
     .ok_or(FsError::NotFound)?;
     let psize = le64(&pinode, 16)?;
-    pinode[8..16].copy_from_slice(&gen.to_le_bytes()); // transid
-                                                       // Mirror `btrfs_add_link`'s `name->len * 2` (DIR_ITEM + DIR_INDEX).
+    stamp_inode_update(&mut pinode, gen, true)?;
+    // Mirror `btrfs_add_link`'s `name->len * 2` (DIR_ITEM + DIR_INDEX).
     pinode[16..24].copy_from_slice(
         &psize
             .saturating_sub(2 * name_bytes.len() as u64)
             .to_le_bytes(),
     );
-    let pseq = le64(&pinode, 72)?;
-    pinode[72..80].copy_from_slice(&(pseq + 1).to_le_bytes());
     edits.push(Edit::Upsert(
         BtrfsKey::new(parent_ino, format::INODE_ITEM_KEY, 0),
         pinode,
@@ -9144,6 +9162,14 @@ async fn prepare_rename_target<B: BlockDevice + 'static>(
         inode_body[40..44].copy_from_slice(&(inode.nlink - 1).to_le_bytes());
         Some(inode_body)
     };
+    // The overwritten inode lost a name: its ctime moves, whether it
+    // survives on another link or waits as an orphan (`btrfs_unlink_inode`
+    // inside `btrfs_rename2`). The branches above already stamped
+    // `transid`; this adds `sequence` and the times.
+    let mut inode_update = inode_update;
+    if let Some(body) = inode_update.as_mut() {
+        stamp_inode_update(body, gen, false)?;
+    }
 
     Ok(RenameTarget {
         ino,
@@ -9244,8 +9270,9 @@ pub async fn rmdir_dir<B: BlockDevice + 'static>(
 
     let gen = batch_gen(vol).await?;
 
-    // Shrink the parent dir inode by this entry's name (counted twice); bump
-    // transid + sequence. The parent's nlink is unchanged (btrfs dirs, nlink 1).
+    // Shrink the parent dir inode by this entry's name (counted twice);
+    // its mtime/ctime move with the entry's removal. The parent's nlink
+    // is unchanged (btrfs dirs, nlink 1).
     let mut pinode = btree::find_item(
         vol,
         fs_root,
@@ -9254,14 +9281,12 @@ pub async fn rmdir_dir<B: BlockDevice + 'static>(
     .await?
     .ok_or(FsError::NotFound)?;
     let psize = le64(&pinode, 16)?;
-    pinode[8..16].copy_from_slice(&gen.to_le_bytes()); // transid
+    stamp_inode_update(&mut pinode, gen, true)?;
     pinode[16..24].copy_from_slice(
         &psize
             .saturating_sub(2 * name_bytes.len() as u64)
             .to_le_bytes(),
     );
-    let pseq = le64(&pinode, 72)?;
-    pinode[72..80].copy_from_slice(&(pseq + 1).to_le_bytes());
 
     // Delete the child's INODE_ITEM + INODE_REF and the parent's DIR_ITEM +
     // DIR_INDEX.
@@ -9279,7 +9304,7 @@ pub async fn rmdir_dir<B: BlockDevice + 'static>(
     // `btrfs_unlink_inode`): the inode stays, unlinked, under an
     // ORPHAN_ITEM, until its eviction.
     let mut child = ci_body;
-    child[8..16].copy_from_slice(&gen.to_le_bytes()); // transid
+    stamp_inode_update(&mut child, gen, false)?;
     child[16..24].copy_from_slice(&0u64.to_le_bytes()); // size
     child[40..44].copy_from_slice(&0u32.to_le_bytes()); // nlink
     edits.push(Edit::Upsert(
@@ -9324,8 +9349,9 @@ fn rename_fail_step(step: &'static str, old_name: &str, new_name: &str, err: FsE
 
 /// Rename entry `old_name` to `new_name` within directory `parent_ino` (default
 /// subvolume) via a COW mini-transaction. Works for a file or a directory — the
-/// source inode, its data and its link count are untouched; only its directory
-/// entries and back-ref are re-keyed. If `new_name` already exists, it is
+/// source's data and link count are untouched and its directory entries and
+/// back-ref are re-keyed; its ctime and the parent's mtime/ctime move, as
+/// `btrfs_rename2` stamps them. If `new_name` already exists, it is
 /// atomically replaced (its inode removed and, for a file, its data extents +
 /// checksums freed) — the `QSaveFile`/`rename`-onto-target pattern.
 ///
@@ -9440,7 +9466,7 @@ pub async fn rename_same_dir<B: BlockDevice + 'static>(
     ref_remaining.extend_from_slice(&inode_ref(new_index, new_bytes));
 
     // Adjust the parent dir `i_size` (each name counts twice: DIR_ITEM +
-    // DIR_INDEX); bump transid + sequence. A plain rename swaps old→new name; an
+    // DIR_INDEX); its mtime/ctime move. A plain rename swaps old→new name; an
     // overwrite additionally drops the target's (equal-length) `new` name, so the
     // net change is just the loss of the source's `old` name.
     let mut pinode = btree::find_item(
@@ -9461,17 +9487,29 @@ pub async fn rename_same_dir<B: BlockDevice + 'static>(
     } else {
         2 * (new_bytes.len() as i64 - old_bytes.len() as i64)
     };
-    pinode[8..16].copy_from_slice(&gen.to_le_bytes()); // transid
+    stamp_inode_update(&mut pinode, gen, true)
+        .map_err(|e| rename_fail_step("stamp_parent_inode", old_name, new_name, e))?;
     pinode[16..24].copy_from_slice(&(psize + size_delta).max(0).to_le_bytes());
-    let pseq = le64(&pinode, 72)
-        .map_err(|e| rename_fail_step("read_parent_seq", old_name, new_name, e))?;
-    pinode[72..80].copy_from_slice(&(pseq + 1).to_le_bytes());
+
+    // The moved inode's ctime moves (`inode_set_ctime_current` in
+    // `btrfs_rename2`); its mtime, data and link count do not.
+    let mut cinode = btree::find_item(
+        vol,
+        fs_root,
+        &BtrfsKey::new(child_ino, format::INODE_ITEM_KEY, 0),
+    )
+    .await
+    .map_err(|e| rename_fail_step("find_source_inode", old_name, new_name, e))?
+    .ok_or(FsError::NotFound)?;
+    stamp_inode_update(&mut cinode, gen, false)
+        .map_err(|e| rename_fail_step("stamp_source_inode", old_name, new_name, e))?;
 
     // Re-key the source into the new name at record granularity. Source and
     // destination can even be different names in the same collision bucket.
     let di = dir_item_body(child_ino, gen, ftype, new_bytes);
     let mut edits = alloc::vec![
         Edit::Upsert(BtrfsKey::new(parent_ino, format::INODE_ITEM_KEY, 0), pinode),
+        Edit::Upsert(BtrfsKey::new(child_ino, format::INODE_ITEM_KEY, 0), cinode),
         Edit::Delete(BtrfsKey::new(parent_ino, format::DIR_INDEX_KEY, old_index)),
         Edit::Upsert(
             BtrfsKey::new(parent_ino, format::DIR_INDEX_KEY, new_index),
@@ -9670,14 +9708,13 @@ pub async fn rename_cross_dir<B: BlockDevice + 'static>(
 
     // Both parents' `i_size` change: the old parent loses the source name; the new
     // parent gains it (net zero on an overwrite, whose equal-length target name is
-    // reused). Bump transid + sequence. Build each as an Upsert.
+    // reused). Both parents' mtime/ctime move (`btrfs_rename2` stamps old
+    // and new dir). Build each as an Upsert.
     let bumped_dir_inode = |ino: &mut Vec<u8>, delta: i64| -> Result<(), FsError> {
         require_live_dir_parent(ino)?;
         let sz = le64(ino, 16)? as i64;
-        ino[8..16].copy_from_slice(&gen.to_le_bytes());
+        stamp_inode_update(ino, gen, true)?;
         ino[16..24].copy_from_slice(&(sz + delta).max(0).to_le_bytes());
-        let seq = le64(ino, 72)?;
-        ino[72..80].copy_from_slice(&(seq + 1).to_le_bytes());
         Ok(())
     };
     let mut old_pinode = btree::find_item(
@@ -9704,6 +9741,16 @@ pub async fn rename_cross_dir<B: BlockDevice + 'static>(
         },
     )?;
 
+    // The moved inode's ctime moves; its mtime does not.
+    let mut cinode = btree::find_item(
+        vol,
+        fs_root,
+        &BtrfsKey::new(child_ino, format::INODE_ITEM_KEY, 0),
+    )
+    .await?
+    .ok_or(FsError::NotFound)?;
+    stamp_inode_update(&mut cinode, gen, false)?;
+
     // Re-key the source under the new parent at record granularity, retaining
     // collision peers in both parent buckets.
     let di = dir_item_body(child_ino, gen, ftype, new_bytes);
@@ -9716,6 +9763,7 @@ pub async fn rename_cross_dir<B: BlockDevice + 'static>(
             BtrfsKey::new(new_parent, format::INODE_ITEM_KEY, 0),
             new_pinode
         ),
+        Edit::Upsert(BtrfsKey::new(child_ino, format::INODE_ITEM_KEY, 0), cinode),
         Edit::Delete(BtrfsKey::new(old_parent, format::DIR_INDEX_KEY, old_index)),
         if old_ref_remaining.is_empty() {
             Edit::Delete(old_ref_key)
@@ -9836,7 +9884,8 @@ pub async fn link_node<B: BlockDevice + 'static>(
     let new_index = next_dir_index(vol, fs_root, target_parent).await?;
     let gen = batch_gen(vol).await?;
 
-    // Bump the linked inode's nlink; stamp its transid.
+    // Bump the linked inode's nlink; gaining a name moves its ctime
+    // (`inode_set_ctime_current` in `btrfs_link`).
     let mut cinode = btree::find_item(
         vol,
         fs_root,
@@ -9845,10 +9894,11 @@ pub async fn link_node<B: BlockDevice + 'static>(
     .await?
     .ok_or(FsError::NotFound)?;
     let nlink = format::le32(&cinode, 40)?;
-    cinode[8..16].copy_from_slice(&gen.to_le_bytes()); // transid
+    stamp_inode_update(&mut cinode, gen, false)?;
     cinode[40..44].copy_from_slice(&(nlink + 1).to_le_bytes());
 
-    // Grow the target dir's i_size by the new name (counted twice); transid+seq.
+    // Grow the target dir's i_size by the new name (counted twice); its
+    // mtime/ctime move (`btrfs_add_link`).
     let mut pinode = btree::find_item(
         vol,
         fs_root,
@@ -9858,10 +9908,8 @@ pub async fn link_node<B: BlockDevice + 'static>(
     .ok_or(FsError::NotFound)?;
     require_live_dir_parent(&pinode)?;
     let psize = le64(&pinode, 16)?;
-    pinode[8..16].copy_from_slice(&gen.to_le_bytes());
+    stamp_inode_update(&mut pinode, gen, true)?;
     pinode[16..24].copy_from_slice(&(psize + 2 * new_bytes.len() as u64).to_le_bytes());
-    let pseq = le64(&pinode, 72)?;
-    pinode[72..80].copy_from_slice(&(pseq + 1).to_le_bytes());
 
     // Add the INODE_REF entry: append to the existing (child, INODE_REF, parent)
     // item if the inode already links into this dir, else insert a fresh item.
@@ -9907,10 +9955,31 @@ fn xattr_entry(gen: u64, name: &[u8], value: &[u8]) -> Vec<u8> {
     v
 }
 
+/// The inode-item edit an xattr write owes its inode, in the same commit
+/// as the `XATTR_ITEM`: ctime to now, `transid` and `sequence` advanced
+/// (`btrfs_setxattr_trans` → `inode_set_ctime_current` +
+/// `btrfs_update_inode`). The ACL path ([`set_acl_xattr_item`]) already
+/// stamped its inode this way; the generic set/remove paths left all
+/// three stale (#3610).
+async fn xattr_inode_edit<B: BlockDevice + 'static>(
+    vol: &BtrfsVolume<B>,
+    fs_root: u64,
+    ino: u64,
+    gen: u64,
+) -> Result<Edit, FsError> {
+    let key = BtrfsKey::new(ino, format::INODE_ITEM_KEY, 0);
+    let mut item = btree::find_item(vol, fs_root, &key)
+        .await?
+        .ok_or(FsError::NotFound)?;
+    stamp_inode_update(&mut item, gen, false)?;
+    Ok(Edit::Upsert(key, item))
+}
+
 /// Set (create or replace) extended attribute `name` = `value` on inode `ino`
 /// (mounted subvolume). `flags` honours Linux `XATTR_CREATE` (1) / `XATTR_REPLACE`
 /// (2). Attributes sharing a name hash coexist in one `XATTR_ITEM` body, so the
-/// item is rebuilt preserving the others.
+/// item is rebuilt preserving the others. The inode's ctime, `transid` and
+/// `sequence` advance in the same commit.
 pub async fn set_xattr_item<B: BlockDevice + 'static>(
     vol: &BtrfsVolume<B>,
     ino: u64,
@@ -9956,7 +10025,14 @@ pub async fn set_xattr_item<B: BlockDevice + 'static>(
     }
     body.extend_from_slice(&xattr_entry(gen, name_bytes, value));
 
-    commit_fs_edits(vol, &[Edit::Upsert(key, body)], Vec::new(), Vec::new()).await
+    let inode_edit = xattr_inode_edit(vol, fs_root, ino, gen).await?;
+    commit_fs_edits(
+        vol,
+        &[Edit::Upsert(key, body), inode_edit],
+        Vec::new(),
+        Vec::new(),
+    )
+    .await
 }
 
 /// `__btrfs_set_acl` → `btrfs_setxattr_trans` for a POSIX ACL xattr: write
@@ -10008,10 +10084,7 @@ pub async fn set_acl_xattr_item<B: BlockDevice + 'static>(
         let mode = (mode & S_IFMT) | (u32::from(perms) & 0o7777);
         item[52..56].copy_from_slice(&mode.to_le_bytes());
     }
-    touch_times(&mut item, false);
-    item[8..16].copy_from_slice(&gen.to_le_bytes()); // transid
-    let seq = le64(&item, 72)?;
-    item[72..80].copy_from_slice(&(seq + 1).to_le_bytes()); // sequence
+    stamp_inode_update(&mut item, gen, false)?;
     let mut edits = Vec::with_capacity(2);
     if !body.is_empty() {
         edits.push(Edit::Upsert(xattr_key, body));
@@ -10025,6 +10098,8 @@ pub async fn set_acl_xattr_item<B: BlockDevice + 'static>(
 
 /// Remove extended attribute `name` from inode `ino` (mounted subvolume). Deletes
 /// the `XATTR_ITEM`, or rebuilds it without this name when others share its hash.
+/// The inode's ctime, `transid` and `sequence` advance in the same commit,
+/// as for a set.
 pub async fn remove_xattr_item<B: BlockDevice + 'static>(
     vol: &BtrfsVolume<B>,
     ino: u64,
@@ -10062,8 +10137,9 @@ pub async fn remove_xattr_item<B: BlockDevice + 'static>(
     } else {
         Edit::Upsert(key, body)
     };
+    let inode_edit = xattr_inode_edit(vol, fs_root, ino, gen).await?;
 
-    commit_fs_edits(vol, &[edit], Vec::new(), Vec::new()).await
+    commit_fs_edits(vol, &[edit, inode_edit], Vec::new(), Vec::new()).await
 }
 
 // ── Tree-log (fsync) ───────────────────────────────────────────────

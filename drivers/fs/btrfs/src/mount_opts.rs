@@ -26,6 +26,16 @@
 //! `noatime`/`relatime`/`ro`/`rw` are VFS or superblock flags. `mount(8)`
 //! turns them into `MS_*` flags, but they may also arrive in the data
 //! string from a kernel `rootflags=`, so they are accepted as no-ops here.
+//!
+//! Accepted is not the same as in force, and `show_options` must not claim
+//! otherwise (#3610). `nobarrier`, `noflushoncommit`, `autodefrag` and
+//! `skip_balance` are accepted for fstab compatibility but never rendered:
+//! every commit pre-flushes and writes the primary superblock with FUA
+//! (`write_all_supers`), so barriers and flush-on-commit are always in
+//! force and their negations never are; there is no autodefrag engine; and
+//! a paused balance is refused by the write gate rather than skipped.
+//! `flushoncommit` *is* rendered, because that behaviour is the one every
+//! commit already has.
 
 use alloc::string::String;
 use core::fmt::Write as _;
@@ -72,6 +82,10 @@ pub struct MountOptions {
     pub read_only: bool,
     /// `None` = `compress=no` / not given: new data is written uncompressed.
     pub compress: Option<Compression>,
+    /// `compress=` / `compress-force=` was given (even as `compress=no`),
+    /// so a remount can tell an explicit clear from silence, which keeps
+    /// the mounted choice (`btrfs_info_to_ctx`).
+    pub compress_given: bool,
     /// `None` = not given: the device default applies (`discard=async` on
     /// non-rotational devices with discard support, off otherwise —
     /// [`crate::device_opts`]). `Some(Off)` is an explicit `nodiscard` and
@@ -83,7 +97,15 @@ pub struct MountOptions {
     pub space_cache_v2: bool,
     /// `commit=N` seconds.
     pub commit_secs: Option<u32>,
-    pub autodefrag: bool,
+    /// `autodefrag` (`Some(true)`) / `noautodefrag` (`Some(false)`);
+    /// `None` = neither given. Recorded only so a remount's silence keeps
+    /// the request: there is no autodefrag engine, so it is never rendered
+    /// by `show_options` (see the module docs).
+    pub autodefrag: Option<bool>,
+    /// `flushoncommit` (`Some(true)`) / `noflushoncommit` (`Some(false)`);
+    /// `None` = neither given. Every commit already flushes (see the
+    /// module docs), so only the positive form is rendered.
+    pub flush_on_commit: Option<bool>,
     /// `notreelog` (`Some(true)`): every `fsync` commits the transaction
     /// instead of writing a log tree. `treelog` is `Some(false)`; `None` =
     /// neither given, which leaves the filesystem's setting as it is.
@@ -165,8 +187,14 @@ pub fn parse(options: &str) -> Result<MountOptions, FsError> {
             // panic, so it falls through to the refusal below.
             ("fatal_errors", Some("panic")) => out.fatal_errors_panic = Some(true),
             ("fatal_errors", Some("bug")) => out.fatal_errors_panic = Some(false),
-            ("compress", v) => out.compress = parse_compress(v, false)?,
-            ("compress-force", v) => out.compress = parse_compress(v, true)?,
+            ("compress", v) => {
+                out.compress = parse_compress(v, false)?;
+                out.compress_given = true;
+            }
+            ("compress-force", v) => {
+                out.compress = parse_compress(v, true)?;
+                out.compress_given = true;
+            }
             ("discard", None | Some("sync")) => out.discard = Some(Discard::Sync),
             ("discard", Some("async")) => out.discard = Some(Discard::Async),
             ("nodiscard", None) => out.discard = Some(Discard::Off),
@@ -176,16 +204,18 @@ pub fn parse(options: &str) -> Result<MountOptions, FsError> {
             ("commit", Some(v)) => {
                 out.commit_secs = Some(v.parse().map_err(|_| FsError::InvalidData)?);
             }
-            ("autodefrag", None) => out.autodefrag = true,
-            ("noautodefrag", None) => out.autodefrag = false,
+            ("autodefrag", None) => out.autodefrag = Some(true),
+            ("noautodefrag", None) => out.autodefrag = Some(false),
+            ("flushoncommit", None) => out.flush_on_commit = Some(true),
+            ("noflushoncommit", None) => out.flush_on_commit = Some(false),
             ("notreelog", None) => out.notreelog = Some(true),
             ("treelog", None) => out.notreelog = Some(false),
-            // Pure run-time behaviour with no format impact.
+            // Pure run-time behaviour with no format impact. `nobarrier`
+            // and `skip_balance` are accepted for fstab compatibility but
+            // are not in force and are never rendered (module docs).
             (
                 "barrier"
                 | "nobarrier"
-                | "flushoncommit"
-                | "noflushoncommit"
                 | "acl"
                 | "noacl"
                 | "user_subvol_rm_allowed"
@@ -209,6 +239,29 @@ pub fn parse(options: &str) -> Result<MountOptions, FsError> {
 }
 
 impl MountOptions {
+    /// Seed a remount's options from the mounted ones (Linux
+    /// `btrfs_info_to_ctx`): an option the remount does not name keeps its
+    /// mounted value instead of silently reverting in `show_options`
+    /// while the filesystem keeps behaving as before (#3610: `commit=`
+    /// vanished from the rendered options after a remount that did not
+    /// name it, though the interval itself was retained). `subvol` and
+    /// `read_only` are the caller's; `discard` is seeded in
+    /// `BtrfsVolume::set_mount_options`, from the core's effective mode.
+    pub fn inherit_from(&mut self, current: &MountOptions) {
+        if !self.compress_given {
+            self.compress = current.compress;
+        }
+        self.ssd = self.ssd.or(current.ssd);
+        // `nospace_cache` is refused, so silence is the only way the
+        // mounted request can be absent from a remount.
+        self.space_cache_v2 |= current.space_cache_v2;
+        self.commit_secs = self.commit_secs.or(current.commit_secs);
+        self.autodefrag = self.autodefrag.or(current.autodefrag);
+        self.flush_on_commit = self.flush_on_commit.or(current.flush_on_commit);
+        self.notreelog = self.notreelog.or(current.notreelog);
+        self.fatal_errors_panic = self.fatal_errors_panic.or(current.fatal_errors_panic);
+    }
+
     /// Linux `btrfs_show_options` order for the options NARF records, as a
     /// `,`-prefixed list (without `subvolid=`/`subvol=`, which the volume
     /// appends from the mounted tree).
@@ -248,11 +301,16 @@ impl MountOptions {
         if let Some(commit) = self.commit_secs {
             let _ = write!(out, ",commit={commit}");
         }
-        if self.autodefrag {
-            out.push_str(",autodefrag");
-        }
+        // No `autodefrag`: accepted, but no engine runs it, so rendering
+        // it would claim a behaviour that is not in force.
         if self.notreelog == Some(true) {
             out.push_str(",notreelog");
+        }
+        // Every commit flushes before its superblock, so the positive
+        // form is in force whether or not it was asked for; the negative
+        // form never is and is not rendered.
+        if self.flush_on_commit == Some(true) {
+            out.push_str(",flushoncommit");
         }
         if self.fatal_errors_panic == Some(true) {
             out.push_str(",fatal_errors=panic");

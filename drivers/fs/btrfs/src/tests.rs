@@ -38,6 +38,7 @@ mod group_commit;
 mod grow_tall;
 mod hung_wait;
 mod inode_lock;
+mod metadata_times;
 mod mirror_repair;
 mod ordered_data;
 mod overwrite_cost;
@@ -8298,6 +8299,77 @@ fn smoke_btrfs_mount_options_cachyos_fstab() -> TestResult {
     TestResult::Pass
 }
 kernel_test_in!("drivers/fs/btrfs", smoke_btrfs_mount_options_cachyos_fstab);
+
+/// Accepted-but-not-in-force options are not rendered by `show_options`,
+/// and a remount that does not name an option keeps it mounted and
+/// rendered (#3610: `autodefrag` rendered with no engine behind it;
+/// `commit=` dropped from the rendering after a remount, though the
+/// interval stayed).
+fn smoke_btrfs_mount_options_honesty_and_remount() -> TestResult {
+    use crate::mount_opts::parse;
+    use narf_filesystem::FsInstance;
+
+    // `nobarrier` / `noflushoncommit` / `autodefrag` / `skip_balance`
+    // parse (fstab compatibility) but none is in force, so none renders.
+    // `flushoncommit` is what every commit already does, so it renders.
+    let opts = match parse("nobarrier,noflushoncommit,autodefrag,skip_balance") {
+        Ok(opts) => opts,
+        Err(_) => return TestResult::Fail("compat options refused"),
+    };
+    if !opts.render().is_empty() {
+        return TestResult::Fail("show_options claims an option that is not in force");
+    }
+    let opts = match parse("flushoncommit") {
+        Ok(opts) => opts,
+        Err(_) => return TestResult::Fail("flushoncommit refused"),
+    };
+    if opts.render() != ",flushoncommit" {
+        return TestResult::Fail("flushoncommit not rendered");
+    }
+
+    // A remount naming none of them keeps `commit=`, `compress=` and
+    // `space_cache=v2` in force and in `show_options`; naming
+    // `compress=no` clears compression, and `commit=0` (the default)
+    // stops rendering `commit=`, as Linux prints it only off-default.
+    let vol = match mount_sparse(FIXTURE_FST_SPARSE) {
+        Ok(v) => v,
+        Err(_) => return TestResult::Fail("fst fixture failed to mount"),
+    };
+    let mounted = match parse("compress=zstd:1,space_cache=v2,commit=60,flushoncommit") {
+        Ok(opts) => opts,
+        Err(_) => return TestResult::Fail("mount options did not parse"),
+    };
+    vol.set_mount_options(mounted);
+    if vol.reconfigure("rw").is_err() {
+        return TestResult::Fail("remount without options failed");
+    }
+    let shown = vol.show_options();
+    for want in [
+        ",compress=zstd:1",
+        ",space_cache=v2",
+        ",commit=60",
+        ",flushoncommit",
+    ] {
+        if !shown.contains(want) {
+            return TestResult::Fail("remount dropped a mounted option from show_options");
+        }
+    }
+    if vol.reconfigure("compress=no,commit=0").is_err() {
+        return TestResult::Fail("remount clearing options failed");
+    }
+    let shown = vol.show_options();
+    if shown.contains("compress") || shown.contains("commit=") {
+        return TestResult::Fail("explicitly cleared option still rendered");
+    }
+    if !shown.contains(",space_cache=v2") || !shown.contains(",flushoncommit") {
+        return TestResult::Fail("clearing remount dropped an unnamed option");
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "drivers/fs/btrfs",
+    smoke_btrfs_mount_options_honesty_and_remount
+);
 
 // ── subvol= / subvolid= mount options ──────────────────────────────
 
