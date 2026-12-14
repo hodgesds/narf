@@ -39,7 +39,7 @@
 //!   anything else is `EINVAL`.
 //! - `classes` (rw) — the `SchedClass` set in rank order with the
 //!   default class for new kernel tasks bracketed
-//!   (`realtime interactive [default] batch idle`), under a policy that
+//!   (`deadline realtime interactive [default] batch idle`), under a policy that
 //!   dispatches classes (class and eevdf). Under a policy that
 //!   dispatches no `SchedClass` (fifo/priority/external) it reads
 //!   `(none)` and writes are `EINVAL` with no state change — the read

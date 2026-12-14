@@ -3244,7 +3244,11 @@ fn smoke_scheduler_sched_class_variants_distinct() -> TestResult {
         SchedClass::Default,
         SchedClass::Interactive,
         SchedClass::Realtime,
+        SchedClass::Deadline,
     ];
+    if all.len() != SchedClass::COUNT {
+        return TestResult::Fail("SchedClass::COUNT does not cover every variant");
+    }
     for (i, a) in all.iter().enumerate() {
         for (j, b) in all.iter().enumerate() {
             if i != j && a == b {

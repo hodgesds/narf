@@ -39,6 +39,12 @@ pub enum WorkKind {
 }
 
 impl SchedClass {
+    /// Number of classes; ranks are dense in `0..COUNT`. Size any
+    /// rank-indexed array with this, never a literal — the buddy
+    /// eligibility gate's per-class vruntime arrays were sized for the
+    /// five pre-`Deadline` classes and panicked indexing rank 5.
+    pub const COUNT: usize = 6;
+
     /// Compatibility spelling retained for existing callers.
     #[allow(non_upper_case_globals)]
     pub const Normal: Self = Self::Default;

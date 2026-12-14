@@ -401,7 +401,7 @@ fn smoke_debugfs_classes_matches_policy() -> TestResult {
         if narf_scheduler::install_builtin_policy("eevdf").is_err() {
             return TestResult::Fail("installing eevdf failed");
         }
-        if read_str(&file) != "realtime interactive [default] batch idle\n" {
+        if read_str(&file) != "deadline realtime interactive [default] batch idle\n" {
             return TestResult::Fail("classes did not list classes under eevdf");
         }
         match poll_once(file.write(0, b"batch\n")) {
@@ -409,7 +409,7 @@ fn smoke_debugfs_classes_matches_policy() -> TestResult {
             _ => return TestResult::Fail("classes write under eevdf failed"),
         }
         if narf_scheduler::tunables::default_class() != narf_scheduler::SchedClass::Batch
-            || read_str(&file) != "realtime interactive default [batch] idle\n"
+            || read_str(&file) != "deadline realtime interactive default [batch] idle\n"
         {
             return TestResult::Fail("classes write under eevdf was not visible in the read");
         }

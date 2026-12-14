@@ -2128,8 +2128,8 @@ pub(crate) fn pick_next_slot(
     // the weighted average, bounded-credit view as in the pick).
     // Indexed [tier][class rank].
     let mut tier_class_rank = [0u8; 3];
-    let mut class_vruntime_sum = [[0u128; 5]; 3];
-    let mut class_weight_sum = [[0u128; 5]; 3];
+    let mut class_vruntime_sum = [[0u128; SchedClass::COUNT]; 3];
+    let mut class_weight_sum = [[0u128; SchedClass::COUNT]; 3];
     let buddy_floor = crate::vfloor(cpu.0 as usize);
     let mut class_pick: Option<(usize, u8, SchedClass, Priority, Option<u64>, i64)> = None;
     // Clear before scanning. A wake that races after this store raises the
