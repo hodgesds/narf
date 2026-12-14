@@ -66,7 +66,7 @@ use crate::usb_role::{fwnode_usb_role_switch_get, UsbRole, UsbRoleSwitch};
 
 pub use altmode::AltMode;
 pub use altmodes::{AltmodeParent, TypecAltmode, TypecAltmodeDesc};
-pub use bus::{TypecAltmodeDriver, TypecAltmodeOps};
+pub use bus::{TypecAltmodeDriver, TypecAltmodeOps, TypecCableOps};
 pub use devices::{
     Accessory, PdIdentity, PlugType, PortType, PortTypeSetFn, PowerRoleSetFn, PwrOpMode,
     RoleOpFuture, TryRoleFn, TypecCableDesc, TypecCapability, TypecPartnerDesc, TypecRole,
