@@ -569,3 +569,91 @@ fn smoke_mbox_dma_ranges() -> TestResult {
     TestResult::Pass
 }
 kernel_test_in!("drivers/platform/bcm2835_mbox", smoke_mbox_dma_ranges);
+
+fn smoke_mbox_framebuffer_alloc() -> TestResult {
+    // Build the allocation request and check the tag order is
+    // Linux bcm2708_fb_set_par's, then play firmware: success
+    // code, response bit + length per tag, allocate/pitch/depth
+    // answers in place.
+    let ranges = parse_dma_ranges(&be(&[0xc000_0000, 0, 0, 0x4000_0000]), 1, 2, 1);
+    let reply = |depth: u32, pitch: u32, base: u32| -> Vec<u32> {
+        let mut words = alloc::vec![0u32; 64];
+        let used = build_framebuffer_request(&mut words, 1920, 1080).unwrap();
+        words.truncate(used);
+        words[1] = STATUS_SUCCESS;
+        let mut at = 2;
+        while words[at] != TAG_END {
+            let buf = words[at + 1];
+            words[at + 2] = TAG_RESPONSE_BIT | buf;
+            match words[at] {
+                tag::FRAMEBUFFER_ALLOCATE => {
+                    words[at + 3] = base;
+                    words[at + 4] = pitch * 1080;
+                }
+                tag::FRAMEBUFFER_GET_PITCH => words[at + 3] = pitch,
+                tag::FRAMEBUFFER_GET_DEPTH => words[at + 3] = depth,
+                _ => {}
+            }
+            at += 3 + (buf / 4) as usize;
+        }
+        words
+    };
+    let mut words = alloc::vec![0u32; 64];
+    if build_framebuffer_request(&mut words, 0, 1080) != Err(Error::FramebufferNoMode) {
+        return TestResult::Fail("zero-width framebuffer request built");
+    }
+    let used = match build_framebuffer_request(&mut words, 1920, 1080) {
+        Ok(used) => used,
+        Err(_) => return TestResult::Fail("framebuffer request did not build"),
+    };
+    let mut order = Vec::new();
+    let mut at = 2;
+    while words[at] != TAG_END {
+        order.push(words[at]);
+        at += 3 + (words[at + 1] / 4) as usize;
+    }
+    if at + 1 != used
+        || order
+            != alloc::vec![
+                tag::FRAMEBUFFER_SET_PHYSICAL_WIDTH_HEIGHT,
+                tag::FRAMEBUFFER_SET_VIRTUAL_WIDTH_HEIGHT,
+                tag::FRAMEBUFFER_SET_DEPTH,
+                tag::FRAMEBUFFER_SET_VIRTUAL_OFFSET,
+                tag::FRAMEBUFFER_ALLOCATE,
+                tag::FRAMEBUFFER_GET_PITCH,
+                tag::FRAMEBUFFER_GET_DEPTH,
+            ]
+    {
+        return TestResult::Fail("framebuffer tag order mismatch");
+    }
+    // Happy path: bus 0xde00_0000 is phys 0x1e00_0000 through
+    // the Pi 4 alias window.
+    match decode_framebuffer(&reply(32, 1920 * 4, 0xde00_0000), &ranges) {
+        Ok(fb)
+            if fb.phys == 0x1e00_0000
+                && (fb.width, fb.height, fb.pitch, fb.bpp) == (1920, 1080, 7680, 32) => {}
+        _ => return TestResult::Fail("framebuffer decode mismatch"),
+    }
+    // Refusals: wrong depth, pitch that cannot hold a row,
+    // base outside the alias window.
+    if decode_framebuffer(&reply(16, 1920 * 4, 0xde00_0000), &ranges)
+        != Err(Error::FramebufferUnsupportedDepth(16))
+    {
+        return TestResult::Fail("16bpp framebuffer accepted");
+    }
+    if decode_framebuffer(&reply(32, 1024, 0xde00_0000), &ranges)
+        != Err(Error::FramebufferBadGeometry)
+    {
+        return TestResult::Fail("short-pitch framebuffer accepted");
+    }
+    if decode_framebuffer(&reply(32, 1920 * 4, 0x1000_0000), &ranges)
+        != Err(Error::FramebufferBadGeometry)
+    {
+        return TestResult::Fail("out-of-window framebuffer base accepted");
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "drivers/platform/bcm2835_mbox",
+    smoke_mbox_framebuffer_alloc
+);

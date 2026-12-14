@@ -3843,6 +3843,93 @@ pub unsafe extern "C" fn _start_rust(raw: RawBootInfo) -> ! {
                 }
             });
 
+            // Pi firmware framebuffer (Stage::Device, after the DT
+            // probe walk bound the mailbox): allocate over the
+            // VideoCore property interface and register as the
+            // generic scanout, so the fb console here and
+            // simpledrm at Stage::Late consume it exactly as a
+            // bootloader simplefb. No VC4/HVS driver exists yet;
+            // this is the firmware-display path Linux's
+            // bcm2708_fb uses. NotPresent wherever no mailbox
+            // bound (x86_64, QEMU virt) or a bootloader FB is
+            // already registered.
+            #[cfg(target_arch = "aarch64")]
+            narf_init::register(narf_init::Stage::Device, "pi-firmware-fb", || {
+                use narf_graphics::{FbConsole, Pixel32};
+                if narf_fb::generic_phys().is_some() {
+                    return narf_init::InitResult::Ok;
+                }
+                let fb = match narf_drivers_platform::bcm2835_mbox::allocate_firmware_framebuffer()
+                {
+                    Ok(fb) => fb,
+                    Err(narf_drivers_platform::bcm2835_mbox::Error::NotBound) => {
+                        return narf_init::InitResult::NotPresent;
+                    }
+                    Err(error) => {
+                        let _ = writeln!(
+                            console::Writer,
+                            "  pi-firmware-fb: allocation failed: {error:?}"
+                        );
+                        return narf_init::InitResult::Error("pi firmware fb");
+                    }
+                };
+                let len = (u64::from(fb.size) + 0xfff) & !0xfff;
+                // SAFETY: `fb.phys`/`fb.size` are the firmware's
+                // allocation, geometry-checked against pitch and
+                // the dma-ranges alias in the mailbox driver, and
+                // firmware-owned for the boot (never released);
+                // the mapping is kept for good.
+                let mapped = match unsafe {
+                    narf_memory::ioremap::ioremap(
+                        fb.phys,
+                        len,
+                        narf_memory::ioremap::MmioAttrs::WriteCombining,
+                    )
+                } {
+                    Ok(m) => m.va(),
+                    Err(_) => {
+                        let _ = writeln!(
+                            console::Writer,
+                            "  pi-firmware-fb: could not map {:#x}",
+                            fb.phys
+                        );
+                        return narf_init::InitResult::Error("pi firmware fb map");
+                    }
+                };
+                narf_fb::register_generic(narf_graphics_driver::generic::GenericFb::new(
+                    fb.phys,
+                    fb.width,
+                    fb.height,
+                    fb.pitch,
+                    fb.bpp as u8,
+                ));
+                narf_fb::rebase_generic(mapped);
+                if !narf_graphics::console::is_installed() {
+                    // SAFETY: BSP initcall, no concurrent draw;
+                    // the scanout points at the WC mapping above.
+                    let scanout = match narf_fb::select_active() {
+                        Some(s) => s,
+                        None => return narf_init::InitResult::Error("pi firmware fb scanout"),
+                    };
+                    // SAFETY: as above; generic scanout over the
+                    // mapped firmware allocation.
+                    let view = unsafe { scanout.framebuffer() };
+                    let con = FbConsole::new(view, Pixel32::NARF_FG, Pixel32::NARF_BG);
+                    let _ = narf_graphics::install_fb_console(con);
+                    console::set_fb_hook(narf_graphics::console::write_bytes);
+                    console::set_vt_switch_hook(narf_graphics::console::repaint_installed);
+                }
+                let _ = writeln!(
+                    console::Writer,
+                    "  pi-firmware-fb: {}x{} pitch {} at {:#x} (firmware mailbox)",
+                    fb.width,
+                    fb.height,
+                    fb.pitch,
+                    fb.phys
+                );
+                narf_init::InitResult::Ok
+            });
+
             // Stage::Late initcalls: FB console + virtio-gpu splash.
             narf_init::register(narf_init::Stage::Late, "measured-boot", || {
                 narf_scheduler::spawn(async move {

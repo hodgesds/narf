@@ -10,6 +10,9 @@
 // - include/soc/bcm2835/raspberrypi-firmware.h (GPL-2.0)
 //   Tag and status values mirrored from the Linux header.
 //   Original authors: Broadcom
+// - drivers/video/fbdev/bcm2708_fb.c (GPL-2.0)
+//   Allocation tag sequence mirrored from `bcm2708_fb_set_par`.
+//   Original authors: Broadcom
 // - drivers/clk/bcm/clk-raspberrypi.c (GPL-2.0-or-later)
 //   Firmware clock ids mirrored from `enum rpi_firmware_clk_id`.
 //   Original authors: Nicolas Saenz Julienne
@@ -29,7 +32,15 @@
 //! whose bus address rides in the upper 28 bits of the message).
 //! This module carries both halves in one place, in the shape the
 //! consumers need next: framebuffer allocation/mode-set and
-//! firmware clock rate query/set. [`FirmwareClockProvider`] is
+//! firmware clock rate query/set. [`allocate_firmware_framebuffer`]
+//! is the framebuffer consumer: it asks the firmware for its
+//! physical size, then submits Linux `bcm2708_fb.c`'s tag list
+//! (set physical/virtual size, set depth 32, set virtual offset
+//! 0,0, allocate, get pitch) and translates the returned bus
+//! address back to a CPU physical address through `dma-ranges`.
+//! The frame crate registers that as the generic (simplefb-shaped)
+//! scanout, so the fb console and simpledrm consume it; there is
+//! no VC4/HVS/HDMI driver yet (census in the tracker issue). [`FirmwareClockProvider`] is
 //! the clock-framework (#1052) provider over those tags: a
 //! consumer clock whose specifier is a [`ClockId`] reads and
 //! sets its rate through the firmware. The probe registers it
@@ -62,11 +73,11 @@
 //!   for the device before submitting and for the CPU after
 //!   the reply (`DmaBuffer::sync_for_device`/`sync_for_cpu`),
 //!   where Linux's `dma_alloc_coherent` mapping is
-//!   non-cacheable and needs neither. The framebuffer address
-//!   the firmware returns is still reported raw, as a bus
-//!   address, never dereferenced or rebased here; translating
-//!   it back for a framebuffer consumer is that consumer's
-//!   slice, with [`DmaRange::to_cpu`] as the inverse.
+//!   non-cacheable and needs neither. The framebuffer bus
+//!   address the firmware returns is translated back through
+//!   the same windows ([`DmaRange::to_cpu`]) and geometry-
+//!   checked before any consumer maps it; a base or end
+//!   outside the alias window is refused.
 //! - Interrupts. The DT `interrupts` specifier is parsed and
 //!   recorded, not bound; transactions poll with a caller-supplied
 //!   budget (no invented timeout). [`Mailbox::set_irq_enable`]
@@ -188,6 +199,8 @@ pub mod tag {
     pub const FRAMEBUFFER_SET_VIRTUAL_WIDTH_HEIGHT: u32 = 0x0004_8004;
     /// `RPI_FIRMWARE_FRAMEBUFFER_SET_DEPTH`.
     pub const FRAMEBUFFER_SET_DEPTH: u32 = 0x0004_8005;
+    /// `RPI_FIRMWARE_FRAMEBUFFER_SET_VIRTUAL_OFFSET`.
+    pub const FRAMEBUFFER_SET_VIRTUAL_OFFSET: u32 = 0x0004_8009;
 }
 
 /// Firmware clock ids (`enum rpi_firmware_clk_id` in
@@ -299,6 +312,16 @@ pub enum Error {
     },
     /// Framebuffer allocate answered a zero base or size.
     FramebufferNotAllocated,
+    /// The firmware reported a zero physical size, so there is
+    /// no mode to allocate at (no display, or firmware left the
+    /// framebuffer unconfigured). No mode is invented.
+    FramebufferNoMode,
+    /// The firmware accepted a depth other than the 32 bpp the
+    /// generic scanout consumes.
+    FramebufferUnsupportedDepth(u32),
+    /// Pitch/size/dimensions do not describe a usable linear
+    /// framebuffer, or its bus address is outside `dma-ranges`.
+    FramebufferBadGeometry,
     /// No ancestor `dma-ranges` describes a bus alias for RAM,
     /// so no bus address can be stated for a property buffer.
     NoDmaRange,
@@ -647,6 +670,16 @@ impl<'a> PropertyBuffer<'a> {
         self.push_tag(tag::FRAMEBUFFER_GET_PITCH, &[], 1)
     }
 
+    /// `FRAMEBUFFER_SET_VIRTUAL_OFFSET`: `[x, y]` in and out.
+    pub fn framebuffer_set_virtual_offset(&mut self, x: u32, y: u32) -> Result<(), Error> {
+        self.push_tag(tag::FRAMEBUFFER_SET_VIRTUAL_OFFSET, &[x, y], 2)
+    }
+
+    /// `FRAMEBUFFER_GET_DEPTH`: response `[bits per pixel]`.
+    pub fn framebuffer_get_depth(&mut self) -> Result<(), Error> {
+        self.push_tag(tag::FRAMEBUFFER_GET_DEPTH, &[], 1)
+    }
+
     /// `FRAMEBUFFER_GET_PHYSICAL_WIDTH_HEIGHT`: response
     /// `[width, height]`.
     pub fn framebuffer_get_physical(&mut self) -> Result<(), Error> {
@@ -787,9 +820,9 @@ pub fn decode_clock_rate(words: &[u32], tag_id: u32, clock: ClockId) -> Result<u
 }
 
 /// A framebuffer the firmware allocated. `bus_addr` is the
-/// VideoCore bus address exactly as returned — converting it to
-/// a CPU physical address is the consumer's unresolved problem
-/// (see the module notes), so it is never rebased here.
+/// VideoCore bus address exactly as returned;
+/// [`decode_framebuffer`] is the layer that translates it to a
+/// CPU physical address through `dma-ranges`.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub struct FramebufferAlloc {
     /// Framebuffer base, as a bus address.
@@ -824,6 +857,106 @@ pub fn decode_dimensions(words: &[u32], tag_id: u32) -> Result<(u32, u32), Error
 pub fn decode_word(words: &[u32], tag_id: u32) -> Result<u32, Error> {
     let view = find_tag(words, tag_id)?;
     Ok(value_words(&view, 1)?[0])
+}
+
+/// A firmware-allocated linear framebuffer, CPU-physical.
+/// `phys` is the `dma-ranges` translation of the bus address
+/// the firmware returned; the allocation is firmware-owned and
+/// lives until a `FRAMEBUFFER_RELEASE` nobody here sends, so a
+/// consumer may map it for the boot's lifetime.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub struct FirmwareFramebuffer {
+    /// CPU physical base of the pixel buffer.
+    pub phys: u64,
+    /// Visible width in pixels.
+    pub width: u32,
+    /// Visible height in pixels.
+    pub height: u32,
+    /// Bytes per scanline, as the firmware reported it.
+    pub pitch: u32,
+    /// Bits per pixel (32; other depths are refused).
+    pub bpp: u32,
+    /// Allocation size in bytes, as the firmware reported it.
+    pub size: u32,
+}
+
+/// Build the allocation tag list Linux `bcm2708_fb.c`
+/// (`bcm2708_fb_set_par`) submits, in its order: set physical
+/// size, set virtual size (same: no panning surface), set
+/// depth, set virtual offset, allocate, get pitch — plus a
+/// trailing get-depth so the accepted depth is read back, not
+/// assumed. The allocate request word is 0, as Linux's
+/// zero-initialised `base`/`screen_size` pair sends. No pixel
+/// -order tag: Linux's driver sends none either, so channel
+/// order stays the firmware default (`fbswap` territory) and
+/// is a hardware-validation item, not a guessed constant.
+pub fn build_framebuffer_request(
+    words: &mut [u32],
+    width: u32,
+    height: u32,
+) -> Result<usize, Error> {
+    if width == 0 || height == 0 {
+        return Err(Error::FramebufferNoMode);
+    }
+    let mut builder = PropertyBuffer::new(words)?;
+    builder.framebuffer_set_physical(width, height)?;
+    builder.framebuffer_set_virtual(width, height)?;
+    builder.framebuffer_set_depth(32)?;
+    builder.framebuffer_set_virtual_offset(0, 0)?;
+    builder.framebuffer_allocate(0)?;
+    builder.framebuffer_get_pitch()?;
+    builder.framebuffer_get_depth()?;
+    Ok(builder.finish())
+}
+
+/// Decode an allocation response built by
+/// [`build_framebuffer_request`], translating the bus address
+/// through `dma_ranges`. Every geometry fact is checked
+/// against the others: a pitch that cannot hold a row, a size
+/// that cannot hold the image, or a base outside the alias
+/// window is refused rather than mapped.
+pub fn decode_framebuffer(
+    words: &[u32],
+    dma_ranges: &[DmaRange],
+) -> Result<FirmwareFramebuffer, Error> {
+    let (width, height) = decode_dimensions(words, tag::FRAMEBUFFER_SET_PHYSICAL_WIDTH_HEIGHT)?;
+    if width == 0 || height == 0 {
+        return Err(Error::FramebufferNoMode);
+    }
+    let depth = decode_word(words, tag::FRAMEBUFFER_GET_DEPTH)?;
+    if depth != 32 {
+        return Err(Error::FramebufferUnsupportedDepth(depth));
+    }
+    let pitch = decode_word(words, tag::FRAMEBUFFER_GET_PITCH)?;
+    let alloc = decode_framebuffer_allocate(words)?;
+    let row = width.checked_mul(4).ok_or(Error::FramebufferBadGeometry)?;
+    let image = u64::from(pitch)
+        .checked_mul(u64::from(height))
+        .ok_or(Error::FramebufferBadGeometry)?;
+    if pitch < row || pitch % 4 != 0 || u64::from(alloc.size) < image {
+        return Err(Error::FramebufferBadGeometry);
+    }
+    let phys = dma_ranges
+        .iter()
+        .find_map(|range| range.to_cpu(u64::from(alloc.bus_addr)))
+        .ok_or(Error::FramebufferBadGeometry)?;
+    // The whole allocation must stay inside the alias window
+    // the base translated through.
+    let end_bus = u64::from(alloc.bus_addr) + u64::from(alloc.size) - 1;
+    if !dma_ranges
+        .iter()
+        .any(|range| range.to_cpu(end_bus).is_some())
+    {
+        return Err(Error::FramebufferBadGeometry);
+    }
+    Ok(FirmwareFramebuffer {
+        phys,
+        width,
+        height,
+        pitch,
+        bpp: depth,
+        size: alloc.size,
+    })
 }
 
 /// One `dma-ranges` window: CPU physical addresses
@@ -1295,10 +1428,15 @@ impl LiveFirmwareTransport {
         Ok(())
     }
 
-    /// Build one clock tag in the buffer, submit it, and
-    /// return the decoded rate. `set` carries
-    /// `(rate_hz, skip_turbo)` for `SET_CLOCK_RATE`.
-    fn transact_clock(&self, clock: ClockId, set: Option<(u32, bool)>) -> Result<u32, Error> {
+    /// Build a tag list in the buffer, submit it, and decode
+    /// the reply — the one transaction path every live consumer
+    /// (clocks, framebuffer) shares, serialised on `inner` as
+    /// Linux's firmware client serialises on its lock.
+    fn transact<T>(
+        &self,
+        build: impl FnOnce(&mut [u32]) -> Result<(), Error>,
+        decode: impl FnOnce(&[u32]) -> Result<T, Error>,
+    ) -> Result<T, Error> {
         let mut inner = self.inner.lock();
         if inner.poisoned {
             return Err(Error::Poisoned);
@@ -1321,20 +1459,7 @@ impl LiveFirmwareTransport {
             // `dma-ranges`.
             let words =
                 unsafe { core::slice::from_raw_parts_mut(buffer.cpu_mut_ptr::<u32>(), words_len) };
-            let tag_id = match set {
-                Some((rate_hz, skip_turbo)) => {
-                    let mut builder = PropertyBuffer::new(words)?;
-                    builder.set_clock_rate(clock, rate_hz, skip_turbo)?;
-                    let _ = builder.finish();
-                    tag::SET_CLOCK_RATE
-                }
-                None => {
-                    let mut builder = PropertyBuffer::new(words)?;
-                    builder.get_clock_rate(clock)?;
-                    let _ = builder.finish();
-                    tag::GET_CLOCK_RATE
-                }
-            };
+            build(words)?;
             // The buddy allocation is write-back: clean it to
             // the point of coherency before the VideoCore
             // reads it, invalidate after its reply. Linux's
@@ -1349,7 +1474,7 @@ impl LiveFirmwareTransport {
             match result {
                 Ok(_payload) => {
                     buffer.sync_for_cpu(0, buffer.len(), narf_io::DmaDirection::Bidirectional);
-                    decode_clock_rate(words, tag_id, clock)
+                    decode(words)
                 }
                 Err(error) => Err(error),
             }
@@ -1372,6 +1497,71 @@ impl LiveFirmwareTransport {
         }
         outcome
     }
+
+    /// Build one clock tag in the buffer, submit it, and
+    /// return the decoded rate. `set` carries
+    /// `(rate_hz, skip_turbo)` for `SET_CLOCK_RATE`.
+    fn transact_clock(&self, clock: ClockId, set: Option<(u32, bool)>) -> Result<u32, Error> {
+        let tag_id = if set.is_some() {
+            tag::SET_CLOCK_RATE
+        } else {
+            tag::GET_CLOCK_RATE
+        };
+        self.transact(
+            |words| {
+                let mut builder = PropertyBuffer::new(words)?;
+                match set {
+                    Some((rate_hz, skip_turbo)) => {
+                        builder.set_clock_rate(clock, rate_hz, skip_turbo)?
+                    }
+                    None => builder.get_clock_rate(clock)?,
+                }
+                let _ = builder.finish();
+                Ok(())
+            },
+            |words| decode_clock_rate(words, tag_id, clock),
+        )
+    }
+
+    /// Allocate the firmware framebuffer at the firmware's own
+    /// physical size: a `GET_PHYSICAL_WIDTH_HEIGHT` transaction
+    /// first (the mode is the firmware's, never invented), then
+    /// the allocation tag list. A zero reported size is
+    /// [`Error::FramebufferNoMode`], not a guessed 1080p.
+    pub fn allocate_framebuffer(&self) -> Result<FirmwareFramebuffer, Error> {
+        let (width, height) = self.transact(
+            |words| {
+                let mut builder = PropertyBuffer::new(words)?;
+                builder.framebuffer_get_physical()?;
+                let _ = builder.finish();
+                Ok(())
+            },
+            |words| decode_dimensions(words, tag::FRAMEBUFFER_GET_PHYSICAL_WIDTH_HEIGHT),
+        )?;
+        if width == 0 || height == 0 {
+            return Err(Error::FramebufferNoMode);
+        }
+        let dma_ranges = self.dma_ranges.clone();
+        self.transact(
+            |words| build_framebuffer_request(words, width, height).map(|_| ()),
+            |words| decode_framebuffer(words, &dma_ranges),
+        )
+    }
+}
+
+/// `Arc` share of the live transport for the clock provider;
+/// the framebuffer consumer holds the same `Arc`, so both
+/// serialise on the one transaction lock.
+#[derive(Debug)]
+struct SharedTransport(Arc<LiveFirmwareTransport>);
+
+impl FirmwareClockTransport for SharedTransport {
+    fn get_clock_rate(&self, clock: ClockId) -> Result<u32, Error> {
+        self.0.get_clock_rate(clock)
+    }
+    fn set_clock_rate(&self, clock: ClockId, rate_hz: u32) -> Result<u32, Error> {
+        self.0.set_clock_rate(clock, rate_hz)
+    }
 }
 
 impl FirmwareClockTransport for LiveFirmwareTransport {
@@ -1386,6 +1576,28 @@ impl FirmwareClockTransport for LiveFirmwareTransport {
 }
 
 static BOUND: IrqSafeSpinLock<Option<Mailbox<Mmio>>> = IrqSafeSpinLock::new(None);
+/// The live property transport, shared by the clock provider
+/// and the framebuffer consumer (one buffer, one lock, as
+/// Linux has one firmware client).
+static LIVE: IrqSafeSpinLock<Option<Arc<LiveFirmwareTransport>>> = IrqSafeSpinLock::new(None);
+/// The allocated firmware framebuffer, cached: allocating
+/// twice would release/replace the surface a console may
+/// already draw to, so the first allocation is the boot's.
+static FRAMEBUFFER: IrqSafeSpinLock<Option<FirmwareFramebuffer>> = IrqSafeSpinLock::new(None);
+
+/// Allocate (once) and return the firmware framebuffer over
+/// the bound mailbox. `Err(NotBound)` where no mailbox/firmware
+/// link/`dma-ranges` was stated — every x86_64 boot and QEMU
+/// `virt` — so callers treat it as not-present, not failure.
+pub fn allocate_firmware_framebuffer() -> Result<FirmwareFramebuffer, Error> {
+    if let Some(fb) = *FRAMEBUFFER.lock() {
+        return Ok(fb);
+    }
+    let transport = LIVE.lock().clone().ok_or(Error::NotBound)?;
+    let fb = transport.allocate_framebuffer()?;
+    *FRAMEBUFFER.lock() = Some(fb);
+    Ok(fb)
+}
 static BOUND_DT: IrqSafeSpinLock<Option<DtMailbox>> = IrqSafeSpinLock::new(None);
 
 /// Whether a mailbox is bound.
@@ -1455,14 +1667,19 @@ fn dt_probe(blob: &'static [u8], path: &str) -> Result<(), narf_bus::ProbeError>
     // Polling only: leave the receive interrupt disabled until an
     // IRQ consumer exists, whatever state firmware left it in.
     mailbox.set_irq_enable(false);
-    // Live firmware clock provider: register only when the
-    // tree states everything the transport needs — a linked
-    // firmware node, a firmware-clocks provider node for
-    // consumers to name, and a `dma-ranges` bus alias.
+    // Live property transport: construct only when the tree
+    // states everything it needs — a linked firmware node and
+    // a `dma-ranges` bus alias. The clock provider additionally
+    // needs a firmware-clocks provider node for consumers to
+    // name; the framebuffer consumer needs no phandle.
     // Anything missing leaves consumers deferring, as before.
-    let live_clocks = match (node.firmware_linked, node.firmware_clocks_phandle) {
-        (true, Some(phandle)) => LiveFirmwareTransport::new(node.dma_ranges.clone())
-            .map(|transport| (phandle, transport)),
+    let live = if node.firmware_linked {
+        LiveFirmwareTransport::new(node.dma_ranges.clone()).map(Arc::new)
+    } else {
+        None
+    };
+    let live_clocks = match (&live, node.firmware_clocks_phandle) {
+        (Some(transport), Some(phandle)) => Some((phandle, Arc::clone(transport))),
         _ => None,
     };
     let _ = writeln!(
@@ -1475,7 +1692,7 @@ fn dt_probe(blob: &'static [u8], path: &str) -> Result<(), narf_bus::ProbeError>
         } else {
             "not linked"
         },
-        if live_clocks.is_some() {
+        if live.is_some() {
             "live"
         } else {
             "not registered (tree does not state node/link/dma-ranges)"
@@ -1483,8 +1700,12 @@ fn dt_probe(blob: &'static [u8], path: &str) -> Result<(), narf_bus::ProbeError>
     );
     *BOUND_DT.lock() = Some(node);
     *BOUND.lock() = Some(mailbox);
+    *LIVE.lock() = live;
     if let Some((phandle, transport)) = live_clocks {
-        narf_clk::register_provider(phandle, Arc::new(FirmwareClockProvider::new(transport)));
+        narf_clk::register_provider(
+            phandle,
+            Arc::new(FirmwareClockProvider::new(SharedTransport(transport))),
+        );
     }
     Ok(())
 }
