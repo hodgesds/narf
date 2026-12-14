@@ -42,14 +42,17 @@
 //!
 //! Honest seams that remain outside this module: the
 //! chardev bridge that constructs one backend per VM,
-//! allocates/pins the VMCB/IOPM/MSRPM/HSAVE/SLAT pages,
-//! enables SVM on the CPU, and supplies the memory
-//! manager's pin authority (until then the bridge passes
-//! `NoPinAuthority` and memslot sync refuses every slot —
-//! no guest runs on unpinned memory); per-CPU enablement
-//! and vCPU migration (the backend assumes SVM stays
-//! enabled on the calling CPU and the thread does not
-//! migrate mid-run); multi-vCPU VMs (this backend is one vCPU with its own
+//! allocates/pins the VMCB/IOPM/MSRPM/SLAT pages, drives
+//! per-CPU SVM enablement through [`crate::svm_cpu`]
+//! (lazy HSAVE + `EFER.SVME` on first vCPU residency on a
+//! CPU via [`ensure_svm_enabled_for_run`], released on
+//! migration/teardown/hotplug drain), and supplies the
+//! memory manager's pin authority (until then the bridge
+//! passes `NoPinAuthority` and memslot sync refuses every
+//! slot — no guest runs on unpinned memory); vCPU
+//! migration itself (the residency must be released on
+//! the old CPU and acquired on the new one, and the
+//! thread must not migrate mid-run); multi-vCPU VMs (this backend is one vCPU with its own
 //! SLAT root; sharing a root across vCPUs, and the
 //! shootdowns memslot changes then need, are SMP work);
 //! TSC scaling (a stored `KVM_SET_TSC_KHZ` is refused at
@@ -82,6 +85,7 @@ use narf_arch::x86_64::vmx::VmxCaps;
 use crate::abi::{get_u32, get_u64, put_u32, put_u64, Errno, KvmResult};
 use crate::irq::PendingIrq;
 use crate::memslot::{Memslot, MemslotRegistry};
+use crate::svm_cpu::{HsaveAllocator, SvmCpuEnablement, SvmCpuOps};
 use crate::vcpu::{Exit, Regs, Sregs, SystemEvent, Vcpu, VcpuBackend, PIO_DATA_OFFSET};
 
 /// `KVM_INTERNAL_ERROR_EMULATION` (linux/kvm.h,
@@ -140,6 +144,32 @@ pub fn svm_payload_skip_reason(caps: &SvmCaps) -> Option<&'static str> {
     } else {
         None
     }
+}
+
+/// Acquire the per-CPU SVM residency a vCPU needs before
+/// its first `KVM_RUN` entry on `cpu` (seam 3/5): lazy
+/// HSAVE allocation + `EFER.SVME` enable on first
+/// residency, refcount afterwards, honest errno on
+/// no-SVM / firmware-disabled / already-owned refusal.
+/// The bridge holds the residency until the vCPU leaves
+/// the CPU, then calls [`release_svm_residency`].
+pub fn ensure_svm_enabled_for_run<O: SvmCpuOps, A: HsaveAllocator>(
+    enablement: &mut SvmCpuEnablement<O, A>,
+    cpu: u32,
+    caps: &SvmCaps,
+) -> KvmResult<()> {
+    enablement
+        .acquire_for_vcpu_run(cpu, caps)
+        .map_err(|e| e.errno())
+}
+
+/// Release one SVM residency on `cpu`; `true` when SVM
+/// was disabled there (last residency, HSAVE freed).
+pub fn release_svm_residency<O: SvmCpuOps, A: HsaveAllocator>(
+    enablement: &mut SvmCpuEnablement<O, A>,
+    cpu: u32,
+) -> KvmResult<bool> {
+    enablement.release(cpu).map_err(|e| e.errno())
 }
 
 // ── Memslot → EPT/NPT live sync ─────────────────────────────
@@ -1070,8 +1100,10 @@ impl<P: PagePool, A: PinAuthority> core::fmt::Debug for SvmRunBackend<P, A> {
 
 impl<P: PagePool, A: PinAuthority> SvmRunBackend<P, A> {
     /// # Safety
-    /// CPL0 with SVM enabled on the calling CPU (and it
-    /// stays enabled, on this CPU, for every `run`); `vmcb`
+    /// CPL0 with an SVM residency acquired on the calling
+    /// CPU via [`ensure_svm_enabled_for_run`] and held for
+    /// every `run` (released only on migration/teardown);
+    /// `vmcb`
     /// points at a pinned, exclusively-owned 4 KiB page
     /// whose physical address is `vmcb_pa`; `host_vmcb_pa`,
     /// `iopm_pa` (12 KiB, deny-all initialised) and
@@ -2012,6 +2044,53 @@ mod tests {
             Err(Errno::Einval)
         );
         assert_eq!(select_vendor(None, None), Err(Errno::Enodev));
+    }
+
+    #[test]
+    fn svm_residency_helpers_map_refusals_to_errno() {
+        use crate::svm_cpu::{HsaveAllocator, SvmCpuEnablement, SvmCpuOps};
+        use narf_arch::x86_64::svm::EnableError;
+
+        #[derive(Debug)]
+        struct Ops;
+        impl SvmCpuOps for Ops {
+            type State = u64;
+            fn enable(&mut self, _cpu: u32, pa: u64) -> Result<u64, EnableError> {
+                Ok(pa)
+            }
+            fn disable(&mut self, _cpu: u32, _state: &mut u64) {}
+        }
+        #[derive(Debug)]
+        struct Alloc;
+        impl HsaveAllocator for Alloc {
+            fn alloc_hsave(&mut self, _cpu: u32) -> Option<u64> {
+                Some(0x30_0000)
+            }
+            fn free_hsave(&mut self, _cpu: u32, _pa: u64) {}
+        }
+
+        let mut m = SvmCpuEnablement::new(Ops, Alloc);
+        // No SVM: ENODEV, nothing enabled.
+        assert_eq!(
+            ensure_svm_enabled_for_run(&mut m, 0, &SvmCaps::default()),
+            Err(Errno::Enodev)
+        );
+        assert_eq!(m.enabled_count(), 0);
+        // Firmware-disabled-and-locked: EPERM.
+        let mut caps = fixture_caps();
+        caps.disabled = true;
+        caps.locked = true;
+        assert_eq!(
+            ensure_svm_enabled_for_run(&mut m, 0, &caps),
+            Err(Errno::Eperm)
+        );
+        // Usable caps: lazy enable, refcounted release.
+        let caps = fixture_caps();
+        ensure_svm_enabled_for_run(&mut m, 0, &caps).unwrap();
+        ensure_svm_enabled_for_run(&mut m, 0, &caps).unwrap();
+        assert_eq!(release_svm_residency(&mut m, 0), Ok(false));
+        assert_eq!(release_svm_residency(&mut m, 0), Ok(true));
+        assert_eq!(release_svm_residency(&mut m, 0), Err(Errno::Einval));
     }
 
     #[test]

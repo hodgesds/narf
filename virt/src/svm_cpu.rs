@@ -1,0 +1,710 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
+//! Per-CPU SVM enable/disable record (tracker #3436, KVM
+//! seam 3/5).
+//!
+//! The arch layer already executes the APM Vol. 2 §15.4
+//! sequence (`narf_arch::x86_64::svm::enable_svm_on_this_cpu`
+//! / `disable_svm_on_this_cpu`: clear an unlocked
+//! `VM_CR.SVMDIS`, program `MSR_VM_HSAVE_PA`, set
+//! `EFER.SVME`, verify the readback, and undo in reverse).
+//! What was missing is the virt-layer ownership record:
+//! which CPUs have SVM enabled, with which HSAVE page, held
+//! by how many vCPU residencies, and what happens on
+//! teardown and CPU hotplug. The backend used to simply
+//! assume "SVM stays enabled on the calling CPU".
+//!
+//! Linux parity (arch/x86/kvm/svm/svm.c): one HSAVE area
+//! per CPU (`svm_data`), `svm_hardware_enable` programs
+//! `MSR_VM_HSAVE_PA` then sets `EFER.SVME`,
+//! `svm_hardware_disable` clears `EFER.SVME`, and a usage
+//! count keeps SVM enabled while any vCPU is loaded.
+//! Deliberate NARF deviation, per the lazy-use rule: Linux
+//! enables on every online CPU at module load; here
+//! nothing is allocated or enabled at boot or VM creation —
+//! the first vCPU run residency on a CPU allocates that
+//! CPU's HSAVE page and enables SVM, and the last release
+//! (vCPU teardown/migration, host teardown, or a drained
+//! hotplug-offline) disables it and frees the page.
+//!
+//! Caller contract (the bridge, once it constructs
+//! backends): acquire once per (vCPU, CPU) residency —
+//! before the first `KVM_RUN` entry on that CPU — and
+//! release when the vCPU leaves that CPU for good
+//! (migration, teardown), not on every exit to the VMM.
+//! Enable/disable execute on the named CPU, so the caller
+//! must be running on it (or rendezvous with it) for both
+//! calls, exactly as Linux's cpuhp callbacks run on the
+//! target CPU. This module records state; it does not
+//! rendezvous, migrate vCPUs, or lock — the bridge owns
+//! those, and wraps one manager in whatever lock its
+//! threading model needs.
+
+use alloc::vec::Vec;
+
+use narf_arch::x86_64::svm::{
+    disable_svm_on_this_cpu, enable_svm_on_this_cpu, plan_enable, EnableError, SvmCaps,
+    SvmEnableState,
+};
+
+use crate::abi::Errno;
+
+/// Why a per-CPU SVM acquire/release was refused. Hardware
+/// refusals reuse the arch [`EnableError`] verbatim so no
+/// MSR fact is re-invented at this layer.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum SvmCpuError {
+    /// Arch enable refused: no SVM, `SVMDIS`+`SVM_LOCK`,
+    /// HSAVE missing/misaligned, `EFER.SVME` already owned
+    /// by firmware/an outer hypervisor, or SVME did not
+    /// stick.
+    Enable(EnableError),
+    /// Release/disable named a CPU with no enabled record.
+    NotEnabled(u32),
+    /// Acquire named a CPU recorded offline (hotplug).
+    CpuOffline(u32),
+    /// User count would overflow; refused rather than wrap
+    /// into a premature disable.
+    UsersOverflow(u32),
+}
+
+impl SvmCpuError {
+    /// Linux-shaped errno for the `KVM_RUN`/bridge path.
+    pub fn errno(self) -> Errno {
+        match self {
+            // No SVM on this CPU at all.
+            SvmCpuError::Enable(EnableError::NotSupported) => Errno::Enodev,
+            // Firmware veto / someone else owns SVM.
+            SvmCpuError::Enable(EnableError::DisabledAndLocked | EnableError::AlreadyEnabled) => {
+                Errno::Eperm
+            }
+            SvmCpuError::Enable(EnableError::HsaveMissing) => Errno::Enomem,
+            SvmCpuError::Enable(EnableError::HsaveMisaligned(_)) => Errno::Einval,
+            // SVME write did not stick: hardware did not do
+            // what was asked, rolled back by the arch layer.
+            SvmCpuError::Enable(EnableError::SvmeNotSet) => Errno::Eio,
+            SvmCpuError::NotEnabled(_) | SvmCpuError::CpuOffline(_) => Errno::Einval,
+            SvmCpuError::UsersOverflow(_) => Errno::Eexist,
+        }
+    }
+}
+
+/// Why SVM was last disabled on a CPU. Retained in the
+/// record after disable so teardown/hotplug state stays
+/// inspectable instead of vanishing with the HSAVE page.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum SvmDisableReason {
+    /// Last residency released (vCPU teardown/migration).
+    LastRelease,
+    /// Host/VM teardown forced disable after vCPUs stopped.
+    Teardown,
+    /// CPU went offline; disable ran when residencies
+    /// drained (or immediately if none were held).
+    HotplugOffline,
+}
+
+/// The hardware enable/disable operations, injected so
+/// fixtures pin the record logic without touching MSRs.
+/// Production is [`HardwareSvmOps`].
+pub trait SvmCpuOps: core::fmt::Debug {
+    /// Undo state for one enabled CPU (arch
+    /// [`SvmEnableState`] in production).
+    type State: core::fmt::Debug;
+
+    /// Enable SVM on `cpu` with the HSAVE page at
+    /// `hsave_pa`. Runs on `cpu` per the module contract.
+    fn enable(&mut self, cpu: u32, hsave_pa: u64) -> Result<Self::State, EnableError>;
+
+    /// Undo `enable` on `cpu`. Runs on `cpu`, no guest
+    /// executing there.
+    fn disable(&mut self, cpu: u32, state: &mut Self::State);
+}
+
+/// Production ops: the arch §15.4 sequence verbatim.
+#[derive(Copy, Clone, Debug, Default)]
+pub struct HardwareSvmOps {
+    _sealed: (),
+}
+
+impl HardwareSvmOps {
+    /// # Safety
+    /// The caller guarantees every `enable`/`disable` call
+    /// through the manager runs at CPL 0 on the named CPU,
+    /// with the HSAVE page exclusively owned, pinned and
+    /// identity-mapped writable while SVM is enabled there,
+    /// and no guest executing on that CPU at disable.
+    pub unsafe fn new() -> Self {
+        Self { _sealed: () }
+    }
+}
+
+impl SvmCpuOps for HardwareSvmOps {
+    type State = SvmEnableState;
+
+    fn enable(&mut self, _cpu: u32, hsave_pa: u64) -> Result<Self::State, EnableError> {
+        // SAFETY: constructor contract — CPL 0 on this CPU,
+        // HSAVE page owned/pinned/mapped for the residency.
+        // The arch layer re-probes caps, refuses an
+        // already-set SVME, and rolls back a vetoed write.
+        unsafe { enable_svm_on_this_cpu(hsave_pa) }
+    }
+
+    fn disable(&mut self, _cpu: u32, state: &mut Self::State) {
+        // SAFETY: constructor contract — same CPU as the
+        // matching enable, no guest running there.
+        unsafe { disable_svm_on_this_cpu(state) }
+    }
+}
+
+/// Per-CPU HSAVE page source, injected: the bridge's page
+/// allocator in production (one pinned, zeroed 4 KiB page
+/// per enabled CPU), a script in fixtures. Allocation is
+/// lazy — first acquire on a CPU — and the page is freed
+/// on disable, so an idle host holds no HSAVE pages.
+pub trait HsaveAllocator: core::fmt::Debug {
+    /// Allocate the HSAVE page for `cpu`; returns its
+    /// physical address, or `None` on exhaustion.
+    fn alloc_hsave(&mut self, cpu: u32) -> Option<u64>;
+    /// Free a page previously returned for `cpu`. Called
+    /// only after SVM is disabled there (or enable failed),
+    /// so the CPU can no longer write host state into it.
+    fn free_hsave(&mut self, cpu: u32, hsave_pa: u64);
+}
+
+#[derive(Debug)]
+struct CpuRecord<S> {
+    cpu: u32,
+    /// Live HSAVE page while enabled; `None` when disabled
+    /// (freed) — never a stale address presented as live.
+    hsave_pa: Option<u64>,
+    state: Option<S>,
+    users: u32,
+    /// Recorded offline by hotplug: acquires refuse, and a
+    /// still-enabled CPU disables when users drain to zero.
+    offline: bool,
+    enables: u64,
+    disables: u64,
+    last_disable: Option<SvmDisableReason>,
+    last_error: Option<EnableError>,
+}
+
+impl<S> CpuRecord<S> {
+    fn new(cpu: u32) -> Self {
+        Self {
+            cpu,
+            hsave_pa: None,
+            state: None,
+            users: 0,
+            offline: false,
+            enables: 0,
+            disables: 0,
+            last_disable: None,
+            last_error: None,
+        }
+    }
+
+    fn enabled(&self) -> bool {
+        self.state.is_some()
+    }
+}
+
+/// Point-in-time view of one CPU's record, for fixtures,
+/// diagnostics and the bridge's hotplug bookkeeping.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub struct SvmCpuSnapshot {
+    pub cpu: u32,
+    pub enabled: bool,
+    pub users: u32,
+    /// Live HSAVE physical address; `None` when disabled.
+    pub hsave_pa: Option<u64>,
+    pub offline: bool,
+    pub enables: u64,
+    pub disables: u64,
+    pub last_disable: Option<SvmDisableReason>,
+    pub last_error: Option<EnableError>,
+}
+
+/// The per-CPU SVM enablement manager. One per host,
+/// owned by the bridge; records are created lazily on
+/// first acquire/online/offline mention of a CPU and
+/// retained after disable (the teardown/hotplug record).
+#[derive(Debug)]
+pub struct SvmCpuEnablement<O: SvmCpuOps, A: HsaveAllocator> {
+    ops: O,
+    alloc: A,
+    cpus: Vec<CpuRecord<O::State>>,
+}
+
+impl<O: SvmCpuOps, A: HsaveAllocator> SvmCpuEnablement<O, A> {
+    /// Empty manager: no records, no HSAVE pages, no MSR
+    /// writes. SVM turns on at first vCPU residency only.
+    pub fn new(ops: O, alloc: A) -> Self {
+        Self {
+            ops,
+            alloc,
+            cpus: Vec::new(),
+        }
+    }
+
+    pub fn record_count(&self) -> usize {
+        self.cpus.len()
+    }
+
+    pub fn enabled_count(&self) -> usize {
+        self.cpus.iter().filter(|r| r.enabled()).count()
+    }
+
+    pub fn snapshot(&self, cpu: u32) -> Option<SvmCpuSnapshot> {
+        self.cpus
+            .iter()
+            .find(|r| r.cpu == cpu)
+            .map(|r| SvmCpuSnapshot {
+                cpu: r.cpu,
+                enabled: r.enabled(),
+                users: r.users,
+                hsave_pa: r.hsave_pa,
+                offline: r.offline,
+                enables: r.enables,
+                disables: r.disables,
+                last_disable: r.last_disable,
+                last_error: r.last_error,
+            })
+    }
+
+    fn record_mut(&mut self, cpu: u32) -> &mut CpuRecord<O::State> {
+        if let Some(i) = self.cpus.iter().position(|r| r.cpu == cpu) {
+            return &mut self.cpus[i];
+        }
+        self.cpus.push(CpuRecord::new(cpu));
+        self.cpus.last_mut().expect("just pushed")
+    }
+
+    /// Acquire an SVM residency on `cpu` for a vCPU about
+    /// to run there. First residency enables SVM (HSAVE
+    /// alloc + arch sequence); later residencies only bump
+    /// the user count — no second HSAVE, no re-enable.
+    ///
+    /// Refuses honestly, allocating nothing, when `caps`
+    /// say SVM is absent, firmware-disabled-and-locked
+    /// (`VM_CR.SVMDIS` + `SVM_LOCK`), or already enabled by
+    /// someone else (`EFER.SVME` set — their HSAVE area is
+    /// not ours to replace). `SVMDIS` set but unlocked is
+    /// not a refusal: the arch sequence clears it, as
+    /// Linux does. A failed enable frees the HSAVE page
+    /// and leaves the record disabled with `last_error`
+    /// set, so a retry starts clean.
+    pub fn acquire_for_vcpu_run(&mut self, cpu: u32, caps: &SvmCaps) -> Result<(), SvmCpuError> {
+        // Already enabled: pure refcount, caps not
+        // re-litigated (the CPU proved enableable).
+        if let Some(r) = self.cpus.iter_mut().find(|r| r.cpu == cpu) {
+            if r.offline {
+                return Err(SvmCpuError::CpuOffline(cpu));
+            }
+            if r.enabled() {
+                r.users = r
+                    .users
+                    .checked_add(1)
+                    .ok_or(SvmCpuError::UsersOverflow(cpu))?;
+                return Ok(());
+            }
+        }
+        // Validate before allocating: plan_enable is the
+        // arch decision procedure; a placeholder aligned
+        // address exercises every caps refusal without
+        // touching the allocator. AlreadyEnabled is not in
+        // the plan (it is an executor refusal), so check
+        // the caps bit here to keep the no-alloc promise.
+        if caps.efer_svme && caps.supported {
+            let r = self.record_mut(cpu);
+            r.last_error = Some(EnableError::AlreadyEnabled);
+            return Err(SvmCpuError::Enable(EnableError::AlreadyEnabled));
+        }
+        if let Err(e) = plan_enable(caps, Some(0x1000)) {
+            let r = self.record_mut(cpu);
+            r.last_error = Some(e);
+            return Err(SvmCpuError::Enable(e));
+        }
+        let Some(hsave_pa) = self.alloc.alloc_hsave(cpu) else {
+            let r = self.record_mut(cpu);
+            r.last_error = Some(EnableError::HsaveMissing);
+            return Err(SvmCpuError::Enable(EnableError::HsaveMissing));
+        };
+        // Re-validate the real address (alignment) through
+        // the same arch procedure before any MSR write.
+        if let Err(e) = plan_enable(caps, Some(hsave_pa)) {
+            self.alloc.free_hsave(cpu, hsave_pa);
+            let r = self.record_mut(cpu);
+            r.last_error = Some(e);
+            return Err(SvmCpuError::Enable(e));
+        }
+        match self.ops.enable(cpu, hsave_pa) {
+            Ok(state) => {
+                let r = self.record_mut(cpu);
+                r.hsave_pa = Some(hsave_pa);
+                r.state = Some(state);
+                r.users = 1;
+                r.enables += 1;
+                r.last_error = None;
+                Ok(())
+            }
+            Err(e) => {
+                self.alloc.free_hsave(cpu, hsave_pa);
+                let r = self.record_mut(cpu);
+                r.last_error = Some(e);
+                Err(SvmCpuError::Enable(e))
+            }
+        }
+    }
+
+    /// Release one residency on `cpu`. Returns `true` when
+    /// that was the last user and SVM was disabled (HSAVE
+    /// freed, reason recorded — `HotplugOffline` if the CPU
+    /// is draining for hotplug, else `LastRelease`).
+    pub fn release(&mut self, cpu: u32) -> Result<bool, SvmCpuError> {
+        let Some(i) = self.cpus.iter().position(|r| r.cpu == cpu) else {
+            return Err(SvmCpuError::NotEnabled(cpu));
+        };
+        if !self.cpus[i].enabled() || self.cpus[i].users == 0 {
+            return Err(SvmCpuError::NotEnabled(cpu));
+        }
+        self.cpus[i].users -= 1;
+        if self.cpus[i].users > 0 {
+            return Ok(false);
+        }
+        let reason = if self.cpus[i].offline {
+            SvmDisableReason::HotplugOffline
+        } else {
+            SvmDisableReason::LastRelease
+        };
+        self.disable_at(i, reason);
+        Ok(true)
+    }
+
+    fn disable_at(&mut self, i: usize, reason: SvmDisableReason) {
+        let cpu = self.cpus[i].cpu;
+        if let Some(mut state) = self.cpus[i].state.take() {
+            self.ops.disable(cpu, &mut state);
+        }
+        if let Some(pa) = self.cpus[i].hsave_pa.take() {
+            self.alloc.free_hsave(cpu, pa);
+        }
+        let r = &mut self.cpus[i];
+        r.users = 0;
+        r.disables += 1;
+        r.last_disable = Some(reason);
+    }
+
+    /// Record `cpu` offline (hotplug). New acquires refuse
+    /// from here on. If SVM is enabled with residencies
+    /// held, it stays enabled until they drain — yanking
+    /// `EFER.SVME`/HSAVE under a loaded vCPU is never the
+    /// hotplug path; the bridge migrates vCPUs off, their
+    /// releases drain the count, and the last one disables
+    /// with reason `HotplugOffline`. Returns whether SVM
+    /// is still enabled on the CPU after this call.
+    pub fn cpu_offline(&mut self, cpu: u32) -> bool {
+        let r = self.record_mut(cpu);
+        r.offline = true;
+        // Enabled implies users >= 1 by construction, so an
+        // enabled CPU always drains via release/teardown.
+        r.enabled()
+    }
+
+    /// Record `cpu` online again. No eager enable: SVM
+    /// turns back on at the next vCPU residency, HSAVE
+    /// re-allocated then.
+    pub fn cpu_online(&mut self, cpu: u32) {
+        self.record_mut(cpu).offline = false;
+    }
+
+    /// Host/VM teardown: disable SVM on every enabled CPU
+    /// and free every HSAVE page, returning how many CPUs
+    /// were disabled. Records (with reason `Teardown`)
+    /// remain for inspection; a later acquire re-enables
+    /// from clean state.
+    ///
+    /// Caller contract: every vCPU has stopped and none
+    /// will enter on these CPUs — this forces the user
+    /// counts to zero rather than draining them.
+    pub fn teardown_all(&mut self) -> usize {
+        let mut disabled = 0;
+        for i in 0..self.cpus.len() {
+            if self.cpus[i].enabled() {
+                self.disable_at(i, SvmDisableReason::Teardown);
+                disabled += 1;
+            }
+        }
+        disabled
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use alloc::vec;
+
+    #[derive(Debug, Default)]
+    struct FakeOps {
+        enables: Vec<(u32, u64)>,
+        disables: Vec<u32>,
+        fail_next: Option<EnableError>,
+    }
+
+    impl SvmCpuOps for FakeOps {
+        type State = u64; // the HSAVE pa, as undo token
+
+        fn enable(&mut self, cpu: u32, hsave_pa: u64) -> Result<u64, EnableError> {
+            if let Some(e) = self.fail_next.take() {
+                return Err(e);
+            }
+            self.enables.push((cpu, hsave_pa));
+            Ok(hsave_pa)
+        }
+
+        fn disable(&mut self, cpu: u32, _state: &mut u64) {
+            self.disables.push(cpu);
+        }
+    }
+
+    #[derive(Debug)]
+    struct FakeAlloc {
+        next: u64,
+        live: Vec<(u32, u64)>,
+        exhausted: bool,
+        misalign: bool,
+    }
+
+    impl Default for FakeAlloc {
+        fn default() -> Self {
+            Self {
+                next: 0x10_0000,
+                live: Vec::new(),
+                exhausted: false,
+                misalign: false,
+            }
+        }
+    }
+
+    impl HsaveAllocator for FakeAlloc {
+        fn alloc_hsave(&mut self, cpu: u32) -> Option<u64> {
+            if self.exhausted {
+                return None;
+            }
+            let pa = if self.misalign {
+                self.next + 0x800
+            } else {
+                self.next
+            };
+            self.next += 0x1000;
+            self.live.push((cpu, pa));
+            Some(pa)
+        }
+
+        fn free_hsave(&mut self, cpu: u32, hsave_pa: u64) {
+            let i = self
+                .live
+                .iter()
+                .position(|&x| x == (cpu, hsave_pa))
+                .expect("free of a live HSAVE page");
+            self.live.remove(i);
+        }
+    }
+
+    fn caps() -> SvmCaps {
+        SvmCaps {
+            supported: true,
+            np: true,
+            n_asids: 64,
+            ..SvmCaps::default()
+        }
+    }
+
+    fn manager() -> SvmCpuEnablement<FakeOps, FakeAlloc> {
+        SvmCpuEnablement::new(FakeOps::default(), FakeAlloc::default())
+    }
+
+    #[test]
+    fn lazy_first_run_enables_once_refcounted() {
+        let mut m = manager();
+        // Nothing at construction: no record, no page.
+        assert_eq!(m.record_count(), 0);
+        assert_eq!(m.enabled_count(), 0);
+
+        m.acquire_for_vcpu_run(2, &caps()).unwrap();
+        let s = m.snapshot(2).unwrap();
+        assert!(s.enabled && s.users == 1 && s.enables == 1);
+        assert_eq!(s.hsave_pa, Some(0x10_0000));
+        assert_eq!(m.ops.enables, vec![(2, 0x10_0000)]);
+
+        // Second residency on the same CPU: refcount only,
+        // same HSAVE, no second enable.
+        m.acquire_for_vcpu_run(2, &caps()).unwrap();
+        let s = m.snapshot(2).unwrap();
+        assert_eq!(s.users, 2);
+        assert_eq!(s.hsave_pa, Some(0x10_0000));
+        assert_eq!(m.ops.enables.len(), 1);
+        assert_eq!(m.alloc.live.len(), 1);
+
+        // A different CPU gets its own HSAVE page.
+        m.acquire_for_vcpu_run(3, &caps()).unwrap();
+        assert_eq!(m.snapshot(3).unwrap().hsave_pa, Some(0x10_1000));
+        assert_eq!(m.enabled_count(), 2);
+
+        // Release down: disable only at the last user.
+        assert_eq!(m.release(2), Ok(false));
+        assert!(m.snapshot(2).unwrap().enabled);
+        assert_eq!(m.release(2), Ok(true));
+        let s = m.snapshot(2).unwrap();
+        assert!(!s.enabled && s.users == 0 && s.hsave_pa.is_none());
+        assert_eq!(s.disables, 1);
+        assert_eq!(s.last_disable, Some(SvmDisableReason::LastRelease));
+        assert_eq!(m.ops.disables, vec![2]);
+        // HSAVE freed; CPU 3's page untouched.
+        assert_eq!(m.alloc.live, vec![(3, 0x10_1000)]);
+        // Double release is an honest error, not a no-op.
+        assert_eq!(m.release(2), Err(SvmCpuError::NotEnabled(2)));
+        assert_eq!(m.release(9), Err(SvmCpuError::NotEnabled(9)));
+    }
+
+    #[test]
+    fn honest_refusals_allocate_nothing() {
+        let mut m = manager();
+
+        // No SVM.
+        let e = m.acquire_for_vcpu_run(0, &SvmCaps::default());
+        assert_eq!(e, Err(SvmCpuError::Enable(EnableError::NotSupported)));
+        assert_eq!(e.unwrap_err().errno(), Errno::Enodev);
+
+        // SVMDIS + SVM_LOCK: firmware veto.
+        let mut c = caps();
+        c.disabled = true;
+        c.locked = true;
+        let e = m.acquire_for_vcpu_run(0, &c);
+        assert_eq!(e, Err(SvmCpuError::Enable(EnableError::DisabledAndLocked)));
+        assert_eq!(e.unwrap_err().errno(), Errno::Eperm);
+
+        // SVME already set: not ours to steal.
+        let mut c = caps();
+        c.efer_svme = true;
+        let e = m.acquire_for_vcpu_run(0, &c);
+        assert_eq!(e, Err(SvmCpuError::Enable(EnableError::AlreadyEnabled)));
+        assert_eq!(e.unwrap_err().errno(), Errno::Eperm);
+
+        // No allocation, no enable attempt, record disabled
+        // with the last error retained.
+        assert!(m.alloc.live.is_empty());
+        assert!(m.ops.enables.is_empty());
+        let s = m.snapshot(0).unwrap();
+        assert!(!s.enabled && s.enables == 0);
+        assert_eq!(s.last_error, Some(EnableError::AlreadyEnabled));
+
+        // SVMDIS set but unlocked is NOT a refusal: the
+        // arch sequence clears it (Linux parity).
+        let mut c = caps();
+        c.disabled = true;
+        m.acquire_for_vcpu_run(0, &c).unwrap();
+        assert!(m.snapshot(0).unwrap().enabled);
+        assert_eq!(m.snapshot(0).unwrap().last_error, None);
+    }
+
+    #[test]
+    fn hsave_failure_and_enable_failure_roll_back() {
+        let mut m = manager();
+
+        // Allocator exhaustion.
+        m.alloc.exhausted = true;
+        let e = m.acquire_for_vcpu_run(1, &caps());
+        assert_eq!(e, Err(SvmCpuError::Enable(EnableError::HsaveMissing)));
+        assert_eq!(e.unwrap_err().errno(), Errno::Enomem);
+        m.alloc.exhausted = false;
+
+        // Misaligned HSAVE: refused before enable, freed.
+        m.alloc.misalign = true;
+        let e = m.acquire_for_vcpu_run(1, &caps());
+        assert!(matches!(
+            e,
+            Err(SvmCpuError::Enable(EnableError::HsaveMisaligned(_)))
+        ));
+        assert!(m.alloc.live.is_empty());
+        assert!(m.ops.enables.is_empty());
+        m.alloc.misalign = false;
+
+        // Hardware enable failure (SVME did not stick):
+        // page freed, record disabled, retry succeeds.
+        m.ops.fail_next = Some(EnableError::SvmeNotSet);
+        let e = m.acquire_for_vcpu_run(1, &caps());
+        assert_eq!(e, Err(SvmCpuError::Enable(EnableError::SvmeNotSet)));
+        assert_eq!(e.unwrap_err().errno(), Errno::Eio);
+        assert!(m.alloc.live.is_empty());
+        assert!(!m.snapshot(1).unwrap().enabled);
+        m.acquire_for_vcpu_run(1, &caps()).unwrap();
+        assert!(m.snapshot(1).unwrap().enabled);
+    }
+
+    #[test]
+    fn hotplug_offline_drains_then_disables() {
+        let mut m = manager();
+        m.acquire_for_vcpu_run(4, &caps()).unwrap();
+        m.acquire_for_vcpu_run(4, &caps()).unwrap();
+
+        // Offline with residencies held: still enabled,
+        // new acquires refuse.
+        assert!(m.cpu_offline(4));
+        assert_eq!(
+            m.acquire_for_vcpu_run(4, &caps()),
+            Err(SvmCpuError::CpuOffline(4))
+        );
+        // Drain: disable at the last release, hotplug reason.
+        assert_eq!(m.release(4), Ok(false));
+        assert!(m.snapshot(4).unwrap().enabled);
+        assert_eq!(m.release(4), Ok(true));
+        let s = m.snapshot(4).unwrap();
+        assert!(!s.enabled && s.offline && s.hsave_pa.is_none());
+        assert_eq!(s.last_disable, Some(SvmDisableReason::HotplugOffline));
+        assert!(m.alloc.live.is_empty());
+
+        // Back online: no eager enable; next residency
+        // re-enables with a fresh HSAVE page.
+        m.cpu_online(4);
+        assert!(!m.snapshot(4).unwrap().enabled);
+        m.acquire_for_vcpu_run(4, &caps()).unwrap();
+        let s = m.snapshot(4).unwrap();
+        assert!(s.enabled && s.enables == 2 && s.disables == 1);
+
+        // Offline for a never-enabled CPU records state and
+        // refuses acquires until online.
+        assert!(!m.cpu_offline(7));
+        assert_eq!(
+            m.acquire_for_vcpu_run(7, &caps()),
+            Err(SvmCpuError::CpuOffline(7))
+        );
+        m.cpu_online(7);
+        m.acquire_for_vcpu_run(7, &caps()).unwrap();
+        assert!(m.snapshot(7).unwrap().enabled);
+    }
+
+    #[test]
+    fn teardown_all_disables_every_cpu_and_reacquire_works() {
+        let mut m = manager();
+        m.acquire_for_vcpu_run(0, &caps()).unwrap();
+        m.acquire_for_vcpu_run(1, &caps()).unwrap();
+        m.acquire_for_vcpu_run(1, &caps()).unwrap();
+        assert_eq!(m.teardown_all(), 2);
+        assert_eq!(m.enabled_count(), 0);
+        assert!(m.alloc.live.is_empty());
+        for cpu in [0, 1] {
+            let s = m.snapshot(cpu).unwrap();
+            assert!(!s.enabled && s.users == 0 && s.hsave_pa.is_none());
+            assert_eq!(s.last_disable, Some(SvmDisableReason::Teardown));
+        }
+        // Idempotent, and records survive for inspection.
+        assert_eq!(m.teardown_all(), 0);
+        assert_eq!(m.record_count(), 2);
+        // Re-acquire after teardown is a clean enable.
+        m.acquire_for_vcpu_run(1, &caps()).unwrap();
+        assert!(m.snapshot(1).unwrap().enabled);
+        assert_eq!(m.snapshot(1).unwrap().enables, 2);
+    }
+}
