@@ -1,0 +1,233 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
+//! aarch64 ACPI interrupt/timer tables: MADT GIC subtables and GTDT.
+//!
+//! Layouts are ACPI 6.5 §5.2.12 (MADT) and §5.2.24 (GTDT), matching
+//! Linux `include/acpi/actbl1.h` (`struct acpi_madt_generic_interrupt`,
+//! `acpi_madt_generic_distributor`, `acpi_madt_generic_redistributor`,
+//! `acpi_madt_generic_translator`) and `actbl3.h`
+//! (`struct acpi_table_gtdt`). This is #3222 phase P2's parser half:
+//! pure decoders over table bytes, fixture-tested; wiring the GIC
+//! bases into the aarch64 boot arm is the follow-up that consumes
+//! them (DT remains the fallback until then).
+//!
+//! Shorter historical GICC lengths are accepted: fields past the
+//! entry's length read as zero, as Linux's `acpi_parse_madt` walk
+//! tolerates length variation by revision.
+
+use alloc::vec::Vec;
+
+/// MADT subtable type: GIC CPU Interface (GICC).
+pub const MADT_TYPE_GICC: u8 = 0x0b;
+/// MADT subtable type: GIC Distributor (GICD).
+pub const MADT_TYPE_GICD: u8 = 0x0c;
+/// MADT subtable type: GIC MSI Frame.
+pub const MADT_TYPE_GIC_MSI_FRAME: u8 = 0x0d;
+/// MADT subtable type: GIC Redistributor (GICR).
+pub const MADT_TYPE_GICR: u8 = 0x0e;
+/// MADT subtable type: GIC Interrupt Translation Service (ITS).
+pub const MADT_TYPE_GIC_ITS: u8 = 0x0f;
+
+/// GICC flag: CPU interface enabled (`ACPI_MADT_ENABLED`).
+pub const GICC_ENABLED: u32 = 1 << 0;
+/// GICC flag: performance interrupt is level-triggered.
+pub const GICC_PERF_IRQ_MODE: u32 = 1 << 1;
+/// GICC flag: VGIC maintenance interrupt is level-triggered.
+pub const GICC_VGIC_IRQ_MODE: u32 = 1 << 2;
+/// GICC flag: GICR base address is valid.
+pub const GICC_GICR_VALID: u32 = 1 << 3;
+/// GICC flag: online capable (`ACPI_MADT_ONLINE_CAPABLE`).
+pub const GICC_ONLINE_CAPABLE: u32 = 1 << 4;
+
+fn u16_at(b: &[u8], off: usize) -> u16 {
+    b.get(off..off + 2)
+        .map(|s| u16::from_le_bytes([s[0], s[1]]))
+        .unwrap_or(0)
+}
+fn u32_at(b: &[u8], off: usize) -> u32 {
+    b.get(off..off + 4)
+        .map(|s| u32::from_le_bytes([s[0], s[1], s[2], s[3]]))
+        .unwrap_or(0)
+}
+fn u64_at(b: &[u8], off: usize) -> u64 {
+    b.get(off..off + 8)
+        .map(|s| u64::from_le_bytes([s[0], s[1], s[2], s[3], s[4], s[5], s[6], s[7]]))
+        .unwrap_or(0)
+}
+
+/// `struct acpi_madt_generic_interrupt` (GICC), 80 bytes at ACPI 6.0+.
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
+pub struct Gicc {
+    pub cpu_interface_number: u32,
+    pub acpi_processor_uid: u32,
+    pub flags: u32,
+    pub parking_protocol_version: u32,
+    pub performance_interrupt_gsiv: u32,
+    pub parked_address: u64,
+    pub physical_base_address: u64,
+    pub gicv_base_address: u64,
+    pub gich_base_address: u64,
+    pub vgic_maintenance_interrupt: u32,
+    pub gicr_base_address: u64,
+    pub mpidr: u64,
+    pub processor_power_efficiency_class: u8,
+    pub spe_overflow_interrupt: u16,
+}
+
+impl Gicc {
+    pub fn enabled(&self) -> bool {
+        self.flags & GICC_ENABLED != 0
+    }
+    fn decode(e: &[u8]) -> Self {
+        Self {
+            cpu_interface_number: u32_at(e, 4),
+            acpi_processor_uid: u32_at(e, 8),
+            flags: u32_at(e, 12),
+            parking_protocol_version: u32_at(e, 16),
+            performance_interrupt_gsiv: u32_at(e, 20),
+            parked_address: u64_at(e, 24),
+            physical_base_address: u64_at(e, 32),
+            gicv_base_address: u64_at(e, 40),
+            gich_base_address: u64_at(e, 48),
+            vgic_maintenance_interrupt: u32_at(e, 56),
+            gicr_base_address: u64_at(e, 60),
+            mpidr: u64_at(e, 68),
+            processor_power_efficiency_class: e.get(76).copied().unwrap_or(0),
+            spe_overflow_interrupt: u16_at(e, 78),
+        }
+    }
+}
+
+/// `struct acpi_madt_generic_distributor` (GICD), 24 bytes.
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
+pub struct Gicd {
+    pub gic_id: u32,
+    pub physical_base_address: u64,
+    pub system_vector_base: u32,
+    /// 0 = unspecified, 1 = GICv1, 2 = GICv2, 3 = GICv3, 4 = GICv4.
+    pub gic_version: u8,
+}
+
+/// `struct acpi_madt_generic_redistributor` (GICR), 16 bytes.
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
+pub struct Gicr {
+    pub discovery_range_base_address: u64,
+    pub discovery_range_length: u32,
+}
+
+/// `struct acpi_madt_generic_translator` (ITS), 20 bytes.
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
+pub struct GicIts {
+    pub translation_id: u32,
+    pub physical_base_address: u64,
+}
+
+/// The GIC subtables of one MADT.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct MadtGic {
+    pub cpu_interfaces: Vec<Gicc>,
+    pub distributor: Option<Gicd>,
+    pub redistributors: Vec<Gicr>,
+    pub translators: Vec<GicIts>,
+}
+
+/// Decode the GIC subtables from MADT bytes (the whole table,
+/// including the 36-byte SDT header and the 8-byte MADT header tail;
+/// subtables start at offset 44). Unknown/short entries are skipped
+/// by their length byte; a zero length stops the walk, as Linux's
+/// `acpi_parse_madt` refuses a zero-length subtable rather than
+/// looping. `None` when the signature is not `APIC` or the table is
+/// shorter than its header.
+pub fn parse_madt_gic(table: &[u8]) -> Option<MadtGic> {
+    if table.len() < 44 || &table[0..4] != b"APIC" {
+        return None;
+    }
+    let declared = u32_at(table, 4) as usize;
+    let end = declared.min(table.len());
+    if end < 44 {
+        return None;
+    }
+    let mut out = MadtGic::default();
+    let mut off = 44;
+    while off + 2 <= end {
+        let (kind, len) = (table[off], table[off + 1] as usize);
+        if len < 2 || off + len > end {
+            break;
+        }
+        let e = &table[off..off + len];
+        match kind {
+            MADT_TYPE_GICC => out.cpu_interfaces.push(Gicc::decode(e)),
+            MADT_TYPE_GICD => {
+                out.distributor = Some(Gicd {
+                    gic_id: u32_at(e, 4),
+                    physical_base_address: u64_at(e, 8),
+                    system_vector_base: u32_at(e, 16),
+                    gic_version: e.get(20).copied().unwrap_or(0),
+                });
+            }
+            MADT_TYPE_GICR => out.redistributors.push(Gicr {
+                discovery_range_base_address: u64_at(e, 4),
+                discovery_range_length: u32_at(e, 12),
+            }),
+            MADT_TYPE_GIC_ITS => out.translators.push(GicIts {
+                translation_id: u32_at(e, 4),
+                physical_base_address: u64_at(e, 8),
+            }),
+            _ => {}
+        }
+        off += len;
+    }
+    Some(out)
+}
+
+/// GTDT timer flag: interrupt is edge-triggered (else level).
+pub const GTDT_INTERRUPT_MODE_EDGE: u32 = 1 << 0;
+/// GTDT timer flag: interrupt is active-low (else active-high).
+pub const GTDT_INTERRUPT_POLARITY_LOW: u32 = 1 << 1;
+/// GTDT timer flag: timer is always-on capable.
+pub const GTDT_ALWAYS_ON: u32 = 1 << 2;
+
+/// `struct acpi_table_gtdt`'s fixed part (96 bytes with header).
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
+pub struct Gtdt {
+    pub counter_block_address: u64,
+    pub secure_el1_interrupt: u32,
+    pub secure_el1_flags: u32,
+    pub non_secure_el1_interrupt: u32,
+    pub non_secure_el1_flags: u32,
+    pub virtual_timer_interrupt: u32,
+    pub virtual_timer_flags: u32,
+    pub non_secure_el2_interrupt: u32,
+    pub non_secure_el2_flags: u32,
+    pub counter_read_block_address: u64,
+    pub platform_timer_count: u32,
+    pub platform_timer_offset: u32,
+}
+
+/// Decode a GTDT from table bytes. `None` on a wrong signature or a
+/// table too short for the fixed part fields it declares.
+pub fn parse_gtdt(table: &[u8]) -> Option<Gtdt> {
+    if table.len() < 96 || &table[0..4] != b"GTDT" {
+        return None;
+    }
+    Some(Gtdt {
+        counter_block_address: u64_at(table, 36),
+        secure_el1_interrupt: u32_at(table, 48),
+        secure_el1_flags: u32_at(table, 52),
+        non_secure_el1_interrupt: u32_at(table, 56),
+        non_secure_el1_flags: u32_at(table, 60),
+        virtual_timer_interrupt: u32_at(table, 64),
+        virtual_timer_flags: u32_at(table, 68),
+        non_secure_el2_interrupt: u32_at(table, 72),
+        non_secure_el2_flags: u32_at(table, 76),
+        counter_read_block_address: u64_at(table, 80),
+        platform_timer_count: u32_at(table, 88),
+        platform_timer_offset: u32_at(table, 92),
+    })
+}
+
+#[cfg(feature = "kernel-test")]
+#[path = "madt_gic_tests.rs"]
+mod tests;
