@@ -7,9 +7,11 @@
 //! Three fd kinds, as in Linux: the system fd (open of
 //! `/dev/kvm`), VM fds (`KVM_CREATE_VM`) and vCPU fds
 //! (`KVM_CREATE_VCPU`). An ioctl on the wrong kind is `EINVAL`;
-//! an unknown ioctl on the right kind is `ENOTTY`; a known
-//! ioctl whose backend does not exist yet is `ENOSYS`. Nothing
-//! returns success for work that did not happen.
+//! an unknown KVM ioctl is `EINVAL`, matching Linux
+//! `kvm_dev_ioctl`/`kvm_vm_ioctl`/`kvm_vcpu_ioctl` defaults
+//! (a non-KVM type byte is not ours and stays `ENOTTY`); a
+//! known ioctl whose backend does not exist yet is `ENOSYS`.
+//! Nothing returns success for work that did not happen.
 //!
 //! Open is capability-gated (programme decision D5, lane lean):
 //! the caller must present a [`KvmAccess`] token the security
@@ -345,7 +347,7 @@ impl Vm {
             | KVM_GET_SREGS | KVM_SET_SREGS | KVM_GET_FPU | KVM_SET_FPU | KVM_GET_XSAVE
             | KVM_SET_XSAVE | KVM_GET_XCRS | KVM_SET_XCRS | KVM_GET_DEBUGREGS
             | KVM_SET_DEBUGREGS => Err(Errno::Einval),
-            _ => Err(Errno::Enotty),
+            _ => Err(Errno::Einval),
         }
     }
 }
@@ -381,9 +383,8 @@ impl Vm {
             .ok_or(Errno::Einval)?;
         match cmd {
             KVM_RUN => {
-                if arg != 0 {
-                    return Err(Errno::Einval);
-                }
+                // Linux ignores the argument (it is not a
+                // pointer or a flags word); do not EINVAL it.
                 match vcpu.run_once(backend, memslots, now_ns) {
                     Ok(_) => Ok(0),
                     Err(e) => Err(e),
@@ -574,7 +575,7 @@ impl Vm {
             KVM_GET_API_VERSION | KVM_CREATE_VM | KVM_CREATE_VCPU | KVM_SET_USER_MEMORY_REGION => {
                 Err(Errno::Einval)
             }
-            _ => Err(Errno::Enotty),
+            _ => Err(Errno::Einval),
         }
     }
 }
@@ -658,6 +659,9 @@ impl KvmHost {
             KVM_CAP_DESTROY_MEMORY_REGION_WORKS => 1,
             KVM_CAP_READONLY_MEM => 1,
             KVM_CAP_CHECK_EXTENSION_VM => 1,
+            // immediate_exit is implemented: run_once answers
+            // EINTR before guest entry (vcpu.rs), so advertise.
+            KVM_CAP_IMMEDIATE_EXIT => 1,
             KVM_CAP_NR_VCPUS => MAX_VCPUS as i64,
             KVM_CAP_MAX_VCPUS => MAX_VCPUS as i64,
             KVM_CAP_NR_MEMSLOTS => MAX_MEMSLOTS as i64,
@@ -765,21 +769,10 @@ impl KvmHost {
     ) -> Option<KvmResult<i64>> {
         let result = match cmd {
             KVM_CREATE_VM => return None,
-            KVM_GET_API_VERSION => {
-                if arg != 0 {
-                    Err(Errno::Einval)
-                } else {
-                    Ok(KVM_API_VERSION as i64)
-                }
-            }
+            // Linux ignores the argument for both queries.
+            KVM_GET_API_VERSION => Ok(KVM_API_VERSION as i64),
             KVM_CHECK_EXTENSION => Ok(Self::check_extension_for(arg as u32, None)),
-            KVM_GET_VCPU_MMAP_SIZE => {
-                if arg != 0 {
-                    Err(Errno::Einval)
-                } else {
-                    Ok(VCPU_MMAP_SIZE as i64)
-                }
-            }
+            KVM_GET_VCPU_MMAP_SIZE => Ok(VCPU_MMAP_SIZE as i64),
             KVM_GET_MSR_INDEX_LIST | KVM_GET_MSR_FEATURE_INDEX_LIST => match buf {
                 Some(buf) => write_msr_list(buf),
                 None => Err(Errno::Efault),
@@ -809,7 +802,7 @@ impl KvmHost {
             | KVM_SET_MSRS
             | KVM_SET_CPUID2
             | KVM_GET_CPUID2 => Err(Errno::Einval),
-            _ => Err(Errno::Enotty),
+            _ => Err(Errno::Einval),
         };
         Some(result)
     }
@@ -1044,12 +1037,17 @@ mod tests {
             host.dispatch(Fd::System, KVM_GET_API_VERSION, 0, None),
             Ok(12)
         );
+        // Linux ignores the argument for both queries.
         assert_eq!(
             host.dispatch(Fd::System, KVM_GET_API_VERSION, 1, None),
-            Err(Errno::Einval)
+            Ok(12)
         );
         assert_eq!(
             host.dispatch(Fd::System, KVM_GET_VCPU_MMAP_SIZE, 0, None),
+            Ok(VCPU_MMAP_SIZE as i64)
+        );
+        assert_eq!(
+            host.dispatch(Fd::System, KVM_GET_VCPU_MMAP_SIZE, 1, None),
             Ok(VCPU_MMAP_SIZE as i64)
         );
     }
@@ -1058,6 +1056,7 @@ mod tests {
     fn check_extension_is_honest() {
         let host = KvmHost::new();
         assert_eq!(host.check_extension(KVM_CAP_USER_MEMORY, None), 1);
+        assert_eq!(host.check_extension(KVM_CAP_IMMEDIATE_EXIT, None), 1);
         assert_eq!(host.check_extension(KVM_CAP_EXT_CPUID, None), 1);
         assert_eq!(
             host.check_extension(KVM_CAP_NR_MEMSLOTS, None),
@@ -1097,17 +1096,32 @@ mod tests {
             host.dispatch(Fd::Vm(vm), KVM_RUN, 0, None),
             Err(Errno::Einval)
         );
+        // Unknown KVM ioctl on any fd kind: EINVAL, as Linux.
         assert_eq!(
             host.dispatch(Fd::Vcpu { vm, vcpu }, 0xAEFF, 0, None),
-            Err(Errno::Enotty)
+            Err(Errno::Einval)
         );
+        assert_eq!(
+            host.dispatch(Fd::Vm(vm), 0xAEFF, 0, None),
+            Err(Errno::Einval)
+        );
+        assert_eq!(
+            host.dispatch(Fd::System, 0xAEFF, 0, None),
+            Err(Errno::Einval)
+        );
+        // A non-KVM type byte is not ours: ENOTTY.
         assert_eq!(
             host.dispatch(Fd::System, 0x1234, 0, None),
             Err(Errno::Enotty)
         );
-        // RUN with no backend: ENOSYS, not fake success.
+        // RUN with no backend: ENOSYS, not fake success; the
+        // argument is ignored, as Linux does.
         assert_eq!(
             host.dispatch(Fd::Vcpu { vm, vcpu }, KVM_RUN, 0, None),
+            Err(Errno::Enosys)
+        );
+        assert_eq!(
+            host.dispatch(Fd::Vcpu { vm, vcpu }, KVM_RUN, 1, None),
             Err(Errno::Enosys)
         );
         // CREATE_IRQCHIP: honest ENOSYS (userspace irqchip).

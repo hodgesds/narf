@@ -103,8 +103,9 @@ const _: () = {
 /// pins can deliver. Split irqchip (`KVM_CAP_SPLIT_IRQCHIP`,
 /// userspace IOAPIC/PIC + in-kernel LAPIC) is not modelled
 /// and stays unadvertised.
-#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
 pub enum IrqchipState {
+    #[default]
     Absent,
     Created,
 }
@@ -960,7 +961,7 @@ impl Pic {
                     continue;
                 }
             }
-            if best.map_or(true, |b| self.priority(irq) < self.priority(b)) {
+            if best.is_none_or(|b| self.priority(irq) < self.priority(b)) {
                 best = Some(irq);
             }
         }
@@ -1330,7 +1331,7 @@ impl Pit {
     }
 
     pub fn out(&self, channel: usize) -> bool {
-        self.channels.get(channel).map_or(false, |c| c.out)
+        self.channels.get(channel).is_some_and(|c| c.out)
     }
 
     pub fn set_gate(&mut self, channel: usize, gate: bool) {
@@ -1526,12 +1527,6 @@ pub struct Irqchip {
     pub pic: PicPair,
     pub ioapic: Ioapic,
     pub pit: Option<Pit>,
-}
-
-impl Default for IrqchipState {
-    fn default() -> Self {
-        Self::Absent
-    }
 }
 
 impl Irqchip {

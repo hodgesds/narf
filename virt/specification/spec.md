@@ -25,15 +25,16 @@ goes the other way, the gate is one check in `host.rs`.
 ## fd hierarchy and dispatch rules
 
 System fd → VM fds → vCPU fds, as in Linux. Wrong fd kind:
-`EINVAL`. Unknown ioctl: `ENOTTY`. Known ioctl with no backend
-yet: `ENOSYS`. Short user buffer: `EFAULT`. Guest-controlled
+`EINVAL`. Unknown KVM ioctl: `EINVAL` (Linux dispatch
+defaults); non-KVM type byte: `ENOTTY`. Known ioctl with no
+backend yet: `ENOSYS`. Short user buffer: `EFAULT`. Guest-controlled
 counts (MSR batch, CPUID entries, routing entries) are bounded
 before allocation.
 
 ## Implemented (dispatch layer, fixture-validated)
 
-System: `GET_API_VERSION` (=12, arg must be 0), `CREATE_VM`
-(type 0 only), `CHECK_EXTENSION`, `GET_VCPU_MMAP_SIZE`
+System: `GET_API_VERSION` (=12, arg ignored as in Linux),
+`CREATE_VM` (type 0 only), `CHECK_EXTENSION`, `GET_VCPU_MMAP_SIZE`
 (12288 = run + PIO + coalesced pages, Linux x86 layout),
 `GET_MSR_INDEX_LIST` / `GET_MSR_FEATURE_INDEX_LIST` (the
 default-deny allowlist; `E2BIG` + needed count when short),
@@ -145,7 +146,8 @@ fixture-checked).
 Advertised (implemented above): `USER_MEMORY`, `EXT_CPUID`,
 `CLOCKSOURCE`, `ADJUST_CLOCK`, `MP_STATE`, `USER_NMI`,
 `DESTROY_MEMORY_REGION_WORKS`, `READONLY_MEM`,
-`CHECK_EXTENSION_VM`, `NR_VCPUS`/`MAX_VCPUS` = 128,
+`CHECK_EXTENSION_VM`, `IMMEDIATE_EXIT` (136; `immediate_exit`
+answers `EINTR` in the run loop), `NR_VCPUS`/`MAX_VCPUS` = 128,
 `NR_MEMSLOTS` = 128.
 
 Not advertised (0), foundations notwithstanding: `IRQCHIP`,

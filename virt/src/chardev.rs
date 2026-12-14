@@ -242,8 +242,9 @@ pub enum MarshalPlan {
 pub const MAX_VARIABLE_ENTRIES: u32 = 65_536;
 
 /// Classify one ioctl number. Unknown KVM ioctls still get a
-/// plan from their encoding so dispatch can answer `ENOTTY`
-/// itself; a non-KVM type byte is not ours at all.
+/// plan from their encoding so dispatch can answer `EINVAL`
+/// itself (Linux dispatch default); a non-KVM type byte is
+/// not ours at all and answers `ENOTTY`.
 pub fn marshal_plan(cmd: u32) -> KvmResult<MarshalPlan> {
     if (cmd >> 8) & 0xff != KVMIO {
         return Err(Errno::Enotty);
