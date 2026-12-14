@@ -423,12 +423,12 @@ pub mod prop {
     pub const BUTTONPAD: u16 = 0x02;
     /// Semi-multitouch device (reports a bounding box, not contacts).
     pub const SEMI_MT: u16 = 0x03;
-    /// The device is an external pad attached to a tablet.
-    pub const EXTERNAL: u16 = 0x04;
     /// The touchpad has buttons along its top edge.
     pub const TOPBUTTONPAD: u16 = 0x04;
     /// Relative pointing stick, including a ThinkPad TrackPoint.
     pub const POINTING_STICK: u16 = 0x05;
+    /// The device is an accelerometer.
+    pub const ACCELEROMETER: u16 = 0x06;
 }
 
 /// Stable hardware identity for one evdev device — the in-kernel form of
