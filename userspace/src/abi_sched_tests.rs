@@ -2587,7 +2587,7 @@ fn smoke_abi_sched_deadline_checkparam() -> TestResult {
 }
 kernel_test_in!("syscall_abi", smoke_abi_sched_deadline_checkparam);
 
-fn smoke_abi_sched_deadline_explicitly_unsupported() -> TestResult {
+fn smoke_abi_sched_deadline_admitted_and_round_trips() -> TestResult {
     with_setup(|| {
         let attr = sched_attr(
             SCHED_DEADLINE as u32,
@@ -2598,18 +2598,31 @@ fn smoke_abi_sched_deadline_explicitly_unsupported() -> TestResult {
             DL_DEADLINE,
             DL_PERIOD,
         );
-        if setattr(0, &attr) != Some(EOPNOTSUPP) {
-            return Err("valid DEADLINE must not claim EDF/CBS service");
+        if setattr(0, &attr) != Some(0) {
+            return Err("a valid DEADLINE reservation must be admitted");
         }
-        if getscheduler(0) != Some(SCHED_OTHER as i64) || getparam(0) != Some(0) {
-            return Err("unsupported policy changed existing scheduling state");
+        if getscheduler(0) != Some(SCHED_DEADLINE as i64) || getparam(0) != Some(0) {
+            return Err("admitted DEADLINE policy was not reported back");
+        }
+        let out = getattr(0)?;
+        if attr_u32(&out, 4) != SCHED_DEADLINE as u32
+            || attr_u64(&out, 24) != DL_RUNTIME
+            || attr_u64(&out, 32) != DL_DEADLINE
+            || attr_u64(&out, 40) != DL_PERIOD
+        {
+            return Err("sched_getattr lost the DEADLINE reservation");
+        }
+        // Leave the harness task fair for the next test.
+        let other = sched_attr(SCHED_OTHER as u32, 0, 0, 0, 0, 0, 0);
+        if setattr(0, &other) != Some(0) || getscheduler(0) != Some(SCHED_OTHER as i64) {
+            return Err("leaving SCHED_DEADLINE must succeed");
         }
         Ok(())
     })
 }
 kernel_test_in!(
     "syscall_abi",
-    smoke_abi_sched_deadline_explicitly_unsupported
+    smoke_abi_sched_deadline_admitted_and_round_trips
 );
 
 fn smoke_abi_sched_deadline_is_always_privileged() -> TestResult {
@@ -2633,26 +2646,33 @@ fn smoke_abi_sched_deadline_is_always_privileged() -> TestResult {
 }
 kernel_test_in!("syscall_abi", smoke_abi_sched_deadline_is_always_privileged);
 
-fn smoke_abi_sched_deadline_bandwidth_validation_precedes_unsupported() -> TestResult {
+fn smoke_abi_sched_deadline_bandwidth_admission_is_ebusy() -> TestResult {
     with_setup(|| {
         let cpus = u64::from(online_cpus());
         let runtime = 99_000_000u64.saturating_mul(cpus);
-        // At one CPU this is a valid shape but exceeds 95% admission. On
-        // SMP the same check is per root-domain bandwidth.
+        // A 99%-of-one-CPU reservation: at one CPU it exceeds the 95%
+        // admission bandwidth (-EBUSY); on SMP the root domain has
+        // 95% x cpus and admits it.
         let big = sched_attr(SCHED_DEADLINE as u32, 0, 0, 0, runtime, runtime, runtime);
-        let expected = if cpus == 1 { EBUSY } else { EOPNOTSUPP };
+        let expected = if cpus == 1 { EBUSY } else { 0 };
         if setattr(0, &big) != Some(expected) {
-            return Err("valid unavailable policy must be explicitly unsupported");
+            return Err("DL bandwidth admission returned the wrong verdict");
         }
-        if getscheduler(0) != Some(SCHED_OTHER as i64) {
+        if cpus == 1 && getscheduler(0) != Some(SCHED_OTHER as i64) {
             return Err("rejected DEADLINE request changed current policy");
+        }
+        if cpus != 1 {
+            let other = sched_attr(SCHED_OTHER as u32, 0, 0, 0, 0, 0, 0);
+            if setattr(0, &other) != Some(0) {
+                return Err("leaving SCHED_DEADLINE must succeed");
+            }
         }
         Ok(())
     })
 }
 kernel_test_in!(
     "syscall_abi",
-    smoke_abi_sched_deadline_bandwidth_validation_precedes_unsupported
+    smoke_abi_sched_deadline_bandwidth_admission_is_ebusy
 );
 
 // ── fork inheritance (sched_fork) ───────────────────────────────────

@@ -404,7 +404,7 @@ pub(crate) fn sys_prctl(ctx: &mut dyn TrapContext) {
             .is_some_and(|s| {
                 matches!(
                     s.policy,
-                    narf_scheduler::UserPolicy::Fifo | narf_scheduler::UserPolicy::RoundRobin
+                    narf_scheduler::UserPolicy::Fifo | narf_scheduler::UserPolicy::RoundRobin | narf_scheduler::UserPolicy::Deadline
                 )
             });
             // `if (rt_or_dl_task_policy(current)) break;`: a real-time task

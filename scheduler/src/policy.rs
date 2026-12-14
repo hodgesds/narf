@@ -178,7 +178,10 @@ impl TaskMeta {
             work_kind: slot.spec.work_kind,
             priority: slot.spec.priority,
             class: slot.spec.class,
-            deadline_cycles: slot.spec.budget.deadline_cycles,
+            // A DL task's absolute CBS deadline is its EDF key; native
+            // budgeted tasks keep their spec deadline.
+            deadline_cycles: crate::user_policy::dl_abs_deadline(slot)
+                .or(slot.spec.budget.deadline_cycles),
             budget: slot.spec.budget,
             account: slot.account,
             budget_state: crate::user_policy::budget_view(slot, now),
@@ -345,6 +348,9 @@ pub struct SchedRow {
     pub addr_space: bool,
     /// Accumulated virtual runtime in TSC cycles (see `TaskMeta::vruntime`).
     pub vruntime: u64,
+    /// Absolute SCHED_DEADLINE deadline in cycles, once armed: the EDF
+    /// ordering key within the deadline class. `None` otherwise.
+    pub dl_deadline_cycles: Option<u64>,
 }
 
 /// Why a task entered a policy's CPU-local queue ownership.
@@ -548,6 +554,7 @@ impl<'a> RunQueue<'a> {
                 runnable: slot.awake.executor_runnable(),
                 addr_space: slot.awake.mm.is_user(),
                 vruntime: slot.sched_vruntime(),
+                dl_deadline_cycles: crate::user_policy::dl_abs_deadline(slot),
             })
             .chain(self.waiting)
     }
@@ -828,7 +835,8 @@ impl Scheduler for PriorityScheduler {
     }
 }
 
-/// Linux-like strict class dispatcher. Realtime outranks Interactive,
+/// Linux-like strict class dispatcher. Deadline outranks Realtime,
+/// which outranks Interactive,
 /// Default, Batch, and Idle. Within a class, numerically lower priority wins;
 /// equal-priority realtime tasks use the earliest concrete deadline as a
 /// tie-breaker, then preserve queue FIFO order.
@@ -910,6 +918,12 @@ impl Scheduler for ClassScheduler {
                 }
                 continue;
             }
+            if row.class == SchedClass::Deadline {
+                // EDF within the class: the runner's absolute deadline
+                // is not in the context snapshot, so a DL wakee always
+                // preempts and the core pick re-orders by deadline.
+                return WakePreemption::Now;
+            }
             if matches!(row.class, SchedClass::Default | SchedClass::Interactive) {
                 fair.observe(row.vruntime);
             }
@@ -942,7 +956,9 @@ impl Scheduler for ClassScheduler {
                         meta.class.rank() > current.class.rank()
                     } else if meta.priority != current.priority {
                         meta.priority.raw() < current.priority.raw()
-                    } else if meta.class == SchedClass::Realtime {
+                    } else if matches!(meta.class, SchedClass::Realtime | SchedClass::Deadline) {
+                        // RT: earliest native deadline, then FIFO order.
+                        // DL: earliest absolute deadline (EDF), then FIFO.
                         match (meta.deadline_cycles, current.deadline_cycles) {
                             (Some(candidate), Some(incumbent)) => candidate < incumbent,
                             (Some(_), None) => true,
@@ -1868,7 +1884,7 @@ pub(crate) fn pick_next_slot(
             && slot
                 .user_scheduling
                 .as_ref()
-                .is_none_or(|u| !u.control.is_realtime())
+                .is_none_or(|u| !u.control.is_rt_or_dl())
         {
             BudgetEligibility::Eligible
         } else {
@@ -1932,7 +1948,7 @@ pub(crate) fn pick_next_slot(
                 tier,
                 slot.spec.class,
                 slot.spec.priority,
-                slot.spec.budget.deadline_cycles,
+                crate::user_policy::dl_abs_deadline(slot).or(slot.spec.budget.deadline_cycles),
                 crate::user_policy::order(slot),
             );
             let replace = match class_pick {
@@ -1951,8 +1967,13 @@ pub(crate) fn pick_next_slot(
                         slot.spec.class.rank() > current_class.rank()
                     } else if slot.spec.priority != current_priority {
                         slot.spec.priority.raw() < current_priority.raw()
-                    } else if slot.spec.class == SchedClass::Realtime {
-                        match (slot.spec.budget.deadline_cycles, current_deadline) {
+                    } else if matches!(slot.spec.class, SchedClass::Realtime | SchedClass::Deadline)
+                    {
+                        match (
+                            crate::user_policy::dl_abs_deadline(slot)
+                                .or(slot.spec.budget.deadline_cycles),
+                            current_deadline,
+                        ) {
                             (Some(candidate), Some(incumbent)) => candidate < incumbent,
                             (Some(_), None) => true,
                             (None, Some(_)) => false,
@@ -1968,9 +1989,9 @@ pub(crate) fn pick_next_slot(
             }
         }
     }
-    if let Some((index, tier, ..)) =
-        class_pick.filter(|(_, _, class, ..)| builtin_class || *class == SchedClass::Realtime)
-    {
+    if let Some((index, tier, ..)) = class_pick.filter(|(_, _, class, ..)| {
+        builtin_class || matches!(class, SchedClass::Realtime | SchedClass::Deadline)
+    }) {
         requested_hit = Some((index, tier));
     }
     if dispatchable_count > 1 {
@@ -2004,13 +2025,17 @@ pub(crate) fn pick_next_slot(
     //   3. the earliest top-tier slot (the default FIFO order).
     let wake_next_class_ok = |wake_pos: usize| {
         !(builtin_class
-            || class_pick.is_some_and(|(_, _, class, ..)| class == SchedClass::Realtime))
+            || class_pick.is_some_and(|(_, _, class, ..)| {
+                matches!(class, SchedClass::Realtime | SchedClass::Deadline)
+            }))
             || class_pick.is_some_and(|(_, _, class, priority, deadline, order)| {
                 let wake = &q[wake_pos].spec;
                 wake.class == class
                     && wake.priority == priority
-                    && (class != SchedClass::Realtime
-                        || (wake.budget.deadline_cycles == deadline
+                    && (!matches!(class, SchedClass::Realtime | SchedClass::Deadline)
+                        || (crate::user_policy::dl_abs_deadline(&q[wake_pos])
+                            .or(wake.budget.deadline_cycles)
+                            == deadline
                             && crate::user_policy::order(&q[wake_pos]) == order))
             })
     };

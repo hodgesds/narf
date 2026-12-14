@@ -2574,6 +2574,8 @@ pub(crate) fn runnable_direct_root(cpu: usize) -> Option<crate::policy::SchedRow
             runnable: true,
             addr_space: !root.user_context.load(Ordering::Acquire).is_null(),
             vruntime: direct_state.root_vruntime.load(Ordering::Relaxed),
+            // Direct handoff is ordinary-class only; never a DL task.
+            dl_deadline_cycles: None,
         })
     })
 }

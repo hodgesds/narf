@@ -264,6 +264,7 @@ static SCHED_KNOBS: &[SchedKnob] = &[
             if narf_scheduler::current_scheduler_is_class() {
                 let mut s = String::new();
                 for class in [
+                    narf_scheduler::SchedClass::Deadline,
                     narf_scheduler::SchedClass::Realtime,
                     narf_scheduler::SchedClass::Interactive,
                     narf_scheduler::SchedClass::Default,
@@ -293,7 +294,7 @@ static SCHED_KNOBS: &[SchedKnob] = &[
                 b"default" => narf_scheduler::SchedClass::Default,
                 b"batch" => narf_scheduler::SchedClass::Batch,
                 b"idle" => narf_scheduler::SchedClass::Idle,
-                // `realtime` included: admission-only, never a default.
+                // `realtime`/`deadline` included: admission-only, never a default.
                 _ => return Err(FsError::InvalidData),
             };
             if narf_scheduler::tunables::set_default_class(class) {

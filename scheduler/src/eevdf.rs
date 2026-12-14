@@ -225,6 +225,13 @@ impl Scheduler for EevdfScheduler {
                 }
                 continue; // Equal-priority FIFO/RR ordering is core-owned.
             }
+            if row.class == SchedClass::Deadline {
+                // Same class: EDF — an earlier absolute deadline
+                // preempts. The runner's own deadline is not in the
+                // context snapshot, so any DL wakee preempts and the
+                // core pick re-orders by deadline.
+                return WakePreemption::Now;
+            }
             if matches!(row.class, SchedClass::Default | SchedClass::Interactive) {
                 fair.observe(row.vruntime);
             }
@@ -246,7 +253,14 @@ impl Scheduler for EevdfScheduler {
             let key = PickKey {
                 tier: tier(row.eligibility),
                 class: row.class,
-                deadline: d_eff(row.vruntime, vfloor),
+                // DL tasks order by absolute deadline (EDF), not by
+                // virtual deadline; class rank already puts the whole
+                // deadline class above RT.
+                deadline: if row.class == SchedClass::Deadline {
+                    row.dl_deadline_cycles.unwrap_or(u64::MAX)
+                } else {
+                    d_eff(row.vruntime, vfloor)
+                },
                 prio: row.priority.0,
             };
             let take = match best {

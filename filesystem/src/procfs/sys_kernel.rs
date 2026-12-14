@@ -55,8 +55,11 @@ static PID_MAX: AtomicU32 = AtomicU32::new(32768);
 static RANDOMIZE_VA_SPACE: AtomicU32 = AtomicU32::new(2);
 static PANIC_SECS: AtomicI32 = AtomicI32::new(0);
 static PANIC_ON_OOPS: AtomicU32 = AtomicU32::new(0);
-static SCHED_RT_RUNTIME_US: AtomicI32 = AtomicI32::new(950000);
-static SCHED_RT_PERIOD_US: AtomicU32 = AtomicU32::new(1000000);
+// `kernel.sched_rt_runtime_us` / `kernel.sched_rt_period_us` live in
+// the scheduler (`narf_scheduler::tunables`), which enforces them on
+// the RT pool and DL admission; procfs only presents them. Storing a
+// second copy here would let a write read back correctly while
+// changing nothing.
 static PERF_EVENT_PARANOID: AtomicI32 = AtomicI32::new(2);
 /// `kernel.perf_event_mlock_kb` (`kernel/events/core.c::sysctl_perf_event_mlock`).
 static PERF_EVENT_MLOCK_KB: AtomicI32 = AtomicI32::new(PERF_EVENT_MLOCK_KB_DEFAULT);
@@ -536,30 +539,29 @@ fn write_panic_on_oops(v: &str) -> Result<(), FsError> {
 }
 
 fn read_sched_rt_runtime_us() -> String {
-    format!("{}\n", SCHED_RT_RUNTIME_US.load(Ordering::Relaxed))
+    format!("{}\n", narf_scheduler::tunables::rt_runtime_us())
 }
 fn write_sched_rt_runtime_us(v: &str) -> Result<(), FsError> {
-    let n: i32 = v.parse().map_err(|_| FsError::InvalidData)?;
-    // -1 means unlimited (Linux allows this); otherwise must be in
-    // [1, sched_rt_period_us].
-    let period = SCHED_RT_PERIOD_US.load(Ordering::Relaxed) as i32;
-    if n != -1 && (n < 1 || n > period) {
-        return Err(FsError::InvalidData);
+    let n: i64 = v.parse().map_err(|_| FsError::InvalidData)?;
+    // -1 means unlimited (no RT throttling); otherwise the scheduler
+    // bounds it to [1, sched_rt_period_us].
+    if narf_scheduler::tunables::set_rt_runtime_us(n) {
+        Ok(())
+    } else {
+        Err(FsError::InvalidData)
     }
-    SCHED_RT_RUNTIME_US.store(n, Ordering::Relaxed);
-    Ok(())
 }
 
 fn read_sched_rt_period_us() -> String {
-    format!("{}\n", SCHED_RT_PERIOD_US.load(Ordering::Relaxed))
+    format!("{}\n", narf_scheduler::tunables::rt_period_us())
 }
 fn write_sched_rt_period_us(v: &str) -> Result<(), FsError> {
-    let n: u32 = v.parse().map_err(|_| FsError::InvalidData)?;
-    if n == 0 {
-        return Err(FsError::InvalidData);
+    let n: u64 = v.parse().map_err(|_| FsError::InvalidData)?;
+    if narf_scheduler::tunables::set_rt_period_us(n) {
+        Ok(())
+    } else {
+        Err(FsError::InvalidData)
     }
-    SCHED_RT_PERIOD_US.store(n, Ordering::Relaxed);
-    Ok(())
 }
 
 // kernel/printk: "<console> <default> <minimum> <default_console>\n"
@@ -1638,7 +1640,7 @@ kernel_test_in!(
 
 fn smoke_kernel_sched_rt_runtime_us_default() -> TestResult {
     register_all();
-    SCHED_RT_RUNTIME_US.store(950000, Ordering::Relaxed);
+    narf_scheduler::tunables::__reset_rt_throttle();
     match read_sys("kernel/sched_rt_runtime_us") {
         Some(s) if s == "950000\n" => TestResult::Pass,
         _ => TestResult::Fail("kernel/sched_rt_runtime_us mismatch"),
@@ -1651,7 +1653,7 @@ kernel_test_in!(
 
 fn smoke_kernel_sched_rt_period_us_default() -> TestResult {
     register_all();
-    SCHED_RT_PERIOD_US.store(1000000, Ordering::Relaxed);
+    narf_scheduler::tunables::__reset_rt_throttle();
     match read_sys("kernel/sched_rt_period_us") {
         Some(s) if s == "1000000\n" => TestResult::Pass,
         _ => TestResult::Fail("kernel/sched_rt_period_us mismatch"),

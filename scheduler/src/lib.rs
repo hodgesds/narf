@@ -177,8 +177,8 @@ pub use topology::{
 };
 pub use user_policy::{
     alloc_user_task_id, inherit_user_scheduling, release_user_scheduling, set_user_scheduling,
-    user_scheduling, user_task_cputime, yield_user_scheduling, UserPolicy, UserScheduling,
-    UserSchedulingAuthority, UserSchedulingError,
+    take_dl_overrun, user_scheduling, user_task_cputime, yield_user_scheduling, DeadlineParams,
+    UserPolicy, UserScheduling, UserSchedulingAuthority, UserSchedulingError,
 };
 
 // re-export the Invoke rights marker for callers who need to type a
@@ -535,7 +535,10 @@ pub fn cpu_demand(cpu: CpuId) -> CpuDemand {
             continue;
         }
         sample.runnable += 1;
-        sample.realtime_runnable += usize::from(slot.spec.class == SchedClass::Realtime);
+        sample.realtime_runnable += usize::from(matches!(
+            slot.spec.class,
+            SchedClass::Realtime | SchedClass::Deadline
+        ));
         sample.softirq_runnable += usize::from(slot.spec.work_kind == WorkKind::SoftIrq);
         sample.kernel_threads_runnable +=
             usize::from(slot.spec.work_kind == WorkKind::KernelThread);
@@ -2837,7 +2840,10 @@ fn active_balance_from_tick(cpu: usize) {
     // Realtime tasks are placed by admission and stay where it put them.
     let sched = &CURRENT_SCHED[cpu];
     if sched.id.load(Ordering::Relaxed) != task
-        || SchedClass::from_rank(sched.class_rank.load(Ordering::Relaxed)) == SchedClass::Realtime
+        || matches!(
+            SchedClass::from_rank(sched.class_rank.load(Ordering::Relaxed)),
+            SchedClass::Realtime | SchedClass::Deadline
+        )
     {
         return;
     }
@@ -2933,7 +2939,7 @@ fn active_push_allowed(
         && cpu_available_idle(dst)
         && topology::current().is_core_idle(dst, &cpu_sibling_idle)
         && slot.rt_reservation.is_none()
-        && slot.spec.class != SchedClass::Realtime
+        && !matches!(slot.spec.class, SchedClass::Realtime | SchedClass::Deadline)
         && slot.spec.affinity.allowed.contains(to)
         && slot_is_dispatchable(slot, now)
         && strategy.is_some_and(|strategy| {
@@ -6432,7 +6438,7 @@ where
     // safely demoted. `spawn_realtime*` is the sole admission path. An
     // unspecified (`Default`) spawn gets the `sched/classes` default class.
     match spec.class {
-        SchedClass::Realtime => spec.class = SchedClass::Default,
+        SchedClass::Realtime | SchedClass::Deadline => spec.class = SchedClass::Default,
         SchedClass::Default => spec.class = tunables::default_class(),
         _ => {}
     }
@@ -6736,7 +6742,7 @@ where
     // As in `spawn_with_spec_in_domain`: RT demotes (admission-only),
     // unspecified gets the `sched/classes` default class.
     match spec.class {
-        SchedClass::Realtime => spec.class = SchedClass::Default,
+        SchedClass::Realtime | SchedClass::Deadline => spec.class = SchedClass::Default,
         SchedClass::Default => spec.class = tunables::default_class(),
         _ => {}
     }

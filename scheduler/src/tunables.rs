@@ -46,7 +46,7 @@
 //! hysteresis, not a run-time slice; in Linux the EEVDF slice *is*
 //! `sysctl_sched_base_slice`.
 
-use core::sync::atomic::{AtomicU32, AtomicU64, AtomicU8, Ordering};
+use core::sync::atomic::{AtomicI64, AtomicU32, AtomicU64, AtomicU8, Ordering};
 
 use crate::priority::SchedClass;
 
@@ -190,12 +190,12 @@ pub fn default_class() -> SchedClass {
     SchedClass::from_rank(DEFAULT_CLASS.load(Ordering::Relaxed))
 }
 
-/// Set the default class. `Realtime` is refused (`false`, no state
-/// change): realtime service requires explicit admission
-/// (`spawn_realtime*` with a budget authority), so it can never be
+/// Set the default class. `Realtime` and `Deadline` are refused
+/// (`false`, no state change): both require explicit admission
+/// (a budget authority / a DL reservation), so neither can ever be
 /// what an unspecified spawn silently receives.
 pub fn set_default_class(class: SchedClass) -> bool {
-    if class == SchedClass::Realtime {
+    if matches!(class, SchedClass::Realtime | SchedClass::Deadline) {
         return false;
     }
     DEFAULT_CLASS.store(class.rank(), Ordering::Relaxed);
@@ -210,4 +210,56 @@ pub fn __reset_base_slice() {
     // directions across a set and a reset.
     BASE_SLICE_CYCLES.store(0, Ordering::Relaxed);
     BASE_SLICE_NS.store(0, Ordering::Relaxed);
+}
+
+/// `sysctl_sched_rt_period_us` default (Linux `kernel/sched/rt.c`).
+pub const DEFAULT_RT_PERIOD_US: u64 = 1_000_000;
+/// `sysctl_sched_rt_runtime_us` default: 95% of the period, leaving 5%
+/// for non-RT progress. `-1` disables RT throttling entirely.
+pub const DEFAULT_RT_RUNTIME_US: i64 = 950_000;
+
+static RT_PERIOD_US: AtomicU64 = AtomicU64::new(DEFAULT_RT_PERIOD_US);
+static RT_RUNTIME_US: AtomicI64 = AtomicI64::new(DEFAULT_RT_RUNTIME_US);
+
+/// `kernel.sched_rt_period_us`: the RT bandwidth accounting period.
+pub fn rt_period_us() -> u64 {
+    RT_PERIOD_US.load(Ordering::Relaxed)
+}
+
+/// `kernel.sched_rt_runtime_us`: RT runtime per period, or `-1` for
+/// unlimited (no RT throttling, Linux `RUNTIME_INF`). The same ratio
+/// caps SCHED_DEADLINE admission bandwidth (`dl_b->bw`).
+pub fn rt_runtime_us() -> i64 {
+    RT_RUNTIME_US.load(Ordering::Relaxed)
+}
+
+/// Store `sched_rt_period_us`. Zero is refused (`false`, no state
+/// change), as is a period below a finite runtime already set —
+/// Linux's `sched_rt_period_handler` keeps `runtime <= period`.
+pub fn set_rt_period_us(us: u64) -> bool {
+    let runtime = rt_runtime_us();
+    if us == 0 || (runtime >= 0 && us < runtime as u64) {
+        return false;
+    }
+    RT_PERIOD_US.store(us, Ordering::Relaxed);
+    true
+}
+
+/// Store `sched_rt_runtime_us`: `-1` (unlimited) or `1..=period`.
+/// Anything else is refused (`false`, no state change), matching
+/// Linux's `sched_rt_runtime_handler` bounds as NARF's procfs has
+/// always presented them.
+pub fn set_rt_runtime_us(us: i64) -> bool {
+    if us != -1 && (us < 1 || us as u64 > rt_period_us()) {
+        return false;
+    }
+    RT_RUNTIME_US.store(us, Ordering::Relaxed);
+    true
+}
+
+/// Restore the RT throttle defaults (smokes that wrote the sysctls).
+#[doc(hidden)]
+pub fn __reset_rt_throttle() {
+    RT_PERIOD_US.store(DEFAULT_RT_PERIOD_US, Ordering::Relaxed);
+    RT_RUNTIME_US.store(DEFAULT_RT_RUNTIME_US, Ordering::Relaxed);
 }
