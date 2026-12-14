@@ -672,7 +672,7 @@ impl TypecAltmodeOps for DpAltmode {
             if plug.is_some() {
                 // Enter the plug first; a failure drops it and the
                 // partner mode is entered without it.
-                if typec_cable_altmode_enter(&alt, 0, None).await.is_err() {
+                if typec_cable_altmode_enter(alt, 0, None).await.is_err() {
                     self.drop_plug();
                 }
             }

@@ -519,7 +519,7 @@ fn smoke_typec_displayport_plug_prime() -> TestResult {
         .map_err(|_| "port altmode")?;
         a.set_ops(Some(port_ops.clone()));
         let cable_ops = Arc::new(CableOps(IrqSafeSpinLock::new(Vec::new())));
-        typec_port_register_cable_ops(&[a.clone()], cable_ops.clone());
+        typec_port_register_cable_ops(core::slice::from_ref(&a), cable_ops.clone());
         typec_register_partner(&conn, partner_desc()).map_err(|_| "partner")?;
         typec_register_cable(
             &conn,
