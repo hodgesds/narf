@@ -510,6 +510,45 @@ kernel_test_in!(
     "drivers/gpu/ih-navi22",
     ih_navi22_revocation_retires_stale_generations
 );
+fn ih_navi22_group_isolates_overflow_and_revocation() -> TestResult {
+    let (_pool, shared, handle) = fixture();
+    let mut group = handle.subscriptions();
+    group.add(source::GFX_EOP).unwrap();
+    group.add(source::GFX_BAD_OPCODE).unwrap();
+    if handle.subscribe(source::GFX_EOP).err() != Some(Error::Busy) {
+        return TestResult::Fail("group did not claim the EOP route");
+    }
+    let eop = |seq| Iv::decode(iv(source::GFX_EOP, 0, seq));
+    let fault = Iv::decode(iv(source::GFX_BAD_OPCODE, 0, 55));
+    shared.hub.dispatch(&[fault]);
+    for seq in 0..=QUEUE as u32 {
+        shared.hub.dispatch(&[eop(seq)]);
+    }
+    if handle.stats().dropped != 1
+        || group.try_next() != Ok(Some(eop(1)))
+        || group.try_next() != Ok(Some(fault))
+        || group.try_next() != Ok(Some(eop(2)))
+    {
+        return TestResult::Fail("overflow crossed sources or starved the fault");
+    }
+    handle.revoke(source::GFX_EOP);
+    let mut replacement = handle.subscribe(source::GFX_EOP).unwrap();
+    shared.hub.dispatch(&[eop(100), fault]);
+    if group.try_next() != Ok(Some(fault)) || replacement.try_next() != Ok(Some(eop(100))) {
+        return TestResult::Fail("revoked route crossed ownership generations");
+    }
+    drop(group);
+    shared.hub.dispatch(&[eop(101)]);
+    if replacement.try_next() != Ok(Some(eop(101))) {
+        return TestResult::Fail("dropping group removed replacement owner");
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "drivers/gpu/ih-navi22",
+    ih_navi22_group_isolates_overflow_and_revocation
+);
+
 fn ih_navi22_cancelled_waits_keep_route_and_terminal_errors_wake() -> TestResult {
     let (_pool, shared, handle) = fixture();
     enable(&shared, false).unwrap();

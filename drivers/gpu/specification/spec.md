@@ -12349,10 +12349,13 @@ HPD/DMUB-outbox and SMU11 thermal/CTF/MP1 ids.
 `TIME_STAMP_INT_ENABLE` for ME0 pipe 0 and MEC1 pipe 0 and `TRAP_ENABLE` on both
 SDMA engines, the sources Linux's fence driver arms with `amdgpu_irq_get` (the
 KIQ stays polled). `Stage::FenceInterrupts`, the final ColdBoot stage, runs it
-once every queue is verified, then subscribes to `GFX_EOP`, `SDMA0_TRAP` and
-`SDMA1_TRAP` and spawns one forwarder per source that calls
+with the queue routes subscribed before unmasking. One task handles `GFX_EOP`,
+`SDMA0_TRAP` through `SDMA3_TRAP`, and the three CP faults. Its sources share
+one vector registration and polling timer. Each retains its own bounded FIFO.
+The task visits ready sources round-robin and calls
 `amdgpu_fence_navi22::notify` for the decoded engine (`notify_all` on a
-terminal IH error). A subscription failure only logs; fences keep polling.
+terminal IH error). VCN/JPEG traps use a separate task with the same mailbox
+mechanism for sources newly claimed on start or resume. A subscription failure only logs; fences keep polling.
 The same stage enables `gfx_v10_0_late_init`'s CP error interrupts on the
 owned queues — `PRIV_REG_INT_ENABLE`, `OPCODE_ERROR_INT_ENABLE` and (GFX
 `CP_INT_CNTL_RING0` only) `PRIV_INSTR_INT_ENABLE`, beside the existing

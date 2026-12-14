@@ -2785,26 +2785,27 @@ pub fn interrupt_sources(status: Status) -> alloc::vec::Vec<crate::amdgpu_ih_nav
     }
     sources
 }
-/// Forward VCN/JPEG traps to fence waiters, one task per source, like the
+/// Forward VCN/JPEG traps to fence waiters with one IH waiter, like the
 /// kernel-queue router. Waits keep polling; interrupts only shorten them.
 pub fn route_interrupts(
     ih: &crate::amdgpu_ih_navi22::Handle,
     status: Status,
 ) -> Result<(), crate::amdgpu_ih_navi22::Error> {
-    let mut subscriptions = alloc::vec::Vec::new();
+    let mut subscriptions = ih.subscriptions();
+    let mut added = false;
     for from in interrupt_sources(status) {
-        match ih.subscribe(from) {
-            Ok(subscription) => subscriptions.push(subscription),
+        match subscriptions.add(from) {
+            Ok(()) => added = true,
             // Routed by an earlier start on this same IH: an s0ix resume keeps
             // the hub and its subscriptions, and that forwarder still delivers.
             Err(crate::amdgpu_ih_navi22::Error::Busy) => {}
             Err(error) => return Err(error),
         }
     }
-    for mut subscription in subscriptions {
+    if added {
         narf_scheduler::spawn(async move {
             loop {
-                match subscription.wait().await {
+                match subscriptions.wait().await {
                     Ok(iv) => {
                         if let Some(engine) = fence_engine(&iv) {
                             fence::notify(engine);

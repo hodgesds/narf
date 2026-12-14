@@ -1202,34 +1202,21 @@ impl Handle {
     /// Claim the only route for `source`. Subscribing before IH enable is
     /// allowed; a second live owner is `Busy`.
     pub fn subscribe(&self, source: Source) -> Result<Subscription, Error> {
-        let hub = self.0.hub();
-        hub.closed().map_err(Error::Closed)?;
-        let mut queue = VecDeque::new();
-        queue
-            .try_reserve_exact(QUEUE)
-            .map_err(|_| Error::Allocation)?;
-        let mut table = hub.table.lock();
-        if table.slots.iter().any(|s| s.source == source) {
-            return Err(Error::Busy);
-        }
-        if table.slots.len() >= SLOTS || table.slots.try_reserve(1).is_err() {
-            return Err(Error::Allocation);
-        }
+        let mut inbox = self.subscriptions();
+        inbox.add(source)?;
+        Ok(Subscription { source, inbox })
+    }
+    /// Sources serviced by the same task share a vector registration. Each
+    /// source keeps an independent bounded FIFO and can be revoked separately.
+    pub(crate) fn subscriptions(&self) -> Subscriptions {
+        let mut table = self.0.hub().table.lock();
         table.next += 1;
-        let generation = table.next;
-        table.slots.push(Slot {
-            source,
-            generation,
-            queue,
-            waker: None,
-            lost: 0,
-        });
-        drop(table);
-        Ok(Subscription {
+        Subscriptions {
             port: self.0.clone(),
-            source,
-            generation,
-        })
+            generation: table.next,
+            sources: 0,
+            cursor: 0,
+        }
     }
     /// Revoke the current owner of `source`; its waiter observes
     /// `Closed::Revoked` and never receives a later owner's IVs.
@@ -1264,15 +1251,14 @@ impl Handle {
 
 /// Generation-tagged ownership of one (client, src) route.
 pub struct Subscription {
-    port: Arc<dyn Port>,
     source: Source,
-    generation: u64,
+    inbox: Subscriptions,
 }
 impl core::fmt::Debug for Subscription {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         f.debug_struct("Subscription")
             .field("source", &self.source)
-            .field("generation", &self.generation)
+            .field("generation", &self.generation())
             .finish_non_exhaustive()
     }
 }
@@ -1281,31 +1267,98 @@ impl Subscription {
         self.source
     }
     pub fn generation(&self) -> u64 {
-        self.generation
+        self.inbox.generation
     }
     /// IVs dropped from this mailbox because it was full.
     pub fn lost(&self) -> u64 {
-        let table = self.port.hub().table.lock();
+        let table = self.inbox.port.hub().table.lock();
         table
             .slots
             .iter()
-            .find(|s| s.generation == self.generation)
+            .find(|s| s.generation == self.generation())
             .map_or(0, |s| s.lost)
     }
-    fn pop(&self, waker: Option<&Waker>) -> Result<Option<Iv>, Closed> {
+    /// Queued IVs are delivered before a terminal error.
+    pub fn try_next(&mut self) -> Result<Option<Iv>, Closed> {
+        self.inbox.try_next()
+    }
+    /// Wait for this source's next IV.
+    pub fn wait(&mut self) -> Next<'_> {
+        self.inbox.wait()
+    }
+}
+
+pub(crate) struct Subscriptions {
+    port: Arc<dyn Port>,
+    generation: u64,
+    sources: usize,
+    cursor: usize,
+}
+impl Subscriptions {
+    pub(crate) fn add(&mut self, source: Source) -> Result<(), Error> {
+        let hub = self.port.hub();
+        let mut queue = VecDeque::new();
+        queue
+            .try_reserve_exact(QUEUE)
+            .map_err(|_| Error::Allocation)?;
+        let mut table = hub.table.lock();
+        hub.closed().map_err(Error::Closed)?;
+        if table.slots.iter().any(|s| s.source == source) {
+            return Err(Error::Busy);
+        }
+        if table.slots.len() >= SLOTS || table.slots.try_reserve(1).is_err() {
+            return Err(Error::Allocation);
+        }
+        if self.sources == 0 {
+            self.cursor = table.slots.len();
+        }
+        self.sources += 1;
+        table.slots.push(Slot {
+            source,
+            generation: self.generation,
+            queue,
+            waker: None,
+            lost: 0,
+        });
+        Ok(())
+    }
+
+    fn pop(&mut self, waker: Option<&Waker>) -> Result<Option<Iv>, Closed> {
         let mut table = self.port.hub().table.lock();
-        let slot = table
-            .slots
+        // Scan once under the same lock as dispatch and revoke. Rotate after
+        // delivery so a continuously full EOP FIFO cannot starve a CP fault.
+        let len = table.slots.len();
+        let start = self.cursor.min(len);
+        let (before, after) = table.slots.split_at_mut(start);
+        let slots = after
             .iter_mut()
-            .find(|s| s.generation == self.generation)
-            .ok_or(Closed::Revoked)?;
-        if let Some(iv) = slot.queue.pop_front() {
-            return Ok(Some(iv));
+            .enumerate()
+            .map(|(i, s)| (start + i, s))
+            .chain(before.iter_mut().enumerate());
+        let mut visited = 0;
+        for (index, slot) in slots {
+            if slot.generation != self.generation {
+                continue;
+            }
+            visited += 1;
+            if let Some(iv) = slot.queue.pop_front() {
+                self.cursor = index + usize::from(self.sources > 1);
+                return Ok(Some(iv));
+            }
+            if let Some(waker) = waker {
+                if !slot.waker.as_ref().is_some_and(|old| old.will_wake(waker)) {
+                    slot.waker = Some(waker.clone());
+                }
+            }
+            if visited == self.sources {
+                break;
+            }
         }
-        if let Some(waker) = waker {
-            slot.waker = Some(waker.clone());
+        if visited != 0 {
+            Ok(None)
+        } else {
+            Err(Closed::Revoked)
         }
-        Ok(None)
     }
     /// Queued IVs are delivered before a terminal error.
     pub fn try_next(&mut self) -> Result<Option<Iv>, Closed> {
@@ -1331,7 +1384,7 @@ impl Subscription {
         }
     }
 }
-impl Drop for Subscription {
+impl Drop for Subscriptions {
     fn drop(&mut self) {
         let mut table = self.port.hub().table.lock();
         table.slots.retain(|s| s.generation != self.generation);
@@ -1339,14 +1392,14 @@ impl Drop for Subscription {
 }
 #[must_use = "futures do nothing unless polled"]
 pub struct Next<'a> {
-    subscription: &'a mut Subscription,
+    subscription: &'a mut Subscriptions,
     timer: Option<narf_time::SleepUntil>,
     vector: Option<(u8, Waker)>,
 }
 impl core::fmt::Debug for Next<'_> {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         f.debug_struct("Next")
-            .field("subscription", &self.subscription)
+            .field("generation", &self.subscription.generation)
             .finish_non_exhaustive()
     }
 }
