@@ -664,9 +664,20 @@ pub fn unregister_netdev(nic: &Arc<AqNic>) {
     nic.ndev.registered.store(false, Ordering::Release);
 }
 
+/// Drop every queue's zero-copy TX pool (close/remove): pools are
+/// allocated when the queues start, so a closed or removed device
+/// must not retain them (lazy allocation); a reopen reallocates and
+/// republishes them.
+pub fn aq_ndev_free_tx_pools(nic: &AqNic) {
+    for slot in nic.ndev.tx_pools.lock().iter_mut() {
+        *slot = None;
+    }
+}
+
 /// `free_netdev`: drop the driver's halves of the IPC frame rings, so
 /// the TX pump and any ring consumer see the device closed.
 pub fn free_netdev(nic: &AqNic) {
+    aq_ndev_free_tx_pools(nic);
     drop(nic.ndev.tx_ipc_ring.lock().take());
     drop(nic.ndev.rx_mirror.lock().take());
     drop(nic.ndev.tx_pump.lock().take());
@@ -700,6 +711,7 @@ pub fn aq_ndev_close(nic: &Arc<AqNic>) -> AqResult {
     nic.ndev.running.store(false, Ordering::Release);
     let err = nic.aq_nic_stop();
     nic.aq_nic_deinit(true);
+    aq_ndev_free_tx_pools(nic);
     err
 }
 
