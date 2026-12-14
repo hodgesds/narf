@@ -53,6 +53,10 @@ pub mod battery_hook;
 /// `brcm,bcm2711-cprman`, Pi 4): the register-level clock
 /// provider Pi consumers resolve through the clock framework.
 pub mod bcm2835_cprman;
+/// BCM2835/BCM2711 DMA engine (`brcm,bcm2835-dma`, Pi 4):
+/// channel allocation from the tree's masks, scatter/cyclic
+/// control-block chains for paced peripherals (PCM/I2S next).
+pub mod bcm2835_dma;
 /// VideoCore mailbox + firmware property interface
 /// (`brcm,bcm2835-mbox`, Pi 4): framebuffer and firmware-clock
 /// tags over the property channel. Polling only; the firmware
@@ -333,6 +337,10 @@ pub fn register_initcalls() {
     // Stage::Device walk registers the provider before
     // PL011/I2C/SPI/SDHCI resolve their clocks.
     bcm2835_cprman::register_dt_driver();
+    // bcm2835-dma: claim the DMA engine node on DT boards
+    // (Pi 4); binds nothing where absent. Consumers claim
+    // channels through `bcm2835_dma::engine()`.
+    bcm2835_dma::register_dt_driver();
     narf_init::register(Stage::Subsys, "acpi-battery", || {
         battery::init();
         InitResult::Ok
