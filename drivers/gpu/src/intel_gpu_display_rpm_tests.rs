@@ -492,7 +492,13 @@ kernel_test_in!(
 /// (`DPM_FLAG_NO_DIRECT_COMPLETE`), and neither does a refused
 /// profile.
 fn smoke_display_rpm_direct_complete_integrated_display_only() -> TestResult {
-    assert!(direct_complete(Ok(Profile::Display), true, false, false, true));
+    assert!(direct_complete(
+        Ok(Profile::Display),
+        true,
+        false,
+        false,
+        true
+    ));
     assert!(
         !direct_complete(Ok(Profile::DisplayLess), true, false, false, true),
         "discrete: NO_DIRECT_COMPLETE"
