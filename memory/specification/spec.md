@@ -475,6 +475,22 @@ pub trait SwapBackend: Send + Sync {
 pub fn install_swap_backend<B: SwapBackend>(backend: B);
 /// Used by frame's explicit `zram` boot option until swapon(2) is available.
 pub fn install_default_swap_if_unset();
+/// zswap-first: a bounded compressed cache fronts a block swap tier.
+/// Writes compress into the pool until the accept threshold, then write
+/// through; `writeback_batch` bulk-demotes oldest cached pages to the
+/// block tier under unchanged slot identity. Single-page fault-in reads
+/// pool-first, then the block tier. Tunables mirror Linux
+/// `/sys/module/zswap/parameters/` (`enabled`, `max_pool_percent`,
+/// `accept_threshold_percent`, `compressor`, `shrinker_enabled`,
+/// `exclusive_loads`).
+pub struct ZswapBackend<B: SwapBackend> { /* … */ }
+impl<B: SwapBackend> ZswapBackend<B> {
+    pub fn new(block: B, ram_pages: usize) -> Self;
+    pub fn writeback_batch(&self, max_pages: usize) -> usize;
+    pub fn sysfs_parameter(&self, name: &str) -> Option<String>;
+    pub fn set_sysfs_parameter(&self, name: &str, value: &str)
+        -> Result<(), SwapError>;
+}
 #[cfg(target_arch = "x86_64")]
 pub struct SwapVictim { pub pml4_phys: PhysAddr, pub virt: VirtAddr }
 #[cfg(target_arch = "x86_64")]
