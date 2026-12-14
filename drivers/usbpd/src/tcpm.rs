@@ -46,7 +46,7 @@ use narf_usbpd::message::{
     EprModeAction, EprModeDataObject, FixedRdo, Header, PowerRole, ProgrammableRdo, SourcePdo,
     SpecRev,
 };
-use narf_usbpd::tcpc::{CcState, CcStatus, PortRole, Tcpc, TcpcError};
+use narf_usbpd::tcpc::{CcState, CcStatus, PortRole, Tcpc, TcpcError, VconnPin};
 use narf_usbpd::tcpm::{Contract, SinkPort, SinkState, StepOutcome};
 use narf_usbpd::UsbPd;
 
@@ -847,10 +847,14 @@ impl SourcePort {
     }
 
     fn step_pr_swap_transition_to_off(&self) -> Result<SourceStepOutcome, SourceError> {
-        // §8.3.3.4.6: turn Vbus off (chip-managed) then send PS_RDY.
-        // The TCPC trait doesn't expose a Vbus enable today — Stage 2
-        // hands that to the chip-level driver. We emit PS_RDY so the
-        // partner knows our rail is down.
+        // §8.3.3.4.6: turn Vbus off, then send PS_RDY. A chip with
+        // no VBUS switch (`Unsupported`, e.g. FUSB302 board FETs)
+        // leaves the rail to the board; a bus error fails the step
+        // before PS_RDY claims the rail is down.
+        match self.tcpc.set_vbus(false, false) {
+            Ok(()) | Err(TcpcError::Unsupported) => {}
+            Err(e) => return Err(SourceError::Tcpc(e)),
+        }
         self.send_control(CtrlMsg::PsRdy)?;
         self.set_state(SourceState::PrSwapSourceOff);
         Ok(SourceStepOutcome::Advanced(SourceState::PrSwapSourceOff))
@@ -988,9 +992,26 @@ impl SourcePort {
         }
     }
 
+    /// Drive VCONN on the non-CC pin. A chip that cannot
+    /// (`Unsupported`: firmware-mediated) keeps the software flag
+    /// only; a bus error fails the swap step.
+    fn drive_vconn(&self, enable: bool) -> Result<(), SourceError> {
+        let pin = self
+            .tcpc
+            .cc_status()
+            .ok()
+            .and_then(VconnPin::from_cc_status)
+            .unwrap_or(VconnPin::Cc2);
+        match self.tcpc.set_vconn(enable, pin) {
+            Ok(()) | Err(TcpcError::Unsupported) => Ok(()),
+            Err(e) => Err(SourceError::Tcpc(e)),
+        }
+    }
+
     fn step_vconn_swap_start(&self) -> Result<SourceStepOutcome, SourceError> {
-        // We are now the VConn supplier; emit PS_RDY so the partner
-        // can finish turning theirs off.
+        // We are now the VConn supplier: drive the pin, then emit
+        // PS_RDY so the partner can finish turning theirs off.
+        self.drive_vconn(true)?;
         self.send_control(CtrlMsg::PsRdy)?;
         self.is_vconn_supplier.store(1, Ordering::Release);
         self.set_state(SourceState::Ready);
@@ -1012,6 +1033,7 @@ impl SourcePort {
         if CtrlMsg::from_u8(h.msg_type) != Some(CtrlMsg::PsRdy) {
             return Err(SourceError::Protocol);
         }
+        self.drive_vconn(false)?;
         self.is_vconn_supplier.store(0, Ordering::Release);
         self.set_state(SourceState::Ready);
         Ok(SourceStepOutcome::VconnSwapped {
@@ -1388,7 +1410,7 @@ pub(crate) mod tests {
         AvsRdo, BistDataObject, BistMode, CtrlMsg, DataMsg, DataRole, EprEnterFailedReason,
         EprModeAction, EprModeDataObject, FixedRdo, Header, PowerRole, ProgrammableRdo, SpecRev,
     };
-    use narf_usbpd::tcpc::{CcState, CcStatus, PortRole, Tcpc, TcpcError};
+    use narf_usbpd::tcpc::{CcState, CcStatus, PortRole, Tcpc, TcpcError, VconnPin};
 
     #[derive(Debug)]
     struct FakeChip {
@@ -1396,6 +1418,8 @@ pub(crate) mod tests {
         cc: IrqSafeSpinLock<CcStatus>,
         tx: IrqSafeSpinLock<Vec<Vec<u8>>>,
         rx: IrqSafeSpinLock<Vec<Vec<u8>>>,
+        vconn: IrqSafeSpinLock<Vec<(bool, VconnPin)>>,
+        vbus: IrqSafeSpinLock<Vec<(bool, bool)>>,
     }
 
     impl FakeChip {
@@ -1405,7 +1429,12 @@ pub(crate) mod tests {
                 cc: IrqSafeSpinLock::new(cc),
                 tx: IrqSafeSpinLock::new(Vec::new()),
                 rx: IrqSafeSpinLock::new(Vec::new()),
+                vconn: IrqSafeSpinLock::new(Vec::new()),
+                vbus: IrqSafeSpinLock::new(Vec::new()),
             }
+        }
+        fn vconn_calls(&self) -> Vec<(bool, VconnPin)> {
+            self.vconn.lock().clone()
         }
         fn enqueue_rx(&self, b: Vec<u8>) {
             self.rx.lock().push(b);
@@ -1440,6 +1469,14 @@ pub(crate) mod tests {
             Ok(q.remove(0))
         }
         fn hard_reset(&self) -> Result<(), TcpcError> {
+            Ok(())
+        }
+        fn set_vconn(&self, enable: bool, pin: VconnPin) -> Result<(), TcpcError> {
+            self.vconn.lock().push((enable, pin));
+            Ok(())
+        }
+        fn set_vbus(&self, source: bool, sink: bool) -> Result<(), TcpcError> {
+            self.vbus.lock().push((source, sink));
             Ok(())
         }
     }
@@ -2348,6 +2385,11 @@ pub(crate) mod tests {
             } => {
                 if port.is_vconn_supplier() {
                     return TestResult::Fail("is_vconn_supplier should be false");
+                }
+                // The swap drove the pin off, not just the flag:
+                // CC1 is active (Rd), so VCONN is CC2.
+                if chip.vconn_calls() != alloc::vec![(false, VconnPin::Cc2)] {
+                    return TestResult::Fail("VConn swap did not drive VCONN off CC2");
                 }
                 TestResult::Pass
             }
