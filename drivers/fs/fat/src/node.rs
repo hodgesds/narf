@@ -121,6 +121,14 @@ struct DirectoryScanner<B: BlockDevice> {
     lfn_buffer: [u16; 256],
     lfn_len: usize,
     lfn_checksum: u8,
+    /// Slots of the LFN run being reassembled, and of the run that
+    /// preceded the entry `next` returned last (#3687): unlink /
+    /// rmdir / rename must tombstone the whole run, not just the SFN.
+    lfn_run: Vec<(u64, usize)>,
+    last_lfn_run: Vec<(u64, usize)>,
+    /// Cluster hops taken; a torn FAT can make a directory chain
+    /// cyclic, and an unbounded walk would hang lookup/readdir.
+    cluster_hops: u32,
     /// Byte offset in the directory of the next slot to examine; just past
     /// the short entry of the entry [`Self::next`] returned last.
     pos: u64,
@@ -137,6 +145,9 @@ impl<B: BlockDevice + 'static> DirectoryScanner<B> {
             lfn_buffer: [0; 256],
             lfn_len: 0,
             lfn_checksum: 0,
+            lfn_run: Vec::new(),
+            last_lfn_run: Vec::new(),
+            cluster_hops: 0,
             pos: 0,
         }
     }
@@ -153,6 +164,9 @@ impl<B: BlockDevice + 'static> DirectoryScanner<B> {
             // holding `pos`.
             let mut hops = pos / cluster_bytes;
             within = pos % cluster_bytes;
+            if hops > u64::from(self.volume.total_data_clusters()) + 2 {
+                return Err(FsError::Io(narf_block::BlockError::IOError));
+            }
             while hops > 0 {
                 match self.volume.next_cluster(cluster).await? {
                     super::fat::FatEntry::Next(next) => cluster = next,
@@ -178,6 +192,10 @@ impl<B: BlockDevice + 'static> DirectoryScanner<B> {
     /// See [`Self::pos`].
     fn pos(&self) -> u64 {
         self.pos
+    }
+
+    fn last_lfn_run(&self) -> &[(u64, usize)] {
+        &self.last_lfn_run
     }
 
     /// LBA of the sector currently being scanned.
@@ -233,6 +251,7 @@ impl<B: BlockDevice + 'static> DirectoryScanner<B> {
                 self.pos += DIR_ENTRY_SIZE as u64;
                 if entry.is_free() {
                     self.lfn_len = 0;
+                    self.lfn_run.clear();
                     self.entry_in_sector += 1;
                     continue;
                 }
@@ -243,9 +262,12 @@ impl<B: BlockDevice + 'static> DirectoryScanner<B> {
                     if is_last {
                         self.lfn_len = 0;
                         self.lfn_checksum = lfn.chksum;
+                        self.lfn_run.clear();
                     } else if lfn.chksum != self.lfn_checksum {
                         self.lfn_len = 0;
+                        self.lfn_run.clear();
                     }
+                    self.lfn_run.push((lba, offset));
 
                     let index = (ord & !LFN_ENTRY_LAST_MASK) as usize;
                     if index > 0 && index <= 20 {
@@ -260,6 +282,7 @@ impl<B: BlockDevice + 'static> DirectoryScanner<B> {
                 }
                 if (entry.attr & attr::VOLUME_ID) != 0 {
                     self.lfn_len = 0;
+                    self.lfn_run.clear();
                     self.entry_in_sector += 1;
                     continue;
                 }
@@ -270,6 +293,13 @@ impl<B: BlockDevice + 'static> DirectoryScanner<B> {
                         String::from_utf16_lossy(&self.lfn_buffer[..self.lfn_len])
                     } else {
                         sfn_to_string(&entry.name)
+                    };
+                self.last_lfn_run =
+                    if self.lfn_len > 0 && calculate_checksum(&entry.name) == self.lfn_checksum {
+                        core::mem::take(&mut self.lfn_run)
+                    } else {
+                        self.lfn_run.clear();
+                        Vec::new()
                     };
                 self.lfn_len = 0;
                 self.entry_in_sector += 1;
@@ -284,6 +314,10 @@ impl<B: BlockDevice + 'static> DirectoryScanner<B> {
                     self.sector_in_cluster = 0;
                     match self.volume.next_cluster(cluster).await? {
                         super::fat::FatEntry::Next(next) => {
+                            self.cluster_hops += 1;
+                            if self.cluster_hops > self.volume.total_data_clusters() + 2 {
+                                return Err(FsError::Io(narf_block::BlockError::IOError));
+                            }
                             self.current_cluster = Some(next);
                         }
                         _ => self.current_cluster = None,
@@ -1181,6 +1215,10 @@ impl<B: BlockDevice + 'static> FatNode<B> {
                     scanner.sector_in_cluster = 0;
                     match self.volume.next_cluster(cluster).await? {
                         super::fat::FatEntry::Next(next) => {
+                            scanner.cluster_hops += 1;
+                            if scanner.cluster_hops > self.volume.total_data_clusters() + 2 {
+                                return Err(FsError::Io(narf_block::BlockError::IOError));
+                            }
                             scanner.current_cluster = Some(next);
                         }
                         super::fat::FatEntry::EndOfChain => {
@@ -1236,6 +1274,24 @@ impl<B: BlockDevice + 'static> FatNode<B> {
         self.volume.read_sector(lba, &mut sector).await?;
         sector[offset] = 0xE5;
         self.volume.write_sector(lba, &sector).await
+    }
+
+    /// Tombstone a whole entry: SFN first (a crash then leaves
+    /// orphan LFNs, never a live nameless SFN), then its LFN run
+    /// (#3687). Previously only the SFN was marked, leaking the LFN
+    /// slots forever and risking a wrong-name resurrection when a
+    /// later SFN with a matching checksum landed after the orphans.
+    async fn tombstone_entry(
+        &self,
+        lba: u64,
+        offset: usize,
+        lfn_run: &[(u64, usize)],
+    ) -> Result<(), FsError> {
+        self.tombstone_slot(lba, offset).await?;
+        for &(l, o) in lfn_run.iter().rev() {
+            self.tombstone_slot(l, o).await?;
+        }
+        Ok(())
     }
 
     /// Free the cluster chain starting at `start` and write the FAT back.
@@ -1827,7 +1883,8 @@ impl<B: BlockDevice + 'static> DirOps for FatNode<B> {
                     if entry.is_directory() {
                         return Err(FsError::InvalidPath);
                     }
-                    self.tombstone_slot(lba, offset).await?;
+                    let lfn_run = scanner.last_lfn_run().to_vec();
+                    self.tombstone_entry(lba, offset, &lfn_run).await?;
                     // The chain is about to be freed under any node
                     // still holding this file open: its retained
                     // cache pages no longer describe what a read
@@ -1866,7 +1923,8 @@ impl<B: BlockDevice + 'static> DirOps for FatNode<B> {
                             return Err(FsError::Busy);
                         }
                     }
-                    self.tombstone_slot(lba, offset).await?;
+                    let lfn_run = scanner.last_lfn_run().to_vec();
+                    self.tombstone_entry(lba, offset, &lfn_run).await?;
                     // The directory's entry is gone: detach its
                     // locator like unlink does (#697).
                     self.volume.detach_entry_locator((lba, offset));
@@ -1892,11 +1950,11 @@ impl<B: BlockDevice + 'static> DirOps for FatNode<B> {
             let mut src = None;
             while let Some((n, entry, lba, offset)) = scanner.next().await? {
                 if n.eq_ignore_ascii_case(old_name) {
-                    src = Some((entry, lba, offset));
+                    src = Some((entry, lba, offset, scanner.last_lfn_run().to_vec()));
                     break;
                 }
             }
-            let (mut entry, old_lba, old_offset) = src.ok_or(FsError::NotFound)?;
+            let (mut entry, old_lba, old_offset, old_lfn_run) = src.ok_or(FsError::NotFound)?;
 
             // Verify destination doesn't already exist.
             let mut check = DirectoryScanner::new(self.volume.clone(), {
@@ -1930,7 +1988,8 @@ impl<B: BlockDevice + 'static> DirOps for FatNode<B> {
             let new_sfn_lba = new_lba + (sfn_byte_offset / lbs) as u64;
             let new_sfn_offset = sfn_byte_offset % lbs;
             self.write_dir_slots(new_lba, new_offset, &slots).await?;
-            self.tombstone_slot(old_lba, old_offset).await?;
+            self.tombstone_entry(old_lba, old_offset, &old_lfn_run)
+                .await?;
             // Occupant changes on both slots. The source slot is now
             // vacant: pages the moved file retained under it must not
             // validate against a later tenant, nor against the moved
