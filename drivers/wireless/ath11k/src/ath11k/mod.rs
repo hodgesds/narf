@@ -96,6 +96,7 @@ pub mod qrtr;
 pub mod qrtr_glink;
 pub mod runtime;
 pub mod rx_descriptor;
+pub mod stats_debugfs;
 pub mod tx_hdr;
 #[cfg(feature = "builtin")]
 pub mod tx_offload;

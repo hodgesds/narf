@@ -1253,6 +1253,9 @@ pub struct Rt<Io: RtIo, Irq: DpIrq, Q: RtQmi> {
     /// Radio-wide radar-detector record (shared with [`Shared`] so it and
     /// its `dfs_block_radar_events` switch survive recovery).
     radar: Arc<IrqSafeSpinLock<super::mac::diag::RadarDiagnostics>>,
+    /// Published Rt/Dp counter snapshot for the debugfs stats files
+    /// (`stats_debugfs`), retained by [`Shared`] across recovery.
+    stats_cell: super::stats_debugfs::StatsCell,
     /// `ar->thermal` (`ath11k_thermal_event_temperature` fills it).
     pub thermal: Thermal,
 }
@@ -1375,6 +1378,7 @@ impl<Io: RtIo, Irq: DpIrq, Q: RtQmi> Rt<Io, Irq, Q> {
             radar: Arc::new(IrqSafeSpinLock::new(
                 super::mac::diag::RadarDiagnostics::default(),
             )),
+            stats_cell: super::stats_debugfs::new_cell(),
             thermal: Thermal::default(),
         }
     }
@@ -2020,6 +2024,16 @@ impl<Io: RtIo, Irq: DpIrq, Q: RtQmi> Rt<Io, Irq, Q> {
         }
     }
 
+    /// Publish the counter pair the debugfs stats files render
+    /// (`stats_debugfs`): the read side cannot take this runtime's
+    /// async mutex, so each pass leaves a snapshot behind.
+    fn publish_stats(&self) {
+        *self.stats_cell.lock() = super::stats_debugfs::StatsSnapshot {
+            rt: self.stats,
+            dp: self.dp.stats.clone(),
+        };
+    }
+
     /// One service pass: the CE tasklet work (+ HTC / WMI / HTT
     /// routing), every DP ext group's NAPI poll (the interrupting ones
     /// first counted, all of them polled — the poll fallback), the DP
@@ -2034,6 +2048,7 @@ impl<Io: RtIo, Irq: DpIrq, Q: RtQmi> Rt<Io, Irq, Q> {
             // Linux stopped CE/DP shadow timers and disabled their IRQs
             // before entering M3.  Do not let NARF's poll fallback turn a
             // quiet WoW transport back into regular MMIO traffic.
+            self.publish_stats();
             return;
         }
         let now = self.now_ms();
@@ -2167,6 +2182,7 @@ impl<Io: RtIo, Irq: DpIrq, Q: RtQmi> Rt<Io, Irq, Q> {
             }
             self.qmi_service_at = now + QMI_SERVICE_MS;
         }
+        self.publish_stats();
     }
 
     /// The software half of Linux's `ath11k_ce_stop_shadow_timers` +
@@ -3183,6 +3199,8 @@ pub struct Shared<Io: RtIo, Irq: DpIrq, Q: RtQmi> {
     tx_power_requested: AtomicBool,
     tx_power_stats: Arc<IrqSafeSpinLock<super::fw_stats::State>>,
     radar: Arc<IrqSafeSpinLock<super::mac::diag::RadarDiagnostics>>,
+    /// Debugfs stats snapshot cell (see [`Rt::publish_stats`]).
+    stats_cell: super::stats_debugfs::StatsCell,
     /// Desired pdev chain masks selected through `NL80211_CMD_SET_WIPHY`.
     /// They outlive WMI restart so every freshly-created MAC derives the
     /// same HT/VHT/HE NSS policy before it adds a vdev.
@@ -3249,6 +3267,11 @@ impl<Io: RtIo, Irq: DpIrq, Q: RtQmi> Shared<Io, Irq, Q> {
         let wmi_send_ms = rt.core.cfg.wmi_send_ms;
         let tx_power_stats = rt.tx_power_stats.clone();
         let radar = rt.radar.clone();
+        let stats_cell = rt.stats_cell.clone();
+        #[cfg(feature = "builtin")]
+        if let Some(name) = rt.core.qmi.debugfs_name() {
+            super::stats_debugfs::register(&name, stats_cell.clone());
+        }
         // Reserve the final allocation before constructing the large
         // runtime and vdev bookkeeping; avoid Arc::new's value temporary.
         let mut shared = Arc::<Self>::new_uninit();
@@ -3277,6 +3300,7 @@ impl<Io: RtIo, Irq: DpIrq, Q: RtQmi> Shared<Io, Irq, Q> {
             tx_power_requested: AtomicBool::new(false),
             tx_power_stats,
             radar,
+            stats_cell,
             antenna_config: IrqSafeSpinLock::new(None),
             antenna_programmed_generation: AtomicU32::new(0),
             rts_config: IrqSafeSpinLock::new((RTS_THRESHOLD_OFF, 0)),
@@ -3297,6 +3321,12 @@ impl<Io: RtIo, Irq: DpIrq, Q: RtQmi> Shared<Io, Irq, Q> {
     /// A recovery failed; nothing will bring the device back.
     pub fn is_dead(&self) -> bool {
         self.dead.load(Ordering::Acquire)
+    }
+
+    /// The latest published Rt/Dp counter snapshot (what the debugfs
+    /// `soc_dp_stats` / `rt_stats` files render).
+    pub fn stats_snapshot(&self) -> super::stats_debugfs::StatsSnapshot {
+        self.stats_cell.lock().clone()
     }
 
     /// Reserve one free WCN6855 WMI vdev id for a newly-created netdev.
@@ -4188,6 +4218,7 @@ impl<Io: RtIo, Irq: DpIrq, Q: RtQmi> Shared<Io, Irq, Q> {
         self.tx_power_stats.lock().reset();
         rt.tx_power_stats = self.tx_power_stats.clone();
         rt.radar = self.radar.clone();
+        rt.stats_cell = self.stats_cell.clone();
         // mac80211's queues (still stopped for the driver) and the
         // statuses not yet reported survive the restart.  Keep that state
         // per vdev so a restart cannot deliver vdev 1's requested-TX
