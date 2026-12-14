@@ -55,7 +55,10 @@ point.**
   (0x08) with the Enter_USB Data Object codec (§6.4.9): USB mode,
   DRD flags, cable speed/type/current, PCIe/DP/TBT3/host-present
   flags, strict on reserved field values.
-- **`tcpc`** — `Tcpc` trait: `set_role`, `cc_status`, `transmit`,
+- **`tcpc`** — `Tcpc` trait: `set_role`, `cc_status`, `set_vbus`,
+  `set_vconn(enable, VconnPin)`, `set_current_limit`, `poll_alert`
+  (default `Unsupported` for chips without the switch or surface),
+  `transmit`,
   `receive`, `hard_reset`. CcState/PortRole enums. SOP*-targeted
   I/O via `transmit_sop` / `receive_sop` plus `SopTarget` (Sop /
   SopPrime / SopDoublePrime); the defaults delegate SOP to
