@@ -160,6 +160,45 @@ pub(crate) fn is_connac3(info: RadioInfo) -> bool {
     info.chip_id == 0x7925
 }
 
+/// AP MLD MAC from a Basic Multi-Link element in a management
+/// frame's information elements, if present and well-formed.
+///
+/// Linux layout (`include/linux/ieee80211.h`): the element is
+/// `WLAN_EID_EXTENSION` (255) with extension id
+/// `WLAN_EID_EXT_EHT_MULTI_LINK` (107), then
+/// `ieee80211_multi_link_elem { __le16 control; u8 variable[] }`
+/// where `control & IEEE80211_ML_CONTROL_TYPE (0x0007)` is
+/// `IEEE80211_ML_CONTROL_TYPE_BASIC` (0), then
+/// `ieee80211_mle_basic_common_info { u8 len; u8 mld_mac_addr[6];
+/// u8 variable[] }`. This is the address upstream writes as
+/// `sta->addr` in `sta_rec_mld` (`mt7925/mcu.c:1927`); mac80211
+/// likewise checks the association response's Basic MLE
+/// `mld_mac_addr` against the AP MLD address. A truncated or
+/// non-Basic element, or a common-info length under the fixed
+/// 7 bytes (`len` + MAC), yields `None` — never a partial MAC.
+pub(crate) fn basic_mle_ap_mld_mac(ies: &[u8]) -> Option<[u8; 6]> {
+    let mut rest = ies;
+    while rest.len() >= 2 {
+        let (id, len) = (rest[0], usize::from(rest[1]));
+        let body = rest.get(2..2 + len)?;
+        if id == 255 && body.first() == Some(&107) {
+            let control = u16::from_le_bytes([*body.get(1)?, *body.get(2)?]);
+            if control & 0x0007 != 0 {
+                return None;
+            }
+            let common_len = usize::from(*body.get(3)?);
+            if common_len < 7 || 3 + common_len > body.len() {
+                return None;
+            }
+            let mut mac = [0u8; 6];
+            mac.copy_from_slice(body.get(4..10)?);
+            return Some(mac);
+        }
+        rest = &rest[2 + len..];
+    }
+    None
+}
+
 /// BSS slot time in µs for a UNI BSS record (upstream
 /// `phy->slottime`): 20 (long slot) on 2.4 GHz, 9 (short slot) on
 /// 5/6 GHz. NARF does not model short-slot negotiation, so the
@@ -363,6 +402,7 @@ struct MldLinkState {
 #[derive(Clone, Debug)]
 pub struct MldStation {
     own_mac: [u8; 6],
+    peer_mld_mac: Option<[u8; 6]>,
     primary: MldLinkState,
     secondary: Option<MldLinkState>,
     eml: EmlCaps,
@@ -375,6 +415,7 @@ impl MldStation {
     pub(crate) fn new(primary: Link, own_mac: [u8; 6]) -> Self {
         Self {
             own_mac,
+            peer_mld_mac: None,
             primary: MldLinkState {
                 link: primary,
                 state: LinkState::Idle,
@@ -392,13 +433,27 @@ impl MldStation {
         Link::new(Vif::new(vif_index)?, peer_wcid)
     }
 
+    /// Record the peer AP MLD MAC parsed from the association
+    /// response / beacon Basic Multi-Link element
+    /// ([`basic_mle_ap_mld_mac`]). Until set, the MLD TLV falls
+    /// back to the own MLD MAC (the pre-parser behaviour).
+    pub(crate) fn set_peer_mld_mac(&mut self, mac: [u8; 6]) {
+        self.peer_mld_mac = Some(mac);
+    }
+
+    /// The MAC the MLD TLV carries: the peer AP MLD address
+    /// once known, else the own MLD MAC.
+    fn mld_tlv_mac(&self) -> [u8; 6] {
+        self.peer_mld_mac.unwrap_or(self.own_mac)
+    }
+
     /// The station's `MldLinks` for a station update: `None`
     /// while single-link (not an MLD vif — no MLD TLVs),
     /// `Some` with both links once a secondary is active.
     pub(crate) fn links(&self) -> Option<MldLinks> {
         let secondary = self.secondary.filter(|s| s.state != LinkState::Idle)?;
         Some(MldLinks {
-            own_mac: self.own_mac,
+            own_mac: self.mld_tlv_mac(),
             primary: MldLink {
                 wcid_idx: u16::from(self.primary.link.peer()),
                 bss_idx: self.primary.link.bss(),
@@ -544,7 +599,7 @@ impl MldStation {
         }
         let links = if new_secondary {
             Some(MldLinks {
-                own_mac: self.own_mac,
+                own_mac: self.mld_tlv_mac(),
                 primary: MldLink {
                     wcid_idx: u16::from(self.primary.link.peer()),
                     bss_idx: self.primary.link.bss(),

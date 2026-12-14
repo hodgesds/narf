@@ -820,3 +820,59 @@ fn mt76_mlo_eml_fail_closed() -> TestResult {
     TestResult::Pass
 }
 kernel_test_in!("drivers/wireless/mt7921/mlo", mt76_mlo_eml_fail_closed);
+
+fn mt76_mlo_basic_mle_ap_mld_mac() -> TestResult {
+    // SSID IE, then Basic MLE: ext 107, control type 0 with
+    // LINK_ID presence (0x0010), common len 8, AP MLD MAC, link id.
+    let peer: [u8; 6] = [2, 0, 0, 0, 0, 0x60];
+    let mut ies = alloc::vec![0u8, 3, b'a', b'b', b'c', 255, 12, 107, 0x10, 0x00, 8];
+    ies.extend_from_slice(&peer);
+    ies.push(1);
+    if basic_mle_ap_mld_mac(&ies) != Some(peer) {
+        return TestResult::Fail("Basic MLE AP MLD MAC not parsed");
+    }
+    // Non-Basic type, short common info, truncated element: None.
+    let mut bad = ies.clone();
+    bad[8] = 1;
+    if basic_mle_ap_mld_mac(&bad).is_some() {
+        return TestResult::Fail("non-Basic MLE accepted");
+    }
+    let mut short = ies.clone();
+    short[10] = 6;
+    if basic_mle_ap_mld_mac(&short).is_some() {
+        return TestResult::Fail("short MLE common info accepted");
+    }
+    if basic_mle_ap_mld_mac(&ies[..ies.len() - 2]).is_some() || basic_mle_ap_mld_mac(&[]).is_some()
+    {
+        return TestResult::Fail("truncated/absent MLE accepted");
+    }
+    // The joined station update's MLD TLV carries the peer AP
+    // MLD MAC (upstream sta->addr), not the own MLD MAC.
+    let plan = associated_plan();
+    let mut station = MldStation::new(Link::HOME, OWN);
+    station.set_peer_mld_mac(peer);
+    station
+        .add_link(
+            &plan,
+            Link::HOME,
+            AID,
+            true,
+            &bss(),
+            sec(),
+            he(&plan),
+            Some(rlm()),
+        )
+        .expect("primary add");
+    let secondary = MldStation::new_secondary_link(1, 2).expect("secondary link");
+    let messages = station
+        .join_secondary(&plan, secondary, AID, &bss(), sec(), he(&plan), Some(rlm()))
+        .expect("secondary join");
+    let Some(mld) = find_tlv(&messages[2].body, STA_REQ_HDR_SIZE, STA_REC_MLD) else {
+        return TestResult::Fail("joined STA update has no MLD TLV");
+    };
+    if mld.len() != STA_REC_MLD_TLV_SIZE || mld[4..10] != peer {
+        return TestResult::Fail("MLD TLV does not carry peer AP MLD MAC");
+    }
+    TestResult::Pass
+}
+kernel_test_in!("drivers/wireless/mt7921/mlo", mt76_mlo_basic_mle_ap_mld_mac);
