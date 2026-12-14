@@ -1005,6 +1005,44 @@ fn smoke_abi_signal_sigaltstack_neg() -> TestResult {
 const MIN_SIGSTKSZ_TEST: u64 = 8192;
 kernel_test_in!("syscall_abi", smoke_abi_signal_sigaltstack_neg);
 
+// SS_ONSTACK is output-only: Linux accepts it as an install ss_mode but
+// computes it on query from the current sp, so installing with
+// SS_ONSTACK and immediately querying reports flags 0 (not executing on
+// the altstack). Storing it verbatim made the query claim SS_ONSTACK
+// forever. SS_AUTODISARM, by contrast, round-trips.
+fn smoke_abi_signal_sigaltstack_onstack_not_stored() -> TestResult {
+    with_setup(|| {
+        const SS_ONSTACK: u32 = 1;
+        const SS_DISABLE: u32 = 2;
+        const SS_AUTODISARM: u32 = 1 << 31;
+        let mut stack = [0u8; MIN_SIGSTKSZ_TEST as usize];
+        let mut ss = [0u8; 24];
+        ss[0..8].copy_from_slice(&(stack.as_mut_ptr() as u64).to_ne_bytes());
+        ss[8..12].copy_from_slice(&(SS_ONSTACK | SS_AUTODISARM).to_ne_bytes());
+        ss[16..24].copy_from_slice(&MIN_SIGSTKSZ_TEST.to_ne_bytes());
+        if call(Syscall::Sigaltstack.raw(), a1(ss.as_ptr() as u64, 0)) != Some(0) {
+            return Err("sigaltstack install with SS_ONSTACK must succeed");
+        }
+        let mut old = [0u8; 24];
+        if call(Syscall::Sigaltstack.raw(), a1(0, old.as_mut_ptr() as u64)) != Some(0) {
+            return Err("sigaltstack query must succeed");
+        }
+        let flags = u32::from_ne_bytes(old[8..12].try_into().unwrap());
+        // Restore the disabled state for later tests.
+        let mut disable = [0u8; 24];
+        disable[8..12].copy_from_slice(&SS_DISABLE.to_ne_bytes());
+        let _ = call(Syscall::Sigaltstack.raw(), a1(disable.as_ptr() as u64, 0));
+        if flags != SS_AUTODISARM {
+            return Err("sigaltstack query must not report stored SS_ONSTACK");
+        }
+        Ok(())
+    })
+}
+kernel_test_in!(
+    "syscall_abi",
+    smoke_abi_signal_sigaltstack_onstack_not_stored
+);
+
 // ── Signalfd ────────────────────────────────────────────────────────
 // sys_signalfd(fd, mask, sizemask, flags): fd<0 → create a new
 // SignalFdFile, install into the fd table, return the new fd. fd>=0
