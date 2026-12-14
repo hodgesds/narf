@@ -735,16 +735,17 @@ pub const BUILTIN_PAYLOAD_MSG: &[u8] = b"narf-vmm: hello from guest\n";
 /// Bytes [`builtin_payload`] needs for `msg`.
 pub const fn builtin_payload_len(msg: &[u8]) -> usize {
     // mov edx, imm32 (5) + per byte mov al, imm8 / out dx, al
-    // (2 + 1) + vmmcall/vmcall (3) + hlt (1).
+    // (2 + 1) + vmmcall (3) + hlt (1).
     5 + msg.len() * 3 + 3 + 1
 }
 
 /// Assemble the built-in payload into `out`, returning its
 /// length: `mov edx, 0x3F8`, then per message byte
 /// `mov al, imm8; out dx, al`, then the hypercall instruction
-/// and `hlt`. `VMMCALL` (AMD) and `VMCALL` (Intel) share the
-/// encoding `0F 01 C1`; the vendor backend decides what it
-/// means, exactly as in the guest-side `kvm_pv` hypercall path.
+/// and `hlt`. The hypercall is AMD `VMMCALL` (`0F 01 D9`):
+/// this payload targets the SVM backend, and `0F 01 C1` is
+/// Intel `VMCALL`, a different encoding — on SVM it is not a
+/// hypercall exit. A VMX payload variant would need `C1`.
 /// The code is valid in 32-bit protected mode and in long mode,
 /// matching [`payload_sregs`]. Returns `None` if `out` is
 /// too small.
@@ -760,7 +761,7 @@ pub fn builtin_payload(out: &mut [u8], msg: &[u8]) -> Option<usize> {
         out[i..i + 3].copy_from_slice(&[0xB0, byte, 0xEE]); // mov al, imm8; out dx, al
         i += 3;
     }
-    out[i..i + 3].copy_from_slice(&[0x0F, 0x01, 0xC1]); // vmmcall / vmcall
+    out[i..i + 3].copy_from_slice(&[0x0F, 0x01, 0xD9]); // vmmcall (AMD SVM)
     i += 3;
     out[i] = 0xF4; // hlt
     Some(len)
@@ -1041,7 +1042,7 @@ mod tests {
                 0xBA, 0xF8, 0x03, 0x00, 0x00, // mov edx, 0x3F8
                 0xB0, b'H', 0xEE, // mov al, 'H'; out dx, al
                 0xB0, b'i', 0xEE, // mov al, 'i'; out dx, al
-                0x0F, 0x01, 0xC1, // vmmcall / vmcall
+                0x0F, 0x01, 0xD9, // vmmcall (AMD SVM; VMCALL is 0F 01 C1)
                 0xF4, // hlt
             ]
         );

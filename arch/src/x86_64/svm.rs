@@ -2307,6 +2307,15 @@ pub fn dispatch_exit_with(
     vcpu: &mut Vcpu,
     in_memslot: &dyn Fn(u64) -> bool,
 ) -> Dispatch {
+    // Dispatch mutates VMCB state the guest resumes with
+    // (WRMSR EFER/PAT and other save fields, event
+    // injection, interrupt-window clear) without tracking
+    // which clean-bit groups it touched. Zero the clean
+    // bits up front so the next VMRUN reloads everything
+    // instead of trusting stale clean bits; callers that
+    // modify the VMCB after dispatch must do the same
+    // before re-entry (the KVM backend loop does).
+    vmcb.control.clean = 0;
     let exit_code = vmcb.control.exit_code;
     let info1 = vmcb.control.exit_info_1;
     let info2 = vmcb.control.exit_info_2;
@@ -2977,6 +2986,10 @@ pub mod tests {
         vmcb.control.event_inj = 0;
 
         // MSR write: FS_BASE canonical accepted, wild refused.
+        // Dispatch dirties the VMCB: clean bits must not
+        // survive it, or the next VMRUN may skip reloading
+        // the save state dispatch just changed.
+        vmcb.control.clean = u32::MAX;
         vmcb.control.exit_info_1 = 1; // write
         vcpu.regs.rcx = u64::from(guest_msr::FS_BASE);
         vmcb.save.rax = 0x1000;
@@ -2987,6 +3000,8 @@ pub mod tests {
         );
         let base = vmcb.save.fs.base;
         assert_eq!(base, 0x7FFF_0000_1000);
+        let clean = vmcb.control.clean;
+        assert_eq!(clean, 0, "dispatch must clear VMCB clean bits");
         vmcb.save.rax = 0;
         vcpu.regs.rdx = 0x0001_0000; // non-canonical
         assert_eq!(
@@ -3039,10 +3054,13 @@ pub mod tests {
         let ctl = vmcb.control.int_ctl;
         assert_ne!(ctl & int_ctl::V_IRQ, 0);
         vmcb.control.exit_code = 0x064;
+        vmcb.control.clean = u32::MAX;
         assert_eq!(
             dispatch_exit(&mut vmcb, &mut vcpu, &slot),
             Dispatch::Exit(Exit::InterruptWindow)
         );
+        let clean = vmcb.control.clean;
+        assert_eq!(clean, 0, "window clear must clear clean bits");
         let w = vmcb.control.intercepts;
         assert!(!intercept::is_set(&w, intercept::VINTR));
         let ctl = vmcb.control.int_ctl;
