@@ -2178,6 +2178,15 @@ impl<B: BlockDevice + 'static> BtrfsVolume<B> {
         // options keep the effective mode, so `show_options` stays truthful
         // across a remount that does not name it.
         let mut options = options;
+        // The stored options are what `show_options` renders, and Linux
+        // prints `commit=` only for a non-default interval: `commit=0`
+        // (the default) and `commit=30` itself store as no option.
+        if matches!(
+            options.commit_secs,
+            Some(0) | Some(crate::write::DEFAULT_COMMIT_INTERVAL_SECS)
+        ) {
+            options.commit_secs = None;
+        }
         if let Some(discard) = options.discard {
             self.core.set_discard_mode(discard);
         } else {

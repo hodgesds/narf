@@ -2165,13 +2165,14 @@ impl<B: BlockDevice + 'static> BtrfsVolume<B> {
             _ => {}
         }
         let current = self.mount_options();
+        // `btrfs_info_to_ctx`: a remount starts from the mounted options,
+        // so anything it does not name — `ssd` (asked for or
+        // device-derived), `commit=`, `compress=`, ... — stays in force
+        // and in `show_options` instead of silently dropping out of the
+        // rendering while the behaviour continues.
+        parsed.inherit_from(&current);
         parsed.subvol = current.subvol;
         parsed.read_only = self.is_read_only();
-        // `btrfs_info_to_ctx`: a remount starts from the mounted options, so
-        // `ssd` (asked for or device-derived) stays unless `nossd` is given.
-        parsed.ssd = parsed.ssd.or(current.ssd);
-        parsed.notreelog = parsed.notreelog.or(current.notreelog);
-        parsed.fatal_errors_panic = parsed.fatal_errors_panic.or(current.fatal_errors_panic);
         self.set_mount_options(parsed);
         Ok(())
     }
