@@ -432,9 +432,22 @@ pub(crate) fn firmware_name(chip: u32, version: u32, flavor: u32) -> Result<Stri
     ))
 }
 pub(crate) async fn read_identity(io: &impl MtkUsb, product: u16) -> Result<String, MtkError> {
-    let expected = u32::from(device_id(product).ok_or(MtkError::UnsupportedDevice)?);
+    // Linux btmtk trusts the chip-id register (0x70010200), not the
+    // USB PID: OEM MT7922 modules enumerate under module-vendor PIDs
+    // (issue #3748). A PID we know pins the expected chip (a mismatch
+    // is a misbound device); an unknown PID is accepted only when the
+    // register reports a chip firmware_name supports.
+    let expected = device_id(product).map(u32::from);
     let chip = read_register(io, 0x70010200).await?;
-    if chip != expected {
+    if expected.is_none() && !matches!(chip, 0x7922 | 0x7925 | 0x7961) {
+        use core::fmt::Write as _;
+        let _ = writeln!(
+            narf_console::Writer,
+            "  btusb-mtk: unsupported chip id {chip:#x} for product {product:#06x}"
+        );
+        return Err(MtkError::UnsupportedDevice);
+    }
+    if let Some(expected) = expected.filter(|&expected| chip != expected) {
         use core::fmt::Write as _;
         let _ = writeln!(
             narf_console::Writer,

@@ -108,6 +108,49 @@ kernel_test_in!(
     smoke_mtk_usb_alias_identity_and_firmware
 );
 
+/// #3748: OEM MT7922 modules (Linux btusb quirks_table IDs) route to
+/// MediaTek setup, and identity trusts the chip-id register when the
+/// USB PID is not a known chip alias — while an unknown PID reporting
+/// an unsupported chip is still refused before firmware access.
+fn smoke_mtk_oem_pid_chip_register_identity() -> TestResult {
+    use narf_bluetooth::btusb_quirks::{identify, Quirk};
+    for (vendor, product) in [
+        (0x13d3, 0x3585),
+        (0x13d3, 0x3610),
+        (0x0489, 0xe0d8),
+        (0x0489, 0xe170),
+    ] {
+        if identify(vendor, product) != Some(Quirk::MediaTek) {
+            return TestResult::Fail("OEM MT7922 ID bypassed MediaTek firmware setup");
+        }
+    }
+    let reads = vec![
+        (read_request(0x70010200), 0x7922u32.to_le_bytes().to_vec()),
+        (read_request(0x80021004), 0u32.to_le_bytes().to_vec()),
+        (read_request(0x70010020), 0u32.to_le_bytes().to_vec()),
+    ];
+    let io = Replay::new(reads);
+    if narf_scheduler::block_on_spin(read_identity(&io, 0x3610)).as_deref()
+        != Ok("mediatek/BT_RAM_CODE_MT7922_1_1_hdr.bin")
+    {
+        return TestResult::Fail("OEM PID did not select MT7922 firmware by chip register");
+    }
+    let io = Replay::new(vec![(
+        read_request(0x70010200),
+        0x7920u32.to_le_bytes().to_vec(),
+    )]);
+    if narf_scheduler::block_on_spin(read_identity(&io, 0x3610)) != Err(MtkError::UnsupportedDevice)
+        || !io.writes.lock().is_empty()
+    {
+        return TestResult::Fail("unknown PID with unsupported chip was not refused");
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "drivers/usb/btusb/mediatek",
+    smoke_mtk_oem_pid_chip_register_identity
+);
+
 fn smoke_mtk_usb_patch_then_protocol_enable() -> TestResult {
     let io = Replay::new(vec![
         (WMT_REPLY, Vec::new()),
