@@ -33,7 +33,16 @@ pub(crate) fn oom_badness(task: u64, space: &AddressSpace, total_pages: i64) -> 
     }
     let stats = space.memory_stats();
     let freed = stats.resident_pages + stats.swapped_pages + space.page_table_frames() as u64;
-    Some(freed as i64 + i64::from(adj) * (total_pages / 1000))
+    Some(oom_badness_points(freed, adj, total_pages))
+}
+
+/// Linux `mm/oom_kill.c::oom_badness`: `points += adj * totalpages / 1000`
+/// with the multiplication before the division, so a small machine
+/// (`total_pages < 1000`) or a small `adj` still biases selection instead
+/// of truncating to zero. Saturating: badness is a ranking, not accounting.
+fn oom_badness_points(freed_pages: u64, adj: i16, total_pages: i64) -> i64 {
+    let bias = i64::from(adj).saturating_mul(total_pages) / 1000;
+    (freed_pages as i64).saturating_add(bias)
 }
 
 /// The default NARF OOM policy: pick the resident user process with the
@@ -88,8 +97,13 @@ impl ProcessOomKiller {
             // a few MB of touched pages) dwarfed every genuine hog and the
             // same worker was killed on every pass. Linux's badness is
             // `get_mm_rss()` — resident pages — plus the adj bias.
-            let rss_pages = address_space.memory_stats().resident_pages as usize;
-            if rss_pages == 0 {
+            let stats = address_space.memory_stats();
+            let rss_pages = stats.resident_pages as usize;
+            // Linux badness counts swap too: a fully swapped-out hog
+            // still frees its swap slots (and page tables) when killed,
+            // so resident==0 alone does not exempt it. Only a task
+            // holding nothing at all is skipped.
+            if rss_pages == 0 && stats.swapped_pages == 0 {
                 return true;
             }
             // `None` for a task that opted out of the OOM killer.
@@ -172,4 +186,27 @@ impl OomKiller for ProcessOomKiller {
 /// boot, before user tasks run.
 pub fn install() {
     narf_memory::oom::register_oom_killer(&PROCESS_OOM_KILLER);
+}
+
+mod tests {
+    use super::*;
+    use narf_kernel_test::{kernel_test_in, TestResult};
+
+    fn smoke_oom_badness_adj_scaling() -> TestResult {
+        // Small machine: 500 total pages, adj +1000 must bias by the
+        // whole machine (500), not truncate via total/1000 == 0.
+        if oom_badness_points(10, 1000, 500) != 510 {
+            return TestResult::Fail("adj bias truncated on a small machine");
+        }
+        // Negative adj protects proportionally; adj 0 is pure footprint,
+        // including a swapped-only task (freed = swap pages).
+        if oom_badness_points(10, -500, 2000) != -990 {
+            return TestResult::Fail("negative adj bias wrong");
+        }
+        if oom_badness_points(42, 0, 2000) != 42 {
+            return TestResult::Fail("zero adj must be pure footprint");
+        }
+        TestResult::Pass
+    }
+    kernel_test_in!("userspace/oom", smoke_oom_badness_adj_scaling);
 }
