@@ -421,14 +421,6 @@ pub enum WolMagic {
 pub enum WolPmeReg {
     /// `Config1` bit 0 (`PMEnable`) — VER_02..06.
     Config1,
-    /// `Config2` bit 0, as the RTL8125/8126/8127 drivers program it.
-    ///
-    /// LINUX-GAP (8125 family, kept unchanged on purpose): Linux's
-    /// `__rtl8169_set_wol` sets `PME_SIGNAL`, which is `Config2` **bit 5**
-    /// (r8169_main.c:291), on VER_34, VER_37 and VER_39..LAST — the 8125
-    /// family included. The r8169 driver uses [`WolPmeReg::Config2PmeSignal`];
-    /// moving the 8125 drivers over is their change to make.
-    Config2,
     /// `Config2` bit 5 (`PME_SIGNAL`, "8168c and later") — Linux's PME
     /// register for VER_34, VER_37 and VER_39..LAST.
     Config2PmeSignal,
@@ -449,8 +441,7 @@ pub const CONFIG5_MWF: u8 = 1 << 5;
 pub const CONFIG5_BWF: u8 = 1 << 6;
 /// `Config5` LanWake enable bit.
 pub const CONFIG5_LANWAKE: u8 = 1 << 1;
-/// `Config1` PME enable (`PMEnable`, bit 0) — also the bit the
-/// [`WolPmeReg::Config2`] (8125-family) arm sets in `Config2`.
+/// `Config1` PME enable (`PMEnable`, bit 0).
 pub const CONFIG_PME_BIT: u8 = 1 << 0;
 /// `Config2` `PME_SIGNAL` (bit 5, r8169_main.c:291).
 pub const CONFIG2_PME_SIGNAL: u8 = 1 << 5;
@@ -534,7 +525,6 @@ pub unsafe fn apply_wol<R: RegFile>(
 
     let (reg, bit, do_pme) = match pme {
         WolPmeReg::Config1 => (REG_CONFIG1, CONFIG_PME_BIT, true),
-        WolPmeReg::Config2 => (REG_CONFIG2, CONFIG_PME_BIT, true),
         WolPmeReg::Config2PmeSignal => (REG_CONFIG2, CONFIG2_PME_SIGNAL, true),
         WolPmeReg::None => (REG_CONFIG1, 0, false),
     };
@@ -1912,7 +1902,7 @@ mod tests {
         let opts = WolOpts::PHY | WolOpts::MAGIC | WolOpts::UCAST | WolOpts::BCAST;
         let pending =
         // SAFETY: RegLog fixture — no hardware is touched.
-            unsafe { apply_wol(&mut regs, opts, WolMagic::Config3Bit, WolPmeReg::Config2) };
+            unsafe { apply_wol(&mut regs, opts, WolMagic::Config3Bit, WolPmeReg::Config2PmeSignal) };
         if pending != WolPendingMagic::None {
             return TestResult::Fail("Config3Bit magic must not leave a pending step");
         }
@@ -1928,7 +1918,7 @@ mod tests {
         }
         // Config2 PME set; Config1 untouched.
         match regs.last_write_to(REG_CONFIG2) {
-            Some(w) if w.value == CONFIG_PME_BIT as u32 => {}
+            Some(w) if w.value == CONFIG2_PME_SIGNAL as u32 => {}
             _ => return TestResult::Fail("Config2 did not get PME_SIGNAL"),
         }
         if regs.last_write_to(REG_CONFIG1).is_some() {
@@ -1942,7 +1932,7 @@ mod tests {
                 &mut regs2,
                 WolOpts::default(),
                 WolMagic::MacOcpC0b6,
-                WolPmeReg::Config2,
+                WolPmeReg::Config2PmeSignal,
             )
         };
         if pending2 != WolPendingMagic::MacOcpC0b6(false) {
@@ -2187,7 +2177,7 @@ mod tests {
         let mut regs = RegLog::new();
         let pending =
         // SAFETY: RegLog fixture — no hardware is touched.
-            unsafe { apply_wol(&mut regs, WolOpts::PHY | WolOpts::MAGIC, WolMagic::Eri0dc, WolPmeReg::Config2) };
+            unsafe { apply_wol(&mut regs, WolOpts::PHY | WolOpts::MAGIC, WolMagic::Eri0dc, WolPmeReg::Config2PmeSignal) };
         if pending != WolPendingMagic::Eri0dc(true) {
             return TestResult::Fail("Eri0dc magic-on step was not reported");
         }
@@ -2198,13 +2188,13 @@ mod tests {
         }
         // Config2 PME still programmed.
         match regs.last_write_to(REG_CONFIG2) {
-            Some(w) if w.value == CONFIG_PME_BIT as u32 => {}
+            Some(w) if w.value == CONFIG2_PME_SIGNAL as u32 => {}
             _ => return TestResult::Fail("Eri0dc Config2 must get PME_SIGNAL"),
         }
         let mut regs2 = RegLog::new();
         let pending2 =
         // SAFETY: RegLog fixture — no hardware is touched.
-            unsafe { apply_wol(&mut regs2, WolOpts::default(), WolMagic::Eri0dc, WolPmeReg::Config2) };
+            unsafe { apply_wol(&mut regs2, WolOpts::default(), WolMagic::Eri0dc, WolPmeReg::Config2PmeSignal) };
         if pending2 != WolPendingMagic::Eri0dc(false) {
             return TestResult::Fail("Eri0dc magic-off step was not reported");
         }

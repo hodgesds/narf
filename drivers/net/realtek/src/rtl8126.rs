@@ -1328,7 +1328,7 @@ impl Rtl8126Nic {
                 &mut regs,
                 opts,
                 crate::features::WolMagic::MacOcpC0b6,
-                crate::features::WolPmeReg::Config2,
+                crate::features::WolPmeReg::Config2PmeSignal,
             );
             self.mmio.write8(REG_9346CR, EEM_NORMAL);
             *self.wol_opts.lock() = opts;

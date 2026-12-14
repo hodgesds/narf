@@ -784,8 +784,8 @@ frame itself and builds its descriptors from the shared builders.
   is left pending there. On every 8168 evl-up part (VER_34..52
   except 39) the magic bit lives in ERI space (`MagicPacket_v2`,
   bit 16 at ERI 0x0dc) and r8169 sets PME through Config2
-  `PME_SIGNAL` (bit 5); the 8125 family still sets Config2 bit 0
-  (LINUX-GAP pinned in `features.rs`). r8169 re-applies the saved
+  `PME_SIGNAL` (bit 5), as does the 8125 family (Linux
+  `__rtl8169_set_wol`, VER_39..LAST). r8169 re-applies the saved
   options on resume and applies Linux's D3 PLL rule. The other wired families
   arm magic-packet WoL with their own driver-local surfaces
   (issue #792): igb programs WUC/WUFC/WUS (`set_wol_filters` +
