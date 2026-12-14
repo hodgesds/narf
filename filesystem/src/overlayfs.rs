@@ -38,6 +38,15 @@ fn whiteout_name(name: &str) -> String {
     value
 }
 
+/// Linux overlayfs's on-disk whiteout (`ovl_is_whiteout`): a character
+/// device with device number 0/0. NARF creates its own whiteouts as
+/// `.wh.` markers, but a layer produced by Linux — a docker overlay2
+/// diff directory, an extracted image layer — carries this form, and it
+/// must hide the name in every layer below it exactly as a marker does.
+fn is_linux_whiteout(file: &dyn FileOps) -> bool {
+    file.stat().mode.file_type == FileType::Special && file.rdev() == 0
+}
+
 fn valid_visible_name(name: &str) -> bool {
     !name.is_empty()
         && name != "."
@@ -373,11 +382,18 @@ impl OverlayDir {
         for layer in layers {
             let entries = layer.enumerate_async(0, usize::MAX).await?;
             let mut opaque = false;
-            for (name, _) in &entries {
+            for (name, file_type) in &entries {
                 if name == OPAQUE_MARKER {
                     opaque = true;
                 } else if let Some(target) = name.strip_prefix(WHITEOUT_PREFIX) {
                     hidden.insert(target.to_string());
+                } else if *file_type == FileType::Special
+                    && layer
+                        .lookup_async(name)
+                        .await
+                        .is_ok_and(|file| is_linux_whiteout(file.as_ref()))
+                {
+                    hidden.insert(name.clone());
                 }
             }
             for (name, file_type) in entries {
@@ -410,8 +426,13 @@ impl OverlayDir {
             if lower.lookup_dir_async(name).await.is_ok() {
                 return Some(LayerKind::Dir);
             }
-            if lower.lookup_async(name).await.is_ok() {
-                return Some(LayerKind::File);
+            if let Ok(file) = lower.lookup_async(name).await {
+                // A Linux whiteout is a deletion, not a positive entry.
+                return if is_linux_whiteout(file.as_ref()) {
+                    None
+                } else {
+                    Some(LayerKind::File)
+                };
             }
         }
         None
@@ -433,7 +454,11 @@ impl OverlayDir {
                 return Ok(None);
             }
             if let Some(file) = probe_file(lower.as_ref(), name)? {
-                return Ok(Some(file));
+                return Ok(if is_linux_whiteout(file.as_ref()) {
+                    None
+                } else {
+                    Some(file)
+                });
             }
         }
         Ok(None)
@@ -449,13 +474,29 @@ impl OverlayDir {
                 return Ok(None);
             }
             if let Some(file) = probe_file_async(lower.as_ref(), name).await? {
-                return Ok(Some(file));
+                return Ok(if is_linux_whiteout(file.as_ref()) {
+                    None
+                } else {
+                    Some(file)
+                });
             }
         }
         Ok(None)
     }
 
     async fn remove_whiteout(&self, upper: &dyn DirOps, name: &str) -> Result<(), FsError> {
+        // A Linux-format whiteout occupying the name itself must go too,
+        // or recreating the name in the upper layer is Busy.
+        if upper
+            .lookup_async(name)
+            .await
+            .is_ok_and(|file| is_linux_whiteout(file.as_ref()))
+        {
+            match upper.unlink(name).await {
+                Ok(()) | Err(FsError::NotFound) => {}
+                Err(error) => return Err(error),
+            }
+        }
         if has_whiteout(upper, name) {
             match upper.unlink(&whiteout_name(name)).await {
                 Ok(()) | Err(FsError::NotFound) => {}
@@ -475,7 +516,9 @@ impl OverlayDir {
     async fn copy_up_file(&self, name: &str) -> Result<Arc<dyn FileOps>, FsError> {
         if let Some(upper) = self.upper_dir() {
             if let Ok(file) = upper.lookup_async(name).await {
-                return Ok(file);
+                if !is_linux_whiteout(file.as_ref()) {
+                    return Ok(file);
+                }
             }
         }
         let lower = self
@@ -698,6 +741,9 @@ impl DirOps for OverlayDir {
         }
         if let Some(upper) = self.upper_dir() {
             if let Some(file) = probe_file(upper.as_ref(), name)? {
+                if is_linux_whiteout(file.as_ref()) {
+                    return Err(FsError::NotFound);
+                }
                 return Ok(file);
             }
             if probe_dir(upper.as_ref(), name)?.is_some() || probe_whiteout(upper.as_ref(), name)? {
@@ -726,6 +772,9 @@ impl DirOps for OverlayDir {
             }
             if let Some(upper) = self.upper_dir() {
                 if let Some(file) = probe_file_async(upper.as_ref(), name).await? {
+                    if is_linux_whiteout(file.as_ref()) {
+                        return Err(FsError::NotFound);
+                    }
                     return Ok(file);
                 }
                 if probe_dir_async(upper.as_ref(), name).await?.is_some()
@@ -802,11 +851,17 @@ impl DirOps for OverlayDir {
         for layer in layers {
             let entries = layer.enumerate(0, usize::MAX);
             let mut opaque = false;
-            for (name, _) in &entries {
+            for (name, file_type) in &entries {
                 if name == OPAQUE_MARKER {
                     opaque = true;
                 } else if let Some(target) = name.strip_prefix(WHITEOUT_PREFIX) {
                     hidden.insert(target.to_string());
+                } else if *file_type == FileType::Special
+                    && layer
+                        .lookup(name)
+                        .is_some_and(|file| is_linux_whiteout(file.as_ref()))
+                {
+                    hidden.insert(name.clone());
                 }
             }
             for (name, file_type) in entries {
