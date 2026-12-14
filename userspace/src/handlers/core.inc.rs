@@ -12546,6 +12546,16 @@ fn set_clear_child_tid_with_as(
     }
 }
 
+/// The `clear_child_tid` user address recorded for `task_id_raw`, or 0 when
+/// none is armed — `current->clear_child_tid` for `PR_GET_TID_ADDRESS`.
+pub(crate) fn clear_child_tid_of(task_id_raw: u64) -> u64 {
+    CLEAR_CHILD_TID
+        .lock()
+        .as_ref()
+        .and_then(|m| m.get(&task_id_raw).map(|e| e.uaddr))
+        .unwrap_or(0)
+}
+
 #[allow(dead_code)] // TODO(narf): unused — reserved for a not-yet-wired path
 fn take_clear_child_tid(task_id_raw: u64) -> Option<ClearChildTidEntry> {
     let mut g = CLEAR_CHILD_TID.lock();

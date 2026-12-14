@@ -430,6 +430,46 @@ pub(crate) fn sys_prctl(ctx: &mut dyn TrapContext) {
             );
             ctx.set_return(SyscallReturn::ok(slack));
         }
+        13 /* PR_GET_TIMING */ => {
+            // `kernel/sys.c` PR_GET_TIMING: `error = PR_TIMING_STATISTICAL;`
+            // (0) — the only timing mode Linux has ever reported here;
+            // PR_TIMING_TIMESTAMP (1) was never implemented on any arch.
+            ctx.set_return(SyscallReturn::ok(0));
+        }
+        14 /* PR_SET_TIMING */ => {
+            // `kernel/sys.c` PR_SET_TIMING:
+            //
+            //     if (arg2 != PR_TIMING_STATISTICAL) {
+            //             error = -EINVAL;
+            //             break;
+            //     }
+            //
+            // Accepting PR_TIMING_TIMESTAMP would tell a caller its
+            // timestamp-based accounting was armed when nothing changed.
+            if arg_a != 0 {
+                ctx.set_return(errno_ret(EINVAL));
+                return;
+            }
+            ctx.set_return(SyscallReturn::ok(0));
+        }
+        40 /* PR_GET_TID_ADDRESS */ => {
+            // `kernel/sys.c` PR_GET_TID_ADDRESS:
+            //
+            //     error = put_user(current->clear_child_tid,
+            //                      (int __user **)arg2);
+            //
+            // The pointer `set_tid_address`/CLONE_CHILD_CLEARTID armed, or
+            // NULL when none is. A bad out pointer is put_user's EFAULT.
+            let tidptr = clear_child_tid_of(task);
+            // SAFETY: `arg_a` is the user `int **` out pointer;
+            // copy_to_user range-validates it and SMAP-brackets the
+            // 8-byte write (a NULL/faulting pointer fails validation).
+            if unsafe { copy_to_user(arg_a, &tidptr.to_ne_bytes()) }.is_err() {
+                ctx.set_return(fail);
+                return;
+            }
+            ctx.set_return(SyscallReturn::ok(0));
+        }
         25 /* PR_GET_TSC */ => {
             // rdtsc is always enabled for user mode on NARF; report ON (1)
             // through the arg2 int pointer, matching Linux.
