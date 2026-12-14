@@ -1478,7 +1478,22 @@ fn smoke_aqc_life_remove_after_surprise_unplug() -> TestResult {
     let name = nic.ifname();
     narf_net::iface::set_link_state(name, true);
     let opened = crate::netdev::aq_ndev_admin_work(&nic).is_ok();
+    // Carrier up, then the function vanishes: an all-ones read latches
+    // hw.flags, and the next service pass must propagate it to the NIC
+    // flags, drop the carrier (TX-stop), end the service timer and
+    // touch no firmware mailbox.
+    crate::netdev::netif_carrier_on(&nic);
     dev.unplugged.store(true, Ordering::Release);
+    let _ = nic.lock().hw.read32(0);
+    FW_LOG.lock().clear();
+    let gen = nic.service_generation();
+    if nic.aq_nic_service_task(gen)
+        || crate::netdev::netif_carrier_ok(&nic)
+        || !nic.flags_test(crate::hw::AQ_NIC_FLAG_ERR_UNPLUG)
+        || !fw_log().is_empty()
+    {
+        return TestResult::Fail("service task did not propagate unplug / stop");
+    }
     FW_LOG.lock().clear();
     crate::pci::aq_pci_remove_nic(&nic);
     if !opened {

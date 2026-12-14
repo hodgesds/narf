@@ -1330,7 +1330,10 @@ unsafe fn aq_pci_map_mmio(device: &BusDevice) -> AqResult<narf_driver_runtime::M
 static CONTROLLERS: IrqSafeSpinLock<Vec<Arc<AqNic>>> = IrqSafeSpinLock::new(Vec::new());
 
 /// Bound (not removed). A suspended or shut-down function is detached
-/// but still bound.
+/// but still bound. The NIC-side unplug bit is set by
+/// `AqNic::sync_unplug` (service task / link ISR / TX path propagate
+/// the `hw.flags` latch); it is read here without the NIC lock, which
+/// the controller-table lock must not nest inside.
 fn is_live(n: &AqNic) -> bool {
     !n.removed.load(Ordering::Acquire) && !n.flags_test(crate::hw::AQ_NIC_FLAG_ERR_UNPLUG)
 }
