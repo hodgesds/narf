@@ -76,6 +76,47 @@ fn smoke_io_dma_alloc_coherent_masked() -> TestResult {
 }
 kernel_test_in!("io", smoke_io_dma_alloc_coherent_masked);
 
+fn smoke_io_dma_alloc_coherent_masked_unzeroed() -> TestResult {
+    // The unzeroed variant keeps the mask contract; contents are
+    // unspecified, so the fixture only checks the overwrite contract
+    // its callers rely on (write in full, read back) plus the mask.
+    use crate::{alloc_coherent_masked_unzeroed, free_coherent, IoError};
+    use narf_lib::id::DomainId;
+
+    const DMA32: u64 = 0xffff_ffff;
+    let mut buf = match alloc_coherent_masked_unzeroed(2048, DomainId::DRIVER_0, DMA32) {
+        Ok(b) => b,
+        Err(_) => return TestResult::Fail("DMA32 unzeroed allocation failed"),
+    };
+    if buf.dma_addr().raw() + buf.len() as u64 - 1 > DMA32 {
+        free_coherent(buf);
+        return TestResult::Fail("unzeroed buffer extends above the mask");
+    }
+    for (i, b) in buf.as_mut_slice().iter_mut().enumerate() {
+        *b = (i % 251) as u8;
+    }
+    let ok = buf
+        .as_slice()
+        .iter()
+        .enumerate()
+        .all(|(i, &b)| b == (i % 251) as u8);
+    free_coherent(buf);
+    if !ok {
+        return TestResult::Fail("unzeroed buffer overwrite did not read back");
+    }
+    // Negative: an unsatisfiable mask still fails, never falls back.
+    match alloc_coherent_masked_unzeroed(4096, DomainId::DRIVER_0, 0x000f_ffff) {
+        Err(IoError::NoMemory) => {}
+        Ok(b) => {
+            free_coherent(b);
+            return TestResult::Fail("unzeroed allocation ignored an unsatisfiable mask");
+        }
+        Err(_) => return TestResult::Fail("unsatisfiable mask returned the wrong error"),
+    }
+    TestResult::Pass
+}
+kernel_test_in!("io", smoke_io_dma_alloc_coherent_masked_unzeroed);
+
 fn smoke_io_dma_cap_bootstrap() -> TestResult {
     // Exercises Wave-2 cap table + Wave-3a DmaBuffer: bootstrap a
     // Cap<DmaBuffer, Write>, confirm it's live, revoke, confirm dead.

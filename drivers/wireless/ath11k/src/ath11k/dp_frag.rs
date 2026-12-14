@@ -574,8 +574,9 @@ impl Dp {
             | field_prep(RX_MSDU_START_INFO1_MSDU_LENGTH, len);
         skb[off..off + 4].copy_from_slice(&i1.to_le_bytes());
 
-        let mut mem =
-            DmaMem::alloc(skb.len(), DP_RX_BUFFER_ALIGN_SIZE as usize).map_err(|_| ENOMEM)?;
+        // Unzeroed: overwritten in full by the copy below.
+        let mut mem = DmaMem::alloc_unzeroed(skb.len(), DP_RX_BUFFER_ALIGN_SIZE as usize)
+            .map_err(|_| ENOMEM)?;
         mem.write_bytes(0, &skb);
         let paddr = mem.paddr();
         let rx_buf_rbm = self.cfg.hal_params.rx_buf_rbm;

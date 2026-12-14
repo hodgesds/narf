@@ -775,7 +775,7 @@ fn cache_invalidate(start: usize, end: usize) {
 }
 
 pub fn alloc_coherent(len: usize, domain: DomainId) -> Result<DmaBuffer, IoError> {
-    alloc_with(len, domain, Coherency::Coherent, None)
+    alloc_with(len, domain, Coherency::Coherent, None, true)
 }
 
 /// `alloc_coherent` for a device whose coherent DMA mask is `dma_mask`
@@ -796,7 +796,38 @@ pub fn alloc_coherent_masked(
     } else {
         Some(dma_mask)
     };
-    alloc_with(len, domain, Coherency::Coherent, mask)
+    alloc_with(len, domain, Coherency::Coherent, mask, true)
+}
+
+/// [`alloc_coherent_masked`] without the zero-fill: the contents are
+/// unspecified stale bytes from a previous tenant.
+///
+/// This is deliberately not Linux `dma_alloc_coherent`, which zeroes.
+/// It is for the buffers Linux never allocates that way — a streaming
+/// buffer the driver DMA-maps instead, such as an ath11k RX refill skb
+/// (`ath11k_dp_rxbufs_replenish` in
+/// `drivers/net/wireless/ath/ath11k/dp_rx.c` posts a freshly allocated,
+/// unzeroed skb for the device to write) or a TX bounce copy the caller
+/// overwrites in full before the device sees it. Zeroing those first is
+/// a whole rounded-up page (or more) of stores per packet, immediately
+/// overwritten by the copy or the device.
+///
+/// The caller must guarantee no stale byte is ever consumed: every byte
+/// the device reads is written first, and every byte the CPU reads was
+/// written by the device (or the CPU) under a length/terminator the
+/// device itself supplied. Ring and descriptor-pool allocations, which
+/// rely on starting zeroed, stay on [`alloc_coherent_masked`].
+pub fn alloc_coherent_masked_unzeroed(
+    len: usize,
+    domain: DomainId,
+    dma_mask: u64,
+) -> Result<DmaBuffer, IoError> {
+    let mask = if dma_mask == u64::MAX {
+        None
+    } else {
+        Some(dma_mask)
+    };
+    alloc_with(len, domain, Coherency::Coherent, mask, false)
 }
 
 pub fn free_coherent(mut buf: DmaBuffer) {
@@ -818,6 +849,7 @@ fn alloc_with(
     domain: DomainId,
     coherency: Coherency,
     dma_mask: Option<u64>,
+    zero: bool,
 ) -> Result<DmaBuffer, IoError> {
     let page = PAGE_SIZE as usize;
     if len == 0 {
@@ -850,23 +882,27 @@ fn alloc_with(
             return Err(IoError::NoMemory);
         }
     }
-    // Zero-fill the buffer. `alloc_pages_on` returns recycled frames
-    // un-zeroed; drivers that build descriptor rings, completion
-    // queues, or any phase-tagged structure on top of the buffer
-    // rely on starting from a known-zero state. Without this,
+    // Zero-fill the buffer unless the caller opted out
+    // (`alloc_coherent_masked_unzeroed`). `alloc_pages_on` returns
+    // recycled frames un-zeroed; drivers that build descriptor rings,
+    // completion queues, or any phase-tagged structure on top of the
+    // buffer rely on starting from a known-zero state. Without this,
     // stale phase bits / used-ring entries / status words from a
     // previous tenant cause non-deterministic init failures
     // (NVMe identify VID mismatch, virtio control-vq wedge, etc.)
-    // depending on which test ran before.
-    //
-    // SAFETY: `phys` is a freshly allocated page; the kernel
-    // accesses it through the per-arch kernel mapping
-    // (`kernel_mut_ptr`) — identity on x86_64, TTBR1 high-half on
-    // aarch64 — so the write stays valid even when the calling
-    // thread is in a user-task TTBR0/CR3 context.
-    // SAFETY: Valid memory or trusted environment
-    unsafe {
-        core::ptr::write_bytes(phys.kernel_mut_ptr::<u8>(), 0, alloc_bytes);
+    // depending on which test ran before. The opt-out is only for
+    // buffers overwritten in full (by the CPU or the device) before
+    // any byte is read.
+    if zero {
+        // SAFETY: `phys` is a freshly allocated page; the kernel
+        // accesses it through the per-arch kernel mapping
+        // (`kernel_mut_ptr`) — identity on x86_64, TTBR1 high-half on
+        // aarch64 — so the write stays valid even when the calling
+        // thread is in a user-task TTBR0/CR3 context.
+        // SAFETY: Valid memory or trusted environment
+        unsafe {
+            core::ptr::write_bytes(phys.kernel_mut_ptr::<u8>(), 0, alloc_bytes);
+        }
     }
     Ok(DmaBuffer {
         phys,

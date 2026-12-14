@@ -39,6 +39,17 @@ pub fn alloc_dma<T>(n: usize, dev: &BusDevice) -> DmaBuffer<T>;
 pub fn alloc_coherent_masked(len: usize, domain: DomainId, dma_mask: u64)
     -> Result<DmaBuffer, IoError>;
 
+/// `alloc_coherent_masked` without the zero-fill; contents are
+/// unspecified stale bytes. Not Linux `dma_alloc_coherent` (which
+/// zeroes) — for streaming buffers Linux DMA-maps instead (ath11k RX
+/// refill skbs, TX bounce copies overwritten in full). The caller must
+/// guarantee no stale byte is consumed: every device-read byte is
+/// written first, every CPU-read byte was device/CPU-written under a
+/// device-supplied length/terminator.
+pub fn alloc_coherent_masked_unzeroed(len: usize, domain: DomainId,
+                                      dma_mask: u64)
+    -> Result<DmaBuffer, IoError>;
+
 /// Device DMA coherence (Linux `dev_is_dma_coherent`) and reserved coherent
 /// pools (Linux `kernel/dma/coherent.c`, `struct dma_coherent_mem`).
 /// Module `coherent_pool`; see "Non-coherent devices" below.

@@ -48,7 +48,9 @@ pub mod time {
 
 /// Coherent DMA memory.
 pub mod dma {
-    pub use narf_io::{alloc_coherent, alloc_coherent_masked, DmaBuffer};
+    pub use narf_io::{
+        alloc_coherent, alloc_coherent_masked, alloc_coherent_masked_unzeroed, DmaBuffer,
+    };
     pub use narf_lib::id::DomainId;
 }
 
