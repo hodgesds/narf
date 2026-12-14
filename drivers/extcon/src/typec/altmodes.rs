@@ -36,9 +36,7 @@
 //! `typec_get_negotiated_svdm_version`) and `drivers/usb/typec/bus.c`
 //! (`typec_group`, `typec_uevent`).
 //!
-//! LINUX-GAP: no retimer (`typec_retimer_get`) is looked up for a port mode
-//! and no `power/` group is created; cable plug modes have no `cable_ops`
-//! (SOP' Enter Mode / VDMs are not routed through the class).
+//! LINUX-GAP: no `power/` group is created.
 
 extern crate alloc;
 
@@ -57,7 +55,7 @@ use narf_filesystem::FsError;
 use narf_lib::errno::{EINVAL, ENODEV, EOVERFLOW, EPERM};
 use narf_lib::sync::IrqSafeSpinLock;
 
-use super::bus::{self, TypecAltmodeDriver, TypecAltmodeOps};
+use super::bus::{self, TypecAltmodeDriver, TypecAltmodeOps, TypecCableOps};
 use super::devices::PortType;
 use super::{TypecConnector, TypecDataRole};
 use crate::fwnode::relative_link;
@@ -117,6 +115,8 @@ struct AltState {
     desc: Option<&'static str>,
     priority: u8,
     ops: Option<Arc<dyn TypecAltmodeOps>>,
+    /// A port mode: the port driver's SOP' ops (`cable_ops`).
+    cable_ops: Option<Arc<dyn TypecCableOps>>,
     drvdata: Option<Arc<dyn Any + Send + Sync>>,
     driver: Option<Arc<dyn TypecAltmodeDriver>>,
     /// A partner or plug mode: the port mode it is bound to (`partner`,
@@ -255,6 +255,10 @@ impl TypecAltmode {
     pub fn ops(&self) -> Option<Arc<dyn TypecAltmodeOps>> {
         self.st.lock().ops.clone()
     }
+    /// The installed cable ops (`typec_altmode.cable_ops`).
+    pub fn cable_ops(&self) -> Option<Arc<dyn TypecCableOps>> {
+        self.st.lock().cable_ops.clone()
+    }
     /// `typec_altmode_set_drvdata`.
     pub fn set_drvdata(&self, data: Option<Arc<dyn Any + Send + Sync>>) {
         self.st.lock().drvdata = data;
@@ -320,6 +324,12 @@ impl TypecAltmode {
         if let Some(node) = node {
             add_active_attr(self, &node);
         }
+    }
+
+    /// Install the port driver's SOP' ops on a port mode
+    /// (`typec_port_register_cable_ops` does this for a list).
+    pub fn set_cable_ops(&self, ops: Option<Arc<dyn TypecCableOps>>) {
+        self.st.lock().cable_ops = ops;
     }
 }
 
@@ -490,6 +500,7 @@ fn register(
                 desc: None,
                 priority: 0,
                 ops: None,
+                cable_ops: None,
                 drvdata: None,
                 driver: None,
                 port_mode: port_mode.clone(),

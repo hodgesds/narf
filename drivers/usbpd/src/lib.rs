@@ -38,6 +38,7 @@ pub mod acpi_glue;
 pub mod altmode_dp;
 pub mod altmode_usb4;
 pub mod cable_discovery;
+pub mod cable_ops;
 pub mod dp_gpu_bridge;
 pub mod fusb302;
 pub mod fwnode_acpi;
@@ -110,6 +111,7 @@ pub fn register_initcalls() {
         narf_drivers_extcon::typec_class::typec_init();
         narf_drivers_extcon::usb_role::sysfs::usb_roles_init();
         narf_drivers_extcon::typec_mux::sysfs::typec_mux_class_init();
+        narf_drivers_extcon::typec_retimer::sysfs::typec_retimer_class_init();
         // module_typec_altmode_driver(dp_altmode_driver).
         typec_displayport::typec_displayport_init();
         InitResult::Ok

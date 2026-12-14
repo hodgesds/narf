@@ -57,7 +57,19 @@ pub fn runtime_pm(vendor: u16, device: u16) -> bool {
         HDA_AMD_RADEON_VENDOR => ATI_HDMI_NS_RUNTIME_PM.contains(&device),
         HDA_INTEL_ICH9_VENDOR => !matches!(
             device,
-            HDA_INTEL_ICH6_DEVICE | HDA_INTEL_ICH7_DEVICE | HDA_INTEL_ICH9_DEVICE
+            HDA_INTEL_ICH6_DEVICE
+                | HDA_INTEL_ICH7_DEVICE
+                | HDA_INTEL_ICH9_DEVICE
+                // Pre-Skylake PCH: Linux gives these AZX_DCAPS_INTEL_PCH
+                // (or _NOPM for CPT), never AZX_DCAPS_PM_RUNTIME, so only
+                // their codecs suspend. PM_RUNTIME starts at Skylake
+                // (AZX_DCAPS_INTEL_SKYLAKE).
+                | HDA_INTEL_CPT_DEVICE
+                | HDA_INTEL_LPT_DEVICE
+                | HDA_INTEL_9_SERIES_DEVICE
+                | HDA_INTEL_LPT_LP_DEVICE
+                | HDA_INTEL_LPT_LP_DEVICE_B
+                | HDA_INTEL_WPT_LP_DEVICE
         ),
         _ => false,
     }
@@ -117,6 +129,22 @@ pub const HDA_INTEL_ICH9_DEVICE: u16 = 0x293E;
 // `pci.ids`. We deliberately keep each ID in its own named constant
 // so it is grep-able and the registration site is a flat enumeration.
 
+/// Cougar Point HD Audio (`PCI_DEVICE_ID_INTEL_HDA_CPT`, Linux
+/// `azx_ids[]` "CPT", `AZX_DRIVER_PCH | AZX_DCAPS_INTEL_PCH_NOPM`).
+pub const HDA_INTEL_CPT_DEVICE: u16 = 0x1C20;
+/// Lynx Point HD Audio (`HDA_LPT`, `AZX_DCAPS_INTEL_PCH`).
+pub const HDA_INTEL_LPT_DEVICE: u16 = 0x8C20;
+/// 9 Series HD Audio (`HDA_9_SERIES`, `AZX_DCAPS_INTEL_PCH`).
+pub const HDA_INTEL_9_SERIES_DEVICE: u16 = 0x8CA0;
+/// Lynx Point-LP HD Audio (`HDA_LPT_LP_0`, `AZX_DCAPS_INTEL_PCH`).
+pub const HDA_INTEL_LPT_LP_DEVICE: u16 = 0x9C20;
+/// Lynx Point-LP HD Audio — variant.
+pub const HDA_INTEL_LPT_LP_DEVICE_B: u16 = 0x9C21;
+/// Wildcat Point-LP HD Audio (`HDA_WPT_LP`, `AZX_DCAPS_INTEL_PCH`).
+pub const HDA_INTEL_WPT_LP_DEVICE: u16 = 0x9CA0;
+
+/// Sunrise Point HD Audio (Skylake PCH, `PCI_DEVICE_ID_INTEL_HDA_SKL`).
+pub const HDA_INTEL_SUNRISE_POINT_DEVICE: u16 = 0xA170;
 /// Sunrise Point-LP HD Audio (Skylake / Kaby Lake PCH-LP).
 pub const HDA_INTEL_SUNRISE_POINT_LP_DEVICE: u16 = 0x9D70;
 /// Sunrise Point-LP HD Audio — variant.
@@ -124,6 +152,24 @@ pub const HDA_INTEL_SUNRISE_POINT_LP_DEVICE_B: u16 = 0x9D71;
 
 /// Cannon Lake PCH HD Audio.
 pub const HDA_INTEL_CANNON_LAKE_DEVICE: u16 = 0xA348;
+
+/// Cannon Lake-LP HD Audio (`PCI_DEVICE_ID_INTEL_HDA_CNL_LP`).
+pub const HDA_INTEL_CANNON_LAKE_LP_DEVICE: u16 = 0x9DC8;
+
+/// Comet Lake-LP HD Audio (`PCI_DEVICE_ID_INTEL_HDA_CML_LP`). On
+/// DSP-configured machines firmware presents this function with class
+/// 040380 and Linux `intel-dsp-config` may hand it to SOF; the legacy
+/// HDA link is the same controller either way.
+pub const HDA_INTEL_COMET_LAKE_LP_DEVICE: u16 = 0x02C8;
+/// Comet Lake-H HD Audio (`PCI_DEVICE_ID_INTEL_HDA_CML_H`).
+pub const HDA_INTEL_COMET_LAKE_H_DEVICE: u16 = 0x06C8;
+/// Comet Lake-S HD Audio (`PCI_DEVICE_ID_INTEL_HDA_CML_S`).
+pub const HDA_INTEL_COMET_LAKE_S_DEVICE: u16 = 0xA3F0;
+
+/// Ice Lake-LP HD Audio (`PCI_DEVICE_ID_INTEL_HDA_ICL_LP`).
+pub const HDA_INTEL_ICE_LAKE_LP_DEVICE: u16 = 0x34C8;
+/// Jasper Lake HD Audio (`PCI_DEVICE_ID_INTEL_HDA_JSL`).
+pub const HDA_INTEL_JASPER_LAKE_DEVICE: u16 = 0x4DC8;
 
 /// Comet Lake HD Audio — variant A.
 pub const HDA_INTEL_COMET_LAKE_DEVICE: u16 = 0xA171;
@@ -205,7 +251,34 @@ pub const HDA_PCI_IDS: &[(&str, u16, u16)] = &[
         HDA_INTEL_ICH9_VENDOR,
         HDA_INTEL_ICH9_DEVICE,
     ),
-    // Intel PCH HDA (Skylake → Meteor Lake).
+    // Intel PCH HDA (Cougar Point → Panther Lake).
+    ("hda-intel-cpt", HDA_INTEL_ICH9_VENDOR, HDA_INTEL_CPT_DEVICE),
+    ("hda-intel-lpt", HDA_INTEL_ICH9_VENDOR, HDA_INTEL_LPT_DEVICE),
+    (
+        "hda-intel-9-series",
+        HDA_INTEL_ICH9_VENDOR,
+        HDA_INTEL_9_SERIES_DEVICE,
+    ),
+    (
+        "hda-intel-lpt-lp",
+        HDA_INTEL_ICH9_VENDOR,
+        HDA_INTEL_LPT_LP_DEVICE,
+    ),
+    (
+        "hda-intel-lpt-lp-b",
+        HDA_INTEL_ICH9_VENDOR,
+        HDA_INTEL_LPT_LP_DEVICE_B,
+    ),
+    (
+        "hda-intel-wpt-lp",
+        HDA_INTEL_ICH9_VENDOR,
+        HDA_INTEL_WPT_LP_DEVICE,
+    ),
+    (
+        "hda-intel-sunrise-point",
+        HDA_INTEL_ICH9_VENDOR,
+        HDA_INTEL_SUNRISE_POINT_DEVICE,
+    ),
     (
         "hda-intel-sunrise-point-lp",
         HDA_INTEL_ICH9_VENDOR,
@@ -220,6 +293,36 @@ pub const HDA_PCI_IDS: &[(&str, u16, u16)] = &[
         "hda-intel-cannon-lake",
         HDA_INTEL_ICH9_VENDOR,
         HDA_INTEL_CANNON_LAKE_DEVICE,
+    ),
+    (
+        "hda-intel-cannon-lake-lp",
+        HDA_INTEL_ICH9_VENDOR,
+        HDA_INTEL_CANNON_LAKE_LP_DEVICE,
+    ),
+    (
+        "hda-intel-comet-lake-lp",
+        HDA_INTEL_ICH9_VENDOR,
+        HDA_INTEL_COMET_LAKE_LP_DEVICE,
+    ),
+    (
+        "hda-intel-comet-lake-h",
+        HDA_INTEL_ICH9_VENDOR,
+        HDA_INTEL_COMET_LAKE_H_DEVICE,
+    ),
+    (
+        "hda-intel-comet-lake-s",
+        HDA_INTEL_ICH9_VENDOR,
+        HDA_INTEL_COMET_LAKE_S_DEVICE,
+    ),
+    (
+        "hda-intel-ice-lake-lp",
+        HDA_INTEL_ICH9_VENDOR,
+        HDA_INTEL_ICE_LAKE_LP_DEVICE,
+    ),
+    (
+        "hda-intel-jasper-lake",
+        HDA_INTEL_ICH9_VENDOR,
+        HDA_INTEL_JASPER_LAKE_DEVICE,
     ),
     (
         "hda-intel-comet-lake",

@@ -16,8 +16,11 @@ use alloc::vec::Vec;
 use narf_kernel_test::{kernel_test_in, TestResult};
 
 use crate::fusb302::{
-    Fusb302, MockBus, FUSB302_DEFAULT_I2C_ADDR, REG_DEVICE_ID, REG_RESET, REG_STATUS0, REG_STATUS1,
-    RESET_SW_RES, STATUS0_BC_LVL_MASK, STATUS1_RX_EMPTY, TX_TOKEN_PACKSYM_BASE, TX_TOKEN_SYNC1,
+    Fusb302, MockBus, CONTROL0_HOST_CUR_1A5, CONTROL0_HOST_CUR_3A0, CONTROL0_HOST_CUR_DEFAULT,
+    CONTROL0_HOST_CUR_MASK, CONTROL0_INT_MASK, FUSB302_DEFAULT_I2C_ADDR, REG_CONTROL0,
+    REG_DEVICE_ID, REG_RESET, REG_STATUS0, REG_STATUS1, REG_SWITCHES0, RESET_SW_RES, STATUS0_ALERT,
+    STATUS0_BC_LVL_MASK, STATUS0_VBUSOK, STATUS1_RX_EMPTY, STATUS1_TX_EMPTY, SWITCHES0_PDWN1,
+    SWITCHES0_VCONN_CC1, SWITCHES0_VCONN_CC2, TX_TOKEN_PACKSYM_BASE, TX_TOKEN_SYNC1,
     TX_TOKEN_SYNC2,
 };
 
@@ -38,7 +41,7 @@ fn smoke_fusb302_init_resets_chip() -> TestResult {
     bus.set_reg(0x06, 0xFF);
     let chip = Fusb302::new(bus.clone(), FUSB302_DEFAULT_I2C_ADDR);
     chip.init().expect("init");
-    // After init, CONTROL0 should be 0 (init writes 0 explicitly).
+    // After init, CONTROL0 carries HOST_CUR default (80 uA).
     let _ = bus; // anchor
     let bus = Arc::new(MockBus::new());
     let chip = Fusb302::new(bus.clone(), FUSB302_DEFAULT_I2C_ADDR);
@@ -49,8 +52,11 @@ fn smoke_fusb302_init_resets_chip() -> TestResult {
     // Reading register 0x06 directly via the bus to confirm.
     use crate::fusb302::I2cBus as _;
     let c0 = bus.read_reg(FUSB302_DEFAULT_I2C_ADDR, 0x06).unwrap();
-    if c0 != 0 {
-        return TestResult::Fail("CONTROL0 should be cleared after init");
+    if c0 != CONTROL0_HOST_CUR_DEFAULT {
+        return TestResult::Fail("CONTROL0 should carry HOST_CUR default after init");
+    }
+    if bus.get_reg(REG_SWITCHES0) & (SWITCHES0_VCONN_CC1 | SWITCHES0_VCONN_CC2) != 0 {
+        return TestResult::Fail("VCONN should be off after init");
     }
     // Confirm DEVICE_ID survived SW_RES (preserved by silicon).
     let id = bus
@@ -610,3 +616,63 @@ kernel_test_in!(
     "drivers/usbpd/tcpm",
     smoke_tcpm_port_sink_pr_swap_routes_to_source
 );
+
+fn smoke_fusb302_vconn_host_cur_alert() -> TestResult {
+    use narf_usbpd::tcpc::{CurrentLimit, Tcpc, TcpcError, VconnPin};
+
+    let bus = Arc::new(MockBus::new());
+    let chip = Fusb302::new(bus.clone(), FUSB302_DEFAULT_I2C_ADDR);
+    chip.init().unwrap();
+    // VCONN drives exactly one CC pin and preserves the pulls.
+    bus.set_reg(REG_SWITCHES0, SWITCHES0_PDWN1);
+    chip.set_vconn(true, VconnPin::Cc2).unwrap();
+    let sw0 = bus.get_reg(REG_SWITCHES0);
+    if sw0 & SWITCHES0_VCONN_CC2 == 0
+        || sw0 & SWITCHES0_VCONN_CC1 != 0
+        || sw0 & SWITCHES0_PDWN1 == 0
+    {
+        return TestResult::Fail("set_vconn Cc2 wrong");
+    }
+    chip.set_vconn(true, VconnPin::Cc1).unwrap();
+    let sw0 = bus.get_reg(REG_SWITCHES0);
+    if sw0 & SWITCHES0_VCONN_CC1 == 0 || sw0 & SWITCHES0_VCONN_CC2 != 0 {
+        return TestResult::Fail("set_vconn must move, not add, the pin");
+    }
+    chip.set_vconn(false, VconnPin::Cc1).unwrap();
+    if bus.get_reg(REG_SWITCHES0) & (SWITCHES0_VCONN_CC1 | SWITCHES0_VCONN_CC2) != 0 {
+        return TestResult::Fail("set_vconn off left a pin driven");
+    }
+    // HOST_CUR follows the current limit, other CONTROL0 bits kept.
+    bus.set_reg(REG_CONTROL0, CONTROL0_INT_MASK);
+    chip.set_current_limit(CurrentLimit::A3_0).unwrap();
+    if bus.get_reg(REG_CONTROL0) != CONTROL0_INT_MASK | CONTROL0_HOST_CUR_3A0 {
+        return TestResult::Fail("HOST_CUR 3.0A wrong");
+    }
+    chip.set_current_limit(CurrentLimit::A1_5).unwrap();
+    if bus.get_reg(REG_CONTROL0) & CONTROL0_HOST_CUR_MASK != CONTROL0_HOST_CUR_1A5 {
+        return TestResult::Fail("HOST_CUR 1.5A wrong");
+    }
+    chip.set_current_limit(CurrentLimit::Default).unwrap();
+    if bus.get_reg(REG_CONTROL0) & CONTROL0_HOST_CUR_MASK != CONTROL0_HOST_CUR_DEFAULT {
+        return TestResult::Fail("HOST_CUR default wrong");
+    }
+    // No VBUS switch on this chip.
+    if chip.set_vbus(true, false) != Err(TcpcError::Unsupported) {
+        return TestResult::Fail("FUSB302 set_vbus must be Unsupported");
+    }
+    // Alert poll decodes STATUS0/STATUS1 without touching INTERRUPT.
+    bus.set_reg(REG_STATUS0, STATUS0_VBUSOK | STATUS0_ALERT);
+    bus.set_reg(REG_STATUS1, STATUS1_TX_EMPTY);
+    match chip.poll_alert() {
+        Ok(a) if a.vbus_ok && a.alert && a.rx_pending && a.tx_empty && !a.wake => {}
+        _ => return TestResult::Fail("poll_alert decode wrong"),
+    }
+    bus.set_reg(REG_STATUS0, 0);
+    bus.set_reg(REG_STATUS1, STATUS1_RX_EMPTY);
+    match chip.poll_alert() {
+        Ok(a) if !a.vbus_ok && !a.rx_pending && !a.tx_empty => {}
+        _ => return TestResult::Fail("poll_alert idle decode wrong"),
+    }
+    TestResult::Pass
+}
+kernel_test_in!("drivers/usbpd/fusb302", smoke_fusb302_vconn_host_cur_alert);

@@ -102,22 +102,20 @@ such controllers; it never starts, resets, or speaks to the ICM firmware.
   drops the transport when the session ends or the peer leaves the
   topology; CM exit disconnects every bound path
   (`Control::release_all_data_links`).
-- `security::SecurityLevel` is the Linux domain security-level model
-  (`none`/`user`/`secure`/`dponly`/`usbonly`/`nopcie`, exact sysfs
-  strings from `Documentation/ABI/testing/sysfs-bus-thunderbolt`),
-  with `security::SOFTWARE_CM_LEVEL` recording that the Linux
-  software CM advertises `user`. `SecurityLevel::admits` gates only
-  PCIe tunnels (the DMA-master path): DP/USB are never gated,
-  `user`/`secure` wait for authorization, `dponly`/`nopcie` never
-  admit PCIe, `usbonly` admits only the dock's own depth-1 link.
-  `security::DeviceAuth` mirrors the device `authorized`/`boot`/`key`
-  attributes (32-byte hex key staging, empty clears; `authorized`
-  writes 0/1/2 interpreted against staged key and domain
-  deauthorization support), and `security::BootAcl` the domain
-  `boot_acl` full-list semantics (capacity visible as empty slots).
-  This is the policy model only: no default level is wired into
-  `reconcile` yet, so tunnel behaviour is unchanged until the sysfs
-  surface exists to authorize through (§8).
+- `sysfs` is the `/sys/bus/thunderbolt` ABI model: domain naming
+  (`domain<N>`), device router naming (`<domain>-<dotted route>`,
+  host `0-0`, direct device `0-1`, daisy-chained `0-1.2`), retimer
+  naming (`<router>:<usb4 port>.<index>`, e.g. `0-0:1.1`), and the
+  Linux attribute sets for domains (`security`, `boot_acl`,
+  `deauthorization`, `iommu_dma_protection`), device routers
+  (`authorized` — hidden when the domain level never admits PCIe —
+  `boot`, `device`, `device_name`, `generation`, `key` for
+  secure-connect devices, `nvm_version` as `%x.%x`, `rx/tx_speed`,
+  `rx/tx_lanes`, `unique_id`, `vendor`, `vendor_name`) and retimers
+  (`vendor`, `device`, `nvm_version`, `nvm_authenticate`), rendered
+  from snapshot data with ABI-documented formats only. Model only:
+  publishing through the filesystem crate is the follow-on wiring
+  slice (§8), so nothing is reachable from userspace yet.
 - `register_initcalls()` registers PCI discovery at Device and starts one
   task per natively managed controller at Late. MSI-X wakes the task, with bounded timed
   polling when MSI-X is unavailable. No config transaction holds a spinlock

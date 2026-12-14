@@ -78,6 +78,20 @@ fn smoke_hda_match_intel_pch_ids() -> TestResult {
     // explicitly here so a single drop accidentally narrowing
     // coverage gets caught by this smoke.
     let want_pch: &[u16] = &[
+        // Pre-Skylake PCH + Skylake desktop + CNL-LP/CML/ICL/JSL (#3758).
+        hda::HDA_INTEL_CPT_DEVICE,
+        hda::HDA_INTEL_LPT_DEVICE,
+        hda::HDA_INTEL_9_SERIES_DEVICE,
+        hda::HDA_INTEL_LPT_LP_DEVICE,
+        hda::HDA_INTEL_LPT_LP_DEVICE_B,
+        hda::HDA_INTEL_WPT_LP_DEVICE,
+        hda::HDA_INTEL_SUNRISE_POINT_DEVICE,
+        hda::HDA_INTEL_CANNON_LAKE_LP_DEVICE,
+        hda::HDA_INTEL_COMET_LAKE_LP_DEVICE,
+        hda::HDA_INTEL_COMET_LAKE_H_DEVICE,
+        hda::HDA_INTEL_COMET_LAKE_S_DEVICE,
+        hda::HDA_INTEL_ICE_LAKE_LP_DEVICE,
+        hda::HDA_INTEL_JASPER_LAKE_DEVICE,
         hda::HDA_INTEL_SUNRISE_POINT_LP_DEVICE,
         hda::HDA_INTEL_SUNRISE_POINT_LP_DEVICE_B,
         hda::HDA_INTEL_CANNON_LAKE_DEVICE,
@@ -106,6 +120,15 @@ fn smoke_hda_match_intel_pch_ids() -> TestResult {
         if !found {
             return TestResult::Fail("Intel PCH HDA device id missing from match table");
         }
+    }
+    // Runtime PM is Skylake+ only in Linux (AZX_DCAPS_PM_RUNTIME):
+    // pre-Skylake PCH suspends its codecs, never the controller.
+    if hda::runtime_pm(0x8086, hda::HDA_INTEL_LPT_DEVICE)
+        || hda::runtime_pm(0x8086, hda::HDA_INTEL_CPT_DEVICE)
+        || !hda::runtime_pm(0x8086, hda::HDA_INTEL_SUNRISE_POINT_DEVICE)
+        || !hda::runtime_pm(0x8086, hda::HDA_INTEL_COMET_LAKE_LP_DEVICE)
+    {
+        return TestResult::Fail("Intel runtime PM must start at Skylake");
     }
     TestResult::Pass
 }

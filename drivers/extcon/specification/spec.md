@@ -127,6 +127,25 @@ class's work spawner (`typec::retry_deferred_typec_muxes` /
 mux state); the recorded orientation follows only a successful set and
 notifies `orientation` when it changes.
 
+`typec_retimer` is the Type-C retimer class (Linux
+`drivers/usb/typec/retimer.c`). `typec_retimer_register(TypecRetimerDesc)`
+names a provider `<name or parent>-retimer` (`-EEXIST` on a duplicate) and
+publishes it under its parent's `typec_retimer/` directory or
+`/sys/devices/virtual/typec_retimer/`, linked from
+`/sys/class/typec_retimer`, `uevent` `DEVTYPE=typec_retimer`;
+`typec_retimer_class_init` creates the class directory.
+`fwnode_typec_retimer_get` resolves up to three providers through
+`retimer-switch` connections (duplicates skipped, a described provider not
+yet registered is `-EPROBE_DEFER`, none described is no handle);
+`typec_retimer_set` sets each in turn with the mux state vocabulary
+(`TypecMuxState`), passing over `-EOPNOTSUPP`. Providers
+(`TypecRetimerOps`) may sleep; a set through a handle after unregistration
+is `-ENODEV`. `TypecConnector::typec_altmode_set_retimer` drives the
+port's retimers, found through its firmware node on first use; a deferred
+request is applied when a provider registers, as the mux's is, and
+`typec::bus`'s switch set drives mux then retimer
+(`typec_altmode_set_switches`).
+
 `typec::altmodes` holds the alternate-mode devices (Linux `class.c`).
 `typec_port_register_altmode` / `typec_partner_register_altmode` /
 `typec_plug_register_altmode(conn, …, &TypecAltmodeDesc)` return an
@@ -147,7 +166,13 @@ driver's `dev_groups` (static `AltmodeAttributeGroup`s, whose stores the
 writer awaits), and sends `KOBJ_BIND`; unbinding sends `KOBJ_UNBIND`, and
 an active mode returns to the safe state as class work. `TypecAltmodeOps`
 (enter, exit, attention, vdm, notify, activate) return boxed futures, `None`
-for a missing op. `typec_altmode_enter` / `_exit` / `_notify` / `_vdm` /
+for a missing op. A port driver's SOP' operations are `TypecCableOps`
+(enter, exit, vdm), installed on its port modes with
+`typec_port_register_cable_ops` and reached from a partner mode through
+`typec_cable_altmode_enter` / `_exit` / `_vdm` (plug index 0 = SOP',
+1 = SOP''; an active plug's enter and an inactive plug's exit are no-ops,
+no cable ops is `-EOPNOTSUPP`, as on UCSI, whose PPM owns SOP').
+`typec_altmode_enter` / `_exit` / `_notify` / `_vdm` /
 `_attention` call the other side's ops and send the safe or modal state,
 with the port mode as `alt`, to the port's mux. A mux that defers is
 treated as success, because its state is applied later.

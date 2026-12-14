@@ -402,6 +402,11 @@ struct TouchSlot {
     /// `Some(contact_id)` while a finger is held in this slot;
     /// `None` when free.
     contact_id: Option<u8>,
+    /// Kernel-issued `ABS_MT_TRACKING_ID` for the held contact
+    /// (Linux `input_mt_new_trkid`): monotonic per device, never
+    /// the wire contact id, so a re-touch with a recycled wire id
+    /// is a new contact to userspace. Valid only while held.
+    tracking_id: i32,
     /// Whether this slot was seen in the current report — used
     /// by the `NOT_SEEN_MEANS_UP` sweep to release contacts the
     /// frame did not carry.
@@ -425,6 +430,9 @@ pub struct TouchPumpState {
     /// Monotonic nanoseconds of the last processed report; the
     /// sticky-finger expiry compares against this.
     last_frame_ns: u64,
+    /// Next tracking id to issue; wraps at `TRKID_MAX` (0xFFFF),
+    /// matching the declared axis range.
+    next_trkid: u16,
 }
 
 impl Default for TouchPumpState {
@@ -440,11 +448,13 @@ impl TouchPumpState {
         Self {
             slots: [TouchSlot {
                 contact_id: None,
+                tracking_id: -1,
                 seen_this_frame: false,
             }; MAX_TOUCH_SLOTS],
             evdev: MtEvdevState::new(MAX_TOUCH_SLOTS),
             quirks,
             last_frame_ns: 0,
+            next_trkid: 0,
         }
     }
 
@@ -457,9 +467,24 @@ impl TouchPumpState {
     /// carries a direct-slot quirk, else from the keyed
     /// first-free allocation. `num_received` is the count of
     /// contacts already processed in this frame.
+    fn issue_trkid(&mut self) -> i32 {
+        let id = self.next_trkid;
+        self.next_trkid = self.next_trkid.wrapping_add(1);
+        id as i32
+    }
+
+    /// Issued tracking id held in `slot` (-1 when free).
+    fn slot_tracking_id(&self, slot: usize) -> i32 {
+        self.slots.get(slot).map_or(-1, |s| s.tracking_id)
+    }
+
     fn map_contact(&mut self, contact_id: u8, num_received: usize) -> Option<u8> {
         if has_direct_slot_quirk(self.quirks) {
             let slot = compute_slot(self.quirks, contact_id, num_received, MAX_TOUCH_SLOTS)?;
+            if self.slots[slot as usize].contact_id != Some(contact_id) {
+                let trkid = self.issue_trkid();
+                self.slots[slot as usize].tracking_id = trkid;
+            }
             let s = &mut self.slots[slot as usize];
             s.contact_id = Some(contact_id);
             s.seen_this_frame = true;
@@ -471,14 +496,13 @@ impl TouchPumpState {
                 return Some(i as u8);
             }
         }
-        for (i, s) in self.slots.iter_mut().enumerate() {
-            if s.contact_id.is_none() {
-                s.contact_id = Some(contact_id);
-                s.seen_this_frame = true;
-                return Some(i as u8);
-            }
-        }
-        None
+        let free = self.slots.iter().position(|s| s.contact_id.is_none())?;
+        let trkid = self.issue_trkid();
+        let s = &mut self.slots[free];
+        s.contact_id = Some(contact_id);
+        s.tracking_id = trkid;
+        s.seen_this_frame = true;
+        Some(free as u8)
     }
 
     /// Look up the slot for `contact_id` without allocating.
@@ -540,11 +564,11 @@ impl TouchPumpState {
         }
         let mut updates: Vec<MtContactUpdate> = Vec::new();
         for (slot, s) in self.slots.iter().enumerate() {
-            if let Some(cid) = s.contact_id {
+            if s.contact_id.is_some() {
                 updates.push(MtContactUpdate {
                     slot,
                     active: false,
-                    tracking_id: cid as i32,
+                    tracking_id: s.tracking_id,
                     x: 0,
                     y: 0,
                     pressure: None,
@@ -701,7 +725,7 @@ fn pump_touchscreen_core(
             updates.push(MtContactUpdate {
                 slot: slot as usize,
                 active: true,
-                tracking_id: cid as i32,
+                tracking_id: state.slot_tracking_id(slot as usize),
                 x: c.x,
                 y: c.y,
                 pressure: c.pressure,
@@ -722,7 +746,7 @@ fn pump_touchscreen_core(
             updates.push(MtContactUpdate {
                 slot: slot as usize,
                 active: false,
-                tracking_id: cid as i32,
+                tracking_id: state.slot_tracking_id(slot as usize),
                 x: c.x,
                 y: c.y,
                 pressure: None,
@@ -761,7 +785,7 @@ fn pump_touchscreen_core(
             updates.push(MtContactUpdate {
                 slot: slot as usize,
                 active: false,
-                tracking_id: cid as i32,
+                tracking_id: state.slot_tracking_id(slot as usize),
                 x: 0,
                 y: 0,
                 pressure: None,
@@ -846,6 +870,11 @@ fn push_release_touch_event(slot: u8, contact_id: u8) {
 pub struct PtpPumpState {
     /// slot → wire contact id occupying it.
     slots: Vec<Option<u8>>,
+    /// slot → kernel-issued tracking id (Linux
+    /// `input_mt_new_trkid`); -1 while the slot is free.
+    trkids: Vec<i32>,
+    /// Next tracking id to issue; wraps at 0xFFFF.
+    next_trkid: u16,
     /// Whether the slot was seen in the current frame — the
     /// `NOT_SEEN_MEANS_UP` sweep releases slots the frame did
     /// not carry.
@@ -867,6 +896,8 @@ impl PtpPumpState {
         let max_slots = max_slots.max(1);
         Self {
             slots: alloc::vec![None; max_slots],
+            trkids: alloc::vec![-1; max_slots],
+            next_trkid: 0,
             seen: alloc::vec![false; max_slots],
             evdev: MtEvdevState::new(max_slots),
             accum: FrameAccumulator::new(),
@@ -895,10 +926,19 @@ impl PtpPumpState {
     /// quirk, else from the keyed first-free allocation.
     /// `num_received` is the count of contacts already processed
     /// in this frame.
+    fn issue_trkid(&mut self) -> i32 {
+        let id = self.next_trkid;
+        self.next_trkid = self.next_trkid.wrapping_add(1);
+        id as i32
+    }
+
     fn map_contact(&mut self, contact_id: u8, num_received: usize) -> Option<usize> {
         if has_direct_slot_quirk(self.quirks) {
             let slot =
                 compute_slot(self.quirks, contact_id, num_received, self.slots.len())? as usize;
+            if self.slots[slot] != Some(contact_id) {
+                self.trkids[slot] = self.issue_trkid();
+            }
             self.slots[slot] = Some(contact_id);
             self.seen[slot] = true;
             return Some(slot);
@@ -908,6 +948,7 @@ impl PtpPumpState {
             return Some(s);
         }
         let s = self.slots.iter().position(|s| s.is_none())?;
+        self.trkids[s] = self.issue_trkid();
         self.slots[s] = Some(contact_id);
         self.seen[s] = true;
         Some(s)
@@ -940,11 +981,11 @@ impl PtpPumpState {
         }
         let mut updates: Vec<MtContactUpdate> = Vec::new();
         for (slot, cid) in self.slots.iter().enumerate() {
-            if let Some(cid) = cid {
+            if cid.is_some() {
                 updates.push(MtContactUpdate {
                     slot,
                     active: false,
-                    tracking_id: *cid as i32,
+                    tracking_id: self.trkids[slot],
                     x: 0,
                     y: 0,
                     pressure: None,
@@ -1042,11 +1083,11 @@ fn dispatch_ptp_frame(
         // dispatches below.
         if nsmu {
             for (slot, cid) in state.slots.iter().enumerate() {
-                if let Some(cid) = cid {
+                if cid.is_some() {
                     updates.push(MtContactUpdate {
                         slot,
                         active: false,
-                        tracking_id: *cid as i32,
+                        tracking_id: state.trkids[slot],
                         x: 0,
                         y: 0,
                         pressure: None,
@@ -1091,7 +1132,7 @@ fn dispatch_ptp_frame(
                     Some(slot) => updates.push(MtContactUpdate {
                         slot,
                         active: true,
-                        tracking_id: c.contact_id as i32,
+                        tracking_id: state.trkids[slot],
                         x: c.x,
                         y: c.y,
                         pressure: c.pressure,
@@ -1108,7 +1149,7 @@ fn dispatch_ptp_frame(
                 updates.push(MtContactUpdate {
                     slot,
                     active: false,
-                    tracking_id: c.contact_id as i32,
+                    tracking_id: state.trkids[slot],
                     x: c.x,
                     y: c.y,
                     pressure: None,
@@ -1126,24 +1167,24 @@ fn dispatch_ptp_frame(
         // without the quirk the slot stays until an explicit
         // release.
         if nsmu {
-            let stale: Vec<(usize, u8)> = state
+            let stale: Vec<usize> = state
                 .slots
                 .iter()
                 .enumerate()
                 .filter_map(|(i, s)| {
-                    let cid = (*s)?;
+                    (*s)?;
                     if !state.seen[i] {
-                        Some((i, cid))
+                        Some(i)
                     } else {
                         None
                     }
                 })
                 .collect();
-            for (slot, cid) in stale {
+            for slot in stale {
                 updates.push(MtContactUpdate {
                     slot,
                     active: false,
-                    tracking_id: cid as i32,
+                    tracking_id: state.trkids[slot],
                     x: 0,
                     y: 0,
                     pressure: None,

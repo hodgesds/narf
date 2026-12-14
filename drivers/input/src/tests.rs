@@ -204,6 +204,39 @@ fn smoke_i8042_modifier_tracking() -> TestResult {
 }
 kernel_test_in!("drivers/input", smoke_i8042_modifier_tracking);
 
+fn smoke_i8042_reprobe_clears_held_modifiers() -> TestResult {
+    // Shift held across a power-cycle never delivers its release;
+    // the re-probe clear must stop later keys reading as shifted.
+    use crate::i8042;
+    use narf_input::{
+        __reset_global_ring_for_test, current_modifiers, init_global_ring, pop_global, InputEvent,
+        KeyCode, Modifiers,
+    };
+    init_global_ring(8);
+    __reset_global_ring_for_test();
+    i8042::__reset_for_test();
+    i8042::feed_bytes_for_test(&[0x2A]); // LeftShift make, no release
+    if !current_modifiers().contains(Modifiers::SHIFT) {
+        return TestResult::Fail("shift make must set SHIFT");
+    }
+    i8042::__clear_decoder_state_for_test();
+    if current_modifiers().contains(Modifiers::SHIFT) {
+        return TestResult::Fail("re-probe clear must drop held SHIFT");
+    }
+    __reset_global_ring_for_test();
+    i8042::feed_bytes_for_test(&[0x1E, 0x9E]); // A make/break
+    match pop_global() {
+        Some(InputEvent::Key(k)) => {
+            if k.code != KeyCode::A || k.modifiers.contains(Modifiers::SHIFT) {
+                return TestResult::Fail("A after re-probe must be unshifted");
+            }
+        }
+        _ => return TestResult::Fail("missing A event after re-probe clear"),
+    }
+    TestResult::Pass
+}
+kernel_test_in!("drivers/input", smoke_i8042_reprobe_clears_held_modifiers);
+
 /// Pop the next global-ring event, expecting a key event for
 /// `want` with pressed state `pressed`. Shared by the i8042 E0/E1
 /// smokes below.
@@ -5059,7 +5092,7 @@ mod i2c_hid_bind_smokes {
                 .iter()
                 .any(|e| e.type_ == type_ && e.code == code && e.value == value)
         };
-        let ok = has(EventType::Abs, abs::ABS_MT_TRACKING_ID, 9)
+        let ok = has(EventType::Abs, abs::ABS_MT_TRACKING_ID, 1)
             && has(EventType::Abs, abs::ABS_MT_POSITION_X, 300)
             && has(EventType::Abs, abs::ABS_X, 100)
             && has(EventType::Key, key::BTN_TOUCH, 1)
@@ -5099,6 +5132,72 @@ mod i2c_hid_bind_smokes {
         TestResult::Pass
     }
     kernel_test_in!("drivers/input/i2c-hid", smoke_ptp_reports_reach_evdev_node);
+
+    // Tracking ids are kernel-issued (Linux input_mt_new_trkid), not
+    // wire contact ids: the same wire id re-touching after release
+    // must arrive under a fresh, larger tracking id.
+    fn smoke_ptp_retouch_gets_fresh_tracking_id() -> TestResult {
+        use crate::hid_multitouch::MtClass;
+        use crate::i2c_hid_touch::{
+            __new_ptp_state_for_class_for_test, __pump_ptp_to_evdev_for_test, build_ptp_caps,
+        };
+        use narf_input::abs;
+        use narf_input::evdev::{bus, DeviceCaps, EventType, InputId, ROUTER};
+
+        let blob = narf_hid::ptp::__ptp_descriptor_blob();
+        let parsed = match narf_hid::parse(blob) {
+            Ok(p) => p,
+            Err(_) => return TestResult::Fail("parse(PTP_DESCRIPTOR) failed"),
+        };
+        let profile = match narf_hid::ptp::detect(&parsed) {
+            Some(p) => p,
+            None => return TestResult::Fail("PTP detect rejected the descriptor"),
+        };
+        let mut identity = DeviceCaps::new();
+        identity.set_identity(
+            "ELAN09BD I2C-HID Touchpad",
+            "i2c-ELAN0001/input0",
+            "",
+            InputId::new(bus::I2C, 0x04F3, 0x3045, 0x0001),
+        );
+        let caps = build_ptp_caps(&profile, &identity);
+        let (id, node) = ROUTER.register_device(caps);
+        let reader = ROUTER.open_reader(id).expect("reader");
+        let mut state = __new_ptp_state_for_class_for_test(profile.contacts_max, MtClass::Win8);
+        let frame = |tip: bool| DecodedReport {
+            contacts: alloc::vec![DecodedContact {
+                tip_switch: tip,
+                contact_id: 7,
+                x: 100,
+                y: 200,
+                pressure: None,
+                in_range: tip,
+                confidence: true,
+            }],
+            contact_count: 1,
+            scan_time: 0,
+            button1: false,
+        };
+        let mut issued = alloc::vec::Vec::new();
+        for tip in [true, false, true] {
+            let _ = __pump_ptp_to_evdev_for_test(&profile, &mut state, &node, &frame(tip));
+            while let Some(ev) = reader.poll_event() {
+                if ev.type_ == EventType::Abs && ev.code == abs::ABS_MT_TRACKING_ID && ev.value >= 0
+                {
+                    issued.push(ev.value);
+                }
+            }
+        }
+        ROUTER.unregister_device(id);
+        if issued.len() != 2 || issued[1] <= issued[0] || issued[0] == 7 {
+            return TestResult::Fail("re-touch must get a fresh issued tracking id");
+        }
+        TestResult::Pass
+    }
+    kernel_test_in!(
+        "drivers/input/i2c-hid",
+        smoke_ptp_retouch_gets_fresh_tracking_id
+    );
 
     // Multi-packet frame assembly on the live i2c-HID PTP path
     // (issue #2802): a contact split across two packets sharing one
@@ -5181,8 +5280,8 @@ mod i2c_hid_bind_smokes {
                 .iter()
                 .any(|e| e.type_ == type_ && e.code == code && e.value == value)
         };
-        let ok = has(EventType::Abs, abs::ABS_MT_TRACKING_ID, 7)
-            && has(EventType::Abs, abs::ABS_MT_TRACKING_ID, 9)
+        let ok = has(EventType::Abs, abs::ABS_MT_TRACKING_ID, 0)
+            && has(EventType::Abs, abs::ABS_MT_TRACKING_ID, 1)
             && has(EventType::Abs, abs::ABS_MT_POSITION_X, 300)
             && events.iter().filter(|e| e.type_ == EventType::Syn).count() == 1;
         ROUTER.unregister_device(id);
@@ -5520,7 +5619,7 @@ mod i2c_hid_bind_smokes {
         while let Some(ev) = reader.poll_event() {
             events.push(ev);
         }
-        let ok = has(&events, EventType::Abs, abs::ABS_MT_TRACKING_ID, 7)
+        let ok = has(&events, EventType::Abs, abs::ABS_MT_TRACKING_ID, 0)
             && has(&events, EventType::Abs, abs::ABS_MT_DISTANCE, 1);
         if !ok {
             ROUTER.unregister_device(id);
@@ -6154,7 +6253,7 @@ mod i2c_hid_touch_smokes {
                 .iter()
                 .any(|e| e.type_ == type_ && e.code == code && e.value == value)
         };
-        let ok = has(EventType::Abs, abs::ABS_MT_TRACKING_ID, 7)
+        let ok = has(EventType::Abs, abs::ABS_MT_TRACKING_ID, 0)
             && has(EventType::Abs, abs::ABS_MT_POSITION_X, 0x6000)
             && has(EventType::Key, key::BTN_TOUCH, 1)
             && events.iter().filter(|e| e.type_ == EventType::Syn).count() == 1;
@@ -6270,7 +6369,7 @@ mod i2c_hid_touch_smokes {
                 .iter()
                 .any(|e| e.type_ == type_ && e.code == code && e.value == value)
         };
-        let ok = has(EventType::Abs, abs::ABS_MT_TRACKING_ID, 3)
+        let ok = has(EventType::Abs, abs::ABS_MT_TRACKING_ID, 0)
             && !events.iter().any(|e| {
                 e.type_ == EventType::Abs && e.code == abs::ABS_MT_TRACKING_ID && e.value == -1
             });

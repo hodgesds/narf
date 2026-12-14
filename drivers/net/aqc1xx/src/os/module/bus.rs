@@ -133,6 +133,12 @@ pub mod narf_io {
             FREE.lock().pop()
         }
 
+        pub fn take_dev(dev: u64) -> Option<Entry> {
+            let mut g = FREE.lock();
+            let i = g.iter().position(|e| e.0 == dev)?;
+            Some(g.swap_remove(i))
+        }
+
         /// Keep `e` unless its class is full; `false` = the caller frees it.
         pub fn put(e: Entry) -> bool {
             let mut g = FREE.lock();
@@ -327,6 +333,16 @@ pub mod narf_io {
             class: 0,
             kernel: false,
         })
+    }
+
+    /// Device remove: free this device's cached buffers (the cache
+    /// must not retain a removed function's DMA until module exit;
+    /// other devices' entries stay).
+    pub(crate) fn drain_cache_dev(dev: u64) {
+        while let Some((dev, handle, ..)) = cache::take_dev(dev) {
+            // SAFETY: a cached handle nobody holds.
+            let _ = unsafe { ffi::narf_dma_free(dev, handle) };
+        }
     }
 
     /// Module exit: free the cached buffers of every device.

@@ -27,8 +27,7 @@
 //! `typec_remove`, `typec_altmode_create_links`) and `drivers/base/dd.c`
 //! (`really_probe`, `driver_sysfs_add`, `driver_bound`).
 //!
-//! LINUX-GAP: no retimer is set with the mux (`typec_altmode_set_retimer`);
-//! the bus has no `drivers_probe` / `drivers_autoprobe` and its drivers no
+//! LINUX-GAP: the bus has no `drivers_probe` / `drivers_autoprobe` and its drivers no
 //! `bind` / `unbind` files. The safe state a removed active mode returns to
 //! is set as class work, after the removal, where Linux sets it inline.
 
@@ -114,6 +113,40 @@ pub trait TypecAltmodeOps: Send + Sync {
         &'a self,
         _alt: &'a Arc<TypecAltmode>,
         _activate: bool,
+    ) -> Option<AltmodeFuture<'a, Result<(), i64>>> {
+        None
+    }
+}
+
+/// `struct typec_cable_ops`: a port driver's SOP' operations,
+/// installed on its port modes with
+/// [`typec_port_register_cable_ops`]; the ops are called with the
+/// cable plug mode they act on.
+/// An op the implementation does not have returns `None` (Linux's
+/// NULL op); returning the future must have no effect until it is
+/// awaited. Errors are positive Linux errnos.
+pub trait TypecCableOps: Send + Sync {
+    /// `enter`: Enter Mode on the plug, with an optional VDO.
+    fn enter<'a>(
+        &'a self,
+        _alt: &'a Arc<TypecAltmode>,
+        _vdo: Option<u32>,
+    ) -> Option<AltmodeFuture<'a, Result<(), i64>>> {
+        None
+    }
+    /// `exit`: Exit Mode on the plug.
+    fn exit<'a>(
+        &'a self,
+        _alt: &'a Arc<TypecAltmode>,
+    ) -> Option<AltmodeFuture<'a, Result<(), i64>>> {
+        None
+    }
+    /// `vdm`: a Structured VDM to the plug (header and data objects).
+    fn vdm<'a>(
+        &'a self,
+        _alt: &'a Arc<TypecAltmode>,
+        _header: u32,
+        _vdo: &'a [u32],
     ) -> Option<AltmodeFuture<'a, Result<(), i64>>> {
         None
     }
@@ -382,13 +415,15 @@ pub(crate) fn bus_remove_device(alt: &Arc<TypecAltmode>) {
 
 // ── The mode calls ────────────────────────────────────────────────────
 
-/// `typec_altmode_set_mux` (with `typec_altmode_set_switches`): the port
-/// mode's mux — the port's — gets `conf` with the port mode as `alt`.
+/// `typec_altmode_set_switches`: the port mode's mux and retimer — the
+/// port's — get `conf` with the port mode as `alt`, mux first
+/// (`typec_altmode_set_mux`, then `typec_altmode_set_retimer`).
 ///
-/// A described mux that has not registered yet answers `-EPROBE_DEFER`;
-/// the port keeps the state and applies it when the mux registers, so the
-/// mode goes on. (Linux defers registering the port mode itself until the
-/// mux exists, so the mode never runs without one.)
+/// A described mux or retimer that has not registered yet answers
+/// `-EPROBE_DEFER`; the port keeps the state and applies it when the
+/// provider registers, so the mode goes on. (Linux defers registering
+/// the port mode itself until both exist, so the mode never runs
+/// without them.)
 async fn set_switches(port_mode: &TypecAltmode, conf: u64, data: TypecMuxData) -> Result<(), i64> {
     let Some(conn) = port_mode.connector() else {
         return Ok(());
@@ -402,6 +437,11 @@ async fn set_switches(port_mode: &TypecAltmode, conf: u64, data: TypecMuxData) -
         data,
     };
     match conn.typec_altmode_set_mux(state).await {
+        Err(EPROBE_DEFER) => {}
+        Err(e) => return Err(e),
+        Ok(()) => {}
+    }
+    match conn.typec_altmode_set_retimer(state).await {
         Err(EPROBE_DEFER) => Ok(()),
         r => r,
     }
@@ -493,6 +533,73 @@ pub async fn typec_altmode_vdm(
     let pdev = adev.partner().ok_or(ENODEV)?;
     let ops = pdev.ops().ok_or(EOPNOTSUPP)?;
     let fut = ops.vdm(&pdev, header, vdo).ok_or(EOPNOTSUPP)?;
+    fut.await
+}
+
+/// `typec_port_register_cable_ops`: install `ops` on every port
+/// mode in `altmodes`.
+pub fn typec_port_register_cable_ops(altmodes: &[Arc<TypecAltmode>], ops: Arc<dyn TypecCableOps>) {
+    for alt in altmodes {
+        alt.set_cable_ops(Some(ops.clone()));
+    }
+}
+
+/// The plug mode and cable ops a cable call on partner mode `adev`
+/// resolves to: the plug at `sop` (0 = SOP', 1 = SOP'') and the ops
+/// on the paired port mode. `-ENODEV` without the plug or the port
+/// mode, `-EOPNOTSUPP` without ops.
+fn cable_target(
+    adev: &Arc<TypecAltmode>,
+    sop: u8,
+) -> Result<(Arc<TypecAltmode>, Arc<dyn TypecCableOps>), i64> {
+    let plug = adev.plug(sop).ok_or(ENODEV)?;
+    let port = adev.partner().ok_or(ENODEV)?;
+    let ops = port.cable_ops().ok_or(EOPNOTSUPP)?;
+    Ok((plug, ops))
+}
+
+/// `typec_cable_altmode_enter`: Enter Mode on the cable plug at
+/// `sop` of partner mode `adev`. Nothing for an active plug mode;
+/// `-EOPNOTSUPP` when the port driver registered no cable ops (as
+/// UCSI does not: its PPM owns SOP').
+pub async fn typec_cable_altmode_enter(
+    adev: &Arc<TypecAltmode>,
+    sop: u8,
+    vdo: Option<u32>,
+) -> Result<(), i64> {
+    if let Some(plug) = adev.plug(sop) {
+        if plug.is_active() {
+            return Ok(());
+        }
+    }
+    let (plug, ops) = cable_target(adev, sop)?;
+    let fut = ops.enter(&plug, vdo).ok_or(EOPNOTSUPP)?;
+    fut.await
+}
+
+/// `typec_cable_altmode_exit`: nothing for an inactive plug mode;
+/// `-EOPNOTSUPP` without cable ops.
+pub async fn typec_cable_altmode_exit(adev: &Arc<TypecAltmode>, sop: u8) -> Result<(), i64> {
+    if let Some(plug) = adev.plug(sop) {
+        if !plug.is_active() {
+            return Ok(());
+        }
+    }
+    let (plug, ops) = cable_target(adev, sop)?;
+    let fut = ops.exit(&plug).ok_or(EOPNOTSUPP)?;
+    fut.await
+}
+
+/// `typec_cable_altmode_vdm`: a Structured VDM to the cable plug at
+/// `sop`; `-EOPNOTSUPP` without cable ops.
+pub async fn typec_cable_altmode_vdm(
+    adev: &Arc<TypecAltmode>,
+    sop: u8,
+    header: u32,
+    vdo: &[u32],
+) -> Result<(), i64> {
+    let (plug, ops) = cable_target(adev, sop)?;
+    let fut = ops.vdm(&plug, header, vdo).ok_or(EOPNOTSUPP)?;
     fut.await
 }
 

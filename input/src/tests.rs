@@ -2346,3 +2346,28 @@ fn smoke_input_keyboard_pollers_register_once() -> TestResult {
     TestResult::Pass
 }
 kernel_test_in!("input/secret", smoke_input_keyboard_pollers_register_once);
+
+fn smoke_input_prop_codes_match_linux() -> TestResult {
+    use crate::evdev::prop;
+    // Linux include/uapi/linux/input.h INPUT_PROP_* values; pairwise
+    // distinct so EVIOCGPROP bits cannot alias two properties.
+    let codes = [
+        (prop::POINTER, 0x00),
+        (prop::DIRECT, 0x01),
+        (prop::BUTTONPAD, 0x02),
+        (prop::SEMI_MT, 0x03),
+        (prop::TOPBUTTONPAD, 0x04),
+        (prop::POINTING_STICK, 0x05),
+        (prop::ACCELEROMETER, 0x06),
+    ];
+    for (i, (got, want)) in codes.iter().enumerate() {
+        if got != want {
+            return TestResult::Fail("INPUT_PROP code diverges from Linux");
+        }
+        if codes[..i].iter().any(|(prev, _)| prev == got) {
+            return TestResult::Fail("INPUT_PROP codes must be pairwise distinct");
+        }
+    }
+    TestResult::Pass
+}
+kernel_test_in!("input", smoke_input_prop_codes_match_linux);

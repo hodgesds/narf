@@ -40,11 +40,13 @@
 //! written via `sched/classes`. `Realtime` is refused: realtime is
 //! admission-only (`spawn_realtime*`), never a default.
 //!
-//! NOTE: this fair base slice (2.5 ms) is a different value from the EEVDF
-//! virtual-deadline horizon `EEVDF_BASE_SLICE` (`DEFAULT_SLICE_CYCLES / 16`,
-//! ~625 µs at 3.3 GHz) in `scheduler/src/lib.rs`, which is a batching
-//! hysteresis, not a run-time slice; in Linux the EEVDF slice *is*
-//! `sysctl_sched_base_slice`.
+//! NOTE: this fair base slice (2.5 ms) is a user task's EEVDF request
+//! slice — its virtual deadline is `ve + slice * NICE_0_LOAD / weight`
+//! and wake protection honours it — as in Linux, where the EEVDF slice
+//! *is* `sysctl_sched_base_slice`. The separate `EEVDF_BASE_SLICE`
+//! horizon (`DEFAULT_SLICE_CYCLES / 16`, ~625 µs at 3.3 GHz) in
+//! `scheduler/src/lib.rs` remains the kernel-task request and the
+//! bounded sleeper-credit width.
 
 use core::sync::atomic::{AtomicI64, AtomicU32, AtomicU64, AtomicU8, Ordering};
 

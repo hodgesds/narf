@@ -65,20 +65,23 @@ pub fn aq_hwmon_read(nic: &AqNic, channel: u32) -> Result<i32, i32> {
         return Err(EIO);
     }
     let mut g = nic.lock();
-    let fw = g.hw.fw().map_err(|e| e.errno())?;
+    // The backend MAC sensor needs no firmware: a missing `fw()` must
+    // not hide channel 1 when `hw_get_mac_temp` exists.
+    let fw = g.hw.fw().ok();
     let ops = g.aq_hw_ops;
     match channel {
         0 => {
-            if !fw.supports(FwOp::GetPhyTemp) {
+            let Some(fw) = fw.filter(|fw| fw.supports(FwOp::GetPhyTemp)) else {
                 return Err(EOPNOTSUPP);
-            }
+            };
             fw.get_phy_temp(&mut g.hw).map_err(|e| e.errno())
         }
         1 => {
-            if !fw.supports(FwOp::GetMacTemp) && !ops.supports(HwOp::GetMacTemp) {
+            let fw_mac = fw.filter(|fw| fw.supports(FwOp::GetMacTemp));
+            if fw_mac.is_none() && !ops.supports(HwOp::GetMacTemp) {
                 return Err(EOPNOTSUPP);
             }
-            if fw.supports(FwOp::GetMacTemp) {
+            if let Some(fw) = fw_mac {
                 fw.get_mac_temp(&mut g.hw).map_err(|e| e.errno())
             } else {
                 // `hw_get_mac_temp(hw, (u32 *)&temp)`: the unsigned
@@ -105,12 +108,13 @@ pub fn aq_hwmon_read_string(channel: u32) -> Result<&'static str, i32> {
 /// channel 1 the firmware or backend MAC sensor.
 pub fn aq_hwmon_is_visible(nic: &AqNic, channel: u32) -> bool {
     let g = nic.lock();
-    let Ok(fw) = g.hw.fw() else {
-        return false;
-    };
+    let fw = g.hw.fw().ok();
     match channel {
-        0 => fw.supports(FwOp::GetPhyTemp),
-        1 => fw.supports(FwOp::GetMacTemp) || g.aq_hw_ops.supports(HwOp::GetMacTemp),
+        0 => fw.is_some_and(|fw| fw.supports(FwOp::GetPhyTemp)),
+        1 => {
+            fw.is_some_and(|fw| fw.supports(FwOp::GetMacTemp))
+                || g.aq_hw_ops.supports(HwOp::GetMacTemp)
+        }
         _ => false,
     }
 }
@@ -141,9 +145,14 @@ impl HwmonDevice for AqHwmon {
         false
     }
 
-    /// `HWMON_T_INPUT | HWMON_T_LABEL` on both channels.
-    fn temp_label_visible(&self, _label: &str) -> bool {
-        true
+    /// `HWMON_T_INPUT | HWMON_T_LABEL`, each channel only while its
+    /// sensor op exists (`aq_hwmon_is_visible`): a label whose channel
+    /// is not visible must not be published.
+    fn temp_label_visible(&self, label: &str) -> bool {
+        ATL_TEMP_LABEL
+            .iter()
+            .position(|l| *l == label)
+            .is_some_and(|c| aq_hwmon_is_visible(&self.nic, c as u32))
     }
 
     /// The visible channels' labels (`aq_hwmon_is_visible`).

@@ -66,10 +66,11 @@ use crate::usb_role::{fwnode_usb_role_switch_get, UsbRole, UsbRoleSwitch};
 
 pub use altmode::AltMode;
 pub use altmodes::{AltmodeParent, TypecAltmode, TypecAltmodeDesc};
-pub use bus::{TypecAltmodeDriver, TypecAltmodeOps};
+pub use bus::{TypecAltmodeDriver, TypecAltmodeOps, TypecCableOps};
 pub use devices::{
-    Accessory, PdIdentity, PlugType, PortType, PwrOpMode, TypecCableDesc, TypecCapability,
-    TypecPartnerDesc, TypecRole,
+    Accessory, PdIdentity, PlugType, PortType, PortTypeSetFn, PowerRoleSetFn, PwrOpMode,
+    RoleOpFuture, TryRoleFn, TypecCableDesc, TypecCapability, TypecPartnerDesc, TypecRole,
+    VconnSetFn,
 };
 pub use mux::{MuxSetting, TypecMux};
 
@@ -233,6 +234,16 @@ struct ConnectorState {
     class: devices::PortClass,
     /// `typec_operations.dr_set`; `None` when the port driver cannot swap.
     dr_set: Option<DrSetFn>,
+    /// `typec_port.port_type` (mutable) and `prefer_role`
+    /// (`TYPEC_NO_PREFERRED_ROLE` when `None`).
+    port_type: PortType,
+    prefer_role: Option<TypecRole>,
+    /// `typec_operations.pr_set` / `vconn_set` / `port_type_set` /
+    /// `try_role`; `None` when the port driver does not offer them.
+    pr_set: Option<devices::PowerRoleSetFn>,
+    vconn_set: Option<devices::VconnSetFn>,
+    port_type_set: Option<devices::PortTypeSetFn>,
+    try_role: Option<devices::TryRoleFn>,
     /// The USB role switch behind the connector, once found
     /// (`ucsi_connector.usb_role_sw`, `tcpm_port.role_sw`).
     role_sw: Option<Arc<UsbRoleSwitch>>,
@@ -341,6 +352,12 @@ impl TypecConnector {
                 pwr_opmode: PwrOpMode::Usb,
                 class: devices::PortClass::default(),
                 dr_set: None,
+                port_type: PortType::Drp,
+                prefer_role: None,
+                pr_set: None,
+                vconn_set: None,
+                port_type_set: None,
+                try_role: None,
                 role_sw: None,
                 usb_role: None,
                 usb_role_deferred: false,

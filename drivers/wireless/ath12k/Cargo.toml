@@ -1,0 +1,51 @@
+# Qualcomm ath12k Wi-Fi 7 (WCN7850/QCN9274 PCIe) — admission slice.
+#
+# Slice 1 of tracker #3721: the per-driver crate, the Linux
+# `ath12k_pci_id_table` match, and a probe that parks the function and
+# refuses it (no runtime profile is implemented yet). Built-in only for
+# now; the loadable `.ko` build joins when the KABI binding lands, like
+# the ath11k crate's `module` feature. See
+# drivers/wireless/specification/ath12k.md.
+
+[package]
+name         = "narf-drivers-wireless-ath12k"
+description  = "Qualcomm ath12k Wi-Fi 7 (WCN7850/QCN9274 PCIe) — built-in admission slice."
+version.workspace      = true
+edition.workspace      = true
+rust-version.workspace = true
+license.workspace      = true
+repository.workspace   = true
+
+[lib]
+name = "narf_drivers_wireless_ath12k"
+path = "src/lib.rs"
+
+[features]
+default = ["builtin"]
+builtin = [
+    "dep:narf-bus", "dep:narf-capabilities",
+    "dep:narf-drivers-wireless-ath-core",
+    "narf-drivers-wireless-ath-core/kernel",
+]
+# Declared so the `narf_driver!` feature guards name a real feature; the
+# module build itself is refused in src/lib.rs until the KABI binding
+# exists. It must not silently produce a `.ko` that claims nothing.
+module = []
+kernel-test = [
+    "builtin",
+    "dep:narf-kernel-test",
+    "narf-bus/kernel-test",
+]
+
+[dependencies]
+narf-driver-macros = { path = "../../../driver-macros" }
+
+narf-bus          = { path = "../../../bus", optional = true }
+narf-capabilities = { path = "../../../capabilities", optional = true }
+narf-drivers-wireless-ath-core = { path = "../ath-core", optional = true, default-features = false }
+
+# Test-only: the kernel-test harness.
+narf-kernel-test = { path = "../../../verification/kernel-test", optional = true }
+
+[lints]
+workspace = true

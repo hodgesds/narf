@@ -75,15 +75,16 @@ use crate::hw::{
     AQ_CFG_NUM_RSS_QUEUES_DEF, AQ_CFG_RSS_BASE_CPU_NUM_DEF, AQ_CFG_RSS_INDIRECTION_TABLE_MAX,
     AQ_CFG_RXDS_DEF, AQ_CFG_RX_PAGEORDER, AQ_CFG_SKB_FRAGS_MAX, AQ_CFG_SPEED_MSK, AQ_CFG_TCS,
     AQ_CFG_TCS_DEF, AQ_CFG_TXDS_DEF, AQ_CFG_TX_FRAME_MAX, AQ_CFG_VECS_DEF, AQ_CFG_WOL_MODES,
-    AQ_HW_IRQ_INTX, AQ_HW_LOOPBACK_DMA_NET, AQ_HW_LOOPBACK_DMA_SYS, AQ_HW_LOOPBACK_PHYEXT_SYS,
-    AQ_HW_LOOPBACK_PHYINT_SYS, AQ_HW_LOOPBACK_PKT_SYS, AQ_HW_MC_MAX, AQ_HW_MEDIA_DETECT_CNT,
-    AQ_HW_MEDIA_TYPE_FIBRE, AQ_HW_MEDIA_TYPE_TP, AQ_HW_POWER_STATE_D0, AQ_HW_PTP_IRQS,
-    AQ_HW_PTP_TC, AQ_HW_QUEUES, AQ_HW_SERVICE_IRQS, AQ_NIC_FC_RX, AQ_NIC_FC_TX,
-    AQ_NIC_FLAGS_IS_NOT_READY, AQ_NIC_FLAG_STARTED, AQ_NIC_LINK_DOWN, AQ_NIC_QUIRK_BAD_PTP,
-    AQ_NIC_RATE_100M, AQ_NIC_RATE_100M_HALF, AQ_NIC_RATE_10G, AQ_NIC_RATE_10M,
-    AQ_NIC_RATE_10M_HALF, AQ_NIC_RATE_1G, AQ_NIC_RATE_1G_HALF, AQ_NIC_RATE_2G5, AQ_NIC_RATE_5G,
-    AQ_RX_FIRST_LOC_FETHERT, AQ_RX_FIRST_LOC_FL3L4, AQ_RX_LAST_LOC_FETHERT, AQ_RX_LAST_LOC_FL3L4,
-    ATL_HW_CHIP_ANTIGUA, ATL_HW_CHIP_ATLANTIC, ETH_HLEN, IFF_ALLMULTI, IFF_MULTICAST, IFF_PROMISC,
+    AQ_HW_FLAG_ERR_UNPLUG, AQ_HW_IRQ_INTX, AQ_HW_LOOPBACK_DMA_NET, AQ_HW_LOOPBACK_DMA_SYS,
+    AQ_HW_LOOPBACK_PHYEXT_SYS, AQ_HW_LOOPBACK_PHYINT_SYS, AQ_HW_LOOPBACK_PKT_SYS, AQ_HW_MC_MAX,
+    AQ_HW_MEDIA_DETECT_CNT, AQ_HW_MEDIA_TYPE_FIBRE, AQ_HW_MEDIA_TYPE_TP, AQ_HW_POWER_STATE_D0,
+    AQ_HW_PTP_IRQS, AQ_HW_PTP_TC, AQ_HW_QUEUES, AQ_HW_SERVICE_IRQS, AQ_NIC_FC_RX, AQ_NIC_FC_TX,
+    AQ_NIC_FLAGS_IS_NOT_READY, AQ_NIC_FLAG_ERR_UNPLUG, AQ_NIC_FLAG_STARTED, AQ_NIC_LINK_DOWN,
+    AQ_NIC_QUIRK_BAD_PTP, AQ_NIC_RATE_100M, AQ_NIC_RATE_100M_HALF, AQ_NIC_RATE_10G,
+    AQ_NIC_RATE_10M, AQ_NIC_RATE_10M_HALF, AQ_NIC_RATE_1G, AQ_NIC_RATE_1G_HALF, AQ_NIC_RATE_2G5,
+    AQ_NIC_RATE_5G, AQ_RX_FIRST_LOC_FETHERT, AQ_RX_FIRST_LOC_FL3L4, AQ_RX_LAST_LOC_FETHERT,
+    AQ_RX_LAST_LOC_FL3L4, ATL_HW_CHIP_ANTIGUA, ATL_HW_CHIP_ATLANTIC, ETH_HLEN, IFF_ALLMULTI,
+    IFF_MULTICAST, IFF_PROMISC,
 };
 use crate::macsec::AqMacsecCfg;
 use crate::netdev::{AqNdev, AqNdevCfg};
@@ -1179,6 +1180,21 @@ impl AqNic {
         self.flags.fetch_and(!mask, Ordering::AcqRel);
     }
 
+    /// Propagate a latched surprise unplug from `hw.flags`
+    /// (`AQ_HW_FLAG_ERR_UNPLUG`, set by an all-ones register read) to
+    /// the NIC-side flags the consumers read (`AQ_NIC_FLAGS_IS_NOT_READY`
+    /// in the service task, `is_live` in the controller table): the two
+    /// flag words are separate atomics and nothing set the NIC-side bit,
+    /// so carrier/TX stayed live on a gone device. Also marks the link
+    /// down. `true` once unplugged (latched; never clears).
+    pub fn sync_unplug(&self, inner: &AqNicInner) -> bool {
+        if !inner.hw.flags_test(AQ_HW_FLAG_ERR_UNPLUG) {
+            return self.flags_test(AQ_NIC_FLAG_ERR_UNPLUG);
+        }
+        self.flags_set(AQ_NIC_FLAG_ERR_UNPLUG | AQ_NIC_LINK_DOWN);
+        true
+    }
+
     /// `aq_nic_cfg_start` with the PCI function's IRQ type and the
     /// online CPU count (`num_online_cpus`).
     pub fn aq_nic_cfg_start(&self) {
@@ -1299,8 +1315,10 @@ impl AqNic {
             } = inner;
             for (i, v) in aq_vec.iter_mut().enumerate() {
                 v.ring_alloc_xdp(i as u32, &cfg, aq_ring_tx, xdp_prog.clone())?;
-                // Linux ignores aq_vec_init's result here.
-                let _ = v.init(ops, hw);
+                // Linux ignores aq_vec_init's result here; NARF
+                // propagates it: a vector whose rings did not initialise
+                // must not come up with a dead RX path.
+                v.init(ops, hw)?;
             }
 
             if g.hw.cfg.is_ptp {
@@ -1523,35 +1541,49 @@ impl AqNic {
     /// (when ready) link status, MACsec work, firmware statistics and
     /// the netdev counters. Returns `false` once the timer was deleted.
     pub fn aq_nic_service_task(&self, gen: u32) -> bool {
-        let ev = {
+        let (ev, unplugged) = {
             let mut g = self.lock();
             if self.service_gen.load(Ordering::Acquire) != gen {
                 return false;
             }
-            crate::ptp::aq_ptp_service_task(&mut g);
-            if self.flags_test(AQ_NIC_FLAGS_IS_NOT_READY) {
-                return true;
-            }
-            let carrier_ok = crate::netdev::netif_carrier_ok(self);
-            let ev = match g.aq_nic_update_link_status(&self.flags, carrier_ok) {
-                Ok(ev) => ev,
-                Err(_) => return true,
-            };
-            crate::macsec::aq_macsec_work(&mut g);
-            if let Ok(fw) = g.hw.fw() {
-                if fw.supports(FwOp::UpdateStats) {
-                    let _ = fw.update_stats(&mut g.hw);
+            // Surprise unplug: propagate the hw latch, drop the carrier
+            // (which stops TX) and stop the service timer — no further
+            // PTP/link/MACsec/firmware-mailbox work on a gone device.
+            if self.sync_unplug(&g) {
+                (CarrierEvent::Off, true)
+            } else {
+                crate::ptp::aq_ptp_service_task(&mut g);
+                if self.flags_test(AQ_NIC_FLAGS_IS_NOT_READY) {
+                    return true;
                 }
+                let carrier_ok = crate::netdev::netif_carrier_ok(self);
+                // The link-status mailbox read may itself have latched
+                // the unplug; then no MACsec/firmware work follows.
+                let (ev, unplugged) = match g.aq_nic_update_link_status(&self.flags, carrier_ok) {
+                    Ok(ev) => (ev, false),
+                    Err(_) if self.sync_unplug(&g) => (CarrierEvent::Off, true),
+                    Err(_) => return true,
+                };
+                if !unplugged {
+                    crate::macsec::aq_macsec_work(&mut g);
+                    if let Ok(fw) = g.hw.fw() {
+                        if fw.supports(FwOp::UpdateStats) {
+                            let _ = fw.update_stats(&mut g.hw);
+                        }
+                    }
+                    if let Some(s) = g.aq_nic_hw_stats() {
+                        crate::netdev::aq_nic_update_ndev_stats(self, &s);
+                    }
+                }
+                (ev, unplugged)
             }
-            if let Some(s) = g.aq_nic_hw_stats() {
-                crate::netdev::aq_nic_update_ndev_stats(self, &s);
-            }
-            ev
         };
         crate::netdev::apply_carrier_event(self, ev, || {
             self.service_gen.load(Ordering::Acquire) == gen
         });
-        true
+        // `false` ends the service timer: an unplugged function never
+        // comes back under this NIC object (remove/re-probe owns it).
+        !unplugged
     }
 
     /// `aq_linkstate_threaded_isr`: `aq_nic_update_link_status` from the
@@ -1560,14 +1592,23 @@ impl AqNic {
     pub fn aq_linkstate_threaded_isr(&self) {
         let ev = {
             let mut g = self.lock();
-            let carrier_ok = crate::netdev::netif_carrier_ok(self);
-            let ev = g
-                .aq_nic_update_link_status(&self.flags, carrier_ok)
-                .unwrap_or(CarrierEvent::None);
-            let ops = g.aq_hw_ops;
-            let v = g.hw.cfg.link_irq_vec;
-            let _ = ops.hw_irq_enable(&mut g.hw, 1u64 << v);
-            ev
+            if self.sync_unplug(&g) {
+                // Gone: carrier off, and do not re-enable the link IRQ.
+                CarrierEvent::Off
+            } else {
+                let carrier_ok = crate::netdev::netif_carrier_ok(self);
+                let ev = g
+                    .aq_nic_update_link_status(&self.flags, carrier_ok)
+                    .unwrap_or(CarrierEvent::None);
+                if self.sync_unplug(&g) {
+                    CarrierEvent::Off
+                } else {
+                    let ops = g.aq_hw_ops;
+                    let v = g.hw.cfg.link_irq_vec;
+                    let _ = ops.hw_irq_enable(&mut g.hw, 1u64 << v);
+                    ev
+                }
+            }
         };
         crate::netdev::apply_carrier_event(self, ev, || true);
     }
@@ -1771,6 +1812,10 @@ impl AqNic {
             return Err((NicError::FrameTooLong, None));
         }
         let mut g = self.lock();
+        if self.sync_unplug(&g) {
+            // TX-stop on a gone device: drop, do not requeue.
+            return Err((NicError::Unplugged, None));
+        }
         let cfg = &g.hw.cfg;
         if meta.vlan_tag.is_some() && !cfg.is_vlan_tx_insert {
             return Err((NicError::Invalid, None));
@@ -2135,6 +2180,9 @@ async fn aq_nic_polling_timer(nic: Arc<AqNic>, gen: u32) {
 #[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
 pub struct AqSkbInfo {
     pub protocol: u16,
+    /// `skb_network_header(skb) - skb_mac_header(skb)` (`len_l2`): 14,
+    /// plus 4 per inline 802.1Q / 802.1ad tag.
+    pub network_offset: u8,
     pub ipver: u8,
     pub l4proto: u8,
     pub network_header_len: u8,
@@ -2153,15 +2201,24 @@ pub const IPPROTO_UDP: u8 = 17;
 /// Parse the headers `aq_nic_map_skb` reads. The network header sits
 /// after the Ethernet header (and an inline 802.1Q / 802.1ad tag).
 pub fn aq_skb_info(frame: &[u8]) -> AqSkbInfo {
-    let mut info = AqSkbInfo::default();
+    let mut info = AqSkbInfo {
+        network_offset: ETH_HLEN as u8,
+        ..AqSkbInfo::default()
+    };
     if frame.len() < 14 {
         return info;
     }
     info.protocol = u16::from_be_bytes([frame[12], frame[13]]);
     let mut nh = 14usize;
-    if matches!(info.protocol, ETH_P_8021Q | ETH_P_8021AD) {
-        nh = 18;
+    let mut proto = info.protocol;
+    while matches!(proto, ETH_P_8021Q | ETH_P_8021AD) {
+        let Some(tagged) = frame.get(nh + 2..nh + 4) else {
+            break;
+        };
+        proto = u16::from_be_bytes([tagged[0], tagged[1]]);
+        nh += 4;
     }
+    info.network_offset = nh as u8;
     let Some(&v) = frame.get(nh) else {
         return info;
     };
@@ -2384,7 +2441,7 @@ pub(crate) fn aq_nic_map_skb_from<'a>(
             return Err(skb);
         }
         b.len_pkt = frame.len() as u32;
-        b.len_l2 = ETH_HLEN as u8;
+        b.len_l2 = info.network_offset;
         b.len_l3 = info.network_header_len;
         b.eop_index = 0xFFFF;
         b.is_ipv6 = info.ipver == 6;
@@ -2422,7 +2479,7 @@ pub(crate) fn aq_nic_map_skb_from<'a>(
     let partial = meta.csum_l4.is_some() || meta.tso_mss.is_some();
     if partial {
         let b = &mut ring.buff_ring[dx as usize];
-        b.is_ip_cso = info.protocol == ETH_P_IP;
+        b.is_ip_cso = info.ipver == 4;
         b.is_tcp_cso = info.l4proto == IPPROTO_TCP;
         b.is_udp_cso = info.l4proto == IPPROTO_UDP;
     }

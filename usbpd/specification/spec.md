@@ -34,7 +34,16 @@ point.**
 ## Scope
 
 ### Landed today
-- **`message`** — Header encode/decode + CtrlMsg/DataMsg enums, Power
+- **`message`** — Header encode/decode + CtrlMsg/DataMsg enums
+  (full control table through Get_Revision 0x18, incl.
+  Not_Supported / Get_Source_Cap_Extended / FR_Swap; reserved
+  values decode to `None`), Specification Revision negotiation
+  (`SpecRev::negotiate`: lowest common revision, Rev 1.0
+  unsupported; `unsupported_reply`: Not_Supported from Rev 3.0,
+  Reject before it, per Linux tcpm), and the Revision Message
+  Data Object codec (`RevisionDataObject`, RMDO bits 31..16;
+  `CURRENT` is Revision 3.1 Version 1.8) for answering
+  Get_Revision. Power
   Data Object codec (Fixed/Variable/Battery/Augmented per §6.4.1)
   and Request Data Object codec (§6.4.2). EPR wire types: EPR AVS
   APDO (sub-type 01b, §6.4.1.2.5.2 tables 6.14/6.21), AVS RDO
@@ -46,7 +55,10 @@ point.**
   (0x08) with the Enter_USB Data Object codec (§6.4.9): USB mode,
   DRD flags, cable speed/type/current, PCIe/DP/TBT3/host-present
   flags, strict on reserved field values.
-- **`tcpc`** — `Tcpc` trait: `set_role`, `cc_status`, `transmit`,
+- **`tcpc`** — `Tcpc` trait: `set_role`, `cc_status`, `set_vbus`,
+  `set_vconn(enable, VconnPin)`, `set_current_limit`, `poll_alert`
+  (default `Unsupported` for chips without the switch or surface),
+  `transmit`,
   `receive`, `hard_reset`. CcState/PortRole enums. SOP*-targeted
   I/O via `transmit_sop` / `receive_sop` plus `SopTarget` (Sop /
   SopPrime / SopDoublePrime); the defaults delegate SOP to
@@ -105,8 +117,14 @@ point.**
   chunked transport (26-byte chunks, 260-byte block cap, sender
   serving chunks by number, reassembler enforcing in-order chunks
   with one message type and Data Size and resetting on any
-  desync), and the EPR capabilities PDO-list codec (positions
-  1..=11, little-endian PDOs). Chunked only, matching Linux tcpm:
+  desync), the EPR capabilities PDO-list codec (positions
+  1..=11, little-endian PDOs), and the wire framing between the
+  chunk transport and a TCPC FIFO (`encode_chunk_frame` /
+  `encode_request_chunk_frame` / `decode_extended_frame`:
+  Extended bit set, Number of Data Objects covering Extended
+  Header + chunk data, zero padding; decode is strict on frame
+  length, object count, reserved types, and padding). Chunked
+  only, matching Linux tcpm:
   an unchunked Extended message is refused for the caller to
   answer Not_Supported. TCPM wiring — sending EPR capabilities
   after EPR entry and answering Request Chunk in the policy

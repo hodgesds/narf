@@ -65,6 +65,9 @@ narf-drivers-wireless-ath9k = { path = "ath9k", default-features = false, featur
 narf-drivers-wireless-ath10k = { path = "ath10k", default-features = false, features = ["builtin"] }
 # Qualcomm ath11k Wi-Fi 6 (promoted from the former src/ath11k/).
 narf-drivers-wireless-ath11k = { path = "ath11k", default-features = false, features = ["builtin"] }
+# Qualcomm ath12k Wi-Fi 7 (admission slice, #3721): PCI match plus a
+# park-and-refuse probe; no runtime profile yet.
+narf-drivers-wireless-ath12k = { path = "ath12k", default-features = false, features = ["builtin"] }
 # Broadcom/Infineon FullMAC family (promoted from the former
 # src/{brcmfmac,cyw43439}/): brcmfmac PCIe + CYW43439 SDIO in one family crate.
 narf-drivers-wireless-brcm = { path = "brcm", default-features = false, features = ["builtin"] }
@@ -82,6 +85,11 @@ zeroize = { version = "1", default-features = false, features = ["alloc"] }
 # owns the WCN6855 (the e1000/nvme precedent). AHB (IPQ/WCN6750) stays built
 # in; QCA6390 and QCN9074 have no claimant in this configuration.
 ath11k-module-only = []
+# Leave the built-in ath12k's PCI ids unclaimed so an early-loaded
+# ath12k.ko owns the WCN7850/QCN9274 function (the ath11k-module-only
+# precedent). The ath12k module build itself is a later slice of
+# #3721; until it lands this leaves the ids unclaimed entirely.
+ath12k-module-only = []
 # Leave the built-in mt76's PCI ids (MT7921/MT7922/MT7961/MT7920) unclaimed so
 # an early-loaded mt76.ko owns the function. Nothing is registered built in:
 # the retired copy-mode family host is gone and the module runs over the
@@ -120,7 +128,7 @@ rtl-module-only = []
 # (`iwlwifi::module_carries`: today every generation, Gen2 and Gen3) so an
 # early-loaded iwlwifi.ko owns the device.
 iwlwifi-module-only = []
-kernel-test = ["narf-bus/kernel-test", "narf-drivers-sdio/kernel-test", "narf-wireless/kernel-test", "narf-drivers-qcom-soc/kernel-test", "narf-power/wake-test", "narf-drivers-wireless-core/kernel-test", "narf-drivers-wireless-iwlwifi/kernel-test", "narf-drivers-wireless-rtl-usb/kernel-test", "narf-drivers-wireless-rtw/kernel-test", "narf-drivers-wireless-ath-core/kernel-test", "narf-drivers-wireless-ath9k/kernel-test", "narf-drivers-wireless-ath10k/kernel-test", "narf-drivers-wireless-ath11k/kernel-test", "narf-drivers-wireless-brcm/kernel-test", "narf-drivers-wireless-rtl/kernel-test"]
+kernel-test = ["narf-bus/kernel-test", "narf-drivers-sdio/kernel-test", "narf-wireless/kernel-test", "narf-drivers-qcom-soc/kernel-test", "narf-power/wake-test", "narf-drivers-wireless-core/kernel-test", "narf-drivers-wireless-iwlwifi/kernel-test", "narf-drivers-wireless-rtl-usb/kernel-test", "narf-drivers-wireless-rtw/kernel-test", "narf-drivers-wireless-ath-core/kernel-test", "narf-drivers-wireless-ath9k/kernel-test", "narf-drivers-wireless-ath10k/kernel-test", "narf-drivers-wireless-ath11k/kernel-test", "narf-drivers-wireless-ath12k/kernel-test", "narf-drivers-wireless-brcm/kernel-test", "narf-drivers-wireless-rtl/kernel-test"]
 
 [lints]
 workspace = true

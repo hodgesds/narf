@@ -2027,23 +2027,38 @@ pub fn aq_ptp_get_ring_cnt(nic: &AqNicInner, ring_type: AtlRingType) -> u32 {
 }
 
 /// `aq_ptp_get_stats(aq_nic, data)`: the PTP RX, TX (and A1 HWTS)
-/// ring counters.
+/// ring counters. `aq_ptp_get_ring_cnt` counts every ring whenever
+/// `aq_ptp` exists (Linux's rings are embedded structs, always
+/// present), so an unallocated ring pads its counted width with
+/// zeroes instead of shifting the following rings' values against
+/// `aq_ethtool_get_strings`' names.
 pub fn aq_ptp_get_stats(nic: &AqNicInner, data: &mut Vec<u64>) {
     let Some(ptp) = nic.aq_ptp.as_ref() else {
         return;
     };
 
-    if let Some(r) = ptp.ptp_rx.as_ref() {
-        r.fill_stats_data(data);
+    let rx_width = crate::ethtool::AQ_ETHTOOL_QUEUE_RX_STAT_NAMES.len();
+    let tx_width = crate::ethtool::AQ_ETHTOOL_QUEUE_TX_STAT_NAMES.len();
+    match ptp.ptp_rx.as_ref() {
+        Some(r) => {
+            r.fill_stats_data(data);
+        }
+        None => data.resize(data.len() + rx_width, 0),
     }
-    if let Some(r) = ptp.ptp_tx.as_ref() {
-        r.fill_stats_data(data);
+    match ptp.ptp_tx.as_ref() {
+        Some(r) => {
+            r.fill_stats_data(data);
+        }
+        None => data.resize(data.len() + tx_width, 0),
     }
 
     if ptp.a1_ptp {
         // Only Receive ring for HWTS
-        if let Some(r) = ptp.hwts_rx.as_ref() {
-            r.fill_stats_data(data);
+        match ptp.hwts_rx.as_ref() {
+            Some(r) => {
+                r.fill_stats_data(data);
+            }
+            None => data.resize(data.len() + rx_width, 0),
         }
     }
 }

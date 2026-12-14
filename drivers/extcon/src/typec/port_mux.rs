@@ -6,10 +6,11 @@
 //! `typec_port.mux`) and the class calls that drive them.
 //!
 //! Linux ref: `drivers/usb/typec/class.c` (`typec_register_port` takes
-//! `typec_switch_get` / `typec_mux_get` of the port device;
-//! `typec_set_orientation`, `typec_set_mode`) and `drivers/usb/typec/bus.c`
-//! (`typec_altmode_set_mux`: a port alternate mode's mux is the port's,
-//! looked up through the same firmware node).
+//! `typec_switch_get` / `typec_mux_get` / `typec_retimer_get` of the port
+//! device; `typec_set_orientation`, `typec_set_mode`) and
+//! `drivers/usb/typec/bus.c` (`typec_altmode_set_mux` /
+//! `typec_altmode_set_retimer`: a port alternate mode's mux and retimer
+//! are the port's, looked up through the same firmware node).
 //!
 //! Linux looks both up once, when the port registers, and defers the
 //! whole port driver while a described provider is missing. NARF looks
@@ -37,6 +38,7 @@ use crate::typec_mux::{
     fwnode_typec_mux_get, fwnode_typec_switch_get, typec_mux_set, typec_switch_set, TypecMux,
     TypecMuxState, TypecSwitch,
 };
+use crate::typec_retimer::{fwnode_typec_retimer_get, typec_retimer_set, TypecRetimer};
 
 /// A connector's switch and mux lookups and its deferred requests.
 #[derive(Clone, Debug, Default)]
@@ -44,15 +46,20 @@ pub(super) struct PortMux {
     /// `None`: not looked up yet; `Some(None)`: no switch described.
     sw: Option<Option<TypecSwitch>>,
     mux: Option<Option<TypecMux>>,
+    retimer: Option<Option<TypecRetimer>>,
     /// The last orientation asked for while the switch was deferred.
     pending_orientation: Option<Orientation>,
     /// The last mux state asked for while the mux was deferred.
     pending_state: Option<TypecMuxState>,
+    /// The last retimer state asked for while the retimer was deferred.
+    pending_retimer_state: Option<TypecMuxState>,
 }
 
 impl PortMux {
     fn pending(&self) -> bool {
-        self.pending_orientation.is_some() || self.pending_state.is_some()
+        self.pending_orientation.is_some()
+            || self.pending_state.is_some()
+            || self.pending_retimer_state.is_some()
     }
 }
 
@@ -82,6 +89,19 @@ impl TypecConnector {
         let mux = fwnode_typec_mux_get(fwnode.as_ref())?;
         self.inner.lock().port_mux.mux = Some(mux.clone());
         Ok(mux)
+    }
+
+    fn port_retimer(&self) -> Result<Option<TypecRetimer>, i64> {
+        let (cached, fwnode) = {
+            let g = self.inner.lock();
+            (g.port_mux.retimer.clone(), g.fwnode.clone())
+        };
+        if let Some(retimer) = cached {
+            return Ok(retimer);
+        }
+        let retimer = fwnode_typec_retimer_get(fwnode.as_ref())?;
+        self.inner.lock().port_mux.retimer = Some(retimer.clone());
+        Ok(retimer)
     }
 
     /// `typec_set_orientation`: program the port's orientation switches,
@@ -126,6 +146,22 @@ impl TypecConnector {
         self.typec_mux_set_state(state).await
     }
 
+    /// `typec_altmode_set_retimer` on one of the port's alternate
+    /// modes: program the port's retimers with `state`.
+    pub async fn typec_altmode_set_retimer(&self, state: TypecMuxState) -> Result<(), i64> {
+        let retimer = match self.port_retimer() {
+            Ok(retimer) => retimer,
+            Err(e) => {
+                if e == EPROBE_DEFER {
+                    self.inner.lock().port_mux.pending_retimer_state = Some(state);
+                }
+                return Err(e);
+            }
+        };
+        self.inner.lock().port_mux.pending_retimer_state = None;
+        typec_retimer_set(retimer.as_ref(), &state).await
+    }
+
     async fn typec_mux_set_state(&self, state: TypecMuxState) -> Result<(), i64> {
         let mux = match self.port_mux() {
             Ok(mux) => mux,
@@ -143,11 +179,18 @@ impl TypecConnector {
     /// Claim the deferred requests, once: a concurrent retry finds them
     /// gone and repeats nothing. A request that defers again is recorded
     /// again by the set it is retried through.
-    fn take_deferred_typec_mux(&self) -> (Option<Orientation>, Option<TypecMuxState>) {
+    fn take_deferred_typec_mux(
+        &self,
+    ) -> (
+        Option<Orientation>,
+        Option<TypecMuxState>,
+        Option<TypecMuxState>,
+    ) {
         let mut g = self.inner.lock();
         (
             g.port_mux.pending_orientation.take(),
             g.port_mux.pending_state.take(),
+            g.port_mux.pending_retimer_state.take(),
         )
     }
 
@@ -163,6 +206,11 @@ impl TypecConnector {
     /// The mode muxes found for the port, if looked up.
     pub fn typec_mux(&self) -> Option<TypecMux> {
         self.inner.lock().port_mux.mux.clone().flatten()
+    }
+
+    /// The retimers found for the port, if looked up.
+    pub fn typec_retimer(&self) -> Option<TypecRetimer> {
+        self.inner.lock().port_mux.retimer.clone().flatten()
     }
 }
 
@@ -184,12 +232,15 @@ pub fn retry_deferred_typec_muxes() {
 pub async fn apply_deferred_typec_muxes() {
     let ports: Vec<Arc<TypecConnector>> = TYPEC_REGISTRY.lock().clone();
     for conn in ports {
-        let (orientation, state) = conn.take_deferred_typec_mux();
+        let (orientation, state, retimer_state) = conn.take_deferred_typec_mux();
         if let Some(orientation) = orientation {
             let _ = conn.typec_set_orientation(orientation).await;
         }
         if let Some(state) = state {
             let _ = conn.typec_mux_set_state(state).await;
+        }
+        if let Some(state) = retimer_state {
+            let _ = conn.typec_altmode_set_retimer(state).await;
         }
     }
 }

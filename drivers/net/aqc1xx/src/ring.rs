@@ -1211,15 +1211,33 @@ impl AqRing {
             if !xdp && u32::from(self.buff_ring[head as usize].len) > AQ_CFG_RX_HDR_SIZE {
                 frag_cnt += 1;
             }
+            // Chain links are hardware-written (`next_desc_ptr` on an
+            // LRO chain): validate each step before following it. A
+            // valid link moves strictly forward from the current slot
+            // in ring order and lands on a posted descriptor
+            // (`sw_head..sw_tail`); the walk is capped at the ring size
+            // on both paths (the XDP path had no cap, so a cyclic chain
+            // looped in the poll). A link that is merely not completed
+            // yet (`hw_head` has not reached it) still waits for the
+            // next poll; an invalid link drops the head buffer and
+            // counts one error instead of wedging `sw_head` on it.
+            let dist = |i: u32| (i + size - self.sw_head) % size;
+            let hw_dist = dist(self.hw_head);
+            let tail_dist = dist(self.sw_tail);
             let mut b_ = head;
             loop {
                 let next_ = u32::from(self.buff_ring[b_ as usize].next);
-                if next_ >= size {
-                    return Err(NicError::Io);
-                }
                 frag_cnt += 1;
+                if next_ >= size
+                    || frag_cnt > size
+                    || dist(next_) <= dist(b_)
+                    || dist(next_) >= tail_dist
+                {
+                    self.stats.rx.errors += 1;
+                    return Ok(true);
+                }
                 b_ = next_;
-                let is_rsc_completed = aq_ring_dx_in_range(self.sw_head, next_, self.hw_head);
+                let is_rsc_completed = dist(b_) < hw_dist;
                 if !is_rsc_completed || (!xdp && frag_cnt > MAX_SKB_FRAGS) {
                     return Ok(false);
                 }

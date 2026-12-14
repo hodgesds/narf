@@ -61,6 +61,8 @@ pub mod security;
 #[cfg(feature = "builtin")]
 pub mod switch;
 #[cfg(feature = "builtin")]
+pub mod sysfs;
+#[cfg(feature = "builtin")]
 mod tbnet;
 #[cfg(feature = "builtin")]
 pub mod topology;

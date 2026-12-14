@@ -26,6 +26,7 @@
 //!   fwnode   — firmware nodes, software nodes, lookup   [Linux drivers/base/{property,swnode}.c]
 //!   usb_role — USB role switch class                    [Linux drivers/usb/roles/class.c]
 //!   typec_mux — orientation switch / mode mux class     [Linux drivers/usb/typec/mux.c]
+//!   typec_retimer — retimer class                       [Linux drivers/usb/typec/retimer.c]
 //! ```
 //!
 //! ## Layer contract
@@ -65,6 +66,7 @@ pub mod sysfs_bridge;
 pub mod typec;
 pub mod typec_class;
 pub mod typec_mux;
+pub mod typec_retimer;
 pub mod usb_role;
 
 mod tests;

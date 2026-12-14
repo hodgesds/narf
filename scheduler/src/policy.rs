@@ -146,8 +146,10 @@ pub struct TaskMeta {
     /// refuses these unconditionally — a hard safety floor that holds
     /// even if a user task were mis-pinned to `Affinity::any()`.
     pub addr_space: bool,
-    /// Accumulated virtual runtime in TSC cycles (EEVDF-lite; see
-    /// `specification/scheduling-policies.md` §4). Frozen while parked, so a
+    /// Accumulated weighted virtual runtime (EEVDF; see
+    /// `specification/scheduling-policies.md` §4): charged
+    /// `elapsed * NICE_0_LOAD / weight`, so it advances faster the lower
+    /// the task's weight. Frozen while parked, so a
     /// long-slept task reads a low value relative to the CPU's `VFLOOR` — the
     /// sleeper credit an eligibility policy (`EevdfScheduler`) uses to order
     /// picks and decide wake-preemption. Read-only projection of core state.
@@ -216,7 +218,8 @@ pub struct CpuLoad {
 /// dispatch and handed to [`Scheduler::wakeup_preempt`]. The running task's
 /// slot is detached from the queue during its poll, so this is how a policy
 /// sees the runner. `vdeadline` is the runner's EEVDF virtual-deadline
-/// protection horizon (`vruntime`-at-dispatch + base slice). Fair policies
+/// protection horizon (`vruntime`-at-dispatch + request slice / weight).
+/// Fair policies
 /// honor that protection first and test current's runnable eligibility once
 /// it has run out. See `specification/scheduling-policies.md` §5.
 #[derive(Copy, Clone, Debug)]
@@ -226,7 +229,8 @@ pub struct CurrentTask {
     pub priority: Priority,
     /// Virtual runtime at dispatch, in TSC cycles.
     pub vruntime: u64,
-    /// Protected virtual deadline = `vruntime`-at-dispatch + base slice.
+    /// Protected virtual deadline = `vruntime`-at-dispatch + request
+    /// slice (custom, else fair base, else kernel horizon) over weight.
     pub vdeadline: u64,
 }
 
@@ -346,11 +350,15 @@ pub struct SchedRow {
     pub runnable: bool,
     /// True for user / process-bearing tasks (never stolen cross-CPU).
     pub addr_space: bool,
-    /// Accumulated virtual runtime in TSC cycles (see `TaskMeta::vruntime`).
+    /// Accumulated weighted virtual runtime (see `TaskMeta::vruntime`).
     pub vruntime: u64,
     /// Absolute SCHED_DEADLINE deadline in cycles, once armed: the EDF
     /// ordering key within the deadline class. `None` otherwise.
     pub dl_deadline_cycles: Option<u64>,
+    /// EEVDF request slice in TSC cycles: the custom `sched_setattr`
+    /// slice, else the fair base slice for a user task, else the EEVDF
+    /// base horizon. The virtual deadline is `vruntime + slice / weight`.
+    pub slice_cycles: u64,
 }
 
 /// Why a task entered a policy's CPU-local queue ownership.
@@ -555,6 +563,7 @@ impl<'a> RunQueue<'a> {
                 addr_space: slot.awake.mm.is_user(),
                 vruntime: slot.sched_vruntime(),
                 dl_deadline_cycles: crate::user_policy::dl_abs_deadline(slot),
+                slice_cycles: crate::user_policy::request_slice_cycles(slot),
             })
             .chain(self.waiting)
     }
@@ -639,8 +648,9 @@ pub trait Scheduler: Any + Send + Sync + 'static {
     /// Runs in timer-IRQ / slice-ISR context (IF=0): must be allocation-free and
     /// must not block or re-enter scheduler installation. Best-effort — the core
     /// invokes it under non-blocking locks, so a tick may be skipped under
-    /// contention. Default no-op: FIFO / priority / class / eevdf keep the
-    /// core-owned slice behaviour until a policy opts in.
+    /// contention. Default no-op: FIFO / priority keep the core-owned slice
+    /// behaviour until a policy opts in; class and EEVDF run the periodic
+    /// balance pass ([`periodic_balance_tick`]).
     fn on_tick(&self, _ctx: &CpuSchedContext, _queue: &RunQueue<'_>) {}
 
     /// Choose one slot from `queue`. Returning `None`, a stale handle, or a
@@ -924,11 +934,24 @@ impl Scheduler for ClassScheduler {
                 // preempts and the core pick re-orders by deadline.
                 return WakePreemption::Now;
             }
-            if matches!(row.class, SchedClass::Default | SchedClass::Interactive) {
-                fair.observe(row.vruntime);
+            if row.class != SchedClass::Realtime {
+                fair.observe(row.vruntime, row.class, row.priority);
             }
         }
-        fair.decision()
+        // Second pass for the eligible-peer deadline, as in the EEVDF
+        // policy: eligibility needs the final weighted sums. Only the
+        // equal-priority fair peers observed above can win it; a strict
+        // priority difference was already decided in the first pass.
+        let peer_wins = queue.iter_sched().any(|row| {
+            row.runnable
+                && row.eligibility != BudgetEligibility::Throttled
+                && row.handle.task_id() != ctx.current.id
+                && row.class == ctx.current.class
+                && row.class != SchedClass::Realtime
+                && row.priority == ctx.current.priority
+                && fair.peer_wins(row.vruntime, row.class, row.priority, row.slice_cycles)
+        });
+        fair.decision(peer_wins)
     }
 
     fn name(&self) -> &'static str {
@@ -977,28 +1000,31 @@ impl Scheduler for ClassScheduler {
         best.map(|(handle, _)| handle)
     }
 
-    /// Periodic load balance (Linux `scheduler_tick` -> `load_balance`). Every
-    /// `CLASS_BALANCE_INTERVAL` ticks, if this CPU carries dispatchable surplus
-    /// and a peer is clearly lighter, shed one migratable task to it via
-    /// [`crate::migrate_task`] (push; the core kicks the target). Affinity-pinned
-    /// and address-space (user) tasks are never moved. The actual buffer +
-    /// snapshot live in the `#[inline(never)]` helper so a non-balance tick pays
-    /// only the counter bump, not the peer-load stack frame.
     fn on_tick(&self, ctx: &CpuSchedContext, queue: &RunQueue<'_>) {
-        let cpu = ctx.cpu.0 as usize;
-        if cpu >= narf_lib::percpu::MAX_CPUS {
-            return;
-        }
-        let n = CLASS_BALANCE_TICKS[cpu]
-            .fetch_add(1, Ordering::Relaxed)
-            .wrapping_add(1);
-        if n % CLASS_BALANCE_INTERVAL == 0 {
-            class_balance_pass(ctx.cpu, queue);
-        }
+        periodic_balance_tick(ctx, queue);
     }
 }
 
-/// Per-CPU counter gating [`ClassScheduler`]'s balance pass (keeps per-tick cost
+/// Periodic load balance (Linux `scheduler_tick` -> `load_balance` /
+/// `push_rt_tasks` / `pull_rt_task`), shared by the class and EEVDF
+/// policies: every [`BALANCE_INTERVAL`] ticks, push a blocked RT task to
+/// the lowest-priority allowed CPU, pull one from an overloaded peer
+/// when this CPU runs weaker work, or shed one fair task to a clearly
+/// lighter peer. A non-balance tick pays only the counter bump.
+pub(crate) fn periodic_balance_tick(ctx: &CpuSchedContext, queue: &RunQueue<'_>) {
+    let cpu = ctx.cpu.0 as usize;
+    if cpu >= narf_lib::percpu::MAX_CPUS {
+        return;
+    }
+    let n = BALANCE_TICKS[cpu]
+        .fetch_add(1, Ordering::Relaxed)
+        .wrapping_add(1);
+    if n % BALANCE_INTERVAL == 0 {
+        periodic_balance_pass(ctx, queue);
+    }
+}
+
+/// Per-CPU counter gating the balance pass (keeps per-tick cost
 /// to a single relaxed bump and migrations gentle). Padded to its own cache line:
 /// every CPU bumps its own counter every tick, so an unpadded `[AtomicU32; N]`
 /// (16 per line) would false-share, matching the padding on every other per-CPU
@@ -1013,11 +1039,11 @@ impl core::ops::Deref for BalanceTickCell {
     }
 }
 
-static CLASS_BALANCE_TICKS: [BalanceTickCell; narf_lib::percpu::MAX_CPUS] =
+static BALANCE_TICKS: [BalanceTickCell; narf_lib::percpu::MAX_CPUS] =
     [const { BalanceTickCell(AtomicU32::new(0)) }; narf_lib::percpu::MAX_CPUS];
 
 /// Run the balance pass at most once per this many ticks per CPU.
-const CLASS_BALANCE_INTERVAL: u32 = 8;
+const BALANCE_INTERVAL: u32 = 8;
 
 /// Test-only: clear the balancer's per-CPU tick counters so a request cadence
 /// from one smoke does not carry into the next. Called by
@@ -1027,22 +1053,88 @@ pub(crate) fn __reset_balance_state_for_test() {
     for cpu in 0..narf_lib::percpu::MAX_CPUS {
         blocking::reset(cpu);
     }
-    for cell in CLASS_BALANCE_TICKS.iter() {
+    for cell in BALANCE_TICKS.iter() {
         cell.store(0, Ordering::Relaxed);
     }
 }
 
-/// One `ClassScheduler` balance pass for `cpu`. Picks the least-loaded peer (idle
-/// preferred) and, only on a clear imbalance, sheds one runnable, un-pinned,
-/// non-user task whose affinity permits that peer. Kept cheap for the tick path:
+/// Fair-balance shed ranking for [`periodic_balance_pass`]: larger sheds
+/// first — (budget-eligibility tier, class rank, `Reverse(vruntime)` so the
+/// earliest virtual deadline is largest, negated raw priority).
+type FairShedKey = (u8, u8, core::cmp::Reverse<u64>, i16);
+
+/// One balance pass for `ctx.cpu`: RT push/pull first (see
+/// [`periodic_balance_tick`]), then fair balance — the least-loaded peer
+/// (idle preferred) and, only on a clear imbalance, the best runnable,
+/// un-pinned, non-user task whose affinity permits that peer. Kept cheap for the tick path:
 /// an O(1) `len()` early-out, O(1)-per-peer load visits (`for_each_peer_load`,
 /// no `MAX_CPUS`-wide buffer: at 1024 CPUs that alone would fill the 16 KiB IRQ
 /// stack this runs on), then a SINGLE local-queue scan that both counts
 /// runnable work and finds the shed candidate for the chosen target.
 #[inline(never)]
-fn class_balance_pass(cpu: CpuId, queue: &RunQueue<'_>) {
-    // Cheap gate: fewer than two queued tasks can never leave a runnable task
-    // local AND shed one, so skip the peer snapshot entirely.
+fn periodic_balance_pass(ctx: &CpuSchedContext, queue: &RunQueue<'_>) {
+    let cpu = ctx.cpu;
+    // RT push (Linux `push_rt_tasks`): a queued RT task blocked by this
+    // CPU's stronger-or-equal RT current — or by a DL current, which
+    // outranks every RT task — goes to the lowest-priority allowed CPU
+    // it can preempt, busy fair CPUs included — one queued task is
+    // enough, no load imbalance is required, and the cache-hot window
+    // does not apply (the core's `push_migratable` exempts RT/DL).
+    // Only an RT/DL current can block an RT task, so other CPUs skip
+    // the scan.
+    if matches!(
+        ctx.current.class,
+        SchedClass::Realtime | SchedClass::Deadline
+    ) {
+        let mut blocked: Option<(TaskHandle, Priority, i64, CpuMask)> = None;
+        for (handle, meta) in queue.iter_meta() {
+            if !meta.runnable
+                || meta.class != SchedClass::Realtime
+                || meta.budget_state.eligibility == BudgetEligibility::Throttled
+                || (meta.addr_space && !crate::user_task_smp_enabled())
+                || !crate::priority_blocked_by(
+                    SchedClass::Realtime,
+                    meta.priority,
+                    crate::CurrentPriority::Known(ctx.current.class, ctx.current.priority),
+                )
+            {
+                continue;
+            }
+            let better = blocked.as_ref().is_none_or(|(_, priority, order, _)| {
+                meta.priority.raw() < priority.raw()
+                    || (meta.priority == *priority && meta.rt_order < *order)
+            });
+            if better {
+                blocked = Some((
+                    handle,
+                    meta.priority,
+                    meta.rt_order,
+                    meta.affinity.allowed.mask(),
+                ));
+            }
+        }
+        if let Some((handle, priority, _, allowed)) = blocked {
+            if let Some(target) = crate::lowest_priority_allowed(
+                cpu.0 as usize,
+                allowed,
+                SchedClass::Realtime,
+                priority,
+            ) {
+                crate::migrate_task(handle, CpuId(target as u32));
+                return;
+            }
+        }
+    } else if let Some(victim) =
+        crate::rt_pull_victim(cpu.0 as usize, ctx.current.class, ctx.current.priority)
+    {
+        // RT pull (Linux `pull_rt_task`): this CPU runs weaker work while
+        // a peer's RT current blocks an RT task that would preempt us.
+        // The move itself runs at this CPU's next executor round.
+        crate::request_rt_pull(cpu.0 as usize, victim);
+        return;
+    }
+    // Fair balance. Cheap gate: fewer than two queued tasks can never leave
+    // a runnable task local AND shed one, so skip the peer snapshot entirely.
     if queue.len() < 2 {
         return;
     }
@@ -1094,19 +1186,44 @@ fn class_balance_pass(cpu: CpuId, queue: &RunQueue<'_>) {
     let Some((_, target)) = best else {
         return;
     };
-    // Single local scan: count runnable work AND remember the first task that
-    // could move to `target` (runnable, un-pinned, non-user, affinity permits it).
+    // Single local scan: count runnable work AND remember the best task
+    // that could move to `target` — eligibility tier, then class, then
+    // earliest virtual deadline, then nice — rather than the first.
+    // Realtime and deadline tasks are not shed here: a blocked RT task
+    // was pushed above, and an unblocked RT/DL task preempts this CPU's
+    // current at the next round.
     let mut my = 0u32;
-    let mut shed: Option<TaskHandle> = None;
+    let mut shed: Option<(TaskHandle, FairShedKey)> = None;
     for (handle, meta) in queue.iter_meta() {
         if !meta.runnable {
             continue;
         }
         my += 1;
-        if shed.is_none() && !meta.addr_space && meta.affinity.allowed.contains(target.cpu) {
-            shed = Some(handle);
+        if meta.addr_space
+            || matches!(meta.class, SchedClass::Realtime | SchedClass::Deadline)
+            || meta.budget_state.eligibility == BudgetEligibility::Throttled
+            || !meta.affinity.allowed.contains(target.cpu)
+        {
+            continue;
+        }
+        let tier = match meta.budget_state.eligibility {
+            BudgetEligibility::Eligible => 2,
+            BudgetEligibility::Borrowable => 1,
+            BudgetEligibility::Throttled => 0,
+        };
+        // Larger key sheds first; `Reverse(vruntime)` makes the earliest
+        // virtual deadline the largest.
+        let key = (
+            tier,
+            meta.class.rank(),
+            core::cmp::Reverse(meta.vruntime),
+            -(meta.priority.raw() as i16),
+        );
+        if shed.as_ref().is_none_or(|(_, best)| key > *best) {
+            shed = Some((handle, key));
         }
     }
+    let shed = shed.map(|(handle, _)| handle);
     // Keep at least one runnable task local, and shed only on a clear imbalance.
     if my < 2 || (my as u16) <= target.nr_queued.saturating_add(1) {
         return;
@@ -1444,17 +1561,16 @@ static POLICY_WANTS_TICK: AtomicBool = AtomicBool::new(false);
 
 /// These in-tree ZST policies never override `on_tick` (they ride the core's
 /// slice mechanism), so exclude them by type — the tick path then skips a
-/// guaranteed no-op. Mirrors [`observes_queue_events`]. `ClassScheduler` is NOT
-/// excluded: it overrides `on_tick` to run the periodic load balancer (Linux
-/// `scheduler_tick` -> `load_balance`), so the default scheduler takes the tick.
-/// Unknown/external policies default to `true` (safe: they may override
-/// `on_tick`), so the gate never silently drops a real decision. When a built-in
-/// later opts into `on_tick`, drop it from this exclusion list.
+/// guaranteed no-op. Mirrors [`observes_queue_events`]. `ClassScheduler` and
+/// `EevdfScheduler` are NOT excluded: both override `on_tick` to run the
+/// periodic balance pass (Linux `scheduler_tick` -> `load_balance`), so the
+/// boot-default EEVDF policy takes the tick. Unknown/external policies
+/// default to `true` (safe: they may override `on_tick`), so the gate never
+/// silently drops a real decision. When a built-in later opts into
+/// `on_tick`, drop it from this exclusion list.
 fn policy_uses_tick(scheduler: &dyn Scheduler) -> bool {
     let kind = scheduler.type_id();
-    kind != TypeId::of::<FifoScheduler>()
-        && kind != TypeId::of::<PriorityScheduler>()
-        && kind != TypeId::of::<crate::eevdf::EevdfScheduler>()
+    kind != TypeId::of::<FifoScheduler>() && kind != TypeId::of::<PriorityScheduler>()
 }
 
 fn store_policy_wants_tick(scheduler: &dyn Scheduler) {

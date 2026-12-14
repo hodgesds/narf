@@ -617,7 +617,16 @@ pub fn hw_atl_b0_hw_ring_rx_receive(hw: &mut AqHw, ring: &mut AqRing) -> AqResul
         } else {
             buff.len = core::cmp::min(u32::from(wb.pkt_len), frame_max) as u16;
             if buff.is_lro {
-                buff.next = wb.next_desc_ptr;
+                // next_desc_ptr is hardware-written: a value outside the
+                // ring must not become a chain link the clean walk
+                // follows. Mark the buffer errored and link it to the
+                // next slot so the walk terminates and drops the chain.
+                if u32::from(wb.next_desc_ptr) >= ring.size {
+                    buff.is_error = true;
+                    buff.next = next as u16;
+                } else {
+                    buff.next = wb.next_desc_ptr;
+                }
                 ring.stats.rx.lro_packets += 1;
             } else {
                 buff.next = next as u16;

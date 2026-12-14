@@ -559,6 +559,86 @@ fn smoke_aqc_data_rx_chain_edges() -> TestResult {
 }
 kernel_test_in!("drivers/net/aqc113", smoke_aqc_data_rx_chain_edges);
 
+fn smoke_aqc_data_rx_chain_invalid_next() -> TestResult {
+    let fake = DataFake::new();
+    let mut hw = hw_on(&fake, &HW_ATL_B0_CAPS_AQC107);
+    let mut cfg = AqNicCfg::new(&HW_ATL_B0_CAPS_AQC107);
+    cfg.rxds = 8;
+    // (a) Cyclic LRO chain, both paths: slot 0 -> 2 -> 0, slot 1 a
+    // separate frame. The invalid links drop their head buffers (one
+    // error each) instead of looping / wedging sw_head; slot 1 arrives.
+    for xdp in [false, true] {
+        let Some(mut r) = rx_ring(&cfg, xdp) else {
+            return TestResult::Fail("RX ring alloc failed");
+        };
+        wb(&r, 0, 0, 0, 0x1 | 0x1000, 2048, 2);
+        wb(&r, 1, 0, 0, 0x3, 100, 0);
+        wb(&r, 2, 0, 0, 0x1 | 0x1000, 2048, 0);
+        for i in 3..8 {
+            r.write_desc_dword(i, 2, 0);
+        }
+        let _ = b0ring::hw_atl_b0_hw_ring_rx_receive(&mut hw, &mut r);
+        let (mut out, mut wd) = (Vec::new(), 0);
+        if r.rx_clean(0, &mut wd, 64, xdp, 0, &mut out).is_err()
+            || out.len() != 1
+            || out[0].len() != 100
+            || wd != 3
+            || r.sw_head != 3
+            || r.stats.rx.errors != 2
+        {
+            return TestResult::Fail("cyclic LRO chain not dropped + counted");
+        }
+    }
+    // (b) next_desc_ptr outside the ring: receive marks the buffer
+    // errored and links it to the next slot; the chain drops as one
+    // error and nothing is delivered.
+    let Some(mut r) = rx_ring(&cfg, false) else {
+        return TestResult::Fail("RX ring alloc failed");
+    };
+    wb(&r, 0, 0, 0, 0x1 | 0x1000, 2048, 99);
+    wb(&r, 1, 0, 0, 0x3, 2548, 0);
+    for i in 2..8 {
+        r.write_desc_dword(i, 2, 0);
+    }
+    let _ = b0ring::hw_atl_b0_hw_ring_rx_receive(&mut hw, &mut r);
+    if !r.buff_ring[0].is_error || r.buff_ring[0].next != 1 {
+        return TestResult::Fail("out-of-ring next_desc_ptr not errored at receive");
+    }
+    let (mut out, mut wd) = (Vec::new(), 0);
+    let _ = r.rx_clean(0, &mut wd, 64, false, 0, &mut out);
+    if !out.is_empty() || wd != 2 || r.stats.rx.errors != 1 {
+        return TestResult::Fail("out-of-ring LRO chain not dropped as one error");
+    }
+    // (c) Tagged TSO: len_l2 is the actual network-header offset (18
+    // with one inline tag, 22 with two), and the IP checksum request
+    // keys on the IP version, not the outer ethertype (0x8100 here).
+    cfg.txds = 16;
+    for tags in 1..=2usize {
+        let Some(mut ring) = tx_ring(&cfg) else {
+            return TestResult::Fail("TX ring alloc failed");
+        };
+        let plain = eth_ipv4_tcp(3000);
+        let mut frame = Vec::new();
+        frame.extend_from_slice(&plain[..12]);
+        for _ in 0..tags {
+            frame.extend_from_slice(&[0x81, 0x00, 0x01, 0x23]);
+        }
+        frame.extend_from_slice(&plain[12..]);
+        if aq_skb_info(&frame).network_offset != (14 + 4 * tags) as u8 {
+            return TestResult::Fail("tagged network_offset wrong");
+        }
+        let n = aq_nic_map_skb(&cfg, &mut ring, &frame, &TxMeta::with_tso(1448));
+        if n != 2
+            || ring.buff_ring[0].len_l2 != (14 + 4 * tags) as u8
+            || !ring.buff_ring[1].is_ip_cso
+        {
+            return TestResult::Fail("tagged TSO len_l2 / IP-csum wrong");
+        }
+    }
+    TestResult::Pass
+}
+kernel_test_in!("drivers/net/aqc113", smoke_aqc_data_rx_chain_invalid_next);
+
 fn smoke_aqc_data_rx_frag_limits() -> TestResult {
     let fake = DataFake::new();
     let mut hw = hw_on(&fake, &HW_ATL_B0_CAPS_AQC107);

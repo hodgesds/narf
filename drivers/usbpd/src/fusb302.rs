@@ -87,7 +87,9 @@ use alloc::vec::Vec;
 use core::fmt::Debug;
 
 use narf_lib::sync::IrqSafeSpinLock;
-use narf_usbpd::tcpc::{CcState, CcStatus, PortRole, SopTarget, Tcpc, TcpcError};
+use narf_usbpd::tcpc::{
+    CcState, CcStatus, CurrentLimit, PortRole, SopTarget, Tcpc, TcpcAlert, TcpcError, VconnPin,
+};
 
 // ── I²C address ────────────────────────────────────────────────────
 
@@ -133,12 +135,20 @@ pub const SWITCHES0_PDWN1: u8 = 1 << 0;
 pub const SWITCHES0_PDWN2: u8 = 1 << 1;
 pub const SWITCHES0_MEAS_CC1: u8 = 1 << 2;
 pub const SWITCHES0_MEAS_CC2: u8 = 1 << 3;
+pub const SWITCHES0_VCONN_CC1: u8 = 1 << 4;
+pub const SWITCHES0_VCONN_CC2: u8 = 1 << 5;
 pub const SWITCHES0_PU_EN1: u8 = 1 << 6;
 pub const SWITCHES0_PU_EN2: u8 = 1 << 7;
 
-// CONTROL0 bits.
+// CONTROL0 bits. HOST_CUR[1:0] (bits 3:2) selects the Rp current:
+// 00 = no pull-up current, 01 = 80 uA (USB default), 10 = 180 uA
+// (1.5 A), 11 = 330 uA (3.0 A) (datasheet Table "Control0").
 pub const CONTROL0_TX_FLUSH: u8 = 1 << 6;
 pub const CONTROL0_INT_MASK: u8 = 1 << 5;
+pub const CONTROL0_HOST_CUR_MASK: u8 = 0x3 << 2;
+pub const CONTROL0_HOST_CUR_DEFAULT: u8 = 0x1 << 2;
+pub const CONTROL0_HOST_CUR_1A5: u8 = 0x2 << 2;
+pub const CONTROL0_HOST_CUR_3A0: u8 = 0x3 << 2;
 pub const CONTROL0_TX_START: u8 = 1 << 0;
 
 // CONTROL3: SEND_HARD_RESET self-clears once the wire transition fires.
@@ -239,7 +249,8 @@ impl Fusb302 {
     /// probe; equivalent to the datasheet's "initialization sequence":
     ///   1. SW_RES
     ///   2. POWER = all banks on
-    ///   3. CONTROL0 = clear TX_FLUSH | INT_MASK
+    ///   3. CONTROL0 = HOST_CUR default (80 uA), TX_FLUSH/INT_MASK
+    ///      clear; SWITCHES0 VCONN_CC1/2 clear (VCONN off)
     ///   4. CONTROL1 = ENSOP1 | ENSOP2 — without these the chip
     ///      never queues SOP'/SOP'' packets, so cable-plug traffic
     ///      is invisible to `receive_sop` (datasheet Table 23).
@@ -247,7 +258,12 @@ impl Fusb302 {
     pub fn init(&self) -> Result<(), TcpcError> {
         self.write(REG_RESET, RESET_SW_RES)?;
         self.write(REG_POWER, POWER_ALL)?;
-        self.write(REG_CONTROL0, 0)?; // clear TX_FLUSH + INT_MASK
+        self.write(REG_CONTROL0, CONTROL0_HOST_CUR_DEFAULT)?;
+        let sw0 = self.read(REG_SWITCHES0)?;
+        self.write(
+            REG_SWITCHES0,
+            sw0 & !(SWITCHES0_VCONN_CC1 | SWITCHES0_VCONN_CC2),
+        )?;
         self.write(REG_CONTROL1, CONTROL1_ENSOP1 | CONTROL1_ENSOP2)?;
         Ok(())
     }
@@ -500,6 +516,48 @@ impl Tcpc for Fusb302 {
         let c3 = self.read(REG_CONTROL3)?;
         self.write(REG_CONTROL3, c3 | CONTROL3_SEND_HARD_RESET)
     }
+
+    // No set_vbus: the FUSB302B has no VBUS switch (VBUS is a
+    // sense input, STATUS0.VBUSOK); board FETs own the rail, so
+    // the trait default answers Unsupported.
+
+    fn set_vconn(&self, enable: bool, pin: VconnPin) -> Result<(), TcpcError> {
+        let mut sw0 = self.read(REG_SWITCHES0)?;
+        sw0 &= !(SWITCHES0_VCONN_CC1 | SWITCHES0_VCONN_CC2);
+        if enable {
+            sw0 |= match pin {
+                VconnPin::Cc1 => SWITCHES0_VCONN_CC1,
+                VconnPin::Cc2 => SWITCHES0_VCONN_CC2,
+            };
+        }
+        self.write(REG_SWITCHES0, sw0)
+    }
+
+    fn set_current_limit(&self, limit: CurrentLimit) -> Result<(), TcpcError> {
+        let mut c0 = self.read(REG_CONTROL0)?;
+        c0 &= !CONTROL0_HOST_CUR_MASK;
+        c0 |= match limit {
+            CurrentLimit::Default => CONTROL0_HOST_CUR_DEFAULT,
+            CurrentLimit::A1_5 => CONTROL0_HOST_CUR_1A5,
+            CurrentLimit::A3_0 => CONTROL0_HOST_CUR_3A0,
+        };
+        self.write(REG_CONTROL0, c0)
+    }
+
+    fn poll_alert(&self) -> Result<TcpcAlert, TcpcError> {
+        // STATUS0/STATUS1 only: INTERRUPT is clear-on-read, and
+        // polling must not consume IRQ state nobody services yet.
+        let s0 = self.read(REG_STATUS0)?;
+        let s1 = self.read(REG_STATUS1)?;
+        Ok(TcpcAlert {
+            vbus_ok: s0 & STATUS0_VBUSOK != 0,
+            activity: s0 & STATUS0_ACTIVITY != 0,
+            alert: s0 & STATUS0_ALERT != 0,
+            wake: s0 & STATUS0_WAKE != 0,
+            rx_pending: s1 & STATUS1_RX_EMPTY == 0,
+            tx_empty: s1 & STATUS1_TX_EMPTY != 0,
+        })
+    }
 }
 
 // ── Mock I²C bus for tests ─────────────────────────────────────────
@@ -558,6 +616,11 @@ mod mock {
         /// tests).
         pub fn set_reg(&self, reg: u8, value: u8) {
             self.regs.lock()[reg as usize] = value;
+        }
+
+        /// Read back a register the driver wrote.
+        pub fn get_reg(&self, reg: u8) -> u8 {
+            self.regs.lock()[reg as usize]
         }
     }
 

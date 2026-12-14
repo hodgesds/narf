@@ -44,7 +44,7 @@ use crate::message::{
     decode_message, encode_message, CtrlMsg, DataMsg, DataRole, FixedRdo, Header, PowerRole,
     SourcePdo, SpecRev,
 };
-use crate::tcpc::{PortRole, Tcpc, TcpcError};
+use crate::tcpc::{PortRole, Tcpc, TcpcError, VconnPin};
 use crate::UsbPd;
 
 /// Sink Policy Engine state (§8.3.3.3).
@@ -707,9 +707,26 @@ impl SinkPort {
         }
     }
 
+    /// Drive VCONN on the non-CC pin. A chip that cannot
+    /// (`Unsupported`: firmware-mediated) keeps the software flag
+    /// only; a bus error fails the swap step.
+    fn drive_vconn(&self, enable: bool) -> Result<(), SinkError> {
+        let pin = self
+            .tcpc
+            .cc_status()
+            .ok()
+            .and_then(VconnPin::from_cc_status)
+            .unwrap_or(VconnPin::Cc2);
+        match self.tcpc.set_vconn(enable, pin) {
+            Ok(()) | Err(TcpcError::Unsupported) => Ok(()),
+            Err(e) => Err(SinkError::Tcpc(e)),
+        }
+    }
+
     fn step_vconn_swap_start(&self) -> Result<StepOutcome, SinkError> {
-        // We are now the VConn supplier; emit PS_RDY so the partner
-        // can finish turning theirs off.
+        // We are now the VConn supplier: drive the pin, then emit
+        // PS_RDY so the partner can finish turning theirs off.
+        self.drive_vconn(true)?;
         self.send_control(CtrlMsg::PsRdy)?;
         self.is_vconn_supplier.store(1, Ordering::Release);
         self.set_state(SinkState::Ready);
@@ -729,6 +746,7 @@ impl SinkPort {
         if CtrlMsg::from_u8(h.msg_type) != Some(CtrlMsg::PsRdy) {
             return Err(SinkError::Protocol);
         }
+        self.drive_vconn(false)?;
         self.is_vconn_supplier.store(0, Ordering::Release);
         self.set_state(SinkState::Ready);
         Ok(StepOutcome::VconnSwapped {

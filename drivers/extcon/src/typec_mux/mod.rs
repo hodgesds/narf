@@ -278,6 +278,8 @@ impl core::fmt::Debug for TypecMuxDesc {
 pub struct ClassDevice {
     name: String,
     fwnode: Option<Fwnode>,
+    /// The class the device sits in (`typec_mux`, `typec_retimer`).
+    class: &'static str,
     /// `typec_switch_dev_type.name` / `typec_mux_dev_type.name`.
     devtype: &'static str,
     registered: AtomicBool,
@@ -286,10 +288,16 @@ pub struct ClassDevice {
 }
 
 impl ClassDevice {
-    fn new(name: String, fwnode: Option<Fwnode>, devtype: &'static str) -> Self {
+    pub(crate) fn new(
+        name: String,
+        fwnode: Option<Fwnode>,
+        class: &'static str,
+        devtype: &'static str,
+    ) -> Self {
         Self {
             name,
             fwnode,
+            class,
             devtype,
             registered: AtomicBool::new(true),
             kobj: IrqSafeSpinLock::new(None),
@@ -305,8 +313,14 @@ impl ClassDevice {
     pub fn devtype(&self) -> &'static str {
         self.devtype
     }
+    pub fn class_name(&self) -> &'static str {
+        self.class
+    }
     pub fn is_registered(&self) -> bool {
         self.registered.load(Ordering::Acquire)
+    }
+    pub(crate) fn mark_unregistered(&self) {
+        self.registered.store(false, Ordering::Release);
     }
     /// The device's sysfs node, once published.
     pub fn kobject(&self) -> Option<Arc<Kobject>> {
@@ -406,7 +420,7 @@ fn class_add(member: Member) -> Result<(), i64> {
     Ok(())
 }
 
-fn publish(dev: &ClassDevice, parent: &SysfsParent) {
+pub(crate) fn publish(dev: &ClassDevice, parent: &SysfsParent) {
     match parent {
         SysfsParent::Virtual => sysfs::publish(dev, None),
         SysfsParent::Device(p) => sysfs::publish(dev, Some(p)),
@@ -425,7 +439,7 @@ pub fn typec_switch_register(desc: TypecSwitchDesc) -> Result<Arc<TypecSwitchDev
         desc.name.as_deref().unwrap_or(desc.parent_name.as_str())
     );
     let sw = Arc::new(TypecSwitchDev {
-        dev: ClassDevice::new(name, desc.fwnode, "orientation_switch"),
+        dev: ClassDevice::new(name, desc.fwnode, "typec_mux", "orientation_switch"),
         ops: desc.ops,
     });
     class_add(Member::Switch(sw.clone()))?;
@@ -441,7 +455,7 @@ pub fn typec_mux_register(desc: TypecMuxDesc) -> Result<Arc<TypecMuxDev>, i64> {
         desc.name.as_deref().unwrap_or(desc.parent_name.as_str())
     );
     let mux = Arc::new(TypecMuxDev {
-        dev: ClassDevice::new(name, desc.fwnode, "mode_switch"),
+        dev: ClassDevice::new(name, desc.fwnode, "typec_mux", "mode_switch"),
         ops: desc.ops,
     });
     class_add(Member::Mux(mux.clone()))?;
@@ -531,7 +545,7 @@ fn find_mux(fwnode: &Fwnode) -> Option<Arc<TypecMuxDev>> {
 /// The class matchers (`typec_switch_match` / `typec_mux_match`): a graph
 /// remote must carry the connection property; a described device that has
 /// not registered defers; one already found is skipped.
-fn class_match<T>(
+pub(crate) fn class_match<T>(
     fwnode: &Fwnode,
     id: Option<&str>,
     found: &[Result<Arc<T>, i64>],
@@ -556,7 +570,7 @@ fn class_match<T>(
 
 /// Collect a lookup's answers as `fwnode_typec_*_get` does: none is no
 /// handle (`NULL`), any error is that error.
-fn collect<T>(hits: Vec<Result<Arc<T>, i64>>) -> Result<Option<Vec<Arc<T>>>, i64> {
+pub(crate) fn collect<T>(hits: Vec<Result<Arc<T>, i64>>) -> Result<Option<Vec<Arc<T>>>, i64> {
     if hits.is_empty() {
         return Ok(None);
     }

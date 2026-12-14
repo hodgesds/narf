@@ -1439,11 +1439,16 @@ fn smoke_aqc_life_remove() -> TestResult {
         crate::pci::aq_pci_remove_nic(&nic);
         return TestResult::Fail("could not open the registered interface");
     }
+    // The open bound queue 0's zero-copy TX pool; remove must free it.
+    let had_pool = nic.ndev.tx_pool(0).is_some();
     // aq_pci_remove: unregister_netdev closes (firmware deinit with the
     // link down), the name and the adapter go, PM ops withdrawn, rings
     // and vectors freed, the IPC rings released, detached.
     FW_LOG.lock().clear();
     crate::pci::aq_pci_remove_nic(&nic);
+    if !had_pool || nic.ndev.tx_pool(0).is_some() {
+        return TestResult::Fail("remove did not free the TX pools");
+    }
     if running(&nic) || fw_log() != [FwCall::Deinit] || dev.host_mode() != DEV_HOST_MODE_SHUTDOWN {
         return TestResult::Fail("remove did not close the running device");
     }
@@ -1478,7 +1483,22 @@ fn smoke_aqc_life_remove_after_surprise_unplug() -> TestResult {
     let name = nic.ifname();
     narf_net::iface::set_link_state(name, true);
     let opened = crate::netdev::aq_ndev_admin_work(&nic).is_ok();
+    // Carrier up, then the function vanishes: an all-ones read latches
+    // hw.flags, and the next service pass must propagate it to the NIC
+    // flags, drop the carrier (TX-stop), end the service timer and
+    // touch no firmware mailbox.
+    crate::netdev::netif_carrier_on(&nic);
     dev.unplugged.store(true, Ordering::Release);
+    let _ = nic.lock().hw.read32(0);
+    FW_LOG.lock().clear();
+    let gen = nic.service_generation();
+    if nic.aq_nic_service_task(gen)
+        || crate::netdev::netif_carrier_ok(&nic)
+        || !nic.flags_test(crate::hw::AQ_NIC_FLAG_ERR_UNPLUG)
+        || !fw_log().is_empty()
+    {
+        return TestResult::Fail("service task did not propagate unplug / stop");
+    }
     FW_LOG.lock().clear();
     crate::pci::aq_pci_remove_nic(&nic);
     if !opened {
