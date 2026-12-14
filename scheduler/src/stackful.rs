@@ -2017,7 +2017,11 @@ unsafe fn try_direct_handoff(
                     .vruntime
                     .wrapping_add(crate::eevdf::calc_delta_fair(
                         ran,
-                        crate::eevdf::weight(root_sched.class, root_sched.priority),
+                        crate::eevdf::weight(
+                            root_sched.class,
+                            root_sched.priority,
+                            root_sched.cgroup.weight,
+                        ),
                     )),
                 Ordering::Relaxed,
             );
@@ -2586,6 +2590,7 @@ pub(crate) fn runnable_direct_root(cpu: usize) -> Option<crate::policy::SchedRow
             runnable: true,
             addr_space: !root.user_context.load(Ordering::Acquire).is_null(),
             vruntime: direct_state.root_vruntime.load(Ordering::Relaxed),
+            cgroup: crate::priority::CgroupCpuConfig::default(),
             // Direct handoff is ordinary-class only; never a DL task.
             dl_deadline_cycles: None,
             // The root's request slice is not published with its snapshot;

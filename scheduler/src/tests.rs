@@ -813,6 +813,164 @@ kernel_test_in!(
     smoke_scheduler_cgroup_affinity_resolves_process_to_task
 );
 
+/// cgroup cpu config is separate from nice/RT priority: a weight/idle/
+/// quota publication for a SCHED_FIFO-99 task must leave
+/// `Priority(-99)` and the realtime class untouched, quota charging
+/// throttles the shared group until the next period, a second thread
+/// of the process folds the same config, and clearing (detach)
+/// restores the default config — again without touching priority.
+#[cfg(feature = "cgroup")]
+fn smoke_scheduler_cgroup_cpu_config_separate_from_rt_priority() -> TestResult {
+    use crate::{Affinity, CgroupCpuConfig, Priority, SchedClass, TaskSpec};
+    use core::sync::atomic::{AtomicU64, Ordering};
+
+    const OUTER_PID: u64 = 0x3711_0001;
+    const GROUP: u64 = 0x3711_0002;
+    static MAIN_TASK: AtomicU64 = AtomicU64::new(u64::MAX);
+    static THREAD_TASK: AtomicU64 = AtomicU64::new(u64::MAX);
+
+    fn process_to_task(pid: u64) -> Option<u64> {
+        (pid == OUTER_PID).then(|| MAIN_TASK.load(Ordering::Acquire))
+    }
+    fn task_to_pid(task: u64) -> Option<u64> {
+        (task == MAIN_TASK.load(Ordering::Acquire) || task == THREAD_TASK.load(Ordering::Acquire))
+            .then_some(OUTER_PID)
+    }
+    fn task_to_tid(_task: u64) -> Option<u64> {
+        None
+    }
+    fn slot_spec(id: crate::TaskId) -> Option<TaskSpec> {
+        for q in crate::READY.iter() {
+            let g = q.lock();
+            if let Some(dq) = g.as_ref() {
+                if let Some(slot) = dq.iter().find(|s| s.id == id) {
+                    return Some(slot.spec);
+                }
+            }
+        }
+        for q in crate::PARKED.iter() {
+            let g = q.lock();
+            if let Some(parked) = g.as_ref() {
+                if let Some(entry) = parked.get(&id) {
+                    return Some(entry.slot.spec);
+                }
+            }
+        }
+        None
+    }
+
+    crate::__reset_queues_for_test();
+    crate::cgroup::__reset_hooks_for_test();
+    let main = crate::spawn_with_spec(
+        core::future::pending::<()>(),
+        TaskSpec {
+            affinity: Affinity::any(),
+            class: SchedClass::Realtime,
+            priority: Priority(-99),
+            ..TaskSpec::unthrottled()
+        },
+    );
+    let thread = crate::spawn_with_spec(
+        core::future::pending::<()>(),
+        TaskSpec {
+            affinity: Affinity::any(),
+            ..TaskSpec::unthrottled()
+        },
+    );
+    MAIN_TASK.store(main.raw(), Ordering::Release);
+    THREAD_TASK.store(thread.raw(), Ordering::Release);
+
+    let result = crate::cgroup::with_process_task_resolver_for_test(process_to_task, || {
+        crate::cgroup::with_task_identity_resolvers_for_test(task_to_pid, task_to_tid, || {
+            crate::set_cgroup_quota_group(GROUP, Some(1_000), 100_000, 0);
+            let config = CgroupCpuConfig {
+                weight: 500,
+                idle: true,
+                quotas: [GROUP, 0, 0, 0],
+                key: OUTER_PID,
+                tid_key: 0,
+            };
+            if !crate::apply_cgroup_cpu(OUTER_PID, config) {
+                return TestResult::Fail("cgroup cpu config publication rejected");
+            }
+            // FIFO99: priority encoding and class unchanged by the write.
+            let Some(spec) = slot_spec(main) else {
+                return TestResult::Fail("main slot not found after config write");
+            };
+            if spec.priority != Priority(-99) || spec.class != SchedClass::Realtime {
+                return TestResult::Fail("cpu.weight write overwrote RT priority/class");
+            }
+            if spec.cgroup.weight != 500 || !spec.cgroup.idle {
+                return TestResult::Fail("effective weight/idle not applied to main thread");
+            }
+            // All threads: the sibling folds the pid config at its next
+            // enqueue/dispatch boundary (refresh is that fold).
+            let mut folded = false;
+            for q in crate::READY.iter() {
+                let mut g = q.lock();
+                if let Some(dq) = g.as_mut() {
+                    if let Some(slot) = dq.iter_mut().find(|s| s.id == thread) {
+                        crate::cgroup::refresh_slot_cgroup(slot);
+                        folded = slot.spec.cgroup.weight == 500 && slot.spec.cgroup.idle;
+                    }
+                }
+            }
+            if !folded {
+                return TestResult::Fail("sibling thread did not fold the process config");
+            }
+            // Quota: charging one full quota throttles the group; the
+            // next period replenishes it.
+            let now = narf_time::now_cycles();
+            let quota_cycles = narf_time::ns_to_cycles(1_000_000);
+            let mut throttled = false;
+            let mut replenished = false;
+            for q in crate::READY.iter() {
+                let g = q.lock();
+                if let Some(dq) = g.as_ref() {
+                    if let Some(slot) = dq.iter().find(|s| s.id == main) {
+                        crate::cgroup::charge_cgroup_cpu(slot, quota_cycles, now);
+                        throttled = crate::cgroup::cgroup_quota_view(slot, now).is_some_and(|v| {
+                            v.eligibility == crate::BudgetEligibility::Throttled
+                                && v.replenish_at_cycles.is_some_and(|at| at > now)
+                        });
+                        replenished = crate::cgroup::cgroup_quota_view(
+                            slot,
+                            now.saturating_add(narf_time::ns_to_cycles(100_000_000)),
+                        )
+                        .is_some_and(|v| v.eligibility == crate::BudgetEligibility::Eligible);
+                    }
+                }
+            }
+            if !throttled || !replenished {
+                return TestResult::Fail("cpu.max quota did not throttle/replenish");
+            }
+            if crate::cgroup_quota_stats(GROUP).nr_throttled == 0 {
+                return TestResult::Fail("quota group recorded no throttling");
+            }
+            // Detach restore: default config back, priority still -99.
+            if !crate::clear_cgroup_cpu(OUTER_PID) {
+                return TestResult::Fail("detach clear rejected");
+            }
+            let Some(spec) = slot_spec(main) else {
+                return TestResult::Fail("main slot lost after detach");
+            };
+            if !spec.cgroup.is_default() || spec.priority != Priority(-99) {
+                return TestResult::Fail("detach did not restore default / touched priority");
+            }
+            TestResult::Pass
+        })
+    });
+    crate::set_cgroup_quota_group(GROUP, None, 0, 0);
+    crate::__reset_queues_for_test();
+    crate::cgroup::__reset_hooks_for_test();
+    result
+}
+#[cfg(feature = "cgroup")]
+kernel_test_in!(
+    "scheduler",
+    smoke_scheduler_cgroup_cpu_config_separate_from_rt_priority
+);
+
 fn smoke_scheduler_donate_to_rejects_revoked_cap() -> TestResult {
     use crate::{donate_to, DonateError, Task, TaskId};
     use narf_capabilities::{Cap, Invoke};
@@ -5096,15 +5254,16 @@ fn smoke_eevdf_wakeup_preempt_rule() -> TestResult {
                 batch: false,
                 vruntime: start,
                 vdeadline: start.saturating_add(BASE),
+                cgroup: crate::priority::CgroupCpuConfig::default(),
             },
         };
         let mut fair = FairWake::new(&ctx);
         for &v in peers {
-            fair.observe(v, SchedClass::Default, Priority::NORMAL);
+            fair.observe(v, SchedClass::Default, Priority::NORMAL, 100);
         }
         let peer_wins = peers
             .iter()
-            .any(|&v| fair.peer_wins(v, SchedClass::Default, Priority::NORMAL, BASE));
+            .any(|&v| fair.peer_wins(v, SchedClass::Default, Priority::NORMAL, 100, BASE));
         fair.decision(peer_wins)
     };
     // A single peer slightly behind the runner: the common ping-pong, where
@@ -5191,7 +5350,7 @@ fn smoke_eevdf_weighted_nice_share_and_lag() -> TestResult {
         CpuSchedContext, CurrentTask, QuantumUnit, RunQueue, Scheduler, WakePreemption,
     };
     use crate::{CpuId, Priority, SchedClass, TaskId, EEVDF_BASE_SLICE as BASE};
-    let w = |nice: i8| weight(SchedClass::Default, Priority(nice));
+    let w = |nice: i8| weight(SchedClass::Default, Priority(nice), 100);
     if w(0) != 1024 || w(19) != 15 || w(-20) != 88761 {
         return TestResult::Fail("nice weights drifted from sched_prio_to_weight");
     }
@@ -5278,11 +5437,12 @@ fn smoke_eevdf_weighted_nice_share_and_lag() -> TestResult {
                 batch: false,
                 vruntime: 0,
                 vdeadline: calc_delta_fair(BASE, w(runner_nice)),
+                cgroup: crate::priority::CgroupCpuConfig::default(),
             },
         };
         let mut fair = FairWake::new(&ctx);
-        fair.observe(0, SchedClass::Default, Priority(peer_nice));
-        let peer_wins = fair.peer_wins(0, SchedClass::Default, Priority(peer_nice), BASE);
+        fair.observe(0, SchedClass::Default, Priority(peer_nice), 100);
+        let peer_wins = fair.peer_wins(0, SchedClass::Default, Priority(peer_nice), 100, BASE);
         fair.decision(peer_wins)
     };
     if wake(19, BASE / 2, 0) != WakePreemption::After(BASE)
@@ -5769,8 +5929,9 @@ fn smoke_eevdf_idle_tiny_share_and_same_class_wake() -> TestResult {
             // weight, as dispatch publishes it.
             vdeadline: crate::eevdf::calc_delta_fair(
                 crate::EEVDF_BASE_SLICE,
-                crate::eevdf::weight(SchedClass::Idle, crate::Priority::NORMAL),
+                crate::eevdf::weight(SchedClass::Idle, crate::Priority::NORMAL, 100),
             ),
+            cgroup: crate::priority::CgroupCpuConfig::default(),
         },
     };
     {
@@ -8144,6 +8305,7 @@ fn smoke_class_wake_preemption_respects_priority_and_protection() -> TestResult 
             batch: false,
             vruntime: 0,
             vdeadline: crate::EEVDF_BASE_SLICE,
+            cgroup: crate::priority::CgroupCpuConfig::default(),
         },
     };
     let mut valid = true;
@@ -8799,6 +8961,7 @@ fn smoke_sched_public_freq_hint_reaches_hook() -> TestResult {
             batch: false,
             vruntime: 0,
             vdeadline: 0,
+            cgroup: crate::priority::CgroupCpuConfig::default(),
         },
     };
     SEEN_CPU.store(u64::MAX, Ordering::Release);

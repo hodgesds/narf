@@ -17597,7 +17597,10 @@ pub fn __test_register_thread_mapping(tid_raw: u64, task_raw: u64, tgid_raw: u64
     register_thread_task_mapping(tid_raw, task_raw, tgid_raw);
 }
 
-pub(crate) fn task_to_linux_tid_raw(task_raw: u64) -> Option<u64> {
+/// Linux tid of a non-leader thread task (`None` for leaders/kernel
+/// tasks). Installed into the scheduler at boot so a threaded-cgroup
+/// cpu config keyed by tid can win over the process config.
+pub fn task_to_linux_tid_raw(task_raw: u64) -> Option<u64> {
     TASK_TO_LINUX_TID[pid_task_shard(task_raw)]
         .map
         .lock()

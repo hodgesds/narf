@@ -1539,6 +1539,21 @@ The legacy cgroup-v1 `cpuset.memory_migrate` file is not exposed on the
 cgroup-v2 mount. Effective-memory-mask changes affect subsequent placement;
 they do not implicitly migrate already-resident pages.
 
+### 3.3.1.1 cgroup-v2 cpu weight/bandwidth/idle
+
+`cpu.weight` is hierarchical: a member's effective weight is the
+normalised product `100 * Π (w_level / 100)` down its ancestor chain
+(clamped 1..=10000), resolved at the leaf on attach and republished
+subtree-wide on any level's write, so neither the root's default nor a
+later ancestor write overwrites the leaf. Sibling-sum group-entity
+normalisation is not modelled. `cpu.max`/`cpu.max.burst` publish a
+shared scheduler quota group per level; members charge it collectively
+and throttle for the rest of the period when quota (+burst carry) is
+spent, with real `nr_periods`/`nr_throttled`/`throttled_usec` in
+`cpu.stat` and `cpu.stat.local`. `cpu.idle` on any ancestor demotes
+fair-class picks below non-idle fair peers. Detach restores the default
+config; a member's nice/RT priority is never rewritten by cpu policy.
+
 ### 3.3.2 cgroup-v2 compatibility surface
 
 `CgroupFs` exposes one unified hierarchy. Core and controller attributes use

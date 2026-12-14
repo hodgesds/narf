@@ -625,8 +625,13 @@ pub(crate) fn refresh(slot: &mut crate::TaskSlot, cpu: usize) {
         // raising nice does not forgive service owed and lowering it does
         // not manufacture credit. Pending direct-handoff service is folded
         // at the old weight first.
-        let old_weight = crate::eevdf::weight(slot.spec.class, slot.spec.priority);
-        let new_weight = crate::eevdf::weight(desired.config.class(), desired.config.priority());
+        let old_weight =
+            crate::eevdf::weight(slot.spec.class, slot.spec.priority, slot.spec.cgroup.weight);
+        let new_weight = crate::eevdf::weight(
+            desired.config.class(),
+            desired.config.priority(),
+            slot.spec.cgroup.weight,
+        );
         if old_weight != new_weight {
             // `fold_direct_runtime` borrows the whole slot, which conflicts
             // with the live `user` borrow; fold through the disjoint fields
@@ -698,6 +703,7 @@ pub(crate) fn refresh(slot: &mut crate::TaskSlot, cpu: usize) {
         user.generation = generation;
         let ordinary = slot.spec.class == SchedClass::Default
             && slot.spec.priority == Priority::NORMAL
+            && slot.spec.cgroup.is_default()
             && slot.spec.budget == crate::ResourceBudget::unthrottled()
             && slot.spec.budget_cap.is_none();
         slot.awake
@@ -996,10 +1002,11 @@ pub(crate) fn authority_live(slot: &crate::TaskSlot) -> bool {
 
 pub(crate) fn budget_view(slot: &crate::TaskSlot, now: u64) -> BudgetView {
     let native = slot.account.view(now, &slot.spec.budget);
+    let mut view = native;
     if let Some(user) = slot.user_scheduling.as_ref() {
         // DL tasks throttle on their own CBS runtime, never the RT
         // pool; RT tasks on the shared pool unless it is disabled.
-        let view = if user.config.policy.is_deadline() {
+        let class_view = if user.config.policy.is_deadline() {
             Some(dl_view(&user.control, now))
         } else if user.config.policy.is_realtime() && crate::tunables::rt_runtime_us() >= 0 {
             let cpu = slot.awake.cpu.load(Ordering::Acquire) as usize;
@@ -1007,15 +1014,25 @@ pub(crate) fn budget_view(slot: &crate::TaskSlot, now: u64) -> BudgetView {
         } else {
             None
         };
-        if let Some(view) = view {
-            if view.eligibility == BudgetEligibility::Throttled
-                || view.remaining_cycles < native.remaining_cycles
+        if let Some(class_view) = class_view {
+            if class_view.eligibility == BudgetEligibility::Throttled
+                || class_view.remaining_cycles < view.remaining_cycles
             {
-                return view;
+                view = class_view;
             }
         }
     }
-    native
+    // cpu.max quota groups: the shared cgroup cap binds on top of the
+    // per-task budget and the RT bandwidth, whichever is tightest.
+    #[cfg(feature = "cgroup")]
+    if let Some(quota) = crate::cgroup::cgroup_quota_view(slot, now) {
+        if quota.eligibility == BudgetEligibility::Throttled
+            || quota.remaining_cycles < view.remaining_cycles
+        {
+            view = quota;
+        }
+    }
+    view
 }
 
 pub(crate) fn reset_for_test() {
@@ -1079,6 +1096,8 @@ mod tests {
             nproc_guard: None,
             vruntime: 0,
             class_fifo_cpu: crate::CLASS_FIFO_UNCOUNTED,
+            #[cfg(feature = "cgroup")]
+            cgroup_generation: 0,
         };
         // Test-fixture slot: keep the maintained live-task count
         // balanced — `Drop for TaskSlot` decrements it (issue #2134).

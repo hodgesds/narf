@@ -1556,10 +1556,18 @@ fn render_core(cg: &Arc<Cgroup>, f: CoreFile) -> String {
         CoreFile::Pressure => {
             format!("{}\n", u8::from(cg.psi_enabled.load(Ordering::Acquire)))
         }
-        // Linux's cpu.stat.local currently reports the local (rather than
-        // hierarchical) CFS throttle time. NARF does not enforce cpu.max,
-        // therefore its only truthful value is zero.
-        CoreFile::CpuStatLocal => "throttled_usec 0\n".to_string(),
+        // Linux's cpu.stat.local reports the local (rather than
+        // hierarchical) CFS throttle time: this level's own cpu.max
+        // quota-group counter.
+        CoreFile::CpuStatLocal => {
+            #[cfg(feature = "cgroup-cpu")]
+            let throttled = snapshot_ctrl_state(cg, "cpu")
+                .map(|state| cpu::state_throttled_usec(&state))
+                .unwrap_or(0);
+            #[cfg(not(feature = "cgroup-cpu"))]
+            let throttled = 0;
+            format!("throttled_usec {throttled}\n")
+        }
     }
 }
 

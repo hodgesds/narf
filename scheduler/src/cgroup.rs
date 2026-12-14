@@ -6,26 +6,25 @@
 //!
 //! The cgroupfs controllers (`filesystem/src/cgroupfs/cpu.rs`,
 //! `cpuset.rs`) own the policy — parsing `cpu.weight`, `cpu.max`,
-//! `cpuset.cpus`, computing effective masks — and need a way to push
-//! the resulting per-task `Priority` / affinity `CpuSet` onto the
-//! tasks that currently belong to a cgroup. This module is that push
-//! seam.
+//! `cpuset.cpus`, computing effective masks and hierarchical cpu
+//! configs — and need a way to push the result onto the tasks that
+//! currently belong to a cgroup. This module is that push seam:
+//! [`apply_cgroup_cpu`] for the `cpu` controller's effective config,
+//! and the affinity hook below for `cpuset`.
 //!
 //! # Hook-install pattern (matches `filesystem/src/devfs.rs`)
 //!
 //! Rather than have the cgroupfs crate reach into the scheduler's
 //! private `READY` queues directly (it can't — `TaskSlot`/`account`
-//! are private), the scheduler exposes two real apply functions
-//! ([`apply_priority`], [`apply_affinity`]) and an indirection layer:
-//! the controllers call [`install_cgroup_cpu_hook`] /
+//! are private), the scheduler exposes the real apply functions and,
+//! for affinity, an indirection layer: the controller calls
 //! [`install_cgroup_affinity_hook`] once at first-`new_state` time
-//! (guarded by an atomic), wiring the scheduler's own apply functions
-//! in as the live hooks, then dispatch through
-//! [`cgroup_set_priority`] / [`cgroup_set_affinity`]. Installing the
-//! *scheduler's own* functions keeps the indirection honest: the hook
-//! is a real, working seam, not a stub, and the install point exists
-//! so an alternate scheduler policy could override it without a
-//! surface break.
+//! (guarded by an atomic), wiring the scheduler's own
+//! [`apply_affinity`] in as the live hook, then dispatches through
+//! [`cgroup_set_affinity`]. Installing the *scheduler's own* function
+//! keeps the indirection honest: the hook is a real, working seam,
+//! not a stub, and the install point exists so an alternate scheduler
+//! policy could override it without a surface break.
 //!
 //! # What is REAL vs best-effort on the cooperative executor
 //!
@@ -37,26 +36,46 @@
 //!   a hint), so recomposing a parked task's `spec.affinity` changes
 //!   where it is eligible to run from its next dispatch onward, and
 //!   detaching restores the user mask.
-//! - **Priority (`cpu.weight` → nice → `Priority`)**: applied to the
-//!   slot's `TaskSpec.priority`, which the Stage-4 `PriorityScheduler`
-//!   policy consumes for in-class ordering. On the single-CPU FIFO
-//!   default policy this is carried-but-not-acted-on (same caveat the
-//!   `priority` module documents) — it becomes live when a
-//!   priority-ordered `RunQueue` policy is installed.
-//! - **Bandwidth (`cpu.max` quota/period)**: NOT plumbed here. The
-//!   executor is cooperative with no preemptive throttle seam; the
-//!   `cpu` controller accepts `cpu.max` and reports it but cannot
-//!   enforce it. See the comment in `cpu.rs`.
+//! - **`cpu.weight` / `cpu.idle` / `cpu.max`**: REAL, as a
+//!   [`CgroupCpuConfig`] carried on the slot separately from
+//!   `Priority`/nice/RT priority. The cgroupfs controller resolves the
+//!   effective config from the whole ancestor chain (hierarchical
+//!   weight, any-ancestor idle, one quota group per ancestor
+//!   `cpu.max`) and publishes it here keyed by membership key (outer
+//!   pid, or Linux tid for a threaded override). Every thread of the
+//!   process folds the pid config in at enqueue/dispatch (a tid config
+//!   wins over the pid one), including a thread that is mid-poll when
+//!   the write lands — it folds at its slice-end charge/requeue
+//!   boundary, the cooperative equivalent of Linux applying the change
+//!   at the next scheduling point. Queued/parked slots that already
+//!   carry the key are updated in place by the write itself. Detach
+//!   clears the key, restoring the default config; the task's own
+//!   nice/RT priority is never touched in either direction.
+//!   Enforcement: fair-class vruntime is charged at the entity
+//!   weight (nice weight scaled by `cpu.weight / 100`, reweighted
+//!   preserving lag on a weight change); `cpu.idle` demotes fair
+//!   picks below non-idle fair peers; `cpu.max` quota groups are
+//!   charged the real
+//!   elapsed of every member dispatch and report `Throttled`
+//!   eligibility (with the period-end replenishment deadline) once a
+//!   window's quota (+accumulated burst) is spent, so the existing
+//!   budget machinery parks the group until the next period and
+//!   preempts a running member at exhaustion.
 //!
 //! Affinity updates use the scheduler's task-identity registry. A task
 //! that is *mid-poll* (popped onto the executor stack) observes the new
 //! mask immediately through queries and is re-homed when it returns
-//! `Poll::Pending`. Priority updates remain parked-slot updates.
+//! `Poll::Pending`.
 
+use alloc::collections::BTreeMap;
 use core::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 
+use narf_lib::sync::IrqSafeSpinLock;
+
+use crate::budget::{BudgetEligibility, BudgetView};
+use crate::priority::CgroupCpuConfig;
+
 use crate::affinity::CpuSet;
-use crate::priority::Priority;
 use crate::{clear_task_cpuset_mask, current_task_id, set_task_cpuset_mask, TaskId, PARKED, READY};
 use narf_lib::cpumask::CpuMask;
 
@@ -77,6 +96,7 @@ use narf_lib::cpumask::CpuMask;
 /// once userspace's TaskId-to-ProcessId map is ready.
 static MEMORY_PID_RESOLVER: AtomicUsize = AtomicUsize::new(0);
 static PROCESS_TASK_RESOLVER: AtomicUsize = AtomicUsize::new(0);
+static TASK_TID_RESOLVER: AtomicUsize = AtomicUsize::new(0);
 
 /// Install the resolver which maps a scheduler task id to the outer userspace
 /// process id used by cgroup membership. A missing mapping means the task is
@@ -98,6 +118,39 @@ pub fn install_memory_pid_resolver(resolver: fn(u64) -> Option<u64>) {
 /// are keyed by executor-private TaskId.
 pub fn install_process_task_resolver(resolver: fn(u64) -> Option<u64>) {
     PROCESS_TASK_RESOLVER.store(resolver as usize, Ordering::Release);
+}
+
+/// Install the resolver mapping a scheduler task id to its Linux tid
+/// (`None` for a thread-group leader, whose tid is its pid, and for
+/// kernel tasks). Lets a threaded-cgroup `cpu` config keyed by tid win
+/// over the process config keyed by pid when a slot folds its config.
+pub fn install_task_tid_resolver(resolver: fn(u64) -> Option<u64>) {
+    TASK_TID_RESOLVER.store(resolver as usize, Ordering::Release);
+}
+
+/// Resolve a scheduler task id to its outer pid through the installed
+/// memory-pid resolver, without the per-CPU charge memo (config folds
+/// are generation-gated, not per-allocation).
+fn resolve_task_pid(task: u64) -> Option<u64> {
+    let ptr = MEMORY_PID_RESOLVER.load(Ordering::Acquire);
+    if ptr == 0 {
+        return None;
+    }
+    // SAFETY: installed from the exact `fn(u64) -> Option<u64>` type.
+    let resolve: fn(u64) -> Option<u64> = unsafe { core::mem::transmute(ptr) };
+    resolve(task)
+}
+
+/// Resolve a scheduler task id to its Linux tid, if it is a non-leader
+/// thread with one registered.
+fn resolve_task_tid(task: u64) -> Option<u64> {
+    let ptr = TASK_TID_RESOLVER.load(Ordering::Acquire);
+    if ptr == 0 {
+        return None;
+    }
+    // SAFETY: installed from the exact `fn(u64) -> Option<u64>` type.
+    let resolve: fn(u64) -> Option<u64> = unsafe { core::mem::transmute(ptr) };
+    resolve(task)
 }
 
 fn process_task(pid: u64) -> Option<TaskId> {
@@ -129,6 +182,22 @@ pub(crate) fn with_process_task_resolver_for_test<R>(
     let previous = PROCESS_TASK_RESOLVER.swap(resolver as usize, Ordering::AcqRel);
     let result = test();
     PROCESS_TASK_RESOLVER.store(previous, Ordering::Release);
+    result
+}
+
+/// Test-only: install task->pid and task->tid resolvers for one fixture,
+/// restoring the boot-time resolvers afterwards (same rationale as
+/// [`with_process_task_resolver_for_test`]).
+pub(crate) fn with_task_identity_resolvers_for_test<R>(
+    pid_resolver: fn(u64) -> Option<u64>,
+    tid_resolver: fn(u64) -> Option<u64>,
+    test: impl FnOnce() -> R,
+) -> R {
+    let prev_pid = MEMORY_PID_RESOLVER.swap(pid_resolver as usize, Ordering::AcqRel);
+    let prev_tid = TASK_TID_RESOLVER.swap(tid_resolver as usize, Ordering::AcqRel);
+    let result = test();
+    MEMORY_PID_RESOLVER.store(prev_pid, Ordering::Release);
+    TASK_TID_RESOLVER.store(prev_tid, Ordering::Release);
     result
 }
 
@@ -214,70 +283,437 @@ pub fn install_memory_pid_provider() {
     narf_memory::install_cgroup_pid_provider(current_charge_pid);
 }
 
-/// Apply a nice-style priority to the task mapped from outer ProcessId `pid`.
-/// `nice` is the cgroup's `cpu.weight.nice` equivalent; it is wrapped into
-/// [`Priority`] verbatim. Returns `true` if a matching queued or parked task
-/// was found and updated.
-///
-/// Signature matches [`CpuPriorityHook`] so the controller can install
-/// it directly. REAL effect is policy-dependent: the
-/// `PriorityScheduler` acts on `spec.priority`; the default FIFO
-/// policy carries it forward without reordering (see module docs).
-pub fn apply_priority(pid: u64, nice: i8) -> bool {
-    let priority = Priority(nice);
-    let Some(want) = process_task(pid) else {
+/// Effective `cpu` configs by membership key (outer pid, or Linux tid
+/// for a threaded-cgroup override). Only non-default configs are
+/// stored; a missing key is the default config, which is what makes
+/// detach a plain removal that restores the task. Keying by pid (not
+/// TaskId) is load-bearing: fork inheritance publishes the child's
+/// config before its slot exists, and every thread of the process —
+/// including ones cloned after the write — folds the same config.
+static CONFIG_BY_KEY: IrqSafeSpinLock<BTreeMap<u64, CgroupCpuConfig>> =
+    IrqSafeSpinLock::new(BTreeMap::new());
+
+/// Publication generations, sharded by membership key. A slot folds
+/// the registry only when its key's shard has moved since its last
+/// fold, so the steady-state dispatch path pays one relaxed load and
+/// a fork burst into a weighted cgroup (one publication per child)
+/// does not make every task in the system re-resolve its pid. Shard 0
+/// additionally bumps on every publication: it is the fold gate for
+/// slots that have not resolved a key yet (new and kernel tasks).
+static CONFIG_GENERATIONS: [AtomicU64; 64] = [const { AtomicU64::new(1) }; 64];
+
+#[inline]
+fn shard_generation(key: u64) -> u64 {
+    CONFIG_GENERATIONS[(key & 63) as usize].load(Ordering::Acquire)
+}
+
+fn bump_generation(key: u64) {
+    CONFIG_GENERATIONS[(key & 63) as usize].fetch_add(1, Ordering::AcqRel);
+    if key & 63 != 0 {
+        CONFIG_GENERATIONS[0].fetch_add(1, Ordering::AcqRel);
+    }
+}
+
+/// One ancestor cgroup's `cpu.max` bandwidth group: quota/period/burst
+/// plus the shared window accounting every member charges. Linux
+/// `cfs_bandwidth`: the cap is on the group, so two threads of one
+/// process (or two processes in the cgroup) share one quota.
+#[derive(Clone, Copy, Debug)]
+struct QuotaGroup {
+    quota_cycles: u64,
+    period_cycles: u64,
+    burst_cycles: u64,
+    /// Start of the current window (cycle clock); 0 = not started.
+    window_start: u64,
+    /// Real cycles charged by all members in the current window.
+    spent: u64,
+    /// Unused quota carried into this window, capped at `burst_cycles`
+    /// (Linux `cpu.max.burst` accumulation).
+    carry: u64,
+    nr_periods: u64,
+    nr_throttled: u64,
+    throttled_cycles: u64,
+    /// When the current window's allowance ran out, while throttled.
+    exhausted_at: Option<u64>,
+}
+
+impl QuotaGroup {
+    fn allowance(&self) -> u64 {
+        self.quota_cycles.saturating_add(self.carry)
+    }
+
+    /// Roll the window forward to `now`, closing any throttled interval
+    /// and carrying unused quota (up to burst) into the new window.
+    fn roll(&mut self, now: u64) {
+        if self.period_cycles == 0 {
+            return;
+        }
+        if self.window_start == 0 {
+            self.window_start = now;
+            return;
+        }
+        let window_end = self.window_start.saturating_add(self.period_cycles);
+        if now < window_end {
+            return;
+        }
+        if let Some(since) = self.exhausted_at.take() {
+            self.throttled_cycles = self
+                .throttled_cycles
+                .saturating_add(window_end.saturating_sub(since));
+        }
+        let periods = (now - self.window_start) / self.period_cycles;
+        self.nr_periods = self.nr_periods.saturating_add(periods);
+        // Unused allowance accumulates toward burst across idle periods
+        // too: each elapsed period adds its quota to the carry pool.
+        let unused = self
+            .allowance()
+            .saturating_sub(self.spent)
+            .saturating_add(self.quota_cycles.saturating_mul(periods - 1));
+        self.carry = unused.min(self.burst_cycles);
+        self.spent = 0;
+        self.window_start = self
+            .window_start
+            .saturating_add(self.period_cycles.saturating_mul(periods));
+    }
+
+    fn charge(&mut self, elapsed: u64, now: u64) {
+        self.roll(now);
+        let was_exhausted = self.spent >= self.allowance();
+        self.spent = self.spent.saturating_add(elapsed);
+        if !was_exhausted && self.spent >= self.allowance() && self.exhausted_at.is_none() {
+            self.nr_throttled = self.nr_throttled.saturating_add(1);
+            self.exhausted_at = Some(now);
+        }
+    }
+
+    /// `(remaining_cycles, replenish_at)` at `now`, rolling the window.
+    fn view(&mut self, now: u64) -> (u64, u64) {
+        self.roll(now);
+        let remaining = self.allowance().saturating_sub(self.spent);
+        if remaining > 0 {
+            if let Some(since) = self.exhausted_at.take() {
+                // Quota was raised (or burst granted) mid-window.
+                self.throttled_cycles = self
+                    .throttled_cycles
+                    .saturating_add(now.saturating_sub(since));
+            }
+        } else if self.exhausted_at.is_none() {
+            self.nr_throttled = self.nr_throttled.saturating_add(1);
+            self.exhausted_at = Some(now);
+        }
+        (
+            remaining,
+            self.window_start.saturating_add(self.period_cycles),
+        )
+    }
+}
+
+static QUOTA_GROUPS: IrqSafeSpinLock<BTreeMap<u64, QuotaGroup>> =
+    IrqSafeSpinLock::new(BTreeMap::new());
+
+/// Bandwidth counters for one quota group, for `cpu.stat`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct CgroupQuotaStats {
+    pub nr_periods: u64,
+    pub nr_throttled: u64,
+    pub throttled_cycles: u64,
+}
+
+/// Publish (or, with `quota_us = None`, withdraw) the `cpu.max` group
+/// `group` — one per cgroup level that sets a quota. Re-publishing with
+/// new limits keeps the live window accounting and stats, so a quota
+/// write takes effect in the current window like Linux's
+/// `sched_cfs_bandwidth` update. Times are the cgroupfs µs values,
+/// converted to the scheduler cycle clock here.
+pub fn set_cgroup_quota_group(group: u64, quota_us: Option<u64>, period_us: u64, burst_us: u64) {
+    if group == 0 {
+        return;
+    }
+    let mut groups = QUOTA_GROUPS.lock();
+    match quota_us {
+        None => {
+            groups.remove(&group);
+        }
+        Some(quota_us) => {
+            let entry = groups.entry(group).or_insert(QuotaGroup {
+                quota_cycles: 0,
+                period_cycles: 0,
+                burst_cycles: 0,
+                window_start: 0,
+                spent: 0,
+                carry: 0,
+                nr_periods: 0,
+                nr_throttled: 0,
+                throttled_cycles: 0,
+                exhausted_at: None,
+            });
+            entry.quota_cycles = narf_time::ns_to_cycles(quota_us.saturating_mul(1000));
+            entry.period_cycles = narf_time::ns_to_cycles(period_us.saturating_mul(1000));
+            entry.burst_cycles = narf_time::ns_to_cycles(burst_us.saturating_mul(1000));
+            entry.carry = entry.carry.min(entry.burst_cycles);
+        }
+    }
+}
+
+/// Current bandwidth counters for `group` (zeroes when unpublished).
+pub fn cgroup_quota_stats(group: u64) -> CgroupQuotaStats {
+    let now = narf_time::now_cycles();
+    let mut groups = QUOTA_GROUPS.lock();
+    match groups.get_mut(&group) {
+        Some(g) => {
+            let _ = g.view(now);
+            CgroupQuotaStats {
+                nr_periods: g.nr_periods,
+                nr_throttled: g.nr_throttled,
+                throttled_cycles: g.throttled_cycles,
+            }
+        }
+        None => CgroupQuotaStats::default(),
+    }
+}
+
+/// The effective config currently published for membership `key`, if
+/// non-default. Test/stat surface; dispatch folds through the registry.
+pub fn cgroup_cpu_config_for_key(key: u64) -> Option<CgroupCpuConfig> {
+    CONFIG_BY_KEY.lock().get(&key).copied()
+}
+
+/// Publish the effective `cpu` config for membership `key` (outer pid
+/// or Linux tid). A default config clears the key — detach restore.
+/// Queued/parked slots already carrying the key (and the process's
+/// main thread, if it has not folded yet) are updated in place;
+/// running and not-yet-spawned threads fold via the generation check
+/// at their next enqueue/dispatch/charge boundary. The task's
+/// nice/RT priority is never read or written here.
+pub fn apply_cgroup_cpu(key: u64, config: CgroupCpuConfig) -> bool {
+    apply_cgroup_cpu_batch(&[(key, config)])
+}
+
+/// Batch form of [`apply_cgroup_cpu`]: a subtree-wide reapply (an
+/// ancestor `cpu.weight`/`cpu.max`/`cpu.idle` write) publishes every
+/// descendant member's recomputed config with one queue scan.
+pub fn apply_cgroup_cpu_batch(updates: &[(u64, CgroupCpuConfig)]) -> bool {
+    let mut changed: alloc::vec::Vec<(u64, CgroupCpuConfig)> = alloc::vec::Vec::new();
+    {
+        let mut by_key = CONFIG_BY_KEY.lock();
+        for &(key, mut config) in updates {
+            if key == 0 {
+                continue;
+            }
+            config.key = key;
+            config.weight = config.weight.clamp(1, 10_000);
+            let previous = by_key.get(&key).copied();
+            if config.is_default() {
+                if by_key.remove(&key).is_some() {
+                    changed.push((
+                        key,
+                        CgroupCpuConfig {
+                            key,
+                            ..Default::default()
+                        },
+                    ));
+                }
+            } else if previous != Some(config) {
+                by_key.insert(key, config);
+                changed.push((key, config));
+            }
+        }
+    }
+    if changed.is_empty() {
         return false;
-    };
+    }
+    for &(key, _) in &changed {
+        bump_generation(key);
+    }
+    // Main-thread slots that have not folded yet carry key 0; name them
+    // through the pid->task resolver so the write reaches them now
+    // rather than at their next dispatch.
+    let mains: alloc::vec::Vec<(u64, CgroupCpuConfig)> = changed
+        .iter()
+        .filter_map(|&(key, config)| process_task(key).map(|task| (task.raw(), config)))
+        .collect();
     for (cpu, q) in READY.iter().enumerate() {
         let mut g = q.lock();
         if let Some(ref mut dq) = *g {
-            if let Some(slot) = dq.iter_mut().find(|s| s.id == want) {
-                // Reweight preserving lag, as a nice change does: the
-                // virtual lag scales by old/new weight against this
-                // CPU's floor.
-                let old_weight = crate::eevdf::weight(slot.spec.class, slot.spec.priority);
-                let new_weight = crate::eevdf::weight(slot.spec.class, priority);
-                if old_weight != new_weight {
-                    slot.fold_direct_runtime();
-                    slot.vruntime = crate::eevdf::reweight_vruntime(
-                        slot.vruntime,
-                        crate::vfloor(cpu),
-                        old_weight,
-                        new_weight,
-                    );
-                }
-                slot.spec.priority = priority;
-                // The slot is already queue-visible. Recount it under the
-                // same queue lock, before a later dispatch can observe the
-                // new priority: a non-default one closes the homogeneous
-                // ClassScheduler shortcut, a return to the default reopens it.
+            for slot in dq.iter_mut() {
+                update_slot_cgroup(slot, cpu, &changed, &mains);
                 crate::publish_class_fifo_shape(cpu, slot);
-                return true;
             }
         }
     }
     for (cpu, q) in PARKED.iter().enumerate() {
         let mut g = q.lock();
         if let Some(ref mut parked) = *g {
-            if let Some(entry) = parked.get_mut(&want) {
-                let slot = &mut entry.slot;
-                let old_weight = crate::eevdf::weight(slot.spec.class, slot.spec.priority);
-                let new_weight = crate::eevdf::weight(slot.spec.class, priority);
-                if old_weight != new_weight {
-                    slot.fold_direct_runtime();
-                    slot.vruntime = crate::eevdf::reweight_vruntime(
-                        slot.vruntime,
-                        crate::vfloor(cpu),
-                        old_weight,
-                        new_weight,
-                    );
-                }
-                slot.spec.priority = priority;
-                return true;
+            for entry in parked.values_mut() {
+                update_slot_cgroup(&mut entry.slot, cpu, &changed, &mains);
             }
         }
     }
-    false
+    true
+}
+
+fn update_slot_cgroup(
+    slot: &mut crate::TaskSlot,
+    cpu: usize,
+    changed: &[(u64, CgroupCpuConfig)],
+    mains: &[(u64, CgroupCpuConfig)],
+) {
+    let tid_key = slot.spec.cgroup.tid_key;
+    let hit = changed
+        .iter()
+        .find(|&&(key, _)| slot.spec.cgroup.key == key || (tid_key != 0 && tid_key == key))
+        .or_else(|| mains.iter().find(|&&(task, _)| slot.id.raw() == task));
+    let Some(&(hit_key, mut config)) = hit else {
+        return;
+    };
+    if tid_key != 0 && hit_key != tid_key {
+        // A pid-config change must not overwrite a live threaded
+        // override; the generation bump makes the slot refold (and
+        // re-select the tid config) at its next boundary.
+        if CONFIG_BY_KEY.lock().contains_key(&tid_key) {
+            return;
+        }
+    }
+    if tid_key != 0 && hit_key == tid_key && config.is_default() {
+        // Threaded override cleared: the pid config (if any) applies
+        // again, which only the fold can resolve.
+        return;
+    }
+    config.tid_key = tid_key;
+    if slot.spec.cgroup.key != 0 && hit_key == tid_key {
+        config.key = slot.spec.cgroup.key;
+    }
+    reweight_for_cgroup_change(slot, cpu, config.weight);
+    slot.spec.cgroup = config;
+    slot.cgroup_generation = shard_generation(config.key).wrapping_add(shard_generation(tid_key));
+    if !config.is_default() {
+        slot.awake.direct_eligible.store(false, Ordering::Release);
+    }
+}
+
+/// Reweight preserving lag when a `cpu.weight` change moves the
+/// slot's effective EEVDF weight, as a nice change does: the virtual
+/// lag scales by old/new weight against the CPU floor, and direct
+/// runtime accrued under the old weight folds first. Call before
+/// assigning the new config (the fold charges at the old weight).
+fn reweight_for_cgroup_change(slot: &mut crate::TaskSlot, cpu: usize, new_cgroup_weight: u32) {
+    let old_weight =
+        crate::eevdf::weight(slot.spec.class, slot.spec.priority, slot.spec.cgroup.weight);
+    let new_weight = crate::eevdf::weight(slot.spec.class, slot.spec.priority, new_cgroup_weight);
+    if old_weight != new_weight {
+        slot.fold_direct_runtime();
+        slot.vruntime = crate::eevdf::reweight_vruntime(
+            slot.vruntime,
+            crate::vfloor(cpu),
+            old_weight,
+            new_weight,
+        );
+    }
+}
+
+/// Clear any config published for `key` (detach): the task folds the
+/// default config back in, restoring unweighted, non-idle, unthrottled
+/// scheduling without touching its nice/RT priority.
+pub fn clear_cgroup_cpu(key: u64) -> bool {
+    apply_cgroup_cpu(key, CgroupCpuConfig::default())
+}
+
+/// Fold the registry config for this slot's process/thread into
+/// `spec.cgroup` when the publication generation has moved. A tid
+/// config (threaded cgroup) wins over the pid config. When neither
+/// identity resolves (kernel task, or the pid mapping is already gone
+/// at exit) the slot keeps its current config.
+pub(crate) fn refresh_slot_cgroup(slot: &mut crate::TaskSlot) {
+    let key = slot.spec.cgroup.key;
+    let tid_key = slot.spec.cgroup.tid_key;
+    // Fold gate: folded slots watch their keys' shards; a slot with no
+    // key yet watches shard 0, which bumps on every publication.
+    let gate = if key == 0 && tid_key == 0 {
+        shard_generation(0)
+    } else {
+        shard_generation(key).wrapping_add(shard_generation(tid_key))
+    };
+    if slot.cgroup_generation == gate {
+        return;
+    }
+    let tid = resolve_task_tid(slot.id.raw());
+    let pid = resolve_task_pid(slot.id.raw());
+    if tid.is_none() && pid.is_none() {
+        // Kernel task, or identity already gone at exit: keep the
+        // current config and re-arm the gate.
+        slot.cgroup_generation = gate;
+        return;
+    }
+    let mut config = {
+        let by_key = CONFIG_BY_KEY.lock();
+        tid.and_then(|t| by_key.get(&t).copied())
+            .or_else(|| pid.and_then(|p| by_key.get(&p).copied()))
+            .unwrap_or_default()
+    };
+    config.key = pid.or(tid).unwrap_or(0);
+    config.tid_key = tid.unwrap_or(0);
+    slot.cgroup_generation =
+        shard_generation(config.key).wrapping_add(shard_generation(config.tid_key));
+    if slot.spec.cgroup != config {
+        let cpu = slot.awake.cpu.load(Ordering::Relaxed) as usize;
+        reweight_for_cgroup_change(slot, cpu, config.weight);
+        slot.spec.cgroup = config;
+        if !config.is_default() {
+            slot.awake.direct_eligible.store(false, Ordering::Release);
+        }
+    }
+}
+
+/// Charge a finished dispatch's real `elapsed` cycles to every quota
+/// group on the slot (shared group accounting). No-op without quotas.
+pub(crate) fn charge_cgroup_cpu(slot: &crate::TaskSlot, elapsed: u64, now: u64) {
+    if slot.spec.cgroup.quotas.iter().all(|&g| g == 0) {
+        return;
+    }
+    let mut groups = QUOTA_GROUPS.lock();
+    for &id in &slot.spec.cgroup.quotas {
+        if id != 0 {
+            if let Some(group) = groups.get_mut(&id) {
+                group.charge(elapsed, now);
+            }
+        }
+    }
+}
+
+/// Quota eligibility for the slot at `now`: `Throttled` (with the
+/// earliest period-end replenishment) when any ancestor group has
+/// spent its window allowance, else the tightest remaining allowance.
+/// `None` when the slot carries no quota groups.
+pub(crate) fn cgroup_quota_view(slot: &crate::TaskSlot, now: u64) -> Option<BudgetView> {
+    if slot.spec.cgroup.quotas.iter().all(|&g| g == 0) {
+        return None;
+    }
+    let mut groups = QUOTA_GROUPS.lock();
+    let mut remaining = u64::MAX;
+    let mut replenish_at = None;
+    for &id in &slot.spec.cgroup.quotas {
+        if id == 0 {
+            continue;
+        }
+        if let Some(group) = groups.get_mut(&id) {
+            let (left, end) = group.view(now);
+            remaining = remaining.min(left);
+            if left == 0 {
+                replenish_at = Some(replenish_at.map_or(end, |e: u64| e.min(end)));
+            }
+        }
+    }
+    Some(BudgetView {
+        eligibility: if remaining == 0 {
+            BudgetEligibility::Throttled
+        } else {
+            BudgetEligibility::Eligible
+        },
+        remaining_cycles: remaining,
+        replenish_at_cycles: replenish_at,
+        borrowed_cycles: 0,
+        debt_cycles: 0,
+    })
 }
 
 /// Apply a cpuset constraint to the task mapped from outer ProcessId
@@ -353,41 +789,15 @@ pub fn cgroup_cycles_for(pids: &[u64]) -> u64 {
 // wiring is needed; an alternate policy could install different
 // behaviour through the same point.
 
-/// Priority hook signature: `(pid, raw_nice_priority) -> updated`.
-pub type CpuPriorityHook = fn(u64, i8) -> bool;
 /// Affinity hook signature: `(pid, cpus) -> updated`.
 pub type AffinityHook = fn(u64, &CpuMask) -> bool;
 
-static CPU_PRIORITY_HOOK: AtomicUsize = AtomicUsize::new(0);
 static AFFINITY_HOOK: AtomicUsize = AtomicUsize::new(0);
 
-/// Install the cpu-controller priority hook. Idempotent: a second
-/// install of the same pointer is a no-op; a different pointer
-/// replaces it. Boot-time / first-`new_state`-time call.
-pub fn install_cgroup_cpu_hook(hook: CpuPriorityHook) {
-    CPU_PRIORITY_HOOK.store(hook as usize, Ordering::Release);
-}
-
 /// Install the cpuset-controller affinity hook. Same semantics as
-/// [`install_cgroup_cpu_hook`].
+/// boot-time / first-`new_state`-time call.
 pub fn install_cgroup_affinity_hook(hook: AffinityHook) {
     AFFINITY_HOOK.store(hook as usize, Ordering::Release);
-}
-
-/// Dispatch a priority change through the installed cpu hook. The
-/// `nice` value is the cgroup's `cpu.weight.nice`-equivalent, clamped
-/// to `Priority`'s `i8` range by the caller. Returns `false` if no
-/// hook is installed or the task was not found.
-pub fn cgroup_set_priority(pid: u64, nice: i8) -> bool {
-    let p = CPU_PRIORITY_HOOK.load(Ordering::Acquire);
-    if p == 0 {
-        return false;
-    }
-    // SAFETY: `p` was stored by `install_cgroup_cpu_hook` from a valid
-    // `CpuPriorityHook` (`fn(u64, i8) -> bool`); identical size and
-    // ABI, static lifetime.
-    let f: CpuPriorityHook = unsafe { core::mem::transmute::<usize, CpuPriorityHook>(p) };
-    f(pid, nice)
 }
 
 /// Dispatch an affinity change through the installed cpuset hook.
@@ -406,6 +816,10 @@ pub fn cgroup_set_affinity(pid: u64, mask: &CpuMask) -> bool {
 
 #[doc(hidden)]
 pub fn __reset_hooks_for_test() {
-    CPU_PRIORITY_HOOK.store(0, Ordering::Release);
     AFFINITY_HOOK.store(0, Ordering::Release);
+    CONFIG_BY_KEY.lock().clear();
+    QUOTA_GROUPS.lock().clear();
+    for generation in &CONFIG_GENERATIONS {
+        generation.fetch_add(1, Ordering::AcqRel);
+    }
 }

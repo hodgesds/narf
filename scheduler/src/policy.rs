@@ -154,6 +154,9 @@ pub struct TaskMeta {
     /// sleeper credit an eligibility policy (`EevdfScheduler`) uses to order
     /// picks and decide wake-preemption. Read-only projection of core state.
     pub vruntime: u64,
+    /// Effective cgroup-v2 `cpu` config (hierarchical weight, idle,
+    /// quota groups), separate from `priority`/nice/RT priority.
+    pub cgroup: crate::priority::CgroupCpuConfig,
 }
 
 impl TaskMeta {
@@ -191,6 +194,7 @@ impl TaskMeta {
             affinity: slot.spec.affinity,
             addr_space: slot.awake.mm.is_user(),
             vruntime: slot.sched_vruntime(),
+            cgroup: slot.spec.cgroup,
         }
     }
 }
@@ -240,6 +244,9 @@ pub struct CurrentTask {
     /// Protected virtual deadline = `vruntime`-at-dispatch + request
     /// slice (custom, else fair base, else kernel horizon) over weight.
     pub vdeadline: u64,
+    /// Effective cgroup `cpu` config at dispatch (weight/idle; quota
+    /// groups are core-enforced and not projected here).
+    pub cgroup: crate::priority::CgroupCpuConfig,
 }
 
 /// Wake-preemption decision for the current dispatch. `After` retains a
@@ -362,6 +369,8 @@ pub struct SchedRow {
     pub addr_space: bool,
     /// Accumulated weighted virtual runtime (see `TaskMeta::vruntime`).
     pub vruntime: u64,
+    /// Effective cgroup `cpu` config (see `TaskMeta::cgroup`).
+    pub cgroup: crate::priority::CgroupCpuConfig,
     /// Absolute SCHED_DEADLINE deadline in cycles, once armed: the EDF
     /// ordering key within the deadline class. `None` otherwise.
     pub dl_deadline_cycles: Option<u64>,
@@ -573,6 +582,7 @@ impl<'a> RunQueue<'a> {
                 runnable: slot.awake.executor_runnable(),
                 addr_space: slot.awake.mm.is_user(),
                 vruntime: slot.sched_vruntime(),
+                cgroup: slot.spec.cgroup,
                 dl_deadline_cycles: crate::user_policy::dl_abs_deadline(slot),
                 slice_cycles: crate::user_policy::request_slice_cycles(slot),
             })
@@ -845,6 +855,11 @@ impl Scheduler for PriorityScheduler {
                     if (meta.budget_state.eligibility == BudgetEligibility::Eligible
                         && current.budget_state.eligibility == BudgetEligibility::Borrowable)
                         || (meta.budget_state.eligibility == current.budget_state.eligibility
+                            && meta.class != SchedClass::Realtime
+                            && !meta.cgroup.idle
+                            && current.cgroup.idle)
+                        || (meta.budget_state.eligibility == current.budget_state.eligibility
+                            && meta.cgroup.idle == current.cgroup.idle
                             && meta.priority.raw() < current.priority.raw()) =>
                 {
                     best = Some((h, meta));
@@ -934,6 +949,15 @@ impl Scheduler for ClassScheduler {
                 }
                 continue;
             }
+            // cpu.idle: a non-idle fair peer preempts an idle-cgroup
+            // runner at once; an idle peer never preempts a non-idle
+            // runner (it is not observed by the fair decision either).
+            if row.class != SchedClass::Realtime && row.cgroup.idle != ctx.current.cgroup.idle {
+                if ctx.current.cgroup.idle {
+                    return WakePreemption::Now;
+                }
+                continue;
+            }
             if row.priority != ctx.current.priority {
                 if row.priority.raw() < ctx.current.priority.raw() {
                     return WakePreemption::Now;
@@ -957,7 +981,7 @@ impl Scheduler for ClassScheduler {
                 continue;
             }
             if row.class != SchedClass::Realtime {
-                fair.observe(row.vruntime, row.class, row.priority);
+                fair.observe(row.vruntime, row.class, row.priority, row.cgroup.weight);
                 unprotected |= !row.batch && ctx.current.batch;
             }
         }
@@ -973,7 +997,14 @@ impl Scheduler for ClassScheduler {
                 && row.class != SchedClass::Realtime
                 && row.priority == ctx.current.priority
                 && (!row.batch || ctx.current.batch)
-                && fair.peer_wins(row.vruntime, row.class, row.priority, row.slice_cycles)
+                && (!row.cgroup.idle || ctx.current.cgroup.idle)
+                && fair.peer_wins(
+                    row.vruntime,
+                    row.class,
+                    row.priority,
+                    row.cgroup.weight,
+                    row.slice_cycles,
+                )
         });
         if unprotected {
             fair.decision_unprotected(peer_wins)
@@ -1005,6 +1036,12 @@ impl Scheduler for ClassScheduler {
                             > eligibility_rank(current.budget_state.eligibility)
                     } else if meta.class.rank() != current.class.rank() {
                         meta.class.rank() > current.class.rank()
+                    } else if meta.class != SchedClass::Realtime
+                        && meta.cgroup.idle != current.cgroup.idle
+                    {
+                        // cpu.idle demotes within the fair classes only;
+                        // RT ordering is untouched by cgroup cpu policy.
+                        !meta.cgroup.idle
                     } else if meta.priority != current.priority {
                         meta.priority.raw() < current.priority.raw()
                     } else if matches!(meta.class, SchedClass::Realtime | SchedClass::Deadline) {
@@ -2143,7 +2180,8 @@ pub(crate) fn pick_next_slot(
             dispatchable_count += 1;
             let rank = slot.spec.class.rank();
             tier_class_rank[tier as usize] = tier_class_rank[tier as usize].max(rank);
-            let w = crate::eevdf::weight(slot.spec.class, slot.spec.priority);
+            let w =
+                crate::eevdf::weight(slot.spec.class, slot.spec.priority, slot.spec.cgroup.weight);
             class_vruntime_sum[tier as usize][rank as usize] += u128::from(w)
                 * u128::from(crate::eevdf::v_eff(slot.sched_vruntime(), buddy_floor, w));
             class_weight_sum[tier as usize][rank as usize] += u128::from(w);
@@ -2274,7 +2312,8 @@ pub(crate) fn pick_next_slot(
                 return false;
             }
             let weight_sum = class_weight_sum[best_tier as usize][rank as usize];
-            let w = crate::eevdf::weight(wake.spec.class, wake.spec.priority);
+            let w =
+                crate::eevdf::weight(wake.spec.class, wake.spec.priority, wake.spec.cgroup.weight);
             return weight_sum > 0
                 && crate::eevdf::eligible(
                     crate::eevdf::v_eff(wake.sched_vruntime(), buddy_floor, w),

@@ -139,10 +139,11 @@ pub use budget::{
 };
 #[cfg(feature = "cgroup")]
 pub use cgroup::{
-    apply_affinity, apply_priority, cgroup_cycles_for, cgroup_set_affinity, cgroup_set_priority,
-    clear_affinity, install_cgroup_affinity_hook, install_cgroup_cpu_hook,
-    install_memory_pid_provider, install_memory_pid_resolver, install_process_task_resolver,
-    AffinityHook, CpuPriorityHook,
+    apply_affinity, apply_cgroup_cpu, apply_cgroup_cpu_batch, cgroup_cpu_config_for_key,
+    cgroup_cycles_for, cgroup_quota_stats, cgroup_set_affinity, clear_affinity, clear_cgroup_cpu,
+    install_cgroup_affinity_hook, install_memory_pid_provider, install_memory_pid_resolver,
+    install_process_task_resolver, install_task_tid_resolver, set_cgroup_quota_group, AffinityHook,
+    CgroupQuotaStats,
 };
 pub use cpu_lifecycle::{
     cpu_bring_up, cpu_online, cpu_take_offline, online_count, CpuLifecycle, HotPlugError,
@@ -166,7 +167,10 @@ pub use policy::{
     SchedRow, Scheduler, SchedulerError, TaskDequeueReason, TaskEnqueueReason, TaskHandle,
     TaskMeta, TaskQueueEvent, TaskRuntime, WakeReason,
 };
-pub use priority::{Priority, SchedClass, SmtSharePolicy, WorkKind};
+pub use priority::{
+    CgroupCpuConfig, Priority, SchedClass, SmtSharePolicy, WorkKind, CGROUP_CPU_MAX_QUOTAS,
+    CGROUP_CPU_WEIGHT_DEFAULT,
+};
 pub use stackful::{preempt_count, preempt_disable, PreemptGuard};
 pub use steal::{
     current_steal_strategy_name, install_builtin_steal_strategy, install_steal_strategy, llc_id,
@@ -1821,6 +1825,7 @@ fn direct_handoff_slot_eligible(slot: &TaskSlot, destination: CpuId) -> bool {
         && slot.spec.affinity.allowed.contains(destination)
         && slot.spec.class == SchedClass::Default
         && slot.spec.priority == Priority::NORMAL
+        && slot.spec.cgroup.is_default()
         && slot.spec.budget == ResourceBudget::unthrottled()
         && slot.spec.budget_cap.is_none()
         && slot.donation.is_none()
@@ -1949,6 +1954,7 @@ fn claim_direct_handoff_slot(cpu: usize, slot: &TaskSlot) -> Option<DirectHandof
                 user_policy::request_slice_cycles(slot),
                 slot.sched_weight(),
             )),
+            cgroup: slot.spec.cgroup,
         },
         reason: policy::DispatchReason::Policy,
     })
@@ -2465,6 +2471,8 @@ struct CurrentSched {
     class_rank: core::sync::atomic::AtomicU8,
     priority: core::sync::atomic::AtomicI8,
     batch: AtomicBool,
+    cgroup_weight: core::sync::atomic::AtomicU32,
+    cgroup_idle: AtomicBool,
 }
 static CURRENT_SCHED: [CurrentSched; narf_lib::percpu::MAX_CPUS] = [const {
     CurrentSched {
@@ -2475,6 +2483,8 @@ static CURRENT_SCHED: [CurrentSched; narf_lib::percpu::MAX_CPUS] = [const {
         class_rank: core::sync::atomic::AtomicU8::new(0),
         priority: core::sync::atomic::AtomicI8::new(0),
         batch: AtomicBool::new(false),
+        cgroup_weight: core::sync::atomic::AtomicU32::new(priority::CGROUP_CPU_WEIGHT_DEFAULT),
+        cgroup_idle: AtomicBool::new(false),
     }
 }; narf_lib::percpu::MAX_CPUS];
 
@@ -2542,6 +2552,7 @@ fn publish_possible_class(cpu: usize, rank: u8) {
 fn slot_breaks_class_fifo(slot: &TaskSlot) -> bool {
     slot.spec.class != SchedClass::Default
         || slot.spec.priority != Priority::NORMAL
+        || !slot.spec.cgroup.is_default()
         || slot.spec.budget != ResourceBudget::unthrottled()
         || slot.spec.budget_cap.is_some()
 }
@@ -2666,6 +2677,10 @@ fn publish_current_sched(cpu: usize, slot: &TaskSlot) {
         slot.spec.class == SchedClass::Batch || user_policy::is_batch(slot),
         Ordering::Relaxed,
     );
+    s.cgroup_weight
+        .store(slot.spec.cgroup.weight, Ordering::Relaxed);
+    s.cgroup_idle
+        .store(slot.spec.cgroup.idle, Ordering::Relaxed);
     // id LAST: a same-CPU reader that sees the matching id has, by program
     // order, also seen the fields above.
     s.id.store(slot.id.raw(), Ordering::Relaxed);
@@ -2682,6 +2697,11 @@ pub(crate) fn current_sched_snapshot(cpu: usize) -> policy::CurrentTask {
         batch: s.batch.load(Ordering::Relaxed),
         vruntime: s.vruntime.load(Ordering::Relaxed),
         vdeadline: s.vdeadline.load(Ordering::Relaxed),
+        cgroup: priority::CgroupCpuConfig {
+            weight: s.cgroup_weight.load(Ordering::Relaxed),
+            idle: s.cgroup_idle.load(Ordering::Relaxed),
+            ..Default::default()
+        },
     }
 }
 
@@ -2693,6 +2713,9 @@ pub(crate) fn publish_sched_snapshot(cpu: usize, saved: policy::CurrentTask) {
     s.class_rank.store(saved.class.rank(), Ordering::Relaxed);
     s.priority.store(saved.priority.raw(), Ordering::Relaxed);
     s.batch.store(saved.batch, Ordering::Relaxed);
+    s.cgroup_weight
+        .store(saved.cgroup.weight, Ordering::Relaxed);
+    s.cgroup_idle.store(saved.cgroup.idle, Ordering::Relaxed);
     s.id.store(saved.id.raw(), Ordering::Relaxed);
     s.seq.fetch_add(1, Ordering::Release);
 }
@@ -2887,6 +2910,11 @@ pub(crate) fn wake_preempt_policy_decision(
             batch: snap.batch.load(Ordering::Relaxed),
             vruntime: dispatch_vruntime,
             vdeadline: snap.vdeadline.load(Ordering::Relaxed),
+            cgroup: priority::CgroupCpuConfig {
+                weight: snap.cgroup_weight.load(Ordering::Relaxed),
+                idle: snap.cgroup_idle.load(Ordering::Relaxed),
+                ..Default::default()
+            },
         },
     };
     let cpu_id = CpuId(cpu as u32);
@@ -3419,6 +3447,11 @@ pub(crate) fn scheduler_on_tick(current_id: u64, elapsed: u64) {
             batch: snap.batch.load(Ordering::Relaxed),
             vruntime: dispatch_vruntime,
             vdeadline: snap.vdeadline.load(Ordering::Relaxed),
+            cgroup: priority::CgroupCpuConfig {
+                weight: snap.cgroup_weight.load(Ordering::Relaxed),
+                idle: snap.cgroup_idle.load(Ordering::Relaxed),
+                ..Default::default()
+            },
         },
     };
     let cpu_id = CpuId(cpu as u32);
@@ -4566,13 +4599,20 @@ pub(crate) struct TaskSlot {
     /// [`CLASS_FIFO_UNCOUNTED`]. Written only by
     /// [`publish_class_fifo_shape`] and [`retire_class_fifo_shape`].
     class_fifo_cpu: u32,
+    /// Last cgroup-cpu config generation folded into `spec.cgroup`
+    /// (see `cgroup::refresh_slot_cgroup`). 0 = never folded. Only
+    /// read/written by the `cgroup`-feature fold, so the field itself
+    /// is gated on that feature (otherwise it is dead code in the
+    /// default build).
+    #[cfg(feature = "cgroup")]
+    cgroup_generation: u64,
 }
 
 impl TaskSlot {
     /// This slot's EEVDF load weight (Linux `load_weight`).
     #[inline]
     fn sched_weight(&self) -> u32 {
-        eevdf::weight(self.spec.class, self.spec.priority)
+        eevdf::weight(self.spec.class, self.spec.priority, self.spec.cgroup.weight)
     }
 
     /// Charge a dispatch's real `elapsed` cycles to virtual runtime at
@@ -4715,8 +4755,15 @@ pub struct TaskSpec {
     pub work_kind: WorkKind,
     /// Scheduling class used by the default strict-class dispatcher.
     pub class: SchedClass,
-    /// Nice-style priority within `class`.
+    /// Nice-style priority within `class`. For a realtime user task
+    /// this carries the `Priority(-rt_priority)` encoding; cgroup cpu
+    /// policy never writes it (see `cgroup`).
     pub priority: Priority,
+    /// Effective cgroup-v2 `cpu` config (hierarchical `cpu.weight`,
+    /// `cpu.idle`, `cpu.max` quota groups), resolved by the cgroupfs
+    /// controller and folded in by the core. Separate from `priority`
+    /// so a weight write cannot overwrite nice or RT priority.
+    pub cgroup: priority::CgroupCpuConfig,
     /// SMT-sibling co-scheduling preference.
     pub smt: SmtSharePolicy,
 }
@@ -4747,6 +4794,7 @@ impl TaskSpec {
             work_kind: WorkKind::AsyncTask,
             class: SchedClass::Normal,
             priority: Priority::NORMAL,
+            cgroup: priority::CgroupCpuConfig::DEFAULT,
             smt: SmtSharePolicy::Avoid,
         }
     }
@@ -4769,6 +4817,7 @@ impl TaskSpec {
             work_kind: WorkKind::KernelThread,
             class: SchedClass::Normal,
             priority: Priority::NORMAL,
+            cgroup: priority::CgroupCpuConfig::DEFAULT,
             smt: SmtSharePolicy::Avoid,
         }
     }
@@ -4804,6 +4853,7 @@ impl TaskSpec {
             work_kind: WorkKind::UserThread,
             class: SchedClass::Normal,
             priority: Priority::NORMAL,
+            cgroup: priority::CgroupCpuConfig::DEFAULT,
             smt: SmtSharePolicy::Avoid,
         }
     }
@@ -4818,6 +4868,7 @@ impl TaskSpec {
             work_kind: WorkKind::AsyncTask,
             class: SchedClass::Normal,
             priority: Priority::NORMAL,
+            cgroup: priority::CgroupCpuConfig::DEFAULT,
             smt: SmtSharePolicy::Avoid,
         }
     }
@@ -4837,6 +4888,7 @@ impl TaskSpec {
             work_kind: WorkKind::KernelThread,
             class: SchedClass::RealTime,
             priority: Priority::HIGH,
+            cgroup: priority::CgroupCpuConfig::DEFAULT,
             smt: SmtSharePolicy::Avoid,
         }
     }
@@ -5598,6 +5650,19 @@ fn registered_affinity(id: TaskId) -> Option<Affinity> {
         .map(|entry| entry.affinity)
 }
 
+/// Fold any newly published cgroup `cpu` config into the slot (see
+/// `cgroup::refresh_slot_cgroup`). Generation-gated: one relaxed load
+/// when nothing changed. Called at enqueue, dispatch, requeue and
+/// slice-end charge so a config write reaches queued, parked, running
+/// and not-yet-spawned threads alike.
+#[inline]
+fn refresh_slot_cgroup(slot: &mut TaskSlot) {
+    #[cfg(feature = "cgroup")]
+    crate::cgroup::refresh_slot_cgroup(slot);
+    #[cfg(not(feature = "cgroup"))]
+    let _ = slot;
+}
+
 fn refresh_slot_affinity(slot: &mut TaskSlot) {
     let shard = task_affinity_shard(slot.id);
     let generation = TASK_AFFINITY_GENERATION[shard].load(Ordering::Acquire);
@@ -5693,6 +5758,7 @@ fn normalize_spawn_affinity(affinity: Affinity) -> Affinity {
 
 fn enqueue_after_poll(cpu: usize, mut slot: TaskSlot) {
     refresh_slot_affinity(&mut slot);
+    refresh_slot_cgroup(&mut slot);
     // Linux's WF_SYNC wake-affine path co-locates a waker that is about to
     // sleep with its exact wakee. NARF cannot migrate the currently-running
     // off-queue slot at wake time, so consume the one-shot request here, at
@@ -6623,6 +6689,7 @@ fn enqueue_on(cpu: usize, mut slot: TaskSlot, mut reason: policy::TaskEnqueueRea
         cpu
     };
     user_policy::refresh(&mut slot, cpu);
+    refresh_slot_cgroup(&mut slot);
     // RT push at the one boundary that knows the slot (Linux
     // `select_task_rq_rt` on wake, `push_rt_tasks` thereafter): a runnable
     // RT task that cannot run on `cpu` — a stronger or equal RT task is
@@ -6928,6 +6995,8 @@ where
         nproc_guard: None,
         vruntime: 0,
         class_fifo_cpu: CLASS_FIFO_UNCOUNTED,
+        #[cfg(feature = "cgroup")]
+        cgroup_generation: 0,
     };
     // Maintained live-task count (issue #2134): balances `Drop for
     // TaskSlot`.
@@ -7001,6 +7070,8 @@ where
         nproc_guard: None,
         vruntime: 0,
         class_fifo_cpu: CLASS_FIFO_UNCOUNTED,
+        #[cfg(feature = "cgroup")]
+        cgroup_generation: 0,
     };
     // Maintained live-task count (issue #2134): balances `Drop for
     // TaskSlot`.
@@ -7255,6 +7326,7 @@ where
     #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
     let direct_eligible = spec.class == SchedClass::Default
         && spec.priority == Priority::NORMAL
+        && spec.cgroup.is_default()
         && spec.budget == ResourceBudget::unthrottled()
         && spec.budget_cap.is_none();
     #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
@@ -7305,6 +7377,8 @@ where
         nproc_guard: Some(NprocGuard::new()),
         vruntime: 0,
         class_fifo_cpu: CLASS_FIFO_UNCOUNTED,
+        #[cfg(feature = "cgroup")]
+        cgroup_generation: 0,
     };
     // Maintained live-task count (issue #2134): balances `Drop for
     // TaskSlot`.
@@ -7908,6 +7982,7 @@ pub fn donate_to(target: TaskId, cap: &Cap<Task, Invoke>) -> Result<(), DonateEr
                             affinity: d.spec.affinity,
                             addr_space: d.awake.mm.is_user(),
                             vruntime: d.sched_vruntime(),
+                            cgroup: d.spec.cgroup,
                         },
                         true,
                     )
@@ -7931,6 +8006,7 @@ pub fn donate_to(target: TaskId, cap: &Cap<Task, Invoke>) -> Result<(), DonateEr
                             affinity: crate::affinity::Affinity::any(),
                             addr_space: false,
                             vruntime: 0,
+                            cgroup: priority::CgroupCpuConfig::default(),
                         },
                         false,
                     )
@@ -7955,6 +8031,7 @@ pub fn donate_to(target: TaskId, cap: &Cap<Task, Invoke>) -> Result<(), DonateEr
                         affinity: crate::affinity::Affinity::any(),
                         addr_space: false,
                         vruntime: 0,
+                        cgroup: priority::CgroupCpuConfig::default(),
                     },
                     false,
                 )
@@ -9013,6 +9090,7 @@ pub fn poll_one_round() -> usize {
             break;
         };
         refresh_slot_affinity(&mut slot);
+        refresh_slot_cgroup(&mut slot);
         if !slot.spec.affinity.allowed.contains(CpuId(cpu as u32)) {
             enqueue_after_poll(cpu, slot);
             continue;
@@ -9066,6 +9144,15 @@ pub fn poll_one_round() -> usize {
         if let Some(view) = user_budget {
             publish_user_rt_window(cpu, start.as_cycles(), view);
         }
+        // cpu.max: arm the same hard window at the quota group's
+        // remaining allowance so a running member is preempted at
+        // exhaustion instead of only throttled at its next pick.
+        #[cfg(feature = "cgroup")]
+        if slot.spec.cgroup.quotas.iter().any(|&g| g != 0) {
+            if let Some(view) = crate::cgroup::cgroup_quota_view(&slot, start.as_cycles()) {
+                publish_user_rt_window(cpu, start.as_cycles(), view);
+            }
+        }
         // Save + restore identity around the inner poll. We're
         // running INSIDE another task's poll (the user-mode
         // syscall handler that called sleep_pumps); a blunt
@@ -9084,7 +9171,7 @@ pub fn poll_one_round() -> usize {
         let borrowed = budget_dispatch.is_some_and(|view| {
             clear_budget_window(cpu) || view.eligibility == BudgetEligibility::Borrowable
         });
-        if user_budget.is_some() {
+        if user_budget.is_some() || slot.spec.cgroup.quotas.iter().any(|&g| g != 0) {
             clear_budget_window(cpu);
         }
         current_task_slot().store(outer_task, Ordering::Release);
@@ -9099,9 +9186,16 @@ pub fn poll_one_round() -> usize {
         user_policy::charge(&slot, cpu, elapsed);
         policy::account_task_runtime(cpu, slot.id, elapsed, slot.dispatch_reason);
         let burst_outcome = slot.account.charge(elapsed, &slot.spec.budget);
-        // Weighted EEVDF: charge the cycles this dispatch ran to the task's
-        // virtual runtime at its weight (see VFLOOR / TaskSlot::vruntime).
+        // A config write that landed mid-poll folds here, at the
+        // slice-end charge boundary (the running-thread case).
+        refresh_slot_cgroup(&mut slot);
+        // Weighted EEVDF: charge the cycles this dispatch ran to the
+        // task's virtual runtime at its effective weight (nice scaled
+        // by hierarchical cpu.weight; see VFLOOR / TaskSlot::vruntime).
         slot.charge_vruntime(elapsed);
+        // cpu.max: charge the real elapsed to the shared quota groups.
+        #[cfg(feature = "cgroup")]
+        crate::cgroup::charge_cgroup_cpu(&slot, elapsed, end.as_cycles());
         let period_outcome = if budget_dispatch.is_some() {
             slot.account
                 .charge_period(elapsed, &slot.spec.budget, borrowed)
@@ -9678,6 +9772,7 @@ pub fn run_until_empty() {
             };
 
             refresh_slot_affinity(&mut slot);
+            refresh_slot_cgroup(&mut slot);
             if !slot.spec.affinity.allowed.contains(CpuId(cpu as u32)) {
                 enqueue_after_poll(cpu, slot);
                 continue;
@@ -9754,6 +9849,15 @@ pub fn run_until_empty() {
             if let Some(view) = user_budget {
                 publish_user_rt_window(cpu, start.as_cycles(), view);
             }
+            // cpu.max: arm the same hard window at the quota group's
+            // remaining allowance so a running member is preempted at
+            // exhaustion instead of only throttled at its next pick.
+            #[cfg(feature = "cgroup")]
+            if slot.spec.cgroup.quotas.iter().any(|&g| g != 0) {
+                if let Some(view) = crate::cgroup::cgroup_quota_view(&slot, start.as_cycles()) {
+                    publish_user_rt_window(cpu, start.as_cycles(), view);
+                }
+            }
             // Publish this slot's id + AS as the currently-polling
             // task so syscall handlers + introspection can identify
             // the caller and resolve its mappings. Cleared after the
@@ -9784,7 +9888,7 @@ pub fn run_until_empty() {
             let borrowed = budget_dispatch.is_some_and(|view| {
                 clear_budget_window(cpu) || view.eligibility == BudgetEligibility::Borrowable
             });
-            if user_budget.is_some() {
+            if user_budget.is_some() || slot.spec.cgroup.quotas.iter().any(|&g| g != 0) {
                 clear_budget_window(cpu);
             }
             current_task_slot().store(0, Ordering::Release);
@@ -9816,10 +9920,16 @@ pub fn run_until_empty() {
             user_policy::charge(&slot, cpu, elapsed);
             policy::account_task_runtime(cpu, slot.id, elapsed, slot.dispatch_reason);
             let burst_outcome = slot.account.charge(elapsed, &slot.spec.budget);
+            // A config write that landed mid-poll folds here, at the
+            // slice-end charge boundary (the running-thread case).
+            refresh_slot_cgroup(&mut slot);
             // Weighted EEVDF: charge the cycles this dispatch ran to the
-            // task's virtual runtime at its weight (see VFLOOR /
-            // TaskSlot::vruntime).
+            // task's virtual runtime at its effective weight (nice scaled
+            // by hierarchical cpu.weight; see VFLOOR / TaskSlot::vruntime).
             slot.charge_vruntime(elapsed);
+            // cpu.max: charge the real elapsed to the shared quota groups.
+            #[cfg(feature = "cgroup")]
+            crate::cgroup::charge_cgroup_cpu(&slot, elapsed, end.as_cycles());
             let period_outcome = if budget_dispatch.is_some() {
                 slot.account
                     .charge_period(elapsed, &slot.spec.budget, borrowed)
