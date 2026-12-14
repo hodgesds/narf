@@ -226,6 +226,19 @@ impl<B: BlockDevice + 'static> ExfatVolume<B> {
             // SAFETY: Valid MMIO bounds or trusted driver environment
             unsafe { core::ptr::read_unaligned(boot_bytes.as_ptr() as *const ExfatBootSector) };
 
+        // TexFAT (NumberOfFats=2 / ActiveFat) and MediaFailure are
+        // not modelled: reading the first FAT of a TexFAT volume
+        // whose active FAT is the second silently yields stale
+        // chains (#3687). Refuse rather than trust them. VolumeDirty
+        // alone still mounts (read-only driver; SetChecksum
+        // verification guards torn entry sets).
+        let volume_flags = boot.volume_flags;
+        if boot.number_of_fats != 1 || volume_flags & 0b101 != 0 {
+            unregister(io.cap);
+            core::mem::forget(io);
+            return Err(FsError::Unsupported);
+        }
+
         if !boot.has_exfat_signature() || !boot.shifts_in_range() {
             unregister(io.cap);
             core::mem::forget(io);
@@ -270,6 +283,15 @@ impl<B: BlockDevice + 'static> ExfatVolume<B> {
             mmap_anchors: IrqSafeSpinLock::new(BTreeMap::new()),
             writable_epoch: AtomicU64::new(0),
         }))
+    }
+
+    /// Drain the device cache (#3687). The driver is read-only
+    /// today, so there is no dirty metadata to write back; the
+    /// flush is what fsync/syncfs/O_SYNC must end in once writes
+    /// land, and hooking it now means those paths never silently
+    /// claim durability through the trait-default no-op.
+    pub async fn sync(&self) -> Result<(), FsError> {
+        self.device.flush_result().await.map_err(FsError::Io)
     }
 
     /// The page-cache generation for the file whose entry sits at

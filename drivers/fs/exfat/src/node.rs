@@ -39,8 +39,8 @@ use narf_filesystem::{DirEntry, DirOps, FileOps, FileType, FsError, FsFuture, Mo
 use narf_lib::sync::IrqSafeSpinLock;
 
 use super::dir::{
-    entry_type, file_attr, name_hash, stream_flags, ExfatTimes, FileDirectoryEntry, FileNameEntry,
-    StreamExtensionEntry, DIR_ENTRY_SIZE,
+    entry_type, file_attr, name_hash, stream_flags, verify_set_checksum, ExfatTimes,
+    FileDirectoryEntry, FileNameEntry, StreamExtensionEntry, DIR_ENTRY_SIZE,
 };
 use super::fat::FatEntry;
 use super::volume::ExfatVolume;
@@ -298,6 +298,14 @@ impl<B: BlockDevice + 'static> DirectoryScanner<B> {
                     // slots (count derived from
                     // `secondary_count` − 1).
                     let file = read_file_entry(&self.sector.as_ref().unwrap().1, off);
+                    // Raw group bytes for SetChecksum verification
+                    // (#3687): a torn entry set (new primary, old
+                    // secondaries) must never surface as a file
+                    // pointing at the wrong chain/length.
+                    let mut group: Vec<u8> = Vec::new();
+                    group.extend_from_slice(
+                        &self.sector.as_ref().unwrap().1[off..off + DIR_ENTRY_SIZE],
+                    );
                     let slot_pos =
                         lba * u64::from(entries_per_sector) + u64::from(self.entry_in_sector);
                     let secondary_count = file.secondary_count as u32;
@@ -315,6 +323,9 @@ impl<B: BlockDevice + 'static> DirectoryScanner<B> {
                     if stream_etype != entry_type::STREAM_EXTENSION {
                         continue;
                     }
+                    group.extend_from_slice(
+                        &self.sector.as_ref().unwrap().1[stream_off..stream_off + DIR_ENTRY_SIZE],
+                    );
                     let stream = read_stream_entry(&self.sector.as_ref().unwrap().1, stream_off);
                     self.advance_one_slot();
                     let name_slot_count = secondary_count - 1;
@@ -334,6 +345,9 @@ impl<B: BlockDevice + 'static> DirectoryScanner<B> {
                         if nt != entry_type::FILE_NAME {
                             break;
                         }
+                        group.extend_from_slice(
+                            &self.sector.as_ref().unwrap().1[n_off..n_off + DIR_ENTRY_SIZE],
+                        );
                         let n_entry = read_filename_entry(&self.sector.as_ref().unwrap().1, n_off);
                         let take = remaining.min(15);
                         let n = n_entry.file_name;
@@ -345,6 +359,24 @@ impl<B: BlockDevice + 'static> DirectoryScanner<B> {
                         self.advance_one_slot();
                     }
                     self.slots_scanned += slots_consumed;
+
+                    // Validate the whole set before surfacing it
+                    // (#3687): exact secondary count for the name
+                    // length, all name slots present, lengths and
+                    // first cluster in range, SetChecksum exact.
+                    let expected_secondaries = 1 + (name_length as u32).div_ceil(15);
+                    let cluster_ok = stream.data_length == 0
+                        || (stream.first_cluster >= 2
+                            && stream.first_cluster <= self.volume.boot.cluster_count + 1);
+                    if secondary_count != expected_secondaries
+                        || slots_consumed != name_slot_count
+                        || remaining != 0
+                        || stream.valid_data_length > stream.data_length
+                        || !cluster_ok
+                        || !verify_set_checksum(&group)
+                    {
+                        continue;
+                    }
 
                     return Ok(Some(ExfatDirent {
                         file,
@@ -433,6 +465,14 @@ impl<B: BlockDevice + 'static> DirectoryScanner<B> {
 // ── FileOps / DirOps surface ────────────────────────────────────────
 
 impl<B: BlockDevice + 'static> FileOps for ExfatNode<B> {
+    fn fsync<'a>(&'a self, _data_only: bool) -> FsFuture<'a, ()> {
+        Box::pin(self.volume.sync())
+    }
+
+    fn syncfs<'a>(&'a self) -> FsFuture<'a, ()> {
+        Box::pin(self.volume.sync())
+    }
+
     /// `exfat_fill_inode`: `inode->i_uid = sbi->options.fs_uid; i_gid =
     /// sbi->options.fs_gid`. exFAT stores no owner, so the mount's ids are
     /// the answer — reporting root for every file (the trait default) made a
@@ -529,6 +569,14 @@ impl<B: BlockDevice + 'static> FileOps for ExfatNode<B> {
 }
 
 impl<B: BlockDevice + 'static> DirOps for ExfatNode<B> {
+    fn fsync<'a>(&'a self, _data_only: bool) -> FsFuture<'a, ()> {
+        Box::pin(self.volume.sync())
+    }
+
+    fn syncfs<'a>(&'a self) -> FsFuture<'a, ()> {
+        Box::pin(self.volume.sync())
+    }
+
     /// The directory's own `exfat_make_mode(..., 0777)` — `dmask`, not the
     /// VFS's fixed 0755.
     fn dir_mode(&self) -> u16 {
