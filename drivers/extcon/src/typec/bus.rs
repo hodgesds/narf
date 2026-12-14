@@ -27,8 +27,7 @@
 //! `typec_remove`, `typec_altmode_create_links`) and `drivers/base/dd.c`
 //! (`really_probe`, `driver_sysfs_add`, `driver_bound`).
 //!
-//! LINUX-GAP: no retimer is set with the mux (`typec_altmode_set_retimer`);
-//! the bus has no `drivers_probe` / `drivers_autoprobe` and its drivers no
+//! LINUX-GAP: the bus has no `drivers_probe` / `drivers_autoprobe` and its drivers no
 //! `bind` / `unbind` files. The safe state a removed active mode returns to
 //! is set as class work, after the removal, where Linux sets it inline.
 
@@ -382,13 +381,15 @@ pub(crate) fn bus_remove_device(alt: &Arc<TypecAltmode>) {
 
 // ── The mode calls ────────────────────────────────────────────────────
 
-/// `typec_altmode_set_mux` (with `typec_altmode_set_switches`): the port
-/// mode's mux — the port's — gets `conf` with the port mode as `alt`.
+/// `typec_altmode_set_switches`: the port mode's mux and retimer — the
+/// port's — get `conf` with the port mode as `alt`, mux first
+/// (`typec_altmode_set_mux`, then `typec_altmode_set_retimer`).
 ///
-/// A described mux that has not registered yet answers `-EPROBE_DEFER`;
-/// the port keeps the state and applies it when the mux registers, so the
-/// mode goes on. (Linux defers registering the port mode itself until the
-/// mux exists, so the mode never runs without one.)
+/// A described mux or retimer that has not registered yet answers
+/// `-EPROBE_DEFER`; the port keeps the state and applies it when the
+/// provider registers, so the mode goes on. (Linux defers registering
+/// the port mode itself until both exist, so the mode never runs
+/// without them.)
 async fn set_switches(port_mode: &TypecAltmode, conf: u64, data: TypecMuxData) -> Result<(), i64> {
     let Some(conn) = port_mode.connector() else {
         return Ok(());
@@ -402,6 +403,11 @@ async fn set_switches(port_mode: &TypecAltmode, conf: u64, data: TypecMuxData) -
         data,
     };
     match conn.typec_altmode_set_mux(state).await {
+        Err(EPROBE_DEFER) => {}
+        Err(e) => return Err(e),
+        Ok(()) => {}
+    }
+    match conn.typec_altmode_set_retimer(state).await {
         Err(EPROBE_DEFER) => Ok(()),
         r => r,
     }

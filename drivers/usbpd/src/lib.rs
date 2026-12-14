@@ -110,6 +110,7 @@ pub fn register_initcalls() {
         narf_drivers_extcon::typec_class::typec_init();
         narf_drivers_extcon::usb_role::sysfs::usb_roles_init();
         narf_drivers_extcon::typec_mux::sysfs::typec_mux_class_init();
+        narf_drivers_extcon::typec_retimer::sysfs::typec_retimer_class_init();
         // module_typec_altmode_driver(dp_altmode_driver).
         typec_displayport::typec_displayport_init();
         InitResult::Ok

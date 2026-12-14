@@ -36,8 +36,7 @@
 //! `typec_get_negotiated_svdm_version`) and `drivers/usb/typec/bus.c`
 //! (`typec_group`, `typec_uevent`).
 //!
-//! LINUX-GAP: no retimer (`typec_retimer_get`) is looked up for a port mode
-//! and no `power/` group is created; cable plug modes have no `cable_ops`
+//! LINUX-GAP: no `power/` group is created; cable plug modes have no `cable_ops`
 //! (SOP' Enter Mode / VDMs are not routed through the class).
 
 extern crate alloc;

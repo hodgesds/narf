@@ -127,6 +127,25 @@ class's work spawner (`typec::retry_deferred_typec_muxes` /
 mux state); the recorded orientation follows only a successful set and
 notifies `orientation` when it changes.
 
+`typec_retimer` is the Type-C retimer class (Linux
+`drivers/usb/typec/retimer.c`). `typec_retimer_register(TypecRetimerDesc)`
+names a provider `<name or parent>-retimer` (`-EEXIST` on a duplicate) and
+publishes it under its parent's `typec_retimer/` directory or
+`/sys/devices/virtual/typec_retimer/`, linked from
+`/sys/class/typec_retimer`, `uevent` `DEVTYPE=typec_retimer`;
+`typec_retimer_class_init` creates the class directory.
+`fwnode_typec_retimer_get` resolves up to three providers through
+`retimer-switch` connections (duplicates skipped, a described provider not
+yet registered is `-EPROBE_DEFER`, none described is no handle);
+`typec_retimer_set` sets each in turn with the mux state vocabulary
+(`TypecMuxState`), passing over `-EOPNOTSUPP`. Providers
+(`TypecRetimerOps`) may sleep; a set through a handle after unregistration
+is `-ENODEV`. `TypecConnector::typec_altmode_set_retimer` drives the
+port's retimers, found through its firmware node on first use; a deferred
+request is applied when a provider registers, as the mux's is, and
+`typec::bus`'s switch set drives mux then retimer
+(`typec_altmode_set_switches`).
+
 `typec::altmodes` holds the alternate-mode devices (Linux `class.c`).
 `typec_port_register_altmode` / `typec_partner_register_altmode` /
 `typec_plug_register_altmode(conn, …, &TypecAltmodeDesc)` return an
