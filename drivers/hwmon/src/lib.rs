@@ -34,6 +34,7 @@ pub mod dell_smm;
 pub mod it87;
 pub mod jc42;
 pub mod k10temp;
+pub mod lm75;
 pub mod nct6775;
 pub mod notify;
 pub mod power_providers;
