@@ -2692,11 +2692,21 @@ impl<Io: RtIo, Irq: DpIrq, Q: RtQmi> Rt<Io, Irq, Q> {
         // Hardware room for this round, read once: only this round's
         // submissions consume it, so it is spent locally.
         let mut room = self.dp.tx_room(&mut self.core.hif.ce.hal);
+        // In-flight occupancy likewise, read once: `tx_inflight`
+        // scans every TX ring's IDR, so re-reading it per frame made
+        // a round quadratic in the bound. Local accounting mirrors
+        // `tx_room`'s read-once pattern and cannot drift within a
+        // round because only this round submits; completions only
+        // run in `service()`, never inside this loop. The byte count
+        // is charged the Ethernet length (the IDR stores the
+        // encapsulated MSDU length); the bound check runs before
+        // dequeue and already tolerates one frame of overshoot, and
+        // the exact IDR-derived total is re-read next round.
+        let (mut inflight_frames, mut inflight_bytes) = self.dp.tx_inflight();
         loop {
             if room == 0 {
                 break;
             }
-            let (inflight_frames, inflight_bytes) = self.dp.tx_inflight();
             if inflight_frames >= TX_INFLIGHT_MAX_FRAMES || inflight_bytes >= TX_INFLIGHT_MAX_BYTES
             {
                 break;
@@ -2717,10 +2727,13 @@ impl<Io: RtIo, Irq: DpIrq, Q: RtQmi> Rt<Io, Irq, Q> {
                 self.ack_dropped(vdev_id, dropped.ack_id);
             }
             let Some(f) = f else { break };
+            let frame_len = f.eth.len();
             match self.tx_eth_for_owner(vdev_id, &f.eth, f.csum_partial, f.no_encrypt, f.host) {
                 Ok(submitted) => {
                     sent += 1;
                     room -= 1;
+                    inflight_frames += 1;
+                    inflight_bytes += frame_len;
                     if let Some(id) = f.ack_id {
                         if let Some(slot) = self
                             .vdev_mut(vdev_id)
