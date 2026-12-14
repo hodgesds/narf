@@ -513,6 +513,70 @@ fn smoke_acpi_slit_synthetic_decode() -> TestResult {
 }
 kernel_test_in!("acpi/slit", smoke_acpi_slit_synthetic_decode);
 
+fn smoke_acpi_srat_sparse_pxm_dense_nodes() -> TestResult {
+    // PDs 16 and 17: legal sparse firmware values that used to
+    // produce node_count()==0 with cpu_node 16/17.
+    let _acpi = crate::__test_state_scope();
+    crate::__reset_for_test();
+    let mut body = [0u8; 32];
+    for (i, pd) in [16u8, 17].iter().enumerate() {
+        let e = &mut body[i * 16..(i + 1) * 16];
+        e[0] = 0;
+        e[1] = 16;
+        e[2] = *pd;
+        e[3] = i as u8;
+        e[4] = 1;
+    }
+    // SAFETY: synthetic body for the test-only entry-point.
+    let n = unsafe { crate::__parse_srat_body_for_test(&body) };
+    if n != 2 || crate::node_count() != 2 {
+        return TestResult::Fail("sparse PDs should yield 2 dense nodes");
+    }
+    if crate::cpu_node(0) != Some(0) || crate::cpu_node(1) != Some(1) {
+        return TestResult::Fail("sparse PDs not densified in first-seen order");
+    }
+    TestResult::Pass
+}
+kernel_test_in!("acpi", smoke_acpi_srat_sparse_pxm_dense_nodes);
+
+fn smoke_acpi_slit_wide_stride_not_garbled() -> TestResult {
+    use alloc::vec::Vec;
+    let _acpi = crate::__test_state_scope();
+    crate::__reset_for_test();
+    // 20 localities, entry [i][j] = 10 if i==j else 20+i.
+    let mut buf: Vec<u8> = Vec::new();
+    buf.extend_from_slice(b"SLIT");
+    buf.extend_from_slice(&[0u8; 32]);
+    buf.extend_from_slice(&20u64.to_le_bytes());
+    for i in 0..20u8 {
+        for j in 0..20u8 {
+            buf.push(if i == j { 10 } else { 20 + i });
+        }
+    }
+    let n = crate::__test_parse_slit_body(&buf);
+    if n != 16 {
+        return TestResult::Fail("wide SLIT should track 16 nodes");
+    }
+    // Row 1 must come from stride-20 row 1 (21), not prefix bytes.
+    if crate::slit_distance(1, 0) != Some(21) || crate::slit_distance(1, 1) != Some(10) {
+        return TestResult::Fail("wide SLIT matrix garbled");
+    }
+    // Short body for declared count is rejected, prior matrix kept.
+    let mut short: Vec<u8> = Vec::new();
+    short.extend_from_slice(b"SLIT");
+    short.extend_from_slice(&[0u8; 32]);
+    short.extend_from_slice(&20u64.to_le_bytes());
+    short.extend_from_slice(&[10u8; 256]);
+    if crate::__test_parse_slit_body(&short) != 0 {
+        return TestResult::Fail("short wide SLIT accepted");
+    }
+    if crate::slit_distance(1, 0) != Some(21) {
+        return TestResult::Fail("rejected SLIT wiped prior matrix");
+    }
+    TestResult::Pass
+}
+kernel_test_in!("acpi/slit", smoke_acpi_slit_wide_stride_not_garbled);
+
 fn smoke_acpi_cedt_synthetic_decode() -> TestResult {
     use crate::{CedtCfmws, CedtChbs};
     use alloc::vec::Vec;
@@ -1830,8 +1894,16 @@ fn smoke_acpi_srat_synthetic_lapic_entry() -> TestResult {
     if n != 1 {
         return TestResult::Fail("expected 1 entry");
     }
-    if crate::cpu_node(7) != Some(3) {
-        return TestResult::Fail("CPU 7 should map to node 3");
+    // Proximity domain 3 is remapped to dense node 0 (Linux
+    // acpi_map_pxm_to_node); raw PDs are not node ids.
+    if crate::cpu_node(7) != Some(0) {
+        return TestResult::Fail("CPU 7 (PD 3) should map to dense node 0");
+    }
+    if crate::node_for_pxm(3) != Some(0) || crate::pxm_for_node(0) != Some(3) {
+        return TestResult::Fail("pxm map round-trip mismatch");
+    }
+    if crate::node_count() != 1 {
+        return TestResult::Fail("one PD should be one node");
     }
     if crate::cpu_node(0).is_some() {
         return TestResult::Fail("CPU 0 should be unmapped");

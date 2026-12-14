@@ -93,6 +93,68 @@ static CACHED_RSDP: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU6
 /// `MAX_NUMA_NODES`; exposed as the kernel's "NUMA node count".
 static NODE_COUNT: AtomicU32 = AtomicU32::new(0);
 
+/// Proximity-domain -> dense node-id map, in first-seen order.
+/// ACPI proximity domains are arbitrary 32-bit firmware values
+/// (sparse values such as 16/17 are legal); Linux remaps them to
+/// dense node ids in `acpi_map_pxm_to_node()`
+/// (`drivers/acpi/numa/srat.c`) because every consumer indexes by
+/// node. `u32::MAX` = empty slot.
+static PXM_TO_NODE: [AtomicU32; MAX_NUMA_NODES] =
+    [const { AtomicU32::new(u32::MAX) }; MAX_NUMA_NODES];
+
+/// Map a proximity domain to its dense node id, assigning the
+/// next free id on first sight. `None` when more than
+/// `MAX_NUMA_NODES` distinct domains appear (caller folds the
+/// entry onto node 0 rather than inventing an out-of-range id).
+fn pxm_to_node(pxm: u32) -> Option<u32> {
+    for (node, slot) in PXM_TO_NODE.iter().enumerate() {
+        let cur = slot.load(Ordering::Acquire);
+        if cur == pxm {
+            return Some(node as u32);
+        }
+        if cur == u32::MAX
+            && slot
+                .compare_exchange(u32::MAX, pxm, Ordering::AcqRel, Ordering::Acquire)
+                .is_ok()
+        {
+            return Some(node as u32);
+        }
+    }
+    // A racing assigner may have claimed a later slot for this pxm.
+    for (node, slot) in PXM_TO_NODE.iter().enumerate() {
+        if slot.load(Ordering::Acquire) == pxm {
+            return Some(node as u32);
+        }
+    }
+    None
+}
+
+/// Dense node id for a proximity domain already seen in SRAT,
+/// without assigning. Used to translate SLIT locality indices
+/// (which are proximity domains) and HMAT references.
+pub fn node_for_pxm(pxm: u32) -> Option<u32> {
+    PXM_TO_NODE
+        .iter()
+        .position(|slot| slot.load(Ordering::Acquire) == pxm)
+        .map(|node| node as u32)
+}
+
+/// Proximity domain backing dense node `node`, if assigned.
+pub fn pxm_for_node(node: u32) -> Option<u32> {
+    let v = PXM_TO_NODE.get(node as usize)?.load(Ordering::Acquire);
+    if v == u32::MAX {
+        None
+    } else {
+        Some(v)
+    }
+}
+
+fn reset_pxm_map() {
+    for slot in PXM_TO_NODE.iter() {
+        slot.store(u32::MAX, Ordering::Release);
+    }
+}
+
 /// One SRAT memory-affinity range.
 #[derive(Copy, Clone, Debug, Default)]
 pub struct MemRange {
@@ -444,8 +506,12 @@ pub unsafe fn parse_srat(rsdp_phys: PhysAddr) -> Result<u32, AcpiError> {
     // SRAT body starts at +44 (header 36 + reserved 4 + reserved 8).
     let mut cur = SDT_HEADER_SIZE + 12;
     let mut count = 0u32;
+    reset_pxm_map();
     let mut node_seen = [false; MAX_NUMA_NODES];
 
+    for c in CPU_NODE.iter() {
+        c.store(u32::MAX, Ordering::Release);
+    }
     let mut ranges = MEMORY_RANGES.lock();
     ranges.len = 0;
 
@@ -470,10 +536,9 @@ pub unsafe fn parse_srat(rsdp_phys: PhysAddr) -> Result<u32, AcpiError> {
                 let flags = u32::from_le_bytes([entry[4], entry[5], entry[6], entry[7]]);
                 let enabled = flags & 1 != 0;
                 if enabled && (apic as usize) < MAX_CPUS {
-                    CPU_NODE[apic as usize].store(proximity, Ordering::Release);
-                    if (proximity as usize) < MAX_NUMA_NODES {
-                        node_seen[proximity as usize] = true;
-                    }
+                    let node = pxm_to_node(proximity).unwrap_or(0);
+                    CPU_NODE[apic as usize].store(node, Ordering::Release);
+                    node_seen[node as usize] = true;
                     count += 1;
                 }
             }
@@ -497,13 +562,19 @@ pub unsafe fn parse_srat(rsdp_phys: PhysAddr) -> Result<u32, AcpiError> {
                     ranges.entries[i] = MemRange {
                         base,
                         length,
-                        node: proximity,
+                        node: if enabled {
+                            pxm_to_node(proximity).unwrap_or(0)
+                        } else {
+                            node_for_pxm(proximity).unwrap_or(0)
+                        },
                         enabled,
                     };
                     ranges.len = i + 1;
                 }
-                if enabled && (proximity as usize) < MAX_NUMA_NODES {
-                    node_seen[proximity as usize] = true;
+                if enabled {
+                    if let Some(node) = node_for_pxm(proximity) {
+                        node_seen[node as usize] = true;
+                    }
                 }
                 count += 1;
             }
@@ -515,10 +586,9 @@ pub unsafe fn parse_srat(rsdp_phys: PhysAddr) -> Result<u32, AcpiError> {
                 let flags = u32::from_le_bytes([entry[12], entry[13], entry[14], entry[15]]);
                 let enabled = flags & 1 != 0;
                 if enabled && (x2apic as usize) < MAX_CPUS {
-                    CPU_NODE[x2apic as usize].store(proximity, Ordering::Release);
-                    if (proximity as usize) < MAX_NUMA_NODES {
-                        node_seen[proximity as usize] = true;
-                    }
+                    let node = pxm_to_node(proximity).unwrap_or(0);
+                    CPU_NODE[x2apic as usize].store(node, Ordering::Release);
+                    node_seen[node as usize] = true;
                     count += 1;
                 }
             }
@@ -602,7 +672,9 @@ pub fn memory_node(phys: u64) -> Option<u32> {
         if !r.enabled {
             continue;
         }
-        let end = r.base.checked_add(r.length)?;
+        let Some(end) = r.base.checked_add(r.length) else {
+            continue;
+        };
         if phys >= r.base && phys < end {
             return Some(r.node);
         }
@@ -1745,6 +1817,7 @@ pub fn __reset_for_test() {
     SRAT_PARSED.store(false, Ordering::Release);
     SCI_VECTOR.store(0, Ordering::Release);
     NODE_COUNT.store(0, Ordering::Release);
+    reset_pxm_map();
     for c in PROCESSOR_UIDS.iter() {
         c.store(u32::MAX, Ordering::Release);
     }
@@ -1810,6 +1883,9 @@ pub struct TestStateScope {
     srat_parsed: bool,
     sci_vector: u8,
     node_count: u32,
+    pxm_to_node: [u32; MAX_NUMA_NODES],
+    slit: alloc::boxed::Box<SlitTables>,
+    slit_parsed: bool,
     madt_parsed: bool,
     madt_cpu_count: u32,
     lapic_base: u64,
@@ -1841,6 +1917,9 @@ pub fn __test_state_scope() -> TestStateScope {
         srat_parsed: SRAT_PARSED.load(Ordering::Acquire),
         sci_vector: SCI_VECTOR.load(Ordering::Acquire),
         node_count: NODE_COUNT.load(Ordering::Acquire),
+        pxm_to_node: core::array::from_fn(|i| PXM_TO_NODE[i].load(Ordering::Acquire)),
+        slit: boxed_copy(&*SLIT_DATA.lock()),
+        slit_parsed: SLIT_PARSED.load(Ordering::Acquire),
         madt_parsed: MADT_PARSED.load(Ordering::Acquire),
         madt_cpu_count: MADT_CPU_COUNT.load(Ordering::Acquire),
         lapic_base: LAPIC_BASE.load(Ordering::Acquire),
@@ -1865,6 +1944,11 @@ impl Drop for TestStateScope {
         SRAT_PARSED.store(self.srat_parsed, Ordering::Release);
         SCI_VECTOR.store(self.sci_vector, Ordering::Release);
         NODE_COUNT.store(self.node_count, Ordering::Release);
+        for (slot, v) in PXM_TO_NODE.iter().zip(self.pxm_to_node) {
+            slot.store(v, Ordering::Release);
+        }
+        copy_into(&mut *SLIT_DATA.lock(), &self.slit);
+        SLIT_PARSED.store(self.slit_parsed, Ordering::Release);
         MADT_PARSED.store(self.madt_parsed, Ordering::Release);
         MADT_CPU_COUNT.store(self.madt_cpu_count, Ordering::Release);
         LAPIC_BASE.store(self.lapic_base, Ordering::Release);
@@ -2881,6 +2965,7 @@ pub unsafe fn __parse_srat_body_for_test(body: &[u8]) -> u32 {
     __reset_for_test();
     let mut count = 0u32;
     let mut cur = 0usize;
+    reset_pxm_map();
     let mut node_seen = [false; MAX_NUMA_NODES];
     let mut ranges = MEMORY_RANGES.lock();
     while cur + 2 <= body.len() {
@@ -2898,10 +2983,9 @@ pub unsafe fn __parse_srat_body_for_test(body: &[u8]) -> u32 {
                 let apic = entry[3] as u32;
                 let flags = u32::from_le_bytes([entry[4], entry[5], entry[6], entry[7]]);
                 if flags & 1 != 0 && (apic as usize) < MAX_CPUS {
-                    CPU_NODE[apic as usize].store(proximity, Ordering::Release);
-                    if (proximity as usize) < MAX_NUMA_NODES {
-                        node_seen[proximity as usize] = true;
-                    }
+                    let node = pxm_to_node(proximity).unwrap_or(0);
+                    CPU_NODE[apic as usize].store(node, Ordering::Release);
+                    node_seen[node as usize] = true;
                     count += 1;
                 }
             }
@@ -2922,13 +3006,19 @@ pub unsafe fn __parse_srat_body_for_test(body: &[u8]) -> u32 {
                     ranges.entries[i] = MemRange {
                         base,
                         length,
-                        node: proximity,
+                        node: if enabled {
+                            pxm_to_node(proximity).unwrap_or(0)
+                        } else {
+                            node_for_pxm(proximity).unwrap_or(0)
+                        },
                         enabled,
                     };
                     ranges.len = i + 1;
                 }
-                if enabled && (proximity as usize) < MAX_NUMA_NODES {
-                    node_seen[proximity as usize] = true;
+                if enabled {
+                    if let Some(node) = node_for_pxm(proximity) {
+                        node_seen[node as usize] = true;
+                    }
                 }
                 count += 1;
             }
@@ -2937,10 +3027,9 @@ pub unsafe fn __parse_srat_body_for_test(body: &[u8]) -> u32 {
                 let x2apic = u32::from_le_bytes([entry[8], entry[9], entry[10], entry[11]]);
                 let flags = u32::from_le_bytes([entry[12], entry[13], entry[14], entry[15]]);
                 if flags & 1 != 0 && (x2apic as usize) < MAX_CPUS {
-                    CPU_NODE[x2apic as usize].store(proximity, Ordering::Release);
-                    if (proximity as usize) < MAX_NUMA_NODES {
-                        node_seen[proximity as usize] = true;
-                    }
+                    let node = pxm_to_node(proximity).unwrap_or(0);
+                    CPU_NODE[x2apic as usize].store(node, Ordering::Release);
+                    node_seen[node as usize] = true;
                     count += 1;
                 }
             }
@@ -4241,6 +4330,7 @@ pub fn __test_parse_pcct_body(body: &[u8]) -> u32 {
 
 pub const MAX_SLIT_NODES: usize = 16;
 
+#[derive(Copy, Clone, Debug)]
 struct SlitTables {
     locality_count: u32,
     matrix: [[u8; MAX_SLIT_NODES]; MAX_SLIT_NODES],
@@ -4256,9 +4346,24 @@ impl SlitTables {
 static SLIT_DATA: IrqSafeSpinLock<SlitTables> = IrqSafeSpinLock::new(SlitTables::EMPTY);
 static SLIT_PARSED: AtomicBool = AtomicBool::new(false);
 
+/// Dense node for SLIT locality `i`: through the SRAT pxm map
+/// when SRAT assigned one, else identity below the cap.
+fn slit_node(i: usize) -> Option<u32> {
+    if let Some(node) = node_for_pxm(i as u32) {
+        return Some(node);
+    }
+    if NODE_COUNT.load(Ordering::Acquire) > 0 {
+        // SRAT known and this locality has no node: not online.
+        return None;
+    }
+    if i < MAX_SLIT_NODES {
+        Some(i as u32)
+    } else {
+        None
+    }
+}
+
 fn parse_slit_body(body: &[u8]) -> u32 {
-    let mut tables = SLIT_DATA.lock();
-    *tables = SlitTables::EMPTY;
     if body.len() < SDT_HEADER_SIZE + 8 {
         return 0;
     }
@@ -4272,19 +4377,41 @@ fn parse_slit_body(body: &[u8]) -> u32 {
         body[SDT_HEADER_SIZE + 6],
         body[SDT_HEADER_SIZE + 7],
     ]) as usize;
-    let n = n.min(MAX_SLIT_NODES);
-    if body.len() < SDT_HEADER_SIZE + 8 + n * n {
+    // The declared locality count is the matrix stride. Clamping
+    // it before indexing (the old code) read a contiguous prefix
+    // as if it were the matrix, garbling every row past the cap.
+    // Validate against the full declared size, then extract the
+    // submatrix for localities we track, translating locality
+    // indices (proximity domains) through the SRAT pxm map when
+    // one exists; without SRAT, locality i is node i.
+    let Some(bytes) = n.checked_mul(n) else {
+        return 0;
+    };
+    if body.len() < SDT_HEADER_SIZE + 8 + bytes {
         return 0;
     }
-    let mut off = SDT_HEADER_SIZE + 8;
+    let base = SDT_HEADER_SIZE + 8;
+    let mut tables = SLIT_DATA.lock();
+    *tables = SlitTables::EMPTY;
+    let mut count = 0u32;
     for i in 0..n {
+        let Some(ni) = slit_node(i) else { continue };
+        count = count.max(ni + 1);
         for j in 0..n {
-            tables.matrix[i][j] = body[off];
-            off += 1;
+            let Some(nj) = slit_node(j) else { continue };
+            let raw = body[base + i * n + j];
+            // ACPI requires diagonal 10 and remote >= 10; a 0 or
+            // sub-local remote distance would invert fallback
+            // ordering, so sanitize like Linux's slit validation.
+            tables.matrix[ni as usize][nj as usize] = if ni == nj {
+                LOCAL_DISTANCE
+            } else {
+                raw.max(LOCAL_DISTANCE + 1)
+            };
         }
     }
-    tables.locality_count = n as u32;
-    n as u32
+    tables.locality_count = count;
+    count
 }
 
 /// # Safety
@@ -4384,11 +4511,14 @@ pub fn node_distance(from: u32, to: u32) -> u8 {
 /// and finally to 1 (single flat node) so callers always get a sane,
 /// non-zero bound.
 pub fn numa_node_count() -> u32 {
-    let slit = slit_locality_count();
-    if slit > 0 {
-        return slit;
+    // SRAT (dense-mapped) is authoritative for which nodes exist;
+    // SLIT only supplies distances. Preferring SLIT hid SRAT
+    // nodes past the matrix or invented phantom nodes from it.
+    let srat = node_count();
+    if srat > 0 {
+        return srat;
     }
-    node_count().max(1)
+    slit_locality_count().max(1)
 }
 
 #[doc(hidden)]
