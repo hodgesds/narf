@@ -49,6 +49,10 @@ pub mod battery_charge;
 /// ACPI battery hooks (`battery_hook_register`).
 #[cfg(target_arch = "x86_64")]
 pub mod battery_hook;
+/// CPRMAN clock provider (`brcm,bcm2835-cprman` /
+/// `brcm,bcm2711-cprman`, Pi 4): the register-level clock
+/// provider Pi consumers resolve through the clock framework.
+pub mod bcm2835_cprman;
 /// VideoCore mailbox + firmware property interface
 /// (`brcm,bcm2835-mbox`, Pi 4): framebuffer and firmware-clock
 /// tags over the property channel. Polling only; no coherent
@@ -322,6 +326,12 @@ pub fn register_initcalls() {
     // bcm2835-mbox: claim the VideoCore mailbox node on DT
     // boards (Pi 4); binds nothing where the node is absent.
     bcm2835_mbox::register_dt_driver();
+    // bcm2835-cprman: claim the CPRMAN clock controller node
+    // on DT boards (Pi 4); binds nothing where absent. The
+    // node sits ahead of its consumers in the tree, so the
+    // Stage::Device walk registers the provider before
+    // PL011/I2C/SPI/SDHCI resolve their clocks.
+    bcm2835_cprman::register_dt_driver();
     narf_init::register(Stage::Subsys, "acpi-battery", || {
         battery::init();
         InitResult::Ok
