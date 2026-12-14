@@ -1631,3 +1631,30 @@ fn smoke_aqc1xx_ptp_bit_values() -> TestResult {
     TestResult::Pass
 }
 kernel_test_in!("drivers/net/aqc113", smoke_aqc1xx_ptp_bit_values);
+
+/// Ethtool stats alignment: the NIC block under-fills (no vectors
+/// allocated against cfg.vecs=1 × tcs=8) and the PTP RX ring is absent,
+/// so the PTP TX sentinel must still land at its counted offset —
+/// 22 fixed + 18×8 queue + 16 PTP-RX names = index 182 of 184 — not
+/// shifted up against the names.
+fn smoke_aqc1xx_ethtool_stats_block_alignment() -> TestResult {
+    let fake = Fake::new();
+    let mut nic = a2_inner(&fake, &HW_ATL2_OPS);
+    nic.aq_ptp = Some(manual_ptp(false, 0, 0));
+    let Ok(mut tx) = AqRing::tx_alloc(8, &nic.hw.cfg) else {
+        return TestResult::Fail("PTP TX ring alloc failed");
+    };
+    tx.stats.tx.packets = 777;
+    ptp(&mut nic).ptp_tx = Some(tx);
+    let names = crate::ethtool::aq_ethtool_get_strings(&nic);
+    let values = crate::ethtool::aq_ethtool_stats(&mut nic);
+    kt_assert_eq!(names.len(), 184);
+    kt_assert_eq!(values.len(), 184);
+    kt_assert_eq!(values[182], 777);
+    kt_assert!(values[..182].iter().all(|v| *v == 0));
+    TestResult::Pass
+}
+kernel_test_in!(
+    "drivers/net/aqc113",
+    smoke_aqc1xx_ethtool_stats_block_alignment
+);

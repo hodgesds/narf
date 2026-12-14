@@ -315,9 +315,23 @@ pub fn aq_ethtool_get_strings(nic: &AqNicInner) -> Vec<String> {
 /// turn.
 pub fn aq_ethtool_stats(nic: &mut AqNicInner) -> Vec<u64> {
     let n = aq_ethtool_n_stats(nic) as usize;
+    // Each block is padded (or truncated) to its counted length before
+    // the next block appends: a block that under-fills — no hardware
+    // stats (`aq_nic_get_stats` early return), fewer vectors than
+    // `cfg.vecs`, absent PTP rings — must not shift the PTP/MACsec
+    // values against `aq_ethtool_get_strings`' names.
+    let rx_stat_cnt = AQ_ETHTOOL_QUEUE_RX_STAT_NAMES.len();
+    let tx_stat_cnt = AQ_ETHTOOL_QUEUE_TX_STAT_NAMES.len();
+    let cfg = nic.aq_nic_get_cfg();
+    let nic_block = AQ_ETHTOOL_STAT_NAMES.len()
+        + (rx_stat_cnt + tx_stat_cnt) * cfg.vecs as usize * usize::from(cfg.tcs);
+    let ptp_block = rx_stat_cnt * crate::ptp::aq_ptp_get_ring_cnt(nic, AtlRingType::Rx) as usize
+        + tx_stat_cnt * crate::ptp::aq_ptp_get_ring_cnt(nic, AtlRingType::Tx) as usize;
     let mut data = Vec::with_capacity(n);
     nic.aq_nic_get_stats(&mut data);
+    data.resize(nic_block, 0);
     crate::ptp::aq_ptp_get_stats(nic, &mut data);
+    data.resize(nic_block + ptp_block, 0);
     crate::macsec::aq_macsec_get_stats(nic, &mut data);
     data.resize(n, 0);
     data
