@@ -1666,6 +1666,18 @@ pub(crate) struct TestArgs {
     /// boot-smoke and postflight still run once, afterwards.
     #[arg(long, default_value_t = false)]
     split: bool,
+
+    /// Boot this prebuilt kernel ELF instead of building one. This is
+    /// the fan-out plumbing (kernel-test scope L1): a build job builds
+    /// the kernel-test image once per arch and uploads it, and each
+    /// group job downloads it and boots its slice with `--prebuilt`,
+    /// so the kernel build is paid once per arch instead of once per
+    /// group. The initramfs fixtures (test modules, driver `.ko`s)
+    /// are still staged per boot, exactly as today. Requires
+    /// `--kernel-tests-only`: phase 2 boots a production image, which
+    /// a prebuilt kernel-test ELF is not.
+    #[arg(long, value_name = "ELF")]
+    prebuilt: Option<PathBuf>,
 }
 
 /// Args for the hidden `cargo narf run net-peer` (see `net_robust::net_peer_main`).
@@ -6991,7 +7003,7 @@ use std::time::Duration;
 fn run_cmd(args: &BuildArgs) -> Result<()> {
     let mut args = args.clone();
     add_passthrough_firmware(&mut args);
-    run_cmd_inner(&args, false)
+    run_cmd_inner(&args, false, None)
 }
 
 /// aarch64 `virt` guest RAM in MiB: `qemu_guest_mem_mb`, at most 1 GiB. The
@@ -7624,11 +7636,28 @@ enum BootOutcome {
 /// boot (the whole-phase cap for a single boot; the per-group cap for a
 /// split-mode group boot). When `gate_exit` is set, the idle-kill is
 /// armed; the panic grace applies either way.
-fn run_boot(args: &BuildArgs, gate_exit: bool, timeout_secs: u64) -> Result<BootOutcome> {
+fn run_boot(
+    args: &BuildArgs,
+    gate_exit: bool,
+    timeout_secs: u64,
+    prebuilt: Option<&Path>,
+) -> Result<BootOutcome> {
     let root = workspace_root()?;
-    let out_dir = cargo_build(args, &root)?;
-
-    let kernel = out_dir.join(&args.package);
+    // With `--prebuilt` the kernel ELF comes from the build job's
+    // artifact; `out_dir` is then only the staging dir for the
+    // module initramfs written below.
+    let (out_dir, kernel) = match prebuilt {
+        Some(kernel) => {
+            let out_dir = root.join("target");
+            std::fs::create_dir_all(&out_dir)?;
+            (out_dir, kernel.to_path_buf())
+        }
+        None => {
+            let out_dir = cargo_build(args, &root)?;
+            let kernel = out_dir.join(&args.package);
+            (out_dir, kernel)
+        }
+    };
     if !kernel.exists() {
         bail!(
             "expected kernel binary at {} — did `cargo build` succeed?",
@@ -7911,8 +7940,8 @@ fn run_boot(args: &BuildArgs, gate_exit: bool, timeout_secs: u64) -> Result<Boot
 /// when any failed, so a failing suite (or a panic/hang) makes the
 /// command fail. Manual `Cmd::Run` passes `false` and never gates — the
 /// user drives it interactively and an arbitrary exit code is expected.
-fn run_cmd_inner(args: &BuildArgs, gate_exit: bool) -> Result<()> {
-    let (status, serial) = match run_boot(args, gate_exit, kernel_test_timeout_secs())? {
+fn run_cmd_inner(args: &BuildArgs, gate_exit: bool, prebuilt: Option<&Path>) -> Result<()> {
+    let (status, serial) = match run_boot(args, gate_exit, kernel_test_timeout_secs(), prebuilt)? {
         BootOutcome::Exited { status, serial } => (status, serial),
         BootOutcome::Killed {
             reason,
@@ -8845,6 +8874,7 @@ fn run_kernel_test_phase_split(
     smoke_args: &BuildArgs,
     subsystem: Option<&str>,
     exclude_subsystem: Option<&str>,
+    prebuilt: Option<&Path>,
 ) -> Result<()> {
     let caller_exclude = split_filter_list(exclude_subsystem);
     let groups: Vec<GroupSpec> = match subsystem {
@@ -8894,7 +8924,7 @@ fn run_kernel_test_phase_split(
             group.label
         );
         let started = std::time::Instant::now();
-        let boot = run_boot(smoke_args, true, cap);
+        let boot = run_boot(smoke_args, true, cap, prebuilt);
         let elapsed = started.elapsed().as_secs();
         match base_append.as_deref() {
             Some(value) => std::env::set_var("XTASK_QEMU_APPEND", value),
@@ -15101,6 +15131,25 @@ mod kernel_test_feature_tests {
             panic!("test subcommand parsed as another variant");
         };
         assert!(args.kernel_tests_only);
+        assert!(args.prebuilt.is_none());
+
+        let cli = Cli::try_parse_from([
+            "cargo-narf",
+            "test",
+            "test",
+            "--kernel-tests-only",
+            "--split",
+            "--prebuilt",
+            "prebuilt/narf-frame",
+        ])
+        .expect("prebuilt test CLI must parse");
+        let TopCommand::Test(TestCmd::Test(args)) = cli.command else {
+            panic!("test subcommand parsed as another variant");
+        };
+        assert_eq!(
+            args.prebuilt.as_deref(),
+            Some(std::path::Path::new("prebuilt/narf-frame"))
+        );
     }
 
     #[test]
@@ -18270,7 +18319,19 @@ fn run_flat(cmd: Cmd) -> Result<()> {
                 exclude_subsystem,
                 kernel_tests_only,
                 split,
+                prebuilt,
             } = test;
+            if prebuilt.is_some() && !kernel_tests_only {
+                bail!(
+                    "--prebuilt requires --kernel-tests-only: phase 2 boots a \
+                     production image, which a prebuilt kernel-test ELF is not"
+                );
+            }
+            if let Some(kernel) = &prebuilt {
+                if !kernel.is_file() {
+                    bail!("--prebuilt kernel not found at {}", kernel.display());
+                }
+            }
             // Comma-separated subsystem filters (prefix-matched in-kernel)
             // are threaded onto the cmdline: `test_subsystem=a,b,c`
             // selects, `test_subsystem_exclude=a,b,c` removes matches from
@@ -18320,9 +18381,10 @@ fn run_flat(cmd: Cmd) -> Result<()> {
                         &smoke_args,
                         subsystem.as_deref(),
                         exclude_subsystem.as_deref(),
+                        prebuilt.as_deref(),
                     )?;
                 } else {
-                    run_cmd_inner(&smoke_args, true)?;
+                    run_cmd_inner(&smoke_args, true, prebuilt.as_deref())?;
                 }
                 // Phase 2 rebuilds the NVMe fixture from pristine, so keep the
                 // image the kernel tests themselves wrote (the shared-instance
