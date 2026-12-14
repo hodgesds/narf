@@ -304,6 +304,12 @@ pub trait QmiFw {
     fn irq_pending(&self) -> bool {
         false
     }
+    /// Linux `ath11k_debugfs_soc_create`'s directory name under
+    /// `ath11k/`: `<bus>-<dev_name>` (`pci-0000:02:00.0`). `None`
+    /// (fixtures) registers no debugfs stats files.
+    fn debugfs_name(&self) -> Option<alloc::string::String> {
+        None
+    }
     /// Preserve a transport-owned firmware crash dump, if one exists, before
     /// the radio reset destroys the source buffers. The default transport has
     /// no such dump and is deliberately a no-op.
@@ -376,6 +382,9 @@ where
     }
     fn irq_pending(&self) -> bool {
         self.client.pipe.irqs_pending()
+    }
+    fn debugfs_name(&self) -> Option<alloc::string::String> {
+        Some(alloc::format!("{}-{}", self.cfg.bus, self.cfg.dev_name))
     }
     async fn collect_crash_dump(&mut self) {
         if let Err(e) = self.client.pipe.collect_crash_dump().await {

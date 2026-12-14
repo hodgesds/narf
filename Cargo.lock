@@ -3006,6 +3006,7 @@ dependencies = [
  "narf-drivers-wireless-ath-core",
  "narf-drivers-wireless-core",
  "narf-drivers-wireless-iwlwifi",
+ "narf-filesystem",
  "narf-firmware",
  "narf-firmware-fdt",
  "narf-firmware-smbios",

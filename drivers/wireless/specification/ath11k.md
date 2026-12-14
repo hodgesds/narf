@@ -1158,6 +1158,17 @@ offered only on a 5 GHz radio). Tests:
 `mac_tests.rs::smoke_ath11k_mac_twt_dialog_control`,
 `smoke_ath11k_mac_radar_diagnostics`. Userspace reachability needs a
 driver-diagnostics surface in the shared `narf_wireless` crate.
+Statistics dump (`stats_debugfs.rs`): Linux's
+`/sys/kernel/debug/ath11k/<bus>-<dev>/soc_dp_stats` (0400,
+`ath11k_debugfs_pdev_create`) renders every `DpStats` counter
+(Linux `soc_stats` plus NARF drop reasons), with a NARF `rt_stats`
+beside it rendering `RtStats` (service passes, per-group DP IRQs,
+RX/TX delivery and drops); one `name value` line per counter,
+arrays indexed. Each runtime service pass publishes a snapshot the
+synchronous debugfs read renders (the counters live under the
+runtime's async mutex); the snapshot cell is retained across
+recovery, and re-registering a device name replaces the files.
+Test: `stats_debugfs::smoke_ath11k_stats_debugfs_render`.
 `Ath11kNetdev::tx_power_dbm` returns the latest complete physical-pdev firmware
 power sample, falling back to the active vdev's retained `bss_conf.txpower`
 equivalent when no sample is current. `GET_INTERFACE` publishes that dBm value

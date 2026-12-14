@@ -29,7 +29,8 @@ builtin = [
     "dep:narf-console", "dep:narf-crypto", "dep:narf-drivers",
     "dep:narf-drivers-qcom-soc", "dep:narf-drivers-wireless-ath-core",
     "dep:narf-drivers-wireless-core", "dep:narf-firmware",
-    "dep:narf-firmware-fdt", "dep:narf-firmware-smbios", "dep:narf-interrupts",
+    "dep:narf-filesystem", "dep:narf-firmware-fdt", "dep:narf-firmware-smbios",
+    "dep:narf-interrupts",
     "dep:narf-io", "dep:narf-ipc", "dep:narf-lib", "dep:narf-memory",
     "dep:narf-net", "dep:narf-power", "dep:narf-scheduler", "dep:narf-time",
     "dep:narf-wireless", "dep:zeroize",
@@ -65,6 +66,8 @@ narf-drivers      = { path = "../..", optional = true }
 narf-drivers-qcom-soc = { path = "../../soc/qcom", optional = true }
 narf-drivers-wireless-ath-core = { path = "../ath-core", optional = true, default-features = false }
 narf-drivers-wireless-core = { path = "../core", optional = true }
+# The stats debugfs files (stats_debugfs.rs).
+narf-filesystem   = { path = "../../../filesystem", optional = true }
 narf-firmware     = { path = "../../../firmware", optional = true }
 narf-firmware-fdt = { path = "../../../firmware/fdt", optional = true }
 narf-firmware-smbios = { path = "../../../firmware/smbios", optional = true }
