@@ -110,11 +110,17 @@ mformat -i "$tmp/esp.img@@1048576" -T "$esp_sectors" -F -v NARF_AA64 ::
 mcopy -s -i "$tmp/esp.img@@1048576" "$tmp/esp/EFI" ::/
 mcopy -s -i "$tmp/esp.img@@1048576" "$tmp/esp/loader" ::/
 
+# Boot the firmware on a named CPU model, as `cargo narf build iso-boot`
+# does, not `-cpu max`: AAVMF from edk2 stable202508 through stable202602
+# (Ubuntu ships 2025.11) faults on its first instruction after the banner
+# when the guest CPU exposes LPA2 under TCG and spins forever before the
+# loader runs (tianocore/edk2#11962). The device-tree dump above keeps
+# `-cpu max`, like iso-boot's, because it boots no firmware.
 boot_image() {
     local image=$1 log=$2 timeout_secs=$3
     timeout "$timeout_secs" qemu-system-aarch64 \
         -machine "$machine,dtb=$dtb" \
-        -cpu max \
+        -cpu neoverse-n2 \
         -smp 2 \
         -m 512M \
         -bios "$aavmf" \
