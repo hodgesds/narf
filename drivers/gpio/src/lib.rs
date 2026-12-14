@@ -28,6 +28,7 @@ extern crate alloc;
 
 pub mod amd_fch;
 pub mod bcm2835;
+pub mod chardev;
 pub mod intel_pch;
 pub mod registry;
 
