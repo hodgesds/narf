@@ -57,6 +57,10 @@ pub struct FatNodeState {
     /// Exact atime/mtime decoded from the directory entry. The root has
     /// no entry and, as on Linux (`fat_read_root`), reports the epoch.
     pub times: FatTimes,
+    /// A directory-entry write failed after size/head were published
+    /// in memory; fsync / same-length truncate must resubmit it
+    /// before reporting durability (#3687).
+    pub metadata_dirty: bool,
 }
 
 /// One previously traversed link in this open file's chain.
@@ -380,6 +384,7 @@ impl<B: BlockDevice + 'static> FatNode<B> {
                 first_cluster,
                 stat,
                 times,
+                metadata_dirty: false,
             }),
             entry_locator,
             position: IrqSafeSpinLock::new(None),
@@ -542,6 +547,13 @@ impl<B: BlockDevice + 'static> FatNode<B> {
             (g.stat.size, g.stat.blocks, g.first_cluster)
         };
         if len == old_size {
+            // A previous shrink/grow may have published this size in
+            // memory and then failed the directory write; resubmit the
+            // entry so a retry (or fsync, below) can repair it (#3687).
+            if self.state.lock().metadata_dirty {
+                self.volume.writeback_fat().await?;
+                self.sync_metadata().await?;
+            }
             return Ok(());
         }
         self.note_content_mutation();
@@ -566,6 +578,28 @@ impl<B: BlockDevice + 'static> FatNode<B> {
         }
 
         if len < old_size {
+            // Power-off ordering (#3687): the shrunken entry must be
+            // durable before any cluster it used to reference is freed.
+            // Freeing first leaves, after a crash, an entry with the old
+            // size/head pointing into freed (then reallocatable)
+            // clusters. Publish size (and head=0 for truncate-to-0),
+            // submit the entry, and flush the device cache as the
+            // barrier; only then cut/free the chain. The final
+            // writeback+sync_metadata below re-stamps the same entry.
+            let old_head = self.state.lock().first_cluster;
+            if len == 0 {
+                self.state.lock().first_cluster = 0;
+            }
+            if let Err(error) = self.sync_metadata().await {
+                self.state.lock().first_cluster = old_head;
+                return Err(error);
+            }
+            self.volume.sync().await?;
+            if len == 0 {
+                // free_clusters_past reads the head from state; restore
+                // it for the free, which clears it again.
+                self.state.lock().first_cluster = old_head;
+            }
             self.free_clusters_past(len).await?;
         }
 
@@ -1020,6 +1054,7 @@ impl<B: BlockDevice + 'static> FatNode<B> {
         // guard is taken, and the `state` lock below is a
         // synchronous span released before the write, so nothing
         // nests under the RMW lock.
+        self.state.lock().metadata_dirty = true;
         let _rmw = self.volume.rmw.lock().await;
         let lbs = self.volume.bpb.bytes_per_sec as usize;
         let mut sector = vec![0u8; lbs];
@@ -1040,7 +1075,16 @@ impl<B: BlockDevice + 'static> FatNode<B> {
         // `fat_update_time`) also moves mtime/ctime to "now" at 2 s
         // granularity; NARF's FAT writes do not update mtime yet.
         write_dir_entry(&mut sector, offset, &entry);
-        self.volume.write_sector(lba, &sector).await
+        match self.volume.write_sector(lba, &sector).await {
+            Ok(()) => {
+                self.state.lock().metadata_dirty = false;
+                Ok(())
+            }
+            Err(error) => {
+                self.state.lock().metadata_dirty = true;
+                Err(error)
+            }
+        }
     }
 
     /// Write a contiguous run of directory slot entries starting at
@@ -1219,7 +1263,17 @@ impl<B: BlockDevice + 'static> FatNode<B> {
 
 impl<B: BlockDevice + 'static> FileOps for FatNode<B> {
     fn fsync<'a>(&'a self, _data_only: bool) -> FsFuture<'a, ()> {
-        Box::pin(self.volume.sync())
+        // Resubmit the directory entry before the volume flush: an
+        // earlier grow/shrink may have published size/head in memory
+        // and failed the entry write, and a bare volume sync would
+        // then make the stale entry durable while reporting success
+        // (#3687). Detached (unlinked) nodes no-op in sync_metadata.
+        Box::pin(async move {
+            if self.state.lock().metadata_dirty {
+                self.sync_metadata().await?;
+            }
+            self.volume.sync().await
+        })
     }
 
     fn syncfs<'a>(&'a self) -> FsFuture<'a, ()> {
