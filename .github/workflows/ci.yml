@@ -195,9 +195,9 @@ jobs:
   # entry) would ship silently until a human built one locally. This job
   # builds all eight `.ko` outputs on both kernel arches and fails if
   # any build — or the `nm -u` KSYMTAB gate inside `build-module` — fails.
-  # The same applies to the sixteen dual-build crates with real
+  # The same applies to the seventeen dual-build crates with real
   # `.ko` datapaths outside wifi (e1000, forcedeth, i40e, igb, igc,
-  # ixgbe, rtl8139, vmxnet3, CP210x, FTDI, CH341, PL2303, USB mass
+  # ixgbe, realtek, rtl8139, vmxnet3, CP210x, FTDI, CH341, PL2303, USB mass
   # storage, NVMe, virtio-blk, System76 keyboard backlight), built
   # by the second step below (issue #2860).
   #
@@ -251,9 +251,9 @@ jobs:
               --package "$pkg" --no-default-features --features module
           done
 
-      # The sixteen dual-build crates with real `.ko` datapaths
+      # The seventeen dual-build crates with real `.ko` datapaths
       # outside wifi (issue #2860): e1000 + forcedeth + i40e + igb +
-      # igc + ixgbe + rtl8139 + vmxnet3 (net), CP210x + FTDI + CH341 +
+      # igc + ixgbe + realtek + rtl8139 + vmxnet3 (net), CP210x + FTDI + CH341 +
       # PL2303 + USB mass storage (usb), NVMe and virtio-blk
       # (storage), System76 keyboard backlight (platform). Same
       # invocation as the wifi step; the `nm -u` KSYMTAB gate inside
@@ -270,6 +270,7 @@ jobs:
             narf-drivers-net-igb \
             narf-drivers-net-igc \
             narf-drivers-net-ixgbe \
+            narf-drivers-net-realtek \
             narf-drivers-net-rtl8139 \
             narf-drivers-net-vmxnet3 \
             narf-drivers-usb-cp210x \
