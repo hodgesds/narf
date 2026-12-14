@@ -92,6 +92,7 @@ members = [
     "drivers/wireless/ath9k",
     "drivers/wireless/ath10k",
     "drivers/wireless/ath11k",
+    "drivers/wireless/ath12k",
     "drivers/wireless/brcm",
     "drivers/wireless/core",
     "drivers/wireless/iwlwifi",
