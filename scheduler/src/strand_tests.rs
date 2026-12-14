@@ -197,8 +197,9 @@ fn park_probe_on(
     };
     let mut entry = crate::PARKED[me].lock().as_mut()?.remove(&id)?;
     if let Some(affinity) = affinity {
-        entry.slot.spec.affinity = affinity;
-        entry.slot.affinity_generation = crate::register_task_affinity(id, affinity, false);
+        let (generation, effective) = crate::register_task_affinity(id, affinity, false);
+        entry.slot.spec.affinity = effective;
+        entry.slot.affinity_generation = generation;
     }
     crate::enqueue_on(home, entry.slot, TaskEnqueueReason::Migrated);
     parked_on(home, id).then_some((id, cell))
@@ -314,8 +315,9 @@ fn smoke_scheduler_stranded_pinned_wake_is_not_pulled() -> TestResult {
         stuck.release();
         return TestResult::Fail("spawned probe not found on this CPU");
     };
-    slot.spec.affinity = pinned;
-    slot.affinity_generation = crate::register_task_affinity(queued_id, pinned, false);
+    let (generation, effective) = crate::register_task_affinity(queued_id, pinned, false);
+    slot.spec.affinity = effective;
+    slot.affinity_generation = generation;
     crate::enqueue_on(stuck.0, slot, TaskEnqueueReason::Requeued);
 
     let mut pulled = false;
@@ -1413,8 +1415,9 @@ fn smoke_scheduler_staged_pull_window_moves_past_ineligible_entries() -> TestRes
             return TestResult::Fail("spawned task not found on this CPU");
         };
         if index != CROWD - 1 {
-            slot.spec.affinity = pinned;
-            slot.affinity_generation = crate::register_task_affinity(id, pinned, false);
+            let (generation, effective) = crate::register_task_affinity(id, pinned, false);
+            slot.spec.affinity = effective;
+            slot.affinity_generation = generation;
         }
         crate::enqueue_on(stuck.0, slot, TaskEnqueueReason::Requeued);
     }
@@ -1450,8 +1453,9 @@ fn smoke_scheduler_staged_pull_window_moves_past_ineligible_entries() -> TestRes
             return TestResult::Fail("crowd task did not park on this CPU");
         };
         if index != 0 {
-            entry.slot.spec.affinity = pinned;
-            entry.slot.affinity_generation = crate::register_task_affinity(*id, pinned, false);
+            let (generation, effective) = crate::register_task_affinity(*id, pinned, false);
+            entry.slot.spec.affinity = effective;
+            entry.slot.affinity_generation = generation;
         }
         crate::enqueue_on(stuck.0, entry.slot, TaskEnqueueReason::Migrated);
     }
@@ -1890,8 +1894,9 @@ fn take_probe_here(
         q.remove(at)
     })?;
     let affinity = affinity.unwrap_or(any_cpu_preferring(me).affinity);
-    task.spec.affinity = affinity;
-    task.affinity_generation = crate::register_task_affinity(id, affinity, false);
+    let (generation, effective) = crate::register_task_affinity(id, affinity, false);
+    task.spec.affinity = effective;
+    task.affinity_generation = generation;
     Some(task)
 }
 
@@ -2378,8 +2383,9 @@ fn smoke_scheduler_oldest_runnable_skips_cpu_outside_executor() -> TestResult {
         stuck.release();
         return TestResult::Fail("spawned probe not found on this CPU");
     };
-    slot.spec.affinity = pinned;
-    slot.affinity_generation = crate::register_task_affinity(queued_id, pinned, false);
+    let (generation, effective) = crate::register_task_affinity(queued_id, pinned, false);
+    slot.spec.affinity = effective;
+    slot.affinity_generation = generation;
     crate::enqueue_on(stuck.0, slot, TaskEnqueueReason::Requeued);
     let on_unstarted_cpu = crate::dbg_oldest_runnable(stuck.0);
     stuck.release();

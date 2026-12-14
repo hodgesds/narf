@@ -5354,7 +5354,6 @@ fn publish_task_affinity(id: TaskId, affinity: Affinity, affinity_generation: u6
 
     // The live slot is currently being polled (or is in the tiny
     // poll-return→requeue interval). Its requeue path reads TASK_AFFINITY.
-    Ok(())
 }
 
 fn registered_affinity(id: TaskId) -> Option<Affinity> {
