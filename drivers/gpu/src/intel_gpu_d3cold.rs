@@ -20,27 +20,43 @@
 //!   suspended each GT with the system-suspend path; resume restores pinned
 //!   objects early, runs the full display/GT restore and late BO restore.
 //!
-//! This driver never selects D3cold. The GPU function's capability covers
-//! only its own config space, so the root port's PM capability is not
-//! readable here; NARF evaluates no ACPI companion `_PR3`; and no
-//! `narf_power::runtime_pm_pci::PciPlatformPm` provider exists to remove
-//! power after D3hot. [`evaluate`] reports the first missing piece and the
-//! owner registers its runtime-PM node without a platform provider, so the
-//! PCI layer stops at D3hot.
+//! The owner parks to D3cold only when [`allowed`] admits it: the root
+//! port's PME-from-D3cold is read through the bus fabric authority
+//! (`narf_bus::pci::root_port_pme_d3cold`), the root port's `_PR3` and
+//! the endpoint companion's power-removal route through the ACPI
+//! platform layer (`narf_power::pci_acpi`), and VRAM is evicted first
+//! (`xe_bo_evict_all` + pinned backup, as system suspend does). Any
+//! missing piece is an honest D3hot park, reported by [`evaluate`].
+//! The common discrete topology whose `_PR3` sits only on the root
+//! port still parks at D3hot: removing power there is the bridge's
+//! runtime suspend in Linux, and NARF's bridge runtime-PM nodes are
+//! forbidden (unbound bridges), so no proven route exists yet.
 
 use narf_bus::BusDevice;
 
 /// `DEFAULT_VRAM_THRESHOLD` (xe_pm.h), in MiB.
 pub(crate) const DEFAULT_VRAM_THRESHOLD_MB: u32 = 300;
 
+/// `xe->d3cold.vram_threshold`: 300 MiB, or 0 on Battlemage in the
+/// NUC13RNG (the DMI product-name quirk; a zero threshold never
+/// allows D3cold). The GPU crate has no DMI source yet, so production
+/// passes `None` and the quirk is fixture-pinned only.
+pub(crate) fn threshold_mb(battlemage: bool, dmi_product_name: Option<&str>) -> u32 {
+    if battlemage && dmi_product_name == Some("NUC13RNG") {
+        0
+    } else {
+        DEFAULT_VRAM_THRESHOLD_MB
+    }
+}
+
 /// A D3cold input this kernel cannot provide.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Missing {
-    /// Read authority over the root port's PM capability (PME_Support).
+    /// The root port's PM capability could not be read.
     RootPortPme,
-    /// ACPI companion lookup and `_PR3` evaluation for the root port.
+    /// The root port's ACPI companion is unresolved (no Power grant yet).
     Pr3,
-    /// A `PciPlatformPm` provider that turns the power resources off/on.
+    /// No proven power-removal route on the endpoint companion.
     PlatformPower,
 }
 
@@ -107,20 +123,27 @@ pub(crate) fn allowed(
     }
 }
 
-/// Production facts for `device`: whether a bridge sits above it (a PCIe
-/// function behind a root port); every other input is unavailable.
-pub(crate) fn facts_for(device: &BusDevice) -> Facts {
+/// Production facts for `device`: the root port above it and its
+/// PME-from-D3cold from the bus fabric, the root port's `_PR3`
+/// (`pr3`, `None` while its ACPI companion is unresolved) and whether
+/// the endpoint companion proves a power-removal route
+/// (`platform_power`) from the owner's platform providers.
+pub(crate) fn facts_for(device: &BusDevice, pr3: Option<bool>, platform_power: bool) -> Facts {
     Facts {
-        root_port: narf_bus::pci::upstream_bridge(device).is_some(),
-        root_port_pme_d3cold: None,
-        pr3: None,
-        platform_power: false,
+        root_port: narf_bus::pci::root_port(device).is_some(),
+        root_port_pme_d3cold: narf_bus::pci::root_port_pme_d3cold(device),
+        pr3,
+        platform_power,
     }
 }
 
-/// The production D3cold decision for `device`.
-pub(crate) fn evaluate(device: &BusDevice) -> Result<(), Refusal> {
-    capable(facts_for(device))
+/// The production D3cold capability decision for `device`.
+pub(crate) fn evaluate(
+    device: &BusDevice,
+    pr3: Option<bool>,
+    platform_power: bool,
+) -> Result<(), Refusal> {
+    capable(facts_for(device, pr3, platform_power))
 }
 
 #[cfg(feature = "kernel-test")]
@@ -169,25 +192,29 @@ mod tests {
             Err(Refusal::NoPr3)
         );
         assert_eq!(
-            capable(Facts { pr3: None, ..READY }),
-            Err(Refusal::Unavailable(Missing::Pr3))
-        );
-        assert_eq!(
             capable(Facts {
                 platform_power: false,
                 ..READY
             }),
             Err(Refusal::Unavailable(Missing::PlatformPower))
         );
-        // The production facts never claim an input this kernel lacks.
-        let production = Facts {
+        // An unresolved root-port companion is unavailable, not absent.
+        assert_eq!(
+            capable(Facts {
+                pr3: None,
+                platform_power: false,
+                ..READY
+            }),
+            Err(Refusal::Unavailable(Missing::Pr3))
+        );
+        let unavailable = Facts {
             root_port: true,
             root_port_pme_d3cold: None,
             pr3: None,
             platform_power: false,
         };
         assert_eq!(
-            capable(production),
+            capable(unavailable),
             Err(Refusal::Unavailable(Missing::RootPortPme))
         );
         TestResult::Pass
@@ -224,6 +251,18 @@ mod tests {
                 used_mb: 0,
                 threshold_mb: 0
             })
+        );
+        // The BMG NUC13RNG DMI quirk zeroes the threshold; other BMG
+        // and non-BMG parts keep the default.
+        assert_eq!(threshold_mb(true, Some("NUC13RNG")), 0);
+        assert_eq!(
+            threshold_mb(true, Some("NUC13RNGi")),
+            DEFAULT_VRAM_THRESHOLD_MB
+        );
+        assert_eq!(threshold_mb(true, None), DEFAULT_VRAM_THRESHOLD_MB);
+        assert_eq!(
+            threshold_mb(false, Some("NUC13RNG")),
+            DEFAULT_VRAM_THRESHOLD_MB
         );
         // Not capable: the capability refusal wins over any VRAM state.
         assert_eq!(

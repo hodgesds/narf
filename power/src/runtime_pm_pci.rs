@@ -21,9 +21,12 @@
 //! - idle: the driver's `runtime_idle`, or success.
 //!
 //! An unbound function (no driver) only saves/restores its state and stays
-//! in D0, as Linux does. NARF executes no AML (`power/` §8.3), so the
-//! default platform cannot provide D3cold; a platform that can supplies a
-//! [`PciPlatformPm`].
+//! in D0, as Linux does. D3cold needs a [`PciPlatformPm`] provider:
+//! [`acpi_platform_pm`] supplies one over the function's ACPI companion
+//! (`_PR3` power resources, [`crate::pci_acpi`]), gated by the driver
+//! the way xe gates it (`pci_d3cold_enable` only while
+//! `xe_pm_d3cold_allowed_toggle` allowed the park and VRAM was evicted);
+//! without a provider, or with the gate closed, parks stop at D3hot.
 //!
 //! [`register_pci_device`] creates the runtime-PM device of a PCI function
 //! with its parent chain: each upstream bridge gets one shared node, which
@@ -122,6 +125,84 @@ pub trait PciPlatformPm: Send + Sync {
     fn power_off(&self) -> Pin<Box<dyn Future<Output = Result<(), PciError>> + Send + '_>>;
     /// Restore power before the function is moved to D0.
     fn power_on(&self) -> Pin<Box<dyn Future<Output = Result<(), PciError>> + Send + '_>>;
+}
+
+/// A [`PciPlatformPm`] over a function's platform half
+/// ([`crate::pci_pm::PciPlatformWake`], ACPI in production), gated by
+/// the driver: D3cold is selected only while the gate is open
+/// (`pci_d3cold_enable` / `pci_d3cold_disable`) *and* the platform
+/// proves it can remove power (companion `_PR3` resources, no
+/// `NO_POWER_OFF`). The gate starts closed; the driver opens it for a
+/// park it has prepared for power loss (xe: VRAM evicted) and closes
+/// it on resume. `power_off` / `power_on` are
+/// `platform_pci_set_power_state(D3cold / D0)`.
+pub struct GatedPlatformPm {
+    platform: Arc<dyn crate::pci_pm::PciPlatformWake>,
+    allowed: AtomicBool,
+}
+impl fmt::Debug for GatedPlatformPm {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("GatedPlatformPm")
+            .field("allowed", &self.allowed.load(Ordering::Acquire))
+            .finish_non_exhaustive()
+    }
+}
+impl GatedPlatformPm {
+    pub fn new(platform: Arc<dyn crate::pci_pm::PciPlatformWake>) -> Arc<Self> {
+        Arc::new(Self {
+            platform,
+            allowed: AtomicBool::new(false),
+        })
+    }
+    /// `pci_d3cold_enable` / `pci_d3cold_disable` for the next park.
+    pub fn set_allowed(&self, allowed: bool) {
+        self.allowed.store(allowed, Ordering::Release);
+    }
+    pub fn allowed(&self) -> bool {
+        self.allowed.load(Ordering::Acquire)
+    }
+    /// The platform half alone can remove power (gate aside).
+    pub fn platform_d3cold_supported(&self) -> bool {
+        self.platform.d3cold_supported()
+    }
+    /// `pci_pr3_present` of this function's companion (`None` while
+    /// the platform is unresolved).
+    pub fn pr3_present(&self) -> Option<bool> {
+        self.platform.pr3_present()
+    }
+}
+impl PciPlatformPm for GatedPlatformPm {
+    fn d3cold_supported(&self) -> bool {
+        self.allowed() && self.platform.d3cold_supported()
+    }
+    fn power_off(&self) -> Pin<Box<dyn Future<Output = Result<(), PciError>> + Send + '_>> {
+        Box::pin(async move {
+            match self
+                .platform
+                .set_power_state(crate::pci_pm::PciState::D3Cold)
+            {
+                0 => Ok(()),
+                _ => Err(PciError::NotReady),
+            }
+        })
+    }
+    fn power_on(&self) -> Pin<Box<dyn Future<Output = Result<(), PciError>> + Send + '_>> {
+        Box::pin(async move {
+            match self.platform.set_power_state(crate::pci_pm::PciState::D0) {
+                0 => Ok(()),
+                _ => Err(PciError::NotReady),
+            }
+        })
+    }
+}
+
+/// The ACPI [`GatedPlatformPm`] of a function: its companion resolves
+/// now or once the platform's Power grant is installed
+/// ([`crate::pci_acpi::DeferredAcpiPciPlatform`], as `pci_acpi_setup`
+/// sets the companion up at device add). Pass the result to
+/// [`register_pci_device`] and keep a clone to gate D3cold per park.
+pub fn acpi_platform_pm(cap: Cap<BusDeviceCap, Write>, device: BusDevice) -> Arc<GatedPlatformPm> {
+    GatedPlatformPm::new(crate::pci_acpi::DeferredAcpiPciPlatform::new(cap, device))
 }
 
 /// The PCI layer's view of a function's power (`pci_dev->current_state`).

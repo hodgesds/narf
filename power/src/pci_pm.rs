@@ -168,6 +168,22 @@ pub trait PciPlatformWake: Send + Sync {
     fn choose_state(&self, _may_wakeup: bool, _d3cold_allowed: bool) -> Option<PciState> {
         None
     }
+    /// The companion can remove power for D3cold: power-manageable with
+    /// `_PR0` and `_PR3` power resources (the D3cold state is valid)
+    /// and no PM QoS `NO_POWER_OFF`. Stricter than
+    /// `platform_pci_choose_state`, which may name D3cold and let
+    /// `acpi_device_set_power` silently stop at D3hot; a runtime-PM
+    /// platform provider selects D3cold only on this proven route.
+    fn d3cold_supported(&self) -> bool {
+        false
+    }
+    /// `pci_pr3_present`: `Some(true)` when the companion is
+    /// power-manageable with `_PR3` power resources, `Some(false)`
+    /// when the platform resolved and it is not, `None` while the
+    /// platform is unresolved (no Power grant yet).
+    fn pr3_present(&self) -> Option<bool> {
+        None
+    }
     /// `pci_acpi_setup`'s `acpi_device_power_add_dependent(adev, dev)`:
     /// for a companion that can wake, the function (`key`) becomes a
     /// dependent of its `_PR0` power resources, so `resume`

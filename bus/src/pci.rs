@@ -632,6 +632,40 @@ pub fn upstream_bridge(device: &BusDevice) -> Option<BusDevice> {
     })
 }
 
+/// Linux `pcie_find_root_port`: the root port above `device`, walking
+/// upstream bridges until one reports the PCIe Root Port type. `None`
+/// for a root-complex integrated endpoint (no bridge, or no root port
+/// in the chain). A fabric read, like [`upstream_bridge`]: it names
+/// topology the caller's endpoint authority does not cover, and reads
+/// no register of the endpoint itself.
+pub fn root_port(device: &BusDevice) -> Option<BusDevice> {
+    let mut current = *device;
+    // Bounded like `devfn_path`: a cyclic bridge chain cannot hang.
+    for _ in 0..256 {
+        let bridge = upstream_bridge(&current)?;
+        if crate::pci_cfg::pcie_type(&bridge) == Some(crate::pci_cfg::port_type::ROOT_PORT) {
+            return Some(bridge);
+        }
+        current = bridge;
+    }
+    None
+}
+
+/// `pci_pme_capable(root, PCI_D3cold)` for the root port above
+/// `device` (xe's `xe_pm_pci_d3cold_capable`): `None` without a root
+/// port, else whether its PMC advertises PME from D3cold
+/// (`PCI_PM_CAP_PME_D3cold`, PMC bit 15; no PM capability is `false`,
+/// as Linux's `!dev->pm_cap` is). Fabric read, as [`root_port`].
+pub fn root_port_pme_d3cold(device: &BusDevice) -> Option<bool> {
+    let root = root_port(device)?;
+    let Some(pm) = crate::pci_cfg::find_cap(&root, crate::pci_cfg::CAP_ID_PM) else {
+        return Some(false);
+    };
+    // PMC is the word after the capability header (`PCI_PM_PMC`).
+    let pmc = crate::pci_cfg::read16(&root, pm + 2)?;
+    Some(pmc != u16::MAX && pmc & (1 << 15) != 0)
+}
+
 /// The devfn of every hop from the root bus down to `device`: the root
 /// port (or root-bus function) first, `device` last, each
 /// `device << 3 | function`. This is the chain Linux `pci_set_of_node`

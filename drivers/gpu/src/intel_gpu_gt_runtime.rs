@@ -358,6 +358,12 @@ struct Owner {
     ccs_control: Option<Arc<crate::intel_gpu_ccs_control::Control>>,
     /// `xe->usm` under `narf.intel.svm=1` on a USM device.
     usm: Option<Arc<crate::intel_gpu_xe_usm::Usm>>,
+    /// The endpoint's gated D3cold platform provider, registered with
+    /// the runtime-PM node; `park` opens its gate only for a park
+    /// `d3cold::allowed` admitted and VRAM eviction proved.
+    d3cold_platform: Arc<narf_power::runtime_pm_pci::GatedPlatformPm>,
+    /// The root port's provider, for its `_PR3` fact only.
+    root_d3cold_platform: Option<Arc<narf_power::runtime_pm_pci::GatedPlatformPm>>,
 }
 
 #[derive(Debug)]
@@ -1884,14 +1890,19 @@ pub(crate) fn start_pending() {
         let name = alloc::format!("intel-gt-{}", p.index);
         let ops = Arc::new(PmOps(IrqSafeSpinLock::new(Weak::new())));
         // The probe and forbid references keep the function in D0 until a
-        // running, eligible GT explicitly allows autosuspend. No platform
-        // power provider exists, so the PCI layer stops at D3hot (`d3cold`).
+        // running, eligible GT explicitly allows autosuspend. The gated
+        // ACPI platform provider lets the PCI layer remove power after
+        // D3hot only for a park `d3cold` admitted (gate closed until
+        // then, and on every resume).
+        let d3cold_platform = narf_power::runtime_pm_pci::acpi_platform_pm(p.cap, p.device);
+        let root_d3cold_platform = narf_bus::pci::root_port(&p.device)
+            .map(|root| narf_power::runtime_pm_pci::acpi_platform_pm(p.cap, root));
         let pm = match narf_power::runtime_pm_pci::register_pci_device(
             &name,
             p.cap,
             p.device,
             ops.clone(),
-            None,
+            Some(d3cold_platform.clone() as Arc<dyn narf_power::runtime_pm_pci::PciPlatformPm>),
             Arc::new(SchedulerEnv),
         ) {
             Ok(node) => node,
@@ -2006,6 +2017,8 @@ pub(crate) fn start_pending() {
             hwmon,
             ccs_control,
             usm,
+            d3cold_platform,
+            root_d3cold_platform,
         });
         *ops.0.lock() = Arc::downgrade(&owner);
         let backend = Arc::new(Backend {
@@ -3868,6 +3881,44 @@ impl Owner {
         }
     }
 
+    /// `xe_bo_evict_all` + `xe_bo_evict_pinned`: evict every idle VRAM
+    /// allocation (including DG2 Flat-CCS metadata) to system memory
+    /// and back up dma-buf-pinned exports in place, so the function
+    /// may lose LMEM power. A failed pinned backup is discarded here
+    /// (VRAM still holds the data); the caller re-checks
+    /// [`Self::vram_unsaved`] and refuses or falls back if anything
+    /// remains. No-op without VRAM in use or a published backend.
+    async fn evict_vram_all(&self) -> Result<(), ()> {
+        if self
+            .pending
+            .card
+            .intel_vram_used()
+            .is_none_or(|used| used == 0)
+        {
+            return Ok(());
+        }
+        let (Some(pool), Some(backend)) = (
+            crate::drm_registry::DrmCard::intel_vram(&*self.pending.card),
+            crate::drm_registry::DrmCard::intel_user_backend(&*self.pending.card),
+        ) else {
+            return Ok(());
+        };
+        let Some(status) = backend.status().filter(|s| s.epoch != 0) else {
+            return Ok(());
+        };
+        crate::intel_gpu_xe::evict_vram_for(backend.as_ref(), &pool, false, 0, status.epoch, true)
+            .await
+            .map_err(|_| ())?;
+        if crate::intel_gpu_xe::backup_pinned_vram(backend.as_ref(), &pool, status.epoch)
+            .await
+            .is_err()
+        {
+            self.discard_vram_backups().await;
+            return Err(());
+        }
+        Ok(())
+    }
+
     /// Roll the display back after a failed system-sleep transition: the
     /// coordinator does not resume a failing prepare hook, and a resume
     /// whose relight failed still has to hand a usable device back.
@@ -3919,7 +3970,14 @@ impl Owner {
     /// vram_userfault release); a later CPU access refaults through runtime resume.
     /// Then stop the GT exactly as for reset, keeping the user epoch published
     /// for the resume. Every refusal below leaves the function in D0 with CPU access open.
+    /// D3cold (`xe_pci_runtime_suspend`): only when `d3cold::allowed`
+    /// admits the park (root-port PME + `_PR3`, proven endpoint power
+    /// route, VRAM below threshold) is VRAM evicted first and the
+    /// platform gate opened for the PCI layer; anything else is an
+    /// honest D3hot park with LMEM preserved.
     async fn park(self: &Arc<Self>) -> Result<(), RpmError> {
+        // A previous park's admission never carries into this one.
+        self.d3cold_platform.set_allowed(false);
         let mut state = self.state.lock().await;
         // xe_display_pm_runtime_suspend{,_late}: the display wakerefs already
         // kept the RPM core from calling here; re-read the holds (lit pipes,
@@ -3940,24 +3998,91 @@ impl Owner {
         {
             return Err(RpmError::Busy);
         }
-        let vram_cpu = self.close_vram_cpu().map_err(|()| RpmError::Busy)?;
+        // xe_pm_d3cold_allowed_toggle, on the VRAM in use before eviction.
+        // No DMI source in this crate yet: the BMG NUC13RNG zero
+        // threshold is fixture-pinned in `d3cold` only.
+        let battlemage =
+            GtPlatform::from_pci(self.pending.device.id.vendor, self.pending.device.id.device)
+                == Some(GtPlatform::Battlemage);
+        let d3cold = d3cold::allowed(
+            d3cold::evaluate(
+                &self.pending.device,
+                self.root_d3cold_platform
+                    .as_ref()
+                    .and_then(|root| root.pr3_present()),
+                self.d3cold_platform.platform_d3cold_supported(),
+            ),
+            local.unwrap_or(0),
+            d3cold::threshold_mb(battlemage, None),
+        );
+        // Eviction copies VRAM through the backend, whose wakerefs take
+        // the state lock: run it unlocked, then re-prove the park.
+        let mut d3cold_armed = false;
+        if d3cold.is_ok() {
+            drop(state);
+            d3cold_armed = self.evict_vram_all().await.is_ok() && !self.vram_unsaved();
+            if !d3cold_armed {
+                // Power stays on: pinned data is still in VRAM.
+                self.discard_vram_backups().await;
+            }
+            state = self.state.lock().await;
+            let display = if self.display_profile() {
+                display_rpm::hold(self.pending.index, &self.pending.bar)
+            } else {
+                None
+            };
+            if display_rpm::park_refusal(
+                self.suspended.load(Ordering::Acquire),
+                state.phase == Phase::Running,
+                self.profile,
+                display,
+            )
+            .is_some()
+            {
+                if d3cold_armed {
+                    self.discard_vram_backups().await;
+                }
+                return Err(RpmError::Busy);
+            }
+        }
+        let vram_cpu = match self.close_vram_cpu() {
+            Ok(vram_cpu) => vram_cpu,
+            Err(()) => {
+                if d3cold_armed {
+                    self.discard_vram_backups().await;
+                }
+                return Err(RpmError::Busy);
+            }
+        };
         // The media GuC shares GT0's GGTT: prove its stop before GT0 parks.
         // A refusal leaves GT0 running; an unproven stop forbids D3.
         if !self.stop_media(&mut state).await {
+            if d3cold_armed {
+                self.discard_vram_backups().await;
+            }
             return Err(RpmError::Busy);
         }
         let epoch = self.user_epoch.load(Ordering::Acquire);
         let (epoch, engines, compute) = {
             let State { recovery, gt, .. } = &mut *state;
-            recovery
-                .accept_park(gt.as_ref().ok_or(RpmError::Failed)?, epoch)
-                .map_err(|error| {
+            let accepted = gt.as_ref().ok_or(RpmError::Failed).and_then(|gt| {
+                recovery.accept_park(gt, epoch).map_err(|error| {
                     if error == GtError::Busy {
                         RpmError::Busy
                     } else {
                         RpmError::Failed
                     }
-                })?
+                })
+            });
+            match accepted {
+                Ok(accepted) => accepted,
+                Err(error) => {
+                    if d3cold_armed {
+                        self.discard_vram_backups().await;
+                    }
+                    return Err(error);
+                }
+            }
         };
         state.irq.take(); // mask and synchronize while still in D0
         self.close_controls();
@@ -3978,6 +4103,9 @@ impl Owner {
             // Uncertain hardware: close admission; the worker owns recovery.
             self.close_user_epoch();
             state.phase = Phase::Failed;
+            if d3cold_armed {
+                self.discard_vram_backups().await;
+            }
             return Err(RpmError::Failed);
         }
         // Verified stopped: reclaim its GGTT owners before D3hot.
@@ -3990,17 +4118,16 @@ impl Owner {
             // publication after the resume re-verifies the program.
             crate::intel_gpu_dc_states::runtime_suspend_for_bar(&self.pending.bar);
         }
-        // xe_pci_runtime_suspend: D3cold only when xe_pm_d3cold_allowed_toggle
-        // allowed it; this kernel cannot (see `d3cold`), so the PCI layer
-        // stops at D3hot.
-        let d3cold = d3cold::allowed(
-            d3cold::evaluate(&self.pending.device),
-            local.unwrap_or(0),
-            d3cold::DEFAULT_VRAM_THRESHOLD_MB,
-        );
+        // Open the platform gate only now: the PCI layer removes power
+        // after D3hot exactly for this admitted, evicted park
+        // (`pci_d3cold_enable`); `unpark` closes it again.
+        self.d3cold_platform.set_allowed(d3cold_armed);
         log(
             self.pending.index,
-            &alloc::format!("runtime suspended (idle) to D3hot; D3cold {d3cold:?}"),
+            &alloc::format!(
+                "runtime suspended (idle) to {}; D3cold {d3cold:?}",
+                if d3cold_armed { "D3cold" } else { "D3hot" }
+            ),
         );
         Ok(())
     }
@@ -4063,6 +4190,9 @@ impl Owner {
     /// DMC program before DC5/DC6 is trusted again, and the KMS owner
     /// re-proves its retained resource image (IPC included) on its next use.
     async fn unpark(&self) {
+        // The PCI layer already restored platform power and D0; close
+        // the D3cold gate so no later park inherits this one's admission.
+        self.d3cold_platform.set_allowed(false);
         let mut state = self.state.lock().await;
         if state.phase == Phase::Parked {
             state.phase = Phase::Cold;
@@ -4070,6 +4200,22 @@ impl Owner {
             state.lnl_receipt = None;
             state.probe = None;
             state.recovery.cold();
+        }
+        drop(state);
+        // xe_bo_restore_late after a D3cold park: pinned exports'
+        // backups go back once the resumed GT runs, as after system
+        // resume; a use that comes first restores its object itself.
+        if let (Some(pool), Some(backend)) = (
+            crate::drm_registry::DrmCard::intel_vram(&*self.pending.card),
+            crate::drm_registry::DrmCard::intel_user_backend(&*self.pending.card),
+        ) {
+            if !pool.restore_pending().is_empty() {
+                narf_scheduler::spawn(restore_pinned_after_resume(
+                    self.pending.index,
+                    backend,
+                    pool,
+                ));
+            }
         }
     }
 
@@ -4234,48 +4380,9 @@ impl narf_power::system_pm::AsyncSystemPm for Owner {
             } else {
                 None
             };
-            // Evict any idle VRAM allocations (including DG2 Flat-CCS metadata)
-            // to system memory before suspend powers down LMEM.
-            if self
-                .pending
-                .card
-                .intel_vram_used()
-                .is_some_and(|used| used != 0)
-            {
-                if let (Some(pool), Some(backend)) = (
-                    crate::drm_registry::DrmCard::intel_vram(&*self.pending.card),
-                    crate::drm_registry::DrmCard::intel_user_backend(&*self.pending.card),
-                ) {
-                    if let Some(status) = backend.status().filter(|s| s.epoch != 0) {
-                        if crate::intel_gpu_xe::evict_vram_for(
-                            backend.as_ref(),
-                            &pool,
-                            false,
-                            0,
-                            status.epoch,
-                            true,
-                        )
-                        .await
-                        .is_err()
-                        {
-                            return Err(E::Busy);
-                        }
-                        // xe_bo_evict_all: dma-buf-pinned exports stay in
-                        // place, their contents saved to system memory for
-                        // the resume's restore (xe_bo_evict_pinned).
-                        if crate::intel_gpu_xe::backup_pinned_vram(
-                            backend.as_ref(),
-                            &pool,
-                            status.epoch,
-                        )
-                        .await
-                        .is_err()
-                        {
-                            self.discard_vram_backups().await;
-                            return Err(E::Busy);
-                        }
-                    }
-                }
+            // Evict VRAM before suspend powers down LMEM.
+            if self.evict_vram_all().await.is_err() {
+                return Err(E::Busy);
             }
             // S3 may lose both data and flat CCS. If VRAM neither evicted nor
             // saved remains, refuse suspend cleanly.

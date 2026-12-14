@@ -104,3 +104,70 @@ kernel_test_in!(
     "bus/pme",
     malformed_or_unavailable_native_pm_capabilities_never_arm
 );
+
+fn root_port_pme_d3cold_reads_the_bridge_above_the_endpoint() -> TestResult {
+    let bridge_cfg = FakeWindow::new(4096);
+    let endpoint_cfg = FakeWindow::new(4096);
+    // SAFETY: both owned pages remain live until this mapping guard drops.
+    let _mapping = unsafe {
+        crate::ecam::__test_windows(&[
+            (
+                narf_memory::PhysAddr::new(bridge_cfg.phys),
+                bridge_cfg.ptr,
+                4096,
+            ),
+            (
+                narf_memory::PhysAddr::new(endpoint_cfg.phys),
+                endpoint_cfg.ptr,
+                4096,
+            ),
+        ])
+    };
+    let _restore_registry = super::RegistryRestore::capture();
+    // Root port on bus 0: type-1 header, secondary bus 1, PCIe cap at
+    // 0x80 (Root Port type 4) chaining to a PM cap at 0x90 whose PMC
+    // advertises PME from D3cold (bit 15) and D3hot (bit 14).
+    let bridge = fake_pcie(0x7f32, 1, 0x8086, 0x1234, 0x060400, bridge_cfg.phys);
+    bridge_cfg.write32(0x04, 0x0010_0000); // Status.CAP_LIST
+    bridge_cfg.write32(0x0c, 0x0001_0000); // header type 1 at 0x0e
+    bridge_cfg.write32(0x18, 0x0001_0100); // secondary 1, subordinate 1
+    bridge_cfg.write32(0x34, 0x80);
+    bridge_cfg.write32(0x80, 0x0040_9010); // EXP id, next 0x90, type 4
+    bridge_cfg.write32(0x90, 0xc003_0001); // PM id, PMC version 3 + PME D3hot/D3cold
+                                           // Endpoint on bus 1 below it.
+    let mut endpoint = fake_pcie(0x7f32, 0, 0x8086, 0x5678, 0x030000, endpoint_cfg.phys);
+    let addr = crate::addr::PcieAddr::new(0x7f32, 1, 0, 0);
+    endpoint.addr = crate::addr::BusAddr::Pcie(addr);
+    endpoint.kind = crate::BusKind::Pcie {
+        addr,
+        cfg_phys: narf_memory::PhysAddr::new(endpoint_cfg.phys),
+    };
+    crate::registry::install(alloc::vec![bridge, endpoint]);
+    if crate::pci::root_port(&endpoint).map(|b| b.addr) != Some(bridge.addr) {
+        return TestResult::Fail("pcie_find_root_port did not name the bridge above");
+    }
+    if crate::pci::root_port_pme_d3cold(&endpoint) != Some(true) {
+        return TestResult::Fail("root port PME-from-D3cold was not read from its PMC");
+    }
+    // PME from D3hot only: xe's capable check refuses.
+    bridge_cfg.write32(0x90, 0x4003_0001);
+    if crate::pci::root_port_pme_d3cold(&endpoint) != Some(false) {
+        return TestResult::Fail("D3hot-only PME was read as D3cold-capable");
+    }
+    // No PM capability on the root port: pci_pme_capable is false.
+    bridge_cfg.write32(0x80, 0x0040_0010);
+    if crate::pci::root_port_pme_d3cold(&endpoint) != Some(false) {
+        return TestResult::Fail("a root port without a PM cap claimed PME");
+    }
+    // A root-bus function has no root port (integrated endpoint).
+    if crate::pci::root_port(&bridge).is_some()
+        || crate::pci::root_port_pme_d3cold(&bridge).is_some()
+    {
+        return TestResult::Fail("a root-bus function claimed a root port above it");
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "bus/pme",
+    root_port_pme_d3cold_reads_the_bridge_above_the_endpoint
+);
