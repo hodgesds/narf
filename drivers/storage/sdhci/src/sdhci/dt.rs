@@ -33,11 +33,15 @@
 //!
 //! What this slice does not do, by design:
 //! - Clock rate: `clocks` is parsed and required (phandle +
-//!   specifier resolved through the provider's `#clock-cells`),
-//!   but no clock framework exists to enable or read it (#1052).
-//!   The core derives its divider from the CAPABILITIES base
-//!   clock, which EMMC2 reports; the firmware leaves the CPRMAN
-//!   clock running, as it does for the PL011 console.
+//!   specifier resolved through the provider's `#clock-cells`)
+//!   and the probe resolves it through the clock framework
+//!   (#1052), prepare/enabling it for the life of the host when
+//!   a provider is registered. On the Pi 4 the provider is the
+//!   CPRMAN, which has no clock provider yet, so resolution
+//!   defers: the core derives its divider from the CAPABILITIES
+//!   base clock, which EMMC2 reports, and the firmware leaves
+//!   the CPRMAN clock running, as it does for the PL011
+//!   console. No clock rate is invented either way.
 //! - DMA: the `emmc2bus` `dma-ranges` constraint (B0 silicon
 //!   reaches only the first GiB) is not modelled, so the DT host
 //!   is PIO-only until DMA-range allocation exists. SDMA/ADMA
@@ -370,6 +374,16 @@ fn sdhci_irq(cookie: u64) -> narf_interrupts::dispatch::IrqStatus {
     narf_interrupts::dispatch::IrqStatus::Handled
 }
 
+/// The DT host's resolved clock, held prepared/enabled for the
+/// life of the host; `None` when resolution deferred (the Pi 4
+/// CPRMAN has no provider yet) and the firmware clock stands.
+static DT_CLOCK: IrqSafeSpinLock<Option<narf_clk::Clock>> = IrqSafeSpinLock::new(None);
+
+/// The DT host's resolved clock, when resolution succeeded.
+pub fn dt_clock() -> Option<narf_clk::Clock> {
+    DT_CLOCK.lock().clone()
+}
+
 /// Register the DT match. The Stage::Device `probe_all_dt` walk
 /// binds enabled nodes.
 pub fn register_dt_driver() {
@@ -392,6 +406,15 @@ fn dt_probe(blob: &'static [u8], path: &str) -> Result<(), narf_bus::ProbeError>
     if CONTROLLER.lock().is_some() {
         return Ok(());
     }
+    // Clock framework (#1052): register the tree's fixed clocks,
+    // then resolve and prepare/enable this host's clock. A
+    // deferred resolution (Pi 4 CPRMAN) is not fatal: the
+    // firmware leaves the clock running and the core derives
+    // its divider from CAPABILITIES, exactly as before.
+    narf_clk::register_dt_fixed_clocks(blob);
+    let clock = narf_clk::lookup_recorded(host.clock_phandle, host.clock_specifier)
+        .ok()
+        .filter(|clock| clock.prepare_enable().is_ok());
     // SAFETY: the DT node is this driver's exclusive claim (the bus
     // DT-match registry binds a node at most once) and `reg` is the
     // firmware-described register window.
@@ -416,6 +439,9 @@ fn dt_probe(blob: &'static [u8], path: &str) -> Result<(), narf_bus::ProbeError>
     let dev = match Sdhci::bring_up_transport(io.clone(), host.broken_cd, true) {
         Ok(d) => d,
         Err(e) => {
+            if let Some(clock) = &clock {
+                clock.disable_unprepare();
+            }
             let _ = writeln!(
                 narf_console::Writer,
                 "  sdhci-dt: {} bring_up failed: {:?}",
@@ -444,6 +470,7 @@ fn dt_probe(blob: &'static [u8], path: &str) -> Result<(), narf_bus::ProbeError>
             let _ = writeln!(narf_console::Writer, "  sdhci-dt: IRQ not bound: {e:?}");
         }
     }
+    *DT_CLOCK.lock() = clock;
     *CONTROLLER.lock() = Some(dev);
     let is_emmc = publish_installed();
     narf_drivers::record_bound(narf_drivers::BoundDriver {

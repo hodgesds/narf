@@ -319,11 +319,19 @@ fn register_pl011s() {
     });
     let mut registered = 0usize;
     if let Some(blob) = blob {
+        // Clock framework (#1052): register the tree's fixed
+        // clocks so each PL011's `uartclk` resolves through the
+        // framework. On the Pi 4 the provider is the CPRMAN,
+        // which has no provider yet, so resolution defers and
+        // the port keeps the firmware's line settings with no
+        // stated rate — never an invented UARTCLK.
+        narf_clk::register_dt_fixed_clocks(blob);
         let console = narf_firmware_fdt::console::stdout_pl011(blob);
         let blank = narf_firmware_fdt::console::Pl011Node {
             base: 0,
             size: 0,
             clock_hz: None,
+            clock: None,
         };
         let mut nodes = [blank; PL011_NAMES.len()];
         let n = narf_firmware_fdt::console::pl011_nodes(blob, &mut nodes);
@@ -333,12 +341,7 @@ fn register_pl011s() {
             } else {
                 0
             };
-            if register_pl011(
-                node.base,
-                node.clock_hz.unwrap_or(0),
-                baud,
-                PL011_NAMES[index],
-            ) {
+            if register_pl011(node.base, uartclk_hz(node), baud, PL011_NAMES[index]) {
                 registered += 1;
                 bind_pl011_irq(blob, node.base, Some(node.base) == console);
             }
@@ -513,6 +516,29 @@ fn bind_pl011_irq(blob: &[u8], base: u64, is_console: bool) {
             let _ = writeln!(Writer, "  serial-pl011: IRQ not bound: {e:?}");
         }
     }
+}
+
+/// The PL011's UARTCLK through the clock framework: resolve the
+/// node's recorded `uartclk` specifier, prepare/enable it for
+/// the life of the registered port (the registry entry has no
+/// teardown, so the reference is deliberately held), and report
+/// the provider's rate. A deferred or rate-unknown clock falls
+/// back to the rate the tree stated directly, or 0 when it
+/// stated none (the Pi 4) — no rate is invented either way.
+#[cfg(target_arch = "aarch64")]
+fn uartclk_hz(node: &narf_firmware_fdt::console::Pl011Node) -> u32 {
+    if let Some((phandle, specifier)) = node.clock {
+        if let Ok(clock) = narf_clk::lookup_recorded(phandle, specifier) {
+            if clock.prepare_enable().is_ok() {
+                if let Ok(rate_hz) = clock.rate() {
+                    if rate_hz != 0 && rate_hz <= u64::from(u32::MAX) {
+                        return rate_hz as u32;
+                    }
+                }
+            }
+        }
+    }
+    node.clock_hz.unwrap_or(0)
 }
 
 /// Map and register one PL011. `false` when its base is already

@@ -51,6 +51,12 @@ pub struct Pl011Node {
     /// UARTCLK in Hz when the tree states a rate (see the module
     /// notes); `None` when it does not, as on the Pi 4.
     pub clock_hz: Option<u32>,
+    /// The `uartclk` clock's provider phandle and first
+    /// specifier cell, when the node declares `clocks`. The
+    /// serial driver resolves this through the clock framework
+    /// (#1052) once providers register; the early console, which
+    /// runs before any framework exists, uses `clock_hz` only.
+    pub clock: Option<(u32, u32)>,
 }
 
 /// The boot console's PL011: the one `stdout-path` names when that is an
@@ -79,6 +85,7 @@ pub fn stdout_pl011_node(blob: &[u8]) -> Option<Pl011Node> {
         base: 0,
         size: 0,
         clock_hz: None,
+        clock: None,
     }; 1];
     if pl011_nodes(blob, &mut first) == 1 {
         Some(first[0])
@@ -159,10 +166,12 @@ fn usable_pl011(
     let clock_hz = clock_frequency
         .filter(|&hz| hz != 0)
         .or_else(|| clocks.and_then(|c| uartclk_hz(blob, c, clock_names)));
+    let clock = clocks.and_then(|c| uartclk_spec(blob, c, clock_names));
     Some(Pl011Node {
         base,
         size,
         clock_hz,
+        clock,
     })
 }
 
@@ -188,6 +197,31 @@ fn uartclk_hz(blob: &[u8], clocks: &[u8], clock_names: Option<&[u8]>) -> Option<
         let (cells, frequency) = provider_clock(blob, phandle);
         if want.is_none() || want == Some(index) {
             return frequency.filter(|&hz| hz != 0);
+        }
+        offset += 4 * (1 + cells as usize);
+        index += 1;
+    }
+    None
+}
+
+/// The `uartclk` entry's provider phandle and first specifier
+/// cell (0 for a `#clock-cells = 0` provider), selected by
+/// `clock-names` exactly as [`uartclk_hz`] selects the rate
+/// entry. `None` when `clocks` carries no such entry.
+fn uartclk_spec(blob: &[u8], clocks: &[u8], clock_names: Option<&[u8]>) -> Option<(u32, u32)> {
+    let want =
+        clock_names.and_then(|names| names.split(|&b| b == 0).position(|name| name == b"uartclk"));
+    let mut offset = 0usize;
+    let mut index = 0usize;
+    while let Some(phandle) = clocks.get(offset..).and_then(read_u32) {
+        let (cells, _) = provider_clock(blob, phandle);
+        if want.is_none() || want == Some(index) {
+            let specifier = if cells == 0 {
+                0
+            } else {
+                clocks.get(offset + 4..).and_then(read_u32)?
+            };
+            return Some((phandle, specifier));
         }
         offset += 4 * (1 + cells as usize);
         index += 1;
