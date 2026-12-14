@@ -83,6 +83,7 @@ pub mod tlb_shootdown;
 pub mod vmalloc;
 pub mod wx;
 pub mod zpool;
+pub mod zswap;
 
 mod device_revoke_tests;
 mod dma_pin_tests;
@@ -264,3 +265,4 @@ pub use swap::{
     swap_out_folio, swap_out_plan, SwapBatchReport, SwapFolio, SwapInRequest, SwapMoveRequest,
     SwapVictim,
 };
+pub use zswap::{ZswapBackend, ZswapConfig, ZswapStats};
