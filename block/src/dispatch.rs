@@ -46,6 +46,13 @@
 //! requests ([`crate::BlockQueue::supports_sg`]) can carry the result. A
 //! request that cannot be re-described goes to the device whole.
 //!
+//! * **Flush** — a flush is sequenced behind the stage ([`FlushBarrier`],
+//!   Linux `REQ_PREFLUSH`): every plug is flushed and the flush is issued
+//!   to the driver only once every request queued in the stage before it
+//!   (plugged or waiting on a tag) has been dispatched. Requests already
+//!   at the device were submitted before the flush, so the device's flush
+//!   orders against them; the barrier does not wait for their completions
+//!   to be observed, which only their submitters' futures can do.
 //! * **Completion CPU** (`rq_affinity`) — a request remembers the CPU it
 //!   was submitted on (`rq->mq_ctx->cpu`). NARF finishes a request in the
 //!   submitting task, so the CPU a completion's wake runs that task on is
@@ -66,7 +73,7 @@ use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::future::Future;
 use core::pin::Pin;
-use core::sync::atomic::{AtomicU64, Ordering};
+use core::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use core::task::{Context, Poll, Waker};
 
 use narf_capabilities::{Cap, Read, Write};
@@ -576,6 +583,8 @@ impl alloc::task::Wake for WakeList {
 enum Phase {
     /// In a plug list or a hardware queue's FIFO.
     Queued(Req),
+    /// Being sent to the device: taken off its list, not yet submitted.
+    Dispatching,
     /// At the device; `None` while a part is polling it.
     Running(Option<Inflight>),
     Done {
@@ -636,6 +645,15 @@ impl Entry {
                 knobs: path.knobs.clone(),
             }),
         })
+    }
+
+    /// Still waiting in the stage for a submitter that is still there.
+    /// A queued entry whose parts all went away is withdrawn and never
+    /// dispatched, so it holds up no flush.
+    fn still_queued(&self) -> bool {
+        let st = self.st.lock();
+        matches!(st.phase, Phase::Queued(_) | Phase::Dispatching)
+            && st.parts.iter().any(|p| p.alive)
     }
 
     /// The bytes the entry's request carries while queued.
@@ -716,9 +734,11 @@ impl Entry {
                     tag: 0,
                     result: Err(BlockError::Cancelled),
                 };
+                drop(st);
+                self.knobs.stage.wake_flush_waiters();
                 return;
             }
-            match core::mem::replace(&mut st.phase, Phase::Running(None)) {
+            match core::mem::replace(&mut st.phase, Phase::Dispatching) {
                 Phase::Queued(req) => req,
                 other => {
                     st.phase = other;
@@ -731,6 +751,8 @@ impl Entry {
         let inflight = Inflight::start(&self.inner, req, tag, io, &self.knobs);
         self.st.lock().phase = Phase::Running(Some(inflight));
         self.wake.wake_all();
+        // A flush sequenced behind this entry may now go out.
+        self.knobs.stage.wake_flush_waiters();
     }
 }
 
@@ -764,7 +786,7 @@ impl Future for PartFuture {
                         result,
                     });
                 }
-                Phase::Queued(_) => {
+                Phase::Queued(_) | Phase::Dispatching => {
                     drop(st);
                     // Waiting on a plugged request flushes its plug, as a
                     // task that sleeps flushes its own.
@@ -894,11 +916,16 @@ struct PlugList {
 struct StageState {
     hctx: Vec<Hctx>,
     plugs: Vec<PlugList>,
+    /// Flushes waiting for the stage to drain ahead of them.
+    flush_waiters: Vec<Waker>,
 }
 
 /// Per-disk software stage. Lives in the disk's [`QueueKnobs`].
 pub(crate) struct Stage {
     st: IrqSafeSpinLock<StageState>,
+    /// Flushes waiting on the stage, so a dispatch with none waiting
+    /// need not take the lock to wake nobody.
+    flush_waiting: AtomicUsize,
 }
 
 impl core::fmt::Debug for Stage {
@@ -913,7 +940,9 @@ impl Stage {
             st: IrqSafeSpinLock::new(StageState {
                 hctx: Vec::new(),
                 plugs: Vec::new(),
+                flush_waiters: Vec::new(),
             }),
+            flush_waiting: AtomicUsize::new(0),
         }
     }
 
@@ -1025,12 +1054,120 @@ impl Stage {
 
     /// Take a queued entry whose submitters all went away off its list.
     fn withdraw(&self, entry: &Arc<Entry>) {
-        let mut st = self.st.lock();
-        for plug in st.plugs.iter_mut() {
-            plug.entries.retain(|e| !Arc::ptr_eq(e, entry));
+        {
+            let mut st = self.st.lock();
+            for plug in st.plugs.iter_mut() {
+                plug.entries.retain(|e| !Arc::ptr_eq(e, entry));
+            }
+            if let Some(h) = st.hctx.get_mut(entry.hctx) {
+                h.waiting.retain(|e| !Arc::ptr_eq(e, entry));
+            }
         }
-        if let Some(h) = st.hctx.get_mut(entry.hctx) {
-            h.waiting.retain(|e| !Arc::ptr_eq(e, entry));
+        // The entry will never be dispatched; a flush behind it may go.
+        self.wake_flush_waiters();
+    }
+
+    /// Sequence a flush behind everything now in the stage: flush every
+    /// task's plug into its hardware queue and kick them all, and return
+    /// the barrier that resolves once every request queued at this point
+    /// has been dispatched to the driver. Requests submitted after this
+    /// call are not the flush's to order and do not hold it up.
+    pub(crate) fn flush_barrier(&self, knobs: &Arc<QueueKnobs>) -> FlushBarrier {
+        let (entries, touched) = {
+            let mut st = self.st.lock();
+            let mut entries = Vec::new();
+            let mut touched = Vec::new();
+            for (i, h) in st.hctx.iter().enumerate() {
+                if !h.waiting.is_empty() {
+                    touched.push(i);
+                }
+                entries.extend(h.waiting.iter().cloned());
+            }
+            let mut plugged = Vec::new();
+            for plug in st.plugs.iter_mut() {
+                plugged.append(&mut plug.entries);
+            }
+            for e in plugged {
+                if !touched.contains(&e.hctx) {
+                    touched.push(e.hctx);
+                }
+                entries.push(e.clone());
+                if st.hctx.len() <= e.hctx {
+                    st.hctx.resize_with(e.hctx + 1, Hctx::default);
+                }
+                st.hctx[e.hctx].waiting.push_back(e);
+            }
+            (entries, touched)
+        };
+        for h in touched {
+            self.kick(h, knobs);
+        }
+        FlushBarrier {
+            knobs: knobs.clone(),
+            entries,
+        }
+    }
+
+    /// Wake every flush waiting on the stage; each re-checks its barrier.
+    fn wake_flush_waiters(&self) {
+        if self.flush_waiting.load(Ordering::SeqCst) == 0 {
+            return;
+        }
+        let waiters = {
+            let mut st = self.st.lock();
+            self.flush_waiting.store(0, Ordering::SeqCst);
+            core::mem::take(&mut st.flush_waiters)
+        };
+        for w in waiters {
+            w.wake();
+        }
+    }
+}
+
+/// A flush's place behind the stage: resolves once every request that
+/// was plugged or waiting on a tag when the flush was submitted has been
+/// dispatched to the driver, so the flush command is submitted after
+/// them all (Linux `REQ_PREFLUSH`). In-flight requests need no wait:
+/// they reached the driver before the flush was submitted.
+pub(crate) struct FlushBarrier {
+    knobs: Arc<QueueKnobs>,
+    entries: Vec<Arc<Entry>>,
+}
+
+impl FlushBarrier {
+    /// Every request ahead of the flush has left the stage.
+    pub(crate) fn dispatched(&self) -> bool {
+        self.entries.iter().all(|e| !e.still_queued())
+    }
+
+    /// [`Self::dispatched`], waited for on this CPU (the synchronous
+    /// flush): tick the sleep pumps so the tasks whose completions free
+    /// the tags the queued requests wait on can run.
+    pub(crate) fn wait_sync(&self) {
+        while !self.dispatched() {
+            narf_scheduler::sleep_pumps::run();
+            core::hint::spin_loop();
+        }
+    }
+}
+
+impl Future for FlushBarrier {
+    type Output = ();
+    fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<()> {
+        // Register before checking: a dispatch between the check and the
+        // registration would otherwise wake nobody.
+        {
+            let stage = &self.knobs.stage;
+            let mut st = stage.st.lock();
+            if !st.flush_waiters.iter().any(|w| w.will_wake(cx.waker())) {
+                st.flush_waiters.push(cx.waker().clone());
+                stage.flush_waiting.fetch_add(1, Ordering::SeqCst);
+            }
+        }
+        if self.dispatched() {
+            Poll::Ready(())
+        } else {
+            Poll::Pending
         }
     }
 }

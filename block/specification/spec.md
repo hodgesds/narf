@@ -633,7 +633,15 @@ them off, and 1 equals 0 because there is no elevator), counted in the
 128 KiB request, or the first wait. A tag is released when the
 submission future observes its completion or is dropped. Tags are numbered
 per hardware queue, lowest free first (`rq->tag`); `hctx_tags()` reports
-which are in use for blk-mq debugfs (filesystem §3).
+which are in use for blk-mq debugfs (filesystem §3). A flush is sequenced
+behind the stage (`REQ_PREFLUSH`): submitting one flushes every plug and
+the flush command reaches the driver only after every request that was
+plugged or waiting on a tag ahead of it has been dispatched, so a flush
+cannot overtake queued writes; requests already at the device were
+submitted before it. The synchronous guard's `flush` drains the stage the
+same way before forwarding. A declared write-through queue
+(`write_cache = "write through"`) and a device with no real flush keep
+their immediate-completion fast paths.
 
 A request remembers its submitting CPU (`rq->mq_ctx->cpu`; a merged
 submission takes the request's). A NARF completion finishes in the

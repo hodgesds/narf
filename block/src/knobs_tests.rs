@@ -935,6 +935,102 @@ fn smoke_block_knobs_plug_merges() -> TestResult {
 }
 kernel_test_in!("block/queue-knobs", smoke_block_knobs_plug_merges);
 
+// ── Flush sequencing ──────────────────────────────────────────────
+
+/// A flush must not overtake writes still in the stage (`REQ_PREFLUSH`):
+/// plugged writes are dispatched ahead of it, on both the queued and the
+/// synchronous flush.
+fn smoke_block_flush_behind_plug() -> TestResult {
+    with_disk("kq-flushplug", 4, topo(), |rig| {
+        let q = rig.queue().ok_or("no queue")?;
+        let (cap, _, owner) = buffer(1).ok_or("buffer allocation failed")?;
+        let (_, w) = waker();
+        let plug = rig.knobs.plug();
+        let mut f = q.submit(request(BlockOp::Write { fua: false }, 0, 8, cap));
+        let held_back = rig.q.seen().is_empty() && plug.plugged() == 1;
+        let mut flush = q.flush();
+        let flushed = matches!(
+            flush.as_mut().poll(&mut Context::from_waker(&w)),
+            Poll::Ready(Ok(()))
+        );
+        let queued_order = rig.q.seen()
+            == [
+                Seen::Queued(BlockOp::Write { fua: false }, 0, 8, false),
+                Seen::Flush,
+            ];
+        let write_done = poll(&mut f, &w).is_some_and(|c| c.result.is_ok());
+        // The synchronous flush drains the plug the same way.
+        let mut f = q.submit(request(BlockOp::Write { fua: false }, 100, 8, cap));
+        let sync_held_back = rig.q.seen().len() == 2 && plug.plugged() == 1;
+        let sync_flushed = rig.guard().flush().is_ok();
+        let sync_order = rig.q.seen()[2..]
+            == [
+                Seen::Queued(BlockOp::Write { fua: false }, 100, 8, false),
+                Seen::Flush,
+            ];
+        let sync_write_done = poll(&mut f, &w).is_some_and(|c| c.result.is_ok());
+        drop(plug);
+        narf_io::unregister(owner);
+        if !held_back || !sync_held_back {
+            return Err("a plug must hold its task's writes back");
+        }
+        if !flushed || !queued_order || !write_done {
+            return Err("a queued flush must dispatch plugged writes ahead of it");
+        }
+        if !sync_flushed || !sync_order || !sync_write_done {
+            return Err("a synchronous flush must dispatch plugged writes ahead of it");
+        }
+        Ok(())
+    })
+}
+kernel_test_in!("block/queue-knobs", smoke_block_flush_behind_plug);
+
+/// A flush waits behind a write waiting on a tag: it is issued only
+/// once that write has been dispatched, and is woken when it is.
+fn smoke_block_flush_behind_tag_wait() -> TestResult {
+    with_disk("kq-flushtag", 4, topo(), |rig| {
+        rig.knobs.set_nr_requests(1).map_err(|_| "nr_requests 1")?;
+        rig.q.hold.store(true, Ordering::Relaxed);
+        let q = rig.queue().ok_or("no queue")?;
+        let (cap, _, owner) = buffer(1).ok_or("buffer allocation failed")?;
+        let (_, w) = waker();
+        let mut first = q.submit(request(BlockOp::Write { fua: false }, 0, 8, cap));
+        let mut waiting = q.submit(request(BlockOp::Write { fua: false }, 100, 8, cap));
+        let (flush_wakes, fw) = waker();
+        let mut flush = q.flush();
+        let held = matches!(
+            flush.as_mut().poll(&mut Context::from_waker(&fw)),
+            Poll::Pending
+        ) && rig.q.seen() == [Seen::Queued(BlockOp::Write { fua: false }, 0, 8, false)];
+        // Completing the first write frees the tag; the waiting write is
+        // dispatched and the flush is woken behind it.
+        rig.q.complete(0);
+        let first_done = poll(&mut first, &w).is_some_and(|c| c.result.is_ok());
+        let woken = flush_wakes.0.load(Ordering::Relaxed) > 0;
+        let flushed = matches!(
+            flush.as_mut().poll(&mut Context::from_waker(&fw)),
+            Poll::Ready(Ok(()))
+        );
+        let order = rig.q.seen()
+            == [
+                Seen::Queued(BlockOp::Write { fua: false }, 0, 8, false),
+                Seen::Queued(BlockOp::Write { fua: false }, 100, 8, false),
+                Seen::Flush,
+            ];
+        rig.q.complete_all();
+        let waiting_done = poll(&mut waiting, &w).is_some_and(|c| c.result.is_ok());
+        narf_io::unregister(owner);
+        if !held {
+            return Err("a flush must wait behind a write waiting on a tag");
+        }
+        if !first_done || !woken || !flushed || !order || !waiting_done {
+            return Err("the flush must go out once the waiting write is dispatched");
+        }
+        Ok(())
+    })
+}
+kernel_test_in!("block/queue-knobs", smoke_block_flush_behind_tag_wait);
+
 // ── Completion CPU (rq_affinity) ──────────────────────────────────
 
 /// `blk_mq_complete_need_ipi`'s choice: 2 the submitting CPU (the
