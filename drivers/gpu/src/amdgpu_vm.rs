@@ -1418,7 +1418,7 @@ impl VmInner {
         self.insert(mapping, Some(object.clone()), false)?;
         if let Err(error) = self.materialise(
             &mapping,
-            &|offset| placement.gpu_at(offset),
+            &|offset| placement.locate(offset),
             placement.system,
             object.flags,
         ) {
@@ -1769,7 +1769,7 @@ fn dispatch_inner(
                 vm_flags: flags,
             };
             vm.insert(mapping, None, replace)?;
-            if let Err(error) = vm.materialise(&mapping, &|_| Some(0), false, 0) {
+            if let Err(error) = vm.materialise(&mapping, &|_| Some((0, GPU_PAGE_SIZE)), false, 0) {
                 vm.dematerialise(va, size);
                 let _ = vm.unmap(va, size);
                 return Err(error);
@@ -1812,7 +1812,7 @@ fn dispatch_inner(
             // The buffer's creation flags can force the memory type (and on
             // GMC 12 set DCC), whatever the mapping asked for; its placement
             // decides the entry address and whether it is system memory.
-            let at = |offset| placement.gpu_at(offset);
+            let at = |offset| placement.locate(offset);
             if let Err(error) = vm.materialise(&mapping, &at, placement.system, object.flags) {
                 // Leave neither half-written tables nor a mapping record
                 // claiming translations that do not exist.
@@ -2183,6 +2183,41 @@ fn make_pde(table_phys: u64) -> Result<u64, FsError> {
 /// of tables, enough for 8 GiB of mappings at 4 KiB granularity.
 const MAX_TABLES: u64 = 4096;
 
+/// Leaf PTE fragments as in Linux amdgpu_vm_pt.c (amdgpu_vm_fragment,
+/// ecd997b0189a). Bound each fragment to a single NARF leaf table, mapping,
+/// and retained physical run. Use base pages for scatter/gather and sparse VA.
+fn mapping_ptes<'a>(
+    geometry: Geometry,
+    mapping: &'a Mapping,
+    address: &'a dyn Fn(u64) -> Option<(u64, u64)>,
+    flags: u64,
+) -> impl Iterator<Item = Result<(u64, u64), FsError>> + 'a {
+    let pages = mapping.size / GPU_PAGE_SIZE;
+    let fragmentable = flags & (PTE_VALID | PTE_SYSTEM) == PTE_VALID;
+    let mut end = 0;
+    let mut fragment = 0;
+    (0..pages).map(move |page| {
+        let delta = page * GPU_PAGE_SIZE;
+        let va = mapping.va + delta;
+        let (phys, bytes) = address(mapping.offset + delta).ok_or(FsError::InvalidData)?;
+        if bytes < GPU_PAGE_SIZE {
+            return Err(FsError::InvalidData);
+        }
+        if fragmentable && page == end {
+            let available = (bytes / GPU_PAGE_SIZE).min(pages - page);
+            let aligned = ((va | phys) >> GPU_PAGE_SHIFT).trailing_zeros();
+            let order = available
+                .ilog2()
+                .min(aligned)
+                .min(geometry.block_size)
+                .min(geometry.fragment_size);
+            end = page + (1u64 << order);
+            fragment = pte_frag(u64::from(order));
+        }
+        Ok((va, make_pte(phys, flags | fragment)?))
+    })
+}
+
 impl VmInner {
     /// The page-directory base a VM flush writes for this address space
     /// (`amdgpu_gmc_pd_addr`): the root as a directory entry — MC→PA|VALID
@@ -2205,16 +2240,12 @@ impl VmInner {
 
     /// Write the leaf entries for `mapping`, creating directories as needed.
     ///
-    /// LINUX-GAP: one PTE per 4 KiB page, always. Linux coalesces a run into a
-    /// huge leaf PDE when the alignment allows (`AMDGPU_PTE_FRAG` and
-    /// `AMDGPU_PDE_PTE`), which is both faster to write and cheaper for the
-    /// hardware to walk. Doing that needs the fragment logic in
-    /// `amdgpu_vm_pt_update_range`, and getting it wrong maps more than was
-    /// asked for — so the slow, exact form comes first.
+    /// Each base page retains its PTE. A contiguous VRAM fragment lets the GPU
+    /// cache a single translation for multiple pages within one leaf table.
     fn materialise(
         &self,
         mapping: &Mapping,
-        address: &dyn Fn(u64) -> Option<u64>,
+        address: &dyn Fn(u64) -> Option<(u64, u64)>,
         system: bool,
         bo_flags: u64,
     ) -> Result<(), FsError> {
@@ -2222,8 +2253,6 @@ impl VmInner {
         let flags = geometry
             .format
             .pte_flags(base_flags(system), mapping.vm_flags, bo_flags);
-        let pages = mapping.size / GPU_PAGE_SIZE;
-
         let mut root_guard = self.root.lock();
         let mut tables = self.tables.lock();
         let heap = self.heap_for(root_guard.as_ref())?;
@@ -2243,7 +2272,6 @@ impl VmInner {
                 mapping,
                 address,
                 flags,
-                pages,
             )
         })();
         if let Some(heap) = &heap {
@@ -2304,28 +2332,23 @@ impl VmInner {
         }
     }
 
-    #[allow(clippy::too_many_arguments)]
     fn materialise_pages(
         &self,
         root_guard: &mut Option<Node>,
         tables: &mut u64,
         heap: Option<&TableHeap>,
         mapping: &Mapping,
-        address: &dyn Fn(u64) -> Option<u64>,
+        address: &dyn Fn(u64) -> Option<(u64, u64)>,
         flags: u64,
-        pages: u64,
     ) -> Result<(), FsError> {
         let geometry = self.geometry;
-        for page in 0..pages {
-            let va = mapping.va + page * GPU_PAGE_SIZE;
-            let phys =
-                address(mapping.offset + page * GPU_PAGE_SIZE).ok_or(FsError::InvalidData)?;
-            let pte = make_pte(phys, flags)?;
+        let levels: Vec<Level> = geometry.levels().collect();
+        for entry in mapping_ptes(geometry, mapping, address, flags) {
+            let (va, pte) = entry?;
 
             // Descend, creating each missing directory and linking it into its
             // parent as we go.
             let mut node = root_guard.as_mut().expect("root just ensured");
-            let levels: Vec<Level> = geometry.levels().collect();
             for window in levels.windows(2) {
                 let (level, child_level) = (window[0], window[1]);
                 let index = geometry.index_at(va, level);
@@ -2376,12 +2399,9 @@ impl VmInner {
                 .pte_flags(base_flags(placement.system), mapping.vm_flags, bo_flags);
         let root = self.root.lock();
         let levels: Vec<Level> = geometry.levels().collect();
-        for page in 0..mapping.size / GPU_PAGE_SIZE {
-            let va = mapping.va + page * GPU_PAGE_SIZE;
-            let address = placement
-                .gpu_at(mapping.offset + page * GPU_PAGE_SIZE)
-                .expect("relocation preserves BO size");
-            let pte = make_pte(address, flags).expect("relocation validates destination addresses");
+        let address = |offset| placement.locate(offset);
+        for entry in mapping_ptes(geometry, mapping, &address, flags) {
+            let (va, pte) = entry.expect("relocation validates destination addresses");
             let mut node = root
                 .as_ref()
                 .expect("mapped VM retains root during relocation");
@@ -2400,11 +2420,42 @@ impl VmInner {
         }
     }
 
+    /// A partial CLEAR or REPLACE may cut a live fragment. Strip the hint
+    /// from its leaves before changing any address or permission in the run.
+    /// Only the two boundaries can cut fragments; fully covered runs disappear.
+    fn split_fragment(geometry: &Geometry, mut node: &Node, va: u64) {
+        let index = geometry.index_at(va, Level::Ptb);
+        if index == 0 {
+            return;
+        }
+        for level in geometry.levels().take_while(|&level| level != Level::Ptb) {
+            let Some(child) = node.children.get(&geometry.index_at(va, level)) else {
+                return;
+            };
+            node = child;
+        }
+        let mask = pte_frag(0x1f);
+        // SAFETY: index_at bounds the index by the size of this leaf.
+        let entry = unsafe { node.table.read(index) };
+        let order = (entry & mask) >> 7;
+        let count = (1u64 << order).min(node.table.entries);
+        let start = index & !(count - 1);
+        if start != index {
+            for i in start..(start + count).min(node.table.entries) {
+                // SAFETY: this range is bounded by the same live leaf table.
+                unsafe { node.table.write(i, node.table.read(i) & !mask) };
+            }
+        }
+    }
+
     /// Restore the invalid pattern over `[va, va+size)` and free directories
     /// that no longer hold anything.
     fn dematerialise(&self, va: u64, size: u64) {
         let geometry = self.geometry;
         let pages = size / GPU_PAGE_SIZE;
+        if pages == 0 {
+            return;
+        }
         let mut freed = Vec::new();
         {
             let mut root_guard = self.root.lock();
@@ -2415,6 +2466,8 @@ impl VmInner {
             };
             let levels: Vec<Level> = geometry.levels().collect();
 
+            Self::split_fragment(&geometry, root, va);
+            Self::split_fragment(&geometry, root, va + size);
             for page in 0..pages {
                 let va = va + page * GPU_PAGE_SIZE;
                 Self::clear_one(&geometry, root, &levels, 0, va, &mut tables, &mut freed);

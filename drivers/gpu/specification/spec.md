@@ -58,6 +58,15 @@ job is queued or executing. A submission racing a firmware clear restores
 the hint. The idle watch samples only the GFX ring when its ledger still
 shows unfinished work.
 
+The shared AMD client GPU VM uses leaf PTE fragments for contiguous VRAM
+runs aligned in both the virtual and device address spaces. A fragment fits
+within the mapped range, the retained physical allocation and a single leaf
+table. CLEAR and REPLACE split any fragment intersecting a range boundary.
+Relocation derives new fragments from the destination backing. System and
+sparse mappings retain base-page translations. GEM prefers fragment alignment
+for whole multiples of the fragment size and retries the requested alignment
+on exhaustion. GFX12 DCC keeps its own placement rules.
+
 ### Vendor driver feature split
 
 The Intel registration crate builds as a relocatable NARF module with

@@ -495,3 +495,29 @@ kernel_test_in!(
     "drivers/gpu/amdgpu/gem-pressure",
     system_pages_are_allocated_outside_placement_admission
 );
+
+fn whole_fragment_placement_falls_back_to_requested_alignment() -> TestResult {
+    use crate::amdgpu_vram::Error;
+    let fragment = crate::amdgpu_vm::Geometry::GMC11.fragment_bytes();
+    let mut attempts = Vec::new();
+    let result = reserve_fragment_aligned(16 * fragment, PAGE_SIZE, |align| {
+        attempts.push(align);
+        if align == fragment {
+            Err(Error::Exhausted)
+        } else {
+            Ok(align)
+        }
+    });
+    if result != Ok(PAGE_SIZE)
+        || attempts != [fragment, PAGE_SIZE]
+        || reserve_fragment_aligned(fragment + PAGE_SIZE, PAGE_SIZE, Ok) != Ok(PAGE_SIZE)
+        || reserve_fragment_aligned(fragment * 2, fragment * 2, Ok) != Ok(fragment * 2)
+    {
+        return TestResult::Fail("preferred fragment alignment changed the allocation contract");
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "drivers/gpu/amdgpu-vm/fragments",
+    whole_fragment_placement_falls_back_to_requested_alignment
+);
