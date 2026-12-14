@@ -293,6 +293,19 @@ impl OpenFileDescription {
         self.mount.lock().clone()
     }
 
+    /// The `s_flags` of the superblock this file was opened through
+    /// (`file->f_path.mnt->mnt_sb->s_flags`), 0 for a file with no mount
+    /// behind it. Read at write time, not cached at open: a remount to
+    /// `sync`/`async` changes what `IS_SYNC(inode)` answers for a file
+    /// already open, exactly as on Linux. The `any_sync` gate keeps the
+    /// ordinary write path off the mount/table locks entirely.
+    pub(crate) fn sb_flags(&self) -> u64 {
+        if !narf_filesystem::sb_flags::any_sync() {
+            return 0;
+        }
+        self.mount_reference().map_or(0, |active| active.sb_flags())
+    }
+
     /// Whether read/write/lseek serialize on this description's position —
     /// Linux `fdget_pos()`, which takes `f_pos_lock` only for files with
     /// `FMODE_ATOMIC_POS`. `do_dentry_open` sets that for regular files and

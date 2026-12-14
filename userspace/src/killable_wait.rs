@@ -515,6 +515,21 @@ impl WriteSync {
         }
     }
 
+    /// `IS_SYNC(inode)`: a filesystem mounted `MS_SYNC` (`SB_SYNCHRONOUS`)
+    /// makes every write synchronous, `O_SYNC` on the description or not —
+    /// `generic_write_sync` then commits the bytes before the write
+    /// returns. `MS_DIRSYNC` alone does not sync file data (it syncs the
+    /// parent directory after a namespace change), so it leaves this
+    /// answer alone. The full form, not datasync: `sync` promises all I/O
+    /// to the filesystem is synchronous, metadata included.
+    pub(crate) fn with_sb_flags(self, sb_flags: u64) -> Self {
+        if sb_flags & narf_filesystem::sb_flags::SYNCHRONOUS != 0 {
+            Self::Full
+        } else {
+            self
+        }
+    }
+
     /// `kiocb_set_rw_flags`: a `pwritev2` flag word can only ask for more.
     pub(crate) fn with_rwf(self, rwf: u64) -> Self {
         const RWF_DSYNC: u64 = 0x02;

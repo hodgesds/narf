@@ -173,6 +173,17 @@ pub(super) fn mkdir_path(ctx: &mut dyn TrapContext, raw_path: &str, mode: u32) {
                     ctx.set_return(errno_ret(errno));
                     return;
                 }
+                // `IS_DIRSYNC(dir)`: the new name commits before returning.
+                if let Err(error) = dirsync_parent(path_ref, &*parent) {
+                    let errno = match error {
+                        narf_filesystem::FsError::NoSpace => ENOSPC,
+                        narf_filesystem::FsError::QuotaExceeded => EDQUOT,
+                        narf_filesystem::FsError::ReadOnly => EROFS,
+                        _ => EIO,
+                    };
+                    ctx.set_return(errno_ret(errno));
+                    return;
+                }
                 crate::mqueue::notify_create(&path, true);
             }
             ctx.set_return(SyscallReturn::ok(0));

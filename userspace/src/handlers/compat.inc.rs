@@ -6252,6 +6252,45 @@ pub(crate) fn mnt_want_write(path: &str) -> Result<(), i64> {
     Ok(())
 }
 
+/// `IS_DIRSYNC(dir)`: after a namespace change under `path` (create,
+/// unlink, rename, link, mkdir, rmdir, symlink, mknod) on a filesystem
+/// mounted `MS_DIRSYNC` — or `MS_SYNC`, whose synchronous-I/O promise
+/// covers directory updates too — commit the parent directory before the
+/// syscall returns, so the name change is on stable storage and not only
+/// in the page cache. Linux leaves this to each filesystem's create/
+/// unlink/rename (`if (IS_DIRSYNC(dir)) ... sync`); NARF's backends share
+/// the `DirOps` seam, so the syscall layer does it once here through the
+/// parent's `fsync`.
+///
+/// Call only after the mutation succeeded. A sync failure is the
+/// syscall's error, as a failed `generic_write_sync` is the write's: the
+/// name may already be changed, but reporting success would promise a
+/// durability the device did not confirm.
+///
+/// Returns immediately when no superblock has ever carried a sync flag,
+/// so an ordinary system never pays the mount-table walk.
+pub(crate) fn dirsync_parent(
+    path: &str,
+    parent: &dyn narf_filesystem::DirOps,
+) -> Result<(), narf_filesystem::FsError> {
+    use narf_filesystem::sb_flags;
+    if !sb_flags::any_sync() {
+        return Ok(());
+    }
+    let Some(fs) = current_fs_arc_at(path) else {
+        return Ok(());
+    };
+    if sb_flags::of(&fs) & (sb_flags::DIRSYNC | sb_flags::SYNCHRONOUS) == 0 {
+        return Ok(());
+    }
+    match poll_blocking(parent.fsync(false)) {
+        Some(result) => result,
+        None => Err(narf_filesystem::FsError::Io(
+            narf_block::BlockError::IOError,
+        )),
+    }
+}
+
 /// Replace the `MNT_*` flags of the mount at exactly `path` — the
 /// `MS_REMOUNT` path's `do_reconfigure_mnt`.
 pub(crate) fn current_set_mount_flags(path: &str, flags: u64) -> bool {

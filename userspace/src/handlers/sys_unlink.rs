@@ -115,7 +115,12 @@ pub(crate) fn unlink_absolute(ctx: &mut dyn TrapContext, path: &str, last: LastC
             parent.ino(),
             leaf,
         );
-        (was_socket, poll_blocking(parent.unlink(leaf)))
+        let outcome = match poll_blocking(parent.unlink(leaf)) {
+            // `IS_DIRSYNC(dir)`: the removal commits before returning.
+            Some(Ok(())) => Some(dirsync_parent(path, &*parent)),
+            other => other,
+        };
+        (was_socket, outcome)
     });
     if let Some(errno) = refused {
         ctx.set_return(SyscallReturn::ok(errno as u64));

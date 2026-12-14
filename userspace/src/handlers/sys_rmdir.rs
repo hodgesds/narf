@@ -78,7 +78,11 @@ pub(crate) fn rmdir_absolute(ctx: &mut dyn TrapContext, path: &str, last: LastCo
             refused = Some(-EBUSY);
             return None;
         }
-        poll_blocking(parent.rmdir(leaf))
+        match poll_blocking(parent.rmdir(leaf)) {
+            // `IS_DIRSYNC(dir)`: the removal commits before returning.
+            Some(Ok(())) => Some(dirsync_parent(path, &*parent)),
+            other => other,
+        }
     });
     if let Some(errno) = refused {
         ctx.set_return(SyscallReturn::ok(errno as u64));

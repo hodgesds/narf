@@ -93,10 +93,13 @@ pub(crate) fn symlink_absolute(
             Err(error) => return Some(Err(error)),
         };
         match poll_blocking(link.set_owners(uid, gid)) {
-            Some(Ok(())) => Some(Ok(link)),
+            // `IS_DIRSYNC(dir)`: the new name commits before returning.
+            Some(Ok(())) => Some(dirsync_parent(link_path, &*parent).map(|()| link)),
             // A filesystem with no per-inode owners (devfs, sysfs) keeps the
             // link as it made it.
-            Some(Err(narf_filesystem::FsError::Unsupported)) => Some(Ok(link)),
+            Some(Err(narf_filesystem::FsError::Unsupported)) => {
+                Some(dirsync_parent(link_path, &*parent).map(|()| link))
+            }
             // Never leave behind a link that belongs to someone else: undo it
             // and report why, as mkdir does.
             failed => {
