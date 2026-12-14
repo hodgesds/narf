@@ -330,6 +330,14 @@ impl TtyPort {
     fn refill(&self) {
         if self.kind == PortKind::Serial {
             narf_input::refill_byte_ring(narf_console::try_read_byte);
+            // Unthrottle the console PL011's RX sources: its handler
+            // masks RX/RT while the ring cannot hold the FIFO, and
+            // this refill is the reader-side half of that pair
+            // (Linux `pl011_unthrottle`). No-op on x86_64 and when
+            // no PL011 RX IRQ is armed; unconditional so a refill
+            // that raced the handler's mask still re-arms on the
+            // next read/poll.
+            narf_drivers_serial::pl011::rx_unthrottle();
         }
     }
 
