@@ -168,7 +168,7 @@ pub const MSI_VECTORS: u8 = 32;
 const MSI_LEGACY_VECTORS: u8 = 8;
 const MSI_LEGACY_SHIFT: u32 = 24;
 /// `BRCM_MSI_TARGET_ADDR_LT_4GB` / `_GT_4GB`.
-const MSI_TARGET_LT_4GB: u64 = 0x0fff_ffff_fc;
+const MSI_TARGET_LT_4GB: u64 = 0x0_ffff_fffc;
 const MSI_TARGET_GT_4GB: u64 = 0xf_ffff_fffc;
 /// `PCIE_HARD_DEBUG` (generic offsets table).
 const HARD_DEBUG: u64 = 0x4204;

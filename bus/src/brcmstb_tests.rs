@@ -455,7 +455,7 @@ fn smoke_brcmstb_msi_controller() -> TestResult {
         pci_offset: 0x1_0000_0000,
         ..lt
     };
-    if msi_target_addr(lt) != 0x0fff_ffff_fc || msi_target_addr(above) != 0x0fff_ffff_fc {
+    if msi_target_addr(lt) != 0x0_ffff_fffc || msi_target_addr(above) != 0x0_ffff_fffc {
         return TestResult::Fail("MSI LT_4GB target selection mismatch");
     }
     // Non-legacy (rev >= 0x0303): own INTR2 block, 32 vectors.
@@ -484,6 +484,7 @@ fn smoke_brcmstb_msi_controller() -> TestResult {
     msi_ack(&mut fake, layout, 5);
     msi_set_masked(&mut fake, layout, 5, true);
     msi_set_masked(&mut fake, layout, 6, false);
+    let at = |offset: u64| fake.regs[(offset / 4) as usize];
     if at(MSI_INTR2_BASE + MSI_INT_CLR) != 1 << 5
         || at(MSI_INTR2_BASE + MSI_INT_MASK_SET) != 1 << 5
         || at(MSI_INTR2_BASE + MSI_INT_MASK_CLR) != 1 << 6
@@ -508,6 +509,7 @@ fn smoke_brcmstb_msi_controller() -> TestResult {
         return TestResult::Fail("legacy MSI pending shift mismatch");
     }
     msi_ack(&mut legacy, layout, 7);
+    let at = |offset: u64| legacy.regs[(offset / 4) as usize];
     if at(INTR2_CPU_BASE + MSI_INT_CLR) != 1u32 << 31 {
         return TestResult::Fail("legacy MSI ack shift mismatch");
     }
