@@ -471,6 +471,19 @@ impl<B: SwapBackend> SwapBackend for ZswapBackend<B> {
         }
         self.block.discard_batch(slots);
     }
+
+    fn reclaimable_pages(&self) -> usize {
+        let inner = self.inner.lock();
+        if inner.config.shrinker_enabled {
+            inner.stats.pool_pages
+        } else {
+            0
+        }
+    }
+
+    fn shrink(&self, max_pages: usize) -> usize {
+        self.writeback_batch(max_pages)
+    }
 }
 
 mod tests {
@@ -644,4 +657,40 @@ mod tests {
         TestResult::Pass
     }
     kernel_test_in!("memory/swap", smoke_zswap_sysfs_parameters);
+
+    fn smoke_zswap_shrinker_seam() -> TestResult {
+        // Linux zswap shrinker: count = pool pages, scan demotes to the
+        // block tier; shrinker_enabled=N reports nothing reclaimable.
+        let backend = ZswapBackend::new(MockBlock::default(), 1000);
+        let Some(frames) = frames(4) else {
+            return TestResult::Skip("frame allocator not initialised");
+        };
+        let slots: Vec<SwapSlot> = (0..4u64).map(SwapSlot).collect();
+        let phys: Vec<PhysAddr> = frames.iter().map(|f| f.start_address()).collect();
+        let result = (|| {
+            if backend.write_batch(&slots, &phys).is_err() {
+                return TestResult::Fail("zswap write_batch failed");
+            }
+            if backend.reclaimable_pages() != 4 {
+                return TestResult::Fail("shrinker count is not the pool size");
+            }
+            if backend.shrink(3) != 3 || backend.reclaimable_pages() != 1 {
+                return TestResult::Fail("shrinker scan did not demote 3");
+            }
+            if backend
+                .set_sysfs_parameter("shrinker_enabled", "N")
+                .is_err()
+                || backend.reclaimable_pages() != 0
+                || backend.shrink(1) != 0
+            {
+                return TestResult::Fail("shrinker_enabled=N must disable the shrinker");
+            }
+            TestResult::Pass
+        })();
+        for f in frames {
+            crate::free_frame(f);
+        }
+        result
+    }
+    kernel_test_in!("memory/swap", smoke_zswap_shrinker_seam);
 }

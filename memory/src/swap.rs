@@ -363,6 +363,20 @@ pub trait SwapBackend: Send + Sync + 'static {
             self.discard(*slot);
         }
     }
+
+    /// Pages this backend holds in RAM that reclaim can demote to a
+    /// slower tier (Linux zswap's shrinker `count_objects`). Zero for a
+    /// plain block/zram backend: its pages are already where they belong.
+    fn reclaimable_pages(&self) -> usize {
+        0
+    }
+
+    /// Demote up to `max_pages` RAM-held pages to the slower tier
+    /// (Linux zswap's shrinker `scan_objects`); returns pages demoted,
+    /// never more than `max_pages`. Slot identity must not change.
+    fn shrink(&self, _max_pages: usize) -> usize {
+        0
+    }
 }
 
 /// Compressed-RAM swap backend (zram-like): LZ4 into a global
@@ -914,13 +928,61 @@ pub struct SwapStats {
     pub batch_pages: usize,
 }
 
+/// Snapshot installed backends without allocating (fixed array of `Arc`
+/// clones), so the shrinker callbacks stay usable under memory pressure.
+fn backend_snapshot() -> [Option<Arc<dyn SwapBackend>>; MAX_SWAP_AREAS] {
+    let swap = SWAP.lock();
+    let mut out: [Option<Arc<dyn SwapBackend>>; MAX_SWAP_AREAS] = [const { None }; MAX_SWAP_AREAS];
+    for (dst, area) in out.iter_mut().zip(swap.areas.iter()) {
+        if let Some(area) = area {
+            *dst = Some(area.backend.clone());
+        }
+    }
+    out
+}
+
+fn swap_shrinker_count() -> usize {
+    backend_snapshot()
+        .iter()
+        .flatten()
+        .map(|b| b.reclaimable_pages())
+        .fold(0usize, usize::saturating_add)
+}
+
+fn swap_shrinker_scan(max_pages: usize) -> usize {
+    let mut demoted = 0usize;
+    for backend in backend_snapshot().iter().flatten() {
+        if demoted >= max_pages {
+            break;
+        }
+        demoted = demoted.saturating_add(backend.shrink(max_pages - demoted));
+    }
+    demoted.min(max_pages)
+}
+
+/// Register the swap-cache shrinker with reclaim (Linux registers
+/// zswap's shrinker at init). Idempotent by name in the registry, so
+/// every area-install path may call it. This is what lets kswapd /
+/// direct reclaim demote zswap's compressed pool to the block tier
+/// under pressure instead of only at the accept threshold.
+fn ensure_swap_shrinker() {
+    crate::reclaim::register_shrinker(crate::reclaim::Shrinker {
+        name: "zswap",
+        count: swap_shrinker_count,
+        scan: swap_shrinker_scan,
+    });
+}
+
 /// Install the primary swap area (`swap_type` 0) at priority 0, replacing any
 /// prior area 0 (whose live slots become unrecoverable, so only swap at
 /// well-defined boundaries — boot / test setup). Additional prioritized areas
 /// are added with [`add_swap_area`].
 pub fn install_backend<B: SwapBackend>(backend: B) {
-    let mut swap = SWAP.lock();
-    swap.areas[0] = Some(SwapArea::new(Arc::new(backend), 0));
+    {
+        let mut swap = SWAP.lock();
+        swap.areas[0] = Some(SwapArea::new(Arc::new(backend), 0));
+    }
+    ensure_swap_shrinker();
 }
 
 /// Register an additional prioritized swap area, returning its `swap_type` id,
@@ -928,14 +990,22 @@ pub fn install_backend<B: SwapBackend>(backend: B) {
 /// preferred by the swap-out allocator (Linux `swapon -p`), so a fast area fills
 /// before a slower one.
 pub fn add_swap_area<B: SwapBackend>(backend: B, priority: i32) -> Option<u8> {
-    let mut swap = SWAP.lock();
-    for i in 0..MAX_SWAP_AREAS {
-        if swap.areas[i].is_none() {
-            swap.areas[i] = Some(SwapArea::new(Arc::new(backend), priority));
-            return Some(i as u8);
+    let installed = {
+        let mut swap = SWAP.lock();
+        let mut found = None;
+        for i in 0..MAX_SWAP_AREAS {
+            if swap.areas[i].is_none() {
+                swap.areas[i] = Some(SwapArea::new(Arc::new(backend), priority));
+                found = Some(i as u8);
+                break;
+            }
         }
+        found
+    };
+    if installed.is_some() {
+        ensure_swap_shrinker();
     }
-    None
+    installed
 }
 
 /// Register a tier-labelled, capacity-bounded swap area. This is the
@@ -957,6 +1027,8 @@ pub fn add_swap_area_tiered<B: SwapBackend>(
                 tier,
                 Some(capacity_pages),
             ));
+            drop(swap);
+            ensure_swap_shrinker();
             return Some(i as u8);
         }
     }
@@ -989,10 +1061,13 @@ pub fn swap_area_descs() -> Vec<SwapAreaDesc> {
 /// matching Linux, a boot with no configured swap area remains swapless and
 /// sustained pressure proceeds to the OOM policy. Idempotent.
 pub fn install_default_if_unset() {
-    let mut swap = SWAP.lock();
-    if !swap.any_installed() {
-        swap.areas[0] = Some(SwapArea::new(Arc::new(ZramBackend::new()), 0));
+    {
+        let mut swap = SWAP.lock();
+        if !swap.any_installed() {
+            swap.areas[0] = Some(SwapArea::new(Arc::new(ZramBackend::new()), 0));
+        }
     }
+    ensure_swap_shrinker();
 }
 
 /// Name of the lowest-indexed installed area's backend, or `None` if no area is
