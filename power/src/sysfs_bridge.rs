@@ -1212,10 +1212,24 @@ pub fn register_cooling_device_sysfs(dev: CoolingDeviceNode, index: u32) -> Cool
     let max_state = dev.max_state;
     kobject_add_attr(&kobj, "max_state", move || format!("{}\n", max_state));
 
+    // Linux `cur_state_store` (thermal_sysfs.c): parse an unsigned
+    // state; above `max_state` is `-EINVAL` and leaves the device
+    // untouched, otherwise `set_cur_state` drives the new level.
     let cur_read = dev.cur_state.clone();
-    kobject_add_attr(&kobj, "cur_state", move || {
-        format!("{}\n", *cur_read.lock())
-    });
+    let cur_write = dev.cur_state.clone();
+    kobject_add_writable_attr(
+        &kobj,
+        "cur_state",
+        move || format!("{}\n", *cur_read.lock()),
+        move |data| {
+            let state = parse_khz(data)?;
+            if state > max_state {
+                return Err(narf_filesystem::FsError::InvalidData);
+            }
+            *cur_write.lock() = state;
+            Ok(())
+        },
+    );
 
     dev
 }
@@ -2471,6 +2485,39 @@ mod tests {
     kernel_test_in!(
         "power/sysfs_bridge",
         smoke_sysfs_thermal_zone_policy_mode_store
+    );
+
+    // Linux `cur_state_store`: in-range writes drive the level,
+    // above-max and garbage writes are EINVAL and change nothing.
+    fn smoke_sysfs_cooling_device_cur_state_store() -> TestResult {
+        use narf_filesystem::FsError;
+        __reset_for_test();
+        let dev = CoolingDeviceNode::new("Fan", 7);
+        let dev = register_cooling_device_sysfs(dev, 2);
+        let kobj = match virtual_thermal_dir("cooling_device2") {
+            Some(k) => k,
+            None => return TestResult::Fail("cooling_device2 not found"),
+        };
+        if kobj.attr_store("cur_state", b"5\n") != Some(Ok(()))
+            || *dev.cur_state.lock() != 5
+            || read_attr(&kobj, "cur_state").as_deref() != Some("5")
+        {
+            return TestResult::Fail("in-range cur_state store did not drive the level");
+        }
+        if kobj.attr_store("cur_state", b"8") != Some(Err(FsError::InvalidData))
+            || kobj.attr_store("cur_state", b"bogus") != Some(Err(FsError::InvalidData))
+            || *dev.cur_state.lock() != 5
+        {
+            return TestResult::Fail("above-max/garbage cur_state store must be EINVAL, unchanged");
+        }
+        if kobj.attr_store("cur_state", b"0") != Some(Ok(())) || *dev.cur_state.lock() != 0 {
+            return TestResult::Fail("cur_state 0 store refused");
+        }
+        TestResult::Pass
+    }
+    kernel_test_in!(
+        "power/sysfs_bridge",
+        smoke_sysfs_cooling_device_cur_state_store
     );
 
     // ── Smoke 13: thermal_zone type attr ─────────────────────────────
