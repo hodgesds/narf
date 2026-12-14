@@ -326,9 +326,12 @@ map is still unproven on hardware. SDW1 binding and per-stream IRQ
 wiring (`ACP_EXTERNAL_INTR_CNTL` bits) are separate follow-ups.
 
 Intel SoundWire links are not bound here: in the tree's platform model
-they are owned by the audio DSP (SOF), whose in-tree surface is a
-register-level stub with no link enumeration or firmware path. Binding
-them is a follow-up to #780, not a gap in the bus layer, which is
+they are owned by the audio DSP (SOF), and there is no SOF surface
+in-tree at all — no firmware load, topology, IPC or link enumeration
+(the old register-level stub was excised in #783). A DSP-configured
+Intel function (PCI class 040380) still binds as legacy HDA for its
+analog/HDMI codec; its DSP-owned DMIC/SoundWire links do not work.
+Binding them is #869, not a gap in the bus layer, which is
 controller-agnostic.
 
 ### 3.3 Registration and service
@@ -517,9 +520,12 @@ proofs, not evidence of audible playback or microphone quality on Lenovo 50ee.
 
 Physical validation must establish the actual HDA codec, BIOS route quality,
 jack behavior and whether speaker amplifiers need a model-specific quirk.
-HDMI/DP and system power-transition reinitialization remain separate
-implementation work. SoundWire follow-ups to #780 remain: Intel
-DSP/SOF-owned SoundWire links. The vendor codec profiles (jack/amp
+HDMI/DP audio and system/runtime power transitions are implemented
+(§3.2/§3.3); their remaining work is silicon validation and the DP MST
+dynamic-PCM programme (#3517). SoundWire follow-ups to #780 remain:
+Intel DSP/SOF-owned SoundWire links (#869) — SOF firmware/topology/IPC
+do not exist in-tree, and no DSP generation has been chosen as the
+first target. The vendor codec profiles (jack/amp
 sequences) beyond the generic conversation landed in #1514 (RT711
 jack, RT1316 smart-amp); their remainders — RT711 DC-offset
 calibration, headset buttons, clock-config wiring, RT1316 BQ params,
