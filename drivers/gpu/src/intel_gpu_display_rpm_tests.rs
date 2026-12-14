@@ -424,22 +424,110 @@ kernel_test_in!(
 fn smoke_display_rpm_hpd_poll_waits_one_period_per_detect() -> TestResult {
     let mut poll = HpdPoll::default();
     assert!(
-        !poll.due(100),
+        !poll.due(100, false),
         "the first suspended iteration only starts the period"
     );
-    assert!(!poll.due(100 + HPD_POLL_PERIOD_NS - 1));
-    assert!(poll.due(100 + HPD_POLL_PERIOD_NS));
-    assert!(!poll.due(100 + HPD_POLL_PERIOD_NS + 1));
-    assert!(poll.due(100 + 2 * HPD_POLL_PERIOD_NS));
+    assert!(!poll.due(100 + HPD_POLL_PERIOD_NS - 1, false));
+    assert!(poll.due(100 + HPD_POLL_PERIOD_NS, false));
+    assert!(!poll.due(100 + HPD_POLL_PERIOD_NS + 1, false));
+    assert!(poll.due(100 + 2 * HPD_POLL_PERIOD_NS, false));
     // Active again: the per-iteration pass runs and the period restarts.
     poll.active();
-    assert!(!poll.due(100 + 3 * HPD_POLL_PERIOD_NS));
-    assert!(poll.due(100 + 4 * HPD_POLL_PERIOD_NS));
+    assert!(!poll.due(100 + 3 * HPD_POLL_PERIOD_NS, false));
+    assert!(poll.due(100 + 4 * HPD_POLL_PERIOD_NS, false));
     TestResult::Pass
 }
 kernel_test_in!(
     "drivers/gpu/intel_gpu_power",
     smoke_display_rpm_hpd_poll_waits_one_period_per_detect
+);
+
+/// PME HPD wake is Nova Lake+ only (`GRAPHICS_VERx100 >= 3500`) and
+/// only with PME from D3hot; `pme.enabled` additionally needs D3cold
+/// not allowed and `pci_enable_wake` to succeed (wakeup not disabled
+/// through `power/wakeup`). While enabled the HPD poll is dropped for
+/// that suspend, latched at suspend entry; the next suspend without
+/// it polls again.
+fn smoke_display_rpm_pme_hpd_wake_drops_poll_only_when_enabled() -> TestResult {
+    let platform = |device: u16| GtPlatform::from_pci(0x8086, device);
+    // Panther Lake (0xb080) and Meteor Lake (0x7d55) are below
+    // graphics 35: never PME-capable, poll always kept.
+    for device in [0xb080, 0x7d55, 0x9a49] {
+        assert!(!has_pm_pme_support(platform(device)), "{device:#06x}");
+        assert!(!pme_capable(platform(device), true), "{device:#06x}");
+    }
+    assert!(!has_pm_pme_support(None));
+    assert!(has_pm_pme_support(Some(GtPlatform::NovaLakeS)));
+    assert!(pme_capable(Some(GtPlatform::NovaLakeS), true));
+    // No PME from D3hot: not capable, no device_init_wakeup.
+    assert!(!pme_capable(Some(GtPlatform::NovaLakeS), false));
+
+    assert!(pme_enabled(true, false, true));
+    assert!(!pme_enabled(false, false, true), "not capable");
+    assert!(!pme_enabled(true, true, true), "D3cold allowed");
+    assert!(
+        !pme_enabled(true, false, false),
+        "pci_enable_wake refused (power/wakeup disabled)"
+    );
+
+    // Enabled for this suspend: no polled detect, however long, and a
+    // mid-suspend wakeup-policy flip does not restart polling.
+    let mut poll = HpdPoll::default();
+    assert!(!poll.due(100, true));
+    assert!(!poll.due(100 + 10 * HPD_POLL_PERIOD_NS, false));
+    // Resume, then a suspend without PME wake: polling returns.
+    poll.active();
+    assert!(!poll.due(200, false));
+    assert!(poll.due(200 + HPD_POLL_PERIOD_NS, false));
+    TestResult::Pass
+}
+kernel_test_in!(
+    "drivers/gpu/intel_gpu_power",
+    smoke_display_rpm_pme_hpd_wake_drops_poll_only_when_enabled
+);
+
+/// Direct-complete is asked only by an integrated display owner that
+/// is runtime-suspended, may not wake, holds no unsaved local memory
+/// and is admitted to system suspend. Discrete functions never ask
+/// (`DPM_FLAG_NO_DIRECT_COMPLETE`), and neither does a refused
+/// profile.
+fn smoke_display_rpm_direct_complete_integrated_display_only() -> TestResult {
+    assert!(direct_complete(Ok(Profile::Display), true, false, false, true));
+    assert!(
+        !direct_complete(Ok(Profile::DisplayLess), true, false, false, true),
+        "discrete: NO_DIRECT_COMPLETE"
+    );
+    assert!(
+        !direct_complete(
+            Err(ProfileRefusal::HeadlessTakeover),
+            true,
+            false,
+            false,
+            true
+        ),
+        "refused profile"
+    );
+    assert!(
+        !direct_complete(Ok(Profile::Display), false, false, false, true),
+        "runtime-active"
+    );
+    assert!(
+        !direct_complete(Ok(Profile::Display), true, true, false, true),
+        "may wake: wake configuration must be programmed"
+    );
+    assert!(
+        !direct_complete(Ok(Profile::Display), true, false, true, true),
+        "unsaved local memory"
+    );
+    assert!(
+        !direct_complete(Ok(Profile::Display), true, false, false, false),
+        "system suspend not admitted"
+    );
+    TestResult::Pass
+}
+kernel_test_in!(
+    "drivers/gpu/intel_gpu_power",
+    smoke_display_rpm_direct_complete_integrated_display_only
 );
 
 /// The panel's crtc disable reports Pipe A dark into this fixture's
