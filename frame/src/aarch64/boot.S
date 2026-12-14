@@ -534,8 +534,11 @@ _start:
      * every unaligned access to it fault. Its peripherals (the PL011, the
      * GIC-400) sit at 0xfc00_0000..0xffff_ffff, in the fourth GiB. So in both
      * halves: the first GiB becomes Normal, the fourth GiB Device, both
-     * PXN|UXN. RAM in the first GiB is still kept out of the allocator
-     * (`boot/src/aarch64/mod.rs`); it is mapped here to be read. */
+     * PXN|UXN. RAM in the first GiB is donated to the allocator by the
+     * Rust side (`boot/src/aarch64/mod.rs`), which reserves the DTB,
+     * firmware carveouts and spin-table release words first; without
+     * this Normal mapping a masked DMA buffer there could not be
+     * touched through `kernel_ptr` at all. */
     adrp x3, boot_low_load
     ldr  x3, [x3, #:lo12:boot_low_load]
     cbz  x3, 1f

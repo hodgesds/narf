@@ -56,6 +56,37 @@ pub fn enable_method(blob: &[u8], mpidr: u64) -> Option<EnableMethod> {
     out
 }
 
+/// Every spin-table `cpu-release-addr` in `/cpus`, in tree order: the
+/// words parked secondaries poll, which must stay out of the frame
+/// allocator once the RAM holding them is donated (Linux
+/// `smp_spin_table_cpu_prepare` memblock-reserves each release address
+/// before the page allocator takes the range). CPUs with another
+/// enable-method, or a spin table without a usable address, contribute
+/// nothing. `None` when `out` cannot hold them all — the caller must
+/// then keep the containing RAM out of the allocator rather than donate
+/// a release word it could not reserve.
+pub fn copy_spin_table_release_addrs(blob: &[u8], out: &mut [u64]) -> Option<usize> {
+    let mut n = 0;
+    let mut overflow = false;
+    walk_with_cells(blob, |path, props, _cells| {
+        if path.depth() != 2 || path.segment(0) != Some("cpus") || !is_cpu(props) {
+            return;
+        }
+        if let EnableMethod::SpinTable {
+            release_addr: Some(addr),
+        } = method_of(props)
+        {
+            if n == out.len() {
+                overflow = true;
+            } else {
+                out[n] = addr;
+                n += 1;
+            }
+        }
+    });
+    (!overflow).then_some(n)
+}
+
 fn is_cpu(mut props: PropIter<'_>) -> bool {
     props.any(|(name, value)| name == "device_type" && first_string(value) == Some("cpu"))
 }

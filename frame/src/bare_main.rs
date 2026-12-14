@@ -1720,7 +1720,7 @@ pub unsafe extern "C" fn _start_rust(raw: RawBootInfo) -> ! {
         }
         #[cfg(target_arch = "aarch64")]
         {
-            narf_boot::aarch64::parse_raw(&raw)
+            narf_boot::aarch64::parse_raw(&raw, crate::aarch64::loaded_low())
         }
     };
 
