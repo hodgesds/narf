@@ -64,8 +64,28 @@ can admit it before PCI probing. The registry applies the build's firmware polic
 checked NPU virtual ranges for boot parameters, the version page, and runtime
 memory. Header admission rejects truncated images, unsupported formats, and
 overlapping or out-of-window mappings. Telemetry remains available when the
-image is absent or rejected. Device MMU enable, the firmware-ready IPC handshake,
-and compute submission are later stages.
+image is absent or rejected.
+
+### 3.4 Intel NPU runtime
+
+The 40xx and 50xx runtime requires a per-device host IOMMU domain before it
+enables bus mastering. Its private MMU maps the firmware, IPC buffers and job
+queue into the NPU's global address space. An accelerator enters the registry
+after the cold-boot ready message and OS scheduler doorbell registration.
+Boot, MMU and IPC waits are bounded. A failed stop retains mapped DMA backing
+when the host IOMMU cannot confirm that the requester is blocked.
+
+`ComputeJob::graph_blob` is a precompiled NPU command buffer. Its virtual
+address is `intel_npu::COMMAND_ADDRESS`. Inputs and outputs use
+`INPUT_BASE + index * BUFFER_STRIDE` and `OUTPUT_BASE + index * BUFFER_STRIDE`.
+The driver keeps one job in flight, maps its buffers in a separate NPU
+context and holds their backing until firmware completion and MMU
+invalidation. The caller consumes the terminal result with `wait` before
+reusing the queue. Aborting a running job stops the accelerator.
+
+Boot the MS-03 with `iommu.passthrough=0` to enable Intel VT-d per-device DMA
+translation. An image running with identity DMA exposes telemetry and firmware
+admission.
 
 ## 4. P2PDMA Integration
 

@@ -24,6 +24,7 @@ bitflags = "2.4"
 
 [target.'cfg(target_arch = "x86_64")'.dependencies]
 narf-firmware = { path = "../firmware" }
+narf-time = { path = "../time" }
 
 [features]
 kernel-test = []

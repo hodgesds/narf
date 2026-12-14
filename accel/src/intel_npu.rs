@@ -50,21 +50,27 @@
 //!   power, reports the tile fuse configuration, and owns the PLL.
 //!   Everything this module reads lives here.
 //!
-//! Probe reports the NPU's identity and buttress telemetry. It looks up the
-//! matching 40xx or 50xx firmware in the capability-gated registry and
-//! validates the cold-boot layout. Starting the image requires device MMU
-//! setup and an IPC ready handshake. Compute registration follows job-queue
-//! support.
+//! Probe reports the NPU's identity and buttress telemetry. The 40xx and 50xx
+//! runtime admits the image through the firmware registry, starts the
+//! device MMU, and publishes an accelerator after the firmware handshake and
+//! OS scheduler doorbell registration.
 
 extern crate alloc;
 
-use narf_bus::{map_bar, BusDevice, BusDeviceCap, MmioRegion};
+use alloc::{sync::Arc, vec::Vec};
+use narf_bus::{map_bar, pci, BusDevice, BusDeviceCap, MmioRegion};
 use narf_capabilities::{Cap, CapError, CapOp, Read, Write};
 use narf_firmware::{FirmwareBlob, FirmwareError};
 use narf_lib::sync::IrqSafeSpinLock;
 
+mod boot;
+mod boot_mmio;
+mod boot_mmu;
+mod boot_wire;
 mod firmware;
+mod jobs;
 pub use firmware::{ApiVersion, FirmwareLayout, FirmwareLayoutError, FirmwareRegion};
+pub use jobs::{BUFFER_STRIDE, COMMAND_ADDRESS, INPUT_BASE, MAX_INPUTS, MAX_OUTPUTS, OUTPUT_BASE};
 
 // ── PCI device IDs ──────────────────────────────────────────────────
 //
@@ -524,7 +530,105 @@ impl IntelNpu {
 
 // ── Driver-match registration ───────────────────────────────────────
 
-static CONTROLLER: IrqSafeSpinLock<Option<alloc::sync::Arc<IntelNpu>>> = IrqSafeSpinLock::new(None);
+static CONTROLLER: IrqSafeSpinLock<Option<Arc<IntelNpu>>> = IrqSafeSpinLock::new(None);
+static STOPPED: IrqSafeSpinLock<bool> = IrqSafeSpinLock::new(false);
+static RUNNING: IrqSafeSpinLock<Option<Arc<jobs::Accelerator>>> = IrqSafeSpinLock::new(None);
+
+struct CopyImage(FirmwareLayout);
+
+impl CapOp<FirmwareBlob, Read> for CopyImage {
+    type Output = Option<Vec<u8>>;
+
+    fn execute(self, cap: &Cap<FirmwareBlob, Read>) -> Result<Self::Output, CapError> {
+        Ok((|| {
+            let view = narf_firmware::view_of(cap).ok()?;
+            if FirmwareLayout::parse(view.bytes).ok()? != self.0 {
+                return None;
+            }
+            // The packed v1 header and version page are each 4 KiB.
+            let payload = view.bytes.get(8192..8192 + self.0.image.bytes as usize)?;
+            let mut copy = Vec::new();
+            copy.try_reserve_exact(payload.len()).ok()?;
+            copy.extend_from_slice(payload);
+            Some(copy)
+        })())
+    }
+}
+
+fn load_image(firmware: IntelNpuFirmware) -> Option<Vec<u8>> {
+    let authority = narf_firmware::trusted_loader_authority()?
+        .derive::<Read>()
+        .ok()?;
+    narf_firmware::open(firmware.name, &authority)
+        .ok()?
+        .invoke(CopyImage(firmware.layout))
+        .ok()?
+}
+
+async fn start_runtime(npu: Arc<IntelNpu>, device: BusDevice, cap: Cap<BusDeviceCap, Write>) {
+    use core::fmt::Write as _;
+    if *STOPPED.lock() || npu.platform() != Platform::Silicon {
+        return;
+    }
+    let Ok(firmware) = npu.firmware else {
+        return;
+    };
+    if narf_io::iommu::mode() != narf_io::iommu::IommuMode::PerDomain {
+        let _ = writeln!(
+            narf_console::Writer,
+            "  intel-npu: compute requires per-domain DMA"
+        );
+        return;
+    }
+    let Some(payload) = load_image(firmware) else {
+        let _ = writeln!(
+            narf_console::Writer,
+            "  intel-npu: firmware changed before boot"
+        );
+        return;
+    };
+    let result = boot::Session::boot(&npu, device, cap, firmware.layout, &payload).await;
+    match result {
+        Ok(session) => {
+            let id = u32::from(session.bdf.raw());
+            let tiles = 2u32.saturating_sub(npu.disabled_tile_count().unwrap_or(0));
+            let accelerator = Arc::new(jobs::Accelerator::new(session, id, tiles));
+            let stopped = STOPPED.lock();
+            if !*stopped {
+                crate::registry::register(accelerator.clone());
+                *RUNNING.lock() = Some(accelerator);
+                drop(stopped);
+                let _ = writeln!(
+                    narf_console::Writer,
+                    "  intel-npu: firmware ready, compute queue live"
+                );
+            }
+        }
+        Err(error) => {
+            let _ = writeln!(
+                narf_console::Writer,
+                "  intel-npu: cold boot failed: {error:?}"
+            );
+        }
+    }
+}
+
+fn stop_runtime(device: BusDevice, cap: Cap<BusDeviceCap, Write>) {
+    let accelerator = {
+        let mut stopped = STOPPED.lock();
+        *stopped = true;
+        let _ = pci::clear_command(&cap, &device, pci::cmd::BUS_MASTER);
+        if let Some(bdf) = boot::endpoint_bdf(device) {
+            let _ = narf_io::iommu::block_device_dma(bdf);
+        }
+        RUNNING.lock().take()
+    };
+    if let Some(accelerator) = accelerator {
+        let registered: Arc<dyn crate::AccelDeviceTrait> = accelerator.clone();
+        crate::registry::unregister(&registered);
+        narf_scheduler::spawn(async move { accelerator.withdraw().await });
+    }
+}
 
 /// Probe entry — installed via `bus::register_pci_driver`.
 pub fn probe(device: BusDevice, cap: Cap<BusDeviceCap, Write>) -> Result<(), narf_bus::ProbeError> {
@@ -532,8 +636,9 @@ pub fn probe(device: BusDevice, cap: Cap<BusDeviceCap, Write>) -> Result<(), nar
         return Err(narf_bus::ProbeError::NotForThisDriver);
     }
     if CONTROLLER.lock().is_some() {
-        return Ok(());
+        return Err(narf_bus::ProbeError::NotForThisDriver);
     }
+    pci::prepare_memory_probe(&cap, &device).map_err(|_| narf_bus::ProbeError::BadDevice)?;
     narf_bus::pci::set_command(
         &cap,
         &device,
@@ -614,12 +719,18 @@ pub fn probe(device: BusDevice, cap: Cap<BusDeviceCap, Write>) -> Result<(), nar
         domain: narf_drivers::BoundKind::Other.default_domain(),
     });
 
-    *CONTROLLER.lock() = Some(alloc::sync::Arc::new(dev));
+    let npu = Arc::new(dev);
+    *CONTROLLER.lock() = Some(npu.clone());
+    narf_scheduler::spawn(start_runtime(npu, device, cap));
     Ok(())
 }
 
 /// Register the NPU PCI driver — one match entry per device ID.
 pub fn register_pci_driver() {
+    narf_bus::driver_match::register_remove("intel-npu", stop_runtime);
+    narf_bus::driver_match::register_shutdown("intel-npu", |device, cap, _| {
+        stop_runtime(device, cap);
+    });
     for did in SUPPORTED_DEVICE_IDS.iter().copied() {
         narf_bus::register_pci_driver(narf_bus::PciMatch {
             name: "intel-npu",

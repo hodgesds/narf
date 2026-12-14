@@ -56,6 +56,11 @@ pub mod registry {
         REGISTRY.lock().push(device);
     }
 
+    #[cfg(target_arch = "x86_64")]
+    pub(crate) fn unregister(device: &Arc<dyn AccelDeviceTrait>) {
+        REGISTRY.lock().retain(|entry| !Arc::ptr_eq(entry, device));
+    }
+
     pub fn list() -> Vec<Arc<dyn AccelDeviceTrait>> {
         REGISTRY.lock().clone()
     }
