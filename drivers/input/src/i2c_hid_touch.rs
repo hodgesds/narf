@@ -1167,20 +1167,20 @@ fn dispatch_ptp_frame(
         // without the quirk the slot stays until an explicit
         // release.
         if nsmu {
-            let stale: Vec<(usize, u8)> = state
+            let stale: Vec<usize> = state
                 .slots
                 .iter()
                 .enumerate()
                 .filter_map(|(i, s)| {
-                    let cid = (*s)?;
+                    (*s)?;
                     if !state.seen[i] {
-                        Some((i, cid))
+                        Some(i)
                     } else {
                         None
                     }
                 })
                 .collect();
-            for (slot, cid) in stale {
+            for slot in stale {
                 updates.push(MtContactUpdate {
                     slot,
                     active: false,
