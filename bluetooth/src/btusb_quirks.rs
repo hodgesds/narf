@@ -170,6 +170,29 @@ pub const QUIRK_TABLE: &[QuirkMatch] = &[
         product: 0x3604,
         quirk: Quirk::MediaTek,
     }, // MT7925 IMC Networks / AzureWave
+    // MT7922 OEM modules (Linux btusb.c quirks_table, BTUSB_MEDIATEK |
+    // BTUSB_WIDEBAND_SPEECH): the USB PID is the module vendor's, not
+    // the chip's — btusb_mtk verifies the chip-id register instead.
+    QuirkMatch {
+        vendor: 0x13d3,
+        product: 0x3585,
+        quirk: Quirk::MediaTek,
+    }, // MT7922 IMC Networks
+    QuirkMatch {
+        vendor: 0x13d3,
+        product: 0x3610,
+        quirk: Quirk::MediaTek,
+    }, // MT7922 IMC Networks
+    QuirkMatch {
+        vendor: 0x0489,
+        product: 0xe0d8,
+        quirk: Quirk::MediaTek,
+    }, // MT7922A Foxconn
+    QuirkMatch {
+        vendor: 0x0489,
+        product: 0xe170,
+        quirk: Quirk::MediaTek,
+    }, // MT7922 Foxconn
     // Broadcom BCM4377/4378 (Apple Silicon — uncommon on x86 NARF).
     QuirkMatch {
         vendor: 0x0a5c,
