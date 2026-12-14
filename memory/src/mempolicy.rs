@@ -51,11 +51,6 @@ fn u_alloc_on(node: usize) -> Result<PhysFrame, FrameAllocError> {
 fn u_alloc_strict(node: usize, preferred: usize) -> Result<PhysFrame, FrameAllocError> {
     frame::alloc_frame_on_strict_for_ctx(node, preferred, AllocContext::User)
 }
-#[inline]
-fn u_alloc_anywhere() -> Result<PhysFrame, FrameAllocError> {
-    frame::alloc_frame_anywhere_ctx(AllocContext::User)
-}
-
 /// Linux `MPOL_*` mode values (the low bits of the mode word).
 pub const MPOL_DEFAULT: u32 = 0;
 pub const MPOL_PREFERRED: u32 = 1;
@@ -419,11 +414,11 @@ pub fn alloc_frame_with(policy: Mempolicy, local: usize) -> Result<PhysFrame, Fr
             } else {
                 interleave_pick(mask, policy.interleave_index)
             };
-            let result = if unconstrained {
-                u_alloc_on(node)
-            } else {
-                alloc_preferred_within(node, mask)
-            };
+            // Linux interleave falls back only within the policy
+            // nodemask. The unconstrained path used to spill to
+            // any node nearest-first, so cpuset users got stricter
+            // semantics than everyone else.
+            let result = alloc_preferred_within(node, mask);
             if let Ok(allocated) = result {
                 // SAFETY: the topology hook is provided by the kernel and
                 // allocation returned a valid physical frame.
@@ -506,8 +501,17 @@ fn alloc_preferred_within(preferred: usize, allowed: u64) -> Result<PhysFrame, F
             Err(_) => {}
         }
     }
+    let mut rest = [0usize; MAX_NUMA_NODES];
+    let mut count = 0usize;
     for node in 0..MAX_NUMA_NODES {
         if node != preferred && (allowed >> node) & 1 != 0 {
+            rest[count] = node;
+            count += 1;
+        }
+    }
+    rest[..count].sort_unstable_by_key(|&node| (frame::node_distance(preferred, node), node));
+    for &node in &rest[..count] {
+        {
             match u_alloc_strict(node, preferred) {
                 Ok(frame) => return Ok(frame),
                 Err(error @ FrameAllocError::ReservePressure(_)) => {
@@ -524,7 +528,9 @@ fn alloc_preferred_within(preferred: usize, allowed: u64) -> Result<PhysFrame, F
 /// from the lowest masked node. Never spills outside the mask.
 fn alloc_bind(mask: u64, home_node: u32) -> Result<PhysFrame, FrameAllocError> {
     let Some(first) = first_node(mask) else {
-        return u_alloc_anywhere();
+        // An empty BIND mask allocates nowhere; it must not
+        // degrade to anywhere (MPOL_F_STATIC_NODES relies on it).
+        return Err(FrameAllocError::Exhausted);
     };
     let anchor = if home_node == u32::MAX {
         first
