@@ -38,6 +38,7 @@ pub mod acpi_glue;
 pub mod altmode_dp;
 pub mod altmode_usb4;
 pub mod cable_discovery;
+pub mod cable_ops;
 pub mod dp_gpu_bridge;
 pub mod fusb302;
 pub mod fwnode_acpi;

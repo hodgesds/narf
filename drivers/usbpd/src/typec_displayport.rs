@@ -36,12 +36,12 @@
 //! `configuration_store` / `_show`, `pin_assignment_store` / `_show`,
 //! `hpd_show`, `irq_hpd_show`, `dp_altmode_probe`, `dp_altmode_remove`).
 //!
-//! LINUX-GAP: the class has no cable-plug ops (SOP' Enter / Configure).
-//! A plug's DisplayPort mode is taken at probe and named, but entering or
-//! configuring it fails with `-EOPNOTSUPP`. The driver then drops the plug
-//! and goes on without it, as Linux does when the SOP' request fails. A
-//! step already running when the mode is removed runs to its end
-//! (Linux's `cancel_work_sync` waits for it); queued steps are dropped.
+//! A plug's DisplayPort mode is entered and configured over SOP'
+//! through the class's cable ops (`typec_cable_altmode_enter` /
+//! `_vdm`); when that request fails the driver drops the plug and
+//! goes on without it, as Linux does. A step already running when
+//! the mode is removed runs to its end (Linux's `cancel_work_sync`
+//! waits for it); queued steps are dropped.
 
 extern crate alloc;
 
@@ -61,7 +61,8 @@ use narf_drivers_extcon::typec::altmodes::{
 };
 use narf_drivers_extcon::typec::bus::{
     typec_altmode_enter, typec_altmode_exit, typec_altmode_notify, typec_altmode_register_driver,
-    typec_altmode_schedule_work, typec_altmode_sysfs_notify, typec_altmode_vdm, AltmodeAttribute,
+    typec_altmode_schedule_work, typec_altmode_sysfs_notify, typec_altmode_vdm,
+    typec_cable_altmode_enter, typec_cable_altmode_exit, typec_cable_altmode_vdm, AltmodeAttribute,
     AltmodeAttributeGroup, AltmodeFuture, TypecAltmodeDriver, TypecAltmodeOps,
 };
 use narf_drivers_extcon::typec::TypecDataRole;
@@ -378,19 +379,20 @@ impl DpAltmode {
                 }
             }
             DpState::EnterPrime => {
-                // typec_cable_altmode_enter: nothing for an active mode, and
-                // no cable ops otherwise (-EOPNOTSUPP): go on without the plug.
-                if !alt.is_active() {
-                    warn(
-                        &alt,
-                        "plug failed to enter mode",
-                        narf_lib::errno::EOPNOTSUPP,
-                    );
-                    self.st.lock().state = DpState::Enter;
+                // typec_cable_altmode_enter on the plug; on failure
+                // drop the plug and enter the partner mode without it.
+                let plug = self.st.lock().plug_prime.clone();
+                let ret = match &plug {
+                    Some(_) => typec_cable_altmode_enter(&alt, 0, None).await,
+                    None => Ok(()),
+                };
+                if let Err(e) = ret {
+                    warn(&alt, "plug failed to enter mode", e);
                     self.drop_plug();
-                    self.schedule();
-                    return;
                 }
+                self.st.lock().state = DpState::Enter;
+                self.schedule();
+                return;
             }
             DpState::Update => {
                 if let Ok(svdm) = typec_altmode_get_svdm_version(&alt) {
@@ -407,14 +409,28 @@ impl DpAltmode {
                 }
             }
             DpState::ConfigurePrime => {
-                // typec_cable_altmode_vdm: no cable ops (-EOPNOTSUPP).
-                warn(
-                    &alt,
-                    "unable to send Configure command",
-                    narf_lib::errno::EOPNOTSUPP,
-                );
+                // typec_cable_altmode_vdm: Configure to the plug
+                // first, then the partner; on failure drop the plug
+                // and configure the partner without it.
+                let (plug, conf) = {
+                    let s = self.st.lock();
+                    (s.plug_prime.clone(), s.data_prime.conf)
+                };
+                let ret = match &plug {
+                    Some(plug) => match typec_altmode_get_svdm_version(&alt) {
+                        Ok(svdm) => {
+                            let header = dp_header(plug, svdm, DP_CMD_CONFIGURE);
+                            typec_cable_altmode_vdm(&alt, 0, header, &[conf]).await
+                        }
+                        Err(e) => Err(e),
+                    },
+                    None => Ok(()),
+                };
+                if let Err(e) = ret {
+                    warn(&alt, "unable to send Configure command", e);
+                    self.drop_plug();
+                }
                 self.st.lock().state = DpState::Configure;
-                self.drop_plug();
                 self.schedule();
                 return;
             }
@@ -423,8 +439,15 @@ impl DpAltmode {
                     warn(&alt, "Exit Mode Failed!", e);
                 }
             }
-            // typec_cable_altmode_exit: the plug mode is never active.
-            DpState::ExitPrime | DpState::Idle => {}
+            DpState::ExitPrime => {
+                let plug = self.st.lock().plug_prime.clone();
+                if plug.is_some() {
+                    if let Err(e) = typec_cable_altmode_exit(&alt, 0).await {
+                        warn(&alt, "plug failed to exit mode", e);
+                    }
+                }
+            }
+            DpState::Idle => {}
         }
         self.st.lock().state = DpState::Idle;
     }
@@ -642,13 +665,16 @@ impl TypecAltmodeOps for DpAltmode {
             if !activate {
                 return typec_altmode_exit(alt).await;
             }
-            if self.st.lock().plug_prime.is_some() {
-                // typec_cable_altmode_enter: 0 for an active mode, else
-                // no cable ops (-EOPNOTSUPP), and the plug is dropped.
-                if alt.is_active() {
-                    return Ok(());
+            if alt.is_active() {
+                return Ok(());
+            }
+            let plug = self.st.lock().plug_prime.clone();
+            if plug.is_some() {
+                // Enter the plug first; a failure drops it and the
+                // partner mode is entered without it.
+                if typec_cable_altmode_enter(alt, 0, None).await.is_err() {
+                    self.drop_plug();
                 }
-                self.drop_plug();
             }
             typec_altmode_enter(alt, None).await
         }))

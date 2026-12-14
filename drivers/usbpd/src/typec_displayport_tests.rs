@@ -25,14 +25,16 @@ use narf_drivers_extcon::fwnode::{
     software_node_register_unnamed, software_node_unregister, Fwnode, PropertyEntry,
 };
 use narf_drivers_extcon::typec::altmodes::{
-    typec_partner_register_altmode, typec_port_register_altmode, TypecAltmode, TypecAltmodeDesc,
-    SVDM_VER_2_0,
+    typec_altmode_update_active, typec_partner_register_altmode, typec_plug_register_altmode,
+    typec_port_register_altmode, TypecAltmode, TypecAltmodeDesc, SVDM_VER_2_0,
 };
 use narf_drivers_extcon::typec::bus::{
-    typec_altmode_attention, typec_altmode_vdm, AltmodeFuture, TypecAltmodeOps,
+    typec_altmode_attention, typec_altmode_vdm, typec_port_register_cable_ops, AltmodeFuture,
+    TypecAltmodeOps, TypecCableOps,
 };
 use narf_drivers_extcon::typec::devices::{
-    typec_register_partner, typec_unregister_partner, Accessory, TypecPartnerDesc,
+    typec_register_cable, typec_register_partner, typec_register_plug, typec_unregister_partner,
+    Accessory, TypecCableDesc, TypecPartnerDesc,
 };
 use narf_drivers_extcon::typec::{TypecConnector, TypecDataRole};
 use narf_drivers_extcon::typec_class::typec_register;
@@ -455,4 +457,136 @@ fn smoke_typec_displayport_state_machine() -> TestResult {
 kernel_test_in!(
     "drivers/usbpd/typec-displayport",
     smoke_typec_displayport_state_machine
+);
+
+/// The port driver's SOP' side: records the cable requests and
+/// moves the plug mode's active state, as `tcpm_cable_ops` does on
+/// the plug's ACK.
+struct CableOps(IrqSafeSpinLock<Vec<Call>>);
+
+impl CableOps {
+    fn take(&self) -> Vec<Call> {
+        core::mem::take(&mut *self.0.lock())
+    }
+}
+
+impl TypecCableOps for CableOps {
+    fn enter<'a>(
+        &'a self,
+        alt: &'a Arc<TypecAltmode>,
+        _vdo: Option<u32>,
+    ) -> Option<AltmodeFuture<'a, Result<(), i64>>> {
+        self.0.lock().push(Call::Enter);
+        typec_altmode_update_active(alt, true);
+        Some(Box::pin(core::future::ready(Ok(()))))
+    }
+    fn exit<'a>(
+        &'a self,
+        alt: &'a Arc<TypecAltmode>,
+    ) -> Option<AltmodeFuture<'a, Result<(), i64>>> {
+        self.0.lock().push(Call::Exit);
+        typec_altmode_update_active(alt, false);
+        Some(Box::pin(core::future::ready(Ok(()))))
+    }
+    fn vdm<'a>(
+        &'a self,
+        _alt: &'a Arc<TypecAltmode>,
+        header: u32,
+        vdo: &'a [u32],
+    ) -> Option<AltmodeFuture<'a, Result<(), i64>>> {
+        self.0.lock().push(Call::Vdm(header, vdo.to_vec()));
+        Some(Box::pin(core::future::ready(Ok(()))))
+    }
+}
+
+/// With an SOP' plug and cable ops, the driver enters and
+/// configures the plug before the partner (EnterPrime /
+/// ConfigurePrime), instead of dropping the plug.
+fn smoke_typec_displayport_plug_prime() -> TestResult {
+    reset();
+    let spawner = install_work_spawner(Some(queue_work));
+    let r = (|| {
+        typec_displayport_init();
+        let conn = Arc::new(TypecConnector::new("typec-dp-plug0"));
+        typec_register(conn.clone());
+        conn.set_svdm_version(SVDM_VER_2_0);
+        conn.set_typec_data_role(TypecDataRole::Host);
+        let port_ops = Arc::new(PortOps(IrqSafeSpinLock::new(Vec::new())));
+        let a = typec_port_register_altmode(
+            &conn,
+            &TypecAltmodeDesc::new(USB_TYPEC_DP_SID, 1, PORT_VDO),
+        )
+        .map_err(|_| "port altmode")?;
+        a.set_ops(Some(port_ops.clone()));
+        let cable_ops = Arc::new(CableOps(IrqSafeSpinLock::new(Vec::new())));
+        typec_port_register_cable_ops(core::slice::from_ref(&a), cable_ops.clone());
+        typec_register_partner(&conn, partner_desc()).map_err(|_| "partner")?;
+        typec_register_cable(
+            &conn,
+            TypecCableDesc {
+                plug_type: narf_drivers_extcon::typec::PlugType::TypeC,
+                active: true,
+                pd_revision: 0x0300,
+                identity: None,
+            },
+        )
+        .map_err(|_| "cable")?;
+        typec_register_plug(&conn, 0).map_err(|_| "plug")?;
+        let plug = typec_plug_register_altmode(
+            &conn,
+            0,
+            &TypecAltmodeDesc::new(USB_TYPEC_DP_SID, 1, PARTNER_VDO),
+        )
+        .map_err(|_| "plug altmode")?;
+        let p = typec_partner_register_altmode(
+            &conn,
+            &TypecAltmodeDesc::new(USB_TYPEC_DP_SID, 1, PARTNER_VDO),
+        )
+        .map_err(|_| "partner altmode")?;
+        let dp = dp_altmode(&p).ok_or("typec_displayport did not bind")?;
+        if dp.state() != DpState::EnterPrime {
+            return Err("probe with a plug must start at EnterPrime");
+        }
+        // EnterPrime enters the plug, then Enter the partner.
+        run_queued();
+        if cable_ops.take() != vec![Call::Enter]
+            || !plug.is_active()
+            || port_ops.take() != vec![Call::Enter]
+            || dp.state() != DpState::Idle
+        {
+            return Err("EnterPrime did not enter plug then partner");
+        }
+        wait(typec_altmode_vdm(&a, ack(CMD_ENTER_MODE), &[])).map_err(|_| "Enter ACK refused")?;
+        run_queued();
+        if port_ops.take() != vec![Call::Vdm(request(DP_CMD_STATUS_UPDATE), vec![1])] {
+            return Err("Status Update request wrong");
+        }
+        let status = DP_STATUS_ENABLED | DP_STATUS_CON_UFP_D | DP_STATUS_HPD_STATE;
+        wait(typec_altmode_vdm(&a, ack(DP_CMD_STATUS_UPDATE), &[status]))
+            .map_err(|_| "Status ACK refused")?;
+        if dp.state() != DpState::ConfigurePrime {
+            return Err("Status with a plug must configure the plug first");
+        }
+        // ConfigurePrime sends Configure to the plug, then Configure
+        // to the partner, with the same configuration VDO.
+        run_queued();
+        let conf_c =
+            DP_CONF_UFP_U_AS_UFP_D | (1 << 2) | dp_conf_set_pin_assign(1 << DP_PIN_ASSIGN_C);
+        if cable_ops.take() != vec![Call::Vdm(request(DP_CMD_CONFIGURE), vec![conf_c])]
+            || port_ops.take() != vec![Call::Vdm(request(DP_CMD_CONFIGURE), vec![conf_c])]
+        {
+            return Err("ConfigurePrime did not configure plug then partner");
+        }
+        Ok(())
+    })();
+    reset();
+    install_work_spawner(spawner);
+    match r {
+        Ok(()) => TestResult::Pass,
+        Err(e) => TestResult::Fail(e),
+    }
+}
+kernel_test_in!(
+    "drivers/usbpd/typec-displayport",
+    smoke_typec_displayport_plug_prime
 );
