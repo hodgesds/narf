@@ -9,11 +9,20 @@ GENETv5 driver (`drivers/net/bcmgenet.c`, itself derived from the
 Linux driver and tested on the Pi 4): all 256 RX and 256 TX DMA
 descriptors (which live in MMIO) are assigned to the default queue
 (16), RGMII/RGMII-RXID to the external GPHY, Clause-22 MDIO through
-`UMAC_MDIO_CMD`, polled RX/TX (interrupts are parsed from DT but not
-yet bound).
+`UMAC_MDIO_CMD`, and INTRL2 interrupt handling with a NAPI poll.
+Both DT interrupts bind masked (`IRQF_NO_AUTOEN`); both INTRL2
+instances are masked and cleared in bring-up, only the
+default-queue RX/TX DMA-done sources on INTRL2_0 are armed, and
+the GIC lines are unmasked last. The hard-IRQ handler masks the
+DMA-done bits and clears the latch, the NAPI pump polls under the
+shared softirq budget (with its deferral task) and re-arms the
+bits on completion. INTRL2_1 (priority queues) stays fully
+masked. If the INTRL2_0 line cannot be bound, the sources stay
+masked and the pump falls back to timed polling.
 
-Not yet: IRQ/NAPI datapath, multi-queue, checksum offload, WoL/EEE,
-loadable-module build, hardware validation. DMA buffers are
-allocated below 4 GiB and descriptor addresses are the buffers' DMA
-addresses identity-mapped, matching U-Boot on the BCM2711; a DT
-`dma-ranges` window that is not identity is not modelled.
+Not yet: multi-queue, checksum offload, WoL/EEE, link/MDIO
+interrupts (link is polled), loadable-module build, hardware
+validation. DMA buffers are allocated below 4 GiB and descriptor
+addresses are the buffers' DMA addresses identity-mapped,
+matching U-Boot on the BCM2711; a DT `dma-ranges` window that is
+not identity is not modelled.
