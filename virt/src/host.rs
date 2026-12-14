@@ -341,9 +341,10 @@ impl Vm {
                     Ok(0)
                 }
             }
-            KVM_GET_API_VERSION | KVM_CREATE_VM | KVM_RUN | KVM_GET_REGS | KVM_SET_REGS => {
-                Err(Errno::Einval)
-            }
+            KVM_GET_API_VERSION | KVM_CREATE_VM | KVM_RUN | KVM_GET_REGS | KVM_SET_REGS
+            | KVM_GET_SREGS | KVM_SET_SREGS | KVM_GET_FPU | KVM_SET_FPU | KVM_GET_XSAVE
+            | KVM_SET_XSAVE | KVM_GET_XCRS | KVM_SET_XCRS | KVM_GET_DEBUGREGS
+            | KVM_SET_DEBUGREGS => Err(Errno::Einval),
             _ => Err(Errno::Enotty),
         }
     }
@@ -421,6 +422,79 @@ impl Vm {
                 sregs.image.copy_from_slice(&buf[..KVM_SREGS_SIZE]);
                 sregs.validate()?;
                 vcpu.sregs = sregs;
+                Ok(0)
+            }
+            // vCPU state save/restore (slice 3, #3436):
+            // storage-model GET/SET like REGS/SREGS above.
+            // FPU is a view of the XSAVE legacy area, so the
+            // two pairs stay coherent. Caps for XSAVE/XCRS/
+            // DEBUGREGS answer 0 until the backend applies
+            // this state on guest entry (see vcpu.rs).
+            KVM_GET_FPU => {
+                let buf = buf.ok_or(Errno::Efault)?;
+                if buf.len() < KVM_FPU_SIZE {
+                    return Err(Errno::Efault);
+                }
+                vcpu.xsave.write_fpu(buf);
+                Ok(0)
+            }
+            KVM_SET_FPU => {
+                let buf = buf.ok_or(Errno::Efault)?;
+                if buf.len() < KVM_FPU_SIZE {
+                    return Err(Errno::Efault);
+                }
+                vcpu.xsave.set_fpu(buf);
+                Ok(0)
+            }
+            KVM_GET_XSAVE => {
+                let buf = buf.ok_or(Errno::Efault)?;
+                if buf.len() < KVM_XSAVE_SIZE {
+                    return Err(Errno::Efault);
+                }
+                // Fixed 4096-byte region only; the XSAVE2
+                // extra[] tail is not implemented (cap 0),
+                // so nothing past 4096 is written.
+                vcpu.xsave.write_to(buf);
+                Ok(0)
+            }
+            KVM_SET_XSAVE => {
+                let buf = buf.ok_or(Errno::Efault)?;
+                if buf.len() < KVM_XSAVE_SIZE {
+                    return Err(Errno::Efault);
+                }
+                vcpu.xsave.set_from(buf)?;
+                Ok(0)
+            }
+            KVM_GET_XCRS => {
+                let buf = buf.ok_or(Errno::Efault)?;
+                if buf.len() < KVM_XCRS_SIZE {
+                    return Err(Errno::Efault);
+                }
+                vcpu.xcrs.write_to(buf);
+                Ok(0)
+            }
+            KVM_SET_XCRS => {
+                let buf = buf.ok_or(Errno::Efault)?;
+                if buf.len() < KVM_XCRS_SIZE {
+                    return Err(Errno::Efault);
+                }
+                vcpu.xcrs.set_from(buf)?;
+                Ok(0)
+            }
+            KVM_GET_DEBUGREGS => {
+                let buf = buf.ok_or(Errno::Efault)?;
+                if buf.len() < KVM_DEBUGREGS_SIZE {
+                    return Err(Errno::Efault);
+                }
+                vcpu.debugregs.write_to(buf);
+                Ok(0)
+            }
+            KVM_SET_DEBUGREGS => {
+                let buf = buf.ok_or(Errno::Efault)?;
+                if buf.len() < KVM_DEBUGREGS_SIZE {
+                    return Err(Errno::Efault);
+                }
+                vcpu.debugregs.set_from(buf)?;
                 Ok(0)
             }
             KVM_GET_MSRS | KVM_SET_MSRS => {
@@ -592,6 +666,12 @@ impl KvmHost {
             // wiring, GSI routing delivery, coalesced MMIO, TSC
             // scaling applied by a backend, HLT exit delivery
             // (needs the execution loop), signal-MSI delivery.
+            // XSAVE/XCRS/DEBUGREGS ioctls round-trip stored
+            // state (slice 3) but the backend does not yet
+            // apply it on guest entry, and XSAVE2's extra[]
+            // tail is not stored at all: stored-but-not-applied
+            // answers 0, exactly like TSC_CONTROL above. These
+            // flip when backend entry sync lands.
             KVM_CAP_IRQCHIP
             | KVM_CAP_HLT
             | KVM_CAP_PIT
@@ -601,6 +681,10 @@ impl KvmHost {
             | KVM_CAP_IOEVENTFD
             | KVM_CAP_IOEVENTFD_NO_LENGTH
             | KVM_CAP_IRQFD_RESAMPLE
+            | KVM_CAP_DEBUGREGS
+            | KVM_CAP_XSAVE
+            | KVM_CAP_XCRS
+            | KVM_CAP_XSAVE2
             | KVM_CAP_TSC_CONTROL
             | KVM_CAP_GET_TSC_KHZ
             | KVM_CAP_SIGNAL_MSI => 0,
@@ -712,6 +796,14 @@ impl KvmHost {
             | KVM_SET_REGS
             | KVM_GET_SREGS
             | KVM_SET_SREGS
+            | KVM_GET_FPU
+            | KVM_SET_FPU
+            | KVM_GET_XSAVE
+            | KVM_SET_XSAVE
+            | KVM_GET_XCRS
+            | KVM_SET_XCRS
+            | KVM_GET_DEBUGREGS
+            | KVM_SET_DEBUGREGS
             | KVM_INTERRUPT
             | KVM_GET_MSRS
             | KVM_SET_MSRS
@@ -1141,6 +1233,168 @@ mod tests {
         );
         put_u32(&mut irq, 0, 0x41);
         assert_eq!(host.dispatch(fd, KVM_INTERRUPT, 0, Some(&mut irq)), Ok(0));
+    }
+
+    #[test]
+    fn vcpu_state_ioctls_round_trip() {
+        let (mut host, vm, vcpu) = host_with_vm_vcpu();
+        let fd = Fd::Vcpu { vm, vcpu };
+
+        // Fresh vCPU: architectural reset images.
+        let mut fpu = alloc::vec![0u8; KVM_FPU_SIZE];
+        host.dispatch(fd, KVM_GET_FPU, 0, Some(&mut fpu)).unwrap();
+        assert_eq!(u16::from_le_bytes([fpu[128], fpu[129]]), 0x037f); // fcw
+        assert_eq!(get_u32(&fpu, 408), 0x1f80); // mxcsr
+        let mut xcrs = alloc::vec![0u8; KVM_XCRS_SIZE];
+        host.dispatch(fd, KVM_GET_XCRS, 0, Some(&mut xcrs)).unwrap();
+        assert_eq!(get_u32(&xcrs, 0), 1); // nr_xcrs
+        assert_eq!(get_u32(&xcrs, 8), 0); // XCR0 index
+        assert_eq!(get_u64(&xcrs, 16), 1); // XCR0 reset value
+        let mut dbg = alloc::vec![0u8; KVM_DEBUGREGS_SIZE];
+        host.dispatch(fd, KVM_GET_DEBUGREGS, 0, Some(&mut dbg))
+            .unwrap();
+        assert_eq!(get_u64(&dbg, 32), 0xffff_0ff0); // dr6 reset
+        assert_eq!(get_u64(&dbg, 40), 0x400); // dr7 reset
+
+        // XSAVE round trip: pattern everywhere except the
+        // XSAVE header reserved bytes (528..576), which must
+        // stay zero. Bytes past the 4096 region are untouched
+        // (no XSAVE2 extra[] tail).
+        let mut xsave = alloc::vec![0u8; KVM_XSAVE_SIZE + 64];
+        for (i, b) in xsave[..KVM_XSAVE_SIZE].iter_mut().enumerate() {
+            *b = (i % 251) as u8;
+        }
+        for b in &mut xsave[528..576] {
+            *b = 0;
+        }
+        for b in &mut xsave[KVM_XSAVE_SIZE..] {
+            *b = 0xa5;
+        }
+        host.dispatch(fd, KVM_SET_XSAVE, 0, Some(&mut xsave))
+            .unwrap();
+        let mut xsave_out = alloc::vec![0xa5u8; KVM_XSAVE_SIZE + 64];
+        host.dispatch(fd, KVM_GET_XSAVE, 0, Some(&mut xsave_out))
+            .unwrap();
+        assert_eq!(xsave_out[..KVM_XSAVE_SIZE], xsave[..KVM_XSAVE_SIZE]);
+        assert!(xsave_out[KVM_XSAVE_SIZE..].iter().all(|&b| b == 0xa5));
+        // Nonzero header reserved bytes are EINVAL, and the
+        // stored image is unchanged by the refused SET.
+        xsave[528] = 1;
+        assert_eq!(
+            host.dispatch(fd, KVM_SET_XSAVE, 0, Some(&mut xsave)),
+            Err(Errno::Einval)
+        );
+        xsave[528] = 0;
+
+        // FPU is a view of the XSAVE legacy area: SET_FPU
+        // lands in the image, GET_FPU reads it back, and
+        // extended state past 512 survives SET_FPU.
+        let mut fpu_in = alloc::vec![0u8; KVM_FPU_SIZE];
+        for (i, b) in fpu_in.iter_mut().enumerate() {
+            *b = (i % 239) as u8;
+        }
+        fpu_in[133] = 0xff; // pad1 ignored
+        put_u32(&mut fpu_in, 412, 0xffff_ffff); // pad2 ignored
+        host.dispatch(fd, KVM_SET_FPU, 0, Some(&mut fpu_in))
+            .unwrap();
+        let mut fpu_out = alloc::vec![0u8; KVM_FPU_SIZE];
+        host.dispatch(fd, KVM_GET_FPU, 0, Some(&mut fpu_out))
+            .unwrap();
+        fpu_in[133] = 0;
+        put_u32(&mut fpu_in, 412, 0);
+        assert_eq!(fpu_out, fpu_in);
+        let mut xsave_out2 = alloc::vec![0u8; KVM_XSAVE_SIZE];
+        host.dispatch(fd, KVM_GET_XSAVE, 0, Some(&mut xsave_out2))
+            .unwrap();
+        assert_eq!(xsave_out2[512..], xsave[512..KVM_XSAVE_SIZE]);
+        // Legacy coherence: fcw/mxcsr/st/xmm in the image are
+        // the FPU values just installed.
+        assert_eq!(xsave_out2[0..2], fpu_in[128..130]);
+        assert_eq!(xsave_out2[24..28], fpu_in[408..412]);
+        assert_eq!(xsave_out2[32..160], fpu_in[0..128]);
+        assert_eq!(xsave_out2[160..416], fpu_in[152..408]);
+
+        // XCRS round trip at the 16-entry bound; 17 is
+        // EINVAL, nonzero flags are EINVAL, and a refused
+        // SET leaves the stored entries unchanged.
+        let mut xcrs_in = alloc::vec![0u8; KVM_XCRS_SIZE];
+        put_u32(&mut xcrs_in, 0, 16);
+        for i in 0..16 {
+            put_u32(&mut xcrs_in, 8 + i * 16, i as u32);
+            put_u64(&mut xcrs_in, 16 + i * 16, 0x1000 + i as u64);
+        }
+        host.dispatch(fd, KVM_SET_XCRS, 0, Some(&mut xcrs_in))
+            .unwrap();
+        let mut xcrs_out = alloc::vec![0u8; KVM_XCRS_SIZE];
+        host.dispatch(fd, KVM_GET_XCRS, 0, Some(&mut xcrs_out))
+            .unwrap();
+        assert_eq!(xcrs_out, xcrs_in);
+        put_u32(&mut xcrs_in, 0, 17);
+        assert_eq!(
+            host.dispatch(fd, KVM_SET_XCRS, 0, Some(&mut xcrs_in)),
+            Err(Errno::Einval)
+        );
+        put_u32(&mut xcrs_in, 0, 1);
+        put_u32(&mut xcrs_in, 4, 1); // flags
+        assert_eq!(
+            host.dispatch(fd, KVM_SET_XCRS, 0, Some(&mut xcrs_in)),
+            Err(Errno::Einval)
+        );
+        let mut xcrs_out2 = alloc::vec![0u8; KVM_XCRS_SIZE];
+        host.dispatch(fd, KVM_GET_XCRS, 0, Some(&mut xcrs_out2))
+            .unwrap();
+        assert_eq!(get_u32(&xcrs_out2, 0), 16);
+
+        // DEBUGREGS round trip; flags nonzero and dr6/dr7
+        // past 32 bits are EINVAL (Linux), reserved marshals
+        // back as zero.
+        let mut dbg_in = alloc::vec![0u8; KVM_DEBUGREGS_SIZE];
+        for i in 0..4 {
+            put_u64(&mut dbg_in, i * 8, 0xdead_0000 + i as u64);
+        }
+        put_u64(&mut dbg_in, 32, 0xffff_0ff1);
+        put_u64(&mut dbg_in, 40, 0x400 | 0x1);
+        put_u64(&mut dbg_in, 56, 0xffff_ffff); // reserved ignored
+        host.dispatch(fd, KVM_SET_DEBUGREGS, 0, Some(&mut dbg_in))
+            .unwrap();
+        let mut dbg_out = alloc::vec![0u8; KVM_DEBUGREGS_SIZE];
+        host.dispatch(fd, KVM_GET_DEBUGREGS, 0, Some(&mut dbg_out))
+            .unwrap();
+        put_u64(&mut dbg_in, 56, 0);
+        assert_eq!(dbg_out, dbg_in);
+        put_u64(&mut dbg_in, 48, 1); // flags must be cleared
+        assert_eq!(
+            host.dispatch(fd, KVM_SET_DEBUGREGS, 0, Some(&mut dbg_in)),
+            Err(Errno::Einval)
+        );
+        put_u64(&mut dbg_in, 48, 0);
+        put_u64(&mut dbg_in, 40, 1 << 32); // dr7 past 32 bits
+        assert_eq!(
+            host.dispatch(fd, KVM_SET_DEBUGREGS, 0, Some(&mut dbg_in)),
+            Err(Errno::Einval)
+        );
+
+        // Short buffers are EFAULT; wrong fd kind is EINVAL.
+        let mut short = [0u8; 8];
+        assert_eq!(
+            host.dispatch(fd, KVM_GET_XSAVE, 0, Some(&mut short)),
+            Err(Errno::Efault)
+        );
+        assert_eq!(
+            host.dispatch(Fd::Vm(vm), KVM_GET_XSAVE, 0, Some(&mut xsave_out)),
+            Err(Errno::Einval)
+        );
+        assert_eq!(
+            host.dispatch(Fd::System, KVM_GET_FPU, 0, Some(&mut fpu_out)),
+            Err(Errno::Einval)
+        );
+
+        // Stored-but-not-applied: caps answer 0 until the
+        // backend applies this state on guest entry.
+        assert_eq!(host.check_extension(KVM_CAP_XSAVE, None), 0);
+        assert_eq!(host.check_extension(KVM_CAP_XCRS, None), 0);
+        assert_eq!(host.check_extension(KVM_CAP_DEBUGREGS, None), 0);
+        assert_eq!(host.check_extension(KVM_CAP_XSAVE2, None), 0);
     }
 
     #[test]

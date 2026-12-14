@@ -27,7 +27,9 @@
 //!   memslot.
 //! - [`vcpu`]: vCPU thread model (scheduler task mode bit,
 //!   forced-exit flag, HLT wait queue), `kvm_run` exit
-//!   marshalling, regs/sregs storage, default-deny MSRs,
+//!   marshalling, regs/sregs/FPU/XSAVE/XCRS/debugregs
+//!   storage (state save/restore; caps stay 0 until the
+//!   backend applies it on entry), default-deny MSRs,
 //!   CPUID2 filtering. Execution is behind
 //!   [`vcpu::VcpuBackend`]; with no backend, `KVM_RUN` is
 //!   `ENOSYS` + `FAIL_ENTRY`.

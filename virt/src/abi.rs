@@ -52,6 +52,20 @@ pub const KVM_USERSPACE_MEMORY_REGION_SIZE: usize = 32;
 pub const KVM_REGS_SIZE: usize = 144;
 pub const KVM_SREGS_SIZE: usize = 312;
 pub const KVM_RUN_SIZE: usize = 2352;
+// Wire sizes of the vCPU state structs below (probe-verified
+// against the system UAPI headers, 2026-12-14: `sizeof` /
+// `offsetof` / ioctl-number probe over `linux/kvm.h` +
+// `asm/kvm.h`). `kvm_xsave` is the fixed 4096-byte
+// `region[1024]`; the flexible `extra[]` tail is only
+// reachable via `KVM_CAP_XSAVE2` / `KVM_GET_XSAVE2`, which
+// this host does not implement (cap answers 0), so no byte
+// past 4096 is ever read or written by GET/SET_XSAVE here.
+pub const KVM_FPU_SIZE: usize = 416;
+pub const KVM_DEBUGREGS_SIZE: usize = 128;
+pub const KVM_XSAVE_SIZE: usize = 4096;
+pub const KVM_XCRS_SIZE: usize = 392;
+/// `KVM_MAX_XCRS` (`asm/kvm.h`): entries in `kvm_xcrs.xcrs`.
+pub const KVM_MAX_XCRS: usize = 16;
 
 // System ioctls (on the /dev/kvm fd).
 pub const KVM_GET_API_VERSION: u32 = io(0x00);
@@ -86,11 +100,23 @@ pub const KVM_SET_SREGS: u32 = iow(0x84, KVM_SREGS_SIZE as u32);
 pub const KVM_INTERRUPT: u32 = iow(0x86, 4);
 pub const KVM_GET_MSRS: u32 = iowr(0x88, 8);
 pub const KVM_SET_MSRS: u32 = iow(0x89, 8);
+pub const KVM_GET_FPU: u32 = ior(0x8c, KVM_FPU_SIZE as u32);
+pub const KVM_SET_FPU: u32 = iow(0x8d, KVM_FPU_SIZE as u32);
 pub const KVM_SET_CPUID2: u32 = iow(0x90, 8);
 pub const KVM_GET_CPUID2: u32 = iowr(0x91, 8);
 pub const KVM_GET_MP_STATE: u32 = ior(0x98, 4);
 pub const KVM_SET_MP_STATE: u32 = iow(0x99, 4);
 pub const KVM_NMI: u32 = io(0x9a);
+// Note the nr-byte overlap with the VM-fd TSC ioctls above:
+// KVM_SET_DEBUGREGS is _IOW(0xa2, 128) on a vCPU fd while
+// KVM_SET_TSC_KHZ is _IO(0xa2) — distinct encodings, as in
+// Linux, so dispatch matches on the full ioctl number.
+pub const KVM_GET_DEBUGREGS: u32 = ior(0xa1, KVM_DEBUGREGS_SIZE as u32);
+pub const KVM_SET_DEBUGREGS: u32 = iow(0xa2, KVM_DEBUGREGS_SIZE as u32);
+pub const KVM_GET_XSAVE: u32 = ior(0xa4, KVM_XSAVE_SIZE as u32);
+pub const KVM_SET_XSAVE: u32 = iow(0xa5, KVM_XSAVE_SIZE as u32);
+pub const KVM_GET_XCRS: u32 = ior(0xa6, KVM_XCRS_SIZE as u32);
+pub const KVM_SET_XCRS: u32 = iow(0xa7, KVM_XCRS_SIZE as u32);
 
 // Capability ids for KVM_CHECK_EXTENSION (api.rst §4.4). Only the
 // ids this lane reasons about are named; anything else answers 0.
@@ -110,6 +136,9 @@ pub const KVM_CAP_IRQ_ROUTING: u32 = 25;
 pub const KVM_CAP_IRQFD: u32 = 32;
 pub const KVM_CAP_IOEVENTFD: u32 = 36;
 pub const KVM_CAP_ADJUST_CLOCK: u32 = 39;
+pub const KVM_CAP_DEBUGREGS: u32 = 50;
+pub const KVM_CAP_XSAVE: u32 = 55;
+pub const KVM_CAP_XCRS: u32 = 56;
 pub const KVM_CAP_TSC_CONTROL: u32 = 60;
 pub const KVM_CAP_GET_TSC_KHZ: u32 = 61;
 pub const KVM_CAP_MAX_VCPUS: u32 = 66;
@@ -118,6 +147,7 @@ pub const KVM_CAP_READONLY_MEM: u32 = 81;
 pub const KVM_CAP_IRQFD_RESAMPLE: u32 = 82;
 pub const KVM_CAP_IOEVENTFD_NO_LENGTH: u32 = 100;
 pub const KVM_CAP_CHECK_EXTENSION_VM: u32 = 105;
+pub const KVM_CAP_XSAVE2: u32 = 208;
 
 // `kvm_userspace_memory_region.flags` bits.
 pub const KVM_MEM_LOG_DIRTY_PAGES: u32 = 1 << 0;
@@ -318,6 +348,107 @@ pub struct KvmMpState {
     pub mp_state: u32,
 }
 
+/// `struct kvm_fpu` (416 bytes, `asm/kvm.h`): the legacy
+/// x87/SSE view of the vCPU FPU state. Field offsets
+/// (probe-verified): fpr 0, fcw 128, fsw 130, ftwx 132,
+/// pad1 133, last_opcode 134, last_ip 136, last_dp 144,
+/// xmm 152, mxcsr 408, pad2 412. `ftwx` is in FXSAVE
+/// (compressed) format, as the Linux header notes.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+#[repr(C)]
+pub struct KvmFpu {
+    pub fpr: [[u8; 16]; 8],
+    pub fcw: u16,
+    pub fsw: u16,
+    pub ftwx: u8,
+    pub pad1: u8,
+    pub last_opcode: u16,
+    pub last_ip: u64,
+    pub last_dp: u64,
+    pub xmm: [[u8; 16]; 16],
+    pub mxcsr: u32,
+    pub pad2: u32,
+}
+
+impl Default for KvmFpu {
+    fn default() -> Self {
+        Self {
+            fpr: [[0; 16]; 8],
+            fcw: 0,
+            fsw: 0,
+            ftwx: 0,
+            pad1: 0,
+            last_opcode: 0,
+            last_ip: 0,
+            last_dp: 0,
+            xmm: [[0; 16]; 16],
+            mxcsr: 0,
+            pad2: 0,
+        }
+    }
+}
+
+/// `struct kvm_debugregs` (128 bytes, `asm/kvm.h`): db 0,
+/// dr6 32, dr7 40, flags 48, reserved 56. The flags field
+/// is unused and must be cleared on SET (api.rst §4.34).
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
+#[repr(C)]
+pub struct KvmDebugregs {
+    pub db: [u64; 4],
+    pub dr6: u64,
+    pub dr7: u64,
+    pub flags: u64,
+    pub reserved: [u64; 9],
+}
+
+/// `struct kvm_xsave` (4096 bytes, `asm/kvm.h`): the fixed
+/// `region[1024]` only. The flexible `extra[]` tail belongs
+/// to `KVM_CAP_XSAVE2`, which is not implemented here.
+// NOTE: manual Default — array Default is capped at 32
+// elements on the pinned toolchain.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+#[repr(C)]
+pub struct KvmXsave {
+    pub region: [u32; 1024],
+}
+
+impl Default for KvmXsave {
+    fn default() -> Self {
+        Self { region: [0; 1024] }
+    }
+}
+
+/// `struct kvm_xcr` (16 bytes, `asm/kvm.h`).
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
+#[repr(C)]
+pub struct KvmXcr {
+    pub xcr: u32,
+    pub reserved: u32,
+    pub value: u64,
+}
+
+/// `struct kvm_xcrs` (392 bytes, `asm/kvm.h`): nr_xcrs 0,
+/// flags 4, xcrs 8 (16 entries), padding 264.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+#[repr(C)]
+pub struct KvmXcrs {
+    pub nr_xcrs: u32,
+    pub flags: u32,
+    pub xcrs: [KvmXcr; KVM_MAX_XCRS],
+    pub padding: [u64; 16],
+}
+
+impl Default for KvmXcrs {
+    fn default() -> Self {
+        Self {
+            nr_xcrs: 0,
+            flags: 0,
+            xcrs: [KvmXcr::default(); KVM_MAX_XCRS],
+            padding: [0; 16],
+        }
+    }
+}
+
 // Layout + ioctl-number fixtures, probe-verified against the
 // system UAPI headers (see module header).
 const _: () = {
@@ -331,6 +462,20 @@ const _: () = {
     assert!(core::mem::size_of::<KvmIrqLevel>() == 8);
     assert!(core::mem::size_of::<KvmMsi>() == 32);
     assert!(core::mem::size_of::<KvmMpState>() == 4);
+    assert!(core::mem::size_of::<KvmFpu>() == KVM_FPU_SIZE);
+    assert!(core::mem::offset_of!(KvmFpu, fcw) == 128);
+    assert!(core::mem::offset_of!(KvmFpu, last_ip) == 136);
+    assert!(core::mem::offset_of!(KvmFpu, xmm) == 152);
+    assert!(core::mem::offset_of!(KvmFpu, mxcsr) == 408);
+    assert!(core::mem::size_of::<KvmDebugregs>() == KVM_DEBUGREGS_SIZE);
+    assert!(core::mem::offset_of!(KvmDebugregs, dr6) == 32);
+    assert!(core::mem::offset_of!(KvmDebugregs, flags) == 48);
+    assert!(core::mem::offset_of!(KvmDebugregs, reserved) == 56);
+    assert!(core::mem::size_of::<KvmXsave>() == KVM_XSAVE_SIZE);
+    assert!(core::mem::size_of::<KvmXcr>() == 16);
+    assert!(core::mem::size_of::<KvmXcrs>() == KVM_XCRS_SIZE);
+    assert!(core::mem::offset_of!(KvmXcrs, xcrs) == 8);
+    assert!(core::mem::offset_of!(KvmXcrs, padding) == 264);
     assert!(KVM_GET_API_VERSION == 0xAE00);
     assert!(KVM_CREATE_VM == 0xAE01);
     assert!(KVM_GET_MSR_INDEX_LIST == 0xC004_AE02);
@@ -357,11 +502,19 @@ const _: () = {
     assert!(KVM_INTERRUPT == 0x4004_AE86);
     assert!(KVM_GET_MSRS == 0xC008_AE88);
     assert!(KVM_SET_MSRS == 0x4008_AE89);
+    assert!(KVM_GET_FPU == 0x81A0_AE8C);
+    assert!(KVM_SET_FPU == 0x41A0_AE8D);
     assert!(KVM_SET_CPUID2 == 0x4008_AE90);
     assert!(KVM_GET_CPUID2 == 0xC008_AE91);
     assert!(KVM_GET_MP_STATE == 0x8004_AE98);
     assert!(KVM_SET_MP_STATE == 0x4004_AE99);
     assert!(KVM_NMI == 0xAE9A);
+    assert!(KVM_GET_DEBUGREGS == 0x8080_AEA1);
+    assert!(KVM_SET_DEBUGREGS == 0x4080_AEA2);
+    assert!(KVM_GET_XSAVE == 0x9000_AEA4);
+    assert!(KVM_SET_XSAVE == 0x5000_AEA5);
+    assert!(KVM_GET_XCRS == 0x8188_AEA6);
+    assert!(KVM_SET_XCRS == 0x4188_AEA7);
 };
 
 /// Errnos dispatch returns, as positive values; the chardev
