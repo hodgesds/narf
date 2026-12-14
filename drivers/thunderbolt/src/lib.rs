@@ -57,6 +57,8 @@ mod ring;
 #[cfg(feature = "builtin")]
 mod runtime;
 #[cfg(feature = "builtin")]
+pub mod security;
+#[cfg(feature = "builtin")]
 pub mod switch;
 #[cfg(feature = "builtin")]
 pub mod sysfs;
