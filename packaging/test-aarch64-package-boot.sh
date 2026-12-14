@@ -87,15 +87,26 @@ NARF_UEFI_ALLOW_NON_ESP=1 \
     --esp "$tmp/esp" --no-manager-hooks --quiet
 cp "$tmp/esp/EFI/NARF/narf.efi" "$tmp/esp/EFI/BOOT/BOOTAA64.EFI"
 
-truncate -s 160M "$tmp/esp.img"
-sfdisk "$tmp/esp.img" >/dev/null <<'EOF'
+# Size the ESP from what goes on it: the debug smoke loader embeds the whole
+# kernel and has outgrown a fixed 160 MiB image ("Disk full" from mcopy).
+# Content plus a quarter and 32 MiB for FAT tables and cluster slack, never
+# below the old 160 MiB. The image adds 1 MiB in front of the partition and
+# 1 MiB behind it for the backup GPT.
+esp_kib=$(du -sk --apparent-size "$tmp/esp" | cut -f1)
+esp_mib=$((esp_kib * 5 / 4 / 1024 + 32))
+if ((esp_mib < 160)); then
+    esp_mib=160
+fi
+esp_sectors=$((esp_mib * 2048))
+truncate -s "$((esp_mib + 2))M" "$tmp/esp.img"
+sfdisk "$tmp/esp.img" >/dev/null <<EOF
 label: gpt
 unit: sectors
 first-lba: 2048
 
-start=2048, size=325599, type=C12A7328-F81F-11D2-BA4B-00A0C93EC93B
+start=2048, size=$esp_sectors, type=C12A7328-F81F-11D2-BA4B-00A0C93EC93B
 EOF
-mformat -i "$tmp/esp.img@@1048576" -T 325599 -F -v NARF_AA64 ::
+mformat -i "$tmp/esp.img@@1048576" -T "$esp_sectors" -F -v NARF_AA64 ::
 mcopy -s -i "$tmp/esp.img@@1048576" "$tmp/esp/EFI" ::/
 mcopy -s -i "$tmp/esp.img@@1048576" "$tmp/esp/loader" ::/
 
