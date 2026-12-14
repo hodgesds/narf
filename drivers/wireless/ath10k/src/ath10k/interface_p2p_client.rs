@@ -95,6 +95,11 @@ impl Native {
     /// `NEW_INTERFACE` for iftype 8 on the home netdev. The netdev is
     /// published now; its worker creates the vdev, and until then the
     /// station paths are `Busy`.
+    // Outlined: inlined into `new_virtual_interface` beside the sibling
+    // P2P constructor, the two branches' frames summed past the 8 KiB
+    // stack-frame budget (8264 bytes, run 49296168387). Each branch
+    // alone fits with margin; NEW_INTERFACE is not a fast path.
+    #[inline(never)]
     pub(super) fn new_p2p_client(
         &self,
         name: &str,
