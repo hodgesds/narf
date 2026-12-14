@@ -955,13 +955,14 @@ static NAVI33_FW: &[FwEntry] = &[
 ///
 /// Matched by name because `FwEntry` carries no ucode id — the names are
 /// Linux's own `MODULE_FIRMWARE` strings and a `_rlc.bin` suffix identifies
-/// the blob across every family in this file. The one exception is the
-/// kicker RLC (`gc_11_0_0_rlc_kicker.bin` in `NAVI31_W7900D_FW`), which
-/// this does not match — harmless, because the only caller gates on
-/// `autoload`, which is Phoenix/Strix-only, and no Phoenix/Strix table
-/// carries a kicker RLC.
+/// the blob across every family in this file, plus the kicker RLC
+/// (`gc_11_0_0_rlc_kicker.bin` in `NAVI31_W7900D_FW`, Linux's
+/// `amdgpu_is_kicker_fw` variant): it is the same RLC_G upload and must
+/// trigger the same autoload once RDNA3 discrete joins the autoload
+/// families. `gc_11_0_0_rlc_1.bin` (rev 0xCE) is not tabled anywhere
+/// and deliberately does not match.
 fn is_rlc_blob(name: &str) -> bool {
-    name.ends_with("_rlc.bin")
+    name.ends_with("_rlc.bin") || name.ends_with("_rlc_kicker.bin")
 }
 
 /// Strix Point — GFX **11.5.0**, DCN **3.5**, PSP **14.0.0**, SDMA 6.1.0,
@@ -4672,6 +4673,15 @@ mod navi22_ownership_tests {
         "drivers/gpu/amdgpu/navi48",
         navi48_boot_claim_excludes_legacy_access_and_wrong_owner
     );
+
+    fn rlc_blob_match_covers_kicker_not_rlc1() -> TestResult {
+        assert!(is_rlc_blob("amdgpu/gc_11_0_0_rlc.bin"));
+        assert!(is_rlc_blob("amdgpu/gc_11_0_0_rlc_kicker.bin"));
+        assert!(!is_rlc_blob("amdgpu/gc_11_0_0_rlc_1.bin"));
+        assert!(!is_rlc_blob("amdgpu/gc_11_0_0_mes1.bin"));
+        TestResult::Pass
+    }
+    kernel_test_in!("drivers/gpu/amdgpu", rlc_blob_match_covers_kicker_not_rlc1);
 
     fn navi22_boot_claim_excludes_legacy_access_and_suspend() -> TestResult {
         if is_probed() {
