@@ -16,8 +16,12 @@
 //! `discard`, `barrier=1` are ext4's), and `systemd-remount-fs` remounts `/`
 //! with them on every boot.
 //!
-//! LINUX-GAP: the tuning parameters are accepted and not modelled — NARF's
+//! LINUX-GAP: most tuning parameters are accepted and not modelled — NARF's
 //! ext driver has no commit timer, discard, delalloc or quota to adjust.
+//! The durability policies are the exception: `errors=` and `data_err=`
+//! are parsed ([`parse_policy`]), stored on the volume, consulted by
+//! `fs_error` and the journal commit, and rendered by `show_options`, so
+//! accepting them is not a silent lie.
 //! The ones Linux refuses on a remount (`ext4_parse_param` /
 //! `ext4_check_opt_consistency`: "Cannot specify journal on remount",
 //! "Cannot change data mode on remount", "can't change dax mount option
@@ -25,6 +29,84 @@
 //! mounts with (internal journal, `data=ordered`, no DAX policy).
 
 use narf_filesystem::FsError;
+
+use crate::superblock::{EXT4_ERRORS_PANIC, EXT4_ERRORS_RO};
+
+/// `errors=continue|panic|remount-ro` (`EXT4_MOUNT_ERRORS_*`): what
+/// `ext4_handle_error` does after recording a filesystem error. The
+/// mount option overrides the superblock's `s_errors`; without one the
+/// policy is `s_errors` itself, as `ext4_fill_super` seeds it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ErrorsPolicy {
+    Continue,
+    RemountRo,
+    Panic,
+}
+
+impl ErrorsPolicy {
+    /// The policy `s_errors` names; anything but panic/remount-ro is
+    /// continue, as in `ext4_fill_super`'s switch.
+    pub fn from_superblock(s_errors: u16) -> Self {
+        match s_errors {
+            EXT4_ERRORS_PANIC => Self::Panic,
+            EXT4_ERRORS_RO => Self::RemountRo,
+            _ => Self::Continue,
+        }
+    }
+
+    /// The `errors=` value, as `ext4_show_options` prints it.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Continue => "continue",
+            Self::RemountRo => "remount-ro",
+            Self::Panic => "panic",
+        }
+    }
+
+    pub(crate) fn code(self) -> u8 {
+        match self {
+            Self::Continue => 0,
+            Self::RemountRo => 1,
+            Self::Panic => 2,
+        }
+    }
+
+    pub(crate) fn from_code(code: u8) -> Self {
+        match code {
+            1 => Self::RemountRo,
+            2 => Self::Panic,
+            _ => Self::Continue,
+        }
+    }
+}
+
+/// The durability policies an option string names, if it names them:
+/// `errors=` and `data_err=abort|ignore` (`EXT4_MOUNT_DATA_ERR_ABORT`).
+/// `None` leaves the volume's current policy (at mount: the `s_errors`
+/// default for `errors=`, `data_err=ignore`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct PolicyOptions {
+    pub errors: Option<ErrorsPolicy>,
+    pub data_err_abort: Option<bool>,
+}
+
+/// Extract the policies from an option string [`validate_remount`] has
+/// already accepted. A repeated key's last value wins, as Linux's
+/// sequential `ext4_parse_param` leaves it.
+pub fn parse_policy(options: &str) -> PolicyOptions {
+    let mut policy = PolicyOptions::default();
+    for item in options.split(',') {
+        match item {
+            "errors=continue" => policy.errors = Some(ErrorsPolicy::Continue),
+            "errors=remount-ro" => policy.errors = Some(ErrorsPolicy::RemountRo),
+            "errors=panic" => policy.errors = Some(ErrorsPolicy::Panic),
+            "data_err=abort" => policy.data_err_abort = Some(true),
+            "data_err=ignore" => policy.data_err_abort = Some(false),
+            _ => {}
+        }
+    }
+    policy
+}
 
 /// How a parameter takes its value (`include/linux/fs_parser.h`).
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -256,3 +338,44 @@ fn smoke_ext4_remount_refuses_like_linux() -> TestResult {
     TestResult::Pass
 }
 kernel_test_in!("drivers/fs/ext2", smoke_ext4_remount_refuses_like_linux);
+
+/// `parse_policy` extracts exactly the durability policies, last value
+/// winning, and leaves everything else (including `ro`/`rw`) alone.
+fn smoke_ext4_parse_policy_extracts_errors_and_data_err() -> TestResult {
+    let cases = [
+        ("", None, None),
+        ("commit=60,discard", None, None),
+        (
+            "errors=remount-ro,data_err=abort",
+            Some(ErrorsPolicy::RemountRo),
+            Some(true),
+        ),
+        (
+            "errors=panic,errors=continue,data_err=abort,data_err=ignore",
+            Some(ErrorsPolicy::Continue),
+            Some(false),
+        ),
+        ("ro,errors=panic,rw", Some(ErrorsPolicy::Panic), None),
+    ];
+    for (line, errors, data_err_abort) in cases {
+        let policy = parse_policy(line);
+        if policy.errors != errors || policy.data_err_abort != data_err_abort {
+            return TestResult::Fail("parse_policy extracted the wrong durability policy");
+        }
+    }
+    // The `s_errors` seeding: only the two named values stop writes.
+    if ErrorsPolicy::from_superblock(crate::superblock::EXT4_ERRORS_RO) != ErrorsPolicy::RemountRo
+        || ErrorsPolicy::from_superblock(crate::superblock::EXT4_ERRORS_PANIC)
+            != ErrorsPolicy::Panic
+        || ErrorsPolicy::from_superblock(crate::superblock::EXT4_ERRORS_CONTINUE)
+            != ErrorsPolicy::Continue
+        || ErrorsPolicy::from_superblock(0) != ErrorsPolicy::Continue
+    {
+        return TestResult::Fail("s_errors seeding differs from ext4_fill_super");
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "drivers/fs/ext2",
+    smoke_ext4_parse_policy_extracts_errors_and_data_err
+);

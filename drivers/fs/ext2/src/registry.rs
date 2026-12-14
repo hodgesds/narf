@@ -21,6 +21,7 @@ use narf_driver_runtime::DomainId;
 use narf_filesystem::FsError;
 use narf_lib::sync::IrqSafeSpinLock;
 
+use crate::mount_opts::PolicyOptions;
 use crate::volume::Ext2Volume;
 
 type Volume = Ext2Volume<SyncBlock>;
@@ -41,10 +42,17 @@ fn live(key: usize) -> Option<Arc<Volume>> {
         .and_then(|(_, weak)| weak.upgrade())
 }
 
-fn share(existing: Arc<Volume>, read_only: bool) -> Result<Arc<Volume>, FsError> {
+fn share(
+    existing: Arc<Volume>,
+    read_only: bool,
+    policy: PolicyOptions,
+) -> Result<Arc<Volume>, FsError> {
     if existing.is_read_only() != read_only {
         return Err(FsError::Busy);
     }
+    // The shared superblock is the one the new mount will write through,
+    // so the policies it named are the ones that must be in force.
+    existing.apply_policy(policy);
     Ok(existing)
 }
 
@@ -52,20 +60,22 @@ fn share(existing: Arc<Volume>, read_only: bool) -> Result<Arc<Volume>, FsError>
 /// `read_only` is what the caller asked for; a refused read-write request
 /// is the caller's to report (the named `ext4` constructor does).
 pub fn mount(dev: Arc<dyn BlockDeviceSync>, read_only: bool) -> Result<Arc<Volume>, FsError> {
-    mount_with_options(dev, read_only, false)
+    mount_with_options(dev, read_only, false, PolicyOptions::default())
 }
 
-/// [`mount`] with ext4's `noload`: the journal is not loaded (see
-/// [`Volume::mount_with_options`]). An already-mounted volume is shared
-/// as it is.
+/// [`mount`] with ext4's `noload` and the `errors=` / `data_err=`
+/// policies the mount named: the journal is not loaded under `noload`
+/// (see [`Volume::mount_with_options`]). An already-mounted volume is
+/// shared, with the named policies applied to it.
 pub fn mount_with_options(
     dev: Arc<dyn BlockDeviceSync>,
     read_only: bool,
     noload: bool,
+    policy: PolicyOptions,
 ) -> Result<Arc<Volume>, FsError> {
     let key = device_key(&dev);
     if let Some(existing) = live(key) {
-        return share(existing, read_only);
+        return share(existing, read_only, policy);
     }
     let async_dev = SyncBlock::new(dev);
     let volume = narf_filesystem::fs_registry::mount_wait(Volume::mount_with_options(
@@ -73,6 +83,7 @@ pub fn mount_with_options(
         DomainId::DRIVER_0,
         read_only,
         noload,
+        policy,
     ))?;
     let mut mounted = MOUNTED.lock();
     mounted.retain(|(_, weak)| weak.strong_count() > 0);
@@ -84,7 +95,7 @@ pub fn mount_with_options(
         .and_then(|(_, weak)| weak.upgrade())
     {
         drop(mounted);
-        return share(existing, read_only);
+        return share(existing, read_only, policy);
     }
     mounted.push((key, Arc::downgrade(&volume)));
     Ok(volume)

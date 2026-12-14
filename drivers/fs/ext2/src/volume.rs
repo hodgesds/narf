@@ -371,6 +371,14 @@ pub struct Ext2Volume<B: BlockDevice + 'static> {
     /// remount read-only. Cleared only by a remount read-write that passes
     /// the gate again.
     read_only: core::sync::atomic::AtomicBool,
+    /// `errors=` in force (`mount_opts::ErrorsPolicy::code`): seeded from
+    /// `s_errors` at mount, overridden by a mount/remount option, and
+    /// consulted by `fs_error`. Stored like `read_only` so a remount can
+    /// change it under live operations.
+    errors_policy: core::sync::atomic::AtomicU8,
+    /// `data_err=abort` in force: a failed ordered-data write at journal
+    /// commit aborts the journal instead of committing (`jbd.rs`).
+    data_err_abort: core::sync::atomic::AtomicBool,
     /// The gate rules this mount was made under.
     profile: sb_state::GateProfile,
     /// Why the gate refused a read-write mount, if it did.
@@ -718,7 +726,7 @@ impl<B: BlockDevice + 'static> Ext2Volume<B> {
     /// A device that reports [`BlockDevice::is_read_only`] is mounted as by
     /// [`Self::mount_read_only`].
     pub async fn mount(device: Arc<B>, domain: DomainId) -> Result<Arc<Self>, FsError> {
-        Self::mount_with(device, domain, false, false).await
+        Self::mount_with(device, domain, false, false, Default::default()).await
     }
 
     /// Mount read-only (`MS_RDONLY`). Every later write is refused with
@@ -729,21 +737,24 @@ impl<B: BlockDevice + 'static> Ext2Volume<B> {
     /// `RECOVER` cleared. On a device that cannot be written that recovery
     /// fails the mount with EROFS instead, and nothing is written at all.
     pub async fn mount_read_only(device: Arc<B>, domain: DomainId) -> Result<Arc<Self>, FsError> {
-        Self::mount_with(device, domain, true, false).await
+        Self::mount_with(device, domain, true, false, Default::default()).await
     }
 
-    /// Mount with ext4's `ro` and `noload` (`norecovery`) options. With
-    /// `noload` the journal is not loaded: a read-only mount then sees the
-    /// filesystem as it is on disk, without the transactions still in the
-    /// log, and a read-write mount of a filesystem that needs recovery is
-    /// refused (`ext4_fill_super`, EINVAL).
+    /// Mount with ext4's `ro` and `noload` (`norecovery`) options and the
+    /// `errors=` / `data_err=` durability policies the mount named
+    /// ([`super::mount_opts::parse_policy`]). With `noload` the journal is
+    /// not loaded: a read-only mount then sees the filesystem as it is on
+    /// disk, without the transactions still in the log, and a read-write
+    /// mount of a filesystem that needs recovery is refused
+    /// (`ext4_fill_super`, EINVAL).
     pub async fn mount_with_options(
         device: Arc<B>,
         domain: DomainId,
         read_only: bool,
         noload: bool,
+        policy: super::mount_opts::PolicyOptions,
     ) -> Result<Arc<Self>, FsError> {
-        Self::mount_with(device, domain, read_only, noload).await
+        Self::mount_with(device, domain, read_only, noload, policy).await
     }
 
     /// The superblock (its bytes and parse) and the group descriptors, each
@@ -828,6 +839,7 @@ impl<B: BlockDevice + 'static> Ext2Volume<B> {
         domain: DomainId,
         read_only_requested: bool,
         noload: bool,
+        policy: super::mount_opts::PolicyOptions,
     ) -> Result<Arc<Self>, FsError> {
         let read_only_requested = read_only_requested || device.is_read_only();
         let lbs = device.logical_block_size() as usize;
@@ -921,6 +933,12 @@ impl<B: BlockDevice + 'static> Ext2Volume<B> {
         }
         let read_only = read_only_requested || refusal.is_some();
 
+        // `ext4_fill_super`: `errors=` defaults to `s_errors`, `data_err=`
+        // to ignore; a mount option overrides either.
+        let errors_policy = policy
+            .errors
+            .unwrap_or_else(|| super::mount_opts::ErrorsPolicy::from_superblock(superblock.errors));
+        let data_err_abort = policy.data_err_abort.unwrap_or(false);
         let block_size = superblock.block_size() as usize;
         let page_cache = Arc::new(PageCache::new());
         let dev = narf_filesystem::inode_id::alloc_anon_dev();
@@ -949,6 +967,8 @@ impl<B: BlockDevice + 'static> Ext2Volume<B> {
             allocation_lock: Mutex::new(()),
             root_inode: IrqSafeSpinLock::new(None),
             read_only: core::sync::atomic::AtomicBool::new(read_only),
+            errors_policy: core::sync::atomic::AtomicU8::new(errors_policy.code()),
+            data_err_abort: core::sync::atomic::AtomicBool::new(data_err_abort),
             profile,
             refusal,
             mount_state: superblock.state,
@@ -1854,12 +1874,20 @@ impl<B: BlockDevice + 'static> Ext2Volume<B> {
     /// ordered list, so a committed block map never points at blocks whose
     /// data is still only in memory. Called by the commit; the caller holds
     /// `inode_update_lock`. A write error is recorded on the inode's mapping
-    /// and reported by its next `fsync` (ext4's default `data_err=ignore`).
-    pub(crate) async fn write_ordered_data(&self) {
+    /// and reported by its next `fsync`, and also returned here: under
+    /// `data_err=ignore` (the default) the commit proceeds anyway, under
+    /// `data_err=abort` it aborts the journal instead (`jbd.rs`).
+    pub(crate) async fn write_ordered_data(&self) -> Result<(), FsError> {
         let nodes = core::mem::take(&mut *self.ordered.lock());
+        let mut result = Ok(());
         for node in nodes.iter().filter_map(Weak::upgrade) {
-            node.write_ordered_data().await;
+            if let Err(error) = node.write_ordered_data().await {
+                if result.is_ok() {
+                    result = Err(error);
+                }
+            }
         }
+        result
     }
 
     /// Whether a live node holds an inode whose last link is gone (Linux's
@@ -3636,9 +3664,23 @@ impl<B: BlockDevice + 'static> FsInstance for Ext2Volume<B> {
     }
 
     /// `ext4_reconfigure`, after the VFS took its own keys out. See
-    /// [`super::mount_opts::validate_remount`].
+    /// [`super::mount_opts::validate_remount`]. The durability policies
+    /// it names take effect at once.
     fn reconfigure(&self, options: &str) -> Result<(), FsError> {
-        super::mount_opts::validate_remount(options)
+        super::mount_opts::validate_remount(options)?;
+        self.apply_policy(super::mount_opts::parse_policy(options));
+        Ok(())
+    }
+
+    /// `ext4_show_options` for the policies this driver models: the
+    /// `errors=` in force (always, as Linux prints it) and
+    /// `data_err=abort` when set. Nothing else is claimed.
+    fn show_options(&self) -> alloc::string::String {
+        let mut out = alloc::format!(",errors={}", self.errors_policy().as_str());
+        if self.data_err_abort() {
+            out.push_str(",data_err=abort");
+        }
+        out
     }
 
     /// Writes are refused at the mount (`mnt_want_write` → EROFS) while
@@ -3670,11 +3712,16 @@ impl<B: BlockDevice + 'static> FsInstance for Ext2Volume<B> {
                     _ => {}
                 }
             }
+            // The policies land only once the ro/rw transition they rode
+            // in with has succeeded, as `__ext4_remount` restores the old
+            // options when a remount fails.
             match want_ro {
-                Some(true) => self.remount_read_only().await,
-                Some(false) => self.remount_read_write().await,
-                None => Ok(()),
+                Some(true) => self.remount_read_only().await?,
+                Some(false) => self.remount_read_write().await?,
+                None => {}
             }
+            self.apply_policy(super::mount_opts::parse_policy(options));
+            Ok(())
         })
     }
 }

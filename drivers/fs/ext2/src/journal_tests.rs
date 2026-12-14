@@ -1239,6 +1239,7 @@ fn smoke_ext4_recovery_on_read_only_device_is_erofs() -> TestResult {
         DomainId::DRIVER_0,
         true,
         true,
+        Default::default(),
     )) else {
         return TestResult::Fail("noload read-only mount failed");
     };
@@ -1300,6 +1301,65 @@ fn smoke_ext4_error_that_stops_writes_aborts_the_journal() -> TestResult {
 kernel_test_in!(
     "drivers/fs/ext2/journal",
     smoke_ext4_error_that_stops_writes_aborts_the_journal
+);
+
+/// `errors=remount-ro` named on a remount (the stock fstab line
+/// `systemd-remount-fs` applies) is modelled, not just accepted: the
+/// policy lands on the volume, `show_options` renders it (with
+/// `data_err=abort`), and an injected `fs_error` then aborts the journal,
+/// stops writes and keeps `RECOVER` — the same outcome as the
+/// `narf.disks=root-rw` case above, on a filesystem whose `s_errors`
+/// says continue.
+fn smoke_ext4_errors_remount_ro_option_stops_writes() -> TestResult {
+    let mut image = ext3_image(false, 1, 0x8000 | 0o600);
+    empty_log(&mut image);
+    let device = RamBlockDevice::from_image(512, image);
+    let result = (|| {
+        let volume = run(Ext2Volume::mount(device.clone(), DomainId::DRIVER_0)).ok()?;
+        if volume.is_read_only()
+            || volume.errors_policy() != crate::mount_opts::ErrorsPolicy::Continue
+            || volume.show_options() != ",errors=continue"
+        {
+            return None;
+        }
+        run(volume.reconfigure_sb_async(0, 0, "errors=remount-ro,data_err=abort")).ok()?;
+        if volume.errors_policy() != crate::mount_opts::ErrorsPolicy::RemountRo
+            || !volume.data_err_abort()
+            || volume.show_options() != ",errors=remount-ro,data_err=abort"
+        {
+            return None;
+        }
+        let block = vec![0xA5u8; FS_BS];
+        run(volume.write_block(120, &block)).ok()?;
+        run(volume.fs_error(crate::volume::sb_state::ErrorSite {
+            func: "smoke_test",
+            ino: 0,
+            block: 120,
+            errno: narf_lib::errno::EIO,
+        }));
+        let committed = run(volume.journal_commit()).is_ok();
+        let on_disk = device.snapshot()[120 * FS_BS..121 * FS_BS] == block[..];
+        let ro = volume.is_read_only();
+        drop(volume);
+        Some((
+            committed,
+            on_disk,
+            ro,
+            incompat(&device.snapshot()) & 0x4 != 0,
+        ))
+    })();
+    match result {
+        Some((false, false, true, true)) => TestResult::Pass,
+        Some((true, _, _, _)) | Some((_, true, _, _)) => {
+            TestResult::Fail("errors=remount-ro must stop the commit after an error")
+        }
+        Some(_) => TestResult::Fail("the volume must be read-only with RECOVER kept"),
+        None => TestResult::Fail("mount, remount or write failed"),
+    }
+}
+kernel_test_in!(
+    "drivers/fs/ext2/journal",
+    smoke_ext4_errors_remount_ro_option_stops_writes
 );
 
 // ── The orphan list at mount (`ext4_orphan_cleanup`) ────────────────
@@ -1458,6 +1518,7 @@ fn smoke_ext4_noload_rw_needing_recovery_is_einval() -> TestResult {
         DomainId::DRIVER_0,
         false,
         true,
+        Default::default(),
     )) {
         Err(FsError::InvalidData) if device.snapshot() == image => TestResult::Pass,
         _ => TestResult::Fail("noload read-write mount needing recovery must be EINVAL"),

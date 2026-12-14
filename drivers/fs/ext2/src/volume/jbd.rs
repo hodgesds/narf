@@ -400,8 +400,24 @@ impl<B: BlockDevice + 'static> Ext2Volume<B> {
             return Err(FsError::Io(narf_block::BlockError::IOError));
         }
         // `data=ordered`: the data under blocks this transaction allocated
-        // goes to the device first.
-        self.write_ordered_data().await;
+        // goes to the device first. Under `data_err=abort` a failed data
+        // write aborts the journal and the transaction never commits —
+        // committing it would publish a block map over data that never
+        // landed. Under `data_err=ignore` (the default) the error stays
+        // recorded for the next `fsync` and the commit proceeds.
+        if let Err(error) = self.write_ordered_data().await {
+            if self.data_err_abort() {
+                use core::fmt::Write as _;
+                self.journal_abort();
+                self.read_only.store(true, Ordering::Release);
+                let _ = writeln!(
+                    narf_console::Writer,
+                    "ext4 {}: ordered data write failed ({error:?}) under data_err=abort; journal aborted, filesystem READ-ONLY",
+                    super::sb_state::uuid_string(&self.superblock)
+                );
+                return Err(error);
+            }
+        }
         let mut journal = jbd.journal.lock().await;
         let blocks: Vec<(u64, Arc<[u8]>)> = jbd
             .running

@@ -795,8 +795,10 @@ impl<B: BlockDevice + 'static> Ext2Node<B> {
     }
 
     /// The commit's half of `data=ordered`: write every dirty page of this
-    /// inode. The caller (the commit) holds `inode_update_lock`.
-    pub(crate) async fn write_ordered_data(&self) {
+    /// inode. The caller (the commit) holds `inode_update_lock`. A failed
+    /// write is recorded on the mapping for `fsync` and also returned, so
+    /// the commit can honour `data_err=abort`.
+    pub(crate) async fn write_ordered_data(&self) -> Result<(), FsError> {
         self.ordered
             .store(false, core::sync::atomic::Ordering::Release);
         // An inode whose last link is gone needs no ordered data:
@@ -819,11 +821,11 @@ impl<B: BlockDevice + 'static> Ext2Node<B> {
             .is_some_and(|inode| inode.links_count == 0)
         {
             self.mapping.wait_writeback_range(0, u64::MAX).await;
-            return;
+            return Ok(());
         }
         let mut wbc = WritebackControl::sync_range(0, u64::MAX);
         // A failed page is recorded on the mapping for `fsync` to report.
-        let _ = self.writepages_locked(&mut wbc).await;
+        let written = self.writepages_locked(&mut wbc).await;
         // `journal_finish_inode_data_buffers` (`filemap_fdatawait`): a
         // folio already under writeback when the commit started is not
         // dirty, so the walk above neither writes nor waits for it --
@@ -836,6 +838,16 @@ impl<B: BlockDevice + 'static> Ext2Node<B> {
         // The in-flight writer needs no volume lock to finish, so
         // waiting here under `inode_update_lock` cannot deadlock it.
         self.mapping.wait_writeback_range(0, u64::MAX).await;
+        // A folio that was already in flight when the commit started
+        // reports only through the mapping; surface that too, then put
+        // it back so the next `fsync` still reports it once.
+        match self.wb.check_errors() {
+            Ok(()) => written,
+            Err(error) => {
+                self.wb.set_error(error);
+                Err(error)
+            }
+        }
     }
 
     /// `->writepages` with `inode_update_lock` held by the caller.
