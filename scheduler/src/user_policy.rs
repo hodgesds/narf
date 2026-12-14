@@ -251,6 +251,10 @@ impl UserControl {
         self.policy.load(Ordering::Acquire) == UserPolicy::Fifo as u8
     }
 
+    pub(crate) fn is_deadline(&self) -> bool {
+        self.policy.load(Ordering::Acquire) == UserPolicy::Deadline as u8
+    }
+
     pub(crate) fn mark_yield(&self) {
         if self.is_rt_or_dl() {
             self.yielded.store(true, Ordering::Release);

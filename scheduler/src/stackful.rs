@@ -2792,8 +2792,11 @@ fn instruction_elapsed_using(
 /// plain `tsc_elapsed >= slice` when `pmu` is off (byte-identical default).
 #[inline]
 fn slice_expired_unit_aware(task: &KernelTask, tsc_elapsed: u64, slice: u64) -> bool {
-    if let Some(control) = task.user_scheduling.as_ref().filter(|c| c.is_realtime()) {
-        if control.is_fifo() {
+    if let Some(control) = task.user_scheduling.as_ref().filter(|c| c.is_rt_or_dl()) {
+        if control.is_fifo() || control.is_deadline() {
+            // FIFO has no quantum; DL expiry is the CBS budget window
+            // (the `tick_preemption_required` hard end), not the RR
+            // quantum in `rr_remaining` (zero for DL).
             return false;
         }
         let irq = crate::accounting::interrupt_cycles(this_cpu())
@@ -3470,7 +3473,7 @@ impl KernelTask {
         // we've used our slice.
         if let Some(control) = self.user_scheduling.as_ref() {
             let configured = control.slice.load(Ordering::Acquire);
-            if !control.is_realtime() {
+            if !control.is_rt_or_dl() {
                 // No custom `sched_setattr` slice: `sched/base_slice_ns`.
                 let slice = if configured == 0 {
                     crate::tunables::base_slice_cycles()
@@ -4432,7 +4435,7 @@ fn defer_user_resched_from_tick(task: &KernelTask, now: u64) {
     let fair_sibling = !task
         .user_scheduling
         .as_ref()
-        .is_some_and(|c| c.is_realtime())
+        .is_some_and(|c| c.is_rt_or_dl())
         && !tick_required
         && !slice_expired
         && elapsed >= slice / FAIR_QUANTUM_DIV
@@ -4450,7 +4453,7 @@ fn rt_reconsider(task: &KernelTask, cpu: usize) -> bool {
         || (task
             .user_scheduling
             .as_ref()
-            .is_some_and(|c| c.is_realtime())
+            .is_some_and(|c| c.is_rt_or_dl())
             && crate::has_other_runnable_work(crate::current_task_id().raw()))
 }
 
@@ -4482,7 +4485,7 @@ pub fn current_realtime_runtime_ns() -> u64 {
     }
     // SAFETY: the in-flight poll on this CPU pins its KernelTask.
     let task = unsafe { &*ptr };
-    let Some(control) = task.user_scheduling.as_ref().filter(|c| c.is_realtime()) else {
+    let Some(control) = task.user_scheduling.as_ref().filter(|c| c.is_rt_or_dl()) else {
         return 0;
     };
     let elapsed = narf_time::now_cycles().saturating_sub(task.tsc_started.load(Ordering::Acquire));
@@ -5052,7 +5055,7 @@ pub unsafe fn yield_current_stackful() {
     if let Some(control) = unsafe { &*p }
         .user_scheduling
         .as_ref()
-        .filter(|c| c.is_realtime())
+        .filter(|c| c.is_rt_or_dl())
     {
         control.blocked.store(true, Ordering::Release);
     }
@@ -5128,7 +5131,7 @@ unsafe fn yield_current_stackful_from(cpu: usize, p: *mut KernelTask, select_yie
         || unsafe { &*p }
             .user_scheduling
             .as_ref()
-            .is_some_and(|c| c.is_realtime())
+            .is_some_and(|c| c.is_rt_or_dl())
     {
         // A direct transfer inherits the current CPU's IRQ mask. Never let a
         // wakee run with a page-fault handler's interrupt-gate mask; the
