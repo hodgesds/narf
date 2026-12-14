@@ -101,9 +101,29 @@ fn build_overlay(r: &MountRequest<'_>) -> Result<Arc<dyn FsInstance>, FsError> {
                 break;
             }
             workdir = Some(v);
+        } else if matches!(
+            kv,
+            // Linux overlay parameters (`fs/overlayfs/super.c`
+            // `ovl_parameter_spec`) at the values that select exactly the
+            // behaviour NARF implements: no metacopy, no redirect_dir
+            // (cross-directory rename is EXDEV), no index, no nfs_export
+            // file handles, no xino bits, no uuid xattr. Runtimes pass
+            // these explicitly (docker/podman assemble the full option
+            // string), so refusing them refused the mount, not a feature.
+            "metacopy=off"
+                | "redirect_dir=off"
+                | "redirect_dir=nofollow"
+                | "index=off"
+                | "nfs_export=off"
+                | "xino=off"
+                | "uuid=off"
+        ) {
+            // Accepted: the value is the implemented behaviour.
         } else if !kv.is_empty() {
             // Do not silently claim support for overlay features whose
-            // persistence/security semantics NARF does not implement.
+            // persistence/security semantics NARF does not implement
+            // (metacopy=on, redirect_dir=on/follow, index=on, userxattr,
+            // volatile, default_permissions, ...).
             valid_options = false;
             break;
         }
