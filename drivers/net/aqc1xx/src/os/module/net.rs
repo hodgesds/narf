@@ -910,8 +910,14 @@ pub mod narf_net {
             unsafe { ffi::narf_netif_set_admin(dev, ifindex, u32::from(up)) == 0 }
         }
 
-        /// Interfaces are withdrawn with the device context at unload.
+        /// `unregister_netdev`: the interface and its control-plane
+        /// registrations (ethtool ops, driver info) are withdrawn;
+        /// the kernel side goes with the device context at unload.
         pub fn unregister(name: &str) -> bool {
+            if let Some((dev, ifindex)) = netif_of(name) {
+                super::super::super::ctl::detach_ethtool(dev, ifindex);
+            }
+            super::super::super::ctl::withdraw_driver_info(name);
             super::super::super::data::netif_unregistered(name);
             let mut g = NETIFS.lock();
             let before = g.len();

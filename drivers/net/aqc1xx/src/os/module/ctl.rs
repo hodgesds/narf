@@ -106,6 +106,8 @@ fn location(req: &[u8]) -> Result<u16, i32> {
 
 struct EthtoolReg {
     cookie: u64,
+    dev: u64,
+    ifindex: u32,
     ops: Arc<dyn DeviceControl>,
 }
 
@@ -120,7 +122,12 @@ pub(crate) fn attach_ethtool(dev: u64, ifindex: u32, ops: Arc<dyn DeviceControl>
         None => return,
     };
     let cookie = next_cookie();
-    ETHTOOL.lock().push(EthtoolReg { cookie, ops });
+    ETHTOOL.lock().push(EthtoolReg {
+        cookie,
+        dev,
+        ifindex,
+        ops,
+    });
     // SAFETY: `ethtool_upcall` is a `CtlFn` in module text, retired with
     // the device context; `names` is live for the call.
     let r = unsafe {
@@ -137,6 +144,15 @@ pub(crate) fn attach_ethtool(dev: u64, ifindex: u32, ops: Arc<dyn DeviceControl>
     if r != 0 {
         ETHTOOL.lock().retain(|e| e.cookie != cookie);
     }
+}
+
+/// Withdraw an interface's ethtool registration (`unregister_netdev`):
+/// the ops object (and the NIC it holds) must not outlive the
+/// interface in the registry. Idempotent.
+pub(crate) fn detach_ethtool(dev: u64, ifindex: u32) {
+    ETHTOOL
+        .lock()
+        .retain(|e| !(e.dev == dev && e.ifindex == ifindex));
 }
 
 /// The ethtool op channel's callback.
@@ -341,6 +357,13 @@ pub fn set_driver_info(
     info.pop();
     // SAFETY: `info` is live for the call.
     let _ = unsafe { ffi::narf_netif_set_driver_info(dev, ifindex, info.as_ptr(), info.len()) };
+}
+
+/// Withdraw an interface's `ETHTOOL_GDRVINFO` facts
+/// (`unregister_netdev`), so a later interface reusing the name does
+/// not inherit this device's driver/bus prefix. Idempotent.
+pub(crate) fn withdraw_driver_info(name: &str) {
+    DRIVER_INFO.lock().retain(|(n, ..)| n != name);
 }
 
 /// `narf_net::iface::set_driver_fw_version` (`narf_netif_set_fw_version`).

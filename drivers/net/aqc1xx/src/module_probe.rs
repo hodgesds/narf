@@ -126,6 +126,9 @@ extern "C" fn aq_pci_remove_thunk(token: u64) -> i32 {
                 let _ = unsafe { ffi::narf_dma_retain_on_teardown(token, 0) };
             }
             rt::run();
+            // The dropped tasks returned their buffers to the DMA
+            // cache; free this function's share now, not at exit.
+            crate::os::narf_io::drain_cache_dev(token);
             return 0;
         }
     }

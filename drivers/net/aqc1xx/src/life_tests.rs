@@ -1439,11 +1439,16 @@ fn smoke_aqc_life_remove() -> TestResult {
         crate::pci::aq_pci_remove_nic(&nic);
         return TestResult::Fail("could not open the registered interface");
     }
+    // The open bound queue 0's zero-copy TX pool; remove must free it.
+    let had_pool = nic.ndev.tx_pool(0).is_some();
     // aq_pci_remove: unregister_netdev closes (firmware deinit with the
     // link down), the name and the adapter go, PM ops withdrawn, rings
     // and vectors freed, the IPC rings released, detached.
     FW_LOG.lock().clear();
     crate::pci::aq_pci_remove_nic(&nic);
+    if !had_pool || nic.ndev.tx_pool(0).is_some() {
+        return TestResult::Fail("remove did not free the TX pools");
+    }
     if running(&nic) || fw_log() != [FwCall::Deinit] || dev.host_mode() != DEV_HOST_MODE_SHUTDOWN {
         return TestResult::Fail("remove did not close the running device");
     }
