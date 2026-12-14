@@ -1721,11 +1721,6 @@ fn read_sctlr_el1() -> u64 {
     value
 }
 
-#[cfg(not(target_arch = "aarch64"))]
-fn read_sctlr_el1() -> u64 {
-    0
-}
-
 #[cfg(target_arch = "aarch64")]
 fn read_ctr_el0() -> u64 {
     let value: u64;

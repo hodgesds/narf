@@ -540,7 +540,7 @@ impl MediaGt {
 
     /// Native-test fixture for owners layered above this lifecycle: an
     /// initialized, released media GT with the given identity and fuses.
-    #[cfg(any(test, feature = "kernel-test"))]
+    #[cfg(feature = "kernel-test")]
     pub(crate) fn initialized_for_test(platform: GtPlatform, gmd: u32, fuse: u32) -> Self {
         let mut owner = Self::new(platform, 1274);
         owner.ip = Some(MediaIp::decode(gmd));
@@ -551,7 +551,7 @@ impl MediaGt {
     }
 
     /// The same fixture with GT1 topology fuses already observed.
-    #[cfg(any(test, feature = "kernel-test"))]
+    #[cfg(feature = "kernel-test")]
     pub(crate) fn with_topology_for_test(mut self, topology: MediaTopology) -> Self {
         self.topology = topology;
         self

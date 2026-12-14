@@ -223,7 +223,7 @@ impl core::fmt::Debug for Attachment {
 /// static: its first map pins the export until it drops. Live Intel
 /// importers are dynamic ([`attach_dynamic`]); fixtures model a static
 /// (non-Intel) importer with this.
-#[cfg(any(test, feature = "kernel-test"))]
+#[cfg(feature = "kernel-test")]
 pub(crate) fn attach<T: P2pTopology>(
     object: Arc<GemObject>,
     exporter: Exporter,
@@ -318,7 +318,7 @@ impl Attachment {
         &self.object
     }
     /// `attach->peer2peer`, with the path the oracle chose.
-    #[cfg(any(test, feature = "kernel-test"))]
+    #[cfg(feature = "kernel-test")]
     pub(crate) fn peer2peer(&self) -> Option<P2pMapType> {
         self.peer2peer
     }
@@ -326,7 +326,7 @@ impl Attachment {
         self.pinned.load(Ordering::Acquire)
     }
     /// `dma_buf_attachment_is_dynamic`.
-    #[cfg(any(test, feature = "kernel-test"))]
+    #[cfg(feature = "kernel-test")]
     pub(crate) fn is_dynamic(&self) -> bool {
         self.dynamic
     }
@@ -797,6 +797,7 @@ pub(crate) mod fixture {
         Some(6),
     ];
     pub(crate) const EXPORTER: u8 = 4;
+    #[cfg(feature = "kernel-test")]
     pub(crate) const PEER: u8 = 5;
     pub(crate) const DISTANT: u8 = 7;
 

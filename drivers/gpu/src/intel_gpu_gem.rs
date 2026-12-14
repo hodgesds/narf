@@ -619,7 +619,7 @@ impl GemObject {
             .as_ref()
             .map(|vram| vram.pool().clone())
     }
-    #[cfg(any(test, feature = "kernel-test"))]
+    #[cfg(feature = "kernel-test")]
     pub(crate) fn has_ccs_backup(&self) -> bool {
         self.backing.lock().ccs_backup.is_some()
     }

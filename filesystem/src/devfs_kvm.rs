@@ -1146,6 +1146,8 @@ mod tests {
         MAP_PRIVATE, MAP_SHARED, PAGE_SIZE, PROT_EXEC, PROT_READ, PROT_WRITE,
     };
 
+    type InstalledFds = Arc<IrqSafeSpinLock<Vec<(Option<&'static str>, bool, u32)>>>;
+
     /// Fake user memory + fd reservation for marshalling
     /// fixtures. `user` is the byte window at `arg` base 0.
     /// `installed` records `(anon_name, cloexec, status_flags)`
@@ -1154,7 +1156,7 @@ mod tests {
         user: IrqSafeSpinLock<Vec<u8>>,
         reserve_fails: bool,
         install_fails: bool,
-        installed: Arc<IrqSafeSpinLock<Vec<(Option<&'static str>, bool, u32)>>>,
+        installed: InstalledFds,
     }
 
     impl TestContext {
@@ -1178,7 +1180,7 @@ mod tests {
     struct TestReserved {
         cloexec: bool,
         install_fails: bool,
-        installed: Arc<IrqSafeSpinLock<Vec<(Option<&'static str>, bool, u32)>>>,
+        installed: InstalledFds,
     }
 
     impl core::fmt::Debug for TestReserved {

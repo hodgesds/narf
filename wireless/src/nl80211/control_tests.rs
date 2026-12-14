@@ -18,6 +18,7 @@ mod p2p_scan;
 mod permission;
 #[path = "pmf_tests.rs"]
 mod pmf;
+#[cfg(feature = "kernel-test")]
 #[path = "supplicant_e2e_tests.rs"]
 mod supplicant_e2e;
 #[path = "tdls_parse_tests.rs"]

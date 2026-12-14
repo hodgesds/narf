@@ -596,19 +596,14 @@ async fn verify_geometry(io: &mut impl Io, swing: u16, btg: bool) -> Result<(), 
 mod tests {
     use super::*;
     use core::future::Future;
-    use core::pin::Pin;
-    use core::task::{Context, Poll, RawWaker, RawWakerVTable, Waker};
+    use core::pin::pin;
+    use core::task::{Context, Poll, Waker};
 
     /// Drive a future to completion. Every future under test awaits only
     /// immediately-ready register futures, so the first poll finishes.
-    fn block_on<F: Future>(mut fut: F) -> F::Output {
-        fn clone(_: *const ()) -> RawWaker {
-            RawWaker::new(core::ptr::null(), &VTABLE)
-        }
-        static VTABLE: RawWakerVTable = RawWakerVTable::new(clone, |_| {}, |_| {}, |_| {});
-        let waker = unsafe { Waker::from_raw(RawWaker::new(core::ptr::null(), &VTABLE)) };
-        let mut cx = Context::from_waker(&waker);
-        let mut fut = unsafe { Pin::new_unchecked(&mut fut) };
+    fn block_on<F: Future>(fut: F) -> F::Output {
+        let mut cx = Context::from_waker(Waker::noop());
+        let mut fut = pin!(fut);
         loop {
             match fut.as_mut().poll(&mut cx) {
                 Poll::Ready(value) => return value,

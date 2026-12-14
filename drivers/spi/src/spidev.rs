@@ -63,7 +63,7 @@ pub fn spi_ioc_message_len(cmd: u32) -> Option<usize> {
         return None;
     }
     let size = ((cmd >> 16) & 0x3fff) as usize;
-    if size == 0 || !size.is_multiple_of(SPI_IOC_TRANSFER_SIZE) {
+    if size == 0 || size % SPI_IOC_TRANSFER_SIZE != 0 {
         return None;
     }
     Some(size / SPI_IOC_TRANSFER_SIZE)

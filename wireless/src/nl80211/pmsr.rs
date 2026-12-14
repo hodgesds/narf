@@ -768,7 +768,7 @@ pub(in crate::nl80211) static NETDEV_NOTIFIER: narf_net::netdev_notifier::Notifi
     };
 
 /// The outstanding requests on `name` (cookie, port id).
-#[cfg(any(test, feature = "kernel-test"))]
+#[cfg(feature = "kernel-test")]
 pub(in crate::nl80211) fn outstanding(name: &str) -> Vec<(u64, u32)> {
     REQUESTS
         .lock()
@@ -779,7 +779,7 @@ pub(in crate::nl80211) fn outstanding(name: &str) -> Vec<(u64, u32)> {
 }
 
 /// Stage a started request directly (the list half of `nl80211_pmsr_start`).
-#[cfg(any(test, feature = "kernel-test"))]
+#[cfg(feature = "kernel-test")]
 pub(in crate::nl80211) fn insert_for_test(name: &str, namespace: u64, cookie: u64, portid: u32) {
     REQUESTS.lock().push(Entry {
         name: String::from(name),

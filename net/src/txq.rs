@@ -921,13 +921,13 @@ impl TxQueue {
         self.qdisc_graft(dev, QdiscKind::FqCodel, handle, params.limit);
         let stale = {
             let mut state = self.qdisc.lock();
-            let mut stale = state
+            let stale = state
                 .fq
                 .as_mut()
                 .map(|fq| fq.take_all())
                 .unwrap_or_default();
             state.fq = Some(Box::new(crate::fq_codel::FqCodelQueue::new(params)));
-            stale.drain(..).collect::<Vec<_>>()
+            stale
         };
         if !stale.is_empty() {
             let bytes: u64 = stale.iter().map(|d| u64::from(d.frame.len())).sum();

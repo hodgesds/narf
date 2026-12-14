@@ -276,7 +276,7 @@ impl Coordinator {
     }
 
     /// Read-only observation of the actual retained qualification submission.
-    #[cfg(any(test, feature = "kernel-test"))]
+    #[cfg(feature = "kernel-test")]
     pub(crate) fn pending_probe(&self) -> Option<(Engine, &PpgttProbeSubmission)> {
         self.probes
             .as_ref()

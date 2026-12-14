@@ -143,7 +143,7 @@ impl core::fmt::Debug for Dump {
 #[derive(Debug)]
 pub(crate) struct Armed(Arc<Dump>);
 impl Armed {
-    #[cfg(any(test, feature = "kernel-test"))]
+    #[cfg(feature = "kernel-test")]
     pub(crate) fn reserve_for_test(index: u32) -> Result<Self, FsError> {
         Self::reserve(index)
     }
@@ -664,7 +664,7 @@ fn clear(index: u32, generation: u64) -> bool {
     true
 }
 
-#[cfg(any(test, feature = "kernel-test"))]
+#[cfg(feature = "kernel-test")]
 pub(crate) fn take_for_test(index: u32) -> Vec<u8> {
     let dump = snapshot(index).expect("captured crash bundle");
     assert!(clear(index, dump.generation));

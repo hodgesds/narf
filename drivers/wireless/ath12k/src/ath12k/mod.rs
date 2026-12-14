@@ -61,5 +61,5 @@ pub fn register() {
     register_pci_driver();
 }
 
-#[cfg(any(test, feature = "kernel-test"))]
+#[cfg(feature = "kernel-test")]
 pub mod tests;

@@ -39,7 +39,7 @@
 //! display conversations, and a `DC_off` reference around every AUX
 //! transfer and LT PHY transaction on [`View`].
 
-#![cfg_attr(not(any(test, feature = "kernel-test")), allow(dead_code))]
+#![cfg_attr(not(feature = "kernel-test"), allow(dead_code))]
 
 use crate::intel_gpu_aux::MmioWindow;
 use crate::intel_gpu_modeset::{Framebuffer, Mode, ModesetError};

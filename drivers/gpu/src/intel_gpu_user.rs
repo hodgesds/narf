@@ -760,7 +760,7 @@ impl UserContext {
     /// carry. Test-only: the production schedule surface is
     /// `configure_schedule` (which rejects timeslice 0) plus the OA
     /// override above.
-    #[cfg(any(test, feature = "kernel-test"))]
+    #[cfg(feature = "kernel-test")]
     pub(crate) fn schedule_for_test(&self) -> (u32, u32) {
         self.state.lock().policy
     }
@@ -857,7 +857,7 @@ impl UserContext {
     pub(crate) fn request_ban(&self) {
         self.state.lock().banned = true;
     }
-    #[cfg(any(test, feature = "kernel-test"))]
+    #[cfg(feature = "kernel-test")]
     pub(crate) fn busy(&self) -> bool {
         self.state.lock().busy
     }
@@ -872,7 +872,7 @@ impl UserContext {
     /// group names that register first). `None` only before the first claim
     /// allocates the image; after a claim with no capture yet it reads the
     /// allocated zero.
-    #[cfg(any(test, feature = "kernel-test"))]
+    #[cfg(feature = "kernel-test")]
     pub(crate) fn saved_word(&self, index: usize) -> Option<u32> {
         self.state.lock().image.get(index).copied()
     }

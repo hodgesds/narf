@@ -4648,7 +4648,7 @@ impl MtlExternalService {
 
     /// Decide `narf.intel.ext_panel_replay=1` instead of reading the boot
     /// option (fixtures).
-    #[cfg(any(test, feature = "kernel-test"))]
+    #[cfg(feature = "kernel-test")]
     pub(crate) fn set_panel_replay(&mut self, on: bool) {
         self.replay.set_opted_in(on);
     }
