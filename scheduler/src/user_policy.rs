@@ -756,6 +756,16 @@ pub(crate) fn request_slice_cycles(slot: &crate::TaskSlot) -> u64 {
     }
 }
 
+/// Whether `slot` is a Linux `SCHED_BATCH` user task (projected into
+/// the fair `Default` class; the batch distinction is wake behaviour,
+/// see `CurrentTask::batch`). Reads the refreshed config copy, the same
+/// snapshot class/priority are projected from.
+pub(crate) fn is_batch(slot: &crate::TaskSlot) -> bool {
+    slot.user_scheduling
+        .as_ref()
+        .is_some_and(|u| u.config.policy == UserPolicy::Batch)
+}
+
 pub(crate) fn order(slot: &crate::TaskSlot) -> i64 {
     slot.user_scheduling
         .as_ref()
@@ -1332,6 +1342,66 @@ mod tests {
         "scheduler/user_policy",
         smoke_user_nice_change_reweights_preserving_lag
     );
+
+    // SCHED_BATCH wake behaviour is distinct while staying in the fair
+    // class: a batch wakee does not preempt a non-batch runner even
+    // past the protected slice, and a non-batch wakee preempts a batch
+    // runner without waiting out the protected slice.
+    fn smoke_user_batch_wake_penalty() -> TestResult {
+        use crate::policy::{CpuSchedContext, CurrentTask, RunQueue, Scheduler, WakePreemption};
+        crate::__reset_queues_for_test();
+        let cpu = narf_lib::percpu::current_cpu();
+        let mut batch = slot();
+        set_user_scheduling(
+            batch.id,
+            UserScheduling {
+                policy: UserPolicy::Batch,
+                ..Default::default()
+            },
+            None,
+        )
+        .unwrap();
+        refresh(&mut batch, cpu);
+        if batch.spec.class != SchedClass::Default || !is_batch(&batch) {
+            return TestResult::Fail("batch projection lost its wake identity");
+        }
+        let mut ctx = CpuSchedContext {
+            cpu: CpuId(cpu as u32),
+            topology: crate::topology::current(),
+            vfloor: 0,
+            elapsed: crate::EEVDF_BASE_SLICE,
+            quantum_unit: crate::policy::active_quantum_unit(),
+            current: CurrentTask {
+                id: crate::TaskId::NONE,
+                class: SchedClass::Default,
+                priority: Priority::NORMAL,
+                batch: false,
+                vruntime: 0,
+                // The runner's published virtual deadline is its
+                // request slice over its weight (nice 0 here), the
+                // same horizon the wakee's deadline is judged against.
+                vdeadline: crate::tunables::base_slice_cycles(),
+            },
+        };
+        let queue = VecDeque::from([batch]);
+        let policy = crate::EevdfScheduler;
+        if policy.wakeup_preemption(&ctx, &RunQueue::projected(&queue))
+            != WakePreemption::KeepRunning
+        {
+            return TestResult::Fail("batch wakee preempted a non-batch runner");
+        }
+        // Non-batch wakee against a batch runner: no protected slice.
+        let normal = slot();
+        let queue = VecDeque::from([normal]);
+        ctx.current.batch = true;
+        ctx.elapsed = 0;
+        if policy.wakeup_preemption(&ctx, &RunQueue::projected(&queue)) != WakePreemption::Now {
+            return TestResult::Fail("batch runner held off a non-batch wakee");
+        }
+        crate::__reset_queues_for_test();
+        TestResult::Pass
+    }
+    kernel_test_in!("scheduler/user_policy", smoke_user_batch_wake_penalty);
 
     fn smoke_user_policy_updates_are_live_and_failed_updates_atomic() -> TestResult {
         crate::__reset_queues_for_test();

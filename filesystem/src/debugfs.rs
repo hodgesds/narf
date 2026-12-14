@@ -38,10 +38,14 @@
 //!   Writing one of the four names installs that built-in live;
 //!   anything else is `EINVAL`.
 //! - `classes` (rw) — the `SchedClass` set in rank order with the
-//!   default class for new tasks bracketed
-//!   (`realtime interactive [default] batch idle`; `(none)` under a
-//!   policy that dispatches no `SchedClass`). Writing a class name
-//!   sets the default an unspecified spawn gets; `realtime` is
+//!   default class for new kernel tasks bracketed
+//!   (`realtime interactive [default] batch idle`), under a policy that
+//!   dispatches classes (class and eevdf). Under a policy that
+//!   dispatches no `SchedClass` (fifo/priority/external) it reads
+//!   `(none)` and writes are `EINVAL` with no state change — the read
+//!   and the write must agree about whether the knob is live. Writing a
+//!   class name sets the default an unspecified kernel spawn gets
+//!   (user tasks keep their Linux policy class); `realtime` is
 //!   `EINVAL` — realtime is admission-only, as in Linux, never a
 //!   default. The bracket is the default class, NOT the highest rank.
 //!   Kept separate from `policy` so the policy name and the class set
@@ -255,13 +259,14 @@ static SCHED_KNOBS: &[SchedKnob] = &[
         name: "classes",
         read: || {
             // The classes the installed policy dispatches, highest rank
-            // first, with the class new tasks get bracketed. Only the
-            // built-in ClassScheduler dispatches `SchedClass` at all;
-            // any other policy reads `(none)`. The bracket must NOT
-            // mark the highest rank: `[realtime] ...` read as "tasks
-            // are realtime by default", when new tasks are `Default`
-            // and realtime requires explicit admission.
-            if narf_scheduler::current_scheduler_is_class() {
+            // first, with the class new kernel tasks get bracketed.
+            // Class and EEVDF both dispatch `SchedClass` (EEVDF orders
+            // by class before virtual deadline); any other policy reads
+            // `(none)`. The bracket must NOT mark the highest rank:
+            // `[realtime] ...` read as "tasks are realtime by default",
+            // when new tasks are `Default` and realtime requires
+            // explicit admission.
+            if narf_scheduler::current_scheduler_dispatches_classes() {
                 let mut s = String::new();
                 for class in [
                     narf_scheduler::SchedClass::Deadline,
@@ -289,6 +294,12 @@ static SCHED_KNOBS: &[SchedKnob] = &[
             }
         },
         write: Some(|buf| {
+            // Refuse where the read is `(none)`: a write that silently
+            // reclassed new spawns under a policy reporting no classes
+            // was the incoherence this knob must not have.
+            if !narf_scheduler::current_scheduler_dispatches_classes() {
+                return Err(FsError::InvalidData);
+            }
             let class = match trim_ascii(buf) {
                 b"interactive" => narf_scheduler::SchedClass::Interactive,
                 b"default" => narf_scheduler::SchedClass::Default,

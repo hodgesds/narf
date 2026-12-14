@@ -2027,6 +2027,9 @@ unsafe fn try_direct_handoff(
             direct_state
                 .root_priority
                 .store(root_sched.priority.raw(), Ordering::Relaxed);
+            direct_state
+                .root_batch
+                .store(root_sched.batch, Ordering::Relaxed);
         }
         direct_state
             .root_sched_valid
@@ -2438,7 +2441,8 @@ struct DirectHandoffState {
     /// The target was picked for its blocking-I/O wake: its run is charged
     /// to the policy as a wake dispatch when it ends.
     target_wakeup: AtomicBool,
-    _active_pad: [u8; 3],
+    root_batch: AtomicBool,
+    _active_pad: [u8; 2],
     root: AtomicPtr<KernelTask>,
     root_as: DirectRootAsCell,
     target: AtomicPtr<crate::WakeCell>,
@@ -2502,7 +2506,8 @@ impl DirectHandoffState {
             root_class: core::sync::atomic::AtomicU8::new(0),
             root_priority: core::sync::atomic::AtomicI8::new(0),
             target_wakeup: AtomicBool::new(false),
-            _active_pad: [0; 3],
+            root_batch: AtomicBool::new(false),
+            _active_pad: [0; 2],
             root: AtomicPtr::new(core::ptr::null_mut()),
             root_as: DirectRootAsCell::new(),
             target: AtomicPtr::new(core::ptr::null_mut()),
@@ -2576,6 +2581,7 @@ pub(crate) fn runnable_direct_root(cpu: usize) -> Option<crate::policy::SchedRow
                 direct_state.root_class.load(Ordering::Relaxed),
             ),
             priority: crate::priority::Priority(direct_state.root_priority.load(Ordering::Relaxed)),
+            batch: direct_state.root_batch.load(Ordering::Relaxed),
             eligibility: crate::BudgetEligibility::Eligible,
             runnable: true,
             addr_space: !root.user_context.load(Ordering::Acquire).is_null(),
@@ -4420,6 +4426,39 @@ fn deferred_user_resched_decision(
     started != 0 && (tick_required || (elapsed >= slice / FAIR_QUANTUM_DIV && fair_sibling))
 }
 
+/// Pure deferred wake-preemption deadline check: due only when the
+/// feature is on and the deadline has been reached. `at == 0` is no
+/// deadline (a real deadline is a dispatch start plus a positive
+/// elapsed bound, so it is never zero in practice).
+fn wake_preempt_due_at(at: u64, now: u64, enabled: bool) -> bool {
+    enabled && at != 0 && now >= at
+}
+
+/// Consume `task`'s deferred wake-preemption deadline if the tick has
+/// reached it. The deadline was armed by `finish_user_return` from an
+/// `After(elapsed)` policy decision; without this tick check a task
+/// that then runs pure userspace (no syscall/trap return to recheck
+/// it) would keep the CPU until slice expiry, long past the protected
+/// slice the decision named. Consuming publishes a reschedule request
+/// through the caller's normal tick path — the executor pick remains
+/// authoritative over who runs next. With WAKEUP_PREEMPTION off the
+/// deadline is dropped, never fired.
+fn consume_wake_preempt_due(task: &KernelTask, now: u64) -> bool {
+    let at = task.wake_preempt_at.load(Ordering::Acquire);
+    if at == 0 {
+        return false;
+    }
+    if !crate::wake_preempt_enabled() {
+        task.wake_preempt_at.store(0, Ordering::Release);
+        return false;
+    }
+    if wake_preempt_due_at(at, now, true) {
+        task.wake_preempt_at.store(0, Ordering::Release);
+        return true;
+    }
+    false
+}
+
 /// Linux-style `TIF_NEED_RESCHED` publication for a tick that interrupted an
 /// own-stack user task in CPL0/EL1. Arbitrary kernel-mode preemption remains
 /// disabled; the completed syscall consumes the task-local request immediately
@@ -4440,7 +4479,9 @@ fn defer_user_resched_from_tick(task: &KernelTask, now: u64) {
     // A remote wake or policy request is authoritative even when this tick
     // interrupted a syscall. Honor it at the same safe exit as slice expiry,
     // instead of waiting for a later user-mode tick or the fair-share floor.
-    let requested = crate::need_resched_pending(this_cpu()) || rt_reconsider(task, this_cpu());
+    let requested = crate::need_resched_pending(this_cpu())
+        || rt_reconsider(task, this_cpu())
+        || consume_wake_preempt_due(task, now);
     let tick_required = crate::tick_preemption_required(current, now, slice_expired || requested);
     // `tick_preemption_required` already probes runnable work for an expired
     // ordinary slice. Probe separately only for the earlier fair quantum.
@@ -4617,7 +4658,9 @@ pub unsafe fn try_preempt(frame: &mut TrapFrame) -> bool {
     // (nothing else runnable) it stays set for the next check.
     // SAFETY: CURRENT names the live task pinned by this CPU's in-flight poll.
     let task = unsafe { &*task_ptr };
-    let need_resched = crate::need_resched_pending(cpu) || rt_reconsider(task, cpu);
+    let need_resched = crate::need_resched_pending(cpu)
+        || rt_reconsider(task, cpu)
+        || consume_wake_preempt_due(task, now);
     if !crate::tick_preemption_required(current_id, now, slice_expired || need_resched) {
         return false;
     }
@@ -4841,7 +4884,9 @@ pub unsafe fn try_preempt_aarch64_irq(frame: &Aarch64TrapFrame, tick: bool) -> b
     // consumed at the commit below).
     // SAFETY: CURRENT names the live task pinned by this CPU's in-flight poll.
     let task = unsafe { &*task_ptr };
-    let need_resched = crate::need_resched_pending(cpu) || rt_reconsider(task, cpu);
+    let need_resched = crate::need_resched_pending(cpu)
+        || rt_reconsider(task, cpu)
+        || consume_wake_preempt_due(task, now);
     if !crate::tick_preemption_required(current_id, now, slice_expired || need_resched) {
         return false;
     }
@@ -4969,7 +5014,9 @@ unsafe fn try_preempt_user_inner(frame: &mut TrapFrame, tick: bool) -> bool {
     // consumed at the commit below).
     // SAFETY: CURRENT names the live task pinned by this CPU's in-flight poll.
     let task = unsafe { &*task_ptr };
-    let need_resched = crate::need_resched_pending(cpu) || rt_reconsider(task, cpu);
+    let need_resched = crate::need_resched_pending(cpu)
+        || rt_reconsider(task, cpu)
+        || consume_wake_preempt_due(task, now);
     if !crate::tick_preemption_required(current_id, now, slice_expired || need_resched) {
         return false;
     }
@@ -5536,7 +5583,17 @@ pub unsafe fn maybe_resched_syscall_exit() {
     // EEVDF scheduler; this consume site only carries the request into the pure
     // decision fn. Sticky until an actual yield (cleared below) so a spinning
     // waker's request isn't dropped before the policy fires.
-    let wake_preempt = WAKE_PREEMPT.inner[cpu].value.load(Ordering::Acquire);
+    // WAKEUP_PREEMPTION off also drops a hint published before it was
+    // turned off, so re-enabling cannot fire a stale request. The
+    // urgent synchronous-handoff hint below is a separate channel.
+    let wake_preempt = if crate::wake_preempt_enabled() {
+        WAKE_PREEMPT.inner[cpu].value.load(Ordering::Acquire)
+    } else {
+        WAKE_PREEMPT.inner[cpu]
+            .value
+            .store(false, Ordering::Release);
+        false
+    };
     // Urgent handoffs are one-shot. Consume the hint at this syscall exit; a
     // remote wake or a wakee that already ran must not leak urgency into a
     // later unrelated syscall.
@@ -5672,7 +5729,10 @@ pub unsafe fn finish_user_return() {
         // sees every published wake before selecting the next task.
         let resched_pending =
             crate::need_resched_pending(cpu) || task.need_resched.load(Ordering::Acquire);
-        if resched_pending {
+        if resched_pending || !crate::wake_preempt_enabled() {
+            // WAKEUP_PREEMPTION off: wakes are still folded above so the
+            // executor sees them, but no wake-preemption decision is
+            // taken and no deferred deadline is armed or kept.
             task.wake_preempt_at.store(0, Ordering::Release);
         } else if woken || reconsider {
             let started = task.tsc_started.load(Ordering::Acquire);
@@ -8265,9 +8325,42 @@ pub mod tests {
         let requested = task.need_resched.load(Ordering::Acquire);
         let consumed = !crate::need_resched_pending(cpu);
         crate::clear_need_resched(cpu);
+
+        // A deferred wake-preemption deadline (`After` from
+        // finish_user_return) is checked on the tick: due publishes
+        // the sticky reschedule request and clears the deadline, so a
+        // pure-userspace runner cedes at the protected-slice end
+        // instead of at slice expiry.
+        let saved_enabled = crate::wake_preempt_enabled();
+        crate::enable_wake_preempt();
+        task.need_resched.store(false, Ordering::Release);
+        task.wake_preempt_at
+            .store(narf_time::now_cycles(), Ordering::Release);
+        defer_user_resched_from_tick(&task, narf_time::now_cycles());
+        let due_requested = task.need_resched.load(Ordering::Acquire)
+            && task.wake_preempt_at.load(Ordering::Acquire) == 0;
+
+        // WAKEUP_PREEMPTION off drops the deadline without firing it.
+        task.need_resched.store(false, Ordering::Release);
+        crate::disable_wake_preempt();
+        task.wake_preempt_at
+            .store(narf_time::now_cycles(), Ordering::Release);
+        defer_user_resched_from_tick(&task, narf_time::now_cycles());
+        let disabled_dropped = !task.need_resched.load(Ordering::Acquire)
+            && task.wake_preempt_at.load(Ordering::Acquire) == 0;
+        if saved_enabled {
+            crate::enable_wake_preempt();
+        }
+        crate::clear_need_resched(cpu);
         crate::__reset_queues_for_test();
         if !requested || !consumed {
             return TestResult::Fail("kernel-mode tick did not defer the core reschedule request");
+        }
+        if !due_requested {
+            return TestResult::Fail("tick did not honor the deferred wake-preempt deadline");
+        }
+        if !disabled_dropped {
+            return TestResult::Fail("disabled wake-preemption fired a deferred deadline");
         }
         TestResult::Pass
     }
