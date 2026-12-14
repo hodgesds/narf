@@ -1108,6 +1108,22 @@ impl<P: PagePool, A: PinAuthority> core::fmt::Debug for SvmRunBackend<P, A> {
     }
 }
 
+// SAFETY: the raw pointers (`vmcb`, the XSAVE areas inside
+// `xsave`/`guest`) name pinned pages the unsafe constructor
+// requires to be exclusively owned for the backend's whole
+// life, so moving the backend transfers that exclusive
+// ownership and creates no alias; every access is through
+// `&mut self`, which excludes concurrent entry. Ownership is
+// not thread- or CPU-affine: the SVM residency precondition
+// attaches to each `run` on the calling CPU (constructor
+// contract), and `Send` does not discharge it — the bridge
+// withholds `run_backend` until per-CPU enablement and the
+// migration rules land (module header), so no `VMRUN` can
+// execute on a CPU where residency was not acquired. The
+// backend stays `!Sync`: sharing `&Self` across threads is
+// still refused.
+unsafe impl<P: PagePool + Send, A: PinAuthority + Send> Send for SvmRunBackend<P, A> {}
+
 impl<P: PagePool, A: PinAuthority> SvmRunBackend<P, A> {
     /// # Safety
     /// CPL0 with an SVM residency acquired on the calling
@@ -1561,6 +1577,15 @@ pub struct BridgePages {
     pages: usize,
 }
 
+// SAFETY: an exclusively-owned block of pinned pages (unsafe
+// constructor contract); the pointer is not thread-affine and
+// moving the handle transfers exclusive ownership without
+// aliasing. Mutation is `&mut self`-only (`zero`), and the
+// bridge touches the pages only under its lock, dropping the
+// backend before returning the block to the source. Stays
+// `!Sync`.
+unsafe impl Send for BridgePages {}
+
 impl BridgePages {
     /// # Safety
     /// `ptr` must point at `pages` contiguous 4 KiB pages
@@ -1619,6 +1644,16 @@ pub struct BridgeSlatPool {
     capacity: usize,
     used: usize,
 }
+
+// SAFETY: `ptr` aliases the `BridgePages` block the same
+// `BridgeEntry` owns alongside the backend holding this pool;
+// the block outlives the pool (backend dropped first, pages
+// returned after) and is not touched while the backend lives,
+// so the pool is the pages' only accessor. Construction is
+// bridge-private, access is through the backend's `&mut self`
+// under the bridge lock, and moving the pool with its backend
+// creates no second accessor. Stays `!Sync`.
+unsafe impl Send for BridgeSlatPool {}
 
 impl BridgeSlatPool {
     fn new(block: &BridgePages) -> Self {
