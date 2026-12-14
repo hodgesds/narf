@@ -1020,6 +1020,7 @@ impl<B: BlockDevice + 'static> Ext2Volume<B> {
         new_inode.gid = gid;
         new_inode.atime = now;
         new_inode.touch_ctime_mtime(now);
+        self.stamp_new_inode(&mut new_inode, now);
         if let Err(error) = self.write_new_inode(new_ino, &new_inode).await {
             let _ = self.abort_inode_allocation(new_ino).await;
             return Err(error);
@@ -1069,6 +1070,7 @@ impl<B: BlockDevice + 'static> Ext2Volume<B> {
         let mut new_inode = Inode::new_directory(mode);
         new_inode.atime = now;
         new_inode.touch_ctime_mtime(now);
+        self.stamp_new_inode(&mut new_inode, now);
         // Allocate the first data block to hold "." and "..": through an
         // extent tree on an ext4 volume (`ext4_new_inode` gives directories
         // one), otherwise as the block map's first direct pointer.
@@ -1515,6 +1517,7 @@ impl<B: BlockDevice + 'static> Ext2Volume<B> {
         let mut new_inode = Inode::new_symlink(0o777);
         new_inode.atime = now;
         new_inode.touch_ctime_mtime(now);
+        self.stamp_new_inode(&mut new_inode, now);
         new_inode.size = target.len() as u64;
         // The data block of a slow symlink, for rollback.
         let mut slow_block: Option<u64> = None;

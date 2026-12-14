@@ -353,6 +353,16 @@ pub struct Ext2Volume<B: BlockDevice + 'static> {
     large_file: core::sync::atomic::AtomicBool,
     /// Source of node incarnations; see [`Self::new_wb_inode`].
     incarnations: core::sync::atomic::AtomicU32,
+    /// Linux `ext4_sb_info::s_next_generation`: the next `i_generation`
+    /// for a newly created inode. It is in-memory only — there is no
+    /// such field in the on-disk `struct ext4_super_block`, so nothing
+    /// is journaled or written to the superblock for it. Linux seeds
+    /// it randomly at mount (`get_random_bytes`/`prandom_u32` in
+    /// `ext4_fill_super`) and assigns `s_next_generation++` under
+    /// `s_next_gen_lock` in `__ext4_new_inode` (current Linux uses a
+    /// fresh `prandom_u32()` per inode instead); the atomic
+    /// fetch-and-add is the lock's equivalent here.
+    next_generation: core::sync::atomic::AtomicU32,
     /// Serializes whole-inode read/modify/write sequences. Directory
     /// mutations rewrite inodes (parent, target) that have no node in hand,
     /// so this stays volume-wide rather than per node.
@@ -963,6 +973,10 @@ impl<B: BlockDevice + 'static> Ext2Volume<B> {
                 superblock.feature_ro_compat & super::superblock::ro_compat::LARGE_FILE != 0,
             ),
             incarnations: core::sync::atomic::AtomicU32::new(1),
+            next_generation: core::sync::atomic::AtomicU32::new(Self::generation_seed(
+                &superblock,
+                dev,
+            )),
             inode_update_lock: Mutex::new(()),
             allocation_lock: Mutex::new(()),
             root_inode: IrqSafeSpinLock::new(None),
@@ -2731,7 +2745,19 @@ impl<B: BlockDevice + 'static> Ext2Volume<B> {
     /// its bitmap bit reusable.  Clearing the bit alone leaves a live-looking
     /// inode with zero `i_dtime`, which e2fsck reports as filesystem damage.
     async fn clear_inode_for_free(&self, inode_no: u32) -> Result<(), FsError> {
-        let deleted = Inode::deleted(Self::now_secs());
+        let mut deleted = Inode::deleted(Self::now_secs());
+        // Linux `ext4_free_inode`/`ext4_clear_inode` does not zero the
+        // slot: the deleted inode keeps its `i_generation` (and
+        // `i_crtime`) until reuse assigns a fresh generation, so a
+        // stale file handle still mismatches. Preserve both here
+        // instead of resetting them to the shared 0 (#3588). A slot
+        // that does not decode (an aborted allocation's stale bytes)
+        // keeps 0; failing to read it must not block the free.
+        if let Ok(old) = self.authoritative_inode(inode_no).await {
+            deleted.generation = old.generation;
+            deleted.crtime = old.crtime;
+            deleted.crtime_extra = old.crtime_extra;
+        }
         self.write_new_inode(inode_no, &deleted).await
     }
 
@@ -3627,6 +3653,53 @@ impl<B: BlockDevice + 'static> Ext2Volume<B> {
 }
 
 impl<B: BlockDevice + 'static> Ext2Volume<B> {
+    /// Seed for [`Self::next_generation`], the mount-time random start
+    /// Linux gives `s_next_generation` so a reused inode number does
+    /// not repeat the generation a previous mount handed it (NFS
+    /// file-handle staleness, checksum seeds). This crate has no RNG
+    /// dependency, so mix the volume UUID with wall time, the cycle
+    /// counter and `st_dev` through a splitmix64 finalizer; the value
+    /// needs to differ across mounts, not to be unpredictable.
+    fn generation_seed(sb: &Superblock, dev: u64) -> u32 {
+        let wall = now_wall();
+        let mut x = dev
+            ^ (wall.secs as u64).rotate_left(21)
+            ^ u64::from(wall.nanos).rotate_left(43)
+            ^ narf_time::now_cycles();
+        for chunk in sb.uuid.chunks_exact(8) {
+            x ^= u64::from_le_bytes(chunk.try_into().expect("eight uuid bytes"));
+            x = x.wrapping_mul(0x9e37_79b9_7f4a_7c15);
+            x ^= x >> 29;
+        }
+        x ^= x >> 32;
+        x = x.wrapping_mul(0xd6e8_feb8_6659_fd93);
+        x ^= x >> 32;
+        // Never seed at 0: generation 0 is the unassigned value every
+        // inode used to share (#3588).
+        (x as u32).max(1)
+    }
+
+    /// Stamp a freshly allocated inode the way `__ext4_new_inode`
+    /// does: `i_generation = s_next_generation++` and `i_crtime` set
+    /// to the creation time (the same `now` the caller stamps
+    /// atime/ctime/mtime with, at this driver's seconds precision;
+    /// `i_crtime_extra` is written only where `i_extra_isize` covers
+    /// it, by `Inode::encode_into`). Callers hold
+    /// `inode_update_lock`, as every creation path does.
+    pub(crate) fn stamp_new_inode(&self, inode: &mut Inode, now: u32) {
+        use core::sync::atomic::Ordering;
+        loop {
+            let generation = self.next_generation.fetch_add(1, Ordering::Relaxed);
+            if generation != 0 {
+                inode.generation = generation;
+                break;
+            }
+            // Wrapped through 0, the unassigned value: skip it.
+        }
+        inode.crtime = now;
+        inode.crtime_extra = None;
+    }
+
     /// Return the current wall-clock time as a `u32` seconds-since-epoch
     /// value suitable for ext2's 32-bit timestamp fields. Returns `0`
     /// when the clock has not been calibrated (pre-epoch or uninitialised).

@@ -65,6 +65,10 @@ const EXT4_GOOD_OLD_INODE_SIZE: usize = 128;
 const I_CTIME_EXTRA_OFF: usize = 132;
 const I_MTIME_EXTRA_OFF: usize = 136;
 const I_ATIME_EXTRA_OFF: usize = 140;
+/// `i_crtime` / `i_crtime_extra` (large-inode offsets 144 / 148;
+/// Linux `struct ext4_inode`, kernel ext4 inode-layout docs).
+const I_CRTIME_OFF: usize = 144;
+const I_CRTIME_EXTRA_OFF: usize = 148;
 
 /// Whether a large inode's `i_extra_isize` covers the 4-byte field at
 /// `off` (Linux `EXT4_FITS_IN_INODE`).
@@ -172,6 +176,12 @@ pub struct Inode {
     pub atime_extra: Option<TimeExtra>,
     pub ctime_extra: Option<TimeExtra>,
     pub mtime_extra: Option<TimeExtra>,
+    /// `i_crtime` (large-inode offset 144) — creation time, seconds
+    /// since the epoch; 0 when the inode has no room for the field
+    /// (128-byte inodes, or `i_extra_isize` too small to cover it).
+    pub crtime: u32,
+    /// `i_crtime_extra` (offset 148), like the other `*_extra` words.
+    pub crtime_extra: Option<TimeExtra>,
     /// Whether the slot carries any extended attribute: an `i_file_acl`
     /// block, or the in-inode `EXT4_XATTR_MAGIC`. Decoded, never encoded —
     /// a hint that lets a lookup skip the xattr read for the (common)
@@ -215,6 +225,16 @@ impl Inode {
                     buf[magic_at + 3],
                 ]) == 0xEA02_0000
         };
+        let crtime = if extra_field_fits(buf, I_CRTIME_OFF) {
+            u32::from_le_bytes([
+                buf[I_CRTIME_OFF],
+                buf[I_CRTIME_OFF + 1],
+                buf[I_CRTIME_OFF + 2],
+                buf[I_CRTIME_OFF + 3],
+            ])
+        } else {
+            0
+        };
         let mut block = [0u32; I_BLOCK_LEN];
         for (i, b) in block.iter_mut().enumerate() {
             let off = 40 + i * 4;
@@ -239,6 +259,8 @@ impl Inode {
             atime_extra: read_time_extra(buf, I_ATIME_EXTRA_OFF, atime),
             ctime_extra: read_time_extra(buf, I_CTIME_EXTRA_OFF, ctime),
             mtime_extra: read_time_extra(buf, I_MTIME_EXTRA_OFF, mtime),
+            crtime,
+            crtime_extra: read_time_extra(buf, I_CRTIME_EXTRA_OFF, crtime),
             has_xattrs: file_acl != 0 || ibody,
         })
     }
@@ -304,6 +326,12 @@ impl Inode {
         timestamp_ns(self.mtime, self.mtime_extra)
     }
 
+    /// `stx_btime` in wall-clock nanoseconds, including ext4's extra
+    /// field; 0 when the inode carries no `i_crtime`.
+    pub fn crtime_ns(&self) -> u64 {
+        timestamp_ns(self.crtime, self.crtime_extra)
+    }
+
     /// Encode this inode into a 128-byte buffer. Only fields we
     /// surface (mode/size/atime/ctime/mtime/links/blocks/flags/block)
     /// are written; everything else is preserved by reading the
@@ -331,6 +359,7 @@ impl Inode {
             (I_ATIME_EXTRA_OFF, self.atime, self.atime_extra),
             (I_CTIME_EXTRA_OFF, self.ctime, self.ctime_extra),
             (I_MTIME_EXTRA_OFF, self.mtime, self.mtime_extra),
+            (I_CRTIME_EXTRA_OFF, self.crtime, self.crtime_extra),
         ] {
             if extra_field_fits(buf, off) {
                 let word = extra
@@ -338,6 +367,9 @@ impl Inode {
                     .map_or(0, |e| e.extra);
                 buf[off..off + 4].copy_from_slice(&word.to_le_bytes());
             }
+        }
+        if extra_field_fits(buf, I_CRTIME_OFF) {
+            buf[I_CRTIME_OFF..I_CRTIME_OFF + 4].copy_from_slice(&self.crtime.to_le_bytes());
         }
         buf[20..24].copy_from_slice(&self.dtime.to_le_bytes());
         buf[24..26].copy_from_slice(&(self.gid as u16).to_le_bytes());
@@ -376,6 +408,8 @@ impl Inode {
             atime_extra: None,
             ctime_extra: None,
             mtime_extra: None,
+            crtime: 0,
+            crtime_extra: None,
             has_xattrs: false,
         }
     }
@@ -411,6 +445,8 @@ impl Inode {
             atime_extra: None,
             ctime_extra: None,
             mtime_extra: None,
+            crtime: 0,
+            crtime_extra: None,
             has_xattrs: false,
         }
     }
@@ -438,6 +474,8 @@ impl Inode {
             atime_extra: None,
             ctime_extra: None,
             mtime_extra: None,
+            crtime: 0,
+            crtime_extra: None,
             has_xattrs: false,
         }
     }
@@ -464,6 +502,8 @@ impl Inode {
             atime_extra: None,
             ctime_extra: None,
             mtime_extra: None,
+            crtime: 0,
+            crtime_extra: None,
             has_xattrs: false,
             ino: 0,
         }
