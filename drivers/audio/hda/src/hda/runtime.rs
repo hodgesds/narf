@@ -2521,9 +2521,37 @@ pub fn __reset_for_test() {
     }
     drop(old);
 }
+/// Whether a PCI class triple is an HD Audio function this driver
+/// binds, and whether firmware says an audio DSP sits beside the HDA
+/// link. Linux `sound/hda/intel-dsp-config.c`
+/// (`snd_intel_dsp_driver_probe`) reads the same class code: 040300
+/// is plain HD Audio, 040380 (prog-if 0x80) is HD Audio with a DSP
+/// present, which Linux may hand to SOF (`sound/soc/sof`) for
+/// DMIC/SoundWire/SSP links. NARF has no SOF firmware/topology/IPC
+/// path (#869, #3758), so a DSP-configured function binds here as
+/// legacy HDA — analog codec and HDMI/DP pins work, DSP-owned links
+/// do not — instead of being refused outright, which left such
+/// machines with no sound card at all. Other classes (0401xx
+/// multimedia-audio DSP functions included) are not HD Audio links
+/// this driver can program and stay refused.
+pub(super) const fn hda_class_dsp(class: u32) -> Option<bool> {
+    match class {
+        0x040300 => Some(false),
+        0x040380 => Some(true),
+        _ => None,
+    }
+}
+
 pub fn probe(device: BusDevice, cap: Cap<BusDeviceCap, Write>) -> Result<(), narf_bus::ProbeError> {
-    if device.id.class != 0x040300 {
+    let Some(dsp_present) = hda_class_dsp(device.id.class) else {
         return Err(narf_bus::ProbeError::NotForThisDriver);
+    };
+    if dsp_present {
+        narf_console::write_str(&alloc::format!(
+            "hda: {:04x}:{:04x} audio DSP present (class 040380); binding legacy HDA, DSP links (DMIC/SoundWire) unsupported\n",
+            device.id.vendor,
+            device.id.device,
+        ));
     }
     if CONTROLLERS
         .lock()

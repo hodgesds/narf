@@ -5212,3 +5212,19 @@ kernel_test_in!(
     "audio/hda",
     native_hda_alc257_subsystem_and_independent_outputs
 );
+
+/// #3758: a DSP-configured Intel function (class 040380) binds as
+/// legacy HDA instead of being refused; plain HD Audio binds without
+/// the DSP note, and non-HDA classes stay refused.
+fn native_hda_dsp_class_binds_legacy() -> TestResult {
+    if hda_class_dsp(0x040300) != Some(false)
+        || hda_class_dsp(0x040380) != Some(true)
+        || hda_class_dsp(0x040100).is_some()
+        || hda_class_dsp(0x040180).is_some()
+        || hda_class_dsp(0x030000).is_some()
+    {
+        return TestResult::Fail("HDA class/DSP classification drifted");
+    }
+    TestResult::Pass
+}
+kernel_test_in!("audio/hda", native_hda_dsp_class_binds_legacy);
