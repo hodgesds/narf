@@ -34,6 +34,10 @@ pub(super) const JOB_DONE: u32 = 0x2100;
 pub(super) const DOORBELL: u32 = 1;
 pub(super) const JOB_SSID: u16 = 2;
 
+pub(super) fn hardware_job_id(id: u64) -> u32 {
+    u32::from(JOB_SSID) << 8 | ((id - 1) % 255 + 1) as u32
+}
+
 pub(super) const QUEUE_WORDS: usize = 64;
 pub(super) const JOB_BYTES: usize = 64;
 pub(super) const JOB_SLOTS: u32 = ((PAGE - QUEUE_WORDS) / JOB_BYTES) as u32;

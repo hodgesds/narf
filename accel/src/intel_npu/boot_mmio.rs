@@ -6,8 +6,7 @@
 // NARF implementation written 2026-12-13 for accel/src/intel_npu.rs.
 // Linux kernel credits: see LICENSES.md.
 
-use narf_bus::MmioRegion;
-use narf_time::Deadline;
+use super::platform::{sleep_us, Deadline, MmioRegion};
 
 use super::IpGen;
 
@@ -100,14 +99,28 @@ impl Registers {
     pub fn write(self, bank: Bank, offset: u64, value: u32) -> Result<(), Fault> {
         let window = self.region(bank, offset, 4)?;
         // SAFETY: aligned and checked within the matching probe-owned BAR.
-        unsafe { window.write32(offset, value) };
+        #[cfg(feature = "builtin")]
+        unsafe {
+            window.write32(offset, value)
+        };
+        #[cfg(feature = "module")]
+        if !window.write32(offset, value) {
+            return Err(Fault::Register(bank, offset));
+        }
         Ok(())
     }
 
     pub fn write64(self, offset: u64, value: u64) -> Result<(), Fault> {
         let window = self.region(Bank::Ip, offset, 8)?;
         // SAFETY: aligned, in range, and the IP register accepts a paired value.
-        unsafe { window.write64(offset, value) };
+        #[cfg(feature = "builtin")]
+        unsafe {
+            window.write64(offset, value)
+        };
+        #[cfg(feature = "module")]
+        if !window.write64(offset, value) {
+            return Err(Fault::Register(Bank::Ip, offset));
+        }
         Ok(())
     }
 
@@ -132,7 +145,7 @@ impl Registers {
             if deadline.expired() {
                 return Err(Fault::Timeout(bank, offset, value));
             }
-            narf_time::usleep_range(10, 30).await;
+            sleep_us(10, 30).await;
         }
     }
 
@@ -192,7 +205,7 @@ impl Registers {
         }
         let island = 1 << 3;
         self.update(ip, TRICKLE, 0, island)?;
-        narf_time::usleep_range(1, 4).await;
+        sleep_us(1, 4).await;
         self.update(ip, POWER_ISLAND, 0, island)?;
         self.wait(ip, ISLAND_STATUS, island, island, 150).await?;
         self.wait(ip, TOP_PATH, 0x5, 0, 150).await?;

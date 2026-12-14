@@ -624,6 +624,7 @@ const BASELINE_X86_64: [&[&str]; 8] = [
         "s3-resume-hook",
         "cpu-pstate",
         "watchdog-bridge",
+        #[cfg(not(feature = "intel-npu-no-builtin"))]
         "intel-npu",
         "pwm-lpss",
         "shmem-syscall-vtable",

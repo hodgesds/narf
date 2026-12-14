@@ -991,6 +991,83 @@ kernel_abi! {
         }
     }
 
+    /// Attach this accelerator requester to a translated DMA domain.
+    /// The function's bus master bit is cleared before attachment.
+    ///
+    /// # Safety
+    /// The token must belong to the caller's bound accelerator.
+    requires narf_capabilities::CapKind::BusDevice;
+    fn narf_accel_dma_prepare(dev: u64) -> i32 {
+        crate::kabi_accel::prepare_dma(crate::symbols::current_execution_id().0, dev)
+    }
+
+    /// Stop the requester and wait for IOMMU invalidation. A nonzero result
+    /// requires retaining any memory still reachable by the device.
+    ///
+    /// # Safety
+    /// The token must identify the caller's bound accelerator.
+    requires narf_capabilities::CapKind::BusDevice;
+    fn narf_accel_dma_stop(dev: u64) -> i32 {
+        crate::kabi_accel::stop_dma(crate::symbols::current_execution_id().0, dev)
+    }
+
+    /// Allocate zeroed memory in the module's domain, mapped through the
+    /// requester's IOMMU domain. The outputs are the CPU address, IOVA,
+    /// and actual length. Zero means the allocation failed.
+    ///
+    /// # Safety
+    /// Outputs must name disjoint writable storage, and the CPU address
+    /// stays valid only for the lifetime of the returned DMA handle.
+    requires narf_capabilities::CapKind::DmaBuffer;
+    fn narf_accel_dma_alloc(dev: u64, len: usize, cpu: *mut usize, iova: *mut u64, actual: *mut usize) -> u64 {
+        let owner = crate::symbols::current_execution_id().0;
+        let domain = narf_lib::assert::current_domain();
+        if cpu.is_null() || iova.is_null() || actual.is_null()
+            || owner == crate::symbols::KERNEL_MODULE_ID.0 || domain == narf_lib::id::DomainId::FRAME
+        {
+            return 0;
+        }
+        let Ok(dma) = narf_bus::driver_match::module_dma_alloc_translated(owner, dev, len, domain) else {
+            return 0;
+        };
+        // SAFETY: all three outputs are non-null and the module promises disjoint storage.
+        unsafe {
+            cpu.write(dma.cpu);
+            iova.write(dma.bus);
+            actual.write(dma.len);
+        }
+        dma.handle
+    }
+
+    /// Synchronize a checked subrange of an owner-scoped DMA buffer.
+    /// Direction 0 publishes CPU writes. Direction 1 collects device writes.
+    ///
+    /// # Safety
+    /// Use the handle only while the module still owns its DMA allocation.
+    requires narf_capabilities::CapKind::DmaBuffer;
+    fn narf_accel_dma_sync(dev: u64, dma: u64, offset: usize, len: usize, direction: u32) -> i32 {
+        if direction > 1 {
+            return -22;
+        }
+        narf_bus::driver_match::module_dma_sync(
+            crate::symbols::current_execution_id().0, dev, dma, offset, len, direction == 1,
+        )
+    }
+
+    /// Publish an accelerator after firmware readiness. Callback operations
+    /// are SUBMIT, POLL, and ABORT, as documented in accel §3.
+    ///
+    /// # Safety
+    /// Callback is valid module text with signature
+    /// `extern "C" fn(u64, u32, u64, *const u8, usize) -> i32`.
+    requires narf_capabilities::CapKind::BusDevice;
+    fn narf_accel_register(dev: u64, version: u32, compute_units: u32, callback: usize) -> i32 {
+        if version != narf_accel::module_abi::VERSION || callback == 0 {
+            return -22;
+        }
+        crate::kabi_accel::register(crate::symbols::current_execution_id().0, dev, compute_units, callback)
+    }
+
     /// Allocate a coherent DMA buffer the module's CPU code may dereference:
     /// at least `len` bytes, wholly below `2^addr_bits` (32..=64), zeroed.
     /// Writes the CPU address, the device address and the reserved length,

@@ -87,6 +87,39 @@ Boot the MS-03 with `iommu.passthrough=0` to enable Intel VT-d per-device DMA
 translation. An image running with identity DMA exposes telemetry and firmware
 admission.
 
+### 3.5 Loadable Intel NPU driver
+
+On x86_64, `[drivers.accel] intel_npu = "m"` stages the driver for autoload
+and suppresses its built-in PCI registration. The `intel-npu-module`
+preset selects this configuration. The standalone build is:
+
+```sh
+cargo narf build build-module --arch x86_64 --package narf-accel \
+    --no-default-features --features module
+```
+
+The module uses the same boot, MMU, firmware and job-queue wire code as
+the built-in driver. `narf_accel_dma_prepare` attaches the module's PCI
+requester to a translated IOMMU domain with bus mastering parked.
+`narf_accel_dma_alloc` and `narf_accel_dma_sync` manage its internal
+coherent buffers through owner-scoped handles. `narf_accel_dma_stop`
+clears bus mastering and waits for the IOMMU to block the requester.
+A module retains its DMA backing if the stop cannot be confirmed.
+
+Once firmware is ready, `narf_accel_register` adds the module to the
+same accelerator registry. The callback takes a PCI token, operation,
+kernel job ID, wire pointer and byte count. Version 1 SUBMIT carries
+two little-endian 32-bit buffer counts followed by 33 pairs of
+little-endian 64-bit IOVA and byte length. The graph comes first,
+followed by 16 input slots and 16 output slots. POLL and ABORT carry
+no payload. The kernel resolves `ComputeJob` capabilities, prepares
+read-only graph and input mappings and write-only output mappings, and
+pins their backing. A rejected SUBMIT leaves ownership with the kernel.
+POLL returns `-EAGAIN` while pending and a terminal status only after
+the NPU MMU no longer uses the job or the host IOMMU has blocked DMA.
+A failed stop reports `-ENOTRECOVERABLE` and retains the job's backing.
+The registry entry is retired before the PCI context can be reused.
+
 ## 4. P2PDMA Integration
 
 One of NARF's primary innovations is the ability to wire devices together.

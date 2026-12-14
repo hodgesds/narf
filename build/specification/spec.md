@@ -94,13 +94,16 @@ kernel IPC. CI checks both native-ring feature configurations.
   the current working directory. The file lists
   `[drivers.*]` tables with `"y"` / `"n"` / `"m"` per driver
   (`[drivers.net]` with 18 keys and `[drivers.storage]` with eight, including
-  `nvme` for the standalone `drivers/nvme` crate). Unspecified keys default
+  `nvme` for the standalone `drivers/nvme` crate, and `[drivers.accel]` with
+  `intel_npu` on x86_64). Unspecified keys default
   to `"y"` and unknown tables, keys, or values fail validation. With `"m"`,
   the same invocation builds the driver's `.ko`, stamps it for the kernel ABI,
   and stages it for autoload via the embedded `modules_load=` (design §5.6).
-  Twelve keys accept `"m"`. The net keys are `aqc1xx`, `e1000`, `forcedeth`,
+  The net keys that accept `"m"` are `aqc1xx`, `e1000`, `forcedeth`,
   `i40e`, `igb`, `igc`, `ixgbe`, `mlx4`, `realtek`, `rtl8139` and `vmxnet3`.
-  The storage key is `nvme`. Selecting `"m"` for another driver fails
+  Storage supports `nvme` and the x86_64 accelerator group supports
+  `intel_npu`. The `intel-npu-module` preset selects the loadable NPU driver.
+  Selecting `"m"` for another driver fails
   validation and reports the driver name. `auto` is reserved for the lane-5
   test-config generator. The build combines the features selected by the TOML
   with extra `--features` flags. Select per-driver features through the TOML

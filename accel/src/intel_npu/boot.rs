@@ -7,18 +7,15 @@
 
 use alloc::{boxed::Box, vec::Vec};
 use core::sync::atomic::{fence, Ordering};
-use narf_bus::{pci, BusDevice, BusDeviceCap, BusKind};
-use narf_capabilities::{Cap, Write};
-use narf_io::{
-    iommu::{self, Bdf, DmaBlock, IommuMode},
-    DmaBuffer, DmaDevice, DmaDirection,
-};
-use narf_time::Deadline;
 
 use super::{
     boot_mmio::{Bank, Fault, Registers},
-    boot_mmu::{allocate, sync_to_device, Mmu, PageTable},
+    boot_mmu::{sync_to_device, Mmu, PageTable},
     boot_wire::{self as wire, BootParams, IpcHeader, Jsm},
+    platform::{
+        allocate, bus_address, sleep_us, wall_micros, Deadline, Device, DmaBuffer, DmaDevice,
+        DmaDirection,
+    },
     FirmwareLayout, IntelNpu,
 };
 
@@ -46,7 +43,7 @@ impl BootMemory {
         let mut global = PageTable::new(dma)?;
         let mut map = |address, bytes| {
             let buffer = allocate(dma, bytes)?;
-            global.map(dma, address, buffer.dma_addr().raw(), bytes, true, None)?;
+            global.map(dma, address, bus_address(&buffer), bytes, true, None)?;
             sync_to_device(&buffer);
             Ok(buffer)
         };
@@ -85,7 +82,7 @@ impl BootMemory {
             global.map(
                 dma,
                 layout.runtime.address + offset as u64,
-                buffer.dma_addr().raw(),
+                bus_address(&buffer),
                 len,
                 true,
                 layout.read_only,
@@ -119,56 +116,37 @@ pub(super) struct Session {
     memory: Option<Box<BootMemory>>,
     pub(super) registers: Registers,
     pub(super) dma: DmaDevice,
-    pub(super) bdf: Bdf,
-    pub(super) device: BusDevice,
-    cap: Cap<BusDeviceCap, Write>,
+    pub(super) device: Device,
     mastering: bool,
-}
-
-pub(super) fn endpoint_bdf(device: BusDevice) -> Option<Bdf> {
-    match device.kind {
-        BusKind::Pcie { addr, .. } if addr.segment == 0 => {
-            Some(Bdf::new(addr.bus, addr.device, addr.function))
-        }
-        _ => None,
-    }
 }
 
 impl Session {
     pub async fn boot(
         npu: &IntelNpu,
-        device: BusDevice,
-        cap: Cap<BusDeviceCap, Write>,
+        device: Device,
         layout: FirmwareLayout,
         payload: &[u8],
     ) -> Result<Self, Fault> {
-        if iommu::mode() != IommuMode::PerDomain {
-            return Err(Fault::Dma);
-        }
-        let bdf = endpoint_bdf(device).ok_or(Fault::Pci)?;
+        let bus = device.bus()?;
         if payload.len() != layout.image.bytes as usize {
             return Err(Fault::Firmware);
         }
-        let mut dma = narf_bus::dma::configure(&device).map_err(|_| Fault::Dma)?;
-        dma.dma_set_mask_and_coherent(narf_io::dma_bit_mask(48))
-            .map_err(|_| Fault::Dma)?;
+        let dma = device.dma()?;
         let registers = Registers::new(npu.regv, npu.regb)?;
         let memory = BootMemory::prepare(&dma, layout, payload)?;
         let mut session = Self {
             memory: Some(Box::new(memory)),
             registers,
             dma,
-            bdf,
             device,
-            cap,
             mastering: false,
         };
-        let result = session.start(npu, layout, bdf.bus()).await;
+        let result = session.start(npu, layout, bus).await;
         if let Err(fault) = result {
             // Block external DMA before attempting to stop the device. An IOMMU
             // failure leaves the DMA pages pinned independently of the reset.
+            let stopped = session.device.stopped();
             session.stop();
-            let stopped = *super::STOPPED.lock();
             if !stopped {
                 let _ = Mmu::disable(registers).await;
                 let _ = registers.reset().await;
@@ -184,18 +162,21 @@ impl Session {
         layout: FirmwareLayout,
         bus: u8,
     ) -> Result<(), Fault> {
-        let revision =
-            pci::read_config32(&self.cap, &self.device, 8).map_err(|_| Fault::Pci)? as u8;
+        let revision = self.device.revision()?;
         let registers = self.registers;
+        // A previous module incarnation can have left firmware running.
+        // Reset with PCI bus mastering parked before exposing a new address space.
+        #[cfg(feature = "module")]
+        registers.reset().await?;
         let ratios = registers.power_on(npu.ip_gen, revision).await?;
-        let micros = narf_time::wall::now_wall().as_nanos().max(0) / 1000;
+
         let params = BootParams {
             bus,
             device_id: npu.device_id,
             revision,
             disabled_tiles: npu.tile_disable_mask().unwrap_or(0),
             ratios,
-            wall_micros: micros.min(u64::MAX as i128) as u64,
+            wall_micros: wall_micros(),
             shave: layout.shave_bytes != 0,
         }
         .encode();
@@ -203,15 +184,8 @@ impl Session {
         memory.params.as_mut_slice().copy_from_slice(&params);
         sync_to_device(&memory.params);
         fence(Ordering::Release);
-        {
-            let stopped = super::STOPPED.lock();
-            if *stopped {
-                return Err(Fault::Pci);
-            }
-            self.mastering = true;
-            pci::set_command(&self.cap, &self.device, pci::cmd::BUS_MASTER)
-                .map_err(|_| Fault::Pci)?;
-        }
+        self.mastering = true;
+        self.device.enable_master()?;
         memory.mmu.enable(registers).await?;
         registers.start_firmware(layout.entry).await?;
         self.wait_ready().await?;
@@ -230,7 +204,7 @@ impl Session {
             if deadline.expired() {
                 return Err(Fault::Timeout(Bank::Ip, 0x200fc, 0));
             }
-            narf_time::usleep_range(25, 75).await;
+            sleep_us(25, 75).await;
         }
     }
 
@@ -258,7 +232,7 @@ impl Session {
             if deadline.expired() {
                 return Err(Fault::Timeout(Bank::Ip, 0x200fc, 0));
             }
-            narf_time::usleep_range(25, 75).await;
+            sleep_us(25, 75).await;
         }
     }
 
@@ -288,6 +262,21 @@ impl Session {
         free_rx(&memory.rx, data + 12);
         free_rx(&memory.rx, offset + 12);
         Ok(Some((header.channel, message)))
+    }
+
+    /// Decode the one outstanding job's terminal message and withdraw its
+    /// private MMU translations before the caller releases the DMA buffers.
+    pub async fn job_complete(&mut self, id: u32) -> Result<Option<bool>, Fault> {
+        match self.receive()? {
+            None => Ok(None),
+            Some((wire::JOB_CHANNEL, message))
+                if message.kind == wire::JOB_DONE && message.job == id =>
+            {
+                self.set_job_table(None).await?;
+                Ok(Some(message.result == 0 && message.job_status == 0))
+            }
+            Some(_) => Err(Fault::Protocol),
+        }
     }
 
     pub async fn set_job_table(&mut self, table: Option<&PageTable>) -> Result<(), Fault> {
@@ -344,8 +333,7 @@ impl Session {
     /// invalidation wait. A failed block leaves all exposed storage pinned.
     pub fn stop(&mut self) -> bool {
         if self.mastering {
-            let _ = pci::clear_command(&self.cap, &self.device, pci::cmd::BUS_MASTER);
-            if iommu::block_device_dma(self.bdf) != Ok(DmaBlock::Blocked) {
+            if !self.device.stop() {
                 return false;
             }
             self.mastering = false;

@@ -833,18 +833,17 @@ version = "7.0.0"
 dependencies = [
  "async-trait",
  "bitflags",
- "futures",
  "narf-bus",
  "narf-capabilities",
  "narf-console",
+ "narf-driver-macros",
  "narf-drivers",
  "narf-firmware",
  "narf-init",
  "narf-io",
- "narf-ipc",
  "narf-kernel-test",
  "narf-lib",
- "narf-net",
+ "narf-module-rt",
  "narf-scheduler",
  "narf-time",
 ]
@@ -3758,6 +3757,8 @@ dependencies = [
 name = "narf-modules"
 version = "7.0.0"
 dependencies = [
+ "async-trait",
+ "narf-accel",
  "narf-aml",
  "narf-arch",
  "narf-block",

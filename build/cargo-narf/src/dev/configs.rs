@@ -201,6 +201,7 @@ pub const STORAGE_KEYS: &[&str] = &[
 /// `*-module-only` census in the programme record updated) in the
 /// same change — never invent a row ahead of the crate.
 pub const MODULE_CRATES: &[(&str, &str, &str)] = &[
+    ("accel", "intel_npu", "narf-accel"),
     ("net", "aqc1xx", "narf-drivers-net-aqc1xx"),
     ("net", "e1000", "narf-drivers-net-e1000"),
     ("net", "forcedeth", "narf-drivers-net-forcedeth"),
@@ -276,6 +277,8 @@ pub struct DriverConfig {
     pub net: BTreeMap<&'static str, Selection>,
     /// `[drivers.storage]`, one entry per key in [`STORAGE_KEYS`].
     pub storage: BTreeMap<&'static str, Selection>,
+    /// [drivers.accel] selections.
+    pub accel: BTreeMap<&'static str, Selection>,
 }
 
 impl DriverConfig {
@@ -285,6 +288,7 @@ impl DriverConfig {
         DriverConfig {
             net: NET_KEYS.iter().map(|k| (*k, Selection::Yes)).collect(),
             storage: STORAGE_KEYS.iter().map(|k| (*k, Selection::Yes)).collect(),
+            accel: BTreeMap::from([("intel_npu", Selection::Yes)]),
         }
     }
 }
@@ -350,6 +354,7 @@ pub fn parse(text: &str, file: &Path) -> Result<DriverConfig> {
             match group.as_str() {
                 "net" => (NET_KEYS, &mut config.net),
                 "storage" => (STORAGE_KEYS, &mut config.storage),
+                "accel" => (&["intel_npu"], &mut config.accel),
                 "gpu" => {
                     bail!(
                         "unknown table in {}: [drivers.gpu] has no selection surface yet — \
@@ -480,7 +485,11 @@ pub fn translate(config: DriverConfig, source: PathBuf) -> Result<ResolvedConfig
     // MODULE_CRATES is missing because its module probe is
     // registration-only — not because it has no module crate.
     let mut modules: Vec<ModuleSelection> = Vec::new();
-    for (group, keys) in [("net", &config.net), ("storage", &config.storage)] {
+    for (group, keys) in [
+        ("net", &config.net),
+        ("storage", &config.storage),
+        ("accel", &config.accel),
+    ] {
         for (key, selection) in keys {
             if *selection != Selection::Module {
                 continue;
@@ -535,6 +544,9 @@ pub fn translate(config: DriverConfig, source: PathBuf) -> Result<ResolvedConfig
     // facade feature — and it does NOT pull in the storage gate.
     if config.storage.get("nvme") == Some(&Selection::Yes) {
         features.push("drivers-nvme".to_string());
+    }
+    if config.accel["intel_npu"] != Selection::Yes {
+        features.push("intel-npu-no-builtin".to_string());
     }
     Ok(ResolvedConfig {
         no_default_features: true,
@@ -596,6 +608,19 @@ mod tests {
         );
         expected.push("drivers-nvme".to_string());
         expected
+    }
+
+    #[test]
+    fn intel_npu_config_selects_only_one_driver_form() {
+        for (value, module_count) in [("m", 1), ("n", 0)] {
+            let config = resolve_text(&format!("[drivers.accel]\nintel_npu = \"{value}\"\n"))
+                .expect("Intel NPU selection");
+            assert!(config.features.iter().any(|f| f == "intel-npu-no-builtin"));
+            assert_eq!(config.modules.len(), module_count);
+            if let Some(module) = config.modules.first() {
+                assert_eq!(module.package, "narf-accel");
+            }
+        }
     }
 
     #[test]
@@ -1088,6 +1113,7 @@ mod tests {
     /// the 12-crate lists must NOT contain.
     fn module_crate_manifest(group: &str, key: &str) -> String {
         match (group, key) {
+            ("accel", "intel_npu") => "accel".to_string(),
             ("net", key) => format!("drivers/net/{key}"),
             ("storage", "nvme") => "drivers/nvme".to_string(),
             (group, key) => panic!("no manifest mapping for {group}/{key}"),

@@ -8,8 +8,8 @@
 //! The NPU's stage-one page tables carry host-IOMMU IOVAs. These mappings
 //! are separate from the host IOMMU's requester-ID protection.
 
+use super::platform::{allocate, bus_address, DmaBuffer, DmaDevice, DmaDirection};
 use alloc::vec::Vec;
-use narf_io::{dma_alloc_coherent, DmaBuffer, DmaDevice, DmaDirection};
 
 use super::boot_mmio::{Bank, Fault, Registers};
 use super::boot_wire::{put64, PAGE};
@@ -45,11 +45,6 @@ const CFGI_ALL: [u64; 2] = [0x04, 0x1f];
 const TLBI_ALL: [u64; 2] = [0x30, 0];
 const SYNC: [u64; 2] = [0x46, 0];
 
-pub(super) fn allocate(dma: &DmaDevice, len: usize) -> Result<DmaBuffer, Fault> {
-    let domain = narf_lib::id::DomainId::new(narf_drivers::BoundKind::Other.default_domain());
-    dma_alloc_coherent(dma, len, domain).map_err(|_| Fault::Dma)
-}
-
 pub(super) fn sync_to_device(buffer: &DmaBuffer) {
     buffer.sync_for_device(0, buffer.len(), DmaDirection::ToDevice);
 }
@@ -76,14 +71,14 @@ impl PageTable {
     fn allocate_page(&mut self, dma: &DmaDevice) -> Result<usize, Fault> {
         self.pages.try_reserve(1).map_err(|_| Fault::Dma)?;
         let buffer = allocate(dma, PAGE)?;
-        bus_page(buffer.dma_addr().raw())?;
+        bus_page(bus_address(&buffer))?;
         let index = self.pages.len();
         self.pages.push(buffer);
         Ok(index)
     }
 
     pub fn root(&self) -> u64 {
-        self.pages[0].dma_addr().raw()
+        bus_address(&self.pages[0])
     }
 
     pub fn map(
@@ -120,6 +115,37 @@ impl PageTable {
         Ok(())
     }
 
+    /// Map the kernel-validated job spans at the NPU's fixed ABI addresses.
+    pub fn map_job(
+        &mut self,
+        dma: &DmaDevice,
+        buffers: &crate::module_abi::JobBuffers,
+    ) -> Result<(), Fault> {
+        use crate::module_abi::{BUFFER_STRIDE, COMMAND_ADDRESS, INPUT_BASE, OUTPUT_BASE};
+        let inputs = buffers
+            .inputs
+            .get(..buffers.input_count as usize)
+            .ok_or(Fault::Protocol)?;
+        let outputs = buffers
+            .outputs
+            .get(..buffers.output_count as usize)
+            .ok_or(Fault::Protocol)?;
+        let mut map = |address, span: crate::module_abi::DmaSpan, writable| {
+            if span.bytes > BUFFER_STRIDE {
+                return Err(Fault::Dma);
+            }
+            self.map(dma, address, span.iova, span.bytes as usize, writable, None)
+        };
+        map(COMMAND_ADDRESS, buffers.graph, false)?;
+        for (i, &span) in inputs.iter().enumerate() {
+            map(INPUT_BASE + i as u64 * BUFFER_STRIDE, span, false)?;
+        }
+        for (i, &span) in outputs.iter().enumerate() {
+            map(OUTPUT_BASE + i as u64 * BUFFER_STRIDE, span, true)?;
+        }
+        Ok(())
+    }
+
     fn map_page(&mut self, dma: &DmaDevice, address: u64, leaf: u64) -> Result<(), Fault> {
         let mut page = 0;
         for shift in [39, 30, 21] {
@@ -127,13 +153,13 @@ impl PageTable {
             let entry = self.entry(page, offset);
             page = if entry == 0 {
                 let child = self.allocate_page(dma)?;
-                let pointer = self.pages[child].dma_addr().raw() | TABLE;
+                let pointer = bus_address(&self.pages[child]) | TABLE;
                 put64(self.pages[page].as_mut_slice(), offset, pointer);
                 child
             } else {
                 self.pages
                     .iter()
-                    .position(|child| child.dma_addr().raw() == entry & ADDRESS)
+                    .position(|child| bus_address(child) == entry & ADDRESS)
                     .ok_or(Fault::Dma)?
             };
         }
@@ -182,7 +208,7 @@ impl Mmu {
             events: allocate(dma, PAGE)?,
             producer: 0,
         };
-        let context_base = bus_page(mmu.contexts.dma_addr().raw())?;
+        let context_base = bus_page(bus_address(&mmu.contexts))?;
         let stream = context_base | (8 << 59) | (5 << 1) | 1;
         let options = (2_u64 << 48) | (1 << 27) | (1 << 19) | (2 << 13);
         for id in [0, 3] {
@@ -243,12 +269,12 @@ impl Mmu {
         registers.write(ip, CR1, 0xd75)?;
         registers.write64(
             STRTAB_BASE,
-            bus_page(self.streams.dma_addr().raw())? | QUEUE_FLAG,
+            bus_page(bus_address(&self.streams))? | QUEUE_FLAG,
         )?;
         registers.write(ip, STRTAB_CFG, 2)?;
         registers.write64(
             CMDQ_BASE,
-            bus_page(self.command.dma_addr().raw())? | QUEUE_FLAG | 4,
+            bus_page(bus_address(&self.command))? | QUEUE_FLAG | 4,
         )?;
         sync_to_device(&self.command);
         registers.write(ip, CMDQ_PROD, 0)?;
@@ -257,7 +283,7 @@ impl Mmu {
         self.sync_commands(registers, &[CFGI_ALL, TLBI_ALL]).await?;
         registers.write64(
             EVTQ_BASE,
-            bus_page(self.events.dma_addr().raw())? | QUEUE_FLAG | 4,
+            bus_page(bus_address(&self.events))? | QUEUE_FLAG | 4,
         )?;
         sync_to_device(&self.events);
         registers.write(ip, EVTQ_PROD, 0)?;
