@@ -691,6 +691,16 @@ impl<const RING_IDS: usize> Jobs<RING_IDS> {
             .is_some_and(|done| signaled(done, ticket as u32))
     }
 
+    /// A client-visible ticket can fail before emission. Physical retirement
+    /// alone does not supersede a persistent fault.
+    pub(crate) fn ticket_result(&self, ticket: u64) -> Option<Result<bool, FsError>> {
+        if let Some(error) = self.error(ticket) {
+            Some(Err(error))
+        } else {
+            self.retired(ticket).then_some(Ok(true))
+        }
+    }
+
     pub fn hw(&self, ticket: u64) -> Option<u64> {
         self.pending.get(&ticket)?.hw
     }

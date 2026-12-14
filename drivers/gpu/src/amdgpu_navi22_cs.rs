@@ -466,24 +466,19 @@ impl Submitter {
         if (ticket >> 32) as u32 & !15 != ring_index(self.epoch, 0) {
             return Ok(true);
         }
+        let ring = jobs::ring_id(ticket);
         loop {
             let observed = crate::amdgpu_fence_navi22::change_sequence();
-            let completed = self.progress();
-            if let Some(error) = self.jobs.lock().error(ticket) {
-                return Err(error);
+            if let Some(result) = self.jobs.lock().ticket_result(ticket) {
+                return result;
             }
-            if self.jobs.lock().retired(ticket) {
-                return Ok(true);
+            // A queued ticket has no hardware sequence yet. Publication
+            // reconciles it against writeback even if the IRQ arrived first.
+            let progress = self.progress_ring(ring);
+            if let Some(result) = self.jobs.lock().ticket_result(ticket) {
+                return result;
             }
-            let completed = completed.ok_or(FsError::NoDevice)?;
-            // A queued job has no hardware fence yet: wait for the drainer
-            // to publish it (or fail it) rather than comparing its
-            // scheduler ticket with hardware sequences.
-            if let Some(hw) = self.jobs.lock().hw(ticket) {
-                if job_done(self.epoch, completed, hw) {
-                    return Ok(true);
-                }
-            }
+            progress.ok_or(FsError::NoDevice)?;
             if narf_time::monotonic_ns() >= deadline_ns {
                 return Ok(false);
             }
@@ -771,27 +766,11 @@ impl crate::amdgpu_cs::Submitter for Submitter {
         if (ticket >> 32) as u32 & !15 != ring_index(self.epoch, 0) {
             return true;
         }
-        // A vanished device makes no more progress; report done so waiters
-        // cannot wedge.
-        if self.progress().is_none() {
+        if self.jobs.lock().ticket_result(ticket).is_some() {
             return true;
         }
-        {
-            let jobs = self.jobs.lock();
-            if jobs.retired(ticket) || jobs.error(ticket).is_some() {
-                return true;
-            }
-        }
-        // Not proven by the cache: `progress()` serves a snapshot up to
-        // SAMPLE_MAX_AGE_NS old, invalidated only by a fence IRQ, so a
-        // fence completed — or a device gone dark — since the last sample
-        // is invisible to a one-shot query. Sample only this ticket's
-        // ring before answering false, as `retired` already does (and as
-        // Navi48's `signalled` does).
-        let id = (ticket >> 32) as usize & 15;
-        let _ = self.progress_ring(id);
-        let jobs = self.jobs.lock();
-        jobs.retired(ticket) || jobs.error(ticket).is_some()
+        self.progress_ring(jobs::ring_id(ticket)).is_none()
+            || self.jobs.lock().ticket_result(ticket).is_some()
     }
     fn retired(&self, ticket: u64) -> bool {
         if self.jobs.lock().retired(ticket) {

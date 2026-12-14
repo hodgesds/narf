@@ -12327,9 +12327,10 @@ newer owner's IVs. `close(reason)` lets other owners report device loss.
 resume at wptr+32, clear pulse) and decodes up to 8×32 SOC15 IVs per call
 (`Iv`, with `cp_queue`, `page_fault`, `hpd` helpers). It skips client ids
 ≥ 0x20, all-ones and misaligned entries as malformed and writes the rptr back.
-It runs in task context only: the IRQ handler records a count. With MSI or
-MSI-X the vector alone wakes a waiter, which registers for it before draining
-(no timer, as Linux drains from `amdgpu_irq_handler`); polled delivery samples
+With MSI or MSI-X one device task drains the interrupt ring in task context.
+Repeated interrupts coalesce until the task polls. Reaching its drain budget
+reschedules that task. Dispatch wakes only mailboxes that received an IV.
+The same contract covers the Navi31/32/33 two-ring handler. Polled delivery samples
 the ring every 1 ms and a ring not yet routed every 10 ms. The boot trap round
 trip (`prove`) that finds its IV in the ring without an interrupt for it
 treats the route as failed: it tears the vector down as a failed routing in
@@ -12351,11 +12352,16 @@ SDMA engines, the sources Linux's fence driver arms with `amdgpu_irq_get` (the
 KIQ stays polled). `Stage::FenceInterrupts`, the final ColdBoot stage, runs it
 with the queue routes subscribed before unmasking. One task handles `GFX_EOP`,
 `SDMA0_TRAP` through `SDMA3_TRAP`, and the three CP faults. Its sources share
-one vector registration and polling timer. Each retains its own bounded FIFO.
+a mailbox waiter and polling fallback timer. Each retains its own bounded FIFO.
 The task visits ready sources round-robin and calls
 `amdgpu_fence_navi22::notify` for the decoded engine (`notify_all` on a
 terminal IH error). VCN/JPEG traps use a separate task with the same mailbox
 mechanism for sources newly claimed on start or resume. A subscription failure only logs; fences keep polling.
+The RDNA2 handler records ring progress before notifying fence waiters.
+Phoenix and Navi48 publish ordinary completions to their shared job waiters.
+Navi48 also routes the event to its exact endpoint. A fault or lost batch
+wakes all fence waiters to recheck hardware.
+
 The same stage enables `gfx_v10_0_late_init`'s CP error interrupts on the
 owned queues — `PRIV_REG_INT_ENABLE`, `OPCODE_ERROR_INT_ENABLE` and (GFX
 `CP_INT_CNTL_RING0` only) `PRIV_INSTR_INT_ENABLE`, beside the existing

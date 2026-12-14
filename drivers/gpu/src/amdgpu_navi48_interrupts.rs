@@ -426,6 +426,7 @@ impl Service {
                 // evidence, so a woken owner never races the latch.
                 let mut unmatched = [None; 32];
                 let mut signaled = false;
+                let mut faulted = false;
                 {
                     let mut table = dispatch::TABLE.lock();
                     for ((slot, event), deliver) in unmatched
@@ -442,24 +443,23 @@ impl Service {
                         // now stale. Other deliveries leave the cache
                         // alone — the watchdog's 100 ms cap still bounds
                         // a wait when a vector is lost.
-                        if matches!(
-                            delivery,
-                            dispatch::Delivery::Signaled | dispatch::Delivery::Faulted(_)
-                        ) {
-                            signaled = true;
-                        }
+                        signaled |= matches!(delivery, dispatch::Delivery::Signaled);
+                        faulted |= matches!(delivery, dispatch::Delivery::Faulted(_));
                         *slot = reason(delivery).map(|r| (*event, r));
                     }
                 }
-                if signaled {
+                if faulted || batch.lost {
                     crate::amdgpu_fence_navi22::notify_all();
+                } else if signaled {
+                    // TABLE already woke the exact endpoint. Native job and
+                    // gang waiters also observe the shared change sequence.
+                    crate::amdgpu_fence_navi22::notify_change();
                 }
                 self.log(&unmatched);
                 if batch.lost {
                     // Overwritten vectors may have held completions, display
                     // events or faults: wake every owner to re-check, and
                     // read the VM latches whose IVs may be gone.
-                    crate::amdgpu_fence_navi22::notify_all();
                     dispatch::TABLE.lock().lost();
                     match self.faults.sweep() {
                         Ok(found) => {

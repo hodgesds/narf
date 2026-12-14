@@ -461,6 +461,61 @@ kernel_test_in!(
     "drivers/gpu/ih-navi22",
     ih_navi22_decode_helpers_and_source_tables
 );
+fn ih_navi22_vector_wakes_one_drainer_then_only_the_addressed_source() -> TestResult {
+    let (_pool, shared, handle) = fixture();
+    enable(&shared, true).unwrap();
+    shared.hub.set_delivery(Delivery::Msi { vector: 0x60 });
+    let generation = shared.hub.service.reset();
+    let mut owner = core::pin::pin!(shared
+        .hub
+        .service
+        .serve(generation, || shared.drain().is_ok()));
+    let service_count = Arc::new(Count(AtomicUsize::new(0)));
+    let service_waker = Waker::from(service_count.clone());
+    let mut service_cx = Context::from_waker(&service_waker);
+    let mut gfx = handle.subscribe(source::GFX_EOP).unwrap();
+    let mut thermal = handle.subscribe(source::THERMAL_HIGH).unwrap();
+    let gfx_count = Arc::new(Count(AtomicUsize::new(0)));
+    let thermal_count = Arc::new(Count(AtomicUsize::new(0)));
+    let gfx_waker = Waker::from(gfx_count.clone());
+    let thermal_waker = Waker::from(thermal_count.clone());
+    let mut gfx_wait = core::pin::pin!(gfx.wait());
+    let mut thermal_wait = core::pin::pin!(thermal.wait());
+    let mut gfx_cx = Context::from_waker(&gfx_waker);
+    let mut thermal_cx = Context::from_waker(&thermal_waker);
+    if owner.as_mut().poll(&mut service_cx).is_ready()
+        || gfx_wait.as_mut().poll(&mut gfx_cx).is_ready()
+        || thermal_wait.as_mut().poll(&mut thermal_cx).is_ready()
+    {
+        return TestResult::Fail("empty interrupt ring completed a waiter");
+    }
+    let entry = iv(source::GFX_EOP, 0, 7);
+    with(&shared, |e| e.io.push(entry));
+    shared.hub.record_interrupt();
+    shared.hub.record_interrupt();
+    if service_count.0.load(Ordering::Relaxed) != 1
+        || gfx_count.0.load(Ordering::Relaxed) != 0
+        || thermal_count.0.load(Ordering::Relaxed) != 0
+        || owner.as_mut().poll(&mut service_cx).is_ready()
+        || gfx_count.0.load(Ordering::Relaxed) != 1
+        || thermal_count.0.load(Ordering::Relaxed) != 0
+        || gfx_wait.as_mut().poll(&mut gfx_cx) != Poll::Ready(Ok(Iv::decode(entry)))
+    {
+        return TestResult::Fail("vector or decoded EOP woke the wrong owners");
+    }
+    shared.hub.close(Closed::Disabled);
+    if owner.as_mut().poll(&mut service_cx).is_pending()
+        || thermal_wait.as_mut().poll(&mut thermal_cx) != Poll::Ready(Err(Closed::Disabled))
+    {
+        return TestResult::Fail("shutdown left a drainer or subscriber parked");
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "drivers/gpu/ih-navi22",
+    ih_navi22_vector_wakes_one_drainer_then_only_the_addressed_source
+);
+
 fn ih_navi22_revocation_retires_stale_generations() -> TestResult {
     let (_pool, shared, handle) = fixture();
     enable(&shared, true).unwrap();

@@ -554,8 +554,8 @@ pub(crate) fn route_fences(
             match subscriptions.wait().await {
                 Ok(iv) => {
                     if let Some(engine) = fence_engine(&iv) {
-                        crate::amdgpu_fence_navi22::notify(engine);
                         crate::amdgpu_navi22_cs::fence_interrupt(engine);
+                        crate::amdgpu_fence_navi22::notify(engine);
                     } else if matches!(
                         iv.source(),
                         source::GFX_BAD_OPCODE | source::GFX_PRIV_REG | source::GFX_PRIV_INSTR
