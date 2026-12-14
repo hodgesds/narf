@@ -2095,3 +2095,150 @@ fn smoke_epr_capabilities_count_bounds() -> TestResult {
     TestResult::Pass
 }
 kernel_test_in!("usbpd/extended", smoke_epr_capabilities_count_bounds);
+
+fn smoke_extended_frame_wire_round_trip() -> TestResult {
+    use crate::extended::{
+        decode_epr_capabilities, decode_extended_frame, encode_chunk_frame,
+        encode_epr_capabilities, encode_request_chunk_frame, ChunkOutcome, ChunkReassembler,
+        ChunkSender, ExtMsgType,
+    };
+    // 11 PDOs = 44 bytes = chunks of 26 + 18, driven end to end
+    // through wire frames: sender chunk -> frame -> decode ->
+    // reassembler, with a Request Chunk frame in between.
+    let pdos = vec![epr_caps_fixture()[0]; 11];
+    let block = match encode_epr_capabilities(&pdos) {
+        Ok(b) => b,
+        Err(_) => return TestResult::Fail("fixture block must encode"),
+    };
+    let sender = match ChunkSender::new(ExtMsgType::EprSourceCapabilities, block.clone()) {
+        Ok(s) => s,
+        Err(_) => return TestResult::Fail("sender must accept fixture block"),
+    };
+    let mut rx = ChunkReassembler::new();
+    let mut next = 0u8;
+    loop {
+        let chunk = match sender.chunk(next) {
+            Ok(c) => c,
+            Err(_) => return TestResult::Fail("sender chunk must exist"),
+        };
+        let frame = encode_chunk_frame(
+            ExtMsgType::EprSourceCapabilities,
+            DataRole::Dfp,
+            PowerRole::Source,
+            SpecRev::R3_0,
+            next,
+            &chunk,
+        );
+        // Full chunk: 2 header + 7 objects; last chunk (18 data
+        // bytes): 2 header + 5 objects.
+        let want_len = if next == 0 { 30 } else { 22 };
+        if frame.len() != want_len {
+            return TestResult::Fail("extended frame length drift");
+        }
+        let decoded = match decode_extended_frame(&frame) {
+            Ok(f) => f,
+            Err(_) => return TestResult::Fail("own frame must decode"),
+        };
+        if !decoded.header.extended
+            || decoded.msg_type != ExtMsgType::EprSourceCapabilities
+            || decoded.ext_header != chunk.header
+            || decoded.payload != chunk.data
+        {
+            return TestResult::Fail("extended frame round-trip mismatch");
+        }
+        match rx.feed(decoded.msg_type, decoded.ext_header, &decoded.payload) {
+            Ok(ChunkOutcome::NeedChunk { chunk_number, .. }) => {
+                // Answer with a Request Chunk frame and pin its
+                // shape: 6 bytes, request bit set, no payload.
+                let req = encode_request_chunk_frame(
+                    ExtMsgType::EprSourceCapabilities,
+                    DataRole::Ufp,
+                    PowerRole::Sink,
+                    SpecRev::R3_0,
+                    0,
+                    chunk_number,
+                );
+                let req_decoded = match decode_extended_frame(&req) {
+                    Ok(f) => f,
+                    Err(_) => return TestResult::Fail("request frame must decode"),
+                };
+                if req.len() != 6
+                    || !req_decoded.ext_header.request_chunk
+                    || req_decoded.ext_header.chunk_number != chunk_number
+                    || !req_decoded.payload.is_empty()
+                {
+                    return TestResult::Fail("request chunk frame drift");
+                }
+                next = chunk_number;
+            }
+            Ok(ChunkOutcome::Complete { data, .. }) => {
+                if data != block
+                    || decode_epr_capabilities(&data).map(|p| p.len()) != Ok(pdos.len())
+                {
+                    return TestResult::Fail("reassembled EPR caps mismatch");
+                }
+                return TestResult::Pass;
+            }
+            Err(_) => return TestResult::Fail("reassembler refused wire chunk"),
+        }
+    }
+}
+kernel_test_in!("usbpd/extended", smoke_extended_frame_wire_round_trip);
+
+fn smoke_extended_frame_rejects_malformed() -> TestResult {
+    use crate::extended::{
+        decode_extended_frame, encode_chunk_frame, ChunkSender, ExtError, ExtMsgType,
+    };
+    let sender = match ChunkSender::new(ExtMsgType::Status, vec![0xA5; 30]) {
+        Ok(s) => s,
+        Err(_) => return TestResult::Fail("sender must accept 30-byte block"),
+    };
+    let chunk = match sender.chunk(1) {
+        Ok(c) => c,
+        Err(_) => return TestResult::Fail("chunk 1 must exist"),
+    };
+    let frame = encode_chunk_frame(
+        ExtMsgType::Status,
+        DataRole::Dfp,
+        PowerRole::Source,
+        SpecRev::R3_0,
+        0,
+        &chunk,
+    );
+    // Chunk 1 carries 4 data bytes: 2 + 4*(2+4 ceil 4) = 10 bytes,
+    // last 2 bytes zero padding.
+    if frame.len() != 10 || decode_extended_frame(&frame).is_err() {
+        return TestResult::Fail("short last chunk frame drift");
+    }
+    // Non-zero padding is malformed.
+    let mut bad = frame.clone();
+    *bad.last_mut().unwrap() = 1;
+    if decode_extended_frame(&bad) != Err(ExtError::MalformedFrame) {
+        return TestResult::Fail("non-zero padding must be refused");
+    }
+    // Extended bit clear is not an extended frame.
+    let mut bad = frame.clone();
+    bad[1] &= 0x7F;
+    if decode_extended_frame(&bad) != Err(ExtError::MalformedFrame) {
+        return TestResult::Fail("standard frame must be refused");
+    }
+    // Truncated frame disagrees with Number of Data Objects.
+    if decode_extended_frame(&frame[..6]) != Err(ExtError::MalformedFrame) {
+        return TestResult::Fail("truncated frame must be refused");
+    }
+    // Reserved extended message type (0x13) is malformed.
+    let mut bad = frame.clone();
+    bad[0] = (bad[0] & 0xE0) | 0x13;
+    if decode_extended_frame(&bad) != Err(ExtError::MalformedFrame) {
+        return TestResult::Fail("reserved extended type must be refused");
+    }
+    // Chunked bit clear reports unchunked, not malformed, so the
+    // caller answers Not_Supported as Linux tcpm does.
+    let mut bad = frame;
+    bad[3] &= 0x7F;
+    if decode_extended_frame(&bad) != Err(ExtError::UnchunkedUnsupported) {
+        return TestResult::Fail("unchunked frame must report unchunked");
+    }
+    TestResult::Pass
+}
+kernel_test_in!("usbpd/extended", smoke_extended_frame_rejects_malformed);

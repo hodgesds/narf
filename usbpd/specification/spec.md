@@ -114,8 +114,14 @@ point.**
   chunked transport (26-byte chunks, 260-byte block cap, sender
   serving chunks by number, reassembler enforcing in-order chunks
   with one message type and Data Size and resetting on any
-  desync), and the EPR capabilities PDO-list codec (positions
-  1..=11, little-endian PDOs). Chunked only, matching Linux tcpm:
+  desync), the EPR capabilities PDO-list codec (positions
+  1..=11, little-endian PDOs), and the wire framing between the
+  chunk transport and a TCPC FIFO (`encode_chunk_frame` /
+  `encode_request_chunk_frame` / `decode_extended_frame`:
+  Extended bit set, Number of Data Objects covering Extended
+  Header + chunk data, zero padding; decode is strict on frame
+  length, object count, reserved types, and padding). Chunked
+  only, matching Linux tcpm:
   an unchunked Extended message is refused for the caller to
   answer Not_Supported. TCPM wiring — sending EPR capabilities
   after EPR entry and answering Request Chunk in the policy
