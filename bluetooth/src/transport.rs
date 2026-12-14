@@ -21,8 +21,11 @@
 //! Controllers" v1.0: class 0xE0, subclass 0x01, protocol 0x01.
 //!
 //! Stage 2: `HciTransport` gains optional `send_sco` / `recv_sco`
-//! with default no-op implementations so existing transports don't
-//! need updates. Linux reference: `drivers/bluetooth/btusb.c` —
+//! (and `send_iso` / `recv_iso` for LE Audio) whose defaults fail
+//! closed with [`TransportError::Unsupported`] — a transport that
+//! cannot carry synchronous/isochronous data must say so, never
+//! silently drop it (issue #3748). Linux reference:
+//! `drivers/bluetooth/btusb.c` —
 //! `btusb_send_frame` dispatches on packet-type indicator byte to
 //! select control/bulk/isoch endpoint.
 
@@ -102,8 +105,11 @@ pub trait BytePort: Send + Sync + Debug {
 ///
 /// Stage 2 extends the trait with optional `send_sco` / `recv_sco`
 /// so the SCO audio channel can be pumped independently of the ACL
-/// data plane. Default implementations return `Ok(())` / `Ok(None)`
-/// so transports that don't yet support SCO compile without changes.
+/// data plane, and `send_iso` / `recv_iso` for the LE Audio ISO
+/// channel (HCI packet type 0x05, Vol 4 Part E §5.4.5). The
+/// defaults fail closed with [`TransportError::Unsupported`]:
+/// reporting success for a packet that went nowhere would make
+/// HFP/LE-Audio callers believe audio is flowing (issue #3748).
 pub trait HciTransport: Send + Sync + Debug {
     /// Submit a Command packet (the 0x01 indicator is added by the
     /// transport when needed; on USB the indicator is implicit in the
@@ -121,15 +127,31 @@ pub trait HciTransport: Send + Sync + Debug {
     fn recv_acl(&self) -> Result<Option<Vec<u8>>, TransportError>;
 
     /// Submit a Synchronous Data (SCO/eSCO) packet.
-    /// Default: no-op (transports without SCO ignore this).
+    /// Default: [`TransportError::Unsupported`] (fail closed).
     fn send_sco(&self, _data: &[u8]) -> Result<(), TransportError> {
-        Ok(())
+        Err(TransportError::Unsupported)
     }
 
     /// Pull pending Synchronous Data. Returns `None` when no data
-    /// is ready. Default: always None.
+    /// is ready. Default: [`TransportError::Unsupported`], so a
+    /// caller polling a SCO-less transport learns that instead of
+    /// waiting forever on an always-empty queue.
     fn recv_sco(&self) -> Result<Option<Vec<u8>>, TransportError> {
-        Ok(None)
+        Err(TransportError::Unsupported)
+    }
+
+    /// Submit an ISO Data packet (LE Audio, HCI packet type 0x05).
+    /// Default: [`TransportError::Unsupported`] until a transport
+    /// wires an ISO channel (btusb isoch alt settings / H4 framing;
+    /// issue #1316).
+    fn send_iso(&self, _data: &[u8]) -> Result<(), TransportError> {
+        Err(TransportError::Unsupported)
+    }
+
+    /// Pull pending ISO Data. Default:
+    /// [`TransportError::Unsupported`], as [`Self::recv_sco`].
+    fn recv_iso(&self) -> Result<Option<Vec<u8>>, TransportError> {
+        Err(TransportError::Unsupported)
     }
 
     /// Have `waker` woken whenever inbound data may be pending: the event,
@@ -200,6 +222,8 @@ pub fn __test_reset() {
 pub struct LoopbackTransport {
     inbox: IrqSafeSpinLock<Vec<Event>>,
     sent: IrqSafeSpinLock<Vec<Command>>,
+    sent_sco: IrqSafeSpinLock<Vec<Vec<u8>>>,
+    sent_iso: IrqSafeSpinLock<Vec<Vec<u8>>>,
     name: &'static str,
 }
 
@@ -208,6 +232,8 @@ impl LoopbackTransport {
         Self {
             inbox: IrqSafeSpinLock::new(Vec::new()),
             sent: IrqSafeSpinLock::new(Vec::new()),
+            sent_sco: IrqSafeSpinLock::new(Vec::new()),
+            sent_iso: IrqSafeSpinLock::new(Vec::new()),
             name,
         }
     }
@@ -220,6 +246,16 @@ impl LoopbackTransport {
     /// Snapshot every command the controller has sent.
     pub fn sent_commands(&self) -> Vec<Command> {
         self.sent.lock().clone()
+    }
+
+    /// Snapshot every SCO packet submitted via `send_sco`.
+    pub fn sent_sco(&self) -> Vec<Vec<u8>> {
+        self.sent_sco.lock().clone()
+    }
+
+    /// Snapshot every ISO packet submitted via `send_iso`.
+    pub fn sent_iso(&self) -> Vec<Vec<u8>> {
+        self.sent_iso.lock().clone()
     }
 }
 
@@ -245,8 +281,26 @@ impl HciTransport for LoopbackTransport {
         Ok(None)
     }
 
-    // send_sco / recv_sco use the default no-op implementations from
-    // the trait — the loopback transport doesn't need SCO.
+    // The loopback explicitly accepts and records SCO/ISO so
+    // fixtures prove forwarding; the trait defaults refuse.
+    fn send_sco(&self, data: &[u8]) -> Result<(), TransportError> {
+        self.sent_sco.lock().push(data.to_vec());
+        Ok(())
+    }
+
+    fn recv_sco(&self) -> Result<Option<Vec<u8>>, TransportError> {
+        Ok(None)
+    }
+
+    fn send_iso(&self, data: &[u8]) -> Result<(), TransportError> {
+        self.sent_iso.lock().push(data.to_vec());
+        Ok(())
+    }
+
+    fn recv_iso(&self) -> Result<Option<Vec<u8>>, TransportError> {
+        Ok(None)
+    }
+
     fn name(&self) -> &'static str {
         self.name
     }
