@@ -44,24 +44,56 @@
 //!
 //! This is not Linux's group runqueue hierarchy: cgroup `cpu.weight`
 //! still collapses to a per-task nice (tracker #3711, defect 2), and the
-//! native classes remain strict above the fair group, so `Batch`/`Idle`
-//! peers do not compete with `Default` work here even though Linux folds
-//! `SCHED_BATCH`/`SCHED_IDLE` into the fair class (defect 7).
+//! native classes remain strict above the fair group even though Linux
+//! folds `SCHED_BATCH`/`SCHED_IDLE` into the fair class (defect 7). Two
+//! Linux behaviours are approximated across that strict boundary: the
+//! `SCHED_BATCH` wakeup penalty (a batch wakee does not preempt a
+//! non-batch runner; a non-batch wakee is not held off by a batch
+//! runner's protected slice), and a tiny-share idle bypass so `Idle`
+//! work is not strictly starved by fair work.
 
 use crate::affinity::CpuId;
 use crate::budget::BudgetEligibility;
 use crate::policy::{CpuSchedContext, RunQueue, SchedRow, Scheduler, TaskHandle, WakePreemption};
 use crate::priority::{Priority, SchedClass};
+use core::sync::atomic::Ordering;
+
 use crate::SchedTopology;
 use crate::EEVDF_BASE_SLICE;
 
-/// Weighted EEVDF policy. Zero-sized: all state is core-owned.
+/// Weighted EEVDF policy. Zero-sized: all state is core-owned, apart from
+/// the per-CPU idle-bypass floor below.
 #[derive(Copy, Clone, Debug, Default)]
 pub struct EevdfScheduler;
 
 /// `NICE_0_LOAD`: the weight of a nice-0 task, and the scale virtual
 /// runtime is charged in.
 pub(crate) const NICE0_WEIGHT: u64 = 1024;
+
+/// Floor advance (and idle lag) between idle tiny-share bypasses: 128
+/// base slices (~80 ms at the 625 µs horizon), so an idle dispatch is a
+/// small fraction of fair service rather than strict starvation.
+pub(crate) const IDLE_BYPASS_INTERVAL: u64 = EEVDF_BASE_SLICE * 128;
+
+/// Per-CPU virtual-time floor at the last idle bypass pick.
+static IDLE_BYPASS_FLOOR: [core::sync::atomic::AtomicU64; narf_lib::percpu::MAX_CPUS] =
+    [const { core::sync::atomic::AtomicU64::new(0) }; narf_lib::percpu::MAX_CPUS];
+
+/// Whether an idle candidate with raw `idle_vruntime` is due its
+/// tiny-share bypass at floor `vfloor`, given the floor `last_bypass`
+/// of the previous bypass on this CPU. Pure for unit testing.
+pub(crate) fn idle_bypass_due(vfloor: u64, last_bypass: u64, idle_vruntime: u64) -> bool {
+    vfloor.saturating_sub(idle_vruntime) >= IDLE_BYPASS_INTERVAL
+        && vfloor.saturating_sub(last_bypass) >= IDLE_BYPASS_INTERVAL
+}
+
+/// Test-only: clear the idle-bypass floors with the queue reset.
+#[doc(hidden)]
+pub(crate) fn __reset_idle_bypass_for_test() {
+    for cell in IDLE_BYPASS_FLOOR.iter() {
+        cell.store(0, Ordering::Relaxed);
+    }
+}
 
 /// Linux `load_weight` for an entity: `sched_prio_to_weight[nice]` for the
 /// fair classes, `WEIGHT_IDLEPRIO` for the idle class (a `SCHED_IDLE`
@@ -228,6 +260,18 @@ impl FairWake {
     }
 
     pub(crate) fn decision(self, peer_wins: bool) -> WakePreemption {
+        self.decision_inner(peer_wins, true)
+    }
+
+    /// The same decision without the runner's protected slice: a batch
+    /// runner is assumed CPU-intensive, so a non-batch fair wakee that is
+    /// eligible with an earlier-or-equal deadline preempts at once instead
+    /// of waiting out the slice (the `SCHED_BATCH` wakeup penalty).
+    pub(crate) fn decision_unprotected(self, peer_wins: bool) -> WakePreemption {
+        self.decision_inner(peer_wins, false)
+    }
+
+    fn decision_inner(self, peer_wins: bool, protect: bool) -> WakePreemption {
         if self.peers == 0 {
             return WakePreemption::KeepRunning;
         }
@@ -239,7 +283,7 @@ impl FairWake {
         // The runner's protected slice. Linux `set_protect_slice` protects
         // up to the entity's deadline when no shorter slice is queued: the
         // request slice published in `vdeadline` at dispatch.
-        let protected = self.now < self.deadline;
+        let protected = protect && self.now < self.deadline;
         // Real elapsed at which the protected slice ends, from the virtual
         // remainder at the runner's weight. Strictly past `elapsed`
         // whenever `protected` holds.
@@ -311,6 +355,7 @@ impl Scheduler for EevdfScheduler {
 
     fn wakeup_preemption(&self, ctx: &CpuSchedContext, queue: &RunQueue<'_>) -> WakePreemption {
         let mut fair = FairWake::new(ctx);
+        let mut unprotected = false;
         for row in queue.iter_sched() {
             if !candidate(&row) || row.handle.task_id() == ctx.current.id {
                 continue;
@@ -337,17 +382,30 @@ impl Scheduler for EevdfScheduler {
             // Same fair class: nice enters through weight alone, so every
             // peer is observed — a higher-nice peer is weighed, not
             // ignored, and a lower-nice peer gets no strict preemption
-            // inside the runner's protected slice.
+            // inside the runner's protected slice. The batch exception:
+            // a batch wakee does not preempt a non-batch runner, and a
+            // non-batch wakee against a batch runner drops the protected
+            // slice. Idle/Batch peers are observed like fair peers so a
+            // same-class wake preempts past the slice.
+            if row.batch && !ctx.current.batch {
+                continue;
+            }
             fair.observe(row.vruntime, row.class, row.priority);
+            unprotected |= !row.batch && ctx.current.batch;
         }
         let peer_wins = queue.iter_sched().any(|row| {
             candidate(&row)
                 && row.handle.task_id() != ctx.current.id
                 && row.class == ctx.current.class
                 && row.class != SchedClass::Realtime
+                && !(row.batch && !ctx.current.batch)
                 && fair.peer_wins(row.vruntime, row.class, row.priority, row.slice_cycles)
         });
-        fair.decision(peer_wins)
+        if unprotected {
+            fair.decision_unprotected(peer_wins)
+        } else {
+            fair.decision(peer_wins)
+        }
     }
 
     fn name(&self) -> &'static str {
@@ -360,20 +418,43 @@ impl Scheduler for EevdfScheduler {
         // virtual-runtime sums. The group only ever improves during the
         // scan, so resetting the sums when it does keeps exactly the
         // final group's entities: the first row of that group is what
-        // raised it, and every later row of it accumulates.
+        // raised it, and every later row of it accumulates. The
+        // earliest-deadline idle candidate is tracked alongside, for the
+        // tiny-share bypass below; idle rows sit below the winning fair
+        // group, so they are recorded before the group filter.
         let mut group: Option<(u8, u8)> = None;
+        let mut group_class: Option<SchedClass> = None;
         let mut sum_weighted_ve: u128 = 0;
         let mut sum_weight: u128 = 0;
+        let mut idle: Option<(TaskHandle, u8, u64, i8, u64)> = None;
         for row in queue.iter_sched() {
             if !candidate(&row) {
                 continue;
             }
             let key = (tier(row.eligibility), row.class.rank());
+            if row.class == SchedClass::Idle {
+                let w = weight(row.class, row.priority);
+                let deadline = d_eff(row.vruntime, vfloor, w, row.slice_cycles);
+                let entry = (
+                    row.handle,
+                    key.0,
+                    deadline,
+                    row.priority.raw(),
+                    row.vruntime,
+                );
+                if idle.is_none_or(|(_, t, d, p, _)| {
+                    entry.1 > t
+                        || (entry.1 == t && (deadline < d || (deadline == d && entry.3 < p)))
+                }) {
+                    idle = Some(entry);
+                }
+            }
             match group {
                 Some(g) if key < g => continue,
                 Some(g) if key == g => {}
                 _ => {
                     group = Some(key);
+                    group_class = Some(row.class);
                     sum_weighted_ve = 0;
                     sum_weight = 0;
                 }
@@ -415,6 +496,30 @@ impl Scheduler for EevdfScheduler {
             }
             if best.is_none_or(|(_, d, p)| deadline < d || (deadline == d && entry.2 < p)) {
                 best = Some(entry);
+            }
+        }
+        // SCHED_IDLE tiny share: Linux runs idle in the fair class at
+        // weight 3 (vs 1024), so it is not strictly starved by normal
+        // work. NARF's native classes are strict, so approximate the
+        // tiny weight at pick time: an idle task whose raw lag behind
+        // the floor exceeds the bypass interval may jump fair
+        // (Default/Batch) work once per interval of floor advance —
+        // roughly one dispatch per 128 base slices of fair service.
+        // Interactive/RT/DL work is never jumped, and the eligibility
+        // tier must match the winning tier.
+        if let (Some(winning_class), Some((idle_handle, idle_tier, _, _, idle_vruntime))) =
+            (group_class, idle)
+        {
+            if matches!(winning_class, SchedClass::Default | SchedClass::Batch)
+                && idle_tier == group.0
+                && IDLE_BYPASS_FLOOR.get(cpu.0 as usize).is_some_and(|cell| {
+                    idle_bypass_due(vfloor, cell.load(Ordering::Relaxed), idle_vruntime)
+                })
+            {
+                if let Some(cell) = IDLE_BYPASS_FLOOR.get(cpu.0 as usize) {
+                    cell.store(vfloor, Ordering::Relaxed);
+                }
+                return Some(idle_handle);
             }
         }
         // The minimum-ve entity is always eligible, so `best` is set

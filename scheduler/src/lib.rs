@@ -158,12 +158,13 @@ pub use narf_lib::cpumask::CpuMask;
 pub use numa::{clear_task_mems_allowed, set_task_mems_allowed, task_mems_allowed, ALL_NUMA_NODES};
 pub(crate) use policy::policy_wants_tick;
 pub use policy::{
-    active_quantum_unit, cpu_state, current_scheduler_is_class, current_scheduler_name,
-    current_scheduler_quantum_unit, install_builtin_policy, install_scheduler, set_default_policy,
-    set_quantum_unit, ClassScheduler, CpuIdleMeta, CpuLoad, CpuSchedContext, CpuState,
-    CpuStateChange, CurrentTask, DispatchReason, FifoScheduler, FreqHint, PriorityScheduler,
-    QuantumUnit, RunQueue, SchedPolicy, SchedRow, Scheduler, SchedulerError, TaskDequeueReason,
-    TaskEnqueueReason, TaskHandle, TaskMeta, TaskQueueEvent, TaskRuntime, WakeReason,
+    active_quantum_unit, cpu_state, current_scheduler_dispatches_classes,
+    current_scheduler_is_class, current_scheduler_name, current_scheduler_quantum_unit,
+    install_builtin_policy, install_scheduler, set_default_policy, set_quantum_unit,
+    ClassScheduler, CpuIdleMeta, CpuLoad, CpuSchedContext, CpuState, CpuStateChange, CurrentTask,
+    DispatchReason, FifoScheduler, FreqHint, PriorityScheduler, QuantumUnit, RunQueue, SchedPolicy,
+    SchedRow, Scheduler, SchedulerError, TaskDequeueReason, TaskEnqueueReason, TaskHandle,
+    TaskMeta, TaskQueueEvent, TaskRuntime, WakeReason,
 };
 pub use priority::{Priority, SchedClass, SmtSharePolicy, WorkKind};
 pub use stackful::{preempt_count, preempt_disable, PreemptGuard};
@@ -1942,6 +1943,7 @@ fn claim_direct_handoff_slot(cpu: usize, slot: &TaskSlot) -> Option<DirectHandof
             id: slot.id,
             class: slot.spec.class,
             priority: slot.spec.priority,
+            batch: slot.spec.class == SchedClass::Batch || user_policy::is_batch(slot),
             vruntime,
             vdeadline: vruntime.saturating_add(eevdf::calc_delta_fair(
                 user_policy::request_slice_cycles(slot),
@@ -2462,6 +2464,7 @@ struct CurrentSched {
     vdeadline: core::sync::atomic::AtomicU64,
     class_rank: core::sync::atomic::AtomicU8,
     priority: core::sync::atomic::AtomicI8,
+    batch: AtomicBool,
 }
 static CURRENT_SCHED: [CurrentSched; narf_lib::percpu::MAX_CPUS] = [const {
     CurrentSched {
@@ -2471,6 +2474,7 @@ static CURRENT_SCHED: [CurrentSched; narf_lib::percpu::MAX_CPUS] = [const {
         vdeadline: core::sync::atomic::AtomicU64::new(0),
         class_rank: core::sync::atomic::AtomicU8::new(0),
         priority: core::sync::atomic::AtomicI8::new(0),
+        batch: AtomicBool::new(false),
     }
 }; narf_lib::percpu::MAX_CPUS];
 
@@ -2658,6 +2662,10 @@ fn publish_current_sched(cpu: usize, slot: &TaskSlot) {
         .store(slot.spec.class.rank(), Ordering::Relaxed);
     s.priority
         .store(slot.spec.priority.raw(), Ordering::Relaxed);
+    s.batch.store(
+        slot.spec.class == SchedClass::Batch || user_policy::is_batch(slot),
+        Ordering::Relaxed,
+    );
     // id LAST: a same-CPU reader that sees the matching id has, by program
     // order, also seen the fields above.
     s.id.store(slot.id.raw(), Ordering::Relaxed);
@@ -2671,6 +2679,7 @@ pub(crate) fn current_sched_snapshot(cpu: usize) -> policy::CurrentTask {
         id: TaskId(s.id.load(Ordering::Relaxed)),
         class: SchedClass::from_rank(s.class_rank.load(Ordering::Relaxed)),
         priority: Priority(s.priority.load(Ordering::Relaxed)),
+        batch: s.batch.load(Ordering::Relaxed),
         vruntime: s.vruntime.load(Ordering::Relaxed),
         vdeadline: s.vdeadline.load(Ordering::Relaxed),
     }
@@ -2683,6 +2692,7 @@ pub(crate) fn publish_sched_snapshot(cpu: usize, saved: policy::CurrentTask) {
     s.vdeadline.store(saved.vdeadline, Ordering::Relaxed);
     s.class_rank.store(saved.class.rank(), Ordering::Relaxed);
     s.priority.store(saved.priority.raw(), Ordering::Relaxed);
+    s.batch.store(saved.batch, Ordering::Relaxed);
     s.id.store(saved.id.raw(), Ordering::Relaxed);
     s.seq.fetch_add(1, Ordering::Release);
 }
@@ -2843,6 +2853,14 @@ pub(crate) fn wake_preempt_policy_decision(
     elapsed: u64,
 ) -> policy::WakePreemption {
     use policy::WakePreemption;
+    // WAKEUP_PREEMPTION off gates every ordinary wake-preemption
+    // decision, including the cross-CPU wake folded at
+    // `finish_user_return` — not only the local `note_wake_preempt`
+    // hint. Slice expiry, budget, policy-update and urgent synchronous
+    // handoff requests are separate channels and stay live.
+    if !wake_preempt_enabled() {
+        return WakePreemption::KeepRunning;
+    }
     let cpu = narf_lib::percpu::current_cpu();
     if cpu >= CURRENT_SCHED.len() {
         return WakePreemption::KeepRunning;
@@ -2866,6 +2884,7 @@ pub(crate) fn wake_preempt_policy_decision(
             id: TaskId(current_id),
             class: crate::priority::SchedClass::from_rank(snap.class_rank.load(Ordering::Relaxed)),
             priority: crate::priority::Priority(snap.priority.load(Ordering::Relaxed)),
+            batch: snap.batch.load(Ordering::Relaxed),
             vruntime: dispatch_vruntime,
             vdeadline: snap.vdeadline.load(Ordering::Relaxed),
         },
@@ -3397,6 +3416,7 @@ pub(crate) fn scheduler_on_tick(current_id: u64, elapsed: u64) {
             id: TaskId(current_id),
             class: crate::priority::SchedClass::from_rank(snap.class_rank.load(Ordering::Relaxed)),
             priority: crate::priority::Priority(snap.priority.load(Ordering::Relaxed)),
+            batch: snap.batch.load(Ordering::Relaxed),
             vruntime: dispatch_vruntime,
             vdeadline: snap.vdeadline.load(Ordering::Relaxed),
         },
@@ -4993,6 +5013,7 @@ pub fn __reset_queues_for_test() {
         state.next.store(0, Ordering::Relaxed);
     }
     policy::__reset_balance_state_for_test();
+    eevdf::__reset_idle_bypass_for_test();
     user_policy::reset_for_test();
 }
 
@@ -7175,12 +7196,14 @@ where
         "scheduler: invalid periodic resource budget"
     );
     spec.work_kind = WorkKind::UserThread;
-    // As in `spawn_with_spec_in_domain`: RT demotes (admission-only),
-    // unspecified gets the `sched/classes` default class.
-    match spec.class {
-        SchedClass::Realtime | SchedClass::Deadline => spec.class = SchedClass::Default,
-        SchedClass::Default => spec.class = tunables::default_class(),
-        _ => {}
+    // RT/Deadline demote (admission-only). An unspecified user task is
+    // SCHED_OTHER and stays `Default`: the `sched/classes` default class
+    // is for unspecified *kernel* spawns only, and must not silently
+    // reclass user tasks (a default of batch/idle/interactive would
+    // change their Linux policy semantics invisibly). The user-policy
+    // refresh owns the class from the task's actual policy.
+    if matches!(spec.class, SchedClass::Realtime | SchedClass::Deadline) {
+        spec.class = SchedClass::Default;
     }
     spec.affinity = normalize_spawn_affinity(spec.affinity);
     // Run user tasks on their OWN kernel stack via the stackful

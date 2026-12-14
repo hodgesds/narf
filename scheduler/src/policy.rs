@@ -227,6 +227,14 @@ pub struct CurrentTask {
     pub id: TaskId,
     pub class: SchedClass,
     pub priority: Priority,
+    /// True for a batch task: native `SchedClass::Batch`, or a Linux
+    /// `SCHED_BATCH` user task projected into the fair `Default` class.
+    /// Wake-preemption treats a batch wakee as mildly disfavored (it does
+    /// not preempt a non-batch fair runner) and a batch runner as
+    /// CPU-intensive (a non-batch fair wakee is not held off by the
+    /// runner's protected slice) — Linux's `SCHED_BATCH` wakeup penalty,
+    /// without projecting batch into a strict lower class.
+    pub batch: bool,
     /// Virtual runtime at dispatch, in TSC cycles.
     pub vruntime: u64,
     /// Protected virtual deadline = `vruntime`-at-dispatch + request
@@ -345,6 +353,8 @@ pub struct SchedRow {
     pub handle: TaskHandle,
     pub class: SchedClass,
     pub priority: Priority,
+    /// Batch wake behaviour applies (see [`CurrentTask::batch`]).
+    pub batch: bool,
     /// Core-computed periodic eligibility tier at scan time.
     pub eligibility: BudgetEligibility,
     pub runnable: bool,
@@ -558,6 +568,7 @@ impl<'a> RunQueue<'a> {
                 handle: TaskHandle::from_id(slot.id),
                 class: slot.spec.class,
                 priority: slot.spec.priority,
+                batch: slot.spec.class == SchedClass::Batch || crate::user_policy::is_batch(slot),
                 eligibility: crate::user_policy::budget_view(slot, now).eligibility,
                 runnable: slot.awake.executor_runnable(),
                 addr_space: slot.awake.mm.is_user(),
@@ -909,6 +920,7 @@ impl Scheduler for ClassScheduler {
 
     fn wakeup_preemption(&self, ctx: &CpuSchedContext, queue: &RunQueue<'_>) -> WakePreemption {
         let mut fair = crate::eevdf::FairWake::new(ctx);
+        let mut unprotected = false;
         for row in queue.iter_sched() {
             if !row.runnable
                 || row.eligibility == BudgetEligibility::Throttled
@@ -934,8 +946,19 @@ impl Scheduler for ClassScheduler {
                 // preempts and the core pick re-orders by deadline.
                 return WakePreemption::Now;
             }
+            // Same class, equal priority. A batch wakee does not preempt a
+            // non-batch runner (the SCHED_BATCH wakeup penalty); a
+            // non-batch wakee against a batch runner is not held off by
+            // the protected slice. Idle and Batch peers are observed like
+            // fair peers, so a same-class wake can preempt past the slice
+            // instead of waiting out the whole quantum. Equal-priority
+            // realtime stays FIFO/RR core-owned.
+            if row.batch && !ctx.current.batch {
+                continue;
+            }
             if row.class != SchedClass::Realtime {
                 fair.observe(row.vruntime, row.class, row.priority);
+                unprotected |= !row.batch && ctx.current.batch;
             }
         }
         // Second pass for the eligible-peer deadline, as in the EEVDF
@@ -949,9 +972,14 @@ impl Scheduler for ClassScheduler {
                 && row.class == ctx.current.class
                 && row.class != SchedClass::Realtime
                 && row.priority == ctx.current.priority
+                && !(row.batch && !ctx.current.batch)
                 && fair.peer_wins(row.vruntime, row.class, row.priority, row.slice_cycles)
         });
-        fair.decision(peer_wins)
+        if unprotected {
+            fair.decision_unprotected(peer_wins)
+        } else {
+            fair.decision(peer_wins)
+        }
     }
 
     fn name(&self) -> &'static str {
@@ -1474,6 +1502,26 @@ pub fn current_scheduler_is_class() -> bool {
     })
 }
 
+/// Whether the scheduler installed on the current CPU dispatches
+/// [`SchedClass`] classes at all: the Class policy (strict class order)
+/// and the EEVDF policy (eligibility tier, then class, then virtual
+/// deadline — so RT > interactive > fair > batch > idle, with the idle
+/// tiny-share bypass). Diagnostics (debugfs `sched/classes`) use this to
+/// decide whether the class list and the default-class write are live:
+/// under EEVDF both are, and reporting `(none)` while the write silently
+/// reclassed new spawns was the incoherence this replaces. FIFO/priority
+/// and external policies dispatch no classes, so the knob reads `(none)`
+/// and refuses writes there.
+pub fn current_scheduler_dispatches_classes() -> bool {
+    let cpu = narf_lib::percpu::current_cpu();
+    with_scheduler(CpuId(cpu as u32), |scheduler| {
+        scheduler.is_some_and(|s| {
+            s.type_id() == TypeId::of::<ClassScheduler>()
+                || s.type_id() == TypeId::of::<crate::eevdf::EevdfScheduler>()
+        })
+    })
+}
+
 /// The resolved active [`QuantumUnit`], set once at scheduler install — the
 /// single source of truth for the core's clock-selection branch and for the
 /// unit a policy sees. `0` == `Nanos`.
@@ -1854,6 +1902,36 @@ pub(crate) fn wakeup_scan_count() -> u64 {
     WAKEUP_SCANS.load(core::sync::atomic::Ordering::Acquire)
 }
 
+/// Whether the urgent buddy at `pos` may take the EEVDF shortcut: no
+/// awake higher-class peer, no periodic-budget peer (its eligibility tier
+/// is the full scan's to judge), and the buddy is vruntime-eligible
+/// against its awake same-class peers under the bounded sleeper-credit
+/// view (`v_eff <= average`, exact wide sums as in `FairWake`).
+fn eevdf_buddy_eligible(
+    q: &alloc::collections::VecDeque<crate::TaskSlot>,
+    pos: usize,
+    cpu: CpuId,
+) -> bool {
+    let buddy = &q[pos];
+    let clamp = crate::vfloor(cpu.0 as usize).saturating_sub(crate::EEVDF_BASE_SLICE);
+    let v_buddy = u128::from(buddy.sched_vruntime().max(clamp));
+    let mut sum: u128 = 0;
+    let mut count: u64 = 0;
+    for slot in q {
+        if !slot.awake.executor_runnable() {
+            continue;
+        }
+        if slot.spec.budget.period.is_some() || slot.spec.class.rank() > buddy.spec.class.rank() {
+            return false;
+        }
+        if slot.spec.class == buddy.spec.class {
+            sum += u128::from(slot.sched_vruntime().max(clamp));
+            count += 1;
+        }
+    }
+    count > 0 && v_buddy * u128::from(count) <= sum
+}
+
 /// Pop a validated policy selection from the CPU's ready queue.
 pub(crate) fn pick_next_slot(
     scheduler: Option<&dyn Scheduler>,
@@ -1900,12 +1978,25 @@ pub(crate) fn pick_next_slot(
                 && slot.spec.budget.period.is_none()
                 && slot.awake.executor_runnable()
         });
+        // The class guards apply under EEVDF too, not only Class: EEVDF
+        // orders by class before virtual deadline, so an urgent buddy in a
+        // lower class (idle/batch) must not jump a queued higher class
+        // (interactive/default/RT), and a same-class buddy must be
+        // vruntime-eligible against its queued peers (Linux
+        // `pick_eevdf` takes `cfs_rq->next` only `entity_eligible`).
+        // `has_higher_possible_class` is the conservative mask check; the
+        // eligibility scan declines the shortcut on any periodic-budget
+        // peer, whose tier only the full scan can judge.
         let higher_class_awake = urgent_pos.is_some_and(|pos| {
-            builtin_class
+            (builtin_class || builtin_eevdf)
                 && crate::has_higher_possible_class(cpu.0 as usize, q[pos].spec.class.rank())
         });
         let mixed_class_queue = builtin_class && !crate::class_fifo_uniform(cpu.0 as usize);
-        if let Some(pos) = urgent_pos.filter(|_| !higher_class_awake && !mixed_class_queue) {
+        let eevdf_buddy_ok =
+            !builtin_eevdf || urgent_pos.is_some_and(|pos| eevdf_buddy_eligible(q, pos, cpu));
+        if let Some(pos) =
+            urgent_pos.filter(|_| !higher_class_awake && !mixed_class_queue && eevdf_buddy_ok)
+        {
             let slot = q
                 .remove(pos)
                 .expect("urgent next-buddy position disappeared under queue lock");
@@ -2031,6 +2122,15 @@ pub(crate) fn pick_next_slot(
     let mut wake_next_hit: Option<(usize, u8)> = None;
     let mut wake_request_hit: Option<(usize, u8)> = None;
     let mut dispatchable_count = 0usize;
+    // Per eligibility tier: the highest class rank dispatchable at that
+    // tier, and same-class weight-weighted vruntime sums for the EEVDF
+    // buddy eligibility gate below (Linux `vruntime_eligible` against
+    // the weighted average, bounded-credit view as in the pick).
+    // Indexed [tier][class rank].
+    let mut tier_class_rank = [0u8; 3];
+    let mut class_vruntime_sum = [[0u128; SchedClass::COUNT]; 3];
+    let mut class_weight_sum = [[0u128; SchedClass::COUNT]; 3];
+    let buddy_floor = crate::vfloor(cpu.0 as usize);
     let mut class_pick: Option<(usize, u8, SchedClass, Priority, Option<u64>, i64)> = None;
     // Clear before scanning. A wake that races after this store raises the
     // hint and is never overwritten; a wake that completed before the store
@@ -2041,6 +2141,12 @@ pub(crate) fn pick_next_slot(
         let tier = dispatch_tier(slot, awake);
         if tier != 0 {
             dispatchable_count += 1;
+            let rank = slot.spec.class.rank();
+            tier_class_rank[tier as usize] = tier_class_rank[tier as usize].max(rank);
+            let w = crate::eevdf::weight(slot.spec.class, slot.spec.priority);
+            class_vruntime_sum[tier as usize][rank as usize] += u128::from(w)
+                * u128::from(crate::eevdf::v_eff(slot.sched_vruntime(), buddy_floor, w));
+            class_weight_sum[tier as usize][rank as usize] += u128::from(w);
         }
         // `best_tier` only ever rises, so the index at which it reaches its
         // final value is the earliest top-tier slot — identical to the old
@@ -2139,12 +2245,18 @@ pub(crate) fn pick_next_slot(
     //      above so it is a single boost),
     //   2. the policy's requested pick,
     //   3. the earliest top-tier slot (the default FIFO order).
+    // Under EEVDF the buddy must additionally be in the highest class
+    // dispatchable at the top tier (same-or-higher class than every queued
+    // peer it would jump) and vruntime-eligible against its same-class
+    // top-tier peers — a lower-class or ineligible buddy falls back to the
+    // policy's ordinary deadline-ordered pick instead of crossing classes.
     let wake_next_class_ok = |wake_pos: usize| {
-        !(builtin_class
+        if builtin_class
             || class_pick.is_some_and(|(_, _, class, ..)| {
                 matches!(class, SchedClass::Realtime | SchedClass::Deadline)
-            }))
-            || class_pick.is_some_and(|(_, _, class, priority, deadline, order)| {
+            })
+        {
+            return class_pick.is_some_and(|(_, _, class, priority, deadline, order)| {
                 let wake = &q[wake_pos].spec;
                 wake.class == class
                     && wake.priority == priority
@@ -2153,7 +2265,24 @@ pub(crate) fn pick_next_slot(
                             .or(wake.budget.deadline_cycles)
                             == deadline
                             && crate::user_policy::order(&q[wake_pos]) == order))
-            })
+            });
+        }
+        if builtin_eevdf {
+            let wake = &q[wake_pos];
+            let rank = wake.spec.class.rank();
+            if rank < tier_class_rank[best_tier as usize] {
+                return false;
+            }
+            let weight_sum = class_weight_sum[best_tier as usize][rank as usize];
+            let w = crate::eevdf::weight(wake.spec.class, wake.spec.priority);
+            return weight_sum > 0
+                && crate::eevdf::eligible(
+                    crate::eevdf::v_eff(wake.sched_vruntime(), buddy_floor, w),
+                    class_vruntime_sum[best_tier as usize][rank as usize],
+                    weight_sum,
+                );
+        }
+        true
     };
     let preferred =
         wake_request_hit.filter(|(pos, tier)| *tier == best_tier && wake_next_class_ok(*pos));

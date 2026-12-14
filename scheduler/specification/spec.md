@@ -579,23 +579,41 @@ wake is either processed by the loop or delivered as a pending user-mode IRQ.
 `CurrentTask` includes the dispatched priority as well as class and virtual
 runtime. The class policy preserves equal-priority realtime FIFO order and
 batch/idle batching, and preempts for higher class/priority. For equal-priority
-fair peers it shares EEVDF's equal-weight adaptation of Linux `protect_slice`,
+fair peers it shares EEVDF's weighted adaptation of Linux `protect_slice`,
 `vruntime_eligible` and `pick_eevdf`: the running task keeps a protected slice
-of one base slice from its dispatch, inside which no fair peer preempts it;
-past that slice, include the running task's elapsed service in the runnable
-average, yield at once when current is ineligible, and otherwise compare
-eligible deadlines. Protection comes first because a parked task keeps its
-frozen runtime, where Linux places a waking task by its preserved lag; see
-`scheduling-policies.md` §5. The
+of its request slice over its weight from its dispatch, inside which no fair
+peer preempts it; past that slice, include the running task's elapsed service
+in the weight-weighted runnable average, yield at once when current is
+ineligible, and otherwise compare eligible deadlines. Protection comes first
+because a parked task keeps its frozen runtime, where Linux places a waking
+task by its preserved lag; see `scheduling-policies.md` §5. The
 same bounded sleeper-credit view applies to the runner and queued peers. Exact
-wide sums avoid rounding eligibility across a boundary. The decision uses one
-allocation-free O(n) scan of the existing queue; weighted/group scheduling,
-variable request sizes and Linux's augmented tree are not introduced.
+wide sums avoid rounding eligibility across a boundary. The decision uses
+allocation-free scans of the existing queue; group scheduling and Linux's
+augmented tree are not introduced.
 `Scheduler::wakeup_preemption` returns `KeepRunning`, `Now`, or `After(elapsed)`.
 The default adapter preserves the existing boolean `wakeup_preempt` hook.
 `After` retains an O(1) deadline check in the running task until a subsequent
-user-return boundary reaches the requested dispatch-relative time; it neither
-expires the task's quantum nor creates a periodic recovery timer. An actual
+user-return boundary or scheduler tick reaches the requested
+dispatch-relative time — the tick check is what cedes a runner that went
+back to pure userspace — and it neither expires the task's quantum nor
+creates a periodic recovery timer. With `WAKEUP_PREEMPTION` off, no
+ordinary wake-preemption decision is taken at any boundary (local hint,
+cross-CPU fold at user return, or deferred deadline); slice, budget,
+policy-update, and urgent synchronous-handoff requests remain live.
+`CurrentTask`/`SchedRow` carry a `batch` flag (native Batch class or
+`SCHED_BATCH` projected into fair): a batch wakee does not preempt a
+non-batch fair runner, a non-batch wakee is not held off by a batch
+runner's protected slice, and same-class Batch/Idle peers are observed
+like fair peers so their wakes preempt past the slice. Under EEVDF an
+idle task additionally receives a tiny-share bypass pick over fair
+work once per 128-base-slice interval of floor advance when its raw
+lag exceeds that interval (approximating Linux's weight-3 idle class
+across the strict native-class boundary); interactive/RT/DL work is
+never jumped. A wake-next/urgent buddy under EEVDF is honored only in the
+highest class dispatchable at the top eligibility tier and
+vruntime-eligible against its same-class peers; otherwise the ordinary
+deadline-ordered pick stands. An actual
 dispatch clears the old deadline. Direct task-to-task transfers publish the
 target's policy snapshot only after validation succeeds and restore the root's
 snapshot on a direct return; an intervening executor dispatch supplies its own
@@ -1473,9 +1491,12 @@ pub struct TaskSpec {
   time and waiting indefinitely behind the destination's local tasks.
 - The Linux compatibility projection places `UserPolicy::Normal` and
   `UserPolicy::Batch` in the same native `Default` class. `SCHED_BATCH` remains
-  distinct in the ABI/inherited request and retains nice, but cannot become a
-  strict lower-class dependency beneath a normal waiter. Native `Batch` class
-  callers retain their explicit class. Desktop boot configurations select the
+  distinct in the ABI/inherited request and retains nice, with distinct
+  wake behaviour (above), but cannot become a strict lower-class
+  dependency beneath a normal waiter. Native `Batch` class callers
+  retain their explicit class. The `sched/classes` default class
+  applies only to unspecified kernel spawns; an unspecified user task
+  is `SCHED_OTHER` and stays `Default`. Desktop boot configurations select the
   existing `sched_policy=eevdf` backend for fair service across nice levels.
 - The infallible spawn API validates that an initial mask contains an online
   CPU. A partly offline mask is retained for future hot-plug; if an internal

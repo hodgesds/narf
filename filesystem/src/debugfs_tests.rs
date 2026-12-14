@@ -381,32 +381,58 @@ kernel_test_in!(
     smoke_debugfs_bool_knob_rejects_unknown
 );
 
-// The `classes` file tracks the `policy` file: under the ClassScheduler it
-// lists the dispatched classes in rank order; under any other policy it
-// reads "(none)" (no other in-tree policy dispatches `SchedClass`).
+// The `classes` file tracks the `policy` file: under a policy that
+// dispatches classes (class and eevdf — EEVDF orders by class before
+// virtual deadline) it lists them in rank order and the default-class
+// write is live; under fifo/priority it reads "(none)" and the write
+// is refused with no state change. Read and write must agree.
 fn smoke_debugfs_classes_matches_policy() -> TestResult {
     let file = match sched_knob("classes") {
         Some(f) => f,
         None => return TestResult::Fail("sched/classes knob missing"),
     };
-    let policy = match sched_knob("policy") {
-        Some(f) => read_str(&f),
-        None => return TestResult::Fail("sched/policy knob missing"),
+    let Some(initial) = narf_scheduler::current_scheduler_name() else {
+        return TestResult::Fail("no scheduler installed");
     };
     let saved = narf_scheduler::tunables::default_class();
     narf_scheduler::tunables::set_default_class(narf_scheduler::SchedClass::Default);
-    let value = read_str(&file);
-    narf_scheduler::tunables::set_default_class(saved);
-    if policy.starts_with("[class]") {
-        // Rank order, bracket on the class new tasks get — never on
-        // realtime, which requires explicit admission.
-        if value != "realtime interactive [default] batch idle\n" {
-            return TestResult::Fail("classes did not list the ClassScheduler classes");
+    let result = (|| {
+        // EEVDF dispatches classes: list + live write.
+        if narf_scheduler::install_builtin_policy("eevdf").is_err() {
+            return TestResult::Fail("installing eevdf failed");
         }
-    } else if value != "(none)\n" {
-        return TestResult::Fail("classes listed classes under a non-class policy");
-    }
-    TestResult::Pass
+        if read_str(&file) != "deadline realtime interactive [default] batch idle\n" {
+            return TestResult::Fail("classes did not list classes under eevdf");
+        }
+        match poll_once(file.write(0, b"batch\n")) {
+            Some(Ok(_)) => {}
+            _ => return TestResult::Fail("classes write under eevdf failed"),
+        }
+        if narf_scheduler::tunables::default_class() != narf_scheduler::SchedClass::Batch
+            || read_str(&file) != "deadline realtime interactive default [batch] idle\n"
+        {
+            return TestResult::Fail("classes write under eevdf was not visible in the read");
+        }
+        narf_scheduler::tunables::set_default_class(narf_scheduler::SchedClass::Default);
+        // FIFO dispatches no classes: "(none)" and the write is refused.
+        if narf_scheduler::install_builtin_policy("fifo").is_err() {
+            return TestResult::Fail("installing fifo failed");
+        }
+        if read_str(&file) != "(none)\n" {
+            return TestResult::Fail("classes listed classes under fifo");
+        }
+        match poll_once(file.write(0, b"batch\n")) {
+            Some(Err(FsError::InvalidData)) => {}
+            _ => return TestResult::Fail("classes write under fifo was not refused"),
+        }
+        if narf_scheduler::tunables::default_class() != narf_scheduler::SchedClass::Default {
+            return TestResult::Fail("refused classes write changed the default");
+        }
+        TestResult::Pass
+    })();
+    narf_scheduler::tunables::set_default_class(saved);
+    let _ = narf_scheduler::install_builtin_policy(initial);
+    result
 }
 kernel_test_in!("filesystem/debugfs", smoke_debugfs_classes_matches_policy);
 

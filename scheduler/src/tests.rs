@@ -3244,7 +3244,11 @@ fn smoke_scheduler_sched_class_variants_distinct() -> TestResult {
         SchedClass::Default,
         SchedClass::Interactive,
         SchedClass::Realtime,
+        SchedClass::Deadline,
     ];
+    if all.len() != SchedClass::COUNT {
+        return TestResult::Fail("SchedClass::COUNT does not cover every variant");
+    }
     for (i, a) in all.iter().enumerate() {
         for (j, b) in all.iter().enumerate() {
             if i != j && a == b {
@@ -5089,6 +5093,7 @@ fn smoke_eevdf_wakeup_preempt_rule() -> TestResult {
                 id: TaskId::NONE,
                 class: SchedClass::Default,
                 priority: Priority::NORMAL,
+                batch: false,
                 vruntime: start,
                 vdeadline: start.saturating_add(BASE),
             },
@@ -5270,6 +5275,7 @@ fn smoke_eevdf_weighted_nice_share_and_lag() -> TestResult {
                 id: TaskId::NONE,
                 class: SchedClass::Default,
                 priority: Priority(runner_nice),
+                batch: false,
                 vruntime: 0,
                 vdeadline: calc_delta_fair(BASE, w(runner_nice)),
             },
@@ -5605,6 +5611,190 @@ fn smoke_scheduler_urgent_next_buddy_runs_first_under_eevdf() -> TestResult {
 kernel_test_in!(
     "scheduler",
     smoke_scheduler_urgent_next_buddy_runs_first_under_eevdf
+);
+
+/// Under EEVDF a wake-next/urgent buddy must not cross classes or jump
+/// vruntime-ineligible: an idle buddy queued behind interactive work
+/// loses to it, and a same-class buddy far ahead in vruntime loses to
+/// the eligible peer. The buddy is honored only same-or-higher class
+/// and eligible (Linux `pick_eevdf` + `entity_eligible`).
+fn smoke_scheduler_eevdf_buddy_respects_class_and_eligibility() -> TestResult {
+    use crate::{install_scheduler, ClassScheduler, EevdfScheduler, SchedClass, SchedPolicy};
+    use narf_capabilities::{Cap, Grant};
+
+    crate::__reset_queues_for_test();
+    crate::disable_wake_next();
+    let saved_default = crate::tunables::default_class();
+    crate::tunables::set_default_class(SchedClass::Default);
+    let cap: Cap<SchedPolicy, Grant> = Cap::bootstrap();
+    if install_scheduler(&cap, EevdfScheduler).is_err() {
+        crate::tunables::set_default_class(saved_default);
+        return TestResult::Fail("install_scheduler(EevdfScheduler) failed");
+    }
+    let cpu = narf_lib::percpu::current_cpu();
+    let cpu_id = crate::CpuId(cpu as u32);
+    let spec = |class: SchedClass| crate::TaskSpec {
+        class,
+        affinity: crate::Affinity::pinned(cpu_id),
+        ..crate::TaskSpec::unthrottled()
+    };
+    let pick = |queue: &mut alloc::collections::VecDeque<crate::TaskSlot>| {
+        crate::policy::pick_next_slot(Some(&EevdfScheduler), cpu_id, queue)
+            .map(|(handle, _)| handle.task_id())
+    };
+    let mut valid = true;
+
+    // Urgent idle buddy behind interactive work: interactive wins.
+    let interactive = crate::spawn_with_spec(async {}, spec(SchedClass::Interactive));
+    let idle = crate::spawn_with_spec(async {}, spec(SchedClass::Idle));
+    crate::hint_urgent_next(idle.raw());
+    {
+        let mut ready = crate::READY[cpu].lock();
+        valid &= ready.as_mut().and_then(pick) == Some(interactive);
+    }
+    crate::__reset_queues_for_test();
+
+    // Generic wake-next idle buddy behind interactive work: same gate.
+    let interactive = crate::spawn_with_spec(async {}, spec(SchedClass::Interactive));
+    let idle = crate::spawn_with_spec(async {}, spec(SchedClass::Idle));
+    crate::enable_wake_next();
+    crate::__test_set_wake_next(cpu as u32, idle.raw());
+    {
+        let mut ready = crate::READY[cpu].lock();
+        valid &= ready.as_mut().and_then(pick) == Some(interactive);
+    }
+    crate::disable_wake_next();
+    crate::__reset_queues_for_test();
+
+    // Same-class urgent buddy far ahead in vruntime is ineligible: the
+    // eligible peer wins despite the exact hint.
+    let peer = crate::spawn_with_spec(async {}, spec(SchedClass::Default));
+    let buddy = crate::spawn_with_spec(async {}, spec(SchedClass::Default));
+    {
+        let mut ready = crate::READY[cpu].lock();
+        if let Some(queue) = ready.as_mut() {
+            for slot in queue.iter_mut() {
+                if slot.id == buddy {
+                    slot.vruntime = 100 * crate::EEVDF_BASE_SLICE;
+                }
+            }
+        }
+    }
+    crate::hint_urgent_next(buddy.raw());
+    {
+        let mut ready = crate::READY[cpu].lock();
+        valid &= ready.as_mut().and_then(pick) == Some(peer);
+    }
+    crate::__reset_queues_for_test();
+
+    let _ = install_scheduler(&cap, ClassScheduler);
+    crate::tunables::set_default_class(saved_default);
+    if valid {
+        TestResult::Pass
+    } else {
+        TestResult::Fail("eevdf buddy crossed class or eligibility")
+    }
+}
+kernel_test_in!(
+    "scheduler/wake",
+    smoke_scheduler_eevdf_buddy_respects_class_and_eligibility
+);
+
+/// SCHED_IDLE under EEVDF: a same-class wake is observed (preempts past
+/// the protected slice, deferred inside it), and a long-starved idle
+/// task gets a tiny-share bypass pick over fair work once per bypass
+/// interval instead of strict starvation.
+fn smoke_eevdf_idle_tiny_share_and_same_class_wake() -> TestResult {
+    use crate::eevdf::{idle_bypass_due, IDLE_BYPASS_INTERVAL};
+    use crate::policy::{CpuSchedContext, CurrentTask, RunQueue, Scheduler, WakePreemption};
+    use crate::{install_scheduler, ClassScheduler, EevdfScheduler, SchedClass, SchedPolicy};
+    use narf_capabilities::{Cap, Grant};
+
+    let interval = IDLE_BYPASS_INTERVAL;
+    if !idle_bypass_due(interval, 0, 0)
+        || idle_bypass_due(interval - 1, 0, 0)
+        || !idle_bypass_due(2 * interval, interval, interval)
+        || idle_bypass_due(2 * interval, 2 * interval - 1, 0)
+    {
+        return TestResult::Fail("idle bypass interval boundary is wrong");
+    }
+
+    crate::__reset_queues_for_test();
+    let saved_default = crate::tunables::default_class();
+    crate::tunables::set_default_class(SchedClass::Default);
+    let cap: Cap<SchedPolicy, Grant> = Cap::bootstrap();
+    if install_scheduler(&cap, EevdfScheduler).is_err() {
+        crate::tunables::set_default_class(saved_default);
+        return TestResult::Fail("install_scheduler(EevdfScheduler) failed");
+    }
+    let cpu = narf_lib::percpu::current_cpu();
+    let cpu_id = crate::CpuId(cpu as u32);
+    let spec = |class: SchedClass| crate::TaskSpec {
+        class,
+        affinity: crate::Affinity::pinned(cpu_id),
+        ..crate::TaskSpec::unthrottled()
+    };
+    let mut valid = true;
+
+    // Starved idle (raw lag = one interval) bypasses fair work once.
+    let _fair = crate::spawn_with_spec(async {}, spec(SchedClass::Default));
+    let idle = crate::spawn_with_spec(async {}, spec(SchedClass::Idle));
+    crate::bump_vfloor(cpu, interval);
+    {
+        let mut ready = crate::READY[cpu].lock();
+        let picked = ready.as_mut().and_then(|queue| {
+            crate::policy::pick_next_slot(Some(&EevdfScheduler), cpu_id, queue)
+                .map(|(handle, _)| handle.task_id())
+        });
+        valid &= picked == Some(idle);
+    }
+    crate::__reset_queues_for_test();
+
+    // Same-class idle wake: deferred inside the protected slice,
+    // preempts past it.
+    let _peer = crate::spawn_with_spec(async {}, spec(SchedClass::Idle));
+    let mut ctx = CpuSchedContext {
+        cpu: cpu_id,
+        topology: crate::topology::current(),
+        vfloor: 0,
+        elapsed: 0,
+        quantum_unit: crate::policy::active_quantum_unit(),
+        current: CurrentTask {
+            id: crate::TaskId::NONE,
+            class: SchedClass::Idle,
+            priority: crate::Priority::NORMAL,
+            batch: false,
+            vruntime: 0,
+            // Published virtual deadline: request slice over the idle
+            // weight, as dispatch publishes it.
+            vdeadline: crate::eevdf::calc_delta_fair(
+                crate::EEVDF_BASE_SLICE,
+                crate::eevdf::weight(SchedClass::Idle, crate::Priority::NORMAL),
+            ),
+        },
+    };
+    {
+        let mut ready = crate::READY[cpu].lock();
+        let queue = ready.as_mut().unwrap();
+        valid &= EevdfScheduler.wakeup_preemption(&ctx, &RunQueue::projected(queue))
+            == WakePreemption::After(crate::EEVDF_BASE_SLICE);
+        ctx.elapsed = crate::EEVDF_BASE_SLICE;
+        valid &= EevdfScheduler.wakeup_preemption(&ctx, &RunQueue::projected(queue))
+            == WakePreemption::Now;
+    }
+    crate::__reset_queues_for_test();
+
+    let _ = install_scheduler(&cap, ClassScheduler);
+    crate::tunables::set_default_class(saved_default);
+    if valid {
+        TestResult::Pass
+    } else {
+        TestResult::Fail("idle tiny-share bypass or same-class wake failed")
+    }
+}
+kernel_test_in!(
+    "scheduler/wake",
+    smoke_eevdf_idle_tiny_share_and_same_class_wake
 );
 
 /// A wake during a dispatch round must become visible to the next policy
@@ -7951,6 +8141,7 @@ fn smoke_class_wake_preemption_respects_priority_and_protection() -> TestResult 
             id: crate::TaskId::NONE,
             class: SchedClass::Default,
             priority: Priority::NORMAL,
+            batch: false,
             vruntime: 0,
             vdeadline: crate::EEVDF_BASE_SLICE,
         },
@@ -8605,6 +8796,7 @@ fn smoke_sched_public_freq_hint_reaches_hook() -> TestResult {
             id: crate::TaskId(0),
             class: crate::priority::SchedClass::from_rank(0),
             priority: crate::priority::Priority(0),
+            batch: false,
             vruntime: 0,
             vdeadline: 0,
         },
