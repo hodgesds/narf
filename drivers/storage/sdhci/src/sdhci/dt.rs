@@ -59,8 +59,9 @@
 //!   polled, exactly as the PCI probe. Card detect stays
 //!   level-polled (Present State is authoritative). The legacy
 //!   Arasan host's two-cell BCM2835 intc specifier does not
-//!   resolve to a GIC SPI and is not bound (that cascade is its
-//!   own slice), so it stays polled.
+//!   resolve to a GIC SPI; it binds through the ARMCTRL cascade
+//!   (`bcm2835_intc::request_child`, NO_AUTOEN) instead and
+//!   stays polled while the child line is masked.
 
 use narf_firmware_fdt as fdt;
 use narf_lib::sync::IrqSafeSpinLock;
@@ -374,6 +375,11 @@ impl<T: SdhciTransport> SdhciTransport for Iproc32Transport<T> {
 static IRQ_LINES: IrqSafeSpinLock<alloc::vec::Vec<narf_interrupts::shared_intx::SharedLine>> =
     IrqSafeSpinLock::new(alloc::vec::Vec::new());
 
+/// Bound ARMCTRL child line (legacy Arasan host, NO_AUTOEN).
+static LEGACY_IRQ_LINES: IrqSafeSpinLock<
+    alloc::vec::Vec<narf_interrupts::bcm2835_intc::ChildLine>,
+> = IrqSafeSpinLock::new(alloc::vec::Vec::new());
+
 /// Handler context behind the IRQ cookie: the ioremapped
 /// register window plus the core's status latch. Boxed once at
 /// probe and never moved or dropped, so the cookie pointer is
@@ -529,11 +535,25 @@ fn dt_probe(blob: &'static [u8], path: &str) -> Result<(), narf_bus::ProbeError>
                 dma_constraint,
             );
         }
-        Err(e) => {
-            let _ = writeln!(
-                narf_console::Writer,
-                "  sdhci-dt: IRQ not bound ({e:?}); polled completion",
-            );
+        Err(_) => {
+            // Legacy Arasan host: two-cell ARMCTRL specifier.
+            // SAFETY: same contract as above; cookie is the boxed
+            // `IrqCtx` the handler dereferences, and NO_AUTOEN
+            // keeps the child masked at the ARMCTRL bank register,
+            // so the host stays polled.
+            match unsafe {
+                narf_interrupts::bcm2835_intc::request_child(
+                    blob, path, 0, "sdhci-dt", cookie, sdhci_irq, true,
+                )
+            } {
+                Ok(line) => LEGACY_IRQ_LINES.lock().push(line),
+                Err(e) => {
+                    let _ = writeln!(
+                        narf_console::Writer,
+                        "  sdhci-dt: IRQ not bound ({e:?}); polled completion",
+                    );
+                }
+            }
         }
     }
     *DT_CLOCK.lock() = clock;
