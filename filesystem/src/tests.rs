@@ -6501,6 +6501,71 @@ fn smoke_overlay_union_shadow() -> TestResult {
 }
 kernel_test_in!("filesystem", smoke_overlay_union_shadow);
 
+/// A layer produced by Linux (docker overlay2 diff dir, extracted image
+/// layer) carries whiteouts as character devices 0/0 (`ovl_is_whiteout`),
+/// not NARF's `.wh.` markers. Such a whiteout in the upper — or in a
+/// higher lower — hides the name below it and is itself unlisted, while a
+/// real character device (non-zero rdev) stays visible.
+fn smoke_overlay_linux_whiteout_hides_lower() -> TestResult {
+    use crate::{DirOps, FileType, FsInstance, MemFs, OverlayFs};
+    use alloc::sync::Arc;
+    use alloc::vec;
+
+    let bottom = Arc::new(MemFs::with_seeds(
+        "ovw-bottom",
+        &[("gone", b"x"), ("masked", b"y"), ("kept", b"z")],
+    ));
+    let middle = Arc::new(MemFs::new("ovw-middle"));
+    if !matches!(
+        poll_once_overlay(middle.root().mknod("masked", FileType::Special, 0)),
+        Some(Ok(_))
+    ) {
+        return TestResult::Fail("could not plant middle-layer whiteout");
+    }
+    let upper = Arc::new(MemFs::new("ovw-upper"));
+    if !matches!(
+        poll_once_overlay(upper.root().mknod("gone", FileType::Special, 0)),
+        Some(Ok(_))
+    ) || !matches!(
+        poll_once_overlay(upper.root().mknod("nullish", FileType::Special, 0x0103)),
+        Some(Ok(_))
+    ) {
+        return TestResult::Fail("could not plant upper whiteout/device");
+    }
+    let ov = OverlayFs::new(
+        "ovw",
+        upper.root(),
+        vec![
+            middle.root() as Arc<dyn DirOps>,
+            bottom.root() as Arc<dyn DirOps>,
+        ],
+    );
+    let root = ov.root();
+    if root.lookup("gone").is_some() {
+        return TestResult::Fail("upper char-dev whiteout did not hide lower file");
+    }
+    if root.lookup("masked").is_some() {
+        return TestResult::Fail("lower char-dev whiteout did not hide bottom file");
+    }
+    if root.lookup("kept").is_none() || root.lookup("nullish").is_none() {
+        return TestResult::Fail("kept file or real char device went missing");
+    }
+    let names = root.enumerate(0, 64);
+    let has = |n: &str| names.iter().any(|(name, _)| name == n);
+    if has("gone") || has("masked") || !has("kept") || !has("nullish") {
+        return TestResult::Fail("merged listing mishandled Linux whiteouts");
+    }
+    // Recreating a whited-out name clears the Linux whiteout in upper.
+    if !matches!(poll_once_overlay(root.create("gone")), Some(Ok(_))) {
+        return TestResult::Fail("create over Linux whiteout failed");
+    }
+    if root.lookup("gone").is_none() {
+        return TestResult::Fail("recreated file not visible");
+    }
+    TestResult::Pass
+}
+kernel_test_in!("filesystem", smoke_overlay_linux_whiteout_hides_lower);
+
 /// A file created through the overlay lands in the upper layer and is
 /// invisible in the lower layer.
 fn smoke_overlay_create_lands_in_upper() -> TestResult {
