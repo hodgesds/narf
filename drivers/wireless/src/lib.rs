@@ -25,6 +25,12 @@ pub use narf_drivers_wireless_ath9k::ath9k;
 // rtlwifi, e2e_tests) and the `ath11k::register()` initcall keep resolving.
 pub use narf_drivers_wireless_ath11k::ath11k;
 
+// Qualcomm ath12k Wi-Fi 7, admission slice (#3721): the standalone crate
+// `narf-drivers-wireless-ath12k` (see drivers/wireless/ath12k/). Its inner
+// driver module is re-exported here as `ath12k` so the `ath12k::register()`
+// initcall resolves like the other families'.
+pub use narf_drivers_wireless_ath12k::ath12k;
+
 // Qualcomm Atheros ath10k. Promoted out of the former `src/ath10k/` module into
 // the standalone dual-build crate `narf-drivers-wireless-ath10k` (see
 // drivers/wireless/ath10k/). Its inner driver module is re-exported here as
@@ -218,6 +224,14 @@ pub fn register_initcalls() {
         } else {
             InitResult::Ok
         }
+    });
+    narf_init::register(Stage::Subsys, "ath12k", || {
+        // ath12k.ko owns the PCI ids under `ath12k-module-only` (the
+        // module build is a later slice of #3721); built in, probe
+        // parks and refuses until a runtime profile lands.
+        #[cfg(not(feature = "ath12k-module-only"))]
+        ath12k::register();
+        InitResult::Ok
     });
     narf_init::register(Stage::Subsys, "ath10k", || {
         #[cfg(not(feature = "ath10k-module-only"))]

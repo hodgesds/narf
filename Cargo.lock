@@ -2922,6 +2922,7 @@ dependencies = [
  "narf-drivers-wireless-ath-core",
  "narf-drivers-wireless-ath10k",
  "narf-drivers-wireless-ath11k",
+ "narf-drivers-wireless-ath12k",
  "narf-drivers-wireless-ath9k",
  "narf-drivers-wireless-brcm",
  "narf-drivers-wireless-core",
@@ -3027,6 +3028,17 @@ dependencies = [
  "narf-wifi-fixtures",
  "narf-wireless",
  "zeroize",
+]
+
+[[package]]
+name = "narf-drivers-wireless-ath12k"
+version = "7.0.0"
+dependencies = [
+ "narf-bus",
+ "narf-capabilities",
+ "narf-driver-macros",
+ "narf-drivers-wireless-ath-core",
+ "narf-kernel-test",
 ]
 
 [[package]]

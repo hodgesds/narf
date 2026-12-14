@@ -11,10 +11,11 @@
 //! (`PCI_DEV_FLAGS_NO_BUS_RESET`).
 //!
 //! The `device_specific` table carries only the entries for devices
-//! NARF drives: NVMe controllers (the NVMe driver binds by class) and
-//! the WCN6855 (ath11k). LINUX-GAP: the Intel 82599 VF, Ivy Bridge IGD,
-//! Chelsio T4, HiNIC VF, SDX62/SDX65 modem and WCN7850 entries are left
-//! out: no NARF driver binds those functions. The no-bus-reset list is
+//! NARF drives: NVMe controllers (the NVMe driver binds by class), the
+//! WCN6855 (ath11k) and the WCN7850 (ath12k, whose admission probe
+//! binds the function). LINUX-GAP: the Intel 82599 VF, Ivy Bridge IGD,
+//! Chelsio T4, HiNIC VF and SDX62/SDX65 modem entries are left out: no
+//! NARF driver binds those functions. The no-bus-reset list is
 //! Linux's whole list: it only refuses a reset.
 
 use crate::device::BusDevice;
@@ -38,12 +39,13 @@ const COMMAND_MEMORY: u16 = 0x0002;
 type ResetFn = fn(&BusDevice, bool) -> Result<(), PciOpError>;
 
 /// `pci_dev_reset_methods[]`, for the devices NARF drives.
-const DEV_RESET_METHODS: [(u16, u16, ResetFn); 5] = [
+const DEV_RESET_METHODS: [(u16, u16, ResetFn); 6] = [
     (VENDOR_SAMSUNG, 0xa804, nvme_disable_and_flr),
     (VENDOR_INTEL, 0x0953, delay_250ms_after_flr),
     (VENDOR_INTEL, 0x0a54, delay_250ms_after_flr),
     (VENDOR_SOLIDIGM, 0xf1ac, delay_250ms_after_flr),
     (VENDOR_QCOM, 0x1103, reset_qualcomm_wlan),
+    (VENDOR_QCOM, 0x1107, reset_qualcomm_wlan),
 ];
 
 /// `pci_dev_specific_reset`: the first entry matching the function
@@ -244,17 +246,19 @@ mod tests {
     }
 
     /// The `device_specific` probe follows the first matching entry:
-    /// the WCN6855 always probes in; the NVMe entries need an FLR
-    /// capability (unreadable here); anything else is `-ENOTTY`.
+    /// the WCN6855 and WCN7850 always probe in; the NVMe entries need
+    /// an FLR capability (unreadable here); anything else is `-ENOTTY`.
     fn smoke_pci_reset_quirks_device_specific() -> TestResult {
-        if dev_specific_reset(&fixture(VENDOR_QCOM, 0x1103, 0x028000), true) != Ok(()) {
-            return TestResult::Fail("WCN6855 must probe device_specific");
+        for id in [0x1103, 0x1107] {
+            if dev_specific_reset(&fixture(VENDOR_QCOM, id, 0x028000), true) != Ok(()) {
+                return TestResult::Fail("Qualcomm WLAN must probe device_specific");
+            }
         }
         for (vendor, id) in [
             (VENDOR_SAMSUNG, 0xa804),
             (VENDOR_INTEL, 0x0953),
             (VENDOR_SOLIDIGM, 0xf1ac),
-            (VENDOR_QCOM, 0x1107),
+            (VENDOR_QCOM, 0x1109),
             (0x1425, 0x4401),
         ] {
             let d = fixture(vendor, id, 0x01_08_02);
