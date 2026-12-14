@@ -34,7 +34,16 @@ point.**
 ## Scope
 
 ### Landed today
-- **`message`** — Header encode/decode + CtrlMsg/DataMsg enums, Power
+- **`message`** — Header encode/decode + CtrlMsg/DataMsg enums
+  (full control table through Get_Revision 0x18, incl.
+  Not_Supported / Get_Source_Cap_Extended / FR_Swap; reserved
+  values decode to `None`), Specification Revision negotiation
+  (`SpecRev::negotiate`: lowest common revision, Rev 1.0
+  unsupported; `unsupported_reply`: Not_Supported from Rev 3.0,
+  Reject before it, per Linux tcpm), and the Revision Message
+  Data Object codec (`RevisionDataObject`, RMDO bits 31..16;
+  `CURRENT` is Revision 3.1 Version 1.8) for answering
+  Get_Revision. Power
   Data Object codec (Fixed/Variable/Battery/Augmented per §6.4.1)
   and Request Data Object codec (§6.4.2). EPR wire types: EPR AVS
   APDO (sub-type 01b, §6.4.1.2.5.2 tables 6.14/6.21), AVS RDO
