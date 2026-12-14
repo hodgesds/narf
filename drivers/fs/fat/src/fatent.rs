@@ -516,7 +516,18 @@ impl<B: BlockDevice + 'static> FatVolume<B> {
                 return Ok(());
             }
             st.fsinfo_dirty = false;
-            (st.free_clusters, st.prev_free)
+            // Only a count established on this mount is exact. An
+            // FSInfo hint adjusted by allocations since mount can
+            // perpetuate a stale wrong count forever (#3687); write
+            // FATGEN's 0xFFFFFFFF "unknown" instead.
+            (
+                if st.free_valid {
+                    st.free_clusters
+                } else {
+                    Some(u32::MAX)
+                },
+                st.prev_free,
+            )
         };
         let result = self.patch_fsinfo(lba, free, next).await;
         if result.is_err() {
