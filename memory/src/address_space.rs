@@ -3627,6 +3627,24 @@ impl AddressSpace {
     ///
     /// A true result gives the fault handler exclusive responsibility for
     /// restoring or migrating the still-owned backing page.
+    /// Drop recorded NUMA hints overlapping `[lo, hi)`. Hints are
+    /// keyed by VA only, so an unmap must retire them before the
+    /// VA can be reused by an unrelated mapping.
+    pub fn clear_numa_hints_range(&self, lo: u64, hi: u64) {
+        let mut hints = self.numa_hints.lock();
+        let mut i = 0;
+        while i < hints.len {
+            if hints.pages[i] >= lo && hints.pages[i] < hi {
+                hints.len -= 1;
+                let last = hints.len;
+                hints.pages[i] = hints.pages[last];
+                hints.pages[last] = 0;
+            } else {
+                i += 1;
+            }
+        }
+    }
+
     pub fn take_numa_hint(&self, vaddr: VirtAddr) -> bool {
         let page = VirtAddr::new(vaddr.as_u64() & !0xFFF);
         let mut hints = self.numa_hints.lock();
@@ -8117,6 +8135,10 @@ impl AddressSpace {
                 .ok_or(AddressSpaceError::Unmapped)?;
             // munmap takes the guard markers with the mapping.
             regions.drop_guards(
+                region.base.as_u64(),
+                region.base.as_u64().saturating_add(region.len),
+            );
+            self.clear_numa_hints_range(
                 region.base.as_u64(),
                 region.base.as_u64().saturating_add(region.len),
             );
@@ -16345,6 +16367,13 @@ impl AddressSpace {
             .phys
             .get(page_idx)
             .ok_or(AddressSpaceError::Unmapped)?;
+        // phys 0 is the lazy/unbacked sentinel, never a frame to
+        // install. A stale NUMA hint consumed after munmap+mmap
+        // of a lazy page at the same VA reached here and mapped
+        // frame 0 user-accessible.
+        if phys.raw() == 0 {
+            return Err(AddressSpaceError::Unmapped);
+        }
 
         let flags = user_leaf_flags(region.perms, user_page_writable(region.perms, phys), phys);
 
@@ -16453,6 +16482,13 @@ impl AddressSpace {
             .phys
             .get(page_idx)
             .ok_or(AddressSpaceError::Unmapped)?;
+        // phys 0 is the lazy/unbacked sentinel, never a frame to
+        // install. A stale NUMA hint consumed after munmap+mmap
+        // of a lazy page at the same VA reached here and mapped
+        // frame 0 user-accessible.
+        if phys.raw() == 0 {
+            return Err(AddressSpaceError::Unmapped);
+        }
 
         // Mirror the materialize() flag derivation for aarch64.
         let flags = user_leaf_flags(region.perms, user_page_writable(region.perms, phys), phys);

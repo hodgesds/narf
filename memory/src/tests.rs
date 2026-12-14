@@ -14084,6 +14084,70 @@ fn smoke_numa_hint_fault_round_trip() -> TestResult {
 kernel_test_in!("memory", smoke_numa_hint_fault_round_trip);
 
 #[cfg(target_arch = "x86_64")]
+fn smoke_numa_hint_stale_after_unmap_no_frame_zero() -> TestResult {
+    use crate::x86_64::paging;
+    use crate::{AddressSpace, PhysAddr, Region, RegionPerms, VirtAddr};
+
+    // SAFETY: test context has paging enabled and exclusively owns the AS.
+    let a = match unsafe { AddressSpace::new_for_user() } {
+        Ok(x) => x,
+        Err(_) => return TestResult::Skip("AS alloc failed"),
+    };
+    let va = VirtAddr::new(0x0000_4080_3020_0000);
+    let frame = match crate::alloc_frame() {
+        Ok(frame) => frame.start_address(),
+        Err(_) => return TestResult::Skip("frame allocation failed"),
+    };
+    if a.map_region(Region {
+        base: va,
+        len: 4096,
+        perms: RegionPerms::READ | RegionPerms::WRITE,
+        phys: alloc::vec![frame].into(),
+    })
+    .is_err()
+    {
+        return TestResult::Fail("failed to register hint page");
+    }
+    // SAFETY: a owns a fresh valid root and the registered frame.
+    if unsafe { a.materialize() }.is_err() {
+        return TestResult::Fail("failed to materialize hint page");
+    }
+    // SAFETY: this test exclusively owns the live address space.
+    if unsafe { a.protect_numa_hint_page(va) } != Ok(true) {
+        return TestResult::Fail("eligible page was not protected");
+    }
+    if a.unmap_region(va).is_err() {
+        return TestResult::Fail("unmap of hinted region failed");
+    }
+    if a.take_numa_hint(va) {
+        return TestResult::Fail("stale hint survived unmap");
+    }
+    // Fresh lazy mapping at the same VA: remap must refuse the
+    // zero-phys sentinel instead of installing frame 0.
+    if a.map_region(Region {
+        base: va,
+        len: 4096,
+        perms: RegionPerms::READ | RegionPerms::WRITE,
+        phys: alloc::vec![PhysAddr::new(0)].into(),
+    })
+    .is_err()
+    {
+        return TestResult::Fail("failed to register lazy page");
+    }
+    // SAFETY: a owns the live root; page is lazy/unbacked.
+    if unsafe { a.remap_page(va) }.is_ok() {
+        return TestResult::Fail("remap_page installed lazy zero phys");
+    }
+    // SAFETY: read-only walk of the live root.
+    if unsafe { paging::translate(a.root, va) }.is_some() {
+        return TestResult::Fail("frame 0 became user-mapped");
+    }
+    TestResult::Pass
+}
+#[cfg(target_arch = "x86_64")]
+kernel_test_in!("memory", smoke_numa_hint_stale_after_unmap_no_frame_zero);
+
+#[cfg(target_arch = "x86_64")]
 fn smoke_mempolicy_allowed_mask_is_hard_boundary() -> TestResult {
     if !crate::is_numa_aware() || crate::node_free(1) == 0 {
         return TestResult::Skip("requires two NUMA memory nodes");
