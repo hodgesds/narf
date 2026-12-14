@@ -30,6 +30,7 @@
 //! (`lib.rs`) carries the dual-build wiring and re-exports this module's API.
 
 pub mod admin;
+pub mod apst;
 pub mod chardev;
 pub mod mi;
 pub mod mq;
