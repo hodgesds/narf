@@ -354,7 +354,7 @@ pub struct KvmMpState {
 /// pad1 133, last_opcode 134, last_ip 136, last_dp 144,
 /// xmm 152, mxcsr 408, pad2 412. `ftwx` is in FXSAVE
 /// (compressed) format, as the Linux header notes.
-#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
 #[repr(C)]
 pub struct KvmFpu {
     pub fpr: [[u8; 16]; 8],
@@ -368,24 +368,6 @@ pub struct KvmFpu {
     pub xmm: [[u8; 16]; 16],
     pub mxcsr: u32,
     pub pad2: u32,
-}
-
-impl Default for KvmFpu {
-    fn default() -> Self {
-        Self {
-            fpr: [[0; 16]; 8],
-            fcw: 0,
-            fsw: 0,
-            ftwx: 0,
-            pad1: 0,
-            last_opcode: 0,
-            last_ip: 0,
-            last_dp: 0,
-            xmm: [[0; 16]; 16],
-            mxcsr: 0,
-            pad2: 0,
-        }
-    }
 }
 
 /// `struct kvm_debugregs` (128 bytes, `asm/kvm.h`): db 0,
@@ -429,24 +411,13 @@ pub struct KvmXcr {
 
 /// `struct kvm_xcrs` (392 bytes, `asm/kvm.h`): nr_xcrs 0,
 /// flags 4, xcrs 8 (16 entries), padding 264.
-#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
 #[repr(C)]
 pub struct KvmXcrs {
     pub nr_xcrs: u32,
     pub flags: u32,
     pub xcrs: [KvmXcr; KVM_MAX_XCRS],
     pub padding: [u64; 16],
-}
-
-impl Default for KvmXcrs {
-    fn default() -> Self {
-        Self {
-            nr_xcrs: 0,
-            flags: 0,
-            xcrs: [KvmXcr::default(); KVM_MAX_XCRS],
-            padding: [0; 16],
-        }
-    }
 }
 
 // Layout + ioctl-number fixtures, probe-verified against the
