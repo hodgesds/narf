@@ -1299,8 +1299,10 @@ impl AqNic {
             } = inner;
             for (i, v) in aq_vec.iter_mut().enumerate() {
                 v.ring_alloc_xdp(i as u32, &cfg, aq_ring_tx, xdp_prog.clone())?;
-                // Linux ignores aq_vec_init's result here.
-                let _ = v.init(ops, hw);
+                // Linux ignores aq_vec_init's result here; NARF
+                // propagates it: a vector whose rings did not initialise
+                // must not come up with a dead RX path.
+                v.init(ops, hw)?;
             }
 
             if g.hw.cfg.is_ptp {
@@ -2135,6 +2137,9 @@ async fn aq_nic_polling_timer(nic: Arc<AqNic>, gen: u32) {
 #[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
 pub struct AqSkbInfo {
     pub protocol: u16,
+    /// `skb_network_header(skb) - skb_mac_header(skb)` (`len_l2`): 14,
+    /// plus 4 per inline 802.1Q / 802.1ad tag.
+    pub network_offset: u8,
     pub ipver: u8,
     pub l4proto: u8,
     pub network_header_len: u8,
@@ -2153,15 +2158,24 @@ pub const IPPROTO_UDP: u8 = 17;
 /// Parse the headers `aq_nic_map_skb` reads. The network header sits
 /// after the Ethernet header (and an inline 802.1Q / 802.1ad tag).
 pub fn aq_skb_info(frame: &[u8]) -> AqSkbInfo {
-    let mut info = AqSkbInfo::default();
+    let mut info = AqSkbInfo {
+        network_offset: ETH_HLEN as u8,
+        ..AqSkbInfo::default()
+    };
     if frame.len() < 14 {
         return info;
     }
     info.protocol = u16::from_be_bytes([frame[12], frame[13]]);
     let mut nh = 14usize;
-    if matches!(info.protocol, ETH_P_8021Q | ETH_P_8021AD) {
-        nh = 18;
+    let mut proto = info.protocol;
+    while matches!(proto, ETH_P_8021Q | ETH_P_8021AD) {
+        let Some(tagged) = frame.get(nh + 2..nh + 4) else {
+            break;
+        };
+        proto = u16::from_be_bytes([tagged[0], tagged[1]]);
+        nh += 4;
     }
+    info.network_offset = nh as u8;
     let Some(&v) = frame.get(nh) else {
         return info;
     };
@@ -2384,7 +2398,7 @@ pub(crate) fn aq_nic_map_skb_from<'a>(
             return Err(skb);
         }
         b.len_pkt = frame.len() as u32;
-        b.len_l2 = ETH_HLEN as u8;
+        b.len_l2 = info.network_offset;
         b.len_l3 = info.network_header_len;
         b.eop_index = 0xFFFF;
         b.is_ipv6 = info.ipver == 6;
@@ -2422,7 +2436,7 @@ pub(crate) fn aq_nic_map_skb_from<'a>(
     let partial = meta.csum_l4.is_some() || meta.tso_mss.is_some();
     if partial {
         let b = &mut ring.buff_ring[dx as usize];
-        b.is_ip_cso = info.protocol == ETH_P_IP;
+        b.is_ip_cso = info.ipver == 4;
         b.is_tcp_cso = info.l4proto == IPPROTO_TCP;
         b.is_udp_cso = info.l4proto == IPPROTO_UDP;
     }

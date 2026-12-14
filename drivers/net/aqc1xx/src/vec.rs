@@ -638,7 +638,7 @@ impl AqVec {
                 break;
             }
             if tx.sw_head != tx.hw_head {
-                was_tx_cleaned = tx.tx_clean();
+                was_tx_cleaned &= tx.tx_clean();
                 tx.update_queue_state();
             }
             let Some(rx) = rxs.get_mut(tc) else {
@@ -703,6 +703,11 @@ impl AqVec {
             let rx = &mut self.rx[tc];
             let sw_tail_old = rx.sw_tail;
             if rx.rx_fill().is_err() {
+                // Publish whatever the partial fill wrote: the tail must
+                // never later advance over descriptors this pass left
+                // unwritten (a wedged RX ring), so hand the hardware the
+                // filled prefix before ending the walk.
+                let _ = ops.hw_ring_rx_fill(hw, rx, sw_tail_old);
                 break;
             }
             if ops.hw_ring_rx_fill(hw, rx, sw_tail_old).is_err() {
