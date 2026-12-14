@@ -13426,6 +13426,19 @@ fn do_clone3(ctx: &mut dyn TrapContext, ca: CloneArgs, legacy: bool, requested_t
             ctx.set_return(errno_ret(EPERM));
             return;
         }
+        // No time namespace (see sys_unshare): after the CAP_SYS_ADMIN
+        // gate, `copy_time_ns` without CONFIG_TIME_NS is -EINVAL, and no
+        // child is created. Accepting CLONE_NEWTIME silently would tell
+        // a probing runtime the isolation existed.
+        if flags & 0x0000_0080 != 0 {
+            if let Some(fd) = reserved_pidfd {
+                let _ = crate::fd::with_table(parent_pid, |table| {
+                    table.release_reserved(&[fd]);
+                });
+            }
+            ctx.set_return(errno_ret(EINVAL));
+            return;
+        }
     }
     #[cfg(feature = "container")]
     let pid_plan = {
