@@ -134,7 +134,8 @@ fn build_named(
         .strip_prefix("/dev/")
         .unwrap_or(request.source);
     let dev = narf_block::find_block_device(name).ok_or(FsError::NotFound)?;
-    let volume = registry::mount_with_options(dev, read_only, noload)?;
+    let policy = mount_opts::parse_policy(request.options);
+    let volume = registry::mount_with_options(dev, read_only, noload, policy)?;
     if !read_only && volume.is_read_only() {
         return match volume.refusal() {
             Some(Refusal::ReadOnlyFeature) => {

@@ -55,6 +55,14 @@ The constructor takes the whole `MountRequest`:
 - **Remount** (`reconfigure_sb_async`): `SB_RDONLY` (or `ro`) writes
   everything back, flushes and marks the filesystem clean; clearing it runs
   the gate again over the on-disk superblock.
+- **Durability policies** (`errors=`, `data_err=`): parsed at mount and
+  remount, stored on the volume (`errors=` defaults to `s_errors`,
+  `data_err=` to `ignore`), and rendered by `show_options`.
+  `errors=remount-ro` aborts the journal and stops writes on a filesystem
+  error, `errors=panic` panics, `errors=continue` keeps going (the
+  `narf.disks=root-rw` profile still stops writes); `data_err=abort`
+  aborts the journal rather than committing a transaction whose ordered
+  data failed to write.
 
 The driver implements `narf_filesystem::FsInstance` for `Ext2Volume`.
 Per-node ops live on `Ext2Node`, which implements both `FileOps` and

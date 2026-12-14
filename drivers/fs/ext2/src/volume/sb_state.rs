@@ -31,9 +31,10 @@ use narf_block::BlockDevice;
 use narf_filesystem::FsError;
 
 use super::super::htree::hash_version;
+use super::super::mount_opts::{ErrorsPolicy, PolicyOptions};
 use super::super::superblock::{
     compat, incompat, ro_compat, Superblock, EXT2_ERROR_FS, EXT2_FLAGS_SIGNED_HASH,
-    EXT2_FLAGS_UNSIGNED_HASH, EXT2_VALID_FS, EXT4_ERRORS_PANIC, EXT4_ERRORS_RO,
+    EXT2_FLAGS_UNSIGNED_HASH, EXT2_VALID_FS,
 };
 use super::{metadata_csum, Ext2Volume};
 
@@ -235,6 +236,27 @@ impl<B: BlockDevice + 'static> Ext2Volume<B> {
     /// Whether this mount writes nothing.
     pub fn is_read_only(&self) -> bool {
         self.read_only.load(Ordering::Acquire)
+    }
+
+    /// The `errors=` policy in force (mount option, else `s_errors`).
+    pub fn errors_policy(&self) -> ErrorsPolicy {
+        ErrorsPolicy::from_code(self.errors_policy.load(Ordering::Acquire))
+    }
+
+    /// Whether `data_err=abort` is in force.
+    pub fn data_err_abort(&self) -> bool {
+        self.data_err_abort.load(Ordering::Acquire)
+    }
+
+    /// Apply the policies a mount/remount named; an unnamed one keeps
+    /// its current value.
+    pub(crate) fn apply_policy(&self, policy: PolicyOptions) {
+        if let Some(errors) = policy.errors {
+            self.errors_policy.store(errors.code(), Ordering::Release);
+        }
+        if let Some(abort) = policy.data_err_abort {
+            self.data_err_abort.store(abort, Ordering::Release);
+        }
     }
 
     /// Why the write gate refused a read-write mount, if it did.
@@ -448,9 +470,11 @@ impl<B: BlockDevice + 'static> Ext2Volume<B> {
 
     /// `__ext4_error` → `ext4_handle_error`: record an error in the
     /// superblock (`EXT4_ERROR_FS`, `s_error_count`, the first and last
-    /// error), then act on it: under `narf.disks=root-rw`, or with
-    /// `s_errors=remount-ro`, stop writing; with `s_errors=panic`, panic as
-    /// Linux does; otherwise continue.
+    /// error), then act on it under the `errors=` policy in force (the
+    /// mount option, else `s_errors`): `remount-ro` stops writing,
+    /// `panic` panics as Linux does, `continue` keeps going. Under
+    /// `narf.disks=root-rw` writing stops whatever the policy says,
+    /// short of the panic it asks for.
     pub(crate) async fn fs_error(&self, site: ErrorSite) {
         use core::fmt::Write as _;
         self.errors_seen.store(true, Ordering::Release);
@@ -472,9 +496,8 @@ impl<B: BlockDevice + 'static> Ext2Volume<B> {
         // `ext4_handle_error`: an error that does not let the filesystem
         // continue aborts the journal before the error is recorded, so the
         // failed operation's partial changes are never committed.
-        let stops = self.profile == GateProfile::RootRw
-            || self.superblock.errors == EXT4_ERRORS_RO
-            || self.superblock.errors == EXT4_ERRORS_PANIC;
+        let policy = self.errors_policy();
+        let stops = self.profile == GateProfile::RootRw || policy != ErrorsPolicy::Continue;
         if stops {
             self.journal_abort();
         }
@@ -506,13 +529,13 @@ impl<B: BlockDevice + 'static> Ext2Volume<B> {
                 })
                 .await;
         }
-        if self.superblock.errors == EXT4_ERRORS_PANIC {
+        if policy == ErrorsPolicy::Panic {
             panic!(
                 "EXT4-fs ({}): panic forced after error",
                 uuid_string(&self.superblock)
             );
         }
-        if (self.profile == GateProfile::RootRw || self.superblock.errors == EXT4_ERRORS_RO)
+        if (self.profile == GateProfile::RootRw || policy == ErrorsPolicy::RemountRo)
             && !self.is_read_only()
         {
             let _ = writeln!(
