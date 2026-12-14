@@ -23,6 +23,7 @@ const HCI_COMMAND_PKT: u8 = 0x01;
 const HCI_ACLDATA_PKT: u8 = 0x02;
 const HCI_SCODATA_PKT: u8 = 0x03;
 const HCI_EVENT_PKT: u8 = 0x04;
+const HCI_ISODATA_PKT: u8 = 0x05;
 
 /// Send a type-prefixed HCI packet to controller `dev`'s transport. Returns
 /// false for an unknown or detached index or an unsupported/short packet.
@@ -46,6 +47,10 @@ pub fn send(dev: u16, packet: &[u8]) -> bool {
         // `send_sco` (#817 isoch path); a transport without SCO
         // refuses, never misroutes to bulk-OUT.
         Some(HCI_SCODATA_PKT) => transport.send_sco(&packet[1..]).is_ok(),
+        // ISO data (LE Audio, #1316): forwarded to `send_iso`,
+        // whose default refuses (`Unsupported`) until a transport
+        // wires an ISO channel — never silently dropped (#3748).
+        Some(HCI_ISODATA_PKT) => transport.send_iso(&packet[1..]).is_ok(),
         _ => false,
     }
 }
@@ -209,10 +214,10 @@ mod tests {
     }
     kernel_test_in!("bluetooth/hci_sock", smoke_hci_sock_send_and_drain);
 
-    /// #814: a raw-HCI SCO data packet (0x03) reaches the
-    /// transport's `send_sco` instead of being rejected — the
-    /// LoopbackTransport's default no-op accepts it — while an
-    /// unknown packet type is still refused.
+    /// #814/#3748: raw-HCI SCO (0x03) and ISO (0x05) packets reach
+    /// the transport's `send_sco` / `send_iso` instead of being
+    /// rejected — the loopback records both — while an unknown
+    /// packet type is still refused.
     fn smoke_hci_sock_send_sco() -> TestResult {
         crate::transport::__test_reset();
         controller::__test_reset_controllers();
@@ -226,13 +231,17 @@ mod tests {
         // SCO data: 0x03 || handle(2) || payload — §5.4.3 framing.
         let sco = [HCI_SCODATA_PKT, 0x43, 0x00, b'v', b'o', b'i', b'c', b'e'];
         let sent = send(dev, &sco);
+        // ISO data: 0x05 || handle(2) || payload — §5.4.5 framing.
+        let iso = [HCI_ISODATA_PKT, 0x44, 0x00, b'l', b'c', b'3'];
+        let sent_iso = send(dev, &iso);
+        let recorded = loopback.sent_sco().len() == 1 && loopback.sent_iso().len() == 1;
         let unknown = send(dev, &[0x07, 0x00]);
 
         crate::transport::__test_reset();
         controller::__test_reset_controllers();
 
-        if !sent {
-            return TestResult::Fail("HCI SCO data packet was not forwarded to send_sco");
+        if !sent || !sent_iso || !recorded {
+            return TestResult::Fail("HCI SCO/ISO packet was not forwarded and recorded");
         }
         if unknown {
             return TestResult::Fail("unknown HCI packet type was not rejected");
