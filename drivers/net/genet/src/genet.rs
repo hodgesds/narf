@@ -1277,7 +1277,7 @@ fn dt_probe(blob: &'static [u8], path: &str) -> Result<(), narf_bus::ProbeError>
     // pump polls on its fallback cadence. The cookie is the
     // INTRL2 instance index.
     let mut vectors: [Option<u8>; 2] = [None, None];
-    for index in 0..2usize {
+    for (index, vector) in vectors.iter_mut().enumerate() {
         // SAFETY: GIC init precedes Device-stage DT probes; the
         // handler quiesces its INTRL2 instance before returning,
         // and NO_AUTOEN keeps the line masked at the GIC until
@@ -1294,7 +1294,7 @@ fn dt_probe(blob: &'static [u8], path: &str) -> Result<(), narf_bus::ProbeError>
             )
         } {
             Ok(line) => {
-                vectors[index] = Some(line.vector());
+                *vector = Some(line.vector());
                 IRQ_LINES.lock()[index] = Some(line);
             }
             Err(e) => {
