@@ -319,7 +319,7 @@ fn smoke_mbox_vl805_notify_tag() -> TestResult {
         Err(_) => return TestResult::Fail("notify success response rejected"),
     }
     words[1] = STATUS_ERROR;
-    if parse_response(&words[..used]) != Err(Error::FirmwareError) {
+    if !matches!(parse_response(&words[..used]), Err(Error::FirmwareError)) {
         return TestResult::Fail("notify firmware error not reported");
     }
     TestResult::Pass
