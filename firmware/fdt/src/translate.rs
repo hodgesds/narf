@@ -25,6 +25,16 @@
 //! cells (PCI, ISA) are rejected rather than mistranslated. On the
 //! Raspberry Pi 4 this turns the `/soc` bus addresses (`0x7e201000` for
 //! the PL011) into the ARM physical ones (`0xfe201000`).
+//!
+//! The same ancestor walk carries `dma-ranges` (DTSpec 2.3.9, Linux
+//! `of_dma_get_range`): the nearest ancestor bus declaring the
+//! property bounds and rebases the DMA addresses its children may
+//! use. On the Pi 4 `emmc2bus` declares
+//! `dma-ranges = <0x0 0xc0000000 0x0 0x0 0x40000000>` — the EMMC2
+//! host reaches only the first GiB of CPU RAM, at bus addresses
+//! offset by `0xc0000000` (the firmware rewrites the property per
+//! SoC revision, so the values must come from the tree, never from
+//! constants).
 
 use crate::{walk_impl, Cells, Path, PropIter, MAX_PATH_DEPTH};
 
@@ -37,6 +47,43 @@ pub struct Translator<'a> {
     pub(crate) cells: &'a [Cells],
     /// `ranges[i]` is ancestor `i`'s `ranges` (`None` when absent).
     pub(crate) ranges: &'a [Option<&'a [u8]>],
+    /// `dma_ranges[i]` is ancestor `i`'s `dma-ranges` (`None` when
+    /// absent; `Some(&[])` is the empty, identity form).
+    pub(crate) dma_ranges: &'a [Option<&'a [u8]>],
+}
+
+/// One `dma-ranges` window: DMA (bus) addresses
+/// `[bus_addr, bus_addr + size)` reach CPU physical addresses
+/// `[cpu_addr, cpu_addr + size)`. `size == u64::MAX` is the empty
+/// property's identity window.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub struct DmaRange {
+    pub bus_addr: u64,
+    pub cpu_addr: u64,
+    pub size: u64,
+}
+
+impl DmaRange {
+    /// Bus address for a CPU physical buffer of `len` bytes, or
+    /// `None` when the buffer is not wholly inside the window —
+    /// handing the device such an address would corrupt memory
+    /// outside the window, so callers must refuse (PIO fallback).
+    pub fn translate_cpu(&self, phys: u64, len: u64) -> Option<u64> {
+        let off = phys.checked_sub(self.cpu_addr)?;
+        if off.checked_add(len)? > self.size {
+            return None;
+        }
+        self.bus_addr.checked_add(off)
+    }
+
+    /// Highest CPU physical address inside the window, as an
+    /// allocation mask bound (saturating for the identity window).
+    pub fn cpu_end_mask(&self) -> u64 {
+        self.cpu_addr
+            .checked_add(self.size)
+            .map(|end| end.saturating_sub(1))
+            .unwrap_or(u64::MAX)
+    }
 }
 
 /// Big-endian number of `cells` 32-bit cells at `bytes[off..]`, or
@@ -89,6 +136,56 @@ impl Translator<'_> {
     pub fn translate_reg(&self, cells: Cells, reg: &[u8], index: usize) -> Option<(u64, u64)> {
         let (addr, size) = cells.read_one_reg(reg, index.checked_mul(cells.entry_bytes())?)?;
         Some((self.translate(addr)?, size))
+    }
+
+    /// The `dma-ranges` window governing the visited node's DMA
+    /// (Linux `of_dma_get_range`): the nearest ancestor bus
+    /// declaring the property wins; its first entry is the window
+    /// (Linux likewise derives the bus DMA limit and offset from
+    /// the first entry). An empty property is the identity window.
+    /// `None` when no ancestor declares `dma-ranges`, or the entry
+    /// is malformed (wrong length, >2-cell addresses, zero size) —
+    /// callers must treat that as "DMA window unknown", never as
+    /// identity.
+    pub fn dma_range(&self) -> Option<DmaRange> {
+        let depth = self.cells.len().min(self.dma_ranges.len());
+        // Ancestor `depth - 1` is the parent bus; the root (0) can
+        // carry the property for top-level buses' children only
+        // through those buses, so start at the parent.
+        for i in (1..depth).rev() {
+            let Some(raw) = self.dma_ranges[i] else {
+                continue;
+            };
+            if raw.is_empty() {
+                return Some(DmaRange {
+                    bus_addr: 0,
+                    cpu_addr: 0,
+                    size: u64::MAX,
+                });
+            }
+            let na = self.cells[i].address;
+            let ns = self.cells[i].size;
+            let pna = self.cells[i - 1].address;
+            if na == 0 || na > 2 || pna == 0 || pna > 2 || ns == 0 || ns > 2 {
+                return None;
+            }
+            let entry = (na + pna + ns) as usize * 4;
+            if raw.len() < entry || raw.len() % entry != 0 {
+                return None;
+            }
+            let bus_addr = read_number(raw, 0, na)?;
+            let cpu_addr = read_number(raw, na as usize * 4, pna)?;
+            let size = read_number(raw, (na + pna) as usize * 4, ns)?;
+            if size == 0 {
+                return None;
+            }
+            return Some(DmaRange {
+                bus_addr,
+                cpu_addr,
+                size,
+            });
+        }
+        None
     }
 }
 

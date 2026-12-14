@@ -49,6 +49,12 @@ fn pi4_tree(emmc2_status: &'static [u8]) -> Vec<u8> {
         0x0080_0000,
     ]);
     let emmc2bus_ranges = be(&[0, 0x7e00_0000, 0, 0xfe00_0000, 0x0180_0000]);
+    // Linux `bcm2711.dtsi`: `dma-ranges = <0x0 0xc0000000 0x0
+    // 0x00000000 0x40000000>` on emmc2bus (2-cell child/parent),
+    // `<0xc0000000 0x0 0x00000000 0x40000000>` on /soc (1-cell
+    // child). The firmware rewrites emmc2bus per SoC revision.
+    let emmc2bus_dma_ranges = be(&[0, 0xc000_0000, 0, 0, 0x4000_0000]);
+    let soc_dma_ranges = be(&[0xc000_0000, 0, 0, 0x4000_0000]);
     let phandle = be(&[CPRMAN_PHANDLE]);
     let sdhci_reg = be(&[0x7e30_0000, 0x100]);
     let sdhci_irq = be(&[2, 30]);
@@ -100,6 +106,7 @@ fn pi4_tree(emmc2_status: &'static [u8]) -> Vec<u8> {
                     ("#address-cells", &one[..]),
                     ("#size-cells", &one[..]),
                     ("ranges", &soc_ranges[..]),
+                    ("dma-ranges", &soc_dma_ranges[..]),
                 ],
                 children: &soc_children,
             },
@@ -110,6 +117,7 @@ fn pi4_tree(emmc2_status: &'static [u8]) -> Vec<u8> {
                     ("#address-cells", &two[..]),
                     ("#size-cells", &one[..]),
                     ("ranges", &emmc2bus_ranges[..]),
+                    ("dma-ranges", &emmc2bus_dma_ranges[..]),
                 ],
                 children: &emmc2_children,
             },
@@ -135,6 +143,12 @@ fn smoke_sdhci_dt_parse_pi4_emmc2() -> TestResult {
     {
         return TestResult::Fail("emmc2 parse mismatch");
     }
+    // The emmc2bus dma-ranges window: first GiB of CPU RAM at
+    // bus offset 0xc0000000.
+    match host.dma_range {
+        Some(w) if w.bus_addr == 0xc000_0000 && w.cpu_addr == 0 && w.size == 0x4000_0000 => {}
+        _ => return TestResult::Fail("emmc2 dma-ranges window mismatch"),
+    }
     if !has_enabled_emmc2(&blob) {
         return TestResult::Fail("enabled emmc2 not detected");
     }
@@ -157,6 +171,12 @@ fn smoke_sdhci_dt_parse_bcm2835_sdhci() -> TestResult {
         || host.broken_cd
     {
         return TestResult::Fail("bcm2835-sdhci parse mismatch");
+    }
+    // The /soc window parses too (the probe still keeps the
+    // legacy Arasan host PIO-only; parsing is not admission).
+    match host.dma_range {
+        Some(w) if w.bus_addr == 0xc000_0000 && w.cpu_addr == 0 && w.size == 0x4000_0000 => {}
+        _ => return TestResult::Fail("bcm2835 dma-ranges window mismatch"),
     }
     let blob = pi4_tree(b"disabled\0");
     if has_enabled_emmc2(&blob) {

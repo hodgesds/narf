@@ -83,11 +83,34 @@
 //! Insertion / Card Removal interrupt status bits (§2.2.18) are
 //! enabled and acknowledged, but the Present State level is
 //! authoritative — `cmd()`'s blanket NIS clear can wipe an edge
-//! before the poller sees it. This driver registers no IRQ
-//! handler, so polling is the detect mechanism, as in RTSX.
+//! before the poller sees it.
+//!
+//! Interrupt-driven completion (#3565, Pi EMMC2): the DT probe
+//! binds the host's GIC SPI and, once bring-up's polled identify
+//! is done, unmasks the Normal/Error Interrupt *Signal* Enables
+//! (§2.2.18/§2.2.19 companion registers at 0x38/0x3A) and the GIC
+//! line. The handler is the Linux `sdhci_irq` shape: read the
+//! combined status, write it back to clear the level source (an
+//! uncleared level line storms), and latch the bits in
+//! [`IrqState`] for the waiter. Every status wait in the core
+//! (`wait_status`) consumes latched-or-hardware bits exactly
+//! once, so the PCI probe — no handler, signal enables masked —
+//! keeps the identical polled datapath, and a DT host whose IRQ
+//! fails to bind degrades to polling rather than failing probe.
+//! Multi-block transfers already program Auto-CMD12, which is
+//! also Linux's `SDHCI_QUIRK_MULTIBLOCK_READ_ACMD12` mitigation
+//! for the BCM2711 spurious post-read interrupt.
+//!
+//! DT DMA (#3565): a DT host's DMA is admitted only inside its
+//! bus `dma-ranges` window ([`DmaConstraint::Window`], parsed by
+//! the fdt translator): bounce/table allocations are masked to
+//! the window's CPU end, verified inside it, and programmed at
+//! translated bus addresses. Allocation failure (e.g. no frames
+//! below the Pi 4 EMMC2 window's 1 GiB CPU end yet) falls back
+//! to PIO exactly as an ADMA allocation failure does on PCI.
 
 use alloc::vec::Vec;
-use core::sync::atomic::AtomicBool;
+use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 
 use narf_bus::{map_bar, BusDevice, BusDeviceCap, MmioRegion};
 use narf_capabilities::{Cap, Write};
@@ -129,6 +152,13 @@ const REG_NORMAL_INT_STS: u64 = 0x30;
 const REG_ERROR_INT_STS: u64 = 0x32;
 const REG_NORMAL_INT_EN: u64 = 0x34;
 const REG_ERROR_INT_EN: u64 = 0x36;
+/// Normal / Error Interrupt *Signal* Enable (§2.2.18/§2.2.19
+/// companions; Linux `SDHCI_SIGNAL_ENABLE` at 0x38, the combined
+/// 32-bit status/enable/signal layout the in-tree SDIO driver's
+/// `regs.rs` pins). Status bits set under the 0x34/0x36 enables
+/// regardless; these gate assertion of the interrupt line.
+const REG_NORMAL_INT_SIGNAL_EN: u64 = 0x38;
+const REG_ERROR_INT_SIGNAL_EN: u64 = 0x3A;
 const REG_CAPABILITIES: u64 = 0x40;
 const REG_ADMA_ERROR: u64 = 0x54;
 const REG_ADMA_ADDR: u64 = 0x58;
@@ -295,6 +325,116 @@ const NIS_ERROR: u16 = 1 << 15;
 
 // Error interrupt status bits (§2.2.19).
 const EIS_ADMA_ERROR: u16 = 1 << 9;
+
+/// Normal-status bits the IRQ handler services, hence the signal
+/// enable mask (Linux `SDHCI_INT_ENABLE_MASK` restricted to the
+/// sources this core consumes: command/transfer/DMA/buffer-ready
+/// completions, card insertion/removal, and the error summary).
+/// Deliberately excluded: Block Gap (bit 2, unused), Card
+/// Interrupt (bit 8, the SDIO level source — clearing its status
+/// bit does not deassert it, so signalling it would storm on a
+/// storage host), and Retuning (bit 12, re-tuning not wired).
+const NIS_SIGNAL_MASK: u16 = NIS_CMD_COMPLETE
+    | NIS_TRANSFER_COMPLETE
+    | NIS_DMA_INTERRUPT
+    | NIS_BUFFER_WRITE_READY
+    | NIS_BUFFER_READ_READY
+    | NIS_CARD_INSERTION
+    | NIS_CARD_REMOVAL
+    | NIS_ERROR;
+/// Error-status bits the handler services (§2.2.19 bits 0..=10:
+/// command timeout/CRC/end-bit/index, data timeout/CRC/end-bit,
+/// current limit, Auto-CMD12, ADMA, tuning; Linux
+/// `SDHCI_INT_ERROR_MASK`).
+const EIS_SIGNAL_MASK: u16 = 0x07FF;
+
+/// Interrupt status latched by the IRQ handler for the waiter —
+/// the Linux `sdhci_irq` contract (read status, clear the level
+/// source, hand the bits to the completion path) reduced to one
+/// atomic word: Normal status in the low half, Error status in
+/// the high half. The handler only latches; exactly one waiter
+/// consumes each bit (`take`), and the polled path consumes the
+/// same bits from hardware instead, so no completion is seen
+/// twice or lost between the two.
+#[derive(Debug, Default)]
+pub struct IrqState {
+    pending: AtomicU32,
+    deliveries: AtomicU64,
+}
+
+impl IrqState {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Latch one handler delivery. Returns whether any status was
+    /// pending (the handler's `IRQ_HANDLED` / `IRQ_NONE`).
+    pub fn latch(&self, nis: u16, eis: u16) -> bool {
+        if nis == 0 && eis == 0 {
+            return false;
+        }
+        self.pending
+            .fetch_or(u32::from(nis) | (u32::from(eis) << 16), Ordering::AcqRel);
+        self.deliveries.fetch_add(1, Ordering::AcqRel);
+        true
+    }
+
+    /// Handler deliveries latched so far (diagnostics).
+    pub fn deliveries(&self) -> u64 {
+        self.deliveries.load(Ordering::Acquire)
+    }
+
+    /// Drop every latched bit (command issue / IRQ enable: stale
+    /// status from before must not complete the next wait).
+    pub fn clear(&self) {
+        self.pending.store(0, Ordering::Release);
+    }
+
+    /// Whether any of `want` (Normal-status bits) is latched.
+    pub fn contains(&self, want: u16) -> bool {
+        self.pending.load(Ordering::Acquire) & u32::from(want) != 0
+    }
+
+    /// Consume the `want` Normal-status bits; when the error
+    /// summary is among them and latched, consume the Error
+    /// status with it, so the waiter reports the handler's error
+    /// bits even though the handler already cleared hardware.
+    /// Bits outside `want` stay latched for their own waiter
+    /// (e.g. Buffer Ready latched during the command wait).
+    pub fn take(&self, want: u16) -> (u16, u16) {
+        loop {
+            let cur = self.pending.load(Ordering::Acquire);
+            let nis = (cur as u16) & want;
+            let take_error = nis & NIS_ERROR != 0;
+            let eis = if take_error { (cur >> 16) as u16 } else { 0 };
+            let remove = u32::from(nis) | if take_error { 0xFFFF_0000 } else { 0 };
+            if remove == 0 {
+                return (0, 0);
+            }
+            if self
+                .pending
+                .compare_exchange_weak(cur, cur & !remove, Ordering::AcqRel, Ordering::Acquire)
+                .is_ok()
+            {
+                return (nis, eis);
+            }
+        }
+    }
+}
+
+/// Where a host's DMA buffers may live.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum DmaConstraint {
+    /// PCI host: the mode's own DMA mask is the only bound.
+    Unconstrained,
+    /// DT host inside its bus `dma-ranges` window: allocations
+    /// must land in the window's CPU range and are programmed at
+    /// translated bus addresses.
+    Window(narf_firmware_fdt::DmaRange),
+    /// DMA not admitted (DT host without a parsed window, or the
+    /// legacy Arasan host): PIO only.
+    PioOnly,
+}
 
 // Command response types (§2.2.6).
 const RESP_NONE: u16 = 0b00;
@@ -672,6 +812,12 @@ pub struct DmaEngine {
     /// Descriptor table (ADMA only); absent for SDMA.
     table: Option<DmaBuffer>,
     bounce: DmaBuffer,
+    /// Device-visible (bus) addresses: the physical addresses
+    /// translated through the host's `dma-ranges` window, or the
+    /// physical addresses themselves when unconstrained. The
+    /// descriptor table's *contents* likewise carry `bounce_bus`.
+    bounce_bus: u64,
+    table_bus: Option<u64>,
 }
 
 impl core::fmt::Debug for DmaEngine {
@@ -685,10 +831,29 @@ impl core::fmt::Debug for DmaEngine {
 
 impl DmaEngine {
     /// Allocate the bounce buffer (and the ADMA table) below the
-    /// mode's DMA mask. `Err` means "this mode cannot be used" —
-    /// the caller falls back (ADMA → SDMA → PIO).
-    pub fn new(mode: DmaMode) -> Result<Self, ()> {
-        let mask = mode.dma_mask();
+    /// mode's DMA mask and, for a windowed DT host, inside the
+    /// `dma-ranges` CPU window. `Err` means "this mode cannot be
+    /// used" — the caller falls back (ADMA → SDMA → PIO). A
+    /// buffer outside the window is refused, never programmed:
+    /// the device would address memory it cannot reach.
+    pub fn new(mode: DmaMode, constraint: DmaConstraint) -> Result<Self, ()> {
+        let window = match constraint {
+            DmaConstraint::Unconstrained => None,
+            DmaConstraint::Window(w) => Some(w),
+            DmaConstraint::PioOnly => return Err(()),
+        };
+        let mask = match window {
+            Some(w) => mode.dma_mask().min(w.cpu_end_mask()),
+            None => mode.dma_mask(),
+        };
+        // Bus address for an allocated buffer, verified inside
+        // the window when there is one.
+        let bus = |phys: u64, len: u64| -> Result<u64, ()> {
+            match window {
+                Some(w) => w.translate_cpu(phys, len).ok_or(()),
+                None => Ok(phys),
+            }
+        };
         let table = if mode.is_adma() {
             let t = alloc_coherent_masked(ADMA_TABLE_BYTES, DomainId::DRIVER_0, mask)
                 .map_err(|_| ())?;
@@ -711,10 +876,17 @@ impl DmaEngine {
         {
             return Err(());
         }
+        let bounce_bus = bus(bounce.dma_addr().raw(), DMA_CHUNK_BYTES as u64)?;
+        let table_bus = match &table {
+            Some(t) => Some(bus(t.dma_addr().raw(), ADMA_TABLE_BYTES as u64)?),
+            None => None,
+        };
         Ok(Self {
             mode,
             table,
             bounce,
+            bounce_bus,
+            table_bus,
         })
     }
 
@@ -722,14 +894,15 @@ impl DmaEngine {
         self.mode
     }
 
-    /// Bus address of the bounce buffer.
+    /// Bus address of the bounce buffer (what the device is
+    /// programmed with; translated on a windowed DT host).
     pub fn bounce_addr(&self) -> u64 {
-        self.bounce.dma_addr().raw()
+        self.bounce_bus
     }
 
     /// Bus address of the descriptor table, if ADMA.
     pub fn table_addr(&self) -> Option<u64> {
-        self.table.as_ref().map(|t| t.dma_addr().raw())
+        self.table_bus
     }
 
     /// Build the single-segment ADMA table for a chunk at the
@@ -920,10 +1093,18 @@ pub struct Sdhci {
     /// `broken-cd` (Pi 4 EMMC2): no card-detect pin, so the slot
     /// counts as populated and identification decides.
     broken_cd: bool,
-    /// DT hosts stay PIO until `dma-ranges` allocation exists
-    /// (see `dt`): DMA buffers could land outside the window the
-    /// host can reach and corrupt silently.
-    pio_only: bool,
+    /// Where this host's DMA buffers may live (see
+    /// [`DmaConstraint`]): PCI unconstrained, DT windowed by its
+    /// bus `dma-ranges`, or PIO-only.
+    dma_constraint: DmaConstraint,
+    /// Status latched by the IRQ handler (DT hosts with a bound
+    /// line; inert on the polled PCI path). Shared with the
+    /// handler through the DT probe's cookie context.
+    irq: alloc::sync::Arc<IrqState>,
+    /// The signal enables have been unmasked for a bound IRQ
+    /// line, so PM resume must restore them (and suspend must
+    /// mask them) rather than leaving the host polled.
+    irq_active: AtomicBool,
 }
 
 impl core::fmt::Debug for Sdhci {
@@ -993,7 +1174,7 @@ impl Sdhci {
         Self::bring_up_transport(
             alloc::sync::Arc::new(MmioTransport { region: mmio }),
             false,
-            false,
+            DmaConstraint::Unconstrained,
         )
     }
 
@@ -1003,7 +1184,7 @@ impl Sdhci {
     pub fn bring_up_transport(
         io: alloc::sync::Arc<dyn SdhciTransport>,
         broken_cd: bool,
-        pio_only: bool,
+        dma_constraint: DmaConstraint,
     ) -> Result<Self, SdhciError> {
         let me = Sdhci {
             io,
@@ -1014,7 +1195,9 @@ impl Sdhci {
             emmc_access: IrqSafeSpinLock::new(0),
             req_gate: AtomicBool::new(false),
             broken_cd,
-            pio_only,
+            dma_constraint,
+            irq: alloc::sync::Arc::new(IrqState::new()),
+            irq_active: AtomicBool::new(false),
         };
 
         // 1. Software reset — Reset All (§3.6).
@@ -1045,10 +1228,13 @@ impl Sdhci {
         // 4. Default DTOCV = 0xE (max timeout).
         me.io.write8(REG_TIMEOUT_CTRL, 0x0E);
 
-        // 5. Enable normal + error interrupt status reporting (we
-        //    poll, but the status bits only set when enabled).
-        me.io.write16(REG_NORMAL_INT_EN, 0xFFFF);
-        me.io.write16(REG_ERROR_INT_EN, 0xFFFF);
+        // 5. Enable normal + error interrupt status reporting
+        //    (the status bits only set when enabled), with the
+        //    signal enables masked: bring-up polls, and the DT
+        //    probe unmasks signalling only after the IRQ line is
+        //    bound (`enable_irq_completion`). Masking explicitly
+        //    also quiesces a line firmware left asserted.
+        me.restore_interrupt_enables();
 
         // 6. Card-present check. An empty slot is not a failure:
         //    install the controller with no card known — the
@@ -1123,6 +1309,90 @@ impl Sdhci {
         }
     }
 
+    /// The IRQ latch shared with the DT probe's handler.
+    pub fn irq_state(&self) -> alloc::sync::Arc<IrqState> {
+        self.irq.clone()
+    }
+
+    /// Unmask interrupt signalling for a bound IRQ line: clear
+    /// any stale status (hardware + latch), then write the
+    /// signal-enable masks. The caller unmasks the GIC line
+    /// after this returns, so the first assertion the handler
+    /// sees is a real completion, never bring-up residue.
+    pub fn enable_irq_completion(&self) {
+        self.irq_active.store(true, Ordering::Release);
+        self.clear_status();
+        self.io.write16(REG_NORMAL_INT_SIGNAL_EN, NIS_SIGNAL_MASK);
+        self.io.write16(REG_ERROR_INT_SIGNAL_EN, EIS_SIGNAL_MASK);
+    }
+
+    /// Mask interrupt signalling without forgetting the bound
+    /// line (PM suspend / power-off): the handler stays
+    /// installed, the source cannot assert, and
+    /// [`Self::restore_interrupt_enables`] re-arms it on resume.
+    pub fn mask_signal_enables(&self) {
+        self.io.write16(REG_NORMAL_INT_SIGNAL_EN, 0);
+        self.io.write16(REG_ERROR_INT_SIGNAL_EN, 0);
+    }
+
+    /// Status enables on, signal enables per the bound-line
+    /// state. Bring-up and PM resume share this so a resumed DT
+    /// host returns to IRQ-driven completion instead of silently
+    /// staying polled after the reset cleared the registers.
+    pub fn restore_interrupt_enables(&self) {
+        self.io.write16(REG_NORMAL_INT_EN, 0xFFFF);
+        self.io.write16(REG_ERROR_INT_EN, 0xFFFF);
+        if self.irq_active.load(Ordering::Acquire) {
+            self.io.write16(REG_NORMAL_INT_SIGNAL_EN, NIS_SIGNAL_MASK);
+            self.io.write16(REG_ERROR_INT_SIGNAL_EN, EIS_SIGNAL_MASK);
+        } else {
+            self.mask_signal_enables();
+        }
+    }
+
+    /// Clear all interrupt status, hardware and latched
+    /// (write-1-to-clear, §2.2.18/§2.2.19).
+    fn clear_status(&self) {
+        self.irq.clear();
+        self.io.write16(REG_NORMAL_INT_STS, 0xFFFF);
+        self.io.write16(REG_ERROR_INT_STS, 0xFFFF);
+    }
+
+    /// Consume the `want` Normal-status bits from wherever they
+    /// landed — the handler's latch, the hardware register
+    /// (polled path, or a bit the handler has not taken yet), or
+    /// both — exactly once. Returns the consumed Normal bits
+    /// and, when the error summary was among them, the Error
+    /// status that came with it. Bits outside `want` are left
+    /// for their own waiter.
+    fn take_status(&self, want: u16) -> (u16, u16) {
+        let (mut nis, mut eis) = self.irq.take(want);
+        let got = self.io.read16(REG_NORMAL_INT_STS) & want;
+        if got != 0 {
+            self.io.write16(REG_NORMAL_INT_STS, got);
+            nis |= got;
+            if got & NIS_ERROR != 0 {
+                eis |= self.io.read16(REG_ERROR_INT_STS);
+                self.io.write16(REG_ERROR_INT_STS, 0xFFFF);
+            }
+        }
+        (nis, eis)
+    }
+
+    /// Wait up to `timeout_ms` for any of `want` (Normal-status
+    /// bits, normally including [`NIS_ERROR`]) and consume what
+    /// arrived. `None` on timeout. The spin observes the latch
+    /// and the hardware register alike, so IRQ-driven and
+    /// polled hosts share this path; `responsive_spin_until`
+    /// keeps the sleep pumps ticking either way.
+    fn wait_status(&self, want: u16, timeout_ms: u64) -> Option<(u16, u16)> {
+        let done = narf_scheduler::responsive_spin_until(
+            || self.irq.contains(want) || self.io.read16(REG_NORMAL_INT_STS) & want != 0,
+            narf_time::Deadline::after_ms(timeout_ms),
+        );
+        done.then(|| self.take_status(want))
+    }
+
     /// Issue a command + poll until cmd-complete.
     /// Returns the 32-bit response (low 32 bits for R1/R3/R6/R7;
     /// for R2, callers read all four response registers via
@@ -1167,9 +1437,9 @@ impl Sdhci {
         block_cnt: u16,
     ) -> Result<u32, SdhciError> {
         self.wait_idle(has_data)?;
-        // Clear status bits (write-1-clear).
-        self.io.write16(REG_NORMAL_INT_STS, 0xFFFF);
-        self.io.write16(REG_ERROR_INT_STS, 0xFFFF);
+        // Clear status bits, hardware and latched, so a stale
+        // completion cannot satisfy this command's wait.
+        self.clear_status();
         // Program block size / count first when there's data.
         if has_data {
             self.io.write16(REG_BLOCK_SIZE, block_size);
@@ -1179,24 +1449,17 @@ impl Sdhci {
         self.io.write32(REG_ARGUMENT, arg);
         self.io
             .write16(REG_COMMAND, make_cmd(idx, resp_kind, has_data));
-        // Poll for command-complete (or error). responsive_spin_until
-        // ticks sleep_pumps so cursor/FB/serial stay alive. 1 s
-        // wall-clock budget is comfortably above the longest
-        // plausible single-command latency.
-        let done = narf_scheduler::responsive_spin_until(
-            || self.io.read16(REG_NORMAL_INT_STS) & (NIS_CMD_COMPLETE | NIS_ERROR) != 0,
-            narf_time::Deadline::after_ms(1_000),
-        );
-        if !done {
+        // Wait for command-complete (or error), IRQ-latched or
+        // polled. 1 s wall-clock budget is comfortably above the
+        // longest plausible single-command latency. Data-phase
+        // bits (Buffer Ready / Transfer Complete) are not in the
+        // want mask, so they survive for the data path.
+        let Some((nis, eis)) = self.wait_status(NIS_CMD_COMPLETE | NIS_ERROR, 1_000) else {
             return Err(SdhciError::CmdTimeout);
-        }
-        let nis = self.io.read16(REG_NORMAL_INT_STS);
+        };
         if nis & NIS_ERROR != 0 {
-            let eis = self.io.read16(REG_ERROR_INT_STS);
             return Err(SdhciError::DeviceError(eis));
         }
-        // Clear cmd-complete; preserve other bits for the data path.
-        self.io.write16(REG_NORMAL_INT_STS, NIS_CMD_COMPLETE);
         let r0 = self.io.read32(REG_RESPONSE_0);
         Ok(r0)
     }
@@ -1411,31 +1674,22 @@ impl Sdhci {
         if out.is_empty() || out.len() % 4 != 0 {
             return Err(SdhciError::BadLength);
         }
-        let done = narf_scheduler::responsive_spin_until(
-            || self.io.read16(REG_NORMAL_INT_STS) & (NIS_BUFFER_READ_READY | NIS_ERROR) != 0,
-            narf_time::Deadline::after_ms(1_000),
-        );
-        if !done {
+        let Some((nis, eis)) = self.wait_status(NIS_BUFFER_READ_READY | NIS_ERROR, 1_000) else {
             return Err(SdhciError::PioStall);
-        }
-        let nis = self.io.read16(REG_NORMAL_INT_STS);
+        };
         if nis & NIS_ERROR != 0 {
-            let eis = self.io.read16(REG_ERROR_INT_STS);
             return Err(SdhciError::DeviceError(eis));
         }
-        self.io.write16(REG_NORMAL_INT_STS, NIS_BUFFER_READ_READY);
         for chunk in out.chunks_mut(4) {
             let w = self.io.read32(REG_BUFFER_PORT);
             chunk.copy_from_slice(&w.to_le_bytes()[..chunk.len()]);
         }
-        let done = narf_scheduler::responsive_spin_until(
-            || self.io.read16(REG_NORMAL_INT_STS) & NIS_TRANSFER_COMPLETE != 0,
-            narf_time::Deadline::after_ms(1_000),
-        );
-        if !done {
+        let Some((nis, eis)) = self.wait_status(NIS_TRANSFER_COMPLETE | NIS_ERROR, 1_000) else {
             return Err(SdhciError::PioStall);
+        };
+        if nis & NIS_ERROR != 0 {
+            return Err(SdhciError::DeviceError(eis));
         }
-        self.io.write16(REG_NORMAL_INT_STS, NIS_TRANSFER_COMPLETE);
         Ok(())
     }
 
@@ -1883,9 +2137,9 @@ impl Sdhci {
         // 4. DMA admission: ADMA preferred, SDMA, else PIO.
         // Guarded by `is_none` so a recovery re-negotiation never
         // admits a second engine over the first.
-        if !self.pio_only && self.dma.lock().is_none() {
+        if self.dma_constraint != DmaConstraint::PioOnly && self.dma.lock().is_none() {
             if let Some(mode) = select_dma_mode(spec_version, caps) {
-                match DmaEngine::new(mode) {
+                match DmaEngine::new(mode, self.dma_constraint) {
                     Ok(engine) => {
                         *self.dma.lock() = Some(engine);
                         path.dma_mode = Some(mode);
@@ -1897,7 +2151,7 @@ impl Sdhci {
                             && caps & CAPS_CAN_DO_SDMA != 0
                             && caps & CAPS_CAN_64BIT == 0
                         {
-                            if let Ok(engine) = DmaEngine::new(DmaMode::Sdma) {
+                            if let Ok(engine) = DmaEngine::new(DmaMode::Sdma, self.dma_constraint) {
                                 *self.dma.lock() = Some(engine);
                                 path.dma_mode = Some(DmaMode::Sdma);
                             }
@@ -1944,56 +2198,33 @@ impl Sdhci {
     /// reprogrammed to the next boundary and the wait continues
     /// (Linux `sdhci_data_irq` boundary restart).
     fn wait_transfer_complete(&self, mut sdma_next: Option<&mut u64>) -> Result<(), SdhciError> {
-        let done = narf_scheduler::responsive_spin_until(
-            || {
-                self.io.read16(REG_NORMAL_INT_STS)
-                    & (NIS_TRANSFER_COMPLETE | NIS_ERROR | NIS_DMA_INTERRUPT)
-                    != 0
-            },
-            narf_time::Deadline::after_ms(1_000),
-        );
-        if !done {
-            return Err(SdhciError::DmaTimeout);
-        }
         loop {
-            let nis = self.io.read16(REG_NORMAL_INT_STS);
+            let Some((nis, eis)) =
+                self.wait_status(NIS_TRANSFER_COMPLETE | NIS_ERROR | NIS_DMA_INTERRUPT, 1_000)
+            else {
+                return Err(SdhciError::DmaTimeout);
+            };
             if nis & NIS_ERROR != 0 {
-                let eis = self.io.read16(REG_ERROR_INT_STS);
-                self.io.write16(REG_NORMAL_INT_STS, NIS_ERROR);
                 if eis & EIS_ADMA_ERROR != 0 {
                     let aerr = self.io.read32(REG_ADMA_ERROR) as u16;
                     return Err(SdhciError::AdmaError(aerr));
                 }
                 return Err(SdhciError::DeviceError(eis));
             }
-            if nis & NIS_DMA_INTERRUPT != 0 {
-                self.io.write16(REG_NORMAL_INT_STS, NIS_DMA_INTERRUPT);
-                // Reborrow each iteration: moving `sdma_next` out
-                // here would make the next loop iteration an E0382
-                // use of a moved value.
-                if let Some(next) = sdma_next.as_deref_mut() {
-                    *next = (*next & !(SDMA_BOUNDARY_SIZE - 1)) + SDMA_BOUNDARY_SIZE;
-                    self.io.write32(REG_SDMA_ADDR, *next as u32);
-                }
-                // Keep waiting for transfer complete.
-                let done = narf_scheduler::responsive_spin_until(
-                    || {
-                        self.io.read16(REG_NORMAL_INT_STS)
-                            & (NIS_TRANSFER_COMPLETE | NIS_ERROR | NIS_DMA_INTERRUPT)
-                            != 0
-                    },
-                    narf_time::Deadline::after_ms(1_000),
-                );
-                if !done {
-                    return Err(SdhciError::DmaTimeout);
-                }
-                continue;
-            }
             if nis & NIS_TRANSFER_COMPLETE != 0 {
-                self.io.write16(REG_NORMAL_INT_STS, NIS_TRANSFER_COMPLETE);
                 return Ok(());
             }
-            return Err(SdhciError::DmaTimeout);
+            // DMA interrupt only: the SDMA boundary restart.
+            // Reborrow each iteration: moving `sdma_next` out
+            // here would make the next loop iteration an E0382
+            // use of a moved value. The address arithmetic is on
+            // the bus address the device sees, so a translated
+            // DT window restarts at its own 512 KiB boundaries.
+            if let Some(next) = sdma_next.as_deref_mut() {
+                *next = (*next & !(SDMA_BOUNDARY_SIZE - 1)) + SDMA_BOUNDARY_SIZE;
+                self.io.write32(REG_SDMA_ADDR, *next as u32);
+            }
+            // Keep waiting for transfer complete.
         }
     }
 
@@ -2004,19 +2235,12 @@ impl Sdhci {
         } else {
             NIS_BUFFER_WRITE_READY
         };
-        let done = narf_scheduler::responsive_spin_until(
-            || self.io.read16(REG_NORMAL_INT_STS) & (want | NIS_ERROR) != 0,
-            narf_time::Deadline::after_ms(1_000),
-        );
-        if !done {
+        let Some((nis, eis)) = self.wait_status(want | NIS_ERROR, 1_000) else {
             return Err(SdhciError::PioStall);
-        }
-        let nis = self.io.read16(REG_NORMAL_INT_STS);
+        };
         if nis & NIS_ERROR != 0 {
-            let eis = self.io.read16(REG_ERROR_INT_STS);
             return Err(SdhciError::DeviceError(eis));
         }
-        self.io.write16(REG_NORMAL_INT_STS, want);
         Ok(())
     }
 
@@ -2372,36 +2596,26 @@ impl Sdhci {
         let _ = self.cmd(idx, arg, RESP_48, true, tm, 512, 1)?;
 
         // Wait for buffer-read-ready, then drain 512 / 4 = 128
-        // u32 words from the buffer port. responsive_spin_until keeps
-        // the FB cursor / serial drain alive on a slow controller.
-        // 1 s budget covers the worst plausible read latency.
-        let done = narf_scheduler::responsive_spin_until(
-            || self.io.read16(REG_NORMAL_INT_STS) & (NIS_BUFFER_READ_READY | NIS_ERROR) != 0,
-            narf_time::Deadline::after_ms(1_000),
-        );
-        if !done {
+        // u32 words from the buffer port. 1 s budget covers the
+        // worst plausible read latency.
+        let Some((nis, eis)) = self.wait_status(NIS_BUFFER_READ_READY | NIS_ERROR, 1_000) else {
             return Err(SdhciError::PioStall);
-        }
-        let nis = self.io.read16(REG_NORMAL_INT_STS);
+        };
         if nis & NIS_ERROR != 0 {
-            let eis = self.io.read16(REG_ERROR_INT_STS);
             return Err(SdhciError::DeviceError(eis));
         }
-        self.io.write16(REG_NORMAL_INT_STS, NIS_BUFFER_READ_READY);
         for i in 0..128usize {
             let w = self.io.read32(REG_BUFFER_PORT);
             let bytes = w.to_le_bytes();
             out[i * 4..i * 4 + 4].copy_from_slice(&bytes);
         }
         // Wait for transfer-complete. 1 s wall-clock budget.
-        let done = narf_scheduler::responsive_spin_until(
-            || self.io.read16(REG_NORMAL_INT_STS) & NIS_TRANSFER_COMPLETE != 0,
-            narf_time::Deadline::after_ms(1_000),
-        );
-        if !done {
+        let Some((nis, eis)) = self.wait_status(NIS_TRANSFER_COMPLETE | NIS_ERROR, 1_000) else {
             return Err(SdhciError::PioStall);
+        };
+        if nis & NIS_ERROR != 0 {
+            return Err(SdhciError::DeviceError(eis));
         }
-        self.io.write16(REG_NORMAL_INT_STS, NIS_TRANSFER_COMPLETE);
         Ok(())
     }
 
@@ -2429,21 +2643,13 @@ impl Sdhci {
         let _ = self.cmd(idx, arg, RESP_48, true, multi_block_tm(multi), 512, 1)?;
 
         // Wait for buffer-write-ready, push 128 u32 words.
-        // responsive_spin_until ticks sleep_pumps so cursor/FB stay
-        // alive. 1 s wall-clock budget.
-        let done = narf_scheduler::responsive_spin_until(
-            || self.io.read16(REG_NORMAL_INT_STS) & (NIS_BUFFER_WRITE_READY | NIS_ERROR) != 0,
-            narf_time::Deadline::after_ms(1_000),
-        );
-        if !done {
+        // 1 s wall-clock budget.
+        let Some((nis, eis)) = self.wait_status(NIS_BUFFER_WRITE_READY | NIS_ERROR, 1_000) else {
             return Err(SdhciError::PioStall);
-        }
-        let nis = self.io.read16(REG_NORMAL_INT_STS);
+        };
         if nis & NIS_ERROR != 0 {
-            let eis = self.io.read16(REG_ERROR_INT_STS);
             return Err(SdhciError::DeviceError(eis));
         }
-        self.io.write16(REG_NORMAL_INT_STS, NIS_BUFFER_WRITE_READY);
         for i in 0..128usize {
             let bytes: [u8; 4] = [
                 data[i * 4],
@@ -2454,14 +2660,12 @@ impl Sdhci {
             let w = u32::from_le_bytes(bytes);
             self.io.write32(REG_BUFFER_PORT, w);
         }
-        let done = narf_scheduler::responsive_spin_until(
-            || self.io.read16(REG_NORMAL_INT_STS) & NIS_TRANSFER_COMPLETE != 0,
-            narf_time::Deadline::after_ms(1_000),
-        );
-        if !done {
+        let Some((nis, eis)) = self.wait_status(NIS_TRANSFER_COMPLETE | NIS_ERROR, 1_000) else {
             return Err(SdhciError::PioStall);
+        };
+        if nis & NIS_ERROR != 0 {
+            return Err(SdhciError::DeviceError(eis));
         }
-        self.io.write16(REG_NORMAL_INT_STS, NIS_TRANSFER_COMPLETE);
         Ok(())
     }
 
@@ -2490,12 +2694,8 @@ impl Sdhci {
     /// poller sees it, so the Present State level — not the edge —
     /// decides the transition in `service_card_slot`.
     fn ack_card_events(&self) -> u16 {
-        let nis = self.io.read16(REG_NORMAL_INT_STS);
-        let edges = nis & (NIS_CARD_INSERTION | NIS_CARD_REMOVAL);
-        if edges != 0 {
-            self.io.write16(REG_NORMAL_INT_STS, edges);
-        }
-        edges
+        // Latched (IRQ host) or hardware (polled host) edges.
+        self.take_status(NIS_CARD_INSERTION | NIS_CARD_REMOVAL).0
     }
 
     /// One card-detect service step: reconcile `card` with the
@@ -2899,7 +3099,9 @@ pub fn __install_for_test(transport: alloc::sync::Arc<dyn SdhciTransport>) {
         emmc_access: IrqSafeSpinLock::new(0),
         req_gate: AtomicBool::new(false),
         broken_cd: false,
-        pio_only: false,
+        dma_constraint: DmaConstraint::Unconstrained,
+        irq: alloc::sync::Arc::new(IrqState::new()),
+        irq_active: AtomicBool::new(false),
     });
 }
 

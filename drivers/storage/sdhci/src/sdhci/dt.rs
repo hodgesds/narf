@@ -42,24 +42,32 @@
 //!   base clock, which EMMC2 reports, and the firmware leaves
 //!   the CPRMAN clock running, as it does for the PL011
 //!   console. No clock rate is invented either way.
-//! - DMA: the `emmc2bus` `dma-ranges` constraint (B0 silicon
-//!   reaches only the first GiB) is not modelled, so the DT host
-//!   is PIO-only until DMA-range allocation exists. SDMA/ADMA
-//!   buffers above the window would corrupt silently; PIO cannot.
-//! - Interrupts: resolved through the interrupt-parent chain and
-//!   bound to a dispatch vector with `IRQF_NO_AUTOEN` (signal
-//!   enables masked first); the core still polls (card detect
-//!   included), exactly as the PCI probe does, and owns clearing
-//!   interrupt status. The legacy Arasan host's two-cell BCM2835
-//!   intc specifier does not resolve to a GIC SPI and is not bound
-//!   (that cascade is its own slice).
+//! - DMA: the EMMC2 host is admitted inside its bus
+//!   `dma-ranges` window (Pi 4: CPU RAM `[0, 1 GiB)` at bus
+//!   offset `0xc0000000`, firmware-rewritten per SoC revision —
+//!   parsed from the tree, never hardcoded): allocations are
+//!   masked to the window, verified inside it, and programmed
+//!   at translated bus addresses, with PIO fallback when no
+//!   buffer can be placed in the window. A host without a
+//!   parsed window, and the legacy Arasan host, stay PIO-only.
+//! - Interrupts: resolved through the interrupt-parent chain,
+//!   bound `IRQF_NO_AUTOEN` while bring-up polls, then unmasked
+//!   (signal enables, then the GIC line) for IRQ-driven
+//!   completion: the handler clears the level source and
+//!   latches status for the core's waiters (see
+//!   [`super::IrqState`]). A bind failure leaves the host
+//!   polled, exactly as the PCI probe. Card detect stays
+//!   level-polled (Present State is authoritative). The legacy
+//!   Arasan host's two-cell BCM2835 intc specifier does not
+//!   resolve to a GIC SPI and is not bound (that cascade is its
+//!   own slice), so it stays polled.
 
 use narf_firmware_fdt as fdt;
 use narf_lib::sync::IrqSafeSpinLock;
 
 use super::{
-    publish_installed, MmioTransport, Sdhci, SdhciTransport, CONTROLLER, REG_BLOCK_COUNT,
-    REG_BLOCK_SIZE, REG_COMMAND, REG_TRANSFER_MODE,
+    publish_installed, DmaConstraint, IrqState, MmioTransport, Sdhci, SdhciTransport, CONTROLLER,
+    REG_BLOCK_COUNT, REG_BLOCK_SIZE, REG_COMMAND, REG_TRANSFER_MODE,
 };
 
 /// `sdhci_iproc_of_match` rows this storage driver claims, in
@@ -101,6 +109,9 @@ pub struct DtHost {
     /// `broken-cd`: no card-detect pin (Pi 4 EMMC2).
     pub broken_cd: bool,
     pub bus_width: Option<u32>,
+    /// The bus `dma-ranges` window governing this host's DMA
+    /// (nearest ancestor declaring it), if any.
+    pub dma_range: Option<fdt::DmaRange>,
 }
 
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
@@ -141,7 +152,10 @@ pub fn parse_node(blob: &[u8], path: &str) -> Result<DtHost, DtError> {
         if full != path {
             return;
         }
-        found = Some(parse_props(blob, props, cells, translator));
+        found = Some(parse_props(blob, props, cells, translator).map(|mut host| {
+            host.dma_range = translator.dma_range();
+            host
+        }));
     });
     found.unwrap_or(Err(DtError::NotOurs))
 }
@@ -214,6 +228,9 @@ fn parse_props(
         clock_specifier,
         broken_cd,
         bus_width,
+        // Filled by `parse_node` from the translator, which owns
+        // the ancestor walk.
+        dma_range: None,
     })
 }
 
@@ -353,24 +370,41 @@ impl<T: SdhciTransport> SdhciTransport for Iproc32Transport<T> {
     }
 }
 
-/// Bound DT interrupt line (masked, NO_AUTOEN), kept for the
-/// kernel's lifetime.
+/// Bound DT interrupt line, kept for the kernel's lifetime.
 static IRQ_LINES: IrqSafeSpinLock<alloc::vec::Vec<narf_interrupts::shared_intx::SharedLine>> =
     IrqSafeSpinLock::new(alloc::vec::Vec::new());
 
-/// Deliveries seen if the line is unmasked before an IRQ-driven
-/// core lands. Status is deliberately not cleared: the polling
-/// core owns it and clearing here would steal completions.
-static IRQ_COUNT: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+/// Handler context behind the IRQ cookie: the ioremapped
+/// register window plus the core's status latch. Boxed once at
+/// probe and never moved or dropped, so the cookie pointer is
+/// stable for the kernel's lifetime (the controller itself is
+/// install-once; a second DT host never binds).
+struct IrqCtx {
+    va: u64,
+    state: alloc::sync::Arc<IrqState>,
+}
+
+static IRQ_CTX: IrqSafeSpinLock<Option<alloc::boxed::Box<IrqCtx>>> = IrqSafeSpinLock::new(None);
 
 fn sdhci_irq(cookie: u64) -> narf_interrupts::dispatch::IrqStatus {
-    // SAFETY: cookie is the probe's ioremapped SDHCI window
-    // (0x30 = Normal + Error Interrupt Status, 32-bit-only host).
-    let status = unsafe { core::ptr::read_volatile((cookie + 0x30) as *const u32) };
+    // SAFETY: cookie is the probe's boxed `IrqCtx`, kept in
+    // `IRQ_CTX` for the kernel's lifetime; `va` is its
+    // ioremapped SDHCI window (0x30 = Normal + Error Interrupt
+    // Status, one 32-bit access on this 32-bit-only host).
+    let ctx = unsafe { &*(cookie as *const IrqCtx) };
+    // SAFETY: same ioremapped window as above; 0x30 is the
+    // Normal + Error Interrupt Status register.
+    let status = unsafe { core::ptr::read_volatile((ctx.va + 0x30) as *const u32) };
     if status == 0 {
         return narf_interrupts::dispatch::IrqStatus::None;
     }
-    IRQ_COUNT.fetch_add(1, core::sync::atomic::Ordering::AcqRel);
+    // Clear the level source before latching (Linux
+    // `sdhci_irq`): an uncleared level line re-enters the
+    // handler immediately and storms. The waiter consumes the
+    // latched bits, so clearing here steals nothing.
+    // SAFETY: same window; status registers are write-1-clear.
+    unsafe { core::ptr::write_volatile((ctx.va + 0x30) as *mut u32, status) };
+    ctx.state.latch(status as u16, (status >> 16) as u16);
     narf_interrupts::dispatch::IrqStatus::Handled
 }
 
@@ -436,7 +470,15 @@ fn dt_probe(blob: &'static [u8], path: &str) -> Result<(), narf_bus::ProbeError>
     };
     let irq_va = mmio.virt;
     let io = alloc::sync::Arc::new(Iproc32Transport::new(MmioTransport { region: mmio }));
-    let dev = match Sdhci::bring_up_transport(io.clone(), host.broken_cd, true) {
+    // DMA admission: EMMC2 inside its parsed `dma-ranges`
+    // window only. No window (or the legacy Arasan host, whose
+    // DMA quirks this driver does not model) stays PIO — a
+    // buffer outside the window would corrupt silently.
+    let dma_constraint = match (host.kind, host.dma_range) {
+        (HostKind::Bcm2711Emmc2, Some(window)) => DmaConstraint::Window(window),
+        _ => DmaConstraint::PioOnly,
+    };
+    let dev = match Sdhci::bring_up_transport(io.clone(), host.broken_cd, dma_constraint) {
         Ok(d) => d,
         Err(e) => {
             if let Some(clock) = &clock {
@@ -451,23 +493,47 @@ fn dt_probe(blob: &'static [u8], path: &str) -> Result<(), narf_bus::ProbeError>
             return Err(narf_bus::ProbeError::BadDevice);
         }
     };
-    // Mask the SDHCI signal enables (0x38: Normal + Error Interrupt
-    // Signal Enable, in-tree `drivers/sdio` SIGNAL_ENABLE) so the
-    // polled core's status bits cannot assert the line, then bind
-    // the DT interrupt masked (NO_AUTOEN). Failure is logged, not
-    // fatal: polling is the datapath either way.
-    io.write32(0x38, 0);
-    // SAFETY: GIC init precedes Device-stage DT probes; cookie is
-    // the ioremapped window, live for the kernel's lifetime, and
-    // NO_AUTOEN keeps the line masked.
+    // Bind the DT interrupt masked (NO_AUTOEN; bring-up already
+    // masked the signal enables and polled), then unmask for
+    // IRQ-driven completion: signal enables first (stale status
+    // cleared inside), GIC line last, so the handler's first
+    // delivery is a real completion. Failure is logged, not
+    // fatal: the core's waits consume hardware status too, so
+    // an unbound host simply stays polled.
+    let cookie = {
+        let mut slot = IRQ_CTX.lock();
+        let ctx = slot.get_or_insert_with(|| {
+            alloc::boxed::Box::new(IrqCtx {
+                va: irq_va,
+                state: dev.irq_state(),
+            })
+        });
+        &**ctx as *const IrqCtx as u64
+    };
+    // SAFETY: GIC init precedes Device-stage DT probes; cookie
+    // is the boxed context above, live for the kernel's
+    // lifetime, and NO_AUTOEN keeps the line masked until the
+    // explicit enable below.
     match unsafe {
         narf_interrupts::of_irq::request_of_gic_spi(
-            blob, path, 0, "sdhci-dt", irq_va, sdhci_irq, true,
+            blob, path, 0, "sdhci-dt", cookie, sdhci_irq, true,
         )
     } {
-        Ok(line) => IRQ_LINES.lock().push(line),
+        Ok(line) => {
+            dev.enable_irq_completion();
+            line.enable();
+            IRQ_LINES.lock().push(line);
+            let _ = writeln!(
+                narf_console::Writer,
+                "  sdhci-dt: IRQ-driven completion enabled, DMA {:?}",
+                dma_constraint,
+            );
+        }
         Err(e) => {
-            let _ = writeln!(narf_console::Writer, "  sdhci-dt: IRQ not bound: {e:?}");
+            let _ = writeln!(
+                narf_console::Writer,
+                "  sdhci-dt: IRQ not bound ({e:?}); polled completion",
+            );
         }
     }
     *DT_CLOCK.lock() = clock;

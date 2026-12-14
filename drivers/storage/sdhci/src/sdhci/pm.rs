@@ -83,9 +83,8 @@ use narf_power::device_pm::{register_device_pm, DeviceSuspendError};
 
 use super::{
     probed_sdhci, publish_card, SdCard, Sdhci, SdhciError, CLK_INTERNAL_EN, CLK_INTERNAL_STABLE,
-    CLK_SD_EN, POWER_3V3, POWER_ON, PSTATE_CARD_INSERTED, REG_CLOCK_CONTROL, REG_ERROR_INT_EN,
-    REG_NORMAL_INT_EN, REG_POWER_CONTROL, REG_PRESENT_STATE, REG_SOFT_RESET, REG_TIMEOUT_CTRL,
-    SRST_ALL,
+    CLK_SD_EN, POWER_3V3, POWER_ON, PSTATE_CARD_INSERTED, REG_CLOCK_CONTROL, REG_POWER_CONTROL,
+    REG_PRESENT_STATE, REG_SOFT_RESET, REG_TIMEOUT_CTRL, SRST_ALL,
 };
 use crate::req_gate::ReqGate;
 
@@ -157,6 +156,10 @@ pub fn card_identity_matches(old: &SdCard, new: &SdCard) -> bool {
 /// power second — powering off under a running SD clock is the
 /// sequence the spec's power-down path avoids.
 fn power_off(ctrl: &Sdhci) {
+    // Mask interrupt signalling first: a powered-down host must
+    // not assert the (still bound) IRQ line. Resume re-arms it
+    // through `restore_interrupt_enables`.
+    ctrl.mask_signal_enables();
     let clk = ctrl.io.read16(REG_CLOCK_CONTROL);
     ctrl.io
         .write16(REG_CLOCK_CONTROL, clk & !(CLK_SD_EN | CLK_INTERNAL_EN));
@@ -201,10 +204,11 @@ fn reinit_and_identify(ctrl: &Sdhci) -> Result<SdCard, SdhciError> {
     // 4. Default DTOCV = 0xE (max timeout).
     ctrl.io.write8(REG_TIMEOUT_CTRL, 0x0E);
 
-    // 5. Enable normal + error interrupt status reporting (the
-    // driver polls, but the status bits only set when enabled).
-    ctrl.io.write16(REG_NORMAL_INT_EN, 0xFFFF);
-    ctrl.io.write16(REG_ERROR_INT_EN, 0xFFFF);
+    // 5. Enable normal + error interrupt status reporting, and
+    // restore signal enables if this host has a bound IRQ line
+    // (the reset above cleared them; without this a resumed DT
+    // host would silently stay polled).
+    ctrl.restore_interrupt_enables();
 
     // 6. Card-present check (`broken-cd` slots have no pin).
     ctrl.io.clock_changed(400_000);
