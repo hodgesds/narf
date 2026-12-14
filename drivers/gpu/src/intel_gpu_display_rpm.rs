@@ -50,6 +50,33 @@
 //!
 //! Gen12 has no `DC_off` service and no pipe-dark report: its Pipe A,
 //! reported lit at KMS install, holds its wakeref for the card's lifetime.
+//!
+//! PME HPD wake (upstream xe series after the pin, "pm_pme support on
+//! display hotplug" v8): `HAS_PM_PME_SUPPORT` is
+//! `GRAPHICS_VERx100 >= 3500` (Nova Lake and later; NovaLakeS is the only
+//! such platform here), `xe_pm_pci_pme_capable` also requires
+//! `pci_pme_capable(pdev, PCI_D3hot)`, and only then does probe call
+//! `devm_device_init_wakeup` — a platform that cannot signal PME from an
+//! HPD never reports wakeup-capable for it. At runtime suspend
+//! `xe_pci_runtime_suspend` sets `pme.enabled = capable &&
+//! !d3cold.allowed && pci_enable_wake(pdev, PCI_D3hot, true) == 0`
+//! (`pci_enable_wake` refuses a device userspace disabled through
+//! `power/wakeup`), clears it on a failed suspend and on runtime resume,
+//! and `intel_hpd_poll_enable` skips the 10 s poll while it is set: the
+//! HPD signals PME, the PME poll list / ACPI wake route reports a
+//! `pm_wakeup_event` and queues the runtime resume. The same
+//! `device_may_wakeup` then arms PME for system sleep through
+//! `pci_prepare_to_sleep`, so an HPD can wake S3 only while wakeup stays
+//! enabled and the platform wake route arms; disabling `power/wakeup`
+//! withdraws both. Runtime PM itself stays Linux-default: `pci_pm_init`
+//! forbids it, a user `control=auto` persists across bind, and the vendor
+//! driver allows it only once a running, eligible GT has proven its
+//! suspend path ([`profile`] + the owner's first publication).
+//! Direct-complete follows `xe_pm_runtime_init`: discrete functions set
+//! `DPM_FLAG_NO_DIRECT_COMPLETE` because runtime suspend cannot guarantee
+//! local-memory eviction for D3cold, so only an integrated display owner
+//! may ask, and only while runtime-suspended, not wakeup-enabled and
+//! holding no unsaved local memory ([`direct_complete`]).
 
 use alloc::sync::Arc;
 use alloc::vec::Vec;
@@ -431,14 +458,74 @@ pub(crate) async fn wakeref_resume(bar: u64) -> Result<Option<Wakeref>, Suspende
     REGISTRY.wakeref_resume(bar).await
 }
 
+// ── PME HPD wake ────────────────────────────────────────────────
+
+/// `HAS_PM_PME_SUPPORT(xe)`: `GRAPHICS_VERx100(xe) >= 3500`. NovaLakeS
+/// (graphics 35, display 35.00) is the only platform here at or past it;
+/// Panther Lake / Wildcat Lake graphics 30 and everything older keep
+/// HPD polling, as upstream does.
+pub(crate) fn has_pm_pme_support(platform: Option<GtPlatform>) -> bool {
+    matches!(platform, Some(GtPlatform::NovaLakeS))
+}
+
+/// `xe_pm_pci_pme_capable`: PME HPD support and PME signalled from
+/// D3hot (`pci_pme_capable(pdev, PCI_D3hot)`). Only a capable function
+/// gets `device_init_wakeup` at probe.
+pub(crate) fn pme_capable(platform: Option<GtPlatform>, pme_from_d3hot: bool) -> bool {
+    has_pm_pme_support(platform) && pme_from_d3hot
+}
+
+/// `xe->pme.enabled` for one runtime suspend: capable, D3cold not
+/// allowed for this suspend, and `pci_enable_wake(pdev, PCI_D3hot,
+/// true)` succeeded — which it does only while the device may wake
+/// (`device_may_wakeup`, the `power/wakeup` sysfs policy). While this
+/// holds, HPD polling is dropped and the HPD's PME wakes the function;
+/// otherwise the poll is kept.
+pub(crate) fn pme_enabled(capable: bool, d3cold_allowed: bool, enable_wake_ok: bool) -> bool {
+    capable && !d3cold_allowed && enable_wake_ok
+}
+
+// ── Direct-complete ─────────────────────────────────────────────
+
+/// Whether the owner's `.prepare` asks the PM core for direct-complete
+/// (leave the function runtime-suspended across system sleep, running
+/// only `.complete`). Linux xe forbids it on discrete functions
+/// (`DPM_FLAG_NO_DIRECT_COMPLETE`: runtime PM cannot guarantee
+/// local-memory eviction for D3cold), so only an integrated display
+/// profile asks, and only while runtime-suspended, not wakeup-enabled
+/// (its system-sleep wake configuration must be programmed by the
+/// suspend callbacks instead), holding no unsaved local memory, and
+/// admitted to system suspend at all. The core re-checks the
+/// runtime-suspended and may-wakeup gates itself.
+pub(crate) fn direct_complete(
+    profile: Result<Profile, ProfileRefusal>,
+    runtime_suspended: bool,
+    may_wakeup: bool,
+    unsaved_vram: bool,
+    suspend_admitted: bool,
+) -> bool {
+    profile == Ok(Profile::Display)
+        && runtime_suspended
+        && !may_wakeup
+        && !unsaved_vram
+        && suspend_admitted
+}
+
 // ── Hotplug polling while runtime-suspended ─────────────────────
 
 /// `intel_hpd_poll_enable` while the function is runtime-suspended: one
 /// detect pass per [`HPD_POLL_PERIOD_NS`], each under a wakeref (which
 /// resumes the function). The first pass is one period after suspend.
+/// When PME HPD wake is enabled for the suspend ([`pme_enabled`],
+/// latched on the first suspended iteration, as upstream samples it in
+/// `xe_pci_runtime_suspend`), polling is dropped for that suspend: the
+/// HPD signals PME instead. A `power/wakeup` change mid-suspend takes
+/// effect at the next suspend, as upstream's latched `pme.enabled`
+/// does.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) struct HpdPoll {
     since: Option<u64>,
+    pme_wake: bool,
 }
 
 impl HpdPoll {
@@ -446,14 +533,18 @@ impl HpdPoll {
     /// runs its hotplug pass every iteration.
     pub(crate) fn active(&mut self) {
         self.since = None;
+        self.pme_wake = false;
     }
-    /// Whether a polled detect is due at `now` (runtime-suspended).
-    pub(crate) fn due(&mut self, now: u64) -> bool {
+    /// Whether a polled detect is due at `now` (runtime-suspended, with
+    /// PME HPD wake enabled for this suspend iff `pme_wake`).
+    pub(crate) fn due(&mut self, now: u64, pme_wake: bool) -> bool {
         match self.since {
             None => {
                 self.since = Some(now);
+                self.pme_wake = pme_wake;
                 false
             }
+            Some(_) if self.pme_wake => false,
             Some(since) if now.saturating_sub(since) >= HPD_POLL_PERIOD_NS => {
                 self.since = Some(now);
                 true

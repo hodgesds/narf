@@ -6511,6 +6511,25 @@ System-sleep preparation of these owners first takes a runtime-PM reference,
 as `pci_pm_suspend` resumes a runtime-suspended function. It holds that
 reference until resume.
 
+**PME HPD wake, wakeup defaults and direct-complete.** The owner's
+runtime-PM node is linked to its PCI bus PM layer, so runtime suspend arms
+PME (`pci_finish_runtime_suspend`) and a PME or ACPI wake notify queues the
+runtime resume with a wakeup event. Following upstream xe's PM-PME series
+(after the pin), only a graphics >= 35 function (Nova Lake) that signals
+PME from D3hot is made a wakeup device at probe; at runtime suspend PME is
+armed before the park and, while armed, the 10 s HPD poll is dropped for
+that suspend — the HPD's PME wakes the function instead. Disabling
+`power/wakeup` withdraws both that and the S3 wake, which the bus layer
+arms through `pci_prepare_to_sleep` only while the device may wake.
+Nova Lake runtime PM itself stays refused (headless takeover), so the
+runtime half is wired but dormant until that profile is admitted; the
+wakeup enable and S3 wake are live. Runtime PM defaults stay Linux's:
+`pci_pm_init` forbids it, a user `control=auto` persists across bind, and
+the owner allows it only for a proven, eligible GT. Direct-complete is
+asked only by an integrated display owner that is runtime-suspended, may
+not wake and holds no unsaved local memory; discrete functions never ask
+(`DPM_FLAG_NO_DIRECT_COMPLETE`).
+
 **Live VRAM mappings: blocked on the memory layer.** Discrete owners still
 refuse the park while any VRAM is allocated. Linux zaps the user PTEs of
 CPU-faulted VRAM objects (`drm_vma_node_unmap`) and refaults them through
@@ -6560,6 +6579,8 @@ Native fixtures:
   `smoke_display_rpm_park_admission_holds_and_system_memory_mappings`,
   `smoke_display_rpm_profiles_admit_integrated_displays_only`,
   `smoke_display_rpm_hpd_poll_waits_one_period_per_detect`,
+  `smoke_display_rpm_pme_hpd_wake_drops_poll_only_when_enabled`,
+  `smoke_display_rpm_direct_complete_integrated_display_only`,
   `smoke_d3cold_capability_refusals_follow_xe_pm_order` and
   `smoke_d3cold_vram_threshold_rounds_up_and_refuses_at_limit`.
 - `drivers/gpu/intel_gpu_dc_states`:

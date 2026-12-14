@@ -331,6 +331,17 @@ pub(crate) const fn system_suspend_admitted(smallbar: bool, _lnl_display: bool) 
 struct Owner {
     pending: Pending,
     pm: narf_power::runtime_pm_pci::PciRuntimeNode,
+    /// The PCI bus PM layer (`pci_bus_type.pm`): PME arming and the
+    /// target D-state for runtime and system sleep, linked to `pm` so a
+    /// PME found by polling or an ACPI wake notify queues the runtime
+    /// resume and reports a wakeup event.
+    pci_pm: Arc<narf_power::pci_pm::PciDevPm>,
+    /// `xe->pme.capable`: graphics >= 35 and PME from D3hot, fixed at
+    /// start; only then was device wakeup enabled at probe.
+    pme_capable: bool,
+    /// `xe->pme.enabled`: PME HPD wake armed for the current runtime
+    /// suspend; while set, HPD polling is dropped.
+    pme_enabled: AtomicBool,
     /// How this owner takes part in runtime PM, fixed at start.
     profile: Result<display_rpm::Profile, display_rpm::ProfileRefusal>,
     /// Autosuspend has been configured and runtime PM allowed.
@@ -1586,16 +1597,41 @@ impl RuntimePmOps for PmOps {
     fn runtime_suspend(&self) -> RpmFuture<'_> {
         let owner = self.0.lock().upgrade();
         Box::pin(async move {
-            match owner {
-                Some(owner) => owner.park().await,
-                None => Err(RpmError::Busy),
+            let Some(owner) = owner else {
+                return Err(RpmError::Busy);
+            };
+            // xe_pci_runtime_suspend: arm PME HPD wake before the
+            // display/GT suspend, so an HPD in D3hot signals PME
+            // instead of waiting for the poll. `pci_enable_wake`
+            // refuses while userspace has wakeup disabled, and then
+            // polling is kept. No platform power provider exists, so
+            // D3cold is never allowed and parks stop at D3hot
+            // (`d3cold`); the D3cold lane flips that input when its
+            // provider lands.
+            let d3hot = narf_power::pci_pm::PciState::D3Hot;
+            let enable_wake_ok =
+                owner.pme_capable && owner.pci_pm.pci_enable_wake(d3hot, true) == 0;
+            let pme_enabled = display_rpm::pme_enabled(owner.pme_capable, false, enable_wake_ok);
+            owner.pme_enabled.store(pme_enabled, Ordering::Release);
+            let result = owner.park().await;
+            if result.is_err() && pme_enabled {
+                // A failed suspend disarms wake and clears the flag;
+                // the function stays in D0 and polling continues.
+                let _ = owner.pci_pm.pci_enable_wake(d3hot, false);
+                owner.pme_enabled.store(false, Ordering::Release);
             }
+            result
         })
     }
     fn runtime_resume(&self) -> RpmFuture<'_> {
         let owner = self.0.lock().upgrade();
         Box::pin(async move {
             if let Some(owner) = owner {
+                // xe_pci_runtime_resume clears pme.enabled; the PCI
+                // layer already disarmed PME in resume_early, and the
+                // card worker's per-iteration hotplug pass replaces
+                // both polling and PME wake while active.
+                owner.pme_enabled.store(false, Ordering::Release);
                 owner.unpark().await;
             }
             Ok(())
@@ -1949,6 +1985,33 @@ pub(crate) fn start_pending() {
             display_rpm::pipe_lit(p.bar.phys.raw(), 0);
             display_rpm::bind(p.bar.phys.raw(), pm.device.clone());
         }
+        // The PCI bus PM layer for this function, linked to the runtime
+        // node: runtime suspend arms PME (`pci_finish_runtime_suspend`)
+        // and a PME or ACPI wake notify queues the runtime resume with
+        // a wakeup event, instead of the function being invisible to
+        // the PME poll list. Runtime PM stays forbidden until
+        // `arm_autosuspend` allows it for a proven, eligible GT; a user
+        // `control=auto` recorded before bind already carried into the
+        // node and the probe reference still holds the function in D0.
+        let pci_pm = narf_power::pci_pm::PciDevPm::new(p.cap, p.device);
+        // D3cold selection is not this driver's to make yet (`d3cold`:
+        // no root-port PME authority, no `_PR3` evaluation, no platform
+        // power provider), so the bus layer's target state stops at
+        // D3hot for runtime and system sleep alike.
+        pci_pm.set_d3cold_allowed(false);
+        narf_power::runtime_pm_pci::link_pci_dev_pm(&pm, Some(&pci_pm));
+        // xe_pm_probe: only a PME-capable function (graphics >= 35 and
+        // PME from D3hot) is made a wakeup device, so `power/wakeup`
+        // never reports a capability the HPD cannot signal. Userspace
+        // can still disable it there, which withdraws both the runtime
+        // PME HPD wake and the S3 wake.
+        let pme_capable = display_rpm::pme_capable(
+            GtPlatform::from_pci(p.device.id.vendor, p.device.id.device),
+            pci_pm.pci_pme_capable(narf_power::pci_pm::PciState::D3Hot),
+        );
+        if pme_capable {
+            let _ = narf_bus::wakeup::device_set_wakeup_enable(&p.cap, &p.device, true);
+        }
         let runtime_power = crate::intel_gpu_power_controls::runtime::Control::register(
             p.index,
             pm.device.clone(),
@@ -1958,6 +2021,9 @@ pub(crate) fn start_pending() {
         let owner = Arc::new(Owner {
             pending: p,
             pm,
+            pci_pm,
+            pme_capable,
+            pme_enabled: AtomicBool::new(false),
             profile,
             autosuspend: AtomicBool::new(false),
             system_awake: IrqSafeSpinLock::new(None),
@@ -2056,7 +2122,18 @@ pub(crate) fn start_pending() {
                 &owner.log_publication,
             );
         }
-        narf_power::device_pm::register_device_pm_ops(&name, owner.clone());
+        // Behind the PCI bus layer (`pci_bus_type.pm`), as a Linux PCI
+        // driver's dev_pm_ops run: the async phase already quiesced the
+        // GT and saved config, so the noirq bus layer owns PME/_DSW
+        // arming and the target D-state (`pci_prepare_to_sleep`, wake
+        // only while the device may wake) and resume_noirq restores D0
+        // and config before the async relight. Direct-complete, when
+        // granted, skips both and leaves the runtime wake setting.
+        let bus_pm = Arc::new(narf_power::pci_pm::PciSystemPm::new_async_prepared(
+            owner.pci_pm.clone(),
+            owner.clone(),
+        ));
+        narf_power::device_pm::register_device_pm_ops(&name, bus_pm);
         narf_power::system_pm::register_async_system_pm(&name, owner.clone());
         narf_scheduler::spawn(async move { owner.run().await });
     }
@@ -2918,7 +2995,12 @@ impl Owner {
                 if !self.display_profile() || self.pm.device.status() == RpmStatus::Active {
                     hpd_poll.active();
                     crate::intel_gpu::service_external_sst(&self.pending.bar);
-                } else if hpd_awake.is_none() && hpd_poll.due(narf_time::monotonic_ns()) {
+                } else if hpd_awake.is_none()
+                    && hpd_poll.due(
+                        narf_time::monotonic_ns(),
+                        self.pme_enabled.load(Ordering::Acquire),
+                    )
+                {
                     // A runtime-suspended display touches no register: one
                     // polled detect per DRM_OUTPUT_POLL_PERIOD, under a
                     // wakeref that resumes the function first.
@@ -4340,6 +4422,39 @@ impl Owner {
 }
 
 impl narf_power::device_pm::DevicePmOps for Owner {
+    /// `.prepare`: ask for direct-complete only where Linux xe allows
+    /// it ([`display_rpm::direct_complete`]: integrated display,
+    /// runtime-suspended, may not wake, no unsaved local memory,
+    /// system suspend admitted). The async prepare has already run
+    /// either way; granting it skips only the synchronous verify /
+    /// no-op resume below and the bus layer's sleep-state entry,
+    /// leaving the function runtime-suspended across the sleep.
+    fn prepare(&self) -> Result<bool, narf_power::device_pm::DeviceSuspendError> {
+        Ok(display_rpm::direct_complete(
+            self.profile,
+            self.runtime_suspended(),
+            self.may_wakeup(),
+            self.vram_unsaved(),
+            self.pending.allows_system_suspend(),
+        ))
+    }
+    fn runtime_suspended(&self) -> bool {
+        self.pm.device.status() == RpmStatus::Suspended
+    }
+    /// `device_may_wakeup`: the wakeup source probe enabled for a
+    /// PME-capable function, unless userspace disabled it through
+    /// `power/wakeup`. A wakeup-enabled function never
+    /// direct-completes, so `pci_prepare_to_sleep` always programs
+    /// its S3 wake configuration.
+    fn may_wakeup(&self) -> bool {
+        narf_bus::wakeup::device_may_wakeup(&self.pending.device)
+    }
+    /// `.complete`: the async resume owns D0 settle, config restore,
+    /// relight and GT restart, and drops the system wakeref, for a
+    /// direct-complete function exactly as for a suspended one; there
+    /// is no runtime resume to request here (a direct-complete
+    /// function stays runtime-suspended until a wakeref resumes it).
+    fn complete(&self) {}
     fn suspend(&self) -> Result<(), narf_power::device_pm::DeviceSuspendError> {
         use narf_power::device_pm::DeviceSuspendError as E;
         if !self.pending.allows_system_suspend() {
