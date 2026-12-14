@@ -1561,3 +1561,85 @@ fn smoke_aqc_life_of_get_mac_address() -> TestResult {
     TestResult::Pass
 }
 kernel_test_in!("drivers/net/aqc113", smoke_aqc_life_of_get_mac_address);
+
+/// TX watchdog (fake clock): pending TX first seen arms the timer,
+/// unchanged for the timeout warns once, still unchanged next pass
+/// resets; progress re-arms and a drained ring clears.
+fn smoke_aqc_life_tx_watchdog_step() -> TestResult {
+    use crate::nic::{aq_tx_watch_step, AqTxWatchAction as A};
+    // Ring 3, sw_head 0, hw_head 0, sw_tail 5 (pending), timeout 1000.
+    let (s, a) = aq_tx_watch_step(None, 3, 0, 0, 5, 10_000, 1000);
+    if a != A::None || s.is_none() {
+        return TestResult::Fail("watchdog first sighting not armed");
+    }
+    let (s, a) = aq_tx_watch_step(s, 3, 0, 0, 5, 10_500, 1000);
+    if a != A::None {
+        return TestResult::Fail("watchdog warned before timeout");
+    }
+    let (s, a) = aq_tx_watch_step(s, 3, 0, 0, 5, 11_000, 1000);
+    if a != A::Warn {
+        return TestResult::Fail("watchdog did not warn at timeout");
+    }
+    let (s, a) = aq_tx_watch_step(s, 3, 0, 0, 5, 12_000, 1000);
+    if a != A::Reset {
+        return TestResult::Fail("watchdog did not reset after warning");
+    }
+    // Progress (hw_head moved) re-arms instead of resetting.
+    let (s, a) = aq_tx_watch_step(s, 3, 0, 2, 5, 12_000, 1000);
+    if a != A::None || s.is_none_or(|w| w.warned) {
+        return TestResult::Fail("watchdog progress did not re-arm");
+    }
+    // Drained: snapshot clears.
+    let (s, a) = aq_tx_watch_step(s, 3, 5, 5, 5, 13_000, 1000);
+    if a != A::None || s.is_some() {
+        return TestResult::Fail("watchdog drained ring not cleared");
+    }
+    TestResult::Pass
+}
+kernel_test_in!("drivers/net/aqc113", smoke_aqc_life_tx_watchdog_step);
+
+/// Poll-error backoff: an errored pass counts consecutive errors and
+/// completes NAPI without re-arming (the watchdog retries/escalates);
+/// a clean pass clears the count.
+fn smoke_aqc_life_poll_error_backoff() -> TestResult {
+    let dev = A2Dev::new();
+    let nic = a2_nic(&dev);
+    let cfg = nic.lock().hw.cfg.clone();
+    let mut v = crate::vec::AqVec::alloc(0, &cfg);
+    let _ = v.napi.napi_enable();
+    let err_pass = crate::vec::AqVecPass {
+        work_done: 0,
+        was_tx_cleaned: true,
+        refill: 0,
+        error: true,
+    };
+    for want in [1, 2] {
+        let _ = v.napi.napi_schedule();
+        let mut g = nic.lock();
+        let ops = g.aq_hw_ops;
+        v.poll_refill(ops, &mut g.hw, 64, err_pass);
+        if v.poll_errors != want || v.napi.is_scheduled() {
+            return TestResult::Fail("poll error not counted / NAPI not completed");
+        }
+    }
+    let _ = v.napi.napi_schedule();
+    {
+        let mut g = nic.lock();
+        let ops = g.aq_hw_ops;
+        v.poll_refill(
+            ops,
+            &mut g.hw,
+            64,
+            crate::vec::AqVecPass {
+                error: false,
+                ..err_pass
+            },
+        );
+    }
+    if v.poll_errors != 0 {
+        return TestResult::Fail("clean poll did not clear poll_errors");
+    }
+    v.napi.napi_disable();
+    TestResult::Pass
+}
+kernel_test_in!("drivers/net/aqc113", smoke_aqc_life_poll_error_backoff);
