@@ -5095,9 +5095,12 @@ fn smoke_eevdf_wakeup_preempt_rule() -> TestResult {
         };
         let mut fair = FairWake::new(&ctx);
         for &v in peers {
-            fair.observe(v);
+            fair.observe(v, SchedClass::Default, Priority::NORMAL);
         }
-        fair.decision()
+        let peer_wins = peers
+            .iter()
+            .any(|&v| fair.peer_wins(v, SchedClass::Default, Priority::NORMAL, BASE));
+        fair.decision(peer_wins)
     };
     // A single peer slightly behind the runner: the common ping-pong, where
     // the waker has run a little longer than the partner it just woke.
@@ -5169,6 +5172,167 @@ fn smoke_eevdf_wakeup_preempt_rule() -> TestResult {
     TestResult::Pass
 }
 kernel_test_in!("scheduler", smoke_eevdf_wakeup_preempt_rule);
+
+/// Weighted EEVDF (tracker #3711): nice moves CPU share in proportion to
+/// `sched_prio_to_weight`, not merely as a tiebreak. Charge and deadline
+/// scale by `NICE_0_LOAD / weight`, eligibility is lag against the
+/// weighted average, reweighting preserves lag in real time, wake
+/// preemption weighs peers by weight inside the protected slice, and a
+/// two-entity simulation of the pick rule lands on the weight ratio for
+/// nice 0 vs 19 (~68x) and nice -20 vs 19 (~5917x).
+fn smoke_eevdf_weighted_nice_share_and_lag() -> TestResult {
+    use crate::eevdf::{calc_delta_fair, d_eff, eligible, reweight_vruntime, weight, FairWake};
+    use crate::policy::{
+        CpuSchedContext, CurrentTask, QuantumUnit, RunQueue, Scheduler, WakePreemption,
+    };
+    use crate::{CpuId, Priority, SchedClass, TaskId, EEVDF_BASE_SLICE as BASE};
+    let w = |nice: i8| weight(SchedClass::Default, Priority(nice));
+    if w(0) != 1024 || w(19) != 15 || w(-20) != 88761 {
+        return TestResult::Fail("nice weights drifted from sched_prio_to_weight");
+    }
+    if calc_delta_fair(BASE, w(0)) != BASE
+        || calc_delta_fair(BASE, w(19)) != BASE * 1024 / 15
+        || calc_delta_fair(BASE, w(-20)) != BASE * 1024 / 88761
+        || calc_delta_fair(0, w(19)) != 0
+    {
+        return TestResult::Fail("weighted vruntime charge is not elapsed * NICE_0_LOAD / weight");
+    }
+    // Deadline is the request slice over weight: a custom slice four
+    // times the base moves a nice-0 deadline four times as far, and the
+    // same base slice is a far later virtual deadline at nice 19.
+    if d_eff(0, 0, w(0), 4 * BASE) != 4 * BASE
+        || d_eff(0, 0, w(19), BASE) != BASE * 1024 / 15
+        || d_eff(0, 0, w(-20), BASE) != BASE * 1024 / 88761
+    {
+        return TestResult::Fail("virtual deadline is not slice / weight");
+    }
+    // Reweighting preserves lag in real time: one base slice of credit
+    // at nice 0 is the same credit, scaled into virtual time, at nice
+    // 19, and scaling back restores the original placement exactly.
+    let floor = 100 * BASE;
+    let placed = reweight_vruntime(floor - BASE, floor, w(0), w(19));
+    if placed != floor - BASE * 1024 / 15
+        || reweight_vruntime(placed, floor, w(19), w(0)) != floor - BASE
+        || reweight_vruntime(floor + BASE, floor, w(0), w(0)) != floor + BASE
+    {
+        return TestResult::Fail("reweight did not preserve lag");
+    }
+    // Share simulation: two entities, each dispatch runs one request
+    // slice of real time, picked by the production rule — earliest
+    // virtual deadline among the eligible (lag >= 0).
+    let simulate = |a: i8, b: i8, steps: u64| {
+        let weights = [w(a), w(b)];
+        let mut ve = [0u64; 2];
+        let mut ran = [0u64; 2];
+        for _ in 0..steps {
+            let sum_weight: u128 = weights.iter().map(|&x| u128::from(x)).sum();
+            let sum_weighted: u128 = weights
+                .iter()
+                .zip(ve.iter())
+                .map(|(&x, &v)| u128::from(x) * u128::from(v))
+                .sum();
+            let mut pick: Option<usize> = None;
+            for i in 0..2 {
+                if !eligible(ve[i], sum_weighted, sum_weight) {
+                    continue;
+                }
+                let deadline = d_eff(ve[i], 0, weights[i], BASE);
+                if pick.is_none_or(|p| deadline < d_eff(ve[p], 0, weights[p], BASE)) {
+                    pick = Some(i);
+                }
+            }
+            let pick = pick.expect("the minimum-ve entity is always eligible");
+            ran[pick] += BASE;
+            ve[pick] += calc_delta_fair(BASE, weights[pick]);
+        }
+        ran
+    };
+    let ran = simulate(0, 19, 7_000);
+    if ran[1] == 0 || ran[0] <= 60 * ran[1] || ran[0] >= 76 * ran[1] {
+        return TestResult::Fail("nice 0 vs 19 share is not the ~68x weight ratio");
+    }
+    let ran = simulate(-20, 19, 60_000);
+    if ran[1] == 0 || ran[0] <= 4_500 * ran[1] || ran[0] >= 7_000 * ran[1] {
+        return TestResult::Fail("nice -20 vs 19 share is not the ~5917x weight ratio");
+    }
+    // Wake preemption is priority-aware through weight alone: a nice-19
+    // runner keeps its protected slice against a nice-0 peer, yields at
+    // the slice end, and a nice-19 peer is weighed against a nice-0
+    // runner rather than ignored — it too wins once the slice has run.
+    let wake = |runner_nice: i8, elapsed: u64, peer_nice: i8| {
+        let ctx = CpuSchedContext {
+            cpu: CpuId::BOOT,
+            topology: crate::topology::current(),
+            vfloor: 0,
+            elapsed,
+            quantum_unit: QuantumUnit::Nanos,
+            current: CurrentTask {
+                id: TaskId::NONE,
+                class: SchedClass::Default,
+                priority: Priority(runner_nice),
+                vruntime: 0,
+                vdeadline: calc_delta_fair(BASE, w(runner_nice)),
+            },
+        };
+        let mut fair = FairWake::new(&ctx);
+        fair.observe(0, SchedClass::Default, Priority(peer_nice));
+        let peer_wins = fair.peer_wins(0, SchedClass::Default, Priority(peer_nice), BASE);
+        fair.decision(peer_wins)
+    };
+    if wake(19, BASE / 2, 0) != WakePreemption::After(BASE)
+        || wake(19, BASE, 0) != WakePreemption::Now
+        || wake(0, BASE / 2, 19) != WakePreemption::After(BASE)
+        || wake(0, BASE, 19) != WakePreemption::Now
+    {
+        return TestResult::Fail("wake preemption did not weigh peers by nice weight");
+    }
+    match wake(-20, BASE / 2, 19) {
+        WakePreemption::After(at) if at <= BASE && at + 100 >= BASE => {}
+        _ => return TestResult::Fail("nice -20 runner lost its protected slice early"),
+    }
+    // Live pick: the eligible entity wins even with the later deadline.
+    // A nice-19 task at the floor is eligible while a nice-0 task two
+    // base slices ahead is not, so the nice-19 task is picked despite
+    // its far later virtual deadline; at equal runtime the nice-0
+    // task's earlier deadline wins.
+    crate::__reset_queues_for_test();
+    let cpu = narf_lib::percpu::current_cpu();
+    let low = crate::spawn(async {});
+    let high = crate::spawn(async {});
+    let floor = crate::vfloor(cpu);
+    let mut valid = true;
+    {
+        let mut ready = crate::READY[cpu].lock();
+        let queue = ready.as_mut().unwrap();
+        for slot in queue.iter_mut() {
+            if slot.id == low {
+                slot.spec.priority = Priority(19);
+                slot.vruntime = floor;
+            } else if slot.id == high {
+                slot.spec.priority = Priority(0);
+                slot.vruntime = floor + 2 * BASE;
+            }
+        }
+        valid &= crate::EevdfScheduler
+            .pick_next(CpuId(cpu as u32), &RunQueue::projected(queue))
+            .is_some_and(|h| h.task_id() == low);
+        for slot in queue.iter_mut() {
+            if slot.id == high {
+                slot.vruntime = floor;
+            }
+        }
+        valid &= crate::EevdfScheduler
+            .pick_next(CpuId(cpu as u32), &RunQueue::projected(queue))
+            .is_some_and(|h| h.task_id() == high);
+    }
+    crate::__reset_queues_for_test();
+    if valid {
+        TestResult::Pass
+    } else {
+        TestResult::Fail("weighted pick ignored lag eligibility or deadline order")
+    }
+}
+kernel_test_in!("scheduler", smoke_eevdf_weighted_nice_share_and_lag);
 
 /// `EevdfScheduler` installs and dispatches all runnable work (fairness
 /// ordering itself is covered by the pure pick comparator + the vruntime

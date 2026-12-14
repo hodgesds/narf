@@ -2012,9 +2012,15 @@ unsafe fn try_direct_handoff(
             } else {
                 narf_time::now_cycles().saturating_sub(started)
             };
-            direct_state
-                .root_vruntime
-                .store(root_sched.vruntime.wrapping_add(ran), Ordering::Relaxed);
+            direct_state.root_vruntime.store(
+                root_sched
+                    .vruntime
+                    .wrapping_add(crate::eevdf::calc_delta_fair(
+                        ran,
+                        crate::eevdf::weight(root_sched.class, root_sched.priority),
+                    )),
+                Ordering::Relaxed,
+            );
             direct_state
                 .root_class
                 .store(root_sched.class.rank(), Ordering::Relaxed);
@@ -2576,6 +2582,12 @@ pub(crate) fn runnable_direct_root(cpu: usize) -> Option<crate::policy::SchedRow
             vruntime: direct_state.root_vruntime.load(Ordering::Relaxed),
             // Direct handoff is ordinary-class only; never a DL task.
             dl_deadline_cycles: None,
+            // The root's request slice is not published with its snapshot;
+            // a direct-eligible root is an ordinary task, so the EEVDF
+            // base horizon is its request to within the custom/base
+            // slice it may carry — bounded by the protected slice the
+            // wake decision already honours.
+            slice_cycles: crate::EEVDF_BASE_SLICE,
         })
     })
 }

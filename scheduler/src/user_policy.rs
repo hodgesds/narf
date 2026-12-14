@@ -619,6 +619,29 @@ pub(crate) fn refresh(slot: &mut crate::TaskSlot, cpu: usize) {
         };
         let slice_changed = user.config.slice_cycles != desired.config.slice_cycles;
         let changed = user.config.policy != desired.config.policy;
+        // A nice/policy change reweights the entity preserving its lag in
+        // real time (Linux `reweight_entity` + `place_entity`), against
+        // this CPU's floor: the virtual lag scales by old/new weight, so
+        // raising nice does not forgive service owed and lowering it does
+        // not manufacture credit. Pending direct-handoff service is folded
+        // at the old weight first.
+        let old_weight = crate::eevdf::weight(slot.spec.class, slot.spec.priority);
+        let new_weight = crate::eevdf::weight(desired.config.class(), desired.config.priority());
+        if old_weight != new_weight {
+            // `fold_direct_runtime` borrows the whole slot, which conflicts
+            // with the live `user` borrow; fold through the disjoint fields
+            // instead, charging at the old weight exactly as it would.
+            let direct = slot.awake.direct_runtime_cycles.swap(0, Ordering::AcqRel);
+            slot.vruntime = slot
+                .vruntime
+                .wrapping_add(crate::eevdf::calc_delta_fair(direct, old_weight));
+            slot.vruntime = crate::eevdf::reweight_vruntime(
+                slot.vruntime,
+                crate::vfloor(cpu),
+                old_weight,
+                new_weight,
+            );
+        }
         if let Some(order) = desired.order {
             user.control.order.store(order, Ordering::Release);
         }
@@ -710,6 +733,26 @@ pub(crate) fn refresh_queue(cpu: usize, queue: &mut alloc::collections::VecDeque
             refresh(slot, cpu);
         }
         SEEN[cpu].store(generation, Ordering::Relaxed);
+    }
+}
+
+/// The slot's EEVDF request slice in TSC cycles (Linux `se->slice`): a
+/// user task's custom `sched_setattr` slice, else the fair base slice
+/// (`sched/base_slice_ns`); a kernel task keeps the EEVDF base horizon,
+/// as its enforced slice is the stackful quantum, not the fair base. The
+/// virtual deadline and the wake-protection horizon are this slice over
+/// the entity's weight.
+pub(crate) fn request_slice_cycles(slot: &crate::TaskSlot) -> u64 {
+    match &slot.user_scheduling {
+        Some(user) if !user.config.policy.is_realtime() => {
+            if user.config.slice_cycles != 0 {
+                user.config.slice_cycles
+            } else {
+                crate::tunables::base_slice_cycles()
+            }
+        }
+        Some(user) if user.config.slice_cycles != 0 => user.config.slice_cycles,
+        _ => crate::EEVDF_BASE_SLICE,
     }
 }
 
@@ -1245,6 +1288,49 @@ mod tests {
     kernel_test_in!(
         "scheduler/user_policy",
         smoke_user_batch_worker_receives_fair_cpu_service
+    );
+
+    // A live nice change reweights preserving lag (tracker #3711): one
+    // base slice of credit at nice 0 becomes the same real credit at
+    // nice 19, scaled into virtual time, instead of the placement
+    // staying put while the charge rate changes under it.
+    fn smoke_user_nice_change_reweights_preserving_lag() -> TestResult {
+        crate::__reset_queues_for_test();
+        let cpu = narf_lib::percpu::current_cpu();
+        let mut a = slot();
+        set_user_scheduling(
+            a.id,
+            UserScheduling {
+                policy: UserPolicy::Normal,
+                nice: 0,
+                ..Default::default()
+            },
+            None,
+        )
+        .unwrap();
+        refresh(&mut a, cpu);
+        let floor = crate::vfloor(cpu);
+        a.vruntime = floor.saturating_sub(crate::EEVDF_BASE_SLICE);
+        set_user_scheduling(
+            a.id,
+            UserScheduling {
+                policy: UserPolicy::Normal,
+                nice: 19,
+                ..Default::default()
+            },
+            None,
+        )
+        .unwrap();
+        refresh(&mut a, cpu);
+        let expected = floor.saturating_sub(crate::EEVDF_BASE_SLICE * 1024 / 15);
+        if a.spec.priority != Priority(19) || a.vruntime != expected {
+            return TestResult::Fail("nice change did not reweight preserving lag");
+        }
+        TestResult::Pass
+    }
+    kernel_test_in!(
+        "scheduler/user_policy",
+        smoke_user_nice_change_reweights_preserving_lag
     );
 
     fn smoke_user_policy_updates_are_live_and_failed_updates_atomic() -> TestResult {

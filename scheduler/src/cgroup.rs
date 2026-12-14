@@ -232,6 +232,20 @@ pub fn apply_priority(pid: u64, nice: i8) -> bool {
         let mut g = q.lock();
         if let Some(ref mut dq) = *g {
             if let Some(slot) = dq.iter_mut().find(|s| s.id == want) {
+                // Reweight preserving lag, as a nice change does: the
+                // virtual lag scales by old/new weight against this
+                // CPU's floor.
+                let old_weight = crate::eevdf::weight(slot.spec.class, slot.spec.priority);
+                let new_weight = crate::eevdf::weight(slot.spec.class, priority);
+                if old_weight != new_weight {
+                    slot.fold_direct_runtime();
+                    slot.vruntime = crate::eevdf::reweight_vruntime(
+                        slot.vruntime,
+                        crate::vfloor(cpu),
+                        old_weight,
+                        new_weight,
+                    );
+                }
                 slot.spec.priority = priority;
                 // The slot is already queue-visible. Recount it under the
                 // same queue lock, before a later dispatch can observe the
@@ -242,11 +256,23 @@ pub fn apply_priority(pid: u64, nice: i8) -> bool {
             }
         }
     }
-    for q in PARKED.iter() {
+    for (cpu, q) in PARKED.iter().enumerate() {
         let mut g = q.lock();
         if let Some(ref mut parked) = *g {
             if let Some(entry) = parked.get_mut(&want) {
-                entry.slot.spec.priority = priority;
+                let slot = &mut entry.slot;
+                let old_weight = crate::eevdf::weight(slot.spec.class, slot.spec.priority);
+                let new_weight = crate::eevdf::weight(slot.spec.class, priority);
+                if old_weight != new_weight {
+                    slot.fold_direct_runtime();
+                    slot.vruntime = crate::eevdf::reweight_vruntime(
+                        slot.vruntime,
+                        crate::vfloor(cpu),
+                        old_weight,
+                        new_weight,
+                    );
+                }
+                slot.spec.priority = priority;
                 return true;
             }
         }
