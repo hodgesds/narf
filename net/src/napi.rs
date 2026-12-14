@@ -478,6 +478,7 @@ mod softirq_tests {
             SchedClass::Default => 2,
             SchedClass::Interactive => 3,
             SchedClass::Realtime => 4,
+            SchedClass::Deadline => 5,
         }
     }
 

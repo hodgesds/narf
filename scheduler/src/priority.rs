@@ -10,7 +10,8 @@
 //! read-only metadata through the public policy interface.
 
 /// Linux-like scheduling-class order. Inter-class dispatch is strict:
-/// `Realtime` outranks `Interactive`, then `Default`, `Batch`, and `Idle`.
+/// `Deadline` (SCHED_DEADLINE, EDF) outranks `Realtime`, then
+/// `Interactive`, `Default`, `Batch`, and `Idle`.
 /// Policy implementations may replace the ordering algorithm, but the core
 /// retains task ownership, eligibility checks, and context switching.
 #[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
@@ -21,6 +22,7 @@ pub enum SchedClass {
     Default,
     Interactive,
     Realtime,
+    Deadline,
 }
 
 /// Kind of execution being accounted. This is descriptive scheduling
@@ -53,6 +55,7 @@ impl SchedClass {
             Self::Default => 2,
             Self::Interactive => 3,
             Self::Realtime => 4,
+            Self::Deadline => 5,
         }
     }
 
@@ -66,6 +69,7 @@ impl SchedClass {
             1 => Self::Batch,
             3 => Self::Interactive,
             4 => Self::Realtime,
+            5 => Self::Deadline,
             _ => Self::Default,
         }
     }
@@ -82,6 +86,7 @@ impl SchedClass {
             Self::Default => "default",
             Self::Interactive => "interactive",
             Self::Realtime => "realtime",
+            Self::Deadline => "deadline",
         }
     }
 }

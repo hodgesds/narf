@@ -23,8 +23,13 @@
 //   * !CONFIG_RT_GROUP_SCHED — no per-cgroup RT runtime refusal.
 //   * CONFIG_HZ = 100        — matches NARF's USER_HZ; only the fair-class
 //                              `sched_rr_get_interval` rounding sees it.
-//   * One root domain spanning every online CPU, default DL bandwidth
-//     (`sched_rt_runtime_us` 950000 / `sched_rt_period_us` 1000000).
+//   * One root domain spanning every online CPU; DL admission
+//     bandwidth follows the live `sched_rt_runtime_us` /
+//     `sched_rt_period_us` sysctls (950000 / 1000000 by default, `-1`
+//     runtime admitting a full CPU per online CPU). SCHED_DEADLINE
+//     tasks run EDF above RT under a per-task CBS server in the
+//     scheduler; `SCHED_FLAG_DL_OVERRUN` records a pending overrun
+//     there (SIGXCPU delivery is not wired yet).
 
 static SCHED_UPDATES: narf_lib::sync::IrqSafeSpinLock<()> = narf_lib::sync::IrqSafeSpinLock::new(());
 static USER_SCHEDULING_AUTHORITY: narf_lib::sync::IrqSafeSpinLock<Option<alloc::sync::Arc<narf_scheduler::UserSchedulingAuthority>>> = narf_lib::sync::IrqSafeSpinLock::new(None);
@@ -50,19 +55,48 @@ fn apply_user_scheduling_from(task: u64, state: &SchedState, nice: i32, parent: 
         SCHED_IDLE => UserPolicy::Idle,
         SCHED_FIFO => UserPolicy::Fifo,
         SCHED_RR => UserPolicy::RoundRobin,
+        SCHED_DEADLINE => UserPolicy::Deadline,
         _ => return Err(EOPNOTSUPP),
     };
-    let slice = if state.policy == SCHED_RR { SCHED_RR_TIMESLICE_NS } else { state.custom_slice };
+    let slice = if state.policy == SCHED_RR {
+        SCHED_RR_TIMESLICE_NS
+    } else if state.policy == SCHED_DEADLINE {
+        0
+    } else {
+        state.custom_slice
+    };
     // `rt_effective_prio`: a waiter for one of its PI futexes may be more
     // important. The policy stays, and with it that only SCHED_RR has a quantum.
+    // A deadline task already outranks every RT waiter, so a PI boost
+    // never demotes it to FIFO.
     let boost = crate::futex_pi::boost_of(task);
     let (run_as, rt_priority) = match policy {
+        UserPolicy::Deadline => (policy, 0),
         _ if u32::from(boost) <= state.rt_priority => (policy, state.rt_priority as u8),
         UserPolicy::RoundRobin => (policy, boost),
         _ => (UserPolicy::Fifo, boost),
     };
-    let config = UserScheduling { policy: run_as, nice: nice.clamp(-20, 19) as i8,
-        rt_priority, slice_cycles: narf_time::ns_to_cycles(slice) };
+    let deadline = if policy == UserPolicy::Deadline {
+        narf_scheduler::DeadlineParams {
+            runtime_cycles: narf_time::ns_to_cycles(state.dl_runtime),
+            deadline_cycles: narf_time::ns_to_cycles(state.dl_deadline),
+            period_cycles: narf_time::ns_to_cycles(state.dl_period),
+            overrun: state.dl_flags & SCHED_FLAG_DL_OVERRUN != 0,
+        }
+    } else {
+        narf_scheduler::DeadlineParams::default()
+    };
+    let config = UserScheduling {
+        policy: run_as,
+        nice: if policy == UserPolicy::Deadline {
+            0
+        } else {
+            nice.clamp(-20, 19) as i8
+        },
+        rt_priority,
+        slice_cycles: narf_time::ns_to_cycles(slice),
+        deadline,
+    };
     // Fork inheritance (`Some(parent)`) takes the fused path in
     // `inherit_user_scheduling`: one CONTROLS acquisition fetches the
     // parent's and the child's controls together, including the
@@ -86,7 +120,13 @@ fn apply_user_scheduling_from(task: u64, state: &SchedState, nice: i32, parent: 
     };
     if result.is_ok() {
         // `__setscheduler_params`: a real-time task has no timer slack.
-        crate::timer_slack::apply_policy(task, matches!(policy, UserPolicy::Fifo | UserPolicy::RoundRobin));
+        crate::timer_slack::apply_policy(
+            task,
+            matches!(
+                policy,
+                UserPolicy::Fifo | UserPolicy::RoundRobin | UserPolicy::Deadline
+            ),
+        );
     }
     result.map_err(|error| match error {
         UserSchedulingError::TaskNotFound => ESRCH,
@@ -174,9 +214,19 @@ const DL_PERIOD_MIN_NS: u64 = 100 * 1000;
 const DL_SCALE: u32 = 10;
 /// `kernel/sched/sched.h::BW_SHIFT`.
 const BW_SHIFT: u32 = 20;
-/// `dl_b->bw` = `to_ratio(global_rt_period(), global_rt_runtime())` with the
-/// default 950000 / 1000000 µs split.
-const DL_DEFAULT_BW: u64 = (950_000_000u64 << BW_SHIFT) / 1_000_000_000;
+/// `dl_b->bw` = `to_ratio(global_rt_period(), global_rt_runtime())`
+/// over the live RT sysctls; `-1` runtime is `RUNTIME_INF`, a full
+/// CPU of bandwidth per online CPU.
+fn dl_bw() -> u64 {
+    let runtime_us = narf_scheduler::tunables::rt_runtime_us();
+    if runtime_us < 0 {
+        return 1u64 << BW_SHIFT;
+    }
+    dl_to_ratio(
+        narf_scheduler::tunables::rt_period_us().saturating_mul(1000),
+        (runtime_us as u64).saturating_mul(1000),
+    )
+}
 
 /// The scheduling half of one task's `task_struct`.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -572,7 +622,7 @@ fn sched_dl_overflow(state: &SchedState, policy: i32, attr: &SchedAttr) -> bool 
         return false;
     }
     let cpus = u64::from(narf_scheduler::online_cpu_set().len().max(1));
-    let capacity = DL_DEFAULT_BW * cpus;
+    let capacity = dl_bw() * cpus;
     let total_bw: u64 = SCHED_STATE_TABLE
         .lock()
         .as_ref()
@@ -757,9 +807,10 @@ fn sched_setscheduler_locked(task: u64, attr: &SchedAttr) -> Result<(), i64> {
         return Err(EBUSY);
     }
 
-    if dl_policy(policy) { return Err(EOPNOTSUPP); }
-
-    // `__setscheduler_params`.
+    // `__setscheduler_params`. SCHED_DEADLINE is admitted here and
+    // published to the scheduler's EDF/CBS class by
+    // `apply_user_scheduling` below; a missing CPU grant surfaces as
+    // -EPERM there, before this ABI record is committed.
     let mut next = SchedState {
         policy,
         reset_on_fork,
