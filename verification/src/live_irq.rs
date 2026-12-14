@@ -529,3 +529,74 @@ fn amdvi_event_interrupt_fires() -> TestResult {
     })
 }
 kernel_test_in!("io/irq_remap", amdvi_event_interrupt_fires);
+
+// Exercise both reads and writes using an IOVA that differs from the
+// backing physical address. QEMU docs/specs/edu.rst defines this engine.
+fn vtd_translated_dma_round_trip() -> TestResult {
+    use narf_io::iommu::{self, Bdf, IommuMode, IommuVendor};
+    use narf_io::{alloc_coherent_for, DmaDevice, DmaDirection};
+    use narf_lib::id::DomainId;
+
+    if iommu::vendor() != IommuVendor::IntelVtd
+        || !iommu::per_domain_requested_in(narf_boot::cmdline())
+    {
+        return TestResult::Skip("requires Intel VT-d with iommu.passthrough=0");
+    }
+    if iommu::mode() != IommuMode::PerDomain {
+        return TestResult::Fail("VT-d per-domain mode was requested but did not start");
+    }
+    let edu = match Edu::find() {
+        Ok(edu) => edu,
+        Err(result) => return result,
+    };
+    let narf_bus::BusAddr::Pcie(address) = edu.dev.addr else {
+        return TestResult::Fail("edu is not a PCI function");
+    };
+    let requester = Bdf::new(address.bus, address.device, address.function);
+    let Ok(domain) = iommu::default_domain(requester) else {
+        return TestResult::Fail("could not bind edu's DMA domain");
+    };
+    let dma = DmaDevice::coherent().with_iommu_domain(domain);
+    let alloc = || alloc_coherent_for(&dma, 4096, DomainId::DRIVER_0, (1 << 28) - 1);
+    let (Ok(mut source), Ok(mut dest)) = (alloc(), alloc()) else {
+        return TestResult::Fail("could not allocate DMA buffers under edu's 28-bit mask");
+    };
+    if source.dma_addr().raw() == source.phys_addr().raw()
+        || dest.dma_addr().raw() == dest.phys_addr().raw()
+    {
+        return TestResult::Fail("edu's DMA buffers did not get distinct IOVAs");
+    }
+    let expected = *b"VTd DMA!";
+    source.as_mut_slice()[..expected.len()].copy_from_slice(&expected);
+    dest.as_mut_slice()[..expected.len()].fill(0);
+    source.sync_for_device(0, expected.len(), DmaDirection::ToDevice);
+    dest.sync_for_device(0, expected.len(), DmaDirection::FromDevice);
+    let copy = |from: u32, to: u32, command: u32| {
+        // SAFETY: addresses are either the device's local buffer or live
+        // eight-byte ranges in edu's DMA domain. A completed copy owns no
+        // host storage.
+        unsafe {
+            edu.mmio.write32(EDU_DMA_SRC, from);
+            edu.mmio.write32(EDU_DMA_DST, to);
+            edu.mmio.write32(EDU_DMA_CNT, 8);
+            edu.mmio.write32(EDU_DMA_CMD, command);
+        }
+        wait_with_irqs(2 * DELIVERY_NS, || {
+            // SAFETY: edu's checked, test-owned DMA command window.
+            unsafe { edu.mmio.read32(EDU_DMA_CMD) & 1 == 0 }
+        })
+    };
+    let transferred = copy(source.dma_addr().raw() as u32, EDU_DMA_BUF, 1)
+        && copy(EDU_DMA_BUF, dest.dma_addr().raw() as u32, 3);
+    if iommu::block_device_dma(requester) != Ok(iommu::DmaBlock::Blocked) {
+        core::mem::forget(source);
+        core::mem::forget(dest);
+        return TestResult::Fail("could not block edu's DMA requester");
+    }
+    dest.sync_for_cpu(0, expected.len(), DmaDirection::FromDevice);
+    if !transferred || dest.as_slice()[..expected.len()] != expected {
+        return TestResult::Fail("edu DMA data did not round trip through VT-d");
+    }
+    TestResult::Pass
+}
+kernel_test_in!("io/iommu/vtd", vtd_translated_dma_round_trip);

@@ -3372,12 +3372,24 @@ pub struct DmarDrhd {
     pub include_all_pci: bool,
 }
 
+/// A DMAR reserved memory region and the PCI requesters that require it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DmarRmrr {
+    pub segment: u16,
+    pub start: u64,
+    /// Exclusive physical end of the reserved range.
+    pub end: u64,
+    pub scopes: alloc::vec::Vec<DmarScope>,
+}
+
 struct DmarTables {
     drhds: [DmarDrhd; MAX_DMAR_DRHDS],
     n_drhds: usize,
     intr_rmp: bool,
     x2apic_opt_out: bool,
     scopes: alloc::vec::Vec<DmarScope>,
+    rmrrs: alloc::vec::Vec<DmarRmrr>,
+    dma_topology_complete: bool,
 }
 
 impl DmarTables {
@@ -3391,20 +3403,30 @@ impl DmarTables {
         intr_rmp: false,
         x2apic_opt_out: false,
         scopes: alloc::vec::Vec::new(),
+        rmrrs: alloc::vec::Vec::new(),
+        dma_topology_complete: false,
     };
 }
 
 /// The device scopes in `drhd`'s body (from offset 16), tagged with its
 /// index (Linux `dmar_parse_dev_scope`).
-fn parse_dmar_scopes(drhd: u8, mut body: &[u8], out: &mut alloc::vec::Vec<DmarScope>) {
-    while body.len() >= 6 {
+fn parse_dmar_scopes(drhd: u8, mut body: &[u8], out: &mut alloc::vec::Vec<DmarScope>) -> bool {
+    let mut complete = true;
+    while !body.is_empty() {
+        if body.len() < 6 {
+            return false;
+        }
         let len = body[1] as usize;
-        if len < 6 || len > body.len() {
-            break;
+        if len < 8 || len > body.len() || len & 1 != 0 {
+            return false;
         }
         let entry = &body[..len];
         let hops = (len - 6) / 2;
-        if hops <= DMAR_SCOPE_MAX_PATH {
+        if hops <= DMAR_SCOPE_MAX_PATH
+            && entry[6..]
+                .chunks_exact(2)
+                .all(|hop| hop[0] < 32 && hop[1] < 8)
+        {
             let mut s = DmarScope {
                 drhd,
                 kind: entry[0],
@@ -3417,9 +3439,32 @@ fn parse_dmar_scopes(drhd: u8, mut body: &[u8], out: &mut alloc::vec::Vec<DmarSc
                 *hop = (entry[6 + 2 * i], entry[7 + 2 * i]);
             }
             out.push(s);
+        } else {
+            complete = false;
         }
         body = &body[len..];
     }
+    complete
+}
+
+fn parse_dmar_rmrr(entry: &[u8]) -> Option<DmarRmrr> {
+    // ACPI DMAR RMRR: [6..8] segment, [8..16] base, [16..24] inclusive limit.
+    let segment = u16::from_le_bytes(entry.get(6..8)?.try_into().ok()?);
+    let start = u64::from_le_bytes(entry.get(8..16)?.try_into().ok()?);
+    let end = u64::from_le_bytes(entry.get(16..24)?.try_into().ok()?).checked_add(1)?;
+    if start >= end || start & 0xfff != 0 || end & 0xfff != 0 {
+        return None;
+    }
+    let mut scopes = alloc::vec::Vec::new();
+    if !parse_dmar_scopes(0, &entry[24..], &mut scopes) || scopes.is_empty() {
+        return None;
+    }
+    Some(DmarRmrr {
+        segment,
+        start,
+        end,
+        scopes,
+    })
 }
 
 static DMAR_DATA: IrqSafeSpinLock<DmarTables> = IrqSafeSpinLock::new(DmarTables::EMPTY);
@@ -3436,6 +3481,7 @@ fn parse_dmar_body(body: &[u8]) -> u32 {
     let mut scopes = alloc::vec::Vec::new();
     let mut cur = SDT_HEADER_SIZE + 12;
     let mut count = 0u32;
+    let mut complete = true;
     while cur + 4 <= body.len() {
         let kind = u16::from_le_bytes([body[cur], body[cur + 1]]);
         let len = u16::from_le_bytes([body[cur + 2], body[cur + 3]]) as usize;
@@ -3444,7 +3490,12 @@ fn parse_dmar_body(body: &[u8]) -> u32 {
         }
         let entry = &body[cur..cur + len];
 
-        if kind == 0 && entry.len() >= 16 {
+        if kind == 0 {
+            if entry.len() < 16 || tables.n_drhds == MAX_DMAR_DRHDS {
+                complete = false;
+                cur += len;
+                continue;
+            }
             // DRHD: [4] flags, [5] reserved, [6..8] segment, [8..16] base
             let flags = entry[4];
             let segment = u16::from_le_bytes([entry[6], entry[7]]);
@@ -3452,21 +3503,25 @@ fn parse_dmar_body(body: &[u8]) -> u32 {
                 entry[8], entry[9], entry[10], entry[11], entry[12], entry[13], entry[14],
                 entry[15],
             ]);
-            if tables.n_drhds < MAX_DMAR_DRHDS {
-                let i = tables.n_drhds;
-                tables.drhds[i] = DmarDrhd {
-                    register_base: base,
-                    segment,
-                    include_all_pci: flags & 1 != 0,
-                };
-                tables.n_drhds = i + 1;
-                count += 1;
-                parse_dmar_scopes(i as u8, &entry[16..], &mut scopes);
+            let i = tables.n_drhds;
+            tables.drhds[i] = DmarDrhd {
+                register_base: base,
+                segment,
+                include_all_pci: flags & 1 != 0,
+            };
+            tables.n_drhds = i + 1;
+            count += 1;
+            complete &= parse_dmar_scopes(i as u8, &entry[16..], &mut scopes);
+        } else if kind == 1 {
+            match parse_dmar_rmrr(entry) {
+                Some(range) => tables.rmrrs.push(range),
+                None => complete = false,
             }
         }
         cur += len;
     }
     tables.scopes = scopes;
+    tables.dma_topology_complete = complete && cur == body.len();
     count
 }
 
@@ -3531,6 +3586,13 @@ pub fn dmar_x2apic_opt_out() -> bool {
 /// Every DRHD device scope, in table order.
 pub fn dmar_scopes() -> alloc::vec::Vec<DmarScope> {
     DMAR_DATA.lock().scopes.clone()
+}
+
+/// Reserved regions from DMAR. An incomplete topology cannot be used
+/// to decide which requesters a DMA context or identity region covers.
+pub fn dmar_dma_regions() -> Option<alloc::vec::Vec<DmarRmrr>> {
+    let tables = DMAR_DATA.lock();
+    tables.dma_topology_complete.then(|| tables.rmrrs.clone())
 }
 
 #[doc(hidden)]

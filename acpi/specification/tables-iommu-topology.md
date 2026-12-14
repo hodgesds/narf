@@ -151,6 +151,10 @@ HPET number), Start Bus, then `n` (Device, Function) path hops. Every
 scope of every DRHD is kept, at most 8 hops each, tagged with its DRHD's
 index; interrupt remapping (`io/` §3) resolves the paths through bridges.
 
+Type 1 (RMRR) identifies a PCI segment, a reserved physical base and
+inclusive limit, and the device scopes that need direct access to that
+range. The parser stores page-aligned ranges with an exclusive end.
+
 ### 3.2 API
 
 ```rust
@@ -176,6 +180,13 @@ pub fn is_dmar_known() -> bool;
 pub fn copy_dmar_drhds(out: &mut [DmarDrhd]) -> usize;
 pub fn dmar_intr_remap_supported() -> bool;
 pub fn dmar_x2apic_opt_out() -> bool;    // Flags bit 1
+pub struct DmarRmrr {
+    pub segment: u16,
+    pub start: u64,
+    pub end: u64,                        // exclusive
+    pub scopes: Vec<DmarScope>,
+}
+pub fn dmar_dma_regions() -> Option<Vec<DmarRmrr>>; // None for incomplete DMAR topology
 pub fn dmar_scopes() -> Vec<DmarScope>;
 ```
 
