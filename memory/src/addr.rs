@@ -337,8 +337,10 @@ pub fn direct_map_live() -> bool {
 /// and `hi_L1[1]` points at them). `PhysAddr::kernel_ptr` resolves
 /// `phys | KERNEL_PHYS_OFFSET` into it.
 ///
-/// PA `[0, 0x4000_0000)` in that VA range is the Device MMIO window,
-/// not RAM — no caller buffer lives there, and the range check plus
+/// PA `[0, 0x4000_0000)` in that VA range is the Device MMIO window on
+/// QEMU virt, but Normal RAM on a low-loaded board (boot.S flips
+/// `hi_L1[0]`), where the allocator donates it and masked DMA buffers
+/// live there. The range check plus
 /// `is_valloc_ptr` in callers such as `direct_frames` keep non-RAM
 /// VAs out, exactly as the x86_64 side relies on its VA layout.
 ///

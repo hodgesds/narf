@@ -169,3 +169,26 @@ fn smoke_fdt_cpus_enable_method() -> TestResult {
     TestResult::Pass
 }
 kernel_test_in!("firmware/fdt", smoke_fdt_cpus_enable_method);
+
+/// The release words the boot path must reserve before donating the
+/// low RAM that holds them: exactly the usable spin-table addresses,
+/// in tree order, and overflow reported instead of truncated.
+fn smoke_fdt_cpus_spin_table_release_addrs() -> TestResult {
+    let pi = pi_cpus();
+    let mut out = [0u64; 4];
+    if fdt::cpus::copy_spin_table_release_addrs(&pi, &mut out) != Some(2)
+        || out[..2] != [0xd8, 0xe0]
+    {
+        return TestResult::Fail("Pi spin-table release addresses not enumerated");
+    }
+    let mut one = [0u64; 1];
+    if fdt::cpus::copy_spin_table_release_addrs(&pi, &mut one).is_some() {
+        return TestResult::Fail("release-address overflow was truncated, not reported");
+    }
+    let virt = virt_cpus();
+    if fdt::cpus::copy_spin_table_release_addrs(&virt, &mut out) != Some(0) {
+        return TestResult::Fail("PSCI tree reported spin-table release addresses");
+    }
+    TestResult::Pass
+}
+kernel_test_in!("firmware/fdt", smoke_fdt_cpus_spin_table_release_addrs);

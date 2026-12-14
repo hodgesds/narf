@@ -21,12 +21,24 @@ pub const DTB_MAGIC_BE: u32 = 0xd00d_feed;
 /// QEMU `virt` machine's PL011 base MMIO address.
 pub const PL011_QEMU_VIRT: u64 = 0x0900_0000;
 
-/// Lowest physical address handed to the allocator. The boot page tables map
-/// RAM for the kernel from 0x4000_0000 (`lo_L1[1]` / `hi_L1[1]` in boot.S),
-/// which is where QEMU virt's RAM starts. A board with RAM below that (the
-/// Raspberry Pi 4 has its first bank at 0) gets it mapped so its DTB can be
-/// read, but not managed: the firmware's DTB, spin tables and the original
-/// `Image` copy live there, and nothing yet accounts for them.
+/// Lowest physical address handed to the allocator on a board the loader
+/// did NOT put below 1 GiB. The boot page tables map RAM for the kernel
+/// from 0x4000_0000 (`lo_L1[1]` / `hi_L1[1]` in boot.S), which is where
+/// QEMU virt's RAM starts, and its first GiB is Device MMIO — a `/memory`
+/// range reaching below the floor there is not RAM the kernel can touch.
+///
+/// On a low-loaded board (`low_board`, the Raspberry Pi 4) boot.S maps the
+/// first GiB Normal in both halves instead, so [`parse_raw`] keeps it: it
+/// is the only RAM inside the EMMC2 `dma-ranges` window (CPU `[0, 1 GiB)`),
+/// and excluding it left every masked DMA allocation unsatisfiable, so
+/// SD stayed on PIO. The occupants are accounted before donation: the
+/// DTB, initrd, `/memreserve/` and `/reserved-memory` ranges are already
+/// subtracted by `normalize_memory_map`, spin-table release words are
+/// reserved explicitly, the original `Image` copy is dead once boot.S
+/// has copied it to its link address, and the buddy never hands out the
+/// first MiB (`LOW_RESERVED_BYTES`). Linux likewise memblock-reserves
+/// the spin tables and donates the rest of the low bank
+/// (`arm64_memblock_init`).
 pub const RAM_FLOOR: u64 = 0x4000_0000;
 
 /// Base of the high-VA Device window `boot.S` maps (`hi_L1[0]`, and on a
@@ -455,9 +467,14 @@ fn memattr_handoff() -> Option<Result<crate::memattr::MemAttr, crate::memattr::R
 /// Real FDT parsing becomes load-bearing only when Stage 3 needs the
 /// device tree for peripherals.
 ///
+/// `low_board` is `frame::aarch64::loaded_low`: the loader placed the
+/// image below 1 GiB, so boot.S mapped the first GiB Normal and RAM
+/// there may be donated (see [`RAM_FLOOR`]). Without it the first GiB
+/// is Device-mapped MMIO and `/memory` is clipped to the floor.
+///
 /// # Safety
 /// `raw.payload` may be null; we check before dereferencing.
-pub unsafe fn parse_raw(raw: &RawBootInfo) -> Result<BootInfo, BootError> {
+pub unsafe fn parse_raw(raw: &RawBootInfo, low_board: bool) -> Result<BootInfo, BootError> {
     // Validate DTB magic only if the bootloader gave us a non-null
     // pointer. Null → treat as "no DTB, use defaults."
     if raw.payload.raw() != 0 {
@@ -525,7 +542,22 @@ pub unsafe fn parse_raw(raw: &RawBootInfo) -> Result<BootInfo, BootError> {
         // subtract both reservation mechanisms plus the DTB and initrd.
         let mut memory = [Reservation::default(); MAX_MEM_REGIONS];
         let memory_len = narf_firmware_fdt::copy_memory_ranges(blob, &mut memory);
-        let memory_len = clip_to_ram_floor(&mut memory[..memory_len]);
+        // Low RAM is donated only when every spin-table release word in
+        // it can be reserved below; if they do not fit, clip to the
+        // floor as before (SD DMA then falls back to PIO) rather than
+        // hand a parked CPU's release word to the allocator.
+        let mut spin_addrs = [0u64; MAX_MEM_REGIONS];
+        let spin_len = if low_board {
+            narf_firmware_fdt::cpus::copy_spin_table_release_addrs(blob, &mut spin_addrs)
+        } else {
+            Some(0)
+        };
+        let donate_low = low_board && spin_len.is_some();
+        let memory_len = if donate_low {
+            memory_len
+        } else {
+            clip_to_ram_floor(&mut memory[..memory_len])
+        };
         let mut reservations = [Reservation::default(); MAX_MEM_REGIONS * 2];
         let mut reservation_len =
             match narf_firmware_fdt::copy_reservations(blob, &mut reservations) {
@@ -548,6 +580,18 @@ pub unsafe fn parse_raw(raw: &RawBootInfo) -> Result<BootInfo, BootError> {
                 size: node.size,
             };
             reservation_len += 1;
+        }
+        if donate_low {
+            // The 8-byte release word each parked secondary polls. The
+            // buddy page-aligns donated pieces, so reserving the word
+            // itself keeps its whole page out.
+            for &addr in &spin_addrs[..spin_len.unwrap_or(0)] {
+                if reservation_len == reservations.len() {
+                    return Err(BootError::MemoryMapTooLarge);
+                }
+                reservations[reservation_len] = Reservation { addr, size: 8 };
+                reservation_len += 1;
+            }
         }
         if reservation_len == reservations.len() {
             return Err(BootError::MemoryMapTooLarge);
@@ -1144,6 +1188,56 @@ mod tests {
         TestResult::Pass
     }
     kernel_test_in!("boot/aarch64", smoke_aarch64_memory_clipped_to_ram_floor);
+
+    /// A low-loaded board's first bank survives `normalize_memory_map`
+    /// with the firmware reservations cut out — DTB, a reserved-memory
+    /// carveout and a spin-table release word — leaving sub-1 GiB
+    /// pieces the allocator can serve masked DMA from. This is the
+    /// Pi 4 shape that used to be clipped whole, forcing SD PIO.
+    fn smoke_aarch64_low_memory_donated_around_reservations() -> TestResult {
+        let r = |addr, size| Reservation { addr, size };
+        // Pi 4-like: low bank to the VideoCore carveout, then RAM above
+        // the floor; reservations as parse_raw collects them.
+        let memory = [r(0, 0x3b40_0000), r(0x4000_0000, 0x4000_0000)];
+        let reserved = [
+            r(0x3b40_0000 - 0x1000, 0x1000), // DTB at the bank's tail
+            r(0x1000_0000, 0x1000_0000),     // reserved-memory carveout
+            r(0xd8, 8),                      // spin-table release word
+        ];
+        let mut out = [MemRegion {
+            start: PhysAddr::new(0),
+            len: 0,
+            kind: MemRegionKind::Reserved,
+        }; MAX_MEM_REGIONS];
+        let mut out_len = 0;
+        if normalize_memory_map(&memory, &reserved, &mut out, &mut out_len).is_err() {
+            return TestResult::Fail("low memory map did not normalize");
+        }
+        let pieces = &out[..out_len];
+        let low_bytes: u64 = pieces
+            .iter()
+            .filter(|p| p.start.raw() < RAM_FLOOR)
+            .map(|p| p.len.min(RAM_FLOOR - p.start.raw()))
+            .sum();
+        // 0x3b40_0000 bank minus carveout, DTB page and the release
+        // word's piece boundary: still hundreds of MiB below 1 GiB.
+        if low_bytes < 0x2000_0000 {
+            return TestResult::Fail("sub-1 GiB RAM was not donated");
+        }
+        for p in pieces {
+            let (lo, hi) = (p.start.raw(), p.start.raw() + p.len);
+            for cut in reserved {
+                if lo < cut.addr + cut.size && cut.addr < hi {
+                    return TestResult::Fail("a reservation survived into the usable map");
+                }
+            }
+        }
+        TestResult::Pass
+    }
+    kernel_test_in!(
+        "boot/aarch64",
+        smoke_aarch64_low_memory_donated_around_reservations
+    );
 
     /// The early console stays inside the Device window the boot page
     /// tables map for the board's layout.

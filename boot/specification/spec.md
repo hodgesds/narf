@@ -100,6 +100,11 @@ pub struct BootInfo {         // post-validation, trusted
 }
 
 pub unsafe fn parse_raw(raw: &RawBootInfo) -> Result<BootInfo, BootError>;
+// aarch64: parse_raw(raw, low_board) — low_board (image loaded below
+// 1 GiB, first GiB Normal-mapped) donates sub-1 GiB /memory to the
+// allocator after reserving DTB/initrd/firmware carveouts and spin-table
+// release words, so dma-ranges-windowed DMA (Pi EMMC2) can allocate;
+// otherwise /memory is clipped to RAM_FLOOR (1 GiB, Device MMIO).
 pub fn validate_memory_map(map: &[MemRegion]) -> Result<(), BootError>;
 #[no_mangle] pub extern "C" fn _start() -> !; // per-arch entry
 
