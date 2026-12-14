@@ -958,6 +958,23 @@ pub fn register_ac_sysfs(adapter: AcAdapter) {
 
 // ── thermal class ─────────────────────────────────────────────────────
 
+/// Per-zone `policy`/`mode` state (`tz->governor`, `tz->mode`).
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub struct ThermalZoneSysfsState {
+    pub policy: &'static str,
+    pub enabled: bool,
+}
+
+static THERMAL_ZONE_STATES: IrqSafeSpinLock<
+    alloc::collections::BTreeMap<u32, Arc<IrqSafeSpinLock<ThermalZoneSysfsState>>>,
+> = IrqSafeSpinLock::new(alloc::collections::BTreeMap::new());
+
+/// Current `policy`/`mode` of `thermal_zone<index>`, for the cooling
+/// governor to consume; `None` before the zone is registered.
+pub fn thermal_zone_policy_mode(index: u32) -> Option<ThermalZoneSysfsState> {
+    THERMAL_ZONE_STATES.lock().get(&index).map(|s| *s.lock())
+}
+
 /// Register `/sys/devices/virtual/thermal/thermal_zone<n>/` (and its
 /// `/sys/class/thermal/thermal_zone<n>` link) for `zone`.
 ///
@@ -990,10 +1007,33 @@ pub fn register_thermal_zone_sysfs(zone: ThermalZone, index: u32) {
         format!("{}\n", milli)
     });
 
-    // "policy" → "step_wise\n" (NARF default; Linux default is also
-    //   "step_wise" per thermal_core.c:thermal_zone_device_register_with_trips).
-    // Linux ref: `policy_show` at thermal_sysfs.c:212.
-    kobject_add_attr(&kobj, "policy", || "step_wise\n".to_string());
+    // "policy" (rw): Linux `policy_show/store` (thermal_sysfs.c).
+    // Default "step_wise"; a store must name an available policy or
+    // it is EINVAL and the current policy stands.
+    let state = Arc::new(IrqSafeSpinLock::new(ThermalZoneSysfsState {
+        policy: "step_wise",
+        enabled: true,
+    }));
+    THERMAL_ZONE_STATES.lock().insert(index, state.clone());
+    let policy_read = state.clone();
+    let policy_write = state.clone();
+    kobject_add_writable_attr(
+        &kobj,
+        "policy",
+        move || format!("{}\n", policy_read.lock().policy),
+        move |data| {
+            let name = core::str::from_utf8(data)
+                .map_err(|_| narf_filesystem::FsError::InvalidData)?
+                .trim();
+            let policy: &'static str = match name {
+                "step_wise" => "step_wise",
+                "user_space" => "user_space",
+                _ => return Err(narf_filesystem::FsError::InvalidData),
+            };
+            policy_write.lock().policy = policy;
+            Ok(())
+        },
+    );
 
     // "available_policies" → "step_wise user_space\n"
     // Linux ref: `available_policies_show` at thermal_sysfs.c:220.
@@ -1001,10 +1041,33 @@ pub fn register_thermal_zone_sysfs(zone: ThermalZone, index: u32) {
         "step_wise user_space\n".to_string()
     });
 
-    // "mode" → "enabled\n"
-    // Linux ref: `mode_show` at thermal_sysfs.c:53 — returns "enabled"
-    //   or "disabled" based on `tz->mode`.  NARF has no disable path.
-    kobject_add_attr(&kobj, "mode", || "enabled\n".to_string());
+    // "mode" (rw): Linux `mode_show/store` (thermal_sysfs.c) —
+    // "enabled"/"disabled" (`tz->mode`); anything else is EINVAL.
+    let mode_read = state.clone();
+    let mode_write = state;
+    kobject_add_writable_attr(
+        &kobj,
+        "mode",
+        move || {
+            if mode_read.lock().enabled {
+                "enabled\n".to_string()
+            } else {
+                "disabled\n".to_string()
+            }
+        },
+        move |data| {
+            let name = core::str::from_utf8(data)
+                .map_err(|_| narf_filesystem::FsError::InvalidData)?
+                .trim();
+            let enabled = match name {
+                "enabled" => true,
+                "disabled" => false,
+                _ => return Err(narf_filesystem::FsError::InvalidData),
+            };
+            mode_write.lock().enabled = enabled;
+            Ok(())
+        },
+    );
 
     // trip_point_<i>_{type,temp,hyst} — one triple per declared trip.
     // Linux ref: `trip_point_type_show` (line 95), `trip_point_temp_show`
@@ -2365,6 +2428,50 @@ mod tests {
         }
     }
     kernel_test_in!("power/sysfs_bridge", smoke_sysfs_cooling_device_max_state);
+
+    // Linux `policy_store`/`mode_store`: available names stick,
+    // unknown names are EINVAL and change nothing.
+    fn smoke_sysfs_thermal_zone_policy_mode_store() -> TestResult {
+        use narf_filesystem::FsError;
+        __reset_for_test();
+        register_thermal_zone_sysfs(
+            ThermalZone {
+                path: "\\_TZ.NRFT".to_string(),
+            },
+            98,
+        );
+        let kobj = match virtual_thermal_dir("thermal_zone98") {
+            Some(k) => k,
+            None => return TestResult::Fail("thermal_zone98 not found"),
+        };
+        if read_attr(&kobj, "policy").as_deref() != Some("step_wise")
+            || read_attr(&kobj, "mode").as_deref() != Some("enabled")
+        {
+            return TestResult::Fail("policy/mode defaults wrong");
+        }
+        if kobj.attr_store("policy", b"user_space\n") != Some(Ok(()))
+            || kobj.attr_store("mode", b"disabled") != Some(Ok(()))
+            || thermal_zone_policy_mode(98)
+                != Some(ThermalZoneSysfsState {
+                    policy: "user_space",
+                    enabled: false,
+                })
+        {
+            return TestResult::Fail("policy/mode store did not stick");
+        }
+        if kobj.attr_store("policy", b"bogus") != Some(Err(FsError::InvalidData))
+            || kobj.attr_store("mode", b"bogus") != Some(Err(FsError::InvalidData))
+            || read_attr(&kobj, "policy").as_deref() != Some("user_space")
+            || read_attr(&kobj, "mode").as_deref() != Some("disabled")
+        {
+            return TestResult::Fail("bogus policy/mode must be EINVAL, unchanged");
+        }
+        TestResult::Pass
+    }
+    kernel_test_in!(
+        "power/sysfs_bridge",
+        smoke_sysfs_thermal_zone_policy_mode_store
+    );
 
     // ── Smoke 13: thermal_zone type attr ─────────────────────────────
 
