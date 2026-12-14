@@ -213,11 +213,11 @@ const MOCK_SHRINKER: &str = "test-slab-retention-cache";
 /// Class 8: 4 KiB objects, one per frame, as the btrfs data cache holds.
 const MOCK_CLASS: usize = N_CLASSES - 1;
 
-fn mock_count() -> usize {
+fn mock_count(_ctx: &crate::reclaim::ReclaimCtx) -> usize {
     MOCK_CACHE.lock().len()
 }
 
-fn mock_scan(nr: usize) -> usize {
+fn mock_scan(_ctx: &crate::reclaim::ReclaimCtx, nr: usize) -> usize {
     // Detach under the lock, free outside it: a free may spill to the
     // central list and must not nest under an unrelated spinlock.
     let mut taken = [None::<usize>; 64];
@@ -271,7 +271,7 @@ fn smoke_slab_drop_caches_empties_shrinker_cache() -> TestResult {
     crate::reclaim::__unregister_shrinker_for_test(MOCK_SHRINKER);
     let mut leftover = 0usize;
     loop {
-        let n = mock_scan(usize::MAX);
+        let n = mock_scan(&crate::reclaim::ReclaimCtx::global(usize::MAX), usize::MAX);
         if n == 0 {
             break;
         }

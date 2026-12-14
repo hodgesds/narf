@@ -483,7 +483,7 @@ fn register_node_cache(cache: &Arc<IrqSafeSpinLock<NodeCache>>) {
 }
 
 /// Shrinker `count`: base pages the node caches hold. Allocation-free.
-fn node_shrinker_count() -> usize {
+fn node_shrinker_count(_ctx: &narf_memory::reclaim::ReclaimCtx) -> usize {
     let caches = NODE_CACHES.lock();
     let bytes = caches
         .iter()
@@ -496,7 +496,7 @@ fn node_shrinker_count() -> usize {
 
 /// Shrinker `scan`: release at most `nr` base pages of cached nodes, never
 /// reporting more. Allocation-free.
-fn node_shrinker_scan(nr: usize) -> usize {
+fn node_shrinker_scan(_ctx: &narf_memory::reclaim::ReclaimCtx, nr: usize) -> usize {
     let max = nr.saturating_mul(crate::cache_budget::PAGE);
     let mut freed = 0usize;
     let caches = NODE_CACHES.lock();
@@ -636,8 +636,9 @@ impl<B: BlockDevice> VolCore<B> {
 /// Test-only: drive the node-cache shrinker as kswapd would.
 #[cfg(feature = "kernel-test")]
 pub(crate) fn __test_node_shrinker(nr: usize) -> (usize, usize) {
-    let count = node_shrinker_count();
-    (count, node_shrinker_scan(nr))
+    let ctx = narf_memory::reclaim::ReclaimCtx::global(nr);
+    let count = node_shrinker_count(&ctx);
+    (count, node_shrinker_scan(&ctx, nr))
 }
 
 /// Mutable volume metadata guarded by one lock (never held across I/O).

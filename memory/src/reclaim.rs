@@ -99,7 +99,7 @@ extern crate alloc as alloc_crate;
 
 use alloc_crate::collections::VecDeque;
 use alloc_crate::vec::Vec;
-use core::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 
 use narf_lib::sync::IrqSafeSpinLock;
 
@@ -1214,6 +1214,110 @@ pub fn plan_watermark_reclaim(
     plan_reclaim_ranges(candidates, reclaim_goal_pages(), max_selected_pages)
 }
 
+// ── Reclaim context (Linux `struct shrink_control`) ───────────────
+//
+// Every reclaim pass now carries WHO it is reclaiming for: the NUMA
+// node whose watermark/request woke kswapd, the memcg being charged
+// (root until memcg charging exists), the page target, and flags.
+// Global caches that cannot yet scope by node/memcg ignore the
+// fields; the per-shrinker scan token below stops concurrent
+// node-scoped passes from overscanning them meanwhile. Node-aware
+// shrinker instances replace the token later without another
+// signature change.
+
+/// Flags on a [`ReclaimCtx`].
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
+#[repr(transparent)]
+pub struct ReclaimFlags(u32);
+
+impl ReclaimFlags {
+    /// No node/memcg scope: reclaim anywhere (drop_caches, legacy
+    /// callers). Set exactly when `node` is `None` via constructors.
+    pub const GLOBAL: ReclaimFlags = ReclaimFlags(1 << 0);
+    /// Background pass from a per-node kswapd.
+    pub const KSWAPD: ReclaimFlags = ReclaimFlags(1 << 1);
+    /// Foreground/direct reclaim by the allocating context.
+    /// Reserved: GlobalAlloc still only publishes a request and
+    /// never reclaims inline (see `GLOBAL_ALLOC_RUNS_SHRINKERS`).
+    pub const DIRECT: ReclaimFlags = ReclaimFlags(1 << 2);
+    /// `drop_caches`: shed everything reclaimable, not a target.
+    pub const DROP_CACHES: ReclaimFlags = ReclaimFlags(1 << 3);
+
+    /// Empty flag set.
+    #[inline]
+    pub const fn empty() -> Self {
+        Self(0)
+    }
+    /// Raw bits, for diagnostics.
+    #[inline]
+    pub const fn bits(self) -> u32 {
+        self.0
+    }
+    /// Are any of `other`'s bits set in `self`?
+    #[inline]
+    pub const fn contains(self, other: ReclaimFlags) -> bool {
+        (self.0 & other.0) == other.0
+    }
+    /// Bitwise-or, returning a new flag set.
+    #[inline]
+    pub const fn union(self, other: ReclaimFlags) -> ReclaimFlags {
+        ReclaimFlags(self.0 | other.0)
+    }
+}
+
+/// One reclaim pass's scope. Plain data, no locks; safe to copy
+/// into shrinker/anon callbacks. Lock ordering: registry lock is
+/// released before scan tokens are claimed, tokens are released
+/// after `scan` returns, and no reclaim lock is held across any
+/// callback. Callbacks must not re-enter `shrink_all*` /
+/// `try_to_free*` (the token makes the inner pass skip busy
+/// shrinkers rather than deadlock, but it will free nothing).
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub struct ReclaimCtx {
+    /// NUMA node being reclaimed for; `None` = global (any node).
+    pub node: Option<usize>,
+    /// Memcg being reclaimed for; 0 = root/global. Plumbed now,
+    /// always root until memcg charging lands.
+    pub memcg: u64,
+    /// Pages this pass should free at most.
+    pub target_pages: usize,
+    /// Pass flags.
+    pub flags: ReclaimFlags,
+}
+
+impl ReclaimCtx {
+    /// Global pass (drop_caches, legacy target-only callers).
+    pub const fn global(target_pages: usize) -> Self {
+        Self {
+            node: None,
+            memcg: 0,
+            target_pages,
+            flags: ReclaimFlags::GLOBAL,
+        }
+    }
+
+    /// Per-node kswapd pass for `node`.
+    pub const fn for_node(node: usize, target_pages: usize) -> Self {
+        Self {
+            node: Some(node),
+            memcg: 0,
+            target_pages,
+            flags: ReclaimFlags::KSWAPD,
+        }
+    }
+
+    /// Same scope, different target (swappiness shares, spill).
+    pub const fn with_target(mut self, target_pages: usize) -> Self {
+        self.target_pages = target_pages;
+        self
+    }
+
+    /// True when this pass may reclaim from any node.
+    pub const fn is_global(self) -> bool {
+        self.node.is_none()
+    }
+}
+
 // ── Shrinker registry (Linux `struct shrinker`) ────────────────────
 //
 // The per-page frame LRU below (`register_page` / `reclaim_target_pages`)
@@ -1235,11 +1339,15 @@ pub fn plan_watermark_reclaim(
 pub struct Shrinker {
     /// Stable identifier for diagnostics (`"page-cache"`, `"dentry"`, …).
     pub name: &'static str,
-    /// Upper bound on the number of reclaimable base pages the cache holds.
-    pub count: fn() -> usize,
-    /// Try to free at most `nr_pages` base pages; returns the number actually
-    /// freed. A callback must never free or report more than its argument.
-    pub scan: fn(usize) -> usize,
+    /// Upper bound on the number of reclaimable base pages the cache
+    /// holds within `ctx`'s scope. Node-blind caches report their
+    /// global total for every ctx (the scan token prevents the
+    /// resulting overscan from becoming concurrent double-scans).
+    pub count: fn(&ReclaimCtx) -> usize,
+    /// Try to free at most `nr_pages` base pages within `ctx`'s
+    /// scope; returns the number actually freed. A callback must
+    /// never free or report more than its argument.
+    pub scan: fn(&ReclaimCtx, usize) -> usize,
 }
 
 /// Max concurrently-registered shrinkers. A fixed array (not a `Vec`)
@@ -1251,6 +1359,26 @@ const MAX_SHRINKERS: usize = 16;
 
 static SHRINKERS: IrqSafeSpinLock<[Option<Shrinker>; MAX_SHRINKERS]> =
     IrqSafeSpinLock::new([None; MAX_SHRINKERS]);
+
+/// Per-slot scan tokens. A shrinker claimed by one reclaim pass is
+/// skipped (not queued) by concurrent passes until its `scan`
+/// returns, so N per-node kswapds no longer overscan the same
+/// global cache N ways. Claimed after the registry lock is dropped
+/// and released after `scan`; never held across the registry lock.
+/// This is the interim mechanism until shrinkers register per-node
+/// instances and can be scanned concurrently per node.
+static SHRINKER_SCAN_TOKENS: [AtomicBool; MAX_SHRINKERS] =
+    [const { AtomicBool::new(false) }; MAX_SHRINKERS];
+
+fn claim_scan_token(slot: usize) -> bool {
+    SHRINKER_SCAN_TOKENS[slot]
+        .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+        .is_ok()
+}
+
+fn release_scan_token(slot: usize) {
+    SHRINKER_SCAN_TOKENS[slot].store(false, Ordering::Release);
+}
 
 /// Register a shrinker. Idempotent by name — re-registering the same
 /// name replaces the entry rather than duplicating it, so a subsystem
@@ -1274,12 +1402,19 @@ pub fn register_shrinker(s: Shrinker) {
     }
 }
 
-/// Total reclaimable base pages across all registered shrinkers.
+/// Total reclaimable base pages across all registered shrinkers,
+/// global scope.
 pub fn shrinkable_pages() -> usize {
+    shrinkable_pages_ctx(&ReclaimCtx::global(0))
+}
+
+/// Total reclaimable base pages across all registered shrinkers
+/// within `ctx`'s scope.
+pub fn shrinkable_pages_ctx(ctx: &ReclaimCtx) -> usize {
     let snap = *SHRINKERS.lock();
     snap.iter()
         .flatten()
-        .map(|s| (s.count)())
+        .map(|s| (s.count)(ctx))
         .fold(0usize, |a, c| a.saturating_add(c))
 }
 
@@ -1304,18 +1439,28 @@ pub fn shrinkable_objects() -> usize {
 /// callback from corrupting the caller's accounting, but cannot undo excess
 /// physical release.
 pub fn shrink_all(target_pages: usize) -> usize {
-    if target_pages == 0 {
+    shrink_all_ctx(&ReclaimCtx::global(target_pages))
+}
+
+/// [`shrink_all`] with an explicit scope: kswapd passes its node,
+/// drop_caches passes global. Shrinkers already being scanned by a
+/// concurrent pass are skipped via their scan token; proportional
+/// shares are computed over the shrinkers this pass actually
+/// claimed, so a busy shrinker does not eat this pass's budget
+/// (the busy pass is already shedding it).
+pub fn shrink_all_ctx(ctx: &ReclaimCtx) -> usize {
+    if ctx.target_pages == 0 {
         return 0;
     }
     let snap = *SHRINKERS.lock();
-    shrink_snapshot(&snap, target_pages)
+    shrink_snapshot(&snap, ctx)
 }
 
 /// `echo 2 > /proc/sys/vm/drop_caches` (`mm/vmscan.c::drop_slab`): run every
 /// registered shrinker until a pass frees nothing, then return every empty
 /// heap frame to the buddy ([`crate::slab::shrink`]) — the objects those
 /// shrinkers freed only leave `Slab` once their frames do. Returns the base
-/// pages released.
+/// pages released. Global scope: drop_caches sheds every node.
 ///
 /// Sleepable task context with no locks held: the shrinkers take their own
 /// locks and the slab release calls the buddy.
@@ -1326,11 +1471,15 @@ pub fn drop_slab() -> usize {
     const MAX_PASSES: usize = 16;
     let mut freed = 0usize;
     for _ in 0..MAX_PASSES {
-        let reclaimable = shrinkable_pages();
+        let probe = ReclaimCtx {
+            flags: ReclaimFlags::GLOBAL.union(ReclaimFlags::DROP_CACHES),
+            ..ReclaimCtx::global(0)
+        };
+        let reclaimable = shrinkable_pages_ctx(&probe);
         if reclaimable == 0 {
             break;
         }
-        let n = shrink_all(reclaimable);
+        let n = shrink_all_ctx(&probe.with_target(reclaimable));
         freed = freed.saturating_add(n);
         if n == 0 {
             break;
@@ -1339,34 +1488,49 @@ pub fn drop_slab() -> usize {
     freed.saturating_add(crate::slab::shrink())
 }
 
-fn shrink_snapshot(snap: &[Option<Shrinker>; MAX_SHRINKERS], target_pages: usize) -> usize {
-    let total: usize = snap
-        .iter()
-        .flatten()
-        .map(|s| (s.count)())
-        .fold(0usize, |a, c| a.saturating_add(c));
-    if total == 0 {
+fn shrink_snapshot(snap: &[Option<Shrinker>; MAX_SHRINKERS], ctx: &ReclaimCtx) -> usize {
+    let target_pages = ctx.target_pages;
+    if target_pages == 0 {
         return 0;
     }
-    let mut freed = 0usize;
-    for s in snap.iter().flatten() {
-        if freed >= target_pages {
-            break;
-        }
-        let count = (s.count)();
-        if count == 0 {
+    // Claim every available shrinker up front (allocation-free
+    // fixed arrays). Concurrent passes skip claimed slots; shares
+    // below are proportional over claimed shrinkers only.
+    let mut claimed = [false; MAX_SHRINKERS];
+    let mut counts = [0usize; MAX_SHRINKERS];
+    let mut total = 0usize;
+    for (slot, entry) in snap.iter().enumerate() {
+        let Some(shrinker) = entry else {
+            continue;
+        };
+        if !claim_scan_token(slot) {
             continue;
         }
-        // This shrinker's proportional share of the target, at least 1 so a
-        // small cache still contributes when it holds anything. Clamp it to
-        // the remaining global budget before entering subsystem code.
-        let remaining = target_pages - freed;
-        let share = (((target_pages as u128) * (count as u128) / (total as u128)) as usize)
-            .max(1)
-            .min(remaining);
-        let scanned = (s.scan)(share);
-        debug_assert!(scanned <= share, "shrinker exceeded its page budget");
-        freed += scanned.min(share);
+        claimed[slot] = true;
+        counts[slot] = (shrinker.count)(ctx);
+        total = total.saturating_add(counts[slot]);
+    }
+    let mut freed = 0usize;
+    for (slot, entry) in snap.iter().enumerate() {
+        if !claimed[slot] {
+            continue;
+        }
+        // Release each token as soon as its scan is done (or
+        // skipped) so a concurrent pass can take it over.
+        let shrinker = entry.expect("claimed slot was occupied");
+        if freed < target_pages && counts[slot] > 0 && total > 0 {
+            // Proportional share, at least 1 so a small cache still
+            // contributes; clamped to the remaining budget.
+            let remaining = target_pages - freed;
+            let share = (((target_pages as u128) * (counts[slot] as u128) / (total as u128))
+                as usize)
+                .max(1)
+                .min(remaining);
+            let scanned = (shrinker.scan)(ctx, share);
+            debug_assert!(scanned <= share, "shrinker exceeded its page budget");
+            freed += scanned.min(share);
+        }
+        release_scan_token(slot);
     }
     freed
 }
@@ -1472,6 +1636,16 @@ pub const GLOBAL_ALLOC_RUNS_SHRINKERS: bool = false;
 /// before the coarser shrinkers run; with no frames registered it simply
 /// returns 0 and the shrinkers carry the whole target.
 pub fn try_to_free(target: usize) -> usize {
+    try_to_free_ctx(&ReclaimCtx::global(target))
+}
+
+/// [`try_to_free`] with an explicit scope. The shrinker arm is
+/// ctx-scoped (and scan-token serialized) now; the frame-LRU arm
+/// still drains the single global LRU until per-node shards land
+/// (tracker slice C), so a node-scoped pass may free another
+/// node's tracked frames — counted honestly toward its target.
+pub fn try_to_free_ctx(ctx: &ReclaimCtx) -> usize {
+    let target = ctx.target_pages;
     if target == 0 {
         return 0;
     }
@@ -1479,7 +1653,7 @@ pub fn try_to_free(target: usize) -> usize {
     if freed >= target {
         return freed;
     }
-    let freed = freed + shrink_all(target - freed);
+    let freed = freed + shrink_all_ctx(&ctx.with_target(target - freed));
     if freed < target {
         // The clean caches did not cover the target, so what is left of the
         // page cache is dirty or under writeback: have it written, and a
@@ -1539,10 +1713,12 @@ pub fn wake_flushers() {
 /// [`AddressSpace::collect_anon_reclaim_candidates`](crate::address_space::AddressSpace::collect_anon_reclaim_candidates)
 /// and [`plan_reclaim_ranges`] for the pieces an implementation composes.
 pub trait AnonReclaimer: Send + Sync {
-    /// Swap out cold anonymous pages toward `target_pages`; return the number
-    /// of physical pages actually released. Runs in kswapd (kthread) context
-    /// and may allocate; must never be called from the allocation-failure path.
-    fn reclaim_anon(&self, target_pages: usize) -> usize;
+    /// Swap out cold anonymous pages toward `ctx.target_pages`,
+    /// scoped to `ctx.node`/`ctx.memcg` where the policy can; return
+    /// the number of physical pages actually released. Runs in
+    /// kswapd (kthread) context and may allocate; must never be
+    /// called from the allocation-failure path.
+    fn reclaim_anon(&self, ctx: &ReclaimCtx) -> usize;
 }
 
 static ANON_RECLAIMER: IrqSafeSpinLock<Option<&'static dyn AnonReclaimer>> =
@@ -1564,7 +1740,14 @@ pub fn anon_reclaimer_armed() -> bool {
 /// installed. kswapd calls this after `try_to_free` when still under the
 /// watermark. Safe to call in kthread context (may allocate).
 pub fn reclaim_anon_pages(target_pages: usize) -> usize {
-    if target_pages == 0 {
+    reclaim_anon_pages_ctx(&ReclaimCtx::global(target_pages))
+}
+
+/// [`reclaim_anon_pages`] with an explicit scope; kswapd passes
+/// its node so the policy can scope the aspace scan (the current
+/// policy is still node-blind — tracker remainder).
+pub fn reclaim_anon_pages_ctx(ctx: &ReclaimCtx) -> usize {
+    if ctx.target_pages == 0 {
         return 0;
     }
     // `&'static dyn AnonReclaimer` is Copy, so drop the registry lock before
@@ -1573,7 +1756,7 @@ pub fn reclaim_anon_pages(target_pages: usize) -> usize {
         Some(r) => r,
         None => return 0,
     };
-    reclaimer.reclaim_anon(target_pages)
+    reclaimer.reclaim_anon(ctx)
 }
 
 /// Test-only: clear the installed anon reclaimer so a test's mock never leaks
@@ -1590,19 +1773,21 @@ pub fn __reset_anon_reclaimer_for_test() {
 mod anon_reclaimer_tests {
     use super::{
         __reset_anon_reclaimer_for_test, anon_reclaimer_armed, reclaim_anon_pages,
-        register_anon_reclaimer, AnonReclaimer,
+        reclaim_anon_pages_ctx, register_anon_reclaimer, AnonReclaimer, ReclaimCtx,
     };
     use core::sync::atomic::{AtomicUsize, Ordering};
     use narf_kernel_test::{kernel_test_in, TestResult};
 
     static SEEN_TARGET: AtomicUsize = AtomicUsize::new(0);
+    static SEEN_NODE: AtomicUsize = AtomicUsize::new(usize::MAX);
 
     /// Reports it released `min(target, 7)` pages and records the target it saw.
     struct MockAnon;
     impl AnonReclaimer for MockAnon {
-        fn reclaim_anon(&self, target_pages: usize) -> usize {
-            SEEN_TARGET.store(target_pages, Ordering::Relaxed);
-            target_pages.min(7)
+        fn reclaim_anon(&self, ctx: &ReclaimCtx) -> usize {
+            SEEN_TARGET.store(ctx.target_pages, Ordering::Relaxed);
+            SEEN_NODE.store(ctx.node.unwrap_or(usize::MAX), Ordering::Relaxed);
+            ctx.target_pages.min(7)
         }
     }
     static MOCK: MockAnon = MockAnon;
@@ -1629,6 +1814,12 @@ mod anon_reclaimer_tests {
             }
             if reclaim_anon_pages(3) != 3 {
                 return TestResult::Fail("dispatch did not return min(target, released)");
+            }
+            // Node scope is forwarded through the ctx (kswapd path).
+            if reclaim_anon_pages_ctx(&ReclaimCtx::for_node(3, 100)) != 7
+                || SEEN_NODE.load(Ordering::Relaxed) != 3
+            {
+                return TestResult::Fail("ctx node not forwarded to anon reclaimer");
             }
             TestResult::Pass
         })();
@@ -1915,19 +2106,19 @@ mod range_planner_tests {
 mod shrinker_tests {
     use super::{
         __register_shrinker_first_for_test, __reset_shrinkers_for_test,
-        __unregister_shrinker_for_test, register_shrinker, shrink_snapshot, Shrinker,
-        MAX_SHRINKERS,
+        __unregister_shrinker_for_test, claim_scan_token, register_shrinker, release_scan_token,
+        shrink_snapshot, ReclaimCtx, Shrinker, MAX_SHRINKERS,
     };
     use core::sync::atomic::{AtomicUsize, Ordering};
     use narf_kernel_test::{kernel_test_in, TestResult};
 
     static MOCK_AVAIL: AtomicUsize = AtomicUsize::new(0);
 
-    fn mock_count() -> usize {
+    fn mock_count(_ctx: &ReclaimCtx) -> usize {
         MOCK_AVAIL.load(Ordering::Relaxed)
     }
 
-    fn mock_scan(nr: usize) -> usize {
+    fn mock_scan(_ctx: &ReclaimCtx, nr: usize) -> usize {
         let mut freed = 0usize;
         while freed < nr {
             let cur = MOCK_AVAIL.load(Ordering::Relaxed);
@@ -1954,26 +2145,30 @@ mod shrinker_tests {
         };
         let mut snap = [None; MAX_SHRINKERS];
         snap[0] = Some(mock);
-        if shrink_snapshot(&snap, 30) != 30 || MOCK_AVAIL.load(Ordering::Relaxed) != 70 {
+        if shrink_snapshot(&snap, &ReclaimCtx::global(30)) != 30
+            || MOCK_AVAIL.load(Ordering::Relaxed) != 70
+        {
             return TestResult::Fail("30-page shrink budget was not enforced exactly");
         }
         // An over-large target may drain the cache, but the reported return is
         // still the number of base pages actually released.
-        if shrink_snapshot(&snap, 1000) != 70 || MOCK_AVAIL.load(Ordering::Relaxed) != 0 {
+        if shrink_snapshot(&snap, &ReclaimCtx::global(1000)) != 70
+            || MOCK_AVAIL.load(Ordering::Relaxed) != 0
+        {
             return TestResult::Fail("over-target page shrink did not report actual release");
         }
-        if shrink_snapshot(&snap, 0) != 0 {
+        if shrink_snapshot(&snap, &ReclaimCtx::global(0)) != 0 {
             return TestResult::Fail("zero page budget should be a no-op");
         }
         TestResult::Pass
     }
     kernel_test_in!("memory/reclaim", smoke_reclaim_shrinker_page_budget);
 
-    fn production_count() -> usize {
+    fn production_count(_ctx: &ReclaimCtx) -> usize {
         1
     }
 
-    fn production_scan(nr: usize) -> usize {
+    fn production_scan(_ctx: &ReclaimCtx, nr: usize) -> usize {
         nr.min(1)
     }
 
@@ -2009,6 +2204,68 @@ mod shrinker_tests {
     kernel_test_in!(
         "memory/reclaim",
         smoke_reclaim_test_cleanup_preserves_live_registry
+    );
+
+    static SECOND_AVAIL: AtomicUsize = AtomicUsize::new(0);
+    static SECOND_SHARE: AtomicUsize = AtomicUsize::new(0);
+
+    fn second_count(_ctx: &ReclaimCtx) -> usize {
+        SECOND_AVAIL.load(Ordering::Relaxed)
+    }
+
+    fn second_scan(_ctx: &ReclaimCtx, nr: usize) -> usize {
+        SECOND_SHARE.store(nr, Ordering::Relaxed);
+        let freed = nr.min(SECOND_AVAIL.load(Ordering::Relaxed));
+        SECOND_AVAIL.fetch_sub(freed, Ordering::Relaxed);
+        freed
+    }
+
+    // Scan token: a shrinker claimed by a concurrent pass is
+    // skipped, shares are proportional over claimed shrinkers
+    // only, and normal proportional splitting resumes after release.
+    fn smoke_reclaim_shrinker_scan_token_and_proportional() -> TestResult {
+        MOCK_AVAIL.store(75, Ordering::Relaxed);
+        SECOND_AVAIL.store(25, Ordering::Relaxed);
+        SECOND_SHARE.store(0, Ordering::Relaxed);
+        let mut snap = [None; MAX_SHRINKERS];
+        snap[0] = Some(Shrinker {
+            name: "memory-mock-test",
+            count: mock_count,
+            scan: mock_scan,
+        });
+        snap[1] = Some(Shrinker {
+            name: "memory-second-test",
+            count: second_count,
+            scan: second_scan,
+        });
+        // Simulate a concurrent pass holding slot 0's token: this
+        // pass must skip it entirely and give slot 1 the full
+        // target (proportional over claimed = 25/25).
+        if !claim_scan_token(0) {
+            return TestResult::Fail("scan token slot 0 unexpectedly held");
+        }
+        let freed = shrink_snapshot(&snap, &ReclaimCtx::for_node(1, 10));
+        release_scan_token(0);
+        if freed != 10 || MOCK_AVAIL.load(Ordering::Relaxed) != 75 {
+            return TestResult::Fail("busy shrinker was not skipped");
+        }
+        if SECOND_SHARE.load(Ordering::Relaxed) != 10 {
+            return TestResult::Fail("skipped shrinker ate proportional budget");
+        }
+        // Released: 75:15 remaining, target 36 -> shares 30 and 6.
+        SECOND_AVAIL.store(15, Ordering::Relaxed);
+        let freed = shrink_snapshot(&snap, &ReclaimCtx::for_node(0, 36));
+        if freed != 36
+            || MOCK_AVAIL.load(Ordering::Relaxed) != 45
+            || SECOND_AVAIL.load(Ordering::Relaxed) != 9
+        {
+            return TestResult::Fail("proportional shares broken after token release");
+        }
+        TestResult::Pass
+    }
+    kernel_test_in!(
+        "memory/reclaim",
+        smoke_reclaim_shrinker_scan_token_and_proportional
     );
 }
 

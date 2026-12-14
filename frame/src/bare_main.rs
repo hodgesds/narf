@@ -353,8 +353,10 @@ async fn kswapd_kthread(node: usize) {
 
             // Anon reclaim is a no-op until a swap policy is installed / on
             // arches without swap; file reclaim drives clean caches + shrinkers.
-            let anon_freed = narf_memory::reclaim::reclaim_anon_pages(anon_share);
-            let file_freed = narf_memory::reclaim::try_to_free(file_share);
+            let ctx = narf_memory::reclaim::ReclaimCtx::for_node(node, target);
+            let anon_freed =
+                narf_memory::reclaim::reclaim_anon_pages_ctx(&ctx.with_target(anon_share));
+            let file_freed = narf_memory::reclaim::try_to_free_ctx(&ctx.with_target(file_share));
 
             // SPILL: whichever source undershot its share, redirect the
             // shortfall to the other. This is why swappiness=0 still swaps anon
@@ -364,10 +366,10 @@ async fn kswapd_kthread(node: usize) {
             let file_short = file_share - file_freed.min(file_share);
             let mut spill = 0;
             if file_short > 0 {
-                spill += narf_memory::reclaim::reclaim_anon_pages(file_short);
+                spill += narf_memory::reclaim::reclaim_anon_pages_ctx(&ctx.with_target(file_short));
             }
             if anon_short > 0 {
-                spill += narf_memory::reclaim::try_to_free(anon_short);
+                spill += narf_memory::reclaim::try_to_free_ctx(&ctx.with_target(anon_short));
             }
 
             let freed = anon_freed.saturating_add(file_freed).saturating_add(spill);
