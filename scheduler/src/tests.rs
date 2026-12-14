@@ -823,6 +823,7 @@ kernel_test_in!(
 fn smoke_scheduler_cgroup_cpu_config_separate_from_rt_priority() -> TestResult {
     use crate::{Affinity, CgroupCpuConfig, Priority, SchedClass, TaskSpec};
     use core::sync::atomic::{AtomicU64, Ordering};
+    use narf_capabilities::{Cap, Spend};
 
     const OUTER_PID: u64 = 0x3711_0001;
     const GROUP: u64 = 0x3711_0002;
@@ -861,15 +862,30 @@ fn smoke_scheduler_cgroup_cpu_config_separate_from_rt_priority() -> TestResult {
 
     crate::__reset_queues_for_test();
     crate::cgroup::__reset_hooks_for_test();
-    let main = crate::spawn_with_spec(
+    // Admit the FIFO99 task through the realtime admission path:
+    // `spawn_with_spec` is the infallible legacy surface and safely
+    // demotes a Realtime/Deadline class label to Default (a class
+    // label is not authority), so a fixture built on it never holds
+    // the realtime class the cpu writes must preserve.
+    let authority: Cap<crate::CpuBudget, Spend> = Cap::bootstrap();
+    let deadline = narf_time::now_cycles().saturating_add(10_000_000);
+    let main = match crate::spawn_realtime(
         core::future::pending::<()>(),
         TaskSpec {
             affinity: Affinity::any(),
             class: SchedClass::Realtime,
             priority: Priority(-99),
-            ..TaskSpec::unthrottled()
+            ..TaskSpec::realtime_periodic(1, 1_000, deadline)
         },
-    );
+        &authority,
+    ) {
+        Ok(id) => id,
+        Err(_) => {
+            crate::__reset_queues_for_test();
+            crate::cgroup::__reset_hooks_for_test();
+            return TestResult::Fail("realtime fixture admission failed");
+        }
+    };
     let thread = crate::spawn_with_spec(
         core::future::pending::<()>(),
         TaskSpec {
@@ -882,7 +898,36 @@ fn smoke_scheduler_cgroup_cpu_config_separate_from_rt_priority() -> TestResult {
 
     let result = crate::cgroup::with_process_task_resolver_for_test(process_to_task, || {
         crate::cgroup::with_task_identity_resolvers_for_test(task_to_pid, task_to_tid, || {
+            // Baseline: the admitted fixture really is FIFO99 before
+            // any cpu write, so a later mismatch is the write's doing.
+            let Some(spec) = slot_spec(main) else {
+                return TestResult::Fail("main slot not found before config write");
+            };
+            if spec.priority != Priority(-99) || spec.class != SchedClass::Realtime {
+                return TestResult::Fail("realtime fixture is not FIFO99 before cpu writes");
+            }
             crate::set_cgroup_quota_group(GROUP, Some(1_000), 100_000, 0);
+            // cpu.weight write alone.
+            let config = CgroupCpuConfig {
+                weight: 500,
+                idle: false,
+                quotas: [0, 0, 0, 0],
+                key: OUTER_PID,
+                tid_key: 0,
+            };
+            if !crate::apply_cgroup_cpu(OUTER_PID, config) {
+                return TestResult::Fail("cgroup cpu.weight publication rejected");
+            }
+            let Some(spec) = slot_spec(main) else {
+                return TestResult::Fail("main slot not found after cpu.weight write");
+            };
+            if spec.priority != Priority(-99) || spec.class != SchedClass::Realtime {
+                return TestResult::Fail("cpu.weight write overwrote RT priority/class");
+            }
+            if spec.cgroup.weight != 500 || spec.cgroup.idle {
+                return TestResult::Fail("effective weight not applied to main thread");
+            }
+            // cpu.max + cpu.idle write on top of the weight.
             let config = CgroupCpuConfig {
                 weight: 500,
                 idle: true,
@@ -891,14 +936,13 @@ fn smoke_scheduler_cgroup_cpu_config_separate_from_rt_priority() -> TestResult {
                 tid_key: 0,
             };
             if !crate::apply_cgroup_cpu(OUTER_PID, config) {
-                return TestResult::Fail("cgroup cpu config publication rejected");
+                return TestResult::Fail("cgroup cpu.max/idle publication rejected");
             }
-            // FIFO99: priority encoding and class unchanged by the write.
             let Some(spec) = slot_spec(main) else {
-                return TestResult::Fail("main slot not found after config write");
+                return TestResult::Fail("main slot not found after cpu.max/idle write");
             };
             if spec.priority != Priority(-99) || spec.class != SchedClass::Realtime {
-                return TestResult::Fail("cpu.weight write overwrote RT priority/class");
+                return TestResult::Fail("cpu.max/idle write overwrote RT priority/class");
             }
             if spec.cgroup.weight != 500 || !spec.cgroup.idle {
                 return TestResult::Fail("effective weight/idle not applied to main thread");
@@ -954,7 +998,10 @@ fn smoke_scheduler_cgroup_cpu_config_separate_from_rt_priority() -> TestResult {
             let Some(spec) = slot_spec(main) else {
                 return TestResult::Fail("main slot lost after detach");
             };
-            if !spec.cgroup.is_default() || spec.priority != Priority(-99) {
+            if !spec.cgroup.is_default()
+                || spec.priority != Priority(-99)
+                || spec.class != SchedClass::Realtime
+            {
                 return TestResult::Fail("detach did not restore default / touched priority");
             }
             TestResult::Pass
