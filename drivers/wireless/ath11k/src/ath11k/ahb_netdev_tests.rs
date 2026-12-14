@@ -405,3 +405,26 @@ kernel_test_in!(
     smoke_ath11k_ahb_multi_pdev_register
 );
 kernel_test_in!("drivers/wireless/ath11k", smoke_ath11k_ahb_netdev_dispatch);
+
+/// RX delivery chunking: a full `DP_SERVICE_BUDGET` batch splits
+/// into one `NAPI_BUDGET` segment per ext group (the yield points
+/// in `deliver_chunked`), and short batches stay one segment.
+fn smoke_ath11k_rx_deliver_chunks() -> TestResult {
+    use super::super::runtime::{DP_SERVICE_BUDGET, NAPI_BUDGET};
+    use super::{rx_chunk_len, RX_DELIVER_CHUNK};
+    kt_assert_eq!(RX_DELIVER_CHUNK, NAPI_BUDGET as usize);
+    kt_assert_eq!(rx_chunk_len(0), 0);
+    kt_assert_eq!(rx_chunk_len(1), 1);
+    kt_assert_eq!(rx_chunk_len(RX_DELIVER_CHUNK), RX_DELIVER_CHUNK);
+    let mut remaining = DP_SERVICE_BUDGET as usize;
+    let mut chunks = 0;
+    while remaining > 0 {
+        let take = rx_chunk_len(remaining);
+        kt_assert!(take > 0 && take <= RX_DELIVER_CHUNK);
+        remaining -= take;
+        chunks += 1;
+    }
+    kt_assert_eq!(chunks, 4);
+    TestResult::Pass
+}
+kernel_test_in!("drivers/wireless/ath11k", smoke_ath11k_rx_deliver_chunks);

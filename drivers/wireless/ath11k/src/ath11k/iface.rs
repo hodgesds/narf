@@ -90,6 +90,19 @@ use super::runtime::{self, DpIrq, Port, RtIo, RtQmi, ScanLease, Shared};
 /// (`NAPI_POLL_WEIGHT`).
 pub const TX_PUMP_BATCH: usize = 64;
 
+/// Frames delivered to the stack per executor turn segment
+/// (`NAPI_POLL_WEIGHT`, one ext group's poll budget): a full
+/// `DP_SERVICE_BUDGET` batch is four groups' worth, and delivering
+/// it — plus the mac housekeeping after it — in one poll monopolizes
+/// the executor turn the stack/TX tasks need to answer. Delivery
+/// yields between chunks; housekeeping itself is never deferred.
+pub const RX_DELIVER_CHUNK: usize = runtime::NAPI_BUDGET as usize;
+
+/// Length of the next delivery chunk from `remaining` frames.
+pub(crate) fn rx_chunk_len(remaining: usize) -> usize {
+    remaining.min(RX_DELIVER_CHUNK)
+}
+
 /// Packed [`Ath11kNetdev::ctrl_port`] policy bits above the configured
 /// control-port EtherType.  Keep the policy in the netdev because ordinary
 /// Ethernet frames reach the TXQ after the nl80211 CONNECT/ASSOCIATE call
@@ -1462,6 +1475,23 @@ impl<Io: RtIo, Irq: DpIrq, Q: RtQmi> Ath11kNetdev<Io, Irq, Q> {
         n
     }
 
+    /// [`Self::deliver`] in [`RX_DELIVER_CHUNK`] segments, yielding
+    /// the executor between segments so a full RX batch cannot hold
+    /// one poll through delivery plus housekeeping. Order and
+    /// counters are exactly the unchunked path's.
+    async fn deliver_chunked(&self, mut frames: Vec<(Vec<u8>, bool)>) -> usize {
+        let mut n = 0;
+        while !frames.is_empty() {
+            let take = rx_chunk_len(frames.len());
+            let rest = frames.split_off(take);
+            n += self.deliver(core::mem::replace(&mut frames, rest));
+            if !frames.is_empty() {
+                narf_scheduler::yield_now().await;
+            }
+        }
+        n
+    }
+
     /// Close the AF_PACKET capture generation (`end_monitor_rx`).
     fn close_monitor(&self) {
         if let Some(token) = self.monitor_token.lock().take() {
@@ -1535,13 +1565,18 @@ impl<Io: RtIo, Irq: DpIrq, Q: RtQmi> Ath11kNetdev<Io, Irq, Q> {
             self.shared.release_scan(self.vdev_id);
         }
         let frames = self.shared.take_rx_for(self.vdev_id).await;
-        let mut n = self.deliver(frames);
+        let mut n = self.deliver_chunked(frames).await;
         if self.current_iftype() == 6 {
             n += self.deliver_monitor().await;
         }
         if let Some(notice) = self.shared.take_fw_notice().await {
             self.recover(notice).await;
             return n;
+        }
+        if n >= runtime::DP_SERVICE_BUDGET as usize {
+            // A full batch just delivered: let the stack/TX tasks run
+            // before this turn continues into mac housekeeping.
+            narf_scheduler::yield_now().await;
         }
         if let Some(mut m) = self.mac.try_lock() {
             self.sync_admin(&mut m).await;
