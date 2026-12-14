@@ -25,10 +25,7 @@
 //! allocation and the caller enables the bus half first; live PF
 //! queue relocation to `rbase_offset` (NARF igb bring-up is
 //! queue-0-only, so the pool-queue math here is fixture-proven until
-//! a multi-queue bring-up lands); the `MAX_JUMBO_FRAME_SIZE` clamp
-//! on SET_LPE (that constant lives outside the drivers-only
-//! reference trees, so SET_LPE clamps to the VMOLR RLPML field width
-//! instead). VF rate limiting (`igb_ndo_set_vf_bw` /
+//! a multi-queue bring-up lands). VF rate limiting (`igb_ndo_set_vf_bw` /
 //! `igb_set_vf_rate_limit` / `igb_check_vf_rate_limit`) and MTA
 //! restore (`igb_restore_vf_multicasts`) are implemented here; the
 //! PF-side caller is `Igb::vt_restore_vf_multicasts` (in
@@ -95,6 +92,9 @@ pub const VLVF_VLANID_ENABLE: u32 = 0x8000_0000;
 pub const REG_VMOLR_BASE: u64 = 0x05AD0;
 /// VMOLR long-packet-max-length field (e1000_82575.h:225).
 pub const VMOLR_RLPML_MASK: u32 = 0x0000_3FFF;
+/// Linux `MAX_JUMBO_FRAME_SIZE` (e1000_defines.h:375, GPL-2.0):
+/// the SET_LPE size clamp in `igb_set_vf_rlpml` (igb_main.c:4672).
+pub const MAX_JUMBO_FRAME_SIZE: u32 = 0x2600;
 /// VMOLR accept-long-packet (e1000_82575.h:226).
 pub const VMOLR_LPE: u32 = 0x0001_0000;
 /// VMOLR RSS enable (e1000_82575.h:227).
@@ -1583,16 +1583,14 @@ impl VtState {
         HandlerStep::ack(prog)
     }
 
-    /// SET_LPE handler (Linux `igb_set_vf_rlpml`): VMOLR gets the
-    /// size plus LPE. The size is clamped to the RLPML field width
-    /// here; Linux additionally clamps to MAX_JUMBO_FRAME_SIZE, a
-    /// constant outside the drivers-only reference trees, so that
-    /// tighter clamp is a remainder, not a guess.
+    /// SET_LPE handler (Linux `igb_set_vf_rlpml`, igb_main.c:4665):
+    /// VMOLR gets the size plus LPE, size clamped to
+    /// `MAX_JUMBO_FRAME_SIZE` (0x2600) as Linux does.
     pub fn set_vf_rlpml(&mut self, vf: usize, size: u32) -> HandlerStep {
         let Ok(pool) = self.check_vf(vf) else {
             return HandlerStep::nack_empty();
         };
-        let size = size & VMOLR_RLPML_MASK;
+        let size = size.min(MAX_JUMBO_FRAME_SIZE);
         let mut word = self.vmolr[pool] & !VMOLR_RLPML_MASK;
         word |= size | VMOLR_LPE;
         self.vmolr[pool] = word;
@@ -2419,10 +2417,16 @@ mod tests {
         {
             return TestResult::Fail("igb SET_MULTICAST 2-hash drift");
         }
-        // SET_LPE: size 0x5000 clamps to the RLPML field (0x3FFF).
+        // SET_LPE: size 0x5000 clamps to MAX_JUMBO_FRAME_SIZE (0x2600),
+        // Linux igb_set_vf_rlpml; a legal 9238 passes through unchanged.
         let out = vt.dispatch(0, &[VF_SET_LPE, 0x5000], &filter).unwrap();
-        if vt.vmolr[0] & VMOLR_RLPML_MASK != 0x1000 || vt.vmolr[0] & VMOLR_LPE == 0 {
+        if vt.vmolr[0] & VMOLR_RLPML_MASK != MAX_JUMBO_FRAME_SIZE || vt.vmolr[0] & VMOLR_LPE == 0 {
             return TestResult::Fail("igb SET_LPE clamp drift");
+        }
+        let _ = out;
+        let out = vt.dispatch(0, &[VF_SET_LPE, 9238], &filter).unwrap();
+        if vt.vmolr[0] & VMOLR_RLPML_MASK != 9238 {
+            return TestResult::Fail("igb SET_LPE legal size altered");
         }
         let _ = out;
         // SET_PROMISC multicast: MPME.
