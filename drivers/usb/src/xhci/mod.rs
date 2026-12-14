@@ -113,6 +113,7 @@ pub mod dcbaa;
 pub mod enumerate;
 pub mod event_ring;
 pub mod ext_caps;
+pub mod lpm;
 pub mod op;
 pub mod probe;
 pub mod scratchpad;
@@ -2556,6 +2557,28 @@ impl Xhci {
     pub fn port_power_switchable(&self) -> bool {
         // SAFETY: identity-mapped MMIO; a read-only capability register.
         unsafe { self.mmio.read32(CAP_HCCPARAMS1) & (1 << 3) != 0 }
+    }
+
+    /// Program USB3 LPM U1/U2 timeouts on root port `port`
+    /// (`xhci_set_usb3_lpm_timeout`): read-modify-write PORTPMSC,
+    /// preserving FLA and reserved bits. The decision of whether
+    /// to call this at all is [`lpm::plan_timeouts`]; enumeration
+    /// does not enable LPM yet (#3747 remainder), so this setter
+    /// currently has no caller. Returns false for a port the
+    /// controller does not have.
+    pub fn set_port_lpm_timeouts(&self, port: u8, timeouts: lpm::LpmTimeouts) -> bool {
+        if port == 0 || port > self.caps.max_ports {
+            return false;
+        }
+        let off = self.op_off
+            + OP_PORTSC_BASE
+            + ((port as u64 - 1) * PORT_REGS_STRIDE)
+            + lpm::PORTPMSC_OFFSET;
+        // SAFETY: identity-mapped MMIO; port-range checked above.
+        let cur = unsafe { self.mmio.read32(off) };
+        // SAFETY: same.
+        unsafe { self.mmio.write32(off, timeouts.encode_into(cur)) };
+        true
     }
 
     /// `true` if the port currently has a connected device (PORTSC.CCS).
