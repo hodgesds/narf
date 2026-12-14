@@ -25,10 +25,18 @@
 //! so even a minimal EPR advertisement needs two chunks — which is
 //! why this transport is the prerequisite for EPR contract
 //! advertisement after entry.
+//!
+//! [`encode_chunk_frame`] / [`encode_request_chunk_frame`] /
+//! [`decode_extended_frame`] are the wire framing between the
+//! chunk transport and a TCPC FIFO: message header (Extended bit
+//! set, Number of Data Objects covering the Extended Header plus
+//! chunk data, zero-padded to a Data Object boundary), Extended
+//! Header, chunk data. Without them the sender/reassembler above
+//! cannot reach the wire at all.
 
 use alloc::vec::Vec;
 
-use crate::message::SourcePdo;
+use crate::message::{DataRole, Header, PowerRole, SourcePdo, SpecRev};
 
 /// Largest Extended message data block, in bytes (MaxExtendedMsgLen).
 pub const MAX_EXTENDED_DATA: usize = 260;
@@ -118,6 +126,11 @@ pub enum ExtError {
     /// EPR capabilities list empty, over [`MAX_EPR_PDOS`], or not a
     /// whole number of 32-bit PDOs.
     PdoCount,
+    /// Wire frame is not a well-formed Extended message: Extended
+    /// bit clear, reserved message type, frame length disagreeing
+    /// with Number of Data Objects, a Request Chunk carrying data
+    /// objects beyond the Extended Header, or non-zero padding.
+    MalformedFrame,
 }
 
 /// The 16-bit Extended Header (§6.2.1.2, table 6-3): Data Size
@@ -400,4 +413,149 @@ pub fn decode_epr_capabilities(data: &[u8]) -> Result<Vec<SourcePdo>, ExtError> 
         .chunks_exact(4)
         .map(|b| SourcePdo::decode(u32::from_le_bytes([b[0], b[1], b[2], b[3]])))
         .collect())
+}
+
+// ── Wire framing ───────────────────────────────────────────────────
+
+/// One Extended message frame as it travels through a TCPC FIFO,
+/// decoded by [`decode_extended_frame`]. For a Request Chunk
+/// frame `ext_header.request_chunk` is set and `payload` is
+/// empty; otherwise `payload` is exactly this chunk's data bytes
+/// (padding already trimmed), ready for [`ChunkReassembler::feed`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ExtendedFrame {
+    pub header: Header,
+    pub msg_type: ExtMsgType,
+    pub ext_header: ExtendedHeader,
+    pub payload: Vec<u8>,
+}
+
+fn frame_header(
+    msg_type: ExtMsgType,
+    data_role: DataRole,
+    power_role: PowerRole,
+    spec_rev: SpecRev,
+    message_id: u8,
+    num_data_objects: u8,
+) -> Header {
+    Header {
+        msg_type: msg_type as u8,
+        data_role,
+        spec_rev,
+        power_role,
+        message_id: message_id & 0x7,
+        num_data_objects,
+        extended: true,
+    }
+}
+
+/// Encode one data chunk as a wire frame: message header
+/// (Extended bit set, Number of Data Objects =
+/// [`chunk_data_objects`] of the chunk length), Extended Header,
+/// chunk data, zero padding to the Data Object boundary.
+pub fn encode_chunk_frame(
+    msg_type: ExtMsgType,
+    data_role: DataRole,
+    power_role: PowerRole,
+    spec_rev: SpecRev,
+    message_id: u8,
+    chunk: &Chunk,
+) -> Vec<u8> {
+    let header = frame_header(
+        msg_type,
+        data_role,
+        power_role,
+        spec_rev,
+        message_id,
+        chunk_data_objects(chunk.data.len()),
+    );
+    let mut out = Vec::with_capacity(2 + 4 * header.num_data_objects as usize);
+    out.extend_from_slice(&header.encode().to_le_bytes());
+    out.extend_from_slice(&chunk.header.encode().to_le_bytes());
+    out.extend_from_slice(&chunk.data);
+    while out.len() % 4 != 2 {
+        out.push(0);
+    }
+    out
+}
+
+/// Encode a Request Chunk frame asking the sender for chunk
+/// `chunk_number` of the `msg_type` block being received. It
+/// carries no data: one Data Object holding the Extended Header
+/// plus two zero padding bytes.
+pub fn encode_request_chunk_frame(
+    msg_type: ExtMsgType,
+    data_role: DataRole,
+    power_role: PowerRole,
+    spec_rev: SpecRev,
+    message_id: u8,
+    chunk_number: u8,
+) -> Vec<u8> {
+    let header = frame_header(msg_type, data_role, power_role, spec_rev, message_id, 1);
+    let mut out = Vec::with_capacity(6);
+    out.extend_from_slice(&header.encode().to_le_bytes());
+    out.extend_from_slice(&ExtendedHeader::request(chunk_number).encode().to_le_bytes());
+    out.extend_from_slice(&[0, 0]);
+    out
+}
+
+/// Decode one wire frame. Strict, fail-closed: the Extended bit
+/// must be set, the message type must be a known
+/// [`ExtMsgType`], the frame length must match Number of Data
+/// Objects exactly, a data chunk's object count must be the one
+/// its Data Size / Chunk Number imply, and padding must be zero.
+/// Unchunked frames report [`ExtError::UnchunkedUnsupported`]
+/// (the caller answers Not_Supported, as Linux tcpm does) rather
+/// than a framing error.
+pub fn decode_extended_frame(buf: &[u8]) -> Result<ExtendedFrame, ExtError> {
+    if buf.len() < 4 {
+        return Err(ExtError::MalformedFrame);
+    }
+    let header = Header::decode(u16::from_le_bytes([buf[0], buf[1]]));
+    if !header.extended {
+        return Err(ExtError::MalformedFrame);
+    }
+    let msg_type = ExtMsgType::from_u8(header.msg_type).ok_or(ExtError::MalformedFrame)?;
+    if buf.len() != 2 + 4 * header.num_data_objects as usize {
+        return Err(ExtError::MalformedFrame);
+    }
+    let ext_header = ExtendedHeader::decode(u16::from_le_bytes([buf[2], buf[3]]));
+    if ext_header.request_chunk {
+        // A request carries no data block: exactly the Extended
+        // Header object, Data Size zero, zero padding.
+        if header.num_data_objects != 1 || ext_header.data_size != 0 || buf[4..] != [0, 0] {
+            return Err(ExtError::MalformedFrame);
+        }
+        return Ok(ExtendedFrame {
+            header,
+            msg_type,
+            ext_header,
+            payload: Vec::new(),
+        });
+    }
+    if !ext_header.chunked {
+        return Err(ExtError::UnchunkedUnsupported);
+    }
+    let total = ext_header.data_size as usize;
+    if total == 0 || total > MAX_EXTENDED_DATA {
+        return Err(ExtError::DataSize);
+    }
+    let start = ext_header.chunk_number as usize * MAX_CHUNK_DATA;
+    if start >= total {
+        return Err(ExtError::ChunkSequence);
+    }
+    let want = MAX_CHUNK_DATA.min(total - start);
+    if header.num_data_objects != chunk_data_objects(want) {
+        return Err(ExtError::MalformedFrame);
+    }
+    let payload = &buf[4..4 + want];
+    if buf[4 + want..].iter().any(|b| *b != 0) {
+        return Err(ExtError::MalformedFrame);
+    }
+    Ok(ExtendedFrame {
+        header,
+        msg_type,
+        ext_header,
+        payload: payload.to_vec(),
+    })
 }
