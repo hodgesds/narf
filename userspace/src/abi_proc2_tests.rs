@@ -2672,6 +2672,52 @@ fn smoke_abi_proc2_prctl_option_is_32_bits() -> TestResult {
 }
 kernel_test_in!("syscall_abi", smoke_abi_proc2_prctl_option_is_32_bits);
 
+// PR_GET/SET_TIMING and PR_GET_TID_ADDRESS were missing from the prctl
+// switch, so both fell into the unknown-option EINVAL arm. Linux
+// (`kernel/sys.c`): GET_TIMING reports PR_TIMING_STATISTICAL (0),
+// SET_TIMING accepts only that value (PR_TIMING_TIMESTAMP is EINVAL),
+// and GET_TID_ADDRESS put_user's `current->clear_child_tid` — the
+// pointer set_tid_address armed, NULL when none — with EFAULT for a
+// bad out pointer.
+fn smoke_abi_proc2_prctl_timing_and_tid_address() -> TestResult {
+    with_setup(|| {
+        const PR_GET_TIMING: u64 = 13;
+        const PR_SET_TIMING: u64 = 14;
+        const PR_GET_TID_ADDRESS: u64 = 40;
+        if call(Syscall::Prctl.raw(), a0(PR_GET_TIMING)) != Some(0) {
+            return Err("PR_GET_TIMING must report PR_TIMING_STATISTICAL (0)");
+        }
+        if call(Syscall::Prctl.raw(), a1(PR_SET_TIMING, 0)) != Some(0) {
+            return Err("PR_SET_TIMING(PR_TIMING_STATISTICAL) must succeed");
+        }
+        if call(Syscall::Prctl.raw(), a1(PR_SET_TIMING, 1)) != Some(EINVAL) {
+            return Err("PR_SET_TIMING(PR_TIMING_TIMESTAMP) must be -EINVAL");
+        }
+        // Arm clear_child_tid, read it back through prctl, then disarm
+        // before the stack slot goes away.
+        let mut slot = [0u8; 8];
+        let slot_ptr = slot.as_mut_ptr() as u64;
+        let _ = call(Syscall::SetTidAddress.raw(), a0(slot_ptr));
+        let mut out = [0xFFu8; 8];
+        let got = call(
+            Syscall::Prctl.raw(),
+            a1(PR_GET_TID_ADDRESS, out.as_mut_ptr() as u64),
+        );
+        let _ = call(Syscall::SetTidAddress.raw(), a0(0));
+        if got != Some(0) {
+            return Err("PR_GET_TID_ADDRESS with a real buffer must succeed");
+        }
+        if u64::from_ne_bytes(out) != slot_ptr {
+            return Err("PR_GET_TID_ADDRESS did not read back the armed clear_child_tid");
+        }
+        if call(Syscall::Prctl.raw(), a1(PR_GET_TID_ADDRESS, 0)) != Some(EFAULT) {
+            return Err("PR_GET_TID_ADDRESS with a NULL out pointer must be -EFAULT");
+        }
+        Ok(())
+    })
+}
+kernel_test_in!("syscall_abi", smoke_abi_proc2_prctl_timing_and_tid_address);
+
 // PR_SET_DUMPABLE only accepts SUID_DUMP_DISABLE (0) and SUID_DUMP_USER
 // (1); SUID_DUMP_ROOT (2) is kernel-internal and prctl refuses it.
 fn smoke_abi_proc2_prctl_dumpable_rejects_root_mode() -> TestResult {
