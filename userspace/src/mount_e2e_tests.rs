@@ -353,6 +353,70 @@ kernel_test_in!(
     smoke_mount_overlay_uses_linux_data_argument
 );
 
+/// Runtimes assemble the full overlay option string, including Linux
+/// parameters at their off values (`metacopy=off,redirect_dir=off,...`).
+/// Those select exactly the behaviour NARF implements and must mount;
+/// a semantic value (`metacopy=on`) must still be refused rather than
+/// silently claimed.
+fn smoke_mount_overlay_accepts_linux_off_options() -> TestResult {
+    use narf_filesystem::{FsInstance, MemFs};
+
+    let _kbuf = crate::handlers::kernel_buffers_guard();
+    set_task(0x71_41);
+    crate::handlers::__test_root_dir_reset();
+    const LOWER: &str = "/overlay-opts-lower";
+    const TARGET: &str = "/overlay-opts-target";
+    for path in [TARGET, LOWER] {
+        let _ = unmount_for_test(path);
+    }
+    let authority = narf_filesystem::bootstrap_mount_authority();
+    let lower = Arc::new(MemFs::with_seeds(
+        "overlay-opts-lower",
+        &[("base", b"lower")],
+    ));
+    if narf_filesystem::registry()
+        .mount_arc(&authority, LOWER, lower)
+        .is_err()
+    {
+        return TestResult::Fail("could not mount overlay opts lower layer");
+    }
+    let mount_with = |data: &'static [u8]| {
+        let mut ctx = StubCtx {
+            args: mount_args_with_data(
+                b"overlay\0",
+                b"/overlay-opts-target\0",
+                b"overlay\0",
+                0,
+                data,
+            ),
+            ret: None,
+        };
+        crate::handlers::sys_mount_for_test(&mut ctx);
+        ctx.ret.map(|r| r.value)
+    };
+    let off = mount_with(
+        b"lowerdir=/overlay-opts-lower,metacopy=off,redirect_dir=nofollow,index=off,nfs_export=off,xino=off,uuid=off\0",
+    );
+    let visible = narf_filesystem::registry()
+        .fs_arc_at(TARGET)
+        .is_some_and(|fs| fs.root().lookup("base").is_some());
+    let _ = unmount_for_test(TARGET);
+    let on = mount_with(b"lowerdir=/overlay-opts-lower,metacopy=on\0");
+    let _ = unmount_for_test(TARGET);
+    let _ = unmount_for_test(LOWER);
+    if off != Some(0) || !visible {
+        return TestResult::Fail("overlay mount with Linux off options was refused");
+    }
+    if on != Some((-22i64) as u64) {
+        return TestResult::Fail("overlay metacopy=on was not refused with EINVAL");
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "userspace/mount",
+    smoke_mount_overlay_accepts_linux_off_options
+);
+
 fn smoke_mount_ramfs_has_linux_identity() -> TestResult {
     let _kbuf = crate::handlers::kernel_buffers_guard();
     set_task(0x71_0b);
