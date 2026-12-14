@@ -1367,10 +1367,14 @@ fn smoke_enter_usb_message_byte_pin() -> TestResult {
     if back_objs.len() != 1 || EnterUsbDataObject::decode(back_objs[0]) != Some(eudo) {
         return TestResult::Fail("EUDO round-trip drift");
     }
-    // The remaining undecodable data types stay undecodable; only
-    // 0x08 was fixed by this lane.
-    if DataMsg::from_u8(0x05).is_some() || DataMsg::from_u8(0x07).is_some() {
-        return TestResult::Fail("BatteryStatus/GetCountryInfo must still decode to None");
+    // Battery_Status (0x05) and Get_Country_Info (0x07) decode to
+    // their named types (Linux PD_DATA_BATTERY_STATUS /
+    // PD_DATA_GET_COUNTRY_INFO); the completed data table is pinned
+    // in smoke_ctrl_data_msg_tables.
+    if DataMsg::from_u8(0x05) != Some(DataMsg::BatteryStatus)
+        || DataMsg::from_u8(0x07) != Some(DataMsg::GetCountryInfo)
+    {
+        return TestResult::Fail("BatteryStatus/GetCountryInfo must decode to named types");
     }
     TestResult::Pass
 }
