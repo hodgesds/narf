@@ -64,9 +64,11 @@
 //! What is NOT here: VMX entry wiring in the backend
 //! (VMLAUNCH lives in #3545; the backend's VMX entry is
 //! honest `ENOSYS` until it is wired through), in-kernel
-//! irqchip/PIT (P3b), the bridge that constructs a backend
-//! per VM, pins its pages and drives `svm_cpu`
-//! acquire/release around vCPU residencies, the memory
+//! irqchip/PIT (P3b), the bridge driving `svm_cpu`
+//! acquire/release around vCPU residencies (the bridge
+//! now constructs a real SVM backend per vCPU on
+//! `KVM_CREATE_VCPU`, but `KVM_RUN` stays `ENOSYS` until
+//! that wiring plus migration rules land), the memory
 //! manager's pin authority, eventfd
 //! subsystem hookup, hardware validation. The devfs node
 //! is registered by the filesystem adapter above, visible

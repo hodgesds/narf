@@ -61,18 +61,30 @@
 //!
 //! Honest seams that remain, by design:
 //!
-//! - `KVM_RUN` dispatch still reaches the `NoBackend`
-//!   execution stub (`ENOSYS` + `FAIL_ENTRY` image) until the
-//!   KVM_RUN wiring lane installs a vendor `VcpuBackend`.
-//!   Locking is per-VM (seam 2/5): the global lock below is
-//!   only the VM registry (lookup/create/destroy, held
-//!   briefly, never across dispatch), system-fd queries are
-//!   stateless and lock-free, and VM/vCPU dispatch — `KVM_RUN`
-//!   included — runs under the target VM's own lock, so one
-//!   VM cannot serialize another's ioctls. The remaining
-//!   half for a parking run loop is dropping (or sleepably
-//!   holding) that per-VM lock around guest entry; the
-//!   granularity it needs is now in place.
+//! - `KVM_CREATE_VCPU` now constructs a real vendor backend
+//!   through the bridge (`narf_virt::backend::SvmBridge`,
+//!   seam 1/5): SVM pages/ASID allocated from the frame
+//!   allocator, bitmaps deny-all; a VMX-only host refuses
+//!   creation with `ENOSYS` and no backend with `ENODEV`,
+//!   rolling the vCPU back. `KVM_RUN` still reaches the
+//!   `NoBackend` stub (`ENOSYS` + `FAIL_ENTRY`) until the
+//!   bridge drives per-CPU SVM enablement around vCPU
+//!   residencies. Locking is per-VM (seam 2/5): the global
+//!   lock below is only the VM registry (lookup/create/
+//!   destroy, held briefly, never across dispatch),
+//!   system-fd queries are stateless and lock-free, and
+//!   VM/vCPU dispatch runs under the target VM's own lock,
+//!   so one VM cannot serialize another's ioctls. The one
+//!   exception is the bridge itself: it owns the global
+//!   ASID space, so it sits behind its own lock, taken
+//!   (inside the per-VM lock) only to construct/destroy a
+//!   backend and across `KVM_RUN` dispatch while the
+//!   backend is borrowed — `KVM_RUN` therefore still
+//!   serializes across VMs until backends can be checked
+//!   out per vCPU. The remaining half for a parking run
+//!   loop is dropping (or sleepably holding) the per-VM
+//!   lock around guest entry; the granularity it needs is
+//!   now in place.
 //! - `KVM_SET_USER_MEMORY_REGION` answers `ENOSYS`: dispatch
 //!   uses `NoPinValidator` until the pin path holds real pins
 //!   (`PinToken` carries no pin yet, so succeeding would be a
@@ -90,14 +102,14 @@ use alloc::vec::Vec;
 use core::sync::atomic::{AtomicU8, Ordering};
 
 use narf_lib::sync::IrqSafeSpinLock;
-use narf_virt::abi::{get_u32, Errno, KVM_CHECK_EXTENSION, KVM_RUN};
+use narf_virt::abi::{get_u32, Errno, KvmResult, KVM_CHECK_EXTENSION, KVM_CREATE_VCPU, KVM_RUN};
 use narf_virt::chardev::{
     check_user_ptr, marshal_plan, open_gate, run_mmap_max_prot, validate_run_mmap, variable_len,
     FdKind, MarshalPlan, KVM_NODE, PAGE_SIZE, VCPU_MMAP_SIZE,
 };
 use narf_virt::host::{KvmHost, Vm};
 use narf_virt::memslot::NoPinValidator;
-use narf_virt::vcpu::NoBackend;
+use narf_virt::vcpu::{NoBackend, VcpuBackend};
 
 use crate::{
     caller_capable, FileOps, FileType, FsError, FsFuture, IoctlContext, MmapBacking, Mode, Stat,
@@ -140,6 +152,148 @@ pub fn backend_present() -> bool {
     }
 }
 
+/// Frame-allocator page source for the bridge (production).
+/// Pages are contiguous buddy allocations, exclusively owned
+/// until the bridge returns them; the kernel pointer goes
+/// through the direct map, never an identity assumption.
+#[cfg(all(target_arch = "x86_64", not(test)))]
+#[derive(Debug, Default)]
+struct KernelPageSource;
+
+#[cfg(all(target_arch = "x86_64", not(test)))]
+impl narf_virt::backend::BridgePageSource for KernelPageSource {
+    fn alloc_pages(&mut self, pages: usize) -> Option<narf_virt::backend::BridgePages> {
+        let order = pages.next_power_of_two().trailing_zeros() as u8;
+        let frame = narf_memory::alloc_pages(order).ok()?;
+        let pa = frame.start_address().raw();
+        let ptr = narf_memory::PhysAddr::new(pa).kernel_mut_ptr::<u8>();
+        // SAFETY: buddy allocation of `1 << order >= pages`
+        // contiguous frames, exclusively owned until
+        // `free_pages`; direct-map pointer is writable.
+        Some(unsafe { narf_virt::backend::BridgePages::new(ptr, pa, pages) })
+    }
+
+    fn free_pages(&mut self, pages: narf_virt::backend::BridgePages) {
+        let order = pages.pages().next_power_of_two().trailing_zeros() as u8;
+        narf_memory::free_pages(
+            narf_memory::PhysFrame::new(narf_memory::PhysAddr::new(pages.pa())),
+            order,
+        );
+    }
+}
+
+/// Fixture page source for unit tests: boxed buffers with
+/// invented physical addresses. Construction never executes
+/// `VMRUN`, so this proves the wiring without probing MSRs
+/// or the frame allocator in ring 3.
+#[cfg(all(target_arch = "x86_64", test))]
+#[derive(Debug, Default)]
+struct KernelPageSource {
+    next_pa: u64,
+}
+
+#[cfg(all(target_arch = "x86_64", test))]
+impl narf_virt::backend::BridgePageSource for KernelPageSource {
+    fn alloc_pages(&mut self, pages: usize) -> Option<narf_virt::backend::BridgePages> {
+        if self.next_pa == 0 {
+            self.next_pa = 0x1000_0000;
+        }
+        let pa = self.next_pa;
+        self.next_pa += (pages as u64) * 4096;
+        let buf = alloc::vec![0u64; pages * 512].into_boxed_slice();
+        let ptr = Box::leak(buf).as_mut_ptr().cast::<u8>();
+        // SAFETY: leaked boxed buffer, exclusively owned
+        // until `free_pages` reconstructs it; invented PA is
+        // sound because tests never enter a guest.
+        Some(unsafe { narf_virt::backend::BridgePages::new(ptr, pa, pages) })
+    }
+
+    fn free_pages(&mut self, pages: narf_virt::backend::BridgePages) {
+        // SAFETY: reconstructs the exact boxed slice leaked
+        // in `alloc_pages`, once.
+        drop(unsafe {
+            Box::from_raw(core::ptr::slice_from_raw_parts_mut(
+                pages.ptr().cast::<u64>(),
+                pages.pages() * 512,
+            ))
+        });
+    }
+}
+
+/// The bridge behind the node. On x86_64 it owns one real
+/// `SvmRunBackend` per vCPU; other arches have no backend
+/// yet and creation is the honest `ENODEV` (the node is not
+/// visible there either).
+#[derive(Debug, Default)]
+struct KvmBridge {
+    #[cfg(target_arch = "x86_64")]
+    inner: Option<narf_virt::backend::SvmBridge<KernelPageSource>>,
+}
+
+impl KvmBridge {
+    fn create_vcpu(&mut self, vm: u32, vcpu: u32) -> KvmResult<()> {
+        #[cfg(all(target_arch = "x86_64", not(test)))]
+        {
+            use narf_arch::x86_64::{svm, vmx};
+            let bridge = self
+                .inner
+                .get_or_insert_with(|| narf_virt::backend::SvmBridge::new(KernelPageSource));
+            bridge.create_vcpu(vm, vcpu, Some(&svm::caps()), Some(&vmx::caps()))
+        }
+        #[cfg(all(target_arch = "x86_64", test))]
+        {
+            // Fixture caps: unit tests never probe MSRs.
+            let caps = narf_arch::x86_64::svm::SvmCaps {
+                supported: true,
+                np: true,
+                n_asids: 512,
+                nrip_save: true,
+                decode_assists: true,
+                ..Default::default()
+            };
+            let bridge = self.inner.get_or_insert_with(|| {
+                narf_virt::backend::SvmBridge::new(KernelPageSource::default())
+            });
+            bridge.create_vcpu(vm, vcpu, Some(&caps), None)
+        }
+        #[cfg(not(target_arch = "x86_64"))]
+        {
+            let _ = (vm, vcpu);
+            Err(Errno::Enodev)
+        }
+    }
+
+    fn remove_vcpu(&mut self, vm: u32, vcpu: u32) {
+        #[cfg(target_arch = "x86_64")]
+        if let Some(bridge) = &mut self.inner {
+            bridge.remove_vcpu(vm, vcpu);
+        }
+        #[cfg(not(target_arch = "x86_64"))]
+        let _ = (vm, vcpu);
+    }
+
+    fn remove_vm(&mut self, vm: u32) {
+        #[cfg(target_arch = "x86_64")]
+        if let Some(bridge) = &mut self.inner {
+            bridge.remove_vm(vm);
+        }
+        #[cfg(not(target_arch = "x86_64"))]
+        let _ = vm;
+    }
+
+    fn run_backend(&mut self, vm: u32, vcpu: u32) -> Option<&mut dyn VcpuBackend> {
+        #[cfg(target_arch = "x86_64")]
+        {
+            self.inner.as_mut()?.run_backend(vm, vcpu)
+        }
+        #[cfg(not(target_arch = "x86_64"))]
+        {
+            let _ = (vm, vcpu);
+            None
+        }
+    }
+}
+
 /// One VM behind its own lock. The `Arc` is the reference a
 /// dispatch holds after the registry lock drops: destroying
 /// (unregistering) a VM while a dispatch is in flight keeps
@@ -148,23 +302,44 @@ pub fn backend_present() -> bool {
 /// answers the unknown-VM `EINVAL` for new ioctls.
 type VmHandle = Arc<IrqSafeSpinLock<Vm>>;
 
+/// The one bridge behind the node, behind its own lock: it
+/// owns the global ASID space and every constructed backend,
+/// so unlike the VMs it cannot be split per-VM. The `Arc`
+/// lets a dispatch clone the handle under the brief registry
+/// lock and take the bridge lock only inside the per-VM lock.
+type BridgeHandle = Arc<IrqSafeSpinLock<KvmBridge>>;
+
 /// The VM registry: the only state the global lock protects.
-/// It maps ids to per-VM handles and allocates ids (never
-/// reused). It is held only to look up, create, or destroy a
-/// VM — never across dispatch, user copies, or fd install.
+/// It maps ids to per-VM handles, allocates ids (never
+/// reused), and holds the bridge handle. It is held only to
+/// look up, create, or destroy a VM — never across dispatch,
+/// user copies, or fd install.
 ///
-/// Lock order: registry -> (drop) -> per-VM. Lookup clones
-/// the handle under the registry lock and releases it before
-/// the per-VM lock is taken, so the two are never held at
-/// once and no inversion is possible; per-VM dispatch never
-/// reaches back for the registry. System-fd queries take no
-/// lock (stateless in `narf-virt`), and backend enablement
-/// is the `BACKEND_PRESENT` atomic above. That is the whole
-/// global surface: registry + enable.
-#[derive(Debug, Default)]
+/// Lock order: registry -> (drop) -> per-VM -> bridge.
+/// Lookup clones the handles under the registry lock and
+/// releases it before the per-VM lock is taken, so registry
+/// and per-VM are never held at once; the bridge lock is
+/// taken only inside a per-VM lock (backend construction/
+/// destruction, `KVM_RUN`), never the reverse, so no
+/// inversion is possible. System-fd queries take no lock
+/// (stateless in `narf-virt`), and backend enablement is
+/// the `BACKEND_PRESENT` atomic above. That is the whole
+/// global surface: registry + bridge + enable.
+#[derive(Debug)]
 struct KvmRegistry {
     vms: Vec<(u32, VmHandle)>,
     next_vm_id: u32,
+    bridge: BridgeHandle,
+}
+
+impl Default for KvmRegistry {
+    fn default() -> Self {
+        Self {
+            vms: Vec::new(),
+            next_vm_id: 0,
+            bridge: Arc::new(IrqSafeSpinLock::new(KvmBridge::default())),
+        }
+    }
 }
 
 impl KvmRegistry {
@@ -209,13 +384,33 @@ fn lookup_vm(registry: &IrqSafeSpinLock<Option<KvmRegistry>>, id: u32) -> Option
     with_registry(registry, |r| r.lookup(id))
 }
 
+fn bridge_handle(registry: &IrqSafeSpinLock<Option<KvmRegistry>>) -> BridgeHandle {
+    with_registry(registry, |r| Arc::clone(&r.bridge))
+}
+
 fn destroy_vm(registry: &IrqSafeSpinLock<Option<KvmRegistry>>, id: u32) -> bool {
-    with_registry(registry, |r| r.destroy_vm(id))
+    // Clone the handle before unregistering: afterwards the
+    // registry no longer names it, but its backends must
+    // still be destroyed under the per-VM lock (waiting out
+    // any dispatch in flight), in lock order.
+    let handle = lookup_vm(registry, id);
+    let existed = with_registry(registry, |r| r.destroy_vm(id));
+    if let (true, Some(handle)) = (existed, handle) {
+        let bridge = bridge_handle(registry);
+        let _vm_guard = handle.lock();
+        bridge.lock().remove_vm(id);
+    }
+    existed
 }
 
 fn destroy_vcpu(registry: &IrqSafeSpinLock<Option<KvmRegistry>>, vm: u32, vcpu: u32) -> bool {
     match lookup_vm(registry, vm) {
-        Some(handle) => handle.lock().destroy_vcpu(vcpu),
+        Some(handle) => {
+            let bridge = bridge_handle(registry);
+            let mut vm_guard = handle.lock();
+            bridge.lock().remove_vcpu(vm, vcpu);
+            vm_guard.destroy_vcpu(vcpu)
+        }
         None => false,
     }
 }
@@ -242,13 +437,52 @@ fn dispatch_routed(
                 return Ok(KvmHost::check_extension_for(arg as u32, Some(file.vm)));
             }
             let handle = lookup_vm(registry, file.vm).ok_or(Errno::Einval)?;
+            let bridge = bridge_handle(registry);
             let mut vm = handle.lock();
-            vm.dispatch(cmd, arg, buf, &NoPinValidator)
+            let result = vm.dispatch(cmd, arg, buf, &NoPinValidator);
+            if cmd == KVM_CREATE_VCPU {
+                if let Ok(id) = result {
+                    // Construct the real vendor backend on the
+                    // CREATE_VCPU path (seam 1/5), still under
+                    // this VM's lock so construction and the
+                    // vCPU it names are atomic against other
+                    // ioctls on this VM. Refusal (VMX-only
+                    // ENOSYS, no backend ENODEV, ENOMEM) rolls
+                    // the vCPU back: no fd, no orphan vCPU the
+                    // VMM can never name.
+                    let id = id as u32;
+                    if let Err(e) = bridge.lock().create_vcpu(file.vm, id) {
+                        vm.destroy_vcpu(id);
+                        return Err(e);
+                    }
+                }
+            }
+            result
         }
         FdKind::Vcpu => {
             let handle = lookup_vm(registry, file.vm).ok_or(Errno::Einval)?;
+            let bridge = bridge_handle(registry);
             let mut vm = handle.lock();
-            vm.dispatch_vcpu(file.vcpu, cmd, arg, buf, &mut NoBackend, 0)
+            if cmd == KVM_RUN {
+                // KVM_RUN goes through the bridge's
+                // constructed backend when enablement allows
+                // it; until then `run_backend` is `None` and
+                // dispatch answers the honest ENOSYS via
+                // `NoBackend`. The bridge lock is held across
+                // dispatch while the backend is borrowed (see
+                // the module docs); no other vCPU ioctl takes
+                // it, since dispatch uses the backend only
+                // for KVM_RUN.
+                let mut bridge = bridge.lock();
+                let mut no_backend = NoBackend;
+                let backend: &mut dyn VcpuBackend = match bridge.run_backend(file.vm, file.vcpu) {
+                    Some(backend) => backend,
+                    None => &mut no_backend,
+                };
+                vm.dispatch_vcpu(file.vcpu, cmd, arg, buf, backend, 0)
+            } else {
+                vm.dispatch_vcpu(file.vcpu, cmd, arg, buf, &mut NoBackend, 0)
+            }
         }
     }
 }
@@ -961,14 +1195,28 @@ mod tests {
         // installs kvm-vcpu, and RUN is honest ENOSYS with no
         // execution backend wired.
         let vm = KvmFile::vm(0);
-        assert_eq!(
-            vm.dispatch_ioctl(&registry, KVM_CREATE_VCPU, 0, &ctx),
-            Ok(42)
-        );
-        assert_eq!(
-            KvmFile::vcpu(0, 0).dispatch_ioctl(&registry, KVM_RUN, 0, &ctx),
-            Err(FsError::NotImplemented)
-        );
+        // CREATE_VCPU constructs the real backend on x86_64
+        // (fixture caps/pages in tests); other arches have
+        // no backend and refuse ENODEV, rolling the vCPU
+        // back. RUN is honest ENOSYS until SVM enablement.
+        #[cfg(target_arch = "x86_64")]
+        {
+            assert_eq!(
+                vm.dispatch_ioctl(&registry, KVM_CREATE_VCPU, 0, &ctx),
+                Ok(42)
+            );
+            assert_eq!(
+                KvmFile::vcpu(0, 0).dispatch_ioctl(&registry, KVM_RUN, 0, &ctx),
+                Err(FsError::NotImplemented)
+            );
+        }
+        #[cfg(not(target_arch = "x86_64"))]
+        {
+            assert_eq!(
+                vm.dispatch_ioctl(&registry, KVM_CREATE_VCPU, 0, &ctx),
+                Err(FsError::NoDevice)
+            );
+        }
         // Wrong kind and unknown ioctl keep dispatch errnos.
         assert_eq!(
             system.dispatch_ioctl(&registry, KVM_CREATE_VCPU, 0, &ctx),
@@ -1024,12 +1272,14 @@ mod tests {
         system
             .dispatch_ioctl(&registry, KVM_CREATE_VM, 0, &ctx)
             .unwrap();
+        #[cfg(target_arch = "x86_64")]
         KvmFile::vm(0)
             .dispatch_ioctl(&registry, KVM_CREATE_VCPU, 0, &ctx)
             .unwrap();
         // GET_REGS: struct copy-out lands in user memory
         // (arg is an offset into the fixture window; 0 would
         // be the null pointer the bridge refuses).
+        #[cfg(target_arch = "x86_64")]
         assert_eq!(
             KvmFile::vcpu(0, 0).dispatch_ioctl(&registry, KVM_GET_REGS, 16, &ctx),
             Ok(0)
@@ -1163,14 +1413,25 @@ mod tests {
         let _held = vm0.lock();
         // Same VM contends...
         assert!(vm0.try_lock().is_none());
-        // ...but VM 1 dispatches under its own lock.
+        // ...but VM 1 dispatches under its own lock (on
+        // x86_64, where CREATE_VCPU constructs its backend
+        // through the bridge; other arches refuse ENODEV —
+        // either way it does not wait on VM 0's lock).
+        #[cfg(target_arch = "x86_64")]
+        {
+            assert_eq!(
+                KvmFile::vm(1).dispatch_ioctl(&registry, KVM_CREATE_VCPU, 0, &ctx),
+                Ok(42)
+            );
+            assert_eq!(
+                KvmFile::vcpu(1, 0).dispatch_ioctl(&registry, KVM_RUN, 0, &ctx),
+                Err(FsError::NotImplemented)
+            );
+        }
+        #[cfg(not(target_arch = "x86_64"))]
         assert_eq!(
             KvmFile::vm(1).dispatch_ioctl(&registry, KVM_CREATE_VCPU, 0, &ctx),
-            Ok(42)
-        );
-        assert_eq!(
-            KvmFile::vcpu(1, 0).dispatch_ioctl(&registry, KVM_RUN, 0, &ctx),
-            Err(FsError::NotImplemented)
+            Err(FsError::NoDevice)
         );
         // Registry and stateless system queries proceed too.
         assert_eq!(
