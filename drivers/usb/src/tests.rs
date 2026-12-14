@@ -7826,6 +7826,40 @@ fn smoke_xhci_pci_class_match_triple() -> TestResult {
 }
 kernel_test_in!("drivers/usb/xhci", smoke_xhci_pci_class_match_triple);
 
+/// VL805 (Pi 4) binding identity + TRB-overfetch geometry:
+/// the explicit ID match, the class triple it also carries,
+/// and the ring geometry that makes Linux's
+/// `XHCI_TRB_OVERFETCH` dummy page unnecessary here.
+fn smoke_xhci_vl805_binding() -> TestResult {
+    use crate::xhci::probe::{is_xhci_class, transfer_ring_overfetch_safe};
+    if crate::xhci::VIA_VENDOR != 0x1106 || crate::xhci::VIA_VL805 != 0x3483 {
+        return TestResult::Fail("VL805 IDs must match Linux pci_ids");
+    }
+    if !narf_bus::vl805::is_vl805(crate::xhci::VIA_VENDOR, crate::xhci::VIA_VL805) {
+        return TestResult::Fail("explicit match IDs must be the VL805");
+    }
+    // The VL805 reports class 0c0330, so the class backstop
+    // would bind it even without the explicit match.
+    if !is_xhci_class(0x000C_0330) {
+        return TestResult::Fail("VL805 class triple must bind by class");
+    }
+    // NARF rings: 64 TRBs in 4 KiB — overfetch stays inside.
+    if !transfer_ring_overfetch_safe(64, 4096) {
+        return TestResult::Fail("64-TRB ring in 4 KiB must be overfetch-safe");
+    }
+    // Linux segments: a full page of TRBs ending on the page
+    // boundary — the shape that needs the dummy page.
+    if transfer_ring_overfetch_safe(256, 4096) {
+        return TestResult::Fail("page-sized segment must not be overfetch-safe");
+    }
+    // Exactly four spare TRBs is the boundary.
+    if !transfer_ring_overfetch_safe(252, 4096) || transfer_ring_overfetch_safe(253, 4096) {
+        return TestResult::Fail("overfetch boundary mismatch");
+    }
+    TestResult::Pass
+}
+kernel_test_in!("drivers/usb/xhci", smoke_xhci_vl805_binding);
+
 /// Scratchpad-array entry encode + alignment guards.
 fn smoke_xhci_scratchpad_entry_encode() -> TestResult {
     use crate::xhci::scratchpad::{

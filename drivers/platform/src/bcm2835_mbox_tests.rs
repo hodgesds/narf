@@ -275,6 +275,57 @@ fn smoke_mbox_tag_decode() -> TestResult {
 }
 kernel_test_in!("drivers/platform/bcm2835_mbox", smoke_mbox_tag_decode);
 
+fn smoke_mbox_vl805_notify_tag() -> TestResult {
+    // The single-tag property Linux submits for the Pi 4's
+    // VL805 at 01:00.0 (`dev_addr = 1 << 20`): header, tag,
+    // value size, request length, dev_addr, end tag.
+    if tag::NOTIFY_XHCI_RESET != 0x0003_0058 {
+        return TestResult::Fail("NOTIFY_XHCI_RESET tag id mismatch");
+    }
+    let mut words = [0u32; 8];
+    let used = {
+        let mut buf = match PropertyBuffer::new(&mut words) {
+            Ok(b) => b,
+            Err(_) => return TestResult::Fail("buffer rejected"),
+        };
+        if buf.notify_xhci_reset(1 << 20).is_err() {
+            return TestResult::Fail("notify tag push failed");
+        }
+        buf.finish()
+    };
+    let expect: [u32; 7] = [
+        7 * 4,
+        STATUS_REQUEST,
+        tag::NOTIFY_XHCI_RESET,
+        4,
+        4,
+        1 << 20,
+        TAG_END,
+    ];
+    if words[..used] != expect {
+        return TestResult::Fail("notify tag encode mismatch");
+    }
+    // Success is the buffer code alone (no response value):
+    // the answered buffer parses, the errored one does not.
+    firmware_answer(&mut words[..used]);
+    match parse_response(&words[..used]) {
+        Ok(mut tags) => match tags.next() {
+            Some(Ok(view))
+                if view.tag == tag::NOTIFY_XHCI_RESET
+                    && view.value.len() == 1
+                    && view.value[0] == 1 << 20 => {}
+            _ => return TestResult::Fail("notify response tag mismatch"),
+        },
+        Err(_) => return TestResult::Fail("notify success response rejected"),
+    }
+    words[1] = STATUS_ERROR;
+    if !matches!(parse_response(&words[..used]), Err(Error::FirmwareError)) {
+        return TestResult::Fail("notify firmware error not reported");
+    }
+    TestResult::Pass
+}
+kernel_test_in!("drivers/platform/bcm2835_mbox", smoke_mbox_vl805_notify_tag);
+
 fn smoke_mbox_state_machine() -> TestResult {
     let model = Model::new();
     let mut mbox = Mailbox::new(Shared(model.clone()));
@@ -355,8 +406,20 @@ fn be(cells: &[u32]) -> Vec<u8> {
 /// Pi 4 shape: `/soc` 1/1 cells with the `bcm2711.dtsi` ranges
 /// windows; `mailbox@7e00b880` (`reg = <0x7e00b880 0x40>`,
 /// GIC `interrupts = <0 33 4>`, `#mbox-cells = <0>`) and the
-/// `raspberrypi,firmware` node linking back via `mboxes`.
+/// `raspberrypi,bcm2835-firmware` node linking back via `mboxes`.
 fn pi4_tree(mailbox_status: &'static [u8], mbox_cells: u32) -> Vec<u8> {
+    pi4_tree_fw(
+        mailbox_status,
+        mbox_cells,
+        b"raspberrypi,bcm2835-firmware\0",
+    )
+}
+
+fn pi4_tree_fw(
+    mailbox_status: &'static [u8],
+    mbox_cells: u32,
+    fw_compat: &'static [u8],
+) -> Vec<u8> {
     let two = be(&[2]);
     let one = be(&[1]);
     let soc_ranges = be(&[
@@ -397,7 +460,7 @@ fn pi4_tree(mailbox_status: &'static [u8], mbox_cells: u32) -> Vec<u8> {
         TreeNode {
             name: "firmware",
             props: &[
-                ("compatible", b"raspberrypi,firmware\0"),
+                ("compatible", fw_compat),
                 ("mboxes", &phandle[..]),
                 ("#power-domain-cells", &one[..]),
             ],
@@ -454,6 +517,16 @@ fn smoke_mbox_dt_parse_pi4() -> TestResult {
     }
     if find_dt(&pi4_tree(b"okay\0", 1)) != Err(DtError::BadMboxCells) {
         return TestResult::Fail("nonzero #mbox-cells accepted");
+    }
+    // The legacy firmware compatible spelling links too; an
+    // unrelated compatible does not.
+    let legacy = pi4_tree_fw(b"okay\0", 0, b"raspberrypi,firmware\0");
+    if !find_dt(&legacy).is_ok_and(|n| n.firmware_linked) {
+        return TestResult::Fail("legacy firmware compatible did not link");
+    }
+    let unrelated = pi4_tree_fw(b"okay\0", 0, b"raspberrypi,other\0");
+    if !find_dt(&unrelated).is_ok_and(|n| !n.firmware_linked) {
+        return TestResult::Fail("unrelated compatible linked as firmware");
     }
     TestResult::Pass
 }

@@ -127,6 +127,12 @@ pub const QEMU_XHCI_DEVICE: u16 = 0x000D;
 /// 8840HS exposes four of these (15B9 / 15BA / 15C0 / 15C1) on
 /// `lspci` — two on the SoC's USB controller block, two on the
 /// chipset side. Programming model is stock xHCI 1.1.
+/// VIA VL805 (Pi 4 USB xHCI behind the BCM2711 PCIe host).
+/// IDs from Linux `pci_ids.h` / `xhci-pci.c`, owned by the
+/// bus crate's firmware-load quirk (`narf_bus::vl805`).
+pub const VIA_VENDOR: u16 = narf_bus::vl805::PCI_VENDOR_ID_VIA;
+pub const VIA_VL805: u16 = narf_bus::vl805::PCI_DEVICE_ID_VIA_VL805;
+
 pub const AMD_VENDOR: u16 = 0x1022;
 pub const AMD_PHX_15B9: u16 = 0x15B9;
 pub const AMD_PHX_15BA: u16 = 0x15BA;
@@ -298,6 +304,15 @@ const DB_HC_COMMAND: u32 = 0;
 const DCI_CONTROL_EP: u32 = 1;
 /// Transfer ring size for the default control endpoint.
 const CTRL_TR_TRBS: usize = 64;
+/// Every transfer ring (control and per-endpoint) is
+/// `CTRL_TR_TRBS` TRBs in a 4 KiB allocation; that geometry
+/// keeps a VL805's TRB overfetch inside the allocation, so
+/// Linux's `XHCI_TRB_OVERFETCH` dummy page is not needed
+/// (see `probe::transfer_ring_overfetch_safe`).
+const _: () = assert!(crate::xhci::probe::transfer_ring_overfetch_safe(
+    CTRL_TR_TRBS,
+    4096
+));
 /// Post-reset recovery before the first SETUP: TRSTRCY (10 ms, USB 2.0
 /// §7.1.7.3) plus Linux `hub_port_reset`'s extra 40 ms.
 const PORT_RESET_RECOVERY_MS: u64 = 50;
@@ -7293,6 +7308,7 @@ pub fn probe(device: BusDevice, cap: Cap<BusDeviceCap, Write>) -> Result<(), nar
     let is_explicit_match = matches!(
         (device.id.vendor, device.id.device),
         (QEMU_XHCI_VENDOR, QEMU_XHCI_DEVICE)
+            | (VIA_VENDOR, VIA_VL805)
             | (AMD_VENDOR, AMD_PHX_15B9)
             | (AMD_VENDOR, AMD_PHX_15BA)
             | (AMD_VENDOR, AMD_PHX_15C0)
@@ -7300,6 +7316,23 @@ pub fn probe(device: BusDevice, cap: Cap<BusDeviceCap, Write>) -> Result<(), nar
     );
     if !is_xhci_class && !is_explicit_match {
         return Err(narf_bus::ProbeError::NotForThisDriver);
+    }
+    // VL805 firmware load (Pi 4): the PCIe host's PERST# pulse
+    // dropped the firmware on boards without an EEPROM, and
+    // the VideoCore reloads it on `NOTIFY_XHCI_RESET` — Linux
+    // `quirk_rpi4_vl805`, a PCI final fixup ahead of xHCI
+    // probe. No notifier registered (non-Pi machine, ACPI
+    // boot) is a no-op; a failed notify is logged and
+    // bring-up decides, as Linux's fixup ignores the result.
+    if narf_bus::vl805::is_vl805(device.id.vendor, device.id.device) {
+        use core::fmt::Write as _;
+        let outcome = narf_bus::vl805::init_vl805(&device);
+        let _ = writeln!(
+            narf_console::Writer,
+            "  xhci: VL805 firmware {:?} at {:?}",
+            outcome,
+            device.addr
+        );
     }
     // Wake the function out of D3hot and restore any BARs reset by
     // NoSoftRst- (e.g. Intel TBT4 xHCI) before enabling MMIO decode.
@@ -7451,6 +7484,7 @@ pub fn register_pci_driver() {
     // bus picks these over the class-match backstop when both fire.
     let exact: &[(&'static str, u16, u16)] = &[
         ("xhci-qemu", QEMU_XHCI_VENDOR, QEMU_XHCI_DEVICE),
+        ("xhci-vl805", VIA_VENDOR, VIA_VL805),
         ("xhci-amd-15b9", AMD_VENDOR, AMD_PHX_15B9),
         ("xhci-amd-15ba", AMD_VENDOR, AMD_PHX_15BA),
         ("xhci-amd-15c0", AMD_VENDOR, AMD_PHX_15C0),
