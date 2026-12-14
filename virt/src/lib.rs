@@ -31,6 +31,11 @@
 //!   CPUID2 filtering. Execution is behind
 //!   [`vcpu::VcpuBackend`]; with no backend, `KVM_RUN` is
 //!   `ENOSYS` + `FAIL_ENTRY`.
+//! - `svm_cpu` (x86_64): per-CPU SVM enable/disable record
+//!   — lazy HSAVE + `EFER.SVME` on first vCPU residency on
+//!   a CPU, refcounted, disabled on last release, teardown
+//!   and drained hotplug-offline; honest SVMDIS/no-SVM
+//!   refusal before any allocation.
 //! - `backend` (x86_64): the `KVM_RUN` wiring — SVM live
 //!   path (memslot→NPT sync, state sync, VMRUN loop, exit
 //!   translation incl. decoded MMIO), VMX exit translation
@@ -60,8 +65,9 @@
 //! (VMLAUNCH lives in #3545; the backend's VMX entry is
 //! honest `ENOSYS` until it is wired through), in-kernel
 //! irqchip/PIT (P3b), the bridge that constructs a backend
-//! per VM, pins its pages and enables the vendor on the
-//! CPU, the memory manager's pin authority, eventfd
+//! per VM, pins its pages and drives `svm_cpu`
+//! acquire/release around vCPU residencies, the memory
+//! manager's pin authority, eventfd
 //! subsystem hookup, hardware validation. The devfs node
 //! is registered by the filesystem adapter above, visible
 //! only with a selectable backend. Nothing in this crate
@@ -80,4 +86,6 @@ pub mod clock;
 pub mod host;
 pub mod irq;
 pub mod memslot;
+#[cfg(target_arch = "x86_64")]
+pub mod svm_cpu;
 pub mod vcpu;
