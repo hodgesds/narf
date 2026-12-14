@@ -90,6 +90,7 @@
 //! [`TxQueue::is_stopped`] (`netif_tx_queue_stopped`). The qdisc bulks
 //! frames up to what BQL allows (`qdisc_avail_bulklimit`).
 
+use alloc::boxed::Box;
 use alloc::collections::VecDeque;
 use alloc::string::String;
 use alloc::sync::{Arc, Weak};
@@ -227,6 +228,10 @@ pub enum QdiscKind {
     /// `noop_qdisc` left by deleting a class's qdisc (`mq_graft` with no
     /// qdisc): every frame is dropped.
     Noop = 3,
+    /// `fq_codel` (`sch_fq_codel.c`): flow-hashed DRR queues with
+    /// per-flow CoDel AQM ([`crate::fq_codel`]). No `TCQ_F_CAN_BYPASS`:
+    /// every frame is enqueued so it is classified and timestamped.
+    FqCodel = 4,
 }
 
 impl QdiscKind {
@@ -235,6 +240,7 @@ impl QdiscKind {
             1 => Self::Pfifo,
             2 => Self::Noqueue,
             3 => Self::Noop,
+            4 => Self::FqCodel,
             _ => Self::PfifoFast,
         }
     }
@@ -245,6 +251,7 @@ impl QdiscKind {
             Self::Pfifo => "pfifo",
             Self::Noqueue => "noqueue",
             Self::Noop => "noop",
+            Self::FqCodel => "fq_codel",
         }
     }
 }
@@ -301,6 +308,9 @@ struct QdiscState {
     /// `q->gso_skb`: frames the driver refused, sent first.
     requeued: VecDeque<QdiscSkb>,
     bands: [VecDeque<QdiscSkb>; PFIFO_FAST_BANDS],
+    /// The `fq_codel` instance, allocated only while that qdisc is
+    /// grafted (`fq_codel_init`'s flow table).
+    fq: Option<Box<crate::fq_codel::FqCodelQueue<QdiscSkb>>>,
     dev: Option<QdiscDev>,
 }
 
@@ -312,6 +322,9 @@ impl QdiscState {
         let mut out: Vec<QdiscSkb> = self.requeued.drain(..).collect();
         for band in &mut self.bands {
             out.extend(band.drain(..));
+        }
+        if let Some(fq) = &mut self.fq {
+            out.extend(fq.take_all());
         }
         out
     }
@@ -738,6 +751,9 @@ impl TxQueue {
         limit: u32,
     ) -> Result<(), QdiscSkb> {
         let kind = self.qdisc_kind();
+        if kind == QdiscKind::FqCodel {
+            return self.fq_codel_enqueue(dev, queue, skb);
+        }
         // `pfifo_enqueue`: one FIFO (band 0) of `sch->limit` frames counted
         // with the requeued ones (`sch->q.qlen`).
         let (band, full) = match kind {
@@ -746,7 +762,8 @@ impl TxQueue {
                 (band, None)
             }
             QdiscKind::Pfifo => (0, Some(self.fifo_limit.load(Ordering::SeqCst))),
-            QdiscKind::Noqueue | QdiscKind::Noop => {
+            // Handled above; unreachable here.
+            QdiscKind::FqCodel | QdiscKind::Noqueue | QdiscKind::Noop => {
                 self.qdisc_drops.fetch_add(1, Ordering::Relaxed);
                 return Err(skb);
             }
@@ -767,6 +784,73 @@ impl TxQueue {
         self.qlen.fetch_add(1, Ordering::SeqCst);
         self.backlog.fetch_add(len, Ordering::Relaxed);
         Ok(())
+    }
+
+    /// `fq_codel_enqueue`: classify by flow hash (`skb_get_hash`,
+    /// symmetric so both directions share a flow queue as in
+    /// `sch_fq.c`), timestamp, and queue; an overlimit episode's
+    /// shed frames go back to their pools. The frame always queues
+    /// (Linux drops from the longest flow instead), so this is
+    /// `NET_XMIT_SUCCESS`/`CN`, never `NET_XMIT_DROP` for the sender.
+    #[allow(clippy::result_large_err)]
+    fn fq_codel_enqueue(
+        &self,
+        dev: &crate::iface::NetIfaceSnapshot,
+        queue: u16,
+        skb: QdiscSkb,
+    ) -> Result<(), QdiscSkb> {
+        let payload = skb.frame.payload();
+        let ethertype = if payload.len() >= 14 {
+            u16::from_be_bytes([payload[12], payload[13]])
+        } else {
+            0
+        };
+        let hash = crate::rps::skb_get_hash_symmetric(payload, 14, ethertype);
+        let len = skb.frame.len();
+        let now_ms = narf_scheduler::narf_time::monotonic_ns() / 1_000_000;
+        let dropped = {
+            let mut state = self.qdisc.lock();
+            Self::note_dev(&mut state, dev, queue);
+            let Some(fq) = &mut state.fq else {
+                // Kind says fq_codel but no instance (graft race):
+                // drop rather than queue into nothing.
+                drop(state);
+                self.qdisc_drops.fetch_add(1, Ordering::Relaxed);
+                return Err(skb);
+            };
+            fq.enqueue(hash, len, now_ms, skb).dropped
+        };
+        self.qlen.fetch_add(1, Ordering::SeqCst);
+        self.backlog.fetch_add(u64::from(len), Ordering::Relaxed);
+        if !dropped.is_empty() {
+            let bytes: u64 = dropped.iter().map(|d| u64::from(d.frame.len())).sum();
+            self.qlen.fetch_sub(dropped.len() as u32, Ordering::SeqCst);
+            self.backlog.fetch_sub(bytes, Ordering::Relaxed);
+            self.qdisc_drops
+                .fetch_add(dropped.len() as u64, Ordering::Relaxed);
+            for d in dropped {
+                dev.tx_return(d.frame);
+            }
+        }
+        Ok(())
+    }
+
+    /// The grafted `fq_codel`'s parameters, when that is the kind.
+    pub fn qdisc_fq_codel_params(&self) -> Option<crate::fq_codel::FqCodelParams> {
+        self.qdisc.lock().fq.as_ref().map(|fq| fq.params())
+    }
+    /// The grafted `fq_codel`'s xstats and flow-list lengths.
+    pub fn qdisc_fq_codel_stats(&self) -> Option<(crate::fq_codel::FqCodelStats, u32, u32, u32)> {
+        self.qdisc.lock().fq.as_ref().map(|fq| {
+            let (new, old) = fq.flow_list_lens();
+            (fq.stats(), new, old, fq.backlog())
+        })
+    }
+    /// `fq_codel_change` on the grafted instance.
+    pub(crate) fn qdisc_fq_codel_set_params(&self, params: crate::fq_codel::FqCodelParams) {
+        if let Some(fq) = &mut self.qdisc.lock().fq {
+            fq.set_params(params);
+        }
     }
 
     /// The attached qdisc's kind.
@@ -818,6 +902,46 @@ impl TxQueue {
         self.fifo_limit.store(limit, Ordering::SeqCst);
         self.qdisc_handle.store(handle, Ordering::SeqCst);
         self.qdisc_kind.store(kind as u8, Ordering::SeqCst);
+        if kind != QdiscKind::FqCodel {
+            // `fq_codel_destroy`: the flow table goes with the qdisc.
+            self.qdisc.lock().fq = None;
+        }
+    }
+    /// [`Self::qdisc_graft`] for `fq_codel`: allocate the flow table
+    /// (`fq_codel_init`) with `params` and graft it.
+    pub(crate) fn qdisc_graft_fq_codel(
+        &self,
+        dev: Option<&crate::iface::NetIfaceSnapshot>,
+        handle: u32,
+        params: crate::fq_codel::FqCodelParams,
+    ) {
+        // Purge/reset first (the old instance's frames are dropped
+        // and counted), then install the fresh flow table; anything
+        // enqueued into the old instance in between is dropped too.
+        self.qdisc_graft(dev, QdiscKind::FqCodel, handle, params.limit);
+        let stale = {
+            let mut state = self.qdisc.lock();
+            let mut stale = state
+                .fq
+                .as_mut()
+                .map(|fq| fq.take_all())
+                .unwrap_or_default();
+            state.fq = Some(Box::new(crate::fq_codel::FqCodelQueue::new(params)));
+            stale.drain(..).collect::<Vec<_>>()
+        };
+        if !stale.is_empty() {
+            let bytes: u64 = stale.iter().map(|d| u64::from(d.frame.len())).sum();
+            self.qlen.fetch_sub(stale.len() as u32, Ordering::SeqCst);
+            self.backlog.fetch_sub(bytes, Ordering::Relaxed);
+            self.qdisc_drops
+                .fetch_add(stale.len() as u64, Ordering::Relaxed);
+            for d in stale {
+                match dev {
+                    Some(dev) => dev.tx_return(d.frame),
+                    None => drop(d),
+                }
+            }
+        }
     }
     /// `fifo_init` as `pfifo`'s `change`: a new `limit`.
     pub(crate) fn qdisc_set_limit(&self, limit: u32) {
@@ -1071,12 +1195,12 @@ impl TxQueue {
             self.qdisc_maybe_clear_missed();
             return None;
         }
-        let first = self.pfifo_fast_dequeue(&mut state)?;
+        let first = self.qdisc_dequeue_one(&mut state)?;
         let mut rest = VecDeque::new();
         let mut bytelimit = i64::from(self.qdisc_avail_bulklimit()) - i64::from(first.frame.len());
         let mut cnt = 0i64;
         while bytelimit > 0 {
-            let Some(next) = self.pfifo_fast_dequeue(&mut state) else {
+            let Some(next) = self.qdisc_dequeue_one(&mut state) else {
                 break;
             };
             bytelimit -= i64::from(next.frame.len());
@@ -1088,6 +1212,36 @@ impl TxQueue {
         }
         *packets += cnt as u32;
         Some((first, rest))
+    }
+
+    /// One frame from the attached qdisc (`pfifo_fast_dequeue` /
+    /// `fq_codel_dequeue`), with `qlen`/`backlog`/bstats accounted.
+    /// CoDel-dropped frames are counted in `qstats.drops` and freed
+    /// (their pool buffers are not recycled on this path).
+    fn qdisc_dequeue_one(&self, state: &mut QdiscState) -> Option<QdiscSkb> {
+        if self.qdisc_kind() == QdiscKind::FqCodel {
+            let now_ms = narf_scheduler::narf_time::monotonic_ns() / 1_000_000;
+            let fq = state.fq.as_mut()?;
+            let out = fq.dequeue(now_ms, &mut |skb: &mut QdiscSkb| {
+                crate::fq_codel::ecn_mark_ce(skb.frame.payload_mut())
+            });
+            if !out.dropped.is_empty() {
+                let bytes: u64 = out.dropped.iter().map(|d| u64::from(d.frame.len())).sum();
+                self.qlen
+                    .fetch_sub(out.dropped.len() as u32, Ordering::SeqCst);
+                self.backlog.fetch_sub(bytes, Ordering::Relaxed);
+                self.qdisc_drops
+                    .fetch_add(out.dropped.len() as u64, Ordering::Relaxed);
+                drop(out.dropped);
+            }
+            let skb = out.pkt?;
+            self.qlen.fetch_sub(1, Ordering::SeqCst);
+            self.backlog
+                .fetch_sub(u64::from(skb.frame.len()), Ordering::Relaxed);
+            self.bstats_update(skb.frame.len());
+            return Some(skb);
+        }
+        self.pfifo_fast_dequeue(state)
     }
 
     /// `pfifo_fast_dequeue`: band 0 first. Empty bands with a run owed or

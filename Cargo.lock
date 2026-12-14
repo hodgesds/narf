@@ -3837,6 +3837,7 @@ dependencies = [
  "narf-kernel-test",
  "narf-lib",
  "narf-memory",
+ "narf-net-aqm",
  "narf-scheduler",
  "zeroize",
 ]

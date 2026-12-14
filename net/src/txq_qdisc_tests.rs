@@ -1014,6 +1014,122 @@ fn tc_class_pfifo_replace_and_delete() -> TestResult {
 }
 kernel_test_in!("net/txq/tc", tc_class_pfifo_replace_and_delete);
 
+/// `tc qdisc replace dev X parent :1 fq_codel flows 16 quantum 1514`:
+/// grafted on queue 0 with Linux defaults elsewhere, dumped with nested
+/// `TCA_FQ_CODEL_*` options and `TCA_XSTATS`; frames queue while the
+/// queue is stopped and leave in flow order at the wake. Honesty:
+/// `ce_threshold` is refused `-EOPNOTSUPP` (not implemented), a
+/// `flows` change is `-EINVAL` (table allocated at init), a `target`
+/// change applies. Overlimit sheds from the longest flow: the sender
+/// still succeeds (`NET_XMIT_CN`) and `drop_overlimit` counts it.
+fn tc_class_fq_codel_replace_change_and_datapath() -> TestResult {
+    let _inline = InlineTxAction::new();
+    let (nic, name, ifindex) = mq_device();
+    let mut opt = Vec::new();
+    opt.extend(nla(5, &16u32.to_ne_bytes())); // TCA_FQ_CODEL_FLOWS
+    opt.extend(nla(6, &1514u32.to_ne_bytes())); // TCA_FQ_CODEL_QUANTUM
+    let r = tc(
+        RTM_NEWQDISC,
+        F_CREATE | F_REPLACE,
+        ifindex,
+        0,
+        1,
+        "fq_codel",
+        Some(&opt),
+    );
+    let q0 = nic.queues[0].clone();
+    let (kind, handle, params) = (
+        q0.qdisc_kind(),
+        q0.qdisc_handle(),
+        q0.qdisc_fq_codel_params(),
+    );
+    let tree = qdiscs(ifindex);
+    let msgs =
+        crate::netlink_route::build_dump(&nl_msg(RTM_GETQDISC, F_REQUEST | F_DUMP, &[0u8; 20]));
+    let fq_msg = msgs.iter().find(|m| {
+        m.len() >= 36
+            && u32::from_ne_bytes([m[20], m[21], m[22], m[23]]) == ifindex
+            && u32::from_ne_bytes([m[28], m[29], m[30], m[31]]) == 1
+    });
+    let dumped_opts = fq_msg.and_then(|m| attr(m, 2)).unwrap_or_default();
+    let dumped_xstats = fq_msg.and_then(|m| attr(m, 4)).unwrap_or_default();
+    // ce_threshold on another class: refused, nothing grafted.
+    let mut ce_opt = Vec::new();
+    ce_opt.extend(nla(7, &1000u32.to_ne_bytes())); // TCA_FQ_CODEL_CE_THRESHOLD
+    let ce = tc(
+        RTM_NEWQDISC,
+        F_CREATE | F_REPLACE,
+        ifindex,
+        0,
+        2,
+        "fq_codel",
+        Some(&ce_opt),
+    );
+    let q1_kind = nic.queues[1].qdisc_kind();
+    // Change: target applies, flows does not.
+    let mut target_opt = Vec::new();
+    target_opt.extend(nla(1, &3000u32.to_ne_bytes())); // TARGET 3ms
+    let ch_target = tc(
+        RTM_NEWQDISC,
+        0,
+        ifindex,
+        handle,
+        1,
+        "fq_codel",
+        Some(&target_opt),
+    );
+    let mut flows_opt = Vec::new();
+    flows_opt.extend(nla(5, &32u32.to_ne_bytes()));
+    let ch_flows = tc(
+        RTM_NEWQDISC,
+        0,
+        ifindex,
+        handle,
+        1,
+        "fq_codel",
+        Some(&flows_opt),
+    );
+    let target_after = q0.qdisc_fq_codel_params().map(|p| p.target_us);
+    // Datapath: stopped queue holds frames; wake drains in order.
+    q0.stop();
+    let dev = iface::lookup(&name).expect("registered");
+    let sent = [send(&dev, 4, 0), send(&dev, 8, 0), send(&dev, 12, 0)];
+    let held = q0.qdisc_stats();
+    let _ = q0.wake();
+    q0.run_wakeups();
+    let posted: Vec<u8> = nic
+        .posted
+        .lock()
+        .iter()
+        .filter(|(q, _)| *q == 0)
+        .map(|(_, tag)| *tag)
+        .collect();
+    iface::unregister(&name);
+    kt_assert_eq!(r, 0);
+    kt_assert!(kind == QdiscKind::FqCodel);
+    let params = params.expect("fq_codel params");
+    kt_assert!(params.flows == 16 && params.quantum == 1514);
+    kt_assert!(params.limit == 10240 && params.target_us == 5000 && params.ecn);
+    kt_assert!(tree.contains(&(s("fq_codel"), handle, 1, 1)));
+    // Nested options carry TARGET=5000 first; xstats is the 40-byte
+    // tc_fq_codel_xstats with type 0.
+    kt_assert!(dumped_opts.len() >= 8 && dumped_opts[4..8] == 5000u32.to_ne_bytes());
+    kt_assert!(dumped_xstats.len() == 40 && dumped_xstats[..4] == [0, 0, 0, 0]);
+    kt_assert_eq!(ce, 95, "ce_threshold was not refused EOPNOTSUPP");
+    kt_assert!(
+        q1_kind == QdiscKind::PfifoFast,
+        "refused graft left fq_codel"
+    );
+    kt_assert_eq!(ch_target, 0);
+    kt_assert_eq!(target_after, Some(3000));
+    kt_assert_eq!(ch_flows, 22, "flows change was not refused EINVAL");
+    kt_assert_eq!(sent, [Ok(()), Ok(()), Ok(())]);
+    kt_assert!(held.qlen == 3 && held.drops == 0);
+    kt_assert_eq!(posted, alloc::vec![4, 8, 12]);
+    TestResult::Pass
+}
+kernel_test_in!("net/txq/tc", tc_class_fq_codel_replace_change_and_datapath);
+
 /// `tc qdisc replace dev X root mq` makes a new `mq` with fresh default
 /// children under its handle; deleting it brings the default tree back
 /// (`attach_default_qdiscs`), whose root then cannot be deleted. The
