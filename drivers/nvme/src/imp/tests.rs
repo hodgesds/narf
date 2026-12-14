@@ -1521,11 +1521,15 @@ fn smoke_admin_identify_controller_data_parse() -> TestResult {
         acl: 3,
         aerl: 3,
         frmw: 0x02,
-        npss: 0,
+        npss: 4,
+        apsta: 1,
+        sanicap: 0x3,
+        anatt: 0,
+        anacap: 0,
         sqes: 0x66, // min=6, max=6
         cqes: 0x44,
-        maxcmd: 0,
         nn: 1,
+        oncs: 0x000c,
     };
     let buf = encode_identify_controller(&d);
     let back = match IdentifyControllerData::parse(&buf) {
@@ -1549,6 +1553,40 @@ fn smoke_admin_identify_controller_data_parse() -> TestResult {
     }
     if &back.mn[..4] != b"QEMU" {
         return TestResult::Fail("mn prefix mismatch");
+    }
+    if back.npss != 4 || !back.supports_apst() || !back.supports_sanitize() || back.supports_ana() {
+        return TestResult::Fail("npss/apsta/sanicap/anacap round-trip mismatch");
+    }
+    // Literal wire fixture at Linux nvme_id_ctrl offsets, independent of
+    // encode_identify_controller: a round-trip alone cannot catch a
+    // shared wrong offset (oacs was read at 260, npss at 295).
+    let mut raw = [0u8; 4096];
+    raw[256..258].copy_from_slice(&0x0002u16.to_le_bytes()); // oacs: Format
+    raw[258] = 7; // acl
+    raw[259] = 3; // aerl
+    raw[260] = 0x11; // frmw
+    raw[263] = 4; // npss
+    raw[265] = 1; // apsta
+    raw[328..332].copy_from_slice(&0x2u32.to_le_bytes()); // sanicap: block erase
+    raw[343] = 0x1f; // anacap
+    raw[516..520].copy_from_slice(&2u32.to_le_bytes()); // nn
+    raw[520..522].copy_from_slice(&0x000cu16.to_le_bytes()); // oncs
+    let lit = match IdentifyControllerData::parse(&raw) {
+        Some(b) => b,
+        None => return TestResult::Fail("literal parse returned None"),
+    };
+    if lit.oacs != 2
+        || lit.acl != 7
+        || lit.aerl != 3
+        || lit.frmw != 0x11
+        || lit.npss != 4
+        || !lit.supports_apst()
+        || !lit.supports_sanitize()
+        || !lit.supports_ana()
+        || lit.nn != 2
+        || lit.oncs != 0xc
+    {
+        return TestResult::Fail("literal nvme_id_ctrl offsets mismatch");
     }
     TestResult::Pass
 }
