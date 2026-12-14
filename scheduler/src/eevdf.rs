@@ -207,6 +207,14 @@ fn candidate(row: &SchedRow) -> bool {
 }
 
 impl Scheduler for EevdfScheduler {
+    /// Periodic balance, shared with the class policy: RT push/pull and
+    /// fair load balance on the tick (Linux `scheduler_tick` runs both
+    /// from the fair and RT classes alike). Without this the boot-default
+    /// policy had no periodic balance at all — only idle steal.
+    fn on_tick(&self, ctx: &CpuSchedContext, queue: &RunQueue<'_>) {
+        crate::policy::periodic_balance_tick(ctx, queue);
+    }
+
     fn wakeup_preemption(&self, ctx: &CpuSchedContext, queue: &RunQueue<'_>) -> WakePreemption {
         let mut fair = FairWake::new(ctx);
         for row in queue.iter_sched() {

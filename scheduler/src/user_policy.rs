@@ -475,6 +475,14 @@ fn publish_with_control(
     if let Some(cell) = control.cell.lock().upgrade() {
         cell.user_rt
             .store(config.policy.needs_authority(), Ordering::Release);
+        cell.rt_priority.store(
+            if config.policy.is_realtime() {
+                config.rt_priority as i8
+            } else {
+                0
+            },
+            Ordering::Release,
+        );
         cell.direct_eligible.store(false, Ordering::Release);
     }
     GENERATION.fetch_add(1, Ordering::Release);
@@ -550,6 +558,14 @@ pub(crate) fn bind(user: &UserSlot, cell: &Arc<crate::WakeCell>) {
     let desired = user.control.desired.lock();
     cell.user_rt
         .store(desired.config.policy.needs_authority(), Ordering::Release);
+    cell.rt_priority.store(
+        if desired.config.policy.is_realtime() {
+            desired.config.rt_priority as i8
+        } else {
+            0
+        },
+        Ordering::Release,
+    );
     *user.control.cell.lock() = Arc::downgrade(cell);
 }
 

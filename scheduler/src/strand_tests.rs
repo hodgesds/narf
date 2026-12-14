@@ -2951,3 +2951,127 @@ kernel_test_in!(
     "scheduler/strand",
     smoke_scheduler_empty_cpu_runs_raised_timer_softirq
 );
+
+/// RT placement and steal are priority-aware (tracker #3711 defect 3):
+/// CPU0 running RT99 and CPU1 running fair work place a waking RT50 on
+/// CPU1 (a busy fair CPU, not only an idle sibling); an idle CPU beats a
+/// fair one, an unknown current is never chosen, and no CPU running a
+/// stronger-or-equal RT task is chosen. A steal from a queue holding
+/// [idle, RT99] takes the RT99, even cache-hot under
+/// `migration_cost_ns = -1`, which blocks every non-RT migration.
+fn smoke_scheduler_rt_placement_and_steal_priority() -> TestResult {
+    use crate::priority::{Priority, SchedClass};
+    use crate::CurrentPriority::{Idle, Known, Unknown};
+
+    let rt50 = Priority(-50);
+    let place = |candidates: &[(usize, crate::CurrentPriority)]| {
+        crate::lowest_priority_cpu(candidates.iter().copied(), SchedClass::Realtime, rt50)
+    };
+    // The fixture: CPU0 RT99, waking RT50, CPU1 fair -> CPU1.
+    if place(&[
+        (0, Known(SchedClass::Realtime, Priority(-99))),
+        (1, Known(SchedClass::Default, Priority::NORMAL)),
+    ]) != Some(1)
+    {
+        return TestResult::Fail("RT50 was not placed on the fair CPU over the RT99 CPU");
+    }
+    if place(&[(1, Known(SchedClass::Default, Priority::NORMAL)), (2, Idle)]) != Some(2) {
+        return TestResult::Fail("an idle CPU was not preferred over a fair CPU for RT50");
+    }
+    if place(&[(1, Unknown), (2, Known(SchedClass::Batch, Priority(5)))]) != Some(2) {
+        return TestResult::Fail("an unknown current was chosen over a known weaker CPU");
+    }
+    if place(&[
+        (1, Known(SchedClass::Realtime, Priority(-60))),
+        (2, Known(SchedClass::Realtime, Priority(-50))),
+    ])
+    .is_some()
+    {
+        return TestResult::Fail("RT50 was placed on a stronger-or-equal RT CPU");
+    }
+    if !crate::priority_blocked_by(
+        SchedClass::Realtime,
+        rt50,
+        Known(SchedClass::Realtime, Priority(-99)),
+    ) || crate::priority_blocked_by(
+        SchedClass::Realtime,
+        rt50,
+        Known(SchedClass::Default, Priority::NORMAL),
+    ) {
+        return TestResult::Fail("RT blocked-by classification is wrong");
+    }
+    // A DL current outranks every RT task: RT50 is blocked by it and is
+    // never placed on its CPU while a fair CPU is allowed.
+    if !crate::priority_blocked_by(
+        SchedClass::Realtime,
+        rt50,
+        Known(SchedClass::Deadline, Priority(0)),
+    ) || place(&[
+        (0, Known(SchedClass::Deadline, Priority(0))),
+        (1, Known(SchedClass::Default, Priority::NORMAL)),
+    ]) != Some(1)
+    {
+        return TestResult::Fail("RT50 was not blocked by / placed off a DL CPU");
+    }
+    // Within the deadline class a thief takes the earliest absolute
+    // deadline (EDF), not the lower vruntime.
+    let dl_key = |deadline: u64, vruntime: u64| crate::StealKey {
+        tier: 2,
+        class: SchedClass::Deadline,
+        priority: Priority(0),
+        vruntime,
+        rt_order: 0,
+        deadline: Some(deadline),
+    };
+    if !crate::steal_better(dl_key(10, 999), dl_key(20, 1))
+        || crate::steal_better(dl_key(20, 1), dl_key(10, 999))
+    {
+        return TestResult::Fail("DL steal order is not earliest-deadline-first");
+    }
+
+    // Steal fixture: victim queue [idle, RT99], both just ran, every
+    // non-RT task cache-hot. The thief must take the RT99.
+    reset_probes();
+    let _restore = TunablesGuard;
+    crate::tunables::set_migration_cost_ns(u32::MAX);
+    let Some(stuck) = StuckCpu::claim() else {
+        return TestResult::Skip("every CPU index has been online");
+    };
+    let me = narf_lib::percpu::current_cpu();
+    let victim = stuck.0;
+    let now = narf_time::now_cycles();
+    for (slot, class, priority) in [
+        (0usize, SchedClass::Idle, Priority::NORMAL),
+        (1, SchedClass::Realtime, Priority(-99)),
+    ] {
+        let Some(mut task) = take_probe_here(slot, 0, None) else {
+            stuck.release();
+            return TestResult::Fail("could not build the steal fixture probes");
+        };
+        task.spec.class = class;
+        task.spec.priority = priority;
+        task.awake.cpu.store(victim as u32, Ordering::Release);
+        task.awake.last_run_cycles.store(now, Ordering::Release);
+        crate::note_runnable_peer(victim as u32, task.id.raw());
+        crate::READY[victim]
+            .lock()
+            .as_mut()
+            .expect("queue")
+            .push_back(task);
+    }
+    stuck.pass_scheduling_point();
+    let pulled = pull(victim, me);
+    crate::poll_one_round();
+    let ran = (polls(0), polls(1));
+    let left = ready_len(victim);
+    stuck.release();
+    reset_probes();
+    if !pulled || ran != (0, 1) || left != 1 {
+        return TestResult::Fail("steal from [idle, RT99] did not take the cache-hot RT99");
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "scheduler/strand",
+    smoke_scheduler_rt_placement_and_steal_priority
+);
