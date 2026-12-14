@@ -3716,3 +3716,135 @@ kernel_test_in!(
     "drivers/storage/sdhci/fixture",
     fixture_emmc_rpmb_out_of_range
 );
+
+/// IRQ-driven completion (#3565): with signal enables unmasked,
+/// status the handler latched (hardware already cleared by the
+/// handler) completes the core's waits exactly once, data-phase
+/// bits latched during the command wait survive for their own
+/// waiter, error status rides along with the summary bit, and
+/// stale latched status is dropped by the command-issue clear.
+/// A real block read still works with signalling on (the fixture
+/// raises hardware bits; the waiter consumes either source).
+fn fixture_sdhci_irq_latched_completion() -> TestResult {
+    let (transport, saved) = install(partitioned_image());
+    let result = (|| {
+        identify_and_publish()?;
+        let ctrl = probed_sdhci().ok_or("no controller")?;
+        ctrl.enable_irq_completion();
+        if transport.reg16(REG_NORMAL_INT_SIGNAL_EN) != NIS_SIGNAL_MASK
+            || transport.reg16(REG_ERROR_INT_SIGNAL_EN) != EIS_SIGNAL_MASK
+        {
+            return Err("signal enables not unmasked to the handled mask");
+        }
+        if NIS_SIGNAL_MASK & (1 << 8) != 0 {
+            return Err("card-interrupt level source must stay masked");
+        }
+        // Handler delivery: command complete + buffer ready
+        // latched together, hardware status already cleared.
+        let state = ctrl.irq_state();
+        if !state.latch(NIS_CMD_COMPLETE | NIS_BUFFER_READ_READY, 0) {
+            return Err("latch of pending status must report handled");
+        }
+        if state.latch(0, 0) {
+            return Err("empty latch must report not handled");
+        }
+        let (nis, _) = ctrl
+            .wait_status(NIS_CMD_COMPLETE | NIS_ERROR, 1_000)
+            .ok_or("latched cmd-complete did not complete the wait")?;
+        if nis != NIS_CMD_COMPLETE {
+            return Err("command wait consumed the wrong bits");
+        }
+        let (nis, _) = ctrl
+            .wait_status(NIS_BUFFER_READ_READY | NIS_ERROR, 1_000)
+            .ok_or("latched buffer-ready was lost")?;
+        if nis != NIS_BUFFER_READ_READY {
+            return Err("buffer wait consumed the wrong bits");
+        }
+        if ctrl.wait_status(NIS_CMD_COMPLETE | NIS_ERROR, 1).is_some() {
+            return Err("consumed status completed a second wait");
+        }
+        // Error summary carries the handler's error status.
+        state.latch(NIS_ERROR, EIS_ADMA_ERROR);
+        let (nis, eis) = ctrl
+            .wait_status(NIS_TRANSFER_COMPLETE | NIS_ERROR, 1_000)
+            .ok_or("latched error did not complete the wait")?;
+        if nis & NIS_ERROR == 0 || eis != EIS_ADMA_ERROR {
+            return Err("latched error status mismatch");
+        }
+        // Stale status must not complete the next command.
+        state.latch(NIS_TRANSFER_COMPLETE, 0);
+        ctrl.clear_status();
+        if ctrl
+            .wait_status(NIS_TRANSFER_COMPLETE | NIS_ERROR, 1)
+            .is_some()
+        {
+            return Err("stale latched status survived the clear");
+        }
+        if state.deliveries() != 3 {
+            return Err("delivery count mismatch");
+        }
+        // PM mask/restore round-trip keeps the bound line armed.
+        ctrl.mask_signal_enables();
+        if transport.reg16(REG_NORMAL_INT_SIGNAL_EN) != 0 {
+            return Err("signal enables not masked for suspend");
+        }
+        ctrl.restore_interrupt_enables();
+        if transport.reg16(REG_NORMAL_INT_SIGNAL_EN) != NIS_SIGNAL_MASK {
+            return Err("signal enables not restored on resume");
+        }
+        // End to end with signalling on.
+        let mut block = [0u8; 512];
+        ctrl.read_block(0, &mut block)
+            .map_err(|_| "read_block with IRQ signalling failed")?;
+        Ok(())
+    })();
+    restore(saved);
+    match result {
+        Ok(()) => TestResult::Pass,
+        Err(m) => TestResult::Fail(m),
+    }
+}
+kernel_test_in!(
+    "drivers/storage/sdhci/fixture",
+    fixture_sdhci_irq_latched_completion
+);
+
+/// DT DMA window (#3565): the Pi 4 EMMC2 `dma-ranges` shape
+/// (CPU `[0, 1 GiB)` at bus offset `0xc0000000`) translates
+/// in-window buffers, refuses out-of-window ones, and bounds
+/// allocation by the window end; PIO-only and unplaceable
+/// windows refuse engine admission instead of programming an
+/// address the device cannot reach.
+fn fixture_sdhci_dma_window_constraint() -> TestResult {
+    let window = narf_firmware_fdt::DmaRange {
+        bus_addr: 0xC000_0000,
+        cpu_addr: 0,
+        size: 0x4000_0000,
+    };
+    if window.translate_cpu(0x1000, 512) != Some(0xC000_1000)
+        || window.translate_cpu(0x3FFF_FE00, 512) != Some(0xFFFF_FE00)
+        || window.translate_cpu(0x4000_0000, 512).is_some()
+        || window.translate_cpu(0x3FFF_FF00, 512).is_some()
+        || window.cpu_end_mask() != 0x3FFF_FFFF
+    {
+        return TestResult::Fail("dma-ranges window translation mismatch");
+    }
+    if DmaEngine::new(DmaMode::Sdma, DmaConstraint::PioOnly).is_ok() {
+        return TestResult::Fail("PIO-only host admitted a DMA engine");
+    }
+    // A window no allocation can land in (CPU base past the
+    // mode's 32-bit mask) must refuse, not translate loosely.
+    let unplaceable = narf_firmware_fdt::DmaRange {
+        bus_addr: 0xC000_0000,
+        cpu_addr: 0x10_0000_0000,
+        size: 0x4000_0000,
+    };
+    if DmaEngine::new(DmaMode::Sdma, DmaConstraint::Window(unplaceable)).is_ok() {
+        return TestResult::Fail("unplaceable DMA window admitted an engine");
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "drivers/storage/sdhci/fixture",
+    fixture_sdhci_dma_window_constraint
+);
