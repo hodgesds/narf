@@ -2261,12 +2261,26 @@ impl Xhci {
         unsafe { narf_bus::msi::enable(&cfg) }.map_err(|_| XhciError::NoMemory)?;
         Ok(v)
     }
+    /// aarch64 MSI: only through a host-bridge-internal MSI
+    /// controller (BCM2711 `brcmstb`, Pi 4 VL805). Without one
+    /// probed, `msi_alloc` refuses and INTx/polling follows; the
+    /// GIC ITS doorbell path is not wired here.
     #[cfg(not(target_arch = "x86_64"))]
-    fn try_enable_msi(
-        _cap: &Cap<BusDeviceCap, Write>,
-        _device: &BusDevice,
-    ) -> Result<u8, XhciError> {
-        Err(XhciError::NoMemory)
+    fn try_enable_msi(cap: &Cap<BusDeviceCap, Write>, device: &BusDevice) -> Result<u8, XhciError> {
+        let mut cfg = narf_bus::msi::enable_msi(cap, device, 1).map_err(|_| XhciError::NoMemory)?;
+        let alloc = narf_bus::brcmstb::msi_alloc().ok_or(XhciError::NoMemory)?;
+        narf_interrupts::install_handler(alloc.vector, xhci_isr);
+        // SAFETY: cfg exclusively owned via the cap; handler
+        // installed above; message programmed before MSI Enable.
+        let programmed =
+            unsafe { narf_bus::msi::program_msi_message(&mut cfg, alloc.addr, alloc.data) };
+        if programmed.is_err() {
+            narf_bus::brcmstb::msi_free(alloc.hwirq);
+            return Err(XhciError::NoMemory);
+        }
+        // SAFETY: same cfg, still exclusively owned.
+        unsafe { narf_bus::msi::enable(&cfg) }.map_err(|_| XhciError::NoMemory)?;
+        Ok(alloc.vector)
     }
 
     /// Legacy INTx fallback: read PCI INTERRUPT_PIN, look up the
@@ -2344,9 +2358,35 @@ impl Xhci {
         }
         Some(v)
     }
+    /// aarch64 INTx: route the pin through the host bridge's DT
+    /// `interrupt-map` (BCM2711 maps pin A to a GIC SPI) and
+    /// unmask it. The line is kept for the kernel's lifetime.
     #[cfg(not(target_arch = "x86_64"))]
-    fn try_install_intx(_cap: &Cap<BusDeviceCap, Write>, _device: &BusDevice) -> Option<u8> {
-        None
+    fn try_install_intx(cap: &Cap<BusDeviceCap, Write>, device: &BusDevice) -> Option<u8> {
+        fn intx_isr(_cookie: u64) -> narf_interrupts::dispatch::IrqStatus {
+            xhci_isr();
+            narf_interrupts::dispatch::IrqStatus::Handled
+        }
+        static INTX_LINES: IrqSafeSpinLock<Vec<narf_interrupts::shared_intx::SharedLine>> =
+            IrqSafeSpinLock::new(Vec::new());
+        let pin = narf_bus::pci::read_intx_pin(cap, device).ok()?;
+        if pin == 0 || pin > 4 {
+            return None;
+        }
+        let addr = match device.kind {
+            narf_bus::BusKind::Pcie { addr, .. } => addr,
+            _ => return None,
+        };
+        let devfn = (addr.device << 3) | addr.function;
+        // SAFETY: GIC init precedes PCI probes; intx_isr services
+        // every registered controller and quiesces IMAN.IP.
+        let line = unsafe {
+            narf_bus::brcmstb::request_intx(addr.bus, devfn, pin, "xhci-intx", 0, intx_isr)
+        }
+        .ok()?;
+        let vector = line.vector();
+        INTX_LINES.lock().push(line);
+        Some(vector)
     }
 
     pub fn version(&self) -> u16 {

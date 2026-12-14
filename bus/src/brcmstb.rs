@@ -39,15 +39,20 @@
 //! inbound windows, SCB size, bridge class code, outbound windows,
 //! little-endian inbound, PERST# deassert, link-up poll.
 //!
+//! The internal MSI controller (`brcm_pcie_enable_msi`,
+//! `PCIE_MISC_MSI_*`, INTR2) is programmed at probe and the node's
+//! MSI interrupt (index 1, `interrupt-names = "pcie", "msi"`; both
+//! name the same GIC SPI on BCM2711) is bound unmasked: the chained
+//! handler reads INTR2 status, acks each bit (`brcm_msi_ack_irq`)
+//! and dispatches the vector [`msi_alloc`] handed the downstream
+//! driver, which programs its MSI capability with the composed
+//! message. Multi-message MSI is not offered (Linux: "Multi MSI is
+//! supported by the controller, but not by this driver") and MSI-X
+//! is not in the hardware. Downstream INTx routing goes through
+//! the node's `interrupt-map` ([`request_intx`]); the BCM2711 DT
+//! maps only pin A, so pins B-D refuse rather than invent SPIs.
+//!
 //! Deliberately not in this slice (remainder on #3565):
-//! - The internal MSI controller (`brcm_pcie_enable_msi`,
-//!   `PCIE_MISC_MSI_*`, INTR2). The node's own interrupt resolves
-//!   through its interrupt-parent chain and is bound to a dispatch
-//!   vector with `IRQF_NO_AUTOEN` (masked until the MSI controller
-//!   slice can quiesce it); downstream INTx routing through the
-//!   node's `interrupt-map` is `of_irq::pci_intx`, fixture-pinned
-//!   on the raspi4b shape. Downstream drivers still poll or use
-//!   whatever they already use.
 //! - SSC (`brcm,enable-ssc` MDIO sequence; parsed, not applied —
 //!   Linux treats SSC failure as non-fatal), clkreq/L1SS policy
 //!   (`brcm_config_clkreq`), ASPM advertisement, link-speed cap
@@ -121,6 +126,14 @@ const MEM_WIN_HI: u64 = 0x4010;
 /// `PCIE_MISC_RC_BAR1_CONFIG_LO`; BAR stride 8 (BAR1/2/3).
 const RC_BAR_CONFIG_LO: u64 = 0x402c;
 const RC_BAR_CONFIG_LO_SIZE_MASK: u32 = 0x1f;
+/// `PCIE_MISC_MSI_BAR_CONFIG_LO`.
+const MSI_BAR_CONFIG_LO: u64 = 0x4044;
+/// `PCIE_MISC_MSI_BAR_CONFIG_HI`.
+const MSI_BAR_CONFIG_HI: u64 = 0x4048;
+/// `PCIE_MISC_MSI_DATA_CONFIG`.
+const MSI_DATA_CONFIG: u64 = 0x404c;
+const MSI_DATA_CONFIG_VAL_32: u32 = 0xffe0_6540;
+const MSI_DATA_CONFIG_VAL_8: u32 = 0xfff8_6540;
 /// `PCIE_MISC_PCIE_STATUS`.
 const PCIE_STATUS: u64 = 0x4068;
 const STATUS_PHYLINKUP: u32 = 0x10;
@@ -135,6 +148,28 @@ const MEM_WIN_BASE_HI: u64 = 0x4080;
 /// `PCIE_MISC_CPU_2_PCIE_MEM_WIN0_LIMIT_HI`; window stride 8.
 const MEM_WIN_LIMIT_HI: u64 = 0x4084;
 const WIN_HI_MASK: u32 = 0xff;
+/// `PCIE_MISC_REVISION`.
+const MISC_REVISION: u64 = 0x406c;
+/// `BRCM_PCIE_HW_REV_33`: at/above it MSIs have their own INTR2
+/// block (32 vectors); below, 8 vectors in bits 31:24 of the
+/// shared INTR2_CPU block.
+const HW_REV_33: u32 = 0x0303;
+/// `PCIE_INTR2_CPU_BASE` (legacy MSI block).
+const INTR2_CPU_BASE: u64 = 0x4300;
+/// `PCIE_MSI_INTR2_BASE` (non-legacy MSI block).
+const MSI_INTR2_BASE: u64 = 0x4500;
+/// Offsets from either INTR2 base (`MSI_INT_*`).
+const MSI_INT_STATUS: u64 = 0x00;
+const MSI_INT_CLR: u64 = 0x08;
+const MSI_INT_MASK_SET: u64 = 0x10;
+const MSI_INT_MASK_CLR: u64 = 0x14;
+/// `BRCM_INT_PCI_MSI_NR` / `BRCM_INT_PCI_MSI_LEGACY_NR`.
+pub const MSI_VECTORS: u8 = 32;
+const MSI_LEGACY_VECTORS: u8 = 8;
+const MSI_LEGACY_SHIFT: u32 = 24;
+/// `BRCM_MSI_TARGET_ADDR_LT_4GB` / `_GT_4GB`.
+const MSI_TARGET_LT_4GB: u64 = 0x0_ffff_fffc;
+const MSI_TARGET_GT_4GB: u64 = 0xf_ffff_fffc;
 /// `PCIE_HARD_DEBUG` (generic offsets table).
 const HARD_DEBUG: u64 = 0x4204;
 const HARD_DEBUG_SERDES_IDDQ: u32 = 0x0800_0000;
@@ -795,23 +830,275 @@ pub fn enumerate<R: Regs>(regs: &mut R, host: &Host) -> Vec<BusDevice> {
     devices
 }
 
+// ── Internal MSI controller (`brcm_pcie_enable_msi`) ──────────────
+
+/// Which INTR2 block this silicon has (Linux `msi->legacy`,
+/// `msi->legacy_shift`, `msi->nr`).
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub struct MsiLayout {
+    pub intr_base: u64,
+    pub shift: u32,
+    pub vectors: u8,
+    pub data_config: u32,
+}
+
+impl MsiLayout {
+    pub fn for_revision(revision: u32) -> Self {
+        if revision < HW_REV_33 {
+            Self {
+                intr_base: INTR2_CPU_BASE,
+                shift: MSI_LEGACY_SHIFT,
+                vectors: MSI_LEGACY_VECTORS,
+                data_config: MSI_DATA_CONFIG_VAL_8,
+            }
+        } else {
+            Self {
+                intr_base: MSI_INTR2_BASE,
+                shift: 0,
+                vectors: MSI_VECTORS,
+                data_config: MSI_DATA_CONFIG_VAL_32,
+            }
+        }
+    }
+
+    /// Status/mask bit mask of every MSI vector.
+    pub fn mask(self) -> u32 {
+        if self.vectors >= 32 {
+            u32::MAX
+        } else {
+            ((1u32 << self.vectors) - 1) << self.shift
+        }
+    }
+
+    fn bit(self, hwirq: u8) -> Option<u32> {
+        (hwirq < self.vectors).then(|| 1u32 << (self.shift + u32::from(hwirq)))
+    }
+}
+
+/// MSI target address selection from `brcm_pcie_setup`: prefer the
+/// 32-bit-addressable target when the inbound viewport is above
+/// 4 GiB or ends below it, else the >4 GiB target.
+pub fn msi_target_addr(inbound: Inbound) -> u64 {
+    const SZ_4G: u64 = 1 << 32;
+    if inbound.pci_offset >= SZ_4G
+        || inbound
+            .viewport
+            .checked_add(inbound.pci_offset)
+            .is_some_and(|end| end < SZ_4G)
+    {
+        MSI_TARGET_LT_4GB
+    } else {
+        MSI_TARGET_GT_4GB
+    }
+}
+
+/// `brcm_msi_set_regs`: unmask and clear every MSI bit, program
+/// the target BAR (bit 0 repurposed as MSI enable) and the data
+/// config (`0xffe0`: low 5 data bits are the hwirq, `0x6540` the
+/// fixed data pattern).
+pub fn enable_msi_regs<R: Regs>(regs: &mut R, host: &Host) -> MsiLayout {
+    let layout = MsiLayout::for_revision(regs.read32(MISC_REVISION));
+    regs.write32(layout.intr_base + MSI_INT_MASK_CLR, layout.mask());
+    regs.write32(layout.intr_base + MSI_INT_CLR, layout.mask());
+    let target = msi_target_addr(host.inbound);
+    regs.write32(MSI_BAR_CONFIG_LO, target as u32 | 1);
+    regs.write32(MSI_BAR_CONFIG_HI, (target >> 32) as u32);
+    regs.write32(MSI_DATA_CONFIG, layout.data_config);
+    layout
+}
+
+/// `brcm_msi_compose_msi_msg`: the message a downstream function
+/// writes to its MSI capability for `hwirq`.
+pub fn compose_msi_msg(target: u64, hwirq: u8) -> (u64, u32) {
+    (target, 0x6540 | u32::from(hwirq))
+}
+
+/// `brcm_msi_ack_irq`.
+pub fn msi_ack<R: Regs>(regs: &mut R, layout: MsiLayout, hwirq: u8) {
+    if let Some(bit) = layout.bit(hwirq) {
+        regs.write32(layout.intr_base + MSI_INT_CLR, bit);
+    }
+}
+
+/// Mask/unmask one MSI vector at the controller
+/// (`MSI_INT_MASK_SET`/`_CLR`). Linux normally masks at the
+/// endpoint (`pci_msi_mask_irq`); this is the controller-side
+/// quiesce used when a vector is freed.
+pub fn msi_set_masked<R: Regs>(regs: &mut R, layout: MsiLayout, hwirq: u8, masked: bool) {
+    if let Some(bit) = layout.bit(hwirq) {
+        let offset = if masked {
+            MSI_INT_MASK_SET
+        } else {
+            MSI_INT_MASK_CLR
+        };
+        regs.write32(layout.intr_base + offset, bit);
+    }
+}
+
+/// Pending hwirqs from INTR2 status, in bit order (the ISR's
+/// `for_each_set_bit` over `status & intr_legacy_mask`).
+pub fn msi_pending<R: Regs>(regs: &mut R, layout: MsiLayout) -> u32 {
+    (regs.read32(layout.intr_base + MSI_INT_STATUS) & layout.mask()) >> layout.shift
+}
+
+/// One allocated MSI vector: program `addr`/`data` into the
+/// function's MSI capability and install the handler on `vector`
+/// before enabling MSI at the endpoint.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub struct MsiAlloc {
+    pub hwirq: u8,
+    pub vector: u8,
+    pub addr: u64,
+    pub data: u32,
+}
+
+#[derive(Debug)]
+struct MsiState {
+    va: u64,
+    layout: MsiLayout,
+    target: u64,
+    used: u32,
+    vectors: [Option<u8>; MSI_VECTORS as usize],
+}
+
+static MSI_STATE: narf_lib::sync::IrqSafeSpinLock<Option<MsiState>> =
+    narf_lib::sync::IrqSafeSpinLock::new(None);
+
+/// Boot DTB + host domain, kept so [`request_intx`] can follow
+/// the host bridge's `interrupt-map` after probe.
+static HOST_DT: narf_lib::sync::IrqSafeSpinLock<Option<(&'static [u8], u16)>> =
+    narf_lib::sync::IrqSafeSpinLock::new(None);
+
+/// `brcm_msi_alloc`: first free hwirq, with a dispatch vector
+/// reserved for its delivery. `None` before probe or when every
+/// vector is taken.
+pub fn msi_alloc() -> Option<MsiAlloc> {
+    let mut guard = MSI_STATE.lock();
+    let state = guard.as_mut()?;
+    let hwirq = (0..state.layout.vectors).find(|h| state.used & (1u32 << h) == 0)?;
+    let vector = narf_interrupts::vector::alloc().ok()?;
+    state.used |= 1u32 << hwirq;
+    state.vectors[hwirq as usize] = Some(vector);
+    let (addr, data) = compose_msi_msg(state.target, hwirq);
+    Some(MsiAlloc {
+        hwirq,
+        vector,
+        addr,
+        data,
+    })
+}
+
+/// `brcm_msi_free`, plus controller-side masking so a stale
+/// endpoint message cannot re-fire a recycled hwirq.
+pub fn msi_free(hwirq: u8) {
+    let vector = {
+        let mut guard = MSI_STATE.lock();
+        let Some(state) = guard.as_mut() else { return };
+        if hwirq >= state.layout.vectors || state.used & (1u32 << hwirq) == 0 {
+            return;
+        }
+        let mut regs = MmioRegs { va: state.va };
+        msi_set_masked(&mut regs, state.layout, hwirq, true);
+        msi_ack(&mut regs, state.layout, hwirq);
+        state.used &= !(1u32 << hwirq);
+        state.vectors[hwirq as usize].take()
+    };
+    if let Some(vector) = vector {
+        // The caller removed its handler before freeing (it owns
+        // the name/cookie it installed with).
+        let _ = narf_interrupts::vector::free(vector);
+    }
+}
+
+/// Resolve a downstream function's INTx pin through the host
+/// bridge's `interrupt-map` to a GIC SPI: `(INTID, level)`.
+/// `None` when the DT maps no such pin (BCM2711 maps only pin A).
+pub fn resolve_intx(blob: &[u8], domain: u16, bus: u8, devfn: u8, pin: u8) -> Option<(u32, bool)> {
+    let irq = narf_interrupts::of_irq::pci_intx(blob, domain, bus, devfn, pin)?;
+    if !narf_interrupts::of_irq::is_gic(blob, irq.controller) {
+        return None;
+    }
+    narf_interrupts::of_irq::gic_spi(&irq)
+}
+
+/// Request a downstream function's INTx line: resolve `pin`
+/// (1..=4) through the probed host's `interrupt-map`, reserve the
+/// GIC SPI and unmask it with `handler` installed (Linux
+/// `request_irq(pci_irq_vector(dev, 0), ..., IRQF_SHARED, ...)`
+/// after `of_irq_parse_pci`). The returned line must be kept for
+/// the binding's lifetime; the handler must quiesce its device
+/// (level line) before returning `Handled`.
+///
+/// # Safety
+/// The GIC is initialized and `handler`/`cookie` stay valid while
+/// the returned line lives.
+pub unsafe fn request_intx(
+    bus: u8,
+    devfn: u8,
+    pin: u8,
+    name: &'static str,
+    cookie: u64,
+    handler: narf_interrupts::dispatch::SyncHandler,
+) -> Result<narf_interrupts::shared_intx::SharedLine, narf_interrupts::of_irq::RequestError> {
+    use narf_interrupts::of_irq::RequestError;
+    let (blob, domain) = (*HOST_DT.lock()).ok_or(RequestError::NoIrq)?;
+    let (intid, level) = resolve_intx(blob, domain, bus, devfn, pin).ok_or(RequestError::NoIrq)?;
+    // SAFETY: caller contract; `intid` is where the DT routes
+    // this function's INTx pin.
+    let line = unsafe {
+        narf_interrupts::shared_intx::SharedLine::get_spi(
+            intid,
+            narf_interrupts::shared_intx::Trigger {
+                level,
+                active_low: false,
+            },
+        )
+    }
+    .map_err(RequestError::Line)?;
+    line.request_irq(name, cookie, handler)
+        .map_err(RequestError::Line)?;
+    Ok(line)
+}
+
 // ── DT probe ───────────────────────────────────────────────────────
 
 static PROBED: AtomicBool = AtomicBool::new(false);
 
-/// Bound host interrupt line (masked, NO_AUTOEN), kept for the
-/// kernel's lifetime.
+/// Bound host interrupt line, kept for the kernel's lifetime.
 static IRQ_LINES: narf_lib::sync::IrqSafeSpinLock<
     alloc::vec::Vec<narf_interrupts::shared_intx::SharedLine>,
 > = narf_lib::sync::IrqSafeSpinLock::new(alloc::vec::Vec::new());
 
-/// Deliveries seen if the line is unmasked before the MSI
-/// controller slice lands; the source cannot be cleared here.
-static IRQ_COUNT: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
-
+/// Chained MSI handler (`brcm_pcie_msi_isr`): read INTR2 status,
+/// ack each pending bit, dispatch that hwirq's vector. A delivery
+/// with no MSI bit pending is the shared "pcie" interrupt, which
+/// this driver does not service: report `None`.
 fn pcie_irq(_cookie: u64) -> narf_interrupts::dispatch::IrqStatus {
-    IRQ_COUNT.fetch_add(1, Ordering::AcqRel);
-    narf_interrupts::dispatch::IrqStatus::None
+    let mut vectors = [None; MSI_VECTORS as usize];
+    let mut any = false;
+    {
+        let guard = MSI_STATE.lock();
+        let Some(state) = guard.as_ref() else {
+            return narf_interrupts::dispatch::IrqStatus::None;
+        };
+        let mut regs = MmioRegs { va: state.va };
+        let pending = msi_pending(&mut regs, state.layout);
+        for hwirq in 0..state.layout.vectors {
+            if pending & (1u32 << hwirq) != 0 {
+                any = true;
+                msi_ack(&mut regs, state.layout, hwirq);
+                vectors[hwirq as usize] = state.vectors[hwirq as usize];
+            }
+        }
+    }
+    for vector in vectors.into_iter().flatten() {
+        narf_interrupts::dispatch::on_irq(vector);
+    }
+    if any {
+        narf_interrupts::dispatch::IrqStatus::Handled
+    } else {
+        narf_interrupts::dispatch::IrqStatus::None
+    }
 }
 
 /// Register the DT match. The Stage::Device `probe_all_dt` walk
@@ -889,6 +1176,17 @@ fn dt_probe(blob: &'static [u8], path: &str) -> Result<(), ProbeError> {
         PROBED.store(false, Ordering::Release);
         return Err(ProbeError::BadDevice);
     }
+    // Internal MSI controller, before enumeration (Linux
+    // `brcm_pcie_probe`: setup, `brcm_pcie_enable_msi`, scan).
+    let layout = enable_msi_regs(&mut regs, &host);
+    *MSI_STATE.lock() = Some(MsiState {
+        va: mapping.va(),
+        layout,
+        target: msi_target_addr(host.inbound),
+        used: 0,
+        vectors: [None; MSI_VECTORS as usize],
+    });
+    *HOST_DT.lock() = Some((blob, host.domain));
     // Register the indexed config window under the ECAM-shaped
     // synthetic keys `enumerate` mints, so every existing config
     // accessor (BAR sizing, capabilities, MSI-X) reaches the
@@ -930,22 +1228,38 @@ fn dt_probe(blob: &'static [u8], path: &str) -> Result<(), ProbeError> {
     }
     crate::pci_remove::record_host_window(PhysAddr::new(host.reg), host.domain, 0, DOWNSTREAM_BUS);
     crate::append_devices(devices);
-    // Bind the host's own DT interrupt, masked (NO_AUTOEN, see
-    // module docs). Failure is non-fatal: enumeration above is
-    // the datapath either way.
-    // SAFETY: GIC init precedes DT probes; the handler only
-    // counts and the line stays masked.
-    if let Ok(line) = unsafe {
+    // Bind the MSI interrupt (index 1; Linux
+    // `irq_of_parse_and_map(node, 1)` in `brcm_pcie_enable_msi`)
+    // unmasked: INTR2 is programmed and the chained handler acks
+    // every bit it dispatches. Fall back to index 0 for a node
+    // describing only one interrupt. Failure is non-fatal:
+    // enumeration above is the datapath either way, MSI delivery
+    // just stays masked at the GIC.
+    // SAFETY: GIC init precedes DT probes; the handler demuxes
+    // INTR2 through MSI_STATE, installed above.
+    let bound = unsafe {
+        narf_interrupts::of_irq::request_of_gic_spi(
+            blob,
+            path,
+            1,
+            "brcmstb-pcie-msi",
+            0,
+            pcie_irq,
+            false,
+        )
+    }
+    .or_else(|_| unsafe {
         narf_interrupts::of_irq::request_of_gic_spi(
             blob,
             path,
             0,
-            "brcmstb-pcie",
+            "brcmstb-pcie-msi",
             0,
             pcie_irq,
-            true,
+            false,
         )
-    } {
+    });
+    if let Ok(line) = bound {
         IRQ_LINES.lock().push(line);
     }
     Ok(())
