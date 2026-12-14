@@ -72,33 +72,53 @@
 //!   backend out under a preemption pin, acquiring the
 //!   residency on the pinned CPU and releasing it at
 //!   checkin — but guest entry is gated
-//!   (`narf_virt::residency::RunGate`) until pin authority
-//!   (#3701) lands (XSAVE areas are wired; the bridge
-//!   derives that flag from the boot host mask), so
-//!   `KVM_RUN` still answers `ENOSYS` + `FAIL_ENTRY`,
-//!   now from the gate rather than a missing backend.
-//!   Locking is per-VM (seam 2/5): the global lock below
-//!   is only the VM registry (lookup/create/destroy, held
-//!   briefly, never across dispatch), system-fd queries
-//!   are stateless and lock-free, and VM/vCPU dispatch
-//!   runs under the target VM's own lock — a plain
-//!   spinlock, IRQs enabled, so holding it across guest
-//!   entry masks nothing — and one VM cannot serialize
-//!   another's ioctls or runs. The bridge lock (global
-//!   ASID space + enablement record) is taken inside the
-//!   per-VM lock only briefly: construct/destroy a
-//!   backend, check one out, check it back in. Never
-//!   across dispatch. The remaining half for a parking
-//!   run loop is dropping the per-VM lock around guest
-//!   entry, which needs RCU-style memslot snapshots so a
+//!   (`narf_virt::residency::RunGate`): pin authority is
+//!   wired (see `KVM_SET_USER_MEMORY_REGION` below) and
+//!   XSAVE areas are wired (the bridge derives that flag
+//!   from the boot host mask), so the gate is open on a
+//!   host with a usable XSAVE mask and `KVM_RUN` checkout
+//!   proceeds past the gate to residency acquire; on a
+//!   host without one it still answers `ENOSYS` +
+//!   `FAIL_ENTRY` from the gate. Locking is per-VM
+//!   (seam 2/5): the global lock below is only the VM
+//!   registry (lookup/create/destroy, held briefly, never
+//!   across dispatch), system-fd queries are stateless
+//!   and lock-free, and VM/vCPU dispatch runs under the
+//!   target VM's own lock — a plain spinlock, IRQs
+//!   enabled, so holding it across guest entry masks
+//!   nothing — and one VM cannot serialize another's
+//!   ioctls or runs. The bridge lock (global ASID space
+//!   + enablement record) is taken inside the per-VM
+//!   lock only briefly: construct/destroy a backend,
+//!   check one out, check it back in. Never across
+//!   dispatch. The remaining half for a parking run loop
+//!   is dropping the per-VM lock around guest entry,
+//!   which needs RCU-style memslot snapshots so a
 //!   concurrent `SET_USER_MEMORY_REGION` cannot unpin
 //!   pages under a running guest; until then same-VM
 //!   ioctls serialize against the run, as Linux's
 //!   `slots_lock` serializes memslot updates.
-//! - `KVM_SET_USER_MEMORY_REGION` answers `ENOSYS`: dispatch
-//!   uses `NoPinValidator` until the pin path holds real pins
-//!   (`PinToken` carries no pin yet, so succeeding would be a
-//!   false assertion to the EPT/NPT builder).
+//! - `KVM_SET_USER_MEMORY_REGION` pins for real: the bridge
+//!   registers an `mmu_interval_notifier` over the slot range
+//!   in the caller's address space, pins every page through
+//!   `IoctlContext::pin_user_pages` (fault-in, COW resolve,
+//!   writable unless `KVM_MEM_READONLY`, all-or-nothing), and
+//!   hands dispatch a one-shot validator yielding exactly
+//!   that token — pins, per-page HPAs and the invalidation
+//!   flag — so the EPT/NPT builder installs leaves only from
+//!   the pinned set. Pinning happens before any registry or
+//!   per-VM lock is taken (it faults and may block); a slot
+//!   dispatch then refuses drops the token and unpins. A
+//!   context with no address space (the trait defaults)
+//!   answers `ENOSYS`, never a fake pin. Divergence from
+//!   Linux, which faults memslot pages in on guest entry
+//!   against the VM's mm: NARF pins at set time, so an
+//!   unmapped or downgraded backing range invalidates the
+//!   slot (notifier) and entry is refused with `EFAULT`
+//!   until the slot is re-set, instead of re-faulting. Slot
+//!   delete/replace and VM-fd close unpin (close destroys
+//!   the VM/vCPU via the owned file's `Drop`; ids are never
+//!   reused).
 //! - A vCPU fd naming a vCPU the host no longer has answers
 //!   mmap with `ENODEV` (never `Unsupported`, which would fall
 //!   through to the generic file-copy mmap and silently break
@@ -109,16 +129,23 @@ use alloc::boxed::Box;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 #[cfg(all(target_arch = "x86_64", not(test)))]
-use core::sync::atomic::{AtomicU8, Ordering};
+use core::sync::atomic::AtomicU8;
+use core::sync::atomic::{AtomicBool, Ordering};
 
 use narf_lib::sync::{IrqSafeSpinLock, IrqsEnabled, SpinLock, SpinLockGuard};
-use narf_virt::abi::{get_u32, Errno, KvmResult, KVM_CHECK_EXTENSION, KVM_CREATE_VCPU, KVM_RUN};
+use narf_virt::abi::{
+    get_u32, get_u64, Errno, KvmResult, KVM_CHECK_EXTENSION, KVM_CREATE_VCPU, KVM_MEM_GUEST_MEMFD,
+    KVM_MEM_LOG_DIRTY_PAGES, KVM_MEM_READONLY, KVM_RUN, KVM_SET_USER_MEMORY_REGION,
+    KVM_USERSPACE_MEMORY_REGION_SIZE,
+};
 use narf_virt::chardev::{
     check_user_ptr, marshal_plan, open_gate, run_mmap_max_prot, validate_run_mmap, variable_len,
     FdKind, MarshalPlan, KVM_NODE, PAGE_SIZE, VCPU_MMAP_SIZE,
 };
 use narf_virt::host::{KvmHost, Vm};
-use narf_virt::memslot::NoPinValidator;
+use narf_virt::memslot::{
+    NoPinValidator, PinToken, PinValidator, MAX_MEMSLOTS, PAGE_SIZE as MEMSLOT_PAGE_SIZE,
+};
 use narf_virt::vcpu::{NoBackend, VcpuBackend};
 
 use crate::{
@@ -306,15 +333,22 @@ impl KvmBridge {
             };
             let bridge = self.inner.get_or_insert_with(|| {
                 // SAFETY: fixtures never enter a guest (the
-                // run gate is closed and caps are scripted);
-                // the pin contract is exercised in
+                // run gate is closed below and caps are
+                // scripted); the pin contract is exercised in
                 // `dispatch_routed` exactly as in production.
-                unsafe {
+                // The production constructor now opens the
+                // gate (pin authority wired, XSAVE flag from
+                // the host mask), so the fixture closes it
+                // explicitly — checkout must stay `ENOSYS`
+                // here, never probe enablement MSRs.
+                let mut bridge = unsafe {
                     narf_virt::backend::SvmBridge::new(
                         KernelPageSource::default(),
                         KernelPageSource::default(),
                     )
-                }
+                };
+                bridge.set_run_gate(narf_virt::residency::RunGate::CLOSED);
+                bridge
             });
             bridge.create_vcpu(vm, vcpu, Some(&caps), None)
         }
@@ -347,8 +381,9 @@ impl KvmBridge {
     /// `cpu`, acquiring the SVM residency there. The caller
     /// holds the pin (preemption disabled) across checkout,
     /// dispatch and checkin. `ENOSYS` while the run gate is
-    /// closed (pin authority / XSAVE areas not wired), and
-    /// on arches with no backend at all.
+    /// closed (both preconditions wired; closed only where
+    /// the host XSAVE mask is unusable), and on arches with
+    /// no backend at all.
     fn checkout_run(&mut self, vm: u32, vcpu: u32, cpu: u32) -> KvmResult<Option<CheckedOut>> {
         #[cfg(all(target_arch = "x86_64", not(test)))]
         {
@@ -476,10 +511,9 @@ impl KvmRegistry {
             .map(|(_, handle)| Arc::clone(handle))
     }
 
-    fn destroy_vm(&mut self, id: u32) -> bool {
-        let before = self.vms.len();
-        self.vms.retain(|(vm_id, _)| *vm_id != id);
-        self.vms.len() != before
+    fn destroy_vm(&mut self, id: u32) -> Option<VmHandle> {
+        let pos = self.vms.iter().position(|(vm_id, _)| *vm_id == id)?;
+        Some(self.vms.remove(pos).1)
     }
 }
 
@@ -507,16 +541,25 @@ fn bridge_handle(registry: &IrqSafeSpinLock<Option<KvmRegistry>>) -> BridgeHandl
 }
 
 fn destroy_vm(registry: &IrqSafeSpinLock<Option<KvmRegistry>>, id: u32) -> bool {
-    // Clone the handle before unregistering: afterwards the
-    // registry no longer names it, but its backends must
-    // still be destroyed under the per-VM lock (waiting out
-    // any dispatch in flight), in lock order.
-    let handle = lookup_vm(registry, id);
-    let existed = with_registry(registry, |r| r.destroy_vm(id));
-    if let (true, Some(handle)) = (existed, handle) {
+    // Extract under the registry lock, drop after it: the
+    // last handle's drop destroys the VM and unpins its
+    // memslots, which must not run under the global lock.
+    // An in-flight dispatch holding a handle keeps the VM
+    // alive until it finishes, as an fd reference would.
+    // Its backends are destroyed first, under the per-VM
+    // lock (waiting out any dispatch in flight), in lock
+    // order, so no backend outlives the VM it names and
+    // unpinning runs only after the bridge has removed
+    // every backend (and its SLAT) for the VM.
+    let handle = with_registry(registry, |r| r.destroy_vm(id));
+    let existed = handle.is_some();
+    if let Some(handle) = handle {
         let bridge = bridge_handle(registry);
-        let _vm_guard = lock_vm(&handle);
-        bridge.lock().remove_vm(id);
+        {
+            let _vm_guard = lock_vm(&handle);
+            bridge.lock().remove_vm(id);
+        }
+        drop(handle);
     }
     existed
 }
@@ -545,6 +588,7 @@ fn dispatch_routed(
     cmd: u32,
     arg: u64,
     buf: Option<&mut [u8]>,
+    pins: &dyn PinValidator,
 ) -> Result<i64, Errno> {
     match file.kind {
         FdKind::System => {
@@ -557,7 +601,7 @@ fn dispatch_routed(
             let handle = lookup_vm(registry, file.vm).ok_or(Errno::Einval)?;
             let bridge = bridge_handle(registry);
             let mut vm = lock_vm(&handle);
-            let result = vm.dispatch(cmd, arg, buf, &NoPinValidator);
+            let result = vm.dispatch(cmd, arg, buf, pins);
             if cmd == KVM_CREATE_VCPU {
                 if let Ok(id) = result {
                     // Construct the real vendor backend on the
@@ -787,17 +831,210 @@ impl Drop for RunFrames {
     }
 }
 
+/// Notifier ops for one memslot: any invalidation of the
+/// backing range sets the flag the slot's [`PinToken`]
+/// carries. The callback runs under the address space's
+/// mapping locks with interrupts masked, so it only stores
+/// to an atomic — no allocation, no host lock, no unpinning
+/// (the backend unmaps and refuses entry at next sync; the
+/// pins keep the frames alive until then).
+#[derive(Debug)]
+struct MemslotInvalidation {
+    invalidated: Arc<AtomicBool>,
+}
+
+impl narf_memory::mmu_notifier::MmuIntervalNotifierOps for MemslotInvalidation {
+    fn invalidate(
+        &self,
+        _interval: &narf_memory::mmu_notifier::MmuInterval,
+        _range: &narf_memory::mmu_notifier::MmuNotifierRange,
+        _cur_seq: u64,
+    ) {
+        self.invalidated.store(true, Ordering::Release);
+    }
+}
+
+/// The pin hold inside a production [`PinToken`]: the GUP
+/// pins and the notifier registration, dropped (unpin +
+/// unregister) with the token's last reference.
+struct MemslotPinHold {
+    _pins: Vec<narf_memory::address_space::UserPagePin>,
+    _notifier: narf_memory::mmu_notifier::MmuIntervalNotifier,
+}
+
+impl core::fmt::Debug for MemslotPinHold {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("MemslotPinHold")
+            .field("pages", &self._pins.len())
+            .finish_non_exhaustive()
+    }
+}
+
+/// One-shot [`PinValidator`] yielding the token the bridge
+/// pre-pinned for exactly one region. Dispatch asks for the
+/// region it decoded from the same struct; anything else —
+/// a different range, a second ask — is refused rather than
+/// pinning (or pretending to pin) under a dispatch lock.
+struct PrePinned {
+    userspace_addr: u64,
+    memory_size: u64,
+    readonly: bool,
+    token: IrqSafeSpinLock<Option<PinToken>>,
+}
+
+impl core::fmt::Debug for PrePinned {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("PrePinned")
+            .field("userspace_addr", &self.userspace_addr)
+            .field("memory_size", &self.memory_size)
+            .field("readonly", &self.readonly)
+            .finish_non_exhaustive()
+    }
+}
+
+impl PinValidator for PrePinned {
+    fn validate_and_pin(
+        &self,
+        userspace_addr: u64,
+        memory_size: u64,
+        readonly: bool,
+    ) -> KvmResult<PinToken> {
+        if userspace_addr != self.userspace_addr
+            || memory_size != self.memory_size
+            || readonly != self.readonly
+        {
+            return Err(Errno::Einval);
+        }
+        self.token.lock().take().ok_or(Errno::Enosys)
+    }
+}
+
+/// Pin one memslot range in the caller's address space:
+/// notifier first (so no invalidation can slip between pin
+/// and watch), then the GUP pin. If the range was invalidated
+/// while pinning — including by our own COW resolution,
+/// which fires `Clear` — drop everything and retry, bounded;
+/// a range being actively unmapped fails the pin itself or
+/// exhausts the retries with `EFAULT`. A context without an
+/// address space answers `ENOSYS` (the trait defaults):
+/// honest absence, never a fake pin.
+fn pin_memslot(
+    context: &dyn IoctlContext,
+    userspace_addr: u64,
+    memory_size: u64,
+    readonly: bool,
+) -> Result<PrePinned, FsError> {
+    let pages = memory_size / MEMSLOT_PAGE_SIZE;
+    for _attempt in 0..3 {
+        let invalidated = Arc::new(AtomicBool::new(false));
+        let ops = Arc::new(MemslotInvalidation {
+            invalidated: Arc::clone(&invalidated),
+        });
+        let notifier = context
+            .mmu_interval_notifier(userspace_addr, memory_size, ops)
+            .map_err(|error| match error {
+                FsError::Unsupported => FsError::NotImplemented,
+                other => other,
+            })?;
+        let pins = context
+            .pin_user_pages(userspace_addr, pages, !readonly)
+            .map_err(|error| match error {
+                FsError::Unsupported => FsError::NotImplemented,
+                other => other,
+            })?;
+        if invalidated.load(Ordering::Acquire) {
+            // Stale before it was ever installed: unpin,
+            // unregister, and collect again.
+            drop(pins);
+            drop(notifier);
+            continue;
+        }
+        if pins.len() as u64 != pages {
+            return Err(FsError::BadAddress);
+        }
+        let hpas: Vec<u64> = pins.iter().map(|pin| pin.phys().raw()).collect();
+        let hold = Box::new(MemslotPinHold {
+            _pins: pins,
+            _notifier: notifier,
+        });
+        let token = PinToken::from_pinned(hpas, hold, invalidated).map_err(map_errno)?;
+        return Ok(PrePinned {
+            userspace_addr,
+            memory_size,
+            readonly,
+            token: IrqSafeSpinLock::new(Some(token)),
+        });
+    }
+    Err(FsError::BadAddress)
+}
+
+/// Decide whether a decoded `kvm_userspace_memory_region`
+/// needs pre-pinning, and pin it. `None` is the delete
+/// encoding (`memory_size == 0`), which dispatch handles
+/// without pins. Malformed regions are refused here with
+/// the registry's errno before any page is pinned, so a
+/// bogus size cannot make the bridge pin first and ask
+/// later; the registry re-validates everything under the
+/// per-VM lock regardless.
+fn prepare_memslot_pins(
+    context: &dyn IoctlContext,
+    buf: &[u8],
+) -> Result<Option<PrePinned>, FsError> {
+    if buf.len() < KVM_USERSPACE_MEMORY_REGION_SIZE {
+        return Err(FsError::BadAddress);
+    }
+    let slot = get_u32(buf, 0);
+    let flags = get_u32(buf, 4);
+    let guest_phys_addr = get_u64(buf, 8);
+    let memory_size = get_u64(buf, 16);
+    let userspace_addr = get_u64(buf, 24);
+    if slot >= MAX_MEMSLOTS || flags & KVM_MEM_GUEST_MEMFD != 0 {
+        return Err(FsError::InvalidData);
+    }
+    if flags & !(KVM_MEM_LOG_DIRTY_PAGES | KVM_MEM_READONLY) != 0 {
+        return Err(FsError::InvalidData);
+    }
+    if memory_size == 0 {
+        return Ok(None);
+    }
+    if guest_phys_addr % MEMSLOT_PAGE_SIZE != 0
+        || memory_size % MEMSLOT_PAGE_SIZE != 0
+        || userspace_addr % MEMSLOT_PAGE_SIZE != 0
+        || userspace_addr == 0
+        || guest_phys_addr.checked_add(memory_size).is_none()
+        || userspace_addr.checked_add(memory_size).is_none()
+    {
+        return Err(FsError::InvalidData);
+    }
+    pin_memslot(
+        context,
+        userspace_addr,
+        memory_size,
+        flags & KVM_MEM_READONLY != 0,
+    )
+    .map(Some)
+}
+
 /// One open KVM file description: the system node, a VM, or a
 /// vCPU. The IDs name objects in the global registry; the
 /// fd itself is the only handle a VMM gets, exactly as in
 /// Linux where the anon-inode fd owns the reference. A vCPU
 /// file also owns its frame-backed run area once mmap'd.
-#[derive(Clone)]
+///
+/// `owned` marks the file installed as a VM/vCPU fd: its last
+/// drop is fd close and destroys the object (unpinning the
+/// VM's memslots). The node object and fixture handles are
+/// not owned and drop inertly. Not `Copy` or `Clone`: a copied
+/// owned file would destroy the VM twice-named (ids are never
+/// reused, so it could not destroy a successor, but the
+/// ownership must stay singular and obvious); dispatch names
+/// the object with a non-owned handle sharing the run area.
 pub struct KvmFile {
     kind: FdKind,
     vm: u32,
     vcpu: u32,
     run: Arc<IrqSafeSpinLock<Option<Arc<RunFrames>>>>,
+    owned: bool,
 }
 
 impl core::fmt::Debug for KvmFile {
@@ -807,7 +1044,34 @@ impl core::fmt::Debug for KvmFile {
             .field("vm", &self.vm)
             .field("vcpu", &self.vcpu)
             .field("run_mapped", &self.run.lock().is_some())
+            .field("owned", &self.owned)
             .finish()
+    }
+}
+
+impl Drop for KvmFile {
+    fn drop(&mut self) {
+        if !self.owned {
+            return;
+        }
+        // Last fd reference closed (dup/fork share the Arc,
+        // so this is Linux's file release): destroy the
+        // object. For a VM that drops its memslot registry,
+        // unpinning every slot whose leaves the backend has
+        // already removed; applied-set token clones keep any
+        // still-installed leaves' pages pinned until sync
+        // unmaps them. Never called under the registry or
+        // per-VM lock: install/rollback drop outside them,
+        // and close comes from the fd table.
+        match self.kind {
+            FdKind::Vm => {
+                destroy_vm(&KVM_REGISTRY, self.vm);
+            }
+            FdKind::Vcpu => {
+                destroy_vcpu(&KVM_REGISTRY, self.vm, self.vcpu);
+            }
+            FdKind::System => {}
+        }
     }
 }
 
@@ -821,24 +1085,51 @@ impl KvmFile {
             vm: 0,
             vcpu: 0,
             run: Arc::new(IrqSafeSpinLock::new(None)),
+            owned: false,
         }
     }
 
+    #[cfg(test)]
     fn vm(id: u32) -> Self {
         Self {
             kind: FdKind::Vm,
             vm: id,
             vcpu: 0,
             run: Arc::new(IrqSafeSpinLock::new(None)),
+            owned: false,
         }
     }
 
+    #[cfg(test)]
     fn vcpu(vm: u32, id: u32) -> Self {
         Self {
             kind: FdKind::Vcpu,
             vm,
             vcpu: id,
             run: Arc::new(IrqSafeSpinLock::new(None)),
+            owned: false,
+        }
+    }
+
+    /// The file as installed in the caller's fd table: close
+    /// destroys the object.
+    fn vm_owned(id: u32) -> Self {
+        Self {
+            kind: FdKind::Vm,
+            vm: id,
+            vcpu: 0,
+            run: Arc::new(IrqSafeSpinLock::new(None)),
+            owned: true,
+        }
+    }
+
+    fn vcpu_owned(vm: u32, id: u32) -> Self {
+        Self {
+            kind: FdKind::Vcpu,
+            vm,
+            vcpu: id,
+            run: Arc::new(IrqSafeSpinLock::new(None)),
+            owned: true,
         }
     }
 
@@ -938,12 +1229,13 @@ impl KvmFile {
                     }
                     with_registry(registry, |r| r.create_vm().0 as i64)
                 } else {
-                    dispatch_routed(registry, self, cmd, arg, None).map_err(map_errno)?
+                    dispatch_routed(registry, self, cmd, arg, None, &NoPinValidator)
+                        .map_err(map_errno)?
                 };
                 let id = u32::try_from(id).map_err(|_| FsError::InvalidData)?;
                 let file = match new_kind {
-                    FdKind::Vm => KvmFile::vm(id),
-                    FdKind::Vcpu => KvmFile::vcpu(self.vm, id),
+                    FdKind::Vm => KvmFile::vm_owned(id),
+                    FdKind::Vcpu => KvmFile::vcpu_owned(self.vm, id),
                     // marshal_plan only creates VM/vCPU fds.
                     FdKind::System => {
                         destroy(registry, id);
@@ -986,7 +1278,7 @@ impl KvmFile {
                         lock_vm(&handle).copy_run_area_in(self.vcpu, &image);
                     }
                 }
-                let result = dispatch_routed(registry, self, cmd, arg, None);
+                let result = dispatch_routed(registry, self, cmd, arg, None, &NoPinValidator);
                 if let Some(area) = &area {
                     let mut image = alloc::vec![0u8; VCPU_MMAP_SIZE];
                     let known = match lookup_vm(registry, self.vm) {
@@ -1003,7 +1295,24 @@ impl KvmFile {
             MarshalPlan::Struct { size, copy_out } => {
                 let mut buf = alloc::vec![0u8; size];
                 context.read(arg, &mut buf)?;
-                let result = dispatch_routed(registry, self, cmd, arg, Some(&mut buf));
+                // Memslot registration pins the caller's pages
+                // before any lock: pinning faults pages in and
+                // resolves COW, which must never run under the
+                // registry or per-VM dispatch lock. Dispatch
+                // then records the slot against exactly this
+                // token; if it refuses (overlap, unknown VM),
+                // the token drops here and unpins.
+                let pre_pinned = if cmd == KVM_SET_USER_MEMORY_REGION && self.kind == FdKind::Vm {
+                    prepare_memslot_pins(context, &buf)?
+                } else {
+                    None
+                };
+                let result = match &pre_pinned {
+                    Some(pins) => dispatch_routed(registry, self, cmd, arg, Some(&mut buf), pins),
+                    None => {
+                        dispatch_routed(registry, self, cmd, arg, Some(&mut buf), &NoPinValidator)
+                    }
+                };
                 if copy_out {
                     // Copy out even on dispatch error: the
                     // E2BIG list ioctls report the needed count
@@ -1030,7 +1339,8 @@ impl KvmFile {
                     let entries_addr = arg.checked_add(header as u64).ok_or(FsError::BadAddress)?;
                     context.read(entries_addr, &mut buf[header..])?;
                 }
-                let result = dispatch_routed(registry, self, cmd, arg, Some(&mut buf));
+                let result =
+                    dispatch_routed(registry, self, cmd, arg, Some(&mut buf), &NoPinValidator);
                 if copy_out {
                     context.write(arg, &buf)?;
                 }
@@ -1098,7 +1408,16 @@ impl FileOps for KvmFile {
         arg: u64,
         context: &'a dyn IoctlContext,
     ) -> FsFuture<'a, u64> {
-        let file = self.clone();
+        // Name the object by value, not by an owned file:
+        // dispatching must not look like close. The run-area
+        // handle is shared so KVM_RUN syncs the mapped page.
+        let file = KvmFile {
+            kind: self.kind,
+            vm: self.vm,
+            vcpu: self.vcpu,
+            run: Arc::clone(&self.run),
+            owned: false,
+        };
         Box::pin(async move { file.dispatch_ioctl(&KVM_REGISTRY, cmd, arg, context) })
     }
 
@@ -1141,7 +1460,7 @@ mod tests {
     use super::*;
     use narf_virt::abi::{
         KVM_CREATE_VCPU, KVM_CREATE_VM, KVM_GET_API_VERSION, KVM_GET_MSR_INDEX_LIST, KVM_GET_REGS,
-        KVM_GET_VCPU_MMAP_SIZE, KVM_RUN,
+        KVM_GET_VCPU_MMAP_SIZE, KVM_RUN, KVM_SET_USER_MEMORY_REGION,
     };
     use narf_virt::chardev::{
         MAP_PRIVATE, MAP_SHARED, PAGE_SIZE, PROT_EXEC, PROT_READ, PROT_WRITE,
@@ -1593,6 +1912,105 @@ mod tests {
         // from the registry without touching VM 0's lock.
         assert_eq!(
             KvmFile::vm(99).dispatch_ioctl(&registry, KVM_CREATE_VCPU, 0, &ctx),
+            Err(FsError::InvalidData)
+        );
+    }
+
+    fn write_region(
+        ctx: &TestContext,
+        at: usize,
+        slot: u32,
+        flags: u32,
+        gpa: u64,
+        size: u64,
+        hva: u64,
+    ) {
+        let mut user = ctx.user.lock();
+        user[at..at + 4].copy_from_slice(&slot.to_le_bytes());
+        user[at + 4..at + 8].copy_from_slice(&flags.to_le_bytes());
+        user[at + 8..at + 16].copy_from_slice(&gpa.to_le_bytes());
+        user[at + 16..at + 24].copy_from_slice(&size.to_le_bytes());
+        user[at + 24..at + 32].copy_from_slice(&hva.to_le_bytes());
+    }
+
+    #[test]
+    fn memslot_without_mm_is_enosys_and_delete_needs_no_pin() {
+        let registry = isolated_registry();
+        let ctx = TestContext::new(4096, false);
+        KvmFile::system()
+            .dispatch_ioctl(&registry, KVM_CREATE_VM, 0, &ctx)
+            .unwrap();
+        // The fixture context has no address space (trait
+        // defaults): registration is honest ENOSYS, never a
+        // recorded slot with fake pins.
+        write_region(&ctx, 64, 0, 0, 0, 0x2000, 0x1000_0000);
+        assert_eq!(
+            KvmFile::vm(0).dispatch_ioctl(&registry, KVM_SET_USER_MEMORY_REGION, 64, &ctx),
+            Err(FsError::NotImplemented)
+        );
+        // Malformed regions are refused before pinning.
+        write_region(&ctx, 64, 0, 0, 0, 0x1800, 0x1000_0000);
+        assert_eq!(
+            KvmFile::vm(0).dispatch_ioctl(&registry, KVM_SET_USER_MEMORY_REGION, 64, &ctx),
+            Err(FsError::InvalidData)
+        );
+        write_region(&ctx, 64, 0, KVM_MEM_GUEST_MEMFD, 0, 0x1000, 0x1000_0000);
+        assert_eq!(
+            KvmFile::vm(0).dispatch_ioctl(&registry, KVM_SET_USER_MEMORY_REGION, 64, &ctx),
+            Err(FsError::InvalidData)
+        );
+        // Delete encoding needs no pin path and succeeds
+        // whether or not the slot existed.
+        write_region(&ctx, 64, 0, 0, 0, 0, 0);
+        assert_eq!(
+            KvmFile::vm(0).dispatch_ioctl(&registry, KVM_SET_USER_MEMORY_REGION, 64, &ctx),
+            Ok(0)
+        );
+    }
+
+    #[test]
+    fn pre_pinned_validator_is_exact_and_one_shot() {
+        let token = PinToken::from_pinned(
+            alloc::vec![0x80_0000],
+            Box::new(()),
+            Arc::new(AtomicBool::new(false)),
+        )
+        .unwrap();
+        let pins = PrePinned {
+            userspace_addr: 0x1000_0000,
+            memory_size: 0x1000,
+            readonly: false,
+            token: IrqSafeSpinLock::new(Some(token)),
+        };
+        // A different range or writability never receives
+        // the token.
+        assert_eq!(
+            pins.validate_and_pin(0x1000_1000, 0x1000, false).err(),
+            Some(Errno::Einval)
+        );
+        assert_eq!(
+            pins.validate_and_pin(0x1000_0000, 0x1000, true).err(),
+            Some(Errno::Einval)
+        );
+        let token = pins.validate_and_pin(0x1000_0000, 0x1000, false).unwrap();
+        assert_eq!(token.hpas(), &[0x80_0000]);
+        // One shot: the second ask has nothing to give.
+        assert_eq!(
+            pins.validate_and_pin(0x1000_0000, 0x1000, false).err(),
+            Some(Errno::Enosys)
+        );
+    }
+
+    #[test]
+    fn owned_vm_file_drop_destroys_vm() {
+        // Global registry: ids are never reused, so this
+        // cannot disturb the isolated-registry fixtures.
+        let id = with_registry(&KVM_REGISTRY, |r| r.create_vm().0);
+        let file = KvmFile::vm_owned(id);
+        drop(file);
+        let ctx = TestContext::new(4096, false);
+        assert_eq!(
+            KvmFile::vm(id).dispatch_ioctl(&KVM_REGISTRY, KVM_CREATE_VCPU, 0, &ctx),
             Err(FsError::InvalidData)
         );
     }
