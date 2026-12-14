@@ -87,10 +87,19 @@ such as string IO or undecoded MMIO, UNKNOWN). VMX entry
 is honest `ENOSYS` until #3545 merges; its exit
 translation is written against that PR's `ExitKind`
 shape, and EPT memslot sync shares the NPT code path.
-Hardware untested; the chardev bridge (backend
-construction, page pinning, per-CPU enable) and the
-memory manager's pin authority are the remaining seams
-before a payload can run.
+Hardware untested. The chardev bridge constructs one
+backend per vCPU and owns the per-CPU SVM enablement
+manager (lazy HSAVE + `EFER.SVME` per CPU, refcounted,
+`residency.rs`): `KVM_RUN` checks the backend out under
+a preemption pin, acquiring the residency on the pinned
+CPU and releasing it at checkin, with the bridge lock
+held only for checkout/checkin, never across dispatch.
+Guest entry is gated (`RunGate`, closed) until the
+memory manager's pin authority (#3701) and XSAVE areas
+land; until then checkout answers `ENOSYS` before
+allocating or enabling anything. Per-run residency under
+a pin is the sound subset of Linux's preempt-notifier
+load/unload until NARF has a notifier.
 
 ## vCPU thread model
 
@@ -149,9 +158,11 @@ virtio-ccw ioeventfd → `EINVAL`.
    backend wiring (this slice). VMX entry is #3545.
 2. Chardev bridge: devfs node, fd allocation (the
    fd-install primitive), copy_from/to user, mmap of the
-   run area, HLT wait-queue sleeping, eventfd hookup,
-   memory-manager pin authority, per-CPU vendor enable,
-   backend construction per vCPU.
+   run area, backend construction per vCPU, per-CPU
+   vendor enable residency wiring — done. Remaining:
+   HLT wait-queue sleeping, eventfd hookup,
+   memory-manager pin authority (#3701), XSAVE areas,
+   then the run gate opens.
 3. Minimal VMM (#3554 skeleton) runs the payload on SVM
    hardware/nested; then P3a userspace-irqchip Linux
    guest to initramfs.

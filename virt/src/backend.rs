@@ -45,22 +45,26 @@
 //! vCPU on the `KVM_CREATE_VCPU` path: it allocates the
 //! VMCB/host-VMCB/IOPM/MSRPM/SLAT pages from an injected
 //! page source, initialises the permission bitmaps
-//! deny-all, and allocates the ASID. Per-CPU SVM
-//! enablement also exists ([`crate::svm_cpu`]: lazy HSAVE
-//! and `EFER.SVME` on first vCPU residency on a CPU via
-//! [`ensure_svm_enabled_for_run`], released on
-//! migration/teardown/hotplug drain). Honest seams that
-//! remain outside this module: the bridge driving that
-//! enablement acquire/release around vCPU residencies
-//! (until it does, the bridge refuses `KVM_RUN` with
-//! `ENOSYS` rather than entering a guest on a CPU where
-//! SVM may not be enabled) and the memory manager's pin
-//! authority (until then the bridge passes
-//! `NoPinAuthority` and memslot sync refuses every
-//! slot — no guest runs on unpinned memory); vCPU
-//! migration itself (the residency must be released on
-//! the old CPU and acquired on the new one, and the
-//! thread must not migrate mid-run); multi-vCPU VMs (this backend is one vCPU with its own
+//! deny-all, and allocates the ASID. The bridge also owns
+//! the per-CPU SVM enablement manager
+//! ([`crate::svm_cpu`], instantiated with the production
+//! HSAVE allocator in [`crate::residency`]) and drives it
+//! around every `KVM_RUN`: checkout acquires the residency
+//! on the caller's pinned CPU (lazy HSAVE + `EFER.SVME`
+//! on first residency there, refcount after), checkin
+//! releases it on the same CPU, and the backend is
+//! checked out of the bridge for the dispatch so no bridge
+//! lock is held across guest entry. Honest seams that
+//! remain: guest entry itself is gated
+//! ([`crate::residency::RunGate`]) until the memory
+//! manager's pin authority backs memslots (#3701; until
+//! then the bridge passes `NoPinAuthority`, memslot sync
+//! refuses every slot, and checkout answers `ENOSYS`
+//! before allocating or enabling anything — no guest runs
+//! on unpinned memory) and backends are constructed with
+//! XSAVE areas; residency is per-run under a pin until a
+//! scheduler preempt notifier makes load/unload residency
+//! sound (see [`crate::residency`]); multi-vCPU VMs (this backend is one vCPU with its own
 //! SLAT root; sharing a root across vCPUs, and the
 //! shootdowns memslot changes then need, are SMP work);
 //! TSC scaling (a stored `KVM_SET_TSC_KHZ` is refused at
@@ -95,7 +99,8 @@ use narf_arch::x86_64::vmx::VmxCaps;
 use crate::abi::{get_u32, get_u64, put_u32, put_u64, Errno, KvmResult};
 use crate::irq::PendingIrq;
 use crate::memslot::{Memslot, MemslotRegistry};
-use crate::svm_cpu::{HsaveAllocator, SvmCpuEnablement, SvmCpuOps};
+use crate::residency::{BridgeHsaveAllocator, RunGate};
+use crate::svm_cpu::{HardwareSvmOps, HsaveAllocator, SvmCpuEnablement, SvmCpuOps};
 use crate::vcpu::{Exit, Regs, Sregs, SystemEvent, Vcpu, VcpuBackend, PIO_DATA_OFFSET};
 
 /// `KVM_INTERNAL_ERROR_EMULATION` (linux/kvm.h,
@@ -1117,9 +1122,9 @@ impl<P: PagePool, A: PinAuthority> core::fmt::Debug for SvmRunBackend<P, A> {
 // not thread- or CPU-affine: the SVM residency precondition
 // attaches to each `run` on the calling CPU (constructor
 // contract), and `Send` does not discharge it — the bridge
-// withholds `run_backend` until per-CPU enablement and the
-// migration rules land (module header), so no `VMRUN` can
-// execute on a CPU where residency was not acquired. The
+// only hands a backend out through residency checkout
+// (module header), so no `VMRUN` can execute on a CPU
+// where residency was not acquired. The
 // backend stays `!Sync`: sharing `&Self` across threads is
 // still refused.
 unsafe impl<P: PagePool + Send, A: PinAuthority + Send> Send for SvmRunBackend<P, A> {}
@@ -1195,6 +1200,25 @@ impl<P: PagePool, A: PinAuthority> SvmRunBackend<P, A> {
         self.built = false;
         self.pending = PendingCompletion::None;
         self.tlb_flush_pending = true;
+    }
+
+    /// The vCPU is about to enter on a different CPU than
+    /// its last entry (or its first entry ever): the ASID's
+    /// TLB entries on the new CPU are not this guest's, so
+    /// the next `VMRUN` must flush the ASID
+    /// (`VMCB.TLB_CTL` flush-all-ASID) before trusting
+    /// them. Linux parity: `kvm_vcpu_load` marks
+    /// `KVM_REQ_TLB_FLUSH` when the vCPU changes CPU
+    /// (arch/x86/kvm/x86.c). The bridge calls this at
+    /// checkout when the residency CPU changes.
+    pub fn note_cpu_migration(&mut self) {
+        self.tlb_flush_pending = true;
+    }
+
+    /// Whether the next entry will flush the ASID, for
+    /// fixtures and diagnostics.
+    pub fn tlb_flush_pending(&self) -> bool {
+        self.tlb_flush_pending
     }
 
     pub fn slat(&self) -> &SvmSlat<P, A> {
@@ -1611,7 +1635,7 @@ impl BridgePages {
         self.pages
     }
 
-    fn zero(&mut self) {
+    pub(crate) fn zero(&mut self) {
         // SAFETY: constructor contract — owned, writable,
         // `pages * 4096` bytes at `ptr`.
         unsafe { core::ptr::write_bytes(self.ptr, 0, self.pages * 4096) };
@@ -1702,12 +1726,27 @@ impl PagePool for BridgeSlatPool {
 
 /// One constructed vCPU backend plus what it borrows: page
 /// blocks (returned after the backend drops) and its ASID.
+///
+/// The backend is an `Option` because `KVM_RUN` checks it
+/// out of the bridge for the dispatch (see
+/// [`SvmBridge::checkout_run`]): while checked out, the
+/// entry retains the page blocks the backend's raw
+/// pointers name, so removal must defer freeing them until
+/// checkin (`destroy_pending`) — the same lifetime rule as
+/// Linux freeing a vCPU only after the last fd reference,
+/// including a `KVM_RUN` in flight, drops.
 struct BridgeEntry {
     vm: u32,
     vcpu: u32,
     asid: u32,
-    backend: SvmRunBackend<BridgeSlatPool, NoPinAuthority>,
+    backend: Option<SvmRunBackend<BridgeSlatPool, NoPinAuthority>>,
     blocks: Vec<BridgePages>,
+    /// CPU of the last checkout; a different CPU at the
+    /// next checkout arms the ASID TLB flush.
+    last_run_cpu: Option<u32>,
+    /// Removal requested while checked out: pages and ASID
+    /// retire at checkin, not under the running guest.
+    destroy_pending: bool,
 }
 
 impl core::fmt::Debug for BridgeEntry {
@@ -1716,7 +1755,64 @@ impl core::fmt::Debug for BridgeEntry {
             .field("vm", &self.vm)
             .field("vcpu", &self.vcpu)
             .field("asid", &self.asid)
+            .field("checked_out", &self.backend.is_none())
+            .field("last_run_cpu", &self.last_run_cpu)
+            .field("destroy_pending", &self.destroy_pending)
             .finish_non_exhaustive()
+    }
+}
+
+/// A backend checked out of the bridge for one `KVM_RUN`
+/// dispatch, with the SVM residency on `cpu` held for its
+/// whole life. The caller must be pinned to `cpu`
+/// (preemption disabled) from checkout through
+/// [`SvmBridge::checkin_run`], so enable, entry and
+/// disable execute on one CPU (see [`crate::residency`]).
+/// Dropping without checkin leaks the residency and the
+/// backend slot — the bridge then refuses further
+/// checkouts of this vCPU with `EBUSY` rather than
+/// double-entering it — so checkin is not optional.
+pub struct CheckedOutBackend {
+    vm: u32,
+    vcpu: u32,
+    cpu: u32,
+    backend: SvmRunBackend<BridgeSlatPool, NoPinAuthority>,
+}
+
+impl core::fmt::Debug for CheckedOutBackend {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("CheckedOutBackend")
+            .field("vm", &self.vm)
+            .field("vcpu", &self.vcpu)
+            .field("cpu", &self.cpu)
+            .finish_non_exhaustive()
+    }
+}
+
+impl CheckedOutBackend {
+    pub fn vm(&self) -> u32 {
+        self.vm
+    }
+
+    pub fn vcpu(&self) -> u32 {
+        self.vcpu
+    }
+
+    /// CPU the residency is held on; checkin must run here.
+    pub fn cpu(&self) -> u32 {
+        self.cpu
+    }
+
+    /// Whether the next entry flushes the ASID (migration
+    /// or first entry), for fixtures and diagnostics.
+    pub fn tlb_flush_pending(&self) -> bool {
+        self.backend.tlb_flush_pending()
+    }
+}
+
+impl VcpuBackend for CheckedOutBackend {
+    fn run(&mut self, vcpu: &mut Vcpu, memslots: &MemslotRegistry) -> KvmResult<Exit> {
+        self.backend.run(vcpu, memslots)
     }
 }
 
@@ -1732,25 +1828,98 @@ impl core::fmt::Debug for BridgeEntry {
 /// backend is the selection errno (`ENODEV` absent,
 /// `EPERM` firmware-disabled).
 ///
-/// `KVM_RUN` stays `ENOSYS` ([`Self::run_backend`] returns
-/// `None`) until per-CPU SVM enablement (HSAVE/`EFER.SVME`
-/// plus migration/locking rules) lands: a constructed
-/// backend is necessary, not sufficient, to execute
-/// `VMRUN` soundly, and this seam does not fake it.
+/// `KVM_RUN` reaches a backend only through
+/// [`Self::checkout_run`], which acquires the per-CPU SVM
+/// residency (HSAVE/`EFER.SVME` via the enablement manager
+/// this bridge owns) and hands the backend out so no
+/// bridge lock is held across dispatch. Checkout is gated
+/// ([`RunGate`]): until pin authority (#3701) and XSAVE
+/// areas are wired it answers `ENOSYS` before allocating
+/// or enabling anything — a constructed backend is
+/// necessary, not sufficient, to execute `VMRUN` soundly,
+/// and this seam does not fake it.
 #[derive(Debug)]
-pub struct SvmBridge<S: BridgePageSource> {
+pub struct SvmBridge<
+    S: BridgePageSource,
+    O: SvmCpuOps = HardwareSvmOps,
+    A: HsaveAllocator = BridgeHsaveAllocator<S>,
+> {
     source: S,
     entries: Vec<BridgeEntry>,
     used_asids: Vec<u32>,
+    /// Per-CPU SVM enablement, instantiated here so
+    /// production actually owns one: lazy HSAVE allocation
+    /// on first residency per CPU, disabled and freed at
+    /// last release. Nothing is allocated or enabled at
+    /// construction (lazy-use rule).
+    enablement: SvmCpuEnablement<O, A>,
+    gate: RunGate,
 }
 
 impl<S: BridgePageSource> SvmBridge<S> {
-    pub fn new(source: S) -> Self {
+    /// Production bridge: hardware enablement ops and the
+    /// HSAVE allocator over a second instance of the page
+    /// source (the production source is the stateless frame
+    /// allocator; see [`BridgeHsaveAllocator`]). The run
+    /// gate starts closed; the owner opens it flag by flag
+    /// as preconditions land.
+    ///
+    /// # Safety
+    /// Every checkout/checkin pair must run at CPL 0 pinned
+    /// to the named CPU (preemption disabled across the
+    /// pair), with page-source blocks pinned, exclusively
+    /// owned and mapped writable in the kernel for their
+    /// whole life — the [`HardwareSvmOps`] and
+    /// [`BridgePages`] contracts, discharged by the devfs
+    /// adapter's pin and frame allocator.
+    pub unsafe fn new(source: S, hsave_source: S) -> Self {
+        // SAFETY: constructor contract above — CPL 0,
+        // pinned to the named CPU, HSAVE pages owned and
+        // pinned by the allocator for the residency.
+        let ops = unsafe { HardwareSvmOps::new() };
+        Self::new_with(
+            source,
+            ops,
+            BridgeHsaveAllocator::new(hsave_source),
+            RunGate::CLOSED,
+        )
+    }
+}
+
+impl<S: BridgePageSource, O: SvmCpuOps, A: HsaveAllocator> SvmBridge<S, O, A> {
+    /// Bridge with injected enablement ops, HSAVE allocator
+    /// and run gate: fixtures drive residency against fake
+    /// ops with the gate open, without touching MSRs.
+    pub fn new_with(source: S, ops: O, hsave_alloc: A, gate: RunGate) -> Self {
         Self {
             source,
             entries: Vec::new(),
             used_asids: Vec::new(),
+            enablement: SvmCpuEnablement::new(ops, hsave_alloc),
+            gate,
         }
+    }
+
+    /// The current run gate. Closed on main today: pin
+    /// authority and XSAVE areas are the missing flags.
+    pub fn run_gate(&self) -> RunGate {
+        self.gate
+    }
+
+    /// Open or close the run gate. The bridge owner calls
+    /// this only when a precondition is wired end to end
+    /// (#3701 for pin authority, the XSAVE slice for
+    /// areas); closing it again refuses new checkouts
+    /// without disturbing a run in flight.
+    pub fn set_run_gate(&mut self, gate: RunGate) {
+        self.gate = gate;
+    }
+
+    /// CPUs with SVM currently enabled by this bridge, for
+    /// fixtures and diagnostics. Zero until the first
+    /// checkout with the gate open.
+    pub fn svm_enabled_cpus(&self) -> usize {
+        self.enablement.enabled_count()
     }
 
     pub fn len(&self) -> usize {
@@ -1849,12 +2018,14 @@ impl<S: BridgePageSource> SvmBridge<S> {
         // SAFETY: blocks are pinned, exclusively owned and
         // held in the entry for the backend's whole life;
         // bitmaps deny-all above; ASID allocated and unique.
-        // SVM enablement on the executing CPU remains a
-        // precondition of `run`, and `run_backend` withholds
-        // the backend until that seam lands, so no `VMRUN`
-        // can execute against this construction yet. XSAVE
-        // areas are `None` likewise: required before a
-        // general guest runs, supplied by that seam.
+        // SVM enablement on the executing CPU is a
+        // precondition of `run`, discharged by residency
+        // checkout before the backend is handed out; the
+        // run gate withholds checkout until pin authority
+        // and XSAVE areas land, so no `VMRUN` can execute
+        // against this construction yet. XSAVE areas are
+        // `None` likewise: required before a general guest
+        // runs, supplied by that seam.
         let backend = unsafe {
             SvmRunBackend::new(
                 svm_caps,
@@ -1882,15 +2053,21 @@ impl<S: BridgePageSource> SvmBridge<S> {
             vm,
             vcpu,
             asid,
-            backend,
+            backend: Some(backend),
             blocks,
+            last_run_cpu: None,
+            destroy_pending: false,
         });
         Ok(())
     }
 
     /// Destroy one vCPU's backend (close / install
     /// rollback): backend dropped first, then pages return
-    /// to the source and the ASID frees for reuse.
+    /// to the source and the ASID frees for reuse. A vCPU
+    /// checked out for `KVM_RUN` is only marked
+    /// `destroy_pending` — its pages back the running
+    /// guest and retire at checkin — and still counts as
+    /// removed: no new checkout can name it.
     pub fn remove_vcpu(&mut self, vm: u32, vcpu: u32) -> bool {
         let Some(pos) = self
             .entries
@@ -1899,6 +2076,10 @@ impl<S: BridgePageSource> SvmBridge<S> {
         else {
             return false;
         };
+        if self.entries[pos].backend.is_none() {
+            self.entries[pos].destroy_pending = true;
+            return true;
+        }
         let entry = self.entries.remove(pos);
         self.used_asids.retain(|a| *a != entry.asid);
         let BridgeEntry {
@@ -1926,14 +2107,115 @@ impl<S: BridgePageSource> SvmBridge<S> {
         count
     }
 
-    /// The backend `KVM_RUN` may execute on, if any. `None`
-    /// today even for a constructed vCPU: per-CPU SVM
-    /// enablement and migration/locking are the next seam,
-    /// and entering without them faults or corrupts host
-    /// state. The caller answers `ENOSYS` via `NoBackend`;
-    /// exactly this place changes when enablement lands.
-    pub fn run_backend(&mut self, _vm: u32, _vcpu: u32) -> Option<&mut dyn VcpuBackend> {
-        None
+    /// Check a vCPU's backend out for one `KVM_RUN`
+    /// dispatch on `cpu`, acquiring the SVM residency
+    /// there. The caller must be pinned to `cpu`
+    /// (preemption disabled) and stay pinned through
+    /// [`Self::checkin_run`], so the enable sequence, guest
+    /// entry and disable all execute on the CPU whose
+    /// `EFER.SVME`/`MSR_VM_HSAVE_PA` they program — Linux
+    /// gets this from the preempt notifier's load/unload
+    /// pair; the pin is the sound subset until NARF has
+    /// one (see [`crate::residency`]).
+    ///
+    /// Refusals, in order, none of which allocate or
+    /// enable anything: run gate closed → `ENOSYS` (pin
+    /// authority / XSAVE areas not wired yet — the answer
+    /// on main today, before any other check so a VMM
+    /// cannot probe entry state through errno ordering);
+    /// unknown or destroy-pending vCPU → `EINVAL`; already
+    /// checked out (concurrent `KVM_RUN` on one vCPU) →
+    /// `EBUSY`. Then residency acquire: no SVM → `ENODEV`,
+    /// firmware-locked or already-owned SVM → `EPERM`,
+    /// HSAVE exhaustion → `ENOMEM` (the
+    /// [`crate::svm_cpu`] errno mapping). A checkout on a
+    /// different CPU than the last entry arms the ASID TLB
+    /// flush for the next `VMRUN`.
+    pub fn checkout_run(
+        &mut self,
+        vm: u32,
+        vcpu: u32,
+        cpu: u32,
+        caps: &SvmCaps,
+    ) -> KvmResult<CheckedOutBackend> {
+        if let Some(closed) = self.gate.closed_reason() {
+            return Err(closed.errno());
+        }
+        let Some(pos) = self
+            .entries
+            .iter()
+            .position(|e| e.vm == vm && e.vcpu == vcpu)
+        else {
+            return Err(Errno::Einval);
+        };
+        if self.entries[pos].destroy_pending {
+            return Err(Errno::Einval);
+        }
+        if self.entries[pos].backend.is_none() {
+            return Err(Errno::Ebusy);
+        }
+        // Acquire before taking the backend out: a refused
+        // residency leaves the entry untouched and runnable
+        // by a later checkout.
+        ensure_svm_enabled_for_run(&mut self.enablement, cpu, caps)?;
+        let entry = &mut self.entries[pos];
+        let mut backend = entry.backend.take().expect("checked present above");
+        if entry.last_run_cpu != Some(cpu) {
+            backend.note_cpu_migration();
+            entry.last_run_cpu = Some(cpu);
+        }
+        Ok(CheckedOutBackend {
+            vm,
+            vcpu,
+            cpu,
+            backend,
+        })
+    }
+
+    /// Return a checked-out backend after dispatch and
+    /// release its residency. Must run on the checkout CPU
+    /// (the caller's pin guarantees it): releasing from
+    /// another CPU would clear that CPU's `EFER.SVME`, not
+    /// the residency's. If removal was requested while
+    /// checked out, the entry retires here — backend
+    /// dropped, pages returned, ASID freed — after the
+    /// residency release, so SVM is disabled before the
+    /// VMCB/NPT pages can be recycled.
+    pub fn checkin_run(&mut self, checked: CheckedOutBackend) -> KvmResult<()> {
+        let CheckedOutBackend {
+            vm,
+            vcpu,
+            cpu,
+            backend,
+        } = checked;
+        // Release first, while the backend still exists but
+        // no guest is executing: the last release disables
+        // SVM and frees the HSAVE page on this CPU.
+        let released = release_svm_residency(&mut self.enablement, cpu);
+        let Some(pos) = self
+            .entries
+            .iter()
+            .position(|e| e.vm == vm && e.vcpu == vcpu)
+        else {
+            // Entry vanished under a checked-out backend:
+            // removal defers to checkin, so this is a bridge
+            // bug, not guest input. Drop the backend (its
+            // pages leak with the missing entry rather than
+            // being freed under hardware state) and report.
+            drop(backend);
+            return Err(Errno::Einval);
+        };
+        if self.entries[pos].destroy_pending {
+            let entry = self.entries.remove(pos);
+            self.used_asids.retain(|a| *a != entry.asid);
+            drop(backend);
+            for block in entry.blocks {
+                self.source.free_pages(block);
+            }
+        } else {
+            self.entries[pos].backend = Some(backend);
+        }
+        released.map(|_| ())
     }
 }
 
@@ -2664,10 +2946,46 @@ mod tests {
         }
     }
 
+    /// Fake enablement ops for residency fixtures: records
+    /// enable/disable per CPU, never touches an MSR.
+    #[derive(Debug, Default)]
+    struct FakeOps {
+        enables: Vec<(u32, u64)>,
+        disables: Vec<u32>,
+    }
+
+    impl SvmCpuOps for FakeOps {
+        type State = u64;
+
+        fn enable(
+            &mut self,
+            cpu: u32,
+            hsave_pa: u64,
+        ) -> Result<u64, narf_arch::x86_64::svm::EnableError> {
+            self.enables.push((cpu, hsave_pa));
+            Ok(hsave_pa)
+        }
+
+        fn disable(&mut self, cpu: u32, _state: &mut u64) {
+            self.disables.push(cpu);
+        }
+    }
+
+    type FixtureBridge = SvmBridge<FixtureSource, FakeOps, BridgeHsaveAllocator<FixtureSource>>;
+
+    fn fixture_bridge(gate: RunGate) -> FixtureBridge {
+        SvmBridge::new_with(
+            FixtureSource::default(),
+            FakeOps::default(),
+            BridgeHsaveAllocator::new(FixtureSource::default()),
+            gate,
+        )
+    }
+
     #[test]
     fn bridge_constructs_real_svm_backend_per_vcpu() {
         let caps = fixture_caps();
-        let mut bridge = SvmBridge::new(FixtureSource::default());
+        let mut bridge = fixture_bridge(RunGate::CLOSED);
         bridge.create_vcpu(0, 0, Some(&caps), None).unwrap();
         bridge.create_vcpu(0, 1, Some(&caps), None).unwrap();
         assert_eq!(bridge.len(), 2);
@@ -2678,8 +2996,13 @@ mod tests {
             bridge.create_vcpu(0, 0, Some(&caps), None),
             Err(Errno::Eexist)
         );
-        // Constructed but not runnable until enablement.
-        assert!(bridge.run_backend(0, 0).is_none());
+        // Constructed but not runnable while the run gate
+        // is closed: checkout is ENOSYS and enables nothing.
+        assert_eq!(
+            bridge.checkout_run(0, 0, 0, &caps).unwrap_err(),
+            Errno::Enosys
+        );
+        assert_eq!(bridge.svm_enabled_cpus(), 0);
         // Removal frees pages and the ASID for reuse.
         let live_before = bridge.source.live_pages;
         assert!(bridge.remove_vcpu(0, 0));
@@ -2695,7 +3018,7 @@ mod tests {
 
     #[test]
     fn bridge_refuses_honestly_without_svm() {
-        let mut bridge = SvmBridge::new(FixtureSource::default());
+        let mut bridge = fixture_bridge(RunGate::CLOSED);
         // Nothing probed / SVM absent: ENODEV, no entry.
         assert_eq!(bridge.create_vcpu(0, 0, None, None), Err(Errno::Enodev));
         let absent = SvmCaps::default();
@@ -2740,10 +3063,15 @@ mod tests {
         let caps = fixture_caps();
         // Fail the third block (IOPM): the first two blocks
         // must return to the source, no entry, ASID 1 free.
-        let mut bridge = SvmBridge::new(FixtureSource {
-            fail_on_call: Some(2),
-            ..FixtureSource::default()
-        });
+        let mut bridge = SvmBridge::new_with(
+            FixtureSource {
+                fail_on_call: Some(2),
+                ..FixtureSource::default()
+            },
+            FakeOps::default(),
+            BridgeHsaveAllocator::new(FixtureSource::default()),
+            RunGate::CLOSED,
+        );
         assert_eq!(
             bridge.create_vcpu(0, 0, Some(&caps), None),
             Err(Errno::Enomem)
@@ -2763,12 +3091,161 @@ mod tests {
             n_asids: 2,
             ..fixture_caps()
         };
-        let mut bridge = SvmBridge::new(FixtureSource::default());
+        let mut bridge = fixture_bridge(RunGate::CLOSED);
         bridge.create_vcpu(0, 0, Some(&caps), None).unwrap();
         assert_eq!(
             bridge.create_vcpu(0, 1, Some(&caps), None),
             Err(Errno::Enospc)
         );
         assert_eq!(bridge.len(), 1);
+    }
+
+    #[test]
+    fn checkout_gate_closed_enables_and_allocates_nothing() {
+        let caps = fixture_caps();
+        let mut bridge = fixture_bridge(RunGate::CLOSED);
+        bridge.create_vcpu(0, 0, Some(&caps), None).unwrap();
+        // Gate closed is ENOSYS even for a constructed
+        // vCPU, and for an unknown one too (no errno
+        // probing of entry state).
+        assert_eq!(
+            bridge.checkout_run(0, 0, 2, &caps).unwrap_err(),
+            Errno::Enosys
+        );
+        assert_eq!(
+            bridge.checkout_run(9, 9, 2, &caps).unwrap_err(),
+            Errno::Enosys
+        );
+        // Nothing enabled, no HSAVE record created.
+        assert_eq!(bridge.svm_enabled_cpus(), 0);
+        assert!(bridge.enablement.snapshot(2).is_none());
+        // Pin authority alone does not open the gate:
+        // XSAVE areas are still missing.
+        bridge.set_run_gate(RunGate {
+            pin_authority: true,
+            xsave_areas: false,
+        });
+        assert_eq!(
+            bridge.checkout_run(0, 0, 2, &caps).unwrap_err(),
+            Errno::Enosys
+        );
+        assert_eq!(bridge.svm_enabled_cpus(), 0);
+    }
+
+    #[test]
+    fn checkout_acquires_residency_checkin_releases_it() {
+        let caps = fixture_caps();
+        let mut bridge = fixture_bridge(RunGate::OPEN);
+        bridge.create_vcpu(0, 0, Some(&caps), None).unwrap();
+        bridge.create_vcpu(0, 1, Some(&caps), None).unwrap();
+
+        // Unknown vCPU with the gate open: EINVAL, nothing
+        // enabled.
+        assert_eq!(
+            bridge.checkout_run(0, 7, 2, &caps).unwrap_err(),
+            Errno::Einval
+        );
+        assert_eq!(bridge.svm_enabled_cpus(), 0);
+
+        // First checkout on CPU 2: HSAVE allocated, SVM
+        // enabled once, first-entry TLB flush armed.
+        let checked = bridge.checkout_run(0, 0, 2, &caps).unwrap();
+        assert_eq!(checked.cpu(), 2);
+        assert!(checked.tlb_flush_pending());
+        let snap = bridge.enablement.snapshot(2).unwrap();
+        assert!(snap.enabled && snap.users == 1 && snap.enables == 1);
+        assert!(snap.hsave_pa.is_some());
+        assert_eq!(bridge.svm_enabled_cpus(), 1);
+
+        // Concurrent checkout of the same vCPU: EBUSY, and
+        // the residency count is untouched.
+        assert_eq!(
+            bridge.checkout_run(0, 0, 2, &caps).unwrap_err(),
+            Errno::Ebusy
+        );
+        assert_eq!(bridge.enablement.snapshot(2).unwrap().users, 1);
+
+        // A second vCPU on the same CPU shares the
+        // residency: refcount only, no second enable/HSAVE.
+        let checked2 = bridge.checkout_run(0, 1, 2, &caps).unwrap();
+        let snap = bridge.enablement.snapshot(2).unwrap();
+        assert_eq!(snap.users, 2);
+        assert_eq!(snap.enables, 1);
+
+        // Checkin down: disable only at the last release,
+        // HSAVE freed with it.
+        bridge.checkin_run(checked).unwrap();
+        assert!(bridge.enablement.snapshot(2).unwrap().enabled);
+        bridge.checkin_run(checked2).unwrap();
+        let snap = bridge.enablement.snapshot(2).unwrap();
+        assert!(!snap.enabled && snap.users == 0);
+        assert!(snap.hsave_pa.is_none());
+        assert_eq!(snap.disables, 1);
+        assert_eq!(bridge.svm_enabled_cpus(), 0);
+    }
+
+    #[test]
+    fn checkout_migration_arms_tlb_flush_and_moves_residency() {
+        let caps = fixture_caps();
+        let mut bridge = fixture_bridge(RunGate::OPEN);
+        bridge.create_vcpu(0, 0, Some(&caps), None).unwrap();
+
+        let checked = bridge.checkout_run(0, 0, 2, &caps).unwrap();
+        bridge.checkin_run(checked).unwrap();
+        // Same CPU again: residency re-acquired there.
+        let checked = bridge.checkout_run(0, 0, 2, &caps).unwrap();
+        bridge.checkin_run(checked).unwrap();
+        assert_eq!(bridge.enablement.snapshot(2).unwrap().enables, 2);
+
+        // Different CPU: enablement moves (old CPU stays
+        // disabled — per-run residency holds nothing across
+        // runs), flush armed for the new CPU's ASID TLB.
+        let checked = bridge.checkout_run(0, 0, 5, &caps).unwrap();
+        assert!(checked.tlb_flush_pending());
+        assert!(bridge.enablement.snapshot(5).unwrap().enabled);
+        assert!(!bridge.enablement.snapshot(2).unwrap().enabled);
+        bridge.checkin_run(checked).unwrap();
+        assert_eq!(bridge.svm_enabled_cpus(), 0);
+    }
+
+    #[test]
+    fn checkout_refused_residency_leaves_entry_runnable() {
+        let caps = fixture_caps();
+        let mut bridge = fixture_bridge(RunGate::OPEN);
+        bridge.create_vcpu(0, 0, Some(&caps), None).unwrap();
+        // SVME already owned by someone else: EPERM, no
+        // allocation, backend still in the entry.
+        let owned = SvmCaps {
+            efer_svme: true,
+            ..caps
+        };
+        assert_eq!(
+            bridge.checkout_run(0, 0, 0, &owned).unwrap_err(),
+            Errno::Eperm
+        );
+        assert_eq!(bridge.svm_enabled_cpus(), 0);
+        let checked = bridge.checkout_run(0, 0, 0, &caps).unwrap();
+        bridge.checkin_run(checked).unwrap();
+    }
+
+    #[test]
+    fn remove_while_checked_out_defers_to_checkin() {
+        let caps = fixture_caps();
+        let mut bridge = fixture_bridge(RunGate::OPEN);
+        bridge.create_vcpu(0, 0, Some(&caps), None).unwrap();
+        let live_before = bridge.source.live_pages;
+        let checked = bridge.checkout_run(0, 0, 1, &caps).unwrap();
+        // Removal during the run: accepted, but pages and
+        // ASID retire only at checkin.
+        assert!(bridge.remove_vcpu(0, 0));
+        assert_eq!(bridge.source.live_pages, live_before);
+        assert_eq!(bridge.asid(0, 0), Some(1));
+        bridge.checkin_run(checked).unwrap();
+        assert!(bridge.is_empty());
+        assert_eq!(bridge.source.live_pages, 0);
+        assert_eq!(bridge.svm_enabled_cpus(), 0);
+        // ASID freed for reuse after the deferred retire.
+        bridge.create_vcpu(1, 0, Some(&caps), None).unwrap();
+        assert_eq!(bridge.asid(1, 0), Some(1));
     }
 }
