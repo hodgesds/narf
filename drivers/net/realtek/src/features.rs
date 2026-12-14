@@ -1654,45 +1654,18 @@ pub fn v2_csum_words(
     })
 }
 
-/// Build the v2 TSO words as the RTL8125/8126/8127 drivers program
-/// them: `GTSENV` + `GTTCPHO` in word0, MSS + IP/TCP checksum bits in
-/// word1. `None` when `mss` exceeds [`MSS_MAX`] or `gt_tcpho` exceeds
-/// [`GTTCPHO_MAX`].
-///
-/// LINUX-GAP (8125 family, kept unchanged on purpose): Linux's
-/// `rtl8169_tso_csum_v2` (r8169_main.c:4469-4489) puts *only* the MSS
-/// in opts2 for a TSO frame; the checksum bits belong to its
-/// CHECKSUM_PARTIAL arm. `TD1_IPv6_CS` is bit 28 = MSS bit 10, so for
-/// IPv6 this word also adds 1024 to any MSS below 1024. The r8169
-/// driver uses [`v2_tso_words_mss_only`]; moving the 8125 family over
-/// is that driver's change to make.
-pub fn v2_tso_words(
-    ip: IpVersion,
-    mss: u16,
-    gt_tcpho: u16,
-    vlan: Option<u16>,
-) -> Option<OffloadWords> {
-    if mss > MSS_MAX || gt_tcpho > GTTCPHO_MAX {
-        return None;
-    }
-    let gtsenv = match ip {
-        IpVersion::V4 => TD1_GTSENV4,
-        IpVersion::V6 => TD1_GTSENV6,
-    };
-    Some(OffloadWords {
-        word0: gtsenv | ((gt_tcpho as u32) << TCPHO_SHIFT),
-        word1: ((mss as u32) << TD1_MSS_SHIFT) | tx_vlan_word(vlan),
-    })
-}
-
 /// Build the v2 TSO words exactly as Linux's `rtl8169_tso_csum_v2`
-/// does for a GSO frame (r8169_main.c:4474-4489): word0 = `GTSENV4` /
-/// `GTSENV6` | transport offset << `GTTCPHO_SHIFT`; word1 = MSS <<
-/// `TD1_MSS_SHIFT` and nothing else (plus the VLAN insert field from
-/// `rtl8169_tx_vlan_tag`). `None` when `mss` exceeds [`MSS_MAX`] or
-/// `gt_tcpho` exceeds [`GTTCPHO_MAX`] — Linux's `features_check` drops
-/// TSO for such frames (:4663-4665).
-pub fn v2_tso_words_mss_only(
+/// does for a GSO frame (r8169_main.c:4474-4489, GPL-2.0): word0 =
+/// `GTSENV4` / `GTSENV6` | transport offset << `GTTCPHO_SHIFT`;
+/// word1 = MSS << `TD1_MSS_SHIFT` and nothing else (plus the VLAN
+/// insert field from `rtl8169_tx_vlan_tag`). The checksum bits
+/// belong to Linux's CHECKSUM_PARTIAL arm only; putting them in a
+/// TSO opts2 would corrupt the MSS field (`TD1_IPv6_CS` is bit 28 =
+/// MSS bit 10). One builder for the whole family (r8169 and the
+/// 8125/8126/8127 drivers). `None` when `mss` exceeds [`MSS_MAX`]
+/// or `gt_tcpho` exceeds [`GTTCPHO_MAX`] — Linux's `features_check`
+/// drops TSO for such frames (:4663-4665).
+pub fn v2_tso_words(
     ip: IpVersion,
     mss: u16,
     gt_tcpho: u16,
@@ -2653,25 +2626,22 @@ mod tests {
         if t.word0 != TD1_GTSENV4 | (34u32 << 18) {
             return TestResult::Fail("v2 TSO word0 must carry GTSENV4 + GTTCPHO");
         }
-        // LINUX-GAP pin: the 8125 family's builder keeps the csum bits
-        // in TSO opts2 (Linux puts only the MSS there; see
-        // v2_tso_words_mss_only). Changing this is the 8125 drivers' fix.
-        if t.word1 != TD1_IPV4_CS | TD1_TCP_CS | (1460u32 << 18) {
-            return TestResult::Fail("v2 TSO word1 must carry MSS + csum bits");
+        if t.word1 != 1460u32 << 18 {
+            return TestResult::Fail("v2 TSO word1 must carry the MSS alone");
         }
         // Linux's rtl8169_tso_csum_v2 (r8169_main.c:4486-4488): word0 =
         // GTSENV | offset << 18, word1 = mss << 18 only. IPv6 MSS 536:
         // no bit 28 (TD1_IPv6_CS) leaking into the MSS field.
-        match v2_tso_words_mss_only(IpVersion::V6, 536, 54, None) {
+        match v2_tso_words(IpVersion::V6, 536, 54, None) {
             Some(w) if w.word0 == TD1_GTSENV6 | (54u32 << 18) && w.word1 == 536u32 << 18 => {}
             _ => return TestResult::Fail("Linux-shaped v2 TSO words mismatch"),
         }
-        match v2_tso_words_mss_only(IpVersion::V4, 1460, 34, Some(0x0064)) {
+        match v2_tso_words(IpVersion::V4, 1460, 34, Some(0x0064)) {
             Some(w) if w.word1 == (1460u32 << 18) | (1 << 17) | 0x6400 => {}
             _ => return TestResult::Fail("Linux-shaped v2 TSO VLAN word mismatch"),
         }
-        if v2_tso_words_mss_only(IpVersion::V4, 0x800, 34, None).is_some()
-            || v2_tso_words_mss_only(IpVersion::V4, 1460, 0x80, None).is_some()
+        if v2_tso_words(IpVersion::V4, 0x800, 34, None).is_some()
+            || v2_tso_words(IpVersion::V4, 1460, 0x80, None).is_some()
         {
             return TestResult::Fail("Linux-shaped v2 TSO accepted an overflow");
         }

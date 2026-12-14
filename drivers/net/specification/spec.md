@@ -734,9 +734,8 @@ frame itself and builds its descriptors from the shared builders.
   to the 16 KiB TX slot buffer, and VLAN insertion on all four
   drivers. The v2 checksum layout is IP/TCP/UDP checksum bits +
   TCPHO in word1; v2 TSO is GTSENV + GTTCPHO in word0 and, on r8169,
-  the MSS alone in word1 (Linux `rtl8169_tso_csum_v2`; the 8125
-  family still ORs the checksum bits into TSO word1 — LINUX-GAP
-  pinned in `features.rs`); the v1 layout carries LSO + MSS + csum
+  the MSS alone in word1 (Linux `rtl8169_tso_csum_v2`, one shared
+  builder for the whole family); the v1 layout carries LSO + MSS + csum
   bits in word0. r8169 finishes the L4 checksum in software for
   frames shorter than ETH_ZLEN, for TCPHO > 0x3ff and on VER_34
   (Linux `rtl8169_features_check` → `skb_checksum_help`). The transport offset comes from

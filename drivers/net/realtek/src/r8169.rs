@@ -1210,7 +1210,7 @@ impl RtlNic {
     /// `rtl8169_features_check` (r8169_main.c:4655) and
     /// `rtl8169_tso_csum_v2` / `_v1` (:4451-4527) decisions:
     /// - TSO: v2 chips put GTSENV + transport offset in opts1 and the
-    ///   MSS alone in opts2 ([`crate::features::v2_tso_words_mss_only`]);
+    ///   MSS alone in opts2 ([`crate::features::v2_tso_words`]);
     ///   an offset beyond GTTCPHO_MAX or an MSS beyond 0x7ff cannot be
     ///   offloaded (Linux drops TSO and software-segments; NARF has no
     ///   driver GSO, so the frame is refused — LINUX-GAP). An IPv6
@@ -1238,7 +1238,7 @@ impl RtlNic {
             let info =
                 crate::features::parse_transport(frame).ok_or(NicError::UnsupportedOffload)?;
             let words = if self.csum_v2 {
-                crate::features::v2_tso_words_mss_only(info.ip, mss, info.offset, meta.vlan_tag)
+                crate::features::v2_tso_words(info.ip, mss, info.offset, meta.vlan_tag)
             } else if info.ip == crate::features::IpVersion::V4 {
                 crate::features::v1_tso_words(mss, meta.vlan_tag)
             } else {
