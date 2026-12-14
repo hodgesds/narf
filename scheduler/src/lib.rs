@@ -140,8 +140,9 @@ pub use budget::{
 #[cfg(feature = "cgroup")]
 pub use cgroup::{
     apply_affinity, apply_priority, cgroup_cycles_for, cgroup_set_affinity, cgroup_set_priority,
-    install_cgroup_affinity_hook, install_cgroup_cpu_hook, install_memory_pid_provider,
-    install_memory_pid_resolver, install_process_task_resolver, AffinityHook, CpuPriorityHook,
+    clear_affinity, install_cgroup_affinity_hook, install_cgroup_cpu_hook,
+    install_memory_pid_provider, install_memory_pid_resolver, install_process_task_resolver,
+    AffinityHook, CpuPriorityHook,
 };
 pub use cpu_lifecycle::{
     cpu_bring_up, cpu_online, cpu_take_offline, online_count, CpuLifecycle, HotPlugError,
@@ -4818,12 +4819,68 @@ pub fn __waker_flag_for_test(waker: &Waker) -> Option<bool> {
 /// Keeping the mask independently makes `sched_getaffinity(2)` exact during
 /// that interval and lets a concurrent setter publish an update that the slot
 /// consumes at the next cooperative poll boundary.
+///
+/// The user request and the cpuset constraint are separate masks, as in
+/// Linux (`user_cpus_ptr` vs the cpuset's effective set): neither writer
+/// destroys the other's mask. `affinity` caches the effective
+/// intersection the executor dispatches on — see [`compose_effective`].
 #[derive(Copy, Clone)]
 struct TaskAffinityEntry {
     id: TaskId,
+    /// `sched_setaffinity(2)` mask (or the spawn mask until the task
+    /// first sets one). Restored verbatim when the cpuset constraint
+    /// is detached.
+    user_mask: CpuSet,
+    /// `cpuset.cpus.effective` of the task's cgroup; `CpuSet::ALL`
+    /// when no cpuset constrains the task. Never empty: an empty
+    /// effective set is refused, never widened to `ALL`.
+    cpuset_mask: CpuSet,
+    /// Cached effective affinity: `user_mask ∩ cpuset_mask`, with the
+    /// disjoint fallback documented on [`compose_effective`].
     affinity: Affinity,
     realtime_pinned: bool,
     inherit_request: bool,
+    /// `false` for a pending entry created by a cpuset attach that
+    /// raced ahead of spawn registration (fork inheritance attaches
+    /// the child to its cgroup before publishing it). Registration
+    /// merges into such an entry instead of dropping its cpuset mask.
+    registered: bool,
+}
+
+/// Compose the effective dispatch mask from the user and cpuset masks.
+///
+/// Normally the intersection. When the two are disjoint — a task
+/// pinned to CPU 0 moved into a `{1}` cpuset — the cpuset is the hard
+/// constraint and wins outright (Linux forces the task into the
+/// cpuset's effective set on a cgroup move while retaining the user
+/// mask for detach), so the result is `cpuset_mask`, never empty and
+/// never widened to `ALL`. An empty `cpuset_mask` (which the setters
+/// refuse to store) falls back to the user mask rather than widening.
+fn compose_effective(user_mask: CpuSet, cpuset_mask: CpuSet) -> CpuSet {
+    let both = user_mask.intersection(cpuset_mask);
+    if !both.is_empty() {
+        both
+    } else if !cpuset_mask.is_empty() {
+        cpuset_mask
+    } else {
+        user_mask
+    }
+}
+
+/// Effective [`Affinity`] for a mask pair, keeping `preferred` when it
+/// survives the composition and otherwise naming the lowest online
+/// CPU in the effective set.
+fn effective_affinity(
+    user_mask: CpuSet,
+    cpuset_mask: CpuSet,
+    preferred: Option<CpuId>,
+) -> Affinity {
+    let allowed = compose_effective(user_mask, cpuset_mask);
+    let preferred = preferred
+        .filter(|cpu| allowed.contains(*cpu))
+        .or_else(|| lowest_allowed_cpu(allowed))
+        .or_else(|| allowed.first());
+    Affinity { allowed, preferred }
 }
 
 const NEW_TASK_AFFINITY_SHARD: IrqSafeSpinLock<alloc::vec::Vec<TaskAffinityEntry>> =
@@ -4838,7 +4895,11 @@ fn task_affinity_shard(id: TaskId) -> usize {
     id.raw() as usize % narf_lib::percpu::MAX_CPUS
 }
 
-fn register_task_affinity(id: TaskId, affinity: Affinity, realtime_pinned: bool) -> u64 {
+fn register_task_affinity(
+    id: TaskId,
+    affinity: Affinity,
+    realtime_pinned: bool,
+) -> (u64, Affinity) {
     register_task_affinity_with_inheritance(id, affinity, realtime_pinned, false)
 }
 
@@ -4847,19 +4908,41 @@ fn register_task_affinity_with_inheritance(
     affinity: Affinity,
     realtime_pinned: bool,
     inherit_request: bool,
-) -> u64 {
+) -> (u64, Affinity) {
     let shard = task_affinity_shard(id);
     let mut entries = TASK_AFFINITY[shard].lock();
+    // A pending entry (cpuset attach and/or an explicit setaffinity
+    // that landed before spawn publication) carries state newer than
+    // the spawn spec: keep its cpuset mask, and keep its user mask
+    // when it came from an explicit request rather than the spec.
+    let pending = entries.iter().find(|entry| entry.id == id).copied();
     entries.retain(|entry| entry.id != id);
+    let (user_mask, cpuset_mask, inherit_request) = match pending {
+        Some(pending) if !pending.registered => (
+            if pending.inherit_request {
+                pending.user_mask
+            } else {
+                affinity.allowed
+            },
+            pending.cpuset_mask,
+            inherit_request || pending.inherit_request,
+        ),
+        _ => (affinity.allowed, CpuSet::ALL, inherit_request),
+    };
+    let affinity = effective_affinity(user_mask, cpuset_mask, affinity.preferred);
     entries.push(TaskAffinityEntry {
         id,
+        user_mask,
+        cpuset_mask,
         affinity,
         realtime_pinned,
         inherit_request,
+        registered: true,
     });
-    TASK_AFFINITY_GENERATION[shard]
+    let generation = TASK_AFFINITY_GENERATION[shard]
         .fetch_add(1, Ordering::Release)
-        .wrapping_add(1)
+        .wrapping_add(1);
+    (generation, affinity)
 }
 
 fn unregister_task_affinity(id: TaskId) {
@@ -5023,7 +5106,9 @@ fn choose_fork_cpu(
     }
 }
 
-/// Return a live task's hard affinity mask.
+/// Return a live task's effective affinity mask: the user mask
+/// intersected with its cpuset constraint (see [`compose_effective`]).
+/// This is what `sched_getaffinity(2)` reports.
 pub fn task_affinity(id: TaskId) -> Option<CpuSet> {
     TASK_AFFINITY[task_affinity_shard(id)]
         .lock()
@@ -5034,12 +5119,17 @@ pub fn task_affinity(id: TaskId) -> Option<CpuSet> {
 
 /// Explicit affinity requests inherited by Linux fork/clone descendants.
 /// Native placement pins (notably boot init/getty/shell) are per-task only.
+///
+/// Only the *user* mask is inherited: the cpuset constraint is not a
+/// family pin — a forked child re-derives it by joining the parent's
+/// cgroup, and a child later moved out of the cpuset must not stay
+/// pinned by its parent's placement.
 pub fn inheritable_task_affinity(id: TaskId) -> Option<CpuSet> {
     TASK_AFFINITY[task_affinity_shard(id)]
         .lock()
         .iter()
         .find(|entry| entry.id == id && entry.inherit_request)
-        .map(|entry| entry.affinity.allowed)
+        .map(|entry| entry.user_mask)
 }
 
 /// Failure from [`set_task_affinity`].
@@ -5059,7 +5149,16 @@ pub fn task_last_cpu(id: TaskId) -> Option<u32> {
     user_policy::last_cpu(id)
 }
 
-/// Change a task's hard affinity and migrate a queued slot when necessary.
+/// Change a task's user affinity mask and migrate a queued slot when
+/// necessary.
+///
+/// Only the user mask is replaced; the cpuset constraint is untouched
+/// and the effective mask is recomposed. A request with no online CPU
+/// inside the task's cpuset is refused (`NoOnlineCpu`, Linux's
+/// `-EINVAL` from `__set_cpus_allowed_ptr`) and leaves both masks
+/// unchanged — `sched_setaffinity(2)` cannot escape a cpuset. The
+/// full online part of the request is retained as the user mask, so
+/// CPUs the cpuset currently excludes come back on detach.
 ///
 /// A currently-polled task observes the registry update immediately through
 /// [`task_affinity`] and is re-homed when that poll returns `Pending`. This is
@@ -5067,30 +5166,127 @@ pub fn task_last_cpu(id: TaskId) -> Option<u32> {
 /// never move a live kernel continuation, and never dispatch the next slice
 /// outside the new mask.
 pub fn set_task_affinity(id: TaskId, requested: CpuSet) -> Result<(), SetAffinityError> {
-    let allowed = requested.intersection(online_cpu_set());
-    if allowed.is_empty() {
+    let user_mask = requested.intersection(online_cpu_set());
+    if user_mask.is_empty() {
         return Err(SetAffinityError::NoOnlineCpu);
     }
-    let affinity = Affinity {
-        allowed,
-        preferred: lowest_allowed_cpu(allowed),
-    };
-    let affinity_generation = {
+    let (affinity, affinity_generation) = {
         let shard = task_affinity_shard(id);
         let mut entries = TASK_AFFINITY[shard].lock();
         let Some(entry) = entries.iter_mut().find(|entry| entry.id == id) else {
             return Err(SetAffinityError::TaskNotFound);
         };
-        if entry.realtime_pinned && entry.affinity != affinity {
+        if entry.realtime_pinned && entry.user_mask != user_mask {
             return Err(SetAffinityError::RealtimePinned);
         }
-        entry.affinity = affinity;
+        // The request must name an online CPU the cpuset permits;
+        // otherwise it is refused whole, user mask included.
+        if user_mask.intersection(entry.cpuset_mask).is_empty() {
+            return Err(SetAffinityError::NoOnlineCpu);
+        }
+        entry.user_mask = user_mask;
         entry.inherit_request = true;
-        TASK_AFFINITY_GENERATION[shard]
+        entry.affinity = effective_affinity(user_mask, entry.cpuset_mask, None);
+        let generation = TASK_AFFINITY_GENERATION[shard]
             .fetch_add(1, Ordering::Release)
-            .wrapping_add(1)
+            .wrapping_add(1);
+        (entry.affinity, generation)
     };
+    publish_task_affinity(id, affinity, affinity_generation);
+    Ok(())
+}
 
+/// Apply a cpuset constraint (`cpuset.cpus.effective`) to a task.
+///
+/// Only the cpuset mask is replaced; the user mask survives for
+/// detach. The effective mask is recomposed, forcing the task into
+/// the cpuset when its user mask is disjoint (see
+/// [`compose_effective`]). An empty mask — or one naming no online
+/// CPU — is refused and the previous constraint kept: an empty
+/// effective set must never widen a task to every CPU.
+///
+/// A task with no registry entry yet (fork inheritance attaches the
+/// child to its cgroup before spawn publication) gets a pending
+/// entry that registration later merges, so the constraint is not
+/// lost in that window. Returns `false` when the mask was refused.
+pub fn set_task_cpuset_mask(id: TaskId, mask: CpuSet) -> bool {
+    if mask.intersection(online_cpu_set()).is_empty() {
+        return false;
+    }
+    let (affinity, affinity_generation) = {
+        let shard = task_affinity_shard(id);
+        let mut entries = TASK_AFFINITY[shard].lock();
+        if !entries.iter().any(|entry| entry.id == id) {
+            entries.push(TaskAffinityEntry {
+                id,
+                user_mask: CpuSet::ALL,
+                cpuset_mask: CpuSet::ALL,
+                affinity: Affinity::any(),
+                realtime_pinned: false,
+                inherit_request: false,
+                registered: false,
+            });
+        }
+        let entry = entries
+            .iter_mut()
+            .find(|entry| entry.id == id)
+            .expect("cpuset entry just ensured");
+        let affinity = effective_affinity(entry.user_mask, mask, entry.affinity.preferred);
+        if entry.realtime_pinned && entry.affinity != affinity {
+            return false;
+        }
+        entry.cpuset_mask = mask;
+        entry.affinity = affinity;
+        let generation = TASK_AFFINITY_GENERATION[shard]
+            .fetch_add(1, Ordering::Release)
+            .wrapping_add(1);
+        (affinity, generation)
+    };
+    publish_task_affinity(id, affinity, affinity_generation);
+    true
+}
+
+/// Drop a task's cpuset constraint, restoring its user mask as the
+/// effective affinity. The detach half of [`set_task_cpuset_mask`]:
+/// leaving a cpuset returns the task to exactly the mask
+/// `sched_setaffinity(2)` last asked for, never to every CPU.
+/// Returns `false` when the task is unknown.
+pub fn clear_task_cpuset_mask(id: TaskId) -> bool {
+    let (affinity, affinity_generation) = {
+        let shard = task_affinity_shard(id);
+        let mut entries = TASK_AFFINITY[shard].lock();
+        let Some(pos) = entries.iter().position(|entry| entry.id == id) else {
+            return false;
+        };
+        if !entries[pos].registered && !entries[pos].inherit_request {
+            // A pending entry that only ever carried the cpuset mask:
+            // nothing to restore, drop it so it cannot leak into a
+            // later registration under a recycled id.
+            entries.remove(pos);
+            TASK_AFFINITY_GENERATION[shard].fetch_add(1, Ordering::Release);
+            return true;
+        }
+        let entry = &mut entries[pos];
+        let affinity = effective_affinity(entry.user_mask, CpuSet::ALL, entry.affinity.preferred);
+        if entry.realtime_pinned && entry.affinity != affinity {
+            return false;
+        }
+        entry.cpuset_mask = CpuSet::ALL;
+        entry.affinity = affinity;
+        let generation = TASK_AFFINITY_GENERATION[shard]
+            .fetch_add(1, Ordering::Release)
+            .wrapping_add(1);
+        (affinity, generation)
+    };
+    publish_task_affinity(id, affinity, affinity_generation);
+    true
+}
+
+/// Push a recomposed effective affinity into the task's queued or
+/// parked slot, migrating it when its current CPU is no longer
+/// allowed. A mid-poll task has no slot in either queue; its requeue
+/// path reads the registry.
+fn publish_task_affinity(id: TaskId, affinity: Affinity, affinity_generation: u64) {
     // If the task is queued, update and (when its old CPU is no longer
     // allowed) move it before it can dispatch again. At most one READY lock is
     // held at a time; enqueue_on acquires the destination only after removal.
@@ -5100,7 +5296,7 @@ pub fn set_task_affinity(id: TaskId, requested: CpuSet) -> Result<(), SetAffinit
             let mut queue = ready.lock();
             let queue = queue.as_mut()?;
             let pos = queue.iter().position(|slot| slot.id == id)?;
-            if allowed.contains(CpuId(cpu as u32)) {
+            if affinity.allowed.contains(CpuId(cpu as u32)) {
                 queue[pos].spec.affinity = affinity;
                 queue[pos].affinity_generation = affinity_generation;
                 return Some(None);
@@ -5123,11 +5319,11 @@ pub fn set_task_affinity(id: TaskId, requested: CpuSet) -> Result<(), SetAffinit
         });
         if let Some(moved) = found {
             let Some(moved) = moved else {
-                return Ok(());
+                return;
             };
             let target = target_cpu_for_affinity(affinity, cpu);
             enqueue_on(target, moved, policy::TaskEnqueueReason::Migrated);
-            return Ok(());
+            return;
         }
 
         let parked = {
@@ -5141,8 +5337,8 @@ pub fn set_task_affinity(id: TaskId, requested: CpuSet) -> Result<(), SetAffinit
             };
             entry.slot.spec.affinity = affinity;
             entry.slot.affinity_generation = affinity_generation;
-            if allowed.contains(cpu_id) {
-                return Ok(());
+            if affinity.allowed.contains(cpu_id) {
+                return;
             }
             slots.remove(&id)
         };
@@ -5152,13 +5348,12 @@ pub fn set_task_affinity(id: TaskId, requested: CpuSet) -> Result<(), SetAffinit
             unlink_parked_wake(cpu, &entry.slot.awake);
             let target = target_cpu_for_affinity(affinity, cpu);
             enqueue_on(target, entry.slot, policy::TaskEnqueueReason::Migrated);
-            return Ok(());
+            return;
         }
     }
 
     // The live slot is currently being polled (or is in the tiny
     // poll-return→requeue interval). Its requeue path reads TASK_AFFINITY.
-    Ok(())
 }
 
 fn registered_affinity(id: TaskId) -> Option<Affinity> {
@@ -6438,8 +6633,12 @@ where
     }
     spec.affinity = normalize_spawn_affinity(spec.affinity);
     let id = TaskId(NEXT_TASK_ID.fetch_add(1, Ordering::Relaxed));
+    // Registration merges any pending cpuset mask; the slot carries
+    // the effective affinity so its first dispatch is already inside
+    // the cpuset.
+    let (affinity_generation, effective) = register_task_affinity(id, spec.affinity, false);
+    spec.affinity = effective;
     let cpu = target_cpu(&spec);
-    let affinity_generation = register_task_affinity(id, spec.affinity, false);
     let awake = new_wake_cell(id, 0, false);
     #[cfg(feature = "native-ring")]
     let authority = authority::prepare(id, domain);
@@ -6511,7 +6710,8 @@ where
     spec.budget_cap = Some(*authority);
     spec.work_kind = WorkKind::KernelThread;
     let id = TaskId(NEXT_TASK_ID.fetch_add(1, Ordering::Relaxed));
-    let affinity_generation = register_task_affinity(id, spec.affinity, true);
+    let (affinity_generation, effective) = register_task_affinity(id, spec.affinity, true);
+    spec.affinity = effective;
     let awake = new_wake_cell(id, cpu as u32, false);
     #[cfg(feature = "native-ring")]
     let authority = authority::prepare(id, opts.domain);
@@ -6773,8 +6973,10 @@ where
     ));
     #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
     let task: BoxedTask = Box::pin(f);
-    let cpu = target_cpu(&spec);
-    let affinity_generation = register_task_affinity_with_inheritance(
+    // Registration merges any pending cpuset mask (fork inheritance
+    // attaches before publication); the slot carries the effective
+    // affinity so its first dispatch is already inside the cpuset.
+    let (affinity_generation, effective) = register_task_affinity_with_inheritance(
         id,
         spec.affinity,
         false,
@@ -6783,6 +6985,8 @@ where
             .inherited_affinity
             .load(Ordering::Acquire),
     );
+    spec.affinity = effective;
+    let cpu = target_cpu(&spec);
     #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
     let direct_eligible = spec.class == SchedClass::Default
         && spec.priority == Priority::NORMAL

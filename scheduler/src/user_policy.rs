@@ -763,7 +763,7 @@ mod tests {
             affinity: Affinity::pinned(CpuId(cpu as u32)),
             ..TaskSpec::default()
         };
-        let affinity_generation = crate::register_task_affinity(id, spec.affinity, false);
+        let (affinity_generation, _) = crate::register_task_affinity(id, spec.affinity, false);
         let slot = crate::TaskSlot {
             origin: "test",
             site: core::panic::Location::caller(),
@@ -1230,7 +1230,8 @@ mod tests {
             child.spec.affinity,
             false,
             inherited,
-        );
+        )
+        .0;
         if crate::inheritable_task_affinity(child.id) != Some(pin) {
             return TestResult::Fail("inherited CPU request was lost for grandchildren");
         }
