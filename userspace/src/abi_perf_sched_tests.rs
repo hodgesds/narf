@@ -9,8 +9,8 @@
 //! with explicit timestamps and a simulated counter pool.
 
 use crate::perf_event::sched::{
-    event_filter_match, initially_enabled, mux_handler_rearms, rotated_pass_selects,
-    FlexibleSchedIn, SchedState, Slot, TimeLedger, NO_TASK,
+    event_filter_match, group_needs_sched_in, initially_enabled, mux_handler_rearms,
+    rotated_pass_selects, FlexibleSchedIn, SchedState, Slot, TimeLedger, NO_TASK,
 };
 use narf_kernel_test::{kernel_test_in, TestResult};
 use narf_lib::cpumask::CpuMask;
@@ -213,6 +213,90 @@ fn perf_sibling_starts_enabled() -> TestResult {
     TestResult::Pass
 }
 kernel_test_in!("syscall_abi/perf", perf_sibling_starts_enabled);
+
+/// A metric group end to end on a simulated counter pool: the leader
+/// opens disabled=1, the sibling disabled=0, and only the leader is
+/// enabled. The sibling starts enabled, so the group pass installs
+/// leader and sibling on distinct counters together, both accrue the
+/// same time_running across a rotation out and back in, and neither is
+/// left waiting while the other counts. A sibling enabled after its
+/// leader is already ACTIVE is still added by a later pass, even after
+/// a waiting group cleared `can_add_hw`.
+fn perf_group_leader_and_sibling_both_count() -> TestResult {
+    let leader_enabled = initially_enabled(true, true, true);
+    let sibling_enabled = initially_enabled(false, false, true);
+    if leader_enabled || !sibling_enabled {
+        return TestResult::Fail("metric group open states are wrong");
+    }
+    // The leader enable makes the whole group schedulable: the sibling
+    // needs no enable of its own, and a disabled sibling never blocks.
+    if !group_needs_sched_in(false, [(sibling_enabled, false)])
+        || group_needs_sched_in(true, [(false, false)])
+        || group_needs_sched_in(true, [(sibling_enabled, true)])
+    {
+        return TestResult::Fail("group_sched_in need is misjudged");
+    }
+    let mut leader = SchedState::<u8>::new(narf_lib::percpu::MAX_CPUS);
+    let mut sibling = SchedState::<u8>::new(narf_lib::percpu::MAX_CPUS);
+    leader.times.start_enabled(0, T0);
+    sibling.times.start_enabled(0, T0);
+    // group_sched_in on a 2-counter pool: both install, on distinct
+    // counters, or neither does.
+    let mut free = 2u8;
+    let mut merge = FlexibleSchedIn::new();
+    let scheduled = merge.visit_member_addition(false, || {
+        if free < 2 {
+            return false;
+        }
+        free -= 2;
+        leader.install(0, slot(0), T0);
+        sibling.install(0, slot(1), T0);
+        true
+    });
+    if !scheduled
+        || leader.active_cpus() != CpuMask::single(0)
+        || sibling.active_cpus() != CpuMask::single(0)
+        || leader.slots[0] == sibling.slots[0]
+    {
+        return TestResult::Fail("leader and sibling did not go on together");
+    }
+    // Rotation out and back in moves both; time_running stays equal, so
+    // the sibling's count is scaled by the same interval as the leader's.
+    if leader.uninstall(0, T0 + 10 * MS) != Some(slot(0))
+        || sibling.uninstall(0, T0 + 10 * MS) != Some(slot(1))
+    {
+        return TestResult::Fail("rotation did not hand back both counters");
+    }
+    leader.install(0, slot(1), T0 + 20 * MS);
+    sibling.install(0, slot(0), T0 + 20 * MS);
+    if leader.times.read(T0 + 25 * MS) != (25 * MS, 15 * MS)
+        || sibling.times.read(T0 + 25 * MS) != (25 * MS, 15 * MS)
+    {
+        return TestResult::Fail("sibling time_running diverged from the leader");
+    }
+    // The remote-enable race: leader ACTIVE, sibling enabled but not on
+    // a counter. A waiting group ahead of it cleared can_add_hw, yet the
+    // member addition is still tried and lands.
+    let mut race_leader = SchedState::<u8>::new(narf_lib::percpu::MAX_CPUS);
+    let mut race_sibling = SchedState::<u8>::new(narf_lib::percpu::MAX_CPUS);
+    race_leader.install(0, slot(0), T0);
+    if !group_needs_sched_in(true, [(sibling_enabled, false)]) {
+        return TestResult::Fail("active leader with waiting sibling needs no pass");
+    }
+    let mut merge = FlexibleSchedIn::new();
+    if merge.visit(|| false) {
+        return TestResult::Fail("a group that cannot fit was scheduled");
+    }
+    let added = merge.visit_member_addition(true, || {
+        race_sibling.install(0, slot(1), T0 + MS);
+        true
+    });
+    if !added || race_sibling.active_cpus() != CpuMask::single(0) {
+        return TestResult::Fail("waiting sibling was not added to its active leader");
+    }
+    TestResult::Pass
+}
+kernel_test_in!("syscall_abi/perf", perf_group_leader_and_sibling_both_count);
 
 /// The per-CPU context bookkeeping a switch hook and an exit rely on.
 fn perf_ctx_bookkeeping() -> TestResult {
