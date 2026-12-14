@@ -9408,7 +9408,10 @@ fn note_root_load() {
 }
 
 #[doc(hidden)]
-#[cfg(any(test, feature = "kernel-test"))]
+#[cfg(all(
+    feature = "kernel-test",
+    any(target_arch = "x86_64", target_arch = "aarch64")
+))]
 pub(crate) fn root_load_count(cpu: usize) -> u64 {
     ROOT_LOADS[cpu.min(narf_lib::percpu::MAX_CPUS - 1)].load(Ordering::Acquire)
 }

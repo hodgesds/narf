@@ -2593,6 +2593,7 @@ pub(crate) mod tests {
         pub(crate) fn load(&self, address: u64, len: usize) -> Vec<u8> {
             read(self, address, len).expect("fixture load")
         }
+        #[cfg(feature = "kernel-test")]
         pub(crate) fn fault_read_at(&self, address: Option<u64>) {
             *self.fail_read.lock() = address;
         }

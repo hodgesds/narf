@@ -170,19 +170,19 @@ impl core::fmt::Debug for StreamSession {
     }
 }
 impl StreamSession {
-    #[cfg(any(test, feature = "kernel-test"))]
+    #[cfg(feature = "kernel-test")]
     pub(crate) fn reserve_for_test(index: u32) -> Result<Arc<Self>, FsError> {
         Self::reserve(index)
     }
-    #[cfg(any(test, feature = "kernel-test"))]
+    #[cfg(feature = "kernel-test")]
     pub(crate) fn subscribe_for_test(self: &Arc<Self>) -> Result<Arc<Self>, FsError> {
         self.subscribe()
     }
-    #[cfg(any(test, feature = "kernel-test"))]
+    #[cfg(feature = "kernel-test")]
     pub(crate) fn read_for_test(&self, out: &mut [u8]) -> Result<usize, FsError> {
         self.read(out)
     }
-    #[cfg(any(test, feature = "kernel-test"))]
+    #[cfg(feature = "kernel-test")]
     pub(crate) fn stop_for_test(&self) {
         self.stop.store(true, Ordering::Release);
     }

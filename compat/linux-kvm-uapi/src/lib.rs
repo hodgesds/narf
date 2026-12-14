@@ -328,8 +328,10 @@ mod tests {
         assert_eq!(core::mem::size_of::<KvmRun>(), 2352);
         assert_eq!(KVM_API_VERSION, 12);
         assert_eq!(KVM_SET_USER_MEMORY_REGION, 0x4020_AE46);
-        let mut run = KvmRun::default();
-        run.exit_reason = KVM_EXIT_MMIO;
+        let run = KvmRun {
+            exit_reason: KVM_EXIT_MMIO,
+            ..KvmRun::default()
+        };
         assert_eq!(run.exit_reason, 6);
     }
 }

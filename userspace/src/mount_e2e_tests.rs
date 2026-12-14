@@ -359,7 +359,7 @@ kernel_test_in!(
 /// a semantic value (`metacopy=on`) must still be refused rather than
 /// silently claimed.
 fn smoke_mount_overlay_accepts_linux_off_options() -> TestResult {
-    use narf_filesystem::{FsInstance, MemFs};
+    use narf_filesystem::MemFs;
 
     let _kbuf = crate::handlers::kernel_buffers_guard();
     set_task(0x71_41);

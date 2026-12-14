@@ -109,7 +109,7 @@ pub fn map_bar_control(
     .map_err(|_| narf_bus::ProbeError::BadDevice)
 }
 
-#[cfg(any(test, feature = "kernel-test"))]
+#[cfg(feature = "kernel-test")]
 mod tests {
     use super::*;
     use alloc::{vec, vec::Vec};

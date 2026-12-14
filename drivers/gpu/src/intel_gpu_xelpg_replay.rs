@@ -475,7 +475,7 @@ impl Replays {
     }
 
     /// Decide the option instead of reading the boot command line (fixtures).
-    #[cfg(any(test, feature = "kernel-test"))]
+    #[cfg(feature = "kernel-test")]
     pub(crate) fn set_opted_in(&mut self, on: bool) {
         self.opt = Some(on);
     }

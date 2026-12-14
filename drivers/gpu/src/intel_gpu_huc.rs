@@ -337,7 +337,7 @@ impl Firmware {
             .map_err(|_| FirmwareError::Revoked)?
     }
     /// An authorized-equivalent image for native fixtures.
-    #[cfg(any(test, feature = "kernel-test"))]
+    #[cfg(feature = "kernel-test")]
     pub(crate) fn from_fixture(platform: GtPlatform, bytes: &[u8]) -> Result<Self, FirmwareError> {
         validate(platform, bytes)?;
         Ok(Self {

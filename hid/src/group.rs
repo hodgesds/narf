@@ -110,6 +110,122 @@ impl HidGroup {
     }
 }
 
+/// Win8 multitouch Feature usages (Linux
+/// `hid-core.c:853-859`, `hid_scan_feature_usage`): the usage
+/// value is the full 32-bit `(page << 16) | id`.
+const WIN8_FEATURE_USAGE_C5: (u16, u16) = (0xFF00, 0x00C5);
+const WIN8_FEATURE_USAGE_C6: (u16, u16) = (0xFF00, 0x00C6);
+
+/// First vendor-specific usage page (Linux `HID_UP_MSVENDOR`,
+/// `hid.h:165`): any collection usage page at or above this
+/// sets the `VENDOR_SPECIFIC` scan flag.
+const VENDOR_PAGE_FLOOR: u16 = 0xFF00;
+
+/// Google vendor usage page (Linux `HID_UP_GOOGLEVENDOR`,
+/// `hid.h:173`).
+const GOOGLE_VENDOR_PAGE: u16 = 0xFFD1;
+/// Vivaldi usage on the Google vendor page (Linux
+/// `hid-core.c:887-892`: `HID_UP_GOOGLEVENDOR | 0x0001`).
+const GOOGLE_VENDOR_VIVALDI_USAGE: u16 = 0x0001;
+
+/// Wacom vendor ID (Linux `USB_VENDOR_ID_WACOM`,
+/// `hid-ids.h:1598`).
+const VENDOR_WACOM: u16 = 0x056A;
+/// Synaptics vendor ID (Linux `USB_VENDOR_ID_SYNAPTICS`,
+/// `hid-ids.h:1461`).
+const VENDOR_SYNAPTICS: u16 = 0x06CB;
+
+/// Assign a HID device group from a parsed report descriptor
+/// plus the descriptor VID:PID — Linux
+/// `hid_scan_report` (`drivers/hid/hid-core.c:934-998`,
+/// v7.4-rc5), ported to the parsed [`ReportDescriptor`].
+///
+/// `vendor` / `product` are the HID descriptor's `wVendorID` /
+/// `wProductID` (what Linux reads from the HID descriptor in
+/// `i2c_hid_fetch_hid_descriptor`), not the ACPI `_HID`.
+pub fn scan_group(d: &ReportDescriptor, vendor: u16, _product: u16) -> HidGroup {
+    let mut group = HidGroup::Generic;
+    let mut mt_win8 = false;
+    let mut vendor_specific = false;
+    let mut gd_pointer = false;
+
+    // `hid_scan_input_usage` / `hid_scan_feature_usage`, over the
+    // parsed fields. Linux scans only non-constant Input items
+    // for ContactID, and only Feature items for the Win8 usages.
+    for f in &d.fields {
+        match f.kind {
+            FieldKind::Input => {
+                if f.flags.contains(FieldFlags::CONSTANT) {
+                    continue;
+                }
+                if f.usages
+                    .iter()
+                    .any(|&(p, u)| p == digitizer::PAGE && u == digitizer::CONTACT_ID)
+                {
+                    group = HidGroup::Multitouch;
+                }
+            }
+            FieldKind::Feature => {
+                for &(p, u) in &f.usages {
+                    if (p, u) == WIN8_FEATURE_USAGE_C5
+                        && f.report_count == 256
+                        && f.report_size == 8
+                    {
+                        mt_win8 = true;
+                    }
+                    if (p, u) == WIN8_FEATURE_USAGE_C6 && f.report_count == 1 && f.report_size == 8
+                    {
+                        mt_win8 = true;
+                    }
+                }
+            }
+            FieldKind::Output => {}
+        }
+    }
+
+    // `hid_scan_collection`, over every Usage pending at each
+    // collection open (`d.collections`, in declaration order).
+    // The SensorHub signal is the parser's
+    // `has_sensor_collection` flag, not this loop: Linux keys it
+    // on the *global* Usage Page in force at the Collection open
+    // plus the collection kind, which the per-Usage list cannot
+    // express.
+    if d.has_sensor_collection {
+        group = HidGroup::SensorHub;
+    }
+    for &(p, u) in d.collections.iter() {
+        if p == generic_desktop::PAGE && u == generic_desktop::POINTER {
+            gd_pointer = true;
+        }
+        if p >= VENDOR_PAGE_FLOOR {
+            vendor_specific = true;
+        }
+        if p == GOOGLE_VENDOR_PAGE && u == GOOGLE_VENDOR_VIVALDI_USAGE {
+            group = HidGroup::Vivaldi;
+        }
+    }
+
+    // Post-scan flags (Linux `hid_scan_report:974-998`).
+    if mt_win8 && group == HidGroup::Multitouch {
+        group = HidGroup::MultitouchWin8;
+    }
+
+    // Vendor-specific handling. Linux's Wacom branch is
+    // unconditional; the Synaptics branch requires the device
+    // to still be Generic with both scan flags set.
+    match vendor {
+        VENDOR_WACOM => group = HidGroup::Wacom,
+        VENDOR_SYNAPTICS => {
+            if group == HidGroup::Generic && vendor_specific && gd_pointer {
+                group = HidGroup::Rmi;
+            }
+        }
+        _ => {}
+    }
+
+    group
+}
+
 #[cfg(test)]
 mod host_tests {
     use super::*;
@@ -230,120 +346,4 @@ mod host_tests {
         assert!(crate::ptp::detect(&d).is_none());
         assert!(crate::touchscreen::detect(&d).is_some());
     }
-}
-
-/// Win8 multitouch Feature usages (Linux
-/// `hid-core.c:853-859`, `hid_scan_feature_usage`): the usage
-/// value is the full 32-bit `(page << 16) | id`.
-const WIN8_FEATURE_USAGE_C5: (u16, u16) = (0xFF00, 0x00C5);
-const WIN8_FEATURE_USAGE_C6: (u16, u16) = (0xFF00, 0x00C6);
-
-/// First vendor-specific usage page (Linux `HID_UP_MSVENDOR`,
-/// `hid.h:165`): any collection usage page at or above this
-/// sets the `VENDOR_SPECIFIC` scan flag.
-const VENDOR_PAGE_FLOOR: u16 = 0xFF00;
-
-/// Google vendor usage page (Linux `HID_UP_GOOGLEVENDOR`,
-/// `hid.h:173`).
-const GOOGLE_VENDOR_PAGE: u16 = 0xFFD1;
-/// Vivaldi usage on the Google vendor page (Linux
-/// `hid-core.c:887-892`: `HID_UP_GOOGLEVENDOR | 0x0001`).
-const GOOGLE_VENDOR_VIVALDI_USAGE: u16 = 0x0001;
-
-/// Wacom vendor ID (Linux `USB_VENDOR_ID_WACOM`,
-/// `hid-ids.h:1598`).
-const VENDOR_WACOM: u16 = 0x056A;
-/// Synaptics vendor ID (Linux `USB_VENDOR_ID_SYNAPTICS`,
-/// `hid-ids.h:1461`).
-const VENDOR_SYNAPTICS: u16 = 0x06CB;
-
-/// Assign a HID device group from a parsed report descriptor
-/// plus the descriptor VID:PID — Linux
-/// `hid_scan_report` (`drivers/hid/hid-core.c:934-998`,
-/// v7.4-rc5), ported to the parsed [`ReportDescriptor`].
-///
-/// `vendor` / `product` are the HID descriptor's `wVendorID` /
-/// `wProductID` (what Linux reads from the HID descriptor in
-/// `i2c_hid_fetch_hid_descriptor`), not the ACPI `_HID`.
-pub fn scan_group(d: &ReportDescriptor, vendor: u16, _product: u16) -> HidGroup {
-    let mut group = HidGroup::Generic;
-    let mut mt_win8 = false;
-    let mut vendor_specific = false;
-    let mut gd_pointer = false;
-
-    // `hid_scan_input_usage` / `hid_scan_feature_usage`, over the
-    // parsed fields. Linux scans only non-constant Input items
-    // for ContactID, and only Feature items for the Win8 usages.
-    for f in &d.fields {
-        match f.kind {
-            FieldKind::Input => {
-                if f.flags.contains(FieldFlags::CONSTANT) {
-                    continue;
-                }
-                if f.usages
-                    .iter()
-                    .any(|&(p, u)| p == digitizer::PAGE && u == digitizer::CONTACT_ID)
-                {
-                    group = HidGroup::Multitouch;
-                }
-            }
-            FieldKind::Feature => {
-                for &(p, u) in &f.usages {
-                    if (p, u) == WIN8_FEATURE_USAGE_C5
-                        && f.report_count == 256
-                        && f.report_size == 8
-                    {
-                        mt_win8 = true;
-                    }
-                    if (p, u) == WIN8_FEATURE_USAGE_C6 && f.report_count == 1 && f.report_size == 8
-                    {
-                        mt_win8 = true;
-                    }
-                }
-            }
-            FieldKind::Output => {}
-        }
-    }
-
-    // `hid_scan_collection`, over every Usage pending at each
-    // collection open (`d.collections`, in declaration order).
-    // The SensorHub signal is the parser's
-    // `has_sensor_collection` flag, not this loop: Linux keys it
-    // on the *global* Usage Page in force at the Collection open
-    // plus the collection kind, which the per-Usage list cannot
-    // express.
-    if d.has_sensor_collection {
-        group = HidGroup::SensorHub;
-    }
-    for &(p, u) in d.collections.iter() {
-        if p == generic_desktop::PAGE && u == generic_desktop::POINTER {
-            gd_pointer = true;
-        }
-        if p >= VENDOR_PAGE_FLOOR {
-            vendor_specific = true;
-        }
-        if p == GOOGLE_VENDOR_PAGE && u == GOOGLE_VENDOR_VIVALDI_USAGE {
-            group = HidGroup::Vivaldi;
-        }
-    }
-
-    // Post-scan flags (Linux `hid_scan_report:974-998`).
-    if mt_win8 && group == HidGroup::Multitouch {
-        group = HidGroup::MultitouchWin8;
-    }
-
-    // Vendor-specific handling. Linux's Wacom branch is
-    // unconditional; the Synaptics branch requires the device
-    // to still be Generic with both scan flags set.
-    match vendor {
-        VENDOR_WACOM => group = HidGroup::Wacom,
-        VENDOR_SYNAPTICS => {
-            if group == HidGroup::Generic && vendor_specific && gd_pointer {
-                group = HidGroup::Rmi;
-            }
-        }
-        _ => {}
-    }
-
-    group
 }

@@ -1396,6 +1396,7 @@ impl<'a, M: MmioWindow + ?Sized> LtPhy<'a, M> {
 
     /// Hold `dc` as the display-35 `DC_off` well across each transaction
     /// instead of the production service.
+    #[cfg(feature = "kernel-test")]
     pub(crate) fn with_dc_off(mut self, dc: &'a dyn crate::intel_gpu_dc_states::DcOff) -> Self {
         self.dc_off = dc;
         self

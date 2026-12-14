@@ -615,7 +615,7 @@ impl<M: MmioWindow, A: BootAllocator> GuCGt<M, A> {
         self.parts.boot.platform().is_dg2()
     }
 
-    #[cfg(any(test, feature = "kernel-test"))]
+    #[cfg(feature = "kernel-test")]
     pub(crate) fn vram_cpu_access(&self, epoch: u64) -> bool {
         self.vram_access(epoch).is_ok()
     }
@@ -1937,7 +1937,7 @@ impl<M: MmioWindow, A: BootAllocator> GuCGt<M, A> {
 
     /// Exercise raw flush-ticket ownership without a CPU-clear lease.
     /// Production CPU clears must retain their target before any BAR write.
-    #[cfg(any(test, feature = "kernel-test"))]
+    #[cfg(feature = "kernel-test")]
     pub(crate) fn begin_vram_flush(&mut self, epoch: u64, now: u64) -> Result<u64, GtError> {
         if epoch == 0 || self.user_epoch() != Some(epoch) {
             return Err(GtError::State);
@@ -3087,7 +3087,7 @@ impl<M: MmioWindow, A: BootAllocator> GuCGt<M, A> {
 
     /// Which GuC of the tile this owner boots.
     // Read only by native fixtures.
-    #[cfg_attr(not(any(test, feature = "kernel-test")), allow(dead_code))]
+    #[cfg(feature = "kernel-test")]
     pub(crate) fn guc_role(&self) -> crate::intel_gpu_guc_boot::GuCRole {
         self.parts.boot.role()
     }

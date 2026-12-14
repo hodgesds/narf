@@ -2032,7 +2032,7 @@ fn bt_version_name(hci_version: u8) -> &'static str {
 // port and are NOT covered here — they execute only on hardware
 // (see the #820 PR body).
 
-#[cfg(any(test, feature = "kernel-test"))]
+#[cfg(feature = "kernel-test")]
 mod tests {
     use super::*;
     use narf_bluetooth::controller::ControllerInfo;

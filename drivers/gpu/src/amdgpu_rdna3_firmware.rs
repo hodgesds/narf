@@ -344,6 +344,7 @@ impl Firmware {
         Image::parse(source, &self.bytes[index])
     }
     /// Complete preflight before the PSP sees any part of the set.
+    #[cfg(feature = "kernel-test")]
     pub(crate) fn validate(&self) -> Result<(), Error> {
         for source in Source::ALL {
             self.image(source)?;

@@ -800,7 +800,7 @@ impl DisplayAudioCodec for IntelPin {
     fn pin_eld_notify(&self, _port: i32, _pipe: i32) {}
 }
 
-#[cfg(any(test, feature = "kernel-test"))]
+#[cfg(feature = "kernel-test")]
 pub(super) fn reset_display_power_for_test() {
     *DISPLAY_POWER.lock() = acomp::DisplayPower::default();
 }

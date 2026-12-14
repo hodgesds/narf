@@ -295,7 +295,7 @@ impl HpdProfile {
     }
     /// Observed PCI policy fact only. GPU MMIO still needs its own current
     /// capability/D0 check at every access; this grants no PCH config authority.
-    #[cfg(any(test, feature = "kernel-test"))]
+    #[cfg(feature = "kernel-test")]
     pub(crate) fn from_observed(
         family: crate::intel_gpu_gt::Gen12Platform,
         segment: u16,
@@ -438,7 +438,7 @@ impl HpdProfile {
         }
         found.flatten()
     }
-    #[cfg(any(test, feature = "kernel-test"))]
+    #[cfg(feature = "kernel-test")]
     pub(crate) fn at(mut self, address: u32) -> Self {
         self.address = address;
         self

@@ -537,7 +537,7 @@ impl<M: MmioWindow, A: BootAllocator> GuCBoot<M, A> {
     /// The exact-TGL main-GT HuC profile over a parsed CSS image, and the
     /// Gen11 main-GT HuC profiles (Lane 7) and Gen9 main-GT HuC profiles
     /// (Gen9 Lane 7) over the same whole-file CSS.
-    #[cfg(any(test, feature = "kernel-test"))]
+    #[cfg(feature = "kernel-test")]
     fn stage_images(
         mmio: M,
         allocator: A,

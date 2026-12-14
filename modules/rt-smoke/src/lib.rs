@@ -17,7 +17,7 @@
 //! init drives it inline until it is idle (bounded by a deadline). Each step
 //! prints a token that `cargo narf module-rt-smoke` requires.
 
-#![no_std]
+#![cfg_attr(target_os = "none", no_std)]
 #![forbid(unsafe_op_in_unsafe_fn)]
 #![deny(missing_debug_implementations)]
 
@@ -145,7 +145,7 @@ pub extern "C" fn narf_module_exit() {
     printkln!("narf-module-rt-smoke: exit");
 }
 
-#[cfg(not(test))]
+#[cfg(all(target_os = "none", not(test)))]
 #[panic_handler]
 fn panic(_info: &core::panic::PanicInfo) -> ! {
     loop {

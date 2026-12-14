@@ -177,8 +177,17 @@ fn rdna3_firmware_set_validates_and_reports_mes_entries() -> TestResult {
 
 kernel_test_in!(
     "drivers/gpu/rdna3-firmware",
-    rdna3_firmware_splits_linux_payload_types,
-    rdna3_firmware_names_per_die_and_kicker,
-    rdna3_firmware_rejects_phoenix_dmcub_and_bad_mes,
+    rdna3_firmware_splits_linux_payload_types
+);
+kernel_test_in!(
+    "drivers/gpu/rdna3-firmware",
+    rdna3_firmware_names_per_die_and_kicker
+);
+kernel_test_in!(
+    "drivers/gpu/rdna3-firmware",
+    rdna3_firmware_rejects_phoenix_dmcub_and_bad_mes
+);
+kernel_test_in!(
+    "drivers/gpu/rdna3-firmware",
     rdna3_firmware_set_validates_and_reports_mes_entries
 );

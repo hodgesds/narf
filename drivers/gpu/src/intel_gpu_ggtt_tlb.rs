@@ -174,7 +174,7 @@ impl<T> Tracker<T> {
         self.clients[gt.index()].mode
     }
 
-    #[cfg(any(test, feature = "kernel-test"))]
+    #[cfg(feature = "kernel-test")]
     pub(crate) fn retained(&self) -> usize {
         self.retained.len()
     }
