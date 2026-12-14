@@ -397,6 +397,35 @@ pub(crate) fn group_needs_sched_in(
             .any(|(enabled, active)| enabled && !active)
 }
 
+/// Whether an event starts enabled at `perf_event_open`: the `disabled`
+/// bit alone decides, leader or sibling. The perf CLI opens a metric
+/// group with the leader `disabled=1` and every sibling `disabled=0`,
+/// then enables only the leader; a sibling is INACTIVE from open and
+/// goes on the PMU with its group (`group_sched_in`), it does not wait
+/// for an enable of its own. Treating a sibling as disabled until a
+/// group-flag enable left it never scheduled in system-wide runs —
+/// leaders rotated alone through the counters (~6 of 10 groups on a
+/// 6-counter PMU) while members such as instructions counted exactly
+/// zero. A non-slot sibling (software, tracepoint, or a sampling CPU
+/// event owning its counter from open) keeps the old leader-only rule:
+/// it has no group scheduling to wait behind, so enabling it at open
+/// would count before its leader is enabled.
+pub(crate) fn initially_enabled(disabled: bool, is_leader: bool, is_slot_event: bool) -> bool {
+    !disabled && (is_leader || is_slot_event)
+}
+
+/// Whether the mux hrtimer handler re-arms for another interval: the
+/// pass left a flexible group waiting (`rotations`), or a
+/// `perf_mux_hrtimer_restart` landed during the pass and set the rotate
+/// flag after the pass had already decided nothing was waiting. The
+/// handler clears `PERF_MUX_ACTIVE` before re-checking the flag, so a
+/// restart after the re-check arms the timer itself and one before it
+/// is caught here; without the re-check that interleaving left
+/// `ROTATE=true, ACTIVE=false` and no timer queued.
+pub(crate) fn mux_handler_rearms(rotations: bool, rotate_pending: bool) -> bool {
+    rotations || rotate_pending
+}
+
 /// Which ordinal a two-pass circular walk visits: pass 0 covers
 /// `[start, len)`, pass 1 `[0, start)`. This is the flexible-group order
 /// after `rotate_ctx` moved the first `start` groups to the tail, walked

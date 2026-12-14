@@ -331,12 +331,18 @@ fn perf_mux_hrtimer_handler(
     }
     let rotations = perf_mux_pass(cpu, &registry, rotate, true);
     drop(registry);
-    if rotations {
+    // Clear ACTIVE before re-checking ROTATE: a restart that landed
+    // during the pass set ROTATE and, seeing ACTIVE still true, did not
+    // arm the timer itself, so this exit must not strand it with no
+    // timer queued (see `sched::mux_handler_rearms`).
+    PERF_MUX_ACTIVE[cpu].store(false, Ordering::Release);
+    let rotate_pending = PERF_MUX_ROTATE[cpu].swap(false, Ordering::AcqRel);
+    if sched::mux_handler_rearms(rotations, rotate_pending) {
         PERF_MUX_ROTATE[cpu].store(true, Ordering::Release);
+        PERF_MUX_ACTIVE[cpu].store(true, Ordering::Release);
         timer.forward(narf_time::monotonic_ns(), PERF_MULTIPLEX_QUANTUM_NS);
         HrtimerRestart::Restart
     } else {
-        PERF_MUX_ACTIVE[cpu].store(false, Ordering::Release);
         HrtimerRestart::NoRestart
     }
 }
@@ -7197,9 +7203,19 @@ pub fn sys_perf_event_open(ctx: &mut dyn TrapContext) {
     let cloexec = flags & PERF_FLAG_FD_CLOEXEC != 0;
     let install_flags = if cloexec { fd::FD_CLOEXEC } else { 0 };
 
-    // A group member is scheduled only through its leader even when its
-    // own disabled bit is clear (the upstream CLI relies on this).
-    let initially_enabled = group_leader.is_none() && attr.flags & PERF_ATTR_FLAG_DISABLED == 0;
+    // A group member is scheduled only through its leader, but its own
+    // disabled bit still decides whether it starts enabled: the CLI
+    // opens metric siblings disabled=0 and enables only the leader
+    // (see `sched::initially_enabled`).
+    let initially_enabled = sched::initially_enabled(
+        attr.flags & PERF_ATTR_FLAG_DISABLED != 0,
+        group_leader.is_none(),
+        // Slot-ness is decided on the constructed file below; a member
+        // that is not a slot event must not start enabled, and that is
+        // known here from the type and whether open kept a counter.
+        !matches!(attr.type_, PERF_TYPE_SOFTWARE | PERF_TYPE_TRACEPOINT)
+            && (has_task || pmu_counter.is_none()),
+    );
     let id = NEXT_PERF_EVENT_ID.fetch_add(1, Ordering::Relaxed);
     let software_clock = (sample_period != 0 && software_clock::is_clock(&attr))
         .then(|| software_clock::SoftwareClock::new(id, target_task, &attr));

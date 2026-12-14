@@ -9,8 +9,8 @@
 //! with explicit timestamps and a simulated counter pool.
 
 use crate::perf_event::sched::{
-    event_filter_match, rotated_pass_selects, FlexibleSchedIn, SchedState, Slot, TimeLedger,
-    NO_TASK,
+    event_filter_match, initially_enabled, mux_handler_rearms, rotated_pass_selects,
+    FlexibleSchedIn, SchedState, Slot, TimeLedger, NO_TASK,
 };
 use narf_kernel_test::{kernel_test_in, TestResult};
 use narf_lib::cpumask::CpuMask;
@@ -183,6 +183,36 @@ fn perf_flexible_merge_and_rotation() -> TestResult {
     TestResult::Pass
 }
 kernel_test_in!("syscall_abi/perf", perf_flexible_merge_and_rotation);
+
+/// The CLI opens a metric group leader disabled=1, siblings disabled=0,
+/// and enables only the leader: a slot sibling starts enabled (INACTIVE,
+/// scheduled with its group), or system-wide leaders rotate alone
+/// through the counters and members count exactly zero. A non-slot
+/// sibling has no group scheduling to wait behind and stays disabled
+/// until enabled, and disabled=1 always starts disabled.
+fn perf_sibling_starts_enabled() -> TestResult {
+    if initially_enabled(true, true, true)
+        || initially_enabled(true, false, true)
+        || !initially_enabled(false, true, true)
+        || !initially_enabled(false, false, true)
+        || initially_enabled(false, false, false)
+        || !initially_enabled(false, true, false)
+    {
+        return TestResult::Fail("sibling initial enabled state is wrong");
+    }
+    // The mux handler re-arms when the pass left a group waiting, and
+    // when a restart landed during a pass that found nothing waiting;
+    // only the quiet pass with no restart stops the timer.
+    if !mux_handler_rearms(true, false)
+        || !mux_handler_rearms(false, true)
+        || !mux_handler_rearms(true, true)
+        || mux_handler_rearms(false, false)
+    {
+        return TestResult::Fail("mux handler re-arm decision is wrong");
+    }
+    TestResult::Pass
+}
+kernel_test_in!("syscall_abi/perf", perf_sibling_starts_enabled);
 
 /// The per-CPU context bookkeeping a switch hook and an exit rely on.
 fn perf_ctx_bookkeeping() -> TestResult {
