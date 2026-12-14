@@ -1,6 +1,15 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 // SPDX-FileCopyrightText: NARF contributors
-// Linux kernel credits: see LICENSES.md.
+// Linux sources for portions of this file:
+// - drivers/usb/host/xhci.h (GPL-2.0) — PORTSC bit positions
+//   (PORT_WCE/WDE/WOE, PORT_DR, PORT_WPR) and PLS encodings.
+//   Derived work from Linux: https://github.com/torvalds/linux/blob/master/drivers/usb/host/xhci.h
+//   Original authors: Sarah Sharp; Mathias Nyman
+// - drivers/usb/host/xhci-hub.c (GPL-2.0) — warm-reset selection
+//   for Inactive/Compliance link states.
+//   Derived work from Linux: https://github.com/torvalds/linux/blob/master/drivers/usb/host/xhci-hub.c
+//   Original authors: Sarah Sharp; Mathias Nyman
+// Modified for NARF. Attribution updated 2026-12-14.
 
 //! xHCI 1.2 Operational Register definitions (§5.4).
 //!
@@ -68,6 +77,24 @@ pub const PORTSC_OCC: u32 = 1 << 20; // Over-current Change (RW1C)
 pub const PORTSC_PRC: u32 = 1 << 21; // Port Reset Change (RW1C)
 pub const PORTSC_PLC: u32 = 1 << 22; // Port Link State Change (RW1C)
 pub const PORTSC_CEC: u32 = 1 << 23; // Port Config Error Change (RW1C)
+/// Wake on Connect Enable (Linux `PORT_WCE`): a connect on this
+/// port wakes a suspended controller. Arming is the root-port
+/// suspend slice (#3747); the bit is named here so neutral
+/// writebacks preserve it.
+pub const PORTSC_WCE: u32 = 1 << 25;
+/// Wake on Disconnect Enable (Linux `PORT_WDE`).
+pub const PORTSC_WDE: u32 = 1 << 26;
+/// Wake on Over-current Enable (Linux `PORT_WOE`).
+pub const PORTSC_WOE: u32 = 1 << 27;
+/// Device Removable (Linux `PORT_DR`, RO): the attached device is
+/// not removable. Never written back as a request; preserved by
+/// neutral writebacks.
+pub const PORTSC_DR: u32 = 1 << 30;
+/// Warm Port Reset (Linux `PORT_WPR`, RWS): USB3-only reset that
+/// also retrains the link from Inactive/ComplianceMode, where a
+/// hot reset (`PORTSC_PR`) cannot recover the port. Self-clears;
+/// completion latches `PORTSC_WRC`.
+pub const PORTSC_WPR: u32 = 1 << 31;
 /// Aggregate of all RW1C change bits in PORTSC[23:17].
 pub const PORTSC_CHG_MASK: u32 = 0x00FE_0000;
 
@@ -150,5 +177,59 @@ impl PortStatus {
         // the bits the caller wants to clear (RW1C).
         let preserved = orig & !(PORTSC_CHG_MASK | PORTSC_PED | PORTSC_PR);
         preserved | (clear & PORTSC_CHG_MASK)
+    }
+}
+
+/// Which reset a root port needs (Linux `xhci-hub.c`
+/// `xhci_set_port_feature` / hub.c `hub_port_reset`): a USB3 port
+/// whose link sits in Inactive or ComplianceMode does not answer a
+/// hot reset — the link itself must retrain, which is what the
+/// warm (BH) reset does. Every other state, and every USB2 port,
+/// takes the hot reset.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum PortResetKind {
+    Hot,
+    Warm,
+}
+
+pub fn port_reset_kind(portsc: u32, usb3: bool) -> PortResetKind {
+    if usb3
+        && matches!(
+            PortLinkState::from_portsc(portsc),
+            Some(PortLinkState::Inactive | PortLinkState::ComplianceMode)
+        )
+    {
+        PortResetKind::Warm
+    } else {
+        PortResetKind::Hot
+    }
+}
+
+/// PORTSC value that starts a reset of `kind` from the live value
+/// `orig`: neutral writeback (PED/PR/LWS never echoed — echoing
+/// LWS with the live PLS would command a link-state transition)
+/// plus PP and exactly one reset bit. The reset-completion change
+/// bits (PRC/WRC) are cleared in the same write so
+/// [`port_reset_complete`] sees this reset's edge, not a stale
+/// latch from an earlier one. Wake-enable bits (WCE/WDE/WOE) are
+/// preserved.
+pub fn port_reset_write_value(orig: u32, kind: PortResetKind) -> u32 {
+    let neutral =
+        PortStatus::clear_changes_value(orig, PORTSC_PRC | PORTSC_WRC) & !PORTSC_LWS & !PORTSC_WPR;
+    let bit = match kind {
+        PortResetKind::Hot => PORTSC_PR,
+        PortResetKind::Warm => PORTSC_WPR,
+    };
+    neutral | PORTSC_PP | bit
+}
+
+/// Whether a reset of `kind` has completed in `portsc`: the reset
+/// bit self-cleared and its change bit latched (PRC for hot, WRC
+/// for warm; a warm reset may latch PRC as well, so WRC alone is
+/// the completion signal Linux waits on).
+pub fn port_reset_complete(portsc: u32, kind: PortResetKind) -> bool {
+    match kind {
+        PortResetKind::Hot => portsc & PORTSC_PR == 0 && portsc & PORTSC_PRC != 0,
+        PortResetKind::Warm => portsc & PORTSC_WPR == 0 && portsc & PORTSC_WRC != 0,
     }
 }

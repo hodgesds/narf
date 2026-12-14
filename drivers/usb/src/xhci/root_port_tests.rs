@@ -49,3 +49,62 @@ kernel_test_in!(
     "drivers/usb/xhci/root_port",
     smoke_xhci_root_port_changes_are_acknowledged
 );
+
+fn smoke_xhci_warm_reset_for_inactive_and_compliance() -> TestResult {
+    use super::op::{
+        port_reset_complete, port_reset_kind, port_reset_write_value, PortResetKind, PORTSC_DR,
+        PORTSC_LWS, PORTSC_WCE, PORTSC_WPR, PORTSC_WRC,
+    };
+    // USB3 PLS=Inactive (6) and ComplianceMode (10): warm reset.
+    for pls in [6u32, 10] {
+        let v = PORTSC_PP | PORTSC_CCS | (pls << 5) | PORTSC_WCE | PORTSC_DR | PORTSC_LWS;
+        if port_reset_kind(v, true) != PortResetKind::Warm {
+            return TestResult::Fail("Inactive/Compliance USB3 port did not select warm reset");
+        }
+        let w = port_reset_write_value(v, PortResetKind::Warm);
+        if w & PORTSC_WPR == 0 || w & PORTSC_PR != 0 {
+            return TestResult::Fail("warm reset write did not set exactly WPR");
+        }
+        if w & (PORTSC_PED | PORTSC_LWS) != 0 || w & PORTSC_PP == 0 {
+            return TestResult::Fail("warm reset write echoed PED/LWS or dropped PP");
+        }
+        if w & PORTSC_WCE == 0 {
+            return TestResult::Fail("warm reset write dropped the wake-enable bit");
+        }
+        if w & PORTSC_CHG_MASK != PORTSC_PRC | PORTSC_WRC {
+            return TestResult::Fail("reset write did not clear stale PRC/WRC latches");
+        }
+        // Completion: WPR self-cleared and WRC latched.
+        if port_reset_complete(PORTSC_WPR | PORTSC_WRC, PortResetKind::Warm)
+            || !port_reset_complete(PORTSC_WRC, PortResetKind::Warm)
+            || port_reset_complete(PORTSC_PRC, PortResetKind::Warm)
+        {
+            return TestResult::Fail("warm reset completion predicate is wrong");
+        }
+    }
+    // USB2 port, and USB3 in U0/Polling/RxDetect: hot reset.
+    for (v, usb3) in [
+        (PORTSC_PP | PORTSC_CCS | (6 << 5), false),
+        (PORTSC_PP | PORTSC_CCS, true),
+        (PORTSC_PP | PORTSC_CCS | (7 << 5), true),
+        (PORTSC_PP | PORTSC_CCS | (5 << 5), true),
+    ] {
+        if port_reset_kind(v, usb3) != PortResetKind::Hot {
+            return TestResult::Fail("non-Inactive/Compliance port selected warm reset");
+        }
+    }
+    let w = port_reset_write_value(PORTSC_PP | PORTSC_CCS | PORTSC_PED, PortResetKind::Hot);
+    if w & PORTSC_PR == 0 || w & PORTSC_WPR != 0 || w & PORTSC_PED != 0 {
+        return TestResult::Fail("hot reset write is not PR-only with PED clear");
+    }
+    if !port_reset_complete(PORTSC_PRC, PortResetKind::Hot)
+        || port_reset_complete(PORTSC_PR | PORTSC_PRC, PortResetKind::Hot)
+    {
+        return TestResult::Fail("hot reset completion predicate is wrong");
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "drivers/usb/xhci/root_port",
+    smoke_xhci_warm_reset_for_inactive_and_compliance
+);
