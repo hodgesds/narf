@@ -488,3 +488,43 @@ kernel_test_in!(
     "syscall_abi/pty",
     smoke_abi_pty_tcsetsf2_flushes_queued_input
 );
+
+/// Console `TCFLSH`/`TCXONC` argument validation: Linux
+/// `drivers/tty/tty_ioctl.c` accepts TCIFLUSH(0)/TCOFLUSH(1)/
+/// TCIOFLUSH(2) for TCFLSH and TCOOFF(0)/TCOON(1)/TCIOFF(2)/TCION(3)
+/// for TCXONC, and answers -EINVAL for anything else. The pty path
+/// already validated; the console paths accepted any argument, so a
+/// malformed tcflush/tcflow selector reported success.
+fn smoke_abi_pty_console_tcflsh_tcxonc_validate_arg() -> TestResult {
+    with_setup(|| {
+        const TCFLSH: u64 = 0x540B;
+        const TCXONC: u64 = 0x540A;
+        let console = match call_open(c"/dev/console".as_ptr() as u64, O_RDWR | O_NOCTTY) {
+            Some(fd) if fd >= 0 => fd as u64,
+            _ => return Err("open(/dev/console) failed"),
+        };
+        let mut outcome = Ok(());
+        for arg in 0..=2u64 {
+            if call(Syscall::Ioctl.raw(), a2(console, TCFLSH, arg)) != Some(0) {
+                outcome = Err("TCFLSH with a valid queue selector must succeed");
+            }
+        }
+        for arg in 0..=3u64 {
+            if call(Syscall::Ioctl.raw(), a2(console, TCXONC, arg)) != Some(0) {
+                outcome = Err("TCXONC with a valid flow action must succeed");
+            }
+        }
+        if call(Syscall::Ioctl.raw(), a2(console, TCFLSH, 3)) != Some(-22) {
+            outcome = Err("TCFLSH(3) on the console must be -EINVAL");
+        }
+        if call(Syscall::Ioctl.raw(), a2(console, TCXONC, 4)) != Some(-22) {
+            outcome = Err("TCXONC(4) on the console must be -EINVAL");
+        }
+        close(console);
+        outcome
+    })
+}
+kernel_test_in!(
+    "syscall_abi/pty",
+    smoke_abi_pty_console_tcflsh_tcxonc_validate_arg
+);

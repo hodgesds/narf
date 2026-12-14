@@ -1660,9 +1660,27 @@ impl FileOps for DevConsole {
                 unsafe { write_user_i32(arg, n)? };
                 Ok(0)
             }
-            TCSBRK | TCXONC | TCFLSH => {
-                // Unbuffered output, no hardware BREAK / flow control on the
-                // singleton console — drain/flush/flow have nothing to do.
+            TCSBRK => {
+                // Unbuffered output, no hardware BREAK on the singleton
+                // console — drain has nothing to do. Linux accepts any
+                // TCSBRK argument (0 sends BREAK, nonzero drains).
+                Ok(0)
+            }
+            TCFLSH => {
+                // `drivers/tty/tty_ioctl.c::__tty_perform_flush`:
+                // TCIFLUSH(0)/TCOFLUSH(1)/TCIOFLUSH(2); anything else is
+                // -EINVAL, as the pty path already reports.
+                if arg > 2 {
+                    return Err(FsError::InvalidData);
+                }
+                Ok(0)
+            }
+            TCXONC => {
+                // `tty_ioctl.c` TCXONC: TCOOFF(0)/TCOON(1)/TCIOFF(2)/
+                // TCION(3); anything else is -EINVAL.
+                if arg > 3 {
+                    return Err(FsError::InvalidData);
+                }
                 Ok(0)
             }
             KDGETMODE => {
