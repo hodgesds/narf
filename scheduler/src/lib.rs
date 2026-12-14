@@ -1938,7 +1938,10 @@ fn claim_direct_handoff_slot(cpu: usize, slot: &TaskSlot) -> Option<DirectHandof
             class: slot.spec.class,
             priority: slot.spec.priority,
             vruntime,
-            vdeadline: vruntime.wrapping_add(EEVDF_BASE_SLICE),
+            vdeadline: vruntime.saturating_add(eevdf::calc_delta_fair(
+                user_policy::request_slice_cycles(slot),
+                slot.sched_weight(),
+            )),
         },
         reason: policy::DispatchReason::Policy,
     })
@@ -2390,8 +2393,9 @@ static NEED_RESCHED: [PerCpuHandoffFlag; narf_lib::percpu::MAX_CPUS] =
 /// `specification/scheduling-policies.md` §4): the maximum `vruntime` this CPU
 /// has dispatched. Monotone (`fetch_max` at dispatch). A newly admitted task is
 /// placed here so it neither starves the queue (starting at 0 = infinite credit)
-/// nor jumps ahead; a long sleeper's negative lag is clamped to
-/// `vfloor - EEVDF_BASE_SLICE`, and cross-CPU origin skew after a steal is
+/// nor jumps ahead; a long sleeper's credit is clamped to one base slice of
+/// real time behind it (`vfloor - BASE * NICE_0_LOAD / weight`), and cross-CPU
+/// origin skew after a steal is
 /// renormalised against it. Read-only to policies via the core helper below.
 /// Cache-line-padded per-CPU floor cell — each CPU bumps its own `VFLOOR` at
 /// every dispatch, so padding to 64 bytes stops one CPU's write from
@@ -2408,9 +2412,10 @@ static VFLOOR: [VFloorCell; narf_lib::percpu::MAX_CPUS] =
 /// batching hysteresis a wake-preemption policy protects (Linux `RUN_TO_PARITY`
 /// with the base slice); it is NOT a run-time floor. Tick/CPL3 slice preemption
 /// and the `FAIR_QUANTUM_DIV` fair-share floor remain the untouched backstops.
-/// This is NOT the fair base slice: `tunables::base_slice_ns` defaults to
-/// 2.5 ms, while this horizon stays `DEFAULT_SLICE_CYCLES / 16`. In Linux the
-/// EEVDF slice is `sysctl_sched_base_slice`; NARF keeps the two separate.
+/// It is the request slice of a kernel task and the bounded sleeper-credit
+/// width for every task; a user task's request is its custom `sched_setattr`
+/// slice, else the fair base slice (`tunables::base_slice_ns`, 2.5 ms), as in
+/// Linux, where the EEVDF slice is `sysctl_sched_base_slice`.
 pub(crate) const EEVDF_BASE_SLICE: u64 = stackful::DEFAULT_SLICE_CYCLES / 16;
 
 /// Read a CPU's virtual-time floor (see [`VFLOOR`]). `0` before the CPU has
@@ -2627,8 +2632,13 @@ fn publish_current_sched(cpu: usize, slot: &TaskSlot) {
     }
     let s = &CURRENT_SCHED[cpu];
     s.vruntime.store(slot.vruntime, Ordering::Relaxed);
+    // The protected virtual deadline: dispatch vruntime plus the request
+    // slice (custom, else fair base, else kernel horizon) over weight.
     s.vdeadline.store(
-        slot.vruntime.wrapping_add(EEVDF_BASE_SLICE),
+        slot.vruntime.saturating_add(eevdf::calc_delta_fair(
+            user_policy::request_slice_cycles(slot),
+            slot.sched_weight(),
+        )),
         Ordering::Relaxed,
     );
     s.class_rank
@@ -2697,7 +2707,7 @@ pub(crate) fn wake_preempt_policy_decision(
             class: crate::priority::SchedClass::from_rank(snap.class_rank.load(Ordering::Relaxed)),
             priority: crate::priority::Priority(snap.priority.load(Ordering::Relaxed)),
             vruntime: dispatch_vruntime,
-            vdeadline: dispatch_vruntime.wrapping_add(EEVDF_BASE_SLICE),
+            vdeadline: snap.vdeadline.load(Ordering::Relaxed),
         },
     };
     let cpu_id = CpuId(cpu as u32);
@@ -3212,7 +3222,7 @@ pub(crate) fn scheduler_on_tick(current_id: u64, elapsed: u64) {
             class: crate::priority::SchedClass::from_rank(snap.class_rank.load(Ordering::Relaxed)),
             priority: crate::priority::Priority(snap.priority.load(Ordering::Relaxed)),
             vruntime: dispatch_vruntime,
-            vdeadline: dispatch_vruntime.wrapping_add(EEVDF_BASE_SLICE),
+            vdeadline: snap.vdeadline.load(Ordering::Relaxed),
         },
     };
     let cpu_id = CpuId(cpu as u32);
@@ -4346,10 +4356,11 @@ pub(crate) struct TaskSlot {
     /// Held purely for its `Drop` side-effect — never read, hence the allow.
     #[allow(dead_code)]
     nproc_guard: Option<NprocGuard>,
-    /// Accumulated virtual runtime in TSC cycles (EEVDF-lite; see
-    /// `specification/scheduling-policies.md` §4). Charged the `elapsed` a
-    /// dispatch ran, at the same charge sites as `account` — one 64-bit add, no
-    /// extra `rdtsc`. Frozen while the task is parked (not dispatched), which is
+    /// Accumulated virtual runtime in TSC cycles (weighted EEVDF; see
+    /// `specification/scheduling-policies.md` §4). Charged
+    /// `elapsed * NICE_0_LOAD / weight` at the same charge sites as
+    /// `account` — no extra `rdtsc`. Frozen while the task is parked (not
+    /// dispatched), which is
     /// the sleeper credit an eligibility policy reads. Core-owned metadata
     /// projected read-only to policies via `TaskMeta::vruntime`; a policy never
     /// writes it. Initialised to the target CPU's `VFLOOR` at admission so a new
@@ -4362,19 +4373,36 @@ pub(crate) struct TaskSlot {
 }
 
 impl TaskSlot {
-    /// Include service accrued while the slot remained in the run queue.
+    /// This slot's EEVDF load weight (Linux `load_weight`).
+    #[inline]
+    fn sched_weight(&self) -> u32 {
+        eevdf::weight(self.spec.class, self.spec.priority)
+    }
+
+    /// Charge a dispatch's real `elapsed` cycles to virtual runtime at
+    /// this slot's weight (Linux `calc_delta_fair` in `update_curr`).
+    #[inline]
+    fn charge_vruntime(&mut self, elapsed: u64) {
+        self.vruntime = self
+            .vruntime
+            .wrapping_add(eevdf::calc_delta_fair(elapsed, self.sched_weight()));
+    }
+
+    /// Include service accrued while the slot remained in the run queue,
+    /// charged at the same weight as an executor dispatch.
     #[inline]
     fn sched_vruntime(&self) -> u64 {
-        self.vruntime
-            .wrapping_add(self.awake.direct_runtime_cycles.load(Ordering::Acquire))
+        self.vruntime.wrapping_add(eevdf::calc_delta_fair(
+            self.awake.direct_runtime_cycles.load(Ordering::Acquire),
+            self.sched_weight(),
+        ))
     }
 
     /// The executor exclusively owns the slot at dispatch and migration.
     #[inline]
     fn fold_direct_runtime(&mut self) {
-        self.vruntime = self
-            .vruntime
-            .wrapping_add(self.awake.direct_runtime_cycles.swap(0, Ordering::AcqRel));
+        let direct = self.awake.direct_runtime_cycles.swap(0, Ordering::AcqRel);
+        self.charge_vruntime(direct);
     }
 }
 
@@ -6405,10 +6433,12 @@ fn enqueue_on(cpu: usize, mut slot: TaskSlot, mut reason: policy::TaskEnqueueRea
         slot.vruntime = vfloor(cpu);
     } else if matches!(reason, policy::TaskEnqueueReason::Migrated) {
         // A migrated task's vruntime originated against its SOURCE CPU's floor;
-        // clamp it into one base slice around the destination floor so cross-CPU
-        // origin skew can neither grant unbounded credit nor bury the task.
-        let lo = vfloor(cpu).saturating_sub(EEVDF_BASE_SLICE);
-        let hi = vfloor(cpu).saturating_add(EEVDF_BASE_SLICE);
+        // clamp it into one base slice of real time around the destination
+        // floor (virtual width scaled by weight) so cross-CPU origin skew can
+        // neither grant unbounded credit nor bury the task.
+        let width = eevdf::calc_delta_fair(EEVDF_BASE_SLICE, slot.sched_weight());
+        let lo = vfloor(cpu).saturating_sub(width);
+        let hi = vfloor(cpu).saturating_add(width);
         slot.fold_direct_runtime();
         slot.vruntime = slot.vruntime.clamp(lo, hi);
     }
@@ -8771,9 +8801,9 @@ pub fn poll_one_round() -> usize {
         user_policy::charge(&slot, cpu, elapsed);
         policy::account_task_runtime(cpu, slot.id, elapsed, slot.dispatch_reason);
         let burst_outcome = slot.account.charge(elapsed, &slot.spec.budget);
-        // EEVDF-lite: charge the cycles this dispatch ran to the task's virtual
-        // runtime (see VFLOOR / TaskSlot::vruntime). Same `elapsed`, one add.
-        slot.vruntime = slot.vruntime.wrapping_add(elapsed);
+        // Weighted EEVDF: charge the cycles this dispatch ran to the task's
+        // virtual runtime at its weight (see VFLOOR / TaskSlot::vruntime).
+        slot.charge_vruntime(elapsed);
         let period_outcome = if budget_dispatch.is_some() {
             slot.account
                 .charge_period(elapsed, &slot.spec.budget, borrowed)
@@ -9480,9 +9510,10 @@ pub fn run_until_empty() {
             user_policy::charge(&slot, cpu, elapsed);
             policy::account_task_runtime(cpu, slot.id, elapsed, slot.dispatch_reason);
             let burst_outcome = slot.account.charge(elapsed, &slot.spec.budget);
-            // EEVDF-lite: charge the cycles this dispatch ran to the task's
-            // virtual runtime (see VFLOOR / TaskSlot::vruntime). Same `elapsed`.
-            slot.vruntime = slot.vruntime.wrapping_add(elapsed);
+            // Weighted EEVDF: charge the cycles this dispatch ran to the
+            // task's virtual runtime at its weight (see VFLOOR /
+            // TaskSlot::vruntime).
+            slot.charge_vruntime(elapsed);
             let period_outcome = if budget_dispatch.is_some() {
                 slot.account
                     .charge_period(elapsed, &slot.spec.budget, borrowed)

@@ -128,7 +128,7 @@ can overwrite another receiver. Other policies retain their defaults.
 `on_task_queue_event`, `on_cpu_state_change`. Serialized with `pick_next` on
 their CPU. Observational: must not allocate, block, or re-enter policy
 installation. Use these for policy-internal per-CPU bookkeeping if a policy
-maintains any (EEVDF-lite does not — it derives everything from core metadata).
+maintains any (EEVDF does not — it derives everything from core metadata).
 
 ## 3. `TaskMeta` — what a policy may read
 `RunQueue::iter_meta()` yields `(TaskHandle, TaskMeta)`. `TaskMeta` projects the
@@ -139,34 +139,56 @@ and **`vruntime`** (§4). Add a field here (and copy it in `from_slot_at`) when 
 new policy needs a new signal.
 
 ## 4. Virtual runtime (core-owned accounting)
-Each `TaskSlot` carries a `vruntime` (cycles). The core charges it at the two
+Each `TaskSlot` carries a `vruntime`. The core charges it at the two
 dispatch sites in `lib.rs` (`poll_one_round`, `run_until_empty`) with the
-`elapsed` value already computed there for slice accounting — one 64-bit add, no
-extra `rdtsc`. A parked task's `vruntime` is frozen (it is not charged while it
-is not running), which is exactly the "sleeper credit" that lets an
-eligibility policy react to a just-woken task. Per-CPU `VFLOOR[cpu]` tracks the
-maximum vruntime dispatched, so a long sleeper's credit can be clamped to one
-base slice (Linux `place_entity()`'s lag clamp) and cross-CPU origin skew after a
-steal can be renormalized in core (policy never writes slots).
+`elapsed` value already computed there for slice accounting, weighted as
+Linux `calc_delta_fair`: `vruntime += elapsed * NICE_0_LOAD / weight`, where
+`weight` is `sched_prio_to_weight[nice]` for the fair classes,
+`WEIGHT_IDLEPRIO` (3) for the idle class, and neutral (1024) for realtime,
+whose ordering never reads vruntime. Direct-handoff service folds at the
+same weight. A parked task's `vruntime` is frozen (it is not charged while
+it is not running), which is exactly the "sleeper credit" that lets an
+eligibility policy react to a just-woken task. Per-CPU `VFLOOR[cpu]` tracks
+the maximum vruntime dispatched, so a long sleeper's credit can be clamped
+to one base slice of real time (`VFLOOR - BASE_SLICE * NICE_0_LOAD /
+weight`, Linux `place_entity()`'s lag clamp) and cross-CPU origin skew
+after a steal can be renormalized in core (policy never writes slots). A
+nice change reweights the entity preserving its lag in real time: the
+virtual lag against `VFLOOR` scales by `old_weight / new_weight` (Linux
+`reweight_entity` + `place_entity`), on both the `sched_setattr`/`setpriority`
+refresh path and the cgroup `cpu.weight` priority path.
 
-## 5. EEVDF-lite and its Linux lineage
-`EevdfScheduler` adapts Linux 7.0-rc3 `kernel/sched/fair.c` to NARF's
-existing equal-weight accounting and uniform virtual requests:
+## 5. Weighted EEVDF and its Linux lineage
+`EevdfScheduler` adapts Linux `kernel/sched/fair.c` weighted accounting
+(tracker #3711, defect 1: nice was previously a tiebreak only):
 
-- **Virtual deadline:** `d = v_eff + BASE_SLICE`, where
-  `v_eff = max(vruntime, VFLOOR - BASE_SLICE)` bounds sleeper credit.
+- **Virtual deadline:** `d = v_eff + slice * NICE_0_LOAD / weight`, where
+  `v_eff = max(vruntime, VFLOOR - BASE_SLICE * NICE_0_LOAD / weight)`
+  bounds sleeper credit and `slice` is the entity's request — a custom
+  `sched_setattr` slice, else the fair base slice (`sched/base_slice_ns`)
+  for a user task, else the `BASE_SLICE` horizon for a kernel task. The
+  request travels on `SchedRow::slice_cycles`; the runner's protected
+  deadline is published in `CurrentTask::vdeadline` at dispatch.
 - **Pick:** within the top budget eligibility tier and class, choose the
-  earliest deadline. Uniform requests make the minimum-runtime peer the
-  earliest deadline candidate.
-- **Wake:** the runner keeps a protected slice of one `BASE_SLICE` from its
-  dispatch (Linux `set_protect_slice`/`protect_slice`, `RUN_TO_PARITY`). Inside
-  it no fair peer preempts, whatever the eligibility comparison says. Past it,
-  follow `vruntime_eligible` and `pick_eevdf`: include the runner's elapsed
-  service when computing runnable eligibility; an ineligible runner yields at
-  once; an eligible runner whose request has expired competes with eligible
-  peers by deadline. ClassScheduler applies this rule only within its strict
-  class/priority tier, so a higher class or priority still preempts at once;
-  equal-priority realtime FIFO/RR order remains intact.
+  earliest virtual deadline among *eligible* entities — `ve` at or below
+  the weight-weighted average `V = sum(w_i * ve_i) / sum(w_i)`, i.e. lag
+  `V - ve >= 0` — with nice only as the final tiebreak. An ineligible
+  high-weight entity with an early deadline does not jump an eligible
+  peer. Two allocation-free O(n) scans: the winning group's weighted
+  sums, then the eligible deadline minimum.
+- **Wake:** the runner keeps a protected slice of one request slice from
+  its dispatch (Linux `set_protect_slice`/`protect_slice`,
+  `RUN_TO_PARITY`), its virtual clock advancing at its own weight. Inside
+  it no fair peer preempts, whatever the eligibility comparison says;
+  nice is not a strict priority here, so a low-nice peer waits out the
+  slice and a high-nice peer is weighed rather than ignored. Past it,
+  follow `vruntime_eligible` and `pick_eevdf`: include the runner's
+  elapsed service when computing runnable eligibility; an ineligible
+  runner yields at once; an eligible runner whose request has expired
+  competes with eligible peers by deadline. ClassScheduler applies this
+  rule only within its strict class/priority tier, so a higher class or
+  priority still preempts at once; equal-priority realtime FIFO/RR order
+  remains intact.
 
   Protection comes before eligibility because of how sleepers are placed.
   Linux places a waking task by the lag it had when it left the queue
@@ -177,20 +199,23 @@ existing equal-weight accounting and uniform virtual requests:
   eligibility first preempted the waker of every synchronous exchange as soon
   as it had run a little longer than its partner. The cost of the order
   chosen is that a peer which really is owed service waits up to one
-  `BASE_SLICE`, where Linux would let a positive-lag task preempt.
-- **Deferred check:** inside the protected slice the next boundary is its end;
-  past it, the first cycle at which current becomes ineligible. Equal-weight
-  eligibility compares exact sums, without rounding the average. `After`
-  remains a request for the core's existing safe-boundary recheck; it does not
-  arm a new timer.
+  request slice, where Linux would let a positive-lag task preempt.
+- **Deferred check:** inside the protected slice the next boundary is its
+  end; past it, the first cycle at which current becomes ineligible.
+  Weighted eligibility compares exact sums, without rounding the average,
+  and the virtual boundary is converted back to real elapsed cycles at
+  the runner's weight. `After` remains a request for the core's existing
+  safe-boundary recheck; it does not arm a new timer.
 
-Both sides of the comparison use the same bounded-credit view. One
-allocation-free O(n) scan accumulates the runtime sum and earliest candidate;
-NARF does not yet provide Linux's weighted/group accounting, variable request
-sizes, persistent per-entity deadlines and lag, or augmented runqueue tree. It
-borrows the protected-slice wake decision, not those data structures.
-`BASE_SLICE` remains derived from `DEFAULT_SLICE_CYCLES`. Existing core budget,
-class, affinity and safe context-switch checks remain authoritative.
+Both sides of the comparison use the same bounded-credit view. NARF does
+not yet provide Linux's group runqueue hierarchy (cgroup `cpu.weight`
+still collapses to a per-task nice), persistent per-entity deadlines and
+lag, or an augmented runqueue tree; the native classes also remain strict
+above the fair group, so `Batch`/`Idle` peers do not compete with
+`Default` work even though Linux folds `SCHED_BATCH`/`SCHED_IDLE` into
+the fair class. `BASE_SLICE` remains derived from
+`DEFAULT_SLICE_CYCLES`. Existing core budget, class, affinity and safe
+context-switch checks remain authoritative.
 
 ## 6. Selecting a policy
 `install_scheduler(&cap, impl)` performs a cap-gated rolling swap;

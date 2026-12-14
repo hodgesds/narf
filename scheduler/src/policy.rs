@@ -146,8 +146,10 @@ pub struct TaskMeta {
     /// refuses these unconditionally — a hard safety floor that holds
     /// even if a user task were mis-pinned to `Affinity::any()`.
     pub addr_space: bool,
-    /// Accumulated virtual runtime in TSC cycles (EEVDF-lite; see
-    /// `specification/scheduling-policies.md` §4). Frozen while parked, so a
+    /// Accumulated weighted virtual runtime (EEVDF; see
+    /// `specification/scheduling-policies.md` §4): charged
+    /// `elapsed * NICE_0_LOAD / weight`, so it advances faster the lower
+    /// the task's weight. Frozen while parked, so a
     /// long-slept task reads a low value relative to the CPU's `VFLOOR` — the
     /// sleeper credit an eligibility policy (`EevdfScheduler`) uses to order
     /// picks and decide wake-preemption. Read-only projection of core state.
@@ -216,7 +218,8 @@ pub struct CpuLoad {
 /// dispatch and handed to [`Scheduler::wakeup_preempt`]. The running task's
 /// slot is detached from the queue during its poll, so this is how a policy
 /// sees the runner. `vdeadline` is the runner's EEVDF virtual-deadline
-/// protection horizon (`vruntime`-at-dispatch + base slice). Fair policies
+/// protection horizon (`vruntime`-at-dispatch + request slice / weight).
+/// Fair policies
 /// honor that protection first and test current's runnable eligibility once
 /// it has run out. See `specification/scheduling-policies.md` §5.
 #[derive(Copy, Clone, Debug)]
@@ -226,7 +229,8 @@ pub struct CurrentTask {
     pub priority: Priority,
     /// Virtual runtime at dispatch, in TSC cycles.
     pub vruntime: u64,
-    /// Protected virtual deadline = `vruntime`-at-dispatch + base slice.
+    /// Protected virtual deadline = `vruntime`-at-dispatch + request
+    /// slice (custom, else fair base, else kernel horizon) over weight.
     pub vdeadline: u64,
 }
 
@@ -346,11 +350,15 @@ pub struct SchedRow {
     pub runnable: bool,
     /// True for user / process-bearing tasks (never stolen cross-CPU).
     pub addr_space: bool,
-    /// Accumulated virtual runtime in TSC cycles (see `TaskMeta::vruntime`).
+    /// Accumulated weighted virtual runtime (see `TaskMeta::vruntime`).
     pub vruntime: u64,
     /// Absolute SCHED_DEADLINE deadline in cycles, once armed: the EDF
     /// ordering key within the deadline class. `None` otherwise.
     pub dl_deadline_cycles: Option<u64>,
+    /// EEVDF request slice in TSC cycles: the custom `sched_setattr`
+    /// slice, else the fair base slice for a user task, else the EEVDF
+    /// base horizon. The virtual deadline is `vruntime + slice / weight`.
+    pub slice_cycles: u64,
 }
 
 /// Why a task entered a policy's CPU-local queue ownership.
@@ -555,6 +563,7 @@ impl<'a> RunQueue<'a> {
                 addr_space: slot.awake.mm.is_user(),
                 vruntime: slot.sched_vruntime(),
                 dl_deadline_cycles: crate::user_policy::dl_abs_deadline(slot),
+                slice_cycles: crate::user_policy::request_slice_cycles(slot),
             })
             .chain(self.waiting)
     }
@@ -924,11 +933,24 @@ impl Scheduler for ClassScheduler {
                 // preempts and the core pick re-orders by deadline.
                 return WakePreemption::Now;
             }
-            if matches!(row.class, SchedClass::Default | SchedClass::Interactive) {
-                fair.observe(row.vruntime);
+            if row.class != SchedClass::Realtime {
+                fair.observe(row.vruntime, row.class, row.priority);
             }
         }
-        fair.decision()
+        // Second pass for the eligible-peer deadline, as in the EEVDF
+        // policy: eligibility needs the final weighted sums. Only the
+        // equal-priority fair peers observed above can win it; a strict
+        // priority difference was already decided in the first pass.
+        let peer_wins = queue.iter_sched().any(|row| {
+            row.runnable
+                && row.eligibility != BudgetEligibility::Throttled
+                && row.handle.task_id() != ctx.current.id
+                && row.class == ctx.current.class
+                && row.class != SchedClass::Realtime
+                && row.priority == ctx.current.priority
+                && fair.peer_wins(row.vruntime, row.class, row.priority, row.slice_cycles)
+        });
+        fair.decision(peer_wins)
     }
 
     fn name(&self) -> &'static str {
