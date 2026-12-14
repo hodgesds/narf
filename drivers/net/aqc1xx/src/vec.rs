@@ -389,6 +389,9 @@ pub struct AqVecPass {
     pub work_done: i32,
     pub was_tx_cleaned: bool,
     pub refill: u32,
+    /// An op error ended the clean walk (`goto err_exit`): the refill
+    /// must not re-arm the vector's interrupt (poll-error backoff).
+    pub error: bool,
 }
 
 /// `struct aq_vec_s`.
@@ -401,6 +404,10 @@ pub struct AqVec {
     pub aq_ring_param: AqRingParam,
     /// `napi` (`netif_napi_add` in `aq_vec_alloc`).
     pub napi: Arc<AqNapi>,
+    /// Consecutive poll passes that ended on an op error (poll-error
+    /// backoff: the IRQ stays masked, the service-task watchdog
+    /// retries via `napi_schedule` and escalates to a reset).
+    pub poll_errors: u32,
 }
 
 impl AqVec {
@@ -418,6 +425,7 @@ impl AqVec {
             },
             // netif_napi_add(aq_nic_get_ndev(aq_nic), &self->napi, aq_vec_poll).
             napi: Arc::new(AqNapi::new()),
+            poll_errors: 0,
         }
     }
 
@@ -620,6 +628,7 @@ impl AqVec {
             work_done: 0,
             was_tx_cleaned: true,
             refill: 0,
+            error: false,
         };
         let mut work_done = 0i32;
         let mut was_tx_cleaned = true;
@@ -635,6 +644,7 @@ impl AqVec {
             } = self;
             let tx = &mut txs[tc];
             if ops.supports(HwOp::RingTxHeadUpdate) && ops.hw_ring_tx_head_update(hw, tx).is_err() {
+                pass.error = true;
                 break;
             }
             if tx.sw_head != tx.hw_head {
@@ -645,6 +655,7 @@ impl AqVec {
                 break;
             };
             if ops.hw_ring_rx_receive(hw, rx).is_err() {
+                pass.error = true;
                 break;
             }
             if rx.sw_head != rx.hw_head {
@@ -671,6 +682,7 @@ impl AqVec {
                     Some(&mut *hw),
                 );
                 if r.is_err() {
+                    pass.error = true;
                     break;
                 }
                 // The refill follows, once the frames are delivered.
@@ -696,6 +708,7 @@ impl AqVec {
         pass: AqVecPass,
     ) -> i32 {
         let mut work_done = pass.work_done;
+        let mut error = pass.error;
         for tc in 0..self.rx.len() {
             if pass.refill & (1 << tc) == 0 {
                 continue;
@@ -708,18 +721,31 @@ impl AqVec {
                 // unwritten (a wedged RX ring), so hand the hardware the
                 // filled prefix before ending the walk.
                 let _ = ops.hw_ring_rx_fill(hw, rx, sw_tail_old);
+                error = true;
                 break;
             }
             if ops.hw_ring_rx_fill(hw, rx, sw_tail_old).is_err() {
+                error = true;
                 break;
             }
         }
         if !pass.was_tx_cleaned {
             work_done = budget;
         }
-        if work_done < budget {
+        if error {
+            // Poll-error backoff (deliberate Linux deviation): complete
+            // NAPI but do not re-enable the vector's interrupt — an
+            // erroring datapath re-armed at once storms or wedges. The
+            // service-task watchdog retries with `napi_schedule` once
+            // per interval and escalates repeated errors to a reset.
+            self.poll_errors = self.poll_errors.saturating_add(1);
             self.napi.napi_complete_done();
-            let _ = ops.hw_irq_enable(hw, 1u64 << self.aq_ring_param.vec_idx);
+        } else {
+            self.poll_errors = 0;
+            if work_done < budget {
+                self.napi.napi_complete_done();
+                let _ = ops.hw_irq_enable(hw, 1u64 << self.aq_ring_param.vec_idx);
+            }
         }
         work_done
     }

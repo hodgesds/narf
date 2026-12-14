@@ -151,6 +151,80 @@ pub struct AqNicInner {
     /// `self->ndev`'s name for the `netdev_*` messages: the same slot as
     /// [`AqNdev::ifname`] (shared, so it reads the published name).
     pub ifname: Arc<crate::publish::IfName>,
+    /// TX watchdog snapshots, one per TX ring seen with pending TX.
+    pub tx_watch: Vec<AqTxWatch>,
+    /// Watchdog close/open resets performed (deliberate Linux
+    /// deviation: atlantic has no `ndo_tx_timeout`).
+    pub watchdog_resets: u64,
+}
+
+/// One TX ring's watchdog snapshot: the progress triple and when it
+/// last changed.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub struct AqTxWatch {
+    pub ring: u32,
+    pub sw_head: u32,
+    pub hw_head: u32,
+    pub sw_tail: u32,
+    pub since_ms: u64,
+    pub warned: bool,
+}
+
+/// What the TX watchdog decided for one ring this service pass.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum AqTxWatchAction {
+    None,
+    /// Stuck with pending TX: log + `napi_schedule` the vector.
+    Warn,
+    /// Still stuck the interval after the warning: close/open reset.
+    Reset,
+}
+
+/// One watchdog step for a TX ring (pure; fake-clock fixture): pending
+/// TX is `sw_tail != sw_head`; any movement of the
+/// `(sw_head, hw_head, sw_tail)` triple is progress and re-arms the
+/// timer; unchanged pending TX for `timeout_ms` warns once, and the
+/// next unchanged pass resets. Returns the new snapshot (`None` when
+/// nothing is pending) and the action.
+pub fn aq_tx_watch_step(
+    prev: Option<AqTxWatch>,
+    ring: u32,
+    sw_head: u32,
+    hw_head: u32,
+    sw_tail: u32,
+    now_ms: u64,
+    timeout_ms: u64,
+) -> (Option<AqTxWatch>, AqTxWatchAction) {
+    if sw_tail == sw_head {
+        return (None, AqTxWatchAction::None);
+    }
+    let cur = AqTxWatch {
+        ring,
+        sw_head,
+        hw_head,
+        sw_tail,
+        since_ms: now_ms,
+        warned: false,
+    };
+    let Some(prev) = prev.filter(|p| p.ring == ring) else {
+        return (Some(cur), AqTxWatchAction::None);
+    };
+    if (prev.sw_head, prev.hw_head, prev.sw_tail) != (sw_head, hw_head, sw_tail) {
+        return (Some(cur), AqTxWatchAction::None);
+    }
+    if prev.warned {
+        return (Some(prev), AqTxWatchAction::Reset);
+    }
+    if now_ms.saturating_sub(prev.since_ms) >= timeout_ms {
+        return (
+            Some(AqTxWatch {
+                warned: true,
+                ..prev
+            }),
+            AqTxWatchAction::Warn,
+        );
+    }
+    (Some(prev), AqTxWatchAction::None)
 }
 
 impl core::fmt::Debug for AqNicInner {
@@ -393,6 +467,8 @@ impl AqNicInner {
             aq_hw_rx_fltrs: AqHwRxFltrs::default(),
             xdp_prog: None,
             ifname: Arc::new(crate::publish::IfName::new()),
+            tx_watch: Vec::new(),
+            watchdog_resets: 0,
         }
     }
 
@@ -410,6 +486,63 @@ impl AqNicInner {
     /// `aq_vecs`.
     pub fn aq_vecs(&self) -> u32 {
         self.aq_vec.len() as u32
+    }
+
+    /// TX watchdog + poll-error escalation for one service pass
+    /// (deliberate Linux deviation: atlantic has no `ndo_tx_timeout`,
+    /// so a lost completion IRQ left TX dead until down/up). Returns
+    /// the vectors to `napi_schedule` (stuck TX ring or poll-error
+    /// retry), the stuck ring indices to log, and whether to reset
+    /// (close/open) now. Link down: pending TX is expected, so the
+    /// snapshots clear and nothing resets.
+    pub fn aq_watchdog_check(
+        &mut self,
+        now_ms: u64,
+    ) -> (Vec<Arc<crate::vec::AqNapi>>, Vec<u32>, bool) {
+        let mut schedule = Vec::new();
+        let mut warned = Vec::new();
+        let mut reset = false;
+        if self.link_status.mbps == 0 {
+            self.tx_watch.clear();
+            return (schedule, warned, false);
+        }
+        let timeout = u64::from(crate::hw::AQ_CFG_SERVICE_TIMER_INTERVAL);
+        let mut next_watch = Vec::new();
+        for v in self.aq_vec.iter() {
+            if v.poll_errors >= 3 {
+                reset = true;
+            } else if v.poll_errors > 0 {
+                schedule.push(v.napi.clone());
+            }
+            for ring in v.tx.iter() {
+                let prev = self.tx_watch.iter().find(|w| w.ring == ring.idx).copied();
+                let (state, action) = aq_tx_watch_step(
+                    prev,
+                    ring.idx,
+                    ring.sw_head,
+                    ring.hw_head,
+                    ring.sw_tail,
+                    now_ms,
+                    timeout,
+                );
+                if let Some(s) = state {
+                    next_watch.push(s);
+                }
+                match action {
+                    AqTxWatchAction::None => {}
+                    AqTxWatchAction::Warn => {
+                        warned.push(ring.idx);
+                        schedule.push(v.napi.clone());
+                    }
+                    AqTxWatchAction::Reset => {
+                        warned.push(ring.idx);
+                        reset = true;
+                    }
+                }
+            }
+        }
+        self.tx_watch = next_watch;
+        (schedule, warned, reset)
     }
 
     /// `aq_nic_rss_init`: the default key and an indirection table
@@ -1537,47 +1670,87 @@ impl AqNic {
         });
     }
 
-    /// `aq_nic_service_task` for generation `gen`: PTP service, then
-    /// (when ready) link status, MACsec work, firmware statistics and
-    /// the netdev counters. Returns `false` once the timer was deleted.
-    pub fn aq_nic_service_task(&self, gen: u32) -> bool {
-        let (ev, unplugged) = {
+    /// `aq_nic_service_task` for generation `gen`: PTP service, the TX
+    /// watchdog, then (when ready) link status, MACsec work, firmware
+    /// statistics and the netdev counters. Returns `false` once the
+    /// timer was deleted, the device was surprise-unplugged, or a
+    /// watchdog reset restarted the device (which arms a fresh
+    /// service generation).
+    pub fn aq_nic_service_task(self: &Arc<Self>, gen: u32) -> bool {
+        let (ev, unplugged, schedule, warned, reset) = {
             let mut g = self.lock();
             if self.service_gen.load(Ordering::Acquire) != gen {
                 return false;
             }
             // Surprise unplug: propagate the hw latch, drop the carrier
             // (which stops TX) and stop the service timer — no further
-            // PTP/link/MACsec/firmware-mailbox work on a gone device.
+            // PTP/watchdog/link/MACsec/firmware-mailbox work on a gone
+            // device.
             if self.sync_unplug(&g) {
-                (CarrierEvent::Off, true)
+                (CarrierEvent::Off, true, Vec::new(), Vec::new(), false)
             } else {
                 crate::ptp::aq_ptp_service_task(&mut g);
                 if self.flags_test(AQ_NIC_FLAGS_IS_NOT_READY) {
                     return true;
                 }
-                let carrier_ok = crate::netdev::netif_carrier_ok(self);
-                // The link-status mailbox read may itself have latched
-                // the unplug; then no MACsec/firmware work follows.
-                let (ev, unplugged) = match g.aq_nic_update_link_status(&self.flags, carrier_ok) {
-                    Ok(ev) => (ev, false),
-                    Err(_) if self.sync_unplug(&g) => (CarrierEvent::Off, true),
-                    Err(_) => return true,
-                };
-                if !unplugged {
-                    crate::macsec::aq_macsec_work(&mut g);
-                    if let Ok(fw) = g.hw.fw() {
-                        if fw.supports(FwOp::UpdateStats) {
-                            let _ = fw.update_stats(&mut g.hw);
+                let now_ms = narf_time::monotonic_ns() / 1_000_000;
+                let (schedule, warned, reset) = g.aq_watchdog_check(now_ms);
+                if reset {
+                    (CarrierEvent::None, false, schedule, warned, true)
+                } else {
+                    let carrier_ok = crate::netdev::netif_carrier_ok(self);
+                    // The link-status mailbox read may itself have
+                    // latched the unplug; then no MACsec/firmware work
+                    // follows.
+                    let (ev, unplugged) = match g.aq_nic_update_link_status(&self.flags, carrier_ok)
+                    {
+                        Ok(ev) => (ev, false),
+                        Err(_) if self.sync_unplug(&g) => (CarrierEvent::Off, true),
+                        Err(_) => return true,
+                    };
+                    if !unplugged {
+                        crate::macsec::aq_macsec_work(&mut g);
+                        if let Ok(fw) = g.hw.fw() {
+                            if fw.supports(FwOp::UpdateStats) {
+                                let _ = fw.update_stats(&mut g.hw);
+                            }
+                        }
+                        if let Some(s) = g.aq_nic_hw_stats() {
+                            crate::netdev::aq_nic_update_ndev_stats(self, &s);
                         }
                     }
-                    if let Some(s) = g.aq_nic_hw_stats() {
-                        crate::netdev::aq_nic_update_ndev_stats(self, &s);
-                    }
+                    (ev, unplugged, schedule, warned, false)
                 }
-                (ev, unplugged)
             }
         };
+        for ring in &warned {
+            narf_net::netdev_warn!(
+                self.ifname(),
+                "TX watchdog: ring {} stuck with pending TX{}",
+                ring,
+                if reset { ", resetting" } else { "" }
+            );
+        }
+        for napi in &schedule {
+            napi.napi_schedule();
+        }
+        if reset {
+            // Close/open under rtnl, as an admin down/up would; the
+            // stop bumps the service generation, so this timer ends
+            // and the reopened device arms a fresh one.
+            let _rtnl = self.rtnl_lock();
+            if crate::netdev::netif_running(self) {
+                let _ = crate::netdev::aq_ndev_close(self);
+                let _ = crate::netdev::aq_ndev_open(self);
+            }
+            let mut g = self.lock();
+            g.watchdog_resets += 1;
+            g.tx_watch.clear();
+            for v in g.aq_vec.iter_mut() {
+                v.poll_errors = 0;
+            }
+            return false;
+        }
         crate::netdev::apply_carrier_event(self, ev, || {
             self.service_gen.load(Ordering::Acquire) == gen
         });
