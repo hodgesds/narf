@@ -145,8 +145,10 @@ pub fn select_vendor(svm: Option<&SvmCaps>, vmx: Option<&VmxCaps>) -> KvmResult<
 pub fn svm_payload_skip_reason(caps: &SvmCaps) -> Option<&'static str> {
     if !caps.supported {
         Some("SVM not advertised")
-    } else if caps.disabled {
-        Some("SVM firmware-disabled (VM_CR.SVMDIS)")
+    } else if caps.disabled && caps.locked {
+        // Unlocked SVMDIS is cleared by the enable sequence
+        // (Linux does the same); only locked SVMDIS skips.
+        Some("SVM firmware-disabled (VM_CR.SVMDIS locked)")
     } else if !caps.np {
         Some("nested paging (NP) not advertised")
     } else if caps.n_asids < 2 {
@@ -1318,6 +1320,13 @@ impl<P: PagePool, A: PinAuthority> VcpuBackend for SvmRunBackend<P, A> {
         // Entry loop: internal exits re-enter; exits for the
         // VMM sync state out and return.
         for _ in 0..MAX_INTERNAL_EXITS {
+            // Internal re-entry modifications since the last
+            // exit (dispatch WRMSR EFER/PAT, interrupt-window
+            // clear/inject) do not clear VMCB clean bits, and
+            // sync-in only zeroes them before the first entry.
+            // Zero before every entry so the CPU reloads all
+            // state instead of trusting stale clean bits.
+            vmcb.control.clean = 0;
             // SAFETY: constructor contract (SVM enabled on
             // this CPU, VMCB/IOPM/MSRPM/NPT/memslot pages
             // pinned and live). A guest that never exits
@@ -2503,7 +2512,10 @@ mod tests {
         assert_eq!(svm_payload_skip_reason(&fixture_caps()), None);
         assert!(svm_payload_skip_reason(&SvmCaps::default()).is_some());
         let mut caps = fixture_caps();
+        // Unlocked SVMDIS is clearable: no skip. Locked: skip.
         caps.disabled = true;
+        assert_eq!(svm_payload_skip_reason(&caps), None);
+        caps.locked = true;
         assert!(svm_payload_skip_reason(&caps).is_some());
         caps = fixture_caps();
         caps.np = false;
@@ -2703,9 +2715,11 @@ mod tests {
             bridge.create_vcpu(0, 0, Some(&absent), None),
             Err(Errno::Enodev)
         );
-        // Firmware-disabled SVM: EPERM. NP absent: ENODEV.
+        // Firmware-disabled-and-locked SVM: EPERM (unlocked
+        // SVMDIS is clearable and selects). NP absent: ENODEV.
         let disabled = SvmCaps {
             disabled: true,
+            locked: true,
             ..fixture_caps()
         };
         assert_eq!(

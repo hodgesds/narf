@@ -80,10 +80,11 @@ pub enum Vendor {
 pub enum BackendError {
     /// Neither SVM nor VMX is advertised.
     NoBackend,
-    /// Advertised, but not usable as-is: SVM `SVMDIS` set,
-    /// or VMXON outside SMX not permitted by
-    /// `IA32_FEATURE_CONTROL`. We report this; we do not
-    /// fight firmware.
+    /// Advertised, but not usable as-is: SVM `SVMDIS` set
+    /// and locked (`SVM_LOCK`), or VMXON outside SMX not
+    /// permitted by `IA32_FEATURE_CONTROL`. An unlocked
+    /// `SVMDIS` is clearable by the enable sequence (Linux
+    /// clears it), so it does not refuse selection.
     FirmwareDisabled(Vendor),
     /// Advertised and enabled, but second-level paging is
     /// absent (no AMD NP, no Intel EPT). P1+ always runs
@@ -131,7 +132,7 @@ impl BackendCaps {
         if !caps.supported {
             return Err(BackendError::NoBackend);
         }
-        if caps.disabled {
+        if caps.disabled && caps.locked {
             return Err(BackendError::FirmwareDisabled(Vendor::Svm));
         }
         if !caps.np {
@@ -895,16 +896,27 @@ pub mod tests {
         if select_backend(None, None) != Err(BackendError::NoBackend) {
             return TestResult::Fail("no caps must be NoBackend");
         }
+        // Unlocked SVMDIS is clearable by the enable
+        // sequence, so selection still succeeds; only
+        // disabled-and-locked is firmware-disabled.
         let svm_disabled = SvmCaps {
             supported: true,
             disabled: true,
             np: true,
             ..SvmCaps::default()
         };
-        if select_backend(Some(&svm_disabled), None)
+        match select_backend(Some(&svm_disabled), None) {
+            Ok(c) if c.vendor == Vendor::Svm => {}
+            _ => return TestResult::Fail("unlocked SVMDIS must select SVM"),
+        }
+        let svm_disabled_locked = SvmCaps {
+            locked: true,
+            ..svm_disabled
+        };
+        if select_backend(Some(&svm_disabled_locked), None)
             != Err(BackendError::FirmwareDisabled(Vendor::Svm))
         {
-            return TestResult::Fail("SVMDIS must be FirmwareDisabled");
+            return TestResult::Fail("locked SVMDIS must be FirmwareDisabled");
         }
         let svm_no_np = SvmCaps {
             supported: true,
