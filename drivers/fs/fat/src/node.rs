@@ -576,6 +576,11 @@ impl<B: BlockDevice + 'static> FatNode<B> {
     }
 
     pub async fn truncate_async(&self, len: u64) -> Result<(), FsError> {
+        // The directory entry's size field is u32; a larger len would
+        // wrap on disk while the chain kept growing (#3687).
+        if len > u64::from(u32::MAX) {
+            return Err(FsError::FileTooLarge);
+        }
         let (old_size, old_blocks, head_before) = {
             let g = self.state.lock();
             (g.stat.size, g.stat.blocks, g.first_cluster)
@@ -1437,6 +1442,9 @@ impl<B: BlockDevice + 'static> FileOps for FatNode<B> {
 
     fn write<'a>(&'a self, offset: u64, buf: &'a [u8]) -> FsFuture<'a, usize> {
         Box::pin(async move {
+            if offset.saturating_add(buf.len() as u64) > u64::from(u32::MAX) {
+                return Err(FsError::FileTooLarge);
+            }
             self.note_content_mutation();
             let head_before = self.state.lock().first_cluster;
             let mut total_written = 0usize;
