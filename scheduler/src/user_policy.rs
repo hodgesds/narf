@@ -612,7 +612,13 @@ pub(crate) fn refresh(slot: &mut crate::TaskSlot, cpu: usize) {
         let old_weight = crate::eevdf::weight(slot.spec.class, slot.spec.priority);
         let new_weight = crate::eevdf::weight(desired.config.class(), desired.config.priority());
         if old_weight != new_weight {
-            slot.fold_direct_runtime();
+            // `fold_direct_runtime` borrows the whole slot, which conflicts
+            // with the live `user` borrow; fold through the disjoint fields
+            // instead, charging at the old weight exactly as it would.
+            let direct = slot.awake.direct_runtime_cycles.swap(0, Ordering::AcqRel);
+            slot.vruntime = slot
+                .vruntime
+                .wrapping_add(crate::eevdf::calc_delta_fair(direct, old_weight));
             slot.vruntime = crate::eevdf::reweight_vruntime(
                 slot.vruntime,
                 crate::vfloor(cpu),

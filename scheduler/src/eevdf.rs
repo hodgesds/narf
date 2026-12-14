@@ -55,6 +55,10 @@ use crate::priority::{Priority, SchedClass};
 use crate::SchedTopology;
 use crate::EEVDF_BASE_SLICE;
 
+/// Weighted EEVDF policy. Zero-sized: all state is core-owned.
+#[derive(Copy, Clone, Debug, Default)]
+pub struct EevdfScheduler;
+
 /// `NICE_0_LOAD`: the weight of a nice-0 task, and the scale virtual
 /// runtime is charged in.
 pub(crate) const NICE0_WEIGHT: u64 = 1024;
