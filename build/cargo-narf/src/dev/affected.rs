@@ -30,6 +30,11 @@
 //!    pull in every sibling driver via the family aggregator crate).
 //!    Anything not leaf-covered falls through to the closure logic
 //!    above, unchanged.
+//! 6. Packaging-only narrowing: a diff confined to `packaging/**` (plus
+//!    docs) owns no crate and cannot change the kernel image, so it runs
+//!    only the packaging job and `boot-smoke` (whose steps drive the
+//!    packaging boot scripts) instead of tripping the unmapped-path
+//!    full run. See [`Plan::packaging_only`].
 //!
 //! The policy (which crates are hubs, which crates map to which job) lives
 //! in this one file so there is a single place to reason about correctness;
@@ -142,6 +147,21 @@ fn is_ignorable_path(rel: &str) -> bool {
     ) || base.ends_with(".md")
 }
 
+/// Packaging scripts and image-layout inputs under `packaging/`. No
+/// workspace crate owns them, so without this they fell into the
+/// unmapped-path default and a one-line script tweak ran the full
+/// matrix plus lint-all. Their consumers are the `packaging` job
+/// (`test-packaging.sh`) and the packaging boot scripts the
+/// `boot-smoke` job drives (`test-uefi-boot.sh`,
+/// `test-aarch64-package-boot.sh`, `test-secure-boot.sh`, …), which is
+/// exactly what a packaging-only plan keeps. A `Cargo.toml` under
+/// `packaging/` is deliberately excluded: a new crate manifest there
+/// must fall through to the removed/unknown-manifest full run rather
+/// than be silently ignored.
+fn is_packaging_path(rel: &str) -> bool {
+    rel.starts_with("packaging/") && rel.rsplit('/').next() != Some("Cargo.toml")
+}
+
 /// One workspace crate: its cargo package name, its directory relative to
 /// the workspace root, and the names of the *workspace-local* crates it
 /// depends on (forward edges).
@@ -224,6 +244,20 @@ pub struct Plan {
     /// crates on a module-only run, empty (meaning every `.ko` it lists)
     /// otherwise. Emitted as the `module_crates` output.
     pub module_crates: BTreeSet<String>,
+    /// Every non-doc changed file is under `packaging/`
+    /// ([`is_packaging_path`]) and the run is not forced full: only the
+    /// `packaging` job and `boot-smoke` (image layout / packaging boot
+    /// scripts) run. Kernel-test, the smokes, the GPU job, the feature
+    /// matrix and kernel-target clippy skip — no crate changed, so
+    /// their results cannot differ from main's. Emitted as the
+    /// `packaging_only` output so `ci.yml` can also skip the jobs with
+    /// no `run_*` gate of their own (`host-tests`, `build-module`);
+    /// until that wiring lands those two still run on a packaging-only
+    /// diff, which is wasteful but never under-selects. Never true on
+    /// nightly/manual/push runs (those force `full`), and a mixed
+    /// packaging + kernel diff is not packaging-only: the kernel files
+    /// drive the normal closure gates.
+    pub packaging_only: bool,
     pub reasons: Vec<String>,
     pub crates: BTreeSet<String>,
     pub changed_crates: BTreeSet<String>,
@@ -251,7 +285,7 @@ impl Plan {
     /// always-on ones.
     pub fn jobs(&self) -> Vec<String> {
         let mut jobs = vec!["fmt".to_string()];
-        if !self.docs_only && !self.module_only {
+        if !self.docs_only && !self.module_only && !self.packaging_only {
             jobs.push("host-tests".to_string());
         }
         let mut push = |cond: bool, name: &str| {
@@ -1164,6 +1198,13 @@ pub fn plan_with_modules(
         if is_ignorable_path(f) {
             continue;
         }
+        if is_packaging_path(f) {
+            // No owning crate and no kernel-image input: contributes
+            // no seed. A packaging-only diff short-circuits below; in
+            // a mixed diff the other files drive the gates and the
+            // packaging job still runs on its `!docs_only` gate.
+            continue;
+        }
         // These separately built images are embedded by verification/build.rs;
         // Cargo's workspace graph cannot describe those build-script edges.
         if embedded_input(f) {
@@ -1385,6 +1426,45 @@ pub fn plan_with_modules(
         } else {
             BTreeSet::new()
         };
+        return p;
+    }
+
+    // Packaging-only: every non-doc changed file is under `packaging/`,
+    // so no crate changed and the kernel image is unaffected. Keep the
+    // two jobs that exercise packaging — the `packaging` job (its
+    // `!docs_only && !module_only` gate already lets it run) and
+    // `boot-smoke`, whose steps run the packaging boot scripts against
+    // the built image layout — and turn every other gate off. The
+    // `packaging_only` output exists for the `ci.yml` follow-up that
+    // skips `host-tests` / `build-module` too; they have no `run_*`
+    // gate to clear from here. Never on a full run — `!p.full` keeps
+    // push/nightly/manual, `ci-full` and infra changes on the whole
+    // matrix, and any non-packaging non-doc file (a mixed diff) keeps
+    // the normal closure gates below.
+    p.packaging_only = !p.full
+        && !p.docs_only
+        && !module_files.is_empty()
+        && module_files.iter().all(|f| is_packaging_path(f));
+    if p.packaging_only {
+        p.reasons
+            .push("packaging-only change — packaging job + boot-smoke only".into());
+        p.crates.clear();
+        p.clippy_crates.clear();
+        p.host_clippy_crates.clear();
+        p.run_clippy = false;
+        p.run_uefi = false;
+        p.run_large_memory = false;
+        p.run_xapic = false;
+        p.run_virtio_mmio = false;
+        p.run_second_nic = false;
+        p.run_user_mode = false;
+        p.run_gpu_tests = false;
+        p.run_boot_smoke = true;
+        p.run_kernel_test = false;
+        p.run_musl_demo = false;
+        p.run_net_smoke = false;
+        p.run_feature_matrix = false;
+        p.subsystems.clear();
         return p;
     }
 
@@ -1761,6 +1841,7 @@ fn extract_tags(text: &str, out: &mut BTreeSet<String>) -> Result<()> {
 fn plan_value(p: &Plan) -> serde_json::Value {
     serde_json::json!({
         "full": p.full, "docs_only": p.docs_only, "module_only": p.module_only,
+        "packaging_only": p.packaging_only,
         "module_crates": p.module_crates,
         "reasons": p.reasons, "jobs": p.jobs(),
         "crates": p.crates, "changed_crates": p.changed_crates,
@@ -2282,6 +2363,109 @@ mod tests {
             assert!(p.full, "{event} always runs the full matrix");
             assert!(!p.docs_only, "{event} is never docs_only");
         }
+    }
+
+    #[test]
+    fn packaging_only_change_runs_packaging_and_boot_smoke_only() {
+        let cr = fixture();
+        let plan_for = |files: &[&str], event: &str, force_full: bool| {
+            plan(
+                &files.iter().map(|f| f.to_string()).collect::<Vec<_>>(),
+                &cr,
+                &tags(),
+                &BTreeMap::new(),
+                &LeafDriverMap::default(),
+                event,
+                force_full,
+            )
+        };
+
+        // A packaging script tweak (plus docs) owns no crate: not full,
+        // not docs/module-only, and only boot-smoke's run_* gate stays
+        // on — the packaging job itself runs on its
+        // `!docs_only && !module_only` gate. Kernel-test, the smokes,
+        // GPU, feature-matrix and clippy all skip.
+        let p = plan_for(
+            &[
+                "packaging/test-packaging.sh",
+                "packaging/native-efi.py",
+                "packaging/README.md",
+                "README.md",
+            ],
+            "pull_request",
+            false,
+        );
+        assert!(p.packaging_only, "{:?}", p.reasons);
+        assert!(!p.full && !p.docs_only && !p.module_only);
+        assert!(p.run_boot_smoke, "image layout is boot-smoke's to prove");
+        assert!(
+            !p.run_clippy
+                && p.clippy_crates.is_empty()
+                && p.host_clippy_crates.is_empty()
+                && !p.run_uefi
+                && !p.run_large_memory
+                && !p.run_xapic
+                && !p.run_virtio_mmio
+                && !p.run_second_nic
+                && !p.run_user_mode
+                && !p.run_kernel_test
+                && !p.run_gpu_tests
+                && !p.run_musl_demo
+                && !p.run_net_smoke
+                && !p.run_feature_matrix,
+            "packaging-only diff turns every other run_* gate off"
+        );
+        assert!(p.crates.is_empty() && p.subsystems.is_empty());
+        assert_eq!(
+            p.jobs(),
+            vec!["fmt".to_string(), "boot-smoke".to_string()],
+            "no host-tests on a packaging-only diff"
+        );
+        // The GitHub outputs carry what the workflow gates on.
+        let outputs = plan_to_github(&p);
+        assert!(outputs.lines().any(|l| l == "packaging_only=true"));
+        assert!(outputs.lines().any(|l| l == "run_boot_smoke=true"));
+        assert!(outputs.lines().any(|l| l == "run_kernel_test=false"));
+        assert!(outputs.lines().any(|l| l == "full=false"));
+
+        // Mixed packaging + kernel: the kernel file drives the normal
+        // closure gates, packaging narrowing does not apply.
+        let mixed = plan_for(
+            &[
+                "packaging/test-uefi-boot.sh",
+                "filesystem/src/page_cache.rs",
+            ],
+            "pull_request",
+            false,
+        );
+        assert!(!mixed.packaging_only, "mixed diff is not packaging-only");
+        assert!(!mixed.full);
+        assert!(mixed.run_kernel_test && mixed.run_boot_smoke);
+        assert!(mixed.run_musl_demo, "fs change keeps its musl gate");
+        assert!(mixed.run_clippy && !mixed.clippy_crates.is_empty());
+
+        // Packaging + infra, and the safety-net events, stay full.
+        let infra = plan_for(
+            &["packaging/test-packaging.sh", ".github/workflows/ci.yml"],
+            "pull_request",
+            false,
+        );
+        assert!(infra.full && !infra.packaging_only);
+        for event in ["schedule", "workflow_dispatch", "push"] {
+            let p = plan_for(&["packaging/test-packaging.sh"], event, false);
+            assert!(p.full, "{event} always runs the full matrix");
+            assert!(!p.packaging_only, "{event} is never packaging_only");
+        }
+        let forced = plan_for(&["packaging/test-packaging.sh"], "pull_request", true);
+        assert!(forced.full && !forced.packaging_only, "ci-full stays full");
+
+        // A manifest under packaging/ is a new crate, not a script:
+        // the unknown-manifest default still forces full. A merely
+        // packaging-prefixed top-level dir is unmapped, also full.
+        let manifest = plan_for(&["packaging/new-tool/Cargo.toml"], "pull_request", false);
+        assert!(manifest.full && !manifest.packaging_only);
+        let prefixed = plan_for(&["packaging-tools/build.sh"], "pull_request", false);
+        assert!(prefixed.full && !prefixed.packaging_only);
     }
 
     #[test]
