@@ -65,7 +65,18 @@ pub(crate) fn sys_sigaltstack(ctx: &mut dyn TrapContext) {
             }
             (sp, size)
         };
-        Some(SigAltStack { sp, flags, size })
+        // SS_ONSTACK is output-only state: Linux accepts it on install
+        // (it is a legal ss_mode) but computes it on query from the
+        // current sp (`sas_ss_flags`), so it is never stored. Keeping
+        // it verbatim made every later query report SS_ONSTACK even
+        // when the task was not executing on the altstack — a caller
+        // checking "am I on the alt stack?" before installing a new
+        // one would conclude it could not.
+        Some(SigAltStack {
+            sp,
+            flags: flags & !SS_ONSTACK,
+            size,
+        })
     } else {
         None
     };
