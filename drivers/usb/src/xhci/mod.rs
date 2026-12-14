@@ -117,6 +117,7 @@ pub mod op;
 pub mod probe;
 pub mod scratchpad;
 pub mod slot;
+pub mod streams;
 pub mod transfer_ring;
 
 /// QEMU `qemu-xhci`.
@@ -4467,7 +4468,9 @@ impl Xhci {
         // doorbell array entry exists.
         // SAFETY: Valid MMIO bounds or trusted driver environment
         unsafe {
-            self.mmio.write32(off, dci);
+            // Stream 0: no endpoint carries streams yet (#833);
+            // the word layout is streams::doorbell_word.
+            self.mmio.write32(off, streams::doorbell_word(dci, 0));
         }
     }
 
