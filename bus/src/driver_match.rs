@@ -1857,6 +1857,30 @@ pub fn module_dma_addr(owner: u64, token: u64, handle: u64, off: u64) -> Option<
     .flatten()
 }
 
+/// Perform cache maintenance on an owner-scoped module buffer.
+pub fn module_dma_sync(
+    owner: u64,
+    token: u64,
+    handle: u64,
+    offset: usize,
+    len: usize,
+    from_device: bool,
+) -> i32 {
+    use narf_io::DmaDirection;
+    with_dma(owner, token, handle, |buffer| {
+        if offset.checked_add(len).is_none_or(|end| end > buffer.len()) {
+            return -22;
+        }
+        if from_device {
+            buffer.sync_for_cpu(offset, len, DmaDirection::FromDevice);
+        } else {
+            buffer.sync_for_device(offset, len, DmaDirection::ToDevice);
+        }
+        0
+    })
+    .unwrap_or(-22)
+}
+
 /// Copy bytes from module memory into a coherent DMA buffer. Returns 0 or a
 /// negative errno; the entire range is checked before any byte is written.
 pub fn module_dma_write(owner: u64, token: u64, handle: u64, off: u64, src: &[u8]) -> i32 {
@@ -2704,25 +2728,47 @@ pub fn module_dma_alloc_mapped(
     addr_bits: u32,
     domain: narf_lib::id::DomainId,
 ) -> Result<ModuleMappedDma, i32> {
-    if len == 0 || !(32..=64).contains(&addr_bits) {
-        return Err(-22);
-    }
-    let mask = if addr_bits == 64 {
-        u64::MAX
-    } else {
-        (1u64 << addr_bits) - 1
-    };
-    let device_cap = {
-        let g = DEVICE_CTXS.lock();
-        match g.iter().find(|c| c.owner == owner && c.token == token) {
-            Some(ctx) => ctx.cap,
-            None => return Err(-19),
+    module_alloc_mapped(owner, token, |_| {
+        if len == 0 || !(32..=64).contains(&addr_bits) {
+            return Err(-22);
         }
-    };
-    if device_cap.invoke(DeviceOp(|| ())).is_err() {
-        return Err(-19);
-    }
-    let buffer = narf_io::alloc_coherent_masked(len, domain, mask).map_err(|_| -12)?;
+        narf_io::alloc_coherent_masked(len, domain, narf_io::dma_bit_mask(addr_bits))
+            .map_err(|_| -12)
+    })
+}
+
+/// Allocate for a module that requires a per-requester IOMMU mapping.
+pub fn module_dma_alloc_translated(
+    owner: u64,
+    token: u64,
+    len: usize,
+    domain: narf_lib::id::DomainId,
+) -> Result<ModuleMappedDma, i32> {
+    module_alloc_mapped(owner, token, |device| {
+        use narf_io::iommu::{self, Bdf, IommuMode};
+        let BusAddr::Pcie(addr) = device.addr else {
+            return Err(-95);
+        };
+        if iommu::mode() != IommuMode::PerDomain
+            || addr.segment != 0
+            || iommu::device_dma_blocked(Bdf::new(addr.bus, addr.device, addr.function))
+        {
+            return Err(-95);
+        }
+        let mut dma = crate::dma::configure(device).map_err(|_| -19)?;
+        dma.dma_set_mask_and_coherent(narf_io::dma_bit_mask(48))
+            .map_err(|_| -22)?;
+        narf_io::dma_alloc_coherent(&dma, len, domain).map_err(|_| -12)
+    })
+}
+
+fn module_alloc_mapped(
+    owner: u64,
+    token: u64,
+    alloc: impl FnOnce(&BusDevice) -> Result<narf_io::DmaBuffer, i32>,
+) -> Result<ModuleMappedDma, i32> {
+    let (device, _) = module_device_authority(owner, token)?;
+    let buffer = alloc(&device)?;
     let cpu = buffer.cpu_mut_ptr::<u8>() as usize;
     let bus = buffer.dma_addr().raw();
     let reserved = buffer.len();

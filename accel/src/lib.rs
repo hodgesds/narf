@@ -6,17 +6,47 @@
 
 extern crate alloc;
 
+#[cfg(feature = "builtin")]
 use alloc::boxed::Box;
-use async_trait::async_trait;
 
+#[cfg(feature = "builtin")]
 pub mod device;
 /// Intel NPU (VPU) — needs the PCIe bus, so x86_64 only.
-#[cfg(target_arch = "x86_64")]
+#[cfg(all(target_arch = "x86_64", any(feature = "builtin", feature = "module")))]
 pub mod intel_npu;
 
+#[cfg(any(feature = "builtin", feature = "module"))]
+pub mod module_abi;
+
+#[cfg(feature = "builtin")]
+pub mod job_dma;
+
+#[cfg(all(
+    feature = "module",
+    any(feature = "builtin", not(target_arch = "x86_64"))
+))]
+compile_error!("Intel NPU modules require x86_64 and --no-default-features");
+
+#[cfg(feature = "module")]
+narf_driver_macros::narf_driver! {
+    name: "intel_npu",
+    module: {
+        version: "0.1.0",
+        license: "GPL-2.0-only",
+        author: "narf",
+        description: "Intel PCIe neural processing unit",
+        target_domain: "graphics",
+        required_caps: "BusDevice:Write,DmaBuffer:Write,Firmware:Read",
+    },
+    register: intel_npu::module_probe::register => i32,
+    exit: intel_npu::module_probe::exit,
+}
+
+#[cfg(feature = "builtin")]
 pub use device::{AccelDevice, AccelError, AccelInfo, ComputeJob, JobId};
 
 /// Rights for accelerator capabilities.
+#[cfg(feature = "builtin")]
 pub enum AccelRight {
     /// Allows reading device status and job progress.
     Read,
@@ -28,7 +58,8 @@ pub enum AccelRight {
     Admin,
 }
 
-#[async_trait]
+#[cfg(feature = "builtin")]
+#[async_trait::async_trait]
 pub trait AccelDeviceTrait: Send + Sync {
     /// Returns static information about the accelerator.
     fn get_info(&self) -> AccelInfo;
@@ -43,6 +74,7 @@ pub trait AccelDeviceTrait: Send + Sync {
     async fn abort(&self, id: JobId) -> Result<(), AccelError>;
 }
 
+#[cfg(feature = "builtin")]
 pub mod registry {
     use super::*;
     use alloc::sync::Arc;
@@ -56,6 +88,11 @@ pub mod registry {
         REGISTRY.lock().push(device);
     }
 
+    /// Withdraw this registration. Existing references must handle device removal.
+    pub fn unregister(device: &Arc<dyn AccelDeviceTrait>) {
+        REGISTRY.lock().retain(|entry| !Arc::ptr_eq(entry, device));
+    }
+
     pub fn list() -> Vec<Arc<dyn AccelDeviceTrait>> {
         REGISTRY.lock().clone()
     }
@@ -64,7 +101,11 @@ pub mod registry {
 /// Register this crate's Stage::Subsys initcalls. Also acts as the
 /// force-link hook that keeps the crate in the final image.
 pub fn register_initcalls() {
-    #[cfg(target_arch = "x86_64")]
+    #[cfg(all(
+        feature = "builtin",
+        target_arch = "x86_64",
+        not(feature = "intel-npu-no-builtin")
+    ))]
     {
         use narf_init::{InitResult, Stage};
         narf_init::register(Stage::Subsys, "intel-npu", || {
@@ -76,14 +117,50 @@ pub fn register_initcalls() {
 
 // ── Smoke Tests ───────────────────────────────────────────────────
 
-#[cfg(any(test, feature = "kernel-test"))]
+#[cfg(all(feature = "kernel-test", feature = "builtin"))]
 mod tests {
     use super::*;
     use alloc::sync::Arc;
     use alloc::vec::Vec;
+    use async_trait::async_trait;
     use core::sync::atomic::{AtomicU64, Ordering};
     use narf_kernel_test::{kernel_test_in, TestResult};
     use narf_lib::sync::IrqSafeSpinLock;
+
+    fn smoke_module_job_wire_record() -> TestResult {
+        use crate::module_abi::{DmaSpan, JobBuffers};
+        let mut record = JobBuffers {
+            graph: DmaSpan {
+                iova: 0x4123_0000,
+                bytes: 4096,
+            },
+            input_count: 1,
+            output_count: 1,
+            ..JobBuffers::default()
+        };
+        record.inputs[0] = DmaSpan {
+            iova: 0x4223_0000,
+            bytes: 8192,
+        };
+        record.outputs[0] = DmaSpan {
+            iova: 0x4323_0000,
+            bytes: 4096,
+        };
+        let bytes = record.encode();
+        let decoded = JobBuffers::decode(&bytes);
+        if bytes[..8] != [1, 0, 0, 0, 1, 0, 0, 0]
+            || bytes[8..16] != [0, 0, 0x23, 0x41, 0, 0, 0, 0]
+            || bytes[280..288] != [0, 0, 0x23, 0x43, 0, 0, 0, 0]
+            || decoded.input_count != 1
+            || decoded.output_count != 1
+            || decoded.inputs[0].bytes != 8192
+            || decoded.outputs[0].iova != record.outputs[0].iova
+        {
+            return TestResult::Fail("accelerator ABI job record differs from its wire layout");
+        }
+        TestResult::Pass
+    }
+    kernel_test_in!("accel/module", smoke_module_job_wire_record);
 
     struct MockAccel {
         next_job_id: AtomicU64,

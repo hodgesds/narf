@@ -49,6 +49,7 @@ pub mod domain;
 pub mod elf;
 pub mod got;
 pub mod kabi;
+mod kabi_accel;
 pub mod kabi_cpufreq;
 pub mod kabi_ctl;
 pub mod kabi_data;
@@ -368,6 +369,7 @@ fn module_context_retired(owner: u64, token: u64) {
     device_pm::retire(owner, token);
     module_block::retire_token(owner, token);
     kabi_hci::retire_token(owner, token);
+    kabi_accel::retire_token(owner, token);
     usb_wifi::retire_token(owner, token);
     kabi_net::retire_token(owner, token);
     kabi_ctl::retire_token(owner, token);

@@ -23,9 +23,8 @@
 //! `iommu.strict=1`: clear PTEs → backend IOTLB invalidation +
 //! completion wait → free IOVA → caller frees frames. `init` selects
 //! `Identity` unless the boot command line opts in with
-//! `iommu.passthrough=0`; then an AMD-Vi platform brings up the
-//! [`crate::amd_vi`] silicon backend and enters `PerDomain`. VT-d and
-//! SMMUv3 DMA-translation backends do not exist. Interrupt remapping
+//! `iommu.passthrough=0`; AMD-Vi and Intel VT-d then bring up a hardware
+//! DMA backend and enter `PerDomain`. Interrupt remapping
 //! (`crate::irq_remap`, x86_64) is separate and on by default: `init`
 //! brings it up on VT-d or AMD-Vi whatever the DMA mode, unless
 //! `intremap=off`.
@@ -153,8 +152,8 @@ pub enum IommuInitError {
 /// identity-mapping mode.
 ///
 /// Opt-in only: with `iommu.passthrough=0` on the kernel command line, an
-/// AMD-Vi platform whose devices have not yet been handed any DMA address
-/// brings up the [`crate::amd_vi`] backend and enters
+/// supported platform whose devices have not yet been handed any DMA
+/// address starts the corresponding [`IommuHw`] backend and enters
 /// [`IommuMode::PerDomain`]; [`per_domain_opt_in`] reports the outcome.
 /// Without the switch DMA stays in identity mode. On x86_64 interrupt
 /// remapping comes up either way (`crate::irq_remap::enable`), which on
@@ -223,11 +222,7 @@ pub fn init() -> Result<IommuMode, IommuInitError> {
         // SAFETY: `mmio_base` is `buf[0].register_base` copied from
         // the DMAR table parsed by `narf_acpi`, reached only on the
         // Intel branch where `amd_present` was false and DMAR DRHDs
-        // were found, so the base belongs to a VT-d unit. The VT-d
-        // register window is identity-mapped MMIO; `read_vtd_caps`
-        // validates the version register and returns `None` on a
-        // dead window.
-        // SAFETY: Valid memory or trusted environment
+        // were found, so the base belongs to a VT-d unit.
         IommuVendor::IntelVtd => unsafe { read_vtd_caps(mmio_base) },
         IommuVendor::None => unreachable!(),
     };
@@ -287,20 +282,28 @@ pub fn init() -> Result<IommuMode, IommuInitError> {
         *OPT_IN.lock() = PerDomainOptIn::NotRequested;
         return Ok(IommuMode::Identity);
     }
-    let outcome = if vendor != IommuVendor::AmdVi {
-        PerDomainOptIn::NoBackend
-    } else if IDENTITY_DMA_ISSUED.load(Ordering::Acquire) {
+    let outcome = if IDENTITY_DMA_ISSUED.load(Ordering::Acquire) {
         // A device already holds a physical DMA address; attaching it
         // later would make that address fault. Linux decides the default
         // domain type before any driver probes.
         PerDomainOptIn::DmaAlreadyHandedOut
     } else {
-        match crate::amd_vi::boot_enable() {
+        let hw: Result<&'static dyn IommuHw, PerDomainOptIn> = match vendor {
+            IommuVendor::AmdVi => crate::amd_vi::boot_enable()
+                .map(|hw| hw as &dyn IommuHw)
+                .map_err(PerDomainOptIn::Failed),
+            #[cfg(target_arch = "x86_64")]
+            IommuVendor::IntelVtd => {
+                crate::irq_remap::vtd::dma::enable().map_err(PerDomainOptIn::VtdFailed)
+            }
+            _ => Err(PerDomainOptIn::NoBackend),
+        };
+        match hw {
             Ok(hw) => match enable_per_domain(hw) {
                 Ok(()) => PerDomainOptIn::Enabled,
                 Err(_) => PerDomainOptIn::AlreadyPerDomain,
             },
-            Err(e) => PerDomainOptIn::Failed(e),
+            Err(outcome) => outcome,
         }
     };
     *OPT_IN.lock() = outcome;
@@ -326,9 +329,9 @@ pub enum PerDomainOptIn {
     Unknown,
     /// Switch absent: identity mode, IOMMU hardware untouched.
     NotRequested,
-    /// AMD-Vi backend up, [`IommuMode::PerDomain`] active.
+    /// Silicon backend up, [`IommuMode::PerDomain`] active.
     Enabled,
-    /// Requested on a platform without a silicon backend (VT-d).
+    /// Requested on a platform without a silicon backend.
     NoBackend,
     /// Requested, but [`init`] ran after a DMA buffer was already handed
     /// out with a physical address; mode stays identity.
@@ -337,6 +340,10 @@ pub enum PerDomainOptIn {
     AlreadyPerDomain,
     /// AMD-Vi bring-up failed; mode stays identity.
     Failed(crate::amd_vi::EnableError),
+    /// VT-d DMA bring-up failed; the failure identifies the unavailable
+    /// hardware or firmware prerequisite.
+    #[cfg(target_arch = "x86_64")]
+    VtdFailed(crate::irq_remap::vtd::dma::EnableError),
 }
 
 static OPT_IN: IrqSafeSpinLock<PerDomainOptIn> = IrqSafeSpinLock::new(PerDomainOptIn::Unknown);
@@ -481,22 +488,20 @@ unsafe fn read_amd_caps(base: u64) -> Option<IommuCaps> {
 // Intel VT-d MMIO register layout (subset, VT-d spec §10.4).
 // Same one-pass-only set as AMD — others reserved for the
 // per-domain backend.
-const VTD_REG_VERSION: u64 = 0x000;
-const VTD_REG_CAP: u64 = 0x008;
-const VTD_REG_ECAP: u64 = 0x010;
-
 /// # Safety
-/// `base` must be identity-mapped MMIO for an Intel VT-d unit.
+/// `base` must be a DRHD register address from the firmware DMAR.
+#[cfg(target_arch = "x86_64")]
 unsafe fn read_vtd_caps(base: u64) -> Option<IommuCaps> {
-    // SAFETY: caller assertion.
-    let ver = unsafe { read_u32(base + VTD_REG_VERSION) };
+    use crate::irq_remap::vtd::{MmioRegs, VtdRegs, DMAR_CAP_REG, DMAR_ECAP_REG};
+    // SAFETY: caller assertion. The initial capability registers are in
+    // the first page of the DMAR-described Device window.
+    let regs = unsafe { MmioRegs::map(base, 4096) }?;
+    let ver = regs.read32(0);
     if ver == 0 || ver == u32::MAX {
         return None;
     }
-    // SAFETY: same.
-    let cap = unsafe { read_u64(base + VTD_REG_CAP) };
-    // SAFETY: same.
-    let ecap = unsafe { read_u64(base + VTD_REG_ECAP) };
+    let cap = regs.read64(DMAR_CAP_REG);
+    let ecap = regs.read64(DMAR_ECAP_REG);
     // CAP register (§10.4.2):
     //   [16..21] MGAW — max guest address width (0..n means n+1
     //                    bits supported, max 57).
@@ -514,6 +519,11 @@ unsafe fn read_vtd_caps(base: u64) -> Option<IommuCaps> {
     })
 }
 
+#[cfg(not(target_arch = "x86_64"))]
+unsafe fn read_vtd_caps(_base: u64) -> Option<IommuCaps> {
+    None
+}
+
 #[cfg(target_arch = "x86_64")]
 #[inline]
 unsafe fn read_u64(phys: u64) -> u64 {
@@ -521,22 +531,9 @@ unsafe fn read_u64(phys: u64) -> u64 {
     unsafe { core::ptr::read_volatile(narf_memory::PhysAddr::new(phys).kernel_ptr::<u64>()) }
 }
 
-#[cfg(target_arch = "x86_64")]
-#[inline]
-unsafe fn read_u32(phys: u64) -> u32 {
-    // SAFETY: caller-asserted identity-mapped MMIO.
-    unsafe { core::ptr::read_volatile(narf_memory::PhysAddr::new(phys).kernel_ptr::<u32>()) }
-}
-
 #[cfg(not(target_arch = "x86_64"))]
 #[inline]
 unsafe fn read_u64(_phys: u64) -> u64 {
-    0
-}
-
-#[cfg(not(target_arch = "x86_64"))]
-#[inline]
-unsafe fn read_u32(_phys: u64) -> u32 {
     0
 }
 
@@ -783,9 +780,14 @@ pub trait IommuHw: Send + Sync {
     /// VT-d: `ECAP.C`). When `false` every PTE store is cleaned to the
     /// point of coherency (Linux `domain_flush_cache` / `clflush_cache_range`).
     fn coherent_walk(&self) -> bool;
+    /// Usable IOVA width, possibly smaller than the page-table geometry.
+    fn iova_bits(&self) -> u8 {
+        PT_IOVA_BITS
+    }
     /// Point `bdf` at `root` for `domain_id` and invalidate the cached
     /// device entry (AMD: DTE + `INVALIDATE_DEVTAB_ENTRY`; VT-d:
-    /// context entry + context-cache invalidation).
+    /// context entry + context-cache invalidation). A timeout means
+    /// hardware may still reference the root even though attach failed.
     fn attach(&self, bdf: Bdf, domain_id: u16, root: u64, levels: u8) -> Result<(), IoError>;
     /// Block `bdf` (DTE/context entry cleared or set to a blocking
     /// domain), then invalidate its device entry and its domain's IOTLB.
@@ -1136,6 +1138,8 @@ struct Paging {
     hw: HwRef,
     pt: IoPageTable,
     iova: crate::iova::IovaAllocator,
+    iova_bits: u8,
+    retain_tables: bool,
     attached: alloc::vec::Vec<Bdf>,
 }
 
@@ -1151,7 +1155,8 @@ impl fmt::Debug for HwRef {
 impl Paging {
     fn new(hw: &'static dyn IommuHw) -> Result<Self, IoError> {
         let pt = IoPageTable::new(hw.format(), hw.coherent_walk())?;
-        let mut iova = crate::iova::IovaAllocator::new(1, 1u64 << (PT_IOVA_BITS - 12));
+        let iova_bits = hw.iova_bits().clamp(32, PT_IOVA_BITS);
+        let mut iova = crate::iova::IovaAllocator::new(1, 1u64 << (iova_bits - 12));
         // Linux `iommu_dma_get_resv_regions` / vendor `get_resv_regions`:
         // the x86 interrupt window 0xfee0_0000..=0xfeef_ffff is never DMA
         // (AMD `MSI_RANGE_START/END`, Intel `IOAPIC_RANGE_START/END`).
@@ -1164,6 +1169,8 @@ impl Paging {
             hw: HwRef(hw),
             pt,
             iova,
+            iova_bits,
+            retain_tables: false,
             attached: alloc::vec::Vec::new(),
         })
     }
@@ -1177,7 +1184,7 @@ impl Paging {
             return Ok(());
         }
         let (lo, hi) = (m.start >> 12, (m.end - 1) >> 12);
-        if hi >= 1u64 << (PT_IOVA_BITS - 12) {
+        if hi >= 1u64 << (self.iova_bits - 12) {
             return Err(IoError::OutOfIova);
         }
         if m.end - m.start > crate::amd_vi::MAX_DIRECT_MAP_BYTES {
@@ -1333,7 +1340,10 @@ impl IommuDomain {
                     p.map_direct(m)?;
                 }
                 core::sync::atomic::fence(Ordering::SeqCst);
-                p.hw.0.attach(bdf, self.domain_id, p.pt.root, PT_LEVELS)?;
+                if let Err(error) = p.hw.0.attach(bdf, self.domain_id, p.pt.root, PT_LEVELS) {
+                    p.retain_tables |= error == IoError::Timeout;
+                    return Err(error);
+                }
                 attached.push((bdf, self.domain_id));
                 p.attached.push(bdf);
                 Ok(())
@@ -1376,6 +1386,7 @@ impl IommuDomain {
     /// must be free and page-aligned with the same page offset as
     /// `phys`. Returns the actual IOVA the caller should hand to the
     /// device.
+    /// On `Timeout`, the caller must keep the backing frames pinned.
     pub fn map(&self, iova: u64, phys: u64, len: u64, perms: IommuPerms) -> Result<u64, IoError> {
         if len == 0 {
             return Err(IoError::NotMapped);
@@ -1403,7 +1414,8 @@ impl IommuDomain {
     /// or below `dma_mask` (Linux `iommu_dma_alloc_iova`). For PCI
     /// devices (`pci = true`) a 32-bit IOVA is tried first, as Linux does
     /// unless `iommu.forcedac`. Outside `PerDomain` this is
-    /// [`Self::map`] with `iova = 0`.
+    /// [`Self::map`] with `iova = 0`. A timeout has the same backing
+    /// lifetime requirements as [`Self::map`].
     pub fn map_below(
         &self,
         phys: u64,
@@ -1453,13 +1465,13 @@ impl IommuDomain {
                 if let Err(e) = p.pt.map_page((pfn + i) << 12, phys_base + (i << 12), perms) {
                     // Undo the pages already made visible: clear,
                     // invalidate, then release (or quarantine) the IOVA.
-                    let _ = p.teardown(self.domain_id, pfn, pages);
+                    p.teardown(self.domain_id, pfn, pages)?;
                     return Err(e);
                 }
             }
             core::sync::atomic::fence(Ordering::SeqCst);
             if let Err(e) = p.hw.0.sync_map(self.domain_id, pfn << 12, pages << 12) {
-                let _ = p.teardown(self.domain_id, pfn, pages);
+                p.teardown(self.domain_id, pfn, pages)?;
                 return Err(e);
             }
             Ok((pfn << 12) | offset)
@@ -1498,7 +1510,7 @@ impl Drop for IommuDomain {
         // hardware may still walk them. Leak instead (fail closed).
         let paging = self.paging.lock().take();
         if let Some(p) = paging {
-            if !p.attached.is_empty() {
+            if p.retain_tables || !p.attached.is_empty() {
                 core::mem::forget(p);
             }
         }

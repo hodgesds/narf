@@ -605,13 +605,18 @@ impl DmaBuffer {
         if self.iommu.is_some() {
             return Err(IoError::DomainMismatch);
         }
-        let iova = domain.map_below(
+        let mapped = domain.map_below(
             self.phys.raw(),
             self.len as u64,
             iommu::IommuPerms::READ_WRITE,
             dma_mask,
             pci,
-        )?;
+        );
+        if mapped == Err(IoError::Timeout) {
+            // The failed map could have left a translation in hardware.
+            self.freed = true;
+        }
+        let iova = mapped?;
         self.iommu = Some(alloc::boxed::Box::new((domain.clone(), iova)));
         Ok(())
     }

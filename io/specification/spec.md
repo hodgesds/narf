@@ -236,6 +236,7 @@ pub trait IommuHw: Send + Sync {                      // one per unit type
     fn name(&self) -> &'static str;
     fn format(&self) -> PageTableFormat;
     fn coherent_walk(&self) -> bool;                  // else PTE stores are cleaned
+    fn iova_bits(&self) -> u8;                        // defaults to the page-table width
     fn attach(&self, bdf: Bdf, domain_id: u16, root: u64, levels: u8) -> Result<(), IoError>;
     fn detach(&self, bdf: Bdf, domain_id: u16) -> Result<(), IoError>;
     /// Invalidate + completion wait; Ok = no cached translation survives.
@@ -249,7 +250,8 @@ pub enum IoError { /* … */ Timeout }              // invalidation did not comp
 pub const PER_DOMAIN_CMDLINE_KEY: &str = "iommu.passthrough";
 pub fn per_domain_requested_in(cmdline: &str) -> bool; // "0" | "n" | "N" | "off"
 pub enum PerDomainOptIn { Unknown, NotRequested, Enabled, NoBackend,
-                          DmaAlreadyHandedOut, AlreadyPerDomain, Failed(amd_vi::EnableError) }
+                          DmaAlreadyHandedOut, AlreadyPerDomain, Failed(amd_vi::EnableError),
+                          VtdFailed(vtd::dma::EnableError) } // VT-d failure on x86_64
 pub fn per_domain_opt_in() -> PerDomainOptIn;
 pub fn enable_per_domain(hw: &'static dyn IommuHw) -> Result<(), IoError>; // → IommuMode::PerDomain
 pub fn default_domain(bdf: Bdf) -> Result<Arc<IommuDomain>, IoError>;     // iommu_get_dma_domain
@@ -448,13 +450,11 @@ pub mod irq_remap {
   command line carries `iommu.passthrough=0` (Linux's switch for
   DMA-translated default domains). Interrupt remapping is separate: on
   AMD-Vi it enables the units in identity mode too (every DTE pass-through),
-  and the per-domain opt-in then reuses that backend. Then, on an AMD-Vi platform where no DMA address has yet been
-  handed out (`alloc_with` / `alloc_coherent_for` set a gate), `init`
-  runs `amd_vi::boot_enable` and `enable_per_domain`; otherwise it stays
-  `Identity` and `per_domain_opt_in()` says why. Today `frame/` calls
-  `init` after the initcall stages have probed drivers, so the opt-in
-  reports `DmaAlreadyHandedOut` until `frame/` calls `init` before the
-  initcalls (a TCB change, pending maintainer review).
+  and the per-domain opt-in reuses that backend. VT-d DMA uses the live
+  interrupt remapper's command registers and invalidation queue.
+  `frame/` initializes IOMMU hardware before the driver initcalls.
+  If a physical DMA address has already been handed out, the opt-in
+  leaves the mode at `Identity` and reports `DmaAlreadyHandedOut`.
   Without opt-in it logs inherited AMD-Vi control and device-table-base
   registers for each IVRS unit before interrupt remapping touches them,
   without writes or firmware-table dereferences.
@@ -463,6 +463,20 @@ pub mod irq_remap {
   diagnostic mapping is logged and skipped without preventing normal boot.
   The software `Identity` mode alone does not prove firmware translation was
   disabled or programmed as passthrough.
+- **VT-d DMA.** The legacy backend requires a complete DMAR topology
+  for PCI segment 0 and DRHDs that support four-level second-stage tables
+  and hardware passthrough. The explicit PCI scopes take precedence over
+  the include-all unit. Requesters begin with passthrough contexts so
+  drivers that still allocate physical DMA addresses can boot. Attach
+  blocks and drains that requester before publishing the driver's
+  second-stage table with any required firmware RMRRs. Detach leaves
+  the requester blocked. The IOVA allocator uses the smallest guest
+  address width reported by the units. Non-snooping table walkers see
+  cache-cleaned writes. Context changes, detach and DMA unmap wait for
+  queued invalidations with DMA drains where the hardware exposes them.
+  A failed invalidation quarantines the IOVA and any backing memory the
+  requester may still reach. Remapper resume reloads the DMA root tables
+  before restoring drivers.
 - **IVRS.** Linux `get_highest_supported_ivhd_type`: only IVHD blocks of
   the highest supported type are used. Device entries 01h/02h/03h/04h/
   42h/43h/46h/47h/48h(IOAPIC, HPET)/F0h give the requester-ID → unit

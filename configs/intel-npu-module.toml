@@ -1,0 +1,4 @@
+# Use the standard built-in configuration with Intel NPU as a loadable
+# x86_64 driver. Load firmware from the normal kernel firmware registry.
+[drivers.accel]
+intel_npu = "m"

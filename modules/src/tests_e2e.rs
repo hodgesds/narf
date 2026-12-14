@@ -3257,6 +3257,63 @@ kernel_test_in!(
     e2e_btintel_pcie_module_registration
 );
 
+/// Load and retire the real accelerator module in a VM without an NPU.
+/// This checks all of its ABI imports and the 40xx/50xx PCI match lifetime.
+#[cfg(target_arch = "x86_64")]
+fn e2e_intel_npu_module_registration() -> TestResult {
+    use narf_bus::driver_match::{__module_thunk_for_test, count};
+    const VENDOR: u16 = 0x8086;
+    const IDS: [u16; 3] = [0x643e, 0xb03e, 0xfd3e];
+    let Some(initramfs) = narf_initramfs::staged() else {
+        return TestResult::Skip("kernel booted without a test initramfs");
+    };
+    let Some((_, staged)) = initramfs
+        .iter_files()
+        .find(|(path, _)| *path == "lib/modules/test-fixtures/intel_npu.ko.lz4")
+    else {
+        return TestResult::Fail("Intel NPU module fixture absent");
+    };
+    // A config-selected driver may already have been loaded from the
+    // boot image. Retire it through the real loader before resetting
+    // fixture state and exercising an explicit load.
+    if crate::registry::lookup("intel_npu").is_some() && sys_delete_module("intel_npu").is_err() {
+        return TestResult::Fail("autoloaded Intel NPU module failed to unload");
+    }
+    fresh_state(0);
+    let abi = crate::symbols::compute_abi_hash();
+    crate::symbols::set_kernel_abi(abi);
+    let Some(image) = stamp_fixture_abi(staged, abi) else {
+        return TestResult::Fail("Intel NPU module has no ABI placeholder");
+    };
+    let before = count();
+    let accelerators = narf_accel::registry::list().len();
+    let Ok(module) = sys_init_module_with_params(&image, "") else {
+        return TestResult::Fail("Intel NPU module failed to load");
+    };
+    let valid = module.name() == "intel_npu"
+        && count() == before + IDS.len()
+        && narf_accel::registry::list().len() == accelerators
+        && IDS
+            .iter()
+            .all(|&id| __module_thunk_for_test(VENDOR, id).is_some_and(|probe| probe(0, 0) == -19));
+    drop(module);
+    if sys_delete_module("intel_npu").is_err()
+        || count() != before
+        || IDS
+            .iter()
+            .any(|&id| __module_thunk_for_test(VENDOR, id).is_some())
+    {
+        return TestResult::Fail("Intel NPU module unload left a PCI match");
+    }
+    if valid {
+        TestResult::Pass
+    } else {
+        TestResult::Fail("Intel NPU did not register the supported module matches")
+    }
+}
+#[cfg(target_arch = "x86_64")]
+kernel_test_in!("modules/e2e/intel-npu", e2e_intel_npu_module_registration);
+
 // ── Helper kept around so the test harness sees a use of `String`
 // even on toolchains that elide unused imports during macro expansion.
 #[allow(dead_code)]

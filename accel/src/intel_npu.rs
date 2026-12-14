@@ -50,26 +50,39 @@
 //!   power, reports the tile fuse configuration, and owns the PLL.
 //!   Everything this module reads lives here.
 //!
-//! ## Scope, and why it stops where it does
-//!
-//! Identification and buttress telemetry only: IP generation, tile
-//! fuse configuration, ready/idle state, platform kind, and the
-//! current PLL frequency.
-//!
-//! Booting the NPU means loading a signed firmware image, standing up
-//! its MMU context, and driving the IPC and job queues. Linux cannot
-//! do it without the blob either — on this very machine it reports
-//! `ivpu_fw_request(): Failed to request firmware: -2` and gives up.
-//! A driver that claimed to bring up the NPU while having nothing to
-//! load onto it would be claiming something it cannot do, so this one
-//! does not: it reports what the buttress says and registers no
-//! [`crate::AccelDeviceTrait`].
+//! Probe reports the NPU's identity and buttress telemetry. The 40xx and 50xx
+//! runtime admits the image through the firmware registry, starts the
+//! device MMU, and publishes an accelerator after the firmware handshake and
+//! OS scheduler doorbell registration.
 
 extern crate alloc;
 
-use narf_bus::{map_bar, BusDevice, BusDeviceCap, MmioRegion};
-use narf_capabilities::{Cap, Write};
-use narf_lib::sync::IrqSafeSpinLock;
+#[cfg(feature = "builtin")]
+use narf_bus::{map_bar, BusDevice, BusDeviceCap};
+#[cfg(feature = "builtin")]
+use narf_capabilities::{Cap, CapError, CapOp, Read, Write};
+#[cfg(feature = "builtin")]
+use narf_firmware::{FirmwareBlob, FirmwareError};
+use platform::MmioRegion;
+
+mod boot;
+mod boot_mmio;
+mod boot_mmu;
+mod boot_wire;
+#[cfg(feature = "builtin")]
+mod builtin;
+mod firmware;
+#[cfg(feature = "builtin")]
+mod jobs;
+#[cfg(feature = "module")]
+pub(crate) mod module_probe;
+mod platform;
+pub use crate::module_abi::{
+    BUFFER_STRIDE, COMMAND_ADDRESS, INPUT_BASE, MAX_INPUTS, MAX_OUTPUTS, OUTPUT_BASE,
+};
+#[cfg(feature = "builtin")]
+pub use builtin::{__reset_for_test, is_probed, probe, register_pci_driver, with_device};
+pub use firmware::{ApiVersion, FirmwareLayout, FirmwareLayoutError, FirmwareRegion};
 
 // ── PCI device IDs ──────────────────────────────────────────────────
 //
@@ -122,6 +135,71 @@ pub enum IpGen {
     Ip60xx,
     /// A device id outside the table.
     Unknown,
+}
+
+// Linux v7.4-rc6 drivers/accel/ivpu/ivpu_fw.c: fw_names and ivpu_fw_request.
+fn firmware_names(generation: IpGen) -> Option<[&'static str; 2]> {
+    match generation {
+        IpGen::Ip40xx => Some(["intel/vpu/vpu_40xx_v1.bin", "intel/vpu/vpu_40xx_v0.0.bin"]),
+        IpGen::Ip50xx => Some(["intel/vpu/vpu_50xx_v1.bin", "intel/vpu/vpu_50xx_v0.0.bin"]),
+        _ => None,
+    }
+}
+
+/// Why a firmware layout could not be obtained for a discovered NPU.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[cfg(feature = "builtin")]
+pub enum FirmwareAdmissionError {
+    UnsupportedGeneration,
+    Registry(FirmwareError),
+    Layout(FirmwareLayoutError),
+}
+
+/// The registry name and checked layout of the firmware selected for this device.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[cfg(feature = "builtin")]
+pub struct IntelNpuFirmware {
+    pub name: &'static str,
+    pub layout: FirmwareLayout,
+}
+
+#[cfg(feature = "builtin")]
+struct InspectFirmware;
+
+#[cfg(feature = "builtin")]
+impl CapOp<FirmwareBlob, Read> for InspectFirmware {
+    type Output = Result<IntelNpuFirmware, FirmwareAdmissionError>;
+
+    fn execute(self, cap: &Cap<FirmwareBlob, Read>) -> Result<Self::Output, CapError> {
+        Ok(narf_firmware::view_of(cap)
+            .map_err(FirmwareAdmissionError::Registry)
+            .and_then(|view| {
+                let layout =
+                    FirmwareLayout::parse(view.bytes).map_err(FirmwareAdmissionError::Layout)?;
+                Ok(IntelNpuFirmware {
+                    name: view.name,
+                    layout,
+                })
+            }))
+    }
+}
+
+#[cfg(feature = "builtin")]
+fn inspect_firmware(generation: IpGen) -> Result<IntelNpuFirmware, FirmwareAdmissionError> {
+    let [preferred, legacy] =
+        firmware_names(generation).ok_or(FirmwareAdmissionError::UnsupportedGeneration)?;
+    let auth = narf_firmware::trusted_loader_authority()
+        .and_then(|cap| cap.derive::<Read>().ok())
+        .ok_or(FirmwareAdmissionError::Registry(
+            FirmwareError::AuthorityRevoked,
+        ))?;
+    let blob = match narf_firmware::open(preferred, &auth) {
+        Err(FirmwareError::NotFound) => narf_firmware::open(legacy, &auth),
+        result => result,
+    }
+    .map_err(FirmwareAdmissionError::Registry)?;
+    blob.invoke(InspectFirmware)
+        .map_err(|_| FirmwareAdmissionError::Registry(FirmwareError::AuthorityRevoked))?
 }
 
 /// Buttress generation — `ivpu_hw_btrs_gen`. This is *not* the same
@@ -319,6 +397,9 @@ pub struct IntelNpu {
     pub status: u32,
     /// `TILE_FUSE` as read at probe.
     pub tile_fuse: u32,
+    /// The firmware admission result from PCI probe.
+    #[cfg(feature = "builtin")]
+    pub firmware: Result<IntelNpuFirmware, FirmwareAdmissionError>,
 }
 
 // SAFETY: `IntelNpu` has no interior mutability; both MMIO regions
@@ -346,22 +427,30 @@ impl IntelNpu {
     ///
     /// # Safety
     /// Caller owns the device's BARs exclusively.
+    #[cfg(feature = "builtin")]
     pub unsafe fn bring_up(
         device: &BusDevice,
         _cap: &Cap<BusDeviceCap, Write>,
     ) -> Result<Self, NpuError> {
-        let btrs_gen = btrs_gen_for(device.id.device);
-        if btrs_gen != BtrsGen::Lnl {
-            // Only the LNL buttress map is transcribed here. Meteor
-            // Lake's differs, and guessing at it would be worse than
-            // declining the device.
+        if btrs_gen_for(device.id.device) != BtrsGen::Lnl {
             return Err(NpuError::UnsupportedGeneration);
         }
-
         // SAFETY: forwarded — caller owns the BARs.
         let regv = unsafe { map_bar(device, NPU_BAR_REGV) }.map_err(|_| NpuError::RegvMapFailed)?;
         // SAFETY: same.
         let regb = unsafe { map_bar(device, NPU_BAR_REGB) }.map_err(|_| NpuError::RegbMapFailed)?;
+        Self::from_registers(device.id.device, regv, regb)
+    }
+
+    fn from_registers(
+        device_id: u16,
+        regv: MmioRegion,
+        regb: MmioRegion,
+    ) -> Result<Self, NpuError> {
+        let btrs_gen = btrs_gen_for(device_id);
+        if btrs_gen != BtrsGen::Lnl {
+            return Err(NpuError::UnsupportedGeneration);
+        }
         if regb.len < HIGHEST_BTRS_OFFSET + 4 {
             return Err(NpuError::RegbTooSmall);
         }
@@ -374,14 +463,17 @@ impl IntelNpu {
             return Err(NpuError::DeviceGone);
         }
 
+        let ip_gen = ip_gen_for(device_id);
         Ok(Self {
             regv,
             regb,
-            device_id: device.id.device,
-            ip_gen: ip_gen_for(device.id.device),
+            device_id,
+            ip_gen,
             btrs_gen,
             status,
             tile_fuse,
+            #[cfg(feature = "builtin")]
+            firmware: inspect_firmware(ip_gen),
         })
     }
 
@@ -454,120 +546,14 @@ impl IntelNpu {
     }
 
     /// Physical base of BAR0 (RegV), for diagnostics.
+    #[cfg(feature = "builtin")]
     pub fn regv_base(&self) -> u64 {
         self.regv.phys.raw()
     }
 
     /// Physical base of BAR4 (RegB), for diagnostics.
+    #[cfg(feature = "builtin")]
     pub fn regb_base(&self) -> u64 {
         self.regb.phys.raw()
     }
-}
-
-// ── Driver-match registration ───────────────────────────────────────
-
-static CONTROLLER: IrqSafeSpinLock<Option<alloc::sync::Arc<IntelNpu>>> = IrqSafeSpinLock::new(None);
-
-/// Probe entry — installed via `bus::register_pci_driver`.
-pub fn probe(device: BusDevice, cap: Cap<BusDeviceCap, Write>) -> Result<(), narf_bus::ProbeError> {
-    if device.id.vendor != NPU_VENDOR || !is_supported_device(device.id.device) {
-        return Err(narf_bus::ProbeError::NotForThisDriver);
-    }
-    if CONTROLLER.lock().is_some() {
-        return Ok(());
-    }
-    narf_bus::pci::set_command(
-        &cap,
-        &device,
-        narf_bus::pci::cmd::MEM_SPACE | narf_bus::pci::cmd::INTX_DISABLE,
-    )
-    .map_err(|_| narf_bus::ProbeError::BadDevice)?;
-
-    // SAFETY: probe owns the device's cfg space + BARs for the
-    // duration of this call.
-    let dev = match unsafe { IntelNpu::bring_up(&device, &cap) } {
-        Ok(d) => d,
-        Err(e) => {
-            use core::fmt::Write as _;
-            let _ = writeln!(
-                narf_console::Writer,
-                "  intel-npu: bring-up failed on {:04x}: {:?}",
-                device.id.device,
-                e,
-            );
-            return Err(narf_bus::ProbeError::BadDevice);
-        }
-    };
-
-    {
-        use core::fmt::Write as _;
-        let _ = writeln!(
-            narf_console::Writer,
-            "  intel-npu: {:04x} {:?}/{:?} {} {} {} MHz, tiles-off={}, RegV={:#018x} RegB={:#018x}",
-            dev.device_id,
-            dev.ip_gen,
-            dev.btrs_gen,
-            dev.platform().label(),
-            if dev.is_idle() {
-                "ready+idle"
-            } else if dev.is_ready() {
-                "ready"
-            } else {
-                "not-ready"
-            },
-            dev.pll_freq_mhz(),
-            match dev.disabled_tile_count() {
-                Some(n) => n as i32,
-                None => -1,
-            },
-            dev.regv_base(),
-            dev.regb_base(),
-        );
-        let _ = writeln!(
-            narf_console::Writer,
-            "  intel-npu: no firmware path in tree; NPU left unbooted"
-        );
-    }
-
-    narf_drivers::record_bound(narf_drivers::BoundDriver {
-        name: alloc::string::String::from("intel-npu"),
-        kind: narf_drivers::BoundKind::Other,
-        pci_vid: Some(device.id.vendor),
-        pci_did: Some(device.id.device),
-        domain: narf_drivers::BoundKind::Other.default_domain(),
-    });
-
-    *CONTROLLER.lock() = Some(alloc::sync::Arc::new(dev));
-    Ok(())
-}
-
-/// Register the NPU PCI driver — one match entry per device ID.
-pub fn register_pci_driver() {
-    for did in SUPPORTED_DEVICE_IDS.iter().copied() {
-        narf_bus::register_pci_driver(narf_bus::PciMatch {
-            name: "intel-npu",
-            kind: narf_bus::MatchKind::VendorDevice {
-                vendor: NPU_VENDOR,
-                device: did,
-            },
-            probe,
-        });
-    }
-}
-
-/// `true` once an NPU has been probed.
-pub fn is_probed() -> bool {
-    CONTROLLER.lock().is_some()
-}
-
-/// Run `f` against the probed NPU, if any.
-pub fn with_device<R>(f: impl FnOnce(&IntelNpu) -> R) -> Option<R> {
-    CONTROLLER.lock().as_ref().map(|a| f(a))
-}
-
-#[doc(hidden)]
-/// Test-only: forget the probed device so a smoke can assert
-/// end-state.
-pub fn __reset_for_test() {
-    *CONTROLLER.lock() = None;
 }

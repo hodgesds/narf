@@ -276,6 +276,26 @@ fn smoke_acpi_dmar_scopes_decode() -> TestResult {
 }
 kernel_test_in!("acpi/dmar", smoke_acpi_dmar_scopes_decode);
 
+fn smoke_acpi_dmar_reserved_region() -> TestResult {
+    let mut entry = [0; 32];
+    entry[..8].copy_from_slice(&[1, 0, 32, 0, 0, 0, 0, 0]);
+    entry[8..16].copy_from_slice(&0x9000_u64.to_le_bytes());
+    entry[16..24].copy_from_slice(&0xafff_u64.to_le_bytes());
+    entry[24..].copy_from_slice(&[crate::DMAR_SCOPE_ENDPOINT, 8, 0, 0, 0, 0, 11, 0]);
+    let Some(range) = crate::parse_dmar_rmrr(&entry) else {
+        return TestResult::Fail("well-formed RMRR was rejected");
+    };
+    if range.start != 0x9000 || range.end != 0xb000 || range.scopes[0].path[0] != (11, 0) {
+        return TestResult::Fail("RMRR range or requester decoded incorrectly");
+    }
+    entry[16..24].copy_from_slice(&u64::MAX.to_le_bytes());
+    if crate::parse_dmar_rmrr(&entry).is_some() {
+        return TestResult::Fail("overflowing RMRR was accepted");
+    }
+    TestResult::Pass
+}
+kernel_test_in!("acpi/dmar", smoke_acpi_dmar_reserved_region);
+
 fn smoke_acpi_ivrs_synthetic_decode() -> TestResult {
     use crate::IvrsIommu;
     use alloc::vec::Vec;

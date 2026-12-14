@@ -12,8 +12,8 @@
 //! interrupt-entry-cache invalidations go through (IR needs QI), and the
 //! enable sequence of `intel_enable_irq_remapping`: QI on, `IRTA` with the
 //! x2APIC (EIM) bit, `SIRTP`, a global IEC flush, `IRE`, then
-//! compatibility-format interrupts blocked (`CFI` cleared). DMA
-//! translation is not touched: `TE` keeps whatever firmware left.
+//! compatibility-format interrupts blocked (`CFI` cleared). The DMA
+//! backend shares the queue and the unit's global command register.
 //!
 //! Recorded faults raise the fault-event interrupt (Linux
 //! `dmar_set_interrupt` / `dmar_fault`), whose handler logs and clears
@@ -37,6 +37,8 @@ use narf_interrupts::x86_64::remap::{IrChip, IrError, IrSource, IrTarget, IrteRe
 use narf_lib::sync::IrqSafeSpinLock;
 
 use super::Pages;
+
+pub(crate) mod dma;
 
 // ── Registers (Linux `drivers/iommu/intel/iommu.h`) ────────────────
 
@@ -280,6 +282,7 @@ pub struct Unit {
     /// Allocation bitmap of the table.
     used: IrqSafeSpinLock<Vec<u64>>,
     qi: IrqSafeSpinLock<Qi>,
+    dma_root: IrqSafeSpinLock<Option<dma::Root>>,
     /// Shadow of the persistent `GCMD` bits (Linux `iommu->gcmd`).
     gcmd: AtomicU32,
     faults: AtomicU64,
@@ -637,6 +640,7 @@ pub struct VtdIr {
     units: Vec<Unit>,
     eim: bool,
     scopes: ScopeMap,
+    dma_active: core::sync::atomic::AtomicBool,
 }
 
 impl core::fmt::Debug for VtdIr {
@@ -768,12 +772,18 @@ impl VtdIr {
                 status: Pages::new(0).map_err(nomem)?,
                 used: IrqSafeSpinLock::new(alloc::vec![0u64; (IRT_ENTRIES / 64) as usize]),
                 qi: IrqSafeSpinLock::new(Qi { tail: 0, seq: 0 }),
+                dma_root: IrqSafeSpinLock::new(None),
                 gcmd: AtomicU32::new(0),
                 faults: AtomicU64::new(0),
                 fault_event: AtomicU64::new(0),
             });
         }
-        let ir = Self { units, eim, scopes };
+        let ir = Self {
+            units,
+            eim,
+            scopes,
+            dma_active: core::sync::atomic::AtomicBool::new(false),
+        };
         for (i, u) in ir.units.iter().enumerate() {
             if u.enable(eim).is_err() {
                 for done in &ir.units[..=i] {
@@ -917,7 +927,9 @@ impl IrChip for VtdIr {
     fn resume(&self) -> Result<(), IrError> {
         let mut result = Ok(());
         for u in &self.units {
-            if u.enable(self.eim).is_err() {
+            if u.enable(self.eim).is_err()
+                || (self.dma_active.load(Ordering::Acquire) && u.resume_dma().is_err())
+            {
                 result = Err(IrError::Hardware);
             }
         }

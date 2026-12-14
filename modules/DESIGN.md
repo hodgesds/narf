@@ -62,6 +62,14 @@ This pushes cap enforcement to *link time* instead of first call.
 A buggy out-of-tree driver can't accidentally invoke a privileged
 API path because the kernel refuses to wire the pointer in.
 
+Loadable accelerators use the PCI and DMA exports plus the
+accelerator callbacks in `accel/specification/spec.md` §3.5. Their
+device token identifies the existing PCI claim. The kernel keeps
+the compute capability and DMA pins in the registry adapter, while
+the module polls its DMA and MMIO state over the PCI task-context
+call gate. Device-context retirement withdraws the adapter and
+blocks DMA before releasing outstanding job buffers.
+
 The newest cap-gated family is `PlatformDriver` (`CapKind::PlatformDriver`,
 `0x008B`), added for ACPI platform drivers as loadable modules
 (tracker #2448): `narf_register_acpi_driver` / `narf_unregister_acpi_driver`,

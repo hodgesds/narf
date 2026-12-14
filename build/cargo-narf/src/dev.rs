@@ -5303,6 +5303,7 @@ const RAW_DRIVER_MODULE_FIXTURES: &[(&str, &str, &str)] = &[
 /// smokes, staged as `lib/modules/test-fixtures/<guest>.ko.lz4`:
 /// (package, guest stem, name in the "unavailable" log line).
 const COMPRESSED_DRIVER_MODULE_FIXTURES: &[(&str, &str, &str)] = &[
+    ("narf-accel", "intel_npu", "Intel NPU"),
     ("narf-drivers-gpu-intel", "intel_gpu", "Intel GPU"),
     ("narf-drivers-net-realtek", "realtek", "RTL8125 module"),
     ("narf-drivers-net-mlx4", "mlx4", "ConnectX-3 module"),
@@ -5352,6 +5353,7 @@ pub(crate) fn kernel_test_driver_module_fixtures() -> impl Iterator<Item = &'sta
 /// it a row (and its smokes their own `modules/e2e/<name>` subsystem) to
 /// narrow it.
 const DRIVER_MODULE_FIXTURE_TESTS: &[(&str, &[&str])] = &[
+    ("narf-accel", &["modules/e2e/intel-npu"]),
     ("narf-drivers-net-e1000", &["modules/e2e/e1000"]),
     ("narf-drivers-net-igc", &["modules/e2e/igc"]),
     ("narf-drivers-gpu-intel", &["modules/e2e/intel-gpu"]),
@@ -6469,6 +6471,7 @@ mod board_profile_tests {
 /// future valid `"m"` key cannot vanish from the build.
 fn config_module_manifest(selection: &configs::ModuleSelection, root: &Path) -> Result<PathBuf> {
     let relative = match (selection.group, selection.key) {
+        ("accel", "intel_npu") => "accel/Cargo.toml".to_string(),
         ("net", key) => format!("drivers/net/{key}/Cargo.toml"),
         ("storage", "nvme") => "drivers/nvme/Cargo.toml".to_string(),
         ("storage", key) => format!("drivers/storage/{key}/Cargo.toml"),
@@ -6523,13 +6526,17 @@ fn composition_plan(args: &BuildArgs, root: &Path) -> Result<composition::Plan> 
     let config_crates = config_module_crates(args.config.as_deref(), &args.package, root)?;
     let mut module_crates = args.module_crates.clone();
     module_crates.extend(config_crates.iter().cloned());
-    composition::load(
+    let plan = composition::load(
         root,
         args.composition.as_deref(),
         &args.builtin_crates,
         &module_crates,
         args.allow_unsigned_modules || !config_crates.is_empty(),
-    )
+    )?;
+    if args.arch != Arch::X86_64 && plan.modules().any(|module| module.package == "narf-accel") {
+        bail!("the loadable Intel NPU driver requires --arch x86_64");
+    }
+    Ok(plan)
 }
 
 /// The `build-module` invocation for one composed module component:
@@ -6639,7 +6646,8 @@ mod config_module_tests {
             let expected = root.join(match (group, key) {
                 ("net", key) => format!("drivers/net/{key}/Cargo.toml"),
                 ("storage", "nvme") => "drivers/nvme/Cargo.toml".to_string(),
-                _ => unreachable!("MODULE_CRATES holds only net keys and nvme"),
+                ("accel", "intel_npu") => "accel/Cargo.toml".to_string(),
+                _ => unreachable!("unmapped MODULE_CRATES entry"),
             });
             assert_eq!(manifest, expected, "key {key:?} maps to its crate manifest");
         }
@@ -7743,6 +7751,9 @@ fn run_boot(args: &BuildArgs, gate_exit: bool, timeout_secs: u64) -> Result<Boot
         // (a quarter to a half of the raw size); the smokes decompress before
         // stamping the ABI hash (`stamp_fixture_abi`).
         for (package, guest, what) in COMPRESSED_DRIVER_MODULE_FIXTURES {
+            if *package == "narf-accel" && args.arch != Arch::X86_64 {
+                continue;
+            }
             if !needed(package, what) {
                 continue;
             }

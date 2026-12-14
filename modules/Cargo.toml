@@ -24,6 +24,8 @@ narf-capabilities = { path = "../capabilities" }
 narf-bus          = { path = "../bus" }
 narf-firmware     = { path = "../firmware" }
 narf-block        = { path = "../block" }
+narf-accel        = { path = "../accel" }
+async-trait = "0.1"
 # The platform-driver KABI family (tracker #2448) wraps these two
 # crates: AML evaluation / HID discovery / notify handlers come from
 # narf-aml, and LED / trigger registration goes to narf-drivers-leds
