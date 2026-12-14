@@ -29,11 +29,14 @@
 //!
 //! # What is REAL vs best-effort on the cooperative executor
 //!
-//! - **Affinity (`cpuset.cpus.effective`)**: REAL. The executor's
-//!   per-CPU dispatch and work-stealing honour `TaskSpec.affinity`
-//!   (`allowed` is a hard constraint, `preferred` a hint), so
-//!   rewriting a parked task's `spec.affinity` changes where it is
-//!   eligible to run from its next dispatch onward.
+//! - **Affinity (`cpuset.cpus.effective`)**: REAL. The pushed mask
+//!   lands in the registry's cpuset field, separate from the user
+//!   affinity mask; the effective mask is their intersection. The
+//!   executor's per-CPU dispatch and work-stealing honour
+//!   `TaskSpec.affinity` (`allowed` is a hard constraint, `preferred`
+//!   a hint), so recomposing a parked task's `spec.affinity` changes
+//!   where it is eligible to run from its next dispatch onward, and
+//!   detaching restores the user mask.
 //! - **Priority (`cpu.weight` → nice → `Priority`)**: applied to the
 //!   slot's `TaskSpec.priority`, which the Stage-4 `PriorityScheduler`
 //!   policy consumes for in-class ordering. On the single-CPU FIFO
@@ -54,7 +57,7 @@ use core::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 
 use crate::affinity::CpuSet;
 use crate::priority::Priority;
-use crate::{current_task_id, set_task_affinity, TaskId, PARKED, READY};
+use crate::{clear_task_cpuset_mask, current_task_id, set_task_cpuset_mask, TaskId, PARKED, READY};
 use narf_lib::cpumask::CpuMask;
 
 // ── memory-controller charge-PID provider ───────────────────────────
@@ -251,24 +254,34 @@ pub fn apply_priority(pid: u64, nice: i8) -> bool {
     false
 }
 
-/// Apply a CPU affinity mask to the task mapped from outer ProcessId `pid`.
+/// Apply a cpuset constraint to the task mapped from outer ProcessId
+/// `pid`.
 ///
-/// The mask becomes the task's hard `allowed` constraint; the
-/// `preferred` hint is set to the lowest-numbered CPU in the mask (or
-/// cleared if the mask is empty). REAL: the executor honours
-/// `allowed` for dispatch and work-stealing from the next dispatch
-/// onward. Returns `true` if a matching live task was updated.
+/// The mask becomes the task's cpuset mask only — a separate registry
+/// field from the user affinity mask — and the effective dispatch
+/// mask is recomposed as their intersection (forced into the cpuset
+/// when disjoint). The user mask is preserved, so detaching restores
+/// it exactly. REAL: the executor honours the effective mask for
+/// dispatch and work-stealing from the next dispatch onward. Returns
+/// `true` if a matching live task was updated.
 ///
 /// The signature matches [`AffinityHook`] so the controller can install
-/// this directly. An empty mask is treated as "no constraint"
-/// (`CpuSet::ALL`) rather than "never runnable" — an empty `cpuset.cpus`
-/// in v2 means "inherit", and the controller resolves inheritance before
-/// calling here, so an empty mask reaching this point means the effective
-/// set is unconstrained.
+/// this directly. An empty mask is refused, keeping the previous
+/// constraint: an empty `cpuset.cpus.effective` (requested set
+/// disjoint from the parent) must never widen a task to every CPU —
+/// the controller resolves that case to the parent's effective set
+/// before calling here.
 pub fn apply_affinity(pid: u64, mask: &CpuMask) -> bool {
     let cpus = CpuSet::from_mask(*mask);
-    let allowed = if cpus.is_empty() { CpuSet::ALL } else { cpus };
-    process_task(pid).is_some_and(|task| set_task_affinity(task, allowed).is_ok())
+    process_task(pid).is_some_and(|task| set_task_cpuset_mask(task, cpus))
+}
+
+/// Drop the cpuset constraint from the task mapped from outer
+/// ProcessId `pid`, restoring its user affinity mask as the
+/// effective mask. The detach half of [`apply_affinity`]. Returns
+/// `true` if a matching live task was updated.
+pub fn clear_affinity(pid: u64) -> bool {
+    process_task(pid).is_some_and(clear_task_cpuset_mask)
 }
 
 /// Sum of measured CPU cycles spent by scheduler-owned tasks whose raw ids

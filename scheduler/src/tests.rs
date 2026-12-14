@@ -3097,6 +3097,68 @@ fn smoke_scheduler_live_task_affinity_round_trip() -> TestResult {
 }
 kernel_test_in!("scheduler", smoke_scheduler_live_task_affinity_round_trip);
 
+/// User mask and cpuset mask are separate: pin {0}, attach cpuset
+/// {1} (effective forced into the cpuset, user mask retained),
+/// `sched_setaffinity({0})` inside the cpuset is refused rather
+/// than escaping it, fork inheritance carries the user mask only,
+/// an empty cpuset push never widens, and detach restores {0}.
+fn smoke_scheduler_cpuset_user_mask_separation() -> TestResult {
+    use crate::{Affinity, CpuId, CpuSet, SetAffinityError, TaskSpec};
+
+    // Composition is pure and topology-independent.
+    let pin0 = CpuSet::single(CpuId(0));
+    let pin1 = CpuSet::single(CpuId(1));
+    if crate::compose_effective(pin0, pin1) != pin1
+        || crate::compose_effective(pin0, CpuSet::ALL) != pin0
+        || crate::compose_effective(CpuSet::ALL, pin1) != pin1
+        || crate::compose_effective(pin0, CpuSet::EMPTY) != pin0
+    {
+        return TestResult::Fail("effective affinity composition is wrong");
+    }
+    if !narf_lib::smp::is_online(1) {
+        return TestResult::Skip("cpuset separation fixture needs a second online CPU");
+    }
+
+    crate::__reset_queues_for_test();
+    let id = crate::spawn_with_spec(
+        core::future::pending::<()>(),
+        TaskSpec {
+            affinity: Affinity::any(),
+            ..TaskSpec::unthrottled()
+        },
+    );
+    // pin0
+    if crate::set_task_affinity(id, pin0).is_err() || crate::task_affinity(id) != Some(pin0) {
+        return TestResult::Fail("user pin {0} did not take");
+    }
+    // attach {1}: effective is forced into the cpuset; the user mask
+    // (and therefore fork inheritance) stays {0}.
+    if !crate::set_task_cpuset_mask(id, pin1) || crate::task_affinity(id) != Some(pin1) {
+        return TestResult::Fail("cpuset attach {1} did not bind effective affinity");
+    }
+    if crate::inheritable_task_affinity(id) != Some(pin0) {
+        return TestResult::Fail("cpuset pin leaked into fork inheritance");
+    }
+    // setaffinity {0} inside cpuset {1}: refused, nothing changes.
+    if crate::set_task_affinity(id, pin0) != Err(SetAffinityError::NoOnlineCpu)
+        || crate::task_affinity(id) != Some(pin1)
+        || crate::inheritable_task_affinity(id) != Some(pin0)
+    {
+        return TestResult::Fail("setaffinity escaped the cpuset");
+    }
+    // Empty cpuset push never widens to every CPU.
+    if crate::set_task_cpuset_mask(id, CpuSet::EMPTY) || crate::task_affinity(id) != Some(pin1) {
+        return TestResult::Fail("empty cpuset mask widened the task");
+    }
+    // detach -> {0}: the retained user mask, not ALL.
+    if !crate::clear_task_cpuset_mask(id) || crate::task_affinity(id) != Some(pin0) {
+        return TestResult::Fail("cpuset detach did not restore the user mask");
+    }
+    crate::__reset_queues_for_test();
+    TestResult::Pass
+}
+kernel_test_in!("scheduler", smoke_scheduler_cpuset_user_mask_separation);
+
 fn smoke_scheduler_spawn_normalizes_offline_affinity() -> TestResult {
     use crate::{Affinity, CpuId, CpuSet, TaskSpec};
 
