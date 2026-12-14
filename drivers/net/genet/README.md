@@ -20,8 +20,20 @@ bits on completion. INTRL2_1 (priority queues) stays fully
 masked. If the INTRL2_0 line cannot be bound, the sources stay
 masked and the pump falls back to timed polling.
 
-Not yet: multi-queue, checksum offload, WoL/EEE, link/MDIO
-interrupts (link is polled), loadable-module build, hardware
+TX checksum offload follows Linux `bcmgenet`
+(`NETIF_F_HW_CSUM`): the 64-byte status blocks are always
+enabled in both directions, every TX buffer carries a zeroed
+transmit status block (with `tx_csum_info` and `DMA_TX_DO_CSUM`
+when the stack requests L4 checksum offload), and the interface
+advertises `tx_checksum` plus ethtool driver info
+(`bcmgenet`). RX checksum is not advertised — the receive path
+delivers plain slices with no `RxMeta` channel — and GENET has
+no hardware TSO in Linux, so TSO/VLAN-insert/SCTP requests are
+rejected rather than sent partially offloaded.
+
+Not yet: multi-queue, RX checksum advertisement, WoL/EEE,
+link/MDIO interrupts (link is polled), loadable-module build
+(blocked on the module DT datapath export), hardware
 validation. DMA buffers are allocated below 4 GiB and descriptor
 addresses are the buffers' DMA addresses identity-mapped,
 matching U-Boot on the BCM2711; a DT `dma-ranges` window that is

@@ -3,6 +3,10 @@
 // Linux sources for portions of this file:
 // - drivers/net/ethernet/broadcom/genet/bcmgenet.h (GPL-2.0-only)
 //   Register offsets and bit definitions.
+// - drivers/net/ethernet/broadcom/genet/bcmgenet.c (GPL-2.0-only)
+//   64-byte status-block enable (init_umac), TX checksum-info
+//   encoding (bcmgenet_put_tx_csum) and feature set: NETIF_F_HW_CSUM
+//   + NETIF_F_RXCSUM, no TSO.
 // - arch/arm/boot/dts/broadcom/bcm2711.dtsi, bcm2711-rpi-4-b.dts
 //   (GPL-2.0) Node shapes and values mirrored in the fixture tests.
 // U-Boot source for portions of this file:
@@ -40,10 +44,25 @@
 //! back to timed polling, so a binding failure degrades latency,
 //! never correctness.
 //!
+//! Checksum offload follows Linux `bcmgenet` (`NETIF_F_HW_CSUM`):
+//! the 64-byte status blocks are always enabled in both directions
+//! (`RBUF_64B_EN` / `TBUF_64B_EN`, as Linux `init_umac` does), so
+//! every TX buffer starts with a zeroed transmit status block
+//! (carrying `tx_csum_info` when the stack requests L4 checksum
+//! offload, with `DMA_TX_DO_CSUM` in the descriptor) and every RX
+//! buffer starts with the receive status block plus the 2-byte
+//! alignment prefix. The interface advertises `tx_checksum` only:
+//! the receive path delivers plain frame slices with no `RxMeta`
+//! channel, so RX checksum results cannot reach the stack and
+//! `rx_checksum` stays unadvertised rather than claimed. GENET has
+//! no hardware TSO in Linux (TCP segmentation is software GSO
+//! there), so a `tso_mss` request is rejected, never silently
+//! sent unsegmented; likewise VLAN insertion and SCTP CRC.
+//!
 //! What this slice does not do, by design:
-//! - Multi-queue, RSS, checksum/TSO offload, VLAN filtering, WoL,
-//!   EEE, pause/flow-control programming beyond the ring-init
-//!   thresholds U-Boot programs.
+//! - Multi-queue, RSS, TSO (no such GENET hardware feature in
+//!   Linux), VLAN filtering/insertion, WoL, EEE, pause/flow-control
+//!   programming beyond the ring-init thresholds U-Boot programs.
 //! - A shared MDIO framework (#1056): the MDIO transport here
 //!   implements the net-core [`Phy`] trait for this MAC only.
 //! - DT `dma-ranges` translation: DMA buffers are allocated below
@@ -120,8 +139,17 @@ const INTRL2_0_ENABLE: u32 = UMAC_IRQ_RXDMA_DONE | UMAC_IRQ_TXDMA_DONE;
 
 const GENET_RBUF_OFF: u64 = 0x0300;
 const RBUF_CTRL: u64 = GENET_RBUF_OFF;
+/// Receive status block enable (Linux `RBUF_64B_EN`).
+const RBUF_64B_EN: u32 = 1 << 0;
 const RBUF_ALIGN_2B: u32 = 1 << 1;
 const RBUF_TBUF_SIZE_CTRL: u64 = GENET_RBUF_OFF + 0xb4;
+
+/// Transmit-buffer block (Linux GENET v5 `tbuf_offset`) and its
+/// control register; `TBUF_64B_EN` enables the transmit status
+/// block Linux `init_umac` turns on unconditionally.
+const GENET_TBUF_OFF: u64 = 0x0600;
+const TBUF_CTRL: u64 = GENET_TBUF_OFF;
+const TBUF_64B_EN: u32 = 1 << 0;
 
 const GENET_UMAC_OFF: u64 = 0x0800;
 const UMAC_CMD: u64 = GENET_UMAC_OFF + 0x008;
@@ -215,18 +243,39 @@ const DMA_OWN: u32 = 0x8000;
 const DMA_EOP: u32 = 0x4000;
 const DMA_SOP: u32 = 0x2000;
 const DMA_TX_APPEND_CRC: u32 = 0x0040;
+/// Ask the MAC to insert the L4 checksum described by the
+/// transmit status block (Linux `DMA_TX_DO_CSUM`).
+const DMA_TX_DO_CSUM: u32 = 0x0010;
 const DMA_TX_QTAG_SHIFT: u32 = 7;
 /// RX error bits in the descriptor status low half (Linux
 /// `DMA_RX_RXER | DMA_RX_CRC_ERROR | DMA_RX_OV`).
 const DMA_RX_ERROR_MASK: u32 = 0x0004 | 0x0002 | 0x0001;
 
 /// Per-descriptor buffer size (Linux/U-Boot `RX_BUF_LENGTH`); TX
-/// buffers use the same size, so one frame per descriptor.
+/// buffers use the same size, so one frame per descriptor. The
+/// slot holds the status block plus one frame, so the largest
+/// frame is `BUF_LENGTH - STATUS_64_LEN` (TX) — still above the
+/// 1514-byte Ethernet maximum this driver programs.
 pub const BUF_LENGTH: usize = 2048;
-/// Bytes the hardware prepends under `RBUF_ALIGN_2B` (U-Boot
-/// `RX_BUF_OFFSET`): the frame starts this far into the RX buffer
-/// and the descriptor length includes it.
-pub const RX_BUF_OFFSET: usize = 2;
+/// The 64-byte receive/transmit status block (Linux
+/// `struct status_64`) prepended to every frame in both
+/// directions once `RBUF_64B_EN` / `TBUF_64B_EN` are set.
+pub const STATUS_64_LEN: usize = 64;
+/// Offset of `tx_csum_info` inside `struct status_64` (after
+/// `length_status`, `ext_status`, `rx_csum` and nine unused
+/// words).
+const TX_CSUM_INFO_OFF: usize = 48;
+/// `tx_csum_info` fields (Linux `STATUS_TX_CSUM_*`): checksum
+/// start offset in the high half, checksum field offset in the
+/// low half, the UDP protocol flag, and the length-valid bit
+/// Linux sets for TCP and UDP.
+const STATUS_TX_CSUM_START_SHIFT: u32 = 16;
+const STATUS_TX_CSUM_PROTO_UDP: u32 = 0x8000;
+const STATUS_TX_CSUM_LV: u32 = 0x8000_0000;
+/// Bytes before the frame in an RX buffer: the receive status
+/// block plus the 2-byte `RBUF_ALIGN_2B` prefix (Linux
+/// `GENET_RSB_PAD`). The descriptor length includes both.
+pub const RX_BUF_OFFSET: usize = STATUS_64_LEN + 2;
 /// DMA allocation mask: buffers stay below 4 GiB (see module docs).
 const GENET_DMA_MASK: u64 = 0xFFFF_FFFF;
 
@@ -283,20 +332,73 @@ pub const fn mdio_write_cmd(phy: u8, reg: u8, value: u16) -> u32 {
 }
 
 /// TX descriptor length/status for one whole frame in one
-/// descriptor (U-Boot `bcmgenet_gmac_eth_send`): length, the
-/// default-queue tag `0x3f`, append-CRC, SOP+EOP. `None` when the
-/// frame cannot fit one descriptor buffer.
-pub const fn tx_desc_status(len: usize) -> Option<u32> {
-    if len == 0 || len > BUF_LENGTH {
+/// descriptor: status-block-plus-frame length, the default-queue
+/// tag `0x3f`, append-CRC, SOP+EOP, and `DMA_TX_DO_CSUM` when
+/// `do_csum` (Linux `bcmgenet_xmit` sets it for
+/// `CHECKSUM_PARTIAL`). `None` when the frame cannot fit one
+/// descriptor buffer alongside its status block.
+pub const fn tx_desc_status(len: usize, do_csum: bool) -> Option<u32> {
+    if len == 0 || len > BUF_LENGTH - STATUS_64_LEN {
         return None;
     }
+    let csum = if do_csum { DMA_TX_DO_CSUM } else { 0 };
     Some(
-        ((len as u32) << DMA_BUFLENGTH_SHIFT)
+        (((len + STATUS_64_LEN) as u32) << DMA_BUFLENGTH_SHIFT)
             | (0x3f << DMA_TX_QTAG_SHIFT)
             | DMA_TX_APPEND_CRC
+            | csum
             | DMA_SOP
             | DMA_EOP,
     )
+}
+
+/// The `tx_csum_info` word for a frame whose L4 checksum field
+/// carries the stack's pseudo-header seed (Linux
+/// `bcmgenet_put_tx_csum`): checksum-start and checksum-field
+/// offsets from the frame start, length-valid, plus the UDP
+/// protocol flag for UDP. `None` — the caller must reject the
+/// offload request rather than send a partial checksum — for
+/// anything the MAC cannot be pointed at safely: non-IP or
+/// VLAN-stacked beyond one tag, IPv4 fragments, IPv6 extension
+/// headers (next-header is not TCP/UDP), a protocol that does
+/// not match `kind`, SCTP, or a truncated header.
+pub fn tx_csum_info(frame: &[u8], kind: narf_net::L4CsumKind) -> Option<u32> {
+    let ethertype = u16::from_be_bytes([*frame.get(12)?, *frame.get(13)?]);
+    let (eth, ethertype) = match ethertype {
+        0x8100 | 0x88a8 => (18, u16::from_be_bytes([*frame.get(16)?, *frame.get(17)?])),
+        _ => (14, ethertype),
+    };
+    let (l4, proto) = match ethertype {
+        0x0800 => {
+            let ihl = usize::from(frame.get(eth)? & 0x0f) * 4;
+            if ihl < 20 {
+                return None;
+            }
+            // Fragmented datagrams have no complete L4 header to
+            // checksum in the first fragment's terms; Linux never
+            // offers CHECKSUM_PARTIAL for them.
+            let frag = u16::from_be_bytes([*frame.get(eth + 6)?, *frame.get(eth + 7)?]);
+            if frag & 0x3fff != 0 {
+                return None;
+            }
+            (eth + ihl, *frame.get(eth + 9)?)
+        }
+        0x86dd => (eth + 40, *frame.get(eth + 6)?),
+        _ => return None,
+    };
+    let (field, udp) = match (kind, proto) {
+        (narf_net::L4CsumKind::Tcp, 6) => (l4 + 16, false),
+        (narf_net::L4CsumKind::Udp, 17) => (l4 + 6, true),
+        _ => return None,
+    };
+    if frame.len() < field + 2 || l4 > 0x7fff || field > 0x7fff {
+        return None;
+    }
+    let mut info = STATUS_TX_CSUM_LV | ((l4 as u32) << STATUS_TX_CSUM_START_SHIFT) | field as u32;
+    if udp {
+        info |= STATUS_TX_CSUM_PROTO_UDP;
+    }
+    Some(info)
 }
 
 /// RX descriptor length/status arming one empty buffer for the
@@ -308,8 +410,8 @@ pub const fn rx_desc_status() -> u32 {
 /// Frame length from a completed RX descriptor, or `None` for a
 /// descriptor that is not one whole error-free frame: error bits
 /// set, SOP/EOP not both set, or a length outside
-/// `(RX_BUF_OFFSET, BUF_LENGTH]`. The returned length excludes the
-/// `RBUF_ALIGN_2B` prefix.
+/// `(RX_BUF_OFFSET, BUF_LENGTH]`. The returned length excludes
+/// the status block and the `RBUF_ALIGN_2B` prefix.
 pub const fn rx_frame_len(status: u32) -> Option<usize> {
     if status & DMA_RX_ERROR_MASK != 0 || status & (DMA_SOP | DMA_EOP) != (DMA_SOP | DMA_EOP) {
         return None;
@@ -603,6 +705,12 @@ pub enum GenetError {
     MdioReadFail,
     NoMemory,
     FrameTooLong,
+    /// A transmit offload this MAC/driver does not implement
+    /// (TSO, VLAN insertion, SCTP, or a frame `tx_csum_info`
+    /// cannot describe). Rejected outright: sending it anyway
+    /// would put a partial checksum or an unsegmented frame on
+    /// the wire.
+    UnsupportedOffload,
     TxRingFull,
     LinkDown,
 }
@@ -739,7 +847,12 @@ impl Genet {
         io.write32(UMAC_MIB_CTRL, MIB_RESET_RX | MIB_RESET_TX | MIB_RESET_RUNT);
         io.write32(UMAC_MIB_CTRL, 0);
         io.write32(UMAC_MAX_FRAME_LEN, ENET_MAX_MTU_SIZE);
-        let reg = io.read32(RBUF_CTRL) | RBUF_ALIGN_2B;
+        // Status blocks on in both directions, always (Linux
+        // `init_umac`): TX checksum offload needs the TSB, and
+        // the RX layout below assumes the RSB is present.
+        let reg = io.read32(TBUF_CTRL) | TBUF_64B_EN;
+        io.write32(TBUF_CTRL, reg);
+        let reg = io.read32(RBUF_CTRL) | RBUF_ALIGN_2B | RBUF_64B_EN;
         io.write32(RBUF_CTRL, reg);
         io.write32(RBUF_TBUF_SIZE_CTRL, 1);
     }
@@ -862,12 +975,23 @@ impl Genet {
         self.mdio.read_status().unwrap_or(PhyLink::DOWN)
     }
 
-    /// Transmit one Ethernet frame (one descriptor). The frame is
-    /// copied into the ring buffer; completion is reaped by the
-    /// hardware advancing `TDMA_CONS_INDEX`, observed on the next
-    /// transmit's free-space check.
-    pub fn tx(&self, frame: &[u8]) -> Result<(), GenetError> {
-        let status = tx_desc_status(frame.len()).ok_or(GenetError::FrameTooLong)?;
+    /// Transmit one Ethernet frame (one descriptor), honoring
+    /// `meta`'s L4 checksum offload request. The zeroed transmit
+    /// status block and the frame are copied into the ring
+    /// buffer; completion is reaped by the hardware advancing
+    /// `TDMA_CONS_INDEX`, observed on the next transmit's
+    /// free-space check. Unsupported offload requests are
+    /// rejected before anything is queued.
+    pub fn tx(&self, frame: &[u8], meta: narf_net::TxMeta) -> Result<(), GenetError> {
+        if meta.tso_mss.is_some() || meta.vlan_tag.is_some() {
+            return Err(GenetError::UnsupportedOffload);
+        }
+        let csum_info = match meta.csum_l4 {
+            Some(kind) => Some(tx_csum_info(frame, kind).ok_or(GenetError::UnsupportedOffload)?),
+            None => None,
+        };
+        let status =
+            tx_desc_status(frame.len(), csum_info.is_some()).ok_or(GenetError::FrameTooLong)?;
         let mut state = self.state.lock();
         let cons = self.io.read32(TDMA_CONS_INDEX);
         if tx_free(state.tx_prod, cons) == 0 {
@@ -875,16 +999,30 @@ impl Genet {
         }
         let index = (state.tx_prod as usize) & (TOTAL_DESCS - 1);
         let offset = index * BUF_LENGTH;
-        // SAFETY: `offset + frame.len() <= tx_bufs.len()` by
-        // construction (256 buffers of BUF_LENGTH, frame checked
-        // against BUF_LENGTH); the descriptor for this slot is
-        // not hardware-owned while `tx_free` reports space.
+        // SAFETY: `offset + STATUS_64_LEN + frame.len()` stays
+        // inside this slot's BUF_LENGTH buffer by
+        // `tx_desc_status`'s bound; the descriptor for this slot
+        // is not hardware-owned while `tx_free` reports space.
+        // The status block is zeroed except `tx_csum_info`
+        // (little-endian, the DMA word order on this SoC), as
+        // Linux `bcmgenet_add_tsb` prepends it.
         unsafe {
             let dst = self.tx_bufs.cpu_mut_ptr_at::<u8>(offset as u64);
-            core::ptr::copy_nonoverlapping(frame.as_ptr(), dst, frame.len());
+            core::ptr::write_bytes(dst, 0, STATUS_64_LEN);
+            if let Some(info) = csum_info {
+                core::ptr::copy_nonoverlapping(
+                    info.to_le_bytes().as_ptr(),
+                    dst.add(TX_CSUM_INFO_OFF),
+                    4,
+                );
+            }
+            core::ptr::copy_nonoverlapping(frame.as_ptr(), dst.add(STATUS_64_LEN), frame.len());
         }
-        self.tx_bufs
-            .sync_for_device(offset, frame.len(), narf_io::DmaDirection::ToDevice);
+        self.tx_bufs.sync_for_device(
+            offset,
+            STATUS_64_LEN + frame.len(),
+            narf_io::DmaDirection::ToDevice,
+        );
         let addr = self.buf_addr(&self.tx_bufs, index);
         self.desc_write(GENET_TX_OFF, index, addr, status);
         state.tx_prod = state.tx_prod.wrapping_add(1) & 0xffff;
@@ -1100,9 +1238,9 @@ pub fn irq0_stat() -> u32 {
     IRQ0_STAT.load(Ordering::Acquire)
 }
 
-fn genet_send_frame(_cookie: u64, frame: &[u8], _meta: narf_net::TxMeta) -> Result<(), ()> {
+fn genet_send_frame(_cookie: u64, frame: &[u8], meta: narf_net::TxMeta) -> Result<(), ()> {
     let dev = CONTROLLER.lock().clone().ok_or(())?;
-    dev.tx(frame).map_err(|_| ())
+    dev.tx(frame, meta).map_err(|_| ())
 }
 
 /// One NAPI poll (`bcmgenet_rx_poll` over the default queue):
@@ -1315,6 +1453,19 @@ fn dt_probe(blob: &'static [u8], path: &str) -> Result<(), narf_bus::ProbeError>
         domain: narf_drivers::BoundKind::Net.default_domain(),
     });
     let name = publish_netdev_with_context(dev.mac(), 0, genet_send_frame, initial);
+    // ethtool identity + feature advertisement: Linux driver
+    // name `bcmgenet`, bus info is the DT node path (a platform
+    // device has no PCI address), and TX checksum offload only
+    // (see module docs for why RX checksum is not advertised
+    // and TSO does not exist on this MAC).
+    narf_net::iface::set_driver_info(&name, "bcmgenet", None, alloc::string::String::from(path));
+    narf_net::iface::set_offloads(
+        &name,
+        narf_net::OffloadCapabilities {
+            tx_checksum: true,
+            ..Default::default()
+        },
+    );
     dev.ifname.set(name);
     // Arm the DMA-done sources only when their line is bound,
     // while the GIC still masks it; the pump's first poll drains

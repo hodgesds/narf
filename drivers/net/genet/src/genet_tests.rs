@@ -111,29 +111,32 @@ fn smoke_genet_dt_parse_pi4() -> TestResult {
 kernel_test_in!("drivers/net/genet", smoke_genet_dt_parse_pi4);
 
 fn smoke_genet_descriptor_encoders() -> TestResult {
-    // TX: length in the high half, qtag 0x3f<<7, CRC+SOP+EOP.
-    let want = (60u32 << 16) | (0x3f << 7) | 0x0040 | 0x2000 | 0x4000;
-    if tx_desc_status(60) != Some(want)
-        || tx_desc_status(0).is_some()
-        || tx_desc_status(BUF_LENGTH + 1).is_some()
-        || tx_desc_status(BUF_LENGTH).is_none()
+    // TX: status-block-plus-frame length in the high half, qtag
+    // 0x3f<<7, CRC+SOP+EOP; DO_CSUM only when requested. A frame
+    // that leaves no room for its status block is refused.
+    let want = ((60 + STATUS_64_LEN) as u32) << 16 | (0x3f << 7) | 0x0040 | 0x2000 | 0x4000;
+    if tx_desc_status(60, false) != Some(want)
+        || tx_desc_status(60, true) != Some(want | DMA_TX_DO_CSUM)
+        || tx_desc_status(0, false).is_some()
+        || tx_desc_status(BUF_LENGTH - STATUS_64_LEN + 1, false).is_some()
+        || tx_desc_status(BUF_LENGTH - STATUS_64_LEN, false).is_none()
     {
         return TestResult::Fail("tx descriptor status encoding wrong");
     }
     if rx_desc_status() != ((BUF_LENGTH as u32) << 16) | DMA_OWN {
         return TestResult::Fail("rx descriptor arm encoding wrong");
     }
-    // RX: 64-byte descriptor length = 62-byte frame after the
-    // 2-byte alignment prefix.
-    let ok = (64u32 << 16) | DMA_SOP | DMA_EOP;
+    // RX: descriptor length covers the 64-byte status block, the
+    // 2-byte alignment prefix and the frame.
+    let ok = ((STATUS_64_LEN as u32 + 2 + 62) << 16) | DMA_SOP | DMA_EOP;
     if rx_frame_len(ok) != Some(62) {
         return TestResult::Fail("rx frame length decode wrong");
     }
     for bad in [
         ok | 0x0002,                                         // CRC error
         ok | 0x0001,                                         // overflow
-        (64u32 << 16) | DMA_SOP,                             // no EOP: fragmented
-        (2u32 << 16) | DMA_SOP | DMA_EOP,                    // prefix only: runt
+        ((STATUS_64_LEN as u32 + 2 + 62) << 16) | DMA_SOP,   // no EOP: fragmented
+        (RX_BUF_OFFSET as u32) << 16 | DMA_SOP | DMA_EOP,    // prefix only: runt
         ((BUF_LENGTH as u32 + 2) << 16) | DMA_SOP | DMA_EOP, // overlong
     ] {
         if rx_frame_len(bad).is_some() {
@@ -375,3 +378,73 @@ fn smoke_genet_intrl2_mask_and_isr() -> TestResult {
     TestResult::Pass
 }
 kernel_test_in!("drivers/net/genet", smoke_genet_intrl2_mask_and_isr);
+
+fn smoke_genet_tx_csum_info() -> TestResult {
+    use narf_net::L4CsumKind;
+    // IPv4/TCP, IHL 5: L4 at 14+20=34, checksum field at 34+16=50.
+    let mut frame = [0u8; 60];
+    frame[12..14].copy_from_slice(&0x0800u16.to_be_bytes());
+    frame[14] = 0x45;
+    frame[14 + 9] = 6;
+    let want = STATUS_TX_CSUM_LV | (34 << STATUS_TX_CSUM_START_SHIFT) | 50;
+    if tx_csum_info(&frame, L4CsumKind::Tcp) != Some(want) {
+        return TestResult::Fail("IPv4/TCP tx_csum_info encoding wrong");
+    }
+    // IPv4/UDP: field at 34+6=40, UDP protocol flag set.
+    frame[14 + 9] = 17;
+    let want = STATUS_TX_CSUM_LV | STATUS_TX_CSUM_PROTO_UDP | (34 << 16) | 40;
+    if tx_csum_info(&frame, L4CsumKind::Udp) != Some(want) {
+        return TestResult::Fail("IPv4/UDP tx_csum_info encoding wrong");
+    }
+    // Protocol/kind mismatch and SCTP never offload.
+    if tx_csum_info(&frame, L4CsumKind::Tcp).is_some()
+        || tx_csum_info(&frame, L4CsumKind::Sctp).is_some()
+    {
+        return TestResult::Fail("mismatched checksum kind accepted");
+    }
+    // A fragment (MF set) is refused even with the right proto.
+    frame[14 + 9] = 6;
+    frame[14 + 6] = 0x20;
+    if tx_csum_info(&frame, L4CsumKind::Tcp).is_some() {
+        return TestResult::Fail("fragmented IPv4 checksum offload accepted");
+    }
+    frame[14 + 6] = 0;
+    // One VLAN tag shifts the L4 start by 4.
+    let mut tagged = [0u8; 64];
+    tagged[12..14].copy_from_slice(&0x8100u16.to_be_bytes());
+    tagged[16..18].copy_from_slice(&0x0800u16.to_be_bytes());
+    tagged[18] = 0x45;
+    tagged[18 + 9] = 6;
+    let want = STATUS_TX_CSUM_LV | (38 << 16) | 54;
+    if tx_csum_info(&tagged, L4CsumKind::Tcp) != Some(want) {
+        return TestResult::Fail("VLAN-tagged tx_csum_info encoding wrong");
+    }
+    // IPv6/TCP: L4 at 14+40=54, field at 70.
+    let mut frame6 = [0u8; 80];
+    frame6[12..14].copy_from_slice(&0x86ddu16.to_be_bytes());
+    frame6[14 + 6] = 6;
+    let want = STATUS_TX_CSUM_LV | (54 << 16) | 70;
+    if tx_csum_info(&frame6, L4CsumKind::Tcp) != Some(want) {
+        return TestResult::Fail("IPv6/TCP tx_csum_info encoding wrong");
+    }
+    // Truncated (checksum field past the frame) and non-IP refuse.
+    if tx_csum_info(&frame6[..60], L4CsumKind::Tcp).is_some()
+        || tx_csum_info(&[0u8; 60], L4CsumKind::Tcp).is_some()
+    {
+        return TestResult::Fail("truncated/non-IP checksum offload accepted");
+    }
+    // Register map pinned to Linux: TBUF block at 0x600, both
+    // status-block enables are bit 0, DO_CSUM is 0x0010, and
+    // tx_csum_info sits at status-block offset 48.
+    if GENET_TBUF_OFF != 0x600
+        || TBUF_64B_EN != 1
+        || RBUF_64B_EN != 1
+        || DMA_TX_DO_CSUM != 0x0010
+        || TX_CSUM_INFO_OFF != 48
+        || RX_BUF_OFFSET != 66
+    {
+        return TestResult::Fail("GENET checksum register/bit map wrong");
+    }
+    TestResult::Pass
+}
+kernel_test_in!("drivers/net/genet", smoke_genet_tx_csum_info);
