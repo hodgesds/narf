@@ -255,11 +255,8 @@ shared `narf_drivers_net_core::phy` surface (issue #794).
   list-change caller. Whoever lands the PF list must extend the
   reset flush with its entries and call the restore after its
   own MTA rewrites.
-- **SET_LPE tighter clamp.** Linux clamps to
-  `MAX_JUMBO_FRAME_SIZE`, a constant that lives outside the
-  drivers-only reference trees and was not verified; this lane
-  clamps to the RLPML field width (`0x3FFF`) instead. The tighter
-  clamp is a remainder, not a guess.
+- **SET_LPE clamp** is Linux's `MAX_JUMBO_FRAME_SIZE` (0x2600,
+  e1000_defines.h:375; `igb_set_vf_rlpml` igb_main.c:4672).
 - **PF RAR filter coordination.** This lane's filter allocator
   reserves RARs 1..3 for PF filters; any future PF filter path must
   mark those used rather than re-scanning from slot 1.
