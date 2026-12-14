@@ -783,11 +783,12 @@ pub struct MldLink {
 /// is the secondary WCID (0 when there is none).
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub struct MldLinks {
-    /// The station's own MAC (the MLD MAC). Upstream's `sta_rec_mld`
-    /// writes `sta->addr` here — the peer AP MLD's address
-    /// (`mt7925/mcu.c:1927`); NARF does not parse that address from
-    /// the Basic Multi-Link element yet, so the `MldStation` path (no
-    /// live callers) keeps the own MLD MAC until it does.
+    /// MAC written to `sta_rec_mld`: upstream writes `sta->addr`,
+    /// the peer AP MLD's address (`mt7925/mcu.c:1927`), parsed
+    /// from the Basic Multi-Link element by
+    /// `mt7921::mlo::basic_mle_ap_mld_mac` (#3754). The
+    /// `MldStation` path falls back to the own MLD MAC until the
+    /// SME records the peer address.
     pub own_mac: [u8; MAC_ADDR_LEN],
     /// Primary (deflink) link.
     pub primary: MldLink,
