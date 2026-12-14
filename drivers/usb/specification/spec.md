@@ -161,6 +161,18 @@ also consult upstream Linux GPL sources.
   bound after the supervisors start gets its own. The interrupt handler
   services every controller. System PM halts/resumes every controller, and
   class resume replays run per controller.
+- The VIA VL805 (`1106:3483`, Pi 4 USB behind the BCM2711 PCIe
+  host) binds by explicit ID ahead of the `0c0330` class backstop.
+  Before bring-up the probe runs `narf_bus::vl805::init_vl805`
+  (Linux `quirk_rpi4_vl805`): a zero firmware-version dword after
+  PERST# triggers the VideoCore `NOTIFY_XHCI_RESET` firmware
+  reload through the mailbox-registered notifier; every other
+  outcome proceeds. Transfer rings are 64 TRBs in 4 KiB
+  allocations, const-asserted overfetch-safe against the VL805's
+  four-TRB prefetch, so Linux's `XHCI_TRB_OVERFETCH` dummy page
+  is not needed; `XHCI_LPM_SUPPORT` remains unimplemented with
+  the rest of U1/U2 LPM (no PORTPMSC programming on any
+  controller).
 - Each supervisor waits between cycles in `supervisor_wait::park`, which
   ends on a kick of its controller: `Xhci::kick_supervisor()` (an API
   caller with work for the supervisor's pumps), and internally every Port

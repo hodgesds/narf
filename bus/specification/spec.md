@@ -1271,6 +1271,29 @@ state recorded at enumeration, matching the firmware framebuffer against
 the recorded BARs (x86 only). AER counters are incremented where the
 existing AER service decodes errors.
 
+### 3.21 VL805 firmware-load quirk (`bus::vl805`)
+
+```rust
+pub const vl805::{PCI_VENDOR_ID_VIA, PCI_DEVICE_ID_VIA_VL805}; // 1106:3483, Linux pci_ids
+pub fn vl805::is_vl805(vendor: u16, device: u16) -> bool;
+pub fn vl805::dev_addr(bus: u8, devfn: u8) -> u32; // NOTIFY_XHCI_RESET address word
+pub fn vl805::register_firmware_notifier(fn(u32) -> Result<(), ()>);
+pub fn vl805::init_vl805(&BusDevice) -> vl805::Outcome;
+```
+
+Linux `quirk_rpi4_vl805` / `rpi_firmware_init_vl805`: a VL805 whose
+firmware-version config dword (`0x50`) reads zero after the PCIe
+host's PERST# pulse gets a `RPI_FIRMWARE_NOTIFY_XHCI_RESET`
+property through the registered notifier (the VideoCore mailbox
+driver registers it when the DT firmware node is linked and
+`dma-ranges` is stated), a 200 µs startup wait, and a version
+re-read. Non-zero version, no notifier (non-Pi machine, ACPI
+boot), and notify failure all proceed to xHCI bring-up, as in
+Linux. Enumeration and IRQ delivery for the VL805 are generic
+PCI class binding plus the brcmstb internal MSI controller /
+DT `interrupt-map` INTx route; there is no DT/ACPI node, power
+domain, or regulator for the function itself.
+
 ## 4. Invariants & safety properties
 
 - The device registry is read-mostly and uses RCU for lookups.

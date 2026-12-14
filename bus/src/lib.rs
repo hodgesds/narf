@@ -91,6 +91,7 @@ pub mod pm_qos;
 pub mod registry;
 pub mod sriov;
 pub mod vgaarb;
+pub mod vl805;
 pub mod vmd_domain;
 pub mod vmd_irq;
 pub mod wakeup;

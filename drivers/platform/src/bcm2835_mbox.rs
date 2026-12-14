@@ -23,7 +23,7 @@
 // Modified for NARF. Attribution updated 2026-12-13.
 
 //! VideoCore mailbox + firmware property interface
-//! (`brcm,bcm2835-mbox` / `raspberrypi,firmware`, Pi 4, #3571).
+//! (`brcm,bcm2835-mbox` / `raspberrypi,bcm2835-firmware`, Pi 4, #3571).
 //!
 //! Linux splits this in two: `bcm2835-mailbox.c` is the transport
 //! (one mailbox channel; the ARM writes mailbox 1, the VideoCore
@@ -50,7 +50,14 @@
 //! VideoCore bus alias for RAM — the three facts the live
 //! transport needs, none of them guessed. Without any one of
 //! them nothing registers and consumers defer, exactly as
-//! before. CPRMAN consumers are unaffected either way: the
+//! before. The same live transport also serves the VL805
+//! firmware-load notify (`NOTIFY_XHCI_RESET`, #3565): it is
+//! built whenever the firmware node is linked and
+//! `dma-ranges` is stated — the clocks node is only needed
+//! for the clock provider — and registered as the bus
+//! crate's VL805 notifier, so the xHCI probe can trigger
+//! the VideoCore firmware reload after the PCIe PERST#
+//! pulse dropped it. CPRMAN consumers are unaffected either way: the
 //! firmware clocks are a second provider (ARM/core/V3D/…),
 //! not a substitute for the CPRMAN generators.
 //! The SDHCI DT probe deliberately does not depend on this
@@ -98,7 +105,7 @@
 //!   stays a no-op (pre-2025 Linux behaviour, clocks left as
 //!   firmware set them) rather than risk gating the core or
 //!   UART clock off under a consumer.
-//! - Tags beyond framebuffer + clock rate (board serial/MAC,
+//! - Tags beyond framebuffer + clock rate + VL805 notify (board serial/MAC,
 //!   power domains, temperature, voltage). The tag buffer
 //!   builder/parser is generic, so they are additions, not
 //!   redesigns, when a consumer lands.
@@ -119,8 +126,15 @@ use narf_lib::sync::IrqSafeSpinLock;
 
 /// The devicetree compatible of the mailbox node.
 pub const COMPATIBLE: &str = "brcm,bcm2835-mbox";
-/// The devicetree compatible of the firmware property client node.
-pub const FIRMWARE_COMPATIBLE: &str = "raspberrypi,firmware";
+/// The devicetree compatible of the firmware property client
+/// node (Linux `rpi_firmware_of_match` in
+/// `drivers/firmware/raspberrypi.c`; the Pi 4 tree's
+/// `firmware` node in `bcm2835-rpi.dtsi`).
+pub const FIRMWARE_COMPATIBLE: &str = "raspberrypi,bcm2835-firmware";
+/// The pre-rename spelling some trees still carry; accepted
+/// alongside [`FIRMWARE_COMPATIBLE`] so a tree using either
+/// links the property client.
+pub const FIRMWARE_COMPATIBLE_LEGACY: &str = "raspberrypi,firmware";
 /// The devicetree compatible of the firmware-clocks provider
 /// node (a child of the firmware node in Linux's
 /// `bcm2835-rpi-common.dtsi`): consumers name its phandle in
@@ -175,12 +189,16 @@ pub const TAG_END: u32 = 0;
 pub const TAG_RESPONSE_BIT: u32 = 0x8000_0000;
 
 /// Property tag ids (`enum rpi_firmware_property_tag`), only the
-/// framebuffer + clock-rate set this slice encodes/decodes.
+/// framebuffer + clock-rate + VL805-notify set this slice encodes/decodes.
 pub mod tag {
     /// `RPI_FIRMWARE_GET_CLOCK_RATE`.
     pub const GET_CLOCK_RATE: u32 = 0x0003_0002;
     /// `RPI_FIRMWARE_SET_CLOCK_RATE`.
     pub const SET_CLOCK_RATE: u32 = 0x0003_8002;
+    /// `RPI_FIRMWARE_NOTIFY_XHCI_RESET`: tell the VideoCore
+    /// the VL805 was just reset so it reloads its firmware
+    /// (boards without a firmware EEPROM).
+    pub const NOTIFY_XHCI_RESET: u32 = 0x0003_0058;
     /// `RPI_FIRMWARE_FRAMEBUFFER_ALLOCATE`.
     pub const FRAMEBUFFER_ALLOCATE: u32 = 0x0004_0001;
     /// `RPI_FIRMWARE_FRAMEBUFFER_GET_PHYSICAL_WIDTH_HEIGHT`.
@@ -627,6 +645,14 @@ impl<'a> PropertyBuffer<'a> {
         )
     }
 
+    /// `NOTIFY_XHCI_RESET`: request `[dev_addr]`, the PCI
+    /// address word `narf_bus::vl805::dev_addr` encodes; the
+    /// response echoes the value buffer. Linux submits it as
+    /// a single-tag property (`rpi_firmware_property`).
+    pub fn notify_xhci_reset(&mut self, dev_addr: u32) -> Result<(), Error> {
+        self.push_tag(tag::NOTIFY_XHCI_RESET, &[dev_addr], 1)
+    }
+
     /// `FRAMEBUFFER_ALLOCATE`: request `[alignment bytes]`,
     /// response `[base bus address, size bytes]`. Mode tags
     /// (physical/virtual size, depth) go in the same buffer
@@ -1057,7 +1083,7 @@ pub struct DtMailbox {
     pub interrupts: [u32; 3],
     /// How many of `interrupts` are present.
     pub interrupt_cells: usize,
-    /// Whether an enabled `raspberrypi,firmware` node links back
+    /// Whether an enabled firmware node links back
     /// to this mailbox via `mboxes`. The mailbox is usable
     /// without it; the link is what makes the property client
     /// the node's owner in Linux.
@@ -1175,7 +1201,8 @@ pub fn find_dt(blob: &[u8]) -> Result<DtMailbox, DtError> {
             match name {
                 "compatible" => {
                     is_mailbox = fdt::compatible_matches(value, COMPATIBLE);
-                    is_firmware = fdt::compatible_matches(value, FIRMWARE_COMPATIBLE);
+                    is_firmware = fdt::compatible_matches(value, FIRMWARE_COMPATIBLE)
+                        || fdt::compatible_matches(value, FIRMWARE_COMPATIBLE_LEGACY);
                     is_firmware_clocks = fdt::compatible_matches(value, FIRMWARE_CLOCKS_COMPATIBLE);
                 }
                 "#clock-cells" => {
@@ -1430,7 +1457,7 @@ impl LiveFirmwareTransport {
 
     /// Build a tag list in the buffer, submit it, and decode
     /// the reply — the one transaction path every live consumer
-    /// (clocks, framebuffer) shares, serialised on `inner` as
+    /// (clocks, framebuffer, VL805 notify) shares, serialised on `inner` as
     /// Linux's firmware client serialises on its lock.
     fn transact<T>(
         &self,
@@ -1479,7 +1506,7 @@ impl LiveFirmwareTransport {
                 Err(error) => Err(error),
             }
         };
-        if let Err(Error::Timeout) = outcome {
+        if matches!(&outcome, Err(Error::Timeout)) {
             // The reply may yet land in this buffer. Drain it
             // before any reuse; if it never comes, poison the
             // transport rather than let a late reply complete
@@ -1520,6 +1547,22 @@ impl LiveFirmwareTransport {
                 Ok(())
             },
             |words| decode_clock_rate(words, tag_id, clock),
+        )
+    }
+
+    /// `NOTIFY_XHCI_RESET` for `dev_addr`
+    /// (`narf_bus::vl805::dev_addr`): success is the property
+    /// buffer's success code, as `rpi_firmware_property`
+    /// checks it; there is no response value to decode.
+    pub fn notify_xhci_reset(&self, dev_addr: u32) -> Result<(), Error> {
+        self.transact(
+            |words| {
+                let mut builder = PropertyBuffer::new(words)?;
+                builder.notify_xhci_reset(dev_addr)?;
+                let _ = builder.finish();
+                Ok(())
+            },
+            |words| parse_response(words).map(|_| ()),
         )
     }
 
@@ -1575,10 +1618,20 @@ impl FirmwareClockTransport for LiveFirmwareTransport {
     }
 }
 
+impl FirmwareClockTransport for Arc<LiveFirmwareTransport> {
+    fn get_clock_rate(&self, clock: ClockId) -> Result<u32, Error> {
+        (**self).get_clock_rate(clock)
+    }
+
+    fn set_clock_rate(&self, clock: ClockId, rate_hz: u32) -> Result<u32, Error> {
+        (**self).set_clock_rate(clock, rate_hz)
+    }
+}
+
 static BOUND: IrqSafeSpinLock<Option<Mailbox<Mmio>>> = IrqSafeSpinLock::new(None);
-/// The live property transport, shared by the clock provider
-/// and the framebuffer consumer (one buffer, one lock, as
-/// Linux has one firmware client).
+/// The live property transport, shared by the clock provider,
+/// the framebuffer consumer, and the VL805 notifier (one
+/// buffer, one lock, as Linux has one firmware client).
 static LIVE: IrqSafeSpinLock<Option<Arc<LiveFirmwareTransport>>> = IrqSafeSpinLock::new(None);
 /// The allocated firmware framebuffer, cached: allocating
 /// twice would release/replace the surface a console may
@@ -1597,6 +1650,21 @@ pub fn allocate_firmware_framebuffer() -> Result<FirmwareFramebuffer, Error> {
     let fb = transport.allocate_framebuffer()?;
     *FRAMEBUFFER.lock() = Some(fb);
     Ok(fb)
+}
+
+/// `NOTIFY_XHCI_RESET` over the live transport.
+/// [`Error::NotBound`] when no live transport was built —
+/// the tree did not state the firmware link or the
+/// `dma-ranges` alias, so nothing is sent.
+pub fn notify_xhci_reset(dev_addr: u32) -> Result<(), Error> {
+    let transport = LIVE.lock().clone().ok_or(Error::NotBound)?;
+    transport.notify_xhci_reset(dev_addr)
+}
+
+/// The bus crate's VL805 notifier shape
+/// (`narf_bus::vl805::FirmwareNotifier`).
+fn vl805_notifier(dev_addr: u32) -> Result<(), ()> {
+    notify_xhci_reset(dev_addr).map_err(|_| ())
 }
 static BOUND_DT: IrqSafeSpinLock<Option<DtMailbox>> = IrqSafeSpinLock::new(None);
 
@@ -1671,8 +1739,10 @@ fn dt_probe(blob: &'static [u8], path: &str) -> Result<(), narf_bus::ProbeError>
     // states everything it needs — a linked firmware node and
     // a `dma-ranges` bus alias. The clock provider additionally
     // needs a firmware-clocks provider node for consumers to
-    // name; the framebuffer consumer needs no phandle.
-    // Anything missing leaves consumers deferring, as before.
+    // name; the framebuffer consumer and the VL805 firmware
+    // notify need no phandle, so the notifier registers
+    // whenever the transport exists. Anything missing leaves
+    // consumers deferring, as before.
     let live = if node.firmware_linked {
         LiveFirmwareTransport::new(node.dma_ranges.clone()).map(Arc::new)
     } else {
@@ -1684,7 +1754,7 @@ fn dt_probe(blob: &'static [u8], path: &str) -> Result<(), narf_bus::ProbeError>
     };
     let _ = writeln!(
         narf_console::Writer,
-        "  bcm2835-mbox {}: bound at {:#x}, firmware node {}, firmware clocks {}",
+        "  bcm2835-mbox {}: bound at {:#x}, firmware node {}, firmware clocks {}, vl805 notify {}",
         node.path,
         node.reg,
         if node.firmware_linked {
@@ -1697,9 +1767,17 @@ fn dt_probe(blob: &'static [u8], path: &str) -> Result<(), narf_bus::ProbeError>
         } else {
             "not registered (tree does not state node/link/dma-ranges)"
         },
+        if live.is_some() {
+            "live"
+        } else {
+            "not registered"
+        },
     );
     *BOUND_DT.lock() = Some(node);
     *BOUND.lock() = Some(mailbox);
+    if live.is_some() {
+        narf_bus::vl805::register_firmware_notifier(vl805_notifier);
+    }
     *LIVE.lock() = live;
     if let Some((phandle, transport)) = live_clocks {
         narf_clk::register_provider(
