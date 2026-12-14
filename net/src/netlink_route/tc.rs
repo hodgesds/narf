@@ -6,8 +6,10 @@
 //! (`narf_net::txq`) over rtnetlink: `tc_fill_qdisc` / `tc_dump_qdisc` for
 //! `RTM_GETQDISC` dumps, `__tc_modify_qdisc` / `__tc_get_qdisc` for
 //! `RTM_NEWQDISC` / `RTM_DELQDISC` (net/sched/sch_api.c), with the kinds
-//! `mq` (sch_mq.c), `pfifo_fast` and `noqueue` (sch_generic.c) and `pfifo`
-//! (sch_fifo.c).
+//! `mq` (sch_mq.c), `pfifo_fast` and `noqueue` (sch_generic.c), `pfifo`
+//! (sch_fifo.c) and `fq_codel` (sch_fq_codel.c). Only implemented
+//! `fq_codel` options are advertised/accepted: `ce_threshold` and its
+//! selector/mask are refused (`-EOPNOTSUPP`), never accepted-and-ignored.
 //!
 //! The tree is Linux's default one: a multi-queue device has a root `mq`
 //! whose class `<mq>:<n + 1>` holds queue `n`'s qdisc; a single-queue device
@@ -18,9 +20,11 @@
 use super::*;
 use crate::txq::{QdiscKind, QdiscStats, RootQdisc, TxBackpressure};
 use alloc::sync::Arc;
+use alloc::vec;
 use alloc::vec::Vec;
 
 const TCA_STATS: u16 = 3;
+const TCA_XSTATS: u16 = 4;
 const TCA_STATS2: u16 = 7;
 const TCA_HW_OFFLOAD: u16 = 12;
 const TCA_STATS_BASIC: u16 = 1;
@@ -49,9 +53,117 @@ fn push_rtattr_64bit(body: &mut Vec<u8>, base: usize, kind: u16, payload: &[u8],
     push_rtattr(body, kind, payload);
 }
 
+/// `TCA_FQ_CODEL_*` (`include/uapi/linux/pkt_sched.h`).
+mod fq_attr {
+    pub const TARGET: u16 = 1;
+    pub const LIMIT: u16 = 2;
+    pub const INTERVAL: u16 = 3;
+    pub const ECN: u16 = 4;
+    pub const FLOWS: u16 = 5;
+    pub const QUANTUM: u16 = 6;
+    pub const CE_THRESHOLD: u16 = 7;
+    pub const DROP_BATCH_SIZE: u16 = 8;
+    pub const MEMORY_LIMIT: u16 = 9;
+    // Later additions, not implemented here.
+    pub const CE_THRESHOLD_SELECTOR: u16 = 10;
+    pub const CE_THRESHOLD_MASK: u16 = 11;
+}
+
+/// `fq_codel_dump`: the implemented `TCA_FQ_CODEL_*` options, nested
+/// in `TCA_OPTIONS` as `nla_put_u32` each.
+fn fq_codel_options(params: &crate::fq_codel::FqCodelParams) -> Vec<u8> {
+    let mut opt = Vec::new();
+    for (kind, value) in [
+        (fq_attr::TARGET, params.target_us),
+        (fq_attr::LIMIT, params.limit),
+        (fq_attr::INTERVAL, params.interval_us),
+        (fq_attr::ECN, u32::from(params.ecn)),
+        (fq_attr::FLOWS, params.flows),
+        (fq_attr::QUANTUM, params.quantum),
+        (fq_attr::DROP_BATCH_SIZE, params.drop_batch),
+        (fq_attr::MEMORY_LIMIT, params.memory_limit),
+    ] {
+        push_rtattr(&mut opt, kind, &value.to_ne_bytes());
+    }
+    opt
+}
+
+/// `fq_codel_dump_stats`: `struct tc_fq_codel_xstats` with
+/// `type = TCA_FQ_CODEL_XSTATS_QDISC` (0) and the qdisc counters.
+/// `ce_mark` is 0: `ce_threshold` is not implemented (and refused).
+fn fq_codel_xstats(q: &crate::txq::TxQueue) -> Option<Vec<u8>> {
+    let (stats, new_len, old_len, memory_usage) = q.qdisc_fq_codel_stats()?;
+    let mut out = Vec::with_capacity(40);
+    for v in [
+        0,
+        stats.maxpacket,
+        stats.drop_overlimit,
+        stats.ecn_mark,
+        stats.new_flow_count,
+        new_len,
+        old_len,
+        0,
+        memory_usage,
+        stats.drop_overmemory,
+    ] {
+        out.extend_from_slice(&v.to_ne_bytes());
+    }
+    Some(out)
+}
+
+/// Parse nested `TCA_FQ_CODEL_*` options onto `base`
+/// (`fq_codel_change`'s `nla_parse` + policy). Unimplemented
+/// `ce_threshold*` is `-EOPNOTSUPP`; malformed/unknown is `-EINVAL`.
+fn parse_fq_codel_options(
+    options: Option<&[u8]>,
+    mut params: crate::fq_codel::FqCodelParams,
+) -> Result<crate::fq_codel::FqCodelParams, i32> {
+    let Some(raw) = options else {
+        return Ok(params);
+    };
+    let mut offset = 0usize;
+    while offset + 4 <= raw.len() {
+        let len =
+            u16::from_ne_bytes(raw[offset..offset + 2].try_into().map_err(|_| EINVAL)?) as usize;
+        let kind = u16::from_ne_bytes(raw[offset + 2..offset + 4].try_into().map_err(|_| EINVAL)?)
+            & 0x3fff;
+        if len < 4 || offset + len > raw.len() {
+            return Err(EINVAL);
+        }
+        let payload = &raw[offset + 4..offset + len];
+        let value = |payload: &[u8]| -> Result<u32, i32> {
+            payload
+                .get(..4)
+                .map(|b| u32::from_ne_bytes(b.try_into().expect("4 bytes")))
+                .ok_or(EINVAL)
+        };
+        match kind {
+            fq_attr::TARGET => params.target_us = value(payload)?,
+            fq_attr::LIMIT => params.limit = value(payload)?,
+            fq_attr::INTERVAL => params.interval_us = value(payload)?,
+            fq_attr::ECN => params.ecn = value(payload)? != 0,
+            fq_attr::FLOWS => params.flows = value(payload)?,
+            fq_attr::QUANTUM => params.quantum = value(payload)?,
+            fq_attr::DROP_BATCH_SIZE => params.drop_batch = value(payload)?,
+            fq_attr::MEMORY_LIMIT => params.memory_limit = value(payload)?,
+            fq_attr::CE_THRESHOLD | fq_attr::CE_THRESHOLD_SELECTOR | fq_attr::CE_THRESHOLD_MASK => {
+                return Err(EOPNOTSUPP);
+            }
+            _ => return Err(EINVAL),
+        }
+        offset += (len + 3) & !3;
+    }
+    params.validate().map_err(|_| EINVAL)?;
+    Ok(params)
+}
+
 /// `pfifo_fast_dump` / `fifo_dump`: `struct tc_prio_qopt` (bands and the
 /// priomap) / `struct tc_fifo_qopt` (limit); `noqueue` and `mq` dump none.
-fn qdisc_options(kind: QdiscKind, limit: u32) -> Option<Vec<u8>> {
+fn qdisc_options(
+    kind: QdiscKind,
+    limit: u32,
+    fq: Option<crate::fq_codel::FqCodelParams>,
+) -> Option<Vec<u8>> {
     match kind {
         QdiscKind::PfifoFast => {
             let mut opt = Vec::with_capacity(20);
@@ -60,6 +172,7 @@ fn qdisc_options(kind: QdiscKind, limit: u32) -> Option<Vec<u8>> {
             Some(opt)
         }
         QdiscKind::Pfifo => Some(limit.to_ne_bytes().to_vec()),
+        QdiscKind::FqCodel => fq.as_ref().map(fq_codel_options),
         QdiscKind::Noqueue | QdiscKind::Noop => None,
     }
 }
@@ -76,6 +189,7 @@ fn fill_qdisc(
     refcnt: u32,
     kind: &str,
     options: Option<&[u8]>,
+    xstats: Option<&[u8]>,
     stats: &QdiscStats,
     event: u16,
     flags: u16,
@@ -94,7 +208,12 @@ fn fill_qdisc(
     id.push(0);
     push_rtattr(&mut body, TCA_KIND, &id);
     if let Some(opts) = options {
-        push_rtattr(&mut body, TCA_OPTIONS, opts);
+        // `fq_codel_dump` nests its options (`NLA_F_NESTED`).
+        let nested = if kind == "fq_codel" { 0x8000 } else { 0 };
+        push_rtattr(&mut body, TCA_OPTIONS | nested, opts);
+    }
+    if let Some(xstats) = xstats {
+        push_rtattr(&mut body, TCA_XSTATS, xstats);
     }
     push_rtattr(&mut body, TCA_HW_OFFLOAD, &[0]);
     // TCA_STATS2 starts at NLMSG_HDRLEN + body.len(); its payload 4 later.
@@ -174,6 +293,7 @@ pub(super) fn dump_messages(
                 1,
                 "mq",
                 None,
+                None,
                 &sum,
                 RTM_NEWQDISC,
                 NLM_F_MULTI,
@@ -192,7 +312,8 @@ pub(super) fn dump_messages(
                     tc_h_maj(handle) | (n as u32 + 1),
                     1,
                     kind.id(),
-                    qdisc_options(kind, q.qdisc_limit()).as_deref(),
+                    qdisc_options(kind, q.qdisc_limit(), q.qdisc_fq_codel_params()).as_deref(),
+                    fq_codel_xstats(q).as_deref(),
                     &q.qdisc_stats(),
                     RTM_NEWQDISC,
                     NLM_F_MULTI,
@@ -215,7 +336,8 @@ pub(super) fn dump_messages(
                 TC_H_ROOT,
                 txqs.len() as u32 + 1,
                 kind.id(),
-                qdisc_options(kind, first.qdisc_limit()).as_deref(),
+                qdisc_options(kind, first.qdisc_limit(), first.qdisc_fq_codel_params()).as_deref(),
+                fq_codel_xstats(first).as_deref(),
                 &sum,
                 RTM_NEWQDISC,
                 NLM_F_MULTI,
@@ -332,7 +454,10 @@ fn tree(dev: &crate::iface::NetIfaceSnapshot) -> Option<Tree> {
 
 /// The kinds this surface creates.
 pub(super) fn software_kind(kind: &[u8]) -> bool {
-    matches!(kind, b"mq" | b"pfifo_fast" | b"pfifo" | b"noqueue")
+    matches!(
+        kind,
+        b"mq" | b"pfifo_fast" | b"pfifo" | b"noqueue" | b"fq_codel"
+    )
 }
 
 /// Whether `handle` names a software qdisc of the device: a kind-less
@@ -350,6 +475,22 @@ pub(super) fn owns(dev: &crate::iface::NetIfaceSnapshot, parent: u32, handle: u3
     t.lookup(handle).is_some()
 }
 
+/// Graft a leaf qdisc on one queue, allocating `fq_codel`'s flow
+/// table when that is the kind.
+fn graft_leaf(
+    q: &crate::txq::TxQueue,
+    dev: &crate::iface::NetIfaceSnapshot,
+    kind: QdiscKind,
+    handle: u32,
+    limit: u32,
+    fq_params: Option<crate::fq_codel::FqCodelParams>,
+) {
+    match (kind, fq_params) {
+        (QdiscKind::FqCodel, Some(params)) => q.qdisc_graft_fq_codel(Some(dev), handle, params),
+        _ => q.qdisc_graft(Some(dev), kind, handle, limit),
+    }
+}
+
 /// `qdisc_create` + `qdisc_graft` of `kind` at `clid`.
 fn create_and_graft(
     t: &Tree,
@@ -365,20 +506,20 @@ fn create_and_graft(
         crate::txq::qdisc_alloc_handle(|h| t.lookup(h).is_some()).ok_or(ENOSPC)?
     };
     let multiqueue = t.txqs.len() > 1;
-    let (leaf, limit) = match kind {
+    let (leaf, limit, fq_params) = match kind {
         b"mq" => {
             // `mq_init_common`.
             if clid != TC_H_ROOT || !multiqueue {
                 return Err(EOPNOTSUPP);
             }
-            (None, 0)
+            (None, 0, None)
         }
         b"pfifo_fast" => {
             // `pfifo_fast_init`: "guard against zero length rings".
             if t.dev.tx_queue_len == 0 {
                 return Err(EINVAL);
             }
-            (Some(QdiscKind::PfifoFast), 0)
+            (Some(QdiscKind::PfifoFast), 0, None)
         }
         b"pfifo" => {
             // `__fifo_init`.
@@ -387,9 +528,15 @@ fn create_and_graft(
                 Some(opt) if opt.len() < 4 => return Err(EINVAL),
                 Some(opt) => u32::from_ne_bytes(opt[..4].try_into().map_err(|_| EINVAL)?),
             };
-            (Some(QdiscKind::Pfifo), limit)
+            (Some(QdiscKind::Pfifo), limit, None)
         }
-        b"noqueue" => (Some(QdiscKind::Noqueue), 0),
+        b"fq_codel" => {
+            // `fq_codel_init`: Linux defaults under the given options.
+            let params =
+                parse_fq_codel_options(options, crate::fq_codel::FqCodelParams::default())?;
+            (Some(QdiscKind::FqCodel), params.limit, Some(params))
+        }
+        b"noqueue" => (Some(QdiscKind::Noqueue), 0, None),
         _ => return Err(ENOENT),
     };
     match (p, leaf) {
@@ -403,7 +550,14 @@ fn create_and_graft(
             let Slot::Class(n) = node.slot else {
                 return Err(EINVAL);
             };
-            t.txqs[usize::from(n)].qdisc_graft(Some(&t.dev), kind, handle, limit);
+            graft_leaf(
+                &t.txqs[usize::from(n)],
+                &t.dev,
+                kind,
+                handle,
+                limit,
+                fq_params,
+            );
             Ok(())
         }
         (Some(_), None) => Err(EOPNOTSUPP),
@@ -422,7 +576,7 @@ fn create_and_graft(
                 return Err(EOPNOTSUPP);
             }
             for q in &t.txqs {
-                q.qdisc_graft(Some(&t.dev), kind, handle, limit);
+                graft_leaf(q, &t.dev, kind, handle, limit, fq_params);
             }
             crate::txq::set_root_qdisc(&t.driver, RootQdisc::Queues);
             Ok(())
@@ -430,13 +584,30 @@ fn create_and_graft(
     }
 }
 
-/// `qdisc_change`: only `pfifo` has a `change` (`fifo_init`); for the
-/// others options are "Change operation not supported by specified
-/// qdisc".
+/// `qdisc_change`: `pfifo` (`fifo_init`) and `fq_codel`
+/// (`fq_codel_change`, every option but `flows`, whose table is
+/// allocated at init) have one; for the others options are "Change
+/// operation not supported by specified qdisc".
 fn change(t: &Tree, q: &Node, options: Option<&[u8]>) -> Result<(), i32> {
     let Some(opt) = options else {
         return Ok(());
     };
+    if q.kind == Some(QdiscKind::FqCodel) {
+        let queues: Vec<&crate::txq::TxQueue> = match q.slot {
+            Slot::Root => t.txqs.iter().map(|x| &**x).collect(),
+            Slot::Class(n) => vec![&t.txqs[usize::from(n)]],
+        };
+        for queue in queues {
+            let current = queue.qdisc_fq_codel_params().ok_or(EINVAL)?;
+            let params = parse_fq_codel_options(Some(opt), current)?;
+            if params.flows != current.flows {
+                // "flows" can only be set at load time (tc-fq_codel(8)).
+                return Err(EINVAL);
+            }
+            queue.qdisc_fq_codel_set_params(params);
+        }
+        return Ok(());
+    }
     if q.kind != Some(QdiscKind::Pfifo) {
         return Err(EINVAL);
     }

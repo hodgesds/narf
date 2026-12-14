@@ -20,6 +20,7 @@ narf-ipc          = { path = "../ipc" }
 narf-io           = { path = "../io" }
 narf-scheduler    = { path = "../scheduler" }
 narf-console      = { path = "../console" }
+narf-net-aqm      = { path = "aqm" }
 narf-kernel-test  = { path = "../verification/kernel-test" }
 # Test image only: the scaling harness reports slab operations per packet.
 narf-memory       = { path = "../memory", optional = true }
