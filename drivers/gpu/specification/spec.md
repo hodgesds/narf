@@ -52,6 +52,12 @@ Availability signals directly. Completion follows the captured fence across
 reset or replacement. WAIT_ANY arms all pending points. WAIT_ALL can park on
 one missing point at a time. Both retain a bounded retry for foreign fences.
 
+On RDNA2 and Navi31, an active FULLSCREEN_3D workload hint stays in effect
+for at least one second after the most recent GFX submission and while a GFX
+job is queued or executing. A submission racing a firmware clear restores
+the hint. The idle watch samples only the GFX ring when its ledger still
+shows unfinished work.
+
 ### Vendor driver feature split
 
 The Intel registration crate builds as a relocatable NARF module with

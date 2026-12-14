@@ -497,7 +497,7 @@ impl Submitter {
     /// path's owners.
     async fn begin_gfx_workload(&self) {
         use crate::amdgpu_workload_profile::{BeginUse, FULLSCREEN_3D_MASK};
-        if self.workload.lock().begin_use() != BeginUse::SendAndWatch {
+        if self.workload.lock().begin_use(narf_time::monotonic_ns()) != BeginUse::SendAndWatch {
             return;
         }
         match send_workload_mask(FULLSCREEN_3D_MASK).await {
@@ -514,6 +514,15 @@ impl Submitter {
             }
         }
     }
+    /// Keep the profile for an outstanding GFX job, including a queued dependency.
+    /// Only sample writeback when the completion ledger still has a live ticket.
+    fn gfx_job_pending(&self) -> bool {
+        if !self.jobs.lock().has_pending(0) {
+            return false;
+        }
+        self.progress_ring(0).is_some() && self.jobs.lock().has_pending(0)
+    }
+
     /// Wait for a hardware fence (the throttle's older sequence), by
     /// sampling writebacks. Unlike [`wait_for`](Self::wait_for), the
     /// sequence is a ring sequence, not a scheduler ticket.
@@ -1116,17 +1125,26 @@ async fn send_workload_mask(mask: u32) -> Result<(), crate::amdgpu_smu_navi22::E
 /// held across an await, so the watch future stays `'static`.
 async fn workload_idle_watch(epoch: u64) {
     use crate::amdgpu_workload_profile::{
-        ClearOutcome, ClearStep, CLEAR_MASK, FULLSCREEN_3D_MASK, IDLE_TIMEOUT_MS,
+        ClearOutcome, ClearStep, CLEAR_MASK, FULLSCREEN_3D_MASK, IDLE_TIMEOUT_NS,
     };
+    let mut delay_ns = IDLE_TIMEOUT_NS;
     loop {
-        narf_time::SleepUntil::new(narf_time::Deadline::after_ms(IDLE_TIMEOUT_MS).as_instant())
-            .await;
+        narf_time::SleepUntil::new(narf_time::Deadline::after_ns(delay_ns).as_instant()).await;
+        delay_ns = IDLE_TIMEOUT_NS;
         let Some(submitter) = current(epoch) else {
             return;
         };
-        let step = submitter.workload.lock().begin_clear();
+        let step = submitter
+            .workload
+            .lock()
+            .begin_clear(narf_time::monotonic_ns());
         let generation = match step {
             ClearStep::Done => return,
+            ClearStep::Wait(remaining) => {
+                delay_ns = remaining;
+                continue;
+            }
+            ClearStep::Send(_) if submitter.gfx_job_pending() => continue,
             ClearStep::Send(generation) => generation,
         };
         drop(submitter);

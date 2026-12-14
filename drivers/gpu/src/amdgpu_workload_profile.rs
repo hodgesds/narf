@@ -66,6 +66,7 @@ pub const CLEAR_MASK: u32 = 0;
 /// Linux `GFX_PROFILE_IDLE_TIMEOUT`: the GFX rings must be idle this long
 /// before the profile is cleared.
 pub const IDLE_TIMEOUT_MS: u64 = 1000;
+pub(crate) const IDLE_TIMEOUT_NS: u64 = IDLE_TIMEOUT_MS * 1_000_000;
 
 /// What a GFX submission does to the profile.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -82,6 +83,8 @@ pub enum BeginUse {
 pub enum ClearStep {
     /// The mask is not set; the watch exits.
     Done,
+    /// Another GFX submission moved the idle deadline. Sleep for this many nanoseconds.
+    Wait(u64),
     /// Send `SetWorkloadMask(CLEAR_MASK)` under this generation; the
     /// caller reports back with [`WorkloadProfile::end_clear`].
     Send(u64),
@@ -115,6 +118,7 @@ pub struct WorkloadProfile {
     /// Bumped on every GFX submission while active; the clear send is
     /// valid only if it is unchanged when the send completes.
     generation: u64,
+    last_submit_ns: u64,
 }
 
 impl WorkloadProfile {
@@ -124,6 +128,7 @@ impl WorkloadProfile {
             active: false,
             watch_running: false,
             generation: 0,
+            last_submit_ns: 0,
         }
     }
     /// Whether the FULLSCREEN_3D mask is currently set.
@@ -142,7 +147,8 @@ impl WorkloadProfile {
     /// The first submission of a period sets the mask and spawns the
     /// watch; later ones only bump the generation, so a clear send that
     /// is already in flight is recognised as stale.
-    pub fn begin_use(&mut self) -> BeginUse {
+    pub fn begin_use(&mut self, now_ns: u64) -> BeginUse {
+        self.last_submit_ns = now_ns;
         self.generation = self.generation.wrapping_add(1);
         if !self.active {
             self.active = true;
@@ -155,12 +161,17 @@ impl WorkloadProfile {
     /// The idle watch woke with no outstanding GFX job and wants to clear
     /// the mask. Returns the generation the clear send runs under, or
     /// [`ClearStep::Done`] when there is nothing to clear.
-    pub fn begin_clear(&mut self) -> ClearStep {
+    pub fn begin_clear(&mut self, now_ns: u64) -> ClearStep {
         if !self.active {
             self.watch_running = false;
             ClearStep::Done
         } else {
-            ClearStep::Send(self.generation)
+            let idle_ns = now_ns.saturating_sub(self.last_submit_ns);
+            if idle_ns < IDLE_TIMEOUT_NS {
+                ClearStep::Wait(IDLE_TIMEOUT_NS - idle_ns)
+            } else {
+                ClearStep::Send(self.generation)
+            }
         }
     }
     /// A clear send finished. `Cleared` when no GFX submission arrived

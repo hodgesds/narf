@@ -1051,7 +1051,7 @@ impl Navi31Submitter {
         if self.die != Gfx11Die::Navi31 {
             return;
         }
-        if self.workload.lock().begin_use() != BeginUse::SendAndWatch {
+        if self.workload.lock().begin_use(narf_time::monotonic_ns()) != BeginUse::SendAndWatch {
             return;
         }
         match send_workload_mask(FULLSCREEN_3D_MASK).await {
@@ -1078,10 +1078,10 @@ impl Navi31Submitter {
     /// quarantined, never retiring, and the watch must still reach
     /// the clear instead of re-arming forever.
     fn gfx_job_pending(&self) -> bool {
-        if self.progress().is_none() {
+        if !self.jobs.lock().has_pending(0) {
             return false;
         }
-        self.jobs.lock().has_pending(0)
+        self.progress_ring(0).is_some() && self.jobs.lock().has_pending(0)
     }
     /// One bounded hang watcher for a published native queue lifetime.
     /// It observes normal writebacks first; a timeout wakes clients with
@@ -1583,26 +1583,26 @@ async fn send_workload_mask(mask: u32) -> Result<(), crate::amdgpu_smu_navi31::E
 /// held across an await, so the watch future stays `'static`.
 async fn workload_idle_watch(epoch: u64) {
     use crate::amdgpu_workload_profile::{
-        ClearOutcome, ClearStep, CLEAR_MASK, FULLSCREEN_3D_MASK, IDLE_TIMEOUT_MS,
+        ClearOutcome, ClearStep, CLEAR_MASK, FULLSCREEN_3D_MASK, IDLE_TIMEOUT_NS,
     };
+    let mut delay_ns = IDLE_TIMEOUT_NS;
     loop {
-        narf_time::SleepUntil::new(narf_time::Deadline::after_ms(IDLE_TIMEOUT_MS).as_instant())
-            .await;
+        narf_time::SleepUntil::new(narf_time::Deadline::after_ns(delay_ns).as_instant()).await;
+        delay_ns = IDLE_TIMEOUT_NS;
         let Some(submitter) = current().filter(|s| s.epoch == epoch) else {
             return;
         };
-        if submitter.gfx_job_pending() {
-            // A GFX fence is still emitted (or the job is queued
-            // behind its dependencies): Linux re-arms instead of
-            // clearing the profile under a running job. The state
-            // machine is untouched, so the generation check on the
-            // eventual clear still catches a submission that arrived
-            // meanwhile.
-            continue;
-        }
-        let step = submitter.workload.lock().begin_clear();
+        let step = submitter
+            .workload
+            .lock()
+            .begin_clear(narf_time::monotonic_ns());
         let generation = match step {
             ClearStep::Done => return,
+            ClearStep::Wait(remaining) => {
+                delay_ns = remaining;
+                continue;
+            }
+            ClearStep::Send(_) if submitter.gfx_job_pending() => continue,
             ClearStep::Send(generation) => generation,
         };
         drop(submitter);
