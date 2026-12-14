@@ -105,36 +105,33 @@ pub fn generation() -> u64 {
     GENERATION.load(Ordering::Acquire)
 }
 
-/// IH hook: an engine reported completion. Safe from IRQ or task context:
-/// the stored waker is only woken by reference, never dropped here.
-pub fn notify(engine: Engine) {
+/// Publish one change to the shared fence and service-loop waiters.
+pub(crate) fn notify_change() {
     CHANGE.fetch_add(1, Ordering::AcqRel);
-    // Wake by reference only: IRQ context never allocates or drops a waker.
     for (_, waker) in CHANGE_WAITERS.lock().iter() {
         waker.wake_by_ref();
     }
-    INTERRUPTS[engine as usize].fetch_add(1, Ordering::AcqRel);
-    if let Some(waker) = WAKERS[engine as usize].lock().as_ref() {
+}
+
+fn notify_engine(index: usize) {
+    INTERRUPTS[index].fetch_add(1, Ordering::AcqRel);
+    if let Some(waker) = WAKERS[index].lock().as_ref() {
         waker.wake_by_ref();
     }
 }
-/// Device-loss hook: wake every waiter so it re-samples (reads of a removed
-/// device return all-ones and fail) instead of sleeping until its deadline.
+
+/// IH hook for an engine completion. IRQ-side wakes use borrowed wakers.
+pub fn notify(engine: Engine) {
+    notify_engine(engine as usize);
+    notify_change();
+}
+
+/// Wake each engine and publish one shared change on device loss.
 pub fn notify_all() {
-    for engine in [
-        Engine::Gfx,
-        Engine::Compute,
-        Engine::Kiq,
-        Engine::Sdma0,
-        Engine::Sdma1,
-        Engine::Vcn0,
-        Engine::Vcn1,
-        Engine::Jpeg,
-        Engine::Sdma2,
-        Engine::Sdma3,
-    ] {
-        notify(engine);
+    for index in 0..ENGINES {
+        notify_engine(index);
     }
+    notify_change();
 }
 /// Observability: notifications delivered for `engine` since boot.
 pub fn interrupts(engine: Engine) -> u64 {
@@ -364,13 +361,13 @@ mod change_tests {
         if fa.as_mut().poll(&mut ca).is_ready() || fb.as_mut().poll(&mut cb).is_ready() {
             return TestResult::Fail("fence wait completed without IRQ/deadline");
         }
-        notify(Engine::Sdma2);
-        if a.0.load(Ordering::Relaxed) == 0
-            || b.0.load(Ordering::Relaxed) == 0
+        notify_all();
+        if a.0.load(Ordering::Relaxed) != 1
+            || b.0.load(Ordering::Relaxed) != 1
             || fa.as_mut().poll(&mut ca).is_pending()
             || fb.as_mut().poll(&mut cb).is_pending()
         {
-            return TestResult::Fail("IRQ lost or only one client woke");
+            return TestResult::Fail("broadcast must wake each shared waiter once");
         }
         drop(fa);
         drop(fb);

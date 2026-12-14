@@ -25,6 +25,13 @@ applications above NARF.
 
 ## 3. Public interface
 
+A pending interruptible DRM ioctl can arm a completion future against the
+stackful caller's waker before parking. The syscall releases the registration
+after wake, timeout or interruption and rechecks the original request.
+A polled sync_file with a native fence shares one completion watch among its
+poll and epoll registrations. It becomes readable after every leaf has
+terminated. Time-based and uninstrumented fences retain bounded deadline checks.
+
 #### Shared L3 cache allocation
 
 A host `CAP_SYS_ADMIN` holder can mount one x86 `resctrl` instance and create
@@ -937,6 +944,13 @@ notifications independently of that legacy wake target.
 Each ring operation publishes its readiness level and activity event together,
 notifying ordinary observers once and selecting at most one exclusive waiter
 per ready direction.
+On connected AF_UNIX streams, poll and epoll expose receive shutdown as
+readable EOF and `EPOLLRDHUP` when requested. `EPOLLHUP` requires both
+directions to be closed. A peer's `SHUT_RD` leaves a read-only watcher quiet
+until input, receive shutdown, or a pending error arrives. NARF also wakes
+a writer on a full, closed send ring with `POLLOUT` so it can observe
+`EPIPE`. Final close with unread data preserves the one-shot reset.
+
 Blocking connected AF_UNIX stream calls retain non-exclusive wait semantics.
 Their native task wakers carry advisory `BlockingIo` wake metadata to the
 scheduler policy. ClassScheduler may prefer those receivers within its charged

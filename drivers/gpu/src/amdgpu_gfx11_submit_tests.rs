@@ -62,6 +62,7 @@ struct FixtureBackend {
     vm_fence: [u64; 3],
     completed: [AtomicU32; 3],
     vm_completed: [AtomicU32; 3],
+    vm_reads: AtomicU32,
     dark: AtomicBool,
     busy: AtomicBool,
     attempts: AtomicU32,
@@ -74,6 +75,7 @@ impl FixtureBackend {
             vm_fence: [0x1000_1000, 0x2000_1000, 0],
             completed: [const { AtomicU32::new(0) }; 3],
             vm_completed: [const { AtomicU32::new(0) }; 3],
+            vm_reads: AtomicU32::new(0),
             dark: AtomicBool::new(false),
             busy: AtomicBool::new(false),
             attempts: AtomicU32::new(0),
@@ -141,6 +143,7 @@ impl RingBackend for FixtureBackend {
         Some(self.completed[Self::id(ring)].load(Ordering::Acquire))
     }
     fn vm_completed(&self, ring: Ring) -> Option<u32> {
+        self.vm_reads.fetch_add(1, Ordering::Relaxed);
         if self.dark.load(Ordering::Acquire) {
             return None;
         }
@@ -957,11 +960,15 @@ fn gfx11_submit_end_to_end_on_fixture_backend() -> TestResult {
     }
     // Second submission, same context: no switch, no flush (same VMID and
     // root), pipeline sync skipped.
+    let vm_reads = backend.vm_reads.load(Ordering::Relaxed);
     let ticket2 = match run(submitter.submit(&vm, &sub, &health, &[])) {
         Ok(t) => t,
         Err(_) => return TestResult::Fail("the second submission was refused"),
     };
     run(submitter.clone().drain(0));
+    if backend.vm_reads.load(Ordering::Relaxed) != vm_reads {
+        return TestResult::Fail("same-ring VMID reuse read programming writebacks");
+    }
     if ticket2 != 2 {
         return TestResult::Fail("the second ticket must be sequence 2");
     }
@@ -1508,13 +1515,11 @@ fn gfx11_workload_idle_watch_rearms_while_gfx_job_pending() -> TestResult {
         return TestResult::Fail("an idle submitter reported a pending GFX job");
     }
     let health = Arc::new(Health::default());
-    let compute = submitter.alloc_ticket(1);
-    submitter.jobs.lock().queued(compute, &health);
+    submitter.jobs.lock().reserve(1, &health).unwrap();
     if submitter.gfx_job_pending() {
         return TestResult::Fail("a compute job held the GFX workload profile");
     }
-    let gfx = submitter.alloc_ticket(0);
-    submitter.jobs.lock().queued(gfx, &health);
+    let gfx = submitter.jobs.lock().reserve(0, &health).unwrap();
     if !submitter.gfx_job_pending() {
         return TestResult::Fail("a pending GFX job did not hold the workload profile");
     }
@@ -1527,4 +1532,119 @@ fn gfx11_workload_idle_watch_rearms_while_gfx_job_pending() -> TestResult {
 kernel_test_in!(
     "drivers/gpu/gfx11-submit",
     gfx11_workload_idle_watch_rearms_while_gfx_job_pending
+);
+
+fn gfx11_late_publication_merges_irq_and_stale_samples() -> TestResult {
+    let backend = Arc::new(FixtureBackend::new());
+    let engine = Navi31Submitter::new(0x9d31_0915, config(Gfx11Die::Navi31), backend.clone());
+    let health = Arc::default();
+    let t = engine.jobs.lock().reserve(0, &health).unwrap();
+    let other = engine.jobs.lock().reserve(1, &health).unwrap();
+    backend.complete(Ring::Gfx, 7);
+    assert_eq!(engine.progress_ring(0), Some(7));
+    assert!(!engine.jobs.lock().retired(t));
+    engine
+        .jobs
+        .lock()
+        .published(t, u64::from(ring_index(engine.epoch, 0)) << 32 | 7, 1);
+    backend.complete(Ring::Gfx, 5);
+    backend.complete(Ring::Compute, 8);
+    assert_eq!(engine.progress(), Some([7, 8]));
+    let jobs = engine.jobs.lock();
+    assert!(jobs.retired(t));
+    assert!(!jobs.retired(other));
+    TestResult::Pass
+}
+kernel_test_in!(
+    "drivers/gpu/gfx11-submit",
+    gfx11_late_publication_merges_irq_and_stale_samples
+);
+
+fn gfx11_ready_context_emits_and_retires_its_own_ticket() -> TestResult {
+    use crate::amdgpu_cs::Submitter as _;
+    use core::task::{Context, Waker};
+    struct Gate(AtomicBool);
+    impl narf_filesystem::DrmFence for Gate {
+        fn is_signalled(&self) -> bool {
+            self.0.load(Ordering::Acquire)
+        }
+        fn wait(&self, _: u64) -> bool {
+            self.is_signalled()
+        }
+    }
+
+    const CARD: u32 = 0x9d31_a401;
+    const VA: u64 = 0xffff_8001_0007_0000;
+    let backend = Arc::new(FixtureBackend::new());
+    let driver = Navi31Submitter::register(CARD, config(Gfx11Die::Navi31), backend.clone());
+    let (_gem, vm, _handle) = client_space(CARD, VA, 0x2000);
+    driver.install_preamble(2).unwrap();
+    let a = Arc::new(Health::default());
+    let b = Arc::new(Health::default());
+    let gate = Arc::new(Gate(AtomicBool::new(false)));
+    let first = gfx_submission(7, VA);
+    let mut second = gfx_submission(8, VA);
+    second.user_fence_addr = Some(0xdddd_0000);
+    let engine: Arc<dyn crate::amdgpu_cs::Submitter> = driver.clone();
+    let receipt_a = vm
+        .entity_receipt(a.timeline(0, false), &a, &engine)
+        .unwrap();
+    let receipt_b = vm
+        .entity_receipt(b.timeline(0, false), &b, &engine)
+        .unwrap();
+    let dependency: Arc<dyn narf_filesystem::DrmFence> = gate.clone();
+    let blocked = run(driver.submit(&vm, &first, &a, core::slice::from_ref(&dependency))).unwrap();
+    receipt_a.record(blocked);
+    let independent = run(driver.submit(&vm, &second, &b, &[])).unwrap();
+    receipt_b.record(independent);
+    let predecessor = crate::amdgpu_cs::JobFence::on_timeline(
+        &engine,
+        CARD,
+        blocked,
+        vm.owner(),
+        Some(a.timeline(0, false)),
+    );
+    let dependent = run(driver.submit(
+        &vm,
+        &gfx_submission(9, VA),
+        &Arc::new(Health::default()),
+        &[predecessor],
+    ))
+    .unwrap();
+    let mut worker = core::pin::pin!(driver.clone().drain(0));
+    assert!(worker
+        .as_mut()
+        .poll(&mut Context::from_waker(Waker::noop()))
+        .is_pending());
+    assert!(!driver.scheduled(blocked) && driver.scheduled(independent));
+    assert!(!driver.retired(independent));
+    let words = backend.last_emitted(Ring::Gfx);
+    assert!(words
+        .windows(8)
+        .any(|p| p[0] == pm4::packet3(pm4::PACKET3_RELEASE_MEM, 6)
+            && p[3] == 0xdddd_0000
+            && p[5] == independent as u32));
+    backend.complete(Ring::Gfx, 1);
+    assert!(driver.retired(independent) && !driver.retired(blocked));
+    let receipts = vm.last_jobs();
+    assert!(receipts.contains(&blocked) && receipts.contains(&independent));
+    gate.0.store(true, Ordering::Release);
+    crate::amdgpu_fence_navi22::notify_all();
+    assert!(worker
+        .as_mut()
+        .poll(&mut Context::from_waker(Waker::noop()))
+        .is_pending());
+    assert!(driver.scheduled(blocked) && !driver.scheduled(dependent));
+    backend.complete(Ring::Gfx, 2);
+    assert!(driver.retired(blocked));
+    crate::amdgpu_fence_navi22::notify_all();
+    run(worker);
+    backend.complete(Ring::Gfx, 3);
+    assert!(driver.retired(dependent));
+    Navi31Submitter::unregister(CARD);
+    TestResult::Pass
+}
+kernel_test_in!(
+    "drivers/gpu/gfx11-submit",
+    gfx11_ready_context_emits_and_retires_its_own_ticket
 );

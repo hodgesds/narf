@@ -372,6 +372,8 @@ pub mod amdgpu_gfx12_shader;
 pub mod amdgpu_gfx12_topology;
 #[cfg(feature = "amdgpu")]
 pub mod amdgpu_gfx_firmware;
+#[cfg(feature = "amdgpu")]
+mod amdgpu_jobs;
 #[path = "amdgpu_gfx_navi22.rs"]
 #[cfg(feature = "amdgpu")]
 pub mod amdgpu_rdna2_gfx;

@@ -82,7 +82,6 @@
 extern crate alloc;
 
 use alloc::boxed::Box;
-use alloc::collections::VecDeque;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::future::Future;
@@ -752,281 +751,7 @@ pub trait RingBackend: Send + Sync {
 
 // ── Job ledger ─────────────────────────────────────────────────────
 
-/// Signal times kept: the latest jobs' (ticket, ns). Older jobs' fences
-/// fall back to the time a reader first saw them signalled.
-const SIGNAL_TIMES: usize = 256; // linux: n/a (NARF bound on recorded fence timestamps)
-
-/// API completion and physical retirement are separate on the native
-/// GFX11 queues. Only observed writebacks can retire memory; reset/loss
-/// errors wake clients while every unconfirmed resource remains
-/// quarantined. (Navi22's `amdgpu_navi22_jobs::Jobs`, cut to this
-/// submitter's two rings and no media engines.)
-///
-/// A job queued behind its dependencies has a scheduler ticket but no
-/// hardware fence yet: it can neither complete nor hang a ring until the
-/// drainer publishes it, and a job that fails before emission never
-/// retires (its ticket may pass the ring's completion watermark, but it
-/// never ran).
-struct Jobs {
-    epoch: u64,
-    completed: [u32; RING_IDS],
-    /// The highest scheduler ticket observed complete per ring id. Rings
-    /// complete in scheduler order, so a ticket at or below the watermark
-    /// is done even after it left `pending`.
-    done_ticket: [u32; RING_IDS],
-    terminal: Option<FsError>,
-    /// (scheduler ticket, hardware fence once emitted — `None` while the
-    /// job is queued — context health, VMID the job ran in; 0 when not
-    /// recorded).
-    pending: Vec<(u64, Option<u64>, Arc<Health>, u8)>,
-    /// Jobs a recovery failed while the submitter carried on, with their
-    /// hardware fence (`None` for a job that failed before emission, which
-    /// never ran) and their error, kept after they retire. Bounded: the
-    /// oldest entries go first.
-    failed: Vec<(u64, Option<u64>, FsError)>,
-    /// When each recently completed job was first seen complete
-    /// (`dma_fence_signal_timestamp` from `amdgpu_fence_process`), oldest
-    /// first, at most [`SIGNAL_TIMES`].
-    signalled_at: VecDeque<(u64, u64)>,
-}
-/// The ticket's ring id (the low four bits of its ring index).
-fn jobs_ring_id(ticket: u64) -> usize {
-    ((ticket >> 32) as u32 & 15) as usize
-}
-/// How many failed jobs keep their error after they retire.
-const FAILED_KEPT: usize = 64; // linux: n/a (NARF bound)
-impl Jobs {
-    fn new(epoch: u64) -> Self {
-        Self {
-            epoch,
-            completed: [0; RING_IDS],
-            done_ticket: [0; RING_IDS],
-            terminal: None,
-            pending: Vec::new(),
-            failed: Vec::new(),
-            signalled_at: VecDeque::new(),
-        }
-    }
-    /// Whether the job's hardware fence passed (or an older scheduler
-    /// ticket's completion already subsumed it: rings complete in
-    /// scheduler order, so the watermark answers for jobs that already
-    /// left `pending`). A queued job has no hardware fence and never
-    /// retires; a job that failed before emission never retires either,
-    /// however far the watermark advanced past its ticket; a ticket of
-    /// another epoch never retires here.
-    fn retired(&self, ticket: u64) -> bool {
-        let ring = (ticket >> 32) as u32;
-        if ring & !15 != ring_index(self.epoch, 0) {
-            return false;
-        }
-        if self
-            .failed
-            .iter()
-            .find(|(t, _, _)| *t == ticket)
-            .is_some_and(|(_, hw, _)| hw.is_none())
-        {
-            return false;
-        }
-        if self
-            .pending
-            .iter()
-            .find(|(t, _, _, _)| *t == ticket)
-            .is_some_and(|(_, hw, _, _)| hw.is_none())
-        {
-            return false;
-        }
-        let id = (ring & 15) as usize;
-        if (ticket as u32).wrapping_sub(self.done_ticket[id]) as i32 <= 0 {
-            return true;
-        }
-        self.hw(ticket).is_some_and(|hw| {
-            self.completed
-                .get(id)
-                .is_some_and(|&done| signaled(done, hw as u32))
-        })
-    }
-    /// The hardware fence of a queued-or-running job, if it was emitted.
-    fn hw(&self, ticket: u64) -> Option<u64> {
-        self.pending
-            .iter()
-            .find(|(t, _, _, _)| *t == ticket)
-            .and_then(|(_, hw, _, _)| *hw)
-    }
-    /// Each ring's last observed completed sequence: the per-ring fence
-    /// cache. Readers use it without touching the device; only a sample
-    /// that proves more (or a fresh `observe`) moves a ring forward.
-    fn completed(&self) -> [u32; RING_IDS] {
-        self.completed
-    }
-    /// `observe` for one ring only: adopt `seq` when it is at or past the
-    /// cached value (a stale sample never steps a ring back), retire that
-    /// ring's newly completed jobs and stamp their signal times. The other
-    /// ring's cached sequence — and its pending jobs — are untouched.
-    /// Queued jobs have no hardware fence yet and never complete here.
-    fn observe_ring(&mut self, ring: usize, seq: u32) {
-        if self.terminal.is_some() {
-            return;
-        }
-        let Some(done) = self.completed.get_mut(ring) else {
-            return;
-        };
-        if !signaled(seq, *done) {
-            return;
-        }
-        *done = seq;
-        let completed = self.completed;
-        let epoch = self.epoch;
-        let now = narf_time::wall::monotonic_ns().max(1);
-        let done_tickets: Vec<u64> = self
-            .pending
-            .iter()
-            .filter_map(|(ticket, hw, _, _)| match hw {
-                Some(hw) if jobs_ring_id(*ticket) == ring && job_done(epoch, completed, *hw) => {
-                    Some(*ticket)
-                }
-                _ => None,
-            })
-            .collect();
-        for ticket in &done_tickets {
-            let id = jobs_ring_id(*ticket);
-            self.done_ticket[id] = *ticket as u32;
-            if self.signalled_at.len() == SIGNAL_TIMES {
-                self.signalled_at.pop_front();
-            }
-            self.signalled_at.push_back((*ticket, now));
-        }
-        self.pending
-            .retain(|(ticket, _, _, _)| !done_tickets.contains(ticket));
-    }
-    fn observe(&mut self, completed: [u32; RING_IDS]) {
-        if self.terminal.is_some() {
-            return;
-        }
-        self.completed = completed;
-        let epoch = self.epoch;
-        // amdgpu_fence_process: every job this sample completes signals now.
-        // Queued jobs have no hardware fence yet and never complete here.
-        let now = narf_time::wall::monotonic_ns().max(1);
-        let done: Vec<u64> = self
-            .pending
-            .iter()
-            .filter_map(|(ticket, hw, _, _)| match hw {
-                Some(hw) if job_done(epoch, completed, *hw) => Some(*ticket),
-                _ => None,
-            })
-            .collect();
-        for ticket in &done {
-            let id = jobs_ring_id(*ticket);
-            self.done_ticket[id] = *ticket as u32;
-            if self.signalled_at.len() == SIGNAL_TIMES {
-                self.signalled_at.pop_front();
-            }
-            self.signalled_at.push_back((*ticket, now));
-        }
-        self.pending
-            .retain(|(ticket, _, _, _)| !done.contains(ticket));
-    }
-    /// A job queued behind its dependencies, before its hardware fence
-    /// exists: its scheduler ticket is already handed out, so waiters and
-    /// the hang detector must find it, but nothing may treat it as running.
-    fn queued(&mut self, ticket: u64, health: &Arc<Health>) {
-        self.pending.push((ticket, None, health.clone(), 0));
-    }
-    /// The queued job was emitted with hardware fence `hw` on VMID `vmid`.
-    fn published(&mut self, ticket: u64, hw: u64, vmid: u8) {
-        if let Some(entry) = self.pending.iter_mut().find(|(t, _, _, _)| *t == ticket) {
-            entry.1 = Some(hw);
-            entry.3 = vmid;
-        }
-    }
-    /// A queued job failed before emission (its dependencies never
-    /// signalled, or its context died): record the error and drop the
-    /// ledger entry, so no later sample treats it as a running job. The
-    /// entry keeps no hardware fence, so it never retires — but note the
-    /// bound: once `FAILED_KEPT` later failures evict it, the watermark
-    /// may retire it, and a user-fence hold still deferred for it would
-    /// then be written. That needs a failed job with a user fence followed
-    /// by that many later failures; the client already knows it failed
-    /// from `WAIT_CS`.
-    fn fail_queued(&mut self, ticket: u64, error: FsError) {
-        self.pending.retain(|(t, _, _, _)| *t != ticket);
-        if self.failed.len() == FAILED_KEPT {
-            self.failed.remove(0);
-        }
-        self.failed.push((ticket, None, error));
-    }
-    /// The oldest unfinished RUNNING job on `ring` (the one a timeout
-    /// blames) and its VMID. Queued jobs have no hardware fence and cannot
-    /// hang a ring. Consumed by the future hang-watchdog lane.
-    #[allow(dead_code)]
-    fn oldest(&self, ring: usize) -> Option<(u64, u8)> {
-        self.pending
-            .iter()
-            .find(|(ticket, hw, _, _)| hw.is_some() && jobs_ring_id(*ticket) == ring)
-            .map(|(ticket, _, _, vmid)| (*ticket, *vmid))
-    }
-    fn finish(&mut self, error: FsError) {
-        if self.terminal.is_none() || error == FsError::NoDevice {
-            self.terminal = Some(error);
-        }
-        for (_, _, health, _) in &self.pending {
-            health.mark_canceled();
-        }
-    }
-    fn submission_error(&self, health: &Health) -> Option<FsError> {
-        match (health.error(), self.terminal) {
-            // Device loss cancels pending contexts, but that bookkeeping
-            // must not hide the device's terminal error on their next job.
-            (Some(FsError::Canceled), Some(FsError::NoDevice)) => Some(FsError::NoDevice),
-            (context, terminal) => context.or(terminal),
-        }
-    }
-    /// A job on `ring` hung: the oldest job's context is guilty, every
-    /// other job is abandoned (`-ECANCELED`). A watchdog lane calls this;
-    /// there is no recovery owner yet, so the terminal error stands until
-    /// the platform lane registers a new submitter.
-    #[allow(dead_code)]
-    fn hang(&mut self, ring: usize) {
-        if self.terminal.is_none() {
-            if let Some((_, _, health, _)) = self
-                .pending
-                .iter()
-                .find(|(t, hw, _, _)| hw.is_some() && jobs_ring_id(*t) == ring)
-            {
-                health.mark_guilty();
-            }
-            self.finish(FsError::Canceled);
-        }
-    }
-    /// When job `ticket` was seen complete (`Submitter::signal_time`).
-    fn signal_time(&self, ticket: u64) -> Option<u64> {
-        self.signalled_at
-            .iter()
-            .rev()
-            .find(|(done, _)| *done == ticket)
-            .map(|&(_, at)| at)
-    }
-    fn error(&self, ticket: u64) -> Option<FsError> {
-        if let Some(&(_, _, error)) = self.failed.iter().find(|(t, _, _)| *t == ticket) {
-            return Some(error);
-        }
-        if self.retired(ticket) {
-            return None;
-        }
-        self.terminal.map(|error| {
-            if error == FsError::Canceled {
-                self.pending
-                    .iter()
-                    .find(|(t, _, _, _)| *t == ticket)
-                    .and_then(|(_, _, h, _)| h.error())
-                    .unwrap_or(error)
-            } else {
-                error
-            }
-        })
-    }
-}
-
+use crate::amdgpu_jobs::{record_progress, ring_id as jobs_ring_id, Jobs};
 // ── Submitter ──────────────────────────────────────────────────────
 
 /// Client VMIDs the GMC owner lends for client work: 1–7 on GFX11
@@ -1064,10 +789,7 @@ pub struct SubmitterConfig {
     pub gc: Option<GcInfo>,
 }
 
-/// The ticket ring index of ring `id` in recovery epoch `epoch`.
-pub const fn ring_index(epoch: u64, id: usize) -> u32 {
-    ((epoch as u32 & 0x07ff_ffff) << 4) | id as u32
-}
+pub use crate::amdgpu_jobs::ring_index;
 /// Whether `ticket` completed, given each ring's completed sequence in
 /// `epoch`. Tickets of another epoch were abandoned by a recovery.
 pub fn job_done(epoch: u64, completed: [u32; RING_IDS], ticket: u64) -> bool {
@@ -1150,17 +872,9 @@ pub struct Navi31Submitter {
     rings: [IrqSafeSpinLock<RingState>; RING_IDS],
     inv_engines: [u32; RING_IDS],
     admission: [crate::amdgpu_admission::Queue; RING_IDS],
-    /// Scheduler sequences per ring id, handed out at queue time. A ticket
-    /// is not a hardware fence: the drainer allocates the hardware fence
-    /// when it emits the job.
-    tickets: IrqSafeSpinLock<[u32; RING_IDS]>,
-    /// Per-ring FIFO of jobs waiting to emit. One drainer per ring serves
-    /// its queue in order; `submit` only enqueues.
+    /// One hardware emitter per ring selects ready context heads.
     queues: [crate::amdgpu_cs::SubmitQueue; RING_IDS],
-    jobs: IrqSafeSpinLock<Jobs>,
-    /// Tickets whose user fence the ring wrote at emit time (see
-    /// `amdgpu_cs::WrittenUserFences`).
-    written: crate::amdgpu_cs::WrittenUserFences,
+    jobs: IrqSafeSpinLock<Jobs<RING_IDS>>,
     /// `amdgpu_fence_navi22::change_sequence()` at the last full sample,
     /// and the monotonic instant of that sample: `progress()` returns the
     /// cached per-ring sequences without touching the device while neither
@@ -1195,6 +909,9 @@ fn current() -> Option<Arc<Navi31Submitter>> {
 pub(crate) fn abandon(error: FsError) {
     if let Some(submitter) = current() {
         submitter.jobs.lock().finish(error);
+        for queue in &submitter.queues {
+            queue.close(error);
+        }
     }
 }
 
@@ -1213,8 +930,8 @@ struct Emit<'a> {
     context: u64,
     ibs: &'a [Ib],
     /// Ring-written user fence: the client's fence slot and this ring's
-    /// ticket index (`None`: CPU fallback on retire).
-    user_fence: Option<(u64, u32)>,
+    /// scheduler ticket (`None`: CPU fallback on retire).
+    user_fence: Option<(u64, u64)>,
 }
 
 impl Navi31Submitter {
@@ -1254,10 +971,8 @@ impl Navi31Submitter {
                 crate::amdgpu_admission::Queue::new(),
                 crate::amdgpu_admission::Queue::new(),
             ],
-            tickets: IrqSafeSpinLock::new([0; RING_IDS]),
             queues: [const { crate::amdgpu_cs::SubmitQueue::new() }; RING_IDS],
             jobs: IrqSafeSpinLock::new(Jobs::new(epoch)),
-            written: crate::amdgpu_cs::WrittenUserFences::new(),
             last_change: core::sync::atomic::AtomicU64::new(0),
             sampled_at: core::sync::atomic::AtomicU64::new(0),
             workload: IrqSafeSpinLock::new(crate::amdgpu_workload_profile::WorkloadProfile::new()),
@@ -1295,7 +1010,10 @@ impl Navi31Submitter {
         if !self.preamble_installed() {
             return Err(Error::Invalid);
         }
-        self.sample().ok_or(Error::NoDevice)?;
+        self.sample(|ring| self.backend.completed(ring))
+            .ok_or(Error::NoDevice)?;
+        self.sample(|ring| self.backend.vm_completed(ring))
+            .ok_or(Error::NoDevice)?;
         *CURRENT.lock() = Some(Arc::downgrade(self));
         crate::amdgpu_cs::register_submitter(self.card, self.clone());
         Ok(())
@@ -1308,6 +1026,9 @@ impl Navi31Submitter {
             let _ = submitter.progress();
             submitter.backend.withdraw();
             submitter.jobs.lock().finish(FsError::NoDevice);
+            for queue in &submitter.queues {
+                queue.close(FsError::NoDevice);
+            }
         }
     }
 
@@ -1330,7 +1051,7 @@ impl Navi31Submitter {
         if self.die != Gfx11Die::Navi31 {
             return;
         }
-        if self.workload.lock().begin_use() != BeginUse::SendAndWatch {
+        if self.workload.lock().begin_use(narf_time::monotonic_ns()) != BeginUse::SendAndWatch {
             return;
         }
         match send_workload_mask(FULLSCREEN_3D_MASK).await {
@@ -1357,14 +1078,10 @@ impl Navi31Submitter {
     /// quarantined, never retiring, and the watch must still reach
     /// the clear instead of re-arming forever.
     fn gfx_job_pending(&self) -> bool {
-        if self.progress().is_none() {
+        if !self.jobs.lock().has_pending(0) {
             return false;
         }
-        self.jobs
-            .lock()
-            .pending
-            .iter()
-            .any(|(ticket, _, _, _)| jobs_ring_id(*ticket) == 0)
+        self.progress_ring(0).is_some() && self.jobs.lock().has_pending(0)
     }
     /// One bounded hang watcher for a published native queue lifetime.
     /// It observes normal writebacks first; a timeout wakes clients with
@@ -1503,36 +1220,19 @@ impl Navi31Submitter {
         if self.last_change.load(Ordering::Acquire) == changed
             && now.saturating_sub(self.sampled_at.load(Ordering::Acquire)) < SAMPLE_MAX_AGE_NS
         {
-            let completed = self.jobs.lock().completed();
-            self.jobs.lock().observe(completed);
-            // As below: the ledger translates each scheduler ticket to its
-            // hardware fence before its held memory may retire.
-            crate::amdgpu_cs::retire(self.card, &|t| self.jobs.lock().retired(t));
-            return Some(completed);
+            return record_progress(&self.jobs, self.card, |_| {});
         }
-        let (completed, _) = match self.sample() {
+        let completed = match self.sample(|ring| self.backend.completed(ring)) {
             Some(sample) => sample,
             None => {
                 self.jobs.lock().finish(FsError::NoDevice);
                 return None;
             }
         };
+        let merged = record_progress(&self.jobs, self.card, |jobs| jobs.observe(completed))?;
         self.last_change.store(changed, Ordering::Release);
-        self.sampled_at
-            .store(narf_time::monotonic_ns(), Ordering::Release);
-        {
-            let mut jobs = self.jobs.lock();
-            if jobs.terminal.is_some() {
-                return None;
-            }
-            jobs.observe(completed);
-        }
-        // Tickets are scheduler sequences, not hardware fences: the
-        // ledger translates each one before deciding its held memory may
-        // retire. Comparing a scheduler ticket with the hardware
-        // completions would free a queued job's user fence before it ran.
-        crate::amdgpu_cs::retire(self.card, &|t| self.jobs.lock().retired(t));
-        Some(completed)
+        self.sampled_at.store(now, Ordering::Release);
+        Some(merged)
     }
 
     /// One ring's completed sequence, sampled and adopted into the cache.
@@ -1540,7 +1240,7 @@ impl Navi31Submitter {
     /// with `NoDevice`) or the submitter is already terminal: the caller
     /// still checks the ledger first, so a terminal error is not masked.
     fn progress_ring(&self, id: usize) -> Option<u32> {
-        if self.jobs.lock().terminal.is_some() {
+        if id >= RING_IDS || self.jobs.lock().terminal.is_some() {
             return None;
         }
         let ring = if id == 0 { Ring::Gfx } else { Ring::Compute };
@@ -1553,39 +1253,18 @@ impl Navi31Submitter {
             self.jobs.lock().finish(FsError::NoDevice);
             return None;
         };
-        let completed = {
-            let mut jobs = self.jobs.lock();
-            if jobs.terminal.is_some() {
-                return None;
-            }
-            jobs.observe_ring(id, seq);
-            jobs.completed()
-        };
-        // Tickets are scheduler sequences, not hardware fences: retire
-        // through the ledger, which translates each one (a queued job has
-        // no hardware fence and never retires here).
-        crate::amdgpu_cs::retire(self.card, &|t| self.jobs.lock().retired(t));
-        Some(completed[id])
+        record_progress(&self.jobs, self.card, |jobs| jobs.observe_ring(id, seq)).map(|c| c[id])
     }
 
-    /// Sample both rings' fence writebacks (job + VM-programming).
-    /// `None` when a provisioned ring stopped answering.
-    fn sample(&self) -> Option<([u32; RING_IDS], [u32; RING_IDS])> {
+    /// Sample one type of writeback on the provisioned rings.
+    fn sample(&self, read: impl Fn(Ring) -> Option<u32>) -> Option<[u32; RING_IDS]> {
         let mut completed = [0; RING_IDS];
-        let mut vm_completed = [0; RING_IDS];
-        for (id, ring) in [Ring::Gfx, Ring::Compute].iter().enumerate() {
-            if self.backend.fence_address(*ring).is_some() {
-                completed[id] = self.backend.completed(*ring)?;
-                vm_completed[id] = self.backend.vm_completed(*ring)?;
+        for (id, ring) in [Ring::Gfx, Ring::Compute].into_iter().enumerate() {
+            if self.backend.fence_address(ring).is_some() {
+                completed[id] = read(ring)?;
             }
         }
-        Some((completed, vm_completed))
-    }
-
-    /// Every ring's VM-programming completed sequence. `None` when the
-    /// device stopped answering.
-    fn vm_progress(&self) -> Option<[u32; RING_IDS]> {
-        self.sample().map(|(_, vm)| vm)
+        Some(completed)
     }
 
     /// Park until the next fence notify or `POLL_NS` elapses, whichever is
@@ -1603,23 +1282,19 @@ impl Navi31Submitter {
         if (ticket >> 32) as u32 & !15 != ring_index(self.epoch, 0) {
             return Ok(true);
         }
+        let ring = jobs_ring_id(ticket);
         loop {
             let observed = crate::amdgpu_fence_navi22::change_sequence();
-            if let Some(error) = self.jobs.lock().error(ticket) {
-                return Err(error);
+            if let Some(result) = self.jobs.lock().ticket_result(ticket) {
+                return result;
             }
-            if self.jobs.lock().retired(ticket) {
-                return Ok(true);
+            // A queued ticket has no hardware sequence yet. Publication
+            // reconciles it against writeback even if the IRQ arrived first.
+            let progress = self.progress_ring(ring);
+            if let Some(result) = self.jobs.lock().ticket_result(ticket) {
+                return result;
             }
-            let completed = self.progress().ok_or(FsError::NoDevice)?;
-            // A queued job has no hardware fence yet: wait for the drainer
-            // to publish it (or fail it) rather than comparing its
-            // scheduler ticket with hardware sequences.
-            if let Some(hw) = self.jobs.lock().hw(ticket) {
-                if job_done(self.epoch, completed, hw) {
-                    return Ok(true);
-                }
-            }
+            progress.ok_or(FsError::NoDevice)?;
             if narf_time::monotonic_ns() >= deadline_ns {
                 return Ok(false);
             }
@@ -1691,9 +1366,7 @@ impl Navi31Submitter {
             ibs: job.ibs,
             fence,
             seq,
-            user_fence: job
-                .user_fence
-                .map(|(address, index)| (address, (u64::from(index) << 32) | u64::from(seq))),
+            user_fence: job.user_fence,
         };
         let words = encode_cp(&self.layout, &self.hub, &frame)?;
         self.backend.emit(ring, &words)?;
@@ -1701,31 +1374,12 @@ impl Navi31Submitter {
         state.context = job.context;
         Ok(seq)
     }
-    /// The next scheduler ticket on ring `id` (sequence 0 is never handed
-    /// out, so a zero sequence stays "no job").
-    fn alloc_ticket(&self, id: usize) -> u64 {
-        let mut tickets = self.tickets.lock();
-        let seq = tickets[id].wrapping_add(1).max(1);
-        tickets[id] = seq;
-        u64::from(ring_index(self.epoch, id)) << 32 | u64::from(seq)
-    }
-    /// Serve ring `id`'s queue until it empties: wait for each job's
-    /// dependencies (bounded), emit it, record its hardware fence; a job
-    /// whose dependencies never signal, or whose context died, fails with
-    /// its error and the ring moves on.
+    /// Emit eligible entity heads and record their hardware fences.
     async fn drain(self: Arc<Self>, id: usize) {
         loop {
-            let Some(popped) = self.queues[id].pop() else {
-                if self.queues[id].stand_down() {
-                    return;
-                }
-                continue;
+            let Some((guard, ready)) = self.queues[id].next(self.card).await else {
+                return;
             };
-            // The popped job is owned by this drainer until it emits or
-            // fails: if this future is dropped while parked on a
-            // dependency or a busy backend, the guard puts the job back
-            // at the head of its ring's queue instead of losing it.
-            let guard = crate::amdgpu_cs::RequeueOnDrop::new(&self.queues[id], popped);
             let job = guard.job();
             if job.health.reset_epoch() != crate::amdgpu_ctx::recoveries() {
                 job.health.mark_canceled();
@@ -1734,16 +1388,14 @@ impl Navi31Submitter {
                 guard.disarm();
                 continue;
             }
-            if let Some(error) = self.jobs.lock().submission_error(&job.health) {
+            let error = self.jobs.lock().submission_error(&job.health);
+            if let Some(error) = error {
                 let ticket = job.ticket;
                 self.jobs.lock().fail_queued(ticket, error);
                 guard.disarm();
                 continue;
             }
-            if let Err(error) =
-                crate::amdgpu_cs::wait_deps(self.card, &job.deps, crate::amdgpu_cs::dep_deadline())
-                    .await
-            {
+            if let Err(error) = ready {
                 let ticket = job.ticket;
                 self.jobs.lock().fail_queued(ticket, error);
                 guard.disarm();
@@ -1795,6 +1447,7 @@ impl Navi31Submitter {
         if !self.preamble.load(Ordering::Acquire) {
             return Err(FsError::InvalidData);
         }
+        self.jobs.lock().prepare_emit(id)?;
         let ibs: Vec<Ib> = submission.ibs.iter().map(Ib::from).collect();
         let page_table_base = vm.root_pde().ok_or(FsError::InvalidData)?;
         let pasid = vm.pasid().ok_or(FsError::NoSpace)?;
@@ -1806,9 +1459,8 @@ impl Navi31Submitter {
         // slot is 8-byte aligned (a 64-bit RELEASE_MEM needs it);
         // otherwise the CPU fallback writes on retire.
         let user_fence = submission
-            .user_fence_addr
-            .filter(|&address| address % 8 == 0)
-            .map(|address| (address, index));
+            .aligned_user_fence()
+            .map(|address| (address, job.ticket));
         loop {
             let observed = crate::amdgpu_fence_navi22::change_sequence();
             // The admission permit is held only around one emit
@@ -1822,16 +1474,21 @@ impl Navi31Submitter {
                 return Err(error);
             }
             let completed = self.progress().ok_or(FsError::NoDevice)?;
-            let vm_completed = self.vm_progress().ok_or(FsError::NoDevice)?;
-            let epoch = self.epoch;
-            let done = |t: u64| {
-                if t & (1 << 63) != 0 {
-                    job_done(epoch, vm_completed, t & !(1 << 63))
-                } else {
-                    job_done(epoch, completed, t)
-                }
+            let cached = self.vmids.lock().grab_from_completed(request, &completed);
+            let grant = if cached.is_some() {
+                cached
+            } else {
+                let vm_completed = self
+                    .sample(|ring| self.backend.vm_completed(ring))
+                    .ok_or(FsError::NoDevice)?;
+                self.vmids.lock().grab(request, &|ticket| {
+                    if ticket & (1 << 63) != 0 {
+                        job_done(self.epoch, vm_completed, ticket & !(1 << 63))
+                    } else {
+                        job_done(self.epoch, completed, ticket)
+                    }
+                })
             };
-            let grant = self.vmids.lock().grab(request, &done);
             let Some(grant) = grant else {
                 // amdgpu_vmid_grab_idle: every client VMID still has
                 // an unfinished job; wait without holding anything.
@@ -1865,9 +1522,6 @@ impl Navi31Submitter {
                     self.vmids
                         .lock()
                         .commit_with_flush(request, grant, ticket, ticket | (1 << 63));
-                    if user_fence.is_some() {
-                        self.written.note(ticket);
-                    }
                     self.jobs.lock().published(job.ticket, ticket, grant.vmid);
                     break;
                 }
@@ -1929,26 +1583,26 @@ async fn send_workload_mask(mask: u32) -> Result<(), crate::amdgpu_smu_navi31::E
 /// held across an await, so the watch future stays `'static`.
 async fn workload_idle_watch(epoch: u64) {
     use crate::amdgpu_workload_profile::{
-        ClearOutcome, ClearStep, CLEAR_MASK, FULLSCREEN_3D_MASK, IDLE_TIMEOUT_MS,
+        ClearOutcome, ClearStep, CLEAR_MASK, FULLSCREEN_3D_MASK, IDLE_TIMEOUT_NS,
     };
+    let mut delay_ns = IDLE_TIMEOUT_NS;
     loop {
-        narf_time::SleepUntil::new(narf_time::Deadline::after_ms(IDLE_TIMEOUT_MS).as_instant())
-            .await;
+        narf_time::SleepUntil::new(narf_time::Deadline::after_ns(delay_ns).as_instant()).await;
+        delay_ns = IDLE_TIMEOUT_NS;
         let Some(submitter) = current().filter(|s| s.epoch == epoch) else {
             return;
         };
-        if submitter.gfx_job_pending() {
-            // A GFX fence is still emitted (or the job is queued
-            // behind its dependencies): Linux re-arms instead of
-            // clearing the profile under a running job. The state
-            // machine is untouched, so the generation check on the
-            // eventual clear still catches a submission that arrived
-            // meanwhile.
-            continue;
-        }
-        let step = submitter.workload.lock().begin_clear();
+        let step = submitter
+            .workload
+            .lock()
+            .begin_clear(narf_time::monotonic_ns());
         let generation = match step {
             ClearStep::Done => return,
+            ClearStep::Wait(remaining) => {
+                delay_ns = remaining;
+                continue;
+            }
+            ClearStep::Send(_) if submitter.gfx_job_pending() => continue,
             ClearStep::Send(generation) => generation,
         };
         drop(submitter);
@@ -2015,30 +1669,21 @@ impl crate::amdgpu_cs::Submitter for Navi31Submitter {
             _ => 0,
         }
     }
+    fn scheduled(&self, ticket: u64) -> bool {
+        let jobs = self.jobs.lock();
+        jobs.hw(ticket).is_some() || jobs.retired(ticket) || jobs.error(ticket).is_some()
+    }
     fn signalled(&self, ticket: u64) -> bool {
         // A ticket of another recovery epoch was abandoned by that
         // recovery; report done so waiters cannot wedge.
         if (ticket >> 32) as u32 & !15 != ring_index(self.epoch, 0) {
             return true;
         }
-        // A vanished device makes no more progress; report done so waiters
-        // cannot wedge.
-        if self.progress().is_none() {
+        if self.jobs.lock().ticket_result(ticket).is_some() {
             return true;
         }
-        if self.jobs.lock().retired(ticket) || self.jobs.lock().error(ticket).is_some() {
-            return true;
-        }
-        // Not proven by the cache: `progress()` serves a snapshot up to
-        // SAMPLE_MAX_AGE_NS old, invalidated only by a fence IRQ, so a
-        // fence completed — or a device gone dark — since the last sample
-        // is invisible to a one-shot query. Sample only this ticket's
-        // ring before answering false, as `retired` already does (and as
-        // Navi48's `signalled` does).
-        let id = jobs_ring_id(ticket);
-        let _ = self.progress_ring(id);
-        let jobs = self.jobs.lock();
-        jobs.retired(ticket) || jobs.error(ticket).is_some()
+        self.progress_ring(jobs_ring_id(ticket)).is_none()
+            || self.jobs.lock().ticket_result(ticket).is_some()
     }
     fn retired(&self, ticket: u64) -> bool {
         if self.jobs.lock().retired(ticket) {
@@ -2059,8 +1704,8 @@ impl crate::amdgpu_cs::Submitter for Navi31Submitter {
     fn signal_time(&self, ticket: u64) -> Option<u64> {
         self.jobs.lock().signal_time(ticket)
     }
-    fn user_fence_written(&self, ticket: u64) -> bool {
-        self.written.written(ticket)
+    fn writes_user_fence(&self, submission: &crate::amdgpu_cs::Submission) -> bool {
+        submission.aligned_user_fence().is_some()
     }
     fn submit<'a>(
         &'a self,
@@ -2091,35 +1736,34 @@ impl crate::amdgpu_cs::Submitter for Navi31Submitter {
                 // watch. Compute submissions never touch the profile.
                 self.begin_gfx_workload().await;
             }
-            let ticket = self.alloc_ticket(id);
-            self.jobs.lock().queued(ticket, health);
-            let deps = crate::amdgpu_cs::elide_ordered_deps(self.card, ticket, deps.to_vec());
+            let ticket = self.jobs.lock().reserve(id, health)?;
+            let deps = crate::amdgpu_cs::elide_ordered_deps(
+                health.timeline((ticket >> 32) as u32, false),
+                ticket,
+                deps.to_vec(),
+            );
             let job = crate::amdgpu_cs::QueuedJob {
+                order: None,
                 vm: vm.clone(),
                 submission: submission.clone(),
                 health: health.clone(),
                 deps,
                 ticket,
             };
-            if self.queues[id].push(job) {
-                let Some(this) = CURRENT.lock().as_ref().and_then(alloc::sync::Weak::upgrade)
-                else {
-                    self.jobs.lock().fail_queued(ticket, FsError::NoDevice);
-                    return Err(FsError::NoDevice);
-                };
-                if this.epoch != self.epoch {
-                    // A recovery replaced this submitter between the queue
-                    // and the spawn: the new submitter owns a different
-                    // queue, so fail the job here instead of stranding it.
-                    self.jobs.lock().fail_queued(ticket, FsError::NoDevice);
-                    return Err(FsError::NoDevice);
-                }
-                narf_scheduler::spawn(this.drain(id));
+            let worker = self.queues[id]
+                .enqueue(job, || current().filter(|s| s.epoch == self.epoch))
+                .inspect_err(|_| self.jobs.lock().discard_reservation(ticket))?;
+            if let Some(this) = worker {
+                narf_scheduler::spawn(crate::amdgpu_cs::serve_queue(
+                    this,
+                    move |s| &s.queues[id],
+                    move |s| s.drain(id),
+                ));
             }
             // Wake the platform service loop (and any fence waiter) now
             // instead of at its next idle tick: new work is the event it
             // samples IH/fence state for.
-            crate::amdgpu_fence_navi22::notify_all();
+            crate::amdgpu_fence_navi22::notify_change();
             Ok(ticket)
         })
     }

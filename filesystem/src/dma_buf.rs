@@ -199,6 +199,13 @@ impl DmaResvSnapshot<'_> {
             .iter()
             .any(|(entry, done)| !done && entry.usage <= usage)
     }
+    /// Pending fences at the requested usage when this snapshot was sampled.
+    pub fn pending(&self, usage: DmaResvUsage) -> impl Iterator<Item = &Arc<dyn DrmFence>> {
+        self.entries
+            .iter()
+            .filter(move |(entry, done)| !done && entry.usage <= usage)
+            .map(|(entry, _)| &entry.fence.fence)
+    }
     /// Check under the exporter admission lock before CPU access or an
     /// implicit GPU admission. All exporter mutation paths must share it.
     pub fn is_current(&self) -> bool {
@@ -514,7 +521,11 @@ pub fn dma_buf_ioctl(
                 if fence.is_signalled() {
                     continue;
                 }
-                if ctx.restart_after(WAIT_REPOLL_NS) {
+                if ctx.restart_on(WAIT_REPOLL_NS, &mut || {
+                    fence
+                        .clone()
+                        .completion_hint(narf_time::monotonic_ns().saturating_add(WAIT_REPOLL_NS))
+                }) {
                     return Err(FsError::WouldBlock);
                 }
                 // No executor to park on: only an in-kernel caller (the

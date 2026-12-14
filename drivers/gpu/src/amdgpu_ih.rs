@@ -52,6 +52,84 @@ extern crate alloc;
 
 use alloc::vec::Vec;
 
+/// One task drains a routed IH for all its sources. NARF's bounded,
+/// task-context IH drain comes from drivers/gpu/src/amdgpu_ih_navi22.rs
+/// (hodgesds/narf, 9bc5601ec). An IRQ only sets a bit and wakes its owner.
+pub(crate) struct DrainWake(narf_lib::sync::IrqSafeSpinLock<DrainState>);
+
+struct DrainState {
+    generation: u64,
+    pending: bool,
+    waker: Option<core::task::Waker>,
+}
+
+impl DrainWake {
+    pub(crate) fn new() -> Self {
+        Self(narf_lib::sync::IrqSafeSpinLock::new(DrainState {
+            generation: 0,
+            pending: false,
+            waker: None,
+        }))
+    }
+
+    /// Retire the previous route, even if disable and rearm both happen
+    /// before its worker next runs. The new worker samples once at startup
+    /// to cover interrupts delivered before it installed its waker.
+    pub(crate) fn reset(&self) -> u64 {
+        let (generation, old) = {
+            let mut state = self.0.lock();
+            state.generation = state.generation.wrapping_add(1);
+            state.pending = true;
+            (state.generation, state.waker.take())
+        };
+        if let Some(waker) = old {
+            waker.wake();
+        }
+        generation
+    }
+
+    /// IRQ context. Borrow the waker so its allocation cannot be freed here.
+    pub(crate) fn request(&self) {
+        let mut state = self.0.lock();
+        if !state.pending {
+            state.pending = true;
+            if let Some(waker) = &state.waker {
+                waker.wake_by_ref();
+            }
+        }
+    }
+
+    pub(crate) async fn serve(&self, generation: u64, mut drain: impl FnMut() -> bool) {
+        core::future::poll_fn(|cx| {
+            use core::task::Poll;
+            {
+                let mut state = self.0.lock();
+                if state.generation != generation {
+                    return Poll::Ready(());
+                }
+                if !state
+                    .waker
+                    .as_ref()
+                    .is_some_and(|w| w.will_wake(cx.waker()))
+                {
+                    state.waker = Some(cx.waker().clone());
+                }
+                if !core::mem::take(&mut state.pending) {
+                    return Poll::Pending;
+                }
+            }
+            // Exactly one bounded drain per poll. A racing IRQ or a drain
+            // that exhausted its budget already requested the next poll.
+            if drain() {
+                Poll::Pending
+            } else {
+                Poll::Ready(())
+            }
+        })
+        .await;
+    }
+}
+
 // ── IH register offsets (dword-indexed; multiply by 4 for byte) ────
 //
 // Values from oss/osssys_4_0_offset.h. Relative to the IH IP-block

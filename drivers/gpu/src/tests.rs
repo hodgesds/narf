@@ -14869,7 +14869,7 @@ fn smoke_amdgpu_cs_submits_through_a_card_submitter() -> TestResult {
         let writer = u64::from_le_bytes(c.req[0..8].try_into().unwrap());
         let own = resv.fences(use_read);
         if own.len() != 1
-            || own[0].context() != Some(u64::from(card) << 32)
+            || own[0].context() != Some(ctx.health(ctx_id).unwrap().timeline(0, false))
             || own[0].seqno() != writer
         {
             return Some("the job is the buffer's writer");

@@ -25,6 +25,58 @@ impl DrmFence for Fence {
         self.is_signalled().then_some(987654321)
     }
 }
+/// Poll and epoll arm a single shared file watch. Mixed leaves, including a
+/// failed native fence, become readable only after the last leaf is terminal.
+fn sync_file_completion_watch_publishes_after_all_leaves() -> TestResult {
+    use core::future::Future;
+    use core::task::{Context, Waker};
+    use narf_lib::readiness::Readiness;
+    let a = Arc::new(Fence(AtomicI32::new(0)));
+    let b = Arc::new(Fence(AtomicI32::new(0)));
+    let file = DrmSyncFile::from_singleton(alloc::vec![a.clone(), b.clone()]);
+    let cell = Arc::new(Readiness::new(0));
+    let mut watch = core::pin::pin!(DrmSyncFile::watch_completion(
+        Arc::downgrade(&cell),
+        file.points.iter().map(SyncPoint::fork).collect()
+    ));
+    let mut cx = Context::from_waker(Waker::noop());
+    assert!(watch.as_mut().poll(&mut cx).is_pending());
+    a.0.store(-5, Ordering::Release);
+    assert!(cell
+        .arm(91, narf_filesystem::POLL_IN, cx.waker())
+        .is_pending());
+    b.0.store(1, Ordering::Release);
+    // The fixture fences support the timer fallback only.
+    narf_scheduler::block_on_spin(watch);
+    assert!(cell
+        .arm(91, narf_filesystem::POLL_IN, cx.waker())
+        .is_ready());
+    assert_eq!(file.fence_status(), -5);
+    TestResult::Pass
+}
+kernel_test_in!(
+    "drivers/gpu/drm-sync",
+    sync_file_completion_watch_publishes_after_all_leaves
+);
+
+fn drm_eventfd_kernel_signals_saturate_and_wake() -> TestResult {
+    use narf_filesystem::{FileOps, POLL_ERR, POLL_IN, POLL_OUT};
+    let ev = crate::io_mux::EventFd::new(u64::MAX - 1, 0);
+    assert_eq!(ev.write_now(&1u64.to_ne_bytes()), Err(FsError::WouldBlock));
+    assert!(ev.signal_eventfd());
+    assert!(ev.signal_eventfd());
+    assert_eq!(ev.poll_readiness(), POLL_IN | POLL_ERR);
+    let mut counter = [0; 8];
+    assert_eq!(ev.read_now(&mut counter), Ok(8));
+    assert_eq!(u64::from_ne_bytes(counter), u64::MAX);
+    assert_eq!(ev.poll_readiness(), POLL_OUT);
+    TestResult::Pass
+}
+kernel_test_in!(
+    "drivers/gpu/drm-sync",
+    drm_eventfd_kernel_signals_saturate_and_wake
+);
+
 struct Memory(IrqSafeSpinLock<[u8; 512]>);
 impl Memory {
     fn new() -> Self {

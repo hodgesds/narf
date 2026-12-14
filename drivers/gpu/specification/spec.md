@@ -44,6 +44,29 @@ infrastructure (Phase B).
 
 ## 3. Public interface
 
+Native AMD scheduler fences expose cancellable progress notifications for
+DRM timeline waits, KMS input fences and imported or exported sync files.
+A waiting syncobj subscribes to the current payload under its publication
+lock. Replacement wakes its waiters after lock release. Point-indexed eventfd registrations attach to the published fence.
+Availability signals directly. Completion follows the captured fence across
+reset or replacement. WAIT_ANY arms all pending points. WAIT_ALL can park on
+one missing point at a time. Both retain a bounded retry for foreign fences.
+
+On RDNA2 and Navi31, an active FULLSCREEN_3D workload hint stays in effect
+for at least one second after the most recent GFX submission and while a GFX
+job is queued or executing. A submission racing a firmware clear restores
+the hint. The idle watch samples only the GFX ring when its ledger still
+shows unfinished work.
+
+The shared AMD client GPU VM uses leaf PTE fragments for contiguous VRAM
+runs aligned in both the virtual and device address spaces. A fragment fits
+within the mapped range, the retained physical allocation and a single leaf
+table. CLEAR and REPLACE split any fragment intersecting a range boundary.
+Relocation derives new fragments from the destination backing. System and
+sparse mappings retain base-page translations. GEM prefers fragment alignment
+for whole multiples of the fragment size and retries the requested alignment
+on exhaustion. GFX12 DCC keeps its own placement rules.
+
 ### Vendor driver feature split
 
 The Intel registration crate builds as a relocatable NARF module with
@@ -12319,9 +12342,10 @@ newer owner's IVs. `close(reason)` lets other owners report device loss.
 resume at wptr+32, clear pulse) and decodes up to 8×32 SOC15 IVs per call
 (`Iv`, with `cp_queue`, `page_fault`, `hpd` helpers). It skips client ids
 ≥ 0x20, all-ones and misaligned entries as malformed and writes the rptr back.
-It runs in task context only: the IRQ handler records a count. With MSI or
-MSI-X the vector alone wakes a waiter, which registers for it before draining
-(no timer, as Linux drains from `amdgpu_irq_handler`); polled delivery samples
+With MSI or MSI-X one device task drains the interrupt ring in task context.
+Repeated interrupts coalesce until the task polls. Reaching its drain budget
+reschedules that task. Dispatch wakes only mailboxes that received an IV.
+The same contract covers the Navi31/32/33 two-ring handler. Polled delivery samples
 the ring every 1 ms and a ring not yet routed every 10 ms. The boot trap round
 trip (`prove`) that finds its IV in the ring without an interrupt for it
 treats the route as failed: it tears the vector down as a failed routing in
@@ -12341,10 +12365,18 @@ HPD/DMUB-outbox and SMU11 thermal/CTF/MP1 ids.
 `TIME_STAMP_INT_ENABLE` for ME0 pipe 0 and MEC1 pipe 0 and `TRAP_ENABLE` on both
 SDMA engines, the sources Linux's fence driver arms with `amdgpu_irq_get` (the
 KIQ stays polled). `Stage::FenceInterrupts`, the final ColdBoot stage, runs it
-once every queue is verified, then subscribes to `GFX_EOP`, `SDMA0_TRAP` and
-`SDMA1_TRAP` and spawns one forwarder per source that calls
+with the queue routes subscribed before unmasking. One task handles `GFX_EOP`,
+`SDMA0_TRAP` through `SDMA3_TRAP`, and the three CP faults. Its sources share
+a mailbox waiter and polling fallback timer. Each retains its own bounded FIFO.
+The task visits ready sources round-robin and calls
 `amdgpu_fence_navi22::notify` for the decoded engine (`notify_all` on a
-terminal IH error). A subscription failure only logs; fences keep polling.
+terminal IH error). VCN/JPEG traps use a separate task with the same mailbox
+mechanism for sources newly claimed on start or resume. A subscription failure only logs; fences keep polling.
+The RDNA2 handler records ring progress before notifying fence waiters.
+Phoenix and Navi48 publish ordinary completions to their shared job waiters.
+Navi48 also routes the event to its exact endpoint. A fault or lost batch
+wakes all fence waiters to recheck hardware.
+
 The same stage enables `gfx_v10_0_late_init`'s CP error interrupts on the
 owned queues — `PRIV_REG_INT_ENABLE`, `OPCODE_ERROR_INT_ENABLE` and (GFX
 `CP_INT_CNTL_RING0` only) `PRIV_INSTR_INT_ENABLE`, beside the existing
@@ -12985,6 +13017,13 @@ last)`), whose PASID remap is honoured only together with a flush
 including SDMA2/3). `amdgpu_vm::VmState` tracks sixteen ring slots. Fences are read
 by `amdgpu_cp_navi22::FenceReader` (`ColdBoot::client_fence_reader`) without
 the owner. `unregister` runs at the start of recovery.
+
+RDNA2 and GFX11 first try the existing VMID LRU selection with known job
+completions. Same-ring VM programming is ordered by the ring. An unproven
+active job or a referenced cross-ring programming fence takes the sampled
+path. A programming writeback only settles VM programming. RDNA2 repeats
+the grant under the current owner after sampling, and its selected ring
+still checks its hardware fence and liveness before publishing a job.
 
 The GFX11 client watchdog re-samples completion at the hang deadline before
 blaming the oldest still-pending job. `RingBackend::diagnose_timeout` is a
@@ -14420,13 +14459,15 @@ paths; only the tables differ.
   `bo_list_handle` (not both, EINVAL; unknown list ENOENT), `FENCE`,
   `DEPENDENCIES`/`SCHEDULED_DEPENDENCIES`. In-fences and dependencies are
   attached to the job as scheduler-side dependencies, and the ioctl returns
-  after queueing — where Linux's scheduler would hold the job, one drainer
-  per ring waits for them (5 s at most, then the job fails `TimedOut` and
-  the ring moves on) and emits in queue order. A dependency on an earlier
-  job of the same ring is dropped: the per-ring FIFO already orders it
-  first. Out points get the job's `JobFence`
+  after queueing. One worker per ring selects ready context heads in round-robin
+  order. An unsignalled dependency parks only that entity; its wait is bounded
+  at five seconds. A regular dependency requires completion unless the same
+  ordered entity already precedes the job. A scheduled dependency requires
+  dispatch or terminal failure. Out points get the job's `JobFence`
   (`SyncObjCore::add_point` for a non-zero point, the payload otherwise).
   Implicit sync (amdgpu_cs_sync_rings / amdgpu_cs_submit): the ioctl
+  samples each listed BO reservation before taking placement admission and
+  validates the snapshot generations and VM kernel-fence epoch under the gate. It
   collects every unsignalled fence on the reservation of each listed BO
   and of the user-fence BO as scheduler-side dependencies instead of
   waiting for them, except fences of the open's own address space
@@ -14476,14 +14517,45 @@ the exact placement through `defer_until`), never replacing a newer handle of th
 
 Timeouts (`amdgpu_ring_watch`): `Submitter::submit` takes the submitting
 context's `amdgpu_ctx::Health` and the job's scheduler-side dependencies,
-queues the job on its ring's per-ring FIFO, and returns its ticket at
-once. One drainer per ring waits for the dependencies (5 s at most, then
-the job fails `TimedOut`), then emits in queue order; the admission
+queues the job on its context's FIFO, and returns its ticket at
+once. The first accepted job starts one executor task for its hardware ring.
+The task emits ready context heads, then parks until an enqueue or withdrawal.
+An idle task holds a weak submitter reference. Navi48 uses the same lifecycle
+for its coordinated gang queue. The admission
 permit is held only around each emit attempt, never across a throttle
 wait. A job that fails before emission never retires and reports its
 error through `WAIT_CS`. A `RingWatch` per ring follows its jobs; a
 ticket is reserved at queue time and published with its hardware fence
 at emission, so two jobs queued before either emits never share a ticket.
+On RDNA2 and GFX11, live scheduler tickets are indexed by their full handle. Each
+ring retires the completed prefix of its hardware emission FIFO. A fence
+read rechecks deferred holds when a ticket has retired or a hold has been
+registered since the last sweep. Writeback
+observations advance monotonically across 32-bit wrap. Publication checks
+the last writeback in case the interrupt arrived first. A failure before
+emission retains its error and blocks physical retirement for the lifetime
+of that submitter, including after bounded diagnostic histories turn over.
+A wrapped ticket allocator returns `Busy` on a still-tracked handle.
+On RDNA2, ring-space and VMID waits recheck writeback on a 1 ms timer
+fallback while keeping their overall deadlines. GFX11 uses its own poll
+interval. The per-entity software queues grow independently of hardware queue depth. Each
+backend enforces its engine's ring capacity and in-flight resource limits.
+Single-ring jobs and Navi48 gangs use the same ready-context selector.
+A GFX11 enqueue wakes the shared service waiters once. An all-engine fence
+broadcast wakes each engine and signals the shared wait list once.
+User fence contexts and VM lifetime receipts are per context and ring; gangs
+have distinct aggregate fence timelines. A later independent ticket can retire
+while an older reservation remains queued. An enqueue
+allocation failure releases the unexposed reservations and returns
+`OutOfMemory`. Each FIFO leaves room for its drainer to return a popped
+job to the front even when other producers have filled the queue.
+
+On Navi48, the per-ring watch indexes reservations, replay descriptors
+and persistent errors by ticket. Published tickets stay in hardware emission
+order for coordinated reset and replay. A reserved or never-emitted
+ticket cannot retire through a later ticket's watermark. A gang leader
+also waits for its follower, indexed by the leader ticket. Reset preserves the pre-emission failures
+when the successor takes over.
 The front job's timeout (`JOB_TIMEOUT_NS`, amdgpu's 2 s lockup default)
 counts from when it reached the front, and past it the ring is hung: that
 job's `Submitter::error` is `TimedOut` and its context guilty. The ring
@@ -14779,10 +14851,11 @@ per entity. The last IB's entity is the leader, as Linux
 `amdgpu_cs_p1_ib`/`amdgpu_cs_job_idx` specify. Generic CS invokes
 `Submitter::validate_submission` before dependency waits or BO placement;
 Navi4 refuses unknown routes, oversized groups and SDMA/media mixed gangs.
-A gang spans two rings and its two tickets must be emitted atomically in
-reservation order on both rings, which the per-ring FIFO cannot express:
-gangs bypass queueing and wait for their dependencies synchronously in
-`submit`, as the ioctl used to. The actual native submission repeats validation. DRM version and
+A gang worker reserves both tickets at queue time and emits the pair atomically.
+Single-ring and gang workers preserve the context's dispatch order on both
+participating rings. Independent contexts can pass a dependency-blocked gang.
+The context records the returned ticket under the last IB's entity. Native
+submission repeats validation. DRM version and
 ACCEL_WORKING remain unchanged; this is not a Mesa acceptance indication.
 
 Under OWNER, `Queues::prepare_gang([Job; 2])` validates both GC12 frames
@@ -14790,8 +14863,8 @@ and both rings' free capacity without writing ring storage, WPTR or a
 doorbell. It returns a private `PreparedGang` tied to that queue owner and
 its exact cursor/sequence pair. Tentative cloned VMID-manager state grants
 both jobs through the ordinary concurrent-flush/PASID rules, retaining
-one client's identical root/PASID on both queues. Every watch receipt,
-aggregate leader and both VM lifetime tickets are registered before the
+one client's identical root/PASID on both queues. The driver records every watch receipt and the
+aggregate leader before the
 first possible hardware publication. Error-bookkeeping capacity is also
 reserved first. `publish_gang(prepared, leader)` stages both command slots
 and flushes them before either WPTR, then releases follower before leader
@@ -14802,9 +14875,8 @@ the accepted aggregate receipt for normal BO/syncobj attachment, and
 requests whole-device recovery; uncertain resources remain pinned.
 
 The public ticket names the leader's ring/sequence, but its completion
-requires both physical constituent fences. Later tickets of the same
-leader fence context also wait for its outstanding follower, preserving
-syncobj/dma_resv context subsumption. VM/PTE/BO retirement uses this full
+requires both physical constituent fences. An independent context's fence may signal while this follower is still pending.
+Successive gangs on a common context keep their order on both hardware rings. VM/PTE/BO retirement uses this full
 aggregate completion, never an error signal or only the leader's fence.
 `Submitter::signalled` may wake API waiters with an error while hardware
 still owns resources; `Submitter::retired` alone answers whether a backend

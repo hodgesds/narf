@@ -43,6 +43,14 @@
 
 ## 3. Public interface
 
+A `DrmFence` may provide a cancellable `completion_hint` with an absolute
+monotonic deadline. `IoctlContext::restart_on` optionally arms a hint before
+an interruptible retry. The caller always samples the actual fence again and
+bounds the park for a backend without interrupt notification or a lost IRQ.
+DMA-buf CPU access waits use this contract for pending reservation fences.
+FileOps::signal_eventfd raises a kernel eventfd notification, saturating at the
+Linux overflow sentinel and publishing readable/error readiness.
+
 The scheduler debugfs choice files (`sched/policy`,
 `sched/quantum_unit`, `sched/steal_strategy`) print the live value
 bracketed first among the fixed option set, Linux block-scheduler style
@@ -1035,7 +1043,7 @@ pub mod dma_buf {
     pub fn dma_resv_usage_rw(write: bool) -> DmaResvUsage;
     pub struct DmaResv;        // add_fence(fence, usage), fences(usage), generation()
     pub struct DmaResvFence;   // new(Arc<dyn DrmFence>): immutable identity
-    pub struct DmaResvSnapshot<'a>; // has_fences(usage), is_current()
+    pub struct DmaResvSnapshot<'a>; // has_fences(usage), pending(usage), is_current()
     pub struct DmaResvRetired; // drop after releasing driver admission locks
     // DmaResv::snapshot() polls outside locks; add_prepared(snapshot, batch)
     // publishes without fence callbacks and returns retired references.

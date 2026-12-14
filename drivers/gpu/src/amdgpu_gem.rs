@@ -468,6 +468,24 @@ fn dcc_adjust(card: Option<u32>, flags: u64) -> u64 {
         .map_or(0, |(_, a)| *a)
 }
 
+/// Prefer a large aligned block for whole GPU VM fragments, as in Linux
+/// amdgpu_vram_mgr_new (amdgpu_vram_mgr.c, ecd997b0189a). Fragment alignment
+/// is optional: a fragmented heap can still satisfy the caller's alignment.
+fn reserve_fragment_aligned<T>(
+    size: u64,
+    align: u64,
+    mut reserve: impl FnMut(u64) -> Result<T, crate::amdgpu_vram::Error>,
+) -> Result<T, crate::amdgpu_vram::Error> {
+    let fragment = crate::amdgpu_vm::Geometry::GMC11.fragment_bytes();
+    if align.is_power_of_two() && align < fragment && size >= fragment && size % fragment == 0 {
+        match reserve(fragment) {
+            Err(crate::amdgpu_vram::Error::Exhausted) => {}
+            result => return result,
+        }
+    }
+    reserve(align)
+}
+
 /// Reserve `byte_len` bytes of `heap`'s visible VRAM for a buffer of
 /// `flags` on `card`: at `align` (the buffer's power-of-two alignment), or
 /// for a GFX12 DCC buffer as amdgpu_vram_mgr_new places one
@@ -480,7 +498,7 @@ fn reserve_visible(
     align: u64,
 ) -> Result<crate::amdgpu_vram::Reservation, crate::amdgpu_vram::Error> {
     match dcc_adjust(card, flags) {
-        0 => heap.pool.reserve_aligned(byte_len, align),
+        0 => reserve_fragment_aligned(byte_len, align, |a| heap.pool.reserve_aligned(byte_len, a)),
         dcc => heap.pool.reserve_dcc(byte_len, dcc, heap.fb_base),
     }
 }
@@ -495,7 +513,9 @@ fn reserve_hidden(
     align: u64,
 ) -> Result<crate::amdgpu_vram::UnmappedReservation, crate::amdgpu_vram::Error> {
     match dcc_adjust(card, flags) {
-        0 => hidden.pool.reserve_aligned(byte_len, align),
+        0 => reserve_fragment_aligned(byte_len, align, |a| {
+            hidden.pool.reserve_aligned(byte_len, a)
+        }),
         dcc => hidden.pool.reserve_dcc(byte_len, dcc, heap.fb_base),
     }
 }
@@ -1282,7 +1302,7 @@ impl GemPlacement {
     }
     /// The physical address of byte `offset` (inside the buffer) and how
     /// many bytes from there lie in the same contiguous chunk.
-    fn locate(&self, offset: u64) -> Option<(u64, u64)> {
+    pub(super) fn locate(&self, offset: u64) -> Option<(u64, u64)> {
         if offset >= self.byte_len {
             return None;
         }

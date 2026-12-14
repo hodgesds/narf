@@ -534,3 +534,99 @@ kernel_test_in!(
     "drivers/gpu/amdgpu-vm/vram-tables-gfx12",
     vm_tables_live_in_vram_on_navi48_like_gmc_v12_0
 );
+
+fn vm_fragments_split_at_partial_clear_and_keep_adjacent_translations() -> TestResult {
+    let page = GPU_PAGE_SIZE;
+    let va = 0x4000_0000;
+    let phys = 0x8000_0000;
+    let size = 3 * 512 * page;
+    let mapping = Mapping {
+        va,
+        size,
+        offset: 0,
+        gem_handle: 1,
+        vm_flags: uapi::AMDGPU_VM_PAGE_READABLE | uapi::AMDGPU_VM_PAGE_WRITEABLE,
+    };
+    for geometry in [Geometry::GMC11, Geometry::GMC12] {
+        let vm = VmState::with_geometry(geometry);
+        let base = geometry
+            .format
+            .pte_flags(base_flags(false), mapping.vm_flags, 0);
+        vm.materialise(&mapping, &|off| Some((phys + off, size - off)), false, 0)
+            .unwrap();
+        for index in [0, 511, 512, 1023, 1024, 1535] {
+            if vm.leaf_entry(va + index * page) != Some((phys + index * page) | base | pte_frag(9))
+            {
+                return TestResult::Fail("aligned VRAM did not form independent leaf fragments");
+            }
+        }
+        // Cross a table boundary. Replace the hole with sparse leaves, then
+        // check both surviving edges and the untouched third fragment.
+        let cut = Mapping {
+            va: va + 511 * page,
+            size: 3 * page,
+            vm_flags: uapi::AMDGPU_VM_PAGE_PRT,
+            ..mapping
+        };
+        vm.dematerialise(cut.va, cut.size);
+        vm.materialise(&cut, &|_| Some((0, page)), false, 0)
+            .unwrap();
+        for index in 0..1536 {
+            let expected = match index {
+                511..=513 => geometry
+                    .format
+                    .pte_flags(base_flags(false), cut.vm_flags, 0),
+                1024.. => (phys + index * page) | base | pte_frag(9),
+                _ => (phys + index * page) | base,
+            };
+            if vm.leaf_entry(va + index * page) != Some(expected) {
+                return TestResult::Fail(
+                    "partial replacement changed a survivor or retained a stale fragment",
+                );
+            }
+        }
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "drivers/gpu/amdgpu-vm/fragments",
+    vm_fragments_split_at_partial_clear_and_keep_adjacent_translations
+);
+
+fn vm_fragments_respect_physical_runs_mapping_length_and_system_pages() -> TestResult {
+    let page = GPU_PAGE_SIZE;
+    let mapping = Mapping {
+        va: 0x2000_0000,
+        size: 7 * page,
+        offset: page,
+        gem_handle: 1,
+        vm_flags: uapi::AMDGPU_VM_PAGE_READABLE,
+    };
+    // Two separate extents. The first has two pages, the second is
+    // physically aligned only to two pages at virtual page two.
+    let address = |offset| {
+        let i = offset / page - 1;
+        if i < 2 {
+            Some((0x8000_0000 + i * page, (2 - i) * page))
+        } else {
+            Some((0xc000_0000 + i * page, (20 - i) * page))
+        }
+    };
+    let mask = pte_frag(0x1f);
+    for system in [false, true] {
+        let entries = mapping_ptes(Geometry::GMC11, &mapping, &address, base_flags(system));
+        for (entry, order) in entries.zip([1, 1, 1, 1, 1, 1, 0]) {
+            let (_, pte) = entry.unwrap();
+            if pte & mask != if system { 0 } else { pte_frag(order) } {
+                return TestResult::Fail(
+                    "fragment exceeded a physical run, mapping or system page",
+                );
+            }
+        }
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "drivers/gpu/amdgpu-vm/fragments",
+    vm_fragments_respect_physical_runs_mapping_length_and_system_pages
+);

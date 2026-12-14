@@ -20,13 +20,10 @@
 //! - Delivery is MSI-X entry 0, then MSI, then observable polling. Probe has
 //!   set INTX_DISABLE, so there is no legacy INTx route.
 //!
-//! The IRQ handler only records the event; IVs are decoded and dispatched by
-//! task-context drains driven by subscribers. With MSI or MSI-X delivery the
-//! interrupt alone drives them, as Linux's `amdgpu_irq_handler` →
-//! `amdgpu_ih_process` is: a subscriber registers for the vector before it
-//! drains, and a drain that ran while an interrupt arrived drains again (the
-//! `restart_ih` re-read of the write pointer), so no IV waits for a timer.
-//! Only polled (or not yet routed) delivery samples the ring on a timer.
+//! A single task drains RB0 for MSI/MSI-X. The hard IRQ records the edge and
+//! wakes the drain task; decoding wakes only the source mailbox receiving an IV.
+//! The drain budget reschedules that same task. Unrouted and polling delivery
+//! retain timer-based sampling, and explicit probes can sample the ring directly.
 use crate::{
     amdgpu::AmdGpu,
     amdgpu_discovery as ip,
@@ -846,8 +843,9 @@ struct Table {
     next: u64,
     slots: Vec<Slot>,
 }
-/// IRQ-visible state. The IRQ handler touches only atomics here.
+/// IRQ-visible state. The handler records the interrupt and wakes one drain task.
 struct Hub {
+    service: crate::amdgpu_ih::DrainWake,
     table: IrqSafeSpinLock<Table>,
     closed: AtomicU8,
     pending: AtomicBool,
@@ -874,6 +872,7 @@ fn closed_code(reason: Closed) -> u8 {
 impl Hub {
     fn new() -> Self {
         Self {
+            service: crate::amdgpu_ih::DrainWake::new(),
             table: IrqSafeSpinLock::new(Table::default()),
             closed: AtomicU8::new(0),
             pending: AtomicBool::new(false),
@@ -894,6 +893,7 @@ impl Hub {
     fn record_interrupt(&self) {
         self.interrupts.fetch_add(1, Ordering::Relaxed);
         self.pending.store(true, Ordering::Release);
+        self.service.request();
     }
     /// Open again after `disable` for a re-armed ring: every subscription
     /// slot is dropped (their generations are never reused, so an old
@@ -916,6 +916,14 @@ impl Hub {
     }
     /// Wake every parked waiter without closing (their next poll drains).
     fn kick(&self) {
+        if self.vector().is_some() {
+            self.service.request();
+        } else {
+            self.wake_subscribers();
+        }
+    }
+
+    fn wake_subscribers(&self) {
         let wakers: Vec<Waker> = {
             let mut table = self.table.lock();
             table
@@ -934,15 +942,8 @@ impl Hub {
             Ordering::AcqRel,
             Ordering::Acquire,
         );
-        let wakers: Vec<Waker> = {
-            let mut table = self.table.lock();
-            table
-                .slots
-                .iter_mut()
-                .filter_map(|s| s.waker.take())
-                .collect()
-        };
-        wakers.into_iter().for_each(Waker::wake);
+        self.service.reset();
+        self.wake_subscribers();
     }
     fn delivery(&self) -> Delivery {
         let vector = self.vector.load(Ordering::Acquire) as u8;
@@ -1067,9 +1068,7 @@ impl<I: Io> Port for Shared<I> {
             };
             total += n;
             if more {
-                // The pass used its whole budget: what is left is drained by
-                // the subscribers' next waits, which this wakes, rather than
-                // by holding the CPU here.
+                // Continue on the next service poll once this budget is spent.
                 self.hub.kick();
                 return Ok(total);
             }
@@ -1183,6 +1182,7 @@ impl<I: Io> Shared<I> {
     /// polling timer.
     async fn sample_ring(&self) {
         self.hub.set_delivery(Delivery::Polling);
+        self.hub.service.reset();
         let _ = self.engine.lock().await.rearm(false);
         self.hub.kick();
     }
@@ -1202,34 +1202,21 @@ impl Handle {
     /// Claim the only route for `source`. Subscribing before IH enable is
     /// allowed; a second live owner is `Busy`.
     pub fn subscribe(&self, source: Source) -> Result<Subscription, Error> {
-        let hub = self.0.hub();
-        hub.closed().map_err(Error::Closed)?;
-        let mut queue = VecDeque::new();
-        queue
-            .try_reserve_exact(QUEUE)
-            .map_err(|_| Error::Allocation)?;
-        let mut table = hub.table.lock();
-        if table.slots.iter().any(|s| s.source == source) {
-            return Err(Error::Busy);
-        }
-        if table.slots.len() >= SLOTS || table.slots.try_reserve(1).is_err() {
-            return Err(Error::Allocation);
-        }
+        let mut inbox = self.subscriptions();
+        inbox.add(source)?;
+        Ok(Subscription { source, inbox })
+    }
+    /// Sources serviced by the same task share a mailbox waiter. Each
+    /// source keeps an independent bounded FIFO and can be revoked separately.
+    pub(crate) fn subscriptions(&self) -> Subscriptions {
+        let mut table = self.0.hub().table.lock();
         table.next += 1;
-        let generation = table.next;
-        table.slots.push(Slot {
-            source,
-            generation,
-            queue,
-            waker: None,
-            lost: 0,
-        });
-        drop(table);
-        Ok(Subscription {
+        Subscriptions {
             port: self.0.clone(),
-            source,
-            generation,
-        })
+            generation: table.next,
+            sources: 0,
+            cursor: 0,
+        }
     }
     /// Revoke the current owner of `source`; its waiter observes
     /// `Closed::Revoked` and never receives a later owner's IVs.
@@ -1264,15 +1251,14 @@ impl Handle {
 
 /// Generation-tagged ownership of one (client, src) route.
 pub struct Subscription {
-    port: Arc<dyn Port>,
     source: Source,
-    generation: u64,
+    inbox: Subscriptions,
 }
 impl core::fmt::Debug for Subscription {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         f.debug_struct("Subscription")
             .field("source", &self.source)
-            .field("generation", &self.generation)
+            .field("generation", &self.generation())
             .finish_non_exhaustive()
     }
 }
@@ -1281,31 +1267,98 @@ impl Subscription {
         self.source
     }
     pub fn generation(&self) -> u64 {
-        self.generation
+        self.inbox.generation
     }
     /// IVs dropped from this mailbox because it was full.
     pub fn lost(&self) -> u64 {
-        let table = self.port.hub().table.lock();
+        let table = self.inbox.port.hub().table.lock();
         table
             .slots
             .iter()
-            .find(|s| s.generation == self.generation)
+            .find(|s| s.generation == self.generation())
             .map_or(0, |s| s.lost)
     }
-    fn pop(&self, waker: Option<&Waker>) -> Result<Option<Iv>, Closed> {
+    /// Queued IVs are delivered before a terminal error.
+    pub fn try_next(&mut self) -> Result<Option<Iv>, Closed> {
+        self.inbox.try_next()
+    }
+    /// Wait for this source's next IV.
+    pub fn wait(&mut self) -> Next<'_> {
+        self.inbox.wait()
+    }
+}
+
+pub(crate) struct Subscriptions {
+    port: Arc<dyn Port>,
+    generation: u64,
+    sources: usize,
+    cursor: usize,
+}
+impl Subscriptions {
+    pub(crate) fn add(&mut self, source: Source) -> Result<(), Error> {
+        let hub = self.port.hub();
+        let mut queue = VecDeque::new();
+        queue
+            .try_reserve_exact(QUEUE)
+            .map_err(|_| Error::Allocation)?;
+        let mut table = hub.table.lock();
+        hub.closed().map_err(Error::Closed)?;
+        if table.slots.iter().any(|s| s.source == source) {
+            return Err(Error::Busy);
+        }
+        if table.slots.len() >= SLOTS || table.slots.try_reserve(1).is_err() {
+            return Err(Error::Allocation);
+        }
+        if self.sources == 0 {
+            self.cursor = table.slots.len();
+        }
+        self.sources += 1;
+        table.slots.push(Slot {
+            source,
+            generation: self.generation,
+            queue,
+            waker: None,
+            lost: 0,
+        });
+        Ok(())
+    }
+
+    fn pop(&mut self, waker: Option<&Waker>) -> Result<Option<Iv>, Closed> {
         let mut table = self.port.hub().table.lock();
-        let slot = table
-            .slots
+        // Scan once under the same lock as dispatch and revoke. Rotate after
+        // delivery so a continuously full EOP FIFO cannot starve a CP fault.
+        let len = table.slots.len();
+        let start = self.cursor.min(len);
+        let (before, after) = table.slots.split_at_mut(start);
+        let slots = after
             .iter_mut()
-            .find(|s| s.generation == self.generation)
-            .ok_or(Closed::Revoked)?;
-        if let Some(iv) = slot.queue.pop_front() {
-            return Ok(Some(iv));
+            .enumerate()
+            .map(|(i, s)| (start + i, s))
+            .chain(before.iter_mut().enumerate());
+        let mut visited = 0;
+        for (index, slot) in slots {
+            if slot.generation != self.generation {
+                continue;
+            }
+            visited += 1;
+            if let Some(iv) = slot.queue.pop_front() {
+                self.cursor = index + usize::from(self.sources > 1);
+                return Ok(Some(iv));
+            }
+            if let Some(waker) = waker {
+                if !slot.waker.as_ref().is_some_and(|old| old.will_wake(waker)) {
+                    slot.waker = Some(waker.clone());
+                }
+            }
+            if visited == self.sources {
+                break;
+            }
         }
-        if let Some(waker) = waker {
-            slot.waker = Some(waker.clone());
+        if visited != 0 {
+            Ok(None)
+        } else {
+            Err(Closed::Revoked)
         }
-        Ok(None)
     }
     /// Queued IVs are delivered before a terminal error.
     pub fn try_next(&mut self) -> Result<Option<Iv>, Closed> {
@@ -1321,17 +1374,15 @@ impl Subscription {
         self.port.hub().closed()?;
         Ok(None)
     }
-    /// Wait for the next IV. Woken by dispatch, the host vector, or the
-    /// watchdog; cancellation only drops this waiter's registrations.
+    /// Wait for a matching dispatch, or sample the ring on the polling fallback.
     pub fn wait(&mut self) -> Next<'_> {
         Next {
             subscription: self,
             timer: None,
-            vector: None,
         }
     }
 }
-impl Drop for Subscription {
+impl Drop for Subscriptions {
     fn drop(&mut self) {
         let mut table = self.port.hub().table.lock();
         table.slots.retain(|s| s.generation != self.generation);
@@ -1339,14 +1390,13 @@ impl Drop for Subscription {
 }
 #[must_use = "futures do nothing unless polled"]
 pub struct Next<'a> {
-    subscription: &'a mut Subscription,
+    subscription: &'a mut Subscriptions,
     timer: Option<narf_time::SleepUntil>,
-    vector: Option<(u8, Waker)>,
 }
 impl core::fmt::Debug for Next<'_> {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         f.debug_struct("Next")
-            .field("subscription", &self.subscription)
+            .field("generation", &self.subscription.generation)
             .finish_non_exhaustive()
     }
 }
@@ -1355,22 +1405,14 @@ impl Future for Next<'_> {
     fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
         let this = self.get_mut();
         loop {
-            // Register for the host vector BEFORE draining: an interrupt from
-            // here on wakes this waiter, and every IV the device posted
-            // before it (the IV write precedes its MSI) is in the ring the
-            // drain below reads, so no IV can fall between the two.
-            let vector = this.subscription.port.hub().vector();
-            if let Some((old, waker)) = this.vector.take_if(|(old, _)| Some(*old) != vector) {
-                narf_interrupts::dispatch::clear_waker(old, &waker);
-            }
-            if let Some(vector) = vector {
-                narf_interrupts::dispatch::set_waker(vector, cx.waker().clone());
-                this.vector = Some((vector, cx.waker().clone()));
-            }
-            match this.subscription.try_next() {
-                Ok(Some(iv)) => return Poll::Ready(Ok(iv)),
-                Err(reason) => return Poll::Ready(Err(reason)),
-                Ok(None) => {}
+            // The shared worker dispatches routed IVs to the matching mailboxes.
+            // Without a host vector this wait still samples the hardware itself.
+            if this.subscription.port.hub().vector().is_none() {
+                match this.subscription.try_next() {
+                    Ok(Some(iv)) => return Poll::Ready(Ok(iv)),
+                    Err(reason) => return Poll::Ready(Err(reason)),
+                    Ok(None) => {}
+                }
             }
             // Park under the table lock so a concurrent dispatch/close cannot
             // be missed, then recheck termination.
@@ -1384,8 +1426,7 @@ impl Future for Next<'_> {
                 return Poll::Ready(Err(reason));
             }
             let Some(period) = hub.watchdog_us() else {
-                // Interrupt-driven: the vector waker registered above wakes
-                // this waiter for every IV posted after the drain.
+                // Dispatch wakes this mailbox when a matching IV arrives.
                 return Poll::Pending;
             };
             let timer = this.timer.get_or_insert_with(|| {
@@ -1399,14 +1440,6 @@ impl Future for Next<'_> {
         }
     }
 }
-impl Drop for Next<'_> {
-    fn drop(&mut self) {
-        if let Some((vector, waker)) = self.vector.take() {
-            narf_interrupts::dispatch::clear_waker(vector, &waker);
-        }
-    }
-}
-
 #[cfg_attr(not(target_arch = "x86_64"), allow(dead_code))]
 fn interrupt(cookie: u64) -> narf_interrupts::IrqStatus {
     // SAFETY: the cookie is a Hub inside an Arc whose clone was leaked when
@@ -1584,7 +1617,20 @@ impl Ih {
             }
         };
         match result {
-            Ok(_) => {
+            Ok(delivery) => {
+                let generation = shared.hub.service.reset();
+                if matches!(delivery, Delivery::Msi { .. } | Delivery::MsiX { .. }) {
+                    let owner = shared.clone();
+                    narf_scheduler::spawn(async move {
+                        owner
+                            .hub
+                            .service
+                            .serve(generation, || owner.drain().is_ok())
+                            .await;
+                    });
+                } else {
+                    shared.hub.wake_subscribers();
+                }
                 self.state = State::Enabled;
                 // An interrupt raised while the ring was being enabled found
                 // the engine held.

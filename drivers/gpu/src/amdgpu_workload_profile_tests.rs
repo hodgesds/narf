@@ -14,7 +14,7 @@ fn workload_profile_first_gfx_submit_sets_then_stays_set() -> TestResult {
     if profile.is_active() || profile.watch_running() {
         return TestResult::Fail("fresh profile is inactive with no watch");
     }
-    if profile.begin_use() != BeginUse::SendAndWatch {
+    if profile.begin_use(0) != BeginUse::SendAndWatch {
         return TestResult::Fail("first GFX submit must send the mask and spawn the watch");
     }
     if !profile.is_active() || !profile.watch_running() {
@@ -22,7 +22,7 @@ fn workload_profile_first_gfx_submit_sets_then_stays_set() -> TestResult {
     }
     // A game submits every frame: no further message, just the generation.
     let generation = profile.generation();
-    if profile.begin_use() != BeginUse::AlreadyActive {
+    if profile.begin_use(0) != BeginUse::AlreadyActive {
         return TestResult::Fail("steady GFX submits must not re-send the mask");
     }
     if !profile.is_active() || profile.generation() == generation {
@@ -37,7 +37,7 @@ kernel_test_in!(
 
 fn workload_profile_failed_set_aborts_and_next_submit_retries() -> TestResult {
     let mut profile = WorkloadProfile::new();
-    if profile.begin_use() != BeginUse::SendAndWatch {
+    if profile.begin_use(0) != BeginUse::SendAndWatch {
         return TestResult::Fail("first submit sets");
     }
     // The SMU send failed: PMFW never got the mask, so the period never
@@ -46,7 +46,7 @@ fn workload_profile_failed_set_aborts_and_next_submit_retries() -> TestResult {
     if profile.is_active() || profile.watch_running() {
         return TestResult::Fail("aborted set leaves the profile inactive with no watch");
     }
-    if profile.begin_use() != BeginUse::SendAndWatch {
+    if profile.begin_use(0) != BeginUse::SendAndWatch {
         return TestResult::Fail("next submit after a failed set must send again");
     }
     if !profile.is_active() || !profile.watch_running() {
@@ -61,11 +61,11 @@ kernel_test_in!(
 
 fn workload_profile_clear_after_idle_then_next_submit_sets_again() -> TestResult {
     let mut profile = WorkloadProfile::new();
-    if profile.begin_use() != BeginUse::SendAndWatch {
+    if profile.begin_use(0) != BeginUse::SendAndWatch {
         return TestResult::Fail("first submit sets");
     }
     let generation = profile.generation();
-    if profile.begin_clear() != ClearStep::Send(generation) {
+    if profile.begin_clear(IDLE_TIMEOUT_NS) != ClearStep::Send(generation) {
         return TestResult::Fail("idle watch must clear under the current generation");
     }
     if profile.end_clear(generation) != ClearOutcome::Cleared {
@@ -75,7 +75,7 @@ fn workload_profile_clear_after_idle_then_next_submit_sets_again() -> TestResult
         return TestResult::Fail("cleared profile is inactive with no watch");
     }
     // The next busy period starts over: one more message, one more watch.
-    if profile.begin_use() != BeginUse::SendAndWatch {
+    if profile.begin_use(0) != BeginUse::SendAndWatch {
         return TestResult::Fail("next period's first submit must send again");
     }
     TestResult::Pass
@@ -87,17 +87,17 @@ kernel_test_in!(
 
 fn workload_profile_submit_during_clear_resends() -> TestResult {
     let mut profile = WorkloadProfile::new();
-    if profile.begin_use() != BeginUse::SendAndWatch {
+    if profile.begin_use(0) != BeginUse::SendAndWatch {
         return TestResult::Fail("first submit sets");
     }
     let generation = profile.generation();
-    if profile.begin_clear() != ClearStep::Send(generation) {
+    if profile.begin_clear(IDLE_TIMEOUT_NS) != ClearStep::Send(generation) {
         return TestResult::Fail("idle watch must clear");
     }
     // A GFX job lands while the clear send is in flight: the submit path
     // sees the mask as still active, so it sends nothing itself — but the
     // generation bump tells the watch its clear is stale.
-    if profile.begin_use() != BeginUse::AlreadyActive {
+    if profile.begin_use(0) != BeginUse::AlreadyActive {
         return TestResult::Fail("submit during clear sees the mask active");
     }
     if profile.end_clear(generation) != ClearOutcome::Resend {
@@ -108,7 +108,7 @@ fn workload_profile_submit_during_clear_resends() -> TestResult {
     }
     // The watch re-sends the mask and, once idle again, clears cleanly.
     let next = profile.generation();
-    if next == generation || profile.begin_clear() != ClearStep::Send(next) {
+    if next == generation || profile.begin_clear(IDLE_TIMEOUT_NS) != ClearStep::Send(next) {
         return TestResult::Fail("watch re-clears under the new generation");
     }
     if profile.end_clear(next) != ClearOutcome::Cleared {
@@ -121,9 +121,33 @@ kernel_test_in!(
     workload_profile_submit_during_clear_resends
 );
 
+fn workload_profile_waits_a_full_idle_period_after_the_latest_submit() -> TestResult {
+    let mut profile = WorkloadProfile::new();
+    profile.begin_use(0);
+    // Simulate a busy client whose fences all happen to retire between ticks.
+    for tick in 1..=4 {
+        let now = tick * IDLE_TIMEOUT_NS;
+        profile.begin_use(now - 10);
+        if profile.begin_clear(now) != ClearStep::Wait(IDLE_TIMEOUT_NS - 10) {
+            return TestResult::Fail("old timer cleared a recently used GFX profile");
+        }
+    }
+    let deadline = 5 * IDLE_TIMEOUT_NS - 10;
+    if profile.begin_clear(deadline - 1) != ClearStep::Wait(1)
+        || profile.begin_clear(deadline) != ClearStep::Send(profile.generation())
+    {
+        return TestResult::Fail("last submission did not determine the idle deadline");
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "drivers/gpu/amdgpu/workload-profile",
+    workload_profile_waits_a_full_idle_period_after_the_latest_submit
+);
+
 fn workload_profile_clear_without_submit_is_done() -> TestResult {
     let mut profile = WorkloadProfile::new();
-    if profile.begin_clear() != ClearStep::Done {
+    if profile.begin_clear(IDLE_TIMEOUT_NS) != ClearStep::Done {
         return TestResult::Fail("nothing set means nothing to clear");
     }
     if profile.watch_running() {

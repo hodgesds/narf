@@ -171,7 +171,7 @@ pub fn step(
     ctx: Option<&dyn IoctlContext>,
     started_ns: u64,
 ) -> Step {
-    match step_inner(nr, arg, table, timeline, ctx, started_ns) {
+    match step_inner(nr, arg, table, timeline, ctx, started_ns, false) {
         Ok(step) => step,
         Err(e) => Done(Err(e)),
     }
@@ -184,6 +184,7 @@ fn step_inner(
     timeline: bool,
     ctx: Option<&dyn IoctlContext>,
     started_ns: u64,
+    arm_wait: bool,
 ) -> Result<Step, FsError> {
     if matches!(nr, 0xca..=0xcd | 0xcf) && !timeline {
         return Ok(Done(errno(EOPNOTSUPP)));
@@ -357,7 +358,26 @@ fn step_inner(
                 {
                     Ok(Done(errno(ETIME)))
                 }
-                WaitPoll::Pending => Ok(Pending { restartable: true }),
+                WaitPoll::Pending => {
+                    let delay =
+                        REPOLL_NS.min((timeout as u64).saturating_sub(narf_time::monotonic_ns()));
+                    if arm_wait
+                        && ctx.is_some_and(|ctx| {
+                            ctx.restart_on(delay, &mut || {
+                                wait_array_hint(
+                                    &objs,
+                                    &points,
+                                    flags,
+                                    (timeout as u64)
+                                        .min(narf_time::monotonic_ns().saturating_add(delay)),
+                                )
+                            })
+                        })
+                    {
+                        return Ok(Done(Err(FsError::WouldBlock)));
+                    }
+                    Ok(Pending { restartable: true })
+                }
             }
         }
         // RESET (0xc4) / SIGNAL (0xc5) { u64 handles, u32 count, u32 pad }
@@ -458,47 +478,168 @@ fn step_inner(
                 return Err(FsError::InvalidData);
             }
             let available = flags & so::SYNCOBJ_WAIT_FLAGS_WAIT_AVAILABLE != 0;
-            narf_scheduler::spawn(eventfd_watch(core, point, available, file));
+            core.register_eventfd(point, available, file)?;
             Ok(Done(Ok(0)))
         }
         _ => Err(FsError::Unsupported),
     }
 }
 
-/// `syncobj_eventfd_entry_func` and its fence callback, polled: once
-/// `point` is attached, signal the eventfd (WAIT_AVAILABLE) or wait for that
-/// fence and then signal it. Ends without signalling if the syncobj is
-/// freed first (Linux frees its entries with the syncobj) or nobody holds
-/// the eventfd any more.
-pub(crate) async fn eventfd_watch(
-    core: Arc<SyncObjCore>,
-    point: u64,
-    available: bool,
-    file: Arc<dyn FileOps>,
-) {
-    let nap = || narf_time::SleepUntil::new(narf_time::Deadline::after_us(1_000).as_instant());
-    let fence = loop {
+/// WAIT_ALL only needs the next missing member. For WAIT_ANY every pending
+/// point may release the caller. The one-point path needs no array, and a
+/// failed reservation leaves the bounded ioctl retry in effect.
+fn wait_array_hint(
+    objs: &[Arc<SyncObjCore>],
+    points: &[u64],
+    flags: u32,
+    deadline: u64,
+) -> Option<FsFuture<'static, bool>> {
+    let available = flags & so::SYNCOBJ_WAIT_FLAGS_WAIT_AVAILABLE != 0;
+    if let [obj] = objs {
+        return Some(obj.wait_hint(points[0], available, deadline));
+    }
+    let all = flags & so::SYNCOBJ_WAIT_FLAGS_WAIT_ALL != 0;
+    let mut hints = Vec::new();
+    if !all {
+        hints.try_reserve_exact(objs.len()).ok()?;
+    }
+    for (obj, point) in objs.iter().zip(points) {
+        match so::poll_wait(
+            core::slice::from_ref(obj),
+            core::slice::from_ref(point),
+            flags,
+        ) {
+            WaitPoll::Ready(_) if all => continue,
+            WaitPoll::Pending if all => return Some(obj.wait_hint(*point, available, deadline)),
+            WaitPoll::Pending => hints.push(obj.wait_hint(*point, available, deadline)),
+            _ => return Some(Box::pin(core::future::ready(Ok(true)))),
+        }
+    }
+    if hints.is_empty() {
+        return Some(Box::pin(core::future::ready(Ok(true))));
+    }
+    Some(Box::pin(core::future::poll_fn(move |cx| {
+        for h in &mut hints {
+            if let core::task::Poll::Ready(result) = h.as_mut().poll(cx) {
+                return core::task::Poll::Ready(result);
+            }
+        }
+        core::task::Poll::Pending
+    })))
+}
+
+/// Keep the bounded retry for uninstrumented fences and descriptor teardown.
+/// A native fence IRQ or syncobj publication can release the waiter earlier.
+async fn hint_or_timeout(mut hint: Option<FsFuture<'static, bool>>, deadline: u64) {
+    use core::future::Future;
+    let mut timer = core::pin::pin!(narf_time::SleepUntil::new(
+        narf_time::Deadline::after_ns(deadline.saturating_sub(narf_time::monotonic_ns()))
+            .as_instant()
+    ));
+    core::future::poll_fn(|cx| {
+        if let Some(f) = hint.as_mut() {
+            match f.as_mut().poll(cx) {
+                core::task::Poll::Ready(Ok(true)) => return core::task::Poll::Ready(()),
+                core::task::Poll::Ready(_) => hint = None,
+                core::task::Poll::Pending => {}
+            }
+        }
+        timer.as_mut().poll(cx)
+    })
+    .await;
+}
+
+/// Registrations awaiting attachment are kept on the syncobj. Taking a
+/// prefix binds them to this precise publication even when a reset races
+/// delivery. Unrelated, higher timeline points stay queued.
+#[derive(Default)]
+pub(super) struct EventFds(alloc::collections::BTreeMap<u64, Vec<EventFd>>);
+
+impl core::fmt::Debug for EventFds {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_tuple("EventFds").field(&self.0.len()).finish()
+    }
+}
+
+pub(super) struct EventFd {
+    pub point: u64,
+    pub available: bool,
+    pub file: Arc<dyn FileOps>,
+}
+
+impl EventFds {
+    pub fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+    pub fn insert(&mut self, event: EventFd) -> Result<(), FsError> {
+        let group = self.0.entry(event.point).or_default();
+        group.try_reserve(1).map_err(|_| FsError::OutOfMemory)?;
+        group.push(event);
+        Ok(())
+    }
+
+    pub fn take_ready(&mut self, fence: Option<&Arc<dyn so::DmaFence>>) -> Self {
+        let Some((first, _)) = self.0.first_key_value() else {
+            return Self::default();
+        };
+        let Some(fence) = fence else {
+            return Self::default();
+        };
+        let last = fence.as_chain().map_or(0, so::FenceChain::seqno);
+        if *first > last {
+            return Self::default();
+        }
+        let remaining = last
+            .checked_add(1)
+            .map(|after| self.0.split_off(&after))
+            .unwrap_or_default();
+        Self(core::mem::replace(&mut self.0, remaining))
+    }
+
+    pub fn deliver(self, payload: Option<Arc<dyn so::DmaFence>>) {
+        for events in self.0.into_values() {
+            for event in events {
+                event.deliver(payload.clone());
+            }
+        }
+    }
+}
+
+impl EventFd {
+    pub fn deliver(self, payload: Option<Arc<dyn so::DmaFence>>) {
+        if self.available {
+            signal_file(self.file);
+            return;
+        }
+        let Ok(fence) = so::find_seqno(payload, self.point) else {
+            return;
+        };
+        match fence {
+            Some(fence) if !fence.is_signalled() => {
+                narf_scheduler::spawn(signal_eventfd(fence, self.file));
+            }
+            _ => signal_file(self.file),
+        }
+    }
+}
+
+fn signal_file(file: Arc<dyn FileOps>) {
+    if !file.signal_eventfd() {
+        narf_scheduler::spawn(async move {
+            let _ = file.write(0, &1u64.to_le_bytes()).await;
+        });
+    }
+}
+
+pub(crate) async fn signal_eventfd(fence: Arc<dyn so::DmaFence>, file: Arc<dyn FileOps>) {
+    while !fence.is_signalled() {
         if Arc::strong_count(&file) == 1 {
             return;
         }
-        if let Ok(f) = core.find_fence(point) {
-            break f;
-        }
-        if Arc::strong_count(&core) == 1 {
-            return;
-        }
-        nap().await;
-    };
-    drop(core);
-    if !available {
-        while !fence.is_signalled() {
-            if Arc::strong_count(&file) == 1 {
-                return;
-            }
-            nap().await;
-        }
+        let until = narf_time::monotonic_ns().saturating_add(1_000_000);
+        hint_or_timeout(fence.clone().completion_hint(until), until).await;
     }
-    let _ = file.write(0, &1u64.to_le_bytes()).await;
+    signal_file(file);
 }
 
 /// Syncobj ioctl `nr` from a user open, or `None` for another ioctl. A
@@ -516,7 +657,9 @@ pub async fn dispatch(
     }
     let started = narf_time::monotonic_ns();
     loop {
-        match step(nr, arg, table, timeline, Some(ctx), started) {
+        match step_inner(nr, arg, table, timeline, Some(ctx), started, true)
+            .unwrap_or_else(|e| Done(Err(e)))
+        {
             Done(result) => return Some(result),
             Pending { restartable } => {
                 if restartable && ctx.restart_after(REPOLL_NS) {

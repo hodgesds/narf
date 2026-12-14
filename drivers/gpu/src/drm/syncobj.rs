@@ -46,9 +46,12 @@
 //! - `drivers/dma-buf/dma-fence-chain.c` — timeline nodes.
 //! - `include/uapi/drm/drm.h` — `DRM_SYNCOBJ_*` flags.
 
+use alloc::boxed::Box;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use narf_filesystem::FsFuture;
+use narf_lib::readiness::Readiness;
 use narf_lib::sync::IrqSafeSpinLock;
 
 // ── Errors ─────────────────────────────────────────────────────────────
@@ -101,6 +104,12 @@ pub trait DmaFence: Send + Sync + core::fmt::Debug {
     /// Linux equivalent: `dma_fence_wait_timeout` (returns jiffies
     /// remaining; we collapse to bool).
     fn wait(&self, timeout_ns: u64) -> bool;
+
+    /// Optional interrupt-backed progress hint. Callers recheck the fence
+    /// after wake and keep their existing deadline on every backend.
+    fn completion_hint(self: Arc<Self>, _deadline_ns: u64) -> Option<FsFuture<'static, bool>> {
+        None
+    }
 
     /// Mark this fence as signalled.  Idempotent.
     ///
@@ -236,6 +245,13 @@ impl FenceArray {
 }
 
 impl DmaFence for FenceArray {
+    fn completion_hint(self: Arc<Self>, deadline_ns: u64) -> Option<FsFuture<'static, bool>> {
+        self.fences
+            .iter()
+            .find(|f| !f.is_signalled())?
+            .clone()
+            .completion_hint(deadline_ns)
+    }
     fn is_signalled(&self) -> bool {
         self.fences.iter().all(|f| f.is_signalled())
     }
@@ -375,6 +391,16 @@ impl Drop for FenceChain {
 }
 
 impl DmaFence for FenceChain {
+    fn completion_hint(self: Arc<Self>, deadline_ns: u64) -> Option<FsFuture<'static, bool>> {
+        let leaf = if !self.fence.is_signalled() {
+            self.fence.clone()
+        } else {
+            let prev = self.walk()?;
+            prev.as_chain()
+                .map_or_else(|| prev.clone(), |c| c.contained().clone())
+        };
+        leaf.completion_hint(deadline_ns)
+    }
     /// `dma_fence_chain_signaled`: this node's fence and every earlier one.
     fn is_signalled(&self) -> bool {
         self.fence.is_signalled() && self.walk().is_none()
@@ -533,6 +559,9 @@ pub fn query_point(payload: Option<Arc<dyn DmaFence>>, last_submitted: bool) -> 
 struct AsDrmFence(Arc<dyn DmaFence>);
 
 impl narf_filesystem::DrmFence for AsDrmFence {
+    fn completion_hint(self: Arc<Self>, deadline_ns: u64) -> Option<FsFuture<'static, bool>> {
+        self.0.clone().completion_hint(deadline_ns)
+    }
     fn is_signalled(&self) -> bool {
         self.0.is_signalled()
     }
@@ -573,6 +602,9 @@ impl core::fmt::Debug for FromDrmFence {
 }
 
 impl DmaFence for FromDrmFence {
+    fn completion_hint(self: Arc<Self>, deadline_ns: u64) -> Option<FsFuture<'static, bool>> {
+        self.0.clone().completion_hint(deadline_ns)
+    }
     fn is_signalled(&self) -> bool {
         self.0.is_signalled()
     }
@@ -611,25 +643,60 @@ pub fn from_drm_leaves(leaves: Vec<Arc<dyn narf_filesystem::DrmFence>>) -> Arc<d
 /// Shared by every handle and syncobj fd that names it.
 #[derive(Debug)]
 pub struct SyncObjCore {
-    fence: IrqSafeSpinLock<Option<Arc<dyn DmaFence>>>,
+    payload: IrqSafeSpinLock<Payload>,
+}
+
+#[derive(Debug)]
+struct Payload {
+    eventfds: super::syncobj_ioctl::EventFds,
+    fence: Option<Arc<dyn DmaFence>>,
+    /// Allocated only when a waiter needs to observe attachment or replacement.
+    change: Option<Arc<Readiness>>,
+}
+
+struct ChangeArm {
+    cell: Arc<Readiness>,
+    id: u64,
+}
+
+impl Drop for ChangeArm {
+    fn drop(&mut self) {
+        self.cell.disarm(self.id);
+    }
 }
 
 impl SyncObjCore {
     /// A new object with `fence` as its payload.
     pub fn new(fence: Option<Arc<dyn DmaFence>>) -> Arc<Self> {
         Arc::new(SyncObjCore {
-            fence: IrqSafeSpinLock::new(fence),
+            payload: IrqSafeSpinLock::new(Payload {
+                eventfds: Default::default(),
+                fence,
+                change: None,
+            }),
         })
     }
 
     /// `drm_syncobj_fence_get`.
     pub fn fence(&self) -> Option<Arc<dyn DmaFence>> {
-        self.fence.lock().clone()
+        self.payload.lock().fence.clone()
     }
 
     /// `drm_syncobj_replace_fence` (`None` resets).
     pub fn replace_fence(&self, fence: Option<Arc<dyn DmaFence>>) {
-        let old = core::mem::replace(&mut *self.fence.lock(), fence);
+        let (old, change, ready) = {
+            let mut payload = self.payload.lock();
+            let ready = payload.eventfds.take_ready(fence.as_ref());
+            (
+                core::mem::replace(&mut payload.fence, fence.clone()),
+                payload.change.take(),
+                ready,
+            )
+        };
+        if let Some(cell) = change {
+            cell.set(1, 0);
+        }
+        ready.deliver(fence);
         drop(old);
     }
 
@@ -638,12 +705,23 @@ impl SyncObjCore {
     /// message): it starts a new run (see [`FenceChain::new`]).
     pub fn add_point(&self, fence: Arc<dyn DmaFence>, point: u64) {
         let fence = flatten(fence);
-        let prev = {
-            let mut slot = self.fence.lock();
-            let prev = slot.clone();
-            *slot = Some(FenceChain::new(prev.clone(), fence, point) as Arc<dyn DmaFence>);
-            prev
+        let (prev, change, ready, snapshot) = {
+            let mut payload = self.payload.lock();
+            let prev = payload.fence.clone();
+            let next: Arc<dyn DmaFence> = FenceChain::new(prev.clone(), fence, point);
+            let ready = payload.eventfds.take_ready(Some(&next));
+            let snapshot = if ready.is_empty() {
+                None
+            } else {
+                Some(next.clone())
+            };
+            payload.fence = Some(next);
+            (prev, payload.change.take(), ready, snapshot)
         };
+        if let Some(cell) = change {
+            cell.set(1, 0);
+        }
+        ready.deliver(snapshot);
         // "Walk the chain once to trigger garbage collection".
         let mut cur = prev;
         while let Some(node) = cur {
@@ -656,6 +734,74 @@ impl SyncObjCore {
     /// `Err` (-EINVAL) when there is no fence or the point is not submitted.
     pub fn find_fence(&self, point: u64) -> Result<Arc<dyn DmaFence>, ()> {
         find_seqno(self.fence(), point).map(|f| f.unwrap_or_else(stub))
+    }
+
+    pub(super) fn register_eventfd(
+        &self,
+        point: u64,
+        available: bool,
+        file: Arc<dyn narf_filesystem::FileOps>,
+    ) -> Result<(), narf_filesystem::FsError> {
+        let event = super::syncobj_ioctl::EventFd {
+            point,
+            available,
+            file,
+        };
+        let snapshot = {
+            let mut payload = self.payload.lock();
+            if !payload
+                .fence
+                .as_ref()
+                .is_some_and(|f| point == 0 || f.as_chain().is_some_and(|c| c.seqno() >= point))
+            {
+                return payload.eventfds.insert(event);
+            }
+            payload.fence.clone()
+        };
+        event.deliver(snapshot);
+        Ok(())
+    }
+
+    /// Snapshot the payload and subscribe to its next replacement under one
+    /// lock. An attachment before the first poll sets a durable level. A
+    /// signal on an already attached native fence can wake the same waiter.
+    pub(crate) fn wait_hint(
+        &self,
+        point: u64,
+        available: bool,
+        deadline: u64,
+    ) -> FsFuture<'static, bool> {
+        static NEXT_ARM: AtomicU64 = AtomicU64::new(1);
+        let (payload, cell) = {
+            let mut slot = self.payload.lock();
+            let cell = slot
+                .change
+                .get_or_insert_with(|| Arc::new(Readiness::new(0)))
+                .clone();
+            (slot.fence.clone(), cell)
+        };
+        Box::pin(async move {
+            let mut hardware = match find_seqno(payload, point) {
+                Ok(None) => return Ok(true),
+                Ok(Some(fence)) if available || fence.is_signalled() => return Ok(true),
+                Ok(Some(fence)) => fence.completion_hint(deadline),
+                Err(()) => None,
+            };
+            let arm = ChangeArm {
+                cell,
+                id: NEXT_ARM.fetch_add(1, Ordering::Relaxed),
+            };
+            core::future::poll_fn(|cx| {
+                if arm.cell.arm(arm.id, 1, cx.waker()).is_ready() {
+                    return core::task::Poll::Ready(Ok(true));
+                }
+                if let Some(hw) = hardware.as_mut() {
+                    return hw.as_mut().poll(cx);
+                }
+                core::task::Poll::Pending
+            })
+            .await
+        })
     }
 
     /// Whether the payload (every point) is signalled; no payload is not.
@@ -980,12 +1126,13 @@ pub fn poll_wait(objs: &[Arc<SyncObjCore>], points: &[u64], flags: u32) -> WaitP
     let mut signalled = 0usize;
     for (i, obj) in objs.iter().enumerate() {
         let point = points.get(i).copied().unwrap_or(0);
-        let fence = match find_seqno(obj.fence(), point) {
-            Ok(f) => f.unwrap_or_else(stub),
+        let ready = match find_seqno(obj.fence(), point) {
+            Ok(None) => true,
+            Ok(Some(f)) => available_only || f.is_signalled(),
             Err(()) if lenient => continue,
             Err(()) => return WaitPoll::Invalid,
         };
-        if available_only || fence.is_signalled() {
+        if ready {
             if signalled == 0 {
                 first = i as u32;
             }

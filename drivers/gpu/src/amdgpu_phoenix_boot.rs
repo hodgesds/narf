@@ -1178,9 +1178,9 @@ impl PhoenixColdBoot {
         // one) moved a ring fence: wake fence waiters to re-sample now
         // instead of at their poll cap. Notify after the drain so a
         // woken waiter never races the ring state it samples.
-        let mut signaled = batch.lost;
+        let mut signaled = false;
         for event in batch.events() {
-            signaled |= cp_eop(&event.vector) || cp_fault(&event.vector);
+            signaled |= cp_eop(&event.vector);
             let v = event.vector;
             if cp_fault(&v) {
                 fault = Some(Error::ClientFault {
@@ -1204,8 +1204,12 @@ impl PhoenixColdBoot {
                 }
             }
         }
-        if signaled {
+        if batch.lost || fault.is_some() {
             crate::amdgpu_fence_navi22::notify_all();
+        } else if signaled {
+            // Phoenix clients wait on the shared change sequence. The
+            // per-engine low-level IRQ slots belong to the RDNA2 queues.
+            crate::amdgpu_fence_navi22::notify_change();
         }
         if !batch.pending {
             crate::amdgpu_vmid::ih_drained();

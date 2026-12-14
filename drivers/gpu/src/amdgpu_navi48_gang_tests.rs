@@ -120,22 +120,22 @@ fn navi4_gang_leader_fence_waits_for_all_members_and_preserves_context_order() -
     let mut completed = [0; RINGS];
     completed[0] = 8;
     completed[1] = 2;
-    assert!(!ledger.done(completed, 7));
+    assert!(!ledger.done(7, |ticket| job_done(completed, ticket)));
     assert!(
-        !ledger.done(completed, 8),
-        "later leader context cannot hide outstanding READ follower"
+        ledger.done(8, |ticket| job_done(completed, ticket)),
+        "an independent ticket is ready while the gang follower is pending"
     );
-    assert!(ledger.done(completed, 6));
-    ledger.retire(completed);
+    assert!(ledger.done(6, |ticket| job_done(completed, ticket)));
+    ledger.retire(|t| job_done(completed, t));
     assert!(ledger.busy());
     assert_eq!(
         ledger.error(7, |t| (t == ((1 << 32) | 3)).then_some(FsError::Canceled)),
         Some(FsError::Canceled)
     );
     completed[1] = 3;
-    assert!(ledger.done(completed, 7));
-    assert!(ledger.done(completed, 8));
-    ledger.retire(completed);
+    assert!(ledger.done(7, |ticket| job_done(completed, ticket)));
+    assert!(ledger.done(8, |ticket| job_done(completed, ticket)));
+    ledger.retire(|t| job_done(completed, t));
     assert!(!ledger.busy());
     TestResult::Pass
 }
@@ -150,18 +150,20 @@ fn navi4_gang_wrap_and_reverse_leader_keep_follower_lifetimes() -> TestResult {
     let mut completed = [0; RINGS];
     completed[0] = 1;
     completed[1] = 8;
-    assert!(!ledger.done(completed, 1));
+    assert!(ledger.done(1, |ticket| job_done(completed, ticket)));
+    assert!(!ledger.done(0xffff_fffe, |ticket| job_done(completed, ticket)));
     completed[1] = 9;
-    assert!(ledger.done(completed, 1));
-    ledger.retire(completed);
+    assert!(ledger.done(0xffff_fffe, |ticket| job_done(completed, ticket)));
+    assert!(ledger.done(1, |ticket| job_done(completed, ticket)));
+    ledger.retire(|t| job_done(completed, t));
     ledger.reserve().unwrap();
     ledger.push([4, (1 << 32) | 11], 1);
     completed[0] = 3;
     completed[1] = 12;
-    assert!(!ledger.done(completed, (1 << 32) | 11));
-    assert!(!ledger.done(completed, (1 << 32) | 12));
+    assert!(!ledger.done((1 << 32) | 11, |ticket| job_done(completed, ticket)));
+    assert!(ledger.done((1 << 32) | 12, |ticket| job_done(completed, ticket)));
     completed[0] = 4;
-    assert!(ledger.done(completed, (1 << 32) | 12));
+    assert!(ledger.done((1 << 32) | 11, |ticket| job_done(completed, ticket)));
     TestResult::Pass
 }
 kernel_test_in!(
@@ -186,14 +188,18 @@ fn navi4_gang_shared_resources_retire_only_after_both_physical_fences() -> TestR
     let mut completed = [0; RINGS];
     completed[0] = 7;
     completed[1] = 2;
-    crate::amdgpu_cs::retire(CARD, &|t| ledger.done(completed, t));
+    crate::amdgpu_cs::retire(CARD, &|t| {
+        ledger.done(t, |ticket| job_done(completed, ticket))
+    });
     assert_eq!(
         count.load(Ordering::SeqCst),
         0,
         "leader alone cannot release BO/PTE leases"
     );
     completed[1] = 3;
-    crate::amdgpu_cs::retire(CARD, &|t| ledger.done(completed, t));
+    crate::amdgpu_cs::retire(CARD, &|t| {
+        ledger.done(t, |ticket| job_done(completed, ticket))
+    });
     assert_eq!(count.load(Ordering::SeqCst), 1);
     TestResult::Pass
 }
@@ -251,7 +257,7 @@ fn navi4_gang_follower_error_survives_aggregate_metadata_retirement() -> TestRes
     let mut completed = [0; RINGS];
     completed[0] = 1;
     completed[1] = 1;
-    ledger.retire(completed);
+    ledger.retire(|t| job_done(completed, t));
     assert!(!ledger.busy());
     assert_eq!(watches[0].error(1), Some(FsError::TimedOut));
     assert_eq!(watches[0].successor().error(1), Some(FsError::TimedOut));
@@ -328,4 +334,36 @@ fn navi4_gang_unrelated_relocation_does_not_retire_error_signals() -> TestResult
 kernel_test_in!(
     "drivers/gpu/navi48",
     navi4_gang_unrelated_relocation_does_not_retire_error_signals
+);
+
+fn navi4_gang_follower_reserved_below_watermark_stays_pending() -> TestResult {
+    let mut watches = [const { crate::amdgpu_ring_watch::RingWatch::new() }; RINGS];
+    let leader = watches[0].reserve().unwrap();
+    let follower = watches[1].reserve().unwrap();
+    let later = watches[1].reserve().unwrap();
+    let health = Arc::new(Health::default());
+    let job = queues::Job::new(1, 1, 0x1000, &[(0x2000, 4)]).unwrap();
+    watches[0].submitted(leader, 7, job, health.clone(), 0);
+    watches[1].submitted(later, 10, job, health.clone(), 0);
+    let mut ledger = Ledger::new();
+    ledger.reserve().unwrap();
+    ledger.push([u64::from(leader), (1 << 32) | u64::from(follower)], 0);
+    let mut completed = [0; RINGS];
+    completed[0] = watches[0].progress(7, 1);
+    completed[1] = watches[1].progress(10, 1);
+    let done = |t| ticket_retired(&watches, completed, t);
+    assert!(!ledger.done(u64::from(leader), done));
+    ledger.retire(done);
+    assert!(ledger.busy());
+    watches[1].submitted(follower, 11, job, health, 2);
+    completed[1] = watches[1].progress(11, 3);
+    let done = |t| ticket_retired(&watches, completed, t);
+    assert!(ledger.done(u64::from(leader), done));
+    ledger.retire(done);
+    assert!(!ledger.busy());
+    TestResult::Pass
+}
+kernel_test_in!(
+    "drivers/gpu/navi48",
+    navi4_gang_follower_reserved_below_watermark_stays_pending
 );

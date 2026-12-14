@@ -569,6 +569,32 @@ impl VmidManager {
         })
     }
 
+    /// Try the usual LRU/reuse decision with only proven final job fences.
+    /// An unresolved job or a cross-ring VM programming fence that the
+    /// decision actually consulted requires a fresh sample. In particular
+    /// a VM fence never stands in for the final fence of an active job.
+    pub(crate) fn grab_from_completed(&self, req: GrabRequest, completed: &[u32]) -> Option<Grant> {
+        let needs_sample = core::cell::Cell::new(false);
+        let grant = self.grab(req, &|ticket| {
+            // The upper bits include the reset epoch and VM-programming tag.
+            // A zero watermark may mean "never observed", including when a
+            // wrap-safe compare would otherwise accept a high sequence.
+            let ring = (ticket >> 32) as u32;
+            if ring >> 4 == req.ring >> 4
+                && completed
+                    .get(crate::amdgpu_jobs::ring_id(ticket))
+                    .is_some_and(|&seq| {
+                        seq != 0 && crate::amdgpu_fence_navi22::signaled(seq, ticket as u32)
+                    })
+            {
+                return true;
+            }
+            needs_sample.set(true);
+            false
+        });
+        grant.filter(|_| !needs_sample.get())
+    }
+
     /// Record that job `ticket` runs `req` under `grant` (from `grab`).
     pub fn commit(&mut self, req: GrabRequest, grant: Grant, ticket: u64) {
         self.commit_with_flush(req, grant, ticket, ticket);

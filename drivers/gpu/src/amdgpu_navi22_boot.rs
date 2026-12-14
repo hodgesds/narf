@@ -527,7 +527,7 @@ fn cp_fault_engine(iv: &crate::amdgpu_ih_navi22::Iv) -> Option<crate::amdgpu_fen
 }
 static CP_FAULTS: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
 
-/// One task per source forwards completions or reports CP errors. Subscribe
+/// One IH waiter forwards queue completions and reports CP errors. Subscribe
 /// to every source before unmasking hardware. A terminal IH error wakes all
 /// waiters so each re-samples and observes device loss. Raphael's graphics
 /// coordinator routes through this too (its SDMA1-3 sources never fire).
@@ -535,7 +535,7 @@ pub(crate) fn route_fences(
     ih: &crate::amdgpu_ih_navi22::Handle,
 ) -> Result<(), crate::amdgpu_ih_navi22::Error> {
     use crate::amdgpu_ih_navi22::source;
-    let mut subscriptions = alloc::vec::Vec::new();
+    let mut subscriptions = ih.subscriptions();
     for from in [
         source::GFX_EOP,
         source::SDMA0_TRAP,
@@ -546,52 +546,48 @@ pub(crate) fn route_fences(
         source::GFX_PRIV_REG,
         source::GFX_PRIV_INSTR,
     ] {
-        let fault = matches!(
-            from,
-            source::GFX_BAD_OPCODE | source::GFX_PRIV_REG | source::GFX_PRIV_INSTR
-        );
-        subscriptions.push((fault, ih.subscribe(from)?));
+        subscriptions.add(from)?;
     }
     let generation = crate::amdgpu_fence_navi22::generation();
-    for (fault, mut subscription) in subscriptions {
-        narf_scheduler::spawn(async move {
-            loop {
-                match subscription.wait().await {
-                    Ok(iv) => {
-                        if let Some(engine) = fence_engine(&iv) {
-                            crate::amdgpu_fence_navi22::notify(engine);
-                            crate::amdgpu_navi22_cs::fence_interrupt(engine);
-                        } else if fault {
-                            // An old IH task may have waited across a reset.
-                            // Never charge its fault to the replacement owner.
-                            if crate::amdgpu_fence_navi22::generation() != generation {
-                                return;
-                            }
-                            let engine = cp_fault_engine(&iv);
-                            let seen =
-                                CP_FAULTS.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
-                            if seen < 16 {
-                                use core::fmt::Write;
-                                let _ = writeln!(narf_console::Writer,
+    narf_scheduler::spawn(async move {
+        loop {
+            match subscriptions.wait().await {
+                Ok(iv) => {
+                    if let Some(engine) = fence_engine(&iv) {
+                        crate::amdgpu_navi22_cs::fence_interrupt(engine);
+                        crate::amdgpu_fence_navi22::notify(engine);
+                    } else if matches!(
+                        iv.source(),
+                        source::GFX_BAD_OPCODE | source::GFX_PRIV_REG | source::GFX_PRIV_INSTR
+                    ) {
+                        // An old IH task may have waited across a reset.
+                        // Never charge its fault to the replacement owner.
+                        if crate::amdgpu_fence_navi22::generation() != generation {
+                            continue;
+                        }
+                        let engine = cp_fault_engine(&iv);
+                        let seen = CP_FAULTS.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+                        if seen < 16 {
+                            use core::fmt::Write;
+                            let _ = writeln!(narf_console::Writer,
                                     "amdgpu: navi22 CP fault src={} ring={:#x} vmid={} pasid={} engine={engine:?} epoch={generation} data={:x?}",
                                     iv.src, iv.ring_id, iv.vmid, iv.pasid, iv.src_data);
-                            }
-                            if let Some(engine) = engine {
-                                // Error completion wakes clients but does not
-                                // retire GPU-reachable memory. The watchdog
-                                // retains responsibility for device recovery.
-                                crate::amdgpu_navi22_cs::hung(engine, generation);
-                            }
+                        }
+                        if let Some(engine) = engine {
+                            // Error completion wakes clients but does not
+                            // retire GPU-reachable memory. The watchdog
+                            // retains responsibility for device recovery.
+                            crate::amdgpu_navi22_cs::hung(engine, generation);
                         }
                     }
-                    Err(_) => {
-                        crate::amdgpu_fence_navi22::notify_all();
-                        return;
-                    }
+                }
+                Err(_) => {
+                    crate::amdgpu_fence_navi22::notify_all();
+                    return;
                 }
             }
-        });
-    }
+        }
+    });
     Ok(())
 }
 /// Device loss and revoked authority stop the boot; any other failure of the

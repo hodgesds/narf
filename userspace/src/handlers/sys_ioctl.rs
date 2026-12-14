@@ -147,6 +147,7 @@ struct DeviceIoctlContext {
     /// ([`narf_filesystem::IoctlContext::restart_after`]): the
     /// `CLOCK_MONOTONIC` re-poll deadline of the park.
     restart_deadline_ns: core::sync::atomic::AtomicU64,
+    restart_hint: narf_lib::sync::IrqSafeSpinLock<Option<narf_filesystem::FsFuture<'static, bool>>>,
 }
 
 impl narf_filesystem::IoctlContext for DeviceIoctlContext {
@@ -356,6 +357,20 @@ impl narf_filesystem::IoctlContext for DeviceIoctlContext {
     /// `park_reexecute_on_io_until` once the driver returns. Possible only
     /// for a user task with an executor to yield to, the same condition the
     /// park itself requires.
+    fn restart_on(
+        &self,
+        repoll_ns: u64,
+        make_hint: &mut dyn FnMut() -> Option<narf_filesystem::FsFuture<'static, bool>>,
+    ) -> bool {
+        if !self.restart_after(repoll_ns) {
+            return false;
+        }
+        if narf_scheduler::stackful::current_stackful_waker().is_some() {
+            *self.restart_hint.lock() = make_hint();
+        }
+        true
+    }
+
     fn restart_after(&self, repoll_ns: u64) -> bool {
         if crate::user_task::current_user_task().is_none()
             || crate::user_task::yield_hook().is_none()
@@ -495,7 +510,7 @@ impl narf_filesystem::DrmFence for VblankFence {
 /// `poll_deadline`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum PointKind {
-    /// Driver completion object: no interrupt waker yet, re-polled every 1 ms.
+    /// Driver completion object, with a 1 ms fallback where no IRQ hint exists.
     Device,
     /// Time-based fence signalling at this `CLOCK_MONOTONIC` instant.
     Vblank(u64),
@@ -602,6 +617,8 @@ fn strscpy(dst: &mut [u8], src: &[u8]) {
 /// `DMA_BUF_IOCTL_IMPORT_SYNC_FILE` reject arbitrary descriptors exactly
 /// like `sync_file_fdget()` does on Linux.
 struct DrmSyncFile {
+    /// Only a file observed through poll/epoll needs a device completion watch.
+    ready: narf_lib::sync::OnceLock<Option<Arc<narf_lib::readiness::Readiness>>>,
     /// `dma_fence_unwrap` leaves; never empty.
     points: Vec<SyncPoint>,
     /// `Some(context)` when the file's fence is a `dma_fence_array`.
@@ -632,6 +649,7 @@ fn sync_neg(errno: i64) -> Result<u64, narf_filesystem::FsError> {
 impl DrmSyncFile {
     fn single(fence: Arc<dyn narf_filesystem::DrmFence>, kind: PointKind) -> Self {
         Self {
+            ready: Default::default(),
             points: alloc::vec![SyncPoint::new(fence, kind)],
             array_context: None,
             user_name: [0; 32],
@@ -668,6 +686,7 @@ impl DrmSyncFile {
             0 => Self::signalled_stub(),
             1 => Self::device(fences.into_iter().next().unwrap()),
             _ => Self {
+                ready: Default::default(),
                 points: fences
                     .into_iter()
                     .map(|fence| SyncPoint::new(fence, PointKind::Device))
@@ -675,6 +694,71 @@ impl DrmSyncFile {
                 array_context: Some(fence_context_alloc()),
                 user_name: [0; 32],
             },
+        }
+    }
+
+    /// One shared readiness level for all pollers of this sync_file. Let only
+    /// the successful installer start the watch. Time-only and unsupported
+    /// files keep their original poll deadlines.
+    fn completion_readiness(&self) -> Option<&narf_lib::readiness::Readiness> {
+        if self.ready.get().is_none() {
+            let now = narf_time::monotonic_ns();
+            let native = self.points.iter().any(|p| {
+                p.kind == PointKind::Device
+                    && !p.signalled()
+                    && p.fence.clone().completion_hint(now).is_some()
+            });
+            let cell = native.then(|| Arc::new(narf_lib::readiness::Readiness::new(0)));
+            if self.ready.set(cell.clone()).is_ok() {
+                if let Some(cell) = cell {
+                    narf_scheduler::spawn(Self::watch_completion(
+                        Arc::downgrade(&cell),
+                        self.points.iter().map(SyncPoint::fork).collect(),
+                    ));
+                }
+            }
+        }
+        self.ready.get().and_then(Option::as_deref)
+    }
+
+    async fn watch_completion(
+        cell: alloc::sync::Weak<narf_lib::readiness::Readiness>,
+        points: Vec<SyncPoint>,
+    ) {
+        use core::future::Future;
+        for point in points {
+            while !point.signalled() {
+                if cell.strong_count() == 0 {
+                    return;
+                }
+                let now = narf_time::monotonic_ns();
+                let mut deadline = now.saturating_add(1_000_000);
+                if let PointKind::Vblank(at) = point.kind {
+                    deadline = deadline.min(at);
+                }
+                let mut hint = point.fence.clone().completion_hint(deadline);
+                let mut timer = core::pin::pin!(narf_time::SleepUntil::new(
+                    narf_time::Deadline::after_ns(deadline.saturating_sub(now)).as_instant()
+                ));
+                let hinted = core::future::poll_fn(|cx| {
+                    if hint
+                        .as_mut()
+                        .is_some_and(|f| f.as_mut().poll(cx).is_ready())
+                    {
+                        return core::task::Poll::Ready(true);
+                    }
+                    timer.as_mut().poll(cx).map(|()| false)
+                })
+                .await;
+                // An unsupported or failed device can report an immediate hint
+                // without a terminal fence. Bound the retry on that path.
+                if hinted && !point.signalled() {
+                    timer.as_mut().await;
+                }
+            }
+        }
+        if let Some(cell) = cell.upgrade() {
+            cell.set(narf_filesystem::POLL_IN, 0);
         }
     }
 
@@ -753,6 +837,7 @@ impl DrmSyncFile {
         }
         let array_context = (points.len() > 1).then(fence_context_alloc);
         Self {
+            ready: Default::default(),
             points,
             array_context,
             user_name,
@@ -982,12 +1067,15 @@ impl narf_filesystem::FileOps for DrmSyncFile {
         }
     }
 
+    fn readiness(&self) -> Option<&narf_lib::readiness::Readiness> {
+        self.completion_readiness()
+    }
+
     /// The earliest instant an unsignalled leaf needs re-examining: a
     /// time-based leaf's signal time (`poll.rs::poll_nearest_deadline`
     /// clamps a parked poll to it, so a compositor sleeping on an atomic
     /// out-fence wakes at the vblank), or a 1 ms re-poll for a device leaf,
-    /// whose completion has no interrupt waker yet and is reaped on the
-    /// re-poll without busy-spinning.
+    /// when no completion watch could be armed.
     ///
     /// Once everything has signalled the file keeps publishing an (expired)
     /// deadline until poll observes the level: expiry between poll's
@@ -996,6 +1084,9 @@ impl narf_filesystem::FileOps for DrmSyncFile {
     /// made solely of born-signalled stubs, which no scan can see pending,
     /// publishes none.
     fn poll_deadline(&self) -> Option<u64> {
+        if self.ready.get().is_some_and(Option::is_some) {
+            return None;
+        }
         let now = narf_time::wall::monotonic_ns();
         let mut pending = None::<u64>;
         let mut settled = None::<u64>;
@@ -1015,9 +1106,7 @@ impl narf_filesystem::FileOps for DrmSyncFile {
         pending.or(settled)
     }
 
-    /// Parkable readiness source. Device-fence completion is discovered by
-    /// the one-millisecond `poll_deadline` recheck above; time-based fences
-    /// wake at their exact deadline.
+    /// Poll can park on the native watch or the published fallback deadline.
     fn readiness_notifies(&self) -> bool {
         true
     }
@@ -2122,6 +2211,7 @@ pub(crate) fn sys_ioctl(ctx: &mut dyn TrapContext) {
         nonblocking: status_flags & crate::fd::O_NONBLOCK != 0,
         writable: status_flags & crate::fd::O_ACCMODE != crate::fd::O_RDONLY,
         restart_deadline_ns: core::sync::atomic::AtomicU64::new(0),
+        restart_hint: narf_lib::sync::IrqSafeSpinLock::new(None),
     };
     let ioctl_result = poll_blocking(ops.ioctl_user(cmd, arg as u64, &ioctl_context))
         .unwrap_or(Err(narf_filesystem::FsError::WouldBlock));
@@ -2137,9 +2227,30 @@ pub(crate) fn sys_ioctl(ctx: &mut dyn TrapContext) {
     if restart_deadline != 0
         && matches!(ioctl_result, Err(narf_filesystem::FsError::WouldBlock))
         && out_fence.is_none()
-        && park_reexecute_on_io_until(ctx, restart_deadline, false)
     {
-        return;
+        let mut hint = ioctl_context.restart_hint.lock().take();
+        let mut deadline = restart_deadline;
+        let mut armed = false;
+        if let (Some(event), Some(waker)) = (
+            hint.as_mut(),
+            narf_scheduler::stackful::current_stackful_waker(),
+        ) {
+            // Retain the registration across the interruptible park. A
+            // completion during setup re-executes immediately.
+            match event
+                .as_mut()
+                .poll(&mut core::task::Context::from_waker(&waker))
+            {
+                core::task::Poll::Pending => armed = true,
+                core::task::Poll::Ready(Ok(true)) => {
+                    deadline = narf_time::wall::monotonic_ns().max(1)
+                }
+                core::task::Poll::Ready(_) => {}
+            }
+        }
+        if park_reexecute_on_io_until(ctx, deadline, armed) {
+            return;
+        }
     }
     if ioctl_result.is_ok() {
         // Atomic OUT_FENCE_PTR: the DRM bridge recorded one (user pointer,
@@ -2590,6 +2701,7 @@ mod pin_tests {
                     nonblocking: false,
                     writable: true,
                     restart_deadline_ns: core::sync::atomic::AtomicU64::new(0),
+                    restart_hint: narf_lib::sync::IrqSafeSpinLock::new(None),
                 };
                 let pins = context
                     .pin_user_pages(rw, 2, true)

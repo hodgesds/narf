@@ -5783,7 +5783,11 @@ pub(crate) fn wait_atomic_in_fences(arg: u64, context: &dyn IoctlContext) -> Res
             if fence.is_signalled() {
                 continue;
             }
-            if context.restart_after(FENCE_REPOLL_NS) {
+            if context.restart_on(FENCE_REPOLL_NS, &mut || {
+                fence
+                    .clone()
+                    .completion_hint(narf_time::monotonic_ns().saturating_add(FENCE_REPOLL_NS))
+            }) {
                 return Err(FsError::WouldBlock);
             }
             if !fence.wait(FENCE_TIMEOUT_MS) {

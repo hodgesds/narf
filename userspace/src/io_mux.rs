@@ -81,6 +81,16 @@ impl EventFd {
 }
 
 impl FileOps for EventFd {
+    fn signal_eventfd(&self) -> bool {
+        // Linux fs/eventfd.c eventfd_signal_mask permits ULLONG_MAX.
+        // A saturated kernel signal is still a readable/error wake.
+        let _ = self
+            .counter
+            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |n| n.checked_add(1));
+        self.sync_readiness(POLL_IN | narf_filesystem::POLL_ERR, true);
+        true
+    }
+
     /// Linux `eventfd2` creates its file with `anon_inode_getfile_fmode("[eventfd]")`: every such file shares the ONE `anon_inodefs` inode
     /// (`fs/anon_inodes.c::anon_inode_inode`), so all of them report the
     /// same `(st_dev, st_ino)`.
@@ -240,13 +250,16 @@ impl FileOps for EventFd {
     }
 
     fn poll_readiness(&self) -> u32 {
+        let count = self.counter.load(Ordering::Acquire);
         let mut bits = 0;
-        if self.counter.load(Ordering::Acquire) > 0 {
+        if count > 0 {
             bits |= POLL_IN;
         }
-        // Always writable until u64::MAX-1 (close to never).
-        if self.counter.load(Ordering::Acquire) < u64::MAX - 1 {
+        if count < u64::MAX - 1 {
             bits |= POLL_OUT;
+        }
+        if count == u64::MAX {
+            bits |= narf_filesystem::POLL_ERR;
         }
         bits
     }
