@@ -350,6 +350,13 @@ fn rename_impl(
         ));
         return match outcome {
             Some(Ok(())) => {
+                // `IS_DIRSYNC(dir)`: both directories commit before
+                // returning (they share a mount, checked above).
+                if let Err(error) = dirsync_parent(old_path, &*old_side.parent)
+                    .and_then(|()| dirsync_parent(new_path, &*new_side.parent))
+                {
+                    return rename_errno(error) as i64;
+                }
                 crate::mqueue::notify_moved(old_path, new_path);
                 crate::mqueue::notify_moved(new_path, old_path);
                 // `d_exchange`: open files under either name follow it.
@@ -388,6 +395,10 @@ fn rename_impl(
     let outcome = poll_blocking(old_side.parent.rename(&old_side.leaf, &new_side.leaf));
     match outcome {
         Some(Ok(())) => {
+            // `IS_DIRSYNC(dir)`: the move commits before returning.
+            if let Err(error) = dirsync_parent(old_path, &*old_side.parent) {
+                return rename_errno(error) as i64;
+            }
             // inotify: paired IN_MOVED_FROM/IN_MOVED_TO sharing a cookie.
             crate::mqueue::notify_moved(old_path, new_path);
             // `d_move`: the files open at the old name, and below it when a

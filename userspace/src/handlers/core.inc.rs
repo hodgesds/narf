@@ -2588,7 +2588,19 @@ fn open_impl_reserved(
                     permissions = inherited.mode;
                     inherited_access = inherited.access;
                     owner = (inherited.uid, inherited.gid);
-                    poll_blocking(parent.create_with_attrs(&leaf, permissions, owner.0, owner.1))
+                    // `IS_DIRSYNC(dir)`: the new name commits before the
+                    // open returns.
+                    match poll_blocking(parent.create_with_attrs(
+                        &leaf,
+                        permissions,
+                        owner.0,
+                        owner.1,
+                    )) {
+                        Some(Ok(file)) => {
+                            Some(dirsync_parent(path, &*parent).map(|()| file))
+                        }
+                        other => other,
+                    }
                 })
                 .or_else(|| {
                     resolve_parent_dir_async(path).map(|(parent, leaf)| {
@@ -2600,7 +2612,19 @@ fn open_impl_reserved(
                         permissions = inherited.mode;
                         inherited_access = inherited.access;
                         owner = (inherited.uid, inherited.gid);
-                        poll_blocking(parent.create_with_attrs(&leaf, permissions, owner.0, owner.1))
+                        // `IS_DIRSYNC(dir)`: the new name commits before the
+                    // open returns.
+                    match poll_blocking(parent.create_with_attrs(
+                        &leaf,
+                        permissions,
+                        owner.0,
+                        owner.1,
+                    )) {
+                        Some(Ok(file)) => {
+                            Some(dirsync_parent(path, &*parent).map(|()| file))
+                        }
+                        other => other,
+                    }
                     })
                 });
             match create_result {
@@ -3814,7 +3838,7 @@ fn mknod_common(raw_path: &str, mode: u64, dev: u64) -> SyscallReturn {
     if (fmt == S_IFCHR || fmt == S_IFBLK) && !capable(CAP_MKNOD) {
         return errno_ret(EPERM); // -EPERM
     }
-    mknod_create(&*parent, &leaf, mode, fmt, dev)
+    mknod_create(path_ref, &*parent, &leaf, mode, fmt, dev)
 }
 
 /// `fs/namei.c::may_mknod` — the node-type screen `do_mknodat` runs before
@@ -3852,6 +3876,7 @@ fn may_mknod(mode: u64) -> Result<(), i64> {
 /// The node-creating tail of [`mknod_common`], once every `filename_create`
 /// / `vfs_mknod` check has passed.
 fn mknod_create(
+    path: &str,
     parent: &dyn narf_filesystem::DirOps,
     leaf: &str,
     mode: u64,
@@ -3928,6 +3953,10 @@ fn mknod_create(
                     0,
                 ));
             }
+            // `IS_DIRSYNC(dir)`: the new name commits before returning.
+            if dirsync_parent(path, parent).is_err() {
+                return errno_ret(EIO);
+            }
             SyscallReturn::ok(0)
         }
         // The parent resolved and the type is one mknod can make, so a failure
@@ -3973,6 +4002,8 @@ pub(crate) fn create_unix_socket_node(path: &str) {
             if let Some(acl) = inherited.access {
                 let _ = poll_blocking(file.set_xattr("system.posix_acl_access", &acl, 0));
             }
+            // `IS_DIRSYNC(dir)`, best-effort like the node itself.
+            let _ = dirsync_parent(path_ref, &*parent);
             crate::mqueue::notify_create(&abs, false);
         }
     }
@@ -5207,7 +5238,16 @@ fn cross_dir_rename(old_abs: &str, new_abs: &str) -> u64 {
             }
 
             match poll_blocking(old_dir.rename_to(old_leaf, &*new_dir, new_leaf, 0)) {
-                Some(Ok(())) => return 0,
+                Some(Ok(())) => {
+                    // `IS_DIRSYNC(dir)`: both directories commit before
+                    // returning.
+                    return match dirsync_parent(old_abs, &*old_dir)
+                        .and_then(|()| dirsync_parent(new_abs, &*new_dir))
+                    {
+                        Ok(()) => 0,
+                        Err(error) => rename_errno(error) as i64,
+                    };
+                }
                 Some(Err(narf_filesystem::FsError::Unsupported)) | None => {}
                 Some(Err(e)) => return rename_errno(e) as i64,
             }
@@ -5234,7 +5274,14 @@ fn cross_dir_rename(old_abs: &str, new_abs: &str) -> u64 {
                 _ => return EXDEV,
             }
             match poll_blocking(old_dir.unlink(old_leaf)) {
-                Some(Ok(())) => 0,
+                Some(Ok(())) => match dirsync_parent(old_abs, &*old_dir)
+                    .and_then(|()| dirsync_parent(new_abs, &*new_dir))
+                {
+                    // `IS_DIRSYNC(dir)`: both directories commit before
+                    // returning.
+                    Ok(()) => 0,
+                    Err(error) => rename_errno(error) as i64,
+                },
                 // The new name is live but the old one wouldn't go away.
                 // Undo the link so the move is all-or-nothing rather than
                 // leaving the file visible under both names.
@@ -5337,7 +5384,12 @@ fn link_impl(ctx: &mut dyn TrapContext, old_raw: &str, new_raw: &str) {
             &old_path,
             &new_path,
             |_fs, old_dir, old_leaf, new_dir, new_leaf| {
-                poll_blocking(old_dir.link_to(old_leaf, &*new_dir, new_leaf))
+                match poll_blocking(old_dir.link_to(old_leaf, &*new_dir, new_leaf)) {
+                    // `IS_DIRSYNC(dir)`: the directory gaining the name
+                    // commits before returning.
+                    Some(Ok(())) => Some(dirsync_parent(&new_path, &*new_dir)),
+                    other => other,
+                }
             },
         );
         match outcome {
@@ -5381,7 +5433,11 @@ fn link_impl(ctx: &mut dyn TrapContext, old_raw: &str, new_raw: &str) {
     let new_leaf = alloc::string::String::from(&new_path[new_split + 1..]);
     let outcome = narf_filesystem::registry()
         .resolve_parent_absolute(&old_path, |_fs, parent, old_leaf| {
-            poll_blocking(parent.link(old_leaf, &new_leaf))
+            match poll_blocking(parent.link(old_leaf, &new_leaf)) {
+                // `IS_DIRSYNC(dir)`: the new name commits before returning.
+                Some(Ok(())) => Some(dirsync_parent(&new_path, &*parent)),
+                other => other,
+            }
         });
     match outcome {
         Some(Some(Ok(()))) => {
@@ -5447,6 +5503,10 @@ fn link_fd_node_impl(task: u64, src_fd: u32, new_path: &str) -> i64 {
     };
     match poll_blocking(dir.link_node(&new_leaf, node)) {
         Some(Ok(())) => {
+            // `IS_DIRSYNC(dir)`: the new name commits before returning.
+            if dirsync_parent(new_path, &*dir).is_err() {
+                return -EIO;
+            }
             crate::mqueue::notify_create(new_path, false);
             0
         }
@@ -6307,6 +6367,9 @@ fn copy_fd_to_fd(
     });
     let input_ops = &input.ops;
     let output_ops = &output.ops;
+    // Where the output range starts, for the synchronous-write commit
+    // below (`generic_write_sync` over the bytes this transfer moved).
+    let output_start = out_off;
 
     let mut total = 0usize;
     // Transfer granularity for splice/sendfile/copy_file_range. Sized to a
@@ -6419,6 +6482,29 @@ fn copy_fd_to_fd(
         out_off = out_off.saturating_add(moved as u64);
         if moved < want {
             break;
+        }
+    }
+
+    // `generic_write_sync` for the sink: a description opened `O_SYNC`/
+    // `O_DSYNC`, or a file on an `MS_SYNC` mount (`IS_SYNC(inode)`), does
+    // not return until the bytes moved are on stable storage. Streams
+    // (pipes, sockets) have no such promise and are left alone.
+    if total != 0 && !output.ops.is_stream() {
+        let sync = crate::killable_wait::WriteSync::of_description(
+            output.description.status_flags(),
+        )
+        .with_sb_flags(output.description.sb_flags());
+        if sync != crate::killable_wait::WriteSync::None {
+            let last = output_start.saturating_add(total as u64 - 1);
+            match poll_blocking(output.ops.fsync_range(
+                output_start,
+                last,
+                sync == crate::killable_wait::WriteSync::Data,
+            )) {
+                Some(Ok(())) => {}
+                Some(Err(error)) => return Err(CopyFdError::Fs(error)),
+                None => return Err(CopyFdError::Fs(narf_filesystem::FsError::WouldBlock)),
+            }
         }
     }
 
@@ -11404,6 +11490,7 @@ fn preadv_pwritev(ctx: &mut dyn TrapContext, is_write: bool, v2: bool) {
             let sync = crate::killable_wait::WriteSync::of_description(
                 endpoint.description.status_flags(),
             )
+            .with_sb_flags(endpoint.description.sb_flags())
             .with_rwf(if v2 { a.arg5 } else { 0 });
             match crate::killable_wait::write(&endpoint.ops, off, &mut payload, sync) {
                 Ok(outcome) => outcome.unwrap_or(Err(narf_filesystem::FsError::WouldBlock)),

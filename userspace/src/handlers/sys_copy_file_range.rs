@@ -299,6 +299,34 @@ pub(crate) fn sys_copy_file_range(ctx: &mut dyn TrapContext) {
         cur_out = start_out.saturating_add(copied as u64);
     }
 
+    // `generic_write_sync` for the destination, as in `copy_fd_to_fd`: an
+    // `O_SYNC`/`O_DSYNC` description or an `MS_SYNC` mount commits the
+    // copied range before returning, reflinked or copied byte by byte.
+    if copied != 0 {
+        let sync = crate::killable_wait::WriteSync::of_description(
+            output.description.status_flags(),
+        )
+        .with_sb_flags(output.description.sb_flags());
+        if sync != crate::killable_wait::WriteSync::None {
+            let last = start_out.saturating_add(copied as u64 - 1);
+            match poll_blocking(output.ops.fsync_range(
+                start_out,
+                last,
+                sync == crate::killable_wait::WriteSync::Data,
+            )) {
+                Some(Ok(())) => {}
+                Some(Err(error)) => {
+                    ctx.set_return(errno_ret(copy_fs_errno(error)));
+                    return;
+                }
+                None => {
+                    ctx.set_return(errno_ret(EIO));
+                    return;
+                }
+            }
+        }
+    }
+
     if copied != 0 {
         if implicit_in {
             input.description.set_offset(cur_in);

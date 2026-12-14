@@ -123,6 +123,14 @@ impl SuperActive {
         (self.inner.as_ref()).is_some_and(|inner| crate::super_magic::sb_noexec(inner.fs.magic()))
     }
 
+    /// This superblock's `s_flags` ([`crate::sb_flags`]); 0 once it is shut
+    /// down. What an open file description asks for `IS_SYNC(inode)` —
+    /// Linux reads `inode->i_sb->s_flags & SB_SYNCHRONOUS` at write time,
+    /// so a remount to `sync`/`async` reaches files already open.
+    pub fn sb_flags(&self) -> u64 {
+        (self.inner.as_ref()).map_or(0, |inner| crate::sb_flags::of(&inner.fs))
+    }
+
     /// Forget this superblock in [`ACTIVE`]. Its slot holds this reference
     /// unless a newer one replaced it after the last strong reference went;
     /// a slot nothing can upgrade any more is stale whichever it was.
@@ -648,5 +656,39 @@ mod tests {
     kernel_test_in!(
         "filesystem/umount",
         smoke_umount_sync_waits_for_the_last_reference
+    );
+
+    /// The active reference an open file holds answers its superblock's
+    /// `s_flags` live: `MS_SYNC`/`MS_DIRSYNC` recorded at mount, and a
+    /// remount to `async` clearing `SB_SYNCHRONOUS` for files already open
+    /// (`IS_SYNC(inode)` reads the superblock at write time). Recording a
+    /// sync flag also arms the sticky `any_sync` gate the write path
+    /// tests first.
+    fn smoke_super_active_reports_live_sb_sync_flags() -> TestResult {
+        use crate::sb_flags::{DIRSYNC, SYNCHRONOUS};
+        let fs = Arc::new(CountFs::default());
+        let dynfs: Arc<dyn FsInstance> = fs.clone();
+        let pin = super::activate(&dynfs, None);
+        if pin.sb_flags() & (SYNCHRONOUS | DIRSYNC) != 0 {
+            return TestResult::Fail("a fresh superblock claimed sync flags");
+        }
+        crate::sb_flags::update(&dynfs, SYNCHRONOUS | DIRSYNC, SYNCHRONOUS | DIRSYNC);
+        if pin.sb_flags() & (SYNCHRONOUS | DIRSYNC) != SYNCHRONOUS | DIRSYNC
+            || !crate::sb_flags::any_sync()
+        {
+            return TestResult::Fail("the mount's sync flags did not reach the active reference");
+        }
+        // `remount,async`: in MS_RMT_MASK, so the bit clears live.
+        crate::sb_flags::update(&dynfs, 0, SYNCHRONOUS);
+        if pin.sb_flags() & SYNCHRONOUS != 0 || pin.sb_flags() & DIRSYNC == 0 {
+            return TestResult::Fail("a remount to async did not clear SB_SYNCHRONOUS live");
+        }
+        drop(pin);
+        let _ = crate::__test_flush_deactivations();
+        TestResult::Pass
+    }
+    kernel_test_in!(
+        "filesystem/umount",
+        smoke_super_active_reports_live_sb_sync_flags
     );
 }

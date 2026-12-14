@@ -335,7 +335,8 @@ pub(crate) fn sys_write(ctx: &mut dyn TrapContext) {
             // `killable_wait::write` also tells the file's cached pages.
             let sync = crate::killable_wait::WriteSync::of_description(
                 endpoint.description.status_flags(),
-            );
+            )
+            .with_sb_flags(endpoint.description.sb_flags());
             match crate::killable_wait::write(&endpoint.ops, offset, &mut payload, sync) {
                 Ok(outcome) => outcome.unwrap_or(Err(narf_filesystem::FsError::WouldBlock)),
                 Err(crate::killable_wait::Killed) => {

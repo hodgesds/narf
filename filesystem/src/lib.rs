@@ -6644,7 +6644,7 @@ pub mod mnt_flags {
 pub mod sb_flags {
     use alloc::sync::{Arc, Weak};
     use alloc::vec::Vec;
-    use core::sync::atomic::{AtomicU64, Ordering};
+    use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
     use narf_lib::sync::IrqSafeSpinLock;
 
     /// `SB_RDONLY`.
@@ -6670,6 +6670,17 @@ pub mod sb_flags {
     /// Bumped on every change so `/proc/<pid>/mountinfo` pollers see a
     /// superblock `ro`/`rw` flip the same way they see an attach.
     static GENERATION: AtomicU64 = AtomicU64::new(0);
+    /// Whether any superblock has ever carried `SYNCHRONOUS`/`DIRSYNC`.
+    /// The write and directory-mutation paths test this first, so a system
+    /// with no sync mount never pays the table lookup. Sticky like
+    /// `SEEN_MNT_FLAGS`: clearing the last sync flag (a remount to `async`)
+    /// only costs the lookup, never skips an enforcement check.
+    static ANY_SYNC: AtomicBool = AtomicBool::new(false);
+
+    /// See [`ANY_SYNC`].
+    pub fn any_sync() -> bool {
+        ANY_SYNC.load(Ordering::Relaxed)
+    }
 
     fn key(fs: &Arc<dyn crate::FsInstance>) -> *const () {
         Arc::as_ptr(fs) as *const ()
@@ -6703,6 +6714,9 @@ pub mod sb_flags {
             }
         };
         drop(table);
+        if next & (SYNCHRONOUS | DIRSYNC) != 0 {
+            ANY_SYNC.store(true, Ordering::Relaxed);
+        }
         if next & RDONLY != 0 {
             // Engage the write-path checks: `mnt_want_write` has to look.
             super::note_mnt_flags(super::mnt_flags::READONLY);

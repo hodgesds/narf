@@ -231,6 +231,9 @@ kernel_test_in!(
 struct NeverFile {
     reads: AtomicUsize,
     writes: AtomicUsize,
+    /// `fsync_range` calls that were not datasync (`generic_write_sync`
+    /// with `WriteSync::Full`).
+    full_syncs: AtomicUsize,
     release: Arc<AtomicBool>,
     /// SIGKILL arrives for [`SYSCALL_TASK`] while its I/O is queued.
     kill_when_queued: Arc<AtomicBool>,
@@ -241,6 +244,7 @@ impl NeverFile {
         Arc::new(Self {
             reads: AtomicUsize::new(0),
             writes: AtomicUsize::new(0),
+            full_syncs: AtomicUsize::new(0),
             release: Arc::new(AtomicBool::new(false)),
             kill_when_queued: Arc::new(AtomicBool::new(false)),
         })
@@ -303,6 +307,15 @@ impl FileOps for NeverFile {
     /// Plain file data, as an on-disk filesystem's regular file reports.
     fn can_poll(&self) -> bool {
         false
+    }
+
+    fn fsync_range<'a>(&'a self, _start: u64, _end: u64, data_only: bool) -> FsFuture<'a, ()> {
+        Box::pin(async move {
+            if !data_only {
+                self.full_syncs.fetch_add(1, Ordering::Relaxed);
+            }
+            Ok(())
+        })
     }
 }
 
@@ -463,6 +476,50 @@ fn smoke_killable_read_and_write_round_trip() -> TestResult {
 kernel_test_in!(
     "userspace/killable",
     smoke_killable_read_and_write_round_trip
+);
+
+/// `IS_SYNC(inode)`: a write with no `O_SYNC` on the description to a file
+/// on an `MS_SYNC` mount (`SB_SYNCHRONOUS`) commits before returning, and
+/// `MS_DIRSYNC` alone does not sync file data — it syncs the parent
+/// directory after a namespace change instead.
+fn smoke_killable_write_syncs_on_a_sync_mount_without_o_sync() -> TestResult {
+    use narf_filesystem::sb_flags::{DIRSYNC, SYNCHRONOUS};
+    // The flag arithmetic on its own: sync raises, dirsync does not, and
+    // neither lowers what the description already asked for.
+    const O_DSYNC: u32 = 0o10000;
+    if WriteSync::of_description(0).with_sb_flags(SYNCHRONOUS) != WriteSync::Full
+        || WriteSync::of_description(0).with_sb_flags(DIRSYNC) != WriteSync::None
+        || WriteSync::of_description(O_DSYNC).with_sb_flags(DIRSYNC) != WriteSync::Data
+        || WriteSync::of_description(0).with_sb_flags(0) != WriteSync::None
+    {
+        return TestResult::Fail("superblock flags gave the wrong write-sync answer");
+    }
+    let _fixture = DetachFixture::new(SYSCALL_TASK);
+    crate::handlers::install_task_id_lookup(syscall_task);
+    let file = NeverFile::new();
+    file.release.store(true, Ordering::Release);
+    let ops: Arc<dyn FileOps> = file.clone();
+    // No O_SYNC anywhere: the mount flag alone owes the commit.
+    let mut payload = alloc::vec![7u8; 16];
+    let sync = WriteSync::of_description(0).with_sb_flags(SYNCHRONOUS);
+    if write(&ops, 0, &mut payload, sync) != Ok(Some(Ok(16)))
+        || file.full_syncs.load(Ordering::Relaxed) != 1
+    {
+        return TestResult::Fail("a write on a sync mount returned before committing");
+    }
+    // Dirsync alone leaves file data to writeback.
+    let mut payload = alloc::vec![7u8; 16];
+    let sync = WriteSync::of_description(0).with_sb_flags(DIRSYNC);
+    if write(&ops, 16, &mut payload, sync) != Ok(Some(Ok(16)))
+        || file.full_syncs.load(Ordering::Relaxed) != 1
+    {
+        return TestResult::Fail("a dirsync mount synced file data it does not owe");
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "userspace/killable",
+    smoke_killable_write_syncs_on_a_sync_mount_without_o_sync
 );
 
 /// A fault fill that outlives its killed task gives its frame back.
