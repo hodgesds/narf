@@ -449,7 +449,7 @@ pub fn alloc_coherent_for(
         (Some(pool), _) => pool.alloc(len, domain, phys_mask)?,
         (None, DmaCoherence::Coherent) => {
             let mask = (phys_mask != u64::MAX).then_some(phys_mask);
-            alloc_with(len, domain, Coherency::Coherent, mask)?
+            alloc_with(len, domain, Coherency::Coherent, mask, true)?
         }
         (None, DmaCoherence::NonCoherent) => return Err(IoError::NoCoherentPool),
     };

@@ -1067,17 +1067,23 @@ impl DmaMem {
         Ok(mem)
     }
 
-    /// [`DmaMem::alloc`] without the zeroing, for a bounce buffer the
-    /// caller immediately overwrites in full before the device sees
-    /// it (the TX data and management-frame copies). Zeroing those
-    /// first is a volatile word store per 4 bytes of every frame,
-    /// immediately overwritten by the copy. The caller must write
-    /// every byte the device will read; bytes past the descriptor's
-    /// length are never read by the device.
+    /// [`DmaMem::alloc`] without the zeroing, for a buffer overwritten
+    /// in full before any byte is read: a bounce buffer the caller
+    /// immediately overwrites before the device sees it (the TX data
+    /// and management-frame copies), or an RX refill buffer the device
+    /// writes (Linux `ath11k_dp_rxbufs_replenish` in
+    /// `drivers/net/wireless/ath/ath11k/dp_rx.c` posts a freshly
+    /// allocated, unzeroed skb; TX frames are DMA-mapped skbs, never
+    /// zeroed either). Zeroing those first is a whole rounded-up page
+    /// of stores per packet, immediately overwritten by the copy or
+    /// the device. The caller must write every byte the device will
+    /// read (bytes past the descriptor's length are never read by the
+    /// device), and must only read bytes the device wrote under a
+    /// device-supplied length/terminator.
     pub fn alloc_unzeroed(len: usize, align: usize) -> Result<DmaMem, TransportError> {
         let align = align.max(1);
         let total = len + if align > 1 { align } else { 0 };
-        let buf = crate::ath11k::platform::dma::alloc_coherent_masked(
+        let buf = crate::ath11k::platform::dma::alloc_coherent_masked_unzeroed(
             total.max(1),
             DMA_DOMAIN,
             ATH11K_COHERENT_DMA_MASK,
@@ -1143,11 +1149,15 @@ impl DmaMem {
         self.buf.as_mut_slice()[o..o + src.len()].copy_from_slice(src);
     }
 
-    /// `memset(.., 0, len)`.
+    /// `memset(.., 0, len)` — every byte, including a non-word-multiple
+    /// tail. This is the sole zeroing behind [`DmaMem::alloc`] now that
+    /// [`DmaMem::alloc_unzeroed`] really is unzeroed, so it must not
+    /// leave the tail stale.
     pub fn zero(&self) {
-        for i in 0..self.len / 4 {
-            self.wr32(i, 0);
-        }
+        // SAFETY: `cpu_mut_ptr` names `self.len` bytes of this buffer's
+        // coherent DMA memory, owned by `self`; the device is not
+        // handed the buffer until after allocation returns.
+        unsafe { core::ptr::write_bytes(self.cpu_mut_ptr(), 0, self.len) };
     }
 
     /// CPU pointer to the (aligned) start of this buffer.

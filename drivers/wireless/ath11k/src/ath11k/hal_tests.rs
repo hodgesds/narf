@@ -1181,6 +1181,15 @@ fn smoke_ath11k_dma_mem_alloc_zeroes_unzeroed_overwrites() -> TestResult {
     let mut buf = [0xffu8; 64];
     zeroed.read_bytes(0, &mut buf);
     check!(buf == [0u8; 64], "alloc must zero");
+    // Including a non-word-multiple tail: alloc's zeroing is the only
+    // zeroing left now that alloc_unzeroed really is unzeroed.
+    let zeroed_tail = match DmaMem::alloc(61, 4) {
+        Ok(m) => m,
+        Err(_) => return TestResult::Fail("zeroed tail alloc"),
+    };
+    let mut tail = [0xffu8; 61];
+    zeroed_tail.read_bytes(0, &mut tail);
+    check!(tail == [0u8; 61], "alloc must zero the tail");
     // The TX bounce path overwrites in full: every written byte
     // reads back, including a non-word-multiple tail.
     let mut bounce = match DmaMem::alloc_unzeroed(61, 4) {

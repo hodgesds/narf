@@ -2827,14 +2827,21 @@ impl Dp {
         req = req.min(num_free);
         let mut num_remain = req;
         while num_remain > 0 {
-            let mem =
-                match DmaMem::alloc(DP_RX_BUFFER_SIZE as usize, DP_RX_BUFFER_ALIGN_SIZE as usize) {
-                    Ok(m) => m,
-                    Err(_) => {
-                        self.stats.rx_buf_alloc_fail += 1;
-                        break;
-                    }
-                };
+            // Unzeroed, as Linux posts refill skbs: the device writes
+            // the RX descriptor and MSDU, and every host read is
+            // governed by the descriptor's lengths (monitor status by
+            // its TLV terminators). Zeroing first was a pool memset
+            // plus a volatile word store per 4 bytes, per buffer.
+            let mem = match DmaMem::alloc_unzeroed(
+                DP_RX_BUFFER_SIZE as usize,
+                DP_RX_BUFFER_ALIGN_SIZE as usize,
+            ) {
+                Ok(m) => m,
+                Err(_) => {
+                    self.stats.rx_buf_alloc_fail += 1;
+                    break;
+                }
+            };
             let paddr = mem.paddr();
             let buf_id = match rx_ring.bufs.alloc(
                 RxBuf {

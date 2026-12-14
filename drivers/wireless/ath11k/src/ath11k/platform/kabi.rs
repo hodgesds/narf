@@ -387,8 +387,33 @@ pub mod dma {
     /// `narf_io::alloc_coherent_masked`: zeroed, wholly below `mask`.
     pub fn alloc_coherent_masked(
         len: usize,
+        domain: DomainId,
+        mask: u64,
+    ) -> Result<DmaBuffer, NoMemory> {
+        alloc_coherent_masked_impl(len, domain, mask, true)
+    }
+
+    /// `narf_io::alloc_coherent_masked_unzeroed`: wholly below `mask`,
+    /// contents unspecified. A pooled block is handed out as-is (the
+    /// per-packet RX-refill/TX-bounce path overwrites it in full, by
+    /// device or CPU, before any byte is read); a direct mapping still
+    /// arrives zeroed from the kernel (`narf_dma_alloc_mapped`), which
+    /// is fine — those are the cold, large allocations. Fresh pool
+    /// chunks likewise arrive kernel-zeroed once per chunk; only the
+    /// per-allocation re-zero is skipped.
+    pub fn alloc_coherent_masked_unzeroed(
+        len: usize,
+        domain: DomainId,
+        mask: u64,
+    ) -> Result<DmaBuffer, NoMemory> {
+        alloc_coherent_masked_impl(len, domain, mask, false)
+    }
+
+    fn alloc_coherent_masked_impl(
+        len: usize,
         _domain: DomainId,
         mask: u64,
+        zero: bool,
     ) -> Result<DmaBuffer, NoMemory> {
         let bits = addr_bits(mask).clamp(32, 64);
         let size = len.max(1).next_power_of_two().max(PAGE);
@@ -430,9 +455,12 @@ pub mod dma {
                 Block { cpu, bus }
             }
         };
-        // SAFETY: `block` names `size` bytes of this module's mapped DMA
-        // memory, owned by no one else until it returns to the pool.
-        unsafe { core::ptr::write_bytes(block.cpu as *mut u8, 0, size) };
+        if zero {
+            // SAFETY: `block` names `size` bytes of this module's mapped
+            // DMA memory, owned by no one else until it returns to the
+            // pool.
+            unsafe { core::ptr::write_bytes(block.cpu as *mut u8, 0, size) };
+        }
         Ok(DmaBuffer {
             cpu: block.cpu,
             bus: block.bus,
