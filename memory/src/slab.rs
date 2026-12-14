@@ -49,7 +49,7 @@ use narf_lib::percpu::{current_cpu, MAX_CPUS};
 use narf_lib::sync::IrqSafeSpinLock;
 
 use crate::buddy::MAX_ORDER;
-use crate::frame::{alloc_frame, alloc_pages_on, free_pages, PhysFrame};
+use crate::frame::{alloc_frame, alloc_pages_on, current_cpu_node, free_pages, PhysFrame};
 use crate::PAGE_SIZE;
 
 mod central;
@@ -967,7 +967,7 @@ static LARGE_IN_USE: AtomicUsize = AtomicUsize::new(0);
 /// `LARGE_IN_USE` counts allocations, which is the wrong unit for anyone
 /// asking how much of the buddy the heap is holding: one order-4 block is
 /// a single allocation and sixteen frames. Both the contiguous path
-/// (`alloc_pages_on(0, order)` → `1 << order` frames) and the scattered
+/// (`alloc_pages_on(node, order)` → `1 << order` frames) and the scattered
 /// vmalloc fallback (`n_pages` order-0 frames) publish their real frame
 /// count here so [`frames_held`] can be exact.
 static LARGE_FRAMES: AtomicUsize = AtomicUsize::new(0);
@@ -1488,8 +1488,11 @@ fn alloc_large(layout: Layout) -> Result<NonNull<u8>, SlabError> {
     // Find the smallest buddy order that fits n_pages.
     // order N covers 1 << N pages.
     let order = pages_to_order(n_pages)?;
-    // Fast path: a physically-contiguous buddy block.
-    if let Ok(frame) = alloc_pages_on(0, order) {
+    // Fast path: a physically-contiguous buddy block, preferring
+    // the allocating CPU's node (alloc_pages_on falls back by
+    // distance). Hard-coding node 0 put every large kernel
+    // allocation on node 0 regardless of where it runs.
+    if let Ok(frame) = alloc_pages_on(current_cpu_node(), order) {
         LARGE_IN_USE.fetch_add(1, Ordering::Relaxed);
         LARGE_FRAMES.fetch_add(1usize << order, Ordering::Relaxed);
         LARGE_LIVE_BY_ORDER[order as usize].fetch_add(1, Ordering::Relaxed);
