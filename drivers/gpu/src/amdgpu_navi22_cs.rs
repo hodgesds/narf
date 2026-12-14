@@ -584,6 +584,42 @@ impl Submitter {
         })
         .await
     }
+    /// Keep the engine owner from the VMID decision through ring publication.
+    /// On the common same-ring path the VMID is free or its job fence is in
+    /// the ledger, and prior VM programming is ordered by the ring itself.
+    /// The ring's throttle still checks live hardware immediately before emit.
+    async fn grab_vmid(
+        &self,
+        request: crate::amdgpu_vmid::GrabRequest,
+    ) -> Result<
+        (
+            crate::amdgpu_rdna2_client::Guard,
+            Option<crate::amdgpu_vmid::Grant>,
+        ),
+        FsError,
+    > {
+        let cached = self.jobs.lock().completed();
+        let owner = crate::amdgpu_rdna2_client::lock().await;
+        let grant = self.vmids.lock().grab_from_completed(request, &cached);
+        if grant.is_some() {
+            return Ok((owner, grant));
+        }
+        drop(owner);
+
+        // Sample outside the owner. Another ring can submit in the meantime,
+        // so run the decision against the live manager again after relocking.
+        let completed = self.progress().ok_or(FsError::NoDevice)?;
+        let vm_completed = self.vm_progress().ok_or(FsError::NoDevice)?;
+        let owner = crate::amdgpu_rdna2_client::lock().await;
+        let grant = self.vmids.lock().grab(request, &|ticket| {
+            if ticket & (1 << 63) != 0 {
+                job_done(self.epoch, vm_completed, ticket & !(1 << 63))
+            } else {
+                job_done(self.epoch, completed, ticket)
+            }
+        });
+        Ok((owner, grant))
+    }
     /// Emit one queued job on ring `id`: the old `submit` body, now run by
     /// the ring's drainer instead of the ioctl.
     async fn emit(&self, job: &crate::amdgpu_cs::QueuedJob, id: usize) -> Result<(), FsError> {
@@ -638,21 +674,6 @@ impl Submitter {
             let (throttle, observed) = {
                 let _permit = self.admit(id).await?;
                 let observed = crate::amdgpu_fence_navi22::change_sequence();
-                // Sample progress and the VM writebacks WITHOUT the owner:
-                // a stale sample is conservative for VMID reuse (it can
-                // only say "not done" for a job that since completed), and
-                // a fence sample on this ring must never block another
-                // ring's emit.
-                let completed = self.progress().ok_or(FsError::NoDevice)?;
-                let vm_completed = self.vm_progress().ok_or(FsError::NoDevice)?;
-                let epoch = self.epoch;
-                let done = |t| {
-                    if t & (1 << 63) != 0 {
-                        job_done(epoch, vm_completed, t & !(1 << 63))
-                    } else {
-                        job_done(epoch, completed, t)
-                    }
-                };
                 // amdgpu_ib_schedule takes no GFXOFF reference: a
                 // submission writes only the ring (system memory) and
                 // the doorbell, which wakes GC from GFXOFF itself. A
@@ -663,7 +684,11 @@ impl Submitter {
                 // the ring emit and the commit must stay atomic against
                 // another client's grab of the same VMID. No fence
                 // sample and no wait happens under it.
-                let mut owner = crate::amdgpu_rdna2_client::lock().await;
+                let (mut owner, grant) = self.grab_vmid(request).await?;
+                if self.epoch != crate::amdgpu_fence_navi22::generation() {
+                    self.jobs.lock().finish(FsError::Canceled);
+                    return Err(FsError::Canceled);
+                }
                 let boot = owner.owner().ok_or(FsError::NoDevice)?;
                 if health.reset_epoch() != crate::amdgpu_ctx::recoveries() {
                     health.mark_canceled();
@@ -672,7 +697,6 @@ impl Submitter {
                 if let Some(error) = health.error().or(self.jobs.lock().terminal) {
                     return Err(error);
                 }
-                let grant = self.vmids.lock().grab(request, &done);
                 let Some(grant) = grant else {
                     // amdgpu_vmid_grab_idle: every client VMID still has
                     // an unfinished job; wait without the owner and

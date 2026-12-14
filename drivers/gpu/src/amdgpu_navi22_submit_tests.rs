@@ -1577,7 +1577,44 @@ fn rdna2_vm_writeback_precedes_client_ib_and_job_fence() -> TestResult {
     };
     let grant = manager.grab(request, &|_| false).unwrap();
     manager.commit_with_flush(request, grant, 7, 7 | 1 << 63);
+    let reuse = manager.grab_from_completed(request, &[0, 0]);
+    if reuse.is_none_or(|g| g.vmid != grant.vmid || g.needs_flush || g.map_pasid) {
+        return TestResult::Fail("same-ring ordering should settle the VM programming fence");
+    }
     let cross_ring = GrabRequest { ring: 1, ..request };
+    if manager.grab_from_completed(cross_ring, &[7, 0]).is_some() {
+        return TestResult::Fail("a foreign VM programming fence requires its own proof");
+    }
+    let foreign = GrabRequest {
+        owner: 456,
+        ..request
+    };
+    let mut full = manager.clone();
+    let next = full.grab_from_completed(foreign, &[0, 0]).unwrap();
+    full.commit_with_flush(foreign, next, 8, 8 | 1 << 63);
+    if full.grab_from_completed(request, &[0, 0]).is_some() {
+        return TestResult::Fail("unobserved active jobs cannot prove an idle VMID");
+    }
+    if full.grab_from_completed(request, &[7, 0]) != full.grab(request, &|ticket| ticket == 7) {
+        return TestResult::Fail("retired LRU job must allow the normal VMID grant");
+    }
+    let mut wrap = VmidManager::new(1, 1);
+    let last = u64::from(u32::MAX);
+    wrap.commit_with_flush(request, grant, last, last | 1 << 63);
+    if wrap.grab_from_completed(foreign, &[0]).is_some()
+        || wrap.grab_from_completed(foreign, &[1]).is_none()
+        || wrap
+            .grab_from_completed(
+                GrabRequest {
+                    ring: 16,
+                    ..foreign
+                },
+                &[1],
+            )
+            .is_some()
+    {
+        return TestResult::Fail("wrapped jobs require an observed fence from their own epoch");
+    }
     let grant2 = manager
         .grab(cross_ring, &|ticket| ticket & (1 << 63) != 0)
         .unwrap();

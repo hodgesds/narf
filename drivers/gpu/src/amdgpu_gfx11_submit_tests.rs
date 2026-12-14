@@ -62,6 +62,7 @@ struct FixtureBackend {
     vm_fence: [u64; 3],
     completed: [AtomicU32; 3],
     vm_completed: [AtomicU32; 3],
+    vm_reads: AtomicU32,
     dark: AtomicBool,
     busy: AtomicBool,
     attempts: AtomicU32,
@@ -74,6 +75,7 @@ impl FixtureBackend {
             vm_fence: [0x1000_1000, 0x2000_1000, 0],
             completed: [const { AtomicU32::new(0) }; 3],
             vm_completed: [const { AtomicU32::new(0) }; 3],
+            vm_reads: AtomicU32::new(0),
             dark: AtomicBool::new(false),
             busy: AtomicBool::new(false),
             attempts: AtomicU32::new(0),
@@ -141,6 +143,7 @@ impl RingBackend for FixtureBackend {
         Some(self.completed[Self::id(ring)].load(Ordering::Acquire))
     }
     fn vm_completed(&self, ring: Ring) -> Option<u32> {
+        self.vm_reads.fetch_add(1, Ordering::Relaxed);
         if self.dark.load(Ordering::Acquire) {
             return None;
         }
@@ -957,11 +960,15 @@ fn gfx11_submit_end_to_end_on_fixture_backend() -> TestResult {
     }
     // Second submission, same context: no switch, no flush (same VMID and
     // root), pipeline sync skipped.
+    let vm_reads = backend.vm_reads.load(Ordering::Relaxed);
     let ticket2 = match run(submitter.submit(&vm, &sub, &health, &[])) {
         Ok(t) => t,
         Err(_) => return TestResult::Fail("the second submission was refused"),
     };
     run(submitter.clone().drain(0));
+    if backend.vm_reads.load(Ordering::Relaxed) != vm_reads {
+        return TestResult::Fail("same-ring VMID reuse read programming writebacks");
+    }
     if ticket2 != 2 {
         return TestResult::Fail("the second ticket must be sequence 2");
     }

@@ -13003,6 +13003,13 @@ including SDMA2/3). `amdgpu_vm::VmState` tracks sixteen ring slots. Fences are r
 by `amdgpu_cp_navi22::FenceReader` (`ColdBoot::client_fence_reader`) without
 the owner. `unregister` runs at the start of recovery.
 
+RDNA2 and GFX11 first try the existing VMID LRU selection with known job
+completions. Same-ring VM programming is ordered by the ring. An unproven
+active job or a referenced cross-ring programming fence takes the sampled
+path. A programming writeback only settles VM programming. RDNA2 repeats
+the grant under the current owner after sampling, and its selected ring
+still checks its hardware fence and liveness before publishing a job.
+
 The GFX11 client watchdog re-samples completion at the hang deadline before
 blaming the oldest still-pending job. `RingBackend::diagnose_timeout` is a
 failure-only hook before withdrawal; Phoenix reports the job and separate

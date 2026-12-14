@@ -1010,7 +1010,10 @@ impl Navi31Submitter {
         if !self.preamble_installed() {
             return Err(Error::Invalid);
         }
-        self.sample().ok_or(Error::NoDevice)?;
+        self.sample(|ring| self.backend.completed(ring))
+            .ok_or(Error::NoDevice)?;
+        self.sample(|ring| self.backend.vm_completed(ring))
+            .ok_or(Error::NoDevice)?;
         *CURRENT.lock() = Some(Arc::downgrade(self));
         crate::amdgpu_cs::register_submitter(self.card, self.clone());
         Ok(())
@@ -1219,7 +1222,7 @@ impl Navi31Submitter {
         {
             return record_progress(&self.jobs, self.card, |_| {});
         }
-        let (completed, _) = match self.sample() {
+        let completed = match self.sample(|ring| self.backend.completed(ring)) {
             Some(sample) => sample,
             None => {
                 self.jobs.lock().finish(FsError::NoDevice);
@@ -1253,24 +1256,15 @@ impl Navi31Submitter {
         record_progress(&self.jobs, self.card, |jobs| jobs.observe_ring(id, seq)).map(|c| c[id])
     }
 
-    /// Sample both rings' fence writebacks (job + VM-programming).
-    /// `None` when a provisioned ring stopped answering.
-    fn sample(&self) -> Option<([u32; RING_IDS], [u32; RING_IDS])> {
+    /// Sample one type of writeback on the provisioned rings.
+    fn sample(&self, read: impl Fn(Ring) -> Option<u32>) -> Option<[u32; RING_IDS]> {
         let mut completed = [0; RING_IDS];
-        let mut vm_completed = [0; RING_IDS];
-        for (id, ring) in [Ring::Gfx, Ring::Compute].iter().enumerate() {
-            if self.backend.fence_address(*ring).is_some() {
-                completed[id] = self.backend.completed(*ring)?;
-                vm_completed[id] = self.backend.vm_completed(*ring)?;
+        for (id, ring) in [Ring::Gfx, Ring::Compute].into_iter().enumerate() {
+            if self.backend.fence_address(ring).is_some() {
+                completed[id] = read(ring)?;
             }
         }
-        Some((completed, vm_completed))
-    }
-
-    /// Every ring's VM-programming completed sequence. `None` when the
-    /// device stopped answering.
-    fn vm_progress(&self) -> Option<[u32; RING_IDS]> {
-        self.sample().map(|(_, vm)| vm)
+        Some(completed)
     }
 
     /// Park until the next fence notify or `POLL_NS` elapses, whichever is
@@ -1480,16 +1474,21 @@ impl Navi31Submitter {
                 return Err(error);
             }
             let completed = self.progress().ok_or(FsError::NoDevice)?;
-            let vm_completed = self.vm_progress().ok_or(FsError::NoDevice)?;
-            let epoch = self.epoch;
-            let done = |t: u64| {
-                if t & (1 << 63) != 0 {
-                    job_done(epoch, vm_completed, t & !(1 << 63))
-                } else {
-                    job_done(epoch, completed, t)
-                }
+            let cached = self.vmids.lock().grab_from_completed(request, &completed);
+            let grant = if cached.is_some() {
+                cached
+            } else {
+                let vm_completed = self
+                    .sample(|ring| self.backend.vm_completed(ring))
+                    .ok_or(FsError::NoDevice)?;
+                self.vmids.lock().grab(request, &|ticket| {
+                    if ticket & (1 << 63) != 0 {
+                        job_done(self.epoch, vm_completed, ticket & !(1 << 63))
+                    } else {
+                        job_done(self.epoch, completed, ticket)
+                    }
+                })
             };
-            let grant = self.vmids.lock().grab(request, &done);
             let Some(grant) = grant else {
                 // amdgpu_vmid_grab_idle: every client VMID still has
                 // an unfinished job; wait without holding anything.
