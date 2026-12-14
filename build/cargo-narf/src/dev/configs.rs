@@ -1332,11 +1332,12 @@ mod tests {
             );
         }
 
-        // aarch64 standalone step: the 12 keyless crates plus every
-        // `MODULE_CRATES` row (24) — the aarch64 `image` build takes
-        // no `--config` (`build_aarch64_uefi_image` bails on any
-        // module composition), so its 12 config-key crates must still
-        // come from this step, non-ABI-stamped.
+        // The aarch64 image takes no config, so its supported config
+        // modules still come from this standalone build.
+        let aarch64_module_packages: Vec<_> = module_packages
+            .into_iter()
+            .filter(|&package| package != "narf-accel")
+            .collect();
         let aarch64 = release_yml_step(&text, "Build .ko modules (aarch64)");
         assert!(
             !aarch64.contains("--config"),
@@ -1345,26 +1346,20 @@ mod tests {
         let aarch64_list = release_yml_list_items(aarch64);
         assert_eq!(
             aarch64_list.len(),
-            RELEASE_KEYLESS_PACKAGES.len() + module_packages.len(),
+            RELEASE_KEYLESS_PACKAGES.len() + aarch64_module_packages.len(),
             "aarch64 standalone list: {aarch64_list:?}"
         );
         let mut expected_aarch64: Vec<String> = RELEASE_KEYLESS_PACKAGES
             .iter()
             .map(|s| s.to_string())
-            .chain(module_packages.iter().map(|s| s.to_string()))
+            .chain(aarch64_module_packages.iter().map(|s| s.to_string()))
             .collect();
         expected_aarch64.sort();
         assert_eq!(
             sorted(aarch64_list.clone()),
             expected_aarch64,
-            "aarch64 standalone list must be the keyless crates plus every module crate"
+            "aarch64 standalone list must include each supported module crate"
         );
-        for package in &module_packages {
-            assert!(
-                aarch64_list.iter().any(|item| item == package),
-                "aarch64 standalone list must still contain {package:?}"
-            );
-        }
     }
 
     #[test]

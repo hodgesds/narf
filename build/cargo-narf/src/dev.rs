@@ -6526,13 +6526,17 @@ fn composition_plan(args: &BuildArgs, root: &Path) -> Result<composition::Plan> 
     let config_crates = config_module_crates(args.config.as_deref(), &args.package, root)?;
     let mut module_crates = args.module_crates.clone();
     module_crates.extend(config_crates.iter().cloned());
-    composition::load(
+    let plan = composition::load(
         root,
         args.composition.as_deref(),
         &args.builtin_crates,
         &module_crates,
         args.allow_unsigned_modules || !config_crates.is_empty(),
-    )
+    )?;
+    if args.arch != Arch::X86_64 && plan.modules().any(|module| module.package == "narf-accel") {
+        bail!("the loadable Intel NPU driver requires --arch x86_64");
+    }
+    Ok(plan)
 }
 
 /// The `build-module` invocation for one composed module component:
