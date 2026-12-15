@@ -19,12 +19,17 @@ AMD command sets (`src/cfi.rs`, from `chips/cfi_probe.c`,
 flash nodes with several banks. SPI NOR is the second
 (`src/spi_nor.rs` and `src/sfdp.rs`, from `spi-nor/core.c` and
 `sfdp.c`), over the 1-1-1 `spi-mem` ops of `src/spi_mem.rs`, which
-also adapts a `narf-drivers-spi` device. SPI NAND is the third
-(`src/spinand.rs`, from `nand/spi/core.c`, `nand/core.c`,
-`nand/bbt.c` and the Winbond, Macronix, GigaDevice, Micron and
-Toshiba part files), over the same `spi-mem` ops. Nothing creates SPI
-flash devices from firmware yet; a controller driver calls
-`spi_nor::new_device()` or `spinand::new_device()`.
+also adapts a `narf-drivers-spi` device. Raw NAND is the third
+(`src/rawnand.rs`, from `nand/raw/nand_base.c`, `nand_ids.c`,
+`nand_onfi.c` and the memory BBT of `nand_bbt.c`), with software
+Hamming ECC in `src/nand_hamming.rs` (`ecc-sw-hamming.c`); a NAND
+controller implements `NandController::exec_op()` and calls
+`rawnand::new_device()`. SPI NAND is the fourth (`src/spinand.rs`,
+from `nand/spi/core.c`, `nand/core.c`, `nand/bbt.c` and the Winbond,
+Macronix, GigaDevice, Micron and Toshiba part files), over the same
+`spi-mem` ops. Nothing creates SPI flash devices from firmware yet; a
+controller driver calls `spi_nor::new_device()` or
+`spinand::new_device()`.
 
 It has no initcalls, so the storage facade always links it: the
 devfs provider and `/proc/mtd` are set up on the first device
@@ -33,5 +38,6 @@ it is composed. Other flash drivers build on it in separate crates.
 
 - Spec: [`../specification/spec.md`](../specification/spec.md)
 - Smokes: `src/tests.rs`, `src/tests_cfi.rs`,
-  `src/tests_spi_nor.rs` and `src/tests_spinand.rs`, subsystem
+  `src/tests_spi_nor.rs`, `src/tests_rawnand.rs` and
+  `src/tests_spinand.rs`, subsystem
   `drivers/storage/mtd`
