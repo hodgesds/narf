@@ -776,3 +776,66 @@ fn smoke_hci_usb_reassembly() -> TestResult {
     TestResult::Pass
 }
 kernel_test_in!("drivers/usb/btusb", smoke_hci_usb_reassembly);
+
+/// Realtek setup picks the chip from what the controller reports
+/// (Linux `btrtl_match_ic` over the USB rows of `ic_id_table`), not
+/// from its USB product id, and every file a row can load is one
+/// the quirk table lists for staging.
+fn smoke_btusb_rtl_chip_from_local_version() -> TestResult {
+    use crate::btusb_rtl::{build_download, match_ic, RtlError, IC_TABLE, LMP_8723A};
+    use narf_bluetooth::btusb_quirks::{firmware_paths, Quirk};
+
+    match match_ic(0x8761, 0xb, 0xa) {
+        Some(ic) if ic.fw_names == ["rtl8761bu_fw.bin"] => {}
+        _ => return TestResult::Fail("8761BU row did not match"),
+    }
+    // 8761CU's HCI version is a wildcard.
+    match match_ic(0x8761, 0xe, 0x42) {
+        Some(ic) if ic.fw_names == ["rtl8761cu_fw.bin"] => {}
+        _ => return TestResult::Fail("8761CU did not match any HCI version"),
+    }
+    match match_ic(0x8852, 0xc, 0xc) {
+        Some(ic) if ic.fw_names == ["rtl8852cu_fw_v2.bin", "rtl8852cu_fw.bin"] => {}
+        _ => return TestResult::Fail("8852C does not try the _v2 file first"),
+    }
+    match match_ic(0x8822, 0xb, 0x7) {
+        Some(ic) if ic.config_needed => {}
+        _ => return TestResult::Fail("8822B must need its config file"),
+    }
+    // A patched controller no longer reports its ROM subversion,
+    // and a UART-only row (8761B UART: hci ver 0xa, rev 0xb is the
+    // USB one) never matches a different version.
+    if match_ic(0x9999, 0xb, 0xa).is_some() || match_ic(0x8761, 0xb, 0x6).is_some() {
+        return TestResult::Fail("unknown chip matched a row");
+    }
+
+    let staged = firmware_paths(Quirk::Realtek);
+    for ic in IC_TABLE {
+        for name in ic.fw_names {
+            if !staged.iter().any(|(fw, _)| fw == name) {
+                return TestResult::Fail("Realtek firmware name missing from quirk table");
+            }
+        }
+        if let Some(cfg) = ic.cfg_name {
+            if !staged.iter().any(|(_, c)| *c == Some(cfg)) {
+                return TestResult::Fail("Realtek config name missing from quirk table");
+            }
+        }
+    }
+
+    // 8723A downloads its raw image, and refuses an epatch file.
+    let Some(rtl8723a) = match_ic(LMP_8723A, 0xb, 0x6) else {
+        return TestResult::Fail("8723A row did not match");
+    };
+    if rtl8723a.has_rom_version {
+        return TestResult::Fail("8723A has no ROM version");
+    }
+    if build_download(rtl8723a, b"rawimage", None, 0, 0).as_deref() != Ok(&b"rawimage"[..]) {
+        return TestResult::Fail("8723A image was not downloaded raw");
+    }
+    if build_download(rtl8723a, b"Realtech1234", None, 0, 0) != Err(RtlError::FirmwareInvalid) {
+        return TestResult::Fail("8723A accepted an epatch file");
+    }
+    TestResult::Pass
+}
+kernel_test_in!("drivers/usb/btusb", smoke_btusb_rtl_chip_from_local_version);

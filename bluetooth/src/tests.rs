@@ -4645,6 +4645,16 @@ fn smoke_btusb_quirks_identification() -> TestResult {
     if identify(0x0a12, 0x0001) != Some(Quirk::Csr) {
         return TestResult::Fail("CSR8510 not matched");
     }
+    // Linux routes every Realtek Bluetooth interface (vendor 0x0bda)
+    // and its BTUSB_REALTEK OEM rows to the Realtek loader.
+    if identify(0x0bda, 0x1234) != Some(Quirk::Realtek) {
+        return TestResult::Fail("vendor-wide Realtek match missing");
+    }
+    for (vendor, product) in [(0x13d3, 0x3529), (0x0b05, 0x190e), (0x2357, 0x0604)] {
+        if identify(vendor, product) != Some(Quirk::Realtek) {
+            return TestResult::Fail("Realtek OEM ID not routed to Realtek");
+        }
+    }
     // Unknown VID/PID should miss.
     if identify(0x1234, 0x5678).is_some() {
         return TestResult::Fail("unknown VID/PID spuriously matched");
