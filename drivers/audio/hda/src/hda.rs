@@ -324,4 +324,39 @@ mod renoir_bind_tests {
         "audio/hda/card-names",
         native_hda_card_names_follow_linux_driver_types
     );
+
+    /// Linux `azx_ids[]` exact Intel entries NARF did not bind:
+    /// ICH8 284b, ICH9 293f, ICH10 3a3e/3a6e (`AZX_DRIVER_ICH`),
+    /// Panther Point 1e20 and BayTrail 0f04 (`AZX_DRIVER_PCH |
+    /// AZX_DCAPS_INTEL_PCH_NOPM`). All are pre-Skylake, so none
+    /// runtime-suspends the controller (`runtime_pm` false; only
+    /// their codecs suspend), and the card short name follows the
+    /// Linux driver type. The 5-series 3b56 is deliberately absent:
+    /// Linux binds it only through the generic Intel class match,
+    /// which is the gated class-fallback remainder (#3758).
+    fn native_hda_legacy_intel_ids_bind() -> TestResult {
+        for (device, short) in [
+            (0x284bu16, "HDA Intel"),
+            (0x293f, "HDA Intel"),
+            (0x3a3e, "HDA Intel"),
+            (0x3a6e, "HDA Intel"),
+            (0x1e20, "HDA Intel PCH"),
+            (0x0f04, "HDA Intel PCH"),
+        ] {
+            if !HDA_PCI_IDS
+                .iter()
+                .any(|&(_, v, d)| v == 0x8086 && d == device)
+            {
+                return TestResult::Fail("a legacy Intel HDA controller is not bound");
+            }
+            if runtime_pm(0x8086, device) {
+                return TestResult::Fail("pre-Skylake Intel must not runtime-suspend");
+            }
+            if card_short_name(0x8086, device) != short {
+                return TestResult::Fail("legacy Intel card name differs from Linux");
+            }
+        }
+        TestResult::Pass
+    }
+    kernel_test_in!("audio/hda", native_hda_legacy_intel_ids_bind);
 }
