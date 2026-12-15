@@ -2105,7 +2105,7 @@ impl<Io: RtIo, Irq: DpIrq, Q: RtQmi> Rt<Io, Irq, Q> {
                 self.stats.dp_polled_without_irq += 1;
             }
             remaining = remaining.saturating_sub(out.work_done);
-            if allowance == 0 || out.work_done >= allowance {
+            if allowance == 0 || out.work_done >= allowance || out.tx_capped {
                 still_scheduled |= 1 << grp;
             }
             if allowance == 0 && remaining == 0 && !deferred {
