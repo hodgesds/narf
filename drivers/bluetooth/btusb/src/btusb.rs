@@ -1482,32 +1482,33 @@ pub async fn try_bind_btusb_already_addressed(
     // vendor setup fails the bind (Linux does the same — proceeding
     // to HCI Reset would register a controller that cannot work).
     match narf_bluetooth::btusb_quirks::identify(vendor_id, product_id) {
-        Some(narf_bluetooth::btusb_quirks::Quirk::QualcommWcn6855) => {
-            match crate::btusb_qca::setup_wcn6855(xhci_dev, slot_id, acl_out_dci).await {
-                Ok(version) => {
-                    use core::fmt::Write as _;
-                    let _ = writeln!(
-                        narf_console::Writer,
-                        "  btusb-qca: {:04x}:{:04x} ROM {:#010x}, patch {:#010x}",
-                        vendor_id,
-                        product_id,
-                        version.rom_version,
-                        version.patch_version,
-                    );
-                }
-                Err(error) => {
-                    use core::fmt::Write as _;
-                    let _ = writeln!(
-                        narf_console::Writer,
-                        "  btusb-qca: {:04x}:{:04x} setup failed: {:?}",
-                        vendor_id,
-                        product_id,
-                        error,
-                    );
-                    return Err(BtUsbError::FirmwareSetup);
-                }
+        Some(
+            narf_bluetooth::btusb_quirks::Quirk::QualcommWcn6855
+            | narf_bluetooth::btusb_quirks::Quirk::QualcommRome,
+        ) => match crate::btusb_qca::setup_qca(xhci_dev, slot_id, acl_out_dci).await {
+            Ok(version) => {
+                use core::fmt::Write as _;
+                let _ = writeln!(
+                    narf_console::Writer,
+                    "  btusb-qca: {:04x}:{:04x} ROM {:#010x}, patch {:#010x}",
+                    vendor_id,
+                    product_id,
+                    version.rom_version,
+                    version.patch_version,
+                );
             }
-        }
+            Err(error) => {
+                use core::fmt::Write as _;
+                let _ = writeln!(
+                    narf_console::Writer,
+                    "  btusb-qca: {:04x}:{:04x} setup failed: {:?}",
+                    vendor_id,
+                    product_id,
+                    error,
+                );
+                return Err(BtUsbError::FirmwareSetup);
+            }
+        },
         Some(narf_bluetooth::btusb_quirks::Quirk::Intel) => {
             if let Err(error) = crate::btusb_intel::setup_intel(
                 xhci_dev,

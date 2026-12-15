@@ -47,7 +47,9 @@ pub enum Quirk {
     Intel,
     /// Realtek RTL8761/RTL8852 — vendor command 0xFC20 / 0xFC6D.
     Realtek,
-    /// Qualcomm WCN6855 — USB DFU header + bulk-OUT patch/NVM load.
+    /// Qualcomm Rome USB DFU (short rampatch headers).
+    QualcommRome,
+    /// Qualcomm WCN6855 and WCN785x USB DFU.
     QualcommWcn6855,
     /// MediaTek MT7921 / MT7922 — WMT command 0xFC6F.
     MediaTek,
@@ -66,6 +68,14 @@ pub struct QuirkMatch {
     pub vendor: u16,
     pub product: u16,
     pub quirk: Quirk,
+}
+
+const fn usb_id(vendor: u16, product: u16, quirk: Quirk) -> QuirkMatch {
+    QuirkMatch {
+        vendor,
+        product,
+        quirk,
+    }
 }
 
 /// Static quirk table. The list is far from exhaustive; the entries
@@ -127,17 +137,74 @@ pub const QUIRK_TABLE: &[QuirkMatch] = &[
         product: 0x3548,
         quirk: Quirk::Realtek,
     },
+    // 2026-12-14: mapped USB IDs from Linux v6.16 drivers/bluetooth/btusb.c
+    // (C) 2005-2008 Marcel Holtmann, GPL-2.0-or-later, into the NARF
+    // bluetooth/src/btusb_quirks.rs table (github.com/hodgesds/narf@b4c08b627).
+    // https://github.com/torvalds/linux/blob/v6.16/drivers/bluetooth/btusb.c
+    // Rome. Only these exact VID:PID pairs use the vendor setup.
+    usb_id(0x0cf3, 0x535b, Quirk::QualcommRome),
+    usb_id(0x0cf3, 0xe007, Quirk::QualcommRome),
+    usb_id(0x0cf3, 0xe009, Quirk::QualcommRome),
+    usb_id(0x0cf3, 0xe010, Quirk::QualcommRome),
+    usb_id(0x0cf3, 0xe300, Quirk::QualcommRome),
+    usb_id(0x0cf3, 0xe301, Quirk::QualcommRome),
+    usb_id(0x0cf3, 0xe360, Quirk::QualcommRome),
+    usb_id(0x0cf3, 0xe500, Quirk::QualcommRome),
+    usb_id(0x0489, 0xe092, Quirk::QualcommRome),
+    usb_id(0x0489, 0xe09f, Quirk::QualcommRome),
+    usb_id(0x0489, 0xe0a2, Quirk::QualcommRome),
+    usb_id(0x04ca, 0x3011, Quirk::QualcommRome),
+    usb_id(0x04ca, 0x3015, Quirk::QualcommRome),
+    usb_id(0x04ca, 0x3016, Quirk::QualcommRome),
+    usb_id(0x04ca, 0x301a, Quirk::QualcommRome),
+    usb_id(0x04ca, 0x3021, Quirk::QualcommRome),
+    usb_id(0x13d3, 0x3491, Quirk::QualcommRome),
+    usb_id(0x13d3, 0x3496, Quirk::QualcommRome),
+    usb_id(0x13d3, 0x3501, Quirk::QualcommRome),
+    // WCN785x uses the WCN6855 setup flag upstream.
+    usb_id(0x0cf3, 0xe700, Quirk::QualcommWcn6855),
+    usb_id(0x0489, 0xe0fc, Quirk::QualcommWcn6855),
+    usb_id(0x0489, 0xe0f3, Quirk::QualcommWcn6855),
+    usb_id(0x0489, 0xe100, Quirk::QualcommWcn6855),
+    usb_id(0x0489, 0xe103, Quirk::QualcommWcn6855),
+    usb_id(0x0489, 0xe10a, Quirk::QualcommWcn6855),
+    usb_id(0x0489, 0xe10d, Quirk::QualcommWcn6855),
+    usb_id(0x0489, 0xe11b, Quirk::QualcommWcn6855),
+    usb_id(0x0489, 0xe11c, Quirk::QualcommWcn6855),
+    usb_id(0x0489, 0xe11f, Quirk::QualcommWcn6855),
+    usb_id(0x0489, 0xe141, Quirk::QualcommWcn6855),
+    usb_id(0x0489, 0xe14a, Quirk::QualcommWcn6855),
+    usb_id(0x0489, 0xe14b, Quirk::QualcommWcn6855),
+    usb_id(0x0489, 0xe14d, Quirk::QualcommWcn6855),
+    usb_id(0x13d3, 0x3623, Quirk::QualcommWcn6855),
+    usb_id(0x13d3, 0x3624, Quirk::QualcommWcn6855),
+    usb_id(0x2c7c, 0x0130, Quirk::QualcommWcn6855),
+    usb_id(0x2c7c, 0x0131, Quirk::QualcommWcn6855),
+    usb_id(0x2c7c, 0x0132, Quirk::QualcommWcn6855),
+    // Remaining USI, Lite-On and Foxconn WCN6855 IDs in the same table.
+    usb_id(0x10ab, 0x9409, Quirk::QualcommWcn6855),
+    usb_id(0x10ab, 0x9108, Quirk::QualcommWcn6855),
+    usb_id(0x10ab, 0x9109, Quirk::QualcommWcn6855),
+    usb_id(0x10ab, 0x9208, Quirk::QualcommWcn6855),
+    usb_id(0x10ab, 0x9209, Quirk::QualcommWcn6855),
+    usb_id(0x10ab, 0x9308, Quirk::QualcommWcn6855),
+    usb_id(0x10ab, 0x9408, Quirk::QualcommWcn6855),
+    usb_id(0x10ab, 0x9508, Quirk::QualcommWcn6855),
+    usb_id(0x10ab, 0x9509, Quirk::QualcommWcn6855),
+    usb_id(0x10ab, 0x9608, Quirk::QualcommWcn6855),
+    usb_id(0x10ab, 0x9609, Quirk::QualcommWcn6855),
+    usb_id(0x10ab, 0x9f09, Quirk::QualcommWcn6855),
+    usb_id(0x04ca, 0x3022, Quirk::QualcommWcn6855),
+    usb_id(0x0489, 0xe0e1, Quirk::QualcommWcn6855),
+    usb_id(0x0489, 0xe0ea, Quirk::QualcommWcn6855),
+    usb_id(0x0489, 0xe0ec, Quirk::QualcommWcn6855),
+    usb_id(0x04ca, 0x3023, Quirk::QualcommWcn6855),
+    usb_id(0x04ca, 0x3024, Quirk::QualcommWcn6855),
+    usb_id(0x04ca, 0x3a22, Quirk::QualcommWcn6855),
+    usb_id(0x04ca, 0x3a24, Quirk::QualcommWcn6855),
+    usb_id(0x04ca, 0x3a26, Quirk::QualcommWcn6855),
+    usb_id(0x04ca, 0x3a27, Quirk::QualcommWcn6855),
     // Qualcomm WCN6855.
-    QuirkMatch {
-        vendor: 0x0489,
-        product: 0xe0cd,
-        quirk: Quirk::QualcommWcn6855,
-    },
-    QuirkMatch {
-        vendor: 0x0489,
-        product: 0xe0e0,
-        quirk: Quirk::QualcommWcn6855,
-    },
     QuirkMatch {
         vendor: 0x10ab,
         product: 0x9309,
@@ -213,6 +280,58 @@ pub const QUIRK_TABLE: &[QuirkMatch] = &[
         product: 0x1401,
         quirk: Quirk::QualcommWcn6855,
     },
+    // Linux v6.16 btusb.c MT7920/21/22/25 USB module IDs (reference above).
+    // Includes 0489:e0cd/e0e0, not Qualcomm. Like Linux btmtk.c the
+    // loader still requires supported silicon reported by the register.
+    usb_id(0x0489, 0xe134, Quirk::MediaTek),
+    usb_id(0x13d3, 0x3620, Quirk::MediaTek),
+    usb_id(0x13d3, 0x3621, Quirk::MediaTek),
+    usb_id(0x13d3, 0x3622, Quirk::MediaTek),
+    usb_id(0x0489, 0xe0c8, Quirk::MediaTek),
+    usb_id(0x0489, 0xe0cd, Quirk::MediaTek),
+    usb_id(0x0489, 0xe0e0, Quirk::MediaTek),
+    usb_id(0x0489, 0xe0f2, Quirk::MediaTek),
+    usb_id(0x04ca, 0x3802, Quirk::MediaTek),
+    usb_id(0x0e8d, 0x0608, Quirk::MediaTek),
+    usb_id(0x13d3, 0x3564, Quirk::MediaTek),
+    usb_id(0x13d3, 0x3567, Quirk::MediaTek),
+    usb_id(0x13d3, 0x3576, Quirk::MediaTek),
+    usb_id(0x13d3, 0x3578, Quirk::MediaTek),
+    usb_id(0x13d3, 0x3583, Quirk::MediaTek),
+    usb_id(0x13d3, 0x3606, Quirk::MediaTek),
+    usb_id(0x0489, 0xe0d9, Quirk::MediaTek),
+    usb_id(0x0489, 0xe0e2, Quirk::MediaTek),
+    usb_id(0x0489, 0xe0e4, Quirk::MediaTek),
+    usb_id(0x0489, 0xe0f1, Quirk::MediaTek),
+    usb_id(0x0489, 0xe0f5, Quirk::MediaTek),
+    usb_id(0x0489, 0xe0f6, Quirk::MediaTek),
+    usb_id(0x0489, 0xe102, Quirk::MediaTek),
+    usb_id(0x0489, 0xe152, Quirk::MediaTek),
+    usb_id(0x0489, 0xe153, Quirk::MediaTek),
+    usb_id(0x04ca, 0x3804, Quirk::MediaTek),
+    usb_id(0x04ca, 0x38e4, Quirk::MediaTek),
+    usb_id(0x13d3, 0x3568, Quirk::MediaTek),
+    usb_id(0x13d3, 0x3584, Quirk::MediaTek),
+    usb_id(0x13d3, 0x3605, Quirk::MediaTek),
+    usb_id(0x13d3, 0x3607, Quirk::MediaTek),
+    usb_id(0x13d3, 0x3614, Quirk::MediaTek),
+    usb_id(0x13d3, 0x3615, Quirk::MediaTek),
+    usb_id(0x35f5, 0x7922, Quirk::MediaTek),
+    usb_id(0x0489, 0xe111, Quirk::MediaTek),
+    usb_id(0x0489, 0xe113, Quirk::MediaTek),
+    usb_id(0x0489, 0xe118, Quirk::MediaTek),
+    usb_id(0x0489, 0xe11e, Quirk::MediaTek),
+    usb_id(0x0489, 0xe124, Quirk::MediaTek),
+    usb_id(0x0489, 0xe139, Quirk::MediaTek),
+    usb_id(0x0489, 0xe14f, Quirk::MediaTek),
+    usb_id(0x0489, 0xe150, Quirk::MediaTek),
+    usb_id(0x0489, 0xe151, Quirk::MediaTek),
+    usb_id(0x13d3, 0x3602, Quirk::MediaTek),
+    usb_id(0x13d3, 0x3603, Quirk::MediaTek),
+    usb_id(0x13d3, 0x3608, Quirk::MediaTek),
+    usb_id(0x13d3, 0x3613, Quirk::MediaTek),
+    usb_id(0x13d3, 0x3628, Quirk::MediaTek),
+    usb_id(0x13d3, 0x3630, Quirk::MediaTek),
     // MediaTek MT7921 / MT7922. Linux matches vendor 0e8d with the
     // Bluetooth interface triple; its USB PID need not equal the chip ID.
     QuirkMatch {
@@ -234,7 +353,7 @@ pub const QUIRK_TABLE: &[QuirkMatch] = &[
         vendor: 0x13d3,
         product: 0x3563,
         quirk: Quirk::MediaTek,
-    }, // MT7922 Lite-On
+    }, // OEM PID: select firmware using the actual chip register.
     QuirkMatch {
         vendor: 0x13d3,
         product: 0x3604,
@@ -332,6 +451,14 @@ pub fn firmware_paths(quirk: Quirk) -> Vec<(&'static str, Option<&'static str>)>
             out.push(("rtl8852cu_fw.bin", Some("rtl8852cu_config.bin")));
             out.push(("rtl8822cu_fw.bin", Some("rtl8822cu_config.bin")));
         }
+        Quirk::QualcommRome => {
+            out.push(("rampatch_usb_00000100.bin", Some("nvm_usb_00000100.bin")));
+            out.push(("rampatch_usb_00000101.bin", Some("nvm_usb_00000101.bin")));
+            out.push(("rampatch_usb_00000200.bin", Some("nvm_usb_00000200.bin")));
+            out.push(("rampatch_usb_00000201.bin", Some("nvm_usb_00000201.bin")));
+            out.push(("rampatch_usb_00000300.bin", Some("nvm_usb_00000300.bin")));
+            out.push(("rampatch_usb_00000302.bin", Some("nvm_usb_00000302.bin")));
+        }
         Quirk::QualcommWcn6855 => {
             // USB rampatch + NVM pairs. Runtime code selects by the
             // controller-reported ROM version and may add `_gf` and
@@ -339,6 +466,7 @@ pub fn firmware_paths(quirk: Quirk) -> Vec<(&'static str, Option<&'static str>)>
             out.push(("rampatch_usb_00130100.bin", Some("nvm_usb_00130100.bin")));
             out.push(("rampatch_usb_00130200.bin", Some("nvm_usb_00130200.bin")));
             out.push(("rampatch_usb_00130201.bin", Some("nvm_usb_00130201.bin")));
+            out.push(("rampatch_usb_00190200.bin", Some("nvm_usb_00190200.bin")));
         }
         Quirk::MediaTek => {
             // BT_RAM_CODE_MT*.bin per btmtk WMT load.

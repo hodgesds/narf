@@ -389,9 +389,12 @@ async fn wmt_sync(io: &impl MtkUsb, op: u8, flag: u8, data: &[u8]) -> Result<u8,
 }
 
 fn device_id(product_id: u16) -> Option<u16> {
+    // 2026-12-14: leave OEM 3563 to the register check (Linux v6.16
+    // drivers/bluetooth/btusb.c lists it under MT7921, not MT7922).
+    // https://github.com/torvalds/linux/blob/v6.16/drivers/bluetooth/btmtk.c
     match product_id {
         0x7961 => Some(0x7961),
-        0x0616 | 0x7922 | 0x3563 => Some(0x7922),
+        0x0616 | 0x7922 => Some(0x7922),
         0x3604 => Some(0x7925),
         _ => None,
     }

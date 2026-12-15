@@ -4620,8 +4620,18 @@ fn smoke_btusb_quirks_identification() -> TestResult {
     if identify(0x0bda, 0x8771) != Some(Quirk::Realtek) {
         return TestResult::Fail("Realtek RTL8761B not matched");
     }
-    if identify(0x0489, 0xe0cd) != Some(Quirk::QualcommWcn6855) {
-        return TestResult::Fail("Qualcomm WCN6855 not matched");
+    for product in [0xe0cd, 0xe0e0, 0xe134, 0xe151] {
+        if identify(0x0489, product) != Some(Quirk::MediaTek) {
+            return TestResult::Fail("MediaTek OEM ID routed to wrong loader");
+        }
+    }
+    for (i, entry) in crate::btusb_quirks::QUIRK_TABLE.iter().enumerate() {
+        if crate::btusb_quirks::QUIRK_TABLE[..i]
+            .iter()
+            .any(|q| (q.vendor, q.product) == (entry.vendor, entry.product))
+        {
+            return TestResult::Fail("duplicate Bluetooth USB match");
+        }
     }
     if identify(0x10ab, 0x9309) != Some(Quirk::QualcommWcn6855) {
         return TestResult::Fail("USI WCN6855 (10ab:9309) not matched");
