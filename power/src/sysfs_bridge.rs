@@ -1222,7 +1222,7 @@ pub fn register_cooling_device_sysfs(dev: CoolingDeviceNode, index: u32) -> Cool
         "cur_state",
         move || format!("{}\n", *cur_read.lock()),
         move |data| {
-            let state = parse_khz(data)?;
+            let state = parse_u64_store(data)?;
             if state > max_state {
                 return Err(narf_filesystem::FsError::InvalidData);
             }
@@ -1412,10 +1412,11 @@ pub fn populate_power_supply_and_thermal() {
 // writable `scaling_governor` — and must NOT re-register
 // `scaling_cur_freq`.
 
-/// Parse a sysfs kHz store (`"123456\n"` → 123456). Garbage or an
+/// Parse an unsigned sysfs store (`"123456\n"` → 123456): cpufreq
+/// kHz limits (x86_64) and the thermal cooling `cur_state`
+/// (arch-neutral), so this helper is not arch-gated. Garbage or an
 /// empty write is EINVAL.
-#[cfg(target_arch = "x86_64")]
-fn parse_khz(data: &[u8]) -> Result<u64, narf_filesystem::FsError> {
+fn parse_u64_store(data: &[u8]) -> Result<u64, narf_filesystem::FsError> {
     use narf_filesystem::FsError;
     let text = core::str::from_utf8(data).map_err(|_| FsError::InvalidData)?;
     text.trim().parse::<u64>().map_err(|_| FsError::InvalidData)
@@ -1525,7 +1526,7 @@ pub fn register_cpufreq_cpu(cpu_dir: &Arc<narf_filesystem::sysfs::Kobject>, cpu:
                 .unwrap_or_default()
         },
         move |data: &[u8]| {
-            crate::cpufreq::store_scaling_min_khz(cpu, parse_khz(data)?)
+            crate::cpufreq::store_scaling_min_khz(cpu, parse_u64_store(data)?)
                 .map_err(cpufreq_store_error)
         },
     );
@@ -1538,7 +1539,7 @@ pub fn register_cpufreq_cpu(cpu_dir: &Arc<narf_filesystem::sysfs::Kobject>, cpu:
                 .unwrap_or_default()
         },
         move |data: &[u8]| {
-            crate::cpufreq::store_scaling_max_khz(cpu, parse_khz(data)?)
+            crate::cpufreq::store_scaling_max_khz(cpu, parse_u64_store(data)?)
                 .map_err(cpufreq_store_error)
         },
     );
@@ -1559,7 +1560,8 @@ pub fn register_cpufreq_cpu(cpu_dir: &Arc<narf_filesystem::sysfs::Kobject>, cpu:
                 )
             },
             move |data| {
-                let khz = u32::try_from(parse_khz(data)?).map_err(|_| FsError::InvalidData)?;
+                let khz =
+                    u32::try_from(parse_u64_store(data)?).map_err(|_| FsError::InvalidData)?;
                 crate::cpufreq::set_userspace_speed(cpu, khz).map_err(|_| FsError::InvalidData)
             },
         );
