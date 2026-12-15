@@ -111,7 +111,7 @@ CH341, CP210x and PL2303 modules ship in packages and release assets on
 both architectures as opt-in modules for custom kernels.
 
 The aarch64 release EFI image uses built-in drivers and carries no
-initramfs. Its 29 modules ship in installed packages and as release assets.
+initramfs. Its 30 modules ship in installed packages and as release assets.
 
 ## Boot configuration and firmware
 

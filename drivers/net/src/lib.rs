@@ -117,7 +117,7 @@ pub const SELECTED_INITCALL_NAMES: &[&str] = &[
     "realtek",
     #[cfg(all(feature = "mlx4", not(feature = "mlx4-module-only")))]
     "mlx4",
-    #[cfg(feature = "mlx5")]
+    #[cfg(all(feature = "mlx5", not(feature = "mlx5-module-only")))]
     "mlx5",
     #[cfg(feature = "ixgbe")]
     "ixgbe",
@@ -256,7 +256,7 @@ pub fn register_initcalls() {
         narf_drivers_net_mlx4::register();
         InitResult::Ok
     });
-    #[cfg(feature = "mlx5")]
+    #[cfg(all(feature = "mlx5", not(feature = "mlx5-module-only")))]
     narf_init::register(Stage::Subsys, "mlx5", || {
         narf_drivers_net_mlx5::register();
         InitResult::Ok
