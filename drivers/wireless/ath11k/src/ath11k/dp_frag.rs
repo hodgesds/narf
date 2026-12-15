@@ -204,14 +204,20 @@ impl Dp {
         buf_id: u32,
         drop: bool,
     ) -> bool {
-        let Some(data) = self.take_rx_buf_for(mac_id, buf_id) else {
+        if drop {
+            // Freed unread: remove it without copying it out first.
+            if !self.discard_rx_buf_for(mac_id, buf_id) {
+                // "rx err buf with invalid buf_id"
+                self.stats.rx_invalid_cookie += 1;
+                return false;
+            }
+            return true;
+        }
+        let Some(mut data) = self.take_rx_buf_for(mac_id, buf_id) else {
             // "rx err buf with invalid buf_id"
             self.stats.rx_invalid_cookie += 1;
             return false;
         };
-        if drop {
-            return true;
-        }
         let desc_sz = self.cfg.hal_desc_sz;
         let Some(rxd) = RxDescriptor::decode(self.cfg.hw.hw_rev, &data) else {
             return true;
@@ -223,8 +229,8 @@ impl Dp {
             self.stats.rx_invalid_len += 1;
             return true;
         }
-        let msdu = data[..desc_sz + msdu_len].to_vec();
-        if self.frag_h_mpdu(hal, io, msdu, ring_desc).is_err() {
+        data.truncate(desc_sz + msdu_len);
+        if self.frag_h_mpdu(hal, io, data, ring_desc).is_err() {
             self.stats.rx_err_frags_dropped += 1;
             let _ = self.link_desc_return(
                 hal,
@@ -669,7 +675,18 @@ fn undecap_frag(skb: &mut Vec<u8>, desc_sz: usize, enctype: u32, flags: u32) -> 
 /// loses its IV too; a group MPDU keeps it (`fill_crypto_hdr`) for
 /// mac80211's PN check, after which [`strip_iv`] removes it.
 pub fn undecap_raw(mpdu: &[u8], enctype: u32, decrypted: bool, is_mcbc: bool) -> Option<Vec<u8>> {
-    let mut f = mpdu.get(..mpdu.len().checked_sub(FCS_LEN)?)?.to_vec();
+    undecap_raw_owned(mpdu.to_vec(), enctype, decrypted, is_mcbc)
+}
+
+/// [`undecap_raw`] on an owned MPDU, in place: every strip is a
+/// truncate or the IV `memmove`, so the datapath makes no copy here.
+pub fn undecap_raw_owned(
+    mut f: Vec<u8>,
+    enctype: u32,
+    decrypted: bool,
+    is_mcbc: bool,
+) -> Option<Vec<u8>> {
+    f.truncate(f.len().checked_sub(FCS_LEN)?);
     if !decrypted {
         return Some(f);
     }
@@ -687,7 +704,7 @@ pub fn undecap_raw(mpdu: &[u8], enctype: u32, decrypted: bool, is_mcbc: bool) ->
     if is_mcbc {
         return Some(f);
     }
-    strip_iv(&f, enctype)
+    strip_iv_owned(f, enctype)
 }
 
 /// Remove the IV behind the 802.11 header (`memmove(data + crypto_len,
@@ -695,10 +712,14 @@ pub fn undecap_raw(mpdu: &[u8], enctype: u32, decrypted: bool, is_mcbc: bool) ->
 /// head for unicast, mac80211's `ieee80211_crypto_*_decrypt` tail for a
 /// group MPDU).
 pub fn strip_iv(frame: &[u8], enctype: u32) -> Option<Vec<u8>> {
-    if frame.len() < 2 {
+    strip_iv_owned(frame.to_vec(), enctype)
+}
+
+/// [`strip_iv`] on an owned frame, in place.
+pub fn strip_iv_owned(mut f: Vec<u8>, enctype: u32) -> Option<Vec<u8>> {
+    if f.len() < 2 {
         return None;
     }
-    let mut f = frame.to_vec();
     let hdr_len = ieee80211_hdrlen(fc_at(&f, 0));
     let crypto_len = crypto_param_len(enctype);
     if f.len() < hdr_len + crypto_len {

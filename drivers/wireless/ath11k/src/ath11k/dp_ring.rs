@@ -1613,6 +1613,15 @@ pub const ETH_P_IPX: u16 = 0x8137;
 /// (`ieee80211_get_8023_tunnel_proto`, util.c:512-525); anything else is
 /// an 802.3 length frame.
 pub fn nwifi_to_eth(msdu: &[u8]) -> Option<Vec<u8>> {
+    nwifi_to_eth_owned(msdu.to_vec())
+}
+
+/// [`nwifi_to_eth`] on an owned MSDU, in place: the 802.11 header is at
+/// least 24 bytes (`ieee80211_hdrlen`), so the Ethernet payload always
+/// moves down over it (`skb_pull` + header rewrite, as mac80211's
+/// in-place `ieee80211_data_to_8023_exthdr` does) — no second
+/// allocation or payload copy per MSDU.
+pub fn nwifi_to_eth_owned(mut msdu: Vec<u8>) -> Option<Vec<u8>> {
     if msdu.len() < 2 {
         return None;
     }
@@ -1621,29 +1630,37 @@ pub fn nwifi_to_eth(msdu: &[u8]) -> Option<Vec<u8>> {
     if msdu.len() < hdrlen {
         return None;
     }
-    let (da, sa) = ieee80211_da_sa(msdu)?;
-    let payload = &msdu[hdrlen..];
-    let mut out = Vec::with_capacity(ETH_HLEN + payload.len());
-    out.extend_from_slice(&da);
-    out.extend_from_slice(&sa);
-    let tunnel = payload.len() >= 8 && {
+    let (da, sa) = ieee80211_da_sa(&msdu)?;
+    let payload_len = msdu.len() - hdrlen;
+    let tunnel = payload_len >= 8 && {
+        let payload = &msdu[hdrlen..];
         let proto = u16::from_be_bytes([payload[6], payload[7]]);
         (payload[..6] == RFC1042_HEADER && proto != ETH_P_AARP && proto != ETH_P_IPX)
             || payload[..6] == BRIDGE_TUNNEL_HEADER
     };
-    if tunnel {
-        out.extend_from_slice(&payload[6..8]);
-        out.extend_from_slice(&payload[8..]);
+    let (src, ty) = if tunnel {
+        (hdrlen + 8, [msdu[hdrlen + 6], msdu[hdrlen + 7]])
     } else {
-        out.extend_from_slice(&(payload.len() as u16).to_be_bytes());
-        out.extend_from_slice(payload);
-    }
-    Some(out)
+        (hdrlen, (payload_len as u16).to_be_bytes())
+    };
+    msdu.copy_within(src.., ETH_HLEN);
+    msdu.truncate(ETH_HLEN + (msdu.len() - src));
+    msdu[..6].copy_from_slice(&da);
+    msdu[6..12].copy_from_slice(&sa);
+    msdu[12..14].copy_from_slice(&ty);
+    Some(msdu)
 }
 
 /// 802.3 (length + LLC/SNAP) → Ethernet II when the SNAP is RFC 1042 /
 /// bridge-tunnel; anything else is returned unchanged.
 pub fn ieee8023_to_eth(msdu: &[u8]) -> Option<Vec<u8>> {
+    ieee8023_to_eth_owned(msdu.to_vec())
+}
+
+/// [`ieee8023_to_eth`] on an owned MSDU, in place: a stripped SNAP is
+/// an 8-byte `memmove` down over the LLC header, and a frame that
+/// needs no conversion is returned as the same allocation.
+pub fn ieee8023_to_eth_owned(mut msdu: Vec<u8>) -> Option<Vec<u8>> {
     if msdu.len() < ETH_HLEN {
         return None;
     }
@@ -1651,13 +1668,26 @@ pub fn ieee8023_to_eth(msdu: &[u8]) -> Option<Vec<u8>> {
     if len_or_type < 0x600 && msdu.len() >= ETH_HLEN + 8 {
         let snap = &msdu[ETH_HLEN..ETH_HLEN + 6];
         if snap == RFC1042_HEADER || snap == BRIDGE_TUNNEL_HEADER {
-            let mut out = Vec::with_capacity(msdu.len() - 8);
-            out.extend_from_slice(&msdu[..12]);
-            out.extend_from_slice(&msdu[ETH_HLEN + 6..]);
-            return Some(out);
+            msdu.copy_within(ETH_HLEN + 6.., 12);
+            let len = msdu.len() - 8;
+            msdu.truncate(len);
+            return Some(msdu);
         }
     }
-    Some(msdu.to_vec())
+    Some(msdu)
+}
+
+/// The `len` payload bytes at `start` of an owned RX buffer, moved to
+/// the front of the same allocation (`skb_pull`): the caller has
+/// already bounds-checked `start + len` against the buffer. Reusing
+/// the reaped buffer's allocation drops the per-MSDU payload
+/// `to_vec` (allocation + copy) the extraction used to make; the
+/// allocation keeps the RX buffer's capacity until delivery, as a
+/// Linux RX skb keeps its buffer size.
+fn rx_payload_in_place(mut data: Vec<u8>, start: usize, len: usize) -> Vec<u8> {
+    data.copy_within(start..start + len, 0);
+    data.truncate(len);
+    data
 }
 
 /// One reaped RX buffer (`skb` + `struct ath11k_skb_rxcb`).
@@ -2923,9 +2953,31 @@ impl Dp {
         let len = b
             .frag_len
             .map_or(DP_RX_BUFFER_SIZE as usize, |l| l as usize);
-        let mut data = vec![0u8; len];
-        b.mem.read_bytes(0, &mut data);
+        // No zeroing pass first: the copy below overwrites every byte
+        // (the `vec![0u8; len]` this replaced memset the whole buffer
+        // per reaped MSDU, then copied over it).
+        assert!(len <= b.mem.len(), "ath11k RX buffer shorter than taken");
+        let mut data = Vec::with_capacity(len);
+        // SAFETY: `data` has capacity `len`; the DMA buffer holds
+        // `len` bytes (a full RX buffer, or the reinjected MPDU's
+        // exact length) the device/host has written and handed back
+        // through the ring, and the copy initializes all `len` bytes
+        // before `set_len` exposes them.
+        unsafe {
+            core::ptr::copy_nonoverlapping(b.mem.cpu_ptr(), data.as_mut_ptr(), len);
+            data.set_len(len);
+        }
         Some((data, b.frag_len.is_some()))
+    }
+
+    /// [`Self::take_rx_buf_for`] for a buffer whose contents are
+    /// discarded unread (the RXDMA-error reap): remove it from the
+    /// IDR without copying it out of DMA memory first.
+    pub(super) fn discard_rx_buf_for(&mut self, mac_id: u32, buf_id: u32) -> bool {
+        let Some(pdev) = self.pdev_mut(mac_id) else {
+            return false;
+        };
+        pdev.rx_refill_buf_ring.bufs.remove(buf_id).is_some()
     }
 
     /// Posted RX buffer `buf_id` of the refill ring (tests / device
@@ -3581,9 +3633,17 @@ impl Dp {
         let msdu_len = rxd.msdu_len() as usize;
         let l3pad = lrxd.l3_pad_bytes() as usize;
 
+        // The payload is pulled to the front of the reaped buffer's
+        // own allocation (`skb_pull`), not copied into a fresh one;
+        // `h_mpdu` reads only `first`'s metadata, not its data.
+        let data = core::mem::take(&mut first.data);
         let payload: Vec<u8> = if first.is_frag {
             // skb_pull(msdu, hal_rx_desc_sz): the whole reassembled MPDU.
-            first.data[desc_sz..].to_vec()
+            if data.len() < desc_sz {
+                return Err(RxDrop::InvalidLen);
+            }
+            let len = data.len() - desc_sz;
+            rx_payload_in_place(data, desc_sz, len)
         } else if !first.is_continuation {
             if msdu_len + desc_sz > bufsz {
                 return Err(RxDrop::InvalidLen);
@@ -3593,14 +3653,14 @@ impl Dp {
             if desc_sz + l3pad + msdu_len > bufsz {
                 return Err(RxDrop::InvalidLen);
             }
-            first.data[desc_sz + l3pad..desc_sz + l3pad + msdu_len].to_vec()
+            rx_payload_in_place(data, desc_sz + l3pad, msdu_len)
         } else {
             // ath11k_dp_rx_msdu_coalesce
             let hdr_len = desc_sz + l3pad;
             let first_len = bufsz - hdr_len;
             if msdu_len <= first_len {
                 // WARN_ON_ONCE: the "continuation" fits in one buffer.
-                first.data[hdr_len..hdr_len + msdu_len].to_vec()
+                rx_payload_in_place(data, hdr_len, msdu_len)
             } else {
                 first.is_first_msdu = lrxd.first_msdu();
                 first.is_last_msdu = lrxd.last_msdu();
@@ -3608,7 +3668,12 @@ impl Dp {
                 // attention, mpdu_end from the last buffer)
                 rxd.copy_attention_end(&lrxd)
                     .map_err(|_| RxDrop::Coalesce)?;
-                let mut v = first.data[hdr_len..bufsz].to_vec();
+                let mut v = rx_payload_in_place(data, hdr_len, first_len);
+                // One exact growth for the continuation bytes instead
+                // of `extend_from_slice` doubling past `msdu_len`.
+                if msdu_len > v.capacity() {
+                    v.reserve_exact(msdu_len - v.len());
+                }
                 let mut rem = (msdu_len - first_len) as isize;
                 while let Some(skb) = list.pop_front() {
                     if rem <= 0 {
@@ -3715,17 +3780,19 @@ impl Dp {
             // (`fill_crypto_hdr`), which `ieee80211_rx_h_decrypt` uses for
             // the PN check before removing it; then 802.11 → 802.3.
             decap::RAW if skb.is_first_msdu && skb.is_last_msdu => {
-                match super::dp_frag::undecap_raw(&payload, enctype, decrypted, is_mcbc) {
+                match super::dp_frag::undecap_raw_owned(payload, enctype, decrypted, is_mcbc) {
                     Some(f) if is_mcbc && decrypted => {
                         self.group_rx_check(peer, &f, enctype)?;
-                        super::dp_frag::strip_iv(&f, enctype).and_then(|f| nwifi_to_eth(&f))
+                        super::dp_frag::strip_iv_owned(f, enctype).and_then(nwifi_to_eth_owned)
                     }
-                    f => f.and_then(|f| nwifi_to_eth(&f)),
+                    f => f.and_then(nwifi_to_eth_owned),
                 }
             }
-            decap::NATIVE_WIFI => nwifi_to_eth(&payload),
-            decap::ETHERNET2_DIX => (payload.len() >= ETH_HLEN).then(|| payload.clone()),
-            decap::IEEE8023 => ieee8023_to_eth(&payload),
+            decap::NATIVE_WIFI => nwifi_to_eth_owned(payload),
+            // Ethernet-II decap is already the delivered frame: move
+            // it, never clone it.
+            decap::ETHERNET2_DIX => (payload.len() >= ETH_HLEN).then_some(payload),
+            decap::IEEE8023 => ieee8023_to_eth_owned(payload),
             _ => None,
         };
         let Some(frame) = frame else {
@@ -4108,14 +4175,19 @@ impl Dp {
         }
         skb.is_first_msdu = rxd.first_msdu();
         skb.is_last_msdu = rxd.last_msdu();
+        let data = core::mem::take(&mut skb.data);
         let payload = if skb.is_frag {
-            skb.data[desc_sz..].to_vec()
+            if data.len() < desc_sz {
+                return Err(RxDrop::InvalidLen);
+            }
+            let len = data.len() - desc_sz;
+            rx_payload_in_place(data, desc_sz, len)
         } else {
             let l3pad = rxd.l3_pad_bytes() as usize;
             if desc_sz + l3pad + msdu_len > bufsz {
                 return Err(RxDrop::InvalidLen);
             }
-            skb.data[desc_sz + l3pad..desc_sz + l3pad + msdu_len].to_vec()
+            rx_payload_in_place(data, desc_sz + l3pad, msdu_len)
         };
         skb.tid = rxd.mpdu_tid();
         skb.peer_id = 0;
@@ -4177,7 +4249,7 @@ impl Dp {
                     for c in cookies {
                         let buf_id = field_get(DP_RXDMA_BUF_COOKIE_BUF_ID, c);
                         let mac_id = field_get(DP_RXDMA_BUF_COOKIE_PDEV_ID, c);
-                        if self.take_rx_buf_for(mac_id, buf_id).is_some() {
+                        if self.discard_rx_buf_for(mac_id, buf_id) {
                             num_buf_freed += 1;
                             Self::bump_reaped(&mut reaped, mac_id);
                         } else {
