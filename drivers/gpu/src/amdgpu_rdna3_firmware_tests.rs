@@ -86,6 +86,14 @@ fn container(source: Source) -> Vec<u8> {
     b
 }
 
+pub(crate) fn fixture(chip: Rdna3Chip) -> Firmware {
+    Firmware {
+        chip,
+        kicker: false,
+        bytes: core::array::from_fn(|i| container(Source::ALL[i])),
+    }
+}
+
 fn rdna3_firmware_splits_linux_payload_types() -> TestResult {
     let expected: [&[u32]; 9] = [
         &[71, 72],

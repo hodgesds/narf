@@ -160,7 +160,9 @@ fn psp_navi31_constructor_uses_gc1100_and_exact_ip_banks() -> TestResult {
     if mmio.mp0 != 0x40000
         || mmio.nbio != 0x3480
         || mmio.invalidate_reg != Some(0x2f44)
-        || mmio.gfx_status_regs.is_some()
+        // GC 11.0.0: CP_STAT 0xf40 idx0, RLC bootload 0x4e82 idx1
+        // (bases 0x2000/0x4000 in this fixture).
+        || mmio.gfx_status_regs != Some(((0x2000 + 0xf40) * 4, (0x4000 + 0x4e82) * 4))
         || psp.session.fb_base != 0x8_0000_0000
         || psp.session.fb_offset != 0x1_0000_0000
         || psp.session.engine.lenient
@@ -184,6 +186,15 @@ fn psp_navi31_constructor_uses_gc1100_and_exact_ip_banks() -> TestResult {
             != Err(Error::Unsupported)
         || run(psp.setup_tmr_navi31(&[1; 4096])) != Err(Error::Busy)
         || run(psp.load_smc_navi31(&[1; 8])) != Err(Error::Busy)
+        // Graphics set die must match the ring die exactly; the right
+        // die passes the gate and fails on the unstarted ring (Busy).
+        || run(psp.load_gfx_rdna3(&crate::amdgpu_rdna3_firmware::tests::fixture(
+            crate::amdgpu_rdna3::Rdna3Chip::Navi32,
+        ))) != Err(Error::Unsupported)
+        || run(psp.load_gfx_rdna3(&crate::amdgpu_rdna3_firmware::tests::fixture(
+            crate::amdgpu_rdna3::Rdna3Chip::Navi31,
+        ))) != Err(Error::Busy)
+        || run(psp.wait_gfx_boot_rdna3()) != Err(Error::Busy)
         || regs != before
     {
         return TestResult::Fail("Navi31 kind gates wrong");
@@ -327,3 +338,92 @@ fn psp_navi31_step1_ring_dispatch() -> TestResult {
     TestResult::Pass
 }
 kernel_test_in!("drivers/gpu/psp-ring", psp_navi31_step1_ring_dispatch);
+
+/// Navi31 graphics upload: the RDNA3 set in Linux order (SDMA, CP,
+/// MES sched+KIQ, RLC restore list + RLC_G, AUTOLOAD_RLC, then VCN
+/// and DMCUB), complete-set validation before any upload, and a
+/// partial-upload rejection that cannot restart.
+fn psp_navi31_load_gfx_rdna3_order_and_gates() -> TestResult {
+    use crate::amdgpu_rdna3::Rdna3Chip;
+    use crate::amdgpu_rdna3_firmware::{tests::fixture, Source};
+    let prepared = || {
+        let (pool, mut s) = session();
+        run(s.engine.start()).unwrap();
+        run(s.init_tmr(Some(&vec![0u8; 4096]))).unwrap();
+        run(s.load_smc_centralized(&vec![0xAAu8; 64])).unwrap();
+        (pool, s)
+    };
+    let (_pool, mut s) = prepared();
+    let set = fixture(Rdna3Chip::Navi31);
+    let before = s.engine.io.submissions.len();
+    if run(s.load_gfx_rdna3(&set)).is_err() || s.gfx_state != GfxLoadState::Accepted {
+        return TestResult::Fail("Navi31 graphics set not accepted");
+    }
+    let got: Vec<_> = s.engine.io.submissions[before..]
+        .iter()
+        .map(|c| (c[2], c[10]))
+        .collect();
+    // LOAD_IP_FW (6) per payload type; AUTOLOAD_RLC (0x21) directly
+    // after RLC_G (8), before VCN (13) and DMCUB (51). No IMU types.
+    let expected = [
+        (6, 71),
+        (6, 72),
+        (6, 2),
+        (6, 1),
+        (6, 4),
+        (6, 33),
+        (6, 34),
+        (6, 81),
+        (6, 82),
+        (6, 22),
+        (6, 20),
+        (6, 21),
+        (6, 26),
+        (6, 48),
+        (6, 8),
+        (0x21, 0),
+        (6, 13),
+        (6, 51),
+    ];
+    if got != expected || s.engine.io.violation {
+        return TestResult::Fail("Navi31 graphics upload order wrong");
+    }
+    if run(s.wait_gfx_boot()).is_err() || s.gfx_state != GfxLoadState::BootComplete {
+        return TestResult::Fail("Navi31 RLC autoload proof missing");
+    }
+    if run(s.load_gfx_rdna3(&set)) != Err(Error::Busy) {
+        return TestResult::Fail("Navi31 graphics reload not refused");
+    }
+    // Complete-set validation precedes the first upload.
+    for source in Source::ALL {
+        let (_pool, mut s) = prepared();
+        let before = s.engine.io.submissions.len();
+        let mut bad = fixture(Rdna3Chip::Navi31);
+        bad.invalidate_for_test(source);
+        if run(s.load_gfx_rdna3(&bad)) != Err(Error::Invalid)
+            || s.gfx_state != GfxLoadState::Absent
+            || s.engine.io.submissions.len() != before
+        {
+            return TestResult::Fail("Navi31 partial set reached the PSP");
+        }
+    }
+    // A PSP rejection mid-set is terminal: Failed, no restart.
+    for kind in [71, 33, 8, 13, 51] {
+        let (_pool, mut s) = prepared();
+        s.engine.io.reject_command = Some(6);
+        s.engine.io.reject_type = Some(kind);
+        s.engine.io.reject = 1;
+        if run(s.load_gfx_rdna3(&fixture(Rdna3Chip::Navi31))).is_ok()
+            || s.gfx_state != GfxLoadState::Failed
+            || run(s.load_gfx_rdna3(&fixture(Rdna3Chip::Navi31))) != Err(Error::Busy)
+            || run(s.wait_gfx_boot()) != Err(Error::Busy)
+        {
+            return TestResult::Fail("Navi31 partial upload not terminal");
+        }
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "drivers/gpu/psp-ring",
+    psp_navi31_load_gfx_rdna3_order_and_gates
+);
