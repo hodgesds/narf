@@ -33,9 +33,11 @@
 //!      the accessed bit; `mark_accessed` promotes back. The sweep
 //!      also ages each page so callers can prioritise truly cold
 //!      content first.
-//!   4. `reclaim_target_pages(n)` walks the front of `inactive`
-//!      (oldest first; new registrations join the back) and calls each
-//!      page's `reclaim_fn`; pages that
+//!   4. `reclaim_target_pages(n)` walks the front of each node's
+//!      `inactive` shard list (oldest first) and calls each page's
+//!      `reclaim_fn`; `reclaim_target_pages_node` scopes that to one
+//!      NUMA node's shard, spilling only when it cannot satisfy the
+//!      target. Pages that
 //!      report `Freed` are dropped from tracking, the rest stay
 //!      tracked with their handler's outcome recorded.
 //!
@@ -64,12 +66,12 @@
 //! with three hands; for our purposes that's strictly more
 //! implementation surface for the same approximation quality.
 //!
-//! We keep the LRU lists as `VecDeque<PageHandle>` so promotion /
-//! demotion is O(n) on the list (we need to find the handle to
-//! remove it). That is fine at the scale the kernel runs reclaim
-//! (target_pages ~= dozens, not millions). A sharded slot table
-//! with intrusive list pointers is the right shape if/when scan
-//! cost becomes the bottleneck — out of scope here.
+//! Lists are per-NUMA-node shards (`VecDeque<PageHandle>` each);
+//! handles encode node+generation+slot index, so routing and slot
+//! lookup are O(1) and stale handles cannot alias reused slots.
+//! Promotion/demotion list removal is still O(n) within a shard;
+//! intrusive list pointers are the next shape if shard sizes grow
+//! (tracker #3822 remainder).
 //!
 //! # Clean-room provenance
 //!
@@ -1425,17 +1427,20 @@ pub fn __reset_shrinkers_for_test() {
 /// Test-only: clear the per-page frame LRU (slots + both lists + stats) so a
 /// test's registered pages never leak into another test. Mirrors
 /// [`__reset_shrinkers_for_test`]; both exist because the reclaim unit tests
-/// share the global `STATE`/`SHRINKERS` statics and the in-kernel test runner
+/// share the global shard/`SHRINKERS` statics and the in-kernel test runner
 /// executes them sequentially without forking.
 #[doc(hidden)]
 pub fn __reset_lru_for_test() {
-    let mut state = STATE.lock();
-    state.slots.clear();
-    state.active.clear();
-    state.inactive.clear();
-    state.reclaim_count = 0;
-    state.reclaim_attempts = 0;
-    state.sweep_count = 0;
+    for node in 0..MAX_LRU_SHARDS {
+        let mut state = shard(node).lock();
+        state.slots.clear();
+        state.active.clear();
+        state.inactive.clear();
+        state.inflight = 0;
+        state.reclaim_count = 0;
+        state.reclaim_attempts = 0;
+        state.sweep_count = 0;
+    }
 }
 
 /// Whether `GlobalAlloc::alloc` may run shrinkers (or any other reclaim
@@ -2017,9 +2022,9 @@ mod shrinker_tests {
 /// its private fake LRU pages; live shrinkers remain registered and untouched.
 mod frame_lru_tests {
     use super::{
-        __reset_lru_for_test, lru_stats, mark_accessed, reclaim_target_pages, register_page,
-        try_to_free, unregister_page, PageEntry, PageFlags, PageHandle, PhysAddr, ReclaimFn,
-        ReclaimOutcome, INITIAL_AGE,
+        __reset_lru_for_test, lru_stats, lru_stats_node, mark_accessed, reclaim_goal_node,
+        reclaim_target_pages, reclaim_target_pages_node, register_page, try_to_free,
+        unregister_page, PageEntry, PageHandle, PhysAddr, ReclaimFn, ReclaimOutcome,
     };
     use core::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
     use narf_kernel_test::{kernel_test_in, TestResult};
@@ -2029,12 +2034,7 @@ mod frame_lru_tests {
     }
 
     fn mk_entry(phys_raw: u64, reclaim_fn: ReclaimFn) -> PageEntry {
-        PageEntry {
-            phys: PhysAddr::new(phys_raw),
-            reclaim_fn,
-            flags: PageFlags::empty(),
-            age: INITIAL_AGE,
-        }
+        PageEntry::new(PhysAddr::new(phys_raw), reclaim_fn).with_node(0)
     }
 
     fn smoke_try_to_free_drains_frame_lru() -> TestResult {
@@ -2223,6 +2223,95 @@ mod frame_lru_tests {
         result
     }
     kernel_test_in!("memory/reclaim", smoke_reclaim_reentrant_unregister);
+
+    fn mk_entry_node(phys_raw: u64, node: usize, reclaim_fn: ReclaimFn) -> PageEntry {
+        PageEntry::new(PhysAddr::new(phys_raw), reclaim_fn).with_node(node)
+    }
+
+    // Node-scoped reclaim drains its own shard first and touches
+    // another node only when home cannot satisfy the target.
+    fn smoke_reclaim_node_shard_isolation_and_spill() -> TestResult {
+        __reset_lru_for_test();
+        let _n0a = register_page(mk_entry_node(0x10_0000, 0, handler_always_freed));
+        let _n0b = register_page(mk_entry_node(0x10_1000, 0, handler_always_freed));
+        let _n1a = register_page(mk_entry_node(0x11_0000, 1, handler_always_freed));
+        let result = (|| {
+            if lru_stats_node(0).total != 2 || lru_stats_node(1).total != 1 {
+                return TestResult::Fail("attribution did not shard by node");
+            }
+            // Node 1 target 1: frees its own, node 0 untouched.
+            if reclaim_target_pages_node(1, 1) != 1 {
+                return TestResult::Fail("node1 reclaim should free 1");
+            }
+            if lru_stats_node(0).total != 2 || lru_stats_node(1).total != 0 {
+                return TestResult::Fail("node1 reclaim touched node0 shard");
+            }
+            // Node 1 again: home empty, spills to node 0.
+            if reclaim_target_pages_node(1, 1) != 1 || lru_stats_node(0).total != 1 {
+                return TestResult::Fail("empty home shard must spill");
+            }
+            // Per-node watermark goal: an empty/unknown node has no
+            // RAM share, so its goal is 0; node 0's goal is finite
+            // and reclaiming toward it never over-frees the shard.
+            if reclaim_goal_node(usize::MAX / 2) != 0 {
+                return TestResult::Fail("unknown node goal must be 0");
+            }
+            let goal = reclaim_goal_node(0);
+            let freed = reclaim_target_pages_node(0, goal.max(1));
+            if freed > 1 || lru_stats().total != 1 - freed {
+                return TestResult::Fail("goal-scoped reclaim over-freed");
+            }
+            TestResult::Pass
+        })();
+        __reset_lru_for_test();
+        result
+    }
+    kernel_test_in!(
+        "memory/reclaim",
+        smoke_reclaim_node_shard_isolation_and_spill
+    );
+
+    static NESTED_CALLS: AtomicUsize = AtomicUsize::new(0);
+    static NESTED_FREED_OTHER: AtomicUsize = AtomicUsize::new(0);
+    static NESTED_FREED_SELF: AtomicUsize = AtomicUsize::new(0);
+
+    // While node 0's page is in-flight, reclaim node 1 (progress on
+    // another shard, no global lock) and re-enter node 0 (must not
+    // re-select the in-flight page: no double reclaim_fn).
+    fn handler_nested_cross_node(_phys: PhysAddr) -> ReclaimOutcome {
+        NESTED_CALLS.fetch_add(1, Ordering::Relaxed);
+        NESTED_FREED_OTHER.store(reclaim_target_pages_node(1, 1), Ordering::Relaxed);
+        NESTED_FREED_SELF.store(reclaim_target_pages_node(0, 1), Ordering::Relaxed);
+        ReclaimOutcome::Freed
+    }
+
+    fn smoke_reclaim_shards_concurrent_progress_no_double() -> TestResult {
+        __reset_lru_for_test();
+        NESTED_CALLS.store(0, Ordering::Relaxed);
+        let _n0 = register_page(mk_entry_node(0x12_0000, 0, handler_nested_cross_node));
+        let _n1 = register_page(mk_entry_node(0x12_1000, 1, handler_always_freed));
+        let result = (|| {
+            if reclaim_target_pages_node(0, 1) != 1 {
+                return TestResult::Fail("outer node0 reclaim should free 1");
+            }
+            if NESTED_FREED_OTHER.load(Ordering::Relaxed) != 1 {
+                return TestResult::Fail("nested node1 reclaim made no progress");
+            }
+            if NESTED_FREED_SELF.load(Ordering::Relaxed) != 0 {
+                return TestResult::Fail("in-flight page re-selected (double reclaim)");
+            }
+            if NESTED_CALLS.load(Ordering::Relaxed) != 1 || lru_stats().total != 0 {
+                return TestResult::Fail("handler ran twice or pages leaked");
+            }
+            TestResult::Pass
+        })();
+        __reset_lru_for_test();
+        result
+    }
+    kernel_test_in!(
+        "memory/reclaim",
+        smoke_reclaim_shards_concurrent_progress_no_double
+    );
 }
 
 /// Reclaim handler outcome. The owner reports back what happened
@@ -2307,16 +2396,12 @@ impl PageFlags {
     /// rather than computed so a handler reading flags out-of-band
     /// can tell at a glance.
     pub const ON_ACTIVE: PageFlags = PageFlags(1 << 3);
-    /// Internal: the page is isolated for an in-flight `reclaim_fn`
-    /// callback. It is on neither list; `mark_accessed` /
-    /// `unregister_page` during the callback record intent in flags
-    /// and the outcome router applies it, so the handle can never
-    /// land on both lists or survive as a phantom. Stripped at
-    /// registration; never set by callers.
+    /// Internal: isolated for an in-flight `reclaim_fn` callback,
+    /// on neither list. `mark_accessed`/`unregister_page` during
+    /// the callback record intent; the outcome router applies it.
     pub const RECLAIMING: PageFlags = PageFlags(1 << 4);
-    /// Internal: `unregister_page` ran during the reclaim callback.
-    /// The slot is dropped when the outcome is applied, whatever it
-    /// is, and the handle is never re-queued.
+    /// Internal: `unregister_page` ran during the callback; slot
+    /// is dropped at outcome time, handle never re-queued.
     pub const PENDING_UNREGISTER: PageFlags = PageFlags(1 << 5);
 
     /// Empty flag set.
@@ -2354,11 +2439,10 @@ impl core::ops::BitOr for PageFlags {
     }
 }
 
-/// One tracked page. Constructed by the caller via
-/// `PageEntry::new` (or its `Default`) and handed to
-/// `register_page`. Once registered, callers manipulate it via
-/// the returned `PageHandle` — they never see the entry again
-/// directly until reclaim runs.
+/// One tracked page. Constructed via [`PageEntry::new`] (node
+/// derived from the physical address) and handed to
+/// `register_page`. Once registered, callers manipulate it via the
+/// returned `PageHandle`.
 #[derive(Copy, Clone, Debug)]
 pub struct PageEntry {
     /// Physical address of the page (4 KiB-aligned).
@@ -2370,41 +2454,81 @@ pub struct PageEntry {
     pub flags: PageFlags,
     /// Aging counter. Decremented by `reclaim_sweep` on pages that
     /// didn't see an access this sweep; reset to `INITIAL_AGE` on
-    /// access. Tanenbaum & Bos §3.4 — aging is the practical
-    /// approximation of LRU when the hardware only gives one A-bit.
+    /// access.
     pub age: u8,
+    /// NUMA node this page belongs to — attribution at registration
+    /// time, selecting the LRU shard. `register_page` clamps an
+    /// out-of-range node to the phys-derived node.
+    pub node: usize,
+    /// Memcg this page is charged to; 0 = root. Attribution only
+    /// until memcg-scoped reclaim lands (tracker #3822 remainder);
+    /// recorded now so the shard layout doesn't change again.
+    pub memcg: u64,
+}
+
+impl PageEntry {
+    /// Cold entry for `phys`, attributed to the node that owns the
+    /// frame (`frame::node_for_phys`) and the root memcg.
+    pub fn new(phys: PhysAddr, reclaim_fn: ReclaimFn) -> Self {
+        Self {
+            phys,
+            reclaim_fn,
+            flags: PageFlags::empty(),
+            age: INITIAL_AGE,
+            node: crate::frame::node_for_phys(phys.raw()),
+            memcg: 0,
+        }
+    }
+
+    /// Override node attribution (e.g. a cache that knows its pages
+    /// were allocated on a specific node).
+    pub fn with_node(mut self, node: usize) -> Self {
+        self.node = node;
+        self
+    }
+
+    /// Override memcg attribution.
+    pub fn with_memcg(mut self, memcg: u64) -> Self {
+        self.memcg = memcg;
+        self
+    }
 }
 
 /// Default age assigned when a page joins the LRU or is observed
 /// to be `ACCESSED`. The sweep decrements toward zero.
-///
-/// `7` is the canonical Tanenbaum-style 8-bit shadow but expressed
-/// as a positive count of sweeps-since-access; the sweep decrements
-/// by 1 per pass, so a freshly-accessed page survives ~7 sweeps of
-/// idleness before becoming a top reclaim candidate.
 pub const INITIAL_AGE: u8 = 7;
 
 /// Demotion threshold — pages with `age == 0` are demoted from
-/// `active` to `inactive` on the next sweep. Kept as a constant so
-/// the test suite can reason about expected transitions.
+/// `active` to `inactive` on the next sweep.
 pub const DEMOTE_AT_AGE: u8 = 0;
 
-/// Opaque handle that identifies a registered page. Stable for the
-/// lifetime of the registration; the caller stashes it alongside
-/// whatever cache structure owns the page and hands it back to
-/// `mark_accessed` / `mark_dirty` / `unregister_page`.
+/// Number of LRU shards: one per NUMA node (Linux lruvec-per-node,
+/// minus the memcg dimension until charging lands).
+pub const MAX_LRU_SHARDS: usize = crate::frame::MAX_NUMA_NODES;
+
+// Handle encoding reserves 4 node bits.
+const _: () = assert!(MAX_LRU_SHARDS <= 16);
+
+/// Opaque handle that identifies a registered page.
 ///
-/// The wire format is a monotonically-incrementing generation
-/// counter; we never recycle handles. Handle space is 2^64 — a
-/// 1 GHz registration rate would burn through it in ~580 years.
+/// Encoding: `[node:4][generation:28][slot index:32]`. The node
+/// bits route `mark_accessed` / `unregister_page` straight to the
+/// owning shard lock — no global lookup — and the generation
+/// invalidates stale handles when a slot is reused, so a handle
+/// that races reclaim can never alias a different page.
+/// `PageHandle::NONE` (generation 0) never refers to a page.
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
 #[repr(transparent)]
 pub struct PageHandle(u64);
 
+const HANDLE_INDEX_BITS: u32 = 32;
+const HANDLE_GEN_BITS: u32 = 28;
+const HANDLE_GEN_SHIFT: u32 = HANDLE_INDEX_BITS;
+const HANDLE_NODE_SHIFT: u32 = HANDLE_INDEX_BITS + HANDLE_GEN_BITS;
+const HANDLE_GEN_MASK: u64 = (1u64 << HANDLE_GEN_BITS) - 1;
+
 impl PageHandle {
     /// Sentinel handle that never refers to a registered page.
-    /// Useful for default-initialising fields and asserting
-    /// "no page yet" in callers.
     pub const NONE: PageHandle = PageHandle(0);
 
     /// Raw representation. For diagnostics only; do not rely on
@@ -2413,40 +2537,64 @@ impl PageHandle {
     pub const fn raw(self) -> u64 {
         self.0
     }
+
+    /// Shard (NUMA node) this handle routes to, if well-formed.
+    #[inline]
+    pub const fn node(self) -> Option<usize> {
+        if self.0 == 0 {
+            return None;
+        }
+        let node = (self.0 >> HANDLE_NODE_SHIFT) as usize;
+        if node < MAX_LRU_SHARDS {
+            Some(node)
+        } else {
+            None
+        }
+    }
+
+    const fn encode(node: usize, generation: u32, index: usize) -> Self {
+        PageHandle(
+            ((node as u64) << HANDLE_NODE_SHIFT)
+                | (((generation as u64) & HANDLE_GEN_MASK) << HANDLE_GEN_SHIFT)
+                | (index as u64 & 0xffff_ffff),
+        )
+    }
+
+    const fn index(self) -> usize {
+        (self.0 & 0xffff_ffff) as usize
+    }
+
+    const fn generation(self) -> u32 {
+        ((self.0 >> HANDLE_GEN_SHIFT) & HANDLE_GEN_MASK) as u32
+    }
 }
 
-/// Internal slot record. We keep the user's `PageEntry` plus our
-/// own bookkeeping (the issued handle). Slots are addressed by
-/// handle through a linear scan — see the module-level note about
-/// scaling.
+/// Internal slot record. `entry: None` is a free slot; the
+/// generation is retained so reuse bumps it and stale handles
+/// stop matching. Slots are addressed O(1) by the handle's index.
 #[derive(Copy, Clone, Debug)]
 struct Slot {
-    handle: PageHandle,
-    entry: PageEntry,
+    generation: u32,
+    entry: Option<PageEntry>,
 }
 
-/// Reclaim subsystem state. Single global instance behind an
-/// `IrqSafeSpinLock`. We accept the global-lock contention for
-/// Stage-1; sharding by NUMA node is a follow-up alongside the
-/// kthread.
+/// One node's LRU shard. Per-node kswapds reclaim from their own
+/// shard under its lock only; a global pass walks shards one at a
+/// time and never holds two shard locks at once.
 #[derive(Debug)]
 struct ReclaimState {
-    /// All registered pages, addressed by handle via linear scan.
-    /// `Vec` rather than a hash map because (a) the kernel doesn't
-    /// have a no_std hash map handy and (b) typical N is small.
     slots: Vec<Slot>,
-    /// Hot list: pages with recent access. Newest at the back,
-    /// oldest at the front; the sweep walks front-first.
+    /// Hot list: newest at the back, oldest at the front.
     active: VecDeque<PageHandle>,
     /// Cold list: reclaim candidates. Front = oldest =
-    /// `reclaim_target_pages` consumes from here; registrations
+    /// `reclaim_target_pages*` consumes from here; registrations
     /// and reclaim survivors join the back (newest cold).
     inactive: VecDeque<PageHandle>,
-    /// Total successful reclaims since boot, for `lru_stats`.
+    /// Pages isolated for an in-flight reclaim callback (on
+    /// neither list).
+    inflight: usize,
     reclaim_count: u64,
-    /// Total reclaim attempts (calls into a reclaim_fn) since boot.
     reclaim_attempts: u64,
-    /// Total sweeps run since boot.
     sweep_count: u64,
 }
 
@@ -2456,69 +2604,78 @@ impl ReclaimState {
             slots: Vec::new(),
             active: VecDeque::new(),
             inactive: VecDeque::new(),
+            inflight: 0,
             reclaim_count: 0,
             reclaim_attempts: 0,
             sweep_count: 0,
         }
     }
 
-    /// Find the slot index for `handle`, or `None` if it isn't
-    /// registered (e.g. already unregistered).
+    /// O(1) slot lookup by handle index + generation.
     fn find(&self, handle: PageHandle) -> Option<usize> {
-        self.slots.iter().position(|s| s.handle == handle)
+        let idx = handle.index();
+        let slot = self.slots.get(idx)?;
+        if slot.generation == handle.generation() && slot.entry.is_some() {
+            Some(idx)
+        } else {
+            None
+        }
+    }
+
+    fn entry_mut(&mut self, handle: PageHandle) -> Option<&mut PageEntry> {
+        let idx = self.find(handle)?;
+        self.slots[idx].entry.as_mut()
+    }
+
+    fn stats(&self) -> LruStats {
+        LruStats {
+            active: self.active.len(),
+            inactive: self.inactive.len(),
+            total: self.active.len() + self.inactive.len() + self.inflight,
+            reclaim_count: self.reclaim_count,
+            reclaim_attempts: self.reclaim_attempts,
+            sweep_count: self.sweep_count,
+        }
     }
 }
 
-/// The global reclaim subsystem. `const fn new` so it can be a
-/// `static`; the spinlock initialises lazily.
-static STATE: IrqSafeSpinLock<ReclaimState> = IrqSafeSpinLock::new(ReclaimState::new());
+/// The per-node LRU shards.
+static SHARDS: [IrqSafeSpinLock<ReclaimState>; MAX_LRU_SHARDS] =
+    [const { IrqSafeSpinLock::new(ReclaimState::new()) }; MAX_LRU_SHARDS];
 
-/// Monotonic source for `PageHandle`s. Atomic so handle minting
-/// doesn't need the state lock — useful when register_page is
-/// called from contexts that already hold related locks.
-///
-/// Starts at 1 so `PageHandle::NONE` (=0) is genuinely invalid.
-static NEXT_HANDLE: AtomicU64 = AtomicU64::new(1);
+fn shard(node: usize) -> &'static IrqSafeSpinLock<ReclaimState> {
+    &SHARDS[node.min(MAX_LRU_SHARDS - 1)]
+}
 
-/// Statistics snapshot returned by `lru_stats`. Plain data so
-/// callers can format / serialise / compare freely.
+/// Statistics snapshot returned by `lru_stats` / `lru_stats_node`.
 #[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
 pub struct LruStats {
-    /// Number of pages on the `active` list right now.
+    /// Pages on the `active` list(s) right now.
     pub active: usize,
-    /// Number of pages on the `inactive` list right now.
+    /// Pages on the `inactive` list(s) right now.
     pub inactive: usize,
-    /// Total pages currently tracked (= active + inactive,
-    /// reported separately so the caller doesn't have to add).
+    /// Total tracked pages (active + inactive + in-flight).
     pub total: usize,
-    /// Total successful reclaims since boot (handler returned
-    /// `Freed`).
+    /// Successful reclaims since boot (handler returned `Freed`).
     pub reclaim_count: u64,
-    /// Total reclaim_fn invocations since boot — includes
-    /// Dirty / Locked outcomes that didn't actually free a page.
+    /// `reclaim_fn` invocations since boot.
     pub reclaim_attempts: u64,
-    /// Number of sweeps run since boot.
+    /// Sweeps run since boot.
     pub sweep_count: u64,
 }
 
-/// Register `entry` with the reclaim subsystem. The page is
-/// inserted at the back of `inactive` (newest cold; reclaim
-/// consumes from the front, oldest first) — a fresh registration is
-/// assumed *cold* until the owner pings `mark_accessed`. This is
-/// the EELRU §3 "early-eviction" stance: don't promote on first
-/// touch.
-///
-/// Returns the page's `PageHandle`, which the caller must stash
-/// to drive future `mark_accessed` / `mark_dirty` /
-/// `unregister_page` calls.
+/// Register `entry` on its node's shard, at the back of `inactive`
+/// (newest cold; reclaim consumes oldest first). Returns the
+/// handle the caller stashes for `mark_accessed` /
+/// `unregister_page`.
 pub fn register_page(entry: PageEntry) -> PageHandle {
-    let handle = PageHandle(NEXT_HANDLE.fetch_add(1, Ordering::Relaxed));
-    let mut state = STATE.lock();
-
-    // Strip ON_ACTIVE and the internal in-flight bits on the way in
-    // — fresh registrations land on `inactive` regardless of what
-    // the caller set, so the bits accurately reflect membership.
+    let node = if entry.node < MAX_LRU_SHARDS {
+        entry.node
+    } else {
+        crate::frame::node_for_phys(entry.phys.raw()).min(MAX_LRU_SHARDS - 1)
+    };
     let entry = PageEntry {
+        node,
         flags: entry
             .flags
             .without(PageFlags::ON_ACTIVE)
@@ -2526,293 +2683,302 @@ pub fn register_page(entry: PageEntry) -> PageHandle {
             .without(PageFlags::PENDING_UNREGISTER),
         ..entry
     };
-
-    state.slots.push(Slot { handle, entry });
+    let mut state = shard(node).lock();
+    // Reuse a free slot (generation bump invalidates stale
+    // handles) or grow. Registration may allocate; reclaim may not.
+    let idx = match state.slots.iter().position(|s| s.entry.is_none()) {
+        Some(idx) => {
+            let generation = state.slots[idx].generation.wrapping_add(1).max(1);
+            // Generation 0 is NONE; never issue it (wrap skips it).
+            let generation = if generation as u64 & HANDLE_GEN_MASK == 0 {
+                1
+            } else {
+                generation
+            };
+            state.slots[idx] = Slot {
+                generation,
+                entry: Some(entry),
+            };
+            idx
+        }
+        None => {
+            state.slots.push(Slot {
+                generation: 1,
+                entry: Some(entry),
+            });
+            state.slots.len() - 1
+        }
+    };
+    let handle = PageHandle::encode(node, state.slots[idx].generation, idx);
     state.inactive.push_back(handle);
     handle
 }
 
-/// Drop `handle` from the subsystem. Idempotent: unregistering a
-/// stale handle is a no-op (the caller may legitimately race with
-/// reclaim itself having already freed the page).
+/// Drop `handle` from its shard. Idempotent; stale handles (slot
+/// reused, generation mismatch) are no-ops. During an in-flight
+/// reclaim callback this records `PENDING_UNREGISTER` and the
+/// outcome router drops the slot — never a phantom re-queue.
 pub fn unregister_page(handle: PageHandle) {
-    let mut state = STATE.lock();
-    if let Some(idx) = state.find(handle) {
-        if state.slots[idx].entry.flags.contains(PageFlags::RECLAIMING) {
-            // In-flight callback owns the slot until its outcome is
-            // applied; record intent instead of removing the slot
-            // under it (which re-queued a phantom handle).
-            state.slots[idx].entry.flags = state.slots[idx]
-                .entry
-                .flags
-                .union(PageFlags::PENDING_UNREGISTER);
-            return;
-        }
-        let on_active = state.slots[idx].entry.flags.contains(PageFlags::ON_ACTIVE);
-        state.slots.swap_remove(idx);
-        let list = if on_active {
-            &mut state.active
-        } else {
-            &mut state.inactive
-        };
-        if let Some(pos) = list.iter().position(|h| *h == handle) {
-            list.remove(pos);
-        }
-    }
-}
-
-/// Mark a page as recently accessed. Sets the `ACCESSED` flag,
-/// resets `age` to `INITIAL_AGE`, and — if the page is currently
-/// on `inactive` — promotes it to `active` at the back (newest).
-///
-/// Promotion on second-or-later access is the EELRU shape: a page
-/// that is referenced twice within an aging window graduates to
-/// the hot list; a single one-shot reference does not.
-///
-/// Stale handles are silently ignored (the page may have been
-/// reclaimed concurrently).
-pub fn mark_accessed(handle: PageHandle) {
-    let mut state = STATE.lock();
+    let Some(node) = handle.node() else {
+        return;
+    };
+    let mut state = shard(node).lock();
     let Some(idx) = state.find(handle) else {
         return;
     };
-
-    state.slots[idx].entry.flags = state.slots[idx].entry.flags.union(PageFlags::ACCESSED);
-    state.slots[idx].entry.age = INITIAL_AGE;
-
-    if state.slots[idx].entry.flags.contains(PageFlags::RECLAIMING) {
-        // In-flight callback: record the access only. Moving lists
-        // here put the handle on `active` while the outcome router
-        // also re-queued it on `inactive` (or left a phantom on
-        // `active` after `Freed`). The router promotes on a
-        // non-`Freed` outcome when it sees `ACCESSED`.
+    let entry = state.slots[idx].entry.as_mut().expect("find checked");
+    if entry.flags.contains(PageFlags::RECLAIMING) {
+        entry.flags = entry.flags.union(PageFlags::PENDING_UNREGISTER);
         return;
     }
-
-    let was_on_active = state.slots[idx].entry.flags.contains(PageFlags::ON_ACTIVE);
-    if !was_on_active {
-        // Promote: remove from inactive, push to back of active.
-        if let Some(pos) = state.inactive.iter().position(|h| *h == handle) {
-            state.inactive.remove(pos);
-        }
-        state.slots[idx].entry.flags = state.slots[idx].entry.flags.union(PageFlags::ON_ACTIVE);
-        state.active.push_back(handle);
+    let on_active = entry.flags.contains(PageFlags::ON_ACTIVE);
+    state.slots[idx].entry = None;
+    let list = if on_active {
+        &mut state.active
     } else {
-        // Already hot — refresh recency by moving to the back.
-        if let Some(pos) = state.active.iter().position(|h| *h == handle) {
-            state.active.remove(pos);
-            state.active.push_back(handle);
-        }
+        &mut state.inactive
+    };
+    if let Some(pos) = list.iter().position(|h| *h == handle) {
+        list.remove(pos);
     }
 }
 
-/// Mark a page as dirty (PTE-D observed set). Pure flag update —
-/// dirty pages stay on whichever list they were on; the reclaim
-/// path is the one that special-cases the DIRTY outcome.
+/// Mark a page as recently accessed: sets `ACCESSED`, resets age,
+/// promotes `inactive` → back of `active` (or refreshes recency
+/// on `active`). During an in-flight reclaim callback, records
+/// the access only; the outcome router promotes a survivor.
+pub fn mark_accessed(handle: PageHandle) {
+    let Some(node) = handle.node() else {
+        return;
+    };
+    let mut state = shard(node).lock();
+    let Some(entry) = state.entry_mut(handle) else {
+        return;
+    };
+    entry.flags = entry.flags.union(PageFlags::ACCESSED);
+    entry.age = INITIAL_AGE;
+    if entry.flags.contains(PageFlags::RECLAIMING) {
+        return;
+    }
+    let was_on_active = entry.flags.contains(PageFlags::ON_ACTIVE);
+    if !was_on_active {
+        if let Some(pos) = state.inactive.iter().position(|h| *h == handle) {
+            state.inactive.remove(pos);
+        }
+        if let Some(entry) = state.entry_mut(handle) {
+            entry.flags = entry.flags.union(PageFlags::ON_ACTIVE);
+        }
+        state.active.push_back(handle);
+    } else if let Some(pos) = state.active.iter().position(|h| *h == handle) {
+        state.active.remove(pos);
+        state.active.push_back(handle);
+    }
+}
+
+/// Mark a page as dirty (PTE-D observed set).
 pub fn mark_dirty(handle: PageHandle) {
-    let mut state = STATE.lock();
-    if let Some(idx) = state.find(handle) {
-        state.slots[idx].entry.flags = state.slots[idx].entry.flags.union(PageFlags::DIRTY);
+    if let Some(node) = handle.node() {
+        let mut state = shard(node).lock();
+        if let Some(entry) = state.entry_mut(handle) {
+            entry.flags = entry.flags.union(PageFlags::DIRTY);
+        }
     }
 }
 
 /// Mark a page as locked (currently pinned). Locked pages are
-/// skipped by `reclaim_target_pages`.
+/// skipped by reclaim (handler not invoked).
 pub fn mark_locked(handle: PageHandle, locked: bool) {
-    let mut state = STATE.lock();
-    if let Some(idx) = state.find(handle) {
-        if locked {
-            state.slots[idx].entry.flags = state.slots[idx].entry.flags.union(PageFlags::LOCKED);
-        } else {
-            state.slots[idx].entry.flags = state.slots[idx].entry.flags.without(PageFlags::LOCKED);
+    if let Some(node) = handle.node() {
+        let mut state = shard(node).lock();
+        if let Some(entry) = state.entry_mut(handle) {
+            entry.flags = if locked {
+                entry.flags.union(PageFlags::LOCKED)
+            } else {
+                entry.flags.without(PageFlags::LOCKED)
+            };
         }
     }
 }
 
-/// One sweep over both LRU lists.
-///
-///   * Walk `active` front-to-back. For each page, if the
-///     `ACCESSED` bit is set, clear it and refresh `age` (the
-///     page stays hot); otherwise decrement `age`. Pages whose
-///     `age` drops to `DEMOTE_AT_AGE` migrate to `inactive` at
-///     the back (i.e. they become the newest cold page — they're
-///     allowed one more grace period before they're eviction
-///     candidates).
-///   * Walk `inactive` similarly. If we see `ACCESSED`, the page
-///     is genuinely active again — promote it back to the back
-///     of `active`. Otherwise decrement age; nothing is dropped
-///     here — eviction is `reclaim_target_pages`'s job, not the
-///     sweep's.
-///
-/// Returns the number of pages moved between lists for diagnostics.
-///
-/// The sweep is `O(n)` in the total number of tracked pages; that
-/// is fine because we expect to run it at "tens of ms" cadence
-/// from a sleep-pump, not per-fault. Designed to be wired into
-/// `sleep_pumps` once we have a stable hook for ~100 ms periodic
-/// callbacks.
+/// One aging sweep over every shard. Allocation-free: each list
+/// is rotated in place (pop front, push back / migrate), exactly
+/// `len` steps, with O(1) slot lookup — no snapshot `Vec`s under
+/// the lock and no O(n²) find. Shards are swept one lock at a
+/// time. Returns pages moved between lists.
 pub fn reclaim_sweep() -> usize {
-    let mut state = STATE.lock();
-    state.sweep_count = state.sweep_count.wrapping_add(1);
     let mut moved = 0usize;
-
-    // ── Active list: demote idle pages. ─────────────────────────
-    let snapshot_active: Vec<PageHandle> = state.active.iter().copied().collect();
-    for handle in snapshot_active {
-        let Some(idx) = state.find(handle) else {
-            continue;
-        };
-        if state.slots[idx].entry.flags.contains(PageFlags::RECLAIMING) {
-            continue;
-        }
-        if state.slots[idx].entry.flags.contains(PageFlags::ACCESSED) {
-            state.slots[idx].entry.flags =
-                state.slots[idx].entry.flags.without(PageFlags::ACCESSED);
-            state.slots[idx].entry.age = INITIAL_AGE;
-        } else if state.slots[idx].entry.age > 0 {
-            state.slots[idx].entry.age -= 1;
-        }
-        if state.slots[idx].entry.age == DEMOTE_AT_AGE
-            && !state.slots[idx].entry.flags.contains(PageFlags::ACCESSED)
-        {
-            // Demote to inactive.
-            if let Some(pos) = state.active.iter().position(|h| *h == handle) {
-                state.active.remove(pos);
-            }
-            state.slots[idx].entry.flags =
-                state.slots[idx].entry.flags.without(PageFlags::ON_ACTIVE);
-            state.inactive.push_back(handle);
-            moved += 1;
-        }
+    for node in 0..MAX_LRU_SHARDS {
+        moved += sweep_shard(node);
     }
-
-    // ── Inactive list: promote re-accessed pages. ───────────────
-    let snapshot_inactive: Vec<PageHandle> = state.inactive.iter().copied().collect();
-    for handle in snapshot_inactive {
-        let Some(idx) = state.find(handle) else {
-            continue;
-        };
-        if state.slots[idx].entry.flags.contains(PageFlags::RECLAIMING) {
-            continue;
-        }
-        if state.slots[idx].entry.flags.contains(PageFlags::ACCESSED) {
-            // Promote.
-            state.slots[idx].entry.flags =
-                state.slots[idx].entry.flags.without(PageFlags::ACCESSED);
-            state.slots[idx].entry.age = INITIAL_AGE;
-            if let Some(pos) = state.inactive.iter().position(|h| *h == handle) {
-                state.inactive.remove(pos);
-            }
-            state.slots[idx].entry.flags = state.slots[idx].entry.flags.union(PageFlags::ON_ACTIVE);
-            state.active.push_back(handle);
-            moved += 1;
-        } else if state.slots[idx].entry.age > 0 {
-            state.slots[idx].entry.age -= 1;
-        }
-    }
-
     moved
 }
 
-/// Foreground reclaim — scan the front of `inactive` (oldest cold
-/// pages first; registrations and survivors join the back) and
-/// reclaim up to `n` pages. Returns how many
-/// pages actually reported `Freed`.
-///
-/// Per-page protocol:
-///   1. Skip if `LOCKED` (pinned right now — would deadlock the
-///      owner, or at minimum waste a syscall).
-///   2. Call `reclaim_fn(phys)`. Drop the state lock *before* the
-///      call so the handler may freely acquire other kernel locks
-///      and even (re-)enter the slab.
-///   3. On `Freed` — drop the slot from tracking.
-///      On `Dirty` / `Locked` / `DeferToPager` — leave the slot and
-///      rotate to the back of `inactive` (newest cold) so we don't
-///      re-scan it on the same call, unless `mark_accessed` ran
-///      during the callback, in which case it promotes to `active`.
-///      `unregister_page` during the callback drops the slot on any
-///      outcome. Isolated candidates carry `RECLAIMING` for the
-///      whole callback window, so concurrent reclaimers cannot
-///      select them and re-entrant calls cannot corrupt the lists.
-///
-/// The caller is expected to invoke this when the buddy or slab
-/// fails an allocation — bumping `reclaim_count` for the
-/// pressure-driven path.
+/// Sweep one node's shard (see [`reclaim_sweep`]).
+pub fn reclaim_sweep_node(node: usize) -> usize {
+    if node >= MAX_LRU_SHARDS {
+        return 0;
+    }
+    sweep_shard(node)
+}
+
+fn sweep_shard(node: usize) -> usize {
+    let mut state = shard(node).lock();
+    state.sweep_count = state.sweep_count.wrapping_add(1);
+    let mut moved = 0usize;
+
+    // Active: clear ACCESSED/refresh age, else age; demote at 0.
+    for _ in 0..state.active.len() {
+        let Some(handle) = state.active.pop_front() else {
+            break;
+        };
+        let Some(entry) = state.entry_mut(handle) else {
+            continue; // phantom: drop
+        };
+        if entry.flags.contains(PageFlags::RECLAIMING) {
+            continue; // in-flight: outcome router owns it
+        }
+        if entry.flags.contains(PageFlags::ACCESSED) {
+            entry.flags = entry.flags.without(PageFlags::ACCESSED);
+            entry.age = INITIAL_AGE;
+        } else if entry.age > 0 {
+            entry.age -= 1;
+        }
+        if entry.age == DEMOTE_AT_AGE && !entry.flags.contains(PageFlags::ACCESSED) {
+            entry.flags = entry.flags.without(PageFlags::ON_ACTIVE);
+            state.inactive.push_back(handle);
+            moved += 1;
+        } else {
+            state.active.push_back(handle);
+        }
+    }
+
+    // Inactive: ACCESSED promotes, else age in place.
+    for _ in 0..state.inactive.len() {
+        let Some(handle) = state.inactive.pop_front() else {
+            break;
+        };
+        let Some(entry) = state.entry_mut(handle) else {
+            continue;
+        };
+        if entry.flags.contains(PageFlags::RECLAIMING) {
+            continue;
+        }
+        if entry.flags.contains(PageFlags::ACCESSED) {
+            entry.flags = entry
+                .flags
+                .without(PageFlags::ACCESSED)
+                .union(PageFlags::ON_ACTIVE);
+            entry.age = INITIAL_AGE;
+            state.active.push_back(handle);
+            moved += 1;
+        } else {
+            if entry.age > 0 {
+                entry.age -= 1;
+            }
+            state.inactive.push_back(handle);
+        }
+    }
+    moved
+}
+
+/// Reclaim up to `n` pages from any shard, oldest-first within
+/// each shard, in bounded per-shard quanta so one node's cold
+/// list cannot monopolize a global pass. Allocation-free.
 pub fn reclaim_target_pages(n: usize) -> usize {
+    const QUANTUM: usize = 8;
+    let mut freed = 0usize;
+    while freed < n {
+        let mut progress = false;
+        for node in 0..MAX_LRU_SHARDS {
+            if freed >= n {
+                break;
+            }
+            let got = reclaim_from_shard(node, QUANTUM.min(n - freed));
+            if got > 0 {
+                progress = true;
+                freed += got;
+            }
+        }
+        if !progress {
+            break;
+        }
+    }
+    freed
+}
+
+/// Reclaim up to `n` pages for NUMA `node`: its own shard first,
+/// oldest-first; other shards are touched only once the home
+/// shard cannot satisfy the target (spill in node order; SLIT
+/// distance ordering is tracker remainder). This is the scoped
+/// work a per-node kswapd runs. Allocation-free; concurrent
+/// passes on different shards progress independently (separate
+/// locks, no lock held across `reclaim_fn`).
+pub fn reclaim_target_pages_node(node: usize, n: usize) -> usize {
+    if n == 0 || node >= MAX_LRU_SHARDS {
+        return 0;
+    }
+    let mut freed = reclaim_from_shard(node, n);
+    if freed >= n {
+        return freed;
+    }
+    for other in 0..MAX_LRU_SHARDS {
+        if freed >= n {
+            break;
+        }
+        if other == node {
+            continue;
+        }
+        freed += reclaim_from_shard(other, n - freed);
+    }
+    freed
+}
+
+/// Batched reclaim from one shard. Candidates are isolated under
+/// the shard lock (`RECLAIMING`, `ACCESSED` cleared so outcome-
+/// time `ACCESSED` means accessed-during-callback), handlers run
+/// with no lock held, and the outcome router is the only place a
+/// handle re-enters a list: accessed survivor → `active`, plain
+/// survivor → back of `inactive`, `Freed`/pending-unregister →
+/// slot dropped, never re-queued.
+fn reclaim_from_shard(node: usize, n: usize) -> usize {
     if n == 0 {
         return 0;
     }
-
-    let mut freed = 0usize;
-
-    // We can't hold the state lock across the reclaim_fn callback
-    // (it might re-enter the slab / take other locks / call
-    // unregister_page in some future shape). Instead: take a
-    // small batch of candidates from the inactive tail under the
-    // lock, drop the lock, invoke handlers, then re-acquire to
-    // apply outcomes. Repeat until we hit `n` or run out.
-    //
-    // ALLOCATION-FREE: the batch lives in fixed-size stack arrays, never
-    // the heap. `reclaim_target_pages` runs under memory pressure through
-    // `try_to_free`, so it must not allocate. Batch size 8 balances lock-thrash
-    // against the rare case where the first reclaim would have freed the
-    // rest; every field is `Copy`, so the scratch arrays need no drop glue.
     const BATCH: usize = 8;
     type Candidate = (PageHandle, PhysAddr, PageFlags, ReclaimFn, bool);
-
+    let mut freed = 0usize;
     while freed < n {
-        let take = core::cmp::min(BATCH, n - freed);
-
-        // Pull a batch of candidates from the inactive front under
-        // the lock (oldest cold pages first). Survivors are
-        // re-queued after the lock is dropped and handlers have run.
+        let take = BATCH.min(n - freed);
         let mut cand: [Option<Candidate>; BATCH] = [None; BATCH];
         let mut cand_len = 0usize;
         {
-            let mut state = STATE.lock();
+            let mut state = shard(node).lock();
             while cand_len < take {
                 let Some(handle) = state.inactive.pop_front() else {
                     break;
                 };
-                let Some(idx) = state.find(handle) else {
-                    // Stale list entry — shouldn't happen; drop it
-                    // and keep filling the batch.
-                    continue;
+                let Some(entry) = state.entry_mut(handle) else {
+                    continue; // phantom: drop, keep filling
                 };
-                if state.slots[idx].entry.flags.contains(PageFlags::RECLAIMING) {
-                    // Another reclaimer isolated it; it should not
-                    // be on a list at all. Drop the stale entry
-                    // rather than double-invoking its handler.
-                    continue;
+                if entry.flags.contains(PageFlags::RECLAIMING) {
+                    continue; // another pass owns it; drop stale entry
                 }
-                // Isolate: mark in-flight and clear ACCESSED so an
-                // ACCESSED bit at outcome time unambiguously means
-                // "accessed during the callback".
-                state.slots[idx].entry.flags = state.slots[idx]
-                    .entry
+                entry.flags = entry
                     .flags
                     .union(PageFlags::RECLAIMING)
                     .without(PageFlags::ACCESSED)
                     .without(PageFlags::ON_ACTIVE);
-                let entry = state.slots[idx].entry;
+                let entry = *entry;
                 let locked = entry.flags.contains(PageFlags::LOCKED);
                 cand[cand_len] = Some((handle, entry.phys, entry.flags, entry.reclaim_fn, locked));
                 cand_len += 1;
+                state.inflight += 1;
             }
         }
-
         if cand_len == 0 {
             break;
         }
 
-        // Outside the lock — invoke each handler and, for `DeferToPager`,
-        // hand the frame to the installed pager (which may allocate / take
-        // its own locks, so it must run with no reclaim lock held). The
-        // pager result is diagnostic-only until the Wave C+1 side-table
-        // lands (see `ReclaimOutcome::DeferToPager`) — a successful
-        // page-out does not yet free the frame or record `(handle, phys) →
-        // SwapSlot` for `page_in` recovery — so we discard it here.
-        // `outc` mirrors `cand` slot-for-slot.
         let mut outc: [Option<(PageHandle, ReclaimOutcome)>; BATCH] = [None; BATCH];
         for (slot, out) in cand.iter().zip(outc.iter_mut()) {
             let Some((handle, phys, flags, reclaim_fn, locked)) = *slot else {
@@ -2829,23 +2995,19 @@ pub fn reclaim_target_pages(n: usize) -> usize {
             *out = Some((handle, outcome));
         }
 
-        // Apply outcomes under the lock. The router is the only
-        // place an isolated handle re-enters a list, and it reads
-        // the intent recorded during the callback window
-        // (ACCESSED / PENDING_UNREGISTER) before deciding.
         let mut batch_freed = 0usize;
         {
-            let mut state = STATE.lock();
+            let mut state = shard(node).lock();
             for out in outc.iter() {
                 let Some((handle, outcome)) = *out else {
                     continue;
                 };
                 state.reclaim_attempts = state.reclaim_attempts.wrapping_add(1);
+                state.inflight = state.inflight.saturating_sub(1);
                 let Some(idx) = state.find(handle) else {
-                    // Slot already gone: never re-queue a phantom.
-                    continue;
+                    continue; // slot gone: never re-queue a phantom
                 };
-                let flags = state.slots[idx].entry.flags;
+                let flags = state.slots[idx].entry.expect("find checked").flags;
                 let pending_unregister = flags.contains(PageFlags::PENDING_UNREGISTER);
                 let accessed_during = flags.contains(PageFlags::ACCESSED);
                 if outcome == ReclaimOutcome::Freed {
@@ -2853,9 +3015,7 @@ pub fn reclaim_target_pages(n: usize) -> usize {
                     batch_freed += 1;
                 }
                 if pending_unregister || outcome == ReclaimOutcome::Freed {
-                    state.slots.swap_remove(idx);
-                    // Defensive: an isolated handle is on neither
-                    // list, but never leave a phantom behind.
+                    state.slots[idx].entry = None;
                     if let Some(pos) = state.active.iter().position(|h| *h == handle) {
                         state.active.remove(pos);
                     }
@@ -2864,7 +3024,6 @@ pub fn reclaim_target_pages(n: usize) -> usize {
                     }
                     continue;
                 }
-                // Survivor: clear in-flight state, record outcome.
                 let mut flags = flags
                     .without(PageFlags::RECLAIMING)
                     .without(PageFlags::PENDING_UNREGISTER);
@@ -2873,62 +3032,50 @@ pub fn reclaim_target_pages(n: usize) -> usize {
                     ReclaimOutcome::Locked => flags.union(PageFlags::LOCKED),
                     _ => flags,
                 };
+                let entry = state.slots[idx].entry.as_mut().expect("find checked");
                 if accessed_during {
-                    // Referenced while we tried to reclaim it:
-                    // promote to active (newest), ACCESSED consumed.
-                    state.slots[idx].entry.flags = flags
+                    entry.flags = flags
                         .without(PageFlags::ACCESSED)
                         .union(PageFlags::ON_ACTIVE);
                     state.active.push_back(handle);
                 } else {
-                    // Back of inactive = newest cold: writeback /
-                    // unpin gets a grace period before retry, and
-                    // this call's front-scan does not revisit it
-                    // until every older page has been tried.
-                    state.slots[idx].entry.flags = flags.without(PageFlags::ON_ACTIVE);
+                    entry.flags = flags.without(PageFlags::ON_ACTIVE);
                     state.inactive.push_back(handle);
                 }
             }
         }
         freed += batch_freed;
-
-        // If THIS batch produced no `Freed`s, further batches only
-        // rotate survivors (Dirty / Locked / DeferToPager) — bail
-        // instead of looping over them forever. (Cumulative `freed`
-        // was the old check: one early success made a later
-        // all-survivor tail spin.)
         if batch_freed == 0 {
-            break;
+            break; // survivors only: rotating them frees nothing
         }
     }
-
     freed
 }
 
-/// Snapshot of the reclaim subsystem's statistics. Cheap (one
-/// lock acquisition + struct copy), suitable for `/proc`-style
-/// diagnostics and tests.
+/// Aggregate LRU statistics across all shards (one lock at a time).
 pub fn lru_stats() -> LruStats {
-    let state = STATE.lock();
-    LruStats {
-        active: state.active.len(),
-        inactive: state.inactive.len(),
-        total: state.slots.len(),
-        reclaim_count: state.reclaim_count,
-        reclaim_attempts: state.reclaim_attempts,
-        sweep_count: state.sweep_count,
+    let mut total = LruStats::default();
+    for node in 0..MAX_LRU_SHARDS {
+        let s = shard(node).lock().stats();
+        total.active += s.active;
+        total.inactive += s.inactive;
+        total.total += s.total;
+        total.reclaim_count += s.reclaim_count;
+        total.reclaim_attempts += s.reclaim_attempts;
+        total.sweep_count += s.sweep_count;
     }
+    total
 }
 
-/// Periodic-sweep entry point — designed to be registered as a
-/// `sleep_pump` callback (see `narf-userspace::handlers::sleep_pumps`)
-/// that fires at ~100 ms cadence. Simply forwards to
-/// `reclaim_sweep`; provided so the boot code has a `fn()`-shaped
-/// hook to register without leaking the return value.
-///
-/// Once the kthread infrastructure lands, this becomes the
-/// kthread's loop body; the sleep_pump shape is a hold-over for
-/// the Stage-1 single-thread model.
+/// LRU statistics for one node's shard.
+pub fn lru_stats_node(node: usize) -> LruStats {
+    if node >= MAX_LRU_SHARDS {
+        return LruStats::default();
+    }
+    shard(node).lock().stats()
+}
+
+/// Periodic-sweep entry point for sleep-pump registration.
 pub fn reclaim_sweep_pump() {
     let _ = reclaim_sweep();
 }
@@ -2938,13 +3085,7 @@ pub fn reclaim_sweep_pump() {
 // need it because they run in-process and share the static.
 #[cfg(test)]
 fn reset_for_test() {
-    let mut state = STATE.lock();
-    state.slots.clear();
-    state.active.clear();
-    state.inactive.clear();
-    state.reclaim_count = 0;
-    state.reclaim_attempts = 0;
-    state.sweep_count = 0;
+    __reset_lru_for_test();
 }
 
 #[cfg(test)]
@@ -2952,7 +3093,7 @@ mod tests {
     use super::*;
     use narf_kernel_test::{kernel_test_in, TestResult};
 
-    // The unit tests share the global `STATE` static, so we must
+    // The unit tests share the global shard statics, so we must
     // serialise them. Kernel-tests run sequentially (the runner
     // doesn't fork or parallelise), so a `reset_for_test()` at
     // the top of each test is sufficient.
@@ -2970,12 +3111,7 @@ mod tests {
     }
 
     fn mk_entry(phys_raw: u64, reclaim_fn: ReclaimFn) -> PageEntry {
-        PageEntry {
-            phys: PhysAddr::new(phys_raw),
-            reclaim_fn,
-            flags: PageFlags::empty(),
-            age: INITIAL_AGE,
-        }
+        PageEntry::new(PhysAddr::new(phys_raw), reclaim_fn).with_node(0)
     }
 
     // ── 1. register / unregister round-trip ──────────────────

@@ -6026,7 +6026,27 @@ fn run_async_demo() -> ! {
         let nodes = (narf_memory::frame::online_node_count() as usize)
             .min(narf_memory::frame::MAX_NUMA_NODES);
         for node in 0..nodes.max(1) {
-            let tid = narf_scheduler::spawn_stackful(kswapd_kthread(node));
+            // Prefer (and, when the node has online CPUs, restrict
+            // to) this node's CPUs so kswapd's reclaim work and its
+            // cache footprint stay node-local. A memory-only node
+            // has no CPUs: leave affinity open rather than pinning
+            // to an empty set.
+            let mut spec = narf_scheduler::TaskSpec::kernel_any();
+            let mut allowed = narf_scheduler::affinity::CpuSet::EMPTY;
+            for cpu in narf_scheduler::online_cpu_set().iter() {
+                if narf_acpi::cpu_node(cpu.0) == Some(node as u32) {
+                    allowed.insert(cpu);
+                }
+            }
+            if !allowed.is_empty() {
+                spec.affinity.allowed = allowed;
+                spec.affinity.preferred = allowed.first();
+            }
+            let tid = narf_scheduler::spawn_stackful_with_spec(
+                kswapd_kthread(node),
+                spec,
+                narf_scheduler::StackfulOptions::default(),
+            );
             // Name it `kswapd<node>` so it shows up like Linux's per-node
             // reclaimers (e.g. in /proc/<pid>/comm).
             narf_userspace::handlers::set_proc_comm(tid.raw(), &alloc::format!("kswapd{node}"));
