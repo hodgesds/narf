@@ -136,6 +136,20 @@ pub const VIA_VENDOR: u16 = narf_bus::vl805::PCI_VENDOR_ID_VIA;
 pub const VIA_VL805: u16 = narf_bus::vl805::PCI_DEVICE_ID_VIA_VL805;
 
 pub const AMD_VENDOR: u16 = 0x1022;
+
+/// Intel Alder Lake xHCI controllers (census #3828 slice B).
+/// PCH USB 3.2 xHCI: Linux `PCI_DEVICE_ID_INTEL_ALDER_LAKE_PCH_XHCI`
+/// in `drivers/usb/host/xhci-pci.c` (pci.ids "Alder Lake PCH USB
+/// 3.2 xHCI Host Controller"). Thunderbolt 4 / TCSS USB controller:
+/// Linux `PCI_DEVICE_ID_INTEL_ALDER_LAKE_XHCI` (pci.ids "Alder
+/// Lake-P Thunderbolt 4 USB Controller"). Both are class 0c0330
+/// and already bound by the class backstop; the exact matches name
+/// them like the AMD entries and carry the LPM quirk entries in
+/// `lpm::lpm_supported`.
+pub const INTEL_VENDOR: u16 = 0x8086;
+pub const INTEL_ADL_PCH_XHCI: u16 = 0x51ED;
+pub const INTEL_ADL_TCSS_XHCI: u16 = 0x461E;
+
 pub const AMD_PHX_15B9: u16 = 0x15B9;
 pub const AMD_PHX_15BA: u16 = 0x15BA;
 pub const AMD_PHX_15C0: u16 = 0x15C0;
@@ -7341,7 +7355,9 @@ pub fn probe(device: BusDevice, cap: Cap<BusDeviceCap, Write>) -> Result<(), nar
             | (AMD_VENDOR, AMD_PHX_15B9)
             | (AMD_VENDOR, AMD_PHX_15BA)
             | (AMD_VENDOR, AMD_PHX_15C0)
-            | (AMD_VENDOR, AMD_PHX_15C1),
+            | (AMD_VENDOR, AMD_PHX_15C1)
+            | (INTEL_VENDOR, INTEL_ADL_PCH_XHCI)
+            | (INTEL_VENDOR, INTEL_ADL_TCSS_XHCI),
     );
     if !is_xhci_class && !is_explicit_match {
         return Err(narf_bus::ProbeError::NotForThisDriver);
@@ -7518,6 +7534,8 @@ pub fn register_pci_driver() {
         ("xhci-amd-15ba", AMD_VENDOR, AMD_PHX_15BA),
         ("xhci-amd-15c0", AMD_VENDOR, AMD_PHX_15C0),
         ("xhci-amd-15c1", AMD_VENDOR, AMD_PHX_15C1),
+        ("xhci-adl-pch", INTEL_VENDOR, INTEL_ADL_PCH_XHCI),
+        ("xhci-adl-tcss", INTEL_VENDOR, INTEL_ADL_TCSS_XHCI),
     ];
     for (name, v, d) in exact.iter().copied() {
         narf_bus::register_pci_driver(narf_bus::PciMatch {

@@ -86,11 +86,22 @@ impl LpmTimeouts {
 /// (`xhci_usb3_lpm_capable`): controllers not quirk-listed get
 /// no LPM even if HCSPARAMS3 advertises exit latencies, because
 /// too many implementations mishandle it. The table here starts
-/// with the one controller this tree has a seam for — the VIA
-/// VL805 (#3565) — and grows by quirk entries, not by default.
+/// with the controllers this tree has a seam for — the VIA
+/// VL805 (#3565) and the Alder Lake PCH/TCSS pair (#3828) — and
+/// grows by quirk entries, not by default. Linux sets
+/// XHCI_LPM_SUPPORT for every Intel vendor xHCI
+/// (`xhci_pci_quirks`); widening this table to vendor-wide Intel
+/// is the #3747 LPM-default call, not taken here.
 pub const fn lpm_supported(vendor: u16, device: u16) -> bool {
     // VIA VL805: `xhci_pci_quirks` sets XHCI_LPM_SUPPORT.
-    vendor == super::VIA_VENDOR && device == super::VIA_VL805
+    (vendor == super::VIA_VENDOR && device == super::VIA_VL805)
+        // Alder Lake PCH (51ed) + TCSS/TB4 (461e): Intel vendor
+        // quirk in Linux `xhci_pci_quirks`.
+        || (vendor == super::INTEL_VENDOR
+            && matches!(
+                device,
+                super::INTEL_ADL_PCH_XHCI | super::INTEL_ADL_TCSS_XHCI
+            ))
 }
 
 /// Decide the timeouts to program for one port, or `None` to
@@ -158,7 +169,18 @@ mod tests {
             super::super::VIA_VENDOR,
             super::super::VIA_VL805
         ));
-        // QEMU and AMD Phoenix are not quirk-listed yet: no LPM.
+        // Alder Lake PCH + TCSS xHCI (#3828): Intel LPM quirk.
+        assert!(lpm_supported(
+            super::super::INTEL_VENDOR,
+            super::super::INTEL_ADL_PCH_XHCI
+        ));
+        assert!(lpm_supported(
+            super::super::INTEL_VENDOR,
+            super::super::INTEL_ADL_TCSS_XHCI
+        ));
+        // Other Intel xHCI stays unlisted until the #3747
+        // vendor-wide LPM-default call; QEMU/AMD likewise.
+        assert!(!lpm_supported(0x8086, 0x7AE0));
         assert!(!lpm_supported(0x1B36, 0x000D));
         assert!(!lpm_supported(0x1022, 0x15B9));
     }
