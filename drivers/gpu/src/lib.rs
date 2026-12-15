@@ -1189,6 +1189,8 @@ mod e2e_ring_tests;
 #[cfg(feature = "kernel-test")]
 mod atomic_e2e_tests;
 
+#[cfg(all(feature = "amdgpu", feature = "kernel-test"))]
+mod drm_async_flip_tests;
 #[cfg(feature = "kernel-test")]
 mod drm_ioctl_smokes;
 #[cfg(all(feature = "amdgpu", feature = "kernel-test"))]

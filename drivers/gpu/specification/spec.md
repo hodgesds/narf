@@ -11525,6 +11525,86 @@ updates are not tear-free (one cursor buffer per pipe). Model-tested only
 (`drivers/gpu/drm`, `drivers/gpu/drm_ioctl`, `navi48-kms`); not validated on
 hardware.
 
+### Native amdgpu async (tearing) page flips
+
+`Card::async_page_flip` is drm_mode_config.async_page_flip: the native
+Navi22 (DCN 3.0) and Navi48 (DCN 4.0.1) cards set it when they publish
+(`amdgpu_navi48_kms::apply_routed_vrr`, amdgpu_dm_mode_config_init);
+Phoenix does not. GET_CAP on such a card (`drm_ioctl_bridge::
+amdgpu_get_cap_for`, `async_flip_cap`) answers DRM_CAP_ASYNC_PAGE_FLIP 1 and
+DRM_CAP_ATOMIC_ASYNC_PAGE_FLIP 1 (drm_getcap: async_page_flip, and for the
+atomic cap DRIVER_ATOMIC); every other card answers 0 for both, and
+PAGE_FLIP_TARGET stays 0.
+
+ATOMIC with DRM_MODE_PAGE_FLIP_ASYNC (`atomic_commit`): EINVAL on a card
+without async flips (drm_mode_atomic_ioctl); then drm_atomic_set_property's
+rule per property (`check_async_properties`): a value equal to the one the
+request's state already holds (the committed one, or an earlier entry of
+the same request) is taken; a changed connector or CRTC property, or a
+changed plane property other than FB_ID, IN_FENCE_FD and FB_DAMAGE_CLIPS,
+is EINVAL; a changed FB_ID/IN_FENCE_FD/FB_DAMAGE_CLIPS on a plane other
+than a primary must pass amdgpu_dm_plane_atomic_async_check(flip = true),
+which takes an overlay and refuses a cursor (EINVAL). After the core check,
+amdgpu_dm_atomic_check's fast-update rule (`check_async_fast_update`): a
+non-cursor plane given a framebuffer of another format or modifier, or,
+before DCN 3.2 (Navi22), ALLOW_MODESET with a lit non-cursor plane in the
+request (should_reset_plane), is EINVAL. TEST_ONLY probes get every check.
+Legacy PAGE_FLIP with DRM_MODE_PAGE_FLIP_ASYNC: EINVAL without async flips
+(before the CRTC lookup) or with a TARGET flag (amdgpu_dm's CRTC has
+`page_flip` only); a framebuffer of another format (as before) or modifier
+is EINVAL.
+
+An accepted async commit's hardware flips are amdgpu_dm_commit_planes'
+flip_immediate: `drm_ioctl_bridge::present_native_planes_as` /
+`present_frame_as` → `amdgpu_native_kms::present_planes_as(display, ...,
+immediate)` (a linear dumb frame goes as its primary plane's frame). The
+presenters carry `Frame::immediate` (the newest frame's mode when the
+mailbox merges frames; a relight's committed copy is never immediate) and
+honor it as DC does on a fast update: Navi22 for an address-only flip
+(`FlipPlan::Single(None)`, `navi22_platform::immediate_flip`), Navi48 on a
+display that shows its primary alone (`navi48_platform::immediate_flip`).
+A plane update, a two-plane flip or a display with overlays (DCN20 needs a
+GSL group across MPC bottom pipes, which these presenters do not program)
+flips at VUPDATE. DCN30 (`Flip::program_immediate`,
+`Engine::program_flip_as`) is hubp3_program_surface_flip_and_addr with
+flip_immediate: SURFACE_GSL_ENABLE (FLIP_CONTROL2, written only when it
+differs) as commit_planes_for_stream's fast-update
+hubp2_set_flip_control_surface_gsl sets it, SURFACE_FLIP_TYPE immediate,
+VMID untouched, the low address last; every ODM slice the same way under
+the one OTG lock. DCN401 (`flip_sources(..., immediate)` →
+`Engine::flip_from(p, from, immediate)`) types each re-addressed HUBP the
+same way under the OTG lock (`write_flip_type`) and, once the flip latched,
+returns them to VSYNC with GSL off (the state plane retirement's preflight
+and the power sequence take as quiet). The latch is awaited and followed
+exactly as for a VSYNC flip: the presenter completes the frame's ticket
+only after `follow_flip` and `scanout_access::wait_retired()`, so the event
+never precedes that barrier.
+
+The event of an async commit or flip is the ticket's
+(`Card::queue_hw_flip_event`, as for a VSYNC flip), as dm_pflip_high_irq
+sends it with the flip's vblank time and count. Like every flip event it
+arms no timer: the presenter's completion of the ticket wakes the file's
+`event_wait`, so a poller sees an immediate flip that lands mid-frame at
+once.
+
+Gaps and deviations from Linux: no GSL group, so async commits with
+overlays (MPO) flip at VUPDATE; Navi22 also flips at VUPDATE when only the
+framebuffer's size or pitch changed (DC's medium update keeps
+flip_immediate); immediate flips under VRR are not distinguished from
+fixed refresh; the native planes carry an IN_FORMATS_ASYNC blob equal to
+IN_FORMATS, which amdgpu_dm's planes lack (no format_mod_supported_async),
+so a client sees the same formats either way;
+amdgpu_dm_crtc_mem_type_changed has no counterpart (VRAM scanout only);
+nonblocking commits while a flip is pending are queued
+(the presenter mailbox), not refused with EBUSY as drm_atomic_helper's
+stall_checks does; the latch is polled every `POLL_US` (Navi22) rather
+than taken from the pageflip interrupt. Model-tested in
+`drivers/gpu/drm_ioctl`, `drivers/gpu/drm`, `drivers/gpu/amdgpu/navi22`,
+`drivers/gpu/amdgpu/navi48` and `drivers/gpu/dcn401-scanout`. On Navi22
+hardware, KWin with tearing allowed presents a fullscreen game with
+immediate flips (frame times no longer quantised to the refresh period);
+Navi48 is not yet validated on hardware.
+
 ### Navi 48 UCLK P-state switching
 
 `amdgpu_dcn401_dml::pstate::admit(&Soc, &UclkLevels, &[Mode], fams2) ->

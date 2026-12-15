@@ -1521,6 +1521,12 @@ pub struct Card {
     /// A native display backend that implements DRIVER_ATOMIC through the
     /// bridge's native atomic path (the Navi48 card sets it on publish).
     pub native_atomic: bool,
+    /// `drm_mode_config::async_page_flip`: the card takes
+    /// DRM_MODE_PAGE_FLIP_ASYNC on PAGE_FLIP and ATOMIC (amdgpu_dm sets it
+    /// in amdgpu_dm_mode_config_init; the Navi22 and Navi48 cards set it on
+    /// publish). GET_CAP reports it as DRM_CAP_ASYNC_PAGE_FLIP and, with
+    /// `native_atomic`, DRM_CAP_ATOMIC_ASYNC_PAGE_FLIP.
+    pub async_page_flip: bool,
     /// The CRTCs (by id) carrying the "VRR_ENABLED" property, with the value
     /// DRM last committed. Empty on cards that do not expose it.
     pub vrr_enabled: Vec<(u32, bool)>,
@@ -1819,6 +1825,7 @@ impl Card {
             vblank_source: None,
             plane_formats: None,
             native_atomic: false,
+            async_page_flip: false,
             vrr_enabled: Vec::new(),
             crtc_color: Vec::new(),
             native_planes: Vec::new(),
