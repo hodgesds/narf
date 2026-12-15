@@ -169,10 +169,10 @@ static NEXT_GENERATION: AtomicU64 = AtomicU64::new(1);
 /// `token`. On success returns `(generation, segment, children)`.
 /// `-ENODEV` when the token is not this owner's live probe grant
 /// or the device is not a known VMD bridge, `-EBUSY` when this
-/// token already published, `-EIO` when bring-up fails (BAR not
-/// mappable, no MEMBAR aperture, CFGBAR size out of range, IRQ
-/// domain setup or domain registration failed — every partial
-/// step is rolled back before returning).
+/// token or this bridge already published, `-EIO` when bring-up
+/// fails (BAR not mappable, no MEMBAR aperture, CFGBAR size out
+/// of range, IRQ domain setup or domain registration failed —
+/// every partial step is rolled back before returning).
 pub fn module_vmd_child_bus_publish(owner: u64, token: u64) -> Result<(u64, u16, u32), i32> {
     let (device, cap) = super::module_device_authority(owner, token)?;
     if device.id.vendor != INTEL_VENDOR || !VMD_MODULE_DEVICE_IDS.contains(&device.id.device) {
@@ -181,7 +181,7 @@ pub fn module_vmd_child_bus_publish(owner: u64, token: u64) -> Result<(u64, u16,
     if CHILD_BUSES
         .lock()
         .iter()
-        .any(|e| e.owner == owner && e.token == token)
+        .any(|e| (e.owner == owner && e.token == token) || e.bridge == device.addr)
     {
         return Err(-16); // -EBUSY: already published.
     }
@@ -438,10 +438,10 @@ fn smoke_module_vmd_identity() -> narf_kernel_test::TestResult {
     if client.first_vec() != 1 || client.membar2_reserve() != 0x2000 {
         return TestResult::Fail("client part must offset first vector");
     }
-    if n_buses_for(0) != None
+    if n_buses_for(0).is_none()
         || n_buses_for(0x10_0000) != Some(1)
         || n_buses_for(256 << 20) != Some(256)
-        || n_buses_for(257 << 20) != None
+        || n_buses_for(257 << 20).is_none()
     {
         return TestResult::Fail("CFGBAR bus-count bounds");
     }
