@@ -644,3 +644,50 @@ kernel_test_in!(
     "drivers/usb/hub",
     smoke_hub_rejects_wrong_short_and_stalled_descriptors
 );
+
+fn smoke_hub_tt_request_encodings() -> TestResult {
+    // CLEAR_TT_BUFFER: bulk IN endpoint 2 of device 5 behind TT
+    // port 3. wValue = dir(1<<15) | bulk(2<<11) | ep(2<<7) | 5.
+    let req = match clear_tt_buffer_request(5, 2, TtEndpointType::Bulk, true, 3) {
+        Some(r) => r,
+        None => return TestResult::Fail("valid CLEAR_TT_BUFFER refused"),
+    };
+    if req.kind != RT_HOST_TO_DEV_CLASS_OTHER
+        || req.code != REQ_CLEAR_TT_BUFFER
+        || req.code != 8
+        || req.value != (1 << 15) | (2 << 11) | (2 << 7) | 5
+        || req.index != 3
+    {
+        return TestResult::Fail("CLEAR_TT_BUFFER encoding wrong");
+    }
+    // Control OUT endpoint 0: only the device address remains.
+    match clear_tt_buffer_request(1, 0, TtEndpointType::Control, false, 1) {
+        Some(r) if r.value == 1 && r.index == 1 => {}
+        _ => return TestResult::Fail("CLEAR_TT_BUFFER control encoding wrong"),
+    }
+    // Refusals: unaddressed device, endpoint overflow, TT port 0.
+    if clear_tt_buffer_request(0, 1, TtEndpointType::Bulk, false, 1).is_some()
+        || clear_tt_buffer_request(5, 16, TtEndpointType::Bulk, false, 1).is_some()
+        || clear_tt_buffer_request(5, 1, TtEndpointType::Bulk, false, 0).is_some()
+    {
+        return TestResult::Fail("invalid CLEAR_TT_BUFFER accepted");
+    }
+    // RESET_TT/STOP_TT are OUT, GET_TT_STATE is IN, wValue 0.
+    match tt_port_request(REQ_RESET_TT, 2) {
+        Some(r) if r.kind == RT_HOST_TO_DEV_CLASS_OTHER && r.value == 0 && r.index == 2 => {}
+        _ => return TestResult::Fail("RESET_TT encoding wrong"),
+    }
+    match tt_port_request(REQ_GET_TT_STATE, 2) {
+        Some(r) if r.kind == RT_DEV_TO_HOST_CLASS_OTHER && r.code == 10 => {}
+        _ => return TestResult::Fail("GET_TT_STATE encoding wrong"),
+    }
+    if tt_port_request(REQ_STOP_TT, 0).is_some()
+        || tt_port_request(REQ_CLEAR_FEATURE, 1).is_some()
+        || REQ_RESET_TT != 9
+        || REQ_STOP_TT != 11
+    {
+        return TestResult::Fail("TT port request refusals/codes wrong");
+    }
+    TestResult::Pass
+}
+kernel_test_in!("drivers/usb/hub", smoke_hub_tt_request_encodings);
