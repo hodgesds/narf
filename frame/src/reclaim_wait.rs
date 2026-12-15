@@ -267,6 +267,9 @@ fn park_until_reclaim(ticket: ReclaimTicket) -> bool {
                 )
             });
             let record = narf_scheduler::stackful::record_stack_wait(stack_wait.as_ref());
+            // Waiting for reclaim to free memory is a memory stall
+            // (`psi_memstall_enter` around the reclaim throttle).
+            let stall = narf_scheduler::psi::memstall_enter();
             // The allocation path already cancelled its demand ticket and
             // returned through every address-space/allocator lock. The active
             // mempolicy slot is also cleared by `try_demand_page` below.
@@ -274,6 +277,7 @@ fn park_until_reclaim(ticket: ReclaimTicket) -> bool {
             // this CPU; yielding from its kernel trap continuation is the same
             // scheduler boundary used by blocking syscalls.
             unsafe { narf_scheduler::stackful::yield_current_stackful() };
+            drop(stall);
             drop(record);
             drop(registration);
             true

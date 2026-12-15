@@ -97,11 +97,13 @@ pub mod cputime;
 mod cputime_tests;
 pub mod donation;
 pub mod eevdf;
+pub mod isolation;
 pub mod loadavg;
 pub mod numa;
 pub mod pelt;
 pub mod policy;
 pub mod priority;
+pub mod psi;
 pub mod schedstat;
 pub mod stackful;
 pub mod steal;
@@ -3051,7 +3053,10 @@ fn active_balance_from_tick(cpu: usize) {
     // that one taken (Linux detaches a queued task; only a source whose lone
     // task is running is active-balanced). A nested round runs on top of
     // another task's stack, which is not a lone task either.
-    if !STEAL_ENABLED.load(Ordering::Acquire) || idle_balance_work_held(cpu) || in_nested_round(cpu)
+    if !STEAL_ENABLED.load(Ordering::Acquire)
+        || idle_balance_work_held(cpu)
+        || in_nested_round(cpu)
+        || isolation::is_isolated(cpu)
     {
         return;
     }
@@ -3085,7 +3090,7 @@ fn active_balance_from_tick(cpu: usize) {
             span_ms * if balanced { 2_000_000 } else { 1_000_000 },
         ))
     };
-    let candidates = (allowed.unwrap_or(CpuMask::EMPTY) & online).without(cpu);
+    let candidates = isolation::balanced((allowed.unwrap_or(CpuMask::EMPTY) & online).without(cpu));
     let push = if candidates.is_empty() {
         None
     } else {
@@ -3521,6 +3526,10 @@ pub fn wake_race_track(task_id: u64) {
 fn wake_race_stamp(cell: &WakeCell) {
     cell.wake_cyc
         .store(narf_time::now_cycles(), Ordering::Relaxed);
+    // The task becomes runnable on its home CPU (`psi_enqueue`).
+    if let Some(cputime) = cell.cputime.as_ref() {
+        cputime.psi.wake(cell.cpu.load(Ordering::Relaxed) as usize);
+    }
     if !WAKE_RACE_ENABLED.load(Ordering::Relaxed) {
         return;
     }
@@ -4338,7 +4347,10 @@ pub(crate) fn kick_idle_balance_from_tick() {
     if !due {
         return;
     }
-    let candidates = idle_pull_mask(cpu) & narf_lib::smp::online_bitmap();
+    if isolation::is_isolated(cpu) {
+        return;
+    }
+    let candidates = isolation::balanced(idle_pull_mask(cpu) & narf_lib::smp::online_bitmap());
     if candidates.is_empty() {
         return;
     }
@@ -4959,6 +4971,8 @@ pub fn init() {
     // Softirq handlers below the scheduler (timer wheel, RCU) report their
     // CPU time through `narf_lib::kstat`.
     cputime::init();
+    // Pressure stall accounting: the system group and the I/O-wait hook.
+    psi::init();
     // Uninterruptible kernel waits (async mutex, btrfs transaction gate)
     // name the task they block, for the hung-task detector.
     narf_lib::hung_task::set_hooks(|| current_task_id().raw(), narf_time::monotonic_ns);
@@ -5283,6 +5297,12 @@ fn select_fork_cpu_inner(allowed: CpuSet, preferred: CpuId, prefer_current: bool
             .saturating_add(usize::from(cpu_running_task(CpuId(cpu as u32))))
     };
     let eligible = allowed.intersection(online_cpu_set()).mask();
+    // Isolated CPUs take a new task only when its affinity leaves nothing
+    // else (Linux's fork balance walks the domains, which leave them out).
+    let eligible = match isolation::balanced(eligible) {
+        balanced if balanced.is_empty() => eligible,
+        balanced => balanced,
+    };
     let mut best: Option<(CpuId, usize)> = None;
     let mut preferred_load = None;
     let current = CpuId(narf_lib::percpu::current_cpu() as u32);
@@ -5659,8 +5679,10 @@ fn registered_affinity(id: TaskId) -> Option<Affinity> {
 fn refresh_slot_cgroup(slot: &mut TaskSlot) {
     #[cfg(feature = "cgroup")]
     crate::cgroup::refresh_slot_cgroup(slot);
-    #[cfg(not(feature = "cgroup"))]
-    let _ = slot;
+    // Pressure counts follow a cgroup move from the same boundaries.
+    if let Some(cputime) = slot.awake.cputime.as_ref() {
+        cputime.psi.refresh_groups(slot.id.raw());
+    }
 }
 
 fn refresh_slot_affinity(slot: &mut TaskSlot) {
@@ -8670,6 +8692,13 @@ fn wake_place_and_kick(cell: *const WakeCell, home: u32, task: u64, notified: Op
         notify_wake_cpu_once(home, notified);
         return;
     }
+    // An isolated CPU has no balancing domain: a wakee there stays, and no
+    // wakee is moved onto one (Linux `select_task_rq_fair` with no domain
+    // spanning the pair).
+    if isolation::is_isolated(home as usize) {
+        notify_wake_cpu_once(home, notified);
+        return;
+    }
     let home_id = crate::affinity::CpuId(home);
     let waker = crate::affinity::CpuId(me as u32);
     let target = policy::try_with_scheduler(home_id, |scheduler| {
@@ -8699,7 +8728,9 @@ fn wake_place_and_kick(cell: *const WakeCell, home: u32, task: u64, notified: Op
             })
             .flatten()
     });
-    let Some(t) = target.filter(|t| t.0 != home && allowed(*t)) else {
+    let Some(t) =
+        target.filter(|t| t.0 != home && allowed(*t) && !isolation::is_isolated(t.0 as usize))
+    else {
         notify_wake_cpu_once(home, notified);
         return;
     };
@@ -8877,10 +8908,13 @@ fn idle_puller_target(
 /// because the victim's own tick may never come). Returns whether a CPU was
 /// kicked.
 fn kick_idle_puller(victim: usize, allowed: CpuMask) -> bool {
-    if !STEAL_ENABLED.load(Ordering::Acquire) || victim >= narf_lib::percpu::MAX_CPUS {
+    if !STEAL_ENABLED.load(Ordering::Acquire)
+        || victim >= narf_lib::percpu::MAX_CPUS
+        || isolation::is_isolated(victim)
+    {
         return false;
     }
-    let candidates = narf_lib::smp::online_bitmap() & allowed;
+    let candidates = isolation::balanced(narf_lib::smp::online_bitmap() & allowed);
     let ready = |target: usize| {
         cpu_halted_and_schedulable(target) && !NEED_RESCHED[target].load(Ordering::Relaxed)
     };
@@ -10975,7 +11009,12 @@ fn try_steal_one(cpu: usize) -> bool {
         None => return false,
     };
 
-    let online = narf_lib::smp::online_bitmap().without(cpu);
+    // An isolated CPU neither steals nor is stolen from (a null sched
+    // domain in Linux).
+    if isolation::is_isolated(cpu) {
+        return false;
+    }
+    let online = isolation::balanced(narf_lib::smp::online_bitmap().without(cpu));
     // A CPU an idle-balance kick woke balances on the busy CPU's behalf
     // (Linux `nohz_idle_balance`, `CPU_IDLE`); any other idle steal is
     // newly-idle balancing.
@@ -11827,12 +11866,13 @@ pub(crate) fn rt_pull_victim(cpu: usize, class: SchedClass, priority: Priority) 
     // An RT or DL current here cannot be preempted by a queued RT task.
     if matches!(class, SchedClass::Realtime | SchedClass::Deadline)
         || !STEAL_ENABLED.load(Ordering::Acquire)
+        || isolation::is_isolated(cpu)
     {
         return None;
     }
     let now = narf_time::now_cycles();
     let mut best: Option<(usize, Priority)> = None;
-    for victim in narf_lib::smp::online_bitmap().without(cpu).iter() {
+    for victim in isolation::balanced(narf_lib::smp::online_bitmap().without(cpu)).iter() {
         let CurrentPriority::Known(victim_class, victim_priority) = current_priority(victim) else {
             continue;
         };

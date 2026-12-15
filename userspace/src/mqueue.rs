@@ -634,9 +634,85 @@ struct Watch {
     mask: u32,
 }
 
+/// One instance's watches, by descriptor and by path.
+///
+/// An instance holds at most one watch per path (re-adding a path updates
+/// its mask), so `by_path` names exactly one descriptor. An event reaches
+/// at most two watches per instance, the object's and its parent's, and
+/// the path index finds both without visiting the rest. The full scan it
+/// replaced ran on every write and open the watched-path filter let
+/// through, and one watched directory lets through every access under it:
+/// with `/dev` watched and 1,024 watches in the system, each
+/// `write(/dev/null)` spent ~3.5 µs comparing strings that could not match.
+/// Linux reaches the same two mark lists from the inode and its parent
+/// (`fsnotify()` in fs/notify/fsnotify.c).
+#[derive(Default)]
+struct WatchSet {
+    by_wd: BTreeMap<i32, Watch>,
+    by_path: BTreeMap<String, i32>,
+}
+
+impl WatchSet {
+    fn len(&self) -> usize {
+        self.by_wd.len()
+    }
+
+    fn contains_wd(&self, wd: i32) -> bool {
+        self.by_wd.contains_key(&wd)
+    }
+
+    fn iter(&self) -> impl Iterator<Item = (&i32, &Watch)> {
+        self.by_wd.iter()
+    }
+
+    fn values(&self) -> impl Iterator<Item = &Watch> {
+        self.by_wd.values()
+    }
+
+    /// The watch on `path`, with its descriptor.
+    fn by_path_mut(&mut self, path: &str) -> Option<(i32, &mut Watch)> {
+        let wd = *self.by_path.get(path)?;
+        self.by_wd.get_mut(&wd).map(|watch| (wd, watch))
+    }
+
+    /// Add a watch on a path this set does not hold.
+    fn insert(&mut self, wd: i32, watch: Watch) {
+        self.by_path.insert(watch.path.clone(), wd);
+        self.by_wd.insert(wd, watch);
+    }
+
+    fn remove(&mut self, wd: i32) -> Option<Watch> {
+        let watch = self.by_wd.remove(&wd)?;
+        self.by_path.remove(&watch.path);
+        Some(watch)
+    }
+
+    /// The watches an event on `path` reaches: the one on the object itself,
+    /// reported without a name, and the one on its `parent` directory,
+    /// reported with the leaf name, each only if its mask takes `mask`.
+    /// Descriptor order, which is the order a scan of `by_wd` produced.
+    fn matching(&self, path: &str, parent: &str, mask: u32) -> [Option<(i32, bool)>; 2] {
+        let hit = |at: &str, named: bool| {
+            let wd = *self.by_path.get(at)?;
+            (self.by_wd.get(&wd)?.mask & mask != 0).then_some((wd, named))
+        };
+        let object = hit(path, false);
+        // `/` is its own parent: one watch, reported without a name.
+        let dir = if parent == path {
+            None
+        } else {
+            hit(parent, true)
+        };
+        match (object, dir) {
+            (Some(object), Some(dir)) if dir.0 < object.0 => [Some(dir), Some(object)],
+            (object, dir) => [object, dir],
+        }
+    }
+}
+
 struct InotifyState {
     next_wd: i32,
-    watches: BTreeMap<i32, Watch>,
+    watches: WatchSet,
     /// Pre-serialized `struct inotify_event` records awaiting read(2).
     events: VecDeque<Vec<u8>>,
     /// Monotonic cookie source for pairing IN_MOVED_FROM/IN_MOVED_TO.
@@ -680,7 +756,7 @@ impl InotifyState {
     fn allocate_watch_descriptor(&mut self) -> Option<i32> {
         let mut candidate = self.next_wd.clamp(1, i32::MAX);
         for _ in 0..=self.watches.len() {
-            if !self.watches.contains_key(&candidate) {
+            if !self.watches.contains_wd(candidate) {
                 self.next_wd = if candidate == i32::MAX {
                     1
                 } else {
@@ -902,39 +978,25 @@ fn fs_notify(abs_path: &str, mask: u32, is_dir: bool) {
 /// mask includes `mask` and whose path is the object itself (no name) or
 /// its parent directory (name = leaf) gets a serialized event queued.
 fn inotify_dispatch(abs_path: &str, mask: u32, is_dir: bool) {
-    // Cheap early-out: nothing watching → nothing to do.
-    {
-        let g = INOTIFY.lock();
-        match g.as_ref() {
-            Some(m) if !m.is_empty() => {}
-            _ => return,
-        }
-    }
     let full_mask = if is_dir { mask | IN_ISDIR } else { mask };
     let (parent, base) = parent_and_base(abs_path);
     let woken = with_inotify(|m| {
         let mut woken: Vec<Arc<narf_lib::readiness::WaitQueue>> = Vec::new();
         for st in m.values_mut() {
-            let cookie = 0u32;
-            // Most instances watch neither the object nor its parent: find
-            // that out without allocating.
-            let hit = |w: &Watch| w.mask & mask != 0 && (w.path == abs_path || w.path == parent);
-            if !st.watches.values().any(hit) {
-                continue;
-            }
-            let matched: Vec<(i32, bool)> = st
+            let mut produced = false;
+            for (wd, named) in st
                 .watches
-                .iter()
-                .filter(|(_, w)| hit(w))
-                // A watch on the object carries no name; one on the parent
-                // names the child.
-                .map(|(wd, w)| (*wd, w.path != abs_path))
-                .collect();
-            for (wd, use_base) in matched {
-                let name = if use_base { base } else { "" };
-                st.enqueue(serialize_event(wd, full_mask, cookie, name));
+                .matching(abs_path, parent, mask)
+                .into_iter()
+                .flatten()
+            {
+                let name = if named { base } else { "" };
+                st.enqueue(serialize_event(wd, full_mask, 0, name));
+                produced = true;
             }
-            woken.push(st.readiness.clone());
+            if produced {
+                woken.push(st.readiness.clone());
+            }
         }
         woken
     });
@@ -1043,43 +1105,23 @@ pub(crate) fn notify_moved(from: &str, to: &str) {
             let cookie = st.next_cookie.wrapping_add(1);
             st.next_cookie = cookie;
             let mut produced = false;
-            let from_hits: Vec<(i32, bool)> = st
+            for (wd, named) in st
                 .watches
-                .iter()
-                .filter_map(|(wd, w)| {
-                    if w.mask & IN_MOVED_FROM == 0 {
-                        None
-                    } else if w.path == from {
-                        Some((*wd, false))
-                    } else if w.path == fp {
-                        Some((*wd, true))
-                    } else {
-                        None
-                    }
-                })
-                .collect();
-            for (wd, use_base) in from_hits {
-                let name = if use_base { fb } else { "" };
+                .matching(from, fp, IN_MOVED_FROM)
+                .into_iter()
+                .flatten()
+            {
+                let name = if named { fb } else { "" };
                 st.enqueue(serialize_event(wd, IN_MOVED_FROM, cookie, name));
                 produced = true;
             }
-            let to_hits: Vec<(i32, bool)> = st
+            for (wd, named) in st
                 .watches
-                .iter()
-                .filter_map(|(wd, w)| {
-                    if w.mask & IN_MOVED_TO == 0 {
-                        None
-                    } else if w.path == to {
-                        Some((*wd, false))
-                    } else if w.path == tp {
-                        Some((*wd, true))
-                    } else {
-                        None
-                    }
-                })
-                .collect();
-            for (wd, use_base) in to_hits {
-                let name = if use_base { tb } else { "" };
+                .matching(to, tp, IN_MOVED_TO)
+                .into_iter()
+                .flatten()
+            {
+                let name = if named { tb } else { "" };
                 st.enqueue(serialize_event(wd, IN_MOVED_TO, cookie, name));
                 produced = true;
             }
@@ -1381,7 +1423,7 @@ fn inotify_init_common(ctx: &mut dyn TrapContext, flags: u64) {
             id,
             InotifyState {
                 next_wd: 1,
-                watches: BTreeMap::new(),
+                watches: WatchSet::default(),
                 events: VecDeque::new(),
                 overflow_queued: false,
                 next_cookie: 0,
@@ -1520,7 +1562,7 @@ pub fn sys_inotify_add_watch(ctx: &mut dyn TrapContext) {
         // Re-adding an already-watched path returns the existing wd and
         // replaces its mask (ORs into it under IN_MASK_ADD); IN_MASK_CREATE
         // refuses an existing watch.
-        if let Some((wd, w)) = st.watches.iter_mut().find(|(_, w)| w.path == path) {
+        if let Some((wd, w)) = st.watches.by_path_mut(&path) {
             if mask & IN_MASK_CREATE != 0 {
                 return Some(Err(EEXIST));
             }
@@ -1529,7 +1571,7 @@ pub fn sys_inotify_add_watch(ctx: &mut dyn TrapContext) {
             } else {
                 w.mask = mask;
             }
-            return Some(Ok(*wd));
+            return Some(Ok(wd));
         }
         let Some(wd) = st.allocate_watch_descriptor() else {
             return Some(Err(ENOSPC));
@@ -1570,7 +1612,7 @@ pub fn sys_inotify_rm_watch(ctx: &mut dyn TrapContext) {
     let removed = with_inotify(|m| {
         m.get_mut(&id).map(|st| {
             st.watches
-                .remove(&wd)
+                .remove(wd)
                 .map(|watch| watched_path_remove(&watch.path))
                 .is_some()
         })

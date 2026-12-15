@@ -1037,7 +1037,7 @@ const STORAGE_GROUP_NAMES: &[&str] = &[
 // check) but cannot map an unknown stem to a manifest name, so it
 // excuses one unknown loaded name per unknown `modules_load`
 // entry. The exclusion smoke ignores unknown stems entirely. A
-// `--module-crate` entry for one of the eleven drivers below in a
+// `--module-crate` entry for one of the fourteen drivers below in a
 // build where that driver is ALSO built in (no `*-module-only`
 // hatch) trips the exclusion smoke: built-in + `.ko` for the same
 // driver is only sound with the hatch, which suppresses the
@@ -1054,7 +1054,7 @@ struct ModuleDriver {
     /// `lib/modules/narf_drivers_net_e1000.ko`.
     stem: &'static str,
     /// `Module::name()`: the crate's `narf_driver! { name: ... }`
-    /// manifest name — equal to the config key for all eleven.
+    /// manifest name — equal to the config key for all fourteen.
     module_name: &'static str,
     /// Built-in initcall names the driver registers when linked
     /// (`narf_init::registered_names`), from the facade register
@@ -1065,13 +1065,14 @@ struct ModuleDriver {
     builtin_names: &'static [&'static str],
 }
 
-/// The eleven valid `"m"` keys (translator authority:
+/// The fourteen net and storage valid `"m"` keys (translator authority:
 /// `configs::MODULE_CRATES` in `build/cargo-narf/src/dev/configs.rs`),
 /// as the census observes them. Stems grounded in
 /// `composition::module_guest_path` (package with `-` → `_` plus
 /// `.ko`); module names grounded in each crate's `narf_driver!`
-/// name (`e1000`, `forcedeth`, `i40e`, `igb`, `igc`, `ixgbe`,
-/// `mlx4`, `aqc1xx`, `realtek`, `rtl8139`, `tg3`, `vmxnet3`, `nvme`);
+/// name (`atheros`, `e1000`, `forcedeth`, `i40e`, `igb`, `igc`,
+/// `ixgbe`, `mlx4`, `aqc1xx`, `realtek`, `rtl8139`, `tg3`, `vmxnet3`,
+/// `nvme`);
 /// built-in names grounded in the facade register sites and the
 /// `*_GROUP_NAMES` tables above. A key gains a row here exactly
 /// when it gains a row in `MODULE_CRATES` — never ahead of it.
@@ -1081,6 +1082,12 @@ const MODULE_DRIVERS: &[ModuleDriver] = &[
         stem: "narf_drivers_net_aqc1xx",
         module_name: "aqc1xx",
         builtin_names: &["aqc1xx"],
+    },
+    ModuleDriver {
+        group: "net",
+        stem: "narf_drivers_net_atheros",
+        module_name: "atheros",
+        builtin_names: &["atheros"],
     },
     ModuleDriver {
         group: "net",
