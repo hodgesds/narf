@@ -25,6 +25,10 @@ narf-bpf        = { path = "../bpf" }
 narf-bpf-structops = { path = "../bpf/structops" }
 narf-bpf-idle   = { path = "../bpf-idle" }
 narf-bpf-leds   = { path = "../bpf-leds" }
+# LED trigger modules: linked here only for their pure-maths smokes;
+# the `builtin` build registers nothing.
+narf-drivers-leds-pattern       = { path = "../drivers/leds/pattern", features = ["kernel-test"] }
+narf-drivers-leds-transient     = { path = "../drivers/leds/transient", features = ["kernel-test"] }
 narf-bus        = { path = "../bus" }
 narf-boot       = { path = "../boot" }
 narf-rcu        = { path = "../rcu" }

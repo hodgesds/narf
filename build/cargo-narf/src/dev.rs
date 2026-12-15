@@ -5357,6 +5357,17 @@ const COMPRESSED_DRIVER_MODULE_FIXTURES: &[(&str, &str, &str)] = &[
     ("narf-drivers-bluetooth-btusb", "btusb", "btusb"),
     // UVC webcams over the USB and video KABI.
     ("narf-drivers-video-uvcvideo", "uvcvideo", "uvcvideo"),
+    // LED trigger modules over the LED KABI (`modules/e2e/leds`).
+    (
+        "narf-drivers-leds-pattern",
+        "ledtrig_pattern",
+        "ledtrig-pattern",
+    ),
+    (
+        "narf-drivers-leds-transient",
+        "ledtrig_transient",
+        "ledtrig-transient",
+    ),
 ];
 
 /// Every dual-build driver package whose `.ko` the kernel-test image stages
@@ -5404,6 +5415,8 @@ const DRIVER_MODULE_FIXTURE_TESTS: &[(&str, &[&str])] = &[
     ),
     ("narf-drivers-bluetooth-btusb", &["modules/e2e/btusb"]),
     ("narf-drivers-video-uvcvideo", &["modules/e2e/uvcvideo"]),
+    ("narf-drivers-leds-pattern", &["modules/e2e/leds"]),
+    ("narf-drivers-leds-transient", &["modules/e2e/leds"]),
 ];
 
 /// The kernel-test subtree every driver `.ko` fixture smoke lives under.
@@ -6128,12 +6141,14 @@ mod narf_versions_tests {
 
     #[test]
     fn kernel_abi_hash_matches_golden() {
-        // Golden value after adding the LED trigger-attribute exports. The hash folds the whole
+        // Golden value with both the LED trigger-attribute exports (#3898) and the
+        // uvcvideo exports (#3909) in the table; the two merged in parallel, each
+        // with its own golden, which left main's value stale. The hash folds the whole
         // `kernel_abi!` table, so any export add/remove/signature change
         // moves it — update this in the same PR as the KABI change.
         assert_eq!(
             kernel_abi_hash_from_source(&workspace_root()).unwrap(),
-            0xb160_669a
+            0x7238_e93c
         );
     }
 

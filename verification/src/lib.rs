@@ -110,6 +110,16 @@ static __FORCE_LINK_BPF_IDLE: fn() = narf_bpf_idle::register_initcalls;
 #[used]
 static __FORCE_LINK_BPF_LEDS: fn() = narf_bpf_leds::register_initcalls;
 
+// The LED trigger modules (`ledtrig-pattern`, `ledtrig-transient`)
+// register nothing when built in; anchor them so their pattern-maths
+// smokes survive the link.
+extern crate narf_drivers_leds_pattern;
+extern crate narf_drivers_leds_transient;
+#[used]
+static __FORCE_LINK_LEDTRIG_PATTERN: fn() -> usize = narf_drivers_leds_pattern::smoke_anchor;
+#[used]
+static __FORCE_LINK_LEDTRIG_TRANSIENT: fn() -> usize = narf_drivers_leds_transient::smoke_anchor;
+
 use core::fmt::Write;
 
 use narf_console::Writer;
