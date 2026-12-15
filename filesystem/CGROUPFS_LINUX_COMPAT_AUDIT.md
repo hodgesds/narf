@@ -53,7 +53,7 @@ The audit followed both the VFS surface and the task/accounting paths:
 | HugeTLB | Per-size `max`, `rsvd.max`, `current`, `rsvd.current`, `events`, `events.local`, and `numa_stat`, none on root; limits are hierarchical and a limit below usage is busy | `cgroup-hugetlb` exposes the 2MB (and 1GB when that pool exists) file set on non-root cgroups. `MAP_HUGETLB` mappings charge the mapping task's cgroup and every ancestor; a refused charge fails the mmap with `ENOMEM` and bumps `max` events. Freeing the huge page uncharges the cgroup that was charged. |
 | CPU parser | Weight/nice, quota/period, burst, and idle values obey Linux ranges | Writes validate complete input atomically; weight and nice reach scheduler priority, while quota remains reporting-only. |
 | I/O accounting and `io.max` | Strict weight and per-device max syntax; `io.stat` counts rbytes, wbytes, rios, wios, dbytes and dios hierarchically under the `/dev` `MAJ:MIN`; `io.max` throttles bytes and I/Os per direction at every level, discards paced as writes | Every request a registered disk's guard sends to its driver, synchronous or queued, is charged to the submitting process's cgroup chain under the disk node's real number; a partition charges its whole disk, as in Linux, and a device-mapper device charges its own node. `io.max` holds a request back until every level's budget allows it; rewriting a row starts its budget afresh. |
-| Cpuset v2 | Requested/effective CPU and memory masks; no v1 `memory_migrate` file | CPU affinity and future memory placement receive effective masks. The v1-only file was removed. |
+| Cpuset v2 | Requested/effective CPU and memory masks, partitions, exclusive and isolated CPUs; no v1 `memory_migrate` file | CPU affinity and memory placement receive effective masks; partition roots own their CPUs; `cpuset.cpus.exclusive(.effective)` and the root's `cpuset.cpus.isolated` are served, and isolated CPUs leave load balancing. The v1-only file was removed. |
 | Device controller | v2 has no `devices.*` files; `BPF_PROG_TYPE_CGROUP_DEVICE` programs attached with `BPF_PROG_ATTACH(BPF_CGROUP_DEVICE)` decide device open and mknod | Programs attach with Linux's none/override/multi/replace rules and revisions, `BPF_PROG_QUERY` reports attached and effective lists, and device opens and mknod run the caller's effective programs, refusing with `EPERM` unless all allow. |
 | PSI feature selection | Linux exposes cgroup PSI only when PSI is configured and enabled | `cgroup-psi` gates the switch, all three pressure files and the scheduler's stall accounting (`narf-scheduler/psi`); the base `cgroup` feature exposes none and `/proc/pressure` reads zeros. `cgroup-all` opts in. `psi=0`/`psi=1` switches accounting at boot and `cgroup-psi-default-disabled` mirrors `CONFIG_PSI_DEFAULT_DISABLED`; while it is off the cgroup files hide and `/proc/pressure` stays, reading zeros, where Linux removes it. `cgroup.pressure` 0 hides a cgroup's files and stops accounting at that level only. |
 
@@ -85,11 +85,14 @@ conformance.
    `block_on`, page-cache fills, swap-in, `memory.high` throttling and IRQ
    pressure are not counted. Writable trigger registration, poll wakeups and
    per-open trigger lifetime are absent.
-5. **Cpuset descendant updates.** A local CPU/memory-mask write updates current
-   members, but a later parent narrowing does not recompute already-created
-   descendant states. Partition-root and isolated-CPU scheduling semantics are
-   also incomplete.
-
+5. **Cpuset memory descendants and invalid partitions.** CPU masks follow
+   the live ancestor chain, partition roots take their CPUs (from
+   `cpuset.cpus.exclusive` or `cpuset.cpus`) away from their parent and
+   siblings, and `isolated` partitions leave load balancing. A later
+   parent `cpuset.mems` narrowing still does not recompute existing
+   descendants. Where Linux keeps a partition and reports `root invalid
+   (...)`, NARF refuses the write that would invalidate it. Kernel tasks
+   outside every cgroup that already run on an isolated CPU stay there.
 6. **HugeTLB fault-time charging.** NARF populates `MAP_HUGETLB` mappings
    at mmap time, so the fault and reservation counters are charged together
    and an over-limit mapping fails `mmap` with `ENOMEM` instead of raising

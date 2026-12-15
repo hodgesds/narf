@@ -32,12 +32,27 @@
 //!   containing the task, so the core's leaf-to-root attach chain
 //!   cannot widen a task back to an ancestor's set, and detach
 //!   restores the user mask only once no level contains the task.
-//! - **`cpuset.cpus.partition`**: validated, not merely stored — a
-//!   partition root must name a non-empty subset of its parent
-//!   partition's effective set and must not overlap a sibling
-//!   partition root; the hierarchy root is always a partition root.
-//!   Exclusive-ownership load balancing for `isolated` partitions is
-//!   not enforced on the cooperative executor.
+//! - **`cpuset.cpus.partition`**: REAL — a partition root claims its
+//!   `cpuset.cpus.exclusive` (or, when that is empty, its `cpuset.cpus`)
+//!   out of what its parent has not handed to other partitions, and
+//!   those CPUs leave the parent's and its siblings' effective sets, so
+//!   no task outside the partition is placed there (Linux
+//!   `subpartitions_cpus`). The parent must be the hierarchy root or a
+//!   partition root, and keeps at least one CPU when it is the root or
+//!   has tasks of its own. Removing the partition, or making it a
+//!   member, hands the CPUs back. The hierarchy root is always a
+//!   partition root.
+//! - **`isolated` partitions**: REAL — their CPUs, listed in the root's
+//!   `cpuset.cpus.isolated`, are published to
+//!   `narf_scheduler::isolation`, which leaves them out of idle stealing,
+//!   idle-pull kicks, active balance, realtime pull, and wake and fork
+//!   placement, as Linux's null scheduling domain does.
+//! - **`cpuset.cpus.exclusive` / `.exclusive.effective`**: REAL — exclusive
+//!   CPUs must sit in the parent's pool (online CPUs under the root, what a
+//!   partition root holds, or a member parent's own exclusive CPUs), may not
+//!   overlap a sibling's, and become the claim of a partition root.
+//! - Where Linux keeps an invalid partition and reports `root invalid
+//!   (...)`, a write that would make one is refused instead.
 //! - **`cpuset.mems` / `.effective`**: REAL — the effective mask is
 //!   published as a hard per-task constraint through `narf-scheduler`.
 //!   The fault-time mempolicy resolver intersects placement policy
@@ -66,6 +81,9 @@ const FILES: &[&str] = &[
     "cpuset.mems",
     "cpuset.mems.effective",
     "cpuset.cpus.partition",
+    "cpuset.cpus.exclusive",
+    "cpuset.cpus.exclusive.effective",
+    "cpuset.cpus.isolated",
 ];
 
 /// Width of the memory-node mask (`cpuset.mems`). CPU lists are
@@ -241,6 +259,7 @@ impl Controller for CpuSetController {
             parent,
             children: IrqSafeSpinLock::new(Vec::new()),
             cpus: IrqSafeSpinLock::new(String::new()),
+            exclusive: IrqSafeSpinLock::new(String::new()),
             mems: IrqSafeSpinLock::new(String::new()),
             // The hierarchy root is always a partition root (Linux);
             // every other level starts as a plain member.
@@ -249,6 +268,7 @@ impl Controller for CpuSetController {
             parent_effective_cpus: IrqSafeSpinLock::new(parent_effective),
             parent_effective_mems: IrqSafeSpinLock::new(parent_effective_mems),
             members: IrqSafeSpinLock::new(alloc::collections::BTreeSet::new()),
+            live: core::sync::atomic::AtomicBool::new(false),
         });
         if let Some(parent_state) = state.parent_state() {
             let mut children = parent_state.children.lock();
@@ -275,6 +295,10 @@ pub struct CpuSetState {
     children: IrqSafeSpinLock<Vec<Weak<CpuSetState>>>,
     /// Requested cpu list, e.g. "0-3" (empty = inherit parent).
     cpus: IrqSafeSpinLock<String>,
+    /// `cpuset.cpus.exclusive`: CPUs this level reserves for itself among
+    /// its siblings, and claims when it becomes a partition root (empty =
+    /// claim `cpuset.cpus`).
+    exclusive: IrqSafeSpinLock<String>,
     mems: IrqSafeSpinLock<String>,
     partition: IrqSafeSpinLock<String>,
     /// Effective memory-node mask, enforced at page-fault allocation.
@@ -289,6 +313,10 @@ pub struct CpuSetState {
     /// at every ancestor level, so this is the subtree's membership
     /// as seen from here.
     members: IrqSafeSpinLock<alloc::collections::BTreeSet<u64>>,
+    /// The live hierarchy's root (set by cgroupfs): only its isolated
+    /// partitions are published to the scheduler, so a detached tree (a
+    /// test's) never changes what the scheduler balances.
+    live: core::sync::atomic::AtomicBool,
 }
 
 impl CpuSetState {
@@ -314,11 +342,41 @@ impl CpuSetState {
         parse_cpus(&self.cpus.lock()).unwrap_or(CpuMask::EMPTY)
     }
 
-    /// This level's effective CPUs, computed from the live ancestor
-    /// chain: `parent.effective ∩ requested`, or the parent's
-    /// effective set when the request is empty ("inherit"). May be
-    /// empty when the request is disjoint from the parent.
-    fn current_effective_cpus(&self) -> CpuMask {
+    fn requested_exclusive(&self) -> CpuMask {
+        parse_cpus(&self.exclusive.lock()).unwrap_or(CpuMask::EMPTY)
+    }
+
+    /// What a partition root claims from its parent: `cpuset.cpus.exclusive`
+    /// when set, else `cpuset.cpus` (Linux `effective_xcpus`).
+    fn claim_of(cpus: CpuMask, exclusive: CpuMask) -> CpuMask {
+        if exclusive.is_empty() {
+            cpus
+        } else {
+            exclusive
+        }
+    }
+
+    fn claim(&self) -> CpuMask {
+        Self::claim_of(self.requested_cpus(), self.requested_exclusive())
+    }
+
+    /// A partition root below the hierarchy root.
+    fn is_partition_child(&self) -> bool {
+        !self.is_root && self.is_partition_root()
+    }
+
+    /// The CPUs this level holds before handing any to child partitions.
+    /// A partition root holds its claim, taken from its parent's holding;
+    /// any other level holds `parent.effective ∩ requested`, or the
+    /// parent's effective set when the request is empty ("inherit").
+    fn base_cpus(&self) -> CpuMask {
+        if self.is_partition_child() {
+            let pool = match self.parent_state() {
+                Some(parent) => parent.base_cpus(),
+                None => *self.parent_effective_cpus.lock(),
+            };
+            return self.claim() & pool;
+        }
         let requested = self.requested_cpus();
         let parent = self.parent_cpus();
         if requested.is_empty() {
@@ -326,6 +384,22 @@ impl CpuSetState {
         } else {
             requested & parent
         }
+    }
+
+    /// The CPUs handed to child partition roots, which no other task of
+    /// this level or its other children may use (`subpartitions_cpus`).
+    fn granted_cpus(&self) -> CpuMask {
+        self.children_states()
+            .iter()
+            .filter(|child| child.is_partition_root())
+            .fold(CpuMask::EMPTY, |acc, child| acc | child.base_cpus())
+    }
+
+    /// This level's effective CPUs, computed from the live ancestor
+    /// chain: what it holds less what its child partitions took. May be
+    /// empty when the request is disjoint from the parent.
+    fn current_effective_cpus(&self) -> CpuMask {
+        self.base_cpus().and_not(&self.granted_cpus())
     }
 
     /// The mask member tasks actually run under: the effective set,
@@ -353,9 +427,10 @@ impl CpuSetState {
     /// a stale online snapshot); any other level binds its effective
     /// set with the empty-set ancestor fallback.
     fn binding_mask(&self) -> CpuMask {
-        if self.requested_cpus().is_empty() {
+        if self.requested_cpus().is_empty() && !self.is_partition_child() {
             if self.is_root {
-                return CpuMask::FULL;
+                // Unconstrained but for the CPUs child partitions took.
+                return CpuMask::FULL.and_not(&self.granted_cpus());
             }
             if let Some(parent) = self.parent_state() {
                 return parent.binding_mask();
@@ -421,23 +496,83 @@ impl CpuSetState {
         matches!(self.partition_kind().as_str(), "root" | "isolated")
     }
 
-    /// Sibling partition roots whose effective set overlaps `mask`.
-    fn sibling_partition_overlap(&self, mask: CpuMask) -> bool {
+    /// Whether a sibling reserves any of `mask`: its `cpuset.cpus.exclusive`,
+    /// or the claim of a sibling partition root.
+    fn sibling_exclusive_overlap(&self, mask: CpuMask) -> bool {
         let Some(parent) = self.parent_state() else {
             return false;
         };
         parent.children_states().iter().any(|sibling| {
             !core::ptr::eq(&**sibling, self)
-                && sibling.is_partition_root()
-                && sibling.current_effective_cpus().intersects(&mask)
+                && (sibling.requested_exclusive().intersects(&mask)
+                    || (sibling.is_partition_root() && sibling.base_cpus().intersects(&mask)))
         })
     }
 
-    /// Validate a `cpuset.cpus.partition` write. A partition root
-    /// must sit inside a partition root (or the hierarchy root),
-    /// name a non-empty subset of the parent effective set, and not
-    /// overlap a sibling partition root. The hierarchy root is
-    /// always a partition root and cannot be demoted.
+    /// Whether this level has tasks of its own, not only in children.
+    fn has_direct_tasks(&self) -> bool {
+        let children = self.children_states();
+        self.members.lock().iter().any(|pid| {
+            !children
+                .iter()
+                .any(|child| child.members.lock().contains(pid))
+        })
+    }
+
+    fn child_partitions(&self) -> bool {
+        self.children_states()
+            .iter()
+            .any(|child| child.is_partition_root())
+    }
+
+    /// Validate this level as a partition root claiming `claim`. The
+    /// parent must be the hierarchy root or a partition root; the claim
+    /// must be non-empty, come out of what the parent has not handed to
+    /// other partitions, and miss every sibling's exclusive CPUs; the
+    /// parent must keep a CPU when it is the root or has tasks of its own
+    /// (Linux refuses to empty such a parent); and any child partition
+    /// must still fit inside.
+    fn validate_claim(&self, claim: CpuMask) -> Result<(), FsError> {
+        let available = match self.parent_state() {
+            Some(parent) => {
+                if !parent.is_root && !parent.is_partition_root() {
+                    return Err(FsError::InvalidData);
+                }
+                let mine = if self.is_partition_root() {
+                    self.base_cpus()
+                } else {
+                    CpuMask::EMPTY
+                };
+                let available = parent.current_effective_cpus() | mine;
+                let left = available.and_not(&claim) & all_online_mask();
+                if (parent.is_root || parent.has_direct_tasks()) && left.is_empty() {
+                    return Err(FsError::InvalidData);
+                }
+                available
+            }
+            None => *self.parent_effective_cpus.lock(),
+        };
+        if claim.is_empty()
+            || !claim.is_subset_of(&available)
+            || self.sibling_exclusive_overlap(claim)
+        {
+            return Err(FsError::InvalidData);
+        }
+        fn descendant_partitions_fit(state: &CpuSetState, mask: CpuMask) -> bool {
+            state.children_states().iter().all(|child| {
+                (!child.is_partition_root() || child.claim().is_subset_of(&mask))
+                    && descendant_partitions_fit(child, mask)
+            })
+        }
+        if !descendant_partitions_fit(self, claim) {
+            return Err(FsError::InvalidData);
+        }
+        Ok(())
+    }
+
+    /// Validate a `cpuset.cpus.partition` write. The hierarchy root is
+    /// always a partition root and cannot be demoted; a level with child
+    /// partitions cannot stop being one (Linux would invalidate them).
     fn validate_partition(&self, text: &str) -> Result<(), FsError> {
         if self.is_root {
             return if text == "root" {
@@ -447,49 +582,122 @@ impl CpuSetState {
             };
         }
         if text == "member" {
+            return if self.child_partitions() {
+                Err(FsError::Busy)
+            } else {
+                Ok(())
+            };
+        }
+        self.validate_claim(self.claim())
+    }
+
+    /// Validate a `cpuset.cpus` write: a partition root claiming its
+    /// `cpuset.cpus` must still hold a valid claim.
+    fn validate_cpus_write(&self, requested: CpuMask) -> Result<(), FsError> {
+        if !self.is_partition_child() {
             return Ok(());
         }
-        let requested = self.requested_cpus();
-        let parent = self.parent_cpus();
-        if requested.is_empty()
-            || !requested.is_subset_of(&parent)
-            || self.sibling_partition_overlap(requested & parent)
-        {
-            return Err(FsError::InvalidData);
+        self.validate_claim(Self::claim_of(requested, self.requested_exclusive()))
+    }
+
+    /// The CPUs a child's `cpuset.cpus.exclusive` may name: every online
+    /// CPU under the root, what a partition root holds, or a member's own
+    /// exclusive CPUs (Linux: the parent's `cpus.exclusive.effective`).
+    fn exclusive_pool(&self) -> CpuMask {
+        if self.is_root {
+            all_online_mask()
+        } else if self.is_partition_root() {
+            self.base_cpus()
+        } else {
+            self.requested_exclusive()
         }
-        if let Some(parent_state) = self.parent_state() {
-            if !parent_state.is_root && !parent_state.is_partition_root() {
+    }
+
+    /// Validate a `cpuset.cpus.exclusive` write: inside the parent's pool,
+    /// clear of every sibling's exclusive CPUs, still holding the children's
+    /// exclusive CPUs, and a valid claim if this level is a partition root.
+    fn validate_exclusive_write(&self, requested: CpuMask) -> Result<(), FsError> {
+        if self.is_root {
+            return Err(FsError::ReadOnly);
+        }
+        if !requested.is_empty() {
+            let pool = match self.parent_state() {
+                Some(parent) => parent.exclusive_pool(),
+                None => *self.parent_effective_cpus.lock(),
+            };
+            if !requested.is_subset_of(&pool)
+                || self.sibling_exclusive_overlap(requested)
+                || !self
+                    .children_states()
+                    .iter()
+                    .all(|child| child.requested_exclusive().is_subset_of(&requested))
+            {
                 return Err(FsError::InvalidData);
             }
+        }
+        if self.is_partition_child() {
+            self.validate_claim(Self::claim_of(self.requested_cpus(), requested))?;
         }
         Ok(())
     }
 
-    /// Validate a `cpuset.cpus` write against partition rules: a
-    /// partition root must keep a non-empty set inside its parent,
-    /// clear of sibling partition roots, and wide enough to still
-    /// contain descendant partition roots.
-    fn validate_cpus_write(&self, requested: CpuMask) -> Result<(), FsError> {
-        if self.is_root || !self.is_partition_root() {
-            return Ok(());
+    /// `cpuset.cpus.exclusive.effective`: what a partition root holds, or
+    /// a member's exclusive CPUs that its parent's pool still has.
+    fn effective_exclusive(&self) -> CpuMask {
+        if self.is_partition_child() {
+            return self.base_cpus();
         }
-        let parent = self.parent_cpus();
-        if requested.is_empty()
-            || !requested.is_subset_of(&parent)
-            || self.sibling_partition_overlap(requested & parent)
-        {
-            return Err(FsError::InvalidData);
+        let pool = match self.parent_state() {
+            Some(parent) => parent.exclusive_pool(),
+            None => *self.parent_effective_cpus.lock(),
+        };
+        self.requested_exclusive() & pool
+    }
+
+    /// The CPUs of every `isolated` partition in this subtree
+    /// (`isolated_cpus`).
+    fn isolated_cpus(&self) -> CpuMask {
+        let mut mask = if !self.is_root && self.partition_kind() == "isolated" {
+            self.base_cpus()
+        } else {
+            CpuMask::EMPTY
+        };
+        for child in self.children_states() {
+            mask |= child.isolated_cpus();
         }
-        fn descendant_partitions_fit(state: &CpuSetState, mask: CpuMask) -> bool {
-            state.children_states().iter().all(|child| {
-                (!child.is_partition_root() || child.requested_cpus().is_subset_of(&mask))
-                    && descendant_partitions_fit(child, mask)
-            })
+        mask
+    }
+
+    /// The hierarchy root of this tree.
+    fn top(&self) -> &CpuSetState {
+        let mut top = self;
+        while let Some(parent) = top.parent_state() {
+            top = parent;
         }
-        if !descendant_partitions_fit(self, requested & parent) {
-            return Err(FsError::InvalidData);
+        top
+    }
+
+    /// Mark this state as the live hierarchy's root (cgroupfs calls it once
+    /// it installs the root's cpuset).
+    pub(crate) fn mark_hierarchy_root(&self) {
+        self.live.store(true, core::sync::atomic::Ordering::Release);
+    }
+
+    /// After a write here: re-apply the set of every task it can change.
+    /// A partition root's claim moves CPUs out of (or back into) its
+    /// parent and siblings, so `moved` widens the re-apply to the parent's
+    /// subtree; any other write changes only this subtree. Then publish the
+    /// isolated CPUs to the scheduler when this is the live hierarchy.
+    fn apply_change(&self, moved: bool) {
+        let scope = match self.parent_state() {
+            Some(parent) if moved => parent,
+            _ => self,
+        };
+        let _ = scope.recompute_and_apply_cpus();
+        let top = self.top();
+        if top.live.load(core::sync::atomic::Ordering::Acquire) {
+            narf_scheduler::isolation::set_isolated_cpus(&top.isolated_cpus());
         }
-        Ok(())
     }
 
     fn recompute_and_apply_mems(&self, requested: u64) -> Result<(), FsError> {
@@ -546,6 +754,18 @@ fn clear_affinity(pid: u64) {
 #[cfg(not(feature = "cgroup"))]
 fn clear_affinity(_pid: u64) {}
 
+impl Drop for CpuSetState {
+    /// A removed partition root hands its CPUs back to its parent and
+    /// siblings (and out of the isolated set).
+    fn drop(&mut self) {
+        if self.is_partition_child() {
+            if let Some(parent) = self.parent_state() {
+                parent.apply_change(false);
+            }
+        }
+    }
+}
+
 impl ControllerState for CpuSetState {
     fn files(&self) -> &'static [&'static str] {
         FILES
@@ -563,6 +783,9 @@ impl ControllerState for CpuSetState {
             "cpuset.mems" => line(&self.mems.lock()),
             "cpuset.mems.effective" => line(&format_nodelist(*self.effective_mems.lock())),
             "cpuset.cpus.partition" => line(&self.partition.lock()),
+            "cpuset.cpus.exclusive" => line(&self.exclusive.lock()),
+            "cpuset.cpus.exclusive.effective" => line(&format_cpus(&self.effective_exclusive())),
+            "cpuset.cpus.isolated" => line(&format_cpus(&self.isolated_cpus())),
             _ => String::new(),
         }
     }
@@ -578,7 +801,17 @@ impl ControllerState for CpuSetState {
                 let requested = parse_cpus(text)?;
                 self.validate_cpus_write(requested)?;
                 *self.cpus.lock() = String::from(text);
-                self.recompute_and_apply_cpus()
+                self.apply_change(self.is_partition_child());
+                Ok(())
+            }
+            "cpuset.cpus.exclusive" => {
+                let requested = parse_cpus(text)?;
+                self.validate_exclusive_write(requested)?;
+                *self.exclusive.lock() = String::from(text);
+                if self.is_partition_child() {
+                    self.apply_change(true);
+                }
+                Ok(())
             }
             "cpuset.mems" => {
                 let m = parse_nodelist(text)?;
@@ -587,17 +820,16 @@ impl ControllerState for CpuSetState {
                 Ok(())
             }
             "cpuset.cpus.partition" => {
-                // v2 accepts "member" | "root" | "isolated", subject
-                // to the partition rules in `validate_partition`
-                // (non-empty subset of the parent partition, no
-                // sibling overlap). Exclusive-ownership load
-                // balancing for "isolated" is not enforced on the
-                // cooperative executor.
+                // v2 accepts "member" | "root" | "isolated", subject to
+                // `validate_partition`. A partition root takes its CPUs
+                // from its parent and siblings; an isolated one also
+                // leaves them out of load balancing.
                 if !matches!(text, "member" | "root" | "isolated") {
                     return Err(FsError::InvalidData);
                 }
                 self.validate_partition(text)?;
                 *self.partition.lock() = String::from(text);
+                self.apply_change(true);
                 Ok(())
             }
             _ => Err(FsError::ReadOnly),
@@ -607,7 +839,7 @@ impl ControllerState for CpuSetState {
     fn writable(&self, file: &str) -> bool {
         matches!(
             file,
-            "cpuset.cpus" | "cpuset.mems" | "cpuset.cpus.partition"
+            "cpuset.cpus" | "cpuset.mems" | "cpuset.cpus.partition" | "cpuset.cpus.exclusive"
         )
     }
 
@@ -752,6 +984,11 @@ fn smoke_cpuset_descendant_recompute_and_partition_validation() -> narf_kernel_t
     {
         return TestResult::Fail("parent widening did not reach existing descendant");
     }
+    // A partition may not take the root's last CPU, so the rest needs a
+    // second one.
+    if all_online_mask().count() < 2 {
+        return TestResult::Pass;
+    }
     // Partition validation: first sibling partition root on CPU 0 is
     // accepted; an overlapping sibling and an empty-set sibling are
     // refused, as is a partition root under a plain member.
@@ -786,3 +1023,157 @@ narf_kernel_test::kernel_test_in!(
     "filesystem/cgroupfs",
     smoke_cpuset_descendant_recompute_and_partition_validation
 );
+
+/// The `CpuSetState` behind a controller state, for the tests below.
+fn cpuset_of(state: &Arc<dyn ControllerState>) -> &CpuSetState {
+    state
+        .as_any()
+        .downcast_ref::<CpuSetState>()
+        .expect("a cpuset controller state")
+}
+
+/// A partition root takes its CPUs away from its parent and its siblings,
+/// an isolated one lists them in the root's `cpuset.cpus.isolated`, and
+/// going back to member (or going away) hands them back. The root keeps at
+/// least one CPU.
+fn smoke_cpuset_partition_takes_cpus() -> narf_kernel_test::TestResult {
+    use narf_kernel_test::TestResult;
+
+    let online = all_online_mask();
+    let Some(cpu) = online.last().filter(|_| online.count() >= 2) else {
+        return TestResult::Skip("needs two online CPUs");
+    };
+    let cpu_text = alloc::format!("{cpu}");
+    let cpu_line = alloc::format!("{cpu}\n");
+    let rest = online.without(cpu);
+    let rest_line = alloc::format!("{}\n", format_cpus(&rest));
+    let all_line = alloc::format!("{}\n", format_cpus(&online));
+
+    let root = CpuSetController.new_state(None);
+    let member = CpuSetController.new_state(Some(root.clone()));
+    let part = CpuSetController.new_state(Some(root.clone()));
+    if part.write("cpuset.cpus", cpu_text.as_bytes()).is_err()
+        || part.write("cpuset.cpus.partition", b"root").is_err()
+    {
+        return TestResult::Fail("a one-CPU partition root under the root was refused");
+    }
+    if part.read("cpuset.cpus.effective") != cpu_line
+        || part.read("cpuset.cpus.exclusive.effective") != cpu_line
+    {
+        return TestResult::Fail("a partition root does not hold the CPU it claimed");
+    }
+    if root.read("cpuset.cpus.effective") != rest_line
+        || member.read("cpuset.cpus.effective") != rest_line
+    {
+        return TestResult::Fail("the partition's CPU stayed in its parent's or sibling's set");
+    }
+    if cpuset_of(&root).binding_mask().contains(cpu) {
+        return TestResult::Fail("tasks in the root may still run on the partition's CPU");
+    }
+    if root.read("cpuset.cpus.isolated") != "\n" {
+        return TestResult::Fail("a plain partition root counted as isolated");
+    }
+    if part.write("cpuset.cpus.partition", b"isolated").is_err()
+        || root.read("cpuset.cpus.isolated") != cpu_line
+    {
+        return TestResult::Fail("an isolated partition's CPU is not in cpuset.cpus.isolated");
+    }
+    // A second partition may not take the root's last CPUs.
+    let greedy = CpuSetController.new_state(Some(root.clone()));
+    if greedy
+        .write("cpuset.cpus", format_cpus(&rest).as_bytes())
+        .is_err()
+        || greedy.write("cpuset.cpus.partition", b"root").is_ok()
+    {
+        return TestResult::Fail("a partition was allowed to take the root's last CPUs");
+    }
+    if part.write("cpuset.cpus.partition", b"member").is_err()
+        || root.read("cpuset.cpus.effective") != all_line
+        || root.read("cpuset.cpus.isolated") != "\n"
+    {
+        return TestResult::Fail("going back to member did not hand the CPU back");
+    }
+    // Removing a partition root hands its CPU back too.
+    if part.write("cpuset.cpus.partition", b"root").is_err()
+        || root.read("cpuset.cpus.effective") != rest_line
+    {
+        return TestResult::Fail("the partition root could not be made again");
+    }
+    drop(part);
+    if root.read("cpuset.cpus.effective") != all_line {
+        return TestResult::Fail("removing a partition root kept its CPU from the parent");
+    }
+    TestResult::Pass
+}
+narf_kernel_test::kernel_test_in!("filesystem/cgroupfs", smoke_cpuset_partition_takes_cpus);
+
+/// `cpuset.cpus.exclusive`: inside the parent's pool, never overlapping a
+/// sibling's, and what a partition root claims when it is set.
+fn smoke_cpuset_exclusive_cpus() -> narf_kernel_test::TestResult {
+    use narf_kernel_test::TestResult;
+
+    let online = all_online_mask();
+    let Some(cpu) = online.last().filter(|_| online.count() >= 2) else {
+        return TestResult::Skip("needs two online CPUs");
+    };
+    let cpu_text = alloc::format!("{cpu}");
+    let cpu_line = alloc::format!("{cpu}\n");
+
+    let root = CpuSetController.new_state(None);
+    if root.writable("cpuset.cpus.exclusive") && root.write("cpuset.cpus.exclusive", b"0").is_ok() {
+        return TestResult::Fail("the root accepted cpuset.cpus.exclusive");
+    }
+    let a = CpuSetController.new_state(Some(root.clone()));
+    let b = CpuSetController.new_state(Some(root.clone()));
+    if a.write("cpuset.cpus.exclusive", cpu_text.as_bytes())
+        .is_err()
+        || a.read("cpuset.cpus.exclusive") != cpu_line
+        || a.read("cpuset.cpus.exclusive.effective") != cpu_line
+    {
+        return TestResult::Fail("a valid cpuset.cpus.exclusive was refused or misread");
+    }
+    if b.write("cpuset.cpus.exclusive", cpu_text.as_bytes())
+        .is_ok()
+    {
+        return TestResult::Fail("a sibling's exclusive CPU was granted twice");
+    }
+    let outside = alloc::format!("{}", MAX_CPUS - 1);
+    if !online.contains(MAX_CPUS - 1)
+        && a.write("cpuset.cpus.exclusive", outside.as_bytes()).is_ok()
+    {
+        return TestResult::Fail("an exclusive CPU outside the parent's pool was accepted");
+    }
+    // A member's exclusive CPUs are its children's pool.
+    let child = CpuSetController.new_state(Some(a.clone()));
+    let other = format_cpus(&online.without(cpu));
+    if child
+        .write("cpuset.cpus.exclusive", other.as_bytes())
+        .is_ok()
+        || child
+            .write("cpuset.cpus.exclusive", cpu_text.as_bytes())
+            .is_err()
+    {
+        return TestResult::Fail("a child's exclusive CPUs were not held to its parent's");
+    }
+    // The parent cannot trade away exclusive CPUs its child still names.
+    if a.write("cpuset.cpus.exclusive", other.as_bytes()).is_ok() {
+        return TestResult::Fail("a parent dropped exclusive CPUs its child still names");
+    }
+    if child.write("cpuset.cpus.exclusive", b"").is_err()
+        || a.write("cpuset.cpus.exclusive", b"").is_err()
+    {
+        return TestResult::Fail("clearing cpuset.cpus.exclusive was refused");
+    }
+    // With cpuset.cpus empty, a partition root claims its exclusive CPUs.
+    let rest_line = alloc::format!("{other}\n");
+    if a.write("cpuset.cpus.exclusive", cpu_text.as_bytes())
+        .is_err()
+        || a.write("cpuset.cpus.partition", b"root").is_err()
+        || a.read("cpuset.cpus.effective") != cpu_line
+        || root.read("cpuset.cpus.effective") != rest_line
+    {
+        return TestResult::Fail("a partition root did not claim its exclusive CPUs");
+    }
+    TestResult::Pass
+}
+narf_kernel_test::kernel_test_in!("filesystem/cgroupfs", smoke_cpuset_exclusive_cpus);

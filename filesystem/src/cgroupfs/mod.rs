@@ -672,6 +672,12 @@ fn root() -> Arc<Cgroup> {
             // mutation helper for the insertion itself. A concurrent root()
             // may construct the same state, but entry insertion selects one.
             let state = controller.new_state(None);
+            // The live hierarchy's cpuset root is the one whose isolated
+            // partitions reach the scheduler.
+            #[cfg(feature = "cgroup-cpuset")]
+            if let Some(cpuset) = state.as_any().downcast_ref::<cpuset::CpuSetState>() {
+                cpuset.mark_hierarchy_root();
+            }
             mutate_ctrl_state(&root, |states| {
                 states.entry(name).or_insert(state);
             });
