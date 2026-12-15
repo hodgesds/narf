@@ -5356,6 +5356,17 @@ const COMPRESSED_DRIVER_MODULE_FIXTURES: &[(&str, &str, &str)] = &[
     ("narf-drivers-bluetooth-btusb", "btusb", "btusb"),
     // UVC webcams over the USB and video KABI.
     ("narf-drivers-video-uvcvideo", "uvcvideo", "uvcvideo"),
+    // LED trigger modules over the LED KABI (`modules/e2e/leds`).
+    (
+        "narf-drivers-leds-pattern",
+        "ledtrig_pattern",
+        "ledtrig-pattern",
+    ),
+    (
+        "narf-drivers-leds-transient",
+        "ledtrig_transient",
+        "ledtrig-transient",
+    ),
 ];
 
 /// Every dual-build driver package whose `.ko` the kernel-test image stages
@@ -5402,6 +5413,8 @@ const DRIVER_MODULE_FIXTURE_TESTS: &[(&str, &[&str])] = &[
     ),
     ("narf-drivers-bluetooth-btusb", &["modules/e2e/btusb"]),
     ("narf-drivers-video-uvcvideo", &["modules/e2e/uvcvideo"]),
+    ("narf-drivers-leds-pattern", &["modules/e2e/leds"]),
+    ("narf-drivers-leds-transient", &["modules/e2e/leds"]),
 ];
 
 /// The kernel-test subtree every driver `.ko` fixture smoke lives under.

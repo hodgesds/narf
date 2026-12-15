@@ -151,3 +151,13 @@ tags = ["drivers/platform/thinkpad-led"]
 [[leaf]]
 path = "drivers/leds/audio_micmute"
 tags = ["drivers/leds/audio-micmute"]
+
+# LED trigger modules (loadable only): `ledtrig-pattern` and
+# `ledtrig-transient`.
+[[leaf]]
+path = "drivers/leds/pattern"
+tags = ["drivers/leds/pattern"]
+
+[[leaf]]
+path = "drivers/leds/transient"
+tags = ["drivers/leds/transient"]

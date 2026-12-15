@@ -291,6 +291,20 @@ jobs:
               --package "$pkg" --no-default-features --features module
           done
 
+      # LED trigger modules (loadable only): audio-micmute and the Linux
+      # `pattern` and `transient` triggers.
+      - name: Build LED trigger crates as .ko
+        run: |
+          set -euo pipefail
+          for pkg in \
+            narf-drivers-leds-audio-micmute \
+            narf-drivers-leds-pattern \
+            narf-drivers-leds-transient; do
+            echo "=== build-module $pkg (${{ matrix.arch }}) ==="
+            cargo narf build build-module --arch=${{ matrix.arch }} \
+              --package "$pkg" --no-default-features --features module
+          done
+
   clippy-kernel:
     name: clippy-kernel / ${{ matrix.arch }}
     needs: changes

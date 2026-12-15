@@ -180,6 +180,8 @@ members = [
     "drivers/backlight",
     "drivers/leds",
     "drivers/leds/audio_micmute",
+    "drivers/leds/pattern",
+    "drivers/leds/transient",
     "drivers/nfc",
     "drivers/spi",
     "drivers/wwan",
