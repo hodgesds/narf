@@ -10,11 +10,12 @@
 //! no firmware loads, the inherited display left alone.
 //!
 //! The stages execute in Linux IP-init order (tracker #2455):
-//! MemoryTraining through Thermal run today; Cp, Sdma, Submitter,
-//! Vcn and Dcn fail closed in `run` until their prerequisites land
-//! (graphics firmware load, doorbells, verified kernel queues, the
-//! DCN executor), and the inherited GOP framebuffer is quarantined
-//! on that failure, as the handoff requires.
+//! MemoryTraining through Sdma run today (Sdma only on NBIO 7.7.0,
+//! whose doorbell range register is grounded); Submitter, Vcn and
+//! Dcn fail closed in `run` until their prerequisites land (verified
+//! kernel queues, the DCN executor), and the inherited GOP
+//! framebuffer is quarantined on that failure, as the handoff
+//! requires.
 //!
 //! Preparation is read-only for Navi32/33; for Navi31 it validates and
 //! copies every firmware blob and builds the VRAM inventory before
@@ -215,6 +216,24 @@ fn framebuffer_range(
     Ok(Some(fb.addr..end))
 }
 
+/// BAR2 mapping failure in the Sdma stage's error vocabulary.
+fn map_doorbell_error(
+    error: crate::amdgpu_cp_navi22::Error,
+) -> crate::amdgpu_sdma_navi31_queues::Error {
+    use crate::amdgpu_cp_navi22::Error as Cp;
+    use crate::amdgpu_sdma_navi31_queues::Error as Sdma;
+    match error {
+        Cp::Unsupported => Sdma::Unsupported,
+        Cp::Invalid => Sdma::Invalid,
+        Cp::Busy => Sdma::Busy,
+        Cp::Allocation => Sdma::Allocation,
+        Cp::Revoked => Sdma::Revoked,
+        Cp::DeviceGone => Sdma::DeviceGone,
+        Cp::Timeout => Sdma::Timeout,
+        Cp::DataMismatch => Sdma::DataMismatch,
+    }
+}
+
 fn training_clients(protected: &[vram::Protected]) -> Result<(), Error> {
     // Long training temporarily overwrites this entire prefix, regardless of
     // allocator exclusions. Display/cursor readers can show transient pixels,
@@ -324,10 +343,17 @@ pub unsafe fn prepare(framebuffer: Option<GenericFb>) -> Result<Option<bool>, Er
         // re-adds the unmapped retention when it lands (Navi48's
         // `pin_vram` pattern).
         let pool = unsafe { plan.into_pool() }.map_err(Error::Memory)?;
+        // The retained BAR2 doorbell page the Sdma stage rings through.
+        // SAFETY: single-CPU boot, this GPU's exclusively owned PCI
+        // function, BAR2 not otherwise mapped; mapping is permanent.
+        let doorbells = unsafe { crate::amdgpu_cp_navi22::Doorbells::map_navi31(&pci) }
+            .map_err(|error| Error::Firmware(boot::Error::Sdma(map_doorbell_error(error))))?;
         // SAFETY: inventory covers every inherited client and CPU framebuffer
         // writers are paused. Construction performs bounded reads, never writes.
         let prepared = unsafe {
-            boot::ColdBoot::new(gpu, pci, authority, &pool, firmware, training, skeleton)
+            boot::ColdBoot::new(
+                gpu, pci, authority, &pool, firmware, training, skeleton, doorbells,
+            )
         }
         .map_err(Error::Firmware)?;
         *owner = Some(Owner::ColdBoot(alloc::boxed::Box::new(prepared)));

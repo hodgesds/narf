@@ -706,6 +706,8 @@ pub mod amdgpu_rdna2_smu;
 #[cfg(feature = "amdgpu")]
 pub mod amdgpu_sdma_navi31;
 #[cfg(feature = "amdgpu")]
+pub mod amdgpu_sdma_navi31_queues;
+#[cfg(feature = "amdgpu")]
 pub mod amdgpu_sdma_navi48;
 #[cfg(feature = "amdgpu")]
 pub mod amdgpu_smc_firmware;
