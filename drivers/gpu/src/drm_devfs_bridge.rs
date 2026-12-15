@@ -2567,11 +2567,19 @@ impl crate::drm_registry::DrmCard for AmdgpuCard {
         }
     }
     fn power_profiles(&self) -> Option<String> {
-        self.rdna4().then(crate::amdgpu_navi48_power::profiles)
+        if self.rdna4() {
+            Some(crate::amdgpu_navi48_power::profiles())
+        } else if self.rdna2() {
+            Some(crate::amdgpu_rdna2_power_controls::profiles())
+        } else {
+            None
+        }
     }
     fn set_power_profile(&self, profile: &str) -> Result<(), FsError> {
         if self.rdna4() {
             crate::amdgpu_navi48_power::request_profile(profile)
+        } else if self.rdna2() {
+            crate::amdgpu_rdna2_power_controls::request_profile(profile)
         } else {
             Err(FsError::Unsupported)
         }
