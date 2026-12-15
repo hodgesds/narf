@@ -334,6 +334,10 @@ in-tree at all — no firmware load, topology, IPC or link enumeration
 (the old register-level stub was excised in #783). A DSP-configured
 Intel function (PCI class 040380) still binds as legacy HDA for its
 analog/HDMI codec; its DSP-owned DMIC/SoundWire links do not work.
+A DSP-only function (PCI class 040100, Linux
+`snd_intel_dsp_driver_probe`'s DSP-present presentation) has no
+legacy HDA link to bind and is refused, with a console note naming
+the unsupported DSP links rather than a silent non-match.
 Binding them is #869, not a gap in the bus layer, which is
 controller-agnostic.
 
