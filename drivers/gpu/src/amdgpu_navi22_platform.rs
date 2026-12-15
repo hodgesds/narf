@@ -3968,14 +3968,55 @@ pub async unsafe fn replace_power_saving(
     unsafe { apply_optin(optin) }.await.map(Some)
 }
 
-/// `power_dpm_force_performance_level` on GFXCLK.
-pub async fn set_gfx_level(level: crate::amdgpu_smu_navi22::GfxLevel) -> Result<(), boot::Error> {
+/// `power_dpm_force_performance_level`, serialized with every other
+/// platform change.
+pub async fn force_performance_level(
+    level: crate::amdgpu_dpm_level::ForcedLevel,
+) -> Result<(), boot::Error> {
     let mut owner = OWNER.lock().await;
     owner
         .as_mut()
         .ok_or(boot::Error::Invalid)?
-        .set_gfx_level(level)
+        .force_performance_level(level)
         .await
+}
+
+/// The level the retained SMU last applied (`profile_exit` resolved).
+pub async fn performance_level() -> Option<crate::amdgpu_dpm_level::ForcedLevel> {
+    let slot = crate::amdgpu_smu_navi22::lock().await;
+    slot.as_ref().map(|smu| smu.performance_level())
+}
+
+/// `AMD_PP_TASK_COMPLETE_INIT` on the retained SMU: the boot workload
+/// profile.
+pub async fn complete_init() -> Result<(), crate::amdgpu_smu_navi22::Error> {
+    let mut slot = crate::amdgpu_smu_navi22::lock().await;
+    let smu = slot
+        .as_mut()
+        .ok_or(crate::amdgpu_smu_navi22::Error::Invalid)?;
+    smu.complete_init().await
+}
+
+/// A `pp_power_profile_mode` write on the retained SMU.
+pub async fn set_power_profile_mode(
+    profile: crate::amdgpu_workload_profile::PowerProfile,
+    params: &[i64],
+) -> Result<(), crate::amdgpu_smu_navi22::Error> {
+    let mut slot = crate::amdgpu_smu_navi22::lock().await;
+    let smu = slot
+        .as_mut()
+        .ok_or(crate::amdgpu_smu_navi22::Error::Invalid)?;
+    smu.set_power_profile_mode(profile, params).await
+}
+
+/// The text of a `pp_power_profile_mode` read, from PMFW's tables.
+pub async fn power_profiles() -> Result<alloc::string::String, crate::amdgpu_smu_navi22::Error> {
+    let mut slot = crate::amdgpu_smu_navi22::lock().await;
+    let smu = slot
+        .as_mut()
+        .ok_or(crate::amdgpu_smu_navi22::Error::Invalid)?;
+    let (tables, current) = smu.power_profiles().await?;
+    Ok(crate::amdgpu_navi22_power_profile::format(&tables, current))
 }
 
 /// Pin one `PPCLK_e` domain's soft min/max, as a `pp_dpm_*` store asks.

@@ -3,7 +3,8 @@
 // Linux kernel credits: see LICENSES.md.
 
 //! Runtime RX 6000 power controls behind the DRM card's sysfs attributes:
-//! Linux `power_dpm_force_performance_level` and `pp_features`.
+//! Linux `power_dpm_force_performance_level`, `pp_power_profile_mode`,
+//! `pp_dpm_*` pins and `pp_features`.
 //!
 //! sysfs stores are synchronous, while every SMU change runs under the
 //! platform owner's async lock. A store therefore validates its input, then
@@ -12,27 +13,44 @@
 //! not started (latest wins, as consecutive Linux writes would end). Reads
 //! report the last applied state.
 //!
-//! Deliberate divergences from Linux, both keeping display admission intact:
-//! * performance levels move GFXCLK only (`auto`, `low`, `high`); memory and
-//!   SoC clocks stay at the display owner's admitted floors. `manual` and the
-//!   `profile_*` levels are refused (`EOPNOTSUPP`).
+//! Every Linux performance level is implemented (`amdgpu_dpm_level`,
+//! `Smu::force_performance_level`); a recovery re-applies the level and
+//! workload profile the user last set through the same path as a write
+//! ([`publish`]), as Linux's `smu_restore_user_profile` does across a reset.
+//!
+//! Deliberate divergences from Linux, keeping display admission intact:
+//! * `low` and `high` move GFXCLK only and leave memory and SoC clocks
+//!   automatic above the display's hard minimums (Linux pins all three).
 //! * `pp_features` may change only bits a power-policy feature owns (GFXOFF,
 //!   hub power gating, memory/fabric DPM, deep sleep), each all-or-none;
 //!   enabling still passes that feature's display-admission and driver gates.
+//! * The UMD stable pstate of the `profile_*` levels holds a GFXOFF
+//!   reference and switches GPO, GFX ULV and deep sleep off, as Linux does,
+//!   but does not yet ungate GFX clock gating, enter RLC safe mode, stop
+//!   perfmon MGCG or turn ASPM off (`nv_update_umd_stable_pstate`).
+use crate::amdgpu_dpm_level::ForcedLevel;
 use crate::amdgpu_navi22_power_policy::{policy_smu_bits, OptIn};
-use crate::amdgpu_smu_navi22::GfxLevel;
+use crate::amdgpu_workload_profile::PowerProfile;
 use alloc::string::String;
 use core::fmt::Write;
 use core::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, Ordering};
 use narf_filesystem::FsError;
-use narf_lib::mutex::Mutex;
+use narf_lib::{mutex::Mutex, sync::IrqSafeSpinLock};
 
 /// Serializes every queued control change.
 static CONTROL: Mutex<()> = Mutex::new(());
 /// Set once a completed boot publishes its controls; cleared on loss.
 static READY: AtomicBool = AtomicBool::new(false);
-static LEVEL: AtomicU8 = AtomicU8::new(0);
+/// The applied level ([`ForcedLevel::code`]); the user's level for a
+/// recovery to restore.
+static LEVEL: AtomicU8 = AtomicU8::new(ForcedLevel::Auto.code());
 static LEVEL_GENERATION: AtomicU64 = AtomicU64::new(0);
+/// The user's `pp_power_profile_mode` profile, for a recovery to restore.
+static USER_PROFILE: AtomicU8 = AtomicU8::new(PowerProfile::BootupDefault as u8);
+/// The `pp_power_profile_mode` text: PMFW's tables change only through
+/// this file's writes, so it is read at publish and after each write.
+static PROFILES: IrqSafeSpinLock<String> = IrqSafeSpinLock::new(String::new());
+static PROFILE_GENERATION: AtomicU64 = AtomicU64::new(0);
 static FEATURES_GENERATION: AtomicU64 = AtomicU64::new(0);
 static RUNNING: AtomicU64 = AtomicU64::new(0);
 
@@ -84,33 +102,23 @@ const FEATURE_NAMES: [(&str, u8); 43] = [
     ("RSMU_SMN_CG", 44),         // linux-lit: 44=FEATURE_RSMU_SMN_CG_BIT
 ];
 
-fn level_code(level: GfxLevel) -> u8 {
-    match level {
-        GfxLevel::Auto => 0,
-        GfxLevel::Low => 1,
-        GfxLevel::High => 2,
-    }
-}
-
-/// Parse a `power_dpm_force_performance_level` write.
-pub fn parse_level(text: &str) -> Result<GfxLevel, FsError> {
-    match text.trim() {
-        "auto" => Ok(GfxLevel::Auto),
-        "low" => Ok(GfxLevel::Low),
-        "high" => Ok(GfxLevel::High),
-        "manual" | "profile_standard" | "profile_min_sclk" | "profile_min_mclk"
-        | "profile_peak" | "profile_exit" | "perf_determinism" => Err(FsError::Unsupported),
-        _ => Err(FsError::InvalidData),
+/// Parse a `power_dpm_force_performance_level` write: every Linux level.
+/// `perf_determinism` is refused here as `smu_v11_0_set_performance_level`
+/// refuses it (`EINVAL`).
+pub fn parse_level(text: &str) -> Result<ForcedLevel, FsError> {
+    match ForcedLevel::parse(text)? {
+        ForcedLevel::PerfDeterminism => Err(FsError::InvalidData),
+        level => Ok(level),
     }
 }
 
 /// The applied level as Linux spells it.
 pub fn level() -> &'static str {
-    match LEVEL.load(Ordering::Acquire) {
-        1 => "low",
-        2 => "high",
-        _ => "auto",
-    }
+    applied_level().name()
+}
+
+fn applied_level() -> ForcedLevel {
+    ForcedLevel::from_code(LEVEL.load(Ordering::Acquire)).unwrap_or(ForcedLevel::Auto)
 }
 
 /// Parse a `pp_features` write: a hex mask, with or without `0x`.
@@ -168,15 +176,149 @@ pub fn features() -> String {
     }
 }
 
-/// Publish the controls after a completed boot (and its power saving):
-/// sample the running mask once so reads need no SMU round trip.
+/// Publish the controls after a completed boot (and its power saving), or
+/// again after a recovery: sample the running mask once so reads need no
+/// SMU round trip, send the boot workload profile
+/// (`AMD_PP_TASK_COMPLETE_INIT`), then re-apply the user's last level and
+/// profile through the write path (`auto` and the default profile at boot).
 pub async fn publish() {
     let _serial = CONTROL.lock().await;
-    if let Ok(running) = crate::amdgpu_navi22_platform::running_features().await {
-        RUNNING.store(running, Ordering::Release);
-        LEVEL.store(level_code(GfxLevel::Auto), Ordering::Release);
-        READY.store(true, Ordering::Release);
+    // A recovery's fresh GFXOFF controller owns no earlier reference.
+    umd_reference(false).await;
+    let Ok(running) = crate::amdgpu_navi22_platform::running_features().await else {
+        return;
+    };
+    RUNNING.store(running, Ordering::Release);
+    if let Err(error) = crate::amdgpu_navi22_platform::complete_init().await {
+        let _ = writeln!(
+            narf_console::Writer,
+            "amdgpu: rdna2 boot workload profile failed: {error:?}"
+        );
     }
+    let profile = PowerProfile::from_index(USER_PROFILE.load(Ordering::Acquire).into())
+        .unwrap_or(PowerProfile::BootupDefault);
+    if profile != PowerProfile::BootupDefault {
+        apply_profile(profile, &[]).await;
+    }
+    let level = applied_level();
+    // A fresh SMU owner runs at `auto`.
+    LEVEL.store(ForcedLevel::Auto.code(), Ordering::Release);
+    apply_level(level).await;
+    refresh_profiles().await;
+    READY.store(true, Ordering::Release);
+}
+
+/// Apply a level through the platform owner; a read reports it once PMFW
+/// accepted it. As `amdgpu_dpm_force_performance_level`, GFX is ungated
+/// before a profiling level is set and gated again once none runs. Caller
+/// holds [`CONTROL`].
+async fn apply_level(level: ForcedLevel) {
+    if level.is_profile() {
+        umd_reference(true).await;
+    }
+    let result = crate::amdgpu_navi22_platform::force_performance_level(level).await;
+    if result.is_ok() {
+        // `profile_exit` resolves to the saved level.
+        let applied = crate::amdgpu_navi22_platform::performance_level()
+            .await
+            .unwrap_or(level);
+        LEVEL.store(applied.code(), Ordering::Release);
+    }
+    if !applied_level().is_profile() {
+        umd_reference(false).await;
+    }
+    if let Err(error) = result {
+        let _ = writeln!(
+            narf_console::Writer,
+            "amdgpu: rdna2 performance level {} failed: {error:?}",
+            level.name()
+        );
+    }
+}
+
+/// `amdgpu_dpm_enter_umd_state`'s GFX power-gating half on GC 10.3.2
+/// (`gfx_v10_0_set_powergating_state` → `amdgpu_gfx_off_ctrl`): a GFXOFF
+/// disable request held while a profiling level runs.
+async fn umd_reference(hold: bool) {
+    static UMD_GFXOFF: Mutex<Option<crate::amdgpu_navi22_gfxoff::Reference>> = Mutex::new(None);
+    let mut slot = UMD_GFXOFF.lock().await;
+    if !hold {
+        *slot = None;
+    } else if slot.is_none() {
+        match crate::amdgpu_navi22_gfxoff::Reference::acquire().await {
+            Ok(reference) => *slot = Some(reference),
+            Err(error) => {
+                let _ = writeln!(
+                    narf_console::Writer,
+                    "amdgpu: rdna2 UMD pstate GFXOFF reference failed: {error:?}"
+                );
+            }
+        }
+    }
+}
+
+/// Re-read PMFW's activity-monitor tables into the `pp_power_profile_mode`
+/// text. Caller holds [`CONTROL`].
+async fn refresh_profiles() {
+    match crate::amdgpu_navi22_platform::power_profiles().await {
+        Ok(text) => *PROFILES.lock() = text,
+        Err(error) => {
+            PROFILES.lock().clear();
+            let _ = writeln!(
+                narf_console::Writer,
+                "amdgpu: rdna2 activity monitor tables unreadable: {error:?}"
+            );
+        }
+    }
+}
+
+/// Apply a `pp_power_profile_mode` write; caller holds [`CONTROL`].
+async fn apply_profile(profile: PowerProfile, params: &[i64]) -> bool {
+    match crate::amdgpu_navi22_platform::set_power_profile_mode(profile, params).await {
+        Ok(()) => {
+            USER_PROFILE.store(profile as u8, Ordering::Release);
+            true
+        }
+        Err(error) => {
+            let _ = writeln!(
+                narf_console::Writer,
+                "amdgpu: rdna2 power profile {} failed: {error:?}",
+                profile.name()
+            );
+            false
+        }
+    }
+}
+
+/// `pp_power_profile_mode` show: empty until a completed boot publishes
+/// its controls.
+pub fn profiles() -> String {
+    if READY.load(Ordering::Acquire) {
+        PROFILES.lock().clone()
+    } else {
+        String::new()
+    }
+}
+
+/// Queue a `pp_power_profile_mode` write. The text is parsed now
+/// (`amdgpu_set_pp_power_profile_mode`), so a malformed write fails the
+/// write itself; a newer write supersedes one that has not started.
+pub fn request_profile(text: &str) -> Result<(), FsError> {
+    let write = crate::amdgpu_navi22_power_profile::parse(text)?;
+    if !ready() {
+        return Err(FsError::NoDevice);
+    }
+    let generation = PROFILE_GENERATION.fetch_add(1, Ordering::AcqRel) + 1;
+    narf_scheduler::spawn(async move {
+        let _serial = CONTROL.lock().await;
+        if PROFILE_GENERATION.load(Ordering::Acquire) != generation || !ready() {
+            return;
+        }
+        if apply_profile(write.profile, &write.params).await {
+            refresh_profiles().await;
+        }
+    });
+    Ok(())
 }
 
 /// Withdraw the controls (device loss or a reset in progress).
@@ -189,11 +331,16 @@ pub fn ready() -> bool {
     READY.load(Ordering::Acquire)
 }
 
-/// Queue a performance level change.
+/// Queue a performance level change. `profile_exit` outside a profiling
+/// level fails the write itself, as `amdgpu_dpm_force_performance_level`
+/// does.
 pub fn request_level(text: &str) -> Result<(), FsError> {
     let level = parse_level(text)?;
     if !ready() {
         return Err(FsError::NoDevice);
+    }
+    if level == ForcedLevel::ProfileExit && !applied_level().is_profile() {
+        return Err(FsError::InvalidData);
     }
     let generation = LEVEL_GENERATION.fetch_add(1, Ordering::AcqRel) + 1;
     narf_scheduler::spawn(async move {
@@ -201,28 +348,24 @@ pub fn request_level(text: &str) -> Result<(), FsError> {
         if LEVEL_GENERATION.load(Ordering::Acquire) != generation || !ready() {
             return;
         }
-        match crate::amdgpu_navi22_platform::set_gfx_level(level).await {
-            Ok(()) => LEVEL.store(level_code(level), Ordering::Release),
-            Err(error) => {
-                let _ = writeln!(
-                    narf_console::Writer,
-                    "amdgpu: rdna2 performance level {level:?} failed: {error:?}"
-                );
-            }
-        }
+        apply_level(level).await;
     });
     Ok(())
 }
 
-/// Queue a `pp_dpm_*` level pin. The clock name and index are validated
+/// Queue a `pp_dpm_*` level pin. As in Linux (`smu_force_smuclk_levels`)
+/// a pin needs the `manual` level. The clock name and index are validated
 /// now, so a malformed write fails the write itself; the index is
 /// resolved against the live level list on the executor, and the pin —
 /// that domain's soft min/max at the level's frequency — applies
 /// serialized with the other controls. A later force-level write
-/// restores the AUTO bounds and drops the pin; see `amdgpu_pp_dpm`.
+/// restores that level's bounds and drops the pin; see `amdgpu_pp_dpm`.
 pub fn request_dpm_level(name: &str, text: &str) -> Result<(), FsError> {
     use crate::amdgpu_pp_dpm::Clock;
     let clock = Clock::parse(name).ok_or(FsError::InvalidData)?;
+    if ready() && applied_level() != ForcedLevel::Manual {
+        return Err(FsError::InvalidData);
+    }
     // SMU11 VCLK/DCLK PPCLK indices are unverified; refuse the pin
     // rather than send a guessed PPCLK to PMFW.
     if matches!(clock, Clock::Vclk | Clock::Dclk) {

@@ -238,16 +238,10 @@ pub(crate) fn applied_power_cap(watts: u32) {
 static LEVEL_CONTROL: Mutex<()> = Mutex::new(());
 static LEVEL_REQUEST: AtomicU64 = AtomicU64::new(0);
 
-/// Linux performance-level spellings with a native GFXCLK implementation.
+/// Linux performance-level spellings with a native GFXCLK implementation
+/// (`auto`, `low`, `high`); the other Linux levels are `EOPNOTSUPP` here.
 pub fn parse_level(text: &str) -> Result<smu::GfxLevel, FsError> {
-    match text.trim() {
-        "auto" => Ok(smu::GfxLevel::Auto),
-        "low" => Ok(smu::GfxLevel::Low),
-        "high" => Ok(smu::GfxLevel::High),
-        "manual" | "profile_standard" | "profile_min_sclk" | "profile_min_mclk"
-        | "profile_peak" | "profile_exit" | "perf_determinism" => Err(FsError::Unsupported),
-        _ => Err(FsError::InvalidData),
-    }
+    crate::amdgpu_dpm_level::gfx_level(crate::amdgpu_dpm_level::ForcedLevel::parse(text)?)
 }
 fn level_name(snapshot: Option<Snapshot>) -> &'static str {
     match snapshot.map(|s| s.gfx_level) {

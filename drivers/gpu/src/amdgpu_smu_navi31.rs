@@ -1079,8 +1079,8 @@ impl Smu {
         self.engine.set_gfx_level(level).await
     }
     /// FULLSCREEN_3D workload hint (SetWorkloadMask, 0x24 on
-    /// SMU13): `amdgpu_workload_profile::FULLSCREEN_3D_MASK` on first
-    /// GFX use, `CLEAR_MASK` on idle. Rejection leaves the owner
+    /// SMU13): `amdgpu_workload_profile::GFX_ACTIVE_MASK` on first
+    /// GFX use, `GFX_IDLE_MASK` on idle. Rejection leaves the owner
     /// reusable.
     pub(crate) async fn set_workload_mask(&mut self, mask: u32) -> Result<(), Error> {
         self.engine.set_workload_mask(mask).await

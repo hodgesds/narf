@@ -56,7 +56,19 @@ On RDNA2 and Navi31, an active FULLSCREEN_3D workload hint stays in effect
 for at least one second after the most recent GFX submission and while a GFX
 job is queued or executing. A submission racing a firmware clear restores
 the hint. The idle watch samples only the GFX ring when its ledger still
-shows unfinished work.
+shows unfinished work. The hint is a profile reference, as in Linux's
+`smu_switch_power_profile`: the workload mask is the OR of every referenced
+profile (`amdgpu_workload_profile::ProfileRefs`, `backend_mask`), so it is
+DEFAULT|3D (0x3) while GFX is busy and the user profile (DEFAULT, 0x1) when
+idle, never empty, and is sent only on a change. Under `manual` the hint is
+ignored. On RDNA2 `Smu::switch_power_profile(PowerProfile, bool)` carries it;
+Navi31, without a `pp_power_profile_mode` surface, sends the same two masks
+(`GFX_ACTIVE_MASK`, `GFX_IDLE_MASK`) directly.
+
+`amdgpu_dpm_level::ForcedLevel` and `transition` are Linux's
+`enum amd_dpm_forced_level` and `amdgpu_dpm_force_performance_level`'s rules,
+shared by the discrete owners; Navi31 and Navi48 implement `auto|low|high`
+and refuse the other levels with `EOPNOTSUPP`.
 
 The shared AMD client GPU VM uses leaf PTE fragments for contiguous VRAM
 runs aligned in both the virtual and device address spaces. A fragment fits
@@ -12716,21 +12728,46 @@ subsequent SMU feature enables, floor reductions or GFXOFF startup.
 published PMFW watermark table and the gating owner; a set that is still
 applied refuses `Busy`.
 
-Runtime controls (`amdgpu_rdna2_power_controls`) back two DRM card sysfs
+Runtime controls (`amdgpu_rdna2_power_controls`) back three DRM card sysfs
 attributes through `DrmCard::{performance_level, set_performance_level,
-pp_features, set_pp_features}` (defaults: `"auto"`, `Unsupported`, `None`,
-`Unsupported`; `AmdgpuCard` serves RX 6000 PCI IDs). `publish().await` (fb,
-after power saving; recovery, after success) samples the PMFW running mask
-and marks the controls ready; `withdraw()` clears that. Writes validate
-synchronously (`EINVAL` malformed, `ENODEV` before publication, `EOPNOTSUPP`
-unsupported, `EPERM` forbidden bits) and queue the change to a task;
-`CONTROL` serializes changes and a newer write of the same attribute
-supersedes one not yet started. Reads report the applied state.
-- `power_dpm_force_performance_level`: `auto|low|high` move GFXCLK only
-  through `Smu::set_gfx_level(GfxLevel)` (`smu_v11_0_set_soft_freq_limited_range`:
-  SoftMax then SoftMin, `PPCLK_GFXCLK << 16`, 0xffff/0 automatic bounds,
-  `high`/`low` pinned to the live DPM range). Memory/SoC clocks stay at the
-  display owner's floors; `manual` and `profile_*` are refused.
+power_profiles, set_power_profile, pp_features, set_pp_features}` (defaults:
+`"auto"`, `Unsupported`, `None`, `Unsupported`, `None`, `Unsupported`;
+`AmdgpuCard` serves RX 6000 PCI IDs). `publish().await` (fb, after power
+saving; recovery, after success) samples the PMFW running mask, sends the
+boot workload profile (`Smu::complete_init`, `AMD_PP_TASK_COMPLETE_INIT`),
+re-applies the user's last level and profile (after a recovery), reads the
+activity-monitor tables and marks the controls ready; `withdraw()` clears
+that. Writes validate synchronously (`EINVAL` malformed, `ENODEV` before
+publication, `EOPNOTSUPP` unsupported, `EPERM` forbidden bits) and queue the
+change to a task; `CONTROL` serializes changes and a newer write of the same
+attribute supersedes one not yet started. Reads report the applied state.
+- `power_dpm_force_performance_level`: every Linux level but
+  `perf_determinism` (`EINVAL`, as sienna_cichlid), through
+  `Smu::force_performance_level(ForcedLevel)` = `smu_v11_0_set_performance_level`
+  over `smu_v11_0_set_soft_freq_limited_range` (SoftMax then SoftMin,
+  `PPCLK << 16`, 0xffff/0 automatic bounds, only clocks whose DPM runs):
+  `auto` restores GFXCLK/UCLK/SOCCLK; `profile_standard` pins 1825/1000/960
+  MHz (MP1 11.0.7/11), `profile_min_sclk`/`profile_min_mclk` the GFXCLK/UCLK
+  minimum, `profile_peak` all three maxima; `manual` sends nothing;
+  `profile_exit` restores the saved level and is `EINVAL` outside a profiling
+  level. Entering a profiling level runs `smu_enable_umd_pstate`'s SMU half
+  (`DisallowGpo(1)` (0x56; `SetGpoFeaturePMask` before PMFW 0x3a2500) while
+  DPM_GFX_GPO runs, then the running GFX_ULV and DS_* bits off) and holds a
+  GFXOFF reference; leaving reverses it; a refused clock rolls the entry
+  back. Divergences: `low`/`high` pin GFXCLK only (UCLK/SOCCLK automatic above
+  the display's DAL hard minimums), and GFX CG ungate, RLC safe mode, perfmon
+  MGCG and ASPM of `nv_update_umd_stable_pstate` are not applied yet.
+- `pp_power_profile_mode`: show is `sienna_cichlid_get_power_profile_mode`'s
+  text over PMFW's TABLE_ACTIVITY_MONITOR_COEFF (7) for workload bits 0..=6
+  (`amdgpu_navi22_power_profile::format`), re-read at publish and after each
+  write. A write is `amdgpu_set_pp_power_profile_mode`'s syntax
+  (`amdgpu_navi22_power_profile::parse`): a profile digit, or `6` with none or
+  ten integers (clock 0..2 then nine coefficients); `Smu::set_power_profile_mode`
+  is `smu_set_power_profile_mode` (user profile reference swap; CUSTOM always
+  re-sends; read-modify-write of the CUSTOM table, then SetWorkloadMask).
+  WINDOW_3D/CAPPED/UNCAPPED (unmapped on Sienna Cichlid) and negative clock
+  indices are refused; a failed write restores the previous user profile.
+- `pp_dpm_*` pins need `manual` (Linux `smu_force_smuclk_levels`).
 - `pp_features`: show is `smu_cmn_get_pp_feature_mask`'s text over
   sienna_cichlid's 43 mapped feature bits. A write is a hex mask; bits outside
   `power_policy::policy_smu_bits()` must equal the running mask, each policy

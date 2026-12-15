@@ -118,7 +118,10 @@ struct Fake {
     running: u64,
     gfx_limits: (u32, u32),
     uclk_limits: (u32, u32),
+    soc_limits: (u32, u32),
     dpm_count: u32,
+    /// PMFW's activity-monitor tables, by workload bit.
+    activity: Vec<[u8; ACTIVITY_MONITOR_BYTES]>,
     /// Retained transfer buffer contents and the PMFW metrics it receives.
     buffer: Vec<u8>,
     metrics: Vec<u8>,
@@ -238,19 +241,37 @@ impl Io for Fake {
             MP1_SW_INT_CTRL => self.mp1_sw[1] = value,
             MESSAGE => {
                 assert_eq!(self.response, 0);
-                if matches!(value, SET_DRIVER_HIGH | SET_DRIVER_LOW | TRANSFER_TABLE) {
+                if matches!(value, SET_DRIVER_HIGH | SET_DRIVER_LOW)
+                    || (value == TRANSFER_TABLE && self.argument & 0xffff != 7)
+                {
                     assert_eq!(self.staged.len(), crate::amdgpu_power_navi22::SMC_BYTES);
                 } else if value == TRANSFER_TO_DRIVER {
-                    // table id in the low 16 bits, argument (0) above.
-                    assert_eq!(self.argument, METRICS_TABLE);
+                    // table id in the low 16 bits, argument above.
                     assert!(
                         core::mem::take(&mut self.table_flushed),
                         "staging not flushed before transfer"
                     );
-                    let metrics = self.metrics.clone();
-                    self.buffer[..metrics.len()].copy_from_slice(&metrics);
+                    if self.argument == METRICS_TABLE {
+                        let metrics = self.metrics.clone();
+                        self.buffer[..metrics.len()].copy_from_slice(&metrics);
+                    } else {
+                        // TABLE_ACTIVITY_MONITOR_COEFF for a workload bit.
+                        assert_eq!(self.argument & 0xffff, 7);
+                        let table = self.activity[(self.argument >> 16) as usize];
+                        self.buffer[..ACTIVITY_MONITOR_BYTES].copy_from_slice(&table);
+                    }
+                } else if value == TRANSFER_TABLE && self.argument & 0xffff == 7 {
+                    // Only the CUSTOM table is ever written.
+                    assert_eq!(self.argument >> 16, 6);
+                    assert!(
+                        core::mem::take(&mut self.table_flushed),
+                        "staging not flushed before transfer"
+                    );
+                    let mut table = [0; ACTIVITY_MONITOR_BYTES];
+                    table.copy_from_slice(&self.buffer[..ACTIVITY_MONITOR_BYTES]);
+                    self.activity[6] = table;
                 } else if matches!(value, MIN_DPM_FREQ | MAX_DPM_FREQ) {
-                    assert!(matches!(self.argument, 0 | 0x20000));
+                    assert!(matches!(self.argument, 0 | 0x10000 | 0x20000));
                 } else if value == DPM_FREQ_BY_INDEX {
                     assert!(matches!(self.argument >> 16, 0 | 2));
                 } else if matches!(value, POWER_UP_VCN | POWER_DOWN_VCN) {
@@ -266,6 +287,8 @@ impl Io for Fake {
                         | SET_SOFT_MIN_BY_FREQ
                         | SET_SOFT_MAX_BY_FREQ
                         | SET_WORKLOAD_MASK
+                        | DISALLOW_GPO
+                        | SET_GPO_FEATURE_PMASK
                 ) {
                     assert_eq!(self.argument, 0);
                 }
@@ -288,6 +311,8 @@ impl Io for Fake {
                         RUNNING_HIGH => (self.running >> 32) as u32,
                         MIN_DPM_FREQ if self.argument == 2 << 16 => self.uclk_limits.0,
                         MAX_DPM_FREQ if self.argument == 2 << 16 => self.uclk_limits.1,
+                        MIN_DPM_FREQ if self.argument == 1 << 16 => self.soc_limits.0,
+                        MAX_DPM_FREQ if self.argument == 1 << 16 => self.soc_limits.1,
                         MIN_DPM_FREQ => self.gfx_limits.0,
                         MAX_DPM_FREQ => self.gfx_limits.1,
                         DPM_FREQ_BY_INDEX if self.argument & 0xffff == 0xff => self.dpm_count,
@@ -310,7 +335,7 @@ impl Io for Fake {
                         ALLOW_GFXOFF | DISALLOW_GFXOFF => 0,
                         POWER_UP_VCN | POWER_DOWN_VCN | POWER_UP_JPEG => 0,
                         SET_SOFT_MIN_BY_FREQ | SET_SOFT_MAX_BY_FREQ => 0,
-                        SET_WORKLOAD_MASK => 0,
+                        SET_WORKLOAD_MASK | DISALLOW_GPO | SET_GPO_FEATURE_PMASK => 0,
                         GET_PPT_LIMIT => self.ppt_limit,
                         _ => panic!("unexpected SMU command"),
                     };
@@ -343,7 +368,15 @@ fn engine() -> Engine<Fake> {
                 .allowed(),
             gfx_limits: (500, 2600),
             uclk_limits: (96, 1000),
+            soc_limits: (300, 1200),
             dpm_count: 0x8000_0002,
+            activity: (0..8u8)
+                .map(|bit| {
+                    let mut table = [0; ACTIVITY_MONITOR_BYTES];
+                    table[2] = 10 * (bit + 1); // Gfx_FPS
+                    table
+                })
+                .collect(),
             buffer: vec![0x5a; 4096],
             metrics: Vec::new(),
             flushes: 0,
@@ -371,6 +404,11 @@ fn engine() -> Engine<Fake> {
         gating_allowed: 0,
         metrics: None,
         pstates: None,
+        profiles: crate::amdgpu_workload_profile::ProfileRefs::new(),
+        custom_profile: None,
+        dpm_level: ForcedLevel::Auto,
+        saved_level: ForcedLevel::Auto,
+        umd_features: 0,
     }
 }
 fn run<T>(future: impl Future<Output = T>) -> T {
@@ -1212,45 +1250,159 @@ kernel_test_in!(
     rdna2_vcn_runtime_power_obeys_running_features_and_cancellation
 );
 
-/// `PPSMC_MSG_SetWorkloadMask` (0x22 on SMU 11.0.7,
-/// `smu_v11_0_7_ppsmc.h`): the FULLSCREEN_3D hint the GFX submit path
-/// sends on first use, and the zero mask the idle watch sends on idle.
-/// A clean PMFW rejection leaves the owner reusable, as for every
-/// other runtime message.
-fn smu_navi22_set_workload_mask_sends_fullscreen_3d_then_clears() -> TestResult {
-    use crate::amdgpu_workload_profile::{CLEAR_MASK, FULLSCREEN_3D_MASK};
+/// `smu_switch_power_profile` / `smu_bump_power_profile_mode` on SMU
+/// 11.0.7 (`PPSMC_MSG_SetWorkloadMask` 0x22): COMPLETE_INIT sends
+/// BOOTUP_DEFAULT (0x1), first GFX use DEFAULT|3D (0x3), idle DEFAULT
+/// again — never an empty mask — and an unchanged mask is not re-sent.
+/// A refused send undoes the reference and leaves the owner reusable;
+/// under `manual` nothing moves.
+fn smu_navi22_workload_profile_refcounts_never_send_an_empty_mask() -> TestResult {
+    use crate::amdgpu_workload_profile::{GFX_ACTIVE_MASK, GFX_IDLE_MASK};
     let (mut e, _pool) = powered_engine(0x413f00);
-    e.io.writes.clear();
-    if run(e.set_workload_mask(FULLSCREEN_3D_MASK)).is_err() {
-        return TestResult::Fail("set workload mask failed");
-    }
-    if commands(&e.io.writes) != [(SET_WORKLOAD_MASK, FULLSCREEN_3D_MASK)] {
-        return TestResult::Fail("workload mask not sent as 0x22 with the fullscreen-3D bit");
-    }
-    if e.state != State::PowerReady {
-        return TestResult::Fail("workload mask send moved the SMU out of PowerReady");
-    }
-    e.io.writes.clear();
-    if run(e.set_workload_mask(CLEAR_MASK)).is_err() {
-        return TestResult::Fail("clear workload mask failed");
-    }
-    if commands(&e.io.writes) != [(SET_WORKLOAD_MASK, CLEAR_MASK)] {
-        return TestResult::Fail("idle clear did not send a zero mask");
-    }
-    if e.state != State::PowerReady {
-        return TestResult::Fail("workload mask clear moved the SMU out of PowerReady");
-    }
-    e.io.reject = Some((SET_WORKLOAD_MASK, 0xfd));
-    if run(e.set_workload_mask(FULLSCREEN_3D_MASK)) != Err(Error::Rejected(0xfd))
+    let init = sent(&mut e, |e| run(e.complete_init()));
+    let busy = sent(&mut e, |e| {
+        run(e.switch_power_profile(PowerProfile::Fullscreen3d, true))
+    });
+    let again = sent(&mut e, |e| run(e.complete_init()));
+    let idle = sent(&mut e, |e| {
+        run(e.switch_power_profile(PowerProfile::Fullscreen3d, false))
+    });
+    if init != (Ok(()), vec![(SET_WORKLOAD_MASK, GFX_IDLE_MASK)])
+        || busy != (Ok(()), vec![(SET_WORKLOAD_MASK, GFX_ACTIVE_MASK)])
+        || again != (Ok(()), vec![])
+        || idle != (Ok(()), vec![(SET_WORKLOAD_MASK, GFX_IDLE_MASK)])
         || e.state != State::PowerReady
     {
-        return TestResult::Fail("rejected workload mask was fatal or misreported");
+        return TestResult::Fail("workload mask sequence");
+    }
+    // A refused send undoes the reference: the retry sends again.
+    e.io.reject = Some((SET_WORKLOAD_MASK, 0xfd));
+    if run(e.switch_power_profile(PowerProfile::Fullscreen3d, true)) != Err(Error::Rejected(0xfd))
+        || e.state != State::PowerReady
+        || e.profiles.mask() != 1
+    {
+        return TestResult::Fail("refused send kept the reference");
+    }
+    e.io.reject = None;
+    // CUSTOM and above are not driver profiles.
+    if run(e.switch_power_profile(PowerProfile::Custom, true)) != Err(Error::Invalid) {
+        return TestResult::Fail("custom switched by the driver");
+    }
+    // Under manual the hint is ignored (smu_switch_power_profile).
+    e.dpm_level = ForcedLevel::Manual;
+    let frozen = sent(&mut e, |e| {
+        run(e.switch_power_profile(PowerProfile::Fullscreen3d, true))
+    });
+    if frozen != (Ok(()), vec![]) || e.profiles.mask() != 1 {
+        return TestResult::Fail("manual moved the workload profile");
     }
     TestResult::Pass
 }
 kernel_test_in!(
     "drivers/gpu/smu-navi22",
-    smu_navi22_set_workload_mask_sends_fullscreen_3d_then_clears
+    smu_navi22_workload_profile_refcounts_never_send_an_empty_mask
+);
+
+/// `pp_power_profile_mode` against PMFW's activity-monitor tables: a read
+/// transfers table 7 for workload bits 0..=6, a selection swaps the user
+/// profile in the mask, a CUSTOM write merges its clock into PMFW's CUSTOM
+/// table (read, modify, write back, then the mask), CUSTOM always re-sends,
+/// and leaving CUSTOM forgets the stored coefficients.
+fn smu_navi22_power_profile_mode_follows_sienna_cichlid() -> TestResult {
+    let (mut e, _pool) = powered_engine(0x413f00);
+    run(e.complete_init()).unwrap();
+    e.io.writes.clear();
+    let Ok((tables, current)) = run(e.power_profiles()) else {
+        return TestResult::Fail("profile tables unreadable");
+    };
+    let reads: Vec<_> = (0..7)
+        .map(|bit| (TRANSFER_TO_DRIVER, 7 | bit << 16))
+        .collect();
+    if commands(&e.io.writes) != reads
+        || current != PowerProfile::BootupDefault
+        || tables.len() != 7
+        || tables[5].row(0)[0] != 60
+    {
+        return TestResult::Fail("activity monitor reads");
+    }
+    // Selecting COMPUTE: DEFAULT is dropped, COMPUTE (bit 5) sent.
+    e.io.writes.clear();
+    if run(e.set_power_profile_mode(PowerProfile::Compute, &[])).is_err()
+        || commands(&e.io.writes) != [(SET_WORKLOAD_MASK, 1 << 5)]
+        || e.profiles.user() != PowerProfile::Compute
+    {
+        return TestResult::Fail("profile selection");
+    }
+    // The same selection again sends nothing.
+    e.io.writes.clear();
+    if run(e.set_power_profile_mode(PowerProfile::Compute, &[])).is_err()
+        || !commands(&e.io.writes).is_empty()
+    {
+        return TestResult::Fail("unchanged selection re-sent");
+    }
+    // CUSTOM MEMCLK: FPS 30, step 5, type 1, 900 MHz, booster 2/1200,
+    // PD 100/200/300.
+    e.io.writes.clear();
+    let params = [2, 30, 5, 1, 900, 2, 1200, 100, 200, 300];
+    if run(e.set_power_profile_mode(PowerProfile::Custom, &params)).is_err()
+        || commands(&e.io.writes)
+            != [
+                (TRANSFER_TO_DRIVER, 7 | 6 << 16),
+                (TRANSFER_TABLE, 7 | 6 << 16),
+                (SET_WORKLOAD_MASK, 1 << 6),
+            ]
+    {
+        return TestResult::Fail("custom write sequence");
+    }
+    let custom = crate::amdgpu_navi22_power_profile::ActivityMonitor(e.io.activity[6]);
+    if custom.row(2) != [30, 5, 1, 900, 2, 1200, 100, 200, 300] || custom.row(0)[0] != 70 {
+        return TestResult::Fail("custom table contents");
+    }
+    // CUSTOM re-sends even when the mask is unchanged, keeping MEMCLK.
+    e.io.writes.clear();
+    if run(e.set_power_profile_mode(PowerProfile::Custom, &[])).is_err()
+        || commands(&e.io.writes).len() != 3
+        || e.custom_profile.map(|p| p[2][0]) != Some(1)
+    {
+        return TestResult::Fail("custom re-send");
+    }
+    // Bad CUSTOM arguments are refused before any message.
+    e.io.writes.clear();
+    for bad in [
+        &[3, 1, 1, 1, 1, 1, 1, 1, 1, 1][..],
+        &[-1; 10][..],
+        &[0, 1, 2][..],
+    ] {
+        if run(e.set_power_profile_mode(PowerProfile::Custom, bad)) != Err(Error::Invalid) {
+            return TestResult::Fail("bad custom arguments");
+        }
+    }
+    if run(e.set_power_profile_mode(PowerProfile::Window3d, &[])) != Err(Error::Invalid)
+        || !commands(&e.io.writes).is_empty()
+        || e.state != State::PowerReady
+    {
+        return TestResult::Fail("unmapped profile or refusal state");
+    }
+    // A refused send restores the previous user profile.
+    e.io.reject = Some((SET_WORKLOAD_MASK, 0xfd));
+    if run(e.set_power_profile_mode(PowerProfile::Vr, &[])) != Err(Error::Rejected(0xfd))
+        || e.profiles.user() != PowerProfile::Custom
+        || e.profiles.mask() != 1 << 6
+    {
+        return TestResult::Fail("refused selection rollback");
+    }
+    e.io.reject = None;
+    // Leaving CUSTOM forgets the coefficients (sienna_cichlid memset).
+    if run(e.set_power_profile_mode(PowerProfile::BootupDefault, &[])).is_err()
+        || e.custom_profile != Some([[0; 10]; 3])
+    {
+        return TestResult::Fail("custom coefficients kept");
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "drivers/gpu/smu-navi22",
+    smu_navi22_power_profile_mode_follows_sienna_cichlid
 );
 
 fn rdna2_pstates_use_profile_clocks_and_live_dpm_endpoints() -> TestResult {
@@ -1392,7 +1544,7 @@ kernel_test_in!(
 );
 
 /// A `pp_dpm_*` pin is SoftMax then SoftMin on that domain, the order
-/// `set_gfx_level` uses; an empty or inverted range is refused before
+/// `set_level_clocks` uses; an empty or inverted range is refused before
 /// any message is sent.
 fn rdna2_set_soft_range_pins_one_domain_max_before_min() -> TestResult {
     let (mut e, _pool) = powered_engine(0x413f00);
@@ -1427,6 +1579,13 @@ fn commands(writes: &[(u32, u32)]) -> Vec<(u32, u32)> {
         .filter(|w| w[0].0 == RESPONSE && w[1].0 == ARGUMENT && w[2].0 == MESSAGE)
         .map(|w| (w[2].1, w[1].1))
         .collect()
+}
+
+/// Run `f` on a cleared write log; its result and the messages it sent.
+fn sent<T>(e: &mut Engine<Fake>, f: impl FnOnce(&mut Engine<Fake>) -> T) -> (T, Vec<(u32, u32)>) {
+    e.io.writes.clear();
+    let result = f(e);
+    (result, commands(&e.io.writes))
 }
 
 fn sensor_metrics(engine: &mut Engine<Fake>) -> Result<Metrics, Error> {
@@ -1621,7 +1780,7 @@ fn smu_navi22_late_telemetry_reply_requires_a_fresh_transfer() -> TestResult {
         // Every mailbox user waits for the late reply, readers included.
         assert_eq!(sensor_metrics(&mut engine), Err(Error::TelemetryPending));
         assert_eq!(
-            run(engine.set_gfx_level(GfxLevel::Auto)),
+            run(engine.force_performance_level(ForcedLevel::High)),
             Err(Error::TelemetryPending)
         );
         assert_eq!(
@@ -1632,7 +1791,9 @@ fn smu_navi22_late_telemetry_reply_requires_a_fresh_transfer() -> TestResult {
             run(engine.enable_display_power()),
             Err(Error::TelemetryPending)
         );
-        assert_eq!(engine.io.reads - reads, 4);
+        // Each refused call pre-polled RESPONSE for the whole wait (the
+        // first read and the fixture's sixteen polls), sending nothing.
+        assert_eq!(engine.io.reads - reads, 4 * 17);
         assert_eq!(engine.io.writes.len(), writes);
         assert_eq!(engine.io.flushes, flushes);
         assert_eq!(engine.io.invalidates, invalidates);
@@ -1660,7 +1821,9 @@ kernel_test_in!(
     smu_navi22_late_telemetry_reply_requires_a_fresh_transfer
 );
 
-fn smu_navi22_invalid_reply_and_mutating_timeout_stop_submission() -> TestResult {
+/// Linux's `SMU_FW_HANG`: an unknown reply, a lost device or a revoked
+/// capability retires the owner; a timeout does not.
+fn smu_navi22_invalid_reply_is_terminal_and_timeout_waits_for_late_reply() -> TestResult {
     for (response, error) in [
         (0x1234, Error::UnexpectedResponse(0x1234)),
         (u32::MAX, Error::DeviceGone),
@@ -1681,22 +1844,38 @@ fn smu_navi22_invalid_reply_and_mutating_timeout_stop_submission() -> TestResult
         assert_eq!(engine.io.writes.len(), writes);
         assert_eq!(engine.io.flushes, 1);
     }
+    // A timed-out runtime command is not terminal (Linux's pre-poll): the
+    // next command waits for its late reply, refuses without sending while
+    // the mailbox is still busy, and proceeds once the reply lands.
     let (mut engine, _pool) = powered_engine(0x413f00);
     engine.io.stall = Some(SET_SOFT_MIN_BY_FREQ);
     assert_eq!(
-        run(engine.set_gfx_level(GfxLevel::Auto)),
+        run(engine.force_performance_level(ForcedLevel::High)),
         Err(Error::Timeout)
     );
+    assert_eq!(
+        engine.state,
+        State::AwaitingReply {
+            display_power_ready: false
+        }
+    );
+    assert_eq!(engine.dpm_level, ForcedLevel::Auto);
     let writes = engine.io.writes.len();
-    engine.io.response = 1;
-    assert_eq!(sensor_metrics(&mut engine), Err(Error::Timeout));
+    assert_eq!(sensor_metrics(&mut engine), Err(Error::TelemetryPending));
     assert_eq!(engine.io.writes.len(), writes);
-    assert_eq!(engine.io.flushes, 0);
+    engine.io.stall = None;
+    engine.io.response = 1;
+    assert_eq!(
+        run(engine.force_performance_level(ForcedLevel::High)),
+        Ok(())
+    );
+    assert_eq!(engine.dpm_level, ForcedLevel::High);
+    assert_eq!(engine.state, State::PowerReady);
     TestResult::Pass
 }
 kernel_test_in!(
     "drivers/gpu/smu-navi22",
-    smu_navi22_invalid_reply_and_mutating_timeout_stop_submission
+    smu_navi22_invalid_reply_is_terminal_and_timeout_waits_for_late_reply
 );
 
 fn smu_navi22_thermal_alert_programs_smu_v11_0_set_irq_state() -> TestResult {
@@ -1778,50 +1957,135 @@ kernel_test_in!(
     smu_navi22_thermal_alert_programs_smu_v11_0_set_irq_state
 );
 
-/// `power_dpm_force_performance_level` on GFXCLK follows
+/// `power_dpm_force_performance_level` follows
+/// `smu_v11_0_set_performance_level` through
 /// `smu_v11_0_set_soft_freq_limited_range`: SoftMax before SoftMin, PPCLK
-/// index in the upper half, 0xffff/0 automatic bounds for `auto`, and the
-/// live DPM range pinned for `high`/`low`. Rejection keeps the owner usable;
-/// nothing is sent before power setup completed.
-fn smu_navi22_gfx_level_follows_smu_v11_soft_limits() -> TestResult {
+/// index in the upper half, 0xffff/0 automatic bounds, only clocks whose
+/// DPM runs. `auto` restores GFXCLK, UCLK and SOCCLK; `high`/`low` pin
+/// GFXCLK and leave the others automatic (NARF); the profiling levels
+/// enter the UMD stable pstate (DisallowGpo, ULV and DS off) and
+/// `profile_exit` restores the saved level. Rejection keeps the owner
+/// usable; nothing is sent before power setup completed.
+fn smu_navi22_force_level_follows_smu_v11_set_performance_level() -> TestResult {
+    use crate::amdgpu_navi22_power_policy::{SMU_DPM_SOCCLK, SMU_DPM_UCLK};
     let mut cold = engine();
-    if run(cold.set_gfx_level(GfxLevel::High)) != Err(Error::Busy) {
+    if run(cold.force_performance_level(ForcedLevel::High)) != Err(Error::Busy) {
         return TestResult::Fail("performance level accepted before power setup");
     }
     let (mut e, _pool) = powered_engine(0x413f00);
-    let mut expect = |level, sequence: &[(u32, u32)]| {
+    run(e.complete_init()).unwrap();
+    // GFXCLK, UCLK, SOCCLK DPM, GPO, GFX ULV and DS_GFXCLK running.
+    e.io.running |= DPM_GFXCLK | SMU_DPM_UCLK | SMU_DPM_SOCCLK | DPM_GFX_GPO | 1 << 18 | 1 << 12;
+    let running = (RUNNING_LOW, 0);
+    let running_high = (RUNNING_HIGH, 0);
+    let auto = |clk: u32| {
+        [
+            (SET_SOFT_MAX_BY_FREQ, clk << 16 | 0xffff),
+            (SET_SOFT_MIN_BY_FREQ, clk << 16),
+        ]
+    };
+    let pin = |clk: u32, mhz: u32| {
+        [
+            (SET_SOFT_MAX_BY_FREQ, clk << 16 | mhz),
+            (SET_SOFT_MIN_BY_FREQ, clk << 16 | mhz),
+        ]
+    };
+    let range = |clk: u32| [(MIN_DPM_FREQ, clk << 16), (MAX_DPM_FREQ, clk << 16)];
+    let mut expect = |level, sequence: Vec<(u32, u32)>, want: ForcedLevel| {
         e.io.writes.clear();
-        run(e.set_gfx_level(level)).is_ok()
+        run(e.force_performance_level(level)).is_ok()
             && commands(&e.io.writes) == sequence
             && e.state == State::PowerReady
+            && e.dpm_level == want
     };
-    if !expect(
-        GfxLevel::High,
-        &[
-            (MIN_DPM_FREQ, 0),
-            (MAX_DPM_FREQ, 0),
-            (SET_SOFT_MAX_BY_FREQ, 2600),
-            (SET_SOFT_MIN_BY_FREQ, 2600),
-        ],
-    ) || !expect(
-        GfxLevel::Low,
-        &[
-            (MIN_DPM_FREQ, 0),
-            (MAX_DPM_FREQ, 0),
-            (SET_SOFT_MAX_BY_FREQ, 500),
-            (SET_SOFT_MIN_BY_FREQ, 500),
-        ],
-    ) || !expect(
-        GfxLevel::Auto,
-        &[(SET_SOFT_MAX_BY_FREQ, 0xffff), (SET_SOFT_MIN_BY_FREQ, 0)],
-    ) {
-        return TestResult::Fail("GFXCLK soft-limit protocol");
+    let mut high = vec![running, running_high];
+    high.extend(range(0));
+    high.extend(pin(0, 2600));
+    high.extend(auto(2));
+    high.extend(auto(1));
+    let mut auto_all = vec![running, running_high];
+    auto_all.extend(auto(0));
+    auto_all.extend(auto(2));
+    auto_all.extend(auto(1));
+    let mut low = vec![running, running_high];
+    low.extend(range(0));
+    low.extend(pin(0, 500));
+    low.extend(auto(2));
+    low.extend(auto(1));
+    // UMD entry: DisallowGpo(1), then ULV, then DS_GFXCLK off.
+    let mut standard = vec![running, running_high, (DISALLOW_GPO, 1)];
+    standard.extend([(DISABLE_FEATURES_LOW, 1 << 18), (DISABLE_FEATURES_HIGH, 0)]);
+    standard.extend([(DISABLE_FEATURES_LOW, 1 << 12), (DISABLE_FEATURES_HIGH, 0)]);
+    standard.extend(pin(0, 1825));
+    standard.extend(pin(2, 1000));
+    standard.extend(pin(1, 960));
+    // Profile to profile: no UMD change; peak pins the maxima.
+    let mut peak = vec![running, running_high];
+    for (clk, mhz) in [(0, 2600), (2, 1000), (1, 1200)] {
+        peak.extend(range(clk));
+        peak.extend(pin(clk, mhz));
     }
-    e.io.reject = Some((SET_SOFT_MIN_BY_FREQ, 0xfe));
-    if run(e.set_gfx_level(GfxLevel::Auto)) != Err(Error::Rejected(0xfe))
-        || e.state != State::PowerReady
+    // profile_exit: DS_GFXCLK, ULV back on, GPO allowed, then the saved
+    // level's (`low`) clocks.
+    let mut exit = vec![running, running_high];
+    exit.extend([(ENABLE_FEATURES_LOW, 1 << 12), (ENABLE_FEATURES_HIGH, 0)]);
+    exit.extend([(ENABLE_FEATURES_LOW, 1 << 18), (ENABLE_FEATURES_HIGH, 0)]);
+    exit.push((DISALLOW_GPO, 0));
+    exit.extend(range(0));
+    exit.extend(pin(0, 500));
+    exit.extend(auto(2));
+    exit.extend(auto(1));
+    if !expect(ForcedLevel::High, high.clone(), ForcedLevel::High)
+        || !expect(ForcedLevel::High, vec![], ForcedLevel::High)
+        || !expect(ForcedLevel::Auto, auto_all.clone(), ForcedLevel::Auto)
+        || !expect(ForcedLevel::High, high, ForcedLevel::High)
+        || !expect(ForcedLevel::Low, low, ForcedLevel::Low)
+        || !expect(
+            ForcedLevel::ProfileStandard,
+            standard,
+            ForcedLevel::ProfileStandard,
+        )
+        || !expect(ForcedLevel::ProfilePeak, peak, ForcedLevel::ProfilePeak)
+        || !expect(ForcedLevel::ProfileExit, exit, ForcedLevel::Low)
+        || !expect(
+            ForcedLevel::Manual,
+            vec![running, running_high],
+            ForcedLevel::Manual,
+        )
+        || !expect(ForcedLevel::Auto, auto_all, ForcedLevel::Auto)
     {
-        return TestResult::Fail("rejected soft limit left the owner unusable");
+        return TestResult::Fail("force-level protocol");
+    }
+    // min_sclk / min_mclk move one clock only.
+    e.io.writes.clear();
+    run(e.force_performance_level(ForcedLevel::ProfileMinMclk)).unwrap();
+    let sent = commands(&e.io.writes);
+    if !sent.ends_with(&[range(2)[0], range(2)[1], pin(2, 96)[0], pin(2, 96)[1]])
+        || sent
+            .iter()
+            .any(|(m, a)| *m == SET_SOFT_MIN_BY_FREQ && a >> 16 != 2)
+    {
+        return TestResult::Fail("profile_min_mclk");
+    }
+    // Refusals before any message: profile_exit outside a profile,
+    // perf_determinism.
+    run(e.force_performance_level(ForcedLevel::Auto)).unwrap();
+    e.io.writes.clear();
+    if run(e.force_performance_level(ForcedLevel::ProfileExit)) != Err(Error::Invalid)
+        || run(e.force_performance_level(ForcedLevel::PerfDeterminism)) != Err(Error::Invalid)
+        || !e.io.writes.is_empty()
+    {
+        return TestResult::Fail("invalid level sent messages");
+    }
+    // A refused clock keeps the level and rolls the UMD entry back.
+    e.io.reject = Some((SET_SOFT_MIN_BY_FREQ, 0xfe));
+    if run(e.force_performance_level(ForcedLevel::ProfilePeak)) != Err(Error::Rejected(0xfe))
+        || e.state != State::PowerReady
+        || e.dpm_level != ForcedLevel::Auto
+        || e.umd_features != 0
+        || commands(&e.io.writes).last() != Some(&(DISALLOW_GPO, 0))
+    {
+        return TestResult::Fail("rejected level was fatal or kept the UMD state");
     }
     e.io.reject = None;
     if run(e.running_features()) != Ok(e.io.running) {
@@ -1831,7 +2095,7 @@ fn smu_navi22_gfx_level_follows_smu_v11_soft_limits() -> TestResult {
 }
 kernel_test_in!(
     "drivers/gpu/smu-navi22",
-    smu_navi22_gfx_level_follows_smu_v11_soft_limits
+    smu_navi22_force_level_follows_smu_v11_set_performance_level
 );
 
 /// Opt-in gating bits: `smu_cmn_feature_update_enable_state` (Low then

@@ -161,11 +161,14 @@ kernel_test_in!(
 );
 
 fn workload_profile_mask_constants_are_the_linux_workload_bits() -> TestResult {
-    // 1 << WORKLOAD_PPLIB_FULL_SCREEN_3D_BIT (bit 1 on SMU 11.0.7,
-    // 13.0.0 and 13.0.7 alike); 0 is the idle mask Linux's
-    // smu_bump_power_profile_mode sends with every refcount at zero.
-    if FULLSCREEN_3D_MASK != 0x2 || CLEAR_MASK != 0 {
-        return TestResult::Fail("fullscreen-3D mask is 0x2, clear mask is 0");
+    // smu_bump_power_profile_mode with BOOTUP_DEFAULT referenced for life
+    // and FULLSCREEN_3D taken while GFX is busy, through
+    // smu_cmn_get_backend_workload_mask: DEFAULT_BIT 0 | FULL_SCREEN_3D_BIT 1.
+    // Linux never sends an empty mask.
+    for map in [&SIENNA_CICHLID_WORKLOAD_MAP, &SMU_V13_0_0_WORKLOAD_MAP] {
+        if backend_mask(0b11, map) != GFX_ACTIVE_MASK || backend_mask(0b1, map) != GFX_IDLE_MASK {
+            return TestResult::Fail("active mask is 0x3, idle mask is 0x1");
+        }
     }
     // Linux GFX_PROFILE_IDLE_TIMEOUT is 1 s.
     if IDLE_TIMEOUT_MS != 1000 {
@@ -176,4 +179,76 @@ fn workload_profile_mask_constants_are_the_linux_workload_bits() -> TestResult {
 kernel_test_in!(
     "drivers/gpu/amdgpu/workload-profile",
     workload_profile_mask_constants_are_the_linux_workload_bits
+);
+
+/// smu_init_power_profile / smu_switch_power_profile /
+/// smu_set_power_profile_mode refcounts: the mask always carries the user
+/// profile, FULLSCREEN_3D comes and goes with GFX use, and a send happens
+/// only on a change.
+fn workload_profile_refcounts_follow_smu_bump_power_profile_mode() -> TestResult {
+    let mut refs = ProfileRefs::new();
+    // Init bump: BOOTUP_DEFAULT, never sent yet.
+    if refs.user() != PowerProfile::BootupDefault || refs.pending() != Some(0b1) {
+        return TestResult::Fail("init mask");
+    }
+    refs.applied(0b1);
+    if refs.pending().is_some() {
+        return TestResult::Fail("unchanged mask re-sent");
+    }
+    // GFX busy: DEFAULT|3D, idle: back to DEFAULT, never empty.
+    refs.get(PowerProfile::Fullscreen3d);
+    if refs.pending() != Some(0b11)
+        || backend_mask(0b11, &SIENNA_CICHLID_WORKLOAD_MAP) != GFX_ACTIVE_MASK
+    {
+        return TestResult::Fail("busy mask");
+    }
+    refs.applied(0b11);
+    refs.put(PowerProfile::Fullscreen3d);
+    if refs.pending() != Some(0b1) {
+        return TestResult::Fail("idle mask");
+    }
+    refs.applied(0b1);
+    // Saturating put (Linux checks the refcount before decrementing).
+    refs.put(PowerProfile::Fullscreen3d);
+    if refs.mask() != 0b1 {
+        return TestResult::Fail("put below zero");
+    }
+    // A user profile replaces BOOTUP_DEFAULT; GFX use still adds 3D.
+    let old = refs.select_user(PowerProfile::Compute);
+    refs.get(PowerProfile::Fullscreen3d);
+    if old != PowerProfile::BootupDefault
+        || refs.mask() != (1 << 5 | 1 << 1)
+        || backend_mask(refs.mask(), &SIENNA_CICHLID_WORKLOAD_MAP) != 0b10_0010
+    {
+        return TestResult::Fail("user profile plus GFX hint");
+    }
+    // A failed selection restores the previous user profile's reference.
+    let old = refs.select_user(PowerProfile::Vr);
+    refs.restore_user(PowerProfile::Vr, old);
+    if refs.user() != PowerProfile::Compute || refs.mask() != (1 << 5 | 1 << 1) {
+        return TestResult::Fail("failed selection rollback");
+    }
+    // CUSTOM forces a send even when the mask is unchanged.
+    refs.applied(refs.mask());
+    refs.forget_applied();
+    if refs.pending() != Some(refs.mask()) {
+        return TestResult::Fail("custom re-send");
+    }
+    // Profiles a map lacks are dropped (Sienna has no WINDOW3D).
+    if backend_mask(1 << 7 | 1, &SIENNA_CICHLID_WORKLOAD_MAP) != 1
+        || backend_mask(1 << 7 | 1, &SMU_V13_0_0_WORKLOAD_MAP) != 0x81
+    {
+        return TestResult::Fail("unmapped profile");
+    }
+    if PowerProfile::from_index(6) != Some(PowerProfile::Custom)
+        || PowerProfile::from_index(10).is_some()
+        || PowerProfile::Fullscreen3d.name() != "3D_FULL_SCREEN"
+    {
+        return TestResult::Fail("profile ids and names");
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "drivers/gpu/amdgpu/workload-profile",
+    workload_profile_refcounts_follow_smu_bump_power_profile_mode
 );

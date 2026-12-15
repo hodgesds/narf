@@ -3402,15 +3402,15 @@ impl ColdBoot {
             .as_ref()
             .and_then(crate::amdgpu_navi22_power_saving::Retained::applied)
     }
-    /// `power_dpm_force_performance_level` on GFXCLK.
-    pub(crate) async fn set_gfx_level(
+    /// `power_dpm_force_performance_level`.
+    pub(crate) async fn force_performance_level(
         &mut self,
-        level: crate::amdgpu_smu_navi22::GfxLevel,
+        level: crate::amdgpu_dpm_level::ForcedLevel,
     ) -> Result<(), Error> {
         let mut slot = smu::lock().await;
         slot.as_mut()
             .ok_or(Error::Invalid)?
-            .set_gfx_level(level)
+            .force_performance_level(level)
             .await
             .map_err(Error::Smu)
     }

@@ -488,19 +488,19 @@ impl Submitter {
         }
     }
     /// Linux `amdgpu_gfx_profile_ring_begin_use` on the GFX ring: the
-    /// first submission of a busy period sends
-    /// `SetWorkloadMask(FULLSCREEN_3D_MASK)` and spawns the idle watch;
+    /// first submission of a busy period takes the FULLSCREEN_3D profile
+    /// reference (`SetWorkloadMask` of DEFAULT|3D) and spawns the idle watch;
     /// later submissions only bump the generation. A failed send rolls
     /// the period back so the next submission retries; the submission
     /// itself is never failed by a hint. Runs before admission, holding
     /// no lock, so the mailbox transaction can never stall the submit
     /// path's owners.
     async fn begin_gfx_workload(&self) {
-        use crate::amdgpu_workload_profile::{BeginUse, FULLSCREEN_3D_MASK};
+        use crate::amdgpu_workload_profile::BeginUse;
         if self.workload.lock().begin_use(narf_time::monotonic_ns()) != BeginUse::SendAndWatch {
             return;
         }
-        match send_workload_mask(FULLSCREEN_3D_MASK).await {
+        match switch_gfx_profile(true).await {
             Ok(()) => {
                 narf_scheduler::spawn(workload_idle_watch(self.epoch));
             }
@@ -1103,30 +1103,33 @@ pub(crate) async fn reset_queue(
     true
 }
 
-/// One `SetWorkloadMask` transaction on the installed Navi22 SMU.
-/// `Invalid` when no SMU is installed — Raphael's graphics
-/// coordinator shares this submitter and has no SMU 11.0.7 mailbox —
-/// so the caller treats it as a skipped send, not a device error.
-async fn send_workload_mask(mask: u32) -> Result<(), crate::amdgpu_smu_navi22::Error> {
+/// `amdgpu_dpm_switch_power_profile(FULLSCREEN3D, enable)` on the
+/// installed Navi22 SMU. `Invalid` when no SMU is installed — Raphael's
+/// graphics coordinator shares this submitter and has no SMU 11.0.7
+/// mailbox — so the caller treats it as a skipped send, not a device error.
+async fn switch_gfx_profile(enable: bool) -> Result<(), crate::amdgpu_smu_navi22::Error> {
     let mut slot = crate::amdgpu_smu_navi22::lock().await;
     let smu = slot
         .as_mut()
         .ok_or(crate::amdgpu_smu_navi22::Error::Invalid)?;
-    smu.set_workload_mask(mask).await
+    smu.switch_power_profile(
+        crate::amdgpu_workload_profile::PowerProfile::Fullscreen3d,
+        enable,
+    )
+    .await
 }
 
 /// Linux `amdgpu_gfx_profile_idle_work_handler`: after
-/// `IDLE_TIMEOUT_MS` with no new GFX submission, clear the mask; a
-/// submission racing the clear re-sets it and the watch keeps running.
+/// `IDLE_TIMEOUT_MS` with no new GFX submission, drop the FULLSCREEN_3D
+/// reference (back to the user profile's mask, never an empty one); a
+/// submission racing the drop retakes it and the watch keeps running.
 /// A failed clear send retries after another timeout instead of
 /// dropping the period — the state machine still mirrors PMFW.
 /// Exits when the mask is clear or the submitter is gone (recovery).
 /// The submitter is re-fetched for every state-machine step and never
 /// held across an await, so the watch future stays `'static`.
 async fn workload_idle_watch(epoch: u64) {
-    use crate::amdgpu_workload_profile::{
-        ClearOutcome, ClearStep, CLEAR_MASK, FULLSCREEN_3D_MASK, IDLE_TIMEOUT_NS,
-    };
+    use crate::amdgpu_workload_profile::{ClearOutcome, ClearStep, IDLE_TIMEOUT_NS};
     let mut delay_ns = IDLE_TIMEOUT_NS;
     loop {
         narf_time::SleepUntil::new(narf_time::Deadline::after_ns(delay_ns).as_instant()).await;
@@ -1148,7 +1151,7 @@ async fn workload_idle_watch(epoch: u64) {
             ClearStep::Send(generation) => generation,
         };
         drop(submitter);
-        match send_workload_mask(CLEAR_MASK).await {
+        match switch_gfx_profile(false).await {
             Ok(()) => {
                 let Some(submitter) = current(epoch) else {
                     return;
@@ -1160,7 +1163,7 @@ async fn workload_idle_watch(epoch: u64) {
                         drop(submitter);
                         // A submission raced the clear: re-set the mask,
                         // then keep watching for the next idle second.
-                        if send_workload_mask(FULLSCREEN_3D_MASK).await.is_err() {
+                        if switch_gfx_profile(true).await.is_err() {
                             // PMFW kept the clear but never got the mask
                             // back; roll the period back so the next
                             // submission re-sends it, and stop watching.

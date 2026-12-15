@@ -331,6 +331,8 @@ pub mod amdgpu_dp_tunnel;
 #[cfg(feature = "amdgpu")]
 pub mod amdgpu_dpm;
 #[cfg(feature = "amdgpu")]
+pub mod amdgpu_dpm_level;
+#[cfg(feature = "amdgpu")]
 pub mod amdgpu_dsc;
 #[cfg(feature = "amdgpu")]
 pub mod amdgpu_mst_dsc;
@@ -508,6 +510,8 @@ pub use amdgpu_rdna2_modeset as amdgpu_navi22_modeset;
 mod amdgpu_navi22_modeset_model;
 #[cfg(feature = "amdgpu")]
 pub mod amdgpu_navi22_plane;
+#[cfg(feature = "amdgpu")]
+pub mod amdgpu_navi22_power_profile;
 #[path = "amdgpu_navi22_platform.rs"]
 #[cfg(feature = "amdgpu")]
 pub mod amdgpu_rdna2_platform;
