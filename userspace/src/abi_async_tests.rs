@@ -2329,6 +2329,80 @@ kernel_test_in!(
     smoke_abi_fsnotify_filter_follows_watch_lifetime
 );
 
+/// Dispatch finds an instance's watches through its path index, so the index
+/// must answer exactly what a scan of every watch did. One write reaches a
+/// file watch and its directory's watch in the same instance, in descriptor
+/// order, the directory's naming the child. A removed watch stops receiving;
+/// the path re-added gets a fresh descriptor that does receive, and adding it
+/// once more returns that descriptor. A rename reaches both watches the same
+/// way.
+#[cfg(feature = "kernel-test")]
+fn smoke_abi_fsnotify_object_and_parent_watch_index() -> TestResult {
+    with_memfs("/inoidx", "inoidx", &[("f", b"....")], || {
+        let mask = IN_MODIFY | IN_MOVED_FROM;
+        let (ifd, dir_wd) = watch(b"/inoidx\0", mask)?;
+        let add = |path: &[u8]| match call(
+            Syscall::InotifyAddWatch.raw(),
+            a2(ifd, path.as_ptr() as u64, mask),
+        ) {
+            Some(wd) if wd >= 1 => Ok(wd as i32),
+            _ => Err("inotify_add_watch failed"),
+        };
+        let modified = || -> Result<alloc::vec::Vec<(i32, alloc::string::String)>, &'static str> {
+            let fd = match call_open(c"/inoidx/f".as_ptr() as u64, O_WRONLY) {
+                Some(fd) if fd >= 0 => fd as u64,
+                _ => return Err("open for write failed"),
+            };
+            let wrote = call(Syscall::Write.raw(), a2(fd, b"XY".as_ptr() as u64, 2));
+            let _ = call(Syscall::Close.raw(), a0(fd));
+            if wrote != Some(2) {
+                return Err("write failed");
+            }
+            Ok(read_events(ifd)
+                .into_iter()
+                .filter(|e| e.mask & IN_MODIFY as u32 != 0)
+                .map(|e| (e.wd, e.name))
+                .collect())
+        };
+        let file_wd = add(b"/inoidx/f\0")?;
+        if modified()? != [(dir_wd, "f".into()), (file_wd, "".into())] {
+            return Err("a write missed the file or its directory watch, or reordered them");
+        }
+        if call(Syscall::InotifyRmWatch.raw(), a2(ifd, file_wd as u64, 0)) != Some(0) {
+            return Err("inotify_rm_watch failed");
+        }
+        if modified()? != [(dir_wd, "f".into())] {
+            return Err("a removed watch still received");
+        }
+        let again = add(b"/inoidx/f\0")?;
+        if again == file_wd || modified()? != [(dir_wd, "f".into()), (again, "".into())] {
+            return Err("a re-added watch did not receive under its new descriptor");
+        }
+        if add(b"/inoidx/f\0")? != again {
+            return Err("adding a watched path again did not return its descriptor");
+        }
+        if call_rename(c"/inoidx/f".as_ptr() as u64, c"/inoidx/g".as_ptr() as u64).unwrap_or(-1) < 0
+        {
+            return Err("rename failed");
+        }
+        let moved: alloc::vec::Vec<(i32, alloc::string::String)> = read_events(ifd)
+            .into_iter()
+            .filter(|e| e.mask & IN_MOVED_FROM as u32 != 0)
+            .map(|e| (e.wd, e.name))
+            .collect();
+        let _ = call(Syscall::Close.raw(), a0(ifd));
+        if moved != [(dir_wd, "f".into()), (again, "".into())] {
+            return Err("a rename missed the file or its directory watch");
+        }
+        Ok(())
+    })
+}
+#[cfg(feature = "kernel-test")]
+kernel_test_in!(
+    "syscall_abi/fsnotify_fast",
+    smoke_abi_fsnotify_object_and_parent_watch_index
+);
+
 /// A kernel-side `cgroup.events` transition must traverse the same inotify
 /// queue that systemd reads.  Unlike an ordinary file write, moving a task
 /// into or out of a cgroup has no syscall write path on which to emit
