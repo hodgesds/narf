@@ -83,9 +83,9 @@ pub mod iface_module;
 pub use iface::Mt76Iface;
 #[cfg(feature = "builtin")]
 pub use mt7921::{
-    firmware_blobs_for, l1_remap, name_for, probe, Mt7921Device, ProbeError, ALL_DEV_IDS,
-    ITTIM_VENDOR, MTK_DEV_MT7920, MTK_DEV_MT7921, MTK_DEV_MT7921_ALT, MTK_DEV_MT7922,
-    MTK_DEV_MT7961, MTK_VENDOR,
+    firmware_blobs_for, is_mt7925_did, l1_remap, name_for, probe, Mt7921Device, ProbeError,
+    ALL_DEV_IDS, ITTIM_VENDOR, MTK_DEV_MT7920, MTK_DEV_MT7921, MTK_DEV_MT7921_ALT, MTK_DEV_MT7922,
+    MTK_DEV_MT7925, MTK_DEV_MT7925_ALT, MTK_DEV_MT7961, MTK_VENDOR,
 };
 
 narf_driver! {
@@ -94,7 +94,7 @@ narf_driver! {
         version: "0.1.0",
         license: "GPL-2.0-or-later",
         author: "narf",
-        description: "MediaTek CONNAC2 Wi-Fi (MT7921/MT7922/MT7961/MT7920)",
+        description: "MediaTek CONNAC2/CONNAC3 Wi-Fi (MT7921/MT7922/MT7961/MT7920/MT7925)",
         target_domain: "net",
         required_caps: "BusDevice:Write,NetIface:Write,DmaBuffer:Write,Firmware:Read",
     },

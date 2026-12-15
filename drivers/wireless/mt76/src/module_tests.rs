@@ -44,3 +44,26 @@ kernel_test_in!(
     "drivers/wireless/mt7921/module",
     smoke_mt76_wifi_v2_family_registered
 );
+
+/// Census pin (#3828): both MT7925 PCI ids — canonical `14c3:7925`
+/// and the alternate SKU `14c3:0717` — are claimed, classify as
+/// CONNAC3, and are nameable from the crate root like every other
+/// supported id (the root re-export previously omitted them).
+fn smoke_mt76_mt7925_ids_claimed() -> TestResult {
+    if crate::MTK_VENDOR != 0x14c3
+        || crate::MTK_DEV_MT7925 != 0x7925
+        || crate::MTK_DEV_MT7925_ALT != 0x0717
+        || !crate::ALL_DEV_IDS.contains(&crate::MTK_DEV_MT7925)
+        || !crate::ALL_DEV_IDS.contains(&crate::MTK_DEV_MT7925_ALT)
+        || !crate::is_mt7925_did(crate::MTK_DEV_MT7925)
+        || !crate::is_mt7925_did(crate::MTK_DEV_MT7925_ALT)
+        || crate::is_mt7925_did(crate::MTK_DEV_MT7922)
+    {
+        return TestResult::Fail("MT7925 PCI ids not claimed/classified");
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "drivers/wireless/mt7921/module",
+    smoke_mt76_mt7925_ids_claimed
+);
