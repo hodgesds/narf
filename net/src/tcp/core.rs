@@ -306,6 +306,18 @@ pub struct Tcb {
     pub flightsize: u32,
     /// Sender-side SACK scoreboard.
     pub scoreboard: SenderScoreboard,
+    /// RACK loss-detection state (RFC 8985 §6; Linux `struct tcp_rack`).
+    pub rack: super::rack::Rack,
+    /// Cycles at which the RACK reordering window expires and the head
+    /// segment may be declared lost (`tcp_rack_set_timer`). 0 = none.
+    pub rack_deadline_cycles: u64,
+    /// Cycles at which the Tail Loss Probe PTO expires (RFC 8985 §7;
+    /// Linux `icsk->icsk_pacing_timer`'s loss-probe use). 0 = none.
+    pub tlp_deadline_cycles: u64,
+    /// Loss probes sent since the last cumulative ACK (Linux
+    /// `icsk_probes_out`); RFC 8985 §7.3 bounds probing before the
+    /// RTO, here to two probes per flight.
+    pub tlp_probes_out: u8,
     /// Receiver-side SACK book.
     pub sack_book: SackBook,
 
@@ -872,6 +884,8 @@ impl Tcb {
         };
         if !self.retx_queue.is_empty() {
             at(self.retx_deadline_cycles);
+            at(self.rack_deadline_cycles);
+            at(self.tlp_deadline_cycles);
         }
         at(self.delayed_ack_deadline_cycles);
         at(self.persist_deadline_cycles);
@@ -1013,6 +1027,10 @@ impl Tcb {
             cc: default_cc(),
             flightsize: 0,
             scoreboard: SenderScoreboard::new(),
+            rack: super::rack::Rack::new(),
+            rack_deadline_cycles: 0,
+            tlp_deadline_cycles: 0,
+            tlp_probes_out: 0,
             sack_book: SackBook::new(),
             opts: OptionsState::new(),
             delayed_ack_deadline_cycles: 0,
@@ -3853,7 +3871,12 @@ fn queue_retransmit(t: &mut Tcb, seq: u32, seq_len: u32, flags: u8) {
 /// buffer head put the wrong data under that sequence number — the receiver
 /// would store corrupted bytes — or sent a segment larger than the MSS.
 fn retransmit_head(t: &Tcb) -> (u32, Vec<u8>, u8) {
-    let seq = t.snd_una;
+    retransmit_at(t, t.snd_una)
+}
+
+/// [`retransmit_head`] at an arbitrary unacknowledged sequence number
+/// (the Tail Loss Probe resends the tail segment, RFC 8985 §7.3).
+fn retransmit_at(t: &Tcb, seq: u32) -> (u32, Vec<u8>, u8) {
     let off = seq.wrapping_sub(t.send_buf.unacked_head_seq) as usize;
     let (a, b) = t.send_buf.full_slices();
     let avail = (a.len() + b.len()).saturating_sub(off);
@@ -3878,12 +3901,163 @@ fn retransmit_head(t: &Tcb) -> (u32, Vec<u8>, u8) {
 fn arm_retransmit_timer(t: &mut Tcb) {
     if t.retx_queue.is_empty() {
         t.retx_deadline_cycles = 0;
+        t.rack_deadline_cycles = 0;
+        t.tlp_deadline_cycles = 0;
         return;
     }
     let rto = t.rtt.current_rto();
     let now = narf_scheduler::narf_time::now_cycles();
     t.retx_deadline_cycles = now.wrapping_add(narf_scheduler::narf_time::ns_to_cycles(rto));
+    schedule_loss_probe(t);
     t.tcp_timer_reduce();
+}
+
+/// A retransmit-queue segment's transmit time in monotonic ns, derived
+/// from its cycle stamp so RACK (RFC 8985, time-based) and the RTT
+/// estimator share the one timestamp the queue already keeps.
+fn seg_xmit_ns(sent_at_cycles: u64, now_cycles: u64, now_ns: u64) -> u64 {
+    now_ns.saturating_sub(narf_scheduler::narf_time::cycles_to_ns(
+        now_cycles.wrapping_sub(sent_at_cycles),
+    ))
+}
+
+/// RFC 8985 §7.2 / Linux `tcp_schedule_loss_probe`: (re)start the Tail
+/// Loss Probe PTO after new data is sent or cumulatively ACKed — the
+/// two events that (re)arm the retransmit timer here — unless already
+/// in fast/RTO recovery or segments are SACKed, when ACK feedback is
+/// already flowing and RACK/dupack detection owns loss recovery. The
+/// PTO is capped at the RTO expiration: a probe that would fire at or
+/// after the RTO is not scheduled, the RTO itself is the backstop.
+fn schedule_loss_probe(t: &mut Tcb) {
+    t.tlp_deadline_cycles = 0;
+    if t.retx_queue.is_empty()
+        || t.flightsize == 0
+        || t.cong.in_recovery
+        || t.rto_count > 0
+        || !t.scoreboard.blocks.is_empty()
+        || t.tlp_probes_out >= 2
+        || !t.rtt.valid
+    {
+        return;
+    }
+    let flight_segments = t.retx_queue.len().min(u32::MAX as usize) as u32;
+    let pto = super::rack::tlp_pto_ns(t.rtt.srtt_ns, flight_segments, DELAYED_ACK_NS);
+    if pto >= t.rtt.current_rto() {
+        return;
+    }
+    let now = narf_scheduler::narf_time::now_cycles();
+    t.tlp_deadline_cycles = now.wrapping_add(narf_scheduler::narf_time::ns_to_cycles(pto));
+}
+
+/// Arm the RACK timer (`tcp_rack_set_timer`) when the head segment was
+/// sent before the most recently ACKed/SACKed segment but the
+/// reordering window has not yet elapsed; clear it otherwise. Called
+/// after every ACK/SACK that advances RACK state.
+fn arm_rack_timer(t: &mut Tcb, now_cycles: u64, now_ns: u64) {
+    t.rack_deadline_cycles = 0;
+    let Some(head) = t.retx_queue.front() else {
+        return;
+    };
+    if t.scoreboard.is_sacked(t.snd_una) || t.rtt.min_rtt_ns == 0 {
+        return;
+    }
+    if seg_xmit_ns(head.sent_at_cycles, now_cycles, now_ns) >= t.rack.xmit_time_ns {
+        return;
+    }
+    if let Some(deadline_ns) = t.rack.loss_deadline_ns(t.rtt.min_rtt_ns) {
+        // `is_lost` needs strictly past the deadline.
+        let wait_ns = deadline_ns.saturating_add(1).saturating_sub(now_ns);
+        t.rack_deadline_cycles =
+            now_cycles.wrapping_add(narf_scheduler::narf_time::ns_to_cycles(wait_ns.max(1)));
+        t.tcp_timer_reduce();
+    }
+}
+
+/// Is the head of the unacknowledged range RACK-lost now (RFC 8985
+/// §6.2 step 2, Linux `tcp_rack_mark_lost` for the head segment — the
+/// one `fast_retransmit` resends; later lost segments are caught on
+/// the next ACK/timer round as they become the head)?
+fn rack_head_lost(t: &Tcb, now_cycles: u64, now_ns: u64) -> bool {
+    if t.rtt.min_rtt_ns == 0 || t.scoreboard.is_sacked(t.snd_una) {
+        return false;
+    }
+    match t.retx_queue.front() {
+        Some(head) => t.rack.is_lost(
+            seg_xmit_ns(head.sent_at_cycles, now_cycles, now_ns),
+            now_ns,
+            t.rtt.min_rtt_ns,
+        ),
+        None => false,
+    }
+}
+
+/// Enter fast recovery for a RACK-declared loss, as dupack detection
+/// does (Linux `tcp_fastretrans_alert` from `tcp_rack_mark_lost`):
+/// one cwnd reduction per recovery episode, then resend the head.
+fn rack_enter_loss(arc: &Arc<IrqSafeSpinLock<Tcb>>) {
+    {
+        let mut t = arc.lock();
+        t.rack_deadline_cycles = 0;
+        t.tlp_deadline_cycles = 0;
+        if !t.cong.in_recovery {
+            let now = narf_scheduler::narf_time::now_cycles();
+            let cpm = narf_scheduler::narf_time::ns_to_cycles(1_000_000).max(1);
+            let nxt = t.snd_nxt;
+            let tcb: &mut Tcb = &mut t;
+            tcb.cc.on_loss(
+                &mut tcb.cong,
+                LossEvent::FastRetransmit {
+                    snd_nxt: nxt,
+                    now_cycles: now,
+                    cycles_per_ms: cpm,
+                },
+            );
+        }
+    }
+    fast_retransmit(arc);
+}
+
+/// The RACK and Tail Loss Probe timers, run from the connection timer
+/// ahead of the RTO so a loss they declare is recovered by fast
+/// retransmit rather than timeout.
+fn tick_rack_tlp(arc: &Arc<IrqSafeSpinLock<Tcb>>) {
+    let now_cycles = narf_scheduler::narf_time::now_cycles();
+    let (rack_due, tlp_due) = {
+        let t = arc.lock();
+        (
+            t.rack_deadline_cycles != 0 && now_cycles >= t.rack_deadline_cycles,
+            t.tlp_deadline_cycles != 0 && now_cycles >= t.tlp_deadline_cycles,
+        )
+    };
+    if rack_due {
+        let now_ns = narf_scheduler::narf_time::monotonic_ns();
+        let lost = rack_head_lost(&arc.lock(), now_cycles, now_ns);
+        if lost {
+            rack_enter_loss(arc);
+            return;
+        }
+        arc.lock().rack_deadline_cycles = 0;
+    }
+    if tlp_due {
+        let eligible = {
+            let mut t = arc.lock();
+            t.tlp_deadline_cycles = 0;
+            let eligible = super::rack::tlp_probe_eligible(t.flightsize, t.cong.in_recovery, true)
+                && t.rto_count == 0
+                && t.scoreboard.blocks.is_empty();
+            if eligible {
+                t.tlp_probes_out = t.tlp_probes_out.saturating_add(1);
+            }
+            eligible
+        };
+        if eligible {
+            // RFC 8985 §7.3: probe with a retransmission of the last
+            // segment (new data, when the sender has it cwnd-blocked,
+            // is not sent here — the probe still elicits the ACK/SACK
+            // RACK needs). The RTO deadline is left as armed.
+            retransmit_tail(arc);
+        }
+    }
 }
 
 /// Linux `tcp_write_err` (net/ipv4/tcp_timer.c): a timed-out connection
@@ -3904,6 +4078,7 @@ pub fn tick_retransmit(arc: &Arc<IrqSafeSpinLock<Tcb>>) {
         let t = arc.lock();
         t.retx_deadline_cycles != 0 && now >= t.retx_deadline_cycles && !t.retx_queue.is_empty()
     };
+    tick_rack_tlp(arc);
     if do_fire {
         fire_retransmit(arc);
     }
@@ -3953,6 +4128,11 @@ fn fire_retransmit(arc: &Arc<IrqSafeSpinLock<Tcb>>) {
                 let tcb: &mut Tcb = &mut t;
                 tcb.cc.on_rto(&mut tcb.cong, flight, now, cpm);
             }
+            // RTO recovery entry clears RACK/TLP state (RFC 8985
+            // §6.1/§7.1; Linux `tcp_rack_reset`).
+            t.rack.reset();
+            t.rack_deadline_cycles = 0;
+            t.tlp_deadline_cycles = 0;
             // Mark every outstanding segment as retransmitted —
             // Karn's algorithm.
             for s in t.retx_queue.iter_mut() {
@@ -5954,6 +6134,9 @@ fn handle_ack(
     }
     // Cumulative ACK math.
     let mut acked_tstamps = Vec::new();
+    // Segments this ACK/SACK newly acknowledges, for RACK advance
+    // (RFC 8985 §6.2 step 1): (transmit time ns, end sequence).
+    let mut rack_acked: Vec<(u64, u32)> = Vec::new();
     if seq_lt(t.snd_una, ack) && seq_leq(ack, snd_max) {
         let acked = ack.wrapping_sub(t.snd_una);
         let prior_snd_una = t.snd_una;
@@ -5979,8 +6162,10 @@ fn handle_ack(
         // release every fully ACKed record, not just a run at the front.
         let mut sample = None;
         let mut released = 0u32;
+        let now_ns = narf_scheduler::narf_time::monotonic_ns();
         t.retx_queue.retain(|f| {
             if seq_leq(f.end_seq(), ack) {
+                rack_acked.push((seg_xmit_ns(f.sent_at_cycles, now, now_ns), f.end_seq()));
                 released = released.saturating_add(f.len);
                 if !f.retransmitted && sample.is_none() {
                     sample = Some(f.sent_at_cycles);
@@ -6021,6 +6206,7 @@ fn handle_ack(
             }
         }
         t.rto_count = 0;
+        t.tlp_probes_out = 0;
         t.keepalive_probes_sent = 0;
         t.last_progress_cycles = now;
         t.tcp_timer_reduce();
@@ -6059,11 +6245,53 @@ fn handle_ack(
     }
     // Apply incoming SACK option to the scoreboard.
     let sack_blocks: Vec<SackBlock> = parsed.sack_iter().collect();
-    if !sack_blocks.is_empty() {
+    if !sack_blocks.is_empty() && ack_in_range {
         t.scoreboard.update_from(&sack_blocks);
+        // SACKed segments advance RACK exactly as cumulatively ACKed
+        // ones do (RFC 8985 §6.2: "ACKed or SACKed").
+        let now_cycles = narf_scheduler::narf_time::now_cycles();
+        let now_ns = narf_scheduler::narf_time::monotonic_ns();
+        for f in t.retx_queue.iter() {
+            let sacked = sack_blocks
+                .iter()
+                .any(|b| seq_geq(f.seq, b.left) && seq_leq(f.end_seq(), b.right));
+            if sacked {
+                rack_acked.push((
+                    seg_xmit_ns(f.sent_at_cycles, now_cycles, now_ns),
+                    f.end_seq(),
+                ));
+            }
+        }
     }
+    // RACK (RFC 8985 §6.2): advance on the newly ACKed/SACKed
+    // segments, then declare the head lost if it was sent earlier
+    // and the reordering window has elapsed; otherwise arm the RACK
+    // timer for when it may become lost.
+    let rack_lost = if rack_acked.is_empty() {
+        false
+    } else {
+        let now_ns = narf_scheduler::narf_time::monotonic_ns();
+        for (xmit_ns, end_seq) in &rack_acked {
+            t.rack.on_ack(*xmit_ns, *end_seq, now_ns);
+        }
+        let now_cycles = narf_scheduler::narf_time::now_cycles();
+        if rack_head_lost(&t, now_cycles, now_ns) {
+            true
+        } else {
+            arm_rack_timer(&mut t, now_cycles, now_ns);
+            false
+        }
+    };
     let writable_after = t.user_can_write();
     drop(t);
+    if rack_lost {
+        super::tstamp::report_acked(acked_tstamps);
+        if !writable_before && writable_after {
+            crate::readiness::notify(id as u64);
+        }
+        rack_enter_loss(arc);
+        return;
+    }
     super::tstamp::report_acked(acked_tstamps);
     if !writable_before && writable_after {
         crate::readiness::notify(id as u64);
@@ -6093,12 +6321,41 @@ pub(crate) fn may_update_send_window(
 fn fast_retransmit(arc: &Arc<IrqSafeSpinLock<Tcb>>) {
     // Retransmit the head of the unacknowledged range unless the peer
     // already SACKed it. This is the RFC 6675 selective-retx path.
-    let (seq, payload, fin, window, ack, opt_bytes) = {
-        let mut t = arc.lock();
+    let seq = {
+        let t = arc.lock();
         if t.retx_queue.is_empty() || t.scoreboard.is_sacked(t.snd_una) {
             return;
         }
-        let (seq, payload, fin) = retransmit_head(&t);
+        t.snd_una
+    };
+    resend_segment(arc, seq);
+}
+
+/// Tail Loss Probe (RFC 8985 §7.3): retransmit the last segment in
+/// flight to elicit an ACK/SACK, instead of waiting for the RTO.
+fn retransmit_tail(arc: &Arc<IrqSafeSpinLock<Tcb>>) {
+    let seq = {
+        let t = arc.lock();
+        if t.retx_queue.is_empty() || t.flightsize == 0 {
+            return;
+        }
+        // Start of the last MSS of the unacknowledged range.
+        let tail = t.snd_high.wrapping_sub(send_mss(&t).min(t.flightsize));
+        if seq_lt(tail, t.snd_una) {
+            t.snd_una
+        } else {
+            tail
+        }
+    };
+    resend_segment(arc, seq);
+}
+
+/// Resend one MSS at `seq` (fast retransmit / RACK loss / TLP probe),
+/// marking the covered records retransmitted for Karn's algorithm.
+fn resend_segment(arc: &Arc<IrqSafeSpinLock<Tcb>>, seq: u32) {
+    let (seq, payload, fin, window, ack, opt_bytes) = {
+        let mut t = arc.lock();
+        let (seq, payload, fin) = retransmit_at(&t, seq);
         let blocks: Vec<SackBlock> = t.sack_book.blocks().to_vec();
         let opts = encode_data_options(&t.opts, tsval_now(), &blocks);
         let window = effective_advertised_window(&mut t);

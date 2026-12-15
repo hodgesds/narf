@@ -106,6 +106,7 @@ impl RttEstimator {
             rto_ns: RTO_INITIAL_NS,
             valid: false,
             backoff_count: 0,
+            min_rtt_ns: 0,
         }
     }
 
@@ -120,6 +121,9 @@ impl RttEstimator {
     /// and `rto_ns` per RFC 6298 §2. Resets the back-off counter
     /// because a successful ACK arrived.
     pub fn sample(&mut self, rtt_ns: u64) {
+        if self.min_rtt_ns == 0 || rtt_ns < self.min_rtt_ns {
+            self.min_rtt_ns = rtt_ns;
+        }
         if !self.valid {
             // RFC 6298 §2.2: first measurement.
             self.srtt_ns = rtt_ns;
@@ -239,6 +243,17 @@ mod tests {
         narf_kernel_test::TestResult::Pass
     }
     narf_kernel_test::kernel_test_in!("net/tcp/retransmit", second_sample_smooths_srtt);
+
+    fn min_rtt_tracks_smallest_sample() -> narf_kernel_test::TestResult {
+        let mut e = RttEstimator::new();
+        narf_kernel_test::kt_assert_eq!(e.min_rtt_ns, 0);
+        e.sample(100_000_000);
+        e.sample(50_000_000);
+        e.sample(80_000_000);
+        narf_kernel_test::kt_assert_eq!(e.min_rtt_ns, 50_000_000);
+        narf_kernel_test::TestResult::Pass
+    }
+    narf_kernel_test::kernel_test_in!("net/tcp/retransmit", min_rtt_tracks_smallest_sample);
 
     fn rto_clamp_min_and_max() -> narf_kernel_test::TestResult {
         let mut e = RttEstimator::new();

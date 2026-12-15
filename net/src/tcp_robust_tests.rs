@@ -2887,3 +2887,57 @@ kernel_test_in!(
     "net/txpool-neigh",
     smoke_txpool_unresolved_neighbour_returns_pool_buffer
 );
+
+/// RACK wiring (RFC 8985 §6): with a later segment ACKed/SACKed and
+/// the reordering window elapsed, the RACK timer declares the head
+/// lost and enters fast recovery — no dupack count, no RTO. The
+/// Tail Loss Probe timer (§7) retransmits the tail without entering
+/// recovery. Deadlines are forced due; the state is the state
+/// `handle_ack`'s RACK advance produces.
+fn smoke_rack_timer_and_tlp_probe_retransmit() -> TestResult {
+    let local = [10, 79, 0, 1];
+    let peer = reset("racktlp", local);
+    let id = established(local, 40_200, peer, 80);
+    let Some(arc) = lookup_tcb(id) else {
+        return TestResult::Fail("connection vanished");
+    };
+    let _ = __with_tcb_mut(id, |t| {
+        t.snd_wnd = 65_535;
+        t.cong.cwnd = 1 << 20;
+        t.nagle_enabled = false;
+        t.rtt.sample(10_000_000);
+    });
+    if send(id, &pattern(3000)) != Ok(3000) {
+        return TestResult::Fail("the data was not sent");
+    }
+    let _ = drain();
+    // TLP first: probe due, not in recovery.
+    let _ = __with_tcb_mut(id, |t| {
+        t.retx_deadline_cycles = u64::MAX;
+        t.tlp_deadline_cycles = 1;
+    });
+    tick_retransmit(&arc);
+    let probe = __with_tcb(id, |t| {
+        (t.total_retrans, t.tlp_probes_out, t.cong.in_recovery)
+    });
+    let probe_frames = drain().iter().filter(|f| frame_payload_len(f) > 0).count();
+    if probe != Some((1, 1, false)) || probe_frames != 1 {
+        return TestResult::Fail("TLP probe did not retransmit the tail once");
+    }
+    // RACK: a later segment was ACKed long ago (ack_time 0), the head
+    // was sent before it, min_rtt is 10 ms so reo_wnd has elapsed.
+    let _ = __with_tcb_mut(id, |t| {
+        t.retx_deadline_cycles = u64::MAX;
+        t.tlp_deadline_cycles = 0;
+        t.rack.on_ack(u64::MAX / 2, t.snd_high, 0);
+        t.rack_deadline_cycles = 1;
+    });
+    tick_retransmit(&arc);
+    let rack = __with_tcb(id, |t| (t.total_retrans, t.cong.in_recovery));
+    let rack_frames = drain().iter().filter(|f| frame_payload_len(f) > 0).count();
+    if rack != Some((2, true)) || rack_frames != 1 {
+        return TestResult::Fail("RACK timer did not declare the head lost");
+    }
+    TestResult::Pass
+}
+kernel_test_in!("net/tcp/robust", smoke_rack_timer_and_tlp_probe_retransmit);
