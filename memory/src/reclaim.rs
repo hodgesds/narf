@@ -1639,17 +1639,20 @@ pub fn try_to_free(target: usize) -> usize {
     try_to_free_ctx(&ReclaimCtx::global(target))
 }
 
-/// [`try_to_free`] with an explicit scope. The shrinker arm is
-/// ctx-scoped (and scan-token serialized) now; the frame-LRU arm
-/// still drains the single global LRU until per-node shards land
-/// (tracker slice C), so a node-scoped pass may free another
-/// node's tracked frames — counted honestly toward its target.
+/// [`try_to_free`] with an explicit scope. Both arms are
+/// ctx-scoped: a node-scoped pass drains its own LRU shard first
+/// (spilling to other shards only when home cannot satisfy the
+/// target, per [`reclaim_target_pages_node`]), and the shrinker
+/// arm is scan-token serialized. A global pass walks every shard.
 pub fn try_to_free_ctx(ctx: &ReclaimCtx) -> usize {
     let target = ctx.target_pages;
     if target == 0 {
         return 0;
     }
-    let freed = reclaim_target_pages(target);
+    let freed = match ctx.node {
+        Some(node) => reclaim_target_pages_node(node, target),
+        None => reclaim_target_pages(target),
+    };
     if freed >= target {
         return freed;
     }
