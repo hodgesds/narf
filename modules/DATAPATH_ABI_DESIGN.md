@@ -854,6 +854,32 @@ USB/PCI claims, refusal of a probe without a USB context, clean unload).
 QEMU emulates no Realtek USB Wi-Fi device, so the poller, netdev and
 regulatory paths run first on hardware.
 
+## USB bearer IPv4 stamp and USB4 native control
+
+Status: **implemented**; `cdc_mbim.ko` and `usb4-nhi.ko` (#3944 lane 7)
+are the first consumers. Additive exports:
+
+```text
+narf_usb_netif_set_ipv4(dev, ifindex, address, gateway, mtu) -> i32  NetIface
+narf_usb4_native_control(dev, out_mask) -> i32                       BusDevice
+```
+
+- **Bearer stamp.** A raw-IP USB bearer learns its address out-of-band
+  (MBIM CID_IP_CONFIGURATION_INFO), not from DHCP/ARP. The stamp is the
+  module counterpart of the built-in bearer's `set_iface_ipv4` +
+  `set_mtu` + carrier raise, gated on the same live `(module, token)`
+  interface record as `narf_usb_netif_rx`. Zero gateway = none
+  reported; `mtu` 0 leaves the MTU alone.
+- **USB4 grant.** Starting NHI ring 0 without firmware's `_OSC`
+  native-control grant fights the platform connection manager, and
+  the handshake is platform-wide and once-per-boot. The export runs
+  it kernel-side (platform `_OSC` USB4 capability, then the USB4
+  `_OSC` query/commit ANDing USB3|DP|PCIe|XDomain with the grant),
+  caches the outcome, and requires the caller's live PCI device
+  token. It does not decide ICM coexistence: the module samples
+  `REG_FW_STS` itself and stands down on firmware-managed hosts
+  before asking. `-ENODEV` = foreign/retired token or refused grant.
+
 ## softMAC PCI state and config reads
 
 Status: **implemented**; ath9k (every chip owner) is the first consumer. A

@@ -40,8 +40,8 @@ narf-drivers-usb  = { path = "../usb", optional = true }
 
 [features]
 # Dual-build: built-in (rlib) or loadable `.ko`. `default = builtin` keeps the
-# kernel unchanged; the `.ko` build drops every kernel crate and registers via
-# the narf_register_pci_driver KSYMTAB export.
+# kernel unchanged; the `.ko` build drops every kernel crate and drives
+# ring 0 through the PCI/DMA KSYMTAB exports (src/module_probe.rs).
 default = ["builtin"]
 builtin = [
     "dep:narf-lib", "dep:narf-bus", "dep:narf-capabilities", "dep:narf-console",
