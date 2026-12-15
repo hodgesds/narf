@@ -1052,9 +1052,12 @@ pub mod dma_buf {
     pub struct DmaResvRetired; // drop after releasing driver admission locks
     // DmaResv::snapshot() polls outside locks; add_prepared(snapshot, batch)
     // publishes without fence callbacks and returns retired references.
-    pub struct DmaBufObject { pub resv: DmaResv, /* name, dynamic importers */ }
+    pub struct DmaBufObject { pub resv: DmaResv, /* poll, name, dynamic importers */ }
     // attach_dynamic(Weak<dyn DmaBufAttachOps>), detach_dynamic(&Weak),
     // dynamic_importers(), invalidate_mappings() -> notified count
+    // dma_buf_poll: poll_readiness() -> u32, arm_readiness(id, interest,
+    // &Waker) -> Poll<u32>, arm_readiness_persistent(..) -> u32,
+    // disarm_readiness(id)
     pub trait DmaBufAttachOps: Send + Sync { fn invalidate_mappings(&self); }
     pub enum DmaDataDirection { Bidirectional, ToDevice, FromDevice }
     // from_sync_flags(flags) -> Option<Self>, cpu_reads(), cpu_writes()
@@ -3362,6 +3365,14 @@ entries; it never discards later work. It returns `DmaResvRetired`, whose final
 references must be dropped after the admission lock. Retain snapshots and
 prepared inputs until that lock is dropped too. Empty batches change nothing.
 This also avoids foreign destructor callbacks while either lock is held.
+`DmaBufObject::poll_readiness` is Linux `dma_buf_poll`: `POLL_IN` once no
+fence of `dma_resv_usage_rw(false)` is pending, `POLL_OUT` once none of
+`dma_resv_usage_rw(true)` is. For each event that is not ready it adds one
+callback (`dma_buf_poll_add_cb`, at most one in flight per event) on the
+first pending fence; the callback wakes the buffer's wait queue when the
+fence signals, through the fence's completion hint or, for a fence without
+one, a 1 ms recheck. Exporter files forward `FileOps::poll_readiness`,
+`arm_readiness`, `arm_readiness_persistent` and `disarm_readiness` to it.
 A dynamic importer (Linux `dma_buf_dynamic_attach` with `importer_ops`)
 registers its `DmaBufAttachOps` weakly with `attach_dynamic` and leaves with
 `detach_dynamic`; the exporter calls `invalidate_mappings` before it moves

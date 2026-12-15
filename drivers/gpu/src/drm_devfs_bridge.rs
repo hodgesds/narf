@@ -1101,6 +1101,48 @@ impl FileOps for DriCardFile {
 
 // ── PrimeDmaBufFile ─────────────────────────────────────────────────────────
 
+/// Linux `dma_buf_poll` for a dma-buf file, whose type provides
+/// `dma_buf_object`: every dma-buf file polls its buffer's reservation and
+/// waits on the buffer's `dmabuf->poll`, which its fence callbacks wake.
+macro_rules! dma_buf_poll_ops {
+    () => {
+        fn poll_readiness(&self) -> u32 {
+            self.dma_buf_object().poll_readiness()
+        }
+
+        fn arm_readiness(
+            &self,
+            id: u64,
+            interest: u32,
+            waker: &core::task::Waker,
+        ) -> Option<core::task::Poll<u32>> {
+            Some(self.dma_buf_object().arm_readiness(id, interest, waker))
+        }
+
+        fn arm_readiness_persistent(
+            &self,
+            id: u64,
+            interest: u32,
+            waker: &core::task::Waker,
+        ) -> Option<u32> {
+            Some(
+                self.dma_buf_object()
+                    .arm_readiness_persistent(id, interest, waker),
+            )
+        }
+
+        fn disarm_readiness(&self, id: u64) -> bool {
+            self.dma_buf_object().disarm_readiness(id);
+            true
+        }
+
+        /// A fence callback wakes the buffer's pollers as each fence signals.
+        fn readiness_notifies(&self) -> bool {
+            true
+        }
+    };
+}
+
 /// The fd handed back by `DRM_IOCTL_PRIME_HANDLE_TO_FD` — a dma-buf
 /// exporting a dumb buffer's physical frames. Mesa GBM's `gbm_bo_get_fd`
 /// needs this fd to CPU-mmap the buffer it renders into (the kwin QPainter
@@ -1191,7 +1233,16 @@ pub(crate) fn intel_prime_import(
 }
 
 #[cfg(feature = "intel")]
+impl IntelPrimeDmaBufFile {
+    fn dma_buf_object(&self) -> &narf_filesystem::dma_buf::DmaBufObject {
+        &self.object.dma_buf
+    }
+}
+
+#[cfg(feature = "intel")]
 impl FileOps for IntelPrimeDmaBufFile {
+    dma_buf_poll_ops!();
+
     fn as_any(&self) -> Option<&dyn core::any::Any> {
         Some(self)
     }
@@ -1321,7 +1372,15 @@ fn retain_dumb_mapping(card_index: u32, offset: u64, len: usize) -> Option<Arc<D
     }))
 }
 
+impl PrimeDmaBufFile {
+    fn dma_buf_object(&self) -> &narf_filesystem::dma_buf::DmaBufObject {
+        &self.dma_buf
+    }
+}
+
 impl FileOps for PrimeDmaBufFile {
+    dma_buf_poll_ops!();
+
     fn as_any(&self) -> Option<&dyn core::any::Any> {
         Some(self)
     }
@@ -1401,7 +1460,15 @@ struct VirtGpuPrimeDmaBufFile {
     inode: narf_filesystem::inode_id::InodeId,
 }
 
+impl VirtGpuPrimeDmaBufFile {
+    fn dma_buf_object(&self) -> &narf_filesystem::dma_buf::DmaBufObject {
+        &self.resource.dma_buf
+    }
+}
+
 impl FileOps for VirtGpuPrimeDmaBufFile {
+    dma_buf_poll_ops!();
+
     fn ino(&self) -> u64 {
         self.inode.ino
     }
@@ -1544,7 +1611,16 @@ pub(crate) fn amdgpu_dma_buf_file(
 }
 
 #[cfg(feature = "amdgpu")]
+impl AmdgpuDmaBufFile {
+    fn dma_buf_object(&self) -> &narf_filesystem::dma_buf::DmaBufObject {
+        self.object.dma_buf()
+    }
+}
+
+#[cfg(feature = "amdgpu")]
 impl FileOps for AmdgpuDmaBufFile {
+    dma_buf_poll_ops!();
+
     fn mmap_backing(
         &self,
         offset: u64,

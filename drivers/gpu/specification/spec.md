@@ -17176,6 +17176,10 @@ and primary-plane binding; the boot resource is never exposed as a GEM object.
   from a clock that does not extrapolate is looked at again every 250 µs. A
   render node has no events: `poll` reports nothing and parks on its own
   wait queue, and `read` is `EAGAIN` or blocks (`drm_read`).
+- PRIME dma-buf fds poll as Linux `dma_buf_poll`: `POLLIN` once no WRITE
+  fence is pending, `POLLOUT` once no fence is, each woken by a callback on
+  the first pending fence (the filesystem dma-buf core's
+  `DmaBufObject::arm_readiness`).
 - Linux-compatible DRM devfs nodes have stable metadata shared across
   lookups. Primary and render nodes start at the conservative devtmpfs policy
   `0600 root:root`; `set_owners`/`set_perms` persist the distribution policy
