@@ -42,6 +42,18 @@ pub struct Port {
     /// sideband reply, a timeout), or None when enumeration
     /// completed — including the no-retimer case.
     pub retimer_fault: Option<retimer::Error>,
+    /// Link generation of this lane adapter's link (2, 3 or 4),
+    /// decoded from LANE_ADP_CS_1 CURRENT_SPEED during scan as
+    /// Linux `tb_port_get_link_generation` (switch.c:961) does;
+    /// 0 when unknown (non-lane adapter, no phy capability, or
+    /// the register could not be read). Source data for the
+    /// Linux `rx_speed`/`tx_speed` device attributes.
+    pub link_generation: u32,
+    /// Current link width in `enum tb_link_width` values
+    /// (SINGLE=1, DUAL=2, ASYM_TX=4, ASYM_RX=8) from
+    /// LANE_ADP_CS_1 CURRENT_WIDTH; 0 when unknown. Source data
+    /// for the Linux `rx_lanes`/`tx_lanes` attributes.
+    pub link_width: u32,
 }
 /// `TB_TYPE_INACTIVE` (Linux `tb_regs.h:269`): the adapter type of a
 /// port that is not there.
@@ -68,6 +80,8 @@ impl Port {
             bonded: false,
             retimers: Vec::new(),
             retimer_fault: None,
+            link_generation: 0,
+            link_width: 0,
         }
     }
 }
@@ -77,7 +91,23 @@ pub struct Router {
     pub upstream: u8,
     pub vendor: u16,
     pub device: u16,
+    /// USB4 version from ROUTER_CS_4 (bits 31:29): 1 for USB4 v1,
+    /// 2 for USB4 v2. Read during scan (a version-0 legacy router
+    /// is refused there); previously discarded.
+    pub version: u32,
     pub ports: Vec<Port>,
+}
+impl Router {
+    /// Thunderbolt generation for the Linux `generation` device
+    /// attribute, which contains 4 for USB4
+    /// (Documentation/ABI/testing/sysfs-bus-thunderbolt). `None`
+    /// for a version this CM does not scan.
+    pub fn generation(&self) -> Option<u32> {
+        match self.version {
+            1 | 2 => Some(4),
+            _ => None,
+        }
+    }
 }
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Domain {
@@ -192,6 +222,8 @@ async fn port(ctl: &mut impl Config, route: u64, number: u8) -> Result<Port, Err
         bonded: false,
         retimers: Vec::new(),
         retimer_fault: None,
+        link_generation: 0,
+        link_width: 0,
     };
     let mut next = (hdr[1] & 255) as u16;
     let mut seen = [false; 256];
@@ -208,6 +240,21 @@ async fn port(ctl: &mut impl Config, route: u64, number: u8) -> Result<Port, Err
             _ => {}
         }
         next = (cap & 255) as u16;
+    }
+    if p.kind == 1 && p.phy_cap != 0 {
+        // Publish the trained link's generation/width, as Linux
+        // reads them in tb_switch_link_init. Best-effort: a lane
+        // adapter whose CS_1 cannot be read keeps 0 (unknown)
+        // rather than failing the router scan.
+        if let Ok(values) = ctl
+            .read(route, number, CfgSpace::Port, p.phy_cap + LANE_ADP_CS_1, 1)
+            .await
+        {
+            let val = values[0];
+            p.link_generation = link_generation_from_cs1(val);
+            p.link_width =
+                (val & LANE_ADP_CS_1_CURRENT_WIDTH_MASK) >> LANE_ADP_CS_1_CURRENT_WIDTH_SHIFT;
+        }
     }
     Ok(p)
 }
@@ -309,6 +356,7 @@ async fn router(
         upstream,
         vendor: h[0] as u16,
         device: (h[0] >> 16) as u16,
+        version,
         ports,
     })
 }
@@ -665,6 +713,7 @@ fn mark_bonded(router: &mut Router, port: &Port, secondary: &Port) {
     for p in router.ports.iter_mut() {
         if p.number == port.number || p.number == secondary.number {
             p.bonded = true;
+            p.link_width = LINK_WIDTH_DUAL;
         }
     }
 }
@@ -1600,6 +1649,51 @@ mod tests {
     kernel_test_in!(
         "drivers/thunderbolt/topology",
         usb4_link_bonding_bonds_dual_capable_link
+    );
+
+    /// Identity publication: the scan records each router's USB4
+    /// version (ROUTER_CS_4) and each lane port's trained link
+    /// generation/width (LANE_ADP_CS_1), the source data for the
+    /// Linux `generation` and `rx/tx_speed`/`rx/tx_lanes` device
+    /// attributes. A bonded link publishes DUAL width; a Gen4
+    /// link publishes generation 4 and stays single-width.
+    fn usb4_scan_publishes_version_and_link_state() -> TestResult {
+        for (variant, generation, width) in [
+            (BondFixture::Bonds, 3, LINK_WIDTH_DUAL),
+            (BondFixture::Gen4, 4, LINK_WIDTH_SINGLE),
+            (BondFixture::AlreadyBonded, 3, LINK_WIDTH_DUAL),
+        ] {
+            let mut m = bonding_model(variant);
+            let previous = Domain {
+                id: 98,
+                routers: Vec::new(),
+            };
+            let found = match narf_scheduler::block_on_spin(scan(&mut m, 98, 3, &previous)) {
+                Ok(d) => d,
+                Err(_) => return TestResult::Fail("identity-fixture scan failed"),
+            };
+            let child = &found.routers[1];
+            if child.version == 0 || child.generation() != Some(4) {
+                return TestResult::Fail("router version/generation not published");
+            }
+            let up = &child.ports[0];
+            if up.link_generation != generation || up.link_width != width {
+                return TestResult::Fail("lane link generation/width not published");
+            }
+            // Non-lane adapters publish unknown (0), never a guess.
+            if child
+                .ports
+                .iter()
+                .any(|p| p.kind != 1 && (p.link_generation != 0 || p.link_width != 0))
+            {
+                return TestResult::Fail("non-lane port published link state");
+            }
+        }
+        TestResult::Pass
+    }
+    kernel_test_in!(
+        "drivers/thunderbolt/topology",
+        usb4_scan_publishes_version_and_link_state
     );
 
     /// A control-channel link for `resume_scan` tests: a scripted

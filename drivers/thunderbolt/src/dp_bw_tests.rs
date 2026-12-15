@@ -130,6 +130,8 @@ fn port(number: u8, kind: u32, cap: u16, secondary: bool) -> Port {
         bonded: false,
         retimers: alloc::vec![],
         retimer_fault: None,
+        link_generation: 0,
+        link_width: 0,
     }
 }
 
@@ -139,6 +141,7 @@ fn router(route: u64, upstream: u8, ports: Vec<Port>) -> Router {
         upstream,
         vendor: 0x8086,
         device: 2,
+        version: 1,
         ports,
     }
 }

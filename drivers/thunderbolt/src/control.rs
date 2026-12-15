@@ -764,6 +764,8 @@ mod tests {
             bonded: false,
             retimers: alloc::vec![],
             retimer_fault: None,
+            link_generation: 0,
+            link_width: 0,
         }
     }
 

@@ -2058,6 +2058,8 @@ mod tests {
             bonded: false,
             retimers: Vec::new(),
             retimer_fault: None,
+            link_generation: 0,
+            link_width: 0,
         }
     }
 
