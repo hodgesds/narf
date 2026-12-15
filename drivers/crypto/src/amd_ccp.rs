@@ -12,12 +12,16 @@
 //!
 //! ## Hardware families
 //!
-//! | PCI device | SoC           | CCP ver |
-//! |------------|---------------|---------|
-//! | 0x1537     | Raven / Picasso | v5a   |
-//! | 0x15DF     | Renoir / Lucienne | v5b |
-//! | 0x1649     | Cezanne       | v5b     |
-//! | 0x1134     | Phoenix HawkPoint1 | v5b |
+//! | PCI device | Parts                                   | CCP ver |
+//! |------------|-----------------------------------------|---------|
+//! | 0x1456     | Zen 1/2 server and desktop (with PSP v1) | v5a    |
+//! | 0x1468     | Zen 1/2 server, second CCP function     | v5b     |
+//! | 0x1486     | Zen 2/3 server and desktop (with PSP v2) | v5a    |
+//! | 0x15DF     | Raven / Renoir / Lucienne (with PSP v3) | v5a     |
+//!
+//! 0x1537 is a v3 CCP (different register map) and 0x1649, 0x1134,
+//! 0x14CA, 0x15C7, 0x17E0 and friends expose only the PSP, so none of
+//! them bind here.
 //!
 //! Reference: Linux `drivers/crypto/ccp/sp-pci.c` `sp_pci_table`,
 //! `drivers/crypto/ccp/ccp-dev.h`, `drivers/crypto/ccp/ccp-dev-v5.c`
@@ -59,10 +63,10 @@ extern crate alloc;
 /// PCI vendor / device pairs whose BAR2 hosts a CCP v5 engine.
 /// Matches `sp_pci_table` in Linux `sp-pci.c`.
 pub const CCP_PCI_TABLE: &[(u16, u16)] = &[
-    (0x1022, 0x1537), // Raven / Picasso
-    (0x1022, 0x15DF), // Renoir / Lucienne
-    (0x1022, 0x1649), // Cezanne
-    (0x1022, 0x1134), // Phoenix HawkPoint1
+    (0x1022, 0x1456), // ccpv5a + pspv1
+    (0x1022, 0x1468), // ccpv5b
+    (0x1022, 0x1486), // ccpv5a + pspv2
+    (0x1022, 0x15DF), // ccpv5a + pspv3
 ];
 
 // ── CCP BAR2 queue register layout (Linux ccp-dev.h) ──────────────────
@@ -876,133 +880,8 @@ pub fn submit_desc<M: CcpMmio>(
 
 // ── Public API ────────────────────────────────────────────────────────
 
-/// DMA operand addresses for one in-place AES operation.
-///
-/// All addresses are physical (DMA) addresses pre-computed by the caller
-/// from DMA-mapped allocations.  `data_phys`/`data_len` describe the
-/// plaintext-or-ciphertext buffer (modified in place); `key_phys` points
-/// at the expanded key; `iv_phys` points at the 16-byte IV (set to 0 for
-/// ECB, which ignores it).
-#[derive(Debug, Clone, Copy)]
-pub struct AesBuffers {
-    /// DMA address of the in-place data buffer (src == dst).
-    pub data_phys: u64,
-    /// Length of the data buffer in bytes (must be a non-zero multiple of 16).
-    pub data_len: u32,
-    /// DMA address of the AES key.
-    pub key_phys: u64,
-    /// DMA address of the 16-byte IV; 0 for ECB.
-    pub iv_phys: u64,
-}
-
-/// Build and submit an AES encrypt/decrypt descriptor.
-///
-/// `key`    — AES key (128/192/256 bits); determines engine type.
-/// `mode`   — AES block mode.
-/// `action` — `Encrypt` or `Decrypt`.
-/// `bufs`   — DMA operand addresses (data/key/iv); see [`AesBuffers`].
-///
-/// Returns `Ok(())` on hardware completion.
-pub fn aes_op<M: CcpMmio>(
-    mmio: &mut M,
-    key: &Key,
-    mode: AesMode,
-    action: AesAction,
-    bufs: &AesBuffers,
-    ring: &mut CmdRing<'_>,
-) -> Result<(), CcpError> {
-    if bufs.data_len == 0 || bufs.data_len % 16 != 0 {
-        return Err(CcpError::UnalignedLength);
-    }
-
-    let key_size = key.key_size();
-    let func = aes_function(key_size, mode, action);
-
-    let mut desc = Desc::new();
-    desc.set_engine(ENGINE_AES);
-    desc.set_function(func);
-    desc.set_ioc(true);
-    desc.set_init(true); // load IV / key on first block
-    desc.set_eom(true); // single-shot: all data in one descriptor
-    desc.set_length(bufs.data_len);
-    desc.set_src(bufs.data_phys, MEMTYPE_SYSTEM);
-    desc.set_dst(bufs.data_phys, MEMTYPE_SYSTEM); // in-place
-                                                  // Key lives in system memory (we don't use the on-chip LSB here).
-    desc.set_key(bufs.key_phys, MEMTYPE_SYSTEM);
-    // Context (IV) stored at LSB; we use the iv_phys slot in system memory.
-    // For simplicity we put IV address in the lsb_cxt_id field as 0 and
-    // pass the iv address as the key so the caller just needs one allocation.
-    // For a full silicon port the IV goes through a passthru-to-SB step.
-    // Here we encode it into the descriptor's src_hi / lsb region for the
-    // mock path used by tests.
-    let _ = bufs.iv_phys; // accepted for API completeness; not wired to HW yet
-
-    submit_desc(mmio, 0, &desc, ring)
-}
-
-/// Convenience wrapper: AES encrypt in-place.
-pub fn aes_encrypt<M: CcpMmio>(
-    mmio: &mut M,
-    key: &Key,
-    iv: &[u8],
-    mode: AesMode,
-    bufs: &AesBuffers,
-    ring: &mut CmdRing<'_>,
-) -> Result<(), CcpError> {
-    if !matches!(mode, AesMode::Ecb) && iv.len() != 16 {
-        return Err(CcpError::BadIv);
-    }
-    aes_op(mmio, key, mode, AesAction::Encrypt, bufs, ring)
-}
-
-/// Convenience wrapper: AES decrypt in-place.
-pub fn aes_decrypt<M: CcpMmio>(
-    mmio: &mut M,
-    key: &Key,
-    iv: &[u8],
-    mode: AesMode,
-    bufs: &AesBuffers,
-    ring: &mut CmdRing<'_>,
-) -> Result<(), CcpError> {
-    if !matches!(mode, AesMode::Ecb) && iv.len() != 16 {
-        return Err(CcpError::BadIv);
-    }
-    aes_op(mmio, key, mode, AesAction::Decrypt, bufs, ring)
-}
-
-/// Build and submit a SHA descriptor.
-///
-/// `sha_type` selects the variant (SHA-1, 224, 256, 384, 512).
-/// `data_phys` is the DMA address of the input data.
-/// `data_len`  is the byte count.
-/// `ctx_phys`  is the DMA address of the 64-byte SHA context (state) buffer.
-pub fn sha_op<M: CcpMmio>(
-    mmio: &mut M,
-    sha_type: ShaType,
-    data_phys: u64,
-    data_len: u32,
-    ctx_phys: u64,
-    ring: &mut CmdRing<'_>,
-) -> Result<(), CcpError> {
-    let func = sha_function(sha_type);
-    let msg_bits = (data_len as u64) * 8;
-
-    let mut desc = Desc::new();
-    desc.set_engine(ENGINE_SHA);
-    desc.set_function(func);
-    desc.set_ioc(true);
-    desc.set_init(true); // load IV on first block
-    desc.set_eom(true); // single-shot
-    desc.set_length(data_len);
-    desc.set_src(data_phys, MEMTYPE_SYSTEM);
-    // SHA uses dw[4/5] for message-bit count (not a dst address).
-    desc.set_sha_msg_bits(msg_bits);
-    // Context address (state registers) goes into key_lo/hi with SB mem type.
-    desc.set_key(ctx_phys, MEMTYPE_SYSTEM);
-    desc.set_lsb_cxt_id(0);
-
-    submit_desc(mmio, 0, &desc, ring)
-}
+// The AES and SHA paths (key and context in the LSB, chained
+// commands through a bounce buffer) live in `ccp.rs`.
 
 /// Software SHA-256 fallback — pure Rust, no CCP.
 ///
@@ -1115,9 +994,9 @@ pub fn sha256_soft(data: &[u8]) -> [u8; 32] {
 
 /// SHA-256 public API: delegates to CCP if available, software fallback otherwise.
 ///
-/// In the current scaffold there is no runtime CCP availability flag, so
-/// this always uses the software path.  A later patch can add a global
-/// `CCP_AVAILABLE` atomic and route to `sha_op` when set.
+/// Always software. Offloaded hashing goes through the crypto API
+/// (`narf_crypto::api::alloc_hash`), which picks the CCP when one
+/// registered and passed its self-test.
 pub fn sha256(data: &[u8]) -> [u8; 32] {
     sha256_soft(data)
 }
@@ -1269,82 +1148,6 @@ fn smoke_ccp_command_descriptor_layout() -> TestResult {
 }
 kernel_test_in!("drivers/crypto", smoke_ccp_command_descriptor_layout);
 
-/// Smoke 3: AES-256-CBC encrypt + decrypt round-trip using FakeMmio.
-fn smoke_ccp_aes256_cbc_round_trip() -> TestResult {
-    use test_support::FakeMmio;
-
-    let mut mmio = FakeMmio::new();
-    // Queue 0: pre-queue completion responses for encrypt then decrypt.
-    mmio.queue_int_response(0, INT_COMPLETION);
-    mmio.queue_int_response(0, INT_COMPLETION);
-
-    let key = Key::Aes256([0u8; 32]);
-    let iv = [0u8; 16];
-    let mut ring = [0u32; 128];
-    let mut tail = 0u32;
-
-    // Encrypt
-    let enc = aes_encrypt(
-        &mut mmio,
-        &key,
-        &iv,
-        AesMode::Cbc,
-        &AesBuffers {
-            data_phys: 0x1000,
-            data_len: 64,
-            key_phys: 0x2000,
-            iv_phys: 0,
-        },
-        &mut CmdRing {
-            buf: &mut ring,
-            tail: &mut tail,
-            phys: 0,
-        },
-    );
-    if enc.is_err() {
-        return TestResult::Fail("aes_encrypt returned error");
-    }
-    // After encrypt the tail should have advanced to 1.
-    if tail != 1 {
-        return TestResult::Fail("tail not advanced after encrypt");
-    }
-
-    // Decrypt — reset tail to 0 for simplicity.
-    tail = 0;
-    let dec = aes_decrypt(
-        &mut mmio,
-        &key,
-        &iv,
-        AesMode::Cbc,
-        &AesBuffers {
-            data_phys: 0x1000,
-            data_len: 64,
-            key_phys: 0x2000,
-            iv_phys: 0,
-        },
-        &mut CmdRing {
-            buf: &mut ring,
-            tail: &mut tail,
-            phys: 0,
-        },
-    );
-    if dec.is_err() {
-        return TestResult::Fail("aes_decrypt returned error");
-    }
-
-    // Verify descriptor word 0 in the ring has ENGINE_AES.
-    // Last encrypt descriptor went to slot 0 of ring (tail was 0 at entry).
-    // Wait — after decrypt tail is now 1 again; decrypt used slot 0.
-    // So ring slot 0 words = decrypt descriptor.
-    let engine_val = ((ring[0] >> 20) & 0xF) as u8;
-    if engine_val != ENGINE_AES {
-        return TestResult::Fail("ring descriptor engine not ENGINE_AES");
-    }
-
-    TestResult::Pass
-}
-kernel_test_in!("drivers/crypto", smoke_ccp_aes256_cbc_round_trip);
-
 /// Smoke 4: SHA-256 known-answer tests (RFC 6234 test vectors).
 fn smoke_ccp_sha256_known_answer() -> TestResult {
     // Empty string: SHA-256("") =
@@ -1408,21 +1211,19 @@ fn smoke_ccp_queue_wrap_around() -> TestResult {
 
     let mut ring = [0u32; 128];
     let mut tail = 0u32;
-    let key = Key::Aes128([0u8; 16]);
-    let iv = [0u8; 16];
+    let mut desc = Desc::new();
+    desc.set_engine(ENGINE_PASSTHRU);
+    desc.set_function(passthru_function(0, 0));
+    desc.set_eom(true);
+    desc.set_length(32);
+    desc.set_src(0x1000, MEMTYPE_SYSTEM);
+    desc.set_dst(0x2000, MEMTYPE_SYSTEM);
 
     for i in 0..COMMANDS_PER_QUEUE {
-        let res = aes_encrypt(
+        let res = submit_desc(
             &mut mmio,
-            &key,
-            &iv,
-            AesMode::Ecb,
-            &AesBuffers {
-                data_phys: 0x1000,
-                data_len: 16,
-                key_phys: 0x2000,
-                iv_phys: 0,
-            },
+            0,
+            &desc,
             &mut CmdRing {
                 buf: &mut ring,
                 tail: &mut tail,
@@ -1430,7 +1231,7 @@ fn smoke_ccp_queue_wrap_around() -> TestResult {
             },
         );
         if res.is_err() {
-            return TestResult::Fail("aes_encrypt failed during wrap test");
+            return TestResult::Fail("submit_desc failed during wrap test");
         }
         let expected_next = (i + 1) % COMMANDS_PER_QUEUE;
         if tail != expected_next {
@@ -1445,35 +1246,19 @@ fn smoke_ccp_queue_wrap_around() -> TestResult {
 }
 kernel_test_in!("drivers/crypto", smoke_ccp_queue_wrap_around);
 
-/// Smoke 6: PCI ID table contains required Renoir and Phoenix device IDs.
+/// Smoke 6: the PCI table is Linux's CCP v5 set from `sp_pci_table`;
+/// PSP-only functions and the v3 CCP stay out.
 fn smoke_ccp_pci_id_table() -> TestResult {
-    // Renoir 0x15DF must be present.
-    let has_renoir = CCP_PCI_TABLE
-        .iter()
-        .any(|&(v, d)| v == 0x1022 && d == 0x15DF);
-    if !has_renoir {
-        return TestResult::Fail("PCI table missing Renoir 0x15DF");
+    let has = |d: u16| CCP_PCI_TABLE.iter().any(|&(v, id)| v == 0x1022 && id == d);
+    for d in [0x1456, 0x1468, 0x1486, 0x15DF] {
+        if !has(d) {
+            return TestResult::Fail("PCI table missing a CCP v5 function");
+        }
     }
-    // Phoenix HawkPoint1 0x1134 must be present.
-    let has_phoenix = CCP_PCI_TABLE
-        .iter()
-        .any(|&(v, d)| v == 0x1022 && d == 0x1134);
-    if !has_phoenix {
-        return TestResult::Fail("PCI table missing Phoenix 0x1134");
-    }
-    // Cezanne 0x1649 must be present.
-    let has_cez = CCP_PCI_TABLE
-        .iter()
-        .any(|&(v, d)| v == 0x1022 && d == 0x1649);
-    if !has_cez {
-        return TestResult::Fail("PCI table missing Cezanne 0x1649");
-    }
-    // Raven 0x1537 must be present.
-    let has_raven = CCP_PCI_TABLE
-        .iter()
-        .any(|&(v, d)| v == 0x1022 && d == 0x1537);
-    if !has_raven {
-        return TestResult::Fail("PCI table missing Raven 0x1537");
+    for d in [0x1537, 0x1649, 0x1134, 0x14CA, 0x15C7, 0x17E0] {
+        if has(d) {
+            return TestResult::Fail("PCI table lists a function with no CCP v5");
+        }
     }
     TestResult::Pass
 }

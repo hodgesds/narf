@@ -1373,12 +1373,17 @@ name = "narf-drivers-crypto"
 version = "7.0.0"
 dependencies = [
  "narf-bus",
+ "narf-capabilities",
  "narf-console",
+ "narf-crypto",
+ "narf-drivers-dma",
  "narf-firmware-fdt",
  "narf-init",
+ "narf-io",
  "narf-kernel-test",
  "narf-lib",
  "narf-memory",
+ "sha2",
 ]
 
 [[package]]
