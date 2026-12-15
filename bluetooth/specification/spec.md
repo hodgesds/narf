@@ -558,6 +558,15 @@ identity and complete firmware/protocol enable before generic HCI commands.
   The PCIe module also parks the published HCI index before its D3 handshake.
   If power loss returns the controller to ROM, its device poller re-arms the
   rings, reloads firmware and resumes the same HCI transport.
+- **rfkill** (`rfkill`): every published controller is one `bluetooth`
+  rfkill switch named `hciN` in the platform rfkill core (`frame` installs
+  the backend), so `/dev/rfkill`, `/sys/class/rfkill` and the airplane key
+  reach it, as with Linux `hci_register_dev`. A soft block powers the
+  controller off through the mgmt power path and makes `SET_POWERED` and
+  `HCIDEVUP` refuse to power it on (`MGMT_STATUS_RFKILLED`, Linux
+  `HCI_RFKILLED`); clearing the block powers nothing on. Unregistering the
+  controller removes its switch, and a later controller on the same ordinal
+  registers a new one.
 
 ## Scope
 

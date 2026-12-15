@@ -82,6 +82,7 @@ pub mod profiles;
 pub mod pump;
 pub mod rfcomm;
 pub mod rfcomm_session;
+pub mod rfkill;
 pub mod sdp;
 pub mod sdp_server;
 pub mod services;
