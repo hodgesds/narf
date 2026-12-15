@@ -584,6 +584,7 @@ fn smoke_nvme_suspend_identity_match() -> TestResult {
         vwc: 1,
         oncs: 0,
         aerl: 3,
+        subnqn: [0; 256],
     };
     let ns = super::ns::NamespaceInfo {
         nsid: 1,

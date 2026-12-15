@@ -1046,6 +1046,10 @@ pub struct IdentifyController {
     /// based, NVMe Base Spec 2.0c §5.2). Sizes bring-up's AER post
     /// (see [`aer_post_count`]).
     pub aerl: u8,
+    /// Subsystem NQN (bytes 768..1024), NUL/space padded ASCII.
+    /// Linux publishes it as the controller's `subsysnqn` sysfs
+    /// attribute (`nvme_dev_attrs`).
+    pub subnqn: [u8; 256],
 }
 
 /// ONCS bit 2: the controller supports the Dataset Management
@@ -4261,6 +4265,8 @@ unsafe fn parse_identify(buf: &DmaBuffer) -> IdentifyController {
     let mut sn = [0u8; 20];
     let mut mn = [0u8; 40];
     let mut fr = [0u8; 8];
+    let mut subnqn = [0u8; 256];
+    read_arr(768, &mut subnqn); // bytes 768..1023 = SUBNQN
     read_arr(4, &mut sn); // bytes 4..23   = SN
     read_arr(24, &mut mn); // bytes 24..63  = MN
     read_arr(64, &mut fr); // bytes 64..71  = FR
@@ -4286,6 +4292,7 @@ unsafe fn parse_identify(buf: &DmaBuffer) -> IdentifyController {
         // SAFETY: byte 259 of the same page (after OACS 256..258 and
         // ACL 258).
         aerl: unsafe { core::ptr::read_volatile(base.add(259)) },
+        subnqn,
     }
 }
 
@@ -5824,7 +5831,13 @@ fn register_controller(instance: u32, device: narf_bus::BusDevice, cap: Cap<BusD
     // The controller's sysfs device (`<pci>/nvme/nvme<C>`, class `nvme`)
     // goes up before its namespaces, which are placed under it.
     if let narf_bus::BusAddr::Pcie(pci) = device.addr {
-        if let Some(id) = with_controller_at(instance, |c| c.identify().copied()).flatten() {
+        if let Some((id, sqsize)) = with_controller_at(instance, |c| {
+            c.identify()
+                .copied()
+                .map(|id| (id, c.io_queues().first().map_or(0, |q| u32::from(q.depth))))
+        })
+        .flatten()
+        {
             narf_filesystem::sysfs::block_host::publish_nvme_controller(
                 narf_filesystem::sysfs::block_host::NvmeController {
                     instance,
@@ -5833,6 +5846,8 @@ fn register_controller(instance: u32, device: narf_bus::BusDevice, cap: Cap<BusD
                     serial: id.sn,
                     firmware_rev: id.fr,
                     cntlid: id.cntlid,
+                    subsysnqn: id.subnqn,
+                    sqsize,
                     devt: (chardev::NVME_CHAR_MAJOR, instance & 0xff),
                     state: sysfs_state,
                 },
