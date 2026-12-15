@@ -49,6 +49,7 @@ pub mod att;
 pub mod autoconnect;
 pub mod avdtp;
 pub mod avrcp;
+pub mod bnep;
 pub mod bond_store;
 pub mod btusb_quirks;
 pub mod classic;
@@ -247,6 +248,14 @@ pub fn register_initcalls() {
             crate::pump::drain_rfcomm_rx,
             crate::pump::rfcomm_rx_pending,
             crate::pump::close_rfcomm_dlc,
+        );
+        // BNEP (PAN): the BNEPCONNADD family of ioctls on
+        // BTPROTO_BNEP sockets (net/bluetooth/bnep/sock.c).
+        narf_filesystem::bluetooth::install_bnep_handlers(
+            crate::bnep::broker_add,
+            crate::bnep::broker_del,
+            crate::bnep::conn_list,
+            crate::bnep::conn_info,
         );
         // Stage: install the outbound-connect handlers (issue
         // #1532) so AF_BLUETOOTH connect() reaches the pump's

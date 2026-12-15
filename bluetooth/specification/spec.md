@@ -115,6 +115,17 @@ vendor-quirk paths also consult explicitly cited upstream Linux GPL sources.
   RFCOMM adapts. Public ETSI document; only the byte layout is
   consumed.
 
+### BNEP / PAN
+
+- **Bluetooth Network Encapsulation Protocol (BNEP) Specification,
+  version 1.0** — Bluetooth SIG. Public. §2.4 packet types and header
+  compression, §2.5 extension headers, §2.6–2.8 control packets (Setup
+  Connection, Filter Net Type, Filter Multi Addr) and their response
+  codes.
+- **Personal Area Networking Profile, version 1.0** — Bluetooth SIG.
+  PANU/NAP/GN service UUIDs (0x1115–0x1117).
+- **Bluetooth Assigned Numbers** — BNEP PSM 0x000F.
+
 ### HOGP (HID over GATT)
 
 - **HID over GATT Profile Specification, version 1.0** — Bluetooth SIG.
@@ -823,6 +834,29 @@ identity and complete firmware/protocol enable before generic HCI commands.
   The concrete endpoint/DFU
   implementation lives in `narf-drivers-bluetooth-btusb`; late USB discovery
   adopts its completed async bring-up through `register_ready_transport`.
+- **BNEP / PAN** (`bnep`): kernel BNEP sessions behind the Linux
+  `BNEPCONNADD` / `BNEPCONNDEL` / `BNEPGETCONNLIST` / `BNEPGETCONNINFO` /
+  `BNEPGETSUPPFEAT` ioctls on a `BTPROTO_BNEP` socket, as BlueZ's network
+  plugin drives them. `BNEPCONNADD` takes a connected classic L2CAP socket,
+  needs CAP_NET_ADMIN, and moves its channel into a session with one
+  Ethernet net device (`bnep%d` or the requested name) whose MAC is the
+  local BD_ADDR. Frames the stack transmits pass the peer's net type and
+  multicast filters (default net types IPv4..ARP, RARP..AARP, IPX..IPv6, as
+  Linux), are header-compressed against the two link addresses, queued (64
+  frames) and sent by the controller's pump while its outbound ACL backlog
+  is under 32 packets. Received packets are decompressed back to Ethernet
+  (extension headers walked, an 802.1Q tag stripped) and delivered to the
+  net stack; control packets are answered (unknown types get Command Not
+  Understood). With `BNEP_SETUP_RESPONSE` the kernel answers the peer's
+  Setup Connection Request once with success: a request still queued on the
+  socket is answered when the session first runs, and if userspace already
+  read it the success goes out then instead. Filter ranges are checked
+  against the BNEP spec (inverted range → 0x0002, more than 16 net type or
+  20 multicast ranges → 0x0003); multicast ranges are kept exact rather than
+  Linux's 64-bit hash. The session ends on `BNEPCONNDEL`, when the peer or
+  the link closes the channel, or when the controller goes away, and its net
+  device goes with it. The device does not yet push its own multicast list
+  to the peer (Linux `bnep_net_set_mc_list`).
 
 ### Out of scope (deliberate)
 - Bluetooth policy daemons. USB vendor firmware loaders (Intel, Realtek,
