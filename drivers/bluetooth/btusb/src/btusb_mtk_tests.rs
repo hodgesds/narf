@@ -114,6 +114,17 @@ kernel_test_in!(
 /// an unsupported chip is still refused before firmware access.
 fn smoke_mtk_oem_pid_chip_register_identity() -> TestResult {
     use narf_bluetooth::btusb_quirks::{identify, Quirk};
+    // 3563 ships as MT7921: do not pin all such modules to MT7922.
+    let io = Replay::new(vec![
+        (read_request(0x70010200), 0x7961u32.to_le_bytes().to_vec()),
+        (read_request(0x80021004), 1u32.to_le_bytes().to_vec()),
+        (read_request(0x70010020), 0x80u32.to_le_bytes().to_vec()),
+    ]);
+    if narf_scheduler::block_on_spin(read_identity(&io, 0x3563)).as_deref()
+        != Ok("mediatek/BT_RAM_CODE_MT7961_1a_2_hdr.bin")
+    {
+        return TestResult::Fail("OEM PID overrode the MT7961 register identity");
+    }
     for (vendor, product) in [
         (0x13d3, 0x3585),
         (0x13d3, 0x3610),

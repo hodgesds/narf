@@ -475,6 +475,69 @@ fn smoke_btusb_qca_rampatch_validation() -> TestResult {
 }
 kernel_test_in!("drivers/usb/btusb", smoke_btusb_qca_rampatch_validation);
 
+fn smoke_btusb_qca_rome_and_wcn785x() -> TestResult {
+    use crate::btusb_qca::{firmware_names, validate_rampatch_image, QcaError, QcaVersion};
+    use narf_bluetooth::btusb_quirks::{firmware_paths, identify, Quirk};
+    for (vid, pid, quirk) in [
+        (0x0cf3, 0x535b, Quirk::QualcommRome),
+        (0x13d3, 0x3501, Quirk::QualcommRome),
+        (0x0cf3, 0xe700, Quirk::QualcommWcn6855),
+        (0x10ab, 0x9f09, Quirk::QualcommWcn6855),
+        (0x04ca, 0x3a27, Quirk::QualcommWcn6855),
+        (0x2c7c, 0x0132, Quirk::QualcommWcn6855),
+    ] {
+        if identify(vid, pid) != Some(quirk) || identify(0xffff, pid).is_some() {
+            return TestResult::Fail("Qualcomm USB match is not exact");
+        }
+    }
+    for (rom, len, off) in [
+        (0x100, 20, 8),
+        (0x101, 20, 8),
+        (0x200, 28, 16),
+        (0x201, 28, 16),
+        (0x300, 28, 16),
+        (0x302, 28, 16),
+        (0x0019_0200, 40, 16),
+    ] {
+        let version = QcaVersion {
+            rom_version: rom,
+            chip_id: 0xff,
+            platform_id: 0xff,
+            flag: 0x8000,
+            ..QcaVersion::default()
+        };
+        let quirk = if rom > 0xffff {
+            Quirk::QualcommWcn6855
+        } else {
+            Quirk::QualcommRome
+        };
+        let names = firmware_names(version);
+        if version.board_id() != 0
+            || !firmware_paths(quirk).iter().any(|(patch, nvm)| {
+                names.rampatch.strip_prefix("qca/") == Some(*patch)
+                    && names.nvm.strip_prefix("qca/") == *nvm
+            })
+        {
+            return TestResult::Fail("ROM firmware candidates or invalid board sentinel");
+        }
+        let mut image = [0u8; 40];
+        image[off..off + 2].copy_from_slice(&((rom >> 16) as u16).to_le_bytes());
+        image[off + 2..off + 4].copy_from_slice(&(rom as u16).to_le_bytes());
+        image[off + 4] = 1;
+        if validate_rampatch_image(&image[..len], version).is_err()
+            || validate_rampatch_image(&image[..len - 1], version) != Err(QcaError::FirmwareInvalid)
+        {
+            return TestResult::Fail("incorrect rampatch header size or offset");
+        }
+        image[off + 2] ^= 1;
+        if validate_rampatch_image(&image, version) != Err(QcaError::FirmwareInvalid) {
+            return TestResult::Fail("mismatched Qualcomm ROM accepted");
+        }
+    }
+    TestResult::Pass
+}
+kernel_test_in!("drivers/usb/btusb", smoke_btusb_qca_rome_and_wcn785x);
+
 /// HCI Command Complete retains its leading Status byte. Keep the USB
 /// Stage-0 parser aligned with the shared Bluetooth controller parser.
 fn smoke_btusb_local_version_skips_status() -> TestResult {

@@ -2,7 +2,7 @@
 // SPDX-FileCopyrightText: NARF contributors
 // Linux kernel credits: see LICENSES.md.
 
-//! Qualcomm WCN6855 USB firmware transport.
+//! Qualcomm Rome, WCN6855 and WCN785x USB firmware transport.
 //!
 //! WCN6855 USB parts expose a small DFU protocol before normal HCI use:
 //! vendor control-IN requests return the target version and patch status,
@@ -10,10 +10,10 @@
 //! bulk-OUT accepts the remaining image body.  This is deliberately separate
 //! from Qualcomm's UART `0xFC00` EDL protocol.
 //!
-//! Reference: Linux `drivers/bluetooth/btusb.c`, GPL-2.0-only, consulted
+//! Reference: Linux `drivers/bluetooth/btusb.c`, GPL-2.0-or-later, consulted
 //! under NARF's GPL-2.0-or-later licensing.  Relevant routines are
-//! `btusb_setup_qca`, `btusb_setup_qca_download_fw`, and the WCN6855 rows in
-//! `qca_devices_table`.
+//! `btusb_setup_qca`, `btusb_setup_qca_download_fw`, `qca_extract_board_id`
+//! and [Linux v6.16 qca_devices_table](https://github.com/torvalds/linux/blob/v6.16/drivers/bluetooth/btusb.c).
 
 extern crate alloc;
 
@@ -71,7 +71,12 @@ impl QcaVersion {
 
     pub(crate) fn board_id(self) -> u16 {
         if ((self.flag >> 8) as u8) == QCA_FLAG_MULTI_NVM {
-            ((self.chip_id as u16) << 8) | self.platform_id as u16
+            let id = u16::from_be_bytes([self.chip_id, self.platform_id]);
+            if id == u16::MAX {
+                0
+            } else {
+                id
+            }
         } else {
             0
         }
@@ -93,7 +98,52 @@ struct DeviceInfo {
     patch_version_offset: usize,
 }
 
-const WCN6855_DEVICES: &[DeviceInfo] = &[
+// 2026-12-14: extend the NARF btusb_qca.rs loader (github.com/hodgesds/narf
+// @ b4c08b627) with ROM geometry from the Linux v6.16 table cited above,
+// (C) 2005-2008 Marcel Holtmann.
+const QCA_DEVICES: &[DeviceInfo] = &[
+    DeviceInfo {
+        rom_version: 0x0000_0100,
+        image_header_len: 20,
+        nvm_header_len: 4,
+        patch_version_offset: 8,
+    },
+    DeviceInfo {
+        rom_version: 0x0000_0101,
+        image_header_len: 20,
+        nvm_header_len: 4,
+        patch_version_offset: 8,
+    },
+    DeviceInfo {
+        rom_version: 0x0000_0200,
+        image_header_len: 28,
+        nvm_header_len: 4,
+        patch_version_offset: 16,
+    },
+    DeviceInfo {
+        rom_version: 0x0000_0201,
+        image_header_len: 28,
+        nvm_header_len: 4,
+        patch_version_offset: 16,
+    },
+    DeviceInfo {
+        rom_version: 0x0000_0300,
+        image_header_len: 28,
+        nvm_header_len: 4,
+        patch_version_offset: 16,
+    },
+    DeviceInfo {
+        rom_version: 0x0000_0302,
+        image_header_len: 28,
+        nvm_header_len: 4,
+        patch_version_offset: 16,
+    },
+    DeviceInfo {
+        rom_version: 0x0019_0200,
+        image_header_len: 40,
+        nvm_header_len: 4,
+        patch_version_offset: 16,
+    },
     DeviceInfo {
         rom_version: 0x0013_0100,
         image_header_len: 40,
@@ -159,7 +209,7 @@ pub(crate) enum QcaError {
 }
 
 fn device_info(rom_version: u32) -> Option<DeviceInfo> {
-    WCN6855_DEVICES
+    QCA_DEVICES
         .iter()
         .copied()
         .find(|info| info.rom_version == rom_version)
@@ -301,9 +351,9 @@ async fn load_named_image(
     download_image(xhci, slot_id, bulk_out_dci, view.bytes, header_len).await
 }
 
-/// Bring a WCN6855 USB controller out of ROM/DFU state before normal HCI.
+/// Bring a supported Qualcomm USB controller out of ROM/DFU before HCI.
 /// Already-patched controllers do not require firmware-registry authority.
-pub(crate) async fn setup_wcn6855(
+pub(crate) async fn setup_qca(
     xhci: &Xhci,
     slot_id: u8,
     bulk_out_dci: u8,
@@ -334,6 +384,9 @@ pub(crate) async fn setup_wcn6855(
 
     // The running patch version affects board/NVM selection.
     version = read_version(xhci, slot_id).await?;
+    if version.rom_version != info.rom_version {
+        return Err(QcaError::MalformedVersion);
+    }
     if status & QCA_SYSCFG_UPDATED == 0 {
         let names = firmware_names(version);
         load_named_image(
@@ -346,7 +399,7 @@ pub(crate) async fn setup_wcn6855(
         )
         .await?;
 
-        // WCN6855 2.1 resets internally to apply NVM.
+        // WCN6855 2.1 and later reset internally to apply NVM.
         if info.rom_version >= 0x0013_0201 {
             cooperative_delay_ms(100).await;
         }

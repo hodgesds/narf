@@ -748,17 +748,21 @@ identity and complete firmware/protocol enable before generic HCI commands.
   keyboard and 3-byte mouse layouts.
 - **USB transport + quirks** (`usb_transport` / `btusb_quirks`): standard
   Wireless Controller class matching, HCI USB framing, vendor-family lookup,
-  firmware candidates, and WCN6855 target identity `10ab:9309`. The concrete
-  endpoint/DFU implementation lives in `narf-drivers-usb`; late USB discovery
+  firmware candidates, and WCN6855 target identity `10ab:9309`. Qualcomm USB
+  DFU selects 20-byte (Rome 1.x), 28-byte (Rome 2.x/3.x) or 40-byte
+  (WCN6855/WCN785x 2.0) patch headers by ROM, not by OEM USB ID. Board
+  ID 0xffff selects the unqualified NVM. MT792x OEM IDs route to WMT,
+  where the controller register must identify supported silicon (MT7961,
+  MT7922 or MT7925); an OEM label alone cannot select a blob.
+  The concrete endpoint/DFU
+  implementation lives in `narf-drivers-bluetooth-btusb`; late USB discovery
   adopts its completed async bring-up through `register_ready_transport`.
 
 ### Out of scope (deliberate)
-- Realtek / Broadcom USB vendor firmware protocols (Intel, MediaTek and
-  Qualcomm loaders live in `narf-drivers-bluetooth-btusb::btusb`) and Bluetooth
-  policy daemons.
+- Bluetooth policy daemons. USB vendor firmware loaders (Intel, Realtek,
+  Broadcom, MediaTek and Qualcomm) live in the separate btusb driver crate.
 - Pairing initiation from the kernel on application policy trigger
-  (no upper-layer trigger API yet), and SCO/eSCO isochronous USB
-  transport. Staged channel payloads have no socket/devfs consumer
+  (no upper-layer trigger API yet). Staged channel payloads have no socket/devfs consumer
   yet (drain APIs exist; wiring is follow-up).
 
 ## Cap surface
