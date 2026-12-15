@@ -4,12 +4,15 @@
 
 //! Chelsio T4/T5/T6 NIC — dual-build (built-in or loadable `.ko`).
 //!
-//! See `narf-drivers-net-e1000` for the reference pattern. There is
-//! no datapath: cxgb4 is explicitly not implemented (issue #799) —
-//! the built-in build in [`cxgb4`] registers a refusal-only PCI
-//! match, and the `module` build registers through the
-//! `narf_register_pci_driver` KSYMTAB export with a probe that
-//! returns `-ENOSYS`.
+//! Datapath programme slice 1 (#3950): [`wire`] carries the grounded
+//! FW-mailbox admission formats (command framing, HELLO MASTER/SLAVE
+//! negotiation, capability mask — transcribed from Linux
+//! `t4fw_api.h`; see `drivers/net/specification/cxgb4.md`) compiled
+//! into both builds, fixture-tested in the built-in build. Probe
+//! still refuses honestly — [`cxgb4`] registers a refusal-only
+//! vendor-wide PCI match, and the `module` build's probe returns
+//! `-ENOSYS` — until the mailbox transport slice can complete
+//! HELLO/CAPS_CONFIG and allocate a VI/queues. No hardware claim.
 
 #![no_std]
 #![forbid(unsafe_op_in_unsafe_fn)]
@@ -25,6 +28,8 @@ pub use narf_drivers_net_core::*;
 
 #[cfg(feature = "builtin")]
 pub mod cxgb4;
+
+pub mod wire;
 
 #[cfg(feature = "module")]
 mod module_probe;

@@ -1,14 +1,22 @@
 # drivers/net/cxgb4 — Chelsio T4/T5/T6 NIC
 
-Explicitly not implemented (issue #799, peripherals program #746).
+Datapath programme (#3950), slice 1: `src/wire.rs` carries the
+grounded FW-mailbox admission formats — big-endian command
+framing, `FW_HELLO_CMD` MASTER/SLAVE negotiation, capability
+mask — transcribed from Linux `t4fw_api.h` and fixture-tested.
+The spec is [specification/cxgb4.md](../specification/cxgb4.md).
 
-The Chelsio Terminator 10/40GbE datapath is out of this program's
-desktop scope (T4–T6 are server parts), so no datapath is implemented
-and none is planned in this lane. `cxgb4.rs` registers one vendor-wide
-PCI match for Chelsio (`0x1425`) whose probe declines every device
-with `ProbeError::NotForThisDriver`, so the device stays unbound and
-available to other claimants instead of looking like a present driver
-that does nothing. The loadable-module probe already refused with
-`-ENOSYS`; see `module_probe.rs`.
+Probe still refuses honestly: `cxgb4.rs` registers one
+vendor-wide PCI match for Chelsio (`0x1425`) whose probe
+declines every device with `ProbeError::NotForThisDriver`
+(`-ENOSYS` in the `.ko`), so the device stays unbound and
+available to other claimants. There is no TX/RX path until the
+mailbox transport + SGE slices land; cxgb4 is the largest of
+the server-NIC programmes. No Chelsio adapter is in the
+recorded fleet; no hardware claim is made.
 
-- Spec: [drivers/net specification](../specification/spec.md)
+Dual-build: `wire` is pure `core` code compiled into both the
+built-in build and the loadable `.ko`, following the mlx4
+shared-engine shape.
+
+- Spec: [drivers/net specification](../specification/cxgb4.md)
