@@ -59,7 +59,8 @@ pub enum ResourceItem {
         translation: u32,
         length: u32,
     },
-    /// Large 64-bit Address Space Descriptor (large tag 0x08): same fields but u64.
+    /// Large 64-bit (QWord) Address Space Descriptor (large tag 0x0A,
+    /// full byte 0x8A): same fields as [`Self::AddressSpace32`] but u64.
     AddressSpace64 {
         kind: u8,
         flags: u8,
@@ -69,6 +70,57 @@ pub enum ResourceItem {
         max: u64,
         translation: u64,
         length: u64,
+    },
+    /// Large 16-bit (Word) Address Space Descriptor (large tag 0x08,
+    /// full byte 0x88). ACPI 6.5 §6.4.3.5.3. Firmware uses it for PCI
+    /// host-bridge bus-number ranges and legacy I/O windows.
+    AddressSpace16 {
+        kind: u8,
+        flags: u8,
+        type_flags: u8,
+        granularity: u16,
+        min: u16,
+        max: u16,
+        translation: u16,
+        length: u16,
+    },
+    /// Large Extended Address Space Descriptor (large tag 0x0B, full
+    /// byte 0x8B). ACPI 6.5 §6.4.3.5.4: the QWord fields plus a
+    /// revision and the type-specific attribute word (memory
+    /// attributes such as EFI_MEMORY_UC/WC/WT/WB for kind 0).
+    ExtendedAddressSpace {
+        kind: u8,
+        flags: u8,
+        type_flags: u8,
+        revision: u8,
+        granularity: u64,
+        min: u64,
+        max: u64,
+        translation: u64,
+        length: u64,
+        attributes: u64,
+    },
+    /// Large 24-bit Memory Range Descriptor (large tag 0x01, full byte
+    /// 0x81). ACPI 6.5 §6.4.3.1. The descriptor stores bits 23:8 of
+    /// the base addresses and of the length; `min`, `max` and `length`
+    /// here are already scaled to bytes (`<< 8`), as Linux's
+    /// `acpi_dev_resource_memory` does. `alignment` is in bytes, with
+    /// 0 meaning 64 KiB.
+    Memory24 {
+        info: u8,
+        min: u32,
+        max: u32,
+        alignment: u16,
+        length: u32,
+    },
+    /// Small Fixed DMA Descriptor (small tag type 0xA, full byte 0x55).
+    /// ACPI 6.5 §6.4.2.4: DMA request line, channel and transfer width
+    /// (0 = 8-bit … 5 = 256-bit). Used by LPSS / FCH I2C, SPI and UART
+    /// controllers that hand their DMA requests to a shared engine.
+    FixedDma {
+        request_line: u16,
+        channel: u16,
+        width: u8,
     },
     /// Large Extended Interrupt Descriptor (large tag 0x09): flags, GSI list.
     ExtendedIrq { flags: u8, gsis: Vec<u32> },
@@ -335,6 +387,21 @@ pub fn decode_resource_template(buf: &[u8]) -> Result<Vec<ResourceItem>, Resourc
                         items.push(ResourceItem::FixedIo { base, length });
                     }
                 }
+                // Fixed DMA Descriptor (type 0xA), payload 5 bytes
+                0x0A => {
+                    if payload_len < 5 {
+                        items.push(ResourceItem::Unknown {
+                            tag,
+                            payload: payload.to_vec(),
+                        });
+                    } else {
+                        items.push(ResourceItem::FixedDma {
+                            request_line: u16::from_le_bytes([payload[0], payload[1]]),
+                            channel: u16::from_le_bytes([payload[2], payload[3]]),
+                            width: payload[4],
+                        });
+                    }
+                }
                 _ => {
                     items.push(ResourceItem::Unknown {
                         tag,
@@ -361,6 +428,23 @@ pub fn decode_resource_template(buf: &[u8]) -> Result<Vec<ResourceItem>, Resourc
             pos += payload_len;
 
             match item_type {
+                // Large tag 0x01 = 24-bit Memory Range Descriptor, 9 bytes payload
+                0x01 => {
+                    if payload_len < 9 {
+                        items.push(ResourceItem::Unknown {
+                            tag,
+                            payload: payload.to_vec(),
+                        });
+                    } else {
+                        items.push(ResourceItem::Memory24 {
+                            info: payload[0],
+                            min: u32::from(le16(payload, 1)) << 8,
+                            max: u32::from(le16(payload, 3)) << 8,
+                            alignment: le16(payload, 5),
+                            length: u32::from(le16(payload, 7)) << 8,
+                        });
+                    }
+                }
                 // Large tag 0x05 = 32-bit Memory Range Descriptor, 17 bytes payload
                 0x05 => {
                     if payload_len < 17 {
@@ -452,8 +536,10 @@ pub fn decode_resource_template(buf: &[u8]) -> Result<Vec<ResourceItem>, Resourc
                         });
                     }
                 }
-                // Large tag 0x08 = 64-bit Address Space Descriptor, ≥43 bytes payload
-                0x08 => {
+                // Large tag 0x0A = QWord (64-bit) Address Space Descriptor,
+                // ≥43 bytes payload. (0x08 is the Word descriptor; ACPICA
+                // `ACPI_RESOURCE_NAME_ADDRESS64` is 0x8A.)
+                0x0A => {
                     if payload_len < 43 {
                         items.push(ResourceItem::Unknown {
                             tag,
@@ -525,6 +611,53 @@ pub fn decode_resource_template(buf: &[u8]) -> Result<Vec<ResourceItem>, Resourc
                         });
                     }
                 }
+                // Large tag 0x08 = Word (16-bit) Address Space Descriptor,
+                // ≥13 bytes payload (ACPICA `ACPI_RESOURCE_NAME_ADDRESS16`,
+                // 0x88). An optional ResourceSource may follow.
+                0x08 => {
+                    if payload_len < 13 {
+                        items.push(ResourceItem::Unknown {
+                            tag,
+                            payload: payload.to_vec(),
+                        });
+                    } else {
+                        items.push(ResourceItem::AddressSpace16 {
+                            kind: payload[0],
+                            flags: payload[1],
+                            type_flags: payload[2],
+                            granularity: le16(payload, 3),
+                            min: le16(payload, 5),
+                            max: le16(payload, 7),
+                            translation: le16(payload, 9),
+                            length: le16(payload, 11),
+                        });
+                    }
+                }
+                // Large tag 0x0B = Extended Address Space Descriptor, 53
+                // bytes payload (ACPICA
+                // `ACPI_RESOURCE_NAME_EXTENDED_ADDRESS64`, 0x8B).
+                0x0B => {
+                    if payload_len < 53 {
+                        items.push(ResourceItem::Unknown {
+                            tag,
+                            payload: payload.to_vec(),
+                        });
+                    } else {
+                        items.push(ResourceItem::ExtendedAddressSpace {
+                            kind: payload[0],
+                            flags: payload[1],
+                            type_flags: payload[2],
+                            revision: payload[3],
+                            // payload[4] is reserved.
+                            granularity: le64(payload, 5),
+                            min: le64(payload, 13),
+                            max: le64(payload, 21),
+                            translation: le64(payload, 29),
+                            length: le64(payload, 37),
+                            attributes: le64(payload, 45),
+                        });
+                    }
+                }
                 // Large tag 0x09 = Extended Interrupt Descriptor
                 // Payload: flags(1), count(1), count*4 bytes of GSIs, [ResourceSourceIndex + Source]
                 0x09 => {
@@ -581,6 +714,18 @@ pub fn decode_resource_template(buf: &[u8]) -> Result<Vec<ResourceItem>, Resourc
             }
         }
     }
+}
+
+/// Little-endian `u16` at `off` (caller checked the length).
+fn le16(p: &[u8], off: usize) -> u16 {
+    u16::from_le_bytes([p[off], p[off + 1]])
+}
+
+/// Little-endian `u64` at `off` (caller checked the length).
+fn le64(p: &[u8], off: usize) -> u64 {
+    let mut b = [0u8; 8];
+    b.copy_from_slice(&p[off..off + 8]);
+    u64::from_le_bytes(b)
 }
 
 // ── GPIO + Serial-Bus helpers ────────────────────────────────────────────────
