@@ -1650,6 +1650,37 @@ fn tx_skb_udp_carries_so_priority() -> TestResult {
 }
 kernel_test_in!("net/tx-skb", tx_skb_udp_carries_so_priority);
 
+/// `SCM_TXTIME` on a UDP datagram: the launch time rides as
+/// `skb->tstamp` EDT to queue selection (where the `fq` qdisc
+/// holds it), not silently dropped at the socket layer.
+fn tx_skb_udp_carries_txtime_edt() -> TestResult {
+    let (nic, name) = skb_router();
+    let edt_ns = narf_scheduler::narf_time::monotonic_ns() + 5_000_000;
+    let opts = crate::udp_sock::UdpOptions {
+        edt_ns,
+        ..crate::udp_sock::UdpOptions::default()
+    };
+    let sent = crate::udp_sock::udp_send_from(
+        0,
+        5002,
+        crate::udp_sock::SocketAddrV4::new(SKB_PEER, 9),
+        b"txtime",
+        &opts,
+        None,
+    );
+    let picks = nic.picks.lock().clone();
+    iface::unregister(&name);
+    kt_assert_eq!(sent, Ok(6));
+    kt_assert!(
+        picks
+            .iter()
+            .any(|&(proto, info)| proto == 17 && info.edt_ns == edt_ns),
+        "the datagram's SCM_TXTIME EDT did not reach queue selection"
+    );
+    TestResult::Pass
+}
+kernel_test_in!("net/tx-skb", tx_skb_udp_carries_txtime_edt);
+
 /// A forwarded packet keeps the RX queue the driver recorded
 /// (`skb_record_rx_queue` → `skb_tx_hash`'s `skb_get_rx_queue`) and gets
 /// `skb->priority = rt_tos2priority(iph->tos)` (`ip_forward`): a TOS of

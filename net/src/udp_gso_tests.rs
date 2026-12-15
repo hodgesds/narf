@@ -537,6 +537,7 @@ fn smoke_udp_gso_v6_segments_and_errors() -> TestResult {
             gso_size,
             no_check6_tx: false,
             priority: 0,
+            edt_ns: 0,
         };
         let payload = pattern(3 * 1200 + 100);
         if send6(&payload, gso(1200)) != Ok(3700) {
@@ -568,6 +569,7 @@ fn smoke_udp_gso_v6_segments_and_errors() -> TestResult {
             gso_size,
             no_check6_tx: true,
             priority: 0,
+            edt_ns: 0,
         };
         if send6(&payload[..100], no_check(1200)) != Err(Udp6SendError::GsoInvalid) {
             return Err("UDP_NO_CHECK6_TX with GSO is not EINVAL");

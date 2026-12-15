@@ -112,6 +112,13 @@ pub struct UdpOptions {
     /// `cork->tx_flags`, the key `__ip_append_data` took). Linux puts it on
     /// the datagram's first skb: the first fragment, the first GSO segment.
     pub tstamp: Option<crate::sock_tstamp::TxReq>,
+    /// `SCM_TXTIME` launch time as a monotonic Earliest Departure
+    /// Time (`skb->tstamp`, `ip_setup_cork` -> `cork->transmit_time`
+    /// converted by the socket layer from the `SO_TXTIME` clock);
+    /// 0 = send at once. The `fq` qdisc holds the datagram (and
+    /// every fragment/GSO segment, `ip_copy_metadata`) until then;
+    /// other qdiscs ignore it, as in Linux.
+    pub edt_ns: u64,
 }
 
 impl Default for UdpOptions {
@@ -132,6 +139,7 @@ impl Default for UdpOptions {
             no_check_tx: false,
             priority: 0,
             tstamp: None,
+            edt_ns: 0,
         }
     }
 }
@@ -423,6 +431,8 @@ struct PendingUdp4 {
     priority: u32,
     /// The datagram's timestamp request, on its first frame.
     tstamp: Option<crate::sock_tstamp::TxReq>,
+    /// `skb->tstamp` EDT (`SCM_TXTIME`), on every frame.
+    edt_ns: u64,
 }
 
 const MAX_PENDING_UDP4_PACKETS: usize = 256;
@@ -471,7 +481,7 @@ pub(crate) fn neighbor_resolved(net_ns_id: u64, iface_name: &str, neighbor: [u8;
         let info = iface::TxSkbInfo {
             priority: packet.priority,
             rx_queue: None,
-            edt_ns: 0,
+            edt_ns: packet.edt_ns,
         };
         let _ = crate::sock_tstamp::xmit_tstamped(
             &iface,
@@ -765,7 +775,7 @@ fn udp_send_inner(
     let info = iface::TxSkbInfo {
         priority: options.priority,
         rx_queue: None,
-        edt_ns: 0,
+        edt_ns: options.edt_ns,
     };
     // A datagram that leaves as one frame — no GSO segmentation, no
     // fragmentation, no neighbour to wait for — is built straight into a
@@ -924,6 +934,7 @@ fn udp_send_inner(
                     frame,
                     priority: options.priority,
                     tstamp: options.tstamp.clone().filter(|_| i == 0),
+                    edt_ns: options.edt_ns,
                 })
                 .collect(),
         )?;

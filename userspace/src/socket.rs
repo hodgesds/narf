@@ -3543,6 +3543,44 @@ impl SocketFile {
             .remove(&crate::handlers::current_task_id())
     }
 
+    /// This send's `SCM_TXTIME` as a monotonic EDT for the UDP paths
+    /// (`__sock_cmsg_send` -> `sockc.transmit_time` ->
+    /// `ip_setup_cork`/`ip6_setup_cork` -> `skb->tstamp`, which the
+    /// `fq` qdisc honours). The launch time is in the `SO_TXTIME`
+    /// clock: CLOCK_MONOTONIC is already the EDT clock,
+    /// CLOCK_REALTIME converts by the wall offset and CLOCK_TAI by
+    /// wall + TAI offset. A PHC clockid names a hardware launch
+    /// clock no qdisc here can convert, and the
+    /// `SOF_TXTIME_DEADLINE_MODE`/`REPORT_ERRORS` flags have no
+    /// deadline-drop/error-queue plumbing on the UDP path: both are
+    /// refused `-EINVAL` rather than accepted and silently ignored
+    /// (the packet-socket path still carries them to the driver).
+    /// A launch time in the past is due now. 0 = no txtime.
+    pub(crate) fn take_send_txtime_edt(&self) -> Result<u64, SockError> {
+        let Some(txtime) = self.take_send_txtime() else {
+            return Ok(0);
+        };
+        let (clockid, flags) = {
+            let o = self.options.lock();
+            (o.ext.txtime_clockid, o.ext.txtime_flags)
+        };
+        if flags != 0 {
+            return Err(SockError::InvalidArg);
+        }
+        let offset_ns: i128 = match clockid {
+            1 => 0, // CLOCK_MONOTONIC
+            0 => i128::from(narf_scheduler::narf_time::wall_offset_ns()),
+            11 => {
+                i128::from(narf_scheduler::narf_time::wall_offset_ns())
+                    + i128::from(narf_scheduler::narf_time::hrtimer::tai_offset_secs())
+                        * 1_000_000_000
+            }
+            _ => return Err(SockError::InvalidArg),
+        };
+        let edt = i128::from(txtime) - offset_ns;
+        Ok(edt.clamp(0, i128::from(u64::MAX)) as u64)
+    }
+
     /// The GSO size a UDP send uses: `ipc.gso_size = up->gso_size`, then
     /// overridden by a `UDP_SEGMENT` cmsg; a malformed `SOL_UDP` cmsg is
     /// -EINVAL (`udp_sendmsg` / `udpv6_sendmsg` → `udp_cmsg_send`).

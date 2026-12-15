@@ -480,6 +480,9 @@ pub struct Udp6TxOpts {
     /// `skb->priority`: `ipc6.sockc.priority` (`sk_priority`, or this
     /// send's `SO_PRIORITY` cmsg), set by `ip6_make_skb`.
     pub priority: u32,
+    /// `SCM_TXTIME` launch time as a monotonic EDT (`skb->tstamp`);
+    /// 0 = send at once. See `udp_sock::UdpOptions::edt_ns`.
+    pub edt_ns: u64,
 }
 
 #[derive(Debug)]
@@ -497,6 +500,8 @@ struct PendingUdp6 {
     priority: u32,
     /// The datagram's `SO_TIMESTAMPING` request, on its first segment.
     tstamp: Option<crate::sock_tstamp::TxReq>,
+    /// `skb->tstamp` EDT (`SCM_TXTIME`), on every segment.
+    edt_ns: u64,
 }
 
 const MAX_PENDING_UDP6_PACKETS: usize = 256;
@@ -563,6 +568,7 @@ pub fn neighbor_resolved(net_ns_id: u64, iface_name: &str, neighbor: [u8; 16], m
             packet.mtu,
             packet.may_fragment,
             packet.priority,
+            packet.edt_ns,
             packet.tstamp.as_ref(),
         );
     }
@@ -604,6 +610,7 @@ pub fn __pending_udp6_test_insert(net_ns_id: u64, iface: &str, neighbor: [u8; 16
         may_fragment: false,
         priority: 0,
         tstamp: None,
+        edt_ns: 0,
     })
     .is_ok()
 }
@@ -855,6 +862,7 @@ pub fn send_udp_tstamped(
                 may_fragment,
                 priority: tx.priority,
                 tstamp: tstamp.clone().filter(|_| i == 0),
+                edt_ns: tx.edt_ns,
             })?;
         }
         start_neighbor_resolution(net_ns_id, &iface_name, source, neighbor_ip);
@@ -874,6 +882,7 @@ pub fn send_udp_tstamped(
             path_mtu,
             may_fragment,
             tx.priority,
+            tx.edt_ns,
             tstamp.take(),
         )?;
     }
@@ -904,12 +913,13 @@ fn emit_udp6(
     mtu: u32,
     may_fragment: bool,
     priority: u32,
+    edt_ns: u64,
     mut tstamp: Option<&crate::sock_tstamp::TxReq>,
 ) -> Result<(), Udp6SendError> {
     let info = crate::iface::TxSkbInfo {
         priority,
         rx_queue: None,
-        edt_ns: 0,
+        edt_ns,
     };
     if IPV6_HDR_LEN + udp.len() <= mtu as usize {
         return xmit_ipv6_tstamped(

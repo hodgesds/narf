@@ -1051,6 +1051,12 @@ impl SocketFile {
             Ok(g) => g,
             Err(e) => return SocketOpResult::Err(e),
         };
+        // `SCM_TXTIME` -> `skb->tstamp` EDT (see
+        // `take_send_txtime_edt`); refused clocks/flags are EINVAL.
+        let edt_ns = match self.take_send_txtime_edt() {
+            Ok(e) => e,
+            Err(e) => return SocketOpResult::Err(e),
+        };
         if cmsg_oif != 0 && !super::sockopt::ifindex_exists(ns, cmsg_oif) {
             // `ip_route_output_key_hash_rcu`: the flow's oif names no device.
             return SocketOpResult::Err(SockError::NoDevice);
@@ -1065,6 +1071,7 @@ impl SocketFile {
                 gso_size,
                 cmsg_oif,
                 src_override,
+                edt_ns,
             );
         }
         let (dev, broadcast, ip_ttl, ip_tos, ip_pmtudisc, no_check, priority) = {
@@ -1219,6 +1226,7 @@ impl SocketFile {
                 // `ip_setup_cork`: `cork->priority = sk->sk_priority`.
                 priority,
                 tstamp: tstamp.clone(),
+                edt_ns,
                 ..Default::default()
             };
             let dst = narf_net::udp_sock::SocketAddrV4::new(dest.0.to_be_bytes(), dest.1);
@@ -1405,6 +1413,7 @@ impl SocketFile {
         gso_size: u16,
         cmsg_oif: u32,
         src_override: Option<u32>,
+        edt_ns: u64,
     ) -> SocketOpResult {
         let ns = self.net_ns_id();
         let (egress, mc_loop, mc_ttl, ip_tos, ip_pmtudisc, no_check, priority) = {
@@ -1528,6 +1537,7 @@ impl SocketFile {
             no_check_tx: no_check,
             priority,
             tstamp,
+            edt_ns,
             ..Default::default()
         };
         let dst = narf_net::udp_sock::SocketAddrV4::new(dest.0.to_be_bytes(), dest.1);
