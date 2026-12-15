@@ -89,6 +89,11 @@ pub struct RttEstimator {
     pub valid: bool,
     /// Number of timeout backoffs since the last usable RTT sample.
     pub backoff_count: u32,
+    /// Minimum RTT sample seen (`RACK.min_RTT`, RFC 8985 §6.1; Linux
+    /// `tcp_min_rtt`). 0 until the first sample. Linux windows this
+    /// estimate (`minmax` over the connection); NARF keeps the plain
+    /// minimum, so the RACK reordering window only ever shrinks.
+    pub min_rtt_ns: u64,
 }
 
 impl Default for RttEstimator {
