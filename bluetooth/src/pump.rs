@@ -8214,6 +8214,10 @@ pub fn pump_once(index: usize) -> PumpStep {
 pub fn __test_reset() {
     PUMPS.lock().clear();
     crate::bnep::__test_reset();
+    // Park flags outlive a test's controller: a test that powers
+    // off through mgmt and resets would otherwise leave the next
+    // test's pump parked on the same index.
+    crate::pm::__reset_for_test();
     SPAWN_ENABLED.store(false, Ordering::Release);
     #[cfg(any(test, feature = "kernel-test"))]
     test_entropy::clear();
@@ -11718,6 +11722,12 @@ mod tests {
         open.encode(&mut payload);
         fake.enqueue_acl(acl_packet(handle, &BFrame::new(CID_SIGNALLING, payload)));
         let _ = pump_once(0);
+        // The channel is claimable once both directions are
+        // configured (§6.1.1); BNEP needs the 1691-byte MTU.
+        if !peer_configure_bredr(&fake, handle, 0x0040, 0x0040, 1691) {
+            reset_all();
+            return TestResult::Fail("BNEP channel Configure Request missing");
+        }
         let Some((h, cid, _, peer)) = take_pending_channel(0, bnep::PSM_BNEP, false) else {
             reset_all();
             return TestResult::Fail("BNEP channel should be claimable");
@@ -11895,6 +11905,12 @@ mod tests {
         open.encode(&mut payload);
         fake.enqueue_acl(acl_packet(handle, &BFrame::new(CID_SIGNALLING, payload)));
         let _ = pump_once(0);
+        // The channel is claimable once both directions are
+        // configured (§6.1.1); BNEP needs the 1691-byte MTU.
+        if !peer_configure_bredr(&fake, handle, 0x0040, 0x0040, 1691) {
+            reset_all();
+            return TestResult::Fail("BNEP channel Configure Request missing");
+        }
         let Some((h, cid, _, peer)) = take_pending_channel(0, bnep::PSM_BNEP, false) else {
             reset_all();
             return TestResult::Fail("BNEP channel should be claimable");
