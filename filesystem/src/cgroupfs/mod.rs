@@ -6,7 +6,7 @@
 //!
 //! The hierarchy is a tree of cgroups, each tracking the processes that
 //! belong to it and exposing the standard v2 control-file interface.
-//! Resource *controllers* (pids, memory, cpu, io, cpuset, misc, …)
+//! Resource *controllers* (pids, memory, cpu, io, cpuset, misc, hugetlb, …)
 //! register themselves at boot ([`controller::register_controller`])
 //! and attach per-cgroup state when enabled via `cgroup.subtree_control`
 //! — see [`controller`] and the per-controller submodules.
@@ -36,6 +36,8 @@ pub mod controller;
 pub mod cpu;
 #[cfg(feature = "cgroup-cpuset")]
 pub mod cpuset;
+#[cfg(feature = "cgroup-hugetlb")]
+pub mod hugetlb;
 #[cfg(feature = "cgroup-io")]
 pub mod io;
 #[cfg(feature = "cgroup-memory")]
@@ -80,6 +82,8 @@ pub fn register_builtin_controllers() {
     register_controller(Arc::new(cpuset::CpuSetController));
     #[cfg(feature = "cgroup-io")]
     register_controller(Arc::new(io::IoController));
+    #[cfg(feature = "cgroup-hugetlb")]
+    register_controller(Arc::new(hugetlb::HugetlbController));
 }
 
 // ── Cgroup type (v2 §"Threads") ─────────────────────────────────────
@@ -1663,7 +1667,7 @@ fn enable_threaded(cg: &Arc<Cgroup>) -> Result<(), FsError> {
         .enabled
         .lock()
         .iter()
-        .any(|name| matches!(*name, "memory" | "io" | "misc"))
+        .any(|name| matches!(*name, "memory" | "io" | "misc" | "hugetlb"))
     {
         return Err(FsError::Unsupported);
     }

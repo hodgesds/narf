@@ -721,6 +721,37 @@ pub(crate) fn alloc_hugepage_on(size: HugeSize, node: usize) -> Result<HugeFrame
     Ok(HugeFrame { phys, size })
 }
 
+/// Charge freshly allocated hugetlb pages to the current task's hugetlb
+/// cgroup (`hugetlb_cgroup_charge_cgroup` + `hugetlb_cgroup_charge_cgroup_rsvd`
+/// with `hugetlb_cgroup_commit_charge`). `true` when charged, or when there is
+/// no controller or no attributable task; `false` when a `hugetlb.<size>.max`
+/// or `.rsvd.max` on the chain refused them, in which case nothing is charged
+/// and the caller returns the frames with [`free_hugepage`].
+///
+/// LINUX-GAP: NARF populates a `MAP_HUGETLB` mapping in its `mmap`, so the
+/// fault charge Linux takes at the first touch (refused with `SIGBUS`) is
+/// taken here with the reservation charge, and a refusal of either fails the
+/// `mmap` with `-ENOMEM`. Both counters are uncharged when the page returns
+/// to the pool.
+pub fn charge_hugetlb_cgroup(frames: &[HugeFrame]) -> bool {
+    #[cfg(feature = "cgroup")]
+    {
+        let Some(first) = frames.first() else {
+            return true;
+        };
+        let pages: Vec<(u64, usize)> = frames
+            .iter()
+            .map(|f| (f.phys, f.node().min(MAX_NUMA_NODES - 1)))
+            .collect();
+        crate::cgroup_charge::hugetlb_charge_current(first.size_bytes(), &pages)
+    }
+    #[cfg(not(feature = "cgroup"))]
+    {
+        let _ = frames;
+        true
+    }
+}
+
 /// Return a hugepage to the pool. Caller asserts the frame came
 /// from a prior `alloc_hugepage_*` of the matching size.
 pub fn free_hugepage(frame: HugeFrame) {
@@ -737,6 +768,11 @@ pub fn free_hugepage(frame: HugeFrame) {
             return;
         }
     }
+    // The last owner is gone: the page leaves the hugetlb cgroup that charged
+    // it (`free_huge_folio` -> `hugetlb_cgroup_uncharge_folio`), before POOL is
+    // taken so the controller's own lock never nests inside it.
+    #[cfg(feature = "cgroup")]
+    crate::cgroup_charge::hugetlb_uncharge(frame.phys);
     let node = frame.node().min(MAX_NUMA_NODES - 1);
     let release = {
         let mut pool = POOL.lock();

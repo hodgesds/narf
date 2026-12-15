@@ -67,6 +67,7 @@ cgroup-cpu    = ["cgroup", "narf-scheduler/cgroup"]
 cgroup-cpuset = ["cgroup", "narf-scheduler/cgroup"]
 cgroup-io     = ["cgroup", "narf-block/cgroup"]
 cgroup-psi    = ["cgroup"]
+cgroup-hugetlb = ["cgroup", "narf-memory/cgroup"]
 
 # Everything.
 cgroup-all = [
@@ -77,6 +78,7 @@ cgroup-all = [
     "cgroup-cpuset",
     "cgroup-io",
     "cgroup-psi",
+    "cgroup-hugetlb",
 ]
 
 [lints]

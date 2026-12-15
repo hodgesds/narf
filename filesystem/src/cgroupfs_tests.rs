@@ -37,6 +37,10 @@ use narf_kernel_test::{kernel_test_in, TestResult};
 use crate::cgroupfs::{fork_inherit, task_exited, CgroupFs};
 use crate::{DirOps, FileType, FsInstance};
 
+#[cfg(feature = "cgroup-hugetlb")]
+#[path = "cgroupfs_hugetlb_tests.rs"]
+mod hugetlb;
+
 // Single-poll future driver — every cgroupfs future is Ready on first
 // poll (no external await points).
 fn poll_once<F: core::future::Future>(mut fut: F) -> Option<F::Output> {
