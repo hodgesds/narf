@@ -16,7 +16,12 @@ AMD command sets (`src/cfi.rs`, from `chips/cfi_probe.c`,
 `gen_probe.c`, `cfi_cmdset_0001.c` and `cfi_cmdset_0002.c`), the
 `cfi-flash` DT binding (`src/physmap.rs`, from
 `maps/physmap-core.c`) and `mtdconcat.c` (`src/concat.rs`) for
-flash nodes with several banks.
+flash nodes with several banks. SPI NOR is the second
+(`src/spi_nor.rs` and `src/sfdp.rs`, from `spi-nor/core.c` and
+`sfdp.c`), over the 1-1-1 `spi-mem` ops of `src/spi_mem.rs`, which
+also adapts a `narf-drivers-spi` device. Nothing creates SPI flash
+devices from firmware yet; a controller driver calls
+`spi_nor::new_device()`.
 
 It has no initcalls, so the storage facade always links it: the
 devfs provider and `/proc/mtd` are set up on the first device
@@ -24,5 +29,6 @@ registration, and the facade registers the `cfi-flash` DT match when
 it is composed. Other flash drivers build on it in separate crates.
 
 - Spec: [`../specification/spec.md`](../specification/spec.md)
-- Smokes: `src/tests.rs` and `src/tests_cfi.rs`, subsystem
+- Smokes: `src/tests.rs`, `src/tests_cfi.rs` and
+  `src/tests_spi_nor.rs`, subsystem
   `drivers/storage/mtd`

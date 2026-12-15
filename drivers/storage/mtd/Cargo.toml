@@ -33,6 +33,8 @@ narf-kernel-test  = { path = "../../../verification/kernel-test" }
 narf-bus          = { path = "../../../bus" }
 narf-memory       = { path = "../../../memory" }
 narf-time         = { path = "../../../time" }
+# SPI NOR runs its spi-mem operations on a SPI device lease.
+narf-drivers-spi  = { path = "../../spi" }
 
 [features]
 kernel-test = []
