@@ -1,0 +1,274 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
+//! PCIe port services — the `pcieport` driver (#3828 remainder).
+//!
+//! Linux binds every root / downstream port to `pcieport`
+//! (`drivers/pci/pcie/portdrv_pci.c`), which allocates the port's
+//! MSI vector(s) and registers the AER (`drivers/pci/pcie/aer.c`)
+//! and native hot-plug (`drivers/pci/hotplug/pciehp_core.c`)
+//! services on them. NARF had both ISRs — [`crate::pcie_aer::aer_isr`]
+//! and [`crate::hotplug::hotplug_isr`] — but nothing ever wired a
+//! vector to them, enabled root-error reporting, or set the Slot
+//! Control interrupt enables, so on the Alder Lake census machine
+//! (root ports `8086:464d`/`51b0`/`51b1`, TB4 root ports
+//! `466e`/`462f`) AER and presence-detect events could not fire.
+//!
+//! This module is that wiring, scoped to the two services whose
+//! ISRs exist:
+//!
+//! - one MSI vector per port (Linux may allocate one per service;
+//!   the AER Root Error Status MSI-number field and the slot
+//!   interrupt both default to vector 0, so one shared vector is
+//!   the Linux single-vector configuration, `pcie_portdrv` with
+//!   `PCIE_PORT_SERVICE_*` on one IRQ);
+//! - AER: root ports only, `configure_aer_defaults` +
+//!   `enable_root_error_reporting` (Linux `aer_enable_rootport`);
+//! - hot-plug: ports whose Slot Capabilities report
+//!   Hot-Plug Capable, Slot Control `HPIE | PDC` (Linux
+//!   `pciehp` enables presence-detect; attention-button / MRL /
+//!   power-fault enables stay off until `hotplug_isr` grows
+//!   handling for them — enabling a source the ISR only clears
+//!   would silently eat the event).
+//!
+//! Not wired, deliberately: PME and DPC port services (no ISR /
+//! recovery owner yet), INTx fallback for ports without MSI
+//! (declined, stays unbound as before), and threaded deferral of
+//! the hot-plug dispatch — `hotplug_isr` dispatches inline, as
+//! its existing contract specifies; Linux `pciehp` threads it.
+
+extern crate alloc;
+
+use alloc::vec::Vec;
+use narf_capabilities::{Cap, Write};
+use narf_lib::sync::IrqSafeSpinLock;
+
+use crate::device::{BusDevice, BusKind};
+use crate::driver_match::{MatchKind, PciMatch, ProbeError};
+use crate::registry::BusDeviceCap;
+
+/// PCI class 06:04 — PCI-to-PCI bridge (root and switch ports).
+pub const BRIDGE_CLASS: u8 = 0x06;
+/// Bridge subclass 04.
+pub const BRIDGE_SUBCLASS: u8 = 0x04;
+
+/// Which port services a port gets. Pure decision, fixture-tested.
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
+pub struct PortServices {
+    /// AER root-error reporting + ISR (root ports with an AER cap).
+    pub aer: bool,
+    /// Native hot-plug presence-detect interrupt.
+    pub hotplug: bool,
+}
+
+impl PortServices {
+    pub fn any(self) -> bool {
+        self.aer || self.hotplug
+    }
+}
+
+/// Linux `get_port_device_capability` distilled to the two
+/// services wired here: AER needs a root port (Root Error
+/// registers exist only there / on RC event collectors, and the
+/// census ports are root ports) with an AER extended capability;
+/// hot-plug needs a root or downstream port whose Slot
+/// Capabilities report Hot-Plug Capable (`PCI_EXP_SLTCAP_HPC`).
+pub fn plan_services(
+    port_type: u8,
+    aer_cap_present: bool,
+    slot_capabilities: Option<u32>,
+) -> PortServices {
+    use crate::pci_cfg::port_type;
+    let aer = port_type == port_type::ROOT_PORT && aer_cap_present;
+    let hotplug = matches!(port_type, port_type::ROOT_PORT | port_type::DOWNSTREAM)
+        && slot_capabilities
+            .map(|c| c & crate::hotplug::slot_cap::HOT_PLUG_CAPABLE != 0)
+            .unwrap_or(false);
+    PortServices { aer, hotplug }
+}
+
+/// Slot Control bits this driver sets: master hot-plug interrupt
+/// enable + presence-detect-changed enable (`PCI_EXP_SLTCTL_HPIE |
+/// PCI_EXP_SLTCTL_PDC`, Linux `include/uapi/linux/pci_regs.h`).
+pub const SLOT_CONTROL_ENABLE: u16 = crate::hotplug::slot_bits::HOT_PLUG_INTERRUPT_ENABLE
+    | crate::hotplug::slot_bits::PRESENCE_DETECT_CHANGED;
+
+/// One wired port, for dedupe across `probe_all` re-runs (the
+/// hot-plug dispatcher re-runs the walk on Attach; a port must
+/// not allocate a second vector or re-enable its sources).
+#[derive(Copy, Clone, Debug)]
+pub struct WiredPort {
+    pub addr: crate::BusAddr,
+    pub vector: u8,
+    pub services: PortServices,
+}
+
+static WIRED: IrqSafeSpinLock<Vec<WiredPort>> = IrqSafeSpinLock::new(Vec::new());
+
+/// Ports wired so far (diagnostic / fixture surface).
+pub fn wired_ports() -> Vec<WiredPort> {
+    WIRED.lock().clone()
+}
+
+fn port_isr(_cookie: u64) -> narf_interrupts::dispatch::IrqStatus {
+    crate::pcie_aer::aer_isr();
+    crate::hotplug::hotplug_isr();
+    narf_interrupts::dispatch::IrqStatus::Handled
+}
+
+/// Probe entry — class 06:04:00 match; declines everything that
+/// is not a root/downstream port with a wireable service, so
+/// exact-match bridge drivers keep priority and non-PCIe bridges
+/// stay unbound exactly as before.
+pub fn probe(device: BusDevice, cap: Cap<BusDeviceCap, Write>) -> Result<(), ProbeError> {
+    if WIRED.lock().iter().any(|w| w.addr == device.addr) {
+        return Ok(());
+    }
+    let cfg_phys = match device.kind {
+        BusKind::Pcie { cfg_phys, .. } => cfg_phys.raw(),
+        _ => return Err(ProbeError::NotForThisDriver),
+    };
+    let Some(port_type) = crate::pci_cfg::pcie_type(&device) else {
+        return Err(ProbeError::NotForThisDriver);
+    };
+    // SAFETY: cfg_phys is the enumerated ECAM window; bounded walks.
+    let aer_off = unsafe { crate::pcie_aer::find_aer_cap_offset(cfg_phys) };
+    // SAFETY: as above.
+    let pcie_off = unsafe { crate::hotplug::find_pcie_cap_offset(cfg_phys) };
+    let slot_caps = pcie_off.map(|off| {
+        // SAFETY: cap offset just validated by the walker.
+        unsafe { crate::hotplug::read_slot_capabilities(cfg_phys, off) }
+    });
+    let services = plan_services(port_type, aer_off.is_some(), slot_caps);
+    if !services.any() {
+        return Err(ProbeError::NotForThisDriver);
+    }
+
+    // MSI first: a port without an MSI capability is declined
+    // before any source is enabled (INTx fallback is remainder).
+    let mut msi =
+        crate::msi::enable_msi(&cap, &device, 1).map_err(|_| ProbeError::NotForThisDriver)?;
+    let vector = narf_interrupts::vector::alloc().map_err(|_| ProbeError::NoMemory)?;
+    narf_interrupts::dispatch::install_handler_named(vector, "pcieport", 0, port_isr);
+    // SAFETY: interrupt-controller bring-up precedes PCI probing
+    // (the mei_me route_msi contract).
+    let target = unsafe { narf_interrupts::current_cpu_target_id() };
+    // SAFETY: probe owns this function's config space; handler is
+    // installed before delivery is enabled below.
+    let programmed = unsafe { crate::msi::program_msi(&mut msi, target, vector) };
+    if programmed.is_err() {
+        let _ = narf_interrupts::remove_handler(vector, "pcieport", 0);
+        let _ = narf_interrupts::vector::free(vector);
+        return Err(ProbeError::BadDevice);
+    }
+
+    // Clear stale latched status, then enable the sources, then
+    // MSI delivery last — no event can fire into a half-wired port.
+    if services.aer {
+        if let Some(off) = aer_off {
+            // SAFETY: AER cap offset validated above; ECAM window.
+            unsafe {
+                crate::pcie_aer::configure_aer_defaults(cfg_phys, off);
+                let _ = crate::pcie_aer::read_and_clear_root_error_status(cfg_phys, off);
+                crate::pcie_aer::enable_root_error_reporting(cfg_phys, off);
+            }
+        }
+    }
+    if services.hotplug {
+        if let Some(off) = pcie_off {
+            // SAFETY: PCIe cap offset validated above; ECAM window.
+            unsafe {
+                let _ = crate::hotplug::read_and_clear_slot_status(cfg_phys, off);
+                crate::hotplug::enable_slot_irqs(cfg_phys, off, SLOT_CONTROL_ENABLE);
+            }
+        }
+    }
+    // SAFETY: sources enabled, handler installed, message programmed.
+    if unsafe { crate::msi::enable(&msi) }.is_err() {
+        let _ = narf_interrupts::remove_handler(vector, "pcieport", 0);
+        let _ = narf_interrupts::vector::free(vector);
+        return Err(ProbeError::BadDevice);
+    }
+
+    WIRED.lock().push(WiredPort {
+        addr: device.addr,
+        vector,
+        services,
+    });
+    Ok(())
+}
+
+/// Register the class match. Exact-match drivers still win by
+/// specificity; this is the `pcieport` backstop for root and
+/// downstream ports nobody else claims.
+pub fn register_pci_driver() {
+    crate::driver_match::register(PciMatch {
+        name: "pcieport",
+        kind: MatchKind::ClassFull {
+            class: BRIDGE_CLASS,
+            subclass: BRIDGE_SUBCLASS,
+            prog_if: 0,
+        },
+        probe,
+    });
+}
+
+#[cfg(any(test, feature = "kernel-test"))]
+mod tests {
+    use narf_kernel_test::{kernel_test_in, TestResult};
+
+    use super::*;
+    use crate::pci_cfg::port_type;
+
+    fn smoke_pcie_port_service_plan() -> TestResult {
+        // Census root port (464d/51b0/51b1 shape): AER cap present,
+        // hot-plug-capable slot -> both services.
+        let both = plan_services(
+            port_type::ROOT_PORT,
+            true,
+            Some(crate::hotplug::slot_cap::HOT_PLUG_CAPABLE),
+        );
+        if !both.aer || !both.hotplug {
+            return TestResult::Fail("root port with AER+HP slot must get both services");
+        }
+        // Root port without a slot: AER only.
+        let aer_only = plan_services(port_type::ROOT_PORT, true, None);
+        if !aer_only.aer || aer_only.hotplug {
+            return TestResult::Fail("slotless root port must get AER only");
+        }
+        // Downstream switch port: hot-plug only, never AER root
+        // reporting (no Root Error registers downstream).
+        let hp_only = plan_services(
+            port_type::DOWNSTREAM,
+            true,
+            Some(crate::hotplug::slot_cap::HOT_PLUG_CAPABLE),
+        );
+        if hp_only.aer || !hp_only.hotplug {
+            return TestResult::Fail("downstream port must get hot-plug only");
+        }
+        // Endpoint / upstream / legacy bridge: nothing, even with
+        // caps present — declined, stays unbound as before.
+        for ty in [
+            port_type::ENDPOINT,
+            port_type::UPSTREAM,
+            port_type::PCI_BRIDGE,
+            port_type::RC_END,
+        ] {
+            let none = plan_services(ty, true, Some(crate::hotplug::slot_cap::HOT_PLUG_CAPABLE));
+            if none.any() {
+                return TestResult::Fail("non-port type must get no port services");
+            }
+        }
+        // Slot present but not hot-plug capable, no AER cap: none.
+        if plan_services(port_type::ROOT_PORT, false, Some(0)).any() {
+            return TestResult::Fail("root port with no AER and no HP slot must decline");
+        }
+        // Slot Control enable is exactly HPIE|PDC (bits 5 and 3).
+        if SLOT_CONTROL_ENABLE != 0x0028 {
+            return TestResult::Fail("slot control enable drifted from HPIE|PDC");
+        }
+        TestResult::Pass
+    }
+    kernel_test_in!("bus/pcie_port", smoke_pcie_port_service_plan);
+}
