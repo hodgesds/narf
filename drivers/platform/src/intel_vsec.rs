@@ -42,13 +42,14 @@
 //!
 //! ## Scope
 //!
-//! Discovery only: enumerate the capabilities, decode each header,
-//! and record which features the part advertises. Mapping the
-//! discovery tables, decoding telemetry sample descriptors, and
-//! pulling a crashlog are **not** implemented — those want a
-//! consumer, and there isn't one in tree yet. What is here is enough
-//! to answer "what does this silicon expose", which is exactly what
-//! the boot transcript and a future consumer both need first.
+//! Discovery plus telemetry decode: enumerate the capabilities,
+//! decode each header, then map the telemetry discovery table
+//! and decode its entries ([`crate::intel_pmt`], Linux
+//! `pmt_telem_header_decode`), retaining the BAR mapping so
+//! bounded sample reads ([`VsecDevice::read_telemetry_sample`])
+//! work. Crashlog pulling and watcher are **not** implemented;
+//! GUID metric definitions are published separately by Intel
+//! and are not invented here — samples are raw 64-bit values.
 
 extern crate alloc;
 
@@ -297,6 +298,14 @@ pub struct VsecDevice {
     pub platform_caps: u32,
     /// Every capability header found, in list order.
     pub headers: Vec<VsecHeader>,
+    /// Decoded telemetry discovery entries (reserved entries
+    /// skipped, as Linux does). Empty if the part advertises no
+    /// telemetry or its discovery BAR could not be mapped.
+    pub telemetry: Vec<crate::intel_pmt::TelemEntry>,
+    /// BAR index the telemetry discovery table lives in.
+    pub telemetry_tbir: Option<u8>,
+    /// Retained mapping of that BAR for sample reads.
+    pub telemetry_bar: Option<narf_bus::MmioRegion>,
 }
 
 impl VsecDevice {
@@ -321,6 +330,68 @@ impl VsecDevice {
             .iter()
             .find(|h| cap_bit_for_id(h.id) == feature)
     }
+
+    /// Read one raw 64-bit telemetry sample (Linux
+    /// `pmt_telem_read` with count 1): entry `entry`, sample
+    /// `id`, bounds-checked against the entry size and the BAR.
+    /// `None` if out of bounds or the sample region lives in a
+    /// BAR this driver did not map.
+    pub fn read_telemetry_sample(&self, entry: usize, id: u32) -> Option<u64> {
+        let entry = self.telemetry.get(entry)?;
+        let tbir = self.telemetry_tbir?;
+        let bar = self.telemetry_bar?;
+        let (offset, _) = entry.sample_range(tbir, bar.len, id, 1)?;
+        // SAFETY: sample_range bounded offset+8 within the mapped
+        // BAR; telemetry sample regions are read-only MMIO.
+        Some(unsafe { bar.read64(offset) })
+    }
+}
+
+/// Map the telemetry discovery BAR and decode its entries.
+/// Best-effort: any failure yields no entries (discovery alone
+/// still binds, as before), never a probe failure.
+fn decode_telemetry(
+    device: &BusDevice,
+    headers: &[VsecHeader],
+) -> (
+    Vec<crate::intel_pmt::TelemEntry>,
+    Option<u8>,
+    Option<narf_bus::MmioRegion>,
+) {
+    let Some(header) = headers
+        .iter()
+        .find(|h| cap_bit_for_id(h.id) == VSEC_CAP_TELEMETRY)
+    else {
+        return (Vec::new(), None, None);
+    };
+    if header.entry_size < crate::intel_pmt::TELEM_HEADER_BYTES as u8 {
+        return (Vec::new(), None, None);
+    }
+    // SAFETY: probe owns this function's config space and BARs;
+    // map_bar enforces the BAR sizing dance.
+    let Ok(bar) = (unsafe { narf_bus::map_bar(device, header.tbir) }) else {
+        return (Vec::new(), None, None);
+    };
+    let mut entries = Vec::new();
+    for i in 0..u32::from(header.num_entries) {
+        let disc = u64::from(header.offset) + u64::from(i) * u64::from(header.entry_size);
+        if disc + crate::intel_pmt::TELEM_HEADER_BYTES > bar.len {
+            break;
+        }
+        // SAFETY: disc+12 bounded within the mapped BAR above;
+        // discovery tables are read-only MMIO.
+        let words = unsafe {
+            [
+                bar.read32(disc + crate::intel_pmt::TELEM_SIZE_OFFSET),
+                bar.read32(disc + crate::intel_pmt::TELEM_GUID_OFFSET),
+                bar.read32(disc + crate::intel_pmt::TELEM_BASE_OFFSET),
+            ]
+        };
+        if let Some(entry) = crate::intel_pmt::decode_entry(words, disc as u32) {
+            entries.push(entry);
+        }
+    }
+    (entries, Some(header.tbir), Some(bar))
 }
 
 /// Walk both extended-capability lists and decode every Intel entry.
@@ -437,10 +508,14 @@ pub fn probe(device: BusDevice, cap: Cap<BusDeviceCap, Write>) -> Result<(), nar
         }
     };
 
+    let (telemetry, telemetry_tbir, telemetry_bar) = decode_telemetry(&device, &headers);
     let dev = VsecDevice {
         device_id: device.id.device,
         platform_caps: platform_caps_for(device.id.device),
         headers,
+        telemetry,
+        telemetry_tbir,
+        telemetry_bar,
     };
 
     {
@@ -463,6 +538,17 @@ pub fn probe(device: BusDevice, cap: Cap<BusDeviceCap, Write>) -> Result<(), nar
             );
         }
         let _ = writeln!(narf_console::Writer);
+        for e in &dev.telemetry {
+            let _ = writeln!(
+                narf_console::Writer,
+                "  intel_pmt: telemetry guid={:#010x} type={:?} access={} size={} samples={}",
+                e.guid,
+                e.telem_type,
+                e.access_type,
+                e.size,
+                e.sample_count(),
+            );
+        }
     }
 
     narf_drivers::record_bound(narf_drivers::BoundDriver {
