@@ -5368,6 +5368,11 @@ const COMPRESSED_DRIVER_MODULE_FIXTURES: &[(&str, &str, &str)] = &[
         "ledtrig_transient",
         "ledtrig-transient",
     ),
+    (
+        "narf-drivers-leds-narf-patterns",
+        "ledtrig_narf",
+        "ledtrig-narf",
+    ),
 ];
 
 /// Every dual-build driver package whose `.ko` the kernel-test image stages
@@ -5417,6 +5422,7 @@ const DRIVER_MODULE_FIXTURE_TESTS: &[(&str, &[&str])] = &[
     ("narf-drivers-video-uvcvideo", &["modules/e2e/uvcvideo"]),
     ("narf-drivers-leds-pattern", &["modules/e2e/leds"]),
     ("narf-drivers-leds-transient", &["modules/e2e/leds"]),
+    ("narf-drivers-leds-narf-patterns", &["modules/e2e/leds"]),
 ];
 
 /// The kernel-test subtree every driver `.ko` fixture smoke lives under.

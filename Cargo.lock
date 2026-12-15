@@ -1779,6 +1779,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "narf-drivers-leds-narf-patterns"
+version = "7.0.0"
+dependencies = [
+ "narf-driver-macros",
+ "narf-kernel-test",
+]
+
+[[package]]
 name = "narf-drivers-leds-pattern"
 version = "7.0.0"
 dependencies = [
@@ -4220,6 +4228,7 @@ dependencies = [
  "narf-drivers-fingerprint",
  "narf-drivers-gpu",
  "narf-drivers-hwmon",
+ "narf-drivers-leds-narf-patterns",
  "narf-drivers-leds-pattern",
  "narf-drivers-leds-transient",
  "narf-drivers-net",

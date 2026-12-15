@@ -3978,3 +3978,54 @@ fn e2e_ledtrig_transient_module() -> TestResult {
     TestResult::Pass
 }
 kernel_test_in!("modules/e2e/leds", e2e_ledtrig_transient_module);
+
+/// `ledtrig-narf.ko`: all five NARF triggers register from one module,
+/// drive their LEDs, validate their attributes, and leave on unload.
+fn e2e_ledtrig_narf_module() -> TestResult {
+    use narf_drivers_leds::triggers::{set_trigger_param, tick, trigger_param};
+    const TRIGGERS: [&str; 5] = ["breathe", "candle", "morse", "pomodoro", "lighthouse"];
+    let module = match load_ledtrig_fixture("ledtrig_narf") {
+        Ok(m) => m,
+        Err(r) => return r,
+    };
+    let leds: Vec<_> = TRIGGERS
+        .iter()
+        .filter_map(|t| ledtrig_test_led(&format!("e2e::{t}"), t))
+        .collect();
+    if leds.len() != TRIGGERS.len() {
+        let _ = unload_ledtrig(module, "ledtrig-narf", &[], &TRIGGERS);
+        return TestResult::Fail("not every NARF trigger registered");
+    }
+    let defaults = trigger_param("e2e::morse", "message").as_deref() == Some("SOS")
+        && trigger_param("e2e::pomodoro", "minutes").as_deref() == Some("25");
+    let stored = set_trigger_param("e2e::breathe", "period", "60000").is_ok()
+        && set_trigger_param("e2e::candle", "depth", "0").is_ok()
+        && set_trigger_param("e2e::morse", "message", "e").is_ok()
+        && set_trigger_param("e2e::morse", "unit", "2000").is_ok()
+        && set_trigger_param("e2e::lighthouse", "period", "60000").is_ok();
+    let refused = set_trigger_param("e2e::morse", "unit", "50") == Err(-22)
+        && set_trigger_param("e2e::morse", "message", "{}") == Err(-22)
+        && set_trigger_param("e2e::pomodoro", "minutes", "0") == Err(-22)
+        && set_trigger_param("e2e::lighthouse", "period", "10") == Err(-22);
+    tick();
+    let b = |i: usize| leds[i].brightness();
+    // breathe starts dark, a still candle burns full, "E" opens with a
+    // 2 s dot, a fresh pomodoro is full, and a slow lighthouse beam has
+    // barely begun to rise from its glow.
+    let levels = b(0) < 8 && b(1) == 255 && b(2) == 255 && b(3) >= 250 && b(4) < 64;
+    let refs: Vec<_> = leds.iter().collect();
+    if let Some(why) = unload_ledtrig(module, "ledtrig-narf", &refs, &TRIGGERS) {
+        return TestResult::Fail(why);
+    }
+    if !defaults {
+        return TestResult::Fail("NARF triggers did not seed their defaults");
+    }
+    if !stored || !refused {
+        return TestResult::Fail("NARF trigger validators accept or refuse the wrong values");
+    }
+    if !levels {
+        return TestResult::Fail("NARF triggers did not drive their LEDs");
+    }
+    TestResult::Pass
+}
+kernel_test_in!("modules/e2e/leds", e2e_ledtrig_narf_module);
