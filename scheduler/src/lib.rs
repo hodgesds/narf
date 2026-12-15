@@ -1338,6 +1338,36 @@ pub fn wake_preempt_enabled() -> bool {
     WAKE_PREEMPT_ENABLED.load(Ordering::Acquire)
 }
 
+/// Gaming/latency mode ("PREEMPT_SHORT"). When on, the EEVDF wakeup decision
+/// drops the running task's protected slice so a freshly-woken, eligible peer
+/// with an earlier-or-equal virtual deadline preempts immediately
+/// (`eevdf::FairWake::decision_inner`) — Linux's `PREEMPT_SHORT` behaviour,
+/// minimizing wakeup-latency tail for interactive/gaming workloads.
+///
+/// DEFAULT OFF. NARF's default protects the slice, which trades a worse wakeup
+/// tail under heavy oversubscription for higher throughput (fewer context
+/// switches → measured +98% schbench rps vs Linux at `-m4 -t16`). Keeping this
+/// off preserves that win; a latency-sensitive workload opts in at runtime via
+/// debugfs `sched/features PREEMPT_SHORT` (no rebuild, no reboot). This is the
+/// ENABLE gate only; the decision that reads it is the pure, unit-testable
+/// `decision_inner`.
+static PREEMPT_SHORT_ENABLED: AtomicBool = AtomicBool::new(false);
+
+/// Enable gaming/latency mode (off by default; see [`PREEMPT_SHORT_ENABLED`]).
+pub fn enable_preempt_short() {
+    PREEMPT_SHORT_ENABLED.store(true, Ordering::Release);
+}
+
+/// Disable gaming/latency mode.
+pub fn disable_preempt_short() {
+    PREEMPT_SHORT_ENABLED.store(false, Ordering::Release);
+}
+
+/// Whether gaming/latency mode (PREEMPT_SHORT) is currently enabled.
+pub fn preempt_short_enabled() -> bool {
+    PREEMPT_SHORT_ENABLED.load(Ordering::Acquire)
+}
+
 /// Enable wake-next dispatch. Opt-in (see [`WAKE_NEXT_ENABLED`]).
 pub fn enable_wake_next() {
     WAKE_NEXT_ENABLED.store(true, Ordering::Release);
