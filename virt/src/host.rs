@@ -283,8 +283,22 @@ impl Vm {
                     resamplefd: get_u32(buf, 12),
                     pad: [0; 16],
                 };
-                self.irq.irqfd(&req)?;
-                Ok(0)
+                IrqState::validate_irqfd(&req)?;
+                if req.flags & KVM_IRQFD_FLAG_DEASSIGN != 0 {
+                    // Nothing can have been assigned through
+                    // this ioctl (assigns are refused below),
+                    // so the model's answer is ENODEV.
+                    self.irq.irqfd(&req)?;
+                    return Ok(0);
+                }
+                // No eventfd wiring exists yet: nothing polls
+                // the VMM's eventfd or calls signal_irqfd, so
+                // a recorded binding could never assert its
+                // GSI. KVM_CAP_IRQFD answers 0; an assign that
+                // ignores the cap gets honest ENOSYS (the
+                // CREATE_IRQCHIP precedent), never a fake
+                // success for a dead binding.
+                Err(Errno::Enosys)
             }
             KVM_IOEVENTFD => {
                 let buf = buf.ok_or(Errno::Efault)?;
@@ -299,8 +313,17 @@ impl Vm {
                     flags: get_u32(buf, 24),
                     pad: [0; 36],
                 };
-                self.irq.ioeventfd(&req)?;
-                Ok(0)
+                IrqState::validate_ioeventfd(&req)?;
+                if req.flags & KVM_IOEVENTFD_FLAG_DEASSIGN != 0 {
+                    self.irq.ioeventfd(&req)?;
+                    return Ok(0);
+                }
+                // Same honesty as KVM_IRQFD above: the exit
+                // path never calls match_ioeventfd and nothing
+                // signals the eventfd, so KVM_CAP_IOEVENTFD
+                // answers 0 and an assign is ENOSYS, not a
+                // silently dead binding.
+                Err(Errno::Enosys)
             }
             KVM_SIGNAL_MSI => {
                 let buf = buf.ok_or(Errno::Efault)?;
@@ -1181,6 +1204,47 @@ mod tests {
         assert_eq!(
             host.dispatch(Fd::Vm(vm), KVM_CREATE_IRQCHIP, 0, None),
             Err(Errno::Enosys)
+        );
+        // IRQFD/IOEVENTFD assign: caps answer 0 and no
+        // eventfd wiring exists, so an assign is honest
+        // ENOSYS — never a recorded binding that cannot
+        // fire. Malformed requests keep EINVAL, and a
+        // deassign of a never-assigned binding is ENODEV.
+        let mut irqfd = [0u8; 32];
+        put_u32(&mut irqfd, 0, 7); // fd
+        put_u32(&mut irqfd, 4, 24); // gsi
+        assert_eq!(
+            host.dispatch(Fd::Vm(vm), KVM_IRQFD, 0, Some(&mut irqfd)),
+            Err(Errno::Enosys)
+        );
+        put_u32(&mut irqfd, 8, KVM_IRQFD_FLAG_DEASSIGN);
+        assert_eq!(
+            host.dispatch(Fd::Vm(vm), KVM_IRQFD, 0, Some(&mut irqfd)),
+            Err(Errno::Enodev)
+        );
+        put_u32(&mut irqfd, 8, 1 << 9);
+        assert_eq!(
+            host.dispatch(Fd::Vm(vm), KVM_IRQFD, 0, Some(&mut irqfd)),
+            Err(Errno::Einval)
+        );
+        let mut ioeventfd = [0u8; 64];
+        put_u64(&mut ioeventfd, 8, 0xfed0_0000); // addr
+        put_u32(&mut ioeventfd, 16, 4); // len
+        put_u32(&mut ioeventfd, 20, 9); // fd
+        assert_eq!(
+            host.dispatch(Fd::Vm(vm), KVM_IOEVENTFD, 0, Some(&mut ioeventfd)),
+            Err(Errno::Enosys)
+        );
+        put_u32(&mut ioeventfd, 24, KVM_IOEVENTFD_FLAG_DEASSIGN);
+        assert_eq!(
+            host.dispatch(Fd::Vm(vm), KVM_IOEVENTFD, 0, Some(&mut ioeventfd)),
+            Err(Errno::Enodev)
+        );
+        put_u32(&mut ioeventfd, 16, 3); // len not a power-of-two size
+        put_u32(&mut ioeventfd, 24, 0);
+        assert_eq!(
+            host.dispatch(Fd::Vm(vm), KVM_IOEVENTFD, 0, Some(&mut ioeventfd)),
+            Err(Errno::Einval)
         );
     }
 
