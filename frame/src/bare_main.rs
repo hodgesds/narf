@@ -3705,6 +3705,19 @@ pub unsafe extern "C" fn _start_rust(raw: RawBootInfo) -> ! {
             narf_fb::register_initcalls();
             narf_audio::register_initcalls();
             narf_bluetooth::register_initcalls();
+            // One `hciN` rfkill switch per Bluetooth controller, so
+            // `/dev/rfkill`, the sysfs class and the airplane key power
+            // controllers off (Linux hci_core's rfkill).
+            narf_bluetooth::rfkill::install(narf_bluetooth::rfkill::Backend {
+                register: |name| {
+                    narf_drivers_platform::rfkill::register_radio_indexed(
+                        name,
+                        narf_drivers_platform::rfkill::RadioType::Bluetooth,
+                        narf_bluetooth::rfkill::set_soft_blocked,
+                    )
+                },
+                unregister: narf_drivers_platform::rfkill::unregister_radio,
+            });
             narf_drivers_bluetooth_btintel_pcie::register_initcalls();
             narf_power::register_initcalls();
             narf_wireless::register_initcalls();

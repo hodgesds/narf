@@ -128,6 +128,8 @@ const STATUS_NOT_POWERED: u8 = 0x0f;
 /// CANCEL_PAIR_DEVICE (issue #1528).
 pub(crate) const STATUS_CANCELLED: u8 = 0x10;
 const STATUS_INVALID_INDEX: u8 = 0x11;
+/// The controller is soft-blocked by rfkill (Linux `MGMT_STATUS_RFKILLED`).
+const STATUS_RFKILLED: u8 = 0x12;
 const STATUS_ALREADY_PAIRED: u8 = 0x13;
 
 // Address types (mgmt.h `struct mgmt_addr_info`, mgmt(7)).
@@ -652,6 +654,10 @@ fn set_powered_inner(index: u16, on: bool) -> Result<u32, u8> {
         return Ok(current);
     }
     if on {
+        // Linux hci_dev_open_sync: -ERFKILL while HCI_RFKILLED.
+        if crate::rfkill::is_blocked(index as usize) {
+            return Err(STATUS_RFKILLED);
+        }
         power_on_apply(index)?;
         let settings = set_setting_bit(index, SETTING_POWERED, true);
         // #820: power-on clears the mgmt park (power-off parks it below).
@@ -3149,6 +3155,85 @@ mod tests {
         TestResult::Pass
     }
     kernel_test_in!("bluetooth/mgmt", smoke_mgmt_set_powered_toggles_settings);
+
+    /// Per-controller rfkill (Linux hci_core): the controller registers
+    /// one `hciN` bluetooth switch; a soft block powers it off and makes
+    /// SET_POWERED answer RFKILLED; unblocking powers nothing on; an
+    /// unknown switch is refused; unregistering the controller removes
+    /// its switch.
+    fn smoke_mgmt_rfkill_blocks_power() -> TestResult {
+        static NAMES: narf_lib::sync::IrqSafeSpinLock<Vec<alloc::string::String>> =
+            narf_lib::sync::IrqSafeSpinLock::new(Vec::new());
+        static GONE: narf_lib::sync::IrqSafeSpinLock<Vec<usize>> =
+            narf_lib::sync::IrqSafeSpinLock::new(Vec::new());
+        fn register(name: &str) -> usize {
+            let mut names = NAMES.lock();
+            names.push(alloc::string::String::from(name));
+            200 + names.len() - 1
+        }
+        fn unregister(handle: usize) {
+            GONE.lock().push(handle);
+        }
+        NAMES.lock().clear();
+        GONE.lock().clear();
+        crate::rfkill::__test_reset();
+        crate::rfkill::install(crate::rfkill::Backend {
+            register,
+            unregister,
+        });
+        let (lb, index) = setup_controller(controller::ControllerInfo::default());
+        let registered = *NAMES.lock() == [alloc::format!("hci{index}")];
+
+        enqueue_power_on_ccs(&lb, &[0u8; 248], &[0u8; 3], false, false);
+        let on = handle(&mgmt_cmd(OP_SET_POWERED, index, &[1]));
+        let powered = on[0][8] == STATUS_SUCCESS && current_settings(index) & SETTING_POWERED != 0;
+
+        enqueue_power_off_cc(&lb);
+        let blocked = crate::rfkill::set_soft_blocked(200, true)
+            && crate::rfkill::is_blocked(index as usize)
+            && current_settings(index) & SETTING_POWERED == 0;
+
+        let sent = lb.sent_commands().len();
+        let refused = handle(&mgmt_cmd(OP_SET_POWERED, index, &[1]));
+        let rfkilled = u16::from_le_bytes([refused[0][0], refused[0][1]]) == EV_CMD_STATUS
+            && refused[0][8] == STATUS_RFKILLED
+            && lb.sent_commands().len() == sent
+            && !set_powered(index, true);
+
+        let unblocked = crate::rfkill::set_soft_blocked(200, false)
+            && !crate::rfkill::is_blocked(index as usize)
+            && current_settings(index) & SETTING_POWERED == 0;
+        let unknown = !crate::rfkill::set_soft_blocked(7, true);
+
+        controller::unregister_controller(index as usize);
+        let removed = *GONE.lock() == [200] && !crate::rfkill::set_soft_blocked(200, true);
+
+        crate::rfkill::__test_reset();
+        cleanup_mgmt();
+        if !registered {
+            return TestResult::Fail("controller did not register one hciN rfkill switch");
+        }
+        if !powered {
+            return TestResult::Fail("fixture controller did not power on");
+        }
+        if !blocked {
+            return TestResult::Fail("soft block did not power the controller off");
+        }
+        if !rfkilled {
+            return TestResult::Fail("power-on while blocked was not refused with RFKILLED");
+        }
+        if !unblocked {
+            return TestResult::Fail("unblock failed or powered the controller on");
+        }
+        if !unknown {
+            return TestResult::Fail("unknown rfkill switch accepted");
+        }
+        if !removed {
+            return TestResult::Fail("unregistered controller kept its rfkill switch");
+        }
+        TestResult::Pass
+    }
+    kernel_test_in!("bluetooth/mgmt", smoke_mgmt_rfkill_blocks_power);
 
     // #820: `is_powered` is truthful, not bitmap-only. A system
     // suspend clears the powered report even though the mgmt

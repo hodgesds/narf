@@ -539,6 +539,8 @@ pub fn register_ready_transport(transport: Arc<dyn HciTransport>, info: Controll
     let _ = crate::sysfs_bridge::register_hci_controller(index, info, &[]);
     // Tell any open mgmt socket a controller appeared (MGMT_EV_INDEX_ADDED).
     narf_filesystem::bluetooth::publish_mgmt_event(&crate::mgmt::index_added(index as u16));
+    // One `hciN` rfkill switch per controller (Linux hci_register_dev).
+    crate::rfkill::controller_added(index);
     // Start the HCI event/ACL pump for this controller (task spawn
     // happens only once the Stage::Late bluetooth-pump initcall has
     // enabled it; before that the pump is registered for fixtures).
@@ -622,6 +624,7 @@ pub fn bring_up_all(cap: &Cap<Bluetooth, Grant>) -> alloc::vec::Vec<BringupOutco
             // Mirror the controller into /sys/class/bluetooth/hci<index>.
             let _ = crate::sysfs_bridge::register_hci_controller(index, info, &[]);
             narf_filesystem::bluetooth::publish_mgmt_event(&crate::mgmt::index_added(index as u16));
+            crate::rfkill::controller_added(index);
             crate::pump::notify_controller_ready(index);
         }
         out.push(BringupOutcome {
@@ -653,7 +656,8 @@ pub fn bring_up_all(cap: &Cap<Bluetooth, Grant>) -> alloc::vec::Vec<BringupOutco
 ///    the slot is gone, so the transport is quiescent afterwards.
 /// 3. Unregister the transport, so a later [`bring_up_all`] pass
 ///    cannot re-bring-up the dead transport.
-/// 4. Remove the sysfs node, then forget the mgmt settings.
+/// 4. Remove the sysfs node and the `hciN` rfkill switch, then forget
+///    the mgmt settings.
 /// 5. Publish mgmt `INDEX_REMOVED` LAST, so a userspace observer
 ///    that sees the event already finds everything gone.
 ///
@@ -681,8 +685,9 @@ pub fn unregister_controller(index: usize) -> bool {
     let _ = crate::pump::remove_pump(index);
     // 3. Transport unregistration.
     let _ = crate::transport::unregister(&transport);
-    // 4. Sysfs node + mgmt settings.
+    // 4. Sysfs node, rfkill switch + mgmt settings.
     let _ = crate::sysfs_bridge::unregister_hci_controller(index);
+    crate::rfkill::controller_removed(index);
     crate::mgmt::forget_settings(index as u16);
     // 5. INDEX_REMOVED, last.
     narf_filesystem::bluetooth::publish_mgmt_event(&crate::mgmt::index_removed(index as u16));
@@ -693,4 +698,6 @@ pub fn unregister_controller(index: usize) -> bool {
 /// Test-only: drain the brought-up registry.
 pub fn __test_reset_controllers() {
     CONTROLLERS.lock().clear();
+    // The ordinals are free again: so are their rfkill switches.
+    crate::rfkill::__test_forget_radios();
 }
