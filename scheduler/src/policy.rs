@@ -972,7 +972,7 @@ impl Scheduler for ClassScheduler {
                 && row.class == ctx.current.class
                 && row.class != SchedClass::Realtime
                 && row.priority == ctx.current.priority
-                && !(row.batch && !ctx.current.batch)
+                && (!row.batch || ctx.current.batch)
                 && fair.peer_wins(row.vruntime, row.class, row.priority, row.slice_cycles)
         });
         if unprotected {
