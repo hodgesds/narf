@@ -31,6 +31,7 @@ pub mod bcm_thermal;
 pub mod cooling;
 pub mod coretemp;
 pub mod dell_smm;
+pub mod ina226;
 pub mod it87;
 pub mod jc42;
 pub mod k10temp;
