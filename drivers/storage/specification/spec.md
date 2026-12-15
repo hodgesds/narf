@@ -72,7 +72,7 @@ All driver code is derived strictly from the references below.
 
 - **Linux `drivers/mtd/`** (v7.4-rc7), GPL-2.0-or-later: the `mtd`
   crate is a credited derived work of `mtdcore.c`, `mtdpart.c`,
-  `mtdchar.c`, `parsers/cmdlinepart.c`, `parsers/ofpart_core.c`,
+  `mtdchar.c`, `mtdblock.c`, `mtd_blkdevs.c`, `parsers/cmdlinepart.c`, `parsers/ofpart_core.c`,
   `devices/mtdram.c`, `include/linux/mtd/mtd.h` and
   `include/uapi/mtd/mtd-abi.h` (per-file credit headers). The
   "no GPL source" note above covers the other drivers only.
@@ -114,6 +114,14 @@ All driver code is derived strictly from the references below.
   OTP and the legacy layout ioctls are `EOPNOTSUPP` (no driver has
   them), `BLKPG` is not offered, and `MTDFILEMODE` does not rewind
   the descriptor.
+- **mtdblock** (`mtd`): `mtdblockN` in the block registry for every
+  MTD device but absent ones and UBI volumes, with 512-byte sectors,
+  read-only without `MTD_WRITEABLE`, and `mtdblock.c`'s one-erase-
+  block write-back cache (read, change, erase and program; whole
+  blocks written directly; no cache without erase). It advertises a
+  volatile write cache whose flush writes the block back and syncs.
+  It takes the registry's major 259, not 31, and writes back on
+  flush or removal rather than on last close.
 - **AHCI** (`ahci`): binds `8086:2922` / `8086:3a22` by ID and every
   `01:06:01` controller by class (Linux's generic `ahci_pci_tbl` entry; e.g.
   AMD 600-series `1022:43f6`, which Linux drives as `board_ahci` with no
@@ -257,8 +265,7 @@ All driver code is derived strictly from the references below.
   authenticated device-configuration accesses (0x0006/0x0007,
   §6.6.22.4.5/§6.6.22.4.6) — the single-frame protocol is landed;
   these are extensions, not the protocol itself.
-- MTD: OTP areas and `BLKPG` partition editing on `/dev/mtdN`,
-  `mtdblock`, flash drivers (CFI NOR, SPI-NOR, raw NAND, SPI-NAND),
+- MTD: OTP areas and `BLKPG` partition editing on `/dev/mtdN`, flash drivers (CFI NOR, SPI-NOR, raw NAND, SPI-NAND),
   software ECC (Hamming, BCH), BBT, SLC-on-MLC emulation, UBI /
   UBIFS / JFFS2, other partition parsers (RedBoot, AFS, TRX, ...)
   and the NVMEM provider. Each comes as its own change.

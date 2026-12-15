@@ -60,7 +60,8 @@ use crate::MtdInfo;
 const CLASS: &str = "mtd";
 
 /// False while the kernel tests have swapped the registry for a
-/// fixture, so fake devices never reach the real `/sys`.
+/// fixture, so fake devices never reach the real `/sys` or the block
+/// registry.
 static PUBLISHING: AtomicBool = AtomicBool::new(true);
 
 /// Turn `/sys` publishing of registry changes on or off. Test
@@ -302,15 +303,18 @@ fn unpublish(mtd: &Arc<MtdInfo>) {
     }
 }
 
-/// The registry added `mtd`: make the device nodes reachable.
+/// The registry added `mtd`: make the device nodes and its
+/// `mtdblock` disk reachable.
 pub fn device_added(mtd: &Arc<MtdInfo>) {
     crate::chardev::ensure_registered();
     if PUBLISHING.load(Ordering::Acquire) {
         publish(mtd);
+        crate::mtdblock::device_added(mtd);
     }
 }
 
 /// The registry removed `mtd`.
 pub fn device_removed(mtd: &Arc<MtdInfo>) {
+    crate::mtdblock::device_removed(mtd);
     unpublish(mtd);
 }

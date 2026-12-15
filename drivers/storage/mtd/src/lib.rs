@@ -61,6 +61,7 @@ use narf_lib::sync::IrqSafeSpinLock;
 pub mod chardev;
 pub mod class;
 pub mod cmdlinepart;
+pub mod mtdblock;
 pub mod mtdram;
 pub mod ofpart;
 pub mod partitions;

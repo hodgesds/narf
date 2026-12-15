@@ -26,7 +26,7 @@ use crate::partitions::{
     MTDPART_SIZ_FULL,
 };
 use crate::registry::{self, MtdUser};
-use crate::{chardev, class, procfs};
+use crate::{chardev, class, mtdblock, procfs};
 use crate::{
     mtdram, EccReport, EraseRegion, MtdError, MtdGeometry, MtdInfo, MtdOps, MtdType, OobMode,
     OobReadOps, MTD_CAP_NANDFLASH, MTD_CAP_ROM, MTD_POWERUP_LOCK, MTD_WRITEABLE,
@@ -1063,4 +1063,105 @@ fn smoke_mtd_chardev_ioctls_follow_mtdchar() -> TestResult {
 kernel_test_in!(
     "drivers/storage/mtd",
     smoke_mtd_chardev_ioctls_follow_mtdchar
+);
+
+// ── mtdblock ────────────────────────────────────────────────────────
+
+fn smoke_mtdblock_caches_partial_erase_block_writes() -> TestResult {
+    use narf_block::registry::{BlockDeviceSync, BlockIoError};
+    let size = 64 * 1024u64;
+    let ops = Arc::new(NorFake::new(size as usize, 4096));
+    let Ok(mtd) = MtdInfo::new_master("nor", MtdGeometry::nor(size, 4096), ops.clone()) else {
+        return TestResult::Fail("nor device");
+    };
+    // Block 1 holds a pattern the cache must keep.
+    ops.data.lock()[4096..8192].fill(0x11);
+    let blk = mtdblock::MtdBlock::new(mtd.clone());
+    kt_assert_eq!(blk.lba_size(), 512);
+    kt_assert_eq!(blk.capacity(), 128);
+    kt_assert!(blk.capabilities().volatile_cache && blk.has_real_flush());
+
+    // A partial write stays in the cache until a flush.
+    kt_assert_eq!(blk.write(9, 1, &[0xab; 512]), Ok(()));
+    kt_assert!(blk.has_dirty_cache());
+    kt_assert_eq!(ops.data.lock()[4608], 0x11);
+    let mut sector = [0u8; 1024];
+    kt_assert_eq!(blk.read(8, 2, &mut sector), Ok(()));
+    kt_assert!(sector[..512].iter().all(|&b| b == 0x11));
+    kt_assert!(sector[512..].iter().all(|&b| b == 0xab));
+    kt_assert_eq!(blk.flush(), Ok(()));
+    kt_assert!(!blk.has_dirty_cache());
+    {
+        let d = ops.data.lock();
+        kt_assert!(d[4096..4608].iter().all(|&b| b == 0x11));
+        kt_assert!(d[4608..5120].iter().all(|&b| b == 0xab));
+        kt_assert!(d[5120..8192].iter().all(|&b| b == 0x11));
+    }
+
+    // Moving to another erase block writes the dirty one back.
+    kt_assert_eq!(blk.write(0, 1, &[0x01; 512]), Ok(()));
+    kt_assert_eq!(blk.write(16, 1, &[0x02; 512]), Ok(()));
+    kt_assert_eq!(ops.data.lock()[0], 0x01);
+    kt_assert_eq!(ops.data.lock()[8192], 0xff);
+    // A whole aligned erase block bypasses the cache.
+    kt_assert_eq!(blk.write(24, 8, &[0x33; 4096]), Ok(()));
+    kt_assert_eq!(ops.data.lock()[12288], 0x33);
+    kt_assert_eq!(blk.flush(), Ok(()));
+    kt_assert_eq!(ops.data.lock()[8192], 0x02);
+
+    // Range and buffer checks.
+    kt_assert_eq!(blk.read(127, 2, &mut sector), Err(BlockIoError::OutOfRange));
+    kt_assert_eq!(
+        blk.write(0, 3, &[0; 1024]),
+        Err(BlockIoError::BufferTooSmall)
+    );
+    TestResult::Pass
+}
+kernel_test_in!(
+    "drivers/storage/mtd",
+    smoke_mtdblock_caches_partial_erase_block_writes
+);
+
+fn smoke_mtdblock_failed_erase_ram_and_read_only() -> TestResult {
+    use narf_block::registry::{BlockDeviceSync, BlockIoError};
+    let size = 64 * 1024u64;
+    let mut fake = NorFake::new(size as usize, 4096);
+    fake.bad_erase_at = Some(8192);
+    let Ok(mtd) = MtdInfo::new_master("nor", MtdGeometry::nor(size, 4096), Arc::new(fake)) else {
+        return TestResult::Fail("nor device");
+    };
+    let blk = mtdblock::MtdBlock::new(mtd);
+    kt_assert_eq!(blk.write(16, 1, &[0; 512]), Ok(()));
+    // The erase fails: the error reaches the flush and the block is
+    // dropped from the cache instead of being retried forever.
+    kt_assert_eq!(blk.flush(), Err(BlockIoError::DriverError));
+    kt_assert!(!blk.has_dirty_cache());
+    kt_assert_eq!(blk.flush(), Ok(()));
+
+    // RAM has no erase: writes go straight through.
+    let Ok(ram) = mtdram::new_device("ram", 64 * 1024, 4096) else {
+        return TestResult::Fail("mtdram device");
+    };
+    let rblk = mtdblock::MtdBlock::new(ram.clone());
+    kt_assert_eq!(rblk.write(3, 1, &[0x5c; 512]), Ok(()));
+    kt_assert!(!rblk.has_dirty_cache());
+    let mut b = [0u8; 4];
+    kt_assert!(ram.read(3 * 512, &mut b).is_ok());
+    kt_assert_eq!(b, [0x5c; 4]);
+
+    // No MTD_WRITEABLE: a read-only disk.
+    let mut g = MtdGeometry::nor(size, 4096);
+    g.flags = MTD_CAP_ROM;
+    let Ok(rom) = MtdInfo::new_master("rom", g, Arc::new(NorFake::new(size as usize, 4096))) else {
+        return TestResult::Fail("rom device");
+    };
+    let ro = mtdblock::MtdBlock::new(rom.clone());
+    kt_assert!(ro.is_read_only());
+    kt_assert_eq!(ro.write(0, 1, &[0; 512]), Err(BlockIoError::ReadOnly));
+    kt_assert!(mtdblock::wants(&rom));
+    TestResult::Pass
+}
+kernel_test_in!(
+    "drivers/storage/mtd",
+    smoke_mtdblock_failed_erase_ram_and_read_only
 );

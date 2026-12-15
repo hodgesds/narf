@@ -8,12 +8,12 @@ user notifiers, partitions, the `mtdparts=` (`cmdlinepart`) and DT
 and the `mtdram` RAM test device; and the user interface of
 `mtdchar.c` and `mtdcore.c`: `/dev/mtdN` / `/dev/mtdNro` with the
 `mtd-abi.h` ioctls (`src/chardev.rs`), `/proc/mtd` (`src/procfs.rs`)
-and `/sys/class/mtd` (`src/class.rs`).
+and `/sys/class/mtd` (`src/class.rs`); and the `mtdblock` block
+devices with their erase-block write cache (`src/mtdblock.rs`).
 
 It has no initcalls, so the storage facade always links it: the
 devfs provider and `/proc/mtd` are set up on the first device
-registration. Flash drivers and `mtdblock` build on it in separate
-crates or modules.
+registration. Flash drivers build on it in separate crates.
 
 - Spec: [`../specification/spec.md`](../specification/spec.md)
 - Smokes: `src/tests.rs`, subsystem `drivers/storage/mtd`
