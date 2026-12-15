@@ -26,8 +26,7 @@
 //! - ACL: 4-byte header (handle+flags lo+hi, data total length lo+hi).
 //! - Synchronous: 3-byte header (handle+flags lo+hi, data total length).
 //! - Event: 2-byte header (event code, parameter total length).
-//! - ISO: 4-byte header (handle+flags lo+hi, ISO data load length lo+hi
-//!   with timestamp bit in the high half).
+//! - ISO: 4-byte header (handle+flags including TS, then 14-bit load length).
 //!
 //! ## Scope
 //!
@@ -240,7 +239,7 @@ impl Decoder {
                 let h = u16::from_le_bytes([buf[0], buf[1]]);
                 let raw_len = u16::from_le_bytes([buf[2], buf[3]]);
                 let dlen = (raw_len & 0x3FFF) as usize;
-                let ts_present = (raw_len & 0x4000) != 0;
+                let ts_present = (h & 0x4000) != 0;
                 H4Frame::IsoData {
                     handle: h & 0x0FFF,
                     pb_flag: ((h >> 12) & 0x3) as u8,
@@ -270,7 +269,7 @@ fn body_length_from_header(pt: PacketType, header: &[u8]) -> usize {
         PacketType::Event => header[1] as usize,
         PacketType::AclData => u16::from_le_bytes([header[2], header[3]]) as usize,
         PacketType::SyncData => header[2] as usize,
-        // ISO header: handle+flags (2 B) + length (low 14 bits of u16) + ts flag (bit 14).
+        // ISO header: handle+flags (2 B) + length (low 14 bits of u16).
         PacketType::IsoData => {
             let raw = u16::from_le_bytes([header[2], header[3]]);
             (raw & 0x3FFF) as usize

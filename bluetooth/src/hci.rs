@@ -259,6 +259,13 @@ pub struct IsoData {
 }
 
 impl IsoData {
+    /// One HCI ISO body, without a packet indicator. Unlike stream decoding,
+    /// a transport write must never leak trailing bytes into the next frame.
+    pub(crate) fn exact_frame(buf: &[u8]) -> bool {
+        buf.len() >= 4
+            && buf.len() == 4 + usize::from(u16::from_le_bytes([buf[2], buf[3]]) & 0x3fff)
+    }
+
     pub fn encode(&self) -> Vec<u8> {
         let h = (self.handle & 0x0FFF)
             | (((self.pb_flag & 0x3) as u16) << 12)

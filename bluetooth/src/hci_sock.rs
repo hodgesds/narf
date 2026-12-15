@@ -55,7 +55,15 @@ pub fn send(dev: u16, packet: &[u8]) -> bool {
     }
 }
 
-/// Drain the next HCI event from controller `dev`, encoded for the socket as
+pub(crate) fn socket_iso(mut body: Vec<u8>) -> Option<Vec<u8>> {
+    if !crate::hci::IsoData::exact_frame(&body) {
+        return None;
+    }
+    body.insert(0, HCI_ISODATA_PKT);
+    Some(body)
+}
+
+/// Drain an HCI event or ISO packet from controller `dev`. Events use
 /// `HCI_EVENT_PKT || code || plen || params`. `None` when no controller, a
 /// detached controller, or no pending event.
 ///
@@ -74,7 +82,9 @@ pub fn drain_event(dev: u16) -> Option<Vec<u8>> {
         return None;
     }
     let controller = controller::get_live(dev as usize)?;
-    let event = controller.transport().recv_event().ok()??;
+    let Some(event) = controller.transport().recv_event().ok()? else {
+        return socket_iso(controller.transport().recv_iso().ok()??);
+    };
     // HCI_EVENT_PKT || code || param-length || params.
     let mut out = Vec::with_capacity(3 + event.params.len());
     out.push(HCI_EVENT_PKT);
