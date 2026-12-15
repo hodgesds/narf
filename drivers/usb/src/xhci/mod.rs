@@ -993,6 +993,7 @@ pub(crate) fn endpoint_context_params(
 /// non-SS speed, a periodic endpoint with no
 /// wBytesPerInterval, or one claiming more bytes per interval
 /// than packet*(burst+1)*(mult+1) can carry.
+#[allow(dead_code)] // TODO(narf): unused — reserved for a not-yet-wired path (threading the companion from the descriptor walk into configure_endpoints, #3747)
 pub(crate) fn endpoint_context_params_ss(
     speed: PortSpeed,
     ep: EndpointConfig,
