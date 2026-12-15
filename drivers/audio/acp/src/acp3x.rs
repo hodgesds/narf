@@ -37,11 +37,11 @@ use narf_drivers_sound::{
 use narf_lib::sync::IrqSafeSpinLock;
 use narf_time::Deadline;
 
-pub const VENDOR: u16 = 0x1022;
-pub const DEVICE: u16 = 0x15e2;
+pub const VENDOR: u16 = crate::codec::VENDOR;
+pub const DEVICE: u16 = crate::codec::DEVICE;
 /// PCI revision of the ACP 3.x generation (`rn-pci-acp3x.c` rejects
 /// any other revision on this device id).
-pub const REVISION: u8 = 0x01;
+pub const REVISION: u8 = crate::codec::REVISION_ACP3X;
 const RESET: u64 = 0x1000;
 const CONTROL: u64 = 0x1004;
 const PGFSM_CONTROL: u64 = 0x141c;
