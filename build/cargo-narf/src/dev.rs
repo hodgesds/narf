@@ -6745,6 +6745,13 @@ mod config_module_tests {
             let expected = root.join(match (group, key) {
                 ("net", key) => format!("drivers/net/{key}/Cargo.toml"),
                 ("storage", "nvme") => "drivers/nvme/Cargo.toml".to_string(),
+                ("storage", key) => format!("drivers/storage/{key}/Cargo.toml"),
+                ("platform", "system76_kbd") => {
+                    "drivers/platform/system76_kbd/Cargo.toml".to_string()
+                }
+                ("platform", "thinkpad_led") => {
+                    "drivers/platform/thinkpad_led/Cargo.toml".to_string()
+                }
                 ("accel", "intel_npu") => "accel/Cargo.toml".to_string(),
                 _ => unreachable!("unmapped MODULE_CRATES entry"),
             });
