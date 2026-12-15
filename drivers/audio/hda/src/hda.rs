@@ -196,7 +196,7 @@ pub struct CodecInfo {
 /// Whether this controller needs explicit cache maintenance (Linux's
 /// `AZX_DCAPS_SNOOP_OFF` for the ATI HDMI NS preset).
 pub fn ati_hdmi_noncoherent(vendor: u16, device: u16) -> bool {
-    vendor == HDA_AMD_RADEON_VENDOR && HDA_ATI_HDMI_NS_DEVICES.contains(&device)
+    controller_preset(vendor, device).snoop == SnoopKind::Off
 }
 
 /// Register every supported HDA controller PCI id with the bus match
@@ -413,4 +413,85 @@ mod renoir_bind_tests {
         "audio/hda/class-fallback",
         native_hda_class_fallback_follows_linux_generic_entries
     );
+
+    /// The per-vendor presets Linux attaches to its azx_ids[]
+    /// entries: NVIDIA (snoop config, RIRB delay, no MSI, no
+    /// 64-bit DMA, CORBRP self-clear, 8 codec slots), ATI HDMI
+    /// (no TCSEL; NS adds snooping off, 1002:1640 stays coherent),
+    /// AMD SB (ATI snoop) vs an unknown AMD fallback function (no
+    /// snoop write), Intel (TCSEL cleared, generic model).
+    fn native_hda_controller_presets_follow_linux() -> TestResult {
+        let nv = controller_preset(HDA_NVIDIA_VENDOR, 0x228b);
+        if nv.snoop != SnoopKind::Nvidia
+            || !nv.no_tcsel
+            || !nv.rirb_delay
+            || !nv.no_msi
+            || !nv.no_64bit
+            || !nv.corbrp_self_clear
+            || nv.codec_slots != 8
+        {
+            return TestResult::Fail("NVIDIA preset differs from AZX_DCAPS_PRESET_NVIDIA");
+        }
+        let ns = controller_preset(HDA_AMD_RADEON_VENDOR, HDA_AMD_RENOIR_HDMI_DEVICE);
+        if ns.snoop != SnoopKind::Off || !ns.no_tcsel || !ns.sync_write || !ns.posfix_lpip {
+            return TestResult::Fail("ATI HDMI NS preset differs from Linux");
+        }
+        let ati = controller_preset(HDA_AMD_RADEON_VENDOR, 0x1640);
+        if ati.snoop != SnoopKind::Default || !ati.no_tcsel || ati.codec_slots != 4 {
+            return TestResult::Fail("ATI HDMI generic preset differs from Linux");
+        }
+        if controller_preset(HDA_AMD_VENDOR, HDA_AMD_ZEN_DEVICE).snoop != SnoopKind::Ati {
+            return TestResult::Fail("AMD SB preset lost its ATI snoop");
+        }
+        if controller_preset(HDA_AMD_VENDOR, 0x9999).snoop != SnoopKind::Default {
+            return TestResult::Fail("unknown AMD fallback must not get the SB snoop write");
+        }
+        let intel = controller_preset(0x8086, 0x3b56);
+        if intel.no_tcsel || intel.rirb_delay || intel.no_msi || intel.codec_slots != 4 {
+            return TestResult::Fail("generic Intel preset differs from Linux");
+        }
+        TestResult::Pass
+    }
+    kernel_test_in!(
+        "audio/hda/presets",
+        native_hda_controller_presets_follow_linux
+    );
+
+    /// Linux snd_hda_id_nvhdmi: legacy and generic codec ids, the
+    /// absent 0x0017, chip names, and a future id probing generic.
+    /// The chmap ops: CA 0 fixed FL/FR, wider maps free.
+    fn native_hda_nvhdmi_models_and_chmap() -> TestResult {
+        use crate::hda_codec::{nvhdmi_chip_name, nvhdmi_model_for, NvHdmiModel};
+        for (device, model, name) in [
+            (0x0008u16, NvHdmiModel::Legacy, "GPU 08 HDMI/DP"),
+            (0x000c, NvHdmiModel::Legacy, "MCP89 HDMI"),
+            (0x001c, NvHdmiModel::Legacy, "GPU 1c HDMI/DP"),
+            (0x0040, NvHdmiModel::Generic, "GPU 40 HDMI/DP"),
+            (0x00a7, NvHdmiModel::Generic, "GPU a7 HDMI/DP"),
+        ] {
+            if nvhdmi_model_for(0x10de, device) != Some(model)
+                || nvhdmi_chip_name(device) != Some(name)
+            {
+                return TestResult::Fail("nvhdmi model/name differs from Linux");
+            }
+        }
+        if nvhdmi_chip_name(0x0017).is_some() || nvhdmi_model_for(0x1002, 0x0040).is_some() {
+            return TestResult::Fail("nvhdmi claimed a codec Linux does not list");
+        }
+        if nvhdmi_model_for(0x10de, 0x00aa) != Some(NvHdmiModel::Generic) {
+            return TestResult::Fail("a future NVIDIA codec must probe generic");
+        }
+        if !super::hdmi::nvhdmi_chmap_valid(0, &[3, 4, 0, 0, 0, 0, 0, 0])
+            || super::hdmi::nvhdmi_chmap_valid(0, &[4, 3, 0, 0, 0, 0, 0, 0])
+            || !super::hdmi::nvhdmi_chmap_valid(0x0b, &[3, 4, 7, 8, 5, 6, 0, 0])
+        {
+            return TestResult::Fail("nvhdmi chmap validation differs from Linux");
+        }
+        // Stereo TLV is CHMAP_FIXED (0x101), wider layouts VAR.
+        if super::hdmi::chmap_tlv_nv(0x01) != Some(alloc::vec![0, 16, 0x101, 8, 3, 4]) {
+            return TestResult::Fail("nvhdmi stereo chmap TLV is not fixed FL/FR");
+        }
+        TestResult::Pass
+    }
+    kernel_test_in!("audio/hda/nvhdmi", native_hda_nvhdmi_models_and_chmap);
 }

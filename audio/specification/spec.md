@@ -153,6 +153,22 @@ with no sink the converter's own limits apply. Queried with no PCM named
 (`PcmDevice::capabilities` with nothing open) the limits intersect every
 attached sink. Analog rates are the codec's `AC_PAR_PCM` set above.
 
+NVIDIA HDMI/DP codecs (Linux `nvhdmi.c`'s `snd_hda_id_nvhdmi`: legacy
+0x0008..0x001c and generic 0x0040..0x00a7, a future id probing generic)
+contribute every connected digital pin as an HDMI PCM like the ATI codec,
+with pin-sense presence and the generic HDMI ELD verbs (no display-driver
+audio component exists to take the ELD from, and DP MST dynamic PCMs are
+#3517). Prepare follows Linux's generic HDMI core: CEA channel allocation,
+converter channel count, ASP slot map on the converter,
+`SET_CHANNEL_ALLOCATION`, HBR pin EPT for eight-channel non-PCM, DIG1/DIG2,
+and `dyn_pin_out` (idle pins sharing the converter lose their out-enable).
+The nvhdmi chmap ops apply: CA 0 is fixed FL/FR, wider layouts remap
+freely. The controller runs Linux's `AZX_DCAPS_PRESET_NVIDIA` (coherency
+config writes, 2 ms RIRB response delay, no MSI, DMA below 4 GiB, CORBRP
+self-clear, 8 codec slots); the other vendors' presets
+(`controller_preset`) likewise program TCSEL, snoop and position model per
+Linux. The pre-0x0008 MCP chipsets (Linux nvhdmi-mcp) are not claimed.
+
 Intel HDMI/DP display codecs (Linux `intelhdmi.c`'s ids and models; the TGL
 pin/port map that ADL-P through Nova Lake share) bind only when the Intel
 display bound its audio component (`narf_drivers_sound::display_audio`,
