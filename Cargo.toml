@@ -172,6 +172,7 @@ members = [
     "drivers/fs/udf",
     "drivers/fs/9p",
     "drivers/fs/squashfs",
+    "drivers/fs/jffs2",
     "drivers/fs/btrfs",
     "drivers/media",
     "drivers/video",

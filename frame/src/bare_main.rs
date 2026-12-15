@@ -30,6 +30,7 @@ extern crate narf_drivers_fs_exfat as _;
 extern crate narf_drivers_fs_ext2;
 extern crate narf_drivers_fs_fat;
 extern crate narf_drivers_fs_iso9660 as _;
+extern crate narf_drivers_fs_jffs2 as _;
 extern crate narf_drivers_fs_minix as _;
 extern crate narf_drivers_fs_squashfs;
 extern crate narf_drivers_fs_udf as _;

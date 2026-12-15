@@ -179,6 +179,14 @@ All driver code is derived strictly from the references below.
   length). The sector map table and non-uniform erase, block
   protection, OTP, quad/octal/DTR modes, vendor fixups, soft reset
   and suspend are not ported.
+- **JFFS2 on MTD** (`drivers/fs/jffs2`): `mount -t jffs2` over an
+  MTD device (`mtd:<name>`, `mtdN`, `/dev/mtdN`, `/dev/mtdblockN`), a
+  port of Linux `fs/jffs2`. A mount scans every erase block and builds
+  the inodes in memory; images from Linux and `mkfs.jffs2` mount as
+  they are. Read-write on NOR, RAM and other devices that program at
+  any offset, with `jffs2_reserve_space()`'s reserves and garbage
+  collection on demand; NAND mounts read-only. See
+  `drivers/fs/jffs2/specification/spec.md`.
 - **AHCI** (`ahci`): binds `8086:2922` / `8086:3a22` by ID and every
   `01:06:01` controller by class (Linux's generic `ahci_pci_tbl` entry; e.g.
   AMD 600-series `1022:43f6`, which Linux drives as `board_ahci` with no
@@ -325,5 +333,5 @@ All driver code is derived strictly from the references below.
 - MTD: OTP areas and `BLKPG` partition editing on `/dev/mtdN`, flash drivers (raw NAND, SPI-NAND), SPI NOR beyond the
   1-1-1 protocol and uniform erase,
   software ECC (Hamming, BCH), BBT, SLC-on-MLC emulation, UBI /
-  UBIFS / JFFS2, other partition parsers (RedBoot, AFS, TRX, ...)
+  UBIFS, other partition parsers (RedBoot, AFS, TRX, ...)
   and the NVMEM provider. Each comes as its own change.

@@ -14,6 +14,7 @@ own README with the details.
 | [`ext4/`](ext4/README.md) | ext4 driver, the flagship layout of the Linux ext family and the default root filesystem of most Linux distributions. |
 | [`fat/`](fat/README.md) | Clean-room FAT driver: FAT12/16/32 with automatic version detection, UTF-16 long file names, FAT32 FSInfo free-cluster tracking, async I/O. |
 | [`iso9660/`](iso9660/README.md) | Clean-room ISO 9660 (ECMA-119) driver for CD-ROM, DVD, and bootable installer media. |
+| [`jffs2/`](jffs2/README.md) | JFFS2 on MTD flash, a port of Linux `fs/jffs2`: Linux images mount as they are; read-write on NOR with garbage collection, zlib and rtime. |
 | [`minix/`](minix/README.md) | Clean-room MINIX driver; read-only first cut (V1/V2/V3 superblock detection, inode lookup, directory walk, file reads). |
 | [`squashfs/`](squashfs/README.md) | Read-only SquashFS 4.0 driver for Linux-produced immutable images; decodes zlib and LZ4. |
 | [`udf/`](udf/README.md) | Clean-room UDF (Universal Disk Format) driver; read-only mount for DVD-Video, BD-ROM, and archival media. |
