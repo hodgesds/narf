@@ -4303,3 +4303,308 @@ kernel_test_in!(
     "filesystem/cgroupfs/readdir",
     smoke_cgroup_readdir_survives_rmdir_of_listed_children
 );
+
+// ── Threaded cgroups (cgroup v2 thread mode) ─────────────────────────
+//
+// `cgroup.type` is derived the way Linux's `cgroup_type_show` derives it:
+// only "threaded" is stored, "domain threaded" and "domain invalid" follow
+// from the tree and revert when the threaded children go away.
+fn smoke_cgroup_threaded_type_is_derived() -> TestResult {
+    let root = root_dir();
+    let dom_name = "t_thr_type_dom";
+    let pid: u64 = 3_300_000_301;
+    let _ = poll_once(root.rmdir(dom_name));
+    let dom = match poll_once(root.mkdir(dom_name)) {
+        Some(Ok(d)) => d,
+        _ => return TestResult::Fail("mkdir thread root failed"),
+    };
+    let cleanup = |msg: &'static str| -> TestResult {
+        task_exited(pid);
+        let root = root_dir();
+        if let Some(d) = root.lookup_dir(dom_name) {
+            if let Some(t) = d.lookup_dir("thr") {
+                let _ = poll_once(t.rmdir("sub"));
+            }
+            let _ = poll_once(d.rmdir("thr"));
+            let _ = poll_once(d.rmdir("dom"));
+        }
+        let _ = poll_once(root.rmdir(dom_name));
+        TestResult::Fail(msg)
+    };
+    let (thr, sibling) = match (poll_once(dom.mkdir("thr")), poll_once(dom.mkdir("dom"))) {
+        (Some(Ok(t)), Some(Ok(s))) => (t, s),
+        _ => return cleanup("mkdir children failed"),
+    };
+    let ty = |d: &Arc<dyn DirOps>| read_attr(d, "cgroup.type").unwrap_or_default();
+    if write_attr(&thr, "cgroup.type", b"threaded").is_err() {
+        return cleanup("domain child could not become threaded");
+    }
+    if ty(&thr).trim() != "threaded" || ty(&dom).trim() != "domain threaded" {
+        return cleanup("threaded child did not make its parent 'domain threaded'");
+    }
+    if ty(&sibling).trim() != "domain invalid" {
+        return cleanup("domain sibling under a thread root was not 'domain invalid'");
+    }
+    // A domain cgroup created below a threaded one is "domain invalid" and
+    // can host nothing.
+    let sub = match poll_once(thr.mkdir("sub")) {
+        Some(Ok(s)) => s,
+        _ => return cleanup("mkdir below threaded cgroup failed"),
+    };
+    if ty(&sub).trim() != "domain invalid" {
+        return cleanup("child of a threaded cgroup was not 'domain invalid'");
+    }
+    if attach_pid(&sub, pid).is_ok() || attach_pid(&sibling, pid).is_ok() {
+        return cleanup("a 'domain invalid' cgroup accepted a process");
+    }
+    // Only "threaded" is writable, and only when the threaded domain is a
+    // valid one: the sub-cgroup joins `dom`'s threaded subtree.
+    if write_attr(&sub, "cgroup.type", b"domain").is_ok() {
+        return cleanup("cgroup.type accepted 'domain'");
+    }
+    if write_attr(&sub, "cgroup.type", b"threaded").is_err() || ty(&sub).trim() != "threaded" {
+        return cleanup("domain invalid child could not join the threaded subtree");
+    }
+    if attach_pid(&sub, pid).is_err() {
+        return cleanup("threaded grandchild refused a process");
+    }
+    // The thread root lists the process; the threaded cgroup refuses a
+    // cgroup.procs read but lists the thread.
+    if !read_attr(&dom, "cgroup.procs")
+        .unwrap_or_default()
+        .lines()
+        .any(|l| l == pid.to_string())
+    {
+        return cleanup("thread root cgroup.procs missed a threaded-subtree process");
+    }
+    if sub.lookup("cgroup.procs").is_none() || read_attr(&sub, "cgroup.procs").is_some() {
+        return cleanup("threaded cgroup.procs read was not refused");
+    }
+    if !read_attr(&sub, "cgroup.threads")
+        .unwrap_or_default()
+        .lines()
+        .any(|l| l == pid.to_string())
+    {
+        return cleanup("threaded cgroup.threads missed its leader");
+    }
+    task_exited(pid);
+    // Removing the threaded children reverts the derived types.
+    if !matches!(poll_once(thr.rmdir("sub")), Some(Ok(())))
+        || !matches!(poll_once(dom.rmdir("thr")), Some(Ok(())))
+    {
+        return cleanup("rmdir of threaded children failed");
+    }
+    if ty(&dom).trim() != "domain" || ty(&sibling).trim() != "domain" {
+        return cleanup("types did not revert after the threaded subtree went away");
+    }
+    let _ = poll_once(dom.rmdir("dom"));
+    let _ = poll_once(root.rmdir(dom_name));
+    TestResult::Pass
+}
+kernel_test_in!("filesystem/cgroupfs", smoke_cgroup_threaded_type_is_derived);
+
+// `cgroup.threads` writes move one thread, only within its threaded domain;
+// `cgroup.procs` writes move every thread; a fork from a threaded thread
+// starts the child in that thread's cgroup.
+fn smoke_cgroup_threads_write_moves_one_thread() -> TestResult {
+    use crate::cgroupfs::{fork_inherit_thread, fork_thread_inherit, thread_exited};
+
+    let root = root_dir();
+    let dom_name = "t_thr_move_dom";
+    let other_name = "t_thr_move_other";
+    let pid: u64 = 3_300_000_311;
+    let tid1: u64 = 3_300_000_312;
+    let tid2: u64 = 3_300_000_313;
+    let child: u64 = 3_300_000_314;
+    let _ = poll_once(root.rmdir(other_name));
+    let cleanup = |msg: &'static str| -> TestResult {
+        thread_exited(tid1);
+        thread_exited(tid2);
+        task_exited(child);
+        task_exited(pid);
+        let root = root_dir();
+        if let Some(d) = root.lookup_dir(dom_name) {
+            let _ = poll_once(d.rmdir("thr"));
+        }
+        let _ = poll_once(root.rmdir(dom_name));
+        let _ = poll_once(root.rmdir(other_name));
+        TestResult::Fail(msg)
+    };
+    let (dom, other) = match (
+        poll_once(root.mkdir(dom_name)),
+        poll_once(root.mkdir(other_name)),
+    ) {
+        (Some(Ok(d)), Some(Ok(o))) => (d, o),
+        _ => return cleanup("mkdir failed"),
+    };
+    let thr = match poll_once(dom.mkdir("thr")) {
+        Some(Ok(t)) => t,
+        _ => return cleanup("mkdir threaded child failed"),
+    };
+    if write_attr(&thr, "cgroup.type", b"threaded").is_err() {
+        return cleanup("could not make threaded child");
+    }
+    if attach_pid(&dom, pid).is_err() {
+        return cleanup("attach process to thread root failed");
+    }
+    fork_thread_inherit(pid, pid, tid1);
+    fork_thread_inherit(pid, pid, tid2);
+    let ids = |d: &Arc<dyn DirOps>, f: &str| -> alloc::vec::Vec<u64> {
+        read_attr(d, f)
+            .unwrap_or_default()
+            .lines()
+            .filter_map(|l| l.trim().parse().ok())
+            .collect()
+    };
+    if ids(&dom, "cgroup.threads") != [pid, tid1, tid2] {
+        return cleanup("cgroup.threads did not list the leader and both threads");
+    }
+    // One thread moves into the threaded child; the others stay.
+    if write_attr(&thr, "cgroup.threads", tid1.to_string().as_bytes()).is_err() {
+        return cleanup("cgroup.threads write within the threaded domain failed");
+    }
+    if ids(&thr, "cgroup.threads") != [tid1] || ids(&dom, "cgroup.threads") != [pid, tid2] {
+        return cleanup("cgroup.threads write moved more than one thread");
+    }
+    // The leader moves alone; the thread root still lists its process.
+    if write_attr(&thr, "cgroup.threads", pid.to_string().as_bytes()).is_err() {
+        return cleanup("leader cgroup.threads write failed");
+    }
+    if ids(&thr, "cgroup.threads") != [pid, tid1] || ids(&dom, "cgroup.threads") != [tid2] {
+        return cleanup("leader move took other threads along");
+    }
+    if ids(&dom, "cgroup.procs") != [pid] {
+        return cleanup("thread root cgroup.procs lost the process");
+    }
+    // A fork from a thread in the threaded child starts there.
+    fork_inherit_thread(tid1, pid, child);
+    if !ids(&thr, "cgroup.threads").contains(&child) || !ids(&dom, "cgroup.procs").contains(&child)
+    {
+        return cleanup("fork did not inherit the forking thread's cgroup");
+    }
+    task_exited(child);
+    // A thread cannot cross into another threaded domain.
+    if write_attr(&other, "cgroup.threads", tid2.to_string().as_bytes()).is_ok() {
+        return cleanup("cgroup.threads write crossed threaded domains");
+    }
+    // A cgroup.procs write moves every thread, whatever tid it names.
+    if write_attr(&other, "cgroup.procs", tid2.to_string().as_bytes()).is_err() {
+        return cleanup("cgroup.procs write of a thread id failed");
+    }
+    if ids(&other, "cgroup.threads") != [pid, tid1, tid2]
+        || !ids(&thr, "cgroup.threads").is_empty()
+        || !ids(&dom, "cgroup.threads").is_empty()
+    {
+        return cleanup("cgroup.procs write did not move the whole process");
+    }
+    if read_attr(&dom, "cgroup.type").unwrap_or_default().trim() != "domain threaded" {
+        return cleanup("thread root lost its type while its threaded child remains");
+    }
+    thread_exited(tid1);
+    thread_exited(tid2);
+    task_exited(pid);
+    let _ = poll_once(dom.rmdir("thr"));
+    let _ = poll_once(root.rmdir(dom_name));
+    let _ = poll_once(root.rmdir(other_name));
+    TestResult::Pass
+}
+kernel_test_in!(
+    "filesystem/cgroupfs",
+    smoke_cgroup_threads_write_moves_one_thread
+);
+
+// Threaded-controller rules: a threaded cgroup sees only threaded
+// controllers, a thread root refuses domain controllers, and threaded
+// controllers may be enabled next to a thread root's own processes.
+#[cfg(all(feature = "cgroup-memory", feature = "cgroup-pids"))]
+fn smoke_cgroup_threaded_controller_rules() -> TestResult {
+    crate::cgroupfs::register_controller(Arc::new(crate::cgroupfs::memory::MemoryController));
+    crate::cgroupfs::register_controller(Arc::new(crate::cgroupfs::pids::PidsController));
+
+    let root = root_dir();
+    let thr_name = "t_thr_ctl_thr";
+    let dom_name = "t_thr_ctl_dom";
+    let pid: u64 = 3_300_000_321;
+    let cleanup = |msg: &'static str| -> TestResult {
+        task_exited(pid);
+        let root = root_dir();
+        if let Some(d) = root.lookup_dir(dom_name) {
+            let _ = poll_once(d.rmdir("thr"));
+            let _ = write_attr(&d, "cgroup.subtree_control", b"-pids");
+        }
+        let _ = poll_once(root.rmdir(dom_name));
+        let _ = poll_once(root.rmdir(thr_name));
+        let _ = write_attr(&root, "cgroup.subtree_control", b"-memory -pids");
+        TestResult::Fail(msg)
+    };
+    if write_attr(&root, "cgroup.subtree_control", b"+memory +pids").is_err() {
+        return cleanup("root +memory +pids rejected");
+    }
+    // A threaded child of the root keeps pids and drops memory.
+    let thr = match poll_once(root.mkdir(thr_name)) {
+        Some(Ok(t)) => t,
+        _ => return cleanup("mkdir threaded child of root failed"),
+    };
+    if write_attr(&thr, "cgroup.type", b"threaded").is_err() {
+        return cleanup("root child could not become threaded");
+    }
+    let ctrls = read_attr(&thr, "cgroup.controllers").unwrap_or_default();
+    if ctrls.contains("memory") || !ctrls.contains("pids") {
+        return cleanup("threaded cgroup.controllers did not keep only threaded controllers");
+    }
+    if thr.lookup("memory.current").is_some() || thr.lookup("pids.max").is_none() {
+        return cleanup("threaded cgroup kept domain controller files");
+    }
+    if write_attr(&thr, "cgroup.subtree_control", b"+memory").is_ok() {
+        return cleanup("threaded cgroup enabled a domain controller");
+    }
+    if write_attr(&thr, "cgroup.subtree_control", b"+pids").is_err() {
+        return cleanup("threaded cgroup refused a threaded controller");
+    }
+    let _ = write_attr(&thr, "cgroup.subtree_control", b"-pids");
+
+    // A domain with its own process may distribute pids (a threaded
+    // controller), which makes it a thread root; memory is then refused.
+    let dom = match poll_once(root.mkdir(dom_name)) {
+        Some(Ok(d)) => d,
+        _ => return cleanup("mkdir domain failed"),
+    };
+    if attach_pid(&dom, pid).is_err() {
+        return cleanup("attach to fresh domain failed");
+    }
+    if write_attr(&dom, "cgroup.subtree_control", b"+pids").is_err() {
+        return cleanup("threaded controller refused next to the domain's process");
+    }
+    if read_attr(&dom, "cgroup.type").unwrap_or_default().trim() != "domain threaded" {
+        return cleanup("domain with tasks and pids enabled was not a thread root");
+    }
+    if write_attr(&dom, "cgroup.subtree_control", b"+memory").is_ok() {
+        return cleanup("thread root enabled a domain controller");
+    }
+    // Its domain children are invalid; a threaded child is fine.
+    let child = match poll_once(dom.mkdir("thr")) {
+        Some(Ok(c)) => c,
+        _ => return cleanup("mkdir below thread root failed"),
+    };
+    if read_attr(&child, "cgroup.type").unwrap_or_default().trim() != "domain invalid" {
+        return cleanup("domain child of a thread root was not 'domain invalid'");
+    }
+    if write_attr(&child, "cgroup.type", b"threaded").is_err() {
+        return cleanup("child of a thread root could not become threaded");
+    }
+    if write_attr(&child, "cgroup.threads", pid.to_string().as_bytes()).is_err() {
+        return cleanup("leader could not move into the thread root's threaded child");
+    }
+    task_exited(pid);
+    let _ = poll_once(dom.rmdir("thr"));
+    let _ = write_attr(&dom, "cgroup.subtree_control", b"-pids");
+    let _ = poll_once(root.rmdir(dom_name));
+    let _ = poll_once(root.rmdir(thr_name));
+    let _ = write_attr(&root, "cgroup.subtree_control", b"-memory -pids");
+    TestResult::Pass
+}
+#[cfg(all(feature = "cgroup-memory", feature = "cgroup-pids"))]
+kernel_test_in!(
+    "filesystem/cgroupfs",
+    smoke_cgroup_threaded_controller_rules
+);
