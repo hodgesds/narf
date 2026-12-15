@@ -206,6 +206,9 @@ pub struct Cgroup {
     /// `MemoryPressureWatch=` probe writes round-trip.
     #[cfg(feature = "cgroup-psi")]
     psi_enabled: AtomicBool,
+    /// Its pressure group (the system's for the root).
+    #[cfg(feature = "cgroup-psi")]
+    psi: Arc<narf_scheduler::psi::PsiGroup>,
     /// `cgroup.events` change generation. Bumped on every transition of
     /// a field reported by `cgroup.events` (`populated`, `frozen`). An
     /// open `cgroup.events` file (`CgroupAttrFile`) captures this value
@@ -289,6 +292,8 @@ impl Cgroup {
             max_descendants: IrqSafeSpinLock::new(None),
             #[cfg(feature = "cgroup-psi")]
             psi_enabled: AtomicBool::new(true),
+            #[cfg(feature = "cgroup-psi")]
+            psi: psi::new_group(true),
             events_gen: AtomicU64::new(0),
             events_wait: narf_lib::readiness::WaitQueue::new(),
             last_populated: AtomicBool::new(false),
@@ -329,6 +334,8 @@ impl Cgroup {
             max_descendants: IrqSafeSpinLock::new(None),
             #[cfg(feature = "cgroup-psi")]
             psi_enabled: AtomicBool::new(true),
+            #[cfg(feature = "cgroup-psi")]
+            psi: psi::new_group(false),
             events_gen: AtomicU64::new(0),
             events_wait: narf_lib::readiness::WaitQueue::new(),
             last_populated: AtomicBool::new(false),
@@ -665,6 +672,12 @@ fn root() -> Arc<Cgroup> {
             // mutation helper for the insertion itself. A concurrent root()
             // may construct the same state, but entry insertion selects one.
             let state = controller.new_state(None);
+            // The live hierarchy's cpuset root is the one whose isolated
+            // partitions reach the scheduler.
+            #[cfg(feature = "cgroup-cpuset")]
+            if let Some(cpuset) = state.as_any().downcast_ref::<cpuset::CpuSetState>() {
+                cpuset.mark_hierarchy_root();
+            }
             mutate_ctrl_state(&root, |states| {
                 states.entry(name).or_insert(state);
             });
@@ -867,6 +880,8 @@ fn place(pid: u64, dst: &Arc<Cgroup>) -> Result<(), FsError> {
     }
     dst.members.lock().insert(pid);
     mutate_task_cgroup(|membership| membership.insert(pid, dst.clone()));
+    #[cfg(feature = "cgroup-psi")]
+    psi::publish(pid, Some(dst));
     migrate_domain_threads(pid, dst);
     // An explicit move to a different cgroup: one cgroup switch for the
     // moved process's task. A same-cgroup write returned above, a failed
@@ -903,6 +918,8 @@ fn place_forced(pid: u64, dst: &Arc<Cgroup>) {
     }
     dst.members.lock().insert(pid);
     mutate_task_cgroup(|membership| membership.insert(pid, dst.clone()));
+    #[cfg(feature = "cgroup-psi")]
+    psi::publish(pid, Some(dst));
     migrate_domain_threads(pid, dst);
     if let Some(prev) = &prev {
         prev.notify_events();
@@ -1084,6 +1101,8 @@ pub fn thread_exited(tid: u64) {
 /// A process exited: drop its membership and uncharge controllers.
 pub fn task_exited(pid: u64) {
     let cg = mutate_task_cgroup(|membership| membership.remove(&pid));
+    #[cfg(feature = "cgroup-psi")]
+    psi::publish(pid, None);
     if let Some(cg) = cg {
         detach_chain(&cg, pid);
         cg.members.lock().remove(&pid);
@@ -1497,6 +1516,18 @@ impl CoreFile {
     }
 }
 
+/// Whether core file `f` shows. `cgroup.pressure` hides while PSI
+/// accounting is switched off (`psi=0`), as Linux's `cgroup_psi_enabled()`
+/// hides it.
+fn core_file_shown(f: CoreFile) -> bool {
+    #[cfg(feature = "cgroup-psi")]
+    if f == CoreFile::Pressure {
+        return narf_scheduler::psi::enabled();
+    }
+    let _ = f;
+    true
+}
+
 /// Core files present in a cgroup. The root omits the per-cgroup
 /// affordances (`type`, `events`, `freeze`, `kill`) that v2 only
 /// defines for non-root cgroups.
@@ -1727,7 +1758,9 @@ fn store_core(cg: &Arc<Cgroup>, f: CoreFile, buf: &[u8]) -> Result<usize, FsErro
                 "1" => true,
                 _ => return Err(FsError::InvalidData),
             };
-            cg.psi_enabled.store(want, Ordering::Release);
+            if cg.psi_enabled.swap(want, Ordering::AcqRel) != want {
+                psi::republish_subtree(cg);
+            }
             Ok(buf.len())
         }
         CoreFile::Controllers
@@ -2320,7 +2353,7 @@ impl DirOps for CgroupDir {
 
     fn lookup(&self, name: &str) -> Option<Arc<dyn FileOps>> {
         if let Some(f) = CoreFile::from_name(name) {
-            if core_files_for(&self.cg).contains(&f) {
+            if core_files_for(&self.cg).contains(&f) && core_file_shown(f) {
                 return Some(CgroupAttrFile::open(self.cg.clone(), FileKind::Core(f)));
             }
             return None;
@@ -2361,7 +2394,9 @@ impl DirOps for CgroupDir {
     fn enumerate(&self, cursor: usize, max: usize) -> Vec<(String, FileType)> {
         let mut out: Vec<(String, FileType)> = Vec::new();
         for f in core_files_for(&self.cg) {
-            out.push((f.file_name().to_string(), FileType::File));
+            if core_file_shown(*f) {
+                out.push((f.file_name().to_string(), FileType::File));
+            }
         }
         let states = snapshot_ctrl_states(&self.cg);
         for (_, state) in &states {
@@ -2376,8 +2411,10 @@ impl DirOps for CgroupDir {
             out.push(("cpu.stat".to_string(), FileType::File));
         }
         #[cfg(feature = "cgroup-psi")]
-        for f in psi::file_names() {
-            out.push((f.to_string(), FileType::File));
+        if psi::files_visible(&self.cg) {
+            for f in psi::file_names() {
+                out.push((f.to_string(), FileType::File));
+            }
         }
         for name in self.cg.children.lock().keys() {
             out.push((name.clone(), FileType::Dir));

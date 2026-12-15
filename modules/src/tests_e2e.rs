@@ -3434,7 +3434,7 @@ const FORCEDETH_MODULE_MATCHES: [(u16, u16, &str); 40] = {
 
 // The physical packet paths are exercised by the driver crates' host KABI
 // models. QEMU does not emulate these NICs (RTL8125/RTL8127, ConnectX-3,
-// nForce, Tigon3) and the test VM carries no RTL8139: this test instead loads
+// nForce, atl1c, Tigon3) and the test VM carries no RTL8139: this test instead loads
 // the actual ET_REL artifacts, resolves their imports, invokes probe
 // rejection and unloads.
 fn e2e_wired_module_images() -> TestResult {
@@ -3472,6 +3472,8 @@ fn e2e_wired_module_images() -> TestResult {
         // The tg3 `tg3_pci_tbl` rows of the 5750/5752/5755/5787 families.
         ("tg3", &TG3_MODULE_MATCHES[..]),
         ("vmxnet3", &[(0x15ad, 0x07b0, "vmxnet3")][..]),
+        // Linux `atl1c_pci_tbl`, every row under one name.
+        ("atheros", &ATHEROS_MODULE_MATCHES[..]),
     ] {
         let Some(initramfs) = narf_initramfs::staged() else {
             return TestResult::Fail("wired module initramfs missing");
@@ -3542,6 +3544,17 @@ fn e2e_wired_module_images() -> TestResult {
     TestResult::Pass
 }
 kernel_test_in!("modules/e2e/wired", e2e_wired_module_images);
+
+/// The VID:DID rows `atheros.ko` registers (Linux atl1c
+/// `atl1c_pci_tbl`, vendor 0x1969), all under the match name `atl1c`.
+static ATHEROS_MODULE_MATCHES: [(u16, u16, &str); 6] = [
+    (0x1969, 0x1063, "atl1c"),
+    (0x1969, 0x1062, "atl1c"),
+    (0x1969, 0x2060, "atl1c"),
+    (0x1969, 0x2062, "atl1c"),
+    (0x1969, 0x1073, "atl1c"),
+    (0x1969, 0x1083, "atl1c"),
+];
 
 /// The VID:DID rows `rtl8139.ko` registers (Linux 8139too
 /// `rtl8139_pci_tbl`, without its three subsystem-only rows), all under
