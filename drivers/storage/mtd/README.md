@@ -21,7 +21,12 @@ flash nodes with several banks. SPI NOR is the second
 `sfdp.c`), over the 1-1-1 `spi-mem` ops of `src/spi_mem.rs`, which
 also adapts a `narf-drivers-spi` device. Nothing creates SPI flash
 devices from firmware yet; a controller driver calls
-`spi_nor::new_device()`.
+`spi_nor::new_device()`. Raw NAND is the third (`src/rawnand.rs`,
+from `nand/raw/nand_base.c`, `nand_ids.c`, `nand_onfi.c` and the
+memory BBT of `nand_bbt.c`), with software Hamming ECC in
+`src/nand_hamming.rs` (`ecc-sw-hamming.c`); a NAND controller
+implements `NandController::exec_op()` and calls
+`rawnand::new_device()`.
 
 It has no initcalls, so the storage facade always links it: the
 devfs provider and `/proc/mtd` are set up on the first device
@@ -29,6 +34,6 @@ registration, and the facade registers the `cfi-flash` DT match when
 it is composed. Other flash drivers build on it in separate crates.
 
 - Spec: [`../specification/spec.md`](../specification/spec.md)
-- Smokes: `src/tests.rs`, `src/tests_cfi.rs` and
-  `src/tests_spi_nor.rs`, subsystem
+- Smokes: `src/tests.rs`, `src/tests_cfi.rs`,
+  `src/tests_spi_nor.rs` and `src/tests_rawnand.rs`, subsystem
   `drivers/storage/mtd`
