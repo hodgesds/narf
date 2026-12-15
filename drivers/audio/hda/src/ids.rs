@@ -55,9 +55,18 @@ pub fn runtime_pm(vendor: u16, device: u16) -> bool {
     match vendor {
         HDA_AMD_VENDOR => amd_sb_preset(vendor, device),
         HDA_AMD_RADEON_VENDOR => ATI_HDMI_NS_RUNTIME_PM.contains(&device),
-        HDA_INTEL_ICH9_VENDOR => !matches!(
-            device,
-            HDA_INTEL_ICH6_DEVICE
+        // Only a named Skylake-or-later PCH runtime-suspends. An Intel
+        // function bound by the generic class fallback below is
+        // Linux's `AZX_DRIVER_ICH` generic entry, which has no
+        // `AZX_DCAPS_PM_RUNTIME` — and it may be a pre-Skylake part
+        // (e.g. 5-series 3b56) Linux binds only through that entry.
+        HDA_INTEL_ICH9_VENDOR => {
+            HDA_PCI_IDS
+                .iter()
+                .any(|&(_, v, d)| v == HDA_INTEL_ICH9_VENDOR && d == device)
+                && !matches!(
+                    device,
+                    HDA_INTEL_ICH6_DEVICE
                 | HDA_INTEL_ICH7_DEVICE
                 | HDA_INTEL_ICH8_DEVICE
                 | HDA_INTEL_ICH9_DEVICE
@@ -77,7 +86,8 @@ pub fn runtime_pm(vendor: u16, device: u16) -> bool {
                 | HDA_INTEL_LPT_LP_DEVICE
                 | HDA_INTEL_LPT_LP_DEVICE_B
                 | HDA_INTEL_WPT_LP_DEVICE
-        ),
+                )
+        }
         _ => false,
     }
 }
@@ -87,10 +97,15 @@ pub fn runtime_pm(vendor: u16, device: u16) -> bool {
 /// functions are `AZX_DRIVER_ATIHDMI_NS`; the AMD platform controllers and
 /// the ATI/AMD class match (1002:1640 among them) are `AZX_DRIVER_GENERIC`;
 /// the ICH parts are `AZX_DRIVER_ICH` and every later Intel PCH is
-/// `AZX_DRIVER_PCH` / `AZX_DRIVER_SKL` ("HDA Intel PCH" for both).
+/// `AZX_DRIVER_PCH` / `AZX_DRIVER_SKL` ("HDA Intel PCH" for both). An
+/// Intel function bound only by the generic class fallback is the
+/// generic `AZX_DRIVER_ICH` entry ("HDA Intel"), and an NVIDIA
+/// function is `AZX_DRIVER_NVIDIA` ("HDA NVidia").
 pub fn card_short_name(vendor: u16, device: u16) -> &'static str {
     if vendor == HDA_AMD_RADEON_VENDOR && HDA_ATI_HDMI_NS_DEVICES.contains(&device) {
         "HDA ATI HDMI"
+    } else if vendor == HDA_NVIDIA_VENDOR {
+        "HDA NVidia"
     } else if vendor == HDA_INTEL_ICH9_VENDOR {
         match device {
             HDA_INTEL_ICH6_DEVICE
@@ -100,7 +115,13 @@ pub fn card_short_name(vendor: u16, device: u16) -> &'static str {
             | HDA_INTEL_ICH9_DEVICE_B
             | HDA_INTEL_ICH10_DEVICE
             | HDA_INTEL_ICH10_DEVICE_B => "HDA Intel",
-            _ => "HDA Intel PCH",
+            _ if HDA_PCI_IDS
+                .iter()
+                .any(|&(_, v, d)| v == HDA_INTEL_ICH9_VENDOR && d == device) =>
+            {
+                "HDA Intel PCH"
+            }
+            _ => "HDA Intel",
         }
     } else {
         "HD-Audio Generic"
@@ -509,4 +530,50 @@ pub const HDA_ATI_HDMI_NS_DEVICES: &[u16] = &[
     0xab30,
     0xab38,
     0xab40,
+];
+
+/// NVIDIA HD-Audio functions: a discrete GPU's HDMI/DP audio, or an
+/// MCP chipset's board codec. Linux binds no exact NVIDIA ids in
+/// `azx_ids[]` — only the vendor+class generic entry below — so
+/// without the fallback every NVIDIA HDMI function is silent.
+pub const HDA_NVIDIA_VENDOR: u16 = 0x10de;
+
+/// The HD-Audio PCI class triple (`PCI_CLASS_MULTIMEDIA_HD_AUDIO`,
+/// prog-if 0). Linux's generic entries pin all three bytes
+/// (`.class = PCI_CLASS_MULTIMEDIA_HD_AUDIO << 8`,
+/// `.class_mask = 0xffffff`), so a DSP-configured function
+/// presenting prog-if 0x80 (class 040380) does not match them; it
+/// binds only through its exact id, as before.
+pub const HDA_CLASS_TRIPLE: (u8, u8, u8) = (0x04, 0x03, 0x00);
+
+/// Linux's generic vendor+class `azx_ids[]` entries
+/// (sound/hda/controllers/intel.c): `(match name, vendor)` for every
+/// HD-Audio-class function of that vendor with no exact entry above.
+/// Exact entries outrank these in the bus match, so named
+/// controllers keep their presets; these catch future AMD/Intel
+/// functions and all NVIDIA HDMI audio.
+///
+/// Deliberately absent: Creative (0x1102). Linux's Creative class
+/// entry carries `AZX_DCAPS_CTX_WORKAROUND` and conflicts with the
+/// native `snd-ctxfi` driver, which mutates the function out of
+/// HD-Audio mode; binding it generically without the workaround
+/// would claim hardware this driver cannot drive correctly.
+///
+/// Preset gaps, disclosed: Linux gives NVIDIA
+/// `AZX_DCAPS_PRESET_NVIDIA` (snoop config, RIRB delay, no MSI,
+/// no 64-bit DMA, CORBRP self-clear) and ATI/AMD generic
+/// `AZX_DCAPS_PRESET_ATI_HDMI` (no TCSEL, sync write, LPIB
+/// position). NARF's probe applies none of those per-vendor
+/// presets today — the same gap the named ATI HDMI entries already
+/// carry beyond the NS no-snoop set — so a fallback-bound function
+/// gets the generic programming model only.
+///
+/// The `.ko` registration path cannot express a class match (its
+/// ABI is vendor+device), so the module build does not register
+/// these; only the built-in driver does.
+pub const HDA_CLASS_FALLBACK: &[(&str, u16)] = &[
+    ("hda-generic-intel", HDA_INTEL_ICH9_VENDOR),
+    ("hda-generic-ati", HDA_AMD_RADEON_VENDOR),
+    ("hda-generic-amd", HDA_AMD_VENDOR),
+    ("hda-generic-nvidia", HDA_NVIDIA_VENDOR),
 ];

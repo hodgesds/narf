@@ -220,6 +220,23 @@ pub fn register_pci_driver() {
             probe,
         });
     }
+    // Linux's generic vendor+class entries: any HD-Audio-class
+    // function of these vendors with no exact entry above (NVIDIA
+    // GPU HDMI audio, future AMD/Intel functions). Exact entries
+    // outrank the fallback in the bus match.
+    let (class, subclass, prog_if) = HDA_CLASS_TRIPLE;
+    for &(name, vendor) in HDA_CLASS_FALLBACK {
+        narf_bus::register_pci_driver(narf_bus::PciMatch {
+            name,
+            kind: narf_bus::MatchKind::VendorClass {
+                vendor,
+                class,
+                subclass,
+                prog_if,
+            },
+            probe,
+        });
+    }
 }
 
 extern crate alloc;
@@ -331,9 +348,9 @@ mod renoir_bind_tests {
     /// AZX_DCAPS_INTEL_PCH_NOPM`). All are pre-Skylake, so none
     /// runtime-suspends the controller (`runtime_pm` false; only
     /// their codecs suspend), and the card short name follows the
-    /// Linux driver type. The 5-series 3b56 is deliberately absent:
+    /// Linux driver type. The 5-series 3b56 has no exact entry:
     /// Linux binds it only through the generic Intel class match,
-    /// which is the gated class-fallback remainder (#3758).
+    /// which the class-fallback test below pins (#3758).
     fn native_hda_legacy_intel_ids_bind() -> TestResult {
         for (device, short) in [
             (0x284bu16, "HDA Intel"),
@@ -359,4 +376,41 @@ mod renoir_bind_tests {
         TestResult::Pass
     }
     kernel_test_in!("audio/hda", native_hda_legacy_intel_ids_bind);
+
+    /// The generic vendor+class fallback mirrors Linux's tail
+    /// `azx_ids[]` entries: Intel/ATI/AMD/NVIDIA at class 040300,
+    /// no Creative (CTX workaround). A fallback-bound Intel function
+    /// (5-series 3b56, which Linux binds only generically) is
+    /// `AZX_DRIVER_ICH`: "HDA Intel", no runtime PM. NVIDIA is
+    /// `AZX_DRIVER_NVIDIA`: "HDA NVidia", no runtime PM. Named
+    /// Skylake+ PCH keeps runtime PM and its PCH name.
+    fn native_hda_class_fallback_follows_linux_generic_entries() -> TestResult {
+        if HDA_CLASS_TRIPLE != (0x04, 0x03, 0x00) {
+            return TestResult::Fail("HD-Audio class triple drifted");
+        }
+        for vendor in [0x8086u16, 0x1002, 0x1022, 0x10de] {
+            if !HDA_CLASS_FALLBACK.iter().any(|&(_, v)| v == vendor) {
+                return TestResult::Fail("a Linux generic HDA vendor is missing");
+            }
+        }
+        if HDA_CLASS_FALLBACK.iter().any(|&(_, v)| v == 0x1102) {
+            return TestResult::Fail("Creative must stay out (CTX workaround)");
+        }
+        if card_short_name(0x8086, 0x3b56) != "HDA Intel" || runtime_pm(0x8086, 0x3b56) {
+            return TestResult::Fail("generic Intel is ICH: no PCH name, no runtime PM");
+        }
+        if card_short_name(HDA_NVIDIA_VENDOR, 0x228b) != "HDA NVidia"
+            || runtime_pm(HDA_NVIDIA_VENDOR, 0x228b)
+        {
+            return TestResult::Fail("NVIDIA generic entry name/PM differs from Linux");
+        }
+        if card_short_name(0x8086, 0x7ad0) != "HDA Intel PCH" || !runtime_pm(0x8086, 0x7ad0) {
+            return TestResult::Fail("named Skylake+ PCH lost its name or runtime PM");
+        }
+        TestResult::Pass
+    }
+    kernel_test_in!(
+        "audio/hda/class-fallback",
+        native_hda_class_fallback_follows_linux_generic_entries
+    );
 }
