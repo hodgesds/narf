@@ -1,6 +1,6 @@
 [package]
 name         = "narf-drivers-crypto"
-description  = "AMD CCP (Crypto Co-Processor) v5 driver — AES/SHA command queues for Renoir + Phoenix HawkPoint1."
+description  = "Crypto hardware drivers: the AMD CCP v5 bound into the crypto API and DMA engine, and the BCM2711 RNG200."
 version.workspace      = true
 edition.workspace      = true
 rust-version.workspace = true
@@ -19,9 +19,15 @@ narf-firmware-fdt = { path = "../../firmware/fdt" }
 narf-init         = { path = "../../init" }
 narf-memory       = { path = "../../memory" }
 narf-kernel-test  = { path = "../../verification/kernel-test" }
+narf-capabilities = { path = "../../capabilities" }
+narf-io           = { path = "../../io" }
+narf-crypto       = { path = "../../crypto" }
+narf-drivers-dma  = { path = "../dma" }
+# The CCP register model's SHA engine (kernel tests only).
+sha2              = { version = "0.10", default-features = false, features = ["compress"], optional = true }
 
 [features]
-kernel-test = []
+kernel-test = ["dep:sha2"]
 
 [lints]
 workspace = true
