@@ -50,7 +50,8 @@ use alloc::vec::Vec;
 use core::sync::atomic::{AtomicUsize, Ordering};
 
 use narf_filesystem::{
-    FileOps, FileType, FsError, FsFuture, IoctlContext, MmapLifetime, Mode, Stat, POLL_IN, POLL_PRI,
+    FileOps, FileType, FsError, FsFuture, IoctlContext, MmapLifetime, Mode, Stat, POLL_ERR,
+    POLL_HUP, POLL_IN, POLL_PRI,
 };
 use narf_lib::readiness::Readiness;
 use narf_lib::sync::IrqSafeSpinLock;
@@ -125,6 +126,13 @@ pub struct VideoDevice {
     /// drained. Shared (`Arc`) with every [`VideoFile`] so `FileOps::readiness`
     /// can borrow it without taking the device lock.
     pub readiness: Arc<Readiness>,
+    /// The capture stream failed for good (vb2's `q->error`): `QBUF` and a
+    /// waiting `DQBUF` fail with `EIO` and `poll` reports `POLLERR` until
+    /// `STREAMOFF` or `REQBUFS` resets the queue.
+    pub queue_error: bool,
+    /// The camera is gone (`unregister_video`): every further ioctl fails
+    /// with `ENODEV`, as on Linux once `video_unregister_device` has run.
+    pub disconnected: bool,
 }
 
 impl VideoDevice {
@@ -153,6 +161,8 @@ impl VideoDevice {
             buffers: Vec::new(),
             sequence: 0,
             readiness: Arc::new(Readiness::new(0)),
+            queue_error: false,
+            disconnected: false,
         }
     }
 
@@ -194,6 +204,35 @@ impl VideoDevice {
         } else {
             self.readiness.set(0, POLL_IN);
         }
+    }
+
+    /// Mark the capture stream as failed for good, waking anyone blocked
+    /// in `DQBUF` or `poll`. Linux ref: `vb2_queue_error` in
+    /// `drivers/media/common/videobuf2/videobuf2-core.c`.
+    pub fn set_queue_error(&mut self) {
+        self.queue_error = true;
+        self.readiness.set(POLL_ERR, 0);
+    }
+
+    /// Clear a queue error (`STREAMOFF` / `REQBUFS`, as vb2's
+    /// `__vb2_queue_cancel` does). A disconnected device stays failed.
+    pub fn clear_queue_error(&mut self) {
+        if self.disconnected {
+            return;
+        }
+        self.queue_error = false;
+        self.readiness.set(0, POLL_ERR);
+    }
+
+    /// The device was unplugged: fail the queue and every later ioctl and
+    /// wake every waiter with `POLLERR | POLLHUP`. Linux ref:
+    /// `uvc_disconnect` → `uvc_queue_cancel(queue, 1)` and
+    /// `video_unregister_device`.
+    pub fn disconnect(&mut self) {
+        self.disconnected = true;
+        self.streaming = false;
+        self.queue_error = true;
+        self.readiness.set(POLL_ERR | POLL_HUP, 0);
     }
 
     /// Dequeue the oldest frame, if any.
@@ -349,6 +388,14 @@ pub fn device_count() -> usize {
 /// the ones withdrawn here.
 pub fn unregister_video(index: usize) -> bool {
     let mut nodes = VIDEO_NODES.lock();
+    // Open file handles keep their `Arc`: tell them the device is gone, so a
+    // reader parked in `DQBUF` or `poll` wakes instead of waiting forever.
+    for node in nodes.iter() {
+        let mut dev = node.lock();
+        if dev.index == index {
+            dev.disconnect();
+        }
+    }
     let before = nodes.len();
     nodes.retain(|d| d.lock().index != index);
     nodes.len() != before
@@ -1035,6 +1082,78 @@ pub mod v4l2_tests {
         TestResult::Pass
     }
     kernel_test_in!("drivers/video/v4l2", qbuf_dqbuf_delivers_frame);
+
+    /// A failed capture stream (the pump gave up on transfer errors) fails
+    /// QBUF and DQBUF with `EIO`, even a blocking DQBUF, and raises
+    /// `POLLERR` until STREAMOFF resets the queue; an unplugged camera then
+    /// answers every ioctl with `ENODEV` and raises `POLLHUP`, so no reader
+    /// is left waiting forever (vb2_queue_error / video_unregister_device).
+    fn queue_error_and_disconnect_wake_readers() -> TestResult {
+        let dev = fresh("c");
+        let m = Mock::new(true);
+        let blocking = Mock::new(false);
+        m.put_u32(0, 2);
+        m.put_u32(4, 1);
+        m.put_u32(8, 1);
+        ioctl(&dev, &m, ioc(DIR_WR, 8, 20)); // REQBUFS 2
+        m.put_u32(0, 0);
+        m.put_u32(4, 1);
+        m.put_u32(60, 1);
+        if ioctl(&dev, &m, ioc(DIR_WR, 15, 88)) != 0 {
+            return TestResult::Fail("QBUF should succeed");
+        }
+        m.put_u32(0, 1);
+        if ioctl(&dev, &m, ioc(DIR_W, 18, 4)) != 0 {
+            return TestResult::Fail("STREAMON should succeed");
+        }
+        dev.lock().set_queue_error();
+        if dev.lock().readiness.mask() & POLL_ERR == 0 {
+            return TestResult::Fail("a queue error should raise POLLERR");
+        }
+        blocking.put_u32(4, 1);
+        blocking.put_u32(60, 1);
+        if ioctl(&dev, &blocking, ioc(DIR_WR, 17, 88)) != eno(5) {
+            return TestResult::Fail("blocking DQBUF on a failed queue should be EIO");
+        }
+        m.put_u32(0, 1);
+        m.put_u32(4, 1);
+        m.put_u32(60, 1);
+        if ioctl(&dev, &m, ioc(DIR_WR, 15, 88)) != eno(5) {
+            return TestResult::Fail("QBUF on a failed queue should be EIO");
+        }
+        // STREAMOFF resets the queue.
+        m.put_u32(0, 1);
+        if ioctl(&dev, &m, ioc(DIR_W, 19, 4)) != 0 {
+            return TestResult::Fail("STREAMOFF should succeed");
+        }
+        if dev.lock().queue_error || dev.lock().readiness.mask() & POLL_ERR != 0 {
+            return TestResult::Fail("STREAMOFF should clear the queue error");
+        }
+        m.put_u32(0, 1);
+        m.put_u32(4, 1);
+        m.put_u32(60, 1);
+        if ioctl(&dev, &m, ioc(DIR_WR, 15, 88)) != 0 {
+            return TestResult::Fail("QBUF after STREAMOFF should succeed again");
+        }
+        // Unplug: the open handle keeps its device, which now refuses all.
+        let index = dev.lock().index;
+        if !unregister_video(index) {
+            return TestResult::Fail("unregister_video should remove the node");
+        }
+        if dev.lock().readiness.mask() & (POLL_ERR | POLL_HUP) != POLL_ERR | POLL_HUP {
+            return TestResult::Fail("unplug should raise POLLERR | POLLHUP");
+        }
+        m.put_u32(0, 1);
+        if ioctl(&dev, &m, ioc(DIR_W, 19, 4)) != eno(19) {
+            return TestResult::Fail("ioctls on an unplugged camera should be ENODEV");
+        }
+        dev.lock().clear_queue_error();
+        if !dev.lock().queue_error {
+            return TestResult::Fail("an unplugged camera's queue must stay failed");
+        }
+        TestResult::Pass
+    }
+    kernel_test_in!("drivers/video/v4l2", queue_error_and_disconnect_wake_readers);
 
     fn mmap_frames_blocks_reqbufs() -> TestResult {
         let dev = fresh("c");
