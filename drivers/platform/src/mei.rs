@@ -32,6 +32,8 @@
 //! - `bus.c`        — `mei_cldev_enable` / `mei_cldev_disable`,
 //!   `__mei_cl_send_timeout`, `__mei_cl_recv`.
 //! - `init.c`       — `mei_stop`, `mei_reset`, `mei_restart`.
+//! - `pci-me.c`     — `mei_me_probe`'s interrupt: `pci_enable_msi` +
+//!   `request_threaded_irq`, no affinity.
 //!
 //! ## Hardware this targets
 //!
@@ -3225,9 +3227,10 @@ fn irq_handler(_cookie: u64) -> narf_interrupts::dispatch::IrqStatus {
     narf_interrupts::dispatch::IrqStatus::Handled
 }
 
-/// `mei_me_probe`'s `pci_alloc_irq_vectors(pdev, 1, 1,
-/// PCI_IRQ_ALL_TYPES)`, MSI only: allocate (once) a vector for
-/// [`irq_handler`] and program the function's MSI capability with it.
+/// `mei_me_probe`'s `pci_enable_msi` + `request_threaded_irq`, MSI only:
+/// allocate (once) a vector for [`irq_handler`] and program the function's
+/// MSI capability with it, for the CPU the interrupt core chooses (no
+/// affinity, as in Linux; again after resume, for the CPU it already has).
 /// `false` leaves the device polled (`mei_me_hw_use_polling`'s path).
 /// INTx is not used: probe disables it.
 fn route_msi(device: &BusDevice, cap: &Cap<BusDeviceCap, Write>) -> bool {
@@ -3241,14 +3244,12 @@ fn route_msi(device: &BusDevice, cap: &Cap<BusDeviceCap, Write>) -> bool {
         IRQ_VECTOR.store(new, Ordering::Release);
         v = new;
     }
-    // SAFETY: interrupt controller bring-up precedes PCI probing.
-    let target = unsafe { narf_interrupts::current_cpu_target_id() };
     let Ok(mut msi) = narf_bus::msi::enable_msi(cap, device, 1) else {
         return false;
     };
     // SAFETY: the probe owns this function's config space; the handler
     // is installed before delivery is enabled.
-    unsafe { narf_bus::msi::program_msi(&mut msi, target, v) }.is_ok()
+    unsafe { narf_bus::msi::activate_msi(&mut msi, v, None) }.is_ok()
         // SAFETY: as above.
         && unsafe { narf_bus::msi::enable(&msi) }.is_ok()
 }
