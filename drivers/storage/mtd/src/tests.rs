@@ -15,6 +15,8 @@ use alloc::vec::Vec;
 use core::sync::atomic::{AtomicU32, Ordering};
 
 use narf_bus::of_cpu::FdtBuilder;
+use narf_filesystem::sysfs::{get_or_create_child, Kobject};
+use narf_filesystem::{FsError, IoctlContext};
 use narf_kernel_test::{kernel_test_in, kt_assert, kt_assert_eq, TestResult};
 use narf_lib::sync::IrqSafeSpinLock;
 
@@ -24,9 +26,10 @@ use crate::partitions::{
     MTDPART_SIZ_FULL,
 };
 use crate::registry::{self, MtdUser};
+use crate::{chardev, class, procfs};
 use crate::{
     mtdram, EccReport, EraseRegion, MtdError, MtdGeometry, MtdInfo, MtdOps, MtdType, OobMode,
-    OobReadOps, MTD_CAP_NANDFLASH, MTD_POWERUP_LOCK, MTD_WRITEABLE,
+    OobReadOps, MTD_CAP_NANDFLASH, MTD_CAP_ROM, MTD_POWERUP_LOCK, MTD_WRITEABLE,
 };
 
 struct RegistryGuard(Option<registry::Snapshot>);
@@ -715,4 +718,349 @@ fn smoke_mtd_device_parse_register_order_and_mtdram() -> TestResult {
 kernel_test_in!(
     "drivers/storage/mtd",
     smoke_mtd_device_parse_register_order_and_mtdram
+);
+
+// ── /proc/mtd, /sys/class/mtd and /dev/mtdN ─────────────────────────
+
+fn smoke_mtd_proc_mtd_lists_devices_like_mtd_proc_show() -> TestResult {
+    let _g = RegistryGuard::new();
+    kt_assert_eq!(
+        registry::add_device(&nor("boot", 256 * 1024, 64 * 1024)),
+        Ok(0)
+    );
+    kt_assert_eq!(
+        registry::add_device(&nor("data", 1024 * 1024, 128 * 1024)),
+        Ok(1)
+    );
+    kt_assert_eq!(
+        procfs::render(&registry::list()),
+        String::from(
+            "dev:    size   erasesize  name\n\
+             mtd0: 00040000 00010000 \"boot\"\n\
+             mtd1: 00100000 00020000 \"data\"\n"
+        )
+    );
+    TestResult::Pass
+}
+kernel_test_in!(
+    "drivers/storage/mtd",
+    smoke_mtd_proc_mtd_lists_devices_like_mtd_proc_show
+);
+
+fn smoke_mtd_sysfs_attributes_follow_mtd_attrs() -> TestResult {
+    let _g = RegistryGuard::new();
+    let root = Kobject::new_root("mtd-smoke");
+    let (dev, _ops) = nand("nand0");
+    let parts = partitions::add_partitions(
+        &dev,
+        &[MtdPartition::new("rootfs", 256 * 1024, MTDPART_SIZ_FULL)],
+    );
+    let Ok(parts) = parts else {
+        return TestResult::Fail("partition add failed");
+    };
+    let dir = get_or_create_child(&root, "mtd0");
+    class::populate(&dir, &parts[0]);
+    let show = |n: &str| dir.attr_show(n).unwrap_or_default();
+    kt_assert_eq!(show("type"), "nand\n");
+    kt_assert_eq!(show("flags"), "0x400\n");
+    kt_assert_eq!(show("size"), "786432\n");
+    kt_assert_eq!(show("erasesize"), "131072\n");
+    kt_assert_eq!(show("writesize"), "2048\n");
+    kt_assert_eq!(show("subpagesize"), "2048\n");
+    kt_assert_eq!(show("oobsize"), "64\n");
+    kt_assert_eq!(show("oobavail"), "24\n");
+    kt_assert_eq!(show("numeraseregions"), "0\n");
+    kt_assert_eq!(show("name"), "rootfs\n");
+    kt_assert_eq!(show("ecc_strength"), "8\n");
+    kt_assert_eq!(show("ecc_step_size"), "512\n");
+    kt_assert_eq!(show("bitflip_threshold"), "6\n");
+    kt_assert_eq!(show("offset"), "262144\n");
+    // kstrtouint(buf, 0, ...): hex, octal, a trailing newline.
+    kt_assert!(matches!(
+        dir.attr_store("bitflip_threshold", b"0x10\n"),
+        Some(Ok(()))
+    ));
+    kt_assert_eq!(parts[0].bitflip_threshold(), 16);
+    kt_assert!(matches!(
+        dir.attr_store("bitflip_threshold", b"010"),
+        Some(Ok(()))
+    ));
+    kt_assert_eq!(show("bitflip_threshold"), "8\n");
+    kt_assert!(matches!(
+        dir.attr_store("bitflip_threshold", b"six"),
+        Some(Err(FsError::InvalidData))
+    ));
+    kt_assert_eq!(class::parse_uint(b""), Err(FsError::InvalidData));
+    kt_assert_eq!(class::parse_uint(b"4294967296"), Err(FsError::InvalidData));
+    kt_assert_eq!(class::parse_uint(b"0\n"), Ok(0));
+
+    // A master has no `offset`, and its attributes go with it.
+    let (lone, _lone_ops) = nand("lone");
+    let ldir = get_or_create_child(&root, "mtd1");
+    class::populate(&ldir, &lone);
+    kt_assert!(ldir.attr_show("offset").is_none());
+    kt_assert_eq!(ldir.attr_show("name").unwrap_or_default(), "lone\n");
+    drop(lone);
+    kt_assert_eq!(ldir.attr_show_result("size"), Err(FsError::NoDevice));
+    TestResult::Pass
+}
+kernel_test_in!(
+    "drivers/storage/mtd",
+    smoke_mtd_sysfs_attributes_follow_mtd_attrs
+);
+
+fn smoke_mtd_chardev_names_and_fixed_size_llseek() -> TestResult {
+    kt_assert_eq!(chardev::minor_of("mtd0"), Some(0));
+    kt_assert_eq!(chardev::minor_of("mtd3ro"), Some(7));
+    kt_assert_eq!(chardev::minor_of("mtd127"), Some(254));
+    for bad in [
+        "mtd",
+        "mtdro",
+        "mtd01",
+        "mtd128",
+        "mtd1x",
+        "mtdblock0",
+        "mtd-1",
+    ] {
+        kt_assert_eq!(chardev::minor_of(bad), None);
+    }
+    let size = 4096;
+    kt_assert_eq!(chardev::llseek(size, 100, 0, 0), Ok(100));
+    kt_assert_eq!(chardev::llseek(size, -1, 2, 0), Ok(4095));
+    kt_assert_eq!(chardev::llseek(size, 1, 2, 0), Err(22));
+    kt_assert_eq!(chardev::llseek(size, 5, 1, 10), Ok(15));
+    kt_assert_eq!(chardev::llseek(size, 0, 1, 77), Ok(77));
+    kt_assert_eq!(chardev::llseek(size, -1, 0, 0), Err(22));
+    kt_assert_eq!(chardev::llseek(size, 4096, 3, 0), Err(6));
+    kt_assert_eq!(chardev::llseek(size, 10, 3, 0), Ok(10));
+    kt_assert_eq!(chardev::llseek(size, 0, 4, 0), Ok(4096));
+    kt_assert_eq!(chardev::llseek(size, 0, 9, 0), Err(22));
+    TestResult::Pass
+}
+kernel_test_in!(
+    "drivers/storage/mtd",
+    smoke_mtd_chardev_names_and_fixed_size_llseek
+);
+
+fn smoke_mtd_chardev_open_read_write_follow_mtdchar() -> TestResult {
+    let _g = RegistryGuard::new();
+    let ram = match mtdram::new_device("ram", 64 * 1024, 4096) {
+        Ok(d) => d,
+        Err(_) => return TestResult::Fail("mtdram device"),
+    };
+    kt_assert_eq!(registry::add_device(&ram), Ok(0));
+    let mut g = MtdGeometry::nor(64 * 1024, 4096);
+    g.flags = MTD_CAP_ROM;
+    let rom = match MtdInfo::new_master("rom", g, Arc::new(NorFake::new(64 * 1024, 4096))) {
+        Ok(d) => d,
+        Err(_) => return TestResult::Fail("rom device"),
+    };
+    kt_assert_eq!(registry::add_device(&rom), Ok(1));
+
+    // The ro node and a device without MTD_WRITEABLE refuse writers.
+    kt_assert!(matches!(
+        chardev::open(1, true),
+        Err(FsError::PermissionDenied)
+    ));
+    kt_assert!(matches!(
+        chardev::open(2, true),
+        Err(FsError::PermissionDenied)
+    ));
+    kt_assert!(chardev::open(3, false).is_ok());
+    kt_assert!(matches!(chardev::open(4, false), Err(FsError::NoDevice)));
+    let Ok(f) = chardev::open(0, true) else {
+        return TestResult::Fail("open mtd0 for writing");
+    };
+    let m = f.mtd();
+    let n = chardev::MTD_FILE_MODE_NORMAL;
+    kt_assert_eq!(chardev::write_at(m, n, 4096, b"hello"), Ok(5));
+    let mut buf = [0u8; 5];
+    kt_assert_eq!(chardev::read_at(m, n, 4096, &mut buf), Ok(5));
+    kt_assert_eq!(&buf, b"hello");
+    // Clipped at the end; at the end a write is ENOSPC, a read 0.
+    let end = 64 * 1024;
+    kt_assert_eq!(chardev::write_at(m, n, end - 2, b"abcde"), Ok(2));
+    kt_assert_eq!(chardev::write_at(m, n, end, b"x"), Err(FsError::NoSpace));
+    let mut tail = [0u8; 8];
+    kt_assert_eq!(chardev::read_at(m, n, end - 1, &mut tail), Ok(1));
+    kt_assert_eq!(tail[0], b'b');
+    kt_assert_eq!(chardev::read_at(m, n, end, &mut tail), Ok(0));
+    kt_assert_eq!(
+        chardev::write_at(m, chardev::MTD_FILE_MODE_OTP_FACTORY, 0, b"x"),
+        Err(FsError::ReadOnly)
+    );
+    TestResult::Pass
+}
+kernel_test_in!(
+    "drivers/storage/mtd",
+    smoke_mtd_chardev_open_read_write_follow_mtdchar
+);
+
+/// User memory for the ioctl smokes: `len` bytes at [`USER_BASE`].
+struct UserMem {
+    mem: IrqSafeSpinLock<Vec<u8>>,
+}
+
+const USER_BASE: u64 = 0x10_0000;
+
+impl UserMem {
+    fn new(len: usize) -> Self {
+        Self {
+            mem: IrqSafeSpinLock::new(vec![0; len]),
+        }
+    }
+    fn range(&self, addr: u64, len: usize) -> Result<core::ops::Range<usize>, FsError> {
+        let start = addr.checked_sub(USER_BASE).ok_or(FsError::BadAddress)? as usize;
+        let end = start.checked_add(len).ok_or(FsError::BadAddress)?;
+        if end > self.mem.lock().len() {
+            return Err(FsError::BadAddress);
+        }
+        Ok(start..end)
+    }
+    fn put(&self, addr: u64, bytes: &[u8]) {
+        if let Ok(r) = self.range(addr, bytes.len()) {
+            self.mem.lock()[r].copy_from_slice(bytes);
+        }
+    }
+    fn get(&self, addr: u64, len: usize) -> Vec<u8> {
+        match self.range(addr, len) {
+            Ok(r) => self.mem.lock()[r].to_vec(),
+            Err(_) => Vec::new(),
+        }
+    }
+    fn u32_at(&self, addr: u64) -> u32 {
+        let b = self.get(addr, 4);
+        u32::from_ne_bytes([b[0], b[1], b[2], b[3]])
+    }
+}
+
+impl IoctlContext for UserMem {
+    fn read(&self, address: u64, destination: &mut [u8]) -> Result<(), FsError> {
+        let r = self.range(address, destination.len())?;
+        destination.copy_from_slice(&self.mem.lock()[r]);
+        Ok(())
+    }
+    fn write(&self, address: u64, source: &[u8]) -> Result<(), FsError> {
+        let r = self.range(address, source.len())?;
+        self.mem.lock()[r].copy_from_slice(source);
+        Ok(())
+    }
+    fn nonblocking(&self) -> bool {
+        false
+    }
+}
+
+fn smoke_mtd_chardev_ioctls_follow_mtdchar() -> TestResult {
+    use chardev::*;
+    let _g = RegistryGuard::new();
+    let (dev, ops) = nand("nand0");
+    kt_assert_eq!(registry::add_device(&dev), Ok(0));
+    let user = UserMem::new(16 * 1024);
+    let arg = USER_BASE;
+    let data = USER_BASE + 4096;
+
+    // Read-only descriptors may only look.
+    let Ok(ro) = open(1, false) else {
+        return TestResult::Fail("open mtd0ro");
+    };
+    kt_assert_eq!(
+        ro.ioctl(MEMERASE, arg, &user),
+        Err(FsError::OperationNotPermitted)
+    );
+    kt_assert_eq!(
+        ro.ioctl(MEMWRITE, arg, &user),
+        Err(FsError::OperationNotPermitted)
+    );
+    kt_assert_eq!(ro.ioctl(0x4d99, arg, &user), Err(FsError::Unsupported));
+    kt_assert_eq!(ro.ioctl(MEMGETINFO, arg, &user), Ok(0));
+    let info = user.get(arg, 32);
+    kt_assert_eq!(info[0], MtdType::NandFlash as u8);
+    kt_assert_eq!(user.u32_at(arg + 4), MTD_CAP_NANDFLASH);
+    kt_assert_eq!(user.u32_at(arg + 8), 1024 * 1024);
+    kt_assert_eq!(user.u32_at(arg + 12), 128 * 1024);
+    kt_assert_eq!(user.u32_at(arg + 16), 2048);
+    kt_assert_eq!(user.u32_at(arg + 20), 64);
+
+    let Ok(f) = open(0, true) else {
+        return TestResult::Fail("open mtd0");
+    };
+    // Bad blocks: MEMGETBADBLOCK returns the answer itself.
+    user.put(arg, &(128i64 * 1024).to_ne_bytes());
+    kt_assert_eq!(f.ioctl(MEMGETBADBLOCK, arg, &user), Ok(1));
+    user.put(arg, &0i64.to_ne_bytes());
+    kt_assert_eq!(f.ioctl(MEMGETBADBLOCK, arg, &user), Ok(0));
+    user.put(arg, &(256i64 * 1024).to_ne_bytes());
+    kt_assert_eq!(f.ioctl(MEMSETBADBLOCK, arg, &user), Ok(0));
+    kt_assert_eq!(f.ioctl(MEMGETBADBLOCK, arg, &user), Ok(1));
+    user.put(arg, &(-1i64).to_ne_bytes());
+    kt_assert_eq!(
+        f.ioctl(MEMGETBADBLOCK, arg, &user),
+        Err(FsError::InvalidData)
+    );
+    kt_assert_eq!(f.ioctl(ECCGETSTATS, arg, &user), Ok(0));
+    kt_assert_eq!(user.u32_at(arg + 8), dev.ecc_stats().badblocks);
+
+    kt_assert_eq!(f.ioctl(MEMGETREGIONCOUNT, arg, &user), Ok(0));
+    kt_assert_eq!(user.u32_at(arg), 0);
+    user.put(arg + 12, &0u32.to_ne_bytes());
+    kt_assert_eq!(
+        f.ioctl(MEMGETREGIONINFO, arg, &user),
+        Err(FsError::InvalidData)
+    );
+
+    // MEMERASE: { u32 start; u32 length; }.
+    user.put(arg, &0u32.to_ne_bytes());
+    user.put(arg + 4, &(128u32 * 1024).to_ne_bytes());
+    kt_assert_eq!(f.ioctl(MEMERASE, arg, &user), Ok(0));
+
+    // MEMWRITE one page, then MEMREAD it back.
+    user.put(data, &[0xa5; 2048]);
+    let mut req = [0u8; 48];
+    req[0..8].copy_from_slice(&4096u64.to_ne_bytes());
+    req[8..16].copy_from_slice(&2048u64.to_ne_bytes());
+    req[24..32].copy_from_slice(&data.to_ne_bytes());
+    req[40] = OobMode::Place as u8;
+    user.put(arg, &req);
+    kt_assert_eq!(f.ioctl(MEMWRITE, arg, &user), Ok(0));
+    kt_assert_eq!(&ops.data.lock()[4096..6144], &[0xa5; 2048][..]);
+
+    user.put(data, &[0; 2048]);
+    let mut rreq = [0u8; 64];
+    rreq[0..48].copy_from_slice(&req);
+    rreq[8..16].copy_from_slice(&4096u64.to_ne_bytes());
+    user.put(arg, &rreq);
+    kt_assert_eq!(f.ioctl(MEMREAD, arg, &user), Ok(0));
+    kt_assert_eq!(user.get(data, 2048), vec![0xa5; 2048]);
+    kt_assert_eq!(user.get(arg + 8, 8), 4096u64.to_ne_bytes().to_vec());
+    // Past the end: EINVAL, with nothing transferred.
+    rreq[0..8].copy_from_slice(&(1024u64 * 1024 - 2048).to_ne_bytes());
+    user.put(arg, &rreq);
+    kt_assert_eq!(f.ioctl(MEMREAD, arg, &user), Err(FsError::InvalidData));
+    kt_assert_eq!(user.get(arg + 8, 8), 0u64.to_ne_bytes().to_vec());
+
+    // OOB requests above 4096 bytes are refused before any I/O.
+    user.put(arg, &0u32.to_ne_bytes());
+    user.put(arg + 4, &5000u32.to_ne_bytes());
+    kt_assert_eq!(f.ioctl(MEMREADOOB, arg, &user), Err(FsError::InvalidData));
+
+    // MTDFILEMODE: raw needs OOB; OTP has no driver; junk is EINVAL.
+    kt_assert_eq!(f.ioctl(MTDFILEMODE, MTD_FILE_MODE_RAW as u64, &user), Ok(0));
+    kt_assert_eq!(f.mode(), MTD_FILE_MODE_RAW);
+    kt_assert_eq!(f.ioctl(MTDFILEMODE, 9, &user), Err(FsError::InvalidData));
+    kt_assert_eq!(f.mode(), MTD_FILE_MODE_NORMAL);
+    kt_assert_eq!(
+        f.ioctl(MTDFILEMODE, MTD_FILE_MODE_OTP_USER as u64, &user),
+        Err(FsError::OperationNotSupported)
+    );
+    kt_assert_eq!(
+        f.ioctl(OTPSELECT, arg, &user),
+        Err(FsError::OperationNotSupported)
+    );
+    kt_assert_eq!(f.ioctl(BLKRRPART, 0, &user), Ok(0));
+    kt_assert_eq!(f.ioctl(BLKPG, 0, &user), Err(FsError::Unsupported));
+    TestResult::Pass
+}
+kernel_test_in!(
+    "drivers/storage/mtd",
+    smoke_mtd_chardev_ioctls_follow_mtdchar
 );

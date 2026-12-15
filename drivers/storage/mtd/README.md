@@ -5,11 +5,15 @@
 over a flash driver's `MtdOps`, the `mtd_idr`-style registry with
 user notifiers, partitions, the `mtdparts=` (`cmdlinepart`) and DT
 `fixed-partitions` (`ofpart`) parsers, `mtd_device_parse_register()`
-and the `mtdram` RAM test device.
+and the `mtdram` RAM test device; and the user interface of
+`mtdchar.c` and `mtdcore.c`: `/dev/mtdN` / `/dev/mtdNro` with the
+`mtd-abi.h` ioctls (`src/chardev.rs`), `/proc/mtd` (`src/procfs.rs`)
+and `/sys/class/mtd` (`src/class.rs`).
 
-It has no initcalls, so the storage facade always links it. Flash
-drivers, `/dev/mtdN`, `/proc/mtd`, `/sys/class/mtd` and `mtdblock`
-build on it in separate crates or modules.
+It has no initcalls, so the storage facade always links it: the
+devfs provider and `/proc/mtd` are set up on the first device
+registration. Flash drivers and `mtdblock` build on it in separate
+crates or modules.
 
 - Spec: [`../specification/spec.md`](../specification/spec.md)
 - Smokes: `src/tests.rs`, subsystem `drivers/storage/mtd`

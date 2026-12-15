@@ -54,14 +54,17 @@ extern crate alloc;
 use alloc::string::String;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
-use core::sync::atomic::{AtomicI32, Ordering};
+use core::sync::atomic::{AtomicI32, AtomicU32, Ordering};
 
 use narf_lib::sync::IrqSafeSpinLock;
 
+pub mod chardev;
+pub mod class;
 pub mod cmdlinepart;
 pub mod mtdram;
 pub mod ofpart;
 pub mod partitions;
+pub mod procfs;
 pub mod registry;
 
 #[cfg(feature = "kernel-test")]
@@ -470,13 +473,16 @@ pub struct MtdInfo {
     erase_regions: Vec<EraseRegion>,
     ecc_strength: u32,
     ecc_step_size: u32,
-    bitflip_threshold: u32,
+    bitflip_threshold: AtomicU32,
     master: Arc<dyn MtdOps>,
     master_offset: u64,
     master_size: u64,
     parent: Option<Arc<MtdInfo>>,
     index: AtomicI32,
     stats: IrqSafeSpinLock<EccStats>,
+    /// `mtd->dev.parent`: the `/sys/devices/` path of the physical
+    /// device, set by the flash driver before registration.
+    dev_parent: IrqSafeSpinLock<Option<String>>,
 }
 
 impl core::fmt::Debug for MtdInfo {
@@ -547,13 +553,14 @@ impl MtdInfo {
             erase_regions: g.erase_regions,
             ecc_strength: g.ecc_strength,
             ecc_step_size: g.ecc_step_size,
-            bitflip_threshold,
+            bitflip_threshold: AtomicU32::new(bitflip_threshold),
             master: ops,
             master_offset: 0,
             master_size: g.size,
             parent: None,
             index: AtomicI32::new(-1),
             stats: IrqSafeSpinLock::new(EccStats::default()),
+            dev_parent: IrqSafeSpinLock::new(None),
         }))
     }
 
@@ -581,13 +588,14 @@ impl MtdInfo {
             erase_regions: Vec::new(),
             ecc_strength: parent.ecc_strength,
             ecc_step_size: parent.ecc_step_size,
-            bitflip_threshold: parent.bitflip_threshold,
+            bitflip_threshold: AtomicU32::new(parent.bitflip_threshold()),
             master: parent.master.clone(),
             master_offset: parent.master_offset + offset_in_parent,
             master_size: parent.master_size,
             parent: Some(parent.clone()),
             index: AtomicI32::new(-1),
             stats: IrqSafeSpinLock::new(EccStats::default()),
+            dev_parent: IrqSafeSpinLock::new(None),
         }
     }
 
@@ -672,7 +680,31 @@ impl MtdInfo {
 
     /// Bitflip threshold for `-EUCLEAN`.
     pub fn bitflip_threshold(&self) -> u32 {
-        self.bitflip_threshold
+        self.bitflip_threshold.load(Ordering::Relaxed)
+    }
+
+    /// Set the bitflip threshold (the sysfs `bitflip_threshold` store).
+    pub fn set_bitflip_threshold(&self, threshold: u32) {
+        self.bitflip_threshold.store(threshold, Ordering::Relaxed);
+    }
+
+    /// Set `mtd->dev.parent`: the physical device's path below
+    /// `/sys/devices/` (for example `platform/4000000.flash`). Call
+    /// before registration; the sysfs nodes are placed under it.
+    pub fn set_dev_parent(&self, path: &str) {
+        *self.dev_parent.lock() = Some(String::from(path));
+    }
+
+    /// `mtd->dev.parent` as a `/sys/devices/` path, or `None` for a
+    /// virtual device. A partition's parent is its parent MTD
+    /// device's sysfs node when that is registered, else the
+    /// parent's own `dev.parent` (`mtd_add_partition()`'s rule
+    /// without `CONFIG_MTD_PARTITIONED_MASTER`).
+    pub fn dev_parent(&self) -> Option<String> {
+        if let Some(p) = self.dev_parent.lock().clone() {
+            return Some(p);
+        }
+        self.parent.as_ref().and_then(|p| p.dev_parent())
     }
 
     /// Byte offset of this device inside its master (0 for a
@@ -804,7 +836,7 @@ impl MtdInfo {
         }
         Ok(ReadStatus {
             max_bitflips: report.max_bitflips,
-            needs_scrub: report.max_bitflips >= self.bitflip_threshold,
+            needs_scrub: report.max_bitflips >= self.bitflip_threshold(),
         })
     }
 
