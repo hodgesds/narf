@@ -408,8 +408,14 @@ pub struct Ext2Volume<B: BlockDevice + 'static> {
     profile: sb_state::GateProfile,
     /// Why the gate refused a read-write mount, if it did.
     refusal: Option<sb_state::Refusal>,
-    /// `s_state` as the mount found it (Linux `s_mount_state`), restored
-    /// when the filesystem is marked clean again.
+    /// `s_state` as the mount found it, captured before journal replay
+    /// (Linux `s_mount_state`, set in `ext4_block_group_meta_init`
+    /// before `ext4_load_and_init_journal`) and restored verbatim when
+    /// the filesystem is marked clean again (`ext4_put_super`), plus
+    /// `EXT4_ERROR_FS` if this mount saw an error. Replay does not
+    /// revalidate the filesystem: a mount that found `EXT4_VALID_FS`
+    /// clear leaves it clear after a clean unmount, so e2fsck is still
+    /// recommended — Linux's semantics, not an oversight.
     mount_state: u16,
     /// An error was recorded during this mount (`EXT4_ERROR_FS` then
     /// survives the clean unmount).
@@ -903,6 +909,12 @@ impl<B: BlockDevice + 'static> Ext2Volume<B> {
         // `io` drops on an error return, unregistering every pooled buffer.
         let (mut sb_bytes, mut superblock, mut group_descs) =
             Self::read_geometry(&*device, &io).await?;
+        // `s_mount_state`: captured now, before replay. The replay may
+        // rewrite the superblock and the geometry is then re-read, but
+        // the state the clean unmount restores is the one the mount
+        // found on disk, as Linux captures it before loading the
+        // journal (see the `mount_state` field).
+        let mount_state = superblock.state;
 
         // ── ext4_load_journal ───────────────────────────────────
         //
@@ -1019,7 +1031,7 @@ impl<B: BlockDevice + 'static> Ext2Volume<B> {
             data_err_abort: core::sync::atomic::AtomicBool::new(data_err_abort),
             profile,
             refusal,
-            mount_state: superblock.state,
+            mount_state,
             errors_seen: core::sync::atomic::AtomicBool::new(false),
             dirty_marked: core::sync::atomic::AtomicBool::new(false),
             jbd: jbd_state.map(|(journal, inode)| jbd::Jbd::new(journal, inode, block_size)),
@@ -3901,13 +3913,27 @@ impl<B: BlockDevice + 'static> FsInstance for Ext2Volume<B> {
 }
 
 impl<B: BlockDevice + 'static> Drop for Ext2Volume<B> {
-    /// The last reference went away (umount, which never syncs, or a
-    /// dropped internal mount): `ext4_put_super` marks the filesystem clean
-    /// after everything is on the device. Drop cannot block, so the flush
-    /// and superblock write are polled once in place, which completes on
-    /// NARF's synchronous block devices. If they cannot finish, the
-    /// superblock keeps saying "not clean", and e2fsck checks it, which is
-    /// safe.
+    /// The last reference went away: `ext4_put_super` marks the
+    /// filesystem clean after everything is on the device. The VFS
+    /// shutdown (`super_active`) has already synced by the time an
+    /// unmount drops this; a dropped internal mount may not have.
+    ///
+    /// The flush and `mark_clean` are driven to completion through
+    /// `wait_sync`, the bridge a synchronous filesystem entry point
+    /// waits on: parked on a stackful task (the unmount syscall, the
+    /// deferred-shutdown worker), spinning where no task is current
+    /// (boot, shutdown, a kernel test). Polling once in place instead
+    /// abandoned the future mid-commit whenever the final commit or
+    /// flush pended on a device interrupt, leaving `RECOVER` set for
+    /// the next boot to recover after an orderly unmount.
+    ///
+    /// Where waiting is not allowed — an interrupt or trap handler, a
+    /// plain kernel task's poll — the commit is not started at all:
+    /// starting one Drop cannot finish would strand it half done,
+    /// while not starting leaves the superblock saying "not clean"
+    /// (`RECOVER` still set), so the next mount recovers and e2fsck
+    /// checks it, which is safe. An orderly shutdown syncs or remounts
+    /// read-only before this, so that path does not rely on Drop.
     fn drop(&mut self) {
         use core::sync::atomic::Ordering;
         // `fscrypt_destroy_keyring`: every master key and key derived from
@@ -3919,15 +3945,22 @@ impl<B: BlockDevice + 'static> Drop for Ext2Volume<B> {
         if self.read_only.load(Ordering::Acquire) || !self.dirty_marked.load(Ordering::Acquire) {
             return;
         }
-        use core::future::Future as _;
+        if !narf_filesystem::wait_sync_can_complete() {
+            use core::fmt::Write as _;
+            let _ = writeln!(
+                narf_console::Writer,
+                "ext4 {}: last unmount in a context that cannot wait; \
+                 filesystem left not clean, e2fsck will check it",
+                sb_state::uuid_string(&self.superblock)
+            );
+            return;
+        }
         let this: &Self = self;
-        let mut finish = core::pin::pin!(async move {
+        let marked = narf_filesystem::wait_sync(async move {
             let _ = this.device.flush_result().await;
             this.mark_clean().await
         });
-        let waker = core::task::Waker::noop();
-        let mut cx = core::task::Context::from_waker(waker);
-        if finish.as_mut().poll(&mut cx).is_pending() {
+        if marked.is_err() {
             use core::fmt::Write as _;
             let _ = writeln!(
                 narf_console::Writer,

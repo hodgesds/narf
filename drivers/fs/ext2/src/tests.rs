@@ -8968,6 +8968,181 @@ kernel_test_in!(
     smoke_ext4_rw_mount_marks_dirty_and_remount_ro_clean
 );
 
+/// A RAM disk whose writes and flushes, once `delay` is set, pend a
+/// few polls before completing — a device whose completion arrives by
+/// interrupt, not synchronously in the poll that submitted it.
+struct SlowRam {
+    inner: alloc::sync::Arc<narf_block::ram::RamBlockDevice>,
+    delay: core::sync::atomic::AtomicBool,
+    pends: core::sync::atomic::AtomicUsize,
+}
+
+impl SlowRam {
+    async fn pend(&self) {
+        use core::sync::atomic::Ordering;
+        if !self.delay.load(Ordering::Acquire) {
+            return;
+        }
+        for _ in 0..3 {
+            let mut done = false;
+            core::future::poll_fn(|cx| {
+                if done {
+                    core::task::Poll::Ready(())
+                } else {
+                    done = true;
+                    self.pends.fetch_add(1, Ordering::AcqRel);
+                    cx.waker().wake_by_ref();
+                    core::task::Poll::Pending
+                }
+            })
+            .await;
+        }
+    }
+}
+
+impl narf_block::BlockDevice for SlowRam {
+    fn logical_block_size(&self) -> u32 {
+        narf_block::BlockDevice::logical_block_size(&*self.inner)
+    }
+    fn physical_block_size(&self) -> u32 {
+        narf_block::BlockDevice::physical_block_size(&*self.inner)
+    }
+    fn capacity_blocks(&self) -> u64 {
+        narf_block::BlockDevice::capacity_blocks(&*self.inner)
+    }
+    fn supports(&self, f: narf_block::BlockFeature) -> bool {
+        narf_block::BlockDevice::supports(&*self.inner, f)
+    }
+    fn is_read_only(&self) -> bool {
+        false
+    }
+    async fn submit(&self, req: narf_block::BlockRequest) -> narf_block::BlockCompletion {
+        if matches!(req.op, narf_block::BlockOp::Write { .. }) {
+            self.pend().await;
+        }
+        narf_block::BlockDevice::submit(&*self.inner, req).await
+    }
+    async fn flush(&self) {
+        self.pend().await;
+        narf_block::BlockDevice::flush(&*self.inner).await;
+    }
+    async fn discard(&self, r: narf_block::LbaRange) {
+        narf_block::BlockDevice::discard(&*self.inner, r).await;
+    }
+    async fn cancel(&self, tag: u64) -> narf_block::CancelResult {
+        narf_block::BlockDevice::cancel(&*self.inner, tag).await
+    }
+}
+
+/// The last reference dropping drives the flush and `mark_clean` to
+/// completion even when they pend: polling the future once and
+/// abandoning it mid-commit left `RECOVER` set, so the next boot
+/// recovered the journal after an orderly unmount.
+fn smoke_ext4_drop_drives_pending_mark_clean_to_completion() -> TestResult {
+    use alloc::sync::Arc;
+    use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+    use narf_block::ram::RamBlockDevice;
+    use narf_lib::id::DomainId;
+
+    use crate::superblock::incompat;
+    use crate::volume::Ext2Volume;
+
+    let mut image = crate::journal_tests::ext3_image(false, 1, 0x8000 | 0o600);
+    crate::journal_tests::empty_log(&mut image);
+    let ram = RamBlockDevice::from_image(512, image);
+    let device = Arc::new(SlowRam {
+        inner: ram.clone(),
+        delay: AtomicBool::new(false),
+        pends: AtomicUsize::new(0),
+    });
+    let volume = match poll_once(Ext2Volume::mount(device.clone(), DomainId::DRIVER_0)) {
+        Some(Ok(v)) => v,
+        _ => return TestResult::Fail("journaled mount failed"),
+    };
+    if volume.is_read_only() {
+        return TestResult::Fail("the fixture must mount read-write");
+    }
+    let recover = |ram: &RamBlockDevice| {
+        let img = ram.snapshot();
+        u32::from_le_bytes(img[1024 + 96..1024 + 100].try_into().unwrap()) & incompat::RECOVER != 0
+    };
+    if !recover(&ram) {
+        return TestResult::Fail("a journaled read-write mount must set RECOVER");
+    }
+    // From here every write and flush pends before completing, as an
+    // interrupt-driven device's do. The drop must wait them out.
+    device.delay.store(true, Ordering::Release);
+    drop(volume);
+    if device.pends.load(Ordering::Acquire) == 0 {
+        return TestResult::Fail("the fixture device never pended; the test proves nothing");
+    }
+    if recover(&ram) {
+        return TestResult::Fail("Drop abandoned the pending mark_clean; RECOVER stayed set");
+    }
+    let img = ram.snapshot();
+    let jsb = &img[16 * 1024..16 * 1024 + 1024];
+    if u32::from_be_bytes(jsb[0x1C..0x20].try_into().unwrap()) != 0 {
+        return TestResult::Fail("the clean unmount must leave the log empty");
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "drivers/fs/ext2",
+    smoke_ext4_drop_drives_pending_mark_clean_to_completion
+);
+
+/// `s_mount_state` semantics: a filesystem mounted with `EXT4_VALID_FS`
+/// clear (unchecked) keeps it clear after a clean unmount, while
+/// `RECOVER` is cleared — journal replay does not revalidate the
+/// filesystem, and Linux restores the mount-time state verbatim
+/// (`ext4_put_super`), so e2fsck is still recommended.
+fn smoke_ext4_unchecked_mount_state_survives_clean_unmount() -> TestResult {
+    use narf_block::disk_policy::{self, DiskPolicy};
+    use narf_block::ram::RamBlockDevice;
+    use narf_lib::id::DomainId;
+
+    use crate::superblock::{incompat, EXT2_VALID_FS};
+    use crate::volume::Ext2Volume;
+
+    let mut image = crate::journal_tests::ext3_image(false, 1, 0x8000 | 0o600);
+    crate::journal_tests::empty_log(&mut image);
+    // s_state: unchecked.
+    put_u16(&mut image, 1024 + 0x3a, 0);
+    // Linux mounts an unchecked filesystem read-write with a warning;
+    // the root-rw gate would refuse it, so name the default profile.
+    disk_policy::__set_policy_for_test(Some(DiskPolicy::All));
+    let device = RamBlockDevice::from_image(512, image);
+    let volume = poll_once(Ext2Volume::mount(device.clone(), DomainId::DRIVER_0));
+    let read_only = match &volume {
+        Some(Ok(v)) => Some(v.is_read_only()),
+        _ => None,
+    };
+    drop(volume);
+    disk_policy::__set_policy_for_test(None);
+    let Some(read_only) = read_only else {
+        return TestResult::Fail("unchecked journaled mount failed");
+    };
+    if read_only {
+        return TestResult::Fail("an unchecked filesystem must mount read-write by default");
+    }
+    let img = device.snapshot();
+    let incompat_bits = u32::from_le_bytes(img[1024 + 96..1024 + 100].try_into().unwrap());
+    if incompat_bits & incompat::RECOVER != 0 {
+        return TestResult::Fail("the clean unmount must clear RECOVER");
+    }
+    if sb_on(&device).state & EXT2_VALID_FS != 0 {
+        return TestResult::Fail(
+            "a clean unmount must not revalidate an unchecked filesystem (s_mount_state)",
+        );
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "drivers/fs/ext2",
+    smoke_ext4_unchecked_mount_state_survives_clean_unmount
+);
+
 fn smoke_ext4_fs_error_records_and_root_rw_stops_writing() -> TestResult {
     use narf_block::disk_policy::{self, DiskPolicy};
     use narf_block::ram::RamBlockDevice;
