@@ -69,6 +69,7 @@
 
 extern crate alloc;
 
+use alloc::borrow::Cow;
 use alloc::collections::VecDeque;
 use alloc::vec;
 use alloc::vec::Vec;
@@ -3048,7 +3049,12 @@ impl Dp {
         if self.crash_flush {
             return Err(dp_err(step::TX_SHUTDOWN, 0, errno::ESHUTDOWN));
         }
-        let mut data: Vec<u8> = frame.to_vec();
+        // Borrowed until a mutation needs ownership: only native-WiFi
+        // QoS encap edits the frame (QoS-control strip below), so the
+        // Ethernet and non-QoS paths copy the caller's frame straight
+        // into the DMA bounce buffer — one copy, no `frame.to_vec()`
+        // allocation in front of it (Linux DMA-maps the skb itself).
+        let mut data: Cow<'_, [u8]> = Cow::Borrowed(frame);
         let fc = if data.len() >= 2 {
             u16::from_le_bytes([data[0], data[1]])
         } else {
@@ -3157,6 +3163,10 @@ impl Dp {
                 let qos = ieee80211_hdrlen(fc)
                     - IEEE80211_QOS_CTL_LEN
                     - if fc & IEEE80211_FCTL_ORDER != 0 { 4 } else { 0 };
+                // The one mutation: take ownership here, and only
+                // here. A ring retry re-reads `fc` from the owned,
+                // already-stripped frame, so it cannot strip twice.
+                let data = data.to_mut();
                 data.drain(qos..qos + IEEE80211_QOS_CTL_LEN);
                 let nfc = fc & !IEEE80211_STYPE_QOS_DATA;
                 data[..2].copy_from_slice(&nfc.to_le_bytes());
@@ -3174,7 +3184,7 @@ impl Dp {
                     return Err(dp_err(step::TX_DMA, data.len() as u32, errno::ENOMEM));
                 }
             };
-            mem.write_bytes(0, &data);
+            mem.write_bytes(0, &data[..]);
             let paddr = mem.paddr();
             let msdu_id = match self.tx_ring[ring].txbuf.alloc(
                 TxBuf {
