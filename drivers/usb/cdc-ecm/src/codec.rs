@@ -268,7 +268,7 @@ pub fn parse_mac_string_descriptor(desc: &[u8]) -> Option<[u8; 6]> {
     }
     let total = (desc[0] as usize).min(desc.len());
     let body = desc.get(2..total)?;
-    if body.len() < 24 || !body.len().is_multiple_of(2) {
+    if body.len() < 24 || body.len() % 2 != 0 {
         return None;
     }
     let mut mac = [0u8; 6];
