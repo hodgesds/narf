@@ -224,8 +224,11 @@ pub mod battery_mode {
     pub const PRIMARY_BATTERY: u16 = 1 << 9;
     /// CHARGER_MODE: suppress the pack's ChargingCurrent/ChargingVoltage broadcasts.
     pub const DISABLE_CHARGER_BROADCASTS: u16 = 1 << 14;
-    /// Set: capacity / current values are in 10 mW / 10 mWh
-    /// units. Clear: mA / mAh.
+    /// Set: capacity values (`RemainingCapacityAlarm`, `AtRate`,
+    /// `RemainingCapacity`, `FullChargeCapacity`,
+    /// `DesignCapacity`) are in 10 mW / 10 mWh units. Clear:
+    /// mA / mAh. `Current()` is always mA either way (SBS Data
+    /// Specification §5.1.11).
     pub const CAPACITY_MODE: u16 = 1 << 15;
 }
 
@@ -395,9 +398,9 @@ impl SbsTransport for IchSmbusTransport {
 /// (bits 8–11), current scale (bits 12–15). The scales describe
 /// the raw register units of the broadcast values; the command
 /// functions this driver reads (`Voltage()`, `Current()`, …)
-/// already return engineering units (mV / mA / mAh, or 10 mW
-/// units under `CAPACITY_MODE`), so the scales are decoded and
-/// exposed here rather than applied a second time.
+/// already return engineering units (mV / mA, capacities in
+/// mAh or 10 mWh under `CAPACITY_MODE`), so the scales are
+/// decoded and exposed here rather than applied a second time.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct SpecificationInfo {
     pub revision: u8,
@@ -476,11 +479,13 @@ pub fn decode_block_string(payload: &[u8]) -> Result<String, SbsError> {
 /// raw 10 mW-unit values have already been multiplied by 10).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SbsInfo {
-    /// `BatteryMode.CAPACITY_MODE` at enumeration: raw capacity/current
-    /// units were 10 mWh / 10 mW rather than mAh / mA. This fixes the
-    /// unit family reported here; live capacity reads force it (see
+    /// `BatteryMode.CAPACITY_MODE` at enumeration: raw capacity
+    /// units were 10 mWh rather than mAh. This fixes the unit
+    /// family reported here; live capacity reads force it (see
     /// `read_capacity_word`), so a later firmware flip never makes
-    /// the scaling stale.
+    /// the scaling stale. `Current()` stays mA in both families;
+    /// the watts-mode rate is derived from it and the voltage
+    /// (see [`SbsStatus::to_battery_state`]).
     pub capacity_in_10mw_units: bool,
     pub design_capacity: u32,
     pub full_charge_capacity: u32,
@@ -538,10 +543,10 @@ impl SbsInfo {
 
 /// Dynamic battery state, decoded from the SBS command set.
 /// `current` is signed (positive = charging, per the Data
-/// Specification) and in mA, or in 10 mW units when the
-/// battery's `CAPACITY_MODE` is set — the same units as the
-/// capacities in [`SbsInfo`]. `remaining_capacity` is in those
-/// capacity units, unscaled (apply the ×10 via `SbsInfo` when
+/// Specification §5.1.11) and always in mA: `CAPACITY_MODE`
+/// changes only the capacity registers, never `Current()`.
+/// `remaining_capacity` is in the capacity units of
+/// [`SbsInfo`], unscaled (apply the ×10 via `SbsInfo` when
 /// mapping; see [`SbsStatus::to_battery_state`]).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct SbsStatus {
@@ -645,8 +650,22 @@ impl SbsStatus {
     }
 
     /// Map onto the shared surface: magnitude rate and direction bits.
+    /// The rate follows `info`'s unit family: mA in charge mode,
+    /// mW in watts mode. `Current()` is mA in both families
+    /// (SBS Data Specification §5.1.11; `CAPACITY_MODE` changes
+    /// only the capacity registers), so the watts-mode rate is
+    /// derived as |current| × present voltage, as Linux's ACPI
+    /// SBS driver computes power (`drivers/acpi/sbs.c`) — not
+    /// current × 10, which would assume a 10 V pack.
     pub fn to_battery_state(&self, info: &SbsInfo) -> BatteryState {
-        let scale: u32 = if info.capacity_in_10mw_units { 10 } else { 1 };
+        let present_rate = if info.capacity_in_10mw_units {
+            // mA × mV / 1000 = mW. Widen before multiplying: a
+            // full-scale current and voltage overflow u32.
+            let mw = u64::from(self.current.unsigned_abs()) * u64::from(self.voltage_mv) / 1000;
+            u32::try_from(mw).unwrap_or(u32::MAX)
+        } else {
+            self.current.unsigned_abs()
+        };
         let remaining = self.remaining_in_info_units(info);
         let (mut bits, remaining) = match self.charge_state() {
             // The shared surface represents Full by last-full capacity
@@ -663,7 +682,7 @@ impl SbsStatus {
         }
         BatteryState {
             status: BatteryStatus(bits),
-            present_rate: self.current.unsigned_abs() * scale,
+            present_rate,
             remaining_capacity: remaining,
             present_voltage_mv: self.voltage_mv as u32,
         }
@@ -972,8 +991,8 @@ fn read_block_string<T: SbsTransport>(t: &T, cmd: u8) -> Result<String, SbsError
 const CAPACITY_MODE_SETTLE_US: u64 = 1000;
 
 /// Linux `sbs_set_capacity_mode` (drivers/power/supply/sbs-battery.c):
-/// put the pack answering at 0x0B into the requested unit family
-/// (`watts`: 10 mW / 10 mWh, otherwise mA / mAh), touching only
+/// put the pack answering at 0x0B into the requested capacity
+/// unit family (`watts`: 10 mWh, otherwise mAh), touching only
 /// `CAPACITY_MODE`, and return the family it was in. A switch is
 /// followed by the settle delay before any capacity register is read.
 fn set_capacity_mode<T: SbsTransport>(t: &T, watts: bool) -> Result<bool, SbsError> {
@@ -1959,7 +1978,10 @@ mod tests {
         a.set_word(CMD_DESIGN_CAPACITY, 440); // 440 × 10 mWh
         a.set_word(CMD_FULL_CHARGE_CAPACITY, 400);
         a.set_word(CMD_REMAINING_CAPACITY, 200);
-        a.set_word(CMD_CURRENT, (-120i16) as u16); // −120 × 10 mW
+        // Current() is mA even in watts mode (Data Specification
+        // §5.1.11); the mW rate comes from current × voltage.
+        a.set_word(CMD_VOLTAGE, 12000);
+        a.set_word(CMD_CURRENT, (-1500i16) as u16); // −1500 mA
         a.set_word(CMD_REMAINING_CAPACITY_ALARM, 40);
         a.set_word(CMD_RELATIVE_STATE_OF_CHARGE, 50);
         let bus = Arc::new(FakeBus::new(vec![Some(a)], None, None, None));
@@ -1986,7 +2008,11 @@ mod tests {
         };
         let mapped = st.to_battery_state(bat.info());
         check!(mapped.remaining_capacity == 2000, "remaining scaled to mWh");
-        check!(mapped.present_rate == 1200, "rate scaled to mW");
+        // 1500 mA × 12000 mV / 1000 = 18000 mW, not 1500 × 10.
+        check!(
+            mapped.present_rate == 18000,
+            "watts-mode rate is current × voltage in mW"
+        );
         TestResult::Pass
     }
     kernel_test_in!("drivers-platform-sbs", smoke_sbs_capacity_mode_scaling);
