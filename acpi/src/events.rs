@@ -222,6 +222,10 @@ pub fn fixed_event_has_handler(event: u8) -> bool {
 // matching handlers under the lock, then calls them unlocked, so a
 // handler may unsubscribe itself.
 
+/// A fixed-event handler plus its opaque cookie, snapshotted under
+/// the registry lock for unlocked dispatch.
+type FixedEventHandler = (fn(u64, u8), u64);
+
 /// One fixed-event subscription: event mask, handler, opaque cookie.
 #[derive(Copy, Clone, Debug)]
 struct FixedEventSubscriber {
@@ -294,7 +298,7 @@ pub fn dispatch_fixed_event(event: u8) {
     // Snapshot under the lock (bounded by the subscriber cap),
     // call unlocked: a handler may unsubscribe itself or register
     // further work without deadlocking the registry.
-    let handlers: alloc::vec::Vec<(fn(u64, u8), u64)> = {
+    let handlers: alloc::vec::Vec<FixedEventHandler> = {
         let g = FIXED_SUBSCRIBERS.lock();
         g.iter()
             .filter(|s| s.mask & (1 << event) != 0)
