@@ -1466,6 +1466,7 @@ fn usb4_dock_composed_end_to_end() -> TestResult {
                 vendor: 0x8086,
                 device: 3,
                 version: 1,
+                identity: None,
                 ports: Vec::new(),
             },
             Router {
@@ -1474,6 +1475,7 @@ fn usb4_dock_composed_end_to_end() -> TestResult {
                 vendor: 0x1022,
                 device: 1,
                 version: 1,
+                identity: None,
                 ports: Vec::new(),
             },
         ],

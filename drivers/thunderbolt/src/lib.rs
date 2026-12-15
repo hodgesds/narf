@@ -43,6 +43,8 @@ mod dataring;
 #[cfg(feature = "builtin")]
 pub mod dp_bw;
 #[cfg(feature = "builtin")]
+pub mod drom;
+#[cfg(feature = "builtin")]
 mod firmware;
 #[cfg(feature = "builtin")]
 pub mod icm;

@@ -133,11 +133,27 @@ such controllers; it never starts, resets, or speaks to the ICM firmware.
   deauthorizes, key/challenge writes are refused
   `EOPNOTSUPP` until `key` staging lands — alongside
   `vendor`/`device`/`generation`/`boot` and retimer
-  `vendor`/`device`/`nvm_authenticate`. Attrs with no source data
-  (`boot_acl`, `iommu_dma_protection`, DROM names, `unique_id`,
-  `key`, `nvm_version`, link speeds, `tb_nvm`) are omitted, not
+  `vendor`/`device`/`nvm_authenticate`, plus
+  `vendor_name`/`device_name`/`unique_id` when the router carries
+  a parsed DROM identity (`Router::identity`, below). Attrs with
+  no source data (`boot_acl`, `iommu_dma_protection`, `key`,
+  `nvm_version`, link speeds, `tb_nvm`) are omitted, not
   fabricated; PCI parenting, bus symlinks and uevents are §8
   remainder.
+- `drom::parse` decodes a router DROM image under Linux
+  `drivers/thunderbolt/eeprom.c` rules: exact
+  `data_len + TB_DROM_DATA_START` size, revision 3 = USB4 DROM
+  (16-byte header, product-descriptor entry 9 supplies
+  vendor/device, UID not from the header), other revisions = v1
+  (22-byte header, UID CRC8 fatal, header vendor/model), data
+  CRC32 mismatch flagged on the identity rather than fatal,
+  generic entries 1/2 = vendor/device names, port entries record
+  disabled/dual-link state. `Identity::unique_id` renders the
+  UID-derived UUID exactly as Linux `tb_switch_set_uuid` +
+  `unique_id_show` do. The DROM read transport (USB4 DROM config
+  reads / EEPROM bit-bang / EFI property) does not exist yet, so
+  scan leaves `Router::identity` as `None` and the identity
+  attrs stay omitted until it lands (§8).
 - `security` is the authorization policy and its live enforcement
   state: Linux levels (`none`/`user`/`secure`/`dponly`/`usbonly`/
   `nopcie`), per-device `authorized`/`boot`/`key` state and the

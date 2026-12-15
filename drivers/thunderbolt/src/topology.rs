@@ -95,6 +95,12 @@ pub struct Router {
     /// 2 for USB4 v2. Read during scan (a version-0 legacy router
     /// is refused there); previously discarded.
     pub version: u32,
+    /// DROM identity (vendor/device names, UID), when a DROM has
+    /// been read and parsed (`drom::parse`). `None` until the DROM
+    /// read transport lands (#3749 remainder): sysfs then omits
+    /// `vendor_name`/`device_name`/`unique_id` rather than
+    /// fabricating them.
+    pub identity: Option<super::drom::Identity>,
     pub ports: Vec<Port>,
 }
 impl Router {
@@ -357,6 +363,7 @@ async fn router(
         vendor: h[0] as u16,
         device: (h[0] >> 16) as u16,
         version,
+        identity: None,
         ports,
     })
 }
