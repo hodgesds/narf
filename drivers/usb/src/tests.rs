@@ -8714,6 +8714,74 @@ fn smoke_uac_topology_walk_uac2_clock() -> TestResult {
 }
 kernel_test_in!("drivers/usb/uac", smoke_uac_topology_walk_uac2_clock);
 
+fn smoke_uac_protocol_and_feedback_endpoint_honesty() -> TestResult {
+    use crate::uac::{UacError, UacTopology, UAC_MATCH};
+    // AC interface descriptor follows the 9-byte configuration
+    // descriptor; its bInterfaceProtocol is at offset 9 + 7.
+    for proto in [0x30u8, 0xFF] {
+        let mut cfg = uac1_headset_config();
+        cfg[16] = proto;
+        match UacTopology::parse(&cfg) {
+            Err(UacError::UnsupportedProtocol(p)) if p == proto => {}
+            _ => return TestResult::Fail("UAC3/unknown protocol refused, not parsed as UAC1"),
+        }
+    }
+    // Registry match claims only AC UAC1/UAC2, never MIDIStreaming,
+    // UAC3, or unknown protocols.
+    if UAC_MATCH.len() != 2
+        || UAC_MATCH.iter().any(|m| {
+            m.class != Some(crate::uac::USB_CLASS_AUDIO)
+                || m.subclass != Some(crate::uac::USB_AUDIO_SUBCLASS_AUDIOCONTROL)
+        })
+        || UAC_MATCH[0].protocol != Some(crate::uac::USB_AUDIO_PROTOCOL_UAC1)
+        || UAC_MATCH[1].protocol != Some(crate::uac::USB_AUDIO_PROTOCOL_UAC2)
+    {
+        return TestResult::Fail("UAC_MATCH is AC UAC1/UAC2 only");
+    }
+    // Explicit feedback endpoint after the playback data endpoint
+    // (usage 0b01: bmAttributes 0x11) must not clobber it, and an
+    // implicit-feedback capture endpoint (usage 0b10, async sync:
+    // 0x25) is still the capture data endpoint.
+    let mut cfg = uac1_headset_config();
+    let ep_out = [9, 0x05, 0x01, 0x05, 0xC0, 0x00, 1, 0, 0];
+    let at = match cfg.windows(ep_out.len()).position(|w| w == ep_out) {
+        Some(at) => at + ep_out.len(),
+        None => return TestResult::Fail("headset EP OUT present"),
+    };
+    let feedback = [9, 0x05, 0x81, 0x11, 4, 0x00, 1, 0, 0];
+    for (i, b) in feedback.iter().enumerate() {
+        cfg.insert(at + i, *b);
+    }
+    let ep_in = [9, 0x05, 0x82, 0x05, 96, 0x00, 1, 0, 0];
+    let at = match cfg.windows(ep_in.len()).position(|w| w == ep_in) {
+        Some(at) => at,
+        None => return TestResult::Fail("headset EP IN present"),
+    };
+    cfg[at + 3] = 0x25;
+    let topo = match UacTopology::parse(&cfg) {
+        Ok(t) => t,
+        Err(_) => return TestResult::Fail("feedback headset topology parse"),
+    };
+    let pb = &topo.streams[0].alts[1];
+    if pb.ep_addr != 0x01 || pb.feedback_ep_addr != 0x81 || pb.feedback_ep_interval != 1 {
+        return TestResult::Fail("feedback endpoint kept separate from data endpoint");
+    }
+    let cap = &topo.streams[1].alts[1];
+    if cap.ep_addr != 0x82 || !cap.ep_implicit_feedback || cap.ep_sync_type != 1 {
+        return TestResult::Fail("implicit-feedback capture endpoint recorded");
+    }
+    // iso DCIs: playback EP1 OUT = 2, capture EP2 IN = 5; the
+    // feedback EP1 IN (DCI 3) is not a capture endpoint.
+    if crate::uac::find_audio_streaming_iso_eps(&cfg) != (2, 5) {
+        return TestResult::Fail("feedback endpoint is not the iso IN endpoint");
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "drivers/usb/uac",
+    smoke_uac_protocol_and_feedback_endpoint_honesty
+);
+
 fn smoke_uac_clock_rate_choice() -> TestResult {
     use crate::uac::{choose_clock_rate, ClockSubrange};
     let r = |min_hz, max_hz, res_hz| ClockSubrange {
