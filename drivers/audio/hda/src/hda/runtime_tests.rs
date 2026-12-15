@@ -882,7 +882,17 @@ impl Fixture {
         }
         fixture.controller = Some(Arc::new(
             // SAFETY: Fixture owns the fake MMIO/DMA allocations until all test leases are dropped.
-            unsafe { IntelHda::initialize(mmio, noncoherent) }.map_err(|_| "controller init")?,
+            unsafe {
+                IntelHda::initialize(
+                    mmio,
+                    if noncoherent {
+                        super::super::controller_preset(0x1002, 0xab28)
+                    } else {
+                        super::super::controller_preset(0x8086, 0x7ad0)
+                    },
+                )
+            }
+            .map_err(|_| "controller init")?,
         ));
         Ok(fixture)
     }

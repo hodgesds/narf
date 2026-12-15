@@ -18,7 +18,7 @@ use core::{
 };
 use narf_bus::{bar, BusDevice, BusDeviceCap};
 use narf_capabilities::{Cap, Write};
-use narf_io::{alloc_coherent, DmaBuffer};
+use narf_io::{alloc_coherent_masked, DmaBuffer};
 use narf_lib::{id::DomainId, sync::IrqSafeSpinLock};
 use narf_time::Deadline;
 
@@ -102,6 +102,10 @@ pub struct IntelHda {
     /// AMD GPU HD-Audio does not snoop (Linux AZX_DCAPS_SNOOP_OFF): CORB,
     /// RIRB, BDL and sample buffers need explicit cache maintenance.
     pub(crate) noncoherent: bool,
+    /// The controller's Linux `AZX_DCAPS_PRESET_*` model: snoop
+    /// config, RIRB delay, MSI/DMA limits, CORBRP behaviour and
+    /// codec slots (see `controller_preset`).
+    pub(crate) preset: ControllerPreset,
     /// HDMI/DP port pins on GPU codecs and their last sensed sink.
     pub(super) hdmi: IrqSafeSpinLock<Vec<super::hdmi::Port>>,
     /// The HDMI playback PCM's IEC958 status, DIGEN and channel map.
@@ -237,10 +241,8 @@ const WAKE_POLL_MS: u64 = 100;
 /// `STATESTS_INT_MASK` (include/sound/hda_register.h): the codec wake bits
 /// for `HDA_MAX_CODECS` (8) codecs.
 const STATESTS_INT_MASK: u16 = 0xff;
-/// `AZX_DEFAULT_CODECS`: the codec slots `azx_probe_codecs` probes on every
-/// controller NARF binds (only NVIDIA and Teradici differ in Linux).
-const AZX_DEFAULT_CODECS: u8 = 4;
-const AZX_DEFAULT_CODEC_MASK: u16 = (1 << AZX_DEFAULT_CODECS) - 1;
+/// `azx_max_codecs[driver]`: the codec slots `azx_probe_codecs`
+/// probes — 4 by default, 8 on NVIDIA (`ControllerPreset`).
 
 pub(super) fn wait(mut predicate: impl FnMut() -> bool, ms: u64) -> bool {
     narf_scheduler::responsive_spin_until(&mut predicate, Deadline::after_ms(ms))
@@ -334,6 +336,11 @@ fn codec_name(vendor_id: u32) -> alloc::string::String {
     let vendor = (vendor_id >> 16) as u16;
     let chip = if vendor_id == 0x1002_aa01 {
         alloc::string::String::from("R6xx HDMI")
+    } else if vendor == 0x10de {
+        match crate::hda_codec::nvhdmi_chip_name((vendor_id & 0xffff) as u16) {
+            Some(name) => alloc::string::String::from(name),
+            None => alloc::format!("ID {:x}", vendor_id & 0xffff),
+        }
     } else if let Some(chip) = super::quirks::RealtekChip::from_vendor_id(vendor_id) {
         alloc::string::String::from(chip.name())
     } else {
@@ -355,6 +362,16 @@ const AMP_OUT_MUTE: u32 = 0xB080;
 const PIN_SENSE_PRESENCE: u32 = 1 << 31;
 
 impl IntelHda {
+    /// The DMA address ceiling the preset imposes
+    /// (`AZX_DCAPS_NO_64BIT` on NVIDIA), for stream rings.
+    pub(crate) fn dma_mask(&self) -> u64 {
+        if self.preset.no_64bit {
+            0xffff_ffff
+        } else {
+            u64::MAX
+        }
+    }
+
     /// # Safety
     /// Caller exclusively owns this PCI function and its DMA engines.
     pub unsafe fn bring_up(
@@ -366,28 +383,53 @@ impl IntelHda {
         if bar.len < 0x100 {
             return Err(HdaError::BarMapFailed);
         }
-        // AMD SB cache snooping, matching azx_init_pci; never touch Intel TCSEL.
-        if device.id.vendor == 0x1022 {
+        // Linux azx_init_pci: the preset's PCI config writes on the
+        // claimed function. TCSEL (0x44, Intel-defined) is cleared
+        // only where the preset allows it; the snoop enables are
+        // the ATI SB byte (0x42) or NVIDIA's coherency bytes
+        // (0x4e transreg, 0x4d input, 0x4c output).
+        let preset = controller_preset(device.id.vendor, device.id.device);
+        if !preset.no_tcsel || matches!(preset.snoop, SnoopKind::Ati | SnoopKind::Nvidia) {
             cap.check_live().map_err(|_| HdaError::DeviceFailed)?;
             if let narf_bus::BusKind::Pcie { cfg_phys, .. } = device.kind {
-                // SAFETY: claimed function's vendor-specific byte, not a status dword.
+                // SAFETY: claimed function's vendor-specific config
+                // bytes, not status dwords.
                 unsafe {
-                    let p =
-                        narf_bus::ecam::ptr_for(cfg_phys, 0x42).ok_or(HdaError::BarMapFailed)?;
-                    p.write_volatile((p.read_volatile() & !7) | 2);
+                    let mut write = |offset: u64, mask: u8, value: u8| -> Result<(), HdaError> {
+                        // SAFETY: claimed function's config byte, as above.
+                        unsafe {
+                            let p = narf_bus::ecam::ptr_for(cfg_phys, offset)
+                                .ok_or(HdaError::BarMapFailed)?;
+                            p.write_volatile((p.read_volatile() & !mask) | (value & mask));
+                        }
+                        Ok(())
+                    };
+                    if !preset.no_tcsel {
+                        write(0x44, 0x07, 0)?;
+                    }
+                    match preset.snoop {
+                        SnoopKind::Ati => write(0x42, 0x07, 0x02)?,
+                        SnoopKind::Nvidia => {
+                            write(0x4e, 0x0f, 0x0f)?;
+                            write(0x4d, 0x01, 0x01)?;
+                            write(0x4c, 0x01, 0x01)?;
+                        }
+                        SnoopKind::Default | SnoopKind::Off => {}
+                    }
                 }
             }
         }
-        // Linux's AZX_DCAPS_PRESET_ATI_HDMI_NS: every ATI GPU HD-Audio
-        // function runs with snooping off; position comes from LPIB.
-        let noncoherent = super::ati_hdmi_noncoherent(device.id.vendor, device.id.device);
         // SAFETY: Controller owns this live BAR; fixed register offsets are inside the validated window.
-        let mut dev = unsafe { Self::initialize(bar, noncoherent) }?;
+        let mut dev = unsafe { Self::initialize(bar, preset) }?;
         dev.runtime_pm.store(
             super::runtime_pm(device.id.vendor, device.id.device),
             Ordering::Release,
         );
-        dev.route = Route::new(device, cap, dev.irq.clone());
+        dev.route = if preset.no_msi {
+            Route::new_no_msi(device, cap, dev.irq.clone())
+        } else {
+            Route::new(device, cap, dev.irq.clone())
+        };
         dev.irq_vector = dev.route.as_ref().map(|r| r.vector);
         // SAFETY: Controller owns this live BAR; fixed register offsets are inside the validated window.
         unsafe {
@@ -407,8 +449,9 @@ impl IntelHda {
     /// The window is exclusively owned and has space for all advertised streams.
     pub(super) unsafe fn initialize(
         bar: bar::MmioRegion,
-        noncoherent: bool,
+        preset: ControllerPreset,
     ) -> Result<Self, HdaError> {
+        let noncoherent = preset.snoop == SnoopKind::Off;
         // SAFETY: Controller owns this live BAR; fixed register offsets are inside the validated window.
         unsafe {
             bar.write32(REG_INTCTL, 0);
@@ -427,10 +470,15 @@ impl IntelHda {
         {
             return Err(HdaError::BarMapFailed);
         }
-        let corb =
-            alloc_coherent(4096, DomainId::DRIVER_0).map_err(|_| HdaError::DmaAllocFailed)?;
-        let rirb =
-            alloc_coherent(4096, DomainId::DRIVER_0).map_err(|_| HdaError::DmaAllocFailed)?;
+        let dma_mask = if preset.no_64bit {
+            0xffff_ffff
+        } else {
+            u64::MAX
+        };
+        let corb = alloc_coherent_masked(4096, DomainId::DRIVER_0, dma_mask)
+            .map_err(|_| HdaError::DmaAllocFailed)?;
+        let rirb = alloc_coherent_masked(4096, DomainId::DRIVER_0, dma_mask)
+            .map_err(|_| HdaError::DmaAllocFailed)?;
         if gcap & 1 == 0 && (corb.dma_addr().raw() >> 32 != 0 || rirb.dma_addr().raw() >> 32 != 0) {
             return Err(HdaError::DmaAllocFailed);
         }
@@ -480,6 +528,7 @@ impl IntelHda {
             }),
             ready: false,
             noncoherent,
+            preset,
             hdmi: IrqSafeSpinLock::new(Vec::new()),
             hdmi_playback: IrqSafeSpinLock::new(Vec::new()),
             card: AtomicU32::new(u32::MAX),
@@ -521,7 +570,7 @@ impl IntelHda {
         // SAFETY: Controller owns this live BAR; fixed register offsets are inside the validated window.
         let mask = codec_mask | (unsafe { bar.read16(REG_STATESTS) } & STATESTS_INT_MASK);
         let probed = dev.probe_codec_slots(mask)?;
-        if probed != mask & AZX_DEFAULT_CODEC_MASK {
+        if probed != mask & ((1u16 << preset.codec_slots) - 1) {
             narf_console::write_str(&alloc::format!(
                 "hda: codec mask {:#x} (GCAP {:#06x}), slots answering {:#x}\n",
                 mask,
@@ -529,7 +578,7 @@ impl IntelHda {
                 probed
             ));
         }
-        for cad in 0..AZX_DEFAULT_CODECS {
+        for cad in 0..preset.codec_slots {
             if probed & (1 << cad) == 0 {
                 continue;
             }
@@ -714,17 +763,21 @@ impl IntelHda {
             bar.write16(REG_CORBWP, 0);
             bar.write16(REG_CORBRP, 1 << 15);
         }
-        // SAFETY: Controller owns this live BAR; fixed register offsets are inside the validated window.
-        if !wait(|| unsafe { bar.read16(REG_CORBRP) } & (1 << 15) != 0, 100) {
-            return Err(HdaError::CorbResetTimeout);
-        }
-        // SAFETY: Controller owns this live BAR; fixed register offsets are inside the validated window.
-        unsafe {
-            bar.write16(REG_CORBRP, 0);
-        }
-        // SAFETY: Controller owns this live BAR; fixed register offsets are inside the validated window.
-        if !wait(|| unsafe { bar.read16(REG_CORBRP) } & (1 << 15) == 0, 100) {
-            return Err(HdaError::CorbResetTimeout);
+        // snd_hdac_bus_init_cmd_io: a self-clearing CORBRP
+        // (AZX_DCAPS_CORBRP_SELF_CLEAR, NVIDIA) skips azx_clear_corbrp.
+        if !self.preset.corbrp_self_clear {
+            // SAFETY: Controller owns this live BAR; fixed register offsets are inside the validated window.
+            if !wait(|| unsafe { bar.read16(REG_CORBRP) } & (1 << 15) != 0, 100) {
+                return Err(HdaError::CorbResetTimeout);
+            }
+            // SAFETY: Controller owns this live BAR; fixed register offsets are inside the validated window.
+            unsafe {
+                bar.write16(REG_CORBRP, 0);
+            }
+            // SAFETY: Controller owns this live BAR; fixed register offsets are inside the validated window.
+            if !wait(|| unsafe { bar.read16(REG_CORBRP) } & (1 << 15) == 0, 100) {
+                return Err(HdaError::CorbResetTimeout);
+            }
         }
         // SAFETY: Controller owns this live BAR; fixed register offsets are inside the validated window.
         unsafe {
@@ -751,8 +804,9 @@ impl IntelHda {
     /// (`azx_stop_chip` + `azx_init_chip`). Returns the answering slots.
     /// Probe only: no other user of the rings exists yet.
     fn probe_codec_slots(&self, mask: u16) -> Result<u16, HdaError> {
-        let mut answering = mask & AZX_DEFAULT_CODEC_MASK;
-        for cad in 0..AZX_DEFAULT_CODECS {
+        let slots = self.preset.codec_slots;
+        let mut answering = mask & ((1u16 << slots) - 1);
+        for cad in 0..slots {
             if answering & (1 << cad) == 0 {
                 continue;
             }
@@ -1209,13 +1263,30 @@ impl IntelHda {
         self.post(verb)?;
         lease.pending = true;
         let mut reply = Ok(None);
-        let done = wait(
-            || {
+        // AZX_DCAPS_RIRB_DELAY (NVIDIA): azx_rirb_get_response
+        // sleeps 2 ms between polls (needs_damn_long_delay); the
+        // first check is immediate either way.
+        let done = if self.preset.rirb_delay {
+            let deadline = Deadline::after_ms(COMMAND_TIMEOUT_MS);
+            loop {
                 reply = self.response((verb >> 28) as u8);
-                !matches!(reply, Ok(None))
-            },
-            COMMAND_TIMEOUT_MS,
-        );
+                if !matches!(reply, Ok(None)) {
+                    break true;
+                }
+                if deadline.expired() {
+                    break false;
+                }
+                delay_us(2000);
+            }
+        } else {
+            wait(
+                || {
+                    reply = self.response((verb >> 28) as u8);
+                    !matches!(reply, Ok(None))
+                },
+                COMMAND_TIMEOUT_MS,
+            )
+        };
         if !done {
             self.report_timeout(verb);
             return Err(HdaError::CommandTimeout);

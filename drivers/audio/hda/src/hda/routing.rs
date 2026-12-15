@@ -34,17 +34,25 @@ impl IntelHda {
                 }
                 continue;
             }
-            // GPU HDMI/DP audio: every connected digital port, no analog.
-            if hda_codec::is_ati_hdmi(graph) {
-                if self.stream_counts().1 != 0 {
-                    for nodes in hda_codec::find_digital_output_paths(graph) {
+            // GPU HDMI/DP audio: every connected digital port, no
+            // analog. An NVIDIA codec with no digital pin is not an
+            // HDMI codec (an MCP board codec) and keeps the generic
+            // walk below.
+            if hda_codec::is_ati_hdmi(graph) || hda_codec::is_nv_hdmi(graph) {
+                let digital = if self.stream_counts().1 != 0 {
+                    hda_codec::find_digital_output_paths(graph)
+                } else {
+                    Vec::new()
+                };
+                if hda_codec::is_ati_hdmi(graph) || !digital.is_empty() {
+                    for nodes in digital {
                         self.outputs.push(Path {
                             codec: index,
                             nodes,
                         });
                     }
+                    continue;
                 }
-                continue;
             }
             if self.stream_counts().1 != 0 {
                 for nodes in hda_codec::find_analog_output_paths(graph) {
@@ -113,7 +121,9 @@ impl IntelHda {
             let Some(graph) = self.graphs.get(path.codec) else {
                 return Vec::new();
             };
-            if hda_codec::is_ati_hdmi(graph) {
+            // GPU HDMI rates come from the sink's ELD, not the
+            // converter's AC_PAR_PCM word (Linux generic HDMI).
+            if hda_codec::is_ati_hdmi(graph) || hda_codec::is_nv_hdmi(graph) {
                 continue;
             }
             let Some(converter) = graph.widget(path.nodes.converter_nid) else {
@@ -336,9 +346,13 @@ impl IntelHda {
             .widget(path.nodes.converter_nid)
             .ok_or(HdaError::NoCodecs)?;
         let ati = hda_codec::is_ati_hdmi(graph);
+        let nv = hda_codec::is_nv_hdmi(graph) && self.hdmi_pcm_of_output(output).is_some();
         let intel = super::intelhdmi::bound_graph_model(graph).is_some()
             && self.hdmi_pcm_of_output(output).is_some();
-        if !ati && converter.caps.channels() < params.channels.count() {
+        // GPU HDMI converters take their channel count from the
+        // channel-count verb at prepare, whatever the widget caps
+        // advertise (Linux generic HDMI).
+        if !ati && !nv && converter.caps.channels() < params.channels.count() {
             return Err(HdaError::NoOutputStream);
         }
         let caps_nid = if converter.caps.format_override() {
@@ -453,6 +467,16 @@ impl IntelHda {
             {
                 format |= 0x8000;
             }
+        } else if nv {
+            let spk_alloc = self.hdmi_sink(output).map_or(0, |sink| sink.spk_alloc);
+            let channels = params.channels.count();
+            self.nv_hdmi_prepare(graph, &path.nodes, output, channels, spk_alloc)?;
+            if self
+                .hdmi_pcm_of_output(output)
+                .is_some_and(|pcm| self.hdmi_state(pcm).non_pcm)
+            {
+                format |= 0x8000;
+            }
         }
         self.verb(cad, converter.nid, VERB_SET_CONVERTER_FORMAT | format)?;
         self.verb(
@@ -552,6 +576,96 @@ impl IntelHda {
             if let Some((verb, setup)) = super::hdmi::ati_slot_verb(entry, rev3) {
                 self.verb(cad, pin, (verb << 8) | setup)?;
             }
+        }
+        self.verb(cad, pin, (SET_CHANNEL_ALLOCATION << 8) | u32::from(ca))?;
+        Ok(ca)
+    }
+
+    /// Linux `snd_hda_hdmi_generic_pcm_prepare` on an NVIDIA port
+    /// (nvhdmi.c sets `dyn_pin_out`, the nvhdmi chmap ops,
+    /// `nv_dp_workaround` and `link_down_at_suspend`; the generic
+    /// HDMI core does the rest): the Audio InfoFrame setup, HBR
+    /// pin EPT for an 8-channel non-PCM stream
+    /// (`hdmi_pin_hbr_setup`) and the converter's DIG1/DIG2.
+    /// `dyn_pin_out` is the pin-out enable `configure_path` just
+    /// wrote, plus clearing it on idle pins that share this
+    /// converter: every NVIDIA pin lists the same converters, so
+    /// an idle pin left enabled on the active converter can steal
+    /// the stream. `link_down_at_suspend` is the controller park
+    /// at quiesce; `nv_dp_workaround` (re-sensing after a DP
+    /// link change) has no display driver to trigger it yet.
+    fn nv_hdmi_prepare(
+        &self,
+        graph: &hda_codec::Codec,
+        nodes: &AudioPath,
+        output: usize,
+        channels: u8,
+        spk_alloc: u16,
+    ) -> Result<(), HdaError> {
+        const AC_PINCAP_HBR: u32 = 1 << 27;
+        const AC_PINCTL_EPT: u32 = 0x3;
+        const AC_PINCTL_EPT_HBR: u32 = 3;
+        if !(2..=8).contains(&channels) {
+            return Err(HdaError::NoOutputStream);
+        }
+        let (cad, pin, cvt) = (graph.addr, nodes.pin_nid, nodes.converter_nid);
+        let index = self
+            .hdmi_pcm_of_output(output)
+            .ok_or(HdaError::NoOutputStream)?;
+        let pcm = self.hdmi_state(index);
+        // Idle pins sharing this converter lose their out-enable.
+        for path in &self.outputs {
+            if path.codec == self.outputs[output].codec
+                && path.nodes.converter_nid == cvt
+                && path.nodes.pin_nid != pin
+            {
+                self.verb(cad, path.nodes.pin_nid, VERB_SET_PIN_WIDGET_CONTROL)?;
+            }
+        }
+        let ca = self.nv_hdmi_infoframe(graph, nodes, channels, spk_alloc, &pcm)?;
+        self.update_hdmi_state(index, |state| {
+            if pcm.non_pcm || !state.chmap_set {
+                state.chmap = super::hdmi::default_chmap(ca);
+            }
+        });
+        let hbr = pcm.non_pcm && channels == 8;
+        let caps = graph.widget(pin).and_then(|w| w.pin_caps).unwrap_or(0);
+        if caps & AC_PINCAP_HBR != 0 {
+            let ctl = self.verb(cad, pin, 0xf07 << 8)?;
+            let next = (ctl & !AC_PINCTL_EPT) | if hbr { AC_PINCTL_EPT_HBR } else { 0 };
+            if next != ctl {
+                self.verb(cad, pin, VERB_SET_PIN_WIDGET_CONTROL | (next & 0xff))?;
+            }
+        } else if hbr {
+            return Err(HdaError::NoOutputStream);
+        }
+        self.verb(cad, cvt, (0x70d << 8) | u32::from(pcm.ctls & 0xff))?;
+        self.verb(cad, cvt, (0x70e << 8) | u32::from(pcm.ctls >> 8))?;
+        Ok(())
+    }
+    /// `snd_hda_hdmi_setup_audio_infoframe` on an NVIDIA port: the
+    /// CEA channel allocation, the converter's channel count, the
+    /// ASP slot map on the converter
+    /// (`snd_hdac_setup_channel_mapping`) and the CA verb the
+    /// codec puts in the Audio InfoFrame. Returns the CA.
+    pub(super) fn nv_hdmi_infoframe(
+        &self,
+        graph: &hda_codec::Codec,
+        nodes: &AudioPath,
+        channels: u8,
+        spk_alloc: u16,
+        pcm: &super::hdmi::Playback,
+    ) -> Result<u8, HdaError> {
+        const SET_CHANNEL_ALLOCATION: u32 = 0x771;
+        const SET_HDMI_CHAN_SLOT: u32 = 0x734;
+        let (cad, pin, cvt) = (graph.addr, nodes.pin_nid, nodes.converter_nid);
+        let ca = super::hdmi::stream_allocation(spk_alloc, channels, pcm);
+        let active = super::hdmi::active_channels(ca);
+        if self.verb(cad, cvt, 0xf2d << 8)? & 0xf != u32::from(active - 1) {
+            self.verb(cad, cvt, (0x72d << 8) | u32::from(active - 1))?;
+        }
+        for entry in super::hdmi::slot_entries(ca, channels, pcm) {
+            self.verb(cad, cvt, (SET_HDMI_CHAN_SLOT << 8) | u32::from(entry))?;
         }
         self.verb(cad, pin, (SET_CHANNEL_ALLOCATION << 8) | u32::from(ca))?;
         Ok(ca)
