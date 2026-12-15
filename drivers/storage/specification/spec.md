@@ -72,11 +72,15 @@ All driver code is derived strictly from the references below.
 
 - **Linux `drivers/mtd/`** (v7.4-rc7), GPL-2.0-or-later: the `mtd`
   crate is a credited derived work of `mtdcore.c`, `mtdpart.c`,
-  `mtdchar.c`, `mtdblock.c`, `mtd_blkdevs.c`, `parsers/cmdlinepart.c`, `parsers/ofpart_core.c`,
-  `devices/mtdram.c`, `include/linux/mtd/mtd.h` and
+  `mtdchar.c`, `mtdblock.c`, `mtd_blkdevs.c`, `mtdconcat.c`, `parsers/cmdlinepart.c`, `parsers/ofpart_core.c`,
+  `devices/mtdram.c`, `chips/cfi_probe.c`, `chips/gen_probe.c`,
+  `chips/cfi_util.c`, `chips/cfi_cmdset_0001.c`,
+  `chips/cfi_cmdset_0002.c`, `maps/physmap-core.c`,
+  `include/linux/mtd/mtd.h`, `include/linux/mtd/cfi.h` and
   `include/uapi/mtd/mtd-abi.h` (per-file credit headers). The
   "no GPL source" note above covers the other drivers only.
-- **Devicetree `mtd/partitions/fixed-partitions.yaml`** binding.
+- **Devicetree `mtd/partitions/fixed-partitions.yaml`** and
+  **`mtd/mtd-physmap.yaml`** bindings.
 
 ## Scope
 
@@ -122,6 +126,29 @@ All driver code is derived strictly from the references below.
   volatile write cache whose flush writes the block back and syncs.
   It takes the registry's major 259, not 31, and writes back on
   flush or removal rather than on last close.
+- **CFI NOR flash and physmap** (`mtd`): `cfi_probe` finds the bus
+  geometry the way `genprobe_new_chip()` does (interleave from one
+  chip per byte down, device type x8 to x32, commands replicated per
+  lane and addresses scaled, the x16-in-x8 unlock tweak), enters
+  query mode with `cfi_qry_mode_on()`'s five sequences, reads the
+  identification table and JEDEC ID, and counts chip sets along the
+  map with alias detection. Erase regions come from the table per
+  chip, scaled by the interleave; top-boot AMD parts are swapped from
+  the primary extended query. The Intel command set (`0x0001`, also
+  `0x0003` and `0x0200`) programs words, erases blocks with the
+  status-register errno mapping and retries, and locks, unlocks and
+  reads block lock status; the AMD set (`0x0002`, `0x0701`) programs
+  and sector-erases with the unlock cycles, `chip_good()` polling and
+  the `0xF0` reset and retries. `mtd_concat_create()` joins several
+  banks (uniform erase size gives no regions, otherwise merged runs).
+  The `cfi-flash` DT binding (`physmap-core.c`) maps each `reg` bank,
+  requires `bank-width`, names banks `linux,mtd-name` or
+  `<address>.<node>`, concatenates, and registers through
+  `mtd_device_parse_register()`. Its DT match is registered when the
+  facade is composed (no initcall), so QEMU aarch64 `virt` gets
+  `0.flash`: 128 MiB of 256 KiB blocks from two banks of two x16
+  chips. Buffered writes, erase suspend, OTP, XIP, vendor fixup
+  tables and the JEDEC and ROM probes are not ported.
 - **AHCI** (`ahci`): binds `8086:2922` / `8086:3a22` by ID and every
   `01:06:01` controller by class (Linux's generic `ahci_pci_tbl` entry; e.g.
   AMD 600-series `1022:43f6`, which Linux drives as `board_ahci` with no
