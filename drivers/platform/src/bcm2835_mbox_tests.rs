@@ -730,3 +730,159 @@ kernel_test_in!(
     "drivers/platform/bcm2835_mbox",
     smoke_mbox_framebuffer_alloc
 );
+
+fn smoke_mbox_firmware_power_thermal_voltage() -> TestResult {
+    // Tag ids pinned to raspberrypi-firmware.h.
+    if tag::GET_POWER_STATE != 0x0002_0001
+        || tag::SET_POWER_STATE != 0x0002_8001
+        || tag::GET_CLOCK_STATE != 0x0003_0001
+        || tag::GET_VOLTAGE != 0x0003_0003
+        || tag::GET_MAX_CLOCK_RATE != 0x0003_0004
+        || tag::GET_MAX_VOLTAGE != 0x0003_0005
+        || tag::GET_TEMPERATURE != 0x0003_0006
+        || tag::GET_MIN_CLOCK_RATE != 0x0003_0007
+        || tag::GET_MIN_VOLTAGE != 0x0003_0008
+        || tag::GET_MAX_TEMPERATURE != 0x0003_000a
+        || tag::GET_DOMAIN_STATE != 0x0003_0030
+        || tag::GET_THROTTLED != 0x0003_0046
+        || tag::SET_CLOCK_STATE != 0x0003_8001
+        || tag::SET_DOMAIN_STATE != 0x0003_8030
+    {
+        return TestResult::Fail("firmware tag id mismatch");
+    }
+    // Voltage id order: SDRAM_P (3) before SDRAM_I (4).
+    if VoltageId::Core.raw() != 1
+        || VoltageId::SdramC.raw() != 2
+        || VoltageId::SdramP.raw() != 3
+        || VoltageId::SdramI.raw() != 4
+        || VoltageId::from_raw(0).is_some()
+        || VoltageId::from_raw(5).is_some()
+    {
+        return TestResult::Fail("voltage id mismatch");
+    }
+    // Power domains: DT index is firmware index minus one;
+    // the old interface has its own USB/V3D indices.
+    if POWER_DOMAIN_COUNT != 23
+        || PowerDomain::Usb.dt_index() != 6
+        || PowerDomain::Usb.firmware_index() != 7
+        || PowerDomain::Usb.old_firmware_index() != Some(3)
+        || PowerDomain::V3d.dt_index() != 10
+        || PowerDomain::V3d.firmware_index() != 11
+        || PowerDomain::V3d.old_firmware_index() != Some(10)
+        || PowerDomain::Hdmi.old_firmware_index().is_some()
+        || PowerDomain::from_dt_index(22) != Some(PowerDomain::Arm)
+        || PowerDomain::from_dt_index(23).is_some()
+    {
+        return TestResult::Fail("power domain index mismatch");
+    }
+
+    // Encode: domain set (USB on, new interface), voltage
+    // query, temperature query, throttled poll with sticky
+    // clear, clock-state query, in one buffer.
+    let mut words = [0u32; 48];
+    let used = {
+        let mut buf = PropertyBuffer::new(&mut words).unwrap();
+        if buf.set_domain_state(PowerDomain::Usb, true).is_err()
+            || buf.get_voltage(VoltageId::Core).is_err()
+            || buf.get_temperature(false).is_err()
+            || buf.get_throttled(true).is_err()
+            || buf.get_clock_state(ClockId::V3d).is_err()
+            || buf.probe_domain_support().is_err()
+        {
+            return TestResult::Fail("property tag push failed");
+        }
+        buf.finish()
+    };
+    // Layout: header 2, then 5-word tags except the 4-word
+    // throttled tag, then the end tag.
+    if used != 2 + 5 * 5 + 4 + 1
+        || words[2] != tag::SET_DOMAIN_STATE
+        || words[5..7] != [7, 1]
+        || words[7] != tag::GET_VOLTAGE
+        || words[10..12] != [1, 0]
+        || words[12] != tag::GET_TEMPERATURE
+        || words[15..17] != [0, 0]
+        || words[17] != tag::GET_THROTTLED
+        || words[20] != Throttled::CLEAR_STICKY_REQUEST
+        || words[21] != tag::GET_CLOCK_STATE
+        || words[24..26] != [5, 0]
+        || words[26] != tag::GET_DOMAIN_STATE
+        || words[29..31] != [22, u32::MAX]
+        || words[31] != TAG_END
+    {
+        return TestResult::Fail("property encode mismatch");
+    }
+
+    // Firmware answers (fixture values, not hardware claims):
+    // USB on, core 0.85 V, 51.234 C, undervoltage occurred +
+    // throttling now, V3D clock on, sentinel overwritten.
+    words[6] = 1;
+    words[11] = 850_000;
+    words[16] = 51_234;
+    words[20] = (1 << 16) | (1 << 2);
+    words[25] = 1;
+    words[30] = 1;
+    firmware_answer(&mut words[..used]);
+    if decode_domain_state(&words[..used], tag::SET_DOMAIN_STATE, PowerDomain::Usb) != Ok(true)
+        || decode_domain_state(&words[..used], tag::SET_DOMAIN_STATE, PowerDomain::V3d)
+            != Err(Error::IdMismatch { want: 11, got: 7 })
+        || decode_voltage(&words[..used], tag::GET_VOLTAGE, VoltageId::Core) != Ok(850_000)
+        || decode_voltage(&words[..used], tag::GET_VOLTAGE, VoltageId::SdramC)
+            != Err(Error::IdMismatch { want: 2, got: 1 })
+        || decode_temperature(&words[..used], tag::GET_TEMPERATURE) != Ok(51_234)
+        || decode_clock_state(&words[..used], tag::GET_CLOCK_STATE, ClockId::V3d) != Ok(true)
+        || decode_domain_support(&words[..used]) != Ok(true)
+    {
+        return TestResult::Fail("property decode mismatch");
+    }
+    match decode_throttled(&words[..used]) {
+        Ok(t)
+            if t.throttled()
+                && t.undervoltage_occurred()
+                && !t.undervoltage()
+                && !t.arm_freq_capped()
+                && !t.soft_temp_limit()
+                && !t.throttling_occurred() => {}
+        _ => return TestResult::Fail("throttled decode mismatch"),
+    }
+
+    // Old firmware: the sentinel comes back unchanged, and
+    // a clock-state error bit is a refusal, not "off".
+    words[30] = u32::MAX;
+    if decode_domain_support(&words[..used]) != Ok(false) {
+        return TestResult::Fail("domain support sentinel mismatch");
+    }
+    words[25] = 1 << 1;
+    if decode_clock_state(&words[..used], tag::GET_CLOCK_STATE, ClockId::V3d)
+        != Err(Error::ClockStateError(2))
+    {
+        return TestResult::Fail("clock state error bit accepted");
+    }
+
+    // Old-interface power state encodes the old index (USB
+    // is 3 there, not 7) and decodes the raw state word.
+    let mut words = [0u32; 12];
+    let used = {
+        let mut buf = PropertyBuffer::new(&mut words).unwrap();
+        let usb = PowerDomain::Usb.old_firmware_index().unwrap();
+        if buf.set_power_state(usb, true).is_err() {
+            return TestResult::Fail("old power tag push failed");
+        }
+        buf.finish()
+    };
+    if words[5..7] != [3, 1] {
+        return TestResult::Fail("old power encode mismatch");
+    }
+    firmware_answer(&mut words[..used]);
+    if decode_power_state(&words[..used], tag::SET_POWER_STATE, 3) != Ok(1)
+        || decode_power_state(&words[..used], tag::SET_POWER_STATE, 7)
+            != Err(Error::IdMismatch { want: 7, got: 3 })
+    {
+        return TestResult::Fail("old power decode mismatch");
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "drivers/platform/bcm2835_mbox",
+    smoke_mbox_firmware_power_thermal_voltage
+);
