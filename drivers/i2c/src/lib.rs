@@ -259,6 +259,12 @@ pub fn register_initcalls() {
         i2c_dev::init();
         InitResult::Ok
     });
+    // Alder Lake-P Serial IO I2C #0/#1 are PCI functions (#3828),
+    // not ACPI platform devices; claim them beside i801.
+    narf_init::register(Stage::Subsys, "lpss-i2c-pci", || {
+        lpss::register_pci_driver();
+        InitResult::Ok
+    });
     narf_init::register(Stage::Subsys, "i801-smbus", || {
         i801::register_pci_driver();
         InitResult::Ok
