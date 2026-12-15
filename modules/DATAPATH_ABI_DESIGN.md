@@ -652,8 +652,9 @@ All ten require `BusDevice`. Their path is `kabi.rs` → `narf_bus::module_usb`
   place to deliver data. `narf_usb_serial_*` publishes a module-backed
   `/dev/ttyUSB<N>`: writers' bytes queue in the node's TX ring and run the
   module's kick callback; the module drains them to bulk-OUT and delivers
-  bulk-IN payloads to readers. HCI and WWAN sinks (for `btusb.ko` and
-  `cdc_mbim.ko`) are the next extensions; they are not part of this slice.
+  bulk-IN payloads to readers. `btusb.ko` hands its controllers to the
+  Bluetooth host through the [HCI transport](#bluetooth-hci-transport)
+  export; a WWAN sink (for `cdc_mbim.ko`) is the next extension.
   A storage module instead publishes a disk through the
   [block datapath](#block-datapath).
 - **Synchronous waits for synchronous callers.** A block request callback
@@ -1200,10 +1201,15 @@ narf_mmio_write64(dev, bar, off, value) -> i32
   `-ENODEV` without calling the module, and the kernel never calls a
   module from inside one of the module's own export calls.
 
-## PCI Bluetooth HCI transport
+## Bluetooth HCI transport
 
 `narf_hci_register(dev, send, receive)` requires the Bluetooth capability
-and a current PCI Bluetooth device context owned by the calling module.
+and a current device context owned by the calling module: a PCI Bluetooth
+function (class 0x0d11), or a USB device whose configuration carries a
+Bluetooth HCI interface (0xe0/0x01/0x01, or the vendor-class 0xff/0x01/0x01
+form Linux `btusb` also binds). A USB transport's liveness follows the USB
+context, so detach retires it like a PCI remove; `narf_register_device_pm`
+accepts the same USB tokens for system sleep.
 Both callbacks are in that module's image and run through the existing
 module call gate. The device token and standard H4 packet type are passed
 separately from a buffer borrowed for the duration of the call. Command,

@@ -3257,6 +3257,99 @@ kernel_test_in!(
     e2e_btintel_pcie_module_registration
 );
 
+/// A configuration descriptor with one interface of the given class
+/// triple, as the USB module match and `narf_hci_register` see it.
+fn usb_config(class: u8, subclass: u8, protocol: u8) -> [u8; 18] {
+    [
+        9, 2, 18, 0, 1, 1, 0, 0x80, 50, // configuration
+        9, 4, 0, 0, 0, class, subclass, protocol, 0, // interface 0
+    ]
+}
+
+/// `narf_hci_register` accepts a USB token only for a device whose
+/// configuration carries a Bluetooth HCI interface (Linux `btusb_table`'s
+/// class rows), and the walk stops at a truncated descriptor.
+fn e2e_hci_usb_interface_gate() -> TestResult {
+    use crate::kabi_hci::{config_has_bluetooth_interface, is_bluetooth_interface};
+    let bluetooth = usb_config(0xe0, 0x01, 0x01);
+    let vendor = usb_config(0xff, 0x01, 0x01);
+    let storage = usb_config(0x08, 0x06, 0x50);
+    let mut truncated = bluetooth;
+    truncated[9] = 40; // interface descriptor claims more than remains
+    let ok = is_bluetooth_interface(0xe0, 0x01, 0x01)
+        && is_bluetooth_interface(0xff, 0x01, 0x01)
+        && !is_bluetooth_interface(0xe0, 0x02, 0x01)
+        && config_has_bluetooth_interface(&bluetooth)
+        && config_has_bluetooth_interface(&vendor)
+        && !config_has_bluetooth_interface(&storage)
+        && !config_has_bluetooth_interface(&truncated)
+        && !config_has_bluetooth_interface(&[]);
+    if ok {
+        TestResult::Pass
+    } else {
+        TestResult::Fail("USB Bluetooth interface gate mismatch")
+    }
+}
+kernel_test_in!("modules/e2e/btusb", e2e_hci_usb_interface_gate);
+
+/// Load the real `btusb.ko` (USB HCI transport over the USB and HCI KABI)
+/// in a guest with no USB Bluetooth controller: it claims the Bluetooth
+/// interface class (any vendor), not another class, refuses a probe with
+/// no USB context before touching a device, and unload withdraws the match.
+fn e2e_btusb_module_registration() -> TestResult {
+    use narf_drivers_usb::class_registry::{__module_probe_for_test, module_match_count};
+    let Some(initramfs) = narf_initramfs::staged() else {
+        return TestResult::Skip("kernel booted without a test initramfs");
+    };
+    let Some((_, staged)) = initramfs
+        .iter_files()
+        .find(|(name, _)| *name == "lib/modules/test-fixtures/btusb.ko.lz4")
+    else {
+        return TestResult::Fail("btusb module fixture absent from staged initramfs");
+    };
+    fresh_state(0);
+    let abi = crate::symbols::compute_abi_hash();
+    crate::symbols::set_kernel_abi(abi);
+    let Some(image) = stamp_fixture_abi(staged, abi) else {
+        return TestResult::Fail("btusb module has no ABI placeholder");
+    };
+    let before = module_match_count();
+    let module = match sys_init_module_with_params(&image, "") {
+        Ok(module) => module,
+        Err(_) => return TestResult::Fail("btusb.ko failed to load or run init"),
+    };
+    let bluetooth = usb_config(0xe0, 0x01, 0x01);
+    let probe = __module_probe_for_test(0x0a12, 0x0001, &bluetooth);
+    let live =
+        module.name() == "btusb" && *module.state.lock() == crate::lifecycle::ModuleState::Live;
+    let claims = module_match_count() == before + 1
+        && probe.is_some_and(|(name, _)| name == "btusb-module")
+        && __module_probe_for_test(0x1234, 0x5678, &bluetooth).is_some()
+        && __module_probe_for_test(0x0a12, 0x0001, &usb_config(0x08, 0x06, 0x50)).is_none();
+    // A bogus token (no USB context): the configuration read fails first.
+    let refused = probe.is_some_and(|(_, probe)| probe(0, 0) != 0);
+    drop(module);
+    if sys_delete_module("btusb").is_err() {
+        return TestResult::Fail("could not unload btusb.ko");
+    }
+    if !live {
+        return TestResult::Fail("btusb.ko did not reach Live");
+    }
+    if !claims {
+        return TestResult::Fail("btusb.ko did not claim exactly the Bluetooth interface class");
+    }
+    if !refused {
+        return TestResult::Fail("btusb.ko probe accepted a token with no USB context");
+    }
+    if module_match_count() != before
+        || __module_probe_for_test(0x0a12, 0x0001, &bluetooth).is_some()
+    {
+        return TestResult::Fail("btusb.ko unload left a USB match");
+    }
+    TestResult::Pass
+}
+kernel_test_in!("modules/e2e/btusb", e2e_btusb_module_registration);
+
 /// Load and retire the real accelerator module in a VM without an NPU.
 /// This checks all of its ABI imports and the 40xx/50xx PCI match lifetime.
 #[cfg(target_arch = "x86_64")]

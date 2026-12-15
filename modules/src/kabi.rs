@@ -863,9 +863,10 @@ kernel_abi! {
     /// done, 1 while still running (the kernel calls again about every
     /// millisecond, up to 120 s), or a negative errno. At suspend, `-EBUSY`,
     /// `-EAGAIN` or `-ETIMEDOUT` abort the transition as retryable. The
-    /// registration lives until the device context is retired. Returns 0,
-    /// `-EINVAL` for a null callback, `-ENODEV` when `dev` is not this
-    /// module's live device, `-EBUSY` when it already has one.
+    /// registration lives until the device context is retired. `dev` is a
+    /// PCI/MMIO or USB probe token. Returns 0, `-EINVAL` for a null
+    /// callback, `-ENODEV` when `dev` is not this module's live device,
+    /// `-EBUSY` when it already has one.
     ///
     /// # Safety
     /// `callback` must be a valid callback of that signature in the
@@ -2484,7 +2485,9 @@ kernel_abi! {
         narf_firmware::module_fetch::close(crate::symbols::current_execution_id().0, handle)
     }
 
-    /// Publish an HCI transport on a module-owned PCI Bluetooth function.
+    /// Publish an HCI transport on a module-owned Bluetooth device: a PCI
+    /// function of class 0x0d11, or a USB device whose probed configuration
+    /// has a Bluetooth HCI interface (0xe0/0x01/0x01 or 0xff/0x01/0x01).
     /// HCI initialization runs asynchronously. Control operation 0 reports
     /// pending (`-EAGAIN`), ready (0), or failed (`-EIO`).
     ///

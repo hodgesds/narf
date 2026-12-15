@@ -2,7 +2,8 @@
 // SPDX-FileCopyrightText: NARF contributors
 // Linux kernel credits: see LICENSES.md.
 
-//! Bluetooth host adapter for the module HCI device ABI.
+//! Bluetooth host adapter for the module HCI device ABI: a loadable PCI
+//! (`btintel_pcie`) or USB (`btusb`) driver's transport.
 
 use crate::controller;
 use crate::hci::{Command, Event};
@@ -150,7 +151,10 @@ impl HciTransport for ModuleTransport {
     }
 
     fn name(&self) -> &'static str {
-        "module-pci-hci"
+        match self.io.bus() {
+            kabi_hci::HciBus::Pci => "module-pci-hci",
+            kabi_hci::HciBus::Usb => "module-usb-hci",
+        }
     }
 }
 

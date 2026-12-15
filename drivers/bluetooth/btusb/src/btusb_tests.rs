@@ -636,3 +636,143 @@ kernel_test_in!(
     "drivers/usb/btusb/sco",
     smoke_btusb_sco_paths_run_inside_an_executor_poll
 );
+
+// ── hci_usb (shared with btusb.ko) ─────────────────────────────────
+
+/// A combo device's configuration: a vendor interface first, then the HCI
+/// interface's alternate setting 0 (interrupt-IN, bulk pair) and an SCO
+/// alternate setting with isochronous endpoints that must not be picked.
+fn hci_usb_config() -> alloc::vec::Vec<u8> {
+    let mut cfg = alloc::vec::Vec::new();
+    cfg.extend_from_slice(&[9, 0x02, 0, 0, 3, 2, 0, 0xE0, 50]);
+    cfg.extend_from_slice(&[9, 0x04, 3, 0, 1, 0xFF, 0xFF, 0xFF, 0]);
+    cfg.extend_from_slice(&[7, 0x05, 0x85, 0x02, 0x40, 0x00, 0x00]);
+    cfg.extend_from_slice(&[9, 0x04, 0, 0, 3, 0xE0, 0x01, 0x01, 0]);
+    cfg.extend_from_slice(&[7, 0x05, 0x81, 0x03, 0x10, 0x00, 0x01]);
+    cfg.extend_from_slice(&[7, 0x05, 0x82, 0x02, 0x40, 0x00, 0x00]);
+    cfg.extend_from_slice(&[7, 0x05, 0x02, 0x02, 0x40, 0x00, 0x00]);
+    cfg.extend_from_slice(&[9, 0x04, 1, 1, 2, 0xE0, 0x01, 0x01, 0]);
+    cfg.extend_from_slice(&[7, 0x05, 0x83, 0x01, 0x09, 0x00, 0x01]);
+    cfg.extend_from_slice(&[7, 0x05, 0x03, 0x01, 0x09, 0x00, 0x01]);
+    let total = cfg.len() as u16;
+    cfg[2..4].copy_from_slice(&total.to_le_bytes());
+    cfg
+}
+
+/// `parse_hci_endpoints` picks the HCI interface's alternate setting 0 and
+/// its interrupt-IN / bulk-IN / bulk-OUT endpoints, skipping another
+/// interface's bulk endpoint and the SCO isochronous alternate setting,
+/// and rejects truncated or endpoint-less descriptors.
+fn smoke_hci_usb_parse_endpoints() -> TestResult {
+    use crate::hci_usb::{parse_hci_endpoints, HciEndpoints};
+    let cfg = hci_usb_config();
+    let want = HciEndpoints {
+        config_value: 2,
+        interface: 0,
+        event_in: 0x81,
+        event_max_packet: 16,
+        acl_in: 0x82,
+        acl_out: 0x02,
+    };
+    if parse_hci_endpoints(&cfg) != Some(want) {
+        return TestResult::Fail("HCI endpoints mis-identified");
+    }
+    // Cut inside the bulk-OUT endpoint descriptor.
+    if parse_hci_endpoints(&cfg[..9 + 9 + 7 + 9 + 7 + 7 + 3]).is_some() {
+        return TestResult::Fail("truncated descriptor parsed");
+    }
+    // Drop the bulk-OUT endpoint: no transport without it.
+    let mut no_out = cfg[..9 + 9 + 7 + 9 + 7 + 7].to_vec();
+    no_out[4] = 2;
+    if parse_hci_endpoints(&no_out).is_some() {
+        return TestResult::Fail("HCI interface without bulk-OUT accepted");
+    }
+    if parse_hci_endpoints(&[9, 0x04, 0, 0, 3, 0xE0, 1, 1, 0]).is_some() {
+        return TestResult::Fail("descriptor without a configuration header accepted");
+    }
+    TestResult::Pass
+}
+kernel_test_in!("drivers/usb/btusb", smoke_hci_usb_parse_endpoints);
+
+/// HCI Command transfers: the class OUT SETUP packet and the
+/// parameter-length check that keeps a malformed command off the wire.
+fn smoke_hci_usb_command_framing() -> TestResult {
+    use crate::hci_usb::{command_is_well_formed, command_setup};
+    if command_setup(0, 3) != [0x20, 0, 0, 0, 0, 0, 3, 0] {
+        return TestResult::Fail("HCI_Reset SETUP packet wrong");
+    }
+    if command_setup(2, 258) != [0x20, 0, 0, 0, 2, 0, 0x02, 0x01] {
+        return TestResult::Fail("wIndex / wLength encoding wrong");
+    }
+    let reset = [0x03, 0x0c, 0x00];
+    let mut long = alloc::vec![0u8; 258];
+    long[2] = 255;
+    let ok = command_is_well_formed(&reset)
+        && command_is_well_formed(&long)
+        && !command_is_well_formed(&[0x03, 0x0c])
+        && !command_is_well_formed(&[0x03, 0x0c, 0x01])
+        && !command_is_well_formed(&[0x03, 0x0c, 0x00, 0x00]);
+    if ok {
+        TestResult::Pass
+    } else {
+        TestResult::Fail("command length check wrong")
+    }
+}
+kernel_test_in!("drivers/usb/btusb", smoke_hci_usb_command_framing);
+
+/// Reassembly: an event split over interrupt transfers, two ACL packets
+/// in one bulk transfer with a third split across the next, and a header
+/// declaring more than the stream allows (dropped, then framing resumes on
+/// the next transfer).
+fn smoke_hci_usb_reassembly() -> TestResult {
+    use crate::hci_usb::{Reassembler, Stream};
+    use alloc::vec::Vec;
+
+    let mut packets: Vec<Vec<u8>> = Vec::new();
+    let mut events = Reassembler::new(Stream::Event);
+    // Command Complete for HCI_Read_BD_ADDR: 2 + 10 bytes, 16-byte packets
+    // would carry it whole; split it 5 / 7 like a full-speed endpoint.
+    let event = [0x0e, 0x0a, 0x01, 0x09, 0x10, 0x00, 1, 2, 3, 4, 5, 6];
+    let mut sink = |p: &[u8]| packets.push(p.to_vec());
+    if !events.push(&event[..5], &mut sink) || events.pending() != 5 {
+        return TestResult::Fail("partial event not held");
+    }
+    if !events.push(&event[5..], &mut sink) || events.pending() != 0 {
+        return TestResult::Fail("event not completed");
+    }
+    if packets != [event.to_vec()] {
+        return TestResult::Fail("event bytes changed in reassembly");
+    }
+
+    packets.clear();
+    let mut acl = Reassembler::new(Stream::Acl);
+    let a = [0x01, 0x20, 0x02, 0x00, 0xaa, 0xbb];
+    let b = [0x01, 0x10, 0x01, 0x00, 0xcc];
+    let c = [0x02, 0x20, 0x03, 0x00, 0xdd, 0xee, 0xff];
+    let mut first = Vec::new();
+    first.extend_from_slice(&a);
+    first.extend_from_slice(&b);
+    first.extend_from_slice(&c[..2]);
+    let mut sink = |p: &[u8]| packets.push(p.to_vec());
+    if !acl.push(&first, &mut sink) || acl.pending() != 2 {
+        return TestResult::Fail("ACL transfer with two packets not split");
+    }
+    if !acl.push(&c[2..], &mut sink) || acl.pending() != 0 {
+        return TestResult::Fail("split ACL packet not completed");
+    }
+    if packets != [a.to_vec(), b.to_vec(), c.to_vec()] {
+        return TestResult::Fail("ACL packets mis-framed");
+    }
+
+    packets.clear();
+    // 0xffff + 4 bytes is past the 4 KiB limit: unframeable.
+    let mut sink = |p: &[u8]| packets.push(p.to_vec());
+    if acl.push(&[0x01, 0x20, 0xff, 0xff, 0x00], &mut sink) || acl.pending() != 0 {
+        return TestResult::Fail("oversized ACL header not rejected");
+    }
+    if !acl.push(&a, &mut sink) || packets != [a.to_vec()] {
+        return TestResult::Fail("framing did not resume after a desync");
+    }
+    TestResult::Pass
+}
+kernel_test_in!("drivers/usb/btusb", smoke_hci_usb_reassembly);

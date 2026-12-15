@@ -300,7 +300,11 @@ pub fn register(owner: u64, token: u64, callback: usize, cookie: u64) -> i32 {
     if callback == 0 {
         return EINVAL;
     }
-    if !narf_bus::module_device_live(owner, token) {
+    // A PCI/MMIO device context, or a USB one (a `.ko` USB driver parks
+    // its function across system sleep the same way).
+    if !narf_bus::module_device_live(owner, token)
+        && !narf_bus::module_usb::context_live(owner, token)
+    {
         return ENODEV;
     }
     // SAFETY: the module promises a `ModulePmFn` address in its own text,

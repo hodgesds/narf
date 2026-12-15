@@ -1361,6 +1361,7 @@ dependencies = [
  "narf-init",
  "narf-kernel-test",
  "narf-lib",
+ "narf-module-rt",
  "narf-power",
  "narf-scheduler",
  "narf-time",
