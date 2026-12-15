@@ -21,7 +21,8 @@ use core::fmt::Write as _;
 
 use narf_drivers_extcon::fwnode::{fwnode_children, fwnode_property_read_u32, Fwnode};
 use narf_drivers_extcon::typec::{
-    DrSetFn, DrSetFuture, PortDataCaps, TypecConnector, TypecDataRole,
+    DrSetFn, DrSetFuture, PortDataCaps, PowerRoleSetFn, RoleOpFuture, TypecConnector,
+    TypecDataRole, TypecRole,
 };
 use narf_drivers_extcon::usb_role::{usb_role_string, UsbRole};
 use narf_lib::errno::{EAGAIN, ENOTCONN, EPROBE_DEFER};
@@ -128,6 +129,51 @@ pub(crate) fn ucsi_dr_set(ppm: alloc::string::String, number: u8) -> DrSetFn {
     })
 }
 
+/// `UCSI_SET_PDR` and its role bits (`UCSI_SET_PDR_ROLE`,
+/// `UCSI_SET_PDR_ACCEPT_ROLE_SWAPS`, Linux
+/// `drivers/usb/typec/ucsi/ucsi.h`). The role field carries
+/// `enum typec_role` directly: sink 0, source 1.
+pub const UCSI_SET_PDR: u64 = 0x0b;
+const UCSI_SET_PDR_ACCEPT_ROLE_SWAPS: u64 = 1 << 25;
+
+/// `ucsi_pr_swap`'s command for connector `number` to take `role`.
+pub fn ucsi_cmd_set_pdr(number: u8, role: TypecRole) -> u64 {
+    UCSI_SET_PDR
+        | crate::ucsi_altmodes::ucsi_connector_number(number)
+        | (match role {
+            TypecRole::Sink => 0,
+            TypecRole::Source => 1,
+        } << 23)
+        | UCSI_SET_PDR_ACCEPT_ROLE_SWAPS
+}
+
+/// `ucsi_pr_swap` for a UCSI port: `-ENOTCONN` without a partner,
+/// success when the connector already holds `role`, else SET_PDR
+/// through the PPM's command path. Mirrors [`ucsi_dr_set`],
+/// including its LINUX-GAP: the command is sent, not awaited to
+/// swap completion; the class power role follows when the PPM
+/// reports the change.
+pub(crate) fn ucsi_pr_set(ppm: alloc::string::String, number: u8) -> PowerRoleSetFn {
+    Arc::new(move |role: TypecRole| {
+        let ppm = ppm.clone();
+        let swap: RoleOpFuture = alloc::boxed::Box::pin(async move {
+            let current = crate::ucsi::connectors()
+                .into_iter()
+                .find(|c| c.ppm == ppm && c.number == number);
+            let Some(current) = current.filter(|c| c.available && c.connected) else {
+                return Err(ENOTCONN);
+            };
+            if current.source == (role == TypecRole::Source) {
+                return Ok(());
+            }
+            crate::ucsi_altmodes::ucsi_send_command(&ppm, ucsi_cmd_set_pdr(number, role), &mut [])
+                .await
+                .map(|_| ())
+        });
+        swap
+    })
+}
+
 /// A new UCSI connector's firmware node and port capability, before it
 /// registers and its first state lands (`ucsi_register_port` up to
 /// `typec_register_port`), with `ucsi_dr_swap` as its `dr_set` so a
@@ -139,6 +185,7 @@ pub(crate) fn ucsi_connector_created(typec: &TypecConnector, connector: &Connect
     ));
     typec.set_capability(crate::typec_devices::ucsi_port_capability(connector));
     typec.set_dr_set(Some(ucsi_dr_set(connector.ppm.clone(), connector.number)));
+    typec.set_pr_set(Some(ucsi_pr_set(connector.ppm.clone(), connector.number)));
 }
 
 /// Drive the connector's USB role switch from a published UCSI state:
