@@ -1,0 +1,718 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
+//! Smokes for the MTD core. Expectations come from the Linux
+//! behaviour each module cites (`mtdcore.c` checks, `mtdpart.c`
+//! `allocate_partition()` rules, `cmdlinepart.c` grammar,
+//! `ofpart_core.c` layouts). Every smoke snapshots the registry and
+//! restores it, so devices a boot path registered survive.
+
+use alloc::string::String;
+use alloc::sync::Arc;
+use alloc::vec;
+use alloc::vec::Vec;
+use core::sync::atomic::{AtomicU32, Ordering};
+
+use narf_bus::of_cpu::FdtBuilder;
+use narf_kernel_test::{kernel_test_in, kt_assert, kt_assert_eq, TestResult};
+use narf_lib::sync::IrqSafeSpinLock;
+
+use crate::cmdlinepart::{self, CmdlineError};
+use crate::partitions::{
+    self, MtdPartition, ParserData, MTDPART_OFS_APPEND, MTDPART_OFS_NXTBLK, MTDPART_OFS_RETAIN,
+    MTDPART_SIZ_FULL,
+};
+use crate::registry::{self, MtdUser};
+use crate::{
+    mtdram, EccReport, EraseRegion, MtdError, MtdGeometry, MtdInfo, MtdOps, MtdType, OobMode,
+    OobReadOps, MTD_CAP_NANDFLASH, MTD_POWERUP_LOCK, MTD_WRITEABLE,
+};
+
+struct RegistryGuard(Option<registry::Snapshot>);
+
+impl RegistryGuard {
+    fn new() -> Self {
+        let snap = registry::__snapshot_for_test();
+        registry::__reset_for_test();
+        Self(Some(snap))
+    }
+}
+
+impl Drop for RegistryGuard {
+    fn drop(&mut self) {
+        if let Some(s) = self.0.take() {
+            registry::__restore_for_test(s);
+        }
+    }
+}
+
+/// NOR with honest semantics: program ANDs, erase resets whole
+/// blocks to 0xff and refuses unaligned ranges; one block can be set
+/// to fail erase.
+#[derive(Debug)]
+struct NorFake {
+    data: IrqSafeSpinLock<Vec<u8>>,
+    erasesize: u32,
+    bad_erase_at: Option<u64>,
+}
+
+impl NorFake {
+    fn new(size: usize, erasesize: u32) -> Self {
+        Self {
+            data: IrqSafeSpinLock::new(vec![0xff; size]),
+            erasesize,
+            bad_erase_at: None,
+        }
+    }
+}
+
+impl MtdOps for NorFake {
+    fn read(&self, from: u64, buf: &mut [u8]) -> Result<EccReport, MtdError> {
+        let d = self.data.lock();
+        let f = from as usize;
+        buf.copy_from_slice(d.get(f..f + buf.len()).ok_or(MtdError::Invalid)?);
+        Ok(EccReport::default())
+    }
+    fn write(&self, to: u64, buf: &[u8]) -> Result<(), MtdError> {
+        let mut d = self.data.lock();
+        let t = to as usize;
+        for (dst, src) in d
+            .get_mut(t..t + buf.len())
+            .ok_or(MtdError::Invalid)?
+            .iter_mut()
+            .zip(buf)
+        {
+            *dst &= *src;
+        }
+        Ok(())
+    }
+    fn erase(&self, addr: u64, len: u64) -> Result<(), MtdError> {
+        let es = self.erasesize as u64;
+        if addr % es != 0 || len % es != 0 {
+            return Err(MtdError::Invalid);
+        }
+        let mut blk = addr;
+        while blk < addr + len {
+            if Some(blk) == self.bad_erase_at {
+                return Err(MtdError::EraseFailed { fail_addr: blk });
+            }
+            let mut d = self.data.lock();
+            d[blk as usize..(blk + es) as usize].fill(0xff);
+            blk += es;
+        }
+        Ok(())
+    }
+}
+
+fn nor(name: &str, size: u64, erasesize: u32) -> Arc<MtdInfo> {
+    MtdInfo::new_master(
+        name,
+        MtdGeometry::nor(size, erasesize),
+        Arc::new(NorFake::new(size as usize, erasesize)),
+    )
+    .expect("valid NOR geometry")
+}
+
+// ── Registry ────────────────────────────────────────────────────────
+
+static ADDS: AtomicU32 = AtomicU32::new(0);
+static REMOVES: AtomicU32 = AtomicU32::new(0);
+
+fn count_add(_: &Arc<MtdInfo>) {
+    ADDS.fetch_add(1, Ordering::Relaxed);
+}
+fn count_remove(_: &Arc<MtdInfo>) {
+    REMOVES.fetch_add(1, Ordering::Relaxed);
+}
+
+fn smoke_mtd_registry_numbers_like_idr_and_notifies_users() -> TestResult {
+    let _g = RegistryGuard::new();
+    ADDS.store(0, Ordering::Relaxed);
+    REMOVES.store(0, Ordering::Relaxed);
+    let a = nor("a", 64 * 1024, 4096);
+    let b = nor("b", 64 * 1024, 4096);
+    let c = nor("c", 64 * 1024, 4096);
+    kt_assert_eq!(registry::add_device(&a), Ok(0));
+    // A user sees devices already present.
+    registry::register_user(MtdUser {
+        name: "test-counter",
+        add: count_add,
+        remove: count_remove,
+    });
+    kt_assert_eq!(ADDS.load(Ordering::Relaxed), 1);
+    kt_assert_eq!(registry::add_device(&b), Ok(1));
+    kt_assert_eq!(ADDS.load(Ordering::Relaxed), 2);
+    // The same record twice is refused.
+    kt_assert_eq!(registry::add_device(&b), Err(MtdError::Busy));
+    kt_assert_eq!(registry::del_device(&a), Ok(()));
+    kt_assert_eq!(REMOVES.load(Ordering::Relaxed), 1);
+    kt_assert_eq!(a.index(), -1);
+    // Lowest free index is reused: c becomes mtd0.
+    kt_assert_eq!(registry::add_device(&c), Ok(0));
+    kt_assert!(registry::get(0).is_some_and(|d| Arc::ptr_eq(&d, &c)));
+    kt_assert!(registry::get_by_name("b").is_some_and(|d| d.index() == 1));
+    kt_assert_eq!(registry::count(), 2);
+    registry::unregister_user("test-counter");
+    // Unregistering reports every present device as removed.
+    kt_assert_eq!(REMOVES.load(Ordering::Relaxed), 3);
+    TestResult::Pass
+}
+kernel_test_in!(
+    "drivers/storage/mtd",
+    smoke_mtd_registry_numbers_like_idr_and_notifies_users
+);
+
+// ── Core checks ─────────────────────────────────────────────────────
+
+fn smoke_mtd_core_checks_bounds_readonly_and_alignment() -> TestResult {
+    let _g = RegistryGuard::new();
+    let dev = nor("nor0", 64 * 1024, 4096);
+    let mut buf = [0u8; 16];
+    // Bounds: a read ending exactly at the end is fine, one byte
+    // more is -EINVAL.
+    kt_assert!(dev.read(64 * 1024 - 16, &mut buf).is_ok());
+    kt_assert_eq!(dev.read(64 * 1024 - 15, &mut buf), Err(MtdError::Invalid));
+    kt_assert_eq!(dev.read(u64::MAX, &mut buf), Err(MtdError::Invalid));
+    // NOR program ANDs.
+    kt_assert_eq!(dev.write(0, &[0x3c]), Ok(1));
+    kt_assert_eq!(dev.write(0, &[0xc3]), Ok(1));
+    kt_assert!(dev.read(0, &mut buf[..1]).is_ok());
+    kt_assert_eq!(buf[0], 0x00);
+    // Erase: -EINVAL past the end, the driver refuses misalignment,
+    // len 0 is a no-op.
+    kt_assert_eq!(dev.erase(64 * 1024, 4096), Err(MtdError::Invalid));
+    kt_assert_eq!(dev.erase(16, 4096), Err(MtdError::Invalid));
+    kt_assert_eq!(dev.erase(0, 0), Ok(()));
+    kt_assert_eq!(dev.erase(0, 4096), Ok(()));
+    kt_assert!(dev.read(0, &mut buf[..1]).is_ok());
+    kt_assert_eq!(buf[0], 0xff);
+    // Locking is optional: -EOPNOTSUPP from a driver without it.
+    kt_assert_eq!(dev.lock(0, 4096), Err(MtdError::NotSupported));
+    kt_assert_eq!(dev.block_isbad(0), Ok(false));
+    kt_assert_eq!(dev.block_markbad(0), Err(MtdError::NotSupported));
+    kt_assert_eq!(dev.block_isbad(64 * 1024), Err(MtdError::Invalid));
+    TestResult::Pass
+}
+kernel_test_in!(
+    "drivers/storage/mtd",
+    smoke_mtd_core_checks_bounds_readonly_and_alignment
+);
+
+fn smoke_mtd_core_refuses_bad_master_geometry() -> TestResult {
+    let ops: Arc<dyn MtdOps> = Arc::new(NorFake::new(8192, 4096));
+    let mut g = MtdGeometry::nor(8192, 4096);
+    g.writesize = 0;
+    kt_assert!(MtdInfo::new_master("x", g, ops.clone()).is_err());
+    let mut g = MtdGeometry::nor(8192, 0);
+    g.flags = MTD_WRITEABLE; // erase size 0 without MTD_NO_ERASE
+    kt_assert!(MtdInfo::new_master("x", g, ops.clone()).is_err());
+    // Regions must tile the device.
+    let mut g = MtdGeometry::nor(8192, 4096);
+    g.erase_regions = vec![EraseRegion {
+        offset: 0,
+        erasesize: 4096,
+        numblocks: 1,
+    }];
+    kt_assert!(MtdInfo::new_master("x", g, ops).is_err());
+    TestResult::Pass
+}
+kernel_test_in!(
+    "drivers/storage/mtd",
+    smoke_mtd_core_refuses_bad_master_geometry
+);
+
+/// NAND-shaped fake: 2 KiB pages, 128 KiB blocks, page writes only,
+/// reads report a programmable ECC result, block 1 is bad.
+#[derive(Debug)]
+struct NandFake {
+    data: IrqSafeSpinLock<Vec<u8>>,
+    report: IrqSafeSpinLock<EccReport>,
+    bad: IrqSafeSpinLock<Vec<u64>>,
+}
+
+impl MtdOps for NandFake {
+    fn read(&self, from: u64, buf: &mut [u8]) -> Result<EccReport, MtdError> {
+        let d = self.data.lock();
+        let f = from as usize;
+        buf.copy_from_slice(&d[f..f + buf.len()]);
+        Ok(*self.report.lock())
+    }
+    fn write(&self, to: u64, buf: &[u8]) -> Result<(), MtdError> {
+        let mut d = self.data.lock();
+        let t = to as usize;
+        d[t..t + buf.len()].copy_from_slice(buf);
+        Ok(())
+    }
+    fn erase(&self, _addr: u64, _len: u64) -> Result<(), MtdError> {
+        Ok(())
+    }
+    fn has_bad_blocks(&self) -> bool {
+        true
+    }
+    fn block_isbad(&self, ofs: u64) -> Result<bool, MtdError> {
+        Ok(self.bad.lock().contains(&(ofs & !(128 * 1024 - 1))))
+    }
+    fn block_markbad(&self, ofs: u64) -> Result<(), MtdError> {
+        self.bad.lock().push(ofs & !(128 * 1024 - 1));
+        Ok(())
+    }
+}
+
+fn nand(name: &str) -> (Arc<MtdInfo>, Arc<NandFake>) {
+    let size = 8 * 128 * 1024u64;
+    let ops = Arc::new(NandFake {
+        data: IrqSafeSpinLock::new(vec![0xff; size as usize]),
+        report: IrqSafeSpinLock::new(EccReport::default()),
+        bad: IrqSafeSpinLock::new(vec![128 * 1024]),
+    });
+    let g = MtdGeometry {
+        mtd_type: MtdType::NandFlash,
+        flags: MTD_CAP_NANDFLASH,
+        size,
+        erasesize: 128 * 1024,
+        writesize: 2048,
+        writebufsize: 0,
+        oobsize: 64,
+        oobavail: 24,
+        erase_regions: Vec::new(),
+        ecc_strength: 8,
+        ecc_step_size: 512,
+        bitflip_threshold: 6,
+    };
+    let dev = MtdInfo::new_master(name, g, ops.clone()).expect("valid NAND geometry");
+    (dev, ops)
+}
+
+fn smoke_mtd_core_ecc_status_and_stats_follow_mtdcore() -> TestResult {
+    let _g = RegistryGuard::new();
+    let (dev, ops) = nand("nand0");
+    // Page writes only: unaligned is -EINVAL.
+    kt_assert_eq!(dev.write(1, &[0u8; 2048]), Err(MtdError::Invalid));
+    kt_assert_eq!(dev.write(0, &[0u8; 100]), Err(MtdError::Invalid));
+    kt_assert_eq!(dev.write(2048, &[0x5a; 2048]), Ok(2048));
+    let parts = partitions::add_partitions(&dev, &[MtdPartition::new("p", 0, MTDPART_SIZ_FULL)]);
+    let Ok(parts) = parts else {
+        return TestResult::Fail("partition add failed");
+    };
+    let part = &parts[0];
+    let mut buf = [0u8; 2048];
+    // Below the threshold: clean.
+    *ops.report.lock() = EccReport {
+        max_bitflips: 5,
+        corrected: 5,
+        failed: 0,
+    };
+    let st = part.read(2048, &mut buf);
+    kt_assert!(st.is_ok_and(|s| !s.needs_scrub && s.max_bitflips == 5));
+    kt_assert_eq!(buf[0], 0x5a);
+    // At the threshold: -EUCLEAN equivalent, data still valid.
+    *ops.report.lock() = EccReport {
+        max_bitflips: 6,
+        corrected: 6,
+        failed: 0,
+    };
+    kt_assert!(part.read(2048, &mut buf).is_ok_and(|s| s.needs_scrub));
+    // Uncorrectable: -EBADMSG after the data was transferred.
+    buf.fill(0);
+    *ops.report.lock() = EccReport {
+        max_bitflips: 0,
+        corrected: 0,
+        failed: 1,
+    };
+    kt_assert_eq!(part.read(2048, &mut buf), Err(MtdError::EccFailed));
+    kt_assert_eq!(buf[0], 0x5a);
+    // Statistics land on the partition and its master.
+    kt_assert_eq!(part.ecc_stats().corrected, 11);
+    kt_assert_eq!(part.ecc_stats().failed, 1);
+    kt_assert_eq!(dev.ecc_stats().corrected, 11);
+    // The bad block scan at partition creation counted block 1.
+    kt_assert_eq!(part.ecc_stats().badblocks, 1);
+    kt_assert_eq!(part.block_isbad(128 * 1024), Ok(true));
+    kt_assert_eq!(part.block_markbad(2 * 128 * 1024), Ok(()));
+    kt_assert_eq!(part.ecc_stats().badblocks, 2);
+    // A data-only OOB read falls back on the plain read hook.
+    *ops.report.lock() = EccReport::default();
+    let mut ops_rd = OobReadOps {
+        mode: OobMode::Place,
+        data: Some(&mut buf[..]),
+        oob: None,
+        ooboffs: 0,
+        retlen: 0,
+        oobretlen: 0,
+    };
+    kt_assert!(part.read_oob(2048, &mut ops_rd).is_ok());
+    kt_assert_eq!(ops_rd.retlen, 2048);
+    // OOB beyond the device's OOB area is -EINVAL before any driver
+    // call; an in-range OOB read reaches the driver (-EOPNOTSUPP).
+    let mut oob = [0u8; 8];
+    let mut ops_oob = OobReadOps {
+        mode: OobMode::Auto,
+        data: None,
+        oob: Some(&mut oob[..]),
+        ooboffs: 24,
+        retlen: 0,
+        oobretlen: 0,
+    };
+    kt_assert_eq!(part.read_oob(0, &mut ops_oob), Err(MtdError::Invalid));
+    ops_oob.ooboffs = 0;
+    kt_assert_eq!(part.read_oob(0, &mut ops_oob), Err(MtdError::NotSupported));
+    TestResult::Pass
+}
+kernel_test_in!(
+    "drivers/storage/mtd",
+    smoke_mtd_core_ecc_status_and_stats_follow_mtdcore
+);
+
+// ── Partitions ──────────────────────────────────────────────────────
+
+fn smoke_mtd_partitions_follow_allocate_partition_rules() -> TestResult {
+    let _g = RegistryGuard::new();
+    let base = nor("base", 64 * 1024, 4096);
+    let parts = [
+        MtdPartition::new("boot", 0, 8192).read_only(),
+        MtdPartition::new("env", MTDPART_OFS_APPEND, 4096),
+        // Misaligned start: forced read-only.
+        MtdPartition::new("odd", 12 * 1024 + 512, 4096),
+        // Next erase block after "odd" (ends at 0x4200 -> 0x5000).
+        MtdPartition::new("nxt", MTDPART_OFS_NXTBLK, 8192),
+        // Retain 16 KiB at the end: 0x7000 .. 0xc000.
+        MtdPartition::new("ret", MTDPART_OFS_RETAIN, 16 * 1024),
+        // Runs past the end: truncated to 0xc000 .. 0x10000.
+        MtdPartition::new("tail", 48 * 1024, 64 * 1024),
+        // Starts past the end: kept, size 0, for stable numbering.
+        MtdPartition::new("gone", 128 * 1024, 4096),
+    ];
+    let Ok(added) = partitions::add_partitions(&base, &parts) else {
+        return TestResult::Fail("add_partitions failed");
+    };
+    kt_assert_eq!(added.len(), 7);
+    let geo: Vec<(u64, u64, bool)> = added
+        .iter()
+        .map(|d| (d.offset_in_parent(), d.size(), d.is_writeable()))
+        .collect();
+    kt_assert_eq!(geo[0], (0, 8192, false));
+    kt_assert_eq!(geo[1], (8192, 4096, true));
+    kt_assert_eq!(geo[2], (12 * 1024 + 512, 4096, false));
+    kt_assert_eq!(geo[3], (20 * 1024, 8192, true));
+    kt_assert_eq!(geo[4], (28 * 1024, 20 * 1024, true));
+    kt_assert_eq!(geo[5], (48 * 1024, 16 * 1024, true));
+    kt_assert_eq!(geo[6], (0, 0, true));
+    // Indices follow table order.
+    kt_assert_eq!(added[3].index(), 3);
+    // I/O lands at the partition offset; erase failures are
+    // reported relative to the partition.
+    let env = &added[1];
+    kt_assert_eq!(env.write(0, &[0xa5]), Ok(1));
+    let mut b = [0u8; 1];
+    kt_assert!(base.read(8192, &mut b).is_ok());
+    kt_assert_eq!(b[0], 0xa5);
+    kt_assert_eq!(added[0].write(0, &[0]), Err(MtdError::ReadOnly));
+    kt_assert_eq!(added[0].erase(0, 4096), Err(MtdError::ReadOnly));
+    kt_assert_eq!(env.read(4096, &mut b), Err(MtdError::Invalid));
+    // Removing the master's partitions frees every index.
+    kt_assert_eq!(partitions::del_partitions(&base), 7);
+    kt_assert_eq!(registry::count(), 0);
+    TestResult::Pass
+}
+kernel_test_in!(
+    "drivers/storage/mtd",
+    smoke_mtd_partitions_follow_allocate_partition_rules
+);
+
+fn smoke_mtd_partition_erase_failure_and_regions() -> TestResult {
+    let _g = RegistryGuard::new();
+    // Boot-block NOR: 8 x 8 KiB, then 3 x 64 KiB (256 KiB).
+    let size = 8 * 8192 + 3 * 65536;
+    let ops = Arc::new(NorFake {
+        data: IrqSafeSpinLock::new(vec![0xff; size]),
+        erasesize: 8192,
+        bad_erase_at: Some(3 * 65536),
+    });
+    let mut g = MtdGeometry::nor(size as u64, 65536);
+    g.erase_regions = vec![
+        EraseRegion {
+            offset: 0,
+            erasesize: 8192,
+            numblocks: 8,
+        },
+        EraseRegion {
+            offset: 65536,
+            erasesize: 65536,
+            numblocks: 3,
+        },
+    ];
+    let Ok(base) = MtdInfo::new_master("bb", g, ops) else {
+        return TestResult::Fail("region geometry refused");
+    };
+    kt_assert_eq!(base.master_erasesize_at(8192), 8192);
+    kt_assert_eq!(base.master_erasesize_at(65536), 65536);
+    kt_assert_eq!(base.check_erase_alignment(8192, 8192), Ok(()));
+    kt_assert_eq!(
+        base.check_erase_alignment(65536, 8192),
+        Err(MtdError::Invalid)
+    );
+    kt_assert_eq!(base.check_erase_alignment(65536, 65536), Ok(()));
+    let Ok(added) = partitions::add_partitions(
+        &base,
+        &[
+            MtdPartition::new("small", 0, 16384),
+            MtdPartition::new("span", 16384, 2 * 65536 - 16384),
+            MtdPartition::new("big", MTDPART_OFS_APPEND, MTDPART_SIZ_FULL),
+        ],
+    ) else {
+        return TestResult::Fail("add_partitions failed");
+    };
+    // Erase size: the biggest region the partition overlaps.
+    kt_assert_eq!(added[0].erasesize(), 8192);
+    kt_assert_eq!(added[1].erasesize(), 65536);
+    // "span" reaches the 64 KiB region but starts at 16 KiB, which
+    // is not a 64 KiB boundary: read-only, as in Linux.
+    kt_assert!(!added[1].is_writeable());
+    // "big" is the last two 64 KiB blocks (128 KiB .. 256 KiB).
+    kt_assert_eq!(
+        (added[2].offset_in_parent(), added[2].size()),
+        (2 * 65536, 2 * 65536)
+    );
+    kt_assert!(added[2].is_writeable());
+    // The block failing erase at master 192 KiB is 64 KiB into "big".
+    kt_assert_eq!(
+        added[2].erase(0, 2 * 65536),
+        Err(MtdError::EraseFailed { fail_addr: 65536 })
+    );
+    TestResult::Pass
+}
+kernel_test_in!(
+    "drivers/storage/mtd",
+    smoke_mtd_partition_erase_failure_and_regions
+);
+
+// ── cmdlinepart ─────────────────────────────────────────────────────
+
+fn smoke_mtd_cmdlinepart_grammar() -> TestResult {
+    kt_assert_eq!(cmdlinepart::memparse("256k(x)"), (256 * 1024, "(x)"));
+    kt_assert_eq!(cmdlinepart::memparse("0x100M@"), (0x100 << 20, "@"));
+    kt_assert_eq!(cmdlinepart::memparse("010"), (8, ""));
+    kt_assert_eq!(cmdlinepart::memparse("1G"), (1 << 30, ""));
+    let Ok(defs) = cmdlinepart::parse("edb7312-nor:256k(ARMboot)ro,-(root);edb7312-nand:-(home)")
+    else {
+        return TestResult::Fail("Linux doc example refused");
+    };
+    kt_assert_eq!(defs.len(), 2);
+    kt_assert_eq!(defs[0].mtd_id.as_str(), "edb7312-nor");
+    kt_assert_eq!(defs[0].parts[0].name.as_str(), "ARMboot");
+    kt_assert_eq!(defs[0].parts[0].mask_flags, MTD_WRITEABLE);
+    kt_assert_eq!(defs[0].parts[1].size, cmdlinepart::SIZE_REMAINING);
+    kt_assert_eq!(defs[1].parts[0].name.as_str(), "home");
+    // An id containing ':' and a name containing ':' and ';'.
+    let Ok(defs) = cmdlinepart::parse("spi0.0:x:1M(a:b;c)lk,1M@3M") else {
+        return TestResult::Fail("id with ':' refused");
+    };
+    kt_assert_eq!(defs[0].mtd_id.as_str(), "spi0.0:x");
+    kt_assert_eq!(defs[0].parts[0].name.as_str(), "a:b;c");
+    kt_assert_eq!(defs[0].parts[0].mask_flags, MTD_POWERUP_LOCK);
+    kt_assert_eq!(defs[0].parts[1].name.as_str(), "Partition_001");
+    kt_assert_eq!(defs[0].parts[1].offset, 3 << 20);
+    // Errors.
+    kt_assert_eq!(cmdlinepart::parse("nomtdid"), Err(CmdlineError::NoMtdId));
+    kt_assert_eq!(cmdlinepart::parse("d:0(x)"), Err(CmdlineError::ZeroSize));
+    kt_assert_eq!(
+        cmdlinepart::parse("d:1M(x"),
+        Err(CmdlineError::UnclosedName)
+    );
+    kt_assert_eq!(
+        cmdlinepart::parse("d:-,1M"),
+        Err(CmdlineError::PartAfterFillUp)
+    );
+    kt_assert_eq!(
+        cmdlinepart::parse("d:1M(x)q"),
+        Err(CmdlineError::BadCharacter)
+    );
+    TestResult::Pass
+}
+kernel_test_in!("drivers/storage/mtd", smoke_mtd_cmdlinepart_grammar);
+
+fn smoke_mtd_cmdlinepart_resolve_fits_the_device() -> TestResult {
+    let Ok(defs) = cmdlinepart::parse("f:1M(a),1M(b),-(c);g:1M;f:64k(x),8M(y),1M(z)") else {
+        return TestResult::Fail("parse failed");
+    };
+    // The later definition of "f" wins; y truncates at 2 MiB and z,
+    // left with 0 bytes, is skipped.
+    let Some(parts) = cmdlinepart::resolve(&defs, "f", 2 << 20) else {
+        return TestResult::Fail("no definition for f");
+    };
+    kt_assert_eq!(parts.len(), 2);
+    kt_assert_eq!(parts[0].name.as_str(), "x");
+    kt_assert_eq!(
+        (parts[1].offset, parts[1].size),
+        (64 * 1024, (2 << 20) - 64 * 1024)
+    );
+    kt_assert!(cmdlinepart::resolve(&defs, "nothere", 1 << 20).is_none());
+    TestResult::Pass
+}
+kernel_test_in!(
+    "drivers/storage/mtd",
+    smoke_mtd_cmdlinepart_resolve_fits_the_device
+);
+
+// ── ofpart ──────────────────────────────────────────────────────────
+
+fn flash_blob(dedicated_compat: Option<&str>) -> Vec<u8> {
+    let mut b = FdtBuilder::new();
+    b.cells("#address-cells", &[1]).cells("#size-cells", &[1]);
+    b.begin("flash@0")
+        .string("compatible", "cfi-flash")
+        .cells("reg", &[0, 0x0100_0000])
+        .cells("#address-cells", &[1])
+        .cells("#size-cells", &[1]);
+    match dedicated_compat {
+        Some(compat) => {
+            b.begin("partitions")
+                .string("compatible", compat)
+                .cells("#address-cells", &[1])
+                .cells("#size-cells", &[1]);
+            b.begin("partition@0")
+                .string("label", "u-boot")
+                .cells("reg", &[0, 0x40000])
+                .prop("read-only", &[])
+                .end();
+            b.begin("partition@40000")
+                .cells("reg", &[0x40000, 0x20000])
+                .prop("lock", &[])
+                .end();
+            b.end();
+        }
+        None => {
+            b.begin("legacy@0").cells("reg", &[0, 0x10000]).end();
+            // A child with a compatible is a device, not a partition.
+            b.begin("nvmem@10000")
+                .string("compatible", "fixed-layout")
+                .cells("reg", &[0x10000, 0x10000])
+                .end();
+            b.begin("noreg@20000").end();
+        }
+    }
+    b.end();
+    b.finish()
+}
+
+fn smoke_mtd_ofpart_fixed_partitions_and_legacy_layout() -> TestResult {
+    let blob = flash_blob(Some("fixed-partitions"));
+    let Ok(parts) = crate::ofpart::parse(&blob, "/flash@0") else {
+        return TestResult::Fail("fixed-partitions refused");
+    };
+    kt_assert_eq!(parts.len(), 2);
+    kt_assert_eq!(parts[0].name.as_str(), "u-boot");
+    kt_assert_eq!((parts[0].offset, parts[0].size), (0, 0x40000));
+    kt_assert_eq!(parts[0].mask_flags, MTD_WRITEABLE);
+    // Unlabelled: the node name without its unit address.
+    kt_assert_eq!(parts[1].name.as_str(), "partition");
+    kt_assert_eq!(parts[1].mask_flags, MTD_POWERUP_LOCK);
+    // A `partitions` node for another parser yields nothing.
+    let blob = flash_blob(Some("brcm,trx"));
+    kt_assert!(crate::ofpart::parse(&blob, "/flash@0").is_ok_and(|p| p.is_empty()));
+    // Legacy: direct children without compatible, no-reg skipped.
+    let blob = flash_blob(None);
+    let Ok(parts) = crate::ofpart::parse(&blob, "/flash@0") else {
+        return TestResult::Fail("legacy layout refused");
+    };
+    kt_assert_eq!(parts.len(), 1);
+    kt_assert_eq!(parts[0].name.as_str(), "legacy");
+    // Unknown node: nothing.
+    kt_assert!(crate::ofpart::parse(&blob, "/flash@1").is_ok_and(|p| p.is_empty()));
+    TestResult::Pass
+}
+kernel_test_in!(
+    "drivers/storage/mtd",
+    smoke_mtd_ofpart_fixed_partitions_and_legacy_layout
+);
+
+fn smoke_mtd_ofpart_dedicated_partition_without_reg_fails() -> TestResult {
+    let mut b = FdtBuilder::new();
+    b.begin("flash@0")
+        .cells("#address-cells", &[1])
+        .cells("#size-cells", &[1]);
+    b.begin("partitions")
+        .string("compatible", "fixed-partitions")
+        .cells("#address-cells", &[1])
+        .cells("#size-cells", &[1]);
+    b.begin("partition@0").string("label", "x").end();
+    b.end();
+    b.end();
+    let blob = b.finish();
+    kt_assert_eq!(
+        crate::ofpart::parse(&blob, "/flash@0"),
+        Err(MtdError::Invalid)
+    );
+    TestResult::Pass
+}
+kernel_test_in!(
+    "drivers/storage/mtd",
+    smoke_mtd_ofpart_dedicated_partition_without_reg_fails
+);
+
+// ── mtd_device_parse_register + mtdram ─────────────────────────────
+
+fn smoke_mtd_device_parse_register_order_and_mtdram() -> TestResult {
+    let _g = RegistryGuard::new();
+    let blob = flash_blob(Some("fixed-partitions"));
+    // mtdram's semantics: plain copy writes, block-aligned erase.
+    let Ok(ram) = mtdram::new_device("ram0", 1 << 20, 64 * 1024) else {
+        return TestResult::Fail("mtdram refused");
+    };
+    kt_assert_eq!(ram.mtd_type(), MtdType::Ram);
+    kt_assert_eq!(ram.write(0, &[0x00, 0x00]), Ok(2));
+    kt_assert_eq!(ram.write(0, &[0x12, 0x34]), Ok(2));
+    let mut b = [0u8; 2];
+    kt_assert!(ram.read(0, &mut b).is_ok());
+    kt_assert_eq!(b, [0x12, 0x34]);
+    kt_assert_eq!(ram.erase(4096, 64 * 1024), Err(MtdError::Invalid));
+    // cmdlinepart is tried before ofpart.
+    let data = ParserData {
+        of_node: Some((&blob, "/flash@0")),
+        mtdparts: Some("ram0:512k(first),-(rest)"),
+    };
+    let Ok(devs) = partitions::device_parse_register(&ram, None, &data, &[]) else {
+        return TestResult::Fail("device_parse_register failed");
+    };
+    kt_assert_eq!(devs.len(), 2);
+    kt_assert_eq!(devs[0].name(), "first");
+    // A partitioned master is not itself registered.
+    kt_assert_eq!(ram.index(), -1);
+    kt_assert_eq!(partitions::device_unregister(&ram), Ok(()));
+    kt_assert_eq!(registry::count(), 0);
+    // No cmdline match: ofpart's table.
+    let data = ParserData {
+        of_node: Some((&blob, "/flash@0")),
+        mtdparts: Some("other:1M"),
+    };
+    let Ok(devs) = partitions::device_parse_register(&ram, None, &data, &[]) else {
+        return TestResult::Fail("ofpart registration failed");
+    };
+    kt_assert_eq!(devs[0].name(), "u-boot");
+    kt_assert!(!devs[0].is_writeable());
+    let _ = partitions::device_unregister(&ram);
+    // Neither: the driver's fallback table, then the bare master.
+    let data = ParserData {
+        of_node: None,
+        mtdparts: Some(""),
+    };
+    let fallback = [MtdPartition::new("fb", 0, MTDPART_SIZ_FULL)];
+    let Ok(devs) = partitions::device_parse_register(&ram, None, &data, &fallback) else {
+        return TestResult::Fail("fallback registration failed");
+    };
+    kt_assert_eq!(devs[0].name(), "fb");
+    let _ = partitions::device_unregister(&ram);
+    let Ok(devs) = partitions::device_parse_register(&ram, None, &data, &[]) else {
+        return TestResult::Fail("bare master registration failed");
+    };
+    kt_assert!(Arc::ptr_eq(&devs[0], &ram));
+    kt_assert_eq!(ram.index(), 0);
+    kt_assert_eq!(partitions::device_unregister(&ram), Ok(()));
+    let _: String = partitions::describe(&ram);
+    TestResult::Pass
+}
+kernel_test_in!(
+    "drivers/storage/mtd",
+    smoke_mtd_device_parse_register_order_and_mtdram
+);

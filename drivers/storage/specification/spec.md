@@ -68,9 +68,37 @@ All driver code is derived strictly from the references below.
   March 2020.
   <https://www.jedec.org/standards-documents/docs/jesd220d>
 
+### MTD (`mtd`)
+
+- **Linux `drivers/mtd/`** (v7.4-rc7), GPL-2.0-or-later: the `mtd`
+  crate is a credited derived work of `mtdcore.c`, `mtdpart.c`,
+  `parsers/cmdlinepart.c`, `parsers/ofpart_core.c`,
+  `devices/mtdram.c`, `include/linux/mtd/mtd.h` and
+  `include/uapi/mtd/mtd-abi.h` (per-file credit headers). The
+  "no GPL source" note above covers the other drivers only.
+- **Devicetree `mtd/partitions/fixed-partitions.yaml`** binding.
+
 ## Scope
 
 ### Landed
+- **MTD core** (`mtd`): the `mtd_info` model (`MtdInfo` over a
+  driver's `MtdOps`: read with ECC report, write, erase, OOB, bad
+  blocks, lock/unlock, sync) with `mtdcore.c`'s bounds, read-only,
+  write-alignment and ECC rules (`-EUCLEAN` at `bitflip_threshold`
+  becomes `ReadStatus::needs_scrub`, `-EBADMSG` after the data
+  copy, ECC statistics counted up the partition chain); a registry
+  numbering devices like `mtd_idr` (lowest free index, 128 max) with
+  `register_mtd_user` add/remove notifiers; partitions with
+  `allocate_partition()`'s rules (`MTDPART_OFS_APPEND` / `NXTBLK` /
+  `RETAIN`, `SIZ_FULL`, truncation, out-of-reach records kept for
+  numbering, erase size from overlapped erase regions, forced
+  read-only on unaligned bounds, bad block scan); `mtdparts=`
+  (`cmdlinepart`, ids and names containing `:`, last definition
+  wins) and DT `fixed-partitions` / legacy child nodes (`ofpart`);
+  `mtd_device_parse_register()` (cmdlinepart, then ofpart, then the
+  driver's table, then the bare device); and the `mtdram` RAM test
+  device. No consumer interface yet: `/dev/mtdN`, `/proc/mtd`,
+  `/sys/class/mtd`, `mtdblock` and flash drivers come separately.
 - **AHCI** (`ahci`): binds `8086:2922` / `8086:3a22` by ID and every
   `01:06:01` controller by class (Linux's generic `ahci_pci_tbl` entry; e.g.
   AMD 600-series `1022:43f6`, which Linux drives as `board_ahci` with no
@@ -214,3 +242,8 @@ All driver code is derived strictly from the references below.
   authenticated device-configuration accesses (0x0006/0x0007,
   §6.6.22.4.5/§6.6.22.4.6) — the single-frame protocol is landed;
   these are extensions, not the protocol itself.
+- MTD: character devices and `/proc/mtd` / `/sys/class/mtd`,
+  `mtdblock`, flash drivers (CFI NOR, SPI-NOR, raw NAND, SPI-NAND),
+  software ECC (Hamming, BCH), BBT, SLC-on-MLC emulation, UBI /
+  UBIFS / JFFS2, other partition parsers (RedBoot, AFS, TRX, ...)
+  and the NVMEM provider. Each comes as its own change.

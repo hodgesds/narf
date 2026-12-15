@@ -34,6 +34,9 @@ pub use narf_drivers_storage_smartpqi::smartpqi;
 #[cfg(feature = "vmd")]
 pub use narf_drivers_storage_vmd::vmd;
 
+/// Memory Technology Device core (`drivers/mtd/` in Linux).
+pub use narf_drivers_storage_mtd as mtd;
+
 // Shared SD/MMC/UFS helpers (emmc, sd_proto, ufs, req_gate) live in core.
 pub use narf_drivers_storage_core::*;
 

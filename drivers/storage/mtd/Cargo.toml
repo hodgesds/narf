@@ -1,0 +1,34 @@
+# MTD (memory technology device) core for raw flash: the Linux
+# drivers/mtd core model — device record, operations, numbered
+# registry with user notifiers, partitions and the cmdlinepart /
+# ofpart partition parsers, plus the mtdram RAM test device.
+# Leaf crate in the storage family: flash bindings (CFI NOR,
+# SPI-NOR, NAND) depend on it, never on the facade (no cycle),
+# mirroring narf-drivers-storage-core.
+[package]
+name         = "narf-drivers-storage-mtd"
+description  = "MTD core: raw-flash devices, registry, partitions (cmdlinepart, fixed-partitions) and mtdram."
+version.workspace      = true
+edition.workspace      = true
+rust-version.workspace = true
+license.workspace      = true
+repository.workspace   = true
+
+[lib]
+name = "narf_drivers_storage_mtd"
+path = "src/lib.rs"
+
+[dependencies]
+narf-lib          = { path = "../../../lib" }
+narf-boot         = { path = "../../../boot" }
+narf-console      = { path = "../../../console" }
+narf-firmware-fdt = { path = "../../../firmware/fdt" }
+narf-kernel-test  = { path = "../../../verification/kernel-test" }
+# Test-only use: the FdtBuilder fixture writer for the ofpart smokes.
+narf-bus          = { path = "../../../bus" }
+
+[features]
+kernel-test = []
+
+[lints]
+workspace = true

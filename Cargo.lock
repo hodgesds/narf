@@ -2509,6 +2509,7 @@ dependencies = [
  "narf-drivers-storage-core",
  "narf-drivers-storage-megaraid",
  "narf-drivers-storage-mpt3sas",
+ "narf-drivers-storage-mtd",
  "narf-drivers-storage-rtsx",
  "narf-drivers-storage-sdhci",
  "narf-drivers-storage-smartpqi",
@@ -2600,6 +2601,18 @@ dependencies = [
  "narf-memory",
  "narf-scheduler",
  "narf-time",
+]
+
+[[package]]
+name = "narf-drivers-storage-mtd"
+version = "7.0.0"
+dependencies = [
+ "narf-boot",
+ "narf-bus",
+ "narf-console",
+ "narf-firmware-fdt",
+ "narf-kernel-test",
+ "narf-lib",
 ]
 
 [[package]]
