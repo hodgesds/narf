@@ -467,7 +467,7 @@ impl PowerDomain {
     pub const fn old_firmware_index(self) -> Option<u32> {
         match self {
             Self::Usb => Some(OLD_POWER_DOMAIN_USB),
-            Self::V3d => Some(OLD_POWER_DOMAIN_V3d),
+            Self::V3d => Some(OLD_POWER_DOMAIN_V3D),
             _ => None,
         }
     }
