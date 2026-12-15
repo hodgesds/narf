@@ -11,9 +11,29 @@ and the `mtdram` RAM test device; and the user interface of
 and `/sys/class/mtd` (`src/class.rs`); and the `mtdblock` block
 devices with their erase-block write cache (`src/mtdblock.rs`).
 
+The first flash driver lives here too: CFI NOR with the Intel and
+AMD command sets (`src/cfi.rs`, from `chips/cfi_probe.c`,
+`gen_probe.c`, `cfi_cmdset_0001.c` and `cfi_cmdset_0002.c`), the
+`cfi-flash` DT binding (`src/physmap.rs`, from
+`maps/physmap-core.c`) and `mtdconcat.c` (`src/concat.rs`) for
+flash nodes with several banks. SPI NOR is the second
+(`src/spi_nor.rs` and `src/sfdp.rs`, from `spi-nor/core.c` and
+`sfdp.c`), over the 1-1-1 `spi-mem` ops of `src/spi_mem.rs`, which
+also adapts a `narf-drivers-spi` device. Nothing creates SPI flash
+devices from firmware yet; a controller driver calls
+`spi_nor::new_device()`. Raw NAND is the third (`src/rawnand.rs`,
+from `nand/raw/nand_base.c`, `nand_ids.c`, `nand_onfi.c` and the
+memory BBT of `nand_bbt.c`), with software Hamming ECC in
+`src/nand_hamming.rs` (`ecc-sw-hamming.c`); a NAND controller
+implements `NandController::exec_op()` and calls
+`rawnand::new_device()`.
+
 It has no initcalls, so the storage facade always links it: the
 devfs provider and `/proc/mtd` are set up on the first device
-registration. Flash drivers build on it in separate crates.
+registration, and the facade registers the `cfi-flash` DT match when
+it is composed. Other flash drivers build on it in separate crates.
 
 - Spec: [`../specification/spec.md`](../specification/spec.md)
-- Smokes: `src/tests.rs`, subsystem `drivers/storage/mtd`
+- Smokes: `src/tests.rs`, `src/tests_cfi.rs`,
+  `src/tests_spi_nor.rs` and `src/tests_rawnand.rs`, subsystem
+  `drivers/storage/mtd`

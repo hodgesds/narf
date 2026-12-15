@@ -10,28 +10,41 @@
 //!   * `io.weight` (rw) — default per-cgroup weight (1..=10000).
 //!   * `io.max`    (rw) — per-device `rbps/wbps/riops/wiops` limits.
 //!
-//! ## Accounting (REAL)
+//! ## Accounting
 //!
 //! `new_state` lazily installs a fn-pointer hook into `narf-block`
 //! (`install_cgroup_io_hook`, guarded by an `AtomicBool` so it runs
-//! exactly once, no boot wiring needed). The block layer invokes the
-//! hook on every *accounted* submit with `(pid, dev, bytes,
-//! is_write)`; the hook walks `pid`'s cgroup chain via
-//! `with_chain_states(pid, "io", …)` and adds the bytes/ios to each
-//! level's `IoState`, downcasting through `as_any`. So `io.stat`
-//! reflects real charged traffic for every request that reaches the
-//! accounted submit seam (`BlockDevice::submit_accounted`).
+//! exactly once, no boot wiring needed). Every request a registered
+//! device's guard or queue sends to its driver is offered to the hook
+//! with the submitting task, the disk it is charged to, its direction
+//! and its size (see `narf_block::cgroup` for which disk). The hook
+//! walks the task's cgroup chain via `with_chain_states(pid, "io", …)`
+//! and adds the bytes and one I/O to each level's `IoState`, so
+//! `io.stat` is hierarchical, as Linux's is. A disk is named by the
+//! `MAJ:MIN` its `/dev` node has (`devfs_block`).
 //!
-//! ## Throttling (ACCOUNTING-ONLY)
+//! ## Throttling (`io.max`)
 //!
-//! `io.max` limits are parsed, stored, and reported, but NOT enforced.
-//! The `narf-block` I/O scheduler exposes no rate-limit / token-bucket
-//! seam to delay or reject a request by bps/iops, so there is nowhere
-//! to apply a limit without fabricating throttling behaviour. The
-//! limits are kept so that (a) `io.max` round-trips correctly and (b)
-//! a future block-layer rate-limit hook can read them. Until that
-//! seam exists, setting `io.max` changes reporting only — it does not
-//! slow or cap I/O.
+//! A level with an `io.max` row for the disk paces requests in each
+//! direction (`blk-throttle`): a limit of `L` bytes or I/Os per second
+//! makes each request take `bytes / L` or `1 / L` seconds of that
+//! level's budget, which starts no earlier than now. The hook answers
+//! the time the request may start under every level of the chain, then
+//! reserves its share at each level from that time, and the block
+//! layer holds the request back until then. Unused budget is not saved
+//! up (Linux's 100 ms slice carry-over is not modelled), so the first
+//! request in an idle direction goes at once and the rate never exceeds
+//! the limit over any interval. Discards are paced as writes
+//! (`op_is_write`). Changing a row starts that disk's pacing afresh
+//! (`tg_conf_updated`).
+//!
+//! I/O with no owning task (writeback) is neither charged nor held
+//! back; Linux charges writeback to the cgroup that dirtied the page,
+//! which NARF does not track. A row for a device that does not exist is
+//! kept but never applies (Linux refuses it with `ENODEV`).
+//!
+//! `io.weight` and `io.latency` are stored and reported; nothing acts
+//! on them yet.
 //!
 //! Linux ref: `block/blk-cgroup.c`, `block/blk-throttle.c`,
 //! `Documentation/admin-guide/cgroup-v2.rst` §"IO".
@@ -42,8 +55,9 @@ use alloc::string::String;
 use alloc::sync::Arc;
 use core::any::Any;
 use core::fmt::Write as _;
-use core::sync::atomic::{AtomicBool, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
+use narf_block::IoDir;
 use narf_lib::sync::IrqSafeSpinLock;
 
 use super::controller::{Controller, ControllerState};
@@ -65,11 +79,12 @@ struct DevStats {
     wbytes: u64,
     rios: u64,
     wios: u64,
+    dbytes: u64,
+    dios: u64,
 }
 
 /// Per-device `io.max` limits. `None` = `"max"` (unlimited) for that
-/// field. ACCOUNTING-ONLY (see module docs): stored + reported, never
-/// enforced.
+/// field.
 #[derive(Clone, Copy, Debug, Default)]
 struct DevLimits {
     rbps: Option<u64>,
@@ -84,6 +99,31 @@ impl DevLimits {
     fn is_empty(&self) -> bool {
         self.rbps.is_none() && self.wbps.is_none() && self.riops.is_none() && self.wiops.is_none()
     }
+
+    /// The `(bps, iops)` limits that pace a request in `dir`.
+    fn for_dir(&self, dir: IoDir) -> (Option<u64>, Option<u64>) {
+        match dir {
+            IoDir::Read => (self.rbps, self.riops),
+            IoDir::Write | IoDir::Discard => (self.wbps, self.wiops),
+        }
+    }
+}
+
+/// When a level's budget in one direction of one device is next free, in
+/// `monotonic_ns`, for its byte and its I/O limit.
+#[derive(Clone, Copy, Debug, Default)]
+struct Pace {
+    bytes_free_at: u64,
+    ios_free_at: u64,
+}
+
+/// Nanoseconds `units` take at `per_sec` units per second, rounded up.
+fn cost_ns(units: u64, per_sec: u64) -> u64 {
+    if per_sec == 0 {
+        return u64::MAX;
+    }
+    let ns = (u128::from(units) * 1_000_000_000).div_ceil(u128::from(per_sec));
+    u64::try_from(ns).unwrap_or(u64::MAX)
 }
 
 #[derive(Debug)]
@@ -100,6 +140,7 @@ impl Controller for IoController {
             weight: IrqSafeSpinLock::new(DEFAULT_WEIGHT),
             stats: IrqSafeSpinLock::new(BTreeMap::new()),
             limits: IrqSafeSpinLock::new(BTreeMap::new()),
+            pace: IrqSafeSpinLock::new(BTreeMap::new()),
             latency: IrqSafeSpinLock::new(BTreeMap::new()),
         })
     }
@@ -111,27 +152,86 @@ pub struct IoState {
     weight: IrqSafeSpinLock<u64>,
     /// Per-device charged counters, keyed by `dev` (MAJ:MIN packed).
     stats: IrqSafeSpinLock<BTreeMap<u64, DevStats>>,
-    /// Per-device `io.max` limits (accounting-only).
+    /// Per-device `io.max` limits.
     limits: IrqSafeSpinLock<BTreeMap<u64, DevLimits>>,
+    /// Per-device pacing under `limits`: `[read, write]`.
+    pace: IrqSafeSpinLock<BTreeMap<u64, [Pace; 2]>>,
     /// Per-device `io.latency` targets in µs (systemd
     /// `IODeviceLatencyTargetSec=`). Stored + reported, not enforced —
-    /// same standing as `io.max` (no block-layer QoS seam).
+    /// nothing acts on them yet.
     latency: IrqSafeSpinLock<BTreeMap<u64, u64>>,
 }
 
 impl IoState {
     /// Charge one accounted block request into this cgroup level.
     /// Called (per level) by the block-layer hook.
-    fn charge(&self, dev: u64, bytes: u64, is_write: bool) {
+    fn charge(&self, dev: u64, dir: IoDir, bytes: u64) {
         let mut stats = self.stats.lock();
         let e = stats.entry(dev).or_default();
-        if is_write {
-            e.wbytes = e.wbytes.saturating_add(bytes);
-            e.wios = e.wios.saturating_add(1);
-        } else {
-            e.rbytes = e.rbytes.saturating_add(bytes);
-            e.rios = e.rios.saturating_add(1);
+        let (b, n) = match dir {
+            IoDir::Read => (&mut e.rbytes, &mut e.rios),
+            IoDir::Write => (&mut e.wbytes, &mut e.wios),
+            IoDir::Discard => (&mut e.dbytes, &mut e.dios),
+        };
+        *b = b.saturating_add(bytes);
+        *n = n.saturating_add(1);
+    }
+
+    /// The earliest time, no earlier than `now`, a request in `dir` on
+    /// `dev` may start under this level's `io.max` row.
+    fn earliest(&self, dev: u64, dir: IoDir, now: u64) -> u64 {
+        let (bps, iops) = match self.limits.lock().get(&dev) {
+            Some(l) => l.for_dir(dir),
+            None => return now,
+        };
+        let pace = self.pace.lock().get(&dev).map(|p| p[pace_slot(dir)]);
+        let pace = pace.unwrap_or_default();
+        let mut at = now;
+        if bps.is_some() {
+            at = at.max(pace.bytes_free_at);
         }
+        if iops.is_some() {
+            at = at.max(pace.ios_free_at);
+        }
+        at
+    }
+
+    /// Take a request of `bytes` in `dir` on `dev`, starting at `start`,
+    /// out of this level's budget. Returns when it may start here, which
+    /// is later than `start` only when another request took the budget
+    /// in between.
+    fn reserve(&self, dev: u64, dir: IoDir, bytes: u64, start: u64) -> u64 {
+        let (bps, iops) = match self.limits.lock().get(&dev) {
+            Some(l) => l.for_dir(dir),
+            None => return start,
+        };
+        if bps.is_none() && iops.is_none() {
+            return start;
+        }
+        let mut pace = self.pace.lock();
+        let p = &mut pace.entry(dev).or_default()[pace_slot(dir)];
+        let mut at = start;
+        if bps.is_some() {
+            at = at.max(p.bytes_free_at);
+        }
+        if iops.is_some() {
+            at = at.max(p.ios_free_at);
+        }
+        if let Some(bps) = bps {
+            p.bytes_free_at = at.saturating_add(cost_ns(bytes, bps));
+        }
+        if let Some(iops) = iops {
+            p.ios_free_at = at.saturating_add(cost_ns(1, iops));
+        }
+        at
+    }
+}
+
+/// Index of `dir`'s pace in a device's `[read, write]` pair.
+fn pace_slot(dir: IoDir) -> usize {
+    match dir {
+        IoDir::Read => 0,
+        IoDir::Write | IoDir::Discard => 1,
     }
 }
 
@@ -203,6 +303,9 @@ impl ControllerState for IoState {
                 if cur.is_empty() {
                     map.remove(&dev);
                 }
+                drop(map);
+                // New limits pace from now (`tg_conf_updated`).
+                self.pace.lock().remove(&dev);
                 Ok(())
             }
             "io.latency" => {
@@ -252,8 +355,8 @@ fn render_stat(stats: &BTreeMap<u64, DevStats>) -> String {
         // `write!` to a String is infallible.
         let _ = writeln!(
             out,
-            "{maj}:{min} rbytes={} wbytes={} rios={} wios={}",
-            s.rbytes, s.wbytes, s.rios, s.wios
+            "{maj}:{min} rbytes={} wbytes={} rios={} wios={} dbytes={} dios={}",
+            s.rbytes, s.wbytes, s.rios, s.wios, s.dbytes, s.dios
         );
     }
     out
@@ -366,14 +469,80 @@ fn install_hook_once() {
     }
 }
 
-/// Block-layer hook: charge `bytes`/one-io to every active `io` state
-/// on `pid`'s cgroup chain. Runs in the submitting task's context
-/// (synchronous submit prologue), so the chain walk attributes the
-/// I/O to the correct cgroup.
-fn io_charge_hook(pid: u64, dev: u64, bytes: u64, is_write: bool) {
+/// The packed `MAJ:MIN` of registered disk `unit`: what its `/dev` node
+/// reports (`devfs_block::lookup_block_file`).
+pub(crate) fn unit_dev(unit: &str) -> Option<u64> {
+    let (index, _) = narf_block::find_block_device_indexed(unit)?;
+    let (major, minor) = crate::device_mapper::device_number(unit).unwrap_or((
+        crate::devfs_block::BLOCK_EXT_MAJOR,
+        u32::try_from(index).ok()?,
+    ));
+    let (major, minor) = (u64::from(major), u64::from(minor));
+    (major <= 0xfff && minor <= 0xf_ffff).then_some((major << 20) | minor)
+}
+
+/// Where the hook takes the process to charge from: `0` for the
+/// scheduler's running process, else a `fn() -> Option<u64>` a test put
+/// in its place.
+static PID_SOURCE: AtomicUsize = AtomicUsize::new(0);
+
+/// Have the hook charge the process `source` names instead of the running
+/// one (`None`: the running one again).
+pub(crate) fn set_pid_source(source: Option<fn() -> Option<u64>>) {
+    PID_SOURCE.store(source.map_or(0, |f| f as usize), Ordering::Release);
+}
+
+fn current_pid() -> Option<u64> {
+    match PID_SOURCE.load(Ordering::Acquire) {
+        0 => narf_scheduler::current_cgroup_pid(),
+        ptr => {
+            // SAFETY: a non-zero value was stored by `set_pid_source` from a
+            // `fn() -> Option<u64>`; it round-trips through `usize` intact.
+            let f = unsafe { core::mem::transmute::<usize, fn() -> Option<u64>>(ptr) };
+            f()
+        }
+    }
+}
+
+/// Block-layer hook, in the submitting task's context: charge the request
+/// to the running process's cgroups. No process (writeback, kernel work):
+/// nothing is charged.
+fn io_charge_hook(unit: &'static str, dir: IoDir, bytes: u64) -> u64 {
+    match current_pid() {
+        Some(pid) => charge_io(pid, unit, dir, bytes),
+        None => 0,
+    }
+}
+
+/// Charge one request of `bytes` in `dir` on disk `unit` to every level of
+/// `pid`'s cgroup chain, and answer how many nanoseconds `io.max` holds it
+/// back before it may go to the device.
+pub(crate) fn charge_io(pid: u64, unit: &'static str, dir: IoDir, bytes: u64) -> u64 {
+    let Some(dev) = unit_dev(unit) else {
+        return 0;
+    };
+    let now = narf_time::monotonic_ns();
+    // Charge, and find when every level would let it start.
+    let mut start = now;
+    let mut paced = false;
     super::with_chain_states(pid, "io", |s| {
         if let Some(io) = s.as_any().downcast_ref::<IoState>() {
-            io.charge(dev, bytes, is_write);
+            io.charge(dev, dir, bytes);
+            let at = io.earliest(dev, dir, now);
+            paced |= io.limits.lock().contains_key(&dev);
+            start = start.max(at);
         }
     });
+    if !paced {
+        return 0;
+    }
+    // Reserve from that time at each level. A level whose budget another
+    // request took in between pushes the start later still.
+    let mut at = start;
+    super::with_chain_states(pid, "io", |s| {
+        if let Some(io) = s.as_any().downcast_ref::<IoState>() {
+            at = at.max(io.reserve(dev, dir, bytes, start));
+        }
+    });
+    at - now
 }

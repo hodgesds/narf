@@ -11,11 +11,22 @@
 //! slot must never cover frame/TCB memory, and every leaf the
 //! backend installs must come from the owning process's pinned
 //! set. This module owns the validation half of that contract;
-//! pinning itself is injected through [`PinValidator`] so the
-//! memory domain manager's pin path can be wired in without this
-//! crate depending on it yet.
+//! pinning itself is injected through [`PinValidator`]: the
+//! devfs bridge (`filesystem/src/devfs_kvm.rs`) pins the
+//! caller's pages through the memory manager's GUP path
+//! (`IoctlContext::pin_user_pages`, fault-in + COW resolve +
+//! writable check) under an `mmu_interval_notifier`, and hands
+//! the resulting [`PinToken`] — the pins themselves plus the
+//! host-physical address of every page — to the registry. The
+//! EPT/NPT builder installs leaves only from that pinned set;
+//! it never re-pins. Dropping the last token reference unpins,
+//! which is what slot delete/replace and VM destruction do.
 
+use alloc::boxed::Box;
+use alloc::sync::Arc;
 use alloc::vec::Vec;
+use core::any::Any;
+use core::sync::atomic::{AtomicBool, Ordering};
 
 use crate::abi::{
     Errno, KvmResult, KVM_MEM_GUEST_MEMFD, KVM_MEM_LOG_DIRTY_PAGES, KVM_MEM_READONLY,
@@ -70,12 +81,104 @@ impl Memslot {
     }
 }
 
-/// Proof that a userspace range was pinned for a slot. The real
-/// implementation holds the memory manager's pin token; dropping
-/// it unpins. Fixtures use a zero-sized token.
-#[derive(Debug)]
+/// Proof that a userspace range was pinned for a slot: the
+/// host-physical address of every pinned page, in slot order,
+/// plus the pin hold itself (type-erased so this crate does not
+/// depend on the memory manager; in production it is the
+/// `Vec<UserPagePin>` and the `MmuIntervalNotifier` watching
+/// the range). Dropping the last clone unpins every page.
+///
+/// The token is `Arc`-shared between the registry and the
+/// backend's applied set: deleting or replacing a slot drops
+/// the registry's reference at once, but the pins live until
+/// the backend has unmapped the leaves and flushed the
+/// second-level TLB, so a leaf never points at an unpinned
+/// page. `invalidated` is set by the notifier callback when
+/// the VMM's mapping changes under the slot (munmap, mprotect
+/// downgrade, truncate, COW break, migration, exit); the
+/// backend then removes the leaves and refuses guest entry
+/// until the slot is re-set, Linux's mmu-notifier semantics at
+/// entry granularity. The pins keep the frames themselves
+/// alive and un-reused in the meantime.
+#[derive(Clone)]
 pub struct PinToken {
-    pub pages: u64,
+    inner: Arc<PinTokenInner>,
+}
+
+struct PinTokenInner {
+    hpas: Vec<u64>,
+    invalidated: Option<Arc<AtomicBool>>,
+    // The pin hold. Never inspected; dropping it unpins.
+    // `Send + Sync` so the token can live in the host table
+    // behind its lock and be cloned into the backend.
+    _hold: Option<Box<dyn Any + Send + Sync>>,
+}
+
+impl core::fmt::Debug for PinToken {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("PinToken")
+            .field("pages", &self.inner.hpas.len())
+            .field("invalidated", &self.is_invalidated())
+            .finish_non_exhaustive()
+    }
+}
+
+impl PinToken {
+    /// Build a token from pages a pin path actually pinned.
+    /// `hpas` is one page-aligned, nonzero host-physical
+    /// address per pinned page; `hold` owns the pins (and any
+    /// notifier registration) for the token's lifetime;
+    /// `invalidated` is the flag the notifier callback sets.
+    /// A token with no hold is refused: HPAs without pins
+    /// behind them are exactly the fake this type exists to
+    /// prevent. (Fixtures use the `#[cfg(test)]` constructor.)
+    pub fn from_pinned(
+        hpas: Vec<u64>,
+        hold: Box<dyn Any + Send + Sync>,
+        invalidated: Arc<AtomicBool>,
+    ) -> KvmResult<Self> {
+        if hpas.is_empty() || hpas.iter().any(|hpa| *hpa == 0 || hpa % PAGE_SIZE != 0) {
+            return Err(Errno::Einval);
+        }
+        Ok(Self {
+            inner: Arc::new(PinTokenInner {
+                hpas,
+                invalidated: Some(invalidated),
+                _hold: Some(hold),
+            }),
+        })
+    }
+
+    /// Fixture token: synthetic HPAs, no pins. Test-only, so
+    /// no production path can mint one.
+    #[cfg(test)]
+    pub(crate) fn fixture(hpas: Vec<u64>) -> Self {
+        Self {
+            inner: Arc::new(PinTokenInner {
+                hpas,
+                invalidated: None,
+                _hold: None,
+            }),
+        }
+    }
+
+    pub fn pages(&self) -> u64 {
+        self.inner.hpas.len() as u64
+    }
+
+    /// Host-physical address of every pinned page, in slot
+    /// order. This is the only source EPT/NPT leaves may be
+    /// installed from.
+    pub fn hpas(&self) -> &[u64] {
+        &self.inner.hpas
+    }
+
+    pub fn is_invalidated(&self) -> bool {
+        self.inner
+            .invalidated
+            .as_ref()
+            .is_some_and(|flag| flag.load(Ordering::Acquire))
+    }
 }
 
 /// Injected pin validation. Implementations must reject:
@@ -95,10 +198,12 @@ pub trait PinValidator {
     ) -> KvmResult<PinToken>;
 }
 
-/// Validator for a host with no pin path wired yet: everything
-/// is refused. This is the default until the memory manager
-/// hookup lands, so `SET_USER_MEMORY_REGION` fails honestly
-/// instead of recording a slot nothing pinned.
+/// Validator for a dispatch with no pin path supplied (the
+/// plain `KvmHost::dispatch` entry, and any context without an
+/// address space): everything is refused, so
+/// `SET_USER_MEMORY_REGION` fails honestly instead of
+/// recording a slot nothing pinned. The devfs bridge supplies
+/// the real pre-pinned token instead.
 #[derive(Copy, Clone, Debug, Default)]
 pub struct NoPinValidator;
 
@@ -113,11 +218,13 @@ impl PinValidator for NoPinValidator {
     }
 }
 
-/// Range-checking validator used by fixtures and as the shape
-/// the real pin path must match: the range must lie inside one
-/// allowed (VMM-owned) range and must not touch any forbidden
-/// (frame/TCB) range. Forbidden wins over allowed — a VMM
-/// mapping that somehow aliases frame memory is still refused.
+/// Range-checking validator for fixtures: the range must lie
+/// inside one allowed (VMM-owned) range and must not touch any
+/// forbidden (frame/TCB) range. Forbidden wins over allowed.
+/// Its HPAs are synthetic (`FIXTURE_HPA_BASE` + offset into the
+/// allowed range), which is why it is `#[cfg(test)]`: no
+/// production path can mint a token from it.
+#[cfg(test)]
 #[derive(Clone, Debug, Default)]
 pub struct RangePinValidator {
     /// `(start, end)` userspace ranges the VMM owns.
@@ -126,10 +233,15 @@ pub struct RangePinValidator {
     pub forbidden: Vec<(u64, u64)>,
 }
 
+/// Synthetic host-physical base for fixture tokens.
+#[cfg(test)]
+pub(crate) const FIXTURE_HPA_BASE: u64 = 0x80_0000;
+
 fn overlaps(a_start: u64, a_end: u64, b_start: u64, b_end: u64) -> bool {
     a_start < b_end && b_start < a_end
 }
 
+#[cfg(test)]
 impl PinValidator for RangePinValidator {
     fn validate_and_pin(
         &self,
@@ -145,22 +257,25 @@ impl PinValidator for RangePinValidator {
                 return Err(Errno::Eperm);
             }
         }
-        let inside = self
+        let base = self
             .allowed
             .iter()
-            .any(|&(start, aend)| userspace_addr >= start && end <= aend);
-        if !inside {
+            .find(|&&(start, aend)| userspace_addr >= start && end <= aend)
+            .map(|&(start, _)| start);
+        let Some(base) = base else {
             return Err(Errno::Efault);
-        }
-        Ok(PinToken {
-            pages: memory_size / PAGE_SIZE,
-        })
+        };
+        let first = FIXTURE_HPA_BASE + (userspace_addr - base);
+        let hpas = (0..memory_size / PAGE_SIZE)
+            .map(|i| first + i * PAGE_SIZE)
+            .collect();
+        Ok(PinToken::fixture(hpas))
     }
 }
 
 struct SlotEntry {
     slot: Memslot,
-    _pin: PinToken,
+    pin: PinToken,
 }
 
 impl core::fmt::Debug for SlotEntry {
@@ -202,6 +317,21 @@ impl MemslotRegistry {
     /// guest entry.
     pub fn iter(&self) -> impl Iterator<Item = &Memslot> {
         self.entries.iter().map(|e| &e.slot)
+    }
+
+    /// Iterate the installed slots with their pin tokens. The
+    /// backend's EPT/NPT sync installs leaves only from these
+    /// tokens' pinned HPAs.
+    pub fn iter_pinned(&self) -> impl Iterator<Item = (&Memslot, &PinToken)> {
+        self.entries.iter().map(|e| (&e.slot, &e.pin))
+    }
+
+    /// The pin token of one slot, if installed.
+    pub fn pin(&self, slot: u32) -> Option<&PinToken> {
+        self.entries
+            .iter()
+            .find(|e| e.slot.slot == slot)
+            .map(|e| &e.pin)
     }
 
     pub fn lookup_gpa(&self, gpa: u64) -> Option<&Memslot> {
@@ -270,11 +400,21 @@ impl MemslotRegistry {
         // the previous mapping (if any) intact.
         let pin =
             pins.validate_and_pin(region.userspace_addr, region.memory_size, region.readonly())?;
+        // The token must cover exactly this slot: a short or
+        // over-long pin set would leave leaves pointing at
+        // pages nobody pinned (or pin pages no slot owns).
+        // Dropping the refused token unpins it.
+        if pin.pages() != region.memory_size / PAGE_SIZE {
+            return Err(Errno::Einval);
+        }
+        if pin.is_invalidated() {
+            return Err(Errno::Efault);
+        }
+        // Replacing drops the old entry's token reference; the
+        // backend's applied set keeps the old pins alive until
+        // its leaves are unmapped and flushed (see PinToken).
         self.entries.retain(|e| e.slot.slot != region.slot);
-        self.entries.push(SlotEntry {
-            slot: region,
-            _pin: pin,
-        });
+        self.entries.push(SlotEntry { slot: region, pin });
         Ok(())
     }
 }
@@ -397,5 +537,128 @@ mod tests {
             reg.set(region(0, 0, 0x1000, 0x1000_0000), &NoPinValidator),
             Err(Errno::Enosys)
         );
+    }
+    #[test]
+    fn fixture_token_hpas_are_the_pinned_set() {
+        let mut reg = MemslotRegistry::new();
+        reg.set(region(0, 0, 0x3000, 0x1000_1000), &validator())
+            .unwrap();
+        let pin = reg.pin(0).unwrap();
+        assert_eq!(pin.pages(), 3);
+        assert_eq!(
+            pin.hpas(),
+            &[
+                FIXTURE_HPA_BASE + 0x1000,
+                FIXTURE_HPA_BASE + 0x2000,
+                FIXTURE_HPA_BASE + 0x3000
+            ]
+        );
+        assert!(!pin.is_invalidated());
+    }
+
+    /// A validator handing back a caller-built token, for the
+    /// token-shape refusals below.
+    struct FixedToken(core::cell::RefCell<Option<PinToken>>);
+    impl PinValidator for FixedToken {
+        fn validate_and_pin(
+            &self,
+            _userspace_addr: u64,
+            _memory_size: u64,
+            _readonly: bool,
+        ) -> KvmResult<PinToken> {
+            self.0.borrow_mut().take().ok_or(Errno::Enosys)
+        }
+    }
+
+    #[test]
+    fn short_or_invalidated_token_refused_and_unpinned() {
+        use alloc::sync::Arc;
+        use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+        struct Hold(Arc<AtomicUsize>);
+        impl Drop for Hold {
+            fn drop(&mut self) {
+                self.0.fetch_add(1, Ordering::SeqCst);
+            }
+        }
+        let drops = Arc::new(AtomicUsize::new(0));
+        // One page pinned for a two-page slot: refused, and
+        // the refused token's hold drops (unpin).
+        let token = PinToken::from_pinned(
+            alloc::vec![0x40_0000],
+            Box::new(Hold(Arc::clone(&drops))),
+            Arc::new(AtomicBool::new(false)),
+        )
+        .unwrap();
+        let mut reg = MemslotRegistry::new();
+        assert_eq!(
+            reg.set(
+                region(0, 0, 0x2000, 0x1000_0000),
+                &FixedToken(core::cell::RefCell::new(Some(token)))
+            ),
+            Err(Errno::Einval)
+        );
+        assert!(reg.is_empty());
+        assert_eq!(drops.load(Ordering::SeqCst), 1);
+        // Already-invalidated pin set: EFAULT, nothing stored.
+        let token = PinToken::from_pinned(
+            alloc::vec![0x40_0000, 0x40_1000],
+            Box::new(Hold(Arc::clone(&drops))),
+            Arc::new(AtomicBool::new(true)),
+        )
+        .unwrap();
+        assert_eq!(
+            reg.set(
+                region(0, 0, 0x2000, 0x1000_0000),
+                &FixedToken(core::cell::RefCell::new(Some(token)))
+            ),
+            Err(Errno::Efault)
+        );
+        assert!(reg.is_empty());
+        assert_eq!(drops.load(Ordering::SeqCst), 2);
+        // Malformed HPA lists never become tokens.
+        assert!(PinToken::from_pinned(
+            alloc::vec![],
+            Box::new(()),
+            Arc::new(AtomicBool::new(false))
+        )
+        .is_err());
+        assert!(PinToken::from_pinned(
+            alloc::vec![0x40_0123],
+            Box::new(()),
+            Arc::new(AtomicBool::new(false))
+        )
+        .is_err());
+    }
+
+    #[test]
+    fn delete_and_replace_unpin_after_applied_clone_drops() {
+        use alloc::sync::Arc;
+        use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+        struct Hold(Arc<AtomicUsize>);
+        impl Drop for Hold {
+            fn drop(&mut self) {
+                self.0.fetch_add(1, Ordering::SeqCst);
+            }
+        }
+        let drops = Arc::new(AtomicUsize::new(0));
+        let token = PinToken::from_pinned(
+            alloc::vec![0x40_0000],
+            Box::new(Hold(Arc::clone(&drops))),
+            Arc::new(AtomicBool::new(false)),
+        )
+        .unwrap();
+        let mut reg = MemslotRegistry::new();
+        reg.set(
+            region(0, 0, 0x1000, 0x1000_0000),
+            &FixedToken(core::cell::RefCell::new(Some(token))),
+        )
+        .unwrap();
+        // The backend's applied set holds a clone; deleting
+        // the slot must not unpin while leaves may exist.
+        let applied = reg.pin(0).unwrap().clone();
+        reg.set(region(0, 0, 0, 0), &NoPinValidator).unwrap();
+        assert_eq!(drops.load(Ordering::SeqCst), 0);
+        drop(applied);
+        assert_eq!(drops.load(Ordering::SeqCst), 1);
     }
 }

@@ -651,7 +651,12 @@ pub struct DiscoveredPeer {
 pub struct Central {
     pub phase: CentralPhase,
     pub peers: Vec<DiscoveredPeer>,
+    /// The most recent central-role link (the last of `links`).
     pub connected_handle: Option<u16>,
+    /// Every live central-role link, oldest first. A controller
+    /// holds several LE links at once; `Connected` means at least
+    /// one is up and nothing is being set up.
+    pub links: Vec<u16>,
 }
 
 impl Central {
@@ -716,19 +721,54 @@ impl Central {
     /// scan, records the connection handle, advances the state.
     pub fn note_connection_complete(&mut self, status: u8, handle: u16) {
         if status == 0x00 {
+            self.links.retain(|h| *h != handle);
+            self.links.push(handle);
             self.connected_handle = Some(handle);
             self.phase = CentralPhase::Connected;
         } else {
-            // Failed connect: drop back to Idle. The host can retry.
-            self.connected_handle = None;
-            self.phase = CentralPhase::Idle;
+            // Failed connect: back to Idle, or to Connected when
+            // earlier links are still up. The host can retry.
+            self.settle();
         }
     }
 
     /// Apply a Disconnection Complete event — clears connection state.
     pub fn note_disconnected(&mut self) {
+        self.links.clear();
         self.connected_handle = None;
         self.phase = CentralPhase::Idle;
+    }
+
+    /// One central-role link went down. A setup in flight keeps
+    /// its phase; otherwise the phase follows the links left.
+    pub fn note_link_down(&mut self, handle: u16) {
+        self.links.retain(|h| *h != handle);
+        self.connected_handle = self.links.last().copied();
+        if self.phase == CentralPhase::Connected && self.links.is_empty() {
+            self.phase = CentralPhase::Idle;
+        }
+    }
+
+    /// Whether `handle` is a live central-role link.
+    pub fn is_link(&self, handle: u16) -> bool {
+        self.links.contains(&handle)
+    }
+
+    /// Return to rest after a scan or setup ends: `Connected` while
+    /// any central link is up, else `Idle`.
+    pub fn settle(&mut self) {
+        self.connected_handle = self.links.last().copied();
+        self.phase = if self.links.is_empty() {
+            CentralPhase::Idle
+        } else {
+            CentralPhase::Connected
+        };
+    }
+
+    /// Whether a new scan or connection setup may start: nothing in
+    /// flight (`Idle`, or `Connected` with links up).
+    pub fn at_rest(&self) -> bool {
+        matches!(self.phase, CentralPhase::Idle | CentralPhase::Connected)
     }
 }
 

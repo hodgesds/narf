@@ -13,8 +13,8 @@
 //! - `device_id` (0444): `0000:0000:0000:0000` — NARF's mgmt has no
 //!   SET_DEVICE_ID, so the Device ID record is never set.
 //! - `device_list`, `blacklist`, `blocked_keys`, `uuids` (0444): empty;
-//!   NARF's mgmt has no ADD_DEVICE, BLOCK_DEVICE, SET_BLOCKED_KEYS or
-//!   ADD_UUID, so the lists they fill stay empty.
+//!   the ADD_DEVICE and BLOCK_DEVICE registries are not exported here
+//!   yet, and NARF's mgmt has no SET_BLOCKED_KEYS or ADD_UUID.
 //! - `remote_oob` (0400): ADD_REMOTE_OOB_DATA's LE (P-256) data, `present`
 //!   2 and zero P-192 values as `hci_add_remote_oob_data` keeps an LE entry.
 //! - `use_debug_keys`, `sc_only_mode` (0444): `N` — NARF has no

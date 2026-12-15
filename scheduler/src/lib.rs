@@ -102,6 +102,7 @@ pub mod numa;
 pub mod pelt;
 pub mod policy;
 pub mod priority;
+pub mod psi;
 pub mod schedstat;
 pub mod stackful;
 pub mod steal;
@@ -141,9 +142,9 @@ pub use budget::{
 pub use cgroup::{
     apply_affinity, apply_cgroup_cpu, apply_cgroup_cpu_batch, cgroup_cpu_config_for_key,
     cgroup_cycles_for, cgroup_quota_stats, cgroup_set_affinity, clear_affinity, clear_cgroup_cpu,
-    install_cgroup_affinity_hook, install_memory_pid_provider, install_memory_pid_resolver,
-    install_process_task_resolver, install_task_tid_resolver, set_cgroup_quota_group, AffinityHook,
-    CgroupQuotaStats,
+    current_cgroup_pid, install_cgroup_affinity_hook, install_memory_pid_provider,
+    install_memory_pid_resolver, install_process_task_resolver, install_task_tid_resolver,
+    set_cgroup_quota_group, AffinityHook, CgroupQuotaStats,
 };
 pub use cpu_lifecycle::{
     cpu_bring_up, cpu_online, cpu_take_offline, online_count, CpuLifecycle, HotPlugError,
@@ -3521,6 +3522,10 @@ pub fn wake_race_track(task_id: u64) {
 fn wake_race_stamp(cell: &WakeCell) {
     cell.wake_cyc
         .store(narf_time::now_cycles(), Ordering::Relaxed);
+    // The task becomes runnable on its home CPU (`psi_enqueue`).
+    if let Some(cputime) = cell.cputime.as_ref() {
+        cputime.psi.wake(cell.cpu.load(Ordering::Relaxed) as usize);
+    }
     if !WAKE_RACE_ENABLED.load(Ordering::Relaxed) {
         return;
     }
@@ -4959,6 +4964,8 @@ pub fn init() {
     // Softirq handlers below the scheduler (timer wheel, RCU) report their
     // CPU time through `narf_lib::kstat`.
     cputime::init();
+    // Pressure stall accounting: the system group and the I/O-wait hook.
+    psi::init();
     // Uninterruptible kernel waits (async mutex, btrfs transaction gate)
     // name the task they block, for the hung-task detector.
     narf_lib::hung_task::set_hooks(|| current_task_id().raw(), narf_time::monotonic_ns);
@@ -5659,8 +5666,10 @@ fn registered_affinity(id: TaskId) -> Option<Affinity> {
 fn refresh_slot_cgroup(slot: &mut TaskSlot) {
     #[cfg(feature = "cgroup")]
     crate::cgroup::refresh_slot_cgroup(slot);
-    #[cfg(not(feature = "cgroup"))]
-    let _ = slot;
+    // Pressure counts follow a cgroup move from the same boundaries.
+    if let Some(cputime) = slot.awake.cputime.as_ref() {
+        cputime.psi.refresh_groups(slot.id.raw());
+    }
 }
 
 fn refresh_slot_affinity(slot: &mut TaskSlot) {
