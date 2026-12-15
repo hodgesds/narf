@@ -7,7 +7,7 @@
 //!
 //! Execution order is Linux's IP-init order (tracker #2455):
 //! MemoryTraining, Psp, Smu, Gmc, Ih, Thermal, then Cp, Sdma,
-//! Submitter, Vcn and Dcn. The first seven stages execute here; every
+//! Submitter, Vcn and Dcn. The first eight stages execute here; every
 //! later stage fails closed with [`Error::StageUnavailable`] until its
 //! prerequisites land — never a silent skip. The PSP/SMU/GMC dependency
 //! order is honored (PSP/SMU before GMC, GMC before IH/SDMA), IH
@@ -20,19 +20,24 @@
 //! The Cp stage PSP-loads the validated RDNA3 graphics set
 //! (`amdgpu_rdna3_firmware`: SDMA, PFP/ME/MEC, MES sched+KIQ, RLC
 //! with AUTOLOAD_RLC, VCN, DMCUB) and waits for CP idle + RLC
-//! BOOTLOAD_COMPLETE. What still gates Sdma/Submitter/Vcn/Dcn,
-//! exactly: no BAR2 doorbell mapping is retained by this owner, so
-//! no kernel queue can be rung even though the SDMA/VCN firmware is
-//! now loaded; and no verified kernel queues exist to hand the
-//! GFX11 submitter or to register client SDMA/VCN entities against
-//! — registering either without them would advertise submission
-//! that cannot run. The DMUB firmware is retained as validated bytes; the
+//! BOOTLOAD_COMPLETE. The Sdma stage then programs each discovered
+//! SDMA instance's queue-0 kernel ring and rings it through the
+//! retained BAR2 doorbell page (`amdgpu_sdma_navi31_queues`), proving
+//! the ring and IB tests; it executes only on NBIO 7.7.0, the one
+//! SOC21 NBIO whose SDMA doorbell range register is grounded in tree
+//! — other NBIO versions fail closed `StageUnavailable(Sdma)` rather
+//! than write a guessed register. What still gates
+//! Submitter/Vcn/Dcn, exactly: no verified GFX11/MES kernel queues
+//! exist to hand the submitter or to register client VCN entities
+//! against — registering either without them would advertise
+//! submission that cannot run. The DMUB firmware is retained as validated bytes; the
 //! live DMUB owner waits for the DCN executor lane (the shared
 //! `Prepared` borrows its image and VBIOS, so it cannot be retained
 //! here). Silicon-untested: no 7000-series card; fixture-validated
 //! sequencing only.
 use crate::{
     amdgpu::AmdGpu,
+    amdgpu_cp_navi22::Doorbells,
     amdgpu_dmub as dmub, amdgpu_gddr6 as training, amdgpu_gmc_navi31 as gmc,
     amdgpu_ih_navi31 as ih,
     amdgpu_navi31_platform::{Skeleton, Stage, STAGES},
@@ -40,7 +45,8 @@ use crate::{
     amdgpu_psp13::Psp13FirmwareSet,
     amdgpu_psp_boot as sos, amdgpu_psp_ring as psp,
     amdgpu_rdna3::Rdna3Chip,
-    amdgpu_rdna3_firmware, amdgpu_smu as smu, amdgpu_smu_navi31 as smu13,
+    amdgpu_rdna3_firmware, amdgpu_sdma_navi31_queues as sdma_queues, amdgpu_smu as smu,
+    amdgpu_smu_navi31 as smu13,
     amdgpu_vram::Pool,
     amdgpu_vram_boot::Training,
 };
@@ -70,6 +76,8 @@ pub struct Report {
     pub ih_delivery: Option<ih::Delivery>,
     /// CP idle / RLC bootload sample once the Cp stage has run.
     pub gfx_boot: Option<psp::GfxBootStatus>,
+    /// SDMA ring/IB proof once the Sdma stage has run.
+    pub sdma: Option<sdma_queues::Proof>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -80,10 +88,11 @@ pub enum Error {
     Allocation,
     Revoked,
     DeviceGone,
-    /// A stage whose prerequisites do not exist yet (SDMA kernel
-    /// ring, the GFX11 submitter, VCN/JPEG entities, the DCN
-    /// executor — see the module docs for the exact blockers):
-    /// fail closed, never a silent skip.
+    /// A stage whose prerequisites do not exist yet (the GFX11
+    /// submitter, VCN/JPEG entities, the DCN executor — and Sdma on
+    /// an NBIO whose doorbell range register is ungrounded; see the
+    /// module docs for the exact blockers): fail closed, never a
+    /// silent skip.
     StageUnavailable(Stage),
     Training(training::Error),
     Sos(sos::Error),
@@ -92,6 +101,7 @@ pub enum Error {
     Gmc(gmc::Error),
     Ih(ih::Error),
     Thermal(power::thermal::Error),
+    Sdma(sdma_queues::Error),
     GraphicsFirmware(amdgpu_rdna3_firmware::Error),
     Dmub(dmub::FirmwareError),
     Registry(narf_firmware::FirmwareError),
@@ -293,6 +303,9 @@ struct Hardware {
     ih: Option<ih::Ih>,
     ih_delivery: Option<ih::Delivery>,
     gfx_boot: Option<psp::GfxBootStatus>,
+    /// The retained BAR2 doorbell page, consumed by the Sdma stage.
+    doorbells: Option<Doorbells>,
+    sdma: Option<sdma_queues::Sdma>,
 }
 impl Backend for Hardware {
     async fn step(&mut self, stage: Stage) -> Result<(), Error> {
@@ -363,7 +376,7 @@ impl Backend for Hardware {
                 // `smu_late_init`; the board default stands in if
                 // that one read is refused). Installation cannot wait
                 // for full boot success: the sequence still fails
-                // closed at Sdma, and hwmon must be live by then.
+                // closed at Submitter, and hwmon must be live by then.
                 // SAFETY: PSP has loaded SMU 13.0.0 above; constructor's
                 // exclusive device/pool ownership persists, no mailbox
                 // command is outstanding, and the owner is retained in
@@ -469,13 +482,39 @@ impl Backend for Hardware {
                     .map_err(Error::Psp)?;
                 self.gfx_boot = Some(psp.wait_gfx_boot_rdna3().await.map_err(Error::Psp)?);
             }
-            // Sdma/Submitter/Vcn/Dcn have no executable owner yet:
-            // their firmware is loaded by the Cp stage, but no BAR2
-            // doorbells or verified kernel queues exist and the DCN
-            // executor is unbuilt (module docs). Fail closed with the
-            // stage named, never a silent skip and never a registered
-            // submitter or SDMA/VCN entity that cannot run.
-            Stage::Sdma | Stage::Submitter | Stage::Vcn | Stage::Dcn => {
+            Stage::Sdma => {
+                // Kernel rings rung through the retained BAR2 page.
+                // Construction fails closed on an NBIO whose SDMA
+                // doorbell range register is ungrounded: that is a
+                // missing prerequisite, named as such, never a guessed
+                // register write. No client SDMA entity is registered
+                // here; the rings are the kernel's own.
+                let doorbells = self.doorbells.take().ok_or(Error::Invalid)?;
+                // SAFETY: Cp PSP-loaded the SDMA firmware above, GMC
+                // VMID0 is ready, and constructor ownership of the
+                // engines/NBIF/BAR2/pool persists; no SDMA work is
+                // outstanding on a cold boot.
+                let mut owner = match unsafe {
+                    sdma_queues::Sdma::new(&self.gpu, self.authority, &self.pool, doorbells)
+                } {
+                    Ok(owner) => owner,
+                    Err(sdma_queues::Error::Unsupported) => {
+                        return Err(Error::StageUnavailable(stage))
+                    }
+                    Err(error) => return Err(Error::Sdma(error)),
+                };
+                // SAFETY: same retained ownership and firmware state.
+                unsafe { owner.start().await }.map_err(Error::Sdma)?;
+                owner.test_ib().await.map_err(Error::Sdma)?;
+                self.sdma = Some(owner);
+            }
+            // Submitter/Vcn/Dcn have no executable owner yet: their
+            // firmware is loaded by the Cp stage, but no verified
+            // GFX11/MES kernel queues exist and the DCN executor is
+            // unbuilt (module docs). Fail closed with the stage named,
+            // never a silent skip and never a registered submitter or
+            // VCN entity that cannot run.
+            Stage::Submitter | Stage::Vcn | Stage::Dcn => {
                 return Err(Error::StageUnavailable(stage))
             }
         }
@@ -490,6 +529,7 @@ impl Backend for Hardware {
             aperture: self.gmc.as_ref().and_then(gmc::Gmc::aperture),
             ih_delivery: self.ih_delivery,
             gfx_boot: self.gfx_boot,
+            sdma: self.sdma.as_ref().map(sdma_queues::Sdma::proof),
         })
     }
 }
@@ -503,6 +543,21 @@ pub struct ColdBoot {
     skeleton: Skeleton,
     sequence: alloc::boxed::Box<Sequence<Hardware>>,
 }
+
+/// Everything [`ColdBoot::new`] takes ownership of (or borrows to clone
+/// from) for one retained Navi31 cold boot. Grouped so the constructor
+/// signature stays readable as prerequisites accrue; see the safety
+/// contract on `ColdBoot::new` for what each field must be.
+pub struct ColdBootParams<'a> {
+    pub gpu: &'a AmdGpu,
+    pub pci: narf_bus::BusDevice,
+    pub authority: Cap<BusDeviceCap, Write>,
+    pub pool: &'a Pool,
+    pub firmware: Firmware,
+    pub exchange: Option<Training>,
+    pub skeleton: Skeleton,
+    pub doorbells: Doorbells,
+}
 impl ColdBoot {
     /// # Safety
     /// Caller owns a physical Navi31 GPU, permanent mappings and a pool made
@@ -514,16 +569,19 @@ impl ColdBoot {
     /// stopping CPU framebuffer writers. Retain this owner after run,
     /// failure or cancellation; independent reset is required before reusing
     /// quarantined resources. No queues may run. `pci` must identify this
-    /// GPU's exclusively owned physical PCI function.
-    pub unsafe fn new(
-        gpu: &AmdGpu,
-        pci: narf_bus::BusDevice,
-        authority: Cap<BusDeviceCap, Write>,
-        pool: &Pool,
-        firmware: Firmware,
-        exchange: Option<Training>,
-        skeleton: Skeleton,
-    ) -> Result<Self, Error> {
+    /// GPU's exclusively owned physical PCI function, and `doorbells`
+    /// must be its exclusively owned, permanent BAR2 doorbell page.
+    pub unsafe fn new(params: ColdBootParams<'_>) -> Result<Self, Error> {
+        let ColdBootParams {
+            gpu,
+            pci,
+            authority,
+            pool,
+            firmware,
+            exchange,
+            skeleton,
+            doorbells,
+        } = params;
         if pci.id.vendor != gpu.chip.vid
             || pci.id.device != gpu.chip.did
             || !matches!(pci.kind, narf_bus::BusKind::Pcie { .. })
@@ -605,6 +663,8 @@ impl ColdBoot {
                     ih: None,
                     ih_delivery: None,
                     gfx_boot: None,
+                    doorbells: Some(doorbells),
+                    sdma: None,
                 },
                 state: State::Prepared,
             }),
