@@ -196,6 +196,12 @@ impl Control {
                 0x19 => (3, 64),
                 0x1a..=0x1c => (3, 8),
                 0x20 | 0x40 | 0x43 => (3, 4),
+                // SNDRV_CTL_IOCTL_HWDEP_INFO _IOR('U', 0x21,
+                // struct snd_hwdep_info): 4+4+64+80+4+64 = 220 bytes.
+                0x21 => (2, 220),
+                // SNDRV_CTL_IOCTL_RAWMIDI_INFO _IOWR('U', 0x41,
+                // struct snd_rawmidi_info): 20+64+80+32+4+4+64 = 268.
+                0x41 => (3, 268),
                 0x30 => (2, 4),
                 0x31 => (3, 288),
                 0x32 | 0x42 => (1, 4),
@@ -429,6 +435,19 @@ impl Control {
                 0x20 | 0x40 | 0x43 => {
                     let _ = input(ctx, arg, 4)?;
                     ctx.write(arg, &(-1i32).to_ne_bytes())?;
+                }
+                0x21 | 0x41 => {
+                    // Linux snd_hwdep_control_ioctl /
+                    // snd_rawmidi_control_ioctl (sound/core/{hwdep,
+                    // rawmidi}.c): read the requested device number,
+                    // then a search miss is -ENXIO, not -ENOTTY. NARF
+                    // registers no hwdep or rawmidi devices (their
+                    // NEXT_DEVICE above already reports -1), so every
+                    // device number misses; alsa-lib enumeration relies
+                    // on ENXIO to tell "no such device" from an
+                    // unimplemented ioctl.
+                    let _ = input(ctx, arg, 4)?;
+                    return Err(FsError::NoDeviceAddress);
                 }
                 0x30 => {
                     // snd_pcm_control_ioctl: the next registered PCM device

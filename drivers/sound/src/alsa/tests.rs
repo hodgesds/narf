@@ -1490,3 +1490,39 @@ kernel_test_in!(
     "drivers/sound/alsa",
     alsa_interleaved_only_device_offers_no_planar_access
 );
+
+test!(alsa_ctl_hwdep_rawmidi_info_enxio_not_enotty, {
+    // Linux sound/core/{hwdep,rawmidi}.c control ioctls: HWDEP_INFO
+    // (_IOR('U', 0x21, struct snd_hwdep_info), 220 bytes) and
+    // RAWMIDI_INFO (_IOWR('U', 0x41, struct snd_rawmidi_info), 268
+    // bytes) return -ENXIO for a device that does not exist. NARF has
+    // no hwdep/rawmidi devices, so NEXT_DEVICE reports -1 and INFO
+    // must miss with ENXIO (NoDeviceAddress), never ENOTTY (-25).
+    let fixture = Fixture::new();
+    let c = fixture.control();
+    let m = Memory::new();
+    for nr in [0x20u8, 0x40, 0x43] {
+        m.put(1024, &(-1i32).to_ne_bytes());
+        assert_eq!(ctl(c.as_ref(), &m, nr, 4, 1024), Ok(0));
+        assert_eq!(get32(&m.bytes.lock(), 1024), u32::MAX);
+    }
+    assert_eq!(
+        run(c.ioctl_user(command(b'U', 0x21, 2, 220), 1024, &m)),
+        Err(FsError::NoDeviceAddress)
+    );
+    assert_eq!(
+        ctl(c.as_ref(), &m, 0x41, 268, 1024),
+        Err(FsError::NoDeviceAddress)
+    );
+    // A malformed request word is still ENOTTY without touching arg.
+    assert_eq!(
+        run(c.ioctl_user(command(b'U', 0x21, 2, 219), 0, &m)),
+        Ok((-25i64) as u64)
+    );
+    // The device field is read first, as Linux get_user does: a bad
+    // pointer is EFAULT, not ENXIO.
+    assert_eq!(
+        run(c.ioctl_user(command(b'U', 0x21, 2, 220), 0, &m)),
+        Err(FsError::BadAddress)
+    );
+});

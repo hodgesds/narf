@@ -134,7 +134,8 @@ and period count. Mixer files use textual control records. Writing parameters
 to a control file only validates them on a temporary stream and does not
 configure another file's PCM lease. Capture uses backend defaults unless its
 own file is configured, and configuration does not start capture.
-Unimplemented ALSA timer/sequencer devices are absent from devfs and sysfs;
+Unimplemented ALSA timer/sequencer/hwdep/rawmidi devices are absent from
+devfs and sysfs;
 the former write-discarding placeholder nodes are not published.
 
 `display_audio` is the display-audio meeting point. Its ELD publication sink
@@ -189,7 +190,11 @@ avail_min, with ERR for invalid states and xruns.
 
 Control files expose card info/components, element list/info/read/write,
 element locks, subscriptions and 72-byte coalesced events, plus PCM device
-enumeration/info and power-state queries. Control values and ranges come from
+enumeration/info and power-state queries. HWDEP/RAWMIDI/UMP NEXT_DEVICE
+report -1 (no such devices are registered) and HWDEP_INFO/RAWMIDI_INFO
+return ENXIO for every device number, as Linux
+`snd_hwdep_control_ioctl`/`snd_rawmidi_control_ioctl` do on a search miss,
+rather than ENOTTY. Control values and ranges come from
 the backend. An unowned unlock is EINVAL, another file's lock is EPERM, and a
 duplicate lock is EBUSY. Unknown controls return ENOENT. Native controls without
 TLV metadata return ENXIO for TLV requests. A native control whose
