@@ -11,7 +11,7 @@
 //! - [`retransmit`] — RFC 6298 RTO computation + Karn's algorithm.
 //! - [`congestion`] — CUBIC (RFC 9438) + NewReno (RFC 5681).
 //! - [`sack`] — RFC 2018 selective ACK book-keeping.
-//! - [`rack`] — RFC 8985 RACK loss detection + TLP eligibility (decision logic; core wiring pending).
+//! - [`rack`] — RFC 8985 RACK loss detection + Tail Loss Probe, wired into `core`.
 //! - [`options`] — TCP option parsing/emit (MSS, WS, TS, SACK).
 //! - [`socket_buf`] — send queue + receive reassembly buffer.
 //! - [`core`] — TCB struct, the per-segment arrival processor, the

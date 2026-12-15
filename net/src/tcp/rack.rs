@@ -14,13 +14,16 @@
 //! Linux enables it by default (`tcp_rack_recovery`, and
 //! `net/ipv4/tcp_recovery.c::tcp_rack_mark_lost`).
 //!
-//! This module is the decision logic only, in the same spirit as
+//! This module is the decision logic, in the same spirit as
 //! `tcp::sack`'s scoreboard: pure state plus predicates, fixture
-//! tested. Wiring it into `tcp::core` needs per-segment transmit
-//! timestamps on the retransmit queue and a RACK timer; that is the
-//! follow-up slice on the tracker, and until it lands nothing here
-//! runs on the datapath — this file must not be read as claiming
-//! RACK recovery is live.
+//! tested. `tcp::core` wires it into the datapath: cumulative ACKs
+//! and SACK blocks advance the state from the retransmit queue's
+//! per-segment transmit timestamps, a RACK timer on the connection
+//! timer declares the head segment lost after the reordering window
+//! (entering the same fast recovery dupack detection uses), and a
+//! Tail Loss Probe timer retransmits the tail segment at the PTO.
+//! Not modelled: Linux's `reo_wnd_steps` reordering adaptation, and
+//! DSACK-based spurious-retransmit undo.
 //!
 //! ## Algorithm (RFC 8985 §6.1–6.2)
 //!
@@ -35,8 +38,6 @@
 //! Linux refs: `net/ipv4/tcp_recovery.c` (`tcp_rack_advance`,
 //! `tcp_rack_mark_lost`, `tcp_rack_reo_wnd`), `include/net/tcp.h`
 //! (`struct tcp_rack`).
-
-#![allow(dead_code)]
 
 /// RACK state for one connection (RFC 8985 §6.1 `RACK.xmit_time`,
 /// `RACK.end_seq`, `RACK.time`). Times are nanoseconds on the
@@ -123,6 +124,22 @@ impl Rack {
     }
 }
 
+/// Tail Loss Probe timeout (RFC 8985 §7.2 `TLP_calc_PTO`): `2*SRTT`,
+/// inflated by `max_ack_delay_ns` when a single segment is in flight
+/// (the implementation-specific `TLP.max_ack_delay`; the caller passes
+/// NARF's delayed-ACK ceiling), or 1 s with no SRTT estimate. The
+/// caller caps the result at the RTO expiration, per the RFC.
+pub fn tlp_pto_ns(srtt_ns: u64, flight_segments: u32, max_ack_delay_ns: u64) -> u64 {
+    if srtt_ns == 0 {
+        return 1_000_000_000;
+    }
+    let mut pto = srtt_ns.saturating_mul(2);
+    if flight_segments == 1 {
+        pto = pto.saturating_add(max_ack_delay_ns);
+    }
+    pto
+}
+
 /// Tail Loss Probe eligibility (RFC 8985 §7): when the probe timer
 /// expires with data still in flight and the connection is not
 /// already in loss recovery, send a probe segment (new data if
@@ -183,6 +200,15 @@ mod tests {
         narf_kernel_test::TestResult::Pass
     }
     narf_kernel_test::kernel_test_in!("net/tcp/rack", rack_inactive_and_reset_never_lose);
+
+    fn tlp_pto_follows_rfc8985() -> narf_kernel_test::TestResult {
+        // 2*SRTT; +max_ack_delay for a single segment; 1s without SRTT.
+        narf_kernel_test::kt_assert_eq!(tlp_pto_ns(50_000_000, 4, 40_000_000), 100_000_000);
+        narf_kernel_test::kt_assert_eq!(tlp_pto_ns(50_000_000, 1, 40_000_000), 140_000_000);
+        narf_kernel_test::kt_assert_eq!(tlp_pto_ns(0, 1, 40_000_000), 1_000_000_000);
+        narf_kernel_test::TestResult::Pass
+    }
+    narf_kernel_test::kernel_test_in!("net/tcp/rack", tlp_pto_follows_rfc8985);
 
     fn tlp_gate() -> narf_kernel_test::TestResult {
         narf_kernel_test::kt_assert!(tlp_probe_eligible(1460, false, true));
