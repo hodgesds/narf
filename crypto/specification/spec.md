@@ -266,6 +266,32 @@ HW accel is capability-gated via `Cap<HwCrypto, Use>`. Absence of a
 given accelerator never silently changes the algorithm exposed — only
 the implementation underneath.
 
+The mechanism is the by-name algorithm registry in `narf_crypto::api`
+(the Linux crypto API's shape):
+
+```rust
+pub fn register(info: AlgInfo, imp: Imp) -> Result<(), CryptoError>;
+pub fn unregister(driver: &str) -> bool;
+pub fn alloc_hash(name: &str) -> Result<HashTfm, CryptoError>;      // "sha256", "hmac(sha256)", "cmac(aes)"
+pub fn alloc_skcipher(name: &str) -> Result<SkcipherTfm, CryptoError>; // "cbc(aes)", "ctr(aes)", "xts(aes)"
+pub fn alloc_aead(name: &str) -> Result<AeadTfm, CryptoError>;      // "gcm(aes)", "rfc7539(chacha20,poly1305)"
+pub fn list() -> Vec<AlgRecord>;                                    // /proc/crypto
+```
+
+- Each implementation carries an algorithm name, a unique driver name
+  and a priority: the portable set at 100 (`*-generic`, registered on
+  first use), offload engines at 300, CPU-instruction paths at 400.
+  Lookups return the highest-priority implementation that passed.
+- Every registration first runs that algorithm's known-answer vectors
+  (`api::testmgr`). A failing implementation is kept, marked failed and
+  never selected; a name with no vectors cannot be registered.
+- Requests return futures that own their buffers, so an engine can
+  complete from its interrupt; `*_sync` helpers poll to completion.
+- `hmac(<hash>)` is instantiated over the best registered hash on
+  first lookup, then self-tested like any other registration.
+- `hwaccel_status()` reports the CPU features probed by `accel` and the
+  `(algorithm, driver)` pairs currently selected above the generic set.
+
 ### 3.6 SecureRing — authenticated IPC channel
 
 ```rust

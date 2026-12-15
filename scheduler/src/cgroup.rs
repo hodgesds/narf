@@ -131,7 +131,7 @@ pub fn install_task_tid_resolver(resolver: fn(u64) -> Option<u64>) {
 /// Resolve a scheduler task id to its outer pid through the installed
 /// memory-pid resolver, without the per-CPU charge memo (config folds
 /// are generation-gated, not per-allocation).
-fn resolve_task_pid(task: u64) -> Option<u64> {
+pub(crate) fn resolve_task_pid(task: u64) -> Option<u64> {
     let ptr = MEMORY_PID_RESOLVER.load(Ordering::Acquire);
     if ptr == 0 {
         return None;
@@ -248,6 +248,13 @@ fn current_charge_pid() -> Option<u64> {
         .store(pid.unwrap_or(CHARGE_MEMO_NONE), Ordering::Relaxed);
     memo.task.store(raw, Ordering::Relaxed);
     pid
+}
+
+/// The process the running task's work is charged to in its cgroups: its
+/// outer pid, or `None` outside a task or for a kernel-internal one (the
+/// pid the memory controller charges allocations to).
+pub fn current_cgroup_pid() -> Option<u64> {
+    current_charge_pid()
 }
 
 /// A resolver returned `None` (kernel-internal task, no process mapping) — a

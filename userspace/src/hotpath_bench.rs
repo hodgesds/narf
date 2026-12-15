@@ -28,7 +28,8 @@
 //!   `perf top` opens;
 //! * whole syscalls through the dispatcher (getpid, clock_gettime,
 //!   rt_sigprocmask, a pipe write+read, poll with a zero timeout, a pwrite
-//!   with an inotify instance watching unrelated files);
+//!   with an inotify instance watching unrelated files, and one whose parent
+//!   directory is watched among 1,024 other watches);
 //! * `/proc` reads: the per-pid files htop reads, for one process and as an
 //!   htop-style scan over 150 synthetic processes, and the system files.
 //!
@@ -328,10 +329,7 @@ fn perf_switch_bench() {
         config: 0, // PERF_COUNT_SW_CPU_CLOCK
         ..PerfEventAttr::default()
     };
-    let cpus = narf_scheduler::online_cpu_set()
-        .bits()
-        .count_ones()
-        .clamp(1, 12);
+    let cpus = narf_scheduler::online_cpu_set().len().clamp(1, 12);
     let mut fds = Vec::new();
     for cpu in 0..cpus {
         if let Some(fd) = call(
@@ -467,6 +465,64 @@ fn fsnotify_write_bench() {
     let _ = call(Syscall::Close.raw(), a0(fd));
 }
 
+/// A file write while its parent directory is watched for other events and
+/// 16 more instances hold 1,024 watches between them: the shape of a desktop
+/// where udev and the session watch `/dev` and `/etc` for creates and
+/// deletes. The parent watch passes the watched-path filter, so this times
+/// the dispatch behind it, which delivers nothing.
+fn fsnotify_parent_watched_bench() {
+    const O_RDWR: u64 = 2;
+    // IN_CLOSE_WRITE | IN_MOVED_FROM | IN_MOVED_TO | IN_DELETE: no IN_MODIFY.
+    const DIR_MASK: u64 = 0x2c8;
+    let fd = match call_open(c"/hpb/target".as_ptr() as u64, O_RDWR) {
+        Some(fd) if fd >= 0 => fd as u64,
+        _ => {
+            note("fsnotify parent bench: target open failed");
+            return;
+        }
+    };
+    let mut instances = Vec::new();
+    let mut watched = 0;
+    for _ in 0..16 {
+        let Some(ifd) = call(Syscall::InotifyInit1.raw(), a0(0)).filter(|ifd| *ifd >= 0) else {
+            break;
+        };
+        instances.push(ifd as u64);
+        for i in 0..64 {
+            let mut path = String::new();
+            let _ = write!(path, "/hpb/w{i}\0");
+            if call(
+                Syscall::InotifyAddWatch.raw(),
+                a2(ifd as u64, path.as_ptr() as u64, 0xfff),
+            )
+            .is_some_and(|wd| wd >= 1)
+            {
+                watched += 1;
+            }
+        }
+    }
+    let dir_watch = instances.first().is_some_and(|&ifd| {
+        call(
+            Syscall::InotifyAddWatch.raw(),
+            a2(ifd, c"/hpb".as_ptr() as u64, DIR_MASK),
+        )
+        .is_some_and(|wd| wd >= 1)
+    });
+    if watched != 1024 || !dir_watch {
+        note("fsnotify parent bench: watches not installed");
+    } else {
+        let byte = [0x41u8; 1];
+        let byte_ptr = byte.as_ptr() as u64;
+        bench("syscall_pwrite_1_parent_watched_1024", 10_000, || {
+            core::hint::black_box(call_raw(Syscall::Pwrite64.raw(), a3(fd, byte_ptr, 1, 0)));
+        });
+    }
+    for ifd in instances {
+        let _ = call(Syscall::Close.raw(), a0(ifd));
+    }
+    let _ = call(Syscall::Close.raw(), a0(fd));
+}
+
 /// Read a procfs file the way a monitor does: a fresh offset-0 read into a
 /// page-sized buffer.
 fn proc_read(file: &Arc<dyn narf_filesystem::FileOps>, buf: &mut [u8]) -> usize {
@@ -557,6 +613,7 @@ fn smoke_bench_syscall_hot_paths() -> TestResult {
         let start = now_ns();
         syscall_benches();
         fsnotify_write_bench();
+        fsnotify_parent_watched_bench();
         perf_switch_bench();
         gate_benches();
         procfs_benches();

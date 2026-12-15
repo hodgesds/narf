@@ -100,6 +100,27 @@ pub fn set_softirq_time_hooks(enter: fn() -> usize, exit: fn(usize)) {
     SOFTIRQ_ENTER_HOOK.store(enter as usize, Ordering::Release);
 }
 
+/// Installed by the scheduler's pressure accounting: the calling task's
+/// coming wait is (`true`), or no longer is (`false`), an I/O wait. Zero
+/// until installed.
+static PSI_IOWAIT_HOOK: AtomicUsize = AtomicUsize::new(0);
+
+/// Install the PSI I/O-wait hook ([`IoWait::block`] / [`IoWait::wake`]). It
+/// may not sleep, allocate or fault.
+pub fn install_psi_iowait_hook(hook: fn(bool)) {
+    PSI_IOWAIT_HOOK.store(hook as usize, Ordering::Release);
+}
+
+#[inline]
+fn psi_iowait(on: bool) {
+    let ptr = PSI_IOWAIT_HOOK.load(Ordering::Acquire);
+    if ptr != 0 {
+        // SAFETY: stored by `install_psi_iowait_hook` from a `fn(bool)`.
+        let hook: fn(bool) = unsafe { core::mem::transmute(ptr) };
+        hook(on);
+    }
+}
+
 #[inline]
 fn this_cpu() -> usize {
     crate::percpu::current_cpu() % MAX_CPUS
@@ -280,6 +301,8 @@ impl IoWait {
             NR_IOWAIT[cpu].0.fetch_add(1, Ordering::Relaxed);
             self.cpu = cpu;
         }
+        // Every sleep of the wait is an I/O wait, not only the first.
+        psi_iowait(true);
     }
 
     /// The wait is over.
@@ -288,6 +311,7 @@ impl IoWait {
         if self.cpu != NOT_WAITING {
             NR_IOWAIT[self.cpu].0.fetch_sub(1, Ordering::Relaxed);
             self.cpu = NOT_WAITING;
+            psi_iowait(false);
         }
     }
 

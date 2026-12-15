@@ -218,16 +218,16 @@ and composition modules from the image build and the other 15 from the
 standalone `build-module` step. Both architectures ship CH341, CP210x
 and PL2303 as opt-in USB serial modules in packages and release assets.
 The aarch64 EFI image uses built-in drivers.
-The standalone step builds all 27 modules for its packages, including
-forcedeth, i40e, igb, ixgbe, rtl8139 and vmxnet3. Standalone builds omit
-`--kernel-abi`.
+The standalone step builds all 29 modules for its packages, including
+atheros, forcedeth, i40e, igb, ixgbe, rtl8139, tg3 and vmxnet3. Standalone
+builds omit `--kernel-abi`.
 
 The workflow uploads the verified sets as `release-modules-x86_64` and
 `release-modules-aarch64`. The packages job passes them to
 `build-release.sh --modules-dir` for installation under
 `/usr/lib/narf/modules/<version>/`. The script fails if the specified
 directory is missing or contains no `.ko` files. The publish job stages
-28 x86_64 and 27 aarch64 files as `<stem>-<arch>.ko` assets in the
+28 x86_64 and 29 aarch64 files as `<stem>-<arch>.ko` assets in the
 consolidated `SHA256SUMS`.
 
 ## Crate version pull requests

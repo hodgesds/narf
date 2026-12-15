@@ -586,6 +586,36 @@ identity and complete firmware/protocol enable before generic HCI commands.
   `HCI_RFKILLED`); clearing the block powers nothing on. Unregistering the
   controller removes its switch, and a later controller on the same ordinal
   registers a new one.
+- **LE auto-connect** (`autoconnect`, `pump`): mgmt ADD_DEVICE with action
+  0x02 marks an LE identity address (public or static random) for
+  auto-connect, REMOVE_DEVICE clears one peer or (zero address, type 0)
+  all of them, each announced with DEVICE_ADDED / DEVICE_REMOVED, and
+  LOAD_CONN_PARAM stores per-peer connection parameters (exact-length
+  framing; non-LE and out-of-range entries skipped; a multi-entry load
+  first drops the parameters of peers that are not auto-connected), as
+  Linux `add_device` / `remove_device` / `load_conn_param`. While powered,
+  the pump keeps the LE Filter Accept List equal to the auto-connect peers
+  that are neither connected nor blocked (BLOCK_DEVICE) and leaves one LE
+  Create Connection with the accept-list initiator filter pending, so the
+  controller connects to whichever peer advertises first; a link loss
+  re-arms it. The create carries the peer's loaded parameters when exactly
+  one peer is wanted, else the defaults; any user LE connect also uses a
+  peer's loaded parameters. A user connect or discovery cancels the
+  background create (LE Create Connection Cancel) and runs once the cancel
+  completes; the create returns when the user operation ends. Power-off
+  cancels it, and power-on (a controller reset) reprograms the list from a
+  Clear. A refused create, a failed list command, or three failed
+  connections in a row stop the engine until the wanted set changes. The
+  LE central tracks several central-role links at once (`Connected` until
+  the last one drops), so auto-connected devices do not block discovery or
+  another connect.
+  Known limits: BR/EDR action 0x01 and LE actions 0x00 / 0x01 need a
+  background passive scan and are `NOT_SUPPORTED`; DEVICE_ADDED /
+  DEVICE_REMOVED reach every mgmt socket, the caller included (Linux skips
+  the caller); the engine waits while extended scanning is active; and a
+  power cycle does not yet flush the pump's connection table, so a peer
+  still listed as connected after power-on is not reconnected until its
+  stale entry goes.
 
 ## Scope
 
