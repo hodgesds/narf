@@ -26,6 +26,7 @@
 //! (they're statically declared by trusted in-tree drivers); they
 //! receive a `Cap<BusDeviceCap, Write>` minted on their behalf.
 
+use alloc::string::String;
 use alloc::vec::Vec;
 #[path = "module_tx.rs"]
 mod module_tx;
@@ -1223,6 +1224,28 @@ struct DeviceCtx {
     /// Command-register bits enabled through this context. Teardown clears
     /// them before dropping the device capability.
     enabled_bits: u16,
+    /// Devicetree node identity for a DT platform context (`module_dt`);
+    /// `None` for PCI/USB-shaped contexts. The node's first `reg` window
+    /// is pre-mapped as BAR handle 1, so every MMIO/DMA/netif/poller
+    /// export works on a DT token exactly as on a PCI token.
+    dt: Option<DtCtxInfo>,
+}
+
+/// What a module DT context remembers about its node: enough to answer
+/// `narf_dt_property` / `narf_dt_phandle_property` / `narf_dt_phandle`
+/// without handing the module the blob. The blob is `'static` by the
+/// DT probe contract (boot DTB in reserved RAM, or a leaked fixture).
+#[derive(Clone, Debug)]
+pub struct DtCtxInfo {
+    pub blob: &'static [u8],
+    pub path: String,
+    pub compatible: &'static str,
+    pub phandle: u32,
+    pub reg_phys: u64,
+    pub reg_len: u64,
+    /// Kernel VA of the ioremapped `reg` window (BAR handle 1's
+    /// mapping); filled by `install_dt_device_ctx`, 0 before.
+    pub reg_virt: u64,
 }
 
 #[derive(Copy, Clone)]
@@ -1345,7 +1368,174 @@ fn install_device_ctx(owner: u64, token: u64, device: BusDevice, cap: Cap<BusDev
         net_tx_failures: 0,
         net_rx_frames: 0,
         enabled_bits: 0,
+        dt: None,
     });
+}
+
+/// Install the datapath context for a module DT probe: mint the device
+/// cap, ioremap the node's first `reg` window as BAR handle 1, and
+/// return the opaque token the probe receives (the translated `reg`
+/// base, the `BusAddr::Mmio` token encoding). `None` when the node has
+/// no translatable `reg`, the window is empty/oversized, or the
+/// ioremap fails — the caller declines the node rather than handing
+/// the module a token no export accepts.
+///
+/// The cap mint is the DT analogue of `claim_device_cap`'s: the claim
+/// is the DT-match registry's exclusive binding of this node to this
+/// compatible (a node binds at most once), checked by the caller
+/// before this runs. No registry entry exists for a DT node, so there
+/// is no `claim_device` step to consult.
+pub fn install_dt_device_ctx(owner: u64, info: DtCtxInfo) -> Option<u64> {
+    if info.reg_len == 0 || info.reg_len > 16 * 1024 * 1024 {
+        return None;
+    }
+    // SAFETY: the DT node is this driver's exclusive claim (the bus
+    // DT-match registry binds a node at most once) and `reg` is the
+    // firmware-described register window, translated by the caller.
+    let region = unsafe {
+        narf_memory::ioremap::ioremap(
+            info.reg_phys,
+            info.reg_len,
+            narf_memory::ioremap::MmioAttrs::Device,
+        )
+    }
+    .ok()?;
+    let token = info.reg_phys;
+    let device = BusDevice {
+        addr: BusAddr::Mmio(narf_memory::PhysAddr::new(info.reg_phys)),
+        id: crate::device::DeviceId {
+            vendor: 0,
+            device: 0,
+            class: 0,
+            subsystem_vendor: 0,
+            subsystem_id: 0,
+        },
+        kind: BusKind::DtPlatform {
+            base: narf_memory::PhysAddr::new(info.reg_phys),
+            len: info.reg_len,
+        },
+    };
+    let cap = Cap::<BusDeviceCap, Write>::bootstrap();
+    install_device_ctx(owner, token, device, cap);
+    let mut g = DEVICE_CTXS.lock();
+    let ctx = g
+        .iter_mut()
+        .find(|c| c.owner == owner && c.token == token)?;
+    ctx.bars.push(crate::bar::MmioRegion {
+        phys: narf_memory::PhysAddr::new(info.reg_phys),
+        virt: region.va(),
+        len: info.reg_len,
+        kind: crate::bar::BarKind::Mmio64 {
+            prefetchable: false,
+        },
+    });
+    let mut info = info;
+    info.reg_virt = region.va();
+    ctx.dt = Some(info);
+    Some(token)
+}
+
+/// The DT identity of a module-owned context, if it is a DT context.
+pub fn module_dt_info(owner: u64, token: u64) -> Option<DtCtxInfo> {
+    let g = DEVICE_CTXS.lock();
+    let ctx = g.iter().find(|c| c.owner == owner && c.token == token)?;
+    if ctx.cap.invoke(DeviceOp(|| ())).is_err() {
+        return None;
+    }
+    ctx.dt.clone()
+}
+
+/// Raw bytes of property `name` on the context's DT node (Linux
+/// `of_get_property`). `None` for a non-DT/foreign context or an
+/// absent property.
+pub fn module_dt_property(owner: u64, token: u64, name: &str) -> Option<Vec<u8>> {
+    let info = module_dt_info(owner, token)?;
+    dt_node_property(info.blob, &info.path, name)
+}
+
+/// Raw bytes of property `name` on the node at `path` in `blob`.
+pub fn dt_node_property(blob: &[u8], path: &str, name: &str) -> Option<Vec<u8>> {
+    let mut out = None;
+    narf_firmware_fdt::walk_with_cells(blob, |p, props, _| {
+        if out.is_some() {
+            return;
+        }
+        let mut full = String::new();
+        for i in 0..p.depth() as usize {
+            full.push('/');
+            full.push_str(p.segment(i).unwrap_or(""));
+        }
+        if full != path {
+            return;
+        }
+        for (n, v) in props {
+            if n == name {
+                out = Some(Vec::from(v));
+            }
+        }
+    });
+    out
+}
+
+/// Raw bytes of property `name` on the node the context's
+/// `handle_name` property references by phandle (its first cell) —
+/// e.g. `phy-handle` → the PHY node's `reg`, `clocks` → the clock
+/// provider's `#clock-cells`. The module can only reach nodes its
+/// own node references, never an arbitrary phandle.
+pub fn module_dt_phandle_property(
+    owner: u64,
+    token: u64,
+    handle_name: &str,
+    name: &str,
+) -> Option<Vec<u8>> {
+    let info = module_dt_info(owner, token)?;
+    let handle = dt_node_property(info.blob, &info.path, handle_name)?;
+    let phandle = u32::from_be_bytes([
+        *handle.first()?,
+        *handle.get(1)?,
+        *handle.get(2)?,
+        *handle.get(3)?,
+    ]);
+    if phandle == 0 {
+        return None;
+    }
+    let mut out = None;
+    narf_firmware_fdt::for_phandle(info.blob, phandle, |_, props, _| {
+        for (n, v) in props {
+            if n == name {
+                out = Some(Vec::from(v));
+            }
+        }
+    });
+    out
+}
+
+/// Tear down every DT context owned by one module (unload backstop;
+/// the PCI unregister path tears down all of an owner's contexts,
+/// this one only the DT ones so a module holding both kinds loses
+/// each through its own registry).
+pub fn remove_module_dt_contexts(owner: u64) {
+    let contexts = {
+        let mut all = DEVICE_CTXS.lock();
+        let mut owned = Vec::new();
+        let mut idx = 0;
+        while idx < all.len() {
+            if all[idx].owner == owner && all[idx].dt.is_some() {
+                owned.push(all.remove(idx));
+            } else {
+                idx += 1;
+            }
+        }
+        owned
+    };
+    for ctx in contexts {
+        teardown_device_ctx(ctx);
+    }
+}
+
+/// Remove one DT context by token (a declined module probe).
+pub fn remove_dt_device_ctx(token: u64) {
+    remove_device_ctx(token);
 }
 
 fn remove_device_ctx(token: u64) {

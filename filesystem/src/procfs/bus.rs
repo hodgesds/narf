@@ -117,7 +117,7 @@ impl ProcFile for PciDevicesFile {
         for d in &devs {
             let pcie_addr = match d.kind {
                 BusKind::Pcie { addr, .. } => addr,
-                BusKind::VirtioMmio { .. } => continue,
+                _ => continue,
             };
             let cfg_phys = match d.kind {
                 BusKind::Pcie { cfg_phys, .. } => cfg_phys.raw(),

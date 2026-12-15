@@ -719,7 +719,7 @@ pub fn sibling_function(device: &BusDevice, function: u8) -> Option<BusDevice> {
 fn pcie_cfg_phys(device: &BusDevice) -> Result<PhysAddr, PciError> {
     match device.kind {
         BusKind::Pcie { cfg_phys, .. } => Ok(cfg_phys),
-        BusKind::VirtioMmio { .. } => Err(PciError::NotPcie),
+        _ => Err(PciError::NotPcie),
     }
 }
 
@@ -981,6 +981,6 @@ pub fn requester_id(device: &BusDevice) -> Option<u16> {
         BusKind::Pcie { addr, .. } => {
             Some(((addr.bus as u16) << 8) | ((addr.device as u16) << 3) | (addr.function as u16))
         }
-        BusKind::VirtioMmio { .. } => None,
+        _ => None,
     }
 }
