@@ -224,10 +224,15 @@ pub fn unregister_module_input_sinks(owner: u64) {
 
 use narf_kernel_test::{kernel_test_in, TestResult};
 
+/// Result of draining the global input rings: the event count plus
+/// the last key (`code`, `pressed`) and last switch (`code`, `on`)
+/// seen, if any.
+type DrainedEvents = (u32, Option<(KeyCode, bool)>, Option<(u16, bool)>);
+
 /// Drain the global input rings into a count of key/switch events,
 /// returning the last key and switch seen. The fixtures share the
 /// global rings, so each drains before and after itself.
-fn drain_events() -> (u32, Option<(KeyCode, bool)>, Option<(u16, bool)>) {
+fn drain_events() -> DrainedEvents {
     let mut count = 0;
     let mut last_key = None;
     let mut last_switch = None;
