@@ -1165,6 +1165,17 @@ Host KABI-model coverage is `src/module_tests.rs`; the `modules/e2e/wired`
 kernel smoke loads the real `.ko`, checks its match rows and probe
 rejection, and unloads it.
 
+### ixgbe module ownership split
+
+`ixgbe.ko` binds only the 82599 and X540 ids (`module_hw::MODULE_DEV_IDS`).
+The facade feature `ixgbe-module-only` enables the crate's `module-only`
+feature, so the built-in driver registers only the X550, X550EM and E610
+ids (`BUILTIN_ONLY_DEV_IDS`) and leaves the 82599/X540 ids to the module.
+The two sets partition the built-in match table; the
+`smoke_ixgbe_link_mac_family_table` kernel test checks that no id is in both and
+none is in neither. The x86_64 release kernel selects the feature and
+`packaging/release-modules.toml` autoloads `ixgbe.ko`.
+
 ## 4. Invariants & safety properties
 
 - Received frames are placed into buffers the driver domain *owns*; no

@@ -541,9 +541,9 @@ jobs:
         run: cargo narf test boot-smoke --arch=x86_64
 
   # The release image is the one configuration no CI job boots:
-  # configs/release.toml selects six drivers as "m" (aqc1xx, e1000,
-  # i40e, igc, mlx4, nvme), packaging/release-modules.toml adds two
-  # more autoload modules, and release.yml builds twelve further
+  # configs/release.toml selects ten drivers as "m" (aqc1xx, e1000,
+  # forcedeth, i40e, igb, igc, mlx4, rtl8139, vmxnet3, nvme),
+  # packaging/release-modules.toml adds three more autoload modules, and release.yml builds twelve further
   # module crates into the initramfs -- but boot-smoke above builds
   # the default all-built-in config, so a broken release composition
   # (module ABI stamp, autoload list, module-only feature ownership)
@@ -605,7 +605,7 @@ jobs:
           done
           cargo narf build efi-image --smoke \
             --config release --composition packaging/release-modules.toml \
-            --features narf-drivers-net/rtl8125-module-only,narf-drivers-net/rtl8127-module-only,narf-drivers-bluetooth-btintel-pcie/module-only,narf-drivers-wireless/iwlwifi-module-only \
+            --features narf-drivers-net/rtl8125-module-only,narf-drivers-net/rtl8127-module-only,narf-drivers-net/ixgbe-module-only,narf-drivers-bluetooth-btintel-pcie/module-only,narf-drivers-wireless/iwlwifi-module-only \
             --allow-unsigned-modules "${module_args[@]}"
 
   # ── musl-demo, split into a build-once job + a per-subsystem-group matrix ──

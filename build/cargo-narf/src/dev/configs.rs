@@ -1139,7 +1139,17 @@ mod tests {
             STORAGE_KEYS.len(),
             "storage keys complete"
         );
-        let module_keys = ["aqc1xx", "e1000", "i40e", "igc", "mlx4"];
+        let module_keys = [
+            "aqc1xx",
+            "e1000",
+            "forcedeth",
+            "i40e",
+            "igb",
+            "igc",
+            "mlx4",
+            "rtl8139",
+            "vmxnet3",
+        ];
         for (key, selection) in &config.net {
             let expected = if module_keys.contains(key) {
                 Selection::Module
@@ -1176,8 +1186,18 @@ mod tests {
                 },
                 ModuleSelection {
                     group: "net",
+                    key: "forcedeth",
+                    package: "narf-drivers-net-forcedeth",
+                },
+                ModuleSelection {
+                    group: "net",
                     key: "i40e",
                     package: "narf-drivers-net-i40e",
+                },
+                ModuleSelection {
+                    group: "net",
+                    key: "igb",
+                    package: "narf-drivers-net-igb",
                 },
                 ModuleSelection {
                     group: "net",
@@ -1190,6 +1210,16 @@ mod tests {
                     package: "narf-drivers-net-mlx4",
                 },
                 ModuleSelection {
+                    group: "net",
+                    key: "rtl8139",
+                    package: "narf-drivers-net-rtl8139",
+                },
+                ModuleSelection {
+                    group: "net",
+                    key: "vmxnet3",
+                    package: "narf-drivers-net-vmxnet3",
+                },
+                ModuleSelection {
                     group: "storage",
                     key: "nvme",
                     package: "narf-drivers-nvme",
@@ -1199,9 +1229,13 @@ mod tests {
         let removed = [
             "narf-drivers-net/aqc1xx",
             "narf-drivers-net/e1000",
+            "narf-drivers-net/forcedeth",
             "narf-drivers-net/i40e",
+            "narf-drivers-net/igb",
             "narf-drivers-net/igc",
             "narf-drivers-net/mlx4",
+            "narf-drivers-net/rtl8139",
+            "narf-drivers-net/vmxnet3",
             "drivers-nvme",
         ];
         let expected: Vec<String> = all_features()
@@ -1222,18 +1256,23 @@ mod tests {
         let plan = composition::load(&root, Some(&manifest), &[], &config_modules, true)
             .expect("load release module composition");
 
-        assert_eq!(plan.modules().count(), 8);
+        assert_eq!(plan.modules().count(), 13);
         assert!(plan.modules().all(|component| component.autoload));
         assert_eq!(
             composition::boot_arguments(&plan),
             [concat!(
                 "modules_load=lib/modules/narf_drivers_net_realtek.ko,",
+                "lib/modules/narf_drivers_net_ixgbe.ko,",
                 "lib/modules/narf_drivers_bluetooth_btintel_pcie.ko,",
                 "lib/modules/narf_drivers_net_aqc1xx.ko,",
                 "lib/modules/narf_drivers_net_e1000.ko,",
+                "lib/modules/narf_drivers_net_forcedeth.ko,",
                 "lib/modules/narf_drivers_net_i40e.ko,",
+                "lib/modules/narf_drivers_net_igb.ko,",
                 "lib/modules/narf_drivers_net_igc.ko,",
                 "lib/modules/narf_drivers_net_mlx4.ko,",
+                "lib/modules/narf_drivers_net_rtl8139.ko,",
+                "lib/modules/narf_drivers_net_vmxnet3.ko,",
                 "lib/modules/narf_drivers_nvme.ko"
             )]
         );
@@ -1290,7 +1329,7 @@ mod tests {
             .map(|(group, key, _)| module_crate_manifest(group, key))
             .collect();
 
-        // Release config and composition supply eight modules. The
+        // Release config and composition supply 13 modules. The
         // explicit list supplies the 12 keyless crates.
         let efi = release_yml_step(&text, "Build native EFI image (x86_64)");
         assert!(
@@ -1304,6 +1343,7 @@ mod tests {
         for feature in [
             "narf-drivers-net/rtl8125-module-only",
             "narf-drivers-net/rtl8127-module-only",
+            "narf-drivers-net/ixgbe-module-only",
             "narf-drivers-bluetooth-btintel-pcie/module-only",
             "narf-drivers-wireless/iwlwifi-module-only",
         ] {
@@ -1405,7 +1445,7 @@ mod tests {
             stage.contains(r#"dest="assets/$stem-$arch.ko""#),
             "staging step must name assets <stem>-<arch>.ko: {stage}"
         );
-        for check in ["x86_64) want=23", "aarch64) want=27", "-eq 50"] {
+        for check in ["x86_64) want=28", "aarch64) want=27", "-eq 55"] {
             assert!(
                 stage.contains(check),
                 "staging step must check {check}: {stage}"

@@ -82,17 +82,19 @@ copy has non-loadable symbol/debug sections stripped.
 
 The [x86_64 release workflow](../.github/workflows/release.yml) passes
 `--config release` to read [configs/release.toml](../configs/release.toml).
-The preset builds aqc1xx, e1000, i40e, igc, mlx4 and NVMe as modules.
+The preset builds aqc1xx, e1000, forcedeth, i40e, igb, igc, mlx4, rtl8139,
+vmxnet3 and NVMe as modules.
 NVMe autoloads before root discovery so it can publish the boot disk.
 
-The release EFI image stages 20 unsigned modules, each stamped with the
+The release EFI image stages 25 unsigned modules, each stamped with the
 kernel ABI. The embedded `modules_load=` list autoloads them before PCI
 probing. The workflow uses [release-modules.toml](../packaging/release-modules.toml)
-to stage Realtek and Intel PCIe Bluetooth alongside the preset modules and
-the explicit `--module-crate` entries. The release kernel gives the Realtek
-module the RTL8125 and RTL8127 matches and gives `iwlwifi.ko` and
-`btintel_pcie.ko` the Intel radio matches. The built-in Realtek drivers
-still cover the other PCI IDs.
+to stage Realtek, ixgbe and Intel PCIe Bluetooth alongside the preset
+modules and the explicit `--module-crate` entries. The release kernel gives
+the Realtek module the RTL8125 and RTL8127 matches, gives `ixgbe.ko` the
+82599 and X540 matches and gives `iwlwifi.ko` and `btintel_pcie.ko` the
+Intel radio matches. The built-in Realtek drivers still cover the other
+Realtek PCI IDs, and the built-in ixgbe driver keeps X550, X550EM and E610.
 
 For a local build, `cargo narf build efi-image --config release` uses the
 same driver preset. A local config can also select supported drivers

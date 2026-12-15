@@ -628,6 +628,22 @@ fn smoke_ixgbe_link_mac_family_table() -> TestResult {
             return TestResult::Fail("two device ids share a name");
         }
     }
+    // The `module-only` split is exact: every match-table id is either an
+    // 82599/X540 id (the set `ixgbe.ko` binds) or a built-in-only id, never
+    // both, so the built-in driver and the module never claim the same id
+    // and no id is left unclaimed.
+    for did in super::ALL_DEV_IDS {
+        let module_id = m82599.contains(did) || x540.contains(did);
+        if module_id == super::BUILTIN_ONLY_DEV_IDS.contains(did) {
+            return TestResult::Fail("ixgbe module-only id split is not exact");
+        }
+        if link::mac_kind(*did) == MacKind::Other && module_id {
+            return TestResult::Fail("module-bound id has no 82599/X540 MAC");
+        }
+    }
+    if super::ALL_DEV_IDS.len() != m82599.len() + x540.len() + super::BUILTIN_ONLY_DEV_IDS.len() {
+        return TestResult::Fail("ixgbe match table has duplicate ids");
+    }
     // `ixgbe_is_sfp`: the SFP+ and QSFP+ cages, nothing else.
     let qsfp = MacInfo::new(IXGBE_DEV_82599_QSFP_SF_QP, 0);
     if !qsfp.is_sfp()
