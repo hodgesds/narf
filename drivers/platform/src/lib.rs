@@ -101,6 +101,10 @@ pub mod intel_hid;
 pub mod intel_pmc_core;
 /// Intel PMC USB Type-C mux (`INTC105C`) over the PMC IPC.
 pub mod intel_pmc_mux;
+/// Intel PMT telemetry discovery-table decode (Linux
+/// `drivers/platform/x86/intel/pmt/telemetry.c`).
+#[cfg(target_arch = "x86_64")]
+pub mod intel_pmt;
 /// Intel SCU / PMC IPC mailbox (`INTC1026`).
 pub mod intel_scu_ipc;
 /// Intel VSEC / PMT — telemetry + crashlog capability discovery.
