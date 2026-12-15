@@ -56,6 +56,7 @@ pub mod kabi_data;
 pub mod kabi_data_rx;
 pub mod kabi_data_xdp;
 pub mod kabi_hci;
+pub mod kabi_input;
 pub mod kabi_macsec;
 pub mod kabi_net;
 pub mod kabi_pci_firmware;

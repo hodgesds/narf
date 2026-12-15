@@ -523,6 +523,10 @@ pub fn capture() {
 // `bcm2835-aux-spi-dt`, `bcm2835-aux-spi`, `ath12k`) account
 // for the rest. Total is now 359: early 3, core 3, postcore 2,
 // arch 1, subsys 195, fs 10, device 44, late 101. The
+// DELTA (#3944 input/platform lane): Subsys gains `acpi-input`
+// (directly after `acpi-buttons`, its registration order in
+// `drivers/platform/src/lib.rs`, x86_64-only like its neighbours).
+// Subsys is now 196, total 360. CI's census smoke is the judge.
 // `intel-npu` entry keeps main's `intel-npu-no-builtin` cfg
 // gate (semantic union). CI's census smoke on the rebased
 // head is the judge.
@@ -678,6 +682,7 @@ const BASELINE_X86_64: [&[&str]; 8] = [
         "platform-thermal-pm",
         "acpi-lid",
         "acpi-buttons",
+        "acpi-input",
         "acpi-ec-hotkeys",
         "intel-hid",
         "amd-asf",
@@ -747,7 +752,7 @@ const BASELINE_X86_64: [&[&str]; 8] = [
         "itco_wdt",
         "pl011",
         "psmouse",
-    ], // subsys: 195
+    ], // subsys: 196
     &[
         "modules-sysfs",
         "dynamic-debug-control",

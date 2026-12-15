@@ -130,6 +130,7 @@ members = [
     "drivers/graphics",
     "drivers/platform",
     "drivers/platform/system76_kbd",
+    "drivers/platform/acpi_input",
     "drivers/platform/thinkpad_led",
     "drivers/pwm-lpss",
     "drivers/soc/qcom",

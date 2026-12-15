@@ -3684,6 +3684,107 @@ kernel_abi! {
         crate::kabi_platform::unregister_module_led(owner, name, true)
     }
 
+    /// Register an input-report sink for this module (Linux
+    /// `input_register_device`, narrowed to the key/switch report
+    /// surface a platform leaf needs). `name` is the sink's
+    /// exclusive name; on success `generation_out` receives the
+    /// generation every report and the unregister must present —
+    /// the (owner, generation) pair is the sink's identity, so a
+    /// previous load's generation is stale after unload/reload
+    /// even when the owner id is reused. Returns `0`, `-EINVAL`
+    /// for a null/empty/non-UTF-8 name or a null `generation_out`,
+    /// `-EBUSY` when another module owns the name, `-EEXIST` when
+    /// this module already has a sink with the name (unregister
+    /// first). The registry, dedup, and synthesized-release rules
+    /// live in `kabi_input.rs`.
+    ///
+    /// # Safety
+    /// `name` must name `name_len` readable bytes;
+    /// `generation_out` must name a writable `u64`.
+    requires narf_capabilities::CapKind::PlatformDriver;
+    fn narf_input_register(
+        name: *const u8,
+        name_len: usize,
+        generation_out: *mut u64,
+    ) -> i32 {
+        if name.is_null() || name_len == 0 || generation_out.is_null() {
+            return -22;
+        }
+        // SAFETY: the module promises the byte range is readable.
+        let name_bytes = unsafe { core::slice::from_raw_parts(name, name_len) };
+        let Ok(name) = core::str::from_utf8(name_bytes) else {
+            return -22;
+        };
+        let owner = crate::kabi_platform::calling_owner();
+        match crate::kabi_input::register_input_sink(owner, name) {
+            Ok(generation) => {
+                // SAFETY: `generation_out` is non-null (checked).
+                unsafe { *generation_out = generation };
+                0
+            }
+            Err(errno) => errno,
+        }
+    }
+
+    /// Report a key press (`pressed != 0`) or release through this
+    /// module's sink `generation` (Linux `input_report_key` +
+    /// `input_sync`, fused: NARF's input core has no sync frame).
+    /// `code` is a Linux evdev `KEY_*` code and must decode to a
+    /// real `KeyCode`. Repeat edges are filtered kernel-side.
+    /// Returns `0`, `-EINVAL` for an unmapped code, `-ENODEV` when
+    /// (owner, generation) names no live sink.
+    ///
+    /// # Safety
+    /// No pointers are taken. The call is unsafe because it is part
+    /// of the module ABI surface (see the header): it injects input
+    /// events on the caller's behalf.
+    requires narf_capabilities::CapKind::PlatformDriver;
+    fn narf_input_report_key(generation: u64, code: u32, pressed: u32) -> i32 {
+        let Ok(code) = u16::try_from(code) else {
+            return -22;
+        };
+        let owner = crate::kabi_platform::calling_owner();
+        crate::kabi_input::report_key(owner, generation, code, pressed != 0)
+    }
+
+    /// Report a switch's new absolute state through this module's
+    /// sink `generation` (Linux `input_report_switch`). `code` is
+    /// a Linux evdev `SW_*` code (`SW_LID` on = lid closed).
+    /// Repeat states are filtered kernel-side. Returns `0`,
+    /// `-EINVAL` for a code past `SW_MAX`, `-ENODEV` when (owner,
+    /// generation) names no live sink.
+    ///
+    /// # Safety
+    /// No pointers are taken. The call is unsafe because it is part
+    /// of the module ABI surface (see the header): it injects input
+    /// events on the caller's behalf.
+    requires narf_capabilities::CapKind::PlatformDriver;
+    fn narf_input_report_switch(generation: u64, code: u32, on: u32) -> i32 {
+        let Ok(code) = u16::try_from(code) else {
+            return -22;
+        };
+        let owner = crate::kabi_platform::calling_owner();
+        crate::kabi_input::report_switch(owner, generation, code, on != 0)
+    }
+
+    /// Unregister this module's sink `generation` (Linux
+    /// `input_unregister_device`). Keys still pressed and switches
+    /// still on through the sink get synthesized releases first,
+    /// so unload cannot leave a stuck key or a closed lid in the
+    /// input core; the loader backstop does the same when exit
+    /// never runs. Returns `0`, or `-ENODEV` when (owner,
+    /// generation) names no live sink.
+    ///
+    /// # Safety
+    /// No pointers are taken. The call is unsafe because it is part
+    /// of the module ABI surface (see the header): it mutates
+    /// module-owned registration state on the caller's behalf.
+    requires narf_capabilities::CapKind::PlatformDriver;
+    fn narf_input_unregister(generation: u64) -> i32 {
+        let owner = crate::kabi_platform::calling_owner();
+        crate::kabi_input::unregister_input_sink(owner, generation)
+    }
+
     /// Register a LED trigger as a module (Linux
     /// `led_trigger_register`; triggers are `tristate` modules).
     /// `compute` is `extern "C" fn(cookie: u64,
