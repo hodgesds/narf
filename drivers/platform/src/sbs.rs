@@ -58,10 +58,30 @@
 //! CapacityLow), driven from [`SbsBattery::poll`], which the
 //! snapshot path invokes opportunistically — the same effective
 //! cadence as the control-method `_BST` path. AC notifications also
-//! schedule a one-second delayed poll of every pack. The spec's event
-//! path (SMBus Alarm Notify → EC SCI, ACPI §10.1.1) is not
-//! wired: the in-tree ICH SMBus host has no host-notify
-//! receiver, so polling is the v1 mechanism.
+//! schedule a one-second delayed poll of every pack.
+//!
+//! Alert path: a pack, charger or manager raising the SMBus
+//! Alarm Notify (Host Notify to the host address 0x08, ACPI
+//! §10.1.1) is latched by the ICH host's Host Notify receiver
+//! (`crate::smbus::take_host_notify`) and drained at the top of
+//! [`snapshots`] / [`poll_all`]. An alert from a subsystem
+//! address (0x09 charger, 0x0A manager/selector, 0x0B battery)
+//! refreshes every pack and emits one unconditional 0x80 —
+//! Linux `sbs_alert` → `power_supply_changed`
+//! (drivers/power/supply/sbs-battery.c) and `sbsm_alert`
+//! forwarding to its batteries (sbs-manager.c). Alerts from
+//! other addresses are dropped, as Linux drops a host notify
+//! with no client at that address. Delivery latency is bounded
+//! by the poll cadence: the host probe masks INTx and no IRQ
+//! handler is registered for it yet (see `crate::smbus`).
+//!
+//! GPIO battery-detect is not wired: Linux's detect GPIO is a
+//! device-tree property of the standalone sbs-battery /
+//! sbs-manager clients; an `ACPI0002` subsystem defines no
+//! detect pin, and this crate has no GPIO dependency or pin
+//! assignment to ground one on. Presence stays probe-based
+//! (selector `OK_TO_USE` / battery NAK), as in Linux's ACPI
+//! SBS driver.
 //!
 //! Capacity units: `BatteryMode.CAPACITY_MODE` selects whether the
 //! capacity registers read in mA / mAh or 10 mW / 10 mWh, and
@@ -104,6 +124,10 @@ mod charger;
 
 // ── Fixed SMBus addresses (ACPI 6.4 Table 10.1) ─────────────────
 
+/// SMBus host — the target of the Alarm Notify / Host Notify
+/// protocol. The host never answers as a client at this
+/// address; a notify *from* it is not a subsystem alert.
+pub const ADDR_HOST: u8 = 0x08;
 /// Smart Battery Charger.
 pub const ADDR_CHARGER: u8 = 0x09;
 /// Smart Battery System Manager **or** Selector (same address;
@@ -898,6 +922,15 @@ impl<T: SbsTransport> SbsBattery<T> {
     /// `REMAINING_CAPACITY_ALARM`. This is the SBS counterpart
     /// of the control-method battery's ACPI Notify handling.
     pub fn poll(&mut self) -> Result<PollOutcome, SbsError> {
+        self.poll_inner(true)
+    }
+
+    /// [`SbsBattery::poll`] with the StatusChanged fan-out
+    /// optionally suppressed: the alert path emits one
+    /// unconditional 0x80 for the whole subsystem (Linux
+    /// `power_supply_changed`), so per-pack change notifies
+    /// would double-report. The CapacityLow edge always fires.
+    fn poll_inner(&mut self, notify_on_change: bool) -> Result<PollOutcome, SbsError> {
         let status = self.read_status()?;
         let key = (status.status_word, status.charge_state());
         let status_changed = self.last_status != Some(key);
@@ -905,7 +938,7 @@ impl<T: SbsTransport> SbsBattery<T> {
             .last_status
             .is_some_and(|(w, _)| w & battery_status::REMAINING_CAPACITY_ALARM != 0);
         let capacity_low = status.capacity_alarm() && !was_alarm;
-        if status_changed {
+        if status_changed && notify_on_change {
             narf_power::battery::notify(0x80);
         }
         if capacity_low {
@@ -1020,6 +1053,45 @@ impl<T: SbsTransport> SbsSubsystem<T> {
     pub fn batteries_mut(&mut self) -> &mut [SbsBattery<T>] {
         &mut self.batteries
     }
+
+    /// Handle one drained Host Notify. An alert from a
+    /// subsystem address refreshes every pack and emits one
+    /// unconditional 0x80 StatusChanged — Linux `sbs_alert`
+    /// calls `power_supply_changed` without diffing first,
+    /// and `sbsm_alert` forwards a manager alert to its
+    /// batteries; the charger address is included because a
+    /// charger state change alters charge state. Any other
+    /// address is not ours and is dropped. Returns how many
+    /// packs refreshed, or `None` when the alert was not a
+    /// subsystem address. The notify data word carries no
+    /// SBS-defined payload and is not interpreted.
+    pub fn handle_host_notify(&mut self, notify: crate::smbus::HostNotify) -> Option<usize> {
+        if !is_sbs_alert_addr(notify.addr) {
+            return None;
+        }
+        Some(self.refresh_after_alert())
+    }
+
+    /// Refresh every pack after an alert and emit the single
+    /// unconditional StatusChanged. Per-pack change notifies
+    /// are suppressed so subscribers see one event per alert,
+    /// however many packs changed (or none).
+    pub fn refresh_after_alert(&mut self) -> usize {
+        let mut n = 0;
+        for bat in &mut self.batteries {
+            if bat.poll_inner(false).is_ok() {
+                n += 1;
+            }
+        }
+        narf_power::battery::notify(0x80);
+        n
+    }
+}
+
+/// Whether a Host Notify source address belongs to the SBS
+/// subsystem (charger / manager-or-selector / battery).
+pub fn is_sbs_alert_addr(addr: u8) -> bool {
+    matches!(addr, ADDR_CHARGER | ADDR_MANAGER_OR_SELECTOR | ADDR_BATTERY)
 }
 
 /// Run subsystem discovery over `transport`. `sbs_count` is the
@@ -1184,16 +1256,43 @@ impl PowerSource for SbsPowerSource {
     }
 }
 
+/// Drain latched Host Notifies from the ICH receiver,
+/// returning whether any came from a subsystem address.
+/// Bounded: the hardware latches one notify at a time, so a
+/// handful of drains covers a burst without spinning on a
+/// device that notifies continuously. Drained before the
+/// subsystem lock is taken — the receiver drain takes the
+/// controller lock, and the transport path takes it under the
+/// subsystem lock, so the two are never held together here.
+fn drain_sbs_alerts() -> bool {
+    let mut alerted = false;
+    for _ in 0..8 {
+        match crate::smbus::take_host_notify() {
+            Some(notify) => alerted |= is_sbs_alert_addr(notify.addr),
+            None => break,
+        }
+    }
+    alerted
+}
+
 /// Poll every SBS pack once in slot order, omitting failed reads.
+/// A latched subsystem alert is drained first and reported as
+/// one unconditional StatusChanged; the snapshot poll itself
+/// is the refresh, so per-pack change notifies are suppressed
+/// for that pass.
 pub fn snapshots() -> Vec<(BatteryInfo, BatteryState)> {
+    let alerted = drain_sbs_alerts();
     let mut guard = SUBSYSTEM.lock();
     let Some(sub) = guard.as_mut() else {
         return Vec::new();
     };
+    if alerted {
+        narf_power::battery::notify(0x80);
+    }
     sub.batteries
         .iter_mut()
         .filter_map(|bat| {
-            let outcome = bat.poll().ok()?;
+            let outcome = bat.poll_inner(!alerted).ok()?;
             Some((
                 bat.info().to_battery_info(),
                 outcome.status.to_battery_state(bat.info()),
@@ -1210,11 +1309,18 @@ mod manager_supply;
 
 /// Poll every discovered SBS battery, driving the notify
 /// fan-out. Returns how many batteries polled successfully.
+/// A latched subsystem alert turns the pass into an alert
+/// refresh: every pack re-read, one unconditional
+/// StatusChanged (see [`SbsSubsystem::refresh_after_alert`]).
 pub fn poll_all() -> usize {
+    let alerted = drain_sbs_alerts();
     let mut guard = SUBSYSTEM.lock();
     let Some(sub) = guard.as_mut() else {
         return 0;
     };
+    if alerted {
+        return sub.refresh_after_alert();
+    }
     let mut n = 0;
     for bat in &mut sub.batteries {
         if bat.poll().is_ok() {
@@ -2174,6 +2280,71 @@ mod tests {
         TestResult::Pass
     }
     kernel_test_in!("drivers-platform-sbs", smoke_sbs_alarm_poll_notifies);
+
+    fn smoke_sbs_host_notify_alert() -> TestResult {
+        // Address classification: charger / manager / battery
+        // are subsystem alerts; the host address itself and
+        // unrelated devices are not.
+        for (addr, want) in [
+            (ADDR_HOST, false),
+            (ADDR_CHARGER, true),
+            (ADDR_MANAGER_OR_SELECTOR, true),
+            (ADDR_BATTERY, true),
+            (0x50, false),
+        ] {
+            check!(
+                is_sbs_alert_addr(addr) == want,
+                "alert address classification drifted"
+            );
+        }
+        let bus = Arc::new(FakeBus::new(vec![Some(battery_a())], None, None, None));
+        let mut sub = discover(bus.clone(), 0);
+        check!(sub.batteries().len() == 1, "battery published");
+        // A foreign notify is dropped without touching the pack.
+        let foreign = crate::smbus::HostNotify {
+            addr: 0x50,
+            data: 0,
+        };
+        check!(
+            sub.handle_host_notify(foreign).is_none(),
+            "foreign host notify must be dropped"
+        );
+        check!(
+            sub.batteries()[0].last_status.is_none(),
+            "foreign notify must not refresh packs"
+        );
+        // A battery alert refreshes the pack (last_status
+        // latched) even though nothing was polled before.
+        let alert = crate::smbus::HostNotify {
+            addr: ADDR_BATTERY,
+            data: 0,
+        };
+        match sub.handle_host_notify(alert) {
+            Some(1) => {}
+            _ => return TestResult::Fail("battery alert must refresh one pack"),
+        }
+        check!(
+            sub.batteries()[0].last_status.is_some(),
+            "alert refresh must latch pack status"
+        );
+        // A manager alert forwards to the packs the same way
+        // (Linux sbsm_alert), after a status change.
+        bus.set_word(0, CMD_BATTERY_STATUS, 0x02C0);
+        let mgr = crate::smbus::HostNotify {
+            addr: ADDR_MANAGER_OR_SELECTOR,
+            data: 0xFFFF,
+        };
+        match sub.handle_host_notify(mgr) {
+            Some(1) => {}
+            _ => return TestResult::Fail("manager alert must refresh packs"),
+        }
+        match sub.batteries()[0].last_status {
+            Some((0x02C0, _)) => {}
+            _ => return TestResult::Fail("manager alert refresh missed new status"),
+        }
+        TestResult::Pass
+    }
+    kernel_test_in!("drivers-platform-sbs", smoke_sbs_host_notify_alert);
 
     fn smoke_sbs_capacity_level() -> TestResult {
         use battery_status::{
