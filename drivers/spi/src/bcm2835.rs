@@ -36,9 +36,9 @@
 //!   poll. `cs-gpios` (GPIO chip-selects) are not parsed; only
 //!   the controller's own CS lines (`num-cs`, defaulting to the
 //!   three CS encodings the hardware exposes) are driven.
-//! - 3-wire mode, CS-high polarity per device, and the AUX
-//!   SPI1/SPI2 controllers (`brcm,bcm2835-aux-spi`), which are a
-//!   different register block.
+//! - 3-wire mode and CS-high polarity per device. The AUX
+//!   SPI1/SPI2 controllers (`brcm,bcm2835-aux-spi`) are a
+//!   different register block, handled in [`super::bcm2835aux`].
 
 extern crate alloc;
 
