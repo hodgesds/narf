@@ -6,7 +6,7 @@
 //! `_OSC` ownership handshake a Thunderbolt module must win before
 //! it starts NHI ring 0, mirroring the built-in CM's
 //! `drivers/thunderbolt/src/firmware.rs` (Linux `drivers/acpi/bus.c`
-//! + USB4 `_OSC`): platform `_OSC` must grant USB4 capability
+//! and USB4 `_OSC`): platform `_OSC` must grant USB4 capability
 //! (bit 18), then the USB4 `_OSC` query/commit pair ANDs the
 //! requested tunnel mask (USB3|DP|PCIe|XDomain) with firmware's
 //! grant. The result is cached: `_OSC` is a platform-wide,

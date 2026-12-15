@@ -7,7 +7,7 @@
 //! No allocation, no I/O: the loadable `.ko` programs ring 0 with
 //! exactly the register offsets, descriptor flags and CRC the
 //! built-in `ring.rs` uses (Linux `drivers/thunderbolt/nhi_regs.h`
-//! + `nhi.c`), and classifies firmware ownership with the built-in
+//! and `nhi.c`), and classifies firmware ownership with the built-in
 //! `icm.rs` rule. The built-in CM remains the full implementation;
 //! this is the fixed subset a module needs to bring ring 0 up,
 //! exchange control packets, and stand down safely.
