@@ -216,7 +216,6 @@ use narf_input::{
 extern crate alloc;
 use alloc::string::String;
 use alloc::sync::Arc;
-use alloc::vec::Vec;
 
 use crate::alps::{self, AlpsDecode, AlpsDecoder, AlpsEvent, AlpsFields, AlpsProtocol};
 use crate::i8042::{PS2_CMD, PS2_DATA, PS2_STATUS};
@@ -1444,44 +1443,47 @@ impl PsmouseQuirkInputs {
     }
 }
 
+/// Linux `pnp_aux_devids` (`drivers/input/serio/i8042-acpipnpio.h`):
+/// the PnP IDs the i8042 AUX-port driver binds, matched against every
+/// PnP ID of a device (`_HID` and `_CID`) with Linux `compare_pnp_id`.
+const PNP_AUX_DEVIDS: &[&str] = &[
+    "AUI0200", "FJC6000", "FJC6001", "PNP0f03", "PNP0f0b", "PNP0f0e", "PNP0f12", "PNP0f13",
+    "PNP0f19", "PNP0f1c", "SYN0801",
+];
+
 /// The serio PNP firmware id of the PS/2 AUX port (Linux
-/// `serio->firmware_id`, e.g. `"PNP: SYN3014 PNP0f13"`): the
-/// `_HID` + `_CID` of the ACPI device whose `_HID` is `PNP0F13`
-/// — the BIOS lists the touchpad's own PNP ID as a compatible ID
-/// of the PS/2 port device, which is how Linux sees it. The HID
-/// comparison is case-insensitive (`_HID` may be stored as the
-/// integer EISA form, which decodes uppercase, or as a string in
-/// either case). Empty when no PNP0F13 node exists (QEMU's DSDT
-/// has one, but a device-tree / FDT boot has no ACPI at all).
+/// `serio->firmware_id`, e.g. `"PNP: LEN0068 PNP0f13"`): the PnP ID
+/// list (`_HID` first, then `_CID`) of the ACPI device the i8042
+/// AUX-port driver binds, as Linux `i8042_pnp_aux_probe` records it.
+/// The device is found the way Linux's pnp core finds it: any of its
+/// PnP IDs — usually the `_CID` — matches [`PNP_AUX_DEVIDS`]. On a
+/// ThinkPad the TrackPoint/touchpad node is `_HID` `LEN0068` with
+/// `_CID` `PNP0F13`, and that `LEN0068` is what the Synaptics /
+/// TrackPoint quirk tables key on, so a `_HID`-only `PNP0F13` match
+/// would leave the id empty there. Empty when no such node exists
+/// (QEMU's DSDT has one, but a device-tree / FDT boot has no ACPI at
+/// all).
 fn collect_psmouse_pnp_firmware_id() -> String {
-    let mut ids: Vec<String> = Vec::new();
-    let push_id = |id: &str, ids: &mut Vec<String>| {
-        if !id.is_empty() && !ids.iter().any(|seen| seen.eq_ignore_ascii_case(id)) {
-            ids.push(String::from(id));
-        }
-    };
+    let mut out = String::new();
     narf_aml::for_each_device(|node| {
-        let Some(hid) = narf_aml::device_hid(&node.path) else {
-            return;
-        };
-        if !hid.eq_ignore_ascii_case("PNP0F13") {
+        if !out.is_empty() {
             return;
         }
-        push_id(&hid, &mut ids);
-        for cid in narf_aml::device_cids(&node.path) {
-            push_id(&cid, &mut ids);
+        let ids = narf_aml::pnp::pnp_ids(&node.path);
+        let is_aux = ids.iter().any(|id| {
+            PNP_AUX_DEVIDS
+                .iter()
+                .any(|want| narf_aml::pnp::compare_pnp_id(id, want))
+        });
+        if !is_aux {
+            return;
+        }
+        out.push_str("PNP:");
+        for id in &ids {
+            out.push(' ');
+            out.push_str(id);
         }
     });
-    if ids.is_empty() {
-        return String::new();
-    }
-    let mut out = String::from("PNP: ");
-    for (i, id) in ids.iter().enumerate() {
-        if i > 0 {
-            out.push(' ');
-        }
-        out.push_str(id);
-    }
     out
 }
 
