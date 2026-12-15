@@ -2,32 +2,50 @@
 // SPDX-FileCopyrightText: NARF contributors
 // Linux kernel credits: see LICENSES.md.
 
-//! Realtek USB Bluetooth firmware setup (RTL8761 / RTL8852 / RTL8822).
+//! Realtek USB Bluetooth firmware setup (every USB chip Linux's
+//! `btrtl` knows: 8723A/B/D, 8821A/C, 8761A/BU/CU, 8822B/C,
+//! 8852A/B/BT/C, 8851B, 8922A).
 //!
-//! Realtek controllers boot a ROM patcher: the host reads the ROM
-//! version, selects the matching patch from the vendor firmware file,
-//! and downloads it with HCI vendor opcode 0xFC20. Only after the
-//! download does the controller answer normal HCI.
+//! Realtek controllers boot a ROM patcher: the host identifies the
+//! chip, reads the ROM version, selects the matching patch from the
+//! vendor firmware file, and downloads it with HCI vendor opcode
+//! 0xFC20. Only after the download does the controller answer
+//! normal HCI.
 //!
 //! Reference: Linux `drivers/bluetooth/btrtl.c` and
 //! `drivers/bluetooth/btrtl.h` (GPL-2.0-or-later), consulted under
 //! NARF's GPL-2.0-or-later licensing, plus the in-tree quirk table
-//! (`bluetooth/src/btusb_quirks.rs`, whose Realtek names come from
-//! the same file).
+//! (`bluetooth/src/btusb_quirks.rs`, which routes every Linux
+//! `BTUSB_REALTEK` USB ID and all of vendor 0x0bda here).
 //!
-//! Wire sequence (the `rtl8723b` path, which Linux selects for every
-//! lmp subversion this loader serves):
-//! 1. Read ROM version, HCI vendor opcode 0xFC6D, no parameters.
-//!    The Command Complete return parameters are `[status, version]`.
+//! Wire sequence (`btrtl_initialize` + `btrtl_download_firmware`):
+//! 0. Identify the chip from what it reports, not from its USB
+//!    product id: read the `RTL_CHIP_SUBVER` register (0xFC61 with
+//!    `{0x10, 0x38, 0x04, 0x28, 0x80}`); an 8822B-family subversion
+//!    whose `RTL_CHIP_REV` register reads 0x000E is an 8822E.
+//!    Otherwise HCI Read Local Version's lmp subversion, HCI
+//!    revision and HCI version select the row of [`IC_TABLE`]. With
+//!    no match, the drop-firmware command 0xFC66 is sent (not
+//!    awaited), and after 200 ms the chip is identified once more.
+//!    A chip that still matches nothing is unknown or already
+//!    patched: setup ends successfully without a download, as
+//!    Linux's "assuming no firmware upload needed".
+//! 1. Read ROM version, HCI vendor opcode 0xFC6D, no parameters,
+//!    for every chip but the 8723A (taken as zero). The Command
+//!    Complete return parameters are `[status, version]`.
 //! 2. Read the security key id, HCI vendor opcode 0xFC61 with the
 //!    `RTL_SEC_PROJ` register command `{0x10, 0xA4, 0xAD, 0x00,
 //!    0xB0}`. The return parameters are `[status, key_id_lo,
 //!    key_id_hi]`; the key id is the low byte.
-//! 3. Parse the firmware file (v1 or v2, by signature) and select
-//!    the patch for this ROM (see below), verifying the file's
-//!    project id against the chip family the USB product id
-//!    implies. When the key id is zero and a config file is
-//!    provisioned, its bytes are appended verbatim to the patch.
+//! 3. Load the row's firmware file (8852C tries `_v2` first). The
+//!    8723A downloads that raw image, which must not carry the
+//!    epatch signature. Every other chip parses the file (v1 or
+//!    v2, by signature), selects the patch for this ROM (see
+//!    below) and verifies the file's project id against the row's
+//!    lmp subversion. When the key id is zero and a config file is
+//!    provisioned, its bytes are appended verbatim to the patch; a
+//!    missing config fails the chips Linux marks `config_needed`
+//!    (8723D, 8822B).
 //! 4. Download the buffer with opcode 0xFC20 in `RTL_FRAG_LEN`
 //!    (252) byte fragments; see [`fragment_index`] for the index
 //!    scheme. After the download, pending vendor events are drained
@@ -86,7 +104,7 @@
 use alloc::format;
 use alloc::vec::Vec;
 
-use narf_bluetooth::btusb_quirks::{self, Quirk};
+use narf_bluetooth::opcode as op;
 
 use crate::btusb::{self, BtUsbError};
 use crate::xhci::Xhci;
@@ -97,8 +115,19 @@ const OP_READ_ROM_VERSION: u16 = 0xFC6D;
 const OP_DOWNLOAD: u16 = 0xFC20;
 /// HCI vendor opcode: read a vendor register.
 const OP_READ_REG: u16 = 0xFC61;
+/// HCI vendor opcode: drop any running patch (sent without
+/// waiting for a completion, as Linux does).
+const OP_DROP_FIRMWARE: u16 = 0xFC66;
+/// Delay after the drop before asking the chip again.
+const DROP_FIRMWARE_DELAY_MS: u64 = 200;
 /// Register command selecting the security-project register.
 const SEC_PROJ_CMD: [u8; 5] = [0x10, 0xA4, 0xAD, 0x00, 0xB0];
+/// Register command selecting the chip-subversion register
+/// (`RTL_CHIP_SUBVER`).
+const CHIP_SUBVER_CMD: [u8; 5] = [0x10, 0x38, 0x04, 0x28, 0x80];
+/// Register command selecting the chip-revision register
+/// (`RTL_CHIP_REV`).
+const CHIP_REV_CMD: [u8; 5] = [0x10, 0x3A, 0x04, 0x28, 0x80];
 /// Max data bytes per 0xFC20 fragment (`RTL_FRAG_LEN`).
 const FRAG_LEN: usize = 252;
 /// Highest fragment index value. The counter runs 0..=0x7F,
@@ -147,14 +176,14 @@ const RTL_PREFIX: &str = "rtl_bt";
 pub(crate) enum RtlError {
     /// A vendor command failed at the HCI layer.
     Transport(BtUsbError),
-    /// USB product ID is not a Realtek part this loader knows.
-    UnsupportedDevice,
     /// No provisioned firmware file for this controller.
     FirmwareUnavailable,
+    /// The chip needs a config file and none is provisioned.
+    ConfigUnavailable,
     /// The firmware file failed structural validation.
     FirmwareInvalid,
     /// The firmware file is for a different chip family than the
-    /// USB product id implies.
+    /// controller reports.
     ProjectMismatch,
     /// No patch in the file matches this controller's ROM version.
     NoPatchForRomVersion,
@@ -170,24 +199,228 @@ impl From<BtUsbError> for RtlError {
     }
 }
 
-/// Chip family a USB product id implies: the firmware basename
-/// from the quirk table and the lmp subversion Linux's `ic_info`
-/// table records for that chip family. The basename is resolved
-/// through [`btusb_quirks::firmware_paths`] so the quirk table
-/// stays the single authority for names; the lmp value is what
-/// the file's project id must map to.
-fn realtek_chip(vendor_id: u16, product_id: u16) -> Option<(&'static str, u16)> {
-    match (vendor_id, product_id) {
-        // RTL8761BU: Linux 8761BU USB entry, lmp 0x8761.
-        (0x0bda, 0x8771) | (0x0bda, 0xc123) => Some(("rtl8761bu_fw.bin", 0x8761)),
-        // RTL8852A: Linux 8852A USB entry, lmp 0x8852.
-        (0x0bda, 0xb852) => Some(("rtl8852au_fw.bin", 0x8852)),
-        // RTL8852C: Linux 8852C USB entry, lmp 0x8852.
-        (0x0bda, 0xc852) => Some(("rtl8852cu_fw.bin", 0x8852)),
-        // RTL8822CE module: Linux 8822C USB entry, lmp 0x8822.
-        (0x13d3, 0x3548) => Some(("rtl8822cu_fw.bin", 0x8822)),
-        _ => None,
-    }
+/// One USB row of Linux's `btrtl.c` `ic_id_table`: the chip a
+/// controller is, keyed by what it reports in Read Local Version
+/// (`IC_INFO(lmp_subver, hci_rev, hci_ver, HCI_USB)`), and the
+/// files its setup needs. The UART rows (8723BS, 8723CS, 8723DS,
+/// 8821CS, 8761B UART, 8822CS, 8852BS) are left out: btusb only
+/// serves USB parts, so none of them can match here, and the
+/// 8723CS chip-type rows that need `rtl_read_chip_type` are
+/// UART-only.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub(crate) struct IcInfo {
+    /// ROM lmp subversion (`RTL_ROM_LMP_*`). The firmware file's
+    /// project id must map to the same value.
+    pub(crate) lmp_subver: u16,
+    pub(crate) hci_rev: u16,
+    /// `None` matches any HCI version, as Linux's `hci_ver == 0`
+    /// wildcard (8761CU).
+    pub(crate) hci_ver: Option<u8>,
+    /// Whether the chip answers Read ROM Version (0xFC6D). Only
+    /// the 8723A does not; its ROM version is taken as zero.
+    pub(crate) has_rom_version: bool,
+    /// Firmware file names to try, in order. 8852C tries the
+    /// `_v2` file first (`btrtl_initialize`).
+    pub(crate) fw_names: &'static [&'static str],
+    pub(crate) cfg_name: Option<&'static str>,
+    /// A missing config file fails setup (`config_needed`).
+    pub(crate) config_needed: bool,
+}
+
+/// `RTL_ROM_LMP_8723A`: the legacy chip whose firmware is a raw
+/// image downloaded whole (`btrtl_setup_rtl8723a`).
+pub(crate) const LMP_8723A: u16 = 0x1200;
+/// `RTL_ROM_LMP_8822B`: the subversion whose chip-revision
+/// register distinguishes the 8822E.
+const LMP_8822B: u16 = 0x8822;
+/// `RTL_ROM_LMP_8852A`: with HCI revision 0x000C this is the
+/// 8852C, which tries the `_v2` firmware file first.
+const LMP_8852A: u16 = 0x8852;
+/// Chip revision the `RTL_CHIP_REV` register reports for an
+/// 8822E; Linux then matches with HCI version 0x0C without
+/// issuing Read Local Version.
+const REV_8822E: u16 = 0x000E;
+/// HCI version Linux assumes for an 8822E.
+const HCI_VER_8822E: u8 = 0x0C;
+
+/// The USB rows of `ic_id_table`, in table order (first match
+/// wins, as in `btrtl_match_ic`). Names match the files Linux
+/// loads from `rtl_bt/`, and
+/// [`narf_bluetooth::btusb_quirks::firmware_paths`]
+/// lists every one of them.
+pub(crate) const IC_TABLE: &[IcInfo] = &[
+    // 8723A
+    IcInfo {
+        lmp_subver: LMP_8723A,
+        hci_rev: 0xb,
+        hci_ver: Some(0x6),
+        has_rom_version: false,
+        fw_names: &["rtl8723a_fw.bin"],
+        cfg_name: None,
+        config_needed: false,
+    },
+    // 8723B
+    IcInfo {
+        lmp_subver: 0x8723,
+        hci_rev: 0xb,
+        hci_ver: Some(0x6),
+        has_rom_version: true,
+        fw_names: &["rtl8723b_fw.bin"],
+        cfg_name: Some("rtl8723b_config.bin"),
+        config_needed: false,
+    },
+    // 8723D
+    IcInfo {
+        lmp_subver: 0x8723,
+        hci_rev: 0xd,
+        hci_ver: Some(0x8),
+        has_rom_version: true,
+        fw_names: &["rtl8723d_fw.bin"],
+        cfg_name: Some("rtl8723d_config.bin"),
+        config_needed: true,
+    },
+    // 8821A
+    IcInfo {
+        lmp_subver: 0x8821,
+        hci_rev: 0xa,
+        hci_ver: Some(0x6),
+        has_rom_version: true,
+        fw_names: &["rtl8821a_fw.bin"],
+        cfg_name: Some("rtl8821a_config.bin"),
+        config_needed: false,
+    },
+    // 8821C
+    IcInfo {
+        lmp_subver: 0x8821,
+        hci_rev: 0xc,
+        hci_ver: Some(0x8),
+        has_rom_version: true,
+        fw_names: &["rtl8821c_fw.bin"],
+        cfg_name: Some("rtl8821c_config.bin"),
+        config_needed: false,
+    },
+    // 8761A
+    IcInfo {
+        lmp_subver: 0x8761,
+        hci_rev: 0xa,
+        hci_ver: Some(0x6),
+        has_rom_version: true,
+        fw_names: &["rtl8761a_fw.bin"],
+        cfg_name: Some("rtl8761a_config.bin"),
+        config_needed: false,
+    },
+    // 8761BU
+    IcInfo {
+        lmp_subver: 0x8761,
+        hci_rev: 0xb,
+        hci_ver: Some(0xa),
+        has_rom_version: true,
+        fw_names: &["rtl8761bu_fw.bin"],
+        cfg_name: Some("rtl8761bu_config.bin"),
+        config_needed: false,
+    },
+    // 8761CU
+    IcInfo {
+        lmp_subver: 0x8761,
+        hci_rev: 0x0e,
+        hci_ver: None,
+        has_rom_version: true,
+        fw_names: &["rtl8761cu_fw.bin"],
+        cfg_name: Some("rtl8761cu_config.bin"),
+        config_needed: false,
+    },
+    // 8822C with USB interface
+    IcInfo {
+        lmp_subver: LMP_8822B,
+        hci_rev: 0xc,
+        hci_ver: Some(0xa),
+        has_rom_version: true,
+        fw_names: &["rtl8822cu_fw.bin"],
+        cfg_name: Some("rtl8822cu_config.bin"),
+        config_needed: false,
+    },
+    // 8822B
+    IcInfo {
+        lmp_subver: LMP_8822B,
+        hci_rev: 0xb,
+        hci_ver: Some(0x7),
+        has_rom_version: true,
+        fw_names: &["rtl8822b_fw.bin"],
+        cfg_name: Some("rtl8822b_config.bin"),
+        config_needed: true,
+    },
+    // 8852A
+    IcInfo {
+        lmp_subver: LMP_8852A,
+        hci_rev: 0xa,
+        hci_ver: Some(0xb),
+        has_rom_version: true,
+        fw_names: &["rtl8852au_fw.bin"],
+        cfg_name: Some("rtl8852au_config.bin"),
+        config_needed: false,
+    },
+    // 8852B
+    IcInfo {
+        lmp_subver: LMP_8852A,
+        hci_rev: 0xb,
+        hci_ver: Some(0xb),
+        has_rom_version: true,
+        fw_names: &["rtl8852bu_fw.bin"],
+        cfg_name: Some("rtl8852bu_config.bin"),
+        config_needed: false,
+    },
+    // 8852C
+    IcInfo {
+        lmp_subver: LMP_8852A,
+        hci_rev: 0xc,
+        hci_ver: Some(0xc),
+        has_rom_version: true,
+        fw_names: &["rtl8852cu_fw_v2.bin", "rtl8852cu_fw.bin"],
+        cfg_name: Some("rtl8852cu_config.bin"),
+        config_needed: false,
+    },
+    // 8851B
+    IcInfo {
+        lmp_subver: 0x8851,
+        hci_rev: 0xb,
+        hci_ver: Some(0xc),
+        has_rom_version: true,
+        fw_names: &["rtl8851bu_fw.bin"],
+        cfg_name: Some("rtl8851bu_config.bin"),
+        config_needed: false,
+    },
+    // 8922A
+    IcInfo {
+        lmp_subver: 0x8922,
+        hci_rev: 0xa,
+        hci_ver: Some(0xc),
+        has_rom_version: true,
+        fw_names: &["rtl8922au_fw.bin"],
+        cfg_name: Some("rtl8922au_config.bin"),
+        config_needed: false,
+    },
+    // 8852BT/8852BE-VT
+    IcInfo {
+        lmp_subver: LMP_8852A,
+        hci_rev: 0x87,
+        hci_ver: Some(0xc),
+        has_rom_version: true,
+        fw_names: &["rtl8852btu_fw.bin"],
+        cfg_name: Some("rtl8852btu_config.bin"),
+        config_needed: false,
+    },
+];
+
+/// Find the chip a controller is from its Read Local Version
+/// report (`btrtl_match_ic` for `HCI_USB`). `None` is a chip
+/// Linux does not know, or one already running patched firmware,
+/// whose subversion no longer reads as the ROM value.
+pub(crate) fn match_ic(lmp_subver: u16, hci_rev: u16, hci_ver: u8) -> Option<&'static IcInfo> {
+    IC_TABLE.iter().find(|ic| {
+        ic.lmp_subver == lmp_subver
+            && ic.hci_rev == hci_rev
+            && ic.hci_ver.is_none_or(|ver| ver == hci_ver)
+    })
 }
 
 /// Map a firmware project id to its lmp subversion
@@ -486,27 +719,160 @@ async fn read_rom_version(
     Ok(ret[1])
 }
 
-/// Read the chip security key id (0xFC61 + `RTL_SEC_PROJ`). The
-/// return parameters are `[status, key_id_lo, key_id_hi]`.
-async fn read_key_id(
+/// Read a 16-bit vendor register (0xFC61 + a register command,
+/// `btrtl_vendor_read_reg16`). The return parameters are
+/// `[status, lo, hi]`; the helper already enforces a zero status.
+async fn read_reg16(
     xhci: &Xhci,
     slot_id: u8,
     interface: u8,
     event_dci: u8,
-) -> Result<u8, RtlError> {
+    reg_cmd: &[u8; 5],
+) -> Result<[u8; 2], RtlError> {
     let ret = btusb::send_command_and_await_complete(
         xhci,
         slot_id,
         interface,
         event_dci,
         OP_READ_REG,
-        &SEC_PROJ_CMD,
+        reg_cmd,
     )
     .await?;
     if ret.len() != 3 {
         return Err(RtlError::Transport(BtUsbError::ShortReturnParams));
     }
-    Ok(ret[1])
+    Ok([ret[1], ret[2]])
+}
+
+/// The chip's Read Local Version report: `(hci_ver, hci_rev,
+/// lmp_subver)`.
+async fn read_local_version(
+    xhci: &Xhci,
+    slot_id: u8,
+    interface: u8,
+    event_dci: u8,
+) -> Result<(u8, u16, u16), RtlError> {
+    let ret = btusb::send_command_and_await_complete(
+        xhci,
+        slot_id,
+        interface,
+        event_dci,
+        op::HCI_READ_LOCAL_VERSION,
+        &[],
+    )
+    .await?;
+    let info = btusb::controller_info_from_version_return(&ret)?;
+    Ok((info.hci_version, info.hci_revision, info.lmp_subversion))
+}
+
+/// Identify the chip as `btrtl_initialize` does. Reads the
+/// chip-subversion register first: an 8822B-family chip whose
+/// revision register reads 0x000E is an 8822E, matched without
+/// Read Local Version. Otherwise Read Local Version decides. When
+/// nothing matches on the first pass, the controller is told to
+/// drop any running patch (0xFC66, not acknowledged) and is asked
+/// again once, so a controller left patched by a previous boot is
+/// recognised by its ROM version.
+async fn identify_chip(
+    xhci: &Xhci,
+    slot_id: u8,
+    interface: u8,
+    event_dci: u8,
+) -> Result<Identified, RtlError> {
+    let mut dropped = false;
+    loop {
+        let subver = u16::from_le_bytes(
+            read_reg16(xhci, slot_id, interface, event_dci, &CHIP_SUBVER_CMD).await?,
+        );
+        let mut found = None;
+        if subver == LMP_8822B {
+            let rev = u16::from_le_bytes(
+                read_reg16(xhci, slot_id, interface, event_dci, &CHIP_REV_CMD).await?,
+            );
+            if rev == REV_8822E {
+                found = Some(Identified {
+                    ic: match_ic(subver, rev, HCI_VER_8822E),
+                    hci_ver: HCI_VER_8822E,
+                    hci_rev: rev,
+                    lmp_subver: subver,
+                });
+            }
+        }
+        let found = match found {
+            Some(found) => found,
+            None => {
+                let (hci_ver, hci_rev, lmp_subver) =
+                    read_local_version(xhci, slot_id, interface, event_dci).await?;
+                Identified {
+                    ic: match_ic(lmp_subver, hci_rev, hci_ver),
+                    hci_ver,
+                    hci_rev,
+                    lmp_subver,
+                }
+            }
+        };
+        if found.ic.is_some() || dropped {
+            return Ok(found);
+        }
+        dropped = true;
+        btusb::send_command(xhci, slot_id, interface, OP_DROP_FIRMWARE, &[]).await?;
+        cooperative_delay_ms(DROP_FIRMWARE_DELAY_MS).await;
+        // The drop may or may not answer; discard whatever it
+        // queued so the next command sees its own completion.
+        btusb::drain_pending_events(xhci, slot_id, event_dci, 100).await;
+    }
+}
+
+/// What [`identify_chip`] found.
+#[derive(Copy, Clone, Debug)]
+struct Identified {
+    ic: Option<&'static IcInfo>,
+    hci_ver: u8,
+    hci_rev: u16,
+    lmp_subver: u16,
+}
+
+/// Cooperative delay: yield until the deadline, as the other
+/// vendor loaders do.
+async fn cooperative_delay_ms(ms: u64) {
+    let deadline = narf_time::Deadline::after_ms(ms);
+    while !deadline.expired() {
+        narf_scheduler::yield_now().await;
+    }
+}
+
+/// Load the first of `names` the firmware registry provides.
+fn load_first(names: &[&'static str]) -> Option<(&'static str, Vec<u8>)> {
+    names.iter().find_map(|name| {
+        let cap = btusb::firmware_cap(&format!("{RTL_PREFIX}/{name}"))?;
+        let view = narf_firmware::view_of(&cap).ok()?;
+        Some((*name, view.bytes.to_vec()))
+    })
+}
+
+/// Build the download buffer for `ic` from the firmware and
+/// config bytes (`btrtl_download_firmware`). The 8723A downloads
+/// its raw image, which must not carry the epatch signature; every
+/// other chip goes through [`parse_realtek_firmware`] with the
+/// config bytes appended.
+pub(crate) fn build_download(
+    ic: &IcInfo,
+    fw: &[u8],
+    cfg: Option<&[u8]>,
+    rom_version: u8,
+    key_id: u8,
+) -> Result<Vec<u8>, RtlError> {
+    if ic.lmp_subver == LMP_8723A {
+        if fw.len() < 8 || fw.starts_with(SIG_V1) {
+            return Err(RtlError::FirmwareInvalid);
+        }
+        return Ok(fw.to_vec());
+    }
+    let mut buffer = parse_realtek_firmware(fw, rom_version, key_id, ic.lmp_subver)?;
+    if let Some(cfg) = cfg {
+        buffer.extend_from_slice(cfg);
+    }
+    Ok(buffer)
 }
 
 /// Download `buffer` with 0xFC20 fragments, verifying each
@@ -538,49 +904,65 @@ async fn download_firmware(
     Ok(())
 }
 
+/// What [`setup_realtek`] did, for the bind log.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub(crate) enum RtlSetup {
+    /// The named firmware file was downloaded.
+    Patched { firmware: &'static str },
+    /// The chip is not one Linux knows, or already runs patched
+    /// firmware: Linux assumes no upload is needed and so does
+    /// NARF.
+    NoUploadNeeded {
+        hci_ver: u8,
+        hci_rev: u16,
+        lmp_subver: u16,
+    },
+}
+
 /// Run the Realtek firmware setup for a just-configured USB
 /// Bluetooth controller. On success the controller is running
-/// patched firmware and the generic bring-up may proceed.
+/// patched firmware (or needs none) and the generic bring-up may
+/// proceed.
 pub(crate) async fn setup_realtek(
     xhci: &Xhci,
     slot_id: u8,
     interface: u8,
     event_dci: u8,
-    vendor_id: u16,
-    product_id: u16,
-) -> Result<(), RtlError> {
-    let (fw_name, expected_lmp) =
-        realtek_chip(vendor_id, product_id).ok_or(RtlError::UnsupportedDevice)?;
-    let (fw_name, cfg_name) = btusb_quirks::firmware_paths(Quirk::Realtek)
-        .into_iter()
-        .find(|(name, _)| *name == fw_name)
-        .ok_or(RtlError::FirmwareUnavailable)?;
-    let fw_cap = btusb::firmware_cap(&format!("{RTL_PREFIX}/{fw_name}"))
-        .ok_or(RtlError::FirmwareUnavailable)?;
-    let fw_view = narf_firmware::view_of(&fw_cap).map_err(|_| RtlError::FirmwareUnavailable)?;
-    let rom_version = read_rom_version(xhci, slot_id, interface, event_dci).await?;
-    let key_id = read_key_id(xhci, slot_id, interface, event_dci).await?;
-    let mut buffer = parse_realtek_firmware(fw_view.bytes, rom_version, key_id, expected_lmp)?;
-    // Config bytes are appended verbatim, but only when the chip
-    // key id is zero: a nonzero key id means security headers
-    // carry the configuration instead. All five USB parts this
-    // loader serves have `config_needed = false` in Linux's
-    // `ic_info` table, so a missing config file is tolerated.
-    if key_id == 0 {
-        if let Some(cfg_name) = cfg_name {
-            if let Some(cfg_cap) = btusb::firmware_cap(&format!("{RTL_PREFIX}/{cfg_name}")) {
-                if let Ok(cfg_view) = narf_firmware::view_of(&cfg_cap) {
-                    buffer.extend_from_slice(cfg_view.bytes);
-                }
-            }
-        }
+) -> Result<RtlSetup, RtlError> {
+    let found = identify_chip(xhci, slot_id, interface, event_dci).await?;
+    let Some(ic) = found.ic else {
+        return Ok(RtlSetup::NoUploadNeeded {
+            hci_ver: found.hci_ver,
+            hci_rev: found.hci_rev,
+            lmp_subver: found.lmp_subver,
+        });
+    };
+    let rom_version = if ic.has_rom_version {
+        read_rom_version(xhci, slot_id, interface, event_dci).await?
+    } else {
+        0
+    };
+    let key_id = read_reg16(xhci, slot_id, interface, event_dci, &SEC_PROJ_CMD).await?[0];
+    let (fw_name, fw) = load_first(ic.fw_names).ok_or(RtlError::FirmwareUnavailable)?;
+    // Config bytes are appended only when the chip key id is
+    // zero: a nonzero key id means security headers carry the
+    // configuration instead. An empty or missing config fails
+    // only the chips Linux marks `config_needed`.
+    let cfg = match ic.cfg_name {
+        Some(name) if key_id == 0 => load_first(&[name]).map(|(_, bytes)| bytes),
+        _ => None,
     }
+    .filter(|bytes| !bytes.is_empty());
+    if ic.config_needed && key_id == 0 && cfg.is_none() {
+        return Err(RtlError::ConfigUnavailable);
+    }
+    let buffer = build_download(ic, &fw, cfg.as_deref(), rom_version, key_id)?;
     if buffer.is_empty() {
         return Err(RtlError::EmptyDownload);
     }
     download_firmware(xhci, slot_id, interface, event_dci, &buffer).await?;
     btusb::drain_pending_events(xhci, slot_id, event_dci, 500).await;
-    Ok(())
+    Ok(RtlSetup::Patched { firmware: fw_name })
 }
 
 #[cfg(test)]
@@ -773,27 +1155,5 @@ mod tests {
             parse_realtek_firmware(&fw, 0x09, 0x42, 0x8761),
             Err(RtlError::NoPatchForRomVersion)
         );
-    }
-
-    #[test]
-    fn chip_map_covers_quirk_table_pids() {
-        // Every Realtek PID the quirk table identifies must map
-        // to a pair the quirk table actually records.
-        for (vendor_id, product_id) in [
-            (0x0bda, 0x8771),
-            (0x0bda, 0xb852),
-            (0x0bda, 0xc852),
-            (0x0bda, 0xc123),
-            (0x13d3, 0x3548),
-        ] {
-            let (fw_name, _) = realtek_chip(vendor_id, product_id).unwrap();
-            assert!(
-                btusb_quirks::firmware_paths(Quirk::Realtek)
-                    .iter()
-                    .any(|(name, _)| *name == fw_name),
-                "no quirk pair for {vendor_id:04x}:{product_id:04x} ({fw_name})",
-            );
-        }
-        assert_eq!(realtek_chip(0x0bda, 0x9999), None);
     }
 }

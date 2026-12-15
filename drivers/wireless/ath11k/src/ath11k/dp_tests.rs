@@ -2934,6 +2934,38 @@ fn smoke_ath11k_dp_decap_helpers() -> TestResult {
         nwifi_to_eth(&[0x08]).is_none() && ieee8023_to_eth(&[0; 13]).is_none(),
         "short"
     );
+    // Owned decap is in place (tracker #3721 slice 7): the delivered
+    // frame is the MSDU's own allocation, for the SNAP-strip, the
+    // 802.3-length, and the no-conversion cases alike.
+    let n = nwifi_msdu(0x0806, &[1, 2, 3]);
+    let ptr = n.as_ptr();
+    let e = nwifi_to_eth_owned(n).unwrap();
+    check!(
+        e.as_ptr() == ptr && e == eth_frame(0x0806, &[1, 2, 3]),
+        "nwifi owned decap reuses the allocation"
+    );
+    let mut n = nwifi_msdu(0, &[]);
+    n.truncate(24);
+    n.extend_from_slice(&[0x42, 0x42, 3, 1, 2]);
+    let ptr = n.as_ptr();
+    let e = nwifi_to_eth_owned(n).unwrap();
+    check!(
+        e.as_ptr() == ptr && e[12..14] == [0, 5] && e[14..] == [0x42, 0x42, 3, 1, 2],
+        "nwifi owned length frame reuses the allocation"
+    );
+    let ptr = l.as_ptr();
+    let e = ieee8023_to_eth_owned(l).unwrap();
+    check!(
+        e.as_ptr() == ptr && e == eth_frame(0x0806, &[9, 9]),
+        "802.3 owned SNAP strip reuses the allocation"
+    );
+    let f = eth_frame(0x0800, &[7, 7, 7]);
+    let ptr = f.as_ptr();
+    let e = ieee8023_to_eth_owned(f).unwrap();
+    check!(
+        e.as_ptr() == ptr && e == eth_frame(0x0800, &[7, 7, 7]),
+        "802.3 owned no-conversion returns the same allocation"
+    );
     TestResult::Pass
 }
 kernel_test_in!("drivers/wireless/ath11k", smoke_ath11k_dp_decap_helpers);
@@ -3433,7 +3465,10 @@ kernel_test_in!("drivers/wireless/ath11k", smoke_ath11k_dp_defrag_negatives);
 
 /// `ath11k_dp_rx_h_undecap_raw` + the crypto lengths, against literals.
 fn smoke_ath11k_dp_undecap_raw() -> TestResult {
-    use super::dp_frag::{crypto_icv_len, crypto_mic_len, crypto_param_len, strip_iv, undecap_raw};
+    use super::dp_frag::{
+        crypto_icv_len, crypto_mic_len, crypto_param_len, strip_iv, strip_iv_owned, undecap_raw,
+        undecap_raw_owned,
+    };
     check!(
         crypto_mic_len(enc::CCMP_128) == 8
             && crypto_mic_len(enc::GCMP_128) == 16
@@ -3498,6 +3533,22 @@ fn smoke_ath11k_dp_undecap_raw() -> TestResult {
         undecap_raw(&f[..3], enc::OPEN, false, false).is_none()
             && strip_iv(&f[..20], enc::CCMP_128).is_none(),
         "short"
+    );
+    // Owned raw decap is in place (tracker #3721 slice 7): same
+    // allocation out as in, through the FCS/MIC/IV strips.
+    let owned = f.clone();
+    let ptr = owned.as_ptr();
+    let out = undecap_raw_owned(owned, enc::CCMP_128, true, false).unwrap();
+    check!(
+        out.as_ptr() == ptr && out == hdr,
+        "undecap_raw owned reuses the allocation"
+    );
+    let owned = grp.clone();
+    let ptr = owned.as_ptr();
+    let out = strip_iv_owned(owned, enc::CCMP_128).unwrap();
+    check!(
+        out.as_ptr() == ptr && out == hdr,
+        "strip_iv owned reuses the allocation"
     );
     TestResult::Pass
 }

@@ -75,6 +75,7 @@ pub mod registry;
 pub mod sfdp;
 pub mod spi_mem;
 pub mod spi_nor;
+pub mod spinand;
 pub mod ubi;
 
 #[cfg(feature = "kernel-test")]
@@ -85,6 +86,8 @@ mod tests_cfi;
 mod tests_rawnand;
 #[cfg(feature = "kernel-test")]
 mod tests_spi_nor;
+#[cfg(feature = "kernel-test")]
+mod tests_spinand;
 #[cfg(feature = "kernel-test")]
 mod tests_ubi;
 
