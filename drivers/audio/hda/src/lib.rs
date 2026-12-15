@@ -11,7 +11,8 @@
 //!
 //! The `module` build registers the same ids through the
 //! `narf_register_pci_driver` KSYMTAB export (registration-only until the
-//! device datapath ABI covers a PCM device). See `narf-drivers-net-bnxt` for
+//! controller/codec body is ported onto the PCM+mixer KABI,
+//! `narf_snd_card_register`). See `narf-drivers-net-bnxt` for
 //! the registration-only shape.
 
 #![no_std]

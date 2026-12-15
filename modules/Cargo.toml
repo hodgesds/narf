@@ -64,6 +64,10 @@ narf-firmware-smbios = { path = "../firmware/smbios" }
 narf-drivers-hwmon = { path = "../drivers/hwmon" }
 narf-firmware-fdt = { path = "../firmware/fdt" }
 narf-interrupts   = { path = "../interrupts" }
+# Sound PCM+mixer KABI (`kabi_sound.rs`): a module's card registers into
+# the sound facade's registry (`PcmDevice`/`PcmHardware`), the same shape
+# as the narf-block / narf-drivers-leds registries above.
+narf-drivers-sound = { path = "../drivers/sound" }
 
 [lints]
 workspace = true

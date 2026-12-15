@@ -4,8 +4,11 @@
 
 //! Loadable-module registration path for the HD Audio controller driver.
 //!
-//! Registration-only: the probe thunk returns `-ENOSYS` because the device
-//! datapath ABI does not yet cover a PCM device. It registers every id in
+//! Registration-only: the probe thunk returns `-ENOSYS` because the
+//! controller/codec body is not yet ported onto the PCM+mixer KABI
+//! (`narf_snd_card_register`, `modules/src/kabi_sound.rs`) — registering
+//! a card whose ops no body answers would publish a dead card. It
+//! registers every id in
 //! [`crate::ids`] — the same table the built-in driver binds — so the two
 //! builds cannot drift. See `narf-drivers-net-bnxt` for the registration-only
 //! shape.
@@ -29,7 +32,7 @@ unsafe extern "C" {
 }
 
 extern "C" fn probe_c(_dev_token: u64, _reserved: u64) -> i32 {
-    // -ENOSYS: the PCM device datapath ABI is not yet exported.
+    // -ENOSYS: the HDA body is not yet ported onto the PCM KABI.
     -38
 }
 

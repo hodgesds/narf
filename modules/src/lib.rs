@@ -63,6 +63,7 @@ pub mod kabi_pci_firmware;
 pub mod kabi_pci_firmware_abi;
 pub mod kabi_platform;
 pub mod kabi_ptp;
+pub mod kabi_sound;
 pub mod lifecycle;
 pub mod loader;
 pub mod manifest;
@@ -376,6 +377,7 @@ fn module_context_retired(owner: u64, token: u64) {
     kabi_net::retire_token(owner, token);
     kabi_ctl::retire_token(owner, token);
     kabi_ptp::retire_token(owner, token);
+    kabi_sound::retire_token(owner, token);
     kabi_macsec::retire_token(owner, token);
     kabi_data::retire_token(owner, token);
     module_pm::retire_token(owner, token);
