@@ -63,4 +63,7 @@ fn smoke_mt76_mt7925_ids_claimed() -> TestResult {
     }
     TestResult::Pass
 }
-kernel_test_in!("drivers/wireless/mt7921/module", smoke_mt76_mt7925_ids_claimed);
+kernel_test_in!(
+    "drivers/wireless/mt7921/module",
+    smoke_mt76_mt7925_ids_claimed
+);
