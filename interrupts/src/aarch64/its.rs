@@ -765,11 +765,11 @@ pub unsafe fn create_device(device_id: u32, nvecs: u32) -> Result<DeviceInfo, It
     Ok(info(&its.devices[i], its.typer))
 }
 
-/// Map `(device_id, event_id)` → `lpi_intid` on `collection` (MAPD on
-/// first use with a [`DEFAULT_DEVICE_EVENTS`]-entry ITT, then MAPTI, enable
-/// bit, INV, SYNC). Re-mapping the same event moves it (DISCARD first).
-/// Only collection 0 (the BSP) is mapped; any other collection is routed
-/// there.
+/// Map `(device_id, event_id)` → `lpi_intid` on logical CPU `cpu`'s
+/// collection (MAPD on first use with a [`DEFAULT_DEVICE_EVENTS`]-entry
+/// ITT, then MAPTI, enable bit, INV, SYNC). Re-mapping the same event to
+/// another LPI moves it (DISCARD first); to the same LPI it only targets
+/// `cpu` (MOVI).
 ///
 /// # Safety
 /// `init_bsp` succeeded; `device_id` is the caller's device.
@@ -777,9 +777,8 @@ pub unsafe fn map_event(
     device_id: u32,
     event_id: u32,
     lpi_intid: u32,
-    collection: u16,
+    cpu: usize,
 ) -> Result<(), ItsError> {
-    let _ = collection;
     if !(LPI_BASE..LPI_BASE + NUM_LPIS).contains(&lpi_intid) {
         return Err(ItsError::LpiOutOfRange);
     }
@@ -799,11 +798,17 @@ pub unsafe fn map_event(
         .position(|&(e, _)| e == event_id);
     if let Some(p) = prev {
         if its.devices[i].events[p].1 == lpi_intid {
-            return Ok(());
+            let (icid, target) = collection_for(its, cpu)?;
+            return submit(&[
+                itsc::cmd_movi(device_id, event_id, icid),
+                itsc::cmd_sync(target),
+            ]);
         }
     }
+    // `its_irq_domain_activate`: MAPTI straight to the collection of the
+    // CPU the core chose (`its_select_cpu`), SYNC on its redistributor.
+    let (icid, target) = collection_for(its, cpu)?;
     set_lpi_config(its, lpi_intid, true);
-    let target = its.rd_target;
     let d = &its.devices[i];
     let mut cmds: Vec<Cmd> = Vec::with_capacity(5);
     if new {
@@ -812,7 +817,7 @@ pub unsafe fn map_event(
     if prev.is_some() {
         cmds.push(itsc::cmd_discard(device_id, event_id));
     }
-    cmds.push(itsc::cmd_mapti(device_id, event_id, lpi_intid, 0));
+    cmds.push(itsc::cmd_mapti(device_id, event_id, lpi_intid, icid));
     cmds.push(itsc::cmd_inv(device_id, event_id));
     cmds.push(itsc::cmd_sync(target));
     submit(&cmds)?;

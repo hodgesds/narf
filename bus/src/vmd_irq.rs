@@ -18,7 +18,7 @@
 //! and whose demux handler walks the fired entry's list of child
 //! IRQs. NARF reproduces exactly that shape here, in `bus`, so child
 //! drivers need no VMD awareness: [`crate::msix::MsixTable::
-//! program_vector`] and [`crate::msi::program_msi`] check whether
+//! activate_vector`] and [`crate::msi::activate_msi`] check whether
 //! the device lives on a registered VMD segment (see
 //! [`crate::vmd_domain`]) and, if so, substitute the remapped
 //! message and record the (child vector → bridge entry) mapping the
