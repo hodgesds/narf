@@ -564,8 +564,10 @@ fn create_and_graft(
         // The root: `dev_graft_qdisc` on every queue, or `mq`'s
         // `attach` of fresh default children.
         (None, None) => {
+            // `mq`'s children are the default qdisc
+            // (`attach_default_qdiscs` under `mq_init_common`).
             for q in &t.txqs {
-                q.qdisc_graft(Some(&t.dev), QdiscKind::PfifoFast, 0, 0);
+                q.qdisc_graft_default_force(Some(&t.dev), t.dev.tx_queue_len);
             }
             crate::txq::set_root_qdisc(&t.driver, RootQdisc::Mq { handle });
             Ok(())
@@ -671,7 +673,7 @@ pub(super) fn modify(
             // The root: `dev_activate` → `attach_default_qdiscs`.
             _ => {
                 for q in &t.txqs {
-                    q.qdisc_graft(Some(&t.dev), QdiscKind::PfifoFast, 0, 0);
+                    q.qdisc_graft_default_force(Some(&t.dev), t.dev.tx_queue_len);
                 }
                 let root = if t.txqs.len() > 1 {
                     RootQdisc::Mq { handle: 0 }

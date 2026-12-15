@@ -699,7 +699,7 @@ impl TxQueue {
         self.qdisc_purge(None);
     }
     /// Driver / core: `dev_activate` (carrier back on an open device): the
-    /// queue's `pfifo_fast` qdisc is attached again, empty.
+    /// queue's qdisc is attached again, empty.
     pub fn activate(&self) {
         self.active.store(true, Ordering::SeqCst);
     }
@@ -943,6 +943,62 @@ impl TxQueue {
             }
         }
     }
+
+    /// `attach_default_qdiscs` for one queue (`net/sched/sch_generic.c`):
+    /// graft the `net/core/default_qdisc` sysctl's qdisc at handle 0 —
+    /// `fq_codel` with Linux `fq_codel_init` defaults (its flow table
+    /// allocated here, at graft, never at boot), `pfifo` limited to the
+    /// device's `tx_queue_len` (`__fifo_init`), or `pfifo_fast`. A queue
+    /// already carrying that kind at handle 0 keeps it (counters and
+    /// queued frames survive a carrier flap, as `transition_one_qdisc`
+    /// restores the same qdisc); a `tc`-grafted qdisc (handle != 0) is
+    /// never replaced here.
+    pub(crate) fn qdisc_graft_default(
+        &self,
+        dev: Option<&crate::iface::NetIfaceSnapshot>,
+        tx_queue_len: u32,
+    ) {
+        self.qdisc_attach_default(dev, tx_queue_len, false);
+    }
+
+    /// [`Self::qdisc_graft_default`] for the `tc` root-delete / `mq`
+    /// replace paths, where `attach_default_qdiscs` replaces whatever
+    /// root graft was there (handle and parameters reset to defaults).
+    pub(crate) fn qdisc_graft_default_force(
+        &self,
+        dev: Option<&crate::iface::NetIfaceSnapshot>,
+        tx_queue_len: u32,
+    ) {
+        self.qdisc_attach_default(dev, tx_queue_len, true);
+    }
+
+    fn qdisc_attach_default(
+        &self,
+        dev: Option<&crate::iface::NetIfaceSnapshot>,
+        tx_queue_len: u32,
+        force: bool,
+    ) {
+        if !force && self.qdisc_handle() != 0 {
+            return;
+        }
+        let kind =
+            QdiscKind::from_u8(narf_lib::sysctl::core::DEFAULT_QDISC.load(Ordering::Relaxed) as u8);
+        if !force && self.qdisc_kind() == kind {
+            // `pfifo`'s limit follows the device's current tx_queue_len.
+            if kind == QdiscKind::Pfifo {
+                self.qdisc_set_limit(tx_queue_len);
+            }
+            return;
+        }
+        match kind {
+            QdiscKind::FqCodel => {
+                self.qdisc_graft_fq_codel(dev, 0, crate::fq_codel::FqCodelParams::default())
+            }
+            QdiscKind::Pfifo => self.qdisc_graft(dev, kind, 0, tx_queue_len),
+            _ => self.qdisc_graft(dev, QdiscKind::PfifoFast, 0, 0),
+        }
+    }
+
     /// `fifo_init` as `pfifo`'s `change`: a new `limit`.
     pub(crate) fn qdisc_set_limit(&self, limit: u32) {
         self.fifo_limit.store(limit, Ordering::SeqCst);
@@ -1471,7 +1527,13 @@ pub fn dev_activate(dev: &crate::iface::NetIfaceSnapshot) {
     if !carrier_ok(dev) {
         return;
     }
-    for_each_tx_queue(dev, |q| q.activate());
+    // `attach_default_qdiscs`: a queue with no `tc`-chosen qdisc takes
+    // the `default_qdisc` sysctl's kind (handle 0); one already carrying
+    // it, or a `tc` graft, is left as it is.
+    for_each_tx_queue(dev, |q| {
+        q.qdisc_graft_default(Some(dev), dev.tx_queue_len);
+        q.activate();
+    });
 }
 
 /// `dev_deactivate`: every queue's qdisc becomes `noop_qdisc`
