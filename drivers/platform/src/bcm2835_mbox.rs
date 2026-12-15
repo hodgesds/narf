@@ -16,6 +16,13 @@
 // - drivers/clk/bcm/clk-raspberrypi.c (GPL-2.0-or-later)
 //   Firmware clock ids mirrored from `enum rpi_firmware_clk_id`.
 //   Original authors: Nicolas Saenz Julienne
+// - drivers/pmdomain/bcm/raspberrypi-power.c (GPL-2.0) and
+//   include/dt-bindings/power/raspberrypi-power.h (GPL-2.0)
+//   Power-domain indices and the old/new interface split.
+//   Original authors: Alexander Aring; Eric Anholt
+// - drivers/hwmon/raspberrypi-hwmon.c (GPL-2.0+)
+//   `GET_THROTTLED` sticky-bit handling.
+//   Original authors: Stefan Wahren
 // - Documentation/devicetree/bindings/mailbox/brcm,bcm2835-mbox.yaml
 //   (GPL-2.0-only OR BSD-2-Clause) and arch/arm/boot/dts/broadcom/
 //   bcm283x.dtsi / bcm2711.dtsi (GPL-2.0): node shapes and values
@@ -57,7 +64,18 @@
 //! for the clock provider — and registered as the bus
 //! crate's VL805 notifier, so the xHCI probe can trigger
 //! the VideoCore firmware reload after the PCIe PERST#
-//! pulse dropped it. CPRMAN consumers are unaffected either way: the
+//! pulse dropped it. The property depth also covers firmware
+//! clock state and min/max rate, voltage (current/min/max),
+//! SoC temperature and its firmware maximum, the throttled /
+//! undervoltage word, and power-domain state (new
+//! `GET/SET_DOMAIN_STATE` plus the old `GET/SET_POWER_STATE`
+//! ids Linux still uses for USB/V3D on old firmware), with
+//! live-transport accessors for each. No consumer is wired to
+//! the setters yet: there is no genpd/power-domain framework
+//! to claim `raspberrypi,bcm2835-power`, and no hwmon device
+//! is registered for the voltage/throttled readings — the
+//! tags are ready for those consumers, not a substitute.
+//! CPRMAN consumers are unaffected either way: the
 //! firmware clocks are a second provider (ARM/core/V3D/…),
 //! not a substitute for the CPRMAN generators.
 //! The SDHCI DT probe deliberately does not depend on this
@@ -105,10 +123,12 @@
 //!   stays a no-op (pre-2025 Linux behaviour, clocks left as
 //!   firmware set them) rather than risk gating the core or
 //!   UART clock off under a consumer.
-//! - Tags beyond framebuffer + clock rate + VL805 notify (board serial/MAC,
-//!   power domains, temperature, voltage). The tag buffer
-//!   builder/parser is generic, so they are additions, not
-//!   redesigns, when a consumer lands.
+//! - Tags beyond the set above (board serial/MAC, turbo,
+//!   EDID, OTP, cursor). The tag buffer builder/parser is
+//!   generic, so they are additions, not redesigns, when a
+//!   consumer lands. `SET_VOLTAGE` is deliberately not
+//!   exposed: raising a rail is a cpufreq/regulator policy
+//!   decision, and no such consumer exists yet.
 //! - QEMU `raspi4b` boot. The aarch64 `+lse` baseline stops the
 //!   Cortex-A72 (ARMv8.0) before any of this runs; that decision
 //!   is the tracker's (#3565 item 13), not this module's, and no
@@ -140,6 +160,13 @@ pub const FIRMWARE_COMPATIBLE_LEGACY: &str = "raspberrypi,firmware";
 /// `bcm2835-rpi-common.dtsi`): consumers name its phandle in
 /// `clocks`, with a [`ClockId`] as the specifier cell.
 pub const FIRMWARE_CLOCKS_COMPATIBLE: &str = "raspberrypi,firmware-clocks";
+/// The devicetree compatible of the power-domain provider
+/// node (Linux `bcm2835-rpi.dtsi`: `power { compatible =
+/// "raspberrypi,bcm2835-power"; firmware = <&firmware>;
+/// #power-domain-cells = <1>; }`). Named, not claimed: no
+/// genpd framework exists to register the domains with, so
+/// the probe does not bind this node (module docs).
+pub const POWER_COMPATIBLE: &str = "raspberrypi,bcm2835-power";
 
 /// `ARM_0_MAIL0`: mailbox 0, VideoCore → ARM.
 pub const MAIL0_RD: usize = 0x00;
@@ -189,12 +216,40 @@ pub const TAG_END: u32 = 0;
 pub const TAG_RESPONSE_BIT: u32 = 0x8000_0000;
 
 /// Property tag ids (`enum rpi_firmware_property_tag`), only the
-/// framebuffer + clock-rate + VL805-notify set this slice encodes/decodes.
+/// set this slice encodes/decodes.
 pub mod tag {
+    /// `RPI_FIRMWARE_GET_POWER_STATE` (old interface).
+    pub const GET_POWER_STATE: u32 = 0x0002_0001;
+    /// `RPI_FIRMWARE_SET_POWER_STATE` (old interface).
+    pub const SET_POWER_STATE: u32 = 0x0002_8001;
+    /// `RPI_FIRMWARE_GET_CLOCK_STATE`.
+    pub const GET_CLOCK_STATE: u32 = 0x0003_0001;
     /// `RPI_FIRMWARE_GET_CLOCK_RATE`.
     pub const GET_CLOCK_RATE: u32 = 0x0003_0002;
+    /// `RPI_FIRMWARE_GET_VOLTAGE`.
+    pub const GET_VOLTAGE: u32 = 0x0003_0003;
+    /// `RPI_FIRMWARE_GET_MAX_CLOCK_RATE`.
+    pub const GET_MAX_CLOCK_RATE: u32 = 0x0003_0004;
+    /// `RPI_FIRMWARE_GET_MAX_VOLTAGE`.
+    pub const GET_MAX_VOLTAGE: u32 = 0x0003_0005;
+    /// `RPI_FIRMWARE_GET_TEMPERATURE`.
+    pub const GET_TEMPERATURE: u32 = 0x0003_0006;
+    /// `RPI_FIRMWARE_GET_MIN_CLOCK_RATE`.
+    pub const GET_MIN_CLOCK_RATE: u32 = 0x0003_0007;
+    /// `RPI_FIRMWARE_GET_MIN_VOLTAGE`.
+    pub const GET_MIN_VOLTAGE: u32 = 0x0003_0008;
+    /// `RPI_FIRMWARE_GET_MAX_TEMPERATURE`.
+    pub const GET_MAX_TEMPERATURE: u32 = 0x0003_000a;
+    /// `RPI_FIRMWARE_GET_DOMAIN_STATE` (new interface).
+    pub const GET_DOMAIN_STATE: u32 = 0x0003_0030;
+    /// `RPI_FIRMWARE_GET_THROTTLED`.
+    pub const GET_THROTTLED: u32 = 0x0003_0046;
+    /// `RPI_FIRMWARE_SET_CLOCK_STATE`.
+    pub const SET_CLOCK_STATE: u32 = 0x0003_8001;
     /// `RPI_FIRMWARE_SET_CLOCK_RATE`.
     pub const SET_CLOCK_RATE: u32 = 0x0003_8002;
+    /// `RPI_FIRMWARE_SET_DOMAIN_STATE` (new interface).
+    pub const SET_DOMAIN_STATE: u32 = 0x0003_8030;
     /// `RPI_FIRMWARE_NOTIFY_XHCI_RESET`: tell the VideoCore
     /// the VL805 was just reset so it reloads its firmware
     /// (boards without a firmware EEPROM).
@@ -288,6 +343,216 @@ impl ClockId {
     }
 }
 
+/// Firmware voltage ids (`enum rpi_firmware_volt_id` in
+/// raspberrypi-firmware.h). Note the order: SDRAM_P (3)
+/// precedes SDRAM_I (4), unlike the hwmon channel order
+/// Linux exposes them in.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+#[repr(u32)]
+pub enum VoltageId {
+    /// `RPI_FIRMWARE_VOLT_ID_CORE`.
+    Core = 1,
+    /// `RPI_FIRMWARE_VOLT_ID_SDRAM_C` (SDRAM controller).
+    SdramC = 2,
+    /// `RPI_FIRMWARE_VOLT_ID_SDRAM_P` (SDRAM PHY).
+    SdramP = 3,
+    /// `RPI_FIRMWARE_VOLT_ID_SDRAM_I` (SDRAM I/O).
+    SdramI = 4,
+}
+
+impl VoltageId {
+    /// The wire value.
+    pub const fn raw(self) -> u32 {
+        self as u32
+    }
+
+    /// Decode a wire value; `None` outside the modelled set.
+    pub fn from_raw(raw: u32) -> Option<Self> {
+        Some(match raw {
+            1 => Self::Core,
+            2 => Self::SdramC,
+            3 => Self::SdramP,
+            4 => Self::SdramI,
+            _ => return None,
+        })
+    }
+}
+
+/// Power domains, by their devicetree index
+/// (`include/dt-bindings/power/raspberrypi-power.h`:
+/// `RPI_POWER_DOMAIN_*`, count 23). The DT index is the
+/// firmware's domain index minus one (Linux
+/// `rpi_init_power_domain`: `dom->domain = xlate_index + 1`),
+/// so a consumer's `power-domains = <&power N>` cell is the
+/// discriminant here and [`PowerDomain::firmware_index`] is
+/// what rides in a `GET/SET_DOMAIN_STATE` packet.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+#[repr(u32)]
+pub enum PowerDomain {
+    /// `RPI_POWER_DOMAIN_I2C0`.
+    I2c0 = 0,
+    /// `RPI_POWER_DOMAIN_I2C1`.
+    I2c1 = 1,
+    /// `RPI_POWER_DOMAIN_I2C2`.
+    I2c2 = 2,
+    /// `RPI_POWER_DOMAIN_VIDEO_SCALER`.
+    VideoScaler = 3,
+    /// `RPI_POWER_DOMAIN_VPU1`.
+    Vpu1 = 4,
+    /// `RPI_POWER_DOMAIN_HDMI`.
+    Hdmi = 5,
+    /// `RPI_POWER_DOMAIN_USB`.
+    Usb = 6,
+    /// `RPI_POWER_DOMAIN_VEC`.
+    Vec = 7,
+    /// `RPI_POWER_DOMAIN_JPEG`.
+    Jpeg = 8,
+    /// `RPI_POWER_DOMAIN_H264`.
+    H264 = 9,
+    /// `RPI_POWER_DOMAIN_V3D`.
+    V3d = 10,
+    /// `RPI_POWER_DOMAIN_ISP`.
+    Isp = 11,
+    /// `RPI_POWER_DOMAIN_UNICAM0`.
+    Unicam0 = 12,
+    /// `RPI_POWER_DOMAIN_UNICAM1`.
+    Unicam1 = 13,
+    /// `RPI_POWER_DOMAIN_CCP2RX`.
+    Ccp2Rx = 14,
+    /// `RPI_POWER_DOMAIN_CSI2`.
+    Csi2 = 15,
+    /// `RPI_POWER_DOMAIN_CPI`.
+    Cpi = 16,
+    /// `RPI_POWER_DOMAIN_DSI0`.
+    Dsi0 = 17,
+    /// `RPI_POWER_DOMAIN_DSI1`.
+    Dsi1 = 18,
+    /// `RPI_POWER_DOMAIN_TRANSPOSER`.
+    Transposer = 19,
+    /// `RPI_POWER_DOMAIN_CCP2TX`.
+    Ccp2Tx = 20,
+    /// `RPI_POWER_DOMAIN_CDP`.
+    Cdp = 21,
+    /// `RPI_POWER_DOMAIN_ARM`. Never a consumer domain;
+    /// Linux uses it as the new-interface probe target.
+    Arm = 22,
+}
+
+/// `RPI_POWER_DOMAIN_COUNT`.
+pub const POWER_DOMAIN_COUNT: u32 = 23;
+/// Old-interface firmware index for USB
+/// (`RPI_OLD_POWER_DOMAIN_USB` in raspberrypi-power.c): the
+/// only domains the old `GET/SET_POWER_STATE` interface
+/// implemented, per Linux, are USB and V3D.
+pub const OLD_POWER_DOMAIN_USB: u32 = 3;
+/// Old-interface firmware index for V3D
+/// (`RPI_OLD_POWER_DOMAIN_V3D`).
+pub const OLD_POWER_DOMAIN_V3D: u32 = 10;
+
+impl PowerDomain {
+    /// The devicetree cell value.
+    pub const fn dt_index(self) -> u32 {
+        self as u32
+    }
+
+    /// The firmware packet index (DT index + 1).
+    pub const fn firmware_index(self) -> u32 {
+        self as u32 + 1
+    }
+
+    /// The old-interface firmware index, for the two domains
+    /// Linux drives through `GET/SET_POWER_STATE` when the
+    /// firmware lacks the new interface; `None` for the rest
+    /// (they simply do not exist on old firmware).
+    pub const fn old_firmware_index(self) -> Option<u32> {
+        match self {
+            Self::Usb => Some(OLD_POWER_DOMAIN_USB),
+            Self::V3d => Some(OLD_POWER_DOMAIN_V3d),
+            _ => None,
+        }
+    }
+
+    /// Decode a devicetree cell; `None` at or past
+    /// [`POWER_DOMAIN_COUNT`].
+    pub fn from_dt_index(raw: u32) -> Option<Self> {
+        Some(match raw {
+            0 => Self::I2c0,
+            1 => Self::I2c1,
+            2 => Self::I2c2,
+            3 => Self::VideoScaler,
+            4 => Self::Vpu1,
+            5 => Self::Hdmi,
+            6 => Self::Usb,
+            7 => Self::Vec,
+            8 => Self::Jpeg,
+            9 => Self::H264,
+            10 => Self::V3d,
+            11 => Self::Isp,
+            12 => Self::Unicam0,
+            13 => Self::Unicam1,
+            14 => Self::Ccp2Rx,
+            15 => Self::Csi2,
+            16 => Self::Cpi,
+            17 => Self::Dsi0,
+            18 => Self::Dsi1,
+            19 => Self::Transposer,
+            20 => Self::Ccp2Tx,
+            21 => Self::Cdp,
+            22 => Self::Arm,
+            _ => return None,
+        })
+    }
+}
+
+/// The `GET_THROTTLED` word: live conditions in bits 0-3,
+/// sticky "has occurred" history in bits 16-19 (Raspberry Pi
+/// firmware documentation; Linux's hwmon driver keys its
+/// undervoltage alarm off bit 16). Submitting the request
+/// with [`Throttled::CLEAR_STICKY_REQUEST`] asks the firmware
+/// to clear the sticky bits after answering, as Linux does
+/// on every poll.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub struct Throttled(pub u32);
+
+impl Throttled {
+    /// Request value that clears the sticky bits
+    /// (raspberrypi-hwmon.c: `value = 0xffff`).
+    pub const CLEAR_STICKY_REQUEST: u32 = 0xffff;
+
+    /// Bit 0: undervoltage detected now.
+    pub const fn undervoltage(self) -> bool {
+        self.0 & (1 << 0) != 0
+    }
+    /// Bit 1: ARM frequency capped now.
+    pub const fn arm_freq_capped(self) -> bool {
+        self.0 & (1 << 1) != 0
+    }
+    /// Bit 2: currently throttled.
+    pub const fn throttled(self) -> bool {
+        self.0 & (1 << 2) != 0
+    }
+    /// Bit 3: soft temperature limit active now.
+    pub const fn soft_temp_limit(self) -> bool {
+        self.0 & (1 << 3) != 0
+    }
+    /// Bit 16: undervoltage has occurred (sticky).
+    pub const fn undervoltage_occurred(self) -> bool {
+        self.0 & (1 << 16) != 0
+    }
+    /// Bit 17: ARM frequency capping has occurred (sticky).
+    pub const fn arm_freq_capped_occurred(self) -> bool {
+        self.0 & (1 << 17) != 0
+    }
+    /// Bit 18: throttling has occurred (sticky).
+    pub const fn throttling_occurred(self) -> bool {
+        self.0 & (1 << 18) != 0
+    }
+    /// Bit 19: soft temperature limit has occurred (sticky).
+    pub const fn soft_temp_limit_occurred(self) -> bool {
+        self.0 & (1 << 19) != 0
+    }
+}
+
 /// Why a mailbox or property operation failed.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub enum Error {
@@ -328,6 +593,19 @@ pub enum Error {
         /// The id the firmware answered for.
         got: u32,
     },
+    /// A tag answered for a different id (voltage, power
+    /// domain, old-interface device) than requested.
+    IdMismatch {
+        /// The id the caller asked about.
+        want: u32,
+        /// The id the firmware answered for.
+        got: u32,
+    },
+    /// A clock-state answer carried the error bit
+    /// (`RPI_FIRMWARE_CLOCK_STATE_ERROR`, bit 1 in
+    /// clk-raspberrypi.c): the firmware refused the state
+    /// query/set for that clock.
+    ClockStateError(u32),
     /// Framebuffer allocate answered a zero base or size.
     FramebufferNotAllocated,
     /// The firmware reported a zero physical size, so there is
@@ -653,7 +931,129 @@ impl<'a> PropertyBuffer<'a> {
         self.push_tag(tag::NOTIFY_XHCI_RESET, &[dev_addr], 1)
     }
 
-    /// `FRAMEBUFFER_ALLOCATE`: request `[alignment bytes]`,
+    /// `GET_CLOCK_STATE`: request `[clock id, 0]`, response
+    /// `[clock id, state]` (bit 0 enabled, bit 1 error;
+    /// clk-raspberrypi.c zero-fills the state word).
+    pub fn get_clock_state(&mut self, clock: ClockId) -> Result<(), Error> {
+        self.push_tag(tag::GET_CLOCK_STATE, &[clock.raw(), 0], 2)
+    }
+
+    /// `SET_CLOCK_STATE`: request `[clock id, on]`, response
+    /// `[clock id, state]` as above. Encoding only: the clock
+    /// provider's prepare/unprepare deliberately does not
+    /// call this yet (module docs, critical-clock question).
+    pub fn set_clock_state(&mut self, clock: ClockId, on: bool) -> Result<(), Error> {
+        self.push_tag(tag::SET_CLOCK_STATE, &[clock.raw(), u32::from(on)], 2)
+    }
+
+    /// `GET_MIN_CLOCK_RATE` / `GET_MAX_CLOCK_RATE`: same
+    /// packet shape as `GET_CLOCK_RATE`; `max` picks the tag.
+    pub fn get_clock_rate_limit(&mut self, clock: ClockId, max: bool) -> Result<(), Error> {
+        let tag_id = if max {
+            tag::GET_MAX_CLOCK_RATE
+        } else {
+            tag::GET_MIN_CLOCK_RATE
+        };
+        self.push_tag(tag_id, &[clock.raw()], 2)
+    }
+
+    /// `GET_VOLTAGE` / `GET_MIN_VOLTAGE` / `GET_MAX_VOLTAGE`:
+    /// request `[voltage id]`, response `[voltage id,
+    /// microvolts]` (Linux `rpi_firmware_get_voltage_request`;
+    /// its hwmon divides by 1000 for millivolts).
+    pub fn get_voltage(&mut self, id: VoltageId) -> Result<(), Error> {
+        self.push_tag(tag::GET_VOLTAGE, &[id.raw()], 2)
+    }
+
+    /// Voltage limit query; `max` picks
+    /// `GET_MAX_VOLTAGE` over `GET_MIN_VOLTAGE`.
+    pub fn get_voltage_limit(&mut self, id: VoltageId, max: bool) -> Result<(), Error> {
+        let tag_id = if max {
+            tag::GET_MAX_VOLTAGE
+        } else {
+            tag::GET_MIN_VOLTAGE
+        };
+        self.push_tag(tag_id, &[id.raw()], 2)
+    }
+
+    /// `GET_TEMPERATURE` / `GET_MAX_TEMPERATURE`: request
+    /// `[0, 0]` (the id word is 0; Linux's thermal packet is
+    /// `{id, val}` with `id = 0`), response `[0,
+    /// millidegrees Celsius]`.
+    pub fn get_temperature(&mut self, max: bool) -> Result<(), Error> {
+        let tag_id = if max {
+            tag::GET_MAX_TEMPERATURE
+        } else {
+            tag::GET_TEMPERATURE
+        };
+        self.push_tag(tag_id, &[0, 0], 2)
+    }
+
+    /// `GET_THROTTLED`: one word in and out. With
+    /// `clear_sticky` the request word is
+    /// [`Throttled::CLEAR_STICKY_REQUEST`], as Linux's hwmon
+    /// poll sends; without it, 0 leaves the sticky history
+    /// untouched.
+    pub fn get_throttled(&mut self, clear_sticky: bool) -> Result<(), Error> {
+        let request = if clear_sticky {
+            Throttled::CLEAR_STICKY_REQUEST
+        } else {
+            0
+        };
+        self.push_tag(tag::GET_THROTTLED, &[request], 1)
+    }
+
+    /// `GET_DOMAIN_STATE`: request `[firmware domain index,
+    /// 0]`, response `[firmware domain index, on]`
+    /// (raspberrypi-power.c's `rpi_power_domain_packet`).
+    pub fn get_domain_state(&mut self, domain: PowerDomain) -> Result<(), Error> {
+        self.push_tag(tag::GET_DOMAIN_STATE, &[domain.firmware_index(), 0], 2)
+    }
+
+    /// `SET_DOMAIN_STATE`: request `[firmware domain index,
+    /// on]`, response echoes the packet.
+    pub fn set_domain_state(&mut self, domain: PowerDomain, on: bool) -> Result<(), Error> {
+        self.push_tag(
+            tag::SET_DOMAIN_STATE,
+            &[domain.firmware_index(), u32::from(on)],
+            2,
+        )
+    }
+
+    /// The new-interface probe Linux runs before trusting
+    /// `GET/SET_DOMAIN_STATE` (`rpi_has_new_domain_support`):
+    /// `GET_DOMAIN_STATE` for the ARM domain with the state
+    /// word `~0`. Old firmware silently skips unknown tags,
+    /// so an unchanged sentinel in the answer means no new
+    /// interface; note Linux sends the ARM *DT* index (22)
+    /// here, not the firmware index, and this mirrors that
+    /// exactly rather than "fixing" it untested.
+    pub fn probe_domain_support(&mut self) -> Result<(), Error> {
+        self.push_tag(
+            tag::GET_DOMAIN_STATE,
+            &[PowerDomain::Arm.dt_index(), u32::MAX],
+            2,
+        )
+    }
+
+    /// `GET_POWER_STATE` (old interface): request
+    /// `[firmware device index, 0]`, response `[index,
+    /// state]`. The index is the old-interface one
+    /// ([`PowerDomain::old_firmware_index`]), not the DT or
+    /// new-interface index.
+    pub fn get_power_state(&mut self, firmware_index: u32) -> Result<(), Error> {
+        self.push_tag(tag::GET_POWER_STATE, &[firmware_index, 0], 2)
+    }
+
+    /// `SET_POWER_STATE` (old interface): request
+    /// `[firmware device index, on]`, response `[index,
+    /// state]`. Linux sends the bare on/off word; the
+    /// firmware wiki's wait bit is not set, matching Linux.
+    pub fn set_power_state(&mut self, firmware_index: u32, on: bool) -> Result<(), Error> {
+        self.push_tag(tag::SET_POWER_STATE, &[firmware_index, u32::from(on)], 2)
+    }
+
+    /// `FRAMEBUFFER_ALLOCATE`: request `[alignment bytes]`,"
     /// response `[base bus address, size bytes]`. Mode tags
     /// (physical/virtual size, depth) go in the same buffer
     /// before this one, as bare-metal clients do; the firmware
@@ -839,6 +1239,100 @@ pub fn decode_clock_rate(words: &[u32], tag_id: u32, clock: ClockId) -> Result<u
     if value[0] != clock.raw() {
         return Err(Error::ClockMismatch {
             want: clock.raw(),
+            got: value[0],
+        });
+    }
+    Ok(value[1])
+}
+
+/// Decode a `GET_CLOCK_STATE` / `SET_CLOCK_STATE` response:
+/// whether the clock is enabled. The error bit (bit 1) is a
+/// refusal, not a state, and an answer for another clock is
+/// refused as in [`decode_clock_rate`].
+pub fn decode_clock_state(words: &[u32], tag_id: u32, clock: ClockId) -> Result<bool, Error> {
+    let view = find_tag(words, tag_id)?;
+    let value = value_words(&view, 2)?;
+    if value[0] != clock.raw() {
+        return Err(Error::ClockMismatch {
+            want: clock.raw(),
+            got: value[0],
+        });
+    }
+    if value[1] & (1 << 1) != 0 {
+        return Err(Error::ClockStateError(value[1]));
+    }
+    Ok(value[1] & 1 != 0)
+}
+
+/// Decode a voltage response (`GET_VOLTAGE` and its min/max
+/// forms; the caller names which tag it sent): microvolts,
+/// exactly as the firmware reports them.
+pub fn decode_voltage(words: &[u32], tag_id: u32, id: VoltageId) -> Result<u32, Error> {
+    let view = find_tag(words, tag_id)?;
+    let value = value_words(&view, 2)?;
+    if value[0] != id.raw() {
+        return Err(Error::IdMismatch {
+            want: id.raw(),
+            got: value[0],
+        });
+    }
+    Ok(value[1])
+}
+
+/// Decode a temperature response (`GET_TEMPERATURE` /
+/// `GET_MAX_TEMPERATURE`): millidegrees Celsius. The id word
+/// must echo 0, as sent.
+pub fn decode_temperature(words: &[u32], tag_id: u32) -> Result<i32, Error> {
+    let view = find_tag(words, tag_id)?;
+    let value = value_words(&view, 2)?;
+    if value[0] != 0 {
+        return Err(Error::IdMismatch {
+            want: 0,
+            got: value[0],
+        });
+    }
+    Ok(value[1] as i32)
+}
+
+/// Decode a `GET_THROTTLED` response.
+pub fn decode_throttled(words: &[u32]) -> Result<Throttled, Error> {
+    Ok(Throttled(decode_word(words, tag::GET_THROTTLED)?))
+}
+
+/// Decode a `GET_DOMAIN_STATE` / `SET_DOMAIN_STATE`
+/// response: whether the domain is on. An answer naming a
+/// different firmware index is refused.
+pub fn decode_domain_state(words: &[u32], tag_id: u32, domain: PowerDomain) -> Result<bool, Error> {
+    let view = find_tag(words, tag_id)?;
+    let value = value_words(&view, 2)?;
+    if value[0] != domain.firmware_index() {
+        return Err(Error::IdMismatch {
+            want: domain.firmware_index(),
+            got: value[0],
+        });
+    }
+    Ok(value[1] != 0)
+}
+
+/// Decode the [`PropertyBuffer::probe_domain_support`]
+/// answer: the new interface exists iff the firmware
+/// overwrote the `~0` sentinel (Linux's exact test).
+pub fn decode_domain_support(words: &[u32]) -> Result<bool, Error> {
+    let view = find_tag(words, tag::GET_DOMAIN_STATE)?;
+    let value = value_words(&view, 2)?;
+    Ok(value[1] != u32::MAX)
+}
+
+/// Decode a `GET_POWER_STATE` / `SET_POWER_STATE` (old
+/// interface) response: the raw state word (bit 0 is on).
+/// Kept raw because the remaining bits are firmware-wiki
+/// territory Linux does not interpret; callers test bit 0.
+pub fn decode_power_state(words: &[u32], tag_id: u32, firmware_index: u32) -> Result<u32, Error> {
+    let view = find_tag(words, tag_id)?;
+    let value = value_words(&view, 2)?;
+    if value[0] != firmware_index {
+        return Err(Error::IdMismatch {
+            want: firmware_index,
             got: value[0],
         });
     }
@@ -1566,6 +2060,140 @@ impl LiveFirmwareTransport {
         )
     }
 
+    /// One single-tag transaction: build with `build`,
+    /// decode with `decode`. The shared shape of every
+    /// query/set below.
+    fn transact_one<T>(
+        &self,
+        build: impl FnOnce(&mut PropertyBuffer<'_>) -> Result<(), Error>,
+        decode: impl FnOnce(&[u32]) -> Result<T, Error>,
+    ) -> Result<T, Error> {
+        self.transact(
+            |words| {
+                let mut builder = PropertyBuffer::new(words)?;
+                build(&mut builder)?;
+                let _ = builder.finish();
+                Ok(())
+            },
+            decode,
+        )
+    }
+
+    /// `GET_CLOCK_STATE` for `clock`.
+    pub fn clock_state(&self, clock: ClockId) -> Result<bool, Error> {
+        self.transact_one(
+            |b| b.get_clock_state(clock),
+            |w| decode_clock_state(w, tag::GET_CLOCK_STATE, clock),
+        )
+    }
+
+    /// `GET_MIN/MAX_CLOCK_RATE` for `clock`, in Hz.
+    pub fn clock_rate_limit(&self, clock: ClockId, max: bool) -> Result<u32, Error> {
+        let tag_id = if max {
+            tag::GET_MAX_CLOCK_RATE
+        } else {
+            tag::GET_MIN_CLOCK_RATE
+        };
+        self.transact_one(
+            |b| b.get_clock_rate_limit(clock, max),
+            |w| decode_clock_rate(w, tag_id, clock),
+        )
+    }
+
+    /// `GET_VOLTAGE` for `id`, in microvolts.
+    pub fn voltage(&self, id: VoltageId) -> Result<u32, Error> {
+        self.transact_one(
+            |b| b.get_voltage(id),
+            |w| decode_voltage(w, tag::GET_VOLTAGE, id),
+        )
+    }
+
+    /// `GET_MIN/MAX_VOLTAGE` for `id`, in microvolts.
+    pub fn voltage_limit(&self, id: VoltageId, max: bool) -> Result<u32, Error> {
+        let tag_id = if max {
+            tag::GET_MAX_VOLTAGE
+        } else {
+            tag::GET_MIN_VOLTAGE
+        };
+        self.transact_one(
+            |b| b.get_voltage_limit(id, max),
+            |w| decode_voltage(w, tag_id, id),
+        )
+    }
+
+    /// `GET_TEMPERATURE` (or its firmware maximum with
+    /// `max`), in millidegrees Celsius. This is the
+    /// VideoCore's reading; the BCM2711 AVS sensor the
+    /// hwmon driver reads is the same die from the other
+    /// side, and the two are not reconciled here.
+    pub fn temperature_millic(&self, max: bool) -> Result<i32, Error> {
+        let tag_id = if max {
+            tag::GET_MAX_TEMPERATURE
+        } else {
+            tag::GET_TEMPERATURE
+        };
+        self.transact_one(
+            |b| b.get_temperature(max),
+            |w| decode_temperature(w, tag_id),
+        )
+    }
+
+    /// `GET_THROTTLED`; `clear_sticky` as in
+    /// [`PropertyBuffer::get_throttled`].
+    pub fn throttled(&self, clear_sticky: bool) -> Result<Throttled, Error> {
+        self.transact_one(|b| b.get_throttled(clear_sticky), decode_throttled)
+    }
+
+    /// Whether the firmware supports the new power-domain
+    /// interface (Linux's sentinel probe). Callers must ask
+    /// before using [`Self::set_domain_state`]: on old
+    /// firmware only USB/V3D exist, through the old
+    /// interface, and a new-interface set is silently
+    /// skipped by the firmware rather than erroring.
+    pub fn domain_support(&self) -> Result<bool, Error> {
+        self.transact_one(|b| b.probe_domain_support(), decode_domain_support)
+    }
+
+    /// `GET_DOMAIN_STATE` for `domain` (new interface).
+    pub fn domain_state(&self, domain: PowerDomain) -> Result<bool, Error> {
+        self.transact_one(
+            |b| b.get_domain_state(domain),
+            |w| decode_domain_state(w, tag::GET_DOMAIN_STATE, domain),
+        )
+    }
+
+    /// `SET_DOMAIN_STATE` for `domain` (new interface);
+    /// returns the state the firmware reports back. No
+    /// refcounting: Linux's genpd layer owns that, and
+    /// until a power-domain framework exists here the
+    /// caller owns the consequences of gating a domain
+    /// another driver is using.
+    pub fn set_domain_state(&self, domain: PowerDomain, on: bool) -> Result<bool, Error> {
+        self.transact_one(
+            |b| b.set_domain_state(domain, on),
+            |w| decode_domain_state(w, tag::SET_DOMAIN_STATE, domain),
+        )
+    }
+
+    /// `GET_POWER_STATE` (old interface) raw state word
+    /// for an old-interface firmware index
+    /// ([`PowerDomain::old_firmware_index`]).
+    pub fn power_state(&self, firmware_index: u32) -> Result<u32, Error> {
+        self.transact_one(
+            |b| b.get_power_state(firmware_index),
+            |w| decode_power_state(w, tag::GET_POWER_STATE, firmware_index),
+        )
+    }
+
+    /// `SET_POWER_STATE` (old interface); returns the raw
+    /// state word the firmware reports back.
+    pub fn set_power_state(&self, firmware_index: u32, on: bool) -> Result<u32, Error> {
+        self.transact_one(
+            |b| b.set_power_state(firmware_index, on),
+            |w| decode_power_state(w, tag::SET_POWER_STATE, firmware_index),
+        )
+    }
+
     /// Allocate the firmware framebuffer at the firmware's own
     /// physical size: a `GET_PHYSICAL_WIDTH_HEIGHT` transaction
     /// first (the mode is the firmware's, never invented), then
@@ -1659,6 +2287,33 @@ pub fn allocate_firmware_framebuffer() -> Result<FirmwareFramebuffer, Error> {
 pub fn notify_xhci_reset(dev_addr: u32) -> Result<(), Error> {
     let transport = LIVE.lock().clone().ok_or(Error::NotBound)?;
     transport.notify_xhci_reset(dev_addr)
+}
+
+/// The live transport, if the probe built one.
+fn live() -> Result<Arc<LiveFirmwareTransport>, Error> {
+    LIVE.lock().clone().ok_or(Error::NotBound)
+}
+
+/// Firmware SoC temperature in millidegrees Celsius over
+/// the live transport; [`Error::NotBound`] where no live
+/// transport was built.
+pub fn firmware_temperature_millic() -> Result<i32, Error> {
+    live()?.temperature_millic(false)
+}
+
+/// Firmware throttled/undervoltage word over the live
+/// transport. `clear_sticky` mirrors Linux's hwmon poll,
+/// which clears on every read and tracks transitions
+/// itself; a one-shot diagnostic should pass `false` so it
+/// does not erase the history it came to read.
+pub fn firmware_throttled(clear_sticky: bool) -> Result<Throttled, Error> {
+    live()?.throttled(clear_sticky)
+}
+
+/// Firmware voltage for `id` in microvolts over the live
+/// transport.
+pub fn firmware_voltage(id: VoltageId) -> Result<u32, Error> {
+    live()?.voltage(id)
 }
 
 /// The bus crate's VL805 notifier shape
