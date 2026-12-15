@@ -351,9 +351,16 @@ pub unsafe fn prepare(framebuffer: Option<GenericFb>) -> Result<Option<bool>, Er
         // SAFETY: inventory covers every inherited client and CPU framebuffer
         // writers are paused. Construction performs bounded reads, never writes.
         let prepared = unsafe {
-            boot::ColdBoot::new(
-                gpu, pci, authority, &pool, firmware, training, skeleton, doorbells,
-            )
+            boot::ColdBoot::new(boot::ColdBootParams {
+                gpu,
+                pci,
+                authority,
+                pool: &pool,
+                firmware,
+                exchange: training,
+                skeleton,
+                doorbells,
+            })
         }
         .map_err(Error::Firmware)?;
         *owner = Some(Owner::ColdBoot(alloc::boxed::Box::new(prepared)));

@@ -543,6 +543,21 @@ pub struct ColdBoot {
     skeleton: Skeleton,
     sequence: alloc::boxed::Box<Sequence<Hardware>>,
 }
+
+/// Everything [`ColdBoot::new`] takes ownership of (or borrows to clone
+/// from) for one retained Navi31 cold boot. Grouped so the constructor
+/// signature stays readable as prerequisites accrue; see the safety
+/// contract on `ColdBoot::new` for what each field must be.
+pub struct ColdBootParams<'a> {
+    pub gpu: &'a AmdGpu,
+    pub pci: narf_bus::BusDevice,
+    pub authority: Cap<BusDeviceCap, Write>,
+    pub pool: &'a Pool,
+    pub firmware: Firmware,
+    pub exchange: Option<Training>,
+    pub skeleton: Skeleton,
+    pub doorbells: Doorbells,
+}
 impl ColdBoot {
     /// # Safety
     /// Caller owns a physical Navi31 GPU, permanent mappings and a pool made
@@ -556,16 +571,17 @@ impl ColdBoot {
     /// quarantined resources. No queues may run. `pci` must identify this
     /// GPU's exclusively owned physical PCI function, and `doorbells`
     /// must be its exclusively owned, permanent BAR2 doorbell page.
-    pub unsafe fn new(
-        gpu: &AmdGpu,
-        pci: narf_bus::BusDevice,
-        authority: Cap<BusDeviceCap, Write>,
-        pool: &Pool,
-        firmware: Firmware,
-        exchange: Option<Training>,
-        skeleton: Skeleton,
-        doorbells: Doorbells,
-    ) -> Result<Self, Error> {
+    pub unsafe fn new(params: ColdBootParams<'_>) -> Result<Self, Error> {
+        let ColdBootParams {
+            gpu,
+            pci,
+            authority,
+            pool,
+            firmware,
+            exchange,
+            skeleton,
+            doorbells,
+        } = params;
         if pci.id.vendor != gpu.chip.vid
             || pci.id.device != gpu.chip.did
             || !matches!(pci.kind, narf_bus::BusKind::Pcie { .. })
