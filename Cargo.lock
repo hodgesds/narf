@@ -2390,6 +2390,7 @@ dependencies = [
  "narf-crypto",
  "narf-drivers",
  "narf-drivers-extcon",
+ "narf-drivers-platform-acpi-input",
  "narf-drivers-platform-system76-kbd",
  "narf-drivers-platform-thinkpad-led",
  "narf-drivers-tpm",
@@ -2409,6 +2410,16 @@ dependencies = [
  "narf-time",
  "narf-tpm",
  "zeroize",
+]
+
+[[package]]
+name = "narf-drivers-platform-acpi-input"
+version = "7.0.0"
+dependencies = [
+ "narf-aml",
+ "narf-driver-macros",
+ "narf-input",
+ "narf-kernel-test",
 ]
 
 [[package]]
@@ -3899,6 +3910,7 @@ dependencies = [
  "narf-firmware-smbios",
  "narf-init",
  "narf-initramfs",
+ "narf-input",
  "narf-interrupts",
  "narf-io",
  "narf-ipc",

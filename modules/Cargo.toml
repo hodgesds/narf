@@ -33,6 +33,9 @@ async-trait = "0.1"
 # the `narf_blk_*` exports write to).
 narf-aml          = { path = "../aml" }
 narf-drivers-leds = { path = "../drivers/leds" }
+# `narf_input_*`: the input-report sink (`kabi_input.rs`) module input
+# leaves report key/switch events through.
+narf-input        = { path = "../input" }
 narf-kernel-test  = { path = "../verification/kernel-test" }
 narf-filesystem   = { path = "../filesystem" }
 narf-initramfs    = { path = "../initramfs" }

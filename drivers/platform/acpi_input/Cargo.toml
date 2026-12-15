@@ -1,0 +1,83 @@
+# acpi-input — ACPI lid + power/sleep button input leaf, dual-build.
+#
+# The input-reporting half of `drivers/platform/src/lid.rs` +
+# `buttons.rs` (PNP0C0D lid switch, PNP0C0C/PNP0C0E control-method
+# buttons), promoted into its own crate so it builds two ways from
+# one source, exactly like `drivers/platform/thinkpad_led/` (the
+# locked dual-build template). Tracker #3944 (input/platform lane).
+#
+#   * `builtin` (default): an rlib the `narf-drivers-platform` facade
+#     registers from a `Stage::Subsys` initcall next to the existing
+#     `acpi-lid` / `acpi-buttons` drivers. Those keep owning the
+#     power-service subscribers and the s2idle wake latch; this leaf
+#     adds the Linux-shaped input surface on top (SW_LID switch,
+#     KEY_POWER / KEY_SLEEP press+release) by subscribing to the
+#     same ACPI notifies. The builtin backend reports into
+#     `narf-input` directly.
+#   * `module`: built to a relocatable `.ko` via
+#     `cargo narf build build-module --package narf-drivers-platform-acpi-input \
+#        --no-default-features --features module`. The kernel crates drop
+#     from the graph; the driver registers through the
+#     `narf_register_acpi_driver` / `narf_acpi_register_notify_handler`
+#     exports and reports through the input-report KABI
+#     (`narf_input_register` / `narf_input_report_key` /
+#     `narf_input_report_switch` / `narf_input_unregister`,
+#     `modules/src/kabi_input.rs`), presenting the generation the
+#     kernel minted at registration on every report.
+#
+# Both builds share the HID/kind definitions (`defs.rs`) and the
+# notify state machine (`driver.rs`) behind the `Backend` trait, so
+# they cannot drift in behavior — only in how they reach the input
+# core and AML. Allocation is lazy in both: nothing allocates until
+# a matching ACPI device is actually probed (the module build never
+# allocates at all — statics + stack buffers only).
+#
+# Remainder (tracker #3944): fixed-hardware PWRBTN/SLPBTN bits stay
+# builtin-only (`ec.rs` SCI dispatch has no module export yet), and
+# there is no `[drivers.platform]` config `"m"` row yet — loading
+# the `.ko` while the builtin leaf is also registered would report
+# each event twice, so the config row lands with the shared-file
+# serialization lane, not ahead of it.
+
+[package]
+name         = "narf-drivers-platform-acpi-input"
+description  = "ACPI lid switch + power/sleep buttons as input events — built-in or loadable module."
+version.workspace      = true
+edition.workspace      = true
+rust-version.workspace = true
+license.workspace      = true
+repository.workspace   = true
+
+[lib]
+name = "narf_drivers_platform_acpi_input"
+path = "src/lib.rs"
+# rlib for the built-in facade dependency and the kernel link. The `.ko` build
+# overrides this to `staticlib` via `cargo narf build build-module`.
+
+[features]
+default = ["builtin"]
+# Built-in: pull the real kernel crates. The driver body only compiles here.
+builtin = [
+    "dep:narf-aml",
+    "dep:narf-input",
+    "dep:narf-kernel-test",
+]
+# Module: NO kernel crates. The only undefined symbols in the `.ko` are the
+# C-ABI KSYMTAB exports; `cargo narf build build-module`'s `nm -u` gate enforces that.
+module = []
+# Enables the fixture smokes (shared state machine + quad codec).
+# The fixture tests also require the builtin build (default feature).
+kernel-test = []
+
+[dependencies]
+# Always present: a decl-macro crate with no object code of its own, so it is
+# safe to link into the `.ko`.
+narf-driver-macros = { path = "../../../driver-macros" }
+
+# Real kernel crates — present for `builtin`, absent for `module`.
+narf-aml         = { path = "../../../aml", optional = true }
+narf-input       = { path = "../../../input", optional = true }
+narf-kernel-test = { path = "../../../verification/kernel-test", optional = true }
+
+[lints]
+workspace = true

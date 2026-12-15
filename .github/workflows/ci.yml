@@ -286,7 +286,8 @@ jobs:
             narf-drivers-video-uvcvideo \
             narf-drivers-nvme \
             narf-drivers-virtio-blk \
-            narf-drivers-platform-system76-kbd; do
+            narf-drivers-platform-system76-kbd \
+            narf-drivers-platform-acpi-input; do
             echo "=== build-module $pkg (${{ matrix.arch }}) ==="
             cargo narf build build-module --arch=${{ matrix.arch }} \
               --package "$pkg" --no-default-features --features module

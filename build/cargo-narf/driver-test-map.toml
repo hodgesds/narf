@@ -148,6 +148,11 @@ tags = ["drivers/wireless/rtlwifi"]
 path = "drivers/platform/thinkpad_led"
 tags = ["drivers/platform/thinkpad-led"]
 
+# ACPI lid/buttons input leaf (dual-build crate, tracker #3944).
+[[leaf]]
+path = "drivers/platform/acpi_input"
+tags = ["drivers/platform/acpi-input"]
+
 [[leaf]]
 path = "drivers/leds/audio_micmute"
 tags = ["drivers/leds/audio-micmute"]
