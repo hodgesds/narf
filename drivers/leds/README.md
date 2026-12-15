@@ -39,7 +39,9 @@ removes the trigger, as in Linux.
 
 The trigger modules live beside the class, each its own crate built only
 as a `.ko`: `audio_micmute/` (`audio-micmute`), `pattern/` (Linux's
-`ledtrig-pattern`) and `transient/` (Linux's `ledtrig-transient`). Their `builtin`
+`ledtrig-pattern`), `transient/` (Linux's `ledtrig-transient`), and
+`narf_patterns/` (`ledtrig-narf`, NARF's own `breathe`, `candle`,
+`morse`, `pomodoro` and `lighthouse` blink patterns). Their `builtin`
 builds register nothing and exist only to carry the pattern maths and
 its smokes into the kernel-test image.
 

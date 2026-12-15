@@ -152,8 +152,8 @@ tags = ["drivers/platform/thinkpad-led"]
 path = "drivers/leds/audio_micmute"
 tags = ["drivers/leds/audio-micmute"]
 
-# LED trigger modules (loadable only): `ledtrig-pattern` and
-# `ledtrig-transient`.
+# LED trigger modules (loadable only): `ledtrig-pattern`,
+# `ledtrig-transient` and NARF's own `ledtrig-narf`.
 [[leaf]]
 path = "drivers/leds/pattern"
 tags = ["drivers/leds/pattern"]
@@ -161,3 +161,7 @@ tags = ["drivers/leds/pattern"]
 [[leaf]]
 path = "drivers/leds/transient"
 tags = ["drivers/leds/transient"]
+
+[[leaf]]
+path = "drivers/leds/narf_patterns"
+tags = ["drivers/leds/narf_patterns"]

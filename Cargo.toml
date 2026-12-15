@@ -182,6 +182,7 @@ members = [
     "drivers/leds/audio_micmute",
     "drivers/leds/pattern",
     "drivers/leds/transient",
+    "drivers/leds/narf_patterns",
     "drivers/nfc",
     "drivers/spi",
     "drivers/wwan",
