@@ -2612,6 +2612,7 @@ dependencies = [
  "narf-boot",
  "narf-bus",
  "narf-console",
+ "narf-drivers-spi",
  "narf-filesystem",
  "narf-firmware-fdt",
  "narf-kernel-test",

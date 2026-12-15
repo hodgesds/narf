@@ -70,11 +70,16 @@ pub mod partitions;
 pub mod physmap;
 pub mod procfs;
 pub mod registry;
+pub mod sfdp;
+pub mod spi_mem;
+pub mod spi_nor;
 
 #[cfg(feature = "kernel-test")]
 mod tests;
 #[cfg(feature = "kernel-test")]
 mod tests_cfi;
+#[cfg(feature = "kernel-test")]
+mod tests_spi_nor;
 
 // ── UAPI constants (include/uapi/mtd/mtd-abi.h) ─────────────────────
 
