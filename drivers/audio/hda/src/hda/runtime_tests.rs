@@ -15,6 +15,7 @@ use core::{
     task::{Context, Poll, Waker},
 };
 use narf_drivers_sound::hardware::PcmDevice;
+use narf_io::alloc_coherent;
 use narf_kernel_test::{kernel_test_in, TestResult};
 
 static MODEL: IrqSafeSpinLock<usize> = IrqSafeSpinLock::new(0);

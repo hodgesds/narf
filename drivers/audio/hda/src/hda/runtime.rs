@@ -241,9 +241,8 @@ const WAKE_POLL_MS: u64 = 100;
 /// `STATESTS_INT_MASK` (include/sound/hda_register.h): the codec wake bits
 /// for `HDA_MAX_CODECS` (8) codecs.
 const STATESTS_INT_MASK: u16 = 0xff;
-/// `azx_max_codecs[driver]`: the codec slots `azx_probe_codecs`
-/// probes — 4 by default, 8 on NVIDIA (`ControllerPreset`).
-
+// `azx_max_codecs[driver]`: the codec slots `azx_probe_codecs`
+// probes — 4 by default, 8 on NVIDIA (`ControllerPreset`).
 pub(super) fn wait(mut predicate: impl FnMut() -> bool, ms: u64) -> bool {
     narf_scheduler::responsive_spin_until(&mut predicate, Deadline::after_ms(ms))
 }
@@ -393,29 +392,27 @@ impl IntelHda {
             cap.check_live().map_err(|_| HdaError::DeviceFailed)?;
             if let narf_bus::BusKind::Pcie { cfg_phys, .. } = device.kind {
                 // SAFETY: claimed function's vendor-specific config
-                // bytes, not status dwords.
-                unsafe {
-                    let mut write = |offset: u64, mask: u8, value: u8| -> Result<(), HdaError> {
-                        // SAFETY: claimed function's config byte, as above.
-                        unsafe {
-                            let p = narf_bus::ecam::ptr_for(cfg_phys, offset)
-                                .ok_or(HdaError::BarMapFailed)?;
-                            p.write_volatile((p.read_volatile() & !mask) | (value & mask));
-                        }
-                        Ok(())
-                    };
-                    if !preset.no_tcsel {
-                        write(0x44, 0x07, 0)?;
+                // bytes, not status dwords (inner unsafe below).
+                let write = |offset: u64, mask: u8, value: u8| -> Result<(), HdaError> {
+                    // SAFETY: claimed function's config byte, as above.
+                    unsafe {
+                        let p = narf_bus::ecam::ptr_for(cfg_phys, offset)
+                            .ok_or(HdaError::BarMapFailed)?;
+                        p.write_volatile((p.read_volatile() & !mask) | (value & mask));
                     }
-                    match preset.snoop {
-                        SnoopKind::Ati => write(0x42, 0x07, 0x02)?,
-                        SnoopKind::Nvidia => {
-                            write(0x4e, 0x0f, 0x0f)?;
-                            write(0x4d, 0x01, 0x01)?;
-                            write(0x4c, 0x01, 0x01)?;
-                        }
-                        SnoopKind::Default | SnoopKind::Off => {}
+                    Ok(())
+                };
+                if !preset.no_tcsel {
+                    write(0x44, 0x07, 0)?;
+                }
+                match preset.snoop {
+                    SnoopKind::Ati => write(0x42, 0x07, 0x02)?,
+                    SnoopKind::Nvidia => {
+                        write(0x4e, 0x0f, 0x0f)?;
+                        write(0x4d, 0x01, 0x01)?;
+                        write(0x4c, 0x01, 0x01)?;
                     }
+                    SnoopKind::Default | SnoopKind::Off => {}
                 }
             }
         }
