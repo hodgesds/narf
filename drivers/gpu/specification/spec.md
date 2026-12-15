@@ -17162,10 +17162,20 @@ and primary-plane binding; the boot resource is never exposed as a GEM object.
   BO's last EXECBUFFER fence only; fences imported with `IMPORT_SYNC_FILE`
   are not waited by `VIRTGPU_WAIT` or by a later EXECBUFFER (implicit sync of
   imported fences into GPU submissions is not implemented).
-- A queued page-flip deadline remains advertised to poll until its event is
-  consumed, even after the deadline expires. This closes the readiness-scan
-  to park race: an event that becomes due in that interval forces an immediate
-  poll retry instead of leaving the task parked without a future wake edge.
+- `poll`, `epoll` and a blocking `read` on a primary-node open wait on that
+  open's `DrmEventWait` (Linux `drm_file::event_wait`), and report
+  `POLLIN | POLLRDNORM` while the front event is readable (`drm_poll`). Every
+  transition that makes the front event readable wakes it, as
+  `drm_send_event_helper` does: the completion of the hardware flip it waits
+  for (`FlipLog::complete` of that display, through the registry of open
+  files' waits), an hrtimer at its simulated vblank or at the predicted start
+  of the vblank count a WAIT_VBLANK / QUEUE_SEQUENCE event waits for, and an
+  event queued already readable (an Intel latch). No file publishes a re-poll
+  deadline. A waiter arms before the queue is looked at, so a completion in
+  between is never lost. A vblank count predicted reached but not yet read
+  from a clock that does not extrapolate is looked at again every 250 µs. A
+  render node has no events: `poll` reports nothing and parks on its own
+  wait queue, and `read` is `EAGAIN` or blocks (`drm_read`).
 - Linux-compatible DRM devfs nodes have stable metadata shared across
   lookups. Primary and render nodes start at the conservative devtmpfs policy
   `0600 root:root`; `set_owners`/`set_perms` persist the distribution policy

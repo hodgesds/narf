@@ -7528,9 +7528,9 @@ kernel_test_in!("drivers/gpu/drm", smoke_drm_flip_event_format);
 /// compositor that PAGE_FLIPs, waits for completion, then repaints must be
 /// throttled to the mode's refresh rate. Back-to-back flips on one crtc queue
 /// completion events one refresh interval apart, so the SECOND flip's event is
-/// NOT immediately deliverable — `poll_deadline` reports the future vblank and
-/// the DRM-fd poll parks until then instead of spinning. The first flip after
-/// idle stays immediate (no added latency).
+/// NOT immediately deliverable — the file's `event_wait` timer is set for the
+/// future vblank and the DRM-fd poll parks until then instead of spinning. The
+/// first flip after idle stays immediate (no added latency).
 fn smoke_drm_flip_event_vblank_paced() -> TestResult {
     use crate::drm::card::DrmEventQueue;
     let mut card = make_test_card_for_ioctl();
@@ -7566,13 +7566,9 @@ fn smoke_drm_flip_event_vblank_paced() -> TestResult {
     if !events.has_deliverable_event(first_at) {
         return TestResult::Fail("first flip not deliverable at its own vblank");
     }
-    // The expired deadline remains visible until read. This closes poll's
-    // scan-to-park race: if the event becomes due just after a scan reported
-    // no readiness, the subsequent deadline lookup must force an immediate
-    // retry instead of returning None and permitting an infinite park.
     match events.next_event_deadline_ns(first_at) {
         Some(d) if d == first_at => {}
-        _ => return TestResult::Fail("due flip stopped publishing its deadline before read"),
+        _ => return TestResult::Fail("due flip lost its vblank time before read"),
     }
     if events.pop_deliverable_event(first_at).is_none() {
         return TestResult::Fail("first flip did not pop at its vblank");
@@ -7580,10 +7576,10 @@ fn smoke_drm_flip_event_vblank_paced() -> TestResult {
     if events.has_deliverable_event(first_at) {
         return TestResult::Fail("second flip deliverable too early — pacing broken");
     }
-    // ...and poll_deadline points a parked poll at the second flip's vblank.
+    // ...and the event timer wakes a parked poll at the second flip's vblank.
     match events.next_event_deadline_ns(first_at) {
         Some(d) if d == second_at && d > first_at => {}
-        _ => return TestResult::Fail("poll_deadline is not the paced second-flip vblank"),
+        _ => return TestResult::Fail("event timer is not the paced second-flip vblank"),
     }
     TestResult::Pass
 }
@@ -7685,50 +7681,6 @@ fn smoke_drm_flip_log_completes_in_order() -> TestResult {
 }
 kernel_test_in!("drivers/gpu/drm", smoke_drm_flip_log_completes_in_order);
 
-/// A poller waiting for a hardware flip looks again just after the next
-/// vblank (phase-locked to the last flip), or shortly while one may be
-/// landing; a completed flip is due at once.
-fn smoke_drm_flip_log_recheck_tracks_vblank() -> TestResult {
-    use crate::drm::card::{FlipLog, FlipStamp};
-    const PERIOD: u64 = 16_666_666;
-    let mut log = FlipLog::new();
-    let t = log.reserve();
-    if log.recheck_at(t, 5_000_000, PERIOD) != 5_250_000 {
-        return TestResult::Fail("no flip to lock to: recheck shortly");
-    }
-    let last = log.reserve();
-    log.complete(
-        last,
-        FlipStamp {
-            ns: 100_000_000,
-            sequence: 1,
-        },
-    );
-    let t = log.reserve();
-    // 1 ms after a vblank: the flip may be landing.
-    if log.recheck_at(t, 100_000_000 + PERIOD + 1_000_000, PERIOD)
-        != 100_000_000 + PERIOD + 1_250_000
-    {
-        return TestResult::Fail("landing window not rechecked shortly");
-    }
-    // 6 ms after a vblank: sleep to just after the next one.
-    if log.recheck_at(t, 100_000_000 + 6_000_000, PERIOD) != 100_000_000 + PERIOD + 250_000 {
-        return TestResult::Fail("not parked until the next vblank");
-    }
-    log.complete(
-        t,
-        FlipStamp {
-            ns: 140_000_000,
-            sequence: 3,
-        },
-    );
-    if log.recheck_at(t, 150_000_000, PERIOD) != 140_000_000 {
-        return TestResult::Fail("completed flip not due at once");
-    }
-    TestResult::Pass
-}
-kernel_test_in!("drivers/gpu/drm", smoke_drm_flip_log_recheck_tracks_vblank);
-
 /// The flip-complete event of a hardware flip stays unreadable however late
 /// it is until its flip completes, then carries that flip's CLOCK_MONOTONIC
 /// time and vblank count, as amdgpu_dm's pageflip handler sends it.
@@ -7754,9 +7706,12 @@ fn smoke_drm_hw_flip_event_waits_for_flip() -> TestResult {
     {
         return TestResult::Fail("event readable before its flip");
     }
-    let now = narf_time::wall::monotonic_ns();
-    if events.next_event_deadline_ns(now).is_none_or(|d| d <= now) {
-        return TestResult::Fail("pending flip gave a poller no future deadline");
+    // No timer stands in for the flip: its completion wakes the poller.
+    if events
+        .next_event_deadline_ns(narf_time::wall::monotonic_ns())
+        .is_some()
+    {
+        return TestResult::Fail("pending hardware flip armed a recheck deadline");
     }
     flips(3).lock().complete(
         ticket,
