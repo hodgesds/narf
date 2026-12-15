@@ -428,6 +428,15 @@ pub fn register_initcalls() {
         buttons::init();
         InitResult::Ok
     });
+    // ACPI lid/buttons input leaf (tracker #3944): reports SW_LID /
+    // KEY_POWER / KEY_SLEEP into the input core, additive to the
+    // acpi-lid / acpi-buttons power-service wiring above. Lazy: a
+    // machine with none of PNP0C0D/C/E subscribes to nothing.
+    #[cfg(target_arch = "x86_64")]
+    narf_init::register(Stage::Subsys, "acpi-input", || {
+        narf_drivers_platform_acpi_input::builtin::register();
+        InitResult::Ok
+    });
     // SBS smart battery (ACPI0002): discovery needs the probed
     // SMBus host controller (PCI probes run at Stage::Device,
     // between Subsys and Late), and the power-service battery

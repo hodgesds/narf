@@ -1607,6 +1607,20 @@ dependencies = [
 ]
 
 [[package]]
+name = "narf-drivers-fs-ubifs"
+version = "7.0.0"
+dependencies = [
+ "miniz_oxide",
+ "narf-block",
+ "narf-drivers-storage-mtd",
+ "narf-filesystem",
+ "narf-kernel-test",
+ "narf-lib",
+ "narf-time",
+ "ruzstd 0.8.3",
+]
+
+[[package]]
 name = "narf-drivers-fs-udf"
 version = "7.0.0"
 dependencies = [
@@ -1772,6 +1786,30 @@ dependencies = [
 
 [[package]]
 name = "narf-drivers-leds-audio-micmute"
+version = "7.0.0"
+dependencies = [
+ "narf-driver-macros",
+ "narf-kernel-test",
+]
+
+[[package]]
+name = "narf-drivers-leds-narf-patterns"
+version = "7.0.0"
+dependencies = [
+ "narf-driver-macros",
+ "narf-kernel-test",
+]
+
+[[package]]
+name = "narf-drivers-leds-pattern"
+version = "7.0.0"
+dependencies = [
+ "narf-driver-macros",
+ "narf-kernel-test",
+]
+
+[[package]]
+name = "narf-drivers-leds-transient"
 version = "7.0.0"
 dependencies = [
  "narf-driver-macros",
@@ -2189,6 +2227,7 @@ dependencies = [
  "narf-kernel-test",
  "narf-lib",
  "narf-memory",
+ "narf-module-rt",
  "narf-net",
  "narf-scheduler",
  "narf-time",
@@ -2365,6 +2404,7 @@ dependencies = [
  "narf-crypto",
  "narf-drivers",
  "narf-drivers-extcon",
+ "narf-drivers-platform-acpi-input",
  "narf-drivers-platform-system76-kbd",
  "narf-drivers-platform-thinkpad-led",
  "narf-drivers-tpm",
@@ -2384,6 +2424,16 @@ dependencies = [
  "narf-time",
  "narf-tpm",
  "zeroize",
+]
+
+[[package]]
+name = "narf-drivers-platform-acpi-input"
+version = "7.0.0"
+dependencies = [
+ "narf-aml",
+ "narf-driver-macros",
+ "narf-input",
+ "narf-kernel-test",
 ]
 
 [[package]]
@@ -3567,6 +3617,7 @@ dependencies = [
  "narf-drivers-fs-jffs2",
  "narf-drivers-fs-minix",
  "narf-drivers-fs-squashfs",
+ "narf-drivers-fs-ubifs",
  "narf-drivers-fs-udf",
  "narf-drivers-gpio",
  "narf-drivers-gpu",
@@ -3874,6 +3925,7 @@ dependencies = [
  "narf-firmware-smbios",
  "narf-init",
  "narf-initramfs",
+ "narf-input",
  "narf-interrupts",
  "narf-io",
  "narf-ipc",
@@ -4156,6 +4208,7 @@ dependencies = [
  "narf-drivers-fs-jffs2",
  "narf-drivers-fs-minix",
  "narf-drivers-fs-squashfs",
+ "narf-drivers-fs-ubifs",
  "narf-drivers-fs-udf",
  "narf-filesystem",
  "narf-firmware",
@@ -4203,6 +4256,9 @@ dependencies = [
  "narf-drivers-fingerprint",
  "narf-drivers-gpu",
  "narf-drivers-hwmon",
+ "narf-drivers-leds-narf-patterns",
+ "narf-drivers-leds-pattern",
+ "narf-drivers-leds-transient",
  "narf-drivers-net",
  "narf-drivers-nvme",
  "narf-drivers-platform",

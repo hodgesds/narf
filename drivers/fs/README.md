@@ -17,4 +17,5 @@ own README with the details.
 | [`jffs2/`](jffs2/README.md) | JFFS2 on MTD flash, a port of Linux `fs/jffs2`: Linux images mount as they are; read-write on NOR with garbage collection, zlib and rtime. |
 | [`minix/`](minix/README.md) | Clean-room MINIX driver; read-only first cut (V1/V2/V3 superblock detection, inode lookup, directory walk, file reads). |
 | [`squashfs/`](squashfs/README.md) | Read-only SquashFS 4.0 driver for Linux-produced immutable images; decodes zlib and LZ4. |
+| [`ubifs/`](ubifs/README.md) | UBIFS on a UBI volume, a read-only port of Linux `fs/ubifs`: Linux and `mkfs.ubifs` images mount as they are, with journal replay and power-cut recovery; LZO, zlib and zstd. |
 | [`udf/`](udf/README.md) | Clean-room UDF (Universal Disk Format) driver; read-only mount for DVD-Video, BD-ROM, and archival media. |

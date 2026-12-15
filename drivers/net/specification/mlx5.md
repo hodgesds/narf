@@ -2,11 +2,18 @@
 
 > Status: **v1.1** (Stage 17: Ethernet datapath — RX/TX pumps + iface publication, fixture-validated; silicon RX steering is a remainder, see §8).
 >
-> Clean-room driver for Mellanox / NVIDIA ConnectX-4 / 5 / 6 / 7
-> family Ethernet + InfiniBand HCAs. Reference material: the
-> public *Mellanox Programmer's Reference Manual* (PRM) — the
-> register layout, command-interface format, WQE/CQE shapes
-> are all openly published. No GPL Linux source consulted.
+> The built-in driver (`src/mlx5.rs`, `src/mlx5/`) is a clean-room
+> driver for Mellanox / NVIDIA ConnectX-4 / 5 / 6 / 7 family
+> Ethernet + InfiniBand HCAs, written from the public *Mellanox
+> Programmer's Reference Manual* (PRM).
+>
+> The loadable module engine (`src/engine.rs`, `src/engine/ifc.rs`,
+> `src/module_probe.rs`, §10) is **not** clean-room: it is a Rust
+> reimplementation that follows the GPL-2.0 Linux `mlx5_core` /
+> `mlx5e` driver and its interface headers. The Linux files and
+> functions it follows are listed in §10.8; no C was copied. The
+> crate is GPL-2.0-or-later and the Linux credits are in
+> `LICENSES.md`.
 
 ## 1. Purpose & scope
 
@@ -476,3 +483,255 @@ use DMA-mailbox pointers at offsets 0x08 / 0x30 — Stage 3.
 | 50  | `BadInputLen`   | input_length mismatch              |
 | 51  | `BadOutputLen`  | output_length mismatch             |
 | —   | `Unknown(b)`    | Unmapped — preserves the raw byte  |
+
+## 10. Loadable module (`--features module`)
+
+The `module` build replaces the registration-only stub with a working
+PF driver. It does not use the built-in `mlx5/` helpers (see §10.7);
+it runs `engine::Mlx5` over `drivers/net/module_platform.rs`, the same
+KABI platform as mlx4, so the built-in path can move onto the engine
+later. The built-in driver is unchanged. The facade feature
+`narf-drivers-net/mlx5-module-only` keeps the built-in implementation
+linked but leaves its PCI ids unclaimed, so an early-loaded `mlx5.ko`
+owns the device.
+
+### 10.1 Devices
+
+The module claims the physical functions of Linux
+`mlx5_core_pci_table`: `15b3:1013` (ConnectX-4), `15b3:1015`
+(ConnectX-4 Lx), `15b3:1017` (ConnectX-5), `15b3:1019` (ConnectX-5 Ex),
+`15b3:101b` (ConnectX-6) and `15b3:101d` (ConnectX-6 Dx). Virtual
+functions (`1012/1014/1016/1018/101a/101c/101e`) and Connect-IB
+(`1011`, InfiniBand only) are not claimed. A port that does not report
+`port_type` Ethernet, or firmware without ISSI 1, NIC flow tables or
+Ethernet offload capabilities, is refused with `-EOPNOTSUPP`.
+
+The built-in `mlx5.rs` id constants label `0x1011` as ConnectX-4 and
+`0x1013` as ConnectX-4 Lx; Linux names `0x1011` Connect-IB and `0x1013`
+ConnectX-4. The built-in table is not changed by this port.
+
+### 10.2 Bring-up order
+
+`Mlx5::bring_up` follows `mlx5_function_enable`, `mlx5_function_open`,
+`mlx5_load` and `mlx5e` in that order:
+
+1. `wait_fw_init` (pre-initializing, 120 s) on `initializing` bit 31;
+   `mlx5_cmd_init`: `cmdif_rev` must be 5, the `log_sz`/`log_stride`
+   layout byte is checked (at most 32 entries, at least two, 64-byte or
+   larger entries, the whole queue within one 4 KiB page), one 4 KiB
+   command page is handed over through `cmdq_addr_h`/`cmdq_addr_l_sz`
+   with `nic_interface` = full driver; `wait_fw_init` again (2 s).
+   Regular commands use entry 0 (one at a time, doorbell bit 0);
+   MANAGE_PAGES always uses the last entry, `(1 << log_sz) - 1`, at
+   `idx << log_stride` with doorbell `1 << idx` and its own lock and
+   token, as `cmd.c` reserves it (`max_reg_cmds`, `pages_sem`).
+2. `ENABLE_HCA`; `QUERY_ISSI`/`SET_ISSI(1)` (`mlx5_core_set_issi`).
+3. `QUERY_PAGES(boot)` and `MANAGE_PAGES(give)`
+   (`mlx5_satisfy_startup_pages`).
+4. `ACCESS_REG(HOST_ENDIANNESS)` (`set_hca_ctrl`).
+5. `handle_hca_cap`: `QUERY_HCA_CAP` general current then maximum,
+   `SET_HCA_CAP` with the current caps plus the fields Linux sets
+   unconditionally for this host: `pkey_table_size` 0 (128 entries),
+   `log_max_qp` = min(18, max), `cmdif_checksum` 0,
+   `log_uar_page_sz` 0 and `cache_line_128byte` 0 (64-byte lines).
+   `uar_4k` is only set by Linux for pages larger than 4 KiB.
+6. `QUERY_PAGES(init)` and `MANAGE_PAGES(give)`; `INIT_HCA`;
+   `SET_DRIVER_VERSION` (`"narf,mlx5,<version>"`) only when the current
+   general capability has `driver_version`, any failure but a timeout
+   ignored (`mlx5_set_driver_version`).
+7. `mlx5_query_hca_caps` for the general and Ethernet-offload caps.
+8. `QUERY_NIC_VPORT_CONTEXT`: permanent MAC and, when
+   `wqe_inline_mode` is VPORT_CONTEXT, `min_wqe_inline_mode`
+   (`mlx5_query_min_inline`).
+9. `ALLOC_UAR`; one async EQ (256 entries, owner bits initialised to 1,
+   `MLX5_ASYNC_EVENT_MASK` plus PAGE_REQUEST). From here on, every
+   regular command's wait also drains this EQ and answers PAGE_REQUEST
+   through the page slot, so firmware that holds a command until it
+   gets pages does not stall bring-up.
+10. `ALLOC_PD`, `ALLOC_TRANSPORT_DOMAIN`, `CREATE_MKEY` (PA mode, local
+    read/write, `length64`), `CREATE_TIS`
+    (`mlx5e_create_mdev_resources`).
+11. `mlx5e_nic_enable`: `ACCESS_REG(PAOS)` admin down (best effort,
+    `mlx5e_modify_admin_state`), then `mlx5e_set_mtu`: `ACCESS_REG(PMTU)`
+    with hardware MTU 1522 (required) and
+    `MODIFY_NIC_VPORT_CONTEXT(mtu)` (best effort).
+12. Channel: TX and RX CQs (64-byte CQEs, `op_own` initialised to
+    `0xf1`), `CREATE_SQ` + `MODIFY_SQ` RST→RDY, `CREATE_RQ` +
+    `MODIFY_RQ` RST→RDY, whole RQ posted.
+13. Steering: direct `CREATE_TIR` to the RQ, one level-0 NIC RX flow
+    table with two groups (full destination MAC; multicast bit) and three
+    entries forwarding to the TIR (own unicast, broadcast, all
+    multicast), `SET_FLOW_TABLE_ROOT`.
+14. `MODIFY_NIC_VPORT_CONTEXT` unicast list (own MAC) and allmulti
+    (`mlx5e_vport_context_update`, best effort); `ACCESS_REG(PAOS)`
+    admin up (result ignored, as in Linux).
+15. Carrier from `QUERY_VPORT_STATE`, speed from `ACCESS_REG(PTYS)`
+    (`mlx5_port_ptys2info` tables, extended table first).
+
+Resource numbers (UAR, EQN, PD, TD, mkey, TIS/SQ/RQ/CQ/TIR, table and
+group ids) are always taken from firmware output.
+
+### 10.3 Runtime
+
+The platform's budgeted poller drives everything; no interrupt is used
+and the EQ is never armed (its consumer index is updated without arm).
+
+- **TX** (`mlx5e_sq_xmit_wqe`): the frame is copied into a per-slot
+  2 KiB buffer; the WQE is a control segment, an Ethernet segment with
+  the inline header the device requires (`mlx5e_calc_min_inline` for the
+  mode from step 8) and one data segment for the rest. NOP WQEs pad the
+  ring edge. Doorbell order follows `mlx5e_notify_hw`: write barrier,
+  doorbell record, full barrier, then the control segment's first eight
+  bytes to the BlueFlame register as two 32-bit writes (`mlx5_write64`
+  on 32-bit hosts). The KABI ring length is sized so every admitted frame
+  fits the SQ with padding.
+- **TX completions** (`mlx5e_poll_tx_cq`): each CQE retires every WQE up
+  to its `wqe_counter`; error CQEs retire their frames too, so the KABI
+  FIFO always gets slot and byte counts. The CQ doorbell record is
+  written once per drain. After an error CQE, once the SQ has flushed,
+  its state is read with `QUERY_SQ` (`mlx5_core_query_sq_state`): an SQ
+  in ERR is moved ERR→RST→RDY (`mlx5e_health_sq_to_ready`) and its
+  counters restart at 0; in any other state only the recovery mark is
+  cleared and the counters carry on
+  (`mlx5e_tx_reporter_err_cqe_recover`). A firmware status on any of
+  these commands leaves TX stopped (Linux leaves the queue disabled)
+  while RX, events and carrier continue; a timeout or delivery error
+  stops the device.
+- **RX** (`mlx5e_poll_rx_cq`): CQ ownership per wrap
+  (`mlx5_cqwq`), frames delivered from the RQ slot named by
+  `wqe_counter`; the CQ record is written before the RQ producer is
+  returned. Error CQEs are counted and logged (rate limited).
+- **Events**: PAGE_REQUEST is served from the poller and from the wait
+  of any outstanding regular command, through the MANAGE_PAGES entry —
+  a positive count gives pages (`give_pages`, `page_notify_fail` on
+  allocation failure), a negative count reclaims (`reclaim_pages`, at
+  most 50 000 per event; returned addresses are masked to their 4 KiB
+  page as `free_4k` does with `MLX5_U64_4K_PAGE_MASK`). Page handling
+  never takes the regular-command lock and is not re-entered from the
+  page entry's own wait.
+  CQ/WQ error events stop the device. PORT_CHANGE is not acted on; the
+  carrier is resampled instead.
+- **Carrier**: at most one `QUERY_VPORT_STATE` per second. A failed
+  sample keeps the last good state; PTYS is only read when the link comes
+  up or the speed is unknown. A command timeout withdraws the carrier.
+
+### 10.4 Bounded waits and failures
+
+Every command has a 60 s deadline, and bring-up as a whole has a 300 s
+budget that caps each wait; a regular command's wait includes any page
+request served during it. A command that does not complete, in either
+entry, is terminal: its entry and mailboxes are never reused or freed,
+the device is marked failed, and no further command is issued. A required command
+that fails aborts the probe. Commands Linux treats as best effort are
+logged and skipped. On a failed required command or a timeout the
+16-dword health buffer is read once and printed only if it is nonzero;
+it is never read on the hot path.
+
+### 10.5 DMA contract
+
+All buffers come from `narf_dma_alloc_mapped` with 64-bit addressing.
+`BusDevice::prepare` sets retain-on-teardown, and the engine never frees
+memory the device may still own: command mailboxes are freed only after
+the device returns the entry, a timed-out command's mailboxes stay
+pinned, and firmware pages, queues, doorbell records and packet
+buffers stay pinned for the life of the module, including on every
+probe error path. Reclaimed firmware pages return to a pinned pool and
+are reused. MANAGE_PAGES is batched at 512 pages per command (one
+mailbox chain); the pool is capped at 1 Mi pages.
+
+### 10.6 Not covered
+
+Teardown and unload of a bound device (memory stays pinned), VFs and
+SR-IOV, multiple channels and RSS, interrupts (MSI-X), checksum and
+segmentation offloads, VLAN stripping (tags stay in the frame), LRO,
+striding RQ, PTP timestamps, queue counters, RX error recovery,
+PORT_CHANGE-driven carrier, ISSI-0 firmware, and the optional
+`handle_hca_cap` fields and other capability handlers Linux sets
+(ODP, RoCE, DCT, `release_all_pages`, ...).
+
+### 10.7 Relationship to the built-in helpers
+
+The engine reuses `mlx5/bit_field.rs` only. The other built-in
+encoders do not match `mlx5_ifc.h`/`device.h` in places the engine
+depends on, so `engine/ifc.rs` carries its own encoders and the
+built-in behaviour is unchanged:
+
+- command mailbox block: Linux 576 bytes with 512 data bytes,
+  `next` at 0x230, `block_num` 0x238, `token` 0x23d (built-in
+  `mailbox.rs` uses a 512-byte block with 480 data bytes);
+- command output: status byte 0, syndrome big-endian u32 at byte 4
+  (built-in `cmd.rs` decodes a 24-bit syndrome at byte 1);
+- CQE: `byte_cnt` at 0x2c and `wqe_counter` at 0x3c (built-in
+  `cqe.rs` uses 0x14 and 0x38);
+- PCI id labels as noted in §10.1.
+
+Each engine encoder is checked against hand-written `mlx5_ifc.h` bit
+offsets in `src/module_tests.rs`.
+
+### 10.8 Linux sources followed
+
+`drivers/net/ethernet/mellanox/mlx5/core/`:
+`main.c` (`mlx5_core_pci_table`, `wait_fw_init`,
+`mlx5_function_enable`, `mlx5_function_open`, `mlx5_load`,
+`mlx5_core_enable_hca`, `mlx5_core_set_issi`, `set_hca_ctrl`,
+`handle_hca_cap`, `mlx5_core_get_caps`, `mlx5_set_driver_version`,
+`mlx5_query_hca_caps`),
+`cmd.c` (`mlx5_cmd_init`, `cmd_exec`, `cmd_alloc_index`, `get_inst`,
+`cmd_work_handler`, `mlx5_copy_to_msg`, `mlx5_cmd_check`),
+`pagealloc.c` (`mlx5_satisfy_startup_pages`, `give_pages`,
+`reclaim_pages`, `free_4k`, `req_pages_handler`, `page_notify_fail`),
+`transobj.c` (`mlx5_core_query_sq_state`), `en/health.c`
+(`mlx5e_health_sq_to_ready`),
+`eq.c` (`create_map_eq`), `lib/eq.h` (`eq_update_ci`), `health.c`
+(`print_health_info`), `uar.c` (`mlx5_cmd_alloc_uar`), `pd.c`
+(`mlx5_core_alloc_pd`), `mr.c` (`mlx5_core_create_mkey`),
+`en_common.c` (`mlx5e_create_mdev_resources`,
+`mlx5_core_alloc_transport_domain`, `mlx5e_create_tis`), `port.c`
+(`mlx5_set_port_mtu`, `mlx5_set_port_admin_status`,
+`mlx5_query_port_ptys`, `mlx5_port_ptys2info`), `vport.c`
+(`mlx5_query_nic_vport_mac_address`, `mlx5_query_nic_vport_min_inline`,
+`mlx5_query_min_inline`, `mlx5_modify_nic_vport_mtu`,
+`mlx5_modify_nic_vport_mac_list`, `mlx5_modify_nic_vport_promisc`,
+`mlx5_query_vport_state`), `fs_cmd.c` (`mlx5_cmd_create_flow_table`,
+`mlx5_cmd_create_flow_group`, `mlx5_cmd_update_root_ft`, `mlx5_cmd_set_fte`),
+`en/tir.c` (`mlx5e_tir_builder_build_direct`), `en/params.c`
+(`mlx5e_build_sq_param`, `mlx5e_build_rq_param`), `en_main.c`
+(`mlx5e_nic_enable`, `mlx5e_modify_admin_state`, `mlx5e_open_channel`, `mlx5e_create_sq`, `mlx5e_modify_sq`,
+`mlx5e_create_rq`, `mlx5e_set_mtu`, `mlx5e_update_carrier`), `en_fs.c`
+(`mlx5e_vport_context_update`), `en_tx.c` (`mlx5e_calc_min_inline`,
+`mlx5e_sq_xmit_wqe`, `mlx5e_poll_tx_cq`), `en_rx.c`
+(`mlx5e_post_rx_wqes`, `mlx5e_poll_rx_cq`), `en/txrx.h`
+(`mlx5e_notify_hw`), `en/reporter_tx.c`
+(`mlx5e_tx_reporter_err_cqe_recover`), `wq.h` (`mlx5_cqwq_*`,
+`mlx5_cqwq_update_db_record`); `include/linux/mlx5/`: `mlx5_ifc.h`
+(every command, context and register layout), `device.h` (init segment,
+command layout, mailbox block, EQE/CQE, event types), `qp.h` (WQE
+segments), `cq.h`, `driver.h` and `doorbell.h` (`mlx5_write64`).
+
+### 10.9 Validation
+
+`src/module_tests.rs` drives the compiled module against the shared
+KABI test model with a test-local ConnectX-5 model whose decoders use
+their own `mlx5_ifc.h` offsets: the full bring-up in Linux order, an
+8193-page boot request (17 MANAGE_PAGES commands), runtime page give
+and reclaim with page reuse, TX and RX through non-identity DMA
+addresses, steering accept (own unicast, broadcast, multicast) and
+reject (foreign unicast) decided by the model from the programmed flow
+table, TX error completions with the SQ found in ERR (QUERY_SQ then
+ERR→RST→RDY, counters restart), still RDY (QUERY_SQ only, counters
+carry on) and a failed MODIFY_SQ (TX stopped, RX still running),
+carrier sampling and preservation, a stuck command (bounded, terminal,
+mailboxes pinned), a required command failure aborting the probe,
+ISSI-0 refusal, a runtime timeout withdrawing the carrier, and firmware
+holding CREATE_SQ until a PAGE_REQUEST raised meanwhile is answered
+through the page entry. The model accepts MANAGE_PAGES only in the last
+command entry and everything else only in entry 0, returns reclaimed
+page addresses with low bits set, and checks SET_DRIVER_VERSION
+(sent only with the capability, failure ignored) and the PAOS
+down/PMTU/PAOS up order. Separate tests pin each
+encoder against hand-written `mlx5_ifc.h` offsets and
+`mlx5e_calc_min_inline`. The `modules/e2e/wired` kernel smoke loads the
+real `.ko`, checks its six match rows and probe rejection, and unloads
+it. QEMU emulates no ConnectX device, so none of this has run on
+silicon: firmware acceptance of the command sequence, BlueFlame
+doorbells, PTYS speeds and steering need hardware qualification.

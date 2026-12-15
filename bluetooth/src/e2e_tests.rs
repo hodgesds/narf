@@ -187,9 +187,11 @@ fn smoke_e2e_hci_set_event_mask_payload() -> TestResult {
         return TestResult::Fail("bring_up failed");
     }
     // Pick the Set Event Mask command out of the trace and verify the
-    // mask is the 8-byte default the controller bring-up picks
-    // (§7.3.1, default mask 0x0000_1FFF_FFFF_FFFF on the wire = LE
-    // [FF FF FF FF FF 1F 00 00]).
+    // mask is the 8-byte mask the controller bring-up picks: the
+    // §7.3.1 default 0x0000_1FFF_FFFF_FFFF plus bits 46..53 (EIR, key
+    // refresh, the SSP events) and 58..61 (passkey/keypress
+    // notification, remote host features, LE Meta), as Linux
+    // `hci_setup_event_mask` sets them.
     let sent = lt.sent_commands();
     let mask_cmd = sent.iter().find(|c| c.opcode == op::HCI_SET_EVENT_MASK);
     let mask_cmd = match mask_cmd {
@@ -199,7 +201,7 @@ fn smoke_e2e_hci_set_event_mask_payload() -> TestResult {
     if mask_cmd.params.len() != 8 {
         return TestResult::Fail("event mask must be 8 bytes");
     }
-    let want: [u8; 8] = [0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0x1F, 0x00, 0x00];
+    let want: [u8; 8] = [0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xDF, 0x3F, 0x3C];
     if mask_cmd.params[..] != want[..] {
         return TestResult::Fail("event mask payload mismatch");
     }

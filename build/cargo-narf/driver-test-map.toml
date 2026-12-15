@@ -148,6 +148,25 @@ tags = ["drivers/wireless/rtlwifi"]
 path = "drivers/platform/thinkpad_led"
 tags = ["drivers/platform/thinkpad-led"]
 
+# ACPI lid/buttons input leaf (dual-build crate, tracker #3944).
+[[leaf]]
+path = "drivers/platform/acpi_input"
+tags = ["drivers/platform/acpi-input"]
+
 [[leaf]]
 path = "drivers/leds/audio_micmute"
 tags = ["drivers/leds/audio-micmute"]
+
+# LED trigger modules (loadable only): `ledtrig-pattern`,
+# `ledtrig-transient` and NARF's own `ledtrig-narf`.
+[[leaf]]
+path = "drivers/leds/pattern"
+tags = ["drivers/leds/pattern"]
+
+[[leaf]]
+path = "drivers/leds/transient"
+tags = ["drivers/leds/transient"]
+
+[[leaf]]
+path = "drivers/leds/narf_patterns"
+tags = ["drivers/leds/narf_patterns"]

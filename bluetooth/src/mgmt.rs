@@ -64,6 +64,7 @@ const OP_SET_SSP: u16 = 0x000b;
 const OP_SET_LE: u16 = 0x000d;
 const OP_SET_DEV_CLASS: u16 = 0x000e;
 const OP_SET_LOCAL_NAME: u16 = 0x000f;
+const OP_LOAD_LINK_KEYS: u16 = 0x0012;
 const OP_LOAD_LONG_TERM_KEYS: u16 = 0x0013;
 const OP_DISCONNECT: u16 = 0x0014;
 const OP_GET_CONNECTIONS: u16 = 0x0015;
@@ -103,6 +104,7 @@ const EV_INDEX_REMOVED: u16 = 0x0005;
 const EV_NEW_SETTINGS: u16 = 0x0006;
 const EV_CLASS_OF_DEV_CHANGED: u16 = 0x0007;
 const EV_LOCAL_NAME_CHANGED: u16 = 0x0008;
+const EV_NEW_LINK_KEY: u16 = 0x0009;
 const EV_PIN_CODE_REQUEST: u16 = 0x000e;
 const EV_USER_CONFIRM_REQUEST: u16 = 0x000f;
 const EV_USER_PASSKEY_REQUEST: u16 = 0x0010;
@@ -138,7 +140,7 @@ const STATUS_RFKILLED: u8 = 0x12;
 const STATUS_ALREADY_PAIRED: u8 = 0x13;
 
 // Address types (mgmt.h `struct mgmt_addr_info`, mgmt(7)).
-const ADDR_BREDR: u8 = 0x00;
+pub(crate) const ADDR_BREDR: u8 = 0x00;
 const ADDR_LE_PUBLIC: u8 = 0x01;
 const ADDR_LE_RANDOM: u8 = 0x02;
 
@@ -209,6 +211,56 @@ static SCAN_PARAMS: IrqSafeSpinLock<BTreeMap<u16, (u16, u16)>> =
 /// `pump::smp_initiate_pairing` calls never create one.
 static PENDING_PAIR: IrqSafeSpinLock<BTreeSet<(u16, [u8; 7])>> =
     IrqSafeSpinLock::new(BTreeSet::new());
+
+/// BR/EDR pairings started by mgmt PAIR_DEVICE and still owed their
+/// Command Complete: (index, bd_addr). Kept apart from
+/// [`PENDING_PAIR`], whose `[address_type, bd_addr]` key cannot tell
+/// a BR/EDR peer from an LE public one with the same address.
+static PENDING_PAIR_BREDR: IrqSafeSpinLock<BTreeSet<(u16, [u8; 6])>> =
+    IrqSafeSpinLock::new(BTreeSet::new());
+
+/// BR/EDR link keys per controller (Linux `hdev->link_keys`): filled
+/// by Link Key Notifications as pairings complete and by
+/// LOAD_LINK_KEYS from bluetoothd, read by the pump to answer Link
+/// Key Requests. Every new key is reported to userspace with
+/// NEW_LINK_KEY, which is how it reaches disk.
+static LINK_KEYS: IrqSafeSpinLock<BTreeMap<u16, crate::classic_security::LinkKeyStore>> =
+    IrqSafeSpinLock::new(BTreeMap::new());
+
+/// The link key controller `index` holds for `bd_addr`, if any.
+pub(crate) fn link_key(index: u16, bd_addr: &[u8; 6]) -> Option<crate::classic_security::LinkKey> {
+    LINK_KEYS
+        .lock()
+        .get(&index)
+        .and_then(|keys| keys.lookup(bd_addr).copied())
+}
+
+/// Store a new link key for controller `index`, replacing the peer's
+/// old one. Returns the replaced key's type.
+pub(crate) fn store_link_key(index: u16, key: crate::classic_security::LinkKey) -> Option<u8> {
+    LINK_KEYS.lock().entry(index).or_default().store(key)
+}
+
+/// Drop controller `index`'s link key for `bd_addr`. True when one
+/// was held.
+pub(crate) fn forget_link_key(index: u16, bd_addr: &[u8; 6]) -> bool {
+    LINK_KEYS
+        .lock()
+        .get_mut(&index)
+        .is_some_and(|keys| keys.forget(bd_addr))
+}
+
+/// Whether controller `index` is BONDABLE (mgmt SET_BONDABLE). The
+/// pump refuses a bonding pairing on a controller that is not.
+pub(crate) fn bondable(index: u16) -> bool {
+    current_settings(index) & SETTING_BONDABLE != 0
+}
+
+/// Whether controller `index` is CONNECTABLE (mgmt SET_CONNECTABLE).
+/// The pump refuses inbound BR/EDR connections on one that is not.
+pub(crate) fn connectable(index: u16) -> bool {
+    current_settings(index) & SETTING_CONNECTABLE != 0
+}
 
 /// IO capability per controller, set by SET_IO_CAPABILITY
 /// (mgmt-api 0x0018) and used for responder pairings and
@@ -339,6 +391,8 @@ pub fn __test_reset() {
     BLOCKED.lock().clear();
     SCAN_PARAMS.lock().clear();
     PENDING_PAIR.lock().clear();
+    PENDING_PAIR_BREDR.lock().clear();
+    LINK_KEYS.lock().clear();
     IO_CAPABILITY.lock().clear();
     REMOTE_OOB.lock().clear();
     PENDING_DISCONNECT.lock().clear();
@@ -1032,9 +1086,8 @@ fn disconnect_device(index: u16, params: &[u8]) -> Vec<Vec<u8>> {
 }
 
 /// PAIR_DEVICE (0x0019): `addr (6) + type (1) + io_cap (1)`.
-/// Powered-only; LE setting off → REJECTED. BR/EDR is
-/// NOT_SUPPORTED (no legacy pairing initiator; Classic is lane
-/// 1's, #1315). The io_cap temporarily overrides the controller's
+/// Powered-only; LE setting off → REJECTED. BR/EDR goes to
+/// [`pair_device_bredr`]. The io_cap temporarily overrides the controller's
 /// SET_IO_CAPABILITY value for this one pairing (mgmt-api) and is
 /// what the SMP initiator advertises — any of the five §3.5.1
 /// values is accepted, so MITM methods (Numeric Comparison,
@@ -1052,10 +1105,7 @@ fn pair_device(index: u16, params: &[u8]) -> Vec<u8> {
     }
     let addr_type = params[6];
     let io_cap = params[7];
-    if addr_type == ADDR_BREDR {
-        return cmd_status(index, OP_PAIR_DEVICE, STATUS_NOT_SUPPORTED);
-    }
-    if addr_type != ADDR_LE_PUBLIC && addr_type != ADDR_LE_RANDOM {
+    if addr_type != ADDR_BREDR && addr_type != ADDR_LE_PUBLIC && addr_type != ADDR_LE_RANDOM {
         return cmd_status(index, OP_PAIR_DEVICE, STATUS_INVALID_PARAMS);
     }
     if crate::smp::IoCapability::from_u8(io_cap).is_none() {
@@ -1063,6 +1113,9 @@ fn pair_device(index: u16, params: &[u8]) -> Vec<u8> {
     }
     if current_settings(index) & SETTING_POWERED == 0 {
         return cmd_status(index, OP_PAIR_DEVICE, STATUS_NOT_POWERED);
+    }
+    if addr_type == ADDR_BREDR {
+        return pair_device_bredr(index, params, io_cap);
     }
     if current_settings(index) & SETTING_LE == 0 {
         return cmd_status(index, OP_PAIR_DEVICE, STATUS_REJECTED);
@@ -1115,15 +1168,46 @@ fn pair_device(index: u16, params: &[u8]) -> Vec<u8> {
     }
 }
 
+/// PAIR_DEVICE for a BR/EDR peer (Linux `pair_device` with
+/// `BDADDR_BREDR`): refused when BR/EDR is off, when a link key is
+/// already held (ALREADY_PAIRED, as Linux checks `hci_bdaddr_is_paired`)
+/// or a pairing with the peer is already pending (BUSY). Otherwise
+/// the pump authenticates the link, paging the peer first when no
+/// link is up, and switches encryption on; the Command Complete
+/// follows through [`bredr_pairing_complete`].
+fn pair_device_bredr(index: u16, params: &[u8], io_cap: u8) -> Vec<u8> {
+    if current_settings(index) & SETTING_BREDR == 0 {
+        return cmd_status(index, OP_PAIR_DEVICE, STATUS_NOT_SUPPORTED);
+    }
+    let mut bd = [0u8; 6];
+    bd.copy_from_slice(&params[..6]);
+    if link_key(index, &bd).is_some() {
+        return cmd_status(index, OP_PAIR_DEVICE, STATUS_ALREADY_PAIRED);
+    }
+    if PENDING_PAIR_BREDR.lock().contains(&(index, bd)) {
+        return cmd_status(index, OP_PAIR_DEVICE, STATUS_BUSY);
+    }
+    // Insert before the pump runs so a completion it reports
+    // synchronously still finds the pending entry.
+    PENDING_PAIR_BREDR.lock().insert((index, bd));
+    let status = match crate::pump::classic_pair(index as usize, bd, io_cap) {
+        Some(Ok(())) => return cmd_status(index, OP_PAIR_DEVICE, STATUS_SUCCESS),
+        Some(Err(crate::pump::ClassicPairError::Busy)) => STATUS_BUSY,
+        Some(Err(crate::pump::ClassicPairError::Transport)) | None => STATUS_FAILED,
+    };
+    PENDING_PAIR_BREDR.lock().remove(&(index, bd));
+    cmd_status(index, OP_PAIR_DEVICE, status)
+}
+
 /// CANCEL_PAIR_DEVICE (0x001a): `addr (6) + type (1)` (BlueZ
 /// `doc/mgmt-api.txt`; kernel `cancel_pair_device` in
 /// `net/bluetooth/mgmt.c`). Powered-only. The address must match
 /// a pending PAIR_DEVICE — no pending pairing, or a different
 /// peer, is INVALID_PARAMS (Command Status), exactly as the
 /// kernel answers when `pending_find(MGMT_OP_PAIR_DEVICE)`
-/// comes up empty or the address mismatches. BR/EDR can never
-/// match: pending pairings are LE-only (BR/EDR is rejected at
-/// PAIR_DEVICE), so it is INVALID_PARAMS too. On a match the
+/// comes up empty or the address mismatches. A BR/EDR match stops
+/// the pairing in the pump (taking down a link that was paged only
+/// for it) and completes it CANCELLED. On an LE match the
 /// pump aborts the SMP session (Pairing Failed, Unspecified
 /// Reason, Vol 3 Part H §3.5.5), the pending PAIR_DEVICE
 /// completes with CANCELLED (0x10) on the mgmt event sink, and
@@ -1136,11 +1220,26 @@ fn cancel_pair_device(index: u16, params: &[u8]) -> Vec<u8> {
         return cmd_status(index, OP_CANCEL_PAIR_DEVICE, STATUS_INVALID_PARAMS);
     }
     let addr_type = params[6];
-    if addr_type != ADDR_LE_PUBLIC && addr_type != ADDR_LE_RANDOM {
+    if addr_type != ADDR_BREDR && addr_type != ADDR_LE_PUBLIC && addr_type != ADDR_LE_RANDOM {
         return cmd_status(index, OP_CANCEL_PAIR_DEVICE, STATUS_INVALID_PARAMS);
     }
     if current_settings(index) & SETTING_POWERED == 0 {
         return cmd_status(index, OP_CANCEL_PAIR_DEVICE, STATUS_NOT_POWERED);
+    }
+    if addr_type == ADDR_BREDR {
+        let mut bd = [0u8; 6];
+        bd.copy_from_slice(&params[..6]);
+        if !PENDING_PAIR_BREDR.lock().contains(&(index, bd)) {
+            return cmd_status(index, OP_CANCEL_PAIR_DEVICE, STATUS_INVALID_PARAMS);
+        }
+        let _ = crate::pump::classic_cancel_pair(index as usize, bd);
+        bredr_pairing_complete(index as usize, bd, STATUS_CANCELLED);
+        return cmd_complete(
+            index,
+            OP_CANCEL_PAIR_DEVICE,
+            STATUS_SUCCESS,
+            &bredr_addr(&bd),
+        );
     }
     let mut peer = [0u8; 7];
     peer[0] = match addr_type {
@@ -1214,10 +1313,10 @@ fn unpair_device(index: u16, params: &[u8]) -> Vec<u8> {
     if current_settings(index) & SETTING_POWERED == 0 {
         return cmd_status(index, OP_UNPAIR_DEVICE, STATUS_NOT_POWERED);
     }
-    // The bond store is keyed by the LE peer `[hci_addr_type,
-    // addr]`; BR/EDR bonds are never stored (no legacy pairing
-    // backend), so a BR/EDR unpair has nothing to forget and must
-    // never touch an LE bond for the same address.
+    // The LE bond store is keyed by `[hci_addr_type, addr]`; BR/EDR
+    // bonds are link keys in [`LINK_KEYS`]. A BR/EDR unpair forgets
+    // only the link key and never touches an LE bond for the same
+    // address.
     let is_le = addr_type != ADDR_BREDR;
     let mut peer = [0u8; 7];
     peer[0] = match addr_type {
@@ -1247,7 +1346,7 @@ fn unpair_device(index: u16, params: &[u8]) -> Vec<u8> {
     let had_bond = if is_le {
         crate::pump::forget_bond(index as usize, &peer).unwrap_or(false)
     } else {
-        false
+        forget_link_key(index, &peer[1..7].try_into().unwrap_or([0; 6]))
     };
     if had_bond {
         let mut addr_info = [0u8; 7];
@@ -1280,8 +1379,8 @@ fn set_io_capability(index: u16, params: &[u8]) -> Vec<u8> {
 
 /// Parse an `addr (6) + type (1)` parameter prefix into the
 /// pump's `[address_type, bd_addr]` shape. BR/EDR is
-/// NOT_SUPPORTED (no legacy pairing backend); any other type
-/// byte is INVALID_PARAMS.
+/// NOT_SUPPORTED here (callers answer BR/EDR peers before asking);
+/// any other type byte is INVALID_PARAMS.
 fn le_peer(params: &[u8]) -> Result<[u8; 7], u8> {
     if params.len() < 7 {
         return Err(STATUS_INVALID_PARAMS);
@@ -1312,26 +1411,64 @@ fn addr_reply(peer: &[u8; 7]) -> Vec<u8> {
 }
 
 /// PIN_CODE_REPLY (0x0016) / PIN_CODE_NEG_REPLY (0x0017):
-/// `addr (6) + type (1) [+ pin_len (1) + pin (16)]`. The PIN
-/// Code Request event is BR/EDR-only and this stack has no BR/EDR
-/// pairing backend; LE passkey flows use USER_PASSKEY_REPLY.
-/// The commands are recognised and validated, then refused as
-/// NOT_SUPPORTED rather than answered UNKNOWN_COMMAND.
+/// `addr (6) + type (1) [+ pin_len (1) + pin (16)]`. Answers the
+/// PIN Code Request a legacy BR/EDR pairing raised for that peer
+/// (Linux `pin_code_reply`). The PIN length is 1..=16. With no PIN
+/// request waiting for the peer, or an LE address (PIN requests are
+/// BR/EDR-only), the reply is NOT_CONNECTED. Success is Command
+/// Complete with the address back.
 fn pin_code_reply(index: u16, opcode: u16, params: &[u8]) -> Vec<u8> {
     if (index as usize) >= controller::controller_count() {
         return cmd_status(index, opcode, STATUS_INVALID_INDEX);
     }
     let need = if opcode == OP_PIN_CODE_REPLY { 24 } else { 7 };
-    if params.len() < need {
+    if params.len() < need || params[6] > ADDR_LE_RANDOM {
         return cmd_status(index, opcode, STATUS_INVALID_PARAMS);
-    }
-    if let Err(status) = le_peer(params) {
-        return cmd_status(index, opcode, status);
     }
     if current_settings(index) & SETTING_POWERED == 0 {
         return cmd_status(index, opcode, STATUS_NOT_POWERED);
     }
-    cmd_status(index, opcode, STATUS_NOT_SUPPORTED)
+    if params[6] != ADDR_BREDR {
+        return cmd_status(index, opcode, STATUS_NOT_CONNECTED);
+    }
+    let mut bd = [0u8; 6];
+    bd.copy_from_slice(&params[..6]);
+    let pin = if opcode == OP_PIN_CODE_REPLY {
+        let len = params[7];
+        if len == 0 || len > 16 {
+            return cmd_status(index, opcode, STATUS_INVALID_PARAMS);
+        }
+        let mut pin = [0u8; 16];
+        pin.copy_from_slice(&params[8..24]);
+        Some((len, pin))
+    } else {
+        None
+    };
+    match crate::pump::classic_pin_reply(index as usize, bd, pin) {
+        Some(true) => cmd_complete(index, opcode, STATUS_SUCCESS, &bredr_addr(&bd)),
+        Some(false) => cmd_status(index, opcode, STATUS_NOT_CONNECTED),
+        None => cmd_status(index, opcode, STATUS_FAILED),
+    }
+}
+
+/// The BR/EDR peer an `addr (6) + type (1)` prefix names, when the
+/// type is BR/EDR.
+fn bredr_peer(params: &[u8]) -> Option<[u8; 6]> {
+    if params.len() < 7 || params[6] != ADDR_BREDR {
+        return None;
+    }
+    let mut bd = [0u8; 6];
+    bd.copy_from_slice(&params[..6]);
+    Some(bd)
+}
+
+/// Map a pump answer for a BR/EDR user reply to the mgmt reply.
+fn bredr_user_reply(index: u16, opcode: u16, bd: &[u8; 6], answered: Option<bool>) -> Vec<u8> {
+    match answered {
+        Some(true) => cmd_complete(index, opcode, STATUS_SUCCESS, &bredr_addr(bd)),
+        Some(false) => cmd_status(index, opcode, STATUS_NOT_CONNECTED),
+        None => cmd_status(index, opcode, STATUS_FAILED),
+    }
 }
 
 /// USER_CONFIRM_REPLY (0x001c) / USER_CONFIRM_NEG_REPLY (0x001d):
@@ -1342,6 +1479,14 @@ fn pin_code_reply(index: u16, opcode: u16, params: &[u8]) -> Vec<u8> {
 fn user_confirm_reply(index: u16, opcode: u16, params: &[u8]) -> Vec<u8> {
     if (index as usize) >= controller::controller_count() {
         return cmd_status(index, opcode, STATUS_INVALID_INDEX);
+    }
+    if let Some(bd) = bredr_peer(params) {
+        if current_settings(index) & SETTING_POWERED == 0 {
+            return cmd_status(index, opcode, STATUS_NOT_POWERED);
+        }
+        let answered =
+            crate::pump::classic_user_confirm(index as usize, bd, opcode == OP_USER_CONFIRM_REPLY);
+        return bredr_user_reply(index, opcode, &bd, answered);
     }
     let peer = match le_peer(params) {
         Ok(peer) => peer,
@@ -1365,6 +1510,25 @@ fn user_confirm_reply(index: u16, opcode: u16, params: &[u8]) -> Vec<u8> {
 fn user_passkey_reply(index: u16, opcode: u16, params: &[u8]) -> Vec<u8> {
     if (index as usize) >= controller::controller_count() {
         return cmd_status(index, opcode, STATUS_INVALID_INDEX);
+    }
+    if let Some(bd) = bredr_peer(params) {
+        if current_settings(index) & SETTING_POWERED == 0 {
+            return cmd_status(index, opcode, STATUS_NOT_POWERED);
+        }
+        let passkey = if opcode == OP_USER_PASSKEY_REPLY {
+            if params.len() < 11 {
+                return cmd_status(index, opcode, STATUS_INVALID_PARAMS);
+            }
+            let passkey = u32::from_le_bytes([params[7], params[8], params[9], params[10]]);
+            if passkey > 999_999 {
+                return cmd_status(index, opcode, STATUS_INVALID_PARAMS);
+            }
+            Some(passkey)
+        } else {
+            None
+        };
+        let answered = crate::pump::classic_user_passkey(index as usize, bd, passkey);
+        return bredr_user_reply(index, opcode, &bd, answered);
     }
     let peer = match le_peer(params) {
         Ok(peer) => peer,
@@ -2203,6 +2367,52 @@ fn set_privacy(index: u16, params: &[u8]) -> Vec<u8> {
     )
 }
 
+/// LOAD_LINK_KEYS (0x0012): `debug_keys (1) + key_count (2, LE) +
+/// key_count * (addr (6) + type (1) + key_type (1) + value (16) +
+/// pin_len (1))` (BlueZ `doc/mgmt-api.txt`; Linux `load_link_keys`).
+/// bluetoothd sends the keys it stored at start-up. The list
+/// replaces the controller's link keys wholesale. The length must
+/// be exact, `debug_keys` 0 or 1, every address BR/EDR and every key
+/// type a defined one (0..=8); debug-combination keys are skipped.
+/// Allowed while powered off, so keys are in place before the
+/// first connection.
+fn load_link_keys(index: u16, params: &[u8]) -> Vec<u8> {
+    use crate::classic_security::{LinkKey, LinkKeyStore, LK_DEBUG_COMBINATION, MAX_LINK_KEYS};
+    const ENTRY: usize = 25;
+    if (index as usize) >= controller::controller_count() {
+        return cmd_status(index, OP_LOAD_LINK_KEYS, STATUS_INVALID_INDEX);
+    }
+    if params.len() < 3 {
+        return cmd_status(index, OP_LOAD_LINK_KEYS, STATUS_INVALID_PARAMS);
+    }
+    let debug_keys = params[0];
+    let count = u16::from_le_bytes([params[1], params[2]]) as usize;
+    if debug_keys > 1 || count > MAX_LINK_KEYS || params.len() != 3 + count * ENTRY {
+        return cmd_status(index, OP_LOAD_LINK_KEYS, STATUS_INVALID_PARAMS);
+    }
+    let mut store = LinkKeyStore::new();
+    for e in params[3..].chunks_exact(ENTRY) {
+        if e[6] != ADDR_BREDR || e[7] > crate::classic_security::LK_AUTH_COMBINATION_P256 {
+            return cmd_status(index, OP_LOAD_LINK_KEYS, STATUS_INVALID_PARAMS);
+        }
+        if e[7] == LK_DEBUG_COMBINATION {
+            continue;
+        }
+        let mut bd_addr = [0u8; 6];
+        bd_addr.copy_from_slice(&e[..6]);
+        let mut value = [0u8; 16];
+        value.copy_from_slice(&e[8..24]);
+        store.store(LinkKey {
+            bd_addr,
+            key_type: e[7],
+            value,
+            pin_len: e[24],
+        });
+    }
+    LINK_KEYS.lock().insert(index, store);
+    cmd_complete(index, OP_LOAD_LINK_KEYS, STATUS_SUCCESS, &[])
+}
+
 /// LOAD_LONG_TERM_KEYS (0x0013): `count` (2) + `count` entries
 /// of { address (6), type (1), key type (1), master (1),
 /// encryption size (1), EDIV (2), Rand (8), value (16) } — 36
@@ -2466,6 +2676,100 @@ pub fn pairing_complete(index: usize, peer: [u8; 7], status: u8) {
         status,
         &data,
     ));
+}
+
+/// `addr (6) + type (1)` for BR/EDR peer `bd`.
+fn bredr_addr(bd: &[u8; 6]) -> Vec<u8> {
+    let mut data = Vec::with_capacity(7);
+    data.extend_from_slice(bd);
+    data.push(ADDR_BREDR);
+    data
+}
+
+/// Complete a BR/EDR PAIR_DEVICE with `status` (Linux
+/// `pairing_complete`). Only a pairing PAIR_DEVICE started and that
+/// is still pending gets a Command Complete; anything else is
+/// ignored, so the pump may report every ending it sees.
+pub fn bredr_pairing_complete(index: usize, bd: [u8; 6], status: u8) {
+    if !PENDING_PAIR_BREDR.lock().remove(&(index as u16, bd)) {
+        return;
+    }
+    narf_filesystem::bluetooth::publish_mgmt_event(&cmd_complete(
+        index as u16,
+        OP_PAIR_DEVICE,
+        status,
+        &bredr_addr(&bd),
+    ));
+}
+
+/// AUTH_FAILED event (0x0011): `addr (6) + type (1) + status (1)`,
+/// the mgmt status for the HCI error a BR/EDR authentication ended
+/// with (Linux `mgmt_auth_failed`).
+pub fn bredr_auth_failed(index: usize, bd: [u8; 6], hci_status: u8) {
+    let mut data = bredr_addr(&bd);
+    data.push(crate::classic_security::mgmt_status_for(hci_status));
+    narf_filesystem::bluetooth::publish_mgmt_event(&frame(EV_AUTH_FAILED, index as u16, &data));
+}
+
+/// PIN_CODE_REQUEST event (0x000e): `addr (6) + type (1) + secure
+/// (1)`. Legacy pairing wants a PIN, answered by PIN_CODE_REPLY or
+/// PIN_CODE_NEG_REPLY; `secure` asks for a 16-digit one.
+pub fn bredr_pin_code_request(index: usize, bd: [u8; 6], secure: bool) {
+    let mut data = bredr_addr(&bd);
+    data.push(u8::from(secure));
+    narf_filesystem::bluetooth::publish_mgmt_event(&frame(
+        EV_PIN_CODE_REQUEST,
+        index as u16,
+        &data,
+    ));
+}
+
+/// USER_CONFIRM_REQUEST event for a BR/EDR peer: `addr (6) + type
+/// (1) + confirm_hint (1) + value (4, LE)`. `confirm_hint` 1 asks
+/// only to authorise a Just Works pairing.
+pub fn bredr_user_confirm_request(index: usize, bd: [u8; 6], value: u32, confirm_hint: u8) {
+    let mut data = bredr_addr(&bd);
+    data.push(confirm_hint);
+    data.extend_from_slice(&value.to_le_bytes());
+    narf_filesystem::bluetooth::publish_mgmt_event(&frame(
+        EV_USER_CONFIRM_REQUEST,
+        index as u16,
+        &data,
+    ));
+}
+
+/// USER_PASSKEY_REQUEST event for a BR/EDR peer: `addr (6) + type
+/// (1)`.
+pub fn bredr_user_passkey_request(index: usize, bd: [u8; 6]) {
+    narf_filesystem::bluetooth::publish_mgmt_event(&frame(
+        EV_USER_PASSKEY_REQUEST,
+        index as u16,
+        &bredr_addr(&bd),
+    ));
+}
+
+/// PASSKEY_NOTIFY event for a BR/EDR peer: `addr (6) + type (1) +
+/// passkey (4, LE) + entered (1)`.
+pub fn bredr_passkey_notify(index: usize, bd: [u8; 6], passkey: u32) {
+    let mut data = bredr_addr(&bd);
+    data.extend_from_slice(&passkey.to_le_bytes());
+    data.push(0);
+    narf_filesystem::bluetooth::publish_mgmt_event(&frame(EV_PASSKEY_NOTIFY, index as u16, &data));
+}
+
+/// NEW_LINK_KEY event (0x0009): `store_hint (1) + addr (6) + type
+/// (1) + key_type (1) + value (16) + pin_len (1)`. bluetoothd writes
+/// the key to disk when `store_hint` is set and hands it back with
+/// LOAD_LINK_KEYS at the next start.
+pub fn new_link_key(index: usize, key: &crate::classic_security::LinkKey, store_hint: bool) {
+    let mut data = Vec::with_capacity(26);
+    data.push(u8::from(store_hint));
+    data.extend_from_slice(&key.bd_addr);
+    data.push(ADDR_BREDR);
+    data.push(key.key_type);
+    data.extend_from_slice(&key.value);
+    data.push(key.pin_len);
+    narf_filesystem::bluetooth::publish_mgmt_event(&frame(EV_NEW_LINK_KEY, index as u16, &data));
 }
 
 /// USER_CONFIRM_REQUEST event (0x000f): `addr (6) + type (1) +
@@ -2762,6 +3066,7 @@ pub fn handle(command: &[u8]) -> Vec<Vec<u8>> {
                 OP_SET_LE,
                 OP_SET_DEV_CLASS,
                 OP_SET_LOCAL_NAME,
+                OP_LOAD_LINK_KEYS,
                 OP_LOAD_LONG_TERM_KEYS,
                 OP_DISCONNECT,
                 OP_GET_CONNECTIONS,
@@ -2801,6 +3106,7 @@ pub fn handle(command: &[u8]) -> Vec<Vec<u8>> {
                 EV_NEW_SETTINGS,
                 EV_CLASS_OF_DEV_CHANGED,
                 EV_LOCAL_NAME_CHANGED,
+                EV_NEW_LINK_KEY,
                 EV_PIN_CODE_REQUEST,
                 EV_USER_CONFIRM_REQUEST,
                 EV_USER_PASSKEY_REQUEST,
@@ -2897,6 +3203,7 @@ pub fn handle(command: &[u8]) -> Vec<Vec<u8>> {
         OP_SET_BREDR => alloc::vec![set_bredr(index, params)],
         OP_SET_STATIC_ADDRESS => alloc::vec![set_static_address(index, params)],
         OP_SET_PRIVACY => alloc::vec![set_privacy(index, params)],
+        OP_LOAD_LINK_KEYS => alloc::vec![load_link_keys(index, params)],
         OP_LOAD_LONG_TERM_KEYS => alloc::vec![load_long_term_keys(index, params)],
         OP_LOAD_IRKS => alloc::vec![load_irks(index, params)],
         OP_SET_SCAN_PARAMS => alloc::vec![set_scan_params(index, params)],
@@ -3717,7 +4024,7 @@ mod tests {
             (op::HCI_RESET, &[]),
             (
                 op::HCI_SET_EVENT_MASK,
-                &[0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0x1F, 0x00, 0x00],
+                &[0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xDF, 0x3F, 0x3C],
             ),
             (op::HCI_READ_LOCAL_NAME, &[]),
             (op::HCI_READ_CLASS_OF_DEVICE, &[]),
@@ -4407,8 +4714,9 @@ mod tests {
         let nc_ok = is_cmd_status(&nc, OP_PAIR_DEVICE, STATUS_NOT_CONNECTED);
         let mut bredr_params = pair_params;
         bredr_params[6] = 0x00;
+        bredr_params[7] = 0x05; // not an IO capability
         let br = handle(&mgmt_cmd(OP_PAIR_DEVICE, index, &bredr_params));
-        let br_ok = is_cmd_status(&br, OP_PAIR_DEVICE, STATUS_NOT_SUPPORTED);
+        let br_ok = is_cmd_status(&br, OP_PAIR_DEVICE, STATUS_INVALID_PARAMS);
         let mut mitm_params = pair_params;
         mitm_params[7] = 0x01; // DisplayYesNo — accepted now (#818):
                                // without a connection the pairing cannot start, so the
@@ -4466,7 +4774,7 @@ mod tests {
         }
         if !br_ok || !mitm_ok {
             return TestResult::Fail(
-                "PAIR_DEVICE BR/EDR not NOT_SUPPORTED / MITM io_cap not accepted",
+                "PAIR_DEVICE BR/EDR bad io_cap not INVALID_PARAMS / MITM io_cap not accepted",
             );
         }
         if !un_ok {
@@ -4540,9 +4848,11 @@ mod tests {
         pin_params[..7].copy_from_slice(&addr_params);
         pin_params[7] = 4;
         let pin = handle(&mgmt_cmd(OP_PIN_CODE_REPLY, index, &pin_params));
-        let pin_ok = is_cmd_status(&pin, OP_PIN_CODE_REPLY, STATUS_NOT_SUPPORTED);
+        // PIN requests are BR/EDR-only: none is ever waiting for an
+        // LE peer.
+        let pin_ok = is_cmd_status(&pin, OP_PIN_CODE_REPLY, STATUS_NOT_CONNECTED);
         let pin_neg = handle(&mgmt_cmd(OP_PIN_CODE_NEG_REPLY, index, &addr_params));
-        let pin_neg_ok = is_cmd_status(&pin_neg, OP_PIN_CODE_NEG_REPLY, STATUS_NOT_SUPPORTED);
+        let pin_neg_ok = is_cmd_status(&pin_neg, OP_PIN_CODE_NEG_REPLY, STATUS_NOT_CONNECTED);
         let oob = handle(&mgmt_cmd(OP_READ_LOCAL_OOB_DATA, index, &[]));
         let oob_ok = is_cmd_status(&oob, OP_READ_LOCAL_OOB_DATA, STATUS_NOT_SUPPORTED);
         // Power off: the user replies are power-gated.
@@ -4562,7 +4872,9 @@ mod tests {
             return TestResult::Fail("USER_PASSKEY_REPLY validation failed");
         }
         if !pin_ok || !pin_neg_ok || !oob_ok {
-            return TestResult::Fail("PIN / local-OOB replies were not NOT_SUPPORTED");
+            return TestResult::Fail(
+                "LE PIN replies not NOT_CONNECTED / local OOB not NOT_SUPPORTED",
+            );
         }
         if !off_ok || !gated_ok {
             return TestResult::Fail("user replies were not power-gated");
@@ -5556,4 +5868,580 @@ mod tests {
         TestResult::Pass
     }
     kernel_test_in!("bluetooth/mgmt", smoke_mgmt_set_bredr_couplings);
+
+    // ── BR/EDR (classic) pairing ────────────────────────────────────
+
+    /// A Classic HCI event with raw `params`.
+    fn bredr_event(code: EventCode, params: &[u8]) -> Event {
+        Event {
+            code: code as u8,
+            params: params.to_vec(),
+        }
+    }
+
+    /// `bd` followed by `rest`.
+    fn bd_then(bd: &[u8; 6], rest: &[u8]) -> Vec<u8> {
+        let mut v = bd.to_vec();
+        v.extend_from_slice(rest);
+        v
+    }
+
+    /// `status` followed by `bd` (Simple Pairing Complete).
+    fn status_bd(status: u8, bd: &[u8; 6]) -> Vec<u8> {
+        let mut v = alloc::vec![status];
+        v.extend_from_slice(bd);
+        v
+    }
+
+    /// Connection Complete (§7.7.3) for an ACL to `bd`.
+    fn bredr_conn_complete(status: u8, handle: u16, bd: &[u8; 6]) -> Event {
+        let mut p = alloc::vec![status, (handle & 0xFF) as u8, (handle >> 8) as u8];
+        p.extend_from_slice(bd);
+        p.extend_from_slice(&[0x01, 0x00]);
+        bredr_event(EventCode::ConnectionComplete, &p)
+    }
+
+    /// Feed one event to the pump.
+    fn feed(lt: &LoopbackTransport, index: u16, event: Event) {
+        lt.enqueue_event(event);
+        let _ = crate::pump::pump_once(index as usize);
+    }
+
+    /// Whether the last command sent was `opcode` with `params`.
+    fn sent_last(lt: &LoopbackTransport, opcode: u16, params: &[u8]) -> bool {
+        last_sent(lt).is_some_and(|(o, p)| o == opcode && p == params)
+    }
+
+    /// Powered controller with the event sink installed; CONNECTABLE
+    /// and BONDABLE on when asked. Returns the previous sink.
+    fn bredr_fixture(
+        connectable: bool,
+        bondable: bool,
+    ) -> (
+        Arc<LoopbackTransport>,
+        u16,
+        Option<narf_filesystem::bluetooth::MgmtEventSink>,
+        bool,
+    ) {
+        let (lt, index) = setup_controller(controller::ControllerInfo::default());
+        let previous = narf_filesystem::bluetooth::install_mgmt_event_sink(capture_sink);
+        let mut ok = power_on(&lt, index, &[0u8; 248], &[0u8; 3], false, false);
+        if connectable {
+            lt.enqueue_event(cc(op::HCI_WRITE_SCAN_ENABLE, 0, &[]));
+            let r = handle(&mgmt_cmd(OP_SET_CONNECTABLE, index, &[1]));
+            ok &= is_cmd_complete(&r, OP_SET_CONNECTABLE, STATUS_SUCCESS);
+        }
+        if bondable {
+            let r = handle(&mgmt_cmd(OP_SET_BONDABLE, index, &[1]));
+            ok &= is_cmd_complete(&r, OP_SET_BONDABLE, STATUS_SUCCESS);
+        }
+        CAPTURED.lock().clear();
+        (lt, index, previous, ok)
+    }
+
+    fn bredr_teardown(previous: Option<narf_filesystem::bluetooth::MgmtEventSink>) {
+        if let Some(prev) = previous {
+            narf_filesystem::bluetooth::install_mgmt_event_sink(prev);
+        }
+        cleanup_mgmt();
+    }
+
+    /// An inbound SSP pairing from a phone (DisplayYesNo, general
+    /// bonding with MITM) to this NoInputNoOutput host: the
+    /// connection is accepted as peripheral, the IO capability reply
+    /// drops MITM (Linux `hci_get_auth_req`), the Just Works
+    /// confirmation is accepted without asking, the new key is
+    /// reported for storage and answers the next Link Key Request,
+    /// and it outlives the link.
+    fn smoke_mgmt_bredr_incoming_ssp_just_works() -> TestResult {
+        let (lt, index, previous, ok) = bredr_fixture(true, true);
+        let bd = [0x11, 0x22, 0x33, 0x44, 0x55, 0x66];
+        feed(
+            &lt,
+            index,
+            bredr_event(
+                EventCode::ConnectionRequest,
+                &bd_then(&bd, &[0x0C, 0x02, 0x5A, 0x01]),
+            ),
+        );
+        let accepted = sent_last(
+            &lt,
+            op::HCI_ACCEPT_CONNECTION_REQUEST,
+            &bd_then(&bd, &[0x01]),
+        );
+        feed(&lt, index, bredr_conn_complete(0, 0x0011, &bd));
+        feed(
+            &lt,
+            index,
+            bredr_event(
+                EventCode::IoCapabilityResponse,
+                &bd_then(&bd, &[0x01, 0x00, 0x05]),
+            ),
+        );
+        feed(&lt, index, bredr_event(EventCode::IoCapabilityRequest, &bd));
+        let io_reply = sent_last(
+            &lt,
+            op::HCI_IO_CAPABILITY_REQUEST_REPLY,
+            &bd_then(&bd, &[0x03, 0x00, 0x04]),
+        );
+        feed(
+            &lt,
+            index,
+            bredr_event(
+                EventCode::UserConfirmationRequest,
+                &bd_then(&bd, &123_456u32.to_le_bytes()),
+            ),
+        );
+        let auto = sent_last(&lt, op::HCI_USER_CONFIRMATION_REQUEST_REPLY, &bd);
+        let not_asked = !CAPTURED
+            .lock()
+            .iter()
+            .any(|e| u16::from_le_bytes([e[0], e[1]]) == EV_USER_CONFIRM_REQUEST);
+        feed(
+            &lt,
+            index,
+            bredr_event(EventCode::SimplePairingComplete, &status_bd(0x00, &bd)),
+        );
+        let key = [0xA5u8; 16];
+        let mut notify = bd.to_vec();
+        notify.extend_from_slice(&key);
+        notify.push(0x04); // unauthenticated combination P-192
+        feed(
+            &lt,
+            index,
+            bredr_event(EventCode::LinkKeyNotification, &notify),
+        );
+        let mut new_key = alloc::vec![0x01];
+        new_key.extend_from_slice(&bd);
+        new_key.extend_from_slice(&[0x00, 0x04]);
+        new_key.extend_from_slice(&key);
+        new_key.push(0);
+        let reported = captured(EV_NEW_LINK_KEY, index, &new_key);
+        feed(&lt, index, bredr_event(EventCode::LinkKeyRequest, &bd));
+        let answered = sent_last(&lt, op::HCI_LINK_KEY_REQUEST_REPLY, &bd_then(&bd, &key));
+        feed(&lt, index, disconnection_complete_event(0x0011));
+        let kept = link_key(index, &bd).is_some();
+        bredr_teardown(previous);
+        if !ok {
+            return TestResult::Fail("fixture power-on / CONNECTABLE / BONDABLE failed");
+        }
+        if !accepted {
+            return TestResult::Fail("inbound ACL request was not accepted as peripheral");
+        }
+        if !io_reply {
+            return TestResult::Fail("IO Capability Reply was not NoIO / general bonding");
+        }
+        if !auto || !not_asked {
+            return TestResult::Fail("Just Works confirmation was not accepted without asking");
+        }
+        if !reported || !answered || !kept {
+            return TestResult::Fail("new link key not reported / reused / kept");
+        }
+        TestResult::Pass
+    }
+    kernel_test_in!("bluetooth/mgmt", smoke_mgmt_bredr_incoming_ssp_just_works);
+
+    /// Numeric comparison on a DisplayYesNo host asks userspace
+    /// (USER_CONFIRM_REQUEST, hint 0) and the BR/EDR reply reaches
+    /// the controller once; a failed pairing the host did not start
+    /// is reported as AUTH_FAILED.
+    fn smoke_mgmt_bredr_numeric_comparison() -> TestResult {
+        let (lt, index, previous, ok) = bredr_fixture(true, true);
+        let set = handle(&mgmt_cmd(OP_SET_IO_CAPABILITY, index, &[0x01]));
+        let set_ok = is_cmd_complete(&set, OP_SET_IO_CAPABILITY, STATUS_SUCCESS);
+        let bd = [0x21, 0x22, 0x23, 0x24, 0x25, 0x26];
+        feed(&lt, index, bredr_conn_complete(0, 0x0012, &bd));
+        feed(
+            &lt,
+            index,
+            bredr_event(
+                EventCode::IoCapabilityResponse,
+                &bd_then(&bd, &[0x01, 0x00, 0x05]),
+            ),
+        );
+        feed(&lt, index, bredr_event(EventCode::IoCapabilityRequest, &bd));
+        let io_reply = sent_last(
+            &lt,
+            op::HCI_IO_CAPABILITY_REQUEST_REPLY,
+            &bd_then(&bd, &[0x01, 0x00, 0x05]),
+        );
+        let value = 654_321u32;
+        feed(
+            &lt,
+            index,
+            bredr_event(
+                EventCode::UserConfirmationRequest,
+                &bd_then(&bd, &value.to_le_bytes()),
+            ),
+        );
+        let mut ask = bd_then(&bd, &[0x00, 0x00]);
+        ask.extend_from_slice(&value.to_le_bytes());
+        let asked = captured(EV_USER_CONFIRM_REQUEST, index, &ask);
+        let addr = bd_then(&bd, &[0x00]);
+        let reply = handle(&mgmt_cmd(OP_USER_CONFIRM_REPLY, index, &addr));
+        let reply_ok = is_cmd_complete(&reply, OP_USER_CONFIRM_REPLY, STATUS_SUCCESS)
+            && reply[0][9..16] == addr[..]
+            && sent_last(&lt, op::HCI_USER_CONFIRMATION_REQUEST_REPLY, &bd);
+        let again = handle(&mgmt_cmd(OP_USER_CONFIRM_REPLY, index, &addr));
+        let again_ok = is_cmd_status(&again, OP_USER_CONFIRM_REPLY, STATUS_NOT_CONNECTED);
+        feed(
+            &lt,
+            index,
+            bredr_event(EventCode::SimplePairingComplete, &status_bd(0x05, &bd)),
+        );
+        let failed = captured(EV_AUTH_FAILED, index, &bd_then(&bd, &[0x00, 0x05]));
+        bredr_teardown(previous);
+        if !ok || !set_ok {
+            return TestResult::Fail("fixture setup failed");
+        }
+        if !io_reply {
+            return TestResult::Fail("IO Capability Reply did not ask for MITM");
+        }
+        if !asked {
+            return TestResult::Fail("numeric comparison did not raise USER_CONFIRM_REQUEST");
+        }
+        if !reply_ok || !again_ok {
+            return TestResult::Fail("BR/EDR USER_CONFIRM_REPLY not answered exactly once");
+        }
+        if !failed {
+            return TestResult::Fail("failed inbound pairing was not reported as AUTH_FAILED");
+        }
+        TestResult::Pass
+    }
+    kernel_test_in!("bluetooth/mgmt", smoke_mgmt_bredr_numeric_comparison);
+
+    /// Legacy PIN pairing: the PIN request goes to userspace, the
+    /// PIN reply is validated and sent, the combination key is kept
+    /// with its PIN length; a controller that is not bondable
+    /// refuses PIN requests it did not ask for.
+    fn smoke_mgmt_bredr_legacy_pin() -> TestResult {
+        let (lt, index, previous, ok) = bredr_fixture(true, true);
+        let bd = [0x31, 0x32, 0x33, 0x34, 0x35, 0x36];
+        feed(&lt, index, bredr_conn_complete(0, 0x0013, &bd));
+        feed(&lt, index, bredr_event(EventCode::PinCodeRequest, &bd));
+        let asked = captured(EV_PIN_CODE_REQUEST, index, &bd_then(&bd, &[0x00, 0x00]));
+        let mut pin = bd_then(&bd, &[0x00, 0x00]);
+        pin.extend_from_slice(&[0u8; 16]);
+        let zero = handle(&mgmt_cmd(OP_PIN_CODE_REPLY, index, &pin));
+        let zero_ok = is_cmd_status(&zero, OP_PIN_CODE_REPLY, STATUS_INVALID_PARAMS);
+        pin[7] = 4;
+        pin[8..12].copy_from_slice(b"1234");
+        let r = handle(&mgmt_cmd(OP_PIN_CODE_REPLY, index, &pin));
+        let mut hci_pin = bd_then(&bd, &[4]);
+        hci_pin.extend_from_slice(&pin[8..24]);
+        let reply_ok = is_cmd_complete(&r, OP_PIN_CODE_REPLY, STATUS_SUCCESS)
+            && sent_last(&lt, op::HCI_PIN_CODE_REQUEST_REPLY, &hci_pin);
+        let key = [0x5Au8; 16];
+        let mut notify = bd.to_vec();
+        notify.extend_from_slice(&key);
+        notify.push(0x00); // combination key
+        feed(
+            &lt,
+            index,
+            bredr_event(EventCode::LinkKeyNotification, &notify),
+        );
+        let mut new_key = alloc::vec![0x01];
+        new_key.extend_from_slice(&bd);
+        new_key.extend_from_slice(&[0x00, 0x00]);
+        new_key.extend_from_slice(&key);
+        new_key.push(4);
+        let reported = captured(EV_NEW_LINK_KEY, index, &new_key);
+        let off = handle(&mgmt_cmd(OP_SET_BONDABLE, index, &[0]));
+        let off_ok = is_cmd_complete(&off, OP_SET_BONDABLE, STATUS_SUCCESS);
+        let bd2 = [0x41, 0x42, 0x43, 0x44, 0x45, 0x46];
+        feed(&lt, index, bredr_conn_complete(0, 0x0014, &bd2));
+        feed(&lt, index, bredr_event(EventCode::PinCodeRequest, &bd2));
+        let refused = sent_last(&lt, op::HCI_PIN_CODE_REQUEST_NEGATIVE_REPLY, &bd2);
+        bredr_teardown(previous);
+        if !ok || !asked {
+            return TestResult::Fail("PIN request did not reach userspace");
+        }
+        if !zero_ok || !reply_ok {
+            return TestResult::Fail("PIN_CODE_REPLY validation / HCI reply wrong");
+        }
+        if !reported {
+            return TestResult::Fail("legacy combination key not reported with its PIN length");
+        }
+        if !off_ok || !refused {
+            return TestResult::Fail("PIN request on a non-bondable controller was not refused");
+        }
+        TestResult::Pass
+    }
+    kernel_test_in!("bluetooth/mgmt", smoke_mgmt_bredr_legacy_pin);
+
+    /// PAIR_DEVICE for a BR/EDR peer with a link up: authentication,
+    /// then encryption, then Command Complete SUCCESS; a repeat is
+    /// BUSY while it runs, a peer with a key is ALREADY_PAIRED, and
+    /// UNPAIR forgets the key. An authentication failure completes
+    /// the pairing with AUTH_FAILED.
+    fn smoke_mgmt_bredr_pair_device_connected() -> TestResult {
+        let (lt, index, previous, ok) = bredr_fixture(true, true);
+        let bd = [0x51, 0x52, 0x53, 0x54, 0x55, 0x56];
+        feed(&lt, index, bredr_conn_complete(0, 0x0015, &bd));
+        let params = bd_then(&bd, &[0x00, 0x03]);
+        let r = handle(&mgmt_cmd(OP_PAIR_DEVICE, index, &params));
+        let started = is_cmd_status(&r, OP_PAIR_DEVICE, STATUS_SUCCESS)
+            && sent_last(&lt, op::HCI_AUTHENTICATION_REQUESTED, &[0x15, 0x00]);
+        let r2 = handle(&mgmt_cmd(OP_PAIR_DEVICE, index, &params));
+        let busy = is_cmd_status(&r2, OP_PAIR_DEVICE, STATUS_BUSY);
+        feed(
+            &lt,
+            index,
+            bredr_event(EventCode::AuthenticationComplete, &[0x00, 0x15, 0x00]),
+        );
+        let encrypt = sent_last(&lt, op::HCI_SET_CONNECTION_ENCRYPTION, &[0x15, 0x00, 0x01]);
+        let key = [0x77u8; 16];
+        let mut notify = bd.to_vec();
+        notify.extend_from_slice(&key);
+        notify.push(0x04);
+        feed(
+            &lt,
+            index,
+            bredr_event(EventCode::LinkKeyNotification, &notify),
+        );
+        feed(
+            &lt,
+            index,
+            bredr_event(EventCode::EncryptionChange, &[0x00, 0x15, 0x00, 0x01]),
+        );
+        let addr = bd_then(&bd, &[0x00]);
+        let done = CAPTURED.lock().iter().any(|e| {
+            u16::from_le_bytes([e[0], e[1]]) == EV_CMD_COMPLETE
+                && u16::from_le_bytes([e[6], e[7]]) == OP_PAIR_DEVICE
+                && e[8] == STATUS_SUCCESS
+                && e[9..] == addr[..]
+        });
+        let r3 = handle(&mgmt_cmd(OP_PAIR_DEVICE, index, &params));
+        let already = is_cmd_status(&r3, OP_PAIR_DEVICE, STATUS_ALREADY_PAIRED);
+        let un = handle(&mgmt_cmd(
+            OP_UNPAIR_DEVICE,
+            index,
+            &bd_then(&bd, &[0x00, 0x00]),
+        ));
+        let unpaired = is_cmd_complete(&un, OP_UNPAIR_DEVICE, STATUS_SUCCESS)
+            && link_key(index, &bd).is_none()
+            && captured(EV_DEVICE_UNPAIRED, index, &addr);
+        let bd2 = [0x61, 0x62, 0x63, 0x64, 0x65, 0x66];
+        feed(&lt, index, bredr_conn_complete(0, 0x0016, &bd2));
+        let _ = handle(&mgmt_cmd(
+            OP_PAIR_DEVICE,
+            index,
+            &bd_then(&bd2, &[0x00, 0x01]),
+        ));
+        feed(
+            &lt,
+            index,
+            bredr_event(EventCode::AuthenticationComplete, &[0x05, 0x16, 0x00]),
+        );
+        let addr2 = bd_then(&bd2, &[0x00]);
+        let auth_failed = captured(EV_AUTH_FAILED, index, &bd_then(&bd2, &[0x00, 0x05]));
+        let failed = CAPTURED.lock().iter().any(|e| {
+            u16::from_le_bytes([e[0], e[1]]) == EV_CMD_COMPLETE
+                && u16::from_le_bytes([e[6], e[7]]) == OP_PAIR_DEVICE
+                && e[8] == STATUS_AUTH_FAILED
+                && e[9..] == addr2[..]
+        });
+        bredr_teardown(previous);
+        if !ok || !started {
+            return TestResult::Fail("BR/EDR PAIR_DEVICE did not request authentication");
+        }
+        if !busy {
+            return TestResult::Fail("repeat BR/EDR PAIR_DEVICE was not BUSY");
+        }
+        if !encrypt || !done {
+            return TestResult::Fail("pairing did not encrypt and complete SUCCESS");
+        }
+        if !already || !unpaired {
+            return TestResult::Fail("ALREADY_PAIRED / UNPAIR of a link key wrong");
+        }
+        if !auth_failed || !failed {
+            return TestResult::Fail("authentication failure did not complete AUTH_FAILED");
+        }
+        TestResult::Pass
+    }
+    kernel_test_in!("bluetooth/mgmt", smoke_mgmt_bredr_pair_device_connected);
+
+    /// PAIR_DEVICE for a BR/EDR peer with no link pages it; a failed
+    /// page completes CONNECT_FAILED. A second PAIR_DEVICE that is
+    /// cancelled completes CANCELLED.
+    fn smoke_mgmt_bredr_pair_device_pages() -> TestResult {
+        let (lt, index, previous, ok) = bredr_fixture(true, true);
+        let bd = [0x71, 0x72, 0x73, 0x74, 0x75, 0x76];
+        let r = handle(&mgmt_cmd(
+            OP_PAIR_DEVICE,
+            index,
+            &bd_then(&bd, &[0x00, 0x03]),
+        ));
+        let paged = is_cmd_status(&r, OP_PAIR_DEVICE, STATUS_SUCCESS)
+            && last_sent(&lt).is_some_and(|(o, p)| {
+                o == op::HCI_CREATE_CONNECTION && p.len() >= 6 && p[..6] == bd[..]
+            });
+        feed(&lt, index, bredr_conn_complete(0x04, 0x0000, &bd));
+        let addr = bd_then(&bd, &[0x00]);
+        let connect_failed = CAPTURED.lock().iter().any(|e| {
+            u16::from_le_bytes([e[0], e[1]]) == EV_CMD_COMPLETE
+                && u16::from_le_bytes([e[6], e[7]]) == OP_PAIR_DEVICE
+                && e[8] == STATUS_CONNECT_FAILED_TEST
+                && e[9..] == addr[..]
+        });
+        let r2 = handle(&mgmt_cmd(
+            OP_PAIR_DEVICE,
+            index,
+            &bd_then(&bd, &[0x00, 0x03]),
+        ));
+        let paged_again = is_cmd_status(&r2, OP_PAIR_DEVICE, STATUS_SUCCESS);
+        let c = handle(&mgmt_cmd(OP_CANCEL_PAIR_DEVICE, index, &addr));
+        let cancel_ok = is_cmd_complete(&c, OP_CANCEL_PAIR_DEVICE, STATUS_SUCCESS);
+        let cancelled = CAPTURED.lock().iter().any(|e| {
+            u16::from_le_bytes([e[0], e[1]]) == EV_CMD_COMPLETE
+                && u16::from_le_bytes([e[6], e[7]]) == OP_PAIR_DEVICE
+                && e[8] == STATUS_CANCELLED
+                && e[9..] == addr[..]
+        });
+        let c2 = handle(&mgmt_cmd(OP_CANCEL_PAIR_DEVICE, index, &addr));
+        let nothing = is_cmd_status(&c2, OP_CANCEL_PAIR_DEVICE, STATUS_INVALID_PARAMS);
+        bredr_teardown(previous);
+        if !ok || !paged {
+            return TestResult::Fail("BR/EDR PAIR_DEVICE with no link did not page");
+        }
+        if !connect_failed {
+            return TestResult::Fail("failed page did not complete CONNECT_FAILED");
+        }
+        if !paged_again || !cancel_ok || !cancelled || !nothing {
+            return TestResult::Fail("CANCEL_PAIR_DEVICE for BR/EDR wrong");
+        }
+        TestResult::Pass
+    }
+    kernel_test_in!("bluetooth/mgmt", smoke_mgmt_bredr_pair_device_pages);
+
+    /// mgmt CONNECT_FAILED (Linux `MGMT_STATUS_CONNECT_FAILED`).
+    const STATUS_CONNECT_FAILED_TEST: u8 = 0x04;
+
+    /// LOAD_LINK_KEYS replaces the key list after validating it
+    /// exactly as Linux does; debug keys are skipped, and loaded keys
+    /// answer Link Key Requests. Allowed while powered off.
+    fn smoke_mgmt_load_link_keys() -> TestResult {
+        let (lt, index) = setup_controller(controller::ControllerInfo::default());
+        let bd = [0x81, 0x82, 0x83, 0x84, 0x85, 0x86];
+        let dbg_bd = [0x91, 0x92, 0x93, 0x94, 0x95, 0x96];
+        let entry = |bd: &[u8; 6], t: u8, key_type: u8| {
+            let mut e = bd.to_vec();
+            e.push(t);
+            e.push(key_type);
+            e.extend_from_slice(&[0x3Cu8; 16]);
+            e.push(0);
+            e
+        };
+        let list = |debug: u8, entries: &[Vec<u8>]| {
+            let mut p = alloc::vec![debug];
+            p.extend_from_slice(&(entries.len() as u16).to_le_bytes());
+            for e in entries {
+                p.extend_from_slice(e);
+            }
+            p
+        };
+        let good = list(0, &[entry(&bd, 0x00, 0x05), entry(&dbg_bd, 0x00, 0x03)]);
+        let r = handle(&mgmt_cmd(OP_LOAD_LINK_KEYS, index, &good));
+        let loaded = is_cmd_complete(&r, OP_LOAD_LINK_KEYS, STATUS_SUCCESS)
+            && link_key(index, &bd).is_some_and(|k| k.key_type == 0x05)
+            && link_key(index, &dbg_bd).is_none();
+        let mut short = good.clone();
+        short.pop();
+        let bad = [
+            short,
+            list(2, &[entry(&bd, 0x00, 0x05)]),
+            list(0, &[entry(&bd, 0x01, 0x05)]),
+            list(0, &[entry(&bd, 0x00, 0x09)]),
+        ];
+        let rejected = bad.iter().all(|p| {
+            is_cmd_status(
+                &handle(&mgmt_cmd(OP_LOAD_LINK_KEYS, index, p)),
+                OP_LOAD_LINK_KEYS,
+                STATUS_INVALID_PARAMS,
+            )
+        });
+        let still = link_key(index, &bd).is_some();
+        let powered = power_on(&lt, index, &[0u8; 248], &[0u8; 3], false, false);
+        feed(&lt, index, bredr_event(EventCode::LinkKeyRequest, &bd));
+        let answered = sent_last(
+            &lt,
+            op::HCI_LINK_KEY_REQUEST_REPLY,
+            &bd_then(&bd, &[0x3Cu8; 16]),
+        );
+        feed(&lt, index, bredr_event(EventCode::LinkKeyRequest, &dbg_bd));
+        let none = sent_last(&lt, op::HCI_LINK_KEY_REQUEST_NEGATIVE_REPLY, &dbg_bd);
+        let cleared = handle(&mgmt_cmd(OP_LOAD_LINK_KEYS, index, &list(0, &[])));
+        let empty = is_cmd_complete(&cleared, OP_LOAD_LINK_KEYS, STATUS_SUCCESS)
+            && link_key(index, &bd).is_none();
+        cleanup_mgmt();
+        if !loaded {
+            return TestResult::Fail("LOAD_LINK_KEYS did not load the key / skip the debug key");
+        }
+        if !rejected || !still {
+            return TestResult::Fail("LOAD_LINK_KEYS validation wrong");
+        }
+        if !powered || !answered || !none {
+            return TestResult::Fail("loaded key did not answer Link Key Request");
+        }
+        if !empty {
+            return TestResult::Fail("an empty LOAD_LINK_KEYS did not clear the keys");
+        }
+        TestResult::Pass
+    }
+    kernel_test_in!("bluetooth/mgmt", smoke_mgmt_load_link_keys);
+
+    /// Connection Requests that are refused (Linux
+    /// `hci_conn_request_evt`): a controller that is not
+    /// connectable, a blocked peer, and synchronous links, each
+    /// with Unacceptable BD_ADDR.
+    fn smoke_mgmt_bredr_connection_request_refusals() -> TestResult {
+        let (lt, index, previous, ok) = bredr_fixture(false, true);
+        let bd = [0xA1, 0xA2, 0xA3, 0xA4, 0xA5, 0xA6];
+        let acl = bd_then(&bd, &[0x0C, 0x02, 0x5A, 0x01]);
+        feed(&lt, index, bredr_event(EventCode::ConnectionRequest, &acl));
+        let not_connectable = sent_last(
+            &lt,
+            op::HCI_REJECT_CONNECTION_REQUEST,
+            &bd_then(&bd, &[0x0F]),
+        );
+        lt.enqueue_event(cc(op::HCI_WRITE_SCAN_ENABLE, 0, &[]));
+        let c = handle(&mgmt_cmd(OP_SET_CONNECTABLE, index, &[1]));
+        let conn_ok = is_cmd_complete(&c, OP_SET_CONNECTABLE, STATUS_SUCCESS);
+        let b = handle(&mgmt_cmd(OP_BLOCK_DEVICE, index, &bd_then(&bd, &[0x00])));
+        let block_ok = is_cmd_complete(&b, OP_BLOCK_DEVICE, STATUS_SUCCESS);
+        feed(&lt, index, bredr_event(EventCode::ConnectionRequest, &acl));
+        let blocked = sent_last(
+            &lt,
+            op::HCI_REJECT_CONNECTION_REQUEST,
+            &bd_then(&bd, &[0x0F]),
+        );
+        let bd2 = [0xB1, 0xB2, 0xB3, 0xB4, 0xB5, 0xB6];
+        feed(
+            &lt,
+            index,
+            bredr_event(
+                EventCode::ConnectionRequest,
+                &bd_then(&bd2, &[0x0C, 0x02, 0x5A, 0x00]),
+            ),
+        );
+        let sco = sent_last(
+            &lt,
+            op::HCI_REJECT_CONNECTION_REQUEST,
+            &bd_then(&bd2, &[0x0F]),
+        );
+        bredr_teardown(previous);
+        if !ok || !conn_ok || !block_ok {
+            return TestResult::Fail("fixture setup failed");
+        }
+        if !not_connectable || !blocked || !sco {
+            return TestResult::Fail(
+                "Connection Request was not refused with Unacceptable BD_ADDR",
+            );
+        }
+        TestResult::Pass
+    }
+    kernel_test_in!(
+        "bluetooth/mgmt",
+        smoke_mgmt_bredr_connection_request_refusals
+    );
 }

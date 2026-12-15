@@ -1,0 +1,40 @@
+# ledtrig-narf — NARF's own LED blink patterns, loadable module only.
+#
+# Five triggers that Linux does not have: `breathe`, `candle`,
+# `morse`, `pomodoro` and `lighthouse` (see `src/lib.rs`). They use
+# the same per-LED trigger-attribute KABI as `ledtrig-pattern`.
+# Module only: the `builtin` build registers nothing and carries the
+# pure level maths and its smokes.
+#
+#   * `builtin` (default): the pattern maths + smokes. Nothing is
+#     registered.
+#   * `module`: built to a relocatable `.ko` via
+#     `cargo narf build build-module --package narf-drivers-leds-narf-patterns \
+#        --no-default-features --features module`. The only undefined
+#     symbols in the `.ko` are the C-ABI KSYMTAB exports.
+
+[package]
+name         = "narf-drivers-leds-narf-patterns"
+description  = "NARF's own LED blink-pattern triggers (breathe, candle, morse, pomodoro, lighthouse) — loadable module only."
+version.workspace      = true
+edition.workspace      = true
+rust-version.workspace = true
+license.workspace      = true
+repository.workspace   = true
+
+[lib]
+name = "narf_drivers_leds_narf_patterns"
+path = "src/lib.rs"
+
+[features]
+default = ["builtin"]
+builtin = ["dep:narf-kernel-test"]
+module = []
+kernel-test = ["dep:narf-kernel-test"]
+
+[dependencies]
+narf-driver-macros = { path = "../../../driver-macros" }
+narf-kernel-test = { path = "../../../verification/kernel-test", optional = true }
+
+[lints]
+workspace = true

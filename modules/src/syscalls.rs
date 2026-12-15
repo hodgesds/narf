@@ -106,6 +106,7 @@ pub fn sys_init_module_with_params(
         crate::kabi_platform::unregister_module_notify_shims(module.id.0);
         crate::kabi_platform::unregister_module_leds(module.id.0);
         crate::kabi_platform::unregister_module_triggers(module.id.0);
+        crate::kabi_input::unregister_module_input_sinks(module.id.0);
         crate::kabi_cpufreq::unregister_module_cpufreq_drivers(module.id.0);
         let _removed = crate::symbols::unregister_exports_of(module.id);
         registry::remove(module.name());
@@ -239,6 +240,7 @@ pub fn sys_delete_module(name: &str) -> Result<(), ModuleSyscallError> {
     crate::kabi_platform::unregister_module_notify_shims(module.id.0);
     crate::kabi_platform::unregister_module_leds(module.id.0);
     crate::kabi_platform::unregister_module_triggers(module.id.0);
+    crate::kabi_input::unregister_module_input_sinks(module.id.0);
     crate::kabi_cpufreq::unregister_module_cpufreq_drivers(module.id.0);
 
     // Sweep all KSYMTAB entries registered by this module during its

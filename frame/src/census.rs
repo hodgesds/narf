@@ -523,6 +523,10 @@ pub fn capture() {
 // `bcm2835-aux-spi-dt`, `bcm2835-aux-spi`, `ath12k`) account
 // for the rest. Total is now 359: early 3, core 3, postcore 2,
 // arch 1, subsys 195, fs 10, device 44, late 101. The
+// DELTA (#3944 input/platform lane): Subsys gains `acpi-input`
+// (directly after `acpi-buttons`, its registration order in
+// `drivers/platform/src/lib.rs`, x86_64-only like its neighbours).
+// Subsys is now 196, total 360. CI's census smoke is the judge.
 // `intel-npu` entry keeps main's `intel-npu-no-builtin` cfg
 // gate (semantic union). CI's census smoke on the rebased
 // head is the judge.
@@ -678,6 +682,7 @@ const BASELINE_X86_64: [&[&str]; 8] = [
         "platform-thermal-pm",
         "acpi-lid",
         "acpi-buttons",
+        "acpi-input",
         "acpi-ec-hotkeys",
         "intel-hid",
         "amd-asf",
@@ -747,7 +752,7 @@ const BASELINE_X86_64: [&[&str]; 8] = [
         "itco_wdt",
         "pl011",
         "psmouse",
-    ], // subsys: 195
+    ], // subsys: 196
     &[
         "modules-sysfs",
         "dynamic-debug-control",
@@ -1037,7 +1042,7 @@ const STORAGE_GROUP_NAMES: &[&str] = &[
 // check) but cannot map an unknown stem to a manifest name, so it
 // excuses one unknown loaded name per unknown `modules_load`
 // entry. The exclusion smoke ignores unknown stems entirely. A
-// `--module-crate` entry for one of the fourteen drivers below in a
+// `--module-crate` entry for one of the fifteen drivers below in a
 // build where that driver is ALSO built in (no `*-module-only`
 // hatch) trips the exclusion smoke: built-in + `.ko` for the same
 // driver is only sound with the hatch, which suppresses the
@@ -1054,7 +1059,7 @@ struct ModuleDriver {
     /// `lib/modules/narf_drivers_net_e1000.ko`.
     stem: &'static str,
     /// `Module::name()`: the crate's `narf_driver! { name: ... }`
-    /// manifest name — equal to the config key for all fourteen.
+    /// manifest name — equal to the config key for all fifteen.
     module_name: &'static str,
     /// Built-in initcall names the driver registers when linked
     /// (`narf_init::registered_names`), from the facade register
@@ -1065,13 +1070,13 @@ struct ModuleDriver {
     builtin_names: &'static [&'static str],
 }
 
-/// The fourteen net and storage valid `"m"` keys (translator authority:
+/// The fifteen net and storage valid `"m"` keys (translator authority:
 /// `configs::MODULE_CRATES` in `build/cargo-narf/src/dev/configs.rs`),
 /// as the census observes them. Stems grounded in
 /// `composition::module_guest_path` (package with `-` → `_` plus
 /// `.ko`); module names grounded in each crate's `narf_driver!`
 /// name (`atheros`, `e1000`, `forcedeth`, `i40e`, `igb`, `igc`,
-/// `ixgbe`, `mlx4`, `aqc1xx`, `realtek`, `rtl8139`, `tg3`, `vmxnet3`,
+/// `ixgbe`, `mlx4`, `mlx5`, `aqc1xx`, `realtek`, `rtl8139`, `tg3`, `vmxnet3`,
 /// `nvme`);
 /// built-in names grounded in the facade register sites and the
 /// `*_GROUP_NAMES` tables above. A key gains a row here exactly
@@ -1130,6 +1135,12 @@ const MODULE_DRIVERS: &[ModuleDriver] = &[
         stem: "narf_drivers_net_mlx4",
         module_name: "mlx4",
         builtin_names: &["mlx4"],
+    },
+    ModuleDriver {
+        group: "net",
+        stem: "narf_drivers_net_mlx5",
+        module_name: "mlx5",
+        builtin_names: &["mlx5"],
     },
     ModuleDriver {
         group: "net",

@@ -37,6 +37,14 @@ them when the trigger changes, and restarts the trigger's phase on
 every install and every attribute write. Writing `0` to `brightness`
 removes the trigger, as in Linux.
 
+The trigger modules live beside the class, each its own crate built only
+as a `.ko`: `audio_micmute/` (`audio-micmute`), `pattern/` (Linux's
+`ledtrig-pattern`), `transient/` (Linux's `ledtrig-transient`), and
+`narf_patterns/` (`ledtrig-narf`, NARF's own `breathe`, `candle`,
+`morse`, `pomodoro` and `lighthouse` blink patterns). Their `builtin`
+builds register nothing and exist only to carry the pattern maths and
+its smokes into the kernel-test image.
+
 The crate is the home of the LED device contract itself, which is why the
 backlight subsystem imports it rather than defining its own: the keyboard
 backlight is registered here as a PWM LED. LEDs come up as `Stage::Device`

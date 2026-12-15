@@ -3495,7 +3495,8 @@ const FORCEDETH_MODULE_MATCHES: [(u16, u16, &str); 40] = {
 
 // The physical packet paths are exercised by the driver crates' host KABI
 // models. QEMU does not emulate these NICs (RTL8125/RTL8127, ConnectX-3,
-// nForce, atl1c, Tigon3) and the test VM carries no RTL8139: this test instead loads
+// ConnectX-4/5/6, nForce, atl1c, Tigon3) and the test VM carries no RTL8139: this
+// test instead loads
 // the actual ET_REL artifacts, resolves their imports, invokes probe
 // rejection and unloads.
 fn e2e_wired_module_images() -> TestResult {
@@ -3524,6 +3525,18 @@ fn e2e_wired_module_images() -> TestResult {
             &[
                 (0x15b3, 0x1003, "mlx4-connectx3"),
                 (0x15b3, 0x1007, "mlx4-connectx3-pro"),
+            ][..],
+        ),
+        // The mlx5 PF rows of Linux `mlx5_core_pci_table` (no VFs).
+        (
+            "mlx5",
+            &[
+                (0x15b3, 0x1013, "mlx5-connectx4"),
+                (0x15b3, 0x1015, "mlx5-connectx4-lx"),
+                (0x15b3, 0x1017, "mlx5-connectx5"),
+                (0x15b3, 0x1019, "mlx5-connectx5-ex"),
+                (0x15b3, 0x101b, "mlx5-connectx6"),
+                (0x15b3, 0x101d, "mlx5-connectx6-dx"),
             ][..],
         ),
         // Linux forcedeth `pci_tbl`, every row under one name.
@@ -3820,3 +3833,199 @@ fn e2e_module_carrier_ownership() -> TestResult {
     }
 }
 kernel_test_in!("modules/e2e/wired", e2e_module_carrier_ownership);
+
+// ── LED trigger modules (`modules/e2e/leds`) ────────────────────────
+
+/// Load the staged LED trigger module `stem` and return it, or the
+/// reason it could not be loaded.
+fn load_ledtrig_fixture(stem: &str) -> Result<alloc::sync::Arc<crate::Module>, TestResult> {
+    let Some(initramfs) = narf_initramfs::staged() else {
+        return Err(TestResult::Skip("kernel booted without a test initramfs"));
+    };
+    let path = format!("lib/modules/test-fixtures/{stem}.ko.lz4");
+    let Some((_, staged)) = initramfs.iter_files().find(|(name, _)| *name == path) else {
+        return Err(TestResult::Fail(
+            "LED trigger module fixture absent from staged initramfs",
+        ));
+    };
+    fresh_state(0);
+    narf_drivers_leds::__reset_all_for_test();
+    let abi = crate::symbols::compute_abi_hash();
+    crate::symbols::set_kernel_abi(abi);
+    let Some(image) = stamp_fixture_abi(staged, abi) else {
+        return Err(TestResult::Fail(
+            "LED trigger module has no ABI placeholder",
+        ));
+    };
+    sys_init_module_with_params(&image, "")
+        .map_err(|_| TestResult::Fail("LED trigger module failed to load or run init"))
+}
+
+/// Register a 0..=255 test LED and install trigger `trigger` on it.
+fn ledtrig_test_led(
+    name: &str,
+    trigger: &str,
+) -> Option<alloc::sync::Arc<dyn narf_drivers_leds::LedDevice>> {
+    let led: alloc::sync::Arc<dyn narf_drivers_leds::LedDevice> =
+        alloc::sync::Arc::new(narf_drivers_leds::SimpleLed::brightness_led(name));
+    narf_drivers_leds::class::register_led(led.clone());
+    let t = narf_drivers_leds::triggers::trigger_from_name(trigger)?;
+    narf_drivers_leds::triggers::install_trigger(&led, t);
+    Some(led)
+}
+
+/// Unload `module` and check the LEDs fell back to no trigger and the
+/// trigger names left the registry.
+fn unload_ledtrig(
+    module: alloc::sync::Arc<crate::Module>,
+    name: &str,
+    leds: &[&alloc::sync::Arc<dyn narf_drivers_leds::LedDevice>],
+    triggers: &[&str],
+) -> Option<&'static str> {
+    drop(module);
+    if sys_delete_module(name).is_err() {
+        narf_drivers_leds::__reset_all_for_test();
+        return Some("could not unload the LED trigger module");
+    }
+    let reverted = leds
+        .iter()
+        .all(|l| l.current_trigger() == narf_drivers_leds::triggers::Trigger::None);
+    let gone = triggers
+        .iter()
+        .all(|t| narf_drivers_leds::triggers::trigger_from_name(t).is_none());
+    narf_drivers_leds::__reset_all_for_test();
+    if !reverted {
+        return Some("unload left a LED on a trigger the module owned");
+    }
+    if !gone {
+        return Some("unload left a module trigger registered");
+    }
+    None
+}
+
+/// `ledtrig-pattern.ko`: the `pattern` trigger plays a per-LED pattern
+/// read back over the KABI, refuses malformed values, and unload
+/// reverts the LED.
+fn e2e_ledtrig_pattern_module() -> TestResult {
+    use narf_drivers_leds::triggers::{set_trigger_param, tick, trigger_param};
+    let module = match load_ledtrig_fixture("ledtrig_pattern") {
+        Ok(m) => m,
+        Err(r) => return r,
+    };
+    let (Some(a), Some(b)) = (
+        ledtrig_test_led("e2e::pattern-a", "pattern"),
+        ledtrig_test_led("e2e::pattern-b", "pattern"),
+    ) else {
+        let _ = unload_ledtrig(module, "ledtrig-pattern", &[], &[]);
+        return TestResult::Fail("pattern trigger did not register");
+    };
+    let defaults = trigger_param("e2e::pattern-a", "repeat").as_deref() == Some("-1");
+    // Long steps so the background tick cannot move the level.
+    let stored = set_trigger_param("e2e::pattern-a", "pattern", "200 100000 200 0").is_ok()
+        && set_trigger_param("e2e::pattern-b", "pattern", "40 100000 40 0").is_ok();
+    let refused = set_trigger_param("e2e::pattern-a", "pattern", "255") == Err(-22)
+        && set_trigger_param("e2e::pattern-a", "repeat", "0") == Err(-22);
+    tick();
+    let levels = a.brightness() == 200 && b.brightness() == 40;
+    if let Some(why) = unload_ledtrig(module, "ledtrig-pattern", &[&a, &b], &["pattern"]) {
+        return TestResult::Fail(why);
+    }
+    if !defaults {
+        return TestResult::Fail("pattern trigger did not seed repeat=-1");
+    }
+    if !stored || !refused {
+        return TestResult::Fail("pattern trigger validator did not match Linux's stores");
+    }
+    if !levels {
+        return TestResult::Fail("pattern trigger did not play each LED's own pattern");
+    }
+    TestResult::Pass
+}
+kernel_test_in!("modules/e2e/leds", e2e_ledtrig_pattern_module);
+
+/// `ledtrig-transient.ko`: dark until activated, then the chosen state
+/// for `duration`.
+fn e2e_ledtrig_transient_module() -> TestResult {
+    use narf_drivers_leds::triggers::{set_trigger_param, tick};
+    let module = match load_ledtrig_fixture("ledtrig_transient") {
+        Ok(m) => m,
+        Err(r) => return r,
+    };
+    let Some(led) = ledtrig_test_led("e2e::transient", "transient") else {
+        let _ = unload_ledtrig(module, "ledtrig-transient", &[], &[]);
+        return TestResult::Fail("transient trigger did not register");
+    };
+    tick();
+    let idle_dark = led.brightness() == 0;
+    let stored = set_trigger_param("e2e::transient", "state", "1").is_ok()
+        && set_trigger_param("e2e::transient", "duration", "100000").is_ok()
+        && set_trigger_param("e2e::transient", "activate", "1").is_ok();
+    let refused = set_trigger_param("e2e::transient", "state", "2") == Err(-22);
+    tick();
+    let lit = led.brightness() == 255;
+    if let Some(why) = unload_ledtrig(module, "ledtrig-transient", &[&led], &["transient"]) {
+        return TestResult::Fail(why);
+    }
+    if !idle_dark {
+        return TestResult::Fail("transient trigger lit the LED before activation");
+    }
+    if !stored || !refused {
+        return TestResult::Fail("transient trigger attribute stores are wrong");
+    }
+    if !lit {
+        return TestResult::Fail("transient trigger did not hold the state once activated");
+    }
+    TestResult::Pass
+}
+kernel_test_in!("modules/e2e/leds", e2e_ledtrig_transient_module);
+
+/// `ledtrig-narf.ko`: all five NARF triggers register from one module,
+/// drive their LEDs, validate their attributes, and leave on unload.
+fn e2e_ledtrig_narf_module() -> TestResult {
+    use narf_drivers_leds::triggers::{set_trigger_param, tick, trigger_param};
+    const TRIGGERS: [&str; 5] = ["breathe", "candle", "morse", "pomodoro", "lighthouse"];
+    let module = match load_ledtrig_fixture("ledtrig_narf") {
+        Ok(m) => m,
+        Err(r) => return r,
+    };
+    let leds: Vec<_> = TRIGGERS
+        .iter()
+        .filter_map(|t| ledtrig_test_led(&format!("e2e::{t}"), t))
+        .collect();
+    if leds.len() != TRIGGERS.len() {
+        let _ = unload_ledtrig(module, "ledtrig-narf", &[], &TRIGGERS);
+        return TestResult::Fail("not every NARF trigger registered");
+    }
+    let defaults = trigger_param("e2e::morse", "message").as_deref() == Some("SOS")
+        && trigger_param("e2e::pomodoro", "minutes").as_deref() == Some("25");
+    let stored = set_trigger_param("e2e::breathe", "period", "60000").is_ok()
+        && set_trigger_param("e2e::candle", "depth", "0").is_ok()
+        && set_trigger_param("e2e::morse", "message", "e").is_ok()
+        && set_trigger_param("e2e::morse", "unit", "2000").is_ok()
+        && set_trigger_param("e2e::lighthouse", "period", "60000").is_ok();
+    let refused = set_trigger_param("e2e::morse", "unit", "50") == Err(-22)
+        && set_trigger_param("e2e::morse", "message", "{}") == Err(-22)
+        && set_trigger_param("e2e::pomodoro", "minutes", "0") == Err(-22)
+        && set_trigger_param("e2e::lighthouse", "period", "10") == Err(-22);
+    tick();
+    let b = |i: usize| leds[i].brightness();
+    // breathe starts dark, a still candle burns full, "E" opens with a
+    // 2 s dot, a fresh pomodoro is full, and a slow lighthouse beam has
+    // barely begun to rise from its glow.
+    let levels = b(0) < 8 && b(1) == 255 && b(2) == 255 && b(3) >= 250 && b(4) < 64;
+    let refs: Vec<_> = leds.iter().collect();
+    if let Some(why) = unload_ledtrig(module, "ledtrig-narf", &refs, &TRIGGERS) {
+        return TestResult::Fail(why);
+    }
+    if !defaults {
+        return TestResult::Fail("NARF triggers did not seed their defaults");
+    }
+    if !stored || !refused {
+        return TestResult::Fail("NARF trigger validators accept or refuse the wrong values");
+    }
+    if !levels {
+        return TestResult::Fail("NARF triggers did not drive their LEDs");
+    }
+    TestResult::Pass
+}
+kernel_test_in!("modules/e2e/leds", e2e_ledtrig_narf_module);
