@@ -754,3 +754,164 @@ pub const CONFIG_OPT_MTU: u8 = 0x01;
 pub fn config_option_mtu(mtu: u16) -> [u8; 4] {
     [CONFIG_OPT_MTU, 2, (mtu & 0xFF) as u8, (mtu >> 8) as u8]
 }
+
+// ── BR/EDR channel configuration (§4.4, §4.5, §5) ──────────────────
+
+/// Default BR/EDR signalling MTU a peer assumes when the MTU option
+/// is absent (§5.1).
+pub const BREDR_DEFAULT_MTU: u16 = 672;
+/// Smallest MTU a BR/EDR channel may configure (§5.1).
+pub const BREDR_MIN_MTU: u16 = 48;
+/// The MTU this host advertises for every BR/EDR dynamic channel it
+/// receives on. 1691 is the BNEP minimum (BNEP §2.2), so PAN, RFCOMM,
+/// SDP and socket channels all share one inbound size.
+pub const BREDR_LOCAL_MTU: u16 = 1691;
+
+/// Flush Timeout option (§5.2).
+pub const CONFIG_OPT_FLUSH_TIMEOUT: u8 = 0x02;
+/// Quality of Service option (§5.3).
+pub const CONFIG_OPT_QOS: u8 = 0x03;
+/// Retransmission and Flow Control option (§5.4).
+pub const CONFIG_OPT_RFC: u8 = 0x04;
+/// Frame Check Sequence option (§5.5).
+pub const CONFIG_OPT_FCS: u8 = 0x05;
+/// Extended Flow Specification option (§5.6).
+pub const CONFIG_OPT_EFS: u8 = 0x06;
+/// Extended Window Size option (§5.7).
+pub const CONFIG_OPT_EWS: u8 = 0x07;
+/// Option-type bit 7: a hint the receiver may skip (§5).
+pub const CONFIG_OPT_HINT: u8 = 0x80;
+
+/// Configure Response results (§4.5, table 4.9).
+pub const CONFIG_RESULT_SUCCESS: u16 = 0x0000;
+pub const CONFIG_RESULT_UNACCEPTABLE: u16 = 0x0001;
+pub const CONFIG_RESULT_REJECTED: u16 = 0x0002;
+pub const CONFIG_RESULT_UNKNOWN_OPTIONS: u16 = 0x0003;
+pub const CONFIG_RESULT_PENDING: u16 = 0x0004;
+
+/// Basic L2CAP mode in the Retransmission and Flow Control option.
+pub const MODE_BASIC: u8 = 0x00;
+
+/// The answer to one peer Configure Request.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ConfigVerdict {
+    /// §4.5 result code.
+    pub result: u16,
+    /// Options carried in the Configure Response (the unknown types,
+    /// or the acceptable values for refused ones).
+    pub options: Vec<u8>,
+    /// The peer's receive MTU when the request carried one. This is
+    /// the largest SDU this host may send on the channel.
+    pub peer_mtu: Option<u16>,
+}
+
+/// Evaluate the options of a peer Configure Request against what this
+/// host supports: Basic mode only, MTU at least [`BREDR_MIN_MTU`].
+/// Flush timeout, QoS and FCS are accepted as given (they constrain
+/// only the sender in Basic mode); EFS and EWS only make sense with
+/// enhanced modes and are refused through the mode. Unknown non-hint
+/// options are listed back with result Unknown Options (§5); unknown
+/// hints are skipped. A malformed option list is Rejected.
+pub fn evaluate_config_request(options: &[u8]) -> ConfigVerdict {
+    let mut unknown = Vec::new();
+    let mut unacceptable = Vec::new();
+    let mut peer_mtu = None;
+    let mut i = 0usize;
+    while i < options.len() {
+        if i + 2 > options.len() {
+            return ConfigVerdict {
+                result: CONFIG_RESULT_REJECTED,
+                options: Vec::new(),
+                peer_mtu: None,
+            };
+        }
+        let ty = options[i];
+        let len = options[i + 1] as usize;
+        let Some(value) = options.get(i + 2..i + 2 + len) else {
+            return ConfigVerdict {
+                result: CONFIG_RESULT_REJECTED,
+                options: Vec::new(),
+                peer_mtu: None,
+            };
+        };
+        match ty & !CONFIG_OPT_HINT {
+            CONFIG_OPT_MTU if len == 2 => {
+                let mtu = u16::from_le_bytes([value[0], value[1]]);
+                if mtu < BREDR_MIN_MTU {
+                    unacceptable.extend_from_slice(&config_option_mtu(BREDR_MIN_MTU));
+                } else {
+                    peer_mtu = Some(mtu);
+                }
+            }
+            CONFIG_OPT_FLUSH_TIMEOUT if len == 2 => {}
+            CONFIG_OPT_QOS if len == 22 => {}
+            CONFIG_OPT_FCS if len == 1 => {}
+            CONFIG_OPT_RFC if len == 9 => {
+                if value[0] != MODE_BASIC {
+                    // Counter-propose Basic mode with zeroed fields.
+                    unacceptable.extend_from_slice(&[CONFIG_OPT_RFC, 9, MODE_BASIC]);
+                    unacceptable.extend_from_slice(&[0u8; 8]);
+                }
+            }
+            CONFIG_OPT_MTU
+            | CONFIG_OPT_FLUSH_TIMEOUT
+            | CONFIG_OPT_QOS
+            | CONFIG_OPT_FCS
+            | CONFIG_OPT_RFC => {
+                // A known option with the wrong length is malformed.
+                return ConfigVerdict {
+                    result: CONFIG_RESULT_REJECTED,
+                    options: Vec::new(),
+                    peer_mtu: None,
+                };
+            }
+            _ if ty & CONFIG_OPT_HINT != 0 => {}
+            // EFS/EWS (enhanced modes only) and anything newer.
+            _ => unknown.push(ty),
+        }
+        i += 2 + len;
+    }
+    if !unknown.is_empty() {
+        return ConfigVerdict {
+            result: CONFIG_RESULT_UNKNOWN_OPTIONS,
+            options: unknown,
+            peer_mtu: None,
+        };
+    }
+    if !unacceptable.is_empty() {
+        return ConfigVerdict {
+            result: CONFIG_RESULT_UNACCEPTABLE,
+            options: unacceptable,
+            peer_mtu: None,
+        };
+    }
+    ConfigVerdict {
+        result: CONFIG_RESULT_SUCCESS,
+        options: Vec::new(),
+        peer_mtu,
+    }
+}
+
+/// Build a Configure Response (§4.5): Source_CID (2 LE) + Flags
+/// (2 LE) + Result (2 LE) + options. `source_cid` is the CID the
+/// request named, i.e. the responder's own CID as the requester
+/// knows it.
+pub fn build_configure_response(
+    identifier: u8,
+    source_cid: u16,
+    continuation: bool,
+    result: u16,
+    options: &[u8],
+) -> SignallingCommand {
+    let flags: u16 = if continuation { 1 } else { 0 };
+    let mut data = Vec::with_capacity(6 + options.len());
+    data.extend_from_slice(&source_cid.to_le_bytes());
+    data.extend_from_slice(&flags.to_le_bytes());
+    data.extend_from_slice(&result.to_le_bytes());
+    data.extend_from_slice(options);
+    SignallingCommand {
+        code: SignallingCode::ConfigureResponse as u8,
+        identifier,
+        data,
+    }
+}

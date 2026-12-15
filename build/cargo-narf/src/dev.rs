@@ -5327,6 +5327,7 @@ const COMPRESSED_DRIVER_MODULE_FIXTURES: &[(&str, &str, &str)] = &[
     ("narf-drivers-net-mlx4", "mlx4", "ConnectX-3 module"),
     ("narf-drivers-net-forcedeth", "forcedeth", "nForce module"),
     ("narf-drivers-net-rtl8139", "rtl8139", "RTL8139 module"),
+    ("narf-drivers-net-atheros", "atheros", "atl1c module"),
     ("narf-drivers-net-tg3", "tg3", "Tigon3 module"),
     ("narf-drivers-net-vmxnet3", "vmxnet3", "vmxnet3 module"),
     // The whole Atlantic driver (AQC1xx) over the KABI.
@@ -5381,6 +5382,7 @@ const DRIVER_MODULE_FIXTURE_TESTS: &[(&str, &[&str])] = &[
     ("narf-drivers-net-mlx4", &["modules/e2e/wired"]),
     ("narf-drivers-net-forcedeth", &["modules/e2e/wired"]),
     ("narf-drivers-net-rtl8139", &["modules/e2e/wired"]),
+    ("narf-drivers-net-atheros", &["modules/e2e/wired"]),
     ("narf-drivers-net-tg3", &["modules/e2e/wired"]),
     ("narf-drivers-net-vmxnet3", &["modules/e2e/wired"]),
     ("narf-drivers-net-aqc1xx", &["modules/e2e/aqc1xx"]),
@@ -6121,12 +6123,12 @@ mod narf_versions_tests {
 
     #[test]
     fn kernel_abi_hash_matches_golden() {
-        // Golden value after adding the Intel NPU accel DMA exports. The hash folds the whole
+        // Golden value after adding the LED trigger-attribute exports. The hash folds the whole
         // `kernel_abi!` table, so any export add/remove/signature change
         // moves it — update this in the same PR as the KABI change.
         assert_eq!(
             kernel_abi_hash_from_source(&workspace_root()).unwrap(),
-            0xee8a_4908
+            0xb160_669a
         );
     }
 

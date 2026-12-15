@@ -558,6 +558,9 @@ kernel_test_in!("filesystem/cgroupfs", smoke_cgroup_base_cpu_stat);
 
 #[cfg(feature = "cgroup-psi")]
 fn smoke_cgroup_pressure_toggle() -> TestResult {
+    if !narf_scheduler::psi::enabled() {
+        return TestResult::Skip("PSI accounting is switched off (psi=0)");
+    }
     let root = root_dir();
     let name = "t_press";
     let child = match poll_once(root.mkdir(name)) {
@@ -855,6 +858,9 @@ kernel_test_in!("filesystem/cgroupfs", smoke_cgroup_misc);
 
 #[cfg(feature = "cgroup-psi")]
 fn smoke_cgroup_psi() -> TestResult {
+    if !narf_scheduler::psi::enabled() {
+        return TestResult::Skip("PSI accounting is switched off (psi=0)");
+    }
     let root = root_dir();
     let cg = match poll_once(root.mkdir("t_psi")) {
         Some(Ok(c)) => c,
@@ -2422,6 +2428,9 @@ kernel_test_in!(
 // v2 wire format userspace parsers expect.
 #[cfg(feature = "cgroup-psi")]
 fn smoke_cgroup_psi_shape_all_axes() -> TestResult {
+    if !narf_scheduler::psi::enabled() {
+        return TestResult::Skip("PSI accounting is switched off (psi=0)");
+    }
     let root = root_dir();
     let cg = match poll_once(root.mkdir("t_psi_shape")) {
         Some(Ok(c)) => c,
@@ -2451,6 +2460,144 @@ fn smoke_cgroup_psi_shape_all_axes() -> TestResult {
 }
 #[cfg(feature = "cgroup-psi")]
 kernel_test_in!("filesystem/cgroupfs", smoke_cgroup_psi_shape_all_axes);
+
+// ── psi: a member's stall shows in its cgroup and every ancestor ─────
+
+/// The `total=` of the `tag` line of a pressure file.
+#[cfg(feature = "cgroup-psi")]
+fn psi_total(body: &str, tag: &str) -> Option<u64> {
+    body.lines()
+        .find(|l| l.starts_with(tag))?
+        .split_whitespace()
+        .find_map(|t| t.strip_prefix("total="))?
+        .parse()
+        .ok()
+}
+
+/// A process placed in a nested cgroup has its memory stall counted in
+/// that cgroup's and its parent's `memory.pressure`, and not in a sibling's.
+#[cfg(feature = "cgroup-psi")]
+fn smoke_cgroup_psi_member_stall_counts() -> TestResult {
+    if !narf_scheduler::psi::enabled() {
+        return TestResult::Skip("PSI accounting is switched off (psi=0)");
+    }
+    use crate::cgroupfs::attach_by_path;
+    use narf_scheduler::psi::{set_process_groups, PsiTask};
+    let root = root_dir();
+    let Some(Ok(parent)) = poll_once(root.mkdir("t_psi_p")) else {
+        return TestResult::Fail("mkdir t_psi_p failed");
+    };
+    let (Some(Ok(child)), Some(Ok(sibling))) = (
+        poll_once(parent.mkdir("t_psi_c")),
+        poll_once(parent.mkdir("t_psi_s")),
+    ) else {
+        let _ = poll_once(root.rmdir("t_psi_p"));
+        return TestResult::Fail("mkdir under t_psi_p failed");
+    };
+    let pid: u64 = 3_300_000_090;
+    let placed = attach_by_path("/t_psi_p/t_psi_c", pid).is_ok();
+
+    // 20 ms reclaiming on the CPU, as `park_until_reclaim` would count it.
+    let task = PsiTask::new();
+    task.__test_bind(pid);
+    task.__test_arrive(0);
+    task.__test_memstall(true);
+    let end = narf_time::monotonic_ns() + 20_000_000;
+    while narf_time::monotonic_ns() < end {
+        core::hint::spin_loop();
+    }
+    task.__test_memstall(false);
+
+    let mem = |d: &Arc<dyn DirOps>| read_attr(d, "memory.pressure").unwrap_or_default();
+    let (c, p, s) = (mem(&child), mem(&parent), mem(&sibling));
+    task.__test_exit();
+    task_exited(pid);
+    set_process_groups(pid, None);
+    let _ = poll_once(parent.rmdir("t_psi_c"));
+    let _ = poll_once(parent.rmdir("t_psi_s"));
+    let _ = poll_once(root.rmdir("t_psi_p"));
+
+    let counted = |b: &str| {
+        let some = psi_total(b, "some").unwrap_or(0);
+        let full = psi_total(b, "full").unwrap_or(0);
+        (15_000..=200_000).contains(&some) && (15_000..=200_000).contains(&full)
+    };
+    if !placed {
+        TestResult::Fail("attach to t_psi_p/t_psi_c failed")
+    } else if !counted(&c) {
+        TestResult::Fail("a member's 20 ms memstall is not in its cgroup's memory.pressure")
+    } else if !counted(&p) {
+        TestResult::Fail("a member's 20 ms memstall is not in the parent's memory.pressure")
+    } else if psi_total(&s, "some") != Some(0) {
+        TestResult::Fail("a sibling cgroup counted another cgroup's stall")
+    } else {
+        TestResult::Pass
+    }
+}
+#[cfg(feature = "cgroup-psi")]
+kernel_test_in!("filesystem/cgroupfs", smoke_cgroup_psi_member_stall_counts);
+
+/// `cgroup.pressure` 0 hides a cgroup's pressure files and stops counting
+/// its members' stalls there, while its parent still counts them; 1 brings
+/// the files back.
+#[cfg(feature = "cgroup-psi")]
+fn smoke_cgroup_pressure_off_stops_accounting() -> TestResult {
+    if !narf_scheduler::psi::enabled() {
+        return TestResult::Skip("PSI accounting is switched off (psi=0)");
+    }
+    use crate::cgroupfs::attach_by_path;
+    use narf_scheduler::psi::{set_process_groups, PsiTask};
+    let root = root_dir();
+    let Some(Ok(parent)) = poll_once(root.mkdir("t_psi_off_p")) else {
+        return TestResult::Fail("mkdir t_psi_off_p failed");
+    };
+    let Some(Ok(child)) = poll_once(parent.mkdir("t_psi_off_c")) else {
+        let _ = poll_once(root.rmdir("t_psi_off_p"));
+        return TestResult::Fail("mkdir t_psi_off_c failed");
+    };
+    let pid: u64 = 3_300_000_091;
+    let placed = attach_by_path("/t_psi_off_p/t_psi_off_c", pid).is_ok();
+    let off = write_attr(&child, "cgroup.pressure", b"0").is_ok();
+    let hidden = child.lookup("memory.pressure").is_none()
+        && !enumerate_has(&child, "memory.pressure", FileType::File);
+
+    let task = PsiTask::new();
+    task.__test_bind(pid);
+    task.__test_arrive(0);
+    task.__test_memstall(true);
+    let end = narf_time::monotonic_ns() + 20_000_000;
+    while narf_time::monotonic_ns() < end {
+        core::hint::spin_loop();
+    }
+    task.__test_memstall(false);
+
+    let on = write_attr(&child, "cgroup.pressure", b"1").is_ok();
+    let mem = |d: &Arc<dyn DirOps>| read_attr(d, "memory.pressure").unwrap_or_default();
+    let (c, p) = (mem(&child), mem(&parent));
+    task.__test_exit();
+    task_exited(pid);
+    set_process_groups(pid, None);
+    let _ = poll_once(parent.rmdir("t_psi_off_c"));
+    let _ = poll_once(root.rmdir("t_psi_off_p"));
+
+    let parent_total = psi_total(&p, "some").unwrap_or(0);
+    if !placed || !off || !on {
+        TestResult::Fail("setting up the cgroup.pressure toggle failed")
+    } else if !hidden {
+        TestResult::Fail("cgroup.pressure 0 left memory.pressure visible")
+    } else if psi_total(&c, "some") != Some(0) {
+        TestResult::Fail("a stall counted in a cgroup with cgroup.pressure 0")
+    } else if !(15_000..=200_000).contains(&parent_total) {
+        TestResult::Fail("the parent stopped counting under a child's cgroup.pressure 0")
+    } else {
+        TestResult::Pass
+    }
+}
+#[cfg(feature = "cgroup-psi")]
+kernel_test_in!(
+    "filesystem/cgroupfs",
+    smoke_cgroup_pressure_off_stops_accounting
+);
 
 // ── core: cgroup.type default + domain→threaded transition ──────────
 //
@@ -3640,6 +3787,258 @@ kernel_test_in!(
     "filesystem/cgroupfs/memcg",
     smoke_memcg_uncharge_follows_the_page
 );
+
+/// Value of `key` in a `memory.stat`-shaped block; `None` if absent.
+#[cfg(feature = "cgroup-memory")]
+fn stat_value(block: &str, key: &str) -> Option<u64> {
+    block.lines().find_map(|line| {
+        let (k, v) = line.split_once(' ')?;
+        (k == key).then(|| v.trim().parse().ok()).flatten()
+    })
+}
+
+/// Sum of the ` N<nid>=` values of `key` in `memory.numa_stat`, and how many
+/// nodes the line lists.
+#[cfg(feature = "cgroup-memory")]
+fn numa_stat_value(block: &str, key: &str) -> Option<(u64, usize)> {
+    let line = block
+        .lines()
+        .find(|line| line.split(' ').next() == Some(key))?;
+    let mut total = 0u64;
+    let mut nodes = 0usize;
+    for field in line.split(' ').skip(1) {
+        let (nid, value) = field.split_once('=')?;
+        nid.strip_prefix('N')?.parse::<usize>().ok()?;
+        total += value.parse::<u64>().ok()?;
+        nodes += 1;
+    }
+    Some((total, nodes))
+}
+
+/// `memory.stat` and `memory.numa_stat` split charged user pages the way
+/// Linux does: anonymous pages under `anon`, page-cache pages under `file`,
+/// tmpfs/shared-anonymous pages under both `file` and `shmem`. Each count is
+/// hierarchical, `numa_stat` sums to `stat` over the memory nodes, and every
+/// count returns to where it started once the pages are freed.
+#[cfg(feature = "cgroup-memory")]
+fn smoke_memcg_stat_splits_page_kinds() -> TestResult {
+    use alloc::vec::Vec;
+
+    use crate::cgroupfs::memory;
+    crate::cgroupfs::register_controller(Arc::new(memory::MemoryController));
+    with_root_controller("memory", "t_memcg_stat", |parent| {
+        if write_attr(parent, "cgroup.subtree_control", b"+memory").is_err() {
+            return TestResult::Fail("enable memory on stat parent failed");
+        }
+        let child = match poll_once(parent.mkdir("leaf")) {
+            Some(Ok(child)) => child,
+            _ => {
+                let _ = write_attr(parent, "cgroup.subtree_control", b"-memory");
+                return TestResult::Fail("mkdir stat leaf failed");
+            }
+        };
+        let pid: u64 = 4_200_000_121;
+        let cleanup = || {
+            task_exited(pid);
+            let _ = poll_once(parent.rmdir("leaf"));
+            let _ = write_attr(parent, "cgroup.subtree_control", b"-memory");
+        };
+        if attach_pid(&child, pid).is_err() {
+            cleanup();
+            return TestResult::Fail("attach stat pid failed");
+        }
+        let snapshot = |cg: &Arc<dyn DirOps>| -> Option<[u64; 4]> {
+            let stat = read_attr(cg, "memory.stat")?;
+            Some([
+                stat_value(&stat, "anon")?,
+                stat_value(&stat, "file")?,
+                stat_value(&stat, "shmem")?,
+                stat_value(&stat, "active_file")?,
+            ])
+        };
+        let (Some(child_base), Some(parent_base)) = (snapshot(&child), snapshot(parent)) else {
+            cleanup();
+            return TestResult::Fail("memory.stat lacks anon/file/shmem/active_file");
+        };
+        const ANON: usize = 4;
+        const FILE: usize = 3;
+        const SHMEM: usize = 2;
+        let result = with_test_pid_provider(|| {
+            set_test_pid(pid);
+            let mut anon = Vec::new();
+            let mut cache = Vec::new();
+            for _ in 0..ANON {
+                anon.push(narf_memory::frame::alloc_user_frame().map_err(|_| "user page refused")?);
+            }
+            for index in 0..FILE + SHMEM {
+                let frame =
+                    narf_memory::frame::alloc_frame().map_err(|_| "kernel frame refused")?;
+                let charged = if index < FILE {
+                    narf_memory::frame::charge_frame_to_current(frame, 0)
+                } else {
+                    narf_memory::frame::charge_shmem_frame_to_current(frame, 0)
+                };
+                if charged.is_err() {
+                    narf_memory::frame::free_frame(frame);
+                    return Err("page-cache charge refused");
+                }
+                cache.push(frame);
+            }
+            set_test_pid(0);
+            let page = 4096u64;
+            let grew = |base: [u64; 4]| {
+                [
+                    base[0] + ANON as u64 * page,
+                    base[1] + (FILE + SHMEM) as u64 * page,
+                    base[2] + SHMEM as u64 * page,
+                    base[3] + FILE as u64 * page,
+                ]
+            };
+            let held = (snapshot(&child), snapshot(parent));
+            let numa = read_attr(&child, "memory.numa_stat").unwrap_or_default();
+            let stat = read_attr(&child, "memory.stat").unwrap_or_default();
+            for frame in anon.iter().chain(cache.iter()) {
+                narf_memory::frame::free_frame(*frame);
+            }
+            if held.0 != Some(grew(child_base)) {
+                return Err("child memory.stat did not split anon, file and shmem");
+            }
+            if held.1 != Some(grew(parent_base)) {
+                return Err("parent memory.stat did not include the child's pages");
+            }
+            let nodes = narf_memory::hugetlb::memory_nodes().count_ones() as usize;
+            for key in ["anon", "file", "shmem"] {
+                match (numa_stat_value(&numa, key), stat_value(&stat, key)) {
+                    (Some((total, listed)), Some(value)) if total == value && listed == nodes => {}
+                    _ => return Err("memory.numa_stat does not sum to memory.stat per node"),
+                }
+            }
+            if !stat.starts_with("anon ")
+                || stat_value(&stat, "slab").is_none()
+                || stat_value(&stat, "pgfault").is_none()
+            {
+                return Err("memory.stat is not in Linux key order");
+            }
+            Ok(())
+        });
+        let after = (snapshot(&child), snapshot(parent));
+        cleanup();
+        if let Err(message) = result {
+            return TestResult::Fail(message);
+        }
+        if after != (Some(child_base), Some(parent_base)) {
+            return TestResult::Fail("freeing the pages did not return memory.stat to its base");
+        }
+        TestResult::Pass
+    })
+}
+#[cfg(feature = "cgroup-memory")]
+kernel_test_in!(
+    "filesystem/cgroupfs/memcg",
+    smoke_memcg_stat_splits_page_kinds
+);
+
+/// `memory.events` is hierarchical and `memory.events.local` is not: a
+/// `max` breach in a child counts in the child's local and hierarchical
+/// files and in the parent's hierarchical file only (Linux
+/// `memcg_memory_event`).
+#[cfg(feature = "cgroup-memory")]
+fn smoke_memcg_events_are_hierarchical() -> TestResult {
+    use crate::cgroupfs::memory;
+    crate::cgroupfs::register_controller(Arc::new(memory::MemoryController));
+    with_root_controller("memory", "t_memcg_events", |parent| {
+        if write_attr(parent, "cgroup.subtree_control", b"+memory").is_err() {
+            return TestResult::Fail("enable memory on events parent failed");
+        }
+        let child = match poll_once(parent.mkdir("leaf")) {
+            Some(Ok(child)) => child,
+            _ => {
+                let _ = write_attr(parent, "cgroup.subtree_control", b"-memory");
+                return TestResult::Fail("mkdir events leaf failed");
+            }
+        };
+        let pid: u64 = 4_200_000_122;
+        let cleanup = || {
+            task_exited(pid);
+            let _ = poll_once(parent.rmdir("leaf"));
+            let _ = write_attr(parent, "cgroup.subtree_control", b"-memory");
+        };
+        if attach_pid(&child, pid).is_err() || write_attr(&child, "memory.max", b"4096").is_err() {
+            cleanup();
+            return TestResult::Fail("configure events leaf failed");
+        }
+        let node = narf_memory::frame::local_node();
+        let _ = narf_memory::reclaim::take_reclaim_request(node);
+        let admitted = memory::charge_hook_for_test(pid, 8192);
+        let _ = narf_memory::reclaim::take_reclaim_request(node);
+        let max_of = |cg: &Arc<dyn DirOps>, file: &str| {
+            read_attr(cg, file).and_then(|block| stat_value(&block, "max"))
+        };
+        let counts = (
+            max_of(&child, "memory.events"),
+            max_of(&child, "memory.events.local"),
+            max_of(parent, "memory.events"),
+            max_of(parent, "memory.events.local"),
+        );
+        let swap_events = read_attr(&child, "memory.swap.events").unwrap_or_default();
+        cleanup();
+        if admitted {
+            return TestResult::Fail("over-limit charge was admitted");
+        }
+        if counts != (Some(1), Some(1), Some(1), Some(0)) {
+            return TestResult::Fail("memory.events is not hierarchical or .local is not local");
+        }
+        if swap_events != "high 0\nmax 0\nfail 0\n" {
+            return TestResult::Fail("memory.swap.events has the wrong shape");
+        }
+        TestResult::Pass
+    })
+}
+#[cfg(feature = "cgroup-memory")]
+kernel_test_in!(
+    "filesystem/cgroupfs/memcg",
+    smoke_memcg_events_are_hierarchical
+);
+
+/// The swap files Linux publishes on every non-root memory cgroup:
+/// `memory.swap.high` round-trips like `memory.swap.max`, `memory.swap.peak`
+/// reads a byte count, and none of them appears on the root.
+#[cfg(feature = "cgroup-memory")]
+fn smoke_memcg_swap_files() -> TestResult {
+    crate::cgroupfs::register_controller(Arc::new(crate::cgroupfs::memory::MemoryController));
+    let root = root_dir();
+    let result = with_root_controller("memory", "t_memcg_swap", |cg| {
+        if read_attr(cg, "memory.swap.high").as_deref() != Some("max\n") {
+            return TestResult::Fail("memory.swap.high does not start at max");
+        }
+        if write_attr(cg, "memory.swap.high", b"1048576").is_err()
+            || read_attr(cg, "memory.swap.high").as_deref() != Some("1048576\n")
+        {
+            return TestResult::Fail("memory.swap.high did not round-trip");
+        }
+        if write_attr(cg, "memory.swap.high", b"lots").is_ok() {
+            return TestResult::Fail("memory.swap.high accepted junk");
+        }
+        if read_attr(cg, "memory.swap.peak").as_deref() != Some("0\n") {
+            return TestResult::Fail("memory.swap.peak is not a byte count");
+        }
+        if read_attr(cg, "memory.numa_stat").is_none() {
+            return TestResult::Fail("memory.numa_stat is missing");
+        }
+        TestResult::Pass
+    });
+    if !matches!(result, TestResult::Pass) {
+        return result;
+    }
+    for file in ["memory.swap.high", "memory.swap.peak", "memory.swap.events"] {
+        if root.lookup(file).is_some() {
+            return TestResult::Fail("a swap file is shown on the root cgroup");
+        }
+    }
+    TestResult::Pass
+}
+#[cfg(feature = "cgroup-memory")]
+kernel_test_in!("filesystem/cgroupfs/memcg", smoke_memcg_swap_files);
 
 /// A cgroup removed while pages are still charged to it stays accountable:
 /// freeing those pages later returns the parent to its baseline, and the

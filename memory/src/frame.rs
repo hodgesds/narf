@@ -2306,7 +2306,17 @@ pub fn user_charged_bytes() -> u64 {
 /// No-op without the `cgroup` feature.
 pub fn transfer_frame_memcg(old: PhysAddr, new: PhysAddr) {
     #[cfg(feature = "cgroup")]
-    cow::transfer_frame_memcg(old, new);
+    {
+        // Migration moves one base page; a move across nodes moves its count
+        // in `memory.numa_stat` with it.
+        let (id, kind) =
+            crate::cgroup_charge::decode_frame_memcg(cow::transfer_frame_memcg(old, new));
+        let (from, to) = (phys_to_node(old.raw()), phys_to_node(new.raw()));
+        if id != 0 && from != to {
+            crate::cgroup_charge::page_stat(id, from, kind, -(PAGE_SIZE as i64));
+            crate::cgroup_charge::page_stat(id, to, kind, PAGE_SIZE as i64);
+        }
+    }
     #[cfg(not(feature = "cgroup"))]
     let _ = (old, new);
 }
@@ -2366,7 +2376,12 @@ fn charge_user_alloc(
 fn commit_user_charge(charge: UserCharge, result: &Result<PhysFrame, FrameAllocError>, bytes: u64) {
     #[cfg(feature = "cgroup")]
     match result {
-        Ok(frame) => cow::set_frame_memcg(frame.start_address(), charge.0),
+        Ok(frame) => record_frame_charge(
+            frame.start_address(),
+            charge.0,
+            crate::cgroup_charge::MemcgPageKind::Anon,
+            bytes,
+        ),
         Err(_) => crate::cgroup_charge::uncharge_memcg(charge.0, bytes),
     }
     #[cfg(not(feature = "cgroup"))]
@@ -2383,15 +2398,51 @@ fn commit_user_charge(charge: UserCharge, result: &Result<PhysFrame, FrameAllocE
 /// no memory cgroup, and kernel threads, charge nothing. No-op without the
 /// `cgroup` feature.
 pub fn charge_frame_to_current(frame: PhysFrame, order: u8) -> Result<(), FrameAllocError> {
+    charge_frame_to_current_as(frame, order, false)
+}
+
+/// [`charge_frame_to_current`] for a tmpfs or shared-anonymous page, which
+/// `memory.stat` counts under both `file` and `shmem` (Linux `NR_SHMEM`).
+pub fn charge_shmem_frame_to_current(frame: PhysFrame, order: u8) -> Result<(), FrameAllocError> {
+    charge_frame_to_current_as(frame, order, true)
+}
+
+fn charge_frame_to_current_as(
+    frame: PhysFrame,
+    order: u8,
+    shmem: bool,
+) -> Result<(), FrameAllocError> {
     #[cfg(feature = "cgroup")]
     {
+        use crate::cgroup_charge::MemcgPageKind;
         let bytes = PAGE_SIZE << order;
         let charge = charge_user_alloc(AllocContext::User, current_cpu_node(), bytes)?;
-        cow::set_frame_memcg(frame.start_address(), charge.0);
+        let kind = if shmem {
+            MemcgPageKind::Shmem
+        } else {
+            MemcgPageKind::File
+        };
+        record_frame_charge(frame.start_address(), charge.0, kind, bytes);
     }
     #[cfg(not(feature = "cgroup"))]
-    let _ = (frame, order);
+    let _ = (frame, order, shmem);
     Ok(())
+}
+
+/// Record on `head` that its `bytes` block is charged to memory cgroup `id`
+/// as a page of `kind`, and count it on the block's node.
+#[cfg(feature = "cgroup")]
+fn record_frame_charge(
+    head: PhysAddr,
+    id: u32,
+    kind: crate::cgroup_charge::MemcgPageKind,
+    bytes: u64,
+) {
+    if id == 0 {
+        return;
+    }
+    cow::set_frame_memcg(head, crate::cgroup_charge::encode_frame_memcg(id, kind));
+    crate::cgroup_charge::page_stat(id, phys_to_node(head.raw()), kind, bytes as i64);
 }
 
 /// Return the memory-cgroup charge recorded on `head` for a `bytes` block
@@ -2399,7 +2450,13 @@ pub fn charge_frame_to_current(frame: PhysFrame, order: u8) -> Result<(), FrameA
 #[inline]
 fn uncharge_freed_block(head: PhysAddr, bytes: u64) {
     #[cfg(feature = "cgroup")]
-    crate::cgroup_charge::uncharge_memcg(cow::take_frame_memcg(head), bytes);
+    {
+        let (id, kind) = crate::cgroup_charge::decode_frame_memcg(cow::take_frame_memcg(head));
+        if id != 0 {
+            crate::cgroup_charge::page_stat(id, phys_to_node(head.raw()), kind, -(bytes as i64));
+            crate::cgroup_charge::uncharge_memcg(id, bytes);
+        }
+    }
     #[cfg(not(feature = "cgroup"))]
     let _ = (head, bytes);
 }
@@ -5347,6 +5404,11 @@ pub mod cow {
     /// The memory cgroup `phys` is charged to, without changing it; 0 if none.
     #[cfg(feature = "cgroup")]
     pub fn frame_memcg(phys: PhysAddr) -> u32 {
+        crate::cgroup_charge::decode_frame_memcg(frame_memcg_word(phys)).0
+    }
+
+    #[cfg(feature = "cgroup")]
+    fn frame_memcg_word(phys: PhysAddr) -> u32 {
         if let Some(word) = memcg_word(phys.raw()) {
             return word.load(Ordering::Acquire);
         }
@@ -5361,9 +5423,10 @@ pub mod cow {
     /// `mem_cgroup_migrate`). The new frame inherits the old one's cgroup and
     /// the old frame's final free then uncharges nothing.
     #[cfg(feature = "cgroup")]
-    pub(crate) fn transfer_frame_memcg(old: PhysAddr, new: PhysAddr) {
-        let id = take_frame_memcg(old);
-        set_frame_memcg(new, id);
+    pub(crate) fn transfer_frame_memcg(old: PhysAddr, new: PhysAddr) -> u32 {
+        let word = take_frame_memcg(old);
+        set_frame_memcg(new, word);
+        word
     }
 
     /// Allocate the per-frame memcg words for `frames` boot frames. Same

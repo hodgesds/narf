@@ -1176,6 +1176,47 @@ The two sets partition the built-in match table; the
 none is in neither. The x86_64 release kernel selects the feature and
 `packaging/release-modules.toml` autoloads `ixgbe.ko`.
 
+### Wired module bring-up (atl1c)
+
+`narf-drivers-net-atheros` exposes `register() -> i32` and, under
+`--no-default-features --features module`, compiles
+`src/module_probe.rs` over `drivers/net/module_platform.rs`; the built-in
+`atheros.rs` path is unchanged. The facade feature `atheros-module-only`
+suppresses the built-in PCI registration. The module follows Linux
+`atl1c_main.c`/`atl1c_hw.c`: it claims the six rows of `atl1c_pci_tbl`
+(vendor 0x1969: L1C, L2C, L2C_B, L2C_B2, L1D, L1D_2_0, the last also
+covering the multi-queue `athr_mt` part, run single-queue) under the
+match name `atl1c`, maps BAR0, and brings the chip up in Linux probe
+order: `atl1c_reset_pcie` (WoL cleared, `atl1c_pcie_patch`, ASPM L0s/L1
+off), `atl1c_phy_reset` (GPHY reset, debug-port defaults, link
+interrupt), `atl1c_reset_mac`, `atl1c_phy_init` (all modes advertised,
+autonegotiation restarted) and the station address (BIOS-loaded, then a
+TWSI EEPROM/OTP reload, then a random locally administered address).
+The PCI-command, AER and L2CB v2.1 configuration-space fix-ups Linux
+makes stay with the kernel, and the DMA read block honours the BIOS
+Max_Read_Request_Size instead of raising it. One coherent block holds
+the TPD (two, the high-priority one unused), RFD and RRD rings, 128
+entries each, and every RX/TX slot owns a 2 KiB copy buffer; all of it
+is allocated with a 32-bit DMA mask because atl1c has one shared
+high-address register per direction. `atl1c_configure` programs the
+rings, moderation, TXQ/RXQ/DMA control and all-multicast with VLAN
+stripping off. The MAC is started only once the PHY reports a resolved
+link, at that speed and duplex; a link loss resets the MAC and rebuilds
+the rings as `atl1c_check_link_status` does, and the PHY is re-read on
+its interrupt and at least once a second. Interrupts arrive through
+`narf_pci_intx_bind` with Linux's `ISR_DIS_INT` handshake; RX is masked
+while work remains and the budgeted poller finishes it, and without an
+INTx line the poller alone drives the device. `ISR_ERROR` causes and a
+TX ring stalled for 5 s rebuild the chip with TX admissions quiesced
+(`atl1c_common_task`). Unload disables interrupts, resets the MAC,
+restores the address, powers the PHY down, releases INTx and clears bus
+mastering; DMA retention is dropped only when the MAC and its queues are
+verifiably stopped. Checksum/TSO/VLAN offloads, multicast filter lists,
+jumbo frames, MSI, ASPM, WoL and PM are built-in only or not covered.
+Host KABI-model coverage is `src/module_tests.rs`; the
+`modules/e2e/wired` kernel smoke loads the real `.ko`, checks its six
+match rows and probe rejection, and unloads it.
+
 ### Wired module bring-up (tg3)
 
 `narf-drivers-net-tg3` exposes `register() -> i32` and, under

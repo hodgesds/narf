@@ -7,7 +7,8 @@
 //! The kernel-side implementation behind the `narf_register_acpi_driver`,
 //! `narf_aml_evaluate_method`, `narf_acpi_find_devices_by_hid`,
 //! `narf_acpi_register_notify_handler`, `narf_led_register`,
-//! `narf_led_register_trigger`, and `narf_led_audio_mic_muted` exports
+//! `narf_led_register_trigger`, `narf_led_register_trigger_attrs`,
+//! `narf_led_trigger_param`, and `narf_led_audio_mic_muted` exports
 //! (see `kabi.rs` — the exports themselves are thin validation +
 //! delegation; the registries and the module-text shims live here).
 //!
@@ -990,6 +991,76 @@ pub fn register_module_trigger(owner: u64, name: &str, compute: usize, cookie: u
         out
     });
     match narf_drivers_leds::triggers::register_module_trigger(name, closure) {
+        Ok(_handle) => {
+            let mut g = TRIGGER_OWNERS.lock();
+            if !g.iter().any(|(o, n)| *o == owner && n == name) {
+                g.push((owner, String::from(name)));
+            }
+            0
+        }
+        Err(errno) => errno,
+    }
+}
+
+/// Register a module trigger with per-LED attributes
+/// (`narf_led_register_trigger_attrs`): wrap `compute` and the
+/// optional `validate` in gate-crossing closures and hand them to the
+/// LED core with the attribute list (NUL- or newline-separated).
+pub fn register_module_trigger_attrs(
+    owner: u64,
+    name: &str,
+    attrs: &str,
+    compute: usize,
+    validate: usize,
+    cookie: u64,
+) -> i32 {
+    let attr_names: Vec<&str> = attrs
+        .split(['\0', '\n'])
+        .map(str::trim)
+        .filter(|a| !a.is_empty())
+        .collect();
+    let compute_fn: extern "C" fn(u64, u64, u32, u32) -> u32 =
+        // SAFETY: validated non-null by the caller; the module
+        // promises it stays mapped while registered.
+        unsafe { core::mem::transmute(compute) };
+    let closure: narf_drivers_leds::triggers::ModuleCompute = Arc::new(move |led, max, ticks| {
+        let elapsed_ms = ticks.wrapping_mul(narf_drivers_leds::triggers::TICK_MS);
+        let _guard = LedCallbackGuard::enter();
+        let mut out = 0u32;
+        let _ = call_module(owner, || {
+            out = compute_fn(cookie, led, max, elapsed_ms);
+            0
+        });
+        out
+    });
+    let validator: Option<narf_drivers_leds::triggers::ModuleValidate> = if validate == 0 {
+        None
+    } else {
+        let validate_fn: extern "C" fn(u64, *const u8, usize, *const u8, usize) -> i32 =
+            // SAFETY: non-null (checked); same promise as `compute`.
+            unsafe { core::mem::transmute(validate) };
+        Some(Arc::new(move |attr: &str, value: &str| {
+            let _guard = LedCallbackGuard::enter();
+            let mut rc = -22;
+            let _ = call_module(owner, || {
+                rc = validate_fn(
+                    cookie,
+                    attr.as_ptr(),
+                    attr.len(),
+                    value.as_ptr(),
+                    value.len(),
+                );
+                0
+            });
+            rc == 0
+        }))
+    };
+    match narf_drivers_leds::triggers::register_module_trigger_with_attrs(
+        name,
+        &attr_names,
+        closure,
+        validator,
+    ) {
         Ok(_handle) => {
             let mut g = TRIGGER_OWNERS.lock();
             if !g.iter().any(|(o, n)| *o == owner && n == name) {

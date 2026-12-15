@@ -664,6 +664,14 @@ identity and complete firmware/protocol enable before generic HCI commands.
   accounting with top-up grants, K-frame → SDU reassembly with the
   2-byte length prefix, oversize/over-MPS/overrun → channel drop)
   and BR/EDR channels (SDP / RFCOMM session / generic staging).
+  BR/EDR channels configure both directions (Vol 3 Part A §4.4,
+  §6.1.1): the pump sends its own Configure Request (MTU 1691, the
+  BNEP minimum) on every channel, inbound or outbound, and answers
+  the peer's in Basic mode only (ERTM/streaming are countered with
+  Basic, MTU below 48 with 48, unknown options listed back). A
+  channel is open, socket-claimable and, for an outbound RFCOMM mux,
+  ready for its SABM only once both sides accepted; the peer's MTU
+  bounds generic sends (`TooBig` beyond it).
   Staged payloads drain via `pump::drain_channel_rx` /
   `pump::drain_rfcomm_rx`; socket/devfs consumer wiring is
   follow-up work, not part of this surface.

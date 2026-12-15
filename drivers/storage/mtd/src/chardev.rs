@@ -606,8 +606,14 @@ impl MtdFile {
             let olen = adjust_oob_length(mtd, start, dlen, ooblen.min(oobbuf.len() as u64), mode);
             let d = &mut datbuf[..dlen as usize];
             let o = &mut oobbuf[..olen as usize];
-            user.read(data_ptr, d)?;
-            user.read(oob_ptr, o)?;
+            // copy_from_user() of nothing is a no-op in Linux, so an
+            // absent buffer (pointer 0) is never touched.
+            if !d.is_empty() {
+                user.read(data_ptr, d)?;
+            }
+            if !o.is_empty() {
+                user.read(oob_ptr, o)?;
+            }
             let mut ops = OobWriteOps {
                 mode,
                 data: (dlen > 0).then_some(&d[..]),
@@ -698,9 +704,16 @@ impl MtdFile {
                         break;
                     }
                 }
-                if let Err(e) = user
-                    .write(data_ptr, &datbuf[..retlen])
-                    .and_then(|()| user.write(oob_ptr, &oobbuf[..oobretlen]))
+                // As above: skip the copy for a buffer that moved nothing.
+                let copy_out = |ptr: u64, buf: &[u8]| {
+                    if buf.is_empty() {
+                        Ok(())
+                    } else {
+                        user.write(ptr, buf)
+                    }
+                };
+                if let Err(e) = copy_out(data_ptr, &datbuf[..retlen])
+                    .and_then(|()| copy_out(oob_ptr, &oobbuf[..oobretlen]))
                 {
                     result = Err(e);
                     break;
