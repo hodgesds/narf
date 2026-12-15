@@ -4,9 +4,10 @@
 
 //! Broadcom NetXtreme-C/E (bnxt) Ethernet driver — explicit refusal marker.
 //!
-//! The real datapath is NOT implemented and is deferred out of the
-//! desktop scope (issue #798): there is no TX/RX path and no `HwNic`
-//! implementation. Probe declines every device with
+//! The datapath is not yet wired to probe (#3949 slice 1 landed the
+//! grounded HWRM admission formats in [`crate::wire`]; the mailbox
+//! transport is the next slice). There is no TX/RX path yet, so
+//! probe declines every device with
 //! `ProbeError::NotForThisDriver` *before touching the hardware*, so
 //! the device is never presented as bound and stays available to the
 //! next claimant in the bus arbitration walk (bus spec §9.3).
@@ -21,8 +22,8 @@ const BNXT_PCI_DEVICE_BCM57414: u16 = 0x16D7;
 
 /// Probe entry — installed via `bus::register_pci_driver`.
 ///
-/// Explicit refusal, not a driver: the bnxt datapath is deferred out
-/// of desktop scope (#798), so this always declines with
+/// Explicit refusal until the transport slice lands (#3949): this
+/// always declines with
 /// `NotForThisDriver`. The dispatcher returns the device to the
 /// candidate list and attempts the next-most-specific match. No BAR
 /// is mapped and no reset is pulsed — declining must not disturb

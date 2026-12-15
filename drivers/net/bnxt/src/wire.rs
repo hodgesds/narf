@@ -1,0 +1,527 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
+//! Grounded HWRM admission formats for the Broadcom NetXtreme-C/E
+//! (`bnxt`) datapath programme (#3949, slice 1).
+//!
+//! Every constant and layout here is transcribed from Linux
+//! `include/linux/bnxt/hsi.h` (the HWRM hardware/software
+//! interface) and the request/response handling in
+//! `drivers/net/ethernet/broadcom/bnxt/bnxt_hwrm.c`; the spec in
+//! `drivers/net/specification/bnxt.md` attributes each group.
+//! Nothing is invented: mailbox doorbell/BAR offsets, ring
+//! descriptor formats and VNIC/filter allocation are later slices
+//! and are not guessed here.
+//!
+//! Pure `core` code compiled into **both** builds (built-in and
+//! loadable `.ko`), mlx4 shared-engine shape. No I/O, no
+//! allocation, not yet wired to probe: probe still refuses
+//! honestly (see `bnxt.rs`) until the mailbox transport slice
+//! lands. No hardware claim is made — no NetXtreme-C/E is in the
+//! recorded fleet.
+
+/// Broadcom PCI vendor id.
+pub const PCI_VENDOR_BROADCOM: u16 = 0x14e4;
+/// BCM57414 device id — the refusal marker's registered id. The
+/// full Linux `bnxt_pci_tbl` is a datapath-slice concern; slice 1
+/// does not widen admission beyond the existing match.
+pub const PCI_DEVICE_BCM57414: u16 = 0x16d7;
+
+// ── HWRM framing (Linux `hsi.h`: `struct input` / `struct output`) ─
+
+/// `sizeof(struct input)`: `req_type`, `cmpl_ring`, `seq_id`,
+/// `target_id` (all `__le16`), `resp_addr` (`__le64`).
+pub const INPUT_LEN: usize = 16;
+/// `sizeof(struct output)`: `error_code`, `req_type`, `seq_id`,
+/// `resp_len` (all `__le16`).
+pub const OUTPUT_LEN: usize = 8;
+/// `HWRM_MAX_REQ_LEN`: older devices support only 128-byte
+/// requests (Linux `BNXT_HWRM_REQ_MAX_SIZE` comment).
+pub const MAX_REQ_LEN: usize = 128;
+/// `HWRM_MAX_RESP_LEN`.
+pub const MAX_RESP_LEN: usize = 704;
+/// `HWRM_RESP_VALID_KEY`: value firmware writes to a response's
+/// trailing `valid` byte when the response is complete. Linux
+/// polls this byte (with `dma_rmb` before reading the rest).
+pub const RESP_VALID_KEY: u8 = 1;
+/// Default HWRM target: Linux `BNXT_HWRM_TARGET` (`0xffff`,
+/// "the function itself") as passed to `bnxt_hwrm_cmd_hdr_init`.
+pub const TARGET_DEFAULT: u16 = 0xffff;
+/// `HWRM_TARGET_ID_KONG` — the Kong mailbox channel target.
+pub const TARGET_KONG: u16 = 0xfff9;
+/// `HWRM_TARGET_ID_APE`.
+pub const TARGET_APE: u16 = 0xfffa;
+/// `HWRM_TARGET_ID_TOOLS`.
+pub const TARGET_TOOLS: u16 = 0xfffd;
+/// Completion-ring sentinel Linux passes for polled mailbox
+/// commands (`cmpl_ring = -1` in `bnxt_hwrm_cmd_hdr_init` calls).
+pub const CMPL_RING_NONE: u16 = 0xffff;
+
+/// HWRM request types used by admission/bring-up (Linux
+/// `cmd_nums` in `hsi.h`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u16)]
+pub enum ReqType {
+    /// `HWRM_VER_GET` — firmware/interface version negotiation,
+    /// the first command Linux sends.
+    VerGet = 0x00,
+    /// `HWRM_FUNC_RESET`.
+    FuncReset = 0x11,
+    /// `HWRM_FUNC_QCAPS` — function capabilities (MAC, ring/VNIC
+    /// maxima).
+    FuncQcaps = 0x15,
+    /// `HWRM_FUNC_CFG`.
+    FuncCfg = 0x17,
+    /// `HWRM_FUNC_DRV_UNRGTR`.
+    FuncDrvUnrgtr = 0x1a,
+    /// `HWRM_FUNC_DRV_RGTR` — driver registration.
+    FuncDrvRgtr = 0x1d,
+    /// `HWRM_FUNC_BUF_RGTR` — register the async-event buffer.
+    FuncBufRgtr = 0x1f,
+    /// `HWRM_VNIC_ALLOC`.
+    VnicAlloc = 0x40,
+    /// `HWRM_VNIC_FREE`.
+    VnicFree = 0x41,
+    /// `HWRM_VNIC_CFG`.
+    VnicCfg = 0x42,
+    /// `HWRM_RING_ALLOC`.
+    RingAlloc = 0x50,
+    /// `HWRM_RING_FREE`.
+    RingFree = 0x51,
+}
+
+/// Encode the 16-byte HWRM request header exactly as Linux
+/// `bnxt_hwrm_cmd_hdr_init` (all fields little-endian;
+/// `resp_addr` is the DMA address firmware writes the response
+/// to). `seq_id` is filled by the transport at send time in
+/// Linux; here it is an explicit parameter so fixtures pin it.
+pub fn encode_input(
+    req_type: ReqType,
+    cmpl_ring: u16,
+    seq_id: u16,
+    target_id: u16,
+    resp_addr: u64,
+) -> [u8; INPUT_LEN] {
+    let mut req = [0u8; INPUT_LEN];
+    req[0..2].copy_from_slice(&(req_type as u16).to_le_bytes());
+    req[2..4].copy_from_slice(&cmpl_ring.to_le_bytes());
+    req[4..6].copy_from_slice(&seq_id.to_le_bytes());
+    req[6..8].copy_from_slice(&target_id.to_le_bytes());
+    req[8..16].copy_from_slice(&resp_addr.to_le_bytes());
+    req
+}
+
+/// HWRM response error codes (Linux `ret_codes` in `hsi.h`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u16)]
+pub enum HwrmError {
+    /// `HWRM_ERR_CODE_SUCCESS`.
+    Success = 0x0,
+    /// `HWRM_ERR_CODE_FAIL`.
+    Fail = 0x1,
+    /// `HWRM_ERR_CODE_INVALID_PARAMS`.
+    InvalidParams = 0x2,
+    /// `HWRM_ERR_CODE_RESOURCE_ACCESS_DENIED`.
+    ResourceAccessDenied = 0x3,
+    /// `HWRM_ERR_CODE_RESOURCE_ALLOC_ERROR`.
+    ResourceAllocError = 0x4,
+    /// `HWRM_ERR_CODE_INVALID_FLAGS`.
+    InvalidFlags = 0x5,
+    /// `HWRM_ERR_CODE_INVALID_ENABLES`.
+    InvalidEnables = 0x6,
+    /// `HWRM_ERR_CODE_UNSUPPORTED_TLV`.
+    UnsupportedTlv = 0x7,
+    /// `HWRM_ERR_CODE_NO_BUFFER`.
+    NoBuffer = 0x8,
+    /// `HWRM_ERR_CODE_UNSUPPORTED_OPTION_ERR`.
+    UnsupportedOption = 0x9,
+    /// `HWRM_ERR_CODE_HOT_RESET_PROGRESS`.
+    HotResetProgress = 0xa,
+    /// `HWRM_ERR_CODE_HOT_RESET_FAIL`.
+    HotResetFail = 0xb,
+    /// `HWRM_ERR_CODE_HWRM_ERROR`.
+    HwrmError = 0xf,
+    /// `HWRM_ERR_CODE_BUSY`.
+    Busy = 0x10,
+    /// `HWRM_ERR_CODE_RESOURCE_LOCKED`.
+    ResourceLocked = 0x11,
+    /// `HWRM_ERR_CODE_PF_UNAVAILABLE`.
+    PfUnavailable = 0x12,
+    /// `HWRM_ERR_CODE_ENTITY_NOT_PRESENT`.
+    EntityNotPresent = 0x13,
+    /// `HWRM_ERR_CODE_UNKNOWN_ERR`.
+    Unknown = 0xfffe,
+    /// `HWRM_ERR_CODE_CMD_NOT_SUPPORTED`.
+    CmdNotSupported = 0xffff,
+}
+
+impl HwrmError {
+    /// Decode a wire error code; `None` for values Linux does not
+    /// name (including the `0x8000` TLV-encapsulated marker, which
+    /// is not a plain error).
+    pub fn from_wire(value: u16) -> Option<Self> {
+        Some(match value {
+            0x0 => Self::Success,
+            0x1 => Self::Fail,
+            0x2 => Self::InvalidParams,
+            0x3 => Self::ResourceAccessDenied,
+            0x4 => Self::ResourceAllocError,
+            0x5 => Self::InvalidFlags,
+            0x6 => Self::InvalidEnables,
+            0x7 => Self::UnsupportedTlv,
+            0x8 => Self::NoBuffer,
+            0x9 => Self::UnsupportedOption,
+            0xa => Self::HotResetProgress,
+            0xb => Self::HotResetFail,
+            0xf => Self::HwrmError,
+            0x10 => Self::Busy,
+            0x11 => Self::ResourceLocked,
+            0x12 => Self::PfUnavailable,
+            0x13 => Self::EntityNotPresent,
+            0xfffe => Self::Unknown,
+            0xffff => Self::CmdNotSupported,
+            _ => return None,
+        })
+    }
+}
+
+/// Decoded HWRM response header (`struct output`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Output {
+    /// Raw `error_code` (decode via [`HwrmError::from_wire`]).
+    pub error_code: u16,
+    /// Echoed request type.
+    pub req_type: u16,
+    /// Echoed sequence id.
+    pub seq_id: u16,
+    /// Response length firmware reports.
+    pub resp_len: u16,
+}
+
+/// Why a response was refused during admission validation.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RespError {
+    /// Buffer shorter than the response structure.
+    TooShort,
+    /// Trailing `valid` byte is not [`RESP_VALID_KEY`] — firmware
+    /// has not completed (or never wrote) this response.
+    NotValid,
+    /// Response echoes a different `req_type`/`seq_id` than the
+    /// request sent; Linux discards out-of-sequence responses.
+    Mismatch,
+    /// Firmware reported a non-success `error_code`.
+    Firmware(u16),
+}
+
+/// Decode and validate a response header against the request that
+/// was sent. The caller must have observed the trailing `valid`
+/// byte first (Linux polls it, then `dma_rmb`); this function
+/// checks identity and error, not completion.
+pub fn decode_output(
+    resp: &[u8],
+    expect_req_type: ReqType,
+    expect_seq_id: u16,
+) -> Result<Output, RespError> {
+    if resp.len() < OUTPUT_LEN {
+        return Err(RespError::TooShort);
+    }
+    let word = |i: usize| u16::from_le_bytes([resp[i], resp[i + 1]]);
+    let output = Output {
+        error_code: word(0),
+        req_type: word(2),
+        seq_id: word(4),
+        resp_len: word(6),
+    };
+    if output.req_type != expect_req_type as u16 || output.seq_id != expect_seq_id {
+        return Err(RespError::Mismatch);
+    }
+    if output.error_code != HwrmError::Success as u16 {
+        return Err(RespError::Firmware(output.error_code));
+    }
+    Ok(output)
+}
+
+/// Check a response's trailing `valid` byte (last byte of the
+/// response structure) the way Linux's polling loop does.
+pub fn resp_is_valid(resp: &[u8]) -> bool {
+    resp.last() == Some(&RESP_VALID_KEY)
+}
+
+// ── HWRM_VER_GET (Linux `hwrm_ver_get_input/output`) ───────────────
+
+/// `sizeof(struct hwrm_ver_get_input)`.
+pub const VER_GET_INPUT_LEN: usize = 24;
+/// `sizeof(struct hwrm_ver_get_output)`.
+pub const VER_GET_OUTPUT_LEN: usize = 176;
+/// HWRM interface version this driver speaks
+/// (`HWRM_VERSION_MAJOR/MINOR/UPDATE` in Linux `hsi.h` at
+/// transcription time; firmware negotiates down via the response
+/// fields, Linux `bnxt_hwrm_ver_get`).
+pub const HWRM_VERSION: (u8, u8, u8) = (1, 10, 3);
+/// `VER_GET_RESP_FLAGS_DEV_NOT_RDY`: firmware not ready; Linux
+/// retries VER_GET rather than proceeding.
+pub const VER_GET_FLAG_DEV_NOT_RDY: u8 = 0x1;
+/// `VER_GET_RESP_DEV_CAPS_CFG_SHORT_CMD_SUPPORTED`.
+pub const VER_GET_CAP_SHORT_CMD: u32 = 0x4;
+/// `VER_GET_RESP_DEV_CAPS_CFG_SHORT_CMD_REQUIRED`.
+pub const VER_GET_CAP_SHORT_CMD_REQUIRED: u32 = 0x8;
+/// `VER_GET_RESP_DEV_CAPS_CFG_KONG_MB_CHNL_SUPPORTED`.
+pub const VER_GET_CAP_KONG_MB_CHNL: u32 = 0x10;
+
+/// Encode a `HWRM_VER_GET` request: header plus
+/// `hwrm_intf_maj/min/upd` (the interface version the driver
+/// speaks) and zero padding.
+pub fn encode_ver_get(seq_id: u16, resp_addr: u64) -> [u8; VER_GET_INPUT_LEN] {
+    let mut req = [0u8; VER_GET_INPUT_LEN];
+    req[..INPUT_LEN].copy_from_slice(&encode_input(
+        ReqType::VerGet,
+        CMPL_RING_NONE,
+        seq_id,
+        TARGET_DEFAULT,
+        resp_addr,
+    ));
+    req[16] = HWRM_VERSION.0;
+    req[17] = HWRM_VERSION.1;
+    req[18] = HWRM_VERSION.2;
+    req
+}
+
+/// Admission-relevant fields of `hwrm_ver_get_output`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct VerGetResp {
+    /// Negotiated HWRM interface version (major, minor, update).
+    pub hwrm_intf: (u8, u8, u8),
+    /// Firmware version (major, minor, build).
+    pub hwrm_fw: (u8, u8, u8),
+    /// `dev_caps_cfg` capability bits (`VER_GET_CAP_*`).
+    pub dev_caps_cfg: u32,
+    /// Chip number.
+    pub chip_num: u16,
+    /// Maximum request window length firmware accepts.
+    pub max_req_win_len: u16,
+    /// Maximum response length firmware writes.
+    pub max_resp_len: u16,
+    /// Default request timeout firmware advertises.
+    pub def_req_timeout: u16,
+    /// `VER_GET_RESP_FLAGS_*` byte.
+    pub flags: u8,
+}
+
+impl VerGetResp {
+    /// Firmware says it is not ready (`DEV_NOT_RDY`): admission
+    /// must retry/refuse, never proceed to FUNC_RESET.
+    pub fn dev_not_ready(self) -> bool {
+        self.flags & VER_GET_FLAG_DEV_NOT_RDY != 0
+    }
+}
+
+/// Parse a completed `HWRM_VER_GET` response. Validates the
+/// trailing `valid` byte, header identity and error code first;
+/// field offsets are `hwrm_ver_get_output` layout.
+pub fn parse_ver_get(resp: &[u8], expect_seq_id: u16) -> Result<VerGetResp, RespError> {
+    if resp.len() < VER_GET_OUTPUT_LEN {
+        return Err(RespError::TooShort);
+    }
+    if !resp_is_valid(&resp[..VER_GET_OUTPUT_LEN]) {
+        return Err(RespError::NotValid);
+    }
+    decode_output(resp, ReqType::VerGet, expect_seq_id)?;
+    let word = |i: usize| u16::from_le_bytes([resp[i], resp[i + 1]]);
+    Ok(VerGetResp {
+        hwrm_intf: (resp[8], resp[9], resp[10]),
+        hwrm_fw: (resp[12], resp[13], resp[14]),
+        dev_caps_cfg: u32::from_le_bytes([resp[24], resp[25], resp[26], resp[27]]),
+        chip_num: word(112),
+        max_req_win_len: word(118),
+        max_resp_len: word(120),
+        def_req_timeout: word(122),
+        flags: resp[124],
+    })
+}
+
+// ── HWRM_FUNC_RESET / FUNC_QCAPS ───────────────────────────────────
+
+/// `sizeof(struct hwrm_func_reset_input)`.
+pub const FUNC_RESET_INPUT_LEN: usize = 24;
+/// `FUNC_RESET_REQ_FUNC_RESET_LEVEL_RESETALL`.
+pub const RESET_LEVEL_ALL: u8 = 0;
+/// `FUNC_RESET_REQ_FUNC_RESET_LEVEL_RESETME` — reset only this
+/// function; the level a PF driver uses for itself.
+pub const RESET_LEVEL_ME: u8 = 1;
+/// `FUNC_RESET_REQ_FUNC_RESET_LEVEL_RESETCHILDREN`.
+pub const RESET_LEVEL_CHILDREN: u8 = 2;
+/// `FUNC_RESET_REQ_FUNC_RESET_LEVEL_RESETVF`.
+pub const RESET_LEVEL_VF: u8 = 3;
+
+/// Encode a `HWRM_FUNC_RESET` request at `level` with no VF id
+/// (`enables` = 0, so `vf_id` is ignored by firmware).
+pub fn encode_func_reset(seq_id: u16, resp_addr: u64, level: u8) -> [u8; FUNC_RESET_INPUT_LEN] {
+    let mut req = [0u8; FUNC_RESET_INPUT_LEN];
+    req[..INPUT_LEN].copy_from_slice(&encode_input(
+        ReqType::FuncReset,
+        CMPL_RING_NONE,
+        seq_id,
+        TARGET_DEFAULT,
+        resp_addr,
+    ));
+    // enables (le32) at 16 and vf_id (le16) at 20 stay zero.
+    req[22] = level;
+    req
+}
+
+/// Admission-relevant prefix of `hwrm_func_qcaps_output` (the
+/// full structure carries many more maxima; slice 1 parses the
+/// fields a single-queue-pair datapath admission needs).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct FuncQcaps {
+    /// Function id firmware assigned.
+    pub fid: u16,
+    /// Port id.
+    pub port_id: u16,
+    /// `FUNC_QCAPS_RESP_FLAGS_*` bits.
+    pub flags: u32,
+    /// Permanent MAC address.
+    pub mac_address: [u8; 6],
+    /// Maximum completion rings.
+    pub max_cmpl_rings: u16,
+    /// Maximum TX rings.
+    pub max_tx_rings: u16,
+    /// Maximum RX rings.
+    pub max_rx_rings: u16,
+    /// Maximum VNICs.
+    pub max_vnics: u16,
+}
+
+/// Byte length needed to parse [`FuncQcaps`] (through
+/// `max_vnics` in `hwrm_func_qcaps_output`).
+pub const FUNC_QCAPS_PREFIX_LEN: usize = 36;
+
+impl FuncQcaps {
+    /// Whether firmware grants at least one TX ring, RX ring,
+    /// completion ring and VNIC — the minimum admission for a
+    /// polled single-queue-pair datapath. Presence does not prove
+    /// allocation will succeed.
+    pub fn admits_datapath(self) -> bool {
+        self.max_tx_rings > 0
+            && self.max_rx_rings > 0
+            && self.max_cmpl_rings > 0
+            && self.max_vnics > 0
+    }
+}
+
+/// Parse a `HWRM_FUNC_QCAPS` response prefix. The caller checks
+/// the trailing `valid` byte of the full response structure
+/// first (its length is firmware-version dependent beyond the
+/// prefix); identity/error are validated here.
+pub fn parse_func_qcaps(resp: &[u8], expect_seq_id: u16) -> Result<FuncQcaps, RespError> {
+    if resp.len() < FUNC_QCAPS_PREFIX_LEN {
+        return Err(RespError::TooShort);
+    }
+    decode_output(resp, ReqType::FuncQcaps, expect_seq_id)?;
+    let word = |i: usize| u16::from_le_bytes([resp[i], resp[i + 1]]);
+    Ok(FuncQcaps {
+        fid: word(8),
+        port_id: word(10),
+        flags: u32::from_le_bytes([resp[12], resp[13], resp[14], resp[15]]),
+        mac_address: [resp[16], resp[17], resp[18], resp[19], resp[20], resp[21]],
+        max_cmpl_rings: word(24),
+        max_tx_rings: word(26),
+        max_rx_rings: word(28),
+        max_vnics: word(32),
+    })
+}
+
+#[cfg(feature = "builtin")]
+mod tests {
+    use narf_kernel_test::{kernel_test_in, TestResult};
+
+    use super::*;
+
+    fn smoke_bnxt_hwrm_framing() -> TestResult {
+        let req = encode_ver_get(7, 0x1122_3344_5566_7788);
+        // req_type 0, cmpl_ring 0xffff, seq 7, target 0xffff,
+        // resp_addr LE, interface version 1.10.3.
+        if req[0..2] != [0, 0]
+            || req[2..4] != [0xff, 0xff]
+            || req[4..6] != [7, 0]
+            || req[6..8] != [0xff, 0xff]
+            || u64::from_le_bytes(req[8..16].try_into().unwrap()) != 0x1122_3344_5566_7788
+            || req[16..19] != [1, 10, 3]
+        {
+            return TestResult::Fail("bnxt VER_GET encoding wrong");
+        }
+        let reset = encode_func_reset(8, 0x1000, RESET_LEVEL_ME);
+        if u16::from_le_bytes([reset[0], reset[1]]) != ReqType::FuncReset as u16
+            || reset[22] != RESET_LEVEL_ME
+        {
+            return TestResult::Fail("bnxt FUNC_RESET encoding wrong");
+        }
+        if HwrmError::from_wire(0xffff) != Some(HwrmError::CmdNotSupported)
+            || HwrmError::from_wire(0x8000).is_some()
+        {
+            return TestResult::Fail("bnxt HWRM error decode wrong");
+        }
+        TestResult::Pass
+    }
+    kernel_test_in!("drivers/net/bnxt", smoke_bnxt_hwrm_framing);
+
+    fn smoke_bnxt_ver_get_parse() -> TestResult {
+        let mut resp = [0u8; VER_GET_OUTPUT_LEN];
+        // error 0, req_type 0, seq 7, resp_len 176.
+        resp[4..6].copy_from_slice(&7u16.to_le_bytes());
+        resp[6..8].copy_from_slice(&(VER_GET_OUTPUT_LEN as u16).to_le_bytes());
+        resp[8..11].copy_from_slice(&[1, 10, 3]);
+        resp[12..15].copy_from_slice(&[220, 1, 2]);
+        resp[24..28].copy_from_slice(&VER_GET_CAP_KONG_MB_CHNL.to_le_bytes());
+        resp[112..114].copy_from_slice(&0x5741u16.to_le_bytes());
+        resp[118..120].copy_from_slice(&128u16.to_le_bytes());
+        resp[120..122].copy_from_slice(&704u16.to_le_bytes());
+        resp[VER_GET_OUTPUT_LEN - 1] = RESP_VALID_KEY;
+        let parsed = match parse_ver_get(&resp, 7) {
+            Ok(p) => p,
+            Err(_) => return TestResult::Fail("bnxt VER_GET parse refused valid resp"),
+        };
+        if parsed.hwrm_intf != (1, 10, 3) || parsed.max_req_win_len != 128 || parsed.dev_not_ready()
+        {
+            return TestResult::Fail("bnxt VER_GET parse wrong");
+        }
+        // Stale seq, missing valid byte, and firmware error refuse.
+        if parse_ver_get(&resp, 8) != Err(RespError::Mismatch) {
+            return TestResult::Fail("bnxt VER_GET accepted stale seq");
+        }
+        let mut invalid = resp;
+        invalid[VER_GET_OUTPUT_LEN - 1] = 0;
+        if parse_ver_get(&invalid, 7) != Err(RespError::NotValid) {
+            return TestResult::Fail("bnxt VER_GET accepted invalid resp");
+        }
+        let mut failed = resp;
+        failed[0..2].copy_from_slice(&(HwrmError::Busy as u16).to_le_bytes());
+        if parse_ver_get(&failed, 7) != Err(RespError::Firmware(HwrmError::Busy as u16)) {
+            return TestResult::Fail("bnxt VER_GET accepted firmware error");
+        }
+        TestResult::Pass
+    }
+    kernel_test_in!("drivers/net/bnxt", smoke_bnxt_ver_get_parse);
+
+    fn smoke_bnxt_func_qcaps_parse() -> TestResult {
+        let mut resp = [0u8; FUNC_QCAPS_PREFIX_LEN];
+        resp[2..4].copy_from_slice(&(ReqType::FuncQcaps as u16).to_le_bytes());
+        resp[4..6].copy_from_slice(&9u16.to_le_bytes());
+        resp[8..10].copy_from_slice(&3u16.to_le_bytes());
+        resp[16..22].copy_from_slice(&[0x00, 0x0a, 0xf7, 0x01, 0x02, 0x03]);
+        resp[24..26].copy_from_slice(&16u16.to_le_bytes());
+        resp[26..28].copy_from_slice(&16u16.to_le_bytes());
+        resp[28..30].copy_from_slice(&16u16.to_le_bytes());
+        resp[32..34].copy_from_slice(&4u16.to_le_bytes());
+        let qcaps = match parse_func_qcaps(&resp, 9) {
+            Ok(q) => q,
+            Err(_) => return TestResult::Fail("bnxt FUNC_QCAPS parse refused"),
+        };
+        if !qcaps.admits_datapath() || qcaps.mac_address[2] != 0xf7 || qcaps.fid != 3 {
+            return TestResult::Fail("bnxt FUNC_QCAPS parse wrong");
+        }
+        TestResult::Pass
+    }
+    kernel_test_in!("drivers/net/bnxt", smoke_bnxt_func_qcaps_parse);
+}

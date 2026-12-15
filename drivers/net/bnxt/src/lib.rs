@@ -4,13 +4,16 @@
 
 //! Broadcom NetXtreme-C/E NIC — dual-build (built-in or loadable `.ko`).
 //!
-//! Explicit refusal marker, not a driver (issue #798): the bnxt datapath
-//! is deferred out of desktop scope, so [`bnxt::probe`] declines every
-//! device with `ProbeError::NotForThisDriver` and the device stays
-//! available to other claimants. See `narf-drivers-net-e1000` for the
-//! reference dual-build pattern. The `module` build registers through
-//! the `narf_register_pci_driver` KSYMTAB export; its probe thunk
-//! returns `-ENOSYS` for the same reason.
+//! Datapath programme slice 1 (#3949): [`wire`] carries the grounded
+//! HWRM admission formats (request/response framing, VER_GET,
+//! FUNC_RESET, FUNC_QCAPS — transcribed from Linux
+//! `include/linux/bnxt/hsi.h`; see `drivers/net/specification/bnxt.md`)
+//! compiled into both builds, fixture-tested in the built-in build.
+//! Probe still refuses honestly — [`bnxt::probe`] declines every device
+//! with `ProbeError::NotForThisDriver`, and the `module` build's probe
+//! thunk returns `-ENOSYS` — until the mailbox transport slice can
+//! complete VER_GET/FUNC_RESET/FUNC_QCAPS and allocate a datapath.
+//! No hardware claim is made.
 
 #![no_std]
 #![forbid(unsafe_op_in_unsafe_fn)]
@@ -26,6 +29,8 @@ pub use narf_drivers_net_core::*;
 
 #[cfg(feature = "builtin")]
 pub mod bnxt;
+
+pub mod wire;
 
 #[cfg(feature = "module")]
 mod module_probe;
