@@ -350,7 +350,7 @@ fn psp_navi31_load_gfx_rdna3_order_and_gates() -> TestResult {
         let (pool, mut s) = session();
         run(s.engine.start()).unwrap();
         run(s.init_tmr(Some(&vec![0u8; 4096]))).unwrap();
-        run(s.load_smc_centralized(&vec![0xAAu8; 64])).unwrap();
+        run(s.load_smc_centralized(&[0xAAu8; 64])).unwrap();
         (pool, s)
     };
     let (_pool, mut s) = prepared();
