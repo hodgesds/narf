@@ -902,8 +902,10 @@ fn vmd_e2e_child_probe(
         Err(_) => return Err(narf_bus::ProbeError::BadDevice),
     };
     let dv = VMD_E2E_DV.load(Ordering::SeqCst) as u8;
+    // The NVMe admin entry: unmanaged (behind the bridge it gets the
+    // bridge-entry message either way).
     // SAFETY: same ownership; vector 0 came from enable_msix's table.
-    if unsafe { table.program_vector(0, 0, dv) }.is_err() {
+    if unsafe { table.activate_vector(0, dv, None) }.is_err() {
         return Err(narf_bus::ProbeError::BadDevice);
     }
     Ok(())

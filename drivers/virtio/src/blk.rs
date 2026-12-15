@@ -327,8 +327,18 @@ impl VirtioBlkDevice {
             // BAR-backed region we exclusively reference through the local
             // `common` binding.
             // SAFETY: Valid MMIO bounds or trusted driver environment
-            unsafe { crate::pci::enable_msix_queue(&common, cap, device, REQUEST_QUEUE) }
-                .map_err(map_msix_err)?;
+            unsafe {
+                // Linux `init_vq` passes `struct irq_affinity desc = { 0, }`
+                // to `virtio_find_vqs`: the request queue's vector is managed,
+                // spread with the config vector as the pre-vector.
+                let masks = crate::pci::vp_vq_affinity(
+                    Some(narf_interrupts::group_cpus::IrqAffinity::default()),
+                    1,
+                );
+                let desc = masks.as_ref().and_then(|m| m.first());
+                crate::pci::enable_msix_queue_affinity(&common, cap, device, REQUEST_QUEUE, desc)
+            }
+            .map_err(map_msix_err)?;
 
         // Install a no-op sync handler. `wait_for_irq` is driven by
         // the dispatch table's `fire_count` bump that happens

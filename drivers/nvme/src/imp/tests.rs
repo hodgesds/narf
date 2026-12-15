@@ -774,9 +774,9 @@ fn smoke_nvme_probe_wires_msix_irq_datapath() -> TestResult {
     // Probe-equivalent composition (#928): bring_up +
     // create_io_queues_preferred, then production I/O through
     // read_lba / write_lba must complete via the IRQ path — MSI
-    // fire_count advances on the queues' vectors — and round-robin
-    // must spread submissions across queues when more than one pair
-    // was granted. The polled path stays covered by the
+    // fire_count advances on the queues' vectors — and the per-CPU
+    // queue map must keep one submitting CPU on one queue when more
+    // than one pair was granted. The polled path stays covered by the
     // create_io_queue smokes.
     use super::Controller;
     use narf_bus::x86_64::ECAM_DEFAULT_BASE;
@@ -831,8 +831,7 @@ fn smoke_nvme_probe_wires_msix_irq_datapath() -> TestResult {
     };
     let phys = buf.dma_addr().raw();
     // Eight write+read round trips through the production
-    // read_lba/write_lba path: 16 submissions, round-robin across
-    // the granted queues.
+    // read_lba/write_lba path: 16 submissions, on this CPU's queue.
     for round in 0..8u8 {
         // SAFETY: identity-mapped DMA page.
         unsafe {
@@ -1105,24 +1104,125 @@ fn smoke_nvme_rescan_no_change_qemu() -> TestResult {
 }
 kernel_test_in!("drivers/nvme", smoke_nvme_rescan_no_change_qemu);
 
-fn smoke_nvme_pick_queue_round_robins() -> TestResult {
-    // `pick_queue` maps the submitting CPU to a queue (Linux
-    // `blk_mq_map_queue`): with no queues there is nothing to pick, and
-    // the index is the CPU modulo the queue count, so every CPU lands on
-    // a queue that exists.
-    use super::req::pick_queue;
-    if pick_queue(&[]).is_some() {
-        return TestResult::Fail("pick_queue picked from no queues");
+fn smoke_nvme_queue_map_follows_irq_affinity() -> TestResult {
+    // `nvme_pci_map_queues` → `blk_mq_map_hw_queues`: every CPU of a
+    // queue's interrupt affinity submits on that queue, a CPU in no mask
+    // keeps the cleared entry (queue 0), and a queue whose interrupt has
+    // no affinity sends the whole map to `blk_mq_map_queues`: group `q %
+    // nr_masks` per queue, every possible CPU on queue 0 without groups.
+    use super::req::{blk_mq_map_hw_queues_on, blk_mq_map_queues_on, queue_irq_offset};
+    use narf_lib::cpumask::CpuMask;
+    let mask = |cpus: &[usize]| cpus.iter().copied().collect::<CpuMask>();
+    let possible = CpuMask::first_n(8);
+    let masks = [mask(&[0, 1, 2]), mask(&[3, 4, 5]), mask(&[6])];
+    let no_groups = |_: usize| -> Option<alloc::vec::Vec<CpuMask>> { None };
+    let map = blk_mq_map_hw_queues_on(&possible, 3, |q| masks.get(q).copied(), no_groups);
+    let got: alloc::vec::Vec<usize> = (0..8).map(|c| map.queue_of(c)).collect();
+    if got != [0, 0, 0, 1, 1, 1, 2, 0] {
+        return TestResult::Fail("blk_mq_map_hw_queues must follow each vector's mask");
     }
-    let cpu = narf_lib::percpu::current_cpu();
-    for n in 1..=8usize {
-        if cpu % n >= n {
-            return TestResult::Fail("queue index out of range");
+    if map.queue_of(64) != 0 {
+        return TestResult::Fail("a CPU past nr_cpu_ids must keep the cleared entry");
+    }
+    let groups = |n: usize| (n == 3).then(|| alloc::vec![mask(&[0, 1, 2, 3]), mask(&[4, 5, 6, 7])]);
+    let fallback = blk_mq_map_hw_queues_on(&possible, 3, |q| (q != 1).then(|| masks[q]), groups);
+    let got: alloc::vec::Vec<usize> = (0..8).map(|c| fallback.queue_of(c)).collect();
+    // Two groups for three queues: queue 2 takes group 0 again.
+    if got != [2, 2, 2, 2, 1, 1, 1, 1] {
+        return TestResult::Fail("a vector without affinity must fall back to blk_mq_map_queues");
+    }
+    let flat = blk_mq_map_queues_on(&possible, 4, None);
+    if (0..8).any(|c| flat.queue_of(c) != 0) {
+        return TestResult::Fail("blk_mq_map_queues without groups must map every CPU to queue 0");
+    }
+    if queue_irq_offset(1) != 0 || queue_irq_offset(2) != 1 {
+        return TestResult::Fail("queue_irq_offset: the admin vector offsets only with > 1 vector");
+    }
+    TestResult::Pass
+}
+kernel_test_in!("drivers/nvme", smoke_nvme_queue_map_follows_irq_affinity);
+
+fn smoke_nvme_calc_irq_sets_matches_linux() -> TestResult {
+    // `nvme_calc_irq_sets`: no interrupt left for queues → one default
+    // queue; one interrupt or no write queues → one combined set; write
+    // queues leave at least one read queue.
+    use super::{nvme_calc_irq_sets_for, nvme_irq_affinity};
+    let sets = |write: u32, nrirqs: u32| {
+        let mut affd = nvme_irq_affinity();
+        nvme_calc_irq_sets_for(write, &mut affd, nrirqs);
+        (affd.nr_sets, affd.set_size[0], affd.set_size[1])
+    };
+    let cases = [
+        ((0, 0), (1, 1, 0)),
+        ((0, 1), (1, 1, 0)),
+        ((0, 8), (1, 8, 0)),
+        ((3, 1), (1, 1, 0)),
+        ((3, 8), (2, 3, 5)),
+        ((8, 8), (2, 7, 1)),
+        ((9, 4), (2, 3, 1)),
+    ];
+    for ((write, nrirqs), want) in cases {
+        if sets(write, nrirqs) != want {
+            return TestResult::Fail("nvme_calc_irq_sets differs from Linux");
+        }
+    }
+    if nvme_irq_affinity().pre_vectors != 1 {
+        return TestResult::Fail("the admin vector must be nvme_setup_irqs' pre-vector");
+    }
+    TestResult::Pass
+}
+kernel_test_in!("drivers/nvme", smoke_nvme_calc_irq_sets_matches_linux);
+
+fn smoke_nvme_irq_placement_matches_linux_qemu() -> TestResult {
+    // The installed controller's vectors as Linux `nvme_setup_irqs`
+    // places them: the admin vector unmanaged, each I/O vector managed
+    // with a mask that holds its CPU, and every possible CPU submitting on
+    // a queue whose interrupt is spread over it.
+    use narf_interrupts::affinity::{
+        irq_effective_cpu, irq_get_affinity, irqd_affinity_is_managed,
+    };
+    let Some((admin, io, map)) = super::with_controller(|c| {
+        let possible = narf_lib::smp::possible_mask();
+        let map: alloc::vec::Vec<(usize, usize)> = possible
+            .iter()
+            .map(|cpu| (cpu, c.io_queue_of_cpu(cpu)))
+            .collect();
+        (c.admin_irq_vector(), c.io_irq_vectors().to_vec(), map)
+    }) else {
+        return TestResult::Skip("no NVMe controller");
+    };
+    let Some(admin) = admin else {
+        return TestResult::Skip("the controller has no admin vector");
+    };
+    if irqd_affinity_is_managed(admin) {
+        return TestResult::Fail("the admin vector must be unmanaged (a pre-vector)");
+    }
+    if io.is_empty() || io.contains(&admin) {
+        return TestResult::Skip("the I/O queues have no vectors of their own");
+    }
+    for &v in &io {
+        if !irqd_affinity_is_managed(v) {
+            return TestResult::Fail("an I/O vector is not managed");
+        }
+        if let Some(cpu) = irq_effective_cpu(v) {
+            if !irq_get_affinity(v).contains(cpu) {
+                return TestResult::Fail("an I/O vector landed outside its managed mask");
+            }
+        }
+    }
+    for (cpu, q) in map {
+        let Some(&v) = io.get(q) else {
+            return TestResult::Fail("a CPU maps to a queue that does not exist");
+        };
+        if !irq_get_affinity(v).contains(cpu) {
+            return TestResult::Fail(
+                "a CPU submits on a queue whose interrupt is not spread to it",
+            );
         }
     }
     TestResult::Pass
 }
-kernel_test_in!("drivers/nvme", smoke_nvme_pick_queue_round_robins);
+kernel_test_in!("drivers/nvme", smoke_nvme_irq_placement_matches_linux_qemu);
 
 fn smoke_nvme_params_typed_round_trip() -> TestResult {
     // Drive the typed driver-parameter surface end-to-end.

@@ -917,8 +917,9 @@ fn xcpu_irq_wake_body() -> TestResult {
     }
     // The highest online CPU: on a topology with APIC-ID gaps
     // (`NARF_QEMU_SMP=6,sockets=2,cores=3`, APIC IDs 0,1,2,4,5,6) it is
-    // the one whose APIC ID differs from its logical id, so the ISR's
-    // cross-CPU wake has to resolve the destination through the CPU map.
+    // the one whose APIC ID differs from its logical id, so its queue's
+    // interrupt (spread over CPUs that include it) and the ISR's wake
+    // have to resolve the destination through the CPU map.
     let me = narf_lib::percpu::current_cpu();
     let Some(other) = (0..narf_lib::percpu::MAX_CPUS)
         .rev()
@@ -933,7 +934,7 @@ fn xcpu_irq_wake_body() -> TestResult {
     XCPU_FAILS.store(0, Ordering::Release);
     XCPU_MAX_NS.store(0, Ordering::Release);
     // The queue that CPU will use, with its counters before the run.
-    let qix = other % queues;
+    let qix = super::with_controller(|c| c.io_queue_of_cpu(other)).unwrap_or(0);
     let before = super::with_controller(|c| c.io_queues()[qix].stats()).unwrap_or_default();
     // SAFETY: APIC initialised; the queues' MSIs land in our IDT vectors.
     unsafe { narf_arch::enable_interrupts() };
@@ -979,13 +980,13 @@ fn xcpu_irq_wake_body() -> TestResult {
         use core::fmt::Write as _;
         let _ = writeln!(
             narf_console::Writer,
-            "nvme-mq: {N} reads from CPU {other} (APIC {:?}) on q{} (vec {:?} msix {:?} apic {:?}): \
+            "nvme-mq: {N} reads from CPU {other} (APIC {:?}) on q{} (vec {:?} msix {:?} cpu {:?}): \
              max {max_us} us; isr {} poll {} irq_missed {} slow_pickups {} pickup_max {} us",
             narf_interrupts::apic_id_of_cpu(other),
             after.qid,
             after.vector,
             after.msix_entry,
-            after.target_apic,
+            after.cpu,
             after.reaped_isr.wrapping_sub(before.reaped_isr),
             after.reaped_poll.wrapping_sub(before.reaped_poll),
             after.irq_missed.wrapping_sub(before.irq_missed),
