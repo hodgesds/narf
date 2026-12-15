@@ -1398,9 +1398,10 @@ impl RtlNic {
         let v = narf_interrupts::vector::alloc().map_err(|_| NicError::MsixSetup)?;
         let cookie = self as *const Self as u64;
         let result = (|| {
-            // SAFETY: APIC is initialized and caller owns device configuration.
-            unsafe { table.program_vector(0, narf_interrupts::current_cpu_target_id(), v) }
-                .map_err(|_| NicError::MsixSetup)?;
+            // `rtl_alloc_irq` (r8169_main.c): `pci_alloc_irq_vectors` with no
+            // affinity; the interrupt core places the vector.
+            // SAFETY: caller owns device configuration.
+            unsafe { table.activate_vector(0, v, None) }.map_err(|_| NicError::MsixSetup)?;
             narf_interrupts::install_handler_named(v, "rtl8125", cookie, rtl8125_irq);
             // SAFETY: handler is installed, NIC interrupts remain masked.
             unsafe { table.enable() }.map_err(|_| NicError::MsixSetup)

@@ -1,13 +1,17 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 // SPDX-FileCopyrightText: NARF contributors
 // Linux kernel credits: see LICENSES.md.
+// The control IRQ's affinity follows Linux
+// drivers/net/ethernet/mellanox/mlx5/core/pci_irq.c (mlx5_ctrl_irq_request,
+// mlx5_irq_alloc), at ~/git/linux ecd997b0189a.
 
 //! mlx5 — Mellanox / NVIDIA ConnectX-4/5/6/7 HCA driver.
 //!
 //! Spec: `drivers/net/specification/mlx5.md` (Stage 1).
 //!
 //! Clean-room: register + command-interface layouts come from the
-//! public Mellanox PRM. No GPL Linux `mlx5_core` source consulted.
+//! public Mellanox PRM. No GPL Linux `mlx5_core` source consulted for
+//! them.
 //!
 //! ## Stage 1 scope
 //!
@@ -1507,14 +1511,16 @@ impl Mlx5Hca {
     ///
     /// NARF MSI-X path mirrors Linux's `mlx5_irq_alloc` +
     /// `request_irq` sequence: `enable_msix` → `alloc_vector` →
-    /// `program_vector` → `enable`. Linux ref: `pci_irq.c`'s
-    /// `mlx5_irq_alloc` and `create_map_eq` at `eq.c:286`,
-    /// `eq.c:321`: `eq->irqn = pci_irq_vector(dev->pdev, vecidx)`.
+    /// `activate_vector` → `enable`, then the control IRQ's
+    /// `irq_set_affinity_and_hint`. Linux ref: `pci_irq.c`'s
+    /// `mlx5_ctrl_irq_request` / `mlx5_irq_alloc` and `create_map_eq`
+    /// at `eq.c:286`, `eq.c:321`: `eq->irqn = pci_irq_vector(dev->pdev,
+    /// vecidx)`.
     ///
-    /// Pattern follows igc's `try_enable_msix` (igc.rs:545–561):
-    /// call `narf_interrupts::vector::alloc()` for the IRQ vector
-    /// number, `alloc_vector()` for the MSI-X table slot, then
-    /// `program_vector(slot, apic_id, irq_vec)` → `enable()`.
+    /// Pattern follows igc's `try_enable_msix`: call
+    /// `narf_interrupts::vector::alloc()` for the IRQ vector number,
+    /// `alloc_vector()` for the MSI-X table slot, then
+    /// `activate_vector(slot, irq_vec, None)` → `enable()`.
     ///
     /// Returns `Ok(irq_vector)` on success, `Err` if the MSI-X table
     /// can't be set up (e.g. device is in legacy-IRQ mode).
@@ -1532,20 +1538,32 @@ impl Mlx5Hca {
         let _slot = table
             .alloc_vector()
             .ok_or(Mlx5Error::Other("msix alloc_vector"))?;
-        // Program table slot 0 → BSP APIC (id=0), irq_vec.
-        // Mirrors igc.rs:557: `msix.program_vector(0, 0, v)`.
+        // Table slot 0 is Linux's control IRQ (completion vectors start at
+        // `MLX5_IRQ_VEC_COMP_BASE` = 1), allocated by
+        // `pci_alloc_irq_vectors(.., PCI_IRQ_MSIX)` with no affinity: the
+        // interrupt core places it at `request_irq`.
         // SAFETY: `table` is the MSI-X table mapped from this device's MSI-X
         // BAR by `enable_msix`; slot 0 was just reserved via `alloc_vector`,
-        // so programming/enabling it writes only registers this driver owns.
-        // SAFETY: Valid MMIO bounds or trusted driver environment
+        // so activating/enabling it writes only registers this driver owns.
         unsafe {
             table
-                .program_vector(0, 0, irq_vec)
-                .map_err(|_| Mlx5Error::Other("msix program_vector"))?;
+                .activate_vector(0, irq_vec, None)
+                .map_err(|_| Mlx5Error::Other("msix activate_vector"))?;
             table
                 .enable()
                 .map_err(|_| Mlx5Error::Other("msix enable"))?;
         }
+        // `mlx5_ctrl_irq_request`: the control IRQ's mask is every online
+        // CPU, or the first online one when the PF pool holds that vector
+        // alone (`!pool->xa_num_irqs.max`: one MSI-X vector), which
+        // `mlx5_irq_alloc` applies after `request_irq` with
+        // `irq_set_affinity_and_hint`.
+        let online = narf_lib::smp::online_bitmap();
+        let mask = match online.first() {
+            Some(first) if table.size() <= 1 => narf_lib::cpumask::CpuMask::single(first),
+            _ => online,
+        };
+        let _ = narf_interrupts::affinity::irq_set_affinity_and_hint(irq_vec, Some(&mask));
         Ok(irq_vec)
     }
 

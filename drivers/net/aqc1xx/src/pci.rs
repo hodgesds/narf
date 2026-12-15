@@ -29,7 +29,7 @@ use narf_driver_runtime::{BusDevice, BusDeviceCap, Cap, Lock as IrqSafeSpinLock,
 // The kernel services, through the OS facade (`crate::os`).
 use crate::os::{
     narf_bus, narf_driver_runtime, narf_drivers, narf_firmware_fdt, narf_interrupts, narf_io,
-    narf_lib, narf_power, narf_scheduler, narf_time,
+    narf_lib, narf_power, narf_time,
 };
 
 use crate::hw::{
@@ -783,18 +783,17 @@ pub fn pci_device_is_present(nic: &AqNic) -> bool {
 
 /// `pci_enable_msix_range(pdev, min_vecs, max_vecs)`: as many MSI-X
 /// entries as the table and the vector allocator give, up to
-/// `max_vecs`, each delivered to the probing CPU (atlantic only sets an
-/// affinity *hint* on them, [`aq_pci_func_alloc_irq`]), then the global
-/// enable. `None` below `min_vecs`.
+/// `max_vecs`, each placed by the interrupt core
+/// (`pci_alloc_irq_vectors(.., PCI_IRQ_ALL_TYPES)` asks for no affinity;
+/// atlantic only sets an affinity *hint* on them,
+/// [`aq_pci_func_alloc_irq`]), then the global enable. `None` below
+/// `min_vecs`.
 fn pci_enable_msix_range(p: &AqPciDev, min_vecs: u32, max_vecs: u32) -> Option<u32> {
     let mut table = narf_bus::enable_msix(&p.cap, &p.device).ok()?;
     let nvec = core::cmp::min(max_vecs, u32::from(table.size()));
     if nvec < min_vecs {
         return None;
     }
-    // SAFETY: interrupt delivery is set up by Stage-4 boot; reading the
-    // current CPU's target id has no side effect.
-    let target = unsafe { narf_interrupts::current_cpu_target_id() };
     let mut vecs: Vec<u8> = Vec::new();
     for i in 0..nvec {
         if table.alloc_vector().is_none() {
@@ -804,7 +803,7 @@ fn pci_enable_msix_range(p: &AqPciDev, min_vecs: u32, max_vecs: u32) -> Option<u
             break;
         };
         // SAFETY: the probe owns the function's MSI-X table.
-        if unsafe { table.program_vector(i as u16, target, v) }.is_err() {
+        if unsafe { table.activate_vector(i as u16, v, None) }.is_err() {
             let _ = narf_interrupts::vector::free(v);
             break;
         }
@@ -833,7 +832,7 @@ fn pci_enable_msix_range(p: &AqPciDev, min_vecs: u32, max_vecs: u32) -> Option<u
 /// `pci_enable_msi_range(pdev, min_vecs, max_vecs)`: the largest power
 /// of two the MSI capability offers up to `max_vecs`, as one aligned
 /// block of vectors (multi-message MSI substitutes the index into the
-/// low message-data bits).
+/// low message-data bits), placed by the interrupt core with no affinity.
 fn pci_enable_msi_range(p: &AqPciDev, min_vecs: u32, max_vecs: u32) -> Option<u32> {
     let probe = narf_bus::msi::enable_msi(&p.cap, &p.device, 1).ok()?;
     let nvec = core::cmp::min(max_vecs, u32::from(probe.vectors_supported()));
@@ -848,10 +847,8 @@ fn pci_enable_msi_range(p: &AqPciDev, min_vecs: u32, max_vecs: u32) -> Option<u3
             let _ = narf_interrupts::vector::free(v);
         }
     };
-    // SAFETY: interrupt delivery is set up by Stage-4 boot.
-    let target = unsafe { narf_interrupts::current_cpu_target_id() };
     // SAFETY: the probe owns the function's configuration space.
-    if unsafe { narf_bus::msi::program_msi(&mut cfg, target, base) }.is_err() {
+    if unsafe { narf_bus::msi::activate_msi(&mut cfg, base, None) }.is_err() {
         release();
         return None;
     }
@@ -1155,7 +1152,8 @@ impl core::fmt::Debug for AqIrqHandler {
 /// `request_irq(pci_irq_vector(pdev, nr), handler, ...)`: a task waits
 /// on the vector and runs `handler` on every interrupt until
 /// [`free_irq`] (NARF delivers device interrupts to tasks; the handler
-/// body is Linux's, run in task context like a threaded handler).
+/// body is Linux's, run in task context like a threaded handler, on the
+/// CPU the vector is delivered to).
 pub fn request_irq(nic: &Arc<AqNic>, nr: u32, handler: AqIrqHandler) -> AqResult {
     let Some(p) = nic.pdev.as_ref() else {
         return Err(NicError::NotSupported);
@@ -1175,7 +1173,7 @@ pub fn request_irq(nic: &Arc<AqNic>, nr: u32, handler: AqIrqHandler) -> AqResult
     }
     let gen = p.irq_gen[nr as usize].fetch_add(1, Ordering::AcqRel) + 1;
     let n = nic.clone();
-    narf_scheduler::spawn(async move {
+    narf_interrupts::irq_thread::spawn_irq_thread(v, async move {
         aq_irq_thread(n, nr, v, gen, handler).await;
     });
     intx_unmask(p, v);
@@ -1245,7 +1243,7 @@ async fn aq_irq_thread(nic: Arc<AqNic>, nr: u32, v: u8, gen: u32, handler: AqIrq
 /// INTx line `aq_vec_isr_legacy`; on success the vector's bit joins
 /// `msix_entry_mask` and, under MSI-X, `affinity_mask` becomes the
 /// vector's affinity hint (`irq_update_affinity_hint`; the vector stays
-/// delivered to the probing CPU, as a hint does not move it).
+/// where the interrupt core placed it, as a hint does not move it).
 pub fn aq_pci_func_alloc_irq(
     nic: &Arc<AqNic>,
     i: u32,

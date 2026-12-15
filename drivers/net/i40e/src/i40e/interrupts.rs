@@ -193,29 +193,25 @@ impl Interrupts {
         }
     }
 
+    /// `request_irq` of every vector: the interrupt core places each one
+    /// (re-activation after a reset keeps its CPU). As
+    /// `i40e_vsi_request_irq_msix` does, each queue vector then gets the
+    /// hint `cpumask_local_spread(v_idx, -1)` (`irq_update_affinity_hint`,
+    /// which does not move it); the misc vector (`i40e_setup_misc_vector`)
+    /// gets none.
     fn program_table(&mut self) -> Result<(), I40eError> {
         let Some(table) = self.table.as_mut() else {
             return Ok(());
         };
         for (index, &vector) in self.vectors.iter().enumerate() {
-            #[cfg(target_arch = "x86_64")]
-            let cpu = super::rss::queue_cpu(index.saturating_sub(1));
-            #[cfg(target_arch = "x86_64")]
-            let target = narf_interrupts::apic_id_of_cpu(cpu as usize)
-                .filter(|&id| id <= 255)
-                .or_else(|| {
-                    // SAFETY: interrupt controller is initialized before PCI probe.
-                    Some(unsafe { narf_interrupts::current_cpu_target_id() })
-                })
-                .filter(|&id| id <= 255)
-                .ok_or(I40eError::InterruptSetup)?;
-            #[cfg(target_arch = "aarch64")]
-            // The ITS currently publishes only collection 0. Queue workers
-            // can still run on any CPU; do not target an unmapped collection.
-            let target = 0;
             // SAFETY: reserved entries; table disabled until enable finishes.
-            unsafe { table.program_vector(index as u16, target, vector) }
+            unsafe { table.activate_vector(index as u16, vector, None) }
                 .map_err(|_| I40eError::InterruptSetup)?;
+            if let Some(queue) = index.checked_sub(1) {
+                let cpu = super::rss::queue_cpu(queue) as usize;
+                let hint = narf_lib::cpumask::CpuMask::single(cpu);
+                let _ = narf_interrupts::affinity::irq_update_affinity_hint(vector, Some(&hint));
+            }
         }
         Ok(())
     }
