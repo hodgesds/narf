@@ -181,6 +181,13 @@ static BLOCKED: IrqSafeSpinLock<BTreeMap<u16, BTreeSet<[u8; 7]>>> =
 
 /// Whether `peer` (`[address_type, bd_addr]`) is blocked on
 /// controller `index`.
+///
+/// No production caller yet: enforcement belongs in the pump
+/// connect path (tracker #3748 follow-on), which must first
+/// translate its HCI peer address types to the mgmt types used
+/// as registry keys here. Until that lands only the mgmt smoke
+/// test calls this, so silence dead-code for this query alone.
+#[allow(dead_code)]
 pub(crate) fn is_blocked(index: u16, peer: &[u8; 7]) -> bool {
     BLOCKED
         .lock()
