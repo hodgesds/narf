@@ -3944,10 +3944,26 @@ fn smoke_vmx_foundation_decode() -> TestResult {
         dr.dr_number == 7 && dr.from_dr && dr.register == 2,
         "MOV-DR qualification wrong"
     );
-    let io = IoQualification::decode(3 | (1 << 5) | (1 << 6) | (0x3F8u64 << 16));
+    // SDM Table 28-5: bit 3 IN, bit 4 string, bit 5 REP,
+    // bit 6 immediate port.
+    let io = IoQualification::decode(3 | (1 << 3) | (1 << 6) | (0x3F8u64 << 16));
     check!(
-        io.access_size == 4 && io.immediate_port && io.input && io.port == 0x3F8,
+        io.access_size == 4
+            && io.input
+            && !io.string
+            && !io.rep
+            && io.immediate_port
+            && io.port == 0x3F8,
         "I/O qualification misdecoded"
+    );
+    let rep_outs = IoQualification::decode((1 << 4) | (1 << 5) | (0x80u64 << 16));
+    check!(
+        rep_outs.access_size == 1
+            && !rep_outs.input
+            && rep_outs.string
+            && rep_outs.rep
+            && !rep_outs.immediate_port,
+        "REP OUTS qualification misdecoded"
     );
     let ept = EptViolationQualification::decode(0b1111_0101);
     check!(
@@ -4487,7 +4503,8 @@ fn smoke_vmx_guest_fixture() -> TestResult {
     );
     // OUT 0x80, al.
     vmcs.write(field::VM_EXIT_REASON, 30);
-    vmcs.write(field::EXIT_QUALIFICATION, (0x80 << 16) | (1 << 5));
+    // Immediate port: bit 6 (SDM Table 28-5).
+    vmcs.write(field::EXIT_QUALIFICATION, (0x80 << 16) | (1 << 6));
     vcpu.regs.rax = 0x55;
     match dispatch_exit(&mut vcpu, &mut vmcs, &Env) {
         Dispatch::Exit(Exit::Io(io)) if io.port == 0x80 && io.value == 0x55 && !io.input => {}

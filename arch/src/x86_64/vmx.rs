@@ -1075,10 +1075,11 @@ impl MovDrQualification {
     }
 }
 
-/// Qualification for I/O instruction (reason 30): bits 2:0 access
-/// size minus one, bit 3 string instruction, bit 4 REP prefix,
-/// bit 5 operand encoding (0 = DX, 1 = immediate), bit 6 direction
-/// (0 = OUT, 1 = IN), bits 31:16 port number.
+/// Qualification for I/O instruction (reason 30, SDM Vol. 3C
+/// Table 28-5; Linux `handle_io`): bits 2:0 access size minus
+/// one, bit 3 direction (0 = OUT, 1 = IN), bit 4 string
+/// instruction, bit 5 REP prefix, bit 6 operand encoding
+/// (0 = DX, 1 = immediate), bits 31:16 port number.
 #[derive(Copy, Clone, PartialEq, Eq, Debug)]
 pub struct IoQualification {
     pub access_size: u8,
@@ -1093,10 +1094,10 @@ impl IoQualification {
     pub const fn decode(qualification: u64) -> Self {
         Self {
             access_size: ((qualification & 0x7) as u8) + 1,
-            string: qualification & (1 << 3) != 0,
-            rep: qualification & (1 << 4) != 0,
-            immediate_port: qualification & (1 << 5) != 0,
-            input: qualification & (1 << 6) != 0,
+            input: qualification & (1 << 3) != 0,
+            string: qualification & (1 << 4) != 0,
+            rep: qualification & (1 << 5) != 0,
+            immediate_port: qualification & (1 << 6) != 0,
             port: ((qualification >> 16) & 0xFFFF) as u16,
         }
     }

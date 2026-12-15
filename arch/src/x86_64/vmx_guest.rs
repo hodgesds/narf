@@ -283,9 +283,10 @@ pub struct GuestControls {
     /// `IA32E_MODE_GUEST` clear; [`write_guest_state`]
     /// toggles it with the guest's `EFER.LMA`.
     pub controls: Controls,
-    /// VPID enabled (guest TLB tagged; flushed with
-    /// `INVVPID`). Without it the TLB is flushed with
-    /// `INVEPT` on every flush request.
+    /// VPID enabled (guest TLB tagged by VPID). Flushes
+    /// are `INVEPT` single-context either way, because
+    /// `INVVPID` keeps guest-physical mappings that a
+    /// memslot change invalidates.
     pub vpid: bool,
     /// `RDTSCP` enabled for the guest (TSC_AUX swapped).
     pub rdtscp: bool,
@@ -3515,8 +3516,9 @@ mod tests {
         );
         assert!(v.complete_io(&mut vmcs, 0));
         assert_eq!(vmcs.read(field::GUEST_RIP), 0x1001);
-        // IN ax, dx merges 16 bits.
-        exit(&mut vmcs, 30, (0x60 << 16) | (1 << 6) | 1, 1);
+        // IN ax, dx merges 16 bits (bit 3 = IN, SDM Table
+        // 28-5).
+        exit(&mut vmcs, 30, (0x60 << 16) | (1 << 3) | 1, 1);
         dispatch_exit(&mut v, &mut vmcs, &env);
         v.complete_io(&mut vmcs, 0x1234_5678);
         assert_eq!(v.regs.rax, 0xAABB_5678);
