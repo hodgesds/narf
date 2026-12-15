@@ -1607,6 +1607,20 @@ dependencies = [
 ]
 
 [[package]]
+name = "narf-drivers-fs-ubifs"
+version = "7.0.0"
+dependencies = [
+ "miniz_oxide",
+ "narf-block",
+ "narf-drivers-storage-mtd",
+ "narf-filesystem",
+ "narf-kernel-test",
+ "narf-lib",
+ "narf-time",
+ "ruzstd 0.8.3",
+]
+
+[[package]]
 name = "narf-drivers-fs-udf"
 version = "7.0.0"
 dependencies = [
@@ -3567,6 +3581,7 @@ dependencies = [
  "narf-drivers-fs-jffs2",
  "narf-drivers-fs-minix",
  "narf-drivers-fs-squashfs",
+ "narf-drivers-fs-ubifs",
  "narf-drivers-fs-udf",
  "narf-drivers-gpio",
  "narf-drivers-gpu",
@@ -4156,6 +4171,7 @@ dependencies = [
  "narf-drivers-fs-jffs2",
  "narf-drivers-fs-minix",
  "narf-drivers-fs-squashfs",
+ "narf-drivers-fs-ubifs",
  "narf-drivers-fs-udf",
  "narf-filesystem",
  "narf-firmware",
