@@ -1153,7 +1153,10 @@ pub mod v4l2_tests {
         }
         TestResult::Pass
     }
-    kernel_test_in!("drivers/video/v4l2", queue_error_and_disconnect_wake_readers);
+    kernel_test_in!(
+        "drivers/video/v4l2",
+        queue_error_and_disconnect_wake_readers
+    );
 
     fn mmap_frames_blocks_reqbufs() -> TestResult {
         let dev = fresh("c");
