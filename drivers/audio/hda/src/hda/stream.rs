@@ -72,7 +72,12 @@ impl Stream {
     }
     fn configure(&mut self, dev: &IntelHda, params: HwParams) -> Result<(), SoundError> {
         let rates = if self.capture {
-            alloc::vec![SampleRate::R48000]
+            let analog = dev.supported_rates[1].clone();
+            if analog.is_empty() {
+                alloc::vec![SampleRate::R48000]
+            } else {
+                analog
+            }
         } else {
             dev.playback_rates()
         };
@@ -409,7 +414,12 @@ impl Card {
         PcmCapabilities {
             formats,
             rates: if capture {
-                alloc::vec![SampleRate::R48000]
+                let analog = self.0.supported_rates[1].clone();
+                if analog.is_empty() {
+                    alloc::vec![SampleRate::R48000]
+                } else {
+                    analog
+                }
             } else {
                 self.0.playback_rates_for(slot)
             },

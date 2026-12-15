@@ -84,6 +84,10 @@ pub struct IntelHda {
     /// `AC_PAR_PCM` word — the same word `configure_paths` enforces — so
     /// `capabilities()` stays a pure read on a path alsa-lib walks repeatedly.
     pub(super) supported_formats: [Vec<narf_drivers_sound::format::SampleFormat>; 2],
+    /// Analog rates the routed converters can configure, indexed by
+    /// `capture as usize`, queried with `supported_formats`. HDMI/DP
+    /// playback rates come from the sink ELD instead.
+    pub(super) supported_rates: [Vec<narf_drivers_sound::format::SampleRate>; 2],
     /// Brought up and ready for its card, codecs or not (Linux registers a
     /// card for a link with no codec too).
     pub ready: bool,
@@ -438,6 +442,7 @@ impl IntelHda {
             input: IrqSafeSpinLock::new(None),
             inputs: Vec::new(),
             supported_formats: [Vec::new(), Vec::new()],
+            supported_rates: [Vec::new(), Vec::new()],
             streams: [
                 IrqSafeSpinLock::new(super::stream::Stream::new(counts.0, false)),
                 IrqSafeSpinLock::new(super::stream::Stream::new(0, true)),
@@ -636,6 +641,10 @@ impl IntelHda {
         dev.supported_formats = [
             dev.query_supported_formats(false),
             dev.query_supported_formats(true),
+        ];
+        dev.supported_rates = [
+            dev.query_supported_rates(false),
+            dev.query_supported_rates(true),
         ];
         // Linux registers the card whatever the codecs give it; one with no
         // path simply has no PCMs.

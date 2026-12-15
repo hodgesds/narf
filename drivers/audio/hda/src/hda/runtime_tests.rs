@@ -5228,3 +5228,41 @@ fn native_hda_dsp_class_binds_legacy() -> TestResult {
     TestResult::Pass
 }
 kernel_test_in!("audio/hda", native_hda_dsp_class_binds_legacy);
+
+/// #3758: analog rates come from the codec's AC_PAR_PCM word. The
+/// ALC257 fixture's DACs advertise bits 5+6 (44.1 + 48 kHz), so the
+/// card must offer and accept 44.1 kHz and refuse 96 kHz, instead of
+/// the old fixed 48 kHz.
+fn native_hda_analog_rates_from_codec() -> TestResult {
+    use narf_drivers_sound::format::SampleRate;
+    let fixture = match Fixture::build_model(FixtureConfig {
+        alc257: true,
+        ..Default::default()
+    }) {
+        Ok(fixture) => fixture,
+        Err(error) => return TestResult::Fail(error),
+    };
+    let dev = fixture.controller.as_ref().unwrap().clone();
+    if dev.supported_rates[0] != alloc::vec![SampleRate::R44100, SampleRate::R48000] {
+        return TestResult::Fail("ALC257 playback rates must be 44.1+48 kHz");
+    }
+    let card = super::super::stream::Card(dev.clone());
+    if card.capabilities(false).rates != dev.supported_rates[0] {
+        return TestResult::Fail("capabilities must advertise the codec rates");
+    }
+    let mut playback = match card.open(false, 0) {
+        Ok(stream) => stream,
+        Err(_) => return TestResult::Fail("open playback"),
+    };
+    let mut params = super::super::stream::default_params();
+    params.rate = SampleRate::R96000;
+    if playback.configure(params).is_ok() {
+        return TestResult::Fail("96 kHz must be refused on this codec");
+    }
+    params.rate = SampleRate::R44100;
+    if playback.configure(params).is_err() || playback.prepare().is_err() {
+        return TestResult::Fail("44.1 kHz must configure and prepare");
+    }
+    TestResult::Pass
+}
+kernel_test_in!("audio/hda", native_hda_analog_rates_from_codec);

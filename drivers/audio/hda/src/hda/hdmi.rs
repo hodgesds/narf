@@ -1027,7 +1027,14 @@ impl IntelHda {
     /// [`Self::playback_rates`] of one PCM.
     pub(super) fn playback_rates_for(&self, slot: Option<PcmSlot>) -> Vec<SampleRate> {
         let Some((_, _, rates)) = self.hdmi_limits_for(slot) else {
-            return alloc::vec![SampleRate::R48000];
+            // Analog PCM (or no HDMI ports at all): the codec's own
+            // AC_PAR_PCM rate set, 48 kHz when the query found none.
+            let analog = self.supported_rates[0].clone();
+            return if analog.is_empty() {
+                alloc::vec![SampleRate::R48000]
+            } else {
+                analog
+            };
         };
         let rates: Vec<SampleRate> = [
             (1, SampleRate::R44100),
