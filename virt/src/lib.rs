@@ -85,11 +85,7 @@
 //!   `compat/linux-kvm-uapi` (#3465) and are marshalled as
 //!   byte buffers here until that merges.
 //!
-//! What is NOT here: a direct-map guest-memory reader for
-//! VMX MMIO decode (the VMX bridge reads nothing until the
-//! kernel adapter supplies one, so MMIO decode reports an
-//! emulation error), in-kernel
-//! irqchip/PIT delivery (P3b models in [`irqchip`];
+//! What is NOT here: in-kernel irqchip/PIT delivery (P3b models in [`irqchip`];
 //! exit-path routing and injection not wired), guest
 //! entry itself (the bridges construct a real SVM or VMX
 //! backend per vCPU on `KVM_CREATE_VCPU`, drive
@@ -99,7 +95,9 @@
 //! when the host XSAVE mask is usable), eventfd
 //! subsystem hookup, hardware validation. The devfs node
 //! is registered by the filesystem adapter above, visible
-//! only with a selectable backend. Nothing in this crate
+//! only with a selectable backend; it routes Intel hosts to
+//! the VMX bridge (with a direct-map guest-memory reader for
+//! MMIO decode) and AMD hosts to the SVM bridge. Nothing in this crate
 //! has run a guest on hardware yet.
 
 #![no_std]

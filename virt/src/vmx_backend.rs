@@ -58,10 +58,11 @@
 //!
 //! Honest seams: memslot pages come from the registry's
 //! pinned set (real MM pins, as for SVM) and entry is gated
-//! by [`RunGate`] on a usable host XSAVE mask; [`VmxBridge`] constructs
-//! backends with [`NoPhysRead`] until the kernel adapter
-//! supplies a direct-map reader (so MMIO decode reports
-//! emulation errors rather than guessing); one vCPU per
+//! by [`RunGate`] on a usable host XSAVE mask; [`VmxBridge`] gives
+//! backends the reader set by [`VmxBridge::set_phys_reader`]
+//! (the devfs adapter installs its direct map), or
+//! [`NoPhysRead`] when none is set, so MMIO decode reports
+//! emulation errors rather than guessing; one vCPU per
 //! SLAT root; TSC scaling refused (`ENOSYS`).
 //!
 //! Hardware untested: no guest has run through this wiring
@@ -1151,10 +1152,13 @@ impl<P: PagePool> VcpuBackend for VmxRunBackend<P> {
 // ── Chardev bridge (VMX) ────────────────────────────────────
 
 /// What [`VmxBridge`] gives a backend for guest-memory
-/// reads until the kernel adapter wires its direct map.
+/// reads when no reader has been set.
 static NO_PHYS_READ: NoPhysRead = NoPhysRead;
 
-type BridgeBackend = VmxRunBackend<BridgeSlatPool>;
+/// Boxed once at creation: checkout and checkin move the
+/// backend in and out of its entry on every `KVM_RUN`, and the
+/// guest state it carries is too large to copy on each move.
+type BridgeBackend = alloc::boxed::Box<VmxRunBackend<BridgeSlatPool>>;
 
 struct VmxBridgeEntry {
     vm: u32,
@@ -1235,6 +1239,7 @@ pub struct VmxBridge<
     enablement: VmxCpuEnablement<O, A>,
     gate: RunGate,
     host_xsave_mask: u64,
+    phys: &'static (dyn HostPhysRead + Sync),
 }
 
 impl<S: BridgePageSource> VmxBridge<S> {
@@ -1282,7 +1287,21 @@ impl<S: BridgePageSource, O: VmxCpuOps, A: VmxonAllocator> VmxBridge<S, O, A> {
             enablement: VmxCpuEnablement::new(ops, vmxon_alloc),
             gate,
             host_xsave_mask,
+            phys: &NO_PHYS_READ,
         }
+    }
+
+    /// Install the host-physical reader that vCPUs created
+    /// from now on use for MMIO instruction decode and the
+    /// PAE PDPTE load. Until one is set, those reads fail
+    /// ([`NoPhysRead`]).
+    ///
+    /// # Safety
+    /// `phys` must read only memory the kernel may read. It
+    /// is handed HPAs of pinned memslot pages from the EPT
+    /// leaves, never caller-chosen addresses.
+    pub unsafe fn set_phys_reader(&mut self, phys: &'static (dyn HostPhysRead + Sync)) {
+        self.phys = phys;
     }
 
     pub fn run_gate(&self) -> RunGate {
@@ -1420,7 +1439,7 @@ impl<S: BridgePageSource, O: VmxCpuOps, A: VmxonAllocator> VmxBridge<S, O, A> {
                 blocks[0].pa(),
                 vpid,
                 xsave_areas,
-                &NO_PHYS_READ,
+                self.phys,
             )
         };
         let backend = match backend {
@@ -1437,7 +1456,7 @@ impl<S: BridgePageSource, O: VmxCpuOps, A: VmxonAllocator> VmxBridge<S, O, A> {
             vm,
             vcpu,
             vpid,
-            backend: Some(backend),
+            backend: Some(alloc::boxed::Box::new(backend)),
             blocks,
             xsave_areas: xsave_pages.is_some(),
             last_run_cpu: None,
