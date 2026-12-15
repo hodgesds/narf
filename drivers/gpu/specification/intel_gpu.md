@@ -3878,7 +3878,7 @@ a late poll that finds the condition met progresses instead of timing out.
 | Native gamma activation/bypass | 1024-entry Pipe-A LUT, owned copies/blobs, safe inactive preload, preserved flips and later-frame restoration | Implemented; native fixtures pass |
 | Extended dGPU controls/telemetry | Bounded admin-gated DG2 PL1 actor with retained boot ceiling/readback, cached fan RPM and owned BMG thermal discovery | Implemented; native fixtures pass |
 | Compatibility dispatcher | Exact Xe-first wire routing on live GuC cards, shared WB GEM/PRIME/syncobj identity, observed discovery/SSEU and WB-only compatibility cache/mmap/softpin policy | Implemented; native fixtures pass |
-| VM/address mirrors | USERPTR invalidation/MMU notifier, i915 GEM_USERPTR, fault-mode/CPU mirrors and separately qualified nonfault long-running VMs | Open; memory/ interval notifiers landed (non-blocking callbacks fired by every translation change, pins bound device access) and Xe MAP_USERPTR re-collects, rebuilds or drops invalidated bindings at EXEC with native fixtures added (§20). Swap, lazy-free and compaction now refuse pinned pages, and VRAM CPU mappings are revoked and refaulted across runtime suspend (§20); i915 GEM_USERPTR (`i915_gem_userptr_ioctl`) and the Xe LR_MODE/FAULT_MODE VM flags with PREFETCH are admitted ("Completion of Intel iGPU and Discrete Arc Support"); CPU-address-mirror VMs are admitted on USM devices behind `narf.intel.svm=1`, populated by PREFETCH and by the fault service, zapped by CPU invalidations and refaulted at EXEC (§20, native fixtures added); with the option VMs take ASIDs (CTX_ASID in every job's LRC), the GuC's REPORT_PAGE_FAULT_REQ_DESC is queued to a device fault service that collects through the creator's grabbed address space, the GT owner rebinds the running jobs' tables, invalidates the PPGTT range by ASID and then answers PAGE_FAULT_RES_DESC, and DRM_IOCTL_XE_MADVISE sets mirror attributes and buffer-VMA PAT indices (native fixtures). Open: UM queues in the ADS (DMA-contiguous memory), so no firmware fault is delivered yet; VRAM migration (no drm_pagemap without ZONE_DEVICE); PURGEABLE_STATE madvise; a silicon run |
+| VM/address mirrors | USERPTR invalidation/MMU notifier, i915 GEM_USERPTR, fault-mode/CPU mirrors and separately qualified nonfault long-running VMs | Open; memory/ interval notifiers landed (non-blocking callbacks fired by every translation change, pins bound device access) and Xe MAP_USERPTR re-collects, rebuilds or drops invalidated bindings at EXEC with native fixtures added (§20). Swap, lazy-free and compaction now refuse pinned pages, and VRAM CPU mappings are revoked and refaulted across runtime suspend (§20); i915 GEM_USERPTR (`i915_gem_userptr_ioctl`) and the Xe LR_MODE/FAULT_MODE VM flags with PREFETCH are admitted ("Completion of Intel iGPU and Discrete Arc Support"); CPU-address-mirror VMs are admitted on USM devices behind `narf.intel.svm=1`, populated by PREFETCH and by the fault service, zapped by CPU invalidations and refaulted at EXEC (§20, native fixtures added); with the option VMs take ASIDs (CTX_ASID in every job's LRC), the GuC's REPORT_PAGE_FAULT_REQ_DESC is queued to a device fault service that collects through the creator's grabbed address space, the GT owner rebinds the running jobs' tables, invalidates the PPGTT range by ASID and then answers PAGE_FAULT_RES_DESC, and DRM_IOCTL_XE_MADVISE sets mirror attributes and buffer-VMA PAT indices (native fixtures). Open: UM queues in the ADS (DMA-contiguous memory), so no firmware fault is delivered yet; VRAM migration (no drm_pagemap without ZONE_DEVICE); per-VMA purgeable state / global reclaim hook / VRAM-WC purge; a silicon run |
 | Local-memory management | Nonvisible allocation beyond the exact opted-in BMG headless profile; eviction/migration, alias revocation and preserved auxiliary system representations | Open; DG2/BMG evict VRAM to system memory (flat-CCS saved) and migrate it back, evict under OOM at GEM_CREATE, re-migrate at exec and drain for suspend ("Completion of Intel iGPU and Discrete Arc Support"); CPU mappings of the BAR window are revoked while runtime-suspended and refault through resume (§20); DG1 publishes VRAM below `GSMBASE` (§5); cross-device VRAM PRIME runs with static attachments, and peer-to-peer behind `narf.intel.prime_p2p=1` (§19), unvalidated on hardware. Dynamic (move-notify) importers, in-place suspend of a pinned VRAM export, import mmap through the exporter and integrated-display scanout of an import are implemented with native fixtures (§19), and a CPU-mapped VRAM export migrates with its mappings behind `narf.intel.prime_mmap_migrate=1` (§19; DG2 Flat-CCS exports stay in VRAM); alias revocation and nonvisible allocation beyond the BMG headless profile remain |
 | Client-free CCS reconfiguration | Card-lifetime primary/render leases; admin-gated asynchronous reset, all-engine startup proofs and fresh-epoch publication | Implemented; native fixtures pass |
 | GuC width-one load balancing | Same-class placement mask, private per-restore hardware engine receipt, migration-aware watchdog, retained LRC/VM/retirement ownership | Implemented; native fixtures pass |
@@ -8071,9 +8071,19 @@ code is `intel_gpu_xe_svm.rs` (`intel_gpu_xe_vm::svm`).
   part to default attributes (`xe_svm_range_set_default_attr`). A preferred
   device fd is ENOENT (`xe_drm_pagemap_from_fd` without
   `CONFIG_DRM_XE_PAGEMAP`), an atomic fault under `DRM_XE_ATOMIC_CPU` on a
-  dGPU EACCES. NARF refuses `DRM_XE_VMA_ATTR_PURGEABLE_STATE` (EOPNOTSUPP: no
-  purgeable objects) and compressed PAT indices, and sets no
-  `XE_USM_PPGTT_PTE_AE`, so atomic advice changes nothing else.
+  dGPU EACCES. `DRM_XE_VMA_ATTR_PURGEABLE_STATE` records WILLNEED/DONTNEED
+  on the buffer objects backing the range, on the same purgeable state and
+  shrinker as i915 GEM_MADVISE, and reports retained through
+  `retained_ptr` (0 only for an already-purged object; a non-null
+  `retained_ptr` must start zeroed). With no per-VMA purgeable state,
+  DONTNEED is recorded only when the range covers every mapping of the
+  object and no other VM maps it, and never for imported, PRIME-attached
+  or USERPTR objects; the shrinker reclaims system write-back frames only,
+  once unbound and solely handle-owned, under same-open allocation
+  pressure (no global reclaim hook, no VRAM/WC purge, and
+  `HAS_PURGING_SUPPORT` stays unadvertised). NARF refuses compressed PAT
+  indices and sets no `XE_USM_PPGTT_PTE_AE`, so atomic advice changes
+  nothing else.
 - **Invalidation.** Callbacks do not block. An invalidated range is left out
   of every job built afterwards, and EXEC refaults it from the creator's
   context, leaving it unmapped if that fails. An UNMAP also
@@ -8097,14 +8107,16 @@ Fixtures: `drivers/gpu/intel_gpu_xe`:
 `smoke_xe_svm_guc_fault_descriptor_and_reply`,
 `smoke_xe_usm_asids_fault_queue_and_ppgtt_invalidation`,
 `smoke_xe_madvise_args_split_zap_and_autoreset`,
-`smoke_xe_madvise_option_off_and_battlemage_system_pages`;
+`smoke_xe_madvise_without_svm_and_battlemage_system_pages`,
+`smoke_xe_madvise_purgeable_records_dontneed_and_reports_purged`;
 `drivers/gpu/intel_gpu_user`:
 `smoke_xe_svm_gpu_fault_populates_zaps_and_refaults` and
 `smoke_xe_svm_guc_fault_rebinds_running_job_and_acks` (Lunar Lake GT model).
 Not done: the ADS UM queues (so firmware delivers no fault), faults from the
 standalone media GT, zapping running jobs' PTEs on a CPU invalidation (they
-keep their pins, as for USERPTR), VRAM migration, PURGEABLE_STATE, and a
-silicon run.
+keep their pins, as for USERPTR), VRAM migration, per-VMA purgeable
+state (partial-range DONTNEED), a global purgeable reclaim hook,
+VRAM/WC purge, and a silicon run.
 
 ### Pinned USERPTR pages survive reclaim — native fixtures added
 

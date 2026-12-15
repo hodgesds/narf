@@ -230,11 +230,16 @@ fn userptr_range_ok(user_ptr: u64, user_size: u64) -> bool {
         .is_some_and(|end| end <= USER_VA_LIMIT)
 }
 
+/// The system-memory bound [`charge`] enforces.
+fn charge_limit() -> u64 {
+    ((narf_memory::frame::stats().total as u64 * PAGE) / 2).min(512 * 1024 * 1024)
+}
+
 /// Charge `size` bytes to the system-memory bound for an object's lifetime,
 /// including after GEM_CLOSE while a VMA/VM/job still owns it. Closing
 /// handles cannot bypass this bound.
 fn charge(size: u64) -> Result<(), FsError> {
-    let limit = ((narf_memory::frame::stats().total as u64 * PAGE) / 2).min(512 * 1024 * 1024);
+    let limit = charge_limit();
     LIVE_BYTES
         .fetch_update(Ordering::AcqRel, Ordering::Acquire, |live| {
             live.checked_add(size).filter(|next| *next <= limit)
@@ -437,6 +442,20 @@ impl GemObject {
     /// Bound in some VM's published mapping set (Linux xe_bo_is_vm_bound).
     pub(crate) fn vm_bound(&self) -> bool {
         self.vm_binds.load(Ordering::Acquire) != 0
+    }
+
+    /// Published VM mappings naming this object, across every VM. Xe
+    /// purgeable advice compares it against one VM's mappings so a
+    /// DONTNEED range cannot strand another VM's WILLNEED VMA.
+    pub(crate) fn vm_bind_count(&self) -> u32 {
+        self.vm_binds.load(Ordering::Acquire)
+    }
+
+    /// Exported dma-buf attachments or external pins exist (Linux
+    /// blocks exported dma-bufs from purgeable DONTNEED state).
+    pub(crate) fn has_prime_attachments(&self) -> bool {
+        let prime = self.prime.lock();
+        prime.peer != 0 || prime.host != 0 || prime.pins != 0
     }
 
     pub(crate) fn vm_bind(&self) {
@@ -1893,6 +1912,14 @@ impl GemState {
         })
     }
 
+    /// Fixture entry to the purgeable shrinker, which production runs
+    /// only under same-open allocation pressure.
+    #[cfg(feature = "kernel-test")]
+    pub(crate) fn fixture_shrink_purgeable(&self) -> u64 {
+        let mut handles = self.handles.lock();
+        Self::shrink_purgeable_locked(&mut handles)
+    }
+
     #[cfg(feature = "kernel-test")]
     pub(crate) fn fixture_pending_usage(&self) -> (usize, u64) {
         let _handles = self.handles.lock();
@@ -1954,12 +1981,21 @@ impl GemState {
         }
         let mut handles = self.handles.lock();
         if !self.capacity(&handles, size) {
-            // Allocation pressure: run this open's purgeable shrinker
-            // once, as Linux reclaim runs the BO shrinker, then retry.
+            return Err(FsError::OutOfMemory);
+        }
+        // Allocation pressure: a system placement whose charge would
+        // fail first runs this open's purgeable shrinker once, as Linux
+        // reclaim runs the BO shrinker, then the allocation retries
+        // against the reclaimed charge. (The per-open capacity bound
+        // above no longer gates admission, so the charge bound is the
+        // pressure signal that remains.)
+        if matches!(placement, Placement::System | Placement::SystemWc)
+            && LIVE_BYTES
+                .load(Ordering::Acquire)
+                .checked_add(size)
+                .is_none_or(|next| next > charge_limit())
+        {
             Self::shrink_purgeable_locked(&mut handles);
-            if !self.capacity(&handles, size) {
-                return Err(FsError::OutOfMemory);
-            }
         }
         let next = handles.next.checked_add(1).ok_or(FsError::OutOfMemory)?;
         // Global uniqueness lets imported objects keep one stable mmap
@@ -2364,8 +2400,9 @@ impl GemState {
     /// The purgeable shrinker over this open's objects: purge every
     /// eligible DONTNEED object the handle table solely owns and
     /// stop counting its storage against the file bound. Returns
-    /// bytes reclaimed. Scoped to one open; a global reclaim hook
-    /// and the xe MADVISE wiring are the remainder (issue #3510).
+    /// bytes reclaimed. Scoped to one open and invoked under
+    /// same-open allocation pressure; a global reclaim hook and
+    /// VRAM/WC purge are the remainder (issue #3510).
     fn shrink_purgeable_locked(handles: &mut Handles) -> u64 {
         let mut reclaimed = 0;
         for object in handles.objects.values() {
