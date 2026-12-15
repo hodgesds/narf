@@ -960,23 +960,31 @@ impl<B: BlockDevice + 'static> BtrfsNode<B> {
                 return Err(FsError::CrossDevice);
             }
             let _path_mutation = narf_filesystem::begin_path_mutation(self, &[name]);
-            let (source_root, source_id) = match (source.tree_root, source.tree_id) {
-                (Some(root), Some(id)) => (root, id),
-                (None, None) => (vol.fs_tree_root().0, vol.fs_tree_id()),
-                _ => return Err(FsError::InvalidData),
-            };
+            let source_tree = (source.tree_root, source.tree_id);
+            // The live root is sampled inside the administrative span, not
+            // before it: sampled here, it could be superseded and its blocks
+            // recycled by an operation staging while this one waits for the
+            // transaction to close (#3941).
             autogrow!(
                 admin,
                 vol,
-                crate::write::create_snapshot_with_qgroup(
-                    &vol,
-                    self.ino,
-                    source_root,
-                    source_id,
-                    name,
-                    readonly,
-                    inherit.clone(),
-                )
+                async {
+                    let (source_root, source_id) = match source_tree {
+                        (Some(root), Some(id)) => (root, id),
+                        (None, None) => (vol.fs_tree_root().0, vol.fs_tree_id()),
+                        _ => return Err(FsError::InvalidData),
+                    };
+                    crate::write::create_snapshot_with_qgroup(
+                        &vol,
+                        self.ino,
+                        source_root,
+                        source_id,
+                        name,
+                        readonly,
+                        inherit.clone(),
+                    )
+                    .await
+                }
                 .await
             )?;
             Ok(())

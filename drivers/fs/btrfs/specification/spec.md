@@ -723,6 +723,19 @@ and joins again (`VolCore::exclusive`). One orphan is evicted at a time
 `smoke_btrfs_orphan_eviction_beside_lookups`,
 `smoke_btrfs_quota_two_concurrent_writers`).
 
+Space a batch allocated and dropped again before any commit recorded it — a
+sealed tree block a published root named, a data extent an overwritten file
+named — returns to the batch's allocator only once nobody but the staging
+operation can still walk the root that named it (`readers_quiet`): no reader
+epoch active, no root pinned, and no other operation joined. The joined
+count is what covers the write paths, which sample `fs_tree_root()` and walk
+it with no reader epoch but always joined or with the transaction closed;
+spans that are neither (lock-free reads, the tree log, `load_inode`, a data
+write stepped out for its I/O) take the reader epoch instead, entered before
+the join is given up (#3941). Tested by
+`smoke_btrfs_batch_reuse_waits_for_joined_operations` and
+`smoke_btrfs_rename_beside_overwrites`.
+
 Filesystem constructors execute without the registry lock held. Missing
 sources return `FsError::NotFound`; failed construction publishes no mount.
 Device ownership remains pinned by the returned filesystem instance.

@@ -780,6 +780,26 @@ impl<B: BlockDevice> Drop for ReaderGuard<B> {
     }
 }
 
+/// A data operation stepped out of the transaction for its I/O
+/// ([`BtrfsVolume::step_out_for_io`]), holding the reader epoch that keeps
+/// the root it sampled before stepping out walkable meanwhile. The epoch is
+/// entered before the join is given up, so there is no instant at which
+/// neither protects the sampled root, and it is released only after
+/// [`Self::step_in`] has rejoined (#3941).
+pub(crate) struct SteppedOut<'a, B: BlockDevice> {
+    upgrade: Option<crate::txn_gate::Upgrade<'a>>,
+    _reader: ReaderGuard<B>,
+}
+
+impl<B: BlockDevice> SteppedOut<'_, B> {
+    /// Join the transaction again, waiting behind any close.
+    pub(crate) async fn step_in(self) {
+        if let Some(upgrade) = self.upgrade {
+            upgrade.step_in().await;
+        }
+    }
+}
+
 /// Guard of [`VolCore::hold_commits`]; releases the hold when dropped (also
 /// when the operation's future is dropped mid-way).
 #[derive(Debug)]
@@ -4171,12 +4191,23 @@ impl<B: BlockDevice + 'static> BtrfsVolume<B> {
     /// nothing a commit needs — a data write between its extent carve and
     /// its staging (Linux writes data with no transaction handle) — so a
     /// commit, and every operation queued behind it, need not wait for its
-    /// I/O. `None` when the caller is not joined, or when a multi-stage
-    /// operation keeps its stages in one transaction ([`Self::hold_commits`]).
-    /// Join again with [`crate::txn_gate::Upgrade::step_in`].
-    pub(crate) fn step_out_for_io(&self) -> Option<crate::txn_gate::Upgrade<'_>> {
-        (!self.commits_held() && self.txn_gate.joined_by_current())
-            .then(|| crate::txn_gate::Upgrade::step_out(&self.txn_gate))
+    /// I/O. The caller may still walk the root it sampled before stepping
+    /// out (a partial write reads the old window through it), and once out
+    /// it no longer counts as joined for [`Self::readers_quiet`], so the
+    /// returned guard holds a reader epoch across the whole span, entered
+    /// before the join is given up. A caller that stays joined — not joined
+    /// at all, or a multi-stage operation keeping its stages in one
+    /// transaction ([`Self::hold_commits`]) — gets the epoch alone, which
+    /// covers its walk the same way. Join again with
+    /// [`SteppedOut::step_in`].
+    pub(crate) fn step_out_for_io(&self) -> SteppedOut<'_, B> {
+        let reader = self.begin_reader();
+        let upgrade = (!self.commits_held() && self.txn_gate.joined_by_current())
+            .then(|| crate::txn_gate::Upgrade::step_out(&self.txn_gate));
+        SteppedOut {
+            upgrade,
+            _reader: reader,
+        }
     }
 
     /// The cross-directory rename lock (see the field).
@@ -4651,8 +4682,14 @@ impl<B: BlockDevice + 'static> BtrfsVolume<B> {
     }
 
     /// Read and decode the inode item `(ino, INODE_ITEM, 0)` from the default
-    /// FS tree.
+    /// FS tree. The reader epoch is taken here, before the root is sampled:
+    /// callers reach this joined, under a reader epoch of their own, and
+    /// neither — a namespace change resolving a name before it joins, a
+    /// truncate or fallocate refreshing its cache after its last step has
+    /// left the transaction — and the walk must not cross a staging that
+    /// recycled the sampled root's blocks either way (#3941).
     pub async fn load_inode(&self, ino: u64) -> Result<InodeItem, FsError> {
+        let _reader = self.begin_reader();
         let (fs_root, _) = self.fs_tree_root();
         self.load_inode_in(fs_root, ino).await
     }
@@ -5321,15 +5358,37 @@ impl<B: BlockDevice + 'static> BtrfsVolume<B> {
         }
     }
 
-    /// Whether no lock-free reader is walking a tree right now: no reader
-    /// epoch is active and no root is pinned. Only then may space a batch
-    /// allocated and dropped again — a sealed tree block a published root
-    /// named, a data extent an overwritten file named — go back to the
-    /// batch's allocator for reuse; a reader that sampled the older root
-    /// could otherwise walk into the reused range (the within-batch twin
-    /// of [`ReaderEpochs`]' commit-side withholding).
+    /// Whether nobody but the caller can still be walking a tree the
+    /// caller's staging is about to supersede: no reader epoch is active,
+    /// no root is pinned, and no other operation is joined to the
+    /// transaction. Only then may space a batch allocated and dropped
+    /// again — a sealed tree block a published root named, a data extent
+    /// an overwritten file named — go back to the batch's allocator for
+    /// reuse; a walker that sampled the older root could otherwise walk
+    /// into the reused range (the within-batch twin of [`ReaderEpochs`]'
+    /// commit-side withholding).
+    ///
+    /// The joined count is what covers the write paths (#3941): they sample
+    /// `fs_tree_root()` and walk it with no reader epoch — some forty sites
+    /// across `write.rs`, `write/fileops.rs` and `write/log_replay.rs` —
+    /// but every one of them runs joined (`autogrow!` joins before the
+    /// operation's first read) or with the transaction closed for itself
+    /// (administrative work and commits; mount-time log replay runs before
+    /// the core is published to any other mount), so counting the other
+    /// joined operations covers them all without a guard per site,
+    /// including sites not yet written. A guard
+    /// per site would also have to be dropped before the operation's own
+    /// staging or the release below could never drain. The spans that are
+    /// neither joined nor closed take the epoch instead: lock-free reads,
+    /// the tree log, [`Self::load_inode`], and a data write stepped out
+    /// for its I/O ([`Self::step_out_for_io`]). The caller's own joins do
+    /// not count against it — it is not walking the root its own staging
+    /// replaces — so a lone operation still drains the deferred release
+    /// at its own staging, as the in-batch reuse requires.
     pub(crate) fn readers_quiet(&self) -> bool {
-        self.reader_epochs.lock().active.is_empty() && self.reader_roots.lock().is_empty()
+        let epochs_quiet = self.reader_epochs.lock().active.is_empty();
+        let roots_quiet = self.reader_roots.lock().is_empty();
+        epochs_quiet && roots_quiet && !self.txn_gate.others_joined()
     }
 
     /// Whether final eviction has started on `(tree, ino)` (see the
