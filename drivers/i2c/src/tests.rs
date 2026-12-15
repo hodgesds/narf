@@ -264,6 +264,53 @@ fn smoke_lpss_i2c_recognises_modern_intel_hids() -> TestResult {
 }
 kernel_test_in!("drivers-i2c", smoke_lpss_i2c_recognises_modern_intel_hids);
 
+fn smoke_lpss_i2c_pci_adl_p_ids() -> TestResult {
+    // #3828: Alder Lake-P Serial IO I2C #0/#1 are PCI functions
+    // (8086:51e8/51e9, Linux intel_lpss_pci bxt_i2c_info), not ACPI
+    // platform devices — the ACPI HID list alone never binds them.
+    use crate::lpss::{
+        is_supported_pci_device, LPSS_I2C_ADL_P_0, LPSS_I2C_ADL_P_1, LPSS_PCI_IC_CLK_KHZ,
+        LPSS_PCI_VENDOR, SUPPORTED_PCI_DEVICE_IDS,
+    };
+    if LPSS_PCI_VENDOR != 0x8086
+        || LPSS_I2C_ADL_P_0 != 0x51e8
+        || LPSS_I2C_ADL_P_1 != 0x51e9
+        || SUPPORTED_PCI_DEVICE_IDS != [0x51e8, 0x51e9]
+        || !is_supported_pci_device(0x51e8)
+        || !is_supported_pci_device(0x51e9)
+        // Neighbours are other functions: HECI 51e0, SMBus 51a3,
+        // SPI flash 51a4, HDA 51c8, SATA 51d3, I2C #2 51ea (not
+        // claimed in this slice).
+        || is_supported_pci_device(0x51e0)
+        || is_supported_pci_device(0x51a3)
+        || is_supported_pci_device(0x51a4)
+        || is_supported_pci_device(0x51c8)
+        || is_supported_pci_device(0x51d3)
+        || is_supported_pci_device(0x51ea)
+        // bxt_i2c_info.clk_rate = 133 MHz.
+        || LPSS_PCI_IC_CLK_KHZ != 133_000
+    {
+        return TestResult::Fail("ADL-P LPSS I2C PCI claim drifted");
+    }
+    // A PCI-probed adapter's companion is the function's, not its
+    // registry name; clearing it must not resurrect the name.
+    let (phys, len) = make_synthetic_mmio(true);
+    let mut drv = lpss_new_for_test("lpss-i2c-00:15.0".to_string(), phys, len);
+    if drv.acpi_companion().as_deref() != Some("lpss-i2c-00:15.0") {
+        return TestResult::Fail("LPSS default companion is not the ACPI node name");
+    }
+    drv.set_acpi_companion(None);
+    if drv.acpi_companion().is_some() {
+        return TestResult::Fail("LPSS PCI companion was not cleared");
+    }
+    drv.set_acpi_companion(Some("\\_SB.PC00.I2C0".to_string()));
+    if drv.acpi_companion().as_deref() != Some("\\_SB.PC00.I2C0") {
+        return TestResult::Fail("LPSS PCI companion was not recorded");
+    }
+    TestResult::Pass
+}
+kernel_test_in!("drivers-i2c", smoke_lpss_i2c_pci_adl_p_ids);
+
 fn smoke_lpss_i2c_probe_rejects_bad_mmio() -> TestResult {
     // No COMP_TYPE seed -> probe must reject with BadHardware.
     let (phys, len) = make_synthetic_mmio(false);

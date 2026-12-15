@@ -64,6 +64,12 @@ impl MmioDwRegs {
         Self { base: base.raw() }
     }
 
+    /// Mapped BAR window constructor (PCI probe): `virt` is the
+    /// `MmioRegion::virt` `map_bar` returned for the function.
+    pub(crate) fn from_virt(virt: u64) -> Self {
+        Self { base: virt }
+    }
+
     pub(crate) fn from_mapping(mapping: narf_memory::ioremap::IoMapping) -> Self {
         // IoMapping is a persistent, cache-owned mapping, not a drop guard.
         Self { base: mapping.va() }

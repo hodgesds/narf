@@ -8,6 +8,9 @@
 // - drivers/acpi/x86/lpss.c (GPL-2.0-only)
 //   Derived work from Linux: https://github.com/torvalds/linux/blob/v7.4-rc5/drivers/acpi/x86/lpss.c
 //   Original authors: Intel Corporation
+// - drivers/mfd/intel-lpss-pci.c (GPL-2.0-only)
+//   Derived work from Linux: https://github.com/torvalds/linux/blob/v7.4-rc5/drivers/mfd/intel-lpss-pci.c
+//   Original authors: Intel Corporation
 // - drivers/mfd/intel-lpss.c (GPL-2.0-only)
 //   Derived work from Linux: https://github.com/torvalds/linux/blob/v7.4-rc5/drivers/mfd/intel-lpss.c
 //   Original authors: Intel Corporation
@@ -33,9 +36,10 @@
 //! AMD FCH uses, but adds:
 //! - An LPSS-private register page above the DW core (at offset 0x200;
 //!   holds PCH-specific clock-gating + reset bits).
-//! - On modern silicon (Tiger Lake / Alder Lake / Raptor Lake), the
-//!   controllers are presented through ACPI as MMIO platform devices
-//!   ("LPSS-ACPI" mode).
+//! - Presentation varies by generation: ACPI MMIO platform devices
+//!   ("LPSS-ACPI" mode) on some, PCI functions bound by Linux
+//!   `intel_lpss_pci` on others — Alder Lake-P Serial IO I2C #0/#1
+//!   (`8086:51e8`/`51e9`) are PCI functions, claimed below.
 //!
 //! Sources (all public, cited per the project's GPL-2.0-or-later
 //! relicense):
@@ -56,6 +60,8 @@ use async_trait::async_trait;
 use core::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 
 use narf_aml::resource::ResourceItem;
+use narf_bus::{BusDevice, BusDeviceCap, MatchKind, PciMatch};
+use narf_capabilities::{Cap, Write};
 use narf_lib::mutex::Mutex as AsyncMutex;
 use narf_memory::PhysAddr;
 
@@ -76,6 +82,33 @@ const LPSS_I2C_HIDS: &[&str] = &[
     "INT33C2", "INT33C3", "INT3432", "INT3433", // Bay Trail / Cherry Trail
     "80860F41", "808622C1",
 ];
+
+// ── PCI ids we claim ───────────────────────────────────────────────
+
+/// Intel.
+pub const LPSS_PCI_VENDOR: u16 = 0x8086;
+/// Alder Lake-P Serial IO I2C Controller #0 (Linux
+/// `intel_lpss_pci_ids[]`, `bxt_i2c_info`).
+pub const LPSS_I2C_ADL_P_0: u16 = 0x51e8;
+/// Alder Lake-P Serial IO I2C Controller #1 (same Linux entry).
+pub const LPSS_I2C_ADL_P_1: u16 = 0x51e9;
+
+/// Every PCI device ID this driver claims, in one `const` so
+/// `register_pci_driver` and the match-table smoke cannot drift.
+/// Linux's table carries further `bxt_i2c_info` ids (ADL-P #2
+/// `0x51ea`, `0x51c5`, i2c6/7 `0x51d8`/`0x51d9`, other generations);
+/// only the Alder Lake-P #0/#1 functions of #3828 are claimed here.
+pub const SUPPORTED_PCI_DEVICE_IDS: &[u16] = &[LPSS_I2C_ADL_P_0, LPSS_I2C_ADL_P_1];
+
+/// `true` iff this driver claims `did` as a PCI LPSS I2C function.
+pub fn is_supported_pci_device(did: u16) -> bool {
+    SUPPORTED_PCI_DEVICE_IDS.contains(&did)
+}
+
+/// DW input clock for the claimed PCI functions: Linux
+/// `bxt_i2c_info.clk_rate` is 133 MHz (`drivers/mfd/intel-lpss-pci.c`),
+/// the same platform info both Alder Lake-P ids map to.
+pub const LPSS_PCI_IC_CLK_KHZ: u32 = 133_000;
 
 // ── DW I2C register offsets ────────────────────────────────────────
 const IC_CON: u64 = 0x00;
@@ -162,6 +195,10 @@ pub struct LpssI2c<R = MmioDwRegs> {
     /// The adapter's parent below `/sys/devices` (`adap->dev.parent`),
     /// set by probe from [`crate::adapter_parent::designware_parent`].
     parent: Option<String>,
+    /// ACPI companion namespace object, when known: the controller's
+    /// own node on the ACPI path, the PCI function's companion
+    /// (`acpi_use_parent_companion`) on the PCI path.
+    companion: Option<String>,
 }
 
 /// DW input clock (kHz) per ACPI HID, grounded in Linux
@@ -224,6 +261,7 @@ impl<R: DwRegs> LpssI2c<R> {
         irq_vector: Option<u8>,
         regs: R,
     ) -> Self {
+        let companion = Some(name.clone());
         Self {
             name,
             mmio_base,
@@ -236,6 +274,7 @@ impl<R: DwRegs> LpssI2c<R> {
             ic_clk_khz: None,
             bus_speed_hz: None,
             parent: None,
+            companion,
         }
     }
 
@@ -264,6 +303,14 @@ impl<R: DwRegs> LpssI2c<R> {
     /// this before registering the adapter.
     pub fn set_sysfs_parent(&mut self, parent: Option<String>) {
         self.parent = parent;
+    }
+
+    /// Record the ACPI companion (see the `companion` field). The
+    /// ACPI probe leaves the default (the controller's own node);
+    /// the PCI probe records the function's companion, or `None`
+    /// when firmware gives it none.
+    pub fn set_acpi_companion(&mut self, companion: Option<String>) {
+        self.companion = companion;
     }
 
     /// # Safety
@@ -558,7 +605,7 @@ impl<R: DwRegs> I2cBus for LpssI2c<R> {
     /// The controller's ACPI node, which the probe uses as the registry
     /// key: `i2c_dw_probe` sets it as the adapter's node (`device_set_node`).
     fn acpi_companion(&self) -> Option<String> {
-        Some(self.name.clone())
+        self.companion.clone()
     }
 
     fn sysfs_parent(&self) -> Option<String> {
@@ -818,6 +865,93 @@ fn try_route_irq(_gsi: u32, _acpi_flags: u8) -> Option<u8> {
 
 #[allow(dead_code)] // TODO(narf): unused — reserved for a not-yet-wired path
 fn noop_irq() {}
+
+/// PCI probe for the claimed Serial IO functions: BAR0 is the DW
+/// core with the LPSS private page at [`LPSS_PRIV_OFFSET`], as on
+/// the ACPI path. Polled like the rest of this driver
+/// (`IC_INTR_MASK` stays 0), so INTx is disabled and no MSI is
+/// routed — Linux's threaded IRQ handler is a remainder, not
+/// needed for the transfer state machine to run.
+pub fn probe_pci(
+    device: BusDevice,
+    cap: Cap<BusDeviceCap, Write>,
+) -> Result<(), narf_bus::ProbeError> {
+    use core::fmt::Write as _;
+    if device.id.vendor != LPSS_PCI_VENDOR || !is_supported_pci_device(device.id.device) {
+        return Err(narf_bus::ProbeError::NotForThisDriver);
+    }
+    narf_bus::pci::set_command(
+        &cap,
+        &device,
+        narf_bus::pci::cmd::MEM_SPACE | narf_bus::pci::cmd::INTX_DISABLE,
+    )
+    .map_err(|_| narf_bus::ProbeError::BadDevice)?;
+    // SAFETY: probe owns the device's cfg space + BARs for the
+    // duration of this call.
+    let mmio =
+        unsafe { narf_bus::map_bar(&device, 0) }.map_err(|_| narf_bus::ProbeError::BadDevice)?;
+    if mmio.len < LPSS_PRIV_REMAP_ADDR + 8 {
+        return Err(narf_bus::ProbeError::BadDevice);
+    }
+    let (name, parent) = match device.kind {
+        narf_bus::BusKind::Pcie { addr, .. } => {
+            let (_slot, path) = crate::i801::pci_names(addr);
+            (
+                format!(
+                    "lpss-i2c-{:02x}:{:02x}.{}",
+                    addr.bus, addr.device, addr.function
+                ),
+                Some(path),
+            )
+        }
+        _ => (String::from("lpss-i2c-pci-unknown"), None),
+    };
+    let companion = parent
+        .as_deref()
+        .and_then(crate::adapter_parent::pci_function_companion);
+    let mut driver = LpssI2c::with_regs(
+        name.clone(),
+        mmio.phys,
+        mmio.len,
+        None,
+        MmioDwRegs::from_virt(mmio.virt),
+    );
+    driver.set_ic_clk_khz(Some(LPSS_PCI_IC_CLK_KHZ));
+    // A companion's children may declare ConnectionSpeed (#772),
+    // exactly as on the ACPI path.
+    driver.set_bus_speed_hz(companion.as_deref().and_then(crate::dw_speed::bus_speed_hz));
+    driver.set_sysfs_parent(parent);
+    driver.set_acpi_companion(companion);
+    driver
+        .probe_component_type()
+        .map_err(|_| narf_bus::ProbeError::BadDevice)?;
+    driver
+        .enable()
+        .map_err(|_| narf_bus::ProbeError::BadDevice)?;
+    let _ = writeln!(
+        narf_console::Writer,
+        "  lpss-i2c: detected at PCI {:04x}:{:04x} {} (polled)",
+        device.id.vendor,
+        device.id.device,
+        name
+    );
+    crate::registry::register_unique(Arc::new(driver));
+    Ok(())
+}
+
+/// Register the PCI LPSS I2C driver — one match entry per device ID.
+pub fn register_pci_driver() {
+    for did in SUPPORTED_PCI_DEVICE_IDS.iter().copied() {
+        narf_bus::register_pci_driver(PciMatch {
+            name: "intel-lpss-i2c",
+            kind: MatchKind::VendorDevice {
+                vendor: LPSS_PCI_VENDOR,
+                device: did,
+            },
+            probe: probe_pci,
+        });
+    }
+}
 
 #[doc(hidden)]
 pub fn recognised_hids() -> &'static [&'static str] {
