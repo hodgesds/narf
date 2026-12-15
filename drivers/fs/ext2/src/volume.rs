@@ -381,6 +381,20 @@ pub struct Ext2Volume<B: BlockDevice + 'static> {
     /// remount read-only. Cleared only by a remount read-write that passes
     /// the gate again.
     read_only: core::sync::atomic::AtomicBool,
+    /// The freeze/quiesce state of a remount read-only in progress (and,
+    /// once it lands, of the read-only mount it leaves): new writers are
+    /// refused at [`Self::lock_inode_updates`] while writeback, sync, the
+    /// orphan drain and the journal commit of work already started still
+    /// run. Distinct from `read_only`, which refuses writeback itself
+    /// (`write_data_range`, `sync_metadata`): flipping that before the
+    /// remount's sync would break the sync, and flipping it only after
+    /// `mark_clean` let a writer start a transaction after `RECOVER` was
+    /// cleared and strand it. Linux excludes writers with the
+    /// `sb->s_writers` freeze during `__ext4_remount`; this is the
+    /// ext-side equivalent until the VFS counts superblock writers.
+    /// Cleared by a remount read-write, or when a remount read-only
+    /// fails and the mount thaws back to read-write.
+    frozen: core::sync::atomic::AtomicBool,
     /// `errors=` in force (`mount_opts::ErrorsPolicy::code`): seeded from
     /// `s_errors` at mount, overridden by a mount/remount option, and
     /// consulted by `fs_error`. Stored like `read_only` so a remount can
@@ -981,6 +995,7 @@ impl<B: BlockDevice + 'static> Ext2Volume<B> {
             allocation_lock: Mutex::new(()),
             root_inode: IrqSafeSpinLock::new(None),
             read_only: core::sync::atomic::AtomicBool::new(read_only),
+            frozen: core::sync::atomic::AtomicBool::new(false),
             errors_policy: core::sync::atomic::AtomicU8::new(errors_policy.code()),
             data_err_abort: core::sync::atomic::AtomicBool::new(data_err_abort),
             profile,
@@ -1984,15 +1999,47 @@ impl<B: BlockDevice + 'static> Ext2Volume<B> {
         written
     }
 
-    /// Take `inode_update_lock`, releasing any orphaned inodes first. Every
-    /// whole-inode update goes through here, so an inode unlinked while open
-    /// is released at the first update after its last reference drops.
+    /// Take `inode_update_lock` for a new writer, releasing any orphaned
+    /// inodes first. Every whole-inode update goes through here, so an
+    /// inode unlinked while open is released at the first update after
+    /// its last reference drops. Refused with `ReadOnly` while the
+    /// volume is frozen for a remount read-only (see `frozen`):
+    /// writeback takes [`Self::lock_inode_updates_writeback`] instead.
     ///
     /// This is a jbd2 handle: an operation's metadata writes all land in one
     /// journal transaction. A transaction at its limit is committed here,
     /// before the operation starts (`add_transaction_credits`).
-    pub(crate) async fn lock_inode_updates(&self) -> narf_lib::mutex::MutexGuard<'_, ()> {
+    pub(crate) async fn lock_inode_updates(
+        &self,
+    ) -> Result<narf_lib::mutex::MutexGuard<'_, ()>, FsError> {
         let guard = self.inode_update_lock.lock().await;
+        // The freeze check is after the lock, not before it: a writer
+        // that queued here before a remount read-only froze the volume
+        // must still be refused, or it would start a transaction after
+        // `mark_clean` cleared `RECOVER` and strand it. A writer that
+        // already holds the lock when the freeze lands is waited out by
+        // the remount's sync, which takes the raw lock below.
+        if self.is_frozen() {
+            return Err(FsError::ReadOnly);
+        }
+        Ok(self.lock_inode_updates_locked(guard).await)
+    }
+
+    /// [`Self::lock_inode_updates`] for writeback and the commit timer:
+    /// work already started (dirty pages, the running transaction, the
+    /// queued orphans) must still complete while the volume is frozen
+    /// for a remount read-only, so this flavour is never refused by the
+    /// freeze. It still refuses nothing on a read-only mount either;
+    /// the writes themselves fail there, as before.
+    pub(crate) async fn lock_inode_updates_writeback(&self) -> narf_lib::mutex::MutexGuard<'_, ()> {
+        let guard = self.inode_update_lock.lock().await;
+        self.lock_inode_updates_locked(guard).await
+    }
+
+    async fn lock_inode_updates_locked<'a>(
+        &'a self,
+        guard: narf_lib::mutex::MutexGuard<'a, ()>,
+    ) -> narf_lib::mutex::MutexGuard<'a, ()> {
         // Commit a full or aged transaction before draining orphans
         // into it, not only after: the drain is unbounded work (every
         // unlinked node a dcache sweep just dropped), and starting it
@@ -2015,6 +2062,12 @@ impl<B: BlockDevice + 'static> Ext2Volume<B> {
             let _ = self.journal_commit().await;
         }
         guard
+    }
+
+    /// Whether an unlinked inode is queued for release (its last node
+    /// dropped; [`Self::drain_orphans_locked`] has not run since).
+    pub(crate) fn orphans_queued(&self) -> bool {
+        !self.orphans.lock().is_empty()
     }
 
     async fn release_orphan(&self, inode_no: u32, cached: Option<Inode>) -> Result<(), FsError> {

@@ -238,6 +238,20 @@ impl<B: BlockDevice + 'static> Ext2Volume<B> {
         self.read_only.load(Ordering::Acquire)
     }
 
+    /// Whether new writers are frozen out for a remount read-only (see
+    /// the `frozen` field): writeback and sync still run, a new
+    /// transaction does not start.
+    pub(crate) fn is_frozen(&self) -> bool {
+        self.frozen.load(Ordering::Acquire)
+    }
+
+    /// Test hook: freeze/thaw without a remount, so a test can pin that
+    /// the freeze refuses new writers while sync still completes.
+    #[doc(hidden)]
+    pub(crate) fn __test_set_frozen(&self, frozen: bool) {
+        self.frozen.store(frozen, Ordering::Release);
+    }
+
     /// The `errors=` policy in force (mount option, else `s_errors`).
     pub fn errors_policy(&self) -> ErrorsPolicy {
         ErrorsPolicy::from_code(self.errors_policy.load(Ordering::Acquire))
@@ -359,23 +373,43 @@ impl<B: BlockDevice + 'static> Ext2Volume<B> {
     ///
     /// With the journal running, first `jbd2_journal_destroy`'s part: the
     /// running transaction is committed and checkpointed and the log
-    /// marked empty. Then `RECOVER` is cleared, and `ORPHAN_PRESENT` once the
-    /// orphan file is empty (as `ext4_freeze` / `ext4_mark_recovery_complete`
-    /// leave it; an inode the cleanup could not release keeps it).
+    /// marked empty. Then `RECOVER` is cleared, and `ORPHAN_PRESENT` once
+    /// no orphan is recorded anywhere — the orphan file, the
+    /// `s_last_orphan` list, or the in-memory release queue (as
+    /// `ext4_freeze` / `ext4_mark_recovery_complete` leave it; an inode
+    /// the cleanup could not release keeps it).
+    ///
+    /// Queued orphans are drained first, under `inode_update_lock`: a
+    /// volume dropped without the VFS shutdown sync (an internal mount,
+    /// an error path) can hold a closed-but-not-released unlinked inode,
+    /// and marking clean over it abandoned the recorded orphan — with
+    /// `RECOVER` and `ORPHAN_PRESENT` cleared, the next mount might not
+    /// finish it. A drain that fails marks nothing clean, so the
+    /// superblock keeps saying "not clean" and e2fsck / the next mount
+    /// still sees the orphan.
+    ///
+    /// The caller quiesces new writers first (the freeze in
+    /// [`Self::remount_read_only`], or being the last reference in
+    /// `Drop`): the lock is released before the superblock write, so a
+    /// writer starting in between would strand its transaction behind
+    /// the cleared `RECOVER`.
     pub(crate) async fn mark_clean(&self) -> Result<(), FsError> {
         if !self.dirty_marked.load(Ordering::Acquire) {
             return Ok(());
         }
-        let journaled = self.journaling();
-        if journaled {
+        {
             let _update = self.inode_update_lock.lock().await;
-            self.journal_flush().await?;
+            self.drain_orphans_locked().await?;
+            if self.journaling() {
+                self.journal_flush().await?;
+            }
         }
         let mut state = self.mount_state;
         if self.errors_seen.load(Ordering::Acquire) {
             state |= EXT2_ERROR_FS;
         }
-        let orphans_clear = self.orphan_file_empty();
+        let orphans_clear =
+            self.orphan_file_empty() && self.last_orphan().await? == 0 && !self.orphans_queued();
         self.sb_update(|b| {
             put_u16(b, off::STATE, state);
             let incompat_bits = get_u32(b, off::FEATURE_INCOMPAT) & !incompat::RECOVER;
@@ -390,12 +424,30 @@ impl<B: BlockDevice + 'static> Ext2Volume<B> {
         Ok(())
     }
 
-    /// Remount read-only (`__ext4_remount` with `SB_RDONLY`): write back
-    /// every dirty page and orphan, flush, mark the filesystem clean, then
-    /// stop writing.
+    /// Remount read-only (`__ext4_remount` with `SB_RDONLY`): freeze new
+    /// writers out, write back every dirty page and orphan, flush, mark
+    /// the filesystem clean, then stop writing.
+    ///
+    /// The freeze comes first and is distinct from `read_only`: the VFS
+    /// does not count superblock writers, so without it a writer could
+    /// start a transaction after `mark_clean` cleared `RECOVER` and
+    /// before `read_only` flipped, stranding it — ordinary writes then
+    /// refuse, `sync_metadata` returns early, and the commit timer
+    /// could still checkpoint it with `RECOVER` already gone. Frozen,
+    /// a new writer is refused at `lock_inode_updates`; one already
+    /// holding that lock is waited out by the sync; writeback, the
+    /// orphan drain and the commit of work already started still run,
+    /// because none of them consults the freeze. `read_only` flips
+    /// last, and the freeze stays set on the read-only mount it leaves
+    /// (a remount read-write clears it), so the commit timer cannot
+    /// checkpoint anything behind the cleared `RECOVER` either.
     ///
     /// An inode unlinked while open is EBUSY (`sb_prepare_remount_readonly`:
-    /// `s_remove_count`); its release needs to write.
+    /// `s_remove_count`); its release needs to write. Checked again
+    /// after the freeze, under the lock, so an unlink that raced the
+    /// first check is caught rather than left recorded on a read-only
+    /// mount. A failed remount thaws: the mount stays read-write, with
+    /// `RECOVER` still set if `mark_clean` never landed.
     pub(crate) async fn remount_read_only(&self) -> Result<(), FsError> {
         if self.is_read_only() {
             return Ok(());
@@ -403,10 +455,28 @@ impl<B: BlockDevice + 'static> Ext2Volume<B> {
         if self.has_open_unlinked() {
             return Err(FsError::Busy);
         }
-        self.sync_filesystem().await?;
-        self.mark_clean().await?;
-        self.read_only.store(true, Ordering::Release);
-        Ok(())
+        self.frozen.store(true, Ordering::Release);
+        let result = async {
+            {
+                let _update = self.inode_update_lock.lock().await;
+                if self.has_open_unlinked() {
+                    return Err(FsError::Busy);
+                }
+            }
+            self.sync_filesystem().await?;
+            self.mark_clean().await
+        }
+        .await;
+        match result {
+            Ok(()) => {
+                self.read_only.store(true, Ordering::Release);
+                Ok(())
+            }
+            Err(error) => {
+                self.frozen.store(false, Ordering::Release);
+                Err(error)
+            }
+        }
     }
 
     /// Remount read-write: the gate again, over the superblock as it is on
@@ -465,6 +535,9 @@ impl<B: BlockDevice + 'static> Ext2Volume<B> {
             return Err(error);
         }
         self.read_only.store(false, Ordering::Release);
+        // Thaw last: until here a new writer is still refused, so none
+        // can start before `setup_super` has `RECOVER` back on media.
+        self.frozen.store(false, Ordering::Release);
         Ok(())
     }
 

@@ -396,6 +396,17 @@ impl<B: BlockDevice + 'static> Ext2Volume<B> {
         if !jbd.active.load(Ordering::Acquire) {
             return Ok(());
         }
+        // After a remount read-only landed (frozen and read-only),
+        // `mark_clean` has flushed the log and cleared `RECOVER`:
+        // nothing may commit behind it. The freeze already stops a new
+        // transaction from starting, so this only refuses work that
+        // somehow stranded — checkpointing it now would publish
+        // metadata recovery will never replay. During the remount
+        // itself the volume is frozen but not yet read-only, and the
+        // commit of work already started must still run.
+        if self.is_frozen() && self.is_read_only() {
+            return Err(FsError::ReadOnly);
+        }
         if jbd.aborted.load(Ordering::Acquire) {
             return Err(FsError::Io(narf_block::BlockError::IOError));
         }
@@ -613,9 +624,15 @@ impl<B: BlockDevice + 'static> Ext2Volume<B> {
                     // A read-only remount does not stop the timer: the
                     // volume may remount read-write, and the timer is
                     // spawned only once (above), so it must still be
-                    // here to commit what that mount writes.
-                    if vol.journaling() && vol.journal_aged() {
-                        let _update = vol.lock_inode_updates().await;
+                    // here to commit what that mount writes. While
+                    // read-only it commits nothing: `mark_clean` has
+                    // flushed the log and cleared `RECOVER`, and a
+                    // commit behind that would checkpoint metadata
+                    // recovery will never replay. Frozen but not yet
+                    // read-only (a remount in progress) still commits
+                    // work already started.
+                    if vol.journaling() && !vol.is_read_only() && vol.journal_aged() {
+                        let _update = vol.lock_inode_updates_writeback().await;
                         let _ = vol.journal_commit().await;
                     }
                 }
