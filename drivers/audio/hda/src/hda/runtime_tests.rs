@@ -5215,13 +5215,20 @@ kernel_test_in!(
 
 /// #3758: a DSP-configured Intel function (class 040380) binds as
 /// legacy HDA instead of being refused; plain HD Audio binds without
-/// the DSP note, and non-HDA classes stay refused.
+/// the DSP note, and non-HDA classes stay refused. The DSP-only
+/// class 040100 (Linux `snd_intel_dsp_driver_probe`: DSP present,
+/// no legacy link) is refused too, but classified distinctly so
+/// probe logs it instead of silently leaving no sound card.
 fn native_hda_dsp_class_binds_legacy() -> TestResult {
     if hda_class_dsp(0x040300) != Some(false)
         || hda_class_dsp(0x040380) != Some(true)
         || hda_class_dsp(0x040100).is_some()
         || hda_class_dsp(0x040180).is_some()
         || hda_class_dsp(0x030000).is_some()
+        || !is_dsp_only_class(0x040100)
+        || is_dsp_only_class(0x040180)
+        || is_dsp_only_class(0x040300)
+        || is_dsp_only_class(0x040380)
     {
         return TestResult::Fail("HDA class/DSP classification drifted");
     }

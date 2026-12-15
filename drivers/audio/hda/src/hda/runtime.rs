@@ -2531,9 +2531,11 @@ pub fn __reset_for_test() {
 /// path (#869, #3758), so a DSP-configured function binds here as
 /// legacy HDA — analog codec and HDMI/DP pins work, DSP-owned links
 /// do not — instead of being refused outright, which left such
-/// machines with no sound card at all. Other classes (0401xx
-/// multimedia-audio DSP functions included) are not HD Audio links
-/// this driver can program and stay refused.
+/// machines with no sound card at all. Other classes are not HD
+/// Audio links this driver can program and stay refused; the
+/// DSP-only class is logged distinctly (see
+/// [`is_dsp_only_class`]) so such a machine does not silently end
+/// up with no sound card and no explanation.
 pub(super) const fn hda_class_dsp(class: u32) -> Option<bool> {
     match class {
         0x040300 => Some(false),
@@ -2542,8 +2544,27 @@ pub(super) const fn hda_class_dsp(class: u32) -> Option<bool> {
     }
 }
 
+/// Whether a PCI class triple is the DSP-only presentation: Linux
+/// `snd_intel_dsp_driver_probe` reads 040100 (multimedia audio,
+/// prog-if 0) as "DSP is present (and may be required e.g. for
+/// DMIC or SSP support)" and hands the function to the DSP driver
+/// (SOF/SST); the legacy driver's class match is 0403xx, so there
+/// is no legacy HDA link to bind. NARF has no SOF surface (#869),
+/// so a bound PCI id presenting this class is refused — but
+/// logged as DSP-only, not as an unexplained non-match.
+pub(super) const fn is_dsp_only_class(class: u32) -> bool {
+    class == 0x040100
+}
+
 pub fn probe(device: BusDevice, cap: Cap<BusDeviceCap, Write>) -> Result<(), narf_bus::ProbeError> {
     let Some(dsp_present) = hda_class_dsp(device.id.class) else {
+        if is_dsp_only_class(device.id.class) {
+            narf_console::write_str(&alloc::format!(
+                "hda: {:04x}:{:04x} audio DSP only (class 040100); no legacy HDA link, DSP links (DMIC/SoundWire) unsupported\n",
+                device.id.vendor,
+                device.id.device,
+            ));
+        }
         return Err(narf_bus::ProbeError::NotForThisDriver);
     };
     if dsp_present {
