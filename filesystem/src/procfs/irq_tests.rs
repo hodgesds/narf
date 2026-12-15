@@ -147,12 +147,14 @@ fn smoke_procfs_irq_directory_follows_the_vector() -> TestResult {
     };
     let n = nr_cpu_ids();
     let r = (|| {
-        if get("smp_affinity") != Some(format!("{}\n", cpumask_hex(&CpuMask::FULL, n))) {
+        let default = affinity::irq_default_affinity();
+        if get("smp_affinity") != Some(format!("{}\n", cpumask_hex(&default, n))) {
             return Err("a new descriptor shows irq_default_affinity");
         }
+        // irq_node_proc_show: NUMA_NO_NODE prints -1.
         if get("affinity_hint") != Some(format!("{}\n", cpumask_hex(&CpuMask::EMPTY, n)))
             || get("effective_affinity_list").as_deref() != Some("\n")
-            || get("node").as_deref() != Some("0\n")
+            || get("node").as_deref() != Some("-1\n")
             || get("spurious").as_deref() != Some("count 0\nunhandled 0\nlast_unhandled 0 ms\n")
         {
             return Err("affinity_hint / effective / node / spurious differ from Linux");
@@ -214,8 +216,10 @@ fn smoke_procfs_irq_default_smp_affinity() -> TestResult {
         return TestResult::Fail("default_smp_affinity missing");
     };
     let n = nr_cpu_ids();
-    if String::from_utf8(f.read()).ok() != Some(format!("{}\n", cpumask_hex(&CpuMask::FULL, n))) {
-        return TestResult::Fail("irq_default_affinity starts as every CPU");
+    // Every CPU, or the irqaffinity= list with the boot CPU added.
+    let orig = affinity::irq_default_affinity();
+    if String::from_utf8(f.read()).ok() != Some(format!("{}\n", cpumask_hex(&orig, n))) {
+        return TestResult::Fail("default_smp_affinity shows irq_default_affinity");
     }
     if f.write(b"0\n") != Err(FsError::InvalidData) {
         return TestResult::Fail("an empty default affinity is -EINVAL");
@@ -228,7 +232,7 @@ fn smoke_procfs_irq_default_smp_affinity() -> TestResult {
         let _ = narf_interrupts::vector::free(v);
         a
     });
-    let full = format!("{}\n", cpumask_hex(&CpuMask::FULL, NR_CPUMASK_BITS));
+    let full = format!("{}\n", cpumask_hex(&orig, NR_CPUMASK_BITS));
     let restored = f.write(full.as_bytes());
     match r {
         Err(_) => TestResult::Skip("no free vector"),
@@ -240,4 +244,66 @@ fn smoke_procfs_irq_default_smp_affinity() -> TestResult {
 kernel_test_in!(
     "filesystem/procfs/irq",
     smoke_procfs_irq_default_smp_affinity
+);
+
+/// A managed vector's `/proc/irq/N/smp_affinity{,_list}` is 0444 and a
+/// write is `-EPERM` (`irq_can_set_affinity_usr` is false for
+/// `IRQD_AFFINITY_MANAGED`); `node` shows the device's node. An MSI
+/// vector allocated but not started is writable: the mask is stored for
+/// startup (`irq_set_affinity_deactivated`).
+fn smoke_procfs_irq_managed_is_read_only() -> TestResult {
+    init();
+    let Ok(v) = narf_interrupts::vector::alloc() else {
+        return TestResult::Skip("no free vector");
+    };
+    let name = format!("{v}");
+    let open = |f: &'static str| file(&["irq", name.as_str(), f]);
+    let get = |f: &'static str| read(&["irq", name.as_str(), f]);
+    let desc = affinity::IrqAffinityDesc {
+        mask: CpuMask::single(0),
+        is_managed: true,
+    };
+    let r = (|| {
+        affinity::irq_domain_alloc_desc(v, Some(0), Some(&desc)).map_err(|_| "alloc_desc")?;
+        let aff = open("smp_affinity_list").ok_or("smp_affinity_list missing")?;
+        if aff.perms() != 0o444 || aff.write(b"0\n") != Err(FsError::OperationNotPermitted) {
+            return Err("a managed vector refuses user affinity with -EPERM");
+        }
+        if get("node").as_deref() != Some("0\n")
+            || get("smp_affinity_list").as_deref() != Some("0\n")
+        {
+            return Err("node / smp_affinity_list of a managed vector");
+        }
+        Ok(())
+    })();
+    let _ = narf_interrupts::vector::free(v);
+    if let Err(e) = r {
+        return TestResult::Fail(e);
+    }
+    let Ok(v) = narf_interrupts::vector::alloc() else {
+        return TestResult::Skip("no free vector");
+    };
+    let name = format!("{v}");
+    let r = (|| {
+        affinity::irq_domain_alloc_desc(v, None, None).map_err(|_| "alloc_desc")?;
+        let aff = file(&["irq", name.as_str(), "smp_affinity_list"]).ok_or("missing")?;
+        if aff.perms() != 0o644 || aff.write(b"0\n") != Ok(2) {
+            return Err("an unstarted MSI vector stores a user mask");
+        }
+        if !affinity::irqd_affinity_was_set(v)
+            || affinity::irq_get_affinity(v) != CpuMask::single(0)
+        {
+            return Err("the stored mask is the next startup's affinity");
+        }
+        Ok(())
+    })();
+    let _ = narf_interrupts::vector::free(v);
+    match r {
+        Ok(()) => TestResult::Pass,
+        Err(e) => TestResult::Fail(e),
+    }
+}
+kernel_test_in!(
+    "filesystem/procfs/irq",
+    smoke_procfs_irq_managed_is_read_only
 );

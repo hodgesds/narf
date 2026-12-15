@@ -4208,8 +4208,10 @@ parse 64 bits wide (`procfs::irq::bitmap_parse` / `bitmap_parselist`, Linux
 `bitmap_parse` / `bitmap_parselist` with their EINVAL / ERANGE / EOVERFLOW
 cases; EOVERFLOW surfaces as `FsError::InvalidData`). A write of
 `smp_affinity{,_list}` is `write_irq_affinity`: `EPERM` unless
-`irq_can_set_affinity_usr` (the files are then 0444), `EINVAL` for a mask
-with no online CPU, otherwise `irq_set_affinity`. A handler's own
+`irq_can_set_affinity_usr` (the files are then 0444; a managed vector is
+never settable), `EINVAL` for a mask with no online CPU, otherwise
+`irq_set_affinity` (stored for startup on an MSI vector not started yet).
+`node` is `irq_desc_get_node`, `-1` for `NUMA_NO_NODE`. A handler's own
 `/proc/irq/<n>/<name>/` directory is not created.
 
 `sysfs::firmware_attributes` is the firmware-attributes class

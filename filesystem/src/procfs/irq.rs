@@ -287,8 +287,10 @@ impl ProcFile for IrqFile {
             // irq_data_get_effective_affinity_mask.
             Kind::Effective => cpumask_hex(&effective, n),
             Kind::EffectiveList => cpumask_list(&effective, n),
-            // irq_node_proc_show: one memory node.
-            Kind::Node => String::from("0"),
+            // irq_node_proc_show: irq_desc_get_node, -1 for NUMA_NO_NODE.
+            Kind::Node => {
+                affinity::irq_desc_get_node(v).map_or(String::from("-1"), |n| format!("{n}"))
+            }
             // irq_spurious_proc_show.
             Kind::Spurious => {
                 let st = narf_interrupts::dispatch::spurious_stats(v);
