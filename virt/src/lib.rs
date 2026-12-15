@@ -28,8 +28,10 @@
 //! - [`vcpu`]: vCPU thread model (scheduler task mode bit,
 //!   forced-exit flag, HLT wait queue), `kvm_run` exit
 //!   marshalling, regs/sregs/FPU/XSAVE/XCRS/debugregs
-//!   storage (state save/restore; caps stay 0 until the
-//!   backend applies it on entry), default-deny MSRs,
+//!   storage (state save/restore; XSAVE/XCRS sync in/out
+//!   of the SVM backend's guest area around entry, caps
+//!   stay 0 until the cap path is host-aware),
+//!   default-deny MSRs,
 //!   CPUID2 filtering. Execution is behind
 //!   [`vcpu::VcpuBackend`]; with no backend, `KVM_RUN` is
 //!   `ENOSYS` + `FAIL_ENTRY`.
@@ -76,7 +78,8 @@
 //! `KVM_CREATE_VCPU` and drives `svm_cpu` residency
 //! acquire/release around `KVM_RUN` checkout, but the run
 //! gate keeps `KVM_RUN` at `ENOSYS` until the memory
-//! manager's pin authority and XSAVE areas land), eventfd
+//! manager's pin authority lands — XSAVE areas are wired,
+//! so pin authority is the last gate flag), eventfd
 //! subsystem hookup, hardware validation. The devfs node
 //! is registered by the filesystem adapter above, visible
 //! only with a selectable backend. Nothing in this crate

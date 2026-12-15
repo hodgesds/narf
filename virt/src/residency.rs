@@ -46,7 +46,9 @@
 //! so NPT leaves cannot point at pages the VMM has
 //! unmapped — #3701) and XSAVE areas (without them guest
 //! vector state is neither saved nor isolated from the
-//! host's). Until both are wired, checkout refuses with
+//! host's; wired by the XSAVE bridge slice, which derives
+//! the flag from the boot host mask at bridge
+//! construction). Until both are wired, checkout refuses with
 //! `ENOSYS` before allocating or enabling anything, and
 //! `KVM_RUN` keeps answering `ENOSYS` + `FAIL_ENTRY`
 //! exactly as it did when `run_backend` returned `None`.
@@ -75,9 +77,10 @@ pub enum RunGateClosed {
     /// RAM the host cannot prove pinned.
     PinAuthorityMissing,
     /// The backend was constructed without XSAVE areas
-    /// (`xsave: None`): guest XMM/YMM/ZMM state would alias
-    /// the host thread's, an isolation hole, not a
-    /// performance detail.
+    /// (`xsave: None`, a host with no usable XSAVE mask):
+    /// guest XMM/YMM/ZMM state would alias the host
+    /// thread's, an isolation hole, not a performance
+    /// detail.
     XsaveAreasMissing,
 }
 
@@ -100,12 +103,16 @@ pub struct RunGate {
     /// and wired through the bridge).
     pub pin_authority: bool,
     /// Backends are constructed with XSAVE areas, so guest
-    /// vector state is saved/restored around entry.
+    /// vector state is saved/restored around entry. Set by
+    /// the production bridge constructor from the boot
+    /// host mask, never by hand.
     pub xsave_areas: bool,
 }
 
 impl RunGate {
-    /// Fully closed: the state on main today.
+    /// Fully closed: no precondition wired. (Production
+    /// on main today is `{pin_authority: false,
+    /// xsave_areas: <host mask usable>}`.)
     pub const CLOSED: Self = Self {
         pin_authority: false,
         xsave_areas: false,

@@ -61,16 +61,22 @@
 //! then the bridge passes `NoPinAuthority`, memslot sync
 //! refuses every slot, and checkout answers `ENOSYS`
 //! before allocating or enabling anything — no guest runs
-//! on unpinned memory) and backends are constructed with
-//! XSAVE areas; residency is per-run under a pin until a
+//! on unpinned memory). Backends are now constructed with
+//! host+guest XSAVE areas (sized for the boot-selected
+//! host mask, `xsave::task_xfeatures`) and the stored
+//! `kvm_xsave`/`kvm_xcrs` state syncs in/out around entry,
+//! so guest vector state neither leaks into nor clobbers
+//! the host thread's; on a host without a usable XSAVE
+//! mask no areas are allocated and the gate's
+//! `xsave_areas` flag stays honestly false. Residency is
+//! per-run under a pin until a
 //! scheduler preempt notifier makes load/unload residency
 //! sound (see [`crate::residency`]); multi-vCPU VMs (this backend is one vCPU with its own
 //! SLAT root; sharing a root across vCPUs, and the
 //! shootdowns memslot changes then need, are SMP work);
 //! TSC scaling (a stored `KVM_SET_TSC_KHZ` is refused at
 //! `KVM_RUN` rather than silently unscaled; the offset is
-//! applied); XSAVE areas (caller-supplied, as in
-//! `svm::XsaveAreas`).
+//! applied).
 //!
 //! Hardware untested: no guest has run through this wiring
 //! on silicon or nested. The fixtures validate translation,
@@ -95,6 +101,7 @@ use narf_arch::x86_64::svm::{
     XsaveAreas,
 };
 use narf_arch::x86_64::vmx::VmxCaps;
+use narf_arch::x86_64::xsave;
 
 use crate::abi::{get_u32, get_u64, put_u32, put_u64, Errno, KvmResult};
 use crate::irq::PendingIrq;
@@ -1198,6 +1205,21 @@ impl<P: PagePool, A: PinAuthority> SvmRunBackend<P, A> {
     /// or emulation fault, `KVM_RUN` alone does not reset —
     /// Linux semantics).
     pub fn reset(&mut self) {
+        // The guest XSAVE area returns to the XRSTOR init
+        // image (all zero = every component in init state)
+        // so a reset vCPU cannot observe the previous
+        // incarnation's vector registers. The host area is
+        // rewritten by XSAVE on every entry and needs no
+        // clearing. The stored `kvm_xsave` image is the
+        // VMM's to reset via SET_XSAVE/SET_FPU, as in Linux.
+        if let Some(areas) = self.xsave {
+            // SAFETY: areas meet the constructor contract;
+            // the guest area is at least one page (bridge
+            // allocation / `svm::XsaveAreas` sizing), and
+            // only the 4096-byte `kvm_xsave` image is
+            // cleared.
+            unsafe { core::ptr::write_bytes(areas.guest, 0, 4096) };
+        }
         self.guest = None;
         self.built = false;
         self.pending = PendingCompletion::None;
@@ -1226,6 +1248,106 @@ impl<P: PagePool, A: PinAuthority> SvmRunBackend<P, A> {
     pub fn slat(&self) -> &SvmSlat<P, A> {
         &self.slat
     }
+
+    /// The XSAVE areas this backend swaps around entry, if
+    /// constructed with them, for fixtures and diagnostics.
+    pub fn xsave_areas(&self) -> Option<XsaveAreas> {
+        self.xsave
+    }
+}
+
+/// Pages one XSAVE area needs for `host_mask`, or `None`
+/// when the mask cannot isolate a general guest: no XSAVE
+/// (mask 0, the FXSAVE-fallback host), a mask without the
+/// x87+SSE baseline every guest may touch, or an area past
+/// a sanity bound (the boot-selected mask already fits one
+/// page — `xsave::init_task_fpu` refuses larger — so a
+/// multi-page answer means a mask this layer should not
+/// trust). The bridge allocates this many pages for each
+/// of the host and guest areas and flips the run gate's
+/// `xsave_areas` flag only on `Some`.
+pub fn xsave_area_pages(host_mask: u64) -> Option<usize> {
+    if host_mask & 0b11 != 0b11 {
+        return None;
+    }
+    let bytes = xsave::area_size_for_mask(host_mask).max(576);
+    let pages = bytes.div_ceil(4096);
+    (pages <= 4).then_some(pages)
+}
+
+/// The XCR0 a guest actually enters with, given the stored
+/// `kvm_xcrs` value and the host mask, or `None` for a
+/// value entry must refuse (`EINVAL`, before any state is
+/// touched — the storage layer has no host mask, so this
+/// is where Linux's `SET_XCRS` validation lands).
+///
+/// The SVM backend's floor is x87+SSE: the reset image
+/// stores XCR0 = 1 and `svm::Vcpu` starts at `0b11`, and
+/// the XSETBV dispatch already requires both bits, so a
+/// stored 1 enters as `0b11` (and syncs back out as such)
+/// rather than leaving host SSE registers live in a guest
+/// that sets CR4.OSFXSR. Everything past the floor must
+/// fit the host mask, AVX requires SSE (implied by the
+/// floor), and the AVX-512 group (opmask/ZMM_Hi/Hi16_ZMM)
+/// is all-or-none with AVX — the `validate_xcr0` rules in
+/// Linux arch/x86/kvm/x86.c, with component bits from
+/// `narf_arch::x86_64::xsave`.
+pub fn effective_guest_xcr0(stored: Option<u64>, host_mask: u64) -> Option<u64> {
+    let value = stored.unwrap_or(0b11) | 0b11;
+    if value & !host_mask != 0 {
+        return None;
+    }
+    let avx512 = value & xsave::XSAVE_AVX512_GROUP;
+    if avx512 != 0 && (avx512 != xsave::XSAVE_AVX512_GROUP || value & xsave::XSAVE_AVX == 0) {
+        return None;
+    }
+    Some(value)
+}
+
+/// Sync the stored `kvm_xsave`/`kvm_xcrs` state into the
+/// guest XSAVE area before entry; returns the effective
+/// guest XCR0 for `svm::Vcpu::guest_xcr0`. Refuses
+/// (`EINVAL`) a stored XCR0 outside the host mask and a
+/// compacted-format image (`xcomp_bv` nonzero — XRSTOR in
+/// standard format would #GP; Linux stores the standard
+/// format for `kvm_xsave` too). The copied header's
+/// `xstate_bv` is masked to the effective XCR0 so XRSTOR
+/// never sees a component bit outside its RFBM; the
+/// stored image itself is untouched.
+///
+/// # Safety
+/// `areas` meets the `svm::XsaveAreas` contract and the
+/// guest area is at least 4096 bytes (bridge allocation:
+/// [`xsave_area_pages`] pages, minimum one).
+unsafe fn sync_in_xsave(vcpu: &Vcpu, areas: XsaveAreas) -> KvmResult<u64> {
+    let xcr0 = effective_guest_xcr0(vcpu.xcrs.xcr0(), areas.host_mask).ok_or(Errno::Einval)?;
+    if get_u64(&vcpu.xsave.image, 520) != 0 {
+        return Err(Errno::Einval);
+    }
+    // SAFETY: caller contract above; the image is exactly
+    // the 4096-byte `kvm_xsave` region.
+    unsafe {
+        core::ptr::copy_nonoverlapping(vcpu.xsave.image.as_ptr(), areas.guest, 4096);
+        let bv = get_u64(&vcpu.xsave.image, 512) & xcr0;
+        core::ptr::copy_nonoverlapping(bv.to_le_bytes().as_ptr(), areas.guest.add(512), 8);
+    }
+    Ok(xcr0)
+}
+
+/// Sync the guest XSAVE area back into the stored
+/// `kvm_xsave` image after exit, and record the guest's
+/// current XCR0 (XSETBV may have moved it) in `kvm_xcrs`,
+/// so GET_XSAVE/GET_FPU/GET_XCRS observe exactly what the
+/// guest left — Linux's one-guest-FPU-state rule.
+///
+/// # Safety
+/// As [`sync_in_xsave`].
+unsafe fn sync_out_xsave(vcpu: &mut Vcpu, areas: XsaveAreas, guest_xcr0: u64) {
+    // SAFETY: caller contract above.
+    unsafe {
+        core::ptr::copy_nonoverlapping(areas.guest, vcpu.xsave.image.as_mut_ptr(), 4096);
+    }
+    vcpu.xcrs.set_xcr0(guest_xcr0);
 }
 
 impl<P: PagePool, A: PinAuthority> VcpuBackend for SvmRunBackend<P, A> {
@@ -1269,6 +1391,24 @@ impl<P: PagePool, A: PinAuthority> VcpuBackend for SvmRunBackend<P, A> {
         if changed || flush {
             self.tlb_flush_pending = true;
         }
+        // XSAVE sync-in before any other state moves: a
+        // stored XCR0/image the host cannot enter with is
+        // EINVAL with regs/sregs/completions untouched.
+        // With areas present the guest's vector state is
+        // swapped around every VMRUN by `svm::Vcpu::run_once`
+        // (host XSAVE, guest XRSTOR, and the mirror on
+        // exit), so it can neither leak host state into the
+        // guest nor clobber the host thread's on return.
+        // Without areas (no usable host XSAVE mask) the run
+        // gate keeps production checkout closed; a fixture
+        // backend built that way enters nothing.
+        let guest_xcr0 = match self.xsave {
+            // SAFETY: constructor contract — areas are
+            // pinned, exclusively owned, at least one page
+            // each (bridge allocation).
+            Some(areas) => Some(unsafe { sync_in_xsave(vcpu, areas) }?),
+            None => None,
+        };
         let npt = NptRoot::new(self.slat.root_phys()).map_err(|_| Errno::Einval)?;
 
         // SAFETY: constructor contract — pinned, owned VMCB
@@ -1302,6 +1442,9 @@ impl<P: PagePool, A: PinAuthority> VcpuBackend for SvmRunBackend<P, A> {
             guest.wake();
         }
 
+        if let Some(xcr0) = guest_xcr0 {
+            guest.guest_xcr0 = xcr0;
+        }
         // State sync-in, then the owed completion on top.
         regs_to_svm(&vcpu.regs, vmcb, &mut guest.regs);
         sregs_to_svm(&vcpu.sregs, vmcb, &mut guest.cr8);
@@ -1382,7 +1525,7 @@ impl<P: PagePool, A: PinAuthority> VcpuBackend for SvmRunBackend<P, A> {
                         }
                     }
                 }
-                sync_out(vcpu, vmcb, guest);
+                sync_out(vcpu, vmcb, guest, self.xsave);
                 return Ok(Exit::IrqWindowOpen);
             }
             let mmio = match exit {
@@ -1411,18 +1554,24 @@ impl<P: PagePool, A: PinAuthority> VcpuBackend for SvmRunBackend<P, A> {
                 // forever. Fault until the VMM resets.
                 guest.state = svm::VcpuState::Faulted;
             }
-            sync_out(vcpu, vmcb, guest);
+            sync_out(vcpu, vmcb, guest, self.xsave);
             return Ok(translated);
         }
-        sync_out(vcpu, vmcb, guest);
+        sync_out(vcpu, vmcb, guest, self.xsave);
         Ok(Exit::Intr)
     }
 }
 
-fn sync_out(vcpu: &mut Vcpu, vmcb: &Vmcb, guest: &svm::Vcpu) {
+fn sync_out(vcpu: &mut Vcpu, vmcb: &Vmcb, guest: &svm::Vcpu, xsave: Option<XsaveAreas>) {
     vcpu.regs = regs_from_svm(vmcb, &guest.regs);
     vcpu.sregs = sregs_from_svm(vmcb, guest.cr8, &vcpu.sregs);
     msrs_from_svm(vmcb, vcpu);
+    if let Some(areas) = xsave {
+        // SAFETY: constructor contract, as sync-in; the
+        // guest area holds the image `run_once` XSAVEd on
+        // the final exit.
+        unsafe { sync_out_xsave(vcpu, areas, guest.guest_xcr0) };
+    }
 }
 
 // ── VMX shape (entry lands with #3545) ──────────────────────
@@ -1750,6 +1899,11 @@ struct BridgeEntry {
     asid: u32,
     backend: Option<SvmRunBackend<BridgeSlatPool, NoPinAuthority>>,
     blocks: Vec<BridgePages>,
+    /// Constructed with host+guest XSAVE areas (the last
+    /// two blocks). Recorded on the entry, not read off the
+    /// backend, so it stays answerable while the backend is
+    /// checked out for a run.
+    xsave_areas: bool,
     /// CPU of the last checkout; a different CPU at the
     /// next checkout arms the ASID TLB flush.
     last_run_cpu: Option<u32>,
@@ -1765,6 +1919,7 @@ impl core::fmt::Debug for BridgeEntry {
             .field("vcpu", &self.vcpu)
             .field("asid", &self.asid)
             .field("checked_out", &self.backend.is_none())
+            .field("xsave_areas", &self.xsave_areas)
             .field("last_run_cpu", &self.last_run_cpu)
             .field("destroy_pending", &self.destroy_pending)
             .finish_non_exhaustive()
@@ -1842,11 +1997,12 @@ impl VcpuBackend for CheckedOutBackend {
 /// residency (HSAVE/`EFER.SVME` via the enablement manager
 /// this bridge owns) and hands the backend out so no
 /// bridge lock is held across dispatch. Checkout is gated
-/// ([`RunGate`]): until pin authority (#3701) and XSAVE
-/// areas are wired it answers `ENOSYS` before allocating
-/// or enabling anything — a constructed backend is
-/// necessary, not sufficient, to execute `VMRUN` soundly,
-/// and this seam does not fake it.
+/// ([`RunGate`]): XSAVE areas are wired (constructed per
+/// vCPU below), pin authority (#3701) is not yet, so
+/// checkout still answers `ENOSYS` before allocating or
+/// enabling anything — a constructed backend is necessary,
+/// not sufficient, to execute `VMRUN` soundly, and this
+/// seam does not fake it.
 #[derive(Debug)]
 pub struct SvmBridge<
     S: BridgePageSource,
@@ -1863,6 +2019,12 @@ pub struct SvmBridge<
     /// construction (lazy-use rule).
     enablement: SvmCpuEnablement<O, A>,
     gate: RunGate,
+    /// Boot-selected host XSAVE mask
+    /// (`xsave::task_xfeatures` in production, injected in
+    /// fixtures). Zero/invalid means backends are
+    /// constructed without XSAVE areas and the gate's
+    /// `xsave_areas` flag must stay false.
+    host_xsave_mask: u64,
 }
 
 impl<S: BridgePageSource> SvmBridge<S> {
@@ -1870,8 +2032,17 @@ impl<S: BridgePageSource> SvmBridge<S> {
     /// HSAVE allocator over a second instance of the page
     /// source (the production source is the stateless frame
     /// allocator; see [`BridgeHsaveAllocator`]). The run
-    /// gate starts closed; the owner opens it flag by flag
-    /// as preconditions land.
+    /// gate's `xsave_areas` flag is set from the
+    /// boot-selected host XSAVE mask — areas are allocated
+    /// per vCPU in [`Self::create_vcpu`] exactly when
+    /// [`xsave_area_pages`] accepts the mask, so the flag
+    /// and the construction cannot disagree. `pin_authority`
+    /// stays false until #3701 merges and wires it; merging
+    /// this slice after #3701, the gate literal here is the
+    /// one textual conflict to resolve, to both flags true
+    /// (merge order: #3701 first, then this — never the
+    /// reverse with the flag flipped by hand, which would
+    /// run guests on unpinned memslots).
     ///
     /// # Safety
     /// Every checkout/checkin pair must run at CPL 0 pinned
@@ -1886,40 +2057,71 @@ impl<S: BridgePageSource> SvmBridge<S> {
         // pinned to the named CPU, HSAVE pages owned and
         // pinned by the allocator for the residency.
         let ops = unsafe { HardwareSvmOps::new() };
+        let host_xsave_mask = xsave::task_xfeatures();
         Self::new_with(
             source,
             ops,
             BridgeHsaveAllocator::new(hsave_source),
-            RunGate::CLOSED,
+            RunGate {
+                pin_authority: false,
+                xsave_areas: xsave_area_pages(host_xsave_mask).is_some(),
+            },
+            host_xsave_mask,
         )
     }
 }
 
 impl<S: BridgePageSource, O: SvmCpuOps, A: HsaveAllocator> SvmBridge<S, O, A> {
-    /// Bridge with injected enablement ops, HSAVE allocator
-    /// and run gate: fixtures drive residency against fake
-    /// ops with the gate open, without touching MSRs.
-    pub fn new_with(source: S, ops: O, hsave_alloc: A, gate: RunGate) -> Self {
+    /// Bridge with injected enablement ops, HSAVE allocator,
+    /// run gate and host XSAVE mask: fixtures drive
+    /// residency against fake ops with the gate open,
+    /// without touching MSRs. The caller owns gate honesty:
+    /// `gate.xsave_areas` may be true only when
+    /// [`xsave_area_pages`] accepts `host_xsave_mask`, as
+    /// the production constructor derives it.
+    pub fn new_with(
+        source: S,
+        ops: O,
+        hsave_alloc: A,
+        gate: RunGate,
+        host_xsave_mask: u64,
+    ) -> Self {
         Self {
             source,
             entries: Vec::new(),
             used_asids: Vec::new(),
             enablement: SvmCpuEnablement::new(ops, hsave_alloc),
             gate,
+            host_xsave_mask,
         }
     }
 
-    /// The current run gate. Closed on main today: pin
-    /// authority and XSAVE areas are the missing flags.
+    /// The current run gate. On main today `xsave_areas`
+    /// is set (when the host mask allows) and
+    /// `pin_authority` is the missing flag (#3701).
     pub fn run_gate(&self) -> RunGate {
         self.gate
     }
 
+    /// The host XSAVE mask backends are constructed with.
+    pub fn host_xsave_mask(&self) -> u64 {
+        self.host_xsave_mask
+    }
+
+    /// Whether a constructed vCPU has host+guest XSAVE
+    /// areas, for fixtures and diagnostics.
+    pub fn vcpu_has_xsave_areas(&self, vm: u32, vcpu: u32) -> bool {
+        self.entries
+            .iter()
+            .find(|e| e.vm == vm && e.vcpu == vcpu)
+            .is_some_and(|e| e.xsave_areas)
+    }
+
     /// Open or close the run gate. The bridge owner calls
     /// this only when a precondition is wired end to end
-    /// (#3701 for pin authority, the XSAVE slice for
-    /// areas); closing it again refuses new checkouts
-    /// without disturbing a run in flight.
+    /// (#3701 for pin authority; XSAVE areas are derived
+    /// at construction); closing it again refuses new
+    /// checkouts without disturbing a run in flight.
     pub fn set_run_gate(&mut self, gate: RunGate) {
         self.gate = gate;
     }
@@ -1979,14 +2181,24 @@ impl<S: BridgePageSource, O: SvmCpuOps, A: HsaveAllocator> SvmBridge<S, O, A> {
 
         // Allocate every block first; any failure rolls the
         // whole construction back (pages returned, ASID
-        // never recorded).
-        let sizes = [
+        // never recorded). With a usable host XSAVE mask
+        // the last two blocks are the host and guest XSAVE
+        // areas, zeroed like every block (guest zero =
+        // XRSTOR init state; host is rewritten by XSAVE on
+        // each entry) and page-aligned, so the 64-byte
+        // XSAVE alignment holds.
+        let xsave_pages = xsave_area_pages(self.host_xsave_mask);
+        let mut sizes = alloc::vec![
             1,                      // VMCB
             1,                      // host VMCB
             svm::IOPM_SIZE / 4096,  // IOPM (12 KiB)
             svm::MSRPM_SIZE / 4096, // MSRPM (8 KiB)
             BRIDGE_SLAT_PAGES,      // NPT tables
         ];
+        if let Some(pages) = xsave_pages {
+            sizes.push(pages); // host XSAVE area
+            sizes.push(pages); // guest XSAVE area
+        }
         let mut blocks: Vec<BridgePages> = Vec::new();
         for pages in sizes {
             match self.source.alloc_pages(pages) {
@@ -2024,17 +2236,22 @@ impl<S: BridgePageSource, O: SvmCpuOps, A: HsaveAllocator> SvmBridge<S, O, A> {
                 return Err(Errno::Enomem);
             }
         };
+        let xsave_areas = xsave_pages.map(|_| XsaveAreas {
+            host: blocks[5].ptr,
+            guest: blocks[6].ptr,
+            host_mask: self.host_xsave_mask,
+        });
         // SAFETY: blocks are pinned, exclusively owned and
         // held in the entry for the backend's whole life;
-        // bitmaps deny-all above; ASID allocated and unique.
-        // SVM enablement on the executing CPU is a
-        // precondition of `run`, discharged by residency
-        // checkout before the backend is handed out; the
-        // run gate withholds checkout until pin authority
-        // and XSAVE areas land, so no `VMRUN` can execute
-        // against this construction yet. XSAVE areas are
-        // `None` likewise: required before a general guest
-        // runs, supplied by that seam.
+        // bitmaps deny-all above; ASID allocated and unique;
+        // XSAVE areas (when present) are the zeroed,
+        // page-aligned blocks[5]/[6], sized by
+        // `xsave_area_pages` for the host mask. SVM
+        // enablement on the executing CPU is a precondition
+        // of `run`, discharged by residency checkout before
+        // the backend is handed out; the run gate withholds
+        // checkout until pin authority lands (#3701), so no
+        // `VMRUN` can execute against this construction yet.
         let backend = unsafe {
             SvmRunBackend::new(
                 svm_caps,
@@ -2045,7 +2262,7 @@ impl<S: BridgePageSource, O: SvmCpuOps, A: HsaveAllocator> SvmBridge<S, O, A> {
                 blocks[2].pa,
                 blocks[3].pa,
                 asid,
-                None,
+                xsave_areas,
             )
         };
         let backend = match backend {
@@ -2064,6 +2281,7 @@ impl<S: BridgePageSource, O: SvmCpuOps, A: HsaveAllocator> SvmBridge<S, O, A> {
             asid,
             backend: Some(backend),
             blocks,
+            xsave_areas: xsave_pages.is_some(),
             last_run_cpu: None,
             destroy_pending: false,
         });
@@ -2129,9 +2347,9 @@ impl<S: BridgePageSource, O: SvmCpuOps, A: HsaveAllocator> SvmBridge<S, O, A> {
     ///
     /// Refusals, in order, none of which allocate or
     /// enable anything: run gate closed → `ENOSYS` (pin
-    /// authority / XSAVE areas not wired yet — the answer
-    /// on main today, before any other check so a VMM
-    /// cannot probe entry state through errno ordering);
+    /// authority not wired yet — the answer on main today,
+    /// before any other check so a VMM cannot probe entry
+    /// state through errno ordering);
     /// unknown or destroy-pending vCPU → `EINVAL`; already
     /// checked out (concurrent `KVM_RUN` on one vCPU) →
     /// `EBUSY`. Then residency acquire: no SVM → `ENODEV`,
@@ -2986,11 +3204,16 @@ mod tests {
     type FixtureBridge = SvmBridge<FixtureSource, FakeOps, BridgeHsaveAllocator<FixtureSource>>;
 
     fn fixture_bridge(gate: RunGate) -> FixtureBridge {
+        fixture_bridge_with_mask(gate, 0)
+    }
+
+    fn fixture_bridge_with_mask(gate: RunGate, host_xsave_mask: u64) -> FixtureBridge {
         SvmBridge::new_with(
             FixtureSource::default(),
             FakeOps::default(),
             BridgeHsaveAllocator::new(FixtureSource::default()),
             gate,
+            host_xsave_mask,
         )
     }
 
@@ -3085,6 +3308,7 @@ mod tests {
             FakeOps::default(),
             BridgeHsaveAllocator::new(FixtureSource::default()),
             RunGate::CLOSED,
+            0,
         );
         assert_eq!(
             bridge.create_vcpu(0, 0, Some(&caps), None),
@@ -3261,5 +3485,142 @@ mod tests {
         // ASID freed for reuse after the deferred retire.
         bridge.create_vcpu(1, 0, Some(&caps), None).unwrap();
         assert_eq!(bridge.asid(1, 0), Some(1));
+    }
+
+    #[test]
+    fn xsave_area_pages_requires_x87_sse_baseline() {
+        // No XSAVE / missing baseline: no areas, gate flag
+        // must stay false.
+        assert_eq!(xsave_area_pages(0), None);
+        assert_eq!(xsave_area_pages(0b01), None);
+        assert_eq!(xsave_area_pages(0b10), None);
+        // x87+SSE standard image is 576 bytes: one page.
+        assert_eq!(xsave_area_pages(0b11), Some(1));
+        assert_eq!(xsave_area_pages(0b111), Some(1));
+    }
+
+    #[test]
+    fn effective_guest_xcr0_validation() {
+        // Host mask: x87 + SSE + AVX. Reset image (1) and
+        // absent entry enter at the
+        // x87+SSE floor; stored values inside the mask
+        // pass.
+        assert_eq!(effective_guest_xcr0(Some(1), host), Some(0b011));
+        assert_eq!(effective_guest_xcr0(None, host), Some(0b011));
+        assert_eq!(effective_guest_xcr0(Some(0b111), host), Some(0b111));
+        // Outside the host mask: refused.
+        assert_eq!(effective_guest_xcr0(Some(1 << 9), host), None);
+        assert_eq!(effective_guest_xcr0(Some(0b111), 0b011), None);
+        // AVX-512 group is all-or-none and needs AVX.
+        let host512 = 0b11 | xsave::XSAVE_AVX | xsave::XSAVE_AVX512_GROUP;
+        assert_eq!(effective_guest_xcr0(Some(host512), host512), Some(host512));
+        assert_eq!(
+            effective_guest_xcr0(Some(0b11 | xsave::XSAVE_AVX512_OPMASK), host512),
+            None
+        );
+        assert_eq!(
+            effective_guest_xcr0(Some(0b11 | xsave::XSAVE_AVX512_GROUP), host512),
+            None
+        );
+    }
+
+    #[test]
+    fn bridge_constructs_xsave_areas_with_usable_mask() {
+        let caps = fixture_caps();
+        let gate = RunGate {
+            pin_authority: false,
+            xsave_areas: true,
+        };
+        let mut bridge = fixture_bridge_with_mask(gate, 0b11);
+        bridge.create_vcpu(0, 0, Some(&caps), None).unwrap();
+        assert!(bridge.vcpu_has_xsave_areas(0, 0));
+        assert_eq!(bridge.host_xsave_mask(), 0b11);
+        // Base blocks + host area + guest area, one page
+        // each at the x87+SSE mask; removal frees all.
+        let with_areas = bridge.source.live_pages;
+        assert!(bridge.remove_vcpu(0, 0));
+        assert_eq!(bridge.source.live_pages, 0, "no leaked pages");
+        // Same construction without a usable mask: no
+        // areas, exactly two fewer pages.
+        let mut bridge = fixture_bridge_with_mask(RunGate::CLOSED, 0);
+        bridge.create_vcpu(0, 0, Some(&caps), None).unwrap();
+        assert!(!bridge.vcpu_has_xsave_areas(0, 0));
+        assert_eq!(bridge.source.live_pages + 2, with_areas);
+        assert!(bridge.remove_vcpu(0, 0));
+        assert_eq!(bridge.source.live_pages, 0);
+    }
+
+    #[test]
+    fn bridge_xsave_alloc_failure_rolls_back() {
+        let caps = fixture_caps();
+        // Fail the guest XSAVE area (call 6: five base
+        // blocks, host area, guest area): everything before
+        // it returns to the source, no entry, ASID free.
+        let mut bridge = SvmBridge::new_with(
+            FixtureSource {
+                fail_on_call: Some(6),
+                ..FixtureSource::default()
+            },
+            FakeOps::default(),
+            BridgeHsaveAllocator::new(FixtureSource::default()),
+            RunGate {
+                pin_authority: false,
+                xsave_areas: true,
+            },
+            0b11,
+        );
+        assert_eq!(
+            bridge.create_vcpu(0, 0, Some(&caps), None),
+            Err(Errno::Enomem)
+        );
+        assert!(bridge.is_empty());
+        assert_eq!(bridge.source.live_pages, 0);
+        assert_eq!(bridge.source.frees, 6);
+        bridge.source.fail_on_call = None;
+        bridge.create_vcpu(0, 0, Some(&caps), None).unwrap();
+        assert_eq!(bridge.asid(0, 0), Some(1));
+        assert!(bridge.vcpu_has_xsave_areas(0, 0));
+    }
+
+    #[test]
+    fn xsave_sync_in_out_round_trip() {
+        // Boxed host/guest areas; sync is a pure copy plus
+        // header masking, no XSAVE instruction executes.
+        let mut host = alloc::vec![0u8; 4096];
+        let mut guest = alloc::vec![0u8; 4096];
+        let areas = XsaveAreas {
+            host: host.as_mut_ptr(),
+            guest: guest.as_mut_ptr(),
+            host_mask: 0b111,
+        };
+        let mut vcpu = Vcpu::new(0);
+        vcpu.xsave.image[160] = 0x5a; // xmm0 low byte
+        crate::abi::put_u64(&mut vcpu.xsave.image, 512, 0b1111);
+        // SAFETY: boxed 4096-byte areas above.
+        let xcr0 = unsafe { sync_in_xsave(&vcpu, areas) }.unwrap();
+        assert_eq!(xcr0, 0b011, "reset XCR0 enters at the floor");
+        assert_eq!(guest[160], 0x5a);
+        // xstate_bv masked to the effective XCR0 in the
+        // guest copy; the stored image is untouched.
+        assert_eq!(get_u64(&guest, 512), 0b011);
+        assert_eq!(vcpu.xsave.xstate_bv(), 0b1111);
+        // Guest ran and XSETBV'd to AVX: sync-out lands
+        // both the image and the live XCR0 in storage.
+        guest[160] = 0xa5;
+        crate::abi::put_u64(&mut guest, 512, 0b111);
+        // SAFETY: as above.
+        unsafe { sync_out_xsave(&mut vcpu, areas, 0b111) };
+        assert_eq!(vcpu.xsave.image[160], 0xa5);
+        assert_eq!(vcpu.xsave.xstate_bv(), 0b111);
+        assert_eq!(vcpu.xcrs.xcr0(), Some(0b111));
+        // Compacted-format image and out-of-mask XCR0 are
+        // refused at sync-in, before entry.
+        crate::abi::put_u64(&mut vcpu.xsave.image, 520, 1 << 63);
+        // SAFETY: as above.
+        assert_eq!(unsafe { sync_in_xsave(&vcpu, areas) }, Err(Errno::Einval));
+        crate::abi::put_u64(&mut vcpu.xsave.image, 520, 0);
+        vcpu.xcrs.set_xcr0(1 << 9);
+        // SAFETY: as above.
+        assert_eq!(unsafe { sync_in_xsave(&vcpu, areas) }, Err(Errno::Einval));
     }
 }

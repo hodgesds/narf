@@ -72,8 +72,9 @@
 //!   backend out under a preemption pin, acquiring the
 //!   residency on the pinned CPU and releasing it at
 //!   checkin — but guest entry is gated
-//!   (`narf_virt::residency::RunGate`, closed today) until
-//!   pin authority (#3701) and XSAVE areas land, so
+//!   (`narf_virt::residency::RunGate`) until pin authority
+//!   (#3701) lands (XSAVE areas are wired; the bridge
+//!   derives that flag from the boot host mask), so
 //!   `KVM_RUN` still answers `ENOSYS` + `FAIL_ENTRY`,
 //!   now from the gate rather than a missing backend.
 //!   Locking is per-VM (seam 2/5): the global lock below
