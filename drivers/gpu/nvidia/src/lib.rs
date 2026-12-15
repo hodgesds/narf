@@ -62,17 +62,18 @@ narf_driver! {
         description: "NVIDIA GPU driver (Maxwell through Ada Lovelace)",
         target_domain: "graphics",
     },
-    register: do_register,
+    register: do_register => i32,
 }
 
 #[cfg(feature = "builtin")]
-fn do_register() {
+fn do_register() -> i32 {
     pci::register_pci_driver();
+    0
 }
 
 #[cfg(feature = "module")]
-fn do_register() {
-    module_probe::register();
+fn do_register() -> i32 {
+    module_probe::register()
 }
 
 #[cfg(feature = "builtin")]

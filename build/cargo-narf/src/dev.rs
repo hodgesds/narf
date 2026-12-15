@@ -5323,6 +5323,7 @@ const RAW_DRIVER_MODULE_FIXTURES: &[(&str, &str, &str)] = &[
 const COMPRESSED_DRIVER_MODULE_FIXTURES: &[(&str, &str, &str)] = &[
     ("narf-accel", "intel_npu", "Intel NPU"),
     ("narf-drivers-gpu-intel", "intel_gpu", "Intel GPU"),
+    ("narf-drivers-gpu-amdgpu", "amdgpu", "AMD GPU"),
     ("narf-drivers-net-realtek", "realtek", "RTL8125 module"),
     ("narf-drivers-net-mlx4", "mlx4", "ConnectX-3 module"),
     ("narf-drivers-net-forcedeth", "forcedeth", "nForce module"),
@@ -5380,6 +5381,7 @@ const DRIVER_MODULE_FIXTURE_TESTS: &[(&str, &[&str])] = &[
     ("narf-drivers-net-e1000", &["modules/e2e/e1000"]),
     ("narf-drivers-net-igc", &["modules/e2e/igc"]),
     ("narf-drivers-gpu-intel", &["modules/e2e/intel-gpu"]),
+    ("narf-drivers-gpu-amdgpu", &["modules/e2e/amdgpu"]),
     ("narf-drivers-net-realtek", &["modules/e2e/wired"]),
     ("narf-drivers-net-mlx4", &["modules/e2e/wired"]),
     ("narf-drivers-net-forcedeth", &["modules/e2e/wired"]),

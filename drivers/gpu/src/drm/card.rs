@@ -1532,6 +1532,7 @@ impl Card {
             intel_x_tiled: false,
             #[cfg(feature = "intel")]
             intel_tile4: false,
+            #[cfg(feature = "intel")]
             intel_ccs: None,
             #[cfg(feature = "intel")]
             intel_xr30: false,
