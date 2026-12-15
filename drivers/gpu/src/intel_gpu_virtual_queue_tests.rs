@@ -372,7 +372,7 @@ fn smoke_virtual_queue_watchdog_uses_every_physical_engine_and_terminal_retireme
         for now in 5_000_001_001..5_000_001_080 {
             service_contexts(&w, &mut registered, false);
             assert_eq!(gt.poll(now), Poll::Ready(Ok(GtState::SchedulingReady)));
-            if fence.result().is_some() {
+            if fence.result().is_some() && registered.is_empty() {
                 break;
             }
         }

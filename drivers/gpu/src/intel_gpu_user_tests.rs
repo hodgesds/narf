@@ -1047,7 +1047,7 @@ fn smoke_userspace_hung_job_is_retired_alone() -> TestResult {
             for now in HANG_TIMEOUT + 131..HANG_TIMEOUT + 200 {
                 ready(&mut gt, now);
                 service_contexts(&w, &mut registered, false);
-                if hung.result().is_some() {
+                if hung.result().is_some() && registered.is_empty() {
                     break;
                 }
             }
@@ -1541,7 +1541,7 @@ fn smoke_userspace_runtime_stuck_active_counter_is_a_hang() -> TestResult {
     for now in 2 * HANG_TIMEOUT + 131..2 * HANG_TIMEOUT + 170 {
         ready(&mut gt, now);
         service_contexts(&w, &mut registered, false);
-        if fence.result().is_some() {
+        if fence.result().is_some() && registered.is_empty() {
             break;
         }
     }

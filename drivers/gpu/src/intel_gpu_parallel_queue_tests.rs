@@ -549,7 +549,7 @@ fn smoke_parallel_queue_every_lane_watchdog_and_child_reset_retire_together() ->
         for now in now..now + 50 {
             service_contexts(&w, &mut registered, false);
             assert_eq!(gt.poll(now), Poll::Ready(Ok(GtState::SchedulingReady)));
-            if fence.result().is_some() {
+            if fence.result().is_some() && registered.is_empty() {
                 break;
             }
         }

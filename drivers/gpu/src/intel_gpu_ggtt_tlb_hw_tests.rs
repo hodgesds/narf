@@ -214,7 +214,7 @@ fn smoke_ggtt_tlb_gt0_seqnos_and_context_stamps_never_share_a_cookie() -> TestRe
     for now in 31..80 {
         service_contexts(&w, &mut registered, true);
         assert_eq!(gt.poll(now), Poll::Ready(Ok(GtState::SchedulingReady)));
-        if probe.result().is_some() && arena.live_allocations() == baseline {
+        if probe.result().is_some() && arena.live_allocations() == baseline && registered.is_empty() {
             break;
         }
     }

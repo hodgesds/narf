@@ -1377,7 +1377,7 @@ fn smoke_xe_hung_exec_bans_only_its_queue() -> TestResult {
     for now in late..late + 60 {
         assert_eq!(gt.poll(now), Poll::Ready(Ok(GtState::SchedulingReady)));
         service_contexts(&w, &mut registered, false);
-        if hung.result().is_some() {
+        if hung.result().is_some() && registered.is_empty() {
             break;
         }
     }

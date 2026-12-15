@@ -44,7 +44,7 @@ fn retire_hung(
     for now in start..start + 60 {
         service_contexts(w, registered, false);
         assert_eq!(gt.poll(now), Poll::Ready(Ok(GtState::SchedulingReady)));
-        if fence.result().is_some() {
+        if fence.result().is_some() && registered.is_empty() {
             break;
         }
     }
