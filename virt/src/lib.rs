@@ -48,6 +48,10 @@
 //!   translation incl. decoded MMIO), VMX exit translation
 //!   against #3545's shape with honest `ENOSYS` entry until
 //!   it merges, EPT memslot sync shared with NPT.
+//! - [`irqchip`]: in-kernel irqchip foundations (P3b) —
+//!   LAPIC/IOAPIC/PIC/PIT register models, fixture-validated.
+//!   Compiled in, but delivery is not wired: caps stay 0 and
+//!   `KVM_CREATE_IRQCHIP` stays `ENOSYS` in [`host`].
 //! - [`irq`]: userspace-irqchip injection path —
 //!   `KVM_INTERRUPT`, irqfd/ioeventfd tables and matching, GSI
 //!   routing types.
@@ -71,8 +75,9 @@
 //! What is NOT here: VMX entry wiring in the backend
 //! (VMLAUNCH lives in #3545; the backend's VMX entry is
 //! honest `ENOSYS` until it is wired through), in-kernel
-//! irqchip/PIT (P3b), guest entry itself (the bridge
-//! constructs a real SVM backend per vCPU on
+//! irqchip/PIT delivery (P3b models in [`irqchip`]; exit-path
+//! routing and injection not wired), guest entry itself (the
+//! bridge constructs a real SVM backend per vCPU on
 //! `KVM_CREATE_VCPU` and drives `svm_cpu` residency
 //! acquire/release around `KVM_RUN` checkout, but the run
 //! gate keeps `KVM_RUN` at `ENOSYS` until the memory
@@ -94,6 +99,7 @@ pub mod chardev;
 pub mod clock;
 pub mod host;
 pub mod irq;
+pub mod irqchip;
 pub mod memslot;
 #[cfg(target_arch = "x86_64")]
 pub mod residency;

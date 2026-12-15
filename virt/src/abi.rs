@@ -147,6 +147,7 @@ pub const KVM_CAP_READONLY_MEM: u32 = 81;
 pub const KVM_CAP_IRQFD_RESAMPLE: u32 = 82;
 pub const KVM_CAP_IOEVENTFD_NO_LENGTH: u32 = 100;
 pub const KVM_CAP_CHECK_EXTENSION_VM: u32 = 105;
+pub const KVM_CAP_IMMEDIATE_EXIT: u32 = 136;
 pub const KVM_CAP_XSAVE2: u32 = 208;
 
 // `kvm_userspace_memory_region.flags` bits.
