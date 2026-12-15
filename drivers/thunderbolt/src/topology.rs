@@ -1078,6 +1078,11 @@ pub(crate) async fn run(
             let changed = next != current;
             current = next;
             super::tunnel::reconcile(ctl, &current, &mut tunnels, controls).await?;
+            // Publish /sys/bus/thunderbolt from the live snapshot
+            // so userspace can write `authorized` for a device
+            // whose PCIe tunnel the `user` level is holding
+            // (#3749); idempotent, withdraws departed routers.
+            super::sysfs::publish_domain(&current);
             // XDomain rides the same pass: the engine derives this
             // host's identity from the first scan's host router,
             // then probes depth-1 routers for a peer host and drives
@@ -1150,6 +1155,7 @@ pub(crate) async fn run(
     // any earlier mark.
     super::tunnel::note_orphaned_paths(id, tunnels.iter().any(|t| t.has_unrolled_writes()));
     DOMAINS.lock().retain(|d| d.id != id);
+    super::sysfs::unpublish_domain(id);
     super::tunnel::forget_domain(id);
     super::security::forget_domain(id);
     super::xdomain::forget_domain(id);

@@ -2743,6 +2743,7 @@ dependencies = [
  "narf-drivers",
  "narf-drivers-usb",
  "narf-drivers-usbpd",
+ "narf-filesystem",
  "narf-init",
  "narf-interrupts",
  "narf-io",
