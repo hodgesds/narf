@@ -131,7 +131,7 @@ pub fn install_task_tid_resolver(resolver: fn(u64) -> Option<u64>) {
 /// Resolve a scheduler task id to its outer pid through the installed
 /// memory-pid resolver, without the per-CPU charge memo (config folds
 /// are generation-gated, not per-allocation).
-fn resolve_task_pid(task: u64) -> Option<u64> {
+pub(crate) fn resolve_task_pid(task: u64) -> Option<u64> {
     let ptr = MEMORY_PID_RESOLVER.load(Ordering::Acquire);
     if ptr == 0 {
         return None;
