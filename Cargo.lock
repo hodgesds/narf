@@ -3866,6 +3866,7 @@ dependencies = [
  "narf-crypto",
  "narf-drivers-hwmon",
  "narf-drivers-leds",
+ "narf-drivers-sound",
  "narf-drivers-usb",
  "narf-efi",
  "narf-filesystem",

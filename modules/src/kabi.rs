@@ -4660,6 +4660,104 @@ kernel_abi! {
         0
     }
 
+
+    // ── Sound card: PCM + mixer (hda/acp .ko platform) ──────────────
+    //
+    // Additive. See `kabi_sound.rs`. The kernel owns the card registry
+    // and ALSA surface; the module owns the controller/codec and
+    // answers `SND_OP_*` calls. Registration is generation-stamped:
+    // unregister and control-changed name the generation they mean, so
+    // a stale registration can never withdraw or notify a successor.
+
+    /// `snd_card_register` + `snd_pcm_new` + `snd_ctl_add`: a sound
+    /// card whose PCM/mixer ops (`SND_OP_*`) are calls of
+    /// `callback(cookie, op, ..)`; `info` is its static half (identity,
+    /// per-direction caps and defaults, control list;
+    /// `kabi_sound_abi::encode_card`). The card index (`/dev/snd`
+    /// cardN) goes to `out_card`, the registration generation to
+    /// `out_generation`. `-EPROTO` for another encoding version,
+    /// `-EINVAL` for a defective static half, `-ENODEV` for a foreign
+    /// or retired device.
+    ///
+    /// # Safety
+    /// `info` names `len` readable bytes, `out_card` /
+    /// `out_generation` writable `u32` / `u64`; `callback` is a
+    /// `CtlFn` that stays mapped until device teardown.
+    requires narf_capabilities::CapKind::BusDevice;
+    fn narf_snd_card_register(
+        dev: u64,
+        info: *const u8,
+        len: usize,
+        version: u32,
+        callback: usize,
+        cookie: u64,
+        out_card: *mut u32,
+        out_generation: *mut u64,
+    ) -> i32 {
+        if callback == 0 || out_card.is_null() || out_generation.is_null() {
+            return -22;
+        }
+        // SAFETY: the module lends `len` bytes for the call.
+        let Some(info) = (unsafe { crate::kabi_ctl::arg_bytes(info, len) }) else {
+            return -22;
+        };
+        // SAFETY: the module supplies the documented C callback address.
+        let callback: crate::kabi_ctl::abi::CtlFn = unsafe { core::mem::transmute(callback) };
+        let owner = crate::symbols::current_execution_id().0;
+        match crate::kabi_sound::card_register(owner, dev, info, version, callback, cookie) {
+            Ok((card, generation)) => {
+                // SAFETY: non-null (checked); the module promises both
+                // are writable.
+                unsafe {
+                    out_card.write(card);
+                    out_generation.write(generation);
+                }
+                0
+            }
+            Err(e) => e,
+        }
+    }
+
+    /// `snd_card_free` of the caller's `(card, generation)`. Open
+    /// stream leases refuse from here on; a stale generation is
+    /// `-ENOENT` and leaves any successor card alone.
+    ///
+    /// # Safety
+    /// The caller must use its module execution context.
+    requires narf_capabilities::CapKind::BusDevice;
+    fn narf_snd_card_unregister(dev: u64, card: u32, generation: u64) -> i32 {
+        let owner = crate::symbols::current_execution_id().0;
+        crate::kabi_sound::card_unregister(owner, dev, card, generation)
+    }
+
+    /// `snd_ctl_notify` on the caller's `(card, generation)`: control
+    /// (`control_index`, `control_kind` code) changed on its own
+    /// (jack sense, ELD). `-ENOENT` for a stale generation or a
+    /// control the card did not register.
+    ///
+    /// # Safety
+    /// The caller must use its module execution context.
+    requires narf_capabilities::CapKind::BusDevice;
+    fn narf_snd_control_changed(
+        dev: u64,
+        card: u32,
+        generation: u64,
+        control_index: u32,
+        control_kind: u32,
+    ) -> i32 {
+        let owner = crate::symbols::current_execution_id().0;
+        crate::kabi_sound::control_changed(
+            owner,
+            dev,
+            card,
+            generation,
+            crate::kabi_sound::snd_abi::CSndControl {
+                index: control_index,
+                kind: control_kind,
+            },
+        )
+    }
+
     // ── MACsec offload (aqc1xx.ko) ─────────────────────────────────────
     //
     // Additive. See `kabi_macsec.rs`.

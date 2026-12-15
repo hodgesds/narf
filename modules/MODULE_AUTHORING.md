@@ -687,6 +687,25 @@ domain through the call gate.
   descriptors keep a clock whose ops answer `-ENODEV`), MACsec offloads and
   SecY handles, the shutdown callback and the INTx line.
 
+A sound card is the same shape (`kabi_sound.rs`, records in
+`kabi_sound_abi.rs`): `narf_snd_card_register(dev, info, len,
+CTL_ABI_VERSION, callback, cookie, &card, &generation)` publishes the
+module's card in the sound facade's registry — the kernel owns
+`/dev/snd`, the ALSA PCM/control surface and stream state; the module
+owns the controller/codec and answers `SND_OP_*` calls (open,
+hw_params, prepare, trigger, pointer, copy-mode write/read, mixer
+get/put/TLV). Identity, per-direction capabilities, default params
+and the control list cross once in `info`
+(`kabi_sound_abi::encode_card`); sample data is copy-mode, no DMA
+buffer is shared. Registration is generation-stamped:
+`narf_snd_card_unregister(dev, card, generation)` and
+`narf_snd_control_changed(dev, card, generation, index, kind)` name
+the registration they mean, a stale generation is `-ENOENT`, and open
+stream leases refuse after unregister or device-context retirement
+instead of reaching a successor card. This is the platform the
+HDA/ACP `.ko` builds port onto; until a body answers the ops its
+probe stays `-ENOSYS` rather than publishing a dead card.
+
 MACsec keeps the kernel's SecY objects in the kernel. A context carries
 the SecY as a view (its SAs' next PN and `active` as they were), its live
 SecY as a handle id, and an SA is named `(handle, direction, SCI, AN)`:

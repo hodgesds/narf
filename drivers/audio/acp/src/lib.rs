@@ -13,7 +13,8 @@
 //! The `module` build registers the shared ACP PCI id (1022:15E2; the PCI
 //! revision selects the register map at probe) through the
 //! `narf_register_pci_driver` KSYMTAB export — registration-only until the
-//! device datapath ABI covers a PCM device. See `narf-drivers-net-bnxt` for
+//! PDM/SoundWire body is ported onto the PCM+mixer KABI
+//! (`narf_snd_card_register`). See `narf-drivers-net-bnxt` for
 //! the registration-only shape.
 
 #![no_std]
@@ -93,7 +94,7 @@ mod module_probe {
     }
 
     extern "C" fn probe_c(_dev_token: u64, _reserved: u64) -> i32 {
-        // -ENOSYS: the PCM device datapath ABI is not yet exported.
+        // -ENOSYS: the ACP body is not yet ported onto the PCM KABI.
         -38
     }
 
