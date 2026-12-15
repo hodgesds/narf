@@ -103,6 +103,19 @@ pub enum MatchKind {
     },
     /// Match every device of a vendor. Lowest specificity.
     Vendor { vendor: u16 },
+    /// Vendor + full class-triple match — Linux's
+    /// `PCI_DEVICE(vendor, PCI_ANY_ID)` with `.class` / `.class_mask`
+    /// (e.g. the generic HD-Audio entries at the tail of `azx_ids[]`:
+    /// any NVIDIA/ATI/AMD/Intel function of class 040300). More
+    /// specific than `ClassFull` alone, less than an exact
+    /// `(vendor, device)` pair, so a named entry always wins over a
+    /// vendor's generic class fallback.
+    VendorClass {
+        vendor: u16,
+        class: u8,
+        subclass: u8,
+        prog_if: u8,
+    },
 }
 
 impl MatchKind {
@@ -133,6 +146,17 @@ impl MatchKind {
                 dev_class == class && dev_subclass == subclass && dev_prog_if == prog_if
             }
             MatchKind::Vendor { vendor } => device.id.vendor == vendor,
+            MatchKind::VendorClass {
+                vendor,
+                class,
+                subclass,
+                prog_if,
+            } => {
+                device.id.vendor == vendor
+                    && ((device.id.class >> 16) & 0xFF) as u8 == class
+                    && ((device.id.class >> 8) & 0xFF) as u8 == subclass
+                    && (device.id.class & 0xFF) as u8 == prog_if
+            }
         }
     }
 
@@ -141,7 +165,9 @@ impl MatchKind {
     /// entries; the more specific one wins.
     pub fn specificity(&self) -> u8 {
         match self {
-            MatchKind::VendorDevice { .. } => 3,
+            MatchKind::VendorDevice { .. } => 4,
+            // Vendor + class triple beats the class triple alone.
+            MatchKind::VendorClass { .. } => 3,
             // Full class triple beats base-class-only.
             MatchKind::ClassFull { .. } => 2,
             MatchKind::Class { .. } => 1,
@@ -466,6 +492,67 @@ fn order_module_network_devices(devices: &mut [BusDevice], matches: &[ModuleThun
         *slot = device;
     }
 }
+
+/// Vendor+class fallback (Linux `PCI_DEVICE(vendor, PCI_ANY_ID)` +
+/// class mask): matches any device id of that vendor in the exact
+/// class triple, nothing else, and ranks below an exact
+/// `(vendor, device)` entry but above the bare class triple — so a
+/// named HDA controller keeps its entry and only unknown functions
+/// (e.g. an NVIDIA GPU's HDMI audio, class 040300) fall through.
+#[cfg(feature = "kernel-test")]
+fn smoke_vendor_class_match() -> narf_kernel_test::TestResult {
+    let device = |vendor, id, class| {
+        let addr = crate::addr::PcieAddr::new(0, 1, 0, 0);
+        BusDevice {
+            addr: BusAddr::Pcie(addr),
+            kind: BusKind::Pcie {
+                addr,
+                cfg_phys: narf_memory::PhysAddr::new(0),
+            },
+            id: crate::DeviceId {
+                vendor,
+                device: id,
+                class,
+                subsystem_vendor: 0,
+                subsystem_id: 0,
+            },
+        }
+    };
+    let generic = MatchKind::VendorClass {
+        vendor: 0x10de,
+        class: 0x04,
+        subclass: 0x03,
+        prog_if: 0x00,
+    };
+    if !generic.matches(&device(0x10de, 0x228b, 0x040300)) {
+        return narf_kernel_test::TestResult::Fail("vendor+class must match any device id");
+    }
+    // Wrong vendor, wrong subclass, and the DSP prog-if (040380)
+    // presentation all stay out.
+    if generic.matches(&device(0x8086, 0x228b, 0x040300))
+        || generic.matches(&device(0x10de, 0x228b, 0x040100))
+        || generic.matches(&device(0x10de, 0x228b, 0x040380))
+    {
+        return narf_kernel_test::TestResult::Fail("vendor+class matched outside its triple");
+    }
+    let exact = MatchKind::VendorDevice {
+        vendor: 0x10de,
+        device: 0x228b,
+    };
+    let bare_class = MatchKind::ClassFull {
+        class: 0x04,
+        subclass: 0x03,
+        prog_if: 0x00,
+    };
+    if !(exact.specificity() > generic.specificity()
+        && generic.specificity() > bare_class.specificity())
+    {
+        return narf_kernel_test::TestResult::Fail("vendor+class specificity order is wrong");
+    }
+    narf_kernel_test::TestResult::Pass
+}
+#[cfg(feature = "kernel-test")]
+narf_kernel_test::kernel_test_in!("bus", smoke_vendor_class_match);
 
 #[cfg(feature = "kernel-test")]
 fn smoke_module_network_attach_order() -> narf_kernel_test::TestResult {
