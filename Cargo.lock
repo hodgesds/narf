@@ -2469,6 +2469,7 @@ name = "narf-drivers-sound"
 version = "7.0.0"
 dependencies = [
  "narf-arch",
+ "narf-boot",
  "narf-bus",
  "narf-capabilities",
  "narf-drivers",
