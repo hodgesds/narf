@@ -1244,10 +1244,24 @@ pub struct ReoStatus {
     pub cmd_status: u8,
 }
 
+/// TX completions one ext group reaps per service pass at minimum:
+/// `NAPI_POLL_WEIGHT`, the same 64 as the runtime's per-group RX
+/// allowance. TX reclaim keeps this floor even at zero RX allowance
+/// (a staged RX batch must not starve in-flight release); a larger
+/// service budget raises it.
+pub const DP_TX_COMPLETION_BUDGET: u32 = 64;
+
 /// What one [`Dp::service_srng`] pass produced.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct DpServiceOutput {
+    /// RX/error/status entries charged against the service budget.
     pub work_done: u32,
+    /// TX completion entries consumed, charged against
+    /// [`DP_TX_COMPLETION_BUDGET`] (kept apart from `work_done` so
+    /// zero-RX-allowance TX reclaim stays visible, not free).
+    pub tx_work_done: u32,
+    /// TX work remained past the cap: reschedule the group.
+    pub tx_capped: bool,
     pub rx: Vec<RxMsdu>,
     pub tx_done: Vec<TxCompletion>,
     pub reo_status: Vec<ReoStatus>,
@@ -3219,34 +3233,53 @@ impl Dp {
         }
     }
 
-    /// Linux `ath11k_dp_tx_completion_handler` for TX ring `ring`.
+    /// Linux `ath11k_dp_tx_completion_handler` for TX ring `ring`,
+    /// capped at `budget` entries. At the pinned Linux rev
+    /// (b90c984d615e) the handler is `void` and reaps the whole
+    /// release ring uncharged; upstream ath-next ("wifi: ath11k:
+    /// budget the tx completion handler", Nov 2026) adds exactly this
+    /// budget + count return. NARF's status FIFO is
+    /// `DP_TX_COMP_RING_SIZE` deep, so both loops are capped: the
+    /// fill tops the FIFO up to `budget` queued entries, the drain
+    /// processes at most `budget`. Returns the completions, the
+    /// entries consumed (unknown-MSDU/MEC entries included), and
+    /// whether work remained past the cap.
     pub fn tx_completion_handler(
         &mut self,
         hal: &mut Hal,
         io: &impl ChipIo,
         ring: usize,
-    ) -> Vec<TxCompletion> {
+        budget: u32,
+    ) -> (Vec<TxCompletion>, u32, bool) {
         let mut out = Vec::new();
         let Some(tx) = self.tx_ring.get_mut(ring) else {
-            return out;
+            return (out, 0, false);
         };
         let id = tx.tcl_comp_ring.ring_id;
+        let mut queued = {
+            let n = tx.tx_status.len() as u32;
+            (tx.tx_status_head + n - tx.compl_next(tx.tx_status_tail)) % n
+        };
         hal.access_begin(id);
-        while tx.compl_next(tx.tx_status_head) != tx.tx_status_tail {
+        while queued < budget && tx.compl_next(tx.tx_status_head) != tx.tx_status_tail {
             let Some(off) = hal.dst_get_next_entry(id) else {
                 break;
             };
             let head = tx.tx_status_head as usize;
             tx.tx_status[head] = rd_desc::<8>(hal, id, off);
             tx.tx_status_head = tx.compl_next(tx.tx_status_head);
+            queued += 1;
         }
-        if hal.dst_peek(id).is_some() && tx.compl_next(tx.tx_status_head) == tx.tx_status_tail {
+        let ring_more = hal.dst_peek(id).is_some();
+        if ring_more && tx.compl_next(tx.tx_status_head) == tx.tx_status_tail {
             self.stats.tx_status_fifo_full += 1;
         }
         hal.access_end(io, id);
 
+        let mut consumed = 0u32;
         let tx = &mut self.tx_ring[ring];
-        while tx.compl_next(tx.tx_status_tail) != tx.tx_status_head {
+        while consumed < budget && tx.compl_next(tx.tx_status_tail) != tx.tx_status_head {
+            consumed += 1;
             tx.tx_status_tail = tx.compl_next(tx.tx_status_tail);
             let d = tx.tx_status[tx.tx_status_tail as usize];
             let desc_id = field_get(BUFFER_ADDR_INFO1_SW_COOKIE, d[1]);
@@ -3380,7 +3413,9 @@ impl Dp {
             self.stats.tx_completed += 1;
             out.push(c);
         }
-        out
+        let tx = &self.tx_ring[ring];
+        let capped = ring_more || tx.compl_next(tx.tx_status_tail) != tx.tx_status_head;
+        (out, consumed, capped)
     }
 
     // ── RX ───────────────────────────────────────────────────────
@@ -4444,11 +4479,19 @@ impl Dp {
             return o;
         }
         let mut budget = budget as i64;
+        // TX rings in this group share one completion budget, floored
+        // at NAPI_POLL_WEIGHT so zero RX allowance still reclaims
+        // in-flight ownership (bounded, and charged to tx_work_done).
+        let mut tx_budget = budget.max(i64::from(DP_TX_COMPLETION_BUDGET));
         for i in 0..self.cfg.num_tx_rings() {
             let wbm = self.cfg.hal_params.tcl2wbm_rbm_map[i].wbm_ring_num;
             if (1u8 << wbm) & mask.tx[grp_id] != 0 {
-                let c = self.tx_completion_handler(hal, io, i);
+                let (c, n, capped) =
+                    self.tx_completion_handler(hal, io, i, tx_budget.max(0) as u32);
                 o.tx_done.extend(c);
+                o.tx_work_done += n;
+                o.tx_capped |= capped;
+                tx_budget -= i64::from(n);
             }
         }
         // Linux NAPI permits TX reclaim with no RX allowance.

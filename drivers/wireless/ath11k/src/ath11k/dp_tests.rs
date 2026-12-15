@@ -2338,7 +2338,8 @@ fn smoke_ath11k_dp_tx_completion_decode() -> TestResult {
     for e in ents {
         check!(comp.produce(&r.io, &e), "completion");
     }
-    let c = r.dp.tx_completion_handler(&mut r.hal, &r.io, 0);
+    let (c, consumed, capped) = r.dp.tx_completion_handler(&mut r.hal, &r.io, 0, 64);
+    check!(consumed == 6 && capped, "seventh entry past FIFO cap");
     check!(
         c.len() == 6,
         "every released buffer reports terminal ownership"
@@ -2382,7 +2383,11 @@ fn smoke_ath11k_dp_tx_completion_decode() -> TestResult {
         r.dp.stats.tx_unknown_msdu == 0 && r.dp.stats.tx_status_fifo_full == 1,
         "seventh descriptor left on the ring"
     );
-    let c2 = r.dp.tx_completion_handler(&mut r.hal, &r.io, 0);
+    let (c2, consumed, capped) = r.dp.tx_completion_handler(&mut r.hal, &r.io, 0, 64);
+    check!(
+        consumed == 1 && !capped,
+        "unknown entry charged, ring drained"
+    );
     check!(
         c2.is_empty() && r.dp.stats.tx_unknown_msdu == 1,
         "unknown msdu id counted on the next pass"
@@ -2446,6 +2451,10 @@ fn smoke_ath11k_dp_host_terminal_zero_rx_budget_and_detach() -> TestResult {
     check!(
         output.work_done == 0 && output.rx.is_empty(),
         "zero RX allowance consumed receive work"
+    );
+    check!(
+        output.tx_work_done == 1 && !output.tx_capped,
+        "TX reclaim charged to its own budget"
     );
     check!(
         output.tx_done.len() == 1
@@ -2568,7 +2577,7 @@ fn smoke_ath11k_dp_requested_status_qualifies_actual_ring() -> TestResult {
             r.hal.rdp.paddr() + u64::from(srng.hw_ptr_idx) * 4,
             srng.entry_size,
         );
-        let completed = r.dp.tx_completion_handler(&mut r.hal, &r.io, ring);
+        let (completed, _, _) = r.dp.tx_completion_handler(&mut r.hal, &r.io, ring, 64);
         check!(
             completed.len() == 1 && completed[0].identity() == submitted.identity,
             "real WBM release lost ring/MAC/MSDU identity"
@@ -2631,13 +2640,14 @@ fn smoke_ath11k_dp_tx_status_fifo_full() -> TestResult {
         );
     }
     // FIFO of 4 (head 0, tail 3): two descriptors per pass.
-    let c = r.dp.tx_completion_handler(&mut r.hal, &r.io, 0);
+    let (c, _, capped) = r.dp.tx_completion_handler(&mut r.hal, &r.io, 0, 64);
     check!(
-        c.len() == 2 && r.dp.stats.tx_status_fifo_full == 1,
-        "fifo full warned"
+        c.len() == 2 && capped && r.dp.stats.tx_status_fifo_full == 1,
+        "fifo full warned and capped"
     );
-    let c2 = r.dp.tx_completion_handler(&mut r.hal, &r.io, 0);
-    let c3 = r.dp.tx_completion_handler(&mut r.hal, &r.io, 0);
+    let (c2, _, _) = r.dp.tx_completion_handler(&mut r.hal, &r.io, 0, 64);
+    let (c3, _, capped) = r.dp.tx_completion_handler(&mut r.hal, &r.io, 0, 64);
+    check!(!capped, "ring drained");
     check!(c2.len() + c3.len() == 3, "the rest on later passes");
     check!(r.dp.tx_ring[0].txbuf.is_empty(), "all released");
     TestResult::Pass
@@ -2645,6 +2655,45 @@ fn smoke_ath11k_dp_tx_status_fifo_full() -> TestResult {
 kernel_test_in!(
     "drivers/wireless/ath11k",
     smoke_ath11k_dp_tx_status_fifo_full
+);
+
+/// The completion handler stops at its budget in both loops and
+/// reports capped, so service reschedules instead of reaping a
+/// DP_TX_COMP_RING_SIZE-deep FIFO in one locked pass (#3721 slice 4).
+fn smoke_ath11k_dp_tx_completion_budget() -> TestResult {
+    let mut r = rig(SMALL);
+    let vif = VifTx::attach(0, 0, false);
+    let frame = eth_frame(0x0800, &[0; 50]);
+    let mut comp = umac_dst(&r.io, WBM2SW0_R0, WBM2SW0_TP);
+    let mut tcl = umac_src(&r.io, TCL1_R0, TCL1_HP);
+    for _ in 0..5 {
+        let id =
+            r.dp.tx(&mut r.hal, &r.io, &vif, &eth_meta(), &frame, 0)
+                .unwrap();
+        tcl.consume(&r.io).unwrap();
+        check!(
+            comp.produce(&r.io, &wbm_tqm(id, 0, 0, 1, 0, 1, 0)),
+            "completion"
+        );
+    }
+    let (c, n, capped) = r.dp.tx_completion_handler(&mut r.hal, &r.io, 0, 2);
+    check!(c.len() == 2 && n == 2 && capped, "budget caps first pass");
+    check!(
+        r.io.reg(shadow_of(WBM2SW0_TP)) == 2 * 8,
+        "fill loop also capped: TP advanced by budget only"
+    );
+    let (c, n, capped) = r.dp.tx_completion_handler(&mut r.hal, &r.io, 0, 2);
+    check!(c.len() == 2 && n == 2 && capped, "budget caps second pass");
+    let (c, n, capped) = r.dp.tx_completion_handler(&mut r.hal, &r.io, 0, 2);
+    check!(c.len() == 1 && n == 1 && !capped, "remainder drains");
+    check!(r.dp.tx_ring[0].txbuf.is_empty(), "all released");
+    let (c, n, capped) = r.dp.tx_completion_handler(&mut r.hal, &r.io, 0, 0);
+    check!(c.is_empty() && n == 0 && !capped, "zero budget, empty ring");
+    TestResult::Pass
+}
+kernel_test_in!(
+    "drivers/wireless/ath11k",
+    smoke_ath11k_dp_tx_completion_budget
 );
 
 fn smoke_ath11k_dp_tx_ring_wraparound() -> TestResult {
@@ -2669,7 +2718,7 @@ fn smoke_ath11k_dp_tx_ring_wraparound() -> TestResult {
             let desc_id = (w[2] >> 11) & 0x1f_ffff;
             assert!(comp.produce(&r.io, &wbm_tqm(desc_id, 0, 0, 1, 0, 1, 0)));
         }
-        done += r.dp.tx_completion_handler(&mut r.hal, &r.io, 0).len();
+        done += r.dp.tx_completion_handler(&mut r.hal, &r.io, 0, 64).0.len();
     }
     check!(
         done == 50,
