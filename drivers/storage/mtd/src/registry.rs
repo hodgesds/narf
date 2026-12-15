@@ -98,6 +98,9 @@ pub fn add_device(mtd: &Arc<MtdInfo>) -> Result<i32, MtdError> {
             }
         }
     }
+    // device_register() and the mtdNro device_create(): the sysfs
+    // nodes, and on first use /dev/mtd* and /proc/mtd.
+    crate::class::device_added(mtd);
     let users = USERS.lock().clone();
     for u in &users {
         (u.add)(mtd);
@@ -123,6 +126,7 @@ pub fn del_device(mtd: &Arc<MtdInfo>) -> Result<(), MtdError> {
     for u in &users {
         (u.remove)(mtd);
     }
+    crate::class::device_removed(mtd);
     let mut t = TABLE.lock();
     if let Some(slot) = t.get_mut(index as usize) {
         *slot = None;
@@ -204,6 +208,7 @@ pub fn __snapshot_for_test() -> Snapshot {
 /// devices registered in between are cleared.
 #[doc(hidden)]
 pub fn __restore_for_test(snapshot: Snapshot) {
+    crate::class::set_publishing(true);
     let (table, users) = snapshot;
     {
         let t = TABLE.lock();
@@ -228,4 +233,7 @@ pub fn __restore_for_test(snapshot: Snapshot) {
 #[doc(hidden)]
 pub fn __reset_for_test() {
     __restore_for_test((Vec::new(), Vec::new()));
+    // Devices the smokes register get no sysfs nodes: the boot
+    // devices' nodes stay as they are until the snapshot is back.
+    crate::class::set_publishing(false);
 }

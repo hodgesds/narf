@@ -2607,9 +2607,11 @@ dependencies = [
 name = "narf-drivers-storage-mtd"
 version = "7.0.0"
 dependencies = [
+ "narf-block",
  "narf-boot",
  "narf-bus",
  "narf-console",
+ "narf-filesystem",
  "narf-firmware-fdt",
  "narf-kernel-test",
  "narf-lib",

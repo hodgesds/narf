@@ -7,7 +7,7 @@
 # mirroring narf-drivers-storage-core.
 [package]
 name         = "narf-drivers-storage-mtd"
-description  = "MTD core: raw-flash devices, registry, partitions (cmdlinepart, fixed-partitions) and mtdram."
+description  = "MTD core: raw-flash devices, registry, partitions (cmdlinepart, fixed-partitions), mtdram, /dev/mtdN, /proc/mtd, /sys/class/mtd and mtdblock."
 version.workspace      = true
 edition.workspace      = true
 rust-version.workspace = true
@@ -23,6 +23,8 @@ narf-lib          = { path = "../../../lib" }
 narf-boot         = { path = "../../../boot" }
 narf-console      = { path = "../../../console" }
 narf-firmware-fdt = { path = "../../../firmware/fdt" }
+narf-filesystem   = { path = "../../../filesystem" }
+narf-block        = { path = "../../../block" }
 narf-kernel-test  = { path = "../../../verification/kernel-test" }
 # Test-only use: the FdtBuilder fixture writer for the ofpart smokes.
 narf-bus          = { path = "../../../bus" }
