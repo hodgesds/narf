@@ -391,11 +391,13 @@ pub fn compute_guest_controls(caps: &VmxCapabilityMsrs) -> Result<GuestControls,
     if caps.secondary_can_enable(proc_secondary::WBINVD_EXITING) {
         secondary_desired |= proc_secondary::WBINVD_EXITING;
     }
-    let invept_single = caps.ept_vpid.invept && caps.ept_vpid.invept_single_context;
-    if !(vpid || invept_single) {
-        return Err(VmxError::MissingControl(
-            "VPID or INVEPT single-context (no way to flush guest TLB)",
-        ));
+    // INVEPT single-context is the one flush that drops the
+    // guest-physical and combined mappings a memslot change
+    // leaves behind; INVVPID does not reach guest-physical
+    // mappings (SDM 29.4.3), so VPID alone is not enough
+    // (Linux `vmx_flush_tlb_current` uses INVEPT with EPT on).
+    if !(caps.ept_vpid.invept && caps.ept_vpid.invept_single_context) {
+        return Err(VmxError::MissingControl("INVEPT single-context"));
     }
 
     let exit_desired = vmx::exit_ctl::HOST_ADDRESS_SPACE_SIZE
@@ -1736,15 +1738,14 @@ impl GuestVcpu {
         // SAFETY: caller contract — VMCS current.
         let mut vmcs = unsafe { CurrentVmcs::new() };
         if self.flush_pending {
-            if self.vpid != 0 {
-                // SAFETY: VPID enabled implies INVVPID single
-                // context (checked in compute_guest_controls).
-                unsafe { vmx_run_invvpid(self.vpid) };
-            } else {
-                // SAFETY: no-VPID implies INVEPT single
-                // context (checked there too).
-                unsafe { vmx_run_invept(self.eptp) };
-            }
+            // INVEPT single-context drops every guest-physical
+            // and combined mapping tagged with this EPTP, for
+            // every VPID: it covers both a memslot change and a
+            // guest TLB flush (with EPT on there are no linear
+            // mappings to drop separately).
+            // SAFETY: INVEPT single-context is required by
+            // compute_guest_controls; in VMX operation.
+            unsafe { vmx_run_invept(self.eptp) };
             self.flush_pending = false;
         }
         vmcs.write(
@@ -1908,14 +1909,6 @@ impl GuestVcpu {
             }
         }
     }
-}
-
-/// # Safety
-/// CPL 0, in VMX operation, INVVPID single-context
-/// supported.
-unsafe fn vmx_run_invvpid(vpid: u16) {
-    // SAFETY: caller contract.
-    unsafe { super::vmx_run::invvpid_single_context(vpid) }
 }
 
 /// # Safety
@@ -3282,6 +3275,14 @@ mod tests {
         let lean = caps(proc_secondary::ENABLE_EPT | proc_secondary::UNRESTRICTED_GUEST);
         let c = compute_guest_controls(&lean).unwrap();
         assert!(!c.vpid && !c.rdtscp && !c.invpcid);
+        // VPID alone cannot flush guest-physical mappings
+        // after a memslot change: INVEPT is required.
+        let mut no_invept = caps(u32::MAX);
+        no_invept.ept_vpid.invept_single_context = false;
+        assert_eq!(
+            compute_guest_controls(&no_invept),
+            Err(VmxError::MissingControl("INVEPT single-context"))
+        );
     }
 
     #[test]
