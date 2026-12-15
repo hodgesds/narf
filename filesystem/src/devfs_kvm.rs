@@ -87,8 +87,8 @@
 //!   target VM's own lock — a plain spinlock, IRQs
 //!   enabled, so holding it across guest entry masks
 //!   nothing — and one VM cannot serialize another's
-//!   ioctls or runs. The bridge lock (global ASID space
-//!   + enablement record) is taken inside the per-VM
+//!   ioctls or runs. The bridge lock (global ASID space +
+//!   enablement record) is taken inside the per-VM
 //!   lock only briefly: construct/destroy a backend,
 //!   check one out, check it back in. Never across
 //!   dispatch. The remaining half for a parking run loop
