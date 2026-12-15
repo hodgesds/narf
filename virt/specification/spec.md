@@ -76,8 +76,13 @@ DR6/DR7 past 32 bits → `EINVAL`; XSAVE header reserved
 bytes nonzero → `EINVAL`. Reset images: FCW 0x037f /
 MXCSR 0x1f80, XCR0 = 1, DR6 0xffff0ff0 / DR7 0x400. The
 XSAVE2 `extra[]` tail is not stored or transferred.
-Backend entry does not yet apply this state, so the caps
-below stay 0 — stored-but-not-applied, like TSC).
+The SVM backend applies XSAVE/XCRS on entry (stored image
+synced into the guest XSAVE area, live XCR0/image synced
+back after exit; out-of-mask XCR0 and compacted-format
+images are `EINVAL` at `KVM_RUN`), while DEBUGREGS remains
+stored-only. The caps below stay 0 until the cap path is
+host-aware — a stateless answer cannot know whether the
+host mask/gate allow entry).
 
 Exit marshalling covers IO (data at PIO page offset 4096),
 MMIO, HLT, SHUTDOWN, FAIL_ENTRY, INTR, SYSTEM_EVENT,
@@ -107,10 +112,15 @@ manager (lazy HSAVE + `EFER.SVME` per CPU, refcounted,
 a preemption pin, acquiring the residency on the pinned
 CPU and releasing it at checkin, with the bridge lock
 held only for checkout/checkin, never across dispatch.
-Guest entry is gated (`RunGate`, closed) until the
-memory manager's pin authority (#3701) and XSAVE areas
-land; until then checkout answers `ENOSYS` before
-allocating or enabling anything. Per-run residency under
+Guest entry is gated (`RunGate`) until the memory
+manager's pin authority (#3701) lands; XSAVE areas are
+wired (host+guest areas per vCPU sized for the
+boot-selected host mask, gate flag derived from that mask
+at bridge construction, no areas and flag false on a host
+without a usable mask). Until pin authority lands,
+checkout answers `ENOSYS` before allocating or enabling
+anything. Merge order: #3701 first, then this slice,
+resolving the gate literal to both flags true. Per-run residency under
 a pin is the sound subset of Linux's preempt-notifier
 load/unload until NARF has a notifier.
 
@@ -153,8 +163,9 @@ answers `EINTR` in the run loop), `NR_VCPUS`/`MAX_VCPUS` = 128,
 Not advertised (0), foundations notwithstanding: `IRQCHIP`,
 `PIT`, `HLT`, `COALESCED_MMIO`, `IRQ_ROUTING`, `IRQFD`,
 `IOEVENTFD`, `IOEVENTFD_NO_LENGTH`, `IRQFD_RESAMPLE`,
-`DEBUGREGS`, `XSAVE`, `XCRS`, `XSAVE2` (state ioctls
-round-trip stored state; backend entry sync pending),
+`DEBUGREGS`, `XSAVE`, `XCRS`, `XSAVE2` (XSAVE/XCRS apply
+on SVM entry, DEBUGREGS stored-only, XSAVE2 tail absent;
+caps pending a host-aware cap path),
 `TSC_CONTROL`, `GET_TSC_KHZ`, `SIGNAL_MSI`, everything else.
 These flip only when guest-visible delivery works end to end.
 
@@ -177,8 +188,8 @@ virtio-ccw ioeventfd → `EINVAL`.
    run area, backend construction per vCPU, per-CPU
    vendor enable residency wiring — done. Remaining:
    HLT wait-queue sleeping, eventfd hookup,
-   memory-manager pin authority (#3701), XSAVE areas,
-   then the run gate opens.
+   memory-manager pin authority (#3701), then the run
+   gate opens (XSAVE areas done).
 3. Minimal VMM (#3554 skeleton) runs the payload on SVM
    hardware/nested; then P3a userspace-irqchip Linux
    guest to initramfs.

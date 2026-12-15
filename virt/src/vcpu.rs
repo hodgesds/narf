@@ -317,13 +317,16 @@ impl Sregs {
 /// registers 32..160, xmm 160..416. XSAVE header at 512:
 /// xstate_bv 512, xcomp_bv 520, reserved 528..576.
 ///
-/// Storage-model honesty: the execution backend does not
-/// yet load this image on guest entry (the SVM backend's
-/// XSAVE areas are caller-supplied, `backend.rs`), so
-/// `KVM_CAP_XSAVE` answers 0 until that sync lands — the
-/// same stored-but-not-applied rule as `KVM_CAP_TSC_CONTROL`.
-/// The ioctls themselves round-trip exactly, which is what
-/// VMM state save/restore needs from this layer.
+/// The SVM backend syncs this image into its guest XSAVE
+/// area before entry and back out after exit (`backend.rs`),
+/// so GET_XSAVE/GET_FPU observe guest state and SET_*
+/// installs it. `KVM_CAP_XSAVE` still answers 0: the cap
+/// answer is stateless today and cannot know whether the
+/// host has a usable XSAVE mask (no mask, no areas, run
+/// gate closed), and advertising it there would repeat
+/// the stored-but-not-applied dishonesty
+/// `KVM_CAP_TSC_CONTROL` avoids. It flips with a
+/// host-aware cap path.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub struct XsaveState {
     pub image: [u8; 4096],
@@ -412,13 +415,15 @@ pub struct XcrEntry {
 /// round-tripped verbatim (index and value). Linux today
 /// only ever reports XCR0 and validates values against the
 /// host feature mask on SET; this layer has no host mask,
-/// so value validation is the backend entry path's job,
-/// and `KVM_CAP_XCRS` answers 0 until the backend applies
-/// XCR0 on entry (stored-but-not-applied, as XSAVE above).
-/// What is validated here is the wire shape: `nr_xcrs`
-/// above 16 and a nonzero `flags` are `EINVAL`. Reserved
-/// words and padding marshal as zero, entries past
-/// `nr_xcrs` marshal as zero.
+/// so value validation is the backend entry path's job
+/// (`backend::effective_guest_xcr0`, `EINVAL` at `KVM_RUN`
+/// for a value outside the mask), and the backend records
+/// the guest's live XCR0 back here after every exit.
+/// `KVM_CAP_XCRS` answers 0 for the stateless-cap reason
+/// on [`XsaveState`]. What is validated here is the wire
+/// shape: `nr_xcrs` above 16 and a nonzero `flags` are
+/// `EINVAL`. Reserved words and padding marshal as zero,
+/// entries past `nr_xcrs` marshal as zero.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub struct XcrsState {
     pub nr_xcrs: u32,
@@ -447,6 +452,24 @@ impl XcrsState {
             .rev()
             .find(|e| e.xcr == 0)
             .map(|e| e.value)
+    }
+
+    /// Record the guest's live XCR0 after an exit: update
+    /// the last XCR0 entry in place, or append one when the
+    /// VMM stored none (an empty `kvm_xcrs` still has a
+    /// guest XCR0 once it has run). Other entries are the
+    /// VMM's and stay verbatim.
+    pub fn set_xcr0(&mut self, value: u64) {
+        if let Some(entry) = self.entries[..self.nr_xcrs as usize]
+            .iter_mut()
+            .rev()
+            .find(|e| e.xcr == 0)
+        {
+            entry.value = value;
+        } else if (self.nr_xcrs as usize) < KVM_MAX_XCRS {
+            self.entries[self.nr_xcrs as usize] = XcrEntry { xcr: 0, value };
+            self.nr_xcrs += 1;
+        }
     }
 
     pub fn write_to(&self, buf: &mut [u8]) {

@@ -428,9 +428,9 @@ impl Vm {
             // vCPU state save/restore (slice 3, #3436):
             // storage-model GET/SET like REGS/SREGS above.
             // FPU is a view of the XSAVE legacy area, so the
-            // two pairs stay coherent. Caps for XSAVE/XCRS/
-            // DEBUGREGS answer 0 until the backend applies
-            // this state on guest entry (see vcpu.rs).
+            // two pairs stay coherent. The backend applies
+            // XSAVE/XCRS on entry; caps still answer 0 until
+            // the cap path is host-aware (see vcpu.rs).
             KVM_GET_FPU => {
                 let buf = buf.ok_or(Errno::Efault)?;
                 if buf.len() < KVM_FPU_SIZE {
@@ -670,12 +670,18 @@ impl KvmHost {
             // wiring, GSI routing delivery, coalesced MMIO, TSC
             // scaling applied by a backend, HLT exit delivery
             // (needs the execution loop), signal-MSI delivery.
-            // XSAVE/XCRS/DEBUGREGS ioctls round-trip stored
-            // state (slice 3) but the backend does not yet
-            // apply it on guest entry, and XSAVE2's extra[]
-            // tail is not stored at all: stored-but-not-applied
-            // answers 0, exactly like TSC_CONTROL above. These
-            // flip when backend entry sync lands.
+            // XSAVE/XCRS ioctls round-trip stored state
+            // that the SVM backend now applies on guest
+            // entry (guest XSAVE area sync), and DEBUGREGS
+            // still round-trips stored-only; XSAVE2's
+            // extra[] tail is not stored at all. The caps
+            // still answer 0: this answer is stateless and
+            // cannot know whether the host has a usable
+            // XSAVE mask / the run gate is open, so
+            // advertising XSAVE/XCRS here would claim
+            // delivery on hosts where entry stays ENOSYS.
+            // They flip with a host-aware cap path, exactly
+            // the honesty TSC_CONTROL keeps above.
             KVM_CAP_IRQCHIP
             | KVM_CAP_HLT
             | KVM_CAP_PIT
