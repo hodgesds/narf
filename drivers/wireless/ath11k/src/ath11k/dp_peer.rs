@@ -1037,7 +1037,9 @@ impl Dp {
         io: &impl ChipIo,
         now_ms: u64,
     ) -> Vec<ReoStatus> {
-        let st = self.process_reo_status(hal, io);
+        // Command-completion drain (not the NAPI service path, which
+        // caps and charges in service_srng): take every pending status.
+        let (_, st) = self.process_reo_status(hal, io, u32::MAX);
         self.reo_status_handler(hal, io, &st, now_ms);
         st
     }
