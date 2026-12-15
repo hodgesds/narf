@@ -212,6 +212,8 @@ pub enum MtClass {
     /// Win8 PTP, force multi-input, not-seen-means-up — Goodix
     /// GT7868Q (Linux `MT_CLS_WIN_8_FORCE_MULTI_INPUT_NSMU`).
     Win8ForceMultiInputNsmu = 0x0018,
+    /// Cypress TrueTouch (Linux `MT_CLS_CYPRESS`).
+    Cypress = 0x0102,
     Apple = 0x0114,
 }
 
@@ -432,6 +434,18 @@ const MT_CLASSES: &[MtClassEntry] = &[
         ),
         max_contacts: 0,
         is_indirect: true,
+    },
+    // MT_CLS_CYPRESS — Cypress TrueTouch touchscreens. Slot logic
+    // (`cypress_compute_slot`) already existed; no class row ever
+    // assigned the CYPRESS quirk, so it was unreachable in
+    // production (tracker #3723 remainder). Linux bundle:
+    // NOT_SEEN_MEANS_UP | CYPRESS, maxcontacts = 10, direct
+    // (touchscreen, not indirect).
+    MtClassEntry {
+        class: MtClass::Cypress,
+        quirks: MtQuirks(MtQuirks::NOT_SEEN_MEANS_UP.bits() | MtQuirks::CYPRESS.bits()),
+        max_contacts: 10,
+        is_indirect: false,
     },
     // MT_CLS_APPLE_TOUCHBAR — Apple Magic Trackpad 2 / Touch Bar.
     // Linux: hid-multitouch.c:434-439.

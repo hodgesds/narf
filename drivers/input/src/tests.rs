@@ -11816,8 +11816,21 @@ fn smoke_mt_generic_classes_carry_linux_bundles() -> TestResult {
     // Issue #2800 slice: the generic/Win8 classes Linux carries
     // between ConfidenceMinusOne and Apple, with their bundles
     // (hid-multitouch.c:528-658 at v7.4-rc5).
-    if class_table_len() != 17 {
-        return TestResult::Fail("class table should carry 17 entries");
+    if class_table_len() != 18 {
+        return TestResult::Fail("class table should carry 18 entries");
+    }
+    // MT_CLS_CYPRESS (0x0102, tracker #3723): NSMU | CYPRESS,
+    // maxcontacts 10, direct touchscreen.
+    if MtClass::Cypress as u16 != 0x0102 {
+        return TestResult::Fail("Cypress class id should be Linux 0x0102");
+    }
+    let cyp = lookup_class(MtClass::Cypress);
+    if !cyp.quirks.contains(MtQuirks::NOT_SEEN_MEANS_UP)
+        || !cyp.quirks.contains(MtQuirks::CYPRESS)
+        || cyp.max_contacts != 10
+        || cyp.is_indirect
+    {
+        return TestResult::Fail("Cypress bundle wrong");
     }
     let dual = lookup_class(MtClass::DualInrangeContactId);
     if !dual.quirks.contains(MtQuirks::VALID_IS_INRANGE)
