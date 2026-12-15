@@ -316,7 +316,7 @@ jobs:
   # by the second step below (issue #2860).
   #
   # Gated on the lint gate like every other test job, and skipped on a
-  # docs-only diff (`docs_only`): thirty-three `.ko` builds per arch is the
+  # docs-only diff (`docs_only`): fifty-one `.ko` builds per arch is the
   # most expensive unconditional work in the workflow, and a
   # documentation change cannot break it. The job builds `.ko` outputs
   # only; it uploads no artifacts.
@@ -452,6 +452,23 @@ jobs:
             narf-drivers-leds-pattern \
             narf-drivers-leds-transient \
             narf-drivers-leds-narf-patterns; do
+            echo "=== build-module $pkg (${{ matrix.arch }}) ==="
+            cargo narf build build-module --arch=${{ matrix.arch }} \
+              --package "$pkg" --no-default-features --features module
+          done
+
+      # Sound: snd-dummy is the PCM+mixer KABI's reference consumer
+      # (a real card body over `narf_snd_card_register` / `SND_OP_*`,
+      # #3963); HDA/ACP are registration-only until their bodies port
+      # onto that KABI, but their `.ko` builds must not break silently
+      # in the meantime. Same invocation and `nm -u` gate as above.
+      - name: Build sound crates as .ko
+        run: |
+          set -euo pipefail
+          for pkg in \
+            narf-drivers-audio-snd-dummy \
+            narf-drivers-audio-hda \
+            narf-drivers-audio-acp; do
             echo "=== build-module $pkg (${{ matrix.arch }}) ==="
             cargo narf build build-module --arch=${{ matrix.arch }} \
               --package "$pkg" --no-default-features --features module

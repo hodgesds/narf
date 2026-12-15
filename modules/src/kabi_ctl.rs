@@ -51,6 +51,12 @@ pub struct OpChannel {
     callback: abi::CtlFn,
     cookie: u64,
     retired: AtomicBool,
+    /// Whether liveness is the bus device context's. A virtual object
+    /// (a sound card with no bus function, Linux's platform device)
+    /// has no context to consult: its liveness is the registration's
+    /// own retired flag, flipped by unregister or the owner's unload
+    /// sweep before the module text unmaps.
+    bus_bound: bool,
 }
 
 impl OpChannel {
@@ -61,6 +67,20 @@ impl OpChannel {
             callback,
             cookie,
             retired: AtomicBool::new(false),
+            bus_bound: true,
+        }
+    }
+
+    /// A channel for a virtual object owned by the module itself
+    /// (`dev == 0`): no bus context gates its calls.
+    pub(crate) fn new_virtual(owner: u64, callback: abi::CtlFn, cookie: u64) -> Self {
+        Self {
+            owner,
+            dev: 0,
+            callback,
+            cookie,
+            retired: AtomicBool::new(false),
+            bus_bound: false,
         }
     }
 
@@ -76,7 +96,8 @@ impl OpChannel {
         let mut cap = 512usize;
         for _ in 0..4 {
             if self.retired.load(Ordering::Acquire)
-                || !narf_bus::driver_match::module_device_live(self.owner, self.dev)
+                || (self.bus_bound
+                    && !narf_bus::driver_match::module_device_live(self.owner, self.dev))
             {
                 return Err(19);
             }

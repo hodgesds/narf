@@ -1,0 +1,38 @@
+# snd-dummy — the virtual sound card as a loadable module (Linux
+# `sound/drivers/dummy.c`), and the reference consumer of the PCM+mixer
+# KABI (`narf_snd_card_register`, modules/src/kabi_sound.rs, #3963).
+#
+#   * `builtin` (default): compiles the op body only; registration is a
+#     no-op because the built-in dummy already lives in `narf-drivers-sound`
+#     behind the `snd_dummy.enable=1` command-line opt-in. This crate is
+#     not linked into the kernel image by any facade.
+#   * `module`: `cargo narf build build-module --package
+#     narf-drivers-audio-snd-dummy --no-default-features --features module`.
+#     Loading the `.ko` is the opt-in (Linux's `enable` module parameter
+#     form): init registers the card as a virtual device (`dev == 0`),
+#     exit unregisters it by `(card, generation)`.
+
+[package]
+name         = "narf-drivers-audio-snd-dummy"
+description  = "snd-dummy virtual sound card — PCM+mixer KABI reference consumer (.ko)."
+version.workspace      = true
+edition.workspace      = true
+rust-version.workspace = true
+license.workspace      = true
+repository.workspace   = true
+
+[lib]
+name = "narf_drivers_audio_snd_dummy"
+path = "src/lib.rs"
+
+[features]
+default = ["builtin"]
+builtin = []
+module = ["dep:narf-module-rt"]
+
+[dependencies]
+narf-driver-macros = { path = "../../../driver-macros" }
+narf-module-rt     = { path = "../../../modules/rt", optional = true }
+
+[lints]
+workspace = true

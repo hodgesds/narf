@@ -5145,7 +5145,10 @@ kernel_abi! {
     /// per-direction caps and defaults, control list;
     /// `kabi_sound_abi::encode_card`). The card index (`/dev/snd`
     /// cardN) goes to `out_card`, the registration generation to
-    /// `out_generation`. `-EPROTO` for another encoding version,
+    /// `out_generation`. `dev` is the probed device token, or 0 for a
+    /// virtual card with no bus function (Linux's platform device:
+    /// snd-dummy), owned by the module context and retired by the
+    /// unload sweep. `-EPROTO` for another encoding version,
     /// `-EINVAL` for a defective static half, `-ENODEV` for a foreign
     /// or retired device.
     ///
