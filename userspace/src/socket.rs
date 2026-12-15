@@ -2046,6 +2046,9 @@ impl SocketFile {
         }
         // `sk->sk_priority`: every segment's `skb->priority`.
         let _ = narf_net::tcp::core::set_priority(id, opts.ext.priority);
+        // `sk->sk_max_pacing_rate` (`SO_MAX_PACING_RATE` set before
+        // connect): the EDT pacing ceiling.
+        let _ = narf_net::tcp::core::set_max_pacing_rate(id, opts.ext.max_pacing_rate);
     }
 
     pub fn new(domain: u16, kind: u32) -> Arc<Self> {

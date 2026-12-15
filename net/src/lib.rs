@@ -86,6 +86,7 @@ pub mod cbpf;
 pub mod dhcp;
 pub mod dns;
 pub mod ethtool;
+pub mod fq;
 pub mod fq_codel;
 pub mod gro;
 pub mod gso;

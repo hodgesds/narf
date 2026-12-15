@@ -61,9 +61,9 @@ pub struct TcpTstamp {
 }
 
 /// `tcp_get_timestamping_opt_stats(sk, orig_skb, ack_skb)` from the
-/// connection's state. Linux's chrono, pacing, delivery and DSACK counters
-/// have no NARF counterpart and read 0 (`TCP_NLA_PACING_RATE` reads `~0`,
-/// an unlimited `sk_pacing_rate`); `TCP_NLA_TTL` is omitted (the ACK's TTL
+/// connection's state. Linux's chrono, delivery and DSACK counters
+/// have no NARF counterpart and read 0; `TCP_NLA_PACING_RATE` is the
+/// connection's real `sk_pacing_rate`. `TCP_NLA_TTL` is omitted (the ACK's TTL
 /// does not reach the ACK path).
 #[must_use]
 pub fn opt_stats(t: &Tcb) -> TcpOptStats {
@@ -74,7 +74,7 @@ pub fn opt_stats(t: &Tcb) -> TcpOptStats {
     let mss = t.cong.mss.max(1);
     TcpOptStats {
         total_retrans: u64::from(t.total_retrans),
-        pacing_rate: u64::MAX,
+        pacing_rate: t.pacing_rate,
         snd_cwnd: t.cong.cwnd / mss,
         reordering: 3,
         recur_retrans: t.rto_count.min(u32::from(u8::MAX)) as u8,

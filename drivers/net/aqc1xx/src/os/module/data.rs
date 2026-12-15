@@ -753,6 +753,7 @@ extern "C" fn tx_select_upcall(
             txq::TxSkbInfo {
                 priority,
                 rx_queue: u16::try_from(rx_queue).ok(),
+                edt_ns: 0,
             },
         )
     } else {

@@ -1040,6 +1040,7 @@ impl PacketSock {
         let info = crate::iface::TxSkbInfo {
             priority,
             rx_queue: None,
+            edt_ns: 0,
         };
         // A timed frame also carries the priority for drivers that map it
         // to a queue themselves.

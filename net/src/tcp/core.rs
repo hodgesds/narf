@@ -232,6 +232,16 @@ pub struct Tcb {
     /// (`__ip_queue_xmit`, `ip_build_and_send_pkt`), inherited by a
     /// passive child from its listener (`sk_clone_lock`).
     pub priority: u32,
+    /// `sk->sk_max_pacing_rate` (`SO_MAX_PACING_RATE`): the ceiling on
+    /// the pacing rate, `u64::MAX` when unset. Inherited by a passive
+    /// child from its listener (`sk_clone_lock`).
+    pub max_pacing_rate: u64,
+    /// `sk->sk_pacing_rate`: the rate EDT stamps are spaced by
+    /// (`tcp_update_pacing_rate`), `u64::MAX` before the first sample.
+    pub pacing_rate: u64,
+    /// `tp->tcp_wstamp_ns`: the next segment's earliest departure
+    /// before the `max(now, ...)` of `tcp_set_skb_tstamp`.
+    pub wstamp_ns: u64,
     pub state: TcpState,
 
     // ── Sequence space (RFC 9293 §3.3.1) ──
@@ -599,9 +609,10 @@ fn emit_tcb_frame_on(
         (tcb.net_ns_id, tcb.is_ipv6, tcb.priority, tstamp)
     };
     // `skb->priority = sk->sk_priority` (`__ip_queue_xmit`).
-    let info = crate::iface::TxSkbInfo {
+    let mut info = crate::iface::TxSkbInfo {
         priority,
         rx_queue: None,
+        edt_ns: 0,
     };
     // A frame that is not transmitted gives its pool buffer back to the pool
     // it came from (`NetIfaceSnapshot::tx_return`); dropped, the buffer was
@@ -681,12 +692,36 @@ fn emit_tcb_frame_on(
         },
         (frame, None) => frame,
     };
-    match (frame, queued) {
+    // EDT pacing (`tcp_write_xmit` -> `tcp_set_skb_tstamp`): a new
+    // data segment on the queued path is stamped from the pacing
+    // rate; `fq` honours the stamp, other qdiscs ignore it as in
+    // Linux. ACKs, SYNs and retransmissions (`charge` false) are
+    // stamped due-now, so they are never paced. A busy refusal
+    // rolls the stamp back: the segment was not sent.
+    let mut wstamp_before = None;
+    if charge && queued.is_some() {
+        let mut tcb = arc.lock();
+        let rate = crate::txq::pacing_rate(
+            tcb.cong.effective_cwnd(),
+            tcb.cong.ssthresh,
+            tcb.rtt.srtt_ns / 1000,
+            tcb.max_pacing_rate,
+        );
+        tcb.pacing_rate = rate;
+        wstamp_before = Some(tcb.wstamp_ns);
+        info.edt_ns = crate::txq::edt_stamp(
+            &mut tcb.wstamp_ns,
+            narf_scheduler::narf_time::monotonic_ns(),
+            frame.len() as u32,
+            rate,
+        );
+    }
+    let result = match (frame, queued) {
         (TxFrame::Dma(mut f), Some((driver, bind))) => {
             if charge {
                 f.set_tx_charge(bind.account.charge(f.len()));
             }
-            dev.try_xmit_frame(driver, bind.queue, f, meta)
+            dev.try_xmit_frame(driver, bind.queue, f, meta, info)
         }
         (TxFrame::Owned(v), Some((driver, bind))) => {
             // A frame the driver copies occupies the device queue just as
@@ -706,7 +741,7 @@ fn emit_tcb_frame_on(
                 }
             }
             let charge = charge.then(|| bind.account.charge(v.len() as u32));
-            dev.try_xmit_copy(driver, bind.queue, &v, meta, charge)
+            dev.try_xmit_copy(driver, bind.queue, &v, meta, charge, info)
         }
         (TxFrame::Owned(v), None) => dev
             .xmit_meta_info(&v, meta, info)
@@ -714,7 +749,13 @@ fn emit_tcb_frame_on(
         (TxFrame::Dma(f), None) => dev
             .xmit_frame_info(f, meta, info)
             .map_err(|()| TxRefusal::Dropped),
+    };
+    if result == Err(TxRefusal::Busy) {
+        if let Some(wstamp) = wstamp_before {
+            arc.lock().wstamp_ns = wstamp;
+        }
     }
+    result
 }
 
 /// `arp_error_report` → `ipv4_link_failure`: a segment whose next hop could
@@ -996,6 +1037,9 @@ impl Tcb {
             nexthop: remote_addr,
             oif: 0,
             priority: 0,
+            max_pacing_rate: u64::MAX,
+            pacing_rate: u64::MAX,
+            wstamp_ns: 0,
             state: TcpState::Closed,
             snd_una: iss,
             snd_nxt: iss,
@@ -3358,6 +3402,7 @@ fn tcb_skb_info(t: &Tcb) -> crate::iface::TxSkbInfo {
     crate::iface::TxSkbInfo {
         priority: t.priority,
         rx_queue: None,
+        edt_ns: 0,
     }
 }
 
@@ -3368,6 +3413,18 @@ fn tcb_skb_info(t: &Tcb) -> crate::iface::TxSkbInfo {
 pub fn set_priority(id: u32, priority: u32) -> Result<(), ()> {
     let arc = lookup_tcb(id).ok_or(())?;
     arc.lock().priority = priority;
+    Ok(())
+}
+
+/// `SO_MAX_PACING_RATE` on a connection: `sk->sk_max_pacing_rate`,
+/// the ceiling `tcp_update_pacing_rate` applies from the next segment
+/// (`sk->sk_pacing_rate` is also pulled down at once, as
+/// `sk_setsockopt` does).
+pub fn set_max_pacing_rate(id: u32, rate: u64) -> Result<(), ()> {
+    let arc = lookup_tcb(id).ok_or(())?;
+    let mut t = arc.lock();
+    t.max_pacing_rate = rate;
+    t.pacing_rate = t.pacing_rate.min(rate);
     Ok(())
 }
 
@@ -5311,9 +5368,14 @@ fn accept_into_listen(
     // Only a SYN drives passive open. An ACK reaching a listener belongs to
     // no connection we know (e.g. one already torn down) — reset it
     // (RFC 9293 §3.10.7.2); anything else is silently dropped.
-    let (oif, net_ns_id, priority) = {
+    let (oif, net_ns_id, priority, max_pacing_rate) = {
         let listener = listen_arc.lock();
-        (listener.oif, listener.net_ns_id, listener.priority)
+        (
+            listener.oif,
+            listener.net_ns_id,
+            listener.priority,
+            listener.max_pacing_rate,
+        )
     };
     if hdr.flags & FLAG_SYN == 0 {
         if hdr.flags & FLAG_ACK != 0 {
@@ -5344,6 +5406,7 @@ fn accept_into_listen(
         Tcb::new_active(id, dst, hdr.dst_port, src, hdr.src_port, mac, iss).with_net_ns(net_ns_id);
     child.nexthop = nexthop;
     child.priority = priority;
+    child.max_pacing_rate = max_pacing_rate;
     child.oif = oif;
     child.egress = Some(dev.into());
     child.state = TcpState::SynReceived;
@@ -5390,9 +5453,9 @@ fn accept_into_listen6(
         &[]
     };
     let parsed = ParsedOptions::parse(opts);
-    let (net_ns_id, priority) = {
+    let (net_ns_id, priority, max_pacing_rate) = {
         let l = listen_arc.lock();
-        (l.net_ns_id, l.priority)
+        (l.net_ns_id, l.priority, l.max_pacing_rate)
     };
     let next_hop = crate::ipv6::route::lookup_in(net_ns_id, &src, None);
     let (iface_name, neighbor) = match next_hop {
@@ -5408,6 +5471,7 @@ fn accept_into_listen6(
     let mut child =
         Tcb::new_active6(id, dst, hdr.dst_port, src, hdr.src_port, mac, iss).with_net_ns(net_ns_id);
     child.priority = priority;
+    child.max_pacing_rate = max_pacing_rate;
     child.state = TcpState::SynReceived;
     child.irs = hdr.sequence;
     child.rcv_nxt = hdr.sequence.wrapping_add(1);

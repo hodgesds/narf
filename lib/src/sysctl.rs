@@ -32,10 +32,10 @@ pub mod core {
     /// qdisc. Stored as a code so procfs (which writes the name) and
     /// `narf-net` (which grafts it) share one value; only qdiscs
     /// `net/src/txq.rs` implements have codes, so an unimplemented name
-    /// (`fq`, `cake`, ...) cannot be stored-and-ignored. The boot value
+    /// (`cake`, ...) cannot be stored-and-ignored. The boot value
     /// stays `pfifo_fast`, the qdisc attached before this knob was
-    /// honoured; writing `fq_codel` (implemented since the ethernet
-    /// fq_codel qdisc landed) makes newly activated default queues take
+    /// honoured; writing `fq_codel` or `fq` (both implemented ethernet
+    /// qdiscs) makes newly activated default queues take
     /// it, as Linux's sysctl does for devices activated afterwards.
     pub static DEFAULT_QDISC: AtomicU32 = AtomicU32::new(0);
 
@@ -44,12 +44,14 @@ pub mod core {
     pub const DEFAULT_QDISC_PFIFO_FAST: u32 = 0;
     pub const DEFAULT_QDISC_PFIFO: u32 = 1;
     pub const DEFAULT_QDISC_FQ_CODEL: u32 = 4;
+    pub const DEFAULT_QDISC_FQ: u32 = 5;
 
     /// The registered name of the stored default qdisc.
     pub fn default_qdisc_name() -> &'static str {
         match DEFAULT_QDISC.load(Ordering::Relaxed) {
             DEFAULT_QDISC_PFIFO => "pfifo",
             DEFAULT_QDISC_FQ_CODEL => "fq_codel",
+            DEFAULT_QDISC_FQ => "fq",
             _ => "pfifo_fast",
         }
     }
@@ -63,6 +65,7 @@ pub mod core {
             "pfifo_fast" => DEFAULT_QDISC_PFIFO_FAST,
             "pfifo" => DEFAULT_QDISC_PFIFO,
             "fq_codel" => DEFAULT_QDISC_FQ_CODEL,
+            "fq" => DEFAULT_QDISC_FQ,
             _ => return false,
         };
         DEFAULT_QDISC.store(code, Ordering::Relaxed);
