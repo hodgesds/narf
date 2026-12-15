@@ -4,13 +4,15 @@
 
 //! Cisco VIC Ethernet NIC — dual-build (built-in or loadable `.ko`).
 //!
-//! Explicit refusal marker, not a driver (issue #798): the enic datapath
-//! is deferred out of desktop scope, so [`enic::probe`] declines every
-//! device with `ProbeError::NotForThisDriver` and the device stays
-//! available to other claimants. See `narf-drivers-net-e1000` for the
-//! reference dual-build pattern. The `module` build registers through
-//! the `narf_register_pci_driver` KSYMTAB export; its probe thunk
-//! returns `-ENOSYS` for the same reason.
+//! Datapath programme slice 1 (#3948): [`wire`] carries the grounded
+//! vNIC wire formats (resource table, devcmd1, WQ/RQ/CQ descriptors,
+//! transcribed from Linux enic — see `drivers/net/specification/enic.md`)
+//! compiled into both builds, fixture-tested in the built-in build.
+//! Probe still refuses honestly — [`enic::probe`] declines every device
+//! with `ProbeError::NotForThisDriver`, and the `module` build's probe
+//! thunk returns `-ENOSYS` — until the BAR/MMIO/DMA bring-up slice can
+//! complete the firmware OPEN/INIT/ENABLE sequence; a half-bound vNIC
+//! is worse than an explicit refusal. No hardware claim is made.
 
 #![no_std]
 #![forbid(unsafe_op_in_unsafe_fn)]
@@ -26,6 +28,8 @@ pub use narf_drivers_net_core::*;
 
 #[cfg(feature = "builtin")]
 pub mod enic;
+
+pub mod wire;
 
 #[cfg(feature = "module")]
 mod module_probe;

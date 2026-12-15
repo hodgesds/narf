@@ -4,9 +4,10 @@
 
 //! Cisco VIC (enic) Ethernet driver — explicit refusal marker.
 //!
-//! The real datapath is NOT implemented and is deferred out of the
-//! desktop scope (issue #798): there is no TX/RX path and no `HwNic`
-//! implementation. Probe declines every device with
+//! The datapath is not yet wired to probe (#3948 slice 1 landed the
+//! grounded wire formats in [`crate::wire`]; the firmware
+//! OPEN/INIT/ENABLE bring-up over BAR/MMIO/DMA is the next slice).
+//! There is no TX/RX path yet, so probe declines every device with
 //! `ProbeError::NotForThisDriver` *before touching the hardware*, so
 //! the device is never presented as bound and stays available to the
 //! next claimant in the bus arbitration walk (bus spec §9.3).
@@ -21,8 +22,8 @@ const ENIC_PCI_DEVICE_VIC: u16 = 0x0043;
 
 /// Probe entry — installed via `bus::register_pci_driver`.
 ///
-/// Explicit refusal, not a driver: the enic datapath is deferred out
-/// of desktop scope (#798), so this always declines with
+/// Explicit refusal until the bring-up slice lands (#3948): this
+/// always declines with
 /// `NotForThisDriver`. The dispatcher returns the device to the
 /// candidate list and attempts the next-most-specific match. No BAR
 /// is mapped and no reset is issued — declining must not disturb
