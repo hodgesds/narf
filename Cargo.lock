@@ -1558,6 +1558,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "narf-drivers-fs-jffs2"
+version = "7.0.0"
+dependencies = [
+ "miniz_oxide",
+ "narf-block",
+ "narf-drivers-storage-mtd",
+ "narf-filesystem",
+ "narf-kernel-test",
+ "narf-lib",
+ "narf-time",
+]
+
+[[package]]
 name = "narf-drivers-fs-minix"
 version = "7.0.0"
 dependencies = [
@@ -2477,6 +2490,7 @@ name = "narf-drivers-sound"
 version = "7.0.0"
 dependencies = [
  "narf-arch",
+ "narf-boot",
  "narf-bus",
  "narf-capabilities",
  "narf-drivers",
@@ -3551,6 +3565,7 @@ dependencies = [
  "narf-drivers-fs-ext4",
  "narf-drivers-fs-fat",
  "narf-drivers-fs-iso9660",
+ "narf-drivers-fs-jffs2",
  "narf-drivers-fs-minix",
  "narf-drivers-fs-squashfs",
  "narf-drivers-fs-udf",
@@ -4139,6 +4154,7 @@ dependencies = [
  "narf-drivers-fs-ext2",
  "narf-drivers-fs-fat",
  "narf-drivers-fs-iso9660",
+ "narf-drivers-fs-jffs2",
  "narf-drivers-fs-minix",
  "narf-drivers-fs-squashfs",
  "narf-drivers-fs-udf",

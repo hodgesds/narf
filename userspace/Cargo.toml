@@ -18,6 +18,7 @@ narf-drivers-fs-btrfs = { path = "../drivers/fs/btrfs" }
 narf-drivers-fs-squashfs = { path = "../drivers/fs/squashfs" }
 narf-drivers-fs-exfat = { path = "../drivers/fs/exfat" }
 narf-drivers-fs-minix = { path = "../drivers/fs/minix" }
+narf-drivers-fs-jffs2 = { path = "../drivers/fs/jffs2" }
 narf-drivers-fs-iso9660 = { path = "../drivers/fs/iso9660" }
 narf-drivers-fs-udf = { path = "../drivers/fs/udf" }
 

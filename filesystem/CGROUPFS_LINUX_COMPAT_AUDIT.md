@@ -46,7 +46,8 @@ The audit followed both the VFS surface and the task/accounting paths:
 | Namespaces | Paths are relative to the reader's cgroup namespace root; visible siblings use `..` | `/proc/<pid>/cgroup` projection computes the lowest common ancestor and emits relative components. |
 | Membership | Process placement is exclusive and inherited across fork | The reverse PID index moves a task atomically through controller prechecks/hooks; fork and clone hooks inherit membership. |
 | Freeze/kill | Non-root control files use Linux value syntax; kill is invalid for a threaded cgroup | Freezer state/events and recursive kill are wired; threaded kill is rejected. |
-| Threaded transition | A populated/domain-controller cgroup cannot become threaded | The writable transition validates population and domain-only controllers and promotes the parent to `domain threaded`. |
+| Threaded transition | A populated/domain-controller cgroup cannot become threaded | The writable transition validates population and domain-only controllers and that the parent's threaded domain is valid and can anchor a threaded subtree. |
+| Thread mode | `cgroup.type` is derived (`domain`, `threaded`, `domain threaded`, `domain invalid`); `cgroup.threads` moves one thread within its threaded domain; threaded cgroups see only `cpu`, `cpuset`, `perf_event` and `pids` | Only "threaded" is stored and the other types follow from the tree, reverting when threaded children go away. `cgroup.threads` lists every thread including leaders and moves one thread (or just the leader), refusing cross-domain moves with `EOPNOTSUPP`. `cgroup.procs` moves every thread, lists a thread root's whole threaded subtree, and refuses reads on a threaded cgroup. Migrations run `cgroup_migrate_vet_dst`, subtree_control runs `cgroup_vet_subtree_control_enable`, and a fork starts in the forking thread's cgroup. |
 | Local statistics | Current Linux exposes `cgroup.stat.local` and `cpu.stat.local` | Both files are present at the correct levels; unsupported freezer/throttle duration counters report honest zeroes. |
 | PIDs | current, peak, max, hierarchical events, and local events | The complete file set is visible; limits veto placement and counters/peaks update across active ancestors. |
 | Misc | current, peak, max, root capacity, events, and local events enumerate registered resources | The complete file set and root placement are present, including zero/max rows for registered resources. |
@@ -66,19 +67,15 @@ conformance.
 
 ### High priority
 
-1. **Threaded cgroups.** `cgroup.threads` still uses process-level membership.
-   NARF does not model independent thread placement, propagate
-   `domain invalid` through a threaded subtree, or enforce the complete set of
-   threaded-controller constraints.
-2. **CPU bandwidth enforcement.** `cpu.max` and `cpu.max.burst` parse and
+1. **CPU bandwidth enforcement.** `cpu.max` and `cpu.max.burst` parse and
    round-trip, but the cooperative scheduler has no CFS-style quota/throttle
    seam. Throttling counters therefore remain zero.
-3. **I/O control beyond `io.max`.** `io.weight` and `io.latency` retain
+2. **I/O control beyond `io.max`.** `io.weight` and `io.latency` retain
    policy but nothing acts on them (no proportional or latency controller).
    `io.max` paces without Linux's slice carry-over, accepts rows for
    partitions and absent devices instead of refusing them, and cannot charge
    page-cache writeback, which runs with no process behind it.
-4. **PSI coverage and triggers.** When `cgroup-psi` is enabled, the scheduler
+3. **PSI coverage and triggers.** When `cgroup-psi` is enabled, the scheduler
    tracks each task's running, on-CPU, I/O-wait and memory-stall states per
    CPU, the way `kernel/sched/psi.c` does, and every cgroup's pressure files
    and `/proc/pressure` report real `some`/`full` totals and 10/60/300 s
@@ -87,7 +84,7 @@ conformance.
    `block_on`, page-cache fills, swap-in, `memory.high` throttling and IRQ
    pressure are not counted. Writable trigger registration, poll wakeups and
    per-open trigger lifetime are absent.
-5. **Cpuset memory descendants and invalid partitions.** CPU masks follow
+4. **Cpuset memory descendants and invalid partitions.** CPU masks follow
    the live ancestor chain, partition roots take their CPUs (from
    `cpuset.cpus.exclusive` or `cpuset.cpus`) away from their parent and
    siblings, and `isolated` partitions leave load balancing. A later
@@ -95,7 +92,7 @@ conformance.
    descendants. Where Linux keeps a partition and reports `root invalid
    (...)`, NARF refuses the write that would invalidate it. Kernel tasks
    outside every cgroup that already run on an isolated CPU stay there.
-6. **HugeTLB fault-time charging.** NARF populates `MAP_HUGETLB` mappings
+5. **HugeTLB fault-time charging.** NARF populates `MAP_HUGETLB` mappings
    at mmap time, so the fault and reservation counters are charged together
    and an over-limit mapping fails `mmap` with `ENOMEM` instead of raising
    `SIGBUS` on first touch. Charges are not migrated when a task moves to
@@ -129,13 +126,17 @@ conformance.
 6. **perf_event sampling breadth.** `PERF_SAMPLE_CGROUP` is still refused,
    and a task moved out of a cgroup while it runs keeps that cgroup's events
    until its next switch-out instead of switching them out at the move.
+7. **Threaded freeze granularity.** `cgroup.freeze` on a threaded
+   cgroup stops whole processes whose leader sits there instead of only the
+   threads placed in it, because the freeze hook works per process.
 
 ## Regression coverage
 
 Kernel smokes cover core root/non-root placement, stable kernfs metadata,
 sync/async readdir agreement, ordered subtree-control writes, child-delegation
 dependencies, namespace-relative sibling paths, populated threaded-transition
-rejection, threaded kill rejection, PSI feature absence/presence, strict CPU
+rejection, threaded kill rejection, derived thread-mode types, per-thread
+`cgroup.threads` moves, threaded-controller rules, PSI feature absence/presence, strict CPU
 and I/O parsing, cpuset v2 file shape, registered misc resource rendering, hugetlb file
 placement, limits, charging, events, and uncharge, perf cgroup events'
 open rules, member-only counting and clocks, and root controller-file

@@ -74,6 +74,7 @@ use alloc::vec::Vec;
 use core::fmt;
 use core::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, AtomicUsize, Ordering};
 
+use narf_bluetooth::btusb_quirks::USB_CLASS_VENDOR_SPEC;
 use narf_bluetooth::controller::ControllerInfo;
 use narf_bluetooth::event::{CommandComplete, CommandStatus, EventCode};
 use narf_bluetooth::hci::{Command, Event};
@@ -281,6 +282,19 @@ pub enum BtUsbError {
 /// `bmAttributes` low 2 bits = transfer type: 0 control, 1 isoch,
 /// 2 bulk, 3 interrupt.
 pub fn find_bt_endpoints(cfg: &[u8]) -> Result<BtEndpoints, BtUsbError> {
+    find_hci_endpoints(cfg, false).map(|(eps, _)| eps)
+}
+
+/// [`find_bt_endpoints`], also taking a vendor-class (0xFF / 0x01 /
+/// 0x01) interface as the HCI interface when `accept_vendor_class`
+/// is set: Linux binds such interfaces for the Broadcom patchram
+/// vendors (`btusb_quirks::accepts_vendor_class`). Returns the
+/// endpoints and the `bInterfaceClass` of the interface they came
+/// from.
+pub fn find_hci_endpoints(
+    cfg: &[u8],
+    accept_vendor_class: bool,
+) -> Result<(BtEndpoints, u8), BtUsbError> {
     if cfg.len() < 9 || cfg[1] != 0x02 {
         return Err(BtUsbError::NotBluetooth);
     }
@@ -288,6 +302,7 @@ pub fn find_bt_endpoints(cfg: &[u8]) -> Result<BtEndpoints, BtUsbError> {
 
     let mut i = 0usize;
     let mut interface: Option<u8> = None;
+    let mut interface_class = USB_CLASS_WIRELESS;
     let mut event_in: Option<EndpointConfig> = None;
     let mut acl_in: Option<EndpointConfig> = None;
     let mut acl_out: Option<EndpointConfig> = None;
@@ -308,12 +323,14 @@ pub fn find_bt_endpoints(cfg: &[u8]) -> Result<BtEndpoints, BtUsbError> {
                 let class = cfg[i + 5];
                 let sub = cfg[i + 6];
                 let proto = cfg[i + 7];
-                in_match = class == USB_CLASS_WIRELESS
+                in_match = (class == USB_CLASS_WIRELESS
+                    || (accept_vendor_class && class == USB_CLASS_VENDOR_SPEC))
                     && sub == USB_SUBCLASS_RF
                     && proto == USB_PROTOCOL_BLUETOOTH;
                 if in_match {
                     if interface.is_none() {
                         interface = Some(cfg[i + 2]);
+                        interface_class = class;
                     }
                     alt_setting = cfg[i + 3];
                 }
@@ -398,14 +415,17 @@ pub fn find_bt_endpoints(cfg: &[u8]) -> Result<BtEndpoints, BtUsbError> {
         i += len;
     }
 
-    Ok(BtEndpoints {
-        interface: interface.ok_or(BtUsbError::NotBluetooth)?,
-        config_value,
-        event_in: event_in.ok_or(BtUsbError::NotBluetooth)?,
-        acl_in: acl_in.ok_or(BtUsbError::NotBluetooth)?,
-        acl_out: acl_out.ok_or(BtUsbError::NotBluetooth)?,
-        sco_alts,
-    })
+    Ok((
+        BtEndpoints {
+            interface: interface.ok_or(BtUsbError::NotBluetooth)?,
+            config_value,
+            event_in: event_in.ok_or(BtUsbError::NotBluetooth)?,
+            acl_in: acl_in.ok_or(BtUsbError::NotBluetooth)?,
+            acl_out: acl_out.ok_or(BtUsbError::NotBluetooth)?,
+            sco_alts,
+        },
+        interface_class,
+    ))
 }
 
 /// Compute the xHCI Device Context Index for an endpoint per xHCI 1.2
@@ -1377,7 +1397,10 @@ pub async fn try_bind_btusb_already_addressed(
     cfg: &[u8],
     hub_port: Option<(u8, u8)>,
 ) -> Result<(), BtUsbError> {
-    let eps = find_bt_endpoints(cfg)?;
+    let (eps, interface_class) = find_hci_endpoints(
+        cfg,
+        narf_bluetooth::btusb_quirks::accepts_vendor_class(vendor_id, product_id),
+    )?;
 
     // SCO alternate selection (issue #817): the xHC endpoint
     // contexts are configured exactly once, so bind configures the
@@ -1497,7 +1520,7 @@ pub async fn try_bind_btusb_already_addressed(
     // not answer normal HCI correctly until this has run. A failed
     // vendor setup fails the bind (Linux does the same — proceeding
     // to HCI Reset would register a controller that cannot work).
-    match narf_bluetooth::btusb_quirks::identify(vendor_id, product_id) {
+    match narf_bluetooth::btusb_quirks::identify_interface(vendor_id, product_id, interface_class) {
         Some(
             narf_bluetooth::btusb_quirks::Quirk::QualcommWcn6855
             | narf_bluetooth::btusb_quirks::Quirk::QualcommRome,
@@ -1610,18 +1633,49 @@ pub async fn try_bind_btusb_already_addressed(
             }
         }
         Some(narf_bluetooth::btusb_quirks::Quirk::Broadcom) => {
-            if let Err(error) =
-                crate::btusb_bcm::setup_broadcom(xhci_dev, slot_id, eps.interface, event_dci).await
+            use crate::btusb_bcm::BcmSetup;
+            use core::fmt::Write as _;
+            match crate::btusb_bcm::setup_broadcom(xhci_dev, slot_id, eps.interface, event_dci)
+                .await
             {
-                use core::fmt::Write as _;
-                let _ = writeln!(
-                    narf_console::Writer,
-                    "  btusb-bcm: {:04x}:{:04x} setup failed: {:?}",
-                    vendor_id,
-                    product_id,
-                    error,
-                );
-                return Err(BtUsbError::FirmwareSetup);
+                Ok(BcmSetup::Patched { patch }) => {
+                    let _ = writeln!(
+                        narf_console::Writer,
+                        "  btusb-bcm: {:04x}:{:04x} loaded {}",
+                        vendor_id,
+                        product_id,
+                        patch,
+                    );
+                }
+                Ok(BcmSetup::NoPatch { tried }) => {
+                    let _ = writeln!(
+                        narf_console::Writer,
+                        "  btusb-bcm: {:04x}:{:04x} no patch file (tried {:?}), running ROM firmware",
+                        vendor_id,
+                        product_id,
+                        tried,
+                    );
+                }
+                Ok(BcmSetup::PatchFailed { patch, error }) => {
+                    let _ = writeln!(
+                        narf_console::Writer,
+                        "  btusb-bcm: {:04x}:{:04x} patch {} failed ({:?}), running ROM firmware",
+                        vendor_id,
+                        product_id,
+                        patch,
+                        error,
+                    );
+                }
+                Err(error) => {
+                    let _ = writeln!(
+                        narf_console::Writer,
+                        "  btusb-bcm: {:04x}:{:04x} setup failed: {:?}",
+                        vendor_id,
+                        product_id,
+                        error,
+                    );
+                    return Err(BtUsbError::FirmwareSetup);
+                }
             }
         }
         // CSR / Marvell and unrecognised parts proceed without a

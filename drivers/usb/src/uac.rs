@@ -2590,6 +2590,14 @@ pub fn unbind_audio(controller: u8, slot_id: u8) -> usize {
     removed.len()
 }
 
+/// Whether `(controller, slot_id)` has a bound UAC function.
+pub fn is_bound(controller: u8, slot_id: u8) -> bool {
+    UAC_DEVICES
+        .lock()
+        .iter()
+        .any(|d| d.controller == controller && d.slot_id == slot_id)
+}
+
 /// Class-registry unbind hook for "snd-usb-audio": adapts infallible
 /// `unbind_audio` to the [`UsbUnbindFn`] contract with an
 /// unconditional `Ok(())` (#893: a hook reports failure with

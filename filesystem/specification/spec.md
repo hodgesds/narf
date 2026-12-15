@@ -351,7 +351,7 @@ round trip is not exact. A directory's mtime comes from
 for files and directories, at the format's precision (ext4's `*_extra`
 nanoseconds, btrfs nanoseconds, FAT 2 s, exFAT 10 ms with UTC offset, udf
 microseconds with timezone, iso9660 recording date with GMT offset, whole
-seconds for minix/squashfs/9P2000). Times before the epoch clamp to 0.
+seconds for minix/squashfs/jffs2/9P2000). Times before the epoch clamp to 0.
 
 `devfs::register_provider(DeviceProvider)` registers a named device family with
 file lookup, directory lookup and enumeration callbacks. Replacement is
@@ -1921,6 +1921,7 @@ call returns (`rm -r`, `find -delete`) sees every remaining name once.
 | ext4 HTREE directories | `hash2pos` of the name's hash, `(major >> 1) << 32 \| minor`, in hash order; `EXT4_HTREE_EOF_32BIT << 32` after the last | `ext4_dx_readdir` |
 | FAT | byte offset of the entry's first slot; `next` is the slot after its short entry; position 2 is byte 0; an unaligned position is `NotFound` (ENOENT) | `fat_readdir` |
 | MINIX | slot offset, rounded up to a slot | `minix_readdir` |
+| JFFS2 | the entry's dirent version + 2, in version order; a directory's versions only grow, so a removed name's position is not reissued | `jffs2_readdir` (ordinal over the dirent list) |
 | procfs root | fixed entries from 2, `self`/`thread-self` at 256/257, process `n` at `258 + n` | `proc_root_readdir`, `proc_pid_readdir` |
 | procfs `<pid>/fd`, `<pid>/fdinfo` | fd `n` at `n + 2`; a read resumes at the lowest open fd at or above the position | `proc_readfd_common` |
 | procfs `<pid>/task` | the group leader at 2, thread `t` at `t + 3` | `proc_task_readdir` (ordinal, resumed by the tid in `private_data`) |
@@ -2096,8 +2097,9 @@ NARF's in-memory trees, `TMPFS_MAGIC`). A bind and a file bind answer
 magic; an overlay that owns its lower stands in for it. FAT implements
 `statfs` as `fat_statfs` does: cluster-sized blocks, the data clusters, the
 free ones counted in the FAT (cached until an entry changes), and
-`FAT_LFN_LEN * NLS_MAX_CHARSET_SIZE` names. exFAT, iso9660 and minix
-implement `statfs` as `exfat_statfs`, `isofs_statfs` and `minix_statfs` do;
+`FAT_LFN_LEN * NLS_MAX_CHARSET_SIZE` names. exFAT, iso9660, minix and jffs2
+implement `statfs` as `exfat_statfs`, `isofs_statfs`, `minix_statfs` and
+`jffs2_statfs` do;
 ext2, UDF and 9p still answer with the trait default.
 `FsInstance::fs_type` is the Linux type the mount listings print, where
 `name` is the instance's own label (FAT is `vfat`, FUSE `fuse.<subtype>`, a

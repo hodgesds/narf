@@ -310,7 +310,14 @@ impl FairWake {
         // The runner's protected slice. Linux `set_protect_slice` protects
         // up to the entity's deadline when no shorter slice is queued: the
         // request slice published in `vdeadline` at dispatch.
-        let protected = protect && self.now < self.deadline;
+        //
+        // Gaming/latency mode (`PREEMPT_SHORT`, debugfs `sched/features`,
+        // DEFAULT OFF): drop the protected slice so an eligible woken peer with
+        // an earlier-or-equal virtual deadline preempts at once (Linux
+        // `PREEMPT_SHORT`), trading throughput batching for a tight wakeup tail.
+        // Off keeps NARF's throughput-favoring default untouched (see
+        // `crate::preempt_short_enabled`).
+        let protected = protect && self.now < self.deadline && !crate::preempt_short_enabled();
         // Real elapsed at which the protected slice ends, from the virtual
         // remainder at the runner's weight. Strictly past `elapsed`
         // whenever `protected` holds.

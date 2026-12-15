@@ -2073,9 +2073,32 @@ fn start_video_capture_pump(idx: usize) {
                 &mut narf_console::Writer,
                 format_args!("  usb-uvc: capture pump stopped for device {idx}\n"),
             );
+            fail_capture_queue(idx, generation);
         }
         release_capture_pump(idx, generation);
     });
+}
+
+/// A capture pump that died on transfer errors leaves the node streaming
+/// with no frames coming: fail its queue so a reader blocked in `DQBUF`
+/// gets `EIO` instead of waiting forever (vb2's `vb2_queue_error`). A pump
+/// that a newer STREAMON superseded, or a camera already detached (its
+/// node is disconnected by `detach_uvc`), leaves the node alone.
+fn fail_capture_queue(idx: usize, generation: u64) {
+    let node = {
+        let devices = UVC_DEVICES.lock();
+        devices
+            .get(idx)
+            .filter(|device| !device.detached && device.stream_generation == generation)
+            .map(|device| device.video_node)
+    };
+    // The video registry lock must never nest inside the UVC registry lock.
+    if let Some(device) = node.and_then(narf_drivers_video::devfs_bridge::get_device) {
+        let mut device = device.lock();
+        if device.streaming {
+            device.set_queue_error();
+        }
+    }
 }
 
 /// Continuously receive UVC payloads, reassemble frames, and enqueue them on

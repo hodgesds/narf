@@ -7,6 +7,20 @@ HDA and ACP hardware engines register from `narf-audio`, and VirtIO playback
 registers from `drivers/virtio`; the older controller,
 codec and software PCM models remain available for existing tests.
 
+The opt-in virtual card (`dummy`, Linux `sound/drivers/dummy.c`) registers
+only when the kernel command line carries `snd_dummy.enable=1` (the built-in
+form of Linux's module parameter; last token wins), from the Late audio
+initcall after the hardware drivers, so it never appears unasked and never
+takes a real controller's card index. It is one PCM device ("Dummy PCM",
+playback and capture, one substream per direction) whose pointer is a pure
+function of elapsed monotonic time at the configured rate: playback writes
+are discarded, capture reads silence, prepare rewinds, stop/pause freeze.
+Geometry follows Linux's default model (buffer at most 64 KiB, period at
+least 64 bytes, 1..=1024 periods, mono/stereo); the format/rate set is the
+sound core's finite subset (S16_LE at 44.1/48 kHz, where Linux also offers
+U8 and a continuous 5500..=48000 Hz range) and there is no MIDI device
+(no rawmidi core).
+
 ## 2. Assumptions
 
 Callers hold the authority needed to access a card or its filesystem node.

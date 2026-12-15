@@ -79,6 +79,7 @@ const EIO: i64 = 5;
 const EAGAIN: i64 = 11;
 const EBUSY: i64 = 16;
 const EINVAL: i64 = 22;
+const ENODEV: i64 = 19;
 const ENOTTY: i64 = 25;
 const ENOSPC: i64 = 28;
 
@@ -1007,6 +1008,11 @@ pub fn dispatch<'a>(
         if ioc_type(cmd) != V4L2_IOC_MAGIC {
             return Ok(errno(ENOTTY));
         }
+        // An unplugged camera answers nothing (v4l2-dev.c: `v4l2_ioctl`
+        // returns -ENODEV once the video device is unregistered).
+        if dev.lock().disconnected {
+            return Ok(errno(ENODEV));
+        }
         let nr = ioc_nr(cmd);
         let need = struct_size(nr);
         if need == 0 {
@@ -1303,6 +1309,7 @@ fn reqbufs(dev: &Arc<IrqSafeSpinLock<VideoDevice>>, b: &mut [u8]) -> u64 {
     }
     free_buffer_pool(&mut g.buffers);
     g.streaming = false;
+    g.clear_queue_error();
 
     if count > 0 {
         // Clamp to a sane maximum (vb2 caps at VB2_MAX_FRAME = 32).
@@ -1451,6 +1458,10 @@ fn qbuf(
     ) {
         return Ok(errno(EINVAL));
     }
+    // vb2_core_qbuf: a failed queue takes no buffers until it is reset.
+    if dev.lock().queue_error {
+        return Ok(errno(EIO));
+    }
     // The `m` union (fd / userptr) is inline for single-planar buffers and in
     // `plane[0]` for multiplanar.
     let planes_ptr = rd_u64(b, 64);
@@ -1577,6 +1588,10 @@ async fn dqbuf(
     // Streaming must be active and buffers queued (vb2: EINVAL otherwise).
     {
         let g = dev.lock();
+        // A failed stream (`vb2_queue_error`) fails DQBUF (`-EIO`).
+        if g.queue_error {
+            return Ok(errno(EIO));
+        }
         if !g.streaming || g.buffers.iter().all(|b| b.state == QState::Dequeued) {
             return Ok(errno(EINVAL));
         }
@@ -1632,7 +1647,13 @@ async fn dqbuf(
         }
         // Park ~2 ms then retry; a captured frame or STREAMOFF wakes progress.
         narf_time::SleepUntil::new(narf_time::Deadline::after_ms(2).as_instant()).await;
-        if !dev.lock().streaming {
+        let g = dev.lock();
+        // The stream died or the camera was unplugged while we waited:
+        // `__vb2_wait_for_done_vb` returns -EIO on `q->error`.
+        if g.queue_error {
+            return Ok(errno(EIO));
+        }
+        if !g.streaming {
             return Ok(errno(EINTR));
         }
     }
@@ -1698,6 +1719,7 @@ async fn streamon(
         buf.bytesused = 0;
     }
     g.clear_frames();
+    g.clear_queue_error();
     g.refresh_readiness();
     drop(g);
     // Signal end-of-stream to subscribers (vb2 queues V4L2_EVENT_EOS).

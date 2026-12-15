@@ -831,6 +831,12 @@ identity and complete firmware/protocol enable before generic HCI commands.
   ID 0xffff selects the unqualified NVM. MT792x OEM IDs route to WMT,
   where the controller register must identify supported silicon (MT7961,
   MT7922 or MT7925); an OEM label alone cannot select a blob.
+  Broadcom follows Linux `btusb`/`btbcm`: for the `BTUSB_BCM_PATCHRAM`
+  vendors (`BCM_PATCHRAM_VENDORS`) btusb also binds a vendor-class
+  0xFF/0x01/0x01 HCI interface and routes it to patchram setup. The patch
+  is named from the chip (`bcm_usb_subver_table`) and the USB IDs the
+  controller reports through 0xFC5A; with no patch file, or a failed
+  download, the controller runs its ROM firmware, as on Linux.
   Realtek follows Linux `btusb`/`btrtl`: every Bluetooth interface of
   vendor 0x0bda and every `BTUSB_REALTEK` OEM row (`REALTEK_USB_IDS`)
   routes to the Realtek loader, which picks the chip from the controller's

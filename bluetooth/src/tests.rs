@@ -4645,6 +4645,28 @@ fn smoke_btusb_quirks_identification() -> TestResult {
     if identify(0x0a12, 0x0001) != Some(Quirk::Csr) {
         return TestResult::Fail("CSR8510 not matched");
     }
+    // Broadcom patchram vendors are matched by their vendor-class
+    // (0xFF) HCI interface, not by product ID.
+    {
+        use crate::btusb_quirks::{accepts_vendor_class, identify_interface};
+        if !accepts_vendor_class(0x0a5c, 0x21e8) || accepts_vendor_class(0x8087, 0x0032) {
+            return TestResult::Fail("vendor-class acceptance wrong");
+        }
+        if identify_interface(0x0a5c, 0x21e8, 0xFF) != Some(Quirk::Broadcom)
+            || identify_interface(0x0b05, 0x17cb, 0xFF) != Some(Quirk::Broadcom)
+        {
+            return TestResult::Fail("patchram vendor not routed to Broadcom");
+        }
+        // The same vendor's Bluetooth-class parts keep their own family.
+        if identify_interface(0x0489, 0xe0d8, 0xE0) != identify(0x0489, 0xe0d8) {
+            return TestResult::Fail("Bluetooth-class part rerouted");
+        }
+        if identify_interface(0x19ff, 0x0239, 0xE0) != Some(Quirk::Broadcom)
+            || identify_interface(0x0a5c, 0x21e1, 0xFF).is_some()
+        {
+            return TestResult::Fail("Linux USB_DEVICE rows not honoured");
+        }
+    }
     // Linux routes every Realtek Bluetooth interface (vendor 0x0bda)
     // and its BTUSB_REALTEK OEM rows to the Realtek loader.
     if identify(0x0bda, 0x1234) != Some(Quirk::Realtek) {
