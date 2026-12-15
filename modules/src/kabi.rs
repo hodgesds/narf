@@ -2744,6 +2744,105 @@ kernel_abi! {
         }
     }
 
+    /// Select alternate setting `alt` of interface `iface` (Linux
+    /// `usb_set_interface`): the kernel drops the endpoints the interface's
+    /// previous setting configured, configures the new setting's endpoints
+    /// from the configuration descriptor, then sends `SET_INTERFACE`. This is
+    /// how a module reaches an isochronous IN endpoint; submit to it with
+    /// `narf_usb_submit` (IN, `len` = one service interval's payload, up to
+    /// the xHCI isoch pipeline depth in flight). The request id is stored
+    /// through `out_urb`. `-EBUSY` while a request is pending on an endpoint
+    /// being dropped.
+    ///
+    /// # Safety
+    /// `out_urb` names writable `u64` storage; `callback` is 0 or stays
+    /// mapped until unload.
+    requires narf_capabilities::CapKind::BusDevice;
+    fn narf_usb_set_interface(
+        dev: u64, iface: u8, alt: u8, callback: usize, cookie: u64, out_urb: *mut u64,
+    ) -> i32 {
+        if out_urb.is_null() { return -22; }
+        // SAFETY: same callback contract as `narf_usb_configure`.
+        let done = unsafe { usb_completion(callback, cookie) };
+        let owner = crate::symbols::current_execution_id().0;
+        // SAFETY: `out_urb` was checked non-null above.
+        unsafe { usb_submitted(narf_bus::module_usb::set_interface(owner, dev, iface, alt, done), out_urb) }
+    }
+
+    /// Publish a `/dev/video<N>` node backed by this device's UVC
+    /// VideoStreaming interface `vs_iface`, storing the node number through
+    /// `out_node`. The kernel builds the format table from that interface's
+    /// descriptors. `event` (an `extern "C" fn(u64) -> i32`, required) runs
+    /// with `cookie` whenever `VIDIOC_STREAMON` or `VIDIOC_STREAMOFF` posts
+    /// a request: read it with `narf_usb_video_request`, answer it with
+    /// `narf_usb_video_done`. One node per device (`-EBUSY`).
+    ///
+    /// # Safety
+    /// `out_node` names writable `u32` storage; `event` stays mapped until
+    /// unload.
+    requires narf_capabilities::CapKind::BusDevice;
+    fn narf_usb_video_register(
+        dev: u64, vs_iface: u8, event: usize, cookie: u64, out_node: *mut u32,
+    ) -> i32 {
+        if out_node.is_null() || event == 0 { return -22; }
+        // SAFETY: same callback contract as `narf_usb_configure`.
+        let event = unsafe { usb_completion(event, cookie) };
+        let owner = crate::symbols::current_execution_id().0;
+        match narf_bus::module_usb::video_register(owner, dev, vs_iface, event) {
+            Ok(node) => {
+                // SAFETY: non-null above; the module promises writable storage.
+                unsafe { out_node.write(node) };
+                0
+            }
+            Err(e) => e,
+        }
+    }
+
+    /// Read the request waiting on video node `node` into `out` as five
+    /// `u32`s: sequence number, op (1 start, 2 stop), V4L2 fourcc, width,
+    /// height (the last three are the `VIDIOC_S_FMT`-committed format for a
+    /// start, 0 for a stop). `-EAGAIN` when no request is waiting.
+    ///
+    /// # Safety
+    /// `out` names five writable, aligned `u32`s.
+    requires narf_capabilities::CapKind::BusDevice;
+    fn narf_usb_video_request(dev: u64, node: u32, out: *mut u32) -> i32 {
+        if out.is_null() { return -22; }
+        let owner = crate::symbols::current_execution_id().0;
+        match narf_bus::module_usb::video_request(owner, dev, node) {
+            Ok(words) => {
+                // SAFETY: the module promises five writable, aligned `u32`s.
+                unsafe { core::slice::from_raw_parts_mut(out, 5) }.copy_from_slice(&words);
+                0
+            }
+            Err(e) => e,
+        }
+    }
+
+    /// Answer request `seq` on video node `node`: 0 lets the waiting
+    /// `VIDIOC_STREAMON`/`STREAMOFF` succeed, a negative errno fails it with
+    /// that error. `-EINVAL` for a stale sequence number.
+    ///
+    /// # Safety
+    /// `dev`/`node` are this module's own token and node.
+    requires narf_capabilities::CapKind::BusDevice;
+    fn narf_usb_video_done(dev: u64, node: u32, seq: u32, status: i32) -> i32 {
+        narf_bus::module_usb::video_done(crate::symbols::current_execution_id().0, dev, node, seq, status)
+    }
+
+    /// Deliver one whole reassembled frame of `len` bytes (at most 32 MiB)
+    /// to readers of video node `node`; it is copied before this returns.
+    ///
+    /// # Safety
+    /// `data` names `len` readable bytes.
+    requires narf_capabilities::CapKind::BusDevice;
+    fn narf_usb_video_frame(dev: u64, node: u32, data: *const u8, len: usize) -> i32 {
+        if data.is_null() || len == 0 || len > narf_bus::module_usb::MAX_VIDEO_FRAME { return -22; }
+        // SAFETY: non-null, bounded readable module storage; copied here.
+        let data = unsafe { core::slice::from_raw_parts(data, len) };
+        narf_bus::module_usb::video_frame(crate::symbols::current_execution_id().0, dev, node, data)
+    }
+
     /// Register a module-backed disk `name` (lowercase ASCII, digits, `_`,
     /// `-`; at most 31 bytes) for the device behind `dev`. `geometry` names
     /// four `u64`s: bytes per block (512..=4096, a power of two), capacity
@@ -5152,6 +5251,7 @@ fn smoke_kabi_usb_datapath_validates_arguments() -> TestResult {
     let mut buf = [0u8; 64];
     let setup = [0x80u8, 0x06, 0, 1, 0, 0, 18, 0];
     let eps = [0x81u8];
+    let mut port_out = 0u32;
     // SAFETY: every pointer below is either null (to prove rejection) or
     // names live, correctly sized local storage; callbacks are 0.
     let rejected = unsafe {
@@ -5171,11 +5271,22 @@ fn smoke_kabi_usb_datapath_validates_arguments() -> TestResult {
             && narf_usb_serial_register(UNKNOWN, 1, 0, 0, core::ptr::null_mut()) == -22
             && narf_usb_serial_tx(UNKNOWN, 0, buf.as_mut_ptr(), 0, &mut n) == -22
             && narf_usb_serial_rx(UNKNOWN, 0, core::ptr::null(), 4) == -22
+            && narf_usb_set_interface(UNKNOWN, 1, 1, 0, 0, core::ptr::null_mut()) == -22
+            && narf_usb_video_register(UNKNOWN, 1, 0, 0, &mut port_out) == -22
+            && narf_usb_video_register(UNKNOWN, 1, 1, 0, core::ptr::null_mut()) == -22
+            && narf_usb_video_request(UNKNOWN, 0, core::ptr::null_mut()) == -22
+            && narf_usb_video_frame(UNKNOWN, 0, core::ptr::null(), 4) == -22
+            && narf_usb_video_frame(UNKNOWN, 0, buf.as_ptr(), 0) == -22
     };
     if !rejected {
         return TestResult::Fail("a USB datapath export accepted a malformed argument");
     }
     let mut port = 0u32;
+    let mut request = [0u32; 5];
+    // A registration event that is never called: no context exists.
+    extern "C" fn event(_: u64) -> i32 {
+        0
+    }
     // SAFETY: as above; all arguments are well formed.
     let unknown = unsafe {
         [
@@ -5195,6 +5306,11 @@ fn smoke_kabi_usb_datapath_validates_arguments() -> TestResult {
             narf_usb_cancel(UNKNOWN, 1),
             narf_usb_wait(UNKNOWN, 1, 1_000_000),
             narf_usb_serial_register(UNKNOWN, 1, 0, 0, &mut port),
+            narf_usb_set_interface(UNKNOWN, 1, 1, 0, 0, &mut urb),
+            narf_usb_video_register(UNKNOWN, 1, event as usize, 0, &mut port),
+            narf_usb_video_request(UNKNOWN, 0, request.as_mut_ptr()),
+            narf_usb_video_done(UNKNOWN, 0, 1, 0),
+            narf_usb_video_frame(UNKNOWN, 0, buf.as_ptr(), buf.len()),
         ]
     };
     if unknown.iter().any(|&rc| rc != -19) {

@@ -5354,6 +5354,8 @@ const COMPRESSED_DRIVER_MODULE_FIXTURES: &[(&str, &str, &str)] = &[
         "Intel PCIe Bluetooth",
     ), // The generic USB HCI transport over the USB and HCI KABI.
     ("narf-drivers-bluetooth-btusb", "btusb", "btusb"),
+    // UVC webcams over the USB and video KABI.
+    ("narf-drivers-video-uvcvideo", "uvcvideo", "uvcvideo"),
 ];
 
 /// Every dual-build driver package whose `.ko` the kernel-test image stages
@@ -5399,6 +5401,7 @@ const DRIVER_MODULE_FIXTURE_TESTS: &[(&str, &[&str])] = &[
         &["modules/e2e/btintel-pcie"],
     ),
     ("narf-drivers-bluetooth-btusb", &["modules/e2e/btusb"]),
+    ("narf-drivers-video-uvcvideo", &["modules/e2e/uvcvideo"]),
 ];
 
 /// The kernel-test subtree every driver `.ko` fixture smoke lives under.
@@ -18566,6 +18569,12 @@ fn host_test_cmd() -> Result<()> {
                 // push rather than only inside a booted kernel.
                 "-p",
                 "narf-module-rt",
+                // The UVC codec both webcam drivers link (built-in and
+                // `uvcvideo.ko`): format, frame and alternate-setting
+                // selection run on every push, since QEMU has no USB
+                // camera to exercise them in a booted kernel.
+                "-p",
+                "narf-drivers-video-uvcvideo",
             ],
         ),
         (

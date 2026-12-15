@@ -40,6 +40,7 @@ pub mod intr;
 pub mod iso;
 pub mod lan95xx;
 pub mod module_datapath;
+pub mod module_video;
 pub mod msc;
 pub mod ohci;
 pub mod r8152;
