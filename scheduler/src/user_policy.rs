@@ -1400,6 +1400,9 @@ mod tests {
                 // request slice over its weight (nice 0 here), the
                 // same horizon the wakee's deadline is judged against.
                 vdeadline: crate::tunables::base_slice_cycles(),
+                // Synthetic runner is in no cgroup: default weight,
+                // not idle.
+                cgroup: crate::priority::CgroupCpuConfig::default(),
             },
         };
         let queue = VecDeque::from([batch]);
