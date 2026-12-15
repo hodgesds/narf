@@ -4223,3 +4223,25 @@ fn smoke_igc_xdp_redirect_native_and_generic() -> TestResult {
     TestResult::Pass
 }
 kernel_test_in!("drivers/net/igc", smoke_igc_xdp_redirect_native_and_generic);
+
+/// Census pin (#3828): the claimed table is exactly Linux igc's
+/// sixteen ids, including I225-V `8086:15f3`, with no duplicates;
+/// the two gigabit-only parts (I220-V/I221-V) are in the table the
+/// module build's `probe_gigabit` split keys off.
+fn smoke_igc_supported_device_ids_exact() -> TestResult {
+    use crate::igc::SUPPORTED_DEVICE_IDS;
+    const WANT: &[u16] = &[
+        0x15f2, 0x15f3, 0x0d9f, 0x15f8, 0x15f7, 0x3100, 0x3101, 0x5502, 0x15fd, 0x125b, 0x125c,
+        0x125d, 0x3102, 0x5503, 0x125f, 0x125e,
+    ];
+    check!(
+        SUPPORTED_DEVICE_IDS == WANT,
+        "igc claimed id table drifted from Linux igc"
+    );
+    check!(
+        crate::igc::IGC_VENDOR == 0x8086 && SUPPORTED_DEVICE_IDS.contains(&0x15f3),
+        "I225-V 8086:15f3 not claimed"
+    );
+    TestResult::Pass
+}
+kernel_test_in!("drivers/net/igc", smoke_igc_supported_device_ids_exact);
