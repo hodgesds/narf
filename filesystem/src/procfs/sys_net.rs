@@ -154,14 +154,14 @@ pub static PORT_RANGE_HI: AtomicU32 = AtomicU32::new(60999);
 static UNIX_MAX_DGRAM_QLEN: AtomicU32 = AtomicU32::new(512);
 
 /// Active congestion-control algorithm name. Defaults to "cubic".
-/// Valid values: "cubic", "reno" (subset of available).
+/// Valid values: "cubic", "reno", "bbr" (subset of available).
 pub static TCP_CONG_ALG: IrqSafeSpinLock<[u8; 16]> =
     IrqSafeSpinLock::new(*b"cubic\0\0\0\0\0\0\0\0\0\0\0");
 /// Allowed set for writes (validated at write time).
-const AVAILABLE_CONG: &[&str] = &["cubic", "reno"];
+const AVAILABLE_CONG: &[&str] = &["cubic", "reno", "bbr"];
 /// Allowed congestion algorithms (writable subset of available).
 static TCP_ALLOWED_CONG: IrqSafeSpinLock<[u8; 32]> =
-    IrqSafeSpinLock::new(*b"cubic reno\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0");
+    IrqSafeSpinLock::new(*b"cubic reno bbr\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0");
 
 // ── net.ipv6 atomics ────────────────────────────────────────────────────
 
@@ -467,7 +467,7 @@ pub fn register_all() {
     });
     register_sysctl(SysctlEntry {
         path: "net/ipv4/tcp_available_congestion_control",
-        read: || String::from("cubic reno\n"),
+        read: || String::from("cubic reno bbr\n"),
         write: None,
         perms: 0o444,
     });
@@ -895,10 +895,10 @@ fn smoke_tcp_available_congestion_control_has_cubic_reno() -> TestResult {
         Some(ProcNodeSnapshot::File(f)) => {
             let v = f.read();
             let s = core::str::from_utf8(&v).unwrap_or("");
-            if s.contains("cubic") && s.contains("reno") {
+            if s.contains("cubic") && s.contains("reno") && s.contains("bbr") {
                 TestResult::Pass
             } else {
-                TestResult::Fail("available_congestion_control missing cubic or reno")
+                TestResult::Fail("available_congestion_control missing cubic, reno or bbr")
             }
         }
         _ => TestResult::Fail("tcp_available_congestion_control not found"),

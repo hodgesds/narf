@@ -1999,8 +1999,9 @@ pub fn tsq_limit(segment: u32, cwnd: u32, ssthresh: u32, srtt_us: u64, cap: u32)
 /// 200% of `cwnd / srtt` in slow start and 120% after, unlimited
 /// (`u64::MAX`) before the first RTT sample, and never above
 /// `max_pacing_rate` (`SO_MAX_PACING_RATE`, `sk_max_pacing_rate`).
-/// This is the rate EDT stamps are spaced by; a future BBR would set
-/// it from its bottleneck-bandwidth estimate instead of cwnd/srtt.
+/// This is the rate EDT stamps are spaced by for the AIMD algorithms;
+/// BBR overrides it from its bottleneck-bandwidth model
+/// (`CongestionControl::pacing_rate`).
 pub fn pacing_rate(cwnd: u32, ssthresh: u32, srtt_us: u64, max_pacing_rate: u64) -> u64 {
     let ratio: u64 = if cwnd < ssthresh / 2 { 200 } else { 120 };
     let rate = if srtt_us == 0 {

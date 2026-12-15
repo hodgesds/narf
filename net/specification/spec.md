@@ -2340,8 +2340,11 @@ start, 120% after, capped by `SO_MAX_PACING_RATE` through
 internal FIFO, horizon drop, `qdisc_watchdog` on CLOCK_MONOTONIC) data
 segments are enqueued there and held until their EDT, the TSQ charge
 bounding what pacing holds; other qdiscs ignore the stamp, as in Linux.
-`fq` is also a `net/core/default_qdisc` value. BBR is not implemented;
-this pacing is its prerequisite.
+`fq` is also a `net/core/default_qdisc` value. BBR v1
+(`TCP_CONGESTION=bbr`, Linux `tcp_bbr.c` modes/gains) sets the pacing
+rate from its bottleneck-bandwidth model instead of cwnd/srtt, so its
+EDT stamps are spaced by `pacing_gain * bw` on this qdisc; CUBIC
+remains the default and unimplemented names are refused.
 
 Traffic that is not new TCP data goes through the queue's qdisc
 (`txq`, `pfifo_fast`; see `drivers/net/specification/spec.md` §3): with the
