@@ -1011,6 +1011,40 @@ pub mod narf_bus {
         use super::super::narf_capabilities::{Cap, Write};
         use super::{BusDevice, BusDeviceCap};
 
+        /// `PciPowerState` (PMCSR PowerState).
+        #[derive(Copy, Clone, Debug, PartialEq, Eq)]
+        pub enum PciPowerState {
+            D0,
+            D1,
+            D2,
+            D3Hot,
+        }
+
+        /// The function's power state: unknown through the KABI (the
+        /// kernel's `narf_pci_prepare_probe` powered it before probe).
+        pub fn power_state(
+            _cap: &Cap<BusDeviceCap, Write>,
+            _device: &BusDevice,
+        ) -> Result<Option<PciPowerState>, i32> {
+            Ok(None)
+        }
+
+        /// `pci_set_power_state` over the PM op channel.
+        pub fn set_power_state(
+            cap: &Cap<BusDeviceCap, Write>,
+            _device: &BusDevice,
+            state: PciPowerState,
+        ) -> Result<(), i32> {
+            let arg = match state {
+                PciPowerState::D0 => 0,
+                PciPowerState::D1 => 1,
+                PciPowerState::D2 => 2,
+                PciPowerState::D3Hot => 3,
+            };
+            // SAFETY: plain values; the KABI validates the token.
+            ffi::rc(unsafe { ffi::narf_pci_pm_op(cap.token, ffi::PM_OP_SET_POWER_STATE, arg) })
+        }
+
         /// Command-register bits.
         pub mod cmd {
             pub const MEM_SPACE: u16 = 1 << 1;

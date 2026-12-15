@@ -1297,29 +1297,47 @@ pub fn aq_pci_func_free_irqs(nic: &AqNic, inner: &mut AqNicInner) {
     }
 }
 
-/// The first MEM BAR among BARs 0..3 (`aq_pci_probe`'s scan): a
-/// programmed base and more than `ATL_REGS_SIZE` (24) bytes, mapped
-/// uncached.
+/// The minimum BAR0 size a family can be probed on: Atl2's firmware
+/// shared buffers end at 0x13800 and its ART records start at 0x14000;
+/// Atl's queue/filter registers stay below 0x10000. A smaller BAR0 is
+/// not the register window (or firmware left it unassigned) and must
+/// not be mapped as one.
+pub fn aq_bar0_min_size(family: AqFamily) -> u64 {
+    match family {
+        AqFamily::Atl => 0x1_0000,
+        AqFamily::Atl2 => 0x1_4000,
+    }
+}
+
+/// Whether BAR0 as read back can be the family's register window:
+/// memory (not I/O), assigned, and at least [`aq_bar0_min_size`].
+pub fn aq_bar0_ok(family: AqFamily, is_io: bool, phys: u64, size: u64) -> bool {
+    !is_io && phys != 0 && size >= aq_bar0_min_size(family)
+}
+
+/// BAR0, the Atlantic register window, mapped uncached. Linux maps
+/// BAR0 only (`pci_iomap(pdev, 0, 0)`); the previous scan of BARs 0..3
+/// could map a different BAR (e.g. the MSI-X table) as registers when
+/// BAR0 was unassigned.
 ///
 /// # Safety
 /// The caller owns the function's config window and BARs.
-unsafe fn aq_pci_map_mmio(device: &BusDevice) -> AqResult<narf_driver_runtime::MmioRegion> {
-    for bar in 0..4u8 {
-        // SAFETY: forwarded.
-        let Ok(b) = (unsafe { narf_bus::read_bar(device, bar) }) else {
-            continue;
-        };
-        if matches!(b.kind, narf_bus::BarKind::Io) {
-            continue;
-        }
-        if b.phys.as_u64() == 0 || b.size <= 24 {
-            return Err(NicError::Io);
-        }
-        // SAFETY: forwarded.
-        return unsafe { narf_driver_runtime::map_bar(device, bar) }
-            .map_err(|_| NicError::BarMapFailed);
+unsafe fn aq_pci_map_mmio(
+    device: &BusDevice,
+    family: AqFamily,
+) -> AqResult<narf_driver_runtime::MmioRegion> {
+    // SAFETY: forwarded.
+    let b = unsafe { narf_bus::read_bar(device, 0) }.map_err(|_| NicError::Io)?;
+    if !aq_bar0_ok(
+        family,
+        matches!(b.kind, narf_bus::BarKind::Io),
+        b.phys.as_u64(),
+        b.size,
+    ) {
+        return Err(NicError::Io);
     }
-    Err(NicError::Io)
+    // SAFETY: forwarded.
+    unsafe { narf_driver_runtime::map_bar(device, 0) }.map_err(|_| NicError::BarMapFailed)
 }
 
 // ── the controller table ────────────────────────────────────────────
@@ -1394,6 +1412,26 @@ fn aq_pci_func_init(
     device: &BusDevice,
     cap: &Cap<BusDeviceCap, Write>,
 ) -> AqResult<narf_io::DmaDevice> {
+    // `pci_enable_device`'s D0: the bus layer's driver-enable path
+    // (`set_command`) does not power the function on — only its sysfs
+    // enable does — so a function firmware left in D3hot would not
+    // decode MMIO. Force D0 (with the PM settle delay) before decode
+    // is turned on. No PM capability / already D0: nothing to do. In
+    // the module build the kernel's `narf_pci_prepare_probe` has
+    // already parked and powered the function, and the shim reports
+    // the state as unknown.
+    if let Ok(Some(state)) = narf_bus::pci::power_state(cap, device) {
+        if state != narf_bus::pci::PciPowerState::D0 {
+            let _ = narf_bus::pci::set_power_state(cap, device, narf_bus::pci::PciPowerState::D0);
+            let ms = if state == narf_bus::pci::PciPowerState::D3Hot {
+                10
+            } else {
+                1
+            };
+            let _ =
+                narf_scheduler::responsive_spin_until(|| false, narf_time::Deadline::after_ms(ms));
+        }
+    }
     let mut dma = narf_bus::dma::configure(device).map_err(|_| NicError::Other("-ENOSR"))?;
     aq_pci_dma_set_mask(&mut dma)?;
     narf_bus::pci::set_command(
@@ -1430,7 +1468,15 @@ pub fn aq_pci_probe(
     let dma = aq_pci_func_init(&device, &cap).map_err(|_| narf_bus::ProbeError::BadDevice)?;
     // err_pci_func / err_ioremap / err_free_aq_hw_priv: pci_disable_device.
     let fail = || {
-        let _ = narf_bus::pci::clear_command(&cap, &device, narf_bus::pci::cmd::BUS_MASTER);
+        // Undo aq_pci_func_init's decode/master/INTx-off: a failed probe
+        // must not leave the function decoding memory or INTx masked.
+        let _ = narf_bus::pci::clear_command(
+            &cap,
+            &device,
+            narf_bus::pci::cmd::BUS_MASTER
+                | narf_bus::pci::cmd::MEM_SPACE
+                | narf_bus::pci::cmd::INTX_DISABLE,
+        );
         narf_bus::ProbeError::BadDevice
     };
     let revision = narf_bus::pci::read_config32(&cap, &device, 0x08)
@@ -1441,7 +1487,7 @@ pub fn aq_pci_probe(
         return Err(fail());
     };
     // SAFETY: probe holds exclusive authority over `device` and `cap`.
-    let mmio = unsafe { aq_pci_map_mmio(&device) }.map_err(|_| fail())?;
+    let mmio = unsafe { aq_pci_map_mmio(&device, board.family) }.map_err(|_| fail())?;
     let regs: Arc<dyn RegIo + Send + Sync> = Arc::new(AqMmio(mmio));
     let mut hw = AqHw::new(regs, board.caps);
     // aq_nic_get_dev(): the ring allocations' device.
@@ -1477,6 +1523,13 @@ pub fn aq_pci_probe(
         crate::netdev::netif_device_detach(&nic);
         crate::netdev::free_netdev(&nic);
         pci_disable_device(&nic);
+        if let Some(p) = nic.pdev.as_ref() {
+            let _ = narf_bus::pci::clear_command(
+                &p.cap,
+                &p.device,
+                narf_bus::pci::cmd::MEM_SPACE | narf_bus::pci::cmd::INTX_DISABLE,
+            );
+        }
         return Err(narf_bus::ProbeError::BadDevice);
     }
     let _ = crate::drvinfo::aq_drvinfo_init(&nic);
