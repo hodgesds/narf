@@ -6139,12 +6139,14 @@ mod narf_versions_tests {
 
     #[test]
     fn kernel_abi_hash_matches_golden() {
-        // Golden value after adding the LED trigger-attribute exports. The hash folds the whole
+        // Golden value with both the LED trigger-attribute exports (#3898) and the
+        // uvcvideo exports (#3909) in the table; the two merged in parallel, each
+        // with its own golden, which left main's value stale. The hash folds the whole
         // `kernel_abi!` table, so any export add/remove/signature change
         // moves it — update this in the same PR as the KABI change.
         assert_eq!(
             kernel_abi_hash_from_source(&workspace_root()).unwrap(),
-            0xb160_669a
+            0x7238_e93c
         );
     }
 

@@ -202,7 +202,7 @@ jobs:
   # by the second step below (issue #2860).
   #
   # Gated on the lint gate like every other test job, and skipped on a
-  # docs-only diff (`docs_only`): twenty-eight `.ko` builds per arch is the
+  # docs-only diff (`docs_only`): thirty-two `.ko` builds per arch is the
   # most expensive unconditional work in the workflow, and a
   # documentation change cannot break it. The job builds `.ko` outputs
   # only; it uploads no artifacts.
