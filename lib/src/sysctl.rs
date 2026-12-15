@@ -22,6 +22,54 @@
 //!
 //! Add to this module only when a knob genuinely spans that boundary.
 
+/// `net.core.*` tunables that span the procfs/datapath boundary.
+pub mod core {
+    use core::sync::atomic::{AtomicU32, Ordering};
+
+    /// `net/core/default_qdisc` (`proc_do_default_qdisc`,
+    /// `net/core/sysctl_net_core.c`): the qdisc `attach_default_qdiscs`
+    /// (`net/sched/sch_generic.c`) grafts on a queue with no `tc`-chosen
+    /// qdisc. Stored as a code so procfs (which writes the name) and
+    /// `narf-net` (which grafts it) share one value; only qdiscs
+    /// `net/src/txq.rs` implements have codes, so an unimplemented name
+    /// (`fq`, `cake`, ...) cannot be stored-and-ignored. The boot value
+    /// stays `pfifo_fast`, the qdisc attached before this knob was
+    /// honoured; writing `fq_codel` (implemented since the ethernet
+    /// fq_codel qdisc landed) makes newly activated default queues take
+    /// it, as Linux's sysctl does for devices activated afterwards.
+    pub static DEFAULT_QDISC: AtomicU32 = AtomicU32::new(0);
+
+    /// Codes for [`DEFAULT_QDISC`], matching `QdiscKind` discriminants
+    /// for the kinds a default may name.
+    pub const DEFAULT_QDISC_PFIFO_FAST: u32 = 0;
+    pub const DEFAULT_QDISC_PFIFO: u32 = 1;
+    pub const DEFAULT_QDISC_FQ_CODEL: u32 = 4;
+
+    /// The registered name of the stored default qdisc.
+    pub fn default_qdisc_name() -> &'static str {
+        match DEFAULT_QDISC.load(Ordering::Relaxed) {
+            DEFAULT_QDISC_PFIFO => "pfifo",
+            DEFAULT_QDISC_FQ_CODEL => "fq_codel",
+            _ => "pfifo_fast",
+        }
+    }
+
+    /// Store `name` as the default qdisc iff it names an implemented
+    /// qdisc; `false` (EINVAL at the procfs surface, as Linux's
+    /// `proc_do_default_qdisc` returns for an unregistered name)
+    /// otherwise, leaving the stored value untouched.
+    pub fn set_default_qdisc(name: &str) -> bool {
+        let code = match name {
+            "pfifo_fast" => DEFAULT_QDISC_PFIFO_FAST,
+            "pfifo" => DEFAULT_QDISC_PFIFO,
+            "fq_codel" => DEFAULT_QDISC_FQ_CODEL,
+            _ => return false,
+        };
+        DEFAULT_QDISC.store(code, Ordering::Relaxed);
+        true
+    }
+}
+
 /// `net.ipv4.*` tunables.
 pub mod ipv4 {
     use alloc::string::String;

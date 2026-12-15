@@ -736,6 +736,49 @@ kernel_test_in!(
     txq_linkwatch_new_contract_takes_the_device_state
 );
 
+/// `net/core/default_qdisc` is honoured at activation
+/// (`attach_default_qdiscs`): with the sysctl at `fq_codel`, a default
+/// queue (handle 0) takes `fq_codel` with Linux `fq_codel_init`
+/// defaults and carries traffic; after writing `pfifo` and a carrier
+/// flap it takes `pfifo` limited to `tx_queue_len`. The boot default
+/// `pfifo_fast` is restored for later tests.
+fn txq_default_qdisc_sysctl_is_honoured_at_activation() -> TestResult {
+    let _inline = InlineTxAction::new();
+    narf_lib::sysctl::core::set_default_qdisc("fq_codel");
+    let (nic, _, name) = setup("dfltq%d");
+    let q = nic.q();
+    iface::set_link_state(&name, true);
+    iface::set_link_metadata(&name, true, Some(1000), None);
+    let (kind, handle, params) = (q.qdisc_kind(), q.qdisc_handle(), q.qdisc_fq_codel_params());
+    let dev = iface::lookup(&name).expect("registered");
+    let tx_queue_len = dev.tx_queue_len;
+    let sent = send(&dev, 1, 0);
+    narf_lib::sysctl::core::set_default_qdisc("pfifo");
+    iface::set_link_metadata(&name, false, None, None);
+    iface::set_link_metadata(&name, true, Some(1000), None);
+    let (kind2, limit2) = (q.qdisc_kind(), q.qdisc_limit());
+    narf_lib::sysctl::core::set_default_qdisc("pfifo_fast");
+    let posted = nic.posted();
+    iface::unregister(&name);
+    kt_assert!(
+        kind == QdiscKind::FqCodel && handle == 0,
+        "default queue did not take fq_codel"
+    );
+    kt_assert_eq!(params, Some(crate::fq_codel::FqCodelParams::default()));
+    kt_assert_eq!(sent, Ok(()));
+    kt_assert_eq!(posted, alloc::vec![1]);
+    kt_assert!(
+        kind2 == QdiscKind::Pfifo,
+        "carrier flap did not take pfifo default"
+    );
+    kt_assert_eq!(limit2, tx_queue_len);
+    TestResult::Pass
+}
+kernel_test_in!(
+    "net/txq/linkwatch",
+    txq_default_qdisc_sysctl_is_honoured_at_activation
+);
+
 // ── tc qdisc over rtnetlink (`net/txq/tc`) ─────────────────────────────
 
 /// A four-queue device that takes every frame, on the queue the stack

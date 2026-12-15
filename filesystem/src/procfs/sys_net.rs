@@ -42,6 +42,7 @@
 //! | `tcp_timestamps`               | ditto                                  |
 //! | `tcp_sack`                     | ditto                                  |
 //! | `net/core/somaxconn`           | `net::tcp::core::listen_in`            |
+//! | `net/core/default_qdisc`       | `net::txq` attach-default graft        |
 //!
 //! Accept-and-store — the value is kept and returned, and nothing reads it.
 //! Named individually because each one previously carried, or still carries,
@@ -92,17 +93,13 @@ static WMEM_DEFAULT: AtomicU32 = AtomicU32::new(212992);
 static WMEM_MAX: AtomicU32 = AtomicU32::new(212992);
 static BPF_JIT_ENABLE: AtomicU32 = AtomicU32::new(0);
 static BPF_JIT_KALLSYMS: AtomicU32 = AtomicU32::new(0);
-// default_qdisc is a short string; 16 bytes is enough. The default is
-// the qdisc `net/src/txq.rs` actually attaches (`pfifo_fast`); naming
-// `fq_codel` here claimed an AQM the ethernet datapath does not run
-// (the merged `narf-net-aqm` crate's only consumer is the wifi TXQ).
-static DEFAULT_QDISC: IrqSafeSpinLock<[u8; 16]> = IrqSafeSpinLock::new(*b"pfifo_fast\0\0\0\0\0\0");
-/// Qdiscs `net/src/txq.rs` implements (`QdiscKind`). A `default_qdisc`
-/// write naming anything else (`fq_codel`, `fq`, `cake`, ...) is
-/// rejected rather than stored-and-ignored, mirroring Linux's
-/// `proc_do_default_qdisc` (`net/core/sysctl_net_core.c`), which only
-/// accepts a registered qdisc name.
-const AVAILABLE_QDISC: &[&str] = &["pfifo_fast", "pfifo"];
+// `net/core/default_qdisc` lives in `narf_lib::sysctl::core`: procfs
+// writes the name, `net/src/txq.rs` grafts it on default queues at
+// activation. Only implemented qdiscs (`pfifo_fast`, `pfifo`,
+// `fq_codel`) are accepted; anything else (`fq`, `cake`, ...) is
+// rejected rather than stored-and-ignored, mirroring Linux's
+// `proc_do_default_qdisc` (`net/core/sysctl_net_core.c`), which only
+// accepts a registered qdisc name.
 
 // ── net.ipv4 atomics ────────────────────────────────────────────────────
 
@@ -373,16 +370,13 @@ pub fn register_all() {
     });
     register_sysctl(SysctlEntry {
         path: "net/core/default_qdisc",
-        read: || {
-            let mut s = read_cstring_16(&DEFAULT_QDISC);
-            s.push('\n');
-            s
-        },
+        read: || alloc::format!("{}\n", narf_lib::sysctl::core::default_qdisc_name()),
         write: Some(|s| {
-            if !AVAILABLE_QDISC.contains(&s) {
-                return Err(FsError::InvalidData);
+            if narf_lib::sysctl::core::set_default_qdisc(s) {
+                Ok(())
+            } else {
+                Err(FsError::InvalidData)
             }
-            write_cstring_16(&DEFAULT_QDISC, s)
         }),
         perms: 0o644,
     });
@@ -964,10 +958,10 @@ kernel_test_in!(
     smoke_tcp_congestion_control_write_bogus_invalid_data
 );
 
-fn smoke_default_qdisc_is_implemented_and_rejects_fq_codel() -> TestResult {
+fn smoke_default_qdisc_honours_fq_codel_and_rejects_unimplemented() -> TestResult {
     register_all();
-    // Restore the honest default whatever earlier tests stored.
-    write_cstring_16(&DEFAULT_QDISC, "pfifo_fast").ok();
+    // Restore the boot default whatever earlier tests stored.
+    narf_lib::sysctl::core::set_default_qdisc("pfifo_fast");
     let snap = lookup_registry(&["sys", "net", "core", "default_qdisc"]);
     match snap {
         Some(ProcNodeSnapshot::File(f)) => {
@@ -975,15 +969,25 @@ fn smoke_default_qdisc_is_implemented_and_rejects_fq_codel() -> TestResult {
             if core::str::from_utf8(&v).unwrap_or("").trim() != "pfifo_fast" {
                 return TestResult::Fail("default_qdisc is not pfifo_fast");
             }
-            // fq_codel is not an implemented ethernet qdisc yet: the
-            // write must fail, not store-and-ignore.
-            if !matches!(f.write(b"fq_codel\n"), Err(FsError::InvalidData)) {
-                return TestResult::Fail("fq_codel write was accepted");
+            // fq_codel is an implemented ethernet qdisc now: the write
+            // is accepted and reads back (the datapath graft is
+            // fixture-tested in net/txq).
+            if f.write(b"fq_codel\n").is_err() {
+                return TestResult::Fail("fq_codel write was rejected");
+            }
+            let v = f.read();
+            if core::str::from_utf8(&v).unwrap_or("").trim() != "fq_codel" {
+                return TestResult::Fail("fq_codel did not read back");
+            }
+            // Unimplemented names still fail rather than store-and-ignore,
+            // and leave the stored value untouched.
+            if !matches!(f.write(b"fq\n"), Err(FsError::InvalidData)) {
+                return TestResult::Fail("fq write was accepted");
             }
             if f.write(b"pfifo\n").is_err() {
                 return TestResult::Fail("pfifo write was rejected");
             }
-            write_cstring_16(&DEFAULT_QDISC, "pfifo_fast").ok();
+            narf_lib::sysctl::core::set_default_qdisc("pfifo_fast");
             TestResult::Pass
         }
         _ => TestResult::Fail("default_qdisc not found"),
@@ -991,7 +995,7 @@ fn smoke_default_qdisc_is_implemented_and_rejects_fq_codel() -> TestResult {
 }
 kernel_test_in!(
     "filesystem/procfs/sys_net",
-    smoke_default_qdisc_is_implemented_and_rejects_fq_codel
+    smoke_default_qdisc_honours_fq_codel_and_rejects_unimplemented
 );
 
 fn smoke_tcp_rmem_returns_3_int_format() -> TestResult {
