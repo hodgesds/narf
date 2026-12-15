@@ -99,6 +99,10 @@ pub const SELECTED_INITCALL_NAMES: &[&str] = &[
 
 /// Stage::Subsys + Stage::Device initcalls for this driver crate.
 pub fn register_initcalls() {
+    // The physmap `cfi-flash` DT match: bus-registry state set at
+    // composition time, not an initcall, so the census is unchanged.
+    // The bus's Stage::Device DT walk binds the flash node.
+    narf_drivers_storage_mtd::physmap::register_dt_driver();
     #[cfg(any(
         feature = "ahci",
         feature = "megaraid",

@@ -58,18 +58,23 @@ use core::sync::atomic::{AtomicI32, AtomicU32, Ordering};
 
 use narf_lib::sync::IrqSafeSpinLock;
 
+pub mod cfi;
 pub mod chardev;
 pub mod class;
 pub mod cmdlinepart;
+pub mod concat;
 pub mod mtdblock;
 pub mod mtdram;
 pub mod ofpart;
 pub mod partitions;
+pub mod physmap;
 pub mod procfs;
 pub mod registry;
 
 #[cfg(feature = "kernel-test")]
 mod tests;
+#[cfg(feature = "kernel-test")]
+mod tests_cfi;
 
 // ── UAPI constants (include/uapi/mtd/mtd-abi.h) ─────────────────────
 

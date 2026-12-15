@@ -1,13 +1,15 @@
 # MTD (memory technology device) core for raw flash: the Linux
 # drivers/mtd core model — device record, operations, numbered
 # registry with user notifiers, partitions and the cmdlinepart /
-# ofpart partition parsers, plus the mtdram RAM test device.
+# ofpart partition parsers, the mtdram RAM test device, CFI NOR
+# flash (Intel and AMD command sets) bound from the device tree by
+# physmap, with mtdconcat joining several banks.
 # Leaf crate in the storage family: flash bindings (CFI NOR,
 # SPI-NOR, NAND) depend on it, never on the facade (no cycle),
 # mirroring narf-drivers-storage-core.
 [package]
 name         = "narf-drivers-storage-mtd"
-description  = "MTD core: raw-flash devices, registry, partitions (cmdlinepart, fixed-partitions), mtdram, /dev/mtdN, /proc/mtd, /sys/class/mtd and mtdblock."
+description  = "MTD core: raw-flash devices, registry, partitions (cmdlinepart, fixed-partitions), mtdram, CFI NOR flash with physmap and mtdconcat, /dev/mtdN, /proc/mtd, /sys/class/mtd and mtdblock."
 version.workspace      = true
 edition.workspace      = true
 rust-version.workspace = true
@@ -26,8 +28,11 @@ narf-firmware-fdt = { path = "../../../firmware/fdt" }
 narf-filesystem   = { path = "../../../filesystem" }
 narf-block        = { path = "../../../block" }
 narf-kernel-test  = { path = "../../../verification/kernel-test" }
-# Test-only use: the FdtBuilder fixture writer for the ofpart smokes.
+# The physmap DT match (and the FdtBuilder fixture writer for the
+# ofpart and physmap smokes).
 narf-bus          = { path = "../../../bus" }
+narf-memory       = { path = "../../../memory" }
+narf-time         = { path = "../../../time" }
 
 [features]
 kernel-test = []
