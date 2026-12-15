@@ -812,6 +812,14 @@ identity and complete firmware/protocol enable before generic HCI commands.
   ID 0xffff selects the unqualified NVM. MT792x OEM IDs route to WMT,
   where the controller register must identify supported silicon (MT7961,
   MT7922 or MT7925); an OEM label alone cannot select a blob.
+  Realtek follows Linux `btusb`/`btrtl`: every Bluetooth interface of
+  vendor 0x0bda and every `BTUSB_REALTEK` OEM row (`REALTEK_USB_IDS`)
+  routes to the Realtek loader, which picks the chip from the controller's
+  `RTL_CHIP_SUBVER`/`RTL_CHIP_REV` registers and Read Local Version (the USB
+  rows of `ic_id_table`), not from the USB ID. An unknown or already-patched
+  chip is retried once after the drop-firmware command 0xFC66 and then runs
+  without a download ("assuming no firmware upload needed"); a missing
+  firmware file, or a missing config on 8723D/8822B, fails the bind.
   The concrete endpoint/DFU
   implementation lives in `narf-drivers-bluetooth-btusb`; late USB discovery
   adopts its completed async bring-up through `register_ready_transport`.
