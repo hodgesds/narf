@@ -23,8 +23,10 @@
 //! The routing shape mirrors `amdgpu_ih_navi22.rs::route`: allocate a
 //! kernel vector, install the hard handler, program the MSI message,
 //! enable delivery; unwind (remove handler, sync, free vector) if any
-//! step fails. x86_64 only, like Navi22 — aarch64 stays [`IrqMode::Polling`]
-//! (the bus MSI layer needs ITS `MAPD`/`MAPTI` the caller must do first).
+//! step fails. As Nouveau requests the vector with no affinity
+//! (`nvkm_intr_install` → `request_irq`), the interrupt core places it
+//! (`narf_bus::msi::activate_msi`). x86_64 only, like Navi22 — aarch64
+//! stays [`IrqMode::Polling`].
 //!
 //! ## Top-half / bottom-half split (Nouveau `nvkm_pci_intr` shape)
 //!
@@ -37,8 +39,10 @@
 //! (the allocating `mc::read_live_intr0` is reserved for the bottom
 //! half, where allocation is fine).
 //!
-//! The bottom half is a spawned task that waits on the vector with
-//! `narf_interrupts::wait_for_irq` and drains the pending mask via
+//! The bottom half is the vector's irq thread
+//! (`narf_interrupts::irq_thread`): it runs on the CPU the vector is
+//! delivered to, as Nouveau's whole `nvkm_intr` does, waits on the vector
+//! with `narf_interrupts::wait_for_irq` and drains the pending mask via
 //! [`IrqState::drain_pending`], which re-samples with
 //! `mc::read_live_intr0` and re-arms (unmasks) the consumed sources.
 //! The wait is constructed *before* each drain so an IRQ landing
@@ -407,11 +411,6 @@ unsafe fn route_irq_x86_64(
 ) {
     use narf_interrupts::{dispatch, vector};
     let cookie = card.card_index as u64;
-    // SAFETY: APIC initialization precedes device initcalls.
-    let target = unsafe { narf_interrupts::current_cpu_target_id() };
-    if !narf_interrupts::msi_target_reachable(target) {
-        return;
-    }
     let Ok(vector) = vector::alloc() else {
         return;
     };
@@ -422,7 +421,7 @@ unsafe fn route_irq_x86_64(
     let routed = match narf_bus::msi::enable_msi(cap, device, 1) {
         Ok(mut cfg) => {
             // SAFETY: owned config space; vector and handler installed.
-            unsafe { narf_bus::msi::program_msi(&mut cfg, target, vector) }.is_ok()
+            unsafe { narf_bus::msi::activate_msi(&mut cfg, vector, None) }.is_ok()
                 // SAFETY: same owned config space.
                 && unsafe { narf_bus::msi::enable(&cfg) }.is_ok()
         }
@@ -437,7 +436,10 @@ unsafe fn route_irq_x86_64(
     card.irq.mode.store(1, Ordering::Release);
     card.irq.vector.store(vector, Ordering::Release);
     let card_index = card.card_index;
-    narf_scheduler::spawn(async move {
+    // The drain and the top half both run under the controller list's
+    // IrqSafeSpinLock (`with_card`), which serializes their
+    // `PMC_INTR_EN_0` read-modify-writes from any CPU.
+    narf_interrupts::irq_thread::spawn_irq_thread(vector, async move {
         loop {
             // Construct the wait BEFORE draining: its baseline is
             // taken at construction, so an IRQ landing between the
