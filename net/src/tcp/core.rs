@@ -62,8 +62,8 @@ use crate::pkt_tcp::{
 use crate::txq::TxRefusal;
 
 use super::congestion::{
-    default_cc, install as install_cc, seq_geq, seq_gt, seq_leq, seq_lt, Cc, CcError, CcState,
-    CongestionControl, Cubic, LossEvent, Reno,
+    default_cc, install as install_cc, seq_geq, seq_gt, seq_leq, seq_lt, AckSample, Bbr, Cc,
+    CcError, CcState, CongestionControl, Cubic, LossEvent, Reno,
 };
 use super::options::{
     encode_data_options, encode_syn_options, OptionsState, ParsedOptions, SynOptionPolicy,
@@ -701,12 +701,22 @@ fn emit_tcb_frame_on(
     let mut wstamp_before = None;
     if charge && queued.is_some() {
         let mut tcb = arc.lock();
-        let rate = crate::txq::pacing_rate(
-            tcb.cong.effective_cwnd(),
-            tcb.cong.ssthresh,
-            tcb.rtt.srtt_ns / 1000,
-            tcb.max_pacing_rate,
-        );
+        // BBR sets `sk_pacing_rate` from its model
+        // (`bbr_set_pacing_rate`); other algorithms keep the generic
+        // `tcp_update_pacing_rate`. `SO_MAX_PACING_RATE` caps both.
+        let cc_rate = {
+            let t: &Tcb = &tcb;
+            t.cc.pacing_rate(&t.cong)
+        };
+        let rate = match cc_rate {
+            Some(rate) => rate.min(tcb.max_pacing_rate),
+            None => crate::txq::pacing_rate(
+                tcb.cong.effective_cwnd(),
+                tcb.cong.ssthresh,
+                tcb.rtt.srtt_ns / 1000,
+                tcb.max_pacing_rate,
+            ),
+        };
         tcb.pacing_rate = rate;
         wstamp_before = Some(tcb.wstamp_ns);
         info.edt_ns = crate::txq::edt_stamp(
@@ -3122,8 +3132,13 @@ pub fn setsockopt_str(id: u32, opt: i32, val: &str) -> Result<(), ()> {
             let boxed: Box<dyn CongestionControl> = match val {
                 "cubic" => install_cc(&cap, Cubic).map_err(|_| ())?,
                 "reno" => install_cc(&cap, Reno).map_err(|_| ())?,
+                "bbr" => install_cc(&cap, Bbr).map_err(|_| ())?,
                 _ => return Err(()),
             };
+            if val == "bbr" {
+                // `bbr_init` on selection: no stale model.
+                t.cong.reset_bbr();
+            }
             t.cc = boxed;
             Ok(())
         }
@@ -6240,16 +6255,28 @@ fn handle_ack(
             }
         });
         t.flightsize = t.flightsize.saturating_sub(released);
+        let mut sample_rtt_ns = None;
         if let Some(sent_at) = sample {
             let rtt_ns = narf_scheduler::narf_time::cycles_to_ns(now.wrapping_sub(sent_at));
             if rtt_ns > 0 {
                 t.rtt.sample(rtt_ns);
+                sample_rtt_ns = Some(rtt_ns);
             }
         }
         t.cong.clear_dup_acks();
         {
+            let inflight = t.flightsize;
             let tcb: &mut Tcb = &mut t;
-            tcb.cc.on_ack(&mut tcb.cong, bytes_acked, now);
+            tcb.cc.on_ack_sample(
+                &mut tcb.cong,
+                AckSample {
+                    acked_bytes: bytes_acked,
+                    rtt_ns: sample_rtt_ns,
+                    inflight,
+                    now_ns,
+                    now_cycles: now,
+                },
+            );
         }
         t.cong.clear_recovery_if_passed(ack);
         // `tcp_check_space` → `tcp_new_space`: a writer that ran out of

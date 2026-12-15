@@ -7650,7 +7650,11 @@ fn smoke_tcp_setsockopt_congestion_alg() -> TestResult {
     if getsockopt_cong(id).unwrap_or("") != "cubic" {
         return TestResult::Fail("congestion alg didn't switch back to cubic");
     }
-    if setsockopt_str(id, TCP_CONGESTION, "bbr").is_ok() {
+    setsockopt_str(id, TCP_CONGESTION, "bbr").expect("set bbr");
+    if getsockopt_cong(id).unwrap_or("") != "bbr" {
+        return TestResult::Fail("congestion alg didn't switch to bbr");
+    }
+    if setsockopt_str(id, TCP_CONGESTION, "vegas").is_ok() {
         return TestResult::Fail("unknown alg should fail");
     }
     TestResult::Pass

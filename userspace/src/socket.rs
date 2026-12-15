@@ -8785,7 +8785,10 @@ impl SocketFile {
                     .next()
                     .unwrap_or("");
                 match n {
-                    "reno" | "cubic" | "bbr" | "vegas" | "westwood" => {
+                    // Only registered algorithms: accepting a name
+                    // the stack cannot install (vegas/westwood are
+                    // not implemented) would silently run CUBIC.
+                    "reno" | "cubic" | "bbr" => {
                         opts.tcp_congestion = String::from(n);
                         SocketOpResult::Ok(0)
                     }

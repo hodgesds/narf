@@ -9,7 +9,7 @@
 //!
 //! - `tcp::state_machine`  — RFC 9293 §3.3.2 11-state FSM.
 //! - `tcp::retransmit`     — RFC 6298 RTO + RTT smoothing + Karn.
-//! - `tcp::congestion`     — CUBIC (RFC 9438) + NewReno (RFC 5681).
+//! - `tcp::congestion`     — CUBIC (RFC 9438) + NewReno (RFC 5681) + BBR v1 (Linux tcp_bbr).
 //! - `tcp::sack`           — RFC 2018 selective ACK.
 //! - `tcp::options`        — MSS, Window Scale (RFC 7323),
 //!   Timestamps (RFC 7323), SACK-Permitted.

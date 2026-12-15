@@ -9,7 +9,7 @@
 //! - [`state_machine`] — the 11-state RFC 9293 FSM enum plus
 //!   `Shutdown` / `DropCause` value spaces.
 //! - [`retransmit`] — RFC 6298 RTO computation + Karn's algorithm.
-//! - [`congestion`] — CUBIC (RFC 9438) + NewReno (RFC 5681).
+//! - [`congestion`] — CUBIC (RFC 9438) + NewReno (RFC 5681) + BBR v1 (Linux tcp_bbr).
 //! - [`sack`] — RFC 2018 selective ACK book-keeping.
 //! - [`rack`] — RFC 8985 RACK loss detection + Tail Loss Probe, wired into `core`.
 //! - [`options`] — TCP option parsing/emit (MSS, WS, TS, SACK).
