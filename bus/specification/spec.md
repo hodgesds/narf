@@ -522,8 +522,15 @@ Hot-plug paths:
 As implemented today, hot-plug events flow as `HotplugEvent` via
 `hotplug::dispatch_event`; the default dispatcher re-runs
 `probe_all` on attach and routes detach to the bound driver's
-remove hook (§9.6). The bridge-ISR event sources above remain
-Stage-5 work; `dispatch_event` is the seam they will feed.
+remove hook (§9.6). The bridge-ISR event source is
+`pcie_port` (Linux `pcieport`): a class-06:04 match that wires
+one MSI vector per root/downstream port to `pcie_aer::aer_isr`
++ `hotplug::hotplug_isr`, enables AER root-error reporting on
+root ports and Slot Control `HPIE|PDC` on hot-plug-capable
+slots. PME/DPC port services and INTx fallback remain unwired.
+The VMD LTR final fixup (`device_link::vmd_ltr_quirk_write`,
+Linux `quirk_intel_vmd` LTR half) also runs from
+`pci_fixup_final` before a storage endpoint binds.
 
 ### 3.6 Loadable-driver PCI bridge
 
