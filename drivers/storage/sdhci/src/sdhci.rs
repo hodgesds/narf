@@ -1001,7 +1001,9 @@ pub enum CardDetectAction {
     /// A card was inserted and identified; publish it.
     Inserted(SdCard),
     /// A previously published card was removed; unpublish it.
-    Removed,
+    /// Carries the removed card's identity so a stale removal
+    /// cannot unregister a newer card published in the meantime.
+    Removed(SdCard),
 }
 
 /// Register-access seam for the SDHCI register file.
@@ -2731,7 +2733,7 @@ impl Sdhci {
                 }
                 Err(_) => None,
             }
-        } else if self.card.lock().take().is_some() {
+        } else if let Some(removed) = self.card.lock().take() {
             // Quiesce the lines a torn transfer may have left
             // inhibited; best-effort — the next insertion's
             // identify surfaces a timeout if a line stays stuck.
@@ -2741,7 +2743,7 @@ impl Sdhci {
                 || self.io.read8(REG_SOFT_RESET) & (SRST_CMD | SRST_DAT) == 0,
                 narf_time::Deadline::after_ms(100),
             );
-            Some(CardDetectAction::Removed)
+            Some(CardDetectAction::Removed(removed))
         } else {
             None
         }
@@ -2885,7 +2887,7 @@ fn publish_installed() -> bool {
         emmc::publish_emmc(&emmc);
         true
     } else if let Some(card) = card {
-        publish_card(card.capacity_blocks);
+        publish_card_if_current(card);
         false
     } else {
         false
@@ -2926,16 +2928,91 @@ fn unpublish_card() {
     narf_block::registry::unregister_block_device("sdhci0");
 }
 
+/// Serialises block-registry publication/withdrawal of `sdhci0`
+/// (#3940). Publishing runs a partition scan whose LBA 0 read takes
+/// the request gate, so publication can never hold that gate; this
+/// separate gate (spun on without masking interrupts, like
+/// [`ReqGate`]) is what orders a publish against a concurrent
+/// unpublish — e.g. the card poll observing a removal in the window
+/// between a resume dropping the request gate and publishing the
+/// card it found. Lock order is publish gate → request gate (the
+/// scan's read); nothing takes them in the reverse order.
+static PUBLISH_GATE: AtomicBool = AtomicBool::new(false);
+
+/// Identity of the card currently published as `sdhci0`, if any.
+/// Touched only under [`PUBLISH_GATE`], and only briefly — never
+/// held across the partition scan.
+static PUBLISHED_CARD: IrqSafeSpinLock<Option<SdCard>> = IrqSafeSpinLock::new(None);
+
+/// Publish `card` as `sdhci0` (+ partitions) unless it is stale:
+/// the controller no longer holds that card identity (removed or
+/// swapped after the caller decided to publish), or that identity
+/// is already published. A different previously published card is
+/// withdrawn first. Must be called WITHOUT the request gate held —
+/// the partition scan re-enters `with_controller` (#3940).
+fn publish_card_if_current(card: SdCard) {
+    let _publish_gate = ReqGate::acquire(&PUBLISH_GATE);
+    if let Some(published) = *PUBLISHED_CARD.lock() {
+        if pm::card_identity_matches(&published, &card) {
+            return;
+        }
+    }
+    let current = probed_sdhci().and_then(|ctrl| *ctrl.card.lock());
+    match current {
+        Some(current) if pm::card_identity_matches(&current, &card) => {}
+        // Stale decision: the binding moved on before we could
+        // publish. Whoever owns the current binding publishes it.
+        _ => return,
+    }
+    if PUBLISHED_CARD.lock().is_some() {
+        unpublish_card();
+    }
+    publish_card(card.capacity_blocks);
+    *PUBLISHED_CARD.lock() = Some(card);
+}
+
+/// Withdraw `sdhci0` (+ partitions) for `card`, unless a different
+/// card has been published since — a stale removal must not
+/// unregister its successor. A `None` published identity still
+/// withdraws: fixture paths publish through bare `publish_card`,
+/// and withdrawing an absent registration is a no-op.
+fn unpublish_card_if_current(card: SdCard) {
+    let _publish_gate = ReqGate::acquire(&PUBLISH_GATE);
+    if let Some(published) = *PUBLISHED_CARD.lock() {
+        if !pm::card_identity_matches(&published, &card) {
+            return;
+        }
+    }
+    unpublish_card();
+    *PUBLISHED_CARD.lock() = None;
+}
+
+/// Apply the block-registry work a resume deferred past the
+/// request-gate drop (#3940). Callers must not hold the gate.
+fn apply_resume_action(action: pm::ResumeAction) {
+    match action {
+        pm::ResumeAction::None => {}
+        pm::ResumeAction::Publish(card) => publish_card_if_current(card),
+        pm::ResumeAction::Unpublish(card) => unpublish_card_if_current(card),
+    }
+}
+
 /// Service the global controller's slot once, performing any block
 /// registry registration/unregistration the service step produced.
 /// Called from the card-poll task; a card already inserted at probe
 /// time is identified by `bring_up` instead, so this is purely the
 /// post-boot detect path.
 pub fn poll_card_slot() {
-    let action = with_controller(|ctrl| ctrl.service_card_slot()).flatten();
+    // Not I/O (#3940): the poll must neither refresh the idle
+    // timer (it runs every 500 ms, which kept the 5 s idle gate
+    // from ever firing) nor ungate a runtime-gated controller
+    // (that would power-cycle the card on every poll). While
+    // gated it simply does not service the slot; the next ungate
+    // re-identifies and reconciles.
+    let action = with_controller_inner(|ctrl| ctrl.service_card_slot(), false).flatten();
     match action {
-        Some(CardDetectAction::Inserted(card)) => publish_card(card.capacity_blocks),
-        Some(CardDetectAction::Removed) => unpublish_card(),
+        Some(CardDetectAction::Inserted(card)) => publish_card_if_current(card),
+        Some(CardDetectAction::Removed(card)) => unpublish_card_if_current(card),
         None => {}
     }
 }
@@ -3064,6 +3141,15 @@ pub fn is_probed() -> bool {
 /// not re-enter `with_controller` from inside `f` — the gate is not
 /// reentrant.
 pub fn with_controller<R>(f: impl FnOnce(&Sdhci) -> R) -> Option<R> {
+    with_controller_inner(f, true)
+}
+
+/// `with_controller` with the caller's I/O-ness made explicit.
+/// `is_io` callers (block I/O and friends) ungate a runtime-gated
+/// controller and refresh the idle timer; the card-detect poll
+/// (`is_io == false`) does neither (#3940) and is refused while
+/// gated instead of power-cycling the card to look at the slot.
+fn with_controller_inner<R>(f: impl FnOnce(&Sdhci) -> R, is_io: bool) -> Option<R> {
     let ctrl = probed_sdhci()?;
     // #839: a system-suspended controller refuses new I/O; a transfer
     // already past this check holds the request gate the suspend
@@ -3071,16 +3157,30 @@ pub fn with_controller<R>(f: impl FnOnce(&Sdhci) -> R) -> Option<R> {
     if pm::is_system_suspended() {
         return None;
     }
-    let _gate = ReqGate::acquire(&ctrl.req_gate);
-    // #839: re-check under the gate — the idle monitor may have gated
-    // the controller after the suspend check; ungate (re-init +
-    // re-identify + verify) before touching the hardware, and fail
-    // the I/O if the ungate fails.
-    if pm::is_runtime_gated() {
-        pm::resume_locked(ctrl).ok()?;
-    }
-    let r = f(ctrl);
-    pm::mark_busy();
+    let (r, action) = {
+        let _gate = ReqGate::acquire(&ctrl.req_gate);
+        // #839: re-check under the gate — the idle monitor may have
+        // gated the controller after the suspend check; ungate
+        // (re-init + re-identify + verify) before touching the
+        // hardware, and fail the I/O if the ungate fails.
+        let action = if pm::is_runtime_gated() {
+            if !is_io {
+                return None;
+            }
+            pm::resume_locked(ctrl).ok()?
+        } else {
+            pm::ResumeAction::None
+        };
+        let r = f(ctrl);
+        if is_io {
+            pm::mark_busy();
+        }
+        (r, action)
+    };
+    // #3940: any publish/unpublish the ungate decided happens only
+    // now, with the request gate dropped — publishing scans
+    // partitions through `with_controller`, which re-acquires it.
+    apply_resume_action(action);
     Some(r)
 }
 
@@ -3110,6 +3210,7 @@ pub fn __install_for_test(transport: alloc::sync::Arc<dyn SdhciTransport>) {
 #[cfg(any(test, feature = "kernel-test"))]
 pub fn __reset_for_test() {
     *CONTROLLER.lock() = None;
+    *PUBLISHED_CARD.lock() = None;
 }
 
 mod emmc;
