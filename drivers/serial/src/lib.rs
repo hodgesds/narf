@@ -28,6 +28,10 @@
 
 extern crate alloc;
 
+/// BCM2835/BCM2711 mini-UART (`brcm,bcm2835-aux-uart`,
+/// Pi 4): polled AUX UART, clock from the aux gate
+/// provider, registered as `UartFamily::Bcm2835Aux`.
+pub mod bcm2835_aux_uart;
 pub mod intel_lpss;
 /// PCI-attached 8250/16550 ports, found by class match.
 #[cfg(target_arch = "x86_64")]
@@ -57,6 +61,10 @@ pub fn register_initcalls() {
     });
     narf_init::register(Stage::Subsys, "serial-acpi", || {
         probe::enumerate_acpi_uarts();
+        InitResult::Ok
+    });
+    narf_init::register(Stage::Subsys, "serial-bcm2835-aux-uart", || {
+        bcm2835_aux_uart::register_dt_driver();
         InitResult::Ok
     });
     narf_init::register(Stage::Subsys, "serial-pl011", || {

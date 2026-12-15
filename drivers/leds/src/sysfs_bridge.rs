@@ -185,6 +185,12 @@ fn register_one(class: Arc<narf_filesystem::sysfs::Kobject>, dev: Arc<dyn LedDev
                     .map_err(|_| FsError::InvalidData)?
                     .trim();
                 let v: u32 = s.parse().map_err(|_| FsError::InvalidData)?;
+                // Linux `brightness_store` (led-class.c): writing 0
+                // removes the trigger before setting the level, so a
+                // blinking LED can be switched off from sysfs.
+                if v == 0 && d2.current_trigger() != Trigger::None {
+                    crate::triggers::install_trigger(&d2, Trigger::None);
+                }
                 d2.set_brightness(v);
                 Ok(())
             },
@@ -216,7 +222,7 @@ fn register_one(class: Arc<narf_filesystem::sysfs::Kobject>, dev: Arc<dyn LedDev
                     .trim();
                 match parse_trigger(s) {
                     Some(t) => {
-                        d2.set_trigger(t);
+                        crate::triggers::install_trigger(&d2, t);
                         Ok(())
                     }
                     None => Err(FsError::InvalidData),
@@ -283,6 +289,56 @@ fn register_one(class: Arc<narf_filesystem::sysfs::Kobject>, dev: Arc<dyn LedDev
                     });
                 }
                 Ok(())
+            },
+        );
+    }
+
+    // ── trigger attributes (rw, while the trigger is installed) ───
+    sync_attrs_on(&kobj, &dev);
+}
+
+/// Publish exactly the current trigger's attribute group on the LED's
+/// sysfs directory: add the attributes the trigger declares, remove
+/// those a previous trigger left behind.
+///
+/// Linux ref: `led_trigger_set` (`drivers/leds/led-triggers.c`) —
+/// `device_remove_groups(old->groups)` on deactivate,
+/// `device_add_groups(trig->groups)` on activate.
+pub fn sync_trigger_attrs(dev: &Arc<dyn LedDevice>) {
+    let class = class_register("leds");
+    if let Some(kobj) = class.get_child(dev.name()) {
+        sync_attrs_on(&kobj, dev);
+    }
+}
+
+fn sync_attrs_on(kobj: &narf_filesystem::sysfs::Kobject, dev: &Arc<dyn LedDevice>) {
+    let wanted = crate::triggers::trigger_attrs(&dev.current_trigger());
+    for attr in crate::triggers::known_trigger_attrs() {
+        if !wanted.contains(&attr) && kobj.has_attr(attr) {
+            narf_filesystem::sysfs::kobject_remove_attr(kobj, attr);
+        }
+    }
+    for attr in wanted {
+        if kobj.has_attr(attr) {
+            continue;
+        }
+        let led_r = alloc::string::String::from(dev.name());
+        let led_w = led_r.clone();
+        kobject_add_writable_attr(
+            kobj,
+            attr,
+            move || {
+                let mut v = crate::triggers::trigger_param(&led_r, attr).unwrap_or_default();
+                v.push('\n');
+                v
+            },
+            move |buf| {
+                let s = core::str::from_utf8(buf).map_err(|_| FsError::InvalidData)?;
+                match crate::triggers::set_trigger_param(&led_w, attr, s) {
+                    Ok(()) => Ok(()),
+                    Err(-19) | Err(-2) => Err(FsError::NotFound),
+                    Err(_) => Err(FsError::InvalidData),
+                }
             },
         );
     }
@@ -667,4 +723,89 @@ pub mod tests {
         TestResult::Pass
     }
     kernel_test_in!("drivers/leds", smoke_led_dynamic_publication_on_unregister);
+
+    // ── smoke 12: trigger attributes follow the installed trigger ──
+    //
+    // Linux `led_trigger_set` adds the trigger's attribute group on
+    // activate and removes it on deactivate; a store reaches the
+    // trigger's per-LED value, the validator can refuse it, and a
+    // `brightness` write of 0 removes the trigger.
+
+    fn smoke_led_trigger_attrs_follow_trigger() -> TestResult {
+        reset();
+        crate::triggers::__reset_for_test();
+        let compute: crate::triggers::ModuleCompute = Arc::new(|led, max, _ticks| {
+            crate::triggers::with_trigger_param_by_id(led, "level", |v| v.parse().unwrap_or(0))
+                .unwrap_or(max)
+        });
+        let validate: crate::triggers::ModuleValidate =
+            Arc::new(|_attr, value| value.parse::<u32>().is_ok());
+        if crate::triggers::register_module_trigger_with_attrs(
+            "test-level",
+            &["level", "mode=fast"],
+            compute,
+            Some(validate),
+        )
+        .is_err()
+        {
+            reset();
+            return TestResult::Fail("test-level registration failed");
+        }
+        let led = Arc::new(SimpleLed::brightness_led("test::attrs"));
+        register_led(led.clone() as Arc<dyn LedDevice>);
+        let class = narf_filesystem::sysfs::class_register("leds");
+        let Some(kobj) = class.get_child("test::attrs") else {
+            reset();
+            return TestResult::Fail("kobj missing");
+        };
+        let fail = |msg| {
+            reset();
+            crate::triggers::__reset_for_test();
+            TestResult::Fail(msg)
+        };
+        if kobj.has_attr("level") {
+            return fail("trigger attribute published before its trigger was installed");
+        }
+        if !matches!(kobj.attr_store("trigger", b"test-level"), Some(Ok(()))) {
+            return fail("trigger store of a module trigger failed");
+        }
+        if !kobj.has_attr("level") || !kobj.has_attr("mode") {
+            return fail("trigger attributes not published on install");
+        }
+        if read_attr(&kobj, "mode").trim() != "fast" || read_attr(&kobj, "level").trim() != "" {
+            return fail("trigger attribute defaults did not read back");
+        }
+        if !matches!(kobj.attr_store("level", b"42\n"), Some(Ok(()))) {
+            return fail("trigger attribute store failed");
+        }
+        if read_attr(&kobj, "level").trim() != "42" {
+            return fail("trigger attribute did not read back");
+        }
+        if !matches!(kobj.attr_store("level", b"nope"), Some(Err(_))) {
+            return fail("validator did not refuse a bad value");
+        }
+        crate::triggers::tick();
+        if led.brightness() != 42 {
+            return fail("compute did not see the stored attribute");
+        }
+        // brightness 0 removes the trigger and its attribute group.
+        if !matches!(kobj.attr_store("brightness", b"0"), Some(Ok(()))) {
+            return fail("brightness 0 store failed");
+        }
+        if led.current_trigger() != crate::triggers::Trigger::None {
+            return fail("brightness 0 did not remove the trigger");
+        }
+        if kobj.has_attr("level") || kobj.has_attr("mode") {
+            return fail("trigger attributes survived the trigger's removal");
+        }
+        // Reinstalling starts from defaults (values were dropped).
+        let _ = kobj.attr_store("trigger", b"test-level");
+        if crate::triggers::trigger_param("test::attrs", "level").is_some() {
+            return fail("trigger attribute value survived a trigger change");
+        }
+        reset();
+        crate::triggers::__reset_for_test();
+        TestResult::Pass
+    }
+    kernel_test_in!("drivers/leds", smoke_led_trigger_attrs_follow_trigger);
 }

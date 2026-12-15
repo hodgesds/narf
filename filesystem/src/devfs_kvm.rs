@@ -499,7 +499,11 @@ impl KvmRegistry {
     fn create_vm(&mut self) -> (u32, VmHandle) {
         let id = self.next_vm_id;
         self.next_vm_id += 1;
-        let handle: VmHandle = Arc::new(SpinLock::new(Vm::new(id)));
+        let mut vm = Vm::new(id);
+        // Anchor the kvmclock at creation so KVM_GET_CLOCK
+        // before any SET ticks from here, as in Linux.
+        vm.clock.anchor(narf_time::monotonic_ns());
+        let handle: VmHandle = Arc::new(SpinLock::new(vm));
         self.vms.push((id, Arc::clone(&handle)));
         (id, handle)
     }
@@ -601,7 +605,7 @@ fn dispatch_routed(
             let handle = lookup_vm(registry, file.vm).ok_or(Errno::Einval)?;
             let bridge = bridge_handle(registry);
             let mut vm = lock_vm(&handle);
-            let result = vm.dispatch(cmd, arg, buf, pins);
+            let result = vm.dispatch_at(cmd, arg, buf, pins, narf_time::monotonic_ns());
             if cmd == KVM_CREATE_VCPU {
                 if let Ok(id) = result {
                     // Construct the real vendor backend on the
@@ -656,19 +660,54 @@ fn dispatch_routed(
                 // Unknown vCPU keeps dispatch's EINVAL,
                 // answered before checkout can mask it.
                 if vm.vcpu_mut(file.vcpu).is_none() {
-                    return vm.dispatch_vcpu(file.vcpu, cmd, arg, buf, &mut NoBackend, 0);
+                    return vm.dispatch_vcpu(
+                        file.vcpu,
+                        cmd,
+                        arg,
+                        buf,
+                        &mut NoBackend,
+                        narf_time::monotonic_ns(),
+                    );
                 }
                 match bridge.lock().checkout_run(file.vm, file.vcpu, cpu) {
                     Ok(Some(mut checked)) => {
-                        let result = vm.dispatch_vcpu(file.vcpu, cmd, arg, buf, &mut checked, 0);
+                        let result = vm.dispatch_vcpu(
+                            file.vcpu,
+                            cmd,
+                            arg,
+                            buf,
+                            &mut checked,
+                            narf_time::monotonic_ns(),
+                        );
                         bridge.lock().checkin_run(checked);
                         result
                     }
-                    Ok(None) => vm.dispatch_vcpu(file.vcpu, cmd, arg, buf, &mut NoBackend, 0),
-                    Err(e) => vm.dispatch_vcpu(file.vcpu, cmd, arg, buf, &mut RefusedBackend(e), 0),
+                    Ok(None) => vm.dispatch_vcpu(
+                        file.vcpu,
+                        cmd,
+                        arg,
+                        buf,
+                        &mut NoBackend,
+                        narf_time::monotonic_ns(),
+                    ),
+                    Err(e) => vm.dispatch_vcpu(
+                        file.vcpu,
+                        cmd,
+                        arg,
+                        buf,
+                        &mut RefusedBackend(e),
+                        narf_time::monotonic_ns(),
+                    ),
                 }
             } else {
-                vm.dispatch_vcpu(file.vcpu, cmd, arg, buf, &mut NoBackend, 0)
+                vm.dispatch_vcpu(
+                    file.vcpu,
+                    cmd,
+                    arg,
+                    buf,
+                    &mut NoBackend,
+                    narf_time::monotonic_ns(),
+                )
             }
         }
     }

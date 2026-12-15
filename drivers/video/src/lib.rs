@@ -75,7 +75,9 @@ pub mod ov05c10;
 mod tests;
 
 // ── USB Video Class (UVC) webcam driver ─────────────────────────────
-pub mod uvc;
+/// The UVC codec (descriptor parsing, control mapping, payload
+/// reassembly), split out so the loadable `uvcvideo.ko` links the same code.
+pub use narf_drivers_video_uvcvideo as uvc;
 
 mod uvc_tests;
 

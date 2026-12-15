@@ -38,17 +38,30 @@
 //! * **`memory.min` / `memory.low` — STORED, NOT ACTED ON.** These are
 //!   reclaim-protection knobs; with no reclaim path they are accepted
 //!   and echoed back but have no runtime effect.
-//! * **`memory.stat` — single honest bucket.** We can attribute charged
-//!   bytes to the cgroup but cannot (yet) distinguish anon vs file vs
-//!   kernel at the frame allocator, so the total lands in `anon` and
-//!   the categories we can't back are reported as `0` rather than
-//!   invented.
+//! * **`memory.stat` / `memory.numa_stat` — REAL page split.** The frame
+//!   records what kind of user page it is beside its cgroup id: anonymous
+//!   memory (`anon`), page cache (`file`) or tmpfs/shared-anonymous memory
+//!   (`file` and `shmem`, as in Linux), counted per NUMA node and moved with
+//!   a page that migrates between nodes. `kernel` is what else is charged
+//!   (the pid-keyed BPF-map and zswap-payload charges). With no per-cgroup
+//!   LRU aging every page reads as active. Keys NARF does not track per
+//!   cgroup (dirty/writeback, THP, slab, workingset, reclaim and fault
+//!   counters) read `0`, in Linux's order.
+//! * **`memory.events` / `memory.events.local` — Linux split.** An event
+//!   counts in `.local` of the cgroup it happened in and in `memory.events`
+//!   of that cgroup and every ancestor (`memcg_memory_event`). `oom_kill`
+//!   counts on the victim's own cgroup. `low` and `oom_group_kill` stay 0:
+//!   `memory.low` and `memory.oom.group` are not acted on.
 //! * **swap / zswap — accounting-only zero.** No swap/zswap accounting
-//!   seam exists in the allocator; `memory.swap.current` /
-//!   `memory.zswap.current` stay `0` and `memory.swap.max` /
-//!   `memory.zswap.max` store their limits without effect. (`zswap.*` is
-//!   present so systemd can read the knobs back rather than seeing
-//!   ENOENT.)
+//!   seam exists in the allocator; `memory.swap.current`,
+//!   `memory.swap.peak`, `memory.swap.events` and `memory.zswap.current`
+//!   stay `0` and `memory.swap.high`, `memory.swap.max` and
+//!   `memory.zswap.max` store their limits without effect. (They are
+//!   present so systemd and container runtimes can read the knobs back
+//!   rather than seeing ENOENT.)
+//! * **`memory.peak` — not resettable.** Linux 6.12 lets a writer reset the
+//!   peak for its own open file; cgroupfs files keep no per-open state, so
+//!   the file stays read-only.
 //!
 //! Linux ref: `mm/memcontrol.c`,
 //! `Documentation/admin-guide/cgroup-v2.rst` §"Memory".
@@ -61,6 +74,8 @@ use core::any::Any;
 use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 
 use narf_lib::sync::IrqSafeSpinLock;
+use narf_memory::frame::MAX_NUMA_NODES;
+use narf_memory::MemcgPageKind;
 
 use super::controller::{Controller, ControllerState};
 use crate::FsError;
@@ -75,13 +90,105 @@ const FILES: &[&str] = &[
     "memory.events",
     "memory.events.local",
     "memory.stat",
+    "memory.numa_stat",
     "memory.oom.group",
     "memory.reclaim",
     "memory.swap.current",
+    "memory.swap.high",
     "memory.swap.max",
+    "memory.swap.peak",
+    "memory.swap.events",
     "memory.zswap.current",
     "memory.zswap.max",
     "memory.zswap.writeback",
+];
+
+/// `memory.stat` keys between `shmem` and the LRU lists that NARF does not
+/// track per cgroup (Linux `memory_stats[]`).
+const STAT_ZERO_MID: &[&str] = &[
+    "zswap",
+    "zswapped",
+    "file_mapped",
+    "file_dirty",
+    "file_writeback",
+    "swapcached",
+    "anon_thp",
+    "file_thp",
+    "shmem_thp",
+];
+
+/// `memory.stat` keys after the LRU lists: untracked state, then the event
+/// counters Linux appends (`memcg_vm_event_stat`).
+const STAT_ZERO_TAIL: &[&str] = &[
+    "unevictable",
+    "slab_reclaimable",
+    "slab_unreclaimable",
+    "slab",
+    "hugetlb",
+    "workingset_refault_anon",
+    "workingset_refault_file",
+    "workingset_activate_anon",
+    "workingset_activate_file",
+    "workingset_restore_anon",
+    "workingset_restore_file",
+    "workingset_nodereclaim",
+    "pgdemote_kswapd",
+    "pgdemote_direct",
+    "pgdemote_khugepaged",
+    "pgpromote_success",
+    "pgscan",
+    "pgsteal",
+    "pgscan_kswapd",
+    "pgscan_direct",
+    "pgscan_khugepaged",
+    "pgsteal_kswapd",
+    "pgsteal_direct",
+    "pgsteal_khugepaged",
+    "pgfault",
+    "pgmajfault",
+    "pgrefill",
+    "pgactivate",
+    "pgdeactivate",
+    "pglazyfree",
+    "pglazyfreed",
+    "zswpin",
+    "zswpout",
+    "zswpwb",
+    "thp_fault_alloc",
+    "thp_collapse_alloc",
+    "thp_swpout",
+    "thp_swpout_fallback",
+];
+
+/// `memory.numa_stat` keys between `shmem` and the LRU lists (node-level
+/// entries of `memory_stats[]` only).
+const NUMA_ZERO_MID: &[&str] = &[
+    "file_mapped",
+    "file_dirty",
+    "file_writeback",
+    "swapcached",
+    "anon_thp",
+    "file_thp",
+    "shmem_thp",
+];
+
+/// `memory.numa_stat` keys after the LRU lists.
+const NUMA_ZERO_TAIL: &[&str] = &[
+    "unevictable",
+    "slab_reclaimable",
+    "slab_unreclaimable",
+    "hugetlb",
+    "workingset_refault_anon",
+    "workingset_refault_file",
+    "workingset_activate_anon",
+    "workingset_activate_file",
+    "workingset_restore_anon",
+    "workingset_restore_file",
+    "workingset_nodereclaim",
+    "pgdemote_kswapd",
+    "pgdemote_direct",
+    "pgdemote_khugepaged",
+    "pgpromote_success",
 ];
 
 /// Guards the one-time install of the allocator charge hook. Set the
@@ -284,6 +391,7 @@ fn ensure_hook_installed() {
             uncharge_page_hook,
             memcg_oom_hook,
         );
+        narf_memory::install_page_stat_hook(page_stat_hook);
         narf_scheduler::install_memory_pid_provider();
     }
 }
@@ -576,7 +684,7 @@ fn memcg_oom_hook(id: narf_memory::MemcgId, pid: u64) -> bool {
         .as_ref()
         .and_then(|s| s.as_any().downcast_ref::<MemoryState>())
     {
-        m.events_oom.fetch_add(1, Ordering::Relaxed);
+        m.memory_event(MemoryEvent::Oom);
     }
     let killed = members
         .as_deref()
@@ -587,12 +695,19 @@ fn memcg_oom_hook(id: narf_memory::MemcgId, pid: u64) -> bool {
                 .then(|| narf_memory::oom::request_oom_relief_in(&[pid]))
                 .flatten()
         });
-    if killed.is_some() {
-        if let Some(m) = state
-            .as_ref()
-            .and_then(|s| s.as_any().downcast_ref::<MemoryState>())
-        {
-            m.events_oom_kill.fetch_add(1, Ordering::Relaxed);
+    if let Some(victim) = killed {
+        // Linux counts `oom_kill` on the victim's own memory cgroup (and so on
+        // every ancestor up through the one that ran out). A victim that has
+        // already left every cgroup is counted where the OOM ran.
+        let mut victim_state = None;
+        super::with_existing_chain_states(victim, "memory", |s| {
+            if victim_state.is_none() {
+                victim_state = Some(s.clone());
+            }
+        });
+        let counted = victim_state.as_ref().or(state.as_ref());
+        if let Some(m) = counted.and_then(|s| s.as_any().downcast_ref::<MemoryState>()) {
+            m.memory_event(MemoryEvent::OomKill);
         }
     }
     killed.is_some()
@@ -621,21 +736,22 @@ impl Controller for MemoryController {
         ensure_hook_installed();
         let state: Arc<dyn ControllerState> = Arc::new(MemoryState {
             id: AtomicU32::new(0),
+            parent: parent.clone(),
             current: AtomicU64::new(0),
             peak: AtomicU64::new(0),
             swap_current: AtomicU64::new(0),
+            swap_peak: AtomicU64::new(0),
             zswap_current: AtomicU64::new(0),
             min: IrqSafeSpinLock::new(0),
             low: IrqSafeSpinLock::new(0),
             high: IrqSafeSpinLock::new(None),
             max: IrqSafeSpinLock::new(None),
+            swap_high: IrqSafeSpinLock::new(None),
             swap_max: IrqSafeSpinLock::new(None),
             zswap_max: IrqSafeSpinLock::new(None),
-            events_low: AtomicU64::new(0),
-            events_high: AtomicU64::new(0),
-            events_max: AtomicU64::new(0),
-            events_oom: AtomicU64::new(0),
-            events_oom_kill: AtomicU64::new(0),
+            events: [const { AtomicU64::new(0) }; MEMORY_EVENTS],
+            events_local: [const { AtomicU64::new(0) }; MEMORY_EVENTS],
+            pages: [const { [const { AtomicU64::new(0) }; PAGE_KINDS] }; MAX_NUMA_NODES],
             oom_group: AtomicBool::new(false),
             zswap_writeback: AtomicBool::new(true),
         });
@@ -648,11 +764,15 @@ impl Controller for MemoryController {
 pub struct MemoryState {
     /// This cgroup's `MemcgId` (0 = none: id table full, or released).
     id: AtomicU32,
+    /// The nearest ancestor's memory state; events propagate up through it.
+    parent: Option<Arc<dyn ControllerState>>,
     /// `memory.current` — live charged bytes for this level.
     current: AtomicU64,
     /// `memory.peak` — high-water mark of `current`.
     peak: AtomicU64,
     swap_current: AtomicU64,
+    /// `memory.swap.peak` — high-water mark of `swap_current`.
+    swap_peak: AtomicU64,
     /// `memory.zswap.current` — accounting-only (no zswap seam in the
     /// allocator), so this stays 0 like `swap_current`.
     zswap_current: AtomicU64,
@@ -661,22 +781,78 @@ pub struct MemoryState {
     /// `None` = "max".
     high: IrqSafeSpinLock<Option<u64>>,
     max: IrqSafeSpinLock<Option<u64>>,
+    /// `memory.swap.high` — stored; swap is not charged to cgroups yet.
+    swap_high: IrqSafeSpinLock<Option<u64>>,
     swap_max: IrqSafeSpinLock<Option<u64>>,
     /// `memory.zswap.max` — stored limit, accounting-only (no effect),
     /// mirroring `swap_max`. Present so systemd can read it back rather
     /// than seeing ENOENT and logging a spurious debug error.
     zswap_max: IrqSafeSpinLock<Option<u64>>,
     zswap_writeback: AtomicBool,
-    /// `memory.events` counters (this cgroup's own — i.e. `.local`).
-    events_low: AtomicU64,
-    events_high: AtomicU64,
-    events_max: AtomicU64,
-    events_oom: AtomicU64,
-    events_oom_kill: AtomicU64,
+    /// `memory.events` and `memory.swap.events`: this cgroup's events and
+    /// every descendant's (Linux `memory_events`).
+    events: [AtomicU64; MEMORY_EVENTS],
+    /// `memory.events.local`: this cgroup's own events only.
+    events_local: [AtomicU64; MEMORY_EVENTS],
+    /// Charged user-page bytes by node and [`MemcgPageKind`], this cgroup's
+    /// and every descendant's: `memory.stat` and `memory.numa_stat`.
+    pages: [[AtomicU64; PAGE_KINDS]; MAX_NUMA_NODES],
     /// `memory.oom.group` — kill the cgroup as a unit on OOM. systemd
     /// writes this for units with `OOMPolicy=kill`; NARF has no OOM
     /// killer, so the bit is stored + reported, never acted on.
     oom_group: AtomicBool,
+}
+
+/// Linux `enum memcg_memory_event`.
+#[derive(Clone, Copy, Debug)]
+#[repr(usize)]
+enum MemoryEvent {
+    Low,
+    High,
+    Max,
+    Oom,
+    OomKill,
+    OomGroupKill,
+    SwapHigh,
+    SwapMax,
+    SwapFail,
+}
+
+const MEMORY_EVENTS: usize = MemoryEvent::SwapFail as usize + 1;
+
+/// [`MemcgPageKind`] values, as indexes into `MemoryState::pages`.
+const PAGE_KINDS: usize = 3;
+
+fn kind_index(kind: MemcgPageKind) -> usize {
+    kind as usize
+}
+
+/// `narf_memory` page-statistics hook: a charged user page of `kind` on
+/// `node` came (`delta > 0`) or went for memory cgroup `id`. Walks the same
+/// id chain as `uncharge_page_hook`; allocation-free.
+fn page_stat_hook(id: narf_memory::MemcgId, node: usize, kind: MemcgPageKind, delta: i64) {
+    let Some(slots) = memcg_slots() else {
+        return;
+    };
+    let node = node.min(MAX_NUMA_NODES - 1);
+    let mut next = id;
+    for _ in 0..MEMCG_ID_MAX {
+        if next == 0 || next as usize > MEMCG_ID_MAX {
+            break;
+        }
+        let (state, parent) = {
+            let entry = slots[next as usize - 1].entry.lock();
+            match entry.as_ref() {
+                Some(e) => (e.state.clone(), e.parent),
+                None => break,
+            }
+        };
+        if let Some(m) = state.as_any().downcast_ref::<MemoryState>() {
+            m.add_pages(node, kind, delta);
+        }
+        drop(state);
+        next = parent;
+    }
 }
 
 fn max_line(v: &Option<u64>) -> String {
@@ -808,7 +984,7 @@ impl MemoryState {
         if let Some(high) = *self.high.lock() {
             if now > high {
                 // high is a throttle, not a wall: record only.
-                self.events_high.fetch_add(1, Ordering::Relaxed);
+                self.memory_event(MemoryEvent::High);
                 return now - high;
             }
         }
@@ -847,7 +1023,46 @@ impl MemoryState {
     /// `memory.max`. Only `max` advances: Linux's `oom` counter means OOM
     /// policy was considered, which this arbitrary-context hook forbids.
     fn note_max_event(&self) {
-        self.events_max.fetch_add(1, Ordering::Relaxed);
+        self.memory_event(MemoryEvent::Max);
+    }
+
+    /// Count `event` here (`memory.events.local`) and on this cgroup and
+    /// every ancestor (`memory.events`), as Linux `memcg_memory_event` does.
+    /// Allocation-free and lock-free.
+    fn memory_event(&self, event: MemoryEvent) {
+        let event = event as usize;
+        self.events_local[event].fetch_add(1, Ordering::Relaxed);
+        let mut level = Some(self);
+        while let Some(m) = level {
+            m.events[event].fetch_add(1, Ordering::Relaxed);
+            level = m
+                .parent
+                .as_ref()
+                .and_then(|p| p.as_any().downcast_ref::<MemoryState>());
+        }
+    }
+
+    fn add_pages(&self, node: usize, kind: MemcgPageKind, delta: i64) {
+        let counter = &self.pages[node][kind_index(kind)];
+        if delta >= 0 {
+            counter.fetch_add(delta as u64, Ordering::AcqRel);
+        } else {
+            let amount = delta.unsigned_abs();
+            let _ = counter.fetch_update(Ordering::AcqRel, Ordering::Acquire, |v| {
+                Some(v.saturating_sub(amount))
+            });
+        }
+    }
+
+    /// Charged user-page bytes of `kind` on `node`.
+    fn node_pages(&self, node: usize, kind: MemcgPageKind) -> u64 {
+        self.pages[node][kind_index(kind)].load(Ordering::Acquire)
+    }
+
+    fn total_pages(&self, kind: MemcgPageKind) -> u64 {
+        (0..MAX_NUMA_NODES)
+            .map(|node| self.node_pages(node, kind))
+            .sum()
     }
 
     /// Charge (`delta > 0`) or uncharge (`delta < 0`) this single level,
@@ -876,15 +1091,101 @@ impl MemoryState {
         }
     }
 
-    fn events_block(&self) -> String {
+    fn events_block(events: &[AtomicU64; MEMORY_EVENTS]) -> String {
+        let get = |event: MemoryEvent| events[event as usize].load(Ordering::Acquire);
         format!(
-            "low {}\nhigh {}\nmax {}\noom {}\noom_kill {}\noom_group_kill 0\n",
-            self.events_low.load(Ordering::Acquire),
-            self.events_high.load(Ordering::Acquire),
-            self.events_max.load(Ordering::Acquire),
-            self.events_oom.load(Ordering::Acquire),
-            self.events_oom_kill.load(Ordering::Acquire),
+            "low {}\nhigh {}\nmax {}\noom {}\noom_kill {}\noom_group_kill {}\n",
+            get(MemoryEvent::Low),
+            get(MemoryEvent::High),
+            get(MemoryEvent::Max),
+            get(MemoryEvent::Oom),
+            get(MemoryEvent::OomKill),
+            get(MemoryEvent::OomGroupKill),
         )
+    }
+
+    /// `memory.stat`, in Linux `memory_stats[]` order followed by its event
+    /// counters. Values NARF does not track per cgroup read 0.
+    fn stat_block(&self) -> String {
+        let anon = self.total_pages(MemcgPageKind::Anon);
+        let file_only = self.total_pages(MemcgPageKind::File);
+        let shmem = self.total_pages(MemcgPageKind::Shmem);
+        let file = file_only + shmem;
+        let current = self.current.load(Ordering::Acquire);
+        // What is charged but is not a user page: the pid-keyed charges (BPF
+        // maps, zswap payloads), which Linux charges as kernel memory.
+        let kernel = current.saturating_sub(anon + file);
+        let mut s = String::new();
+        let mut line = |key: &str, value: u64| {
+            s.push_str(key);
+            s.push(' ');
+            s.push_str(&format!("{value}\n"));
+        };
+        line("anon", anon);
+        line("file", file);
+        line("kernel", kernel);
+        for key in [
+            "kernel_stack",
+            "pagetables",
+            "sec_pagetables",
+            "percpu",
+            "sock",
+            "vmalloc",
+        ] {
+            line(key, 0);
+        }
+        line("shmem", shmem);
+        for key in STAT_ZERO_MID {
+            line(key, 0);
+        }
+        // No per-cgroup LRU aging: every charged page reads as active, so the
+        // working set (usage minus inactive_file) stays the usage. Shmem is
+        // swap-backed and sits on the anon lists, as in Linux.
+        line("inactive_anon", 0);
+        line("active_anon", anon + shmem);
+        line("inactive_file", 0);
+        line("active_file", file_only);
+        for key in STAT_ZERO_TAIL {
+            line(key, 0);
+        }
+        s
+    }
+
+    /// `memory.numa_stat`: each node-level `memory.stat` key, one ` N<nid>=`
+    /// value per memory node, in bytes.
+    fn numa_stat_block(&self) -> String {
+        let nodes = narf_memory::hugetlb::memory_nodes();
+        let online: Vec<usize> = (0..MAX_NUMA_NODES.min(64))
+            .filter(|nid| nodes & (1 << nid) != 0)
+            .collect();
+        let mut s = String::new();
+        let mut line = |key: &str, value: &dyn Fn(usize) -> u64| {
+            s.push_str(key);
+            for &nid in &online {
+                s.push_str(&format!(" N{nid}={}", value(nid)));
+            }
+            s.push('\n');
+        };
+        let anon = |nid| self.node_pages(nid, MemcgPageKind::Anon);
+        let file_only = |nid| self.node_pages(nid, MemcgPageKind::File);
+        let shmem = |nid| self.node_pages(nid, MemcgPageKind::Shmem);
+        line("anon", &anon);
+        line("file", &|nid| file_only(nid) + shmem(nid));
+        for key in ["kernel_stack", "pagetables", "sec_pagetables"] {
+            line(key, &|_| 0);
+        }
+        line("shmem", &shmem);
+        for key in NUMA_ZERO_MID {
+            line(key, &|_| 0);
+        }
+        line("inactive_anon", &|_| 0);
+        line("active_anon", &|nid| anon(nid) + shmem(nid));
+        line("inactive_file", &|_| 0);
+        line("active_file", &file_only);
+        for key in NUMA_ZERO_TAIL {
+            line(key, &|_| 0);
+        }
+        s
     }
 }
 
@@ -902,7 +1203,18 @@ impl ControllerState for MemoryState {
             "memory.high" => locked_max_line(&self.high),
             "memory.max" => locked_max_line(&self.max),
             "memory.swap.current" => format!("{}\n", self.swap_current.load(Ordering::Acquire)),
+            "memory.swap.high" => locked_max_line(&self.swap_high),
             "memory.swap.max" => locked_max_line(&self.swap_max),
+            "memory.swap.peak" => format!("{}\n", self.swap_peak.load(Ordering::Acquire)),
+            "memory.swap.events" => {
+                let get = |event: MemoryEvent| self.events[event as usize].load(Ordering::Acquire);
+                format!(
+                    "high {}\nmax {}\nfail {}\n",
+                    get(MemoryEvent::SwapHigh),
+                    get(MemoryEvent::SwapMax),
+                    get(MemoryEvent::SwapFail),
+                )
+            }
             "memory.oom.group" => format!("{}\n", u8::from(self.oom_group.load(Ordering::Acquire))),
             // memory.reclaim is write-only on Linux (0200); render
             // empty for a read that slips through.
@@ -915,15 +1227,10 @@ impl ControllerState for MemoryState {
                     u8::from(self.zswap_writeback.load(Ordering::Acquire))
                 )
             }
-            // We charge each level directly, so this cgroup's own
-            // counters ARE its local counters: events == events.local.
-            "memory.events" | "memory.events.local" => self.events_block(),
-            // Single honest bucket: charged bytes land in `anon`; the
-            // categories the frame allocator can't distinguish are 0.
-            "memory.stat" => format!(
-                "anon {}\nfile 0\nkernel 0\nslab 0\nsock 0\n",
-                self.current.load(Ordering::Acquire)
-            ),
+            "memory.events" => Self::events_block(&self.events),
+            "memory.events.local" => Self::events_block(&self.events_local),
+            "memory.stat" => self.stat_block(),
+            "memory.numa_stat" => self.numa_stat_block(),
             _ => String::new(),
         }
     }
@@ -944,6 +1251,10 @@ impl ControllerState for MemoryState {
             }
             "memory.max" => {
                 *self.max.lock() = parse_limit(buf)?;
+                Ok(())
+            }
+            "memory.swap.high" => {
+                *self.swap_high.lock() = parse_limit(buf)?;
                 Ok(())
             }
             "memory.swap.max" => {
@@ -1005,6 +1316,7 @@ impl ControllerState for MemoryState {
                 | "memory.low"
                 | "memory.high"
                 | "memory.max"
+                | "memory.swap.high"
                 | "memory.swap.max"
                 | "memory.oom.group"
                 | "memory.reclaim"

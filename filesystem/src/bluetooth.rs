@@ -876,10 +876,123 @@ pub fn publish_bt_channel_event() {
     f()
 }
 
+// ── BNEP (PAN) ────────────────────────────────────────────────────────────
+
+/// One BNEP session as `BNEPGETCONNINFO` reports it (`struct
+/// bnep_conninfo`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct BnepConnInfo {
+    pub flags: u32,
+    /// PAN service UUID of the local role.
+    pub role: u16,
+    /// `BT_CONNECTED` for a live session.
+    pub state: u16,
+    /// The peer's MAC (BD_ADDR, most significant octet first).
+    pub dst: [u8; 6],
+    /// The session's net device name.
+    pub device: alloc::string::String,
+}
+
+/// A `BNEPCONNADD` request with the L2CAP socket already resolved
+/// to its open channel.
+#[derive(Clone, Debug)]
+pub struct BnepAddRequest<'a> {
+    /// Controller index of the channel.
+    pub dev: u16,
+    /// ACL handle and our local CID of the channel.
+    pub handle: u16,
+    pub cid: u16,
+    /// Peer BD_ADDR in HCI (little-endian) order.
+    pub peer: [u8; 6],
+    pub role: u16,
+    pub flags: u32,
+    /// Requested interface name; empty for `bnep%d`.
+    pub device: &'a str,
+    /// Packets the socket received that userspace never read.
+    pub pending: Vec<Vec<u8>>,
+}
+
+/// Handlers return a positive Linux errno on failure.
+pub type BnepAddHandler = fn(BnepAddRequest<'_>) -> Result<alloc::string::String, i32>;
+pub type BnepDelHandler = fn(flags: u32, dst: [u8; 6]) -> Result<(), i32>;
+pub type BnepListHandler = fn() -> Vec<BnepConnInfo>;
+pub type BnepInfoHandler = fn(dst: [u8; 6]) -> Option<BnepConnInfo>;
+
+static BNEP_ADD: AtomicUsize = AtomicUsize::new(0);
+static BNEP_DEL: AtomicUsize = AtomicUsize::new(0);
+static BNEP_LIST: AtomicUsize = AtomicUsize::new(0);
+static BNEP_INFO: AtomicUsize = AtomicUsize::new(0);
+
+/// Install the BNEP session handlers (narf_bluetooth::bnep).
+pub fn install_bnep_handlers(
+    add: BnepAddHandler,
+    del: BnepDelHandler,
+    list: BnepListHandler,
+    info: BnepInfoHandler,
+) {
+    BNEP_ADD.store(add as usize, Ordering::Release);
+    BNEP_DEL.store(del as usize, Ordering::Release);
+    BNEP_LIST.store(list as usize, Ordering::Release);
+    BNEP_INFO.store(info as usize, Ordering::Release);
+}
+
+/// Whether a BNEP implementation is installed (`BTPROTO_BNEP`
+/// registered).
+pub fn bnep_available() -> bool {
+    BNEP_ADD.load(Ordering::Acquire) != 0
+}
+
+/// `EPROTONOSUPPORT` until a BNEP implementation is installed.
+const EPROTONOSUPPORT: i32 = 93;
+
+/// `BNEPCONNADD`. Returns the net device name.
+pub fn bnep_add(req: BnepAddRequest<'_>) -> Result<alloc::string::String, i32> {
+    let h = BNEP_ADD.load(Ordering::Acquire);
+    if h == 0 {
+        return Err(EPROTONOSUPPORT);
+    }
+    // SAFETY: only ever stored as `BnepAddHandler as usize`.
+    let f: BnepAddHandler = unsafe { core::mem::transmute::<usize, BnepAddHandler>(h) };
+    f(req)
+}
+
+/// `BNEPCONNDEL`.
+pub fn bnep_del(flags: u32, dst: [u8; 6]) -> Result<(), i32> {
+    let h = BNEP_DEL.load(Ordering::Acquire);
+    if h == 0 {
+        return Err(EPROTONOSUPPORT);
+    }
+    // SAFETY: only ever stored as `BnepDelHandler as usize`.
+    let f: BnepDelHandler = unsafe { core::mem::transmute::<usize, BnepDelHandler>(h) };
+    f(flags, dst)
+}
+
+/// `BNEPGETCONNLIST`: every session (empty when not installed).
+pub fn bnep_list() -> Vec<BnepConnInfo> {
+    let h = BNEP_LIST.load(Ordering::Acquire);
+    if h == 0 {
+        return Vec::new();
+    }
+    // SAFETY: only ever stored as `BnepListHandler as usize`.
+    let f: BnepListHandler = unsafe { core::mem::transmute::<usize, BnepListHandler>(h) };
+    f()
+}
+
+/// `BNEPGETCONNINFO`: the session to peer MAC `dst`.
+pub fn bnep_info(dst: [u8; 6]) -> Option<BnepConnInfo> {
+    let h = BNEP_INFO.load(Ordering::Acquire);
+    if h == 0 {
+        return None;
+    }
+    // SAFETY: only ever stored as `BnepInfoHandler as usize`.
+    let f: BnepInfoHandler = unsafe { core::mem::transmute::<usize, BnepInfoHandler>(h) };
+    f(dst)
+}
+
 // ── Test support ──────────────────────────────────────────────────────────
 
 /// Every provider slot above. A slot added to this module belongs here too.
-static PROVIDER_SLOTS: [&AtomicUsize; 35] = [
+static PROVIDER_SLOTS: [&AtomicUsize; 39] = [
     &MGMT_HANDLER,
     &HCI_SEND,
     &HCI_DRAIN,
@@ -915,6 +1028,10 @@ static PROVIDER_SLOTS: [&AtomicUsize; 35] = [
     &BT_TAKE_PENDING_SCO,
     &BT_PENDING_SCO,
     &BT_CHANNEL_EVENT_SINK,
+    &BNEP_ADD,
+    &BNEP_DEL,
+    &BNEP_LIST,
+    &BNEP_INFO,
 ];
 
 /// The providers installed in this broker, as a test that installs fakes
@@ -923,7 +1040,7 @@ static PROVIDER_SLOTS: [&AtomicUsize; 35] = [
 /// counts).
 #[doc(hidden)]
 #[derive(Clone, Copy, Debug)]
-pub struct ProviderSnapshot([usize; 35]);
+pub struct ProviderSnapshot([usize; 39]);
 
 /// Snapshot every provider slot (tests).
 #[doc(hidden)]

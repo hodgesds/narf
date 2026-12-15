@@ -25,6 +25,8 @@ narf-console         = { path = "../../console" }
 narf-scheduler       = { path = "../../scheduler" }
 narf-memory          = { path = "../../memory" }
 narf-time            = { path = "../../time" }
+# The UVC codec, shared with the loadable uvcvideo.ko; re-exported as `uvc`.
+narf-drivers-video-uvcvideo = { path = "uvcvideo" }
 
 [features]
 # The sysfs `/sys/class/video4linux/video<N>/` registration is always

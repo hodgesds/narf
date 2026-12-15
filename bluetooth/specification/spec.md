@@ -115,6 +115,17 @@ vendor-quirk paths also consult explicitly cited upstream Linux GPL sources.
   RFCOMM adapts. Public ETSI document; only the byte layout is
   consumed.
 
+### BNEP / PAN
+
+- **Bluetooth Network Encapsulation Protocol (BNEP) Specification,
+  version 1.0** — Bluetooth SIG. Public. §2.4 packet types and header
+  compression, §2.5 extension headers, §2.6–2.8 control packets (Setup
+  Connection, Filter Net Type, Filter Multi Addr) and their response
+  codes.
+- **Personal Area Networking Profile, version 1.0** — Bluetooth SIG.
+  PANU/NAP/GN service UUIDs (0x1115–0x1117).
+- **Bluetooth Assigned Numbers** — BNEP PSM 0x000F.
+
 ### HOGP (HID over GATT)
 
 - **HID over GATT Profile Specification, version 1.0** — Bluetooth SIG.
@@ -664,6 +675,14 @@ identity and complete firmware/protocol enable before generic HCI commands.
   accounting with top-up grants, K-frame → SDU reassembly with the
   2-byte length prefix, oversize/over-MPS/overrun → channel drop)
   and BR/EDR channels (SDP / RFCOMM session / generic staging).
+  BR/EDR channels configure both directions (Vol 3 Part A §4.4,
+  §6.1.1): the pump sends its own Configure Request (MTU 1691, the
+  BNEP minimum) on every channel, inbound or outbound, and answers
+  the peer's in Basic mode only (ERTM/streaming are countered with
+  Basic, MTU below 48 with 48, unknown options listed back). A
+  channel is open, socket-claimable and, for an outbound RFCOMM mux,
+  ready for its SABM only once both sides accepted; the peer's MTU
+  bounds generic sends (`TooBig` beyond it).
   Staged payloads drain via `pump::drain_channel_rx` /
   `pump::drain_rfcomm_rx`; socket/devfs consumer wiring is
   follow-up work, not part of this surface.
@@ -812,9 +831,40 @@ identity and complete firmware/protocol enable before generic HCI commands.
   ID 0xffff selects the unqualified NVM. MT792x OEM IDs route to WMT,
   where the controller register must identify supported silicon (MT7961,
   MT7922 or MT7925); an OEM label alone cannot select a blob.
+  Realtek follows Linux `btusb`/`btrtl`: every Bluetooth interface of
+  vendor 0x0bda and every `BTUSB_REALTEK` OEM row (`REALTEK_USB_IDS`)
+  routes to the Realtek loader, which picks the chip from the controller's
+  `RTL_CHIP_SUBVER`/`RTL_CHIP_REV` registers and Read Local Version (the USB
+  rows of `ic_id_table`), not from the USB ID. An unknown or already-patched
+  chip is retried once after the drop-firmware command 0xFC66 and then runs
+  without a download ("assuming no firmware upload needed"); a missing
+  firmware file, or a missing config on 8723D/8822B, fails the bind.
   The concrete endpoint/DFU
   implementation lives in `narf-drivers-bluetooth-btusb`; late USB discovery
   adopts its completed async bring-up through `register_ready_transport`.
+- **BNEP / PAN** (`bnep`): kernel BNEP sessions behind the Linux
+  `BNEPCONNADD` / `BNEPCONNDEL` / `BNEPGETCONNLIST` / `BNEPGETCONNINFO` /
+  `BNEPGETSUPPFEAT` ioctls on a `BTPROTO_BNEP` socket, as BlueZ's network
+  plugin drives them. `BNEPCONNADD` takes a connected classic L2CAP socket,
+  needs CAP_NET_ADMIN, and moves its channel into a session with one
+  Ethernet net device (`bnep%d` or the requested name) whose MAC is the
+  local BD_ADDR. Frames the stack transmits pass the peer's net type and
+  multicast filters (default net types IPv4..ARP, RARP..AARP, IPX..IPv6, as
+  Linux), are header-compressed against the two link addresses, queued (64
+  frames) and sent by the controller's pump while its outbound ACL backlog
+  is under 32 packets. Received packets are decompressed back to Ethernet
+  (extension headers walked, an 802.1Q tag stripped) and delivered to the
+  net stack; control packets are answered (unknown types get Command Not
+  Understood). With `BNEP_SETUP_RESPONSE` the kernel answers the peer's
+  Setup Connection Request once with success: a request still queued on the
+  socket is answered when the session first runs, and if userspace already
+  read it the success goes out then instead. Filter ranges are checked
+  against the BNEP spec (inverted range → 0x0002, more than 16 net type or
+  20 multicast ranges → 0x0003); multicast ranges are kept exact rather than
+  Linux's 64-bit hash. The session ends on `BNEPCONNDEL`, when the peer or
+  the link closes the channel, or when the controller goes away, and its net
+  device goes with it. The device does not yet push its own multicast list
+  to the peer (Linux `bnep_net_set_mc_list`).
 
 ### Out of scope (deliberate)
 - Bluetooth policy daemons. USB vendor firmware loaders (Intel, Realtek,

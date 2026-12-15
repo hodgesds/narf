@@ -30,6 +30,7 @@ extern crate narf_drivers_fs_exfat as _;
 extern crate narf_drivers_fs_ext2;
 extern crate narf_drivers_fs_fat;
 extern crate narf_drivers_fs_iso9660 as _;
+extern crate narf_drivers_fs_jffs2 as _;
 extern crate narf_drivers_fs_minix as _;
 extern crate narf_drivers_fs_squashfs;
 extern crate narf_drivers_fs_udf as _;
@@ -4037,6 +4038,18 @@ pub unsafe extern "C" fn _start_rust(raw: RawBootInfo) -> ! {
             narf_init::register(narf_init::Stage::Device, "brcmstb-pcie", || {
                 narf_bus::brcmstb::register_dt_driver();
                 let _ = narf_bus::brcmstb::probe_boot_dt();
+                narf_init::InitResult::Ok
+            });
+
+            // PCIe port services (#3828): register the `pcieport`
+            // class match (AER + native hot-plug MSI wiring for
+            // root/downstream ports) and install the hot-plug
+            // default dispatcher its ISR feeds, ahead of
+            // pci-probe-all below. Exact-match bridge drivers
+            // still win by specificity.
+            narf_init::register(narf_init::Stage::Device, "pcieport", || {
+                narf_bus::pcie_port::register_pci_driver();
+                let _ = narf_bus::hotplug::install_default_dispatcher();
                 narf_init::InitResult::Ok
             });
 

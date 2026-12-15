@@ -1540,6 +1540,40 @@ impl RtlNic {
         crate::features::eee_lpi_caps(self.mac_version.unwrap_or(0))
     }
 
+    /// Live EEE status for ethtool GEEE (Linux phylib
+    /// `genphy_c45_ethtool_get_eee` over the emulated AN MMD
+    /// registers): advertised from OCP_EEE_ADV (7.60), partner
+    /// from OCP_EEE_LPABLE (7.61), active/tx_lpi from the same
+    /// `eee_active` rule the link-up hook programs TX LPI with.
+    /// Pre-VER_40 parts have no OCP EEE window here and report
+    /// all-zero, matching `eee_caps` (EEE unsupported below
+    /// VER_34; VER_34..39 advertisement programming is the
+    /// gphy path's, not sampled here).
+    pub fn eee_status(&self) -> narf_net::nic::EeeStatus {
+        if self.ver() < 40 {
+            return narf_net::nic::EeeStatus::default();
+        }
+        let mut regs = crate::features::MmioRegs(&self.mmio);
+        // SAFETY: this controller owns BAR2.
+        let (adv, lp) = unsafe {
+            use crate::rtl8168::gphy;
+            (
+                gphy::ocp_read(&mut regs, gphy::OCP_EEE_ADV).unwrap_or(0),
+                gphy::ocp_read(&mut regs, gphy::OCP_EEE_LPABLE).unwrap_or(0),
+            )
+        };
+        let sample = r8169_link_sample(self.phy_status());
+        let full = sample.duplex == Some(narf_net::iface::LinkDuplex::Full);
+        let active = sample.carrier
+            && crate::rtl8168::gphy::eee_active(adv, lp, sample.speed_mbps.unwrap_or(0), full);
+        narf_net::nic::EeeStatus {
+            advertised: eee_modes_from_adv_word(adv),
+            partner: eee_modes_from_adv_word(lp),
+            active,
+            tx_lpi: active,
+        }
+    }
+
     /// Program Wake-on-LAN options (Linux's `__rtl8169_set_wol`
     /// shape, via `crate::features::apply_wol`). Config registers
     /// are unlocked for the sequence and re-locked after. On
@@ -2605,6 +2639,36 @@ impl narf_net::Interface for Rtl8168Nic {
     }
 }
 
+/// AN MMD EEE advertisement word (7.60/7.61, `features::EEE_ADV_*`)
+/// to native LINK_* modes for ethtool: 100TX -> LINK_100_FULL,
+/// 1000T -> LINK_1000_FULL. Higher speeds belong to the
+/// multi-gig families' own control surfaces, not r8169's.
+fn eee_modes_from_adv_word(word: u16) -> u32 {
+    let mut modes = 0;
+    if word & crate::features::EEE_ADV_100TX != 0 {
+        modes |= narf_net::nic::LINK_100_FULL;
+    }
+    if word & crate::features::EEE_ADV_1000T != 0 {
+        modes |= narf_net::nic::LINK_1000_FULL;
+    }
+    modes
+}
+
+/// EEE modes this chip can advertise, from its LPI caps
+/// (Linux `rtl8169_get_lpi_caps`): none below VER_34, so
+/// ethtool must not claim EEE there (the NicControl default
+/// would, from supported_link_modes alone).
+fn eee_supported_modes_for(caps: crate::features::EeeCaps) -> u32 {
+    let mut modes = 0;
+    if caps.fd_100 {
+        modes |= narf_net::nic::LINK_100_FULL;
+    }
+    if caps.fd_1000 {
+        modes |= narf_net::nic::LINK_1000_FULL;
+    }
+    modes
+}
+
 /// The ethtool limits r8169 honestly reports: one queue, fixed
 /// rings, gigabit link modes, WoL `WAKE_ANY`, no RSS/channels.
 fn r8169_ethtool_bounds() -> narf_net::nic::SettingsBounds {
@@ -2647,7 +2711,8 @@ fn wol_opts_from_ethtool(wolopts: u32) -> Option<crate::features::WolOpts> {
 /// honestly: `supported` is `WolOpts::ANY` (WAKE_PHY/UCAST/MCAST/
 /// BCAST/MAGIC, the set Linux reports), `wolopts` is the last
 /// programmed set. Everything else keeps the trait defaults
-/// (-EOPNOTSUPP): settings/EEE/stats surfaces are follow-ons, and
+/// (-EOPNOTSUPP): settings/stats surfaces are follow-ons, EEE
+/// status/supported modes are wired below, and
 /// runtime PM stays gated on Daniel's r8169 runtime-PM call.
 impl narf_net::nic::NicControl for RtlMtuControl {
     fn channels_supported(&self) -> bool {
@@ -2666,6 +2731,12 @@ impl narf_net::nic::NicControl for RtlMtuControl {
     }
     fn bounds(&self) -> narf_net::nic::SettingsBounds {
         r8169_ethtool_bounds()
+    }
+    fn eee_supported_modes(&self) -> u32 {
+        eee_supported_modes_for(self.controller.eee_caps())
+    }
+    fn eee_status(&self) -> Result<narf_net::nic::EeeStatus, i32> {
+        Ok(self.controller.eee_status())
     }
     fn wol(&self) -> Result<narf_net::nic::WolInfo, i32> {
         Ok(narf_net::nic::WolInfo {
@@ -2846,6 +2917,30 @@ mod tests {
         TestResult::Pass
     }
     kernel_test_in!("drivers/net/r8169", smoke_r8169_ethtool_wol_surface);
+
+    fn smoke_r8169_ethtool_eee_modes() -> TestResult {
+        use super::{eee_modes_from_adv_word, eee_supported_modes_for};
+        use crate::features::{eee_lpi_caps, EEE_ADV_1000T, EEE_ADV_100TX};
+        // 7.60/7.61 words -> native modes.
+        if eee_modes_from_adv_word(0) != 0
+            || eee_modes_from_adv_word(EEE_ADV_100TX) != narf_net::nic::LINK_100_FULL
+            || eee_modes_from_adv_word(EEE_ADV_100TX | EEE_ADV_1000T)
+                != narf_net::nic::LINK_100_FULL | narf_net::nic::LINK_1000_FULL
+        {
+            return TestResult::Fail("EEE adv word mode mapping wrong");
+        }
+        // Supported modes follow the MAC version: none pre-VER_34
+        // (and the VER_37/39 carve-outs), 100+1000 from VER_40.
+        if eee_supported_modes_for(eee_lpi_caps(17)) != 0
+            || eee_supported_modes_for(eee_lpi_caps(37)) != 0
+            || eee_supported_modes_for(eee_lpi_caps(40))
+                != narf_net::nic::LINK_100_FULL | narf_net::nic::LINK_1000_FULL
+        {
+            return TestResult::Fail("EEE supported modes by version wrong");
+        }
+        TestResult::Pass
+    }
+    kernel_test_in!("drivers/net/r8169", smoke_r8169_ethtool_eee_modes);
 
     fn smoke_r8169_tx_stall_detection() -> TestResult {
         let timeout = narf_time::ns_to_cycles(TX_TIMEOUT_NS);

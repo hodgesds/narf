@@ -188,6 +188,10 @@ pub struct TxSkbInfo {
     /// `skb_get_rx_queue`: the RX queue a forwarded frame was received on
     /// (`skb_record_rx_queue`), `None` when not recorded.
     pub rx_queue: Option<u16>,
+    /// `skb->tstamp` as Earliest Departure Time (monotonic ns): the
+    /// earliest time the `fq` qdisc may hand this frame to the driver.
+    /// 0 = no pacing delay. Other qdiscs ignore it, as in Linux.
+    pub edt_ns: u64,
 }
 
 /// `TC_PRIO_MAX`.
@@ -232,6 +236,10 @@ pub enum QdiscKind {
     /// per-flow CoDel AQM ([`crate::fq_codel`]). No `TCQ_F_CAN_BYPASS`:
     /// every frame is enqueued so it is classified and timestamped.
     FqCodel = 4,
+    /// `fq` (`sch_fq.c`): per-flow DRR queues honouring EDT pacing
+    /// ([`crate::fq`]). No `TCQ_F_CAN_BYPASS`: every frame is
+    /// enqueued so it is classified and its EDT checked.
+    Fq = 5,
 }
 
 impl QdiscKind {
@@ -241,6 +249,7 @@ impl QdiscKind {
             2 => Self::Noqueue,
             3 => Self::Noop,
             4 => Self::FqCodel,
+            5 => Self::Fq,
             _ => Self::PfifoFast,
         }
     }
@@ -252,6 +261,7 @@ impl QdiscKind {
             Self::Noqueue => "noqueue",
             Self::Noop => "noop",
             Self::FqCodel => "fq_codel",
+            Self::Fq => "fq",
         }
     }
 }
@@ -288,6 +298,8 @@ pub(crate) struct QdiscSkb {
     pub(crate) frame: crate::Frame,
     pub(crate) meta: crate::TxMeta,
     pub(crate) priority: u32,
+    /// `skb->tstamp` EDT (monotonic ns, 0 = due now); read by `fq`.
+    pub(crate) edt_ns: u64,
     /// `skb->protocol` for the taps.
     pub(crate) protocol: u16,
     /// The sending packet socket, skipped by its own tap (`skb_loop_sk`).
@@ -311,6 +323,9 @@ struct QdiscState {
     /// The `fq_codel` instance, allocated only while that qdisc is
     /// grafted (`fq_codel_init`'s flow table).
     fq: Option<Box<crate::fq_codel::FqCodelQueue<QdiscSkb>>>,
+    /// The `fq` pacing instance, allocated only while grafted
+    /// (`fq_init`'s flow table).
+    fq_pacing: Option<Box<crate::fq::FqQueue<QdiscSkb>>>,
     dev: Option<QdiscDev>,
 }
 
@@ -324,6 +339,9 @@ impl QdiscState {
             out.extend(band.drain(..));
         }
         if let Some(fq) = &mut self.fq {
+            out.extend(fq.take_all());
+        }
+        if let Some(fq) = &mut self.fq_pacing {
             out.extend(fq.take_all());
         }
         out
@@ -375,6 +393,15 @@ pub struct TxQueue {
     qdisc_sched: AtomicBool,
     qdisc_drops: AtomicU64,
     qdisc_requeues: AtomicU64,
+    /// `qstats.overlimits`: `fq` dequeues that found every flow
+    /// throttled by EDT.
+    qdisc_overlimits: AtomicU64,
+    /// `qdisc_watchdog` (`fq`): re-runs the qdisc at the next EDT.
+    /// Soft hrtimer on CLOCK_MONOTONIC, as Linux's
+    /// `qdisc_watchdog_init_clockid`. Cancelled when `fq` is grafted
+    /// away, the queue deactivated, and on drop, so the callback
+    /// never outlives the queue.
+    watchdog: narf_scheduler::narf_time::hrtimer::HrTimer,
     /// The attached qdisc's [`QdiscKind`], `tc` handle (0: the default one)
     /// and `pfifo` limit.
     qdisc_kind: core::sync::atomic::AtomicU8,
@@ -442,6 +469,12 @@ impl TxQueue {
             qdisc_sched: AtomicBool::new(false),
             qdisc_drops: AtomicU64::new(0),
             qdisc_requeues: AtomicU64::new(0),
+            qdisc_overlimits: AtomicU64::new(0),
+            watchdog: narf_scheduler::narf_time::hrtimer::HrTimer::new(
+                fq_watchdog_fn,
+                narf_scheduler::narf_time::hrtimer::ClockId::Monotonic,
+                narf_scheduler::narf_time::hrtimer::HrtimerMode::ABS_SOFT,
+            ),
             qdisc_kind: core::sync::atomic::AtomicU8::new(QdiscKind::PfifoFast as u8),
             qdisc_handle: AtomicU32::new(0),
             fifo_limit: AtomicU32::new(0),
@@ -696,6 +729,7 @@ impl TxQueue {
     /// `NET_XMIT_CN`), and what waited in it is dropped (`qdisc_reset`).
     pub fn deactivate(&self) {
         self.active.store(false, Ordering::SeqCst);
+        self.watchdog_cancel();
         self.qdisc_purge(None);
     }
     /// Driver / core: `dev_activate` (carrier back on an open device): the
@@ -754,6 +788,9 @@ impl TxQueue {
         if kind == QdiscKind::FqCodel {
             return self.fq_codel_enqueue(dev, queue, skb);
         }
+        if kind == QdiscKind::Fq {
+            return self.fq_enqueue(dev, queue, skb);
+        }
         // `pfifo_enqueue`: one FIFO (band 0) of `sch->limit` frames counted
         // with the requeued ones (`sch->q.qlen`).
         let (band, full) = match kind {
@@ -763,7 +800,7 @@ impl TxQueue {
             }
             QdiscKind::Pfifo => (0, Some(self.fifo_limit.load(Ordering::SeqCst))),
             // Handled above; unreachable here.
-            QdiscKind::FqCodel | QdiscKind::Noqueue | QdiscKind::Noop => {
+            QdiscKind::FqCodel | QdiscKind::Fq | QdiscKind::Noqueue | QdiscKind::Noop => {
                 self.qdisc_drops.fetch_add(1, Ordering::Relaxed);
                 return Err(skb);
             }
@@ -853,6 +890,96 @@ impl TxQueue {
         }
     }
 
+    /// `fq_enqueue`: classify by flow hash (`skb_get_hash`, symmetric
+    /// as in `sch_fq.c`) and queue with the frame's EDT. At `limit` /
+    /// `flow_limit` / beyond the horizon the frame comes back
+    /// (`qdisc_drop`, `NET_XMIT_DROP`).
+    #[allow(clippy::result_large_err)]
+    fn fq_enqueue(
+        &self,
+        dev: &crate::iface::NetIfaceSnapshot,
+        queue: u16,
+        skb: QdiscSkb,
+    ) -> Result<(), QdiscSkb> {
+        let payload = skb.frame.payload();
+        let ethertype = if payload.len() >= 14 {
+            u16::from_be_bytes([payload[12], payload[13]])
+        } else {
+            0
+        };
+        let hash = crate::rps::skb_get_hash_symmetric(payload, 14, ethertype);
+        let len = skb.frame.len();
+        let (priority, edt_ns) = (skb.priority, skb.edt_ns);
+        let now_ns = narf_scheduler::narf_time::monotonic_ns();
+        let result = {
+            let mut state = self.qdisc.lock();
+            Self::note_dev(&mut state, dev, queue);
+            match &mut state.fq_pacing {
+                Some(fq) => fq.enqueue(hash, priority, len, edt_ns, now_ns, skb),
+                // Kind says fq but no instance (graft race): drop
+                // rather than queue into nothing.
+                None => Err(skb),
+            }
+        };
+        match result {
+            Ok(()) => {
+                self.qlen.fetch_add(1, Ordering::SeqCst);
+                self.backlog.fetch_add(u64::from(len), Ordering::Relaxed);
+                Ok(())
+            }
+            Err(skb) => {
+                self.qdisc_drops.fetch_add(1, Ordering::Relaxed);
+                Err(skb)
+            }
+        }
+    }
+
+    /// The grafted `fq`'s parameters, when that is the kind.
+    pub fn qdisc_fq_params(&self) -> Option<crate::fq::FqParams> {
+        self.qdisc.lock().fq_pacing.as_ref().map(|fq| fq.params())
+    }
+    /// The grafted `fq`'s xstats inputs: counters, `(active,
+    /// throttled)` flow counts and the next EDT delay in ns
+    /// (`time_next_delayed_flow`, 0 when nothing is delayed).
+    pub fn qdisc_fq_stats(&self) -> Option<(crate::fq::FqStats, u32, u32, i64)> {
+        let now_ns = narf_scheduler::narf_time::monotonic_ns();
+        self.qdisc.lock().fq_pacing.as_ref().map(|fq| {
+            let (active, throttled) = fq.flow_counts(now_ns);
+            let delay = fq
+                .next_edt(now_ns)
+                .map_or(0, |e| e.saturating_sub(now_ns) as i64);
+            (fq.stats(), active, throttled, delay)
+        })
+    }
+    /// `fq_change` on the grafted instance.
+    pub(crate) fn qdisc_fq_set_params(&self, params: crate::fq::FqParams) {
+        if let Some(fq) = &mut self.qdisc.lock().fq_pacing {
+            fq.set_params(params);
+        }
+    }
+
+    /// `qdisc_watchdog_schedule_ns`: arm the watchdog for `edt_ns`
+    /// (with the qdisc's timer slack), so a throttled `fq` is re-run
+    /// when its next packet comes due even if nothing else transmits.
+    fn watchdog_schedule(&self, edt_ns: u64, slack_ns: u32) {
+        use narf_scheduler::narf_time::hrtimer::{hrtimer_start_range_ns, HrtimerMode};
+        // SAFETY: the timer lives in this `TxQueue`, which is not
+        // freed while armed: graft-away, deactivate and drop cancel
+        // it, and the callback only upgrades the queue's weak self
+        // reference. It never moves (the queue is `Arc`-allocated).
+        unsafe {
+            hrtimer_start_range_ns(
+                &self.watchdog,
+                edt_ns,
+                u64::from(slack_ns),
+                HrtimerMode::ABS_SOFT,
+            );
+        }
+    }
+    fn watchdog_cancel(&self) {
+        narf_scheduler::narf_time::hrtimer::hrtimer_try_to_cancel(&self.watchdog);
+    }
+
     /// The attached qdisc's kind.
     pub fn qdisc_kind(&self) -> QdiscKind {
         QdiscKind::from_u8(self.qdisc_kind.load(Ordering::SeqCst))
@@ -874,7 +1001,7 @@ impl TxQueue {
             backlog: self.backlog.load(Ordering::Relaxed),
             drops: self.qdisc_drops(),
             requeues: self.qdisc_requeues(),
-            overlimits: 0,
+            overlimits: self.qdisc_overlimits.load(Ordering::Relaxed),
         }
     }
     /// `qdisc_bstats_update`: a frame left the qdisc (bypass or dequeue).
@@ -893,9 +1020,11 @@ impl TxQueue {
         handle: u32,
         limit: u32,
     ) {
+        self.watchdog_cancel();
         self.qdisc_purge(dev);
         self.qdisc_drops.store(0, Ordering::Relaxed);
         self.qdisc_requeues.store(0, Ordering::Relaxed);
+        self.qdisc_overlimits.store(0, Ordering::Relaxed);
         self.bstats_bytes.store(0, Ordering::Relaxed);
         self.bstats_packets.store(0, Ordering::Relaxed);
         self.backlog.store(0, Ordering::Relaxed);
@@ -905,6 +1034,10 @@ impl TxQueue {
         if kind != QdiscKind::FqCodel {
             // `fq_codel_destroy`: the flow table goes with the qdisc.
             self.qdisc.lock().fq = None;
+        }
+        if kind != QdiscKind::Fq {
+            // `fq_destroy`: likewise.
+            self.qdisc.lock().fq_pacing = None;
         }
     }
     /// [`Self::qdisc_graft`] for `fq_codel`: allocate the flow table
@@ -927,6 +1060,40 @@ impl TxQueue {
                 .map(|fq| fq.take_all())
                 .unwrap_or_default();
             state.fq = Some(Box::new(crate::fq_codel::FqCodelQueue::new(params)));
+            stale
+        };
+        if !stale.is_empty() {
+            let bytes: u64 = stale.iter().map(|d| u64::from(d.frame.len())).sum();
+            self.qlen.fetch_sub(stale.len() as u32, Ordering::SeqCst);
+            self.backlog.fetch_sub(bytes, Ordering::Relaxed);
+            self.qdisc_drops
+                .fetch_add(stale.len() as u64, Ordering::Relaxed);
+            for d in stale {
+                match dev {
+                    Some(dev) => dev.tx_return(d.frame),
+                    None => drop(d),
+                }
+            }
+        }
+    }
+
+    /// [`Self::qdisc_graft`] for `fq`: allocate the flow table
+    /// (`fq_init`) with `params` and graft it.
+    pub(crate) fn qdisc_graft_fq(
+        &self,
+        dev: Option<&crate::iface::NetIfaceSnapshot>,
+        handle: u32,
+        params: crate::fq::FqParams,
+    ) {
+        self.qdisc_graft(dev, QdiscKind::Fq, handle, params.limit);
+        let stale = {
+            let mut state = self.qdisc.lock();
+            let stale = state
+                .fq_pacing
+                .as_mut()
+                .map(|fq| fq.take_all())
+                .unwrap_or_default();
+            state.fq_pacing = Some(Box::new(crate::fq::FqQueue::new(params)));
             stale
         };
         if !stale.is_empty() {
@@ -994,6 +1161,7 @@ impl TxQueue {
             QdiscKind::FqCodel => {
                 self.qdisc_graft_fq_codel(dev, 0, crate::fq_codel::FqCodelParams::default())
             }
+            QdiscKind::Fq => self.qdisc_graft_fq(dev, 0, crate::fq::FqParams::default()),
             QdiscKind::Pfifo => self.qdisc_graft(dev, kind, 0, tx_queue_len),
             _ => self.qdisc_graft(dev, QdiscKind::PfifoFast, 0, 0),
         }
@@ -1297,6 +1465,27 @@ impl TxQueue {
             self.bstats_update(skb.frame.len());
             return Some(skb);
         }
+        if self.qdisc_kind() == QdiscKind::Fq {
+            let now_ns = narf_scheduler::narf_time::monotonic_ns();
+            let fq = state.fq_pacing.as_mut()?;
+            let slack_ns = fq.params().timer_slack_ns;
+            let out = fq.dequeue(now_ns);
+            if let Some(edt_ns) = out.next_edt_ns {
+                // `fq_dequeue` throttled: arm the watchdog for the
+                // next EDT. Arming while holding the qdisc lock is
+                // safe: the callback only schedules a run.
+                self.watchdog_schedule(edt_ns, slack_ns);
+                if out.pkt.is_none() {
+                    self.qdisc_overlimits.fetch_add(1, Ordering::Relaxed);
+                }
+            }
+            let skb = out.pkt?;
+            self.qlen.fetch_sub(1, Ordering::SeqCst);
+            self.backlog
+                .fetch_sub(u64::from(skb.frame.len()), Ordering::Relaxed);
+            self.bstats_update(skb.frame.len());
+            return Some(skb);
+        }
         self.pfifo_fast_dequeue(state)
     }
 
@@ -1388,6 +1577,33 @@ impl TxQueue {
     pub(crate) fn waiter_count(&self) -> usize {
         self.lists.lock().waiters.len()
     }
+}
+
+impl Drop for TxQueue {
+    fn drop(&mut self) {
+        // The watchdog callback dereferences this queue; it must not
+        // be armed (or running) once the queue is freed.
+        narf_scheduler::narf_time::hrtimer::hrtimer_cancel(&self.watchdog);
+    }
+}
+
+/// `qdisc_watchdog` expiry (`fq`): schedule the qdisc run that
+/// releases packets whose EDT has come due.
+fn fq_watchdog_fn(
+    timer: &narf_scheduler::narf_time::hrtimer::HrTimer,
+) -> narf_scheduler::narf_time::hrtimer::HrtimerRestart {
+    // SAFETY: `watchdog` is a field of the `Arc`-allocated `TxQueue`
+    // and the timer is cancelled before that queue is freed
+    // (graft-away, deactivate, drop), so stepping back to the queue
+    // is valid while the callback runs.
+    let queue = unsafe {
+        &*((timer as *const _ as *const u8).sub(core::mem::offset_of!(TxQueue, watchdog))
+            as *const TxQueue)
+    };
+    if let Some(me) = queue.me.upgrade() {
+        me.netif_schedule();
+    }
+    narf_scheduler::narf_time::hrtimer::HrtimerRestart::NoRestart
 }
 
 /// `net_hotdata.dev_tx_weight`: `weight_p` (64) × `dev_weight_tx_bias` (1),
@@ -1775,13 +1991,41 @@ impl Drop for TxCharge {
 /// `tcp_update_pacing_rate`'s: 200% of `cwnd / srtt` in slow start, 120%
 /// after, and unlimited before the first RTT sample.
 pub fn tsq_limit(segment: u32, cwnd: u32, ssthresh: u32, srtt_us: u64, cap: u32) -> u32 {
+    let rate = pacing_rate(cwnd, ssthresh, srtt_us, u64::MAX);
+    (u64::from(segment) * 2).max(rate >> 10).min(u64::from(cap)) as u32
+}
+
+/// `tcp_update_pacing_rate`: the connection's pacing rate in bytes/s,
+/// 200% of `cwnd / srtt` in slow start and 120% after, unlimited
+/// (`u64::MAX`) before the first RTT sample, and never above
+/// `max_pacing_rate` (`SO_MAX_PACING_RATE`, `sk_max_pacing_rate`).
+/// This is the rate EDT stamps are spaced by; a future BBR would set
+/// it from its bottleneck-bandwidth estimate instead of cwnd/srtt.
+pub fn pacing_rate(cwnd: u32, ssthresh: u32, srtt_us: u64, max_pacing_rate: u64) -> u64 {
     let ratio: u64 = if cwnd < ssthresh / 2 { 200 } else { 120 };
     let rate = if srtt_us == 0 {
         u64::MAX
     } else {
         (u64::from(cwnd) * ratio / 100).saturating_mul(1_000_000) / srtt_us
     };
-    (u64::from(segment) * 2).max(rate >> 10).min(u64::from(cap)) as u32
+    rate.min(max_pacing_rate)
+}
+
+/// Stamp one segment's EDT (`tcp_set_skb_tstamp` + the
+/// `tcp_wstamp_ns` advance): the segment may leave at
+/// `max(now, wstamp)`, and `wstamp` then advances by the segment's
+/// transmission time at `rate`. An unlimited rate stamps `now` and
+/// leaves no debt, so an idle or unpaced flow is never delayed.
+/// Returns the EDT to carry in [`TxSkbInfo::edt_ns`].
+pub fn edt_stamp(wstamp_ns: &mut u64, now_ns: u64, len: u32, rate: u64) -> u64 {
+    if rate == u64::MAX || rate == 0 {
+        *wstamp_ns = now_ns;
+        return now_ns;
+    }
+    let edt = (*wstamp_ns).max(now_ns);
+    let tx_ns = (u64::from(len) * 1_000_000_000).div_ceil(rate);
+    *wstamp_ns = edt.saturating_add(tx_ns);
+    edt
 }
 
 /// Counts of transmit conditions that should not last, for `ethtool -S`.
@@ -2087,6 +2331,32 @@ mod tests {
         TestResult::Pass
     }
     kernel_test_in!("net/txq", tsq_limit_follows_linux_rule);
+
+    /// `tcp_update_pacing_rate` + EDT stamping: slow start paces at
+    /// 200% of cwnd/srtt, congestion avoidance at 120%,
+    /// `SO_MAX_PACING_RATE` caps it, no RTT sample is unlimited, and
+    /// consecutive stamps are spaced by len/rate from the first.
+    fn pacing_rate_and_edt_stamp_follow_linux() -> TestResult {
+        // cwnd 146000, srtt 10 ms: 14.6 MB/s; slow start doubles it.
+        kt_assert_eq!(pacing_rate(146_000, u32::MAX, 10_000, u64::MAX), 29_200_000);
+        kt_assert_eq!(pacing_rate(146_000, 146_000, 10_000, u64::MAX), 17_520_000);
+        kt_assert_eq!(pacing_rate(146_000, u32::MAX, 10_000, 1_000_000), 1_000_000);
+        kt_assert_eq!(pacing_rate(146_000, u32::MAX, 0, u64::MAX), u64::MAX);
+        // 1500 bytes at 1.5 MB/s is 1 ms of transmission time.
+        let mut wstamp = 0;
+        kt_assert_eq!(edt_stamp(&mut wstamp, 5_000, 1_500, 1_500_000), 5_000);
+        kt_assert_eq!(edt_stamp(&mut wstamp, 5_100, 1_500, 1_500_000), 1_005_000);
+        kt_assert_eq!(edt_stamp(&mut wstamp, 5_200, 1_500, 1_500_000), 2_005_000);
+        // After an idle gap the stamp is now again, no debt carried.
+        kt_assert_eq!(
+            edt_stamp(&mut wstamp, 10_000_000, 1_500, 1_500_000),
+            10_000_000
+        );
+        // Unlimited: always now.
+        kt_assert_eq!(edt_stamp(&mut wstamp, 42, 65_536, u64::MAX), 42);
+        TestResult::Pass
+    }
+    kernel_test_in!("net/txq", pacing_rate_and_edt_stamp_follow_linux);
 }
 
 #[cfg(any(test, feature = "kernel-test"))]

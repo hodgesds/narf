@@ -24,6 +24,7 @@ narf-console      = { path = "../console" }
 narf-drivers      = { path = "../drivers" }
 narf-drivers-serial = { path = "../drivers/serial" }
 narf-filesystem   = { path = "../filesystem" }
+narf-net          = { path = "../net" }
 narf-scheduler    = { path = "../scheduler" }
 narf-time         = { path = "../time" }
 narf-init         = { path = "../init" }

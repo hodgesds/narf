@@ -86,6 +86,7 @@ pub mod pcie;
 pub mod pcie_aer;
 pub mod pcie_aer_stats;
 pub mod pcie_dpc;
+pub mod pcie_port;
 pub mod pcie_recovery;
 pub mod pm_qos;
 pub mod registry;

@@ -251,6 +251,84 @@ pub fn sanitize(
     }
 }
 
+/// Sanitize operation status (SSTAT bits 2:0 of the Sanitize
+/// Status log page, LID 0x81). Values match Linux
+/// `include/linux/nvme.h` (`NVME_SANITIZE_STATUS_*`); anything
+/// else is a reserved value the controller should not report,
+/// kept raw rather than guessed at.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum SanitizeStatus {
+    /// 0: the NVM subsystem has never been sanitized.
+    NeverSanitized,
+    /// 1: a sanitize operation is in progress.
+    InProgress,
+    /// 2: the most recent sanitize completed successfully.
+    CompletedSuccess,
+    /// 3: the most recent sanitize completed with failure.
+    CompletedFailed,
+    /// Reserved status value, reported verbatim.
+    Reserved(u16),
+}
+
+/// Decoded Sanitize Status log page (LID 0x81, 512 bytes).
+/// Layout matches Linux `struct nvme_sanitize_log_page`
+/// (include/linux/nvme.h): SPROG/SSTAT (le16 each), SCDW10,
+/// then the estimated-time fields (seconds; 0 = not reported,
+/// 0xFFFF_FFFF = no estimate) for block erase, overwrite,
+/// crypto erase, and the no-deallocate variants.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub struct SanitizeStatusLog {
+    /// SPROG: sanitize progress, 0..=65535 (65535 = complete /
+    /// no progress information, per the base spec).
+    pub progress: u16,
+    /// SSTAT bits 2:0 decoded.
+    pub status: SanitizeStatus,
+    /// SSTAT raw, for the bits this decode does not name.
+    pub sstat_raw: u16,
+    /// SCDW10: CDW10 of the most recent Sanitize command.
+    pub sanitize_cdw10: u32,
+    /// ETBE: estimated time for block erase, seconds.
+    pub est_block_erase_s: u32,
+    /// ETO: estimated time for overwrite, seconds.
+    pub est_overwrite_s: u32,
+    /// ETC: estimated time for crypto erase, seconds.
+    pub est_crypto_erase_s: u32,
+    /// ETEND: estimated time for block erase with No-Deallocate.
+    pub est_block_erase_no_dealloc_s: u32,
+    /// ETCE: estimated time for crypto erase with No-Deallocate.
+    pub est_crypto_erase_no_dealloc_s: u32,
+}
+
+impl SanitizeStatusLog {
+    /// Decode the first 28 bytes; `None` on a short buffer —
+    /// a truncated log must not read as "never sanitized".
+    pub fn decode(buf: &[u8]) -> Option<Self> {
+        if buf.len() < 28 {
+            return None;
+        }
+        let le16 = |o: usize| u16::from_le_bytes([buf[o], buf[o + 1]]);
+        let le32 = |o: usize| u32::from_le_bytes([buf[o], buf[o + 1], buf[o + 2], buf[o + 3]]);
+        let sstat_raw = le16(2);
+        Some(Self {
+            progress: le16(0),
+            status: match sstat_raw & 0x07 {
+                0 => SanitizeStatus::NeverSanitized,
+                1 => SanitizeStatus::InProgress,
+                2 => SanitizeStatus::CompletedSuccess,
+                3 => SanitizeStatus::CompletedFailed,
+                other => SanitizeStatus::Reserved(other),
+            },
+            sstat_raw,
+            sanitize_cdw10: le32(4),
+            est_block_erase_s: le32(8),
+            est_overwrite_s: le32(12),
+            est_crypto_erase_s: le32(16),
+            est_block_erase_no_dealloc_s: le32(20),
+            est_crypto_erase_no_dealloc_s: le32(24),
+        })
+    }
+}
+
 /// Get Log Page (§5.16). `numd` is "number of dwords - 1" (so a 512
 /// byte SMART/Health log requests numd = 127).
 pub fn get_log_page(
@@ -280,6 +358,15 @@ pub fn get_log_page(
 /// 512-byte payload (`numd = 127`).
 pub fn get_smart_log(cid: u16, prp1: u64) -> AdminSqe {
     get_log_page(cid, 0xFFFF_FFFF, LID_SMART_HEALTH, 127, prp1, 0)
+}
+
+/// Convenience: Sanitize Status log (LID 0x81) for the
+/// controller, 512-byte payload (`numd = 127`). Decode with
+/// [`SanitizeStatusLog::decode`]. Issuing sanitize itself stays
+/// gated on the execute/quiesce slice (tracker #3752 remainder
+/// 3); this is the status read that slice will poll.
+pub fn get_sanitize_status_log(cid: u16, prp1: u64) -> AdminSqe {
+    get_log_page(cid, 0xFFFF_FFFF, LID_SANITIZE_STATUS, 127, prp1, 0)
 }
 
 /// Set Features — Boot Partition Write Protection Configuration

@@ -2,17 +2,21 @@
 // SPDX-FileCopyrightText: NARF contributors
 // Linux kernel credits: see LICENSES.md.
 
-//! USB Video Class (UVC) webcam driver.
+//! USB Video Class (UVC) codec: the hardware-free half of the webcam driver.
 //!
-//! Implements the full UVC bring-up pipeline from USB class 0x0E device
-//! detection through descriptor parsing, probe/commit negotiation, isochronous
-//! transfer scheduling, and frame reassembly.
+//! Descriptor parsing, control mapping, payload reassembly and pixel-format
+//! helpers, with no kernel dependency. Two drivers link it: the built-in UVC
+//! driver (through `narf-drivers-video`, which re-exports this crate as
+//! `narf_drivers_video::uvc`) and the loadable `uvcvideo.ko`
+//! (`narf-drivers-video-uvcvideo`), which runs against the module KABI and so
+//! may not depend on any kernel crate.
 //!
 //! ## Module structure
 //!
 //! - [`descriptor`] — VC/VS class-specific descriptor parsing (VC_HEADER,
 //!   INPUT/OUTPUT_TERMINAL, PROCESSING_UNIT, EXTENSION_UNIT, VS_FORMAT_*,
 //!   VS_FRAME_*).
+//! - [`commit`] — the VS PROBE/COMMIT payload (26- and 34-byte forms).
 //! - [`control`] — UVC class request codes (GET_CUR/SET_CUR/…) and
 //!   probe/commit payload encoding (26-byte and 34-byte variants).
 //! - [`streaming`] — VS descriptor blob walker; produces `StreamFormat`
@@ -22,6 +26,8 @@
 //! - [`payload`] — UVC payload header decoder (BFH byte) and frame
 //!   reassembler (FID/EOF state machine).
 //! - [`xfer`] — Isochronous transfer depth scheduler + bulk fallback.
+//! - [`negotiate`] — format, frame and alternate-setting selection for
+//!   STREAMON, shared by both drivers.
 //! - [`format`] — Pixel-format decoders (YUYV→RGBA, NV12→RGBA, MJPEG
 //!   passthrough).
 //!
@@ -32,13 +38,62 @@
 //! - Linux GPL reference: `drivers/media/usb/uvc/` — consulted for
 //!   algorithm structure after the 2026-05-20 GPL-2.0-or-later relicense.
 
+//! ## Builds
+//!
+//! * `builtin` (default): the codec only. The built-in driver lives in
+//!   `narf-drivers-usb` (`uvc`) and is registered by the USB attach
+//!   cascade, so [`register`] does nothing here.
+//! * `module`: `cargo narf build build-module --package
+//!   narf-drivers-video-uvcvideo --no-default-features --features module`
+//!   builds `uvcvideo.ko`, a working camera driver over the `narf_usb_*`
+//!   datapath exports that publishes `/dev/video<N>` (see `module_probe`).
+
+#![cfg_attr(not(test), no_std)]
+#![forbid(unsafe_op_in_unsafe_fn)]
+#![deny(missing_debug_implementations)]
+
+extern crate alloc;
+
+use narf_driver_macros::narf_driver;
+
+pub mod commit;
 pub mod control;
 pub mod descriptor;
 pub mod format;
+pub mod negotiate;
 pub mod payload;
 pub mod probe;
 pub mod streaming;
 pub mod xfer;
+
+#[cfg(feature = "module")]
+mod module_probe;
+
+narf_driver! {
+    name: "uvcvideo",
+    module: {
+        version: "0.1.0",
+        license: "GPL-2.0-or-later",
+        author: "narf",
+        description: "USB Video Class (UVC) webcam",
+        target_domain: "input",
+        required_caps: "BusDevice:Write",
+    },
+    register: do_register => i32,
+    exit: module_probe::exit,
+}
+
+/// Built-in: the USB attach cascade binds cameras (`narf-drivers-usb`).
+#[cfg(feature = "builtin")]
+fn do_register() -> i32 {
+    0
+}
+
+/// Module: register the Video Class interface match.
+#[cfg(feature = "module")]
+fn do_register() -> i32 {
+    module_probe::register()
+}
 
 // Re-export the most commonly used types.
 pub use descriptor::{

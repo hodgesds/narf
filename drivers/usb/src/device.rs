@@ -358,6 +358,40 @@ impl USBDevice {
             .map_err(UsbError::from_xhci)
     }
 
+    /// Begin one isochronous-IN TD of `length` bytes on `dci`, the
+    /// isochronous counterpart of [`begin_bulk_in`](Self::begin_bulk_in).
+    /// Up to the xHCI isoch pipeline depth may be in flight per endpoint;
+    /// poll each receipt until it is terminal, or stop it with
+    /// [`stop_isoch`](Self::stop_isoch).
+    pub fn begin_isoch_in(&self, dci: u8, length: usize) -> Result<BulkToken, UsbError> {
+        self.controller
+            .begin_isoch_in(self.slot_id, dci, self.generation, length)
+            .map_err(UsbError::from_xhci)
+    }
+
+    /// Poll one isochronous-IN receipt without waiting: `Ok(None)` while
+    /// the TD is still posted, `Ok(Some(n))` once `n` bytes landed in `out`.
+    pub fn poll_isoch_in(
+        &self,
+        token: &BulkToken,
+        out: &mut [u8],
+    ) -> Result<Option<usize>, UsbError> {
+        self.validate_bulk_token(token)?;
+        self.controller
+            .poll_isoch_in(token, out)
+            .map_err(UsbError::from_xhci)
+    }
+
+    /// Stop one posted isochronous receipt (Stop Endpoint + Set TR
+    /// Dequeue). Same fail-closed rule as [`stop_bulk`](Self::stop_bulk).
+    pub async fn stop_isoch(&self, token: &BulkToken) -> Result<(), UsbError> {
+        self.validate_bulk_token(token)?;
+        self.controller
+            .stop_isoch(token)
+            .await
+            .map_err(UsbError::from_xhci)
+    }
+
     /// Compatibility bulk-OUT wait. Timeout/error leaves the endpoint busy;
     /// caller buffers may be released because the host owns the staged copy.
     pub async fn bulk_out(&self, dci: u8, data: &[u8]) -> Result<usize, UsbError> {

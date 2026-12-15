@@ -17,6 +17,7 @@ narf-capabilities = { path = "../../capabilities" }
 narf-memory       = { path = "../../memory" }
 narf-io           = { path = "../../io" }
 narf-arch         = { path = "../../arch" }
+narf-boot         = { path = "../../boot" }
 narf-bus          = { path = "../../bus" }
 narf-interrupts   = { path = "../../interrupts" }
 narf-init         = { path = "../../init" }

@@ -13304,7 +13304,9 @@ fn do_clone3(ctx: &mut dyn TrapContext, ca: CloneArgs, legacy: bool, requested_t
     #[cfg(feature = "cgroup")]
     if flags & CLONE_INTO_CGROUP == 0 {
         let task = current_task_id();
-        if !narf_filesystem::cgroupfs::can_fork(task_to_pid_raw(task).unwrap_or(task), task) {
+        let tgid = task_to_pid_raw(task).unwrap_or(task);
+        let tid = task_to_linux_tid_raw(task).unwrap_or(tgid);
+        if !narf_filesystem::cgroupfs::can_fork(tgid, tid) {
             ctx.set_return(errno_ret(EAGAIN));
             return;
         }
@@ -13899,9 +13901,12 @@ fn do_clone3(ctx: &mut dyn TrapContext, ca: CloneArgs, legacy: bool, requested_t
         #[cfg(feature = "cgroup")]
         if !clone_into_cgroup_placed {
             // cgroup membership is keyed by ProcessId — look the parent up by
-            // its ProcessId, not the raw TaskId (see sys_fork).
-            narf_filesystem::cgroupfs::fork_inherit(
-                task_to_pid_raw(parent_pid).unwrap_or(parent_pid),
+            // its ProcessId, not the raw TaskId (see sys_fork). The child
+            // starts in the cloning THREAD's cgroup, which may be threaded.
+            let parent_tgid = task_to_pid_raw(parent_pid).unwrap_or(parent_pid);
+            narf_filesystem::cgroupfs::fork_inherit_thread(
+                task_to_linux_tid_raw(parent_pid).unwrap_or(parent_tgid),
+                parent_tgid,
                 child_visible_pid,
             );
         }

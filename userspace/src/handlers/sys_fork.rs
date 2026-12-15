@@ -122,7 +122,9 @@ fn do_fork(ctx: &mut dyn TrapContext, vfork: bool) {
     #[cfg(feature = "cgroup")]
     {
         let task = current_task_id();
-        if !narf_filesystem::cgroupfs::can_fork(task_to_pid_raw(task).unwrap_or(task), task) {
+        let tgid = task_to_pid_raw(task).unwrap_or(task);
+        let tid = task_to_linux_tid_raw(task).unwrap_or(tgid);
+        if !narf_filesystem::cgroupfs::can_fork(tgid, tid) {
             ctx.set_return(errno_ret(EAGAIN));
             return;
         }
@@ -425,11 +427,18 @@ fn do_fork(ctx: &mut dyn TrapContext, vfork: bool) {
     // ProcessId — passing the raw TaskId missed every parent's cgroup and
     // dumped forked children into the ROOT cgroup, so systemd never saw a
     // service's subprocesses in its unit cgroup (project_pidns_flow_model).
+    //
+    // Linux copies the forking THREAD's css_set, so a fork from a thread
+    // placed in a threaded cgroup starts the child there.
     #[cfg(feature = "cgroup")]
-    narf_filesystem::cgroupfs::fork_inherit(
-        task_to_pid_raw(parent_pid).unwrap_or(parent_pid),
-        child_pid.raw(),
-    );
+    {
+        let parent_tgid = task_to_pid_raw(parent_pid).unwrap_or(parent_pid);
+        narf_filesystem::cgroupfs::fork_inherit_thread(
+            task_to_linux_tid_raw(parent_pid).unwrap_or(parent_tgid),
+            parent_tgid,
+            child_pid.raw(),
+        );
+    }
     // Inherit the parent's cgroup-namespace root (if any).
     #[cfg(all(feature = "cgroup", feature = "container"))]
     narf_filesystem::cgroupfs::fork_inherit_ns(parent_pid, child_pid.raw());

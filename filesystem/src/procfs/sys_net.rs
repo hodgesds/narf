@@ -96,7 +96,7 @@ static BPF_JIT_KALLSYMS: AtomicU32 = AtomicU32::new(0);
 // `net/core/default_qdisc` lives in `narf_lib::sysctl::core`: procfs
 // writes the name, `net/src/txq.rs` grafts it on default queues at
 // activation. Only implemented qdiscs (`pfifo_fast`, `pfifo`,
-// `fq_codel`) are accepted; anything else (`fq`, `cake`, ...) is
+// `fq_codel`, `fq`) are accepted; anything else (`cake`, ...) is
 // rejected rather than stored-and-ignored, mirroring Linux's
 // `proc_do_default_qdisc` (`net/core/sysctl_net_core.c`), which only
 // accepts a registered qdisc name.
@@ -979,10 +979,18 @@ fn smoke_default_qdisc_honours_fq_codel_and_rejects_unimplemented() -> TestResul
             if core::str::from_utf8(&v).unwrap_or("").trim() != "fq_codel" {
                 return TestResult::Fail("fq_codel did not read back");
             }
+            // `fq` (EDT pacing) is implemented too and reads back.
+            if f.write(b"fq\n").is_err() {
+                return TestResult::Fail("fq write was rejected");
+            }
+            let v = f.read();
+            if core::str::from_utf8(&v).unwrap_or("").trim() != "fq" {
+                return TestResult::Fail("fq did not read back");
+            }
             // Unimplemented names still fail rather than store-and-ignore,
             // and leave the stored value untouched.
-            if !matches!(f.write(b"fq\n"), Err(FsError::InvalidData)) {
-                return TestResult::Fail("fq write was accepted");
+            if !matches!(f.write(b"cake\n"), Err(FsError::InvalidData)) {
+                return TestResult::Fail("cake write was accepted");
             }
             if f.write(b"pfifo\n").is_err() {
                 return TestResult::Fail("pfifo write was rejected");

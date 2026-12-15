@@ -4887,6 +4887,70 @@ kernel_test_in!(
     smoke_xhci_translates_usb2_periodic_endpoint_schedule
 );
 
+fn smoke_xhci_ss_companion_burst_mult_esit() -> TestResult {
+    use crate::xhci::{
+        endpoint_context_params_ss, EndpointConfig, EndpointKind, PortSpeed, SsCompanion,
+    };
+    // SS isoch IN, 1024 B packets, companion: bMaxBurst=3,
+    // Mult=2 (3 transactions/burst), wBytesPerInterval=12288
+    // (= 1024 * 4 * 3, the ceiling).
+    let ep = EndpointConfig {
+        ep_addr: 0x81,
+        max_packet: 1024,
+        kind: EndpointKind::IsochIn,
+        interval: 1,
+    };
+    let Some(companion) = SsCompanion::parse(&[6, 0x30, 3, 2, 0x00, 0x30]) else {
+        return TestResult::Fail("valid SS companion refused");
+    };
+    let Some(params) = endpoint_context_params_ss(PortSpeed::Super, ep, companion) else {
+        return TestResult::Fail("valid SS isoch endpoint rejected");
+    };
+    if params.max_burst != 3
+        || params.mult != 2
+        || params.max_esit_payload != 12288
+        || params.error_count != 0
+    {
+        return TestResult::Fail("SS companion translation wrong");
+    }
+    // Wrong descriptor type / oversized burst / short buffer.
+    if SsCompanion::parse(&[6, 0x05, 3, 2, 0, 0x30]).is_some()
+        || SsCompanion::parse(&[6, 0x30, 16, 2, 0, 0x30]).is_some()
+        || SsCompanion::parse(&[6, 0x30, 3]).is_some()
+    {
+        return TestResult::Fail("invalid SS companion accepted");
+    }
+    // Periodic with no wBytesPerInterval, or claiming more
+    // than packet*(burst+1)*(mult+1), and non-SS speed refuse.
+    let zero_esit = SsCompanion {
+        bytes_per_interval: 0,
+        ..companion
+    };
+    let over_esit = SsCompanion {
+        bytes_per_interval: 12289,
+        ..companion
+    };
+    if endpoint_context_params_ss(PortSpeed::Super, ep, zero_esit).is_some()
+        || endpoint_context_params_ss(PortSpeed::Super, ep, over_esit).is_some()
+        || endpoint_context_params_ss(PortSpeed::High, ep, companion).is_some()
+    {
+        return TestResult::Fail("invalid SS periodic params accepted");
+    }
+    // SS bulk: burst applies, Mult/ESIT stay 0.
+    let bulk = EndpointConfig {
+        kind: EndpointKind::BulkIn,
+        ..ep
+    };
+    let Some(params) = endpoint_context_params_ss(PortSpeed::SuperPlus, bulk, companion) else {
+        return TestResult::Fail("valid SS bulk endpoint rejected");
+    };
+    if params.max_burst != 3 || params.mult != 0 || params.max_esit_payload != 0 {
+        return TestResult::Fail("SS bulk companion translation wrong");
+    }
+    TestResult::Pass
+}
+kernel_test_in!("drivers/usb/xhci", smoke_xhci_ss_companion_burst_mult_esit);
+
 // ── Bring-up replication: input chain failure modes ───────────────
 //
 // These tests reproduce the failure modes we've hit on real

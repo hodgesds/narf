@@ -4,12 +4,16 @@
 
 //! Crypto hardware driver crate.
 //!
-//! Exports the `amd_ccp` module which implements the CCP v5 queue engine,
-//! AES-128/192/256 (CBC/ECB/CTR/XTS/GCM) and SHA-1/224/256/384/512
-//! for Renoir and Phoenix HawkPoint1 targets, and the
-//! `bcm2711_rng200` module: the BCM2711 (Pi 4) iProc RNG200
-//! hardware RNG, registered as a provider but deliberately not
-//! yet wired into the CSPRNG seed ladder (see its module docs).
+//! - `amd_ccp`: CCP v5 register map, command descriptors and the RSA
+//!   and ECC descriptor builders.
+//! - `ccp`: the CCP v5 PCI driver. It brings up one command queue
+//!   and registers AES (ECB/CBC/CTR) and SHA-1/224/256/384/512 with
+//!   the crypto API at offload priority, and its passthrough engine
+//!   as a memcpy channel in the DMA engine (Linux `ccp-crypto` and
+//!   `ccp-dmaengine`).
+//! - `bcm2711_rng200`: the BCM2711 (Pi 4) iProc RNG200
+//!   hardware RNG, registered as a provider but deliberately not
+//!   yet wired into the CSPRNG seed ladder (see its module docs).
 
 #![no_std]
 #![forbid(unsafe_op_in_unsafe_fn)]
@@ -19,6 +23,11 @@ extern crate alloc;
 
 pub mod amd_ccp;
 pub mod bcm2711_rng200;
+pub mod ccp;
+#[cfg(feature = "kernel-test")]
+pub mod ccp_model;
+#[cfg(feature = "kernel-test")]
+mod ccp_tests;
 
 /// Register this crate's Stage::Subsys initcalls. Frame calls
 /// this next to the watchdog crate; the RNG200 DT match binds at
@@ -28,6 +37,10 @@ pub fn register_initcalls() {
     use narf_init::{InitResult, Stage};
     narf_init::register(Stage::Subsys, "rng200-bcm2711", || {
         bcm2711_rng200::register_dt_driver();
+        InitResult::Ok
+    });
+    narf_init::register(Stage::Subsys, "amd-ccp", || {
+        ccp::register_pci_driver();
         InitResult::Ok
     });
 }

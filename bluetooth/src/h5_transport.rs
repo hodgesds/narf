@@ -418,6 +418,12 @@ impl H5Transport {
                 Pl011BytePort::from_info(info).map(|p| Arc::new(p) as Arc<dyn BytePort>)
             }
             UartFamily::Uart8250 => Some(Arc::new(Uart8250BytePort::from_info(info))),
+            // The mini-UART's divisor/line control are not
+            // the 8250's; no byte port rebuilds it yet, so
+            // H5 refuses the entry rather than misprogram
+            // it. The bound port is reachable polled via
+            // `bcm2835_aux_uart::port()`.
+            UartFamily::Bcm2835Aux => None,
         }
     }
 

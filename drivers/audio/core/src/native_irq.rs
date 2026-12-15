@@ -124,6 +124,25 @@ impl Route {
         cap: &Cap<BusDeviceCap, Write>,
         state: Arc<State>,
     ) -> Option<Self> {
+        Self::new_with_msi(device, cap, state, true)
+    }
+
+    /// [`Self::new`] without MSI/MSI-X: INTx or polling only
+    /// (Linux `AZX_DCAPS_NO_MSI`, the NVIDIA HDA preset).
+    pub fn new_no_msi(
+        device: &BusDevice,
+        cap: &Cap<BusDeviceCap, Write>,
+        state: Arc<State>,
+    ) -> Option<Self> {
+        Self::new_with_msi(device, cap, state, false)
+    }
+
+    fn new_with_msi(
+        device: &BusDevice,
+        cap: &Cap<BusDeviceCap, Write>,
+        state: Arc<State>,
+        allow_msi: bool,
+    ) -> Option<Self> {
         let v = vector::alloc().ok()?;
         dispatch::install_handler_named(v, "native-audio", Arc::as_ptr(&state) as u64, handler);
         let mut route = Self {
@@ -143,7 +162,7 @@ impl Route {
         if !narf_interrupts::msi_target_reachable(target) {
             return None;
         }
-        if matches!(route.state.kind, Kind::Hda) {
+        if allow_msi && matches!(route.state.kind, Kind::Hda) {
             if let Ok(mut table) = narf_bus::enable_msix(cap, device) {
                 // SAFETY: exclusively claimed capability, handler installed.
                 unsafe {

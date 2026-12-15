@@ -22,7 +22,7 @@
 //! the CM enforces: a domain starts at [`SOFTWARE_CM_LEVEL`], so
 //! PCIe tunnels are held until the device router is authorized
 //! through [`authorize_device`] (the call the sysfs `authorized`
-//! write will make once filesystem publication lands), and
+//! write makes, `sysfs::publish_domain`), and
 //! `tunnel::reconcile` / tunnel activation / suspend-resume replay
 //! all consult [`admits_tunnel`] before programming a PCIe path.
 //! DisplayPort and USB tunnels are never gated, as in Linux.

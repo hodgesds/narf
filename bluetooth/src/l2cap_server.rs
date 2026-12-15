@@ -38,10 +38,14 @@
 //!   peer protocol violation: the channel is dropped (the pump
 //!   sends a Disconnection Request). The violation is never staged
 //!   as data.
-//! - BR/EDR data is routed regardless of the `configured` flag: the
-//!   flag records that the peer completed configuration, but staged
-//!   data is harmless and strict gating would drop data from peers
-//!   that send early.
+//! - BR/EDR channels configure both directions (§4.4, §6.1.1): the
+//!   pump sends its own Configure Request (MTU [`BREDR_LOCAL_MTU`])
+//!   on every channel and answers the peer's. A channel is open, and
+//!   socket-claimable, only once both sides accepted. Inbound data is
+//!   still routed before that: staged data is harmless and strict
+//!   gating would drop data from peers that send early.
+//!
+//! [`BREDR_LOCAL_MTU`]: crate::l2cap::BREDR_LOCAL_MTU
 
 use alloc::vec::Vec;
 
@@ -333,8 +337,17 @@ pub struct BrEdrChannel {
     pub peer_cid: u16,
     pub psm: u16,
     pub service: ChannelService,
-    /// True once the peer's Configure Request was accepted.
+    /// True once the peer's Configure Request was accepted (our
+    /// sending direction is configured).
     pub configured: bool,
+    /// Identifier of our own outstanding Configure Request, if any.
+    pub out_ident: Option<u8>,
+    /// True once the peer accepted our Configure Request (our
+    /// receiving direction is configured).
+    pub out_done: bool,
+    /// The peer's receive MTU: the largest SDU we may send. The
+    /// BR/EDR default applies until the peer's request names one.
+    pub peer_mtu: u16,
 }
 
 impl BrEdrChannel {
@@ -350,7 +363,16 @@ impl BrEdrChannel {
             psm,
             service,
             configured: false,
+            out_ident: None,
+            out_done: false,
+            peer_mtu: crate::l2cap::BREDR_DEFAULT_MTU,
         }
+    }
+
+    /// Both directions configured (§6.1.1): the channel is OPEN and
+    /// may carry data.
+    pub fn is_open(&self) -> bool {
+        self.configured && self.out_done
     }
 }
 

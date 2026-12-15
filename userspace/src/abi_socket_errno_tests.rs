@@ -298,9 +298,9 @@ fn smoke_abi_socket_errno_bluetooth_hci() -> TestResult {
         if sys(Syscall::SocketOpen, a2(AF_BLUETOOTH, SOCK_RAW, 99)) != Some(EINVAL) {
             return Err("AF_BLUETOOTH proto >= BT_MAX_PROTO must be EINVAL");
         }
-        // In-range but unregistered protocol → EPROTONOSUPPORT. L2CAP (0) is
-        // registered now and takes SOCK_RAW, so probe BTPROTO_BNEP (4).
-        if sys(Syscall::SocketOpen, a2(AF_BLUETOOTH, SOCK_RAW, 4)) != Some(EPROTONOSUPPORT) {
+        // In-range but unregistered protocol → EPROTONOSUPPORT. L2CAP (0) and
+        // BNEP (4) are registered and take SOCK_RAW, so probe BTPROTO_CMTP (5).
+        if sys(Syscall::SocketOpen, a2(AF_BLUETOOTH, SOCK_RAW, 5)) != Some(EPROTONOSUPPORT) {
             return Err("unimplemented BT protocol must be EPROTONOSUPPORT");
         }
         // bind(sockaddr_hci{dev=HCI_DEV_NONE, channel=CONTROL}) — the mgmt
@@ -327,6 +327,99 @@ fn smoke_abi_socket_errno_bluetooth_hci() -> TestResult {
 kernel_test_in!(
     "syscall_abi/socket_errno",
     smoke_abi_socket_errno_bluetooth_hci
+);
+
+/// BTPROTO_BNEP socket and its ioctls (`bnep_sock_create` /
+/// `bnep_sock_ioctl`): argument and descriptor checks that need no
+/// Bluetooth peer.
+fn smoke_abi_socket_errno_bluetooth_bnep() -> TestResult {
+    const BTPROTO_BNEP: u64 = 4;
+    const BNEPCONNADD: u64 = 0x4004_42c8;
+    const BNEPCONNDEL: u64 = 0x4004_42c9;
+    const BNEPGETCONNLIST: u64 = 0x8004_42d2;
+    const BNEPGETCONNINFO: u64 = 0x8004_42d3;
+    const BNEPGETSUPPFEAT: u64 = 0x8004_42d4;
+    const ENOENT_: i64 = -2;
+    const EBADF_: i64 = -9;
+    const EINVAL_: i64 = -22;
+    const EBADFD_: i64 = -77;
+    const EOPNOTSUPP_: i64 = -95;
+    with_setup(|| {
+        if !narf_filesystem::bluetooth::bnep_available() {
+            // No Bluetooth stack in this image: BNEP is unregistered.
+            if sys(
+                Syscall::SocketOpen,
+                a2(AF_BLUETOOTH, SOCK_RAW, BTPROTO_BNEP),
+            ) != Some(EPROTONOSUPPORT)
+            {
+                return Err("BNEP without a stack must be EPROTONOSUPPORT");
+            }
+            return Ok(());
+        }
+        if sys(
+            Syscall::SocketOpen,
+            a2(AF_BLUETOOTH, SOCK_STREAM, BTPROTO_BNEP),
+        ) != Some(ESOCKTNOSUPPORT)
+        {
+            return Err("BNEP takes only SOCK_RAW");
+        }
+        let fd = open(AF_BLUETOOTH, SOCK_RAW, BTPROTO_BNEP)?;
+        let hci = open(AF_BLUETOOTH, SOCK_RAW, BTPROTO_HCI)?;
+        let ioctl = |cmd: u64, arg: *mut u8| sys(Syscall::Ioctl, a2(fd, cmd, arg as u64));
+        let mut feat = [0u8; 4];
+        if ioctl(BNEPGETSUPPFEAT, feat.as_mut_ptr()) != Some(0) || u32::from_ne_bytes(feat) != 1 {
+            return Err("BNEPGETSUPPFEAT must report BNEP_SETUP_RESPONSE");
+        }
+        let mut list = [0u8; 16];
+        if ioctl(BNEPGETCONNLIST, list.as_mut_ptr()) != Some(EINVAL_) {
+            return Err("BNEPGETCONNLIST with cnum 0 must be EINVAL");
+        }
+        let mut info = [0u8; 32];
+        info[8..14].copy_from_slice(&[0x02, 0xBE, 0xEF, 0x00, 0x00, 0x01]);
+        if ioctl(BNEPGETCONNINFO, info.as_mut_ptr()) != Some(ENOENT_) {
+            return Err("BNEPGETCONNINFO for an unknown peer must be ENOENT");
+        }
+        let mut del = [0u8; 12];
+        del[0] = 1;
+        del[4..10].copy_from_slice(&[0x02, 0xBE, 0xEF, 0x00, 0x00, 0x01]);
+        if ioctl(BNEPCONNDEL, del.as_mut_ptr()) != Some(EINVAL_) {
+            return Err("BNEPCONNDEL with flags must be EINVAL");
+        }
+        del[0] = 0;
+        if ioctl(BNEPCONNDEL, del.as_mut_ptr()) != Some(ENOENT_) {
+            return Err("BNEPCONNDEL for an unknown peer must be ENOENT");
+        }
+        // BNEPCONNADD wants a connected classic L2CAP socket.
+        let mut add = [0u8; 28];
+        add[0..4].copy_from_slice(&(hci as i32).to_ne_bytes());
+        if ioctl(BNEPCONNADD, add.as_mut_ptr()) != Some(EBADFD_) {
+            return Err("BNEPCONNADD with a non-L2CAP socket must be EBADFD");
+        }
+        add[0..4].copy_from_slice(&4096i32.to_ne_bytes());
+        if ioctl(BNEPCONNADD, add.as_mut_ptr()) != Some(EBADF_) {
+            return Err("BNEPCONNADD with a closed descriptor must be EBADF");
+        }
+        // The socket itself carries no data path.
+        let mut addr = [0u8; 8];
+        addr[0..2].copy_from_slice(&(AF_BLUETOOTH as u16).to_ne_bytes());
+        if bind(fd, &addr) != Some(EOPNOTSUPP_) {
+            return Err("bind on a BNEP socket must be EOPNOTSUPP");
+        }
+        // Adding and deleting sessions needs CAP_NET_ADMIN.
+        crate::handlers::__test_set_caps(FAKE_TASK, 0, 0);
+        if ioctl(BNEPCONNADD, add.as_mut_ptr()) != Some(EPERM)
+            || ioctl(BNEPCONNDEL, del.as_mut_ptr()) != Some(EPERM)
+        {
+            return Err("BNEPCONNADD/DEL without CAP_NET_ADMIN must be EPERM");
+        }
+        close(fd);
+        close(hci);
+        Ok(())
+    })
+}
+kernel_test_in!(
+    "syscall_abi/socket_errno",
+    smoke_abi_socket_errno_bluetooth_bnep
 );
 
 /// End-to-end mgmt read API over an HCI_CHANNEL_CONTROL socket: a

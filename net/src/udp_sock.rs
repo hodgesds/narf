@@ -471,6 +471,7 @@ pub(crate) fn neighbor_resolved(net_ns_id: u64, iface_name: &str, neighbor: [u8;
         let info = iface::TxSkbInfo {
             priority: packet.priority,
             rx_queue: None,
+            edt_ns: 0,
         };
         let _ = crate::sock_tstamp::xmit_tstamped(
             &iface,
@@ -764,6 +765,7 @@ fn udp_send_inner(
     let info = iface::TxSkbInfo {
         priority: options.priority,
         rx_queue: None,
+        edt_ns: 0,
     };
     // A datagram that leaves as one frame — no GSO segmentation, no
     // fragmentation, no neighbour to wait for — is built straight into a

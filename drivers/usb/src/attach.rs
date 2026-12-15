@@ -2013,6 +2013,13 @@ async fn class_cascade(
                 return AttachOutcome::MassStorage;
             }
         }
+        // `uvc-module-only` hands UVC cameras to a loadable driver. The
+        // module is offered the whole device, so neither the built-in
+        // video binder nor the audio binder may take any of a camera's
+        // functions, its microphone included: the camera falls through to
+        // the class registry's module matches below.
+        let leave_video_to_module = cfg!(feature = "uvc-module-only")
+            && crate::uvc::find_video_control_interface(&cfg_blob).is_some();
         // USB Video Class — class 0x0E, subclass 0x01 (VC). The hub
         // context rides in the same shape the registry probes receive
         // (MSC/NCM precedent): parent hub slot + downstream port,
@@ -2028,34 +2035,39 @@ async fn class_cascade(
         // every VideoStreaming interface at alt 0, while the UAC bind
         // selects AudioStreaming alternates that a later
         // SET_CONFIGURATION would reset, so audio binds second.
-        if let Ok(_idx) = crate::uvc::try_bind_video_already_addressed(
-            xhci_dev,
-            slot_id,
-            &cfg_blob,
-            parent_hub_slot.map(|slot| (slot, port)),
-        )
-        .await
-        {
-            if av_functions(&cfg_blob).audio {
-                if let Err(e) =
-                    crate::uac::try_bind_audio_already_addressed(xhci_dev, slot_id, &cfg_blob).await
-                {
-                    use core::fmt::Write;
-                    let _ = writeln!(
-                        narf_console::Writer,
-                        "usb: slot {} video bound, its audio function did not: {:?}",
-                        slot_id,
-                        e
-                    );
+        if !leave_video_to_module {
+            if let Ok(_idx) = crate::uvc::try_bind_video_already_addressed(
+                xhci_dev,
+                slot_id,
+                &cfg_blob,
+                parent_hub_slot.map(|slot| (slot, port)),
+            )
+            .await
+            {
+                if av_functions(&cfg_blob).audio {
+                    if let Err(e) =
+                        crate::uac::try_bind_audio_already_addressed(xhci_dev, slot_id, &cfg_blob)
+                            .await
+                    {
+                        use core::fmt::Write;
+                        let _ = writeln!(
+                            narf_console::Writer,
+                            "usb: slot {} video bound, its audio function did not: {:?}",
+                            slot_id,
+                            e
+                        );
+                    }
                 }
+                return AttachOutcome::VideoClass;
             }
-            return AttachOutcome::VideoClass;
         }
         // USB Audio Class — class 0x01, subclass 0x01 (AC).
-        if let Ok(_idx) =
-            crate::uac::try_bind_audio_already_addressed(xhci_dev, slot_id, &cfg_blob).await
-        {
-            return AttachOutcome::AudioClass;
+        if !leave_video_to_module {
+            if let Ok(_idx) =
+                crate::uac::try_bind_audio_already_addressed(xhci_dev, slot_id, &cfg_blob).await
+            {
+                return AttachOutcome::AudioClass;
+            }
         }
         // CDC-NCM ethernet — class 0x02 (Comm), subclass 0x0D.
         // The hub context rides in the same shape the registry

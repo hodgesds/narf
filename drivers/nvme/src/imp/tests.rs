@@ -1396,6 +1396,57 @@ kernel_test_in!(
     smoke_admin_sanitize_block_erase_layout
 );
 
+fn smoke_admin_sanitize_status_log_decode() -> TestResult {
+    use super::admin::{
+        get_sanitize_status_log, SanitizeStatus, SanitizeStatusLog, LID_SANITIZE_STATUS,
+        OPC_GET_LOG_PAGE,
+    };
+    // Builder: Get Log Page, LID 0x81, controller NSID, 512 B.
+    let sqe = get_sanitize_status_log(7, 0x1000);
+    if sqe.opcode != OPC_GET_LOG_PAGE
+        || sqe.cdw10 & 0xff != LID_SANITIZE_STATUS as u32
+        || sqe.nsid != 0xFFFF_FFFF
+        || (sqe.cdw10 >> 16) & 0xffff != 127
+    {
+        return TestResult::Fail("sanitize status log SQE layout wrong");
+    }
+    // In-progress at half progress, block-erase CDW10, estimates.
+    let mut buf = [0u8; 512];
+    buf[0..2].copy_from_slice(&32768u16.to_le_bytes());
+    buf[2..4].copy_from_slice(&1u16.to_le_bytes());
+    buf[4..8].copy_from_slice(&2u32.to_le_bytes());
+    buf[8..12].copy_from_slice(&60u32.to_le_bytes());
+    buf[24..28].copy_from_slice(&0xFFFF_FFFFu32.to_le_bytes());
+    let Some(log) = SanitizeStatusLog::decode(&buf) else {
+        return TestResult::Fail("sanitize status log refused");
+    };
+    if log.progress != 32768
+        || log.status != SanitizeStatus::InProgress
+        || log.sanitize_cdw10 != 2
+        || log.est_block_erase_s != 60
+        || log.est_crypto_erase_no_dealloc_s != 0xFFFF_FFFF
+    {
+        return TestResult::Fail("sanitize status log fields wrong");
+    }
+    // Status values 0/2/3 and a reserved value; short buffer.
+    for (raw, want) in [
+        (0u16, SanitizeStatus::NeverSanitized),
+        (2, SanitizeStatus::CompletedSuccess),
+        (3, SanitizeStatus::CompletedFailed),
+        (5, SanitizeStatus::Reserved(5)),
+    ] {
+        buf[2..4].copy_from_slice(&raw.to_le_bytes());
+        if SanitizeStatusLog::decode(&buf).map(|l| l.status) != Some(want) {
+            return TestResult::Fail("sanitize status value decode wrong");
+        }
+    }
+    if SanitizeStatusLog::decode(&buf[..27]).is_some() {
+        return TestResult::Fail("truncated sanitize log accepted");
+    }
+    TestResult::Pass
+}
+kernel_test_in!("drivers/nvme/admin", smoke_admin_sanitize_status_log_decode);
+
 fn smoke_admin_get_log_page_smart_layout() -> TestResult {
     use super::admin::{get_smart_log, LID_SMART_HEALTH, OPC_GET_LOG_PAGE};
     let sqe = get_smart_log(2, 0xCAFE_F000_0000_0000);

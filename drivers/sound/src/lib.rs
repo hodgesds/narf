@@ -25,6 +25,8 @@
 //! - `format`           — Sample formats (S16/S24/S32 LE,
 //!   44.1/48/96/192 kHz).
 //! - `hardware`         — Hardware PCM backend registration.
+//! - `dummy`            — Opt-in virtual card (Linux snd-dummy),
+//!   registered only on `snd_dummy.enable=1`.
 //! - `alsa`             — Linux ALSA ioctl/mmap compatibility bridge.
 //! - `devfs_bridge` / `procfs_bridge` / `sysfs_bridge` — filesystem
 //!   publication of the card registry.
@@ -68,6 +70,7 @@ extern crate alloc;
 mod alsa;
 pub mod devfs_bridge;
 pub mod display_audio;
+pub mod dummy;
 pub mod format;
 pub mod hardware;
 pub mod hda;

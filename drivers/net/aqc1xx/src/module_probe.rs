@@ -125,6 +125,10 @@ extern "C" fn aq_pci_remove_thunk(token: u64) -> i32 {
                 // bus mastering is off (`pci_disable_device`).
                 let _ = unsafe { ffi::narf_dma_retain_on_teardown(token, 0) };
             }
+            // If this function anchored DMA attribution, move the
+            // anchor to a still-bound successor (or clear it):
+            // new buffers must not charge to a removed device.
+            rt::release_anchor(token, bound_successor(token));
             rt::run();
             // The dropped tasks returned their buffers to the DMA
             // cache; free this function's share now, not at exit.
@@ -133,6 +137,26 @@ extern "C" fn aq_pci_remove_thunk(token: u64) -> i32 {
         }
     }
     0
+}
+
+/// Another still-bound function's token, for DMA-anchor
+/// succession when the anchored function is removed.
+fn bound_successor(except: u64) -> Option<u64> {
+    for family in [AqFamily::Atl, AqFamily::Atl2] {
+        let mut i = 0;
+        while let Some(nic) = crate::pci::family_entry(family, i) {
+            i += 1;
+            if nic.removed.load(Ordering::Acquire) {
+                continue;
+            }
+            if let Some(token) = nic.pdev.as_ref().map(|p| p.device.token) {
+                if token != except {
+                    return Some(token);
+                }
+            }
+        }
+    }
+    None
 }
 
 /// `module_pci_driver(aq_pci_ops)`: every `aq_pci_tbl` id, under its
@@ -189,6 +213,9 @@ pub fn exit() {
             }
         }
     }
+    // Every function is removed above; no anchor may outlive
+    // the module (a reload starts with a fresh anchor).
+    rt::release_anchor(rt::dma_token(), None);
     rt::EXEC.stop();
     rt::run();
     // The dropped tasks returned their buffers to the DMA cache.

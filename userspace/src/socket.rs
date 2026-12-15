@@ -270,6 +270,9 @@ fn bt_controller_up() -> bool {
     })
 }
 pub const BTPROTO_RFCOMM: u32 = 3;
+/// BNEP (PAN): a control-only socket for the `BNEPCONNADD` ioctls
+/// (net/bluetooth/bnep/sock.c).
+pub const BTPROTO_BNEP: u32 = 4;
 /// `sockaddr_hci.hci_channel` values (include/net/bluetooth/hci_sock.h).
 pub const HCI_CHANNEL_RAW: u16 = 0;
 pub const HCI_CHANNEL_USER: u16 = 1;
@@ -2043,6 +2046,9 @@ impl SocketFile {
         }
         // `sk->sk_priority`: every segment's `skb->priority`.
         let _ = narf_net::tcp::core::set_priority(id, opts.ext.priority);
+        // `sk->sk_max_pacing_rate` (`SO_MAX_PACING_RATE` set before
+        // connect): the EDT pacing ceiling.
+        let _ = narf_net::tcp::core::set_max_pacing_rate(id, opts.ext.max_pacing_rate);
     }
 
     pub fn new(domain: u16, kind: u32) -> Arc<Self> {
@@ -4369,6 +4375,11 @@ impl FileOps for SocketFile {
         if cmd == SIOCETHTOOL {
             return self.ethtool_ioctl(arg);
         }
+        // BNEP (PAN) sessions: `bnep_sock_ioctl` answers every request on a
+        // BTPROTO_BNEP socket.
+        if self.domain == AF_BLUETOOTH && self.protocol == BTPROTO_BNEP {
+            return self.bnep_ioctl(cmd, arg);
+        }
         // Legacy HCI ioctls (hciconfig) on an AF_BLUETOOTH socket. DEVUP/DOWN
         // take the dev id by value; GETDEVLIST/GETDEVINFO take a user pointer.
         if self.domain == AF_BLUETOOTH {
@@ -6151,7 +6162,193 @@ impl SocketFile {
         }
     }
 
+    /// `bnep_sock_ioctl` (net/bluetooth/bnep/sock.c): BlueZ's network
+    /// plugin hands a connected L2CAP socket to a kernel BNEP session with
+    /// `BNEPCONNADD` and manages the sessions with the rest.
+    fn bnep_ioctl(&self, cmd: u32, arg: usize) -> Result<u64, FsError> {
+        const BNEPCONNADD: u32 = 0x4004_42c8;
+        const BNEPCONNDEL: u32 = 0x4004_42c9;
+        const BNEPGETCONNLIST: u32 = 0x8004_42d2;
+        const BNEPGETCONNINFO: u32 = 0x8004_42d3;
+        const BNEPGETSUPPFEAT: u32 = 0x8004_42d4;
+        /// `struct bnep_conninfo`: flags, role, state, dst[6], device[16].
+        const CONNINFO_LEN: usize = 32;
+        fn conninfo_bytes(ci: &narf_filesystem::bluetooth::BnepConnInfo) -> [u8; CONNINFO_LEN] {
+            let mut out = [0u8; CONNINFO_LEN];
+            out[0..4].copy_from_slice(&ci.flags.to_ne_bytes());
+            out[4..6].copy_from_slice(&ci.role.to_ne_bytes());
+            out[6..8].copy_from_slice(&ci.state.to_ne_bytes());
+            out[8..14].copy_from_slice(&ci.dst);
+            let name = ci.device.as_bytes();
+            let n = name.len().min(15);
+            out[14..14 + n].copy_from_slice(&name[..n]);
+            out
+        }
+        fn errno_to_fs(errno: i32) -> FsError {
+            match errno {
+                1 => FsError::OperationNotPermitted,
+                2 => FsError::NotFound,
+                12 => FsError::OutOfMemory,
+                16 => FsError::Busy,
+                17 => FsError::AlreadyExists,
+                19 => FsError::NoDevice,
+                77 => FsError::BadFileState,
+                95 => FsError::OperationNotSupported,
+                _ => FsError::InvalidData,
+            }
+        }
+        let task = crate::handlers::current_task_id();
+        match cmd {
+            BNEPCONNADD => {
+                if !self.task_net_admin(task) {
+                    return Err(FsError::OperationNotPermitted);
+                }
+                // struct bnep_connadd_req { int sock; u32 flags; u16 role;
+                // char device[16]; } — 28 bytes with tail padding.
+                let mut req = [0u8; 28];
+                // SAFETY: copy_from_user validates `arg` for the fixed-size
+                // request.
+                unsafe { crate::handlers::copy_from_user(&mut req, arg as u64) }
+                    .map_err(|_| FsError::BadAddress)?;
+                let sock = i32::from_ne_bytes(req[0..4].try_into().unwrap());
+                let flags = u32::from_ne_bytes(req[4..8].try_into().unwrap());
+                let role = u16::from_ne_bytes(req[8..10].try_into().unwrap());
+                req[25] = 0; // device[15]: Linux terminates the name.
+                let name_len = req[10..26].iter().position(|&b| b == 0).unwrap_or(16);
+                let device = core::str::from_utf8(&req[10..10 + name_len])
+                    .map_err(|_| FsError::InvalidData)?;
+                // `sockfd_lookup`: a bad descriptor is EBADF. A descriptor
+                // that is not a Bluetooth L2CAP socket is EBADFD below (no
+                // FsError carries ENOTSOCK).
+                let fd = u32::try_from(sock).map_err(|_| FsError::BadFd)?;
+                let ops = crate::fd::lookup(task, fd).ok_or(FsError::BadFd)?.ops;
+                let l2cap = ops
+                    .as_any()
+                    .and_then(|a| a.downcast_ref::<SocketFile>())
+                    .ok_or(FsError::BadFileState)?;
+                // `sk_state != BT_CONNECTED` / `!l2cap_is_socket` → EBADFD:
+                // only a connected classic L2CAP channel carries BNEP.
+                if l2cap.domain != AF_BLUETOOTH || l2cap.protocol != BTPROTO_L2CAP {
+                    return Err(FsError::BadFileState);
+                }
+                let (ch, pending) = {
+                    let state = l2cap.state.lock();
+                    match &*state {
+                        SocketState::BluetoothConn {
+                            channel: Some(ch),
+                            rx,
+                            ..
+                        } if !ch.le => (*ch, rx.iter().cloned().collect::<Vec<_>>()),
+                        _ => return Err(FsError::BadFileState),
+                    }
+                };
+                let mut peer = [0u8; 6];
+                peer.copy_from_slice(&ch.peer_addr[1..7]);
+                let name = narf_filesystem::bluetooth::bnep_add(
+                    narf_filesystem::bluetooth::BnepAddRequest {
+                        dev: ch.dev,
+                        handle: ch.handle,
+                        cid: ch.local_cid,
+                        peer,
+                        role,
+                        flags,
+                        device,
+                        pending,
+                    },
+                )
+                .map_err(errno_to_fs)?;
+                // The session owns the channel now: closing the socket must
+                // not disconnect it, and the socket reads nothing more.
+                {
+                    let mut state = l2cap.state.lock();
+                    if let SocketState::BluetoothConn { channel, rx, .. } = &mut *state {
+                        if *channel == Some(ch) {
+                            *channel = None;
+                            rx.clear();
+                        }
+                    }
+                }
+                let n = name.len().min(15);
+                req[10..26].fill(0);
+                req[10..10 + n].copy_from_slice(&name.as_bytes()[..n]);
+                // SAFETY: the same validated fixed-size request goes back
+                // with the device name filled in.
+                unsafe { crate::handlers::copy_to_user(arg as u64, &req) }
+                    .map_err(|_| FsError::BadAddress)?;
+                Ok(0)
+            }
+            BNEPCONNDEL => {
+                if !self.task_net_admin(task) {
+                    return Err(FsError::OperationNotPermitted);
+                }
+                // struct bnep_conndel_req { u32 flags; u8 dst[6]; }.
+                let mut req = [0u8; 12];
+                // SAFETY: copy_from_user validates `arg` for the request.
+                unsafe { crate::handlers::copy_from_user(&mut req, arg as u64) }
+                    .map_err(|_| FsError::BadAddress)?;
+                let flags = u32::from_ne_bytes(req[0..4].try_into().unwrap());
+                let dst: [u8; 6] = req[4..10].try_into().unwrap();
+                narf_filesystem::bluetooth::bnep_del(flags, dst).map_err(errno_to_fs)?;
+                Ok(0)
+            }
+            BNEPGETCONNLIST => {
+                // struct bnep_connlist_req { u32 cnum; struct bnep_conninfo
+                // *ci; } — the pointer sits at offset 8.
+                let mut req = [0u8; 16];
+                // SAFETY: copy_from_user validates `arg` for the request.
+                unsafe { crate::handlers::copy_from_user(&mut req, arg as u64) }
+                    .map_err(|_| FsError::BadAddress)?;
+                let cnum = u32::from_ne_bytes(req[0..4].try_into().unwrap());
+                if cnum == 0 {
+                    return Err(FsError::InvalidData);
+                }
+                let ci = u64::from_ne_bytes(req[8..16].try_into().unwrap());
+                let list = narf_filesystem::bluetooth::bnep_list();
+                let mut n = 0u32;
+                for info in list.iter().take(cnum as usize) {
+                    let bytes = conninfo_bytes(info);
+                    let dst = ci + u64::from(n) * CONNINFO_LEN as u64;
+                    // SAFETY: copy_to_user validates each entry's address.
+                    unsafe { crate::handlers::copy_to_user(dst, &bytes) }
+                        .map_err(|_| FsError::BadAddress)?;
+                    n += 1;
+                }
+                req[0..4].copy_from_slice(&n.to_ne_bytes());
+                // SAFETY: the same validated request goes back with the count.
+                unsafe { crate::handlers::copy_to_user(arg as u64, &req) }
+                    .map_err(|_| FsError::BadAddress)?;
+                Ok(0)
+            }
+            BNEPGETCONNINFO => {
+                let mut req = [0u8; CONNINFO_LEN];
+                // SAFETY: copy_from_user validates `arg`; `dst` is the input.
+                unsafe { crate::handlers::copy_from_user(&mut req, arg as u64) }
+                    .map_err(|_| FsError::BadAddress)?;
+                let dst: [u8; 6] = req[8..14].try_into().unwrap();
+                let info = narf_filesystem::bluetooth::bnep_info(dst).ok_or(FsError::NotFound)?;
+                // SAFETY: the same validated fixed-size struct goes back.
+                unsafe { crate::handlers::copy_to_user(arg as u64, &conninfo_bytes(&info)) }
+                    .map_err(|_| FsError::BadAddress)?;
+                Ok(0)
+            }
+            BNEPGETSUPPFEAT => {
+                // BIT(BNEP_SETUP_RESPONSE): the kernel can answer the peer's
+                // Setup Connection Request.
+                let feat: u32 = 1;
+                // SAFETY: copy_to_user validates the 4-byte destination.
+                unsafe { crate::handlers::copy_to_user(arg as u64, &feat.to_ne_bytes()) }
+                    .map_err(|_| FsError::BadAddress)?;
+                Ok(0)
+            }
+            _ => Err(FsError::InvalidData),
+        }
+    }
+
     fn dispatch_bluetooth_conn(self: &Arc<Self>, op: SocketOp<'_>) -> SocketOpResult {
+        // `bnep_sock_ops`: a BNEP socket only carries ioctls.
+        if self.protocol == BTPROTO_BNEP {
+            return SocketOpResult::Err(SockError::NotSupported);
+        }
         // Minimum sockaddr body length (after the 2-byte family) per protocol:
         // L2CAP psm(2)+bdaddr(6)+cid(2)+type(1)=11, RFCOMM bdaddr(6)+chan(1)=7,
         // SCO bdaddr(6)=6.

@@ -2744,6 +2744,105 @@ kernel_abi! {
         }
     }
 
+    /// Select alternate setting `alt` of interface `iface` (Linux
+    /// `usb_set_interface`): the kernel drops the endpoints the interface's
+    /// previous setting configured, configures the new setting's endpoints
+    /// from the configuration descriptor, then sends `SET_INTERFACE`. This is
+    /// how a module reaches an isochronous IN endpoint; submit to it with
+    /// `narf_usb_submit` (IN, `len` = one service interval's payload, up to
+    /// the xHCI isoch pipeline depth in flight). The request id is stored
+    /// through `out_urb`. `-EBUSY` while a request is pending on an endpoint
+    /// being dropped.
+    ///
+    /// # Safety
+    /// `out_urb` names writable `u64` storage; `callback` is 0 or stays
+    /// mapped until unload.
+    requires narf_capabilities::CapKind::BusDevice;
+    fn narf_usb_set_interface(
+        dev: u64, iface: u8, alt: u8, callback: usize, cookie: u64, out_urb: *mut u64,
+    ) -> i32 {
+        if out_urb.is_null() { return -22; }
+        // SAFETY: same callback contract as `narf_usb_configure`.
+        let done = unsafe { usb_completion(callback, cookie) };
+        let owner = crate::symbols::current_execution_id().0;
+        // SAFETY: `out_urb` was checked non-null above.
+        unsafe { usb_submitted(narf_bus::module_usb::set_interface(owner, dev, iface, alt, done), out_urb) }
+    }
+
+    /// Publish a `/dev/video<N>` node backed by this device's UVC
+    /// VideoStreaming interface `vs_iface`, storing the node number through
+    /// `out_node`. The kernel builds the format table from that interface's
+    /// descriptors. `event` (an `extern "C" fn(u64) -> i32`, required) runs
+    /// with `cookie` whenever `VIDIOC_STREAMON` or `VIDIOC_STREAMOFF` posts
+    /// a request: read it with `narf_usb_video_request`, answer it with
+    /// `narf_usb_video_done`. One node per device (`-EBUSY`).
+    ///
+    /// # Safety
+    /// `out_node` names writable `u32` storage; `event` stays mapped until
+    /// unload.
+    requires narf_capabilities::CapKind::BusDevice;
+    fn narf_usb_video_register(
+        dev: u64, vs_iface: u8, event: usize, cookie: u64, out_node: *mut u32,
+    ) -> i32 {
+        if out_node.is_null() || event == 0 { return -22; }
+        // SAFETY: same callback contract as `narf_usb_configure`.
+        let event = unsafe { usb_completion(event, cookie) };
+        let owner = crate::symbols::current_execution_id().0;
+        match narf_bus::module_usb::video_register(owner, dev, vs_iface, event) {
+            Ok(node) => {
+                // SAFETY: non-null above; the module promises writable storage.
+                unsafe { out_node.write(node) };
+                0
+            }
+            Err(e) => e,
+        }
+    }
+
+    /// Read the request waiting on video node `node` into `out` as five
+    /// `u32`s: sequence number, op (1 start, 2 stop), V4L2 fourcc, width,
+    /// height (the last three are the `VIDIOC_S_FMT`-committed format for a
+    /// start, 0 for a stop). `-EAGAIN` when no request is waiting.
+    ///
+    /// # Safety
+    /// `out` names five writable, aligned `u32`s.
+    requires narf_capabilities::CapKind::BusDevice;
+    fn narf_usb_video_request(dev: u64, node: u32, out: *mut u32) -> i32 {
+        if out.is_null() { return -22; }
+        let owner = crate::symbols::current_execution_id().0;
+        match narf_bus::module_usb::video_request(owner, dev, node) {
+            Ok(words) => {
+                // SAFETY: the module promises five writable, aligned `u32`s.
+                unsafe { core::slice::from_raw_parts_mut(out, 5) }.copy_from_slice(&words);
+                0
+            }
+            Err(e) => e,
+        }
+    }
+
+    /// Answer request `seq` on video node `node`: 0 lets the waiting
+    /// `VIDIOC_STREAMON`/`STREAMOFF` succeed, a negative errno fails it with
+    /// that error. `-EINVAL` for a stale sequence number.
+    ///
+    /// # Safety
+    /// `dev`/`node` are this module's own token and node.
+    requires narf_capabilities::CapKind::BusDevice;
+    fn narf_usb_video_done(dev: u64, node: u32, seq: u32, status: i32) -> i32 {
+        narf_bus::module_usb::video_done(crate::symbols::current_execution_id().0, dev, node, seq, status)
+    }
+
+    /// Deliver one whole reassembled frame of `len` bytes (at most 32 MiB)
+    /// to readers of video node `node`; it is copied before this returns.
+    ///
+    /// # Safety
+    /// `data` names `len` readable bytes.
+    requires narf_capabilities::CapKind::BusDevice;
+    fn narf_usb_video_frame(dev: u64, node: u32, data: *const u8, len: usize) -> i32 {
+        if data.is_null() || len == 0 || len > narf_bus::module_usb::MAX_VIDEO_FRAME { return -22; }
+        // SAFETY: non-null, bounded readable module storage; copied here.
+        let data = unsafe { core::slice::from_raw_parts(data, len) };
+        narf_bus::module_usb::video_frame(crate::symbols::current_execution_id().0, dev, node, data)
+    }
+
     /// Register a module-backed disk `name` (lowercase ASCII, digits, `_`,
     /// `-`; at most 31 bytes) for the device behind `dev`. `geometry` names
     /// four `u64`s: bytes per block (512..=4096, a power of two), capacity
@@ -3645,6 +3744,119 @@ kernel_abi! {
         };
         let owner = crate::kabi_platform::calling_owner();
         crate::kabi_platform::unregister_module_trigger(owner, name)
+    }
+
+    /// Register a LED trigger that publishes per-LED sysfs attributes
+    /// (Linux `led_trigger_register` with `led_trigger.groups`, e.g.
+    /// `ledtrig-pattern`'s `pattern` / `repeat`). `attrs` is a
+    /// NUL- or newline-separated list of at most 8 attribute names
+    /// (`[a-z0-9_]`, at most 32 bytes, none of the LED class's own
+    /// names), each optionally `name=default` (e.g. `repeat=-1`);
+    /// they appear under `/sys/class/leds/<led>/` while this trigger
+    /// drives the LED, reading their default until written. `compute` is `extern "C" fn(cookie:
+    /// u64, led: u64, led_max_brightness: u32, elapsed_ms: u32) ->
+    /// u32`, called from the 100 ms engine tick through the gate;
+    /// `led` is the LED's opaque id for
+    /// [`narf_led_trigger_param`], and `elapsed_ms` counts from the
+    /// trigger's install (or the last attribute write) on that LED,
+    /// wrapping at `u32::MAX`. `validate` is optional (`0` = accept
+    /// every value): `extern "C" fn(cookie: u64, attr: *const u8,
+    /// attr_len: usize, value: *const u8, value_len: usize) -> i32`,
+    /// returning `0` to accept a store or a negative errno to refuse
+    /// it. Returns `0`, `-EINVAL` for a bad name, attribute list or
+    /// null compute, `-EEXIST` for a builtin or already-registered
+    /// name, `-EBUSY` when called from inside a LED/trigger module
+    /// callback.
+    ///
+    /// # Safety
+    /// `name` and `attrs` must name their readable byte lengths
+    /// (`attrs` may be null with `attrs_len == 0`); the callbacks
+    /// must stay mapped while registered — unload removes them
+    /// before unmapping the text.
+    #[allow(clippy::too_many_arguments)]
+    requires narf_capabilities::CapKind::PlatformDriver;
+    fn narf_led_register_trigger_attrs(
+        name: *const u8,
+        name_len: usize,
+        attrs: *const u8,
+        attrs_len: usize,
+        compute: usize,
+        validate: usize,
+        cookie: u64,
+    ) -> i32 {
+        if name.is_null() || name_len == 0 || compute == 0 || (attrs.is_null() && attrs_len != 0)
+        {
+            return -22;
+        }
+        if crate::kabi_platform::in_led_callback() {
+            return -16; // -EBUSY: no re-entrant registration.
+        }
+        // SAFETY: the module promises the name bytes are readable.
+        let name_bytes = unsafe { core::slice::from_raw_parts(name, name_len) };
+        let Ok(name) = core::str::from_utf8(name_bytes) else {
+            return -22;
+        };
+        let attr_list = if attrs_len == 0 {
+            ""
+        } else {
+            // SAFETY: non-null (checked) and promised readable.
+            let bytes = unsafe { core::slice::from_raw_parts(attrs, attrs_len) };
+            let Ok(list) = core::str::from_utf8(bytes) else {
+                return -22;
+            };
+            list
+        };
+        let owner = crate::kabi_platform::calling_owner();
+        crate::kabi_platform::register_module_trigger_attrs(
+            owner, name, attr_list, compute, validate, cookie,
+        )
+    }
+
+    /// Copy LED `led`'s value of trigger attribute `attr` into `out`
+    /// and write its length through `out_len` (trailing newline
+    /// already trimmed). For a trigger's `compute` callback: `led` is
+    /// the id the engine passed it. Returns `0`, `-ENOENT` when the
+    /// attribute has not been written since the trigger was installed
+    /// on that LED (the trigger applies its default), `-ENOBUFS` with
+    /// the needed length written when `cap` is too small, `-EINVAL`
+    /// for bad pointers or a non-UTF-8 name. No cap: a read of a
+    /// value the trigger itself published.
+    ///
+    /// # Safety
+    /// `attr` names `attr_len` readable bytes; `out` names `cap`
+    /// writable bytes (or is null with `cap == 0`); `out_len` names a
+    /// writable `usize`.
+    fn narf_led_trigger_param(
+        led: u64,
+        attr: *const u8,
+        attr_len: usize,
+        out: *mut u8,
+        cap: usize,
+        out_len: *mut usize,
+    ) -> i32 {
+        if attr.is_null() || attr_len == 0 || out_len.is_null() || (out.is_null() && cap != 0) {
+            return -22;
+        }
+        // SAFETY: the module promises `attr_len` readable bytes.
+        let attr_bytes = unsafe { core::slice::from_raw_parts(attr, attr_len) };
+        let Ok(attr) = core::str::from_utf8(attr_bytes) else {
+            return -22;
+        };
+        let res = narf_drivers_leds::triggers::with_trigger_param_by_id(led, attr, |v| {
+            let bytes = v.as_bytes();
+            // SAFETY: `out_len` is non-null and names writable storage.
+            unsafe { out_len.write(bytes.len()) };
+            if bytes.len() > cap {
+                return -105; // -ENOBUFS, needed length reported
+            }
+            if !bytes.is_empty() {
+                // SAFETY: `out` is non-null (cap >= len > 0) and names
+                // `cap` writable bytes.
+                unsafe { core::ptr::copy_nonoverlapping(bytes.as_ptr(), out, bytes.len()) };
+            }
+            0
+        });
+        res.unwrap_or(-2) // -ENOENT
     }
 
     /// Read the core audio mic-mute state bit (`1` muted, `0`
@@ -5039,6 +5251,7 @@ fn smoke_kabi_usb_datapath_validates_arguments() -> TestResult {
     let mut buf = [0u8; 64];
     let setup = [0x80u8, 0x06, 0, 1, 0, 0, 18, 0];
     let eps = [0x81u8];
+    let mut port_out = 0u32;
     // SAFETY: every pointer below is either null (to prove rejection) or
     // names live, correctly sized local storage; callbacks are 0.
     let rejected = unsafe {
@@ -5058,11 +5271,22 @@ fn smoke_kabi_usb_datapath_validates_arguments() -> TestResult {
             && narf_usb_serial_register(UNKNOWN, 1, 0, 0, core::ptr::null_mut()) == -22
             && narf_usb_serial_tx(UNKNOWN, 0, buf.as_mut_ptr(), 0, &mut n) == -22
             && narf_usb_serial_rx(UNKNOWN, 0, core::ptr::null(), 4) == -22
+            && narf_usb_set_interface(UNKNOWN, 1, 1, 0, 0, core::ptr::null_mut()) == -22
+            && narf_usb_video_register(UNKNOWN, 1, 0, 0, &mut port_out) == -22
+            && narf_usb_video_register(UNKNOWN, 1, 1, 0, core::ptr::null_mut()) == -22
+            && narf_usb_video_request(UNKNOWN, 0, core::ptr::null_mut()) == -22
+            && narf_usb_video_frame(UNKNOWN, 0, core::ptr::null(), 4) == -22
+            && narf_usb_video_frame(UNKNOWN, 0, buf.as_ptr(), 0) == -22
     };
     if !rejected {
         return TestResult::Fail("a USB datapath export accepted a malformed argument");
     }
     let mut port = 0u32;
+    let mut request = [0u32; 5];
+    // A registration event that is never called: no context exists.
+    extern "C" fn event(_: u64) -> i32 {
+        0
+    }
     // SAFETY: as above; all arguments are well formed.
     let unknown = unsafe {
         [
@@ -5082,6 +5306,11 @@ fn smoke_kabi_usb_datapath_validates_arguments() -> TestResult {
             narf_usb_cancel(UNKNOWN, 1),
             narf_usb_wait(UNKNOWN, 1, 1_000_000),
             narf_usb_serial_register(UNKNOWN, 1, 0, 0, &mut port),
+            narf_usb_set_interface(UNKNOWN, 1, 1, 0, 0, &mut urb),
+            narf_usb_video_register(UNKNOWN, 1, event as usize, 0, &mut port),
+            narf_usb_video_request(UNKNOWN, 0, request.as_mut_ptr()),
+            narf_usb_video_done(UNKNOWN, 0, 1, 0),
+            narf_usb_video_frame(UNKNOWN, 0, buf.as_ptr(), buf.len()),
         ]
     };
     if unknown.iter().any(|&rc| rc != -19) {

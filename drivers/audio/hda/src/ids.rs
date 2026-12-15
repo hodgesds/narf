@@ -559,14 +559,11 @@ pub const HDA_CLASS_TRIPLE: (u8, u8, u8) = (0x04, 0x03, 0x00);
 /// HD-Audio mode; binding it generically without the workaround
 /// would claim hardware this driver cannot drive correctly.
 ///
-/// Preset gaps, disclosed: Linux gives NVIDIA
-/// `AZX_DCAPS_PRESET_NVIDIA` (snoop config, RIRB delay, no MSI,
-/// no 64-bit DMA, CORBRP self-clear) and ATI/AMD generic
-/// `AZX_DCAPS_PRESET_ATI_HDMI` (no TCSEL, sync write, LPIB
-/// position). NARF's probe applies none of those per-vendor
-/// presets today — the same gap the named ATI HDMI entries already
-/// carry beyond the NS no-snoop set — so a fallback-bound function
-/// gets the generic programming model only.
+/// The per-vendor presets Linux attaches to these entries
+/// (`AZX_DCAPS_PRESET_NVIDIA`, `AZX_DCAPS_PRESET_ATI_HDMI`) are
+/// applied by [`controller_preset`], shared with the named
+/// entries, so a fallback-bound function is programmed like its
+/// named siblings.
 ///
 /// The `.ko` registration path cannot express a class match (its
 /// ABI is vendor+device), so the module build does not register
@@ -577,3 +574,108 @@ pub const HDA_CLASS_FALLBACK: &[(&str, u16)] = &[
     ("hda-generic-amd", HDA_AMD_VENDOR),
     ("hda-generic-nvidia", HDA_NVIDIA_VENDOR),
 ];
+
+// ── Controller presets ─────────────────────────────────────────────
+
+/// Cache-snoop programming for one controller (Linux's
+/// `AZX_DCAPS_SNOOP_TYPE` bits, sound/hda/controllers/intel.c):
+/// which PCI config writes `azx_init_pci` makes, or none.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum SnoopKind {
+    /// No snoop config write; the controller snoops by default.
+    Default,
+    /// ATI SB450 misc-control snoop enable (config 0x42).
+    Ati,
+    /// NVIDIA coherency enables (config 0x4e/0x4d/0x4c).
+    Nvidia,
+    /// Snooping off (`AZX_DCAPS_SNOOP_OFF`): DMA needs explicit
+    /// cache maintenance.
+    Off,
+}
+
+/// One controller's Linux `AZX_DCAPS_PRESET_*` programming model
+/// (sound/hda/controllers/intel.c), as the probe applies it.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub struct ControllerPreset {
+    pub snoop: SnoopKind,
+    /// `AZX_DCAPS_NO_TCSEL`: do not clear the Intel TCSEL config
+    /// bits (0x44) — the register is Intel-defined.
+    pub no_tcsel: bool,
+    /// `AZX_DCAPS_SYNC_WRITE`: every command write is synchronous.
+    /// NARF's verb path always waits for the response, so this is
+    /// satisfied by construction; recorded so the preset is whole.
+    pub sync_write: bool,
+    /// `AZX_DCAPS_POSFIX_LPIB`: stream position from LPIB. NARF's
+    /// stream pointer always reads LPIB; recorded likewise.
+    pub posfix_lpip: bool,
+    /// `AZX_DCAPS_RIRB_DELAY` (`needs_damn_long_delay`): 2 ms
+    /// between RIRB response polls instead of a short spin.
+    pub rirb_delay: bool,
+    /// `AZX_DCAPS_NO_MSI`: INTx (or polling) only, never MSI/MSI-X.
+    pub no_msi: bool,
+    /// `AZX_DCAPS_NO_64BIT`: every DMA buffer below 4 GiB,
+    /// whatever GCAP advertises.
+    pub no_64bit: bool,
+    /// `AZX_DCAPS_CORBRP_SELF_CLEAR`: CORBRP reset clears itself;
+    /// `snd_hdac_bus_init_cmd_io` skips the clear sequence.
+    pub corbrp_self_clear: bool,
+    /// Codec slots to probe (`azx_max_codecs[driver]`): NVIDIA
+    /// controllers carry up to 8, everything else 4.
+    pub codec_slots: u8,
+}
+
+const GENERIC_PRESET: ControllerPreset = ControllerPreset {
+    snoop: SnoopKind::Default,
+    no_tcsel: true,
+    sync_write: true,
+    posfix_lpip: true,
+    rirb_delay: false,
+    no_msi: false,
+    no_64bit: false,
+    corbrp_self_clear: false,
+    codec_slots: 4,
+};
+
+/// The preset for `vendor:device`, following Linux's `azx_ids[]`
+/// driver types: NVIDIA is `AZX_DCAPS_PRESET_NVIDIA` (NVIDIA
+/// snoop, RIRB delay, no MSI, no 64-bit DMA, CORBRP self-clear,
+/// 8 codec slots); ATI GPU functions are
+/// `AZX_DCAPS_PRESET_ATI_HDMI` (no TCSEL, sync write, LPIB), the
+/// NS set adding snooping off; AMD SB functions are
+/// `AZX_DCAPS_PRESET_AMD_SB` (ATI snoop, no TCSEL, LPIB); Intel
+/// keeps TCSEL clearing and the generic model. An AMD function
+/// outside the SB set (bound only by the class fallback) gets no
+/// snoop write: Linux's generic AMD entry is `AZX_DRIVER_GENERIC`
+/// with no preset, and the SB snoop register is not known to
+/// exist on it.
+pub fn controller_preset(vendor: u16, device: u16) -> ControllerPreset {
+    match vendor {
+        HDA_NVIDIA_VENDOR => ControllerPreset {
+            snoop: SnoopKind::Nvidia,
+            no_tcsel: true,
+            rirb_delay: true,
+            no_msi: true,
+            no_64bit: true,
+            corbrp_self_clear: true,
+            codec_slots: 8,
+            ..GENERIC_PRESET
+        },
+        HDA_AMD_RADEON_VENDOR => ControllerPreset {
+            snoop: if HDA_ATI_HDMI_NS_DEVICES.contains(&device) {
+                SnoopKind::Off
+            } else {
+                SnoopKind::Default
+            },
+            ..GENERIC_PRESET
+        },
+        HDA_AMD_VENDOR if amd_sb_preset(vendor, device) => ControllerPreset {
+            snoop: SnoopKind::Ati,
+            ..GENERIC_PRESET
+        },
+        HDA_INTEL_ICH9_VENDOR => ControllerPreset {
+            no_tcsel: false,
+            ..GENERIC_PRESET
+        },
+        _ => GENERIC_PRESET,
+    }
+}

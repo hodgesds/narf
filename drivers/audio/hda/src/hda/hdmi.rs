@@ -1,8 +1,10 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 // SPDX-FileCopyrightText: NARF contributors
 
-//! AMD/ATI GPU HDMI/DP ports: emulated ELD, CEA channel allocation and
-//! jack-driven routing. Linux references: sound/hda/codecs/hdmi/atihdmi.c
+//! GPU HDMI/DP ports (ATI/AMD and NVIDIA): emulated ELD, CEA channel
+//! allocation and jack-driven routing. Linux references:
+//! sound/hda/codecs/hdmi/atihdmi.c, nvhdmi.c (the NVIDIA codec models
+//! and its chmap ops),
 //! (get_eld_ati, atihdmi_pin_set_slot_channel), hdmi.c
 //! (hdmi_present_sense_via_verbs, update_eld,
 //! snd_hda_hdmi_setup_audio_infoframe), eld.c
@@ -454,13 +456,32 @@ pub(crate) fn paired_chmap_valid(ca: u8, map: &[u8; 8]) -> bool {
     true
 }
 
+/// `nvhdmi_chmap_validate`: the CA 0 map is exactly FL, FR;
+/// wider allocations remap freely.
+pub(crate) fn nvhdmi_chmap_valid(ca: u8, map: &[u8; 8]) -> bool {
+    ca != 0 || (map[0] == 3 && map[1] == 4)
+}
+
 /// `hdmi_chmap_ctl_tlv`: a TLV container with one entry per CA the sink's
 /// speakers cover, two channels upward. Rev3+ maps are freely swappable
 /// (CHMAP_VAR); pre-rev3 ones pair-wise (CHMAP_PAIRED, with N/A beside a
 /// lone speaker of a pair). `None` where Linux returns -ENODEV: a pre-rev3
 /// layout that cannot be expressed in pairs.
 pub(crate) fn chmap_tlv(spk_alloc: u16, paired: bool) -> Option<Vec<u32>> {
+    chmap_tlv_kind(spk_alloc, paired, false)
+}
+
+/// [`chmap_tlv`] with nvhdmi's stereo rule: NVIDIA codecs ignore
+/// the ASP mapping for two channels, so CA 0 is
+/// `SNDRV_CTL_TLVT_CHMAP_FIXED` FL/FR and every wider layout is
+/// freely remappable (`nvhdmi_chmap_cea_alloc_validate_get_type`).
+pub(crate) fn chmap_tlv_nv(spk_alloc: u16) -> Option<Vec<u32>> {
+    chmap_tlv_kind(spk_alloc, false, true)
+}
+
+fn chmap_tlv_kind(spk_alloc: u16, paired: bool, nv: bool) -> Option<Vec<u32>> {
     const TLVT_CONTAINER: u32 = 0;
+    const TLVT_CHMAP_FIXED: u32 = 0x101;
     const TLVT_CHMAP_VAR: u32 = 0x102;
     const TLVT_CHMAP_PAIRED: u32 = 0x103;
     let spk_mask = ELD_SPEAKERS
@@ -493,6 +514,11 @@ pub(crate) fn chmap_tlv(spk_alloc: u16, paired: bool) -> Option<Vec<u32>> {
                     }
                 }
                 TLVT_CHMAP_PAIRED
+            } else if nv && channels == 2 {
+                for speaker in cap.iter().rev().filter(|s| **s != 0) {
+                    positions.push(u32::from(speaker_to_chmap(*speaker)));
+                }
+                TLVT_CHMAP_FIXED
             } else {
                 for speaker in cap.iter().rev().filter(|s| **s != 0) {
                     positions.push(u32::from(speaker_to_chmap(*speaker)));
@@ -642,8 +668,8 @@ pub(crate) struct Port {
 }
 
 impl IntelHda {
-    /// Every ATI codec output path and every Intel one bound to the
-    /// display's audio component, unsensed.
+    /// Every GPU codec digital output path (ATI, NVIDIA) and every
+    /// Intel one bound to the display's audio component, unsensed.
     pub(super) fn hdmi_ports(&self) -> Vec<Port> {
         self.outputs
             .iter()
@@ -651,6 +677,10 @@ impl IntelHda {
             .filter(|(_, path)| {
                 let graph = &self.graphs[path.codec];
                 hda_codec::is_ati_hdmi(graph)
+                    || (hda_codec::is_nv_hdmi(graph)
+                        && graph
+                            .widget(path.nodes.pin_nid)
+                            .is_some_and(|w| w.pin_caps.unwrap_or(0) & 0x10 != 0))
                     || super::intelhdmi::bound_graph_model(graph).is_some()
             })
             .map(|(output, _)| Port {
@@ -843,6 +873,11 @@ impl IntelHda {
                     continue;
                 }
             }
+            // The ELD verbs are the generic HDMI ones; ATI rev3
+            // adds the sink-info block, NVIDIA reads without it.
+            // (Linux's generic model can take the ELD from the
+            // display driver instead; NARF has no nouveau audio
+            // component, so the codec copy is the source.)
             let sink = if eldv {
                 self.ati_eld(graph.addr, pin, hda_codec::ati_hdmi_rev3(graph))
                     .await?
@@ -1194,7 +1229,12 @@ impl IntelHda {
         } else {
             spk_alloc
         };
-        chmap_tlv(spk_alloc, self.hdmi_paired())
+        let nv = output.is_some_and(|o| hda_codec::is_nv_hdmi(&self.graphs[self.outputs[o].codec]));
+        if nv {
+            chmap_tlv_nv(spk_alloc)
+        } else {
+            chmap_tlv(spk_alloc, self.hdmi_paired())
+        }
     }
 
     /// `hdmi_chmap_ctl_put` for HDMI PCM `pcm`. Ignored without that PCM's
@@ -1229,6 +1269,15 @@ impl IntelHda {
         if self.hdmi_paired() && !paired_chmap_valid(ca, &map) {
             return Err(SoundError::OutOfRange);
         }
+        // nvhdmi_chmap_validate: CA 0 is fixed FL/FR on NVIDIA.
+        let nv = self
+            .hdmi
+            .lock()
+            .get(pcm)
+            .is_some_and(|p| hda_codec::is_nv_hdmi(&self.graphs[self.outputs[p.output].codec]));
+        if nv && !nvhdmi_chmap_valid(ca, &map) {
+            return Err(SoundError::OutOfRange);
+        }
         self.update_hdmi_state(pcm, |state| {
             state.chmap = map;
             state.chmap_set = true;
@@ -1244,10 +1293,15 @@ impl IntelHda {
                         .map_err(|_| SoundError::BadState)?;
                     continue;
                 }
+                let spk_alloc = self.hdmi_sink(output).map_or(0, |s| s.spk_alloc);
+                if hda_codec::is_nv_hdmi(graph) {
+                    self.nv_hdmi_infoframe(graph, &path.nodes, channels, spk_alloc, &pcm)
+                        .map_err(|_| SoundError::BadState)?;
+                    continue;
+                }
                 if !hda_codec::is_ati_hdmi(graph) {
                     continue;
                 }
-                let spk_alloc = self.hdmi_sink(output).map_or(0, |s| s.spk_alloc);
                 self.ati_hdmi_infoframe(graph, &path.nodes, channels, spk_alloc, &pcm)
                     .map_err(|_| SoundError::BadState)?;
             }

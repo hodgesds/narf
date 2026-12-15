@@ -67,9 +67,12 @@ impl SocketFile {
                 if value.len() >= 8 {
                     rate = u64::from_ne_bytes(value[..8].try_into().unwrap_or([0; 8]));
                 }
-                // LINUX-GAP: sk_setsockopt SO_MAX_PACING_RATE — stored and
-                // reported; NARF has no fq pacing to apply it to.
+                // `sk->sk_max_pacing_rate`: caps the TCP pacing rate
+                // EDT stamps are spaced by under the `fq` qdisc.
                 self.options.lock().ext.max_pacing_rate = rate;
+                if let Some(id) = self.kernel_tcb_id() {
+                    let _ = narf_net::tcp::core::set_max_pacing_rate(id, rate);
+                }
                 OK
             }
             SO_TXREHASH => {

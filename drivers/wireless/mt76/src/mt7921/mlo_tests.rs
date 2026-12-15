@@ -326,11 +326,16 @@ fn mt76_mlo_single_link_add_teardown() -> TestResult {
         Ok(messages) => messages,
         Err(_) => return TestResult::Fail("single-link add failed"),
     };
-    if messages.len() != 2
+    // [BSS, STA, BSS-EHT]: the fixture AP carries an EHT
+    // Operation element (bitmap 0), so the associated add also
+    // sends the standalone puncturing message (#3754).
+    if messages.len() != 3
         || messages[0].command != MloCommand::BssInfo
         || messages[1].command != MloCommand::StaUpdate
+        || messages[2].command != MloCommand::BssInfo
+        || messages[2].body != crate::mt7925::mcu::build_uni_bss_eht_req(0, 0)
     {
-        return TestResult::Fail("single-link add is not [BSS, STA]");
+        return TestResult::Fail("single-link add is not [BSS, STA, BSS-EHT]");
     }
     let bss_record = &messages[0].body;
     if bss_record.len() != UNI_BSS_UPDATE_BOUND || bss_record[0] != 0 {
@@ -503,12 +508,16 @@ fn mt76_mlo_secondary_join_leave() -> TestResult {
         Ok(messages) => messages,
         Err(_) => return TestResult::Fail("secondary join failed"),
     };
-    if messages.len() != 3
+    if messages.len() != 4
         || messages[0].command != MloCommand::BssInfo
         || messages[1].command != MloCommand::StaUpdate
         || messages[2].command != MloCommand::StaUpdate
+        || messages[3].command != MloCommand::BssInfo
+        || messages[3].body != crate::mt7925::mcu::build_uni_bss_eht_req(1, 0)
     {
-        return TestResult::Fail("secondary join is not [BSS(sec), STA(pri), STA(sec)]");
+        return TestResult::Fail(
+            "secondary join is not [BSS(sec), STA(pri), STA(sec), BSS-EHT(sec)]",
+        );
     }
     // Secondary BSS record: bss_idx 1, MLD vif.
     if messages[0].body[0] != 1 {

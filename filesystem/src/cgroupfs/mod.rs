@@ -101,6 +101,14 @@ pub enum CgroupType {
     DomainInvalid,
 }
 
+/// Linux `cgrp_dfl_threaded_ss_mask`: the controllers that can follow
+/// individual threads into a threaded subtree (`cpu`, `cpuset`,
+/// `perf_event` and `pids` set `threaded = true`). Every other controller
+/// is a domain controller and stays at the thread root.
+fn is_threaded_controller(name: &str) -> bool {
+    matches!(name, "cpu" | "cpuset" | "perf_event" | "pids")
+}
+
 impl CgroupType {
     fn as_str(self) -> &'static str {
         match self {
@@ -188,8 +196,11 @@ pub struct Cgroup {
     members: IrqSafeSpinLock<BTreeSet<u64>>,
     /// Tids of member threads, for threaded cgroups.
     threads: IrqSafeSpinLock<BTreeSet<u64>>,
-    /// `cgroup.type`.
-    cg_type: IrqSafeSpinLock<CgroupType>,
+    /// Set once `"threaded"` is written to `cgroup.type`. Linux stores the
+    /// same fact as `dom_cgrp != self`; the other three types ("domain",
+    /// "domain threaded", "domain invalid") are derived from the tree on
+    /// every read, as `cgroup_type_show` does.
+    threaded: AtomicBool,
     /// `cgroup.freeze` requested on this cgroup itself.
     frozen: AtomicBool,
     /// `cgroup.subtree_control`: controllers enabled for *children*.
@@ -284,7 +295,7 @@ impl Cgroup {
             children: IrqSafeSpinLock::new(BTreeMap::new()),
             members: IrqSafeSpinLock::new(BTreeSet::new()),
             threads: IrqSafeSpinLock::new(BTreeSet::new()),
-            cg_type: IrqSafeSpinLock::new(CgroupType::Domain),
+            threaded: AtomicBool::new(false),
             frozen: AtomicBool::new(false),
             enabled: IrqSafeSpinLock::new(BTreeSet::new()),
             ctrl_state: IrqSafeSpinLock::new(BTreeMap::new()),
@@ -326,7 +337,7 @@ impl Cgroup {
             children: IrqSafeSpinLock::new(BTreeMap::new()),
             members: IrqSafeSpinLock::new(BTreeSet::new()),
             threads: IrqSafeSpinLock::new(BTreeSet::new()),
-            cg_type: IrqSafeSpinLock::new(CgroupType::Domain),
+            threaded: AtomicBool::new(false),
             frozen: AtomicBool::new(false),
             enabled: IrqSafeSpinLock::new(BTreeSet::new()),
             ctrl_state: IrqSafeSpinLock::new(state),
@@ -402,6 +413,99 @@ impl Cgroup {
         self.children.lock().values().any(|c| c.populated())
     }
 
+    /// Linux `cgroup_is_threaded`.
+    fn is_threaded(&self) -> bool {
+        self.threaded.load(Ordering::Acquire)
+    }
+
+    /// Linux `cgroup_is_mixable`: only the root may hold processes next to
+    /// both domain and threaded children.
+    fn is_mixable(&self) -> bool {
+        self.is_root()
+    }
+
+    /// Linux `cgroup_has_tasks`: a process or thread sits in this cgroup
+    /// itself (descendants do not count).
+    fn has_tasks(&self) -> bool {
+        !self.members.lock().is_empty() || !self.threads.lock().is_empty()
+    }
+
+    /// Linux `cgroup_is_thread_root`: a domain that anchors a threaded
+    /// subtree, either because it has threaded children or because it
+    /// holds tasks while distributing threaded controllers.
+    fn is_thread_root(&self) -> bool {
+        if self.is_threaded() {
+            return false;
+        }
+        if self.children.lock().values().any(|c| c.is_threaded()) {
+            return true;
+        }
+        self.has_tasks()
+            && self
+                .enabled
+                .lock()
+                .iter()
+                .any(|name| is_threaded_controller(name))
+    }
+
+    /// Linux `cgroup_is_valid_domain`: a domain that can host resources.
+    /// A cgroup below a threaded cgroup, or below a non-root thread root,
+    /// is "domain invalid".
+    fn is_valid_domain(&self) -> bool {
+        if self.is_threaded() {
+            return false;
+        }
+        let mut cur = self.parent.as_deref();
+        while let Some(c) = cur {
+            if !c.is_mixable() && c.is_thread_root() {
+                return false;
+            }
+            if c.is_threaded() {
+                return false;
+            }
+            cur = c.parent.as_deref();
+        }
+        true
+    }
+
+    /// Linux `cgroup_can_be_thread_root`: may this domain grow a threaded
+    /// subtree? Not with populated domain children or domain controllers
+    /// in its `subtree_control`; the root always may.
+    fn can_be_thread_root(&self) -> bool {
+        if self.is_mixable() {
+            return true;
+        }
+        if self.is_threaded() {
+            return false;
+        }
+        if self
+            .children
+            .lock()
+            .values()
+            .any(|c| !c.is_threaded() && c.populated())
+        {
+            return false;
+        }
+        !self
+            .enabled
+            .lock()
+            .iter()
+            .any(|name| !is_threaded_controller(name))
+    }
+
+    /// `cgroup.type` as Linux's `cgroup_type_show` derives it.
+    fn cgroup_type(&self) -> CgroupType {
+        if self.is_threaded() {
+            CgroupType::Threaded
+        } else if !self.is_valid_domain() {
+            CgroupType::DomainInvalid
+        } else if self.is_thread_root() {
+            CgroupType::DomainThreaded
+        } else {
+            CgroupType::Domain
+        }
+    }
+
     /// Number of descendant cgroups (not counting self).
     fn nr_descendants(&self) -> u64 {
         let children = self.children.lock();
@@ -424,7 +528,16 @@ impl Cgroup {
                 v
             }
             Some(p) => {
-                let mut v: Vec<&'static str> = p.enabled.lock().iter().copied().collect();
+                // Linux `cgroup_control`: a threaded cgroup sees only the
+                // threaded controllers of its parent's subtree_control.
+                let threaded = self.is_threaded();
+                let mut v: Vec<&'static str> = p
+                    .enabled
+                    .lock()
+                    .iter()
+                    .copied()
+                    .filter(|name| !threaded || is_threaded_controller(name))
+                    .collect();
                 v.sort_unstable();
                 v
             }
@@ -672,6 +785,12 @@ fn root() -> Arc<Cgroup> {
             // mutation helper for the insertion itself. A concurrent root()
             // may construct the same state, but entry insertion selects one.
             let state = controller.new_state(None);
+            // The live hierarchy's cpuset root is the one whose isolated
+            // partitions reach the scheduler.
+            #[cfg(feature = "cgroup-cpuset")]
+            if let Some(cpuset) = state.as_any().downcast_ref::<cpuset::CpuSetState>() {
+                cpuset.mark_hierarchy_root();
+            }
             mutate_ctrl_state(&root, |states| {
                 states.entry(name).or_insert(state);
             });
@@ -686,6 +805,41 @@ fn root() -> Arc<Cgroup> {
 /// so it does not allocate.
 pub fn task_cgroup(pid: u64) -> Option<Arc<Cgroup>> {
     TASK_CGROUP.lock().get(&pid).cloned()
+}
+
+/// Whether the thread `tid` of process `pid` runs in the cgroup whose id is
+/// `cgroup_id` or in one below it: Linux `perf_cgroup_match`, that is
+/// `cgroup_is_descendant(task_dfl_cgroup(current), event->cgrp)`. A task
+/// with no process (`pid == None`), or one not placed yet, is in the root.
+///
+/// The perf task-switch hook calls this, so it walks the hierarchy under the
+/// membership locks without allocating, cloning or dropping an `Arc`.
+pub fn task_in_cgroup_subtree(pid: Option<u64>, tid: u64, cgroup_id: u64) -> bool {
+    fn below(cg: &Arc<Cgroup>, cgroup_id: u64) -> bool {
+        let mut cur = Some(cg);
+        while let Some(c) = cur {
+            if c.ino == cgroup_id {
+                return true;
+            }
+            cur = c.parent.as_ref();
+        }
+        false
+    }
+    let is_root = || CGROUP_ROOT.get().is_some_and(|root| root.ino == cgroup_id);
+    let Some(pid) = pid else {
+        return is_root();
+    };
+    {
+        let threads = THREAD_CGROUP.lock();
+        if let Some(cg) = threads.get(&tid) {
+            return below(cg, cgroup_id);
+        }
+    }
+    let tasks = TASK_CGROUP.lock();
+    match tasks.get(&pid) {
+        Some(cg) => below(cg, cgroup_id),
+        None => is_root(),
+    }
 }
 
 /// The cgroup at cgroupfs-relative `path` (`""` or `"/"` is the root).
@@ -804,24 +958,53 @@ fn attach_chain(cg: &Arc<Cgroup>, pid: u64) -> Result<(), FsError> {
     Ok(())
 }
 
-/// Move `pid` into `dst`, honouring controller vetoes (`can_attach`);
-/// on rejection the process stays put. The `cgroup.procs`-write path.
+/// Linux `cgroup_migrate_vet_dst`: may `dst` receive tasks at all?
+fn vet_migration_dst(dst: &Arc<Cgroup>) -> Result<(), FsError> {
+    // Only a valid domain, or a threaded cgroup whose thread root is one,
+    // can host resources: "domain invalid" refuses every task.
+    if !threaded_domain(dst).is_valid_domain() {
+        return Err(FsError::Unsupported);
+    }
+    // A cgroup that is (or could become) a thread root may hold tasks next
+    // to threaded controllers, and a threaded cgroup always may: threaded
+    // controllers handle internal competition.
+    if dst.can_be_thread_root() || dst.is_threaded() {
+        return Ok(());
+    }
+    // No-internal-process constraint (v2 §"No Internal Process
+    // Constraint"): a non-root cgroup distributing domain controllers to
+    // its children may not hold tasks directly.
+    if !dst.enabled.lock().is_empty() {
+        return Err(FsError::Busy);
+    }
+    Ok(())
+}
+
+/// Move process `pid` and all its threads into `dst`, honouring controller
+/// vetoes (`can_attach`); on rejection the process stays put. The
+/// `cgroup.procs`-write path.
 fn place(pid: u64, dst: &Arc<Cgroup>) -> Result<(), FsError> {
     // Pid 0 names no process (the idle task, or a caller with no pid); it is
     // never a member.
     if pid == 0 {
         return Err(FsError::InvalidData);
     }
-    // No-internal-process constraint (v2 §"No Internal Process
-    // Constraint"): a non-root cgroup that distributes resources to its
-    // children (has a non-empty `subtree_control`) may not hold member
-    // processes directly. The root is exempt.
-    if !dst.is_root() && !dst.enabled.lock().is_empty() {
-        return Err(FsError::Busy);
-    }
+    vet_migration_dst(dst)?;
+    move_process(pid, dst, true)
+}
+
+/// Move process `pid`'s membership (its leader) into `dst`. With
+/// `all_threads` every thread follows, as Linux's
+/// `cgroup_attach_task(.., threadgroup=true)` moves the whole thread group;
+/// without it only the leader moves (a `cgroup.threads` write of the
+/// leader's tid).
+fn move_process(pid: u64, dst: &Arc<Cgroup>, all_threads: bool) -> Result<(), FsError> {
     let prev = TASK_CGROUP.lock().get(&pid).cloned();
     if let Some(prev) = &prev {
         if Arc::ptr_eq(prev, dst) {
+            if all_threads {
+                migrate_process_threads(pid, dst);
+            }
             return Ok(());
         }
         detach_chain(prev, pid);
@@ -841,7 +1024,9 @@ fn place(pid: u64, dst: &Arc<Cgroup>) -> Result<(), FsError> {
     mutate_task_cgroup(|membership| membership.insert(pid, dst.clone()));
     #[cfg(feature = "cgroup-psi")]
     psi::publish(pid, Some(dst));
-    migrate_domain_threads(pid, dst);
+    if all_threads {
+        migrate_process_threads(pid, dst);
+    }
     // An explicit move to a different cgroup: one cgroup switch for the
     // moved process's task. A same-cgroup write returned above, a failed
     // move returned an error, and fork/boot inheritance goes through
@@ -879,7 +1064,7 @@ fn place_forced(pid: u64, dst: &Arc<Cgroup>) {
     mutate_task_cgroup(|membership| membership.insert(pid, dst.clone()));
     #[cfg(feature = "cgroup-psi")]
     psi::publish(pid, Some(dst));
-    migrate_domain_threads(pid, dst);
+    migrate_process_threads(pid, dst);
     if let Some(prev) = &prev {
         prev.notify_events();
     }
@@ -914,20 +1099,32 @@ pub fn fork_inherit(parent_pid: u64, child_pid: u64) {
     place_forced(child_pid, &dst);
 }
 
+/// Fork/clone inheritance from a known thread: Linux copies the *forking
+/// thread's* css_set, so a process forked by a thread that was moved into a
+/// threaded cgroup starts in that threaded cgroup, not in its parent
+/// process's.
+pub fn fork_inherit_thread(parent_tid: u64, parent_pid: u64, child_pid: u64) {
+    let dst = thread_cgroup_of(parent_tid, parent_pid);
+    place_forced(child_pid, &dst);
+}
+
+/// Linux `cgrp->dom_cgrp`: the nearest cgroup at or above `cg` that is not
+/// threaded. That is the thread root for a threaded cgroup and the cgroup
+/// itself for any domain, "domain invalid" included.
 fn threaded_domain(cg: &Arc<Cgroup>) -> Arc<Cgroup> {
     let mut current = cg.clone();
-    loop {
-        let kind = *current.cg_type.lock();
-        if !matches!(kind, CgroupType::Threaded | CgroupType::DomainInvalid) {
-            return current;
-        }
+    while current.is_threaded() {
         let Some(parent) = current.parent.clone() else {
-            return current;
+            break;
         };
         current = parent;
     }
+    current
 }
 
+/// The cgroup thread `tid` of process `tgid` sits in: its own placement
+/// for a non-leader thread, the process's for the leader (whose tid is the
+/// tgid).
 fn thread_cgroup_of(tid: u64, tgid: u64) -> Arc<Cgroup> {
     THREAD_CGROUP
         .lock()
@@ -936,10 +1133,10 @@ fn thread_cgroup_of(tid: u64, tgid: u64) -> Arc<Cgroup> {
         .unwrap_or_else(|| cgroup_of(tgid))
 }
 
-/// When a process moves between Domain cgroups (`place` / `place_forced`),
-/// migrate any of its non-`Threaded` threads recorded in `THREAD_TGID` so they
-/// do not remain stranded in the previous domain's `cgroup.threads`.
-fn migrate_domain_threads(pid: u64, dst: &Arc<Cgroup>) {
+/// A whole-process move (`cgroup.procs`, fork, boot placement) takes every
+/// non-leader thread recorded in `THREAD_TGID` along, so none stays behind
+/// in the previous cgroup's `cgroup.threads`.
+fn migrate_process_threads(pid: u64, dst: &Arc<Cgroup>) {
     let candidate_tids: Vec<u64> = {
         THREAD_TGID
             .lock()
@@ -948,12 +1145,7 @@ fn migrate_domain_threads(pid: u64, dst: &Arc<Cgroup>) {
             .collect()
     };
     for tid in candidate_tids {
-        let cur = { THREAD_CGROUP.lock().get(&tid).cloned() };
-        if let Some(cur_cg) = cur {
-            if *cur_cg.cg_type.lock() != CgroupType::Threaded {
-                let _ = place_thread(tid, pid, dst);
-            }
-        }
+        let _ = place_thread(tid, pid, dst);
     }
 }
 
@@ -962,13 +1154,6 @@ fn migrate_domain_threads(pid: u64, dst: &Arc<Cgroup>) {
 fn place_thread(tid: u64, tgid: u64, dst: &Arc<Cgroup>) -> Result<bool, FsError> {
     if tid == 0 {
         return Err(FsError::InvalidData);
-    }
-    let kind = *dst.cg_type.lock();
-    if kind == CgroupType::DomainInvalid {
-        return Err(FsError::Unsupported);
-    }
-    if kind == CgroupType::Domain && !dst.is_root() && !dst.enabled.lock().is_empty() {
-        return Err(FsError::Busy);
     }
     let previous = THREAD_CGROUP.lock().get(&tid).cloned();
     if previous.as_ref().is_some_and(|old| Arc::ptr_eq(old, dst)) {
@@ -1021,6 +1206,7 @@ pub fn attach_thread_by_path(
         let next = dst.children.lock().get(component).cloned();
         dst = next.ok_or(FsError::NotFound)?;
     }
+    vet_migration_dst(&dst)?;
     if !Arc::ptr_eq(&threaded_domain(&src), &threaded_domain(&dst)) {
         return Err(FsError::Unsupported);
     }
@@ -1570,6 +1756,65 @@ fn render_visible_ids(ids: &[u64]) -> String {
     s
 }
 
+/// Member processes of `cg` and of its threaded descendants: the processes
+/// a domain's `cgroup.procs` lists.
+fn thread_subtree_members(cg: &Arc<Cgroup>, out: &mut BTreeSet<u64>) {
+    out.extend(cg.members.lock().iter().copied());
+    let threaded: Vec<Arc<Cgroup>> = cg
+        .children
+        .lock()
+        .values()
+        .filter(|child| child.is_threaded())
+        .cloned()
+        .collect();
+    for child in threaded {
+        thread_subtree_members(&child, out);
+    }
+}
+
+/// Parse a `cgroup.procs` / `cgroup.threads` write into an outer id. `0`
+/// names the writer itself (`caller`); any other id is in the WRITER's pid
+/// namespace and is translated to the outer id cgroup membership keys on.
+/// An id invisible in the writer's namespace is rejected.
+fn parse_writer_id(text: &str, caller: impl FnOnce() -> Option<u64>) -> Result<u64, FsError> {
+    let id: u64 = text.trim().parse().map_err(|_| FsError::InvalidData)?;
+    if id == 0 {
+        caller().ok_or(FsError::InvalidData)
+    } else {
+        resolve_pid(id).ok_or(FsError::InvalidData)
+    }
+}
+
+/// `cgroup.threads` write: move one thread (Linux `__cgroup_procs_write`
+/// with `threadgroup=false`). The thread may only move within its threaded
+/// domain; moving the leader moves just the leader.
+fn write_thread(dst: &Arc<Cgroup>, tid: u64) -> Result<(), FsError> {
+    if tid == 0 {
+        return Err(FsError::InvalidData);
+    }
+    let leader = TASK_CGROUP.lock().contains_key(&tid);
+    let tgid = if leader {
+        tid
+    } else {
+        // A tid with no recorded process is treated as a lone leader, as a
+        // `cgroup.procs` write of an unplaced pid is.
+        THREAD_TGID.lock().get(&tid).copied().unwrap_or(tid)
+    };
+    let src = thread_cgroup_of(tid, tgid);
+    root_flags::check_migration(&src, dst)?;
+    vet_migration_dst(dst)?;
+    if !Arc::ptr_eq(&threaded_domain(&src), &threaded_domain(dst)) {
+        return Err(FsError::Unsupported);
+    }
+    if tgid == tid {
+        return move_process(tid, dst, false);
+    }
+    if place_thread(tid, tgid, dst)? {
+        narf_lib::perf::note_sw_event(tid, narf_lib::perf::SW_CGROUP_SWITCHES);
+    }
+    Ok(())
+}
+
 fn render_core(cg: &Arc<Cgroup>, f: CoreFile) -> String {
     match f {
         CoreFile::Controllers => {
@@ -1597,19 +1842,24 @@ fn render_core(cg: &Arc<Cgroup>, f: CoreFile) -> String {
         CoreFile::Procs => {
             // Members are outer ProcessIds; report them in the READER's PID
             // namespace and drop any not visible there (namespace isolation).
-            let members: Vec<u64> = cg.members.lock().iter().copied().collect();
+            // Every process of a threaded subtree belongs to its thread
+            // root, so a thread root lists the processes whose leaders sit
+            // in its threaded descendants too (`CSS_TASK_ITER_THREADED`).
+            // Reading a threaded cgroup's own `cgroup.procs` is refused in
+            // `read` before rendering.
+            let mut members = BTreeSet::new();
+            thread_subtree_members(cg, &mut members);
+            let members: Vec<u64> = members.into_iter().collect();
             render_visible_ids(&members)
         }
         CoreFile::Threads => {
-            // Threaded cgroups track tids; otherwise mirror procs. Tids are
+            // Every thread in this cgroup itself: leaders (whose tid is
+            // their pid) and the other threads placed here. Tids are
             // reported in the reader's namespace like pids.
-            let threads: Vec<u64> = cg.threads.lock().iter().copied().collect();
-            if threads.is_empty() {
-                let members: Vec<u64> = cg.members.lock().iter().copied().collect();
-                render_visible_ids(&members)
-            } else {
-                render_visible_ids(&threads)
-            }
+            let mut ids: BTreeSet<u64> = cg.members.lock().iter().copied().collect();
+            ids.extend(cg.threads.lock().iter().copied());
+            let ids: Vec<u64> = ids.into_iter().collect();
+            render_visible_ids(&ids)
         }
         CoreFile::Events => {
             // `frozen` is the EFFECTIVE state (self or any ancestor
@@ -1618,7 +1868,7 @@ fn render_core(cg: &Arc<Cgroup>, f: CoreFile) -> String {
             let frozen = u8::from(cg.effective_frozen());
             format!("populated {populated}\nfrozen {frozen}\n")
         }
-        CoreFile::Type => cg.cg_type.lock().as_str().to_string(),
+        CoreFile::Type => cg.cgroup_type().as_str().to_string(),
         CoreFile::Stat => format!(
             "nr_descendants {}\nnr_dying_descendants 0\n",
             cg.nr_descendants()
@@ -1654,20 +1904,26 @@ fn render_core(cg: &Arc<Cgroup>, f: CoreFile) -> String {
 fn store_core(cg: &Arc<Cgroup>, f: CoreFile, buf: &[u8]) -> Result<usize, FsError> {
     let text = core::str::from_utf8(buf).map_err(|_| FsError::InvalidData)?;
     match f {
-        CoreFile::Procs | CoreFile::Threads => {
-            let mut pid: u64 = text.trim().parse().map_err(|_| FsError::InvalidData)?;
-            // Linux: writing "0" moves the writing process itself —
-            // the form systemd's cg_attach uses to place PID 1.
-            if pid == 0 {
-                pid = caller_pid().ok_or(FsError::InvalidData)?;
-            } else {
-                // An explicit pid is in the WRITER's PID namespace; translate to
-                // the outer ProcessId cgroup membership keys on. Invisible in
-                // the writer's namespace → reject (Linux ESRCH-ish).
-                pid = resolve_pid(pid).ok_or(FsError::InvalidData)?;
-            }
+        CoreFile::Procs => {
+            // Linux: writing "0" moves the writing process itself — the
+            // form systemd's cg_attach uses to place PID 1.
+            let id = parse_writer_id(text, caller_pid)?;
+            // A non-leader tid names its whole thread group, as Linux's
+            // `cgroup_procs_write_start` takes `group_leader`.
+            let pid = THREAD_TGID.lock().get(&id).copied().unwrap_or(id);
             root_flags::check_migration(&cgroup_of(pid), cg)?;
             place(pid, cg)?;
+            Ok(buf.len())
+        }
+        CoreFile::Threads => {
+            // "0" names the writing thread.
+            let tid = parse_writer_id(text, || {
+                Some(crate::procfs::current_tid())
+                    .filter(|&tid| tid != 0)
+                    .and_then(resolve_pid)
+                    .or_else(caller_pid)
+            })?;
+            write_thread(cg, tid)?;
             Ok(buf.len())
         }
         CoreFile::SubtreeControl => {
@@ -1684,7 +1940,7 @@ fn store_core(cg: &Arc<Cgroup>, f: CoreFile, buf: &[u8]) -> Result<usize, FsErro
             Ok(buf.len())
         }
         CoreFile::Kill => {
-            if *cg.cg_type.lock() == CgroupType::Threaded {
+            if cg.is_threaded() {
                 return Err(FsError::Unsupported);
             }
             if text.trim() == "1" {
@@ -1730,35 +1986,81 @@ fn store_core(cg: &Arc<Cgroup>, f: CoreFile, buf: &[u8]) -> Result<usize, FsErro
     }
 }
 
-/// Apply Linux's load-bearing checks for the one writable cgroup.type
-/// transition. Full per-thread placement is not yet implemented, but NARF must
-/// not enter a threaded state Linux would reject: a populated cgroup or one
-/// distributing a domain-only controller cannot become threaded.
+/// Linux `cgroup_enable_threaded`: the one writable `cgroup.type`
+/// transition, "threaded". The cgroup joins its parent's threaded domain,
+/// which must be a valid domain able to anchor a threaded subtree.
 fn enable_threaded(cg: &Arc<Cgroup>) -> Result<(), FsError> {
-    if *cg.cg_type.lock() == CgroupType::Threaded {
+    if cg.is_threaded() {
         return Ok(());
     }
-    if cg.populated() {
-        return Err(FsError::Unsupported);
-    }
-    if cg
-        .enabled
-        .lock()
-        .iter()
-        .any(|name| matches!(*name, "memory" | "io" | "misc" | "hugetlb"))
+    let parent = cg.parent.as_ref().ok_or(FsError::Unsupported)?;
+    // A populated cgroup, or one distributing a domain controller, cannot
+    // switch.
+    if cg.populated()
+        || cg
+            .enabled
+            .lock()
+            .iter()
+            .any(|name| !is_threaded_controller(name))
     {
         return Err(FsError::Unsupported);
     }
-
-    let parent = cg.parent.as_ref().ok_or(FsError::Unsupported)?;
-    let mut parent_type = parent.cg_type.lock();
-    match *parent_type {
-        CgroupType::Domain => *parent_type = CgroupType::DomainThreaded,
-        CgroupType::DomainThreaded | CgroupType::Threaded => {}
-        CgroupType::DomainInvalid => return Err(FsError::Unsupported),
+    let dom = threaded_domain(parent);
+    if !dom.is_valid_domain() || !dom.can_be_thread_root() {
+        return Err(FsError::Unsupported);
     }
-    drop(parent_type);
-    *cg.cg_type.lock() = CgroupType::Threaded;
+    cg.threaded.store(true, Ordering::Release);
+    // `cgroup_apply_control`: a threaded cgroup keeps only threaded
+    // controllers; its domain controller states go offline.
+    let removed: Vec<(&'static str, Arc<dyn ControllerState>)> = mutate_ctrl_state(cg, |states| {
+        let names: Vec<&'static str> = states
+            .keys()
+            .copied()
+            .filter(|name| !is_threaded_controller(name))
+            .collect();
+        names
+            .into_iter()
+            .filter_map(|name| states.remove(name).map(|state| (name, state)))
+            .collect()
+    });
+    for (name, state) in removed {
+        #[cfg(feature = "cgroup-memory")]
+        if name == "memory" {
+            memory::offline_memcg(&state);
+        }
+        let _ = name;
+        drop(state);
+    }
+    Ok(())
+}
+
+/// Linux `cgroup_vet_subtree_control_enable`: may `cg` start distributing
+/// the newly enabled controllers `enable`?
+fn vet_subtree_control_enable(cg: &Arc<Cgroup>, enable: &[&'static str]) -> Result<(), FsError> {
+    if enable.is_empty() {
+        return Ok(());
+    }
+    if !threaded_domain(cg).is_valid_domain() {
+        return Err(FsError::Unsupported);
+    }
+    if cg.is_mixable() {
+        return Ok(());
+    }
+    if enable.iter().any(|name| !is_threaded_controller(name)) {
+        // Domain controllers cannot be enabled inside a thread subtree.
+        if cg.is_thread_root() || cg.is_threaded() {
+            return Err(FsError::Unsupported);
+        }
+    } else if cg.can_be_thread_root() || cg.is_threaded() {
+        // Threaded controllers handle internal competition and are always
+        // allowed in a (prospective) thread subtree.
+        return Ok(());
+    }
+    // No-internal-process constraint: a cgroup holding tasks cannot start
+    // distributing resources to children.
+    if cg.has_tasks() {
+        return Err(FsError::Busy);
+    }
     Ok(())
 }
 
@@ -1792,15 +2094,15 @@ fn store_subtree_control(cg: &Arc<Cgroup>, text: &str) -> Result<(), FsError> {
         }
     }
 
-    // No-internal-process constraint: can't start distributing
-    // resources to children while this (non-root) cgroup still holds
-    // member processes.
-    if !cg.is_root()
-        && changes.values().any(|enable| *enable)
-        && (!cg.members.lock().is_empty() || !cg.threads.lock().is_empty())
-    {
-        return Err(FsError::Busy);
-    }
+    let newly_enabled: Vec<&'static str> = {
+        let enabled = cg.enabled.lock();
+        changes
+            .iter()
+            .filter(|&(name, &enable)| enable && !enabled.contains(name))
+            .map(|(&name, _)| name)
+            .collect()
+    };
+    vet_subtree_control_enable(cg, &newly_enabled)?;
 
     let mut enabled = cg.enabled.lock();
     let children = cg.children.lock();
@@ -1823,6 +2125,11 @@ fn store_subtree_control(cg: &Arc<Cgroup>, text: &str) -> Result<(), FsError> {
             if let Some(ctrl) = controller::find(name) {
                 let parent_cs = cg.ctrl_state.lock().get(name).cloned();
                 for child in children.values() {
+                    // A threaded child only takes threaded controllers (the
+                    // mixable root can distribute both kinds).
+                    if child.is_threaded() && !is_threaded_controller(name) {
+                        continue;
+                    }
                     let state = ctrl.new_state(parent_cs.clone());
                     mutate_ctrl_state(child, |states| {
                         states.entry(name).or_insert(state);
@@ -2075,6 +2382,12 @@ impl FileOps for CgroupAttrFile {
         if self.is_events() {
             let gen = self.cg.events_gen.load(Ordering::Acquire);
             self.seen_gen.store(gen, Ordering::Release);
+        }
+        // Linux `cgroup_procs_start`: processes of a threaded subtree belong
+        // to its thread root, so a threaded cgroup's `cgroup.procs` read is
+        // EOPNOTSUPP.
+        if matches!(self.kind, FileKind::Core(CoreFile::Procs)) && self.cg.is_threaded() {
+            return Box::pin(async move { Err(FsError::Unsupported) });
         }
         let content = self.content();
         Box::pin(async move {

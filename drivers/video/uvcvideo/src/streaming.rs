@@ -47,6 +47,25 @@ pub enum PixelFmt {
     Unknown,
 }
 
+impl PixelFmt {
+    /// The V4L2 fourcc this format is advertised and committed under, or
+    /// `None` for formats V4L2 cannot name (stream-based, unknown GUIDs).
+    /// The built-in node's format table (`v4l2_ioctl::uvc_to_v4l2_formats`)
+    /// and the loadable `uvcvideo.ko`'s format lookup both use this one
+    /// mapping, so a format the node advertises is the format the module
+    /// commits. Frame-based formats are named H.264 (Linux `uvc_fmts[]`
+    /// maps the frame-based H.264 GUID the same way).
+    pub const fn v4l2_fourcc(self) -> Option<u32> {
+        match self {
+            PixelFmt::Yuyv => Some(u32::from_le_bytes(*b"YUYV")),
+            PixelFmt::Nv12 => Some(u32::from_le_bytes(*b"NV12")),
+            PixelFmt::Mjpeg => Some(u32::from_le_bytes(*b"MJPG")),
+            PixelFmt::FrameBased => Some(u32::from_le_bytes(*b"H264")),
+            PixelFmt::StreamBased | PixelFmt::Unknown => None,
+        }
+    }
+}
+
 /// A single supported resolution + interval combination.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct FrameMode {

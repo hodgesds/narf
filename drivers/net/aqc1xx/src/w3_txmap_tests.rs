@@ -263,6 +263,7 @@ fn smoke_aqc_w3_txmap_skb_tx_hash_uses_rx_queue() -> TestResult {
     let info = TxSkbInfo {
         priority: 5,
         rx_queue: Some(6),
+        edt_ns: 0,
     };
     kt_assert_eq!(ndev.tx_select_queue_skb(&frame, info), 6);
     TestResult::Pass
