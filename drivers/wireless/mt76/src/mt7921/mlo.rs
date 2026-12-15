@@ -199,6 +199,81 @@ pub(crate) fn basic_mle_ap_mld_mac(ies: &[u8]) -> Option<[u8; 6]> {
     None
 }
 
+/// Parsed EHT Operation element (extension id 106), the source
+/// of the disabled-subchannel (puncturing) bitmap the per-link
+/// BSS EHT TLV encoder (`encode_uni_bss_eht_tlv`) consumes.
+/// That encoder had no caller because nothing parsed this
+/// element (tracker #3754 remainder 2).
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub(crate) struct EhtOperation {
+    /// EHT Operation Information channel width field (2 bits),
+    /// when the information field is present.
+    pub channel_width: Option<u8>,
+    /// CCFS0 / CCFS1, when the information field is present.
+    pub ccfs0: Option<u8>,
+    pub ccfs1: Option<u8>,
+    /// Disabled Subchannel Bitmap; 0 when not present (no
+    /// puncturing), matching upstream's `punctured` default.
+    pub disabled_subchannel_bitmap: u16,
+}
+
+/// EHT Operation element from a management frame's information
+/// elements, if present and well-formed.
+///
+/// Linux layout (`include/linux/ieee80211.h`
+/// `ieee80211_eht_operation`): extension element 255/106, then
+/// `params` (bit0 `IEEE80211_EHT_OPER_INFO_PRESENT`, bit1
+/// `IEEE80211_EHT_OPER_DISABLED_SUBCHAN_BITMAP_PRESENT`),
+/// Basic EHT-MCS And NSS Set (4 bytes), then the optional
+/// Operation Information (`control` channel width in bits1:0,
+/// `ccfs0`, `ccfs1`) and, when bit1 is set, the 16-bit
+/// little-endian Disabled Subchannel Bitmap. A bitmap-present
+/// bit without the information field, or any truncation,
+/// yields `None` — never a partial bitmap.
+pub(crate) fn parse_eht_operation(ies: &[u8]) -> Option<EhtOperation> {
+    let mut rest = ies;
+    while rest.len() >= 2 {
+        let (id, len) = (rest[0], usize::from(rest[1]));
+        let body = rest.get(2..2 + len)?;
+        if id == 255 && body.first() == Some(&106) {
+            // body: [106, params, basic_mcs_nss[4], optional...]
+            let params = *body.get(1)?;
+            if body.len() < 6 {
+                return None;
+            }
+            let info_present = params & 0x01 != 0;
+            let bitmap_present = params & 0x02 != 0;
+            if bitmap_present && !info_present {
+                return None;
+            }
+            if !info_present {
+                return Some(EhtOperation {
+                    channel_width: None,
+                    ccfs0: None,
+                    ccfs1: None,
+                    disabled_subchannel_bitmap: 0,
+                });
+            }
+            let control = *body.get(6)?;
+            let ccfs0 = *body.get(7)?;
+            let ccfs1 = *body.get(8)?;
+            let bitmap = if bitmap_present {
+                u16::from_le_bytes([*body.get(9)?, *body.get(10)?])
+            } else {
+                0
+            };
+            return Some(EhtOperation {
+                channel_width: Some(control & 0x03),
+                ccfs0: Some(ccfs0),
+                ccfs1: Some(ccfs1),
+                disabled_subchannel_bitmap: bitmap,
+            });
+        }
+        rest = &rest[2 + len..];
+    }
+    None
+}
+
 /// BSS slot time in µs for a UNI BSS record (upstream
 /// `phy->slottime`): 20 (long slot) on 2.4 GHz, 9 (short slot) on
 /// 5/6 GHz. NARF does not model short-slot negotiation, so the
