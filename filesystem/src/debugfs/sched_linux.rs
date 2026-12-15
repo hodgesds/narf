@@ -42,7 +42,7 @@ use crate::FsError;
 type Feature = (&'static str, fn() -> bool, fn(), fn());
 
 /// The features NARF honours, in `kernel/sched/features.h` order.
-const FEATURES: [Feature; 2] = [
+const FEATURES: [Feature; 3] = [
     (
         "NEXT_BUDDY",
         narf_scheduler::wake_next_enabled,
@@ -54,6 +54,15 @@ const FEATURES: [Feature; 2] = [
         narf_scheduler::wake_preempt_enabled,
         narf_scheduler::enable_wake_preempt,
         narf_scheduler::disable_wake_preempt,
+    ),
+    // Gaming/latency mode (NARF extension): drop the EEVDF protected slice so a
+    // woken eligible peer preempts at once. DEFAULT OFF — keeps NARF's
+    // throughput-favoring default; opt in for low wakeup latency.
+    (
+        "PREEMPT_SHORT",
+        narf_scheduler::preempt_short_enabled,
+        narf_scheduler::enable_preempt_short,
+        narf_scheduler::disable_preempt_short,
     ),
 ];
 

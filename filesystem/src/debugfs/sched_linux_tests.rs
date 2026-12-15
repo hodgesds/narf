@@ -62,14 +62,16 @@ fn smoke_debugfs_sched_features() -> TestResult {
     if file.stat().mode.perms != 0o644 {
         return TestResult::Fail("features mode");
     }
-    let (next, preempt) = (
+    let (next, preempt, short) = (
         narf_scheduler::wake_next_enabled(),
         narf_scheduler::wake_preempt_enabled(),
+        narf_scheduler::preempt_short_enabled(),
     );
     let want = alloc::format!(
-        "{}NEXT_BUDDY {}WAKEUP_PREEMPTION \n",
+        "{}NEXT_BUDDY {}WAKEUP_PREEMPTION {}PREEMPT_SHORT \n",
         if next { "" } else { "NO_" },
-        if preempt { "" } else { "NO_" }
+        if preempt { "" } else { "NO_" },
+        if short { "" } else { "NO_" }
     );
     if read(&file) != want {
         return TestResult::Fail("features text");
