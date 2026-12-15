@@ -1149,3 +1149,63 @@ fn its_live_tables_and_lpi_delivery() -> TestResult {
 }
 #[cfg(target_arch = "aarch64")]
 kernel_test_in!("interrupts/its", its_live_tables_and_lpi_delivery);
+
+/// Freeing a vector releases the ITS events still translated to its LPI
+/// (`irq_shutdown` + `its_irq_domain_deactivate` + `its_irq_domain_free`),
+/// as a driver that frees its MSI vector without unmapping relies on: the
+/// LPI is disabled, the device keeps its other events, and a device left
+/// with none is unmapped. Before this, the event outlived the vector and
+/// kept its LPI enabled for the vector's next owner.
+#[cfg(target_arch = "aarch64")]
+fn its_vector_free_releases_its_events() -> TestResult {
+    use crate::aarch64::its;
+    let Some(s) = its::status() else {
+        return TestResult::Skip("ITS not initialised on this machine");
+    };
+    // Next to the live test's DeviceID; no PCI function on segment 0 maps
+    // to it.
+    let dev = (s.device_ids.min(1 << 20) - 2) as u32;
+    let Ok(first) = crate::vector::alloc() else {
+        return TestResult::Skip("no free vector");
+    };
+    let Ok(second) = crate::vector::alloc() else {
+        let _ = crate::vector::free(first);
+        return TestResult::Skip("no second free vector");
+    };
+    let enabled = Some(c::lpi_prop_byte(true));
+    let disabled = Some(c::lpi_prop_byte(false));
+    let (lpi1, lpi2) = (its::lpi_for_vector(first), its::lpi_for_vector(second));
+    // The bus's mapping: event = vector, LPI = the vector's.
+    // SAFETY: test-owned DeviceID with no hardware behind it.
+    let mapped = unsafe {
+        its::map_event(dev, u32::from(first), lpi1, 0).is_ok()
+            && its::map_event(dev, u32::from(second), lpi2, 0).is_ok()
+    };
+    let enabled_before = its::lpi_config(lpi1) == enabled && its::lpi_config(lpi2) == enabled;
+    let _ = crate::vector::free(first);
+    let first_released = its::lpi_config(lpi1) == disabled;
+    let kept = its::device_info(dev).is_some() && its::lpi_config(lpi2) == enabled;
+    let _ = crate::vector::free(second);
+    let second_released = its::lpi_config(lpi2) == disabled;
+    let device_gone = its::device_info(dev).is_none();
+    if !mapped || !enabled_before {
+        // SAFETY: nothing raises the test DeviceID.
+        let _ = unsafe { its::free_device(dev) };
+        return TestResult::Fail("events mapped with their LPIs enabled");
+    }
+    if !first_released {
+        return TestResult::Fail("a freed vector's LPI is disabled");
+    }
+    if !kept {
+        return TestResult::Fail("the device keeps its other event and LPI");
+    }
+    if !second_released {
+        return TestResult::Fail("the last freed vector's LPI is disabled");
+    }
+    if !device_gone {
+        return TestResult::Fail("a device left with no events is unmapped");
+    }
+    TestResult::Pass
+}
+#[cfg(target_arch = "aarch64")]
+kernel_test_in!("interrupts/its", its_vector_free_releases_its_events);

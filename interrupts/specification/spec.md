@@ -576,7 +576,13 @@ sets the LPI's enable bit, and issues MAPD / MAPTI / INV / SYNC; a second map
 for the same DeviceID reuses its ITT. The MAPTI targets the collection of the
 CPU the core chose (`its_irq_domain_activate`; `collection_for` brings that
 CPU's redistributor up for LPIs on first use), and re-mapping an event to the
-same LPI only moves it (MOVI). Command
+same LPI only moves it (MOVI). Each event records its collection's
+redistributor, and the SYNC after a MOVI, DISCARD or INT names it
+(`dev_event_to_col`). `vector::free` releases the ITS side of the vector
+(`irq_shutdown` + `its_irq_domain_deactivate` + `its_irq_domain_free`): every
+event still translated to its LPI is invalidated with the LPI disabled, then
+DISCARDed, and a device left with no events is unmapped (MAPD V=0) and its ITT
+freed; a later `map_event` maps it again. Command
 submission is bounded (~1 s per wait) and reports `GITS_CREADR.Stalled` as
 `ItsError::CmdStalled`. MSI-X (`narf_bus::msix`) and the Navi48 MSI route
 translate the PCI RID through `pci_device_id` before mapping.
