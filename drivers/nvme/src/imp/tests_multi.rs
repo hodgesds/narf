@@ -779,6 +779,7 @@ fn verdict_id(sn: u8, fr: u8) -> super::IdentifyController {
         vwc: 0,
         oncs: 0,
         aerl: 3,
+        subnqn: [0; 256],
     }
 }
 

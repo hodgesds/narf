@@ -49,6 +49,10 @@ pub struct NvmeController {
     pub firmware_rev: [u8; 8],
     /// Identify Controller CNTLID.
     pub cntlid: u16,
+    /// Identify Controller SUBNQN (bytes 768..1024).
+    pub subsysnqn: [u8; 256],
+    /// Programmed I/O submission-queue depth (`sqsize`).
+    pub sqsize: u32,
     /// `/dev/nvme<instance>`'s device number.
     pub devt: (u32, u32),
     /// The controller's live `nvme_ctrl_state` name, by instance.
@@ -384,6 +388,15 @@ fn materialize_nvme(c: &NvmeController) {
     const_attr(&node, "serial", fixed_str(&c.serial));
     const_attr(&node, "firmware_rev", fixed_str(&c.firmware_rev));
     const_attr(&node, "cntlid", format!("{}\n", c.cntlid));
+    // Remaining `nvme_dev_attrs` identity attrs (tracker #3752):
+    // cnum is the controller instance, subsysnqn the Identify
+    // SUBNQN field, sqsize the programmed I/O SQ depth, and
+    // numa_node -1 (no node affinity is recorded for the PCI
+    // function, which is what Linux reports then).
+    const_attr(&node, "cnum", format!("{}\n", c.instance));
+    const_attr(&node, "subsysnqn", fixed_str(&c.subsysnqn));
+    const_attr(&node, "sqsize", format!("{}\n", c.sqsize));
+    const_attr(&node, "numa_node", "-1\n".to_string());
     // `nvme_pci_ctrl_ops.name` and `nvme_pci_get_address`.
     const_attr(&node, "transport", "pcie\n".to_string());
     const_attr(&node, "address", format!("{}\n", pci_slot_name(c.pci)));
@@ -585,6 +598,12 @@ fn smoke_sysfs_block_host_parents() -> narf_kernel_test::TestResult {
         serial: [b'S'; 20],
         firmware_rev: *b"1.0     ",
         cntlid: 0x41,
+        subsysnqn: {
+            let mut nqn = [0u8; 256];
+            nqn[..22].copy_from_slice(b"nqn.2026-12.org.narf.1");
+            nqn
+        },
+        sqsize: 256,
         devt: (240, 247),
         state: |_| "live",
     });
@@ -675,6 +694,10 @@ fn smoke_sysfs_block_host_parents() -> narf_kernel_test::TestResult {
         if show(&ctrl, "model") != "NARF NVMe fixture                       \n"
             || show(&ctrl, "firmware_rev") != "1.0     \n"
             || show(&ctrl, "cntlid") != "65\n"
+            || show(&ctrl, "cnum") != "247\n"
+            || show(&ctrl, "subsysnqn") != "nqn.2026-12.org.narf.1\n"
+            || show(&ctrl, "sqsize") != "256\n"
+            || show(&ctrl, "numa_node") != "-1\n"
             || show(&ctrl, "transport") != "pcie\n"
             || show(&ctrl, "address") != "fffe:12:03.0\n"
             || show(&ctrl, "state") != "live\n"
