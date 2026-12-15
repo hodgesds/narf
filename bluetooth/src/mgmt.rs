@@ -82,6 +82,8 @@ const OP_ADD_REMOTE_OOB_DATA: u16 = 0x0021;
 const OP_REMOVE_REMOTE_OOB_DATA: u16 = 0x0022;
 const OP_START_DISCOVERY: u16 = 0x0023;
 const OP_STOP_DISCOVERY: u16 = 0x0024;
+const OP_BLOCK_DEVICE: u16 = 0x0026;
+const OP_UNBLOCK_DEVICE: u16 = 0x0027;
 const OP_SET_ADVERTISING: u16 = 0x0029;
 const OP_SET_BREDR: u16 = 0x002a;
 const OP_SET_STATIC_ADDRESS: u16 = 0x002b;
@@ -167,6 +169,24 @@ const DEFAULT_SETTINGS: u32 = SETTING_BREDR | SETTING_LE;
 /// mechanism; this map is the mgmt-level record (it gates
 /// DEVICE_FOUND publication and validates STOP_DISCOVERY).
 static DISCOVERING: IrqSafeSpinLock<BTreeMap<u16, u8>> = IrqSafeSpinLock::new(BTreeMap::new());
+
+/// Blocked peers per controller (BLOCK_DEVICE 0x0026 /
+/// UNBLOCK_DEVICE 0x0027): `[address_type, bd_addr]` keys, the
+/// same peer key shape as [`PENDING_PAIR`]. Linux keeps this as
+/// the hdev blocked list and refuses connections from it; the
+/// registry + [`is_blocked`] query land here, enforcement in
+/// the pump connect path is the follow-on (tracker #3748).
+static BLOCKED: IrqSafeSpinLock<BTreeMap<u16, BTreeSet<[u8; 7]>>> =
+    IrqSafeSpinLock::new(BTreeMap::new());
+
+/// Whether `peer` (`[address_type, bd_addr]`) is blocked on
+/// controller `index`.
+pub(crate) fn is_blocked(index: u16, peer: &[u8; 7]) -> bool {
+    BLOCKED
+        .lock()
+        .get(&index)
+        .is_some_and(|set| set.contains(peer))
+}
 
 /// LE scan parameters recorded by SET_SCAN_PARAMS, keyed by HCI
 /// index: (interval, window) in 0.625 ms units. Used by the next
@@ -308,6 +328,7 @@ static PROGRAMMED_RANDOM_ADDR: IrqSafeSpinLock<BTreeMap<u16, [u8; 6]>> =
 pub fn __test_reset() {
     SETTINGS.lock().clear();
     DISCOVERING.lock().clear();
+    BLOCKED.lock().clear();
     SCAN_PARAMS.lock().clear();
     PENDING_PAIR.lock().clear();
     IO_CAPABILITY.lock().clear();
@@ -2482,6 +2503,37 @@ pub fn passkey_notify(index: usize, peer: [u8; 7], passkey: u32) {
     narf_filesystem::bluetooth::publish_mgmt_event(&frame(EV_PASSKEY_NOTIFY, index as u16, &data));
 }
 
+/// BLOCK_DEVICE (0x0026) / UNBLOCK_DEVICE (0x0027): params are
+/// one `mgmt_addr_info` (bdaddr 6 + address type 1); the reply
+/// echoes it (`mgmt_rp_block_device`). An all-zero address or an
+/// address type above LE random is INVALID_PARAMS (kernel
+/// `mgmt_block_device` validates the type the same way).
+/// Blocking an already-blocked peer and unblocking a peer that
+/// is not blocked both succeed, matching the kernel's
+/// idempotent list update.
+fn block_device(index: u16, opcode: u16, params: &[u8], block: bool) -> Vec<u8> {
+    if (index as usize) >= controller::controller_count() {
+        return cmd_status(index, opcode, STATUS_INVALID_INDEX);
+    }
+    if params.len() < 7 || params[6] > ADDR_LE_RANDOM || params[..6] == [0; 6] {
+        return cmd_status(index, opcode, STATUS_INVALID_PARAMS);
+    }
+    // Peer key shape is [address_type, bd_addr]; the wire order
+    // is bdaddr then type.
+    let mut peer = [0u8; 7];
+    peer[0] = params[6];
+    peer[1..].copy_from_slice(&params[..6]);
+    {
+        let mut blocked = BLOCKED.lock();
+        if block {
+            blocked.entry(index).or_default().insert(peer);
+        } else if let Some(set) = blocked.get_mut(&index) {
+            set.remove(&peer);
+        }
+    }
+    cmd_complete(index, opcode, STATUS_SUCCESS, &params[..7])
+}
+
 /// Handle one mgmt command frame (as received on an `HCI_CHANNEL_CONTROL`
 /// socket) and return the reply frame(s) to queue back to userspace. A
 /// malformed (too-short) frame yields no reply — the socket layer rejects
@@ -2545,6 +2597,8 @@ pub fn handle(command: &[u8]) -> Vec<Vec<u8>> {
                 OP_REMOVE_REMOTE_OOB_DATA,
                 OP_START_DISCOVERY,
                 OP_STOP_DISCOVERY,
+                OP_BLOCK_DEVICE,
+                OP_UNBLOCK_DEVICE,
                 OP_SET_ADVERTISING,
                 OP_SET_BREDR,
                 OP_SET_STATIC_ADDRESS,
@@ -2660,6 +2714,8 @@ pub fn handle(command: &[u8]) -> Vec<Vec<u8>> {
         OP_SET_SCAN_PARAMS => alloc::vec![set_scan_params(index, params)],
         OP_START_DISCOVERY => alloc::vec![start_discovery(index, params)],
         OP_STOP_DISCOVERY => alloc::vec![stop_discovery(index, params)],
+        OP_BLOCK_DEVICE => alloc::vec![block_device(index, opcode, params, true)],
+        OP_UNBLOCK_DEVICE => alloc::vec![block_device(index, opcode, params, false)],
         OP_DISCONNECT => disconnect_device(index, params),
         OP_GET_CONNECTIONS => alloc::vec![get_connections(index)],
         OP_PIN_CODE_REPLY => alloc::vec![pin_code_reply(index, opcode, params)],
@@ -2975,6 +3031,47 @@ mod tests {
         TestResult::Pass
     }
     kernel_test_in!("bluetooth/mgmt", smoke_mgmt_unknown_command_and_index_list);
+
+    fn smoke_mgmt_block_unblock_device() -> TestResult {
+        let (_lt, index) = setup_controller(controller::ControllerInfo::default());
+        // bdaddr + LE public type.
+        let addr = [0xAA, 0xBB, 0xCC, 0xDD, 0xEE, 0xFF, ADDR_LE_PUBLIC];
+        let peer = [ADDR_LE_PUBLIC, 0xAA, 0xBB, 0xCC, 0xDD, 0xEE, 0xFF];
+        if is_blocked(index, &peer) {
+            return TestResult::Fail("peer blocked before BLOCK_DEVICE");
+        }
+        let r = handle(&mgmt_cmd(OP_BLOCK_DEVICE, index, &addr));
+        if !is_cmd_complete(&r, OP_BLOCK_DEVICE, STATUS_SUCCESS) || r[0][9..16] != addr[..] {
+            return TestResult::Fail("BLOCK_DEVICE reply must echo mgmt_addr_info");
+        }
+        if !is_blocked(index, &peer) {
+            return TestResult::Fail("BLOCK_DEVICE did not record the peer");
+        }
+        // Idempotent re-block, then unblock clears it.
+        let r = handle(&mgmt_cmd(OP_BLOCK_DEVICE, index, &addr));
+        if !is_cmd_complete(&r, OP_BLOCK_DEVICE, STATUS_SUCCESS) {
+            return TestResult::Fail("re-BLOCK_DEVICE must succeed");
+        }
+        let r = handle(&mgmt_cmd(OP_UNBLOCK_DEVICE, index, &addr));
+        if !is_cmd_complete(&r, OP_UNBLOCK_DEVICE, STATUS_SUCCESS) || is_blocked(index, &peer) {
+            return TestResult::Fail("UNBLOCK_DEVICE did not clear the peer");
+        }
+        // Bad type / zero address / short params / bad index.
+        let bad_type = handle(&mgmt_cmd(OP_BLOCK_DEVICE, index, &[1, 2, 3, 4, 5, 6, 0x03]));
+        let zero = handle(&mgmt_cmd(OP_BLOCK_DEVICE, index, &[0, 0, 0, 0, 0, 0, 0]));
+        let short = handle(&mgmt_cmd(OP_BLOCK_DEVICE, index, &[1, 2, 3]));
+        let bad_index = handle(&mgmt_cmd(OP_BLOCK_DEVICE, 0x00ff, &addr));
+        if !is_cmd_status(&bad_type, OP_BLOCK_DEVICE, STATUS_INVALID_PARAMS)
+            || !is_cmd_status(&zero, OP_BLOCK_DEVICE, STATUS_INVALID_PARAMS)
+            || !is_cmd_status(&short, OP_BLOCK_DEVICE, STATUS_INVALID_PARAMS)
+            || !is_cmd_status(&bad_index, OP_BLOCK_DEVICE, STATUS_INVALID_INDEX)
+        {
+            return TestResult::Fail("BLOCK_DEVICE validation wrong");
+        }
+        cleanup_mgmt();
+        TestResult::Pass
+    }
+    kernel_test_in!("bluetooth/mgmt", smoke_mgmt_block_unblock_device);
 
     fn smoke_mgmt_set_powered_toggles_settings() -> TestResult {
         use crate::transport::LoopbackTransport;
