@@ -88,6 +88,14 @@ pub struct IntelHda {
     /// `capture as usize`, queried with `supported_formats`. HDMI/DP
     /// playback rates come from the sink ELD instead.
     pub(super) supported_rates: [Vec<narf_drivers_sound::format::SampleRate>; 2],
+    /// Resolved sample width of the last configure per direction,
+    /// indexed by `capture as usize`: Linux
+    /// `snd_hdac_calc_stream_format` caps an S32_LE stream at the
+    /// codec's `AC_PAR_PCM` width (20/24/32), so the stream and
+    /// converter format words carry that width, not always 32.
+    /// `configure_paths` resolves it (the minimum across routed
+    /// converters); stream prepare reads it for SDnFMT.
+    pub(super) stream_bps: [AtomicU32; 2],
     /// Brought up and ready for its card, codecs or not (Linux registers a
     /// card for a link with no codec too).
     pub ready: bool,
@@ -443,6 +451,7 @@ impl IntelHda {
             inputs: Vec::new(),
             supported_formats: [Vec::new(), Vec::new()],
             supported_rates: [Vec::new(), Vec::new()],
+            stream_bps: [AtomicU32::new(32), AtomicU32::new(32)],
             streams: [
                 IrqSafeSpinLock::new(super::stream::Stream::new(counts.0, false)),
                 IrqSafeSpinLock::new(super::stream::Stream::new(0, true)),

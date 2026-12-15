@@ -124,6 +124,14 @@ impl Stream {
         ring.reset();
         self.last_position = 0;
         let mut format = pack_sdfmt(ring.params.format, ring.params.rate, ring.params.channels);
+        // Cap the bits field at the width configure_paths resolved
+        // from the codec's AC_PAR_PCM word (Linux
+        // snd_hdac_calc_stream_format), matching the converter
+        // format word; an S32_LE stream on a 24-bit codec is 24.
+        let bps =
+            dev.stream_bps[usize::from(self.capture)].load(core::sync::atomic::Ordering::Acquire);
+        format =
+            (format & !(0b111 << 4)) | (IntelHda::fmt_bits_capped(ring.params.format, bps) << 4);
         // IEC 61937 to a GPU port: SDnFMT TYPE, as azx_pcm_prepare's
         // snd_hdac_spdif_stream_format sets it.
         if !self.capture && !dev.hdmi.lock().is_empty() && dev.stream_non_pcm() {

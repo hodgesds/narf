@@ -1356,7 +1356,8 @@ impl IntelHda {
                     (port.output, port.sink.is_some() && !before[index])
                 };
                 if gained && active.contains(&output) {
-                    self.configure_path(&self.outputs[output], output, false, params)?;
+                    let bps = self.stream_bps[0].load(Ordering::Acquire);
+                    self.configure_path(&self.outputs[output], output, false, params, bps)?;
                 }
             }
         }

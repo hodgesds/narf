@@ -67,12 +67,6 @@ impl IntelHda {
             *self.input.lock() = self.inputs.first().cloned();
         }
     }
-    /// The `AC_PAR_PCM` (parameter 0x0a) size bit for `format`.
-    ///
-    /// Linux reads the same word in `snd_hda_query_supported_pcm`
-    /// (sound/pci/hda/hda_codec.c) to build a PCM's format constraint. Shared
-    /// by the capability query and by `configure_paths`'s enforcement so the
-    /// set a card ADVERTISES and the set it ACCEPTS are the same set.
     /// The `AC_PAR_PCM` rate bit for `rate`. Linux
     /// `snd_hdac_query_supported_pcm` (`sound/hda/core/device.c`)
     /// walks `rate_bits[]` in order — 8k, 11.025k, 16k, 22.05k, 32k,
@@ -144,12 +138,74 @@ impl IntelHda {
         supported
     }
 
+    /// The `AC_PAR_PCM` (parameter 0x0a) size bits for `format`.
+    ///
+    /// Linux reads the same word in `snd_hdac_query_supported_pcm`
+    /// (sound/hda/hdac_device.c) to build a PCM's format constraint:
+    /// bit 17 is 16-bit, and S32_LE is offered when any of the
+    /// 20/24/32 size bits (18/19/20) is set, with the stream width
+    /// capped at the codec's widest (`snd_hdac_calc_stream_format`:
+    /// `maxbps` 20/24/32 selects `AC_FMT_BITS_20/24/32`). S20_LE /
+    /// S24_LE are not offered: HDA samples are MSB-aligned, so the
+    /// 20/24-bit widths ride in the S32_LE container. Shared by the
+    /// capability query and by `configure_paths`'s enforcement so
+    /// the set a card ADVERTISES and the set it ACCEPTS are the
+    /// same set.
     fn pcm_size_bit(format: SampleFormat) -> Option<u32> {
         match format {
             SampleFormat::S16LE => Some(1 << 17),
-            SampleFormat::S32LE => Some(1 << 20),
+            SampleFormat::S32LE => Some((1 << 18) | (1 << 19) | (1 << 20)),
             _ => None,
         }
+    }
+
+    /// The widest sample width an `AC_PAR_PCM` word advertises
+    /// (Linux `snd_hdac_query_supported_pcm`'s `bps`): 32, 24 or 20
+    /// from size bits 20/19/18, `None` when it advertises none.
+    fn pcm_max_bps(pcm: u32) -> Option<u32> {
+        if pcm & (1 << 20) != 0 {
+            Some(32)
+        } else if pcm & (1 << 19) != 0 {
+            Some(24)
+        } else if pcm & (1 << 18) != 0 {
+            Some(20)
+        } else {
+            None
+        }
+    }
+
+    /// The SDnFMT/converter-format bits field for `format` at the
+    /// resolved width `bps` (HDA section 3.3.41: 1=16, 2=20, 3=24,
+    /// 4=32). Only S32_LE is capped; S16_LE is always 16.
+    pub(super) fn fmt_bits_capped(format: SampleFormat, bps: u32) -> u16 {
+        match (format, bps) {
+            (SampleFormat::S32LE, 20) => 0b010,
+            (SampleFormat::S32LE, 24) => 0b011,
+            _ => format.fmt_bits(),
+        }
+    }
+
+    /// The sample width one routed path can take for `params`:
+    /// 16 for S16_LE, the codec's `AC_PAR_PCM` maximum for S32_LE
+    /// (32 for the ATI HDMI grant, whose converters under-advertise).
+    fn path_bps(&self, path: &Path, params: HwParams) -> Result<u32, HdaError> {
+        if params.format == SampleFormat::S16LE {
+            return Ok(16);
+        }
+        let graph = &self.graphs[path.codec];
+        if hda_codec::is_ati_hdmi(graph) {
+            return Ok(32);
+        }
+        let converter = graph
+            .widget(path.nodes.converter_nid)
+            .ok_or(HdaError::NoCodecs)?;
+        let caps_nid = if converter.caps.format_override() {
+            converter.nid
+        } else {
+            graph.afg_nid
+        };
+        let pcm = self.verb(graph.addr, caps_nid, VERB_GET_PARAMETER | 0x0a)?;
+        Self::pcm_max_bps(pcm).ok_or(HdaError::NoOutputStream)
     }
 
     /// Formats every routed converter in `capture`'s direction can configure.
@@ -223,7 +279,9 @@ impl IntelHda {
     pub(super) fn configure_paths(&self, capture: bool, params: HwParams) -> Result<(), HdaError> {
         if capture {
             let path = self.input.lock().clone().ok_or(HdaError::NoOutputStream)?;
-            self.configure_path(&path, 0, true, params)?;
+            let bps = self.path_bps(&path, params)?;
+            self.stream_bps[1].store(bps, core::sync::atomic::Ordering::Release);
+            self.configure_path(&path, 0, true, params, bps)?;
             // A jack-driven source switch must not reset the user's
             // capture gain: the stored state is re-applied after
             // every capture configuration, same as playback volume.
@@ -237,9 +295,18 @@ impl IntelHda {
         // converters so a port that lost its sink stops taking the stream.
         self.refresh_hdmi(false)?;
         let routed = self.pcm_outputs();
+        // One stream format for every routed converter: the width
+        // is the minimum across them, as Linux's per-PCM `bps`.
+        let mut bps = 32;
         for (index, path) in self.outputs.iter().enumerate() {
             if routed.contains(&index) {
-                self.configure_path(path, index, false, params)?;
+                bps = bps.min(self.path_bps(path, params)?);
+            }
+        }
+        self.stream_bps[0].store(bps, core::sync::atomic::Ordering::Release);
+        for (index, path) in self.outputs.iter().enumerate() {
+            if routed.contains(&index) {
+                self.configure_path(path, index, false, params, bps)?;
             } else {
                 let graph = &self.graphs[path.codec];
                 self.verb(
@@ -261,6 +328,7 @@ impl IntelHda {
         output: usize,
         capture: bool,
         params: HwParams,
+        bps: u32,
     ) -> Result<(), HdaError> {
         let graph = &self.graphs[path.codec];
         let cad = graph.addr;
@@ -360,8 +428,12 @@ impl IntelHda {
             0x40
         };
         self.verb(cad, pin.nid, VERB_SET_PIN_WIDGET_CONTROL | ctl)?;
-        // AC_FMT_TYPE_NON_PCM (snd_hdac_spdif_stream_format).
+        // AC_FMT_TYPE_NON_PCM (snd_hdac_spdif_stream_format). The
+        // bits field is capped at the resolved width, matching
+        // SDnFMT at stream prepare.
         let mut format = pack_sdfmt(params.format, params.rate, params.channels) as u32;
+        format =
+            (format & !(0b111 << 4)) | (u32::from(Self::fmt_bits_capped(params.format, bps)) << 4);
         if ati {
             let spk_alloc = self.hdmi_sink(output).map_or(0, |sink| sink.spk_alloc);
             let channels = params.channels.count();

@@ -31,6 +31,10 @@ struct Model {
     /// lost response): each one decrements it.
     drop_next: usize,
     supports_32: bool,
+    /// The AFG `AC_PAR_PCM` word advertises 24-bit but not 32-bit
+    /// samples (size bit 19, not 20) — a codec Linux serves with
+    /// S32_LE capped at 24 bps.
+    max_bps_24: bool,
     /// Answer as an AMD GPU HDMI codec instead of the Realtek analog one.
     ati: bool,
     /// ATI: a surround monitor is on pin 3 (presence and ELD valid).
@@ -255,6 +259,9 @@ impl Model {
                 }
                 if command == make_verb(0, 1, VERB_GET_PARAMETER | 0xa) && !self.supports_32 {
                     reply &= !(1 << 20);
+                }
+                if command == make_verb(0, 1, VERB_GET_PARAMETER | 0xa) && self.max_bps_24 {
+                    reply = (reply & !(1 << 20)) | (1 << 19);
                 }
                 for (reply, extra) in [(0xdeadbeef, 0x10), (reply, 0)] {
                     self.rirb = (self.rirb + 1) & 255;
@@ -668,6 +675,8 @@ struct FixtureConfig {
     no_codecs: bool,
     /// Answer as the Intel Meteor Lake HDMI codec.
     intel: bool,
+    /// The codec's widest sample width is 24-bit (see Model).
+    max_bps_24: bool,
 }
 
 struct Fixture {
@@ -797,6 +806,7 @@ impl Fixture {
             seed_coef,
             no_codecs,
             intel,
+            max_bps_24,
         } = config;
         let memory = alloc_coherent(4096, DomainId::DRIVER_0).map_err(|_| "mmio alloc")?;
         let mmio = bar::MmioRegion {
@@ -832,6 +842,7 @@ impl Fixture {
                 stall: false,
                 drop_next: 0,
                 supports_32: true,
+                max_bps_24,
                 ati,
                 sink: false,
                 second_port,
@@ -5273,3 +5284,53 @@ fn native_hda_analog_rates_from_codec() -> TestResult {
     TestResult::Pass
 }
 kernel_test_in!("audio/hda", native_hda_analog_rates_from_codec);
+/// #3758: a codec whose `AC_PAR_PCM` word advertises 24-bit but
+/// not 32-bit samples still offers S32_LE (Linux
+/// `snd_hdac_query_supported_pcm`), and the stream/converter
+/// format words carry the 24-bit width (`AC_FMT_BITS_24`), not 32.
+/// Before this, such a codec lost S32_LE entirely.
+fn native_hda_s32_capped_at_codec_bps() -> TestResult {
+    let fixture = match Fixture::build_model(FixtureConfig {
+        max_bps_24: true,
+        ..Default::default()
+    }) {
+        Ok(f) => f,
+        Err(e) => return TestResult::Fail(e),
+    };
+    let dev = fixture.controller.as_ref().unwrap().clone();
+    let card = super::super::stream::Card(dev.clone());
+    use narf_drivers_sound::format::SampleFormat;
+    if !card
+        .capabilities(false)
+        .formats
+        .contains(&SampleFormat::S32LE)
+    {
+        return TestResult::Fail("24-bit codec must still offer S32_LE");
+    }
+    let mut playback = match card.open(false, 0) {
+        Ok(s) => s,
+        Err(_) => return TestResult::Fail("open"),
+    };
+    let mut params = super::super::stream::default_params();
+    params.format = SampleFormat::S32LE;
+    let first = fixture.model.verbs.len();
+    if playback.configure(params).is_err() || playback.prepare().is_err() {
+        return TestResult::Fail("S32 configure on a 24-bit codec");
+    }
+    // 48 kHz stereo at 24 bits: rate field 0, bits field 0b011,
+    // channels field 1.
+    let format = (0b011 << 4) | 1;
+    let verbs = &fixture.model.verbs[first..];
+    // SAFETY: Fixture owns the fake MMIO/DMA allocations until all
+    // test leases are dropped.
+    let sd_fmt = unsafe { dev.bar0.read16(sd_base(dev.output_stream_idx()) + SD_FMT) };
+    if u32::from(sd_fmt) != format
+        || !verbs
+            .iter()
+            .any(|v| (v >> 8) & 0xf00 == 0x200 && v & 0xffff == format)
+    {
+        return TestResult::Fail("stream/converter format must carry 24-bit width");
+    }
+    TestResult::Pass
+}
+kernel_test_in!("audio/hda", native_hda_s32_capped_at_codec_bps);
