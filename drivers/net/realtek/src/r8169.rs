@@ -2501,6 +2501,9 @@ pub struct RtlMtuControl {
 }
 
 impl narf_net::iface::DeviceControl for RtlMtuControl {
+    fn nic(&self) -> Option<&dyn narf_net::nic::NicControl> {
+        Some(self)
+    }
     fn configure(&self, config: &narf_net::iface::DeviceConfig) -> Result<(), i32> {
         let nic = &self.controller;
         // MTU first: a rejected MTU (`-EINVAL`) changes nothing.
@@ -2600,9 +2603,6 @@ impl narf_net::Interface for Rtl8168Nic {
     fn tx_ring(&self) -> &IrqSafeSpinLock<Option<Producer<Frame, TX_RING_N>>> {
         &self.nic.tx_ipc_ring
     }
-    fn nic(&self) -> Option<&dyn narf_net::nic::NicControl> {
-        Some(self)
-    }
 }
 
 /// The ethtool limits r8169 honestly reports: one queue, fixed
@@ -2649,7 +2649,7 @@ fn wol_opts_from_ethtool(wolopts: u32) -> Option<crate::features::WolOpts> {
 /// programmed set. Everything else keeps the trait defaults
 /// (-EOPNOTSUPP): settings/EEE/stats surfaces are follow-ons, and
 /// runtime PM stays gated on Daniel's r8169 runtime-PM call.
-impl narf_net::nic::NicControl for Rtl8168Nic {
+impl narf_net::nic::NicControl for RtlMtuControl {
     fn channels_supported(&self) -> bool {
         false
     }
@@ -2670,13 +2670,16 @@ impl narf_net::nic::NicControl for Rtl8168Nic {
     fn wol(&self) -> Result<narf_net::nic::WolInfo, i32> {
         Ok(narf_net::nic::WolInfo {
             supported: u32::from(crate::features::WolOpts::ANY.0),
-            wolopts: u32::from(self.nic.wol_opts().0),
+            wolopts: u32::from(self.controller.wol_opts().0),
             sopass: [0; 6],
         })
     }
     fn set_wol(&self, wol: narf_net::nic::WolInfo) -> Result<(), i32> {
         let opts = wol_opts_from_ethtool(wol.wolopts).ok_or(22)?;
-        self.nic.set_wol_opts(opts).map(|_| ()).map_err(|_| 5)
+        self.controller
+            .set_wol_opts(opts)
+            .map(|_| ())
+            .map_err(|_| 5)
     }
 }
 
