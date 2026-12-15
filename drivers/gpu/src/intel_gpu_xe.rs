@@ -1614,7 +1614,10 @@ impl XeFile {
     /// mirror advice reaches only mirror VMAs. An unknown VM is EINVAL
     /// (`xe_vm_lookup`), checked before the arguments. Purgeable advice
     /// reports retained storage through `retained_ptr` after the advice
-    /// applies, as `xe_madvise_purgeable_ret` copies it out last.
+    /// applies, as `xe_madvise_purgeable_retained_to_user` copies it out
+    /// last: a null `retained_ptr` reports nothing, and a non-null one
+    /// must point at a zeroed u32 on entry (EINVAL otherwise), checked
+    /// before the advice applies.
     async fn madvise(
         &self,
         info: &DeviceInfo,
@@ -1628,14 +1631,21 @@ impl XeFile {
             .map_err(|_| FsError::InvalidData)?;
         let advice = Madvise::parse(&wire, info.platform)?;
         let retained_ptr = match advice.advice {
-            Advice::Purgeable { retained_ptr, .. } => Some(retained_ptr),
+            Advice::Purgeable { retained_ptr, .. } if retained_ptr != 0 => Some(retained_ptr),
             _ => None,
         };
+        if let Some(retained_ptr) = retained_ptr {
+            let mut initial = [0u8; 4];
+            user.read(retained_ptr, &mut initial)?;
+            if u32::from_le_bytes(initial) != 0 {
+                return Err(FsError::InvalidData);
+            }
+        }
         let mut state = vm.state.lock().await;
-        apply(&vm, &mut state, &advice)?;
+        let retained = apply(&vm, &mut state, &advice)?;
         drop(state);
         if let Some(retained_ptr) = retained_ptr {
-            user.write(retained_ptr, &1u32.to_le_bytes())?;
+            user.write(retained_ptr, &u32::from(retained).to_le_bytes())?;
         }
         Ok(())
     }

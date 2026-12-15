@@ -21,11 +21,22 @@
 //! service's `-EACCES` for `DRM_XE_ATOMIC_CPU` on a discrete device.
 //!
 //! Where NARF departs from Linux:
-//! - `DRM_XE_VMA_ATTR_PURGEABLE_STATE` is accepted and always reports
-//!   retained storage through `purge_state_val.retained_ptr`: Xe objects
-//!   have no shrinker here (`xe_bo_madv_is_dontneed` has no consumer), and
-//!   DONTNEED is a hint the kernel may decline, so retained=1 is truthful
-//!   and no purge is fabricated (the i915 GEM_MADVISE precedent in-tree).
+//! - `DRM_XE_VMA_ATTR_PURGEABLE_STATE` (`madvise_purgeable`) records
+//!   WILLNEED/DONTNEED on each buffer object backing the range, on the
+//!   same purgeable state and shrinker as i915 GEM_MADVISE
+//!   (`GemObject::madvise_purgeable`), and reports retained storage
+//!   through `purge_state_val.retained_ptr`: retained=0 exactly when an
+//!   object in the range was already purged (`has_purged_bo`), never
+//!   fabricated. NARF keeps no per-VMA purgeable state, so DONTNEED is
+//!   recorded only when the range covers every mapping of the object
+//!   (in this VM, and no other VM maps it) — a partial-range DONTNEED
+//!   is declined, as the hint permits, rather than marking an object a
+//!   WILLNEED VMA still names. Imported, exported (PRIME-attached) and
+//!   USERPTR objects are likewise declined for DONTNEED. The shrinker
+//!   itself stays narrow (see `intel_gpu_gem`): system write-back
+//!   frames only, once unbound and solely handle-owned, under
+//!   same-open allocation pressure — no global reclaim hook, no
+//!   VRAM/WC purge — so
 //!   `DRM_XE_QUERY_CONFIG_FLAG_HAS_PURGING_SUPPORT` stays unadvertised.
 //! - A compressed PAT index is refused, as for a mirror bind: no flat-CCS
 //!   state follows the advice. (`xe_device_is_l2_flush_optimized` needs
@@ -38,7 +49,7 @@
 //!   zapped range has no running table to apply to.
 use super::{pat_entry, svm::MirrorVma, State, Vm, MAX_VA};
 use crate::{intel_gpu_exec::VmMapping, intel_gpu_gt::GtPlatform, intel_gpu_uapi::u32_at};
-use alloc::vec::Vec;
+use alloc::{sync::Arc, vec::Vec};
 use narf_filesystem::FsError;
 
 /// `DRM_XE_MEM_RANGE_ATTR_PREFERRED_LOC`.
@@ -290,13 +301,75 @@ fn advise_mirrors(
     Ok(changed)
 }
 
+/// `madvise_purgeable`: record WILLNEED/DONTNEED on each distinct buffer
+/// object backing `[start, end)` and return whether every such object's
+/// storage is retained (`!has_purged_bo`). NULL and mirror VMAs name no
+/// object and are skipped, as in Linux. A purged object stays purged and
+/// reports retained=false for either state. WILLNEED always applies — it
+/// is the promotion a recycle-from-cache caller relies on. DONTNEED is
+/// recorded only where it cannot strand a WILLNEED holder NARF cannot
+/// see per-VMA: the range must cover every mapping of the object in
+/// this VM, no other VM may map it (`vm_bind_count`), and it must not
+/// be imported, PRIME-attached or USERPTR (Linux blocks imported and
+/// exported dma-bufs from purgeable state). Declined DONTNEED still
+/// reports retained truthfully; the shrinker reclaims a recorded
+/// DONTNEED object later, once unbound, under allocation pressure.
+fn advise_purgeable(state: &State, start: u64, end: u64, dontneed: bool) -> bool {
+    let mut objects: Vec<Arc<crate::intel_gpu_gem::GemObject>> = Vec::new();
+    for mapping in state
+        .mappings
+        .iter()
+        .filter(|m| m.va < end && start < m.va + m.length)
+    {
+        if let Some(object) = &mapping.object {
+            if !objects.iter().any(|seen| Arc::ptr_eq(seen, object)) {
+                objects.push(object.clone());
+            }
+        }
+    }
+    let mut retained = true;
+    for object in &objects {
+        if object.is_purged() {
+            retained = false;
+            continue;
+        }
+        if !dontneed {
+            retained &= object.madvise_purgeable(false);
+            continue;
+        }
+        if object.is_imported() || object.is_userptr() || object.has_prime_attachments() {
+            continue;
+        }
+        let mut mine = 0usize;
+        let mut covered = true;
+        for mapping in state.mappings.iter().filter(|m| {
+            m.object
+                .as_ref()
+                .is_some_and(|other| Arc::ptr_eq(other, object))
+        }) {
+            mine += 1;
+            covered &= mapping.va >= start
+                && mapping
+                    .va
+                    .checked_add(mapping.length)
+                    .is_some_and(|limit| limit <= end);
+        }
+        if covered && object.vm_bind_count() as usize == mine {
+            retained &= object.madvise_purgeable(true);
+        }
+    }
+    retained
+}
+
 /// `xe_vm_madvise_ioctl` once the VM is found, with its state held: a closed
 /// VM is ENOENT; a preferred device other than the defaults is ENOENT
 /// (`xe_drm_pagemap_from_fd` without `CONFIG_DRM_XE_PAGEMAP`); garbage is
 /// collected first (`xe_svm_flush`); a range with no VMA does nothing; atomic
 /// advice over a buffer VMA its placements refuse is EINVAL. Then the VMAs
-/// split, the advice applies and changed parts are zapped.
-pub(crate) fn apply(vm: &Vm, state: &mut State, advice: &Madvise) -> Result<(), FsError> {
+/// split, the advice applies and changed parts are zapped. Returns the
+/// retained report for purgeable advice (`!has_purged_bo`, true when no
+/// object in the range was purged); true for every other advice.
+pub(crate) fn apply(vm: &Vm, state: &mut State, advice: &Madvise) -> Result<bool, FsError> {
     vm.check()?;
     if let Advice::PreferredLoc { devmem_fd, .. } = advice.advice {
         if devmem_fd as i32 > PREFERRED_LOC_DEFAULT_DEVICE {
@@ -311,7 +384,8 @@ pub(crate) fn apply(vm: &Vm, state: &mut State, advice: &Madvise) -> Result<(), 
         .iter()
         .any(|m| m.va < end && start < m.va + m.length);
     if !has_mapping && !mirrors.iter().any(|vma| vma.overlaps(start, end)) {
-        return Ok(());
+        // No VMA in range: nothing advised, and no purged BO to report.
+        return Ok(true);
     }
     if let Advice::Atomic(atomic) = advice.advice {
         let refused = state
@@ -325,12 +399,18 @@ pub(crate) fn apply(vm: &Vm, state: &mut State, advice: &Madvise) -> Result<(), 
             return Err(FsError::InvalidData);
         }
     }
+    // madvise_purgeable records on the objects themselves; no mapping
+    // changes and nothing is zapped (DONTNEED alone purges nothing).
+    let retained = match advice.advice {
+        Advice::Purgeable { state: value, .. } => {
+            advise_purgeable(state, start, end, value == PURGEABLE_STATE_DONTNEED)
+        }
+        _ => true,
+    };
     let mut mappings = state.mappings.clone();
     let mappings_changed = match advice.advice {
         // madvise_preferred_mem_loc: "TODO: Extend attributes to bo based
         // vmas"; madvise_atomic: nothing NARF stores for a buffer VMA.
-        // Purgeable advice retains storage (module notes), so no mapping
-        // changes and nothing is zapped.
         Advice::PreferredLoc { .. } | Advice::Atomic(_) | Advice::Purgeable { .. } => false,
         Advice::Pat(pat) => advise_mappings(&mut mappings, start, end, pat)?,
     };
@@ -348,5 +428,5 @@ pub(crate) fn apply(vm: &Vm, state: &mut State, advice: &Madvise) -> Result<(), 
             svm.zap(state, start, end);
         }
     }
-    Ok(())
+    Ok(retained)
 }

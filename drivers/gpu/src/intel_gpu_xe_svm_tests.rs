@@ -1155,13 +1155,21 @@ fn smoke_xe_madvise_without_svm_and_battlemage_system_pages() -> TestResult {
         };
         // No VMA in the range: nothing to advise, with or without GPUSVM.
         assert_eq!(call(&user), Ok(0), "{platform:?} opted={opted}");
-        // Purgeable DONTNEED reports retained storage at retained_ptr.
+        // Purgeable DONTNEED reports retained storage at retained_ptr,
+        // which must start zeroed (EINVAL otherwise); a null
+        // retained_ptr reports nothing and is admitted.
         user.wire.store(4096, &0xdead_u32.to_le_bytes());
         let mut purge = madvise_wire(0x10_0000, 0x1000, 3, 1, 0, 4096);
         put32(&mut purge, 24, vm);
         user.wire.store(64, &purge);
+        assert_eq!(call(&user), Err(FsError::InvalidData), "{platform:?} purgeable");
+        user.wire.store(4096, &0u32.to_le_bytes());
         assert_eq!(call(&user), Ok(0), "{platform:?} purgeable");
         assert_eq!(u32_at(&user.wire.load(4096, 4), 0), 1);
+        let mut purge = madvise_wire(0x10_0000, 0x1000, 3, 1, 0, 0);
+        put32(&mut purge, 24, vm);
+        user.wire.store(64, &purge);
+        assert_eq!(call(&user), Ok(0), "{platform:?} purgeable null retained");
         // An unknown VM, and bad arguments on a known one.
         put32(&mut wire, 24, vm + 100);
         user.wire.store(64, &wire);
@@ -1247,4 +1255,103 @@ fn smoke_xe_madvise_without_svm_and_battlemage_system_pages() -> TestResult {
 kernel_test_in!(
     "drivers/gpu/intel_gpu_xe",
     smoke_xe_madvise_without_svm_and_battlemage_system_pages
+);
+
+/// Xe purgeable wiring (`madvise_purgeable` over the i915 shrinker):
+/// DONTNEED over a range covering every mapping of an object records
+/// the advice (retained until the shrinker runs, and only once the
+/// object is unbound and solely handle-owned); a partial-range
+/// DONTNEED is declined rather than stranding the WILLNEED remainder;
+/// WILLNEED cancels a recorded DONTNEED; and WILLNEED over a purged
+/// object reports retained=false permanently (`has_purged_bo`).
+fn smoke_xe_madvise_purgeable_records_dontneed_and_reports_purged() -> TestResult {
+    use crate::intel_gpu_gem::GemState;
+    use crate::intel_gpu_xe_vm::{
+        madvise::{self, Advice, Madvise},
+        Vm,
+    };
+    let gem = GemState::new();
+    let vm = Vm::new(false, true, false).unwrap();
+    let mut state = narf_scheduler::block_on_spin(vm.state.lock());
+    let mapping = |object, va, length| crate::intel_gpu_exec::VmMapping {
+        object: Some(object),
+        va,
+        offset: 0,
+        length,
+        writable: true,
+        pat: 2,
+        dumpable: false,
+    };
+    let advise = |state: &mut _, start, end, value| {
+        madvise::apply(
+            &vm,
+            state,
+            &Madvise {
+                vm_id: 0,
+                start,
+                end,
+                advice: Advice::Purgeable {
+                    state: value,
+                    retained_ptr: 0,
+                },
+            },
+        )
+    };
+
+    // Whole-object DONTNEED: retained while bound, shrinker held off
+    // by the binding, reclaimed once unbound and solely owned.
+    let handle = gem.create(4096, |_, _| Ok(())).unwrap();
+    let object = gem.object(handle).unwrap();
+    state.publish(alloc::vec![mapping(object.clone(), 0x10_0000, 4096)]);
+    assert_eq!(advise(&mut state, 0x10_0000, 0x10_1000, 1), Ok(true));
+    assert_eq!(gem.fixture_shrink_purgeable(), 0);
+    assert!(!object.is_purged());
+    state.publish(alloc::vec![]);
+    drop(object);
+    assert_eq!(gem.fixture_shrink_purgeable(), 4096);
+    let object = gem.object(handle).unwrap();
+    assert!(object.is_purged());
+    assert_eq!(object.pages().count(), 0);
+    // WILLNEED (and a repeated DONTNEED) over the purged object
+    // report retained=false; the state never revives.
+    state.publish(alloc::vec![mapping(object.clone(), 0x10_0000, 4096)]);
+    assert_eq!(advise(&mut state, 0x10_0000, 0x10_1000, 0), Ok(false));
+    assert_eq!(advise(&mut state, 0x10_0000, 0x10_1000, 1), Ok(false));
+    state.publish(alloc::vec![]);
+    drop(object);
+    gem.close(handle).unwrap();
+
+    // Partial-range DONTNEED is declined; WILLNEED cancels a recorded
+    // DONTNEED; a later whole-object DONTNEED shrinks after unbind.
+    let handle = gem.create(8192, |_, _| Ok(())).unwrap();
+    let object = gem.object(handle).unwrap();
+    state.publish(alloc::vec![mapping(object.clone(), 0x20_0000, 8192)]);
+    assert_eq!(advise(&mut state, 0x20_0000, 0x20_1000, 1), Ok(true));
+    state.publish(alloc::vec![]);
+    drop(object);
+    assert_eq!(gem.fixture_shrink_purgeable(), 0);
+    let object = gem.object(handle).unwrap();
+    assert!(!object.is_purged());
+    state.publish(alloc::vec![mapping(object.clone(), 0x20_0000, 8192)]);
+    assert_eq!(advise(&mut state, 0x20_0000, 0x20_2000, 1), Ok(true));
+    assert_eq!(advise(&mut state, 0x20_0000, 0x20_2000, 0), Ok(true));
+    state.publish(alloc::vec![]);
+    drop(object);
+    assert_eq!(gem.fixture_shrink_purgeable(), 0);
+    let object = gem.object(handle).unwrap();
+    state.publish(alloc::vec![mapping(object.clone(), 0x20_0000, 8192)]);
+    assert_eq!(advise(&mut state, 0x20_0000, 0x20_2000, 1), Ok(true));
+    state.publish(alloc::vec![]);
+    drop(object);
+    assert_eq!(gem.fixture_shrink_purgeable(), 8192);
+    let object = gem.object(handle).unwrap();
+    assert!(object.is_purged());
+    drop(object);
+    gem.close(handle).unwrap();
+    drop(state);
+    TestResult::Pass
+}
+kernel_test_in!(
+    "drivers/gpu/intel_gpu_xe",
+    smoke_xe_madvise_purgeable_records_dontneed_and_reports_purged
 );
