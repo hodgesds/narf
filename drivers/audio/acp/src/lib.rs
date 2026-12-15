@@ -13,7 +13,7 @@
 //! The `module` build registers the shared ACP PCI id (1022:15E2; the PCI
 //! revision selects the register map at probe) through the
 //! `narf_register_pci_driver` KSYMTAB export — registration-only until the
-//! device datapath ABI covers a PCM device. See `narf-drivers-net-tg3` for
+//! device datapath ABI covers a PCM device. See `narf-drivers-net-bnxt` for
 //! the registration-only shape.
 
 #![no_std]

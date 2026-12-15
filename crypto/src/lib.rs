@@ -13,9 +13,10 @@
 //!
 //! Non-goals for Stage 3:
 //!
-//! - Hardware acceleration probe + dispatch (spec §3.5). RustCrypto
-//!   uses portable Rust; AES-NI / SHA-NI / ARMv8 crypto extensions
-//!   land with the dispatch shim in Stage 4.
+//! - Hardware acceleration dispatch inside the cap-gated wrappers
+//!   (spec §3.5). The probe is [`accel`]; the by-name registry that
+//!   offload engines and CPU-instruction paths register into, with
+//!   known-answer self-tests and `hwaccel_status`, is [`api`].
 //! - TPM 2.0 / measured-boot integration (spec §3.7).
 //!   <https://trustedcomputinggroup.org/resource/tpm-library-specification/>
 //! - Full key-management surface (`generate`, `import`, `derive`
@@ -32,6 +33,8 @@
 #![deny(missing_debug_implementations)]
 
 pub mod accel;
+#[cfg(feature = "kernel")]
+pub mod api;
 #[cfg(feature = "kernel")]
 pub mod pq;
 pub mod tpm;

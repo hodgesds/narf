@@ -250,6 +250,13 @@ fn current_charge_pid() -> Option<u64> {
     pid
 }
 
+/// The process the running task's work is charged to in its cgroups: its
+/// outer pid, or `None` outside a task or for a kernel-internal one (the
+/// pid the memory controller charges allocations to).
+pub fn current_cgroup_pid() -> Option<u64> {
+    current_charge_pid()
+}
+
 /// A resolver returned `None` (kernel-internal task, no process mapping) — a
 /// real sentinel stored in the memo so the miss isn't re-resolved every alloc.
 const CHARGE_MEMO_NONE: u64 = u64::MAX;

@@ -91,6 +91,9 @@ const OP_SET_SCAN_PARAMS: u16 = 0x002c;
 const OP_SET_SECURE_CONN: u16 = 0x002d;
 const OP_SET_PRIVACY: u16 = 0x002f;
 const OP_LOAD_IRKS: u16 = 0x0030;
+const OP_ADD_DEVICE: u16 = 0x0033;
+const OP_REMOVE_DEVICE: u16 = 0x0034;
+const OP_LOAD_CONN_PARAM: u16 = 0x0035;
 
 // Events (mgmt.h MGMT_EV_*).
 const EV_CMD_COMPLETE: u16 = 0x0001;
@@ -108,6 +111,8 @@ const EV_DEVICE_FOUND: u16 = 0x0012;
 const EV_DISCOVERING: u16 = 0x0013;
 const EV_DEVICE_UNPAIRED: u16 = 0x0016;
 const EV_PASSKEY_NOTIFY: u16 = 0x0017;
+const EV_DEVICE_ADDED: u16 = 0x001a;
+const EV_DEVICE_REMOVED: u16 = 0x001b;
 
 // Status codes (mgmt.h MGMT_STATUS_*). The three the pump's
 // pairing-completion hooks report are `pub(crate)`.
@@ -176,20 +181,14 @@ static DISCOVERING: IrqSafeSpinLock<BTreeMap<u16, u8>> = IrqSafeSpinLock::new(BT
 /// UNBLOCK_DEVICE 0x0027): `[address_type, bd_addr]` keys, the
 /// same peer key shape as [`PENDING_PAIR`]. Linux keeps this as
 /// the hdev blocked list and refuses connections from it; the
-/// registry + [`is_blocked`] query land here, enforcement in
-/// the pump connect path is the follow-on (tracker #3748).
+/// LE auto-connect engine skips blocked peers, and enforcement in
+/// the remaining connect paths is the follow-on (tracker #3748).
 static BLOCKED: IrqSafeSpinLock<BTreeMap<u16, BTreeSet<[u8; 7]>>> =
     IrqSafeSpinLock::new(BTreeMap::new());
 
-/// Whether `peer` (`[address_type, bd_addr]`) is blocked on
-/// controller `index`.
-///
-/// No production caller yet: enforcement belongs in the pump
-/// connect path (tracker #3748 follow-on), which must first
-/// translate its HCI peer address types to the mgmt types used
-/// as registry keys here. Until that lands only the mgmt smoke
-/// test calls this, so silence dead-code for this query alone.
-#[allow(dead_code)]
+/// Whether `peer` (`[address_type, bd_addr]`, mgmt address types)
+/// is blocked on controller `index`. The pump's auto-connect
+/// engine translates its HCI address types before asking.
 pub(crate) fn is_blocked(index: u16, peer: &[u8; 7]) -> bool {
     BLOCKED
         .lock()
@@ -352,6 +351,7 @@ pub fn __test_reset() {
     IRKS.lock().clear();
     CURRENT_RPA.lock().clear();
     PROGRAMMED_RANDOM_ADDR.lock().clear();
+    crate::autoconnect::__test_reset();
 }
 
 fn current_settings(index: u16) -> u32 {
@@ -658,6 +658,9 @@ fn set_powered_inner(index: u16, on: bool) -> Result<u32, u8> {
         if crate::rfkill::is_blocked(index as usize) {
             return Err(STATUS_RFKILLED);
         }
+        // Power-on resets the controller: the auto-connect engine
+        // must reprogram its accept list and create.
+        crate::autoconnect::note_power_on(index as usize);
         power_on_apply(index)?;
         let settings = set_setting_bit(index, SETTING_POWERED, true);
         // #820: power-on clears the mgmt park (power-off parks it below).
@@ -666,6 +669,9 @@ fn set_powered_inner(index: u16, on: bool) -> Result<u32, u8> {
         Ok(settings)
     } else {
         stop_discovery_quiet(index);
+        // No background LE connection while the host considers the
+        // controller off.
+        crate::pump::autoconnect_quiesce(index as usize);
         // Quiesce BR/EDR scans; best-effort — there is no HCI
         // power-off command in Core 5.3, and power-off must succeed
         // even against a wedged controller.
@@ -2547,6 +2553,170 @@ fn block_device(index: u16, opcode: u16, params: &[u8], block: bool) -> Vec<u8> 
     cmd_complete(index, opcode, STATUS_SUCCESS, &params[..7])
 }
 
+/// An LE identity address: public, or static random (two top bits
+/// set, Vol 6 Part B §1.3.2.1). Resolvable and non-resolvable
+/// private addresses change, so ADD_DEVICE refuses them (Linux
+/// `hci_is_identity_address`). `addr` is little-endian, as on the
+/// wire.
+fn is_le_identity(addr_type: u8, addr: &[u8]) -> bool {
+    addr_type == ADDR_LE_PUBLIC || (addr_type == ADDR_LE_RANDOM && addr[5] & 0xC0 == 0xC0)
+}
+
+/// The pump's HCI-domain peer key for an LE mgmt address
+/// (`[0 public | 1 random, bd_addr]`).
+fn le_peer_key(addr_type: u8, addr: &[u8]) -> [u8; 7] {
+    let mut key = [0u8; 7];
+    key[0] = u8::from(addr_type == ADDR_LE_RANDOM);
+    key[1..7].copy_from_slice(&addr[..6]);
+    key
+}
+
+/// `mgmt_addr_info` for an HCI-domain LE peer key.
+fn le_addr_info(key: &[u8; 7]) -> [u8; 7] {
+    let mut info = [0u8; 7];
+    info[..6].copy_from_slice(&key[1..7]);
+    info[6] = if key[0] == 0 {
+        ADDR_LE_PUBLIC
+    } else {
+        ADDR_LE_RANDOM
+    };
+    info
+}
+
+/// ADD_DEVICE (0x0033): `mgmt_addr_info (7) + action (1)`. LE
+/// identity addresses with action 0x02 (auto-connect) are stored
+/// in [`crate::autoconnect`]; the pump then reconnects the peer
+/// whenever it advertises and is not connected, as Linux does.
+/// Replies echo the address (`mgmt_rp_add_device`), errors
+/// included. Validation follows Linux `add_device`: an all-zero
+/// address, an unknown type or action, BR/EDR with an action other
+/// than 0x01, and an LE private address are INVALID_PARAMS. BR/EDR
+/// action 0x01 (accept incoming while not connectable) and LE
+/// actions 0x00 (report only) and 0x01 (connect on directed
+/// advertising) need a background passive scan NARF does not run
+/// yet, so they are NOT_SUPPORTED rather than silently stored.
+/// Not powered is fine: the peer is connected once powered.
+fn add_device(index: u16, params: &[u8]) -> Vec<u8> {
+    if (index as usize) >= controller::controller_count() {
+        return cmd_status(index, OP_ADD_DEVICE, STATUS_INVALID_INDEX);
+    }
+    if params.len() < 8 {
+        return cmd_status(index, OP_ADD_DEVICE, STATUS_INVALID_PARAMS);
+    }
+    let addr = &params[..7];
+    let (addr_type, action) = (params[6], params[7]);
+    let reply = |status| cmd_complete(index, OP_ADD_DEVICE, status, addr);
+    if addr_type > ADDR_LE_RANDOM
+        || params[..6] == [0; 6]
+        || action > crate::autoconnect::ACTION_ALWAYS
+    {
+        return reply(STATUS_INVALID_PARAMS);
+    }
+    if addr_type == ADDR_BREDR {
+        if action != crate::autoconnect::ACTION_DIRECT {
+            return reply(STATUS_INVALID_PARAMS);
+        }
+        return reply(STATUS_NOT_SUPPORTED);
+    }
+    if !is_le_identity(addr_type, &params[..6]) {
+        return reply(STATUS_INVALID_PARAMS);
+    }
+    if action != crate::autoconnect::ACTION_ALWAYS {
+        return reply(STATUS_NOT_SUPPORTED);
+    }
+    crate::autoconnect::add(index as usize, le_peer_key(addr_type, &params[..6]));
+    let mut ev = [0u8; 8];
+    ev[..7].copy_from_slice(addr);
+    ev[7] = action;
+    narf_filesystem::bluetooth::publish_mgmt_event(&frame(EV_DEVICE_ADDED, index, &ev));
+    reply(STATUS_SUCCESS)
+}
+
+/// REMOVE_DEVICE (0x0034): one `mgmt_addr_info`, echoed in every
+/// reply. A specific LE identity stops being auto-connected (its
+/// LOAD_CONN_PARAM parameters stay); a peer that was not added is
+/// INVALID_PARAMS, like Linux. The all-zero address with type 0x00
+/// removes every added device, one DEVICE_REMOVED each; the zero
+/// address with any other type is INVALID_PARAMS. An established
+/// connection is left up: REMOVE_DEVICE only stops reconnecting.
+fn remove_device(index: u16, params: &[u8]) -> Vec<u8> {
+    if (index as usize) >= controller::controller_count() {
+        return cmd_status(index, OP_REMOVE_DEVICE, STATUS_INVALID_INDEX);
+    }
+    if params.len() < 7 {
+        return cmd_status(index, OP_REMOVE_DEVICE, STATUS_INVALID_PARAMS);
+    }
+    let addr = &params[..7];
+    let addr_type = params[6];
+    let reply = |status| cmd_complete(index, OP_REMOVE_DEVICE, status, addr);
+    if params[..6] == [0; 6] {
+        if addr_type != ADDR_BREDR {
+            return reply(STATUS_INVALID_PARAMS);
+        }
+        for key in crate::autoconnect::remove_all(index as usize) {
+            narf_filesystem::bluetooth::publish_mgmt_event(&frame(
+                EV_DEVICE_REMOVED,
+                index,
+                &le_addr_info(&key),
+            ));
+        }
+        return reply(STATUS_SUCCESS);
+    }
+    if addr_type > ADDR_LE_RANDOM
+        || addr_type == ADDR_BREDR
+        || !is_le_identity(addr_type, &params[..6])
+        || !crate::autoconnect::remove(index as usize, &le_peer_key(addr_type, &params[..6]))
+    {
+        return reply(STATUS_INVALID_PARAMS);
+    }
+    narf_filesystem::bluetooth::publish_mgmt_event(&frame(EV_DEVICE_REMOVED, index, addr));
+    reply(STATUS_SUCCESS)
+}
+
+/// One `mgmt_conn_param` on the wire: addr info (7), min interval,
+/// max interval, latency, timeout (2 each, LE).
+const CONN_PARAM_SIZE: usize = 15;
+
+/// LOAD_CONN_PARAM (0x0035): `param_count (2)` then that many
+/// `mgmt_conn_param`. The length must match the count exactly
+/// (INVALID_PARAMS otherwise). Entries that are not LE, or whose
+/// values fail the LE Create Connection range checks, are skipped,
+/// not fatal (Linux `load_conn_param`). Loading more than one entry
+/// first drops the parameters of peers that are not auto-connected.
+/// The parameters apply to every later LE connection the pump
+/// initiates to that peer, auto-connect or not.
+fn load_conn_param(index: u16, params: &[u8]) -> Vec<u8> {
+    if (index as usize) >= controller::controller_count() {
+        return cmd_status(index, OP_LOAD_CONN_PARAM, STATUS_INVALID_INDEX);
+    }
+    if params.len() < 2 {
+        return cmd_status(index, OP_LOAD_CONN_PARAM, STATUS_INVALID_PARAMS);
+    }
+    let count = u16::from_le_bytes([params[0], params[1]]) as usize;
+    if params.len() != 2 + count * CONN_PARAM_SIZE {
+        return cmd_status(index, OP_LOAD_CONN_PARAM, STATUS_INVALID_PARAMS);
+    }
+    let le16 = |b: &[u8], at: usize| u16::from_le_bytes([b[at], b[at + 1]]);
+    let entries: Vec<([u8; 7], crate::autoconnect::ConnParams)> = params[2..]
+        .chunks_exact(CONN_PARAM_SIZE)
+        .filter(|e| e[6] == ADDR_LE_PUBLIC || e[6] == ADDR_LE_RANDOM)
+        .map(|e| {
+            (
+                le_peer_key(e[6], &e[..6]),
+                crate::autoconnect::ConnParams {
+                    min_interval: le16(e, 7),
+                    max_interval: le16(e, 9),
+                    latency: le16(e, 11),
+                    timeout: le16(e, 13),
+                },
+            )
+        })
+        .filter(|(_, p)| p.is_valid())
+        .collect();
+    crate::autoconnect::load_params(index as usize, &entries, count > 1);
+    cmd_complete(index, OP_LOAD_CONN_PARAM, STATUS_SUCCESS, &[])
+}
+
 /// Handle one mgmt command frame (as received on an `HCI_CHANNEL_CONTROL`
 /// socket) and return the reply frame(s) to queue back to userspace. A
 /// malformed (too-short) frame yields no reply — the socket layer rejects
@@ -2619,6 +2789,9 @@ pub fn handle(command: &[u8]) -> Vec<Vec<u8>> {
                 OP_SET_SECURE_CONN,
                 OP_SET_PRIVACY,
                 OP_LOAD_IRKS,
+                OP_ADD_DEVICE,
+                OP_REMOVE_DEVICE,
+                OP_LOAD_CONN_PARAM,
             ];
             let events = [
                 EV_CMD_COMPLETE,
@@ -2636,6 +2809,8 @@ pub fn handle(command: &[u8]) -> Vec<Vec<u8>> {
                 EV_DISCOVERING,
                 EV_DEVICE_UNPAIRED,
                 EV_PASSKEY_NOTIFY,
+                EV_DEVICE_ADDED,
+                EV_DEVICE_REMOVED,
             ];
             let mut data = Vec::new();
             data.extend_from_slice(&(ops.len() as u16).to_le_bytes());
@@ -2728,6 +2903,9 @@ pub fn handle(command: &[u8]) -> Vec<Vec<u8>> {
         OP_START_DISCOVERY => alloc::vec![start_discovery(index, params)],
         OP_STOP_DISCOVERY => alloc::vec![stop_discovery(index, params)],
         OP_BLOCK_DEVICE => alloc::vec![block_device(index, opcode, params, true)],
+        OP_ADD_DEVICE => alloc::vec![add_device(index, params)],
+        OP_REMOVE_DEVICE => alloc::vec![remove_device(index, params)],
+        OP_LOAD_CONN_PARAM => alloc::vec![load_conn_param(index, params)],
         OP_UNBLOCK_DEVICE => alloc::vec![block_device(index, opcode, params, false)],
         OP_DISCONNECT => disconnect_device(index, params),
         OP_GET_CONNECTIONS => alloc::vec![get_connections(index)],
@@ -2793,6 +2971,7 @@ pub fn forget_settings(index: u16) {
     IRKS.lock().remove(&index);
     CURRENT_RPA.lock().remove(&index);
     PROGRAMMED_RANDOM_ADDR.lock().remove(&index);
+    crate::autoconnect::forget(index as usize);
 }
 
 /// `MGMT_EV_INDEX_ADDED` for a newly-registered controller (no parameters).
@@ -3796,6 +3975,414 @@ mod tests {
     }
     kernel_test_in!("bluetooth/mgmt", smoke_mgmt_discovery_start_stop);
 
+    /// LE (Enhanced-less) Connection Complete with an explicit
+    /// status (§7.7.65.1): status 0x02 is what a cancelled create
+    /// completes with (§7.8.13).
+    fn le_conn_complete_status(status: u8, handle: u16, peer: [u8; 6]) -> Event {
+        let mut params = alloc::vec![0x01, status];
+        params.extend_from_slice(&handle.to_le_bytes());
+        params.push(0x00); // role: Central
+        params.push(0x00); // peer address type: public
+        params.extend_from_slice(&peer);
+        params.extend_from_slice(&0x0028u16.to_le_bytes());
+        params.extend_from_slice(&0u16.to_le_bytes());
+        params.extend_from_slice(&0x01F4u16.to_le_bytes());
+        params.push(0x00);
+        Event {
+            code: EventCode::LeMeta as u8,
+            params,
+        }
+    }
+
+    /// The last HCI command the fixture controller received.
+    fn last_sent(lt: &LoopbackTransport) -> Option<(u16, Vec<u8>)> {
+        lt.sent_commands()
+            .last()
+            .map(|c| (c.opcode, c.params.clone()))
+    }
+
+    /// Whether a captured mgmt event `ev` carries `body` exactly.
+    fn captured(ev: u16, index: u16, body: &[u8]) -> bool {
+        CAPTURED.lock().iter().any(|e| {
+            e.len() == 6 + body.len()
+                && u16::from_le_bytes([e[0], e[1]]) == ev
+                && u16::from_le_bytes([e[2], e[3]]) == index
+                && e[6..] == *body
+        })
+    }
+
+    /// ADD_DEVICE / REMOVE_DEVICE validation, mirroring Linux
+    /// `add_device` / `remove_device`: every reply echoes the
+    /// address, and what NARF cannot do yet is NOT_SUPPORTED.
+    fn smoke_mgmt_add_remove_device_validation() -> TestResult {
+        let (_lt, index) = setup_controller(controller::ControllerInfo::default());
+        let add = |addr: [u8; 6], t: u8, action: u8| {
+            let mut p = alloc::vec![];
+            p.extend_from_slice(&addr);
+            p.push(t);
+            p.push(action);
+            handle(&mgmt_cmd(OP_ADD_DEVICE, index, &p))
+        };
+        let echoes = |r: &[Vec<u8>], op: u16, status: u8, addr: [u8; 6], t: u8| {
+            is_cmd_complete(r, op, status)
+                && r[0].len() == 16
+                && r[0][9..15] == addr
+                && r[0][15] == t
+        };
+        let peer = [0x11, 0x22, 0x33, 0x44, 0x55, 0x66];
+        let rpa = [0x11, 0x22, 0x33, 0x44, 0x55, 0x46]; // top bits 01: resolvable
+        let mut ok = echoes(
+            &add([0; 6], 1, 2),
+            OP_ADD_DEVICE,
+            STATUS_INVALID_PARAMS,
+            [0; 6],
+            1,
+        );
+        ok &= echoes(
+            &add(peer, 3, 2),
+            OP_ADD_DEVICE,
+            STATUS_INVALID_PARAMS,
+            peer,
+            3,
+        );
+        ok &= echoes(
+            &add(peer, 1, 3),
+            OP_ADD_DEVICE,
+            STATUS_INVALID_PARAMS,
+            peer,
+            1,
+        );
+        ok &= echoes(
+            &add(peer, 0, 2),
+            OP_ADD_DEVICE,
+            STATUS_INVALID_PARAMS,
+            peer,
+            0,
+        );
+        ok &= echoes(
+            &add(peer, 0, 1),
+            OP_ADD_DEVICE,
+            STATUS_NOT_SUPPORTED,
+            peer,
+            0,
+        );
+        ok &= echoes(
+            &add(rpa, 2, 2),
+            OP_ADD_DEVICE,
+            STATUS_INVALID_PARAMS,
+            rpa,
+            2,
+        );
+        ok &= echoes(
+            &add(peer, 1, 0),
+            OP_ADD_DEVICE,
+            STATUS_NOT_SUPPORTED,
+            peer,
+            1,
+        );
+        ok &= echoes(
+            &add(peer, 1, 1),
+            OP_ADD_DEVICE,
+            STATUS_NOT_SUPPORTED,
+            peer,
+            1,
+        );
+        ok &= is_cmd_status(
+            &handle(&mgmt_cmd(OP_ADD_DEVICE, index, &peer)),
+            OP_ADD_DEVICE,
+            STATUS_INVALID_PARAMS,
+        );
+        ok &= is_cmd_status(
+            &handle(&mgmt_cmd(OP_ADD_DEVICE, 0x00ff, &[1, 2, 3, 4, 5, 6, 1, 2])),
+            OP_ADD_DEVICE,
+            STATUS_INVALID_INDEX,
+        );
+        ok &= crate::autoconnect::targets(index as usize).1.is_empty();
+        // A static random identity (top bits 11) is accepted.
+        let static_rand = [0x01, 0x02, 0x03, 0x04, 0x05, 0xC6];
+        ok &= echoes(
+            &add(static_rand, 2, 2),
+            OP_ADD_DEVICE,
+            STATUS_SUCCESS,
+            static_rand,
+            2,
+        );
+        ok &= echoes(&add(peer, 1, 2), OP_ADD_DEVICE, STATUS_SUCCESS, peer, 1);
+        ok &= crate::autoconnect::targets(index as usize).1.len() == 2;
+
+        let remove = |addr: [u8; 6], t: u8| {
+            let mut p = alloc::vec![];
+            p.extend_from_slice(&addr);
+            p.push(t);
+            handle(&mgmt_cmd(OP_REMOVE_DEVICE, index, &p))
+        };
+        let other = [0x99, 0x22, 0x33, 0x44, 0x55, 0x66];
+        ok &= echoes(
+            &remove(other, 1),
+            OP_REMOVE_DEVICE,
+            STATUS_INVALID_PARAMS,
+            other,
+            1,
+        );
+        ok &= echoes(
+            &remove([0; 6], 1),
+            OP_REMOVE_DEVICE,
+            STATUS_INVALID_PARAMS,
+            [0; 6],
+            1,
+        );
+        ok &= echoes(
+            &remove(peer, 0),
+            OP_REMOVE_DEVICE,
+            STATUS_INVALID_PARAMS,
+            peer,
+            0,
+        );
+        ok &= echoes(&remove(peer, 1), OP_REMOVE_DEVICE, STATUS_SUCCESS, peer, 1);
+        ok &= echoes(
+            &remove(peer, 1),
+            OP_REMOVE_DEVICE,
+            STATUS_INVALID_PARAMS,
+            peer,
+            1,
+        );
+        ok &= echoes(
+            &remove([0; 6], 0),
+            OP_REMOVE_DEVICE,
+            STATUS_SUCCESS,
+            [0; 6],
+            0,
+        );
+        ok &= crate::autoconnect::targets(index as usize).1.is_empty();
+        // All three opcodes and both events are advertised.
+        let cmds = handle(&mgmt_cmd(OP_READ_COMMANDS, MGMT_INDEX_NONE, &[]));
+        let c = &cmds[0];
+        let n_ops = u16::from_le_bytes([c[9], c[10]]) as usize;
+        let n_evs = u16::from_le_bytes([c[11], c[12]]) as usize;
+        let word = |i: usize| u16::from_le_bytes([c[13 + 2 * i], c[14 + 2 * i]]);
+        for op in [OP_ADD_DEVICE, OP_REMOVE_DEVICE, OP_LOAD_CONN_PARAM] {
+            ok &= (0..n_ops).any(|i| word(i) == op);
+        }
+        for ev in [EV_DEVICE_ADDED, EV_DEVICE_REMOVED] {
+            ok &= (n_ops..n_ops + n_evs).any(|i| word(i) == ev);
+        }
+        cleanup_mgmt();
+        if !ok {
+            return TestResult::Fail("ADD_DEVICE / REMOVE_DEVICE validation wrong");
+        }
+        TestResult::Pass
+    }
+    kernel_test_in!("bluetooth/mgmt", smoke_mgmt_add_remove_device_validation);
+
+    /// ADD_DEVICE action 0x02 end to end against the fixture
+    /// controller: nothing while unpowered; on power-on the filter
+    /// accept list is programmed and an accept-list LE Create
+    /// Connection left pending; the link comes up; a disconnect
+    /// re-arms the create without touching the list; a user
+    /// discovery cancels the create and runs, and the create comes
+    /// back when the scan stops; REMOVE_DEVICE cancels it for good.
+    fn smoke_mgmt_add_device_auto_connect() -> TestResult {
+        let (lt, index) = setup_controller(controller::ControllerInfo::default());
+        let previous = narf_filesystem::bluetooth::install_mgmt_event_sink(capture_sink);
+        let i = index as usize;
+        let peer = [0x16, 0x15, 0x14, 0x13, 0x12, 0x11];
+        let mut add = peer.to_vec();
+        add.extend_from_slice(&[ADDR_LE_PUBLIC, 0x02]);
+        let added = is_cmd_complete(
+            &handle(&mgmt_cmd(OP_ADD_DEVICE, index, &add)),
+            OP_ADD_DEVICE,
+            STATUS_SUCCESS,
+        ) && captured(EV_DEVICE_ADDED, index, &add);
+        // Unpowered: no HCI at all.
+        let before = lt.sent_commands().len();
+        let _ = crate::pump::pump_once(i);
+        let quiet_unpowered = lt.sent_commands().len() == before;
+
+        let powered = power_on(&lt, index, &[0u8; 248], &[0u8; 3], false, false);
+        let _ = crate::pump::pump_once(i);
+        let cleared = last_sent(&lt) == Some((op::HCI_LE_CLEAR_FILTER_ACCEPT_LIST, alloc::vec![]));
+        lt.enqueue_event(cc(op::HCI_LE_CLEAR_FILTER_ACCEPT_LIST, 0, &[]));
+        let _ = crate::pump::pump_once(i);
+        let mut add_params = alloc::vec![0x00];
+        add_params.extend_from_slice(&peer);
+        let listed =
+            last_sent(&lt) == Some((op::HCI_LE_ADD_DEVICE_TO_FILTER_ACCEPT_LIST, add_params));
+        lt.enqueue_event(cc(op::HCI_LE_ADD_DEVICE_TO_FILTER_ACCEPT_LIST, 0, &[]));
+        let _ = crate::pump::pump_once(i);
+        // §7.8.12 with Initiator_Filter_Policy 0x01: the peer
+        // address is ignored (zero), default intervals.
+        let accept_list_create: [u8; 25] = [
+            0x30, 0x00, 0x30, 0x00, 0x01, 0x00, 0, 0, 0, 0, 0, 0, 0x00, 0x18, 0x00, 0x28, 0x00,
+            0x00, 0x00, 0x90, 0x01, 0x00, 0x00, 0x00, 0x00,
+        ];
+        let created = last_sent(&lt)
+            == Some((op::HCI_LE_CREATE_CONNECTION, accept_list_create.to_vec()))
+            && crate::pump::central_phase(i) == Some(crate::gap::CentralPhase::Connecting);
+        lt.enqueue_event(command_status_event(op::HCI_LE_CREATE_CONNECTION, 0));
+        let before = lt.sent_commands().len();
+        let _ = crate::pump::pump_once(i);
+        let waits = lt.sent_commands().len() == before;
+
+        // The peer advertises: the controller connects.
+        lt.enqueue_event(le_conn_complete_status(0, 0x0040, peer));
+        let _ = crate::pump::pump_once(i);
+        let connected = crate::pump::central_phase(i) == Some(crate::gap::CentralPhase::Connected)
+            && crate::pump::connections(i).map(|c| c.len()) == Some(1)
+            && lt.sent_commands().len() == before;
+
+        // Link loss: the create is re-armed straight away (the
+        // accept list already holds the peer).
+        lt.enqueue_event(disconnection_complete_event(0x0040));
+        let _ = crate::pump::pump_once(i);
+        let rearmed = last_sent(&lt)
+            == Some((op::HCI_LE_CREATE_CONNECTION, accept_list_create.to_vec()))
+            && lt.sent_commands().len() == before + 1
+            && crate::pump::central_phase(i) == Some(crate::gap::CentralPhase::Connecting);
+
+        // User discovery while the background create is pending:
+        // cancel first, scan after the cancel completes.
+        let start = handle(&mgmt_cmd(OP_START_DISCOVERY, index, &[0x02]));
+        let cancel_sent = is_cmd_complete(&start, OP_START_DISCOVERY, STATUS_SUCCESS)
+            && last_sent(&lt) == Some((op::HCI_LE_CREATE_CONNECTION_CANCEL, alloc::vec![]));
+        lt.enqueue_event(cc(op::HCI_LE_CREATE_CONNECTION_CANCEL, 0, &[]));
+        lt.enqueue_event(le_conn_complete_status(0x02, 0, [0; 6]));
+        let _ = crate::pump::pump_once(i);
+        let scan_started = last_sent(&lt).map(|(o, _)| o) == Some(op::HCI_LE_SET_SCAN_PARAMETERS)
+            && crate::pump::central_phase(i) == Some(crate::gap::CentralPhase::ParametersSent);
+        lt.enqueue_event(cc(op::HCI_LE_SET_SCAN_PARAMETERS, 0, &[]));
+        let _ = crate::pump::pump_once(i);
+        let stop = handle(&mgmt_cmd(OP_STOP_DISCOVERY, index, &[0x02]));
+        lt.enqueue_event(cc(op::HCI_LE_SET_SCAN_ENABLE, 0, &[]));
+        let _ = crate::pump::pump_once(i);
+        let back = is_cmd_complete(&stop, OP_STOP_DISCOVERY, STATUS_SUCCESS)
+            && last_sent(&lt) == Some((op::HCI_LE_CREATE_CONNECTION, accept_list_create.to_vec()));
+
+        // REMOVE_DEVICE: the create is cancelled and not re-armed.
+        CAPTURED.lock().clear();
+        let removed = is_cmd_complete(
+            &handle(&mgmt_cmd(OP_REMOVE_DEVICE, index, &add[..7])),
+            OP_REMOVE_DEVICE,
+            STATUS_SUCCESS,
+        ) && captured(EV_DEVICE_REMOVED, index, &add[..7]);
+        let _ = crate::pump::pump_once(i);
+        let cancelled =
+            last_sent(&lt) == Some((op::HCI_LE_CREATE_CONNECTION_CANCEL, alloc::vec![]));
+        lt.enqueue_event(cc(op::HCI_LE_CREATE_CONNECTION_CANCEL, 0, &[]));
+        lt.enqueue_event(le_conn_complete_status(0x02, 0, [0; 6]));
+        let before = lt.sent_commands().len();
+        let _ = crate::pump::pump_once(i);
+        let idle = crate::pump::central_phase(i) == Some(crate::gap::CentralPhase::Idle)
+            && lt.sent_commands().len() == before;
+
+        if let Some(prev) = previous {
+            narf_filesystem::bluetooth::install_mgmt_event_sink(prev);
+        }
+        cleanup_mgmt();
+        if !added || !quiet_unpowered || !powered {
+            return TestResult::Fail("ADD_DEVICE while unpowered was not stored quietly");
+        }
+        if !cleared || !listed || !created || !waits {
+            return TestResult::Fail("power-on did not program the accept list and create");
+        }
+        if !connected || !rearmed {
+            return TestResult::Fail("auto-connect did not connect and re-arm on link loss");
+        }
+        if !cancel_sent || !scan_started || !back {
+            return TestResult::Fail("user discovery did not pre-empt the background create");
+        }
+        if !removed || !cancelled || !idle {
+            return TestResult::Fail("REMOVE_DEVICE did not cancel the background create");
+        }
+        TestResult::Pass
+    }
+    kernel_test_in!("bluetooth/mgmt", smoke_mgmt_add_device_auto_connect);
+
+    /// LOAD_CONN_PARAM: exact-length framing, bad entries skipped,
+    /// and a single auto-connect peer's create carries its loaded
+    /// parameters. Power-off cancels the create; power-on (a
+    /// controller reset) reprograms the accept list from scratch.
+    fn smoke_mgmt_load_conn_param_and_power_cycle() -> TestResult {
+        let (lt, index) = setup_controller(controller::ControllerInfo::default());
+        let i = index as usize;
+        let peer = [0x26, 0x25, 0x24, 0x23, 0x22, 0x21];
+        let entry = |addr: [u8; 6], t: u8, min: u16, max: u16, lat: u16, to: u16| {
+            let mut e = addr.to_vec();
+            e.push(t);
+            for v in [min, max, lat, to] {
+                e.extend_from_slice(&v.to_le_bytes());
+            }
+            e
+        };
+        let mut load = 3u16.to_le_bytes().to_vec();
+        // Valid: 15..30 ms interval, latency 2, 2 s timeout.
+        load.extend_from_slice(&entry(peer, ADDR_LE_PUBLIC, 0x000C, 0x0018, 2, 0x00C8));
+        // BR/EDR and an inverted interval range: skipped.
+        load.extend_from_slice(&entry([1; 6], ADDR_BREDR, 0x000C, 0x0018, 0, 0x00C8));
+        load.extend_from_slice(&entry([2; 6], ADDR_LE_PUBLIC, 0x0018, 0x000C, 0, 0x00C8));
+        let short = handle(&mgmt_cmd(
+            OP_LOAD_CONN_PARAM,
+            index,
+            &load[..load.len() - 1],
+        ));
+        let mut ok = is_cmd_status(&short, OP_LOAD_CONN_PARAM, STATUS_INVALID_PARAMS);
+        ok &= is_cmd_complete(
+            &handle(&mgmt_cmd(OP_LOAD_CONN_PARAM, index, &load)),
+            OP_LOAD_CONN_PARAM,
+            STATUS_SUCCESS,
+        );
+        let mut key = [0u8; 7];
+        key[1..].copy_from_slice(&peer);
+        ok &= crate::autoconnect::params(i, &key).map(|p| p.latency) == Some(2);
+        let mut key2 = [0u8; 7];
+        key2[1..].copy_from_slice(&[2; 6]);
+        ok &= crate::autoconnect::params(i, &key2).is_none();
+
+        let mut add = peer.to_vec();
+        add.extend_from_slice(&[ADDR_LE_PUBLIC, 0x02]);
+        ok &= is_cmd_complete(
+            &handle(&mgmt_cmd(OP_ADD_DEVICE, index, &add)),
+            OP_ADD_DEVICE,
+            STATUS_SUCCESS,
+        );
+        ok &= power_on(&lt, index, &[0u8; 248], &[0u8; 3], false, false);
+        let _ = crate::pump::pump_once(i);
+        lt.enqueue_event(cc(op::HCI_LE_CLEAR_FILTER_ACCEPT_LIST, 0, &[]));
+        let _ = crate::pump::pump_once(i);
+        lt.enqueue_event(cc(op::HCI_LE_ADD_DEVICE_TO_FILTER_ACCEPT_LIST, 0, &[]));
+        let _ = crate::pump::pump_once(i);
+        let create = last_sent(&lt);
+        ok &= create.as_ref().is_some_and(|(o, p)| {
+            *o == op::HCI_LE_CREATE_CONNECTION
+                && p.len() == 25
+                && p[4] == 0x01
+                && p[13..21] == [0x0C, 0x00, 0x18, 0x00, 0x02, 0x00, 0xC8, 0x00]
+        });
+
+        // Power-off cancels; power-on starts over with a Clear.
+        enqueue_power_off_cc(&lt);
+        ok &= is_cmd_complete(
+            &handle(&mgmt_cmd(OP_SET_POWERED, index, &[0])),
+            OP_SET_POWERED,
+            STATUS_SUCCESS,
+        );
+        ok &= lt
+            .sent_commands()
+            .iter()
+            .rev()
+            .take(2)
+            .any(|c| c.opcode == op::HCI_LE_CREATE_CONNECTION_CANCEL);
+        ok &= power_on(&lt, index, &[0u8; 248], &[0u8; 3], false, false);
+        let _ = crate::pump::pump_once(i);
+        ok &= last_sent(&lt) == Some((op::HCI_LE_CLEAR_FILTER_ACCEPT_LIST, alloc::vec![]));
+        ok &= crate::pump::central_phase(i) == Some(crate::gap::CentralPhase::Idle);
+        cleanup_mgmt();
+        if !ok {
+            return TestResult::Fail("LOAD_CONN_PARAM or power-cycle auto-connect wrong");
+        }
+        TestResult::Pass
+    }
+    kernel_test_in!("bluetooth/mgmt", smoke_mgmt_load_conn_param_and_power_cycle);
+
     /// #815: GET_CONNECTIONS lists live pump connections;
     /// PAIR_DEVICE is async (Command Status now, Command Complete
     /// on terminal outcome) with the Linux error map; UNPAIR_DEVICE
@@ -4086,14 +4673,17 @@ mod tests {
         let br_ok = is_cmd_status(&br, OP_CANCEL_PAIR_DEVICE, STATUS_INVALID_PARAMS);
         let bad_index = handle(&mgmt_cmd(OP_CANCEL_PAIR_DEVICE, 0x00ff, &cancel_params));
         let bad_index_ok = is_cmd_status(&bad_index, OP_CANCEL_PAIR_DEVICE, STATUS_INVALID_INDEX);
-        // 0x001a is advertised by READ_COMMANDS now (39 opcodes:
-        // main's 33 incl. OP_DISCONNECT + this branch's 6
-        // SET_* opcodes).
+        // 0x001a is advertised by READ_COMMANDS. The count is read
+        // from the reply: every new opcode would break a pin.
         let cmds = handle(&mgmt_cmd(OP_READ_COMMANDS, MGMT_INDEX_NONE, &[]));
+        let n_cmds = cmds
+            .first()
+            .filter(|c| c.len() >= 11)
+            .map_or(0, |c| u16::from_le_bytes([c[9], c[10]]) as usize);
         let cmds_ok = cmds.len() == 1
-            && u16::from_le_bytes([cmds[0][9], cmds[0][10]]) == 39
-            && cmds[0].len() >= 13 + 39 * 2
-            && (0..39).any(|i| {
+            && n_cmds > 0
+            && cmds[0].len() >= 13 + n_cmds * 2
+            && (0..n_cmds).any(|i| {
                 u16::from_le_bytes([cmds[0][13 + 2 * i], cmds[0][14 + 2 * i]])
                     == OP_CANCEL_PAIR_DEVICE
             });

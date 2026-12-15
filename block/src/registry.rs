@@ -543,6 +543,13 @@ fn register_entry(
             |p| p.knobs.clone(),
         );
         guard.staged = window_of.is_none_or(|p| Some(p.raw_device_id) == backing_id);
+        // The cgroup `io` controller charges whole disks: a window on the
+        // raw driver to its disk, a window on the guarded disk not at all
+        // (the disk's guard charges it), anything else to itself.
+        #[cfg(feature = "cgroup")]
+        {
+            guard.cgroup_unit = guard.staged.then(|| window_of.map_or(name, |p| p.name));
+        }
         guard.knobs = Some(knobs.clone());
         guard.accounting.knobs = Some(knobs.clone());
         // Only register_encrypted_root can request delegation; tie it to the

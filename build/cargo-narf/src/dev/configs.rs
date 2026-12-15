@@ -156,7 +156,7 @@ pub const STORAGE_KEYS: &[&str] = &[
 /// brings the device up (BAR/DMA, rings, netif/block publish)
 /// instead of returning `-ENOSYS`.
 ///
-/// Valid `"m"` keys (12 of 26):
+/// Valid `"m"` keys (13 of 26):
 /// * net `aqc1xx` — full Linux-ported Atlantic driver over the
 ///   module backend (`aq_pci_probe`, rings, 1 ms poller).
 /// * net `e1000` — the reference copy-mode datapath (753-line
@@ -180,12 +180,16 @@ pub const STORAGE_KEYS: &[&str] = &[
 /// * net `rtl8139` — RTL8139 bring-up over the KABI (64K RX ring
 ///   below 4 GiB, four TX buffers, INTx plus the budgeted poller,
 ///   `network::publish`).
+/// * net `tg3` — Tigon3 BCM5750/5752/5755/5787 copper bring-up over
+///   the KABI (Linux chip reset and `tg3_reset_hw`, 32-bit status
+///   block and rings, INTx plus the budgeted poller,
+///   `network::publish`).
 /// * net `vmxnet3` — VMware paravirtual NIC bring-up (shared area,
 ///   one TX/RX queue pair, MSI-X or polled, `network::publish`).
 /// * storage `nvme` — polled NVMe host, publishes namespaces.
 ///
-/// NOT valid `"m"` (14 keys): every other net key (`atheros`,
-/// `bnxt`, `cxgb4`, `enic`, `genet`, `mlx5`, `tg3`) and every
+/// NOT valid `"m"` (13 keys): every other net key (`atheros`,
+/// `bnxt`, `cxgb4`, `enic`, `genet`, `mlx5`) and every
 /// storage-facade
 /// key (`ahci`, `megaraid`, `mpt3sas`, `rtsx`, `sdhci`,
 /// `smartpqi`, `vmd`). `genet` has no module build at all
@@ -212,6 +216,7 @@ pub const MODULE_CRATES: &[(&str, &str, &str)] = &[
     ("net", "mlx4", "narf-drivers-net-mlx4"),
     ("net", "realtek", "narf-drivers-net-realtek"),
     ("net", "rtl8139", "narf-drivers-net-rtl8139"),
+    ("net", "tg3", "narf-drivers-net-tg3"),
     ("net", "vmxnet3", "narf-drivers-net-vmxnet3"),
     ("storage", "nvme", "narf-drivers-nvme"),
 ];
@@ -273,6 +278,10 @@ impl Selection {
 /// key present, unspecified keys defaulting to `"y"` (§5.1).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct DriverConfig {
+    /// `[mm] kswapd_threads_per_node`: build-time default parallel
+    /// kswapd workers per node (0 = auto). Exported to the kernel
+    /// build as `NARF_KSWAPD_THREADS_PER_NODE`.
+    pub mm_kswapd_threads_per_node: Option<u32>,
     /// `[drivers.net]`, one entry per key in [`NET_KEYS`].
     pub net: BTreeMap<&'static str, Selection>,
     /// `[drivers.storage]`, one entry per key in [`STORAGE_KEYS`].
@@ -286,6 +295,7 @@ impl DriverConfig {
     /// file and of `configs/all.toml`.
     fn all_yes() -> DriverConfig {
         DriverConfig {
+            mm_kswapd_threads_per_node: None,
             net: NET_KEYS.iter().map(|k| (*k, Selection::Yes)).collect(),
             storage: STORAGE_KEYS.iter().map(|k| (*k, Selection::Yes)).collect(),
             accel: BTreeMap::from([("intel_npu", Selection::Yes)]),
@@ -314,6 +324,8 @@ pub struct ResolvedConfig {
     /// union rule). Empty for `all` / `minimal` and for any file
     /// with no `"m"` key.
     pub modules: Vec<ModuleSelection>,
+    /// `[mm] kswapd_threads_per_node` build-time default, if set.
+    pub mm_kswapd_threads_per_node: Option<u32>,
     /// Where the config came from (preset path or the given path),
     /// for error messages and logs.
     pub source: PathBuf,
@@ -332,14 +344,41 @@ pub fn parse(text: &str, file: &Path) -> Result<DriverConfig> {
         );
     };
     for key in top.keys() {
-        if key != "drivers" {
+        if key != "drivers" && key != "mm" {
             bail!(
-                "unknown table in {}: {key:?} is not a [drivers.*] table (the file is driver selection only)",
+                "unknown table in {}: {key:?} is not a [drivers.*] or [mm] table",
                 file.display()
             );
         }
     }
     let mut config = DriverConfig::all_yes();
+    if let Some(mm) = top.get("mm") {
+        let Some(mm) = mm.as_table() else {
+            bail!("invalid [mm] in {}: expected a table", file.display());
+        };
+        for (key, raw) in mm {
+            if key != "kswapd_threads_per_node" {
+                bail!(
+                    "unknown key in {}: [mm] {key:?} (known: kswapd_threads_per_node)",
+                    file.display()
+                );
+            }
+            let Some(value) = raw.as_integer() else {
+                bail!(
+                    "invalid value for [mm] kswapd_threads_per_node in {}: expected integer 0..=16 (0 = auto), got {}",
+                    file.display(),
+                    describe_toml_value(raw)
+                );
+            };
+            if !(0..=16).contains(&value) {
+                bail!(
+                    "invalid value for [mm] kswapd_threads_per_node in {}: {value} outside 0..=16 (0 = auto)",
+                    file.display()
+                );
+            }
+            config.mm_kswapd_threads_per_node = Some(value as u32);
+        }
+    }
     let Some(drivers) = top.get("drivers") else {
         return Ok(config);
     };
@@ -552,6 +591,7 @@ pub fn translate(config: DriverConfig, source: PathBuf) -> Result<ResolvedConfig
         no_default_features: true,
         features,
         modules,
+        mm_kswapd_threads_per_node: config.mm_kswapd_threads_per_node,
         source,
     })
 }
@@ -621,6 +661,20 @@ mod tests {
                 assert_eq!(module.package, "narf-accel");
             }
         }
+    }
+
+    #[test]
+    fn mm_kswapd_threads_parses_and_validates() {
+        let resolved = resolve_text("[mm]\nkswapd_threads_per_node = 4\n").expect("mm key");
+        assert_eq!(resolved.mm_kswapd_threads_per_node, Some(4));
+        assert_eq!(resolved.features, all_features());
+        assert!(resolve_text("[mm]\nkswapd_threads_per_node = 17\n").is_err());
+        assert!(resolve_text("[mm]\nkswapd_threads_per_node = -1\n").is_err());
+        assert!(resolve_text("[mm]\nbogus = 1\n").is_err());
+        assert_eq!(
+            resolve_text("").expect("empty").mm_kswapd_threads_per_node,
+            None
+        );
     }
 
     #[test]
@@ -896,7 +950,7 @@ mod tests {
         // is still a hard error (§5.2): the error names the driver
         // and the reason (probe returns -ENOSYS).
         for (text, key) in [
-            ("[drivers.net]\ntg3 = \"m\"\n", "tg3"),
+            ("[drivers.net]\nbnxt = \"m\"\n", "bnxt"),
             ("[drivers.net]\natheros = \"m\"\n", "atheros"),
             ("[drivers.storage]\nahci = \"m\"\n", "ahci"),
             ("[drivers.storage]\nvmd = \"m\"\n", "vmd"),
@@ -1445,7 +1499,7 @@ mod tests {
             stage.contains(r#"dest="assets/$stem-$arch.ko""#),
             "staging step must name assets <stem>-<arch>.ko: {stage}"
         );
-        for check in ["x86_64) want=28", "aarch64) want=27", "-eq 55"] {
+        for check in ["x86_64) want=28", "aarch64) want=28", "-eq 56"] {
             assert!(
                 stage.contains(check),
                 "staging step must check {check}: {stage}"

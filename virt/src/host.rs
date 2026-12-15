@@ -185,6 +185,10 @@ impl Vm {
     /// per-VM lock granularity sound. `KVM_CHECK_EXTENSION`
     /// is answered statelessly (the bridge may also answer it
     /// before lookup, preserving the unknown-VM behaviour).
+    /// Memslot pinning is injected per dispatch via `pins`:
+    /// the devfs bridge pre-pins the caller's pages and
+    /// supplies the token; the honest [`NoPinValidator`]
+    /// answers registration `ENOSYS`.
     pub fn dispatch(
         &mut self,
         cmd: u32,
@@ -616,12 +620,14 @@ impl KvmHost {
         }
     }
 
-    /// Destroy a VM and its vCPUs. The chardev bridge calls
-    /// this to roll back `KVM_CREATE_VM` when fd installation
-    /// fails, and it is the shape VM-fd close will take once
-    /// close reaches dispatch. Returns whether the VM
-    /// existed; ids are never reused, so a stale fd naming a
-    /// destroyed VM keeps answering the unknown-VM `EINVAL`.
+    /// Destroy a VM and its vCPUs: VM-fd close (the bridge's
+    /// owned file drop) and `KVM_CREATE_VM` install-failure
+    /// rollback. Dropping the VM drops its memslot registry,
+    /// unpinning every slot (applied-set token clones keep
+    /// still-installed leaves' pages pinned until the backend
+    /// unmaps them). Returns whether the VM existed; ids are
+    /// never reused, so a stale fd naming a destroyed VM
+    /// keeps answering the unknown-VM `EINVAL`.
     pub fn destroy_vm(&mut self, id: u32) -> bool {
         let before = self.vms.len();
         self.vms.retain(|v| v.id != id);
@@ -713,10 +719,11 @@ impl KvmHost {
     /// `buf` stands in for the user pointer for struct ioctls
     /// (in, out, or both, per the ioctl). Returns the Linux
     /// return value (fd number, count, version, ...) or an
-    /// errno. The pin validator is the VM-creation-time
-    /// injection point for memslot pinning; dispatch passes the
-    /// honest [`NoPinValidator`] unless the caller supplies one
-    /// via [`Self::dispatch_with_pins`].
+    /// errno. Memslot pinning is injected per dispatch: the
+    /// plain entry passes the honest [`NoPinValidator`]
+    /// (registration answers `ENOSYS`), while the devfs
+    /// bridge pre-pins the caller's pages and supplies the
+    /// token via [`Self::dispatch_with_pins`].
     pub fn dispatch(
         &mut self,
         fd: Fd,
