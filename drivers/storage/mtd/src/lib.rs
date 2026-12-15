@@ -73,6 +73,7 @@ pub mod registry;
 pub mod sfdp;
 pub mod spi_mem;
 pub mod spi_nor;
+pub mod spinand;
 
 #[cfg(feature = "kernel-test")]
 mod tests;
@@ -80,6 +81,8 @@ mod tests;
 mod tests_cfi;
 #[cfg(feature = "kernel-test")]
 mod tests_spi_nor;
+#[cfg(feature = "kernel-test")]
+mod tests_spinand;
 
 // ── UAPI constants (include/uapi/mtd/mtd-abi.h) ─────────────────────
 

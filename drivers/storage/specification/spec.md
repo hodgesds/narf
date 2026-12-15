@@ -79,6 +79,10 @@ All driver code is derived strictly from the references below.
   `spi-nor/core.c`, `spi-nor/core.h`, `spi-nor/sfdp.c`,
   `spi-nor/sfdp.h`, `spi-nor/gigadevice.c`, `spi-nor/macronix.c`,
   `spi-nor/winbond.c`, `include/linux/mtd/spi-nor.h`,
+  `nand/core.c`, `nand/bbt.c`, `nand/spi/core.c`,
+  `nand/spi/gigadevice.c`, `nand/spi/macronix.c`,
+  `nand/spi/micron.c`, `nand/spi/toshiba.c`, `nand/spi/winbond.c`,
+  `include/linux/mtd/nand.h`, `include/linux/mtd/spinand.h`,
   `include/linux/mtd/mtd.h`, `include/linux/mtd/cfi.h` and
   `include/uapi/mtd/mtd-abi.h` (per-file credit headers), with the
   op encoding of `drivers/spi/spi-mem.c` and
@@ -179,6 +183,33 @@ All driver code is derived strictly from the references below.
   length). The sector map table and non-uniform erase, block
   protection, OTP, quad/octal/DTR modes, vendor fixups, soft reset
   and suspend are not ported.
+- **SPI NAND flash** (`mtd`): `spinand` resets the chip, reads its
+  ID with no address, with an address byte and with a dummy byte in
+  turn (`spinand_id_detect()`) and matches the Winbond, Macronix,
+  GigaDevice, Micron and Toshiba part tables (Winbond's W25N0xJW and
+  W35N parts, which need `configure_chip` or octal I/O, are left
+  out). `spinand_init_flash()` follows on every die: cache the
+  configuration register, leave OTP mode, the vendor init (Winbond
+  buffer-read mode, Micron continuous read off), clear QE (only 1-1-1
+  operations run) and unlock all blocks. Pages are read with PAGE
+  READ, a 400 ms status poll and Fast Read from Cache (3-byte
+  columns for GigaDevice "F" parts) and written with Program Load
+  (Random Program Load for any further chunk the controller splits
+  off) and Program Execute, whole page plus OOB, with the on-die ECC
+  switched per request and off for raw access. The ECC verdict is
+  decoded by the part's hook (generic, Winbond/Toshiba feature
+  `0x30`, Macronix and GigaDevice `READ ECCSR`, GigaDevice STATUS2
+  and three-bit fields, Micron's three-bit field) into corrected,
+  max-bitflip and failed counts; the bitflip threshold is 3/4 of the
+  strength. Plane bits in the column (where the part asks), the
+  W25M and Micron die selects, the part's OOB layout for
+  `MTD_OPS_AUTO_OOB`, the two-byte bad-block marker, the lazily
+  filled in-memory table of `nanddev_bbt`, `nanddev_mtd_erase()`
+  stopping at bad, reserved or failing blocks and a raw zero-marker
+  `markbad` are as in Linux. A controller driver calls
+  `spinand::new_device()` with a `SpiMem` and registers the result.
+  Continuous read, read retry, the randomizer, OTP, quad/dual/octal
+  I/O, the other vendors' tables and an on-flash BBT are not ported.
 - **AHCI** (`ahci`): binds `8086:2922` / `8086:3a22` by ID and every
   `01:06:01` controller by class (Linux's generic `ahci_pci_tbl` entry; e.g.
   AMD 600-series `1022:43f6`, which Linux drives as `board_ahci` with no
@@ -322,8 +353,9 @@ All driver code is derived strictly from the references below.
   authenticated device-configuration accesses (0x0006/0x0007,
   §6.6.22.4.5/§6.6.22.4.6) — the single-frame protocol is landed;
   these are extensions, not the protocol itself.
-- MTD: OTP areas and `BLKPG` partition editing on `/dev/mtdN`, flash drivers (raw NAND, SPI-NAND), SPI NOR beyond the
-  1-1-1 protocol and uniform erase,
+- MTD: OTP areas and `BLKPG` partition editing on `/dev/mtdN`,
+  raw NAND flash, SPI NOR and SPI NAND beyond the 1-1-1 protocol,
+  SPI NOR beyond uniform erase,
   software ECC (Hamming, BCH), BBT, SLC-on-MLC emulation, UBI /
   UBIFS / JFFS2, other partition parsers (RedBoot, AFS, TRX, ...)
   and the NVMEM provider. Each comes as its own change.

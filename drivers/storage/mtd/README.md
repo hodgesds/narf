@@ -19,9 +19,12 @@ AMD command sets (`src/cfi.rs`, from `chips/cfi_probe.c`,
 flash nodes with several banks. SPI NOR is the second
 (`src/spi_nor.rs` and `src/sfdp.rs`, from `spi-nor/core.c` and
 `sfdp.c`), over the 1-1-1 `spi-mem` ops of `src/spi_mem.rs`, which
-also adapts a `narf-drivers-spi` device. Nothing creates SPI flash
-devices from firmware yet; a controller driver calls
-`spi_nor::new_device()`.
+also adapts a `narf-drivers-spi` device. SPI NAND is the third
+(`src/spinand.rs`, from `nand/spi/core.c`, `nand/core.c`,
+`nand/bbt.c` and the Winbond, Macronix, GigaDevice, Micron and
+Toshiba part files), over the same `spi-mem` ops. Nothing creates SPI
+flash devices from firmware yet; a controller driver calls
+`spi_nor::new_device()` or `spinand::new_device()`.
 
 It has no initcalls, so the storage facade always links it: the
 devfs provider and `/proc/mtd` are set up on the first device
@@ -29,6 +32,6 @@ registration, and the facade registers the `cfi-flash` DT match when
 it is composed. Other flash drivers build on it in separate crates.
 
 - Spec: [`../specification/spec.md`](../specification/spec.md)
-- Smokes: `src/tests.rs`, `src/tests_cfi.rs` and
-  `src/tests_spi_nor.rs`, subsystem
+- Smokes: `src/tests.rs`, `src/tests_cfi.rs`,
+  `src/tests_spi_nor.rs` and `src/tests_spinand.rs`, subsystem
   `drivers/storage/mtd`
