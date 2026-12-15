@@ -53,7 +53,8 @@ pub enum Quirk {
     QualcommWcn6855,
     /// MediaTek MT7921 / MT7922 — WMT command 0xFC6F.
     MediaTek,
-    /// Broadcom BCM4329/BCM4377 — `.hcd` patch RAM upload.
+    /// Broadcom patchram (BCM20702, BCM43142, BCM4335, …) — `.hcd`
+    /// patch RAM upload.
     Broadcom,
     /// Cambridge Silicon Radio (CSR8510). Some clones spoof the VID
     /// (0x0a12:0x0001) but report bcdDevice 0x0867 — "fake CSR".
@@ -402,6 +403,58 @@ pub const QUIRK_TABLE: &[QuirkMatch] = &[
     },
 ];
 
+/// `bInterfaceClass` of a vendor-specific interface.
+pub const USB_CLASS_VENDOR_SPEC: u8 = 0xFF;
+
+/// Vendors whose Broadcom-based controllers expose the HCI
+/// interface as vendor class 0xFF / 0x01 / 0x01: Linux v6.18
+/// `drivers/bluetooth/btusb.c` `btusb_table[]`
+/// `USB_VENDOR_AND_INTERFACE_INFO(vid, 0xff, 0x01, 0x01)` rows with
+/// `BTUSB_BCM_PATCHRAM` (Foxconn/Lenovo, HTC, Foxconn - Hon Hai,
+/// Lite-On, Broadcom, ASUSTek, Belkin, IMC Networks, Dell, Toshiba).
+pub const BCM_PATCHRAM_VENDORS: &[u16] = &[
+    0x105b, 0x0bb4, 0x0489, 0x04ca, 0x0a5c, 0x0b05, 0x050d, 0x13d3, 0x413c, 0x0930,
+];
+
+/// Devices Linux binds by `USB_DEVICE()` whatever their interface
+/// class, with the family it gives them: BCM20702B0 (Dynex/Insignia)
+/// is patched, and the Broadcom SoftSailing part that reports a
+/// vendor-specific class runs as plain HCI.
+pub const VENDOR_CLASS_DEVICES: &[(u16, u16, Option<Quirk>)] = &[
+    (0x19ff, 0x0239, Some(Quirk::Broadcom)),
+    (0x0a5c, 0x21e1, None),
+];
+
+/// Whether btusb takes a vendor-class (0xFF / 0x01 / 0x01)
+/// interface of this device as its HCI interface, as Linux's
+/// `btusb_table` does for [`BCM_PATCHRAM_VENDORS`] and
+/// [`VENDOR_CLASS_DEVICES`]. Every other device must use the
+/// Bluetooth class 0xE0 / 0x01 / 0x01.
+pub fn accepts_vendor_class(vendor: u16, product: u16) -> bool {
+    BCM_PATCHRAM_VENDORS.contains(&vendor)
+        || VENDOR_CLASS_DEVICES
+            .iter()
+            .any(|(v, p, _)| *v == vendor && *p == product)
+}
+
+/// Match a device by its IDs and the class of the HCI interface
+/// btusb bound. A vendor-class interface is Broadcom patchram unless
+/// [`VENDOR_CLASS_DEVICES`] says otherwise (Linux checks the
+/// `USB_DEVICE()` rows before the vendor rows); a Bluetooth-class
+/// interface goes through [`identify`].
+pub fn identify_interface(vendor: u16, product: u16, interface_class: u8) -> Option<Quirk> {
+    if let Some((_, _, quirk)) = VENDOR_CLASS_DEVICES
+        .iter()
+        .find(|(v, p, _)| *v == vendor && *p == product)
+    {
+        return *quirk;
+    }
+    if interface_class == USB_CLASS_VENDOR_SPEC && BCM_PATCHRAM_VENDORS.contains(&vendor) {
+        return Some(Quirk::Broadcom);
+    }
+    identify(vendor, product)
+}
+
 /// Match a USB VID:PID against the quirk table.
 #[inline]
 pub fn identify(vendor: u16, product: u16) -> Option<Quirk> {
@@ -474,9 +527,10 @@ pub fn firmware_paths(quirk: Quirk) -> Vec<(&'static str, Option<&'static str>)>
             out.push(("BT_RAM_CODE_MT7922_1_1_hdr.bin", None));
         }
         Quirk::Broadcom => {
-            // .hcd patch file.
-            out.push(("BCM4377C5.hcd", None));
-            out.push(("BCM-0a5c-6410.hcd", None));
+            // `.hcd` patches are named at runtime from the chip and
+            // the USB IDs the controller reports
+            // (`brcm/<chip>-<vid>-<pid>.hcd`, then
+            // `brcm/BCM-<vid>-<pid>.hcd`); no fixed list applies.
         }
         Quirk::Csr => {
             // CSR8510 has on-chip firmware; no host blob.
