@@ -5839,3 +5839,40 @@ kernel_test_in!(
     "drivers/platform/intel-adl-admission",
     smoke_intel_adl_admission_refuses_bind
 );
+
+fn smoke_espi_acpi_base_decode() -> TestResult {
+    use crate::intel_adl_admission as adm;
+    // Firmware-programmed ACPIBASE 0x1800 (low bits are enable /
+    // reserved and masked off by & 0xff80, Linux lpc_ich).
+    let Some(b) = adm::decode_acpi_bases(0x0000_1801, 0xfe00_0002) else {
+        return TestResult::Fail("valid ACPIBASE refused");
+    };
+    if b.pmbase != 0x1800
+        || b.pmc() != Some(0x1808)
+        || b.gpe0() != Some(0x1828)
+        || b.smi() != Some(0x1830)
+        || b.tco() != Some(0x1860)
+        || b.acpi_ctrl_pmcbase_raw != 0xfe00_0002
+    {
+        return TestResult::Fail("ACPI window decode wrong");
+    }
+    // Uninitialized base: windows are None, not port 0x28 etc.
+    let Some(z) = adm::decode_acpi_bases(0, 0) else {
+        return TestResult::Fail("zero ACPIBASE must decode");
+    };
+    if z.pmbase != 0 || z.gpe0().is_some() || z.tco().is_some() {
+        return TestResult::Fail("uninitialized ACPIBASE must yield no windows");
+    }
+    // Non-responding function.
+    if adm::decode_acpi_bases(u32::MAX, 0).is_some() {
+        return TestResult::Fail("all-ones ACPIBASE must be refused");
+    }
+    if adm::ACPIBASE_CFG != 0x40 || adm::ACPICTRL_PMCBASE_CFG != 0x44 {
+        return TestResult::Fail("lpc_ich config offsets drifted");
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "drivers/platform/intel-adl-admission",
+    smoke_espi_acpi_base_decode
+);
