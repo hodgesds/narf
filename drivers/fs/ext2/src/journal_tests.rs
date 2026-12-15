@@ -1750,7 +1750,7 @@ fn smoke_ext4_ordered_commit_waits_inflight_data() -> TestResult {
     }
     // The commit must not complete while that write is in flight.
     let mut commit = alloc::boxed::Box::pin(async {
-        let _update = volume.lock_inode_updates().await;
+        let _update = volume.lock_inode_updates_writeback().await;
         volume.journal_commit().await
     });
     if poll_once(&mut commit).is_some() {
@@ -1835,7 +1835,7 @@ fn smoke_ext4_orphan_drain_commits_between_transactions() -> TestResult {
     }
     // The next operation commits the full transaction first, then
     // drains the orphan into a fresh one.
-    let guard = run(volume.lock_inode_updates());
+    let guard = run(volume.lock_inode_updates_writeback());
     let img = device.snapshot();
     if img[60 * FS_BS..61 * FS_BS] != filler[..] {
         return TestResult::Fail("the full transaction must commit before the drain");
@@ -1849,7 +1849,7 @@ fn smoke_ext4_orphan_drain_commits_between_transactions() -> TestResult {
     // Aged past the commit interval with the timer starved: the
     // next operation commits it itself.
     volume.__test_age_journal();
-    let guard = run(volume.lock_inode_updates());
+    let guard = run(volume.lock_inode_updates_writeback());
     if victim_bit(&device.snapshot()) || volume.has_running_blocks() {
         return TestResult::Fail("an aged transaction must commit at the next operation");
     }
@@ -1904,7 +1904,7 @@ fn smoke_ext4_ordered_commit_skips_deleted_inode_data() -> TestResult {
     }
     device.hold_from.store(28 * FS_BS as u64, Ordering::Release);
     let mut commit = alloc::boxed::Box::pin(async {
-        let _update = volume.lock_inode_updates().await;
+        let _update = volume.lock_inode_updates_writeback().await;
         volume.journal_commit().await
     });
     let committed = poll_once(&mut commit);
@@ -1923,7 +1923,7 @@ fn smoke_ext4_ordered_commit_skips_deleted_inode_data() -> TestResult {
     // The orphan still releases normally once the handle drops.
     drop(file);
     {
-        let _guard = run(volume.lock_inode_updates());
+        let _guard = run(volume.lock_inode_updates_writeback());
         if run(volume.journal_commit()).is_err() {
             return TestResult::Fail("commit after orphan release failed");
         }
@@ -1978,7 +1978,7 @@ fn smoke_ext4_orphan_add_always_threads_the_list() -> TestResult {
     // gate mistook for an existing NEXT_ORPHAN and skipped the
     // on-disk threading for.
     {
-        let _guard = run(volume.lock_inode_updates());
+        let _guard = run(volume.lock_inode_updates_writeback());
         let Ok(mut inode_a) = run(volume.read_inode(ino_a)) else {
             return TestResult::Fail("inode read failed");
         };
@@ -2003,7 +2003,7 @@ fn smoke_ext4_orphan_add_always_threads_the_list() -> TestResult {
     // is rewritten to skip it, and the head does not move.
     drop(file_a);
     {
-        let _guard = run(volume.lock_inode_updates());
+        let _guard = run(volume.lock_inode_updates_writeback());
     }
     let Ok(b) = run(volume.read_inode(ino_b)) else {
         return TestResult::Fail("newer orphan read failed");
@@ -2013,7 +2013,7 @@ fn smoke_ext4_orphan_add_always_threads_the_list() -> TestResult {
     }
     drop(file_b);
     {
-        let _guard = run(volume.lock_inode_updates());
+        let _guard = run(volume.lock_inode_updates_writeback());
     }
     if run(volume.last_orphan()) != Ok(0) {
         return TestResult::Fail("the orphan list must empty once both are released");
@@ -2023,4 +2023,216 @@ fn smoke_ext4_orphan_add_always_threads_the_list() -> TestResult {
 kernel_test_in!(
     "drivers/fs/ext2/journal",
     smoke_ext4_orphan_add_always_threads_the_list
+);
+
+/// A journaled read-write mount of the ext3 fixture with room to
+/// allocate (the bitmap/free-count setup the orphan tests use).
+fn journaled_rw_volume() -> Option<(Arc<RamBlockDevice>, Arc<Ext2Volume<RamBlockDevice>>)> {
+    let mut image = ext3_image(false, 1, 0x8000 | 0o600);
+    empty_log(&mut image);
+    for bit in 0..28usize {
+        image[3 * FS_BS + bit / 8] |= 1 << (bit % 8);
+    }
+    for bit in 0..12usize {
+        image[4 * FS_BS + bit / 8] |= 1 << (bit % 8);
+    }
+    put_le32(&mut image, 1024 + 12, 100);
+    put_le32(&mut image, 1024 + 16, 20);
+    put_le16(&mut image, 2 * FS_BS + 12, 100);
+    put_le16(&mut image, 2 * FS_BS + 14, 20);
+    let device = RamBlockDevice::from_image(512, image);
+    let volume = run(Ext2Volume::mount(device.clone(), DomainId::DRIVER_0)).ok()?;
+    Some((device, volume))
+}
+
+fn sb_feature(device: &RamBlockDevice, at: usize) -> u32 {
+    let img = device.snapshot();
+    u32::from_le_bytes(img[1024 + at..1024 + at + 4].try_into().unwrap())
+}
+
+/// The freeze is distinct from read-only: while frozen, a new writer
+/// is refused with EROFS, but sync/writeback of work already started
+/// still completes (flipping `read_only` first would break the sync
+/// itself). Thawing lets writers in again.
+fn smoke_ext4_freeze_refuses_new_writers_but_sync_completes() -> TestResult {
+    let Some((_device, volume)) = journaled_rw_volume() else {
+        return TestResult::Fail("mount failed");
+    };
+    let root = volume.root();
+    let Ok(file) = run(root.create("before")) else {
+        return TestResult::Fail("create failed");
+    };
+    if run(file.write(0, b"frozen-data")).is_err() {
+        return TestResult::Fail("write failed");
+    }
+    volume.__test_set_frozen(true);
+    if !matches!(run(root.create("during")), Err(FsError::ReadOnly)) {
+        return TestResult::Fail("a frozen volume must refuse a new writer with EROFS");
+    }
+    if !matches!(run(file.write(0, b"nope")), Err(FsError::ReadOnly)) {
+        return TestResult::Fail("a frozen volume must refuse a new write with EROFS");
+    }
+    if run(volume.sync_filesystem()).is_err() {
+        return TestResult::Fail("sync must still complete while frozen");
+    }
+    volume.__test_set_frozen(false);
+    if run(root.create("after")).is_err() {
+        return TestResult::Fail("a thawed volume must accept writers again");
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "drivers/fs/ext2/journal",
+    smoke_ext4_freeze_refuses_new_writers_but_sync_completes
+);
+
+/// Remount read-only freezes before it syncs and marks clean, so no
+/// writer can strand a transaction behind the cleared `RECOVER`; the
+/// commit path refuses behind it too. Remount read-write thaws.
+fn smoke_ext4_remount_ro_freezes_writers_and_commit() -> TestResult {
+    use crate::superblock::{incompat, ro_compat};
+    use narf_filesystem::sb_flags::RDONLY;
+
+    let Some((device, volume)) = journaled_rw_volume() else {
+        return TestResult::Fail("mount failed");
+    };
+    let root = volume.root();
+    let Ok(file) = run(root.create("before")) else {
+        return TestResult::Fail("create failed");
+    };
+    if run(file.write(0, b"remount-data")).is_err() {
+        return TestResult::Fail("write failed");
+    }
+    if sb_feature(&device, 0x60) & incompat::RECOVER == 0 {
+        return TestResult::Fail("a journaled read-write mount must set RECOVER");
+    }
+    if run(volume.reconfigure_sb_async(RDONLY, RDONLY, "")).is_err() {
+        return TestResult::Fail("remount read-only failed");
+    }
+    if !volume.is_read_only() || !volume.is_frozen() {
+        return TestResult::Fail("remount read-only must land read-only and frozen");
+    }
+    if sb_feature(&device, 0x60) & incompat::RECOVER != 0
+        || sb_feature(&device, 0x64) & ro_compat::ORPHAN_PRESENT != 0
+    {
+        return TestResult::Fail("remount read-only must clear RECOVER and ORPHAN_PRESENT");
+    }
+    if !matches!(run(root.create("after-ro")), Err(FsError::ReadOnly)) {
+        return TestResult::Fail("a read-only remount must refuse creates with EROFS");
+    }
+    if !matches!(run(file.write(0, b"nope")), Err(FsError::ReadOnly)) {
+        return TestResult::Fail("a read-only remount must refuse writes with EROFS");
+    }
+    if !matches!(run(volume.journal_commit()), Err(FsError::ReadOnly)) {
+        return TestResult::Fail("nothing may commit behind the cleared RECOVER");
+    }
+    if run(volume.reconfigure_sb_async(0, RDONLY, "")).is_err() {
+        return TestResult::Fail("remount read-write failed");
+    }
+    if volume.is_read_only() || volume.is_frozen() {
+        return TestResult::Fail("remount read-write must thaw");
+    }
+    if run(root.create("after-rw")).is_err() {
+        return TestResult::Fail("a read-write remount must accept writers again");
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "drivers/fs/ext2/journal",
+    smoke_ext4_remount_ro_freezes_writers_and_commit
+);
+
+/// An inode unlinked while open is EBUSY for remount read-only
+/// (`sb_prepare_remount_readonly`), and the failed remount leaves the
+/// mount read-write and writable.
+fn smoke_ext4_remount_ro_open_unlinked_is_busy_and_thaws() -> TestResult {
+    use narf_filesystem::sb_flags::RDONLY;
+
+    let Some((_device, volume)) = journaled_rw_volume() else {
+        return TestResult::Fail("mount failed");
+    };
+    let root = volume.root();
+    let Ok(file) = run(root.create("held")) else {
+        return TestResult::Fail("create failed");
+    };
+    if run(root.unlink("held")).is_err() {
+        return TestResult::Fail("unlink failed");
+    }
+    if !matches!(
+        run(volume.reconfigure_sb_async(RDONLY, RDONLY, "")),
+        Err(FsError::Busy)
+    ) {
+        return TestResult::Fail("remount read-only with an open unlinked inode must be EBUSY");
+    }
+    if volume.is_read_only() || volume.is_frozen() {
+        return TestResult::Fail("a failed remount read-only must thaw");
+    }
+    if run(root.create("still-rw")).is_err() {
+        return TestResult::Fail("the mount must stay writable after a failed remount");
+    }
+    drop(file);
+    if run(volume.reconfigure_sb_async(RDONLY, RDONLY, "")).is_err() {
+        return TestResult::Fail("remount read-only after the release failed");
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "drivers/fs/ext2/journal",
+    smoke_ext4_remount_ro_open_unlinked_is_busy_and_thaws
+);
+
+/// `mark_clean` drains the queued-orphan list itself: a volume dropped
+/// without the VFS shutdown sync must not mark the filesystem clean
+/// over a closed-but-not-released unlinked inode, abandoning the
+/// recorded orphan with `RECOVER`/`ORPHAN_PRESENT` cleared.
+fn smoke_ext4_mark_clean_drains_queued_orphans() -> TestResult {
+    use crate::superblock::{incompat, ro_compat};
+
+    let Some((device, volume)) = journaled_rw_volume() else {
+        return TestResult::Fail("mount failed");
+    };
+    let root = volume.root();
+    let Ok(file) = run(root.create("orphan")) else {
+        return TestResult::Fail("create failed");
+    };
+    if run(file.write(0, b"orphan-data")).is_err() {
+        return TestResult::Fail("write failed");
+    }
+    let Ok(root_inode) = run(volume.read_inode(2)) else {
+        return TestResult::Fail("root inode read failed");
+    };
+    let Ok((ino, _)) = run(volume.dir_lookup(2, &root_inode, b"orphan")) else {
+        return TestResult::Fail("lookup of created file failed");
+    };
+    if run(root.unlink("orphan")).is_err() {
+        return TestResult::Fail("unlink failed");
+    }
+    if run(volume.last_orphan()) != Ok(ino) {
+        return TestResult::Fail("the open unlinked inode must be recorded as an orphan");
+    }
+    // Last reference drops: the release is queued, not yet run. No
+    // sync — `mark_clean` alone must finish it.
+    drop(file);
+    if !volume.orphans_queued() {
+        return TestResult::Fail("the dropped orphan must be queued for release");
+    }
+    if run(volume.mark_clean()).is_err() {
+        return TestResult::Fail("mark_clean failed");
+    }
+    if volume.orphans_queued() || run(volume.last_orphan()) != Ok(0) {
+        return TestResult::Fail("mark_clean must drain the queued orphan");
+    }
+    if run(volume.orphans_recorded()) != Ok(false) {
+        return TestResult::Fail("no orphan may stay recorded after mark_clean");
+    }
+    if sb_feature(&device, 0x60) & incompat::RECOVER != 0
+        || sb_feature(&device, 0x64) & ro_compat::ORPHAN_PRESENT != 0
+    {
+        return TestResult::Fail("mark_clean must clear RECOVER and ORPHAN_PRESENT");
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "drivers/fs/ext2/journal",
+    smoke_ext4_mark_clean_drains_queued_orphans
 );

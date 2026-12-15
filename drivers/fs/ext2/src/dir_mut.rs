@@ -999,7 +999,7 @@ impl<B: BlockDevice + 'static> Ext2Volume<B> {
         uid: u32,
         gid: u32,
     ) -> Result<u32, FsError> {
-        let _update = self.lock_inode_updates().await;
+        let _update = self.lock_inode_updates().await?;
         let mut parent_inode = self.authoritative_inode(parent_inode_no).await?;
         if !parent_inode.is_dir() {
             return Err(FsError::InvalidPath);
@@ -1054,7 +1054,7 @@ impl<B: BlockDevice + 'static> Ext2Volume<B> {
         name: &[u8],
         mode: u16,
     ) -> Result<u32, FsError> {
-        let _update = self.lock_inode_updates().await;
+        let _update = self.lock_inode_updates().await?;
         let now = Ext2Volume::<B>::now_secs();
         let bs = self.block_size();
         let parent = self.authoritative_inode(parent_inode_no).await?;
@@ -1141,7 +1141,7 @@ impl<B: BlockDevice + 'static> Ext2Volume<B> {
     /// Remove a file dirent. Decrements the target's link count; if
     /// it drops to zero, frees its blocks + inode slot.
     pub async fn dir_unlink(&self, parent_inode_no: u32, name: &[u8]) -> Result<(), FsError> {
-        let _update = self.lock_inode_updates().await;
+        let _update = self.lock_inode_updates().await?;
         let now = Ext2Volume::<B>::now_secs();
         let mut parent_inode = self.authoritative_inode(parent_inode_no).await?;
         if !parent_inode.is_dir() {
@@ -1184,7 +1184,7 @@ impl<B: BlockDevice + 'static> Ext2Volume<B> {
     /// (rmdir invalidates the slot — `.` and `..` are removed
     /// implicitly when the block is freed).
     pub async fn dir_rmdir(&self, parent_inode_no: u32, name: &[u8]) -> Result<(), FsError> {
-        let _update = self.lock_inode_updates().await;
+        let _update = self.lock_inode_updates().await?;
         let now = Ext2Volume::<B>::now_secs();
         let mut parent_inode = self.authoritative_inode(parent_inode_no).await?;
         if !parent_inode.is_dir() {
@@ -1233,7 +1233,7 @@ impl<B: BlockDevice + 'static> Ext2Volume<B> {
         name: &[u8],
         target_ino: u32,
     ) -> Result<(), FsError> {
-        let _update = self.lock_inode_updates().await;
+        let _update = self.lock_inode_updates().await?;
         let now = Ext2Volume::<B>::now_secs();
         let mut parent_inode = self.authoritative_inode(parent_inode_no).await?;
         if !parent_inode.is_dir() {
@@ -1304,7 +1304,7 @@ impl<B: BlockDevice + 'static> Ext2Volume<B> {
         new_parent_inode_no: u32,
         new_name: &[u8],
     ) -> Result<(), FsError> {
-        let _update = self.lock_inode_updates().await;
+        let _update = self.lock_inode_updates().await?;
         let now = Ext2Volume::<B>::now_secs();
         // Look up the source so we know what to splice into the dest.
         let old_parent = self.authoritative_inode(old_parent_inode_no).await?;
@@ -1502,7 +1502,7 @@ impl<B: BlockDevice + 'static> Ext2Volume<B> {
         name: &[u8],
         target: &[u8],
     ) -> Result<u32, FsError> {
-        let _update = self.lock_inode_updates().await;
+        let _update = self.lock_inode_updates().await?;
         let now = Ext2Volume::<B>::now_secs();
         if target.is_empty() {
             return Err(FsError::InvalidPath);
