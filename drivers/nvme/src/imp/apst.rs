@@ -137,10 +137,7 @@ pub const APSTA_SUPPORTED: u8 = 1 << 0;
 /// page) gets the all-zero table and `apste == false`, so the
 /// caller sends no enabling Set Features — Linux parity, and the
 /// gate the PM9A1-class wiring (#3752) calls.
-pub fn configure_apst(
-    id_ctrl: &[u8],
-    ps_max_latency_us: u64,
-) -> ([u64; MAX_POWER_STATES], bool) {
+pub fn configure_apst(id_ctrl: &[u8], ps_max_latency_us: u64) -> ([u64; MAX_POWER_STATES], bool) {
     let supported = id_ctrl
         .get(APSTA_OFFSET)
         .is_some_and(|apsta| apsta & APSTA_SUPPORTED != 0);
