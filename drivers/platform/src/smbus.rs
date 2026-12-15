@@ -29,6 +29,10 @@
 //! | 0x07   | HOST_BLOCK_DB | u8 | Host Block Data Byte         |
 //! | 0x0C   | AUX_STS   | u8    | Auxiliary Status (ICH4+)     |
 //! | 0x0D   | AUX_CTL   | u8    | Auxiliary Control (ICH4+)    |
+//! | 0x10   | SLV_STS   | u8    | Slave Status (ICH3+)         |
+//! | 0x11   | SLV_CMD   | u8    | Slave Command (ICH3+)        |
+//! | 0x14   | NTFY_DADD | u8    | Host Notify device address   |
+//! | 0x16   | NTFY_DDAT | u16   | Host Notify data (lo, hi)    |
 //!
 //! HST_CNT bits: bit 6 = START, bits[4:2] = SMB_CMD_PROTOCOL.
 //!   000 = Quick     001 = Byte         010 = Byte Data
@@ -51,6 +55,33 @@
 //! report a DEV_ERR with CRCE as [`SmbusError::PecError`] (i801's
 //! `-EBADMSG`) rather than as a NAK. On a host without PEC the
 //! request is ignored, as i801 ignores `I2C_CLIENT_PEC` there.
+//!
+//! ## SMBus Host Notify receiver
+//!
+//! A device raises an alert by writing to the host's slave
+//! address 0x08 (SMBus Specification, Host Notify protocol; the
+//! SBS battery's Alarm Notify targets the same address, ACPI
+//! 6.4 Table 10.1). ICH3-and-later hosts latch it: SLV_STS bit 0
+//! (`HST_NTFY_STS`) sets, NTFY_DADD holds the notifying device's
+//! address shifted left one bit, and NTFY_DDAT the data word.
+//! This mirrors Linux `drivers/i2c/busses/i2c-i801.c`:
+//! `i801_enable_host_notify` sets SLV_CMD `HST_NTFY_INTREN`
+//! (bit 0) and `SMBALERT_DISABLE` (bit 2 — i801 does not support
+//! the separate SMBALERT# pin and blocks its interrupt) over the
+//! firmware's original SLV_CMD, then clears the status bit;
+//! `i801_host_notify_isr` decodes `NTFY_DADD >> 1`, dispatches
+//! by address (`i2c_handle_smbus_host_notify`), and clears
+//! SLV_STS bit 0 write-1-to-clear. Linux notes NTFY_DDAT reads
+//! 0 on its tested platforms and ignores it; the word is decoded
+//! here anyway so consumers see what the hardware latched.
+//!
+//! Delivery in this tree is drained, not interrupt-driven: the
+//! probe masks INTx (see [`probe`]) and no IRQ handler is
+//! registered for this host yet, so consumers call
+//! [`take_host_notify`] on their existing poll cadence. The
+//! hardware latch means an alert is not lost between polls, but
+//! its latency is bounded by that cadence — wiring the PCI INTx
+//! (or MSI) route is the remainder for true interrupt delivery.
 
 extern crate alloc;
 
@@ -87,6 +118,25 @@ const SMB_HOST_BLOCK_DB: u16 = 0x07;
 const SMB_AUX_STS: u16 = 0x0C;
 /// Auxiliary Control (ICH4 and later; i801 `SMBAUXCTL`).
 const SMB_AUX_CTL: u16 = 0x0D;
+/// Slave Status (ICH3 and later; i801 `SMBSLVSTS`, offset 16).
+const SMB_SLV_STS: u16 = 0x10;
+/// Slave Command (ICH3 and later; i801 `SMBSLVCMD`, offset 17).
+const SMB_SLV_CMD: u16 = 0x11;
+/// Host Notify device address (ICH3 and later; i801
+/// `SMBNTFDADD`, offset 20): notifying address << 1.
+const SMB_NTFY_DADD: u16 = 0x14;
+/// Host Notify data low byte (i801 `SMBNTFDDAT`, offset 22, a
+/// word register; the high byte is the next offset).
+const SMB_NTFY_DDAT: u16 = 0x16;
+
+// SLV_STS / SLV_CMD bits (i801 `SMBSLVSTS_HST_NTFY_STS`,
+// `SMBSLVCMD_HST_NTFY_INTREN`, `SMBSLVCMD_SMBALERT_DISABLE`).
+/// A Host Notify is latched (write-1-to-clear).
+const SLV_STS_HST_NTFY: u8 = 1 << 0;
+/// Generate an interrupt on Host Notify.
+const SLV_CMD_HST_NTFY_INTREN: u8 = 1 << 0;
+/// Block interrupt generation from the SMBALERT# signal.
+const SLV_CMD_SMBALERT_DISABLE: u8 = 1 << 2;
 
 // AUX_STS / AUX_CTL bits.
 /// CRCE: the last read's PEC byte did not match (write-1-to-clear;
@@ -102,6 +152,10 @@ const STS_INTR: u8 = 1 << 1;
 const STS_DEV_ERR: u8 = 1 << 2;
 const STS_BUS_ERR: u8 = 1 << 3;
 const STS_FAILED: u8 = 1 << 4;
+/// SMBALERT_STS (bit 5): the SMBALERT# pin asserted (i801
+/// `SMBHSTSTS_SMBALERT_STS`). Latched independently of interrupt
+/// blocking; Linux clears it and does not report it.
+const STS_SMBALERT: u8 = 1 << 5;
 /// BYTE_DONE (bit 7): set once per byte during block
 /// transfers — the per-byte completion signal the I2C block
 /// read polls (Linux `i2c-i801.c` `SMBHSTSTS_BYTE_DONE`).
@@ -147,6 +201,48 @@ pub fn host_has_pec(vendor: u16, device: u16) -> bool {
     vendor == SMBUS_VENDOR && !NO_PEC_DEVS.contains(&device)
 }
 
+/// Intel SMBus hosts without Host Notify: 82801AA (ICH),
+/// 82801AB (ICH0) and 82801BA (ICH2). Linux i801 gives
+/// `FEATURE_HOST_NOTIFY` to 82801CA (ICH3) and every later part.
+const NO_HOST_NOTIFY_DEVS: [u16; 3] = [0x2413, 0x2423, 0x2443];
+
+/// Whether the SMBus function `vendor:device` has the ICH3+
+/// Host Notify receiver registers. Other vendors' class-matched
+/// functions have no such register file at these offsets.
+pub fn host_has_host_notify(vendor: u16, device: u16) -> bool {
+    vendor == SMBUS_VENDOR && !NO_HOST_NOTIFY_DEVS.contains(&device)
+}
+
+/// One latched SMBus Host Notify: the notifying device's 7-bit
+/// address and the data word it sent to the host address 0x08.
+/// Linux's i801 ISR dispatches on the address alone
+/// (`i2c_handle_smbus_host_notify`); the data word is carried
+/// for consumers that define a payload.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub struct HostNotify {
+    pub addr: u8,
+    pub data: u16,
+}
+
+/// Decode the latched receiver registers (i801
+/// `i801_host_notify_isr`): `NTFY_DADD` holds the address
+/// shifted left one bit, `NTFY_DDAT` the data word low byte
+/// first.
+pub fn decode_host_notify(ntfy_dadd: u8, dat_lo: u8, dat_hi: u8) -> HostNotify {
+    HostNotify {
+        addr: ntfy_dadd >> 1,
+        data: u16::from_le_bytes([dat_lo, dat_hi]),
+    }
+}
+
+/// The SLV_CMD value that enables the receiver over firmware's
+/// `original` (i801 `i801_enable_host_notify`): Host Notify
+/// interrupts on, SMBALERT# interrupt generation blocked (the
+/// pin path is unsupported, as in i801), firmware bits kept.
+pub fn slvcmd_enable_value(original: u8) -> u8 {
+    original | SLV_CMD_HST_NTFY_INTREN | SLV_CMD_SMBALERT_DISABLE
+}
+
 #[derive(Debug)]
 pub struct Smbus {
     /// IO-space base address (BAR4).
@@ -154,6 +250,12 @@ pub struct Smbus {
     /// The host appends and checks PEC in hardware
     /// ([`host_has_pec`]).
     pec_capable: bool,
+    /// The host has the ICH3+ Host Notify receiver
+    /// ([`host_has_host_notify`]).
+    host_notify_capable: bool,
+    /// Firmware's SLV_CMD at bring-up, kept as i801 keeps
+    /// `original_slvcmd` so enabling the receiver preserves it.
+    original_slvcmd: u8,
 }
 
 impl Smbus {
@@ -171,10 +273,20 @@ impl Smbus {
         // `narf-bus::map_bar` path expects MMIO — for SMBus we
         // dig into device.bars directly.
         let io_base = io_bar4(device).ok_or(SmbusError::BarMissing)?;
+        let host_notify_capable = host_has_host_notify(device.id.vendor, device.id.device);
+        // SAFETY: x86_64 PIO; SMBus IO window owned by us.
+        let original_slvcmd = if host_notify_capable {
+            unsafe { pio_in8(io_base + SMB_SLV_CMD) }
+        } else {
+            0
+        };
         let host = Self {
             io_base,
             pec_capable: host_has_pec(device.id.vendor, device.id.device),
+            host_notify_capable,
+            original_slvcmd,
         };
+        host.enable_host_notify();
         if host.pec_capable {
             // Firmware may leave AAC set; i801_probe clears it so
             // only a caller that asks for PEC gets it.
@@ -191,6 +303,71 @@ impl Smbus {
     /// the `*_pec` transactions run without PEC.
     pub fn supports_pec(&self) -> bool {
         self.pec_capable
+    }
+
+    /// Whether this host has the Host Notify receiver.
+    pub fn supports_host_notify(&self) -> bool {
+        self.host_notify_capable
+    }
+
+    /// Enable the Host Notify receiver (i801
+    /// `i801_enable_host_notify`): program SLV_CMD over the
+    /// firmware original, then clear any stale latched notify
+    /// so a new one can land. No-op without the receiver.
+    pub fn enable_host_notify(&self) {
+        if !self.host_notify_capable {
+            return;
+        }
+        // SAFETY: x86_64 PIO; SMBus IO window owned by us.
+        unsafe {
+            pio_out8(
+                self.io_base + SMB_SLV_CMD,
+                slvcmd_enable_value(self.original_slvcmd),
+            );
+            pio_out8(self.io_base + SMB_SLV_STS, SLV_STS_HST_NTFY);
+        }
+    }
+
+    /// Take a latched Host Notify, if one is pending: decode
+    /// the notifying address and data word, then clear the
+    /// status bit write-1-to-clear so the next notify can
+    /// latch (i801 `i801_host_notify_isr`). `None` when
+    /// nothing is latched or the host has no receiver. The
+    /// hardware holds one notify at a time; a second device
+    /// notifying before this drains overwrites/coalesces in
+    /// hardware, as on Linux.
+    pub fn take_host_notify(&self) -> Option<HostNotify> {
+        if !self.host_notify_capable {
+            return None;
+        }
+        // SAFETY: x86_64 PIO; SMBus IO window owned by us.
+        let sts = unsafe { pio_in8(self.io_base + SMB_SLV_STS) };
+        if sts & SLV_STS_HST_NTFY == 0 {
+            return None;
+        }
+        // SAFETY: same.
+        let notify = unsafe {
+            decode_host_notify(
+                pio_in8(self.io_base + SMB_NTFY_DADD),
+                pio_in8(self.io_base + SMB_NTFY_DDAT),
+                pio_in8(self.io_base + SMB_NTFY_DDAT + 1),
+            )
+        };
+        // SAFETY: same; write-1-to-clear.
+        unsafe {
+            pio_out8(self.io_base + SMB_SLV_STS, SLV_STS_HST_NTFY);
+        }
+        Some(notify)
+    }
+
+    /// Whether the SMBALERT# pin status is latched in HST_STS.
+    /// Read-only: the alert-pin path is not dispatched (Linux
+    /// i801 clears and does not report it, and the receiver
+    /// enable blocks its interrupt); [`Smbus::wait_idle`]'s
+    /// status clear drops the latch before each transaction.
+    pub fn smbalert_asserted(&self) -> bool {
+        // SAFETY: x86_64 PIO; SMBus IO window owned by us.
+        (unsafe { pio_in8(self.io_base + SMB_HST_STS) } & STS_SMBALERT) != 0
     }
 
     /// Wait for the host to go idle, then program AUX_CTL.AAC for
@@ -653,6 +830,16 @@ pub fn with_controller<R>(f: impl FnOnce(&Smbus) -> R) -> Option<R> {
     CONTROLLER.lock().as_ref().map(f)
 }
 
+/// Take a latched Host Notify from the probed controller, if
+/// any ([`Smbus::take_host_notify`]). Consumers drain this on
+/// their poll cadence and dispatch by `addr`, as Linux's
+/// `i2c_handle_smbus_host_notify` dispatches to the client
+/// registered at that address; an address with no consumer is
+/// dropped by the caller.
+pub fn take_host_notify() -> Option<HostNotify> {
+    with_controller(|c| c.take_host_notify()).flatten()
+}
+
 // ── helpers ─────────────────────────────────────────────────────────
 
 /// Extract the IO base address from BAR4. SMBus uses IO-space BARs;
@@ -702,3 +889,78 @@ unsafe fn pio_in8(_port: u16) -> u8 {
 }
 #[cfg(not(target_arch = "x86_64"))]
 unsafe fn pio_out8(_port: u16, _v: u8) {}
+
+// ── Fixtures ────────────────────────────────────────────────────
+
+#[cfg(any(test, feature = "kernel-test"))]
+mod tests {
+    use super::*;
+    use narf_kernel_test::{kernel_test_in, TestResult};
+
+    /// Fake receiver register file: scripted SLV_STS / NTFY_*
+    /// values run through the same decode + enable-value logic
+    /// the PIO path uses.
+    struct FakeReceiver {
+        slv_sts: u8,
+        ntfy_dadd: u8,
+        dat: [u8; 2],
+        slv_cmd: u8,
+    }
+
+    impl FakeReceiver {
+        fn take(&mut self) -> Option<HostNotify> {
+            if self.slv_sts & SLV_STS_HST_NTFY == 0 {
+                return None;
+            }
+            let notify = decode_host_notify(self.ntfy_dadd, self.dat[0], self.dat[1]);
+            // Write-1-to-clear, as the hardware latch behaves.
+            self.slv_sts &= !SLV_STS_HST_NTFY;
+            Some(notify)
+        }
+    }
+
+    fn smoke_smbus_host_notify_receiver() -> TestResult {
+        // Capability gate: ICH/ICH0/ICH2 lack the receiver,
+        // ICH3 (0x2483) and ICH9 (0x2930) have it, other
+        // vendors never do.
+        for (vendor, device, want) in [
+            (0x8086, 0x2413, false),
+            (0x8086, 0x2423, false),
+            (0x8086, 0x2443, false),
+            (0x8086, 0x2483, true),
+            (0x8086, 0x2930, true),
+            (0x1022, 0x2930, false),
+        ] {
+            if host_has_host_notify(vendor, device) != want {
+                return TestResult::Fail("host-notify capability gate drifted");
+            }
+        }
+        // Enable value preserves firmware bits, sets INTREN +
+        // SMBALERT_DISABLE (i801_enable_host_notify).
+        if slvcmd_enable_value(0) != 0x05 || slvcmd_enable_value(0xF0) != 0xF5 {
+            return TestResult::Fail("SLV_CMD enable value drifted");
+        }
+        // A battery at 0x0B notifying with data 0x1234: DADD is
+        // the address shifted left one bit.
+        let mut fake = FakeReceiver {
+            slv_sts: SLV_STS_HST_NTFY,
+            ntfy_dadd: 0x0B << 1,
+            dat: [0x34, 0x12],
+            slv_cmd: slvcmd_enable_value(0),
+        };
+        if fake.slv_cmd & SLV_CMD_HST_NTFY_INTREN == 0 {
+            return TestResult::Fail("receiver not interrupt-enabled");
+        }
+        match fake.take() {
+            Some(n) if n.addr == 0x0B && n.data == 0x1234 => {}
+            _ => return TestResult::Fail("host notify decode drifted"),
+        }
+        // The latch cleared: a second drain finds nothing, and
+        // an idle receiver stays quiet.
+        if fake.take().is_some() {
+            return TestResult::Fail("host notify latch did not clear");
+        }
+        TestResult::Pass
+    }
+    kernel_test_in!("drivers-platform-smbus", smoke_smbus_host_notify_receiver);
+}
