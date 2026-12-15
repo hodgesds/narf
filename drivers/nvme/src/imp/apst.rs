@@ -123,6 +123,31 @@ pub fn build_apst_table(
     (table, apste)
 }
 
+/// Identify Controller byte 265: APSTA, bit 0 — the controller
+/// supports Autonomous Power State Transitions at all (Linux
+/// `nvme_configure_apst` returns early without it, whatever the
+/// power-state descriptors say).
+pub const APSTA_OFFSET: usize = 265;
+/// APSTA bit: APST supported.
+pub const APSTA_SUPPORTED: u8 = 1 << 0;
+
+/// The bring-up decision for one Identify Controller page: gate on
+/// APSTA first, then build the table from its PSD array under
+/// `ps_max_latency_us`. A controller without APSTA (or a truncated
+/// page) gets the all-zero table and `apste == false`, so the
+/// caller sends no enabling Set Features — Linux parity, and the
+/// gate the PM9A1-class wiring (#3752) calls.
+pub fn configure_apst(id_ctrl: &[u8], ps_max_latency_us: u64) -> ([u64; MAX_POWER_STATES], bool) {
+    let supported = id_ctrl
+        .get(APSTA_OFFSET)
+        .is_some_and(|apsta| apsta & APSTA_SUPPORTED != 0);
+    if !supported {
+        return ([0u64; MAX_POWER_STATES], false);
+    }
+    let npss = id_ctrl.get(263).copied().unwrap_or(0);
+    build_apst_table(&parse_psd(id_ctrl, npss), ps_max_latency_us)
+}
+
 /// Serialise the table as the 256-byte Set Features data payload.
 pub fn encode_apst_table(table: &[u64; MAX_POWER_STATES]) -> [u8; 256] {
     let mut out = [0u8; 256];
@@ -205,6 +230,19 @@ fn smoke_nvme_apst_table_build() -> narf_kernel_test::TestResult {
     let wire = encode_apst_table(&table);
     if wire[0..8] != encode_apst_entry(2, 30).to_le_bytes() {
         return TestResult::Fail("APST wire encoding wrong");
+    }
+    // Census pin (#3828): the APSTA gate. Same page with APSTA
+    // clear must not enable APST however deep its PSDs go; with
+    // APSTA set, configure_apst reproduces the table above.
+    let (gated_table, gated_apste) = configure_apst(&id, DEFAULT_PS_MAX_LATENCY_US);
+    if !gated_apste || gated_table != table {
+        return TestResult::Fail("configure_apst diverged from build_apst_table");
+    }
+    let mut no_apsta = id;
+    no_apsta[APSTA_OFFSET] = 0;
+    let (off_table2, off_apste2) = configure_apst(&no_apsta, DEFAULT_PS_MAX_LATENCY_US);
+    if off_apste2 || off_table2.iter().any(|&e| e != 0) {
+        return TestResult::Fail("APST enabled without APSTA");
     }
     let sqe = set_features_apst(9, true, 0x1000);
     if sqe.cdw10 != FID_AUTO_PST as u32 || sqe.cdw11 != 1 || sqe.prp1 != 0x1000 {
