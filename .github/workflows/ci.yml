@@ -282,6 +282,7 @@ jobs:
             narf-drivers-usb-ch341 \
             narf-drivers-usb-pl2303 \
             narf-drivers-usb-storage \
+            narf-drivers-fs-ext4 \
             narf-drivers-video-uvcvideo \
             narf-drivers-nvme \
             narf-drivers-virtio-blk \

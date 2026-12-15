@@ -103,6 +103,8 @@ fn ext_factory(
 pub fn register_fstypes() {
     narf_filesystem::register_block_fstype_ctx("ext2", build_named);
     narf_filesystem::register_block_fstype_ctx("ext3", build_named);
+    // `ext4-module-only` leaves the name to `ext4.ko`.
+    #[cfg(not(feature = "ext4-module-only"))]
     narf_filesystem::register_block_fstype_ctx("ext4", build_named);
 }
 
