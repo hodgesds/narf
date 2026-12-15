@@ -6923,6 +6923,9 @@ fn cargo_build(args: &BuildArgs, root: &Path) -> Result<PathBuf> {
         for feature in &config.features {
             ensure_feature(&mut features, feature);
         }
+        if let Some(n) = config.mm_kswapd_threads_per_node {
+            cmd.env("NARF_KSWAPD_THREADS_PER_NODE", n.to_string());
+        }
     }
     if no_default_features {
         cmd.arg("--no-default-features");
