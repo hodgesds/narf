@@ -6977,6 +6977,17 @@ fn atomic_commit(
                     .then_some(crtc_id)
                 })
                 .collect();
+            // CRTCs this commit changes only the cursor plane of, with their
+            // primary lit (amdgpu_dm_commit_planes' cursor_update with
+            // active_planes): the event waits for the next vblank.
+            #[cfg(feature = "amdgpu")]
+            let cursor_crtcs = cursor_requests.iter().map(|r| r.crtc_id);
+            #[cfg(not(feature = "amdgpu"))]
+            let cursor_crtcs = core::iter::empty::<u32>();
+            let cursor_only: Vec<u32> = cursor_crtcs
+                .filter(|&c| !active_planes.iter().any(|&(a, _)| a == c))
+                .filter(|&c| card.crtc(c).is_ok_and(|x| x.primary_fb.is_some()))
+                .collect();
             let mut flip_tickets: Vec<(u32, u64)> = Vec::new();
             if let (Some(queue), Some(crtc_ids)) = (event_queue.as_mut(), event_crtc_ids) {
                 for crtc_id in crtc_ids {
@@ -6989,6 +7000,16 @@ fn atomic_commit(
                         card.queue_hw_flip_event(queue, req.user_data, crtc_id, display, ticket)
                             .map_err(|_| FsError::OutOfMemory)?;
                         flip_tickets.push((crtc_id, ticket));
+                        continue;
+                    }
+                    // amdgpu_dm_crtc_handle_vblank sends a cursor-only
+                    // commit's event at the next vblank, with its time and
+                    // count: never at once, never off the hardware clock.
+                    if cursor_only.contains(&crtc_id)
+                        && card
+                            .queue_cursor_flip_event(queue, req.user_data, crtc_id)
+                            .map_err(|_| FsError::OutOfMemory)?
+                    {
                         continue;
                     }
                     let at = present_at_for(&mut card, &mut presented, crtc_id);

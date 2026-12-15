@@ -7740,6 +7740,96 @@ fn smoke_drm_hw_flip_event_waits_for_flip() -> TestResult {
 }
 kernel_test_in!("drivers/gpu/drm", smoke_drm_hw_flip_event_waits_for_flip);
 
+static CURSOR_VBLANK: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+fn cursor_vblank(crtc_id: u32) -> Option<crate::drm::card::VblankTime> {
+    let count = CURSOR_VBLANK.load(core::sync::atomic::Ordering::SeqCst);
+    (crtc_id == 1).then_some(crate::drm::card::VblankTime {
+        count,
+        start_ns: count * 1_000_000,
+        ns: count * 1_000_000 + 100_000,
+        period_ns: 1_000_000,
+    })
+}
+
+/// A cursor-only commit's event (amdgpu_dm_commit_planes hands it to the
+/// CRTC; amdgpu_dm_crtc_handle_vblank sends it): due at the next hardware
+/// vblank with that vblank's time and count, never at once; it neither
+/// completes nor overtakes a primary flip still pending on the CRTC, so a
+/// compositor cannot present its next frame before that flip lands.
+/// Without a vblank clock nothing is queued (the caller's old path).
+fn smoke_drm_cursor_only_event_waits_for_next_vblank() -> TestResult {
+    use crate::drm::card::{flips, DrmEventQueue, FlipStamp};
+    use core::sync::atomic::Ordering::SeqCst;
+    let mut card = make_test_card_for_ioctl();
+    if card
+        .queue_cursor_flip_event(&mut DrmEventQueue::new(), 1, 1)
+        .ok()
+        != Some(false)
+    {
+        return TestResult::Fail("cursor event queued without a vblank clock");
+    }
+    card.vblank_source = Some(cursor_vblank);
+    CURSOR_VBLANK.store(100, SeqCst);
+    let mut events = DrmEventQueue::new();
+    if card.queue_cursor_flip_event(&mut events, 7, 1).ok() != Some(true) {
+        return TestResult::Fail("cursor event not queued");
+    }
+    if events.has_deliverable_event(u64::MAX) {
+        return TestResult::Fail("cursor event due in the current vblank");
+    }
+    CURSOR_VBLANK.store(101, SeqCst);
+    let mut buf = [0u8; 32];
+    if events.read_deliverable_event(0, &mut buf) != Some(32) {
+        return TestResult::Fail("cursor event not due at the next vblank");
+    }
+    let rd32 = |b: &[u8; 32], o: usize| u32::from_le_bytes(b[o..o + 4].try_into().unwrap());
+    // Vblank 101's time: 101.1 ms.
+    if rd32(&buf, 0) != 2
+        || rd32(&buf, 16) != 0
+        || rd32(&buf, 20) != 101_100
+        || rd32(&buf, 24) != 101
+        || buf[8] != 7
+    {
+        return TestResult::Fail("cursor event not stamped with its vblank");
+    }
+    // Behind a pending primary flip.
+    let ticket = flips(3).lock().reserve();
+    let mut events = DrmEventQueue::new();
+    if card
+        .queue_hw_flip_event(&mut events, 1, 1, 3, ticket)
+        .is_err()
+        || card.queue_cursor_flip_event(&mut events, 2, 1).ok() != Some(true)
+    {
+        return TestResult::Fail("events not queued");
+    }
+    CURSOR_VBLANK.store(105, SeqCst);
+    if events.has_deliverable_event(u64::MAX) || flips(3).lock().stamp(ticket).is_some() {
+        return TestResult::Fail("cursor event completed or overtook the pending flip");
+    }
+    flips(3).lock().complete(
+        ticket,
+        FlipStamp {
+            ns: 103_100_000,
+            sequence: 103,
+        },
+    );
+    let mut first = [0u8; 32];
+    let mut second = [0u8; 32];
+    if events.read_deliverable_event(0, &mut first) != Some(32)
+        || events.read_deliverable_event(0, &mut second) != Some(32)
+        || first[8] != 1
+        || second[8] != 2
+        || rd32(&second, 24) != 105
+    {
+        return TestResult::Fail("flip then cursor event out of order");
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "drivers/gpu/drm",
+    smoke_drm_cursor_only_event_waits_for_next_vblank
+);
+
 /// The flip event as a COMPOSITOR sees it: through `poll`/`read` on the
 /// card node, not by reaching into `Card::events`.
 ///

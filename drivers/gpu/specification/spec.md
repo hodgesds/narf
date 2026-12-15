@@ -11481,8 +11481,14 @@ the bridge reads the framebuffer's rows out of its dumb BO
 (`drm_native_planes::cursor_image`) and sends
 `amdgpu_native_kms::request_display_cursor(display, image, position)` after
 the card lock drops. Cursor planes never present frames, set the display's
-format or reserve hardware flip tickets; a cursor-only commit's event is
-software-paced. `platform::request_display_cursor` records the plane per
+format or reserve hardware flip tickets; a cursor-only commit's event (no
+non-cursor plane in the request, the CRTC's primary lit) is
+amdgpu_dm_commit_planes' `acrtc->event`, sent by
+amdgpu_dm_crtc_handle_vblank: `Card::queue_cursor_flip_event` queues it for
+the CRTC's next hardware vblank (`Wait::Vblank`, that vblank's time and
+count), behind any flip event still pending on the file, and it completes
+no flip ticket; a CRTC without a running vblank clock keeps the
+software-paced event. `platform::request_display_cursor` records the plane per
 display (`CursorImage`, premultiplied ARGB8888) and a task converges the
 pipe's hardware cursor under OWNER (`drm_cursor_step`: an image the pipe does
 not hold is uploaded with `set_display_cursor`, the one it holds is moved,

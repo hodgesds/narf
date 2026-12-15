@@ -2264,6 +2264,41 @@ impl Card {
         })
     }
 
+    /// Queue the flip-complete event of an atomic commit that changed only
+    /// `crtc_id`'s cursor plane, on a card whose CRTC has a hardware vblank
+    /// clock: amdgpu_dm_commit_planes hands a cursor-only commit's event to
+    /// the CRTC (`acrtc->event`) and amdgpu_dm_crtc_handle_vblank sends it
+    /// at the next vblank with that vblank's time and count. Ok(false)
+    /// (nothing queued) when the CRTC has no running vblank clock; the
+    /// caller then completes the event as before.
+    pub(crate) fn queue_cursor_flip_event(
+        &self,
+        events: &mut DrmEventQueue,
+        user_data: u64,
+        crtc_id: u32,
+    ) -> Result<bool, DrmEventQueueFull> {
+        const DRM_EVENT_FLIP_COMPLETE: u32 = 2;
+        let (Some(source), Ok(now)) = (self.vblank_source, self.vblank_time(crtc_id)) else {
+            return Ok(false);
+        };
+        let mut e = [0u8; DrmEventQueue::FLIP_EVENT_BYTES];
+        e[0..4].copy_from_slice(&DRM_EVENT_FLIP_COMPLETE.to_le_bytes());
+        e[4..8].copy_from_slice(&(DrmEventQueue::FLIP_EVENT_BYTES as u32).to_le_bytes());
+        e[8..16].copy_from_slice(&user_data.to_le_bytes());
+        e[28..32].copy_from_slice(&crtc_id.to_le_bytes());
+        events.push(QueuedEvent {
+            deliver_at_ns: 0,
+            wait: Wait::Vblank {
+                source,
+                crtc_id,
+                target: now.count.wrapping_add(1),
+                sequence: false,
+            },
+            bytes: e,
+        })?;
+        Ok(true)
+    }
+
     // ── Connector / CRTC getters ──────────────────────────────────────
 
     /// All CRTC ids on this card.
