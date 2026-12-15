@@ -78,6 +78,10 @@ pub mod ec_hotkeys;
 #[cfg(target_arch = "x86_64")]
 pub mod edac;
 pub mod fan;
+/// Alder Lake GNA / Shared SRAM / eSPI — identified, bind refused
+/// until a real driver exists (#3828 census slice A).
+#[cfg(target_arch = "x86_64")]
+pub mod intel_adl_admission;
 pub mod intel_hid;
 #[cfg(target_arch = "x86_64")]
 pub mod intel_pmc_core;
@@ -472,6 +476,11 @@ pub fn register_initcalls() {
     #[cfg(target_arch = "x86_64")]
     narf_init::register(Stage::Subsys, "proc_thermal", || {
         proc_thermal::register_pci_driver();
+        InitResult::Ok
+    });
+    #[cfg(target_arch = "x86_64")]
+    narf_init::register(Stage::Subsys, "intel_adl_admission", || {
+        intel_adl_admission::register_pci_driver();
         InitResult::Ok
     });
     #[cfg(target_arch = "x86_64")]
