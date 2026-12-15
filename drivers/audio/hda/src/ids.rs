@@ -59,11 +59,18 @@ pub fn runtime_pm(vendor: u16, device: u16) -> bool {
             device,
             HDA_INTEL_ICH6_DEVICE
                 | HDA_INTEL_ICH7_DEVICE
+                | HDA_INTEL_ICH8_DEVICE
                 | HDA_INTEL_ICH9_DEVICE
+                | HDA_INTEL_ICH9_DEVICE_B
+                | HDA_INTEL_ICH10_DEVICE
+                | HDA_INTEL_ICH10_DEVICE_B
                 // Pre-Skylake PCH: Linux gives these AZX_DCAPS_INTEL_PCH
-                // (or _NOPM for CPT), never AZX_DCAPS_PM_RUNTIME, so only
-                // their codecs suspend. PM_RUNTIME starts at Skylake
+                // (or _NOPM for CPT/PPT/BayTrail), never
+                // AZX_DCAPS_PM_RUNTIME, so only their codecs suspend.
+                // PM_RUNTIME starts at Skylake
                 // (AZX_DCAPS_INTEL_SKYLAKE).
+                | HDA_INTEL_PPT_DEVICE
+                | HDA_INTEL_BAYTRAIL_DEVICE
                 | HDA_INTEL_CPT_DEVICE
                 | HDA_INTEL_LPT_DEVICE
                 | HDA_INTEL_9_SERIES_DEVICE
@@ -86,7 +93,13 @@ pub fn card_short_name(vendor: u16, device: u16) -> &'static str {
         "HDA ATI HDMI"
     } else if vendor == HDA_INTEL_ICH9_VENDOR {
         match device {
-            HDA_INTEL_ICH6_DEVICE | HDA_INTEL_ICH7_DEVICE | HDA_INTEL_ICH9_DEVICE => "HDA Intel",
+            HDA_INTEL_ICH6_DEVICE
+            | HDA_INTEL_ICH7_DEVICE
+            | HDA_INTEL_ICH8_DEVICE
+            | HDA_INTEL_ICH9_DEVICE
+            | HDA_INTEL_ICH9_DEVICE_B
+            | HDA_INTEL_ICH10_DEVICE
+            | HDA_INTEL_ICH10_DEVICE_B => "HDA Intel",
             _ => "HDA Intel PCH",
         }
     } else {
@@ -117,6 +130,17 @@ pub const HDA_INTEL_ICH7_DEVICE: u16 = 0x27D8;
 pub const HDA_INTEL_ICH9_VENDOR: u16 = 0x8086;
 pub const HDA_INTEL_ICH9_DEVICE: u16 = 0x293E;
 
+/// Intel ICH8 HD Audio (Linux `azx_ids[]` "ICH8",
+/// `AZX_DRIVER_ICH | AZX_DCAPS_INTEL_ICH`).
+pub const HDA_INTEL_ICH8_DEVICE: u16 = 0x284B;
+/// Intel ICH9 HD Audio — variant (Linux `azx_ids[]` "ICH9").
+pub const HDA_INTEL_ICH9_DEVICE_B: u16 = 0x293F;
+/// Intel ICH10 HD Audio (Linux `azx_ids[]` "ICH10",
+/// `AZX_DRIVER_ICH | AZX_DCAPS_INTEL_ICH`).
+pub const HDA_INTEL_ICH10_DEVICE: u16 = 0x3A3E;
+/// Intel ICH10 HD Audio — variant (Linux `azx_ids[]` "ICH10").
+pub const HDA_INTEL_ICH10_DEVICE_B: u16 = 0x3A6E;
+
 // ── Intel PCH HDA controller PCI device ids ───────────────────────
 //
 // Every Intel PCH HDA controller speaks the standard Intel HDA
@@ -129,6 +153,12 @@ pub const HDA_INTEL_ICH9_DEVICE: u16 = 0x293E;
 // `pci.ids`. We deliberately keep each ID in its own named constant
 // so it is grep-able and the registration site is a flat enumeration.
 
+/// Panther Point HD Audio (Linux `azx_ids[]` "Panther Point",
+/// `AZX_DRIVER_PCH | AZX_DCAPS_INTEL_PCH_NOPM`).
+pub const HDA_INTEL_PPT_DEVICE: u16 = 0x1E20;
+/// BayTrail HD Audio (Linux `azx_ids[]` 0x0f04,
+/// `AZX_DRIVER_PCH | AZX_DCAPS_INTEL_PCH_NOPM`).
+pub const HDA_INTEL_BAYTRAIL_DEVICE: u16 = 0x0F04;
 /// Cougar Point HD Audio (`PCI_DEVICE_ID_INTEL_HDA_CPT`, Linux
 /// `azx_ids[]` "CPT", `AZX_DRIVER_PCH | AZX_DCAPS_INTEL_PCH_NOPM`).
 pub const HDA_INTEL_CPT_DEVICE: u16 = 0x1C20;
@@ -251,7 +281,33 @@ pub const HDA_PCI_IDS: &[(&str, u16, u16)] = &[
         HDA_INTEL_ICH9_VENDOR,
         HDA_INTEL_ICH9_DEVICE,
     ),
-    // Intel PCH HDA (Cougar Point → Panther Lake).
+    (
+        "hda-intel-ich8",
+        HDA_INTEL_ICH9_VENDOR,
+        HDA_INTEL_ICH8_DEVICE,
+    ),
+    (
+        "hda-intel-ich9-b",
+        HDA_INTEL_ICH9_VENDOR,
+        HDA_INTEL_ICH9_DEVICE_B,
+    ),
+    (
+        "hda-intel-ich10",
+        HDA_INTEL_ICH9_VENDOR,
+        HDA_INTEL_ICH10_DEVICE,
+    ),
+    (
+        "hda-intel-ich10-b",
+        HDA_INTEL_ICH9_VENDOR,
+        HDA_INTEL_ICH10_DEVICE_B,
+    ),
+    // Intel PCH HDA (Panther Point / BayTrail → Panther Lake).
+    ("hda-intel-ppt", HDA_INTEL_ICH9_VENDOR, HDA_INTEL_PPT_DEVICE),
+    (
+        "hda-intel-baytrail",
+        HDA_INTEL_ICH9_VENDOR,
+        HDA_INTEL_BAYTRAIL_DEVICE,
+    ),
     ("hda-intel-cpt", HDA_INTEL_ICH9_VENDOR, HDA_INTEL_CPT_DEVICE),
     ("hda-intel-lpt", HDA_INTEL_ICH9_VENDOR, HDA_INTEL_LPT_DEVICE),
     (
