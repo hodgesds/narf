@@ -2,16 +2,15 @@
 // SPDX-FileCopyrightText: NARF contributors
 // Linux kernel credits: see LICENSES.md.
 
-//! Chelsio T4/T5/T6 (cxgb4) Network Driver — EXPLICITLY NOT IMPLEMENTED.
+//! Chelsio T4/T5/T6 (cxgb4) Network Driver — datapath programme
+//! slice 1 (#3950).
 //!
-//! Decision (issue #799, peripherals program #746): the Chelsio
-//! Terminator 10/40GbE datapath is out of this program's desktop
-//! scope — T4–T6 are server parts — so no datapath is implemented
-//! and none is planned in this lane. This crate exists only so the
-//! decision is recorded where a reader finds it and so a Chelsio
-//! device is refused explicitly instead of silently looking like a
-//! present-but-inert driver (the old code only logged a
-//! registration line and matched no PCI device at all).
+//! The grounded FW-mailbox admission formats live in
+//! [`crate::wire`]; the mailbox transport + SGE datapath are later
+//! slices (cxgb4 is the largest of the server-NIC programmes). Until
+//! they land there is no TX/RX path, and a Chelsio device is refused
+//! explicitly instead of silently looking like a present-but-inert
+//! driver.
 //!
 //! What this crate does: [`register_pci_driver`] registers one
 //! vendor-wide [`narf_bus::MatchKind::Vendor`] match for Chelsio
@@ -35,8 +34,8 @@ pub const CHELSIO_VENDOR: u16 = 0x1425;
 
 /// Probe entry — installed via `register_pci_driver`.
 ///
-/// Refusal-only: cxgb4 is explicitly not implemented (#799), so
-/// every Chelsio device is declined with
+/// Refusal-only until the transport slice lands (#3950): every
+/// Chelsio device is declined with
 /// [`ProbeError::NotForThisDriver`]. The dispatcher then offers
 /// the device to the next candidate (bus spec §9.3); the device
 /// stays unbound and available to other claimants. Never returns
@@ -45,7 +44,7 @@ pub const CHELSIO_VENDOR: u16 = 0x1425;
 pub fn probe(device: BusDevice, _cap: Cap<BusDeviceCap, Write>) -> Result<(), ProbeError> {
     let _ = writeln!(
         Writer,
-        "  net: cxgb4: Chelsio [{:04x}:{:04x}] explicitly not implemented (#799), declining probe",
+        "  net: cxgb4: Chelsio [{:04x}:{:04x}] datapath not yet wired (#3950), declining probe",
         device.id.vendor, device.id.device
     );
     Err(ProbeError::NotForThisDriver)
@@ -60,7 +59,7 @@ pub fn probe(device: BusDevice, _cap: Cap<BusDeviceCap, Write>) -> Result<(), Pr
 pub fn register_pci_driver() {
     let _ = writeln!(
         Writer,
-        "  net: cxgb4 explicitly not implemented (#799): Chelsio T4/T5/T6 datapath out of desktop scope; probe declines Chelsio devices"
+        "  net: cxgb4 datapath slice 1 (#3950): probe declines Chelsio devices until mailbox transport lands"
     );
     narf_bus::register_pci_driver(narf_bus::PciMatch {
         name: "cxgb4",
