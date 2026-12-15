@@ -937,6 +937,16 @@ Setup failures return `TransportError` with `dp_ring::step` 110–124,
 per-packet anomalies are counted in `DpStats` (Linux `soc_stats` +
 warnings), never latched.
 
+RX buffer take copies exact-length (`hal_desc_sz + l3_pad + msdu_len`,
+descriptor peeked in DMA memory) for single-buffer MSDUs and the
+error/fragment paths; MSDU-continuation buffers and lengths that
+overflow one buffer keep the full 2048-byte copy coalesce and the
+invalid-length drops expect. A replenish round that fails to post
+(allocation/IDR/ring entry) carries its shortfall as the ring's
+`refill_deficit` into the next round — including the
+`req_entries = 0` service-pass top-up — instead of forgetting it
+(Linux `ath11k_dp_rxbufs_replenish` has no such retry state).
+
 ### 3.8 HTT (`htt.rs`, Linux `dp_tx.c` / `dp_rx.c` / `dp.h` HTT parts)
 
 H2T encoders returning the exact `__packed` struct bytes:

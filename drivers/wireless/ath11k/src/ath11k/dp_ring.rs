@@ -739,6 +739,18 @@ pub struct RxdmaRing {
     pub refill_buf_ring: DpSrng,
     pub bufs: Idr<RxBuf>,
     pub bufs_max: u32,
+    /// Buffers a replenish round wanted to post but could not
+    /// (allocation / IDR / ring-entry failure), carried into the next
+    /// round (tracker #3721 slice 9). Without this the shortfall was
+    /// forgotten: reap-driven replenish only replaces what was reaped,
+    /// and the `req_entries == 0` top-up only fires when more than 3/4
+    /// of the ring is free, so a ring drained to half by an allocation
+    /// failure stayed at half forever. Linux has the same hole in
+    /// `ath11k_dp_rxbufs_replenish` (drivers/net/wireless/ath/ath11k/
+    /// dp_rx.c: `goto out` on `ath11k_dp_rx_get_buf` failure, no
+    /// retry state); NARF's service pass already re-enters replenish
+    /// every pass, so carrying the deficit is the whole retry.
+    pub refill_deficit: u32,
 }
 
 /// One in-flight TX frame (`skb` + `ATH11K_SKB_CB(skb)->paddr`).
@@ -1678,6 +1690,19 @@ pub fn ieee8023_to_eth_owned(mut msdu: Vec<u8>) -> Option<Vec<u8>> {
     Some(msdu)
 }
 
+/// `desc_sz + l3_pad + msdu_len` when it fits one RX buffer, else
+/// the full buffer (see [`Dp::take_rx_buf_frag_for`]).
+pub(super) fn rx_exact_copy_len(desc_sz: usize, l3_pad: usize, msdu_len: usize) -> usize {
+    let bufsz = DP_RX_BUFFER_SIZE as usize;
+    match desc_sz
+        .checked_add(l3_pad)
+        .and_then(|n| n.checked_add(msdu_len))
+    {
+        Some(n) if n <= bufsz => n,
+        _ => bufsz,
+    }
+}
+
 /// The `len` payload bytes at `start` of an owned RX buffer, moved to
 /// the front of the same allocation (`skb_pull`): the caller has
 /// already bounds-checked `start + len` against the buffer. Reusing
@@ -2345,6 +2370,7 @@ impl Dp {
                 )?,
                 bufs: Idr::default(),
                 bufs_max: 0,
+                refill_deficit: 0,
             });
         }
         // rxdma1_enable: the monitor buf / dst / desc rings (else the mon
@@ -2385,6 +2411,7 @@ impl Dp {
                     refill_buf_ring: buf,
                     bufs: Idr::default(),
                     bufs_max: 0,
+                    refill_deficit: 0,
                 }),
                 Some(dst),
                 Some(desc),
@@ -2398,6 +2425,7 @@ impl Dp {
             refill_buf_ring: refill,
             bufs: Idr::default(),
             bufs_max: 0,
+            refill_deficit: 0,
         };
         self.rxdma_ring_buf_setup(hal, io, mac_id, &mut refill_ring, HalRingType::RxdmaBuf);
         if let Some(r) = mon_buf.as_mut() {
@@ -2852,7 +2880,11 @@ impl Dp {
 
     /// Linux `ath11k_dp_rxbufs_replenish`: post up to `req_entries`
     /// (0 = "top up when more than 3/4 is free") fresh buffers; returns
-    /// how many were posted.
+    /// how many were posted. A carried [`RxdmaRing::refill_deficit`]
+    /// is added to the request — including on the `req_entries == 0`
+    /// top-up, which is what makes the service pass's per-pass
+    /// host2rxdma replenish a retry: a drained ring produces no RX
+    /// IRQ, but the poll-fallback service pass still reaches it.
     pub fn rxbufs_replenish(
         &mut self,
         hal: &mut Hal,
@@ -2862,15 +2894,22 @@ impl Dp {
         req_entries: u32,
         mgr: u8,
     ) -> u32 {
-        let mut req = req_entries.min(rx_ring.bufs_max);
+        let want = req_entries
+            .saturating_add(rx_ring.refill_deficit)
+            .min(rx_ring.bufs_max);
+        let mut req = want;
         let id = rx_ring.refill_buf_ring.ring_id;
         hal.access_begin(id);
         let num_free = hal.src_num_free(id, true);
         if req == 0 && num_free > (rx_ring.bufs_max * 3) / 4 {
             req = num_free;
         }
+        // The top-up can raise the target past `want`; a failure
+        // mid-top-up carries the unposted top-up remainder too.
+        let target = want.max(req);
         req = req.min(num_free);
         let mut num_remain = req;
+        let mut failed = false;
         while num_remain > 0 {
             // Unzeroed, as Linux posts refill skbs: the device writes
             // the RX descriptor and MSDU, and every host read is
@@ -2884,6 +2923,7 @@ impl Dp {
                 Ok(m) => m,
                 Err(_) => {
                     self.stats.rx_buf_alloc_fail += 1;
+                    failed = true;
                     break;
                 }
             };
@@ -2898,10 +2938,14 @@ impl Dp {
                 rx_ring.bufs_max * 3 + 1,
             ) {
                 Ok(b) => b,
-                Err(_) => break,
+                Err(_) => {
+                    failed = true;
+                    break;
+                }
             };
             let Some(off) = hal.src_get_next_entry(id) else {
                 rx_ring.bufs.remove(buf_id);
+                failed = true;
                 break;
             };
             let cookie = field_prep(DP_RXDMA_BUF_COOKIE_PDEV_ID, mac_id)
@@ -2910,7 +2954,13 @@ impl Dp {
             hal.desc_wr(id, off, &buf_addr_words(paddr, cookie, mgr));
         }
         hal.access_end(io, id);
-        req - num_remain
+        let posted = req - num_remain;
+        // Only a failure carries a deficit forward. A round capped by
+        // `num_free`/`bufs_max` with no failure means the ring is as
+        // full as it can be — the unposted remainder is already
+        // posted buffers, not a shortfall to retry.
+        rx_ring.refill_deficit = if failed { target - posted } else { 0 };
+        posted
     }
 
     /// Post `n` buffers to the owning pdev's refill ring with the RX
@@ -2938,37 +2988,85 @@ impl Dp {
     }
 
     /// Take the refill-ring buffer `buf_id` of the owning pdev
-    /// (`idr_find` + `idr_remove` + `dma_unmap_single`), returning its
-    /// full contents. The cookie's PDEV_ID selects the pdev: refill
-    /// `buf_id` spaces are per ring, so a search across pdevs would
-    /// resolve a colliding id to the wrong radio's buffer.
+    /// (`idr_find` + `idr_remove` + `dma_unmap_single`). The cookie's
+    /// PDEV_ID selects the pdev: refill `buf_id` spaces are per ring,
+    /// so a search across pdevs would resolve a colliding id to the
+    /// wrong radio's buffer.
     pub(super) fn take_rx_buf_for(&mut self, mac_id: u32, buf_id: u32) -> Option<Vec<u8>> {
-        self.take_rx_buf_frag_for(mac_id, buf_id).map(|(d, _)| d)
+        self.take_rx_buf_frag_for(mac_id, buf_id, true)
+            .map(|(d, _)| d)
     }
 
     /// [`Self::take_rx_buf_for`] + whether it is a reinjected
     /// reassembled MPDU (`rxcb->is_frag`; its exact length is returned).
-    fn take_rx_buf_frag_for(&mut self, mac_id: u32, buf_id: u32) -> Option<(Vec<u8>, bool)> {
+    ///
+    /// `exact` copies only `desc_sz + l3_pad + msdu_len` bytes out of
+    /// DMA memory instead of the whole 2048-byte buffer (tracker
+    /// #3721 slice 7): the descriptor is peeked in place first, and
+    /// every consumer of a single-buffer MSDU reads only within that
+    /// length (the payload extraction bounds-checks against it, the
+    /// error paths read the descriptor alone). It also stops stale
+    /// bytes past the MSDU — refill buffers are posted unzeroed —
+    /// from being copied into a host allocation at all. A length
+    /// that does not fit one buffer (a scatter MSDU's first buffer,
+    /// an invalid `msdu_len`) falls back to the full copy, so the
+    /// existing length checks see exactly what they saw before.
+    /// `exact` must be false for MSDU-continuation buffers: coalesce
+    /// reads a full buffer from each, and a continuation buffer's own
+    /// descriptor does not carry the MSDU's length.
+    fn take_rx_buf_frag_for(
+        &mut self,
+        mac_id: u32,
+        buf_id: u32,
+        exact: bool,
+    ) -> Option<(Vec<u8>, bool)> {
         let pdev = self.pdev_mut(mac_id)?;
         let b = pdev.rx_refill_buf_ring.bufs.remove(buf_id)?;
-        let len = b
-            .frag_len
-            .map_or(DP_RX_BUFFER_SIZE as usize, |l| l as usize);
+        let len = match b.frag_len {
+            Some(l) => l as usize,
+            None if exact => self.rx_buf_copy_len(&b),
+            None => DP_RX_BUFFER_SIZE as usize,
+        };
         // No zeroing pass first: the copy below overwrites every byte
         // (the `vec![0u8; len]` this replaced memset the whole buffer
         // per reaped MSDU, then copied over it).
         assert!(len <= b.mem.len(), "ath11k RX buffer shorter than taken");
         let mut data = Vec::with_capacity(len);
         // SAFETY: `data` has capacity `len`; the DMA buffer holds
-        // `len` bytes (a full RX buffer, or the reinjected MPDU's
-        // exact length) the device/host has written and handed back
-        // through the ring, and the copy initializes all `len` bytes
-        // before `set_len` exposes them.
+        // `len` bytes (the descriptor + pad + MSDU the device wrote,
+        // a full RX buffer, or the reinjected MPDU's exact length)
+        // handed back through the ring, and the copy initializes all
+        // `len` bytes before `set_len` exposes them.
         unsafe {
             core::ptr::copy_nonoverlapping(b.mem.cpu_ptr(), data.as_mut_ptr(), len);
             data.set_len(len);
         }
         Some((data, b.frag_len.is_some()))
+    }
+
+    /// The exact-length copy size for a single-buffer MSDU in `b`:
+    /// peek the RX descriptor in DMA memory (no copy) and size from
+    /// its `msdu_len`/`l3_pad_bytes`. Any descriptor that cannot be
+    /// peeked or whose length overflows one buffer yields the full
+    /// buffer, preserving the callers' existing invalid-length drops.
+    fn rx_buf_copy_len(&self, b: &RxBuf) -> usize {
+        let desc_sz = self.cfg.hal_desc_sz;
+        // Every hw_rev descriptor fits (WCN6855 is 392 bytes); the
+        // guard keeps a future larger descriptor on the full copy
+        // instead of truncating the peek.
+        if desc_sz > 512 || desc_sz > b.mem.len() {
+            return DP_RX_BUFFER_SIZE as usize;
+        }
+        let mut desc = [0u8; 512];
+        b.mem.read_bytes(0, &mut desc[..desc_sz]);
+        let Some(rxd) = RxDescriptor::decode(self.cfg.hw.hw_rev, &desc[..desc_sz]) else {
+            return DP_RX_BUFFER_SIZE as usize;
+        };
+        rx_exact_copy_len(
+            desc_sz,
+            rxd.l3_pad_bytes() as usize,
+            rxd.msdu_len() as usize,
+        )
     }
 
     /// [`Self::take_rx_buf_for`] for a buffer whose contents are
@@ -3523,7 +3621,13 @@ impl Dp {
                     }
                     continue;
                 }
-                let Some((data, is_frag)) = self.take_rx_buf_frag_for(mac_id as u32, buf_id) else {
+                // Continuation buffers keep the full copy (coalesce
+                // reads a whole buffer from each); a single-buffer
+                // MSDU is copied exact-length from its descriptor.
+                let continuation = d[4] & RX_MSDU_DESC_INFO0_MSDU_CONTINUATION != 0;
+                let Some((data, is_frag)) =
+                    self.take_rx_buf_frag_for(mac_id as u32, buf_id, !continuation)
+                else {
                     self.stats.rx_invalid_cookie += 1;
                     total_msdu_reaped += 1;
                     if total_msdu_reaped >= budget {
@@ -4049,7 +4153,11 @@ impl Dp {
             let mac_id = field_get(DP_RXDMA_BUF_COOKIE_PDEV_ID, cookie) as u8;
             // The IDR entry keeps `rxcb->is_frag`: a reassembled MPDU the
             // host reinjected can come back here too.
-            let Some((data, is_frag)) = self.take_rx_buf_frag_for(mac_id as u32, buf_id) else {
+            // Exact-length: the error paths read the descriptor, and
+            // a scatter MSDU's first buffer overflows one buffer, so
+            // it keeps the full copy its length check expects.
+            let Some((data, is_frag)) = self.take_rx_buf_frag_for(mac_id as u32, buf_id, true)
+            else {
                 self.stats.rx_invalid_cookie += 1;
                 total += 1;
                 budget -= 1;

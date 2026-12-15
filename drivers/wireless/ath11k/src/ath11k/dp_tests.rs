@@ -1130,7 +1130,30 @@ fn smoke_ath11k_dp_rx_replenish_cookies() -> TestResult {
     }
     r.dp.replenish_refill_for(&mut r.hal, &r.io, 0, 0);
     check!(refill.pending(&r.io) == 11, "0 = no top-up at 4/15 free");
-    for _ in 0..9 {
+    // A carried refill deficit (an earlier allocation failure's
+    // shortfall, tracker #3721 slice 9) is retried by the same
+    // req_entries = 0 top-up even below the 3/4-free threshold, and
+    // clears once posted.
+    r.dp.pdev
+        .as_mut()
+        .unwrap()
+        .rx_refill_buf_ring
+        .refill_deficit = 2;
+    r.dp.replenish_refill_for(&mut r.hal, &r.io, 0, 0);
+    check!(
+        refill.pending(&r.io) == 13,
+        "deficit retried below the top-up threshold"
+    );
+    check!(
+        r.dp.pdev
+            .as_ref()
+            .unwrap()
+            .rx_refill_buf_ring
+            .refill_deficit
+            == 0,
+        "deficit clears once posted"
+    );
+    for _ in 0..11 {
         fw_take(&r.io, &mut refill);
     }
     r.dp.replenish_refill_for(&mut r.hal, &r.io, 0, 0);
@@ -1144,6 +1167,30 @@ kernel_test_in!(
     "drivers/wireless/ath11k",
     smoke_ath11k_dp_rx_replenish_cookies
 );
+
+fn smoke_ath11k_dp_rx_exact_copy_len() -> TestResult {
+    // desc 392 (WCN6855) + l3 pad + MSDU, exact when it fits one
+    // 2048-byte RX buffer (tracker #3721 slice 7).
+    check!(
+        rx_exact_copy_len(392, 0, 100) == 492,
+        "exact descriptor + MSDU"
+    );
+    check!(rx_exact_copy_len(392, 2, 100) == 494, "l3 pad included");
+    check!(
+        rx_exact_copy_len(392, 0, 2048 - 392) == 2048,
+        "exactly one buffer stays exact"
+    );
+    check!(
+        rx_exact_copy_len(392, 0, 2048 - 392 + 1) == 2048,
+        "scatter MSDU keeps the full copy"
+    );
+    check!(
+        rx_exact_copy_len(392, 0, 0x3fff) == 2048,
+        "invalid msdu_len keeps the full copy for the drop check"
+    );
+    TestResult::Pass
+}
+kernel_test_in!("drivers/wireless/ath11k", smoke_ath11k_dp_rx_exact_copy_len);
 
 fn smoke_ath11k_dp_rx_reap_nwifi_and_eth() -> TestResult {
     let mut r = rig(SMALL);
