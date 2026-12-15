@@ -46,6 +46,7 @@
 extern crate alloc;
 
 pub mod att;
+pub mod autoconnect;
 pub mod avdtp;
 pub mod avrcp;
 pub mod bond_store;
