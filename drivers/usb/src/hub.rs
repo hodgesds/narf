@@ -177,6 +177,89 @@ pub const C_PORT_SUSPEND: u16 = 18;
 pub const C_PORT_OVER_CURRENT: u16 = 19;
 pub const C_PORT_RESET: u16 = 20;
 
+// Transaction Translator requests (USB 2.0 §11.24.2.2-11.24.2.4,
+// Linux `include/linux/usb/ch11.h` HUB_*_TT). Split-transaction
+// errors behind a high-speed hub leave the TT holding a stale
+// buffer; Linux clears it with CLEAR_TT_BUFFER on the error path
+// (`usb_clear_tt_buffer`, drivers/usb/core/hub.c). NARF had no
+// TT request encodings at all (tracker #3747 gap 5).
+pub const REQ_CLEAR_TT_BUFFER: u8 = 8;
+pub const REQ_RESET_TT: u8 = 9;
+pub const REQ_GET_TT_STATE: u8 = 10;
+pub const REQ_STOP_TT: u8 = 11;
+
+/// Endpoint type field of CLEAR_TT_BUFFER's wValue (USB 2.0
+/// §11.24.2.2 Table 11-15 note: 00 control, 01 isochronous,
+/// 10 bulk, 11 interrupt).
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+#[repr(u16)]
+pub enum TtEndpointType {
+    Control = 0,
+    Isochronous = 1,
+    Bulk = 2,
+    Interrupt = 3,
+}
+
+/// One TT class request ready for the control endpoint.
+/// `kind` is the bmRequestType, `code` the bRequest.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub struct TtRequest {
+    pub kind: u8,
+    pub code: u8,
+    pub value: u16,
+    pub index: u16,
+}
+
+/// Build CLEAR_TT_BUFFER for one split-transaction endpoint.
+///
+/// wValue layout (USB 2.0 §11.24.2.2, Linux `hub_clear_tt_buffer`):
+/// direction bit15, endpoint type bits12:11, endpoint number
+/// bits10:7, device address bits6:0. wIndex is the TT port
+/// (the downstream port for multi-TT hubs, 1 for single-TT).
+/// Refuses an unaddressed device (address 0), an endpoint number
+/// that does not fit 4 bits, or TT port 0.
+pub fn clear_tt_buffer_request(
+    device_address: u8,
+    endpoint: u8,
+    ep_type: TtEndpointType,
+    direction_in: bool,
+    tt_port: u16,
+) -> Option<TtRequest> {
+    if device_address == 0 || device_address > 127 || endpoint > 15 || tt_port == 0 {
+        return None;
+    }
+    let value = ((direction_in as u16) << 15)
+        | ((ep_type as u16) << 11)
+        | ((endpoint as u16) << 7)
+        | device_address as u16;
+    Some(TtRequest {
+        kind: RT_HOST_TO_DEV_CLASS_OTHER,
+        code: REQ_CLEAR_TT_BUFFER,
+        value,
+        index: tt_port,
+    })
+}
+
+/// Build RESET_TT / STOP_TT (OUT) or GET_TT_STATE (IN) for a TT
+/// port. wValue is 0 for all three (USB 2.0 §11.24.2.3/11.24.2.4);
+/// GET_TT_STATE returns the TT state block on the data stage.
+pub fn tt_port_request(code: u8, tt_port: u16) -> Option<TtRequest> {
+    if tt_port == 0 {
+        return None;
+    }
+    let kind = match code {
+        REQ_RESET_TT | REQ_STOP_TT => RT_HOST_TO_DEV_CLASS_OTHER,
+        REQ_GET_TT_STATE => RT_DEV_TO_HOST_CLASS_OTHER,
+        _ => return None,
+    };
+    Some(TtRequest {
+        kind,
+        code,
+        value: 0,
+        index: tt_port,
+    })
+}
+
 /// One walk of a hub's downstream ports
 /// ([`UsbHub::walk_downstream_ports`]); bit N of each mask is port N.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
