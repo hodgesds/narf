@@ -1,18 +1,24 @@
 # drivers/net/bnxt — Broadcom NetXtreme-C/E NIC
 
-Explicit refusal marker, not a driver (issue #798). The real datapath
-is NOT implemented and is deferred out of desktop scope: there is no
-TX/RX path and no `HwNic` implementation. `bnxt.rs` probe declines
-every BCM57414 with `ProbeError::NotForThisDriver` before touching
-the hardware (no BAR0 map, no MAC reset), so the device is never
-presented as bound and stays available to the next claimant in the
-bus arbitration walk (bus spec §9.3). This replaces the earlier
-probe-shaped stub (BAR0 map + reset-bit pulse + "would normally
-register to net registry here"), so coverage inventories stop
-counting bnxt as a driver.
+Datapath programme (#3949), slice 1: `src/wire.rs` carries the
+grounded HWRM admission formats — request/response framing,
+`HWRM_VER_GET`, `HWRM_FUNC_RESET`, `HWRM_FUNC_QCAPS` —
+transcribed from Linux `include/linux/bnxt/hsi.h` and
+fixture-tested. The spec is
+[specification/bnxt.md](../specification/bnxt.md).
 
-Dual-build: the built-in build compiles the refusal in `bnxt.rs`; the
-`.ko` build registers through the `narf_register_pci_driver` KSYMTAB
-export and its probe thunk returns `-ENOSYS` for the same reason.
+Probe still refuses honestly (`NotForThisDriver` built-in,
+`-ENOSYS` in the `.ko`): there is no TX/RX path until the
+mailbox transport slice completes firmware negotiation and
+allocates a datapath, and admission does not widen beyond the
+existing BCM57414 match. The device stays available to the
+next claimant in the bus arbitration walk (bus spec §9.3). No
+NetXtreme-C/E is in the recorded fleet; no hardware claim is
+made.
 
-- Spec: [drivers/net specification](../specification/spec.md)
+Dual-build: `wire` is pure `core` code compiled into both the
+built-in build and the loadable `.ko` (which registers through
+the `narf_register_pci_driver` KSYMTAB export), following the
+mlx4 shared-engine shape.
+
+- Spec: [drivers/net specification](../specification/bnxt.md)
