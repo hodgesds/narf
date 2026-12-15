@@ -30,6 +30,10 @@ mod pfnmap_tests;
 #[path = "abi_perf_rdpmc_tests.rs"]
 mod rdpmc_tests;
 
+#[path = "abi_perf_cgroup_tests.rs"]
+#[cfg(all(feature = "kernel-test", feature = "cgroup"))]
+mod cgroup_tests;
+
 use crate::abi_test_support::*;
 use narf_linux_perf_uapi::{
     PerfEventAttr, PERF_ATTR_FLAG_BPF_EVENT, PERF_ATTR_FLAG_EXCLUDE_KERNEL,
@@ -1558,10 +1562,16 @@ fn smoke_abi_perf_event_open_error_order() -> TestResult {
         if open(&attr, 9999, -1, 9999, 0) != Some(EBADF) {
             return Err("a bad group fd did not outrank a missing task");
         }
-        // A cgroup event on a CPU: perf_cgroup_connect without
-        // CONFIG_CGROUP_PERF; the group fd still comes first.
-        if open(&attr, 0, 0, -1, PERF_FLAG_PID_CGROUP) != Some(EINVAL) {
-            return Err("a cgroup event was not EINVAL");
+        // A cgroup event on a CPU: perf_cgroup_connect, which refuses an fd
+        // that is not a cgroup directory (EBADF), or every cgroup without
+        // CONFIG_CGROUP_PERF (EINVAL); the group fd still comes first.
+        let not_a_cgroup = if cfg!(feature = "cgroup") {
+            EBADF
+        } else {
+            EINVAL
+        };
+        if open(&attr, 0, 0, -1, PERF_FLAG_PID_CGROUP) != Some(not_a_cgroup) {
+            return Err("a cgroup event on an fd that is no cgroup was not refused");
         }
         if open(&attr, 0, 0, 9999, PERF_FLAG_PID_CGROUP) != Some(EBADF) {
             return Err("a cgroup event's bad group fd was not EBADF");

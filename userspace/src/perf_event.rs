@@ -421,6 +421,9 @@ fn publish_perf_event(registry: &mut Vec<Weak<PerfEventFile>>, file: &Arc<PerfEv
     // Under the registry lock, like the snapshot that records it: a cached
     // drain snapshot either holds this event or sees a newer generation.
     PERF_REGISTRY_GENERATION.fetch_add(1, Ordering::Release);
+    if file.is_cgroup_event() {
+        CGROUP_PERF_EVENTS.fetch_add(1, Ordering::Release);
+    }
     if file.target_task() != u64::MAX {
         // The task enters the filter before the event can be scheduled for it.
         perf_task_filter_add(file.target_task());
@@ -475,6 +478,9 @@ fn unpublish_perf_event(file: &PerfEventFile) {
     if file.is_exclusive() {
         EXCLUSIVE_PERF_EVENTS.fetch_sub(1, Ordering::AcqRel);
     }
+    if file.is_cgroup_event() {
+        CGROUP_PERF_EVENTS.fetch_sub(1, Ordering::AcqRel);
+    }
     if file.target_task() != u64::MAX {
         for &task in &inherited.live {
             perf_task_filter_remove(task);
@@ -507,6 +513,12 @@ fn unpublish_perf_event(file: &PerfEventFile) {
 /// closing can keep the count positive until Drop, which only costs a scan.
 static EXCLUSIVE_PERF_EVENTS: AtomicUsize = AtomicUsize::new(0);
 
+/// Registered `PERF_FLAG_PID_CGROUP` events.
+#[cfg(feature = "kernel-test")]
+pub(crate) fn cgroup_event_count_for_test() -> usize {
+    CGROUP_PERF_EVENTS.load(Ordering::Acquire)
+}
+
 #[cfg(feature = "kernel-test")]
 pub(crate) fn exclusive_event_count_for_test() -> usize {
     EXCLUSIVE_PERF_EVENTS.load(Ordering::Acquire)
@@ -517,6 +529,16 @@ pub(crate) fn exclusive_event_count_for_test() -> usize {
 /// system-wide `perf top`/`perf record -a` opens per-CPU events only, and its
 /// cost on a context switch must be nothing.
 static TASK_BOUND_PERF_EVENTS: AtomicUsize = AtomicUsize::new(0);
+/// The `target_task` of a `PERF_FLAG_PID_CGROUP` event. Linux puts such an
+/// event in the CPU context and switches it with the cgroup
+/// (`perf_cgroup_switch`); here it joins the task context of whichever task
+/// of the cgroup runs on its CPU, which counts the same thing. No task has
+/// this id.
+const CGROUP_TARGET: u64 = u64::MAX - 1;
+/// Registered `PERF_FLAG_PID_CGROUP` events (Linux `perf_cgroup_events`).
+/// While any exists, a context switch of a task no task event tracks still
+/// does the exact registry walk, because the task may be in a counted cgroup.
+static CGROUP_PERF_EVENTS: AtomicUsize = AtomicUsize::new(0);
 /// Registered system-wide `cpu-clock` events that exclude user or kernel time
 /// and therefore read [`cpu_user_time_ns`], the only consumer of the
 /// per-switch user-slice accounting.
@@ -1456,6 +1478,7 @@ fn smoke_perf_raw_count_falls_back_on_remote_timeout() -> narf_kernel_test::Test
         target_task: AtomicU64::new(u64::MAX),
         target_pid: 0,
         target_cpu: cpu as i32,
+        cgroup_id: 0,
         inherited_tasks: IrqSafeSpinLock::new(InheritedTaskState {
             live: Vec::new(),
             retired_software_ns: 0,
@@ -2189,6 +2212,11 @@ struct PerfEventFile {
     target_task: AtomicU64,
     target_pid: u64,
     target_cpu: i32,
+    /// `event->cgrp`: the id of the cgroup a `PERF_FLAG_PID_CGROUP` event
+    /// counts, 0 for every other event. Such an event's `target_task` is
+    /// [`CGROUP_TARGET`]: it lives in the task contexts of the cgroup's
+    /// tasks on `target_cpu`.
+    cgroup_id: u64,
     inherited_tasks: IrqSafeSpinLock<InheritedTaskState>,
     lifecycle: IrqSafeSpinLock<()>,
     enabled: AtomicBool,
@@ -2713,7 +2741,7 @@ impl PerfEventFile {
         let task = current_task_id();
         // The enabling task runs here, so its context is switched in now
         // even when the event appeared after it last switched in.
-        let here = self.tracks_task(task);
+        let here = self.in_task_ctx(task, cpu, true);
         let mut remote = CpuMask::EMPTY;
         {
             let mut state = self.sched.lock();
@@ -2780,7 +2808,52 @@ impl PerfEventFile {
     }
 
     fn tracks_task(&self, task: u64) -> bool {
+        if self.is_cgroup_event() {
+            return cgroup_has_task(self.cgroup_id, task);
+        }
         self.target_task() == task || self.inherited_tasks.lock().live.contains(&task)
+    }
+
+    /// A `PERF_FLAG_PID_CGROUP` event.
+    fn is_cgroup_event(&self) -> bool {
+        self.cgroup_id != 0
+    }
+
+    /// Whether the context of `task` holds this event on `cpu`. A task event
+    /// is in the context of every task it tracks. A cgroup event is in the
+    /// context of a task of its cgroup only on its own CPU, and only while
+    /// that context is switched in there: a task that leaves the cgroup
+    /// while it runs still switches the event out
+    /// (`perf_cgroup_attach` -> `perf_cgroup_switch`).
+    fn in_task_ctx(&self, task: u64, cpu: usize, running: bool) -> bool {
+        if !self.is_cgroup_event() {
+            return self.target_task() != u64::MAX && self.tracks_task(task);
+        }
+        if self.target_cpu < 0 || self.target_cpu as usize != cpu {
+            return false;
+        }
+        if running {
+            self.tracks_task(task)
+        } else {
+            self.sched.lock().ctx_task[cpu] == task
+        }
+    }
+
+    /// Whether a task event follows `task` through fork, exec and exit (a
+    /// task context of its own). A cgroup event never does: it belongs to
+    /// a CPU, and its tasks only borrow it.
+    fn owns_task_ctx(&self, task: u64) -> bool {
+        !self.is_cgroup_event() && self.tracks_task(task)
+    }
+
+    /// The software clock's interval key for `task`: a cgroup event keeps
+    /// one interval, like a CPU event.
+    fn clock_key(&self, task: u64) -> u64 {
+        if self.is_cgroup_event() {
+            u64::MAX
+        } else {
+            task
+        }
     }
 
     /// Whether a side-band record about the current task `task`, made on
@@ -2816,6 +2889,11 @@ impl PerfEventFile {
     }
 
     fn accepts_sample_from(&self, source_cpu: usize, task: u64) -> bool {
+        if self.is_cgroup_event() {
+            return self.target_cpu >= 0
+                && self.target_cpu as usize == source_cpu
+                && self.tracks_task(task);
+        }
         if self.target_task() == u64::MAX {
             return self.target_cpu >= 0 && self.target_cpu as usize == source_cpu;
         }
@@ -2824,6 +2902,18 @@ impl PerfEventFile {
 
     fn raw_count(&self) -> u64 {
         if self.attr.type_ == PERF_TYPE_SOFTWARE {
+            // A cgroup event's clock is the time its cgroup's tasks ran on
+            // its CPU while it was enabled (`perf_swevent` cpu-clock and
+            // task-clock under `perf_cgroup_match`): the running time its
+            // task contexts gave it.
+            if self.is_cgroup_event()
+                && matches!(
+                    self.attr.config,
+                    PERF_COUNT_SW_CPU_CLOCK | PERF_COUNT_SW_TASK_CLOCK
+                )
+            {
+                return self.sched.lock().times.read(narf_time::local_clock()).1;
+            }
             return match self.attr.config {
                 PERF_COUNT_SW_CPU_CLOCK => {
                     if self.target_task() != u64::MAX {
@@ -3335,7 +3425,7 @@ impl PerfEventFile {
                     if self.tracks_task(current_task_id())
                         && (self.target_cpu < 0 || self.target_cpu as usize == cpu)
                     {
-                        clock.start(cpu, current_task_id());
+                        clock.start(cpu, self.clock_key(current_task_id()));
                     }
                 }
             }
@@ -4003,6 +4093,7 @@ impl PerfEventFile {
     fn is_task_software_clock(&self) -> bool {
         self.attr.type_ == PERF_TYPE_SOFTWARE
             && self.target_task() != u64::MAX
+            && !self.is_cgroup_event()
             && matches!(
                 self.attr.config,
                 PERF_COUNT_SW_CPU_CLOCK | PERF_COUNT_SW_TASK_CLOCK
@@ -4517,12 +4608,12 @@ pub(crate) fn on_exec(task: u64, mappings: &[crate::process::LoadedMapping], pro
         let Some(event) = weak.upgrade() else {
             return false;
         };
-        if event.tracks_task(task) && event.attr.flags & PERF_ATTR_FLAG_REMOVE_ON_EXEC != 0 {
+        if event.owns_task_ctx(task) && event.attr.flags & PERF_ATTR_FLAG_REMOVE_ON_EXEC != 0 {
             event.disable();
             unpublish_perf_event(&event);
             return false;
         }
-        if event.tracks_task(task)
+        if event.owns_task_ctx(task)
             && event.attr.flags & PERF_ATTR_FLAG_ENABLE_ON_EXEC != 0
             && event._group_leader.is_none()
         {
@@ -4561,6 +4652,38 @@ pub(crate) fn on_exec(task: u64, mappings: &[crate::process::LoadedMapping], pro
 
 /// Perf records use Linux process/thread IDs. Keep scheduler TaskIds only for
 /// internal event membership and address-space lookup: the allocators differ.
+/// `perf_cgroup_connect`: the id of the cgroup whose directory `fd` is open
+/// on, or the errno.
+#[cfg(feature = "cgroup")]
+fn perf_cgroup_connect(fd: i32) -> Result<u64, i64> {
+    let fd = u32::try_from(fd).map_err(|_| EBADF)?;
+    crate::handlers::cgroup_from_fd(fd)
+        .map(|cgroup| cgroup.cgroup_id())
+        .map_err(|errno| errno.saturating_neg())
+}
+
+#[cfg(not(feature = "cgroup"))]
+fn perf_cgroup_connect(_fd: i32) -> Result<u64, i64> {
+    Err(EINVAL)
+}
+
+/// Whether the task `task` runs in the cgroup `cgroup_id` or below it
+/// (`perf_cgroup_match`). Allocation-free: the task-switch hook calls it.
+#[cfg(feature = "cgroup")]
+fn cgroup_has_task(cgroup_id: u64, task: u64) -> bool {
+    let pid = crate::handlers::task_to_pid_raw(task);
+    let tid = crate::handlers::task_to_linux_tid_raw(task)
+        .or(pid)
+        .unwrap_or(task);
+    narf_filesystem::cgroupfs::task_in_cgroup_subtree(pid, tid, cgroup_id)
+}
+
+/// No cgroup event can be opened without cgroups.
+#[cfg(not(feature = "cgroup"))]
+fn cgroup_has_task(_cgroup_id: u64, _task: u64) -> bool {
+    false
+}
+
 fn perf_task_identity(task: u64) -> (u32, u32) {
     let pid = crate::handlers::task_to_pid_raw(task).unwrap_or(task);
     let tid = crate::handlers::task_to_linux_tid_raw(task).unwrap_or(pid);
@@ -4653,7 +4776,7 @@ pub(crate) fn on_fork(parent_pid: u64, child_pid: u64, parent_tid: u64, child_ti
         let Some(event) = weak.upgrade() else {
             return false;
         };
-        let inherits_parent = event.tracks_task(parent_tid);
+        let inherits_parent = event.owns_task_ctx(parent_tid);
         if inherits_parent && event.attr.flags & PERF_ATTR_FLAG_INHERIT != 0 {
             let mut inherited = event.inherited_tasks.lock();
             if !inherited.live.contains(&child_tid) {
@@ -4724,7 +4847,7 @@ pub(crate) fn exec_transfer(task: u64, leader: u64) {
     switch_task_events(&registry, task, false, narf_lib::percpu::current_cpu());
     for event in registry.iter().filter_map(Weak::upgrade) {
         let target = event.target_task();
-        if target == u64::MAX {
+        if target == u64::MAX || event.is_cgroup_event() {
             continue;
         }
         // A reader of the software clocks sees all of this or nothing.
@@ -4806,14 +4929,21 @@ pub(crate) fn on_thread_exit(pid: u64, tid: u64) {
             clock.retire(tid);
         }
         // perf_event_exit_task: an exiting task's context leaves its CPU even
-        // if no switch-out hook follows the exit.
-        if event.target_task() != u64::MAX && event.tracks_task(tid) {
+        // if no switch-out hook follows the exit. A cgroup event is left by
+        // whichever task of its cgroup holds it there, which may already be
+        // out of the cgroup's membership.
+        if event.is_cgroup_event() || (event.target_task() != u64::MAX && event.tracks_task(tid)) {
             let now = narf_time::local_clock();
             let mut state = event.sched.lock();
             let cpus = state.ctx_cpus();
             for cpu in cpus.iter() {
                 if state.ctx_task[cpu] != tid {
                     continue;
+                }
+                if event.is_cgroup_event() {
+                    if let Some(clock) = &event.software_clock {
+                        clock.stop(cpu);
+                    }
                 }
                 if let Some(slot) = state.task_ctx_out(cpu, tid, now) {
                     if cpu == narf_lib::percpu::current_cpu() {
@@ -5813,7 +5943,9 @@ impl PassCtx {
                     && event.target_cpu >= 0
                     && event.target_cpu as usize == cpu
             }
-            Self::Task(task) => event.target_task() != u64::MAX && event.tracks_task(task),
+            // Only a context switched in holds a cgroup event; the switch
+            // hook decided membership when it switched the context in.
+            Self::Task(task) => event.in_task_ctx(task, cpu, false),
         }
     }
 }
@@ -6000,8 +6132,9 @@ pub(crate) fn on_task_switch(task: u64, running: bool) {
     if TASK_BOUND_PERF_EVENTS.load(Ordering::Relaxed) == 0 {
         return;
     }
-    // `perf_event_task_sched_in/out` touch only a task with a perf context.
-    if !perf_task_maybe_tracked(task) {
+    // `perf_event_task_sched_in/out` touch only a task with a perf context,
+    // and `perf_cgroup_switch` only matters while a cgroup event exists.
+    if !perf_task_maybe_tracked(task) && CGROUP_PERF_EVENTS.load(Ordering::Relaxed) == 0 {
         if running {
             PERF_LAST_SELECTED_TASK[cpu].store(task, Ordering::Relaxed);
         }
@@ -6033,12 +6166,19 @@ fn switch_task_events(registry: &[Weak<PerfEventFile>], task: u64, running: bool
         let Some(clock) = &event.software_clock else {
             continue;
         };
-        if event.target_task() != u64::MAX && event.tracks_task(task) {
+        // Stopping a cgroup event's clock on every switch-out of its CPU is
+        // idempotent, and holds even if membership changed in between.
+        let applies = if event.is_cgroup_event() && !running {
+            event.target_cpu >= 0 && event.target_cpu as usize == cpu
+        } else {
+            event.in_task_ctx(task, cpu, running)
+        };
+        if applies {
             if running
                 && event.enabled.load(Ordering::Acquire)
                 && (event.target_cpu < 0 || event.target_cpu as usize == cpu)
             {
-                clock.start(cpu, task);
+                clock.start(cpu, event.clock_key(task));
             } else {
                 clock.stop(cpu);
             }
@@ -6051,14 +6191,14 @@ fn switch_task_events(registry: &[Weak<PerfEventFile>], task: u64, running: bool
         #[cfg(target_arch = "x86_64")]
         for weak in registry.iter() {
             if let Some(event) = weak.upgrade() {
-                if event.target_task() != u64::MAX && event.tracks_task(task) {
+                if event.in_task_ctx(task, cpu, false) {
                     event.topdown_fold(cpu, false);
                 }
             }
         }
         for weak in registry.iter() {
             if let Some(event) = weak.upgrade() {
-                if event.target_task() != u64::MAX && event.tracks_task(task) {
+                if event.in_task_ctx(task, cpu, false) {
                     event.task_ctx_out(cpu, task, now);
                 }
             }
@@ -6072,7 +6212,7 @@ fn switch_task_events(registry: &[Weak<PerfEventFile>], task: u64, running: bool
     CPU_CTX_TASK[cpu].store(task, Ordering::Release);
     for weak in registry.iter() {
         if let Some(event) = weak.upgrade() {
-            if event.target_task() != u64::MAX && event.tracks_task(task) {
+            if event.in_task_ctx(task, cpu, true) {
                 event.task_ctx_in(cpu, task, now);
             }
         }
@@ -6698,8 +6838,8 @@ pub fn sys_perf_event_open(ctx: &mut dyn TrapContext) {
         ctx.set_return(errno_ret(E2BIG));
         return;
     }
-    // NARF has no perf cgroup, and Linux built without CONFIG_CGROUP_PERF
-    // refuses PERF_SAMPLE_CGROUP here.
+    // LINUX-GAP: PERF_SAMPLE_CGROUP (the sampled task's cgroup id) is not
+    // rendered yet; refused as Linux without CONFIG_CGROUP_PERF refuses it.
     if attr.sample_type & PERF_SAMPLE_CGROUP != 0 {
         ctx.set_return(errno_ret(EINVAL));
         return;
@@ -6784,7 +6924,10 @@ pub fn sys_perf_event_open(ctx: &mut dyn TrapContext) {
     // With PERF_FLAG_PID_CGROUP, `pid` is the cgroup's fd and the event has
     // no task.
     let has_task = pid != -1 && !cgroup;
-    let (target_task, target_pid) = if !has_task {
+    let (target_task, target_pid) = if cgroup {
+        // A cgroup event: a CPU event its cgroup's tasks switch in and out.
+        (CGROUP_TARGET, u64::MAX)
+    } else if !has_task {
         // A per-CPU event with no task target.
         (u64::MAX, u64::MAX)
     } else {
@@ -6886,17 +7029,31 @@ pub fn sys_perf_event_open(ctx: &mut dyn TrapContext) {
     if attr.type_ == PERF_TYPE_TRACEPOINT {
         ensure_trace_observers();
     }
-    // perf_cgroup_connect as Linux has it without CONFIG_CGROUP_PERF.
-    if cgroup {
-        ctx.set_return(errno_ret(EINVAL));
-        return;
-    }
+    // perf_cgroup_connect: `pid` is the fd of a cgroup2 directory, EBADF
+    // when it is not one. Without cgroups it is EINVAL, as in Linux built
+    // without CONFIG_CGROUP_PERF.
+    let cgroup_id = if cgroup {
+        match perf_cgroup_connect(pid) {
+            Ok(id) => id,
+            Err(errno) => {
+                ctx.set_return(errno_ret(errno));
+                return;
+            }
+        }
+    } else {
+        0
+    };
     let group_leader = if let Some(leader) = group_file {
         let Some(leader_event) = as_perf_event(&leader) else {
             ctx.set_return(errno_ret(EBADF));
             return;
         };
-        if leader_event.target_task() != target_task || leader_event.target_cpu != cpu {
+        // perf_cgroup_connect: "if (group_leader && group_leader->cgrp !=
+        // cgrp) ... -EINVAL".
+        if leader_event.target_task() != target_task
+            || leader_event.target_cpu != cpu
+            || leader_event.cgroup_id != cgroup_id
+        {
             ctx.set_return(errno_ret(EINVAL));
             return;
         }
@@ -6915,7 +7072,8 @@ pub fn sys_perf_event_open(ctx: &mut dyn TrapContext) {
     // Enforce exclusive ownership before touching the PMU. A sibling of the
     // exclusive leader belongs to the same atomic group and is the sole
     // exception.
-    if pid == -1 && !matches!(attr.type_, PERF_TYPE_SOFTWARE | PERF_TYPE_TRACEPOINT) {
+    // A cgroup event is in its CPU's context too.
+    if (pid == -1 || cgroup) && !matches!(attr.type_, PERF_TYPE_SOFTWARE | PERF_TYPE_TRACEPOINT) {
         let requested_group = group_leader
             .as_ref()
             .and_then(|leader| leader.as_any())
@@ -6926,7 +7084,7 @@ pub fn sys_perf_event_open(ctx: &mut dyn TrapContext) {
             .iter()
             .filter_map(Weak::upgrade)
             .filter(|event| {
-                event.target_task() == u64::MAX
+                (event.target_task() == u64::MAX || event.is_cgroup_event())
                     && event.target_cpu == cpu
                     && event.attr.type_ != PERF_TYPE_SOFTWARE
                     && Some(event_group_id(event)) != requested_group
@@ -7217,14 +7375,18 @@ pub fn sys_perf_event_open(ctx: &mut dyn TrapContext) {
             && (has_task || pmu_counter.is_none()),
     );
     let id = NEXT_PERF_EVENT_ID.fetch_add(1, Ordering::Relaxed);
-    let software_clock = (sample_period != 0 && software_clock::is_clock(&attr))
-        .then(|| software_clock::SoftwareClock::new(id, target_task, &attr));
+    let software_clock = (sample_period != 0 && software_clock::is_clock(&attr)).then(|| {
+        // A cgroup event's clock keeps one interval, as a CPU event's.
+        let key = if cgroup { u64::MAX } else { target_task };
+        software_clock::SoftwareClock::new(id, key, &attr)
+    });
     let file = Arc::new(PerfEventFile {
         attr,
         id,
         target_task: AtomicU64::new(target_task),
         target_pid,
         target_cpu: cpu,
+        cgroup_id,
         inherited_tasks: IrqSafeSpinLock::new(InheritedTaskState {
             live: Vec::new(),
             retired_software_ns: 0,
