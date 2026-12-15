@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-License-Identifier: GPL-2.0-only
 // SPDX-FileCopyrightText: NARF contributors
 // Copyright (C) 2000-2010 David Woodhouse <dwmw2@infradead.org> et al.
 // Copyright (C) 2000 Red Hat, Inc.
