@@ -499,8 +499,7 @@ async fn set_interface_task(
         }
         if let Ok(ctx) = find(&mut CONTEXTS.lock(), owner, token) {
             ctx.configured.retain(|c| !old.contains(&c.ep_addr));
-            ctx.armed
-                .retain(|&(dci, _)| !dcis.contains(&dci));
+            ctx.armed.retain(|&(dci, _)| !dcis.contains(&dci));
             ctx.alt_settings.retain(|(i, _, _)| *i != iface);
         }
     }

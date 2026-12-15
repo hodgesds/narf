@@ -214,6 +214,9 @@ mod tests {
         );
         // A size only the other format offers, or an unknown fourcc.
         assert_eq!(select_format(&f, yuyv, 1280, 720), None);
-        assert_eq!(select_format(&f, u32::from_le_bytes(*b"NV12"), 640, 480), None);
+        assert_eq!(
+            select_format(&f, u32::from_le_bytes(*b"NV12"), 640, 480),
+            None
+        );
     }
 }

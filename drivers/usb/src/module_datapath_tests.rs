@@ -418,7 +418,9 @@ fn smoke_module_datapath_video_node() -> TestResult {
             || module_usb::video_register(OWNER, token, 0, live) != Err(EINVAL)
             || module_usb::video_register(OTHER, token, 1, live) != Err(ENODEV)
         {
-            return TestResult::Fail("video node registered without an event, on the VC interface, or for another owner");
+            return TestResult::Fail(
+                "video node registered without an event, on the VC interface, or for another owner",
+            );
         }
         let Ok(node) = module_usb::video_register(OWNER, token, 1, live) else {
             return TestResult::Fail("video node registration failed");
@@ -429,9 +431,10 @@ fn smoke_module_datapath_video_node() -> TestResult {
         let Some(dev) = narf_drivers_video::devfs_bridge::get_device(node as usize) else {
             return TestResult::Fail("video node not published");
         };
-        let advertised = dev.lock().formats.iter().any(|f| {
-            f.fourcc == YUYV && f.sizes.iter().any(|s| s.width == 640 && s.height == 480)
-        });
+        let advertised =
+            dev.lock().formats.iter().any(|f| {
+                f.fourcc == YUYV && f.sizes.iter().any(|s| s.width == 640 && s.height == 480)
+            });
         if !advertised || !dev.lock().controls.is_empty() {
             return TestResult::Fail("node formats not built from the probed descriptors");
         }

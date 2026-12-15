@@ -179,7 +179,11 @@ fn submit_control(token: u64, setup: [u8; 8], data: &[u8], in_len: usize) -> Res
             &mut urb,
         )
     };
-    if rc == 0 { Ok(urb) } else { Err(rc) }
+    if rc == 0 {
+        Ok(urb)
+    } else {
+        Err(rc)
+    }
 }
 
 fn submit_in(token: u64, endpoint: u8, len: usize) -> Result<u64, i32> {
@@ -197,7 +201,11 @@ fn submit_in(token: u64, endpoint: u8, len: usize) -> Result<u64, i32> {
             &mut urb,
         )
     };
-    if rc == 0 { Ok(urb) } else { Err(rc) }
+    if rc == 0 {
+        Ok(urb)
+    } else {
+        Err(rc)
+    }
 }
 
 fn set_interface(token: u64, iface: u8, alt: u8) -> Result<u64, i32> {
@@ -213,7 +221,11 @@ fn set_interface(token: u64, iface: u8, alt: u8) -> Result<u64, i32> {
             &mut urb,
         )
     };
-    if rc == 0 { Ok(urb) } else { Err(rc) }
+    if rc == 0 {
+        Ok(urb)
+    } else {
+        Err(rc)
+    }
 }
 
 /// Poll one request: `None` while pending, else the terminal status and
@@ -522,9 +534,7 @@ impl Device {
             Some(Ok(_)) => {
                 let required = state.accepted.map_or(0, |a| a.max_payload_transfer_size);
                 let Some(alt) = negotiate::select_alt(&state.alts, required) else {
-                    printkln!(
-                        "uvcvideo.ko: no alternate setting carries {required}-byte payloads"
-                    );
+                    printkln!("uvcvideo.ko: no alternate setting carries {required}-byte payloads");
                     self.start_failed(state, "bandwidth selection", EIO);
                     return;
                 };
@@ -564,8 +574,7 @@ impl Device {
                 };
                 state.td_len = (wanted as usize).clamp(1, MAX_TRANSFER);
                 let stream_based = state.formats.iter().any(|f| {
-                    f.format_index == accepted.format_index
-                        && f.pixel_fmt == PixelFmt::StreamBased
+                    f.format_index == accepted.format_index && f.pixel_fmt == PixelFmt::StreamBased
                 });
                 state.reassembler = FrameReassembler::with_config(ReassemblyConfig {
                     max_frame_size: accepted.max_video_frame_size,
@@ -809,7 +818,13 @@ fn probe(token: u64) -> Result<(), i32> {
         devices.retain(|d| d.token != token);
         devices.push(device.clone());
     }
-    let setup = setup_packet(0x00, STD_REQ_SET_CONFIGURATION, u16::from(config_value), 0, 0);
+    let setup = setup_packet(
+        0x00,
+        STD_REQ_SET_CONFIGURATION,
+        u16::from(config_value),
+        0,
+        0,
+    );
     let started = submit_control(token, setup, &[], 0).and_then(|urb| {
         device.state.lock().setup_urb = urb;
         // SAFETY: `kick` is this module's poller callback; the token is
@@ -855,4 +870,3 @@ pub(crate) fn exit() {
     }
     DEVICES.lock().clear();
 }
-
