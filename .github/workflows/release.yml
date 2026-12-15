@@ -185,7 +185,7 @@ jobs:
       # ABI-stamps all 25 initramfs copies and adds them to modules_load=.
       # CH341, CP210x and PL2303 ship as standalone opt-in modules for both
       # architectures.
-      # The aarch64 EFI image carries no initramfs. Its 28 modules ship
+      # The aarch64 EFI image carries no initramfs. Its 29 modules ship
       # through packages and release assets.
       - name: Build native EFI image (x86_64)
         run: |
@@ -359,7 +359,7 @@ jobs:
             target/narf-frame-aarch64.efi-elf
             target/narf-uefi-aarch64/narf.efi
       # The aarch64 release UEFI image uses built-in drivers. This standalone
-      # step builds all 28 package and release modules without an ABI stamp,
+      # step builds all 29 package and release modules without an ABI stamp,
       # including every driver that supports a TOML "m" selection.
       - name: Build .ko modules (aarch64)
         run: |
@@ -373,6 +373,7 @@ jobs:
             narf-drivers-wireless-brcm \
             narf-drivers-wireless-rtw \
             narf-drivers-wireless-rtl \
+            narf-drivers-net-atheros \
             narf-drivers-net-e1000 \
             narf-drivers-net-forcedeth \
             narf-drivers-net-i40e \
@@ -475,7 +476,7 @@ jobs:
           name: release-native-efi
           path: assets
       # The per-arch `.ko` sets built by the kernel job (issue #3126).
-      # The x86_64 set contains 28 files and the aarch64 set contains 28.
+      # The x86_64 set contains 28 files and the aarch64 set contains 29.
       # Many names are shared, including narf_drivers_nvme.ko. Download each
       # set into its own directory, then stage assets/<stem>-<arch>.ko so the
       # consolidated SHA256SUMS covers both architectures.
@@ -494,7 +495,7 @@ jobs:
           for arch in x86_64 aarch64; do
             case "$arch" in
               x86_64) want=28 ;;
-              aarch64) want=28 ;;
+              aarch64) want=29 ;;
             esac
             files=(release-modules/"$arch"/*.ko)
             [[ ${#files[@]} -eq $want ]] || {
@@ -512,8 +513,8 @@ jobs:
             done
           done
           staged=(assets/*.ko)
-          [[ ${#staged[@]} -eq 56 ]] || {
-            echo "expected 56 staged .ko assets (28 x86_64 + 28 aarch64), found ${#staged[@]}" >&2
+          [[ ${#staged[@]} -eq 57 ]] || {
+            echo "expected 57 staged .ko assets (28 x86_64 + 29 aarch64), found ${#staged[@]}" >&2
             exit 1
           }
       - name: Write consolidated package checksums

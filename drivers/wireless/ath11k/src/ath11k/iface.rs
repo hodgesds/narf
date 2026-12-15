@@ -90,18 +90,10 @@ use super::runtime::{self, DpIrq, Port, RtIo, RtQmi, ScanLease, Shared};
 /// (`NAPI_POLL_WEIGHT`).
 pub const TX_PUMP_BATCH: usize = 64;
 
-/// Frames delivered to the stack per executor turn segment
-/// (`NAPI_POLL_WEIGHT`, one ext group's poll budget): a full
-/// `DP_SERVICE_BUDGET` batch is four groups' worth, and delivering
-/// it — plus the mac housekeeping after it — in one poll monopolizes
-/// the executor turn the stack/TX tasks need to answer. Delivery
-/// yields between chunks; housekeeping itself is never deferred.
-pub const RX_DELIVER_CHUNK: usize = runtime::NAPI_BUDGET as usize;
-
-/// Length of the next delivery chunk from `remaining` frames.
-pub(crate) fn rx_chunk_len(remaining: usize) -> usize {
-    remaining.min(RX_DELIVER_CHUNK)
-}
+pub(crate) use runtime::rx_chunk_len;
+/// Shared with the module netdev; defined in [`runtime`] because this
+/// module is `builtin`-gated and `iface_module` is not.
+pub use runtime::RX_DELIVER_CHUNK;
 
 /// Packed [`Ath11kNetdev::ctrl_port`] policy bits above the configured
 /// control-port EtherType.  Keep the policy in the netdev because ordinary
