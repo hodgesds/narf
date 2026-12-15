@@ -19,9 +19,10 @@
 //! Reference: `/usr/src/linux/drivers/thunderbolt/{pci,nhi,ctl,usb4,path,tunnel}.c`.
 //!
 //! Single-driver crate: the whole crate is dual-build (built-in rlib or a
-//! loadable `.ko`). The driver body compiles only for the built-in build; the
-//! `module` build registers through the `narf_register_pci_driver` KSYMTAB
-//! export (registration-only, `-ENOSYS` probe). See `narf-drivers-net-e1000`.
+//! loadable `.ko`). The full CM compiles only for the built-in build; the
+//! `module` build is a working ring-0 datapath slice (ICM stand-down,
+//! `_OSC` native-control grant, DMA ring 0, host-router config read,
+//! event ACKs) over the PCI KSYMTAB exports. See `module_probe`.
 
 #![no_std]
 #![forbid(unsafe_op_in_unsafe_fn)]
@@ -77,6 +78,8 @@ mod tests;
 #[cfg(all(feature = "builtin", feature = "kernel-test"))]
 mod dock_tests;
 
+pub mod codec;
+
 #[cfg(feature = "module")]
 mod module_probe;
 
@@ -88,8 +91,10 @@ narf_driver! {
         author: "narf",
         description: "USB4/Thunderbolt NHI host controller",
         target_domain: "scratch",
+        required_caps: "BusDevice:Write,DmaBuffer:Write",
     },
     register: do_register,
+    exit: do_exit,
 }
 
 #[cfg(feature = "builtin")]
@@ -100,6 +105,12 @@ fn do_register() {
 #[cfg(feature = "module")]
 fn do_register() {
     module_probe::register();
+}
+
+/// Module unload: stop ring 0 and release DMA on proven stop.
+#[cfg(feature = "module")]
+fn do_exit() {
+    module_probe::exit();
 }
 
 /// Discover controllers during Device init and start native CMs during Late init.

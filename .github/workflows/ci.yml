@@ -251,12 +251,13 @@ jobs:
               --package "$pkg" --no-default-features --features module
           done
 
-      # The twenty-one dual-build crates with real `.ko` datapaths
-      # outside wifi (issue #2860): aqc1xx + atheros + e1000 + forcedeth + i40e +
-      # igb + igc + ixgbe + realtek + rtl8139 + tg3 + vmxnet3 (net), CP210x + FTDI +
-      # CH341 + PL2303 + USB mass storage (usb), UVC webcams (video), NVMe and
-      # virtio-blk
-      # (storage), System76 keyboard backlight (platform). Same
+      # The twenty-three dual-build crates with real `.ko` datapaths
+      # outside wifi (issue #2860, #3944 lane 7): aqc1xx + atheros + e1000 +
+      # forcedeth + i40e + igb + igc + ixgbe + realtek + rtl8139 + tg3 +
+      # vmxnet3 (net), CP210x + FTDI + CH341 + PL2303 + USB mass storage
+      # (usb), CDC-MBIM (wwan), Thunderbolt NHI ring 0, UVC webcams
+      # (video), NVMe and virtio-blk (storage), System76 keyboard
+      # backlight (platform). Same
       # invocation as the wifi step; the `nm -u` KSYMTAB gate inside
       # `build-module` is crate-agnostic (it reads the allowed set from
       # `modules/src/kabi.rs` at build time), so no xtask change is needed
@@ -283,6 +284,8 @@ jobs:
             narf-drivers-usb-pl2303 \
             narf-drivers-usb-storage \
             narf-drivers-video-uvcvideo \
+            narf-drivers-wwan-cdc-mbim \
+            narf-drivers-thunderbolt \
             narf-drivers-nvme \
             narf-drivers-virtio-blk \
             narf-drivers-platform-system76-kbd; do

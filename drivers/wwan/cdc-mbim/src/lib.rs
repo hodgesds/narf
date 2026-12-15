@@ -4,16 +4,19 @@
 
 //! USB CDC-MBIM modem binding — dual-build (built-in or loadable `.ko`).
 //!
-//! The binding lives in [`usb_mbim`] (class-registry claim, descriptor and
-//! class-request bring-up, control port, RX/notification pumps, raw-IP
-//! bearer handoff) and compiles only for the built-in build, on top of the
-//! WWAN core (`narf-drivers-wwan-core`); `narf-drivers-wwan` re-exports it.
+//! The built-in binding lives in [`usb_mbim`] (class-registry claim,
+//! descriptor and class-request bring-up, control port, RX/notification
+//! pumps, raw-IP bearer handoff) on top of the WWAN core
+//! (`narf-drivers-wwan-core`); `narf-drivers-wwan` re-exports it.
 //!
-//! The `module` build registers the same CDC-MBIM interface match
-//! (class 0x02 Communications, subclass 0x0E MBIM, any protocol) through the
-//! `narf_register_usb_driver` KSYMTAB export. Registration-only: the probe
-//! returns `-ENOSYS`: the USB transfer datapath exists (`narf_usb_*`), but
-//! no WWAN-port / netdev export lets a module publish its sessions yet.
+//! The `module` build is a working driver, not registration-only: it
+//! registers the same CDC-MBIM interface match (class 0x02
+//! Communications, subclass 0x0E MBIM, any protocol) through
+//! `narf_register_usb_driver`, then runs the bring-up conversation
+//! (MBIM_OPEN, CID_CONNECT session 0, CID_IP_CONFIGURATION_INFO) over
+//! the `narf_usb_*` transfer exports and publishes the bearer through
+//! `narf_usb_netif_register_with_context`. See `module_probe`.
+//! [`codec`] is the pure wire subset both builds share.
 
 #![no_std]
 #![deny(unsafe_op_in_unsafe_fn)]
@@ -31,8 +34,13 @@ use narf_drivers_wwan_core::{
     bearer, mbim, register_port, session, WwanError, WwanPort, WwanPortKind,
 };
 
+pub mod codec;
+
 #[cfg(feature = "builtin")]
 pub mod usb_mbim;
+
+#[cfg(feature = "module")]
+mod module_probe;
 
 narf_driver! {
     name: "cdc_mbim",
@@ -42,8 +50,10 @@ narf_driver! {
         author: "narf",
         description: "USB CDC-MBIM cellular modem",
         target_domain: "net",
+        required_caps: "BusDevice:Write,NetIface:Write",
     },
     register: do_register,
+    exit: do_exit,
 }
 
 #[cfg(feature = "builtin")]
@@ -56,54 +66,9 @@ fn do_register() {
     module_probe::register();
 }
 
-/// Loadable-module registration path (registration-only; `-ENOSYS` probe).
-/// Links only the `narf_register_usb_driver` KSYMTAB import.
+/// Module unload: deactivate/close and free probe buffers before the
+/// kernel's bus-teardown sweep retires the device contexts.
 #[cfg(feature = "module")]
-mod module_probe {
-    /// `usb_device_id` match flags (`narf_bus::module_usb`).
-    const MATCH_INT_CLASS: u16 = 1 << 1;
-    const MATCH_INT_SUBCLASS: u16 = 1 << 2;
-    /// `usb_mbim::MBIM_USB_MATCH`: CDC Communications class, MBIM subclass.
-    const USB_CLASS_CDC_COMM: u8 = 0x02;
-    const CDC_SUBCLASS_MBIM: u8 = 0x0E;
-    const NAME: &[u8] = b"cdc_mbim-module";
-
-    unsafe extern "C" {
-        #[allow(clippy::too_many_arguments)]
-        fn narf_register_usb_driver(
-            name: *const u8,
-            name_len: usize,
-            match_flags: u16,
-            vendor: u16,
-            product: u16,
-            class: u8,
-            subclass: u8,
-            protocol: u8,
-            probe: usize,
-        ) -> i32;
-    }
-
-    extern "C" fn probe_c(_dev_token: u64, _reserved: u64) -> i32 {
-        // -ENOSYS: transfers are exported (`narf_usb_*`), but there is no
-        // WWAN-port / netdev sink a module could publish sessions through.
-        -38
-    }
-
-    pub fn register() {
-        // SAFETY: `NAME` is 'static; `probe_c` is a valid extern "C" fn.
-        // The loader unregisters the match before unmapping this image.
-        unsafe {
-            narf_register_usb_driver(
-                NAME.as_ptr(),
-                NAME.len(),
-                MATCH_INT_CLASS | MATCH_INT_SUBCLASS,
-                0,
-                0,
-                USB_CLASS_CDC_COMM,
-                CDC_SUBCLASS_MBIM,
-                0,
-                probe_c as usize,
-            );
-        }
-    }
+fn do_exit() {
+    module_probe::exit();
 }

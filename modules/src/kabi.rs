@@ -2978,6 +2978,40 @@ kernel_abi! {
         }
     }
 
+    // ── Thunderbolt module: USB4 native-control grant ───────────────────
+
+    /// Negotiate (once, cached platform-wide) native USB4 control
+    /// with firmware via the ACPI `_OSC` handshake and store the
+    /// granted tunnel mask through `out_mask` (bit 0 USB3, bit 1
+    /// DisplayPort, bit 2 PCIe, bit 3 XDomain). A Thunderbolt module
+    /// must win a non-zero grant — and stand down on firmware-managed
+    /// (ICM) hosts — before starting NHI ring 0. `-ENODEV` when
+    /// `dev` is not this module's live PCI device or firmware
+    /// refused native control; `-EINVAL` for a null `out_mask`.
+    ///
+    /// # Safety
+    /// `out_mask` must point to writable `u32` storage. Task context.
+    requires narf_capabilities::CapKind::BusDevice;
+    fn narf_usb4_native_control(dev: u64, out_mask: *mut u32) -> i32 {
+        if out_mask.is_null() {
+            return -22;
+        }
+        let owner = crate::symbols::current_execution_id().0;
+        // Liveness/ownership probe: a read-only PCI command access
+        // fails for a foreign or retired token.
+        if narf_bus::driver_match::module_pci_command(owner, dev, 0, 0).is_err() {
+            return -19;
+        }
+        match crate::usb4_control::native_control() {
+            Some(mask) => {
+                // SAFETY: non-null; the module promises writable storage.
+                unsafe { out_mask.write(mask) };
+                0
+            }
+            None => -19,
+        }
+    }
+
     // ── USB Wi-Fi modules: device heartbeat and regulatory domain ────────
     //
     // Additive exports whose first consumer is rtw88.ko (RTL8821CU /
@@ -3061,6 +3095,37 @@ kernel_abi! {
         let frame = unsafe { core::slice::from_raw_parts_mut(frame, len) };
         let owner = crate::symbols::current_execution_id().0;
         crate::usb_wifi::netif_rx(owner, dev, ifindex, frame)
+    }
+
+    /// Stamp the IPv4 address/gateway/MTU a USB bearer learned
+    /// out-of-band (cdc-mbim's CID_IP_CONFIGURATION_INFO) onto the
+    /// interface [`narf_usb_netif_register_with_context`] registered
+    /// for `dev`, and raise carrier. `address`/`gateway` name four
+    /// bytes each (gateway all-zero = none reported); `mtu` 0 leaves
+    /// the MTU alone. `-ENODEV` without a live interface for `dev`,
+    /// `-EINVAL` for a mismatched ifindex or null pointer.
+    ///
+    /// # Safety
+    /// `address` and `gateway` name four readable bytes each.
+    requires narf_capabilities::CapKind::NetIface;
+    fn narf_usb_netif_set_ipv4(
+        dev: u64,
+        ifindex: u32,
+        address: *const u8,
+        gateway: *const u8,
+        mtu: u32,
+    ) -> i32 {
+        if address.is_null() || gateway.is_null() {
+            return -22;
+        }
+        let mut addr = [0u8; 4];
+        let mut gw = [0u8; 4];
+        // SAFETY: the module promises four readable bytes each.
+        addr.copy_from_slice(unsafe { core::slice::from_raw_parts(address, 4) });
+        // SAFETY: same promise for `gateway`.
+        gw.copy_from_slice(unsafe { core::slice::from_raw_parts(gateway, 4) });
+        let owner = crate::symbols::current_execution_id().0;
+        crate::usb_wifi::netif_set_ipv4(owner, dev, ifindex, addr, gw, mtu)
     }
 
     /// Copy the kernel's installed regulatory domain (the one built-in

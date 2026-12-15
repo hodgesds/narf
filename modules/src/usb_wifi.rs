@@ -173,6 +173,42 @@ pub fn netif_rx(owner: u64, token: u64, ifindex: u32, frame: &mut [u8]) -> i32 {
     0
 }
 
+/// `narf_usb_netif_set_ipv4`: stamp the address/gateway/MTU a USB
+/// bearer learned out-of-band (MBIM CID_IP_CONFIGURATION_INFO) onto
+/// its interface and raise carrier — the module counterpart of the
+/// built-in bearer's `set_iface_ipv4` + `set_mtu` +
+/// `set_link_metadata` sequence. A zero gateway means none reported;
+/// `mtu` 0 leaves the MTU alone.
+pub fn netif_set_ipv4(
+    owner: u64,
+    token: u64,
+    ifindex: u32,
+    address: [u8; 4],
+    gateway: [u8; 4],
+    mtu: u32,
+) -> i32 {
+    let Some(name) = NETIFS
+        .lock()
+        .iter()
+        .find(|n| n.owner == owner && n.token == token)
+        .map(|n| (n.ifindex, n.name.clone()))
+    else {
+        return -19;
+    };
+    if name.0 != ifindex {
+        return -22;
+    }
+    if !narf_bus::module_usb::context_live(owner, token) {
+        return -19;
+    }
+    narf_net::iface::set_iface_ipv4(&name.1, address, gateway);
+    if mtu != 0 {
+        narf_net::iface::set_mtu(&name.1, mtu);
+    }
+    narf_net::iface::set_link_metadata(&name.1, true, None, None);
+    0
+}
+
 /// A device context went away (the module-context-retired hook): withdraw
 /// its interface and stop its poller.
 pub fn retire_token(owner: u64, token: u64) {

@@ -78,6 +78,7 @@ pub mod sign;
 pub mod symbols;
 pub mod syscalls;
 pub mod sysfs_module;
+mod usb4_control;
 pub mod usb_wifi;
 pub mod versions;
 

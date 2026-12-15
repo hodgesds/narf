@@ -5,9 +5,9 @@
 #
 #   * `builtin` (default): rlib dependency of the facade.
 #   * `module`: `cargo narf build build-module --package narf-drivers-wwan-cdc-mbim
-#     --no-default-features --features module`. Registration-only: registers
-#     the CDC-MBIM interface match through `narf_register_usb_driver`; the
-#     probe returns -ENOSYS until a WWAN-port / netdev module export exists.
+#     --no-default-features --features module`. Real datapath: MBIM_OPEN +
+#     CID_CONNECT over `narf_usb_*`, bearer published through
+#     `narf_usb_netif_register_with_context` (see src/module_probe.rs).
 
 [package]
 name         = "narf-drivers-wwan-cdc-mbim"
