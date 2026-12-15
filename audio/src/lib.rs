@@ -547,6 +547,11 @@ pub fn register_initcalls() {
     });
     narf_init::register(Stage::Late, "native-audio-devices", || {
         narf_drivers_sound::sound_fs_initcall();
+        // Linux snd-dummy, opt-in only: registers nothing unless
+        // the command line carries snd_dummy.enable=1, and runs
+        // after the hardware drivers above so a real controller
+        // keeps the earlier card index.
+        narf_drivers_sound::dummy::register_from_cmdline();
         InitResult::Ok
     });
     narf_init::register(Stage::Late, "audio-playback-picker", || {
