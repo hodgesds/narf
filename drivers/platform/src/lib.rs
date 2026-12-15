@@ -57,6 +57,10 @@ pub mod bcm2835_cprman;
 /// channel allocation from the tree's masks, scatter/cyclic
 /// control-block chains for paced peripherals (PCM/I2S next).
 pub mod bcm2835_dma;
+/// BCM2835/BCM2711 PCM/I2S interface (`brcm,bcm2835-i2s`,
+/// Pi 4): DAI-equivalent configure/start/stop over the
+/// register block; no codec, card, or DMA streaming yet.
+pub mod bcm2835_i2s;
 /// VideoCore mailbox + firmware property interface
 /// (`brcm,bcm2835-mbox`, Pi 4): framebuffer and firmware-clock
 /// tags over the property channel. Polling only; the live
@@ -64,6 +68,10 @@ pub mod bcm2835_dma;
 /// registers when the tree states the firmware link and
 /// `dma-ranges` (clocks also need the firmware-clocks node).
 pub mod bcm2835_mbox;
+/// BCM2835/BCM2711 PWM controller (`brcm,bcm2835-pwm`,
+/// Pi 4): two mark-space channels registered into the
+/// `narf_pwm` controller registry by DT phandle.
+pub mod bcm2835_pwm;
 #[cfg(target_arch = "x86_64")]
 pub mod buttons;
 /// EC uses x86 I/O ports (`narf_arch::x86_64::io_port`); not present
@@ -346,6 +354,12 @@ pub fn register_initcalls() {
     // (Pi 4); binds nothing where absent. Consumers claim
     // channels through `bcm2835_dma::engine()`.
     bcm2835_dma::register_dt_driver();
+    // bcm2835-i2s / bcm2835-pwm: claim the PCM and PWM
+    // nodes on DT boards (Pi 4); bind nothing where absent
+    // or disabled. Their clocks resolve through the CPRMAN
+    // provider registered above.
+    bcm2835_i2s::register_dt_driver();
+    bcm2835_pwm::register_dt_driver();
     narf_init::register(Stage::Subsys, "acpi-battery", || {
         battery::init();
         InitResult::Ok
