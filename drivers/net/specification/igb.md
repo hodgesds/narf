@@ -297,8 +297,8 @@ function:
 
 Not on the module path: multiple queues/RSS, VLAN offload and filters,
 checksum/TSO offloads, MTU changes, SR-IOV/VMDq, WoL/PM, EEE, PTP and
-ethtool control. The x86_64 release image keeps igb built in
-(`configs/release.toml`); the aarch64 release `.ko` set includes
-`igb.ko`. `igb = "m"` is valid in other configs, and the
+ethtool control. The x86_64 release image loads igb as a module
+(`igb = "m"` in `configs/release.toml`); the aarch64 release `.ko` set
+also includes `igb.ko`. The
 net facade's `igb-module-only` feature leaves the built-in driver linked
 but unregistered.

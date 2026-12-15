@@ -9,6 +9,12 @@ version = 1
 manifest = "../drivers/net/realtek"
 mode = "module"
 
+# 82599/X540 only. The built-in ixgbe keeps X550/X550EM/E610, which the module
+# does not support (narf-drivers-net/ixgbe-module-only in release.yml).
+[[component]]
+manifest = "../drivers/net/ixgbe"
+mode = "module"
+
 [[component]]
 manifest = "../drivers/bluetooth/btintel-pcie"
 mode = "module"

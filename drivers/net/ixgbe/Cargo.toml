@@ -24,6 +24,10 @@ builtin = [
     "dep:narf-memory", "dep:narf-net", "dep:narf-power", "dep:narf-scheduler", "dep:narf-time",
 ]
 module = []
+# Built-in only: leave the 82599/X540 ids (the set `ixgbe.ko` binds) unclaimed
+# so an early-loaded module owns them, and keep claiming X550/X550EM/E610,
+# which only the built-in driver supports.
+module-only = []
 
 [dependencies]
 narf-driver-macros = { path = "../../../driver-macros" }

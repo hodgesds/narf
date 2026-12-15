@@ -31,5 +31,11 @@ admin-queue paths, which the module build does not carry. Host tests
 for the module live in `module_tests.rs` (`cargo test -p
 narf-drivers-net-ixgbe --no-default-features --features module`).
 
+A kernel that loads `ixgbe.ko` selects `narf-drivers-net/ixgbe-module-only`
+(the crate's `module-only` feature). The built-in driver then leaves the
+82599 and X540 ids to the module and keeps claiming X550, X550EM and E610.
+The x86_64 release image works this way: `packaging/release-modules.toml`
+autoloads `ixgbe.ko`.
+
 - Spec: [`../specification/ixgbe.md`](../specification/ixgbe.md) ·
   [drivers/net specification](../specification/spec.md)

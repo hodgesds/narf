@@ -259,19 +259,22 @@ domain and cannot be moved by a module parameter.
 
 ### Release module set (v7.0.0 and later)
 
-The x86_64 release stages 20 unsigned modules in the EFI initramfs. The
+The x86_64 release stages 25 unsigned modules in the EFI initramfs. The
 image build ABI-stamps them and autoloads them via `modules_load=` before
 PCI probing.
 
 - [configs/release.toml](../configs/release.toml) selects aqc1xx, e1000,
-  i40e, igc, mlx4 and NVMe as module-only drivers. `nvme.ko` publishes NVMe
+  forcedeth, i40e, igb, igc, mlx4, rtl8139, vmxnet3 and NVMe as module-only
+  drivers. `nvme.ko` publishes NVMe
   disks for root discovery.
 - The image also stages and autoloads ath9k, ath10k, ath11k, iwlwifi, mt76,
   brcm, rtw, rtl, ftdi, usb-storage, thinkpad-led and audio-micmute.
 - [packaging/release-modules.toml](../packaging/release-modules.toml) stages
-  Realtek and Intel PCIe Bluetooth. The release kernel gives the Realtek
-  module the RTL8125 and RTL8127 matches and gives the Intel wireless modules
-  the Wi-Fi and Bluetooth matches. Other Realtek matches use built-in drivers.
+  Realtek, ixgbe and Intel PCIe Bluetooth. The release kernel gives the
+  Realtek module the RTL8125 and RTL8127 matches, gives the ixgbe module the
+  82599 and X540 matches and gives the Intel wireless modules the Wi-Fi and
+  Bluetooth matches. Other Realtek matches and the ixgbe X550, X550EM and
+  E610 matches use built-in drivers.
 
 The aarch64 release EFI image uses built-in drivers and carries no
 initramfs. Its packages and release assets ship 27 modules, including

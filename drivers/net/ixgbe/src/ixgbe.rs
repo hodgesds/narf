@@ -146,6 +146,27 @@ const ALL_DEV_IDS: &[u16] = &[
     IXGBE_DEV_E610_2_5G_T,
 ];
 
+/// The X550, X550EM and E610 functions. `ixgbe.ko` does not bind these
+/// (`module_hw::MODULE_DEV_IDS` is the 82599/X540 set), so the built-in
+/// driver keeps them under `module-only`.
+const BUILTIN_ONLY_DEV_IDS: &[u16] = &[
+    IXGBE_DEV_X550,
+    IXGBE_DEV_X550EM_X,
+    IXGBE_DEV_X550EM_A_1G_T,
+    IXGBE_DEV_X550EM_A_1G_T_L,
+    IXGBE_DEV_E610_BACKPLANE,
+    IXGBE_DEV_E610_SFP,
+    IXGBE_DEV_E610_10G_T,
+    IXGBE_DEV_E610_2_5G_T,
+];
+
+/// Whether the built-in driver claims `did`. With `module-only` an
+/// early-loaded `ixgbe.ko` owns the 82599/X540 ids and the built-in driver
+/// claims only [`BUILTIN_ONLY_DEV_IDS`].
+fn claimed_by_builtin(did: u16) -> bool {
+    !cfg!(feature = "module-only") || BUILTIN_ONLY_DEV_IDS.contains(&did)
+}
+
 // ── Register offsets (BAR0) ────────────────────────────────────────
 // 82599 §8.2.
 
@@ -4564,7 +4585,7 @@ async fn ixgbe_tx_dispatch(
 }
 
 pub fn register_pci_driver() {
-    for did in ALL_DEV_IDS {
+    for did in ALL_DEV_IDS.iter().filter(|did| claimed_by_builtin(**did)) {
         narf_bus::register_pci_driver(narf_bus::PciMatch {
             name: name_for(*did),
             kind: narf_bus::MatchKind::VendorDevice {

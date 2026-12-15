@@ -1,17 +1,24 @@
 # The x86_64 release EFI build selects this preset with --config release.
 # Keys set to "m" build an ABI-stamped module and stage it for autoload.
 # Unspecified keys default to "y" and build into the kernel.
-# The release composition also autoloads Realtek and Intel PCIe Bluetooth.
+# The release composition also autoloads Realtek, ixgbe and Intel PCIe
+# Bluetooth modules.
 # The release kernel's Realtek feature selection retains built-in support
-# for older devices outside the RTL8125 and RTL8127 module matches.
+# for older devices outside the RTL8125 and RTL8127 module matches, and its
+# ixgbe selection keeps X550/X550EM/E610 built in (the ixgbe module binds
+# 82599/X540 only).
 
 [drivers.net]
 aqc1xx = "m"
 e1000 = "m"
+forcedeth = "m"
 i40e = "m"
+igb = "m"
 igc = "m"
 mlx4 = "m"
 realtek = "y"
+rtl8139 = "m"
+vmxnet3 = "m"
 
 [drivers.storage]
 nvme = "m"

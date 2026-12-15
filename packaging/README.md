@@ -203,14 +203,17 @@ jobs succeed.
 
 The [x86_64 release workflow](../.github/workflows/release.yml) passes
 `--config release` to select [configs/release.toml](../configs/release.toml).
-The preset selects aqc1xx, e1000, i40e, igc, mlx4 and NVMe as modules. The
-workflow passes `--composition packaging/release-modules.toml` to stage
-Realtek and Intel PCIe Bluetooth, and adds twelve `--module-crate` entries.
-All 20 modules are stamped with the release kernel ABI and autoload from
-the EFI initramfs. Feature flags give the Realtek module the RTL8125 and
-RTL8127 matches and give the Intel modules the Wi-Fi and Bluetooth matches.
+The preset selects aqc1xx, e1000, forcedeth, i40e, igb, igc, mlx4, rtl8139,
+vmxnet3 and NVMe as modules. The workflow passes
+`--composition packaging/release-modules.toml` to stage Realtek, ixgbe and
+Intel PCIe Bluetooth, and adds twelve `--module-crate` entries. All 25
+modules are stamped with the release kernel ABI and autoload from the EFI
+initramfs. Feature flags give the Realtek module the RTL8125 and RTL8127
+matches, give the ixgbe module the 82599 and X540 matches and give the
+Intel modules the Wi-Fi and Bluetooth matches. The built-in ixgbe driver
+keeps the X550, X550EM and E610 matches, which the module does not support.
 
-The x86_64 package set takes the ABI-stamped copies of the eight preset
+The x86_64 package set takes the ABI-stamped copies of the 13 preset
 and composition modules from the image build and the other 15 from the
 standalone `build-module` step. Both architectures ship CH341, CP210x
 and PL2303 as opt-in USB serial modules in packages and release assets.
@@ -224,7 +227,7 @@ The workflow uploads the verified sets as `release-modules-x86_64` and
 `build-release.sh --modules-dir` for installation under
 `/usr/lib/narf/modules/<version>/`. The script fails if the specified
 directory is missing or contains no `.ko` files. The publish job stages
-23 x86_64 and 27 aarch64 files as `<stem>-<arch>.ko` assets in the
+28 x86_64 and 27 aarch64 files as `<stem>-<arch>.ko` assets in the
 consolidated `SHA256SUMS`.
 
 ## Crate version pull requests
