@@ -210,6 +210,8 @@ pub fn register_initcalls() {
         InitResult::Ok
     });
     narf_init::register(Stage::Subsys, "usb-cdc-ecm", || {
+        // With `ecm-module-only` the function belongs to cdc_ecm.ko.
+        #[cfg(not(feature = "ecm-module-only"))]
         cdc_ecm::register_initcalls();
         InitResult::Ok
     });

@@ -46,6 +46,7 @@ narf-filesystem   = { path = "../../filesystem" }
 narf-kernel-test  = { path = "../../verification/kernel-test" }
 narf-ctap2        = { path = "../../ctap2" }
 narf-crypto       = { path = "../../crypto" }
+narf-drivers-usb-cdc-ecm = { path = "cdc-ecm" }
 narf-drivers-usb-ch341 = { path = "ch341" }
 narf-drivers-usb-cp210x = { path = "cp210x" }
 narf-drivers-usb-pl2303 = { path = "pl2303" }
@@ -84,6 +85,12 @@ msc-module-only = []
 # a microphone, so the whole camera falls through to the module's
 # `narf_register_usb_driver` match. Off in every normal build.
 uvc-module-only = []
+# Leave CDC-ECM ethernet (Comm 02/06) to `cdc_ecm.ko`
+# (`narf-drivers-usb-cdc-ecm`, `--features module`): the built-in attach
+# cascade skips ECM and does not register its class entry, so the device
+# falls through to the module's `narf_register_usb_driver` match. Off in
+# every normal build.
+ecm-module-only = []
 # Bind USB CCID smart-card readers in the kernel and publish /dev/ccid<N>.
 # Off by default: as on Linux, pcscd drives readers itself through usbfs,
 # which needs the interface unclaimed.

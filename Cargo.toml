@@ -186,6 +186,7 @@ members = [
     "drivers/wwan/core",
     "drivers/wwan/cdc-mbim",
     "drivers/usb/ch341",
+    "drivers/usb/cdc-ecm",
     "drivers/usb/cp210x",
     "drivers/usb/ftdi",
     "drivers/usb/pl2303",

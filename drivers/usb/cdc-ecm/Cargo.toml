@@ -1,0 +1,38 @@
+# USB CDC-ECM ethernet binding — dual-build.
+#
+#   * `builtin` (default): the wire codec only (`codec`). The built-in
+#     ECM binding stays in `narf-drivers-usb` (`cdc_ecm`, attach cascade
+#     + class registry), which re-exports this crate's codec constants
+#     and notification decoder so both builds agree on the wire.
+#   * `module`: `cargo narf build build-module --package
+#     narf-drivers-usb-cdc-ecm --no-default-features --features module`.
+#     A working loadable driver: it registers the CDC-Comm/ECM interface
+#     match through `narf_register_usb_driver` and drives the device
+#     entirely through the `narf_usb_*` datapath exports, publishing a
+#     netif via `narf_usb_netif_register_with_context`. Leave ECM to it
+#     with the facade's `ecm-module-only` feature.
+
+[package]
+name         = "narf-drivers-usb-cdc-ecm"
+description  = "USB CDC-ECM ethernet driver — shared codec built in, or a working loadable module."
+version.workspace      = true
+edition.workspace      = true
+rust-version.workspace = true
+license.workspace      = true
+repository.workspace   = true
+
+[lib]
+name = "narf_drivers_usb_cdc_ecm"
+path = "src/lib.rs"
+
+[features]
+default = ["builtin"]
+# The codec has no kernel dependencies, so neither build pulls any.
+builtin = []
+module = []
+
+[dependencies]
+narf-driver-macros = { path = "../../../driver-macros" }
+
+[lints]
+workspace = true

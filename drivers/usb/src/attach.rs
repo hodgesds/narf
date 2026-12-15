@@ -2088,15 +2088,18 @@ async fn class_cascade(
         // ECM device falls through NCM's attempt (NotEcm) and an
         // NCM device falls through ECM's the same way. Same
         // outcome: one Ethernet iface either way.
-        if let Ok(_idx) = crate::cdc_ecm::try_bind_ecm_already_addressed(
-            xhci_dev,
-            slot_id,
-            &cfg_blob,
-            parent_hub_slot.map(|slot| (slot, port)),
-        )
-        .await
-        {
-            return AttachOutcome::NetworkClass;
+        // `ecm-module-only` hands ECM functions to cdc_ecm.ko.
+        if !cfg!(feature = "ecm-module-only") {
+            if let Ok(_idx) = crate::cdc_ecm::try_bind_ecm_already_addressed(
+                xhci_dev,
+                slot_id,
+                &cfg_blob,
+                parent_hub_slot.map(|slot| (slot, port)),
+            )
+            .await
+            {
+                return AttachOutcome::NetworkClass;
+            }
         }
         // USB Bluetooth HCI — class 0xE0 / subclass 0x01 / proto 0x01.
         // `find_bt_endpoints` walks the config blob; if no matching
