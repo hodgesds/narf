@@ -195,14 +195,14 @@ jobs:
   # entry) would ship silently until a human built one locally. This job
   # builds all eight `.ko` outputs on both kernel arches and fails if
   # any build — or the `nm -u` KSYMTAB gate inside `build-module` — fails.
-  # The same applies to the seventeen dual-build crates with real
-  # `.ko` datapaths outside wifi (e1000, forcedeth, i40e, igb, igc,
-  # ixgbe, realtek, rtl8139, vmxnet3, CP210x, FTDI, CH341, PL2303, USB mass
+  # The same applies to the nineteen dual-build crates with real
+  # `.ko` datapaths outside wifi (aqc1xx, atheros, e1000, forcedeth, i40e, igb,
+  # igc, ixgbe, realtek, rtl8139, vmxnet3, CP210x, FTDI, CH341, PL2303, USB mass
   # storage, NVMe, virtio-blk, System76 keyboard backlight), built
   # by the second step below (issue #2860).
   #
   # Gated on the lint gate like every other test job, and skipped on a
-  # docs-only diff (`docs_only`): twenty-two `.ko` builds per arch is the
+  # docs-only diff (`docs_only`): twenty-seven `.ko` builds per arch is the
   # most expensive unconditional work in the workflow, and a
   # documentation change cannot break it. The job builds `.ko` outputs
   # only; it uploads no artifacts.
@@ -251,10 +251,10 @@ jobs:
               --package "$pkg" --no-default-features --features module
           done
 
-      # The eighteen dual-build crates with real `.ko` datapaths
-      # outside wifi (issue #2860): aqc1xx + e1000 + forcedeth + i40e + igb +
-      # igc + ixgbe + realtek + rtl8139 + vmxnet3 (net), CP210x + FTDI + CH341 +
-      # PL2303 + USB mass storage (usb), NVMe and virtio-blk
+      # The nineteen dual-build crates with real `.ko` datapaths
+      # outside wifi (issue #2860): aqc1xx + atheros + e1000 + forcedeth + i40e +
+      # igb + igc + ixgbe + realtek + rtl8139 + vmxnet3 (net), CP210x + FTDI +
+      # CH341 + PL2303 + USB mass storage (usb), NVMe and virtio-blk
       # (storage), System76 keyboard backlight (platform). Same
       # invocation as the wifi step; the `nm -u` KSYMTAB gate inside
       # `build-module` is crate-agnostic (it reads the allowed set from
@@ -265,6 +265,7 @@ jobs:
           set -euo pipefail
           for pkg in \
             narf-drivers-net-aqc1xx \
+            narf-drivers-net-atheros \
             narf-drivers-net-e1000 \
             narf-drivers-net-forcedeth \
             narf-drivers-net-i40e \
