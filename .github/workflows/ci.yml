@@ -365,13 +365,14 @@ jobs:
               --package "$pkg" --no-default-features --features module
           done
 
-      # The twenty-three dual-build crates with real `.ko` datapaths
+      # The dual-build crates with real `.ko` datapaths
       # outside wifi (issue #2860, #3944 lane 7): aqc1xx + atheros + e1000 +
       # forcedeth + i40e + igb + igc + ixgbe + realtek + rtl8139 + tg3 +
       # vmxnet3 (net), CP210x + FTDI + CH341 + PL2303 + USB mass storage
       # (usb), CDC-MBIM (wwan), Thunderbolt NHI ring 0, UVC webcams
       # (video), NVMe and virtio-blk (storage), System76 keyboard
-      # backlight (platform). Same
+      # backlight (platform), and minix (filesystems, #2952 phase-1
+      # mount/statfs; empty root until the phase-2 file-ops table). Same
       # invocation as the wifi step; the `nm -u` KSYMTAB gate inside
       # `build-module` is crate-agnostic (it reads the allowed set from
       # `modules/src/kabi.rs` at build time), so no xtask change is needed
@@ -404,7 +405,8 @@ jobs:
             narf-drivers-nvme \
             narf-drivers-virtio-blk \
             narf-drivers-platform-system76-kbd \
-            narf-drivers-platform-acpi-input; do
+            narf-drivers-platform-acpi-input \
+            narf-drivers-fs-minix; do
             echo "=== build-module $pkg (${{ matrix.arch }}) ==="
             cargo narf build build-module --arch=${{ matrix.arch }} \
               --package "$pkg" --no-default-features --features module

@@ -202,6 +202,40 @@ kernel_test_in!("drivers/fs/minix", smoke_minix_inode_location_math);
 kernel_test_in!("drivers/fs/minix", smoke_minix_dir_entry_decode_v3_60byte);
 kernel_test_in!("drivers/fs/minix", smoke_minix_inode_decode_v1_v2);
 
+/// The module frontend's statfs channel is the flat `narf_fs_*`
+/// slot array; the shared slot math must match the built-in
+/// volume's `minix_statfs` values (data zones in blocks, free
+/// zones/inodes from the bitmap counts, name length by version).
+fn smoke_minix_statfs_slots_match_builtin_math() -> TestResult {
+    let sb = Superblock {
+        version: MinixVersion::V3,
+        name_len: NameLen::N60,
+        ninodes: 128,
+        nzones: 1024,
+        imap_blocks: 1,
+        zmap_blocks: 1,
+        first_data_zone: 24,
+        log_zone_size: 0,
+        max_size: 0,
+        block_size: 1024,
+    };
+    if sb.statfs_slots(900, 100) != [1024, 1000, 900, 900, 128, 100, 60, 1024] {
+        return TestResult::Fail("minix statfs slots wrong at log_zone_size 0");
+    }
+    let zoned = Superblock {
+        log_zone_size: 1,
+        ..sb
+    };
+    if zoned.statfs_slots(900, 100) != [1024, 2000, 1800, 1800, 128, 100, 60, 1024] {
+        return TestResult::Fail("minix statfs slots wrong at log_zone_size 1");
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "drivers/fs/minix",
+    smoke_minix_statfs_slots_match_builtin_math
+);
+
 // ── End-to-end mount + I/O against RamBlockDevice ──────────────────
 
 /// A waker that does nothing: the harness re-polls futures

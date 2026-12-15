@@ -2367,6 +2367,56 @@ kernel_test_in!(
     smoke_root_plan_follows_disk_policy
 );
 
+/// `rootfstype=` restricts the root mount to the named built-in
+/// root type and is carried from the command line into the plan.
+/// A non-root or module name (`minix`) selects nothing — no
+/// `fs-<name>` autoload, no silent mount of the detected type —
+/// while no `rootfstype=` leaves detection exactly as it was.
+fn smoke_rootfstype_restricts_to_builtin_root_types() -> TestResult {
+    use crate::root_mount::{plan_root, rootfstype_allows, rootfstype_detect};
+    use crate::root_selector::RootSpec;
+    use narf_block::disk_policy::DiskPolicy;
+    use narf_block::fs_detect::FsType;
+    if rootfstype_detect("btrfs") != Some(FsType::Btrfs)
+        || rootfstype_detect("ext2") != Some(FsType::Ext)
+        || rootfstype_detect("ext3") != Some(FsType::Ext)
+        || rootfstype_detect("ext4") != Some(FsType::Ext)
+        || rootfstype_detect("vfat") != Some(FsType::Fat)
+        || rootfstype_detect("fat") != Some(FsType::Fat)
+    {
+        return TestResult::Fail("a built-in root type name did not select its type");
+    }
+    for name in ["minix", "squashfs", "exfat", "iso9660", "tmpfs", "nope2952"] {
+        if rootfstype_detect(name).is_some()
+            || rootfstype_allows(Some(name), FsType::Btrfs)
+            || rootfstype_allows(Some(name), FsType::Ext)
+            || rootfstype_allows(Some(name), FsType::Fat)
+        {
+            return TestResult::Fail("a non-root rootfstype= name selected a root candidate");
+        }
+    }
+    if !rootfstype_allows(None, FsType::Btrfs)
+        || !rootfstype_allows(Some("btrfs"), FsType::Btrfs)
+        || rootfstype_allows(Some("btrfs"), FsType::Ext)
+        || rootfstype_allows(Some("ext4"), FsType::Fat)
+    {
+        return TestResult::Fail("rootfstype= match/mismatch verdict wrong");
+    }
+    let spec = RootSpec::from_cmdline("root=UUID=x rootfstype=minix");
+    if plan_root(DiskPolicy::All, true, &spec).fstype.as_deref() != Some("minix") {
+        return TestResult::Fail("plan_root dropped rootfstype=");
+    }
+    let spec = RootSpec::from_cmdline("root=UUID=x");
+    if plan_root(DiskPolicy::All, true, &spec).fstype.is_some() {
+        return TestResult::Fail("plan_root invented a rootfstype=");
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "filesystem/root_selector",
+    smoke_rootfstype_restricts_to_builtin_root_types
+);
+
 fn smoke_root_bootlog_defaults_and_opt_out() -> TestResult {
     for line in ["", "root=UUID=x", "narf.rootlog", "narf.rootlog=1"] {
         if !crate::root_bootlog::enabled(line) {

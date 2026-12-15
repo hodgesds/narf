@@ -4472,6 +4472,38 @@ kernel_abi! {
         crate::module_fs::blk_close(owner, dev)
     }
 
+    /// Geometry of consumer handle `dev`: writes the LBA size in
+    /// bytes to `*out_lba_size` and the capacity in LBAs to
+    /// `*out_capacity` (Linux `bdev_logical_block_size` /
+    /// `bdev_nr_bytes`). A module filesystem needs this before its
+    /// first read: `narf_fs_blk_read` requires
+    /// `len == count * lba_size`, and the LBA size belongs to the
+    /// device. Returns `0`, or `-EINVAL` for a null out-pointer or
+    /// a handle this module does not own.
+    ///
+    /// # Safety
+    /// `out_lba_size` must name writable, aligned `u32` storage and
+    /// `out_capacity` writable, aligned `u64` storage.
+    requires narf_capabilities::CapKind::FilesystemDriver;
+    fn narf_fs_blk_geometry(dev: u64, out_lba_size: *mut u32, out_capacity: *mut u64) -> i32 {
+        if out_lba_size.is_null() || out_capacity.is_null() {
+            return -22;
+        }
+        let owner = crate::kabi_platform::calling_owner();
+        match crate::module_fs::blk_geometry(owner, dev) {
+            Ok((lba_size, capacity)) => {
+                // SAFETY: both out-pointers are non-null (checked
+                // above) and name writable, aligned storage.
+                unsafe {
+                    out_lba_size.write(lba_size);
+                    out_capacity.write(capacity);
+                }
+                0
+            }
+            Err(rc) => rc,
+        }
+    }
+
     // ── Control plane: 64-bit MMIO, ethtool, hwmon, shutdown, OF, INTx ─
     //
     // Additive (aqc1xx.ko). The ethtool and hwmon objects are op channels:
@@ -6602,6 +6634,8 @@ kernel_test_in!("modules/kabi", smoke_kabi_fs_node_ops_roundtrip);
 /// foreign handles, and opening an unknown device is `-ENODEV`.
 fn smoke_kabi_fs_blk_validates_arguments() -> TestResult {
     let mut handle = 0u64;
+    let mut lba_size = 0u32;
+    let mut capacity = 0u64;
     let mut buf = [0u8; 512];
     // SAFETY: every pointer is null (to prove rejection) or names
     // live, correctly sized local storage.
@@ -6615,6 +6649,9 @@ fn smoke_kabi_fs_blk_validates_arguments() -> TestResult {
             && narf_fs_blk_write(0xF5F5, 0, 1, buf.as_ptr(), 512) == -22
             && narf_fs_blk_flush(0xF5F5) == -22
             && narf_fs_blk_close(0xF5F5) == -22
+            && narf_fs_blk_geometry(0xF5F5, core::ptr::null_mut(), &mut capacity) == -22
+            && narf_fs_blk_geometry(0xF5F5, &mut lba_size, core::ptr::null_mut()) == -22
+            && narf_fs_blk_geometry(0xF5F5, &mut lba_size, &mut capacity) == -22
     };
     if !ok {
         return TestResult::Fail("a filesystem block consumer export accepted a bad argument");
@@ -6623,7 +6660,7 @@ fn smoke_kabi_fs_blk_validates_arguments() -> TestResult {
 }
 kernel_test_in!("modules/kabi", smoke_kabi_fs_blk_validates_arguments);
 
-/// The eight filesystem exports resolve only with
+/// The nine filesystem exports resolve only with
 /// `FilesystemDriver` declared.
 fn smoke_kabi_fs_exports_require_cap() -> TestResult {
     use narf_capabilities::CapKind;
@@ -6638,6 +6675,7 @@ fn smoke_kabi_fs_exports_require_cap() -> TestResult {
         "narf_fs_blk_write",
         "narf_fs_blk_flush",
         "narf_fs_blk_close",
+        "narf_fs_blk_geometry",
     ] {
         match crate::symbols::resolve(name, None, &denied) {
             Err(crate::symbols::ResolveError::CapMissing(CapKind::FilesystemDriver)) => {}
@@ -6662,6 +6700,7 @@ fn smoke_kabi_fs_exports_require_cap() -> TestResult {
         "narf_fs_blk_write",
         "narf_fs_blk_flush",
         "narf_fs_blk_close",
+        "narf_fs_blk_geometry",
     ] {
         if crate::symbols::resolve(name, None, &allowed).is_err() {
             return TestResult::Fail("filesystem export stayed hidden with FilesystemDriver cap");
