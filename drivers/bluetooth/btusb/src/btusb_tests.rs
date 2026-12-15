@@ -777,6 +777,68 @@ fn smoke_hci_usb_reassembly() -> TestResult {
 }
 kernel_test_in!("drivers/usb/btusb", smoke_hci_usb_reassembly);
 
+/// Broadcom patchram dongles expose the HCI interface as vendor
+/// class 0xFF / 0x01 / 0x01. It is taken only when the caller says
+/// the device is one Linux binds that way, and the interface class
+/// comes back so setup can route it.
+fn smoke_btusb_vendor_class_hci_interface() -> TestResult {
+    use crate::btusb::{find_bt_endpoints, find_hci_endpoints, BtUsbError};
+
+    let mut cfg: alloc::vec::Vec<u8> = alloc::vec::Vec::new();
+    cfg.extend_from_slice(&[9, 0x02, 0, 0, 1, 1, 0, 0xC0, 50]);
+    cfg.extend_from_slice(&[9, 0x04, 0, 0, 3, 0xFF, 0x01, 0x01, 0]);
+    cfg.extend_from_slice(&[7, 0x05, 0x81, 0x03, 0x10, 0x00, 0x01]);
+    cfg.extend_from_slice(&[7, 0x05, 0x82, 0x02, 0x40, 0x00, 0x00]);
+    cfg.extend_from_slice(&[7, 0x05, 0x02, 0x02, 0x40, 0x00, 0x00]);
+    let total = cfg.len() as u16;
+    cfg[2] = (total & 0xFF) as u8;
+    cfg[3] = (total >> 8) as u8;
+
+    if !matches!(find_bt_endpoints(&cfg), Err(BtUsbError::NotBluetooth)) {
+        return TestResult::Fail("plain discovery took a vendor-class interface");
+    }
+    if !matches!(
+        find_hci_endpoints(&cfg, false),
+        Err(BtUsbError::NotBluetooth)
+    ) {
+        return TestResult::Fail("vendor-class interface taken without opt-in");
+    }
+    match find_hci_endpoints(&cfg, true) {
+        Ok((eps, 0xFF)) if eps.event_in.ep_addr == 0x81 && eps.acl_out.ep_addr == 0x02 => {}
+        _ => return TestResult::Fail("vendor-class HCI interface not found"),
+    }
+    // A Bluetooth-class interface still reports class 0xE0.
+    cfg[14] = 0xE0;
+    match find_hci_endpoints(&cfg, true) {
+        Ok((_, 0xE0)) => TestResult::Pass,
+        _ => TestResult::Fail("Bluetooth-class interface misreported"),
+    }
+}
+kernel_test_in!("drivers/usb/btusb", smoke_btusb_vendor_class_hci_interface);
+
+/// Broadcom patch names follow Linux `btbcm_initialize`: the chip
+/// named by the lmp subversion, then the generic `BCM` file, both
+/// with the USB IDs the controller reports through 0xFC5A.
+fn smoke_btusb_bcm_patch_names() -> TestResult {
+    use crate::btusb_bcm::{patch_names, usb_product_from_return, BcmError};
+
+    let named = patch_names(0x220e, 0x0a5c, 0x21e8);
+    if named != ["brcm/BCM20702A1-0a5c-21e8.hcd", "brcm/BCM-0a5c-21e8.hcd"] {
+        return TestResult::Fail("BCM20702A1 patch names wrong");
+    }
+    if patch_names(0x1234, 0x0b05, 0x17cb) != ["brcm/BCM-0b05-17cb.hcd"] {
+        return TestResult::Fail("unknown chip must try only the generic name");
+    }
+    if usb_product_from_return(&[0x00, 0x5c, 0x0a, 0xe8, 0x21]) != Ok((0x0a5c, 0x21e8)) {
+        return TestResult::Fail("Read USB Product decode wrong");
+    }
+    if usb_product_from_return(&[0x00, 0x5c, 0x0a]) != Err(BcmError::BadUsbProduct) {
+        return TestResult::Fail("short Read USB Product accepted");
+    }
+    TestResult::Pass
+}
+kernel_test_in!("drivers/usb/btusb", smoke_btusb_bcm_patch_names);
+
 /// Realtek setup picks the chip from what the controller reports
 /// (Linux `btrtl_match_ic` over the USB rows of `ic_id_table`), not
 /// from its USB product id, and every file a row can load is one
