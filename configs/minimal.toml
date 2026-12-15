@@ -1,7 +1,9 @@
 # Boot-to-shell floor: frame core only. Every key the file
 # expresses is "n" — the net and storage driver groups are
-# neither compiled into the kernel nor registered.
-# Lane 1: net + storage tables only (design §5.2).
+# neither compiled into the kernel nor registered, and every
+# wireless family leaves its module-carried ids unclaimed
+# (partial remainders such as ath11k AHB stay built in; see
+# [drivers.wireless] in build/cargo-narf/src/dev/configs.rs).
 
 [drivers.net]
 aqc1xx = "n"
@@ -32,3 +34,13 @@ sdhci = "n"
 smartpqi = "n"
 vmd = "n"
 nvme = "n"
+
+[drivers.wireless]
+ath9k = "n"
+ath10k = "n"
+ath11k = "n"
+brcm = "n"
+iwlwifi = "n"
+mt76 = "n"
+rtl = "n"
+rtw = "n"

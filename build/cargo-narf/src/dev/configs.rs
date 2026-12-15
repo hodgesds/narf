@@ -38,10 +38,35 @@
 //! per-driver features of `narf-drivers-net`, `[drivers.storage]`
 //! is the 7 per-driver features of `narf-drivers-storage` PLUS the
 //! special key `nvme`, which maps to the standalone dual-build
-//! crate `drivers/nvme` (not a facade feature). `[drivers.gpu]`
-//! is valid from lane 2 only; wireless/usb/fs/etc. have no valid
-//! keys yet. An unknown table or key is a hard error. Values are
-//! the exact lowercase strings `"y"` / `"n"` / `"m"`.
+//! crate `drivers/nvme` (not a facade feature), `[drivers.accel]`
+//! is `intel_npu`, and `[drivers.platform]` is the dual-build
+//! platform leaf crates `system76_kbd` / `thinkpad_led` under
+//! `drivers/platform/`. `[drivers.gpu]`
+//! is valid from lane 2 only; usb/fs/etc. have no valid keys yet.
+//! An unknown table or key is a hard error. Values are the exact
+//! lowercase strings `"y"` / `"n"` / `"m"`.
+//!
+//! `[drivers.wireless]` (#3944 lane 4) does not follow the
+//! net/storage shape: the wireless facade has no per-driver
+//! features and frame depends on it unconditionally, so a wireless
+//! key cannot drop code from the kernel. What it selects is id
+//! ownership, through the facade's existing `*-module-only`
+//! features (the `intel_npu` precedent): `"y"` registers the
+//! family built in (no feature emitted — today's composition);
+//! `"m"` emits the family's `*-module-only` feature so the
+//! built-in driver leaves the module-carried ids unclaimed, and
+//! records the family crate in the module set; `"n"` emits the
+//! same unclaim feature without staging a `.ko`. Partial
+//! remainders stay built in under both `"m"` and `"n"`, exactly
+//! as their module-only features already define: ath11k AHB/DT,
+//! brcm CYW43439 SDIO, iwlwifi's built-in-only generations, and
+//! for `rtw` the whole PCIe side (rtw88 PCIe + rtw89) — the
+//! `rtw` `.ko` carries only the RTL8821CU/8822BU USB datapath
+//! today, its PCIe ids are registration-only (`-ENOSYS`), so
+//! `rtw = "m"` is a USB-module selection, never a PCIe one.
+//! `ath12k` has no key: it is an admission-refuse stub and
+//! whether it becomes a real driver is an open scope call
+//! (#3944), so this table does not prejudge it.
 //!
 //! Unspecified key defaults to `"y"`: a config states what it
 //! changes and pins, and can never silently exclude a driver it
@@ -162,6 +187,32 @@ pub const STORAGE_KEYS: &[&str] = &[
 /// lid/buttons leaf (`acpi_input`, #3947) gets its key when that
 /// crate lands — a key is never invented ahead of the crate.
 pub const PLATFORM_KEYS: &[&str] = &["system76_kbd", "thinkpad_led"];
+/// Per-driver keys of `[drivers.wireless]`: the dual-build Wi-Fi
+/// family crates under `drivers/wireless/` whose `.ko` carries a
+/// real datapath for at least the ids its facade `*-module-only`
+/// feature unclaims (see the module docs for the partial
+/// remainders). `ath12k` is deliberately absent (admission-refuse
+/// stub, scope call owed, #3944).
+pub const WIRELESS_KEYS: &[&str] = &[
+    "ath9k", "ath10k", "ath11k", "brcm", "iwlwifi", "mt76", "rtl", "rtw",
+];
+
+/// The `narf-drivers-wireless` facade feature that leaves a
+/// wireless family's module-carried ids unclaimed built in.
+/// Emitted for both `"m"` and `"n"`; `"y"` emits nothing.
+pub fn wireless_module_only_feature(key: &str) -> Option<&'static str> {
+    Some(match key {
+        "ath9k" => "ath9k-module-only",
+        "ath10k" => "ath10k-module-only",
+        "ath11k" => "ath11k-module-only",
+        "brcm" => "brcmfmac-module-only",
+        "iwlwifi" => "iwlwifi-module-only",
+        "mt76" => "mt76-module-only",
+        "rtl" => "rtl-module-only",
+        "rtw" => "rtw88-module-only",
+        _ => return None,
+    })
+}
 
 /// Key → module-crate census, grounded at the branch tip
 /// (`71a4d518`, rework lane M1): `(group, key, cargo package)`
@@ -170,7 +221,8 @@ pub const PLATFORM_KEYS: &[&str] = &["system76_kbd", "thinkpad_led"];
 /// brings the device up (BAR/DMA, rings, netif/block publish)
 /// instead of returning `-ENOSYS`.
 ///
-/// Valid `"m"` keys (18 of 26):
+/// Valid `"m"` keys (29 of 37: 14 net + 4 storage + `intel_npu`
+/// + 2 platform + 8 wireless):
 /// * net `aqc1xx` — full Linux-ported Atlantic driver over the
 ///   module backend (`aq_pci_probe`, rings, 1 ms poller).
 /// * net `atheros` — atl1c (AR813x/AR815x) bring-up over the KABI
@@ -217,6 +269,21 @@ pub const PLATFORM_KEYS: &[&str] = &["system76_kbd", "thinkpad_led"];
 /// * storage `sdhci` — polled SDHCI host (#3944 lane 3): SD
 ///   identification + CMD17/CMD24 PIO, publishes `sd<N>`; eMMC
 ///   stays built-in only.
+/// * accel `intel_npu` — loadable Intel NPU driver (x86_64).
+/// * platform `system76_kbd` / `thinkpad_led` — the dual-build
+///   platform leaf crates under `drivers/platform/`; a non-`"y"`
+///   `thinkpad_led` suppresses its built-in initcall, and
+///   `system76_kbd`'s LED is module-only by design (only `"m"`
+///   stages the `.ko` that publishes it).
+/// * wireless `ath9k`/`ath10k`/`ath11k`/`brcm`/`iwlwifi`/`mt76`/
+///   `rtl` — the same family driver in the `.ko` over the netif
+///   bridge + `WIFI` host (ath11k WCN6855 PCIe, brcmfmac PCIe;
+///   AHB/DT and SDIO remainders stay built in).
+/// * wireless `rtw` — RTL8821CU/8822BU USB datapath only; the
+///   rtw88/rtw89 PCIe ids in the `.ko` are registration-only
+///   (`-ENOSYS`) and PCIe stays built in (partial remainder, the
+///   ixgbe precedent). Promoting this row to a PCIe selection
+///   requires the PCIe datapath in the `.ko` first (#3944).
 ///
 /// NOT valid `"m"` (8 keys): every other net key (`bnxt`, `cxgb4`,
 /// `enic`, `genet`) and the RAID-HBA storage keys (`megaraid`,
@@ -270,6 +337,14 @@ pub const MODULE_CRATES: &[(&str, &str, &str)] = &[
         "thinkpad_led",
         "narf-drivers-platform-thinkpad-led",
     ),
+    ("wireless", "ath9k", "narf-drivers-wireless-ath9k"),
+    ("wireless", "ath10k", "narf-drivers-wireless-ath10k"),
+    ("wireless", "ath11k", "narf-drivers-wireless-ath11k"),
+    ("wireless", "brcm", "narf-drivers-wireless-brcm"),
+    ("wireless", "iwlwifi", "narf-drivers-wireless-iwlwifi"),
+    ("wireless", "mt76", "narf-drivers-wireless-mt76"),
+    ("wireless", "rtl", "narf-drivers-wireless-rtl"),
+    ("wireless", "rtw", "narf-drivers-wireless-rtw"),
 ];
 
 /// One `"m"` key's module-crate identity: what the build wiring
@@ -341,6 +416,8 @@ pub struct DriverConfig {
     pub accel: BTreeMap<&'static str, Selection>,
     /// `[drivers.platform]`, one entry per key in [`PLATFORM_KEYS`].
     pub platform: BTreeMap<&'static str, Selection>,
+    /// `[drivers.wireless]`, one entry per key in [`WIRELESS_KEYS`].
+    pub wireless: BTreeMap<&'static str, Selection>,
 }
 
 impl DriverConfig {
@@ -353,6 +430,7 @@ impl DriverConfig {
             storage: STORAGE_KEYS.iter().map(|k| (*k, Selection::Yes)).collect(),
             accel: BTreeMap::from([("intel_npu", Selection::Yes)]),
             platform: PLATFORM_KEYS.iter().map(|k| (*k, Selection::Yes)).collect(),
+            wireless: WIRELESS_KEYS.iter().map(|k| (*k, Selection::Yes)).collect(),
         }
     }
 }
@@ -449,6 +527,7 @@ pub fn parse(text: &str, file: &Path) -> Result<DriverConfig> {
                 "storage" => (STORAGE_KEYS, &mut config.storage),
                 "accel" => (&["intel_npu"], &mut config.accel),
                 "platform" => (PLATFORM_KEYS, &mut config.platform),
+                "wireless" => (WIRELESS_KEYS, &mut config.wireless),
                 "gpu" => {
                     bail!(
                         "unknown table in {}: [drivers.gpu] has no selection surface yet — \
@@ -584,6 +663,7 @@ pub fn translate(config: DriverConfig, source: PathBuf) -> Result<ResolvedConfig
         ("storage", &config.storage),
         ("accel", &config.accel),
         ("platform", &config.platform),
+        ("wireless", &config.wireless),
     ] {
         for (key, selection) in keys {
             if *selection != Selection::Module {
@@ -651,6 +731,19 @@ pub fn translate(config: DriverConfig, source: PathBuf) -> Result<ResolvedConfig
     // needs no suppression: its LED is module-only already.
     if config.platform["thinkpad_led"] != Selection::Yes {
         features.push("thinkpad-led-module-only".to_string());
+    }
+    // Wireless: `"y"` is today's composition (no feature); `"m"`
+    // and `"n"` both unclaim the module-carried ids built in via
+    // the facade's `*-module-only` feature — `"m"` additionally
+    // recorded the crate in the module set above. Partial
+    // remainders (ath11k AHB, brcm SDIO, rtw PCIe) stay built in
+    // either way; see the module docs.
+    for (key, selection) in &config.wireless {
+        if *selection != Selection::Yes {
+            let feature = wireless_module_only_feature(key)
+                .expect("every WIRELESS_KEYS key has a module-only feature");
+            features.push(format!("narf-drivers-wireless/{feature}"));
+        }
     }
     Ok(ResolvedConfig {
         no_default_features: true,
@@ -787,9 +880,76 @@ mod tests {
         let root = workspace_root();
         let resolved = resolve("minimal", &root).expect("configs/minimal.toml resolves");
         assert!(resolved.no_default_features);
-        assert_eq!(resolved.features, vec!["user-task-smp".to_string()]);
+        // Core plus every wireless family's unclaim feature: the
+        // wireless facade is always compiled in, so "n" there is
+        // id-unclaim, not code exclusion (module docs).
+        let mut expected = vec!["user-task-smp".to_string()];
+        let mut wireless: Vec<&str> = WIRELESS_KEYS.to_vec();
+        wireless.sort_unstable();
+        expected.extend(wireless.iter().map(|key| {
+            format!(
+                "narf-drivers-wireless/{}",
+                wireless_module_only_feature(key).expect("wireless key feature")
+            )
+        }));
+        assert_eq!(resolved.features, expected);
         assert!(resolved.modules.is_empty(), "minimal has no \"m\" keys");
         assert_eq!(resolved.source, root.join("configs/minimal.toml"));
+    }
+
+    #[test]
+    fn wireless_selection_unclaims_and_stages() {
+        // "m": module set + unclaim feature. "n": unclaim only.
+        // "y" (and unspecified): neither.
+        let resolved = resolve_text("[drivers.wireless]\nath11k = \"m\"\nrtw = \"n\"\n")
+            .expect("wireless m/n resolves");
+        assert_eq!(
+            resolved.modules,
+            vec![ModuleSelection {
+                group: "wireless",
+                key: "ath11k",
+                package: "narf-drivers-wireless-ath11k",
+            }]
+        );
+        for feature in [
+            "narf-drivers-wireless/ath11k-module-only",
+            "narf-drivers-wireless/rtw88-module-only",
+        ] {
+            assert!(
+                resolved.features.contains(&feature.to_string()),
+                "missing {feature}: {:?}",
+                resolved.features
+            );
+        }
+        assert!(
+            !resolved
+                .features
+                .iter()
+                .any(|f| f.contains("mt76-module-only")),
+            "unspecified wireless keys default to \"y\": {:?}",
+            resolved.features
+        );
+        // Every wireless key is a valid "m" (real datapath for the
+        // ids its unclaim feature covers; rtw is USB-only with a
+        // PCIe built-in remainder).
+        for key in WIRELESS_KEYS {
+            let resolved = resolve_text(&format!("[drivers.wireless]\n{key} = \"m\"\n"))
+                .expect("wireless \"m\" resolves");
+            assert_eq!(resolved.modules.len(), 1, "key {key:?}");
+            assert_eq!(resolved.modules[0].group, "wireless");
+        }
+        // ath12k has no key until its scope call lands (#3944):
+        // naming it is an unknown-key hard error, never a silent
+        // admission-refuse selection.
+        let err = load_file(&write_temp(
+            "[drivers.wireless]\nath12k = \"m\"\n",
+            "ath12k-key",
+        ))
+        .expect_err("ath12k must not be a wireless key yet");
+        assert!(
+            err.to_string().contains("ath12k"),
+            "error names the key: {err}"
+        );
     }
 
     #[test]
@@ -816,6 +976,14 @@ mod tests {
             assert_eq!(
                 storage_keys, expected_keys,
                 "preset {name} is missing storage keys"
+            );
+            let wireless_keys: std::collections::BTreeSet<_> =
+                config.wireless.keys().copied().collect();
+            let expected_wireless: std::collections::BTreeSet<_> =
+                WIRELESS_KEYS.iter().copied().collect();
+            assert_eq!(
+                wireless_keys, expected_wireless,
+                "preset {name} is missing wireless keys"
             );
         }
         assert!(available_presets(&root).contains(&"all".to_string()));
@@ -1177,6 +1345,35 @@ mod tests {
             nvme.contains("default = [\"builtin\"]"),
             "nvme is the dual-build crate"
         );
+        // Wireless keys are grounded in the facade's
+        // `*-module-only` features plus a dual-build family crate
+        // per key (the translator's MODULE_CRATES package).
+        let wireless = std::fs::read_to_string(root.join("drivers/wireless/Cargo.toml"))
+            .expect("read wireless facade manifest");
+        for key in WIRELESS_KEYS {
+            let feature = wireless_module_only_feature(key).expect("wireless key feature");
+            assert!(
+                wireless.contains(&format!("{feature} = []")),
+                "wireless key {key:?} has no {feature} feature in drivers/wireless/Cargo.toml"
+            );
+            let manifest =
+                std::fs::read_to_string(root.join(format!("drivers/wireless/{key}/Cargo.toml")))
+                    .expect("read wireless family manifest");
+            let package = MODULE_CRATES
+                .iter()
+                .find(|(group, k, _)| *group == "wireless" && k == key)
+                .map(|(_, _, package)| *package)
+                .expect("wireless key has a MODULE_CRATES row");
+            assert!(
+                manifest.contains(&format!("name         = \"{package}\""))
+                    || manifest.contains(&format!("name = \"{package}\"")),
+                "wireless key {key:?} manifest does not name package {package:?}"
+            );
+            assert!(
+                manifest.contains("module = ["),
+                "wireless key {key:?} crate has no module feature"
+            );
+        }
     }
 
     #[test]
@@ -1293,6 +1490,7 @@ mod tests {
             ("storage", key) => format!("drivers/storage/{key}"),
             ("platform", "system76_kbd") => "drivers/platform/system76_kbd".to_string(),
             ("platform", "thinkpad_led") => "drivers/platform/thinkpad_led".to_string(),
+            ("wireless", key) => format!("drivers/wireless/{key}"),
             (group, key) => panic!("no manifest mapping for {group}/{key}"),
         }
     }
@@ -1346,6 +1544,12 @@ mod tests {
                 Selection::Yes
             };
             assert_eq!(*selection, expected, "storage key {key:?} selection");
+        }
+        // Wireless stays built in for the release; its .ko set is
+        // staged explicitly by release.yml (keyless list), so a
+        // wireless "m" here would double-stage.
+        for (key, selection) in &config.wireless {
+            assert_eq!(*selection, Selection::Yes, "wireless key {key:?} selection");
         }
 
         let resolved = resolve("release", &root).expect("configs/release.toml resolves");
@@ -1405,6 +1609,11 @@ mod tests {
                     key: "nvme",
                     package: "narf-drivers-nvme",
                 },
+                ModuleSelection {
+                    group: "platform",
+                    key: "thinkpad_led",
+                    package: "narf-drivers-platform-thinkpad-led",
+                },
             ]
         );
         let removed = [
@@ -1419,10 +1628,11 @@ mod tests {
             "narf-drivers-net/vmxnet3",
             "drivers-nvme",
         ];
-        let expected: Vec<String> = all_features()
+        let mut expected: Vec<String> = all_features()
             .into_iter()
             .filter(|f| !removed.contains(&f.as_str()))
             .collect();
+        expected.push("thinkpad-led-module-only".to_string());
         assert_eq!(resolved.features, expected);
     }
 
@@ -1437,7 +1647,7 @@ mod tests {
         let plan = composition::load(&root, Some(&manifest), &[], &config_modules, true)
             .expect("load release module composition");
 
-        assert_eq!(plan.modules().count(), 13);
+        assert_eq!(plan.modules().count(), 14);
         assert!(plan.modules().all(|component| component.autoload));
         assert_eq!(
             composition::boot_arguments(&plan),
@@ -1454,7 +1664,8 @@ mod tests {
                 "lib/modules/narf_drivers_net_mlx4.ko,",
                 "lib/modules/narf_drivers_net_rtl8139.ko,",
                 "lib/modules/narf_drivers_net_vmxnet3.ko,",
-                "lib/modules/narf_drivers_nvme.ko"
+                "lib/modules/narf_drivers_nvme.ko,",
+                "lib/modules/narf_drivers_platform_thinkpad_led.ko"
             )]
         );
     }
@@ -1501,12 +1712,22 @@ mod tests {
         let root = workspace_root();
         let text = std::fs::read_to_string(root.join(".github/workflows/release.yml"))
             .expect("read .github/workflows/release.yml");
+        // Wireless rows are the one overlap: they are valid config
+        // "m" keys (#3944 lane 4) AND release keyless crates,
+        // because configs/release.toml keeps every wireless key
+        // "y" — the explicit list is their only release source.
+        // The exclusion assertions below therefore cover the
+        // non-wireless rows; if the release preset ever selects a
+        // wireless "m", that key must leave the keyless lists in
+        // the same change (double staging otherwise).
         let module_packages: Vec<&str> = MODULE_CRATES
             .iter()
+            .filter(|(group, _, _)| *group != "wireless")
             .map(|(_, _, package)| *package)
             .collect();
         let module_manifests: Vec<String> = MODULE_CRATES
             .iter()
+            .filter(|(group, _, _)| *group != "wireless")
             .map(|(group, key, _)| module_crate_manifest(group, key))
             .collect();
 
