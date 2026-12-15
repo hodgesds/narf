@@ -20,8 +20,10 @@
 //!   `psmouse-base.c`): the space-separated PNP IDs of the i8042
 //!   AUX port device — the touchpad's own PNP ID plus the port's
 //!   (`"PNP: LEN0033 PNP0f13"`). NARF builds the same string from
-//!   the ACPI namespace: the `_HID` + `_CID` of the device whose
-//!   `_HID` is `PNP0F13` (see `i8042_mouse`'s provider).
+//!   the ACPI namespace: the PnP IDs (`_HID`, then `_CID`) of the
+//!   device the i8042 AUX driver binds — any of its IDs in Linux's
+//!   `pnp_aux_devids`, usually `PNP0F13` as the `_CID` (see
+//!   `i8042_mouse`'s provider).
 //! * the DMI system strings (`dmi_check_system` in `dmi_scan.c`):
 //!   the SMBIOS Type 1 manufacturer / product name / version.
 //!

@@ -47,8 +47,17 @@ pub struct PnpDevice {
     pub irq: Option<u8>,
 }
 
-/// Find every device whose `_HID` equals `hid` and decode its `_CRS`
-/// into I/O base + IRQ.
+/// Find every PnP device that carries `id` among its PnP IDs (its
+/// `_HID` or any `_CID`) and decode its `_CRS` into I/O base + IRQ.
+///
+/// Linux binds PnP drivers through `pnpacpi`, which gives each ACPI
+/// device the list of its PnP-shaped IDs (`_HID` first, then every
+/// `_CID`) and matches a driver's table against all of them
+/// (`drivers/pnp/driver.c` `compare_pnp_id`). Firmware routinely
+/// puts the standard class ID in `_CID` behind a vendor `_HID` — a
+/// ThinkPad's PS/2 TrackPoint is `_HID` `LEN0068`, `_CID`
+/// `PNP0F13` — so a `_HID`-only match misses those devices. The
+/// comparison follows [`compare_pnp_id`].
 ///
 /// Devices whose `_STA` reports not-present (present bit 0 clear)
 /// are skipped, as are devices without an I/O base in `_CRS` — no
@@ -63,25 +72,79 @@ pub struct PnpDevice {
 /// IRQ decoding: for a small `Irq` descriptor the lowest set bit of
 /// the mask wins; for `ExtendedIrq` the first GSI that fits in a
 /// `u8` wins.
-pub fn pnp_devices(hid: &str) -> Vec<PnpDevice> {
+pub fn pnp_devices(id: &str) -> Vec<PnpDevice> {
     let mut out = Vec::new();
-    for dev in crate::find_all_devices_by_hid(hid) {
-        if !device_present(&dev.path) {
+    for path in crate::list_all_device_paths() {
+        if !pnp_ids(&path).iter().any(|own| compare_pnp_id(own, id)) {
             continue;
         }
-        let Ok(items) = crate::prt_crs::evaluate_crs_for(&dev.path) else {
+        if !device_present(&path) {
+            continue;
+        }
+        let Ok(items) = crate::prt_crs::evaluate_crs_for(&path) else {
             continue;
         };
         let Some(io_base) = io_base_of(&items) else {
             continue;
         };
         out.push(PnpDevice {
-            path: dev.path,
+            path,
             io_base: Some(io_base),
             irq: irq_of(&items),
         });
     }
     out
+}
+
+/// The device's PnP ID list, as Linux `pnpacpi_add_device` builds
+/// it: every `_HID` / `_CID` entry that is shaped like a PnP ID
+/// ([`is_pnp_id`]), `_HID` first, duplicates dropped. Empty when the
+/// device has no PnP-shaped ID (`ACPI0003`, `LNXPWRBN`, `INTC1055`
+/// and other ACPI-only IDs never become PnP devices in Linux).
+pub fn pnp_ids(device_path: &str) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    let hid = crate::device_hid(device_path);
+    for id in hid.into_iter().chain(crate::device_cids(device_path)) {
+        if is_pnp_id(&id) && !out.contains(&id) {
+            out.push(id);
+        }
+    }
+    out
+}
+
+/// Linux `ispnpidacpi` (`drivers/pnp/pnpacpi/core.c`): three
+/// uppercase letters followed by four uppercase hex digits.
+pub fn is_pnp_id(id: &str) -> bool {
+    let b = id.as_bytes();
+    b.len() == 7
+        && b[..3].iter().all(u8::is_ascii_uppercase)
+        && b[3..]
+            .iter()
+            .all(|c| c.is_ascii_digit() || (b'A'..=b'F').contains(c))
+}
+
+/// Linux `compare_pnp_id` (`drivers/pnp/driver.c`): `dev_id` (one of
+/// a device's PnP IDs) matches the driver-table ID `want` when both
+/// are 7 characters, the 3-letter vendor prefix is byte-equal, and
+/// each of the 4 product digits is equal ignoring ASCII case or is
+/// an `X` wildcard on either side. `ANYDEVS` matches everything.
+/// Driver tables are written in mixed case (`"PNP0f13"`), which is
+/// why the product half compares case-insensitively.
+pub fn compare_pnp_id(dev_id: &str, want: &str) -> bool {
+    let (a, b) = (dev_id.as_bytes(), want.as_bytes());
+    if b.len() != 7 {
+        return false;
+    }
+    if b == b"ANYDEVS" {
+        return true;
+    }
+    if a.len() != 7 || a[..3] != b[..3] {
+        return false;
+    }
+    a[3..]
+        .iter()
+        .zip(&b[3..])
+        .all(|(x, y)| *x == b'X' || *y == b'X' || x.eq_ignore_ascii_case(y))
 }
 
 /// Whether the device at `device_path` is present per `_STA`
@@ -399,3 +462,89 @@ fn smoke_pnp_devices_honors_sta() -> TestResult {
     TestResult::Pass
 }
 kernel_test_in!("aml/pnp", smoke_pnp_devices_honors_sta);
+
+/// `Name(_CID, <EISA integer>)`.
+fn cid_name_eisa(eisa: u32) -> Vec<u8> {
+    let mut v = alloc::vec![0x08, b'_', b'C', b'I', b'D', 0x0C];
+    v.extend_from_slice(&eisa.to_le_bytes());
+    v
+}
+
+/// A vendor `_HID` with the class ID in `_CID` is found by the class
+/// ID, exactly as Linux's pnpacpi + `compare_pnp_id` binds it: UART1
+/// is `_HID` "ABC0123" with `_CID` PNP0501; MOU0 is a ThinkPad-style
+/// `_HID` LEN0068 with `_CID` PNP0F13. A `_CID`-only match does not
+/// leak to other IDs, and an ACPI-only `_HID` is not a PnP device.
+fn smoke_pnp_devices_match_cid() -> TestResult {
+    let mut body = Vec::new();
+    let mut uart = hid_name_string("ABC0123");
+    uart.extend_from_slice(&cid_name_eisa(0x0105_D041)); // PNP0501
+    uart.extend_from_slice(&crs_name(&com_resources(0x3E8, 0x0010)));
+    body.extend_from_slice(&device(b"UAR1", &uart));
+    let mut mou = hid_name_eisa(0x6800_AE30); // LEN0068
+    mou.extend_from_slice(&cid_name_eisa(0x130F_D041)); // PNP0F13
+    mou.extend_from_slice(&crs_name(&com_resources(0x0060, 0x1000)));
+    body.extend_from_slice(&device(b"MOU0", &mou));
+    let mut acpi_only = hid_name_string("ACPI0003");
+    acpi_only.extend_from_slice(&crs_name(&com_resources(0x02E0, 0x0008)));
+    body.extend_from_slice(&device(b"ADP1", &acpi_only));
+
+    crate::__reset_for_test();
+    if crate::__parse_body_for_test(&body, "\\").is_err() {
+        return TestResult::Fail("pnp: fake _CID namespace parse failed");
+    }
+    let uarts = pnp_devices("PNP0501");
+    if uarts.len() != 1 || uarts[0].path != "\\UAR1" || uarts[0].io_base != Some(0x3E8) {
+        return TestResult::Fail("pnp: _CID PNP0501 device not found");
+    }
+    if !pnp_devices("ABC0123").iter().any(|d| d.path == "\\UAR1") {
+        return TestResult::Fail("pnp: device not found by its own _HID");
+    }
+    // Driver tables spell IDs in mixed case ("PNP0f13").
+    let mice = pnp_devices("PNP0f13");
+    if mice.len() != 1 || mice[0].path != "\\MOU0" {
+        return TestResult::Fail("pnp: _CID PNP0F13 device not found");
+    }
+    if pnp_ids("\\MOU0") != ["LEN0068", "PNP0F13"] {
+        return TestResult::Fail("pnp: id list must be _HID then _CID");
+    }
+    if !pnp_ids("\\ADP1").is_empty() || !pnp_devices("ACPI0003").is_empty() {
+        return TestResult::Fail("pnp: ACPI-only _HID must not be a PnP device");
+    }
+    TestResult::Pass
+}
+kernel_test_in!("aml/pnp", smoke_pnp_devices_match_cid);
+
+/// `compare_pnp_id` / `is_pnp_id` follow Linux byte for byte.
+fn smoke_pnp_compare_id_matches_linux() -> TestResult {
+    let cases: [(&str, &str, bool); 8] = [
+        ("PNP0F13", "PNP0f13", true),  // product digits ignore case
+        ("PNP0F13", "pnp0F13", false), // vendor prefix is exact
+        ("PNP0F13", "PNP0F1X", true),  // X wildcard in the table
+        ("PNP0F1X", "PNP0F13", true),  // X wildcard on the device
+        ("PNP0F13", "PNP0F12", false),
+        ("PNP0F13", "ANYDEVS", true),
+        ("PNP0F13", "PNP0F1", false), // table ids are 7 chars
+        ("PNP0F1", "PNP0F13", false),
+    ];
+    for (dev, want, expect) in cases {
+        if compare_pnp_id(dev, want) != expect {
+            return TestResult::Fail("pnp: compare_pnp_id diverges from Linux");
+        }
+    }
+    let ids: [(&str, bool); 6] = [
+        ("PNP0501", true),
+        ("LEN0068", true),
+        ("ACPI0003", false), // 8 chars
+        ("INT33A1", true),
+        ("PNP0f13", false), // lowercase hex is not a firmware PnP ID
+        ("LNXPWRB", false), // 'R', 'B' are not hex
+    ];
+    for (id, expect) in ids {
+        if is_pnp_id(id) != expect {
+            return TestResult::Fail("pnp: is_pnp_id diverges from Linux ispnpidacpi");
+        }
+    }
+    TestResult::Pass
+}
+kernel_test_in!("aml/pnp", smoke_pnp_compare_id_matches_linux);
