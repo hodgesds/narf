@@ -2,8 +2,8 @@
 
 Audit scope: NARF's cgroup-v2 unified hierarchy, core control files,
 controller registration and delegation, membership hooks, cgroup namespaces,
-procfs projections, and the pids, misc, memory, CPU, cpuset, I/O, and PSI
-surfaces. Cgroup-v1 is intentionally out of scope.
+procfs projections, and the pids, misc, memory, hugetlb, CPU, cpuset, I/O,
+and PSI surfaces. Cgroup-v1 is intentionally out of scope.
 
 The implementation was compared against the local Linux tree at
 `/usr/src/linux`, commit `9bd577abc6fcf9c07995705220487f743e074de0`
@@ -50,6 +50,7 @@ The audit followed both the VFS surface and the task/accounting paths:
 | Local statistics | Current Linux exposes `cgroup.stat.local` and `cpu.stat.local` | Both files are present at the correct levels; unsupported freezer/throttle duration counters report honest zeroes. |
 | PIDs | current, peak, max, hierarchical events, and local events | The complete file set is visible; limits veto placement and counters/peaks update across active ancestors. |
 | Misc | current, peak, max, root capacity, events, and local events enumerate registered resources | The complete file set and root placement are present, including zero/max rows for registered resources. |
+| HugeTLB | Per-size `max`, `rsvd.max`, `current`, `rsvd.current`, `events`, `events.local`, and `numa_stat`, none on root; limits are hierarchical and a limit below usage is busy | `cgroup-hugetlb` exposes the 2MB (and 1GB when that pool exists) file set on non-root cgroups. `MAP_HUGETLB` mappings charge the mapping task's cgroup and every ancestor; a refused charge fails the mmap with `ENOMEM` and bumps `max` events. Freeing the huge page uncharges the cgroup that was charged. |
 | CPU parser | Weight/nice, quota/period, burst, and idle values obey Linux ranges | Writes validate complete input atomically; weight and nice reach scheduler priority, while quota remains reporting-only. |
 | I/O parser/accounting | Default weight and per-device max records have strict syntax; statistics are hierarchical | Invalid prefixes and empty limit records are rejected; accounted block submits update `io.stat`. |
 | Cpuset v2 | Requested/effective CPU and memory masks; no v1 `memory_migrate` file | CPU affinity and future memory placement receive effective masks. The v1-only file was removed. |
@@ -80,6 +81,12 @@ conformance.
    descendant states. Partition-root and isolated-CPU scheduling semantics are
    also incomplete.
 
+6. **HugeTLB fault-time charging.** NARF populates `MAP_HUGETLB` mappings
+   at mmap time, so the fault and reservation counters are charged together
+   and an over-limit mapping fails `mmap` with `ENOMEM` instead of raising
+   `SIGBUS` on first touch. Charges are not migrated when a task moves to
+   another cgroup, matching Linux.
+
 ### Medium priority
 
 1. **Event hierarchy.** `pids.events.local` and `misc.events.local` exist, but
@@ -107,7 +114,8 @@ Kernel smokes cover core root/non-root placement, stable kernfs metadata,
 sync/async readdir agreement, ordered subtree-control writes, child-delegation
 dependencies, namespace-relative sibling paths, populated threaded-transition
 rejection, threaded kill rejection, PSI feature absence/presence, strict CPU
-and I/O parsing, cpuset v2 file shape, registered misc resource rendering, and
+and I/O parsing, cpuset v2 file shape, registered misc resource rendering, hugetlb file
+placement, limits, charging, events, and uncharge, and
 root controller-file placement. Existing smokes continue to cover membership,
 fork inheritance, limits, freeze/events polling, recursive kill, controller
 accounting, and procfs projections.

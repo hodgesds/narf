@@ -232,6 +232,7 @@ cgroup-cpu    = ["cgroup", "narf-filesystem/cgroup-cpu"]
 cgroup-cpuset = ["cgroup", "narf-filesystem/cgroup-cpuset"]
 cgroup-io     = ["cgroup", "narf-filesystem/cgroup-io"]
 cgroup-psi    = ["cgroup", "narf-filesystem/cgroup-psi"]
+cgroup-hugetlb = ["cgroup", "narf-filesystem/cgroup-hugetlb"]
 
 cgroup-all = [
     "cgroup-pids",
@@ -241,6 +242,7 @@ cgroup-all = [
     "cgroup-cpuset",
     "cgroup-io",
     "cgroup-psi",
+    "cgroup-hugetlb",
 ]
 
 # Default feature set. `user-task-smp` is on by default. It gates ONLY the

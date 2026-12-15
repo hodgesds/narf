@@ -906,6 +906,17 @@ pub(crate) fn sys_mmap(ctx: &mut dyn TrapContext) {
                 return;
             }
         };
+        // `hugetlb_reserve_pages` charges the reservation and the fault
+        // charges the page (`hugetlb_cgroup_charge_cgroup{,_rsvd}`); a
+        // `hugetlb.<size>.max` or `.rsvd.max` refusal fails the mapping, and
+        // the pages it consumed go back to the pool unreserved.
+        if !narf_memory::hugepage::charge_hugetlb_cgroup(&frames) {
+            for frame in frames {
+                narf_memory::hugepage::free_hugepage(frame);
+            }
+            ctx.set_return(errno_ret(ENOMEM));
+            return;
+        }
         for frame in &frames {
             // SAFETY: a newly allocated huge frame is exclusively owned and
             // reached through the kernel's direct mapping.

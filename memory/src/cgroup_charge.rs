@@ -315,3 +315,64 @@ pub fn __run_memcg_oom_for_test() -> usize {
 pub fn memcg_oom_requests() -> u64 {
     MEMCG_OOM_REQUESTS.load(Ordering::Relaxed)
 }
+
+// ── hugetlb controller charging (Linux `mm/hugetlb_cgroup.c`) ────────────
+//
+// Huge pages are not memcg-charged (Linux leaves them out of `memory.current`
+// unless the root carries `memory_hugetlb_accounting`, which NARF does not
+// accept). The cgroupfs `hugetlb` controller instead counts them per hstate.
+// Like a memcg page, a hugetlb page stays charged to the cgroup that took it,
+// not to whoever frees it: the controller records the charging chain against
+// the page's physical address, and the free path names only the address.
+
+/// `fn(pid, page_bytes, pages: &[(phys, node)]) -> bool`: charge every page in
+/// `pages` (all of one hstate, `page_bytes` each) to `pid`'s hugetlb cgroup
+/// chain, both the fault (`hugetlb.<size>.current`) and the reservation
+/// (`hugetlb.<size>.rsvd.current`) counter. All-or-nothing; `false` means a
+/// `max` or `rsvd.max` on the chain refused it and nothing was charged.
+static HUGETLB_CHARGE_HOOK: AtomicUsize = AtomicUsize::new(0);
+/// `fn(phys)`: uncharge the huge page at `phys` from the chain that charged
+/// it. A page that was never charged is ignored.
+static HUGETLB_UNCHARGE_HOOK: AtomicUsize = AtomicUsize::new(0);
+
+/// Install the hugetlb controller's charge hooks. Called once by the
+/// cgroupfs `hugetlb` controller, before any hugetlb cgroup can be charged.
+pub fn install_hugetlb_charge_hooks(
+    charge: fn(u64, u64, &[(u64, usize)]) -> bool,
+    uncharge: fn(u64),
+) {
+    HUGETLB_UNCHARGE_HOOK.store(uncharge as usize, Ordering::Release);
+    HUGETLB_CHARGE_HOOK.store(charge as usize, Ordering::Release);
+}
+
+/// Charge freshly allocated huge pages of `page_bytes` each to the current
+/// task's hugetlb cgroup. `true` when charged, or when nothing is attributable
+/// (no current task, no controller); `false` when a limit refused them.
+pub(crate) fn hugetlb_charge_current(page_bytes: u64, pages: &[(u64, usize)]) -> bool {
+    if pages.is_empty() {
+        return true;
+    }
+    let ptr = HUGETLB_CHARGE_HOOK.load(Ordering::Acquire);
+    if ptr == 0 {
+        return true;
+    }
+    let Some(pid) = current_charge_pid() else {
+        return true;
+    };
+    // SAFETY: only `install_hugetlb_charge_hooks` stores this word, from a
+    // `fn(u64, u64, &[(u64, usize)]) -> bool`; the round trip through `usize`
+    // preserves the function pointer.
+    let f: fn(u64, u64, &[(u64, usize)]) -> bool = unsafe { core::mem::transmute(ptr) };
+    f(pid, page_bytes, pages)
+}
+
+/// Uncharge the huge page at `phys` as it returns to the pool.
+pub(crate) fn hugetlb_uncharge(phys: u64) {
+    let ptr = HUGETLB_UNCHARGE_HOOK.load(Ordering::Acquire);
+    if ptr == 0 {
+        return;
+    }
+    // SAFETY: stored only by `install_hugetlb_charge_hooks` from a `fn(u64)`.
+    let f: fn(u64) = unsafe { core::mem::transmute(ptr) };
+    f(phys);
+}
