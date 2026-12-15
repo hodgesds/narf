@@ -14,6 +14,8 @@ path = "src/lib.rs"
 [dependencies]
 narf-driver-macros = { path = "../../driver-macros" }
 narf-drivers-storage-core = { path = "core" }
+# MTD core: no initcalls, so it is always built (like core).
+narf-drivers-storage-mtd  = { path = "mtd" }
 narf-drivers-storage-ahci     = { path = "ahci", optional = true }
 narf-drivers-storage-megaraid = { path = "megaraid", optional = true }
 narf-drivers-storage-mpt3sas  = { path = "mpt3sas", optional = true }
@@ -47,6 +49,7 @@ default = ["ahci", "megaraid", "mpt3sas", "rtsx", "sdhci", "smartpqi", "vmd"]
 # source-level consumers are rtsx's block_bridge / fixture tests and
 # sdhci's fixture tests, so propagate to both.
 kernel-test = [
+    "narf-drivers-storage-mtd/kernel-test",
     "narf-drivers-storage-rtsx?/kernel-test",
     "narf-drivers-storage-sdhci?/kernel-test",
 ]
