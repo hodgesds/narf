@@ -62,12 +62,14 @@
 //! Honest seams that remain, by design:
 //!
 //! - `KVM_CREATE_VCPU` constructs a real vendor backend
-//!   through the bridge (`narf_virt::backend::SvmBridge`,
-//!   seam 1/5): SVM pages/ASID allocated from the frame
-//!   allocator, bitmaps deny-all; a VMX-only host refuses
-//!   creation with `ENOSYS` and no backend with `ENODEV`,
-//!   rolling the vCPU back. The bridge owns the per-CPU
-//!   SVM enablement manager (HSAVE allocator over the frame
+//!   through the bridge for the vendor `select_backend`
+//!   picks (seam 1/5): on AMD `narf_virt::backend::SvmBridge`
+//!   (VMCB pages/ASID from the frame allocator, bitmaps
+//!   deny-all), on Intel `narf_virt::vmx_backend::VmxBridge`
+//!   (VMCS, EPT pages and VPID, plus a direct-map reader for
+//!   MMIO decode and PAE PDPTEs); no backend is `ENODEV`,
+//!   rolling the vCPU back. Each bridge owns its per-CPU
+//!   enablement manager (HSAVE or VMXON pages from the frame
 //!   allocator, lazy per CPU) and `KVM_RUN` checks the
 //!   backend out under a preemption pin, acquiring the
 //!   residency on the pinned CPU and releasing it at
@@ -257,12 +259,62 @@ impl narf_virt::backend::BridgePageSource for KernelPageSource {
     }
 }
 
+/// Direct-map reader for the VMX backend's guest-memory
+/// reads (MMIO instruction decode, PAE PDPTE load). VMX has
+/// no decode assist, so the backend reads guest RAM itself;
+/// the HPAs it asks for come from installed EPT leaves, i.e.
+/// pinned memslot pages, never VMM-chosen addresses.
+#[cfg(all(target_arch = "x86_64", not(test)))]
+#[derive(Debug)]
+struct DirectMapPhysRead;
+
+#[cfg(all(target_arch = "x86_64", not(test)))]
+impl narf_virt::vmx_backend::HostPhysRead for DirectMapPhysRead {
+    fn read_phys(&self, pa: u64, buf: &mut [u8]) -> bool {
+        if (pa & 0xfff) as usize + buf.len() > 4096 {
+            return false;
+        }
+        let src = narf_memory::PhysAddr::new(pa).kernel_ptr::<u8>();
+        // SAFETY: `pa..pa + len` stays inside one page (checked
+        // above) of a pinned memslot frame, which the direct
+        // map covers and the pin keeps allocated for the read.
+        unsafe { core::ptr::copy_nonoverlapping(src, buf.as_mut_ptr(), buf.len()) };
+        true
+    }
+}
+
+#[cfg(all(target_arch = "x86_64", not(test)))]
+static DIRECT_MAP_PHYS_READ: DirectMapPhysRead = DirectMapPhysRead;
+
 /// A backend checked out for one `KVM_RUN` dispatch. On
 /// arches with no backend the type is an uninhabited-by-
 /// construction stub: checkout answers `None` there and
 /// dispatch uses `NoBackend`, exactly as before.
 #[cfg(target_arch = "x86_64")]
-type CheckedOut = narf_virt::backend::CheckedOutBackend;
+#[derive(Debug)]
+// The SVM variant holds its backend inline, as before this
+// enum existed; boxing it would add a heap allocation to every
+// KVM_RUN. The VMX bridge already keeps its backend boxed.
+#[allow(clippy::large_enum_variant)]
+enum CheckedOut {
+    Svm(narf_virt::backend::CheckedOutBackend),
+    // Unit tests drive only the SVM fixture.
+    #[cfg_attr(test, allow(dead_code))]
+    Vmx(narf_virt::vmx_backend::CheckedOutVmxBackend),
+}
+#[cfg(target_arch = "x86_64")]
+impl VcpuBackend for CheckedOut {
+    fn run(
+        &mut self,
+        vcpu: &mut narf_virt::vcpu::Vcpu,
+        memslots: &narf_virt::memslot::MemslotRegistry,
+    ) -> KvmResult<narf_virt::vcpu::Exit> {
+        match self {
+            CheckedOut::Svm(backend) => backend.run(vcpu, memslots),
+            CheckedOut::Vmx(backend) => backend.run(vcpu, memslots),
+        }
+    }
+}
 #[cfg(not(target_arch = "x86_64"))]
 #[derive(Debug)]
 struct CheckedOut;
@@ -296,20 +348,35 @@ impl VcpuBackend for RefusedBackend {
 }
 
 /// The bridge behind the node. On x86_64 it owns one real
-/// `SvmRunBackend` per vCPU; other arches have no backend
-/// yet and creation is the honest `ENODEV` (the node is not
-/// visible there either).
+/// run backend per vCPU: `SvmRunBackend` through `inner` on
+/// AMD, `VmxRunBackend` through `vmx` on Intel (whichever
+/// vendor `select_backend` picks; a host has one). Other
+/// arches have no backend yet and creation is the honest
+/// `ENODEV` (the node is not visible there either).
 #[derive(Debug, Default)]
 struct KvmBridge {
     #[cfg(target_arch = "x86_64")]
     inner: Option<narf_virt::backend::SvmBridge<KernelPageSource>>,
+    #[cfg(target_arch = "x86_64")]
+    vmx: Option<narf_virt::vmx_backend::VmxBridge<KernelPageSource>>,
+    /// Host VMX capability MSRs, read once at the first
+    /// Intel vCPU (they do not change after boot).
+    #[cfg(all(target_arch = "x86_64", not(test)))]
+    vmx_host: Option<narf_virt::vmx_backend::VmxHostCaps>,
 }
 
 impl KvmBridge {
     fn create_vcpu(&mut self, vm: u32, vcpu: u32) -> KvmResult<()> {
         #[cfg(all(target_arch = "x86_64", not(test)))]
         {
-            use narf_arch::x86_64::{svm, vmx};
+            use narf_arch::x86_64::{kvm_backend::select_backend, svm, vmx};
+            let (svm_caps, vmx_caps) = (svm::caps(), vmx::caps());
+            if matches!(
+                select_backend(Some(&svm_caps), Some(&vmx_caps)),
+                Ok(c) if c.vendor == narf_arch::x86_64::kvm_backend::Vendor::Vmx
+            ) {
+                return self.create_vmx_vcpu(vm, vcpu, &vmx_caps);
+            }
             let bridge = self.inner.get_or_insert_with(|| {
                 // SAFETY: checkout/checkin run pinned to the
                 // named CPU in `dispatch_routed` (preemption
@@ -318,7 +385,7 @@ impl KvmBridge {
                 // owned for their whole life.
                 unsafe { narf_virt::backend::SvmBridge::new(KernelPageSource, KernelPageSource) }
             });
-            bridge.create_vcpu(vm, vcpu, Some(&svm::caps()), Some(&vmx::caps()))
+            bridge.create_vcpu(vm, vcpu, Some(&svm_caps), Some(&vmx_caps))
         }
         #[cfg(all(target_arch = "x86_64", test))]
         {
@@ -359,9 +426,48 @@ impl KvmBridge {
         }
     }
 
+    /// Intel half of `create_vcpu`: construct a
+    /// `VmxRunBackend` through the VMX bridge, which owns
+    /// the VPID space and the per-CPU VMXON records.
+    #[cfg(all(target_arch = "x86_64", not(test)))]
+    fn create_vmx_vcpu(
+        &mut self,
+        vm: u32,
+        vcpu: u32,
+        vmx_caps: &narf_arch::x86_64::vmx::VmxCaps,
+    ) -> KvmResult<()> {
+        use narf_virt::vmx_backend::{VmxBridge, VmxHostCaps};
+        // SAFETY: CPL 0, and selection just found VMX
+        // supported (CPUID.1:ECX.VMX), which is what makes the
+        // IA32_VMX_* capability MSRs readable (SDM Vol. 3
+        // Appendix A.1). The IA32_FEATURE_CONTROL lock gates
+        // VMXON, which the per-CPU enable sequence handles.
+        let host = *self
+            .vmx_host
+            .get_or_insert_with(|| unsafe { VmxHostCaps::read() });
+        let bridge = self.vmx.get_or_insert_with(|| {
+            // SAFETY: as for `SvmBridge::new` above:
+            // checkout/checkin are pinned to the named CPU in
+            // `dispatch_routed`, page-source blocks are pinned
+            // frame-allocator pages owned for their life, and
+            // the direct-map reader only reads pinned memslot
+            // pages the EPT leaves name.
+            let mut bridge = unsafe { VmxBridge::new(KernelPageSource, KernelPageSource) };
+            // SAFETY: the direct-map reader reads only the
+            // pinned memslot pages that EPT leaves name.
+            unsafe { bridge.set_phys_reader(&DIRECT_MAP_PHYS_READ) };
+            bridge
+        });
+        bridge.create_vcpu(vm, vcpu, None, Some(vmx_caps), &host)
+    }
+
     fn remove_vcpu(&mut self, vm: u32, vcpu: u32) {
         #[cfg(target_arch = "x86_64")]
         if let Some(bridge) = &mut self.inner {
+            bridge.remove_vcpu(vm, vcpu);
+        }
+        #[cfg(target_arch = "x86_64")]
+        if let Some(bridge) = &mut self.vmx {
             bridge.remove_vcpu(vm, vcpu);
         }
         #[cfg(not(target_arch = "x86_64"))]
@@ -371,6 +477,10 @@ impl KvmBridge {
     fn remove_vm(&mut self, vm: u32) {
         #[cfg(target_arch = "x86_64")]
         if let Some(bridge) = &mut self.inner {
+            bridge.remove_vm(vm);
+        }
+        #[cfg(target_arch = "x86_64")]
+        if let Some(bridge) = &mut self.vmx {
             bridge.remove_vm(vm);
         }
         #[cfg(not(target_arch = "x86_64"))]
@@ -387,9 +497,16 @@ impl KvmBridge {
     fn checkout_run(&mut self, vm: u32, vcpu: u32, cpu: u32) -> KvmResult<Option<CheckedOut>> {
         #[cfg(all(target_arch = "x86_64", not(test)))]
         {
-            use narf_arch::x86_64::svm;
+            use narf_arch::x86_64::{svm, vmx};
+            if let Some(bridge) = self.vmx.as_mut().filter(|b| b.contains(vm, vcpu)) {
+                return bridge
+                    .checkout_run(vm, vcpu, cpu, &vmx::caps())
+                    .map(|b| Some(CheckedOut::Vmx(b)));
+            }
             match self.inner.as_mut() {
-                Some(bridge) => bridge.checkout_run(vm, vcpu, cpu, &svm::caps()).map(Some),
+                Some(bridge) => bridge
+                    .checkout_run(vm, vcpu, cpu, &svm::caps())
+                    .map(|b| Some(CheckedOut::Svm(b))),
                 None => Err(Errno::Enosys),
             }
         }
@@ -405,7 +522,9 @@ impl KvmBridge {
                 ..Default::default()
             };
             match self.inner.as_mut() {
-                Some(bridge) => bridge.checkout_run(vm, vcpu, cpu, &caps).map(Some),
+                Some(bridge) => bridge
+                    .checkout_run(vm, vcpu, cpu, &caps)
+                    .map(|b| Some(CheckedOut::Svm(b))),
                 None => Err(Errno::Enosys),
             }
         }
@@ -417,14 +536,23 @@ impl KvmBridge {
     }
 
     fn checkin_run(&mut self, checked: CheckedOut) {
+        // A checkin error is a bridge bug (residency release
+        // on the checkout CPU cannot fail in production); the
+        // backend is back in the entry or retired either way,
+        // so there is no errno left to report to the VMM after
+        // dispatch.
         #[cfg(target_arch = "x86_64")]
-        if let Some(bridge) = &mut self.inner {
-            // A checkin error is a bridge bug (residency
-            // release on the checkout CPU cannot fail in
-            // production); the backend is back in the entry
-            // or retired either way, so there is no errno
-            // left to report to the VMM after dispatch.
-            let _ = bridge.checkin_run(checked);
+        match checked {
+            CheckedOut::Svm(checked) => {
+                if let Some(bridge) = &mut self.inner {
+                    let _ = bridge.checkin_run(checked);
+                }
+            }
+            CheckedOut::Vmx(checked) => {
+                if let Some(bridge) = &mut self.vmx {
+                    let _ = bridge.checkin_run(checked);
+                }
+            }
         }
         #[cfg(not(target_arch = "x86_64"))]
         let _ = checked;
@@ -612,8 +740,9 @@ fn dispatch_routed(
                     // CREATE_VCPU path (seam 1/5), still under
                     // this VM's lock so construction and the
                     // vCPU it names are atomic against other
-                    // ioctls on this VM. Refusal (VMX-only
-                    // ENOSYS, no backend ENODEV, ENOMEM) rolls
+                    // ioctls on this VM. Refusal (no backend
+                    // ENODEV, a VMX part missing a required
+                    // control ENODEV, ENOMEM, ENOSPC) rolls
                     // the vCPU back: no fd, no orphan vCPU the
                     // VMM can never name.
                     let id = id as u32;

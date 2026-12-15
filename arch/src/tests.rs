@@ -3793,9 +3793,11 @@ fn smoke_vmx_foundation_decode() -> TestResult {
                 == ControlKind::SecondaryProcBased.msr(false),
         "TRUE/legacy control MSR selection wrong"
     );
-    // Control caps: low half allowed-0, high half allowed-1.
-    // must-be-1 = bits 1,2,4 (pin default-1 class); may-be-1 adds 0,3,5,6,7.
-    let pin = ControlCaps::decode(0xFFu64 << 32 | !0x16u32 as u64);
+    // Control caps: low half allowed-0 (set = must be 1), high half
+    // allowed-1. A real pin-based MSR reads 0x0000007F_00000016-like:
+    // must-be-1 = bits 1,2,4 (pin default-1 class); may-be-1 adds
+    // 0,3,5,6,7.
+    let pin = ControlCaps::decode(0xFFu64 << 32 | 0x16u64);
     check!(
         pin.must_be_one == 0x16 && pin.may_be_one == 0xFF,
         "control caps halves swapped"
@@ -3813,9 +3815,8 @@ fn smoke_vmx_foundation_decode() -> TestResult {
     let caps = VmxCapabilityMsrs::from_raw(
         basic_raw,
         0,
-        ((vmx::proc_primary::ACTIVATE_SECONDARY_CONTROLS as u64) << 32) | u32::MAX as u64,
-        (((vmx::proc_secondary::ENABLE_EPT | vmx::proc_secondary::ENABLE_VPID) as u64) << 32)
-            | u32::MAX as u64,
+        (vmx::proc_primary::ACTIVATE_SECONDARY_CONTROLS as u64) << 32,
+        ((vmx::proc_secondary::ENABLE_EPT | vmx::proc_secondary::ENABLE_VPID) as u64) << 32,
         0,
         0,
         // EPT/VPID cap: XO, walk-4, UC+WB, 2MiB+1GiB, INVEPT+A/D,
@@ -3943,10 +3944,26 @@ fn smoke_vmx_foundation_decode() -> TestResult {
         dr.dr_number == 7 && dr.from_dr && dr.register == 2,
         "MOV-DR qualification wrong"
     );
-    let io = IoQualification::decode(3 | (1 << 5) | (1 << 6) | (0x3F8u64 << 16));
+    // SDM Table 28-5: bit 3 IN, bit 4 string, bit 5 REP,
+    // bit 6 immediate port.
+    let io = IoQualification::decode(3 | (1 << 3) | (1 << 6) | (0x3F8u64 << 16));
     check!(
-        io.access_size == 4 && io.immediate_port && io.input && io.port == 0x3F8,
+        io.access_size == 4
+            && io.input
+            && !io.string
+            && !io.rep
+            && io.immediate_port
+            && io.port == 0x3F8,
         "I/O qualification misdecoded"
+    );
+    let rep_outs = IoQualification::decode((1 << 4) | (1 << 5) | (0x80u64 << 16));
+    check!(
+        rep_outs.access_size == 1
+            && !rep_outs.input
+            && rep_outs.string
+            && rep_outs.rep
+            && !rep_outs.immediate_port,
+        "REP OUTS qualification misdecoded"
     );
     let ept = EptViolationQualification::decode(0b1111_0101);
     check!(
@@ -4020,8 +4037,8 @@ fn smoke_vmx_run_fixture_decode() -> TestResult {
         };
     }
     // Synthetic capability MSRs: every control bit may be 1,
-    // none must be 1 (low half all-ones = allowed-0 everywhere).
-    let all_may = (u32::MAX as u64) << 32 | u32::MAX as u64;
+    // none must be 1 (low half zero = allowed-0 everywhere).
+    let all_may = (u32::MAX as u64) << 32;
     let caps = VmxCapabilityMsrs::from_raw(
         0x13 | (4096u64 << 32) | (6u64 << 50) | (1u64 << 55),
         all_may,
@@ -4068,7 +4085,7 @@ fn smoke_vmx_run_fixture_decode() -> TestResult {
         0x13 | (4096u64 << 32) | (6u64 << 50) | (1u64 << 55),
         all_may,
         all_may,
-        ((u32::MAX & !vmx::proc_secondary::ENABLE_EPT) as u64) << 32 | u32::MAX as u64,
+        ((u32::MAX & !vmx::proc_secondary::ENABLE_EPT) as u64) << 32,
         all_may,
         all_may,
         0,
@@ -4376,6 +4393,215 @@ fn smoke_vmx_payload_serial_hlt() -> TestResult {
 }
 #[cfg(target_arch = "x86_64")]
 kernel_test_in!("arch/vmx", smoke_vmx_payload_serial_hlt);
+
+/// General-guest model without VMX hardware: real-mode state
+/// load/read-back through a software VMCS, control
+/// computation on permissive caps, and dispatch of a CPUID
+/// exit and a port-I/O exit. Runs on every target, TCG
+/// included, so the VMX general path is exercised in CI even
+/// where no nested VMX exists.
+#[cfg(target_arch = "x86_64")]
+fn smoke_vmx_guest_fixture() -> TestResult {
+    use crate::x86_64::vmx::{field, ControlCaps, CrFixedBits, VmxCapabilityMsrs};
+    use crate::x86_64::vmx_guest::{
+        compute_guest_controls, dispatch_exit, read_guest_state, real_mode_state,
+        write_guest_state, CpuMode, Dispatch, Exit, GpaKind, GuestEnv, GuestVcpu, HostFeatures,
+        SoftVmcs, VmcsAccess,
+    };
+    use crate::x86_64::vmx_run::HostState;
+    macro_rules! check {
+        ($cond:expr, $msg:expr) => {
+            if !($cond) {
+                return TestResult::Fail($msg);
+            }
+        };
+    }
+    struct Env;
+    impl GuestEnv for Env {
+        fn cpuid(&self, leaf: u32, _subleaf: u32) -> (u32, u32, u32, u32) {
+            // Leaf 1 claims VMX and MONITOR; dispatch must hide both.
+            if leaf == 1 {
+                (0x806C1, 0, (1 << 5) | (1 << 3), 0)
+            } else {
+                (0, 0, 0, 0)
+            }
+        }
+        fn gpa_kind(&self, _gpa: u64) -> GpaKind {
+            GpaKind::Mmio
+        }
+        fn read_gpa(&self, _gpa: u64, _buf: &mut [u8]) -> bool {
+            false
+        }
+    }
+    let all = (u32::MAX as u64) << 32;
+    let caps = VmxCapabilityMsrs::from_raw(
+        0x13 | (4096u64 << 32) | (6u64 << 50) | (1u64 << 55),
+        all,
+        all,
+        all,
+        all,
+        all,
+        (1u64 << 6) | (1u64 << 14) | (1u64 << 20) | (1u64 << 25) | (1u64 << 32) | (1u64 << 41),
+    );
+    let controls = match compute_guest_controls(&caps) {
+        Ok(c) => c,
+        Err(_) => return TestResult::Fail("general-guest controls refused on permissive caps"),
+    };
+    let fixed = CrFixedBits {
+        cr0_fixed0: 0x8000_0021,
+        cr0_fixed1: 0xFFFF_FFFF,
+        cr4_fixed0: 0x2000,
+        cr4_fixed1: 0x0077_7FFF,
+    };
+    let mut vcpu = match GuestVcpu::new(
+        0x1000,
+        controls,
+        ControlCaps {
+            must_be_one: 0,
+            may_be_one: u32::MAX,
+        },
+        fixed,
+        HostFeatures::default(),
+        1,
+        None,
+    ) {
+        Ok(v) => v,
+        Err(_) => return TestResult::Fail("GuestVcpu::new refused a valid config"),
+    };
+    let mut vmcs = SoftVmcs::new();
+    vcpu.setup_vmcs(&mut vmcs, &HostState::default(), 0x1E);
+    let state = real_mode_state(0x7C00, 0x1000);
+    write_guest_state(&mut vmcs, &state, fixed, [0; 4]);
+    let back = read_guest_state(&vmcs);
+    check!(
+        back.cr0 == state.cr0,
+        "real-mode CR0 not read back through the shadow"
+    );
+    check!(
+        back.mode() == CpuMode::Real,
+        "real-mode state not decoded as real mode"
+    );
+    check!(
+        vmcs.read(field::GUEST_CR0) & 0x21 == 0x20,
+        "hardware CR0 must carry NE but not PE under unrestricted guest"
+    );
+    // CPUID leaf 1.
+    vmcs.write(field::VM_EXIT_REASON, 10);
+    vmcs.write(field::VM_EXIT_INSTRUCTION_LENGTH, 2);
+    vcpu.regs.rax = 1;
+    check!(
+        dispatch_exit(&mut vcpu, &mut vmcs, &Env) == Dispatch::Reenter,
+        "CPUID exit not handled internally"
+    );
+    check!(
+        vcpu.regs.rcx & ((1 << 5) | (1 << 3)) == 0,
+        "VMX/MONITOR leaked to the guest"
+    );
+    check!(
+        vmcs.read(field::GUEST_RIP) == 0x7C02,
+        "CPUID did not advance RIP"
+    );
+    // OUT 0x80, al.
+    vmcs.write(field::VM_EXIT_REASON, 30);
+    // Immediate port: bit 6 (SDM Table 28-5).
+    vmcs.write(field::EXIT_QUALIFICATION, (0x80 << 16) | (1 << 6));
+    vcpu.regs.rax = 0x55;
+    match dispatch_exit(&mut vcpu, &mut vmcs, &Env) {
+        Dispatch::Exit(Exit::Io(io)) if io.port == 0x80 && io.value == 0x55 && !io.input => {}
+        _ => return TestResult::Fail("port-I/O exit misdecoded"),
+    }
+    check!(vcpu.complete_io(&mut vmcs, 0), "I/O completion lost");
+    check!(
+        vmcs.read(field::GUEST_RIP) == 0x7C04,
+        "I/O completion did not advance RIP"
+    );
+    TestResult::Pass
+}
+#[cfg(target_arch = "x86_64")]
+kernel_test_in!("arch/vmx", smoke_vmx_guest_fixture);
+
+/// Live general-guest run: a real-mode payload through
+/// `vmx_guest` (port I/O, CPUID, an MMIO store via an EPT
+/// violation, HLT). Skips with a reason when VMX is absent
+/// (no nested VMX under TCG CI), firmware-disabled, missing a
+/// control or already owned; a present-but-broken path fails.
+#[cfg(target_arch = "x86_64")]
+fn smoke_vmx_guest_real_mode() -> TestResult {
+    use crate::x86_64::vmx_guest::{run_real_mode_probe, ProbePages, PROBE_MMIO_GPA};
+    use crate::x86_64::vmx_run::{probe, translate_kernel_va, PinnedPage, Probe, VmxError};
+    use core::sync::atomic::{AtomicBool, Ordering};
+    match probe() {
+        Probe::NotSupported => {
+            return TestResult::Skip("VMX not advertised (no VMX / no nested VMX)");
+        }
+        Probe::FirmwareDisabled => {
+            return TestResult::Skip("VMX firmware-disabled (FEATURE_CONTROL locked off)");
+        }
+        Probe::Unlocked | Probe::Ready => {}
+    }
+    static RUNNING: AtomicBool = AtomicBool::new(false);
+    if RUNNING.swap(true, Ordering::AcqRel) {
+        return TestResult::Skip("VMX guest probe already running on another CPU");
+    }
+    #[repr(align(4096))]
+    struct Page(#[allow(dead_code)] [u8; 4096]);
+    static mut PAGES: [Page; 7] = [const { Page([0; 4096]) }; 7];
+    let base = core::ptr::addr_of_mut!(PAGES) as *mut Page;
+    let mut pages = [PinnedPage {
+        virt: core::ptr::null_mut(),
+        phys: 0,
+    }; 7];
+    for (i, slot) in pages.iter_mut().enumerate() {
+        // SAFETY: RUNNING gives this run exclusive use of the
+        // static pages; each is 4 KiB aligned by repr.
+        let virt = unsafe { base.add(i) } as *mut u8;
+        // SAFETY: CPL 0; static kernel pages are mapped.
+        match unsafe { translate_kernel_va(virt as u64) } {
+            Some(phys) if phys % 4096 == 0 => *slot = PinnedPage { virt, phys },
+            _ => {
+                RUNNING.store(false, Ordering::Release);
+                return TestResult::Skip("cannot translate probe pages to phys (5-level paging?)");
+            }
+        }
+    }
+    let probe_pages = ProbePages {
+        vmxon: pages[0],
+        vmcs: pages[1],
+        ept_pml4: pages[2],
+        ept_pdpt: pages[3],
+        ept_pd: pages[4],
+        ept_pt: pages[5],
+        guest_ram: pages[6],
+    };
+    // SAFETY: CPL 0; pages static and exclusively held under
+    // RUNNING; the probe masks interrupts for its bounded run.
+    let result = unsafe { run_real_mode_probe(probe_pages) };
+    RUNNING.store(false, Ordering::Release);
+    match result {
+        Ok(o) if &o.serial[..o.serial_len] == b"RM" && o.mmio_gpa == Some(PROBE_MMIO_GPA) => {
+            TestResult::Pass
+        }
+        Ok(_) => TestResult::Fail("real-mode guest output mismatch"),
+        Err(VmxError::NotSupported) => {
+            TestResult::Skip("VMX not advertised (no VMX / no nested VMX)")
+        }
+        Err(VmxError::FirmwareDisabled) => {
+            TestResult::Skip("VMX firmware-disabled (FEATURE_CONTROL locked off)")
+        }
+        Err(VmxError::MissingControl(_)) => {
+            TestResult::Skip("VMX present but a required control is missing")
+        }
+        Err(VmxError::AlreadyEnabled) => {
+            TestResult::Skip("VMX already enabled by another owner on this CPU")
+        }
+        Err(VmxError::IncompatibleHostCr) => {
+            TestResult::Skip("VMX fixed-bit envelope would clear a host CR bit")
+        }
+        Err(_) => TestResult::Fail("real-mode guest run failed (see vmx_guest error)"),
+    }
+}
+#[cfg(target_arch = "x86_64")]
+kernel_test_in!("arch/vmx", smoke_vmx_guest_real_mode);
 
 #[cfg(target_arch = "x86_64")]
 fn smoke_svm_caps_decode() -> TestResult {

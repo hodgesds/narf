@@ -49,9 +49,18 @@
 //!   one pinned CPU until a preempt notifier exists.
 //! - `backend` (x86_64): the `KVM_RUN` wiring — SVM live
 //!   path (memslot→NPT sync, state sync, VMRUN loop, exit
-//!   translation incl. decoded MMIO), VMX exit translation
-//!   against #3545's shape with honest `ENOSYS` entry until
-//!   it merges, EPT memslot sync shared with NPT.
+//!   translation incl. decoded MMIO), EPT memslot sync
+//!   shared with NPT, vendor selection.
+//! - `vmx_cpu` (x86_64): per-CPU VMX operation record — the
+//!   VMXON region + `VMXON` on first vCPU residency on a
+//!   CPU, refcounted, `VMXOFF` on last release, teardown and
+//!   drained hotplug-offline; honest no-VMX/locked-off
+//!   refusal before any allocation.
+//! - `vmx_backend` (x86_64): the VMX `KVM_RUN` wiring —
+//!   memslot→EPT sync with `INVEPT`, regs/sregs/MSR sync
+//!   into the VMCS, `VMLAUNCH`/`VMRESUME` loop over
+//!   `narf_arch`'s general-guest vCPU, exit translation incl.
+//!   decoded MMIO, and the VMX chardev bridge.
 //! - [`irqchip`]: in-kernel irqchip foundations (P3b) —
 //!   LAPIC/IOAPIC/PIC/PIT register models, fixture-validated.
 //!   Compiled in, but delivery is not wired: caps stay 0 and
@@ -76,20 +85,19 @@
 //!   `compat/linux-kvm-uapi` (#3465) and are marshalled as
 //!   byte buffers here until that merges.
 //!
-//! What is NOT here: VMX entry wiring in the backend
-//! (VMLAUNCH lives in #3545; the backend's VMX entry is
-//! honest `ENOSYS` until it is wired through), in-kernel
-//! irqchip/PIT delivery (P3b models in [`irqchip`];
+//! What is NOT here: in-kernel irqchip/PIT delivery (P3b models in [`irqchip`];
 //! exit-path routing and injection not wired), guest
-//! entry itself (the bridge constructs a real SVM
-//! backend per vCPU on `KVM_CREATE_VCPU`, drives
-//! `svm_cpu` residency acquire/release around `KVM_RUN`
-//! checkout, memslots are backed by real MM pins, and
-//! backends carry XSAVE areas — the run gate is open
+//! entry itself (the bridges construct a real SVM or VMX
+//! backend per vCPU on `KVM_CREATE_VCPU`, drive
+//! `svm_cpu`/`vmx_cpu` residency acquire/release around
+//! `KVM_RUN` checkout, memslots are backed by real MM pins,
+//! and backends carry XSAVE areas — the run gate is open
 //! when the host XSAVE mask is usable), eventfd
 //! subsystem hookup, hardware validation. The devfs node
 //! is registered by the filesystem adapter above, visible
-//! only with a selectable backend. Nothing in this crate
+//! only with a selectable backend; it routes Intel hosts to
+//! the VMX bridge (with a direct-map guest-memory reader for
+//! MMIO decode) and AMD hosts to the SVM bridge. Nothing in this crate
 //! has run a guest on hardware yet.
 
 #![no_std]
@@ -111,3 +119,7 @@ pub mod residency;
 #[cfg(target_arch = "x86_64")]
 pub mod svm_cpu;
 pub mod vcpu;
+#[cfg(target_arch = "x86_64")]
+pub mod vmx_backend;
+#[cfg(target_arch = "x86_64")]
+pub mod vmx_cpu;

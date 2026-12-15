@@ -19,16 +19,12 @@
 //!   `svm::dispatch_exit_with` (multi-slot NPF
 //!   classification), and exit translation into the
 //!   `kvm_run` image ([`crate::vcpu::Exit`]).
-//! - **VMX**: execution is #3545 (open, not on main), so the
-//!   VMX backend is an honest refusal
-//!   ([`VmxRunBackendUnavailable`], `ENOSYS`) plus the exit
-//!   translation written against #3545's `ExitKind` shape
-//!   ([`VmxExitShape`] / [`translate_vmx_exit`]) and the
-//!   EPT half of memslot sync ([`VmSlat`] over `EptCodec`,
-//!   fixture-validated). When #3545 merges, the shape enum
-//!   is replaced by its `ExitKind` and the refusal by a
-//!   `Vcpu::run_once` loop mirroring the SVM one; no ABI
-//!   surface changes.
+//! - **VMX**: the run loop, VMX chardev bridge and per-CPU
+//!   VMXON live in [`crate::vmx_backend`] and
+//!   [`crate::vmx_cpu`]; this module supplies the shared
+//!   pieces (vendor selection, the EPT half of memslot sync
+//!   — [`VmSlat`] over `EptCodec` — MMIO decode, XSAVE
+//!   sync, `kvm_run` error exits).
 //! - **MMIO**: an NPF outside every memslot is decoded from
 //!   the VMCB decode-assist instruction bytes
 //!   ([`decode_mmio_insn`], the common `MOV` forms) into a
@@ -134,7 +130,7 @@ pub const KVM_INTERNAL_ERROR_UNEXPECTED_EXIT_REASON: u32 = 4;
 /// [`crate::vcpu::Vcpu::run_once`] before entry).
 pub const MAX_INTERNAL_EXITS: u32 = 1024;
 
-fn backend_error_errno(e: BackendError) -> Errno {
+pub(crate) fn backend_error_errno(e: BackendError) -> Errno {
     match e {
         BackendError::NoBackend | BackendError::SlatUnsupported(_) => Errno::Enodev,
         BackendError::FirmwareDisabled(_) => Errno::Eperm,
@@ -206,7 +202,7 @@ pub fn release_svm_residency<O: SvmCpuOps, A: HsaveAllocator>(
 
 // ── Memslot → EPT/NPT live sync ─────────────────────────────
 
-fn map_error_errno(e: MapError) -> Errno {
+pub(crate) fn map_error_errno(e: MapError) -> Errno {
     match e {
         MapError::Pin(PinError::NoAuthority) => Errno::Enosys,
         MapError::Pin(PinError::FrameMemory(_)) | MapError::ForbiddenHpa(_) => Errno::Eperm,
@@ -284,7 +280,7 @@ impl<C: SlatCodec, P: PagePool> core::fmt::Debug for VmSlat<C, P> {
 
 /// SVM/NPT instantiation.
 pub type SvmSlat<P> = VmSlat<NptCodec, P>;
-/// VMX/EPT instantiation (entry path lands with #3545).
+/// VMX/EPT instantiation (driven by `vmx_backend`).
 pub type VmxSlat<P> = VmSlat<EptCodec, P>;
 
 impl<C: SlatCodec, P: PagePool> VmSlat<C, P> {
@@ -414,7 +410,7 @@ impl<C: SlatCodec, P: PagePool> VmSlat<C, P> {
 
 // ── Exit translation ────────────────────────────────────────
 
-fn internal_error(suberror: u32, data: &[u64]) -> Exit {
+pub(crate) fn internal_error(suberror: u32, data: &[u64]) -> Exit {
     let mut words = [0u64; 16];
     let n = data.len().min(16);
     words[..n].copy_from_slice(&data[..n]);
@@ -430,7 +426,7 @@ fn internal_error(suberror: u32, data: &[u64]) -> Exit {
 /// device exit for. `data` carries the fault facts for the
 /// VMM log; Linux reserves the data layout per suberror, so
 /// consumers must not parse it beyond diagnostics.
-fn emulation_error(data: &[u64]) -> Exit {
+pub(crate) fn emulation_error(data: &[u64]) -> Exit {
     internal_error(KVM_INTERNAL_ERROR_EMULATION, data)
 }
 
@@ -582,6 +578,23 @@ pub struct MmioInsn {
 /// (the NPF already supplied the GPA), only the
 /// displacement length matters.
 pub fn decode_mmio_insn(bytes: &[u8], reg_value: &dyn Fn(u8) -> u64) -> Option<MmioInsn> {
+    decode_mmio_insn_mode(bytes, reg_value, true)
+}
+
+/// [`decode_mmio_insn`] for a guest in 64-bit mode
+/// (`long_mode`) or 32-bit protected mode. In 32-bit mode
+/// there is no REX (0x40..0x4F are INC/DEC, not MMIO
+/// forms, and decode refuses them), moffs addresses are 4
+/// bytes (2 with 0x67), and a 0x67 ModRM form switches to
+/// 16-bit addressing, which is refused rather than
+/// mis-sized. 16-bit code and real mode are not decoded:
+/// their default operand size and ModRM addressing differ,
+/// and the caller reports an emulation error.
+pub fn decode_mmio_insn_mode(
+    bytes: &[u8],
+    reg_value: &dyn Fn(u8) -> u64,
+    long_mode: bool,
+) -> Option<MmioInsn> {
     let mut i = 0usize;
     let mut operand16 = false;
     let mut addr32 = false;
@@ -602,7 +615,7 @@ pub fn decode_mmio_insn(bytes: &[u8], reg_value: &dyn Fn(u8) -> u64) -> Option<M
         }
     }
     let mut rex = 0u8;
-    if (0x40..=0x4f).contains(bytes.get(i)?) {
+    if long_mode && (0x40..=0x4f).contains(bytes.get(i)?) {
         rex = bytes[i];
         i += 1;
     }
@@ -620,7 +633,11 @@ pub fn decode_mmio_insn(bytes: &[u8], reg_value: &dyn Fn(u8) -> u64) -> Option<M
 
     // moffs forms: no ModRM, address follows the opcode.
     if (0xa0..=0xa3).contains(&opcode) {
-        let addr_len = if addr32 { 4 } else { 8 };
+        let addr_len = match (long_mode, addr32) {
+            (true, false) => 8,
+            (true, true) | (false, false) => 4,
+            (false, true) => 2,
+        };
         let len = (i + addr_len) as u32;
         if len > 15 || (len as usize) > bytes.len() {
             return None;
@@ -667,6 +684,9 @@ pub fn decode_mmio_insn(bytes: &[u8], reg_value: &dyn Fn(u8) -> u64) -> Option<M
         _ => return None,
     };
 
+    if addr32 && !long_mode {
+        return None; // 16-bit ModRM addressing
+    }
     let modrm = *bytes.get(i)?;
     i += 1;
     let mode = modrm >> 6;
@@ -775,14 +795,14 @@ pub fn mmio_read_writeback(insn: &MmioInsn, old: u64, data: &[u8; 8]) -> u64 {
 // ── Register state sync ─────────────────────────────────────
 
 // kvm_regs word indices (linux/kvm.h order).
-const R_RAX: usize = 0;
-const R_RBX: usize = 1;
-const R_RCX: usize = 2;
-const R_RDX: usize = 3;
-const R_RSI: usize = 4;
-const R_RDI: usize = 5;
-const R_RSP: usize = 6;
-const R_RBP: usize = 7;
+pub(crate) const R_RAX: usize = 0;
+pub(crate) const R_RBX: usize = 1;
+pub(crate) const R_RCX: usize = 2;
+pub(crate) const R_RDX: usize = 3;
+pub(crate) const R_RSI: usize = 4;
+pub(crate) const R_RDI: usize = 5;
+pub(crate) const R_RSP: usize = 6;
+pub(crate) const R_RBP: usize = 7;
 // r8..r15 are words 8..16, rip 16, rflags 17.
 
 /// Guest register value by encoding index (for MMIO write
@@ -884,22 +904,22 @@ pub fn regs_from_svm(vmcb: &Vmcb, guest: &svm::GuestRegs) -> Regs {
 // segments are 24-byte kvm_segment images in cs, ds, es, fs,
 // gs, ss, tr, ldt order; gdt 192, idt 208, cr0 224, cr2 232,
 // cr3 240, cr4 248, cr8 256, efer 264, apic_base 272.
-const SREG_CS: usize = 0;
-const SREG_DS: usize = 24;
-const SREG_ES: usize = 48;
-const SREG_FS: usize = 72;
-const SREG_GS: usize = 96;
-const SREG_SS: usize = 120;
-const SREG_TR: usize = 144;
-const SREG_LDT: usize = 168;
-const SREG_GDT: usize = 192;
-const SREG_IDT: usize = 208;
-const SREG_CR0: usize = 224;
-const SREG_CR2: usize = 232;
-const SREG_CR3: usize = 240;
-const SREG_CR4: usize = 248;
-const SREG_CR8: usize = 256;
-const SREG_EFER: usize = 264;
+pub(crate) const SREG_CS: usize = 0;
+pub(crate) const SREG_DS: usize = 24;
+pub(crate) const SREG_ES: usize = 48;
+pub(crate) const SREG_FS: usize = 72;
+pub(crate) const SREG_GS: usize = 96;
+pub(crate) const SREG_SS: usize = 120;
+pub(crate) const SREG_TR: usize = 144;
+pub(crate) const SREG_LDT: usize = 168;
+pub(crate) const SREG_GDT: usize = 192;
+pub(crate) const SREG_IDT: usize = 208;
+pub(crate) const SREG_CR0: usize = 224;
+pub(crate) const SREG_CR2: usize = 232;
+pub(crate) const SREG_CR3: usize = 240;
+pub(crate) const SREG_CR4: usize = 248;
+pub(crate) const SREG_CR8: usize = 256;
+pub(crate) const SREG_EFER: usize = 264;
 
 /// `kvm_segment` → VMCB segment. Attribute packing is APM
 /// Table B-2: type[3:0], S[4], DPL[6:5], P[7], AVL[8],
@@ -1029,17 +1049,17 @@ pub fn sregs_from_svm(vmcb: &Vmcb, cr8: u64, current: &Sregs) -> Sregs {
 // vcpu::MSR_ALLOWLIST). Paravirt page MSRs and TSC/APIC
 // base have no save field: the clock/steal production in
 // crate::clock owns the pages, and TSC is offset-based.
-const MSR_SYSENTER_CS: u32 = 0x0000_0174;
-const MSR_SYSENTER_ESP: u32 = 0x0000_0175;
-const MSR_SYSENTER_EIP: u32 = 0x0000_0176;
-const MSR_PAT: u32 = 0x0000_0277;
-const MSR_STAR: u32 = 0xc000_0081;
-const MSR_LSTAR: u32 = 0xc000_0082;
-const MSR_CSTAR: u32 = 0xc000_0083;
-const MSR_SFMASK: u32 = 0xc000_0084;
-const MSR_FS_BASE: u32 = 0xc000_0100;
-const MSR_GS_BASE: u32 = 0xc000_0101;
-const MSR_KERNEL_GS_BASE: u32 = 0xc000_0102;
+pub(crate) const MSR_SYSENTER_CS: u32 = 0x0000_0174;
+pub(crate) const MSR_SYSENTER_ESP: u32 = 0x0000_0175;
+pub(crate) const MSR_SYSENTER_EIP: u32 = 0x0000_0176;
+pub(crate) const MSR_PAT: u32 = 0x0000_0277;
+pub(crate) const MSR_STAR: u32 = 0xc000_0081;
+pub(crate) const MSR_LSTAR: u32 = 0xc000_0082;
+pub(crate) const MSR_CSTAR: u32 = 0xc000_0083;
+pub(crate) const MSR_SFMASK: u32 = 0xc000_0084;
+pub(crate) const MSR_FS_BASE: u32 = 0xc000_0100;
+pub(crate) const MSR_GS_BASE: u32 = 0xc000_0101;
+pub(crate) const MSR_KERNEL_GS_BASE: u32 = 0xc000_0102;
 
 /// VMM-set MSRs into the VMCB (only explicitly set values;
 /// see [`crate::vcpu::MsrState::iter`]).
@@ -1088,7 +1108,7 @@ pub fn msrs_from_svm(vmcb: &Vmcb, vcpu: &mut Vcpu) {
 /// Completion owed to the guest on the next entry, from
 /// the exit last returned to the VMM.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
-enum PendingCompletion {
+pub(crate) enum PendingCompletion {
     None,
     /// IO exit returned; consume PIO data (IN) and advance
     /// RIP via `svm::complete_io`.
@@ -1371,7 +1391,7 @@ pub fn effective_guest_xcr0(stored: Option<u64>, host_mask: u64) -> Option<u64> 
 /// `areas` meets the `svm::XsaveAreas` contract and the
 /// guest area is at least 4096 bytes (bridge allocation:
 /// [`xsave_area_pages`] pages, minimum one).
-unsafe fn sync_in_xsave(vcpu: &Vcpu, areas: XsaveAreas) -> KvmResult<u64> {
+pub(crate) unsafe fn sync_in_xsave(vcpu: &Vcpu, areas: XsaveAreas) -> KvmResult<u64> {
     let xcr0 = effective_guest_xcr0(vcpu.xcrs.xcr0(), areas.host_mask).ok_or(Errno::Einval)?;
     if get_u64(&vcpu.xsave.image, 520) != 0 {
         return Err(Errno::Einval);
@@ -1394,7 +1414,7 @@ unsafe fn sync_in_xsave(vcpu: &Vcpu, areas: XsaveAreas) -> KvmResult<u64> {
 ///
 /// # Safety
 /// As [`sync_in_xsave`].
-unsafe fn sync_out_xsave(vcpu: &mut Vcpu, areas: XsaveAreas, guest_xcr0: u64) {
+pub(crate) unsafe fn sync_out_xsave(vcpu: &mut Vcpu, areas: XsaveAreas, guest_xcr0: u64) {
     // SAFETY: caller contract above.
     unsafe {
         core::ptr::copy_nonoverlapping(areas.guest, vcpu.xsave.image.as_mut_ptr(), 4096);
@@ -1626,172 +1646,6 @@ fn sync_out(vcpu: &mut Vcpu, vmcb: &Vmcb, guest: &svm::Vcpu, xsave: Option<Xsave
     }
 }
 
-// ── VMX shape (entry lands with #3545) ──────────────────────
-
-/// Mirror of #3545's `vmx_run::ExitKind` fields the KVM
-/// translation needs, plus the guest registers its handler
-/// layer carries. `vmx_run` is not on main yet; when #3545
-/// merges this enum is deleted and
-/// [`translate_vmx_exit`] takes the real `Exit` — the
-/// translation table itself is the deliverable here, so
-/// the merge is a type substitution, not a redesign.
-#[derive(Copy, Clone, Debug, PartialEq, Eq)]
-pub enum VmxExitShape {
-    Hlt,
-    Io {
-        port: u16,
-        size: u8,
-        input: bool,
-        value: u64,
-        string: bool,
-        rep: bool,
-    },
-    EptViolation {
-        guest_phys: u64,
-        write: bool,
-        insn_fetch: bool,
-    },
-    EptMisconfiguration {
-        guest_phys: u64,
-    },
-    /// Handled inside #3545's run loop (filtered CPUID);
-    /// surfacing here is an emulation failure.
-    Cpuid {
-        leaf: u32,
-        subleaf: u32,
-    },
-    /// Denied by #GP injection inside #3545's run loop.
-    Rdmsr {
-        index: u32,
-    },
-    Wrmsr {
-        index: u32,
-        value: u64,
-    },
-    Vmcall {
-        nr: u64,
-        arg0: u64,
-        arg1: u64,
-        arg2: u64,
-    },
-    TripleFault,
-    ExternalInterrupt,
-    InterruptWindow,
-    NmiWindow,
-    Exception {
-        vector: u8,
-        error_code: u32,
-    },
-    EntryFailure {
-        basic_reason: u32,
-    },
-    Other {
-        basic_reason: u32,
-    },
-}
-
-/// Translate a VMX exit shape into the `kvm_run`
-/// vocabulary. EPT violations become emulation errors for
-/// now: #3545's exit carries no instruction bytes, and
-/// fetching them from guest RAM needs the memslot HVA
-/// mapping the bridge owns — inventing an MMIO length/data
-/// would be worse than Linux's emulation-failure exit.
-/// The SVM path shows the intended end state once the
-/// bytes are available.
-pub fn translate_vmx_exit(exit: VmxExitShape, cpu: u32) -> Exit {
-    match exit {
-        VmxExitShape::Hlt => Exit::Hlt,
-        VmxExitShape::Io {
-            port,
-            size,
-            input,
-            value,
-            string,
-            rep,
-        } => {
-            if string || rep || !matches!(size, 1 | 2 | 4) {
-                return emulation_error(&[u64::from(port), u64::from(size)]);
-            }
-            Exit::Io {
-                direction_in: input,
-                size,
-                port,
-                count: 1,
-                data: value.to_le_bytes()[..size as usize].to_vec(),
-            }
-        }
-        VmxExitShape::EptViolation {
-            guest_phys, write, ..
-        } => emulation_error(&[guest_phys, u64::from(write)]),
-        VmxExitShape::EptMisconfiguration { guest_phys } => {
-            internal_error(KVM_INTERNAL_ERROR_UNEXPECTED_EXIT_REASON, &[guest_phys])
-        }
-        VmxExitShape::Cpuid { leaf, subleaf } => {
-            emulation_error(&[u64::from(leaf), u64::from(subleaf)])
-        }
-        VmxExitShape::Rdmsr { index } | VmxExitShape::Wrmsr { index, .. } => {
-            emulation_error(&[u64::from(index)])
-        }
-        VmxExitShape::Vmcall {
-            nr,
-            arg0,
-            arg1,
-            arg2,
-        } => Exit::Hypercall {
-            nr,
-            args: [arg0, arg1, arg2, 0, 0, 0],
-            longmode: true,
-        },
-        VmxExitShape::TripleFault => Exit::Shutdown,
-        VmxExitShape::ExternalInterrupt | VmxExitShape::NmiWindow => Exit::Intr,
-        VmxExitShape::InterruptWindow => Exit::IrqWindowOpen,
-        VmxExitShape::Exception { vector, error_code } => Exit::Exception {
-            exception: u32::from(vector),
-            error_code,
-        },
-        VmxExitShape::EntryFailure { basic_reason } => Exit::FailEntry {
-            hardware_entry_failure_reason: u64::from(basic_reason),
-            cpu,
-        },
-        VmxExitShape::Other { basic_reason } => Exit::Unknown {
-            hardware_exit_reason: u64::from(basic_reason),
-        },
-    }
-}
-
-/// VMX backend until #3545 merges: caps are validated (so
-/// selection/reporting is real) and `KVM_RUN` refuses with
-/// `ENOSYS`, which `run_once` marshals as `FAIL_ENTRY`.
-/// Nothing fakes a VMX guest.
-#[derive(Copy, Clone, Debug)]
-pub struct VmxRunBackendUnavailable {
-    caps: BackendCaps,
-}
-
-impl VmxRunBackendUnavailable {
-    pub fn new(caps: &VmxCaps) -> KvmResult<Self> {
-        let caps = BackendCaps::from_vmx(caps).map_err(backend_error_errno)?;
-        BackendPolicy::DEFAULT
-            .validate()
-            .map_err(backend_error_errno)?;
-        Ok(Self { caps })
-    }
-
-    pub fn caps(&self) -> BackendCaps {
-        self.caps
-    }
-
-    pub fn vendor(&self) -> Vendor {
-        self.caps.vendor
-    }
-}
-
-impl VcpuBackend for VmxRunBackendUnavailable {
-    fn run(&mut self, _vcpu: &mut Vcpu, _memslots: &MemslotRegistry) -> KvmResult<Exit> {
-        Err(Errno::Enosys)
-    }
-}
-
 // ── Chardev bridge: constructing the backend (seam 1/5) ─────
 
 /// SLAT table pages allocated per vCPU at construction.
@@ -1890,7 +1744,7 @@ pub struct BridgeSlatPool {
 unsafe impl Send for BridgeSlatPool {}
 
 impl BridgeSlatPool {
-    fn new(block: &BridgePages) -> Self {
+    pub(crate) fn new(block: &BridgePages) -> Self {
         Self {
             ptr: block.ptr,
             pa: block.pa,
@@ -2039,8 +1893,8 @@ impl VcpuBackend for CheckedOutBackend {
 /// Construction is where vendor honesty lives: SVM
 /// selectable constructs (allocation failure is `ENOMEM`
 /// with pages and ASID rolled back); a VMX-only host is
-/// `ENOSYS` (VMX entry unwired — minting a vCPU that can
-/// never run would advertise a dead hypervisor); no usable
+/// `ENOSYS` here (that host's vCPUs belong to
+/// [`crate::vmx_backend::VmxBridge`]); no usable
 /// backend is the selection errno (`ENODEV` absent,
 /// `EPERM` firmware-disabled).
 ///
@@ -2958,66 +2812,16 @@ mod tests {
     }
 
     #[test]
-    fn vmx_shape_translation_and_refusal() {
-        assert_eq!(translate_vmx_exit(VmxExitShape::Hlt, 0), Exit::Hlt);
-        assert_eq!(
-            translate_vmx_exit(VmxExitShape::TripleFault, 0),
-            Exit::Shutdown
-        );
-        assert_eq!(
-            translate_vmx_exit(
-                VmxExitShape::Io {
-                    port: 0x3f8,
-                    size: 1,
-                    input: false,
-                    value: b'V' as u64,
-                    string: false,
-                    rep: false,
-                },
-                0
-            ),
-            Exit::Io {
-                direction_in: false,
-                size: 1,
-                port: 0x3f8,
-                count: 1,
-                data: vec![b'V'],
-            }
-        );
-        assert!(matches!(
-            translate_vmx_exit(
-                VmxExitShape::EptViolation {
-                    guest_phys: 0xfee0_0000,
-                    write: true,
-                    insn_fetch: false,
-                },
-                0
-            ),
-            Exit::InternalError {
-                suberror: KVM_INTERNAL_ERROR_EMULATION,
-                ..
-            }
-        ));
-        assert_eq!(
-            translate_vmx_exit(VmxExitShape::EntryFailure { basic_reason: 33 }, 2),
-            Exit::FailEntry {
-                hardware_entry_failure_reason: 33,
-                cpu: 2
-            }
-        );
-        // Entry refuses honestly until #3545 merges.
+    fn vendor_selection_policy() {
         let caps = VmxCaps {
             supported: true,
             vmxon_outside_smx: true,
             ept_supported: true,
             ..VmxCaps::default()
         };
-        let mut backend = VmxRunBackendUnavailable::new(&caps).unwrap();
-        assert_eq!(backend.vendor(), Vendor::Vmx);
-        let mut vcpu = Vcpu::new(0);
         assert_eq!(
-            backend.run(&mut vcpu, &MemslotRegistry::new()),
-            Err(Errno::Enosys)
+            select_vendor(None, Some(&caps)).unwrap().vendor,
+            Vendor::Vmx
         );
         // Selection: SVM wins when usable; both usable is
         // ambiguous; neither is ENODEV.
@@ -3353,7 +3157,7 @@ mod tests {
             bridge.create_vcpu(0, 0, Some(&no_np), None),
             Err(Errno::Enodev)
         );
-        // VMX-only host: ENOSYS (entry unwired), no entry.
+        // VMX-only host: ENOSYS here (VmxBridge's job), no entry.
         let vmx = VmxCaps {
             supported: true,
             vmxon_outside_smx: true,
@@ -3578,6 +3382,7 @@ mod tests {
         // absent entry enter at the
         // x87+SSE floor; stored values inside the mask
         // pass.
+        let host = 0b111;
         assert_eq!(effective_guest_xcr0(Some(1), host), Some(0b011));
         assert_eq!(effective_guest_xcr0(None, host), Some(0b011));
         assert_eq!(effective_guest_xcr0(Some(0b111), host), Some(0b111));
