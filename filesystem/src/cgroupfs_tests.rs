@@ -3641,6 +3641,258 @@ kernel_test_in!(
     smoke_memcg_uncharge_follows_the_page
 );
 
+/// Value of `key` in a `memory.stat`-shaped block; `None` if absent.
+#[cfg(feature = "cgroup-memory")]
+fn stat_value(block: &str, key: &str) -> Option<u64> {
+    block.lines().find_map(|line| {
+        let (k, v) = line.split_once(' ')?;
+        (k == key).then(|| v.trim().parse().ok()).flatten()
+    })
+}
+
+/// Sum of the ` N<nid>=` values of `key` in `memory.numa_stat`, and how many
+/// nodes the line lists.
+#[cfg(feature = "cgroup-memory")]
+fn numa_stat_value(block: &str, key: &str) -> Option<(u64, usize)> {
+    let line = block
+        .lines()
+        .find(|line| line.split(' ').next() == Some(key))?;
+    let mut total = 0u64;
+    let mut nodes = 0usize;
+    for field in line.split(' ').skip(1) {
+        let (nid, value) = field.split_once('=')?;
+        nid.strip_prefix('N')?.parse::<usize>().ok()?;
+        total += value.parse::<u64>().ok()?;
+        nodes += 1;
+    }
+    Some((total, nodes))
+}
+
+/// `memory.stat` and `memory.numa_stat` split charged user pages the way
+/// Linux does: anonymous pages under `anon`, page-cache pages under `file`,
+/// tmpfs/shared-anonymous pages under both `file` and `shmem`. Each count is
+/// hierarchical, `numa_stat` sums to `stat` over the memory nodes, and every
+/// count returns to where it started once the pages are freed.
+#[cfg(feature = "cgroup-memory")]
+fn smoke_memcg_stat_splits_page_kinds() -> TestResult {
+    use alloc::vec::Vec;
+
+    use crate::cgroupfs::memory;
+    crate::cgroupfs::register_controller(Arc::new(memory::MemoryController));
+    with_root_controller("memory", "t_memcg_stat", |parent| {
+        if write_attr(parent, "cgroup.subtree_control", b"+memory").is_err() {
+            return TestResult::Fail("enable memory on stat parent failed");
+        }
+        let child = match poll_once(parent.mkdir("leaf")) {
+            Some(Ok(child)) => child,
+            _ => {
+                let _ = write_attr(parent, "cgroup.subtree_control", b"-memory");
+                return TestResult::Fail("mkdir stat leaf failed");
+            }
+        };
+        let pid: u64 = 4_200_000_121;
+        let cleanup = || {
+            task_exited(pid);
+            let _ = poll_once(parent.rmdir("leaf"));
+            let _ = write_attr(parent, "cgroup.subtree_control", b"-memory");
+        };
+        if attach_pid(&child, pid).is_err() {
+            cleanup();
+            return TestResult::Fail("attach stat pid failed");
+        }
+        let snapshot = |cg: &Arc<dyn DirOps>| -> Option<[u64; 4]> {
+            let stat = read_attr(cg, "memory.stat")?;
+            Some([
+                stat_value(&stat, "anon")?,
+                stat_value(&stat, "file")?,
+                stat_value(&stat, "shmem")?,
+                stat_value(&stat, "active_file")?,
+            ])
+        };
+        let (Some(child_base), Some(parent_base)) = (snapshot(&child), snapshot(parent)) else {
+            cleanup();
+            return TestResult::Fail("memory.stat lacks anon/file/shmem/active_file");
+        };
+        const ANON: usize = 4;
+        const FILE: usize = 3;
+        const SHMEM: usize = 2;
+        let result = with_test_pid_provider(|| {
+            set_test_pid(pid);
+            let mut anon = Vec::new();
+            let mut cache = Vec::new();
+            for _ in 0..ANON {
+                anon.push(narf_memory::frame::alloc_user_frame().map_err(|_| "user page refused")?);
+            }
+            for index in 0..FILE + SHMEM {
+                let frame =
+                    narf_memory::frame::alloc_frame().map_err(|_| "kernel frame refused")?;
+                let charged = if index < FILE {
+                    narf_memory::frame::charge_frame_to_current(frame, 0)
+                } else {
+                    narf_memory::frame::charge_shmem_frame_to_current(frame, 0)
+                };
+                if charged.is_err() {
+                    narf_memory::frame::free_frame(frame);
+                    return Err("page-cache charge refused");
+                }
+                cache.push(frame);
+            }
+            set_test_pid(0);
+            let page = 4096u64;
+            let grew = |base: [u64; 4]| {
+                [
+                    base[0] + ANON as u64 * page,
+                    base[1] + (FILE + SHMEM) as u64 * page,
+                    base[2] + SHMEM as u64 * page,
+                    base[3] + FILE as u64 * page,
+                ]
+            };
+            let held = (snapshot(&child), snapshot(parent));
+            let numa = read_attr(&child, "memory.numa_stat").unwrap_or_default();
+            let stat = read_attr(&child, "memory.stat").unwrap_or_default();
+            for frame in anon.iter().chain(cache.iter()) {
+                narf_memory::frame::free_frame(*frame);
+            }
+            if held.0 != Some(grew(child_base)) {
+                return Err("child memory.stat did not split anon, file and shmem");
+            }
+            if held.1 != Some(grew(parent_base)) {
+                return Err("parent memory.stat did not include the child's pages");
+            }
+            let nodes = narf_memory::hugetlb::memory_nodes().count_ones() as usize;
+            for key in ["anon", "file", "shmem"] {
+                match (numa_stat_value(&numa, key), stat_value(&stat, key)) {
+                    (Some((total, listed)), Some(value)) if total == value && listed == nodes => {}
+                    _ => return Err("memory.numa_stat does not sum to memory.stat per node"),
+                }
+            }
+            if !stat.starts_with("anon ")
+                || stat_value(&stat, "slab").is_none()
+                || stat_value(&stat, "pgfault").is_none()
+            {
+                return Err("memory.stat is not in Linux key order");
+            }
+            Ok(())
+        });
+        let after = (snapshot(&child), snapshot(parent));
+        cleanup();
+        if let Err(message) = result {
+            return TestResult::Fail(message);
+        }
+        if after != (Some(child_base), Some(parent_base)) {
+            return TestResult::Fail("freeing the pages did not return memory.stat to its base");
+        }
+        TestResult::Pass
+    })
+}
+#[cfg(feature = "cgroup-memory")]
+kernel_test_in!(
+    "filesystem/cgroupfs/memcg",
+    smoke_memcg_stat_splits_page_kinds
+);
+
+/// `memory.events` is hierarchical and `memory.events.local` is not: a
+/// `max` breach in a child counts in the child's local and hierarchical
+/// files and in the parent's hierarchical file only (Linux
+/// `memcg_memory_event`).
+#[cfg(feature = "cgroup-memory")]
+fn smoke_memcg_events_are_hierarchical() -> TestResult {
+    use crate::cgroupfs::memory;
+    crate::cgroupfs::register_controller(Arc::new(memory::MemoryController));
+    with_root_controller("memory", "t_memcg_events", |parent| {
+        if write_attr(parent, "cgroup.subtree_control", b"+memory").is_err() {
+            return TestResult::Fail("enable memory on events parent failed");
+        }
+        let child = match poll_once(parent.mkdir("leaf")) {
+            Some(Ok(child)) => child,
+            _ => {
+                let _ = write_attr(parent, "cgroup.subtree_control", b"-memory");
+                return TestResult::Fail("mkdir events leaf failed");
+            }
+        };
+        let pid: u64 = 4_200_000_122;
+        let cleanup = || {
+            task_exited(pid);
+            let _ = poll_once(parent.rmdir("leaf"));
+            let _ = write_attr(parent, "cgroup.subtree_control", b"-memory");
+        };
+        if attach_pid(&child, pid).is_err() || write_attr(&child, "memory.max", b"4096").is_err() {
+            cleanup();
+            return TestResult::Fail("configure events leaf failed");
+        }
+        let node = narf_memory::frame::local_node();
+        let _ = narf_memory::reclaim::take_reclaim_request(node);
+        let admitted = memory::charge_hook_for_test(pid, 8192);
+        let _ = narf_memory::reclaim::take_reclaim_request(node);
+        let max_of = |cg: &Arc<dyn DirOps>, file: &str| {
+            read_attr(cg, file).and_then(|block| stat_value(&block, "max"))
+        };
+        let counts = (
+            max_of(&child, "memory.events"),
+            max_of(&child, "memory.events.local"),
+            max_of(parent, "memory.events"),
+            max_of(parent, "memory.events.local"),
+        );
+        let swap_events = read_attr(&child, "memory.swap.events").unwrap_or_default();
+        cleanup();
+        if admitted {
+            return TestResult::Fail("over-limit charge was admitted");
+        }
+        if counts != (Some(1), Some(1), Some(1), Some(0)) {
+            return TestResult::Fail("memory.events is not hierarchical or .local is not local");
+        }
+        if swap_events != "high 0\nmax 0\nfail 0\n" {
+            return TestResult::Fail("memory.swap.events has the wrong shape");
+        }
+        TestResult::Pass
+    })
+}
+#[cfg(feature = "cgroup-memory")]
+kernel_test_in!(
+    "filesystem/cgroupfs/memcg",
+    smoke_memcg_events_are_hierarchical
+);
+
+/// The swap files Linux publishes on every non-root memory cgroup:
+/// `memory.swap.high` round-trips like `memory.swap.max`, `memory.swap.peak`
+/// reads a byte count, and none of them appears on the root.
+#[cfg(feature = "cgroup-memory")]
+fn smoke_memcg_swap_files() -> TestResult {
+    crate::cgroupfs::register_controller(Arc::new(crate::cgroupfs::memory::MemoryController));
+    let root = root_dir();
+    let result = with_root_controller("memory", "t_memcg_swap", |cg| {
+        if read_attr(cg, "memory.swap.high").as_deref() != Some("max\n") {
+            return TestResult::Fail("memory.swap.high does not start at max");
+        }
+        if write_attr(cg, "memory.swap.high", b"1048576").is_err()
+            || read_attr(cg, "memory.swap.high").as_deref() != Some("1048576\n")
+        {
+            return TestResult::Fail("memory.swap.high did not round-trip");
+        }
+        if write_attr(cg, "memory.swap.high", b"lots").is_ok() {
+            return TestResult::Fail("memory.swap.high accepted junk");
+        }
+        if read_attr(cg, "memory.swap.peak").as_deref() != Some("0\n") {
+            return TestResult::Fail("memory.swap.peak is not a byte count");
+        }
+        if read_attr(cg, "memory.numa_stat").is_none() {
+            return TestResult::Fail("memory.numa_stat is missing");
+        }
+        TestResult::Pass
+    });
+    if !matches!(result, TestResult::Pass) {
+        return result;
+    }
+    for file in ["memory.swap.high", "memory.swap.peak", "memory.swap.events"] {
+        if root.lookup(file).is_some() {
+            return TestResult::Fail("a swap file is shown on the root cgroup");
+        }
+    }
+    TestResult::Pass
+}
+#[cfg(feature = "cgroup-memory")]
+kernel_test_in!("filesystem/cgroupfs/memcg", smoke_memcg_swap_files);
+
 /// A cgroup removed while pages are still charged to it stays accountable:
 /// freeing those pages later returns the parent to its baseline, and the
 /// removed cgroup's id is released once nothing is charged to it.
