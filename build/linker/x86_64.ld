@@ -34,11 +34,13 @@ KERNEL_VIRT_BASE = 0xFFFFFFFF80000000;
  * of corrupting module text at run time. */
 KERNEL_IMAGE_SIZE = 0x40000000;   /* 1 GiB. LLD takes K/M, not G. */
 
-/* Space reserved for the KASLR relocation table. The full debug kernel
- * needs ~6 MiB (1.56M sites x 4 bytes + header); 8 MiB leaves room to grow
- * before the reservation has to be revisited. `cargo narf build relocs` errors out if a
+/* Space reserved for the KASLR relocation table. The x86_64 kernel-test
+ * image (every kernel test linked in) is the largest: its table reached
+ * 8,403,552 bytes (~2.1M sites x 4 bytes + header) in December 2026 and
+ * outgrew the old 8 MiB. 16 MiB leaves ~2x over that, the margin
+ * `KALLSYMS_RESERVE` keeps. `cargo narf build relocs` errors out if a
  * table does not fit rather than writing a short one. */
-KASLR_RELOC_RESERVE = 8M;
+KASLR_RELOC_RESERVE = 16M;
 
 /* Space reserved for the kernel symbol table (`/proc/kallsyms`). Filled after
  * linking by `cargo narf build kallsyms`, the same reserve-then-patch scheme as the
