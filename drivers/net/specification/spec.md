@@ -1217,6 +1217,45 @@ Host KABI-model coverage is `src/module_tests.rs`; the
 `modules/e2e/wired` kernel smoke loads the real `.ko`, checks its six
 match rows and probe rejection, and unloads it.
 
+### Wired module bring-up (tg3)
+
+`narf-drivers-net-tg3` exposes `register() -> i32` and, under
+`--no-default-features --features module`, compiles
+`src/module_probe.rs` over `drivers/net/module_platform.rs`; the built-in
+`tg3.rs` path is unchanged. The facade feature `tg3-module-only`
+suppresses the built-in PCI registration. The module claims the 20
+`tg3_pci_tbl` rows of the BCM5750, 5752, 5755 and 5787 families and
+refuses, with `-ENODEV`, any other ASIC revision read from
+`MISC_HOST_CTRL`, the 5750 A0, and boards whose SRAM configuration names
+a SerDes PHY or APE firmware. Vendor config dwords (`MISC_HOST_CTRL`,
+`PCISTATE`) go through `narf_pci_config_read32`/`_write32`; PCI command
+bits through `narf_pci_command`. The PCI Express device control and
+status writes of `tg3_chip_reset` are not issued, because the kernel owns
+that capability. NIC SRAM (bootcode mailboxes, ring control blocks) is
+reached through the PCI memory window. Bring-up follows
+`tg3_get_invariants`, `tg3_chip_reset`, `tg3_reset_hw` and
+`tg3_rings_reset` for those parts. The status block, the 512-entry
+standard, return and send rings, 200 RX buffers and 128 TX bounce
+buffers are allocated with a 32-bit DMA mask, so every BDINFO high word
+is zero. The chip runs in non-tagged status mode with INTx
+(`tg3_interrupt` semantics: the interrupt mailbox masks the chip while
+the pass runs) and the budgeted poller; without a line, the poller alone
+drives it. RX copies frames out and recycles the buffer to the producer
+slot (`tg3_recycle_rx`); VLAN tags stay in the frame
+(`RX_MODE_KEEP_VLAN_TAG`) unless ASF firmware is enabled, in which case a
+stripped tag is re-inserted. The copper PHY follows `tg3_phy_reset` and
+`tg3_setup_copper_phy`, including autonegotiated pause; link attention
+arrives in the status block, with a 1 s BMSR re-check. A 5 s TX stall, a
+bogus RX or TX ring index, or a `tg3_process_error` condition halts the
+chip and re-runs the bring-up with the KABI TX queue quiesced. ASF
+firmware gets the `tg3_timer` heartbeat and the driver-state mailbox
+signatures. Unload halts the chip, releases INTx and clears bus
+mastering; DMA buffers are released only when the DMA engines and bus
+mastering read back off. Offloads, jumbo frames, MSI, tagged status and
+power management are not covered. Host KABI-model coverage is
+`src/module_tests.rs`; the `modules/e2e/wired` kernel smoke loads the
+real `.ko`, checks its match rows and probe rejection, and unloads it.
+
 ## 4. Invariants & safety properties
 
 - Received frames are placed into buffers the driver domain *owns*; no

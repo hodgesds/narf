@@ -44,11 +44,13 @@
 //! enter a guest. Entry additionally requires the memory
 //! manager's pin authority (memslots backed by real pins,
 //! so NPT leaves cannot point at pages the VMM has
-//! unmapped — #3701) and XSAVE areas (without them guest
-//! vector state is neither saved nor isolated from the
-//! host's; wired by the XSAVE bridge slice, which derives
-//! the flag from the boot host mask at bridge
-//! construction). Until both are wired, checkout refuses with
+//! unmapped — #3701, wired) and XSAVE areas (without
+//! them guest vector state is neither saved nor
+//! isolated from the host's; wired by the XSAVE bridge
+//! slice, which derives the flag from the boot host
+//! mask at bridge construction). Until both are wired
+//! — on a host with no usable XSAVE mask, the XSAVE
+//! flag alone — checkout refuses with
 //! `ENOSYS` before allocating or enabling anything, and
 //! `KVM_RUN` keeps answering `ENOSYS` + `FAIL_ENTRY`
 //! exactly as it did when `run_backend` returned `None`.
@@ -70,11 +72,10 @@ use crate::svm_cpu::HsaveAllocator;
 /// authority first (#3701), XSAVE areas second.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub enum RunGateClosed {
-    /// Memslots are not backed by real MM pins yet
-    /// (`SET_USER_MEMORY_REGION` still answers `ENOSYS` on
-    /// main; the bridge backend syncs through
-    /// `NoPinAuthority`). Entering would run a guest whose
-    /// RAM the host cannot prove pinned.
+    /// Memslots are not backed by real MM pins. Entering
+    /// would run a guest whose RAM the host cannot prove
+    /// pinned. (Wired on main by #3701; the production
+    /// bridge sets this flag, fixtures may clear it.)
     PinAuthorityMissing,
     /// The backend was constructed without XSAVE areas
     /// (`xsave: None`, a host with no usable XSAVE mask):
@@ -110,9 +111,11 @@ pub struct RunGate {
 }
 
 impl RunGate {
-    /// Fully closed: no precondition wired. (Production
-    /// on main today is `{pin_authority: false,
-    /// xsave_areas: <host mask usable>}`.)
+    /// Fully closed: the default/fixture state.
+    /// Production on main today is `{pin_authority:
+    /// true, xsave_areas: <host mask usable>}` — both
+    /// preconditions wired (#3701 pin authority, XSAVE
+    /// bridge slice).
     pub const CLOSED: Self = Self {
         pin_authority: false,
         xsave_areas: false,

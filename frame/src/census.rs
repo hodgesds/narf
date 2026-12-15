@@ -427,6 +427,49 @@ pub fn capture() {
 // head is the judge: if the census smoke fails there, this
 // correction is wrong, not the snapshot.
 //
+// CORRECTION (2026-12-08, merge #3173, tip a84b23b1): the
+// 2026-12-08 #3159 table predates the sysfs/debugfs feature merge
+// (#3173, 91 commits), so the fixture failed on the tip for baseline
+// reasons — subsys 176→181, device 35→39, late 95→100, fs 7→9,
+// early 2→3, arch 0→1. The table below is RE-DERIVED from the CI
+// habitat: the branch run's kernel-test x86_64 log (run 48203769727,
+// job 147969346740 — nine agreeing boots, byte-identical executed
+// composition)
+// plus the seven Subsys execution-time tail appends (unchanged;
+// the branch touches no tail registration site). The re-derivation
+// was cross-checked a second way before landing: the branch diff's
+// registration changes (18 `narf_init::register` lines) predict the
+// snapshot exactly — same per-stage counts and the same first
+// divergence per stage — so the table is derived from the boots and
+// confirmed by the diff, not hand-patched entry by entry. Per-stage
+// delta, all from #3173: early gains `dynamic-debug` (last; the
+// filesystem crate's register runs after initramfs); arch gains
+// `mce` (first Arch registration ever, x86_64-only); subsys gains
+// `i2c-dev` (before `i801-smbus`), `rtc-cmos` (before
+// `acpi-battery`), `acpi-wmi` (before `wmi-vendors`) and `devfreq`
+// (before `lps0`, first in power's run), and renames `think-lmi` →
+// `firmware-attributes` in place; fs gains `dynamic-debug-control`
+// and `debugfs-wakeup-sources` (first two of the filesystem run,
+// before `devfs-mount`); device gains `amd64-edac`, `igen6-edac`,
+// `intel-pmc-core` (before `amd-pmc`) and `intel-scu-ipc` (after
+// `thinkpad-led`); late gains `suspend-stats-debugfs` (before
+// `hibernate-resume`, first in power's run), `typec-usb-role-class`
+// (before `usbpd-ucsi-acpi`, first in usbpd's run), `mce-late`
+// (before `acpi-sbs`, first in platform's run) and `intel-pmc-mux`
+// (after `power-service-wiring`). Total is now 336.
+// CORRECTION (2026-12-09, tip 62bfa6c7, merges #3182, #3183, #3184):
+// the 2026-12-08 table predates four registrations that landed on
+// main after a84b23b, so the fixture would fail on the tip for
+// baseline reasons -- subsys 181->184, fs 9->10. Subsys gains
+// `drm-dp-aux-dev` (before `aspeed-pci`), `acpi-scan` (before
+// `smbus`) and `samsung-galaxybook` (before `acpi-thermal`,
+// x86_64-only); fs gains `debugfs-blk-mq` (after
+// `debugfs-wakeup-sources`). Each is inserted at its
+// registration-order position (bare_main call order plus
+// in-function order); the aarch64-only `rtc-pl031` is NOT added.
+// Total is now 340.
+// The aarch64 baseline is still `None` (see below); this
+// re-derivation covers x86_64 only.
 // DELTA (2026-12-13, #3573 Pi thermal/watchdog/RNG lane): three
 // Subsys registrations added, all unconditional DT-match
 // registrations that touch no hardware at registration time:
@@ -437,9 +480,55 @@ pub fn capture() {
 // before `serial-8250`). Subsys is now 179. Derived from the
 // registration sites and frame's crate call order, not a fresh
 // capture; CI's census smoke is the judge.
+// REBASE UNION (2026-12-13): the two notes above were recorded
+// against different bases (this branch: subsys 184, total 340;
+// the tip: subsys 179 = 176 + the three #3573 names). The table
+// below is their hunk-union -- every name from both sides, the
+// #3573 trio at its recorded position -- so subsys is
+// 184 + 3 = 187 and the total is 343. That arithmetic is not a
+// fresh capture: registrations that landed on main after
+// 2026-12-09 without a census-table update are not accounted
+// for here and may require a re-derivation. CI's census smoke
+// on the rebased head is the judge.
 //
-// The recording is reality, not an ideal: on x86_64 the `arch` stage
-// is empty and `ipmi`, `itco_wdt`, and `usb-r8152` each register
+// RE-DERIVATION (2026-12-14, rebase onto origin/main 67555648):
+// the 343 table above was judged by CI on this branch's previous
+// head (run 49139169351, kernel-test x86_64 job 151170919137):
+// only core (1 recorded, 3 composed, first divergence
+// `loadavg-sampler`) and late (100 recorded, 101 composed,
+// `freq-invariance` at index 72) mismatched, so the composed
+// snapshot at that base was exactly the table plus
+// `loadavg-sampler`/`ntp-second-timer` (core, filesystem's
+// register runs before smbios's `dmi-scan`) and
+// `freq-invariance` (late, after `cpufreq-init`). From that
+// base to 67555648 the register-site diff is exactly fourteen
+// additions and no removals, renames, or call-order changes
+// (the one new bare_main call, `narf_clk`, registers nothing):
+// subsys gains `genet` (after `enic`), `ath12k` (after
+// `ath11k`), `bcm2835-gpio-dt` (after `ath9k`, gpio is called
+// between wireless and i2c), `lpss-i2c-pci` (after `i2c-dev`),
+// `bcm2835-i2c-dt` (after `i801-smbus`), `intel_adl_admission`
+// (after `proc_thermal`, x86_64-only), and `bcm2835-spi-dt` /
+// `bcm2835-aux-spi-dt` (after `intel-spi-flash`); device gains
+// `bcm2835-gpio` (after `amd-fch-gpio`), `bcm2835-i2c` (after
+// `lpss-i2c`), `bcm2835-spi` / `bcm2835-aux-spi` (after
+// `cadence-spi`), and `brcmstb-pcie` (before `pci-probe-all`).
+// The aarch64-only `pi-firmware-fb` is NOT added. Cross-check:
+// main run 49295142881's kernel-test (gpu) x86_64 boot at
+// 3165bfba executed early 3 / core 3 / postcore 2 / arch 1 /
+// subsys 184 / fs 10 / device 43 / late 101, exactly this
+// table's executed counts at that head (snapshot minus the
+// seven Subsys tail appends); the five registrations between
+// 3165bfba and 67555648 (`lpss-i2c-pci`, `intel_adl_admission`,
+// `bcm2835-aux-spi-dt`, `bcm2835-aux-spi`, `ath12k`) account
+// for the rest. Total is now 359: early 3, core 3, postcore 2,
+// arch 1, subsys 195, fs 10, device 44, late 101. The
+// `intel-npu` entry keeps main's `intel-npu-no-builtin` cfg
+// gate (semantic union). CI's census smoke on the rebased
+// head is the judge.
+//
+// The recording is reality, not an ideal: `ipmi`, `itco_wdt`,
+// and `usb-r8152` each register
 // twice at Subsys (pre-existing duplicate registrations; the census
 // exists to surface exactly this kind of drift — fixing them is not
 // this lane's scope).
@@ -453,10 +542,14 @@ pub fn capture() {
 
 #[cfg(target_arch = "x86_64")]
 const BASELINE_X86_64: [&[&str]; 8] = [
-    &["initramfs-stage", "luks-credential-provider"], // early: 2
-    &["dmi-scan"],                                    // core: 1
-    &["cpu-idle", "thermal-registry"],                // postcore: 2
-    &[],                                              // arch: 0
+    &[
+        "initramfs-stage",
+        "luks-credential-provider",
+        "dynamic-debug",
+    ], // early: 3
+    &["loadavg-sampler", "ntp-second-timer", "dmi-scan"], // core: 3
+    &["cpu-idle", "thermal-registry"],                    // postcore: 2
+    &["mce"],                                             // arch: 1
     &[
         "modules-abi",
         "modules-initramfs-autoload",
@@ -510,9 +603,14 @@ const BASELINE_X86_64: [&[&str]; 8] = [
         "rtw89",
         "brcmfmac",
         "ath11k",
+        "ath12k",
         "ath10k",
         "ath9k",
+        "bcm2835-gpio-dt",
+        "i2c-dev",
+        "lpss-i2c-pci",
         "i801-smbus",
+        "bcm2835-i2c-dt",
         "piix4-smbus",
         "ahci",
         "megaraid",
@@ -539,6 +637,7 @@ const BASELINE_X86_64: [&[&str]; 8] = [
         "usb-msc",
         "usb-fp-lifecycle",
         "usb-xpad",
+        "usbcore-params",
         "xhci",
         "ehci",
         "ohci",
@@ -565,11 +664,14 @@ const BASELINE_X86_64: [&[&str]; 8] = [
         "alienware-wmi",
         "surface-acpi",
         "system76-acpi",
+        "acpi-scan",
         "smbus",
         "tpm",
         "acpi-ec",
+        "rtc-cmos",
         "acpi-battery",
         "acpi-ac-adapter",
+        "samsung-galaxybook",
         "acpi-thermal",
         "acpi-fan",
         "pwm-fan-dt",
@@ -584,10 +686,12 @@ const BASELINE_X86_64: [&[&str]; 8] = [
         "mei-me",
         "intel_vsec",
         "proc_thermal",
+        "intel_adl_admission",
         "amd-aoac",
+        "acpi-wmi",
         "wmi-vendors",
         "laptop-vendor-drivers",
-        "think-lmi",
+        "firmware-attributes",
         "hwmon-k10temp",
         "hwmon-nct6775",
         "hwmon-it87",
@@ -605,8 +709,11 @@ const BASELINE_X86_64: [&[&str]; 8] = [
         "serial-acpi",
         "serial-pl011",
         "intel-spi-flash",
+        "bcm2835-spi-dt",
+        "bcm2835-aux-spi-dt",
         "bochs-display",
         "amdgpu-pci",
+        "drm-dp-aux-dev",
         "aspeed-pci",
         "intel-gpu-pci",
         "qxl-gpu-pci",
@@ -620,6 +727,7 @@ const BASELINE_X86_64: [&[&str]; 8] = [
         "acp6-pci",
         "acp63-sdw-pci",
         "btintel-pcie",
+        "devfreq",
         "lps0",
         "s3-resume-hook",
         "cpu-pstate",
@@ -639,28 +747,37 @@ const BASELINE_X86_64: [&[&str]; 8] = [
         "itco_wdt",
         "pl011",
         "psmouse",
-    ], // subsys: 179
+    ], // subsys: 195
     &[
         "modules-sysfs",
+        "dynamic-debug-control",
+        "debugfs-wakeup-sources",
+        "debugfs-blk-mq",
         "devfs-mount",
         "devshm-mount",
         "procfs-mount",
         "cgroupfs-mount",
         "proc-pressure",
         "firmware-scan-initramfs",
-    ], // fs: 7
+    ], // fs: 10
     &[
         "ath11k-ahb",
         "amd-fch-gpio",
+        "bcm2835-gpio",
         "intel-pch-gpio",
         "amd-fch-i2c",
         "lpss-i2c",
+        "bcm2835-i2c",
         "intel-vmd",
         "usb4-nhi",
         "fingerprint",
+        "amd64-edac",
+        "igen6-edac",
+        "intel-pmc-core",
         "amd-pmc",
         "amd-pmf",
         "thinkpad-led",
+        "intel-scu-ipc",
         "watchdog/itco",
         "backlight/acpi-video",
         "backlight/intel",
@@ -673,6 +790,8 @@ const BASELINE_X86_64: [&[&str]; 8] = [
         "amd-fch-spi",
         "intel-lpss-spi",
         "cadence-spi",
+        "bcm2835-spi",
+        "bcm2835-aux-spi",
         "pl022-spi",
         "i2c-hid-probe",
         "i2c-hid-bind",
@@ -682,15 +801,17 @@ const BASELINE_X86_64: [&[&str]; 8] = [
         "i8042-kbd",
         "i8042-mouse",
         "psmouse-extensions",
+        "brcmstb-pcie",
         "pci-probe-all",
         "jc42",
         "spd5118",
-    ], // device: 35
+    ], // device: 44
     &[
         "bpf-leds/worker",
         "nvme-aer-supervisor",
         "virtio-input-pump",
         "virtio-mem-config-pump",
+        "typec-usb-role-class",
         "usbpd-ucsi-acpi",
         "usbpd-tcpc-probe",
         "rtsx-card-poll",
@@ -701,8 +822,10 @@ const BASELINE_X86_64: [&[&str]; 8] = [
         "usb4-native-cm",
         "fat-bootlog",
         "btrfs-crash-check",
+        "mce-late",
         "acpi-sbs",
         "power-service-wiring",
+        "intel-pmc-mux",
         "rfkill-userspace",
         "wmi-userspace-surfaces",
         "hwmon-sysfs-bridge",
@@ -737,6 +860,7 @@ const BASELINE_X86_64: [&[&str]; 8] = [
         "bluetooth-devfs",
         "bluetooth-sysfs",
         "bluetooth-mgmt",
+        "suspend-stats-debugfs",
         "hibernate-resume",
         "hibernate-e2e",
         "power-monitor",
@@ -750,10 +874,12 @@ const BASELINE_X86_64: [&[&str]; 8] = [
         "acpi-battery-notify",
         "power-sysfs-bridge",
         "power-runtime-sysfs",
+        "reboot-sysfs",
         "pcie-aspm-param",
         "powercap-intel-rapl",
         "cpu-frequency-telemetry",
         "cpufreq-init",
+        "freq-invariance",
         "initramfs-mount-at-boot",
         "measured-boot",
         "fb-console-install",
@@ -782,7 +908,7 @@ const BASELINE_X86_64: [&[&str]; 8] = [
         "virtio-gpu-splash",
         "mt76-firmware",
         "amdgpu-discrete-firmware",
-    ], // late: 95
+    ], // late: 101
 ];
 
 /// The recorded baseline for the running arch, if one has been
@@ -911,7 +1037,7 @@ const STORAGE_GROUP_NAMES: &[&str] = &[
 // check) but cannot map an unknown stem to a manifest name, so it
 // excuses one unknown loaded name per unknown `modules_load`
 // entry. The exclusion smoke ignores unknown stems entirely. A
-// `--module-crate` entry for one of the thirteen drivers below in a
+// `--module-crate` entry for one of the fourteen drivers below in a
 // build where that driver is ALSO built in (no `*-module-only`
 // hatch) trips the exclusion smoke: built-in + `.ko` for the same
 // driver is only sound with the hatch, which suppresses the
@@ -928,7 +1054,7 @@ struct ModuleDriver {
     /// `lib/modules/narf_drivers_net_e1000.ko`.
     stem: &'static str,
     /// `Module::name()`: the crate's `narf_driver! { name: ... }`
-    /// manifest name — equal to the config key for all thirteen.
+    /// manifest name — equal to the config key for all fourteen.
     module_name: &'static str,
     /// Built-in initcall names the driver registers when linked
     /// (`narf_init::registered_names`), from the facade register
@@ -939,13 +1065,13 @@ struct ModuleDriver {
     builtin_names: &'static [&'static str],
 }
 
-/// The thirteen net and storage valid `"m"` keys (translator authority:
+/// The fourteen net and storage valid `"m"` keys (translator authority:
 /// `configs::MODULE_CRATES` in `build/cargo-narf/src/dev/configs.rs`),
 /// as the census observes them. Stems grounded in
 /// `composition::module_guest_path` (package with `-` → `_` plus
 /// `.ko`); module names grounded in each crate's `narf_driver!`
 /// name (`atheros`, `e1000`, `forcedeth`, `i40e`, `igb`, `igc`,
-/// `ixgbe`, `mlx4`, `aqc1xx`, `realtek`, `rtl8139`, `vmxnet3`,
+/// `ixgbe`, `mlx4`, `aqc1xx`, `realtek`, `rtl8139`, `tg3`, `vmxnet3`,
 /// `nvme`);
 /// built-in names grounded in the facade register sites and the
 /// `*_GROUP_NAMES` tables above. A key gains a row here exactly
@@ -1021,6 +1147,12 @@ const MODULE_DRIVERS: &[ModuleDriver] = &[
         stem: "narf_drivers_net_rtl8139",
         module_name: "rtl8139",
         builtin_names: &["rtl8139"],
+    },
+    ModuleDriver {
+        group: "net",
+        stem: "narf_drivers_net_tg3",
+        module_name: "tg3",
+        builtin_names: &["tg3"],
     },
     ModuleDriver {
         group: "net",

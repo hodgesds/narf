@@ -7,26 +7,26 @@
 //!
 //! Execution order is Linux's IP-init order (tracker #2455):
 //! MemoryTraining, Psp, Smu, Gmc, Ih, Thermal, then Cp, Sdma,
-//! Submitter, Vcn and Dcn. The first six stages execute here; every
+//! Submitter, Vcn and Dcn. The first seven stages execute here; every
 //! later stage fails closed with [`Error::StageUnavailable`] until its
 //! prerequisites land — never a silent skip. The PSP/SMU/GMC dependency
 //! order is honored (PSP/SMU before GMC, GMC before IH/SDMA), IH
 //! enables before the thermal IRQ state arms (SMU late-init in Linux,
-//! independent of GFX, so thermal protection is live even while the
-//! Cp stage still fails closed), and the run quarantines the boot
+//! independent of GFX, so thermal protection is live even if a
+//! later stage still fails closed), and the run quarantines the boot
 //! console on the first failing stage, as the framebuffer handoff
 //! requires.
 //!
-//! What still gates Cp/Sdma/Submitter/Vcn/Dcn, exactly: no Navi31
-//! graphics firmware set type and no PSP `load_gfx` for GC 11.0.0
-//! (TOC, SDMA, PFP/ME/MEC, MES x3, RLC, VCN — tabled as `NAVI31_FW`
-//! in `amdgpu.rs`, never opened or uploaded here), so the CP/MES,
-//! SDMA and VCN engines have no firmware to execute; no BAR2 doorbell
-//! mapping is retained by this owner, so no kernel queue can be
-//! rung; and no verified kernel queues exist to hand the GFX11
-//! submitter or to register client SDMA entities against —
-//! registering either without them would advertise submission that
-//! cannot run. The DMUB firmware is retained as validated bytes; the
+//! The Cp stage PSP-loads the validated RDNA3 graphics set
+//! (`amdgpu_rdna3_firmware`: SDMA, PFP/ME/MEC, MES sched+KIQ, RLC
+//! with AUTOLOAD_RLC, VCN, DMCUB) and waits for CP idle + RLC
+//! BOOTLOAD_COMPLETE. What still gates Sdma/Submitter/Vcn/Dcn,
+//! exactly: no BAR2 doorbell mapping is retained by this owner, so
+//! no kernel queue can be rung even though the SDMA/VCN firmware is
+//! now loaded; and no verified kernel queues exist to hand the
+//! GFX11 submitter or to register client SDMA/VCN entities against
+//! — registering either without them would advertise submission
+//! that cannot run. The DMUB firmware is retained as validated bytes; the
 //! live DMUB owner waits for the DCN executor lane (the shared
 //! `Prepared` borrows its image and VBIOS, so it cannot be retained
 //! here). Silicon-untested: no 7000-series card; fixture-validated
@@ -40,7 +40,7 @@ use crate::{
     amdgpu_psp13::Psp13FirmwareSet,
     amdgpu_psp_boot as sos, amdgpu_psp_ring as psp,
     amdgpu_rdna3::Rdna3Chip,
-    amdgpu_smu as smu, amdgpu_smu_navi31 as smu13,
+    amdgpu_rdna3_firmware, amdgpu_smu as smu, amdgpu_smu_navi31 as smu13,
     amdgpu_vram::Pool,
     amdgpu_vram_boot::Training,
 };
@@ -68,6 +68,8 @@ pub struct Report {
     pub aperture: Option<gmc::Aperture>,
     /// How IH IVs reach the host once the Ih stage has run.
     pub ih_delivery: Option<ih::Delivery>,
+    /// CP idle / RLC bootload sample once the Cp stage has run.
+    pub gfx_boot: Option<psp::GfxBootStatus>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -78,8 +80,8 @@ pub enum Error {
     Allocation,
     Revoked,
     DeviceGone,
-    /// A stage whose prerequisites do not exist yet (CP/RLC/MES,
-    /// SDMA 6.0, the GFX11 submitter, VCN/JPEG 4.0, the DCN
+    /// A stage whose prerequisites do not exist yet (SDMA kernel
+    /// ring, the GFX11 submitter, VCN/JPEG entities, the DCN
     /// executor — see the module docs for the exact blockers):
     /// fail closed, never a silent skip.
     StageUnavailable(Stage),
@@ -90,6 +92,7 @@ pub enum Error {
     Gmc(gmc::Error),
     Ih(ih::Error),
     Thermal(power::thermal::Error),
+    GraphicsFirmware(amdgpu_rdna3_firmware::Error),
     Dmub(dmub::FirmwareError),
     Registry(narf_firmware::FirmwareError),
 }
@@ -108,6 +111,8 @@ pub struct Firmware {
     /// image and VBIOS, so the bytes are retained here and prepared by
     /// the DCN executor lane, not in this file.
     dmcub: Vec<u8>,
+    /// The validated RDNA3 graphics set the Cp stage PSP-loads.
+    graphics: amdgpu_rdna3_firmware::Firmware,
 }
 
 struct OpenBlob(&'static str);
@@ -166,10 +171,19 @@ impl Firmware {
             .map_err(|_| Error::Revoked)??;
         let dmub_firmware = dmub::Firmware::open(gpu, registry).map_err(Error::Dmub)?;
         let _ = dmub_firmware.prepare_from_gpu(gpu).map_err(Error::Dmub)?;
+        // The complete graphics set is opened and validated now, so a
+        // missing/malformed blob fails before any hardware is touched,
+        // never mid-sequence at the Cp stage. Kicker is Linux's
+        // `amdgpu_is_kicker_fw`: exactly (0x744B, PCI rev 0x00).
+        let chip = Rdna3Chip::of(gpu).ok_or(Error::Unsupported)?;
+        let kicker = gpu.chip.did == 0x744B && gpu.chip.revision == 0;
+        let graphics = amdgpu_rdna3_firmware::Firmware::open(chip, kicker, registry)
+            .map_err(Error::GraphicsFirmware)?;
         Ok(Self {
             sos,
             smc,
             dmcub: dmub_firmware.bytes().to_vec(),
+            graphics,
         })
     }
     /// The retained DMCUB bytes, for the DCN executor lane.
@@ -278,6 +292,7 @@ struct Hardware {
     gmc: Option<gmc::Gmc>,
     ih: Option<ih::Ih>,
     ih_delivery: Option<ih::Delivery>,
+    gfx_boot: Option<psp::GfxBootStatus>,
 }
 impl Backend for Hardware {
     async fn step(&mut self, stage: Stage) -> Result<(), Error> {
@@ -348,7 +363,7 @@ impl Backend for Hardware {
                 // `smu_late_init`; the board default stands in if
                 // that one read is refused). Installation cannot wait
                 // for full boot success: the sequence still fails
-                // closed at Cp, and hwmon must be live by then.
+                // closed at Sdma, and hwmon must be live by then.
                 // SAFETY: PSP has loaded SMU 13.0.0 above; constructor's
                 // exclusive device/pool ownership persists, no mailbox
                 // command is outstanding, and the owner is retained in
@@ -379,11 +394,12 @@ impl Backend for Hardware {
                 // SAFETY: the owned pool, trained VRAM and accepted firmware
                 // persist; automatic gating and all queues are off.
                 // `Gmc::initialize` documents "completed PSP/RLC startup":
-                // PSP is done above; RLC boot belongs to the parked Cp
-                // lane. The stage still runs because `initialize_inner`'s
+                // PSP is done above; RLC boot runs in the Cp stage,
+                // after GMC in Linux IP order. The stage still runs
+                // because `initialize_inner`'s
                 // actual register footprint is the two hubs, the NBIO
                 // remap and the TLB flush — no RLC register is touched —
-                // and the Cp lane re-verifies the pairing when it lands.
+                // and the Cp stage's RLC bootload proof re-verifies it.
                 self.gmc = Some(
                     unsafe { gmc::Gmc::new(&self.gpu, self.authority, &self.pool) }
                         .map_err(Error::Gmc)?,
@@ -441,13 +457,25 @@ impl Backend for Hardware {
                 monitor.arm().map_err(Error::Thermal)?;
                 spawn_thermal(monitor, subscriptions);
             }
-            // Cp/Sdma/Submitter/Vcn/Dcn have no executable owner yet:
-            // the graphics firmware set is never PSP-loaded, no BAR2
-            // doorbells or verified kernel queues exist, and the DCN
+            Stage::Cp => {
+                // PSP-load the complete graphics set (SDMA/CP/MES/RLC/
+                // VCN/DMCUB, AUTOLOAD_RLC after RLC_G) and prove CP
+                // idle + RLC BOOTLOAD_COMPLETE. This is firmware
+                // acceptance and RLC boot only: no MES KIQ/gfx queues
+                // are programmed and no submitter is registered here.
+                let psp = self.psp.as_mut().ok_or(Error::Invalid)?;
+                psp.load_gfx_rdna3(&self.firmware.graphics)
+                    .await
+                    .map_err(Error::Psp)?;
+                self.gfx_boot = Some(psp.wait_gfx_boot_rdna3().await.map_err(Error::Psp)?);
+            }
+            // Sdma/Submitter/Vcn/Dcn have no executable owner yet:
+            // their firmware is loaded by the Cp stage, but no BAR2
+            // doorbells or verified kernel queues exist and the DCN
             // executor is unbuilt (module docs). Fail closed with the
             // stage named, never a silent skip and never a registered
-            // submitter or SDMA entity that cannot run.
-            Stage::Cp | Stage::Sdma | Stage::Submitter | Stage::Vcn | Stage::Dcn => {
+            // submitter or SDMA/VCN entity that cannot run.
+            Stage::Sdma | Stage::Submitter | Stage::Vcn | Stage::Dcn => {
                 return Err(Error::StageUnavailable(stage))
             }
         }
@@ -461,6 +489,7 @@ impl Backend for Hardware {
             smu: self.smu,
             aperture: self.gmc.as_ref().and_then(gmc::Gmc::aperture),
             ih_delivery: self.ih_delivery,
+            gfx_boot: self.gfx_boot,
         })
     }
 }
@@ -575,6 +604,7 @@ impl ColdBoot {
                     gmc: None,
                     ih: None,
                     ih_delivery: None,
+                    gfx_boot: None,
                 },
                 state: State::Prepared,
             }),

@@ -156,7 +156,7 @@ pub const STORAGE_KEYS: &[&str] = &[
 /// brings the device up (BAR/DMA, rings, netif/block publish)
 /// instead of returning `-ENOSYS`.
 ///
-/// Valid `"m"` keys (13 of 26):
+/// Valid `"m"` keys (14 of 26):
 /// * net `aqc1xx` — full Linux-ported Atlantic driver over the
 ///   module backend (`aq_pci_probe`, rings, 1 ms poller).
 /// * net `atheros` — atl1c (AR813x/AR815x) bring-up over the KABI
@@ -183,12 +183,16 @@ pub const STORAGE_KEYS: &[&str] = &[
 /// * net `rtl8139` — RTL8139 bring-up over the KABI (64K RX ring
 ///   below 4 GiB, four TX buffers, INTx plus the budgeted poller,
 ///   `network::publish`).
+/// * net `tg3` — Tigon3 BCM5750/5752/5755/5787 copper bring-up over
+///   the KABI (Linux chip reset and `tg3_reset_hw`, 32-bit status
+///   block and rings, INTx plus the budgeted poller,
+///   `network::publish`).
 /// * net `vmxnet3` — VMware paravirtual NIC bring-up (shared area,
 ///   one TX/RX queue pair, MSI-X or polled, `network::publish`).
 /// * storage `nvme` — polled NVMe host, publishes namespaces.
 ///
-/// NOT valid `"m"` (13 keys): every other net key (`bnxt`,
-/// `cxgb4`, `enic`, `genet`, `mlx5`, `tg3`) and every
+/// NOT valid `"m"` (12 keys): every other net key (`bnxt`,
+/// `cxgb4`, `enic`, `genet`, `mlx5`) and every
 /// storage-facade
 /// key (`ahci`, `megaraid`, `mpt3sas`, `rtsx`, `sdhci`,
 /// `smartpqi`, `vmd`). `genet` has no module build at all
@@ -216,6 +220,7 @@ pub const MODULE_CRATES: &[(&str, &str, &str)] = &[
     ("net", "mlx4", "narf-drivers-net-mlx4"),
     ("net", "realtek", "narf-drivers-net-realtek"),
     ("net", "rtl8139", "narf-drivers-net-rtl8139"),
+    ("net", "tg3", "narf-drivers-net-tg3"),
     ("net", "vmxnet3", "narf-drivers-net-vmxnet3"),
     ("storage", "nvme", "narf-drivers-nvme"),
 ];
@@ -900,7 +905,6 @@ mod tests {
         // is still a hard error (§5.2): the error names the driver
         // and the reason (probe returns -ENOSYS).
         for (text, key) in [
-            ("[drivers.net]\ntg3 = \"m\"\n", "tg3"),
             ("[drivers.net]\nbnxt = \"m\"\n", "bnxt"),
             ("[drivers.storage]\nahci = \"m\"\n", "ahci"),
             ("[drivers.storage]\nvmd = \"m\"\n", "vmd"),
@@ -1449,7 +1453,7 @@ mod tests {
             stage.contains(r#"dest="assets/$stem-$arch.ko""#),
             "staging step must name assets <stem>-<arch>.ko: {stage}"
         );
-        for check in ["x86_64) want=28", "aarch64) want=28", "-eq 56"] {
+        for check in ["x86_64) want=28", "aarch64) want=29", "-eq 57"] {
             assert!(
                 stage.contains(check),
                 "staging step must check {check}: {stage}"
