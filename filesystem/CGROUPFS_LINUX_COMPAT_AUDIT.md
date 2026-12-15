@@ -55,7 +55,7 @@ The audit followed both the VFS surface and the task/accounting paths:
 | I/O parser/accounting | Default weight and per-device max records have strict syntax; statistics are hierarchical | Invalid prefixes and empty limit records are rejected; accounted block submits update `io.stat`. |
 | Cpuset v2 | Requested/effective CPU and memory masks; no v1 `memory_migrate` file | CPU affinity and future memory placement receive effective masks. The v1-only file was removed. |
 | Device controller | v2 has no `devices.*` files; `BPF_PROG_TYPE_CGROUP_DEVICE` programs attached with `BPF_PROG_ATTACH(BPF_CGROUP_DEVICE)` decide device open and mknod | Programs attach with Linux's none/override/multi/replace rules and revisions, `BPF_PROG_QUERY` reports attached and effective lists, and device opens and mknod run the caller's effective programs, refusing with `EPERM` unless all allow. |
-| PSI feature selection | Linux exposes cgroup PSI only when PSI is configured and enabled | `cgroup-psi` gates the switch and all three pressure files; the base `cgroup` feature exposes none. `cgroup-all` opts in. |
+| PSI feature selection | Linux exposes cgroup PSI only when PSI is configured and enabled | `cgroup-psi` gates the switch, all three pressure files and the scheduler's stall accounting (`narf-scheduler/psi`); the base `cgroup` feature exposes none and `/proc/pressure` reads zeros. `cgroup-all` opts in. |
 
 ## Remaining differences
 
@@ -74,9 +74,15 @@ conformance.
 3. **I/O limit enforcement.** `io.max` and `io.latency` retain policy, but the
    block scheduler has no token-bucket or latency-controller path. I/O
    accounting is real; throttling is not.
-4. **PSI accounting and triggers.** When `cgroup-psi` is enabled, files render
-   the Linux wire shape with zero values. Stall accounting, writable trigger
-   registration, poll wakeups, and per-open trigger lifetime are absent.
+4. **PSI coverage and triggers.** When `cgroup-psi` is enabled, the scheduler
+   tracks each task's running, on-CPU, I/O-wait and memory-stall states per
+   CPU, the way `kernel/sched/psi.c` does, and every cgroup's pressure files
+   and `/proc/pressure` report real `some`/`full` totals and 10/60/300 s
+   averages. I/O waits are counted where `IoWait` brackets them and memory
+   stalls where a task parks for reclaim; waits that block the CPU in
+   `block_on`, page-cache fills, swap-in, `memory.high` throttling and IRQ
+   pressure are not counted. Writable trigger registration, poll wakeups and
+   per-open trigger lifetime are absent.
 5. **Cpuset descendant updates.** A local CPU/memory-mask write updates current
    members, but a later parent narrowing does not recompute already-created
    descendant states. Partition-root and isolated-CPU scheduling semantics are

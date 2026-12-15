@@ -11107,6 +11107,12 @@ pub fn register_initcalls() {
         narf_scheduler::loadavg::start();
         InitResult::Ok
     });
+    // Pressure stall averages (`psi_avgs_work`): every two seconds once
+    // workqueues run. A no-op without PSI accounting.
+    narf_init::register(Stage::Core, "psi-averages", || {
+        narf_scheduler::psi::start();
+        InitResult::Ok
+    });
     // The NTP discipline's per-second step (`second_overflow()`): narf-time
     // sits below narf-init, so its timer is started here too, once the
     // clocks are calibrated. It serves adjtimex(2) and the SNTP client.

@@ -16,14 +16,12 @@
 //! full avg10=0.00 avg60=0.00 avg300=0.00 total=0
 //! ```
 //!
-//! `cpu` has only the `some` line (a CPU is never "fully" stalled —
-//! there is always a runnable task the moment one exists); `memory`
-//! and `io` carry both `some` and `full`.
+//! Every file has a `some` and a `full` line; the system as a whole is
+//! never CPU-full, so cpu's `full` line reads zero, as on Linux since 5.13.
 //!
-//! NARF has no real pressure accounting, so every window and the
-//! `total` read back as zero — which is exactly what an idle Linux box
-//! reports. We deliberately do NOT fabricate an accounting subsystem;
-//! all-zeros is a correct, unloaded-system answer.
+//! The figures are the scheduler's system-wide pressure group
+//! ([`narf_scheduler::psi`]), real when the kernel is built with PSI
+//! accounting (`cgroup-psi`) and zero otherwise.
 //!
 //! **Why this exists at all:** systemd's memory-pressure event source
 //! opens `/proc/pressure/memory`, `write(2)`s a trigger threshold like
@@ -33,15 +31,13 @@
 //! (the pre-PSI NARF state) systemd logs
 //! `Failed to establish memory pressure event source, ignoring: Bad
 //! file descriptor` and disables the feature. So the fix is not to
-//! model pressure — it is to make the fd *valid, writable, and
-//! pollable-but-quiescent*:
+//! make the fd *valid, writable, and pollable-but-quiescent*:
 //!
-//!   * `read`  → the static all-zeros text above.
+//!   * `read`  → the current figures.
 //!   * `write` → accept the trigger and return the byte count (never
-//!     `-EINVAL`); we don't act on it because pressure never rises.
+//!     `-EINVAL`); triggers are not evaluated yet.
 //!   * `poll`  → advertise `POLLOUT` only (writable), never `POLLIN`
-//!     or `POLLPRI`, so an `EPOLLPRI` waiter parks forever on an idle
-//!     system — the correct "threshold never crossed" behaviour.
+//!     or `POLLPRI`, so an `EPOLLPRI` waiter parks until triggers land.
 //!
 //! Linux ref: `kernel/sched/psi.c` (`psi_show`, `psi_trigger_create`)
 //! and `Documentation/accounting/psi.rst`.
@@ -73,24 +69,16 @@ impl Resource {
     }
 }
 
-/// Render the exact bytes a pressure file returns. All windows and the
-/// stall total read back zero (idle system). `cpu` emits only the
-/// `some` line; `memory`/`io` emit `some` then `full`.
-///
-/// The trailing newline on each line matches Linux's `seq_printf`
-/// output — tools (and systemd) parse line-by-line and expect it.
+/// The text of `/proc/pressure/<res>`: the system group's `some` and
+/// `full` lines (`psi_show`). The system is never CPU-full, so cpu's
+/// `full` line reads zero, as on Linux since 5.13.
 fn render(res: Resource) -> String {
-    const SOME: &str = "some avg10=0.00 avg60=0.00 avg300=0.00 total=0\n";
-    const FULL: &str = "full avg10=0.00 avg60=0.00 avg300=0.00 total=0\n";
-    match res {
-        Resource::Cpu => String::from(SOME),
-        Resource::Memory | Resource::Io => {
-            let mut s = String::with_capacity(SOME.len() + FULL.len());
-            s.push_str(SOME);
-            s.push_str(FULL);
-            s
-        }
-    }
+    let res = match res {
+        Resource::Cpu => narf_scheduler::psi::Resource::Cpu,
+        Resource::Memory => narf_scheduler::psi::Resource::Memory,
+        Resource::Io => narf_scheduler::psi::Resource::Io,
+    };
+    narf_scheduler::psi::system_group().render(res)
 }
 
 /// One `/proc/pressure/<res>` file. Read-writable-and-pollable but
@@ -226,27 +214,51 @@ use crate::procfs::{poll_once, ProcRoot};
 use crate::{POLL_IN, POLL_PRI};
 use narf_kernel_test::{kernel_test_in, TestResult};
 
-/// `/proc/pressure/cpu` is exactly the single `some` line.
-fn smoke_pressure_cpu_exact_bytes() -> TestResult {
-    if render(Resource::Cpu) == "some avg10=0.00 avg60=0.00 avg300=0.00 total=0\n" {
-        TestResult::Pass
-    } else {
-        TestResult::Fail("cpu pressure content mismatch")
-    }
+/// Whether `text` is exactly the lines `kinds` in `psi_show`'s format:
+/// `<kind> avg10=N.NN avg60=N.NN avg300=N.NN total=N`.
+fn well_formed(text: &str, kinds: &[&str]) -> bool {
+    let pct = |v: Option<&str>, key: &str| {
+        v.and_then(|f| f.strip_prefix(key))
+            .and_then(|n| n.split_once('.'))
+            .is_some_and(|(i, f)| {
+                !i.is_empty()
+                    && i.bytes().all(|b| b.is_ascii_digit())
+                    && f.len() == 2
+                    && f.bytes().all(|b| b.is_ascii_digit())
+            })
+    };
+    let lines: Vec<&str> = text.split_inclusive('\n').collect();
+    lines.len() == kinds.len()
+        && lines.iter().zip(kinds).all(|(line, kind)| {
+            let Some(line) = line.strip_suffix('\n') else {
+                return false;
+            };
+            let mut f = line.split(' ');
+            f.next() == Some(*kind)
+                && pct(f.next(), "avg10=")
+                && pct(f.next(), "avg60=")
+                && pct(f.next(), "avg300=")
+                && f.next()
+                    .and_then(|t| t.strip_prefix("total="))
+                    .is_some_and(|t| !t.is_empty() && t.bytes().all(|b| b.is_ascii_digit()))
+                && f.next().is_none()
+        })
 }
-kernel_test_in!("filesystem/procfs", smoke_pressure_cpu_exact_bytes);
 
-/// `/proc/pressure/memory` is `some` then `full`; `io` matches.
-fn smoke_pressure_memory_io_exact_bytes() -> TestResult {
-    let expect = "some avg10=0.00 avg60=0.00 avg300=0.00 total=0\n\
-                  full avg10=0.00 avg60=0.00 avg300=0.00 total=0\n";
-    if render(Resource::Memory) == expect && render(Resource::Io) == expect {
-        TestResult::Pass
-    } else {
-        TestResult::Fail("memory/io pressure content mismatch")
+/// Every `/proc/pressure` file is a `some` line then a `full` line, and
+/// the system's cpu `full` line is all zero.
+fn smoke_pressure_files_shape() -> TestResult {
+    for res in [Resource::Cpu, Resource::Memory, Resource::Io] {
+        if !well_formed(&render(res), &["some", "full"]) {
+            return TestResult::Fail("a pressure file is not some+full lines");
+        }
     }
+    if !render(Resource::Cpu).ends_with("full avg10=0.00 avg60=0.00 avg300=0.00 total=0\n") {
+        return TestResult::Fail("system cpu full pressure is not zero");
+    }
+    TestResult::Pass
 }
-kernel_test_in!("filesystem/procfs", smoke_pressure_memory_io_exact_bytes);
+kernel_test_in!("filesystem/procfs", smoke_pressure_files_shape);
 
 /// `/proc/pressure` resolves through the root as a directory and its
 /// three children resolve to files.
@@ -280,7 +292,7 @@ fn smoke_pressure_iter_lists_three() -> TestResult {
 }
 kernel_test_in!("filesystem/procfs", smoke_pressure_iter_lists_three);
 
-/// read() returns the rendered bytes through the FileOps surface.
+/// read() returns the rendered figures through the FileOps surface.
 fn smoke_pressure_read_through_fileops() -> TestResult {
     let f = ProcPressureFile {
         res: Resource::Memory,
@@ -289,7 +301,11 @@ fn smoke_pressure_read_through_fileops() -> TestResult {
     };
     let mut buf = [0u8; 256];
     match poll_once(f.read(0, &mut buf)) {
-        Some(Ok(n)) if buf[..n] == *render(Resource::Memory).as_bytes() => TestResult::Pass,
+        Some(Ok(n))
+            if core::str::from_utf8(&buf[..n]).is_ok_and(|t| well_formed(t, &["some", "full"])) =>
+        {
+            TestResult::Pass
+        }
         _ => TestResult::Fail("pressure read did not return rendered bytes"),
     }
 }

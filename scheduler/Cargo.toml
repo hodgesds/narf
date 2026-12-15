@@ -53,5 +53,10 @@ instruction-quantum = []
 # register) can install the `memory` controller's charge-PID provider.
 cgroup = ["narf-memory/cgroup"]
 
+# Pressure stall information (Linux CONFIG_PSI): per-task stall state on
+# every wake, dispatch and departure, combined into the system's and each
+# cgroup's /proc/pressure and *.pressure figures. Off: they read zero.
+psi = ["cgroup"]
+
 [lints]
 workspace = true

@@ -2448,6 +2448,79 @@ fn smoke_cgroup_psi_shape_all_axes() -> TestResult {
 #[cfg(feature = "cgroup-psi")]
 kernel_test_in!("filesystem/cgroupfs", smoke_cgroup_psi_shape_all_axes);
 
+// ── psi: a member's stall shows in its cgroup and every ancestor ─────
+
+/// The `total=` of the `tag` line of a pressure file.
+#[cfg(feature = "cgroup-psi")]
+fn psi_total(body: &str, tag: &str) -> Option<u64> {
+    body.lines()
+        .find(|l| l.starts_with(tag))?
+        .split_whitespace()
+        .find_map(|t| t.strip_prefix("total="))?
+        .parse()
+        .ok()
+}
+
+/// A process placed in a nested cgroup has its memory stall counted in
+/// that cgroup's and its parent's `memory.pressure`, and not in a sibling's.
+#[cfg(feature = "cgroup-psi")]
+fn smoke_cgroup_psi_member_stall_counts() -> TestResult {
+    use crate::cgroupfs::attach_by_path;
+    use narf_scheduler::psi::{set_process_groups, PsiTask};
+    let root = root_dir();
+    let Some(Ok(parent)) = poll_once(root.mkdir("t_psi_p")) else {
+        return TestResult::Fail("mkdir t_psi_p failed");
+    };
+    let (Some(Ok(child)), Some(Ok(sibling))) = (
+        poll_once(parent.mkdir("t_psi_c")),
+        poll_once(parent.mkdir("t_psi_s")),
+    ) else {
+        let _ = poll_once(root.rmdir("t_psi_p"));
+        return TestResult::Fail("mkdir under t_psi_p failed");
+    };
+    let pid: u64 = 3_300_000_090;
+    let placed = attach_by_path("/t_psi_p/t_psi_c", pid).is_ok();
+
+    // 20 ms reclaiming on the CPU, as `park_until_reclaim` would count it.
+    let task = PsiTask::new();
+    task.__test_bind(pid);
+    task.__test_arrive(0);
+    task.__test_memstall(true);
+    let end = narf_time::monotonic_ns() + 20_000_000;
+    while narf_time::monotonic_ns() < end {
+        core::hint::spin_loop();
+    }
+    task.__test_memstall(false);
+
+    let mem = |d: &Arc<dyn DirOps>| read_attr(d, "memory.pressure").unwrap_or_default();
+    let (c, p, s) = (mem(&child), mem(&parent), mem(&sibling));
+    task.__test_exit();
+    task_exited(pid);
+    set_process_groups(pid, None);
+    let _ = poll_once(parent.rmdir("t_psi_c"));
+    let _ = poll_once(parent.rmdir("t_psi_s"));
+    let _ = poll_once(root.rmdir("t_psi_p"));
+
+    let counted = |b: &str| {
+        let some = psi_total(b, "some").unwrap_or(0);
+        let full = psi_total(b, "full").unwrap_or(0);
+        (15_000..=200_000).contains(&some) && (15_000..=200_000).contains(&full)
+    };
+    if !placed {
+        TestResult::Fail("attach to t_psi_p/t_psi_c failed")
+    } else if !counted(&c) {
+        TestResult::Fail("a member's 20 ms memstall is not in its cgroup's memory.pressure")
+    } else if !counted(&p) {
+        TestResult::Fail("a member's 20 ms memstall is not in the parent's memory.pressure")
+    } else if psi_total(&s, "some") != Some(0) {
+        TestResult::Fail("a sibling cgroup counted another cgroup's stall")
+    } else {
+        TestResult::Pass
+    }
+}
+#[cfg(feature = "cgroup-psi")]
+kernel_test_in!("filesystem/cgroupfs", smoke_cgroup_psi_member_stall_counts);
+
 // ── core: cgroup.type default + domain→threaded transition ──────────
 //
 // A fresh non-root cgroup reads cgroup.type as "domain". Writing

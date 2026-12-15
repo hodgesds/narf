@@ -10,10 +10,10 @@
 //! `cgroup.subtree_control`. This module renders them; the core wires
 //! the per-cgroup files (see `core_files_for` in `mod.rs`).
 //!
-//! SCAFFOLD: reports zero pressure in the exact v2 wire format. Real
-//! stall-time accounting (tasks blocked on cpu/memory/io) is fed by
-//! counters the scheduler/allocator/block layer update; that data
-//! source lands in the PSI implementation pass.
+//! The figures are the cgroup's pressure group in the scheduler
+//! ([`narf_scheduler::psi`]): the root cgroup's is the system group, every
+//! other cgroup's counts the tasks of its subtree. Membership changes reach
+//! the scheduler through [`publish`].
 //!
 //! Linux ref: `kernel/sched/psi.c`,
 //! `Documentation/accounting/psi.rst`.
@@ -21,54 +21,59 @@
 use alloc::boxed::Box;
 use alloc::string::String;
 use alloc::sync::Arc;
+use alloc::vec::Vec;
+
+use narf_scheduler::psi::PsiGroup;
+pub use narf_scheduler::psi::Resource;
 
 use crate::{FileOps, FileType, FsError, FsFuture, Mode, Stat};
 
-/// PSI resource axis.
-#[derive(Copy, Clone, Debug, PartialEq, Eq)]
-pub enum Resource {
-    Cpu,
-    Memory,
-    Io,
-}
-
-impl Resource {
-    /// The cgroup interface filename for this axis.
-    pub fn file_name(self) -> &'static str {
-        match self {
-            Resource::Cpu => "cpu.pressure",
-            Resource::Memory => "memory.pressure",
-            Resource::Io => "io.pressure",
-        }
-    }
-}
-
-/// Render a pressure file's content for a cgroup axis.
-///
-/// `cpu` exposes only the `some` line; `memory`/`io` expose both
-/// `some` and `full`.
-pub fn render(resource: Resource) -> String {
-    let some = "some avg10=0.00 avg60=0.00 avg300=0.00 total=0\n";
-    let full = "full avg10=0.00 avg60=0.00 avg300=0.00 total=0\n";
+/// The cgroup interface filename for `resource`.
+pub fn file_name(resource: Resource) -> &'static str {
     match resource {
-        Resource::Cpu => {
-            let mut s = String::from(some);
-            // Modern kernels also expose cpu `full` (always 0 at the
-            // system level for cpu, meaningful per-cgroup).
-            s.push_str(full);
-            s
-        }
-        Resource::Memory | Resource::Io => {
-            let mut s = String::from(some);
-            s.push_str(full);
-            s
-        }
+        Resource::Cpu => "cpu.pressure",
+        Resource::Memory => "memory.pressure",
+        Resource::Io => "io.pressure",
     }
+}
+
+/// A new cgroup's pressure group: the system's for the root.
+pub(super) fn new_group(root: bool) -> Arc<PsiGroup> {
+    if root {
+        narf_scheduler::psi::system_group().clone()
+    } else {
+        PsiGroup::new()
+    }
+}
+
+/// Tell the scheduler which groups process `pid`'s tasks count in: those of
+/// `cg` and its ancestors below the root (`None`: the process is gone).
+pub(super) fn publish(pid: u64, cg: Option<&Arc<super::Cgroup>>) {
+    let groups = cg.map(|cg| {
+        let mut groups = Vec::new();
+        let mut cur = Some(cg);
+        while let Some(c) = cur {
+            if c.is_root() {
+                break;
+            }
+            groups.push(c.psi.clone());
+            cur = c.parent.as_ref();
+        }
+        groups
+    });
+    narf_scheduler::psi::set_process_groups(pid, groups);
+}
+
+/// Render a pressure file's content for a cgroup.
+pub fn render(cg: &super::Cgroup, resource: Resource) -> String {
+    cg.psi.render(resource)
 }
 
 /// `/proc/pressure/<cpu|memory|io>` system-wide content.
 pub fn proc_pressure(resource: Resource) -> alloc::vec::Vec<u8> {
-    render(resource).into_bytes()
+    narf_scheduler::psi::system_group()
+        .render(resource)
+        .into_bytes()
 }
 
 /// The per-cgroup pressure interface filenames (present in every
@@ -143,7 +148,7 @@ impl FileOps for PsiFile {
     }
 
     fn read<'a>(&'a self, offset: u64, buf: &'a mut [u8]) -> FsFuture<'a, usize> {
-        let content = render(self.resource);
+        let content = render(&self.cg, self.resource);
         Box::pin(async move {
             let bytes = content.as_bytes();
             let start = offset as usize;

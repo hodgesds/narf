@@ -206,6 +206,9 @@ pub struct Cgroup {
     /// `MemoryPressureWatch=` probe writes round-trip.
     #[cfg(feature = "cgroup-psi")]
     psi_enabled: AtomicBool,
+    /// Its pressure group (the system's for the root).
+    #[cfg(feature = "cgroup-psi")]
+    psi: Arc<narf_scheduler::psi::PsiGroup>,
     /// `cgroup.events` change generation. Bumped on every transition of
     /// a field reported by `cgroup.events` (`populated`, `frozen`). An
     /// open `cgroup.events` file (`CgroupAttrFile`) captures this value
@@ -289,6 +292,8 @@ impl Cgroup {
             max_descendants: IrqSafeSpinLock::new(None),
             #[cfg(feature = "cgroup-psi")]
             psi_enabled: AtomicBool::new(true),
+            #[cfg(feature = "cgroup-psi")]
+            psi: psi::new_group(true),
             events_gen: AtomicU64::new(0),
             events_wait: narf_lib::readiness::WaitQueue::new(),
             last_populated: AtomicBool::new(false),
@@ -329,6 +334,8 @@ impl Cgroup {
             max_descendants: IrqSafeSpinLock::new(None),
             #[cfg(feature = "cgroup-psi")]
             psi_enabled: AtomicBool::new(true),
+            #[cfg(feature = "cgroup-psi")]
+            psi: psi::new_group(false),
             events_gen: AtomicU64::new(0),
             events_wait: narf_lib::readiness::WaitQueue::new(),
             last_populated: AtomicBool::new(false),
@@ -832,6 +839,8 @@ fn place(pid: u64, dst: &Arc<Cgroup>) -> Result<(), FsError> {
     }
     dst.members.lock().insert(pid);
     mutate_task_cgroup(|membership| membership.insert(pid, dst.clone()));
+    #[cfg(feature = "cgroup-psi")]
+    psi::publish(pid, Some(dst));
     migrate_domain_threads(pid, dst);
     // An explicit move to a different cgroup: one cgroup switch for the
     // moved process's task. A same-cgroup write returned above, a failed
@@ -868,6 +877,8 @@ fn place_forced(pid: u64, dst: &Arc<Cgroup>) {
     }
     dst.members.lock().insert(pid);
     mutate_task_cgroup(|membership| membership.insert(pid, dst.clone()));
+    #[cfg(feature = "cgroup-psi")]
+    psi::publish(pid, Some(dst));
     migrate_domain_threads(pid, dst);
     if let Some(prev) = &prev {
         prev.notify_events();
@@ -1049,6 +1060,8 @@ pub fn thread_exited(tid: u64) {
 /// A process exited: drop its membership and uncharge controllers.
 pub fn task_exited(pid: u64) {
     let cg = mutate_task_cgroup(|membership| membership.remove(&pid));
+    #[cfg(feature = "cgroup-psi")]
+    psi::publish(pid, None);
     if let Some(cg) = cg {
         detach_chain(&cg, pid);
         cg.members.lock().remove(&pid);
