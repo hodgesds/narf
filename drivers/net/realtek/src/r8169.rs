@@ -2501,6 +2501,9 @@ pub struct RtlMtuControl {
 }
 
 impl narf_net::iface::DeviceControl for RtlMtuControl {
+    fn nic(&self) -> Option<&dyn narf_net::nic::NicControl> {
+        Some(self)
+    }
     fn configure(&self, config: &narf_net::iface::DeviceConfig) -> Result<(), i32> {
         let nic = &self.controller;
         // MTU first: a rejected MTU (`-EINVAL`) changes nothing.
@@ -2599,6 +2602,84 @@ impl narf_net::Interface for Rtl8168Nic {
     }
     fn tx_ring(&self) -> &IrqSafeSpinLock<Option<Producer<Frame, TX_RING_N>>> {
         &self.nic.tx_ipc_ring
+    }
+}
+
+/// The ethtool limits r8169 honestly reports: one queue, fixed
+/// rings, gigabit link modes, WoL `WAKE_ANY`, no RSS/channels.
+fn r8169_ethtool_bounds() -> narf_net::nic::SettingsBounds {
+    narf_net::nic::SettingsBounds {
+        max_queues: 1,
+        rx_ring: narf_net::nic::RingBounds {
+            min: RING_LEN as u32,
+            max: RING_LEN as u32,
+            multiple: 1,
+        },
+        tx_ring: narf_net::nic::RingBounds {
+            min: RING_LEN as u32,
+            max: RING_LEN as u32,
+            multiple: 1,
+        },
+        coalesce_max: 0,
+        rss_key_len: 0,
+        rss_indirection_len: 0,
+        link_modes: 0x1f,
+        forced_link_modes: 0x0f,
+        forced_rejects_eee: false,
+        wake_modes: u32::from(crate::features::WolOpts::ANY.0),
+        other_channels: None,
+    }
+}
+
+/// SWOL `wolopts` validation: only the `WAKE_ANY` set Linux
+/// `rtl8169_set_wol` accepts (no WAKE_MAGICSECURE/SecureOn).
+fn wol_opts_from_ethtool(wolopts: u32) -> Option<crate::features::WolOpts> {
+    if wolopts & !u32::from(crate::features::WolOpts::ANY.0) != 0 {
+        return None;
+    }
+    Some(crate::features::WolOpts(wolopts as u8))
+}
+
+/// Ethtool control surface (tracker #3751 remainder 1): r8169 had
+/// no `NicControl` at all, so GWOL/SWOL answered -EOPNOTSUPP even
+/// though the WoL programming (`set_wol_opts`/`wol_opts`, Linux
+/// `__rtl8169_set_wol`/`rtl8169_get_wol`) exists. This wires WoL
+/// honestly: `supported` is `WolOpts::ANY` (WAKE_PHY/UCAST/MCAST/
+/// BCAST/MAGIC, the set Linux reports), `wolopts` is the last
+/// programmed set. Everything else keeps the trait defaults
+/// (-EOPNOTSUPP): settings/EEE/stats surfaces are follow-ons, and
+/// runtime PM stays gated on Daniel's r8169 runtime-PM call.
+impl narf_net::nic::NicControl for RtlMtuControl {
+    fn channels_supported(&self) -> bool {
+        false
+    }
+    fn rss_supported(&self) -> bool {
+        // RSS is 8127-only, as in Linux; this is the gigabit part.
+        false
+    }
+    fn fixed_rings(&self) -> Option<(u32, u32)> {
+        Some((RING_LEN as u32, RING_LEN as u32))
+    }
+    fn supported_link_modes(&self) -> u32 {
+        // 10/100 half+full, 1000 full (native LINK_* bits 0..=4).
+        0x1f
+    }
+    fn bounds(&self) -> narf_net::nic::SettingsBounds {
+        r8169_ethtool_bounds()
+    }
+    fn wol(&self) -> Result<narf_net::nic::WolInfo, i32> {
+        Ok(narf_net::nic::WolInfo {
+            supported: u32::from(crate::features::WolOpts::ANY.0),
+            wolopts: u32::from(self.controller.wol_opts().0),
+            sopass: [0; 6],
+        })
+    }
+    fn set_wol(&self, wol: narf_net::nic::WolInfo) -> Result<(), i32> {
+        let opts = wol_opts_from_ethtool(wol.wolopts).ok_or(22)?;
+        self.controller
+            .set_wol_opts(opts)
+            .map(|_| ())
+            .map_err(|_| 5)
     }
 }
 
@@ -2737,6 +2818,34 @@ mod tests {
     }
     #[cfg(target_arch = "x86_64")]
     kernel_test_in!("drivers/net/r8169", smoke_r8169_link_sample_decodes);
+
+    fn smoke_r8169_ethtool_wol_surface() -> TestResult {
+        use super::{r8169_ethtool_bounds, wol_opts_from_ethtool};
+        let b = r8169_ethtool_bounds();
+        // WAKE_PHY|UCAST|MCAST|BCAST|MAGIC = 0x2f, gigabit modes,
+        // one queue, fixed rings, no RSS.
+        if b.wake_modes != 0x2f
+            || b.link_modes != 0x1f
+            || b.max_queues != 1
+            || b.rx_ring.min != RING_LEN as u32
+            || b.rx_ring.max != RING_LEN as u32
+            || b.rss_key_len != 0
+            || b.other_channels.is_some()
+        {
+            return TestResult::Fail("r8169 ethtool bounds wrong");
+        }
+        match wol_opts_from_ethtool(0x20) {
+            Some(o) if o.contains(crate::features::WolOpts::MAGIC) => {}
+            _ => return TestResult::Fail("WAKE_MAGIC must map to WolOpts::MAGIC"),
+        }
+        // WAKE_MAGICSECURE (1<<6) and WAKE_FILTER (1<<4) are not
+        // in the Linux r8169 supported set.
+        if wol_opts_from_ethtool(1 << 6).is_some() || wol_opts_from_ethtool(1 << 4).is_some() {
+            return TestResult::Fail("unsupported WAKE bits accepted");
+        }
+        TestResult::Pass
+    }
+    kernel_test_in!("drivers/net/r8169", smoke_r8169_ethtool_wol_surface);
 
     fn smoke_r8169_tx_stall_detection() -> TestResult {
         let timeout = narf_time::ns_to_cycles(TX_TIMEOUT_NS);
