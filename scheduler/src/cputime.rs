@@ -157,6 +157,8 @@ pub struct TaskCputime {
     /// (`fpu->avx512_timestamp`).
     #[cfg(target_arch = "x86_64")]
     avx512_cycles: AtomicU64,
+    /// Its pressure-stall state (`psi_flags`).
+    pub(crate) psi: crate::psi::PsiTask,
 }
 
 const _: () = assert!(core::mem::align_of::<TaskCputime>() > WORD_FLAGS);
@@ -207,6 +209,7 @@ impl TaskCputime {
             vruntime_cycles: AtomicU64::new(0),
             #[cfg(target_arch = "x86_64")]
             avx512_cycles: AtomicU64::new(0),
+            psi: crate::psi::PsiTask::new(),
         }
     }
 
@@ -246,6 +249,7 @@ impl TaskCputime {
     #[inline]
     pub(crate) fn note_depart(&self, runnable: bool, now: u64) {
         self.load.depart(runnable, now, &QUEUES[this_cpu()]);
+        self.psi.depart(this_cpu(), runnable);
         if !runnable {
             self.voluntary_switches.fetch_add(1, Ordering::Relaxed);
         }
@@ -263,6 +267,7 @@ impl TaskCputime {
         }
         self.load
             .arrive(now, self.folded().total_ns(), weight, &QUEUES, cpu);
+        self.psi.arrive(cpu);
     }
 
     #[inline]
@@ -453,6 +458,7 @@ impl TaskCputime {
 impl Drop for TaskCputime {
     fn drop(&mut self) {
         self.load.leave(self.folded().total_ns(), &QUEUES);
+        self.psi.exit();
     }
 }
 
@@ -810,6 +816,23 @@ pub fn refresh_ssbd() {
             }
         }
     })
+}
+
+/// Run `f` on the task this CPU is charging time to, if a task's code is
+/// running here, with interrupts masked so the task stays on this CPU.
+pub(crate) fn with_current_task(f: impl FnOnce(&TaskCputime)) {
+    masked(|| {
+        let word = CELLS[this_cpu()].cur.load(Ordering::Relaxed);
+        if matches!(word & CTX_MASK, CTX_IDLE | CTX_SOFTIRQ) {
+            return;
+        }
+        let task = task_of(word);
+        // SAFETY: the word names the task running on this CPU, which stays
+        // live while installed; interrupts are masked, so it stays installed.
+        if let Some(task) = unsafe { task.as_ref() } {
+            f(task);
+        }
+    });
 }
 
 #[inline]

@@ -96,11 +96,12 @@ for the kernel being built; and the `.ko` is staged in the initramfs and
 autoloaded at boot via the embedded `modules_load=`, exactly as a
 release-shipped module loads. `"m"` is never a silent `"n"` or `"y"`.
 
-Fourteen keys accept `"m"` today. The net keys are `aqc1xx`, `e1000`,
-`forcedeth`, `i40e`, `igb`, `igc`, `ixgbe` (82599/X540), `mlx4`, `mlx5`
-(ConnectX-4, 4 Lx, 5, 5 Ex, 6 and 6 Dx physical functions), `realtek`
-(RTL8125 family), `rtl8139`, `tg3` (BCM5750, 5752, 5755 and 5787 copper
-families) and `vmxnet3`. The storage key is `nvme`.
+Fifteen keys accept `"m"` today. The net keys are `aqc1xx`, `atheros`
+(atl1c: AR813x/AR815x), `e1000`, `forcedeth`, `i40e`, `igb`, `igc`,
+`ixgbe` (82599/X540), `mlx4`, `mlx5` (ConnectX-4, 4 Lx, 5, 5 Ex, 6 and 6 Dx
+physical functions), `realtek` (RTL8125 family), `rtl8139`, `tg3`
+(BCM5750, 5752, 5755 and 5787 copper families) and `vmxnet3`. The storage
+key is `nvme`.
 X550, X550EM and E610 use the built-in ixgbe driver, and so do the other
 Tigon3 families. Selecting `"m"` for
 another driver fails validation and reports the driver name.
@@ -280,8 +281,8 @@ PCI probing.
   E610 matches use built-in drivers.
 
 The aarch64 release EFI image uses built-in drivers and carries no
-initramfs. Its packages and release assets ship 29 modules, including
-forcedeth, i40e, igb, ixgbe, mlx5, rtl8139, tg3 and vmxnet3. The Intel PCIe
+initramfs. Its packages and release assets ship 30 modules, including
+atheros, forcedeth, i40e, igb, ixgbe, mlx5, rtl8139, tg3 and vmxnet3. The Intel PCIe
 Bluetooth module ships for x86_64.
 
 Both architectures ship CH341, CP210x and PL2303 as optional modules in
@@ -295,7 +296,7 @@ cache termios changes without applying them to the adapter.
 Packages install modules under `/usr/lib/narf/modules/<version>/`. Release
 assets use the name `<stem>-<arch>.ko`. On x86_64, packages and assets use
 the image build's ABI-stamped copies for the ten preset drivers, Realtek,
-ixgbe and Intel PCIe Bluetooth. The other 15 x86_64 modules and all 29 aarch64
+ixgbe and Intel PCIe Bluetooth. The other 15 x86_64 modules and all 30 aarch64
 modules use standalone builds without a `--kernel-abi` stamp.
 When loading an optional module on a compatible kernel, per-symbol CRCs
 are checked, dependencies must already be live, and the domain rules above
