@@ -97,8 +97,10 @@ impl Native {
     /// station paths are `Busy`.
     // Outlined: inlined into `new_virtual_interface` beside the sibling
     // P2P constructor, the two branches' frames summed past the 8 KiB
-    // stack-frame budget (8264 bytes, run 49296168387). Each branch
-    // alone fits with margin; NEW_INTERFACE is not a fast path.
+    // stack-frame budget (8264 bytes, run 49296168387). The worker
+    // future is likewise boxed in `spawn_serve`: constructed by value
+    // here, this branch alone reached 8216 bytes (run 49550215711).
+    // NEW_INTERFACE is not a fast path.
     #[inline(never)]
     pub(super) fn new_p2p_client(
         &self,
@@ -196,7 +198,7 @@ impl Native {
         *device.wake.lock() = Some(signal.clone());
         *slot = Some(device.clone());
         drop(slot);
-        narf_scheduler::spawn(serve(device.clone(), signal, delivered));
+        spawn_serve(device.clone(), signal, delivered);
         Ok(device)
     }
 
@@ -290,6 +292,15 @@ impl Native {
         }
         radio.stop_p2p_client(&validate).await
     }
+}
+
+/// Spawn the client worker with its future on the heap. Outlined and
+/// boxed: the `serve` state machine (vdev create/retire, drains, scan
+/// cleanup) is the large local that pushed `new_p2p_client` past the
+/// 8 KiB stack-frame budget when constructed by value there.
+#[inline(never)]
+fn spawn_serve(device: Arc<Native>, signal: Arc<super::super::irq::Signal>, delivered: bool) {
+    narf_scheduler::spawn(Box::pin(serve(device, signal, delivered)));
 }
 
 /// The client netdev's NAPI-equivalent service worker: vdev creation, then
