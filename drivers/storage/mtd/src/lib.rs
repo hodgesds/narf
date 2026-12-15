@@ -73,6 +73,7 @@ pub mod registry;
 pub mod sfdp;
 pub mod spi_mem;
 pub mod spi_nor;
+pub mod ubi;
 
 #[cfg(feature = "kernel-test")]
 mod tests;
@@ -80,6 +81,8 @@ mod tests;
 mod tests_cfi;
 #[cfg(feature = "kernel-test")]
 mod tests_spi_nor;
+#[cfg(feature = "kernel-test")]
+mod tests_ubi;
 
 // ── UAPI constants (include/uapi/mtd/mtd-abi.h) ─────────────────────
 
@@ -722,6 +725,12 @@ impl MtdInfo {
     /// master).
     pub fn master_offset(&self) -> u64 {
         self.master_offset
+    }
+
+    /// Size of the master device this one lives on
+    /// (`mtd_get_master(mtd)->size`).
+    pub fn master_size(&self) -> u64 {
+        self.master_size
     }
 
     /// The parent device for a partition (`mtd->parent`).

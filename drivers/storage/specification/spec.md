@@ -80,7 +80,12 @@ All driver code is derived strictly from the references below.
   `spi-nor/sfdp.h`, `spi-nor/gigadevice.c`, `spi-nor/macronix.c`,
   `spi-nor/winbond.c`, `include/linux/mtd/spi-nor.h`,
   `include/linux/mtd/mtd.h`, `include/linux/mtd/cfi.h` and
-  `include/uapi/mtd/mtd-abi.h` (per-file credit headers), with the
+  `include/uapi/mtd/mtd-abi.h`, and of `ubi/attach.c`, `ubi/io.c`,
+  `ubi/eba.c`, `ubi/wl.c`, `ubi/wl.h`, `ubi/vtbl.c`, `ubi/vmt.c`,
+  `ubi/upd.c`, `ubi/kapi.c`, `ubi/misc.c`, `ubi/build.c`,
+  `ubi/cdev.c`, `ubi/ubi.h`, `ubi/ubi-media.h`,
+  `include/linux/mtd/ubi.h` and `include/uapi/mtd/ubi-user.h`
+  (per-file credit headers), with the
   op encoding of `drivers/spi/spi-mem.c` and
   `include/linux/spi/spi-mem.h`. The
   "no GPL source" note above covers the other drivers only.
@@ -179,6 +184,29 @@ All driver code is derived strictly from the references below.
   length). The sector map table and non-uniform erase, block
   protection, OTP, quad/octal/DTR modes, vendor fixups, soft reset
   and suspend are not ported.
+- **UBI** (`mtd::ubi`): `attach_mtd_dev()` scans every PEB's EC and
+  VID headers (`attach.c`), picks the newer copy of each LEB by
+  sequence number and data CRC so an atomic change cut short by a
+  power loss keeps the old data, formats empty or corrupted PEBs,
+  reads the two-copy volume table from the layout volume (`vtbl.c`)
+  and builds the LEB-to-PEB tables (`eba.c`) and the wear-leveling
+  trees with the protection queue (`wl.c`). Writes go to PEBs picked
+  by erase counter; a failed program is moved to a fresh PEB, PEBs
+  with bitflips are scrubbed, a PEB whose erase fails is marked bad
+  and replaced from the bad-block reserve (20 per 1024 by default),
+  and a used PEB worn less than a free one by the WL threshold has
+  its data moved. Volumes are created, removed, re-sized and renamed
+  as `vmt.c` and the `UBI_IOCMKVOL` / `UBI_IOCRMVOL` /
+  `UBI_IOCRSVOL` / `UBI_IOCRNVOL` checks do; static volumes are
+  written with the update-marker flow of `upd.c` and CRC-checked on
+  first open; the in-kernel API of `kapi.c` (`ubi_open_volume()`
+  modes, `ubi_leb_read/write/change/erase/map/unmap`,
+  `ubi_is_mapped`) is `UbiDevice` and `UbiVolumeDesc`. Unlike Linux
+  there is no background thread: queued erases and moves run at the
+  end of the call that queued them, under a per-device lock. Fastmap,
+  the `/dev/ubiN` character devices, sysfs, debugfs, gluebi,
+  `ubiblock`, volume notifiers and the `ubi.mtd=` parameter are not
+  ported, so nothing attaches UBI at boot yet.
 - **AHCI** (`ahci`): binds `8086:2922` / `8086:3a22` by ID and every
   `01:06:01` controller by class (Linux's generic `ahci_pci_tbl` entry; e.g.
   AMD 600-series `1022:43f6`, which Linux drives as `board_ahci` with no
@@ -324,6 +352,7 @@ All driver code is derived strictly from the references below.
   these are extensions, not the protocol itself.
 - MTD: OTP areas and `BLKPG` partition editing on `/dev/mtdN`, flash drivers (raw NAND, SPI-NAND), SPI NOR beyond the
   1-1-1 protocol and uniform erase,
-  software ECC (Hamming, BCH), BBT, SLC-on-MLC emulation, UBI /
-  UBIFS / JFFS2, other partition parsers (RedBoot, AFS, TRX, ...)
+  software ECC (Hamming, BCH), BBT, SLC-on-MLC emulation, UBI
+  fastmap, character devices and `ubiblock`, UBIFS / JFFS2, other
+  partition parsers (RedBoot, AFS, TRX, ...)
   and the NVMEM provider. Each comes as its own change.
