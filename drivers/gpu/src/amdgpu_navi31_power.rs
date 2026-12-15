@@ -325,7 +325,9 @@ async fn run_level_request<E>(
 /// owner-generation change refuses old queued requests before any
 /// clock write. Readback changes only after PMFW accepted the bounds.
 pub fn request_level(text: &str) -> Result<(), FsError> {
-    let level = parse_level(text)?;
+    queue_level(parse_level(text)?)
+}
+fn queue_level(level: smu::GfxLevel) -> Result<(), FsError> {
     let generation = GENERATION.load(Ordering::Acquire);
     if !controls_live(snapshot()) {
         return Err(FsError::NoDevice);
@@ -651,6 +653,12 @@ pub(crate) fn start(seed: Seed) {
     };
     if publish_node {
         publish(Some(seed.limits));
+    }
+    // `amdgpu.performance_level=` (default `high` on this dGPU), through
+    // the sysfs write path so a read reports it once PMFW accepted it.
+    let level = crate::amdgpu_dpm_level::boot_gfx_level_from_args("navi31");
+    if level != smu::GfxLevel::Auto {
+        let _ = queue_level(level);
     }
 }
 

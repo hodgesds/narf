@@ -2098,6 +2098,49 @@ kernel_test_in!(
     smu_navi22_force_level_follows_smu_v11_set_performance_level
 );
 
+/// Boot: COMPLETE_INIT then the default dGPU level (`high`) through the
+/// same call a sysfs write makes; `auto` afterwards returns every clock to
+/// PMFW's ramp, and the GFX workload hint still runs under `high`.
+fn smu_navi22_boot_level_applies_after_complete_init() -> TestResult {
+    use crate::amdgpu_dpm_level::{boot_level, GpuClass};
+    let (mut e, _pool) = powered_engine(0x413f00);
+    e.io.writes.clear();
+    let boot = boot_level("quiet", GpuClass::Discrete).level;
+    if boot != ForcedLevel::High
+        || run(e.complete_init()).is_err()
+        || run(e.force_performance_level(boot)).is_err()
+        || e.dpm_level != ForcedLevel::High
+    {
+        return TestResult::Fail("boot level not applied");
+    }
+    let sent = commands(&e.io.writes);
+    if sent.first() != Some(&(SET_WORKLOAD_MASK, 1))
+        || !sent.contains(&(SET_SOFT_MIN_BY_FREQ, 2600))
+    {
+        return TestResult::Fail("boot sequence");
+    }
+    e.io.writes.clear();
+    if run(e.switch_power_profile(PowerProfile::Fullscreen3d, true)).is_err()
+        || commands(&e.io.writes) != [(SET_WORKLOAD_MASK, 3)]
+    {
+        return TestResult::Fail("workload hint under high");
+    }
+    let explicit = boot_level("amdgpu.performance_level=auto", GpuClass::Discrete).level;
+    e.io.writes.clear();
+    if run(e.force_performance_level(explicit)).is_err()
+        || e.dpm_level != ForcedLevel::Auto
+        || !commands(&e.io.writes).contains(&(SET_SOFT_MAX_BY_FREQ, 0xffff))
+        || !commands(&e.io.writes).contains(&(SET_SOFT_MIN_BY_FREQ, 0))
+    {
+        return TestResult::Fail("auto round trip");
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "drivers/gpu/smu-navi22",
+    smu_navi22_boot_level_applies_after_complete_init
+);
+
 /// Opt-in gating bits: `smu_cmn_feature_update_enable_state` (Low then
 /// High) after the allowed mask, running set read back; GFXOFF messages only
 /// after FEATURE_GFXOFF; nothing outside GATING_FEATURES.

@@ -14,9 +14,11 @@
 //! report the last applied state.
 //!
 //! Every Linux performance level is implemented (`amdgpu_dpm_level`,
-//! `Smu::force_performance_level`); a recovery re-applies the level and
-//! workload profile the user last set through the same path as a write
-//! ([`publish`]), as Linux's `smu_restore_user_profile` does across a reset.
+//! `Smu::force_performance_level`); the device boots at `high` or at
+//! `amdgpu.performance_level=` (see `amdgpu_dpm_level` for that NARF-only
+//! default), applied by [`publish`] through the same path as a write, and a
+//! recovery re-applies the level and workload profile the user last set,
+//! as Linux's `smu_restore_user_profile` does across a reset.
 //!
 //! Deliberate divergences from Linux, keeping display admission intact:
 //! * `low` and `high` move GFXCLK only and leave memory and SoC clocks
@@ -28,7 +30,7 @@
 //!   reference and switches GPO, GFX ULV and deep sleep off, as Linux does,
 //!   but does not yet ungate GFX clock gating, enter RLC safe mode, stop
 //!   perfmon MGCG or turn ASPM off (`nv_update_umd_stable_pstate`).
-use crate::amdgpu_dpm_level::ForcedLevel;
+use crate::amdgpu_dpm_level::{ForcedLevel, GpuClass};
 use crate::amdgpu_navi22_power_policy::{policy_smu_bits, OptIn};
 use crate::amdgpu_workload_profile::PowerProfile;
 use alloc::string::String;
@@ -44,6 +46,8 @@ static READY: AtomicBool = AtomicBool::new(false);
 /// The applied level ([`ForcedLevel::code`]); the user's level for a
 /// recovery to restore.
 static LEVEL: AtomicU8 = AtomicU8::new(ForcedLevel::Auto.code());
+/// Set once the first publish applied the boot level.
+static BOOTED: AtomicBool = AtomicBool::new(false);
 static LEVEL_GENERATION: AtomicU64 = AtomicU64::new(0);
 /// The user's `pp_power_profile_mode` profile, for a recovery to restore.
 static USER_PROFILE: AtomicU8 = AtomicU8::new(PowerProfile::BootupDefault as u8);
@@ -179,8 +183,9 @@ pub fn features() -> String {
 /// Publish the controls after a completed boot (and its power saving), or
 /// again after a recovery: sample the running mask once so reads need no
 /// SMU round trip, send the boot workload profile
-/// (`AMD_PP_TASK_COMPLETE_INIT`), then re-apply the user's last level and
-/// profile through the write path (`auto` and the default profile at boot).
+/// (`AMD_PP_TASK_COMPLETE_INIT`), then apply the level through the write
+/// path — the boot level (`amdgpu.performance_level=`, default `high`) the
+/// first time, the user's last level and profile after a recovery.
 pub async fn publish() {
     let _serial = CONTROL.lock().await;
     // A recovery's fresh GFXOFF controller owns no earlier reference.
@@ -200,7 +205,11 @@ pub async fn publish() {
     if profile != PowerProfile::BootupDefault {
         apply_profile(profile, &[]).await;
     }
-    let level = applied_level();
+    let level = if BOOTED.swap(true, Ordering::AcqRel) {
+        applied_level()
+    } else {
+        crate::amdgpu_dpm_level::boot_level_from_args(GpuClass::Discrete, "rdna2")
+    };
     // A fresh SMU owner runs at `auto`.
     LEVEL.store(ForcedLevel::Auto.code(), Ordering::Release);
     apply_level(level).await;

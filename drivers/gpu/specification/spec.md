@@ -70,6 +70,18 @@ Navi31, without a `pp_power_profile_mode` surface, sends the same two masks
 shared by the discrete owners; Navi31 and Navi48 implement `auto|low|high`
 and refuse the other levels with `EOPNOTSUPP`.
 
+Discrete amdgpu boots at `power_dpm_force_performance_level` `high` (Navi22
+family, Navi31, Navi48) or `auto` (APUs), unless the boot option
+`amdgpu.performance_level=<level>` names another level (any spelling the
+sysfs file accepts; an unknown value warns once and keeps the default;
+`amdgpu_dpm_level::{boot_level, default_level, GpuClass}`). This is a
+deliberate divergence from Linux, which always boots at `auto`; comparisons
+with Linux must set `auto` explicitly. The level is applied once DPM and the
+SMU are up, through the sysfs write path, so the file reads it back;
+`auto` returns to PMFW's ramp. Navi31 and Navi48 warn and keep the default
+for a boot level other than `auto|low|high`, and Navi48 re-applies the
+user's level after a reset.
+
 The shared AMD client GPU VM uses leaf PTE fragments for contiguous VRAM
 runs aligned in both the virtual and device address spaces. A fragment fits
 within the mapped range, the retained physical allocation and a single leaf
@@ -12735,7 +12747,8 @@ power_profiles, set_power_profile, pp_features, set_pp_features}` (defaults:
 `AmdgpuCard` serves RX 6000 PCI IDs). `publish().await` (fb, after power
 saving; recovery, after success) samples the PMFW running mask, sends the
 boot workload profile (`Smu::complete_init`, `AMD_PP_TASK_COMPLETE_INIT`),
-re-applies the user's last level and profile (after a recovery), reads the
+applies the boot level (first publish: `amdgpu.performance_level=`, default
+`high`) or, after a recovery, the user's last level and profile, reads the
 activity-monitor tables and marks the controls ready; `withdraw()` clears
 that. Writes validate synchronously (`EINVAL` malformed, `ENODEV` before
 publication, `EOPNOTSUPP` unsupported, `EPERM` forbidden bits) and queue the

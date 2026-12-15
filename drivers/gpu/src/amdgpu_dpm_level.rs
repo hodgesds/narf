@@ -12,8 +12,8 @@
 //   Derived work from Linux v7.1-rc5 (https://github.com/torvalds/linux/tree/v7.1-rc5).
 //   Original authors: Advanced Micro Devices, Inc
 // Modified for NARF 2026-12-14: one shared level type and transition rule
-// for the discrete RDNA owners. License texts are in the repository LICENSES
-// directory.
+// for the discrete RDNA owners, plus the NARF-only `amdgpu.performance_level=`
+// boot option. License texts are in the repository LICENSES directory.
 
 //! Linux `enum amd_dpm_forced_level` and its transition rules, shared by the
 //! discrete RDNA power owners (RDNA2 `amdgpu_rdna2_power_controls`, Navi31
@@ -31,6 +31,25 @@
 //! * [`freezes_workload`] is the `MANUAL`/`PERF_DETERMINISM` check of
 //!   `smu_switch_power_profile` and `smu_adjust_power_state_dynamic`: every
 //!   other level keeps the GFX workload hint (FULLSCREEN_3D) running.
+//!
+//! ## `amdgpu.performance_level=<level>` (NARF, deliberate Linux divergence)
+//!
+//! Linux has no such module parameter and boots every device at `auto`.
+//! NARF boots discrete amdgpu (Navi22 / Sienna Cichlid family, Navi31,
+//! Navi48) at `high` and APUs (Phoenix, Raphael, Rembrandt, Renoir, Strix)
+//! at `auto` (Stage 5 targets battery-powered laptops); the option overrides
+//! either default with any spelling `power_dpm_force_performance_level`
+//! accepts. The level is applied once DPM and the SMU are up, through the
+//! same path a sysfs write takes (so a read of
+//! `power_dpm_force_performance_level` reports it), and that file stays the
+//! runtime control (`auto` returns to PMFW's own ramp). An unknown value
+//! logs one console warning and keeps the default. `high` pins GFXCLK at its
+//! maximum (soft min = max) and leaves memory and SoC clocks automatic.
+//! The GFX workload hint (FULLSCREEN_3D) keeps running under every level but
+//! `manual` and `perf_determinism`, as in Linux. Navi31 and Navi48 implement
+//! `auto`, `low` and `high` only; another level there warns and keeps the
+//! default. Decided by the project owner on 2026-12-14; a comparison with
+//! Linux must therefore set `auto` explicitly on NARF.
 pub use crate::amdgpu_smu_navi48::GfxLevel;
 use narf_filesystem::FsError;
 
@@ -163,6 +182,72 @@ pub const fn freezes_workload(level: ForcedLevel) -> bool {
     matches!(level, ForcedLevel::Manual | ForcedLevel::PerfDeterminism)
 }
 
+/// Which default a device boots with.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum GpuClass {
+    /// Navi22 (Sienna Cichlid family), Navi31, Navi48.
+    Discrete,
+    /// Phoenix, Raphael, Rembrandt, Renoir, Strix.
+    Apu,
+}
+
+/// The kernel default when `amdgpu.performance_level=` is absent (see the
+/// module documentation for the divergence from Linux).
+pub const fn default_level(class: GpuClass) -> ForcedLevel {
+    match class {
+        GpuClass::Discrete => ForcedLevel::High,
+        GpuClass::Apu => ForcedLevel::Auto,
+    }
+}
+
+/// The boot option's parse: the level to apply and, for an unknown value,
+/// that value (the caller warns once and keeps the default).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct BootLevel<'a> {
+    pub level: ForcedLevel,
+    /// The option's text when it named no level.
+    pub rejected: Option<&'a str>,
+}
+
+/// `amdgpu.performance_level=<level>` from a kernel command line, read with
+/// the other amdgpu options (`amdgpu_rdna2_options::BootOptions`: the first
+/// occurrence wins, a bare key is an empty, unknown value).
+pub fn boot_level(cmdline: &str, class: GpuClass) -> BootLevel<'_> {
+    let default = default_level(class);
+    let option = crate::amdgpu_rdna2::options::BootOptions::parse(cmdline).performance_level;
+    match option {
+        None => BootLevel {
+            level: default,
+            rejected: None,
+        },
+        Some(text) => match ForcedLevel::parse(text) {
+            Ok(level) => BootLevel {
+                level,
+                rejected: None,
+            },
+            Err(_) => BootLevel {
+                level: default,
+                rejected: Some(text),
+            },
+        },
+    }
+}
+
+/// [`boot_level`] on the running kernel's command line, with the one
+/// console warning for an unknown value.
+pub fn boot_level_from_args(class: GpuClass, owner: &str) -> ForcedLevel {
+    let boot = boot_level(narf_boot::args().raw(), class);
+    if let Some(text) = boot.rejected {
+        use core::fmt::Write as _;
+        let _ = writeln!(
+            narf_console::Writer,
+            "amdgpu: {owner}: unknown amdgpu.performance_level={text}; keeping {}",
+            boot.level.name()
+        );
+    }
+    boot.level
+}
+
 /// The GFXCLK-only owners (Navi31, Navi48) implement `auto`, `low` and
 /// `high`; every other level is `EOPNOTSUPP` there.
 pub fn gfx_level(level: ForcedLevel) -> Result<GfxLevel, FsError> {
@@ -181,6 +266,25 @@ pub const fn from_gfx_level(level: GfxLevel) -> ForcedLevel {
         GfxLevel::Low => ForcedLevel::Low,
         GfxLevel::High => ForcedLevel::High,
     }
+}
+
+/// The boot level a GFXCLK-only owner applies: [`boot_level_from_args`],
+/// with a level it does not implement warned about and replaced by the
+/// default.
+pub fn boot_gfx_level_from_args(owner: &str) -> GfxLevel {
+    let class = GpuClass::Discrete;
+    let level = boot_level_from_args(class, owner);
+    gfx_level(level).unwrap_or_else(|_| {
+        use core::fmt::Write as _;
+        let default = default_level(class);
+        let _ = writeln!(
+            narf_console::Writer,
+            "amdgpu: {owner}: amdgpu.performance_level={} is not supported here; keeping {}",
+            level.name(),
+            default.name()
+        );
+        gfx_level(default).unwrap_or(GfxLevel::Auto)
+    })
 }
 
 #[cfg(feature = "kernel-test")]

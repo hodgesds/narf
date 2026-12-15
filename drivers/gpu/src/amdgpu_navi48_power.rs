@@ -284,7 +284,9 @@ async fn run_level_request<E>(
 /// refuse old queued requests before any clock write. Readback changes only
 /// after the retained SMU owner accepted the new GFXCLK bounds.
 pub fn request_level(text: &str) -> Result<(), FsError> {
-    let level = parse_level(text)?;
+    queue_level(parse_level(text)?)
+}
+fn queue_level(level: smu::GfxLevel) -> Result<(), FsError> {
     let generation = GENERATION.load(Ordering::Acquire);
     if !controls_live(snapshot()) {
         return Err(FsError::NoDevice);
@@ -581,6 +583,12 @@ pub(crate) fn start(seed: Seed) {
         *published = Some(seed.snapshot());
     }
     publish(seed.limits);
+    // `amdgpu.performance_level=` (default `high` on this dGPU), through
+    // the sysfs write path so a read reports it once PMFW accepted it.
+    let level = crate::amdgpu_dpm_level::boot_gfx_level_from_args("navi48");
+    if level != smu::GfxLevel::Auto {
+        let _ = queue_level(level);
+    }
 }
 
 /// Refuse reads and controls before reset or suspend (Linux -EBUSY from
@@ -597,7 +605,13 @@ pub(crate) fn restart(seed: Seed) {
     GENERATION.fetch_add(1, Ordering::AcqRel);
     ALERTS.cancel();
     // The original boot already published hwmon; do not register a second node.
-    *SNAPSHOT.lock() = Some(seed.snapshot());
+    // The fresh owner runs at `auto`; re-apply the level the user had, as
+    // Linux's `smu_restore_user_profile` does after a reset.
+    let previous = SNAPSHOT.lock().replace(seed.snapshot());
+    let level = previous.map_or(smu::GfxLevel::Auto, |s| s.gfx_level);
+    if level != smu::GfxLevel::Auto {
+        let _ = queue_level(level);
+    }
 }
 
 #[cfg(feature = "kernel-test")]

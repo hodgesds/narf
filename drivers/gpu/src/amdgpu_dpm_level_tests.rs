@@ -96,3 +96,81 @@ kernel_test_in!(
     "drivers/gpu/dpm-level",
     dpm_level_transitions_follow_amdgpu_dpm_force_performance_level
 );
+
+/// The boot option: dGPU default high, APU default auto, any sysfs
+/// spelling overrides, an unknown value keeps the default and is reported.
+fn dpm_level_boot_option_and_per_class_default() -> TestResult {
+    use ForcedLevel::*;
+    if default_level(GpuClass::Discrete) != High || default_level(GpuClass::Apu) != Auto {
+        return TestResult::Fail("per-class defaults");
+    }
+    let cases: [(&str, GpuClass, ForcedLevel, Option<&str>); 9] = [
+        ("", GpuClass::Discrete, High, None),
+        ("", GpuClass::Apu, Auto, None),
+        (
+            "quiet amdgpu.performance_level=auto",
+            GpuClass::Discrete,
+            Auto,
+            None,
+        ),
+        ("amdgpu.performance_level=high", GpuClass::Apu, High, None),
+        (
+            "amdgpu.performance_level=profile_peak",
+            GpuClass::Discrete,
+            ProfilePeak,
+            None,
+        ),
+        (
+            "amdgpu.performance_level=manual",
+            GpuClass::Apu,
+            Manual,
+            None,
+        ),
+        (
+            "amdgpu.performance_level=turbo",
+            GpuClass::Discrete,
+            High,
+            Some("turbo"),
+        ),
+        ("amdgpu.performance_level=", GpuClass::Apu, Auto, Some("")),
+        // The first occurrence wins, as for every amdgpu.* option.
+        (
+            "amdgpu.performance_level=low amdgpu.performance_level=auto",
+            GpuClass::Discrete,
+            Low,
+            None,
+        ),
+    ];
+    for (cmdline, class, level, rejected) in cases {
+        let boot = boot_level(cmdline, class);
+        if boot.level != level || boot.rejected != rejected {
+            return TestResult::Fail("boot option parse");
+        }
+    }
+    // A similar-looking key is not the option; a bare key is unknown.
+    if boot_level("xamdgpu.performance_level=low", GpuClass::Discrete).level != High
+        || boot_level("amdgpu.performance_level", GpuClass::Apu)
+            != (BootLevel {
+                level: Auto,
+                rejected: Some(""),
+            })
+    {
+        return TestResult::Fail("prefixed or bare key");
+    }
+    // GFXCLK-only owners: auto/low/high map, the rest is EOPNOTSUPP.
+    if LEVELS.into_iter().any(|l| {
+        gfx_level(l).map(from_gfx_level)
+            != if matches!(l, Auto | Low | High) {
+                Ok(l)
+            } else {
+                Err(FsError::Unsupported)
+            }
+    }) {
+        return TestResult::Fail("GFXCLK-only mapping");
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "drivers/gpu/dpm-level",
+    dpm_level_boot_option_and_per_class_default
+);

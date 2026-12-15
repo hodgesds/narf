@@ -139,7 +139,8 @@ kernel_test_in!(
 );
 
 /// The sysfs read reports the level the owner applied, in Linux's spelling,
-/// for every level.
+/// for every level (the boot level included: `publish` stores it the same
+/// way a write does).
 fn rdna2_power_controls_level_reads_back_applied_level() -> TestResult {
     if ready() {
         return TestResult::Skip("an RX 6000 boot published its controls");
