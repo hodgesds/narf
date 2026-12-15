@@ -485,6 +485,13 @@ fn aq_ptp_perout_pin_configure(
         return Err(crate::hw::ERANGE);
     }
 
+    // A non-normalised nsec field or a negative start would wrap
+    // silently in the u64 conversions below; refuse both instead
+    // of programming a different period/start than requested.
+    if u64::from(t.nsec) >= NSEC_PER_SEC || u64::from(s.nsec) >= NSEC_PER_SEC || (on && s.sec < 0) {
+        return Err(crate::hw::ERANGE);
+    }
+
     // convert to unsigned 64b ns, verify we can put it in a 32b register
     let period: u64 = if on {
         (t.sec as u64) * NSEC_PER_SEC + u64::from(t.nsec)
@@ -1618,6 +1625,11 @@ pub fn aq_ptp_gpio_init(info: &mut AqPtpClockInfo, hw_info: &hw_atl_info) {
 
     info.n_pins = out_pin_cnt + extts_pin_cnt;
     info.n_ext_ts = extts_pin_cnt;
+    // PPS is a 1 s PEROUT on output 0 (`aq_ptp_pps_pin_configure`
+    // refuses without one), so the caps flag follows n_per_out.
+    // It was never set, so userspace saw pps=0 on hardware whose
+    // PPS path exists (tracker #3720).
+    info.pps = out_pin_cnt != 0;
 
     if info.n_pins == 0 {
         return;
@@ -1743,6 +1755,7 @@ pub fn aq_ptp_init(nic: &mut AqNicInner, idx_ptp_vec: u32, owner: Weak<AqNic>) -
         nic: owner,
         n_ext_ts: ptp.ptp_info.n_ext_ts,
         n_per_out: ptp.ptp_info.n_per_out,
+        pps: ptp.ptp_info.pps,
         pins: ptp.ptp_info.pin_config.clone(),
         dialed_ppb: AtomicI32::new(0),
     });
@@ -2073,6 +2086,7 @@ pub struct AqPtpClock {
     nic: Weak<AqNic>,
     n_ext_ts: u32,
     n_per_out: u32,
+    pps: bool,
     pins: Vec<PinDesc>,
     /// The last dialed frequency as ppb (`frequency_ppb`). The exact
     /// `ptp->dialed_frequency` a modes-0 `clock_adjtime` reads back is the
@@ -2130,7 +2144,7 @@ impl HardwareClock for AqPtpClock {
         self.n_per_out
     }
     fn pps(&self) -> bool {
-        false
+        self.pps
     }
     fn pin_config(&self) -> Vec<PinDesc> {
         self.pins.clone()
