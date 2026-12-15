@@ -825,6 +825,145 @@ fn smoke_aml_resource_memory32fixed_large_tag() -> TestResult {
 }
 kernel_test_in!("aml", smoke_aml_resource_memory32fixed_large_tag);
 
+/// Large-descriptor tags follow ACPICA's `ACPI_RESOURCE_NAME_*`
+/// (aclocal.h): 0x81 Memory24, 0x88 Word, 0x8A QWord, 0x8B Extended
+/// address space; small 0x55 is FixedDMA. A PCI host bridge `_CRS`
+/// (WordBusNumber + QWordMemory, as QEMU q35 and most laptop DSDTs
+/// emit) must decode every window instead of dropping it as
+/// `Unknown`.
+fn smoke_aml_resource_word_qword_extended_memory24_fixed_dma() -> TestResult {
+    use crate::resource::ResourceItem as R;
+    let mut buf: alloc::vec::Vec<u8> = alloc::vec::Vec::new();
+    // WordBusNumber(ResourceProducer, MinFixed, MaxFixed, PosDecode,
+    //               0, 0x00, 0xFF, 0, 0x100)
+    buf.extend_from_slice(&[0x88, 0x0D, 0x00, 0x02, 0x0C, 0x00]);
+    for v in [0u16, 0x0000, 0x00FF, 0x0000, 0x0100] {
+        buf.extend_from_slice(&v.to_le_bytes());
+    }
+    // QWordMemory: 512 GiB window above 4 GiB.
+    buf.extend_from_slice(&[0x8A, 0x2B, 0x00, 0x00, 0x0C, 0x03]);
+    for v in [0u64, 0x80_0000_0000, 0xFF_FFFF_FFFF, 0, 0x80_0000_0000] {
+        buf.extend_from_slice(&v.to_le_bytes());
+    }
+    // ExtendedMemory, revision 1, attributes = EFI_MEMORY_UC.
+    buf.extend_from_slice(&[0x8B, 0x35, 0x00, 0x00, 0x0C, 0x00, 0x01, 0x00]);
+    for v in [0u64, 0xFED0_0000, 0xFED0_0FFF, 0, 0x1000, 0x1] {
+        buf.extend_from_slice(&v.to_le_bytes());
+    }
+    // Memory24(ReadWrite, 0x0C00, 0x0C00, 1, 0x100): fields hold bits 23:8.
+    buf.extend_from_slice(&[0x81, 0x09, 0x00, 0x01]);
+    for v in [0x000Cu16, 0x000C, 0x0001, 0x0001] {
+        buf.extend_from_slice(&v.to_le_bytes());
+    }
+    // FixedDMA(0x18, 2, Width32bit)
+    buf.extend_from_slice(&[0x55, 0x18, 0x00, 0x02, 0x00, 0x02]);
+    buf.extend_from_slice(&[0x79, 0x00]);
+
+    let items = match crate::resource::decode_resource_template(&buf) {
+        Ok(v) => v,
+        Err(_) => return TestResult::Fail("decode_resource_template failed"),
+    };
+    if items.len() != 6 {
+        return TestResult::Fail("expected 5 descriptors + EndTag");
+    }
+    if items[0]
+        != (R::AddressSpace16 {
+            kind: 2,
+            flags: 0x0C,
+            type_flags: 0,
+            granularity: 0,
+            min: 0,
+            max: 0xFF,
+            translation: 0,
+            length: 0x100,
+        })
+    {
+        return TestResult::Fail("Word bus-number window misdecoded");
+    }
+    if items[1]
+        != (R::AddressSpace64 {
+            kind: 0,
+            flags: 0x0C,
+            type_flags: 0x03,
+            granularity: 0,
+            min: 0x80_0000_0000,
+            max: 0xFF_FFFF_FFFF,
+            translation: 0,
+            length: 0x80_0000_0000,
+        })
+    {
+        return TestResult::Fail("QWord memory window misdecoded");
+    }
+    if items[2]
+        != (R::ExtendedAddressSpace {
+            kind: 0,
+            flags: 0x0C,
+            type_flags: 0,
+            revision: 1,
+            granularity: 0,
+            min: 0xFED0_0000,
+            max: 0xFED0_0FFF,
+            translation: 0,
+            length: 0x1000,
+            attributes: 1,
+        })
+    {
+        return TestResult::Fail("Extended address space misdecoded");
+    }
+    if items[3]
+        != (R::Memory24 {
+            info: 1,
+            min: 0xC00,
+            max: 0xC00,
+            alignment: 1,
+            length: 0x100,
+        })
+    {
+        return TestResult::Fail("Memory24 not scaled to bytes");
+    }
+    if items[4]
+        != (R::FixedDma {
+            request_line: 0x18,
+            channel: 2,
+            width: 2,
+        })
+    {
+        return TestResult::Fail("FixedDMA misdecoded");
+    }
+    if items[5] != R::EndTag {
+        return TestResult::Fail("missing EndTag");
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "aml",
+    smoke_aml_resource_word_qword_extended_memory24_fixed_dma
+);
+
+/// A short (truncated-payload) Word or QWord descriptor stays
+/// `Unknown` rather than being read past its length.
+fn smoke_aml_resource_short_address_descriptors_stay_unknown() -> TestResult {
+    let buf: &[u8] = &[
+        0x88, 0x02, 0x00, 0x02, 0x0C, // Word with a 2-byte payload
+        0x8A, 0x0D, 0x00, 0x00, 0x0C, 0x00, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+        0, // QWord with a Word-sized payload
+        0x79, 0x00,
+    ];
+    let items = match crate::resource::decode_resource_template(buf) {
+        Ok(v) => v,
+        Err(_) => return TestResult::Fail("decode_resource_template failed"),
+    };
+    let unknown = |i: usize, want: u8| matches!(&items[i], crate::resource::ResourceItem::Unknown { tag, .. } if *tag == want);
+    if items.len() != 3 || !unknown(0, 0x88) || !unknown(1, 0x8A) {
+        return TestResult::Fail("short address descriptors were decoded");
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "aml",
+    smoke_aml_resource_short_address_descriptors_stay_unknown
+);
+
 fn smoke_aml_resource_i2c_serial_bus_decode() -> TestResult {
     // Real-shape I2cSerialBus descriptor for a touchpad at 7-bit
     // address 0x2C on bus "\\_SB.I2CA" running 400 kHz.
