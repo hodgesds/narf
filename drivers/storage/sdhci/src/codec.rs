@@ -115,12 +115,10 @@ pub const fn card_addr(ccs: bool, lba: u64) -> Option<u32> {
         } else {
             None
         }
+    } else if lba <= (u32::MAX as u64) / 512 {
+        Some((lba * 512) as u32)
     } else {
-        if lba <= (u32::MAX as u64) / 512 {
-            Some((lba * 512) as u32)
-        } else {
-            None
-        }
+        None
     }
 }
 
