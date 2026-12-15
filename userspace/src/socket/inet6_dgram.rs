@@ -675,6 +675,11 @@ impl SocketFile {
             Ok(g) => g,
             Err(e) => return SocketOpResult::Err(e),
         };
+        // `SCM_TXTIME` -> `skb->tstamp` EDT, as on the v4 path.
+        let edt_ns = match self.take_send_txtime_edt() {
+            Ok(e) => e,
+            Err(e) => return SocketOpResult::Err(e),
+        };
         if self.sk_shutdown() & inet_dgram::SEND_SHUTDOWN != 0 {
             return SocketOpResult::Err(SockError::Pipe);
         }
@@ -697,6 +702,7 @@ impl SocketFile {
                 // UDP_NO_CHECK6_TX, for a v4-mapped destination.
                 gso_size,
                 no_check_tx: options.ext.no_check,
+                edt_ns,
                 ..Default::default()
             };
             let destination = narf_net::udp_sock::SocketAddrV4::new(v4, dest.1);
@@ -751,6 +757,7 @@ impl SocketFile {
                 gso_size,
                 cmsg_oif,
                 src_override,
+                edt_ns,
             );
         }
         let options = self.options.lock().clone();
@@ -787,6 +794,7 @@ impl SocketFile {
                     no_check6_tx: options.ext.udp_no_check6_tx,
                     // `ipc6.sockc.priority` (`ipcm6_init_sk`, the cmsg).
                     priority: self.send_priority(),
+                    edt_ns,
                 },
                 tstamp.clone(),
             );
@@ -911,6 +919,7 @@ impl SocketFile {
         gso_size: u16,
         cmsg_oif: u32,
         src_override: Option<[u8; 16]>,
+        edt_ns: u64,
     ) -> SocketOpResult {
         let ns = self.net_ns_id();
         let options = self.options.lock().clone();
@@ -1000,6 +1009,7 @@ impl SocketFile {
                 gso_size,
                 no_check6_tx: options.ext.udp_no_check6_tx,
                 priority: self.send_priority(),
+                edt_ns,
             },
             tstamp,
         ) {
