@@ -27,11 +27,11 @@ read-write mount returns `EROFS`, so `mount(8)` retries read-only.
 | `src/gc.rs` | Garbage collection and erase. |
 | `src/node.rs` | The VFS `FileOps` and `DirOps`. |
 | `src/lib.rs` | Mount options, the superblock and `register_fstypes()`. |
-| `testdata/` | `fixture.img` and the script that builds it. |
+| `testdata/` | `fixture.jffs2` and the script that builds it. |
 
 What is not ported is listed in `src/lib.rs` and
 [`specification/spec.md`](specification/spec.md).
 
-`testdata/fixture.img` is built by `testdata/gen_fixture.py`, which writes
+`testdata/fixture.jffs2` is built by `testdata/gen_fixture.py`, which writes
 the on-flash format with Python's own zlib and CRC, independently of this
-crate. Run `python3 gen_fixture.py fixture.img` in `testdata/` to rebuild it.
+crate. Run `python3 gen_fixture.py fixture.jffs2` in `testdata/` to rebuild it.

@@ -22,7 +22,7 @@ use crate::format::*;
 use crate::fs::{Jffs2, Options};
 use crate::write::{NewKind, SetAttr};
 
-const FIXTURE: &[u8] = include_bytes!("../testdata/fixture.img");
+const FIXTURE: &[u8] = include_bytes!("../testdata/fixture.jffs2");
 const SECTOR: u32 = 4096;
 
 /// NOR flash in memory: programming only clears bits, erase sets a block

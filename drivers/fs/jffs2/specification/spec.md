@@ -90,7 +90,7 @@ counts are 2 plus one per subdirectory, plus one for the root, as
 
 ## 6. Tests
 
-`src/tests.rs` (`drivers/fs/jffs2`) mounts `testdata/fixture.img`, built by
+`src/tests.rs` (`drivers/fs/jffs2`) mounts `testdata/fixture.jffs2`, built by
 `testdata/gen_fixture.py` from the format alone, and checks every node type
 it holds. Write tests run on an in-memory NOR device: remount round trips,
 truncate and hole handling, namespace rules, garbage collection over ten

@@ -2,7 +2,7 @@
 # SPDX-License-Identifier: GPL-2.0-or-later
 # SPDX-FileCopyrightText: NARF contributors
 # Linux kernel credits: see LICENSES.md.
-"""Build `fixture.img`, a 64 KiB JFFS2 image for the narf JFFS2 tests.
+"""Build `fixture.jffs2`, a 64 KiB JFFS2 image for the narf JFFS2 tests.
 
 mkfs.jffs2 is not available to the build, so this writes the on-flash
 format directly from `include/uapi/linux/jffs2.h`, independently of the
@@ -211,6 +211,6 @@ def image():
 
 
 if __name__ == "__main__":
-    path = sys.argv[1] if len(sys.argv) > 1 else "fixture.img"
+    path = sys.argv[1] if len(sys.argv) > 1 else "fixture.jffs2"
     with open(path, "wb") as f:
         f.write(image())
