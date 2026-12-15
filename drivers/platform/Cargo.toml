@@ -61,6 +61,11 @@ zeroize           = { version = "1", default-features = false, features = ["allo
 # `narf-aml/kernel-test` (backlight idiom). The ThinkPad LED fixture
 # smokes moved with the driver to `drivers/platform/thinkpad_led`.
 kernel-test = ["narf-power/wake-test", "narf-aml/kernel-test"]
+# Suppress the built-in ThinkPad LED initcall so an early-loaded
+# thinkpad-led.ko owns the LEDs (the ath11k-module-only precedent).
+# Selected by `[drivers.platform] thinkpad_led = "m"` / `"n"` in
+# build/cargo-narf's config translator; never a default.
+thinkpad-led-module-only = []
 
 [lints]
 workspace = true

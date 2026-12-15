@@ -3856,6 +3856,7 @@ version = "7.0.0"
 dependencies = [
  "async-trait",
  "narf-accel",
+ "narf-acpi",
  "narf-aml",
  "narf-arch",
  "narf-block",

@@ -149,6 +149,20 @@ pub const STORAGE_KEYS: &[&str] = &[
     "ahci", "megaraid", "mpt3sas", "rtsx", "sdhci", "smartpqi", "vmd", "nvme",
 ];
 
+/// Per-driver keys of `[drivers.platform]`: the dual-build platform
+/// leaf crates under `drivers/platform/` (#3944 lane H). Unlike the
+/// net/storage facades there is no per-driver facade feature to
+/// toggle: the platform facade is always built in, and each leaf's
+/// built-in registration is suppressed individually
+/// (`thinkpad-led-module-only`, the `intel-npu-no-builtin` shape).
+/// `system76_kbd`'s LED is module-only by design (its built-in half
+/// is the shared definitions; the facade registers no keyboard
+/// LED), so `"y"` and `"n"` both leave the LED unregistered and
+/// only `"m"` stages the `.ko` that publishes it. The ACPI
+/// lid/buttons leaf (`acpi_input`, #3947) gets its key when that
+/// crate lands — a key is never invented ahead of the crate.
+pub const PLATFORM_KEYS: &[&str] = &["system76_kbd", "thinkpad_led"];
+
 /// Key → module-crate census, grounded at the branch tip
 /// (`71a4d518`, rework lane M1): `(group, key, cargo package)`
 /// for every key whose driver crate is dual-build with a REAL
@@ -223,6 +237,16 @@ pub const MODULE_CRATES: &[(&str, &str, &str)] = &[
     ("net", "tg3", "narf-drivers-net-tg3"),
     ("net", "vmxnet3", "narf-drivers-net-vmxnet3"),
     ("storage", "nvme", "narf-drivers-nvme"),
+    (
+        "platform",
+        "system76_kbd",
+        "narf-drivers-platform-system76-kbd",
+    ),
+    (
+        "platform",
+        "thinkpad_led",
+        "narf-drivers-platform-thinkpad-led",
+    ),
 ];
 
 /// One `"m"` key's module-crate identity: what the build wiring
@@ -292,6 +316,8 @@ pub struct DriverConfig {
     pub storage: BTreeMap<&'static str, Selection>,
     /// [drivers.accel] selections.
     pub accel: BTreeMap<&'static str, Selection>,
+    /// `[drivers.platform]`, one entry per key in [`PLATFORM_KEYS`].
+    pub platform: BTreeMap<&'static str, Selection>,
 }
 
 impl DriverConfig {
@@ -303,6 +329,7 @@ impl DriverConfig {
             net: NET_KEYS.iter().map(|k| (*k, Selection::Yes)).collect(),
             storage: STORAGE_KEYS.iter().map(|k| (*k, Selection::Yes)).collect(),
             accel: BTreeMap::from([("intel_npu", Selection::Yes)]),
+            platform: PLATFORM_KEYS.iter().map(|k| (*k, Selection::Yes)).collect(),
         }
     }
 }
@@ -398,6 +425,7 @@ pub fn parse(text: &str, file: &Path) -> Result<DriverConfig> {
                 "net" => (NET_KEYS, &mut config.net),
                 "storage" => (STORAGE_KEYS, &mut config.storage),
                 "accel" => (&["intel_npu"], &mut config.accel),
+                "platform" => (PLATFORM_KEYS, &mut config.platform),
                 "gpu" => {
                     bail!(
                         "unknown table in {}: [drivers.gpu] has no selection surface yet — \
@@ -532,6 +560,7 @@ pub fn translate(config: DriverConfig, source: PathBuf) -> Result<ResolvedConfig
         ("net", &config.net),
         ("storage", &config.storage),
         ("accel", &config.accel),
+        ("platform", &config.platform),
     ] {
         for (key, selection) in keys {
             if *selection != Selection::Module {
@@ -590,6 +619,14 @@ pub fn translate(config: DriverConfig, source: PathBuf) -> Result<ResolvedConfig
     }
     if config.accel["intel_npu"] != Selection::Yes {
         features.push("intel-npu-no-builtin".to_string());
+    }
+    // Platform leaves: the facade is always built in, so `"y"` emits
+    // nothing and a non-`"y"` thinkpad_led suppresses its built-in
+    // initcall (the .ko then owns the LEDs; loading it over a live
+    // built-in registration would double-register). system76_kbd
+    // needs no suppression: its LED is module-only already.
+    if config.platform["thinkpad_led"] != Selection::Yes {
+        features.push("thinkpad-led-module-only".to_string());
     }
     Ok(ResolvedConfig {
         no_default_features: true,
@@ -1118,6 +1155,55 @@ mod tests {
         );
     }
 
+    #[test]
+    fn platform_table_selects_leaf_modules() {
+        // thinkpad_led "m": module set gains the leaf crate and the
+        // built-in initcall suppression feature is emitted, so the
+        // .ko never double-registers over the built-in.
+        let resolved = resolve_text("[drivers.platform]\nthinkpad_led = \"m\"\n")
+            .expect("thinkpad_led \"m\" resolves");
+        assert_eq!(
+            resolved.modules,
+            vec![ModuleSelection {
+                group: "platform",
+                key: "thinkpad_led",
+                package: "narf-drivers-platform-thinkpad-led",
+            }]
+        );
+        assert!(resolved
+            .features
+            .contains(&"thinkpad-led-module-only".to_string()));
+        // "n" suppresses the built-in without staging a module.
+        let resolved = resolve_text("[drivers.platform]\nthinkpad_led = \"n\"\n")
+            .expect("thinkpad_led \"n\" resolves");
+        assert!(resolved.modules.is_empty());
+        assert!(resolved
+            .features
+            .contains(&"thinkpad-led-module-only".to_string()));
+        // system76_kbd "m" stages its .ko with no suppression
+        // feature (the LED is module-only already); the default
+        // "y" emits nothing for either leaf.
+        let resolved = resolve_text("[drivers.platform]\nsystem76_kbd = \"m\"\n")
+            .expect("system76_kbd \"m\" resolves");
+        assert_eq!(
+            resolved.modules,
+            vec![ModuleSelection {
+                group: "platform",
+                key: "system76_kbd",
+                package: "narf-drivers-platform-system76-kbd",
+            }]
+        );
+        assert!(!resolved
+            .features
+            .contains(&"thinkpad-led-module-only".to_string()));
+        let resolved = resolve_text("").expect("empty file resolves");
+        assert!(!resolved
+            .features
+            .contains(&"thinkpad-led-module-only".to_string()));
+        // Unknown platform keys are hard errors, like every table.
+        assert!(resolve_text("[drivers.platform]\nacpi_input = \"m\"\n").is_err());
+    }
+
     // ── The release config (`configs/release.toml`, design §5.6.1) ──
     //
     // frame/census smokes use modules_load= to check that autoloaded
@@ -1125,11 +1211,14 @@ mod tests {
     // are loaded. Staged modules with autoload disabled are outside that
     // list, which lets the release image ship their built-in drivers.
 
-    /// The 12 keyless crates of the release `.ko` set as
+    /// The 11 keyless crates of the release `.ko` set as
     /// `--module-crate` manifest paths (release.yml's x86_64
-    /// efi-image step): 8 wireless, 2 usb, thinkpad-led,
-    /// audio-micmute. The workflow also builds these crates as
-    /// standalone package modules.
+    /// efi-image step): 8 wireless, 2 usb, audio-micmute.
+    /// thinkpad-led left this list when `[drivers.platform]`
+    /// landed (#3944 lane H): the release preset selects it
+    /// `"m"`, so it is config-driven like the net modules. The
+    /// workflow also builds these crates as standalone package
+    /// modules.
     const RELEASE_KEYLESS_MANIFESTS: &[&str] = &[
         "drivers/wireless/ath9k",
         "drivers/wireless/ath10k",
@@ -1141,11 +1230,10 @@ mod tests {
         "drivers/wireless/rtl",
         "drivers/usb/ftdi",
         "drivers/usb/storage",
-        "drivers/platform/thinkpad_led",
         "drivers/leds/audio_micmute",
     ];
 
-    /// The same 12 crates as `build-module -p` package names
+    /// The same 11 crates as `build-module -p` package names
     /// (release.yml's standalone steps).
     const RELEASE_KEYLESS_PACKAGES: &[&str] = &[
         "narf-drivers-wireless-ath9k",
@@ -1158,7 +1246,6 @@ mod tests {
         "narf-drivers-wireless-rtl",
         "narf-drivers-usb-ftdi",
         "narf-drivers-usb-storage",
-        "narf-drivers-platform-thinkpad-led",
         "narf-drivers-leds-audio-micmute",
     ];
 
@@ -1179,6 +1266,8 @@ mod tests {
             ("accel", "intel_npu") => "accel".to_string(),
             ("net", key) => format!("drivers/net/{key}"),
             ("storage", "nvme") => "drivers/nvme".to_string(),
+            ("platform", "system76_kbd") => "drivers/platform/system76_kbd".to_string(),
+            ("platform", "thinkpad_led") => "drivers/platform/thinkpad_led".to_string(),
             (group, key) => panic!("no manifest mapping for {group}/{key}"),
         }
     }
@@ -1196,6 +1285,16 @@ mod tests {
             STORAGE_KEYS.len(),
             "storage keys complete"
         );
+        assert_eq!(
+            config.platform.len(),
+            PLATFORM_KEYS.len(),
+            "platform keys complete"
+        );
+        // thinkpad_led ships as a config module; system76_kbd
+        // stays at the default (its LED is module-only and not
+        // part of the release composition).
+        assert_eq!(config.platform["thinkpad_led"], Selection::Module);
+        assert_eq!(config.platform["system76_kbd"], Selection::Yes);
         let module_keys = [
             "aqc1xx",
             "e1000",
@@ -1386,8 +1485,9 @@ mod tests {
             .map(|(group, key, _)| module_crate_manifest(group, key))
             .collect();
 
-        // Release config and composition supply 13 modules. The
-        // explicit list supplies the 12 keyless crates.
+        // Release config and composition supply 14 modules (the
+        // preset's thinkpad_led = "m" joined the config set). The
+        // explicit list supplies the 11 keyless crates.
         let efi = release_yml_step(&text, "Build native EFI image (x86_64)");
         assert!(
             efi.contains("--config release"),
@@ -1409,7 +1509,7 @@ mod tests {
         let efi_list = release_yml_list_items(efi);
         assert_eq!(
             efi_list.len(),
-            12,
+            11,
             "efi-image --module-crate list: {efi_list:?}"
         );
         assert_eq!(
@@ -1420,7 +1520,7 @@ mod tests {
                     .map(|s| s.to_string())
                     .collect()
             ),
-            "efi-image --module-crate list must be exactly the 12 keyless crates"
+            "efi-image --module-crate list must be exactly the 11 keyless crates"
         );
         for manifest in &module_manifests {
             assert!(

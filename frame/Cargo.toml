@@ -124,6 +124,9 @@ async-trait          = "0.1"
 
 [features]
 intel-npu-no-builtin = ["narf-accel/intel-npu-no-builtin"]
+# `[drivers.platform] thinkpad_led = "m"`/`"n"`: suppress the
+# built-in ThinkPad LED initcall (see drivers/platform/Cargo.toml).
+thinkpad-led-module-only = ["narf-drivers-platform/thinkpad-led-module-only"]
 # Native userspace ring ABI. Kernel IPC remains available independently.
 # Off by default; enable with `cargo narf build build --features native-ring`.
 native-ring = ["narf-userspace/native-ring"]

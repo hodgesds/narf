@@ -3872,6 +3872,66 @@ kernel_abi! {
         u8::from(narf_drivers_leds::triggers::audio_mic_muted())
     }
 
+    /// Subscribe to the fixed-hardware power/sleep button events
+    /// (Linux `acpi_install_fixed_event_handler` for
+    /// `ACPI_EVENT_POWER_BUTTON` / `ACPI_EVENT_SLEEP_BUTTON`,
+    /// ACPI 6.5 §4.8.3.1 PWRBTN_STS/SLPBTN_STS). `mask` is
+    /// `1 << event` bits; only the two button events are
+    /// subscribable — timer/global/RTC have kernel owners and are
+    /// `-EINVAL`, never silently widened. `handler` is
+    /// `extern "C" fn(cookie: u64, event: u32)`, called through
+    /// the module call gate from the SCI drain task (never IRQ)
+    /// for each drained button bit. On success the minted
+    /// generation is written through `generation_out`; the
+    /// (owner, generation) pair is the subscription identity and
+    /// generations are never reused across loads. Returns `0`,
+    /// `-EINVAL` for an empty/out-of-scope mask, a null handler
+    /// or a null `generation_out`, `-ENOSPC` when the registry
+    /// is full. The loader backstop drops the subscription on
+    /// unload, so a press after unload cannot call into the
+    /// module.
+    ///
+    /// # Safety
+    /// `handler` must stay mapped while subscribed — unload
+    /// removes it before unmapping the text. `generation_out`
+    /// must name writable storage for the call.
+    requires narf_capabilities::CapKind::PlatformDriver;
+    fn narf_acpi_fixed_event_subscribe(
+        mask: u32,
+        handler: usize,
+        cookie: u64,
+        generation_out: *mut u64,
+    ) -> i32 {
+        if generation_out.is_null() {
+            return -22;
+        }
+        let owner = crate::kabi_platform::calling_owner();
+        crate::kabi_platform::subscribe_module_fixed_events(
+            owner,
+            mask,
+            handler,
+            cookie,
+            generation_out,
+        )
+    }
+
+    /// Drop the fixed-event subscription `generation` minted by
+    /// [`narf_acpi_fixed_event_subscribe`]. Returns `0`, or
+    /// `-ENODEV` when this module holds no such generation
+    /// (already dropped, another module's, or a previous load's
+    /// stale generation).
+    ///
+    /// # Safety
+    /// No pointers are taken. The call is unsafe because it is
+    /// part of the module ABI surface (see the header): it
+    /// mutates module-owned registration state on the caller's
+    /// behalf.
+    requires narf_capabilities::CapKind::PlatformDriver;
+    fn narf_acpi_fixed_event_unsubscribe(generation: u64) -> i32 {
+        let owner = crate::kabi_platform::calling_owner();
+        crate::kabi_platform::unsubscribe_module_fixed_events(owner, generation)
+    }
+
     // ── CPUFreq driver family (tracker #2932, phase 1) ─────────────
     //
     // cpufreq-driver registration + the MSR/CPUID accessors a driver

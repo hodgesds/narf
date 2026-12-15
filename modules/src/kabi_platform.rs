@@ -55,7 +55,7 @@ use alloc::string::String;
 use alloc::sync::Arc;
 use alloc::vec;
 use alloc::vec::Vec;
-use core::sync::atomic::{AtomicU32, Ordering};
+use core::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use narf_drivers_leds::LedDevice;
 use narf_lib::sync::IrqSafeSpinLock;
 
@@ -736,6 +736,159 @@ pub fn unregister_module_notify_shims(owner: u64) {
         if !still_used {
             narf_aml::sync::unregister_notify_handler(&path, kabi_notify_shim);
         }
+    }
+}
+
+// ── Fixed-event (PWRBTN/SLPBTN) subscriptions ────────────────────────
+//
+// The module-facing half of the button fixed events (#3944 lane H,
+// the #3947 remainder): the platform SCI drain forwards each drained
+// PWRBTN/SLPBTN bit to the `narf_acpi::events` subscriber registry;
+// a module button leaf subscribes here and is called through the
+// gate with `(cookie, event)`, `event` an `ACPI_EVENT_*` value
+// (2 power, 3 sleep — Linux `acpi_install_fixed_event_handler`'s
+// event numbering, drivers/acpi/acpica/evxfevnt.c).
+//
+// Identity is (owner, generation): the generation is minted here,
+// monotonic and never reused, so a stale generation from a previous
+// load of the same module (owner id recycled) is `-ENODEV`, never
+// an alias for the new subscription. The acpi-side subscription id
+// is stored alongside and dropped on unsubscribe/backstop, so no
+// handler address outlives the module's text.
+
+/// One module fixed-event subscription.
+struct FixedEventEntry {
+    owner: u64,
+    generation: u64,
+    acpi_id: u64,
+    mask: u8,
+    handler: usize,
+    cookie: u64,
+}
+
+impl core::fmt::Debug for FixedEventEntry {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("FixedEventEntry")
+            .field("owner", &self.owner)
+            .field("generation", &self.generation)
+            .field("mask", &self.mask)
+            .finish_non_exhaustive()
+    }
+}
+
+/// Live module subscriptions; unallocated until the first subscribe.
+static FIXED_EVENT_ENTRIES: IrqSafeSpinLock<Vec<FixedEventEntry>> =
+    IrqSafeSpinLock::new(Vec::new());
+
+/// Next generation. Monotonic, never reused; 0 is never minted.
+static NEXT_FIXED_GENERATION: AtomicU64 = AtomicU64::new(1);
+
+/// The acpi-side shim: `cookie` is the generation minted at
+/// subscribe time. Looks the entry up fresh on every dispatch, so
+/// an unsubscribe/backstop that raced the SCI drain drops the
+/// delivery instead of calling into unmapped text.
+fn kabi_fixed_event_shim(generation: u64, event: u8) {
+    let entry = {
+        let g = FIXED_EVENT_ENTRIES.lock();
+        g.iter()
+            .find(|e| e.generation == generation)
+            .map(|e| (e.owner, e.handler, e.cookie))
+    };
+    let Some((owner, handler, cookie)) = entry else {
+        return;
+    };
+    let handler_fn: extern "C" fn(u64, u32) =
+        // SAFETY: validated non-null at subscribe; the module
+        // promises it stays mapped while subscribed, and the
+        // backstop removes the entry before unmapping the text.
+        unsafe { core::mem::transmute(handler) };
+    let _ = call_module(owner, || {
+        handler_fn(cookie, u32::from(event));
+        0
+    });
+}
+
+/// Subscribe `owner`'s `handler(cookie, event)` to the button fixed
+/// events in `mask` (bits `1 << ACPI_EVENT_*`; power/sleep only).
+/// On success writes the minted generation through
+/// `generation_out` (validated non-null by the export). `-EINVAL`
+/// for an empty/out-of-scope mask or a null handler, `-ENOSPC`
+/// when the acpi registry is full.
+pub fn subscribe_module_fixed_events(
+    owner: u64,
+    mask: u32,
+    handler: usize,
+    cookie: u64,
+    generation_out: *mut u64,
+) -> i32 {
+    if handler == 0 || mask > u32::from(u8::MAX) {
+        return -22; // -EINVAL
+    }
+    let mask = mask as u8;
+    if mask == 0 || mask & !narf_acpi::events::ACPI_FIXED_EVENT_SUBSCRIBABLE != 0 {
+        return -22; // -EINVAL: buttons only, never widened.
+    }
+    let generation = NEXT_FIXED_GENERATION.fetch_add(1, Ordering::AcqRel);
+    let Some(acpi_id) =
+        narf_acpi::events::subscribe_fixed_events(mask, kabi_fixed_event_shim, generation)
+    else {
+        return -28; // -ENOSPC: acpi registry full.
+    };
+    FIXED_EVENT_ENTRIES.lock().push(FixedEventEntry {
+        owner,
+        generation,
+        acpi_id,
+        mask,
+        handler,
+        cookie,
+    });
+    // SAFETY: the export validated `generation_out` non-null and
+    // writable for the call.
+    unsafe { *generation_out = generation };
+    0
+}
+
+/// Drop `owner`'s subscription `generation`. A generation owned by
+/// another module, already dropped, or minted by a previous load
+/// is `-ENODEV` — generations are never reused, so it cannot alias
+/// a live subscription.
+pub fn unsubscribe_module_fixed_events(owner: u64, generation: u64) -> i32 {
+    let acpi_id = {
+        let mut g = FIXED_EVENT_ENTRIES.lock();
+        match g
+            .iter()
+            .position(|e| e.owner == owner && e.generation == generation)
+        {
+            Some(pos) => g.remove(pos).acpi_id,
+            None => return -19, // -ENODEV
+        }
+    };
+    let _ = narf_acpi::events::unsubscribe_fixed_events(acpi_id);
+    0
+}
+
+/// Loader backstop: drop every fixed-event subscription owned by
+/// `owner` (acpi-side ids too), without calling handlers — the
+/// module is Going, so the gate would refuse anyway. Called from
+/// `syscalls.rs` alongside the ACPI/notify/LED sweeps, before the
+/// module's text is unmapped, so a press after unload cannot call
+/// into it.
+pub fn unregister_module_fixed_event_subscribers(owner: u64) {
+    let acpi_ids: Vec<u64> = {
+        let mut g = FIXED_EVENT_ENTRIES.lock();
+        let mut ids = Vec::new();
+        g.retain(|e| {
+            if e.owner == owner {
+                ids.push(e.acpi_id);
+                false
+            } else {
+                true
+            }
+        });
+        ids
+    };
+    for id in acpi_ids {
+        let _ = narf_acpi::events::unsubscribe_fixed_events(id);
     }
 }
 
@@ -1433,4 +1586,62 @@ fn smoke_kabi_platform_trigger_register_rules() -> TestResult {
 kernel_test_in!(
     "modules/kabi-platform",
     smoke_kabi_platform_trigger_register_rules
+);
+
+/// Fixed-event subscription identity: mask validation, generation
+/// minting, cross-owner/stale refusal, dispatch through the acpi
+/// registry to the shim, and the unload backstop.
+fn smoke_kabi_platform_fixed_event_rules() -> TestResult {
+    extern "C" fn handler(_cookie: u64, _event: u32) {}
+    let owner = 0xF17EDu64;
+    unregister_module_fixed_event_subscribers(owner);
+    let mut generation = 0u64;
+    // Empty mask, RTC bit and null handler are -EINVAL.
+    for (mask, h) in [
+        (0u32, handler as usize),
+        (1 << narf_acpi::events::ACPI_EVENT_RTC, handler as usize),
+        (1 << narf_acpi::events::ACPI_EVENT_POWER_BUTTON, 0),
+    ] {
+        if subscribe_module_fixed_events(owner, mask, h, 7, &mut generation) != -22 {
+            return TestResult::Fail("bad fixed-event subscribe must be -EINVAL");
+        }
+    }
+    let mask = u32::from(narf_acpi::events::ACPI_FIXED_EVENT_SUBSCRIBABLE);
+    if subscribe_module_fixed_events(owner, mask, handler as usize, 7, &mut generation) != 0
+        || generation == 0
+    {
+        return TestResult::Fail("button subscription must succeed and mint a generation");
+    }
+    // Another owner cannot drop it; the stale-generation shape is
+    // the same -ENODEV.
+    if unsubscribe_module_fixed_events(owner + 1, generation) != -19 {
+        unregister_module_fixed_event_subscribers(owner);
+        return TestResult::Fail("cross-owner unsubscribe must be -ENODEV");
+    }
+    // Dispatch reaches the shim (handler is a no-op; the gate call
+    // for a synthetic owner is refused, which is the safe outcome —
+    // what this pins is that dispatch finds the entry and does not
+    // panic or wedge the registry).
+    narf_acpi::events::dispatch_fixed_event(narf_acpi::events::ACPI_EVENT_POWER_BUTTON);
+    if unsubscribe_module_fixed_events(owner, generation) != 0
+        || unsubscribe_module_fixed_events(owner, generation) != -19
+    {
+        return TestResult::Fail("unsubscribe must succeed once, then -ENODEV");
+    }
+    // Reload mints a fresh generation; the backstop drops it.
+    let mut second = 0u64;
+    if subscribe_module_fixed_events(owner, mask, handler as usize, 7, &mut second) != 0
+        || second == generation
+    {
+        return TestResult::Fail("reload must mint a fresh generation");
+    }
+    unregister_module_fixed_event_subscribers(owner);
+    if unsubscribe_module_fixed_events(owner, second) != -19 {
+        return TestResult::Fail("backstop must drop the subscription");
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "modules/kabi-platform",
+    smoke_kabi_platform_fixed_event_rules
 );

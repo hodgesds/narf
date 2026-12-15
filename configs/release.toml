@@ -2,7 +2,9 @@
 # Keys set to "m" build an ABI-stamped module and stage it for autoload.
 # Unspecified keys default to "y" and build into the kernel.
 # The release composition also autoloads Realtek, ixgbe and Intel PCIe
-# Bluetooth modules.
+# Bluetooth modules. thinkpad_led = "m" stages the ThinkPad LED .ko
+# through the preset (it was an explicit keyless module crate before
+# [drivers.platform] landed) and suppresses the built-in initcall.
 # The release kernel's Realtek feature selection retains built-in support
 # for older devices outside the RTL8125 and RTL8127 module matches, and its
 # ixgbe selection keeps X550/X550EM/E610 built in (the ixgbe module binds
@@ -22,3 +24,6 @@ vmxnet3 = "m"
 
 [drivers.storage]
 nvme = "m"
+
+[drivers.platform]
+thinkpad_led = "m"
