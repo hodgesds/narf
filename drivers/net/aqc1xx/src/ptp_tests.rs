@@ -750,6 +750,15 @@ fn smoke_aqc1xx_ptp_gpio_pulse_programming() -> TestResult {
         aq_ptp_gpio_feature_enable(&mut nic, &perout(0, t(0, 0), t(4, 999_999_999)), true),
         Err(34)
     );
+    // Non-normalised nsec / negative start must not wrap silently.
+    kt_assert_eq!(
+        aq_ptp_gpio_feature_enable(&mut nic, &perout(0, t(0, 0), t(1, 1_000_000_000)), true),
+        Err(34)
+    );
+    kt_assert_eq!(
+        aq_ptp_gpio_feature_enable(&mut nic, &perout(0, t(-5, 0), t(1, 0)), true),
+        Err(34)
+    );
     kt_assert!(rec.take().is_empty());
     kt_assert!(aq_ptp_gpio_feature_enable(&mut nic, &perout(0, t(100, 5), t(1, 0)), true).is_ok());
     kt_assert!(aq_ptp_gpio_feature_enable(&mut nic, &perout(0, t(100, 5), t(1, 0)), false).is_ok());
@@ -1217,7 +1226,7 @@ fn smoke_aqc1xx_ptp_b1_init_phc_and_rings() -> TestResult {
     let caps = narf_time::phc::caps(index).expect("phc");
     kt_assert_eq!(
         (caps.n_per_out, caps.n_ext_ts, caps.n_pins, caps.pps),
-        (2, 1, 3, false)
+        (2, 1, 3, true)
     );
     let h = narf_time::phc::open(index).expect("phc");
     kt_assert_eq!(
