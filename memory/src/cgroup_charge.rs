@@ -236,6 +236,79 @@ pub(crate) fn uncharge_memcg(id: MemcgId, bytes: u64) {
     USER_CHARGED_BYTES.fetch_sub(bytes, Ordering::Relaxed);
 }
 
+/// What a charged user page holds, for `memory.stat` and `memory.numa_stat`
+/// (Linux `NR_ANON_MAPPED`, `NR_FILE_PAGES`, `NR_SHMEM`). Shmem pages are
+/// file pages too, as in Linux: they count under both `file` and `shmem`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u8)]
+pub enum MemcgPageKind {
+    /// Anonymous memory a task faults in.
+    Anon = 0,
+    /// A page-cache page of a regular file.
+    File = 1,
+    /// A tmpfs or shared-anonymous page.
+    Shmem = 2,
+}
+
+impl MemcgPageKind {
+    fn from_bits(bits: u32) -> Self {
+        match bits {
+            1 => Self::File,
+            2 => Self::Shmem,
+            _ => Self::Anon,
+        }
+    }
+}
+
+/// A frame's memcg word keeps the page kind above the cgroup id (ids stop at
+/// 65535, Linux `MEM_CGROUP_ID_MAX`).
+const MEMCG_KIND_SHIFT: u32 = 30;
+const MEMCG_ID_MASK: u32 = (1 << MEMCG_KIND_SHIFT) - 1;
+
+/// The word a frame charged to `id` records. 0 for no cgroup.
+pub(crate) fn encode_frame_memcg(id: MemcgId, kind: MemcgPageKind) -> u32 {
+    if id == 0 {
+        0
+    } else {
+        (id & MEMCG_ID_MASK) | ((kind as u32) << MEMCG_KIND_SHIFT)
+    }
+}
+
+/// Split a frame's memcg word into its cgroup id and page kind.
+pub(crate) fn decode_frame_memcg(word: u32) -> (MemcgId, MemcgPageKind) {
+    (
+        word & MEMCG_ID_MASK,
+        MemcgPageKind::from_bits(word >> MEMCG_KIND_SHIFT),
+    )
+}
+
+/// `fn(MemcgId, node, kind, delta_bytes)`: a charged user page of `kind` on
+/// `node` appeared (`delta > 0`) or went away for memory cgroup `id` and its
+/// ancestors. Runs on frame-free paths: the hook must not allocate.
+static PAGE_STAT_HOOK: AtomicUsize = AtomicUsize::new(0);
+
+/// Install the per-page statistics hook. Called once by the cgroupfs memory
+/// controller, with the charge hooks.
+pub fn install_page_stat_hook(stat: fn(MemcgId, usize, MemcgPageKind, i64)) {
+    PAGE_STAT_HOOK.store(stat as usize, Ordering::Release);
+}
+
+/// Report a charged page of `kind` on `node` coming (`delta > 0`) or going
+/// for cgroup `id`. No-op for 0. Allocation-free.
+pub(crate) fn page_stat(id: MemcgId, node: usize, kind: MemcgPageKind, delta: i64) {
+    if id == 0 || delta == 0 {
+        return;
+    }
+    let ptr = PAGE_STAT_HOOK.load(Ordering::Acquire);
+    if ptr == 0 {
+        return;
+    }
+    // SAFETY: stored only by `install_page_stat_hook` from a
+    // `fn(MemcgId, usize, MemcgPageKind, i64)`.
+    let f: fn(MemcgId, usize, MemcgPageKind, i64) = unsafe { core::mem::transmute(ptr) };
+    f(id, node, kind, delta);
+}
+
 /// User memory (anonymous and file pages) currently charged to some memory
 /// cgroup, through the page-charge hooks. The memory-cgroup view of
 /// `AnonPages + Cached`; 0 without memory cgroups.

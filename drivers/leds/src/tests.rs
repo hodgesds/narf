@@ -722,3 +722,145 @@ fn smoke_led_composition_registers_initcalls() -> TestResult {
     TestResult::Pass
 }
 kernel_test_in!("drivers/leds", smoke_led_composition_registers_initcalls);
+
+// ── Trigger phase restarts on a trigger change ────────────────────
+//
+// Linux restarts a trigger's timer in its `activate` hook, so a
+// `oneshot` installed on a LED that has been blinking for a while
+// still fires its pulse first. The engine's per-LED tick counter
+// restarts at 0 whenever the LED's trigger changes.
+
+fn smoke_trigger_phase_restarts_on_change() -> TestResult {
+    crate::__reset_all_for_test();
+    let led = Arc::new(SimpleLed::onoff("test::phase"));
+    register_led(led.clone());
+    let dev: Arc<dyn LedDevice> = led.clone();
+    crate::triggers::install_trigger(
+        &dev,
+        Trigger::Timer {
+            on_ms: 100,
+            off_ms: 100,
+        },
+    );
+    for _ in 0..7 {
+        crate::triggers::tick();
+    }
+    // A plain `set_trigger` (a driver bypassing the class path) must
+    // restart the phase too: the engine notices the change itself.
+    led.set_trigger(Trigger::OneShot {
+        delay_ms: 0,
+        on_ms: 200,
+        off_ms: 0,
+    });
+    crate::triggers::tick();
+    let first = led.brightness();
+    crate::triggers::tick();
+    let second = led.brightness();
+    crate::triggers::tick();
+    let third = led.brightness();
+    crate::__reset_all_for_test();
+    if first != 1 || second != 1 || third != 0 {
+        return TestResult::Fail("oneshot after a timer did not start at its first phase");
+    }
+    TestResult::Pass
+}
+kernel_test_in!("drivers/leds", smoke_trigger_phase_restarts_on_change);
+
+// ── Module trigger attributes: registration rules ─────────────────
+
+fn smoke_module_trigger_attr_rules() -> TestResult {
+    crate::triggers::__reset_for_test();
+    let compute: crate::triggers::ModuleCompute = Arc::new(|_led, max, _t| max);
+    let reg = |name: &str, attrs: &[&str]| {
+        crate::triggers::register_module_trigger_with_attrs(name, attrs, compute.clone(), None)
+    };
+    let bad: &[&[&str]] = &[
+        &[""],
+        &["brightness"],
+        &["trigger"],
+        &["Pattern"],
+        &["has-dash"],
+        &["a", "a"],
+        &["a", "b", "c", "d", "e", "f", "g", "h", "i"],
+        &["this_attribute_name_is_far_too_long_to_be_ok"],
+        &["=default-without-name"],
+        &["Bad=1"],
+    ];
+    for attrs in bad {
+        if reg("bad-attrs", attrs).is_ok() {
+            crate::triggers::__reset_for_test();
+            return TestResult::Fail("an invalid trigger attribute list was accepted");
+        }
+    }
+    let Ok(handle) = reg("good-attrs", &["pattern", "repeat=-1"]) else {
+        crate::triggers::__reset_for_test();
+        return TestResult::Fail("a valid trigger attribute list was refused");
+    };
+    let attrs = crate::triggers::trigger_attrs(&Trigger::Module(handle));
+    crate::triggers::__reset_for_test();
+    if attrs != ["pattern", "repeat"] {
+        return TestResult::Fail("trigger attributes did not round-trip");
+    }
+    TestResult::Pass
+}
+kernel_test_in!("drivers/leds", smoke_module_trigger_attr_rules);
+
+// ── Module trigger attributes: per-LED values and phase restart ───
+
+fn smoke_module_trigger_attr_values() -> TestResult {
+    crate::__reset_all_for_test();
+    use core::sync::atomic::{AtomicU32, Ordering};
+    static LAST_TICKS: AtomicU32 = AtomicU32::new(u32::MAX);
+    let compute: crate::triggers::ModuleCompute = Arc::new(|led, _max, ticks| {
+        LAST_TICKS.store(ticks, Ordering::Release);
+        crate::triggers::with_trigger_param_by_id(led, "level", |v| v.parse().unwrap_or(0))
+            .unwrap_or(1)
+    });
+    let Ok(handle) = crate::triggers::register_module_trigger_with_attrs(
+        "test-values",
+        &["level"],
+        compute,
+        None,
+    ) else {
+        return TestResult::Fail("test-values registration failed");
+    };
+    let a = Arc::new(SimpleLed::brightness_led("test::va"));
+    let b = Arc::new(SimpleLed::brightness_led("test::vb"));
+    register_led(a.clone());
+    register_led(b.clone());
+    let fail = |msg| {
+        crate::__reset_all_for_test();
+        TestResult::Fail(msg)
+    };
+    // Not installed → the attribute does not exist on that LED.
+    if crate::triggers::set_trigger_param("test::va", "level", "5") != Err(-2) {
+        return fail("attribute store accepted on a LED without the trigger");
+    }
+    let da: Arc<dyn LedDevice> = a.clone();
+    let db: Arc<dyn LedDevice> = b.clone();
+    crate::triggers::install_trigger(&da, Trigger::Module(handle));
+    crate::triggers::install_trigger(&db, Trigger::Module(handle));
+    if crate::triggers::set_trigger_param("test::va", "level", "200\n").is_err() {
+        return fail("attribute store failed");
+    }
+    if crate::triggers::set_trigger_param("test::va", "other", "1") != Err(-2) {
+        return fail("store of an undeclared attribute was accepted");
+    }
+    crate::triggers::tick();
+    // Values are per LED: b keeps the trigger's default.
+    if a.brightness() != 200 || b.brightness() != 1 {
+        return fail("trigger attribute values are not per LED");
+    }
+    crate::triggers::tick();
+    crate::triggers::tick();
+    // A store restarts the phase: the next compute sees tick 0.
+    let _ = crate::triggers::set_trigger_param("test::vb", "level", "7");
+    crate::triggers::tick();
+    let ticks_after_store = LAST_TICKS.load(Ordering::Acquire);
+    if b.brightness() != 7 || ticks_after_store != 0 {
+        return fail("an attribute store did not restart the trigger phase");
+    }
+    crate::__reset_all_for_test();
+    TestResult::Pass
+}
+kernel_test_in!("drivers/leds", smoke_module_trigger_attr_values);

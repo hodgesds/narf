@@ -311,7 +311,9 @@ fn e2e_bt_l2cap_socket_over_real_pump() -> TestResult {
         return TestResult::Fail("e2e: send K-frame missing from the wire");
     }
 
-    // Socket shutdown: Disconnection Request on LE signalling.
+    // Socket shutdown: Disconnection Request on LE signalling. The
+    // identifier is whatever the pump allocated; it only has to be
+    // non-zero (Core v5.4 Vol 3 Part A §4: 0x00 is never valid).
     if !matches!(
         child.dispatch_op(SocketOp::Shutdown { how: 0 }),
         SocketOpResult::Ok(_)
@@ -322,7 +324,10 @@ fn e2e_bt_l2cap_socket_over_real_pump() -> TestResult {
     let frames = fake.sent_acl_frames();
     let disc_ok = frames.iter().any(|(_, f)| {
         f.cid == CID_LE_SIGNALLING
-            && f.payload == alloc::vec![0x06, 0x00, 0x04, 0x00, 0x41, 0x00, 0x40, 0x00]
+            && f.payload.len() == 8
+            && f.payload[0] == 0x06
+            && f.payload[1] != 0x00
+            && f.payload[2..] == [0x04, 0x00, 0x41, 0x00, 0x40, 0x00]
     });
     if !disc_ok {
         reset_all();

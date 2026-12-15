@@ -6123,12 +6123,12 @@ mod narf_versions_tests {
 
     #[test]
     fn kernel_abi_hash_matches_golden() {
-        // Golden value after adding the Intel NPU accel DMA exports. The hash folds the whole
+        // Golden value after adding the LED trigger-attribute exports. The hash folds the whole
         // `kernel_abi!` table, so any export add/remove/signature change
         // moves it — update this in the same PR as the KABI change.
         assert_eq!(
             kernel_abi_hash_from_source(&workspace_root()).unwrap(),
-            0xee8a_4908
+            0xb160_669a
         );
     }
 

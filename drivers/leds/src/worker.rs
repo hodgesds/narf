@@ -184,15 +184,18 @@ fn apply(idx: usize, action: u32, value: u32) {
         }
         ACTION_BLINK => {
             if let Some(dev) = crate::class::led_devices().get(idx) {
-                dev.set_trigger(Trigger::Timer {
-                    on_ms: value >> 16,
-                    off_ms: value & 0xFFFF,
-                });
+                crate::triggers::install_trigger(
+                    dev,
+                    Trigger::Timer {
+                        on_ms: value >> 16,
+                        off_ms: value & 0xFFFF,
+                    },
+                );
             }
         }
         ACTION_OFF => {
             if let Some(dev) = crate::class::led_devices().get(idx) {
-                dev.set_trigger(Trigger::None);
+                crate::triggers::install_trigger(dev, Trigger::None);
                 dev.set_brightness(0);
             }
         }

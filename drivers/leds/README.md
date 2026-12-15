@@ -27,6 +27,16 @@ device and performs the slow work (a registry snapshot, hardware color writes)
 where sleeping is allowed. This is precisely the path `bpf-leds` uses to let a
 BPF program drive an LED.
 
+Triggers can also be loadable modules (Linux triggers are `tristate`).
+A module trigger registers a compute callback the engine calls every
+tick; one that needs per-LED settings also declares sysfs attributes
+(Linux's per-trigger attribute groups, such as the pattern trigger's
+`pattern` and `repeat`). The class publishes those attributes on a LED
+while that trigger drives it, keeps the written values per LED, drops
+them when the trigger changes, and restarts the trigger's phase on
+every install and every attribute write. Writing `0` to `brightness`
+removes the trigger, as in Linux.
+
 The crate is the home of the LED device contract itself, which is why the
 backlight subsystem imports it rather than defining its own: the keyboard
 backlight is registered here as a PWM LED. LEDs come up as `Stage::Device`

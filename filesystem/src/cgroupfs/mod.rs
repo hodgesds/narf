@@ -672,6 +672,12 @@ fn root() -> Arc<Cgroup> {
             // mutation helper for the insertion itself. A concurrent root()
             // may construct the same state, but entry insertion selects one.
             let state = controller.new_state(None);
+            // The live hierarchy's cpuset root is the one whose isolated
+            // partitions reach the scheduler.
+            #[cfg(feature = "cgroup-cpuset")]
+            if let Some(cpuset) = state.as_any().downcast_ref::<cpuset::CpuSetState>() {
+                cpuset.mark_hierarchy_root();
+            }
             mutate_ctrl_state(&root, |states| {
                 states.entry(name).or_insert(state);
             });
@@ -686,6 +692,41 @@ fn root() -> Arc<Cgroup> {
 /// so it does not allocate.
 pub fn task_cgroup(pid: u64) -> Option<Arc<Cgroup>> {
     TASK_CGROUP.lock().get(&pid).cloned()
+}
+
+/// Whether the thread `tid` of process `pid` runs in the cgroup whose id is
+/// `cgroup_id` or in one below it: Linux `perf_cgroup_match`, that is
+/// `cgroup_is_descendant(task_dfl_cgroup(current), event->cgrp)`. A task
+/// with no process (`pid == None`), or one not placed yet, is in the root.
+///
+/// The perf task-switch hook calls this, so it walks the hierarchy under the
+/// membership locks without allocating, cloning or dropping an `Arc`.
+pub fn task_in_cgroup_subtree(pid: Option<u64>, tid: u64, cgroup_id: u64) -> bool {
+    fn below(cg: &Arc<Cgroup>, cgroup_id: u64) -> bool {
+        let mut cur = Some(cg);
+        while let Some(c) = cur {
+            if c.ino == cgroup_id {
+                return true;
+            }
+            cur = c.parent.as_ref();
+        }
+        false
+    }
+    let is_root = || CGROUP_ROOT.get().is_some_and(|root| root.ino == cgroup_id);
+    let Some(pid) = pid else {
+        return is_root();
+    };
+    {
+        let threads = THREAD_CGROUP.lock();
+        if let Some(cg) = threads.get(&tid) {
+            return below(cg, cgroup_id);
+        }
+    }
+    let tasks = TASK_CGROUP.lock();
+    match tasks.get(&pid) {
+        Some(cg) => below(cg, cgroup_id),
+        None => is_root(),
+    }
 }
 
 /// The cgroup at cgroupfs-relative `path` (`""` or `"/"` is the root).

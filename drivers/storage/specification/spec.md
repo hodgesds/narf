@@ -84,7 +84,12 @@ All driver code is derived strictly from the references below.
   `nand/raw/nand_timings.c`, `nand/ecc.c`, `nand/ecc-sw-hamming.c`,
   `include/linux/mtd/rawnand.h`, `include/linux/mtd/onfi.h`,
   `include/linux/mtd/mtd.h`, `include/linux/mtd/cfi.h` and
-  `include/uapi/mtd/mtd-abi.h` (per-file credit headers), with the
+  `include/uapi/mtd/mtd-abi.h`, and of `ubi/attach.c`, `ubi/io.c`,
+  `ubi/eba.c`, `ubi/wl.c`, `ubi/wl.h`, `ubi/vtbl.c`, `ubi/vmt.c`,
+  `ubi/upd.c`, `ubi/kapi.c`, `ubi/misc.c`, `ubi/build.c`,
+  `ubi/cdev.c`, `ubi/ubi.h`, `ubi/ubi-media.h`,
+  `include/linux/mtd/ubi.h` and `include/uapi/mtd/ubi-user.h`
+  (per-file credit headers), with the
   op encoding of `drivers/spi/spi-mem.c` and
   `include/linux/spi/spi-mem.h`. The
   "no GPL source" note above covers the other drivers only.
@@ -213,6 +218,29 @@ All driver code is derived strictly from the references below.
   hardware and on-die ECC, software BCH, the on-flash BBT and
   second/last-page markers are not ported. An OOB transfer across
   pages applies the OOB offset to the first page only.
+- **UBI** (`mtd::ubi`): `attach_mtd_dev()` scans every PEB's EC and
+  VID headers (`attach.c`), picks the newer copy of each LEB by
+  sequence number and data CRC so an atomic change cut short by a
+  power loss keeps the old data, formats empty or corrupted PEBs,
+  reads the two-copy volume table from the layout volume (`vtbl.c`)
+  and builds the LEB-to-PEB tables (`eba.c`) and the wear-leveling
+  trees with the protection queue (`wl.c`). Writes go to PEBs picked
+  by erase counter; a failed program is moved to a fresh PEB, PEBs
+  with bitflips are scrubbed, a PEB whose erase fails is marked bad
+  and replaced from the bad-block reserve (20 per 1024 by default),
+  and a used PEB worn less than a free one by the WL threshold has
+  its data moved. Volumes are created, removed, re-sized and renamed
+  as `vmt.c` and the `UBI_IOCMKVOL` / `UBI_IOCRMVOL` /
+  `UBI_IOCRSVOL` / `UBI_IOCRNVOL` checks do; static volumes are
+  written with the update-marker flow of `upd.c` and CRC-checked on
+  first open; the in-kernel API of `kapi.c` (`ubi_open_volume()`
+  modes, `ubi_leb_read/write/change/erase/map/unmap`,
+  `ubi_is_mapped`) is `UbiDevice` and `UbiVolumeDesc`. Unlike Linux
+  there is no background thread: queued erases and moves run at the
+  end of the call that queued them, under a per-device lock. Fastmap,
+  the `/dev/ubiN` character devices, sysfs, debugfs, gluebi,
+  `ubiblock`, volume notifiers and the `ubi.mtd=` parameter are not
+  ported, so nothing attaches UBI at boot yet.
 - **JFFS2 on MTD** (`drivers/fs/jffs2`): `mount -t jffs2` over an
   MTD device (`mtd:<name>`, `mtdN`, `/dev/mtdN`, `/dev/mtdblockN`), a
   port of Linux `fs/jffs2`. A mount scans every erase block and builds
@@ -367,6 +395,7 @@ All driver code is derived strictly from the references below.
 - MTD: OTP areas and `BLKPG` partition editing on `/dev/mtdN`, SPI-NAND, SPI NOR beyond the
   1-1-1 protocol and uniform erase, raw NAND beyond 8-bit large-page
   single-target chips with Hamming or no ECC,
-  software BCH ECC, the on-flash BBT, SLC-on-MLC emulation, UBI /
-  UBIFS, other partition parsers (RedBoot, AFS, TRX, ...)
+  software BCH ECC, the on-flash BBT, SLC-on-MLC emulation, UBI
+  fastmap, character devices and `ubiblock`, UBIFS, other
+  partition parsers (RedBoot, AFS, TRX, ...)
   and the NVMEM provider. Each comes as its own change.
