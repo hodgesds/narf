@@ -212,20 +212,58 @@ impl TscState {
 /// and the version counter every pvclock page shares.
 #[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
 pub struct VmClock {
-    /// Guest system time (ns) at `host_tsc_at_set`.
+    /// Guest system time (ns) at the anchor instant
+    /// (`host_ns_at_set` / `host_tsc_at_set`).
     pub clock_ns: u64,
     pub host_tsc_at_set: u64,
+    /// Host monotonic time (ns) at which `clock_ns` was
+    /// valid, so `KVM_GET_CLOCK` ticks with the host clock
+    /// between SETs. `None` until the bridge anchors the VM
+    /// at creation or a clock ioctl supplies a time; reads
+    /// before that return the stored value, never a
+    /// fabricated epoch.
+    pub host_ns_at_set: Option<u64>,
     pub version: u32,
     pub tsc_stable: bool,
 }
 
 impl VmClock {
     pub fn set_clock(&mut self, clock_ns: u64, host_tsc: u64) {
+        self.set_clock_at(clock_ns, host_tsc, None);
+    }
+
+    /// `KVM_SET_CLOCK` with the host monotonic instant the
+    /// dispatch ran at: `clock_ns` is the guest time at
+    /// `now_ns`, and later reads advance from there.
+    pub fn set_clock_at(&mut self, clock_ns: u64, host_tsc: u64, now_ns: Option<u64>) {
         self.clock_ns = clock_ns;
         self.host_tsc_at_set = host_tsc;
+        self.host_ns_at_set = now_ns;
         // Bump by 2: version stays even in the stored image;
         // the odd intermediate is produced during page writes.
         self.version = self.version.wrapping_add(2);
+    }
+
+    /// Anchor a never-set clock at VM creation (guest time
+    /// starts at `clock_ns`, normally 0, and ticks from
+    /// `now_ns`), matching Linux where `KVM_GET_CLOCK`
+    /// before any SET reports time since VM creation. A
+    /// clock already anchored or set is left alone.
+    pub fn anchor(&mut self, now_ns: u64) {
+        if self.host_ns_at_set.is_none() {
+            self.host_ns_at_set = Some(now_ns);
+        }
+    }
+
+    /// Guest time (ns) at host monotonic `now_ns`. With no
+    /// anchor there is no honest elapsed time, so the
+    /// stored value is returned unchanged; the caller
+    /// anchors on first observation (see `anchor`).
+    pub fn clock_at_ns(&self, now_ns: u64) -> u64 {
+        match self.host_ns_at_set {
+            Some(anchor) => self.clock_ns.wrapping_add(now_ns.saturating_sub(anchor)),
+            None => self.clock_ns,
+        }
     }
 
     pub fn clock_at(&self, host_tsc: u64, scaling: TscScaling) -> u64 {
@@ -365,6 +403,28 @@ mod tests {
         let mut buf = [0u8; PvclockVcpuTimeInfo::SIZE];
         stable.write_to(&mut buf);
         assert_eq!(PvclockVcpuTimeInfo::read_from(&buf), stable);
+    }
+
+    #[test]
+    fn get_clock_ticks_from_anchor_and_set() {
+        // Never anchored: stored value, no fabricated epoch.
+        let mut clock = VmClock::default();
+        assert_eq!(clock.clock_at_ns(9_000_000), 0);
+        // Anchored at creation: ticks from the anchor.
+        clock.anchor(1_000_000);
+        assert_eq!(clock.clock_at_ns(1_000_000), 0);
+        assert_eq!(clock.clock_at_ns(2_500_000), 1_500_000);
+        // Re-anchoring does not move a live clock.
+        clock.anchor(9_000_000);
+        assert_eq!(clock.clock_at_ns(2_500_000), 1_500_000);
+        // SET installs a new guest epoch at the dispatch
+        // instant; reads advance from there, and a read
+        // stamped before the anchor never runs backwards.
+        clock.set_clock_at(5_000_000_000, 123, Some(10_000_000));
+        assert_eq!(clock.clock_at_ns(10_000_000), 5_000_000_000);
+        assert_eq!(clock.clock_at_ns(11_250_000), 5_001_250_000);
+        assert_eq!(clock.clock_at_ns(9_000_000), 5_000_000_000);
+        assert_eq!(clock.host_tsc_at_set, 123);
     }
 
     #[test]
