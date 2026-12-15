@@ -5327,6 +5327,8 @@ const COMPRESSED_DRIVER_MODULE_FIXTURES: &[(&str, &str, &str)] = &[
     ("narf-drivers-net-mlx4", "mlx4", "ConnectX-3 module"),
     ("narf-drivers-net-forcedeth", "forcedeth", "nForce module"),
     ("narf-drivers-net-rtl8139", "rtl8139", "RTL8139 module"),
+    ("narf-drivers-net-atheros", "atheros", "atl1c module"),
+    ("narf-drivers-net-tg3", "tg3", "Tigon3 module"),
     ("narf-drivers-net-vmxnet3", "vmxnet3", "vmxnet3 module"),
     // The whole Atlantic driver (AQC1xx) over the KABI.
     ("narf-drivers-net-aqc1xx", "aqc1xx", "AQC1xx module"),
@@ -5380,6 +5382,8 @@ const DRIVER_MODULE_FIXTURE_TESTS: &[(&str, &[&str])] = &[
     ("narf-drivers-net-mlx4", &["modules/e2e/wired"]),
     ("narf-drivers-net-forcedeth", &["modules/e2e/wired"]),
     ("narf-drivers-net-rtl8139", &["modules/e2e/wired"]),
+    ("narf-drivers-net-atheros", &["modules/e2e/wired"]),
+    ("narf-drivers-net-tg3", &["modules/e2e/wired"]),
     ("narf-drivers-net-vmxnet3", &["modules/e2e/wired"]),
     ("narf-drivers-net-aqc1xx", &["modules/e2e/aqc1xx"]),
     ("narf-drivers-wireless-ath11k", &["modules/e2e/ath11k"]),
@@ -6922,6 +6926,9 @@ fn cargo_build(args: &BuildArgs, root: &Path) -> Result<PathBuf> {
         no_default_features = config.no_default_features;
         for feature in &config.features {
             ensure_feature(&mut features, feature);
+        }
+        if let Some(n) = config.mm_kswapd_threads_per_node {
+            cmd.env("NARF_KSWAPD_THREADS_PER_NODE", n.to_string());
         }
     }
     if no_default_features {

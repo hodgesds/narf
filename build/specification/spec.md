@@ -99,8 +99,9 @@ kernel IPC. CI checks both native-ring feature configurations.
   to `"y"` and unknown tables, keys, or values fail validation. With `"m"`,
   the same invocation builds the driver's `.ko`, stamps it for the kernel ABI,
   and stages it for autoload via the embedded `modules_load=` (design §5.6).
-  The net keys that accept `"m"` are `aqc1xx`, `e1000`, `forcedeth`,
-  `i40e`, `igb`, `igc`, `ixgbe`, `mlx4`, `realtek`, `rtl8139` and `vmxnet3`.
+  The net keys that accept `"m"` are `aqc1xx`, `atheros`, `e1000`,
+  `forcedeth`, `i40e`, `igb`, `igc`, `ixgbe`, `mlx4`, `realtek`, `rtl8139`,
+  `tg3` and `vmxnet3`.
   Storage supports `nvme` and the x86_64 accelerator group supports
   `intel_npu`. The `intel-npu-module` preset selects the loadable NPU driver.
   Selecting `"m"` for another driver fails
