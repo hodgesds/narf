@@ -855,7 +855,7 @@ impl ModuleNetdev {
         };
         let mut n = 0;
         while !frames.is_empty() {
-            let take = super::iface::rx_chunk_len(frames.len());
+            let take = super::runtime::rx_chunk_len(frames.len());
             let rest = frames.split_off(take);
             n += self.deliver(core::mem::replace(&mut frames, rest));
             if !frames.is_empty() {
