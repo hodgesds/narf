@@ -5696,3 +5696,97 @@ kernel_test_in!(
     "drivers/platform/ec-hotkeys",
     smoke_ec_hotkeys_no_steal_foreign_slot
 );
+
+// ── Alder Lake admission (#3828 slice A) ───────────────────────────
+
+fn smoke_intel_adl_admission_registered() -> TestResult {
+    use crate::intel_adl_admission;
+    use narf_bus::driver_match::__reset_for_test;
+    use narf_bus::{registered_pci_drivers, MatchKind};
+    __reset_for_test();
+    intel_adl_admission::register_pci_driver();
+    let regs = registered_pci_drivers();
+    for admission in intel_adl_admission::ADMISSIONS {
+        let has = regs.iter().any(|m| {
+            m.name == "intel_adl_admission"
+                && matches!(
+                    m.kind,
+                    MatchKind::VendorDevice { vendor, device }
+                        if vendor == intel_adl_admission::ADMISSION_VENDOR
+                            && device == admission.device
+                )
+        });
+        if !has {
+            return TestResult::Fail("adl admission match missing for a claimed ID");
+        }
+    }
+    // Already-claimed census IDs must not be re-claimed here: host
+    // 4601 (igen6), GT1 46a3/46b3 (GPU), PMT 467d (intel_vsec).
+    for claimed in [0x4601u16, 0x46A3, 0x46B3, 0x467D] {
+        if intel_adl_admission::admission_for(claimed).is_some() {
+            return TestResult::Fail("adl admission re-claims an already-driven ID");
+        }
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "drivers/platform/intel-adl-admission",
+    smoke_intel_adl_admission_registered
+);
+
+fn smoke_intel_adl_admission_refuses_bind() -> TestResult {
+    // Admission is identification only: every claimed ID is refused
+    // with its reason, and a foreign ID declines as NotForThisDriver
+    // so the probe walk falls through. The refusal precedes any
+    // device access, so synthetic devices suffice.
+    use crate::intel_adl_admission;
+    use narf_bus::{BusAddr, BusDevice, BusDeviceCap, BusKind, DeviceId, PcieAddr, ProbeError};
+    use narf_capabilities::Cap;
+    use narf_memory::PhysAddr;
+    let mk = |vendor: u16, device: u16, class: u32| BusDevice {
+        addr: BusAddr::Pcie(PcieAddr::new(0, 0, 0x0A, 0)),
+        id: DeviceId {
+            vendor,
+            device,
+            class,
+            subsystem_vendor: 0,
+            subsystem_id: 0,
+        },
+        kind: BusKind::Pcie {
+            addr: PcieAddr::new(0, 0, 0x0A, 0),
+            cfg_phys: PhysAddr::new(0),
+        },
+    };
+    // (device, class triple from pci.ids / hardware probes)
+    for (did, class) in [
+        (intel_adl_admission::DEV_GNA_ADL, 0x088000u32),
+        (intel_adl_admission::DEV_SHARED_SRAM_ADL, 0x050000),
+        (intel_adl_admission::DEV_ESPI_ADL, 0x060100),
+    ] {
+        let cap = Cap::<BusDeviceCap, narf_capabilities::Write>::bootstrap();
+        match intel_adl_admission::probe(mk(intel_adl_admission::ADMISSION_VENDOR, did, class), cap)
+        {
+            Err(ProbeError::Other(reason)) => {
+                let Some(admission) = intel_adl_admission::admission_for(did) else {
+                    return TestResult::Fail("adl admission entry vanished");
+                };
+                if reason != admission.refusal {
+                    return TestResult::Fail("adl admission refused with the wrong reason");
+                }
+            }
+            Err(_) => return TestResult::Fail("adl admission refused with the wrong error"),
+            Ok(()) => {
+                return TestResult::Fail("adl admission must not bind an unimplemented device")
+            }
+        }
+    }
+    let cap = Cap::<BusDeviceCap, narf_capabilities::Write>::bootstrap();
+    match intel_adl_admission::probe(mk(0x8086, 0x467D, 0x118000), cap) {
+        Err(ProbeError::NotForThisDriver) => TestResult::Pass,
+        _ => TestResult::Fail("adl admission must decline the PMT function to intel_vsec"),
+    }
+}
+kernel_test_in!(
+    "drivers/platform/intel-adl-admission",
+    smoke_intel_adl_admission_refuses_bind
+);
