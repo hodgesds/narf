@@ -1701,7 +1701,35 @@ pub(crate) fn driver_name(outcome: &AttachOutcome) -> &'static str {
     }
 }
 
-fn claims_for(outcome: &AttachOutcome, cfg: &[u8]) -> alloc::vec::Vec<u8> {
+/// Which of the two USB A/V class functions a configuration carries.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct AvFunctions {
+    /// A VideoControl interface (class 0x0E, subclass 0x01).
+    pub video: bool,
+    /// An AudioControl interface the UAC binder can decode.
+    pub audio: bool,
+}
+
+/// The A/V functions of `cfg`. A webcam with a microphone reports both.
+pub(crate) fn av_functions(cfg: &[u8]) -> AvFunctions {
+    AvFunctions {
+        video: crate::uvc::find_video_control_interface(cfg).is_some(),
+        audio: crate::uac::UacTopology::parse(cfg).is_ok(),
+    }
+}
+
+/// The interfaces a class binder holds, each with the driver that owns it.
+/// A webcam's microphone is an audio function inside the video device
+/// (Linux binds `snd-usb-audio` to its AudioControl/AudioStreaming
+/// interfaces and `uvcvideo` to the video ones), so for `VideoClass`
+/// the audio-class interfaces go to `snd-usb-audio` when its binder
+/// took them (`audio_bound`) and stay unclaimed otherwise.
+pub(crate) fn claims_for(
+    outcome: &AttachOutcome,
+    cfg: &[u8],
+    audio_bound: bool,
+) -> alloc::vec::Vec<(u8, &'static str)> {
+    let owner = driver_name(outcome);
     let hid_iface = match outcome {
         AttachOutcome::Keyboard => hid::find_boot_keyboard(cfg).ok().map(|(i, _)| i),
         AttachOutcome::Mouse => hid::mouse::find_boot_mouse(cfg).ok().map(|(i, _)| i),
@@ -1710,14 +1738,21 @@ fn claims_for(outcome: &AttachOutcome, cfg: &[u8]) -> alloc::vec::Vec<u8> {
             hid::consumer::find_consumer_interface(cfg).map(|(i, _, _)| i)
         }
         _ => {
+            let video = matches!(outcome, AttachOutcome::VideoClass);
             return crate::usbdev::interfaces_of(cfg)
                 .into_iter()
                 .filter(|i| i.class != 0x03)
-                .map(|i| i.number)
+                .filter_map(|i| {
+                    if video && i.class == crate::uac::USB_CLASS_AUDIO {
+                        audio_bound.then_some((i.number, driver_name(&AttachOutcome::AudioClass)))
+                    } else {
+                        Some((i.number, owner))
+                    }
+                })
                 .collect();
         }
     };
-    hid_iface.into_iter().collect()
+    hid_iface.into_iter().map(|i| (i, owner)).collect()
 }
 
 /// Settle what the cascade decided (`usb_new_device` → `usb_set_configuration`
@@ -1750,10 +1785,11 @@ async fn settle_outcome(
             if let Some(&value) = cfg.get(5) {
                 usb.set_config_value(value);
             }
-            let owner = crate::usbdev::Owner::Driver(driver_name(&outcome));
-            for iface in claims_for(&outcome, cfg) {
+            let audio_bound = matches!(outcome, AttachOutcome::VideoClass)
+                && crate::uac::is_bound(xhci_dev.id(), slot_id);
+            for (iface, driver) in claims_for(&outcome, cfg, audio_bound) {
                 if crate::usb_authorization::interface_authorized(&usb, iface) {
-                    let _ = usb.claim(iface, owner.clone());
+                    let _ = usb.claim(iface, crate::usbdev::Owner::Driver(driver));
                 }
             }
         }
@@ -1807,7 +1843,8 @@ async fn class_cascade(
     // remains addressed until the dispatcher gives up.
     //
     // Order: HID Boot Keyboard (fast device-descriptor-only path) →
-    // PTP touchpad → HID Boot Mouse → CDC-ACM → MSC → UAC → UVC →
+    // PTP touchpad → HID Boot Mouse → CDC-ACM → MSC → UVC (+ its UAC
+    // function) → UAC →
     // CDC-NCM → btusb → WBDI fingerprint. Keyboard and mouse use
     // class-at-interface match; the rest fingerprint via the config
     // descriptor blob.
@@ -1976,17 +2013,21 @@ async fn class_cascade(
                 return AttachOutcome::MassStorage;
             }
         }
-        // USB Audio Class — class 0x01, subclass 0x01 (AC).
-        if let Ok(_idx) =
-            crate::uac::try_bind_audio_already_addressed(xhci_dev, slot_id, &cfg_blob).await
-        {
-            return AttachOutcome::AudioClass;
-        }
         // USB Video Class — class 0x0E, subclass 0x01 (VC). The hub
         // context rides in the same shape the registry probes receive
         // (MSC/NCM precedent): parent hub slot + downstream port,
         // None on a root port — the #807 hub idle-suspend accounting
         // and TX-demand resume filter on it.
+        //
+        // Video goes before audio because a webcam with a microphone
+        // is one device carrying both functions, and Linux binds
+        // uvcvideo and snd-usb-audio to their own interfaces of it.
+        // Trying audio first and returning on success left such a
+        // camera without a /dev/video node. The order between the two
+        // matters: the UVC bind issues SET_CONFIGURATION and leaves
+        // every VideoStreaming interface at alt 0, while the UAC bind
+        // selects AudioStreaming alternates that a later
+        // SET_CONFIGURATION would reset, so audio binds second.
         if let Ok(_idx) = crate::uvc::try_bind_video_already_addressed(
             xhci_dev,
             slot_id,
@@ -1995,7 +2036,26 @@ async fn class_cascade(
         )
         .await
         {
+            if av_functions(&cfg_blob).audio {
+                if let Err(e) =
+                    crate::uac::try_bind_audio_already_addressed(xhci_dev, slot_id, &cfg_blob).await
+                {
+                    use core::fmt::Write;
+                    let _ = writeln!(
+                        narf_console::Writer,
+                        "usb: slot {} video bound, its audio function did not: {:?}",
+                        slot_id,
+                        e
+                    );
+                }
+            }
             return AttachOutcome::VideoClass;
+        }
+        // USB Audio Class — class 0x01, subclass 0x01 (AC).
+        if let Ok(_idx) =
+            crate::uac::try_bind_audio_already_addressed(xhci_dev, slot_id, &cfg_blob).await
+        {
+            return AttachOutcome::AudioClass;
         }
         // CDC-NCM ethernet — class 0x02 (Comm), subclass 0x0D.
         // The hub context rides in the same shape the registry
