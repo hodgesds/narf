@@ -485,6 +485,28 @@ mod matching_tests {
         usb4_amd_class_excludes_xhci_and_pcie_bridges
     );
 
+    fn alder_lake_nhi_ids_are_not_root_port_ids() -> TestResult {
+        // Census #3828 slice B (pci.ids): Alder Lake-P NHI #0/#1 are
+        // 463e/466d; the Thunderbolt 4 PCIe root ports #0..#3 are
+        // 466e/463f/462f/461f — 0604 bridges, never NHI claims. The
+        // module registration once named 463f as its device.
+        if sku_name(0x463e) != Some("adl-nhi0") || sku_name(0x466d) != Some("adl-nhi1") {
+            return TestResult::Fail("ADL NHI IDs missing from table");
+        }
+        for root_port in [0x466eu16, 0x463f, 0x462f, 0x461f] {
+            if sku_name(root_port).is_some()
+                || matches_controller(INTEL_VENDOR, root_port, 0x060400)
+            {
+                return TestResult::Fail("ADL TB root port claimed as NHI");
+            }
+        }
+        TestResult::Pass
+    }
+    kernel_test_in!(
+        "drivers/thunderbolt/nhi",
+        alder_lake_nhi_ids_are_not_root_port_ids
+    );
+
     /// NHI register model for the host-router reset: a `REG_CAPS`
     /// value, a log of every write, and the number of `REG_RESET`
     /// reads after which the hardware clears HRR (`None` = never).

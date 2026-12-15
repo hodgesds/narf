@@ -6,7 +6,14 @@
 //! (registration-only, `-ENOSYS`). See `narf-drivers-net-e1000`.
 
 const VENDOR: u16 = 0x8086;
-const DEVICE: u16 = 0x463f;
+/// Alder Lake-P Thunderbolt 4 NHI #0 (Linux
+/// `PCI_DEVICE_ID_INTEL_ADL_NHI0`, pci.ids "Alder Lake-P
+/// Thunderbolt 4 NHI #0"). This was 0x463f — the Alder Lake-P
+/// Thunderbolt 4 PCIe Root Port #1, a 0604 bridge the NHI driver
+/// must never claim (`nhi::matches_controller` rejects it); the
+/// module registration now names the NHI function it describes.
+/// Census: #3828 slice B.
+const DEVICE: u16 = 0x463e;
 
 unsafe extern "C" {
     fn narf_register_pci_driver(
