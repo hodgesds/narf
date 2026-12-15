@@ -20,9 +20,19 @@
 //!
 //! Phase 1 serves superblock operations only: the adapter's root
 //! directory is empty, so a phase-1 mount can be listed, statfs'd,
-//! synced, remounted and unmounted, but cannot serve paths. File/dir
-//! operations are the phase-2 handle table (issue #2952); no working
-//! filesystem `.ko` is claimed until that lands.
+//! synced, remounted and unmounted, but cannot serve paths.
+//!
+//! Phase 2a (this slice, issue #3978 item 1) adds the read-only node
+//! table: a type registered through `narf_fs_register2` also supplies
+//! `lookup`/`readdir`/`read` callbacks over opaque module-minted node
+//! handles, and the kernel adapter ([`ModuleFsNode`]) serves paths,
+//! directory listings and file/symlink reads through them. Writes and
+//! namespace mutation are NOT in this slice: they refuse honestly
+//! (`-EROFS` on a read-only type, `FsError::Unsupported` otherwise)
+//! rather than pretending. A type registered through the phase-1
+//! export keeps the empty root exactly as before. No working
+//! filesystem `.ko` is claimed until a consumer registers node ops
+//! and an end-to-end fixture mounts it.
 //!
 //! ## Argument shape
 //!
@@ -78,7 +88,8 @@ use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use narf_block::registry::{BlockDeviceSync, BlockIoError};
 use narf_filesystem::{
-    DirEntry, DirOps, FileOps, FileSystemType, FsError, FsFuture, FsInstance, FsStat, MountRequest,
+    DirEntry, DirOps, FileOps, FileSystemType, FileType, FsError, FsFuture, FsInstance, FsStat,
+    Mode, MountRequest, Stat,
 };
 use narf_lib::sync::IrqSafeSpinLock;
 
@@ -114,7 +125,25 @@ pub const STAT_FRAGMENT_SIZE: usize = 7;
 /// Slots in the `statfs` out-array.
 pub const STAT_SLOTS: usize = 8;
 
+/// Node kind: regular file. The values are Linux `d_type`
+/// (`include/uapi/linux/dirent.h`: `DT_REG` 8, `DT_DIR` 4,
+/// `DT_LNK` 10), so a module ported from a Linux filesystem reports
+/// the kind it already computes for `dir_emit`.
+pub const NODE_REG: u32 = 8;
+/// Node kind: directory (Linux `DT_DIR`).
+pub const NODE_DIR: u32 = 4;
+/// Node kind: symlink (Linux `DT_LNK`); `read` returns the target,
+/// which is how the VFS walk consumes a link node.
+pub const NODE_LNK: u32 = 10;
+/// Longest node name the kernel accepts from `readdir`
+/// (Linux `NAME_MAX`, `include/uapi/linux/limits.h`).
+pub const MAX_NODE_NAME: usize = 255;
+/// Bound on one `enumerate` walk over the module's readdir cursor,
+/// so a cursor that never ends cannot spin the kernel forever.
+pub const MAX_READDIR_WALK: usize = 65_536;
+
 const EIO: i32 = -5;
+const ENOENT: i32 = -2;
 const ENODEV: i32 = -19;
 const EINVAL: i32 = -22;
 const EBUSY: i32 = -16;
@@ -150,9 +179,89 @@ pub type SyncfsFn = extern "C" fn(instance: u64) -> i32;
 /// kernel bytes valid for the call only.
 pub type RemountFn = extern "C" fn(instance: u64, options: *const u8, options_len: usize) -> i32;
 
+/// Phase-2a lookup callback (Linux `i_op->lookup`). `parent` is a
+/// node handle previously minted by this module for this instance;
+/// `parent == 0` with an empty `name` asks for the root node, which
+/// the kernel resolves once at mount time and refuses the mount if
+/// it is not a directory. On success writes the child handle, its
+/// [`NODE_REG`]/[`NODE_DIR`]/[`NODE_LNK`] kind, inode number, size,
+/// permission bits (low 12) and owner ids, and returns 0. Absence is
+/// `-ENOENT`; any other negative errno is propagated, never
+/// collapsed into absence. Each successful lookup mints one
+/// reference the kernel drops through `release` (when supplied).
+#[allow(clippy::type_complexity)]
+pub type LookupFn = extern "C" fn(
+    instance: u64,
+    parent: u64,
+    name: *const u8,
+    name_len: usize,
+    out_node: *mut u64,
+    out_kind: *mut u32,
+    out_ino: *mut u64,
+    out_size: *mut u64,
+    out_perms: *mut u32,
+    out_uid: *mut u32,
+    out_gid: *mut u32,
+) -> i32;
+/// Phase-2a readdir callback (Linux `f_op->iterate_shared`, one
+/// `dir_emit` per call). `cursor` is the module's own cookie: 0
+/// starts the listing, each success writes the entry name (at most
+/// [`MAX_NODE_NAME`] bytes, no `/`, not `.`/`..` — the VFS emits the
+/// dots), its kind and inode number, plus the cookie that resumes
+/// after it. End of listing is `-ENOENT`. The cookie must advance:
+/// returning the same cookie it was called with is refused `-EIO`
+/// by the kernel adapter rather than looping.
+#[allow(clippy::type_complexity)]
+pub type ReaddirFn = extern "C" fn(
+    instance: u64,
+    dir: u64,
+    cursor: u64,
+    name_buf: *mut u8,
+    name_cap: usize,
+    out_name_len: *mut usize,
+    out_kind: *mut u32,
+    out_ino: *mut u64,
+    out_next: *mut u64,
+) -> i32;
+/// Phase-2a read callback (Linux `f_op->read_iter`, regular files
+/// and symlink targets). Writes at most `len` bytes at `offset`
+/// into kernel memory and the count to `*out_read`; a short count
+/// is EOF, as the VFS expects. Returning more than `len` is a
+/// contract violation the adapter refuses `-EIO`.
+pub type NodeReadFn = extern "C" fn(
+    instance: u64,
+    node: u64,
+    offset: u64,
+    buf: *mut u8,
+    len: usize,
+    out_read: *mut usize,
+) -> i32;
+/// Phase-2a node release callback (Linux `iput`): one reference
+/// minted by `lookup` is dropped. Optional — without it handles
+/// must be stable values (e.g. inode numbers) the module can
+/// re-derive, because the kernel will look the same node up again
+/// and never tell the module it let go. The root reference is
+/// released once, before the unmount callback. A release may
+/// arrive after `kill_sb` for a node that outlived its mount; the
+/// module must tolerate that (return an error, which is ignored).
+pub type NodeReleaseFn = extern "C" fn(instance: u64, node: u64) -> i32;
+
+/// The phase-2a node callbacks. `lookup`/`readdir`/`read` are
+/// required as a set — a type that can look names up but not read
+/// them would serve a namespace of unreadable files, which is a
+/// fake datapath; registration refuses a partial set `-EINVAL`.
+#[derive(Clone, Copy, Debug)]
+pub struct NodeOps {
+    pub lookup: LookupFn,
+    pub readdir: ReaddirFn,
+    pub read: NodeReadFn,
+    pub release: Option<NodeReleaseFn>,
+}
+
 /// The callbacks a module registers a type with, copied at
 /// registration. `mount`/`unmount` are required; the rest are
-/// optional (`None` = not implemented).
+/// optional (`None` = not implemented). `nodes: None` is the
+/// phase-1 shape: superblock ops only, empty root.
 #[derive(Clone, Copy, Debug)]
 pub struct FsOps {
     pub mount: MountFn,
@@ -160,6 +269,7 @@ pub struct FsOps {
     pub statfs: Option<StatfsFn>,
     pub syncfs: Option<SyncfsFn>,
     pub remount: Option<RemountFn>,
+    pub nodes: Option<NodeOps>,
 }
 
 /// One registered module filesystem type. The name and ops are
@@ -379,17 +489,136 @@ fn mount(
         }
         return Err(errno_to_fs(rc));
     }
+    // Phase 2a: resolve the root node now, while failure can still
+    // refuse the mount honestly. A node-ops type whose root lookup
+    // fails or answers a non-directory must not mount as a phase-1
+    // empty root — that would silently serve the wrong namespace.
+    let root = match entry.ops.nodes {
+        None => None,
+        Some(nodes) => match call_lookup(entry, instance, nodes, 0, b"") {
+            Ok(info) if info.kind == FileType::Dir => Some(info),
+            Ok(info) => {
+                release_node(entry, instance, info.node);
+                let unmount = entry.ops.unmount;
+                let _ = crate::call_in_module_context(owner, || unmount(instance));
+                if pinned {
+                    crate::unpin_module(crate::symbols::ModuleId(owner));
+                }
+                return Err(FsError::InvalidData);
+            }
+            Err(err) => {
+                let unmount = entry.ops.unmount;
+                let _ = crate::call_in_module_context(owner, || unmount(instance));
+                if pinned {
+                    crate::unpin_module(crate::symbols::ModuleId(owner));
+                }
+                return Err(err);
+            }
+        },
+    };
     LIVE_INSTANCES.lock().push(owner);
     Ok(Arc::new(ModuleFsInstance {
         entry: Arc::clone(entry),
         instance,
+        root,
         pinned,
         killed: AtomicBool::new(false),
     }))
 }
 
+/// One node as the module reported it at lookup time. Cached in the
+/// kernel wrapper: `stat` is synchronous in the VFS, so size/perms/
+/// owners are the lookup-time values (a phase-2b `getattr` callback
+/// is what refreshes them; until then a file that grows under a
+/// live wrapper stats stale, exactly as a cached inode would).
+#[derive(Clone, Copy, Debug)]
+struct NodeInfo {
+    node: u64,
+    kind: FileType,
+    ino: u64,
+    size: u64,
+    perms: u16,
+    uid: u32,
+    gid: u32,
+}
+
+fn kind_to_file_type(kind: u32) -> Option<FileType> {
+    match kind {
+        NODE_REG => Some(FileType::File),
+        NODE_DIR => Some(FileType::Dir),
+        NODE_LNK => Some(FileType::Symlink),
+        _ => None,
+    }
+}
+
+/// Run the lookup callback through the gate and validate what it
+/// wrote. An unknown kind is `-EIO` (the module answered nonsense),
+/// and the minted reference is released before returning it.
+fn call_lookup(
+    entry: &FsTypeEntry,
+    instance: u64,
+    nodes: NodeOps,
+    parent: u64,
+    name: &[u8],
+) -> Result<NodeInfo, FsError> {
+    let (mut node, mut kind, mut ino, mut size) = (0u64, 0u32, 0u64, 0u64);
+    let (mut perms, mut uid, mut gid) = (0u32, 0u32, 0u32);
+    let lookup = nodes.lookup;
+    let (out_node, out_kind, out_ino, out_size) = (
+        &mut node as *mut u64,
+        &mut kind as *mut u32,
+        &mut ino as *mut u64,
+        &mut size as *mut u64,
+    );
+    let (out_perms, out_uid, out_gid) = (
+        &mut perms as *mut u32,
+        &mut uid as *mut u32,
+        &mut gid as *mut u32,
+    );
+    let rc = crate::call_in_module_context(entry.owner, || {
+        lookup(
+            instance,
+            parent,
+            name.as_ptr(),
+            name.len(),
+            out_node,
+            out_kind,
+            out_ino,
+            out_size,
+            out_perms,
+            out_uid,
+            out_gid,
+        )
+    });
+    if rc != 0 {
+        return Err(errno_to_fs(rc));
+    }
+    let Some(kind) = kind_to_file_type(kind) else {
+        release_node(entry, instance, node);
+        return Err(FsError::Io(narf_block::BlockError::IOError));
+    };
+    Ok(NodeInfo {
+        node,
+        kind,
+        ino,
+        size,
+        perms: (perms & 0o7777) as u16,
+        uid,
+        gid,
+    })
+}
+
+/// Drop one lookup-minted reference, if the type supplied a release
+/// callback. Errors are ignored: the kernel has already let go.
+fn release_node(entry: &FsTypeEntry, instance: u64, node: u64) {
+    if let Some(release) = entry.ops.nodes.and_then(|n| n.release) {
+        let _ = crate::call_in_module_context(entry.owner, || release(instance, node));
+    }
+}
+
 fn errno_to_fs(rc: i32) -> FsError {
     match rc {
+        ENOENT => FsError::NotFound,
         ENODEV => FsError::NoDevice,
         EINVAL => FsError::InvalidData,
         EBUSY => FsError::Busy,
@@ -406,6 +635,8 @@ fn errno_to_fs(rc: i32) -> FsError {
 struct ModuleFsInstance {
     entry: Arc<FsTypeEntry>,
     instance: u64,
+    /// Root node resolved at mount (phase 2a); `None` is phase 1.
+    root: Option<NodeInfo>,
     pinned: bool,
     killed: AtomicBool,
 }
@@ -427,6 +658,11 @@ impl ModuleFsInstance {
     fn kill(&self) {
         if self.killed.swap(true, Ordering::AcqRel) {
             return;
+        }
+        // The root reference goes back before teardown, while the
+        // instance is still the module's to release against.
+        if let Some(root) = self.root {
+            release_node(&self.entry, self.instance, root.node);
         }
         let unmount = self.entry.ops.unmount;
         let instance = self.instance;
@@ -459,30 +695,339 @@ impl Drop for ModuleFsInstance {
     }
 }
 
-/// Phase-1 root directory: empty. Path serving is the phase-2
-/// file-ops table; `syncfs` already forwards, because sync is a
-/// superblock operation.
-#[derive(Debug)]
-struct ModuleFsRoot {
+/// Kernel-side node wrapper: one module-minted node (phase 2a), or
+/// the phase-1 empty root when `info` is `None`. Implements both
+/// `FileOps` and `DirOps` like the built-in disk nodes; the kind
+/// decides which half serves. Mutation halves keep the trait
+/// defaults (`Unsupported`) — phase 2a is read-only serving, and a
+/// writable type still refuses writes until the phase-2b write
+/// table lands, rather than dropping them silently.
+struct ModuleFsNode {
     entry: Arc<FsTypeEntry>,
     instance: u64,
+    info: Option<NodeInfo>,
+    /// Whether dropping this wrapper returns the lookup reference.
+    /// Root wrappers share the instance's one root reference and
+    /// must not release it; lookup children own theirs.
+    release_on_drop: bool,
+    self_weak: IrqSafeSpinLock<Option<alloc::sync::Weak<ModuleFsNode>>>,
 }
 
-impl DirOps for ModuleFsRoot {
-    fn rcu_walkable(&self) -> bool {
-        true
+impl core::fmt::Debug for ModuleFsNode {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("ModuleFsNode")
+            .field("name", &self.entry.name)
+            .field("instance", &self.instance)
+            .field("info", &self.info)
+            .finish()
+    }
+}
+
+impl ModuleFsNode {
+    fn wrap(
+        entry: Arc<FsTypeEntry>,
+        instance: u64,
+        info: Option<NodeInfo>,
+        release_on_drop: bool,
+    ) -> Arc<Self> {
+        let node = Arc::new(Self {
+            entry,
+            instance,
+            info,
+            release_on_drop,
+            self_weak: IrqSafeSpinLock::new(None),
+        });
+        *node.self_weak.lock() = Some(Arc::downgrade(&node));
+        node
     }
 
-    fn lookup(&self, _name: &str) -> Option<Arc<dyn FileOps>> {
-        None
+    fn child(&self, name: &str) -> Result<Arc<Self>, FsError> {
+        let (Some(info), Some(nodes)) = (self.info, self.entry.ops.nodes) else {
+            return Err(FsError::NotFound);
+        };
+        if info.kind != FileType::Dir
+            || name.is_empty()
+            || name.len() > MAX_NODE_NAME
+            || name.contains('/')
+            || name == "."
+            || name == ".."
+        {
+            return Err(FsError::NotFound);
+        }
+        let child = call_lookup(
+            &self.entry,
+            self.instance,
+            nodes,
+            info.node,
+            name.as_bytes(),
+        )?;
+        Ok(Self::wrap(
+            Arc::clone(&self.entry),
+            self.instance,
+            Some(child),
+            true,
+        ))
+    }
+
+    /// Walk the module readdir cursor from the start, skipping
+    /// `cursor` entries and collecting at most `max`. Ordinal
+    /// positions: exact for a listing that does not change between
+    /// calls (the read-only phase-2a case); a mutable directory
+    /// needs the stable-cookie `readdir_async` slice (phase 2b).
+    fn enumerate_inner(
+        &self,
+        cursor: usize,
+        max: usize,
+    ) -> Result<Vec<(String, FileType)>, FsError> {
+        let (Some(info), Some(nodes)) = (self.info, self.entry.ops.nodes) else {
+            return Ok(Vec::new());
+        };
+        if info.kind != FileType::Dir {
+            return Err(FsError::NotFound);
+        }
+        let mut out = Vec::new();
+        let mut cookie = 0u64;
+        let mut seen = 0usize;
+        for _ in 0..MAX_READDIR_WALK {
+            if out.len() >= max {
+                return Ok(out);
+            }
+            let mut name_buf = [0u8; MAX_NODE_NAME];
+            let (mut name_len, mut kind, mut ino, mut next) = (0usize, 0u32, 0u64, 0u64);
+            let readdir = nodes.readdir;
+            let (buf_ptr, out_len, out_kind, out_ino, out_next) = (
+                name_buf.as_mut_ptr(),
+                &mut name_len as *mut usize,
+                &mut kind as *mut u32,
+                &mut ino as *mut u64,
+                &mut next as *mut u64,
+            );
+            let rc = crate::call_in_module_context(self.entry.owner, || {
+                readdir(
+                    self.instance,
+                    info.node,
+                    cookie,
+                    buf_ptr,
+                    MAX_NODE_NAME,
+                    out_len,
+                    out_kind,
+                    out_ino,
+                    out_next,
+                )
+            });
+            if rc == ENOENT {
+                return Ok(out);
+            }
+            if rc != 0 {
+                return Err(errno_to_fs(rc));
+            }
+            if next == cookie {
+                // A cookie that does not advance would loop the
+                // kernel; refuse the listing, do not spin.
+                return Err(FsError::Io(narf_block::BlockError::IOError));
+            }
+            cookie = next;
+            let _ = ino;
+            if name_len == 0 || name_len > MAX_NODE_NAME {
+                return Err(FsError::Io(narf_block::BlockError::IOError));
+            }
+            let name = core::str::from_utf8(&name_buf[..name_len])
+                .map_err(|_| FsError::Io(narf_block::BlockError::IOError))?;
+            if name.contains('/') || name == "." || name == ".." {
+                continue;
+            }
+            let Some(kind) = kind_to_file_type(kind) else {
+                return Err(FsError::Io(narf_block::BlockError::IOError));
+            };
+            if seen >= cursor {
+                out.push((String::from(name), kind));
+            }
+            seen += 1;
+        }
+        Err(FsError::Io(narf_block::BlockError::IOError))
+    }
+}
+
+impl Drop for ModuleFsNode {
+    fn drop(&mut self) {
+        if self.release_on_drop {
+            if let Some(info) = self.info {
+                release_node(&self.entry, self.instance, info.node);
+            }
+        }
+    }
+}
+
+impl FileOps for ModuleFsNode {
+    fn read<'a>(&'a self, offset: u64, buf: &'a mut [u8]) -> FsFuture<'a, usize> {
+        let entry = Arc::clone(&self.entry);
+        let instance = self.instance;
+        let info = self.info;
+        Box::pin(async move {
+            let (Some(info), Some(nodes)) = (info, entry.ops.nodes) else {
+                return Err(FsError::Unsupported);
+            };
+            if info.kind == FileType::Dir {
+                return Err(FsError::IsADirectory);
+            }
+            let len = buf.len().min(MAX_TRANSFER_BYTES);
+            if len == 0 {
+                return Ok(0);
+            }
+            let mut done = 0usize;
+            let read = nodes.read;
+            let (buf_ptr, out_read) = (buf.as_mut_ptr(), &mut done as *mut usize);
+            let rc = crate::call_in_module_context(entry.owner, || {
+                read(instance, info.node, offset, buf_ptr, len, out_read)
+            });
+            if rc != 0 {
+                return Err(errno_to_fs(rc));
+            }
+            if done > len {
+                return Err(FsError::Io(narf_block::BlockError::IOError));
+            }
+            Ok(done)
+        })
+    }
+
+    fn write<'a>(&'a self, _offset: u64, _buf: &'a [u8]) -> FsFuture<'a, usize> {
+        // Phase 2a serves reads only. A read-only type says so; a
+        // writable type says the write table is not implemented —
+        // never a silent short write or a fake success.
+        let read_only = self.entry.flags & FLAG_READ_ONLY != 0;
+        Box::pin(async move {
+            if read_only {
+                Err(FsError::ReadOnly)
+            } else {
+                Err(FsError::Unsupported)
+            }
+        })
+    }
+
+    fn stat(&self) -> Stat {
+        match self.info {
+            Some(info) => Stat {
+                size: info.size,
+                blocks: 0,
+                mode: Mode {
+                    file_type: info.kind,
+                    perms: info.perms & 0o7777,
+                },
+                mtime_cycles: 0,
+            },
+            None => Stat {
+                size: 0,
+                blocks: 0,
+                mode: Mode::DIR_RO,
+                mtime_cycles: 0,
+            },
+        }
+    }
+
+    fn ino(&self) -> u64 {
+        self.info.map_or(0, |i| i.ino)
+    }
+
+    fn owners(&self) -> (u32, u32) {
+        self.info.map_or((0, 0), |i| (i.uid, i.gid))
+    }
+
+    fn as_dir(&self) -> Option<Arc<dyn DirOps>> {
+        if self.info.is_some_and(|i| i.kind != FileType::Dir) {
+            return None;
+        }
+        self.self_weak
+            .lock()
+            .as_ref()
+            .and_then(|w| w.upgrade())
+            .map(|node| node as Arc<dyn DirOps>)
+    }
+}
+
+impl DirOps for ModuleFsNode {
+    fn ino(&self) -> u64 {
+        self.info.map_or(0, |i| i.ino)
+    }
+
+    fn dcache_identity(&self) -> (usize, u64, u64) {
+        // (type record, instance, inode-or-handle): stable across
+        // wrappers of the same node when the module reports a real
+        // inode number, which the lookup contract requires for
+        // exactly this and for `st_ino`.
+        let node_key = self
+            .info
+            .map_or(0, |i| if i.ino != 0 { i.ino } else { i.node });
+        (Arc::as_ptr(&self.entry) as usize, self.instance, node_key)
+    }
+
+    fn rcu_walkable(&self) -> bool {
+        // Phase-1 empty root is immutable. A node directory may
+        // change under the module; reference walk must run lookup.
+        self.info.is_none()
+    }
+
+    fn lookup(&self, name: &str) -> Option<Arc<dyn FileOps>> {
+        self.child(name).ok().map(|node| node as Arc<dyn FileOps>)
+    }
+
+    fn lookup_dir(&self, name: &str) -> Option<Arc<dyn DirOps>> {
+        self.try_lookup_dir(name).ok()
+    }
+
+    fn try_lookup(&self, name: &str) -> Result<Arc<dyn FileOps>, FsError> {
+        self.child(name).map(|node| node as Arc<dyn FileOps>)
+    }
+
+    fn try_lookup_dir(&self, name: &str) -> Result<Arc<dyn DirOps>, FsError> {
+        let child = self.child(name)?;
+        if child.info.is_some_and(|i| i.kind == FileType::Dir) {
+            Ok(child as Arc<dyn DirOps>)
+        } else {
+            Err(FsError::NotFound)
+        }
     }
 
     fn iter<'a>(&'a self) -> Box<dyn Iterator<Item = DirEntry> + 'a> {
+        // Real listing is `enumerate` (owned names), as with memfs.
         Box::new(core::iter::empty())
+    }
+
+    fn enumerate(&self, cursor: usize, max: usize) -> Vec<(String, FileType)> {
+        // The trait's sync form has no error channel; a failed
+        // listing reads empty here and exact through
+        // `enumerate_async`, which the getdents path drives.
+        self.enumerate_inner(cursor, max).unwrap_or_default()
+    }
+
+    fn enumerate_async<'a>(
+        &'a self,
+        cursor: usize,
+        max: usize,
+    ) -> FsFuture<'a, Vec<(String, FileType)>> {
+        let result = self.enumerate_inner(cursor, max);
+        Box::pin(async move { result })
+    }
+
+    fn dir_mode(&self) -> u16 {
+        self.info.map_or(0o555, |i| i.perms & 0o7777)
+    }
+
+    fn dir_owners(&self) -> (u32, u32) {
+        self.info.map_or((0, 0), |i| (i.uid, i.gid))
+    }
+
+    fn fsync<'a>(&'a self, _data_only: bool) -> FsFuture<'a, ()> {
+        if self.entry.flags & FLAG_READ_ONLY != 0 {
+            return Box::pin(async { Ok(()) });
+        }
+        DirOps::syncfs(self)
     }
 
     fn syncfs<'a>(&'a self) -> FsFuture<'a, ()> {
         let Some(syncfs) = self.entry.ops.syncfs else {
+            // Linux `s_op->sync_fs` is optional; absent is a no-op
+            // success in `sync_filesystem` (`fs/sync.c`), not an
+            // error. A writable module that buffers must supply it.
             return Box::pin(async { Ok(()) });
         };
         let owner = self.entry.owner;
@@ -500,10 +1045,8 @@ impl DirOps for ModuleFsRoot {
 
 impl FsInstance for ModuleFsInstance {
     fn root(&self) -> Arc<dyn DirOps> {
-        Arc::new(ModuleFsRoot {
-            entry: Arc::clone(&self.entry),
-            instance: self.instance,
-        })
+        ModuleFsNode::wrap(Arc::clone(&self.entry), self.instance, self.root, false)
+            as Arc<dyn DirOps>
     }
 
     fn name(&self) -> &str {

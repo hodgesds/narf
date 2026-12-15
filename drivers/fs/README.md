@@ -5,6 +5,11 @@ filesystem over the block layer and plugs into NARF's `filesystem/`
 VFS as a persistent, block-backed filesystem. Each child crate has its
 own README with the details.
 
+Loadable-module conversion (which types can become `.ko`s, what VFS
+surface that needs, and the ext4/btrfs sequencing) is scoped in
+[`modules/FS_MODULE_SCOPING.md`](../../modules/FS_MODULE_SCOPING.md)
+(issue #2952).
+
 | crate | what it is |
 |---|---|
 | [`9p/`](9p/README.md) | Clean-room 9P2000 protocol driver (with 9P2000.u Unix extensions), async transaction manager over a generic `P9Transport`. |
