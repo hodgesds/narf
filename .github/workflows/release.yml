@@ -182,9 +182,10 @@ jobs:
       # give the loaded Realtek, ixgbe (82599/X540), Intel Wi-Fi and Intel
       # PCIe Bluetooth drivers ownership of their device matches. The twelve
       # explicit module crates also have standalone package builds. The image
-      # ABI-stamps all 25 initramfs copies and adds them to modules_load=. CH341, CP210x and
-      # PL2303 ship as standalone opt-in modules for both architectures.
-      # The aarch64 EFI image carries no initramfs. Its 27 modules ship
+      # ABI-stamps all 25 initramfs copies and adds them to modules_load=.
+      # CH341, CP210x and PL2303 ship as standalone opt-in modules for both
+      # architectures.
+      # The aarch64 EFI image carries no initramfs. Its 28 modules ship
       # through packages and release assets.
       - name: Build native EFI image (x86_64)
         run: |
@@ -358,7 +359,7 @@ jobs:
             target/narf-frame-aarch64.efi-elf
             target/narf-uefi-aarch64/narf.efi
       # The aarch64 release UEFI image uses built-in drivers. This standalone
-      # step builds all 27 package and release modules without an ABI stamp,
+      # step builds all 28 package and release modules without an ABI stamp,
       # including every driver that supports a TOML "m" selection.
       - name: Build .ko modules (aarch64)
         run: |
@@ -382,6 +383,7 @@ jobs:
             narf-drivers-net-mlx4 \
             narf-drivers-net-realtek \
             narf-drivers-net-rtl8139 \
+            narf-drivers-net-tg3 \
             narf-drivers-net-vmxnet3 \
             narf-drivers-nvme \
             narf-drivers-usb-ch341 \
@@ -473,7 +475,7 @@ jobs:
           name: release-native-efi
           path: assets
       # The per-arch `.ko` sets built by the kernel job (issue #3126).
-      # The x86_64 set contains 28 files and the aarch64 set contains 27.
+      # The x86_64 set contains 28 files and the aarch64 set contains 28.
       # Many names are shared, including narf_drivers_nvme.ko. Download each
       # set into its own directory, then stage assets/<stem>-<arch>.ko so the
       # consolidated SHA256SUMS covers both architectures.
@@ -492,7 +494,7 @@ jobs:
           for arch in x86_64 aarch64; do
             case "$arch" in
               x86_64) want=28 ;;
-              aarch64) want=27 ;;
+              aarch64) want=28 ;;
             esac
             files=(release-modules/"$arch"/*.ko)
             [[ ${#files[@]} -eq $want ]] || {
@@ -510,8 +512,8 @@ jobs:
             done
           done
           staged=(assets/*.ko)
-          [[ ${#staged[@]} -eq 55 ]] || {
-            echo "expected 55 staged .ko assets (28 x86_64 + 27 aarch64), found ${#staged[@]}" >&2
+          [[ ${#staged[@]} -eq 56 ]] || {
+            echo "expected 56 staged .ko assets (28 x86_64 + 28 aarch64), found ${#staged[@]}" >&2
             exit 1
           }
       - name: Write consolidated package checksums

@@ -5327,6 +5327,7 @@ const COMPRESSED_DRIVER_MODULE_FIXTURES: &[(&str, &str, &str)] = &[
     ("narf-drivers-net-mlx4", "mlx4", "ConnectX-3 module"),
     ("narf-drivers-net-forcedeth", "forcedeth", "nForce module"),
     ("narf-drivers-net-rtl8139", "rtl8139", "RTL8139 module"),
+    ("narf-drivers-net-tg3", "tg3", "Tigon3 module"),
     ("narf-drivers-net-vmxnet3", "vmxnet3", "vmxnet3 module"),
     // The whole Atlantic driver (AQC1xx) over the KABI.
     ("narf-drivers-net-aqc1xx", "aqc1xx", "AQC1xx module"),
@@ -5380,6 +5381,7 @@ const DRIVER_MODULE_FIXTURE_TESTS: &[(&str, &[&str])] = &[
     ("narf-drivers-net-mlx4", &["modules/e2e/wired"]),
     ("narf-drivers-net-forcedeth", &["modules/e2e/wired"]),
     ("narf-drivers-net-rtl8139", &["modules/e2e/wired"]),
+    ("narf-drivers-net-tg3", &["modules/e2e/wired"]),
     ("narf-drivers-net-vmxnet3", &["modules/e2e/wired"]),
     ("narf-drivers-net-aqc1xx", &["modules/e2e/aqc1xx"]),
     ("narf-drivers-wireless-ath11k", &["modules/e2e/ath11k"]),
