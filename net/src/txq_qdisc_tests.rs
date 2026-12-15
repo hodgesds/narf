@@ -210,6 +210,7 @@ fn send(dev: &iface::NetIfaceSnapshot, tag: u8, priority: u32) -> Result<(), ()>
         TxSkbInfo {
             priority,
             rx_queue: None,
+            edt_ns: 0,
         },
     )
 }
@@ -1173,6 +1174,144 @@ fn tc_class_fq_codel_replace_change_and_datapath() -> TestResult {
 }
 kernel_test_in!("net/txq/tc", tc_class_fq_codel_replace_change_and_datapath);
 
+fn send_edt(dev: &iface::NetIfaceSnapshot, tag: u8, priority: u32, edt_ns: u64) -> Result<(), ()> {
+    dev.xmit_meta_info(
+        &frame(tag),
+        crate::TxMeta::plain(),
+        TxSkbInfo {
+            priority,
+            rx_queue: None,
+            edt_ns,
+        },
+    )
+}
+
+/// `tc qdisc replace dev X parent :1 fq buckets 16`: grafted with
+/// Linux defaults elsewhere, dumped with nested `TCA_FQ_*` options
+/// and `tc_fq_qd_stats` xstats. Datapath: a frame whose EDT is in
+/// the future is held by pacing (counted `overlimits`), a
+/// `TC_PRIO_CONTROL` frame passes it, and the watchdog releases the
+/// paced frame at its EDT with no further transmit. Honesty:
+/// `maxrate` is refused `-EOPNOTSUPP`, a `buckets` change `-EINVAL`.
+fn tc_class_fq_pacing_replace_and_edt_datapath() -> TestResult {
+    let _inline = InlineTxAction::new();
+    let (nic, name, ifindex) = mq_device();
+    let mut opt = Vec::new();
+    opt.extend(nla(8, &4u32.to_ne_bytes())); // TCA_FQ_BUCKETS_LOG: 16
+    let r = tc(
+        RTM_NEWQDISC,
+        F_CREATE | F_REPLACE,
+        ifindex,
+        0,
+        1,
+        "fq",
+        Some(&opt),
+    );
+    let q0 = nic.queues[0].clone();
+    let (kind, handle, params) = (q0.qdisc_kind(), q0.qdisc_handle(), q0.qdisc_fq_params());
+    let tree = qdiscs(ifindex);
+    let msgs =
+        crate::netlink_route::build_dump(&nl_msg(RTM_GETQDISC, F_REQUEST | F_DUMP, &[0u8; 20]));
+    let fq_msg = msgs.iter().find(|m| {
+        m.len() >= 36
+            && u32::from_ne_bytes([m[20], m[21], m[22], m[23]]) == ifindex
+            && u32::from_ne_bytes([m[28], m[29], m[30], m[31]]) == 1
+    });
+    let dumped_opts = fq_msg.and_then(|m| attr(m, 2)).unwrap_or_default();
+    let dumped_xstats = fq_msg.and_then(|m| attr(m, 4)).unwrap_or_default();
+    // maxrate on another class: refused, nothing grafted.
+    let mut maxrate_opt = Vec::new();
+    maxrate_opt.extend(nla(7, &1_000_000u32.to_ne_bytes())); // TCA_FQ_FLOW_MAX_RATE
+    let maxrate = tc(
+        RTM_NEWQDISC,
+        F_CREATE | F_REPLACE,
+        ifindex,
+        0,
+        2,
+        "fq",
+        Some(&maxrate_opt),
+    );
+    let q1_kind = nic.queues[1].qdisc_kind();
+    // Change: buckets does not apply (table allocated at init).
+    let mut buckets_opt = Vec::new();
+    buckets_opt.extend(nla(8, &5u32.to_ne_bytes()));
+    let ch_buckets = tc(
+        RTM_NEWQDISC,
+        0,
+        ifindex,
+        handle,
+        1,
+        "fq",
+        Some(&buckets_opt),
+    );
+    // Datapath: the paced frame is held for its EDT; control passes.
+    let dev = iface::lookup(&name).expect("registered");
+    let edt = narf_scheduler::narf_time::monotonic_ns() + 3_000_000;
+    let sent_paced = send_edt(&dev, 4, 0, edt);
+    let held = q0.qdisc_stats();
+    let sent_ctrl = send_edt(&dev, 8, 7, edt + 60_000_000);
+    let posted_early: Vec<u8> = nic
+        .posted
+        .lock()
+        .iter()
+        .filter(|(q, _)| *q == 0)
+        .map(|(_, tag)| *tag)
+        .collect();
+    // The watchdog fires at the EDT; run the softirq + output queue
+    // where the executor would.
+    let deadline = edt + 1_000_000_000;
+    while narf_scheduler::narf_time::monotonic_ns() < edt {
+        core::hint::spin_loop();
+    }
+    let _ = narf_scheduler::narf_time::hrtimer::hrtimer_run_softirq();
+    super::__net_tx_action_for_test();
+    let mut posted: Vec<u8> = nic
+        .posted
+        .lock()
+        .iter()
+        .filter(|(q, _)| *q == 0)
+        .map(|(_, tag)| *tag)
+        .collect();
+    // Bounded retry if the watchdog landed on another CPU's base.
+    while posted.len() < 2 && narf_scheduler::narf_time::monotonic_ns() < deadline {
+        let _ = narf_scheduler::narf_time::hrtimer::hrtimer_run_all_bases();
+        super::__net_tx_action_for_test();
+        posted = nic
+            .posted
+            .lock()
+            .iter()
+            .filter(|(q, _)| *q == 0)
+            .map(|(_, tag)| *tag)
+            .collect();
+        core::hint::spin_loop();
+    }
+    iface::unregister(&name);
+    kt_assert_eq!(r, 0);
+    kt_assert!(kind == QdiscKind::Fq);
+    let params = params.expect("fq params");
+    kt_assert!(params.buckets == 16 && params.quantum == 3028);
+    kt_assert!(params.limit == 10000 && params.flow_limit == 100 && params.pacing);
+    kt_assert!(params.initial_quantum == 15140);
+    kt_assert!(tree.contains(&(s("fq"), handle, 1, 1)));
+    // Nested options carry PLIMIT=10000 first; xstats is the 80-byte
+    // tc_fq_qd_stats.
+    kt_assert!(dumped_opts.len() >= 8 && dumped_opts[4..8] == 10000u32.to_ne_bytes());
+    kt_assert_eq!(dumped_xstats.len(), 80);
+    kt_assert_eq!(maxrate, 95, "maxrate was not refused EOPNOTSUPP");
+    kt_assert!(q1_kind == QdiscKind::PfifoFast, "refused graft left fq");
+    kt_assert_eq!(ch_buckets, 22, "buckets change was not refused EINVAL");
+    kt_assert_eq!(sent_paced, Ok(()));
+    kt_assert_eq!(sent_ctrl, Ok(()));
+    kt_assert!(
+        held.qlen == 1 && held.overlimits >= 1,
+        "paced frame not held"
+    );
+    kt_assert_eq!(posted_early, alloc::vec![8], "control frame did not pass");
+    kt_assert_eq!(posted, alloc::vec![8, 4], "watchdog did not release at EDT");
+    TestResult::Pass
+}
+kernel_test_in!("net/txq/tc", tc_class_fq_pacing_replace_and_edt_datapath);
+
 /// `tc qdisc replace dev X root mq` makes a new `mq` with fresh default
 /// children under its handle; deleting it brings the default tree back
 /// (`attach_default_qdiscs`), whose root then cannot be deleted. The
@@ -1502,7 +1641,8 @@ fn tx_skb_udp_carries_so_priority() -> TestResult {
             && info
                 == TxSkbInfo {
                     priority: 5,
-                    rx_queue: None
+                    rx_queue: None,
+                    edt_ns: 0,
                 }),
         "the datagram's skb->priority did not reach netdev_core_pick_tx"
     );
@@ -1557,7 +1697,8 @@ fn tx_skb_forward_keeps_rx_queue_and_tos_priority() -> TestResult {
             && info
                 == TxSkbInfo {
                     priority: 6,
-                    rx_queue: Some(3)
+                    rx_queue: Some(3),
+                    edt_ns: 0,
                 }),
         "the forwarded frame lost its RX queue or TOS priority"
     );
@@ -1633,6 +1774,7 @@ fn tx_skb_info_reaches_the_send_hook() -> TestResult {
     let info = TxSkbInfo {
         priority: 5,
         rx_queue: Some(2),
+        edt_ns: 0,
     };
     let r = [
         dev.xmit_meta_info(&frame(1), crate::TxMeta::plain(), info),

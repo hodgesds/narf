@@ -201,6 +201,7 @@ pub fn try_forward_from(
     let info = iface::TxSkbInfo {
         priority: crate::txq::rt_tos2priority(packet[1]),
         rx_queue,
+        edt_ns: 0,
     };
 
     // A packet leaving by the interface it arrived on means the sender chose

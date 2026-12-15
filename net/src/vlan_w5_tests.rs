@@ -679,6 +679,7 @@ fn smoke_vlan_hard_header_reorder_hdr_off() -> TestResult {
             let info = crate::iface::TxSkbInfo {
                 priority: 3,
                 rx_queue: None,
+                edt_ns: 0,
             };
             dev.xmit_meta_info(&full, crate::TxMeta::plain(), info)
                 .map_err(|_| "xmit")?;
@@ -819,6 +820,7 @@ fn smoke_vlan_egress_map_uses_skb_priority() -> TestResult {
             let info = iface::TxSkbInfo {
                 priority: 3,
                 rx_queue: Some(2),
+                edt_ns: 0,
             };
             let dev = iface::lookup(&v).ok_or("vlan dev")?;
             dev.xmit_meta_info(&full, crate::TxMeta::plain(), info)

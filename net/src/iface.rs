@@ -2799,6 +2799,19 @@ impl NetIfaceSnapshot {
         self.tx_backpressure.as_ref()
     }
 
+    /// Queue `q` when its grafted qdisc is `fq` pacing and active:
+    /// data segments must be enqueued there for EDT to be honoured,
+    /// instead of the direct driver offer the other qdiscs allow
+    /// under TSQ.
+    fn fq_pacing_queue(
+        &self,
+        driver: &dyn crate::txq::TxBackpressure,
+        q: u16,
+    ) -> Option<Arc<crate::txq::TxQueue>> {
+        let txq = driver.tx_queue(q)?;
+        (txq.is_active() && txq.qdisc_kind() == crate::txq::QdiscKind::Fq).then_some(txq)
+    }
+
     /// Offer an owned frame to queue `q` of a backpressure-aware driver.
     /// Taps see it first, as in `dev_hard_start_xmit`; a frame refused as
     /// busy is offered again later and is tapped again, as Linux's requeue
@@ -2809,9 +2822,38 @@ impl NetIfaceSnapshot {
         q: u16,
         frame: crate::Frame,
         meta: crate::TxMeta,
+        info: TxSkbInfo,
     ) -> Result<(), crate::txq::TxRefusal> {
         if self.link_layer != LinkLayer::Ethernet {
             return Err(crate::txq::TxRefusal::Dropped);
+        }
+        // With `fq` grafted, a data segment goes through the qdisc
+        // like every other frame in Linux (`__dev_queue_xmit`): its
+        // EDT is honoured there, and the TSQ charge in the frame is
+        // returned only when it completes, so TSQ bounds what pacing
+        // may hold. Enqueued is taken, even while held for its EDT.
+        if let Some(txq) = self.fq_pacing_queue(driver, q) {
+            crate::sock_tstamp::tstamp_sched(&frame);
+            let len = frame.len() as usize;
+            let skb = crate::txq::QdiscSkb {
+                protocol: crate::raw_sock::tx_protocol(frame.payload()),
+                frame,
+                meta,
+                priority: info.priority,
+                edt_ns: info.edt_ns,
+                origin: None,
+            };
+            return match txq.qdisc_enqueue(self, q, skb, self.tx_queue_len) {
+                Ok(()) => {
+                    txq.qdisc_run_on(self);
+                    Ok(())
+                }
+                Err(skb) => {
+                    self.tx_return(skb.frame);
+                    record_tx_result_dev(self, len, false);
+                    Err(crate::txq::TxRefusal::Dropped)
+                }
+            };
         }
         let len = frame.len() as usize;
         crate::raw_sock::dev_queue_xmit_nit(
@@ -2840,9 +2882,41 @@ impl NetIfaceSnapshot {
         frame: &[u8],
         meta: crate::TxMeta,
         charge: Option<crate::txq::TxCharge>,
+        info: TxSkbInfo,
     ) -> Result<(), crate::txq::TxRefusal> {
         if self.link_layer != LinkLayer::Ethernet {
             return Err(crate::txq::TxRefusal::Dropped);
+        }
+        if let Some(txq) = self.fq_pacing_queue(driver, q) {
+            // `fq` holds frames, so the lent bytes are copied into an
+            // owned frame (the skb Linux allocated), charge attached.
+            let Some(mut owned) = self.qdisc_frame(TxSkb::Lent(frame), q) else {
+                record_tx_result_dev(self, frame.len(), false);
+                return Err(crate::txq::TxRefusal::Dropped);
+            };
+            if let Some(charge) = charge {
+                owned.set_tx_charge(charge);
+            }
+            crate::sock_tstamp::tstamp_sched(&owned);
+            let skb = crate::txq::QdiscSkb {
+                protocol: crate::raw_sock::tx_protocol(owned.payload()),
+                frame: owned,
+                meta,
+                priority: info.priority,
+                edt_ns: info.edt_ns,
+                origin: None,
+            };
+            return match txq.qdisc_enqueue(self, q, skb, self.tx_queue_len) {
+                Ok(()) => {
+                    txq.qdisc_run_on(self);
+                    Ok(())
+                }
+                Err(skb) => {
+                    self.tx_return(skb.frame);
+                    record_tx_result_dev(self, frame.len(), false);
+                    Err(crate::txq::TxRefusal::Dropped)
+                }
+            };
         }
         crate::raw_sock::dev_queue_xmit_nit(self, frame, crate::raw_sock::tx_protocol(frame), None);
         let result = driver.try_xmit_copy(q, frame, meta, charge);
@@ -3340,6 +3414,7 @@ impl NetIfaceSnapshot {
             frame,
             meta,
             priority: info.priority,
+            edt_ns: info.edt_ns,
             protocol,
             origin: origin.weak(),
         };
@@ -3352,7 +3427,8 @@ impl NetIfaceSnapshot {
             crate::txq::QdiscKind::Pfifo => txq.qdisc_limit() >= 1 && txq.qdisc_len() == 0,
             // `fq_codel` has no `TCQ_F_CAN_BYPASS`: every frame is
             // classified into a flow and timestamped at enqueue.
-            crate::txq::QdiscKind::FqCodel => false,
+            // `fq` likewise: a bypassed frame would escape its EDT.
+            crate::txq::QdiscKind::FqCodel | crate::txq::QdiscKind::Fq => false,
             _ => txq.nolock_qdisc_is_empty(),
         };
         if can_bypass && txq.qdisc_run_begin() {
@@ -3593,6 +3669,7 @@ impl NetIfaceSnapshot {
             frame,
             meta,
             priority,
+            edt_ns,
             protocol,
             origin,
         } = skb;
@@ -3613,6 +3690,7 @@ impl NetIfaceSnapshot {
                     frame,
                     meta,
                     priority,
+                    edt_ns,
                     protocol,
                     origin,
                 }))

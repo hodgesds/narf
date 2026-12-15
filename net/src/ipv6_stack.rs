@@ -909,6 +909,7 @@ fn emit_udp6(
     let info = crate::iface::TxSkbInfo {
         priority,
         rx_queue: None,
+        edt_ns: 0,
     };
     if IPV6_HDR_LEN + udp.len() <= mtu as usize {
         return xmit_ipv6_tstamped(
@@ -1173,6 +1174,7 @@ fn emit_icmp6_frame_prio(
         crate::iface::TxSkbInfo {
             priority,
             rx_queue: None,
+            edt_ns: 0,
         },
     )
     .map_err(|_| Icmp6SendError::DeviceFailure)

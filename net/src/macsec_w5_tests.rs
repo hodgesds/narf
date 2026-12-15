@@ -612,6 +612,7 @@ fn smoke_macsec_tx_keeps_priority_and_queue() -> TestResult {
             let info = crate::iface::TxSkbInfo {
                 priority: 6,
                 rx_queue: Some(1),
+                edt_ns: 0,
             };
             let ndev = crate::iface::lookup(&d.name).ok_or("dev")?;
             ndev.xmit_meta_info(&frame, crate::TxMeta::plain(), info)
