@@ -142,6 +142,7 @@ fn router(route: u64, upstream: u8, ports: Vec<Port>) -> Router {
         vendor: 0x8086,
         device: 2,
         version: 1,
+        identity: None,
         ports,
     }
 }

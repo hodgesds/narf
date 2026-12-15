@@ -267,7 +267,9 @@ pub fn retimer_attrs(
 // the directories directly under `/sys/bus/thunderbolt/devices/`
 // (the path bolt matches on); parenting them under the NHI PCI
 // function with bus symlinks, uevents, `boot_acl`/`key`/`tb_nvm`
-// writes and DROM identity attrs are the remainder (#3749).
+// writes are the remainder (#3749); DROM identity attrs publish
+// when `Router::identity` is present (`drom::parse`), and the DROM
+// read transport that fills it is the remaining piece.
 //
 // `publish_domain` is called by the CM loop after every reconcile
 // pass with the live topology snapshot: it is idempotent, adds
@@ -330,6 +332,20 @@ pub fn publish_domain(domain: &Domain) {
         const_attr(&node, "device", format!("0x{:x}\n", router.device));
         if let Some(generation) = router.generation() {
             const_attr(&node, "generation", format!("{generation}\n"));
+        }
+        // DROM identity attrs, published only when a DROM has
+        // actually been parsed for this router (drom::parse);
+        // omitted, never fabricated, otherwise.
+        if let Some(identity) = &router.identity {
+            if let Some(name) = &identity.vendor_name {
+                const_attr(&node, "vendor_name", format!("{name}\n"));
+            }
+            if let Some(name) = &identity.device_name {
+                const_attr(&node, "device_name", format!("{name}\n"));
+            }
+            if let Some(unique_id) = identity.unique_id() {
+                const_attr(&node, "unique_id", format!("{unique_id}\n"));
+            }
         }
         let route = router.route;
         kobject_add_attr(&node, "boot", move || {
@@ -543,6 +559,7 @@ mod tests {
             vendor: 0x8086,
             device: 0x15ee,
             version: 1,
+            identity: None,
             ports: Vec::new(),
         };
         publish_domain(&Domain {

@@ -56,6 +56,7 @@ fn fixture_domain(id: u32) -> Domain {
         vendor: 0x8086,
         device,
         version: 1,
+        identity: None,
         ports: Vec::new(),
     };
     Domain {

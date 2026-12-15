@@ -164,6 +164,7 @@ pub(crate) fn model() -> (Domain, Model) {
         vendor: 0x1022,
         device: 1,
         version: 1,
+        identity: None,
         ports: ports.clone(),
     };
     ports[1].kind = 0x200102;
@@ -174,6 +175,7 @@ pub(crate) fn model() -> (Domain, Model) {
         vendor: 0x8086,
         device: 2,
         version: 1,
+        identity: None,
         ports,
     };
     let mut m = Model::default();
@@ -346,6 +348,7 @@ pub(crate) fn pcie_model() -> (Domain, Model) {
         vendor: 0x1022,
         device: 1,
         version: 1,
+        identity: None,
         ports: alloc::vec![pcie_port(1, 1, 0), pcie_port(7, 0x100101, 32)],
     };
     let child = Router {
@@ -354,6 +357,7 @@ pub(crate) fn pcie_model() -> (Domain, Model) {
         vendor: 0x8086,
         device: 2,
         version: 1,
+        identity: None,
         ports: alloc::vec![pcie_port(1, 1, 0), pcie_port(7, 0x100102, 32)],
     };
     let mut m = Model::default();
@@ -615,6 +619,7 @@ fn pcie_chain_model(mid_pcie: bool) -> (Domain, Model) {
         vendor: 0x1022,
         device: 1,
         version: 1,
+        identity: None,
         ports: alloc::vec![pcie_port(1, 1, 0), pcie_port(7, 0x100101, 32)],
     };
     let mut mid_ports = alloc::vec![pcie_port(1, 1, 0), pcie_port(3, 1, 0)];
@@ -628,6 +633,7 @@ fn pcie_chain_model(mid_pcie: bool) -> (Domain, Model) {
         vendor: 0x8086,
         device: 2,
         version: 1,
+        identity: None,
         ports: mid_ports,
     };
     let leaf = Router {
@@ -636,6 +642,7 @@ fn pcie_chain_model(mid_pcie: bool) -> (Domain, Model) {
         vendor: 0x8086,
         device: 3,
         version: 1,
+        identity: None,
         ports: alloc::vec![pcie_port(1, 1, 0), pcie_port(7, 0x100102, 32)],
     };
     let mut m = Model::default();
@@ -1157,6 +1164,7 @@ fn two_link_model() -> (Domain, Model) {
         vendor: 0x8086,
         device: 2,
         version: 1,
+        identity: None,
         ports,
     });
     m.put(0, 2, CfgSpace::Port, 4, 64 << 20);
