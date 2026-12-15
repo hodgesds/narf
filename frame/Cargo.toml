@@ -233,6 +233,7 @@ cgroup-cpu    = ["cgroup", "narf-filesystem/cgroup-cpu"]
 cgroup-cpuset = ["cgroup", "narf-filesystem/cgroup-cpuset"]
 cgroup-io     = ["cgroup", "narf-filesystem/cgroup-io"]
 cgroup-psi    = ["cgroup", "narf-filesystem/cgroup-psi"]
+cgroup-psi-default-disabled = ["cgroup-psi", "narf-filesystem/cgroup-psi-default-disabled"]
 cgroup-hugetlb = ["cgroup", "narf-filesystem/cgroup-hugetlb"]
 
 cgroup-all = [
