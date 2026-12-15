@@ -45,6 +45,31 @@ env:
   # relay it live so a long guest run has visible forward progress in Actions.
   XTASK_QEMU_SERIAL_TEE: "1"
 
+# ── Test tiers (trackers #3794/#3806) ─────────────────────────────
+# Daniel, 2026-12-14: "sometimes the jobs time out and we may not
+# need full tests". The tier is decided by the event, and the
+# `compute affected` job writes it to the run summary with every
+# gate named RUN or SKIPPED — a skipped gate is not a pass, and
+# the summary says so in those words so the watch never flips a
+# PR ready on a gate that did not execute.
+#   pull_request      lint (fmt + clippy) + affected kernel-test
+#                     groups + affected boot-smoke arch(es) + the
+#                     affected musl/net/feature jobs. musl
+#                     linux-compat is excluded (31/31 timeouts in
+#                     the #3806 sample); KASAN/stress/task87 skip.
+#   push (main)       full matrix on the latest tip only: a newer
+#                     push cancels the stale running main run
+#                     (concurrency above), so main never spends
+#                     runners judging a superseded tip.
+#   schedule/manual   full matrix + stress-ng KASAN + task87 repro
+#                     + musl linux-compat (nightly tier).
+# A `ci-full` label forces the full matrix on a PR. Kernel-test
+# fan-out (L1(b)/L2): `kernel-test-build` builds the kernel-test
+# image once per arch, `kernel-test-groups` boots one matrix job
+# per group from `cargo narf ci kernel-test-groups` with
+# `--prebuilt`, and `kernel-test-aggregate` keeps the historical
+# `kernel-test (<arch>)` check name as the single verdict.
+#
 # Job timeouts right-sized 2026-12-14 from measured durations (100 completed
 # runs / 1,782 jobs, #3806): jobs with no timeout-minutes defaulted to 360m
 # even though changes (med 1.9m, p90 2.5m, max 2.8m), fmt (0.9/1.0/1.1m),
@@ -58,9 +83,12 @@ env:
 # disk-full fix (#3745) lands and durations drop. build-module 30->20m
 # (p90 ~7m, max 7.3m), musl-build 45->40m (p90 21.4m, max 22.9m) and
 # net-smoke 45->40m (p90 27.6m, max 28.5m) keep cold-cache slack.
-# Deliberately unchanged: kernel-test 90m (cap already hit 15/44 x86_64
-# legs -- tightening would cancel healthy legs), kernel-test-gpu 75m
-# (build-bound, max 62.6m), musl-demo 30m (linux-compat tiering is the
+# Kernel-test fan-out caps (L2): build 60m/arch (aarch64 build
+# measured ~43m), group 40m (longest group guest ~15m + download
+# and fixture staging), aggregate 75m (only the phase-2 divergence
+# path builds), config shards 90m (unchanged cap; three feature
+# variants still build there), kernel-test-gpu 45m on the shared
+# artifact (was 75m build-bound). musl-demo 30m (linux-compat tiering is the
 # fix, not a shorter cap), task87-repro 75m and stress-ng-kasan 90m
 # (nightly-only, non-blocking, no executed sample to size from).
 jobs:
@@ -109,6 +137,7 @@ jobs:
       run_net_smoke: ${{ steps.affected.outputs.run_net_smoke }}
       run_feature_matrix: ${{ steps.affected.outputs.run_feature_matrix }}
       subsystems: ${{ steps.affected.outputs.subsystems }}
+      kernel_test_groups: ${{ steps.groups.outputs.groups }}
     steps:
       - uses: actions/checkout@v5
         with:
@@ -137,6 +166,90 @@ jobs:
           # checkout would compare main with itself and force a full run.
           cargo narf ci affected --github --event "$CI_EVENT" \
             --base "${CI_BASE:-origin/main}" --head "$CI_HEAD" "${args[@]}"
+
+      # Fan-out L1(b): enumerate the kernel-test matrix groups here,
+      # where cargo-narf is already built, instead of paying a
+      # separate plan job wave. Fail loudly on malformed output
+      # (the musl-build silent-zero-jobs lesson): a full run must
+      # produce the 9 fixed groups; an affected run may legitimately
+      # produce [] when every affected tag is GPU-excluded, and the
+      # tier summary below names that as skipped, not passed.
+      - name: Enumerate kernel-test groups
+        id: groups
+        env:
+          RUN_KERNEL_TEST: ${{ steps.affected.outputs.run_kernel_test }}
+          SUBSYSTEMS: ${{ steps.affected.outputs.subsystems }}
+        run: |
+          set -euo pipefail
+          if [ "$RUN_KERNEL_TEST" != "true" ]; then
+            echo "groups=[]" >> "$GITHUB_OUTPUT"
+            echo "kernel-test groups: SKIPPED (run_kernel_test=false; not a pass)"
+            exit 0
+          fi
+          groups="$(cargo narf ci kernel-test-groups \
+            --subsystems "$SUBSYSTEMS" --exclude-subsystem drivers/gpu)"
+          python3 -c 'import json, sys; g = json.loads(sys.argv[1]); assert isinstance(g, list) and all(isinstance(x, dict) and {"label", "slug", "subsystems", "exclude"} <= set(x) for x in g), "malformed kernel-test group list"; assert g or sys.argv[2], "full kernel-test run enumerated zero groups"' "$groups" "$SUBSYSTEMS"
+          echo "kernel-test groups: $groups"
+          echo "groups=$groups" >> "$GITHUB_OUTPUT"
+
+      # Tier summary: every gate named RUN or SKIPPED for this
+      # event, so a green run with skipped gates cannot be read as
+      # those gates passing (watch rule: skipped != passed).
+      - name: Tier summary (skipped is not passed)
+        if: always()
+        env:
+          CI_EVENT: ${{ github.event_name }}
+          FULL: ${{ steps.affected.outputs.full }}
+          DOCS_ONLY: ${{ steps.affected.outputs.docs_only }}
+          MODULE_ONLY: ${{ steps.affected.outputs.module_only }}
+          RUN_CLIPPY: ${{ steps.affected.outputs.run_clippy }}
+          RUN_BOOT_SMOKE: ${{ steps.affected.outputs.run_boot_smoke }}
+          RUN_KERNEL_TEST: ${{ steps.affected.outputs.run_kernel_test }}
+          RUN_GPU: ${{ steps.affected.outputs.run_gpu_tests }}
+          RUN_MUSL: ${{ steps.affected.outputs.run_musl_demo }}
+          RUN_NET: ${{ steps.affected.outputs.run_net_smoke }}
+          SUBSYSTEMS: ${{ steps.affected.outputs.subsystems }}
+          GROUPS: ${{ steps.groups.outputs.groups }}
+        run: |
+          set -uo pipefail
+          case "$CI_EVENT" in
+            pull_request) tier="PR (lint + affected kernel-test/boot-smoke)" ;;
+            push) tier="main (full matrix, latest tip only; stale main cancelled)" ;;
+            schedule) tier="nightly (full + KASAN/stress + musl linux-compat)" ;;
+            workflow_dispatch) tier="manual (full + KASAN/stress + musl linux-compat)" ;;
+            *) tier="$CI_EVENT" ;;
+          esac
+          gate() {
+            if [ "$2" = "true" ]; then echo "| $1 | RUN |"; else echo "| $1 | SKIPPED (not run — not a pass) |"; fi
+          }
+          {
+            echo "## CI tier: $tier"
+            echo ""
+            echo "full=$FULL docs_only=$DOCS_ONLY module_only=$MODULE_ONLY"
+            echo ""
+            echo "| gate | this run |"
+            echo "|---|---|"
+            echo "| cargo fmt --check | RUN |"
+            gate "clippy-kernel" "$RUN_CLIPPY"
+            gate "boot-smoke" "$RUN_BOOT_SMOKE"
+            gate "kernel-test" "$RUN_KERNEL_TEST"
+            gate "kernel-test (gpu)" "$RUN_GPU"
+            gate "musl-demo" "$RUN_MUSL"
+            gate "net-smoke" "$RUN_NET"
+            if [ "$CI_EVENT" = "schedule" ] || [ "$CI_EVENT" = "workflow_dispatch" ]; then
+              echo "| stress-ng KASAN + task87 repro | RUN (nightly tier) |"
+            else
+              echo "| stress-ng KASAN + task87 repro | SKIPPED (nightly tier only — not a pass) |"
+            fi
+            echo ""
+            echo "kernel-test subsystems: ${SUBSYSTEMS:-<full suite>}"
+            echo ""
+            echo "kernel-test groups: $GROUPS"
+            if [ "$RUN_KERNEL_TEST" = "true" ] && [ "$GROUPS" = "[]" ]; then
+              echo ""
+              echo "Primary kernel-test groups are SKIPPED: every affected tag is excluded to the GPU job. That is not a primary kernel-test pass."
+            fi
+          } >> "$GITHUB_STEP_SUMMARY"
 
   fmt:
     name: cargo fmt --check
@@ -379,12 +492,19 @@ jobs:
       - name: Fail if any lint gate failed
         run: |
           fail=0
+          {
+            echo "## Lint gate (fmt + clippy)"
+            echo ""
+            echo "| gate | result |"
+            echo "|---|---|"
+          } >> "$GITHUB_STEP_SUMMARY"
           for pair in "fmt:${{ needs.fmt.result }}" "clippy-kernel:${{ needs.clippy-kernel.result }}" "clippy-host:${{ needs.clippy-host.result }}"; do
             name="${pair%%:*}"
             result="${pair##*:}"
             case "$result" in
-              success|skipped) echo "$name: $result (ok)" ;;
-              *) echo "::error::lint gate: $name $result"; fail=1 ;;
+              success) echo "$name: success"; echo "| $name | PASSED (executed) |" >> "$GITHUB_STEP_SUMMARY" ;;
+              skipped) echo "$name: skipped (not a pass)"; echo "| $name | SKIPPED (not run — not a pass) |" >> "$GITHUB_STEP_SUMMARY" ;;
+              *) echo "::error::lint gate: $name $result"; echo "| $name | $result |" >> "$GITHUB_STEP_SUMMARY"; fail=1 ;;
             esac
           done
           exit "$fail"
@@ -984,28 +1104,25 @@ jobs:
           path: ${{ runner.temp }}/stress
           if-no-files-found: ignore
 
-  kernel-test:
-    name: kernel-test (${{ matrix.arch }})
+  # ── Kernel-test fan-out (L2, trackers #3794/#3806) ─────────────
+  # Build once per arch, boot groups in parallel, aggregate into
+  # the historical `kernel-test (<arch>)` check. The image still
+  # links the whole kernel; only execution is filtered, exactly as
+  # the serial --split job did. Groups come from
+  # `cargo narf ci kernel-test-groups` (compute-affected job):
+  # Mode A one job per affected tag (<=16), sharded above that,
+  # the 9-group fixed partition on full runs. GPU fixtures stay
+  # excluded here and run in kernel-test-gpu on the same artifact.
+  kernel-test-build:
+    name: kernel-test build / ${{ matrix.arch }}
     needs: [changes, lint-gate]
-    if: ${{ !cancelled() && needs.lint-gate.result == 'success' && needs.changes.outputs.run_kernel_test == 'true' }}
+    if: ${{ !cancelled() && needs.lint-gate.result == 'success' && (needs.changes.outputs.run_kernel_test == 'true' || needs.changes.outputs.run_gpu_tests == 'true') }}
     runs-on: ubuntu-latest
+    timeout-minutes: 60
     strategy:
       fail-fast: false
       matrix:
-        # The image still links the kernel; execution uses the affected
-        # subsystem filter on both architectures.
         arch: ${{ fromJSON(needs.changes.outputs.clippy_arches) }}
-    # The full in-kernel smoke suite runs under TCG (no KVM on GHA).
-    # The primary invocation uses `cargo narf test test --split`: one QEMU
-    # boot per subsystem group, each capped separately (see the primary
-    # step), plus the production boot + btrfs postflight once at the end.
-    # Secondary hardware/feature shards use --kernel-tests-only so they
-    # do not repeat that same postflight.
-    # Job cap grounded in measured durations: completed legs run 33-59 min
-    # (slowest observed 59m06s on run 46356649791) and four legs on runs
-    # 46538778670 / 46486167748 were cancelled at ~60m15s by the old 60-min
-    # cap. 90 min leaves ~30 min headroom over the slowest completion.
-    timeout-minutes: 90
     steps:
       - uses: actions/checkout@v5
 
@@ -1015,10 +1132,50 @@ jobs:
           components: rust-src llvm-tools-preview
 
       - name: Install host build deps
-        # Same set as the musl-demo build job: `cargo narf test test` builds the
-        # kernel-test image, which pulls the verification crate whose
-        # build.rs compiles the musl-demo smokes (needs musl-tools +
-        # linux-libc-dev). QEMU + OVMF boot the image.
+        # The kernel-test image pulls the verification crate, whose
+        # build.rs compiles the musl-demo smokes.
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            cpio mtools dosfstools e2fsprogs musl-tools linux-libc-dev
+
+      # Exactly the feature set `cargo narf test test --features
+      # cgroup-all,container` builds (the handler adds kernel-test,
+      # module-allow-unsigned and narf-modules/firmware-test), so
+      # group jobs boot the identical image the serial job built.
+      - name: Build kernel-test image (${{ matrix.arch }})
+        run: |
+          cargo narf build build --arch=${{ matrix.arch }} \
+            --features cgroup-all,container,kernel-test,module-allow-unsigned,narf-modules/firmware-test
+
+      - name: Upload kernel-test image
+        uses: actions/upload-artifact@v4
+        with:
+          name: kernel-test-image-${{ matrix.arch }}
+          path: target/${{ matrix.arch }}-unknown-none/release/narf-frame
+          if-no-files-found: error
+          retention-days: 1
+
+  kernel-test-groups:
+    name: kernel-test group / ${{ matrix.arch }} / ${{ matrix.group.label }}
+    needs: [changes, lint-gate, kernel-test-build]
+    if: ${{ !cancelled() && needs.lint-gate.result == 'success' && needs.kernel-test-build.result == 'success' && needs.changes.outputs.run_kernel_test == 'true' && needs.changes.outputs.kernel_test_groups != '[]' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    strategy:
+      fail-fast: false
+      matrix:
+        arch: ${{ fromJSON(needs.changes.outputs.clippy_arches) }}
+        group: ${{ fromJSON(needs.changes.outputs.kernel_test_groups) }}
+    steps:
+      - uses: actions/checkout@v5
+
+      - name: Set up Rust + shared compiler cache
+        uses: ./.github/actions/setup-rust-cache
+        with:
+          components: rust-src llvm-tools-preview
+
+      - name: Install host build deps
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
@@ -1028,68 +1185,274 @@ jobs:
             mtools \
             dosfstools \
             e2fsprogs \
+            btrfs-progs \
             ovmf \
             musl-tools \
             linux-libc-dev
 
-      # Ubuntu's QEMU 8.2 flakes the kernel-test suite on GHA ("QEMU exited
-      # None" — silent abort/timeout, no crash dump); build a newer one.
+      # Ubuntu's QEMU 8.2 flakes the kernel-test suite on GHA; build
+      # a newer one (same workaround as the serial job).
       - name: Set up newer QEMU (past the 8.2 instability)
         if: matrix.arch == 'x86_64'
         uses: ./.github/actions/setup-qemu
 
-      # Phase 1 boots the kernel-test image and FAILS the job if any
-      # smoke fails (the runner exit_kernel(1)s on failure; cargo narf test test
-      # gates on that status). Phase 2 boots real init and checks for
-      # panics. `cgroup-all` so every cgroup-v2 controller's smokes run.
-      # GHA's TCG QEMU is far slower than local KVM; bump the per-phase
-      # QEMU timeouts so a slow boot under load doesn't false-fail.
-      #
-      # When the change is scoped, `needs.changes.outputs.subsystems` is a
-      # comma list of the affected subsystems and only those run (the build
-      # still links the whole kernel; only the execution is filtered).
-      # Empty (a full run) executes every subsystem.
-      #
-      # `--exclude-subsystem drivers/gpu` is unconditional: the GPU
-      # fixtures run in the dedicated `kernel-test-gpu` job below, gated
-      # on `run_gpu_tests`. The exclusion composes with the affected
-      # filter (a GPU-scoped change runs its non-GPU subsystems here and
-      # the GPU group there), and the union of this job and the GPU job
-      # is the full suite — see the GPU job's comment.
-      #
-      # The hardware tests that need capabilities GHA's old TCG qemu64
-      # CPU lacks — x2APIC (the TLB-shootdown / IPI smokes) and the
-      # cache-topology CPUID leaf — detect their absence and Skip.
-      #
-      # `--split` contains hangs: the in-kernel harness runs tests as
-      # direct synchronous calls, so one hung smoke in a single boot
-      # burns the phase's whole 2400 s cap and every later test's result
-      # is lost with it. Split mode boots once per subsystem group (the
-      # affected list, or a fixed partition of the suite on full runs),
-      # each boot capped by XTASK_QEMU_GROUP_TIMEOUT_SECS: a hang costs
-      # its group one named timeout failure and the run continues.
-      # 900 s is ≈2.25× the slowest group's measured guest time (the
-      # btrfs subtree, ≈400 s on x86_64 TCG; slowest single test 307 s);
-      # see `kernel_test_group_timeout_secs` in build/cargo-narf.
-      - name: cargo narf test test --features cgroup-all,container
+      - name: Download kernel-test image
+        uses: actions/download-artifact@v4
+        with:
+          name: kernel-test-image-${{ matrix.arch }}
+          path: prebuilt
+
+      # One group, one verdict file for the aggregate. --split
+      # boots once per include entry, each capped by
+      # XTASK_QEMU_GROUP_TIMEOUT_SECS (900s, unchanged: the btrfs
+      # and wireless groups measure ~15 min guest). The empty-
+      # include core group boots once with only its exclude list.
+      # --kernel-tests-only: phase 2 lives in the aggregate.
+      - name: kernel-test group ${{ matrix.group.label }} (${{ matrix.arch }})
         env:
           XTASK_QEMU_TIMEOUT_SECS: "2400"
           XTASK_QEMU_GROUP_TIMEOUT_SECS: "900"
           XTASK_BOOT_SMOKE_TIMEOUT_SECS: "1200"
+          GROUP_LABEL: ${{ matrix.group.label }}
+          GROUP_SUBSYSTEMS: ${{ matrix.group.subsystems }}
+          GROUP_EXCLUDE: ${{ matrix.group.exclude }}
+          GROUP_ARCH: ${{ matrix.arch }}
         run: |
-          # `container` matches run_ci_locally.sh, which has carried it (and
-          # the reason) since the namespace tests landed: cgroup-all alone
-          # leaves every `container`-gated path compiled-but-unregistered, so
-          # the user/PID-namespace tests assert against code that is not in
-          # the image. The two gates had drifted, which is why
-          # `smoke_abi_caps_*` passed locally and failed here.
-          SUBS="${{ needs.changes.outputs.subsystems }}"
-          if [ -n "$SUBS" ]; then
-            echo "kernel-test: affected-subsystem filter = $SUBS"
-            cargo narf test test --arch=${{ matrix.arch }} --features cgroup-all,container --split --subsystem "$SUBS" --exclude-subsystem drivers/gpu
-          else
-            cargo narf test test --arch=${{ matrix.arch }} --features cgroup-all,container --split --exclude-subsystem drivers/gpu
+          set -uo pipefail
+          mkdir -p result
+          args=(--arch="$GROUP_ARCH" --features cgroup-all,container
+            --kernel-tests-only
+            --prebuilt "$GITHUB_WORKSPACE/prebuilt/narf-frame"
+            --exclude-subsystem "$GROUP_EXCLUDE")
+          if [ -n "$GROUP_SUBSYSTEMS" ]; then
+            args+=(--split --subsystem "$GROUP_SUBSYSTEMS")
           fi
+          echo "kernel-test group $GROUP_LABEL ($GROUP_ARCH): subsystems=${GROUP_SUBSYSTEMS:-<all>} exclude=$GROUP_EXCLUDE"
+          cargo narf test test "${args[@]}" 2>&1 | tee result/group.log
+          rc=${PIPESTATUS[0]}
+          python3 - "$GROUP_ARCH" "$GROUP_LABEL" "$rc" <<'PYEOF'
+          import json, re, sys
+          arch, label, rc = sys.argv[1], sys.argv[2], int(sys.argv[3])
+          log = open("result/group.log", errors="replace").read()
+          m = None
+          for m in re.finditer(r"── summary: (\d+) pass, (\d+) fail, (\d+) skip", log):
+              pass
+          counts = [int(m.group(i)) for i in (1, 2, 3)] if m else [None, None, None]
+          failing = []
+          lines = log.splitlines()
+          for i, line in enumerate(lines):
+              if "── failing tests ──" in line:
+                  failing = [l.strip() for l in lines[i + 1:i + 33] if l.strip()]
+          json.dump({"arch": arch, "label": label, "rc": rc,
+                     "pass": counts[0], "fail": counts[1], "skip": counts[2],
+                     "failing": failing}, open("result/result.json", "w"))
+          PYEOF
+          # The btrfs postflight runs in the aggregate on the image
+          # this group wrote; other groups upload no image.
+          case "$GROUP_LABEL:$GROUP_SUBSYSTEMS" in
+            *btrfs*)
+              if [ -f target/narf-nvme-btrfs-kernel-test.img ]; then
+                cp target/narf-nvme-btrfs-kernel-test.img result/
+              fi
+              ;;
+          esac
+          exit "$rc"
+
+      - name: Upload group result
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: kernel-test-result-${{ matrix.arch }}-${{ matrix.group.slug }}
+          path: result
+          if-no-files-found: error
+          retention-days: 1
+
+  # Single verdict under the historical check name. Sums the group
+  # results (a missing group result is a failure, never a pass),
+  # runs the btrfs postflight on the uploaded image, and preserves
+  # phase 2 on the divergence where kernel-test runs but the
+  # standalone boot-smoke job does not (module-only and
+  # verification-only changes): there the aggregate boots the
+  # production image itself. When boot-smoke does run, phase 2 is
+  # named SKIPPED here rather than silently dropped.
+  kernel-test-aggregate:
+    name: kernel-test (${{ matrix.arch }})
+    needs: [changes, lint-gate, kernel-test-build, kernel-test-groups]
+    if: ${{ always() && !cancelled() && needs.lint-gate.result == 'success' && needs.changes.outputs.run_kernel_test == 'true' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 75
+    strategy:
+      fail-fast: false
+      matrix:
+        arch: ${{ fromJSON(needs.changes.outputs.clippy_arches) }}
+    steps:
+      - uses: actions/checkout@v5
+
+      - name: Set up Rust + shared compiler cache
+        uses: ./.github/actions/setup-rust-cache
+        with:
+          components: rust-src llvm-tools-preview
+
+      - name: Install host build deps
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            qemu-system-x86 \
+            qemu-system-arm \
+            cpio \
+            mtools \
+            dosfstools \
+            e2fsprogs \
+            btrfs-progs \
+            ovmf \
+            musl-tools \
+            linux-libc-dev
+
+      - name: Set up newer QEMU (past the 8.2 instability)
+        if: matrix.arch == 'x86_64'
+        uses: ./.github/actions/setup-qemu
+
+      - name: Download group results
+        if: needs.changes.outputs.kernel_test_groups != '[]'
+        # A missing artifact set is reported by the aggregate as
+        # missing groups (a failure), not hidden by this step.
+        continue-on-error: true
+        uses: actions/download-artifact@v4
+        with:
+          pattern: kernel-test-result-${{ matrix.arch }}-*
+          path: results
+
+      - name: Aggregate group verdicts (skipped is not passed)
+        env:
+          GROUPS_JSON: ${{ needs.changes.outputs.kernel_test_groups }}
+          BUILD_RESULT: ${{ needs.kernel-test-build.result }}
+          GROUPS_RESULT: ${{ needs.kernel-test-groups.result }}
+          AGG_ARCH: ${{ matrix.arch }}
+        run: |
+          set -uo pipefail
+          python3 - <<'PYEOF'
+          import glob, json, os, sys
+          expected = len(json.loads(os.environ["GROUPS_JSON"]))
+          results = []
+          for path in sorted(glob.glob("results/**/result.json", recursive=True)):
+              results.append(json.load(open(path)))
+          lines = [f"## kernel-test ({os.environ['AGG_ARCH']}) aggregate", ""]
+          verdict = "pass"
+          if os.environ["BUILD_RESULT"] != "success":
+              verdict = "fail"
+              lines.append(f"kernel-test build: {os.environ['BUILD_RESULT']} — groups did not execute; not a pass.")
+          if expected == 0:
+              lines.append("Primary kernel-test groups: SKIPPED (every affected tag is excluded to the GPU job — not a primary pass).")
+          if len(results) != expected:
+              verdict = "fail"
+              lines.append(f"Group results: {len(results)} of {expected} expected — a missing group is a failure, not a pass.")
+          total = [0, 0, 0]
+          failing = []
+          for r in sorted(results, key=lambda r: r["label"]):
+              if r["rc"] != 0 or r["pass"] is None:
+                  verdict = "fail"
+              for i, key in enumerate(("pass", "fail", "skip")):
+                  total[i] += r[key] or 0
+              failing.extend(r.get("failing", []))
+              lines.append(f"- {r['label']}: rc={r['rc']} {r['pass']} pass, {r['fail']} fail, {r['skip']} skip")
+          if expected:
+              lines.append("")
+              lines.append(f"── summary: {total[0]} pass, {total[1]} fail, {total[2]} skip ──")
+          if failing:
+              lines.append("")
+              lines.append("── failing tests ──")
+              lines.extend(f" {f}" for f in failing[:32])
+          lines.append("")
+          lines.append(f"Aggregate verdict: {verdict.upper()}")
+          open(os.environ["GITHUB_STEP_SUMMARY"], "a").write("\n".join(lines) + "\n")
+          print("\n".join(lines))
+          open("aggregate-verdict.txt", "w").write(verdict + "\n")
+          PYEOF
+
+      - name: Phase 2 production boot (boot-smoke job skipped this run)
+        if: needs.changes.outputs.run_boot_smoke != 'true'
+        env:
+          XTASK_BOOT_SMOKE_TIMEOUT_SECS: "1200"
+        run: |
+          echo "phase 2: RUN in aggregate (standalone boot-smoke SKIPPED this run; kernel-test ran without it)"
+          cargo narf test boot-smoke --arch=${{ matrix.arch }} --features cgroup-all,container
+
+      - name: Phase 2 production boot (covered by boot-smoke job)
+        if: always() && needs.changes.outputs.run_boot_smoke == 'true'
+        run: |
+          echo "phase 2 in aggregate: SKIPPED (standalone boot-smoke job RUNs this run; not a duplicate pass)" | tee -a "$GITHUB_STEP_SUMMARY"
+
+      - name: Btrfs write-interop postflight
+        if: always()
+        run: |
+          set -uo pipefail
+          ran=0
+          for img in $(find results -name 'narf-nvme-btrfs-kernel-test.img' 2>/dev/null) target/narf-nvme-btrfs.img; do
+            if [ -f "$img" ]; then
+              echo "btrfs postflight: RUN on $img"
+              cargo narf ci btrfs-postflight --image "$img"
+              ran=1
+            fi
+          done
+          if [ "$ran" = "0" ]; then
+            echo "btrfs postflight: SKIPPED (no btrfs group image this run — not a pass)" | tee -a "$GITHUB_STEP_SUMMARY"
+          fi
+
+      - name: Aggregate verdict
+        if: always()
+        run: |
+          verdict="$(cat aggregate-verdict.txt)"
+          echo "kernel-test (${{ matrix.arch }}) aggregate verdict: $verdict"
+          [ "$verdict" = "pass" ]
+
+  # Secondary hardware/feature shards that used to ride inside the
+  # serial kernel-test job. Same-feature guards boot the shared
+  # prebuilt image; the apic-gapped, native-ring and user-mode
+  # shards keep building their own feature variants, exactly as
+  # before. Its own check name: a shard failure is not hidden
+  # inside the aggregate, and the aggregate does not claim it.
+  kernel-test-shards:
+    name: kernel-test (config shards) / ${{ matrix.arch }}
+    needs: [changes, lint-gate, kernel-test-build]
+    if: ${{ !cancelled() && needs.lint-gate.result == 'success' && needs.kernel-test-build.result == 'success' && needs.changes.outputs.run_kernel_test == 'true' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix:
+        arch: ${{ fromJSON(needs.changes.outputs.clippy_arches) }}
+    steps:
+      - uses: actions/checkout@v5
+
+      - name: Set up Rust + shared compiler cache
+        uses: ./.github/actions/setup-rust-cache
+        with:
+          components: rust-src llvm-tools-preview
+
+      - name: Install host build deps
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            qemu-system-x86 \
+            qemu-system-arm \
+            cpio \
+            mtools \
+            dosfstools \
+            e2fsprogs \
+            btrfs-progs \
+            ovmf \
+            musl-tools \
+            linux-libc-dev
+
+      - name: Set up newer QEMU (past the 8.2 instability)
+        if: matrix.arch == 'x86_64'
+        uses: ./.github/actions/setup-qemu
+
+      - name: Download kernel-test image
+        uses: actions/download-artifact@v4
+        with:
+          name: kernel-test-image-${{ matrix.arch }}
+          path: prebuilt
 
       # QEMU's `virt` machine carries virtio-mmio transports in its DTB but
       # leaves them empty, and every standard flavour presents virtio over
@@ -1111,7 +1474,8 @@ jobs:
           NARF_QEMU_EXTRA: "-device virtio-rng-device -global virtio-mmio.force-legacy=false"
         run: |
           cargo narf test test --arch=aarch64 --features cgroup-all,container \
-            --subsystem verification --kernel-tests-only
+            --subsystem verification --kernel-tests-only \
+            --prebuilt "$GITHUB_WORKSPACE/prebuilt/narf-frame"
 
       # Large-memory arm. Everything about frame placement — the bootstrap
       # arena carve-out, the buddy's per-zone reservation, KASLR's physical
@@ -1135,7 +1499,8 @@ jobs:
           NARF_QEMU_MEM_MB: "8192"
         run: |
           cargo narf test test --arch=${{ matrix.arch }} --features cgroup-all,container \
-            --subsystem memory,memory/kaslr --kernel-tests-only
+            --subsystem memory,memory/kaslr --kernel-tests-only \
+            --prebuilt "$GITHUB_WORKSPACE/prebuilt/narf-frame"
 
       # Same shape, same reason, x86_64 side: the xAPIC fallback (no x2APIC)
       # is the path real Renoir/Phoenix firmware puts us on when it refuses
@@ -1169,7 +1534,8 @@ jobs:
           NARF_QEMU_SMP: "4"
         run: |
           cargo narf test test --arch=x86_64 --features cgroup-all,container \
-            --subsystem interrupts --kernel-tests-only
+            --subsystem interrupts --kernel-tests-only \
+            --prebuilt "$GITHUB_WORKSPACE/prebuilt/narf-frame"
 
       # APIC-ID-gapped topology. QEMU numbers APIC IDs per socket from a
       # power-of-two boundary, so `sockets=2,cores=3` gives APIC IDs
@@ -1209,7 +1575,8 @@ jobs:
           XTASK_QEMU_SECOND_NIC: "1"
         run: |
           cargo narf test test --arch=x86_64 --features cgroup-all,container \
-            --subsystem drivers/net/e1000 --kernel-tests-only
+            --subsystem drivers/net/e1000 --kernel-tests-only \
+            --prebuilt "$GITHUB_WORKSPACE/prebuilt/narf-frame"
 
       # Skipped on a module-only diff: that run is narrowed to the
       # `modules/e2e` fixtures, and the kernel these subsystems test is
@@ -1255,6 +1622,7 @@ jobs:
           cargo narf test test --arch=${{ matrix.arch }} --features user-mode-e2e \
             --subsystem verification,userspace --kernel-tests-only
 
+
   # ── GPU kernel tests, split out of the primary kernel-test job ──────
   # The `drivers/gpu` fixtures (DCN / VCN / navi register-model suites,
   # ~2300 tests — about a sixth of the suite) intermittently hang under
@@ -1273,12 +1641,12 @@ jobs:
   # full is deliberate: `.github/` and `build/cargo-narf/` are infra paths,
   # so a change to this split itself exercises this job.
   #
-  # `--kernel-tests-only`: the primary job already ran the production
-  # boot + postflight for this architecture.
+  # `--kernel-tests-only`: phase 2 + postflight live in the
+  # kernel-test aggregate / standalone boot-smoke job.
   kernel-test-gpu:
     name: kernel-test (gpu) / ${{ matrix.arch }}
-    needs: [changes, lint-gate]
-    if: ${{ !cancelled() && needs.lint-gate.result == 'success' && needs.changes.outputs.run_gpu_tests == 'true' }}
+    needs: [changes, lint-gate, kernel-test-build]
+    if: ${{ !cancelled() && needs.lint-gate.result == 'success' && needs.kernel-test-build.result == 'success' && needs.changes.outputs.run_gpu_tests == 'true' }}
     runs-on: ubuntu-latest
     strategy:
       fail-fast: false
@@ -1290,14 +1658,12 @@ jobs:
     # time — 1200s per boot still carries real headroom while halving
     # the worst-case cost of a #879 hang versus the primary job's
     # 2400s cap.
-    # timeout-minutes is the second backstop (build + boot + slack).
-    # Measured 2026-11-08: the kernel build alone takes ~39 min
-    # (x86_64) to ~43 min (aarch64) on GHA, so 45 min killed a
-    # healthy, passing x86_64 run mid-suite (#1751). 75 min covers
-    # the ~39-43 min build + ~15 min suite + ~17 min slack. No
-    # split: the suite is a single build-bound invocation, so
-    # splitting would not remove the build cost from either shard.
-    timeout-minutes: 75
+    # timeout-minutes is the second backstop (download + fixture
+    # staging + boot + slack). The build is no longer paid here:
+    # this job boots the shared kernel-test-build artifact with
+    # --prebuilt (fan-out L3), so 45 min covers the ~15 min suite
+    # plus staging/download slack. No split: one subsystem group.
+    timeout-minutes: 45
     steps:
       - uses: actions/checkout@v5
 
@@ -1328,12 +1694,19 @@ jobs:
         if: matrix.arch == 'x86_64'
         uses: ./.github/actions/setup-qemu
 
+      - name: Download kernel-test image
+        uses: actions/download-artifact@v4
+        with:
+          name: kernel-test-image-${{ matrix.arch }}
+          path: prebuilt
+
       - name: cargo narf test test — GPU fixtures only
         env:
           XTASK_QEMU_TIMEOUT_SECS: "1200"
         run: |
           cargo narf test test --arch=${{ matrix.arch }} --features cgroup-all,container \
-            --subsystem drivers/gpu --kernel-tests-only
+            --subsystem drivers/gpu --kernel-tests-only \
+            --prebuilt "$GITHUB_WORKSPACE/prebuilt/narf-frame"
 
   feature-matrix:
     name: feature-check / ${{ matrix.features }}
