@@ -6571,6 +6571,8 @@ mod board_profile_tests {
 fn config_module_manifest(selection: &configs::ModuleSelection, root: &Path) -> Result<PathBuf> {
     let relative = match (selection.group, selection.key) {
         ("accel", "intel_npu") => "accel/Cargo.toml".to_string(),
+        ("bluetooth", "btintel_pcie") => "drivers/bluetooth/btintel-pcie/Cargo.toml".to_string(),
+        ("bluetooth", "btusb") => "drivers/bluetooth/btusb/Cargo.toml".to_string(),
         ("net", key) => format!("drivers/net/{key}/Cargo.toml"),
         ("storage", "nvme") => "drivers/nvme/Cargo.toml".to_string(),
         ("storage", key) => format!("drivers/storage/{key}/Cargo.toml"),
@@ -6637,6 +6639,13 @@ fn composition_plan(args: &BuildArgs, root: &Path) -> Result<composition::Plan> 
     )?;
     if args.arch != Arch::X86_64 && plan.modules().any(|module| module.package == "narf-accel") {
         bail!("the loadable Intel NPU driver requires --arch x86_64");
+    }
+    if args.arch != Arch::X86_64
+        && plan
+            .modules()
+            .any(|module| module.package == "narf-drivers-bluetooth-btintel-pcie")
+    {
+        bail!("the loadable btintel_pcie driver requires --arch x86_64");
     }
     Ok(plan)
 }
@@ -6757,6 +6766,10 @@ mod config_module_tests {
                 }
                 ("accel", "intel_npu") => "accel/Cargo.toml".to_string(),
                 ("wireless", key) => format!("drivers/wireless/{key}/Cargo.toml"),
+                ("bluetooth", "btintel_pcie") => {
+                    "drivers/bluetooth/btintel-pcie/Cargo.toml".to_string()
+                }
+                ("bluetooth", "btusb") => "drivers/bluetooth/btusb/Cargo.toml".to_string(),
                 _ => unreachable!("unmapped MODULE_CRATES entry"),
             });
             assert_eq!(manifest, expected, "key {key:?} maps to its crate manifest");

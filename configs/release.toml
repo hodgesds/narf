@@ -1,10 +1,12 @@
 # The x86_64 release EFI build selects this preset with --config release.
 # Keys set to "m" build an ABI-stamped module and stage it for autoload.
 # Unspecified keys default to "y" and build into the kernel.
-# The release composition also autoloads Realtek, ixgbe and Intel PCIe
-# Bluetooth modules. thinkpad_led = "m" stages the ThinkPad LED .ko
-# through the preset (it was an explicit keyless module crate before
-# [drivers.platform] landed) and suppresses the built-in initcall.
+# The release composition also autoloads Realtek and ixgbe modules.
+# thinkpad_led = "m" and btintel_pcie = "m" below stage those .ko
+# through the preset (thinkpad_led was an explicit keyless module
+# crate before [drivers.platform] landed; btintel_pcie was a
+# packaging composition component before [drivers.bluetooth]) and
+# suppress their built-in registrations.
 # The release kernel's Realtek feature selection retains built-in support
 # for older devices outside the RTL8125 and RTL8127 module matches, and its
 # ixgbe selection keeps X550/X550EM/E610 built in (the ixgbe module binds
@@ -36,3 +38,6 @@ iwlwifi = "y"
 mt76 = "y"
 rtl = "y"
 rtw = "y"
+[drivers.bluetooth]
+btintel_pcie = "m"
+btusb = "y"
