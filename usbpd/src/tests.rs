@@ -976,8 +976,11 @@ fn dp_driver_at_status_update() -> Option<crate::vdm::DpAltModeDriver> {
     let mut svids = ack(SVID_PD, VdmCommand::DiscoverSvids);
     svids.push((SVID_DISPLAYPORT as u32) << 16);
     let _ = drv.feed_response(&svids);
-    // Capability UFP_D (1), signalling HBR3 (1<<2), UFP_D pins C|D.
-    let caps: u32 = 1 | (1 << 2) | (((1u32 << 2) | (1u32 << 3)) << 16);
+    // Capability UFP_D (1), signalling HBR3 (1<<2), receptacle
+    // (1<<6), UFP_D pins C|D. Without the receptacle bit the
+    // plug-aware pin macros (Linux DP_CAP_PIN_ASSIGN_UFP_D) read
+    // the DFP_D field instead and the caps look pinless.
+    let caps: u32 = 1 | (1 << 2) | (1 << 6) | (((1u32 << 2) | (1u32 << 3)) << 16);
     let mut modes = ack(SVID_DISPLAYPORT, VdmCommand::DiscoverModes);
     modes.push(caps);
     match drv.feed_response(&modes) {

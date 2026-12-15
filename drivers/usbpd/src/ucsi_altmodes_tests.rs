@@ -491,7 +491,10 @@ fn ucsi_no_override(ppm: &FakePpm, mux: &Mux) -> Result<(), &'static str> {
     {
         return Err("refused Configure: mux not restored or PPM reached");
     }
-    if store(&p, None, "active", b"no") != Some(false) || !p.is_active() || !ppm.take().is_empty() {
+    // Without mode control the partner mode's `active` is read-only
+    // (Linux typec_altmode_attr_is_visible: 0444), so the store is
+    // refused before any Exit reaches the PPM.
+    if store(&p, None, "active", b"no").is_some() || !p.is_active() || !ppm.take().is_empty() {
         return Err("Exit accepted without override");
     }
     let _ = run_queued();

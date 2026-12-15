@@ -757,8 +757,10 @@ pub(crate) mod tests {
         if alt.state() != AltModeState::DiscoveringModes {
             return TestResult::Fail("SVIDs ACK didn't advance to DiscoveringModes");
         }
-        // Modes ACK: UFP_D sink advertising pins C|D, HBR3.
-        let caps_vdo = 0x1 | (0x1u32 << 2) | (((1u32 << 2) | (1u32 << 3)) << 16);
+        // Modes ACK: UFP_D sink (receptacle) advertising pins C|D,
+        // HBR3. The receptacle bit matters: without it the
+        // plug-aware pin macros read the DFP_D field.
+        let caps_vdo = 0x1 | (0x1u32 << 2) | (0x1u32 << 6) | (((1u32 << 2) | (1u32 << 3)) << 16);
         let modes_ack = alloc::vec![
             VdmHeader::structured(
                 SVID_DISPLAYPORT,

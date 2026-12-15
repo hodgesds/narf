@@ -75,7 +75,8 @@ impl Transport for Pdos {
         }
         let partner = ((command >> 23) & 1) as usize;
         let offset = ((command >> 24) & 0xff) as usize;
-        let num = ((command >> 32) & 0xff) as usize + 1;
+        // NUM_PDOS is bits 33:32; bit 34 is SRC_PDOS, decoded below.
+        let num = ((command >> 32) & 0x3) as usize + 1;
         let source = ((command >> 34) & 1) as usize;
         match &self.lists[partner][source] {
             None => self.cci = COMPLETE | ERROR,
