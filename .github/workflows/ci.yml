@@ -195,14 +195,15 @@ jobs:
   # entry) would ship silently until a human built one locally. This job
   # builds all eight `.ko` outputs on both kernel arches and fails if
   # any build — or the `nm -u` KSYMTAB gate inside `build-module` — fails.
-  # The same applies to the twenty dual-build crates with real
+  # The same applies to the twenty-one dual-build crates with real
   # `.ko` datapaths outside wifi (aqc1xx, atheros, e1000, forcedeth, i40e, igb,
-  # igc, ixgbe, realtek, rtl8139, tg3, vmxnet3, CP210x, FTDI, CH341, PL2303,
-  # USB mass storage, NVMe, virtio-blk, System76 keyboard backlight), built
+  # igc, ixgbe, mlx5, realtek, rtl8139, tg3, vmxnet3, CP210x, FTDI, CH341,
+  # PL2303, USB mass storage, NVMe, virtio-blk, System76 keyboard
+  # backlight), built
   # by the second step below (issue #2860).
   #
   # Gated on the lint gate like every other test job, and skipped on a
-  # docs-only diff (`docs_only`): twenty-eight `.ko` builds per arch is the
+  # docs-only diff (`docs_only`): twenty-nine `.ko` builds per arch is the
   # most expensive unconditional work in the workflow, and a
   # documentation change cannot break it. The job builds `.ko` outputs
   # only; it uploads no artifacts.
@@ -253,9 +254,8 @@ jobs:
 
       # The twenty-one dual-build crates with real `.ko` datapaths
       # outside wifi (issue #2860): aqc1xx + atheros + e1000 + forcedeth + i40e +
-      # igb + igc + ixgbe + realtek + rtl8139 + tg3 + vmxnet3 (net), CP210x + FTDI +
-      # CH341 + PL2303 + USB mass storage (usb), UVC webcams (video), NVMe and
-      # virtio-blk
+      # igb + igc + ixgbe + mlx5 + realtek + rtl8139 + tg3 + vmxnet3 (net),
+      # CP210x + FTDI + CH341 + PL2303 + USB mass storage (usb), NVMe and virtio-blk
       # (storage), System76 keyboard backlight (platform). Same
       # invocation as the wifi step; the `nm -u` KSYMTAB gate inside
       # `build-module` is crate-agnostic (it reads the allowed set from
@@ -273,6 +273,7 @@ jobs:
             narf-drivers-net-igb \
             narf-drivers-net-igc \
             narf-drivers-net-ixgbe \
+            narf-drivers-net-mlx5 \
             narf-drivers-net-realtek \
             narf-drivers-net-rtl8139 \
             narf-drivers-net-tg3 \

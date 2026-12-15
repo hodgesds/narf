@@ -3495,7 +3495,8 @@ const FORCEDETH_MODULE_MATCHES: [(u16, u16, &str); 40] = {
 
 // The physical packet paths are exercised by the driver crates' host KABI
 // models. QEMU does not emulate these NICs (RTL8125/RTL8127, ConnectX-3,
-// nForce, atl1c, Tigon3) and the test VM carries no RTL8139: this test instead loads
+// ConnectX-4/5/6, nForce, atl1c, Tigon3) and the test VM carries no RTL8139: this
+// test instead loads
 // the actual ET_REL artifacts, resolves their imports, invokes probe
 // rejection and unloads.
 fn e2e_wired_module_images() -> TestResult {
@@ -3524,6 +3525,18 @@ fn e2e_wired_module_images() -> TestResult {
             &[
                 (0x15b3, 0x1003, "mlx4-connectx3"),
                 (0x15b3, 0x1007, "mlx4-connectx3-pro"),
+            ][..],
+        ),
+        // The mlx5 PF rows of Linux `mlx5_core_pci_table` (no VFs).
+        (
+            "mlx5",
+            &[
+                (0x15b3, 0x1013, "mlx5-connectx4"),
+                (0x15b3, 0x1015, "mlx5-connectx4-lx"),
+                (0x15b3, 0x1017, "mlx5-connectx5"),
+                (0x15b3, 0x1019, "mlx5-connectx5-ex"),
+                (0x15b3, 0x101b, "mlx5-connectx6"),
+                (0x15b3, 0x101d, "mlx5-connectx6-dx"),
             ][..],
         ),
         // Linux forcedeth `pci_tbl`, every row under one name.
