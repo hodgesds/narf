@@ -503,6 +503,20 @@ pub const NAPI_BUDGET: u32 = 64;
 /// reap a quarter of a Linux round and left the other RX rings for a
 /// later executor turn.
 pub const DP_SERVICE_BUDGET: u32 = NAPI_BUDGET * 4;
+/// Frames delivered to the stack per executor turn segment
+/// (`NAPI_POLL_WEIGHT`, one ext group's poll budget): a full
+/// `DP_SERVICE_BUDGET` batch is four groups' worth, and delivering
+/// it -- plus the mac housekeeping after it -- in one poll monopolizes
+/// the executor turn the stack/TX tasks need to answer. Delivery
+/// yields between chunks; housekeeping itself is never deferred.
+/// Lives here, not in `iface`, so the module netdev (`iface_module`,
+/// built without the `builtin`-gated `iface`) shares the same bound.
+pub const RX_DELIVER_CHUNK: usize = NAPI_BUDGET as usize;
+
+/// Length of the next delivery chunk from `remaining` frames.
+pub(crate) fn rx_chunk_len(remaining: usize) -> usize {
+    remaining.min(RX_DELIVER_CHUNK)
+}
 /// `ATH11K_MON_TIMER_INTERVAL` (ms).
 pub const ATH11K_MON_TIMER_INTERVAL: u64 = 10;
 /// `DP_MON_SERVICE_BUDGET`.

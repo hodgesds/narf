@@ -79,6 +79,10 @@ All driver code is derived strictly from the references below.
   `spi-nor/core.c`, `spi-nor/core.h`, `spi-nor/sfdp.c`,
   `spi-nor/sfdp.h`, `spi-nor/gigadevice.c`, `spi-nor/macronix.c`,
   `spi-nor/winbond.c`, `include/linux/mtd/spi-nor.h`,
+  `nand/raw/nand_base.c`, `nand/raw/nand_ids.c`,
+  `nand/raw/nand_onfi.c`, `nand/raw/nand_bbt.c`,
+  `nand/raw/nand_timings.c`, `nand/ecc.c`, `nand/ecc-sw-hamming.c`,
+  `include/linux/mtd/rawnand.h`, `include/linux/mtd/onfi.h`,
   `include/linux/mtd/mtd.h`, `include/linux/mtd/cfi.h` and
   `include/uapi/mtd/mtd-abi.h` (per-file credit headers), with the
   op encoding of `drivers/spi/spi-mem.c` and
@@ -179,6 +183,36 @@ All driver code is derived strictly from the references below.
   length). The sector map table and non-uniform erase, block
   protection, OTP, quad/octal/DTR modes, vendor fixups, soft reset
   and suspend are not ported.
+- **Raw NAND flash** (`mtd`): `rawnand` drives a parallel NAND chip
+  through a controller's `exec_op()` (`NandController` running
+  command, address, data and wait-ready instructions).
+  `nand_detect()` resets the chip, reads the ID twice (a mismatch is
+  no device), matches the full-ID and large-page extended-ID entries
+  of `nand_flash_ids[]` and the manufacturer table, and otherwise
+  reads the ONFI parameter page (three copies, CRC-16 with the
+  bit-wise majority as recovery) for the geometry, the ECC
+  requirement and tR/tPROG/tBERS; other timeouts are SDR mode 0.
+  `nand_scan_tail()`'s choices follow: software Hamming ECC
+  (`ecc-sw-hamming.c`, 3 bytes per 256- or 512-byte step) with the
+  large-page Hamming OOB layout for 64 and 128 OOB bytes, or no ECC
+  with every OOB byte after the marker free; `oobavail` from the free
+  regions and a bitflip threshold of `DIV_ROUND_UP(strength * 3, 4)`.
+  Page reads (`READ0`/`READSTART`) correct each step and report
+  corrected and uncorrectable steps; page programs (`SEQIN`/
+  `PAGEPROG`) fill `oob_poi` with the ECC and any user OOB (place,
+  auto or raw); erases are `ERASE1`/`ERASE2`; every program and erase
+  checks the status FAIL bit, and the write-protect bit is checked
+  first (`-EIO` for data and erase, `-EROFS` for an OOB write). The
+  bad block table lives in memory, built from each block's
+  first-page marker, and `block_markbad()` erases the block, writes
+  the marker and marks it worn. A controller driver calls
+  `rawnand::new_device()` and registers the result. Only 8-bit,
+  large-page, single-target chips are driven; 16-bit and small-page
+  chips, JEDEC detection, the ONFI extended parameter page,
+  manufacturer hooks, subpage I/O, the page cache, read retry,
+  hardware and on-die ECC, software BCH, the on-flash BBT and
+  second/last-page markers are not ported. An OOB transfer across
+  pages applies the OOB offset to the first page only.
 - **JFFS2 on MTD** (`drivers/fs/jffs2`): `mount -t jffs2` over an
   MTD device (`mtd:<name>`, `mtdN`, `/dev/mtdN`, `/dev/mtdblockN`), a
   port of Linux `fs/jffs2`. A mount scans every erase block and builds
@@ -330,8 +364,9 @@ All driver code is derived strictly from the references below.
   authenticated device-configuration accesses (0x0006/0x0007,
   §6.6.22.4.5/§6.6.22.4.6) — the single-frame protocol is landed;
   these are extensions, not the protocol itself.
-- MTD: OTP areas and `BLKPG` partition editing on `/dev/mtdN`, flash drivers (raw NAND, SPI-NAND), SPI NOR beyond the
-  1-1-1 protocol and uniform erase,
-  software ECC (Hamming, BCH), BBT, SLC-on-MLC emulation, UBI /
+- MTD: OTP areas and `BLKPG` partition editing on `/dev/mtdN`, SPI-NAND, SPI NOR beyond the
+  1-1-1 protocol and uniform erase, raw NAND beyond 8-bit large-page
+  single-target chips with Hamming or no ECC,
+  software BCH ECC, the on-flash BBT, SLC-on-MLC emulation, UBI /
   UBIFS, other partition parsers (RedBoot, AFS, TRX, ...)
   and the NVMEM provider. Each comes as its own change.
