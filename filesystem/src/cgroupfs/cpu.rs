@@ -2,44 +2,61 @@
 // SPDX-FileCopyrightText: NARF contributors
 // Linux kernel credits: see LICENSES.md.
 
-//! `cpu` controller — CPU weight + bandwidth.
+//! `cpu` controller — CPU weight, bandwidth and idle.
 //!
-//! Presents the v2 cpu interface and pushes `cpu.weight` /
-//! `cpu.weight.nice` onto member tasks as a scheduler `Priority`
-//! through the `narf-scheduler` cgroup hook. Tracks the pids attached
-//! at this cgroup level so a tunable write re-applies to every current
-//! member.
+//! Presents the v2 cpu interface and pushes the *effective* config for
+//! a member — resolved from its whole ancestor chain — into the
+//! scheduler as a `CgroupCpuConfig`, separate from the task's
+//! nice/RT priority.
 //!
-//! ## REAL vs accepted-but-not-enforced
+//! ## Hierarchy model
 //!
-//! - **`cpu.weight` / `cpu.weight.nice`**: mapped weight→nice→
-//!   `Priority` and pushed to member tasks via
-//!   `narf_scheduler::cgroup_set_priority`. Whether priority reorders
-//!   dispatch is scheduler-policy-dependent (REAL under
-//!   `PriorityScheduler`, carried-but-inert under the default FIFO
-//!   policy) — see `scheduler/src/cgroup.rs` module docs.
-//! - **`cpu.max` (quota/period)**: ACCEPTED AND REPORTED BUT NOT
-//!   ENFORCED. The NARF executor is cooperative and exposes no
-//!   preemptive bandwidth-throttle seam, so there is nothing to push a
-//!   quota onto. The value round-trips through read/write so userspace
-//!   tooling that sets and reads it back sees consistent state; no
-//!   task is actually throttled. `cpu.stat`'s `nr_throttled` /
-//!   `throttled_usec` are therefore always zero.
+//! - **`cpu.weight` / `cpu.weight.nice`**: hierarchical. The effective
+//!   weight is the normalised product down the chain,
+//!   `100 * Π (w_level / 100)`, clamped to 1..=10000 — so a leaf at 200
+//!   under a parent at 200 is effectively 400 against a default-weight
+//!   sibling subtree, a leaf at 200 under a parent at 50 is 100, and
+//!   the root's default 100 is neutral instead of overwriting the leaf
+//!   (the old attach-order bug: the chain walk applied root last).
+//!   Linux additionally normalises each level by the sum of sibling
+//!   weights (group scheduling entities); NARF has no per-level entity
+//!   runqueues, so sibling-sum normalisation is the documented
+//!   remainder — relative shares between two subtrees are still
+//!   proportional to their effective weights. The scheduler charges
+//!   fair-class vruntime at `elapsed * 100 / effective_weight`.
+//! - **`cpu.max` (quota/period) + `cpu.max.burst`**: enforced. Every
+//!   level with a quota publishes a scheduler quota group; a member
+//!   carries up to four ancestor groups (most restrictive ratios win
+//!   past that depth) and every dispatch charges the shared group, so
+//!   the cap is per-cgroup across all threads/processes, throttling
+//!   the group for the rest of the period once quota (+burst carry) is
+//!   spent. `cpu.stat` reports the group's real
+//!   nr_periods/nr_throttled/throttled_usec.
+//! - **`cpu.idle`**: enforced. Idle on any ancestor demotes the
+//!   member's fair-class picks below non-idle fair peers.
+//! - **Attach/detach**: the chain walk calls `on_attach` leaf-first;
+//!   only the leaf publishes (its effective config already includes
+//!   every ancestor), so no ancestor can overwrite it afterwards. A
+//!   tunable write at any level recomputes and republishes every
+//!   direct member of the whole subtree in one batch. Detach at the
+//!   leaf clears the published config, restoring default scheduling;
+//!   the task's own nice/RT priority is never touched either way.
 //! - **`cpu.stat` `usage_usec`**: REAL (best-effort) — summed from the
 //!   scheduler's per-task measured cycles for current members. See
 //!   `cgroup_cycles_for`. `user_usec` / `system_usec` are not split
 //!   out (the executor does not track the user/kernel boundary per
 //!   task) and report zero with this comment.
 //!
-//! Linux ref: `kernel/sched/core.c` (cgroup hooks),
+//! Linux ref: `kernel/sched/fair.c` (group scheduling, CFS bandwidth),
 //! `Documentation/admin-guide/cgroup-v2.rst` §"CPU".
 
-use alloc::collections::BTreeSet;
+use alloc::collections::{BTreeMap, BTreeSet};
 use alloc::format;
 use alloc::string::String;
-use alloc::sync::Arc;
+use alloc::sync::{Arc, Weak};
 use alloc::vec::Vec;
 use core::any::Any;
+use core::sync::atomic::{AtomicU64, Ordering};
 
 use narf_lib::sync::IrqSafeSpinLock;
 
@@ -60,25 +77,19 @@ const FILES: &[&str] = &[
 /// calibrated cycles-per-µs is plumbed through, treat 1 cycle ≈ 1 ns
 /// (TSC-like) and divide by 1000. This is an ACCOUNTING APPROXIMATION,
 /// not a calibrated figure — see the note on `cpu.stat` REAL-ness.
-#[cfg(feature = "cgroup")]
 const CYCLES_PER_USEC: u64 = 1000;
 
-/// Ensure the scheduler-side apply hooks are installed exactly once.
-/// Lazy install from `new_state` avoids any external boot wiring.
-#[cfg(feature = "cgroup")]
-fn ensure_hooks() {
-    use core::sync::atomic::{AtomicBool, Ordering};
-    static INSTALLED: AtomicBool = AtomicBool::new(false);
-    if INSTALLED
-        .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
-        .is_ok()
-    {
-        narf_scheduler::install_cgroup_cpu_hook(narf_scheduler::apply_priority);
-    }
-}
+/// Unique id per `CpuState` instance: quota-group identity in the
+/// scheduler and leaf identity in [`LEAF_BY_KEY`]. Never reused, so a
+/// removed state's group can never alias a later cgroup's.
+static NEXT_STATE_ID: AtomicU64 = AtomicU64::new(1);
 
-#[cfg(not(feature = "cgroup"))]
-fn ensure_hooks() {}
+/// Membership key (pid, or tid for a threaded placement) → id of the
+/// leaf `CpuState` it attached at. The core walks the chain leaf-first
+/// on both attach and detach; the first call for a key is the leaf,
+/// later calls are ancestors that must not republish (that was the
+/// root-overwrites-leaf bug). Detach at the leaf removes the entry.
+static LEAF_BY_KEY: IrqSafeSpinLock<BTreeMap<u64, u64>> = IrqSafeSpinLock::new(BTreeMap::new());
 
 #[derive(Debug)]
 pub struct CpuController;
@@ -88,9 +99,11 @@ impl Controller for CpuController {
         "cpu"
     }
 
-    fn new_state(&self, _parent: Option<Arc<dyn ControllerState>>) -> Arc<dyn ControllerState> {
-        ensure_hooks();
-        Arc::new(CpuState {
+    fn new_state(&self, parent: Option<Arc<dyn ControllerState>>) -> Arc<dyn ControllerState> {
+        let state = Arc::new(CpuState {
+            id: NEXT_STATE_ID.fetch_add(1, Ordering::Relaxed),
+            parent: parent.clone(),
+            children: IrqSafeSpinLock::new(Vec::new()),
             weight: IrqSafeSpinLock::new(100),
             // `cpu.max`: (quota, period); None quota = "max".
             quota: IrqSafeSpinLock::new(None),
@@ -98,20 +111,61 @@ impl Controller for CpuController {
             burst: IrqSafeSpinLock::new(0),
             idle: IrqSafeSpinLock::new(0),
             members: IrqSafeSpinLock::new(BTreeSet::new()),
-        })
+            direct: IrqSafeSpinLock::new(BTreeSet::new()),
+        });
+        if let Some(parent) = parent
+            .as_ref()
+            .and_then(|p| p.as_any().downcast_ref::<CpuState>())
+        {
+            parent.register_child(Arc::downgrade(&state));
+        }
+        state
     }
 }
 
 #[derive(Debug)]
 pub struct CpuState {
+    id: u64,
+    /// Parent cgroup's cpu state, for effective-config resolution.
+    parent: Option<Arc<dyn ControllerState>>,
+    /// Child cpu states (weak: the tree owns them), for subtree
+    /// reapply on a tunable write.
+    children: IrqSafeSpinLock<Vec<Weak<CpuState>>>,
     weight: IrqSafeSpinLock<u64>,
     quota: IrqSafeSpinLock<Option<u64>>,
     period: IrqSafeSpinLock<u64>,
     burst: IrqSafeSpinLock<u64>,
     idle: IrqSafeSpinLock<u64>,
-    /// Pids attached at this cgroup level. A `cpu.weight` write
-    /// re-applies the derived priority to each of these.
+    /// Keys attached at this level or below (the chain walk charges
+    /// every ancestor). Drives `cpu.stat` usage.
     members: IrqSafeSpinLock<BTreeSet<u64>>,
+    /// Keys whose leaf is this cgroup. Only these are published with
+    /// this level's effective config.
+    direct: IrqSafeSpinLock<BTreeSet<u64>>,
+}
+
+impl Drop for CpuState {
+    fn drop(&mut self) {
+        // Controller withdrawn (subtree_control "-cpu") or cgroup
+        // removed while members were still published: restore them to
+        // the default config instead of leaving a stale weight/quota
+        // keyed to a dead state, and withdraw the quota group.
+        let direct: Vec<u64> = self.direct.lock().iter().copied().collect();
+        if !direct.is_empty() {
+            {
+                let mut leaf = LEAF_BY_KEY.lock();
+                for key in &direct {
+                    if leaf.get(key) == Some(&self.id) {
+                        leaf.remove(key);
+                    }
+                }
+            }
+            for key in direct {
+                clear_config(key);
+            }
+        }
+        publish_quota_group(self.id, None, 0, 0);
+    }
 }
 
 /// `cpu.weight` (1..=10000) → nice (-20..=19). Finds the nice level
@@ -144,27 +198,140 @@ fn nice_to_weight(nice: i64) -> u64 {
     ((load * 100 + 512) / 1024).clamp(1, 10000)
 }
 
+/// One level's contribution to the effective config.
+struct Level {
+    weight: u64,
+    idle: bool,
+    /// (state id, quota, period) when this level sets a `cpu.max`.
+    quota: Option<(u64, u64, u64)>,
+}
+
 impl CpuState {
-    /// Push the current weight's derived priority to every member.
-    /// No-op (and cheap) when the cgroup has no members.
-    fn reapply_priority(&self) {
-        let nice = weight_to_nice(*self.weight.lock());
-        // `Priority` is an `i8`; the v2 nice range (-20..=19) fits.
-        let nice_i8 = nice.clamp(i8::MIN as i64, i8::MAX as i64) as i8;
-        let members: Vec<u64> = self.members.lock().iter().copied().collect();
-        for pid in members {
-            push_priority(pid, nice_i8);
+    fn register_child(&self, child: Weak<CpuState>) {
+        let mut children = self.children.lock();
+        children.retain(|c| c.strong_count() > 0);
+        children.push(child);
+    }
+
+    fn level(&self) -> Level {
+        Level {
+            weight: *self.weight.lock(),
+            idle: *self.idle.lock() != 0,
+            quota: self
+                .quota
+                .lock()
+                .map(|quota| (self.id, quota, *self.period.lock())),
         }
+    }
+
+    /// This level plus every ancestor, leaf-first.
+    fn chain(&self) -> Vec<Level> {
+        let mut levels = alloc::vec![self.level()];
+        let mut cur = self.parent.clone();
+        while let Some(state) = cur {
+            let Some(cpu) = state.as_any().downcast_ref::<CpuState>() else {
+                break;
+            };
+            levels.push(cpu.level());
+            cur = cpu.parent.clone();
+        }
+        levels
+    }
+
+    /// Resolve the effective scheduler config for a direct member:
+    /// normalised-product weight, any-ancestor idle, and the ancestor
+    /// quota groups (most restrictive ratios first, capped at the
+    /// scheduler's per-task group count).
+    fn effective_config(&self, key: u64) -> narf_scheduler::CgroupCpuConfig {
+        let levels = self.chain();
+        // 100 * Π (w/100), in fixed point to keep deep chains exact
+        // enough: accumulate as a ratio over 100^depth in u128, then
+        // scale once. Weights are <= 10000, so depth <= 6 stays exact;
+        // deeper chains clamp through the saturating steps below.
+        let mut weight: u128 = 100;
+        for level in &levels {
+            weight = (weight * u128::from(level.weight) + 50) / 100;
+            weight = weight.clamp(1, 10_000);
+        }
+        let mut quotas: Vec<(u64, u64, u64)> = levels.iter().filter_map(|l| l.quota).collect();
+        // Most restrictive (smallest quota/period) first.
+        quotas.sort_by(|a, b| {
+            (u128::from(a.1) * u128::from(b.2)).cmp(&(u128::from(b.1) * u128::from(a.2)))
+        });
+        let mut groups = [0u64; narf_scheduler::CGROUP_CPU_MAX_QUOTAS];
+        for (slot, (id, _, _)) in groups.iter_mut().zip(quotas.iter()) {
+            *slot = *id;
+        }
+        narf_scheduler::CgroupCpuConfig {
+            weight: weight as u32,
+            idle: levels.iter().any(|l| l.idle),
+            quotas: groups,
+            key,
+            tid_key: 0,
+        }
+    }
+
+    /// Collect `(key, effective config)` for every direct member of
+    /// this subtree, for one batched scheduler publication.
+    fn collect_subtree(&self, out: &mut Vec<(u64, narf_scheduler::CgroupCpuConfig)>) {
+        for key in self.direct.lock().iter().copied() {
+            out.push((key, self.effective_config(key)));
+        }
+        let children: Vec<Arc<CpuState>> = self
+            .children
+            .lock()
+            .iter()
+            .filter_map(Weak::upgrade)
+            .collect();
+        for child in children {
+            child.collect_subtree(out);
+        }
+    }
+
+    /// A tunable changed at this level: republish the whole subtree's
+    /// recomputed effective configs (last-write-wins across levels is
+    /// gone — every write resolves the full chain).
+    fn reapply_subtree(&self) {
+        let mut updates = Vec::new();
+        self.collect_subtree(&mut updates);
+        if !updates.is_empty() {
+            push_configs(&updates);
+        }
+    }
+
+    fn publish_own_quota_group(&self) {
+        publish_quota_group(
+            self.id,
+            *self.quota.lock(),
+            *self.period.lock(),
+            *self.burst.lock(),
+        );
     }
 }
 
 #[cfg(feature = "cgroup")]
-fn push_priority(pid: u64, nice: i8) {
-    let _ = narf_scheduler::cgroup_set_priority(pid, nice);
+fn push_configs(updates: &[(u64, narf_scheduler::CgroupCpuConfig)]) {
+    narf_scheduler::apply_cgroup_cpu_batch(updates);
 }
 
 #[cfg(not(feature = "cgroup"))]
-fn push_priority(_pid: u64, _nice: i8) {}
+fn push_configs(_updates: &[(u64, narf_scheduler::CgroupCpuConfig)]) {}
+
+#[cfg(feature = "cgroup")]
+fn clear_config(key: u64) {
+    narf_scheduler::clear_cgroup_cpu(key);
+}
+
+#[cfg(not(feature = "cgroup"))]
+fn clear_config(_key: u64) {}
+
+#[cfg(feature = "cgroup")]
+fn publish_quota_group(id: u64, quota: Option<u64>, period: u64, burst: u64) {
+    narf_scheduler::set_cgroup_quota_group(id, quota, period, burst);
+}
+
+#[cfg(not(feature = "cgroup"))]
+fn publish_quota_group(_id: u64, _quota: Option<u64>, _period: u64, _burst: u64) {}
 
 #[cfg(feature = "cgroup")]
 fn usage_usec(members: &[u64]) -> u64 {
@@ -183,6 +350,24 @@ pub(super) fn members_usage_usec(pids: &[u64]) -> u64 {
     usage_usec(pids)
 }
 
+/// This level's `cpu.max` throttled time in µs, for the core
+/// `cpu.stat.local` file (0 when the state is not a cpu state or no
+/// quota is set).
+pub(super) fn state_throttled_usec(state: &Arc<dyn ControllerState>) -> u64 {
+    let Some(cpu) = state.as_any().downcast_ref::<CpuState>() else {
+        return 0;
+    };
+    #[cfg(feature = "cgroup")]
+    {
+        narf_scheduler::cgroup_quota_stats(cpu.id).throttled_cycles / CYCLES_PER_USEC
+    }
+    #[cfg(not(feature = "cgroup"))]
+    {
+        let _ = cpu;
+        0
+    }
+}
+
 impl ControllerState for CpuState {
     fn files(&self) -> &'static [&'static str] {
         FILES
@@ -196,10 +381,22 @@ impl ControllerState for CpuState {
                 // user_usec/system_usec: the cooperative executor does
                 // not split per-task user vs kernel cycles, so report
                 // the total under usage_usec and leave the split at 0.
-                // nr_throttled/throttled_usec: cpu.max is not enforced
-                // (no preemptive throttle seam), so always 0.
+                // nr_periods/nr_throttled/throttled_usec are this
+                // level's real quota-group counters (zero when no
+                // cpu.max is set here).
+                #[cfg(feature = "cgroup")]
+                let (nr_periods, nr_throttled, throttled_usec) = {
+                    let stats = narf_scheduler::cgroup_quota_stats(self.id);
+                    (
+                        stats.nr_periods,
+                        stats.nr_throttled,
+                        stats.throttled_cycles / CYCLES_PER_USEC,
+                    )
+                };
+                #[cfg(not(feature = "cgroup"))]
+                let (nr_periods, nr_throttled, throttled_usec) = (0, 0, 0);
                 format!(
-                    "usage_usec {usage}\nuser_usec 0\nsystem_usec 0\nnr_periods 0\nnr_throttled 0\nthrottled_usec 0\n"
+                    "usage_usec {usage}\nuser_usec 0\nsystem_usec 0\nnr_periods {nr_periods}\nnr_throttled {nr_throttled}\nthrottled_usec {throttled_usec}\n"
                 )
             }
             "cpu.weight" => format!("{}\n", *self.weight.lock()),
@@ -229,7 +426,7 @@ impl ControllerState for CpuState {
                     return Err(FsError::InvalidData);
                 }
                 *self.weight.lock() = w;
-                self.reapply_priority();
+                self.reapply_subtree();
                 Ok(())
             }
             "cpu.weight.nice" => {
@@ -238,7 +435,7 @@ impl ControllerState for CpuState {
                     return Err(FsError::InvalidData);
                 }
                 *self.weight.lock() = nice_to_weight(n);
-                self.reapply_priority();
+                self.reapply_subtree();
                 Ok(())
             }
             "cpu.max" => {
@@ -266,9 +463,8 @@ impl ControllerState for CpuState {
                 // Commit only after the complete line validates.
                 *self.period.lock() = period;
                 *self.quota.lock() = quota;
-                // NOTE: cpu.max is accepted and round-trips through
-                // read, but the cooperative executor has no throttle
-                // seam, so no member task is actually bandwidth-capped.
+                self.publish_own_quota_group();
+                self.reapply_subtree();
                 Ok(())
             }
             "cpu.max.burst" => {
@@ -277,6 +473,7 @@ impl ControllerState for CpuState {
                     return Err(FsError::InvalidData);
                 }
                 *self.burst.lock() = burst;
+                self.publish_own_quota_group();
                 Ok(())
             }
             "cpu.idle" => {
@@ -285,6 +482,7 @@ impl ControllerState for CpuState {
                     return Err(FsError::InvalidData);
                 }
                 *self.idle.lock() = idle;
+                self.reapply_subtree();
                 Ok(())
             }
             _ => Err(FsError::ReadOnly),
@@ -300,14 +498,44 @@ impl ControllerState for CpuState {
 
     fn on_attach(&self, pid: u64) {
         self.members.lock().insert(pid);
-        // Apply this cgroup's current weight to the joining task.
-        let nice = weight_to_nice(*self.weight.lock());
-        let nice_i8 = nice.clamp(i8::MIN as i64, i8::MAX as i64) as i8;
-        push_priority(pid, nice_i8);
+        // Leaf-first chain walk: the first state to see this key is
+        // its leaf and publishes the chain-resolved config; ancestors
+        // (including the root at its default weight) must not
+        // overwrite it.
+        let is_leaf = {
+            let mut leaf = LEAF_BY_KEY.lock();
+            match leaf.get(&pid) {
+                None => {
+                    leaf.insert(pid, self.id);
+                    true
+                }
+                Some(&id) => id == self.id,
+            }
+        };
+        if is_leaf {
+            self.direct.lock().insert(pid);
+            push_configs(&[(pid, self.effective_config(pid))]);
+        }
     }
 
     fn on_detach(&self, pid: u64) {
         self.members.lock().remove(&pid);
+        let was_leaf = {
+            let mut leaf = LEAF_BY_KEY.lock();
+            if leaf.get(&pid) == Some(&self.id) {
+                leaf.remove(&pid);
+                true
+            } else {
+                false
+            }
+        };
+        if was_leaf {
+            self.direct.lock().remove(&pid);
+            // Restore default scheduling. On a move, the new leaf's
+            // on_attach republishes immediately after; on exit the
+            // clear is final. Nice/RT priority was never touched.
+            clear_config(pid);
+        }
     }
 
     fn as_any(&self) -> &dyn Any {

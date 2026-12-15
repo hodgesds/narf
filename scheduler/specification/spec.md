@@ -312,6 +312,20 @@ The memory-controller charge provider resolves the executor-private `TaskId`
 through `install_memory_pid_resolver` before charging: cgroup membership is
 keyed by the outer userspace ProcessId, never by a numerically coincident task
 id. Kernel tasks and unmapped bootstrap tasks remain unattributed.
+The cgroup-v2 `cpu` controller publishes each member's effective config
+(hierarchical `cpu.weight`, any-ancestor `cpu.idle`, one `cpu.max` quota
+group per ancestor) keyed by outer pid — or Linux tid for a threaded
+override, resolved through `install_task_tid_resolver` — and every thread
+folds it into `TaskSpec.cgroup` at enqueue/dispatch/charge boundaries,
+separately from nice and the `Priority(-rt_priority)` encoding, which a
+weight write never rewrites. Fair-class vruntime is charged at the
+entity weight — nice weight scaled by `cpu.weight / 100` — and a
+weight change reweights preserving lag, as a nice change does;
+`cpu.idle` demotes fair picks below non-idle
+fair peers; quota groups are charged real elapsed by every member and
+report throttled eligibility with a period-end replenishment deadline
+once a window's quota (+burst carry) is spent. Detach clears the key and
+restores the default config.
 An own-stack task may publish one opaque owner-defined context pointer in its
 private `KernelTask`. The scheduler never dereferences it and returns it only
 while that same task is current on the calling CPU. The publishing future must

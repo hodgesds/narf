@@ -2107,7 +2107,7 @@ kernel_test_in!("filesystem/cgroupfs", smoke_cgroup_pids_events_and_free);
 // cpu.weight.nice writes convert to a weight and read back the same
 // nice (nice 0 ↔ weight 100 anchor); a bare cpu.max quota with no period
 // keeps the default period; cpu.stat exposes every v2 field name with
-// the bandwidth counters at zero (cpu.max is not enforced).
+// the bandwidth counters at zero (no quota spent).
 #[cfg(feature = "cgroup-cpu")]
 fn smoke_cgroup_cpu_nice_and_stat_fields() -> TestResult {
     crate::cgroupfs::register_controller(Arc::new(crate::cgroupfs::cpu::CpuController));
@@ -2144,7 +2144,7 @@ fn smoke_cgroup_cpu_nice_and_stat_fields() -> TestResult {
             return TestResult::Fail("cpu.idle accepted a non-boolean value");
         }
         // cpu.stat exposes the full v2 field set; the bandwidth counters
-        // are zero because cpu.max is not enforced.
+        // are zero because no quota was spent.
         let stat = read_attr(cg, "cpu.stat").unwrap_or_default();
         for field in [
             "usage_usec",
@@ -2166,6 +2166,89 @@ fn smoke_cgroup_cpu_nice_and_stat_fields() -> TestResult {
 }
 #[cfg(feature = "cgroup-cpu")]
 kernel_test_in!("filesystem/cgroupfs", smoke_cgroup_cpu_nice_and_stat_fields);
+
+// ── cpu hierarchy: effective weight/idle/max, detach restore ────────
+//
+// root(100) -> a(200) -> b(200): a member of b carries effective
+// weight 400 (the root's default must not overwrite the leaf, the old
+// attach-order bug). Rewriting the ancestor a=50 republishes the
+// subtree at 100 (no last-write-wins). cpu.idle and cpu.max at both
+// levels land in the published config; moving the pid back to the
+// root clears it (detach restore).
+#[cfg(feature = "cgroup-cpu")]
+fn smoke_cgroup_cpu_hierarchy_effective_config() -> TestResult {
+    crate::cgroupfs::register_controller(Arc::new(crate::cgroupfs::cpu::CpuController));
+    let root = root_dir();
+    let pid: u64 = 4_100_371_101;
+    let run = |root: &Arc<dyn DirOps>| -> Option<&'static str> {
+        if write_attr(root, "cgroup.subtree_control", b"+cpu").is_err() {
+            return Some("enable cpu on root failed");
+        }
+        let a = poll_once(root.mkdir("t_cpu_hier_a")).and_then(|r| r.ok())?;
+        if write_attr(&a, "cgroup.subtree_control", b"+cpu").is_err() {
+            return Some("enable cpu on a failed");
+        }
+        let b = poll_once(a.mkdir("t_cpu_hier_b")).and_then(|r| r.ok())?;
+        if write_attr(&a, "cpu.weight", b"200").is_err()
+            || write_attr(&b, "cpu.weight", b"200").is_err()
+        {
+            return Some("set cpu.weight failed");
+        }
+        if attach_pid(&b, pid).is_err() {
+            return Some("attach pid to leaf failed");
+        }
+        let cfg = narf_scheduler::cgroup_cpu_config_for_key(pid)?;
+        if cfg.weight != 400 {
+            return Some("hierarchical effective weight != 400 (root overwrote leaf?)");
+        }
+        // Ancestor write republishes the subtree: 50 * 200 / 100 = 100.
+        if write_attr(&a, "cpu.weight", b"50").is_err() {
+            return Some("rewrite ancestor weight failed");
+        }
+        // Weight 100 with no idle/quota is the default config, which
+        // publishes as a cleared key.
+        if narf_scheduler::cgroup_cpu_config_for_key(pid).is_some() {
+            return Some("ancestor rewrite did not republish subtree at effective 100");
+        }
+        if write_attr(&b, "cpu.idle", b"1").is_err()
+            || write_attr(&b, "cpu.max", b"50000 100000").is_err()
+            || write_attr(&a, "cpu.max", b"25000 100000").is_err()
+        {
+            return Some("set cpu.idle/cpu.max failed");
+        }
+        let cfg = narf_scheduler::cgroup_cpu_config_for_key(pid)?;
+        if !cfg.idle {
+            return Some("cpu.idle not in effective config");
+        }
+        if cfg.quotas.iter().filter(|&&g| g != 0).count() != 2 {
+            return Some("ancestor+leaf cpu.max quota groups not both published");
+        }
+        // Detach restore: moving to the root clears the config.
+        if attach_pid(root, pid).is_err() {
+            return Some("move pid to root failed");
+        }
+        if narf_scheduler::cgroup_cpu_config_for_key(pid).is_some() {
+            return Some("detach to root did not restore default config");
+        }
+        None
+    };
+    let fail = run(&root);
+    task_exited(pid);
+    if let Some(a) = root.lookup_dir("t_cpu_hier_a") {
+        let _ = poll_once(a.rmdir("t_cpu_hier_b"));
+    }
+    let _ = poll_once(root.rmdir("t_cpu_hier_a"));
+    let _ = write_attr(&root, "cgroup.subtree_control", b"-cpu");
+    match fail {
+        None => TestResult::Pass,
+        Some(msg) => TestResult::Fail(msg),
+    }
+}
+#[cfg(feature = "cgroup-cpu")]
+kernel_test_in!(
+    "filesystem/cgroupfs",
+    smoke_cgroup_cpu_hierarchy_effective_config
+);
 
 // ── cpuset: mems round-trip + effective reflects parent when unset ──
 //

@@ -130,3 +130,100 @@ pub enum SmtSharePolicy {
     /// pairs that benefit from sharing the LLC).
     Require,
 }
+
+/// Default `cpu.weight` (Linux): a task outside any weighted cgroup, or in
+/// one whose whole ancestor chain sits at the default, carries this.
+pub const CGROUP_CPU_WEIGHT_DEFAULT: u32 = 100;
+
+/// How many ancestor `cpu.max` quota groups one task can be throttled by at
+/// once. Linux throttles at every level of the hierarchy; NARF keeps the
+/// four most restrictive ratios when a chain is deeper than this (the
+/// filesystem side selects them), which bounds the per-slot state.
+pub const CGROUP_CPU_MAX_QUOTAS: usize = 4;
+
+/// Effective cgroup-v2 `cpu` configuration for one task, resolved by the
+/// cgroupfs `cpu` controller from the task's whole ancestor chain and
+/// carried on the slot SEPARATELY from `Priority`/nice and from the RT
+/// priority encoding (`Priority(-rt_priority)`): a `cpu.weight` write must
+/// never rewrite a task's nice or demote a `SCHED_FIFO` task.
+///
+/// - `weight`: hierarchical effective weight (1..=10000, default 100).
+///   Fair-class vruntime is charged at the nice weight scaled by
+///   `weight / 100` (see `eevdf::weight`), so a
+///   weight-200 task accrues virtual time at half rate and is picked
+///   roughly twice as often as a weight-100 peer. RT tasks are exempt:
+///   `cpu.weight` does not apply to the realtime class in Linux either.
+/// - `idle`: `cpu.idle` on any ancestor. Fair-class tasks in an idle
+///   cgroup are picked only after non-idle fair peers (Linux idle
+///   scheduling class semantics for the group).
+/// - `quotas`: scheduler quota-group ids (one per ancestor `cpu.max`),
+///   0 = none. The groups themselves (quota/period/burst and the shared
+///   window accounting) live in `scheduler::cgroup`; every member task
+///   charges the same group, so the cap is per-cgroup, not per-thread.
+/// - `key` / `tid_key`: the membership keys this config was resolved
+///   for — outer pid, plus the Linux tid when the task is a non-leader
+///   thread (a threaded-cgroup config keyed by `tid_key` wins over the
+///   pid config). 0 = none. Lets a config write update already-queued
+///   slots of that process without resolving every queued task's pid,
+///   and lets the fold generation check shard by key.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub struct CgroupCpuConfig {
+    pub weight: u32,
+    pub idle: bool,
+    pub quotas: [u64; CGROUP_CPU_MAX_QUOTAS],
+    pub key: u64,
+    pub tid_key: u64,
+}
+
+impl Default for CgroupCpuConfig {
+    fn default() -> Self {
+        Self {
+            weight: CGROUP_CPU_WEIGHT_DEFAULT,
+            idle: false,
+            quotas: [0; CGROUP_CPU_MAX_QUOTAS],
+            key: 0,
+            tid_key: 0,
+        }
+    }
+}
+
+impl CgroupCpuConfig {
+    /// The unconstrained config, for `const` spec constructors.
+    pub const DEFAULT: Self = Self {
+        weight: CGROUP_CPU_WEIGHT_DEFAULT,
+        idle: false,
+        quotas: [0; CGROUP_CPU_MAX_QUOTAS],
+        key: 0,
+        tid_key: 0,
+    };
+
+    /// True when this config imposes nothing (default weight, not idle,
+    /// no quota). `key` is identity, not policy, and is ignored.
+    #[inline]
+    pub const fn is_default(&self) -> bool {
+        self.weight == CGROUP_CPU_WEIGHT_DEFAULT
+            && !self.idle
+            && self.quotas[0] == 0
+            && self.quotas[1] == 0
+            && self.quotas[2] == 0
+            && self.quotas[3] == 0
+    }
+
+    /// The cgroup-only component of the vruntime charge for `elapsed`
+    /// real cycles (`elapsed * 100 / weight`). The scheduler's actual
+    /// charge composes this with the nice weight in
+    /// `eevdf::weight`/`calc_delta_fair`; this helper is the isolated
+    /// `cpu.weight` scaling, kept for callers that need it alone.
+    #[inline]
+    pub const fn weighted_vruntime(&self, elapsed: u64) -> u64 {
+        let weight = if self.weight == 0 {
+            CGROUP_CPU_WEIGHT_DEFAULT
+        } else {
+            self.weight
+        };
+        if weight == CGROUP_CPU_WEIGHT_DEFAULT {
+            return elapsed;
+        }
+        ((elapsed as u128 * CGROUP_CPU_WEIGHT_DEFAULT as u128) / weight as u128) as u64
+    }
+}

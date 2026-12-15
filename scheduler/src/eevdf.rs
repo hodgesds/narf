@@ -2,7 +2,8 @@
 // SPDX-FileCopyrightText: NARF contributors
 // Linux kernel credits: see LICENSES.md.
 
-//! Weighted EEVDF policy and shared fair wake-preemption decision.
+//! Weighted EEVDF policy (nice and cgroup `cpu.weight`) and shared
+//! fair wake-preemption decision.
 //!
 //! Linux `kernel/sched/fair.c` (`calc_delta_fair`, `vruntime_eligible`,
 //! `pick_eevdf`, `set_protect_slice`/`protect_slice`, `wakeup_preempt_fair`;
@@ -42,10 +43,16 @@
 //! so a low-nice peer neither preempts inside the protected slice nor is a
 //! high-nice peer ignored — both are weighed by lag and deadline.
 //!
-//! This is not Linux's group runqueue hierarchy: cgroup `cpu.weight`
-//! still collapses to a per-task nice (tracker #3711, defect 2), and the
-//! native classes remain strict above the fair group even though Linux
-//! folds `SCHED_BATCH`/`SCHED_IDLE` into the fair class (defect 7). Two
+//! The entity weight is the nice weight scaled by the hierarchical
+//! cgroup `cpu.weight` (`nice_weight * cpu.weight / 100`, fair classes
+//! only; RT/DL and the idle class are exempt, as in Linux), carried
+//! separately from nice so a weight write never rewrites priority.
+//! `cpu.idle` demotes a fair entity below non-idle fair peers in the
+//! pick and the wake decision. This is still not Linux's group
+//! runqueue hierarchy: there is no per-group runqueue or group lag,
+//! the cgroup weight scales the entity directly. The native classes
+//! remain strict above the fair group even though Linux folds
+//! `SCHED_BATCH`/`SCHED_IDLE` into the fair class (defect 7). Two
 //! Linux behaviours are approximated across that strict boundary: the
 //! `SCHED_BATCH` wakeup penalty (a batch wakee does not preempt a
 //! non-batch runner; a non-batch wakee is not held off by a batch
@@ -95,18 +102,27 @@ pub(crate) fn __reset_idle_bypass_for_test() {
     }
 }
 
-/// Linux `load_weight` for an entity: `sched_prio_to_weight[nice]` for the
-/// fair classes, `WEIGHT_IDLEPRIO` for the idle class (a `SCHED_IDLE`
-/// task's nice does not move its weight), and neutral for realtime and
-/// deadline, whose ordering never reads vruntime — charging either at
-/// the nice weight its encoded priority would clamp to would bury or
-/// credit it on a later demotion to a fair class.
+/// Linux `load_weight` for an entity: `sched_prio_to_weight[nice]`
+/// scaled by the hierarchical cgroup `cpu.weight` for the fair
+/// classes (`nice_weight * cpu.weight / 100`, so the default weight
+/// 100 is neutral and nice and cgroup weight compose multiplicatively
+/// as they do through Linux's group hierarchy), `WEIGHT_IDLEPRIO` for
+/// the idle class (a `SCHED_IDLE` task's nice does not move its
+/// weight, and `cpu.weight` is a fair-class property), and neutral
+/// for realtime and deadline, whose ordering never reads vruntime —
+/// charging either at the nice weight its encoded priority would
+/// clamp to would bury or credit it on a later demotion to a fair
+/// class. RT is likewise exempt from `cpu.weight` in Linux.
 #[inline]
-pub(crate) fn weight(class: SchedClass, priority: Priority) -> u32 {
+pub(crate) fn weight(class: SchedClass, priority: Priority, cgroup_weight: u32) -> u32 {
     match class {
         SchedClass::Idle => crate::pelt::IDLE_POLICY_WEIGHT,
         SchedClass::Realtime | SchedClass::Deadline => NICE0_WEIGHT as u32,
-        _ => crate::pelt::nice_weight(priority.raw()),
+        _ => {
+            let base = u64::from(crate::pelt::nice_weight(priority.raw()));
+            let scaled = base * u64::from(cgroup_weight.clamp(1, 10_000)) / 100;
+            u32::try_from(scaled).unwrap_or(u32::MAX).max(1)
+        }
     }
 }
 
@@ -209,7 +225,11 @@ pub(crate) struct FairWake {
 
 impl FairWake {
     pub(crate) fn new(ctx: &CpuSchedContext) -> Self {
-        let weight = weight(ctx.current.class, ctx.current.priority);
+        let weight = weight(
+            ctx.current.class,
+            ctx.current.priority,
+            ctx.current.cgroup.weight,
+        );
         let start = v_eff(ctx.current.vruntime, ctx.vfloor, weight);
         Self {
             start,
@@ -227,8 +247,14 @@ impl FairWake {
 
     /// First pass: fold a peer into the weighted sums eligibility is
     /// judged against.
-    pub(crate) fn observe(&mut self, vruntime: u64, class: SchedClass, priority: Priority) {
-        let w = weight(class, priority);
+    pub(crate) fn observe(
+        &mut self,
+        vruntime: u64,
+        class: SchedClass,
+        priority: Priority,
+        cgroup_weight: u32,
+    ) {
+        let w = weight(class, priority, cgroup_weight);
         let v = v_eff(vruntime, self.floor, w);
         self.peer_sum += u128::from(w) * u128::from(v);
         self.peer_weight += u128::from(w);
@@ -249,9 +275,10 @@ impl FairWake {
         vruntime: u64,
         class: SchedClass,
         priority: Priority,
+        cgroup_weight: u32,
         slice_cycles: u64,
     ) -> bool {
-        let w = weight(class, priority);
+        let w = weight(class, priority, cgroup_weight);
         let v = v_eff(vruntime, self.floor, w);
         let group_sum = self.peer_sum + u128::from(self.weight) * u128::from(self.now);
         let group_weight = self.peer_weight + u128::from(self.weight);
@@ -372,6 +399,24 @@ impl Scheduler for EevdfScheduler {
                 }
                 continue; // Equal-priority FIFO/RR ordering is core-owned.
             }
+            // cpu.idle: a non-idle fair peer preempts an idle-cgroup
+            // runner at once; an idle peer is not observed against a
+            // non-idle runner.
+            if row.cgroup.idle != ctx.current.cgroup.idle {
+                if ctx.current.cgroup.idle {
+                    return WakePreemption::Now;
+                }
+                continue;
+            }
+            // cpu.idle: a non-idle peer preempts an idle-cgroup runner
+            // at once; an idle peer is not observed against a non-idle
+            // runner. RT is exempt (handled above).
+            if row.cgroup.idle != ctx.current.cgroup.idle {
+                if ctx.current.cgroup.idle {
+                    return WakePreemption::Now;
+                }
+                continue;
+            }
             if row.class == SchedClass::Deadline {
                 // Same class: EDF — an earlier absolute deadline
                 // preempts. The runner's own deadline is not in the
@@ -390,7 +435,7 @@ impl Scheduler for EevdfScheduler {
             if row.batch && !ctx.current.batch {
                 continue;
             }
-            fair.observe(row.vruntime, row.class, row.priority);
+            fair.observe(row.vruntime, row.class, row.priority, row.cgroup.weight);
             unprotected |= !row.batch && ctx.current.batch;
         }
         let peer_wins = queue.iter_sched().any(|row| {
@@ -399,7 +444,14 @@ impl Scheduler for EevdfScheduler {
                 && row.class == ctx.current.class
                 && row.class != SchedClass::Realtime
                 && (!row.batch || ctx.current.batch)
-                && fair.peer_wins(row.vruntime, row.class, row.priority, row.slice_cycles)
+                && (!row.cgroup.idle || ctx.current.cgroup.idle)
+                && fair.peer_wins(
+                    row.vruntime,
+                    row.class,
+                    row.priority,
+                    row.cgroup.weight,
+                    row.slice_cycles,
+                )
         });
         if unprotected {
             fair.decision_unprotected(peer_wins)
@@ -422,7 +474,7 @@ impl Scheduler for EevdfScheduler {
         // earliest-deadline idle candidate is tracked alongside, for the
         // tiny-share bypass below; idle rows sit below the winning fair
         // group, so they are recorded before the group filter.
-        let mut group: Option<(u8, u8)> = None;
+        let mut group: Option<(u8, u8, bool)> = None;
         let mut group_class: Option<SchedClass> = None;
         let mut sum_weighted_ve: u128 = 0;
         let mut sum_weight: u128 = 0;
@@ -431,9 +483,16 @@ impl Scheduler for EevdfScheduler {
             if !candidate(&row) {
                 continue;
             }
-            let key = (tier(row.eligibility), row.class.rank());
+            // Winning group: budget tier, class, then cpu.idle
+            // demotion within the class (RT exempt, as in the wake
+            // decision and the class policy).
+            let key = (
+                tier(row.eligibility),
+                row.class.rank(),
+                row.class == SchedClass::Realtime || !row.cgroup.idle,
+            );
             if row.class == SchedClass::Idle {
-                let w = weight(row.class, row.priority);
+                let w = weight(row.class, row.priority, row.cgroup.weight);
                 let deadline = d_eff(row.vruntime, vfloor, w, row.slice_cycles);
                 let entry = (
                     row.handle,
@@ -459,23 +518,30 @@ impl Scheduler for EevdfScheduler {
                     sum_weight = 0;
                 }
             }
-            let w = weight(row.class, row.priority);
+            let w = weight(row.class, row.priority, row.cgroup.weight);
             sum_weighted_ve += u128::from(w) * u128::from(v_eff(row.vruntime, vfloor, w));
             sum_weight += u128::from(w);
         }
         let group = group?;
         // Pass 2: earliest virtual deadline among the group's eligible
-        // entities (lag >= 0), nice only as the final tiebreak, queue
-        // order among equals. An ineligible entity with an early deadline
-        // — a high-weight task that has already had its share — does not
-        // jump an eligible peer, which is the whole of EEVDF's lag rule.
-        let mut best: Option<(TaskHandle, u64, i8)> = None;
-        let mut fallback: Option<(TaskHandle, u64, i8)> = None;
+        // entities (lag >= 0), nice then cgroup weight as tiebreaks,
+        // queue order among equals. An ineligible entity with an early
+        // deadline — a high-weight task that has already had its share
+        // — does not jump an eligible peer, which is the whole of
+        // EEVDF's lag rule.
+        let mut best: Option<(TaskHandle, u64, i8, u32)> = None;
+        let mut fallback: Option<(TaskHandle, u64, i8, u32)> = None;
         for row in queue.iter_sched() {
-            if !candidate(&row) || (tier(row.eligibility), row.class.rank()) != group {
+            if !candidate(&row)
+                || (
+                    tier(row.eligibility),
+                    row.class.rank(),
+                    row.class == SchedClass::Realtime || !row.cgroup.idle,
+                ) != group
+            {
                 continue;
             }
-            let w = weight(row.class, row.priority);
+            let w = weight(row.class, row.priority, row.cgroup.weight);
             // DL tasks order by absolute deadline (EDF), not by virtual
             // deadline or lag eligibility; class rank already puts the
             // whole deadline class above RT. Every other class uses the
@@ -485,8 +551,10 @@ impl Scheduler for EevdfScheduler {
             } else {
                 d_eff(row.vruntime, vfloor, w, row.slice_cycles)
             };
-            let entry = (row.handle, deadline, row.priority.raw());
-            if fallback.is_none_or(|(_, d, p)| deadline < d || (deadline == d && entry.2 < p)) {
+            let entry = (row.handle, deadline, row.priority.raw(), row.cgroup.weight);
+            if fallback.is_none_or(|(_, d, p, cw)| {
+                deadline < d || (deadline == d && (entry.2 < p || (entry.2 == p && entry.3 > cw)))
+            }) {
                 fallback = Some(entry);
             }
             if row.class != SchedClass::Deadline
@@ -494,7 +562,9 @@ impl Scheduler for EevdfScheduler {
             {
                 continue;
             }
-            if best.is_none_or(|(_, d, p)| deadline < d || (deadline == d && entry.2 < p)) {
+            if best.is_none_or(|(_, d, p, cw)| {
+                deadline < d || (deadline == d && (entry.2 < p || (entry.2 == p && entry.3 > cw)))
+            }) {
                 best = Some(entry);
             }
         }
