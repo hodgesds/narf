@@ -2154,8 +2154,9 @@ fn smoke_cache_returns_to_baseline_and_shrinks_on_reclaim() -> TestResult {
         return TestResult::Fail("frames were left waiting on a batch that had ended");
     }
     // Reclaim asks for everything it can get.
-    let counted = shrink_count();
-    let freed = shrink_scan(usize::MAX);
+    let ctx = narf_memory::reclaim::ReclaimCtx::global(usize::MAX);
+    let counted = shrink_count(&ctx);
+    let freed = shrink_scan(&ctx, usize::MAX);
     if freed < counted.min(FILES * PAGES * PAGES_PER_CACHED_PAGE) {
         return TestResult::Fail("reclaim freed less than the cache said it could");
     }

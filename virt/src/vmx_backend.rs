@@ -56,9 +56,9 @@
 //! run, because per-run residency means the next run may be
 //! on another CPU (different TR/GDT bases).
 //!
-//! Honest seams, shared with SVM: entry is gated by
-//! [`RunGate`] until the memory manager's pin authority
-//! backs memslots (#3701); [`VmxBridge`] constructs
+//! Honest seams: memslot pages come from the registry's
+//! pinned set (real MM pins, as for SVM) and entry is gated
+//! by [`RunGate`] on a usable host XSAVE mask; [`VmxBridge`] constructs
 //! backends with [`NoPhysRead`] until the kernel adapter
 //! supplies a direct-map reader (so MMIO decode reports
 //! emulation errors rather than guessing); one vCPU per
@@ -73,9 +73,7 @@
 
 use alloc::vec::Vec;
 
-use narf_arch::x86_64::kvm_backend::{
-    BackendCaps, BackendPolicy, NoPinAuthority, PinAuthority, SlatRoot, Vendor,
-};
+use narf_arch::x86_64::kvm_backend::{BackendCaps, BackendPolicy, SlatRoot, Vendor};
 use narf_arch::x86_64::slat::PagePool;
 use narf_arch::x86_64::svm::{SvmCaps, XsaveAreas};
 use narf_arch::x86_64::vmx::{field, CrFixedBits, VmxCapabilityMsrs, VmxCaps};
@@ -775,9 +773,9 @@ impl VmxHostCaps {
 /// The VMX `KVM_RUN` backend for one vCPU. Constructed by
 /// [`VmxBridge`] with caller-pinned pages; see the module
 /// header for the seams around it.
-pub struct VmxRunBackend<P: PagePool, A: PinAuthority> {
+pub struct VmxRunBackend<P: PagePool> {
     host: VmxHostCaps,
-    slat: VmxSlat<P, A>,
+    slat: VmxSlat<P>,
     vmcs: *mut u8,
     guest: GuestVcpu,
     phys: &'static (dyn HostPhysRead + Sync),
@@ -790,7 +788,7 @@ pub struct VmxRunBackend<P: PagePool, A: PinAuthority> {
     synced: Option<SyncedBases>,
 }
 
-impl<P: PagePool, A: PinAuthority> core::fmt::Debug for VmxRunBackend<P, A> {
+impl<P: PagePool> core::fmt::Debug for VmxRunBackend<P> {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         f.debug_struct("VmxRunBackend")
             .field("vpid", &self.guest.vpid())
@@ -809,9 +807,9 @@ impl<P: PagePool, A: PinAuthority> core::fmt::Debug for VmxRunBackend<P, A> {
 // attaches to each `run` on the calling CPU (constructor
 // contract) and the bridge hands backends out only through
 // residency checkout. Stays `!Sync`.
-unsafe impl<P: PagePool + Send, A: PinAuthority + Send> Send for VmxRunBackend<P, A> {}
+unsafe impl<P: PagePool + Send> Send for VmxRunBackend<P> {}
 
-impl<P: PagePool, A: PinAuthority> VmxRunBackend<P, A> {
+impl<P: PagePool> VmxRunBackend<P> {
     /// # Safety
     /// CPL 0 with a VMX residency ([`VmxCpuEnablement`])
     /// held on the calling CPU for every `run`, the caller
@@ -826,7 +824,7 @@ impl<P: PagePool, A: PinAuthority> VmxRunBackend<P, A> {
     pub unsafe fn new(
         caps: &VmxCaps,
         host: VmxHostCaps,
-        slat: VmxSlat<P, A>,
+        slat: VmxSlat<P>,
         vmcs: *mut u8,
         vmcs_pa: u64,
         vpid: u16,
@@ -900,7 +898,7 @@ impl<P: PagePool, A: PinAuthority> VmxRunBackend<P, A> {
         self.guest.vpid()
     }
 
-    pub fn slat(&self) -> &VmxSlat<P, A> {
+    pub fn slat(&self) -> &VmxSlat<P> {
         &self.slat
     }
 
@@ -1100,7 +1098,7 @@ impl<P: PagePool, A: PinAuthority> VmxRunBackend<P, A> {
     }
 }
 
-impl<P: PagePool, A: PinAuthority> VcpuBackend for VmxRunBackend<P, A> {
+impl<P: PagePool> VcpuBackend for VmxRunBackend<P> {
     fn run(&mut self, vcpu: &mut Vcpu, memslots: &MemslotRegistry) -> KvmResult<Exit> {
         let (eptp, xcr0) = match self.pre_entry(vcpu, memslots) {
             PreEntry::Enter { eptp, xcr0 } => (eptp, xcr0),
@@ -1156,7 +1154,7 @@ impl<P: PagePool, A: PinAuthority> VcpuBackend for VmxRunBackend<P, A> {
 /// reads until the kernel adapter wires its direct map.
 static NO_PHYS_READ: NoPhysRead = NoPhysRead;
 
-type BridgeBackend = VmxRunBackend<BridgeSlatPool, NoPinAuthority>;
+type BridgeBackend = VmxRunBackend<BridgeSlatPool>;
 
 struct VmxBridgeEntry {
     vm: u32,
@@ -1242,8 +1240,8 @@ pub struct VmxBridge<
 impl<S: BridgePageSource> VmxBridge<S> {
     /// Production bridge: hardware VMX ops, VMXON regions
     /// from a second instance of the page source, gate as
-    /// `SvmBridge::new` derives it (`pin_authority` false
-    /// until #3701).
+    /// `SvmBridge::new` derives it (memslots are backed by
+    /// real MM pins; XSAVE areas decide the rest).
     ///
     /// # Safety
     /// As `SvmBridge::new`: every checkout/checkin pair at
@@ -1258,7 +1256,7 @@ impl<S: BridgePageSource> VmxBridge<S> {
             ops,
             BridgeVmxonAllocator::new(vmxon_source),
             RunGate {
-                pin_authority: false,
+                pin_authority: true,
                 xsave_areas: xsave_area_pages(host_xsave_mask).is_some(),
             },
             host_xsave_mask,
@@ -1392,7 +1390,6 @@ impl<S: BridgePageSource, O: VmxCpuOps, A: VmxonAllocator> VmxBridge<S, O, A> {
         }
         let slat = match VmxSlat::new(
             BridgeSlatPool::new(&blocks[1]),
-            NoPinAuthority,
             caps.cache_byte(),
             Vec::new(),
         ) {
@@ -1412,8 +1409,8 @@ impl<S: BridgePageSource, O: VmxCpuOps, A: VmxonAllocator> VmxBridge<S, O, A> {
         // the VPID is unique; XSAVE areas are the zeroed,
         // page-aligned blocks[2]/[3]. VMX residency on the
         // executing CPU is a precondition of `run`,
-        // discharged by checkout; the run gate withholds
-        // checkout until pin authority lands (#3701).
+        // discharged by checkout; memslot pages are pinned
+        // by the registry for as long as EPT maps them.
         let backend = unsafe {
             VmxRunBackend::new(
                 &vmx_caps,

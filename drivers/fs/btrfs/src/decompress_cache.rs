@@ -343,14 +343,14 @@ fn register_shrinker() {
 }
 
 /// Shrinker `count`: base pages the cache holds. Allocation-free.
-fn shrinker_count() -> usize {
+fn shrinker_count(_ctx: &narf_memory::reclaim::ReclaimCtx) -> usize {
     CACHE.lock().bytes / crate::cache_budget::PAGE
 }
 
 /// Shrinker `scan`: evict least recently used entries worth at most `nr`
 /// base pages, never reporting more. Allocation-free; the lock is taken
 /// per eviction and each entry is freed outside it.
-fn shrinker_scan(nr: usize) -> usize {
+fn shrinker_scan(_ctx: &narf_memory::reclaim::ReclaimCtx, nr: usize) -> usize {
     (shrink_bytes(nr.saturating_mul(crate::cache_budget::PAGE))) / crate::cache_budget::PAGE
 }
 
@@ -397,7 +397,8 @@ pub fn cached_total() -> (usize, usize) {
 /// (tests).
 #[cfg(feature = "kernel-test")]
 pub fn __test_shrinker(nr: usize) -> (usize, usize) {
-    (shrinker_count(), shrinker_scan(nr))
+    let ctx = narf_memory::reclaim::ReclaimCtx::global(nr);
+    (shrinker_count(&ctx), shrinker_scan(&ctx, nr))
 }
 
 /// Cached bytes for `vol` (tests).

@@ -2601,7 +2601,7 @@ const PAGES_PER_CACHED_PAGE: usize = 1;
 /// The reclaimer's view of the cache: unmapped clean pages kept for reuse
 /// (frame plus clean image each). Dirty pages are not reclaimable — they
 /// are the only copy of their data — and the flusher is kicked instead.
-fn shrink_count() -> usize {
+fn shrink_count(_ctx: &narf_memory::reclaim::ReclaimCtx) -> usize {
     // Every clean page is reclaimable, mapped or not; only dirty ones are
     // the sole copy of their data.
     SHARED_FILE_PAGES.try_lock().map_or(0, |pages| {
@@ -2620,7 +2620,7 @@ static RECLAIM_WANTED: AtomicUsize = AtomicUsize::new(0);
 /// the rest of the request goes to the flusher, which unmaps and frees them
 /// from task context (kswapd's `try_to_unmap`). Never waits, never
 /// allocates: a cache lock already held frees nothing this time.
-fn shrink_scan(nr_pages: usize) -> usize {
+fn shrink_scan(_ctx: &narf_memory::reclaim::ReclaimCtx, nr_pages: usize) -> usize {
     let want = nr_pages / PAGES_PER_CACHED_PAGE;
     if want == 0 {
         return 0;
@@ -2655,7 +2655,10 @@ fn shrink_scan(nr_pages: usize) -> usize {
 /// Kernel tests: drop every unmapped clean page, as a reclaim request
 /// for all of them would.
 pub(crate) fn shrink_all_for_test() -> usize {
-    shrink_scan(usize::MAX / 2)
+    shrink_scan(
+        &narf_memory::reclaim::ReclaimCtx::global(usize::MAX / 2),
+        usize::MAX / 2,
+    )
 }
 
 /// Cache pages a reclaim pass looks at per page it frees, at most.

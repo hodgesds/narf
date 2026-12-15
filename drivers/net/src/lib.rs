@@ -129,7 +129,7 @@ pub const SELECTED_INITCALL_NAMES: &[&str] = &[
     "rtl8139",
     #[cfg(feature = "atheros")]
     "atheros",
-    #[cfg(feature = "tg3")]
+    #[cfg(all(feature = "tg3", not(feature = "tg3-module-only")))]
     "tg3",
     #[cfg(all(feature = "vmxnet3", not(feature = "vmxnet3-module-only")))]
     "vmxnet3",
@@ -286,7 +286,7 @@ pub fn register_initcalls() {
         narf_drivers_net_atheros::register();
         InitResult::Ok
     });
-    #[cfg(feature = "tg3")]
+    #[cfg(all(feature = "tg3", not(feature = "tg3-module-only")))]
     narf_init::register(Stage::Subsys, "tg3", || {
         narf_drivers_net_tg3::register();
         InitResult::Ok

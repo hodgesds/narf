@@ -141,9 +141,9 @@ pub use budget::{
 pub use cgroup::{
     apply_affinity, apply_cgroup_cpu, apply_cgroup_cpu_batch, cgroup_cpu_config_for_key,
     cgroup_cycles_for, cgroup_quota_stats, cgroup_set_affinity, clear_affinity, clear_cgroup_cpu,
-    install_cgroup_affinity_hook, install_memory_pid_provider, install_memory_pid_resolver,
-    install_process_task_resolver, install_task_tid_resolver, set_cgroup_quota_group, AffinityHook,
-    CgroupQuotaStats,
+    current_cgroup_pid, install_cgroup_affinity_hook, install_memory_pid_provider,
+    install_memory_pid_resolver, install_process_task_resolver, install_task_tid_resolver,
+    set_cgroup_quota_group, AffinityHook, CgroupQuotaStats,
 };
 pub use cpu_lifecycle::{
     cpu_bring_up, cpu_online, cpu_take_offline, online_count, CpuLifecycle, HotPlugError,

@@ -607,6 +607,15 @@ impl Kind {
             _ => self.rdna2_profile(),
         }
     }
+    /// The RDNA3 discrete die this ring may load graphics firmware for.
+    fn rdna3_chip(self) -> Option<crate::amdgpu_rdna3::Rdna3Chip> {
+        match self {
+            Self::Navi31 => Some(crate::amdgpu_rdna3::Rdna3Chip::Navi31),
+            Self::Navi32 => Some(crate::amdgpu_rdna3::Rdna3Chip::Navi32),
+            Self::Navi33 => Some(crate::amdgpu_rdna3::Rdna3Chip::Navi33),
+            _ => None,
+        }
+    }
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum SmcState {
@@ -1082,6 +1091,17 @@ impl Layout {
             let gc = bank(gpu, discovery::HW_ID_GC, &[(11, 0, 1)], 0, 0xf40)?;
             let rlc = bank(gpu, discovery::HW_ID_GC, &[(11, 0, 1)], 1, 0x4e7e)?;
             Some((gc + 0xf40 * 4, rlc + 0x4e7e * 4))
+        } else if matches!(kind, Kind::Navi31 | Kind::Navi33) {
+            // gfx_v11_0_wait_for_rlc_autoload_complete on GC 11.0.0
+            // (Navi31; Navi33's 11.0.2 shares gc_11_0_0_offset.h, as
+            // the FB-location arm above records): CP_STAT on BASE_IDX
+            // 0, RLC_RLCS_BOOTLOAD_STATUS 0x4e82 on BASE_IDX 1.
+            // Navi32's GC 11.0.3 RLC status offset is not grounded in
+            // tree, so its wait stays refused rather than guessed.
+            let chip = kind.rdna3_chip().unwrap();
+            let gc = bank(gpu, discovery::HW_ID_GC, &[chip.gc_version()], 0, 0xf40)?;
+            let rlc = bank(gpu, discovery::HW_ID_GC, &[chip.gc_version()], 1, 0x4e82)?;
+            Some((gc + 0xf40 * 4, rlc + 0x4e82 * 4))
         } else {
             None
         };
@@ -1808,6 +1828,29 @@ impl Psp {
         }
         self.session.wait_gfx_boot().await
     }
+    /// Load this die's validated RDNA3 discrete graphics set (SDMA,
+    /// PFP/ME/MEC, MES sched+KIQ, RLC with AUTOLOAD_RLC immediately
+    /// after RLC_G, then VCN and DMCUB) once, after TMR setup and the
+    /// SMC load. The set's die must match this ring's die exactly;
+    /// acceptance is not proof of working queues.
+    pub async fn load_gfx_rdna3(
+        &mut self,
+        firmware: &crate::amdgpu_rdna3_firmware::Firmware,
+    ) -> Result<(), Error> {
+        if self.kind.rdna3_chip() != Some(firmware.chip()) {
+            return Err(Error::Unsupported);
+        }
+        self.session.load_gfx_rdna3(firmware).await
+    }
+    /// GC 11.0.0/11.0.2 CP idle/RLC completion status (Navi31/33).
+    /// Navi32 is refused: its GC 11.0.3 RLC status offset is not
+    /// grounded in tree and is never guessed.
+    pub async fn wait_gfx_boot_rdna3(&mut self) -> Result<GfxBootStatus, Error> {
+        if !matches!(self.kind, Kind::Navi31 | Kind::Navi33) {
+            return Err(Error::Unsupported);
+        }
+        self.session.wait_gfx_boot().await
+    }
     fn check_navi48_firmware(
         &self,
         firmware: &crate::amdgpu_navi48_firmware::Firmware,
@@ -2255,6 +2298,68 @@ impl<I: Io> Session<I> {
                 }
                 if kind == 8 {
                     // amdgpu_psp.c: start immediately after UCODE_ID_RLC_G.
+                    self.engine.submit(&command(0x21, &[])).await?;
+                }
+            }
+        }
+        Ok(())
+    }
+    async fn load_gfx_rdna3(
+        &mut self,
+        firmware: &crate::amdgpu_rdna3_firmware::Firmware,
+    ) -> Result<(), Error> {
+        if self.gfx_state != GfxLoadState::Absent
+            || !self.smc_ready()
+            || !self.tmr_ready
+            || self.engine.state != State::Ready
+            || self.payload.is_some()
+        {
+            return Err(Error::Busy);
+        }
+        // Validate the complete set before the first irreversible upload.
+        firmware.validate().map_err(|_| Error::Invalid)?;
+        self.gfx_state = GfxLoadState::Loading;
+        let result = self.load_gfx_rdna3_inner(firmware).await;
+        self.gfx_state = if result.is_ok() {
+            GfxLoadState::Accepted
+        } else {
+            GfxLoadState::Failed
+        };
+        result
+    }
+    async fn load_gfx_rdna3_inner(
+        &mut self,
+        firmware: &crate::amdgpu_rdna3_firmware::Firmware,
+    ) -> Result<(), Error> {
+        use crate::amdgpu_rdna3_firmware::Source;
+        // Source::ALL is Linux's load order for the discrete set (the
+        // Phoenix GC11 order minus IMU, which does not exist here).
+        // One parsed image at a time keeps the poll frame bounded; the
+        // complete immutable set was checked before Loading published.
+        for source in Source::ALL {
+            let image = firmware.image(source).map_err(|_| Error::Invalid)?;
+            for payload in image.payloads() {
+                let kind = payload.firmware_type();
+                let reply = self
+                    .load_ip(payload.bytes(), kind)
+                    .await
+                    .inspect_err(|error| {
+                        use core::fmt::Write as _;
+                        let _ = writeln!(
+                            narf_console::Writer,
+                            "amdgpu: PSP rdna3 firmware {source:?} type={kind} bytes={:#x}: {error:?}",
+                            payload.bytes().len()
+                        );
+                    })?;
+                // linux-lit: 13=GFX_FW_TYPE_VCN; 51=GFX_FW_TYPE_DMUB
+                if matches!(kind, 13 | 51) {
+                    self.record_media(reply, kind, payload.bytes().len() as u64)?;
+                }
+                // linux-lit: 8=GFX_FW_TYPE_RLC_G
+                if kind == 8 {
+                    // Linux starts RLC immediately after RLC_G, before
+                    // the VCN and DMCUB uploads.
+                    // linux-lit: 0x21=GFX_CMD_ID_AUTOLOAD_RLC
                     self.engine.submit(&command(0x21, &[])).await?;
                 }
             }

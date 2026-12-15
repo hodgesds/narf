@@ -99,7 +99,7 @@ extern crate alloc as alloc_crate;
 
 use alloc_crate::collections::VecDeque;
 use alloc_crate::vec::Vec;
-use core::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 
 use narf_lib::sync::IrqSafeSpinLock;
 
@@ -614,6 +614,270 @@ pub fn split_reclaim_target(target: usize, swappiness: u64) -> (usize, usize) {
     let anon_share = target.saturating_mul(sw) / (SWAPPINESS_MAX as usize);
     let file_share = target - anon_share;
     (anon_share, file_share)
+}
+
+// ── Parallel kswapd workers per node (slice D, #3822) ─────────────
+//
+// Daniel's direction (2026-12-14): multiple kswapd workers per NUMA
+// node, count configurable, work partitioned by hashing address
+// ranges across workers so scans are disjoint by construction.
+// Linux runs one kswapd per pgdat and gets reclaim parallelism from
+// direct reclaim in allocating tasks; NARF deliberately keeps
+// allocation-failure reclaim out of the allocator (it only publishes
+// a request), so the parallelism has to live in kswapd itself —
+// this is deliberately beyond the Linux shape.
+//
+// Partitioning: an address maps to one of KSWAPD_HASH_BUCKETS buckets
+// via Fibonacci hashing of its page frame number; buckets are dealt
+// to workers in contiguous ranges. More buckets than workers (256
+// vs ≤16) keeps ranges balanced to ±1 bucket and makes a live
+// resize a bucket-range remap, not a rehash: addresses never change
+// bucket, only bucket→worker ownership changes, and ownership is
+// snapshotted per goal generation (below) so in-flight work always
+// finishes under the assignment it started with. The next
+// generation is published only after the previous one drains
+// (leader barrier in frame), so two assignments never scan at once.
+
+/// Hard cap on kswapd workers per node. Bounds parked task stacks
+/// and bucket-range granularity; explicit configuration clamps here.
+pub const KSWAPD_THREADS_MAX: usize = 16;
+/// Default cap when the count is automatic: min(node CPUs, this).
+/// Explicit configuration may go up to [`KSWAPD_THREADS_MAX`].
+pub const KSWAPD_THREADS_DEFAULT_CAP: usize = 8;
+/// Hash buckets dealt across a node's workers. A power of two well
+/// above the worker cap: balance ±1 bucket, resize = range remap.
+pub const KSWAPD_HASH_BUCKETS: usize = 256;
+
+/// Build-time default from the TOML `[mm] kswapd_threads_per_node`
+/// config (cargo-narf exports it as this env var; see
+/// build/cargo-narf configs) or a direct build env override.
+/// `0`/absent/unparseable = automatic (node CPUs, capped).
+const KSWAPD_THREADS_BUILD: usize = parse_usize_const(option_env!("NARF_KSWAPD_THREADS_PER_NODE"));
+
+const fn parse_usize_const(raw: Option<&str>) -> usize {
+    let Some(raw) = raw else { return 0 };
+    let bytes = raw.as_bytes();
+    let mut value = 0usize;
+    let mut i = 0;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if !b.is_ascii_digit() {
+            return 0;
+        }
+        value = value.saturating_mul(10).saturating_add((b - b'0') as usize);
+        i += 1;
+    }
+    value
+}
+
+/// Configured workers per node: 0 = automatic. Boot cmdline
+/// `kswapd_threads=<n>` overrides the build default at spawn;
+/// `vm.kswapd_threads_per_node` overrides both at runtime.
+static KSWAPD_THREADS: AtomicUsize = AtomicUsize::new(KSWAPD_THREADS_BUILD);
+/// Bumped on every runtime resize; workers re-read the effective
+/// count at each goal generation, so a resize takes effect on the
+/// next pass without disturbing in-flight claims.
+static KSWAPD_THREADS_EPOCH: AtomicU64 = AtomicU64::new(0);
+/// Resize hook installed by frame: spawn any newly-needed workers
+/// and wake the node's pool. Called after the knob changes.
+static KSWAPD_RESIZE_HOOK: AtomicUsize = AtomicUsize::new(0);
+
+/// Parse a kswapd thread-count knob value (cmdline/sysctl/TOML
+/// share this): decimal, `0` = automatic. `None` on garbage.
+pub fn parse_kswapd_threads(raw: &str) -> Option<usize> {
+    let raw = raw.trim();
+    if raw.is_empty() || !raw.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    raw.parse::<usize>().ok()
+}
+
+/// Clamp an explicit count to [1, KSWAPD_THREADS_MAX]; 0 stays 0
+/// (automatic). Clamping is disclosed: sysctl reads back the
+/// clamped value.
+pub fn clamp_kswapd_threads(value: usize) -> usize {
+    if value == 0 {
+        0
+    } else {
+        value.clamp(1, KSWAPD_THREADS_MAX)
+    }
+}
+
+/// Effective workers for a node with `node_cpus` online CPUs:
+/// explicit config clamped, else min(node CPUs, default cap),
+/// at least 1.
+pub fn kswapd_threads_effective(node_cpus: usize) -> usize {
+    let configured = KSWAPD_THREADS.load(Ordering::Relaxed);
+    if configured != 0 {
+        return clamp_kswapd_threads(configured);
+    }
+    node_cpus.clamp(1, KSWAPD_THREADS_DEFAULT_CAP)
+}
+
+/// The raw configured value (0 = automatic), for sysctl readback.
+pub fn kswapd_threads_configured() -> usize {
+    KSWAPD_THREADS.load(Ordering::Relaxed)
+}
+
+/// Runtime resize (`vm.kswapd_threads_per_node`): store the clamped
+/// value, bump the epoch, and run frame's hook to spawn/wake
+/// workers. Shrinking never kills a worker: excess workers finish
+/// their claimed chunk, then park and stop claiming until a later
+/// resize or generation includes them again.
+pub fn set_kswapd_threads_per_node(value: usize) {
+    KSWAPD_THREADS.store(clamp_kswapd_threads(value), Ordering::Release);
+    KSWAPD_THREADS_EPOCH.fetch_add(1, Ordering::AcqRel);
+    let hook = KSWAPD_RESIZE_HOOK.load(Ordering::Acquire);
+    if hook != 0 {
+        // SAFETY: stored by set_kswapd_resize_hook from a live fn().
+        let hook: fn() = unsafe { core::mem::transmute::<usize, fn()>(hook) };
+        hook();
+    }
+}
+
+/// Install frame's spawn/wake hook for runtime resizes.
+pub fn set_kswapd_resize_hook(hook: fn()) {
+    KSWAPD_RESIZE_HOOK.store(hook as usize, Ordering::Release);
+}
+
+/// Current resize epoch (diagnostics/fixtures).
+pub fn kswapd_threads_epoch() -> u64 {
+    KSWAPD_THREADS_EPOCH.load(Ordering::Acquire)
+}
+
+/// Hash bucket for an address: Fibonacci (multiplicative) hashing
+/// of the page frame number, top bits taken. Multiplicative mixing
+/// breaks stride aliasing — contiguous or power-of-two-strided
+/// ranges (the common anon/file layout) spread across buckets
+/// instead of piling onto one worker the way `pfn % workers` would.
+pub fn kswapd_hash_bucket(addr: u64) -> usize {
+    let pfn = addr >> 12;
+    let mixed = pfn.wrapping_mul(0x9E37_79B9_7F4A_7C15);
+    (mixed >> (64 - KSWAPD_HASH_BUCKETS.trailing_zeros())) as usize
+}
+
+/// Worker owning `bucket` when `workers` workers split the bucket
+/// space into contiguous ranges (balanced to ±1 bucket).
+pub fn kswapd_bucket_owner(bucket: usize, workers: usize) -> usize {
+    let workers = workers.clamp(1, KSWAPD_THREADS_MAX);
+    (bucket.min(KSWAPD_HASH_BUCKETS - 1) * workers) / KSWAPD_HASH_BUCKETS
+}
+
+/// True when `worker` (of `workers`) owns `addr`'s bucket — the
+/// disjointness predicate every partitioned scan filters by.
+pub fn kswapd_worker_owns_addr(addr: u64, worker: usize, workers: usize) -> bool {
+    kswapd_bucket_owner(kswapd_hash_bucket(addr), workers) == worker
+}
+
+/// Exact partition of `total` across workers: shares differ by at
+/// most 1 and always sum to `total` (goal accounting stays exact
+/// even before dynamic claiming).
+pub fn kswapd_partition_target(total: usize, worker: usize, workers: usize) -> usize {
+    let workers = workers.clamp(1, KSWAPD_THREADS_MAX);
+    if worker >= workers {
+        return 0;
+    }
+    total / workers + usize::from(worker < total % workers)
+}
+
+// Per-node goal accounting for one reclaim generation. The leader
+// (worker 0) publishes the pass goal; every worker dynamically
+// claims chunks so a fast worker takes more and a slow/parked one
+// never strands its static share. Claims are exact: the sum of
+// granted chunks never exceeds the published goal, and the leader
+// barrier (remaining == 0 && active == 0) is the only point where
+// OOM/ticket completion may run.
+struct NodeGoal {
+    remaining: AtomicUsize,
+    active: AtomicUsize,
+    freed: AtomicUsize,
+    workers: AtomicUsize,
+    generation: AtomicU64,
+}
+impl NodeGoal {
+    const NEW: Self = Self {
+        remaining: AtomicUsize::new(0),
+        active: AtomicUsize::new(0),
+        freed: AtomicUsize::new(0),
+        workers: AtomicUsize::new(1),
+        generation: AtomicU64::new(0),
+    };
+}
+static KSWAPD_GOALS: [NodeGoal; crate::frame::MAX_NUMA_NODES] =
+    [const { NodeGoal::NEW }; crate::frame::MAX_NUMA_NODES];
+
+/// Publish a new goal generation for `node`; returns its
+/// generation id. Caller (leader) must have drained the previous
+/// generation first.
+pub fn kswapd_publish_goal(node: usize, goal_pages: usize, workers: usize) -> u64 {
+    let Some(g) = KSWAPD_GOALS.get(node) else {
+        return 0;
+    };
+    g.workers
+        .store(workers.clamp(1, KSWAPD_THREADS_MAX), Ordering::Release);
+    g.freed.store(0, Ordering::Release);
+    g.active.store(0, Ordering::Release);
+    g.remaining.store(goal_pages, Ordering::Release);
+    g.generation.fetch_add(1, Ordering::AcqRel) + 1
+}
+
+/// Worker-count snapshot of the current generation — helpers
+/// partition by this, not the live knob, so a mid-generation
+/// resize cannot make two assignments scan at once.
+pub fn kswapd_goal_workers(node: usize) -> usize {
+    KSWAPD_GOALS
+        .get(node)
+        .map_or(1, |g| g.workers.load(Ordering::Acquire))
+}
+
+/// Claim up to `want` pages of `node`'s current goal. Granted
+/// chunks across all workers sum to at most the published goal.
+pub fn kswapd_claim_goal(node: usize, want: usize) -> usize {
+    let Some(g) = KSWAPD_GOALS.get(node) else {
+        return 0;
+    };
+    let mut remaining = g.remaining.load(Ordering::Acquire);
+    loop {
+        if remaining == 0 || want == 0 {
+            return 0;
+        }
+        let grant = want.min(remaining);
+        match g.remaining.compare_exchange_weak(
+            remaining,
+            remaining - grant,
+            Ordering::AcqRel,
+            Ordering::Acquire,
+        ) {
+            Ok(_) => {
+                g.active.fetch_add(1, Ordering::AcqRel);
+                return grant;
+            }
+            Err(actual) => remaining = actual,
+        }
+    }
+}
+
+/// Finish a claimed chunk, reporting pages actually freed.
+pub fn kswapd_finish_claim(node: usize, freed: usize) {
+    if let Some(g) = KSWAPD_GOALS.get(node) {
+        g.freed.fetch_add(freed, Ordering::AcqRel);
+        g.active.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
+/// True when the current generation is fully claimed and every
+/// claim has finished — the leader barrier.
+pub fn kswapd_goal_drained(node: usize) -> bool {
+    KSWAPD_GOALS.get(node).is_some_and(|g| {
+        g.remaining.load(Ordering::Acquire) == 0 && g.active.load(Ordering::Acquire) == 0
+    })
+}
+
+/// Pages freed by all workers in the current generation.
+pub fn kswapd_goal_freed(node: usize) -> usize {
+    KSWAPD_GOALS
+        .get(node)
+        .map_or(0, |g| g.freed.load(Ordering::Acquire))
 }
 
 /// `true` when free memory in ANY zone has fallen below that zone's
@@ -1214,6 +1478,110 @@ pub fn plan_watermark_reclaim(
     plan_reclaim_ranges(candidates, reclaim_goal_pages(), max_selected_pages)
 }
 
+// ── Reclaim context (Linux `struct shrink_control`) ───────────────
+//
+// Every reclaim pass now carries WHO it is reclaiming for: the NUMA
+// node whose watermark/request woke kswapd, the memcg being charged
+// (root until memcg charging exists), the page target, and flags.
+// Global caches that cannot yet scope by node/memcg ignore the
+// fields; the per-shrinker scan token below stops concurrent
+// node-scoped passes from overscanning them meanwhile. Node-aware
+// shrinker instances replace the token later without another
+// signature change.
+
+/// Flags on a [`ReclaimCtx`].
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
+#[repr(transparent)]
+pub struct ReclaimFlags(u32);
+
+impl ReclaimFlags {
+    /// No node/memcg scope: reclaim anywhere (drop_caches, legacy
+    /// callers). Set exactly when `node` is `None` via constructors.
+    pub const GLOBAL: ReclaimFlags = ReclaimFlags(1 << 0);
+    /// Background pass from a per-node kswapd.
+    pub const KSWAPD: ReclaimFlags = ReclaimFlags(1 << 1);
+    /// Foreground/direct reclaim by the allocating context.
+    /// Reserved: GlobalAlloc still only publishes a request and
+    /// never reclaims inline (see `GLOBAL_ALLOC_RUNS_SHRINKERS`).
+    pub const DIRECT: ReclaimFlags = ReclaimFlags(1 << 2);
+    /// `drop_caches`: shed everything reclaimable, not a target.
+    pub const DROP_CACHES: ReclaimFlags = ReclaimFlags(1 << 3);
+
+    /// Empty flag set.
+    #[inline]
+    pub const fn empty() -> Self {
+        Self(0)
+    }
+    /// Raw bits, for diagnostics.
+    #[inline]
+    pub const fn bits(self) -> u32 {
+        self.0
+    }
+    /// Are any of `other`'s bits set in `self`?
+    #[inline]
+    pub const fn contains(self, other: ReclaimFlags) -> bool {
+        (self.0 & other.0) == other.0
+    }
+    /// Bitwise-or, returning a new flag set.
+    #[inline]
+    pub const fn union(self, other: ReclaimFlags) -> ReclaimFlags {
+        ReclaimFlags(self.0 | other.0)
+    }
+}
+
+/// One reclaim pass's scope. Plain data, no locks; safe to copy
+/// into shrinker/anon callbacks. Lock ordering: registry lock is
+/// released before scan tokens are claimed, tokens are released
+/// after `scan` returns, and no reclaim lock is held across any
+/// callback. Callbacks must not re-enter `shrink_all*` /
+/// `try_to_free*` (the token makes the inner pass skip busy
+/// shrinkers rather than deadlock, but it will free nothing).
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub struct ReclaimCtx {
+    /// NUMA node being reclaimed for; `None` = global (any node).
+    pub node: Option<usize>,
+    /// Memcg being reclaimed for; 0 = root/global. Plumbed now,
+    /// always root until memcg charging lands.
+    pub memcg: u64,
+    /// Pages this pass should free at most.
+    pub target_pages: usize,
+    /// Pass flags.
+    pub flags: ReclaimFlags,
+}
+
+impl ReclaimCtx {
+    /// Global pass (drop_caches, legacy target-only callers).
+    pub const fn global(target_pages: usize) -> Self {
+        Self {
+            node: None,
+            memcg: 0,
+            target_pages,
+            flags: ReclaimFlags::GLOBAL,
+        }
+    }
+
+    /// Per-node kswapd pass for `node`.
+    pub const fn for_node(node: usize, target_pages: usize) -> Self {
+        Self {
+            node: Some(node),
+            memcg: 0,
+            target_pages,
+            flags: ReclaimFlags::KSWAPD,
+        }
+    }
+
+    /// Same scope, different target (swappiness shares, spill).
+    pub const fn with_target(mut self, target_pages: usize) -> Self {
+        self.target_pages = target_pages;
+        self
+    }
+
+    /// True when this pass may reclaim from any node.
+    pub const fn is_global(self) -> bool {
+        self.node.is_none()
+    }
+}
+
 // ── Shrinker registry (Linux `struct shrinker`) ────────────────────
 //
 // The per-page frame LRU below (`register_page` / `reclaim_target_pages`)
@@ -1235,11 +1603,15 @@ pub fn plan_watermark_reclaim(
 pub struct Shrinker {
     /// Stable identifier for diagnostics (`"page-cache"`, `"dentry"`, …).
     pub name: &'static str,
-    /// Upper bound on the number of reclaimable base pages the cache holds.
-    pub count: fn() -> usize,
-    /// Try to free at most `nr_pages` base pages; returns the number actually
-    /// freed. A callback must never free or report more than its argument.
-    pub scan: fn(usize) -> usize,
+    /// Upper bound on the number of reclaimable base pages the cache
+    /// holds within `ctx`'s scope. Node-blind caches report their
+    /// global total for every ctx (the scan token prevents the
+    /// resulting overscan from becoming concurrent double-scans).
+    pub count: fn(&ReclaimCtx) -> usize,
+    /// Try to free at most `nr_pages` base pages within `ctx`'s
+    /// scope; returns the number actually freed. A callback must
+    /// never free or report more than its argument.
+    pub scan: fn(&ReclaimCtx, usize) -> usize,
 }
 
 /// Max concurrently-registered shrinkers. A fixed array (not a `Vec`)
@@ -1251,6 +1623,26 @@ const MAX_SHRINKERS: usize = 16;
 
 static SHRINKERS: IrqSafeSpinLock<[Option<Shrinker>; MAX_SHRINKERS]> =
     IrqSafeSpinLock::new([None; MAX_SHRINKERS]);
+
+/// Per-slot scan tokens. A shrinker claimed by one reclaim pass is
+/// skipped (not queued) by concurrent passes until its `scan`
+/// returns, so N per-node kswapds no longer overscan the same
+/// global cache N ways. Claimed after the registry lock is dropped
+/// and released after `scan`; never held across the registry lock.
+/// This is the interim mechanism until shrinkers register per-node
+/// instances and can be scanned concurrently per node.
+static SHRINKER_SCAN_TOKENS: [AtomicBool; MAX_SHRINKERS] =
+    [const { AtomicBool::new(false) }; MAX_SHRINKERS];
+
+fn claim_scan_token(slot: usize) -> bool {
+    SHRINKER_SCAN_TOKENS[slot]
+        .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+        .is_ok()
+}
+
+fn release_scan_token(slot: usize) {
+    SHRINKER_SCAN_TOKENS[slot].store(false, Ordering::Release);
+}
 
 /// Register a shrinker. Idempotent by name — re-registering the same
 /// name replaces the entry rather than duplicating it, so a subsystem
@@ -1274,12 +1666,19 @@ pub fn register_shrinker(s: Shrinker) {
     }
 }
 
-/// Total reclaimable base pages across all registered shrinkers.
+/// Total reclaimable base pages across all registered shrinkers,
+/// global scope.
 pub fn shrinkable_pages() -> usize {
+    shrinkable_pages_ctx(&ReclaimCtx::global(0))
+}
+
+/// Total reclaimable base pages across all registered shrinkers
+/// within `ctx`'s scope.
+pub fn shrinkable_pages_ctx(ctx: &ReclaimCtx) -> usize {
     let snap = *SHRINKERS.lock();
     snap.iter()
         .flatten()
-        .map(|s| (s.count)())
+        .map(|s| (s.count)(ctx))
         .fold(0usize, |a, c| a.saturating_add(c))
 }
 
@@ -1304,18 +1703,50 @@ pub fn shrinkable_objects() -> usize {
 /// callback from corrupting the caller's accounting, but cannot undo excess
 /// physical release.
 pub fn shrink_all(target_pages: usize) -> usize {
-    if target_pages == 0 {
+    shrink_all_ctx(&ReclaimCtx::global(target_pages))
+}
+
+/// [`shrink_all`] with an explicit scope: kswapd passes its node,
+/// drop_caches passes global. Shrinkers already being scanned by a
+/// concurrent pass are skipped via their scan token; proportional
+/// shares are computed over the shrinkers this pass actually
+/// claimed, so a busy shrinker does not eat this pass's budget
+/// (the busy pass is already shedding it).
+pub fn shrink_all_ctx(ctx: &ReclaimCtx) -> usize {
+    if ctx.target_pages == 0 {
         return 0;
     }
     let snap = *SHRINKERS.lock();
-    shrink_snapshot(&snap, target_pages)
+    shrink_snapshot(&snap, ctx)
+}
+
+/// Worker-partitioned [`shrink_all_ctx`]: this worker scans only
+/// shrinker slots it owns (`slot % workers == worker`), so parallel
+/// kswapd workers never scan the same cache concurrently.
+/// Proportional shares are computed over the owned subset. Composes
+/// with the per-shrinker scan tokens: slot ownership partitions
+/// kswapd workers, and the token still guards against non-kswapd
+/// callers (drop_caches, another node's pass) scanning a slot this
+/// worker holds.
+pub fn shrink_all_worker(ctx: &ReclaimCtx, worker: usize, workers: usize) -> usize {
+    if ctx.target_pages == 0 || worker >= workers.max(1) {
+        return 0;
+    }
+    let workers = workers.clamp(1, KSWAPD_THREADS_MAX);
+    let mut snap = *SHRINKERS.lock();
+    for (slot, entry) in snap.iter_mut().enumerate() {
+        if slot % workers != worker {
+            *entry = None;
+        }
+    }
+    shrink_snapshot(&snap, ctx)
 }
 
 /// `echo 2 > /proc/sys/vm/drop_caches` (`mm/vmscan.c::drop_slab`): run every
 /// registered shrinker until a pass frees nothing, then return every empty
 /// heap frame to the buddy ([`crate::slab::shrink`]) — the objects those
 /// shrinkers freed only leave `Slab` once their frames do. Returns the base
-/// pages released.
+/// pages released. Global scope: drop_caches sheds every node.
 ///
 /// Sleepable task context with no locks held: the shrinkers take their own
 /// locks and the slab release calls the buddy.
@@ -1326,11 +1757,15 @@ pub fn drop_slab() -> usize {
     const MAX_PASSES: usize = 16;
     let mut freed = 0usize;
     for _ in 0..MAX_PASSES {
-        let reclaimable = shrinkable_pages();
+        let probe = ReclaimCtx {
+            flags: ReclaimFlags::GLOBAL.union(ReclaimFlags::DROP_CACHES),
+            ..ReclaimCtx::global(0)
+        };
+        let reclaimable = shrinkable_pages_ctx(&probe);
         if reclaimable == 0 {
             break;
         }
-        let n = shrink_all(reclaimable);
+        let n = shrink_all_ctx(&probe.with_target(reclaimable));
         freed = freed.saturating_add(n);
         if n == 0 {
             break;
@@ -1339,34 +1774,49 @@ pub fn drop_slab() -> usize {
     freed.saturating_add(crate::slab::shrink())
 }
 
-fn shrink_snapshot(snap: &[Option<Shrinker>; MAX_SHRINKERS], target_pages: usize) -> usize {
-    let total: usize = snap
-        .iter()
-        .flatten()
-        .map(|s| (s.count)())
-        .fold(0usize, |a, c| a.saturating_add(c));
-    if total == 0 {
+fn shrink_snapshot(snap: &[Option<Shrinker>; MAX_SHRINKERS], ctx: &ReclaimCtx) -> usize {
+    let target_pages = ctx.target_pages;
+    if target_pages == 0 {
         return 0;
     }
-    let mut freed = 0usize;
-    for s in snap.iter().flatten() {
-        if freed >= target_pages {
-            break;
-        }
-        let count = (s.count)();
-        if count == 0 {
+    // Claim every available shrinker up front (allocation-free
+    // fixed arrays). Concurrent passes skip claimed slots; shares
+    // below are proportional over claimed shrinkers only.
+    let mut claimed = [false; MAX_SHRINKERS];
+    let mut counts = [0usize; MAX_SHRINKERS];
+    let mut total = 0usize;
+    for (slot, entry) in snap.iter().enumerate() {
+        let Some(shrinker) = entry else {
+            continue;
+        };
+        if !claim_scan_token(slot) {
             continue;
         }
-        // This shrinker's proportional share of the target, at least 1 so a
-        // small cache still contributes when it holds anything. Clamp it to
-        // the remaining global budget before entering subsystem code.
-        let remaining = target_pages - freed;
-        let share = (((target_pages as u128) * (count as u128) / (total as u128)) as usize)
-            .max(1)
-            .min(remaining);
-        let scanned = (s.scan)(share);
-        debug_assert!(scanned <= share, "shrinker exceeded its page budget");
-        freed += scanned.min(share);
+        claimed[slot] = true;
+        counts[slot] = (shrinker.count)(ctx);
+        total = total.saturating_add(counts[slot]);
+    }
+    let mut freed = 0usize;
+    for (slot, entry) in snap.iter().enumerate() {
+        if !claimed[slot] {
+            continue;
+        }
+        // Release each token as soon as its scan is done (or
+        // skipped) so a concurrent pass can take it over.
+        let shrinker = entry.expect("claimed slot was occupied");
+        if freed < target_pages && counts[slot] > 0 && total > 0 {
+            // Proportional share, at least 1 so a small cache still
+            // contributes; clamped to the remaining budget.
+            let remaining = target_pages - freed;
+            let share = (((target_pages as u128) * (counts[slot] as u128) / (total as u128))
+                as usize)
+                .max(1)
+                .min(remaining);
+            let scanned = (shrinker.scan)(ctx, share);
+            debug_assert!(scanned <= share, "shrinker exceeded its page budget");
+            freed += scanned.min(share);
+        }
+        release_scan_token(slot);
     }
     freed
 }
@@ -1472,18 +1922,54 @@ pub const GLOBAL_ALLOC_RUNS_SHRINKERS: bool = false;
 /// before the coarser shrinkers run; with no frames registered it simply
 /// returns 0 and the shrinkers carry the whole target.
 pub fn try_to_free(target: usize) -> usize {
+    try_to_free_ctx(&ReclaimCtx::global(target))
+}
+
+/// [`try_to_free`] with an explicit scope. Both arms are
+/// ctx-scoped: a node-scoped pass drains its own LRU shard first
+/// (spilling to other shards only when home cannot satisfy the
+/// target, per [`reclaim_target_pages_node`]), and the shrinker
+/// arm is scan-token serialized. A global pass walks every shard.
+pub fn try_to_free_ctx(ctx: &ReclaimCtx) -> usize {
+    let target = ctx.target_pages;
     if target == 0 {
         return 0;
     }
-    let freed = reclaim_target_pages(target);
+    let freed = match ctx.node {
+        Some(node) => reclaim_target_pages_node(node, target),
+        None => reclaim_target_pages(target),
+    };
     if freed >= target {
         return freed;
     }
-    let freed = freed + shrink_all(target - freed);
+    let freed = freed + shrink_all_ctx(&ctx.with_target(target - freed));
     if freed < target {
         // The clean caches did not cover the target, so what is left of the
         // page cache is dirty or under writeback: have it written, and a
         // later pass can free it.
+        wake_flushers();
+    }
+    freed
+}
+
+/// Worker-partitioned [`try_to_free_ctx`]: frame-LRU candidates are
+/// filtered to this worker's hash buckets and shrinkers to its
+/// owned slots, so `workers` kswapd threads reclaim disjoint sets
+/// in parallel. `ctx` is the node's kswapd scope (a global ctx
+/// partitions node 0's shard). Only worker 0 wakes flushers (one
+/// wake per pass, not one per worker).
+pub fn try_to_free_worker(ctx: &ReclaimCtx, worker: usize, workers: usize) -> usize {
+    let target = ctx.target_pages;
+    if target == 0 || worker >= workers.max(1) {
+        return 0;
+    }
+    let node = ctx.node.unwrap_or(0);
+    let freed = reclaim_target_pages_worker(node, target, worker, workers);
+    if freed >= target {
+        return freed;
+    }
+    let freed = freed + shrink_all_worker(&ctx.with_target(target - freed), worker, workers);
+    if freed < target && worker == 0 {
         wake_flushers();
     }
     freed
@@ -1539,10 +2025,25 @@ pub fn wake_flushers() {
 /// [`AddressSpace::collect_anon_reclaim_candidates`](crate::address_space::AddressSpace::collect_anon_reclaim_candidates)
 /// and [`plan_reclaim_ranges`] for the pieces an implementation composes.
 pub trait AnonReclaimer: Send + Sync {
-    /// Swap out cold anonymous pages toward `target_pages`; return the number
-    /// of physical pages actually released. Runs in kswapd (kthread) context
-    /// and may allocate; must never be called from the allocation-failure path.
-    fn reclaim_anon(&self, target_pages: usize) -> usize;
+    /// Swap out cold anonymous pages toward `ctx.target_pages`,
+    /// scoped to `ctx.node`/`ctx.memcg` where the policy can; return
+    /// the number of physical pages actually released. Runs in
+    /// kswapd (kthread) context and may allocate; must never be
+    /// called from the allocation-failure path.
+    fn reclaim_anon(&self, ctx: &ReclaimCtx) -> usize;
+
+    /// Worker-partitioned anon reclaim: swap out only ranges whose
+    /// address hash bucket this worker owns, toward
+    /// `ctx.target_pages`. Default keeps the whole scan on worker 0
+    /// (correct, unparallel) until a policy implements the bucket
+    /// filter; the in-tree policy does.
+    fn reclaim_anon_worker(&self, ctx: &ReclaimCtx, worker: usize, _workers: usize) -> usize {
+        if worker == 0 {
+            self.reclaim_anon(ctx)
+        } else {
+            0
+        }
+    }
 }
 
 static ANON_RECLAIMER: IrqSafeSpinLock<Option<&'static dyn AnonReclaimer>> =
@@ -1564,7 +2065,14 @@ pub fn anon_reclaimer_armed() -> bool {
 /// installed. kswapd calls this after `try_to_free` when still under the
 /// watermark. Safe to call in kthread context (may allocate).
 pub fn reclaim_anon_pages(target_pages: usize) -> usize {
-    if target_pages == 0 {
+    reclaim_anon_pages_ctx(&ReclaimCtx::global(target_pages))
+}
+
+/// [`reclaim_anon_pages`] with an explicit scope; kswapd passes
+/// its node so the policy can scope the aspace scan (the current
+/// policy is still node-blind — tracker remainder).
+pub fn reclaim_anon_pages_ctx(ctx: &ReclaimCtx) -> usize {
+    if ctx.target_pages == 0 {
         return 0;
     }
     // `&'static dyn AnonReclaimer` is Copy, so drop the registry lock before
@@ -1573,7 +2081,20 @@ pub fn reclaim_anon_pages(target_pages: usize) -> usize {
         Some(r) => r,
         None => return 0,
     };
-    reclaimer.reclaim_anon(target_pages)
+    reclaimer.reclaim_anon(ctx)
+}
+
+/// Worker-partitioned [`reclaim_anon_pages_ctx`] for parallel
+/// kswapd: `ctx` carries the node scope and this chunk's target.
+pub fn reclaim_anon_pages_worker(ctx: &ReclaimCtx, worker: usize, workers: usize) -> usize {
+    if ctx.target_pages == 0 || worker >= workers.max(1) {
+        return 0;
+    }
+    let reclaimer = match *ANON_RECLAIMER.lock() {
+        Some(r) => r,
+        None => return 0,
+    };
+    reclaimer.reclaim_anon_worker(ctx, worker, workers)
 }
 
 /// Test-only: clear the installed anon reclaimer so a test's mock never leaks
@@ -1590,19 +2111,21 @@ pub fn __reset_anon_reclaimer_for_test() {
 mod anon_reclaimer_tests {
     use super::{
         __reset_anon_reclaimer_for_test, anon_reclaimer_armed, reclaim_anon_pages,
-        register_anon_reclaimer, AnonReclaimer,
+        reclaim_anon_pages_ctx, register_anon_reclaimer, AnonReclaimer, ReclaimCtx,
     };
     use core::sync::atomic::{AtomicUsize, Ordering};
     use narf_kernel_test::{kernel_test_in, TestResult};
 
     static SEEN_TARGET: AtomicUsize = AtomicUsize::new(0);
+    static SEEN_NODE: AtomicUsize = AtomicUsize::new(usize::MAX);
 
     /// Reports it released `min(target, 7)` pages and records the target it saw.
     struct MockAnon;
     impl AnonReclaimer for MockAnon {
-        fn reclaim_anon(&self, target_pages: usize) -> usize {
-            SEEN_TARGET.store(target_pages, Ordering::Relaxed);
-            target_pages.min(7)
+        fn reclaim_anon(&self, ctx: &ReclaimCtx) -> usize {
+            SEEN_TARGET.store(ctx.target_pages, Ordering::Relaxed);
+            SEEN_NODE.store(ctx.node.unwrap_or(usize::MAX), Ordering::Relaxed);
+            ctx.target_pages.min(7)
         }
     }
     static MOCK: MockAnon = MockAnon;
@@ -1629,6 +2152,12 @@ mod anon_reclaimer_tests {
             }
             if reclaim_anon_pages(3) != 3 {
                 return TestResult::Fail("dispatch did not return min(target, released)");
+            }
+            // Node scope is forwarded through the ctx (kswapd path).
+            if reclaim_anon_pages_ctx(&ReclaimCtx::for_node(3, 100)) != 7
+                || SEEN_NODE.load(Ordering::Relaxed) != 3
+            {
+                return TestResult::Fail("ctx node not forwarded to anon reclaimer");
             }
             TestResult::Pass
         })();
@@ -1915,19 +2444,19 @@ mod range_planner_tests {
 mod shrinker_tests {
     use super::{
         __register_shrinker_first_for_test, __reset_shrinkers_for_test,
-        __unregister_shrinker_for_test, register_shrinker, shrink_snapshot, Shrinker,
-        MAX_SHRINKERS,
+        __unregister_shrinker_for_test, claim_scan_token, register_shrinker, release_scan_token,
+        shrink_snapshot, ReclaimCtx, Shrinker, MAX_SHRINKERS,
     };
     use core::sync::atomic::{AtomicUsize, Ordering};
     use narf_kernel_test::{kernel_test_in, TestResult};
 
     static MOCK_AVAIL: AtomicUsize = AtomicUsize::new(0);
 
-    fn mock_count() -> usize {
+    fn mock_count(_ctx: &ReclaimCtx) -> usize {
         MOCK_AVAIL.load(Ordering::Relaxed)
     }
 
-    fn mock_scan(nr: usize) -> usize {
+    fn mock_scan(_ctx: &ReclaimCtx, nr: usize) -> usize {
         let mut freed = 0usize;
         while freed < nr {
             let cur = MOCK_AVAIL.load(Ordering::Relaxed);
@@ -1954,26 +2483,30 @@ mod shrinker_tests {
         };
         let mut snap = [None; MAX_SHRINKERS];
         snap[0] = Some(mock);
-        if shrink_snapshot(&snap, 30) != 30 || MOCK_AVAIL.load(Ordering::Relaxed) != 70 {
+        if shrink_snapshot(&snap, &ReclaimCtx::global(30)) != 30
+            || MOCK_AVAIL.load(Ordering::Relaxed) != 70
+        {
             return TestResult::Fail("30-page shrink budget was not enforced exactly");
         }
         // An over-large target may drain the cache, but the reported return is
         // still the number of base pages actually released.
-        if shrink_snapshot(&snap, 1000) != 70 || MOCK_AVAIL.load(Ordering::Relaxed) != 0 {
+        if shrink_snapshot(&snap, &ReclaimCtx::global(1000)) != 70
+            || MOCK_AVAIL.load(Ordering::Relaxed) != 0
+        {
             return TestResult::Fail("over-target page shrink did not report actual release");
         }
-        if shrink_snapshot(&snap, 0) != 0 {
+        if shrink_snapshot(&snap, &ReclaimCtx::global(0)) != 0 {
             return TestResult::Fail("zero page budget should be a no-op");
         }
         TestResult::Pass
     }
     kernel_test_in!("memory/reclaim", smoke_reclaim_shrinker_page_budget);
 
-    fn production_count() -> usize {
+    fn production_count(_ctx: &ReclaimCtx) -> usize {
         1
     }
 
-    fn production_scan(nr: usize) -> usize {
+    fn production_scan(_ctx: &ReclaimCtx, nr: usize) -> usize {
         nr.min(1)
     }
 
@@ -2009,6 +2542,68 @@ mod shrinker_tests {
     kernel_test_in!(
         "memory/reclaim",
         smoke_reclaim_test_cleanup_preserves_live_registry
+    );
+
+    static SECOND_AVAIL: AtomicUsize = AtomicUsize::new(0);
+    static SECOND_SHARE: AtomicUsize = AtomicUsize::new(0);
+
+    fn second_count(_ctx: &ReclaimCtx) -> usize {
+        SECOND_AVAIL.load(Ordering::Relaxed)
+    }
+
+    fn second_scan(_ctx: &ReclaimCtx, nr: usize) -> usize {
+        SECOND_SHARE.store(nr, Ordering::Relaxed);
+        let freed = nr.min(SECOND_AVAIL.load(Ordering::Relaxed));
+        SECOND_AVAIL.fetch_sub(freed, Ordering::Relaxed);
+        freed
+    }
+
+    // Scan token: a shrinker claimed by a concurrent pass is
+    // skipped, shares are proportional over claimed shrinkers
+    // only, and normal proportional splitting resumes after release.
+    fn smoke_reclaim_shrinker_scan_token_and_proportional() -> TestResult {
+        MOCK_AVAIL.store(75, Ordering::Relaxed);
+        SECOND_AVAIL.store(25, Ordering::Relaxed);
+        SECOND_SHARE.store(0, Ordering::Relaxed);
+        let mut snap = [None; MAX_SHRINKERS];
+        snap[0] = Some(Shrinker {
+            name: "memory-mock-test",
+            count: mock_count,
+            scan: mock_scan,
+        });
+        snap[1] = Some(Shrinker {
+            name: "memory-second-test",
+            count: second_count,
+            scan: second_scan,
+        });
+        // Simulate a concurrent pass holding slot 0's token: this
+        // pass must skip it entirely and give slot 1 the full
+        // target (proportional over claimed = 25/25).
+        if !claim_scan_token(0) {
+            return TestResult::Fail("scan token slot 0 unexpectedly held");
+        }
+        let freed = shrink_snapshot(&snap, &ReclaimCtx::for_node(1, 10));
+        release_scan_token(0);
+        if freed != 10 || MOCK_AVAIL.load(Ordering::Relaxed) != 75 {
+            return TestResult::Fail("busy shrinker was not skipped");
+        }
+        if SECOND_SHARE.load(Ordering::Relaxed) != 10 {
+            return TestResult::Fail("skipped shrinker ate proportional budget");
+        }
+        // Released: 75:15 remaining, target 36 -> shares 30 and 6.
+        SECOND_AVAIL.store(15, Ordering::Relaxed);
+        let freed = shrink_snapshot(&snap, &ReclaimCtx::for_node(0, 36));
+        if freed != 36
+            || MOCK_AVAIL.load(Ordering::Relaxed) != 45
+            || SECOND_AVAIL.load(Ordering::Relaxed) != 9
+        {
+            return TestResult::Fail("proportional shares broken after token release");
+        }
+        TestResult::Pass
+    }
+    kernel_test_in!(
+        "memory/reclaim",
+        smoke_reclaim_shrinker_scan_token_and_proportional
     );
 }
 
@@ -2893,7 +3488,7 @@ pub fn reclaim_target_pages(n: usize) -> usize {
             if freed >= n {
                 break;
             }
-            let got = reclaim_from_shard(node, QUANTUM.min(n - freed));
+            let got = reclaim_from_shard(node, QUANTUM.min(n - freed), None);
             if got > 0 {
                 progress = true;
                 freed += got;
@@ -2902,6 +3497,35 @@ pub fn reclaim_target_pages(n: usize) -> usize {
         if !progress {
             break;
         }
+    }
+    freed
+}
+
+/// Worker-partitioned frame-LRU reclaim for NUMA `node`: the home
+/// shard first (spilling to other shards only once it cannot
+/// satisfy the target, like [`reclaim_target_pages_node`]), but
+/// only candidates whose physical-address hash bucket this worker
+/// owns are isolated, so parallel workers' candidate sets are
+/// disjoint by construction (and the shard lock still pops each
+/// handle at most once). Non-owned candidates stay queued for
+/// their owner.
+pub fn reclaim_target_pages_worker(node: usize, n: usize, worker: usize, workers: usize) -> usize {
+    if n == 0 || node >= MAX_LRU_SHARDS || worker >= workers.max(1) {
+        return 0;
+    }
+    let partition = Some((worker, workers.clamp(1, KSWAPD_THREADS_MAX)));
+    let mut freed = reclaim_from_shard(node, n, partition);
+    if freed >= n {
+        return freed;
+    }
+    for other in 0..MAX_LRU_SHARDS {
+        if freed >= n {
+            break;
+        }
+        if other == node {
+            continue;
+        }
+        freed += reclaim_from_shard(other, n - freed, partition);
     }
     freed
 }
@@ -2917,7 +3541,7 @@ pub fn reclaim_target_pages_node(node: usize, n: usize) -> usize {
     if n == 0 || node >= MAX_LRU_SHARDS {
         return 0;
     }
-    let mut freed = reclaim_from_shard(node, n);
+    let mut freed = reclaim_from_shard(node, n, None);
     if freed >= n {
         return freed;
     }
@@ -2928,7 +3552,7 @@ pub fn reclaim_target_pages_node(node: usize, n: usize) -> usize {
         if other == node {
             continue;
         }
-        freed += reclaim_from_shard(other, n - freed);
+        freed += reclaim_from_shard(other, n - freed, None);
     }
     freed
 }
@@ -2939,8 +3563,10 @@ pub fn reclaim_target_pages_node(node: usize, n: usize) -> usize {
 /// with no lock held, and the outcome router is the only place a
 /// handle re-enters a list: accessed survivor → `active`, plain
 /// survivor → back of `inactive`, `Freed`/pending-unregister →
-/// slot dropped, never re-queued.
-fn reclaim_from_shard(node: usize, n: usize) -> usize {
+/// slot dropped, never re-queued. With a worker `partition`,
+/// candidates outside the worker's hash buckets are skipped in
+/// place (never isolated), so parallel workers stay disjoint.
+fn reclaim_from_shard(node: usize, n: usize, partition: Option<(usize, usize)>) -> usize {
     if n == 0 {
         return 0;
     }
@@ -2953,22 +3579,42 @@ fn reclaim_from_shard(node: usize, n: usize) -> usize {
         let mut cand_len = 0usize;
         {
             let mut state = shard(node).lock();
-            while cand_len < take {
-                let Some(handle) = state.inactive.pop_front() else {
-                    break;
-                };
-                let Some(entry) = state.entry_mut(handle) else {
+            // Scan from the front (oldest) for candidates; with a
+            // partition, skip other workers' buckets in place
+            // (before isolating, so non-owned entries are untouched).
+            let mut scanned = 0usize;
+            while cand_len < take && scanned < state.inactive.len() {
+                let pos = scanned;
+                let handle = state.inactive[pos];
+                let Some(idx) = state.find(handle) else {
+                    state.inactive.remove(pos);
                     continue; // phantom: drop, keep filling
                 };
+                let entry = state.slots[idx].entry.expect("find checked");
                 if entry.flags.contains(PageFlags::RECLAIMING) {
-                    continue; // another pass owns it; drop stale entry
+                    // Another reclaimer isolated it; it should not
+                    // be on a list at all. Drop the stale entry
+                    // rather than double-invoking its handler.
+                    state.inactive.remove(pos);
+                    continue;
                 }
-                entry.flags = entry
+                if let Some((worker, workers)) = partition {
+                    if !kswapd_worker_owns_addr(entry.phys.as_u64(), worker, workers) {
+                        scanned += 1;
+                        continue;
+                    }
+                }
+                // Isolate: mark in-flight and clear ACCESSED so an
+                // ACCESSED bit at outcome time unambiguously means
+                // "accessed during the callback".
+                let entry_mut = state.slots[idx].entry.as_mut().expect("find checked");
+                entry_mut.flags = entry_mut
                     .flags
                     .union(PageFlags::RECLAIMING)
                     .without(PageFlags::ACCESSED)
                     .without(PageFlags::ON_ACTIVE);
-                let entry = *entry;
+                let entry = *entry_mut;
+                state.inactive.remove(pos);
                 let locked = entry.flags.contains(PageFlags::LOCKED);
                 cand[cand_len] = Some((handle, entry.phys, entry.flags, entry.reclaim_fn, locked));
                 cand_len += 1;
@@ -3376,4 +4022,149 @@ mod tests {
         TestResult::Pass
     }
     kernel_test_in!("memory/reclaim", smoke_reclaim_promote_back_via_sweep);
+}
+
+/// Parallel-kswapd partition/knob/goal fixtures (slice D, #3822).
+mod parallel_kswapd_tests {
+    use super::{
+        clamp_kswapd_threads, kswapd_bucket_owner, kswapd_claim_goal, kswapd_finish_claim,
+        kswapd_goal_drained, kswapd_goal_freed, kswapd_hash_bucket, kswapd_partition_target,
+        kswapd_publish_goal, kswapd_threads_configured, kswapd_threads_effective,
+        kswapd_worker_owns_addr, parse_kswapd_threads, set_kswapd_threads_per_node,
+        KSWAPD_HASH_BUCKETS, KSWAPD_THREADS_DEFAULT_CAP, KSWAPD_THREADS_MAX,
+    };
+    use narf_kernel_test::{kernel_test_in, TestResult};
+
+    fn smoke_kswapd_partition_disjoint_coverage() -> TestResult {
+        // Every bucket has exactly one owner for every worker count,
+        // ranges balanced to +-1 bucket.
+        for workers in 1..=KSWAPD_THREADS_MAX {
+            let mut counts = [0usize; KSWAPD_THREADS_MAX];
+            for bucket in 0..KSWAPD_HASH_BUCKETS {
+                let owner = kswapd_bucket_owner(bucket, workers);
+                if owner >= workers {
+                    return TestResult::Fail("bucket owner out of range");
+                }
+                counts[owner] += 1;
+            }
+            let (min, max) = (
+                *counts[..workers].iter().min().unwrap(),
+                *counts[..workers].iter().max().unwrap(),
+            );
+            if max - min > 1 || counts[..workers].iter().sum::<usize>() != KSWAPD_HASH_BUCKETS {
+                return TestResult::Fail("bucket ranges unbalanced or incomplete");
+            }
+            // Address-level: exactly one owner per address, including
+            // power-of-two strides that would alias under pfn%workers.
+            for i in 0..4096u64 {
+                for addr in [i << 12, (i << 21) + 0x1000, i.wrapping_mul(0x10_0000)] {
+                    let owners = (0..workers)
+                        .filter(|w| kswapd_worker_owns_addr(addr, *w, workers))
+                        .count();
+                    if owners != 1 {
+                        return TestResult::Fail("address must have exactly one owner");
+                    }
+                }
+            }
+        }
+        // Stride spread: 256 pages at 2MiB stride hit many buckets.
+        let mut seen = [false; KSWAPD_HASH_BUCKETS];
+        for i in 0..256u64 {
+            seen[kswapd_hash_bucket(i << 21)] = true;
+        }
+        if seen.iter().filter(|b| **b).count() < 200 {
+            return TestResult::Fail("fibonacci hash must spread strided pages");
+        }
+        TestResult::Pass
+    }
+    kernel_test_in!("memory/reclaim", smoke_kswapd_partition_disjoint_coverage);
+
+    fn smoke_kswapd_knob_parse_clamp_effective() -> TestResult {
+        if parse_kswapd_threads("4") != Some(4)
+            || parse_kswapd_threads("0") != Some(0)
+            || parse_kswapd_threads(" 8 ") != Some(8)
+            || parse_kswapd_threads("").is_some()
+            || parse_kswapd_threads("-1").is_some()
+            || parse_kswapd_threads("4x").is_some()
+        {
+            return TestResult::Fail("knob parse");
+        }
+        if clamp_kswapd_threads(0) != 0
+            || clamp_kswapd_threads(1) != 1
+            || clamp_kswapd_threads(999) != KSWAPD_THREADS_MAX
+        {
+            return TestResult::Fail("knob clamp");
+        }
+        let saved = kswapd_threads_configured();
+        let result = (|| {
+            set_kswapd_threads_per_node(0);
+            if kswapd_threads_effective(1) != 1
+                || kswapd_threads_effective(4) != 4
+                || kswapd_threads_effective(64) != KSWAPD_THREADS_DEFAULT_CAP
+                || kswapd_threads_effective(0) != 1
+            {
+                return TestResult::Fail("automatic effective count");
+            }
+            set_kswapd_threads_per_node(999);
+            if kswapd_threads_configured() != KSWAPD_THREADS_MAX
+                || kswapd_threads_effective(2) != KSWAPD_THREADS_MAX
+            {
+                return TestResult::Fail("explicit clamp readback");
+            }
+            set_kswapd_threads_per_node(3);
+            if kswapd_threads_effective(64) != 3 {
+                return TestResult::Fail("explicit effective count");
+            }
+            TestResult::Pass
+        })();
+        set_kswapd_threads_per_node(saved);
+        result
+    }
+    kernel_test_in!("memory/reclaim", smoke_kswapd_knob_parse_clamp_effective);
+
+    fn smoke_kswapd_goal_claims_exact() -> TestResult {
+        // Partition shares sum exactly for awkward totals.
+        for total in [0usize, 1, 7, 100, 4097] {
+            for workers in 1..=KSWAPD_THREADS_MAX {
+                let sum: usize = (0..workers)
+                    .map(|w| kswapd_partition_target(total, w, workers))
+                    .sum();
+                if sum != total {
+                    return TestResult::Fail("partition shares must sum to total");
+                }
+            }
+        }
+        // Dynamic claims: simulated workers drain a goal exactly,
+        // never overshoot, barrier only after all finishes.
+        let node = crate::frame::MAX_NUMA_NODES - 1;
+        kswapd_publish_goal(node, 1000, 8);
+        let mut granted = 0usize;
+        let mut claims = [0usize; 8];
+        for (i, claim) in claims.iter_mut().enumerate() {
+            *claim = kswapd_claim_goal(node, 64 + i * 37);
+            granted += *claim;
+        }
+        while granted < 1000 {
+            let g = kswapd_claim_goal(node, 128);
+            if g == 0 {
+                return TestResult::Fail("goal stranded before drain");
+            }
+            granted += g;
+            kswapd_finish_claim(node, g);
+        }
+        if granted != 1000 || kswapd_claim_goal(node, 1) != 0 {
+            return TestResult::Fail("claims must grant exactly the goal");
+        }
+        if kswapd_goal_drained(node) {
+            return TestResult::Fail("barrier before finishes");
+        }
+        for claim in claims {
+            kswapd_finish_claim(node, claim);
+        }
+        if !kswapd_goal_drained(node) || kswapd_goal_freed(node) != 1000 {
+            return TestResult::Fail("drained goal accounting");
+        }
+        TestResult::Pass
+    }
+    kernel_test_in!("memory/reclaim", smoke_kswapd_goal_claims_exact);
 }

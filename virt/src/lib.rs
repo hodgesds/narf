@@ -22,9 +22,11 @@
 //! - [`host`]: chardev model, capability-gated open, fd
 //!   hierarchy (system/vm/vcpu), ioctl dispatch toward Linux
 //!   ABI v12 parity, honest `KVM_CHECK_EXTENSION`.
-//! - [`memslot`]: `KVM_SET_USER_MEMORY_REGION` registry with
-//!   injected pin validation; frame/TCB memory can never be a
-//!   memslot.
+//! - [`memslot`]: `KVM_SET_USER_MEMORY_REGION` registry over
+//!   real pinned pages (the devfs bridge pins through the
+//!   memory manager's GUP path under an mmu-interval
+//!   notifier); leaves install only from the pinned set and
+//!   frame/TCB memory can never be a memslot.
 //! - [`vcpu`]: vCPU thread model (scheduler task mode bit,
 //!   forced-exit flag, HLT wait queue), `kvm_run` exit
 //!   marshalling, regs/sregs/FPU/XSAVE/XCRS/debugregs
@@ -87,14 +89,14 @@
 //! VMX MMIO decode (the VMX bridge reads nothing until the
 //! kernel adapter supplies one, so MMIO decode reports an
 //! emulation error), in-kernel
-//! irqchip/PIT delivery (P3b models in [`irqchip`]; exit-path
-//! routing and injection not wired), guest entry itself (the
-//! bridges construct a real SVM or VMX backend per vCPU on
-//! `KVM_CREATE_VCPU` and drive `svm_cpu`/`vmx_cpu` residency
-//! acquire/release around `KVM_RUN` checkout, but the run
-//! gate keeps `KVM_RUN` at `ENOSYS` until the memory
-//! manager's pin authority lands — XSAVE areas are wired,
-//! so pin authority is the last gate flag), eventfd
+//! irqchip/PIT delivery (P3b models in [`irqchip`];
+//! exit-path routing and injection not wired), guest
+//! entry itself (the bridges construct a real SVM or VMX
+//! backend per vCPU on `KVM_CREATE_VCPU`, drive
+//! `svm_cpu`/`vmx_cpu` residency acquire/release around
+//! `KVM_RUN` checkout, memslots are backed by real MM pins,
+//! and backends carry XSAVE areas — the run gate is open
+//! when the host XSAVE mask is usable), eventfd
 //! subsystem hookup, hardware validation. The devfs node
 //! is registered by the filesystem adapter above, visible
 //! only with a selectable backend. Nothing in this crate

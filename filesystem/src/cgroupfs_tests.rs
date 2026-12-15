@@ -41,6 +41,10 @@ use crate::{DirOps, FileType, FsInstance};
 #[path = "cgroupfs_hugetlb_tests.rs"]
 mod hugetlb;
 
+#[cfg(feature = "cgroup-io")]
+#[path = "cgroupfs_io_tests.rs"]
+mod io_throttle;
+
 // Single-poll future driver — every cgroupfs future is Ready on first
 // poll (no external await points).
 fn poll_once<F: core::future::Future>(mut fut: F) -> Option<F::Output> {
@@ -1535,13 +1539,13 @@ static HIGH_RECLAIM_SCANS: core::sync::atomic::AtomicUsize =
     core::sync::atomic::AtomicUsize::new(0);
 
 #[cfg(feature = "cgroup-memory")]
-fn high_reclaim_count() -> usize {
+fn high_reclaim_count(_ctx: &narf_memory::reclaim::ReclaimCtx) -> usize {
     // Report 1 so proportional-pressure `shrink_all` always scans us.
     1
 }
 
 #[cfg(feature = "cgroup-memory")]
-fn high_reclaim_scan(_nr: usize) -> usize {
+fn high_reclaim_scan(_ctx: &narf_memory::reclaim::ReclaimCtx, _nr: usize) -> usize {
     HIGH_RECLAIM_SCANS.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
     0 // frees nothing; the point is that reclaim was attempted
 }
@@ -1628,11 +1632,11 @@ static MAX_OOM_CONSULTED: core::sync::atomic::AtomicBool =
     core::sync::atomic::AtomicBool::new(false);
 
 #[cfg(feature = "cgroup-memory")]
-fn max_reclaim_count() -> usize {
+fn max_reclaim_count(_ctx: &narf_memory::reclaim::ReclaimCtx) -> usize {
     1
 }
 #[cfg(feature = "cgroup-memory")]
-fn max_reclaim_scan(_nr: usize) -> usize {
+fn max_reclaim_scan(_ctx: &narf_memory::reclaim::ReclaimCtx, _nr: usize) -> usize {
     MAX_RECLAIM_SCANS.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
     0
 }

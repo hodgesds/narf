@@ -301,7 +301,7 @@ pub fn register_for_reclaim(cache: &Arc<PageCache>) {
 
 /// Shrinker `count`: total clean, evictable pages across all live caches.
 /// Allocation-free.
-fn page_cache_shrinker_count() -> usize {
+fn page_cache_shrinker_count(_ctx: &narf_memory::reclaim::ReclaimCtx) -> usize {
     let g = PAGE_CACHE_REGISTRY.lock();
     let mut n = 0usize;
     for w in g.iter() {
@@ -314,7 +314,7 @@ fn page_cache_shrinker_count() -> usize {
 
 /// Shrinker `scan`: shed up to `nr` clean pages across live caches.
 /// Allocation-free (upgrades a `Weak` — no heap — and evicts in place).
-fn page_cache_shrinker_scan(nr: usize) -> usize {
+fn page_cache_shrinker_scan(_ctx: &narf_memory::reclaim::ReclaimCtx, nr: usize) -> usize {
     let g = PAGE_CACHE_REGISTRY.lock();
     let mut freed = 0usize;
     for w in g.iter() {

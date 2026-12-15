@@ -2082,7 +2082,7 @@ pub fn frames_held() -> usize {
 /// 256 pages. Only blocks whose whole frame is central-resident are actually
 /// reclaimable, so this can still over-estimate; the reclaimer tolerates a
 /// shrinker returning less than its proportional share.
-fn slab_reclaimable_count() -> usize {
+fn slab_reclaimable_count(_ctx: &crate::reclaim::ReclaimCtx) -> usize {
     let mut n = 0usize;
     for (class_index, class) in CLASSES.iter().enumerate() {
         let grown = class.grown.load(Ordering::Relaxed);
@@ -2098,7 +2098,7 @@ fn slab_reclaimable_count() -> usize {
 /// divided across all classes still to visit. This gives the 4 KiB class a
 /// reclaim opportunity on every pass without allowing it to consume the
 /// entire target while other classes hold reclaimable frames.
-fn slab_shrink(target_pages: usize) -> usize {
+fn slab_shrink(_ctx: &crate::reclaim::ReclaimCtx, target_pages: usize) -> usize {
     slab_shrink_tallied(target_pages, &mut [0; N_CLASSES])
 }
 
@@ -2176,7 +2176,11 @@ pub fn reclaim_empty_frames_to_buddy(target_pages: usize) -> usize {
         if DIRECT_RECLAIM_ACTIVE[cpu].swap(true, Ordering::AcqRel) {
             return 0;
         }
-        let freed = slab_shrink(target_pages);
+        let ctx = crate::reclaim::ReclaimCtx {
+            flags: crate::reclaim::ReclaimFlags::GLOBAL.union(crate::reclaim::ReclaimFlags::DIRECT),
+            ..crate::reclaim::ReclaimCtx::global(target_pages)
+        };
+        let freed = slab_shrink(&ctx, target_pages);
         DIRECT_RECLAIM_ACTIVE[cpu].store(false, Ordering::Release);
         freed
     })

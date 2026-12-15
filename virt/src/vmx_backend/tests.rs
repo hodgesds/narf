@@ -9,7 +9,6 @@ use super::*;
 use alloc::boxed::Box;
 use alloc::vec;
 
-use narf_arch::x86_64::kvm_backend::PinError;
 use narf_arch::x86_64::slat::{ENTRIES_PER_TABLE, EPT_CACHE_WB};
 use narf_arch::x86_64::vmx_guest::{cr0, cr4, efer, SoftVmcs, AR_UNUSABLE};
 
@@ -169,16 +168,6 @@ impl PagePool for FixturePool {
     }
 }
 
-#[derive(Debug)]
-struct FixtureAuthority;
-
-impl PinAuthority for FixtureAuthority {
-    fn pin_page(&mut self, hva: u64, _readonly: bool) -> Result<u64, PinError> {
-        Ok(HPA_BASE + (hva - 0x1000_0000))
-    }
-    fn unpin_page(&mut self, _hva: u64) {}
-}
-
 /// Host-physical memory backing the RAM slot.
 #[derive(Debug)]
 struct FixturePhys {
@@ -228,10 +217,10 @@ fn registry() -> MemslotRegistry {
     reg
 }
 
-type FixtureBackend = VmxRunBackend<FixturePool, FixtureAuthority>;
+type FixtureBackend = VmxRunBackend<FixturePool>;
 
 fn backend(phys: &'static (dyn HostPhysRead + Sync)) -> FixtureBackend {
-    let slat = VmxSlat::new(FixturePool::new(), FixtureAuthority, EPT_CACHE_WB, vec![]).unwrap();
+    let slat = VmxSlat::new(FixturePool::new(), EPT_CACHE_WB, vec![]).unwrap();
     let page = Box::leak(Box::new([0u64; 512])).as_mut_ptr().cast::<u8>();
     // SAFETY: fixture — the VMCS page is a leaked buffer,
     // and `run_fixture` never executes a VMX instruction.
