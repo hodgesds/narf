@@ -514,7 +514,7 @@ fn unpublish_perf_event(file: &PerfEventFile) {
 static EXCLUSIVE_PERF_EVENTS: AtomicUsize = AtomicUsize::new(0);
 
 /// Registered `PERF_FLAG_PID_CGROUP` events.
-#[cfg(feature = "kernel-test")]
+#[cfg(all(feature = "kernel-test", feature = "cgroup"))]
 pub(crate) fn cgroup_event_count_for_test() -> usize {
     CGROUP_PERF_EVENTS.load(Ordering::Acquire)
 }
