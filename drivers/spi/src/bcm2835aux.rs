@@ -32,14 +32,15 @@
 //! - AUX block enable: on Linux the `clocks` provider is
 //!   `clk-bcm2835-aux`, and its prepare/enable is what sets this
 //!   peripheral's bit in the shared `AUX_ENABLES` register; the
-//!   SPI driver itself never touches that register. NARF has no
-//!   aux-clock provider yet, so the probe resolves `clocks`
-//!   through the clock framework and, when resolution or the
-//!   rate fails, refuses *before* mapping or touching the
-//!   registers, leaving the node unbound for a later walk (the
-//!   DT registry's deferred-probe posture). No clock rate is
-//!   invented, and a bus whose block may still be clock-gated
-//!   is never registered.
+//!   SPI driver itself never touches that register. NARF's
+//!   provider is `bcm2835_aux_clk` in `drivers/platform`; the
+//!   probe resolves `clocks` through the clock framework and,
+//!   when resolution or the rate fails (no provider bound, or
+//!   its parent VPU rate unstated), refuses *before* mapping or
+//!   touching the registers, leaving the node unbound for a
+//!   later walk (the DT registry's deferred-probe posture). No
+//!   clock rate is invented, and a bus whose block may still
+//!   be clock-gated is never registered.
 //! - Chip-selects: Linux does not rely on the native CS lines
 //!   (they assert together and ignore CS-high) and uses
 //!   `cs-gpios`; `num_chipselect = 1` is kept only for legacy
@@ -462,9 +463,11 @@ fn dt_probe(blob: &'static [u8], path: &str) -> Result<(), narf_bus::ProbeError>
     }
     // Clock first, before mapping or touching registers: on
     // Linux the aux clock's prepare/enable ungates the block
-    // (AUX_ENABLES), and probe fails without it. Until an
-    // aux-clock provider exists, resolution defers and the
-    // node stays unbound for a later walk (module docs).
+    // (AUX_ENABLES), and probe fails without it. The
+    // bcm2835-aux-clk provider registers ahead of this node
+    // in the tree walk; if it or its parent rate is absent,
+    // resolution defers and the node stays unbound for a
+    // later walk (module docs).
     narf_clk::register_dt_fixed_clocks(blob);
     let clock = node.clock.and_then(|(phandle, specifier)| {
         let clock = narf_clk::lookup_recorded(phandle, specifier).ok()?;
