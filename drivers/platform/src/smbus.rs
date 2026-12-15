@@ -274,8 +274,8 @@ impl Smbus {
         // dig into device.bars directly.
         let io_base = io_bar4(device).ok_or(SmbusError::BarMissing)?;
         let host_notify_capable = host_has_host_notify(device.id.vendor, device.id.device);
-        // SAFETY: x86_64 PIO; SMBus IO window owned by us.
         let original_slvcmd = if host_notify_capable {
+            // SAFETY: x86_64 PIO; SMBus IO window owned by us.
             unsafe { pio_in8(io_base + SMB_SLV_CMD) }
         } else {
             0

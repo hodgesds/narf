@@ -2339,7 +2339,7 @@ mod tests {
             _ => return TestResult::Fail("manager alert must refresh packs"),
         }
         match sub.batteries()[0].last_status {
-            Some((w, _)) if w == 0x02C0 => {}
+            Some((0x02C0, _)) => {}
             _ => return TestResult::Fail("manager alert refresh missed new status"),
         }
         TestResult::Pass
