@@ -281,10 +281,17 @@ fn smoke_abi_bpf_prog_load_neg() -> TestResult {
             return Err("an unimplemented prog_type did not return EINVAL");
         }
         // BPF_PROG_TYPE_CGROUP_DEVICE (15) -- the DeviceAllow= filter systemd
-        // probes for. Same code path, same required errno.
+        // probes for. With cgroups built in it is the device controller and
+        // loads (`abi_bpf_cgroup_device_tests`); without them it is absent
+        // from the build, with the same required errno as any other type.
         const BPF_PROG_TYPE_CGROUP_DEVICE: u32 = 15;
-        if load_prog(BPF_PROG_TYPE_CGROUP_DEVICE, &ret_imm(0)) != Some(EINVAL) {
-            return Err("CGROUP_DEVICE prog load did not return EINVAL");
+        let expected = if cfg!(feature = "cgroup") {
+            load_prog(BPF_PROG_TYPE_CGROUP_DEVICE, &ret_imm(0)).is_some_and(|fd| fd >= 0)
+        } else {
+            load_prog(BPF_PROG_TYPE_CGROUP_DEVICE, &ret_imm(0)) == Some(EINVAL)
+        };
+        if !expected {
+            return Err("CGROUP_DEVICE prog load did not match the cgroup feature");
         }
         Ok(())
     })

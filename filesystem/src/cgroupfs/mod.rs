@@ -251,7 +251,15 @@ pub struct Cgroup {
     /// fixing `set_owners` alone did not clear it. Absent entry = the
     /// kind-derived default from `stat()`.
     file_modes: IrqSafeSpinLock<BTreeMap<u64, u16>>,
+    /// `cgroup->bpf`: per-attach-type state that another subsystem hangs on
+    /// this cgroup (BPF cgroup programs). Opaque here because cgroupfs sits
+    /// below the BPF crate; dropped with the cgroup, as Linux's
+    /// `cgroup_bpf_release` detaches a freed cgroup's programs.
+    attachments: IrqSafeSpinLock<BTreeMap<u32, CgroupAttachment>>,
 }
+
+/// One entry of [`Cgroup`]'s attachment table. See [`Cgroup::attachment`].
+pub type CgroupAttachment = Arc<dyn core::any::Any + Send + Sync>;
 
 impl core::fmt::Debug for Cgroup {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
@@ -288,6 +296,7 @@ impl Cgroup {
             file_owners: IrqSafeSpinLock::new(BTreeMap::new()),
             mode: IrqSafeSpinLock::new(0o755),
             file_modes: IrqSafeSpinLock::new(BTreeMap::new()),
+            attachments: IrqSafeSpinLock::new(BTreeMap::new()),
         })
     }
 
@@ -327,12 +336,44 @@ impl Cgroup {
             file_owners: IrqSafeSpinLock::new(BTreeMap::new()),
             mode: IrqSafeSpinLock::new(0o755),
             file_modes: IrqSafeSpinLock::new(BTreeMap::new()),
+            attachments: IrqSafeSpinLock::new(BTreeMap::new()),
         })
     }
 
     #[inline]
     fn is_root(&self) -> bool {
         self.parent.is_none()
+    }
+
+    /// The cgroup id: its stable inode number, which is what Linux reports
+    /// as `cgroup_id()` and `bpf_link_info.cgroup.cgroup_id`.
+    pub fn cgroup_id(&self) -> u64 {
+        self.ino
+    }
+
+    /// The parent cgroup, `None` for the root.
+    pub fn parent_cgroup(&self) -> Option<&Arc<Cgroup>> {
+        self.parent.as_ref()
+    }
+
+    /// The attachment stored under `key`, if any.
+    pub fn attachment(&self, key: u32) -> Option<CgroupAttachment> {
+        self.attachments.lock().get(&key).cloned()
+    }
+
+    /// Store (`Some`) or clear (`None`) the attachment under `key`. Callers
+    /// serialise their own read-modify-write cycles.
+    pub fn set_attachment(&self, key: u32, value: Option<CgroupAttachment>) {
+        let old = {
+            let mut table = self.attachments.lock();
+            match value {
+                Some(v) => table.insert(key, v),
+                None => table.remove(&key),
+            }
+        };
+        // Drop the previous value outside the lock: it may hold the last
+        // reference to programs whose teardown takes other locks.
+        drop(old);
     }
 
     /// Effective frozen state: a cgroup is frozen if it *or any
@@ -631,6 +672,23 @@ fn root() -> Arc<Cgroup> {
     }
 
     root
+}
+
+/// The cgroup process `pid` (an outer pid) belongs to, `None` while it is
+/// unplaced. Unlike the internal fallback this never constructs the root,
+/// so it does not allocate.
+pub fn task_cgroup(pid: u64) -> Option<Arc<Cgroup>> {
+    TASK_CGROUP.lock().get(&pid).cloned()
+}
+
+/// The cgroup at cgroupfs-relative `path` (`""` or `"/"` is the root).
+pub fn cgroup_by_path(path: &str) -> Option<Arc<Cgroup>> {
+    let mut cur = root();
+    for comp in path.split('/').filter(|c| !c.is_empty()) {
+        let next = cur.children.lock().get(comp).cloned();
+        cur = next?;
+    }
+    Some(cur)
 }
 
 /// Resolve the cgroup a pid currently belongs to (root if unplaced).
@@ -972,14 +1030,7 @@ pub fn attach_thread_by_path(
 ///
 /// Linux ref: `kernel/cgroup/cgroup.c::cgroup_css_set_fork`.
 pub fn attach_by_path(path: &str, pid: u64) -> Result<(), FsError> {
-    let mut cur = root();
-    for comp in path.split('/').filter(|c| !c.is_empty()) {
-        let next = cur.children.lock().get(comp).cloned();
-        match next {
-            Some(n) => cur = n,
-            None => return Err(FsError::NotFound),
-        }
-    }
+    let cur = cgroup_by_path(path).ok_or(FsError::NotFound)?;
     place(pid, &cur)
 }
 

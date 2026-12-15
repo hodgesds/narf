@@ -244,6 +244,17 @@ impl ArgFlags {
     /// Constant offset selecting one exact field of an earlier object arg.
     /// The copied width comes from an earlier `SIZED_BY_NEXT` memory argument.
     pub const OBJECT_FIELD_OFFSET: ArgFlags = ArgFlags(1 << 6);
+    /// A context word that packs Linux-shaped sub-word fields.
+    ///
+    /// Only meaningful on a scalar context field. A load of 1, 2 or 4 bytes
+    /// at its natural alignment inside the word is admitted and reads the
+    /// little-endian bytes it names, the way Linux's
+    /// `bpf_ctx_narrow_access_ok()` admits narrow loads of a `__u32` field.
+    /// It exists for program types whose Linux context is a fixed struct of
+    /// `__u32`s that real loaders read with `BPF_W` (`struct
+    /// bpf_cgroup_dev_ctx`); every other context keeps the one-field-per-word
+    /// rule of spec §1.6.
+    pub const PACKED_CTX: ArgFlags = ArgFlags(1 << 7);
 
     /// Bits 8..15 carry a [`Self::fixed_size`] byte count.
     const FIXED_SIZE_SHIFT: u32 = 8;

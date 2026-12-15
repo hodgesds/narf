@@ -49,6 +49,8 @@ pub mod linux_compat;
 
 pub mod anon_reclaim;
 pub(crate) mod bpf_iter;
+#[cfg(feature = "cgroup")]
+pub(crate) mod cgroup_bpf;
 /// IA-32 (i386) system calls: the `int 0x80` dispatch hook, TLS and the
 /// i386 table.
 #[cfg(target_arch = "x86_64")]
@@ -165,6 +167,8 @@ mod abi_alarm_clock_tests;
 mod abi_async_tests;
 mod abi_batch_restore_tests;
 mod abi_bpf_btf_tests;
+#[cfg(feature = "cgroup")]
+mod abi_bpf_cgroup_device_tests;
 mod abi_bpf_tests;
 mod abi_btrfs_loading_tests;
 mod abi_close_tests;

@@ -2962,6 +2962,35 @@ fn open_impl_reserved(
         }
     }
 
+    // `devcgroup_inode_permission`: opening a device node needs the device
+    // controller's (the caller's cgroup `BPF_CGROUP_DEVICE` programs') leave
+    // for the read/write access the open asks for. An open that asks for
+    // neither (`O_ACCMODE == 3`) is not checked, as in Linux.
+    #[cfg(feature = "cgroup")]
+    {
+        let kind = ops.stat().mode.file_type;
+        let dev_type = match kind {
+            narf_filesystem::FileType::Special => Some(crate::cgroup_bpf::DEVCG_DEV_CHAR),
+            narf_filesystem::FileType::Block => Some(crate::cgroup_bpf::DEVCG_DEV_BLOCK),
+            _ => None,
+        };
+        let access = u32::from(want_r) * crate::cgroup_bpf::DEVCG_ACC_READ
+            + u32::from(may_write) * crate::cgroup_bpf::DEVCG_ACC_WRITE;
+        if let (Some(dev_type), false) = (dev_type, access == 0 || created) {
+            let (major, minor) = crate::cgroup_bpf::decode_dev(ops.rdev());
+            if let Err(e) = crate::cgroup_bpf::check_dev_permission(
+                task_to_pid_raw(task).unwrap_or(task),
+                dev_type,
+                major,
+                minor,
+                access,
+            ) {
+                ctx.set_return(errno_ret(-e));
+                return;
+            }
+        }
+    }
+
     // `inode_permission`'s "Nobody gets write access to an immutable
     // file", plus `may_open`'s append-only arm:
     //
@@ -3837,6 +3866,28 @@ fn mknod_common(raw_path: &str, mode: u64, dev: u64) -> SyscallReturn {
     // two device types.
     if (fmt == S_IFCHR || fmt == S_IFBLK) && !capable(CAP_MKNOD) {
         return errno_ret(EPERM); // -EPERM
+    }
+    // `devcgroup_inode_mknod`: the device controller (a cgroup's
+    // `BPF_CGROUP_DEVICE` programs) must allow `BPF_DEVCG_ACC_MKNOD` on the
+    // node's major:minor. A character whiteout (0:0) is not a device.
+    #[cfg(feature = "cgroup")]
+    if (fmt == S_IFCHR && dev != 0) || fmt == S_IFBLK {
+        let (major, minor) = crate::cgroup_bpf::decode_dev(dev);
+        let dev_type = if fmt == S_IFBLK {
+            crate::cgroup_bpf::DEVCG_DEV_BLOCK
+        } else {
+            crate::cgroup_bpf::DEVCG_DEV_CHAR
+        };
+        let task = current_task_id();
+        if let Err(e) = crate::cgroup_bpf::check_dev_permission(
+            task_to_pid_raw(task).unwrap_or(task),
+            dev_type,
+            major,
+            minor,
+            crate::cgroup_bpf::DEVCG_ACC_MKNOD,
+        ) {
+            return errno_ret(-e);
+        }
     }
     mknod_create(path_ref, &*parent, &leaf, mode, fmt, dev)
 }
