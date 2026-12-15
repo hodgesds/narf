@@ -8,7 +8,7 @@
 use crate::btintel_pcie::{
     self as bt,
     fw::{self, FwError},
-    rings::{BUFFER_SIZE, HCI_ACL_PKT, HCI_CMD_PKT, HCI_EVT_PKT, HCI_SCO_PKT},
+    rings::{BUFFER_SIZE, HCI_ACL_PKT, HCI_CMD_PKT, HCI_EVT_PKT, HCI_ISO_PKT, HCI_SCO_PKT},
     transport::RxQueues,
     BtIntelPcie, BtPcieError,
 };
@@ -261,7 +261,10 @@ extern "C" fn send(token: u64, packet: u32, bytes: *const u8, len: usize) -> i32
     if bytes.is_null()
         || len == 0
         || len > BUFFER_SIZE - bt::rings::HCI_TYPE_LEN
-        || !matches!(packet, HCI_CMD_PKT | HCI_ACL_PKT | HCI_SCO_PKT)
+        || !matches!(
+            packet,
+            HCI_CMD_PKT | HCI_ACL_PKT | HCI_SCO_PKT | HCI_ISO_PKT
+        )
     {
         return EINVAL;
     }
@@ -294,7 +297,10 @@ extern "C" fn receive(token: u64, packet: u32, out: *mut u8, len: usize) -> i32 
     if out.is_null()
         || len == 0
         || len > BUFFER_SIZE
-        || !matches!(packet, HCI_EVT_PKT | HCI_ACL_PKT | HCI_SCO_PKT)
+        || !matches!(
+            packet,
+            HCI_EVT_PKT | HCI_ACL_PKT | HCI_SCO_PKT | HCI_ISO_PKT
+        )
     {
         return EINVAL;
     }
@@ -318,6 +324,7 @@ extern "C" fn receive(token: u64, packet: u32, out: *mut u8, len: usize) -> i32 
         HCI_EVT_PKT => state.rx.pop_event_bytes(),
         HCI_ACL_PKT => state.rx.pop_acl(),
         HCI_SCO_PKT => state.rx.pop_sco(),
+        HCI_ISO_PKT => state.rx.pop_iso(),
         _ => None,
     };
     let Some(bytes) = bytes else { return 0 };

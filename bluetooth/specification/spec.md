@@ -219,6 +219,9 @@ identity and complete firmware/protocol enable before generic HCI commands.
   8250/16550 `Uart8250` in `narf-drivers-serial`). H4 framing is the
   existing `h4` codec (Vol 4 Part A §2); the transport demultiplexes
   the single RX byte stream into event / ACL / SCO / ISO queues.
+  Intel PCIe (built-in and module) carries type 5 separately from SCO,
+  rejecting malformed ISO lengths and dropping the newest packet when
+  its 64-entry ISO queue is full.
   H4 and H5 carry ISO separately from SCO. H4 preserves the timestamp
   flag in the handle word; H5 uses its reliable window. Each transport
   stages at most 64 ISO packets, dropping the oldest on overflow.

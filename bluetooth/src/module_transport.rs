@@ -15,6 +15,7 @@ const COMMAND: u32 = 1;
 const ACL: u32 = 2;
 const SCO: u32 = 3;
 const EVENT: u32 = 4;
+const ISO: u32 = 5;
 const MAX_PACKET: usize = 4096;
 
 #[derive(Debug)]
@@ -135,6 +136,17 @@ impl HciTransport for ModuleTransport {
 
     fn recv_sco(&self) -> Result<Option<Vec<u8>>, TransportError> {
         self.receive_packet(SCO)
+    }
+
+    fn send_iso(&self, data: &[u8]) -> Result<(), TransportError> {
+        if !crate::hci::IsoData::exact_frame(data) {
+            return Err(TransportError::Unsupported);
+        }
+        self.send_packet(ISO, data)
+    }
+
+    fn recv_iso(&self) -> Result<Option<Vec<u8>>, TransportError> {
+        self.receive_packet(ISO)
     }
 
     fn name(&self) -> &'static str {
