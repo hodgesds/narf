@@ -53,6 +53,7 @@ extern crate alloc;
 
 pub mod amd_fch;
 pub mod bcm2835;
+pub mod bcm2835aux;
 pub mod cadence;
 pub mod intel_lpss;
 /// Intel PCH SPI *flash* controller — the BIOS-flash hardware
@@ -327,6 +328,19 @@ pub fn register_initcalls() {
         InitResult::Ok
     });
     narf_init::register(Stage::Device, "bcm2835-spi", || {
+        if narf_bus::probe_all_dt() == 0 {
+            InitResult::NotPresent
+        } else {
+            InitResult::Ok
+        }
+    });
+    // BCM2835 AUX SPI1/SPI2 (#3565): same claim-then-walk shape;
+    // the probe defers until an aux-clock provider resolves.
+    narf_init::register(Stage::Subsys, "bcm2835-aux-spi-dt", || {
+        bcm2835aux::register_dt_driver();
+        InitResult::Ok
+    });
+    narf_init::register(Stage::Device, "bcm2835-aux-spi", || {
         if narf_bus::probe_all_dt() == 0 {
             InitResult::NotPresent
         } else {
