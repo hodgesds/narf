@@ -206,6 +206,86 @@ pub fn build_user_confirmation_negative_reply(bd_addr: [u8; 6]) -> Command {
     Command::with_params(op::HCI_USER_CONFIRMATION_REQUEST_NEGATIVE_REPLY, &bd_addr)
 }
 
+/// `HCI_IO_Capability_Request_Reply` (§7.1.29) from raw field
+/// values, as [`crate::classic_security::io_capability_answer`]
+/// decides them.
+pub fn build_io_capability_reply_raw(bd_addr: [u8; 6], io_cap: u8, oob: u8, auth: u8) -> Command {
+    let mut p = [0u8; 9];
+    p[0..6].copy_from_slice(&bd_addr);
+    p[6] = io_cap;
+    p[7] = oob;
+    p[8] = auth;
+    Command::with_params(op::HCI_IO_CAPABILITY_REQUEST_REPLY, &p)
+}
+
+/// `HCI_IO_Capability_Request_Negative_Reply` (§7.1.36).
+pub fn build_io_capability_negative_reply(bd_addr: [u8; 6], reason: u8) -> Command {
+    let mut p = [0u8; 7];
+    p[0..6].copy_from_slice(&bd_addr);
+    p[6] = reason;
+    Command::with_params(op::HCI_IO_CAPABILITY_REQUEST_NEGATIVE_REPLY, &p)
+}
+
+/// `HCI_Link_Key_Request_Reply` (§7.1.10).
+pub fn build_link_key_reply(bd_addr: [u8; 6], link_key: &[u8; 16]) -> Command {
+    let mut p = [0u8; 22];
+    p[0..6].copy_from_slice(&bd_addr);
+    p[6..22].copy_from_slice(link_key);
+    Command::with_params(op::HCI_LINK_KEY_REQUEST_REPLY, &p)
+}
+
+/// `HCI_Link_Key_Request_Negative_Reply` (§7.1.11).
+pub fn build_link_key_negative_reply(bd_addr: [u8; 6]) -> Command {
+    Command::with_params(op::HCI_LINK_KEY_REQUEST_NEGATIVE_REPLY, &bd_addr)
+}
+
+/// `HCI_PIN_Code_Request_Reply` (§7.1.12): `pin_len` (1..=16) bytes
+/// of `pin` are the PIN; the rest of the 16-byte field is padding.
+pub fn build_pin_code_reply(bd_addr: [u8; 6], pin_len: u8, pin: &[u8; 16]) -> Command {
+    let mut p = [0u8; 23];
+    p[0..6].copy_from_slice(&bd_addr);
+    p[6] = pin_len;
+    p[7..23].copy_from_slice(pin);
+    Command::with_params(op::HCI_PIN_CODE_REQUEST_REPLY, &p)
+}
+
+/// `HCI_PIN_Code_Request_Negative_Reply` (§7.1.13).
+pub fn build_pin_code_negative_reply(bd_addr: [u8; 6]) -> Command {
+    Command::with_params(op::HCI_PIN_CODE_REQUEST_NEGATIVE_REPLY, &bd_addr)
+}
+
+/// `HCI_User_Passkey_Request_Reply` (§7.1.32).
+pub fn build_user_passkey_reply(bd_addr: [u8; 6], passkey: u32) -> Command {
+    let mut p = [0u8; 10];
+    p[0..6].copy_from_slice(&bd_addr);
+    p[6..10].copy_from_slice(&passkey.to_le_bytes());
+    Command::with_params(op::HCI_USER_PASSKEY_REQUEST_REPLY, &p)
+}
+
+/// `HCI_User_Passkey_Request_Negative_Reply` (§7.1.33).
+pub fn build_user_passkey_negative_reply(bd_addr: [u8; 6]) -> Command {
+    Command::with_params(op::HCI_USER_PASSKEY_REQUEST_NEGATIVE_REPLY, &bd_addr)
+}
+
+/// `HCI_Remote_OOB_Data_Request_Negative_Reply` (§7.1.35).
+pub fn build_remote_oob_data_negative_reply(bd_addr: [u8; 6]) -> Command {
+    Command::with_params(op::HCI_REMOTE_OOB_DATA_REQUEST_NEGATIVE_REPLY, &bd_addr)
+}
+
+/// `HCI_Authentication_Requested` (§7.1.15) on an ACL `handle`.
+pub fn build_authentication_requested(handle: u16) -> Command {
+    Command::with_params(op::HCI_AUTHENTICATION_REQUESTED, &handle.to_le_bytes())
+}
+
+/// `HCI_Set_Connection_Encryption` (§7.1.16) on an ACL `handle`.
+pub fn build_set_connection_encryption(handle: u16, enable: bool) -> Command {
+    let h = handle.to_le_bytes();
+    Command::with_params(
+        op::HCI_SET_CONNECTION_ENCRYPTION,
+        &[h[0], h[1], u8::from(enable)],
+    )
+}
+
 // ── SCO / eSCO ────────────────────────────────────────────────────
 
 /// Transmit / receive bandwidth for transparent eSCO (HFP narrow-band

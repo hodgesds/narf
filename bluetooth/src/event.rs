@@ -30,6 +30,7 @@ pub enum EventCode {
     RoleChange = 0x12,
     NumberOfCompletedPackets = 0x13,
     ModeChange = 0x14,
+    PinCodeRequest = 0x16,
     LinkKeyRequest = 0x17,
     LinkKeyNotification = 0x18,
     MaxSlotsChange = 0x1B,
@@ -43,7 +44,9 @@ pub enum EventCode {
     IoCapabilityResponse = 0x32,
     UserConfirmationRequest = 0x33,
     UserPasskeyRequest = 0x34,
+    RemoteOobDataRequest = 0x35,
     SimplePairingComplete = 0x36,
+    UserPasskeyNotification = 0x3B,
     LeMeta = 0x3E,
     VendorSpecific = 0xFF,
 }
@@ -68,6 +71,7 @@ impl EventCode {
             0x12 => Some(Self::RoleChange),
             0x13 => Some(Self::NumberOfCompletedPackets),
             0x14 => Some(Self::ModeChange),
+            0x16 => Some(Self::PinCodeRequest),
             0x17 => Some(Self::LinkKeyRequest),
             0x18 => Some(Self::LinkKeyNotification),
             0x1B => Some(Self::MaxSlotsChange),
@@ -81,7 +85,9 @@ impl EventCode {
             0x32 => Some(Self::IoCapabilityResponse),
             0x33 => Some(Self::UserConfirmationRequest),
             0x34 => Some(Self::UserPasskeyRequest),
+            0x35 => Some(Self::RemoteOobDataRequest),
             0x36 => Some(Self::SimplePairingComplete),
+            0x3B => Some(Self::UserPasskeyNotification),
             0x3E => Some(Self::LeMeta),
             0xFF => Some(Self::VendorSpecific),
             _ => None,
@@ -1552,6 +1558,122 @@ impl UserConfirmationRequest {
         Some(Self {
             bd_addr: addr,
             numeric_value: val,
+        })
+    }
+}
+
+/// The BD_ADDR at `off` in `p`, if the event is long enough.
+fn bd_addr_at(p: &[u8], off: usize) -> Option<[u8; 6]> {
+    let mut addr = [0u8; 6];
+    addr.copy_from_slice(p.get(off..off + 6)?);
+    Some(addr)
+}
+
+/// An event whose only parameter is a BD_ADDR: PIN Code Request
+/// (§7.7.22), Link Key Request (§7.7.23), User Passkey Request
+/// (§7.7.43) and Remote OOB Data Request (§7.7.44). `code` picks
+/// which.
+pub fn parse_bd_addr_event(event: &Event, code: EventCode) -> Option<[u8; 6]> {
+    if event.code != code as u8 {
+        return None;
+    }
+    bd_addr_at(&event.params, 0)
+}
+
+/// `HCI_Link_Key_Notification` event (§7.7.24).
+/// Layout: BD_ADDR(6) Link_Key(16) Key_Type(1) = 23 bytes.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub struct LinkKeyNotification {
+    pub bd_addr: [u8; 6],
+    pub link_key: [u8; 16],
+    pub key_type: u8,
+}
+impl LinkKeyNotification {
+    pub fn parse(event: &Event) -> Option<Self> {
+        if event.code != EventCode::LinkKeyNotification as u8 {
+            return None;
+        }
+        let p = &event.params;
+        if p.len() < 23 {
+            return None;
+        }
+        let mut link_key = [0u8; 16];
+        link_key.copy_from_slice(&p[6..22]);
+        Some(Self {
+            bd_addr: bd_addr_at(p, 0)?,
+            link_key,
+            key_type: p[22],
+        })
+    }
+}
+
+/// `HCI_IO_Capability_Response` event (§7.7.41): the peer's answer.
+/// Layout: BD_ADDR(6) IO_Capability(1) OOB_Data_Present(1)
+/// Authentication_Requirements(1) = 9 bytes.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub struct IoCapabilityResponse {
+    pub bd_addr: [u8; 6],
+    pub io_capability: u8,
+    pub oob_data_present: u8,
+    pub authentication_requirements: u8,
+}
+impl IoCapabilityResponse {
+    pub fn parse(event: &Event) -> Option<Self> {
+        if event.code != EventCode::IoCapabilityResponse as u8 {
+            return None;
+        }
+        let p = &event.params;
+        if p.len() < 9 {
+            return None;
+        }
+        Some(Self {
+            bd_addr: bd_addr_at(p, 0)?,
+            io_capability: p[6],
+            oob_data_present: p[7],
+            authentication_requirements: p[8],
+        })
+    }
+}
+
+/// `HCI_User_Passkey_Notification` event (§7.7.48): a passkey this
+/// side displays. Layout: BD_ADDR(6) Passkey(4 LE) = 10 bytes.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub struct UserPasskeyNotification {
+    pub bd_addr: [u8; 6],
+    pub passkey: u32,
+}
+impl UserPasskeyNotification {
+    pub fn parse(event: &Event) -> Option<Self> {
+        if event.code != EventCode::UserPasskeyNotification as u8 {
+            return None;
+        }
+        let p = &event.params;
+        if p.len() < 10 {
+            return None;
+        }
+        Some(Self {
+            bd_addr: bd_addr_at(p, 0)?,
+            passkey: u32::from_le_bytes([p[6], p[7], p[8], p[9]]),
+        })
+    }
+}
+
+/// `HCI_Simple_Pairing_Complete` event (§7.7.45).
+/// Layout: Status(1) BD_ADDR(6) = 7 bytes.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub struct SimplePairingComplete {
+    pub status: u8,
+    pub bd_addr: [u8; 6],
+}
+impl SimplePairingComplete {
+    pub fn parse(event: &Event) -> Option<Self> {
+        if event.code != EventCode::SimplePairingComplete as u8 {
+            return None;
+        }
+        let p = &event.params;
+        Some(Self {
+            status: *p.first()?,
+            bd_addr: bd_addr_at(p, 1)?,
         })
     }
 }

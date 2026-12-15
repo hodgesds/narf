@@ -123,9 +123,10 @@
 //! is cancelled, fail-closed refusal handling). [`classic_phase`] /
 //! [`classic_peers`] / [`classic_scan_mode`] /
 //! [`classic_inquiry_mode`] expose the state for a future
-//! mgmt/userspace trigger lane. What this deliberately does
-//! NOT do: SSP pairing initiation on the paged link (#888 covers
-//! pairing). SCO setup after connect is the AF_BLUETOOTH SCO socket
+//! mgmt/userspace trigger lane. BR/EDR pairing (SSP and legacy
+//! PIN, link keys, mgmt PAIR_DEVICE) lives in
+//! `pump_classic_pairing.rs`: [`classic_pair`] and the reply
+//! functions beside it. SCO setup after connect is the AF_BLUETOOTH SCO socket
 //! path (issue #814): [`sco_connect`] pages when needed and issues
 //! `HCI_Setup_Synchronous_Connection` (§7.1.26) on the ACL handle,
 //! completing on Synchronous Connection Complete (§7.7.35); SCO
@@ -193,6 +194,13 @@ use crate::sdp_server::SdpServer;
 use crate::services;
 use crate::smp::{self, Initiator, PairingError, Responder, SmpCrypto};
 use crate::transport::{HciTransport, TransportError};
+
+#[path = "pump_classic_pairing.rs"]
+mod classic_pairing;
+pub use classic_pairing::{
+    classic_cancel_pair, classic_pair, classic_pairings, classic_pin_reply, classic_user_confirm,
+    classic_user_passkey, ClassicPairError,
+};
 
 // ── Production SMP crypto ───────────────────────────────────────────
 
@@ -685,6 +693,11 @@ pub struct PumpCore {
     /// discovery + outbound paging. Mirrors the LE `central` field;
     /// driven by `dispatch_event` and the `classic_*` API.
     classic: classic::ClassicCentral,
+    /// BR/EDR pairing records, one per peer with a live or pending
+    /// link (Linux keeps these on `hci_conn`). Driven by the Classic
+    /// security events and the `classic_pair` family; see
+    /// `pump_classic_pairing.rs`.
+    classic_pairings: Vec<crate::classic_security::Pairing>,
     /// LE periodic advertising broadcaster state (issue #1560):
     /// which advertising handle carries a periodic train and
     /// whether it is enabled. Driven by `dispatch_event` (command
@@ -843,6 +856,7 @@ impl PumpCore {
             ext_adv_sets: Vec::new(),
             pending_ext_adv: None,
             classic: classic::ClassicCentral::new(),
+            classic_pairings: Vec::new(),
             periodic_adv: gap::PeriodicAdvertiser::new(),
             periodic_sync: gap::PeriodicSync::new(),
             last_sync_transfer: None,
@@ -5252,6 +5266,12 @@ impl PumpCore {
                         // The page failed: no link, no channel open.
                         self.fail_outbound_acl_pending(false);
                     }
+                    self.classic_pairing_connection_complete(
+                        cc.status,
+                        cc.handle,
+                        cc.bd_addr,
+                        cc.link_type,
+                    );
                 }
             }
             code if code == EventCode::DisconnectionComplete as u8 => {
@@ -5309,6 +5329,7 @@ impl PumpCore {
                     if self.classic.connected_handle == Some(dc.handle) {
                         self.classic.note_disconnected();
                     }
+                    self.classic_pairing_disconnected(dc.handle);
                     if let Some(peer) = dropped_peer {
                         crate::mgmt::pairing_complete(
                             self.index,
@@ -5386,6 +5407,16 @@ impl PumpCore {
                     let handle = u16::from_le_bytes([p[1], p[2]]) & 0x0FFF;
                     let ok = p[0] == 0;
                     let enabled = p[3] != 0;
+                    // A BR/EDR pairing waiting on encryption ends
+                    // here (LE pairings are SMP's, below).
+                    if self.connection(handle).is_some_and(|c| !c.le) {
+                        if let Some(conn) = self.connection_mut(handle) {
+                            if ok {
+                                conn.encrypted = enabled;
+                            }
+                        }
+                        self.classic_pairing_encryption_change(handle, p[0], enabled);
+                    }
                     // Capture distribution output before acting
                     // (the session borrow must end first). The
                     // third element is the terminal outcome of a
@@ -5538,7 +5569,9 @@ impl PumpCore {
                     crate::debugfs::note_hardware_error(self.index, hw_code);
                 }
             }
-            _ => {}
+            _ => {
+                self.on_classic_security_event(event);
+            }
         }
     }
 }

@@ -138,6 +138,22 @@ pub const HCI_USER_CONFIRMATION_REQUEST_REPLY: u16 = opcode(OGF_LINK_CONTROL, 0x
 pub const HCI_USER_CONFIRMATION_REQUEST_NEGATIVE_REPLY: u16 = opcode(OGF_LINK_CONTROL, 0x002D);
 pub const HCI_USER_PASSKEY_REQUEST_REPLY: u16 = opcode(OGF_LINK_CONTROL, 0x002E);
 pub const HCI_REMOTE_OOB_DATA_REQUEST_REPLY: u16 = opcode(OGF_LINK_CONTROL, 0x0030);
+/// HCI_Link_Key_Request_Reply (§7.1.10): BD_ADDR(6) + Link_Key(16).
+pub const HCI_LINK_KEY_REQUEST_REPLY: u16 = opcode(OGF_LINK_CONTROL, 0x000B);
+/// HCI_Link_Key_Request_Negative_Reply (§7.1.11): BD_ADDR(6).
+pub const HCI_LINK_KEY_REQUEST_NEGATIVE_REPLY: u16 = opcode(OGF_LINK_CONTROL, 0x000C);
+/// HCI_PIN_Code_Request_Reply (§7.1.12): BD_ADDR(6) + PIN_Code_Length(1)
+/// + PIN_Code(16).
+pub const HCI_PIN_CODE_REQUEST_REPLY: u16 = opcode(OGF_LINK_CONTROL, 0x000D);
+/// HCI_PIN_Code_Request_Negative_Reply (§7.1.13): BD_ADDR(6).
+pub const HCI_PIN_CODE_REQUEST_NEGATIVE_REPLY: u16 = opcode(OGF_LINK_CONTROL, 0x000E);
+/// HCI_User_Passkey_Request_Negative_Reply (§7.1.33): BD_ADDR(6).
+pub const HCI_USER_PASSKEY_REQUEST_NEGATIVE_REPLY: u16 = opcode(OGF_LINK_CONTROL, 0x002F);
+/// HCI_Remote_OOB_Data_Request_Negative_Reply (§7.1.35): BD_ADDR(6).
+pub const HCI_REMOTE_OOB_DATA_REQUEST_NEGATIVE_REPLY: u16 = opcode(OGF_LINK_CONTROL, 0x0033);
+/// HCI_IO_Capability_Request_Negative_Reply (§7.1.36): BD_ADDR(6) +
+/// Reason(1).
+pub const HCI_IO_CAPABILITY_REQUEST_NEGATIVE_REPLY: u16 = opcode(OGF_LINK_CONTROL, 0x0034);
 // ── SSP + Host Config (§7.3) ──────────────────────────────────────
 /// HCI_Write_Authentication_Enable (§7.3.31). 1-byte parameter:
 /// 0x00 = link security off, 0x01 = on (Security Mode 3). Issued
@@ -379,6 +395,18 @@ mod selftest_ext {
         assert!(HCI_LE_SET_DEFAULT_PERIODIC_ADVERTISING_SYNC_TRANSFER_PARAMETERS == 0x205D);
     // §7.1.5: OGF=0x01 OCF=0x0005 → 0x0405.
     const _: () = assert!(HCI_CREATE_CONNECTION == 0x0405);
+    // §7.1.10..13, §7.1.33..36: the pairing replies (Linux
+    // HCI_OP_LINK_KEY_REPLY .. HCI_OP_IO_CAPABILITY_NEG_REPLY).
+    const _: () = assert!(HCI_LINK_KEY_REQUEST_REPLY == 0x040B);
+    const _: () = assert!(HCI_LINK_KEY_REQUEST_NEGATIVE_REPLY == 0x040C);
+    const _: () = assert!(HCI_PIN_CODE_REQUEST_REPLY == 0x040D);
+    const _: () = assert!(HCI_PIN_CODE_REQUEST_NEGATIVE_REPLY == 0x040E);
+    const _: () = assert!(HCI_AUTHENTICATION_REQUESTED == 0x0411);
+    const _: () = assert!(HCI_SET_CONNECTION_ENCRYPTION == 0x0413);
+    const _: () = assert!(HCI_IO_CAPABILITY_REQUEST_REPLY == 0x042B);
+    const _: () = assert!(HCI_USER_PASSKEY_REQUEST_NEGATIVE_REPLY == 0x042F);
+    const _: () = assert!(HCI_REMOTE_OOB_DATA_REQUEST_NEGATIVE_REPLY == 0x0433);
+    const _: () = assert!(HCI_IO_CAPABILITY_REQUEST_NEGATIVE_REPLY == 0x0434);
     // §7.1.19: OGF=0x01 OCF=0x0019 → 0x0419.
     const _: () = assert!(HCI_REMOTE_NAME_REQUEST == 0x0419);
     // §7.3.45: OGF=0x03 OCF=0x0045 → 0x0C45.
