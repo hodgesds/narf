@@ -375,6 +375,8 @@ So the surface is small and grows deliberately. Today:
 | `narf_led_unregister` | `(*const u8, usize) -> i32` | remove an LED (driven off first); `-ENODEV` when absent; requires `PlatformDriver` |
 | `narf_led_register_trigger` | `(*const u8, usize, usize, u64) -> i32` | publish a trigger: `compute(cookie, value, max) -> level`; requires `PlatformDriver` |
 | `narf_led_unregister_trigger` | `(*const u8, usize) -> i32` | remove a trigger; `-EBUSY` while LEDs use it; requires `PlatformDriver` |
+| `narf_led_register_trigger_attrs` | `(*const u8, usize, *const u8, usize, usize, usize, u64) -> i32` | publish a trigger with per-LED sysfs attributes (NUL/newline-separated names): `compute(cookie, led, max, elapsed_ms) -> level`, optional `validate(cookie, attr, attr_len, value, value_len) -> errno`; requires `PlatformDriver` |
+| `narf_led_trigger_param` | `(u64, *const u8, usize, *mut u8, usize, *mut usize) -> i32` | copy a LED's value of one of the trigger's attributes (from inside `compute`); `-ENOENT` unset, `-105` with the needed length; no cap |
 | `narf_led_audio_mic_muted` | `() -> u8` | current audio mic-mute state (0/1) from the LED core; no cap |
 
 The `more` TX metadata bit is an optional batching hint. PCI and USB
@@ -438,6 +440,14 @@ every field. A module declares `required_caps=PlatformDriver:Write` in
 build registers through these exports, and `drivers/leds/audio_micmute`
 is a trigger-only module that reads the mic-mute feed with
 `narf_led_audio_mic_muted` (the one export in the family with no cap).
+A trigger that needs per-LED settings registers with
+`narf_led_register_trigger_attrs` instead: it names its sysfs
+attributes (Linux `led_trigger.groups`, e.g. `pattern` and `repeat`),
+the LED class publishes them on each LED while the trigger drives it,
+stores the written values per LED, and the trigger's `compute` reads
+them back with `narf_led_trigger_param` using the LED id it was
+called with. A store restarts the trigger's phase on that LED, and an
+optional `validate` callback can refuse a value with `-EINVAL`.
 `drivers/platform/system76_kbd` is the module-only ACPI LED example: it
 publishes `system76_acpi::kbd_backlight` and handles the firmware's
 keyboard hotkeys through the notify export, with no built-in LED.

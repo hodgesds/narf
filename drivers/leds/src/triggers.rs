@@ -119,7 +119,20 @@ struct EngineState {
     name: alloc::string::String,
     /// Elapsed time in units of 100 ms ticks since trigger installed.
     ticks: u32,
+    /// The trigger the counter was last advanced for. When the LED's
+    /// trigger differs on the next pass the counter restarts at 0, so
+    /// a newly installed `oneshot` / `pattern` starts at its first
+    /// phase instead of wherever the previous trigger's count was
+    /// (Linux restarts a trigger's timer in its `activate` hook).
+    trigger: Trigger,
 }
+
+/// Period of one engine tick, in milliseconds. The worker
+/// (`worker::PERIOD_MS`) drives [`tick`] at this rate; module
+/// triggers registered with attributes receive `ticks * TICK_MS`
+/// as their elapsed time so their maths does not depend on the
+/// engine resolution.
+pub const TICK_MS: u32 = 100;
 
 static ENGINE: IrqSafeSpinLock<alloc::vec::Vec<EngineState>> =
     IrqSafeSpinLock::new(alloc::vec::Vec::new());
@@ -199,9 +212,31 @@ pub fn audio_mic_muted() -> bool {
 struct ModuleTrigger {
     /// Sysfs name, e.g. `"audio-micmute"`.
     name: alloc::string::String,
-    /// `compute(max_brightness, ticks) -> brightness`.
-    compute: alloc::sync::Arc<dyn Fn(u32, u32) -> u32 + Send + Sync>,
+    /// `compute(led_id, max_brightness, ticks) -> brightness`. A
+    /// trigger registered through [`register_module_trigger`] ignores
+    /// `led_id`; one registered with attributes uses it to read the
+    /// LED's own parameters ([`with_trigger_param_by_id`]).
+    compute: ModuleCompute,
+    /// Per-LED sysfs attributes this trigger publishes on a LED while
+    /// it is the LED's trigger (Linux `led_trigger.groups`), e.g.
+    /// `pattern` / `repeat`. Interned names; empty for a parameterless
+    /// trigger.
+    attrs: alloc::vec::Vec<&'static str>,
+    /// Default values (`name=default` in the registration list),
+    /// seeded on a LED when the trigger is installed so the attribute
+    /// reads back its default (Linux: `repeat` reads `-1` until set).
+    defaults: alloc::vec::Vec<(&'static str, alloc::string::String)>,
+    /// Optional attribute validator, `validate(attr, value) -> ok`,
+    /// called before a store is accepted (the `-EINVAL` path of a
+    /// Linux trigger attribute's `store`).
+    validate: Option<ModuleValidate>,
 }
+
+/// A module trigger's compute closure: `(led_id, max, ticks) -> level`.
+pub type ModuleCompute = alloc::sync::Arc<dyn Fn(u64, u32, u32) -> u32 + Send + Sync>;
+
+/// A module trigger's attribute validator: `(attr, value) -> accepted`.
+pub type ModuleValidate = alloc::sync::Arc<dyn Fn(&str, &str) -> bool + Send + Sync>;
 
 /// Module-trigger registry: handle → trigger. Handles start at 1
 /// (`0` is never a valid handle); the counter never wraps in
@@ -216,9 +251,7 @@ static NEXT_MODULE_TRIGGER_HANDLE: AtomicU64 = AtomicU64::new(1);
 /// Look up a module trigger's compute closure by handle. Snapshots
 /// the `Arc` under the registry lock and releases it before the
 /// caller invokes the closure.
-fn lookup_module_trigger(
-    handle: u64,
-) -> Option<alloc::sync::Arc<dyn Fn(u32, u32) -> u32 + Send + Sync>> {
+fn lookup_module_trigger(handle: u64) -> Option<ModuleCompute> {
     MODULE_TRIGGERS
         .lock()
         .iter()
@@ -242,9 +275,66 @@ pub fn register_module_trigger(
     name: &str,
     compute: alloc::sync::Arc<dyn Fn(u32, u32) -> u32 + Send + Sync>,
 ) -> Result<u64, i32> {
+    let wrapped: ModuleCompute = alloc::sync::Arc::new(move |_led, max, ticks| compute(max, ticks));
+    register_module_trigger_with_attrs(name, &[], wrapped, None)
+}
+
+/// Register a module trigger that carries per-LED attributes (Linux
+/// `led_trigger_register` with `led_trigger.groups`).
+///
+/// `attrs` names the sysfs attributes the trigger publishes on each
+/// LED it drives — they appear under `/sys/class/leds/<led>/` when
+/// the trigger is installed and disappear when it is replaced,
+/// exactly like Linux's per-trigger attribute groups. Their values
+/// are stored by the core per (LED, attribute) and read back by
+/// `compute` through [`with_trigger_param_by_id`]; writing one
+/// restarts the trigger's phase on that LED (the Linux
+/// `pattern_trig_store_patterns` / `transient_activate_store`
+/// behaviour). `validate`, when given, can refuse a value
+/// (`-EINVAL` to the writer).
+///
+/// Errors as [`register_module_trigger`], plus `-EINVAL` for an
+/// attribute name that is empty, longer than
+/// [`MAX_TRIGGER_ATTR_NAME`], not `[a-z0-9_]`, duplicated, or one
+/// of the LED class's own attribute names. An entry may carry a
+/// default value as `name=default` (e.g. `repeat=-1`): it is stored
+/// on each LED the trigger is installed on, so the attribute reads
+/// it back before the first write.
+pub fn register_module_trigger_with_attrs(
+    name: &str,
+    attrs: &[&str],
+    compute: ModuleCompute,
+    validate: Option<ModuleValidate>,
+) -> Result<u64, i32> {
     if name.is_empty() || is_builtin_trigger_name(name) {
         return Err(if name.is_empty() { -22 } else { -17 });
     }
+    if attrs.len() > MAX_TRIGGER_ATTRS {
+        return Err(-22);
+    }
+    // Each entry is `name` or `name=default`.
+    let split: alloc::vec::Vec<(&str, Option<&str>)> = attrs
+        .iter()
+        .map(|a| match a.split_once('=') {
+            Some((n, d)) => (n, Some(d)),
+            None => (*a, None),
+        })
+        .collect();
+    for (i, (a, default)) in split.iter().enumerate() {
+        if !valid_trigger_attr_name(a)
+            || split[..i].iter().any(|(b, _)| b == a)
+            || default.is_some_and(|d| d.len() > MAX_TRIGGER_PARAM_LEN)
+        {
+            return Err(-22);
+        }
+    }
+    let interned: alloc::vec::Vec<&'static str> =
+        split.iter().map(|(a, _)| intern_attr(a)).collect();
+    let defaults: alloc::vec::Vec<(&'static str, alloc::string::String)> = split
+        .iter()
+        .zip(interned.iter())
+        .filter_map(|((_, d), a)| d.map(|d| (*a, alloc::string::String::from(d))))
+        .collect();
     let mut reg = MODULE_TRIGGERS.lock();
     if reg.iter().any(|(_, t)| t.name == name) {
         return Err(-17); // -EEXIST
@@ -255,6 +345,9 @@ pub fn register_module_trigger(
         ModuleTrigger {
             name: alloc::string::String::from(name),
             compute,
+            attrs: interned,
+            defaults,
+            validate,
         },
     ));
     drop(reg);
@@ -303,11 +396,226 @@ pub fn force_unregister_module_trigger(name: &str) -> bool {
     };
     for dev in led_devices() {
         if dev.current_trigger() == Trigger::Module(handle) {
-            dev.set_trigger(Trigger::None);
+            install_trigger(&dev, Trigger::None);
         }
     }
     MODULE_TRIGGERS.lock().retain(|(_, t)| t.name != name);
     true
+}
+
+// ── Per-LED trigger attributes ─────────────────────────────────────
+//
+// Linux gives each trigger a `groups` list of sysfs attributes that
+// `led_trigger_set` adds to the LED's device when the trigger is
+// activated and removes when it is deactivated (`led-triggers.c`:
+// `led_trigger_set` → `device_add_groups`), with the values kept in
+// the trigger's per-LED private data. A NARF module trigger cannot
+// own Rust state the core can see, so the core keeps the values: one
+// string per (LED, attribute), reset whenever the LED's trigger
+// changes (Linux frees the private data in `deactivate`).
+
+/// Most attributes one trigger may declare.
+pub const MAX_TRIGGER_ATTRS: usize = 8;
+
+/// Longest attribute name a trigger may declare.
+pub const MAX_TRIGGER_ATTR_NAME: usize = 32;
+
+/// Longest value one trigger attribute may hold (Linux sysfs stores
+/// are bounded by `PAGE_SIZE`; a pattern of 1024 `(brightness,
+/// duration)` pairs fits well under this).
+pub const MAX_TRIGGER_PARAM_LEN: usize = 4096;
+
+/// Attribute names the LED class itself publishes; a trigger may not
+/// shadow them.
+const CLASS_ATTRS: &[&str] = &[
+    "brightness",
+    "max_brightness",
+    "trigger",
+    "delay_on",
+    "delay_off",
+    "uevent",
+    "brightness_hw_changed",
+];
+
+fn valid_trigger_attr_name(name: &str) -> bool {
+    !name.is_empty()
+        && name.len() <= MAX_TRIGGER_ATTR_NAME
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_')
+        && !CLASS_ATTRS.contains(&name)
+}
+
+/// Interned attribute names. sysfs attribute names are `&'static
+/// str`; the set is bounded by the distinct names triggers declare
+/// (each name is leaked once and reused by every later trigger).
+static ATTR_NAMES: IrqSafeSpinLock<alloc::vec::Vec<&'static str>> =
+    IrqSafeSpinLock::new(alloc::vec::Vec::new());
+
+fn intern_attr(name: &str) -> &'static str {
+    let mut g = ATTR_NAMES.lock();
+    if let Some(n) = g.iter().find(|n| **n == name) {
+        return n;
+    }
+    let leaked: &'static str =
+        alloc::boxed::Box::leak(alloc::string::String::from(name).into_boxed_str());
+    g.push(leaked);
+    leaked
+}
+
+/// Every attribute name any trigger has ever declared. The sysfs
+/// bridge removes these from a LED whose trigger no longer
+/// publishes them.
+pub fn known_trigger_attrs() -> alloc::vec::Vec<&'static str> {
+    ATTR_NAMES.lock().clone()
+}
+
+/// The attributes `trigger` publishes on a LED (empty for builtin
+/// triggers and for module triggers registered without any).
+pub fn trigger_attrs(trigger: &Trigger) -> alloc::vec::Vec<&'static str> {
+    match trigger {
+        Trigger::Module(handle) => MODULE_TRIGGERS
+            .lock()
+            .iter()
+            .find(|(h, _)| h == handle)
+            .map(|(_, t)| t.attrs.clone())
+            .unwrap_or_default(),
+        _ => alloc::vec::Vec::new(),
+    }
+}
+
+/// Stable per-LED identifier handed to module trigger computes
+/// (`led_id`), keyed on the LED name so it survives a same-name
+/// re-registration. Ids start at 1; `0` means "no LED".
+static LED_IDS: IrqSafeSpinLock<alloc::vec::Vec<(alloc::string::String, u64)>> =
+    IrqSafeSpinLock::new(alloc::vec::Vec::new());
+
+static NEXT_LED_ID: AtomicU64 = AtomicU64::new(1);
+
+/// The trigger-engine id of the LED named `name`, allocated on first
+/// use.
+pub fn led_trigger_id(name: &str) -> u64 {
+    let mut g = LED_IDS.lock();
+    if let Some((_, id)) = g.iter().find(|(n, _)| n == name) {
+        return *id;
+    }
+    let id = NEXT_LED_ID.fetch_add(1, Ordering::Relaxed);
+    g.push((alloc::string::String::from(name), id));
+    id
+}
+
+/// Stored trigger attribute values: (LED id, attribute, value).
+static TRIGGER_PARAMS: IrqSafeSpinLock<
+    alloc::vec::Vec<(u64, &'static str, alloc::string::String)>,
+> = IrqSafeSpinLock::new(alloc::vec::Vec::new());
+
+/// Read the LED's value for trigger attribute `attr` (its declared
+/// default after an install; `None` when it has neither been written
+/// nor declared with a default since the trigger was installed).
+pub fn trigger_param(led_name: &str, attr: &str) -> Option<alloc::string::String> {
+    let id = led_trigger_id(led_name);
+    with_trigger_param_by_id(id, attr, |v| alloc::string::String::from(v))
+}
+
+/// Run `f` over the stored value of `attr` on LED `led_id` without
+/// copying it out (the KABI copy path; runs under the parameter
+/// lock, so `f` must not re-enter the LED core).
+pub fn with_trigger_param_by_id<R>(
+    led_id: u64,
+    attr: &str,
+    f: impl FnOnce(&str) -> R,
+) -> Option<R> {
+    TRIGGER_PARAMS
+        .lock()
+        .iter()
+        .find(|(id, a, _)| *id == led_id && *a == attr)
+        .map(|(_, _, v)| f(v.as_str()))
+}
+
+/// Store `value` for trigger attribute `attr` on the LED (a sysfs
+/// write). The LED's current trigger must publish `attr`
+/// (`-ENOENT` otherwise), the value must be at most
+/// [`MAX_TRIGGER_PARAM_LEN`] bytes of UTF-8 (`-EINVAL`), and the
+/// trigger's validator, when it has one, must accept it
+/// (`-EINVAL`). Trailing whitespace (the newline `echo` adds) is
+/// trimmed. Accepting a value restarts the trigger's phase on this
+/// LED.
+pub fn set_trigger_param(led_name: &str, attr: &str, value: &str) -> Result<(), i32> {
+    let value = value.trim_end();
+    if value.len() > MAX_TRIGGER_PARAM_LEN {
+        return Err(-22);
+    }
+    let Some(dev) = crate::class::lookup_led_by_name(led_name) else {
+        return Err(-19);
+    };
+    let Trigger::Module(handle) = dev.current_trigger() else {
+        return Err(-2);
+    };
+    let (attr, validate) = {
+        let reg = MODULE_TRIGGERS.lock();
+        let Some((_, t)) = reg.iter().find(|(h, _)| *h == handle) else {
+            return Err(-2);
+        };
+        let Some(a) = t.attrs.iter().find(|a| **a == attr) else {
+            return Err(-2);
+        };
+        (*a, t.validate.clone())
+    };
+    // The validator runs with no core lock held: it may cross the
+    // module call gate.
+    if let Some(validate) = validate {
+        if !validate(attr, value) {
+            return Err(-22);
+        }
+    }
+    let id = led_trigger_id(led_name);
+    {
+        let mut g = TRIGGER_PARAMS.lock();
+        if let Some(slot) = g.iter_mut().find(|(i, a, _)| *i == id && *a == attr) {
+            slot.2 = alloc::string::String::from(value);
+        } else {
+            g.push((id, attr, alloc::string::String::from(value)));
+        }
+    }
+    restart_phase(led_name);
+    Ok(())
+}
+
+/// Restart the trigger engine's phase for the LED: its next tick is
+/// tick 0 of the current trigger.
+pub fn restart_phase(led_name: &str) {
+    if let Some(s) = ENGINE.lock().iter_mut().find(|s| s.name == led_name) {
+        s.ticks = 0;
+    }
+}
+
+/// Install `trigger` on `dev` — the single path the LED class uses to
+/// change a trigger (sysfs `trigger` store, default triggers, the
+/// module-unload backstop, `brightness` 0).
+///
+/// Linux `led_trigger_set`: deactivate the old trigger (its per-LED
+/// attribute values are dropped), activate the new one, restart its
+/// phase, and swap the trigger's sysfs attribute group on the LED.
+pub fn install_trigger(dev: &alloc::sync::Arc<dyn crate::class::LedDevice>, trigger: Trigger) {
+    let name = alloc::string::String::from(dev.name());
+    if dev.current_trigger() != trigger {
+        let id = led_trigger_id(&name);
+        let defaults = match trigger {
+            Trigger::Module(handle) => MODULE_TRIGGERS
+                .lock()
+                .iter()
+                .find(|(h, _)| *h == handle)
+                .map(|(_, t)| t.defaults.clone())
+                .unwrap_or_default(),
+            _ => alloc::vec::Vec::new(),
+        };
+        let mut params = TRIGGER_PARAMS.lock();
+        params.retain(|(i, _, _)| *i != id);
+        params.extend(defaults.into_iter().map(|(a, v)| (id, a, v)));
+    }
+    dev.set_trigger(trigger);
+    restart_phase(&name);
+    crate::sysfs_bridge::sync_trigger_attrs(dev);
 }
 
 // ── Trigger ↔ name conversion ──────────────────────────────────────
@@ -444,7 +752,7 @@ pub fn apply_pending_default(led_name: &str) {
         return;
     };
     if let Some(dev) = led_devices().into_iter().find(|d| d.name() == led_name) {
-        dev.set_trigger(trigger);
+        install_trigger(&dev, trigger);
     }
 }
 
@@ -491,15 +799,25 @@ pub fn tick() {
             eng.push(EngineState {
                 name: alloc::string::String::from(dev_name),
                 ticks: 0,
+                trigger: trigger.clone(),
             });
             eng.last_mut().unwrap()
         };
+        if state.trigger != trigger {
+            state.trigger = trigger.clone();
+            state.ticks = 0;
+        }
 
         let max = dev.max_brightness();
         // Release ENGINE lock transiently? No — we hold it for the
         // whole snapshot pass; set_brightness must not re-enter here.
         // This is safe because set_brightness never calls tick().
-        let b = compute_brightness(&trigger, state.ticks, max);
+        let b = match trigger {
+            Trigger::Module(_) => {
+                compute_brightness_for(&trigger, led_trigger_id(dev_name), state.ticks, max)
+            }
+            _ => compute_brightness(&trigger, state.ticks, max),
+        };
         dev.set_brightness(b);
         state.ticks = state.ticks.wrapping_add(1);
     }
@@ -509,6 +827,13 @@ pub fn tick() {
 ///
 /// All trigger curves normalised to `[0, max]`.
 pub(crate) fn compute_brightness(trigger: &Trigger, ticks: u32, max: u32) -> u32 {
+    compute_brightness_for(trigger, 0, ticks, max)
+}
+
+/// [`compute_brightness`] for a specific LED: `led_id` (from
+/// [`led_trigger_id`]) is handed to a module trigger's compute so it
+/// can read that LED's attributes.
+pub(crate) fn compute_brightness_for(trigger: &Trigger, led_id: u64, ticks: u32, max: u32) -> u32 {
     match trigger {
         Trigger::None
         | Trigger::DiskActivity
@@ -539,7 +864,7 @@ pub(crate) fn compute_brightness(trigger: &Trigger, ticks: u32, max: u32) -> u32
         // the LED snapshot and this compute — the backstop reverts
         // LEDs first, so this is a transient race) computes dark.
         Trigger::Module(handle) => match lookup_module_trigger(*handle) {
-            Some(compute) => core::cmp::min(compute(max, ticks), max),
+            Some(compute) => core::cmp::min(compute(led_id, max, ticks), max),
             None => 0,
         },
 
@@ -603,6 +928,7 @@ pub fn __reset_for_test() {
     MODULE_TRIGGERS.lock().clear();
     NEXT_MODULE_TRIGGER_HANDLE.store(1, Ordering::Release);
     DEFAULT_TRIGGERS.lock().clear();
+    TRIGGER_PARAMS.lock().clear();
 }
 
 /// Test helper: expose `compute_brightness` for smoke tests.
