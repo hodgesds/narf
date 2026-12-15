@@ -65,10 +65,12 @@ pub mod cmdlinepart;
 pub mod concat;
 pub mod mtdblock;
 pub mod mtdram;
+pub mod nand_hamming;
 pub mod ofpart;
 pub mod partitions;
 pub mod physmap;
 pub mod procfs;
+pub mod rawnand;
 pub mod registry;
 pub mod sfdp;
 pub mod spi_mem;
@@ -78,6 +80,8 @@ pub mod spi_nor;
 mod tests;
 #[cfg(feature = "kernel-test")]
 mod tests_cfi;
+#[cfg(feature = "kernel-test")]
+mod tests_rawnand;
 #[cfg(feature = "kernel-test")]
 mod tests_spi_nor;
 

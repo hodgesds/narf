@@ -156,9 +156,12 @@ pub const STORAGE_KEYS: &[&str] = &[
 /// brings the device up (BAR/DMA, rings, netif/block publish)
 /// instead of returning `-ENOSYS`.
 ///
-/// Valid `"m"` keys (13 of 26):
+/// Valid `"m"` keys (14 of 26):
 /// * net `aqc1xx` — full Linux-ported Atlantic driver over the
 ///   module backend (`aq_pci_probe`, rings, 1 ms poller).
+/// * net `atheros` — atl1c (AR813x/AR815x) bring-up over the KABI
+///   (Linux PCIe/PHY/MAC sequences, 32-bit TPD/RFD/RRD rings, INTx
+///   plus the budgeted poller, `network::publish`).
 /// * net `e1000` — the reference copy-mode datapath (753-line
 ///   `module_probe.rs`).
 /// * net `forcedeth` — nForce MAC bring-up over the KABI (Linux
@@ -188,8 +191,8 @@ pub const STORAGE_KEYS: &[&str] = &[
 ///   one TX/RX queue pair, MSI-X or polled, `network::publish`).
 /// * storage `nvme` — polled NVMe host, publishes namespaces.
 ///
-/// NOT valid `"m"` (13 keys): every other net key (`atheros`,
-/// `bnxt`, `cxgb4`, `enic`, `genet`, `mlx5`) and every
+/// NOT valid `"m"` (12 keys): every other net key (`bnxt`,
+/// `cxgb4`, `enic`, `genet`, `mlx5`) and every
 /// storage-facade
 /// key (`ahci`, `megaraid`, `mpt3sas`, `rtsx`, `sdhci`,
 /// `smartpqi`, `vmd`). `genet` has no module build at all
@@ -207,6 +210,7 @@ pub const STORAGE_KEYS: &[&str] = &[
 pub const MODULE_CRATES: &[(&str, &str, &str)] = &[
     ("accel", "intel_npu", "narf-accel"),
     ("net", "aqc1xx", "narf-drivers-net-aqc1xx"),
+    ("net", "atheros", "narf-drivers-net-atheros"),
     ("net", "e1000", "narf-drivers-net-e1000"),
     ("net", "forcedeth", "narf-drivers-net-forcedeth"),
     ("net", "i40e", "narf-drivers-net-i40e"),
@@ -951,7 +955,6 @@ mod tests {
         // and the reason (probe returns -ENOSYS).
         for (text, key) in [
             ("[drivers.net]\nbnxt = \"m\"\n", "bnxt"),
-            ("[drivers.net]\natheros = \"m\"\n", "atheros"),
             ("[drivers.storage]\nahci = \"m\"\n", "ahci"),
             ("[drivers.storage]\nvmd = \"m\"\n", "vmd"),
         ] {
@@ -1499,7 +1502,7 @@ mod tests {
             stage.contains(r#"dest="assets/$stem-$arch.ko""#),
             "staging step must name assets <stem>-<arch>.ko: {stage}"
         );
-        for check in ["x86_64) want=28", "aarch64) want=28", "-eq 56"] {
+        for check in ["x86_64) want=28", "aarch64) want=29", "-eq 57"] {
             assert!(
                 stage.contains(check),
                 "staging step must check {check}: {stage}"

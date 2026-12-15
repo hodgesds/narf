@@ -5227,6 +5227,70 @@ fn smoke_l2cap_configure_request_mtu_option() -> TestResult {
 }
 kernel_test_in!("bluetooth/l2cap", smoke_l2cap_configure_request_mtu_option);
 
+/// L2CAP §4.5/§5: a peer Configure Request is evaluated against
+/// Basic mode. MTU is learned, small MTUs and enhanced modes get an
+/// Unacceptable counter-proposal, unknown non-hint options are listed
+/// back, unknown hints are skipped, malformed lists are rejected.
+fn smoke_l2cap_configure_request_evaluation() -> TestResult {
+    use crate::l2cap::{
+        build_configure_response, config_option_mtu, evaluate_config_request,
+        CONFIG_RESULT_REJECTED, CONFIG_RESULT_SUCCESS, CONFIG_RESULT_UNACCEPTABLE,
+        CONFIG_RESULT_UNKNOWN_OPTIONS,
+    };
+    // No options: success, MTU unchanged (default applies).
+    let v = evaluate_config_request(&[]);
+    if v.result != CONFIG_RESULT_SUCCESS || v.peer_mtu.is_some() || !v.options.is_empty() {
+        return TestResult::Fail("empty request should succeed with no MTU");
+    }
+    // MTU 1691 plus flush timeout: success, MTU learned.
+    let mut opts = config_option_mtu(1691).to_vec();
+    opts.extend_from_slice(&[0x02, 2, 0xFF, 0xFF]);
+    let v = evaluate_config_request(&opts);
+    if v.result != CONFIG_RESULT_SUCCESS || v.peer_mtu != Some(1691) {
+        return TestResult::Fail("MTU 1691 should be accepted and learned");
+    }
+    // MTU 23 is below the BR/EDR floor: counter-propose 48.
+    let v = evaluate_config_request(&config_option_mtu(23));
+    if v.result != CONFIG_RESULT_UNACCEPTABLE || v.options != config_option_mtu(48).to_vec() {
+        return TestResult::Fail("MTU below 48 should be unacceptable with 48 proposed");
+    }
+    // ERTM requested: counter-propose Basic mode.
+    let rfc = [0x04, 9, 0x03, 1, 0, 0xD0, 0x07, 0xE0, 0x2E, 0x00, 0x04];
+    let v = evaluate_config_request(&rfc);
+    if v.result != CONFIG_RESULT_UNACCEPTABLE
+        || v.options != alloc::vec![0x04, 9, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+    {
+        return TestResult::Fail("ERTM should be countered with Basic mode");
+    }
+    // Basic mode named explicitly: fine.
+    let rfc_basic = [0x04, 9, 0x00, 0, 0, 0, 0, 0, 0, 0, 0];
+    if evaluate_config_request(&rfc_basic).result != CONFIG_RESULT_SUCCESS {
+        return TestResult::Fail("explicit Basic mode should be accepted");
+    }
+    // Unknown option 0x07 (EWS) and a skipped hint 0x8F.
+    let v = evaluate_config_request(&[0x8F, 1, 0xAA, 0x07, 2, 0x10, 0x00]);
+    if v.result != CONFIG_RESULT_UNKNOWN_OPTIONS || v.options != alloc::vec![0x07] {
+        return TestResult::Fail("unknown option should be listed back, hint skipped");
+    }
+    // Truncated option and a wrong-length MTU are rejected.
+    if evaluate_config_request(&[0x01, 2, 0x9B]).result != CONFIG_RESULT_REJECTED {
+        return TestResult::Fail("truncated option should be rejected");
+    }
+    if evaluate_config_request(&[0x01, 1, 0x9B]).result != CONFIG_RESULT_REJECTED {
+        return TestResult::Fail("one-byte MTU should be rejected");
+    }
+    // Response layout: source CID, flags, result, options.
+    let rsp = build_configure_response(0x07, 0x0041, false, CONFIG_RESULT_UNACCEPTABLE, &[1, 2]);
+    if rsp.code != 0x05
+        || rsp.identifier != 0x07
+        || rsp.data != alloc::vec![0x41, 0, 0, 0, 1, 0, 1, 2]
+    {
+        return TestResult::Fail("Configure Response bytes mismatch");
+    }
+    TestResult::Pass
+}
+kernel_test_in!("bluetooth/l2cap", smoke_l2cap_configure_request_evaluation);
+
 /// L2CAP §4.22 LE Credit-Based Connection Request — 10-byte data
 /// block with LE_PSM, Source_CID, MTU, MPS, Initial_Credits all LE.
 fn smoke_l2cap_le_credit_based_connection_request() -> TestResult {
