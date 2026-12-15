@@ -779,10 +779,10 @@ kernel_abi! {
         if spec_len > 8 || (spec_len > 0 && spec.is_null()) {
             return -22;
         }
-        // SAFETY: the module promises `spec` names `spec_len` cells.
         let spec = if spec_len == 0 {
             &[][..]
         } else {
+            // SAFETY: the module promises `spec` names `spec_len` cells.
             unsafe { core::slice::from_raw_parts(spec, spec_len) }
         };
         let owner = crate::kabi_platform::calling_owner();
@@ -800,10 +800,10 @@ kernel_abi! {
         if spec_len > 8 || (spec_len > 0 && spec.is_null()) {
             return -22;
         }
-        // SAFETY: as `narf_clk_prepare_enable`.
         let spec = if spec_len == 0 {
             &[][..]
         } else {
+            // SAFETY: as `narf_clk_prepare_enable`.
             unsafe { core::slice::from_raw_parts(spec, spec_len) }
         };
         let owner = crate::kabi_platform::calling_owner();
@@ -826,10 +826,10 @@ kernel_abi! {
         if spec_len > 8 || (spec_len > 0 && spec.is_null()) || out_hz.is_null() {
             return -22;
         }
-        // SAFETY: as `narf_clk_prepare_enable`.
         let spec = if spec_len == 0 {
             &[][..]
         } else {
+            // SAFETY: as `narf_clk_prepare_enable`.
             unsafe { core::slice::from_raw_parts(spec, spec_len) }
         };
         match crate::kabi_dt::clk_rate(phandle, spec) {
@@ -858,10 +858,10 @@ kernel_abi! {
         if spec_len > 8 || (spec_len > 0 && spec.is_null()) || out_hz.is_null() {
             return -22;
         }
-        // SAFETY: as `narf_clk_prepare_enable`.
         let spec = if spec_len == 0 {
             &[][..]
         } else {
+            // SAFETY: as `narf_clk_prepare_enable`.
             unsafe { core::slice::from_raw_parts(spec, spec_len) }
         };
         match crate::kabi_dt::clk_set_rate(phandle, spec, rate_hz) {
@@ -890,10 +890,10 @@ kernel_abi! {
         if spec_len > 8 || (spec_len > 0 && spec.is_null()) || out_hz.is_null() {
             return -22;
         }
-        // SAFETY: as `narf_clk_prepare_enable`.
         let spec = if spec_len == 0 {
             &[][..]
         } else {
+            // SAFETY: as `narf_clk_prepare_enable`.
             unsafe { core::slice::from_raw_parts(spec, spec_len) }
         };
         match crate::kabi_dt::clk_round_rate(phandle, spec, rate_hz) {

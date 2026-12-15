@@ -197,8 +197,9 @@ pub fn unregister_clk_provider(owner: u64, dev: u64) -> i32 {
 // ── Clock consumer (per-owner ledger) ─────────────────────────────
 
 /// `(owner, phandle, specifier, held prepare_enable count)`.
-static CLK_LEDGER: IrqSafeSpinLock<Vec<(u64, u32, Vec<u32>, u32)>> =
-    IrqSafeSpinLock::new(Vec::new());
+type ClkLedgerEntry = (u64, u32, Vec<u32>, u32);
+
+static CLK_LEDGER: IrqSafeSpinLock<Vec<ClkLedgerEntry>> = IrqSafeSpinLock::new(Vec::new());
 
 pub fn clk_prepare_enable(owner: u64, phandle: u32, specifier: &[u32]) -> i32 {
     let clock = match narf_clk::lookup(phandle, specifier) {
