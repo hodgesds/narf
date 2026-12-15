@@ -151,6 +151,8 @@ const BPF_PROG_TYPE_TRACING: u32 = 26;
 const BPF_PROG_TYPE_SYSCALL: u32 = 31;
 const BPF_PROG_TYPE_XDP: u32 = 6;
 const BPF_PROG_TYPE_SOCKET_FILTER: u32 = narf_bpf::prog::BPF_PROG_TYPE_SOCKET_FILTER;
+#[cfg(feature = "cgroup")]
+const BPF_PROG_TYPE_CGROUP_DEVICE: u32 = narf_bpf::prog::BPF_PROG_TYPE_CGROUP_DEVICE;
 
 /// The `Cap<BpfProgLoad, Grant>` this handler presents.
 ///
@@ -569,8 +571,14 @@ fn prog_load(attr_uptr: u64, size: usize) -> i64 {
         | BPF_PROG_TYPE_RAW_TRACEPOINT
         | BPF_PROG_TYPE_TRACING
         | BPF_PROG_TYPE_SOCKET_FILTER => Context::Atomic,
+        // The device controller of cgroup v2: `crate::cgroup_bpf` runs these
+        // on device open and mknod. Only built with cgroupfs, so a kernel
+        // without cgroups answers the probe as Linux without
+        // `CONFIG_CGROUP_BPF` does.
+        #[cfg(feature = "cgroup")]
+        BPF_PROG_TYPE_CGROUP_DEVICE => Context::Atomic,
         BPF_PROG_TYPE_SYSCALL => Context::Sleepable,
-        // LINUX-GAP: cgroup hooks (CGROUP_DEVICE/CGROUP_SKB),
+        // LINUX-GAP: the other cgroup hooks (CGROUP_SKB, CGROUP_SOCK, ...),
         // LSM, struct_ops, and the rest arrive with their attach surfaces in
         // Phase 5/6. Until then they are UNSUPPORTED prog types, and the errno
         // must match what Linux gives an unregistered type: `find_prog_type()`

@@ -20,6 +20,11 @@
 //! * **`BPF_XDP`** → the interface's XDP slot, ahead of
 //!   `narf_net::bypass::classifier`'s bypass table.
 //!
+//! With cgroups built in, `BPF_CGROUP_DEVICE` is a third surface: programs
+//! attach to a cgroup directory fd through `BPF_PROG_ATTACH` with Linux's
+//! override/multi rules, kept by `crate::cgroup_bpf` (the cgroup-v2 device
+//! controller).
+//!
 //! Every other `bpf_attach_type` Linux defines is `ENOTSUP`, and a value
 //! outside the enum entirely is `EINVAL`. That distinction is the contract: a
 //! probing loader has to be able to tell "this kernel does not do that" from
@@ -90,6 +95,10 @@ const PA_TARGET: usize = 0;
 const PA_ATTACH_BPF_FD: usize = 4;
 const PA_ATTACH_TYPE: usize = 8;
 const PA_ATTACH_FLAGS: usize = 12;
+#[cfg(feature = "cgroup")]
+const PA_REPLACE_BPF_FD: usize = 16;
+#[cfg(feature = "cgroup")]
+const PA_EXPECTED_REVISION: usize = 24;
 
 // `struct { … } link_create` field offsets.
 const LC_PROG_FD: usize = 0;
@@ -338,6 +347,10 @@ pub(crate) fn bpf_prog_attach(attr_uptr: u64, size: usize) -> i64 {
     if size < PA_ATTACH_FLAGS + 4 {
         return -EINVAL;
     }
+    #[cfg(feature = "cgroup")]
+    if u32_at(&attr, PA_ATTACH_TYPE) == crate::cgroup_bpf::BPF_CGROUP_DEVICE {
+        return cgroup_device_attach(&attr);
+    }
     // LINUX-GAP: `BPF_F_ALLOW_OVERRIDE` / `BPF_F_ALLOW_MULTI` / `BPF_F_REPLACE`
     // all describe how *several* programs share one attach point, which is a
     // cgroup-hierarchy concept. Both NARF hooks hold exactly one program, so
@@ -371,6 +384,10 @@ pub(crate) fn bpf_prog_detach(attr_uptr: u64, size: usize) -> i64 {
     if size < PA_ATTACH_TYPE + 4 {
         return -EINVAL;
     }
+    #[cfg(feature = "cgroup")]
+    if u32_at(&attr, PA_ATTACH_TYPE) == crate::cgroup_bpf::BPF_CGROUP_DEVICE {
+        return cgroup_device_detach(&attr);
+    }
     let target = match resolve_target(u32_at(&attr, PA_ATTACH_TYPE), u32_at(&attr, PA_TARGET)) {
         Ok(t) => t,
         Err(e) => return e,
@@ -383,6 +400,149 @@ pub(crate) fn bpf_prog_detach(attr_uptr: u64, size: usize) -> i64 {
         Ok(()) => 0,
         Err(e) => errno(e),
     }
+}
+
+// ── BPF_CGROUP_DEVICE (cgroup v2 device controller) ─────────────────
+
+/// `cgroup_get_from_fd`: the cgroup v2 directory `fd` names, `EBADF` for an
+/// fd that is not one. Resolved by path, as `CLONE_INTO_CGROUP` does.
+#[cfg(feature = "cgroup")]
+fn cgroup_from_fd(fd: u32) -> Result<Arc<narf_filesystem::cgroupfs::Cgroup>, i64> {
+    let full = crate::mqueue::fd_path(current_task_id(), fd).ok_or(-EBADF)?;
+    let rel = cgroup_rel_path(&full).ok_or(-EBADF)?;
+    narf_filesystem::cgroupfs::cgroup_by_path(&rel).ok_or(-EBADF)
+}
+
+/// `bpf_prog_get_type(fd, BPF_PROG_TYPE_CGROUP_DEVICE)`.
+#[cfg(feature = "cgroup")]
+fn device_prog_from_fd(fd: u32) -> Result<Arc<BpfProg>, i64> {
+    let prog = prog_from_fd(fd)?;
+    if prog.linux_prog_type() != Some(narf_bpf::prog::BPF_PROG_TYPE_CGROUP_DEVICE) {
+        return Err(-EINVAL);
+    }
+    Ok(prog)
+}
+
+/// `cgroup_bpf_prog_attach` for `BPF_CGROUP_DEVICE`.
+#[cfg(feature = "cgroup")]
+fn cgroup_device_attach(attr: &[u8; ATTR_BUF]) -> i64 {
+    use crate::cgroup_bpf::{BPF_F_ALLOW_MULTI, BPF_F_ALLOW_OVERRIDE, BPF_F_REPLACE};
+    let flags = u32_at(attr, PA_ATTACH_FLAGS);
+    // LINUX-GAP: `BPF_F_BEFORE` / `BPF_F_AFTER` / `BPF_F_ID` /
+    // `BPF_F_PREORDER` ordering is not implemented, so those bits are
+    // refused rather than ignored.
+    if flags & !(BPF_F_ALLOW_OVERRIDE | BPF_F_ALLOW_MULTI | BPF_F_REPLACE) != 0 {
+        return -EINVAL;
+    }
+    let prog = match device_prog_from_fd(u32_at(attr, PA_ATTACH_BPF_FD)) {
+        Ok(p) => p,
+        Err(e) => return e,
+    };
+    let cg = match cgroup_from_fd(u32_at(attr, PA_TARGET)) {
+        Ok(c) => c,
+        Err(e) => return e,
+    };
+    let replace = if flags & BPF_F_ALLOW_MULTI != 0 && flags & BPF_F_REPLACE != 0 {
+        match device_prog_from_fd(u32_at(attr, PA_REPLACE_BPF_FD)) {
+            Ok(p) => Some(p),
+            Err(e) => return e,
+        }
+    } else {
+        None
+    };
+    match crate::cgroup_bpf::attach(&cg, prog, flags, replace, u64_at(attr, PA_EXPECTED_REVISION)) {
+        Ok(()) => 0,
+        Err(e) => e,
+    }
+}
+
+/// `cgroup_bpf_prog_detach` for `BPF_CGROUP_DEVICE`.
+#[cfg(feature = "cgroup")]
+fn cgroup_device_detach(attr: &[u8; ATTR_BUF]) -> i64 {
+    let cg = match cgroup_from_fd(u32_at(attr, PA_TARGET)) {
+        Ok(c) => c,
+        Err(e) => return e,
+    };
+    // An fd that is not a device program is "no program", as Linux's
+    // `IS_ERR(prog) → prog = NULL`.
+    let prog = device_prog_from_fd(u32_at(attr, PA_ATTACH_BPF_FD)).ok();
+    let net_capable = capable(CAP_NET_ADMIN) || capable(CAP_SYS_ADMIN);
+    match crate::cgroup_bpf::detach(
+        &cg,
+        prog.as_ref(),
+        u64_at(attr, PA_EXPECTED_REVISION),
+        net_capable,
+    ) {
+        Ok(()) => 0,
+        Err(e) => e,
+    }
+}
+
+/// `__cgroup_bpf_query` for `BPF_CGROUP_DEVICE`.
+#[cfg(feature = "cgroup")]
+fn cgroup_device_query(attr_uptr: u64, size: usize, attr: &[u8; ATTR_BUF]) -> i64 {
+    let query_flags = u32_at(attr, Q_QUERY_FLAGS);
+    if query_flags & !crate::cgroup_bpf::BPF_F_QUERY_EFFECTIVE != 0 {
+        return -EINVAL;
+    }
+    let effective = query_flags & crate::cgroup_bpf::BPF_F_QUERY_EFFECTIVE != 0;
+    let prog_attach_flags = if size >= Q_PROG_ATTACH_FLAGS + 8 {
+        u64_at(attr, Q_PROG_ATTACH_FLAGS)
+    } else {
+        0
+    };
+    if effective && prog_attach_flags != 0 {
+        return -EINVAL;
+    }
+    let cg = match cgroup_from_fd(u32_at(attr, Q_TARGET)) {
+        Ok(c) => c,
+        Err(e) => return e,
+    };
+    let result = crate::cgroup_bpf::query(&cg, effective);
+    let total = result.ids.len() as u32;
+    let put = |off: usize, bytes: &[u8]| -> Result<(), i64> {
+        // SAFETY: one field of the caller's `attr`, range-checked inside
+        // `copy_to_user`, which brackets SMAP and turns a fault into EFAULT.
+        unsafe { copy_to_user(attr_uptr + off as u64, bytes) }.map_err(|e| -(e as i64))
+    };
+    if let Err(e) = put(Q_ATTACH_FLAGS, &result.attach_flags.to_le_bytes()) {
+        return e;
+    }
+    if let Err(e) = put(Q_COUNT, &total.to_le_bytes()) {
+        return e;
+    }
+    if size >= Q_REVISION + 8 {
+        if let Err(e) = put(Q_REVISION, &result.revision.to_le_bytes()) {
+            return e;
+        }
+    }
+    let capacity = u32_at(attr, Q_COUNT);
+    let prog_ids = u64_at(attr, Q_PROG_IDS);
+    if capacity == 0 || prog_ids == 0 || total == 0 {
+        return 0;
+    }
+    let (n, ret) = if capacity < total {
+        (capacity as usize, -ENOSPC)
+    } else {
+        (total as usize, 0)
+    };
+    for (i, id) in result.ids.iter().take(n).enumerate() {
+        // SAFETY: element `i < n <= capacity` of the caller's `prog_ids`
+        // array, range-checked inside `copy_to_user`.
+        if let Err(e) = unsafe { copy_to_user(prog_ids + 4 * i as u64, &id.to_le_bytes()) } {
+            return -(e as i64);
+        }
+        if prog_attach_flags != 0 {
+            // SAFETY: as above, for the parallel `prog_attach_flags` array.
+            let r = unsafe {
+                copy_to_user(prog_attach_flags + 4 * i as u64, &result.attach_flags.to_le_bytes())
+            };
+            if let Err(e) = r {
+                return -(e as i64);
+            }
+        }
+    }
+    ret
 }
 
 // ── BPF_LINK_CREATE / UPDATE / DETACH ───────────────────────────────
@@ -649,6 +809,10 @@ const Q_QUERY_FLAGS: usize = 8;
 const Q_ATTACH_FLAGS: usize = 12;
 const Q_PROG_IDS: usize = 16;
 const Q_COUNT: usize = 24;
+#[cfg(feature = "cgroup")]
+const Q_PROG_ATTACH_FLAGS: usize = 32;
+#[cfg(feature = "cgroup")]
+const Q_REVISION: usize = 56;
 
 /// `BPF_PROG_QUERY` — report the program(s) attached to a target.
 ///
@@ -665,6 +829,10 @@ pub(crate) fn bpf_prog_query(attr_uptr: u64, size: usize) -> i64 {
     };
     if size < Q_COUNT + 4 {
         return -EINVAL;
+    }
+    #[cfg(feature = "cgroup")]
+    if u32_at(&attr, Q_ATTACH_TYPE) == crate::cgroup_bpf::BPF_CGROUP_DEVICE {
+        return cgroup_device_query(attr_uptr, size, &attr);
     }
     // `query_flags` selects effective vs. attached programs on a cgroup; NARF
     // has neither notion, so any bit is nonsense here rather than ignorable.

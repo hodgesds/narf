@@ -695,6 +695,23 @@ parsed by `eth_type_trans` on the loopback device, the program runs from
 the network header, `data_out` holds the frame with a zeroed Ethernet
 header; `ctx_in` / `ctx_out` are `EINVAL` (no `__sk_buff` to initialise).
 
+### 3.20 Cgroup device programs
+
+`BPF_PROG_TYPE_CGROUP_DEVICE` (`prog::BPF_PROG_TYPE_CGROUP_DEVICE`, 15) is
+the cgroup-v2 device controller's program type. It must be atomic and may
+not call the XDP packet or metadata kfuncs (`LoadError::CgroupDeviceContext`).
+Its context is Linux's `struct bpf_cgroup_dev_ctx` byte for byte, because
+runc and systemd generate these programs and read the fields with `BPF_W`
+loads at offsets 0, 4 and 8: word 0 is `access_type | major << 32`, word 1
+is `minor`. Both words are scalars marked `ArgFlags::PACKED_CTX`, the one
+exception to the one-field-per-word context rule: a naturally aligned 1-, 2-
+or 4-byte load inside such a word is admitted and yields an unsigned value of
+the load's width. Every other context keeps that rule.
+`BpfProg::run_cgroup_device(access_type, major, minor)` runs the program and
+returns the low 32 bits of R0 (0 on a trap); raw-context execution refuses
+such a program. The attach surface (`BPF_PROG_ATTACH(BPF_CGROUP_DEVICE)`)
+and enforcement on device open and mknod live in the userspace crate.
+
 ## 4. Invariants
 
 Numbered for cross-reference from PR safety arguments. **This subsystem touches

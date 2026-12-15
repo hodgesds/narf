@@ -53,6 +53,7 @@ The audit followed both the VFS surface and the task/accounting paths:
 | CPU parser | Weight/nice, quota/period, burst, and idle values obey Linux ranges | Writes validate complete input atomically; weight and nice reach scheduler priority, while quota remains reporting-only. |
 | I/O parser/accounting | Default weight and per-device max records have strict syntax; statistics are hierarchical | Invalid prefixes and empty limit records are rejected; accounted block submits update `io.stat`. |
 | Cpuset v2 | Requested/effective CPU and memory masks; no v1 `memory_migrate` file | CPU affinity and future memory placement receive effective masks. The v1-only file was removed. |
+| Device controller | v2 has no `devices.*` files; `BPF_PROG_TYPE_CGROUP_DEVICE` programs attached with `BPF_PROG_ATTACH(BPF_CGROUP_DEVICE)` decide device open and mknod | Programs attach with Linux's none/override/multi/replace rules and revisions, `BPF_PROG_QUERY` reports attached and effective lists, and device opens and mknod run the caller's effective programs, refusing with `EPERM` unless all allow. |
 | PSI feature selection | Linux exposes cgroup PSI only when PSI is configured and enabled | `cgroup-psi` gates the switch and all three pressure files; the base `cgroup` feature exposes none. `cgroup-all` opts in. |
 
 ## Remaining differences
@@ -95,8 +96,9 @@ conformance.
    branch; this audit does not modify `cgroupfs/memory.rs`.
 4. **Delegation security.** Linux ownership rules, delegation boundary
    containment, user-namespace permission checks, LSM hooks, release-agent
-   legacy behavior, and BPF cgroup program attachment are outside the current
-   VFS/controller model.
+   legacy behavior, and BPF cgroup programs other than the device controller
+   (socket, sysctl and sockopt hooks, and cgroup BPF links) are outside the
+   current VFS/controller model.
 5. **Mount and namespace breadth.** The unified initial hierarchy works, but
    named/v1 hierarchies, all cgroup2 mount options, namespace-aware mount
    ownership, and complete `/proc/cgroups` bookkeeping are not implemented.

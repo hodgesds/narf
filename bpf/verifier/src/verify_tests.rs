@@ -1170,6 +1170,69 @@ fn an_unaligned_context_load_is_rejected() {
     );
 }
 
+/// `struct bpf_cgroup_dev_ctx`-shaped context: three `__u32`s packed into
+/// two scalar words.
+static PACKED: &[ArgDesc] = &[
+    ArgDesc {
+        flags: ArgFlags::PACKED_CTX,
+        ..ArgDesc::SCALAR64
+    },
+    ArgDesc {
+        flags: ArgFlags::PACKED_CTX,
+        ..ArgDesc::SCALAR64
+    },
+];
+
+#[test]
+fn a_packed_context_admits_aligned_narrow_loads() {
+    // runc's and systemd's device filters: `ldxw` at offsets 0, 4 and 8, and
+    // a `ldxh` of the access type's low half.
+    for (size, off) in [
+        (Size::W, 0),
+        (Size::W, 4),
+        (Size::W, 8),
+        (Size::H, 2),
+        (Size::B, 7),
+    ] {
+        check_ctx(&[ldx(size, 0, 1, off), EXIT], PACKED)
+            .unwrap_or_else(|e| panic!("{size:?} at {off}: {e:?}"));
+    }
+    check_ctx(&[ldx(Size::Dw, 0, 1, 8), EXIT], PACKED).expect("whole word");
+}
+
+#[test]
+fn a_packed_context_still_rejects_misaligned_and_out_of_range_loads() {
+    for (size, off) in [
+        (Size::W, 2),
+        (Size::H, 3),
+        (Size::Dw, 4),
+        (Size::W, 16),
+        (Size::W, -4),
+    ] {
+        assert_eq!(
+            check_ctx(&[ldx(size, 0, 1, off), EXIT], PACKED).unwrap_err(),
+            VerifyError::OutOfBounds { at: 0 },
+            "{size:?} at {off}"
+        );
+    }
+}
+
+#[test]
+fn the_packed_flag_does_not_admit_narrow_loads_of_a_pointer_word() {
+    static CTX: &[ArgDesc] = &[ArgDesc {
+        kind: TypeKind::Ptr {
+            kind: PtrKind::Mem,
+            key: TypeKey(7),
+        },
+        domain: ValidityDomain::Static,
+        flags: ArgFlags::PACKED_CTX,
+    }];
+    assert_eq!(
+        check_ctx(&[ldx(Size::W, 0, 1, 0), EXIT], CTX).unwrap_err(),
+        VerifyError::OutOfBounds { at: 0 }
+    );
+}
+
 #[test]
 fn storing_to_the_context_is_rejected() {
     static CTX: &[ArgDesc] = &[ArgDesc::SCALAR64];

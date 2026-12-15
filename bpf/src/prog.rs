@@ -58,6 +58,9 @@ pub const BPF_PROG_TYPE_XDP: u32 = 6;
 /// Linux `BPF_PROG_TYPE_SOCKET_FILTER`.
 pub const BPF_PROG_TYPE_SOCKET_FILTER: u32 = 1;
 
+/// Linux `BPF_PROG_TYPE_CGROUP_DEVICE`.
+pub const BPF_PROG_TYPE_CGROUP_DEVICE: u32 = 15;
+
 const SKB_PACKET_KEY: narf_bpf_verifier::TypeKey = narf_bpf_verifier::TypeKey(
     narf_bpf_verifier::kfunc::fnv1a32_nonzero("narf_bpf::skb_packet"),
 );
@@ -89,6 +92,28 @@ const SOCKET_FILTER_CTX: [narf_bpf_verifier::ArgDesc; 4] = [
     narf_bpf_verifier::ArgDesc::SCALAR64,
     narf_bpf_verifier::ArgDesc::SCALAR64,
 ];
+
+/// One packed word of [`CGROUP_DEVICE_CTX`].
+const CGROUP_DEVICE_WORD: narf_bpf_verifier::ArgDesc = narf_bpf_verifier::ArgDesc {
+    kind: narf_bpf_verifier::TypeKind::Scalar {
+        bits: 64,
+        signed: false,
+    },
+    domain: narf_bpf_verifier::ValidityDomain::Static,
+    flags: narf_bpf_verifier::ArgFlags::PACKED_CTX,
+};
+
+/// The `BPF_PROG_TYPE_CGROUP_DEVICE` context: Linux's `struct
+/// bpf_cgroup_dev_ctx { __u32 access_type; __u32 major; __u32 minor; }`
+/// laid out byte for byte. Word 0 holds `access_type` in its low half and
+/// `major` in its high half, word 1 holds `minor`, so the `BPF_W` loads at
+/// offsets 0, 4 and 8 that runc and systemd emit read the Linux fields
+/// (`cgroup_dev_is_valid_access`). Both words are
+/// [`narf_bpf_verifier::ArgFlags::PACKED_CTX`] scalars.
+const CGROUP_DEVICE_CTX: [narf_bpf_verifier::ArgDesc; 2] = [CGROUP_DEVICE_WORD, CGROUP_DEVICE_WORD];
+
+/// Words in [`CGROUP_DEVICE_CTX`].
+const CGROUP_DEVICE_CTX_WORDS: usize = 2;
 
 const XDP_PACKET_KEY: narf_bpf_verifier::TypeKey = narf_bpf_verifier::TypeKey(
     narf_bpf_verifier::kfunc::fnv1a32_nonzero("narf_bpf::xdp_packet"),
@@ -186,6 +211,9 @@ pub enum LoadError {
     /// `sk_filter_func_proto` offers no XDP helper, so the verifier rejects
     /// the call).
     SocketFilterContext,
+    /// A cgroup device program runs atomically on a read-only context and
+    /// may not call the XDP packet intrinsics.
+    CgroupDeviceContext,
     /// The load request and struct-ops method declare different contexts.
     StructOpsContextMismatch,
     /// A struct-ops contract was malformed or exposed a non-scalar context.
@@ -677,6 +705,10 @@ impl BpfProg {
         if sk_filter && req.context != Context::Atomic {
             return Err(LoadError::SocketFilterContext);
         }
+        let cgroup_dev = metadata.linux_prog_type == Some(BPF_PROG_TYPE_CGROUP_DEVICE);
+        if cgroup_dev && req.context != Context::Atomic {
+            return Err(LoadError::CgroupDeviceContext);
+        }
         if req.insns.is_empty() || req.insns.len() > MAX_INSNS {
             return Err(LoadError::BadSize(req.insns.len()));
         }
@@ -764,6 +796,8 @@ impl BpfProg {
                 &XDP_CTX
             } else if sk_filter {
                 &SOCKET_FILTER_CTX
+            } else if cgroup_dev {
+                &CGROUP_DEVICE_CTX
             } else {
                 &CTX_SCALARS
             },
@@ -825,6 +859,14 @@ impl BpfProg {
                 }
                 if sk_filter && uses_xdp_adjust {
                     return Err(LoadError::SocketFilterContext);
+                }
+                if cgroup_dev
+                    && v.kfunc_calls.iter().any(|c| {
+                        crate::kfuncs::is_xdp_intrinsic(c.id)
+                            || crate::kfuncs::is_xdp_metadata(c.id)
+                    })
+                {
+                    return Err(LoadError::CgroupDeviceContext);
                 }
                 subprogs = v.subprogs;
                 typed_load_sites = v.typed_load_sites;
@@ -1235,6 +1277,7 @@ impl BpfProg {
         if self.typed_probe.is_some()
             || self.linux_prog_type == Some(BPF_PROG_TYPE_XDP)
             || self.linux_prog_type == Some(BPF_PROG_TYPE_SOCKET_FILTER)
+            || self.linux_prog_type == Some(BPF_PROG_TYPE_CGROUP_DEVICE)
             || self.struct_ops.is_some()
         {
             return None;
@@ -1344,6 +1387,25 @@ impl BpfProg {
             Some(&mut packet),
             None,
         )?;
+        Some((outcome.value() & 0xffff_ffff) as u32)
+    }
+
+    /// `__cgroup_bpf_check_dev_permission()` for one
+    /// `BPF_PROG_TYPE_CGROUP_DEVICE` program: run it over a
+    /// `struct bpf_cgroup_dev_ctx` built from the arguments and return its
+    /// 32-bit verdict. `access_type` is Linux's `(access << 16) | dev_type`.
+    /// A trap answers 0 (deny). `None` for a program of another type or when
+    /// the per-CPU stack declined.
+    pub fn run_cgroup_device(&self, access_type: u32, major: u32, minor: u32) -> Option<u32> {
+        if self.linux_prog_type != Some(BPF_PROG_TYPE_CGROUP_DEVICE)
+            || self.context != Context::Atomic
+        {
+            return None;
+        }
+        let mut ctx = [0u64; MAX_CTX_WORDS];
+        ctx[0] = u64::from(access_type) | (u64::from(major) << 32);
+        ctx[1] = u64::from(minor);
+        let outcome = self.run_atomic_inner(ctx, CGROUP_DEVICE_CTX_WORDS)?;
         Some((outcome.value() & 0xffff_ffff) as u32)
     }
 

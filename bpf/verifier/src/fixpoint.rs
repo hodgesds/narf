@@ -1321,14 +1321,30 @@ impl Analysis<'_, '_> {
     /// narrow-load fixups, and no `struct __sk_buff` fiction (spec §1.6). One
     /// field per eight bytes, read at its natural width, and that is the whole
     /// of context access.
+    ///
+    /// The one exception is a scalar word marked [`ArgFlags::PACKED_CTX`]: it
+    /// stands for a Linux struct of `__u32` fields packed little-endian into
+    /// the word, and a naturally aligned 1-, 2- or 4-byte load inside it reads
+    /// those bytes as an unsigned value of the load's width.
     fn ctx_field(&self, at: u32, a: i64, size: Size) -> Result<AbsValue, VerifyError> {
-        if size != Size::Dw || a % 8 != 0 {
+        if a < 0 {
             return Err(VerifyError::OutOfBounds { at });
         }
         let Some(f) = self.prog.ctx_fields.get((a / 8) as usize) else {
             return Err(VerifyError::OutOfBounds { at });
         };
-        Ok(value_of(f, NO_REF))
+        if size == Size::Dw && a % 8 == 0 {
+            return Ok(value_of(f, NO_REF));
+        }
+        let width = i64::from(size.bits() / 8);
+        let packed = f.flags.contains(ArgFlags::PACKED_CTX)
+            && matches!(f.kind, TypeKind::Scalar { .. })
+            && size != Size::Dw
+            && a % width == 0;
+        if !packed {
+            return Err(VerifyError::OutOfBounds { at });
+        }
+        Ok(AbsValue::Scalar(Scalar::unsigned_bits(size.bits())))
     }
 
     fn note_depth(&mut self, depth: u32) {
