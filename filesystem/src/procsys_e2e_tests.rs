@@ -1018,8 +1018,8 @@ kernel_test_in!("procsys_e2e/global", e2e_global_self_is_symlink_to_pid);
 // ── /proc/pressure/{cpu,memory,io} ───────────────────────────────────────────
 
 /// The PSI files resolve through `/proc/pressure` and read back the
-/// `some avg10=... avg60=... avg300=... total=...` shape; `cpu` has only a
-/// `some` line while `memory`/`io` add a `full` line.
+/// `some avg10=... avg60=... avg300=... total=...` shape, a `some` and a
+/// `full` line each, with the system's cpu `full` line zeroed as in Linux.
 fn e2e_global_pressure_psi_shape() -> TestResult {
     use alloc::sync::Arc;
     let root: Arc<dyn DirOps> = Arc::new(ProcRoot);
@@ -1049,25 +1049,19 @@ fn e2e_global_pressure_psi_shape() -> TestResult {
             && toks[4].starts_with("total=")
     };
 
-    // cpu: exactly one "some" line.
-    let cpu = match read_psi("cpu") {
-        Some(s) => s,
-        None => return TestResult::Fail("/proc/pressure/cpu read failed"),
-    };
-    let cpu_lines: Vec<&str> = cpu.lines().collect();
-    if cpu_lines.len() != 1 || !psi_line_ok(cpu_lines[0], "some") {
-        return TestResult::Fail("/proc/pressure/cpu is not a single well-formed 'some' line");
-    }
-
-    // memory + io: a "some" line then a "full" line.
-    for res in ["memory", "io"] {
+    // Every resource: a "some" line then a "full" line. The system's cpu
+    // "full" line is all zeros, as Linux prints it.
+    for res in ["cpu", "memory", "io"] {
         let body = match read_psi(res) {
             Some(s) => s,
             None => return TestResult::Fail("/proc/pressure/<res> read failed"),
         };
         let lines: Vec<&str> = body.lines().collect();
         if lines.len() != 2 || !psi_line_ok(lines[0], "some") || !psi_line_ok(lines[1], "full") {
-            return TestResult::Fail("/proc/pressure/{memory,io} not 'some'+'full' PSI lines");
+            return TestResult::Fail("/proc/pressure/<res> not 'some'+'full' PSI lines");
+        }
+        if res == "cpu" && lines[1] != "full avg10=0.00 avg60=0.00 avg300=0.00 total=0" {
+            return TestResult::Fail("/proc/pressure/cpu full line is not all zeros");
         }
     }
     TestResult::Pass
