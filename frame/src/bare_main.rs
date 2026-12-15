@@ -86,6 +86,13 @@ static KSWAPD_WAKER: [[narf_lib::sync::IrqSafeSpinLock<Option<core::task::Waker>
         narf_memory::frame::MAX_NUMA_NODES];
 
 /// Workers spawned so far per node (resize grows this; never shrinks).
+// Used only by the spawn/resize path, which is gated out of the
+// kernel-test/boot-smoke/idt-selftest configs; gate to match.
+#[cfg(not(any(
+    feature = "kernel-test",
+    feature = "boot-smoke",
+    feature = "idt-selftest"
+)))]
 static KSWAPD_SPAWNED: [core::sync::atomic::AtomicUsize; narf_memory::frame::MAX_NUMA_NODES] =
     [const { core::sync::atomic::AtomicUsize::new(0) }; narf_memory::frame::MAX_NUMA_NODES];
 
