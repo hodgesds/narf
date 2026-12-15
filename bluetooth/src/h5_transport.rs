@@ -342,6 +342,7 @@ struct H5Inner {
     events: VecDeque<Event>,
     acls: VecDeque<Vec<u8>>,
     scos: VecDeque<Vec<u8>>,
+    isos: VecDeque<Vec<u8>>,
     /// Next time a periodic SYNC / CONFIG may go out (§8
     /// footnote [1]).
     next_link_tx: Deadline,
@@ -368,6 +369,7 @@ impl H5Inner {
             events: VecDeque::new(),
             acls: VecDeque::new(),
             scos: VecDeque::new(),
+            isos: VecDeque::new(),
             next_link_tx: Deadline::after_ms(0),
         }
     }
@@ -614,6 +616,25 @@ impl HciTransport for H5Transport {
     fn recv_sco(&self) -> Result<Option<Vec<u8>>, TransportError> {
         self.drive();
         Ok(self.inner.lock().scos.pop_front())
+    }
+
+    fn send_iso(&self, data: &[u8]) -> Result<(), TransportError> {
+        if data.len() > MAX_PAYLOAD || !crate::hci::IsoData::exact_frame(data) {
+            return Err(TransportError::Unsupported);
+        }
+        self.drive();
+        send_reliable(
+            &self.port,
+            &self.config,
+            &mut self.inner.lock(),
+            H5PacketType::IsoData,
+            data,
+        )
+    }
+
+    fn recv_iso(&self) -> Result<Option<Vec<u8>>, TransportError> {
+        self.drive();
+        Ok(self.inner.lock().isos.pop_front())
     }
 
     fn name(&self) -> &'static str {
@@ -875,10 +896,13 @@ fn handle_data_frame(inner: &mut H5Inner, frame: &H5Frame) {
             inner.acls.push_back(frame.payload.clone());
         }
         H5PacketType::IsoData => {
-            if !frame.header.reliable {
+            if !frame.header.reliable || !crate::hci::IsoData::exact_frame(&frame.payload) {
                 return;
             }
-            inner.scos.push_back(frame.payload.clone());
+            if inner.isos.len() >= 64 {
+                inner.isos.pop_front();
+            }
+            inner.isos.push_back(frame.payload.clone());
         }
         H5PacketType::SyncData => {
             // Synchronous (SCO) data: unreliable unless HCI
@@ -981,6 +1005,7 @@ fn reset_link(inner: &mut H5Inner) {
     inner.events.clear();
     inner.acls.clear();
     inner.scos.clear();
+    inner.isos.clear();
     inner.ack_pending = false;
     inner.peer_asleep = false;
     inner.next_link_tx = Deadline::after_ms(0);
@@ -1469,6 +1494,29 @@ pub mod tests {
             }
         }
     }
+
+    fn smoke_h5_iso_reliable_and_separate() -> TestResult {
+        let (peer, transport) =
+            peer_transport(default_answer(), false, H5TransportConfig::default());
+        if transport.establish(Deadline::after_ms(2_000)).is_err() {
+            return TestResult::Fail("H5 link");
+        }
+        let body = [1, 0x10, 2, 0, 0xc0, 0xdb];
+        queue_reliable(&mut peer.inner.lock(), H5PacketType::IsoData, &body, true);
+        if transport.recv_sco() != Ok(None) || transport.recv_iso() != Ok(Some(body.to_vec())) {
+            return TestResult::Fail("ISO was lost or delivered as SCO");
+        }
+        if transport.send_iso(&body[..5]).is_ok()
+            || transport.send_iso(&body).is_err()
+            || !peer.received_frames().iter().any(|f| {
+                f.header.ptype == H5PacketType::IsoData && f.header.reliable && f.payload == body
+            })
+        {
+            return TestResult::Fail("H5 ISO transmit framing or reliability");
+        }
+        TestResult::Pass
+    }
+    kernel_test_in!("bluetooth/h5-transport", smoke_h5_iso_reliable_and_separate);
 
     fn smoke_h5_link_establishment_then_command_event() -> TestResult {
         let (peer, transport) = peer_transport(

@@ -93,6 +93,7 @@ fn smoke_pump_parks_until_completion_api_or_stop() -> TestResult {
             ControllerInfo::default(),
         )),
         socket_events: VecDeque::new(),
+        socket_iso: VecDeque::new(),
         stats: PumpStats::default(),
         stop: false,
         task_running: true,

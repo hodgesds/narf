@@ -45,12 +45,11 @@
 //!
 //! H4 carries every packet type on one RX byte stream, while
 //! `HciTransport` asks for them through separate `recv_event` /
-//! `recv_acl` / `recv_sco` calls. `pump_rx` drains the UART FIFO
+//! `recv_acl` / `recv_sco` / `recv_iso` calls. `pump_rx` drains the UART FIFO
 //! into the [`h4::Decoder`] and sorts completed frames into
 //! per-type queues, so a call for one type never loses a frame of
 //! another type. Inbound Command frames (a host never expects them)
-//! and ISO frames (the trait has no ISO channel, same as the USB
-//! transport) are dropped. A malformed indicator increments
+//! are dropped. A malformed indicator increments
 //! `frame_errors` and the decoder resynchronises on the next byte.
 //!
 //! `recv_*` are non-blocking, like the USB transport's: they return
@@ -130,6 +129,7 @@ pub struct H4Transport {
     events: IrqSafeSpinLock<VecDeque<Event>>,
     acl: IrqSafeSpinLock<VecDeque<Vec<u8>>>,
     sco: IrqSafeSpinLock<VecDeque<Vec<u8>>>,
+    iso: IrqSafeSpinLock<VecDeque<Vec<u8>>>,
     frame_errors: AtomicU64,
     name: &'static str,
 }
@@ -145,6 +145,7 @@ impl H4Transport {
             events: IrqSafeSpinLock::new(VecDeque::new()),
             acl: IrqSafeSpinLock::new(VecDeque::new()),
             sco: IrqSafeSpinLock::new(VecDeque::new()),
+            iso: IrqSafeSpinLock::new(VecDeque::new()),
             frame_errors: AtomicU64::new(0),
             name,
         }
@@ -189,9 +190,26 @@ impl H4Transport {
                         }
                         .encode(),
                     ),
+                    Ok(Some(H4Frame::IsoData {
+                        handle,
+                        pb_flag,
+                        ts_present,
+                        data,
+                    })) => {
+                        let body = crate::hci::IsoData {
+                            handle,
+                            pb_flag,
+                            ts_flag: ts_present,
+                            data,
+                        }
+                        .encode();
+                        let mut queue = self.iso.lock();
+                        if queue.len() >= 64 {
+                            queue.pop_front();
+                        }
+                        queue.push_back(body);
+                    }
                     // Inbound Command: a host never expects one.
-                    // ISO Data: `HciTransport` has no ISO channel
-                    // (same as the USB transport). Both dropped.
                     Ok(Some(_)) => {}
                     Ok(None) => {}
                     // `feed` resets the decoder on error, so the
@@ -260,6 +278,19 @@ impl HciTransport for H4Transport {
     fn recv_sco(&self) -> Result<Option<Vec<u8>>, TransportError> {
         self.pump_rx();
         Ok(self.sco.lock().pop_front())
+    }
+
+    fn send_iso(&self, data: &[u8]) -> Result<(), TransportError> {
+        if !crate::hci::IsoData::exact_frame(data) || data.len() > MAX_H4_FRAME_BYTES + 4 {
+            return Err(TransportError::Unsupported);
+        }
+        self.write_frame(PacketType::IsoData, data);
+        Ok(())
+    }
+
+    fn recv_iso(&self) -> Result<Option<Vec<u8>>, TransportError> {
+        self.pump_rx();
+        Ok(self.iso.lock().pop_front())
     }
 
     fn name(&self) -> &'static str {
@@ -700,6 +731,30 @@ pub mod tests {
         TestResult::Pass
     }
     kernel_test_in!("bluetooth/h4-transport", smoke_h4_transport_sco_round_trip);
+
+    fn smoke_h4_iso_timestamp_and_demux() -> TestResult {
+        let (fake, transport) = fixture_transport(Vec::new());
+        let frame = [5, 1, 0x60, 8, 0, 1, 2, 3, 4, 5, 0, 0, 0];
+        fake.push_rx(&frame[..6]);
+        kt_assert_eq!(check!(transport.recv_iso(), "ISO poll"), None);
+        fake.push_rx(&frame[6..]);
+        fake.push_rx(&[3, 2, 0, 1, 9]);
+        kt_assert_eq!(
+            check!(transport.recv_sco(), "SCO poll"),
+            Some(alloc::vec![2, 0, 1, 9])
+        );
+        kt_assert_eq!(
+            check!(transport.recv_iso(), "ISO poll"),
+            Some(frame[1..].to_vec())
+        );
+        if transport.send_iso(&frame[1..6]).is_ok() {
+            return TestResult::Fail("truncated ISO write");
+        }
+        check!(transport.send_iso(&frame[1..]), "ISO send");
+        kt_assert_eq!(fake.tx_bytes(), frame.to_vec());
+        TestResult::Pass
+    }
+    kernel_test_in!("bluetooth/h4-transport", smoke_h4_iso_timestamp_and_demux);
 
     fn smoke_bind_uart_unknown_name_is_not_found() -> TestResult {
         kt_assert!(matches!(

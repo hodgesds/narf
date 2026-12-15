@@ -5,7 +5,7 @@
 //! `HciTransport` binding for the PCIe controller.
 //!
 //! The DMA rings carry a single mixed stream: HCI events, ACL data
-//! and synchronous data all arrive through the same RX descriptor
+//! and SCO and ISO data all arrive through the same RX descriptor
 //! ring, tagged with the Intel 4-byte packet-type word. The
 //! `HciTransport` trait, modelled on USB where each packet class has
 //! its own endpoint, asks for them through separate calls.
@@ -22,6 +22,9 @@
 //! able to grow them without limit, so a full queue drops the newest
 //! packet and counts it; `dropped()` reports the total. Linux does
 //! the same thing in `hci_rx_work`'s queue limits.
+
+//! ISO type mapping checked 2026-12-14 against Linux v6.16,
+//! drivers/bluetooth/btintel_pcie.c (Intel Corporation, GPL-2.0-or-later).
 
 extern crate alloc;
 
@@ -48,6 +51,12 @@ use super::{rings::HCI_CMD_PKT, BtIntelPcie, BtPcieError};
 /// dropping. Sized for the burst a controller can produce between
 /// two polls of the host's pump, not for buffering a stalled host.
 pub const QUEUE_DEPTH: usize = 64;
+
+// Shared with the standalone module, which cannot link the host codec.
+fn valid_iso(body: &[u8]) -> bool {
+    body.len() >= 4
+        && body.len() == 4 + usize::from(u16::from_le_bytes([body[2], body[3]]) & 0x3fff)
+}
 
 /// Map a transport-layer failure onto the HCI transport's vocabulary.
 #[cfg(feature = "builtin")]
@@ -76,6 +85,7 @@ pub struct RxQueues {
     events: Lock<VecDeque<Vec<u8>>>,
     acl: Lock<VecDeque<Vec<u8>>>,
     sco: Lock<VecDeque<Vec<u8>>>,
+    iso: Lock<VecDeque<Vec<u8>>>,
     dropped: AtomicU64,
     malformed: AtomicU64,
 }
@@ -87,6 +97,7 @@ impl RxQueues {
             events: Lock::new(VecDeque::new()),
             acl: Lock::new(VecDeque::new()),
             sco: Lock::new(VecDeque::new()),
+            iso: Lock::new(VecDeque::new()),
             dropped: AtomicU64::new(0),
             malformed: AtomicU64::new(0),
         }
@@ -130,7 +141,7 @@ impl RxQueues {
     /// File one packet from the ring under its type.
     ///
     /// Each lock is taken for a single push and released, so the
-    /// three queues are never held at once and there is no lock
+    /// queues are never held at once and there is no lock
     /// ordering between them to get wrong.
     pub fn file(&self, ty: u32, pkt: Vec<u8>) {
         match ty {
@@ -142,7 +153,8 @@ impl RxQueues {
                 self.push_bounded(&self.events, pkt);
             }
             HCI_ACL_PKT => self.push_bounded(&self.acl, pkt),
-            HCI_SCO_PKT | HCI_ISO_PKT => self.push_bounded(&self.sco, pkt),
+            HCI_SCO_PKT => self.push_bounded(&self.sco, pkt),
+            HCI_ISO_PKT if valid_iso(&pkt) => self.push_bounded(&self.iso, pkt),
             _ => {
                 self.malformed.fetch_add(1, Ordering::Relaxed);
             }
@@ -169,6 +181,11 @@ impl RxQueues {
     pub fn pop_sco(&self) -> Option<Vec<u8>> {
         self.sco.lock().pop_front()
     }
+
+    /// Take the oldest ISO body, without the PCIe packet-type word.
+    pub fn pop_iso(&self) -> Option<Vec<u8>> {
+        self.iso.lock().pop_front()
+    }
 }
 
 impl Default for RxQueues {
@@ -192,6 +209,7 @@ impl fmt::Debug for BtIntelPcieTransport {
             .field("events", &events)
             .field("acl", &acl)
             .field("sco", &sco)
+            .field("iso", &self.rx.iso.lock().len())
             .field("dropped", &self.rx.dropped())
             .field("malformed", &self.rx.malformed())
             .finish_non_exhaustive()
@@ -253,6 +271,18 @@ impl HciTransport for BtIntelPcieTransport {
     fn recv_sco(&self) -> Result<Option<Vec<u8>>, TransportError> {
         self.pump();
         Ok(self.rx.pop_sco())
+    }
+
+    fn send_iso(&self, data: &[u8]) -> Result<(), TransportError> {
+        if !valid_iso(data) {
+            return Err(TransportError::Unsupported);
+        }
+        self.dev.send_packet(HCI_ISO_PKT, data).map_err(map_err)
+    }
+
+    fn recv_iso(&self) -> Result<Option<Vec<u8>>, TransportError> {
+        self.pump();
+        Ok(self.rx.pop_iso())
     }
 
     fn name(&self) -> &'static str {

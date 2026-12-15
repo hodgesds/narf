@@ -1609,10 +1609,10 @@ fn smoke_btintel_transport_demuxes_the_shared_ring() -> TestResult {
         return TestResult::Fail("queues should be empty after draining each class");
     }
 
-    // ISO shares the synchronous queue.
-    q.file(HCI_ISO_PKT, vec![0x01, 0x00, 0x01, 0x42]);
-    if q.depths().2 != 1 {
-        return TestResult::Fail("ISO packets belong on the synchronous queue");
+    let iso = vec![0x01, 0x10, 0x01, 0x00, 0x42];
+    q.file(HCI_ISO_PKT, iso.clone());
+    if q.pop_sco().is_some() || q.pop_iso() != Some(iso) {
+        return TestResult::Fail("ISO must never be returned as SCO");
     }
     // Nothing should have been counted as lost or bad so far.
     if q.dropped() != 0 || q.malformed() != 0 {
@@ -1625,8 +1625,9 @@ fn smoke_btintel_transport_demuxes_the_shared_ring() -> TestResult {
     let before = q.depths();
     q.file(HCI_EVT_PKT, vec![0x0E]);
     q.file(0xDEAD_BEEF, vec![0x00]);
-    if q.malformed() != 2 {
-        return TestResult::Fail("a truncated event and an unknown type should both count");
+    q.file(HCI_ISO_PKT, vec![1, 0, 1, 0]);
+    if q.malformed() != 3 || q.pop_iso().is_some() {
+        return TestResult::Fail("count truncated events, short ISO bodies and unknown types");
     }
     if q.depths() != before {
         return TestResult::Fail("malformed packets must not be queued");

@@ -392,6 +392,8 @@ pub struct PumpStep {
     pub commands_sent: u32,
     /// SCO frames received from the transport and staged on a link.
     pub sco_received: u32,
+    /// ISO frames delivered to the bounded raw socket queue.
+    pub iso_received: u32,
 }
 
 impl PumpStep {
@@ -401,6 +403,7 @@ impl PumpStep {
             && self.acl_sent == 0
             && self.commands_sent == 0
             && self.sco_received == 0
+            && self.iso_received == 0
     }
 }
 
@@ -5791,6 +5794,7 @@ struct PumpSlot {
     index: usize,
     core: Option<PumpCore>,
     socket_events: VecDeque<Vec<u8>>,
+    socket_iso: VecDeque<Vec<u8>>,
     stats: PumpStats,
     stop: bool,
     task_running: bool,
@@ -5840,6 +5844,7 @@ pub fn notify_controller_ready(index: usize) {
                 controller.info(),
             )),
             socket_events: VecDeque::new(),
+            socket_iso: VecDeque::new(),
             stats: PumpStats::default(),
             stop: false,
             task_running: false,
@@ -6035,11 +6040,13 @@ pub fn is_attached(index: usize) -> bool {
         .unwrap_or(false)
 }
 
-/// Pop the next raw-socket event frame queued for controller `index`.
+/// Prioritize HCI events over ISO without letting audio evict events.
 pub fn take_socket_event(index: usize) -> Option<Vec<u8>> {
     let mut pumps = PUMPS.lock();
     let slot = find_slot_mut(&mut pumps, index)?;
-    slot.socket_events.pop_front()
+    slot.socket_events
+        .pop_front()
+        .or_else(|| slot.socket_iso.pop_front())
 }
 
 /// Live connection count for controller `index`, if it has a pump.
@@ -7472,6 +7479,27 @@ pub fn pump_once(index: usize) -> PumpStep {
         }
     }
 
+    // 2026-12-14: extend NARF's bounded event fan-out (bluetooth/src/pump.rs,
+    // https://github.com/hodgesds/narf/tree/b4c08b627) to HCI ISO, keeping
+    // its backlog independent so bursts cannot evict command completions.
+    let mut iso_frames = Vec::new();
+    if !parked {
+        for _ in 0..MAX_PACKETS_PER_STEP {
+            match core.transport.recv_iso() {
+                Ok(Some(body)) => {
+                    if let Some(frame) = crate::hci_sock::socket_iso(body) {
+                        iso_frames.push(frame);
+                        step.iso_received += 1;
+                    }
+                }
+                Ok(None) | Err(TransportError::Unsupported) => break,
+                Err(_) => {
+                    core.stats.transport_errors += 1;
+                    break;
+                }
+            }
+        }
+    }
     step.commands_sent = (core.stats.commands_sent - commands_before) as u32;
 
     let final_stats = core.stats;
@@ -7486,6 +7514,13 @@ pub fn pump_once(index: usize) -> PumpStep {
         // total over — would reset the counter on every step.
         let mut merged = final_stats;
         merged.socket_events_dropped = slot.stats.socket_events_dropped;
+        for frame in iso_frames {
+            if slot.socket_iso.len() >= SOCKET_EVENT_QUEUE_CAP {
+                slot.socket_iso.pop_front();
+                merged.socket_events_dropped += 1;
+            }
+            slot.socket_iso.push_back(frame);
+        }
         for frame in socket_frames {
             if slot.socket_events.len() >= SOCKET_EVENT_QUEUE_CAP {
                 slot.socket_events.pop_front();
@@ -7529,6 +7564,7 @@ mod tests {
         sent_acl: IrqSafeSpinLock<Vec<Vec<u8>>>,
         /// Raw SCO packets the scripted peer delivers.
         sco_inbox: IrqSafeSpinLock<VecDeque<Vec<u8>>>,
+        iso_inbox: IrqSafeSpinLock<VecDeque<Vec<u8>>>,
         /// Raw SCO packets the host sent.
         sent_sco: IrqSafeSpinLock<Vec<Vec<u8>>>,
         /// When set, `send_sco` / `recv_sco` fail closed with
@@ -7544,6 +7580,7 @@ mod tests {
                 sent_commands: IrqSafeSpinLock::new(Vec::new()),
                 sent_acl: IrqSafeSpinLock::new(Vec::new()),
                 sco_inbox: IrqSafeSpinLock::new(VecDeque::new()),
+                iso_inbox: IrqSafeSpinLock::new(VecDeque::new()),
                 sent_sco: IrqSafeSpinLock::new(Vec::new()),
                 sco_unsupported: IrqSafeSpinLock::new(false),
             }
@@ -7625,6 +7662,9 @@ mod tests {
         }
         fn name(&self) -> &'static str {
             "fake-hci"
+        }
+        fn recv_iso(&self) -> Result<Option<Vec<u8>>, TransportError> {
+            Ok(self.iso_inbox.lock().pop_front())
         }
     }
 
@@ -9594,6 +9634,36 @@ mod tests {
         }
         Ok(())
     }
+
+    fn smoke_pump_iso_raw_socket() -> TestResult {
+        reset_all();
+        let fake = Arc::new(ScriptedTransport::new());
+        crate::transport::register(fake.clone());
+        script_successful_bringup(&fake);
+        let outcomes = crate::controller::bring_up_all(&crate::bootstrap_bluetooth_authority());
+        if outcomes.len() != 1 || outcomes[0].result.is_err() {
+            reset_all();
+            return TestResult::Fail("ISO fixture bringup");
+        }
+        fake.iso_inbox
+            .lock()
+            .push_back(alloc::vec![1, 0x10, 2, 0, 7]);
+        fake.iso_inbox
+            .lock()
+            .push_back(alloc::vec![1, 0x10, 2, 0, 7, 8]);
+        let step = pump_once(0);
+        let packet = crate::hci_sock::drain_event(0);
+        reset_all();
+        if step.iso_received != 1
+            || step.sco_received != 0
+            || step.is_idle()
+            || packet != Some(alloc::vec![5, 1, 0x10, 2, 0, 7, 8])
+        {
+            return TestResult::Fail("ISO not delivered as one raw type-5 packet");
+        }
+        TestResult::Pass
+    }
+    kernel_test_in!("bluetooth/pump", smoke_pump_iso_raw_socket);
 
     /// `socket_events_dropped` must accumulate across steps: four
     /// undrained steps of 64 events fill the 128-deep fan-out queue

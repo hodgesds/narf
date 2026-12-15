@@ -218,7 +218,15 @@ identity and complete firmware/protocol enable before generic HCI commands.
   (`H4BytePort`: `write_byte` / `read_byte`, implemented for the
   8250/16550 `Uart8250` in `narf-drivers-serial`). H4 framing is the
   existing `h4` codec (Vol 4 Part A §2); the transport demultiplexes
-  the single RX byte stream into event / ACL / SCO queues.
+  the single RX byte stream into event / ACL / SCO / ISO queues.
+  Intel PCIe (built-in and module) carries type 5 separately from SCO,
+  rejecting malformed ISO lengths and dropping the newest packet when
+  its 64-entry ISO queue is full.
+  H4 and H5 carry ISO separately from SCO. H4 preserves the timestamp
+  flag in the handle word; H5 uses its reliable window. Each transport
+  stages at most 64 ISO packets, dropping the oldest on overflow.
+  The pump fans out type 0x05 to raw HCI sockets in a separate bounded
+  queue behind events. This does not implement LE Audio profiles or LC3.
   `h4_transport::bind_uart(name, baud)` looks a port up in the serial
   registry, programs it, and registers the transport, so the Stage::Late
   `bluetooth-bringup` initcall picks it up via `bring_up_all`. No
