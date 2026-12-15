@@ -46,6 +46,12 @@ pub enum UartFamily {
     /// ARM PrimeCell PL011 UART: MMIO, 32-bit registers, FR at
     /// offset 0x18. See `crate::pl011`.
     Pl011,
+    /// BCM2835/BCM2711 mini-UART: MMIO, 16550 layout at
+    /// 4-byte stride for the first eight registers, then
+    /// CNTL/STAT/BAUD extras a plain 8250 handle would
+    /// misprogram (the divisor is the BAUD register, not
+    /// DLAB). See `crate::bcm2835_aux_uart`.
+    Bcm2835Aux,
 }
 
 /// Registered UART descriptor.

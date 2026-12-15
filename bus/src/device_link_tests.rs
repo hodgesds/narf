@@ -157,3 +157,37 @@ fn smoke_device_link_probing_device() -> TestResult {
     TestResult::Pass
 }
 kernel_test_in!("bus/device_link", smoke_device_link_probing_device);
+
+/// VMD LTR quirk (#3828): NVMe behind a client VMD bridge with
+/// BIOS-unset LTR gets 0x1003 in both latency words; every other
+/// shape is left untouched.
+fn smoke_vmd_ltr_quirk_decision() -> TestResult {
+    let nvme = 0x010802u32;
+    // Alder Lake-P VMD bridge 0x4c3d, LTR present and zero.
+    if vmd_ltr_quirk_write(nvme, Some(0x4c3d), Some(0)) != Some(0x1003_1003) {
+        return TestResult::Fail("VMD NVMe with unset LTR must get the quirk value");
+    }
+    // BIOS already set max-snoop: skip (Linux checks value|scale).
+    if vmd_ltr_quirk_write(nvme, Some(0x4c3d), Some(0x0000_1003)).is_some()
+        || vmd_ltr_quirk_write(nvme, Some(0x4c3d), Some(0x0000_0400)).is_some()
+    {
+        return TestResult::Fail("BIOS-set LTR must not be overwritten");
+    }
+    // No LTR capability, no VMD domain, server VMD bridge: skip.
+    if vmd_ltr_quirk_write(nvme, Some(0x4c3d), None).is_some()
+        || vmd_ltr_quirk_write(nvme, None, Some(0)).is_some()
+        || vmd_ltr_quirk_write(nvme, Some(0x201d), Some(0)).is_some()
+        || vmd_ltr_quirk_write(nvme, Some(0x28c0), Some(0)).is_some()
+    {
+        return TestResult::Fail("quirk must not fire outside client VMD + LTR cap");
+    }
+    // Non-NVMe endpoint behind VMD: skip (class-registered quirk).
+    if vmd_ltr_quirk_write(0x010601, Some(0x4c3d), Some(0)).is_some() {
+        return TestResult::Fail("quirk is storage-express only");
+    }
+    if VMD_DEVICE_LTR != 0x1003 || VMD_LTR_QUIRK_BRIDGES.len() != 6 {
+        return TestResult::Fail("VMD LTR constants drifted from Linux");
+    }
+    TestResult::Pass
+}
+kernel_test_in!("bus/device_link", smoke_vmd_ltr_quirk_decision);

@@ -1185,18 +1185,7 @@ pub(crate) async fn send_command_and_await_complete(
     opcode: u16,
     params: &[u8],
 ) -> Result<Vec<u8>, BtUsbError> {
-    let cmd = Command::with_params(opcode, params);
-    let payload = cmd.encode();
-    xhci.control_out(
-        slot_id,
-        RT_HCI_COMMAND,
-        REQ_HCI_COMMAND,
-        0,
-        interface as u16,
-        &payload,
-    )
-    .await
-    .map_err(|_| BtUsbError::CommandTransfer)?;
+    send_command(xhci, slot_id, interface, opcode, params).await?;
 
     // The caller pre-arms interrupt-IN before the first command, and
     // `poll_interrupt_in` re-arms it after every completion. Keep exactly
@@ -1243,6 +1232,33 @@ pub(crate) async fn send_command_and_await_complete(
             Err(_) => return Err(BtUsbError::CommandTransfer),
         }
     }
+}
+
+/// Send one HCI command on the control endpoint without waiting
+/// for its completion. Vendor sequences use this for commands
+/// Linux sends with `hdev->send` and never awaits (Realtek's
+/// drop-firmware 0xFC66); the caller drains whatever the
+/// controller answers.
+pub(crate) async fn send_command(
+    xhci: &Xhci,
+    slot_id: u8,
+    interface: u8,
+    opcode: u16,
+    params: &[u8],
+) -> Result<(), BtUsbError> {
+    let cmd = Command::with_params(opcode, params);
+    let payload = cmd.encode();
+    xhci.control_out(
+        slot_id,
+        RT_HCI_COMMAND,
+        REQ_HCI_COMMAND,
+        0,
+        interface as u16,
+        &payload,
+    )
+    .await
+    .map(|_| ())
+    .map_err(|_| BtUsbError::CommandTransfer)
 }
 
 /// Discard pending interrupt-IN events for up to `budget_ms`.
@@ -1575,25 +1591,45 @@ pub async fn try_bind_btusb_already_addressed(
             }
         }
         Some(narf_bluetooth::btusb_quirks::Quirk::Realtek) => {
-            if let Err(error) = crate::btusb_rtl::setup_realtek(
-                xhci_dev,
-                slot_id,
-                eps.interface,
-                event_dci,
-                vendor_id,
-                product_id,
-            )
-            .await
+            use crate::btusb_rtl::RtlSetup;
+            use core::fmt::Write as _;
+            match crate::btusb_rtl::setup_realtek(xhci_dev, slot_id, eps.interface, event_dci).await
             {
-                use core::fmt::Write as _;
-                let _ = writeln!(
-                    narf_console::Writer,
-                    "  btusb-rtl: {:04x}:{:04x} setup failed: {:?}",
-                    vendor_id,
-                    product_id,
-                    error,
-                );
-                return Err(BtUsbError::FirmwareSetup);
+                Ok(RtlSetup::Patched { firmware }) => {
+                    let _ = writeln!(
+                        narf_console::Writer,
+                        "  btusb-rtl: {:04x}:{:04x} loaded rtl_bt/{}",
+                        vendor_id,
+                        product_id,
+                        firmware,
+                    );
+                }
+                Ok(RtlSetup::NoUploadNeeded {
+                    hci_ver,
+                    hci_rev,
+                    lmp_subver,
+                }) => {
+                    let _ = writeln!(
+                        narf_console::Writer,
+                        "  btusb-rtl: {:04x}:{:04x} unknown IC (lmp subver {:04x}, \
+                         hci rev {:04x}, hci ver {:02x}), assuming no firmware upload needed",
+                        vendor_id,
+                        product_id,
+                        lmp_subver,
+                        hci_rev,
+                        hci_ver,
+                    );
+                }
+                Err(error) => {
+                    let _ = writeln!(
+                        narf_console::Writer,
+                        "  btusb-rtl: {:04x}:{:04x} setup failed: {:?}",
+                        vendor_id,
+                        product_id,
+                        error,
+                    );
+                    return Err(BtUsbError::FirmwareSetup);
+                }
             }
         }
         Some(narf_bluetooth::btusb_quirks::Quirk::Broadcom) => {

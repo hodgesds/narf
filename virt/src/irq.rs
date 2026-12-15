@@ -215,12 +215,25 @@ impl IrqState {
         }
     }
 
-    /// `KVM_IRQFD` assign/deassign.
-    pub fn irqfd(&mut self, req: &KvmIrqfd) -> KvmResult<()> {
+    /// Validate a `KVM_IRQFD` request without recording it.
+    /// The dispatch layer runs this before answering `ENOSYS`
+    /// for an assign (no eventfd wiring exists yet, so a
+    /// recorded binding could never fire), so a malformed
+    /// request still gets Linux's `EINVAL` rather than the
+    /// not-implemented answer.
+    pub fn validate_irqfd(req: &KvmIrqfd) -> KvmResult<()> {
         let known = KVM_IRQFD_FLAG_DEASSIGN | KVM_IRQFD_FLAG_RESAMPLE;
         if req.flags & !known != 0 {
             return Err(Errno::Einval);
         }
+        Ok(())
+    }
+
+    /// `KVM_IRQFD` assign/deassign (the binding table; the
+    /// ioctl itself is refused at dispatch until the eventfd
+    /// hookup lands — see `validate_irqfd`).
+    pub fn irqfd(&mut self, req: &KvmIrqfd) -> KvmResult<()> {
+        Self::validate_irqfd(req)?;
         if req.flags & KVM_IRQFD_FLAG_DEASSIGN != 0 {
             let before = self.irqfds.len();
             self.irqfds
@@ -269,8 +282,10 @@ impl IrqState {
         out
     }
 
-    /// `KVM_IOEVENTFD` assign/deassign.
-    pub fn ioeventfd(&mut self, req: &KvmIoeventfd) -> KvmResult<()> {
+    /// Validate a `KVM_IOEVENTFD` request without recording
+    /// it; see [`Self::validate_irqfd`] for why dispatch
+    /// validates before refusing an assign with `ENOSYS`.
+    pub fn validate_ioeventfd(req: &KvmIoeventfd) -> KvmResult<()> {
         let known = KVM_IOEVENTFD_FLAG_DATAMATCH
             | KVM_IOEVENTFD_FLAG_PIO
             | KVM_IOEVENTFD_FLAG_DEASSIGN
@@ -286,6 +301,14 @@ impl IrqState {
         if !matches!(req.len, 0 | 1 | 2 | 4 | 8) {
             return Err(Errno::Einval);
         }
+        Ok(())
+    }
+
+    /// `KVM_IOEVENTFD` assign/deassign (the binding table;
+    /// the ioctl itself is refused at dispatch until the
+    /// eventfd hookup lands — see `validate_ioeventfd`).
+    pub fn ioeventfd(&mut self, req: &KvmIoeventfd) -> KvmResult<()> {
+        Self::validate_ioeventfd(req)?;
         // Length 0 means "any length" and needs
         // KVM_CAP_IOEVENTFD_NO_LENGTH, which we do not
         // advertise; accept the binding anyway (matching treats

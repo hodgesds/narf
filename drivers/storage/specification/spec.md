@@ -83,8 +83,17 @@ All driver code is derived strictly from the references below.
   `nand/raw/nand_onfi.c`, `nand/raw/nand_bbt.c`,
   `nand/raw/nand_timings.c`, `nand/ecc.c`, `nand/ecc-sw-hamming.c`,
   `include/linux/mtd/rawnand.h`, `include/linux/mtd/onfi.h`,
+  `nand/core.c`, `nand/bbt.c`, `nand/spi/core.c`,
+  `nand/spi/gigadevice.c`, `nand/spi/macronix.c`,
+  `nand/spi/micron.c`, `nand/spi/toshiba.c`, `nand/spi/winbond.c`,
+  `include/linux/mtd/nand.h`, `include/linux/mtd/spinand.h`,
   `include/linux/mtd/mtd.h`, `include/linux/mtd/cfi.h` and
-  `include/uapi/mtd/mtd-abi.h` (per-file credit headers), with the
+  `include/uapi/mtd/mtd-abi.h`, and of `ubi/attach.c`, `ubi/io.c`,
+  `ubi/eba.c`, `ubi/wl.c`, `ubi/wl.h`, `ubi/vtbl.c`, `ubi/vmt.c`,
+  `ubi/upd.c`, `ubi/kapi.c`, `ubi/misc.c`, `ubi/build.c`,
+  `ubi/cdev.c`, `ubi/ubi.h`, `ubi/ubi-media.h`,
+  `include/linux/mtd/ubi.h` and `include/uapi/mtd/ubi-user.h`
+  (per-file credit headers), with the
   op encoding of `drivers/spi/spi-mem.c` and
   `include/linux/spi/spi-mem.h`. The
   "no GPL source" note above covers the other drivers only.
@@ -213,6 +222,56 @@ All driver code is derived strictly from the references below.
   hardware and on-die ECC, software BCH, the on-flash BBT and
   second/last-page markers are not ported. An OOB transfer across
   pages applies the OOB offset to the first page only.
+- **SPI NAND flash** (`mtd`): `spinand` resets the chip, reads its
+  ID with no address, with an address byte and with a dummy byte in
+  turn (`spinand_id_detect()`) and matches the Winbond, Macronix,
+  GigaDevice, Micron and Toshiba part tables (Winbond's W25N0xJW and
+  W35N parts, which need `configure_chip` or octal I/O, are left
+  out). `spinand_init_flash()` follows on every die: cache the
+  configuration register, leave OTP mode, the vendor init (Winbond
+  buffer-read mode, Micron continuous read off), clear QE (only 1-1-1
+  operations run) and unlock all blocks. Pages are read with PAGE
+  READ, a 400 ms status poll and Fast Read from Cache (3-byte
+  columns for GigaDevice "F" parts) and written with Program Load
+  (Random Program Load for any further chunk the controller splits
+  off) and Program Execute, whole page plus OOB, with the on-die ECC
+  switched per request and off for raw access. The ECC verdict is
+  decoded by the part's hook (generic, Winbond/Toshiba feature
+  `0x30`, Macronix and GigaDevice `READ ECCSR`, GigaDevice STATUS2
+  and three-bit fields, Micron's three-bit field) into corrected,
+  max-bitflip and failed counts; the bitflip threshold is 3/4 of the
+  strength. Plane bits in the column (where the part asks), the
+  W25M and Micron die selects, the part's OOB layout for
+  `MTD_OPS_AUTO_OOB`, the two-byte bad-block marker, the lazily
+  filled in-memory table of `nanddev_bbt`, `nanddev_mtd_erase()`
+  stopping at bad, reserved or failing blocks and a raw zero-marker
+  `markbad` are as in Linux. A controller driver calls
+  `spinand::new_device()` with a `SpiMem` and registers the result.
+  Continuous read, read retry, the randomizer, OTP, quad/dual/octal
+  I/O, the other vendors' tables and an on-flash BBT are not ported.
+- **UBI** (`mtd::ubi`): `attach_mtd_dev()` scans every PEB's EC and
+  VID headers (`attach.c`), picks the newer copy of each LEB by
+  sequence number and data CRC so an atomic change cut short by a
+  power loss keeps the old data, formats empty or corrupted PEBs,
+  reads the two-copy volume table from the layout volume (`vtbl.c`)
+  and builds the LEB-to-PEB tables (`eba.c`) and the wear-leveling
+  trees with the protection queue (`wl.c`). Writes go to PEBs picked
+  by erase counter; a failed program is moved to a fresh PEB, PEBs
+  with bitflips are scrubbed, a PEB whose erase fails is marked bad
+  and replaced from the bad-block reserve (20 per 1024 by default),
+  and a used PEB worn less than a free one by the WL threshold has
+  its data moved. Volumes are created, removed, re-sized and renamed
+  as `vmt.c` and the `UBI_IOCMKVOL` / `UBI_IOCRMVOL` /
+  `UBI_IOCRSVOL` / `UBI_IOCRNVOL` checks do; static volumes are
+  written with the update-marker flow of `upd.c` and CRC-checked on
+  first open; the in-kernel API of `kapi.c` (`ubi_open_volume()`
+  modes, `ubi_leb_read/write/change/erase/map/unmap`,
+  `ubi_is_mapped`) is `UbiDevice` and `UbiVolumeDesc`. Unlike Linux
+  there is no background thread: queued erases and moves run at the
+  end of the call that queued them, under a per-device lock. Fastmap,
+  the `/dev/ubiN` character devices, sysfs, debugfs, gluebi,
+  `ubiblock`, volume notifiers and the `ubi.mtd=` parameter are not
+  ported, so nothing attaches UBI at boot yet.
 - **AHCI** (`ahci`): binds `8086:2922` / `8086:3a22` by ID and every
   `01:06:01` controller by class (Linux's generic `ahci_pci_tbl` entry; e.g.
   AMD 600-series `1022:43f6`, which Linux drives as `board_ahci` with no
@@ -356,9 +415,11 @@ All driver code is derived strictly from the references below.
   authenticated device-configuration accesses (0x0006/0x0007,
   §6.6.22.4.5/§6.6.22.4.6) — the single-frame protocol is landed;
   these are extensions, not the protocol itself.
-- MTD: OTP areas and `BLKPG` partition editing on `/dev/mtdN`, SPI-NAND, SPI NOR beyond the
-  1-1-1 protocol and uniform erase, raw NAND beyond 8-bit large-page
-  single-target chips with Hamming or no ECC,
-  software BCH ECC, the on-flash BBT, SLC-on-MLC emulation, UBI /
-  UBIFS / JFFS2, other partition parsers (RedBoot, AFS, TRX, ...)
+- MTD: OTP areas and `BLKPG` partition editing on `/dev/mtdN`,
+  SPI NOR and SPI NAND beyond the 1-1-1 protocol, SPI NOR beyond
+  uniform erase, raw NAND beyond 8-bit large-page single-target chips
+  with Hamming or no ECC, software BCH ECC, the on-flash BBT,
+  SLC-on-MLC emulation, UBI fastmap, character devices and
+  `ubiblock`, UBIFS / JFFS2, other partition parsers (RedBoot, AFS,
+  TRX, ...)
   and the NVMEM provider. Each comes as its own change.

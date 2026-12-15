@@ -14,15 +14,18 @@
 //! `<router>:<usb4 port>.<index>` (e.g. `0-0:1.1`) and carry
 //! `vendor`, `device`, `nvm_version`, `nvm_authenticate`.
 //!
-//! NARF has no thunderbolt sysfs surface at all today, which is also
-//! why the retimer firmware-update orchestration has no userspace
-//! image-supply path (spec §8). This module is the pure model —
-//! naming, attribute sets, visibility rules and value rendering
-//! from snapshot data — with fixture tests. Publishing it through
-//! the filesystem crate (bus registration, live attribute reads,
-//! write handling into the CM) is the follow-on wiring slice; until
-//! then nothing here is reachable from userspace and no behaviour
-//! changes.
+//! This module is the pure model — naming, attribute sets,
+//! visibility rules and value rendering from snapshot data — plus
+//! the filesystem publication below (`publish_domain`): domain and
+//! device-router directories under `/sys/bus/thunderbolt/devices/`
+//! with a live `security` read and a writable `authorized` wired
+//! to the security model's authorize/deauthorize paths, so a PCIe
+//! tunnel held by the software-CM `user` level (#3849) can be
+//! approved from userspace (bolt/udev) instead of waiting forever.
+//! Attributes with no source data yet (`boot_acl`,
+//! `iommu_dma_protection`, DROM names, `unique_id`, `key`,
+//! `nvm_version`, link speeds, `tb_nvm`) are omitted, never
+//! fabricated; they are the ranked remainder on tracker #3749.
 //!
 //! Value formats are rendered only where the ABI documents them
 //! (hex vendor/device, `%x.%x` nvm_version, 0/1 flags, the security
@@ -255,6 +258,158 @@ pub fn retimer_attrs(
     attrs
 }
 
+// ── Filesystem publication ──────────────────────────────────────
+//
+// Linux: `tb_domain_add` / `tb_switch_add` (drivers/thunderbolt/
+// domain.c, switch.c) register domain and switch devices on the
+// thunderbolt bus; userspace reads `domainX/security` and writes
+// `<domain>-<route>/authorized` (bolt, udev rules). NARF publishes
+// the directories directly under `/sys/bus/thunderbolt/devices/`
+// (the path bolt matches on); parenting them under the NHI PCI
+// function with bus symlinks, uevents, `boot_acl`/`key`/`tb_nvm`
+// writes and DROM identity attrs are the remainder (#3749).
+//
+// `publish_domain` is called by the CM loop after every reconcile
+// pass with the live topology snapshot: it is idempotent, adds
+// routers that appeared and withdraws ones that left, so the
+// `authorized` write always names a router the CM currently sees.
+// The write itself only flips the security-model state; the next
+// reconcile pass (<= the CM's 1 s poll cadence, or the next
+// hotplug event) programs or tears down the PCIe tunnel, exactly
+// as `security::authorize_device` documents.
+
+use alloc::sync::Arc;
+use narf_filesystem::sysfs::{
+    get_or_create_child, get_root, kobject_add_attr, kobject_add_writable_attr, Kobject,
+};
+use narf_lib::sync::IrqSafeSpinLock;
+
+use super::security::{self, AuthorizeWrite};
+use super::topology::Domain;
+
+/// Names currently published per domain, so a router that leaves
+/// the topology is withdrawn instead of lingering as a stale
+/// `authorized` target at a route a replacement may reuse.
+static PUBLISHED: IrqSafeSpinLock<Vec<(u32, Vec<String>)>> = IrqSafeSpinLock::new(Vec::new());
+
+fn devices_dir() -> Arc<Kobject> {
+    let root = get_root();
+    let bus = get_or_create_child(&root, "bus");
+    let tb = get_or_create_child(&bus, "thunderbolt");
+    get_or_create_child(&tb, "devices")
+}
+
+fn const_attr(node: &Kobject, name: &'static str, value: String) {
+    kobject_add_attr(node, name, move || value.clone());
+}
+
+/// Publish (or refresh) domain `domain`'s sysfs directories from
+/// the CM's live snapshot.
+pub fn publish_domain(domain: &Domain) {
+    let devices = devices_dir();
+    let id = domain.id;
+    let mut names: Vec<String> = Vec::new();
+
+    let dname = domain_name(id);
+    let dnode = get_or_create_child(&devices, &dname);
+    names.push(dname);
+    kobject_add_attr(&dnode, "security", move || {
+        format!("{}\n", security::security_level(id).as_str())
+    });
+    // The software CM supports deauthorization: writing
+    // `authorized=0` tears the PCIe tunnel down on the next
+    // reconcile pass (security::deauthorize_device).
+    const_attr(&dnode, "deauthorization", String::from("1\n"));
+
+    let level = security::security_level(id);
+    for router in &domain.routers {
+        let name = device_name(id, router.route);
+        let node = get_or_create_child(&devices, &name);
+        names.push(name);
+        const_attr(&node, "vendor", format!("0x{:x}\n", router.vendor));
+        const_attr(&node, "device", format!("0x{:x}\n", router.device));
+        if let Some(generation) = router.generation() {
+            const_attr(&node, "generation", format!("{generation}\n"));
+        }
+        let route = router.route;
+        kobject_add_attr(&node, "boot", move || {
+            format!("{}\n", security::device_auth(id, route).boot_str())
+        });
+        // `authorized` exists on device routers only (never the
+        // host router) and is hidden when the level never admits
+        // PCIe, as Linux hides it under dponly/nopcie.
+        if route != 0 && level.pcie_ever() {
+            kobject_add_writable_attr(
+                &node,
+                "authorized",
+                move || format!("{}\n", security::device_auth(id, route).authorized_str()),
+                move |data: &[u8]| {
+                    let text = core::str::from_utf8(data)
+                        .map_err(|_| narf_filesystem::FsError::InvalidData)?;
+                    let auth = security::device_auth(id, route);
+                    match auth.parse_authorize_write(text, true) {
+                        Ok(AuthorizeWrite::Authorize) => {
+                            if security::authorize_device(id, route) {
+                                Ok(())
+                            } else {
+                                Err(narf_filesystem::FsError::OperationNotPermitted)
+                            }
+                        }
+                        Ok(AuthorizeWrite::Deauthorize) => {
+                            security::deauthorize_device(id, route);
+                            Ok(())
+                        }
+                        // Key staging (`key` attr) and the
+                        // secure-connect challenge are not
+                        // implemented yet; refuse honestly instead
+                        // of authorizing without the challenge.
+                        Ok(AuthorizeWrite::AuthorizeWithKey | AuthorizeWrite::Challenge) => {
+                            Err(narf_filesystem::FsError::OperationNotSupported)
+                        }
+                        Err(_) => Err(narf_filesystem::FsError::InvalidData),
+                    }
+                },
+            );
+        }
+        for port in &router.ports {
+            for retimer in &port.retimers {
+                let rname = retimer_name(id, route, port.number, retimer.index);
+                let rnode = get_or_create_child(&devices, &rname);
+                names.push(rname);
+                const_attr(&rnode, "vendor", format!("0x{:x}\n", retimer.vendor_id));
+                const_attr(&rnode, "device", format!("0x{:x}\n", retimer.product_id));
+                if let Some(status) = retimer.auth_status {
+                    const_attr(&rnode, "nvm_authenticate", format!("{status}\n"));
+                }
+            }
+        }
+    }
+
+    // Withdraw names this domain published before that are gone
+    // from the snapshot (unplug, subtree detach).
+    let mut published = PUBLISHED.lock();
+    if let Some((_, old)) = published.iter_mut().find(|(d, _)| *d == id) {
+        for stale in old.iter().filter(|n| !names.contains(n)) {
+            devices.remove_child(stale);
+        }
+        *old = names;
+    } else {
+        published.push((id, names));
+    }
+}
+
+/// Withdraw every directory published for domain `id` (CM exit).
+pub fn unpublish_domain(id: u32) {
+    let devices = devices_dir();
+    let mut published = PUBLISHED.lock();
+    if let Some(pos) = published.iter().position(|(d, _)| *d == id) {
+        let (_, names) = published.remove(pos);
+        for name in &names {
+            devices.remove_child(name);
+        }
+    }
+}
+
 #[cfg(feature = "kernel-test")]
 mod tests {
     use super::*;
@@ -369,4 +524,72 @@ mod tests {
         TestResult::Pass
     }
     kernel_test_in!("drivers/thunderbolt/sysfs", tb_sysfs_retimer_attrs_render);
+
+    fn tb_sysfs_publish_authorized_write_admits_pcie() -> TestResult {
+        // End to end: publish a domain with a host router and one
+        // device router, read security/authorized as bolt would,
+        // write authorized=1, and check the security model now
+        // admits a PCIe tunnel; authorized=0 revokes it; a garbage
+        // write is refused; unpublish withdraws the directories.
+        use super::super::security;
+        use super::super::topology::{Domain, Router};
+        use super::super::tunnel::Protocol;
+
+        let id = 7;
+        security::__reset_security_for_test();
+        let router = |route: u64| Router {
+            route,
+            upstream: 0,
+            vendor: 0x8086,
+            device: 0x15ee,
+            version: 1,
+            ports: Vec::new(),
+        };
+        publish_domain(&Domain {
+            id,
+            routers: alloc::vec![router(0), router(1)],
+        });
+        let devices = devices_dir();
+        let (Some(domain), Some(host), Some(dev)) = (
+            devices.get_child("domain7"),
+            devices.get_child("7-0"),
+            devices.get_child("7-1"),
+        ) else {
+            unpublish_domain(id);
+            return TestResult::Fail("tb: published dirs missing");
+        };
+        let ok = domain.attr_show("security").as_deref() == Some("user\n")
+            && domain.attr_show("deauthorization").as_deref() == Some("1\n")
+            && host.attr_show("authorized").is_none()
+            && dev.attr_show("authorized").as_deref() == Some("0\n")
+            && dev.attr_show("vendor").as_deref() == Some("0x8086\n")
+            && dev.attr_show("generation").as_deref() == Some("4\n")
+            && !security::admits_tunnel(id, Protocol::Pcie, 1)
+            && dev.attr_store("authorized", b"1\n") == Some(Ok(()))
+            && dev.attr_show("authorized").as_deref() == Some("1\n")
+            && security::admits_tunnel(id, Protocol::Pcie, 1)
+            && dev
+                .attr_store("authorized", b"junk\n")
+                .is_some_and(|r| r.is_err())
+            && security::admits_tunnel(id, Protocol::Pcie, 1)
+            && dev.attr_store("authorized", b"0\n") == Some(Ok(()))
+            && !security::admits_tunnel(id, Protocol::Pcie, 1);
+        // A snapshot without the device withdraws its directory.
+        publish_domain(&Domain {
+            id,
+            routers: alloc::vec![router(0)],
+        });
+        let withdrawn = devices.get_child("7-1").is_none();
+        unpublish_domain(id);
+        let gone = devices.get_child("domain7").is_none() && devices.get_child("7-0").is_none();
+        security::__reset_security_for_test();
+        if !ok || !withdrawn || !gone {
+            return TestResult::Fail("tb: authorized publication mismatch");
+        }
+        TestResult::Pass
+    }
+    kernel_test_in!(
+        "drivers/thunderbolt/sysfs",
+        tb_sysfs_publish_authorized_write_admits_pcie
+    );
 }

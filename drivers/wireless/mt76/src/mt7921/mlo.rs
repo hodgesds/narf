@@ -86,8 +86,8 @@ use super::association::{JoinPlan, TxPermission};
 use super::firmware_transport::{Error, RadioInfo, ScanBss};
 use super::vif_slots::{Link, Vif};
 use crate::mt7925::mcu::{
-    build_uni_rx_ba_req, build_uni_tx_ba_req, MldLink, MldLinks, UniBssHe, UniBssMld, UniBssRlm,
-    UniBssSec, RLM_BAND_2G, RLM_BAND_5G, RLM_BAND_6G, RLM_BW_320,
+    build_uni_bss_eht_req, build_uni_rx_ba_req, build_uni_tx_ba_req, MldLink, MldLinks, UniBssHe,
+    UniBssMld, UniBssRlm, UniBssSec, RLM_BAND_2G, RLM_BAND_5G, RLM_BAND_6G, RLM_BW_320,
 };
 use alloc::vec::Vec;
 
@@ -615,7 +615,7 @@ impl MldStation {
         let sta_record = plan
             .peer_record_uni_on(link, aid, associated, links)
             .map_err(|_| Error::Bounds)?;
-        Ok(alloc::vec![
+        let mut messages = alloc::vec![
             MloMessage {
                 command: MloCommand::BssInfo,
                 body: bss_record,
@@ -624,7 +624,25 @@ impl MldStation {
                 command: MloCommand::StaUpdate,
                 body: sta_record,
             },
-        ])
+        ];
+        // EHT puncturing (tracker #3754 remainder 2): when the
+        // AP's EHT Operation element is present, Linux sends the
+        // standalone BSS EHT message (`mt7925_mcu_set_eht_pp`,
+        // mt7925/mcu.c:2623-2637) carrying the Disabled
+        // Subchannel Bitmap — including a zero bitmap, which
+        // clears any puncturing a previous BSS programmed. The
+        // parser (#3852) and builder existed with no caller; this
+        // is the per-link wiring. Pre-association adds skip it:
+        // puncturing is an associated-BSS property.
+        if associated {
+            if let Some(eht_op) = parse_eht_operation(&bss.information_elements) {
+                messages.push(MloMessage {
+                    command: MloCommand::BssInfo,
+                    body: build_uni_bss_eht_req(link.bss(), eht_op.disabled_subchannel_bitmap),
+                });
+            }
+        }
+        Ok(messages)
     }
 
     /// Add or re-add `link`: its BSS record, then its station

@@ -18,8 +18,9 @@
 //!   over 0xFC8B). Implemented in `narf-drivers-bluetooth-btusb::btusb_intel`;
 //!   this module records the identity + blob names it selects from.
 //! - `drivers/bluetooth/btrtl.c` — Realtek firmware-load sequence
-//!   (read ROM version via H4 vendor pkt, fetch `rtl_bt/rtl8761*.bin`
-//!   + `rtl_bt/rtl8761*_config.bin`, send via vendor command 0xFC20).
+//!   (identify the chip from Read Local Version, read the ROM
+//!   version, fetch `rtl_bt/<chip>_fw.bin` + `rtl_bt/<chip>_config.bin`,
+//!   send via vendor command 0xFC20).
 //! - `drivers/bluetooth/btusb.c` — Qualcomm WCN6855 USB DFU load
 //!   (vendor control requests for metadata/header, then bulk-OUT).
 //! - `drivers/bluetooth/btmtk.{c,h}` — MediaTek 7921/7922 firmware
@@ -28,7 +29,8 @@
 //! ## Surface
 //!
 //! - [`Quirk`] enum — the chip family.
-//! - [`identify`] — VID:PID → `Option<Quirk>` from a static table.
+//! - [`identify`] — VID:PID → `Option<Quirk>` from the static tables
+//!   plus Linux's vendor-wide Realtek match.
 //! - [`firmware_paths`] — the (firmware, config) blob basenames the
 //!   Linux upstream looks up. Per-vendor format documented inline.
 
@@ -455,13 +457,111 @@ pub fn identify_interface(vendor: u16, product: u16, interface_class: u8) -> Opt
     identify(vendor, product)
 }
 
-/// Match a USB VID:PID against the quirk table.
+/// Realtek controllers sold under other vendors' IDs (and Realtek's
+/// own explicitly listed parts): every `USB_DEVICE(...)` row Linux
+/// v6.18 `drivers/bluetooth/btusb.c` `quirks_table[]` marks
+/// `BTUSB_REALTEK`. The Realtek loader picks firmware from the
+/// controller's own version report, so a row here only has to route
+/// the part to it.
+pub const REALTEK_USB_IDS: &[(u16, u16)] = &[
+    (0x0489, 0xe085),
+    (0x0489, 0xe08b),
+    (0x0489, 0xe122),
+    (0x0489, 0xe123),
+    (0x0489, 0xe125),
+    (0x0489, 0xe130),
+    (0x04c5, 0x161f),
+    (0x04c5, 0x165c),
+    (0x04c5, 0x1675),
+    (0x04ca, 0x4005),
+    (0x04ca, 0x4006),
+    (0x04ca, 0x4007),
+    (0x04f2, 0xb49f),
+    (0x0930, 0x021d),
+    (0x0b05, 0x17dc),
+    (0x0b05, 0x185c),
+    (0x0b05, 0x18ef),
+    (0x0b05, 0x190e),
+    (0x0bda, 0x2852),
+    (0x0bda, 0x385a),
+    (0x0bda, 0x4852),
+    (0x0bda, 0x4853),
+    (0x0bda, 0x8520),
+    (0x0bda, 0x8771),
+    (0x0bda, 0x887b),
+    (0x0bda, 0x8922),
+    (0x0bda, 0xb009),
+    (0x0bda, 0xb00c),
+    (0x0bda, 0xb850),
+    (0x0bda, 0xb85b),
+    (0x0bda, 0xc123),
+    (0x0bda, 0xc822),
+    (0x0bda, 0xc852),
+    (0x0cb5, 0xc547),
+    (0x0cb8, 0xc549),
+    (0x0cb8, 0xc558),
+    (0x0cb8, 0xc559),
+    (0x1358, 0xc123),
+    (0x13d3, 0x3394),
+    (0x13d3, 0x3410),
+    (0x13d3, 0x3414),
+    (0x13d3, 0x3416),
+    (0x13d3, 0x3458),
+    (0x13d3, 0x3459),
+    (0x13d3, 0x3461),
+    (0x13d3, 0x3462),
+    (0x13d3, 0x3494),
+    (0x13d3, 0x3526),
+    (0x13d3, 0x3529),
+    (0x13d3, 0x3548),
+    (0x13d3, 0x3549),
+    (0x13d3, 0x3553),
+    (0x13d3, 0x3555),
+    (0x13d3, 0x3570),
+    (0x13d3, 0x3571),
+    (0x13d3, 0x3572),
+    (0x13d3, 0x3586),
+    (0x13d3, 0x3587),
+    (0x13d3, 0x3591),
+    (0x13d3, 0x3592),
+    (0x13d3, 0x3600),
+    (0x13d3, 0x3601),
+    (0x13d3, 0x3616),
+    (0x13d3, 0x3617),
+    (0x13d3, 0x3618),
+    (0x2001, 0x332a),
+    (0x2357, 0x0604),
+    (0x2550, 0x8761),
+    (0x2b89, 0x8761),
+    (0x2ff8, 0x3051),
+    (0x2ff8, 0xb011),
+    (0x3625, 0x010b),
+    (0x6655, 0x8771),
+    (0x7392, 0xa611),
+    (0x7392, 0xc611),
+];
+
+/// Vendor ID whose every Bluetooth interface (class 0xE0 / 0x01 /
+/// 0x01) Linux routes to the Realtek loader:
+/// `USB_VENDOR_AND_INTERFACE_INFO(0x0bda, 0xe0, 0x01, 0x01)`.
+pub const REALTEK_VENDOR: u16 = 0x0bda;
+
+/// Match the VID:PID of a Bluetooth interface (class 0xE0 / 0x01 /
+/// 0x01, the only interfaces btusb binds) against the quirk table,
+/// then the Linux Realtek rows: the explicit [`REALTEK_USB_IDS`] and
+/// the vendor-wide [`REALTEK_VENDOR`] match.
 #[inline]
 pub fn identify(vendor: u16, product: u16) -> Option<Quirk> {
-    QUIRK_TABLE
+    if let Some(q) = QUIRK_TABLE
         .iter()
         .find(|q| q.vendor == vendor && q.product == product)
-        .map(|q| q.quirk)
+    {
+        return Some(q.quirk);
+    }
+    if vendor == REALTEK_VENDOR || REALTEK_USB_IDS.contains(&(vendor, product)) {
+        return Some(Quirk::Realtek);
+    }
+    None
 }
 
 /// Identify a "fake CSR" clone — VID/PID match a real CSR8510 but the
@@ -493,16 +593,28 @@ pub fn firmware_paths(quirk: Quirk) -> Vec<(&'static str, Option<&'static str>)>
             out.push(("ibt-0041-0041.sfi", Some("ibt-0041-0041.ddc")));
         }
         Quirk::Realtek => {
-            out.push(("rtl8761b_fw.bin", Some("rtl8761b_config.bin")));
+            // Every USB row of Linux's `btrtl.c` `ic_id_table`, in
+            // table order. The loader picks the row from the
+            // controller's Read Local Version report, so every name
+            // a USB part can select must be resolvable here.
+            out.push(("rtl8723a_fw.bin", None));
+            out.push(("rtl8723b_fw.bin", Some("rtl8723b_config.bin")));
+            out.push(("rtl8723d_fw.bin", Some("rtl8723d_config.bin")));
+            out.push(("rtl8821a_fw.bin", Some("rtl8821a_config.bin")));
+            out.push(("rtl8821c_fw.bin", Some("rtl8821c_config.bin")));
+            out.push(("rtl8761a_fw.bin", Some("rtl8761a_config.bin")));
+            out.push(("rtl8761bu_fw.bin", Some("rtl8761bu_config.bin")));
+            out.push(("rtl8761cu_fw.bin", Some("rtl8761cu_config.bin")));
+            out.push(("rtl8822cu_fw.bin", Some("rtl8822cu_config.bin")));
+            out.push(("rtl8822b_fw.bin", Some("rtl8822b_config.bin")));
             out.push(("rtl8852au_fw.bin", Some("rtl8852au_config.bin")));
             out.push(("rtl8852bu_fw.bin", Some("rtl8852bu_config.bin")));
-            out.push(("rtl8761bu_fw.bin", Some("rtl8761bu_config.bin")));
-            // 8852C USB entry and 8822C USB entry in Linux's
-            // `ic_info` table; the loader selects by USB product
-            // id, so these names must be resolvable even though
-            // no earlier lane needed them.
+            // 8852C tries the `_v2` file first (`btrtl_initialize`).
+            out.push(("rtl8852cu_fw_v2.bin", Some("rtl8852cu_config.bin")));
             out.push(("rtl8852cu_fw.bin", Some("rtl8852cu_config.bin")));
-            out.push(("rtl8822cu_fw.bin", Some("rtl8822cu_config.bin")));
+            out.push(("rtl8851bu_fw.bin", Some("rtl8851bu_config.bin")));
+            out.push(("rtl8922au_fw.bin", Some("rtl8922au_config.bin")));
+            out.push(("rtl8852btu_fw.bin", Some("rtl8852btu_config.bin")));
         }
         Quirk::QualcommRome => {
             out.push(("rampatch_usb_00000100.bin", Some("nvm_usb_00000100.bin")));

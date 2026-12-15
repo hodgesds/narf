@@ -151,7 +151,7 @@ pub(super) fn validate_socket_create(
 ) -> Result<(u16, u32, u32), i64> {
     use crate::socket::{
         AF_BLUETOOTH, AF_BYPASS, AF_INET, AF_INET6, AF_NETLINK, AF_PACKET, AF_UNIX, AF_XDP,
-        BTPROTO_HCI, BTPROTO_L2CAP, BTPROTO_RFCOMM, BTPROTO_SCO, BT_MAX_PROTO, IPPROTO_ICMP,
+        BTPROTO_BNEP, BTPROTO_HCI, BTPROTO_L2CAP, BTPROTO_RFCOMM, BTPROTO_SCO, BT_MAX_PROTO, IPPROTO_ICMP,
         IPPROTO_TCP, IPPROTO_UDP, SOCK_DGRAM, SOCK_PACKET, SOCK_RAW, SOCK_SEQPACKET, SOCK_STREAM,
     };
     const NPROTO: i32 = 46; // AF_MAX, include/linux/socket.h
@@ -242,7 +242,8 @@ pub(super) fn validate_socket_create(
             // an unregistered protocol → -EPROTONOSUPPORT. Then the per-proto
             // `create`: `hci_sock_create` accepts only SOCK_RAW → otherwise
             // -ESOCKTNOSUPPORT. HCI, L2CAP, SCO and RFCOMM are registered;
-            // BNEP, CMTP, HIDP, AVDTP and ISO are not.
+            // BNEP is registered once the Bluetooth stack installs it; CMTP,
+            // HIDP, AVDTP and ISO are not.
             if !(0..BT_MAX_PROTO).contains(&protocol) {
                 return Err(EINVAL);
             }
@@ -251,6 +252,7 @@ pub(super) fn validate_socket_create(
             //   L2CAP  → SOCK_SEQPACKET/STREAM/DGRAM/RAW
             //   RFCOMM → SOCK_STREAM
             //   SCO    → SOCK_SEQPACKET
+            //   BNEP   → SOCK_RAW (bnep_sock_create)
             match protocol as u32 {
                 BTPROTO_HCI if kind == SOCK_RAW => Ok((domain, kind, BTPROTO_HCI)),
                 BTPROTO_L2CAP
@@ -260,7 +262,11 @@ pub(super) fn validate_socket_create(
                 }
                 BTPROTO_RFCOMM if kind == SOCK_STREAM => Ok((domain, kind, BTPROTO_RFCOMM)),
                 BTPROTO_SCO if kind == SOCK_SEQPACKET => Ok((domain, kind, BTPROTO_SCO)),
-                BTPROTO_HCI | BTPROTO_L2CAP | BTPROTO_RFCOMM | BTPROTO_SCO => {
+                BTPROTO_BNEP if !narf_filesystem::bluetooth::bnep_available() => {
+                    Err(EPROTONOSUPPORT)
+                }
+                BTPROTO_BNEP if kind == SOCK_RAW => Ok((domain, kind, BTPROTO_BNEP)),
+                BTPROTO_HCI | BTPROTO_L2CAP | BTPROTO_RFCOMM | BTPROTO_SCO | BTPROTO_BNEP => {
                     Err(ESOCKTNOSUPPORT)
                 }
                 _ => Err(EPROTONOSUPPORT),

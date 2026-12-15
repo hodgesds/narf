@@ -219,6 +219,102 @@ const PCI_CLASS_SERIAL_USB: u32 = 0x0c03;
 const PCI_CLASS_SERIAL_UNKNOWN: u32 = 0x0c80;
 const PCI_CLASS_STORAGE_IDE: u32 = 0x0101;
 const PCI_CLASS_STORAGE_SATA_AHCI: u32 = 0x010601;
+/// `PCI_CLASS_STORAGE_EXPRESS` (NVMe), the class Linux's VMD
+/// ASPM/LTR quirk is registered for.
+const PCI_CLASS_STORAGE_EXPRESS: u32 = 0x0108;
+/// `PCI_EXT_CAP_ID_LTR`.
+const PCI_EXT_CAP_ID_LTR: u16 = 0x0018;
+/// `PCI_LTR_MAX_SNOOP_LAT` offset within the LTR capability; the
+/// max non-snoop latency is the following word, so one dword
+/// write programs both (Linux `quirk_intel_vmd`).
+const PCI_LTR_MAX_SNOOP_LAT: u64 = 0x04;
+/// `PCI_LTR_VALUE_MASK | PCI_LTR_SCALE_MASK` for one latency word.
+const PCI_LTR_VALUE_SCALE_MASK: u32 = 0x03ff | 0x1c00;
+/// Linux `VMD_BIOS_PM_QUIRK_LTR` / `VMD_DEVICE_LTR`: 0x1003,
+/// 3145728 ns, the SoC maximum the quirk programs when BIOS left
+/// the endpoint's LTR unset (Rocket Lake through Alder Lake;
+/// Raptor Lake BIOS configures it).
+pub const VMD_DEVICE_LTR: u16 = 0x1003;
+/// VMD bridge IDs carrying `VMD_FEAT_BIOS_PM_QUIRK` in Linux
+/// `drivers/pci/controller/vmd.c` (client parts; the server
+/// 0x201d/0x28c0 do not).
+pub const VMD_LTR_QUIRK_BRIDGES: &[u16] = &[0x467f, 0x4c3d, 0xa77f, 0x7d0b, 0xad0b, 0x9a0b];
+
+/// The VMD LTR quirk decision (Linux `vmd_pm_enable_quirk` /
+/// `quirk_intel_vmd`, LTR half): for a storage-express endpoint
+/// behind a quirk-carrying VMD bridge whose max-snoop LTR word
+/// is still zero (BIOS did not configure it), the dword to
+/// write at `PCI_LTR_MAX_SNOOP_LAT` — snoop and non-snoop both
+/// [`VMD_DEVICE_LTR`]. `None` leaves the device untouched:
+/// non-NVMe class, non-VMD / non-quirk bridge, no LTR
+/// capability (`ltr_reg` is `None`), or a BIOS-set LTR.
+/// The ASPM half (`pci_enable_link_state(PCIE_LINK_STATE_ALL)`)
+/// is not applied: NARF has no ASPM policy surface to enable
+/// link states against, and forcing L1 on a shared root port
+/// is a policy call, not a quirk transcription.
+pub fn vmd_ltr_quirk_write(
+    class: u32,
+    vmd_bridge_device: Option<u16>,
+    ltr_reg: Option<u32>,
+) -> Option<u32> {
+    if class >> 8 != PCI_CLASS_STORAGE_EXPRESS {
+        return None;
+    }
+    if !vmd_bridge_device
+        .map(|did| VMD_LTR_QUIRK_BRIDGES.contains(&did))
+        .unwrap_or(false)
+    {
+        return None;
+    }
+    let ltr_reg = ltr_reg?;
+    if ltr_reg & PCI_LTR_VALUE_SCALE_MASK != 0 {
+        return None;
+    }
+    Some((u32::from(VMD_DEVICE_LTR) << 16) | u32::from(VMD_DEVICE_LTR))
+}
+
+/// Apply [`vmd_ltr_quirk_write`] to `dev` if it sits in a
+/// registered VMD domain. Config access goes through the mapped
+/// ECAM window (`pci_cfg`), bounded ext-cap walk.
+fn apply_vmd_ltr_quirk(dev: &BusDevice) {
+    let Some(domain) = crate::vmd_domain::domain_for_device(dev) else {
+        return;
+    };
+    let bridge_did = crate::registry::devices()
+        .iter()
+        .find(|d| d.addr == domain.bridge)
+        .map(|d| d.id.device);
+    // Walk the extended capability list for LTR.
+    let mut off: u64 = 0x100;
+    let mut ltr_off = None;
+    for _ in 0..256 {
+        if !(0x100..0x1000).contains(&off) {
+            break;
+        }
+        let Some(header) = crate::pci_cfg::read32(dev, off) else {
+            break;
+        };
+        if header == 0 || header == u32::MAX {
+            break;
+        }
+        if (header & 0xFFFF) as u16 == PCI_EXT_CAP_ID_LTR {
+            ltr_off = Some(off);
+            break;
+        }
+        let next = u64::from((header >> 20) & 0xFFF);
+        if next == 0 {
+            break;
+        }
+        off = next;
+    }
+    let ltr_reg = ltr_off.and_then(|o| crate::pci_cfg::read32(dev, o + PCI_LTR_MAX_SNOOP_LAT));
+    if let (Some(o), Some(value)) = (
+        ltr_off,
+        vmd_ltr_quirk_write(dev.id.class, bridge_did, ltr_reg),
+    ) {
+        crate::pci_cfg::write32(dev, o + PCI_LTR_MAX_SNOOP_LAT, value);
+    }
+}
 
 /// Devices the final fixups already ran for (`pci_fixup_device(
 /// pci_fixup_final)` runs once per added device).
@@ -244,6 +340,9 @@ pub fn pci_fixup_final(dev: &BusDevice) {
     apply_fixups(dev, multifunction, |function| {
         crate::pci::sibling_function(dev, function)
     });
+    // Linux registers the VMD LTR quirk as a final fixup on the
+    // storage endpoint; it runs before the NVMe driver binds.
+    apply_vmd_ltr_quirk(dev);
 }
 
 /// The fixups of [`pci_fixup_final`], with the sibling lookup
