@@ -1643,3 +1643,27 @@ fn smoke_aqc_life_poll_error_backoff() -> TestResult {
     TestResult::Pass
 }
 kernel_test_in!("drivers/net/aqc113", smoke_aqc_life_poll_error_backoff);
+
+/// Probe BAR0 validation: memory, assigned, and at least the family
+/// minimum (Atl 0x10000, Atl2 0x14000 — its shared buffers end at
+/// 0x13800); an I/O BAR, an unassigned base or a small BAR (the MSI-X
+/// table's shape) is refused.
+fn smoke_aqc_life_bar0_validation() -> TestResult {
+    use crate::pci::{aq_bar0_ok, AqFamily};
+    let cases = [
+        (AqFamily::Atl, false, 0x8000_0000, 0x1_0000, true),
+        (AqFamily::Atl, false, 0x8000_0000, 0xF000, false),
+        (AqFamily::Atl2, false, 0x8000_0000, 0x1_4000, true),
+        (AqFamily::Atl2, false, 0x8000_0000, 0x1_0000, false),
+        (AqFamily::Atl2, true, 0x8000_0000, 0x4_0000, false),
+        (AqFamily::Atl2, false, 0, 0x4_0000, false),
+        (AqFamily::Atl, false, 0x8000_0000, 0x4000, false),
+    ];
+    for (family, is_io, phys, size, want) in cases {
+        if aq_bar0_ok(family, is_io, phys, size) != want {
+            return TestResult::Fail("aq_bar0_ok case wrong");
+        }
+    }
+    TestResult::Pass
+}
+kernel_test_in!("drivers/net/aqc113", smoke_aqc_life_bar0_validation);
