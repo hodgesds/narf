@@ -2409,6 +2409,12 @@ impl PumpCore {
 
     /// Queue one L2CAP B-frame for transmission on `handle`, wrapped
     /// into ACL packets sized to the controller's ACL MTU.
+    /// Outbound ACL packets queued behind the controller's buffer
+    /// credits (BNEP paces its frames against this).
+    pub(crate) fn acl_backlog(&self) -> usize {
+        self.pending_acl.len()
+    }
+
     fn queue_frame(&mut self, handle: u16, le: bool, frame: &BFrame) {
         for packet in l2cap::wrap_frame_into_acl(handle, frame, self.acl_mtu(), le) {
             self.pending_acl.push_back(packet.encode());
@@ -6460,6 +6466,8 @@ pub fn remove_pump(index: usize) -> bool {
     pumps[pos].stop = true;
     let slot = pumps.swap_remove(pos);
     drop(pumps);
+    // Its BNEP sessions' channels died with the controller.
+    crate::bnep::controller_removed(index);
     // A waiting driver task observes the missing slot and exits.
     if let Some(w) = slot.waker {
         w.wake();
@@ -7950,6 +7958,11 @@ pub fn pump_once(index: usize) -> PumpStep {
     if !parked {
         core.autoconnect_service();
     }
+    // BNEP (PAN) sessions: move frames between their channels and
+    // net devices.
+    if !parked {
+        crate::bnep::service(index, &mut core);
+    }
     step.commands_sent = (core.stats.commands_sent - commands_before) as u32;
 
     let final_stats = core.stats;
@@ -7986,6 +7999,7 @@ pub fn pump_once(index: usize) -> PumpStep {
 #[doc(hidden)]
 pub fn __test_reset() {
     PUMPS.lock().clear();
+    crate::bnep::__test_reset();
     SPAWN_ENABLED.store(false, Ordering::Release);
     #[cfg(any(test, feature = "kernel-test"))]
     test_entropy::clear();
@@ -11316,6 +11330,258 @@ mod tests {
         TestResult::Pass
     }
     kernel_test_in!("bluetooth/pump", smoke_pump_bt_socket_bredr_generic_path);
+
+    /// BNEP (PAN) end to end: a peer opens PSM 0x000F, userspace
+    /// hands the channel to a session (BNEPCONNADD), and the session
+    /// answers the peer's control traffic, carries frames both ways
+    /// with header compression and the peer's filters, and tears the
+    /// channel and its net device down on BNEPCONNDEL.
+    fn smoke_pump_bnep_session() -> TestResult {
+        use crate::bnep;
+        reset_all();
+        let fake = Arc::new(ScriptedTransport::new());
+        let transport: Arc<dyn HciTransport> = fake.clone();
+        crate::transport::register(transport);
+        script_successful_bringup(&fake);
+        let cap = crate::bootstrap_bluetooth_authority();
+        let outcomes = crate::controller::bring_up_all(&cap);
+        if outcomes.len() != 1 || outcomes[0].result.is_err() {
+            reset_all();
+            return TestResult::Fail("bring-up against fake controller failed");
+        }
+        let handle = 0x0041;
+        fake.enqueue_event(Event {
+            code: EventCode::ConnectionComplete as u8,
+            params: alloc::vec![0x00, 0x41, 0x00, 0xB0, 0xB1, 0xB2, 0xB3, 0xB4, 0xB5, 0x01, 0x00],
+        });
+        let _ = pump_once(0);
+        if register_psm(0, bnep::PSM_BNEP, false) != BtRegisterStatus::Registered {
+            reset_all();
+            return TestResult::Fail("BNEP PSM registration should succeed");
+        }
+        let open = l2cap::build_connection_request(0x05, bnep::PSM_BNEP, 0x0040);
+        let mut payload = Vec::new();
+        open.encode(&mut payload);
+        fake.enqueue_acl(acl_packet(handle, &BFrame::new(CID_SIGNALLING, payload)));
+        let _ = pump_once(0);
+        let Some((h, cid, _, peer)) = take_pending_channel(0, bnep::PSM_BNEP, false) else {
+            reset_all();
+            return TestResult::Fail("BNEP channel should be claimable");
+        };
+        // The peer's Setup Connection Request (PANU -> NAP, 16-bit
+        // UUIDs) arrives before userspace hands the channel over.
+        fake.enqueue_acl(acl_packet(
+            handle,
+            &BFrame::new(
+                0x0040,
+                alloc::vec![0x01, 0x01, 0x02, 0x11, 0x16, 0x11, 0x15],
+            ),
+        ));
+        let _ = pump_once(0);
+        let mut peer_bdaddr = [0u8; 6];
+        peer_bdaddr.copy_from_slice(&peer[1..7]);
+        let name = match bnep::add_connection(
+            0,
+            h,
+            cid,
+            peer_bdaddr,
+            bnep::BNEP_SVC_NAP,
+            bnep::VALID_ADD_FLAGS,
+            "",
+            Vec::new(),
+        ) {
+            Ok(n) => n,
+            Err(_) => {
+                reset_all();
+                return TestResult::Fail("BNEPCONNADD should create a session");
+            }
+        };
+        let local = [0xA5, 0xA4, 0xA3, 0xA2, 0xA1, 0xA0];
+        let remote = [0xB5, 0xB4, 0xB3, 0xB2, 0xB1, 0xB0];
+        if !name.starts_with("bnep") || narf_net::iface::lookup(&name).map(|e| e.mac) != Some(local)
+        {
+            reset_all();
+            return TestResult::Fail("session net device should be bnepN with the local MAC");
+        }
+        if bnep::add_connection(0, h, cid, peer_bdaddr, 0, 0, "", Vec::new())
+            != Err(bnep::BnepError::Exists)
+        {
+            reset_all();
+            return TestResult::Fail("a second session to the same peer should be EEXIST");
+        }
+        // The queued request is still answered: success, once.
+        let _ = pump_once(0);
+        let on_channel = |fake: &ScriptedTransport| -> Vec<Vec<u8>> {
+            fake.sent_acl_frames()
+                .into_iter()
+                .filter(|(hh, f)| *hh == handle && f.cid == 0x0040)
+                .map(|(_, f)| f.payload)
+                .collect()
+        };
+        if on_channel(&fake) != alloc::vec![alloc::vec![0x01, 0x02, 0x00, 0x00]] {
+            reset_all();
+            return TestResult::Fail("setup request should get exactly one success response");
+        }
+        smp888_replenish(&fake, handle);
+        // A repeated request is refused; an unknown control type is
+        // reported; a net type filter is acknowledged.
+        for pkt in [
+            alloc::vec![0x01, 0x01, 0x02, 0x11, 0x16, 0x11, 0x15],
+            alloc::vec![0x01, 0x7F],
+            alloc::vec![0x01, 0x03, 0x00, 0x04, 0x08, 0x00, 0x08, 0x00],
+        ] {
+            fake.enqueue_acl(acl_packet(handle, &BFrame::new(0x0040, pkt)));
+        }
+        let _ = pump_once(0);
+        let sent = on_channel(&fake);
+        if sent.get(1..)
+            != Some(
+                &[
+                    alloc::vec![0x01, 0x02, 0x00, 0x04],
+                    alloc::vec![0x01, 0x00, 0x7F],
+                    alloc::vec![0x01, 0x04, 0x00, 0x00],
+                ][..],
+            )
+        {
+            reset_all();
+            return TestResult::Fail("control replies wrong");
+        }
+        // Peer data (compressed: both addresses implied) reaches the
+        // net device as a full Ethernet frame.
+        let rx_before = narf_net::iface::lookup(&name)
+            .map(|e| e.stats.rx_packets)
+            .unwrap_or(0);
+        fake.enqueue_acl(acl_packet(
+            handle,
+            &BFrame::new(0x0040, alloc::vec![0x02, 0x08, 0x00, 0x45, 0x00]),
+        ));
+        let _ = pump_once(0);
+        let rx_after = narf_net::iface::lookup(&name)
+            .map(|e| e.stats.rx_packets)
+            .unwrap_or(0);
+        if rx_after != rx_before + 1 {
+            reset_all();
+            return TestResult::Fail("peer data should be delivered to the net device");
+        }
+        // Transmit: IPv4 to the peer goes out fully compressed; ARP
+        // is outside the peer's filter (IPv4 only) and is dropped.
+        let mut ipv4 = Vec::new();
+        ipv4.extend_from_slice(&remote);
+        ipv4.extend_from_slice(&local);
+        ipv4.extend_from_slice(&[0x08, 0x00, 0x45, 0x01]);
+        let mut arp = ipv4.clone();
+        arp[12..14].copy_from_slice(&[0x08, 0x06]);
+        if narf_net::iface::send_on(&name, &arp).is_err()
+            || narf_net::iface::send_on(&name, &ipv4).is_err()
+        {
+            reset_all();
+            return TestResult::Fail("net device transmit should accept the frames");
+        }
+        let _ = pump_once(0);
+        let sent = on_channel(&fake);
+        if sent.last() != Some(&alloc::vec![0x02, 0x08, 0x00, 0x45, 0x01]) || sent.len() != 5 {
+            reset_all();
+            return TestResult::Fail("IPv4 should go out compressed and ARP be filtered");
+        }
+        if bnep::conn_info(remote).map(|c| (c.role, c.state, c.device))
+            != Some((bnep::BNEP_SVC_NAP, bnep::BT_CONNECTED, name.clone()))
+            || bnep::conn_list().len() != 1
+        {
+            reset_all();
+            return TestResult::Fail("connection info should describe the session");
+        }
+        // BNEPCONNDEL disconnects the channel and removes the device.
+        if bnep::del_connection(1, remote) != Err(bnep::BnepError::InvalidFlags)
+            || bnep::del_connection(0, local) != Err(bnep::BnepError::NotFound)
+            || bnep::del_connection(0, remote).is_err()
+        {
+            reset_all();
+            return TestResult::Fail("BNEPCONNDEL flag and peer checks wrong");
+        }
+        let _ = pump_once(0);
+        let disconnected = fake.sent_acl_frames().iter().any(|(hh, f)| {
+            *hh == handle && f.cid == CID_SIGNALLING && f.payload.first() == Some(&0x06)
+        });
+        let ok = disconnected
+            && bnep::__test_session_count() == 0
+            && narf_net::iface::lookup(&name).is_none();
+        reset_all();
+        if !ok {
+            return TestResult::Fail("BNEPCONNDEL should disconnect and unregister");
+        }
+        TestResult::Pass
+    }
+    kernel_test_in!("bluetooth/pump", smoke_pump_bnep_session);
+
+    /// A BNEP session whose channel the peer closes is torn down with
+    /// its net device; a request userspace already consumed is
+    /// answered when the kernel was asked to answer it.
+    fn smoke_pump_bnep_peer_close() -> TestResult {
+        use crate::bnep;
+        reset_all();
+        let fake = Arc::new(ScriptedTransport::new());
+        let transport: Arc<dyn HciTransport> = fake.clone();
+        crate::transport::register(transport);
+        script_successful_bringup(&fake);
+        let cap = crate::bootstrap_bluetooth_authority();
+        let outcomes = crate::controller::bring_up_all(&cap);
+        if outcomes.len() != 1 || outcomes[0].result.is_err() {
+            reset_all();
+            return TestResult::Fail("bring-up against fake controller failed");
+        }
+        let handle = 0x0041;
+        fake.enqueue_event(Event {
+            code: EventCode::ConnectionComplete as u8,
+            params: alloc::vec![0x00, 0x41, 0x00, 0xB0, 0xB1, 0xB2, 0xB3, 0xB4, 0xB5, 0x01, 0x00],
+        });
+        let _ = pump_once(0);
+        let _ = register_psm(0, bnep::PSM_BNEP, false);
+        let open = l2cap::build_connection_request(0x05, bnep::PSM_BNEP, 0x0040);
+        let mut payload = Vec::new();
+        open.encode(&mut payload);
+        fake.enqueue_acl(acl_packet(handle, &BFrame::new(CID_SIGNALLING, payload)));
+        let _ = pump_once(0);
+        let Some((h, cid, _, peer)) = take_pending_channel(0, bnep::PSM_BNEP, false) else {
+            reset_all();
+            return TestResult::Fail("BNEP channel should be claimable");
+        };
+        let mut peer_bdaddr = [0u8; 6];
+        peer_bdaddr.copy_from_slice(&peer[1..7]);
+        let Ok(name) = bnep::add_connection(
+            0,
+            h,
+            cid,
+            peer_bdaddr,
+            bnep::BNEP_SVC_NAP,
+            bnep::VALID_ADD_FLAGS,
+            "pan%d",
+            Vec::new(),
+        ) else {
+            reset_all();
+            return TestResult::Fail("BNEPCONNADD should create a session");
+        };
+        let _ = pump_once(0);
+        let answered = fake
+            .sent_acl_frames()
+            .iter()
+            .any(|(_, f)| f.cid == 0x0040 && f.payload == alloc::vec![0x01, 0x02, 0x00, 0x00]);
+        if !name.starts_with("pan") || !answered {
+            reset_all();
+            return TestResult::Fail("a consumed setup request should be answered on add");
+        }
+        let disc = l2cap::build_disconnection_request(0x08, 0x0040, 0x0040);
+        let mut payload = Vec::new();
+        disc.encode(&mut payload);
+        fake.enqueue_acl(acl_packet(handle, &BFrame::new(CID_SIGNALLING, payload)));
+        let _ = pump_once(0);
+        let ok = bnep::__test_session_count() == 0 && narf_net::iface::lookup(&name).is_none();
+        reset_all();
+        if !ok {
+            return TestResult::Fail("peer close should end the session and its device");
+        }
+        TestResult::Pass
+    }
+    kernel_test_in!("bluetooth/pump", smoke_pump_bnep_peer_close);
 
     /// #814: the AF_BLUETOOTH RFCOMM socket path over a scripted
     /// conversation — peer opens the PSM 0x0003 mux + DLCI 3 (server

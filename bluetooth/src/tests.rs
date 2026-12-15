@@ -6508,3 +6508,176 @@ fn smoke_gap_periodic_advertiser_state_machine() -> TestResult {
     TestResult::Pass
 }
 kernel_test_in!("bluetooth/gap", smoke_gap_periodic_advertiser_state_machine);
+
+// ── BNEP ───────────────────────────────────────────────────────────
+
+fn smoke_bnep_header_compression_round_trip() -> TestResult {
+    use crate::bnep::{decapsulate, encapsulate};
+    let local = [0x02, 0, 0, 0, 0, 0x01];
+    let remote = [0x02, 0, 0, 0, 0, 0x02];
+    let other = [0x02, 0, 0, 0, 0, 0x03];
+    // (dst, src, expected packet type)
+    let cases = [
+        (remote, local, crate::bnep::BNEP_COMPRESSED),
+        (remote, other, crate::bnep::BNEP_COMPRESSED_SRC_ONLY),
+        (other, local, crate::bnep::BNEP_COMPRESSED_DST_ONLY),
+        (other, other, crate::bnep::BNEP_GENERAL),
+    ];
+    for (dst, src, ty) in cases {
+        let mut frame = Vec::new();
+        frame.extend_from_slice(&dst);
+        frame.extend_from_slice(&src);
+        frame.extend_from_slice(&[0x86, 0xDD, 0x60, 0x00]);
+        let Some(pkt) = encapsulate(&frame, &local, &remote) else {
+            return TestResult::Fail("encapsulate rejected a full frame");
+        };
+        if pkt[0] != ty {
+            return TestResult::Fail("wrong compression type for the addresses");
+        }
+        // Peer-side view: the peer's local is our remote. Decode as
+        // the peer would to check the omitted addresses come back.
+        let back = decapsulate(&pkt, &remote, &local).and_then(|r| r.frame);
+        // A frame we send compressed drops the addresses the peer
+        // knows from the link; the peer restores them from its view.
+        let mut expect = frame.clone();
+        if ty == crate::bnep::BNEP_COMPRESSED || ty == crate::bnep::BNEP_COMPRESSED_SRC_ONLY {
+            expect[..6].copy_from_slice(&remote);
+        }
+        if ty == crate::bnep::BNEP_COMPRESSED || ty == crate::bnep::BNEP_COMPRESSED_DST_ONLY {
+            expect[6..12].copy_from_slice(&local);
+        }
+        if back != Some(expect) {
+            return TestResult::Fail("decapsulate did not restore the frame");
+        }
+    }
+    TestResult::Pass
+}
+kernel_test_in!("bluetooth/bnep", smoke_bnep_header_compression_round_trip);
+
+fn smoke_bnep_rx_extensions_and_vlan() -> TestResult {
+    use crate::bnep::decapsulate;
+    let local = [0x02, 0, 0, 0, 0, 0x01];
+    let remote = [0x02, 0, 0, 0, 0, 0x02];
+    // COMPRESSED with an extension: a control extension (filter net
+    // type set, empty) then an unknown extension, then an 802.1Q tag.
+    let pkt = alloc::vec![
+        0x82, 0x81, 0x00, // type+ext, proto 0x8100
+        0x80, 0x03, 0x03, 0x00, 0x00, // ext control (more): 03 00 00
+        0x05, 0x01, 0xEE, // unknown ext (last), 1 byte
+        0x00, 0x05, 0x08, 0x00, // VLAN tag, inner proto IPv4
+        0x45, // payload
+    ];
+    let Some(res) = decapsulate(&pkt, &local, &remote) else {
+        return TestResult::Fail("extension packet rejected");
+    };
+    if res.control != alloc::vec![alloc::vec![0x03, 0x00, 0x00]] {
+        return TestResult::Fail("control extension not collected");
+    }
+    let mut expect = Vec::new();
+    expect.extend_from_slice(&local);
+    expect.extend_from_slice(&remote);
+    expect.extend_from_slice(&[0x08, 0x00, 0x45]);
+    if res.frame != Some(expect) {
+        return TestResult::Fail("frame after extensions/VLAN wrong");
+    }
+    // Truncated headers and unknown packet types are rejected.
+    if decapsulate(&[0x00, 1, 2, 3], &local, &remote).is_some()
+        || decapsulate(&[0x05, 0, 0], &local, &remote).is_some()
+        || decapsulate(&[0x82, 0x08, 0x00, 0x00, 0x09], &local, &remote).is_some()
+    {
+        return TestResult::Fail("malformed packets must be rejected");
+    }
+    TestResult::Pass
+}
+kernel_test_in!("bluetooth/bnep", smoke_bnep_rx_extensions_and_vlan);
+
+fn smoke_bnep_control_filters() -> TestResult {
+    use crate::bnep::*;
+    let mut ctl = ControlState::new(0);
+    // Without BNEP_SETUP_RESPONSE the kernel refuses the setup.
+    if ctl.handle(&[BNEP_SETUP_CONN_REQ, 0x02, 0x11, 0x16, 0x11, 0x15])
+        != Some(alloc::vec![0x01, 0x02, 0x00, 0x04])
+    {
+        return TestResult::Fail("setup without the flag should be refused");
+    }
+    // Inverted range → invalid range; filters unchanged.
+    if ctl.handle(&[BNEP_FILTER_NET_TYPE_SET, 0x00, 0x04, 0x08, 0x06, 0x08, 0x00])
+        != Some(alloc::vec![0x01, 0x04, 0x00, 0x02])
+        || ctl.filters.proto != default_proto_filter()
+    {
+        return TestResult::Fail("inverted proto range should be rejected");
+    }
+    // 17 ranges → limit reached.
+    let mut many = alloc::vec![BNEP_FILTER_NET_TYPE_SET, 0x00, 68];
+    for _ in 0..17 {
+        many.extend_from_slice(&[0x08, 0x00, 0x08, 0x00]);
+    }
+    if ctl.handle(&many) != Some(alloc::vec![0x01, 0x04, 0x00, 0x03]) {
+        return TestResult::Fail("too many proto ranges should hit the limit");
+    }
+    // A multicast range filters other multicast but not broadcast.
+    let mc = [
+        BNEP_FILTER_MULTI_ADDR_SET,
+        0x00,
+        12,
+        0x01,
+        0x00,
+        0x5E,
+        0x00,
+        0x00,
+        0x01,
+        0x01,
+        0x00,
+        0x5E,
+        0x00,
+        0x00,
+        0xFB,
+    ];
+    if ctl.handle(&mc) != Some(alloc::vec![0x01, 0x06, 0x00, 0x00]) {
+        return TestResult::Fail("multicast filter should be accepted");
+    }
+    let frame = |dst: [u8; 6], proto: [u8; 2]| {
+        let mut f = Vec::new();
+        f.extend_from_slice(&dst);
+        f.extend_from_slice(&[0x02, 0, 0, 0, 0, 1]);
+        f.extend_from_slice(&proto);
+        f
+    };
+    let ipv4 = [0x08, 0x00];
+    if !ctl
+        .filters
+        .passes(&frame([0x01, 0x00, 0x5E, 0x00, 0x00, 0xFB], ipv4))
+        || ctl
+            .filters
+            .passes(&frame([0x01, 0x00, 0x5E, 0x00, 0x01, 0x00], ipv4))
+        || !ctl.filters.passes(&frame([0xFF; 6], ipv4))
+        || !ctl.filters.passes(&frame([0x02, 0, 0, 0, 0, 9], ipv4))
+    {
+        return TestResult::Fail("multicast filter applied wrongly");
+    }
+    // Default proto filter passes IPv6 and drops an unlisted type;
+    // an empty set restores the default.
+    if !ctl
+        .filters
+        .passes(&frame([0x02, 0, 0, 0, 0, 9], [0x86, 0xDD]))
+        || ctl
+            .filters
+            .passes(&frame([0x02, 0, 0, 0, 0, 9], [0x88, 0xCC]))
+    {
+        return TestResult::Fail("default proto filter wrong");
+    }
+    if ctl.handle(&[BNEP_FILTER_NET_TYPE_SET, 0x00, 0x00])
+        != Some(alloc::vec![0x01, 0x04, 0x00, 0x00])
+        || ctl.filters.proto != default_proto_filter()
+    {
+        return TestResult::Fail("empty proto set should restore the default");
+    }
+    // Responses are ignored; unknown types are not understood.
+    if ctl.handle(&[BNEP_SETUP_CONN_RSP, 0x00, 0x00]).is_some()
+        || ctl.handle(&[0x42]) != Some(alloc::vec![0x01, 0x00, 0x42])
+    {
+        return TestResult::Fail("response/unknown control handling wrong");
+    }
+    TestResult::Pass
+}
+kernel_test_in!("bluetooth/bnep", smoke_bnep_control_filters);
