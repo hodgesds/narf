@@ -128,6 +128,12 @@ intel-npu-no-builtin = ["narf-accel/intel-npu-no-builtin"]
 # `[drivers.platform] thinkpad_led = "m"`/`"n"`: suppress the
 # built-in ThinkPad LED initcall (see drivers/platform/Cargo.toml).
 thinkpad-led-module-only = ["narf-drivers-platform/thinkpad-led-module-only"]
+# bcm2835 leaf config `"m"`/`"n"` suppression (tracker #3944,
+# Lane 8), forwarded to the always-linked facades.
+bcm2835-aux-clk-no-builtin = ["narf-drivers-platform/bcm2835-aux-clk-module-only"]
+bcm2835-pwm-no-builtin = ["narf-drivers-platform/bcm2835-pwm-module-only"]
+bcm2835-i2s-no-builtin = ["narf-drivers-platform/bcm2835-i2s-module-only"]
+bcm2835-aux-uart-no-builtin = ["narf-drivers-serial/bcm2835-aux-uart-module-only"]
 # Native userspace ring ABI. Kernel IPC remains available independently.
 # Off by default; enable with `cargo narf build build --features native-ring`.
 native-ring = ["narf-userspace/native-ring"]

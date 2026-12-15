@@ -396,6 +396,11 @@ jobs:
             narf-drivers-usb-storage \
             narf-drivers-platform-thinkpad-led \
             narf-drivers-platform-system76-kbd \
+            narf-drivers-net-genet \
+            narf-drivers-platform-bcm2835-aux-clk \
+            narf-drivers-platform-bcm2835-pwm \
+            narf-drivers-platform-bcm2835-i2s \
+            narf-drivers-serial-bcm2835-aux-uart \
             narf-drivers-leds-audio-micmute; do
             echo "=== build-module $pkg (aarch64) ==="
             cargo narf build build-module --arch=aarch64 \

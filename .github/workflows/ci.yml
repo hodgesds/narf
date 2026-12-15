@@ -434,6 +434,11 @@ jobs:
             narf-drivers-net-rtl8139 \
             narf-drivers-net-tg3 \
             narf-drivers-net-vmxnet3 \
+            narf-drivers-net-genet \
+            narf-drivers-platform-bcm2835-aux-clk \
+            narf-drivers-platform-bcm2835-pwm \
+            narf-drivers-platform-bcm2835-i2s \
+            narf-drivers-serial-bcm2835-aux-uart \
             narf-drivers-usb-ax88179 \
             narf-drivers-usb-cdc-acm \
             narf-drivers-usb-cdc-ecm \

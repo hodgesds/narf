@@ -6576,6 +6576,8 @@ fn config_module_manifest(selection: &configs::ModuleSelection, root: &Path) -> 
         ("storage", key) => format!("drivers/storage/{key}/Cargo.toml"),
         ("platform", "system76_kbd") => "drivers/platform/system76_kbd/Cargo.toml".to_string(),
         ("platform", "thinkpad_led") => "drivers/platform/thinkpad_led/Cargo.toml".to_string(),
+        ("platform", key) => format!("drivers/platform/{key}/Cargo.toml"),
+        ("serial", key) => format!("drivers/serial/{key}/Cargo.toml"),
         ("wireless", key) => format!("drivers/wireless/{key}/Cargo.toml"),
         (group, key) => bail!(
             "config module {group}/{key} (package {}) has no in-tree manifest mapping — \
