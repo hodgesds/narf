@@ -548,6 +548,7 @@ pub struct ColdBoot {
 /// from) for one retained Navi31 cold boot. Grouped so the constructor
 /// signature stays readable as prerequisites accrue; see the safety
 /// contract on `ColdBoot::new` for what each field must be.
+#[derive(Debug)]
 pub struct ColdBootParams<'a> {
     pub gpu: &'a AmdGpu,
     pub pci: narf_bus::BusDevice,
