@@ -28,10 +28,19 @@
 //!
 //! In `Ready` the engine also drains one inbound message per step:
 //! PR_Swap / DR_Swap / VConn_Swap are answered per the swap policy
-//! (default: reject all), and SoftReset is answered with Accept
-//! followed by a fresh negotiation from Startup. Unknown control
-//! messages are consumed and ignored; unexpected data messages are
-//! a protocol error, mirroring the source engine's Ready handling.
+//! (default: reject all), SoftReset is answered with Accept
+//! followed by a fresh negotiation from Startup, Get_Revision is
+//! answered with the Revision data message, and any other control
+//! message gets the negotiated-revision unsupported reply
+//! (Not_Supported at Rev 3.0, Reject below — Linux tcpm's rule);
+//! unexpected data messages are a protocol error, mirroring the
+//! source engine's Ready handling.
+//!
+//! The negotiated revision (`negotiated_rev`, Linux tcpm's field
+//! of the same name) is taken from the Source_Capabilities header
+//! via `SpecRev::negotiate` and stamped on every header this
+//! engine sends, instead of always claiming Rev 3.0 to a Rev 2.0
+//! partner.
 
 use alloc::sync::Arc;
 use alloc::vec::Vec;
@@ -42,7 +51,7 @@ use narf_lib::sync::IrqSafeSpinLock;
 
 use crate::message::{
     decode_message, encode_message, CtrlMsg, DataMsg, DataRole, FixedRdo, Header, PowerRole,
-    SourcePdo, SpecRev,
+    RevisionDataObject, SourcePdo, SpecRev,
 };
 use crate::tcpc::{PortRole, Tcpc, TcpcError, VconnPin};
 use crate::UsbPd;
@@ -182,6 +191,11 @@ pub struct SinkPort {
     /// default to not supplying; flips on every successful
     /// VConn_Swap.
     is_vconn_supplier: AtomicU8,
+    /// Negotiated specification revision (Linux tcpm
+    /// `negotiated_rev`): R3_0 until the partner's
+    /// Source_Capabilities header says otherwise. Stored as the
+    /// `SpecRev` discriminant (header encoding).
+    negotiated_rev: AtomicU8,
 }
 
 impl SinkPort {
@@ -195,6 +209,7 @@ impl SinkPort {
             swap_policy: IrqSafeSpinLock::new(SinkSwapPolicy::default()),
             is_dfp: AtomicU8::new(0),
             is_vconn_supplier: AtomicU8::new(0),
+            negotiated_rev: AtomicU8::new(SpecRev::R3_0 as u8),
         }
     }
 
@@ -207,6 +222,16 @@ impl SinkPort {
 
     pub fn contract(&self) -> Option<Contract> {
         *self.contract.lock()
+    }
+
+    /// The negotiated specification revision with the current
+    /// partner (R3_0 before Source_Capabilities arrive).
+    pub fn negotiated_rev(&self) -> SpecRev {
+        match self.negotiated_rev.load(Ordering::Acquire) {
+            0 => SpecRev::R1_0,
+            1 => SpecRev::R2_0,
+            _ => SpecRev::R3_0,
+        }
     }
 
     /// Install the swap policy consulted for inbound swap requests.
@@ -258,6 +283,8 @@ impl SinkPort {
         self.next_msg_id.store(0, Ordering::Release);
         self.is_dfp.store(0, Ordering::Release);
         self.is_vconn_supplier.store(0, Ordering::Release);
+        self.negotiated_rev
+            .store(SpecRev::R3_0 as u8, Ordering::Release);
         self.set_state(SinkState::Unattached);
     }
 
@@ -327,10 +354,24 @@ impl SinkPort {
             msg,
             self.data_role(),
             PowerRole::Sink,
-            SpecRev::R3_0,
+            self.negotiated_rev(),
             self.next_msg_id(),
         );
         let frame = encode_message(h, &[]);
+        self.tcpc.transmit(&frame)?;
+        Ok(())
+    }
+
+    fn send_data(&self, msg: DataMsg, objs: &[u32]) -> Result<(), SinkError> {
+        let h = Header::data(
+            msg,
+            self.data_role(),
+            PowerRole::Sink,
+            self.negotiated_rev(),
+            self.next_msg_id(),
+            objs.len() as u8,
+        );
+        let frame = encode_message(h, objs);
         self.tcpc.transmit(&frame)?;
         Ok(())
     }
@@ -409,6 +450,15 @@ impl SinkPort {
         if h.num_data_objects > 0
             && DataMsg::from_u8(h.msg_type) == Some(DataMsg::SourceCapabilities)
         {
+            // Negotiate the revision from the partner's header
+            // (Linux tcpm `negotiated_rev`): a Rev 2.0 source
+            // gets Rev 2.0 headers from us, and a Rev 1.0 header
+            // is refused outright.
+            let Some(rev) = SpecRev::R3_0.negotiate(h.spec_rev) else {
+                self.set_state(SinkState::Unattached);
+                return Ok(StepOutcome::Advanced(SinkState::Unattached));
+            };
+            self.negotiated_rev.store(rev as u8, Ordering::Release);
             let pdos: Vec<SourcePdo> = objs.iter().map(|o| SourcePdo::decode(*o)).collect();
             if pdos.is_empty() {
                 return Err(SinkError::NoPdos);
@@ -473,7 +523,7 @@ impl SinkPort {
             DataMsg::Request,
             DataRole::Ufp,
             PowerRole::Sink,
-            SpecRev::R3_0,
+            self.negotiated_rev(),
             self.next_msg_id(),
             1,
         );
@@ -515,11 +565,13 @@ impl SinkPort {
 
     // ── Ready-state inbound handling ───────────────────────────────
 
-    /// In `Ready` the partner may send PR_Swap, DR_Swap, VConn_Swap
-    /// or SoftReset. Drain at most one inbound message per step; if
-    /// there is nothing we idle. Unknown control messages are
-    /// consumed and ignored; unexpected data messages are a protocol
-    /// error, mirroring the source engine's Ready handling.
+    /// In `Ready` the partner may send PR_Swap, DR_Swap, VConn_Swap,
+    /// SoftReset or Get_Revision. Drain at most one inbound message
+    /// per step; if there is nothing we idle. Any other control
+    /// message gets the negotiated-revision unsupported reply
+    /// (Linux tcpm: Not_Supported at Rev 3.0, Reject below);
+    /// unexpected data messages are a protocol error, mirroring
+    /// the source engine's Ready handling.
     fn step_ready_or_handle_inbound(&self) -> Result<StepOutcome, SinkError> {
         let buf = match self.tcpc.receive() {
             Ok(b) => b,
@@ -545,7 +597,21 @@ impl SinkPort {
                 self.set_state(SinkState::Startup);
                 Ok(StepOutcome::Advanced(SinkState::Startup))
             }
-            _ => Ok(StepOutcome::Idle(SinkState::Ready)),
+            Some(CtrlMsg::GetRevision) => {
+                // §6.3.21: answer with the Revision data message
+                // carrying our RMDO (Rev 3.1 / Version 1.8).
+                self.send_data(DataMsg::Revision, &[RevisionDataObject::CURRENT.encode()])?;
+                Ok(StepOutcome::Idle(SinkState::Ready))
+            }
+            _ => {
+                // Unsupported/unrecognized in Ready (Get_Source_Cap,
+                // Get_Status, battery, ...): Linux tcpm answers
+                // Not_Supported at Rev 3.0, Reject below it —
+                // never silence, which leaves the partner's AMS
+                // to time out.
+                self.send_control(self.negotiated_rev().unsupported_reply())?;
+                Ok(StepOutcome::Idle(SinkState::Ready))
+            }
         }
     }
 
