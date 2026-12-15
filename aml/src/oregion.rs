@@ -182,6 +182,63 @@ static REGIONS: IrqSafeSpinLock<Vec<OpRegionInfo>> = IrqSafeSpinLock::new(Vec::n
 
 static FIELDS: IrqSafeSpinLock<Vec<FieldInfo>> = IrqSafeSpinLock::new(Vec::new());
 
+/// The `Connection()` in force for a Field unit (ACPI 6.5 §19.6.15):
+/// the resource template a GeneralPurposeIo / GenericSerialBus field
+/// talks through, inline or as a reference to a named buffer.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum FieldConnection {
+    /// `Connection(GpioIo(...){...})`: the template bytes.
+    Inline(Vec<u8>),
+    /// `Connection(NAME)`: absolute path of a Name holding the template.
+    Named(String),
+}
+
+/// Connection of a Field unit, with the unit's pin index: its position
+/// among the fields since that `Connection()` (ACPICA
+/// `pin_number_index`, dsfield.c), which is what a GeneralPurposeIo
+/// handler receives as the address.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FieldConnectionInfo {
+    pub connection: FieldConnection,
+    pub pin_index: u16,
+}
+
+/// Field path -> connection, kept beside `FIELDS` so `FieldInfo`'s
+/// shape is unchanged.
+static FIELD_CONNECTIONS: IrqSafeSpinLock<Vec<(String, FieldConnectionInfo)>> =
+    IrqSafeSpinLock::new(Vec::new());
+
+/// A GeneralPurposeIo OpRegion handler (Linux
+/// `acpi_gpio_adr_space_handler`): `region_path` names the region (its
+/// scope is the GPIO controller device), `connection` is the decoded
+/// template bytes, `pin_index`/`bits` select the pins, and `write` is
+/// `Some(value)` for a write. Returns the value read (bit 0 = first
+/// pin), or 0 for a write.
+pub type GpioRegionHandler = fn(
+    region_path: &str,
+    connection: &[u8],
+    pin_index: u16,
+    bits: u16,
+    write: Option<u64>,
+) -> Result<u64, FieldAccessError>;
+
+static GPIO_REGION_HANDLER: IrqSafeSpinLock<Option<GpioRegionHandler>> = IrqSafeSpinLock::new(None);
+
+/// Install the GeneralPurposeIo OpRegion handler (the GPIO driver does
+/// this once its controllers are registered).
+pub fn register_gpio_region_handler(handler: GpioRegionHandler) {
+    *GPIO_REGION_HANDLER.lock() = Some(handler);
+}
+
+/// The connection recorded for the Field unit at `path`.
+pub fn field_connection(path: &str) -> Option<FieldConnectionInfo> {
+    FIELD_CONNECTIONS
+        .lock()
+        .iter()
+        .find(|(p, _)| p == path)
+        .map(|(_, c)| c.clone())
+}
+
 /// Lengths of the region tables, for taking back a failed table load.
 #[derive(Debug)]
 pub(crate) struct RegionMark {
@@ -203,6 +260,10 @@ pub(crate) fn region_rollback(mark: RegionMark) {
     REGIONS.lock().truncate(mark.regions);
     FIELDS.lock().truncate(mark.fields);
     DEFERRED_REGIONS.lock().truncate(mark.deferred);
+    let fields = FIELDS.lock();
+    FIELD_CONNECTIONS
+        .lock()
+        .retain(|(path, _)| fields.iter().any(|f| f.path == *path));
 }
 
 // ── Registration ──────────────────────────────────────────────────────────────
@@ -1240,6 +1301,47 @@ fn extract_field_bits(
     Ok(out)
 }
 
+/// GeneralPurposeIo field access (ACPICA `acpi_ex_read_gpio` /
+/// `acpi_ex_write_gpio`): bypass the byte-unit field machinery and hand
+/// the unit's connection, pin index and bit length to the GPIO handler.
+/// `None` when the field is not a connected GeneralPurposeIo unit or no
+/// handler is installed, so the caller keeps its previous behaviour.
+fn gpio_field_access(
+    field: &FieldInfo,
+    region: &OpRegionInfo,
+    write: Option<u64>,
+) -> Option<Result<u64, FieldAccessError>> {
+    if region.space != RegionSpace::GeneralPurposeIO {
+        return None;
+    }
+    let conn = field_connection(&field.path)?;
+    let handler = (*GPIO_REGION_HANDLER.lock())?;
+    let Ok(bits) = u16::try_from(field.bit_length) else {
+        return Some(Err(FieldAccessError::TooWide));
+    };
+    let template = match conn.connection {
+        FieldConnection::Inline(bytes) => bytes,
+        FieldConnection::Named(path) => match crate::eval::evaluate_object(&path, &[]) {
+            Ok(crate::Value::Buffer(bytes)) => bytes,
+            _ => return Some(Err(FieldAccessError::Unsupported)),
+        },
+    };
+    let value = write.map(|v| {
+        if bits >= 64 {
+            v
+        } else {
+            v & ((1u64 << bits) - 1)
+        }
+    });
+    Some(handler(
+        &field.region_path,
+        &template,
+        conn.pin_index,
+        bits,
+        value,
+    ))
+}
+
 /// Read a field that fits a u64. Larger Fields require read_field_value.
 pub fn read_field(path: &str) -> Result<u64, FieldAccessError> {
     let field = field_for(path).ok_or(FieldAccessError::NoField)?;
@@ -1253,6 +1355,9 @@ pub fn read_field(path: &str) -> Result<u64, FieldAccessError> {
         write_field(&bank.bank_reg_path, bank.bank_value)?;
     }
     let region = region_for(&field.region_path).ok_or(FieldAccessError::NoRegion)?;
+    if let Some(result) = gpio_field_access(&field, &region, None) {
+        return result;
+    }
     let bytes = read_region_field(&field, &region)?;
     Ok(bytes
         .iter()
@@ -1282,6 +1387,9 @@ pub fn write_field(path: &str, value: u64) -> Result<(), FieldAccessError> {
         let _ = write_field(&bf.bank_reg_path, bf.bank_value);
     }
     let region = region_for(&fi.region_path).ok_or(FieldAccessError::NoRegion)?;
+    if let Some(result) = gpio_field_access(&fi, &region, Some(value)) {
+        return result.map(|_| ());
+    }
     let access_bytes = access_unit_bytes(fi.access_kind);
     let access_bits = (access_bytes * 8) as u64;
     let first_unit_bit = (fi.bit_offset / access_bits) * access_bits;
@@ -1672,6 +1780,7 @@ pub fn __reset_for_test() {
     REGIONS.lock().clear();
     FIELDS.lock().clear();
     DEFERRED_REGIONS.lock().clear();
+    FIELD_CONNECTIONS.lock().clear();
 }
 
 // ── AML parse helpers (pub(crate)) ────────────────────────────────────────────
@@ -1821,6 +1930,42 @@ pub(crate) fn parse_indirect_field_body(
     parse_field_list(p, parent, "\\__INDIRECT__", pkg_end, None)
 }
 
+/// Read the DefBuffer of an inline `Connection()`: BufferOp, PkgLength,
+/// a constant BufferSize, then the template bytes. Leaves the cursor at
+/// the end of the buffer package.
+fn read_connection_buffer(p: &mut Parser<'_>, list_end: usize) -> Result<Vec<u8>, AmlError> {
+    p.read_u8()?; // BufferOp
+    let pkg_start = p.pos;
+    let pkg_len = read_pkg_length(p)?;
+    let end = pkg_start
+        .checked_add(pkg_len)
+        .filter(|&e| e <= list_end && e <= p.buf.len())
+        .ok_or(AmlError::Truncated)?;
+    let size = match p.read_u8()? {
+        0x00 => 0,
+        0x01 => 1,
+        0x0A => usize::from(p.read_u8()?),
+        0x0B => usize::from(u16::from_le_bytes([p.read_u8()?, p.read_u8()?])),
+        0x0C => {
+            u32::from_le_bytes([p.read_u8()?, p.read_u8()?, p.read_u8()?, p.read_u8()?]) as usize
+        }
+        _ => {
+            // A computed BufferSize has no place in a field list.
+            p.pos = end;
+            return Err(AmlError::UnsupportedOpcode);
+        }
+    };
+    if p.pos > end {
+        return Err(AmlError::Truncated);
+    }
+    let bytes = &p.buf[p.pos..end];
+    // A template never needs zero fill past its initializer, so a
+    // larger BufferSize keeps just the bytes the package holds.
+    let out = bytes[..bytes.len().min(size)].to_vec();
+    p.pos = end;
+    Ok(out)
+}
+
 fn parse_field_list(
     p: &mut Parser<'_>,
     parent: &str,
@@ -1846,6 +1991,9 @@ fn parse_field_list_full(
     let update_rule = (flags >> 5) & 0x03;
 
     let mut bit_cursor: u64 = 0;
+    // Connection() in force and the next unit's index after it.
+    let mut connection: Option<FieldConnection> = None;
+    let mut pin_index: u16 = 0;
 
     while p.pos < pkg_end {
         let tag = p.read_u8()?;
@@ -1889,6 +2037,18 @@ fn parse_field_list_full(
                 // resolve the NameSeg and route Field reads through
                 // oregion::read_field instead of falling through to 0.
                 crate::push_field_node(field_path.clone());
+                if let Some(conn) = &connection {
+                    let mut table = FIELD_CONNECTIONS.lock();
+                    table.retain(|(p, _)| *p != field_path);
+                    table.push((
+                        field_path.clone(),
+                        FieldConnectionInfo {
+                            connection: conn.clone(),
+                            pin_index,
+                        },
+                    ));
+                }
+                pin_index = pin_index.saturating_add(1);
                 register_field(FieldInfo {
                     path: field_path,
                     region_path: alloc::string::String::from(region_path),
@@ -1918,15 +2078,21 @@ fn parse_field_list_full(
                 let _attrib = p.read_u8()?; // AccessAttrib (serial-bus buf size hints)
                 access_kind = access_byte & 0x0F;
             }
-            // ConnectField: 0x02 + NameString.
-            // Names a connection-resource buffer (GPIO / I2C /
-            // SPI descriptor) for serial-bus / GPIO regions. Our
-            // SystemMemory / IO / EC / PciConfig paths don't
-            // consult it; serial-bus regions resolve the parent
-            // device's _CRS via `gsb_dispatch` directly. Consume
-            // the name to keep the cursor aligned.
+            // ConnectField: 0x02 + (NameString | BufferData), ACPI
+            // 6.5 §20.2.5.2. ASL `Connection(GpioIo(...){pin})`
+            // compiles to an inline DefBuffer; `Connection(NAME)` to a
+            // NameString. It applies to every field after it until the
+            // next Connection, and restarts the pin index (ACPICA
+            // dsfield.c `AML_INT_CONNECTION_OP`). Serial-bus regions
+            // still resolve the parent device's _CRS via
+            // `gsb_dispatch`; GeneralPurposeIo fields use it.
             0x02 => {
-                let _ = read_name_string(p, parent)?;
+                connection = Some(if p.peek() == Some(0x11) {
+                    FieldConnection::Inline(read_connection_buffer(p, pkg_end)?)
+                } else {
+                    FieldConnection::Named(read_name_string(p, parent)?)
+                });
+                pin_index = 0;
             }
             // ExtendedAccessField: 0x03 + AccessType + AccessAttrib + AccessLength.
             0x03 => {
@@ -1953,3 +2119,7 @@ fn parse_field_list_full(
 #[cfg(feature = "kernel-test")]
 #[path = "oregion_value_tests.rs"]
 mod value_tests;
+
+#[cfg(feature = "kernel-test")]
+#[path = "oregion_gpio_tests.rs"]
+mod gpio_tests;
