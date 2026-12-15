@@ -1343,6 +1343,10 @@ impl TypecConnector {
     pub fn set_pr_set(&self, op: Option<PowerRoleSetFn>) {
         self.inner.lock().pr_set = op;
     }
+    /// Whether the port driver installed a `pr_set`.
+    pub fn has_pr_set(&self) -> bool {
+        self.inner.lock().pr_set.is_some()
+    }
     /// Install the port driver's `typec_operations.vconn_set`.
     pub fn set_vconn_set(&self, op: Option<VconnSetFn>) {
         self.inner.lock().vconn_set = op;
