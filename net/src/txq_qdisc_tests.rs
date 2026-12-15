@@ -1191,8 +1191,9 @@ fn send_edt(dev: &iface::NetIfaceSnapshot, tag: u8, priority: u32, edt_ns: u64) 
 /// and `tc_fq_qd_stats` xstats. Datapath: a frame whose EDT is in
 /// the future is held by pacing (counted `overlimits`), a
 /// `TC_PRIO_CONTROL` frame passes it, and the watchdog releases the
-/// paced frame at its EDT with no further transmit. Honesty:
-/// `maxrate` is refused `-EOPNOTSUPP`, a `buckets` change `-EINVAL`.
+/// paced frame at its EDT with no further transmit. `maxrate` /
+/// `orphan_mask` / `low_rate_threshold` graft and dump; a `buckets`
+/// change is `-EINVAL`.
 fn tc_class_fq_pacing_replace_and_edt_datapath() -> TestResult {
     let _inline = InlineTxAction::new();
     let (nic, name, ifindex) = mq_device();
@@ -1219,9 +1220,12 @@ fn tc_class_fq_pacing_replace_and_edt_datapath() -> TestResult {
     });
     let dumped_opts = fq_msg.and_then(|m| attr(m, 2)).unwrap_or_default();
     let dumped_xstats = fq_msg.and_then(|m| attr(m, 4)).unwrap_or_default();
-    // maxrate on another class: refused, nothing grafted.
+    // maxrate/orphan_mask/low_rate_threshold on another class:
+    // grafted with those parameters.
     let mut maxrate_opt = Vec::new();
     maxrate_opt.extend(nla(7, &1_000_000u32.to_ne_bytes())); // TCA_FQ_FLOW_MAX_RATE
+    maxrate_opt.extend(nla(10, &255u32.to_ne_bytes())); // TCA_FQ_ORPHAN_MASK
+    maxrate_opt.extend(nla(11, &1_000u32.to_ne_bytes())); // TCA_FQ_LOW_RATE_THRESHOLD
     let maxrate = tc(
         RTM_NEWQDISC,
         F_CREATE | F_REPLACE,
@@ -1232,6 +1236,7 @@ fn tc_class_fq_pacing_replace_and_edt_datapath() -> TestResult {
         Some(&maxrate_opt),
     );
     let q1_kind = nic.queues[1].qdisc_kind();
+    let q1_params = nic.queues[1].qdisc_fq_params();
     // Change: buckets does not apply (table allocated at init).
     let mut buckets_opt = Vec::new();
     buckets_opt.extend(nla(8, &5u32.to_ne_bytes()));
@@ -1297,8 +1302,12 @@ fn tc_class_fq_pacing_replace_and_edt_datapath() -> TestResult {
     // tc_fq_qd_stats.
     kt_assert!(dumped_opts.len() >= 8 && dumped_opts[4..8] == 10000u32.to_ne_bytes());
     kt_assert_eq!(dumped_xstats.len(), 80);
-    kt_assert_eq!(maxrate, 95, "maxrate was not refused EOPNOTSUPP");
-    kt_assert!(q1_kind == QdiscKind::PfifoFast, "refused graft left fq");
+    kt_assert_eq!(maxrate, 0, "maxrate graft failed");
+    kt_assert!(q1_kind == QdiscKind::Fq, "maxrate graft left no fq");
+    let q1_params = q1_params.expect("fq params on maxrate class");
+    kt_assert_eq!(q1_params.flow_max_rate, 1_000_000);
+    kt_assert_eq!(q1_params.orphan_mask, 255);
+    kt_assert_eq!(q1_params.low_rate_threshold, 1_000);
     kt_assert_eq!(ch_buckets, 22, "buckets change was not refused EINVAL");
     kt_assert_eq!(sent_paced, Ok(()));
     kt_assert_eq!(sent_ctrl, Ok(()));

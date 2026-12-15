@@ -22,17 +22,36 @@
 //! flow_limit 100 packets, quantum 2 * psched_mtu (3028 bytes on
 //! ethernet), initial_quantum 10 * psched_mtu (15140, so an IW10 burst
 //! is not delayed), buckets 1024, pacing on, timer_slack 10 us,
-//! horizon 10 s with drop. `TC_PRIO_CONTROL` packets take the internal
-//! high-priority FIFO and are dequeued first, unpaced.
+//! horizon 10 s with drop, `flow_max_rate` unlimited (`~0U`),
+//! `orphan_mask` 1023, `low_rate_threshold` 550000/8 bytes/s.
+//! `TC_PRIO_CONTROL` packets take the internal high-priority FIFO and
+//! are dequeued first, unpaced.
+//!
+//! `maxrate` (`flow_max_rate`) shaping follows `fq_dequeue`: after a
+//! packet leaves, the flow's `time_next_packet` advances by
+//! `plen / rate` (clamped to 1 s, `pkts_too_long`), with the drift
+//! correction, and the next packet waits for
+//! `max(EDT, time_next_packet)`. A packet with no EDT whose rate is
+//! at or below `low_rate_threshold` zeroes the flow credit, so every
+//! packet is paced rather than bursting a quantum; above the
+//! threshold a no-EDT packet only starts the pacing clock once the
+//! credit is spent, charged at least a quantum. `orphan_mask` bounds
+//! the orphan flow space: the flow index is
+//! `(hash & orphan_mask) & (buckets - 1)`.
 //!
 //! Not modelled, and refused by the `tc` surface rather than accepted
-//! and ignored: `maxrate` / `flow_max_rate` shaping, `orphan_mask`,
-//! `low_rate_threshold`, `refill_delay`, `ce_threshold`, and the
-//! 3-band WRR scheduling (`bands`/`priomap`/`weights`, Linux 6.8+):
-//! service here is the single-class DRR fq had before bands. Flow
-//! identity is the flow hash modulo `buckets` (Linux keeps an RB tree
-//! per bucket keyed by socket; hash collisions share a queue here, as
-//! in `crate::fq_codel`).
+//! and ignored: `refill_delay`, `ce_threshold`, and the 3-band WRR
+//! scheduling (`bands`/`priomap`/`weights`, Linux 6.8+): service here
+//! is the single-class DRR fq had before bands. Flow identity is the
+//! flow hash (Linux keeps an RB tree per bucket keyed by socket, and
+//! only orphaned/socketless packets take the `orphan_mask` hash path;
+//! NARF carries no socket identity to the qdisc, so every flow is
+//! classified as Linux classifies orphans and hash collisions share
+//! a queue, as in `crate::fq_codel`). Likewise the no-EDT rate here
+//! is `flow_max_rate` alone: Linux takes
+//! `min(sk_pacing_rate, flow_max_rate)`, and no socket pacing rate is
+//! carried to this qdisc yet, so `low_rate_threshold` does not yet
+//! catch a socket-paced flow that arrives without an EDT.
 
 use alloc::collections::VecDeque;
 use alloc::vec::Vec;
@@ -67,6 +86,14 @@ pub struct FqParams {
     /// Drop a packet beyond the horizon (`TCA_FQ_HORIZON_DROP`); off,
     /// its EDT is capped to the horizon instead.
     pub horizon_drop: bool,
+    /// Per-flow max rate, bytes/s (`TCA_FQ_FLOW_MAX_RATE`,
+    /// `tc ... fq maxrate`); `u32::MAX` is unlimited (`~0U`).
+    pub flow_max_rate: u32,
+    /// Orphan flow mask (`TCA_FQ_ORPHAN_MASK`): bounds the hash
+    /// space flows are classified into.
+    pub orphan_mask: u32,
+    /// Low-rate threshold, bytes/s (`TCA_FQ_LOW_RATE_THRESHOLD`).
+    pub low_rate_threshold: u32,
 }
 
 impl Default for FqParams {
@@ -83,6 +110,9 @@ impl Default for FqParams {
             timer_slack_ns: 10_000,
             horizon_ns: 10_000_000_000,
             horizon_drop: true,
+            flow_max_rate: u32::MAX,
+            orphan_mask: 1024 - 1,
+            low_rate_threshold: 550_000 / 8,
         }
     }
 }
@@ -120,6 +150,8 @@ pub struct FqStats {
     pub flows_plimit: u64,
     /// Enqueues dropped beyond the horizon (`horizon_drops`).
     pub horizon_drops: u64,
+    /// Packets whose pacing delay clamped to 1 s (`pkts_too_long`).
+    pub pkts_too_long: u64,
     /// Every packet the qdisc dropped (limit + flow_limit + horizon).
     pub drops: u64,
 }
@@ -144,6 +176,9 @@ struct Flow<T> {
     queue: VecDeque<Queued<T>>,
     credit: i32,
     list: List,
+    /// `time_next_packet`: earliest departure the maxrate shaping
+    /// allows for this flow's next packet, monotonic ns; 0 = none.
+    time_next_packet_ns: u64,
 }
 
 impl<T> Default for Flow<T> {
@@ -152,6 +187,7 @@ impl<T> Default for Flow<T> {
             queue: VecDeque::new(),
             credit: 0,
             list: List::None,
+            time_next_packet_ns: 0,
         }
     }
 }
@@ -236,7 +272,7 @@ impl<T> FqQueue<T> {
         for flow in &self.flows {
             if let Some(head) = flow.queue.front() {
                 active += 1;
-                if self.params.pacing && head.edt_ns > now_ns {
+                if self.params.pacing && Self::due_ns(flow, head) > now_ns {
                     throttled += 1;
                 }
             }
@@ -282,7 +318,9 @@ impl<T> FqQueue<T> {
             self.backlog = self.backlog.saturating_add(len);
             return Ok(());
         }
-        let idx = (hash as usize) & (self.flows.len() - 1);
+        // `fq_classify` orphan path: `hash & orphan_mask`, then
+        // into the bucket table.
+        let idx = ((hash & self.params.orphan_mask) as usize) & (self.flows.len() - 1);
         if self.flows[idx].queue.len() as u32 >= self.params.flow_limit {
             self.stats.flows_plimit = self.stats.flows_plimit.wrapping_add(1);
             self.stats.drops = self.stats.drops.wrapping_add(1);
@@ -349,8 +387,11 @@ impl<T> FqQueue<T> {
                 self.retire_current();
                 continue;
             };
-            if self.params.pacing && head.edt_ns > now_ns {
-                next_edt = Some(next_edt.map_or(head.edt_ns, |e| e.min(head.edt_ns)));
+            // `fq_dequeue`: a flow waits for
+            // `max(time_to_send, time_next_packet)`.
+            let due_ns = Self::due_ns(flow, head);
+            if self.params.pacing && due_ns > now_ns {
+                next_edt = Some(next_edt.map_or(due_ns, |e| e.min(due_ns)));
                 // Park it back on its list; another flow may be due.
                 self.current = None;
                 let list = if cur.from_new { List::New } else { List::Old };
@@ -378,6 +419,7 @@ impl<T> FqQueue<T> {
             }
             let head = self.pop_head(cur.flow).expect("head checked");
             self.flows[cur.flow].credit -= head.len as i32;
+            self.shape_after_dequeue(cur.flow, head.len, head.edt_ns != 0, now_ns);
             if self.flows[cur.flow].queue.is_empty() {
                 self.retire_current();
             }
@@ -395,17 +437,68 @@ impl<T> FqQueue<T> {
         }
     }
 
-    /// The earliest future head EDT among queued flows, if pacing.
-    /// The earliest future head EDT among queued flows, if pacing
-    /// (`time_next_delayed_flow` is this minus now).
+    /// When a flow's head may leave: `max(EDT, time_next_packet)`
+    /// (`fq_dequeue`'s `time_next_packet` local).
+    fn due_ns(flow: &Flow<T>, head: &Queued<T>) -> u64 {
+        head.edt_ns.max(flow.time_next_packet_ns)
+    }
+
+    /// The maxrate half of `fq_dequeue`, run after a packet leaves:
+    /// advance the flow's `time_next_packet` by the packet's
+    /// transmission time at `flow_max_rate`. A no-EDT packet at or
+    /// below `low_rate_threshold` zeroes the credit (pace every
+    /// packet); above it, pacing only starts once the credit is
+    /// spent and is charged at least a quantum. An EDT packet is
+    /// always charged its own length when a maxrate is set. The
+    /// delay clamps to 1 s (`pkts_too_long`) and shrinks by the
+    /// schedule drift since the previous `time_next_packet`, at
+    /// most half. Unlimited maxrate with an EDT, or pacing off,
+    /// shapes nothing.
+    fn shape_after_dequeue(&mut self, idx: usize, len: u32, has_edt: bool, now_ns: u64) {
+        if !self.params.pacing {
+            return;
+        }
+        let rate = self.params.flow_max_rate;
+        let mut plen = u64::from(len);
+        if !has_edt {
+            if rate <= self.params.low_rate_threshold {
+                self.flows[idx].credit = 0;
+            } else {
+                plen = plen.max(u64::from(self.params.quantum));
+                if self.flows[idx].credit > 0 {
+                    return;
+                }
+            }
+        }
+        if rate == u32::MAX {
+            return;
+        }
+        let mut delay_ns = if rate == 0 {
+            u64::MAX
+        } else {
+            plen * 1_000_000_000 / u64::from(rate)
+        };
+        if delay_ns > 1_000_000_000 {
+            delay_ns = 1_000_000_000;
+            self.stats.pkts_too_long = self.stats.pkts_too_long.wrapping_add(1);
+        }
+        let prev = self.flows[idx].time_next_packet_ns;
+        if prev != 0 {
+            delay_ns -= (delay_ns / 2).min(now_ns.saturating_sub(prev));
+        }
+        self.flows[idx].time_next_packet_ns = now_ns.saturating_add(delay_ns);
+    }
+
+    /// The earliest future head departure among queued flows, if
+    /// pacing (`time_next_delayed_flow` is this minus now): the
+    /// watchdog must wake for maxrate shaping as well as EDT.
     pub fn next_edt(&self, now_ns: u64) -> Option<u64> {
         if !self.params.pacing {
             return None;
         }
         self.flows
             .iter()
-            .filter_map(|f| f.queue.front())
-            .map(|h| h.edt_ns)
+            .filter_map(|f| f.queue.front().map(|h| Self::due_ns(f, h)))
             .filter(|&e| e > now_ns)
             .min()
     }
@@ -526,6 +619,9 @@ mod tests {
         assert!(p.pacing && p.horizon_drop);
         assert_eq!(p.timer_slack_ns, 10_000);
         assert_eq!(p.horizon_ns, 10_000_000_000);
+        assert_eq!(p.flow_max_rate, u32::MAX);
+        assert_eq!(p.orphan_mask, 1023);
+        assert_eq!(p.low_rate_threshold, 550_000 / 8);
     }
 
     #[test]
@@ -634,6 +730,112 @@ mod tests {
         q.enqueue(1, 0, 60, 2_000, 0, "capped").unwrap();
         assert_eq!(q.dequeue(999).pkt, None);
         assert_eq!(q.dequeue(1_000).pkt, Some("capped"));
+    }
+
+    #[test]
+    fn maxrate_shapes_edt_flow() {
+        // maxrate 60_000 B/s, 60-byte packets: one per millisecond,
+        // however early their EDTs are.
+        let mut q = FqQueue::new(FqParams {
+            flow_max_rate: 60_000,
+            ..params()
+        });
+        for i in 0..3 {
+            q.enqueue(1, 0, 60, 1, 0, i).unwrap();
+        }
+        assert_eq!(q.dequeue(0).pkt, Some(0));
+        let d = q.dequeue(0);
+        assert_eq!(d.pkt, None);
+        assert_eq!(d.next_edt_ns, Some(1_000_000));
+        assert_eq!(q.dequeue(999_999).pkt, None);
+        // Drift: dequeuing packet 2 400 us late shortens the next
+        // delay by min(delay/2, drift) = 400 us, so packet 3 is due
+        // at 1_400_000 + 600_000, not a full millisecond later.
+        assert_eq!(q.dequeue(1_400_000).pkt, Some(1));
+        assert_eq!(q.dequeue(1_999_999).pkt, None);
+        assert_eq!(q.dequeue(2_000_000).pkt, Some(2));
+    }
+
+    #[test]
+    fn maxrate_low_rate_paces_every_no_edt_packet() {
+        // Rate at/below low_rate_threshold: credit is zeroed, so
+        // even the initial quantum does not burst. 60 B at
+        // 60_000 B/s is again 1 ms apart.
+        let mut q = FqQueue::new(FqParams {
+            flow_max_rate: 60_000,
+            low_rate_threshold: 60_000,
+            initial_quantum: 10_000,
+            ..params()
+        });
+        q.enqueue(1, 0, 60, 0, 0, "a").unwrap();
+        q.enqueue(1, 0, 60, 0, 0, "b").unwrap();
+        assert_eq!(q.dequeue(0).pkt, Some("a"));
+        assert_eq!(q.dequeue(0).pkt, None);
+        assert_eq!(q.dequeue(1_000_000).pkt, Some("b"));
+    }
+
+    #[test]
+    fn maxrate_above_low_rate_bursts_a_quantum() {
+        // Above the threshold a no-EDT flow bursts while credit
+        // lasts, then paces at quantum/rate: quantum 100 at
+        // 100_000 B/s is 1 ms. Initial quantum 100 covers two
+        // 60-byte packets (100 -> 40 -> -20); the second starts
+        // the clock.
+        let mut q = FqQueue::new(FqParams {
+            flow_max_rate: 100_000,
+            low_rate_threshold: 1_000,
+            ..params()
+        });
+        for i in 0..3 {
+            q.enqueue(1, 0, 60, 0, 0, i).unwrap();
+        }
+        assert_eq!(q.dequeue(0).pkt, Some(0));
+        assert_eq!(q.dequeue(0).pkt, Some(1));
+        assert_eq!(q.dequeue(0).pkt, None);
+        assert_eq!(q.dequeue(1_000_000).pkt, Some(2));
+    }
+
+    #[test]
+    fn orphan_mask_bounds_flow_space() {
+        // orphan_mask 0: every hash is the same orphan flow, so
+        // DRR cannot interleave them; order is enqueue order even
+        // though the second packet's flow would be "new".
+        let mut q = FqQueue::new(FqParams {
+            orphan_mask: 0,
+            initial_quantum: 60,
+            ..params()
+        });
+        q.enqueue(1, 0, 60, 0, 0, "a1").unwrap();
+        q.enqueue(2, 0, 60, 0, 0, "b1").unwrap();
+        q.enqueue(1, 0, 60, 0, 0, "a2").unwrap();
+        assert_eq!(q.dequeue(0).pkt, Some("a1"));
+        assert_eq!(q.dequeue(0).pkt, Some("b1"));
+        assert_eq!(q.dequeue(0).pkt, Some("a2"));
+        // Mask 1: hashes 1 and 3 share a flow, hash 2 is its own.
+        let mut q = FqQueue::new(FqParams {
+            orphan_mask: 1,
+            initial_quantum: 60,
+            ..params()
+        });
+        q.enqueue(1, 0, 60, 0, 0, "a1").unwrap();
+        q.enqueue(2, 0, 60, 0, 0, "b1").unwrap();
+        q.enqueue(3, 0, 60, 0, 0, "a2").unwrap();
+        let (active, _) = q.flow_counts(0);
+        assert_eq!(active, 2);
+    }
+
+    #[test]
+    fn maxrate_delay_clamps_to_one_second() {
+        let mut q = FqQueue::new(FqParams {
+            flow_max_rate: 1,
+            ..params()
+        });
+        q.enqueue(1, 0, 60, 1, 0, "a").unwrap();
+        q.enqueue(1, 0, 60, 1, 0, "b").unwrap();
+        assert_eq!(q.dequeue(0).pkt, Some("a"));
+        assert_eq!(q.stats().pkts_too_long, 1);
+        assert_eq!(q.dequeue(999_999_999).pkt, None);
+        assert_eq!(q.dequeue(1_000_000_000).pkt, Some("b"));
     }
 
     #[test]
