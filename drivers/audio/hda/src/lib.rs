@@ -12,8 +12,12 @@
 //! The `module` build registers the same ids through the
 //! `narf_register_pci_driver` KSYMTAB export (registration-only until the
 //! controller/codec body is ported onto the PCM+mixer KABI,
-//! `narf_snd_card_register`). See `narf-drivers-net-bnxt` for
-//! the registration-only shape.
+//! `narf_snd_card_register`). Body slice 1 (#3758): [`codec`] carries
+//! the shared register/verb geometry both builds compile; the probe
+//! stays `-ENOSYS` until the PCM+mixer KABI (#3962) merges and the
+//! body can register a real card through `narf_snd_card_register` —
+//! a card no body answers is a dead card. See `narf-drivers-net-bnxt`
+//! for the registration-only shape.
 
 #![no_std]
 #![forbid(unsafe_op_in_unsafe_fn)]
@@ -28,6 +32,7 @@ extern crate alloc;
 #[allow(unused_imports)]
 use narf_drivers_audio_core::{native_firmware, native_irq, native_pci, native_pcm};
 
+pub mod codec;
 pub mod ids;
 
 #[cfg(feature = "builtin")]

@@ -23,43 +23,26 @@ use narf_drivers_sound::{
 use narf_lib::sync::IrqSafeSpinLock;
 use narf_time::Deadline;
 
-pub const VENDOR: u16 = 0x1022;
-pub const DEVICE: u16 = 0x15e2;
-pub const REVISION: u8 = 0x63;
-const RESET: u64 = 0x1000;
-const CONTROL: u64 = 0x1004;
-const ZSC: u64 = 0x1014;
-const POWER_CONTROL: u64 = 0x1024;
-const POWER_STATUS: u64 = 0x1028;
-const PIN_CONFIG: u64 = 0x1440;
-const INTR_ENABLE: u64 = 0x1a00;
-const INTR_CONTROL: u64 = 0x1a04;
-const INTR_STATUS: u64 = 0x1a0c;
-const PDM_ENABLE: u64 = 0x2c04;
-/// ACP PDM/WOV DMA channel block (the PDM capture path's own
-/// registers). The SDW DMA engine (`crate::acp63_sdw_dma`) does NOT
-/// use this block: Linux programs per-stream SDW registers instead
-/// (#1337), so this block belongs to the PDM path alone.
-/// Offsets as in Linux `include/sound/acp63_chip_offset_byte.h`, the
-/// same header the PDM path's constants come from.
-pub(crate) const DMA_ENABLE: u64 = 0x2c08;
-pub(crate) const RING_ADDR: u64 = 0x2c0c;
-pub(crate) const RING_SIZE: u64 = 0x2c10;
-pub(crate) const COUNT_HIGH: u64 = 0x2c18;
-pub(crate) const COUNT_LOW: u64 = 0x2c1c;
-pub(crate) const WATERMARK: u64 = 0x2c20;
-const FIFO_FLUSH: u64 = 0x2c24;
-const CHANNELS: u64 = 0x2c28;
-const DECIMATION: u64 = 0x2c2c;
-const CLOCK: u64 = 0x2c60;
-const MISC: u64 = 0x2c5c;
-pub(crate) const ATU_PAGE_SIZE: u64 = 0xc00;
-pub(crate) const ATU_BASE: u64 = 0xc04;
-pub(crate) const ATU_CONTROL: u64 = 0xc40;
-pub(crate) const SCRATCH: u64 = 0x10000;
-pub(crate) const DMA_WINDOW: u32 = 0x4000000;
-pub(crate) const PTE_BASE: u32 = 0x03800000;
-const PDM_IRQ: u32 = 1 << 16;
+pub const VENDOR: u16 = crate::codec::VENDOR;
+pub const DEVICE: u16 = crate::codec::DEVICE;
+pub const REVISION: u8 = crate::codec::REVISION_ACP63;
+// Register offsets live in the shared codec (`crate::codec`),
+// compiled into both builds (#3758 body slice 1).
+pub(crate) use crate::codec::{
+    ACP63_ATU_BASE as ATU_BASE, ACP63_ATU_CONTROL as ATU_CONTROL,
+    ACP63_ATU_PAGE_SIZE as ATU_PAGE_SIZE, ACP63_DMA_ENABLE as DMA_ENABLE,
+    ACP63_DMA_WINDOW as DMA_WINDOW, ACP63_PTE_BASE as PTE_BASE, ACP63_SCRATCH as SCRATCH,
+};
+use crate::codec::{
+    ACP63_CHANNELS as CHANNELS, ACP63_CLOCK as CLOCK, ACP63_CONTROL as CONTROL,
+    ACP63_COUNT_HIGH as COUNT_HIGH, ACP63_COUNT_LOW as COUNT_LOW, ACP63_DECIMATION as DECIMATION,
+    ACP63_FIFO_FLUSH as FIFO_FLUSH, ACP63_INTR_CONTROL as INTR_CONTROL,
+    ACP63_INTR_ENABLE as INTR_ENABLE, ACP63_INTR_STATUS as INTR_STATUS, ACP63_MISC as MISC,
+    ACP63_PDM_ENABLE as PDM_ENABLE, ACP63_PDM_IRQ as PDM_IRQ, ACP63_PIN_CONFIG as PIN_CONFIG,
+    ACP63_POWER_CONTROL as POWER_CONTROL, ACP63_POWER_STATUS as POWER_STATUS, ACP63_RESET as RESET,
+    ACP63_RING_ADDR as RING_ADDR, ACP63_RING_SIZE as RING_SIZE, ACP63_WATERMARK as WATERMARK,
+    ACP63_ZSC as ZSC,
+};
 
 #[derive(Debug, Default)]
 struct Capture {

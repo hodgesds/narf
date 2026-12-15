@@ -1,0 +1,187 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
+//! HD Audio controller/codec wire codec, compiled in both builds.
+//!
+//! Slice 1 of the HDA body port onto the sound KABI (#3758): the
+//! register map, GCAP decode, verb encoding and stream-descriptor
+//! geometry the built-in driver (`crate::hda`) and the future
+//! `hda.ko` body must agree on byte-for-byte, extracted pure and
+//! allocation-free. The body itself (CORB/RIRB DMA, codec walk,
+//! PCM streams over `narf_snd_card_register`) sequences after the
+//! PCM+mixer KABI (#3962) merges — registering a card no body
+//! answers would publish a dead card, so the module probe stays
+//! `-ENOSYS` until then.
+//!
+//! References: Intel HD Audio Specification 1.0a §3.3 (controller
+//! registers), §7.3 (codec verbs). Linux
+//! `sound/hda/core/hdac_controller.c` is the related
+//! implementation; no GPL source was copied.
+
+// Global register offsets (HDA 1.0a §3.3).
+pub const REG_GCAP: u64 = 0x00;
+pub const REG_VMIN: u64 = 0x02;
+pub const REG_VMAJ: u64 = 0x03;
+pub const REG_OUTPAY: u64 = 0x04;
+pub const REG_INPAY: u64 = 0x06;
+pub const REG_GCTL: u64 = 0x08;
+pub const REG_WAKEEN: u64 = 0x0C;
+pub const REG_STATESTS: u64 = 0x0E;
+/// INTCTL — controller IRQ enables (§3.3.14), 32-bit.
+pub const REG_INTCTL: u64 = 0x20;
+
+// CORB block (§3.3.21–§3.3.27).
+pub const REG_CORBLBASE: u64 = 0x40;
+pub const REG_CORBUBASE: u64 = 0x44;
+pub const REG_CORBWP: u64 = 0x48;
+pub const REG_CORBRP: u64 = 0x4A;
+pub const REG_CORBCTL: u64 = 0x4C;
+pub const REG_CORBSTS: u64 = 0x4D;
+pub const REG_CORBSIZE: u64 = 0x4E;
+
+// RIRB block (§3.3.28–§3.3.34).
+pub const REG_RIRBLBASE: u64 = 0x50;
+pub const REG_RIRBUBASE: u64 = 0x54;
+pub const REG_RIRBWP: u64 = 0x58;
+pub const REG_RINTCNT: u64 = 0x5A;
+pub const REG_RIRBCTL: u64 = 0x5C;
+/// RIRBSTS — write-1-to-clear (§3.3.37).
+pub const REG_RIRBSTS: u64 = 0x5D;
+pub const REG_RIRBSIZE: u64 = 0x5E;
+
+// GCTL bits.
+pub const GCTL_CRST: u32 = 1 << 0;
+pub const GCTL_FCNTRL: u32 = 1 << 1;
+pub const GCTL_UNSOL: u32 = 1 << 8;
+
+// CORBCTL / RIRBCTL bits.
+pub const CORBCTL_CMEIE: u8 = 1 << 0;
+pub const CORBCTL_RUN: u8 = 1 << 1;
+pub const RIRBCTL_RINTCTL: u8 = 1 << 0;
+pub const RIRBCTL_RUN: u8 = 1 << 1;
+pub const RIRBCTL_OIC: u8 = 1 << 2;
+pub const RIRBSTS_RIRBOIS: u8 = 1 << 2;
+
+// CORBSIZE / RIRBSIZE encoding: 2 = 256 entries.
+pub const CORBSIZE_256: u8 = 2;
+pub const RIRBSIZE_256: u8 = 2;
+
+// INTCTL bits (§3.3.14).
+pub const INTCTL_SIE_MASK: u32 = 0x3FFF_FFFF;
+pub const INTCTL_CIE: u32 = 1 << 30;
+pub const INTCTL_GIE: u32 = 1 << 31;
+pub const INTSTS_GIS: u32 = 1 << 31;
+
+/// CORB/RIRB ring sizing: 256 entries (4 B CORB, 8 B RIRB).
+pub const CORB_ENTRIES: usize = 256;
+pub const RIRB_ENTRIES: usize = 256;
+pub const CORB_BYTES: usize = CORB_ENTRIES * 4;
+pub const RIRB_BYTES: usize = RIRB_ENTRIES * 8;
+
+// Codec verbs (HDA 1.0a §7.3), payload already shifted.
+pub const VERB_GET_PARAMETER: u32 = 0xF00 << 8;
+pub const PARAM_AUDIO_GROUP_CAPS: u8 = 0x08;
+pub const WIDGET_TYPE_AUDIO_OUTPUT: u8 = 0x0;
+pub const WIDGET_TYPE_PIN_COMPLEX: u8 = 0x4;
+pub const VERB_SET_CONVERTER_FORMAT: u32 = 0x2 << 16;
+pub const VERB_SET_CONVERTER_STREAM: u32 = 0x706 << 8;
+pub const VERB_SET_PIN_WIDGET_CONTROL: u32 = 0x707 << 8;
+pub const VERB_SET_UNSOLICITED_ENABLE: u32 = (0x708 << 8) | 0x80;
+pub const PINCAP_PRES_DETECT: u32 = 1 << 2;
+pub const DEFCFG_MISC_NO_PRESENCE: u8 = 1;
+pub const RIRB_EX_UNSOL: u32 = 1 << 4;
+pub const VERB_SET_AMP_GAIN_MUTE: u32 = 0x3 << 16;
+
+/// Encode a 32-bit codec command word: CAd (4) | NID (8) |
+/// Verb+Payload (20).
+#[inline]
+pub const fn make_verb(cad: u8, nid: u8, verb: u32) -> u32 {
+    ((cad as u32) << 28) | ((nid as u32) << 20) | (verb & 0x000F_FFFF)
+}
+
+/// Stream descriptor `idx` base offset (§3.3.35: SD0 at 0x80,
+/// stride 0x20).
+#[inline]
+pub const fn sd_base(idx: u8) -> u64 {
+    0x80 + (idx as u64) * 0x20
+}
+
+// Stream-descriptor register offsets from `sd_base`.
+pub const SD_STS: u64 = 0x03;
+pub const SD_LPIB: u64 = 0x04;
+pub const SD_CBL: u64 = 0x08;
+pub const SD_LVI: u64 = 0x0C;
+pub const SD_FIFOS: u64 = 0x10;
+pub const SD_FMT: u64 = 0x12;
+pub const SD_BDPL: u64 = 0x18;
+pub const SD_BDPU: u64 = 0x1C;
+
+pub const SDCTL_RUN: u32 = 1 << 1;
+pub const SDCTL_IOCE: u32 = 1 << 2;
+pub const SDSTS_BCIS: u8 = 1 << 2;
+pub const SDSTS_FIFOE: u8 = 1 << 3;
+pub const SDSTS_DESE: u8 = 1 << 4;
+
+/// Decoded GCAP (§3.3.2): stream counts and 64-bit DMA support.
+/// Field order matches the built-in driver's `counts` tuple:
+/// (input, output, bidirectional) — ISS at bits 11:8, OSS at
+/// 15:12, BSS at 7:4, 64OK at bit 0.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub struct Gcap {
+    pub input_streams: u8,
+    pub output_streams: u8,
+    pub bidi_streams: u8,
+    pub dma64: bool,
+}
+
+impl Gcap {
+    pub fn decode(gcap: u16) -> Self {
+        Self {
+            input_streams: ((gcap >> 8) & 15) as u8,
+            output_streams: ((gcap >> 12) & 15) as u8,
+            bidi_streams: ((gcap >> 4) & 15) as u8,
+            dma64: gcap & 1 != 0,
+        }
+    }
+
+    pub fn total_streams(&self) -> u8 {
+        self.input_streams + self.output_streams + self.bidi_streams
+    }
+
+    /// The built-in admission rule: at most 30 stream descriptors
+    /// (INTCTL SIE mask width) and the descriptor block must fit
+    /// the BAR window.
+    pub fn fits_bar(&self, bar_len: u64) -> bool {
+        self.total_streams() <= 30 && sd_base(self.total_streams()) <= bar_len
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn gcap_decode() {
+        // ISS=2, OSS=3, BSS=1, 64OK=1.
+        let g = Gcap::decode((3 << 12) | (2 << 8) | (1 << 4) | 1);
+        assert_eq!(
+            (g.input_streams, g.output_streams, g.bidi_streams, g.dma64),
+            (2, 3, 1, true)
+        );
+        assert_eq!(g.total_streams(), 6);
+        assert!(g.fits_bar(0x4000));
+        assert!(!Gcap::decode(0xFFFF).fits_bar(0x4000));
+    }
+
+    #[test]
+    fn verb_encoding() {
+        assert_eq!(make_verb(0, 0, VERB_GET_PARAMETER | 0x00), 0xF00 << 8);
+        assert_eq!(
+            make_verb(1, 0x14, VERB_SET_PIN_WIDGET_CONTROL | 0x40) >> 28,
+            1
+        );
+        assert_eq!(sd_base(0), 0x80);
+        assert_eq!(sd_base(4), 0x100);
+    }
+}

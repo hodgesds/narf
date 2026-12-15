@@ -316,7 +316,7 @@ jobs:
   # by the second step below (issue #2860).
   #
   # Gated on the lint gate like every other test job, and skipped on a
-  # docs-only diff (`docs_only`): thirty-three `.ko` builds per arch is the
+  # docs-only diff (`docs_only`): forty-three `.ko` builds per arch is the
   # most expensive unconditional work in the workflow, and a
   # documentation change cannot break it. The job builds `.ko` outputs
   # only; it uploads no artifacts.
@@ -395,7 +395,10 @@ jobs:
               --package "$pkg" --no-default-features --features module
           done
 
-      - name: Build net/usb/video/storage crates as .ko
+      # HDA + ACP audio (#3758) ride this loop as registration-only
+      # `.ko`s (probe `-ENOSYS` until the PCM+mixer KABI, #3962) — the
+      # same E0433 guard as the GPU/display step above.
+      - name: Build net/usb/audio/video/storage crates as .ko
         run: |
           set -euo pipefail
           for pkg in \
@@ -417,6 +420,8 @@ jobs:
             narf-drivers-usb-ch341 \
             narf-drivers-usb-pl2303 \
             narf-drivers-usb-storage \
+            narf-drivers-audio-hda \
+            narf-drivers-audio-acp \
             narf-drivers-video-uvcvideo \
             narf-drivers-wwan-cdc-mbim \
             narf-drivers-thunderbolt \
