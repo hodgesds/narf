@@ -272,6 +272,16 @@ pub(crate) enum CiCmd {
     Affected(affected::AffectedArgs),
     /// Lint changed packages, without linting their dependencies.
     ClippyChanged(ci_clippy::Args),
+    /// Enumerate the kernel-test fan-out groups for CI as JSON
+    /// (fan-out scope L1(b), trackers #3794/#3806): one group per
+    /// affected subsystem tag for small selections, sharded groups
+    /// for large ones, and the fixed full-suite partition when no
+    /// subsystem filter is given.
+    KernelTestGroups(KernelTestGroupsArgs),
+    /// Run the host-side btrfs write-interop postflight on one
+    /// NARF-written image (the kernel-test aggregate job runs this
+    /// on the image the btrfs group uploaded).
+    BtrfsPostflight(BtrfsPostflightArgs),
     /// Plan, validate, or prepare independently versioned crates for release.
     CrateRelease(crate_release::Args),
 }
@@ -354,6 +364,8 @@ fn to_flat(cmd: TopCommand) -> Cmd {
         TopCommand::Ci(c) => match c {
             CiCmd::Affected(a) => Cmd::Affected(a),
             CiCmd::ClippyChanged(a) => Cmd::ClippyChanged(a),
+            CiCmd::KernelTestGroups(a) => Cmd::KernelTestGroups(a),
+            CiCmd::BtrfsPostflight(a) => Cmd::BtrfsPostflight(a),
             CiCmd::CrateRelease(a) => Cmd::CrateRelease(a),
         },
         TopCommand::Disk(c) => match c {
@@ -412,6 +424,10 @@ enum Cmd {
 
     /// Lint changed packages, without linting their dependencies.
     ClippyChanged(ci_clippy::Args),
+    /// Enumerate kernel-test fan-out groups for CI as JSON.
+    KernelTestGroups(KernelTestGroupsArgs),
+    /// Host-side btrfs write-interop postflight on one image.
+    BtrfsPostflight(BtrfsPostflightArgs),
     /// Plan, validate, or prepare independently versioned crates for release.
     /// This never uploads a crate or creates a git commit.
     CrateRelease(crate_release::Args),
@@ -1678,6 +1694,32 @@ pub(crate) struct TestArgs {
     /// a prebuilt kernel-test ELF is not.
     #[arg(long, value_name = "ELF")]
     prebuilt: Option<PathBuf>,
+}
+
+/// Args for `cargo narf ci kernel-test-groups` (fan-out scope L1(b)).
+#[derive(clap::Args)]
+pub(crate) struct KernelTestGroupsArgs {
+    /// Affected subsystem filter from `cargo narf ci affected`
+    /// (comma-separated). Empty/absent enumerates the fixed
+    /// full-suite partition.
+    #[arg(long)]
+    subsystems: Option<String>,
+
+    /// Subsystems the primary kernel-test jobs exclude (CI passes
+    /// `drivers/gpu`; the GPU fixtures run in their own job).
+    /// Affected entries fully covered by an exclusion are dropped:
+    /// booting a group whose whole selection is excluded would run
+    /// zero tests and report a vacuous pass.
+    #[arg(long)]
+    exclude_subsystem: Option<String>,
+}
+
+/// Args for `cargo narf ci btrfs-postflight`.
+#[derive(clap::Args)]
+pub(crate) struct BtrfsPostflightArgs {
+    /// NARF-written btrfs image to verify with `btrfs check`.
+    #[arg(long)]
+    image: PathBuf,
 }
 
 /// Args for the hidden `cargo narf run net-peer` (see `net_robust::net_peer_main`).
@@ -8122,8 +8164,9 @@ mod kernel_test_summary_tests {
 #[cfg(test)]
 mod kernel_test_split_tests {
     use super::{
-        dedupe_subsystem_prefixes, full_suite_groups, group_selects, interpret_boot,
-        parse_partial_boot_results, split_filter_list, Arch, BootOutcome, GroupVerdict,
+        ci_kernel_test_groups, dedupe_subsystem_prefixes, full_suite_groups, group_selects,
+        interpret_boot, parse_partial_boot_results, split_filter_list, Arch, BootOutcome,
+        GroupVerdict,
     };
 
     #[test]
@@ -8184,6 +8227,74 @@ mod kernel_test_split_tests {
         for group in &groups {
             assert!(!group_selects(group, "drivers/gpu"), "{}", group.label);
         }
+    }
+
+    #[test]
+    fn ci_groups_full_run_is_the_fixed_partition() {
+        let groups = ci_kernel_test_groups(None, Some("drivers/gpu")).unwrap();
+        assert_eq!(groups.len(), 9);
+        let core = groups.iter().find(|g| g.label == "core").unwrap();
+        assert_eq!(core.subsystems, "");
+        assert!(core.exclude.split(',').any(|e| e == "drivers/gpu"));
+        for group in &groups {
+            assert!(
+                group.exclude.split(',').any(|e| e == "drivers/gpu"),
+                "{} must exclude the GPU job's fixtures",
+                group.label
+            );
+            assert!(!group.slug.contains('/'), "{}", group.slug);
+        }
+    }
+
+    #[test]
+    fn ci_groups_small_selection_is_one_group_per_tag() {
+        let groups =
+            ci_kernel_test_groups(Some("drivers/wireless/iwlwifi,frame"), Some("drivers/gpu"))
+                .unwrap();
+        assert_eq!(groups.len(), 2);
+        assert_eq!(groups[0].label, "drivers/wireless/iwlwifi");
+        assert_eq!(groups[0].slug, "0-drivers-wireless-iwlwifi");
+        assert_eq!(groups[0].subsystems, "drivers/wireless/iwlwifi");
+        assert_eq!(groups[0].exclude, "drivers/gpu");
+        assert_eq!(groups[1].label, "frame");
+    }
+
+    #[test]
+    fn ci_groups_drop_fully_excluded_tags() {
+        // A GPU-only selection leaves no primary groups: the GPU
+        // job covers it, and an empty matrix must not boot a
+        // zero-test group that reports a vacuous pass.
+        let groups =
+            ci_kernel_test_groups(Some("drivers/gpu,drivers/gpu/dcn"), Some("drivers/gpu"))
+                .unwrap();
+        assert!(groups.is_empty());
+        // A parent of the exclusion is kept; the exclusion still
+        // applies inside its boot.
+        let groups = ci_kernel_test_groups(Some("drivers"), Some("drivers/gpu")).unwrap();
+        assert_eq!(groups.len(), 1);
+        assert_eq!(groups[0].exclude, "drivers/gpu");
+    }
+
+    #[test]
+    fn ci_groups_large_selection_shards_without_losing_tags() {
+        let tags: Vec<String> = (0..40).map(|i| format!("subsystem{i}")).collect();
+        let groups = ci_kernel_test_groups(Some(&tags.join(",")), Some("drivers/gpu")).unwrap();
+        assert_eq!(groups.len(), 10);
+        let kept: Vec<&str> = groups
+            .iter()
+            .flat_map(|g| g.subsystems.split(','))
+            .collect();
+        assert_eq!(kept.len(), tags.len());
+        for (want, got) in tags.iter().zip(kept.iter()) {
+            assert_eq!(want, got);
+        }
+        assert_eq!(groups[0].label, "shard-1");
+    }
+
+    #[test]
+    fn ci_groups_reject_invalid_filters() {
+        assert!(ci_kernel_test_groups(Some("bad tag"), None).is_err());
+        assert!(ci_kernel_test_groups(Some("net"), Some("bad=tag")).is_err());
     }
 
     #[test]
@@ -8588,6 +8699,149 @@ fn dedupe_subsystem_prefixes(list: &[String]) -> Vec<String> {
         out.push(entry.clone());
     }
     out
+}
+
+/// One kernel-test CI fan-out group (fan-out scope L1(b)/L2): the
+/// matrix entry a group job boots with `--prebuilt`. `subsystems`
+/// is the comma-separated include filter (empty selects everything
+/// not excluded — the full-suite `core` group); `exclude` is the
+/// comma-separated exclude filter. `slug` is the artifact-safe form
+/// of `label` (artifact names cannot contain `/`).
+#[derive(Debug, PartialEq, Eq)]
+struct CiKernelTestGroup {
+    label: String,
+    slug: String,
+    subsystems: String,
+    exclude: String,
+}
+
+/// Small affected selections fan out one job per tag (Mode A in the
+/// 2026-12-08 fan-out scope); above this many deduped tags the
+/// selection is sharded instead, so a cross-cutting change cannot
+/// mint an unbounded matrix.
+const CI_KERNEL_TEST_MODE_A_MAX: usize = 16;
+/// Tags per shard above the Mode A threshold. Each shard job boots
+/// once per tag (`--split`), so this bounds the serial boots a
+/// shard pays; four keeps a shard of slow groups inside the group
+/// job timeout while still fanning a 136-tag closure out to 34
+/// jobs per arch.
+const CI_KERNEL_TEST_SHARD_TAGS: usize = 4;
+/// Per-boot filter budget: each group boot passes one include entry
+/// (split mode) plus the exclude list on its own kernel cmdline, so
+/// no single boot's filter may exceed the affected planner's
+/// 1,024-byte budget (`MAX_SUBSYSTEM_FILTER_BYTES` in
+/// `dev/affected.rs`). The enumerator refuses loudly rather than
+/// emitting a group whose cmdline would overflow.
+const CI_KERNEL_TEST_FILTER_BUDGET_BYTES: usize = 1024;
+
+fn ci_group_slug(label: &str) -> String {
+    let slug: String = label
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '-' || c == '_' || c == '.' {
+                c
+            } else {
+                '-'
+            }
+        })
+        .collect();
+    slug.trim_matches('-').to_string()
+}
+
+/// Enumerate the kernel-test CI groups for one run. Pure: the CLI
+/// wrapper only prints the JSON. Coverage contract: the union of
+/// the groups' selections is exactly the caller's selection minus
+/// the exclusions — full runs reuse `full_suite_groups` (the same
+/// partition `--split` boots locally), affected runs keep every
+/// deduped tag that is not fully excluded, in order.
+fn ci_kernel_test_groups(
+    subsystems: Option<&str>,
+    exclude_subsystem: Option<&str>,
+) -> Result<Vec<CiKernelTestGroup>> {
+    let caller_exclude = split_filter_list(exclude_subsystem);
+    if !caller_exclude.is_empty() {
+        validate_test_subsystems(&caller_exclude.join(","))?;
+    }
+    let entries = split_filter_list(subsystems);
+    let specs: Vec<GroupSpec> = if entries.is_empty() {
+        full_suite_groups(&caller_exclude)
+    } else {
+        validate_test_subsystems(&entries.join(","))?;
+        let kept: Vec<String> = dedupe_subsystem_prefixes(&entries)
+            .into_iter()
+            .filter(|entry| {
+                !caller_exclude
+                    .iter()
+                    .any(|excluded| subsystem_prefix_selected(entry, excluded))
+            })
+            .collect();
+        if kept.len() <= CI_KERNEL_TEST_MODE_A_MAX {
+            kept.into_iter()
+                .map(|entry| GroupSpec {
+                    label: entry.clone(),
+                    include: vec![entry],
+                    exclude: caller_exclude.clone(),
+                })
+                .collect()
+        } else {
+            kept.chunks(CI_KERNEL_TEST_SHARD_TAGS)
+                .enumerate()
+                .map(|(idx, chunk)| GroupSpec {
+                    label: format!("shard-{}", idx + 1),
+                    include: chunk.to_vec(),
+                    exclude: caller_exclude.clone(),
+                })
+                .collect()
+        }
+    };
+    let mut groups = Vec::with_capacity(specs.len());
+    for (idx, spec) in specs.into_iter().enumerate() {
+        for entry in &spec.include {
+            let filter_bytes = entry.len() + spec.exclude.join(",").len();
+            if filter_bytes > CI_KERNEL_TEST_FILTER_BUDGET_BYTES {
+                bail!(
+                    "kernel-test group {} filter is {filter_bytes} bytes, over the \
+                     {CI_KERNEL_TEST_FILTER_BUDGET_BYTES}-byte kernel cmdline budget",
+                    spec.label
+                );
+            }
+        }
+        groups.push(CiKernelTestGroup {
+            // Index-prefixed: distinct labels (`drivers/fs` vs
+            // `drivers-fs`) can slugify identically, and artifact
+            // names must be unique per job.
+            slug: format!("{idx}-{}", ci_group_slug(&spec.label)),
+            label: spec.label,
+            subsystems: spec.include.join(","),
+            exclude: spec.exclude.join(","),
+        });
+    }
+    Ok(groups)
+}
+
+/// `cargo narf ci kernel-test-groups`: print the groups as one JSON
+/// array on stdout for the workflow matrix. An empty array is a
+/// real outcome (every affected tag is excluded from the primary
+/// jobs, e.g. a GPU-only change) and is printed as `[]`, never
+/// swallowed: the workflow summary names it as skipped, not passed.
+fn ci_kernel_test_groups_cmd(args: &KernelTestGroupsArgs) -> Result<()> {
+    let groups = ci_kernel_test_groups(
+        args.subsystems.as_deref(),
+        args.exclude_subsystem.as_deref(),
+    )?;
+    let json: Vec<serde_json::Value> = groups
+        .iter()
+        .map(|group| {
+            serde_json::json!({
+                "label": group.label,
+                "slug": group.slug,
+                "subsystems": group.subsystems,
+                "exclude": group.exclude,
+            })
+        })
+        .collect();
+    println!("{}", serde_json::Value::Array(json));
+    Ok(())
 }
 
 /// Test results recovered from a kernel-test boot that never printed
@@ -18318,6 +18572,20 @@ fn run_flat(cmd: Cmd) -> Result<()> {
         Cmd::Affected(args) => {
             let root = workspace_root()?;
             affected::affected_cmd(&args, &root)
+        }
+        Cmd::KernelTestGroups(args) => ci_kernel_test_groups_cmd(&args),
+        Cmd::BtrfsPostflight(args) => {
+            // Unlike the in-job postflight, a missing image here is
+            // an error, not a skip: the aggregate only invokes this
+            // when a group uploaded an image, so its absence means
+            // the artifact flow broke and must not read as a pass.
+            if !args.image.is_file() {
+                bail!(
+                    "btrfs postflight image not found at {}",
+                    args.image.display()
+                );
+            }
+            verify_btrfs_image(&args.image)
         }
         Cmd::Build(args) => {
             cargo_build(&args, &workspace_root()?)?;
