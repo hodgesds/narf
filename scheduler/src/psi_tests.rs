@@ -143,6 +143,9 @@ kernel_test_in!("scheduler/psi", smoke_psi_averages_match_linux);
 /// A task's memory and I/O stalls land in every group of its process, with
 /// the time they really lasted, and follow the process to a new group.
 fn smoke_psi_task_stalls_reach_groups() -> TestResult {
+    if !super::enabled() {
+        return TestResult::Skip("PSI accounting is switched off (psi=0)");
+    }
     const PID: u64 = 4_300_000_201;
     const MS: u64 = 1_000_000;
     let busy = |ms: u64| {

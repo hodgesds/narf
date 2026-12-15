@@ -69,6 +69,21 @@ impl Resource {
     }
 }
 
+/// The `psi=` boot parameter's value as `kstrtobool` reads it: `1`, `y`,
+/// `on` switch accounting on; `0`, `n`, `off` switch it off.
+pub fn parse_psi_param(value: &str) -> Option<bool> {
+    let lower = |b: u8| b.to_ascii_lowercase();
+    match value.as_bytes() {
+        [b'1', ..] => Some(true),
+        [b'0', ..] => Some(false),
+        [c, ..] if lower(*c) == b'y' => Some(true),
+        [c, ..] if lower(*c) == b'n' => Some(false),
+        [o, n, ..] if lower(*o) == b'o' && lower(*n) == b'n' => Some(true),
+        [o, f, ..] if lower(*o) == b'o' && lower(*f) == b'f' => Some(false),
+        _ => None,
+    }
+}
+
 /// The text of `/proc/pressure/<res>`: the system group's `some` and
 /// `full` lines (`psi_show`). The system is never CPU-full, so cpu's
 /// `full` line reads zero, as on Linux since 5.13.
@@ -259,6 +274,28 @@ fn smoke_pressure_files_shape() -> TestResult {
     TestResult::Pass
 }
 kernel_test_in!("filesystem/procfs", smoke_pressure_files_shape);
+
+// `psi=` reads like Linux's `kstrtobool`.
+fn smoke_pressure_psi_param() -> TestResult {
+    let cases = [
+        ("0", Some(false)),
+        ("1", Some(true)),
+        ("n", Some(false)),
+        ("Y", Some(true)),
+        ("off", Some(false)),
+        ("On", Some(true)),
+        ("o", None),
+        ("", None),
+        ("maybe", None),
+    ];
+    for (text, want) in cases {
+        if parse_psi_param(text) != want {
+            return TestResult::Fail("psi= parameter read differently from kstrtobool");
+        }
+    }
+    TestResult::Pass
+}
+kernel_test_in!("filesystem/procfs", smoke_pressure_psi_param);
 
 /// `/proc/pressure` resolves through the root as a directory and its
 /// three children resolve to files.

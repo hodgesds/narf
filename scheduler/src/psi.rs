@@ -66,9 +66,31 @@ use narf_lib::sync::{IrqSafeSpinLock, OnceLock};
 
 use crate::loadavg::{calc_load, calc_load_n, FIXED_1, FSHIFT};
 
-/// Whether PSI accounting is built in. Without it every group reads zero,
-/// as an idle Linux system does.
+/// Whether PSI accounting is built in (`CONFIG_PSI`). Without it every
+/// group reads zero, as an idle Linux system does.
 pub const ENABLED: bool = cfg!(feature = "psi");
+
+/// Whether accounting is switched on at run time (`psi_enable`): on unless
+/// the build sets `psi-default-disabled` (`CONFIG_PSI_DEFAULT_DISABLED`),
+/// and settable from the `psi=` boot parameter through [`set_enabled`].
+static RUNTIME: AtomicBool = AtomicBool::new(!cfg!(feature = "psi-default-disabled"));
+
+/// Whether stalls are being accounted: built in and not switched off.
+#[inline]
+pub fn enabled() -> bool {
+    ENABLED && RUNTIME.load(Ordering::Relaxed)
+}
+
+/// Switch accounting on or off (`psi=` on the kernel command line). Boot
+/// only, like Linux's `psi_enable`: it takes effect before [`start`] and is
+/// ignored after, since turning accounting off and on again over running
+/// tasks would leave their counts behind. While off every group reads zero
+/// and the cgroup pressure files are hidden, as with Linux's `psi=0`.
+pub fn set_enabled(on: bool) {
+    if ENABLED && !WORK_READY.load(Ordering::Acquire) {
+        RUNTIME.store(on, Ordering::Release);
+    }
+}
 
 /// A pressure file's resource.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
@@ -260,7 +282,7 @@ impl PsiGroup {
             }),
         });
         GROUPS.lock().push(Arc::downgrade(&group));
-        if ENABLED {
+        if enabled() {
             arm_averaging();
         }
         group
@@ -317,7 +339,10 @@ impl PsiGroup {
 
     /// The text of this group's `resource` pressure file (`psi_show`).
     pub fn render(&self, resource: Resource) -> String {
-        self.refresh();
+        let on = enabled();
+        if on {
+            self.refresh();
+        }
         let avgs = self.avgs.lock();
         let (some, full) = match resource {
             Resource::Cpu => (CPU_SOME, CPU_FULL),
@@ -326,7 +351,7 @@ impl PsiGroup {
         };
         let mut out = String::new();
         for (name, s) in [("some", some), ("full", full)] {
-            let zero = self.system && s == CPU_FULL;
+            let zero = !on || (self.system && s == CPU_FULL);
             let a = if zero { [0; 3] } else { avgs.avg[s] };
             let total_us = if zero { 0 } else { avgs.total[s] / 1_000 };
             let _ = writeln!(
@@ -342,6 +367,9 @@ impl PsiGroup {
 
     /// The stall total of `resource` (`full` or `some`), in µs.
     pub fn total_us(&self, resource: Resource, full: bool) -> u64 {
+        if !enabled() {
+            return 0;
+        }
         self.refresh();
         let s = match (resource, full) {
             (Resource::Cpu, false) => CPU_SOME,
@@ -454,10 +482,10 @@ static WORK_READY: AtomicBool = AtomicBool::new(false);
 /// Allow the averaging work to run: from boot once workqueues are up.
 /// Idempotent.
 pub fn start() {
-    if !ENABLED {
+    WORK_READY.store(true, Ordering::Release);
+    if !enabled() {
         return;
     }
-    WORK_READY.store(true, Ordering::Release);
     let _ = system_group();
     arm_averaging();
 }
@@ -572,7 +600,7 @@ impl PsiTask {
     }
 
     fn update(&self, cpu: Option<usize>, clear: u8, set: u8) {
-        if !ENABLED {
+        if !enabled() {
             return;
         }
         let now = narf_time::now_cycles();
@@ -586,7 +614,7 @@ impl PsiTask {
 
     /// The task came to `cpu` (`psi_task_switch`, next side).
     pub(crate) fn arrive(&self, cpu: usize) {
-        if !ENABLED {
+        if !enabled() {
             return;
         }
         let want = u32::from(ON_CPU) | ((cpu as u32) << 8);
@@ -599,7 +627,7 @@ impl PsiTask {
     /// The task left `cpu`; `runnable` says whether it would go on
     /// (`psi_task_switch`, prev side, and `psi_dequeue`).
     pub(crate) fn depart(&self, cpu: usize, runnable: bool) {
-        if !ENABLED {
+        if !enabled() {
             return;
         }
         let mut inner = self.inner.lock();
@@ -617,7 +645,7 @@ impl PsiTask {
 
     /// A wake made the task runnable, to run on `cpu` (`psi_enqueue`).
     pub(crate) fn wake(&self, cpu: usize) {
-        if !ENABLED {
+        if !enabled() {
             return;
         }
         let mut inner = self.inner.lock();
@@ -661,7 +689,7 @@ impl PsiTask {
     /// At an executor pick: learn the task's process, and follow a cgroup
     /// move published since the last pick.
     pub(crate) fn refresh_groups(&self, task: u64) {
-        if !ENABLED {
+        if !enabled() {
             return;
         }
         let generation = CHAIN_GEN.load(Ordering::Acquire);
@@ -741,7 +769,7 @@ impl PsiTask {
 /// The running task's state, with `f` run masked so the task cannot move
 /// between finding it and using it.
 fn with_current(f: impl FnOnce(&PsiTask)) {
-    if !ENABLED {
+    if !enabled() {
         return;
     }
     crate::cputime::with_current_task(|task| f(&task.psi));

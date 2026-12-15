@@ -22,6 +22,7 @@ use alloc::boxed::Box;
 use alloc::string::String;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
+use core::sync::atomic::Ordering;
 
 use narf_scheduler::psi::PsiGroup;
 pub use narf_scheduler::psi::Resource;
@@ -56,12 +57,43 @@ pub(super) fn publish(pid: u64, cg: Option<&Arc<super::Cgroup>>) {
             if c.is_root() {
                 break;
             }
-            groups.push(c.psi.clone());
+            // `cgroup.pressure` 0: this level is not accounted, though
+            // the levels around it still are (not hierarchical in Linux).
+            if c.psi_enabled.load(Ordering::Acquire) {
+                groups.push(c.psi.clone());
+            }
             cur = c.parent.as_ref();
         }
         groups
     });
     narf_scheduler::psi::set_process_groups(pid, groups);
+}
+
+/// Re-publish every process in `cg`'s subtree after its `cgroup.pressure`
+/// changed, so their stalls stop (or start) counting there
+/// (`psi_cgroup_restart`).
+pub(super) fn republish_subtree(cg: &Arc<super::Cgroup>) {
+    let members: Vec<(u64, Arc<super::Cgroup>)> = super::TASK_CGROUP
+        .lock()
+        .iter()
+        .map(|(pid, c)| (*pid, Arc::clone(c)))
+        .collect();
+    for (pid, member) in members {
+        let mut cur = Some(&member);
+        while let Some(c) = cur {
+            if Arc::ptr_eq(c, cg) {
+                publish(pid, Some(&member));
+                break;
+            }
+            cur = c.parent.as_ref();
+        }
+    }
+}
+
+/// Whether `cg`'s pressure files show: accounting is on, and this cgroup's
+/// `cgroup.pressure` is 1. Linux hides them otherwise.
+pub(super) fn files_visible(cg: &super::Cgroup) -> bool {
+    narf_scheduler::psi::enabled() && cg.psi_enabled.load(Ordering::Acquire)
 }
 
 /// Render a pressure file's content for a cgroup.
@@ -89,6 +121,9 @@ pub fn file_names() -> &'static [&'static str] {
 /// live somewhere that outlives this handle. It shares the cgroup's
 /// `file_owners` map, keyed by this file's own inode.
 pub fn pressure_file(name: &str, cg: &Arc<super::Cgroup>) -> Option<Arc<dyn FileOps>> {
+    if !files_visible(cg) {
+        return None;
+    }
     let (resource, stable_name) = match name {
         "cpu.pressure" => (Resource::Cpu, "cpu.pressure"),
         "memory.pressure" => (Resource::Memory, "memory.pressure"),

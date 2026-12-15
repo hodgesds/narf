@@ -554,6 +554,9 @@ kernel_test_in!("filesystem/cgroupfs", smoke_cgroup_base_cpu_stat);
 
 #[cfg(feature = "cgroup-psi")]
 fn smoke_cgroup_pressure_toggle() -> TestResult {
+    if !narf_scheduler::psi::enabled() {
+        return TestResult::Skip("PSI accounting is switched off (psi=0)");
+    }
     let root = root_dir();
     let name = "t_press";
     let child = match poll_once(root.mkdir(name)) {
@@ -851,6 +854,9 @@ kernel_test_in!("filesystem/cgroupfs", smoke_cgroup_misc);
 
 #[cfg(feature = "cgroup-psi")]
 fn smoke_cgroup_psi() -> TestResult {
+    if !narf_scheduler::psi::enabled() {
+        return TestResult::Skip("PSI accounting is switched off (psi=0)");
+    }
     let root = root_dir();
     let cg = match poll_once(root.mkdir("t_psi")) {
         Some(Ok(c)) => c,
@@ -2418,6 +2424,9 @@ kernel_test_in!(
 // v2 wire format userspace parsers expect.
 #[cfg(feature = "cgroup-psi")]
 fn smoke_cgroup_psi_shape_all_axes() -> TestResult {
+    if !narf_scheduler::psi::enabled() {
+        return TestResult::Skip("PSI accounting is switched off (psi=0)");
+    }
     let root = root_dir();
     let cg = match poll_once(root.mkdir("t_psi_shape")) {
         Some(Ok(c)) => c,
@@ -2465,6 +2474,9 @@ fn psi_total(body: &str, tag: &str) -> Option<u64> {
 /// that cgroup's and its parent's `memory.pressure`, and not in a sibling's.
 #[cfg(feature = "cgroup-psi")]
 fn smoke_cgroup_psi_member_stall_counts() -> TestResult {
+    if !narf_scheduler::psi::enabled() {
+        return TestResult::Skip("PSI accounting is switched off (psi=0)");
+    }
     use crate::cgroupfs::attach_by_path;
     use narf_scheduler::psi::{set_process_groups, PsiTask};
     let root = root_dir();
@@ -2520,6 +2532,68 @@ fn smoke_cgroup_psi_member_stall_counts() -> TestResult {
 }
 #[cfg(feature = "cgroup-psi")]
 kernel_test_in!("filesystem/cgroupfs", smoke_cgroup_psi_member_stall_counts);
+
+/// `cgroup.pressure` 0 hides a cgroup's pressure files and stops counting
+/// its members' stalls there, while its parent still counts them; 1 brings
+/// the files back.
+#[cfg(feature = "cgroup-psi")]
+fn smoke_cgroup_pressure_off_stops_accounting() -> TestResult {
+    if !narf_scheduler::psi::enabled() {
+        return TestResult::Skip("PSI accounting is switched off (psi=0)");
+    }
+    use crate::cgroupfs::attach_by_path;
+    use narf_scheduler::psi::{set_process_groups, PsiTask};
+    let root = root_dir();
+    let Some(Ok(parent)) = poll_once(root.mkdir("t_psi_off_p")) else {
+        return TestResult::Fail("mkdir t_psi_off_p failed");
+    };
+    let Some(Ok(child)) = poll_once(parent.mkdir("t_psi_off_c")) else {
+        let _ = poll_once(root.rmdir("t_psi_off_p"));
+        return TestResult::Fail("mkdir t_psi_off_c failed");
+    };
+    let pid: u64 = 3_300_000_091;
+    let placed = attach_by_path("/t_psi_off_p/t_psi_off_c", pid).is_ok();
+    let off = write_attr(&child, "cgroup.pressure", b"0").is_ok();
+    let hidden = child.lookup("memory.pressure").is_none()
+        && !enumerate_has(&child, "memory.pressure", FileType::File);
+
+    let task = PsiTask::new();
+    task.__test_bind(pid);
+    task.__test_arrive(0);
+    task.__test_memstall(true);
+    let end = narf_time::monotonic_ns() + 20_000_000;
+    while narf_time::monotonic_ns() < end {
+        core::hint::spin_loop();
+    }
+    task.__test_memstall(false);
+
+    let on = write_attr(&child, "cgroup.pressure", b"1").is_ok();
+    let mem = |d: &Arc<dyn DirOps>| read_attr(d, "memory.pressure").unwrap_or_default();
+    let (c, p) = (mem(&child), mem(&parent));
+    task.__test_exit();
+    task_exited(pid);
+    set_process_groups(pid, None);
+    let _ = poll_once(parent.rmdir("t_psi_off_c"));
+    let _ = poll_once(root.rmdir("t_psi_off_p"));
+
+    let parent_total = psi_total(&p, "some").unwrap_or(0);
+    if !placed || !off || !on {
+        TestResult::Fail("setting up the cgroup.pressure toggle failed")
+    } else if !hidden {
+        TestResult::Fail("cgroup.pressure 0 left memory.pressure visible")
+    } else if psi_total(&c, "some") != Some(0) {
+        TestResult::Fail("a stall counted in a cgroup with cgroup.pressure 0")
+    } else if !(15_000..=200_000).contains(&parent_total) {
+        TestResult::Fail("the parent stopped counting under a child's cgroup.pressure 0")
+    } else {
+        TestResult::Pass
+    }
+}
+#[cfg(feature = "cgroup-psi")]
+kernel_test_in!(
+    "filesystem/cgroupfs",
+    smoke_cgroup_pressure_off_stops_accounting
+);
 
 // ── core: cgroup.type default + domain→threaded transition ──────────
 //

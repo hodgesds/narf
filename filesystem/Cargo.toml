@@ -67,6 +67,8 @@ cgroup-cpu    = ["cgroup", "narf-scheduler/cgroup"]
 cgroup-cpuset = ["cgroup", "narf-scheduler/cgroup"]
 cgroup-io     = ["cgroup", "narf-block/cgroup"]
 cgroup-psi    = ["cgroup", "narf-scheduler/psi"]
+# PSI built in but off until `psi=1` (CONFIG_PSI_DEFAULT_DISABLED).
+cgroup-psi-default-disabled = ["cgroup-psi", "narf-scheduler/psi-default-disabled"]
 cgroup-hugetlb = ["cgroup", "narf-memory/cgroup"]
 
 # Everything.

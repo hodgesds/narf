@@ -1475,6 +1475,18 @@ impl CoreFile {
     }
 }
 
+/// Whether core file `f` shows. `cgroup.pressure` hides while PSI
+/// accounting is switched off (`psi=0`), as Linux's `cgroup_psi_enabled()`
+/// hides it.
+fn core_file_shown(f: CoreFile) -> bool {
+    #[cfg(feature = "cgroup-psi")]
+    if f == CoreFile::Pressure {
+        return narf_scheduler::psi::enabled();
+    }
+    let _ = f;
+    true
+}
+
 /// Core files present in a cgroup. The root omits the per-cgroup
 /// affordances (`type`, `events`, `freeze`, `kill`) that v2 only
 /// defines for non-root cgroups.
@@ -1705,7 +1717,9 @@ fn store_core(cg: &Arc<Cgroup>, f: CoreFile, buf: &[u8]) -> Result<usize, FsErro
                 "1" => true,
                 _ => return Err(FsError::InvalidData),
             };
-            cg.psi_enabled.store(want, Ordering::Release);
+            if cg.psi_enabled.swap(want, Ordering::AcqRel) != want {
+                psi::republish_subtree(cg);
+            }
             Ok(buf.len())
         }
         CoreFile::Controllers
@@ -2298,7 +2312,7 @@ impl DirOps for CgroupDir {
 
     fn lookup(&self, name: &str) -> Option<Arc<dyn FileOps>> {
         if let Some(f) = CoreFile::from_name(name) {
-            if core_files_for(&self.cg).contains(&f) {
+            if core_files_for(&self.cg).contains(&f) && core_file_shown(f) {
                 return Some(CgroupAttrFile::open(self.cg.clone(), FileKind::Core(f)));
             }
             return None;
@@ -2339,7 +2353,9 @@ impl DirOps for CgroupDir {
     fn enumerate(&self, cursor: usize, max: usize) -> Vec<(String, FileType)> {
         let mut out: Vec<(String, FileType)> = Vec::new();
         for f in core_files_for(&self.cg) {
-            out.push((f.file_name().to_string(), FileType::File));
+            if core_file_shown(*f) {
+                out.push((f.file_name().to_string(), FileType::File));
+            }
         }
         let states = snapshot_ctrl_states(&self.cg);
         for (_, state) in &states {
@@ -2354,8 +2370,10 @@ impl DirOps for CgroupDir {
             out.push(("cpu.stat".to_string(), FileType::File));
         }
         #[cfg(feature = "cgroup-psi")]
-        for f in psi::file_names() {
-            out.push((f.to_string(), FileType::File));
+        if psi::files_visible(&self.cg) {
+            for f in psi::file_names() {
+                out.push((f.to_string(), FileType::File));
+            }
         }
         for name in self.cg.children.lock().keys() {
             out.push((name.clone(), FileType::Dir));

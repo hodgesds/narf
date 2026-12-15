@@ -56,7 +56,11 @@ cgroup = ["narf-memory/cgroup"]
 # Pressure stall information (Linux CONFIG_PSI): per-task stall state on
 # every wake, dispatch and departure, combined into the system's and each
 # cgroup's /proc/pressure and *.pressure figures. Off: they read zero.
+# `psi=0` / `psi=1` on the kernel command line switches it at boot.
 psi = ["cgroup"]
+# Build PSI in but leave it off unless the command line says `psi=1`
+# (Linux CONFIG_PSI_DEFAULT_DISABLED).
+psi-default-disabled = ["psi"]
 
 [lints]
 workspace = true
