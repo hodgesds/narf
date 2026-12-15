@@ -969,6 +969,7 @@ impl PumpCore {
                     Channel::BrEdr(brch)
                         if !le
                             && brch.psm == psm
+                            && brch.is_open()
                             && matches!(brch.service, ChannelService::Generic { .. }) =>
                     {
                         (true, brch.local_cid, brch.peer_cid)
@@ -998,6 +999,7 @@ impl PumpCore {
                     Channel::Le(lech) => le && lech.le_psm == psm,
                     Channel::BrEdr(brch) => {
                         !le && brch.psm == psm
+                            && brch.is_open()
                             && matches!(brch.service, ChannelService::Generic { .. })
                     }
                 };
@@ -1055,6 +1057,10 @@ impl PumpCore {
             }
             Channel::BrEdr(ch) => match &ch.service {
                 ChannelService::Generic { .. } => {
+                    // The peer's configured MTU bounds one SDU (§5.1).
+                    if payload.len() > ch.peer_mtu as usize {
+                        return Err(BtSendError::TooBig);
+                    }
                     let peer_cid = ch.peer_cid;
                     self.queue_frame(handle, le, &BFrame::new(peer_cid, payload.to_vec()));
                 }
@@ -1110,7 +1116,10 @@ impl PumpCore {
         };
         self.connections[conn_idx].channels.remove(pos);
         self.release_claims(handle, local_cid);
-        let cmd = l2cap::build_disconnection_request(0, peer_cid, local_cid);
+        // Identifier 0 is illegal on every signalling channel (§4);
+        // peers drop such a command, so the request needs a real one.
+        let ident = self.next_signal_ident();
+        let cmd = l2cap::build_disconnection_request(ident, peer_cid, local_cid);
         let mut payload = Vec::new();
         cmd.encode(&mut payload);
         let cid = if le {
@@ -1604,12 +1613,20 @@ impl PumpCore {
                     if ch.psm == l2cap::PSM_RFCOMM
                         && matches!(ch.service, ChannelService::Rfcomm(_)) =>
                 {
-                    Some((ch.local_cid, ch.peer_cid))
+                    Some((ch.local_cid, ch.peer_cid, ch.is_open()))
                 }
                 _ => None,
             });
         match mux {
-            Some((local_cid, peer_cid)) => {
+            Some((local_cid, peer_cid, false)) => {
+                // The mux is still configuring: the SABM waits for it
+                // to open (`bredr_channel_progress`).
+                let rec = &mut self.outbound[pos];
+                rec.local_cid = local_cid;
+                rec.peer_cid = peer_cid;
+                rec.state = OutboundState::Configuring;
+            }
+            Some((local_cid, peer_cid, true)) => {
                 // Initiator SABM on DLCI 0 (C/R=1, TS 07.10 §5.1.1).
                 let frame = crate::rfcomm::Frame::sabm(0, true);
                 self.queue_frame(handle, le, &BFrame::new(peer_cid, frame.encode()));
@@ -1717,7 +1734,8 @@ impl PumpCore {
             self.release_claims(handle, local_cid);
             if peer_cid != 0 {
                 if let Some(le) = le {
-                    let cmd = l2cap::build_disconnection_request(0, peer_cid, local_cid);
+                    let ident = self.next_signal_ident();
+                    let cmd = l2cap::build_disconnection_request(ident, peer_cid, local_cid);
                     let mut payload = Vec::new();
                     cmd.encode(&mut payload);
                     self.queue_frame(handle, le, &BFrame::new(CID_SIGNALLING, payload));
@@ -1849,9 +1867,10 @@ impl PumpCore {
                         ServerKind::Generic,
                     )));
                 // Configuration follows the connection (§4.4): the
-                // channel opens once the peer accepts it.
-                let ident2 = self.next_signal_ident();
-                let cmd = l2cap::build_configure_request(ident2, dest_cid, false, &[]);
+                // channel opens once both sides' requests are
+                // accepted (see `bredr_channel_progress`).
+                let cmd = self.bredr_config_request(conn_idx, local_cid);
+                let ident2 = cmd.identifier;
                 let mut payload = Vec::new();
                 cmd.encode(&mut payload);
                 self.queue_frame(handle, le, &BFrame::new(CID_SIGNALLING, payload));
@@ -1869,13 +1888,18 @@ impl PumpCore {
                         l2cap::PSM_RFCOMM,
                         ServerKind::Rfcomm,
                     )));
-                // The mux is open: SABM on DLCI 0 (initiator,
-                // C/R=1) starts the RFCOMM session.
-                let frame = crate::rfcomm::Frame::sabm(0, true);
-                self.queue_frame(handle, le, &BFrame::new(dest_cid, frame.encode()));
+                // The mux channel configures like any other (§4.4);
+                // the SABM on DLCI 0 waits until it is open, since
+                // peers drop data on a channel still configuring.
+                let cmd = self.bredr_config_request(conn_idx, local_cid);
+                let ident2 = cmd.identifier;
+                let mut payload = Vec::new();
+                cmd.encode(&mut payload);
+                self.queue_frame(handle, le, &BFrame::new(CID_SIGNALLING, payload));
                 let rec = &mut self.outbound[pos];
                 rec.peer_cid = dest_cid;
-                rec.state = OutboundState::MuxSabmSent;
+                rec.ident2 = ident2;
+                rec.state = OutboundState::Configuring;
             }
             OutboundKind::LeCoc { .. } => {
                 self.outbound[pos].state = OutboundState::Failed;
@@ -1883,51 +1907,209 @@ impl PumpCore {
         }
     }
 
-    /// Answer one BR/EDR Configure Response (§4.5) to our
-    /// Configure Request: success opens the channel (claimed for
-    /// the connecting socket); a refusal tears the channel down
-    /// and reports the peer's result code.
+    /// Build our Configure Request for the BR/EDR channel
+    /// `local_cid` (advertising [`l2cap::BREDR_LOCAL_MTU`]) and record
+    /// its identifier on the channel. The caller sends it.
+    fn bredr_config_request(
+        &mut self,
+        conn_idx: usize,
+        local_cid: u16,
+    ) -> l2cap::SignallingCommand {
+        let ident = self.next_signal_ident();
+        let mut peer_cid = 0;
+        if let Some(pos) = self.connections[conn_idx].channel_pos(local_cid) {
+            if let Channel::BrEdr(ch) = &mut self.connections[conn_idx].channels[pos] {
+                ch.out_ident = Some(ident);
+                peer_cid = ch.peer_cid;
+            }
+        }
+        l2cap::build_configure_request(
+            ident,
+            peer_cid,
+            false,
+            &l2cap::config_option_mtu(l2cap::BREDR_LOCAL_MTU),
+        )
+    }
+
+    /// Answer one BR/EDR Configure Response (§4.5) to our Configure
+    /// Request, matched by identifier. Success configures our
+    /// receive direction; once the peer's request was accepted too
+    /// the channel opens. A refusal tears the channel down (an
+    /// outbound open reports the peer's result code).
     fn answer_bredr_config_response(&mut self, conn_idx: usize, cmd: &l2cap::SignallingCommand) {
         let handle = self.connections[conn_idx].handle;
-        let Some(pos) = self.outbound.iter().position(|o| {
-            o.handle == handle
-                && o.ident2 == cmd.identifier
-                && o.state == OutboundState::Configuring
-                && matches!(o.kind, OutboundKind::BrEdr { .. })
+        let Some(ch_pos) = self.connections[conn_idx].channels.iter().position(|c| {
+            matches!(c, Channel::BrEdr(ch) if ch.out_ident == Some(cmd.identifier) && !ch.out_done)
         }) else {
             return;
         };
-        // §4.5 response: Source_CID(2) Flags(2) Result(2). The
-        // source is the CID the request named — the peer's CID.
-        let (source_cid, result) = if cmd.data.len() >= 6 {
+        let local_cid = self.connections[conn_idx].channels[ch_pos].local_cid();
+        // §4.5 response: Source_CID(2) Flags(2) Result(2). Source
+        // is the requester's endpoint, i.e. our local CID.
+        let (source_cid, flags, result) = if cmd.data.len() >= 6 {
             (
                 u16::from_le_bytes([cmd.data[0], cmd.data[1]]),
+                u16::from_le_bytes([cmd.data[2], cmd.data[3]]),
                 u16::from_le_bytes([cmd.data[4], cmd.data[5]]),
             )
         } else {
-            self.fail_outbound_open(pos, OutboundState::Failed);
-            return;
+            (0, 0, l2cap::CONFIG_RESULT_REJECTED)
         };
-        let (local_cid, peer_cid) = {
-            let rec = &self.outbound[pos];
-            (rec.local_cid, rec.peer_cid)
+        let result = if source_cid != local_cid {
+            l2cap::CONFIG_RESULT_REJECTED
+        } else {
+            result
         };
-        if source_cid != peer_cid {
-            self.fail_outbound_open(pos, OutboundState::Failed);
+        if result == l2cap::CONFIG_RESULT_PENDING || (result == 0 && flags & 1 != 0) {
+            // Pending, or a continuation: the final response follows.
             return;
         }
-        if result != 0 {
-            self.fail_outbound_open(pos, OutboundState::Refused(result));
-            return;
-        }
-        if let Some(ch_pos) = self.connections[conn_idx].channel_pos(local_cid) {
+        if result == l2cap::CONFIG_RESULT_SUCCESS {
             if let Channel::BrEdr(ch) = &mut self.connections[conn_idx].channels[ch_pos] {
-                ch.configured = true;
+                ch.out_ident = None;
+                ch.out_done = true;
+            }
+            self.bredr_channel_progress(conn_idx, local_cid);
+            return;
+        }
+        let waiting: Vec<usize> = self
+            .outbound
+            .iter()
+            .enumerate()
+            .filter(|(_, o)| {
+                o.handle == handle
+                    && o.local_cid == local_cid
+                    && o.state == OutboundState::Configuring
+            })
+            .map(|(i, _)| i)
+            .collect();
+        if let Some((&first, rest)) = waiting.split_first() {
+            // The first failure closes the channel; opens sharing it
+            // (an RFCOMM mux) fail with the same result.
+            self.fail_outbound_open(first, OutboundState::Refused(result));
+            for &pos in rest {
+                self.outbound[pos].state = OutboundState::Refused(result);
+            }
+        } else {
+            // An inbound channel whose configuration the peer will
+            // not accept cannot carry data: close it.
+            let _ = self.disconnect_channel(handle, local_cid);
+        }
+    }
+
+    /// Answer one peer Configure Request (§4.4) for our channel
+    /// `dest_cid`: evaluate its options (Basic mode, MTU), learn the
+    /// peer's MTU on success, and progress the channel toward open.
+    fn answer_bredr_config_request(
+        &mut self,
+        conn_idx: usize,
+        cmd: &l2cap::SignallingCommand,
+        out: &mut Vec<u8>,
+    ) {
+        let (dest_cid, flags) = Self::parse_cid_pair(&cmd.data);
+        let Some(pos) = self.connections[conn_idx].channel_pos(dest_cid) else {
+            // Command Reject, reason 0x0002 (invalid CID in request):
+            // data = local CID, remote CID as the request named them.
+            let mut data = Vec::with_capacity(6);
+            data.extend_from_slice(&0x0002u16.to_le_bytes());
+            data.extend_from_slice(&dest_cid.to_le_bytes());
+            data.extend_from_slice(&0u16.to_le_bytes());
+            l2cap::SignallingCommand {
+                code: SignallingCode::CommandReject as u8,
+                identifier: cmd.identifier,
+                data,
+            }
+            .encode(out);
+            return;
+        };
+        let Channel::BrEdr(ch) = &mut self.connections[conn_idx].channels[pos] else {
+            return;
+        };
+        let peer_cid = ch.peer_cid;
+        let continuation = flags & 1 != 0;
+        let verdict = l2cap::evaluate_config_request(cmd.data.get(4..).unwrap_or(&[]));
+        if verdict.result == l2cap::CONFIG_RESULT_SUCCESS && !continuation {
+            if let Some(mtu) = verdict.peer_mtu {
+                ch.peer_mtu = mtu;
+            }
+            ch.configured = true;
+        }
+        // The response's Source CID names the requester's endpoint:
+        // the peer's CID for this channel.
+        l2cap::build_configure_response(
+            cmd.identifier,
+            peer_cid,
+            continuation && verdict.result == l2cap::CONFIG_RESULT_SUCCESS,
+            verdict.result,
+            &verdict.options,
+        )
+        .encode(out);
+        // Flush the answers so far before the channel progresses: an
+        // RFCOMM SABM sent ahead of this response would reach a peer
+        // whose channel is still configuring, and be dropped.
+        let handle = self.connections[conn_idx].handle;
+        let le = self.connections[conn_idx].le;
+        let answers = core::mem::take(out);
+        self.queue_frame(handle, le, &BFrame::new(CID_SIGNALLING, answers));
+        self.bredr_channel_progress(conn_idx, dest_cid);
+    }
+
+    /// A BR/EDR channel's configuration moved: once both directions
+    /// are configured the channel is open. An outbound plain open is
+    /// claimed for its connecting socket; an outbound RFCOMM mux
+    /// starts its session with SABM on DLCI 0; an inbound Generic
+    /// channel wakes listeners parked in accept.
+    fn bredr_channel_progress(&mut self, conn_idx: usize, local_cid: u16) {
+        let handle = self.connections[conn_idx].handle;
+        let le = self.connections[conn_idx].le;
+        let Some(ch_pos) = self.connections[conn_idx].channel_pos(local_cid) else {
+            return;
+        };
+        let (open, generic, peer_cid) = match &self.connections[conn_idx].channels[ch_pos] {
+            Channel::BrEdr(ch) => (
+                ch.is_open(),
+                matches!(ch.service, ChannelService::Generic { .. }),
+                ch.peer_cid,
+            ),
+            Channel::Le(_) => return,
+        };
+        if !open {
+            return;
+        }
+        let waiting: Vec<usize> = self
+            .outbound
+            .iter()
+            .enumerate()
+            .filter(|(_, o)| {
+                o.handle == handle
+                    && o.local_cid == local_cid
+                    && o.state == OutboundState::Configuring
+            })
+            .map(|(i, _)| i)
+            .collect();
+        if waiting.is_empty() {
+            if generic {
+                narf_filesystem::bluetooth::publish_bt_channel_event();
+            }
+            return;
+        }
+        for pos in waiting {
+            match self.outbound[pos].kind {
+                OutboundKind::BrEdr { .. } => {
+                    self.claimed.push((handle, local_cid, 0));
+                    self.outbound[pos].state = OutboundState::Open;
+                    narf_filesystem::bluetooth::publish_bt_channel_event();
+                }
+                OutboundKind::Rfcomm { .. } => {
+                    // The mux is open: SABM on DLCI 0 (initiator,
+                    // C/R=1) starts the RFCOMM session.
+                    let frame = crate::rfcomm::Frame::sabm(0, true);
+                    self.queue_frame(handle, le, &BFrame::new(peer_cid, frame.encode()));
+                    self.outbound[pos].state = OutboundState::MuxSabmSent;
+                }
+                OutboundKind::LeCoc { .. } => {}
             }
         }
-        self.claimed.push((handle, local_cid, 0));
-        self.outbound[pos].state = OutboundState::Open;
-        narf_filesystem::bluetooth::publish_bt_channel_event();
     }
 
     /// Drive one intercepted RFCOMM UA/DM (#1532): the peer's
@@ -5453,8 +5635,10 @@ impl PumpCore {
             Channel::BrEdr(ch) if matches!(ch.service, ChannelService::Sdp)
         );
         if is_sdp {
+            // Replies go to the peer's endpoint: `frame.cid` is ours.
+            let peer_cid = self.connections[conn_idx].channels[pos].peer_cid();
             let rsp = self.sdp.handle(&frame.payload);
-            self.queue_frame(handle, le, &BFrame::new(frame.cid, rsp));
+            self.queue_frame(handle, le, &BFrame::new(peer_cid, rsp));
             return;
         }
         let mut responses: Vec<crate::rfcomm::Frame> = Vec::new();
@@ -5546,11 +5730,13 @@ impl PumpCore {
             self.stats.frames_dropped_no_credit += 1;
         }
         if top_up > 0 && !drop_channel {
-            // Flow Control Credit: identifier 0 (no response is
-            // defined for this command); CID is our local CID, the
-            // channel the peer may now send to. Suppressed when the
-            // channel is being dropped below.
-            let cmd = l2cap::build_le_flow_control_credit(0, frame.cid, top_up);
+            // Flow Control Credit: no response is defined for this
+            // command, but identifier 0 is still illegal (§4) and
+            // peers drop it. CID is our local CID, the channel the
+            // peer may now send to. Suppressed when the channel is
+            // being dropped below.
+            let ident = self.next_signal_ident();
+            let cmd = l2cap::build_le_flow_control_credit(ident, frame.cid, top_up);
             let mut payload = Vec::new();
             cmd.encode(&mut payload);
             self.queue_frame(handle, le, &BFrame::new(CID_LE_SIGNALLING, payload));
@@ -5564,13 +5750,22 @@ impl PumpCore {
             self.release_claims(handle, local_cid);
             // Disconnection Request: Dest = the peer's CID for the
             // channel, Source = our local CID.
-            let cmd = l2cap::build_disconnection_request(0, peer_cid, local_cid);
+            let ident = self.next_signal_ident();
+            let cmd = l2cap::build_disconnection_request(ident, peer_cid, local_cid);
             let mut payload = Vec::new();
             cmd.encode(&mut payload);
             self.queue_frame(handle, le, &BFrame::new(CID_LE_SIGNALLING, payload));
         }
-        for rsp in responses {
-            self.queue_frame(handle, le, &BFrame::new(frame.cid, rsp.encode()));
+        if !responses.is_empty() {
+            // RFCOMM answers go to the peer's endpoint, not ours.
+            let peer_cid = self.connections[conn_idx]
+                .channel_pos(frame.cid)
+                .map(|p| self.connections[conn_idx].channels[p].peer_cid());
+            if let Some(peer_cid) = peer_cid {
+                for rsp in responses {
+                    self.queue_frame(handle, le, &BFrame::new(peer_cid, rsp.encode()));
+                }
+            }
         }
         // Intercepted RFCOMM answers to our SABM (#1532): drive the
         // outbound state machine now that the session borrow ended.
@@ -6005,10 +6200,11 @@ impl PumpCore {
 
     /// BR/EDR signalling answers (Vol 3 Part A §4). Connection
     /// Requests are answered from the server registry (SDP on PSM
-    /// 0x0001, RFCOMM on PSM 0x0003, refused otherwise); Echo and
-    /// Information are answered from the fixed-channel set this pump
-    /// actually serves; Configure / Disconnection are answered so
-    /// peers do not wedge.
+    /// 0x0001, RFCOMM on PSM 0x0003, refused otherwise) and followed
+    /// by our own Configure Request; Echo and Information are
+    /// answered from the fixed-channel set this pump actually serves;
+    /// a peer Configure Request is evaluated (Basic mode, MTU) and
+    /// Disconnection is answered so peers do not wedge.
     fn answer_bredr_signalling(
         &mut self,
         conn_idx: usize,
@@ -6095,11 +6291,6 @@ impl PumpCore {
                             self.connections[conn_idx].channels.push(Channel::BrEdr(
                                 BrEdrChannel::new(local_cid, source_cid, psm, kind),
                             ));
-                            // A Generic channel is socket-claimable:
-                            // wake a listener parked in accept.
-                            if kind == ServerKind::Generic {
-                                narf_filesystem::bluetooth::publish_bt_channel_event();
-                            }
                             l2cap::build_connection_response(
                                 cmd.identifier,
                                 local_cid,
@@ -6108,6 +6299,18 @@ impl PumpCore {
                                 l2cap::CONN_STATUS_NO_INFORMATION,
                             )
                             .encode(out);
+                            // Both sides configure (§4.4): our own
+                            // request follows the response, in its
+                            // own C-frame. A Generic channel wakes
+                            // accept once it is open.
+                            let handle = self.connections[conn_idx].handle;
+                            let le = self.connections[conn_idx].le;
+                            let answers = core::mem::take(out);
+                            self.queue_frame(handle, le, &BFrame::new(CID_SIGNALLING, answers));
+                            let mut req = Vec::new();
+                            self.bredr_config_request(conn_idx, local_cid)
+                                .encode(&mut req);
+                            self.queue_frame(handle, le, &BFrame::new(CID_SIGNALLING, req));
                         }
                         _ => {
                             l2cap::build_connection_response(
@@ -6154,29 +6357,7 @@ impl PumpCore {
                 }
             }
             Some(SignallingCode::ConfigureRequest) => {
-                // §4.5 response: Source_CID(2) Flags(2) Result(2)
-                // options(0). Accept with no options; record the
-                // configuration on the channel when it is ours.
-                let dest_cid = if cmd.data.len() >= 2 {
-                    u16::from_le_bytes([cmd.data[0], cmd.data[1]])
-                } else {
-                    0
-                };
-                if let Some(pos) = self.connections[conn_idx].channel_pos(dest_cid) {
-                    if let Channel::BrEdr(ch) = &mut self.connections[conn_idx].channels[pos] {
-                        ch.configured = true;
-                    }
-                }
-                let mut data = Vec::with_capacity(6);
-                data.extend_from_slice(&dest_cid.to_le_bytes());
-                data.extend_from_slice(&0u16.to_le_bytes());
-                data.extend_from_slice(&0u16.to_le_bytes());
-                l2cap::SignallingCommand {
-                    code: SignallingCode::ConfigureResponse as u8,
-                    identifier: cmd.identifier,
-                    data,
-                }
-                .encode(out);
+                self.answer_bredr_config_request(conn_idx, cmd, out);
             }
             Some(SignallingCode::DisconnectionRequest) => {
                 let (dest, _source) = Self::parse_cid_pair(&cmd.data);
@@ -8186,6 +8367,69 @@ mod tests {
             data: frame.encode(),
         }
         .encode()
+    }
+
+    /// One signalling command with `code`, a legal (non-zero)
+    /// identifier (§4), and `rest` = length + data.
+    fn is_signal(payload: &[u8], code: u8, rest: &[u8]) -> bool {
+        payload.len() == 2 + rest.len()
+            && payload[0] == code
+            && payload[1] != 0
+            && &payload[2..] == rest
+    }
+
+    /// Every BR/EDR signalling command the pump sent on `handle`, in
+    /// order (a C-frame may pack several).
+    fn sent_bredr_signalling(
+        fake: &ScriptedTransport,
+        handle: u16,
+    ) -> Vec<l2cap::SignallingCommand> {
+        fake.sent_acl_frames()
+            .iter()
+            .filter(|(h, f)| *h == handle && f.cid == CID_SIGNALLING)
+            .flat_map(|(_, f)| l2cap::iter_signalling(&f.payload).collect::<Vec<_>>())
+            .collect()
+    }
+
+    /// The last Configure Request the pump sent for the peer CID
+    /// `peer_cid` on `handle`.
+    fn our_config_request(
+        fake: &ScriptedTransport,
+        handle: u16,
+        peer_cid: u16,
+    ) -> Option<l2cap::SignallingCommand> {
+        sent_bredr_signalling(fake, handle)
+            .into_iter()
+            .rev()
+            .find(|c| {
+                c.code == l2cap::SignallingCode::ConfigureRequest as u8
+                    && c.data.get(0..2) == Some(&peer_cid.to_le_bytes()[..])
+            })
+    }
+
+    /// Finish BR/EDR configuration as a well-behaved peer (§4.4):
+    /// accept the pump's Configure Request for (`local_cid`,
+    /// `peer_cid`) — Source CID = the requester's, i.e. `local_cid`
+    /// — and send our own request with MTU `peer_mtu`. Returns false
+    /// when the pump never sent its request.
+    fn peer_configure_bredr(
+        fake: &ScriptedTransport,
+        handle: u16,
+        local_cid: u16,
+        peer_cid: u16,
+        peer_mtu: u16,
+    ) -> bool {
+        let Some(req) = our_config_request(fake, handle, peer_cid) else {
+            return false;
+        };
+        let mut payload = Vec::new();
+        l2cap::build_configure_response(req.identifier, local_cid, false, 0, &[])
+            .encode(&mut payload);
+        l2cap::build_configure_request(0x7E, local_cid, false, &l2cap::config_option_mtu(peer_mtu))
+            .encode(&mut payload);
+        fake.enqueue_acl(acl_packet(handle, &BFrame::new(CID_SIGNALLING, payload)));
+        let _ = pump_once(0);
+        true
     }
 
     /// The #822 conversation at the HCI seam: bring-up command order,
@@ -10237,7 +10481,7 @@ mod tests {
         let frames = fake.sent_acl_frames();
         let credit_ok = frames.iter().any(|(_, f)| {
             f.cid == CID_LE_SIGNALLING
-                && f.payload == alloc::vec![0x16, 0x00, 0x04, 0x00, 0x40, 0x00, 0x0C, 0x00]
+                && is_signal(&f.payload, 0x16, &[0x04, 0x00, 0x40, 0x00, 0x0C, 0x00])
         });
         if !credit_ok {
             reset_all();
@@ -10397,7 +10641,7 @@ mod tests {
         let frames = fake.sent_acl_frames();
         let disc_ok = frames.iter().any(|(_, f)| {
             f.cid == CID_LE_SIGNALLING
-                && f.payload == alloc::vec![0x06, 0x00, 0x04, 0x00, 0x41, 0x00, 0x40, 0x00]
+                && is_signal(&f.payload, 0x06, &[0x04, 0x00, 0x41, 0x00, 0x40, 0x00])
         });
         if !disc_ok {
             reset_all();
@@ -10542,7 +10786,7 @@ mod tests {
         let frames = fake.sent_acl_frames();
         let disc_ok = frames.iter().any(|(_, f)| {
             f.cid == CID_LE_SIGNALLING
-                && f.payload == alloc::vec![0x06, 0x00, 0x04, 0x00, 0x41, 0x00, 0x40, 0x00]
+                && is_signal(&f.payload, 0x06, &[0x04, 0x00, 0x41, 0x00, 0x40, 0x00])
         });
         if !disc_ok {
             reset_all();
@@ -10848,8 +11092,9 @@ mod tests {
         fake.enqueue_acl(acl_packet(handle, &BFrame::new(CID_SIGNALLING, payload)));
         let _ = pump_once(0);
         // Exact Configure Request bytes: code 0x04, id 0x02, len
-        // 4, dest CID 0x0041, flags 0, no options.
-        let expected_cfg: Vec<u8> = alloc::vec![0x04, 0x02, 0x04, 0x00, 0x41, 0x00, 0x00, 0x00];
+        // 8, dest CID 0x0041, flags 0, MTU option 1691 (0x069B).
+        let expected_cfg: Vec<u8> =
+            alloc::vec![0x04, 0x02, 0x08, 0x00, 0x41, 0x00, 0x00, 0x00, 0x01, 0x02, 0x9B, 0x06];
         let frames = fake.sent_acl_frames();
         let cfg_ok = frames
             .iter()
@@ -10863,16 +11108,41 @@ mod tests {
             reset_all();
             return TestResult::Fail("connect should stay Pending before Configure Response");
         }
-        // Peer accepts: source 0x0041, flags 0, result 0.
+        // Peer accepts: Source CID is the requester's (ours,
+        // 0x0040), flags 0, result 0.
         let cfg_rsp = l2cap::SignallingCommand {
             code: l2cap::SignallingCode::ConfigureResponse as u8,
             identifier: 0x02,
-            data: alloc::vec![0x41, 0x00, 0x00, 0x00, 0x00, 0x00],
+            data: alloc::vec![0x40, 0x00, 0x00, 0x00, 0x00, 0x00],
         };
         let mut payload = Vec::new();
         cfg_rsp.encode(&mut payload);
         fake.enqueue_acl(acl_packet(handle, &BFrame::new(CID_SIGNALLING, payload)));
         let _ = pump_once(0);
+        // Half configured is not open (§6.1.1): the peer's own
+        // request is still outstanding.
+        if connect(0, peer, 0x1001, false, false) != BtConnectStatus::Pending {
+            reset_all();
+            return TestResult::Fail("connect should stay Pending until the peer configures");
+        }
+        // Peer's request: dest = our CID, MTU 100. Answer: Source =
+        // the peer's CID 0x0041, success.
+        let peer_cfg =
+            l2cap::build_configure_request(0x09, 0x0040, false, &l2cap::config_option_mtu(100));
+        let mut payload = Vec::new();
+        peer_cfg.encode(&mut payload);
+        fake.enqueue_acl(acl_packet(handle, &BFrame::new(CID_SIGNALLING, payload)));
+        let _ = pump_once(0);
+        let expected_rsp: Vec<u8> =
+            alloc::vec![0x05, 0x09, 0x06, 0x00, 0x41, 0x00, 0x00, 0x00, 0x00, 0x00];
+        let rsp_ok = fake
+            .sent_acl_frames()
+            .iter()
+            .any(|(_, f)| f.cid == CID_SIGNALLING && f.payload == expected_rsp);
+        if !rsp_ok {
+            reset_all();
+            return TestResult::Fail("Configure Response to the peer bytes mismatch");
+        }
         match connect(0, peer, 0x1001, false, false) {
             BtConnectStatus::Open((h, local, peer_cid, addr)) => {
                 if h != handle || local != 0x0040 || peer_cid != 0x0041 || addr != peer {
@@ -10882,8 +11152,13 @@ mod tests {
             }
             _ => {
                 reset_all();
-                return TestResult::Fail("connect should report Open after Configure Response");
+                return TestResult::Fail("connect should report Open once both sides configured");
             }
+        }
+        // The peer's MTU (100) bounds one SDU.
+        if send_channel(0, handle, 0x0040, &[0u8; 101]) != Err(BtSendError::TooBig) {
+            reset_all();
+            return TestResult::Fail("an SDU over the peer's MTU should be TooBig");
         }
         // Data round-trip on the generic channel.
         match send_channel(0, handle, 0x0040, b"ping") {
@@ -10921,7 +11196,7 @@ mod tests {
         let frames = fake.sent_acl_frames();
         let disc_ok = frames.iter().any(|(_, f)| {
             f.cid == CID_SIGNALLING
-                && f.payload == alloc::vec![0x06, 0x00, 0x04, 0x00, 0x41, 0x00, 0x40, 0x00]
+                && is_signal(&f.payload, 0x06, &[0x04, 0x00, 0x41, 0x00, 0x40, 0x00])
         });
         if !disc_ok {
             reset_all();
@@ -11049,6 +11324,17 @@ mod tests {
         rsp.encode(&mut payload);
         fake.enqueue_acl(acl_packet(handle, &BFrame::new(CID_SIGNALLING, payload)));
         let _ = pump_once(0);
+        // The mux channel configures before any RFCOMM frame: no
+        // SABM while configuration is outstanding.
+        let early_sabm = fake.sent_acl_frames().iter().any(|(_, f)| f.cid == 0x0041);
+        if early_sabm {
+            reset_all();
+            return TestResult::Fail("SABM must wait until the mux channel is configured");
+        }
+        if !peer_configure_bredr(&fake, handle, 0x0040, 0x0041, 1691) {
+            reset_all();
+            return TestResult::Fail("mux channel Configure Request missing");
+        }
         // SABM on DLCI 0, initiator C/R=1, on the peer CID.
         let frames = fake.sent_acl_frames();
         let sabm0_ok = frames.iter().any(|(_, f)| {
@@ -11195,10 +11481,11 @@ mod tests {
             reset_all();
             return TestResult::Fail("connect on a live ACL should report Pending");
         }
+        // DCID = the peer's 0x0041, SCID = ours 0x0040 (§4.3).
         let rsp = l2cap::build_connection_response(
             0x01,
-            0x0040,
             0x0041,
+            0x0040,
             l2cap::CONN_RESULT_SUCCESS,
             l2cap::CONN_STATUS_NO_INFORMATION,
         );
@@ -11206,6 +11493,20 @@ mod tests {
         rsp.encode(&mut payload);
         fake.enqueue_acl(acl_packet(handle, &BFrame::new(CID_SIGNALLING, payload)));
         let _ = pump_once(0);
+        if !peer_configure_bredr(&fake, handle, 0x0040, 0x0041, 1691) {
+            reset_all();
+            return TestResult::Fail("mux channel Configure Request missing");
+        }
+        let sabm_sent = fake.sent_acl_frames().iter().any(|(_, f)| {
+            f.cid == 0x0041
+                && crate::rfcomm::Frame::decode(&f.payload)
+                    .map(|(fr, _)| fr.dlci == 0 && fr.frame_type == crate::rfcomm::FRAME_SABM)
+                    .unwrap_or(false)
+        });
+        if !sabm_sent {
+            reset_all();
+            return TestResult::Fail("mux SABM missing once configured");
+        }
         // Peer refuses the mux with DM.
         let dm = crate::rfcomm::Frame::dm(0, false);
         fake.enqueue_acl(acl_packet(handle, &BFrame::new(0x0040, dm.encode())));
@@ -11265,6 +11566,26 @@ mod tests {
         open.encode(&mut payload);
         fake.enqueue_acl(acl_packet(handle, &BFrame::new(CID_SIGNALLING, payload)));
         let _ = pump_once(0);
+        // Not claimable while configuring (§6.1.1): accept returns
+        // only an open channel.
+        if pending_channel(0, 0x0101, false) || take_pending_channel(0, 0x0101, false).is_some() {
+            reset_all();
+            return TestResult::Fail("a configuring channel must not be claimable");
+        }
+        if !peer_configure_bredr(&fake, handle, 0x0040, 0x0040, 1691) {
+            reset_all();
+            return TestResult::Fail("inbound channel Configure Request missing");
+        }
+        // Our answer to the peer's request: Source = the peer's CID.
+        let answered = sent_bredr_signalling(&fake, handle).iter().any(|c| {
+            c.code == l2cap::SignallingCode::ConfigureResponse as u8
+                && c.identifier == 0x7E
+                && c.data == alloc::vec![0x40, 0x00, 0x00, 0x00, 0x00, 0x00]
+        });
+        if !answered {
+            reset_all();
+            return TestResult::Fail("peer Configure Request not answered with success");
+        }
         let claimed = match take_pending_channel(0, 0x0101, false) {
             Some(c) => c,
             None => {
@@ -11570,6 +11891,115 @@ mod tests {
         TestResult::Pass
     }
     kernel_test_in!("bluetooth/pump", smoke_pump_sdp_open_search_disconnect);
+
+    /// Inbound BR/EDR configuration (Vol 3 Part A §4.4/§4.5) against
+    /// a peer whose CID differs from ours: our Configure Request goes
+    /// to the peer's CID with MTU 1691, an ERTM request is countered
+    /// with Basic mode, the Basic retry is accepted, SDP answers go to
+    /// the peer's CID (not ours), and a request naming an unknown CID
+    /// is rejected as an invalid CID.
+    fn smoke_pump_bredr_inbound_configuration() -> TestResult {
+        reset_all();
+        let fake = Arc::new(ScriptedTransport::new());
+        let transport: Arc<dyn HciTransport> = fake.clone();
+        crate::transport::register(transport);
+        script_successful_bringup(&fake);
+        let cap = crate::bootstrap_bluetooth_authority();
+        let outcomes = crate::controller::bring_up_all(&cap);
+        if outcomes.len() != 1 || outcomes[0].result.is_err() {
+            reset_all();
+            return TestResult::Fail("bring-up against fake controller failed");
+        }
+        let handle = 0x0041;
+        fake.enqueue_event(Event {
+            code: EventCode::ConnectionComplete as u8,
+            params: alloc::vec![0x00, 0x41, 0x00, 0xB0, 0xB1, 0xB2, 0xB3, 0xB4, 0xB5, 0x01, 0x00],
+        });
+        let _ = pump_once(0);
+        // Peer opens SDP from its CID 0x0070; ours is 0x0040.
+        let mut payload = Vec::new();
+        l2cap::build_connection_request(0x05, l2cap::PSM_SDP, 0x0070).encode(&mut payload);
+        fake.enqueue_acl(acl_packet(handle, &BFrame::new(CID_SIGNALLING, payload)));
+        let _ = pump_once(0);
+        let ours = match our_config_request(&fake, handle, 0x0070) {
+            Some(c) => c,
+            None => {
+                reset_all();
+                return TestResult::Fail("no Configure Request toward the peer's CID");
+            }
+        };
+        if ours.identifier == 0
+            || ours.data != alloc::vec![0x70, 0x00, 0x00, 0x00, 0x01, 0x02, 0x9B, 0x06]
+        {
+            reset_all();
+            return TestResult::Fail("our Configure Request should carry MTU 1691");
+        }
+        // Peer asks for ERTM: Unacceptable, Basic mode proposed,
+        // Source CID = the peer's 0x0070.
+        let ertm = [0x04, 9, 0x03, 1, 0, 0xD0, 0x07, 0xE0, 0x2E, 0x00, 0x04];
+        let mut payload = Vec::new();
+        l2cap::build_configure_request(0x21, 0x0040, false, &ertm).encode(&mut payload);
+        fake.enqueue_acl(acl_packet(handle, &BFrame::new(CID_SIGNALLING, payload)));
+        let _ = pump_once(0);
+        let countered = sent_bredr_signalling(&fake, handle).iter().any(|c| {
+            c.code == l2cap::SignallingCode::ConfigureResponse as u8
+                && c.identifier == 0x21
+                && c.data
+                    == alloc::vec![
+                        0x70, 0x00, 0x00, 0x00, 0x01, 0x00, 0x04, 9, 0, 0, 0, 0, 0, 0, 0, 0, 0
+                    ]
+        });
+        if !countered {
+            reset_all();
+            return TestResult::Fail("ERTM request should be countered with Basic mode");
+        }
+        // Peer accepts ours and retries in Basic mode with MTU 672.
+        if !peer_configure_bredr(&fake, handle, 0x0040, 0x0070, 672) {
+            reset_all();
+            return TestResult::Fail("peer could not answer our Configure Request");
+        }
+        let accepted = sent_bredr_signalling(&fake, handle).iter().any(|c| {
+            c.code == l2cap::SignallingCode::ConfigureResponse as u8
+                && c.identifier == 0x7E
+                && c.data == alloc::vec![0x70, 0x00, 0x00, 0x00, 0x00, 0x00]
+        });
+        if !accepted {
+            reset_all();
+            return TestResult::Fail("Basic-mode retry should be accepted");
+        }
+        // SDP search on our CID: the answer goes to the peer's CID.
+        let spp_uuid = 0x1101u16.to_be_bytes();
+        let search = crate::sdp::build_service_search_request(0x1234, &[&spp_uuid], 0xFFFF);
+        fake.enqueue_acl(acl_packet(handle, &BFrame::new(0x0040, search)));
+        let _ = pump_once(0);
+        let frames = fake.sent_acl_frames();
+        if !frames.iter().any(|(_, f)| f.cid == 0x0070) {
+            reset_all();
+            return TestResult::Fail("SDP answer should go to the peer's CID");
+        }
+        if frames.iter().any(|(_, f)| f.cid == 0x0040) {
+            reset_all();
+            return TestResult::Fail("SDP answer must not go to our own CID");
+        }
+        // A Configure Request for a CID we do not have: Command
+        // Reject, reason 0x0002 (invalid CID), CIDs echoed.
+        let mut payload = Vec::new();
+        l2cap::build_configure_request(0x22, 0x0055, false, &[]).encode(&mut payload);
+        fake.enqueue_acl(acl_packet(handle, &BFrame::new(CID_SIGNALLING, payload)));
+        let _ = pump_once(0);
+        let rejected = sent_bredr_signalling(&fake, handle).iter().any(|c| {
+            c.code == l2cap::SignallingCode::CommandReject as u8
+                && c.identifier == 0x22
+                && c.data == alloc::vec![0x02, 0x00, 0x55, 0x00, 0x00, 0x00]
+        });
+        if !rejected {
+            reset_all();
+            return TestResult::Fail("unknown-CID Configure Request should be rejected");
+        }
+        reset_all();
+        TestResult::Pass
+    }
+    kernel_test_in!("bluetooth/pump", smoke_pump_bredr_inbound_configuration);
 
     /// #889 BR/EDR fixture: open → RFCOMM mux + DLC → data →
     /// disconnect. The peer's DLCIs (mux 0, DLC 2) are the peer's

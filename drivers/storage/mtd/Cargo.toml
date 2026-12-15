@@ -9,7 +9,7 @@
 # mirroring narf-drivers-storage-core.
 [package]
 name         = "narf-drivers-storage-mtd"
-description  = "MTD core: raw-flash devices, registry, partitions (cmdlinepart, fixed-partitions), mtdram, CFI NOR flash with physmap and mtdconcat, /dev/mtdN, /proc/mtd, /sys/class/mtd and mtdblock."
+description  = "MTD core: raw-flash devices, registry, partitions (cmdlinepart, fixed-partitions), mtdram, CFI NOR flash with physmap and mtdconcat, /dev/mtdN, /proc/mtd, /sys/class/mtd, mtdblock and UBI."
 version.workspace      = true
 edition.workspace      = true
 rust-version.workspace = true

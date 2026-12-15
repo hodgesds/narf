@@ -3647,6 +3647,119 @@ kernel_abi! {
         crate::kabi_platform::unregister_module_trigger(owner, name)
     }
 
+    /// Register a LED trigger that publishes per-LED sysfs attributes
+    /// (Linux `led_trigger_register` with `led_trigger.groups`, e.g.
+    /// `ledtrig-pattern`'s `pattern` / `repeat`). `attrs` is a
+    /// NUL- or newline-separated list of at most 8 attribute names
+    /// (`[a-z0-9_]`, at most 32 bytes, none of the LED class's own
+    /// names), each optionally `name=default` (e.g. `repeat=-1`);
+    /// they appear under `/sys/class/leds/<led>/` while this trigger
+    /// drives the LED, reading their default until written. `compute` is `extern "C" fn(cookie:
+    /// u64, led: u64, led_max_brightness: u32, elapsed_ms: u32) ->
+    /// u32`, called from the 100 ms engine tick through the gate;
+    /// `led` is the LED's opaque id for
+    /// [`narf_led_trigger_param`], and `elapsed_ms` counts from the
+    /// trigger's install (or the last attribute write) on that LED,
+    /// wrapping at `u32::MAX`. `validate` is optional (`0` = accept
+    /// every value): `extern "C" fn(cookie: u64, attr: *const u8,
+    /// attr_len: usize, value: *const u8, value_len: usize) -> i32`,
+    /// returning `0` to accept a store or a negative errno to refuse
+    /// it. Returns `0`, `-EINVAL` for a bad name, attribute list or
+    /// null compute, `-EEXIST` for a builtin or already-registered
+    /// name, `-EBUSY` when called from inside a LED/trigger module
+    /// callback.
+    ///
+    /// # Safety
+    /// `name` and `attrs` must name their readable byte lengths
+    /// (`attrs` may be null with `attrs_len == 0`); the callbacks
+    /// must stay mapped while registered — unload removes them
+    /// before unmapping the text.
+    #[allow(clippy::too_many_arguments)]
+    requires narf_capabilities::CapKind::PlatformDriver;
+    fn narf_led_register_trigger_attrs(
+        name: *const u8,
+        name_len: usize,
+        attrs: *const u8,
+        attrs_len: usize,
+        compute: usize,
+        validate: usize,
+        cookie: u64,
+    ) -> i32 {
+        if name.is_null() || name_len == 0 || compute == 0 || (attrs.is_null() && attrs_len != 0)
+        {
+            return -22;
+        }
+        if crate::kabi_platform::in_led_callback() {
+            return -16; // -EBUSY: no re-entrant registration.
+        }
+        // SAFETY: the module promises the name bytes are readable.
+        let name_bytes = unsafe { core::slice::from_raw_parts(name, name_len) };
+        let Ok(name) = core::str::from_utf8(name_bytes) else {
+            return -22;
+        };
+        let attr_list = if attrs_len == 0 {
+            ""
+        } else {
+            // SAFETY: non-null (checked) and promised readable.
+            let bytes = unsafe { core::slice::from_raw_parts(attrs, attrs_len) };
+            let Ok(list) = core::str::from_utf8(bytes) else {
+                return -22;
+            };
+            list
+        };
+        let owner = crate::kabi_platform::calling_owner();
+        crate::kabi_platform::register_module_trigger_attrs(
+            owner, name, attr_list, compute, validate, cookie,
+        )
+    }
+
+    /// Copy LED `led`'s value of trigger attribute `attr` into `out`
+    /// and write its length through `out_len` (trailing newline
+    /// already trimmed). For a trigger's `compute` callback: `led` is
+    /// the id the engine passed it. Returns `0`, `-ENOENT` when the
+    /// attribute has not been written since the trigger was installed
+    /// on that LED (the trigger applies its default), `-ENOBUFS` with
+    /// the needed length written when `cap` is too small, `-EINVAL`
+    /// for bad pointers or a non-UTF-8 name. No cap: a read of a
+    /// value the trigger itself published.
+    ///
+    /// # Safety
+    /// `attr` names `attr_len` readable bytes; `out` names `cap`
+    /// writable bytes (or is null with `cap == 0`); `out_len` names a
+    /// writable `usize`.
+    fn narf_led_trigger_param(
+        led: u64,
+        attr: *const u8,
+        attr_len: usize,
+        out: *mut u8,
+        cap: usize,
+        out_len: *mut usize,
+    ) -> i32 {
+        if attr.is_null() || attr_len == 0 || out_len.is_null() || (out.is_null() && cap != 0) {
+            return -22;
+        }
+        // SAFETY: the module promises `attr_len` readable bytes.
+        let attr_bytes = unsafe { core::slice::from_raw_parts(attr, attr_len) };
+        let Ok(attr) = core::str::from_utf8(attr_bytes) else {
+            return -22;
+        };
+        let res = narf_drivers_leds::triggers::with_trigger_param_by_id(led, attr, |v| {
+            let bytes = v.as_bytes();
+            // SAFETY: `out_len` is non-null and names writable storage.
+            unsafe { out_len.write(bytes.len()) };
+            if bytes.len() > cap {
+                return -105; // -ENOBUFS, needed length reported
+            }
+            if !bytes.is_empty() {
+                // SAFETY: `out` is non-null (cap >= len > 0) and names
+                // `cap` writable bytes.
+                unsafe { core::ptr::copy_nonoverlapping(bytes.as_ptr(), out, bytes.len()) };
+            }
+            0
+        });
+        res.unwrap_or(-2) // -ENOENT
+    }
+
     /// Read the core audio mic-mute state bit (`1` muted, `0`
     /// unmuted) for the `audio-micmute` trigger module. Mirrors
     /// `triggers::audio_muted()`; the bit defaults `false` until

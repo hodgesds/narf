@@ -31,6 +31,14 @@ Macronix, GigaDevice, Micron and Toshiba part files), over the same
 controller driver calls `spi_nor::new_device()` or
 `spinand::new_device()`.
 
+UBI sits on top (`src/ubi/`, from `drivers/mtd/ubi`): attaching a
+raw-flash MTD device scans its erase and volume headers, and volumes
+of logical eraseblocks are then read, written, atomically changed,
+updated, created, re-sized, renamed and removed through
+`ubi::UbiDevice` and `ubi::UbiVolumeDesc`, with wear-leveling,
+scrubbing and bad-block handling underneath. Erase and wear-leveling
+work runs at the end of the call that queued it, not in a thread.
+
 It has no initcalls, so the storage facade always links it: the
 devfs provider and `/proc/mtd` are set up on the first device
 registration, and the facade registers the `cfi-flash` DT match when
@@ -38,6 +46,6 @@ it is composed. Other flash drivers build on it in separate crates.
 
 - Spec: [`../specification/spec.md`](../specification/spec.md)
 - Smokes: `src/tests.rs`, `src/tests_cfi.rs`,
-  `src/tests_spi_nor.rs`, `src/tests_rawnand.rs` and
-  `src/tests_spinand.rs`, subsystem
+  `src/tests_spi_nor.rs`, `src/tests_rawnand.rs`, `src/tests_spinand.rs`
+  and `src/tests_ubi.rs`, subsystem
   `drivers/storage/mtd`
