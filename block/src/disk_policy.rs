@@ -951,6 +951,11 @@ pub struct PolicyGuard {
     /// First 512-byte sector of this registration on its disk, read once
     /// (`u64::MAX` until then).
     start_sector: AtomicU64,
+    /// The disk this guard's requests are charged to in the cgroup `io`
+    /// controller ([`crate::cgroup`]): its own name, its disk's for a
+    /// window on the raw driver, none for a window on the guarded disk.
+    #[cfg(feature = "cgroup")]
+    pub(crate) cgroup_unit: Option<&'static str>,
 }
 
 impl core::fmt::Debug for PolicyGuard {
@@ -977,6 +982,8 @@ impl PolicyGuard {
             knobs: None,
             staged: false,
             start_sector: AtomicU64::new(u64::MAX),
+            #[cfg(feature = "cgroup")]
+            cgroup_unit: None,
         }
     }
 
@@ -1341,6 +1348,8 @@ impl BlockDeviceSync for PolicyGuard {
         self.inner.capacity()
     }
     fn read(&self, lba: u64, n_blocks: u16, out: &mut [u8]) -> Result<(), BlockIoError> {
+        #[cfg(feature = "cgroup")]
+        self.throttle(crate::cgroup::IoDir::Read, n_blocks.into());
         let Some(k) = self.enforcing() else {
             return self
                 .transfer(Operation::Read, n_blocks.into())
@@ -1402,6 +1411,8 @@ impl BlockDeviceSync for PolicyGuard {
             // Declared write-through: FUA is dropped (`submit_bio_noacct`).
             return self.write(lba, n_blocks, data);
         }
+        #[cfg(feature = "cgroup")]
+        self.throttle(crate::cgroup::IoDir::Write, n_blocks.into());
         let Some(k) = self.enforcing() else {
             return self
                 .transfer(Operation::Write, n_blocks.into())
@@ -1419,6 +1430,8 @@ impl BlockDeviceSync for PolicyGuard {
         if !self.permits_write() {
             return self.refuse(lba, n_blocks);
         }
+        #[cfg(feature = "cgroup")]
+        self.throttle(crate::cgroup::IoDir::Write, n_blocks.into());
         let Some(k) = self.enforcing() else {
             return self
                 .transfer(Operation::Write, n_blocks.into())
@@ -1444,6 +1457,8 @@ impl BlockDeviceSync for PolicyGuard {
     /// `flush`, which carries no data and is forwarded regardless.
     fn trim(&self, lba: u64, n_blocks: u64) -> Result<(), BlockIoError> {
         if self.permits_write() {
+            #[cfg(feature = "cgroup")]
+            self.throttle(crate::cgroup::IoDir::Discard, n_blocks);
             let Some(k) = self.enforcing() else {
                 return self
                     .transfer(Operation::Discard, n_blocks)
@@ -1480,7 +1495,7 @@ impl BlockDeviceSync for PolicyGuard {
     fn queue(&self) -> Option<Arc<dyn crate::BlockQueue>> {
         let inner = self.inner.queue()?;
         let (knobs, staged, start_sector) = self.queue_stage();
-        Some(Arc::new(PolicyQueue {
+        let queue = Arc::new(PolicyQueue {
             knobs,
             staged,
             start_sector,
@@ -1493,11 +1508,28 @@ impl BlockDeviceSync for PolicyGuard {
             accounting: self.accounting.clone(),
             warned: AtomicBool::new(false),
             inner,
-        }))
+        });
+        #[cfg(feature = "cgroup")]
+        if let Some(unit) = self.cgroup_unit {
+            return Some(Arc::new(crate::cgroup::CgroupQueue::new(
+                queue,
+                unit,
+                self.lba_size(),
+            )));
+        }
+        Some(queue)
     }
 }
 
 impl PolicyGuard {
+    /// Charge a request of `blocks` to the running task's cgroup and hold
+    /// it back for as long as `io.max` says ([`crate::cgroup`]).
+    #[cfg(feature = "cgroup")]
+    fn throttle(&self, dir: crate::cgroup::IoDir, blocks: u64) {
+        let bytes = blocks.saturating_mul(u64::from(self.lba_size()));
+        crate::cgroup::wait_sync(crate::cgroup::charge(self.cgroup_unit, dir, bytes));
+    }
+
     fn transfer(&self, op: Operation, blocks: u64) -> crate::stats::Transfer {
         self.accounting
             .start(op, blocks.saturating_mul(u64::from(self.lba_size())))
