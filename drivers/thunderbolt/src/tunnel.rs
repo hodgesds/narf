@@ -424,6 +424,25 @@ pub(crate) async fn service_pm_resume(
             );
             continue;
         }
+        // A PCIe tunnel deauthorized while quiesced (or under a
+        // level tightened across the sleep) is not replayed
+        // (#3749): dropped like a vanished peer, not recorded
+        // as a replay failure — the refusal is deliberate, and
+        // reconcile will re-create it if authorization returns.
+        if !super::security::admits_tunnel(domain.id, info.protocol, info.output.route) {
+            let _ = writeln!(
+                narf_console::Writer,
+                "usb4: domain {}: {:?} tunnel (route {:#x} port {} -> route {:#x} port {}) \
+                 not authorized; not replayed",
+                domain.id,
+                info.protocol,
+                info.input.route,
+                info.input.port,
+                info.output.route,
+                info.output.port,
+            );
+            continue;
+        }
         let mut tunnel = Tunnel {
             display: info.clone(),
             writes: Vec::new(),
@@ -879,6 +898,24 @@ impl Tunnel {
         // Retimer-fault gate (#1122 item 3): refuse before any
         // configuration write, for every protocol.
         check_retimer_faults(domain, self.display.input, self.display.output)?;
+        // Authorization gate (#3749): a PCIe tunnel is a DMA
+        // master, so it is programmed only when the domain
+        // security level admits it for the device router's
+        // authorization state — under the software-CM default
+        // (`user`) that means the device was authorized first.
+        // Checked here, in `activate`, the one choke point every
+        // tunnel program flows through — reconcile's creation
+        // paths and the suspend/resume replay — so no call site
+        // can auto-tunnel PCIe by forgetting its own check.
+        // DisplayPort and USB tunnels are never gated, as in
+        // Linux (`security::admits_tunnel` encodes that).
+        if !super::security::admits_tunnel(
+            domain.id,
+            self.display.protocol,
+            self.display.output.route,
+        ) {
+            return Err(Error::Unauthorized);
+        }
         if self.display.protocol == Protocol::Usb3 {
             return self.activate_usb3(ctl, domain).await;
         }
@@ -1589,6 +1626,12 @@ pub(crate) async fn reconcile(
     controls: u32,
 ) -> Result<(), Error> {
     GRANTED_CONTROLS.store(controls, core::sync::atomic::Ordering::Relaxed);
+    // Authorization entries for routers this snapshot no longer
+    // carries are dropped before any admission decision, so a
+    // replacement device at the same route never inherits the
+    // previous device's authorization (#3749).
+    let present_routes: Vec<u64> = domain.routers.iter().map(|r| r.route).collect();
+    super::security::prune_absent(domain.id, &present_routes);
     let mut index = 0;
     while index < tunnels.len() {
         let t = &mut tunnels[index];
@@ -1609,6 +1652,17 @@ pub(crate) async fn reconcile(
             } else {
                 false
             };
+        // A live tunnel the security level no longer admits —
+        // the device was deauthorized, or the level was tightened
+        // under it — is torn down exactly like a vanished one
+        // (#3749). Only PCIe can lose admission; DP/USB always
+        // admit, so this never touches them.
+        let present = present
+            && super::security::admits_tunnel(
+                domain.id,
+                t.display.protocol,
+                t.display.output.route,
+            );
         if !present {
             tunnels[index].teardown(ctl, domain).await?;
             tunnels.remove(index);
@@ -1809,6 +1863,17 @@ pub(crate) async fn reconcile(
                 .iter()
                 .any(|t| t.display.protocol == Protocol::Pcie && t.display.output == output)
             {
+                continue;
+            }
+            // Authorization gate (#3749): under the software-CM
+            // default (`user`) a PCIe tunnel waits until the
+            // device router is authorized; `dponly`/`nopcie`
+            // never create one. Skipped silently here — the
+            // device stays enumerated with `authorized` 0 for
+            // userspace to act on, and a later pass programs the
+            // tunnel once authorization lands. `activate`
+            // re-checks, so this skip is pacing, not the guard.
+            if !super::security::admits_tunnel(domain.id, Protocol::Pcie, child.route) {
                 continue;
             }
             // The tunnel originates at the nearest ancestor router

@@ -1052,6 +1052,12 @@ pub(crate) async fn run(
                     });
                 if let Some(root) = subtree {
                     current.routers.retain(|r| !in_subtree(r.route, root));
+                    // Authorization is keyed by route, so the
+                    // detached subtree's entries go with it: a
+                    // replacement at the same route must not
+                    // inherit the previous device's PCIe
+                    // authorization (#3749).
+                    super::security::forget_subtree(id, root);
                 }
                 let mut index = 0;
                 while index < tunnels.len() {
@@ -1145,6 +1151,7 @@ pub(crate) async fn run(
     super::tunnel::note_orphaned_paths(id, tunnels.iter().any(|t| t.has_unrolled_writes()));
     DOMAINS.lock().retain(|d| d.id != id);
     super::tunnel::forget_domain(id);
+    super::security::forget_domain(id);
     super::xdomain::forget_domain(id);
     result
 }

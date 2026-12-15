@@ -333,7 +333,13 @@ fn pcie_port(number: u8, kind: u32, adapter_cap: u16) -> Port {
 
 /// Two-router PCIe topology: host PCIe downstream adapter on port
 /// 7, device-router PCIe upstream adapter on port 7, one lane link.
+/// The device router is authorized (#3749): under the software-CM
+/// default (`user`) an unauthorized device gets no PCIe tunnel, so
+/// fixtures exercising PCIe programming model the user having
+/// authorized it. The enforcement fixture deauthorizes explicitly.
 pub(crate) fn pcie_model() -> (Domain, Model) {
+    crate::security::set_security_level(u32::MAX, crate::security::SecurityLevel::User);
+    crate::security::authorize_device(u32::MAX, 1);
     let host = Router {
         route: 0,
         upstream: 0,
@@ -467,6 +473,79 @@ kernel_test_in!(
     usb4_pcie_denied_grant_programs_nothing
 );
 
+fn usb4_pcie_tunnel_waits_for_authorization() -> TestResult {
+    // #3749: under the software-CM default (`user`) the _OSC
+    // grant alone no longer auto-tunnels PCIe — the device must
+    // be authorized first, deauthorization tears a live tunnel
+    // down, and a tunnel deauthorized while quiesced for suspend
+    // is not replayed.
+    forget_domain(u32::MAX);
+    __reset_pm_for_test();
+    let (d, mut m) = pcie_model();
+    crate::security::deauthorize_device(u32::MAX, 1);
+    let mut tunnels = Vec::new();
+    if narf_scheduler::block_on_spin(reconcile(&mut m, &d, &mut tunnels, 7)).is_err()
+        || !tunnels.is_empty()
+        || !pcie_tunnels().is_empty()
+        || hop8(&m, 0, 7) != [0, 0]
+        || hop8(&m, 1, 7) != [0, 0]
+        || m.get(0, 7, CfgSpace::Port, 32) != 0
+        || m.get(1, 7, CfgSpace::Port, 32) != 0
+    {
+        return TestResult::Fail("unauthorized device got a PCIe tunnel");
+    }
+    // Authorize: the next pass programs the tunnel.
+    if !crate::security::authorize_device(u32::MAX, 1)
+        || narf_scheduler::block_on_spin(reconcile(&mut m, &d, &mut tunnels, 7)).is_err()
+        || tunnels.len() != 1
+        || m.get(1, 7, CfgSpace::Port, 32) != 1 << 31
+    {
+        return TestResult::Fail("authorized device got no PCIe tunnel");
+    }
+    // Deauthorize: the next pass tears the live tunnel down.
+    crate::security::deauthorize_device(u32::MAX, 1);
+    if narf_scheduler::block_on_spin(reconcile(&mut m, &d, &mut tunnels, 7)).is_err()
+        || !tunnels.is_empty()
+        || !pcie_tunnels().is_empty()
+        || hop8(&m, 0, 7) != [0, 0]
+        || hop8(&m, 1, 7) != [0, 0]
+        || m.get(1, 7, CfgSpace::Port, 32) != 0
+    {
+        return TestResult::Fail("deauthorized PCIe tunnel stayed live");
+    }
+    // Re-authorize and establish, quiesce for suspend, then
+    // deauthorize while quiesced: resume must not replay it, and
+    // the deliberate refusal is not a replay failure.
+    if !crate::security::authorize_device(u32::MAX, 1)
+        || narf_scheduler::block_on_spin(reconcile(&mut m, &d, &mut tunnels, 7)).is_err()
+        || tunnels.len() != 1
+        || pm_on_suspend() != Err(DeviceSuspendError::Busy)
+        || narf_scheduler::block_on_spin(service_pm_suspend(&mut m, &d, &mut tunnels)).is_err()
+        || pm_on_suspend() != Ok(())
+    {
+        return TestResult::Fail("PCIe tunnel did not establish and quiesce");
+    }
+    crate::security::deauthorize_device(u32::MAX, 1);
+    if pm_on_resume() != Ok(())
+        || narf_scheduler::block_on_spin(service_pm_resume(&mut m, &d, &mut tunnels)).is_err()
+        || !tunnels.is_empty()
+        || live_tunnel_count() != 0
+        || !suspended_tunnels().is_empty()
+        || !replay_failures().is_empty()
+        || hop8(&m, 1, 7) != [0, 0]
+    {
+        return TestResult::Fail("deauthorized PCIe tunnel was replayed");
+    }
+    forget_domain(u32::MAX);
+    crate::security::forget_domain(u32::MAX);
+    __reset_pm_for_test();
+    TestResult::Pass
+}
+kernel_test_in!(
+    "drivers/thunderbolt/tunnel",
+    usb4_pcie_tunnel_waits_for_authorization
+);
+
 fn usb4_pcie_enable_failure_rolls_back() -> TestResult {
     forget_domain(u32::MAX);
     let (d, mut m) = pcie_model();
@@ -526,6 +605,10 @@ kernel_test_in!(
 /// Three-router chain: host (PCIe down) -> mid (lane ports 1 and 3,
 /// optionally PCIe up/down) -> leaf at route 0x301 (PCIe up).
 fn pcie_chain_model(mid_pcie: bool) -> (Domain, Model) {
+    // Both device routers authorized, as in `pcie_model` (#3749).
+    crate::security::set_security_level(u32::MAX, crate::security::SecurityLevel::User);
+    crate::security::authorize_device(u32::MAX, 1);
+    crate::security::authorize_device(u32::MAX, 0x301);
     let host = Router {
         route: 0,
         upstream: 0,
