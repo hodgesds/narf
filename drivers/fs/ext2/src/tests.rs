@@ -9028,10 +9028,16 @@ fn smoke_ext4_fs_error_does_not_leak_uncommitted_counters() -> TestResult {
     use crate::volume::Ext2Volume;
 
     // The journal fixture leaves the superblock free counts zero; seed
-    // them so the create's decrement is visible when it commits.
+    // them so the create's decrement is visible when it commits. The
+    // group descriptor's counts need the same seeding: the allocator
+    // skips a group whose descriptor counts nothing free
+    // (`ext4_mb_good_group`), so superblock counts alone left the
+    // create with nowhere to allocate.
     let mut img = build_ext3_stale_recover_image();
     img[1024 + 12..1024 + 16].copy_from_slice(&100u32.to_le_bytes());
     img[1024 + 16..1024 + 20].copy_from_slice(&20u32.to_le_bytes());
+    img[2048 + 12..2048 + 14].copy_from_slice(&100u16.to_le_bytes());
+    img[2048 + 14..2048 + 16].copy_from_slice(&20u16.to_le_bytes());
     let disk = CountingMemDisk::new(img);
     let volume = match poll_once(Ext2Volume::mount(
         narf_block::SyncBlock::new(
