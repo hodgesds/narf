@@ -342,13 +342,13 @@ const STACK_PAGES: usize = DEFAULT_KERNEL_STACK_BYTES / 4096;
 
 /// Shrinker `count`: base pages of stacks in the global depot. The per-CPU
 /// magazines (Linux's per-CPU cached vmapped stacks) stay.
-fn stack_depot_count() -> usize {
+fn stack_depot_count(_ctx: &narf_memory::reclaim::ReclaimCtx) -> usize {
     STACK_DEPOT.lock().len * STACK_PAGES
 }
 
 /// Shrinker `scan`: unmap and free depot stacks, at most `nr_pages` pages'
 /// worth. Each is taken under the depot lock and dropped after it.
-fn stack_depot_scan(nr_pages: usize) -> usize {
+fn stack_depot_scan(_ctx: &narf_memory::reclaim::ReclaimCtx, nr_pages: usize) -> usize {
     let mut freed = 0usize;
     while freed + STACK_PAGES <= nr_pages {
         let Some(stack) = STACK_DEPOT.lock().pop() else {

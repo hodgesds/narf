@@ -941,7 +941,7 @@ fn backend_snapshot() -> [Option<Arc<dyn SwapBackend>>; MAX_SWAP_AREAS] {
     out
 }
 
-fn swap_shrinker_count() -> usize {
+fn swap_shrinker_count(_ctx: &crate::reclaim::ReclaimCtx) -> usize {
     backend_snapshot()
         .iter()
         .flatten()
@@ -949,7 +949,7 @@ fn swap_shrinker_count() -> usize {
         .fold(0usize, usize::saturating_add)
 }
 
-fn swap_shrinker_scan(max_pages: usize) -> usize {
+fn swap_shrinker_scan(_ctx: &crate::reclaim::ReclaimCtx, max_pages: usize) -> usize {
     let mut demoted = 0usize;
     for backend in backend_snapshot().iter().flatten() {
         if demoted >= max_pages {

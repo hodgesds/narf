@@ -505,11 +505,11 @@ mod allocation_failure_tests {
 
     static FAILING_BACKEND: FailingBackend = FailingBackend;
 
-    fn shrinker_count() -> usize {
+    fn shrinker_count(_ctx: &crate::reclaim::ReclaimCtx) -> usize {
         1
     }
 
-    fn shrinker_scan(_pages: usize) -> usize {
+    fn shrinker_scan(_ctx: &crate::reclaim::ReclaimCtx, _pages: usize) -> usize {
         SHRINKER_CALLS.fetch_add(1, Ordering::Relaxed);
         0
     }

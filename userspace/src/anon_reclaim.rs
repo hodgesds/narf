@@ -13,7 +13,7 @@
 //! toward a page target, and installs it with [`install`]. An out-of-tree crate
 //! could register a different policy the same way.
 
-use narf_memory::reclaim::AnonReclaimer;
+use narf_memory::reclaim::{AnonReclaimer, ReclaimCtx};
 
 /// The default NARF anon-reclaim policy: walk resident user address spaces,
 /// swap out their coldest private-anonymous ranges until the target is met.
@@ -23,7 +23,10 @@ static TASK_ANON_RECLAIMER: TaskAnonReclaimer = TaskAnonReclaimer;
 
 #[cfg(target_arch = "x86_64")]
 impl AnonReclaimer for TaskAnonReclaimer {
-    fn reclaim_anon(&self, target_pages: usize) -> usize {
+    fn reclaim_anon(&self, ctx: &ReclaimCtx) -> usize {
+        // Node/memcg scope is plumbed but not yet applied: the scan
+        // still walks every aspace (tracker #3822 remainder).
+        let target_pages = ctx.target_pages;
         use narf_memory::reclaim::plan_reclaim_ranges;
         use narf_scheduler::TaskId;
 
@@ -88,7 +91,7 @@ impl AnonReclaimer for TaskAnonReclaimer {
 
 #[cfg(not(target_arch = "x86_64"))]
 impl AnonReclaimer for TaskAnonReclaimer {
-    fn reclaim_anon(&self, _target_pages: usize) -> usize {
+    fn reclaim_anon(&self, _ctx: &ReclaimCtx) -> usize {
         // Swap is x86_64-only today; nothing to reclaim elsewhere.
         0
     }
