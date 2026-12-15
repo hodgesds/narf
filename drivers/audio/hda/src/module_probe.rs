@@ -7,7 +7,7 @@
 //! Registration-only: the probe thunk returns `-ENOSYS` because the device
 //! datapath ABI does not yet cover a PCM device. It registers every id in
 //! [`crate::ids`] — the same table the built-in driver binds — so the two
-//! builds cannot drift. See `narf-drivers-net-tg3` for the registration-only
+//! builds cannot drift. See `narf-drivers-net-bnxt` for the registration-only
 //! shape.
 //!
 //! A module build links ONLY the `narf_register_pci_driver` KSYMTAB import —

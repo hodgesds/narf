@@ -7,7 +7,7 @@
 //! Registration-only: the probe thunk returns `-ENOSYS` because the Wi-Fi
 //! device datapath ABI is not yet exported. The built-in build registers the
 //! full id tables and drives the native transport; this registers the same
-//! Realtek ids as the module-build proof. See `narf-drivers-net-tg3` for the
+//! Realtek ids as the module-build proof. See `narf-drivers-net-bnxt` for the
 //! registration-only shape.
 //!
 //! A module build links ONLY the `narf_register_pci_driver` KSYMTAB import —
