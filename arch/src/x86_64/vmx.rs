@@ -171,9 +171,13 @@ impl VmxBasic {
 // ---------------------------------------------------------------------
 // VM-execution / VM-exit / VM-entry control capability MSRs
 // (SDM Appendix A.2-A.5). Each reports, per control bit, the allowed
-// settings: the low 32 bits are the allowed-0 settings (a set bit
-// may be 0; a clear bit must be 1), the high 32 bits are the
+// settings: the low 32 bits are the allowed-0 settings (a clear bit
+// may be 0; a set bit must be 1), the high 32 bits are the
 // allowed-1 settings (a set bit may be 1; a clear bit must be 0).
+// SDM Vol. 3D A.3.1: "VM entry allows control X to be 0 if bit X in
+// the MSR is cleared to 0; if bit X in the MSR is set to 1, VM entry
+// fails if control X is 0" (Linux `adjust_vmx_controls`:
+// `ctl &= high; ctl |= low`).
 // ---------------------------------------------------------------------
 
 #[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
@@ -187,7 +191,7 @@ pub struct ControlCaps {
 impl ControlCaps {
     pub const fn decode(raw: u64) -> Self {
         Self {
-            must_be_one: !(raw as u32),
+            must_be_one: raw as u32,
             may_be_one: (raw >> 32) as u32,
         }
     }
@@ -684,10 +688,17 @@ pub mod field {
     pub const PAGE_FAULT_ERROR_CODE_MATCH: u32 = 0x4008;
     pub const CR3_TARGET_COUNT: u32 = 0x400A;
     pub const VM_EXIT_CONTROLS: u32 = 0x400C;
-    pub const VM_ENTRY_CONTROLS: u32 = 0x400E;
-    pub const VM_ENTRY_INTERRUPTION_INFORMATION: u32 = 0x4010;
-    pub const VM_ENTRY_EXCEPTION_ERROR_CODE: u32 = 0x4012;
-    pub const VM_ENTRY_INSTRUCTION_LENGTH: u32 = 0x4014;
+    // Index 7..13 in SDM Appendix B order (Linux
+    // `asm/vmx.h`): the exit/entry MSR counts sit between
+    // the exit and entry controls, so the entry fields are
+    // 0x4012..0x401A, not 0x400E..0x4014.
+    pub const VM_EXIT_MSR_STORE_COUNT: u32 = 0x400E;
+    pub const VM_EXIT_MSR_LOAD_COUNT: u32 = 0x4010;
+    pub const VM_ENTRY_CONTROLS: u32 = 0x4012;
+    pub const VM_ENTRY_MSR_LOAD_COUNT: u32 = 0x4014;
+    pub const VM_ENTRY_INTERRUPTION_INFORMATION: u32 = 0x4016;
+    pub const VM_ENTRY_EXCEPTION_ERROR_CODE: u32 = 0x4018;
+    pub const VM_ENTRY_INSTRUCTION_LENGTH: u32 = 0x401A;
     pub const TPR_THRESHOLD: u32 = 0x401C;
     pub const SECONDARY_PROCESSOR_BASED_VM_EXECUTION_CONTROLS: u32 = 0x401E;
     // 32-bit read-only data.

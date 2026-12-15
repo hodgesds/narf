@@ -290,7 +290,7 @@ pub unsafe fn translate_kernel_va(va: u64) -> Option<u64> {
 const RFLAGS_CF: u64 = 1 << 0;
 const RFLAGS_ZF: u64 = 1 << 6;
 
-const fn vmx_succeeded(rflags: u64) -> bool {
+pub(crate) const fn vmx_succeeded(rflags: u64) -> bool {
     rflags & (RFLAGS_CF | RFLAGS_ZF) == 0
 }
 
@@ -327,7 +327,7 @@ unsafe fn vmxoff() -> u64 {
 
 /// # Safety
 /// CPL=0, in VMX operation, `phys` names a VMCS region.
-unsafe fn vmclear(phys: u64) -> u64 {
+pub(crate) unsafe fn vmclear(phys: u64) -> u64 {
     let flags: u64;
     // SAFETY: caller-asserted.
     unsafe {
@@ -345,7 +345,7 @@ unsafe fn vmclear(phys: u64) -> u64 {
 /// # Safety
 /// CPL=0, in VMX operation, `phys` names a VMCS region whose
 /// header carries the right revision id.
-unsafe fn vmptrld(phys: u64) -> u64 {
+pub(crate) unsafe fn vmptrld(phys: u64) -> u64 {
     let flags: u64;
     // SAFETY: caller-asserted.
     unsafe {
@@ -363,7 +363,7 @@ unsafe fn vmptrld(phys: u64) -> u64 {
 /// # Safety
 /// CPL=0, in VMX operation, a VMCS is current, `field` is a
 /// valid VMCS field encoding (SDM Appendix B).
-unsafe fn vmwrite(field: u32, value: u64) -> u64 {
+pub(crate) unsafe fn vmwrite(field: u32, value: u64) -> u64 {
     let flags: u64;
     // SAFETY: caller-asserted. Intel syntax: VMWRITE r/m64, r64
     // takes the field encoding in the destination operand and the
@@ -383,7 +383,7 @@ unsafe fn vmwrite(field: u32, value: u64) -> u64 {
 
 /// # Safety
 /// Same as [`vmwrite`].
-unsafe fn vmread(field: u32) -> (u64, u64) {
+pub(crate) unsafe fn vmread(field: u32) -> (u64, u64) {
     let value: u64;
     let flags: u64;
     // SAFETY: caller-asserted. Intel syntax: VMREAD r/m64, r64
@@ -616,6 +616,13 @@ impl VmxCpu {
 
     pub fn controls(&self) -> Controls {
         self.controls
+    }
+
+    /// CR0/CR4 fixed-bit envelope read at enable; the general
+    /// guest path (`vmx_guest`) derives the hardware CR0/CR4
+    /// it loads from these.
+    pub fn fixed(&self) -> CrFixedBits {
+        self.fixed
     }
 
     /// Enter VMX operation on the current CPU using the caller's
@@ -1101,6 +1108,12 @@ pub fn build_vmcs_writes(
     w.push(field::PAGE_FAULT_ERROR_CODE_MATCH, 0);
     w.push(field::CR3_TARGET_COUNT, 0);
     w.push(field::VM_EXIT_CONTROLS, controls.exit as u64);
+    // No MSR load/store lists: the counts must be written
+    // (VMCS contents after VMCLEAR are not architecturally
+    // zero), and zero means the list addresses are unused.
+    w.push(field::VM_EXIT_MSR_STORE_COUNT, 0);
+    w.push(field::VM_EXIT_MSR_LOAD_COUNT, 0);
+    w.push(field::VM_ENTRY_MSR_LOAD_COUNT, 0);
     w.push(field::VM_ENTRY_CONTROLS, controls.entry as u64);
     w.push(field::VM_ENTRY_INTERRUPTION_INFORMATION, 0);
     w.push(field::VM_ENTRY_EXCEPTION_ERROR_CODE, 0);
@@ -1552,7 +1565,7 @@ unsafe extern "C" fn vmx_exit_stub() -> ! {
 /// programmed except host RSP/RIP (written here), `regs` is a
 /// valid `GuestRegs`, and the caller is pinned to this CPU.
 #[unsafe(naked)]
-unsafe extern "C" fn vmx_enter(regs: *mut GuestRegs, launch: u64) -> u64 {
+pub(crate) unsafe extern "C" fn vmx_enter(regs: *mut GuestRegs, launch: u64) -> u64 {
     naked_asm!(
         // SysV: regs in rdi, launch in rsi.
         "push rbx",
