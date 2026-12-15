@@ -1106,7 +1106,9 @@ also consult upstream Linux GPL sources.
   on first Probe SET) is documented on
   `VsProbeCommit::preferred_version` for future work.
 - btusb lives in `narf-drivers-bluetooth-btusb` (dual-build; a `.ko`
-  registers its 0xE0/0x01/0x01 match through `narf_register_usb_driver`).
+  registers its 0xE0/0x01/0x01 match through `narf_register_usb_driver`
+  and drives the controller over the `narf_usb_*` and `narf_hci_*`
+  exports; the crate's `module-only` feature installs no binder).
   This crate reaches it only through `bluetooth_hooks`: `set_binder`
   installs the attach-cascade binder, run at btusb's historic cascade
   position (after CDC-ECM, before fingerprint), and `set_wake_watch` the

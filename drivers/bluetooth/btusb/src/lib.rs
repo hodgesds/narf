@@ -12,11 +12,15 @@
 //! reaches it only through the `bluetooth_hooks` slots installed by
 //! [`register_initcalls`].
 //!
-//! The `module` build registers the Bluetooth interface match through the
-//! `narf_register_usb_driver` KSYMTAB export (registration-only until an
-//! HCI-transport export joins the USB transfer datapath). Without the built-in binder the attach
-//! cascade offers Bluetooth devices to the class registry, which is where the
-//! `.ko`'s match sees them.
+//! The `module` build (`btusb.ko`, see `module_probe`) registers the
+//! Bluetooth interface match through `narf_register_usb_driver` and runs the
+//! HCI transport over the `narf_usb_*` transfer exports, publishing each
+//! controller to the built-in host stack with `narf_hci_register`. It drives
+//! controllers that speak plain HCI; ones that need a vendor firmware
+//! download are left to the built-in driver. A kernel built with this
+//! crate's `module-only` feature installs no binder, so the attach cascade
+//! offers Bluetooth interfaces to the class registry, where the `.ko`'s
+//! match sees them.
 
 #![no_std]
 #![forbid(unsafe_op_in_unsafe_fn)]
@@ -24,7 +28,6 @@
 
 use narf_driver_macros::narf_driver;
 
-#[cfg(feature = "builtin")]
 extern crate alloc;
 
 // The driver reaches the USB host stack through `crate::…` paths.
@@ -45,6 +48,12 @@ mod btusb_qca;
 #[cfg(feature = "builtin")]
 mod btusb_rtl;
 
+/// Endpoint discovery and HCI packet framing for USB, shared by both builds.
+pub mod hci_usb;
+
+#[cfg(feature = "module")]
+mod module_probe;
+
 #[cfg(feature = "kernel-test")]
 mod btusb_tests;
 
@@ -56,24 +65,27 @@ narf_driver! {
         author: "narf",
         description: "USB Bluetooth HCI controller",
         target_domain: "net",
+        required_caps: "BusDevice:Write,Bluetooth:Write",
     },
-    register: do_register,
+    register: do_register => i32,
+    exit: module_probe::exit,
 }
 
 /// Built-in: the class-registry entry that gives detach a path to
 /// `detach_btusb_slot` (#890), and the idle-suspend hook.
 #[cfg(feature = "builtin")]
-fn do_register() {
+fn do_register() -> i32 {
     btusb::register_initcalls();
     btusb::register();
+    0
 }
 
 #[cfg(feature = "module")]
-fn do_register() {
-    module_probe::register();
+fn do_register() -> i32 {
+    module_probe::register()
 }
 
-#[cfg(feature = "builtin")]
+#[cfg(all(feature = "builtin", not(feature = "module-only")))]
 fn bind_hook<'a>(
     xhci: &'a xhci::Xhci,
     slot_id: u8,
@@ -89,7 +101,7 @@ fn bind_hook<'a>(
     })
 }
 
-#[cfg(feature = "builtin")]
+#[cfg(all(feature = "builtin", not(feature = "module-only")))]
 fn wake_watch_hook(xhci: &xhci::Xhci) -> narf_drivers_usb::bluetooth_hooks::HookFuture<'_, ()> {
     alloc::boxed::Box::pin(btusb::wake_suspended_ports(xhci))
 }
@@ -99,65 +111,19 @@ fn wake_watch_hook(xhci: &xhci::Xhci) -> narf_drivers_usb::bluetooth_hooks::Hook
 /// The hooks are installed immediately, not from an initcall: they only
 /// publish kernel-resident functions, and must be in place before the USB
 /// supervisor's first attach pass.
+///
+/// With `module-only` nothing is installed: no binder, no wake watch and no
+/// class-registry entry, so the attach cascade offers Bluetooth interfaces
+/// to the module class registry, where a loaded `btusb.ko` binds them.
 #[cfg(feature = "builtin")]
 pub fn register_initcalls() {
-    narf_drivers_usb::bluetooth_hooks::set_binder(bind_hook);
-    narf_drivers_usb::bluetooth_hooks::set_wake_watch(wake_watch_hook);
-    narf_init::register(narf_init::Stage::Subsys, "usb-btusb", || {
-        register();
-        narf_init::InitResult::Ok
-    });
-}
-
-/// Loadable-module registration path (registration-only; `-ENOSYS` probe).
-/// Links only the `narf_register_usb_driver` KSYMTAB import.
-#[cfg(feature = "module")]
-mod module_probe {
-    /// `usb_device_id` match flags (`narf_bus::module_usb`).
-    const MATCH_INT_CLASS: u16 = 1 << 1;
-    const MATCH_INT_SUBCLASS: u16 = 1 << 2;
-    const MATCH_INT_PROTOCOL: u16 = 1 << 3;
-    /// `btusb::BTUSB_CLASS_MATCH`: Wireless Controller / RF / Bluetooth.
-    const USB_CLASS_WIRELESS: u8 = 0xE0;
-    const USB_SUBCLASS_RF: u8 = 0x01;
-    const USB_PROTOCOL_BLUETOOTH: u8 = 0x01;
-    const NAME: &[u8] = b"btusb-module";
-
-    unsafe extern "C" {
-        fn narf_register_usb_driver(
-            name: *const u8,
-            name_len: usize,
-            match_flags: u16,
-            vendor: u16,
-            product: u16,
-            class: u8,
-            subclass: u8,
-            protocol: u8,
-            probe: usize,
-        ) -> i32;
-    }
-
-    extern "C" fn probe_c(_dev_token: u64, _reserved: u64) -> i32 {
-        // -ENOSYS: transfers are exported (`narf_usb_*`), but there is no
-        // HCI-transport sink to hand the host stack events and ACL data.
-        -38
-    }
-
-    pub fn register() {
-        // SAFETY: `NAME` is 'static; `probe_c` is a valid extern "C" fn.
-        // The loader unregisters the match before unmapping this image.
-        unsafe {
-            narf_register_usb_driver(
-                NAME.as_ptr(),
-                NAME.len(),
-                MATCH_INT_CLASS | MATCH_INT_SUBCLASS | MATCH_INT_PROTOCOL,
-                0,
-                0,
-                USB_CLASS_WIRELESS,
-                USB_SUBCLASS_RF,
-                USB_PROTOCOL_BLUETOOTH,
-                probe_c as usize,
-            );
-        }
+    #[cfg(not(feature = "module-only"))]
+    {
+        narf_drivers_usb::bluetooth_hooks::set_binder(bind_hook);
+        narf_drivers_usb::bluetooth_hooks::set_wake_watch(wake_watch_hook);
+        narf_init::register(narf_init::Stage::Subsys, "usb-btusb", || {
+            register();
+            narf_init::InitResult::Ok
+        });
     }
 }

@@ -5350,7 +5350,8 @@ const COMPRESSED_DRIVER_MODULE_FIXTURES: &[(&str, &str, &str)] = &[
         "narf-drivers-bluetooth-btintel-pcie",
         "btintel_pcie",
         "Intel PCIe Bluetooth",
-    ),
+    ), // The generic USB HCI transport over the USB and HCI KABI.
+    ("narf-drivers-bluetooth-btusb", "btusb", "btusb"),
 ];
 
 /// Every dual-build driver package whose `.ko` the kernel-test image stages
@@ -5393,6 +5394,7 @@ const DRIVER_MODULE_FIXTURE_TESTS: &[(&str, &[&str])] = &[
         "narf-drivers-bluetooth-btintel-pcie",
         &["modules/e2e/btintel-pcie"],
     ),
+    ("narf-drivers-bluetooth-btusb", &["modules/e2e/btusb"]),
 ];
 
 /// The kernel-test subtree every driver `.ko` fixture smoke lives under.

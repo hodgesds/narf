@@ -9,11 +9,15 @@ host stack as an `HciTransport`. The USB host stack (`narf-drivers-usb`)
 reaches this crate only through its `bluetooth_hooks` slots (attach-cascade
 binder, wake watch), installed by `register_initcalls`.
 
-Dual-build: the built-in build compiles the real driver; the `.ko` build
-registers the Bluetooth interface match through the `narf_register_usb_driver`
-KSYMTAB export and is registration-only: the USB transfer datapath exists
-(`narf_usb_*`), but no HCI-transport export lets a module hand the host
-stack its events and ACL data yet.
+Dual-build: the built-in build compiles the real driver. The `.ko` build
+(`module_probe.rs`) registers the Bluetooth interface match through
+`narf_register_usb_driver`, runs the HCI transport over the `narf_usb_*`
+exports (commands on EP0, events on interrupt-IN, ACL on the bulk pair,
+framed by `hci_usb.rs`) and publishes each controller with
+`narf_hci_register`. It declines controllers that need vendor firmware
+setup, which the built-in driver runs, and has no SCO (the USB export has
+no isochronous transfers). Build the kernel with this crate's `module-only`
+feature so the built-in binder leaves Bluetooth interfaces to the module.
 
 ```
 cargo narf build build-module --package narf-drivers-bluetooth-btusb \

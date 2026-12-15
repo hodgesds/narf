@@ -193,6 +193,17 @@ and the firmware registry's owner-scoped blob API. HCI traffic is a bounded
 copy of one command, event, ACL or SCO packet across the device ABI. The
 transport is withdrawn before retiring the device context on remove or unload.
 
+`btusb.ko` is the generic USB transport over the same export: it reads the
+HCI interface's endpoints from the configuration descriptor, sends commands as
+class requests on EP0 and ACL data on bulk-OUT, frames events and ACL data
+from the interrupt-IN and bulk-IN transfers, and parks the host pump across
+system sleep. It registers controllers that speak plain HCI. Ones that need
+a vendor firmware download (Intel, Realtek, MediaTek, Qualcomm, Broadcom
+patch RAM) are declined and stay with the built-in driver, and SCO is
+refused with `-EOPNOTSUPP` because the USB export has no isochronous
+transfers. The btusb crate's `module-only` feature keeps the built-in driver
+from binding so the module receives USB Bluetooth interfaces.
+
 `btusb_quirks::identify` includes the MT7922 USB alias `0e8d:0616`.
 Selecting the MediaTek family requires USB setup to verify runtime chip/ROM
 identity and complete firmware/protocol enable before generic HCI commands.

@@ -11,9 +11,14 @@
 #     `usb-btusb` initcalls.
 #   * `module`: `cargo narf build build-module --package
 #     narf-drivers-bluetooth-btusb --no-default-features --features module`.
-#     Registration-only: registers the Bluetooth interface match (0xE0/0x01/
-#     0x01) through `narf_register_usb_driver`; the probe returns -ENOSYS until
-#     an HCI-transport module export exists (USB transfers are exported).
+#     Registers the Bluetooth interface match (0xE0/0x01/0x01) through
+#     `narf_register_usb_driver` and runs the HCI transport over the
+#     `narf_usb_*` exports, handing controllers to the host stack with
+#     `narf_hci_register`. Controllers that need vendor firmware setup stay
+#     with the built-in driver.
+#   * `module-only` (with `builtin`): keep the built-in driver from binding
+#     (no attach-cascade binder, wake watch or class-registry entry), so a
+#     loaded `btusb.ko` gets the devices.
 #
 # Tests gate on a dedicated `kernel-test` feature implying `builtin`.
 
@@ -38,7 +43,8 @@ builtin = [
     "dep:narf-init", "dep:narf-lib", "dep:narf-power", "dep:narf-scheduler",
     "dep:narf-time",
 ]
-module = []
+module = ["dep:narf-module-rt"]
+module-only = []
 kernel-test = [
     "builtin", "dep:narf-kernel-test",
     "narf-bluetooth/kernel-test", "narf-drivers-usb/kernel-test",
@@ -58,6 +64,8 @@ narf-lib          = { path = "../../../lib", optional = true }
 narf-power        = { path = "../../../power", optional = true }
 narf-scheduler    = { path = "../../../scheduler", optional = true }
 narf-time         = { path = "../../../time", optional = true }
+
+narf-module-rt    = { path = "../../../modules/rt", optional = true }
 
 narf-kernel-test  = { path = "../../../verification/kernel-test", optional = true }
 
