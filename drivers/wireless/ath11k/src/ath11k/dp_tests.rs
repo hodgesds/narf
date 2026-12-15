@@ -1398,8 +1398,9 @@ fn smoke_ath11k_dp_rx_negatives() -> TestResult {
         rx.len() == 1 && rx[0].decap == 0 && rx[0].frame.len() == ETH_HLEN + 20 - 4,
         "only the raw MPDU delivered, FCS trimmed"
     );
-    // Entries skipped for their cookie or push reason are not counted.
-    check!(n == 7, "seven MSDUs reaped");
+    // Entries skipped for their cookie or push reason are charged:
+    // seven MSDUs + unknown cookie + buf_id 0 + err push.
+    check!(n == 10, "every consumed entry charged");
     check!(
         s.rx_invalid_cookie == 1,
         "invalid buf_id counted (buf_id 0 silently)"
@@ -1550,7 +1551,7 @@ fn smoke_ath11k_dp_rx_wbm_err_null_q_desc() -> TestResult {
 
     let (n, rx) = r.dp.rx_process_wbm_err(&mut r.hal, &r.io, 64);
     let s = &r.dp.stats;
-    check!(n == 5, "five buffers reaped (the bad-rbm one is not)");
+    check!(n == 6, "five buffers reaped + bad-rbm entry charged");
     check!(rx.len() == 1, "one MSDU delivered");
     check!(
         rx[0].frame == eth_frame(0x0800, &[9; 12]) && rx[0].from_err_path && rx[0].tid == 6,
@@ -1841,8 +1842,12 @@ fn smoke_ath11k_dp_rxdma_err_link_desc_return() -> TestResult {
     check!(err.produce(&r.io, &e), "rxdma err entry");
     let n = r.dp.process_rxdma_err_for(&mut r.hal, &r.io, 0, 0, 64);
     check!(
-        n == 2,
-        "Linux returns processed + 1 (quota-- post-decrement)"
+        n == 1,
+        "one entry consumed; Linux's quota-- phantom +1 is not reproduced"
+    );
+    check!(
+        r.dp.process_rxdma_err_for(&mut r.hal, &r.io, 0, 0, 64) == 0,
+        "empty RXDMA err ring is no work"
     );
     check!(r.dp.stats.rxdma_error[3] == 1, "rxdma_error[DECRYPT]");
     // Freed ids are the lowest free ones, so the replenish reposts them
@@ -1915,7 +1920,7 @@ fn smoke_ath11k_dp_reo_exception_drop() -> TestResult {
 
     let n = r.dp.process_rx_err(&mut r.hal, &r.io, 64);
     let s = &r.dp.stats;
-    check!(n == 2, "two buffers reaped");
+    check!(n == 4, "two buffers reaped + parse/rbm entries charged");
     check!(
         s.err_ring_pkts == 4 && s.reo_error[5] == 4,
         "every entry counted"
@@ -2001,27 +2006,54 @@ fn smoke_ath11k_dp_reo_status() -> TestResult {
             && st.produce(&r.io, &ent(0x99, 7, 2)),
         "status entries"
     );
-    let out = r.dp.process_reo_status(&mut r.hal, &r.io);
+    let (consumed, out) = r.dp.process_reo_status(&mut r.hal, &r.io, 2);
+    check!(consumed == 2 && out.len() == 1, "budget caps status drain");
+    let (consumed, out) = r.dp.process_reo_status(&mut r.hal, &r.io, 64);
+    check!(consumed == 1, "remaining status consumed next pass");
     check!(
-        out == [
-            ReoStatus {
-                tag: 0x137,
-                cmd_num: 5,
-                cmd_status: 1
-            },
-            ReoStatus {
-                tag: 0x99,
-                cmd_num: 7,
-                cmd_status: 2
-            },
-        ],
-        "uniform headers"
+        out == [ReoStatus {
+            tag: 0x99,
+            cmd_num: 7,
+            cmd_status: 2
+        }],
+        "uniform header of the entry past the first budget"
     );
     check!(r.dp.stats.reo_status_unknown == 1, "unknown tag skipped");
     check!(r.io.reg(shadow_of(REO_STATUS_TP)) == 3 * 26, "TP published");
     TestResult::Pass
 }
 kernel_test_in!("drivers/wireless/ath11k", smoke_ath11k_dp_reo_status);
+
+/// Bad entries on the error rings are charged against the budget, so a
+/// ring of nothing but parse failures stops at the budget instead of
+/// draining unbounded at work_done 0 (#3721 slice 3).
+fn smoke_ath11k_dp_err_budget_charges_bad_entries() -> TestResult {
+    let mut r = rig(SMALL);
+    let mut rel = umac_dst(&r.io, WBM2SW3_R0, WBM2SW3_TP);
+    for _ in 0..3 {
+        // Wrong return buffer manager (SW0): parse error, no buffer.
+        check!(
+            rel.produce(&r.io, &wbm_rx_err(0x1000, 300, 3, 2, 0, 0)),
+            "bad-rbm entry"
+        );
+    }
+    let (n, rx) = r.dp.rx_process_wbm_err(&mut r.hal, &r.io, 2);
+    check!(n == 2 && rx.is_empty(), "budget caps bad-entry drain");
+    check!(
+        r.dp.stats.wbm_err_parse == 2,
+        "third entry left for next pass"
+    );
+    let (n, _) = r.dp.rx_process_wbm_err(&mut r.hal, &r.io, 2);
+    check!(
+        n == 1 && r.dp.stats.wbm_err_parse == 3,
+        "remainder next pass"
+    );
+    TestResult::Pass
+}
+kernel_test_in!(
+    "drivers/wireless/ath11k",
+    smoke_ath11k_dp_err_budget_charges_bad_entries
+);
 
 fn smoke_ath11k_dp_mon_status_reap() -> TestResult {
     let mut r = rig(SMALL);
@@ -2763,10 +2795,7 @@ fn smoke_ath11k_dp_service_srng_groups() -> TestResult {
     );
     // Group 1 = RXDMA err of mac 1 (rxdma2host[1] = 2); group 11 out of range.
     let o1 = r.dp.service_srng(&mut r.hal, &r.io, 1, 64);
-    check!(
-        o1.work_done == 1,
-        "mac 1 rxdma err ring polled (Linux's +1)"
-    );
+    check!(o1.work_done == 0, "empty mac 1 rxdma err ring is no work");
     check!(
         r.dp.service_srng(&mut r.hal, &r.io, 11, 64) == DpServiceOutput::default(),
         "no group 11"

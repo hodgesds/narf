@@ -3412,17 +3412,36 @@ impl Dp {
                 let cookie = field_get(BUFFER_ADDR_INFO1_SW_COOKIE, d[1]);
                 let buf_id = field_get(DP_RXDMA_BUF_COOKIE_BUF_ID, cookie);
                 let mac_id = field_get(DP_RXDMA_BUF_COOKIE_PDEV_ID, cookie) as u8;
+                // Every entry taken off the ring is charged, valid or
+                // not: an uncharged parse/invalid path drains a ring
+                // firmware keeps refilling without bound and reports
+                // work_done 0 for it (tracker #3721 slice 3). Linux
+                // charges only reaped MSDUs here; NARF's work_done also
+                // drives its reschedule decision, so it must see the
+                // entries actually consumed.
                 if buf_id == 0 {
+                    total_msdu_reaped += 1;
+                    if total_msdu_reaped >= budget {
+                        break;
+                    }
                     continue;
                 }
                 let Some((data, is_frag)) = self.take_rx_buf_frag_for(mac_id as u32, buf_id) else {
                     self.stats.rx_invalid_cookie += 1;
+                    total_msdu_reaped += 1;
+                    if total_msdu_reaped >= budget {
+                        break;
+                    }
                     continue;
                 };
                 Self::bump_reaped(&mut reaped, mac_id as u32);
                 let push = field_get(HAL_REO_DEST_RING_INFO0_PUSH_REASON, d[7]);
                 if push != reo::PUSH_REASON_ROUTING_INSTRUCTION {
                     self.stats.hal_reo_error[ring] += 1;
+                    total_msdu_reaped += 1;
+                    if total_msdu_reaped >= budget {
+                        break;
+                    }
                     continue;
                 }
                 let mut skb = RxSkb::new(data, mac_id);
@@ -3448,7 +3467,7 @@ impl Dp {
             }
             // The hardware may have moved HP after we cached it: retry so
             // a partially reaped MPDU completes in this pass.
-            if !done && hal.dst_num_free(id, true) != 0 {
+            if !done && total_msdu_reaped < budget && hal.dst_num_free(id, true) != 0 {
                 hal.access_end(io, id);
                 continue;
             }
@@ -3791,22 +3810,40 @@ impl Dp {
             if let Some(c) = self.stats.reo_error.get_mut(err_code) {
                 *c += 1;
             }
+            // Parse/link/rbm failures are charged like reaped buffers
+            // (see process_rx): otherwise a ring of nothing but bad
+            // entries drains unbounded at work_done 0.
             if (push != reo::PUSH_REASON_ERR_DETECTED
                 && push != reo::PUSH_REASON_ROUTING_INSTRUCTION)
                 || field_get(HAL_REO_DEST_RING_INFO0_BUFFER_TYPE, d[7])
                     != reo::BUFFER_TYPE_LINK_DESC
             {
                 self.stats.reo_err_parse += 1;
+                tot_n_bufs_reaped += 1;
+                if tot_n_bufs_reaped >= quota {
+                    break;
+                }
+                budget = quota - tot_n_bufs_reaped;
                 continue;
             }
             let (paddr, desc_bank, _) = buf_addr_get(d[0], d[1]);
             let Some((cookies, rbm_v)) = self.msdu_link_info(desc_bank, paddr) else {
                 self.stats.link_desc_lookup_fail += 1;
+                tot_n_bufs_reaped += 1;
+                if tot_n_bufs_reaped >= quota {
+                    break;
+                }
+                budget = quota - tot_n_bufs_reaped;
                 continue;
             };
             if rbm_v != rbm::WBM_IDLE_DESC_LIST && rbm_v != rbm::SW1_BM && rbm_v != rbm::SW3_BM {
                 self.stats.invalid_rbm += 1;
                 let _ = self.link_desc_return(hal, io, [d[0], d[1]], HAL_WBM_REL_BM_ACT_REL_MSDU);
+                tot_n_bufs_reaped += 1;
+                if tot_n_bufs_reaped >= quota {
+                    break;
+                }
+                budget = quota - tot_n_bufs_reaped;
                 continue;
             }
             let is_frag = d[2] & RX_MPDU_DESC_INFO0_FRAG_FLAG != 0;
@@ -3836,7 +3873,7 @@ impl Dp {
         if tot_n_bufs_reaped != 0 {
             self.replenish_reaped(hal, io, &reaped);
         }
-        tot_n_bufs_reaped
+        tot_n_bufs_reaped.min(quota)
     }
 
     /// Linux `ath11k_dp_rx_process_wbm_err` (+ `ath11k_dp_rx_wbm_err`,
@@ -3867,15 +3904,21 @@ impl Dp {
             let ty = field_get(HAL_WBM_RELEASE_INFO0_DESC_TYPE, info0);
             let src = field_get(HAL_WBM_RELEASE_INFO0_REL_SRC_MODULE, info0);
             let mgr = field_get(BUFFER_ADDR_INFO1_RET_BUF_MGR, d[1]) as u8;
+            // Charged like a reaped buffer (see process_rx): bad
+            // entries must not drain unbounded at work_done 0.
             if ty != HAL_WBM_REL_DESC_TYPE_REL_MSDU
                 || (src != rel_src::RXDMA && src != rel_src::REO)
             {
                 self.stats.wbm_err_parse += 1;
+                total += 1;
+                budget -= 1;
                 continue;
             }
             if mgr != rbm::SW1_BM && mgr != rbm::SW3_BM {
                 self.stats.invalid_rbm += 1;
                 self.stats.wbm_err_parse += 1;
+                total += 1;
+                budget -= 1;
                 continue;
             }
             let cookie = field_get(BUFFER_ADDR_INFO1_SW_COOKIE, d[1]);
@@ -3896,6 +3939,8 @@ impl Dp {
             // host reinjected can come back here too.
             let Some((data, is_frag)) = self.take_rx_buf_frag_for(mac_id as u32, buf_id) else {
                 self.stats.rx_invalid_cookie += 1;
+                total += 1;
+                budget -= 1;
                 continue;
             };
             total += 1;
@@ -4051,8 +4096,12 @@ impl Dp {
     /// service: the group mask's bit selects the RXDMA ring, the `ar`
     /// selects the pdev). Count the error code, free the MSDUs of each
     /// link descriptor, return the link descriptor. Returns
-    /// `budget - quota` as Linux does. Each freed buffer is taken from
-    /// the pdev its cookie names and replenished to that pdev.
+    /// the entries consumed. Linux returns `budget - quota` with a
+    /// `quota--` post-decrement, i.e. processed + 1 even on an empty
+    /// ring; NARF deliberately does not reproduce that phantom unit,
+    /// because its work_done drives reschedule/polled-without-IRQ
+    /// accounting and an empty ring is no work. Each freed buffer is
+    /// taken from the pdev its cookie names and replenished to that pdev.
     pub fn process_rxdma_err_for(
         &mut self,
         hal: &mut Hal,
@@ -4075,14 +4124,13 @@ impl Dp {
         let mut returns: Vec<[u32; 2]> = Vec::new();
         hal.access_begin(id);
         loop {
-            let q = quota;
-            quota -= 1;
-            if q == 0 {
+            if quota == 0 {
                 break;
             }
             let Some(off) = hal.dst_get_next_entry(id) else {
                 break;
             };
+            quota -= 1;
             let d: [u32; 8] = rd_desc(hal, id, off);
             let (paddr, desc_bank, _) = buf_addr_get(d[0], d[1]);
             let code = field_get(HAL_REO_ENTR_RING_INFO1_RXDMA_ERROR_CODE, d[6]) as usize;
@@ -4118,12 +4166,25 @@ impl Dp {
 
     /// Linux `ath11k_dp_process_reo_status`: the uniform header of every
     /// status entry. Matching against the pending command list is
-    /// `Dp::reo_status_handler` (`dp_peer`).
-    pub fn process_reo_status(&mut self, hal: &mut Hal, io: &impl ChipIo) -> Vec<ReoStatus> {
+    /// `Dp::reo_status_handler` (`dp_peer`). Linux drains the ring
+    /// unbounded and charges none of it; NARF caps it at `budget`
+    /// entries and returns the count consumed (unknown tags included)
+    /// so the caller can charge work_done and reschedule for the rest.
+    pub fn process_reo_status(
+        &mut self,
+        hal: &mut Hal,
+        io: &impl ChipIo,
+        budget: u32,
+    ) -> (u32, Vec<ReoStatus>) {
         let id = self.reo_status_ring.ring_id;
         let mut out = Vec::new();
+        let mut consumed = 0u32;
         hal.access_begin(id);
-        while let Some(off) = hal.dst_get_next_entry(id) {
+        while consumed < budget {
+            let Some(off) = hal.dst_get_next_entry(id) else {
+                break;
+            };
+            consumed += 1;
             let w0 = hal.desc_rd(id, off, 0);
             let tag = field_get(HAL_SRNG_TLV_HDR_TAG, w0);
             use status_tag as t;
@@ -4146,7 +4207,7 @@ impl Dp {
             }
         }
         hal.access_end(io, id);
-        out
+        (consumed, out)
     }
 
     /// Linux `ath11k_dp_rx_reap_mon_status_ring` for pdev
@@ -4227,11 +4288,11 @@ impl Dp {
             let id = ring.refill_buf_ring.ring_id;
             hal.access_begin(id);
             while *budget > 0 {
-                *budget -= 1;
                 let Some(off) = hal.src_peek(id) else {
                     pdev.mon.buf_state = MonBufState::Replenish;
                     break;
                 };
+                *budget -= 1;
                 let (paddr, cookie, _) =
                     buf_addr_get(hal.desc_rd(id, off, 0), hal.desc_rd(id, off, 1));
                 if paddr != 0 {
@@ -4496,7 +4557,9 @@ impl Dp {
             }
         }
         if mask.reo_status[grp_id] != 0 {
-            o.reo_status = self.process_reo_status(hal, io);
+            let (n, st) = self.process_reo_status(hal, io, budget as u32);
+            o.reo_status = st;
+            account!(n);
         }
         for mac_id in &pdevs {
             for j in 0..self.cfg.num_rxdma_per_pdev {

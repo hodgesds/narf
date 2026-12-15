@@ -952,7 +952,7 @@ fn smoke_ath11k_dp_peer_flush_threshold() -> TestResult {
     // 68 deletes; statuses dispatched in four batches of 17.
     let mut flushes = Vec::new();
     for _ in 0..4 {
-        let st = r.dp.process_reo_status(&mut r.hal, &r.io);
+        let (_, st) = r.dp.process_reo_status(&mut r.hal, &r.io, u32::MAX);
         for s in st.chunks(17) {
             r.dp.reo_status_handler(&mut r.hal, &r.io, s, 5);
             flushes.extend(r.cmd.consume_all(&r.io));
