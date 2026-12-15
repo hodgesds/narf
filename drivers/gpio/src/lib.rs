@@ -26,6 +26,7 @@
 
 extern crate alloc;
 
+pub mod acpi_opregion;
 pub mod amd_fch;
 pub mod bcm2835;
 pub mod chardev;
@@ -179,6 +180,13 @@ pub fn register_initcalls() {
         } else {
             InitResult::Ok
         }
+    });
+    // GeneralPurposeIo OpRegions (Linux `acpi_gpiochip_request_regions`):
+    // installed once the controllers above have registered, so AML that
+    // drives a GPIO line from `_PS0` / `_RST` reaches the hardware.
+    narf_init::register(Stage::Device, "acpi-gpio-opregion", || {
+        acpi_opregion::install();
+        InitResult::Ok
     });
 }
 
