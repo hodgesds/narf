@@ -20,10 +20,17 @@ use crate::opcode;
 use crate::transport::{HciTransport, TransportError};
 use crate::Bluetooth;
 
-/// Default Event Mask per §7.3.1: 0x0000_1FFF_FFFF_FFFF — every event the
-/// host is interested in for a generic bring-up. Shared by bring-up
-/// and mgmt power-on (issue #815) so the two cannot drift apart.
-pub const DEFAULT_EVENT_MASK: [u8; 8] = [0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0x1F, 0x00, 0x00];
+/// Event Mask (§7.3.1) set at bring-up and mgmt power-on (issue
+/// #815), so the two cannot drift apart: the spec default
+/// 0x0000_1FFF_FFFF_FFFF plus what Linux `hci_setup_event_mask` adds
+/// for a host that pairs on BR/EDR and runs LE —
+/// Extended Inquiry Result (bit 46), Encryption Key Refresh Complete
+/// (47), the Secure Simple Pairing events IO Capability Request
+/// through Simple Pairing Complete (48..53), User Passkey
+/// Notification (58), Keypress Notification (59), Remote Host
+/// Supported Features Notification (60) and LE Meta (61). Without
+/// bits 48..53 a controller never asks the host about a pairing.
+pub const DEFAULT_EVENT_MASK: [u8; 8] = [0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xDF, 0x3F, 0x3C];
 
 /// Phases a controller passes through during bring-up.
 #[repr(u8)]
