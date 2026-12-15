@@ -619,6 +619,83 @@ fn smoke_sink_state_machine_5v3a_contract() -> TestResult {
 }
 kernel_test_in!("usbpd/tcpm", smoke_sink_state_machine_5v3a_contract);
 
+fn smoke_sink_negotiated_rev_r2_ready_replies() -> TestResult {
+    use crate::bootstrap_usbpd_authority;
+    use crate::message::RevisionDataObject;
+
+    // A Rev 2.0 source: caps header says R2_0, so the sink must
+    // negotiate down (Linux tcpm negotiated_rev), stamp R2_0 on
+    // its Request, answer Get_Revision, and answer an unsupported
+    // Ready request with Reject (Not_Supported is Rev 3.0+ only).
+    let tcpc = Arc::new(FakeTcpc::new());
+    let port = Arc::new(SinkPort::new(tcpc.clone()));
+    let cap = bootstrap_usbpd_authority();
+    tcpc.set_cc(CcState::Rp3A0, CcState::Open);
+    for _ in 0..5 {
+        let _ = port.step(&cap).unwrap();
+    }
+    let pdos = [SourcePdo::Fixed {
+        voltage_mv: 5000,
+        max_current_ma: 3000,
+        epr_mode_capable: false,
+    }];
+    let caps_h = Header::data(
+        DataMsg::SourceCapabilities,
+        DataRole::Dfp,
+        PowerRole::Source,
+        SpecRev::R2_0,
+        0,
+        1,
+    );
+    tcpc.enqueue_rx(encode_message(caps_h, &[pdos[0].encode()]));
+    let _ = port.step(&cap).unwrap(); // WaitCaps -> EvaluateCaps
+    if port.negotiated_rev() != SpecRev::R2_0 {
+        return TestResult::Fail("negotiated_rev did not drop to R2_0");
+    }
+    let _ = port.step(&cap).unwrap(); // EvaluateCaps -> SelectCapability
+    let _ = port.step(&cap).unwrap(); // Request sent
+    let sent = tcpc.sent_frames();
+    let Some((req_h, _)) = sent.last().and_then(|f| decode_message(f)) else {
+        return TestResult::Fail("no Request frame");
+    };
+    if req_h.spec_rev != SpecRev::R2_0 {
+        return TestResult::Fail("Request header not stamped R2_0");
+    }
+    tcpc.enqueue_rx(ctrl_frame(CtrlMsg::Accept, 1));
+    let _ = port.step(&cap).unwrap();
+    tcpc.enqueue_rx(ctrl_frame(CtrlMsg::PsRdy, 2));
+    let _ = port.step(&cap).unwrap();
+    if port.state() != SinkState::Ready {
+        return TestResult::Fail("did not reach Ready with R2_0 partner");
+    }
+    // Get_Revision -> Revision data message with our RMDO.
+    tcpc.enqueue_rx(ctrl_frame(CtrlMsg::GetRevision, 3));
+    let _ = port.step(&cap).unwrap();
+    let sent = tcpc.sent_frames();
+    let Some((rev_h, rev_objs)) = sent.last().and_then(|f| decode_message(f)) else {
+        return TestResult::Fail("no Revision reply");
+    };
+    if DataMsg::from_u8(rev_h.msg_type) != Some(DataMsg::Revision)
+        || rev_h.spec_rev != SpecRev::R2_0
+        || rev_objs.first().copied() != Some(RevisionDataObject::CURRENT.encode())
+    {
+        return TestResult::Fail("Get_Revision reply wrong");
+    }
+    // Get_Status (unsupported here) at R2_0 -> Reject, not silence.
+    tcpc.enqueue_rx(ctrl_frame(CtrlMsg::GetStatus, 4));
+    let _ = port.step(&cap).unwrap();
+    let sent = tcpc.sent_frames();
+    let Some((rej_h, _)) = sent.last().and_then(|f| decode_message(f)) else {
+        return TestResult::Fail("no unsupported reply");
+    };
+    if CtrlMsg::from_u8(rej_h.msg_type) != Some(CtrlMsg::Reject) || port.state() != SinkState::Ready
+    {
+        return TestResult::Fail("unsupported Ready request not Reject at R2_0");
+    }
+    TestResult::Pass
+}
+kernel_test_in!("usbpd/tcpm", smoke_sink_negotiated_rev_r2_ready_replies);
+
 /// #1193: after `reset()`, a sink that held a contract must report
 /// no contract and must run a *fresh* negotiation on re-attach —
 /// the new partner's capabilities, not the stale ones, decide the
