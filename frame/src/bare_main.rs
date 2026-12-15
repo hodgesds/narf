@@ -23,6 +23,7 @@ extern crate alloc;
 // name pick themselves up — these are the test-only ones.)
 extern crate narf_bluetooth as _;
 extern crate narf_drivers_crypto;
+extern crate narf_drivers_dma as _;
 extern crate narf_drivers_fs_9p as _;
 extern crate narf_drivers_fs_btrfs;
 extern crate narf_drivers_fs_exfat as _;

@@ -110,6 +110,7 @@ members = [
     "drivers/gpu/nvidia",
     "drivers/psp",
     "drivers/crypto",
+    "drivers/dma",
     "drivers/storage",
     "drivers/storage/core",
     "drivers/storage/ahci",
