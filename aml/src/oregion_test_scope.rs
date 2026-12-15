@@ -12,6 +12,8 @@ pub(crate) struct TestRegions {
     regions: alloc::vec::Vec<super::OpRegionInfo>,
     fields: alloc::vec::Vec<super::FieldInfo>,
     deferred: alloc::vec::Vec<super::RegionArgs>,
+    connections: alloc::vec::Vec<(alloc::string::String, super::FieldConnectionInfo)>,
+    gpio_handler: Option<super::GpioRegionHandler>,
 }
 
 impl TestRegions {
@@ -20,6 +22,8 @@ impl TestRegions {
             regions: core::mem::take(&mut *super::REGIONS.lock()),
             fields: core::mem::take(&mut *super::FIELDS.lock()),
             deferred: core::mem::take(&mut *super::DEFERRED_REGIONS.lock()),
+            connections: core::mem::take(&mut *super::FIELD_CONNECTIONS.lock()),
+            gpio_handler: super::GPIO_REGION_HANDLER.lock().take(),
         }
     }
 }
@@ -29,5 +33,7 @@ impl Drop for TestRegions {
         core::mem::swap(&mut *super::REGIONS.lock(), &mut self.regions);
         core::mem::swap(&mut *super::FIELDS.lock(), &mut self.fields);
         core::mem::swap(&mut *super::DEFERRED_REGIONS.lock(), &mut self.deferred);
+        core::mem::swap(&mut *super::FIELD_CONNECTIONS.lock(), &mut self.connections);
+        *super::GPIO_REGION_HANDLER.lock() = self.gpio_handler;
     }
 }

@@ -29,6 +29,7 @@ pub mod control;
 pub mod ctap;
 pub mod device;
 pub mod dfu;
+pub mod dwc2;
 pub mod ehci;
 mod enumeration_wait;
 pub mod fingerprint;
@@ -272,6 +273,12 @@ pub fn register_initcalls() {
     });
     narf_init::register(Stage::Subsys, "uhci", || {
         uhci::register_pci_driver();
+        InitResult::Ok
+    });
+    // DWC2 (Pi 4 USB-C OTG port): DT claim + core
+    // identification; binds nothing where the node is absent.
+    narf_init::register(Stage::Subsys, "dwc2", || {
+        dwc2::register_dt_driver();
         InitResult::Ok
     });
     // Stage::Device runs after Stage::Subsys, so the xHCI controller

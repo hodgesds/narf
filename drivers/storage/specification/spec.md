@@ -72,11 +72,20 @@ All driver code is derived strictly from the references below.
 
 - **Linux `drivers/mtd/`** (v7.4-rc7), GPL-2.0-or-later: the `mtd`
   crate is a credited derived work of `mtdcore.c`, `mtdpart.c`,
-  `mtdchar.c`, `mtdblock.c`, `mtd_blkdevs.c`, `parsers/cmdlinepart.c`, `parsers/ofpart_core.c`,
-  `devices/mtdram.c`, `include/linux/mtd/mtd.h` and
-  `include/uapi/mtd/mtd-abi.h` (per-file credit headers). The
+  `mtdchar.c`, `mtdblock.c`, `mtd_blkdevs.c`, `mtdconcat.c`, `parsers/cmdlinepart.c`, `parsers/ofpart_core.c`,
+  `devices/mtdram.c`, `chips/cfi_probe.c`, `chips/gen_probe.c`,
+  `chips/cfi_util.c`, `chips/cfi_cmdset_0001.c`,
+  `chips/cfi_cmdset_0002.c`, `maps/physmap-core.c`,
+  `spi-nor/core.c`, `spi-nor/core.h`, `spi-nor/sfdp.c`,
+  `spi-nor/sfdp.h`, `spi-nor/gigadevice.c`, `spi-nor/macronix.c`,
+  `spi-nor/winbond.c`, `include/linux/mtd/spi-nor.h`,
+  `include/linux/mtd/mtd.h`, `include/linux/mtd/cfi.h` and
+  `include/uapi/mtd/mtd-abi.h` (per-file credit headers), with the
+  op encoding of `drivers/spi/spi-mem.c` and
+  `include/linux/spi/spi-mem.h`. The
   "no GPL source" note above covers the other drivers only.
-- **Devicetree `mtd/partitions/fixed-partitions.yaml`** binding.
+- **Devicetree `mtd/partitions/fixed-partitions.yaml`** and
+  **`mtd/mtd-physmap.yaml`** bindings.
 
 ## Scope
 
@@ -122,6 +131,54 @@ All driver code is derived strictly from the references below.
   volatile write cache whose flush writes the block back and syncs.
   It takes the registry's major 259, not 31, and writes back on
   flush or removal rather than on last close.
+- **CFI NOR flash and physmap** (`mtd`): `cfi_probe` finds the bus
+  geometry the way `genprobe_new_chip()` does (interleave from one
+  chip per byte down, device type x8 to x32, commands replicated per
+  lane and addresses scaled, the x16-in-x8 unlock tweak), enters
+  query mode with `cfi_qry_mode_on()`'s five sequences, reads the
+  identification table and JEDEC ID, and counts chip sets along the
+  map with alias detection. Erase regions come from the table per
+  chip, scaled by the interleave; top-boot AMD parts are swapped from
+  the primary extended query. The Intel command set (`0x0001`, also
+  `0x0003` and `0x0200`) programs words, erases blocks with the
+  status-register errno mapping and retries, and locks, unlocks and
+  reads block lock status; the AMD set (`0x0002`, `0x0701`) programs
+  and sector-erases with the unlock cycles, `chip_good()` polling and
+  the `0xF0` reset and retries. `mtd_concat_create()` joins several
+  banks (uniform erase size gives no regions, otherwise merged runs).
+  The `cfi-flash` DT binding (`physmap-core.c`) maps each `reg` bank,
+  requires `bank-width`, names banks `linux,mtd-name` or
+  `<address>.<node>`, concatenates, and registers through
+  `mtd_device_parse_register()`. Its DT match is registered when the
+  facade is composed (no initcall), so QEMU aarch64 `virt` gets
+  `0.flash`: 128 MiB of 256 KiB blocks from two banks of two x16
+  chips. Buffered writes, erase suspend, OTP, XIP, vendor fixup
+  tables and the JEDEC and ROM probes are not ported.
+- **SPI NOR flash** (`mtd`): `spi_nor` reads the JEDEC ID (`0x9F`),
+  matches the Winbond, Macronix and GigaDevice parts of the vendor
+  tables, and otherwise takes any chip with an SFDP signature as
+  `spi-nor-generic`. Parameters start from the defaults of
+  `spi_nor_init_default_params()` (256-byte pages, Read and Fast
+  Read, Page Program, 4 KiB and sector erases) and are overridden by
+  SFDP: the newest BFPT (address bytes, density, erase types, page
+  size, the 4-byte mode method and soft reset) and the 4BAIT, whose
+  failure rolls back only that table. `spi_nor_setup()`'s choices
+  follow: Fast Read first, the 4 KiB uniform erase
+  (`MTD_SPI_NOR_USE_4K_SECTORS`), 4-byte addresses above 16 MiB with
+  4-byte opcodes when the 4BAIT has them and otherwise EN4B,
+  WREN + EN4B or the bank register. Writes are split at pages and at
+  the controller's limit (`spi_mem_adjust_op_size()`), each page
+  program and erase is WREN, the operation and a 40 s WIP poll, and a
+  whole-chip erase is the die erase. Operations go through a
+  `SpiMem` (`spi-mem` ops in the 1-1-1 protocol); `SpiDeviceMem`
+  runs them over a `narf-drivers-spi` device lease. No bus driver
+  creates SPI child devices from DT or ACPI yet, so nothing binds a
+  flash automatically: a controller driver calls
+  `spi_nor::new_device()` and registers the result. Erases must be
+  aligned to the erase size at both ends (Linux checks only the
+  length). The sector map table and non-uniform erase, block
+  protection, OTP, quad/octal/DTR modes, vendor fixups, soft reset
+  and suspend are not ported.
 - **AHCI** (`ahci`): binds `8086:2922` / `8086:3a22` by ID and every
   `01:06:01` controller by class (Linux's generic `ahci_pci_tbl` entry; e.g.
   AMD 600-series `1022:43f6`, which Linux drives as `board_ahci` with no
@@ -265,7 +322,8 @@ All driver code is derived strictly from the references below.
   authenticated device-configuration accesses (0x0006/0x0007,
   §6.6.22.4.5/§6.6.22.4.6) — the single-frame protocol is landed;
   these are extensions, not the protocol itself.
-- MTD: OTP areas and `BLKPG` partition editing on `/dev/mtdN`, flash drivers (CFI NOR, SPI-NOR, raw NAND, SPI-NAND),
+- MTD: OTP areas and `BLKPG` partition editing on `/dev/mtdN`, flash drivers (raw NAND, SPI-NAND), SPI NOR beyond the
+  1-1-1 protocol and uniform erase,
   software ECC (Hamming, BCH), BBT, SLC-on-MLC emulation, UBI /
   UBIFS / JFFS2, other partition parsers (RedBoot, AFS, TRX, ...)
   and the NVMEM provider. Each comes as its own change.

@@ -26,7 +26,26 @@ impl AnonReclaimer for TaskAnonReclaimer {
     fn reclaim_anon(&self, ctx: &ReclaimCtx) -> usize {
         // Node/memcg scope is plumbed but not yet applied: the scan
         // still walks every aspace (tracker #3822 remainder).
-        let target_pages = ctx.target_pages;
+        self.reclaim_anon_partitioned(ctx.target_pages, None)
+    }
+
+    fn reclaim_anon_worker(&self, ctx: &ReclaimCtx, worker: usize, workers: usize) -> usize {
+        self.reclaim_anon_partitioned(ctx.target_pages, Some((worker, workers)))
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+impl TaskAnonReclaimer {
+    /// `partition`: this kswapd worker's (index, count); candidate
+    /// ranges are filtered to virtual addresses whose hash bucket
+    /// the worker owns, so parallel workers swap disjoint ranges.
+    /// Deferred-flush/lazyfree tiers stay leader-only (worker 0 /
+    /// unpartitioned) — they are cheap and not range-partitioned.
+    fn reclaim_anon_partitioned(
+        &self,
+        target_pages: usize,
+        partition: Option<(usize, usize)>,
+    ) -> usize {
         use narf_memory::reclaim::plan_reclaim_ranges;
         use narf_scheduler::TaskId;
 
@@ -53,13 +72,17 @@ impl AnonReclaimer for TaskAnonReclaimer {
             // parked frames are already unmapped and only await their batch
             // invalidation, so under pressure they are the cheapest memory
             // in the system.
-            aspace.flush_deferred();
+            if partition.is_none_or(|(worker, _)| worker == 0) {
+                aspace.flush_deferred();
+            }
             let remaining = target_pages - freed;
             // First tier: discard still-clean MADV_FREE pages — no IO, no
             // swap requirement, exactly the pages userspace already declared
             // disposable. Linux reclaims lazyfree pages before swapping for
             // the same reason.
-            freed = freed.saturating_add(aspace.discard_lazyfree_pages(remaining));
+            if partition.is_none_or(|(worker, _)| worker == 0) {
+                freed = freed.saturating_add(aspace.discard_lazyfree_pages(remaining));
+            }
             if freed >= target_pages {
                 break;
             }
@@ -70,7 +93,18 @@ impl AnonReclaimer for TaskAnonReclaimer {
             // the same frames concurrently, and the executor validates every
             // range's root against this space.
             let mut candidates = alloc::vec::Vec::new();
-            aspace.collect_anon_reclaim_candidates(&mut candidates, remaining);
+            // Collect wider when partitioned: only this worker's
+            // bucket share survives the filter below.
+            let collect = match partition {
+                Some((_, workers)) => remaining.saturating_mul(workers.max(1)),
+                None => remaining,
+            };
+            aspace.collect_anon_reclaim_candidates(&mut candidates, collect);
+            if let Some((worker, workers)) = partition {
+                candidates.retain(|c| {
+                    narf_memory::reclaim::kswapd_worker_owns_addr(c.base.as_u64(), worker, workers)
+                });
+            }
             if candidates.is_empty() {
                 continue;
             }

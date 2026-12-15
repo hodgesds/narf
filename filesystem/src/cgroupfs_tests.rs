@@ -41,6 +41,10 @@ use crate::{DirOps, FileType, FsInstance};
 #[path = "cgroupfs_hugetlb_tests.rs"]
 mod hugetlb;
 
+#[cfg(feature = "cgroup-io")]
+#[path = "cgroupfs_io_tests.rs"]
+mod io_throttle;
+
 // Single-poll future driver — every cgroupfs future is Ready on first
 // poll (no external await points).
 fn poll_once<F: core::future::Future>(mut fut: F) -> Option<F::Output> {

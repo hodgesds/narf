@@ -26,6 +26,8 @@
 
 extern crate alloc;
 
+pub mod acpi_events;
+pub mod acpi_opregion;
 pub mod amd_fch;
 pub mod bcm2835;
 pub mod chardev;
@@ -175,6 +177,23 @@ pub fn register_initcalls() {
     narf_init::register(Stage::Device, "intel-pch-gpio", || {
         let n = intel_pch::probe_all();
         if n == 0 {
+            InitResult::NotPresent
+        } else {
+            InitResult::Ok
+        }
+    });
+    // GeneralPurposeIo OpRegions (Linux `acpi_gpiochip_request_regions`):
+    // installed once the controllers above have registered, so AML that
+    // drives a GPIO line from `_PS0` / `_RST` reaches the hardware.
+    narf_init::register(Stage::Device, "acpi-gpio-opregion", || {
+        acpi_opregion::install();
+        InitResult::Ok
+    });
+    // ACPI GPIO-signaled events (`_AEI`): Linux requests them from a
+    // late initcall once the controllers and the devices their AML
+    // touches (EC, buttons) are up (`acpi_gpio_handle_deferred_request_irqs`).
+    narf_init::register(Stage::Late, "acpi-gpio-events", || {
+        if acpi_events::install_all() == 0 {
             InitResult::NotPresent
         } else {
             InitResult::Ok

@@ -3495,7 +3495,7 @@ const FORCEDETH_MODULE_MATCHES: [(u16, u16, &str); 40] = {
 
 // The physical packet paths are exercised by the driver crates' host KABI
 // models. QEMU does not emulate these NICs (RTL8125/RTL8127, ConnectX-3,
-// nForce) and the test VM carries no RTL8139: this test instead loads
+// nForce, Tigon3) and the test VM carries no RTL8139: this test instead loads
 // the actual ET_REL artifacts, resolves their imports, invokes probe
 // rejection and unloads.
 fn e2e_wired_module_images() -> TestResult {
@@ -3530,6 +3530,8 @@ fn e2e_wired_module_images() -> TestResult {
         ("forcedeth", &FORCEDETH_MODULE_MATCHES[..]),
         // The 8139too `rtl8139_pci_tbl` VID:DID rows, all under one name.
         ("rtl8139", &RTL8139_MODULE_MATCHES[..]),
+        // The tg3 `tg3_pci_tbl` rows of the 5750/5752/5755/5787 families.
+        ("tg3", &TG3_MODULE_MATCHES[..]),
         ("vmxnet3", &[(0x15ad, 0x07b0, "vmxnet3")][..]),
     ] {
         let Some(initramfs) = narf_initramfs::staged() else {
@@ -3626,6 +3628,32 @@ static RTL8139_MODULE_MATCHES: [(u16, u16, &str); 20] = [
     (0x1743, 0x8139, "rtl8139"),
     (0x021b, 0x8139, "rtl8139"),
     (0x16ec, 0xab06, "rtl8139"),
+];
+
+/// The VID:DID rows `tg3.ko` registers (the Linux tg3 `tg3_pci_tbl` rows
+/// of the BCM5750, 5752, 5755 and 5787 ASIC families), all under the
+/// match name `tg3`.
+static TG3_MODULE_MATCHES: [(u16, u16, &str); 20] = [
+    (0x14e4, 0x1659, "tg3"),
+    (0x14e4, 0x1676, "tg3"),
+    (0x14e4, 0x1677, "tg3"),
+    (0x14e4, 0x167d, "tg3"),
+    (0x14e4, 0x167e, "tg3"),
+    (0x14e4, 0x16f7, "tg3"),
+    (0x14e4, 0x16fd, "tg3"),
+    (0x14e4, 0x16fe, "tg3"),
+    (0x14e4, 0x1600, "tg3"),
+    (0x14e4, 0x1601, "tg3"),
+    (0x14e4, 0x167b, "tg3"),
+    (0x14e4, 0x1673, "tg3"),
+    (0x14e4, 0x1674, "tg3"),
+    (0x14e4, 0x165a, "tg3"),
+    (0x14e4, 0x167a, "tg3"),
+    (0x14e4, 0x1672, "tg3"),
+    (0x14e4, 0x169b, "tg3"),
+    (0x14e4, 0x1693, "tg3"),
+    (0x14e4, 0x167f, "tg3"),
+    (0x14e4, 0x169a, "tg3"),
 ];
 
 /// The `aq_pci_tbl` ids `aqc1xx.ko` registers (Linux `aq_pci_func.c`).
