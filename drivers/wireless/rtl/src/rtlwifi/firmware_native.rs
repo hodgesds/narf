@@ -147,10 +147,12 @@ impl PciIo {
             // Retain this inconsistent allocation rather than reuse it.
             return false;
         }
+        // `rtl_pci_intr_mode_msi`: `pci_enable_msi` + `request_irq` with no
+        // affinity request; the interrupt core places the vector.
         // SAFETY: this sole retained function owns its cfg space; delivery
         // is disabled again below before any chip interrupt is unmasked.
         let programmed = narf_drivers_wireless_rtw::rtw88::pci_park::invoke(&self.cap, || unsafe {
-            narf_bus::msi::program_msi(&mut config, 0, vector)
+            narf_bus::msi::activate_msi(&mut config, vector, None)
         });
         if !matches!(programmed, Ok(Ok(_))) {
             let _ = narf_interrupts::vector::free(vector);

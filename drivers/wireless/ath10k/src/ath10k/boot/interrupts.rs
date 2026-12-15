@@ -80,10 +80,13 @@ impl PciBoot {
         .ok()?
         .ok()?;
         let vector = narf_interrupts::vector::alloc().ok()?;
+        // `pci_enable_msi` + `request_irq` with no affinity request: the
+        // interrupt core places the vector (Linux `ath10k_pci_init_irq` /
+        // `ath10k_pci_request_irq_msi` set none).
         // SAFETY: this retained owner is the sole user of the function's cfg
         // space; MSI Enable is set only after the handler is installed.
         let programmed = narf_drivers_wireless_ath_core::qualcomm_pci::invoke(cap, || unsafe {
-            narf_bus::msi::program_msi(&mut config, 0, vector)
+            narf_bus::msi::activate_msi(&mut config, vector, None)
         });
         if !matches!(programmed, Ok(Ok(_))) {
             let _ = narf_interrupts::vector::free(vector);

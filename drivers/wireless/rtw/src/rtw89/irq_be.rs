@@ -249,10 +249,12 @@ impl BindingBe {
         let vector = Vector::install(line)?;
         let number = vector.number();
         let programmed = crate::rtw88::pci_park::invoke(authority, || {
+            // `pci_alloc_irq_vectors` + `devm_request_threaded_irq` with no
+            // affinity request: the interrupt core places the vector.
             // SAFETY: the retained owner exclusively holds this function's
             // configuration space; the vector was reserved above.
             unsafe {
-                narf_bus::msi::program_msi(&mut msi, 0, number)?;
+                narf_bus::msi::activate_msi(&mut msi, number, None)?;
                 narf_bus::msi::enable(&msi)
             }
         });

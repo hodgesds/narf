@@ -1880,9 +1880,20 @@ impl Device {
             );
             super::ptp::register(&(self.clone() as Arc<dyn super::ptp::Gp2>));
             let device = self.clone();
-            narf_scheduler::spawn(async move {
+            let pump = async move {
                 device.pump().await;
-            });
+            };
+            // The vector's bottom half (Linux `request_threaded_irq` →
+            // `iwl_pcie_irq_msix_handler`, then NAPI on that CPU): it runs
+            // where the vector is delivered and follows it.
+            match self.irq {
+                Some(vector) => {
+                    narf_interrupts::irq_thread::spawn_irq_thread(vector, pump);
+                }
+                None => {
+                    narf_scheduler::spawn(pump);
+                }
+            }
         }
         Ok(())
     }
