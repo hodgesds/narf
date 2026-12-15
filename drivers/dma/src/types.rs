@@ -38,10 +38,16 @@ impl Cookie {
     }
 
     /// Whether `self` was assigned after `other` on the same
-    /// channel, tolerant of wrap-around: the signed distance is
-    /// what decides, as in `dma_async_is_complete`.
+    /// channel, tolerant of wrap-around from `i32::MAX` back to
+    /// [`Cookie::MIN`] (Linux `dma_async_is_complete` handles the
+    /// same wrap).
     pub fn is_after(self, other: Cookie) -> bool {
-        self.0.wrapping_sub(other.0) > 0
+        // Cookies live in 1..=i32::MAX and wrap from MAX to MIN, so
+        // distance is taken modulo that range; a cookie less than half
+        // the range ahead is newer.
+        const SPAN: i64 = i32::MAX as i64;
+        let d = (i64::from(self.0) - i64::from(other.0)).rem_euclid(SPAN);
+        d != 0 && d < SPAN / 2
     }
 }
 

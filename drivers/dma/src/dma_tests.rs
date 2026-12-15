@@ -353,7 +353,7 @@ fn smoke_dma_slave_sg_and_cyclic() -> TestResult {
     kt_assert_eq!(r.model.fifo_out.lock().as_slice(), b"abcdef");
     kt_assert_eq!(
         chan.prep_slave_sg(&segs, Direction::MemToMem).err(),
-        Some(DmaError::Unsupported)
+        Some(DmaError::Invalid)
     );
 
     // Cyclic.
@@ -578,6 +578,8 @@ fn smoke_dma_cookie_wrap() -> TestResult {
     kt_assert!(wrapped.is_after(max));
     kt_assert!(!max.is_after(wrapped));
     kt_assert!(Cookie(5).is_after(Cookie(4)));
+    kt_assert!(!Cookie(4).is_after(Cookie(4)));
+    kt_assert!(Cookie(3).is_after(Cookie(i32::MAX - 2)));
     TestResult::Pass
 }
 kernel_test_in!("drivers/dma", smoke_dma_cookie_wrap);
