@@ -431,39 +431,6 @@ impl MsixTable {
         }
     }
 
-    /// The former driver entry point, kept until every driver activates
-    /// through [`Self::activate_vector`]: `target_apic_id` is ignored and
-    /// the interrupt core places the vector, unmanaged.
-    ///
-    /// # Safety
-    /// As [`Self::activate_vector`].
-    pub unsafe fn program_vector(
-        &mut self,
-        vector_idx: u16,
-        target_apic_id: u32,
-        irq_vector: u8,
-    ) -> Result<MsixVector, MsixError> {
-        let _ = target_apic_id;
-        // SAFETY: forwarded caller contract.
-        unsafe { self.activate_vector(vector_idx, irq_vector, None) }
-    }
-
-    /// The former block entry point, kept until every driver activates
-    /// through [`Self::activate_vectors`]: `target_apic_id` is ignored.
-    ///
-    /// # Safety
-    /// As [`Self::activate_vectors`].
-    pub unsafe fn program_vector_block(
-        &mut self,
-        start_idx: u16,
-        n_vectors: u16,
-        target_apic_id: u32,
-        irq_base: u8,
-    ) -> Result<alloc::vec::Vec<MsixVector>, MsixError> {
-        let _ = target_apic_id;
-        // SAFETY: forwarded caller contract.
-        unsafe { self.activate_vectors(start_idx, n_vectors, irq_base, None) }
-    }
     /// [`Self::activate_vector`] for `n` consecutive entries from
     /// `start_idx`, delivering `irq_base + i`, with `affinity[i]` when
     /// given (one descriptor per entry, as

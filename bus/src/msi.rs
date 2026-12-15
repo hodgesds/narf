@@ -371,21 +371,6 @@ unsafe fn activate_one(
     }
 }
 
-/// The former driver entry point, kept until every driver activates
-/// through [`activate_msi`]: `target_apic_id` is ignored and the interrupt
-/// core places the vectors, unmanaged.
-///
-/// # Safety
-/// As [`activate_msi`].
-pub unsafe fn program_msi(
-    cfg: &mut MsiConfig,
-    target_apic_id: u32,
-    base_irq: u8,
-) -> Result<u64, MsiError> {
-    let _ = target_apic_id;
-    // SAFETY: forwarded caller contract.
-    unsafe { activate_msi(cfg, base_irq, None) }
-}
 /// `msi_domain_alloc_irqs` + `request_irq` for `cfg`'s block: vectors
 /// `base_irq .. base_irq + vectors_enabled()` are set up in the interrupt
 /// core for this function (its NUMA node and the optional per-vector
