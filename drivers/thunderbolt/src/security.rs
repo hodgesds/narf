@@ -17,18 +17,21 @@
 //! *software* connection manager — the one NARF's native CM mirrors —
 //! advertises security level `user` and creates no PCIe tunnel until
 //! the device is authorized; DisplayPort and USB tunnels are not
-//! gated. NARF today has no authorization state at all and
-//! auto-tunnels PCIe under the `_OSC` grant. This module is the
-//! policy model (levels, admission, authorized/key/boot_acl parsing)
-//! with fixture tests; wiring a default level into `reconcile` is a
-//! separate, deliberate step, because flipping to `user` before a
-//! sysfs surface exists would leave PCIe docks with no way to be
-//! authorized.
+//! gated. This module is the policy model (levels, admission,
+//! authorized/key/boot_acl parsing) plus the live per-domain state
+//! the CM enforces: a domain starts at [`SOFTWARE_CM_LEVEL`], so
+//! PCIe tunnels are held until the device router is authorized
+//! through [`authorize_device`] (the call the sysfs `authorized`
+//! write will make once filesystem publication lands), and
+//! `tunnel::reconcile` / tunnel activation / suspend-resume replay
+//! all consult [`admits_tunnel`] before programming a PCIe path.
+//! DisplayPort and USB tunnels are never gated, as in Linux.
 
 use alloc::string::String;
 use alloc::vec::Vec;
+use narf_lib::sync::IrqSafeSpinLock;
 
-use super::tunnel::Protocol;
+use super::{cm::route_depth, tunnel::Protocol};
 
 /// Thunderbolt security level of a domain, as read from
 /// `domainX/security` in Linux. The strings are the ABI.
@@ -302,6 +305,180 @@ impl BootAcl {
     }
 }
 
+// ── Live per-domain enforcement state ───────────────────────────
+//
+// The registry the CM actually enforces. Keyed by (domain, route):
+// route strings are meaningful only within their domain, and a
+// route names a position in the tree, not a device identity — so
+// authorization must not survive the device leaving that position.
+// Three invalidation paths keep it honest: `prune_absent` on every
+// reconcile pass drops entries for routers no longer present,
+// `forget_subtree` on an unplug event drops the detached subtree
+// before a replacement at the same route is scanned, and
+// `forget_domain` on CM exit drops the whole domain. (Once DROM /
+// unique_id identity lands, entries can key on the device instead;
+// the invalidation paths stay correct either way.)
+
+#[derive(Debug)]
+struct DomainSecurity {
+    domain: u32,
+    level: SecurityLevel,
+    devices: Vec<(u64, DeviceAuth)>,
+}
+
+static DOMAINS: IrqSafeSpinLock<Vec<DomainSecurity>> = IrqSafeSpinLock::new(Vec::new());
+
+fn domain_mut(domains: &mut Vec<DomainSecurity>, domain: u32) -> &mut DomainSecurity {
+    let index = match domains.iter().position(|d| d.domain == domain) {
+        Some(i) => i,
+        None => {
+            domains.push(DomainSecurity {
+                domain,
+                level: SOFTWARE_CM_LEVEL,
+                devices: Vec::new(),
+            });
+            domains.len() - 1
+        }
+    };
+    &mut domains[index]
+}
+
+/// The domain's security level — what `domainX/security` renders.
+/// A domain the CM has not touched yet is at the software-CM
+/// default, [`SOFTWARE_CM_LEVEL`] (`user`).
+pub fn security_level(domain: u32) -> SecurityLevel {
+    DOMAINS
+        .lock()
+        .iter()
+        .find(|d| d.domain == domain)
+        .map_or(SOFTWARE_CM_LEVEL, |d| d.level)
+}
+
+/// Set the domain's security level. Internal CM policy selection,
+/// not a userspace write: the Linux `security` attribute is
+/// read-only, set by firmware or the connection manager. Takes
+/// effect on the next reconcile pass, which tears down live PCIe
+/// tunnels the new level no longer admits.
+pub fn set_security_level(domain: u32, level: SecurityLevel) {
+    domain_mut(&mut DOMAINS.lock(), domain).level = level;
+}
+
+/// Authorization snapshot for the device router at `route` in
+/// `domain` — what its `authorized`/`boot`/`key` attributes
+/// render. A router with no entry is unauthorized with no key,
+/// exactly a freshly connected device under `user`.
+pub fn device_auth(domain: u32, route: u64) -> DeviceAuth {
+    DOMAINS
+        .lock()
+        .iter()
+        .find(|d| d.domain == domain)
+        .and_then(|d| d.devices.iter().find(|(r, _)| *r == route))
+        .map_or_else(DeviceAuth::default, |(_, auth)| auth.clone())
+}
+
+/// Authorize the device router at `route` — the plain
+/// `authorized=1` path: PCIe tunnels to it may be created from
+/// the next reconcile pass. Refused (`false`, state unchanged)
+/// when the domain level never admits PCIe (`dponly`/`nopcie`,
+/// where Linux hides `authorized` entirely) and when the level
+/// is `secure` with a key staged, where authorization must go
+/// through the key challenge instead of a plain write — the
+/// challenge protocol is not implemented yet, and a plain
+/// authorize must not silently bypass it.
+pub fn authorize_device(domain: u32, route: u64) -> bool {
+    let mut domains = DOMAINS.lock();
+    let state = domain_mut(&mut domains, domain);
+    if !state.level.pcie_ever() {
+        return false;
+    }
+    let auth = match state.devices.iter_mut().find(|(r, _)| *r == route) {
+        Some((_, auth)) => auth,
+        None => {
+            state.devices.push((route, DeviceAuth::default()));
+            &mut state.devices.last_mut().unwrap().1
+        }
+    };
+    if state.level == SecurityLevel::Secure && auth.key.is_some() {
+        return false;
+    }
+    auth.authorized = true;
+    true
+}
+
+/// Deauthorize the device router at `route` — the
+/// `authorized=0` path. Any live PCIe tunnel to it is torn down
+/// by the next reconcile pass, and a tunnel quiesced for suspend
+/// is not replayed. The staged key, if any, is kept, as Linux
+/// keeps it for a later re-authorization.
+pub fn deauthorize_device(domain: u32, route: u64) {
+    let mut domains = DOMAINS.lock();
+    let state = domain_mut(&mut domains, domain);
+    if let Some((_, auth)) = state.devices.iter_mut().find(|(r, _)| *r == route) {
+        auth.authorized = false;
+    }
+}
+
+/// Whether the CM may program a tunnel of `protocol` to the
+/// device router at `route` in `domain` right now: the domain
+/// level's admission rule ([`SecurityLevel::admits`]) against
+/// the device's live authorization state and tree depth. This
+/// is the one predicate reconcile, tunnel activation and
+/// suspend/resume replay all gate PCIe programming on.
+pub fn admits_tunnel(domain: u32, protocol: Protocol, route: u64) -> bool {
+    let domains = DOMAINS.lock();
+    let (level, authorized) = match domains.iter().find(|d| d.domain == domain) {
+        Some(state) => (
+            state.level,
+            state
+                .devices
+                .iter()
+                .find(|(r, _)| *r == route)
+                .is_some_and(|(_, auth)| auth.authorized),
+        ),
+        None => (SOFTWARE_CM_LEVEL, false),
+    };
+    level.admits(protocol, authorized, route_depth(route))
+}
+
+/// Drop authorization entries for routers no longer present in
+/// the domain's scanned topology, so a device that leaves and
+/// is replaced at the same route does not inherit the previous
+/// device's authorization. Called by `tunnel::reconcile` with
+/// the routes its snapshot carries.
+pub(crate) fn prune_absent(domain: u32, present_routes: &[u64]) {
+    if let Some(state) = DOMAINS.lock().iter_mut().find(|d| d.domain == domain) {
+        state
+            .devices
+            .retain(|(route, _)| present_routes.contains(route));
+    }
+}
+
+/// Drop every authorization entry in the subtree rooted at
+/// `root` (the unplugged router and everything downstream of
+/// it), before the replacement device at that route is scanned.
+/// Called from the CM's unplug-event handling, alongside the
+/// tunnel teardown for the same subtree.
+pub(crate) fn forget_subtree(domain: u32, root: u64) {
+    let depth = route_depth(root);
+    if let Some(state) = DOMAINS.lock().iter_mut().find(|d| d.domain == domain) {
+        state
+            .devices
+            .retain(|(route, _)| depth != 0 && route & ((1u64 << (depth * 8)) - 1) != root);
+    }
+}
+
+/// Drop the domain's whole security state on CM exit. A later
+/// CM for the same domain starts again at [`SOFTWARE_CM_LEVEL`]
+/// with nothing authorized.
+pub(crate) fn forget_domain(domain: u32) {
+    DOMAINS.lock().retain(|d| d.domain != domain);
+}
+
+#[doc(hidden)]
+pub fn __reset_security_for_test() {
+    DOMAINS.lock().clear();
+}
+
 #[cfg(feature = "kernel-test")]
 mod tests {
     use super::*;
@@ -453,5 +630,80 @@ mod tests {
     kernel_test_in!(
         "drivers/thunderbolt/security",
         tb_boot_acl_full_list_semantics
+    );
+
+    fn tb_authorization_enforcement_state() -> TestResult {
+        // The live registry reconcile enforces: a fresh domain is
+        // at the software-CM default (user), so PCIe is held until
+        // authorize, DP/USB never are, and deauthorize holds it
+        // again. Authorization is per (domain, route) and does
+        // not survive the router leaving the topology.
+        __reset_security_for_test();
+        let domain = 0x5ec0;
+        if security_level(domain) != SOFTWARE_CM_LEVEL
+            || admits_tunnel(domain, Protocol::Pcie, 1)
+            || !admits_tunnel(domain, Protocol::DisplayPort, 1)
+            || !admits_tunnel(domain, Protocol::Usb3, 1)
+            || device_auth(domain, 1).authorized
+        {
+            return TestResult::Fail("tb: fresh domain not at user default");
+        }
+        if !authorize_device(domain, 1)
+            || !admits_tunnel(domain, Protocol::Pcie, 1)
+            || admits_tunnel(domain, Protocol::Pcie, 2)
+            || admits_tunnel(domain + 1, Protocol::Pcie, 1)
+        {
+            return TestResult::Fail("tb: authorize did not admit only that device");
+        }
+        deauthorize_device(domain, 1);
+        if admits_tunnel(domain, Protocol::Pcie, 1) {
+            return TestResult::Fail("tb: deauthorize did not hold PCIe again");
+        }
+        // Re-authorize, then the router leaves: prune_absent drops
+        // the entry so a replacement at route 1 starts unauthorized.
+        if !authorize_device(domain, 1) {
+            return TestResult::Fail("tb: re-authorize refused");
+        }
+        prune_absent(domain, &[0, 2]);
+        if admits_tunnel(domain, Protocol::Pcie, 1) || device_auth(domain, 1).authorized {
+            return TestResult::Fail("tb: authorization survived router leaving");
+        }
+        // Unplug of a subtree root drops downstream entries too:
+        // route 0x0201 is downstream of route 1.
+        if !authorize_device(domain, 1) || !authorize_device(domain, 0x0201) {
+            return TestResult::Fail("tb: subtree authorize refused");
+        }
+        forget_subtree(domain, 1);
+        if admits_tunnel(domain, Protocol::Pcie, 1) || admits_tunnel(domain, Protocol::Pcie, 0x0201)
+        {
+            return TestResult::Fail("tb: authorization survived unplug subtree");
+        }
+        // Level changes take effect through the same predicate:
+        // none auto-admits, dponly never admits and refuses a
+        // plain authorize, usbonly admits the dock (depth 1) only.
+        set_security_level(domain, SecurityLevel::None);
+        if !admits_tunnel(domain, Protocol::Pcie, 1) {
+            return TestResult::Fail("tb: none level did not auto-admit");
+        }
+        set_security_level(domain, SecurityLevel::DpOnly);
+        if admits_tunnel(domain, Protocol::Pcie, 1) || authorize_device(domain, 1) {
+            return TestResult::Fail("tb: dponly admitted PCIe");
+        }
+        set_security_level(domain, SecurityLevel::UsbOnly);
+        if !admits_tunnel(domain, Protocol::Pcie, 1)
+            || admits_tunnel(domain, Protocol::Pcie, 0x0201)
+        {
+            return TestResult::Fail("tb: usbonly depth rule not enforced");
+        }
+        forget_domain(domain);
+        if security_level(domain) != SOFTWARE_CM_LEVEL {
+            return TestResult::Fail("tb: forget_domain did not reset level");
+        }
+        __reset_security_for_test();
+        TestResult::Pass
+    }
+    kernel_test_in!(
+        "drivers/thunderbolt/security",
+        tb_authorization_enforcement_state
     );
 }

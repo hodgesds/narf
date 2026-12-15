@@ -116,6 +116,24 @@ such controllers; it never starts, resets, or speaks to the ICM firmware.
   from snapshot data with ABI-documented formats only. Model only:
   publishing through the filesystem crate is the follow-on wiring
   slice (§8), so nothing is reachable from userspace yet.
+- `security` is the authorization policy and its live enforcement
+  state: Linux levels (`none`/`user`/`secure`/`dponly`/`usbonly`/
+  `nopcie`), per-device `authorized`/`boot`/`key` state and the
+  `boot_acl` list model. A domain starts at the Linux software-CM
+  level `user` (`security::SOFTWARE_CM_LEVEL`), so a PCIe tunnel —
+  the DMA-master path — is programmed only for an authorized device
+  router (`security::authorize_device`, the call the sysfs
+  `authorized` write will make); DisplayPort and USB tunnels are
+  never gated. Reconcile creation, tunnel activation and
+  suspend/resume replay all consult `security::admits_tunnel`;
+  deauthorization (or tightening the level) tears a live PCIe
+  tunnel down on the next reconcile pass and a quiesced one is not
+  replayed. Authorization is keyed by (domain, route) and is
+  dropped when the router leaves the topology, its subtree is
+  unplugged, or the CM exits, so a replacement device never
+  inherits it. Until sysfs publication lands there is no userspace
+  authorize path, so PCIe docks enumerate but their PCIe tunnel
+  waits — the flip-timing call on tracker #3749.
 - `register_initcalls()` registers PCI discovery at Device and starts one
   task per natively managed controller at Late. MSI-X wakes the task, with bounded timed
   polling when MSI-X is unavailable. No config transaction holds a spinlock
@@ -489,6 +507,12 @@ PCIe remainders: a pre-activation wait for the PCIe adapters' LTSSM
 Detect state, and a runtime PCI rescan of the NHI's companion bridge so
 tunnelled devices enumerate without a reboot (the CM publishes tunnels;
 registering newly appeared PCI devices is a bus-subsystem surface).
+Security remainders: filesystem publication of `/sys/bus/thunderbolt`
+(the userspace `authorized`/`key`/`boot_acl` write path enforcement
+now waits on), the `secure` key-challenge protocol (a plain authorize
+under `secure` with a key staged is refused until it exists), DROM /
+unique_id identity to key authorization and `boot_acl` on the device
+rather than its route, and pre-boot ACL admission at first scan.
 AMD source encoder setup, firmware loading and link training belong to GPU.
 Composed-fixture boundary (issue #1098, `dock_tests`, seam #1188):
 the end-to-end dock scenario composes every stage this CM owns —

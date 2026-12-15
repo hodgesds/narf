@@ -856,6 +856,7 @@ fn usb4_pm_outcome(
 
 fn reset_world() {
     super::tunnel::forget_domain(LOCAL_DOMAIN);
+    super::security::forget_domain(LOCAL_DOMAIN);
     super::xdomain::forget_domain(LOCAL_DOMAIN);
     super::xdomain::forget_domain(PEER_DOMAIN);
     super::tunnel::__reset_pm_for_test();
@@ -1332,6 +1333,12 @@ fn usb4_dock_composed_end_to_end() -> TestResult {
     }
 
     // ── Stage 3: tunnels, one reconcile under the full grant ─
+    // The user authorizes the dock first (#3749): under the
+    // software-CM default (`user`) its PCIe tunnel waits for
+    // authorization, while USB3 + DP would program regardless.
+    if !super::security::authorize_device(LOCAL_DOMAIN, DOCK_ROUTE) {
+        return TestResult::Fail("dock: authorization refused");
+    }
     let mut tunnels = Vec::new();
     if run(super::tunnel::reconcile(
         &mut m,

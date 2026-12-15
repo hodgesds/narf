@@ -37,6 +37,11 @@ pub enum Error {
     /// because a lane port it traverses carries a
     /// `Port::retimer_fault` (see `tunnel::activate`).
     RetimerFault,
+    /// A PCIe tunnel was refused before any configuration write
+    /// because the domain security level does not admit it for
+    /// the device router's authorization state (see
+    /// `security::admits_tunnel`).
+    Unauthorized,
 }
 
 #[derive(Debug)]
