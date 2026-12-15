@@ -858,6 +858,44 @@ pub(crate) struct EndpointContextParams {
     pub interval: u8,
     pub max_esit_payload: u32,
     pub error_count: u8,
+    /// Endpoint Context dword 0 Mult field (bits 9:8): SS
+    /// isochronous transactions per burst minus one, from the
+    /// SuperSpeed companion descriptor. 0 outside SS isoch.
+    pub mult: u8,
+}
+
+/// SuperSpeed Endpoint Companion descriptor (USB 3.2 §9.6.7,
+/// type 0x30): the burst/mult/bytes-per-interval data a USB 2.0
+/// endpoint descriptor cannot carry. Linux reads it in
+/// `xhci_endpoint_init` (drivers/usb/host/xhci-mem.c) via
+/// `usb_ss_ep_companion` for the Endpoint Context MaxBurst,
+/// Mult and MaxESITPayload fields (tracker #3747 gap 6).
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub struct SsCompanion {
+    /// bMaxBurst: maximum burst size minus one (0..=15).
+    pub max_burst: u8,
+    /// bmAttributes bits 1:0: isochronous Mult minus one
+    /// (transactions per burst); reserved for other types.
+    pub mult: u8,
+    /// wBytesPerInterval: maximum bytes per service interval
+    /// for periodic endpoints; 0 for non-periodic.
+    pub bytes_per_interval: u16,
+}
+
+impl SsCompanion {
+    /// Parse a companion descriptor body (starting at bLength).
+    /// Refuses a short buffer, the wrong type, or bMaxBurst
+    /// above the 4-bit Endpoint Context field.
+    pub fn parse(desc: &[u8]) -> Option<Self> {
+        if desc.len() < 6 || desc[0] < 6 || desc[1] != 0x30 || desc[2] > 15 {
+            return None;
+        }
+        Some(Self {
+            max_burst: desc[2],
+            mult: desc[3] & 0x03,
+            bytes_per_interval: u16::from_le_bytes([desc[4], desc[5]]),
+        })
+    }
 }
 
 /// Endpoint Context dword 0 bits for `MaxPStreams` (xHCI 1.2 §6.2.3
@@ -877,9 +915,9 @@ pub const fn ep_context_max_pstreams_field(max_pstreams: u8) -> u32 {
 /// Translate USB 2.0 endpoint-descriptor scheduling fields to xHCI
 /// Endpoint Context fields (xHCI 1.2 §6.2.3.4–6.2.3.8).
 ///
-/// SuperSpeed companion descriptors carry additional burst/mult data
-/// and are deliberately outside this USB-2 target path; callers for a
-/// SuperSpeed periodic endpoint must grow `EndpointConfig` first.
+/// SuperSpeed endpoints go through
+/// [`endpoint_context_params_ss`] with their companion descriptor;
+/// this USB-2 path leaves burst/mult at the HS encoding.
 pub(crate) fn endpoint_context_params(
     speed: PortSpeed,
     ep: EndpointConfig,
@@ -940,7 +978,48 @@ pub(crate) fn endpoint_context_params(
         max_esit_payload,
         // xHCI requires CErr=0 for isoch and recommends 3 otherwise.
         error_count: if ep.kind.is_isochronous() { 0 } else { 3 },
+        mult: 0,
     })
+}
+
+/// Translate a SuperSpeed endpoint + companion descriptor to
+/// Endpoint Context fields (xHCI 1.2 §6.2.3; Linux
+/// `xhci_endpoint_init`): MaxBurst is the companion's
+/// bMaxBurst, Mult its bmAttributes low bits (isochronous
+/// only), and MaxESITPayload the companion's
+/// wBytesPerInterval for periodic endpoints — not the USB 2.0
+/// `max_packet * (burst + 1)` product, which understates a
+/// mult>0 isochronous endpoint by up to 3x. Refuses a
+/// non-SS speed, a periodic endpoint with no
+/// wBytesPerInterval, or one claiming more bytes per interval
+/// than packet*(burst+1)*(mult+1) can carry.
+pub(crate) fn endpoint_context_params_ss(
+    speed: PortSpeed,
+    ep: EndpointConfig,
+    companion: SsCompanion,
+) -> Option<EndpointContextParams> {
+    if !matches!(speed, PortSpeed::Super | PortSpeed::SuperPlus) {
+        return None;
+    }
+    let mut params = endpoint_context_params(speed, ep)?;
+    params.max_burst = companion.max_burst;
+    if ep.kind.is_periodic() {
+        let mult = if ep.kind.is_isochronous() {
+            companion.mult
+        } else {
+            0
+        };
+        let ceiling = u32::from(params.max_packet)
+            * (u32::from(companion.max_burst) + 1)
+            * (u32::from(mult) + 1);
+        let esit = u32::from(companion.bytes_per_interval);
+        if esit == 0 || esit > ceiling {
+            return None;
+        }
+        params.mult = mult;
+        params.max_esit_payload = esit;
+    }
+    Some(params)
 }
 
 impl core::fmt::Debug for Xhci {
@@ -5573,8 +5652,9 @@ impl Xhci {
             // = 32 (CSZ=0) or 64 (CSZ=1).
             let cs = self.context_stride();
             let ep_ctx = input_phys + cs * (1 + dci as u64);
-            let ep_d0 =
-                ((params.interval as u32) << 16) | (((params.max_esit_payload >> 16) & 0xff) << 24);
+            let ep_d0 = ((params.mult as u32) << 8)
+                | ((params.interval as u32) << 16)
+                | (((params.max_esit_payload >> 16) & 0xff) << 24);
             let ep_d1 = ((params.error_count as u32) << 1)
                 | (ep.kind.ep_type() << 3)
                 | ((params.max_burst as u32) << 8)
