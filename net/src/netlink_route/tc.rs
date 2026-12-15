@@ -8,9 +8,9 @@
 //! `RTM_NEWQDISC` / `RTM_DELQDISC` (net/sched/sch_api.c), with the kinds
 //! `mq` (sch_mq.c), `pfifo_fast` and `noqueue` (sch_generic.c), `pfifo`
 //! (sch_fifo.c), `fq_codel` (sch_fq_codel.c) and `fq` (sch_fq.c, EDT
-//! pacing). Only implemented options are advertised/accepted:
-//! `fq_codel`'s `ce_threshold` and `fq`'s `maxrate`, `orphan_mask`,
-//! `low_rate_threshold`, `refill_delay`, `ce_threshold` and band
+//! pacing, `maxrate`/`orphan_mask`/`low_rate_threshold` shaping).
+//! Only implemented options are advertised/accepted: `fq_codel`'s
+//! `ce_threshold` and `fq`'s `refill_delay`, `ce_threshold` and band
 //! weights are refused (`-EOPNOTSUPP`), never accepted-and-ignored.
 //!
 //! The tree is Linux's default one: a multi-queue device has a root `mq`
@@ -189,6 +189,12 @@ fn fq_options(params: &crate::fq::FqParams) -> Vec<u8> {
         (fq_pacing_attr::QUANTUM, params.quantum),
         (fq_pacing_attr::INITIAL_QUANTUM, params.initial_quantum),
         (fq_pacing_attr::RATE_ENABLE, u32::from(params.pacing)),
+        (fq_pacing_attr::FLOW_MAX_RATE, params.flow_max_rate),
+        (fq_pacing_attr::ORPHAN_MASK, params.orphan_mask),
+        (
+            fq_pacing_attr::LOW_RATE_THRESHOLD,
+            params.low_rate_threshold,
+        ),
         (fq_pacing_attr::BUCKETS_LOG, params.buckets.trailing_zeros()),
         (fq_pacing_attr::TIMER_SLACK, params.timer_slack_ns / 1_000),
         (
@@ -207,8 +213,8 @@ fn fq_options(params: &crate::fq::FqParams) -> Vec<u8> {
 }
 
 /// `fq_dump_stats`: `struct tc_fq_qd_stats` (the original layout;
-/// `gc_flows`/`tcp_retrans`/`pkts_too_long`/`allocation_errors` have
-/// no counterpart here and read 0).
+/// `gc_flows`/`tcp_retrans`/`allocation_errors` have no counterpart
+/// here and read 0).
 fn fq_xstats(q: &crate::txq::TxQueue) -> Option<Vec<u8>> {
     let (stats, active, throttled, delay_ns) = q.qdisc_fq_stats()?;
     let mut out = Vec::with_capacity(80);
@@ -218,7 +224,7 @@ fn fq_xstats(q: &crate::txq::TxQueue) -> Option<Vec<u8>> {
         0,
         stats.throttled,
         stats.flows_plimit,
-        0,
+        stats.pkts_too_long,
         0,
     ] {
         out.extend_from_slice(&v.to_ne_bytes());
@@ -276,11 +282,11 @@ fn parse_fq_options(
             fq_pacing_attr::HORIZON_DROP => {
                 params.horizon_drop = *payload.first().ok_or(EINVAL)? != 0
             }
+            fq_pacing_attr::FLOW_MAX_RATE => params.flow_max_rate = value(payload)?,
+            fq_pacing_attr::ORPHAN_MASK => params.orphan_mask = value(payload)?,
+            fq_pacing_attr::LOW_RATE_THRESHOLD => params.low_rate_threshold = value(payload)?,
             fq_pacing_attr::FLOW_DEFAULT_RATE
-            | fq_pacing_attr::FLOW_MAX_RATE
             | fq_pacing_attr::FLOW_REFILL_DELAY
-            | fq_pacing_attr::ORPHAN_MASK
-            | fq_pacing_attr::LOW_RATE_THRESHOLD
             | fq_pacing_attr::CE_THRESHOLD => return Err(EOPNOTSUPP),
             _ => return Err(EINVAL),
         }
