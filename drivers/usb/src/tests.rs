@@ -10641,6 +10641,125 @@ fn uvc_fixture_config_blob_inner(
     cfg
 }
 
+/// A webcam with a microphone: the modelled camera's VC iface 0 and VS
+/// iface 1, then a UAC1 microphone function, AC iface 2 (IT 1 mic →
+/// OT 2 USB streaming) and AS iface 3 (alt 1: mono 16-bit 48 kHz,
+/// isochronous IN 0x82, 96-byte packets). Typical of USB webcams, which
+/// are one device carrying both class functions.
+fn webcam_with_mic_config() -> Vec<u8> {
+    let mut cfg = uvc_fixture_config_blob();
+    cfg[4] = 4; // bNumInterfaces
+    let mut add = |d: &[u8]| cfg.extend_from_slice(d);
+    add(&[9, 0x04, 2, 0, 0, 0x01, 0x01, 0x00, 0]); // iface 2 AC (UAC1)
+    add(&[9, 0x24, 0x01, 0x00, 0x01, 30, 0, 1, 3]); // AC HEADER, AS iface 3
+    add(&[12, 0x24, 0x02, 1, 0x01, 0x02, 0, 1, 0x01, 0x00, 0, 0]); // IT 1 mic
+    add(&[9, 0x24, 0x03, 2, 0x01, 0x01, 0, 1, 0]); // OT 2 streaming
+    add(&[9, 0x04, 3, 0, 0, 0x01, 0x02, 0x00, 0]); // AS 3 alt 0
+    add(&[7, 0x24, 0x01, 2, 0, 0x01, 0x00]); // AS_GENERAL link 2 PCM
+    add(&[9, 0x04, 3, 1, 1, 0x01, 0x02, 0x00, 0]); // AS 3 alt 1
+    add(&[7, 0x24, 0x01, 2, 0, 0x01, 0x00]);
+    add(&[11, 0x24, 0x02, 0x01, 1, 2, 16, 1, 0x80, 0xBB, 0x00]); // FORMAT_TYPE_I
+    add(&[9, 0x05, 0x82, 0x05, 96, 0x00, 1, 0, 0]); // EP IN 96 B
+    let total = cfg.len() as u16;
+    cfg[2..4].copy_from_slice(&total.to_le_bytes());
+    cfg
+}
+
+/// A webcam with a microphone carries both functions, and the attach
+/// cascade binds both: video first, then its audio. The audio
+/// interfaces are owned by snd-usb-audio, never by uvcvideo, and stay
+/// unclaimed when the audio bind failed.
+fn smoke_uvc_webcam_with_mic_binds_video_and_audio() -> TestResult {
+    use crate::attach::{av_functions, claims_for, AttachOutcome, AvFunctions};
+    let cfg = webcam_with_mic_config();
+    if av_functions(&cfg)
+        != (AvFunctions {
+            video: true,
+            audio: true,
+        })
+    {
+        return TestResult::Fail("webcam with mic must report video and audio functions");
+    }
+    if av_functions(&uvc_fixture_config_blob())
+        != (AvFunctions {
+            video: true,
+            audio: false,
+        })
+    {
+        return TestResult::Fail("camera without a mic must report video only");
+    }
+    if av_functions(&uac1_headset_config())
+        != (AvFunctions {
+            video: false,
+            audio: true,
+        })
+    {
+        return TestResult::Fail("headset must report audio only");
+    }
+    let both = claims_for(&AttachOutcome::VideoClass, &cfg, true);
+    let want_both = [
+        (0u8, "uvcvideo"),
+        (1, "uvcvideo"),
+        (2, "snd-usb-audio"),
+        (3, "snd-usb-audio"),
+    ];
+    if both != want_both {
+        return TestResult::Fail("composite claims must split uvcvideo / snd-usb-audio");
+    }
+    let video_only = claims_for(&AttachOutcome::VideoClass, &cfg, false);
+    if video_only != [(0u8, "uvcvideo"), (1, "uvcvideo")] {
+        return TestResult::Fail("audio interfaces must stay unclaimed when audio did not bind");
+    }
+    if claims_for(&AttachOutcome::AudioClass, &uac1_headset_config(), false)
+        != [
+            (0u8, "snd-usb-audio"),
+            (1, "snd-usb-audio"),
+            (2, "snd-usb-audio"),
+        ]
+    {
+        return TestResult::Fail("audio-only claims changed");
+    }
+    // The UVC binder takes the composite device: one video node, and
+    // only the VideoStreaming endpoint (0x81), never the mic's 0x82.
+    narf_drivers_video::devfs_bridge::__reset_for_test();
+    crate::uvc::__reset_uvc_for_test();
+    let transport = Arc::new(FixtureTransport::new(
+        false,
+        false,
+        uvc_fixture_frame_packets(),
+    ));
+    let idx = match narf_scheduler::block_on(crate::uvc::try_bind_video_with_transport(
+        &*transport,
+        7,
+        &cfg,
+        None,
+    )) {
+        Ok(idx) => idx,
+        Err(_) => return TestResult::Fail("UVC bind of the webcam with a mic failed"),
+    };
+    let ok = {
+        let devices = crate::uvc::UVC_DEVICES.lock();
+        devices.get(idx).is_some_and(|d| {
+            d.vc_iface == 0
+                && d.vs_iface == 1
+                && !d.streaming_endpoints.is_empty()
+                && d.streaming_endpoints
+                    .iter()
+                    .all(|ep| ep.endpoint_address == 0x81)
+        })
+    };
+    crate::uvc::__reset_uvc_for_test();
+    narf_drivers_video::devfs_bridge::__reset_for_test();
+    if !ok {
+        return TestResult::Fail("UVC bind must take only the video interfaces");
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "drivers/usb/uvc",
+    smoke_uvc_webcam_with_mic_binds_video_and_audio
+);
+
 /// The frame the modelled camera emits: two payload packets carrying
 /// `UVC-E2E-FRAME!` (FID set on both, EOF on the second).
 fn uvc_fixture_frame_packets() -> Vec<Vec<u8>> {
