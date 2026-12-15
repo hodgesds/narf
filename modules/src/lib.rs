@@ -55,6 +55,7 @@ pub mod kabi_ctl;
 pub mod kabi_data;
 pub mod kabi_data_rx;
 pub mod kabi_data_xdp;
+pub mod kabi_dt;
 pub mod kabi_gpu;
 pub mod kabi_gpu_abi;
 pub mod kabi_hci;

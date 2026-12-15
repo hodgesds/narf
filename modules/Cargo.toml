@@ -72,6 +72,12 @@ narf-interrupts   = { path = "../interrupts" }
 # the sound facade's registry (`PcmDevice`/`PcmHardware`), the same shape
 # as the narf-block / narf-drivers-leds registries above.
 narf-drivers-sound = { path = "../drivers/sound" }
+# `narf_clk_*` / `narf_pwm_*` / `narf_serial_*`: the DT leaf-framework
+# family (`kabi_dt.rs`, tracker #3944) registers module clock
+# providers, PWM controllers and serial ports into these registries.
+narf-clk            = { path = "../clk" }
+narf-pwm            = { path = "../pwm" }
+narf-drivers-serial = { path = "../drivers/serial" }
 
 [lints]
 workspace = true
