@@ -834,9 +834,14 @@ impl ModuleNetdev {
 
     /// A bounded data turn, independent of MAC/WMI configuration waits.
     /// Linux services RX through NAPI rather than its configuration mutex.
+    /// One runtime service stages up to a full `DP_SERVICE_BUDGET`
+    /// batch; drain all of it here in `NAPI_POLL_WEIGHT` chunks with
+    /// executor yields between chunks (the built-in path's
+    /// `deliver_chunked`), instead of 64 frames per turn and three
+    /// extra service passes for the rest (#3721 slice 5). The runtime
+    /// lock is released before delivery, so yielding holds nothing.
     pub async fn service_once(&self) -> usize {
-        const RX_BATCH: usize = 64;
-        let frames = {
+        let mut frames: Vec<(Vec<u8>, bool)> = {
             let mut rt = self.shared.lock().await;
             // Recheck after waiting for runtime: a lifecycle task may have
             // powered the HIF down while this turn was waiting for the lock.
@@ -845,13 +850,18 @@ impl ModuleNetdev {
             }
             rt.service();
             rt.vdev_mut(self.vdev_id)
-                .map(|vdev| {
-                    let len = vdev.link.data_rx.len().min(RX_BATCH);
-                    vdev.link.data_rx.drain(..len).collect()
-                })
+                .map(|vdev| vdev.link.data_rx.drain(..).collect())
                 .unwrap_or_default()
         };
-        let n = self.deliver(frames);
+        let mut n = 0;
+        while !frames.is_empty() {
+            let take = super::iface::rx_chunk_len(frames.len());
+            let rest = frames.split_off(take);
+            n += self.deliver(core::mem::replace(&mut frames, rest));
+            if !frames.is_empty() {
+                narf_module_rt::time::yield_now().await;
+            }
+        }
         // Lifecycle holds this gate across WMI waits. Never park RX behind
         // it; its owner cancels/drains terminals during the transition.
         if let Some(_gate) = self.tx_gate.try_lock() {
