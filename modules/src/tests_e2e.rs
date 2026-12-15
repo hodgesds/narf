@@ -3350,6 +3350,67 @@ fn e2e_btusb_module_registration() -> TestResult {
 }
 kernel_test_in!("modules/e2e/btusb", e2e_btusb_module_registration);
 
+/// Load the real `uvcvideo.ko` (the UVC camera driver over the USB and
+/// video KABI) in a guest with no camera (QEMU has no USB video device):
+/// it claims the VideoControl interface (class 0x0E, subclass 1) of any
+/// vendor and not the VideoStreaming one or another class, refuses a probe
+/// with no USB context before touching a device, and unload withdraws the
+/// match.
+fn e2e_uvcvideo_module_registration() -> TestResult {
+    use narf_drivers_usb::class_registry::{__module_probe_for_test, module_match_count};
+    let Some(initramfs) = narf_initramfs::staged() else {
+        return TestResult::Skip("kernel booted without a test initramfs");
+    };
+    let Some((_, staged)) = initramfs
+        .iter_files()
+        .find(|(name, _)| *name == "lib/modules/test-fixtures/uvcvideo.ko.lz4")
+    else {
+        return TestResult::Fail("uvcvideo module fixture absent from staged initramfs");
+    };
+    fresh_state(0);
+    let abi = crate::symbols::compute_abi_hash();
+    crate::symbols::set_kernel_abi(abi);
+    let Some(image) = stamp_fixture_abi(staged, abi) else {
+        return TestResult::Fail("uvcvideo module has no ABI placeholder");
+    };
+    let before = module_match_count();
+    let module = match sys_init_module_with_params(&image, "") {
+        Ok(module) => module,
+        Err(_) => return TestResult::Fail("uvcvideo.ko failed to load or run init"),
+    };
+    let video_control = usb_config(0x0e, 0x01, 0x00);
+    let probe = __module_probe_for_test(0x046d, 0x0825, &video_control);
+    let live =
+        module.name() == "uvcvideo" && *module.state.lock() == crate::lifecycle::ModuleState::Live;
+    let claims = module_match_count() == before + 1
+        && probe.is_some_and(|(name, _)| name == "uvcvideo-module")
+        && __module_probe_for_test(0x1234, 0x5678, &video_control).is_some()
+        && __module_probe_for_test(0x046d, 0x0825, &usb_config(0x0e, 0x02, 0x00)).is_none()
+        && __module_probe_for_test(0x046d, 0x0825, &usb_config(0x01, 0x01, 0x00)).is_none();
+    // A bogus token (no USB context): the configuration read fails first.
+    let refused = probe.is_some_and(|(_, probe)| probe(0, 0) != 0);
+    drop(module);
+    if sys_delete_module("uvcvideo").is_err() {
+        return TestResult::Fail("could not unload uvcvideo.ko");
+    }
+    if !live {
+        return TestResult::Fail("uvcvideo.ko did not reach Live");
+    }
+    if !claims {
+        return TestResult::Fail("uvcvideo.ko did not claim exactly the VideoControl interface");
+    }
+    if !refused {
+        return TestResult::Fail("uvcvideo.ko probe accepted a token with no USB context");
+    }
+    if module_match_count() != before
+        || __module_probe_for_test(0x046d, 0x0825, &video_control).is_some()
+    {
+        return TestResult::Fail("uvcvideo.ko unload left a USB match");
+    }
+    TestResult::Pass
+}
+kernel_test_in!("modules/e2e/uvcvideo", e2e_uvcvideo_module_registration);
+
 /// Load and retire the real accelerator module in a VM without an NPU.
 /// This checks all of its ABI imports and the 40xx/50xx PCI match lifetime.
 #[cfg(target_arch = "x86_64")]

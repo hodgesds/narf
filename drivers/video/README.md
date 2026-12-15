@@ -27,7 +27,14 @@ MIPI-CSI camera sensors those pipelines drive — Sony
 IMX219 and several OmniVision parts (OV01A1S, OV02C10, OV05C10) —
 behind a common CSI-2 sensor-driver interface, plus a USB Video Class
 (UVC) driver for ordinary USB webcams (descriptor parsing, format and
-probe negotiation, streaming, and payload/transfer handling).
+probe negotiation, streaming, and payload/transfer handling). The UVC
+codec lives in its own crate, `uvcvideo/` (`narf-drivers-video-uvcvideo`,
+re-exported here as `uvc`), so it can also build as `uvcvideo.ko`, a
+loadable camera driver over the USB and video module KABI:
+`cargo narf build build-module --package narf-drivers-video-uvcvideo
+--no-default-features --features module`. A kernel built with
+`narf-drivers-usb`'s `uvc-module-only` feature leaves cameras to the
+module instead of binding them itself.
 
 The userspace-facing side is a V4L2-equivalent surface: a pixel-format
 classification, V4L2-compatible buffer-queue types, and a devfs/sysfs

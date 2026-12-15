@@ -94,11 +94,14 @@ fn errno(error: UsbError) -> i32 {
 enum Pending {
     /// A control or configure future runs in its own task.
     Future,
-    /// A posted bulk TD; the pump polls its receipt.
+    /// A posted bulk or isochronous TD; the pump polls its receipt.
     Bulk {
         receipt: BulkToken,
         is_in: bool,
         len: usize,
+        /// An isochronous-IN TD (`begin_isoch_in`), stopped and polled
+        /// through the isoch paths rather than the bulk ones.
+        isoch: bool,
     },
     /// An armed interrupt-IN endpoint; the pump polls it.
     InterruptIn { dci: u8, len: usize },
@@ -119,6 +122,9 @@ enum State {
 
 struct Urb {
     id: u64,
+    /// Endpoint address a bulk/interrupt/isochronous request runs on;
+    /// 0 for control, configure and set-interface requests.
+    endpoint: u8,
     state: State,
     done: Completion,
 }
@@ -136,6 +142,11 @@ struct Context {
     urbs: Vec<Urb>,
     pump_running: bool,
     serial: Option<u32>,
+    /// Alternate settings a completed `set_interface` selected, with the
+    /// endpoints it configured: `(interface, alt, endpoint addresses)`.
+    alt_settings: Vec<(u8, u8, Vec<u8>)>,
+    /// The module-backed `/dev/video<N>` node, if one was registered.
+    video: Option<u32>,
 }
 
 struct ModulePort {
@@ -193,6 +204,8 @@ pub(crate) fn open(owner: u64, token: u64, device: Arc<USBDevice>, config: &[u8]
         urbs: Vec::new(),
         pump_running: false,
         serial: None,
+        alt_settings: Vec::new(),
+        video: None,
     });
     true
 }
@@ -238,15 +251,27 @@ fn teardown(ctx: Context) {
             .retain(|p| !(p.owner == ctx.owner && p.token == ctx.token));
         devfs_bridge::unregister_tty_usb(index as usize);
     }
+    if let Some(node) = ctx.video {
+        crate::module_video::retire(ctx.owner, ctx.token, node);
+    }
     for urb in ctx.urbs {
-        if let State::Pending(Pending::Bulk { receipt, .. }) = urb.state {
+        if let State::Pending(Pending::Bulk { receipt, isoch, .. }) = urb.state {
             let device = Arc::clone(&ctx.device);
             narf_scheduler::spawn(async move {
                 // An error leaves the endpoint terminally busy, which is the
                 // xHCI layer's own fail-closed rule; nothing else to do.
-                let _ = device.stop_bulk(&receipt).await;
+                let _ = stop_td(&device, &receipt, isoch).await;
             });
         }
+    }
+}
+
+/// Stop one posted bulk or isochronous TD.
+async fn stop_td(device: &USBDevice, receipt: &BulkToken, isoch: bool) -> Result<(), UsbError> {
+    if isoch {
+        device.stop_isoch(receipt).await
+    } else {
+        device.stop_bulk(receipt).await
     }
 }
 
@@ -317,6 +342,7 @@ fn configure(owner: u64, token: u64, endpoints: &[u8], done: Completion) -> Resu
         let id = next_urb_id()?;
         ctx.urbs.push(Urb {
             id,
+            endpoint: 0,
             state: State::Pending(Pending::Future),
             done,
         });
@@ -340,6 +366,167 @@ fn configure(owner: u64, token: u64, endpoints: &[u8], done: Completion) -> Resu
         finish(owner, token, id, status, 0, Vec::new());
     });
     Ok(id)
+}
+
+/// Standard `SET_INTERFACE` (USB 2.0 §9.4.10).
+const STD_REQ_SET_INTERFACE: u8 = 0x0B;
+/// Host-to-device, standard, interface recipient.
+const RT_STD_TO_INTERFACE: u8 = 0x01;
+
+/// The endpoints of alternate setting `alt` of interface `iface`, derived
+/// from the configuration descriptor's own attributes. Unlike
+/// [`endpoint_from_config`], this is how a module reaches an isochronous
+/// endpoint: an endpoint address repeats across a streaming interface's
+/// alternate settings with a different `wMaxPacketSize` each (UVC, UAC), so
+/// the address alone does not name one descriptor. An isochronous
+/// `wMaxPacketSize` keeps its high-bandwidth multiplier bits (12:11) for the
+/// xHCI endpoint context, as the built-in UVC binder passes it.
+/// `-EINVAL` when the configuration has no such alternate setting;
+/// `-EOPNOTSUPP` for an isochronous OUT endpoint, which modules cannot drive.
+pub(crate) fn endpoints_for_alt(
+    config: &[u8],
+    iface: u8,
+    alt: u8,
+) -> Result<Vec<EndpointConfig>, i32> {
+    let mut found = false;
+    let mut inside = false;
+    let mut eps = Vec::new();
+    let mut offset = 0usize;
+    while offset + 2 <= config.len() {
+        let len = config[offset] as usize;
+        if len < 2 || offset + len > config.len() {
+            break;
+        }
+        let d = &config[offset..offset + len];
+        match d[1] {
+            0x04 if len >= 9 => {
+                inside = d[2] == iface && d[3] == alt;
+                found |= inside;
+            }
+            0x05 if len >= 7 && inside => {
+                let address = d[2];
+                let is_in = address & 0x80 != 0;
+                let raw = u16::from_le_bytes([d[4], d[5]]);
+                let (kind, max_packet) = match (d[3] & 0x03, is_in) {
+                    (1, true) => (EndpointKind::IsochIn, raw & 0x1fff),
+                    (1, false) => return Err(EOPNOTSUPP),
+                    (2, true) => (EndpointKind::BulkIn, raw & 0x07ff),
+                    (2, false) => (EndpointKind::BulkOut, raw & 0x07ff),
+                    (3, true) => (EndpointKind::InterruptIn, raw & 0x07ff),
+                    (3, false) => (EndpointKind::InterruptOut, raw & 0x07ff),
+                    _ => return Err(EINVAL),
+                };
+                eps.push(EndpointConfig {
+                    ep_addr: address,
+                    max_packet,
+                    kind,
+                    interval: match kind {
+                        EndpointKind::BulkIn | EndpointKind::BulkOut => 0,
+                        _ => d[6],
+                    },
+                });
+            }
+            _ => {}
+        }
+        offset += len;
+    }
+    if found {
+        Ok(eps)
+    } else {
+        Err(EINVAL)
+    }
+}
+
+/// Select alternate setting `alt` of interface `iface` (Linux
+/// `usb_set_interface`): drop the endpoints the interface's previous
+/// alternate setting configured, configure the new setting's endpoints from
+/// the descriptor, then send `SET_INTERFACE`. Refused with `-EBUSY` while a
+/// request is still pending on one of the endpoints being dropped.
+fn set_interface(owner: u64, token: u64, iface: u8, alt: u8, done: Completion) -> Result<u64, i32> {
+    let (id, device, old, new) = {
+        let mut contexts = CONTEXTS.lock();
+        let ctx = find(&mut contexts, owner, token)?;
+        if ctx.urbs.len() >= MAX_URBS {
+            return Err(ENOSPC);
+        }
+        let new = endpoints_for_alt(&ctx.config, iface, alt)?;
+        let old: Vec<u8> = ctx
+            .alt_settings
+            .iter()
+            .find(|(i, _, _)| *i == iface)
+            .map(|(_, _, eps)| eps.clone())
+            .unwrap_or_default();
+        let busy = ctx.urbs.iter().any(|u| {
+            u.endpoint != 0 && old.contains(&u.endpoint) && matches!(u.state, State::Pending(_))
+        });
+        // An endpoint configured outside this interface (plain `configure`)
+        // is not this request's to replace.
+        let foreign = new.iter().any(|ep| {
+            !old.contains(&ep.ep_addr) && ctx.configured.iter().any(|c| c.ep_addr == ep.ep_addr)
+        });
+        if busy || foreign {
+            return Err(EBUSY);
+        }
+        let id = next_urb_id()?;
+        ctx.urbs.push(Urb {
+            id,
+            endpoint: 0,
+            state: State::Pending(Pending::Future),
+            done,
+        });
+        (id, Arc::clone(&ctx.device), old, new)
+    };
+    narf_scheduler::spawn(async move {
+        let status = set_interface_task(&device, owner, token, iface, alt, &old, &new).await;
+        finish(owner, token, id, status, 0, Vec::new());
+    });
+    Ok(id)
+}
+
+async fn set_interface_task(
+    device: &USBDevice,
+    owner: u64,
+    token: u64,
+    iface: u8,
+    alt: u8,
+    old: &[u8],
+    new: &[EndpointConfig],
+) -> i32 {
+    if !old.is_empty() {
+        let dcis: Vec<u8> = old.iter().map(|&a| crate::bulk::dci_for(a)).collect();
+        if let Err(e) = device.drop_endpoints(&dcis).await {
+            return errno(e);
+        }
+        if let Ok(ctx) = find(&mut CONTEXTS.lock(), owner, token) {
+            ctx.configured.retain(|c| !old.contains(&c.ep_addr));
+            ctx.armed
+                .retain(|&(dci, _)| !dcis.contains(&dci));
+            ctx.alt_settings.retain(|(i, _, _)| *i != iface);
+        }
+    }
+    if !new.is_empty() {
+        if let Err(e) = device.configure_endpoints(new).await {
+            return errno(e);
+        }
+    }
+    if let Ok(ctx) = find(&mut CONTEXTS.lock(), owner, token) {
+        ctx.configured.extend_from_slice(new);
+        ctx.alt_settings
+            .push((iface, alt, new.iter().map(|ep| ep.ep_addr).collect()));
+    }
+    match device
+        .control_out(
+            RT_STD_TO_INTERFACE,
+            STD_REQ_SET_INTERFACE,
+            u16::from(alt),
+            u16::from(iface),
+            &[],
+        )
+        .await
+    {
+        Ok(_) => 0,
+        Err(e) => errno(e),
+    }
 }
 
 fn control(
@@ -374,6 +561,7 @@ fn control(
         let id = next_urb_id()?;
         ctx.urbs.push(Urb {
             id,
+            endpoint: 0,
             state: State::Pending(Pending::Future),
             done,
         });
@@ -439,11 +627,22 @@ fn transfer(
                 receipt: ctx.device.begin_bulk_in(dci, len).map_err(errno)?,
                 is_in: true,
                 len,
+                isoch: false,
             },
             EndpointKind::BulkOut => Pending::Bulk {
                 receipt: ctx.device.begin_bulk_out(dci, data).map_err(errno)?,
                 is_in: false,
                 len,
+                isoch: false,
+            },
+            // One TD per service interval. The xHCI layer bounds how many
+            // may be in flight on the endpoint (its isoch pipeline depth)
+            // and refuses a request past that with -EBUSY.
+            EndpointKind::IsochIn => Pending::Bulk {
+                receipt: ctx.device.begin_isoch_in(dci, len).map_err(errno)?,
+                is_in: true,
+                len,
+                isoch: true,
             },
             EndpointKind::InterruptIn => {
                 let busy = ctx.urbs.iter().any(|u| {
@@ -477,10 +676,11 @@ fn transfer(
                     .map_err(|e| errno(UsbError::from_xhci(e)))?;
                 Pending::InterruptOut { dci, len }
             }
-            EndpointKind::IsochIn | EndpointKind::IsochOut => return Err(EOPNOTSUPP),
+            EndpointKind::IsochOut => return Err(EOPNOTSUPP),
         };
         ctx.urbs.push(Urb {
             id,
+            endpoint,
             state: State::Pending(pending),
             done,
         });
@@ -524,10 +724,16 @@ fn poll_pending(device: &USBDevice, pending: &Pending) -> Option<(i32, usize, Ve
             receipt,
             is_in,
             len,
+            isoch,
         } => {
             if *is_in {
                 let mut buf = vec![0u8; *len];
-                match device.poll_bulk_in(receipt, &mut buf) {
+                let polled = if *isoch {
+                    device.poll_isoch_in(receipt, &mut buf)
+                } else {
+                    device.poll_bulk_in(receipt, &mut buf)
+                };
+                match polled {
                     Ok(Some(n)) => {
                         buf.truncate(n);
                         Some((0, n, buf))
@@ -675,23 +881,23 @@ fn cancel(owner: u64, token: u64, id: u64) -> i32 {
                 (Some(urb.done), None)
             }
             State::Pending(Pending::Bulk { .. }) => {
-                let State::Pending(Pending::Bulk { receipt, .. }) =
+                let State::Pending(Pending::Bulk { receipt, isoch, .. }) =
                     core::mem::replace(&mut urb.state, State::Pending(Pending::Stopping))
                 else {
                     unreachable!("matched Bulk above");
                 };
-                (None, Some((device, receipt)))
+                (None, Some((device, receipt, isoch)))
             }
         }
     };
     if let Some(done) = fire_now {
         fire(owner, done);
     }
-    if let Some((device, receipt)) = stop {
+    if let Some((device, receipt, isoch)) = stop {
         narf_scheduler::spawn(async move {
             // A successful stop proves the TD retired without completing;
             // an OUT transfer may still have reached the device first.
-            let status = match device.stop_bulk(&receipt).await {
+            let status = match stop_td(&device, &receipt, isoch).await {
                 Ok(()) => ECANCELED,
                 Err(e) => errno(e),
             };
@@ -858,6 +1064,46 @@ fn wait(owner: u64, token: u64, id: u64, timeout_ns: u64) -> i32 {
     }
 }
 
+// ── Module-backed video node ────────────────────────────────────────
+
+fn video_register(owner: u64, token: u64, vs_iface: u8, event: Completion) -> Result<u32, i32> {
+    let config = {
+        let mut contexts = CONTEXTS.lock();
+        let ctx = find(&mut contexts, owner, token)?;
+        if ctx.video.is_some() {
+            return Err(EBUSY);
+        }
+        ctx.config.clone()
+    };
+    let node = crate::module_video::register(owner, token, &config, vs_iface, event)?;
+    let mut contexts = CONTEXTS.lock();
+    match find(&mut contexts, owner, token) {
+        Ok(ctx) if ctx.video.is_none() => {
+            ctx.video = Some(node);
+            Ok(node)
+        }
+        // Retired, or a racing register won, while the node was built.
+        result => {
+            let error = result.err().unwrap_or(EBUSY);
+            drop(contexts);
+            crate::module_video::retire(owner, token, node);
+            Err(error)
+        }
+    }
+}
+
+fn video_request(owner: u64, token: u64, node: u32) -> Result<[u32; 5], i32> {
+    crate::module_video::request(owner, token, node)
+}
+
+fn video_done(owner: u64, token: u64, node: u32, seq: u32, status: i32) -> i32 {
+    crate::module_video::done(owner, token, node, seq, status)
+}
+
+fn video_frame(owner: u64, token: u64, node: u32, data: &[u8]) -> i32 {
+    crate::module_video::frame(owner, token, node, data)
+}
+
 fn context_live(owner: u64, token: u64) -> bool {
     CONTEXTS
         .lock()
@@ -877,6 +1123,11 @@ static DATAPATH: Datapath = Datapath {
     serial_rx,
     wait,
     context_live,
+    set_interface,
+    video_register,
+    video_request,
+    video_done,
+    video_frame,
 };
 
 /// Install the datapath hooks behind the `narf_usb_*` exports. Idempotent;

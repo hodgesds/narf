@@ -740,7 +740,10 @@ pub fn default_pix_format() -> PixFormat {
 /// formats with no V4L2 fourcc we expose.
 fn pixelfmt_fourcc(p: crate::uvc::PixelFmt) -> Option<(u32, &'static str, bool)> {
     use crate::uvc::PixelFmt;
-    Some(match p {
+    // The fourcc itself comes from the shared codec, which the loadable
+    // uvcvideo.ko uses to map a committed format back to UVC indices.
+    let shared = p.v4l2_fourcc()?;
+    let entry = match p {
         PixelFmt::Yuyv => (V4L2_PIX_FMT_YUYV, "YUYV 4:2:2", false),
         PixelFmt::Nv12 => (V4L2_PIX_FMT_NV12, "NV12 4:2:0", false),
         PixelFmt::Mjpeg => (V4L2_PIX_FMT_MJPEG, "Motion-JPEG", true),
@@ -757,7 +760,9 @@ fn pixelfmt_fourcc(p: crate::uvc::PixelFmt) -> Option<(u32, &'static str, bool)>
         // (`guid_format`) for when Linux supports these formats.
         PixelFmt::StreamBased => return None,
         PixelFmt::Unknown => return None,
-    })
+    };
+    debug_assert_eq!(entry.0, shared);
+    Some((shared, entry.1, entry.2))
 }
 
 fn gcd(a: u32, b: u32) -> u32 {

@@ -69,8 +69,9 @@ fn smoke_module_datapath_endpoint_from_config() -> TestResult {
     {
         return TestResult::Fail("packet size / interval not taken from the descriptor");
     }
-    // Isochronous is not offered to modules; an address the descriptor
-    // does not name is not configurable.
+    // Isochronous endpoints are reached only through `set_interface`
+    // (`endpoints_for_alt`), never by bare address; an address the
+    // descriptor does not name is not configurable.
     if endpoint_from_config(&CONFIG, 0x84) != Err(-95)
         || endpoint_from_config(&CONFIG, 0x85) != Err(EINVAL)
     {
@@ -304,4 +305,175 @@ fn smoke_module_datapath_control_request_lifecycle() -> TestResult {
 kernel_test_in!(
     "drivers/usb/module-datapath",
     smoke_module_datapath_control_request_lifecycle
+);
+
+/// A UVC camera as a module sees it: VC interface 0; VS interface 1 with
+/// one YUY2 640x480 format, a zero-bandwidth alt 0, alt 1 isochronous IN
+/// 0x81 at 512 bytes and alt 2 at 2 x 1024 bytes (high-bandwidth, mult
+/// bits 12:11 = 1); and a vendor interface 2 whose alt 1 carries an
+/// isochronous OUT endpoint, which modules cannot drive.
+fn uvc_module_config() -> alloc::vec::Vec<u8> {
+    let mut cfg = alloc::vec::Vec::new();
+    cfg.extend_from_slice(&[9, 2, 0, 0, 3, 1, 0, 0x80, 50]);
+    cfg.extend_from_slice(&[9, 4, 0, 0, 0, 0x0E, 0x01, 0x00, 0]);
+    cfg.extend_from_slice(&[13, 0x24, 0x01, 0x00, 0x01, 13, 0, 0x40, 0x9C, 0x47, 0, 1, 1]);
+    cfg.extend_from_slice(&[9, 4, 1, 0, 0, 0x0E, 0x02, 0x00, 0]);
+    cfg.extend_from_slice(&[14, 0x24, 0x01, 1, 71, 0, 0x81, 0, 1, 0, 0, 0, 1, 0]);
+    cfg.extend_from_slice(&[27, 0x24, 0x04, 1, 1]);
+    cfg.extend_from_slice(&crate::uvc::GUID_FORMAT_YUY2);
+    cfg.extend_from_slice(&[16, 1, 0, 0, 0, 0]);
+    cfg.extend_from_slice(&[30, 0x24, 0x05, 1, 0]);
+    cfg.extend_from_slice(&640u16.to_le_bytes());
+    cfg.extend_from_slice(&480u16.to_le_bytes());
+    cfg.extend_from_slice(&0u32.to_le_bytes());
+    cfg.extend_from_slice(&0u32.to_le_bytes());
+    cfg.extend_from_slice(&614_400u32.to_le_bytes());
+    cfg.extend_from_slice(&333_333u32.to_le_bytes());
+    cfg.push(1);
+    cfg.extend_from_slice(&333_333u32.to_le_bytes());
+    cfg.extend_from_slice(&[9, 4, 1, 1, 1, 0x0E, 0x02, 0x00, 0]);
+    cfg.extend_from_slice(&[7, 5, 0x81, 0x05, 0x00, 0x02, 1]);
+    cfg.extend_from_slice(&[9, 4, 1, 2, 1, 0x0E, 0x02, 0x00, 0]);
+    cfg.extend_from_slice(&[7, 5, 0x81, 0x05, 0x00, 0x0C, 1]);
+    cfg.extend_from_slice(&[9, 4, 2, 0, 0, 0xFF, 0x00, 0x00, 0]);
+    cfg.extend_from_slice(&[9, 4, 2, 1, 1, 0xFF, 0x00, 0x00, 0]);
+    cfg.extend_from_slice(&[7, 5, 0x02, 0x01, 0x40, 0x00, 1]);
+    let total = cfg.len() as u16;
+    cfg[2..4].copy_from_slice(&total.to_le_bytes());
+    cfg
+}
+
+/// `set_interface` takes an alternate setting's endpoints from that
+/// setting alone: the isochronous address repeats across alt 1 and alt 2
+/// with different packet sizes, and the high-bandwidth multiplier survives
+/// into the xHCI endpoint configuration (Linux keeps it in
+/// `usb_endpoint_maxp_mult`).
+fn smoke_module_datapath_endpoints_for_alt() -> TestResult {
+    use super::endpoints_for_alt;
+    let cfg = uvc_module_config();
+    let alt0 = endpoints_for_alt(&cfg, 1, 0);
+    let alt1 = endpoints_for_alt(&cfg, 1, 1);
+    let alt2 = endpoints_for_alt(&cfg, 1, 2);
+    if alt0.as_deref() != Ok(&[]) {
+        return TestResult::Fail("zero-bandwidth alt 0 did not yield an empty endpoint set");
+    }
+    let (Ok(alt1), Ok(alt2)) = (alt1, alt2) else {
+        return TestResult::Fail("streaming alternate setting not found");
+    };
+    let one = |eps: &[crate::xhci::EndpointConfig]| match eps {
+        [ep] => Some(*ep),
+        _ => None,
+    };
+    let (Some(a1), Some(a2)) = (one(&alt1), one(&alt2)) else {
+        return TestResult::Fail("alternate setting did not yield exactly its one endpoint");
+    };
+    if a1.ep_addr != 0x81
+        || a1.kind != EndpointKind::IsochIn
+        || a1.max_packet != 0x0200
+        || a1.interval != 1
+        || a2.max_packet != 0x0C00
+    {
+        return TestResult::Fail("isochronous endpoint not taken from its own alternate setting");
+    }
+    if endpoints_for_alt(&cfg, 1, 3) != Err(EINVAL)
+        || endpoints_for_alt(&cfg, 7, 0) != Err(EINVAL)
+        || endpoints_for_alt(&cfg, 2, 1) != Err(-95)
+    {
+        return TestResult::Fail("missing setting or isochronous OUT endpoint was accepted");
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "drivers/usb/module-datapath",
+    smoke_module_datapath_endpoints_for_alt
+);
+
+/// A module-backed `/dev/video<N>`: the kernel builds its format table from
+/// the probed descriptors, one node per context, the event callback is
+/// required, frames reach the node, STREAMON fails when the module cannot be
+/// entered (never a silent black stream), and retiring the context
+/// withdraws the node.
+fn smoke_module_datapath_video_node() -> TestResult {
+    extern "C" fn event(_: u64) -> i32 {
+        0
+    }
+    /// V4L2 `YUYV` fourcc.
+    const YUYV: u32 = u32::from_le_bytes(*b"YUYV");
+    crate::class_registry::install_module_host();
+    let Some(device) = first_device() else {
+        return TestResult::Skip("no addressed USB device in this VM");
+    };
+    let token = module_usb_token(0xED, 0xED);
+    let cfg = uvc_module_config();
+    if !super::__open_for_test(OWNER, token, Arc::new(device), &cfg) {
+        return TestResult::Fail("could not mint a test context");
+    }
+    let ports_before = crate::module_video::__port_count_for_test();
+    let result = (|| {
+        let live = Completion {
+            callback: Some(event),
+            cookie: 7,
+        };
+        if module_usb::video_register(OWNER, token, 1, NONE) != Err(EINVAL)
+            || module_usb::video_register(OWNER, token, 0, live) != Err(EINVAL)
+            || module_usb::video_register(OTHER, token, 1, live) != Err(ENODEV)
+        {
+            return TestResult::Fail("video node registered without an event, on the VC interface, or for another owner");
+        }
+        let Ok(node) = module_usb::video_register(OWNER, token, 1, live) else {
+            return TestResult::Fail("video node registration failed");
+        };
+        if module_usb::video_register(OWNER, token, 1, live) != Err(EBUSY) {
+            return TestResult::Fail("second video node for one context accepted");
+        }
+        let Some(dev) = narf_drivers_video::devfs_bridge::get_device(node as usize) else {
+            return TestResult::Fail("video node not published");
+        };
+        let advertised = dev.lock().formats.iter().any(|f| {
+            f.fourcc == YUYV && f.sizes.iter().any(|s| s.width == 640 && s.height == 480)
+        });
+        if !advertised || !dev.lock().controls.is_empty() {
+            return TestResult::Fail("node formats not built from the probed descriptors");
+        }
+        if module_usb::video_request(OWNER, token, node) != Err(EAGAIN)
+            || module_usb::video_done(OWNER, token, node, 1, 0) != EINVAL
+        {
+            return TestResult::Fail("a request was pending before any STREAMON");
+        }
+        if module_usb::video_frame(OWNER, token, node, b"FRAME") != 0
+            || module_usb::video_frame(OTHER, token, node, b"FRAME") != ENODEV
+            || module_usb::video_frame(OWNER, token, node, &[]) != EINVAL
+        {
+            return TestResult::Fail("frame delivery ownership or bounds not enforced");
+        }
+        if dev.lock().pop_frame().map(|f| f.data) != Some(b"FRAME".to_vec()) {
+            return TestResult::Fail("delivered frame did not reach the node");
+        }
+        // OWNER is no loaded module, so the call gate refuses to enter it:
+        // STREAMON must fail, not succeed with nothing streaming.
+        let start = narf_scheduler::block_on(crate::module_video::__start_for_test(
+            node,
+            narf_drivers_video::v4l2_ioctl::PixFormat {
+                width: 640,
+                height: 480,
+                fourcc: YUYV,
+            },
+        ));
+        if start != Err(19) {
+            return TestResult::Fail("STREAMON succeeded without the module answering");
+        }
+        super::__retire_for_test(token);
+        if narf_drivers_video::devfs_bridge::get_device(node as usize).is_some()
+            || crate::module_video::__port_count_for_test() != ports_before
+        {
+            return TestResult::Fail("retired context left its video node behind");
+        }
+        TestResult::Pass
+    })();
+    super::__retire_for_test(token);
+    result
+}
+kernel_test_in!(
+    "drivers/usb/module-datapath",
+    smoke_module_datapath_video_node
 );

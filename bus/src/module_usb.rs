@@ -168,6 +168,9 @@ pub const MAX_TRANSFER: usize = 4096;
 pub const MAX_CONFIG_DESCRIPTOR: usize = 4096;
 /// Most endpoints one `configure` request may name (DCI 2..=31).
 pub const MAX_CONFIGURE_ENDPOINTS: usize = 30;
+/// Largest frame a module video node accepts in one delivery: a 4K YUYV
+/// frame (3840 x 2160 x 2) with room to spare.
+pub const MAX_VIDEO_FRAME: usize = 32 << 20;
 
 /// Optional task-context completion notification. The callback is module
 /// text and only ever runs through [`call_module_usb_callback`].
@@ -217,6 +220,19 @@ pub struct Datapath {
     pub wait: fn(owner: u64, token: u64, urb: u64, timeout_ns: u64) -> i32,
     /// Whether `owner` holds a live context for `token`.
     pub context_live: fn(owner: u64, token: u64) -> bool,
+    /// Select an alternate setting: `(owner, token, interface, alt, done)`
+    /// → request id. See [`set_interface`].
+    pub set_interface:
+        fn(owner: u64, token: u64, iface: u8, alt: u8, done: Completion) -> Result<u64, i32>,
+    /// Publish a module-backed `/dev/video<N>`; see [`video_register`].
+    pub video_register:
+        fn(owner: u64, token: u64, vs_iface: u8, event: Completion) -> Result<u32, i32>,
+    /// `[seq, op, fourcc, width, height]` of the request waiting on the node.
+    pub video_request: fn(owner: u64, token: u64, node: u32) -> Result<[u32; 5], i32>,
+    /// Answer request `seq` on the node.
+    pub video_done: fn(owner: u64, token: u64, node: u32, seq: u32, status: i32) -> i32,
+    /// Deliver one whole frame to the node.
+    pub video_frame: fn(owner: u64, token: u64, node: u32, data: &[u8]) -> i32,
 }
 
 static DATAPATH: AtomicUsize = AtomicUsize::new(0);
@@ -340,6 +356,60 @@ pub fn wait(owner: u64, token: u64, urb: u64, timeout_ns: u64) -> i32 {
     }
     match datapath() {
         Ok(d) => (d.wait)(owner, token, urb, timeout_ns),
+        Err(e) => e,
+    }
+}
+
+/// Select alternate setting `alt` of interface `iface` (Linux
+/// `usb_set_interface`). The kernel drops the endpoints the interface's
+/// previous alternate setting configured, configures the new setting's
+/// endpoints from the probed configuration descriptor (this is the only way
+/// a module reaches an isochronous IN endpoint, whose address repeats
+/// across alternate settings), then sends `SET_INTERFACE`. `-EBUSY` while a
+/// request is still pending on an endpoint being dropped.
+pub fn set_interface(
+    owner: u64,
+    token: u64,
+    iface: u8,
+    alt: u8,
+    done: Completion,
+) -> Result<u64, i32> {
+    (datapath()?.set_interface)(owner, token, iface, alt, done)
+}
+
+/// Publish a `/dev/video<N>` node backed by this device's UVC
+/// VideoStreaming interface `vs_iface`. The kernel builds the node's format
+/// table from that interface's descriptors; `event` (required) runs, task
+/// context and module gate, whenever `VIDIOC_STREAMON`/`STREAMOFF` posts a
+/// request for the module (read it with [`video_request`], answer it with
+/// [`video_done`]). One node per device context (`-EBUSY`).
+pub fn video_register(owner: u64, token: u64, vs_iface: u8, event: Completion) -> Result<u32, i32> {
+    (datapath()?.video_register)(owner, token, vs_iface, event)
+}
+
+/// The request waiting on a module video node as `[seq, op, fourcc, width,
+/// height]` (op 1 start with that format, 2 stop); `-EAGAIN` when none is.
+pub fn video_request(owner: u64, token: u64, node: u32) -> Result<[u32; 5], i32> {
+    (datapath()?.video_request)(owner, token, node)
+}
+
+/// Answer request `seq`: 0 lets the ioctl succeed, a negative errno fails
+/// it with that error.
+pub fn video_done(owner: u64, token: u64, node: u32, seq: u32, status: i32) -> i32 {
+    match datapath() {
+        Ok(d) => (d.video_done)(owner, token, node, seq, status),
+        Err(e) => e,
+    }
+}
+
+/// Deliver one whole reassembled frame (at most [`MAX_VIDEO_FRAME`] bytes)
+/// to the node's readers; it is copied before this returns.
+pub fn video_frame(owner: u64, token: u64, node: u32, data: &[u8]) -> i32 {
+    if data.is_empty() || data.len() > MAX_VIDEO_FRAME {
+        return -22;
+    }
+    match datapath() {
+        Ok(d) => (d.video_frame)(owner, token, node, data),
         Err(e) => e,
     }
 }

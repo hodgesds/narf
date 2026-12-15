@@ -77,6 +77,12 @@ pl2303-module-only = []
 # binder skips it and does not register its class entry, so the stick falls
 # through to module matches. Used by `cargo narf smoke usb-storage-module-block-smoke`.
 msc-module-only = []
+# Leave USB Video Class cameras (VideoControl 0e/01) to `uvcvideo.ko`
+# (`narf-drivers-video-uvcvideo`, `--features module`): the built-in UVC
+# binder skips them, and so does the built-in audio binder for a camera with
+# a microphone, so the whole camera falls through to the module's
+# `narf_register_usb_driver` match. Off in every normal build.
+uvc-module-only = []
 # Bind USB CCID smart-card readers in the kernel and publish /dev/ccid<N>.
 # Off by default: as on Linux, pcscd drives readers itself through usbfs,
 # which needs the interface unclaimed.

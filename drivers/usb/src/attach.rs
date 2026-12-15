@@ -1976,26 +1976,36 @@ async fn class_cascade(
                 return AttachOutcome::MassStorage;
             }
         }
+        // `uvc-module-only` hands UVC cameras to a loadable driver. The
+        // module is offered the whole device, so the audio binder must not
+        // take a camera's microphone function first either: the camera
+        // falls through to the class registry's module matches below.
+        let leave_video_to_module = cfg!(feature = "uvc-module-only")
+            && crate::uvc::find_video_control_interface(&cfg_blob).is_some();
         // USB Audio Class — class 0x01, subclass 0x01 (AC).
-        if let Ok(_idx) =
-            crate::uac::try_bind_audio_already_addressed(xhci_dev, slot_id, &cfg_blob).await
-        {
-            return AttachOutcome::AudioClass;
+        if !leave_video_to_module {
+            if let Ok(_idx) =
+                crate::uac::try_bind_audio_already_addressed(xhci_dev, slot_id, &cfg_blob).await
+            {
+                return AttachOutcome::AudioClass;
+            }
         }
         // USB Video Class — class 0x0E, subclass 0x01 (VC). The hub
         // context rides in the same shape the registry probes receive
         // (MSC/NCM precedent): parent hub slot + downstream port,
         // None on a root port — the #807 hub idle-suspend accounting
         // and TX-demand resume filter on it.
-        if let Ok(_idx) = crate::uvc::try_bind_video_already_addressed(
-            xhci_dev,
-            slot_id,
-            &cfg_blob,
-            parent_hub_slot.map(|slot| (slot, port)),
-        )
-        .await
-        {
-            return AttachOutcome::VideoClass;
+        if !leave_video_to_module {
+            if let Ok(_idx) = crate::uvc::try_bind_video_already_addressed(
+                xhci_dev,
+                slot_id,
+                &cfg_blob,
+                parent_hub_slot.map(|slot| (slot, port)),
+            )
+            .await
+            {
+                return AttachOutcome::VideoClass;
+            }
         }
         // CDC-NCM ethernet — class 0x02 (Comm), subclass 0x0D.
         // The hub context rides in the same shape the registry
