@@ -5038,7 +5038,7 @@ async unsafe fn release_client_scanout(boot: &mut boot::ColdBoot) -> bool {
         }
         // SAFETY: the caller's obligations; the back buffers hold what the
         // presenter last copied and no CPU writer touches them.
-        if unsafe { boot.flip_display_sources(pipe, sources).await }.is_err() {
+        if unsafe { boot.flip_display_sources(pipe, sources, false).await }.is_err() {
             released = false;
             continue;
         }
@@ -5176,6 +5176,9 @@ struct Frame {
     /// The primary's rows that changed since its source's previous frame
     /// (DIRTYFB); None: all of them.
     damage: Option<core::ops::Range<u32>>,
+    /// An async commit's frame (amdgpu_dm's flip_immediate): flipped
+    /// immediately where DC would (`present_native`), else at VUPDATE.
+    immediate: bool,
 }
 impl Frame {
     /// `next` arriving while `self` still waits: each plane's newest
@@ -5204,6 +5207,8 @@ impl Frame {
             ticket: next.ticket.max(self.ticket),
             queued_ns: self.queued_ns.min(next.queued_ns),
             damage,
+            // The newest commit's mode.
+            immediate: next.immediate,
         }
     }
 }
@@ -5407,6 +5412,19 @@ pub fn present_planes(
     present_damaged(display, primary, overlays, ticket, None)
 }
 
+/// [`present_planes`] for an async commit's frame when `immediate` is set:
+/// its planes flip immediately where DC's would (`present_native`). A
+/// newer frame merged over it in the mailbox carries its own mode.
+pub fn present_planes_as(
+    display: u8,
+    primary: Option<PlaneFrame>,
+    overlays: [Option<PlaneFrame>; crate::amdgpu_dcn401_otg::MAX_OVERLAYS],
+    ticket: Option<u64>,
+    immediate: bool,
+) -> bool {
+    queue_frame(display, primary, overlays, ticket, None, immediate)
+}
+
 /// As [`present_planes`], for a dumb-buffer primary whose rows outside
 /// `damage` are unchanged since that buffer's previous frame (DIRTYFB): a
 /// linear copy writes only those rows and the ones its back buffer missed.
@@ -5416,6 +5434,19 @@ pub fn present_damaged(
     overlays: [Option<PlaneFrame>; crate::amdgpu_dcn401_otg::MAX_OVERLAYS],
     ticket: Option<u64>,
     damage: Option<core::ops::Range<u32>>,
+) -> bool {
+    queue_frame(display, primary, overlays, ticket, damage, false)
+}
+
+/// The mailbox admission behind [`present_damaged`] and
+/// [`present_planes_as`].
+fn queue_frame(
+    display: u8,
+    primary: Option<PlaneFrame>,
+    overlays: [Option<PlaneFrame>; crate::amdgpu_dcn401_otg::MAX_OVERLAYS],
+    ticket: Option<u64>,
+    damage: Option<core::ops::Range<u32>>,
+    immediate: bool,
 ) -> bool {
     // Held off for a suspend: the frame completes unshown, and is not
     // CPU-copied either.
@@ -5464,6 +5495,7 @@ pub fn present_damaged(
             ticket,
             queued_ns: narf_time::wall::monotonic_ns(),
             damage,
+            immediate,
         };
         // A replaced frame's event completes with the frame replacing it
         // (and its pins go: that commit's framebuffers never show).
@@ -5715,16 +5747,35 @@ async unsafe fn present_native(
     // the old state's framebuffers once the new state is shown. Only a
     // successful flip's latch retires pins.
     present_slot(display).pins.lock().extend(pins);
+    let immediate = immediate_flip(
+        frame.immediate,
+        shown.overlay_pipes.iter().any(Option::is_some),
+    );
     // SAFETY: the back buffers hold the complete frame; no other writer
     // touches them until the next flip (the owner lock is held); the client
     // framebuffers stay pinned (the slot's) until retired.
-    unsafe { boot.flip_display_sources(pipe, sources).await }?;
+    unsafe { boot.flip_display_sources(pipe, sources, immediate).await }?;
     if let Some((source, written)) = primary {
         damage.presented(source, frame.damage.as_ref(), written, epoch);
     }
     *present_slot(display).damage.lock() = damage;
     retire_scanout_pins(boot, display);
     Ok(Some((before, boot.display_scanout_framebuffer(pipe).ok())))
+}
+
+/// Whether `present_native` flips a frame immediately: an async commit's
+/// (amdgpu_dm's flip_immediate) on a display that shows its primary alone.
+/// Its flips are DC fast updates (addresses, and pitches when a client
+/// framebuffer's differ: plane_size, a medium update that keeps
+/// flip_immediate); the plane changes that need a full update wait for
+/// the display monitor's relight before the frame comes here. With
+/// overlays on MPC bottom pipes, DCN20's immediate flips synchronize
+/// through a GSL group (dcn20_pipe_control_lock,
+/// dcn20_setup_gsl_group_as_lock), which this presenter does not program:
+/// those flip at VUPDATE. An ODM pair's slices flip immediately together,
+/// as DC's (no bottom pipe, no GSL group).
+fn immediate_flip(requested: bool, overlays_shown: bool) -> bool {
+    requested && !overlays_shown
 }
 
 /// The dumb buffer a linear copy of primary `f` (shown with geometry `g`)
@@ -8760,6 +8811,7 @@ mod tests {
             ticket: None,
             queued_ns: 0,
             damage,
+            immediate: false,
         };
         let merged = |a: Frame, b: Frame| a.merged(b).damage;
         if merged(frame(Some(0x1000), Some(10..20)), frame(Some(0x1000), Some(30..40)))
@@ -8779,6 +8831,36 @@ mod tests {
         navi48_merged_frame_keeps_replaced_primary_damage
     );
 
+    /// An async commit's frame flips immediately only on a display that
+    /// shows its primary alone (no GSL group for MPC bottom pipes), and a
+    /// frame merged over another in the mailbox takes the newer commit's
+    /// mode.
+    fn navi48_immediate_flip_follows_the_newest_commit_without_overlays() -> TestResult {
+        if !immediate_flip(true, false)
+            || immediate_flip(true, true)
+            || immediate_flip(false, false)
+        {
+            return TestResult::Fail("immediate decision");
+        }
+        let frame = |immediate| Frame {
+            primary: Some(PlaneFrame::linear(0x1000, 256, 64, 64, 0x3432_5258)),
+            overlays: core::array::from_fn(|_| None),
+            ticket: None,
+            queued_ns: 0,
+            damage: None,
+            immediate,
+        };
+        if !frame(false).merged(frame(true)).immediate || frame(true).merged(frame(false)).immediate
+        {
+            return TestResult::Fail("merged frame's mode");
+        }
+        TestResult::Pass
+    }
+    kernel_test_in!(
+        "drivers/gpu/amdgpu/navi48",
+        navi48_immediate_flip_follows_the_newest_commit_without_overlays
+    );
+
     fn navi48_presenter_drain_requires_no_local_or_queued_frame() -> TestResult {
         let slot = PresentSlot::new();
         assert!(slot.drained());
@@ -8791,6 +8873,7 @@ mod tests {
             ticket: None,
             queued_ns: 0,
             damage: None,
+            immediate: false,
         });
         assert!(!slot.drained());
         slot.presenting.store(true, Ordering::Release);
@@ -9868,6 +9951,7 @@ mod tests {
                 ticket: None,
                 queued_ns: 0,
                 damage: None,
+                immediate: false,
             })),
             format: SurfaceFormat::Xrgb8888,
             setup,
@@ -9989,6 +10073,7 @@ mod tests {
                     ticket: None,
                     queued_ns: 0,
                     damage: None,
+                    immediate: false,
                 })),
                 format: SurfaceFormat::Xrgb8888,
                 setup: boot::PlaneSetup::NONE,
@@ -10025,6 +10110,7 @@ mod tests {
                 ticket: None,
                 queued_ns: 0,
                 damage: None,
+                immediate: false,
             }));
             if frames.external(0, &a).is_some() {
                 return Err("a dumb framebuffer scanned in place");

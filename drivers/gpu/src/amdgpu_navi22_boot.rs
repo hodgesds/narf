@@ -2912,15 +2912,17 @@ impl ColdBoot {
         scanout.flip(flush).await
     }
     /// Arm a flip on the lit pipe without waiting for its latch (see
-    /// `Scanout::arm`); finish it with [`Self::poll_display_flip`].
+    /// `Scanout::arm`), immediate when `immediate` (an async commit's
+    /// address-only flip); finish it with [`Self::poll_display_flip`].
     pub fn arm_display_flip(
         &mut self,
         kind: crate::amdgpu_navi22_scanout::ArmedKind,
         external: u64,
+        immediate: bool,
     ) -> Result<crate::amdgpu_navi22_scanout::Armed, crate::amdgpu_dcn_clk::Error> {
         self.display_lfc_preflip()?;
         let (scanout, _, flush) = self.presentation()?;
-        scanout.arm(kind, external, flush)
+        scanout.arm(kind, external, immediate, flush)
     }
     /// Whether the lit pipe shows its owned front's own full-screen plane
     /// (no client placement left programmed).

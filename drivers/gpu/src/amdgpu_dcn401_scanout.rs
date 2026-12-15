@@ -28,6 +28,10 @@ const PITCH_C: u64 = 0x608;
 const EARLIEST_INUSE: u64 = 0x61c;
 const EARLIEST_INUSE_HIGH: u64 = 0x61d;
 const FLIP_PENDING: u32 = 0x100;
+// linux: HUBPREQ0_DCSURF_FLIP_CONTROL__SURFACE_FLIP_TYPE_MASK (dcn_4_1_0_sh_mask.h)
+const SURFACE_FLIP_TYPE: u32 = 0x2;
+// linux: HUBPREQ0_DCSURF_FLIP_CONTROL2__SURFACE_GSL_ENABLE_MASK (dcn_4_1_0_sh_mask.h)
+const SURFACE_GSL_ENABLE: u32 = 0x100;
 const CURSOR_REQ_MODE: u32 = 4;
 const BLANK_EN: u32 = 1;
 const NO_OUTSTANDING: u32 = 2;
@@ -591,7 +595,7 @@ impl<I: Io> Engine<I> {
     /// them latch at the one VUPDATE the lock releases to.
     #[cfg(feature = "kernel-test")]
     pub(super) async fn flip_to(&mut self, p: Pipe) -> Result<u32, Error> {
-        self.flip_from(p, None).await
+        self.flip_from(p, None, false).await
     }
     /// The surface HUBP `q` fetches (its own or, as an ODM segment's or
     /// MPC slice's pipe, its plane's), as its records name it.
@@ -647,9 +651,38 @@ impl<I: Io> Engine<I> {
         self.update(l.hubp(q, ADDRESS_HIGH), 0xffff, (address >> 32) as u32)?;
         self.update(l.hubp(q, ADDRESS), u32::MAX, address as u32)
     }
+    /// hubp401_program_surface_flip_and_addr's SURFACE_FLIP_TYPE for HUBP
+    /// `q`, after commit_planes_for_stream's fast-update
+    /// `hubp2_set_flip_control_surface_gsl` ("GSL has to be used for flip
+    /// immediate"): both set for an immediate flip, both clear for a VSYNC
+    /// one. Each is written only when it differs, so a VSYNC flip on a
+    /// HUBP that never flipped immediately writes nothing.
+    pub(super) fn write_flip_type(&mut self, q: u8, immediate: bool) -> Result<(), Error> {
+        let l = self.layout;
+        for (at, mask) in [
+            (l.hubp(q, FLIP2), SURFACE_GSL_ENABLE),
+            (l.hubp(q, FLIP), SURFACE_FLIP_TYPE),
+        ] {
+            let want = if immediate { mask } else { 0 };
+            if self.read(at)? & mask != want {
+                self.update(at, mask, want)?;
+            }
+        }
+        Ok(())
+    }
     /// `flip_to`, re-addressing only the planes whose address differs from
-    /// `from`'s (all of them without one).
-    pub(super) async fn flip_from(&mut self, p: Pipe, from: Option<Pipe>) -> Result<u32, Error> {
+    /// `from`'s (all of them without one). With `immediate` (an async
+    /// commit's flip_immediate) each re-addressed HUBP takes its address as
+    /// it next fetches instead of at VUPDATE; the latch is awaited the same
+    /// way. Once latched, those HUBPs are VSYNC again with GSL off, the
+    /// state every other path here (plane retirement's takeover check, the
+    /// power sequence) expects a quiet HUBP in; the flip it typed is done.
+    pub(super) async fn flip_from(
+        &mut self,
+        p: Pipe,
+        from: Option<Pipe>,
+        immediate: bool,
+    ) -> Result<u32, Error> {
         let l = self.layout;
         let pipe = p.pipe;
         self.lfc_preflip(pipe, (narf_time::wall::monotonic_ns() / 1000) as u32)?;
@@ -658,6 +691,7 @@ impl<I: Io> Engine<I> {
         // Both ODM halves of every flipping plane re-address under the one
         // master lock.
         let old = from.map(Pipe::fetches);
+        let mut typed = alloc::vec::Vec::new();
         for (i, (q, address)) in p.fetches().into_iter().enumerate() {
             if old
                 .as_ref()
@@ -666,12 +700,19 @@ impl<I: Io> Engine<I> {
                 continue;
             }
             self.write_fetch_pitch(q)?;
+            self.write_flip_type(q, immediate)?;
             self.write_fetch_address(q, address)?;
+            typed.push(q);
         }
         self.update(l.otg(pipe, LOCK), LOCK_REQUEST, 0)?;
         // Unlocked: under DRR the manual trigger ends the stretched blank.
         self.drr_trigger(pipe)?;
         self.latched(p, |e| e.all_in_use(p)).await?;
+        if immediate {
+            for q in typed {
+                self.write_flip_type(q, false)?;
+            }
+        }
         Ok(self.read(l.otg(pipe, FRAME_COUNT))? & FRAME_MASK)
     }
     /// The MPCC tree writes of one segment, as mpc1_insert_plane makes them

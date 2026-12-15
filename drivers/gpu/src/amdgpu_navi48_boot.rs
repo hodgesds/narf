@@ -2972,7 +2972,8 @@ impl ColdBoot {
         self.finish_fams2_io(locked, result).await
     }
     /// `flip_display_planes` with each plane's source: its back buffer or a
-    /// client framebuffer scanned out in place (`otg::FlipSource`).
+    /// client framebuffer scanned out in place (`otg::FlipSource`), flipped
+    /// immediately when `immediate` (an async commit's flip_immediate).
     /// # Safety
     /// As for `flip_display_planes`; every client framebuffer stays pinned
     /// in VRAM until a later flip or stop shows it no longer fetched
@@ -2981,6 +2982,7 @@ impl ColdBoot {
         &mut self,
         pipe: u8,
         sources: [Option<otg::FlipSource>; 1 + otg::MAX_OVERLAYS],
+        immediate: bool,
     ) -> Result<[Option<otg::FlipDone>; 1 + otg::MAX_OVERLAYS], otg::Error> {
         let locked = self.begin_fams2_io().await?;
         let result = async {
@@ -3002,6 +3004,7 @@ impl ColdBoot {
                         sources,
                         crystal,
                         locked.then_some(&mut self.sequence.backend.dmub),
+                        immediate,
                     )
                     .await
             }

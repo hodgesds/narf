@@ -2979,6 +2979,9 @@ struct Frame {
     /// damage tracking), and its pin is retired by `PRESENT.shown_overlay`
     /// when a later flip latches past it.
     overlay: Option<frame_copy::OverlayFrame>,
+    /// An async commit's frame (amdgpu_dm's flip_immediate): flipped
+    /// immediately where DC would ([`immediate_flip`]), else at VUPDATE.
+    immediate: bool,
 }
 
 #[path = "amdgpu_navi22_frame_copy.rs"]
@@ -3118,12 +3121,15 @@ pub(crate) fn present_damaged(
 /// built from the plane's placement and blend); an overlay that is not
 /// one is dropped and the primary is shown alone. The ticket completes
 /// when the flip latches, or at once when the frame is replaced, refused
-/// or fails.
-pub(crate) fn present_planes(
+/// or fails. With `immediate` (an async commit's frame) the flip is
+/// immediate where DC's would be ([`immediate_flip`]); a newer frame
+/// replacing it in the mailbox carries its own mode.
+pub(crate) fn present_planes_as(
     display: u8,
     primary: Option<crate::amdgpu_navi48_platform::PlaneFrame>,
     overlay: Option<crate::amdgpu_navi48_platform::PlaneFrame>,
     ticket: Option<u64>,
+    immediate: bool,
 ) -> bool {
     let Some(plane) = primary else {
         complete_flip(display, ticket, None);
@@ -3136,6 +3142,7 @@ pub(crate) fn present_planes(
         return false;
     };
     frame.overlay = overlay.and_then(frame_copy::OverlayFrame::from_plane);
+    frame.immediate = immediate;
     *PRESENT.committed.lock() = Some(committed_copy(&frame));
     {
         let mut next = PRESENT.next.lock();
@@ -3152,11 +3159,12 @@ pub(crate) fn present_planes(
 }
 
 /// `frame` as the committed state a relight shows again: no event to
-/// complete, every row to copy.
+/// complete, every row to copy, latched at VUPDATE.
 fn committed_copy(frame: &Frame) -> Frame {
     Frame {
         ticket: None,
         damage: None,
+        immediate: false,
         ..frame.clone()
     }
 }
@@ -3342,7 +3350,7 @@ async fn presenter() {
             // completed outside this lock.
             let copied =
                 unsafe { present_native(boot, &frame, source.as_deref(), &mut damage) }.await?;
-            match flip_unlocked(owner, ArmedKind::Back, 0, plan).await {
+            match flip_unlocked(owner, ArmedKind::Back, 0, plan, frame.immediate).await {
                 Ok(Latch::Done {
                     before,
                     after,
@@ -3443,12 +3451,19 @@ enum FlipPlan {
 /// already live) and plans both planes jointly. A joint plan the lit
 /// stream refuses drops the frame (its event completes without a latch),
 /// as a refused single-plane update does — it is not a failed flip.
+///
+/// `immediate` is an async commit's flip_immediate; [`immediate_flip`]
+/// says whether this plan honors it. Either way the latch is polled and
+/// followed the same way: the caller's follow (and its wait for retired
+/// CPU views) still precedes the frame's flip-complete event.
 async fn flip_unlocked(
     mut owner: narf_lib::mutex::MutexGuard<'static, Option<boot::ColdBoot>>,
     kind: ArmedKind,
     external: u64,
     plan: FlipPlan,
+    immediate: bool,
 ) -> Result<Latch, ScanError> {
+    let immediate = immediate_flip(immediate, &plan);
     let boot = owner.as_mut().ok_or(ScanError::Busy)?;
     let before = boot.display_scanout()?.front().fb;
     // optimize_bandwidth: what the update lowered follows a latched flip
@@ -3461,7 +3476,7 @@ async fn flip_unlocked(
     // the address (commit_planes_for_stream); otherwise only the address.
     let armed = match plan {
         FlipPlan::Single(Some(u)) => boot.arm_display_plane(kind, external, &u).await?,
-        FlipPlan::Single(None) => boot.arm_display_flip(kind, external)?,
+        FlipPlan::Single(None) => boot.arm_display_flip(kind, external, immediate)?,
         FlipPlan::Two {
             primary,
             overlay: arm,
@@ -3512,6 +3527,22 @@ async fn flip_unlocked(
             LatchStep::Dropped => return Ok(Latch::Dropped),
         }
     }
+}
+
+/// Whether a frame flips immediately: amdgpu_dm asks for flip_immediate on
+/// an async commit, and DC honors it on a fast update, an address-only
+/// flip (`FlipPlan::Single(None)`). A plane update re-plans the pipe (DML
+/// and its plane registers under the OTG lock) and stays VSYNC: for a new
+/// placement that is DC's full update, which commit_planes_for_stream
+/// forces to VSYNC; for a new framebuffer size or pitch alone DC's medium
+/// update would keep flip_immediate, which this path does not (a gap). A
+/// two-plane flip stays VSYNC too: DCN20's
+/// immediate flips across an MPC bottom pipe synchronize through a GSL
+/// group (dcn20_pipe_control_lock, dcn20_setup_gsl_group_as_lock), which
+/// this presenter does not program. An ODM pair's slices flip immediately
+/// together, as DC's (no bottom pipe, no GSL group).
+fn immediate_flip(requested: bool, plan: &FlipPlan) -> bool {
+    requested && matches!(plan, FlipPlan::Single(None))
 }
 
 /// One poll's verdict in [`flip_unlocked`].
@@ -3567,6 +3598,53 @@ fn navi22_flip_latch_wait_outcomes() -> narf_kernel_test::TestResult {
 #[cfg(feature = "kernel-test")]
 narf_kernel_test::kernel_test_in!("drivers/gpu/amdgpu/navi22", navi22_flip_latch_wait_outcomes);
 
+/// An async commit's frame flips immediately only as an address-only flip
+/// (DC's fast update); a two-plane flip (an MPC bottom pipe, no GSL group
+/// here) stays VSYNC, as does every frame of a non-async commit. A
+/// committed copy a relight shows again is never immediate.
+#[cfg(feature = "kernel-test")]
+fn navi22_immediate_flip_only_for_address_only_flips() -> narf_kernel_test::TestResult {
+    use narf_kernel_test::TestResult;
+    let request = crate::amdgpu_navi22_plane::Request {
+        pitch: 1920,
+        width: 1920,
+        height: 1080,
+        src: (0, 0, 1920, 1080),
+        dst: (0, 0, 1920, 1080),
+    };
+    let two = FlipPlan::Two {
+        primary: request,
+        overlay: OverlayArm {
+            address: 0x80_0000_0000,
+            request,
+            blend: crate::amdgpu_dcn_plane::BlendConfig::opaque(),
+        },
+    };
+    if !immediate_flip(true, &FlipPlan::Single(None))
+        || immediate_flip(false, &FlipPlan::Single(None))
+        || immediate_flip(true, &two)
+    {
+        return TestResult::Fail("immediate decision");
+    }
+    let plane = crate::amdgpu_navi48_platform::PlaneFrame::linear(0x1000, 256, 64, 64, 0x3432_5258);
+    let Some(mut frame) = Frame::from_plane(plane, Some(3)) else {
+        return TestResult::Fail("frame");
+    };
+    if frame.immediate {
+        return TestResult::Fail("a frame starts immediate");
+    }
+    frame.immediate = true;
+    if committed_copy(&frame).immediate {
+        return TestResult::Fail("committed copy kept the async mode");
+    }
+    TestResult::Pass
+}
+#[cfg(feature = "kernel-test")]
+narf_kernel_test::kernel_test_in!(
+    "drivers/gpu/amdgpu/navi22",
+    navi22_immediate_flip_only_for_address_only_flips
+);
+
 /// What [`present_direct`] did with a frame.
 enum Direct {
     /// Flipped (or dropped because its pipe changed while armed): the latch.
@@ -3618,7 +3696,7 @@ async fn present_direct(
     // HDP read path the CPU copy samples (amdgpu_dm programs the address
     // after the fence wait alone). Requiring verified queues here would
     // disable native present during recovery for no reason.
-    match flip_unlocked(owner, ArmedKind::External, address, plan).await {
+    match flip_unlocked(owner, ArmedKind::External, address, plan, frame.immediate).await {
         Ok(Latch::Done {
             before, latched, ..
         }) => {
@@ -3750,22 +3828,23 @@ async fn present_blit(
             FlipPlan::Single(update.map(alloc::boxed::Box::new))
         }
     };
-    let (before, after, latched) = match flip_unlocked(owner, ArmedKind::Back, 0, plan).await {
-        Ok(Latch::Done {
-            before,
-            after,
-            latched,
-        }) => (before, after, latched),
-        Ok(Latch::Dropped) => return Ok(Blitted::Dropped),
-        Err(e) => {
-            // The slave HUBP may still fetch the overlay after a failed
-            // two-plane flip: keep its pin alive.
-            if let Some(opin) = overlay.and_then(|o| o.bo.as_ref()) {
-                core::mem::forget(opin.clone());
+    let (before, after, latched) =
+        match flip_unlocked(owner, ArmedKind::Back, 0, plan, frame.immediate).await {
+            Ok(Latch::Done {
+                before,
+                after,
+                latched,
+            }) => (before, after, latched),
+            Ok(Latch::Dropped) => return Ok(Blitted::Dropped),
+            Err(e) => {
+                // The slave HUBP may still fetch the overlay after a failed
+                // two-plane flip: keep its pin alive.
+                if let Some(opin) = overlay.and_then(|o| o.bo.as_ref()) {
+                    core::mem::forget(opin.clone());
+                }
+                return Err(e);
             }
-            return Err(e);
-        }
-    };
+        };
     // An owned surface is shown: the client framebuffer the pipe left is
     // unfetched, and DIRTYFB damage no longer describes either surface.
     let released = PRESENT.shown.lock().latched_owned();
