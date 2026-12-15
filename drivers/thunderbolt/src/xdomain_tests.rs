@@ -55,6 +55,7 @@ fn fixture_domain(id: u32) -> Domain {
         upstream: if route == 0 { 0 } else { 1 },
         vendor: 0x8086,
         device,
+        version: 1,
         ports: Vec::new(),
     };
     Domain {

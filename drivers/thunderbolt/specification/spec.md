@@ -33,6 +33,16 @@ such controllers; it never starts, resets, or speaks to the ICM firmware.
   known Intel NHI IDs; xHCI and PCIe tunnel bridges are separate drivers.
 - `topology::domains() -> Vec<Domain>` snapshots live per-NHI router/adapter
   state. Router route strings are meaningful only within their domain.
+  Each `Router` publishes its USB4 `version` (ROUTER_CS_4 bits 31:29,
+  previously read during scan and discarded) and `Router::generation()`
+  (4 for USB4, the Linux `generation` attribute value); each lane
+  `Port` publishes `link_generation` (2/3/4 from LANE_ADP_CS_1
+  CURRENT_SPEED, Linux `tb_port_get_link_generation`) and
+  `link_width` (`enum tb_link_width` values from CURRENT_WIDTH,
+  updated to DUAL when the scan bonds the link), with 0 for unknown
+  (non-lane adapter or unreadable register — the scan read is
+  best-effort and never fails the router). These are the source data
+  for the Linux `rx/tx_speed` and `rx/tx_lanes` attributes.
   An unimplemented adapter (its port config read answered with
   `INVALID_CONFIG_SPACE`) is listed as a `Port` of kind
   `topology::TB_TYPE_INACTIVE` (0), with no capabilities, hop ranges or
