@@ -10,7 +10,8 @@
 //! - **SVM live path** ([`SvmRunBackend`]): memslot registry
 //!   → NPT leaves synced before every entry
 //!   ([`VmSlat::sync`] over `kvm_backend::apply_memslot`,
-//!   pin authority injected, frame/TCB HPAs refused),
+//!   leaves only from the registry's pinned set, frame/TCB
+//!   HPAs refused),
 //!   regs/sregs/MSRs synced into the VMCB, pending
 //!   IO/MMIO/hypercall completions consumed from the run
 //!   page, interrupt injection / interrupt-window arming,
@@ -54,24 +55,31 @@
 //! on first residency there, refcount after), checkin
 //! releases it on the same CPU, and the backend is
 //! checked out of the bridge for the dispatch so no bridge
-//! lock is held across guest entry. Honest seams that
+//! lock is held across guest entry. Memslot pinning is
+//! real: the devfs bridge pins the VMM's pages at
+//! `KVM_SET_USER_MEMORY_REGION` through the memory
+//! manager's GUP path under an mmu-interval notifier, and
+//! [`VmSlat::sync`] installs leaves only from that pinned
+//! set — no guest runs on unpinned memory, and a slot
+//! whose mapping was invalidated under it is unmapped and
+//! refused at entry until re-set. Honest seams that
 //! remain: guest entry itself is gated
-//! ([`crate::residency::RunGate`]) until the memory
-//! manager's pin authority backs memslots (#3701; until
-//! then the bridge passes `NoPinAuthority`, memslot sync
-//! refuses every slot, and checkout answers `ENOSYS`
-//! before allocating or enabling anything — no guest runs
-//! on unpinned memory). Backends are now constructed with
-//! host+guest XSAVE areas (sized for the boot-selected
-//! host mask, `xsave::task_xfeatures`) and the stored
-//! `kvm_xsave`/`kvm_xcrs` state syncs in/out around entry,
-//! so guest vector state neither leaks into nor clobbers
-//! the host thread's; on a host without a usable XSAVE
-//! mask no areas are allocated and the gate's
-//! `xsave_areas` flag stays honestly false. Residency is
-//! per-run under a pin until a
-//! scheduler preempt notifier makes load/unload residency
-//! sound (see [`crate::residency`]); multi-vCPU VMs (this backend is one vCPU with its own
+//! ([`crate::residency::RunGate`]) only on a host
+//! without a usable XSAVE mask: pin authority is wired
+//! (the production bridge sets that flag; memslots are
+//! backed by real MM pins, see above) and backends are
+//! constructed with host+guest XSAVE areas (sized for
+//! the boot-selected host mask, `xsave::task_xfeatures`)
+//! with the stored `kvm_xsave`/`kvm_xcrs` state syncing
+//! in/out around entry, so guest vector state neither
+//! leaks into nor clobbers the host thread's; where no
+//! usable mask exists no areas are allocated, the
+//! gate's `xsave_areas` flag stays honestly false, and
+//! checkout answers `ENOSYS` before allocating or
+//! enabling anything. Residency is per-run under a pin
+//! until a scheduler preempt notifier makes load/unload
+//! residency sound (see [`crate::residency`]);
+//! multi-vCPU VMs (this backend is one vCPU with its own
 //! SLAT root; sharing a root across vCPUs, and the
 //! shootdowns memslot changes then need, are SMP work);
 //! TSC scaling (a stored `KVM_SET_TSC_KHZ` is refused at
@@ -90,7 +98,7 @@ use alloc::vec::Vec;
 use narf_arch::x86_64::kvm_backend::{
     apply_memslot, remove_memslot, select_backend,
     translate_svm_exit as backend_translate_svm_exit, BackendCaps, BackendError, BackendExit,
-    BackendPolicy, MapError, MemslotDesc, NoPinAuthority, PinAuthority, PinError, PinPolicy,
+    BackendPolicy, MapError, MemslotDesc, PinAuthority, PinError, PinPolicy,
     SystemEvent as BackendSystemEvent, Vendor,
 };
 use narf_arch::x86_64::slat::{
@@ -105,7 +113,7 @@ use narf_arch::x86_64::xsave;
 
 use crate::abi::{get_u32, get_u64, put_u32, put_u64, Errno, KvmResult};
 use crate::irq::PendingIrq;
-use crate::memslot::{Memslot, MemslotRegistry};
+use crate::memslot::{Memslot, MemslotRegistry, PinToken};
 use crate::residency::{BridgeHsaveAllocator, RunGate};
 use crate::svm_cpu::{HardwareSvmOps, HsaveAllocator, SvmCpuEnablement, SvmCpuOps};
 use crate::vcpu::{Exit, Regs, Sregs, SystemEvent, Vcpu, VcpuBackend, PIO_DATA_OFFSET};
@@ -218,31 +226,54 @@ fn desc_from(slot: &Memslot) -> MemslotDesc {
     }
 }
 
+/// Adapter presenting one slot's already-pinned set to
+/// `kvm_backend::apply_memslot`/`remove_memslot`, whose
+/// `PinAuthority` shape predates the unified pin path.
+/// `pin_page` does not pin: it returns the HPA the registry's
+/// token recorded for that HVA at `SET_USER_MEMORY_REGION`
+/// time, and refuses an HVA outside the pinned set.
+/// `unpin_page` is a no-op because unpinning is dropping the
+/// token, which the caller does after unmap + TLB flush.
+struct PinnedSetAuthority<'a> {
+    userspace_addr: u64,
+    token: &'a PinToken,
+}
+
+impl PinAuthority for PinnedSetAuthority<'_> {
+    fn pin_page(&mut self, hva: u64, _readonly: bool) -> Result<u64, PinError> {
+        let offset = hva
+            .checked_sub(self.userspace_addr)
+            .filter(|offset| offset % 4096 == 0)
+            .ok_or(PinError::NotMapped(hva))?;
+        self.token
+            .hpas()
+            .get((offset / 4096) as usize)
+            .copied()
+            .ok_or(PinError::NotMapped(hva))
+    }
+
+    fn unpin_page(&mut self, _hva: u64) {}
+}
+
 /// One VM's second-level tables plus the memslot set
 /// currently installed in them. Generic over the codec so
 /// the SVM (NPT) and VMX (EPT) paths share the sync logic;
 /// the cache byte is the vendor's (`BackendCaps::cache_byte`).
 ///
-/// The pin authority is the memory manager's pin path when
-/// the bridge wires it; `NoPinAuthority` refuses every slot,
-/// so a VM with RAM cannot enter the guest until pinning is
-/// real. Note the registry's `PinValidator` token and this
-/// authority are two halves of one future pin path (the
-/// validator records the slot, the authority returns the
-/// HPAs the leaves point at); unifying them is bridge work,
-/// recorded here so nobody mistakes the double record for
-/// double pinning of record.
-pub struct VmSlat<C: SlatCodec, P: PagePool, A: PinAuthority> {
+/// Leaves are installed only from the registry's pinned set
+/// (see [`PinToken`]): sync never pins, and the applied set
+/// holds a token clone per slot so the pins outlive slot
+/// deletion until the leaves are unmapped and flushed.
+pub struct VmSlat<C: SlatCodec, P: PagePool> {
     builder: SlatBuilder<C>,
     pool: P,
-    authority: A,
     forbidden_hpa: Vec<(u64, u64)>,
-    applied: Vec<MemslotDesc>,
+    applied: Vec<(MemslotDesc, PinToken)>,
     scratch: Vec<u64>,
     cache: u8,
 }
 
-impl<C: SlatCodec, P: PagePool, A: PinAuthority> core::fmt::Debug for VmSlat<C, P, A> {
+impl<C: SlatCodec, P: PagePool> core::fmt::Debug for VmSlat<C, P> {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         f.debug_struct("VmSlat")
             .field("applied_slots", &self.applied.len())
@@ -252,22 +283,16 @@ impl<C: SlatCodec, P: PagePool, A: PinAuthority> core::fmt::Debug for VmSlat<C, 
 }
 
 /// SVM/NPT instantiation.
-pub type SvmSlat<P, A> = VmSlat<NptCodec, P, A>;
+pub type SvmSlat<P> = VmSlat<NptCodec, P>;
 /// VMX/EPT instantiation (entry path lands with #3545).
-pub type VmxSlat<P, A> = VmSlat<EptCodec, P, A>;
+pub type VmxSlat<P> = VmSlat<EptCodec, P>;
 
-impl<C: SlatCodec, P: PagePool, A: PinAuthority> VmSlat<C, P, A> {
-    pub fn new(
-        mut pool: P,
-        authority: A,
-        cache: u8,
-        forbidden_hpa: Vec<(u64, u64)>,
-    ) -> Result<Self, SlatError> {
+impl<C: SlatCodec, P: PagePool> VmSlat<C, P> {
+    pub fn new(mut pool: P, cache: u8, forbidden_hpa: Vec<(u64, u64)>) -> Result<Self, SlatError> {
         let builder = SlatBuilder::new(&mut pool)?;
         Ok(Self {
             builder,
             pool,
-            authority,
             forbidden_hpa,
             applied: Vec::new(),
             scratch: Vec::new(),
@@ -293,12 +318,17 @@ impl<C: SlatCodec, P: PagePool, A: PinAuthority> VmSlat<C, P, A> {
     }
 
     /// Diff the registry against the applied set and make
-    /// the tables match: removed/replaced slots are unmapped
-    /// (unmap → `tlb_flush` → unpin, the ordering
-    /// `remove_memslot` enforces), new slots are pinned,
-    /// HPA-validated and installed. Returns whether anything
-    /// changed (the caller then arms a TLB flush for the
-    /// next entry).
+    /// the tables match: removed/replaced/invalidated slots
+    /// are unmapped (unmap → `tlb_flush` → drop the token
+    /// clone, which unpins once the registry's reference is
+    /// also gone), new slots are installed from their pinned
+    /// HPAs after the forbidden-HPA check. Returns whether
+    /// anything changed (the caller then arms a TLB flush
+    /// for the next entry). A desired slot whose pin set was
+    /// invalidated (the VMM unmapped or downgraded the
+    /// backing range) is never installed: sync removes any
+    /// leaves it had and answers `EFAULT`, so guest entry is
+    /// refused until the VMM deletes or re-sets the slot.
     ///
     /// Sound only while no vCPU of this VM is executing:
     /// `apply_memslot`'s rollback and the deferred flush
@@ -310,30 +340,48 @@ impl<C: SlatCodec, P: PagePool, A: PinAuthority> VmSlat<C, P, A> {
         registry: &MemslotRegistry,
         tlb_flush: &mut dyn FnMut(),
     ) -> KvmResult<bool> {
-        let desired: Vec<MemslotDesc> = registry.iter().map(desc_from).collect();
+        let desired: Vec<(MemslotDesc, PinToken)> = registry
+            .iter_pinned()
+            .map(|(slot, pin)| (desc_from(slot), pin.clone()))
+            .collect();
         let mut changed = false;
         // Removals first: a replaced slot frees its GPA range
-        // before the new mapping installs over it.
+        // before the new mapping installs over it. A slot
+        // whose token was invalidated is removed even though
+        // the registry still lists it.
         let mut i = 0;
         while i < self.applied.len() {
-            if desired.contains(&self.applied[i]) {
+            let (desc, token) = &self.applied[i];
+            let still_desired = desired
+                .iter()
+                .any(|(d, t)| d == desc && !t.is_invalidated() && !token.is_invalidated());
+            if still_desired {
                 i += 1;
                 continue;
             }
-            let desc = self.applied[i];
+            let (desc, token) = self.applied.remove(i);
+            let mut authority = PinnedSetAuthority {
+                userspace_addr: desc.userspace_addr,
+                token: &token,
+            };
             remove_memslot(
                 &mut self.builder,
                 &mut self.pool,
                 &desc,
-                &mut self.authority,
+                &mut authority,
                 tlb_flush,
             )
             .map_err(map_error_errno)?;
-            self.applied.remove(i);
+            // Unpin (once the registry reference is gone)
+            // only after unmap + flush above.
+            drop(token);
             changed = true;
         }
-        for desc in &desired {
-            if self.applied.contains(desc) {
+        for (desc, token) in &desired {
+            if token.is_invalidated() {
+                return Err(Errno::Efault);
+            }
+            if self.applied.iter().any(|(d, _)| d == desc) {
                 continue;
             }
             let pages = (desc.memory_size / 4096) as usize;
@@ -343,17 +391,21 @@ impl<C: SlatCodec, P: PagePool, A: PinAuthority> VmSlat<C, P, A> {
             let policy = PinPolicy {
                 forbidden_hpa: &self.forbidden_hpa,
             };
+            let mut authority = PinnedSetAuthority {
+                userspace_addr: desc.userspace_addr,
+                token,
+            };
             apply_memslot(
                 &mut self.builder,
                 &mut self.pool,
                 desc,
-                &mut self.authority,
+                &mut authority,
                 &policy,
                 &mut self.scratch,
                 self.cache,
             )
             .map_err(map_error_errno)?;
-            self.applied.push(*desc);
+            self.applied.push((*desc, token.clone()));
             changed = true;
         }
         Ok(changed)
@@ -1096,9 +1148,9 @@ fn complete_pending(
 /// The SVM `KVM_RUN` backend for one vCPU. Constructed by
 /// the chardev bridge with caller-pinned pages; see the
 /// module header for the seams around it.
-pub struct SvmRunBackend<P: PagePool, A: PinAuthority> {
+pub struct SvmRunBackend<P: PagePool> {
     caps: SvmCaps,
-    slat: SvmSlat<P, A>,
+    slat: SvmSlat<P>,
     vmcb: *mut Vmcb,
     vmcb_pa: u64,
     host_vmcb_pa: u64,
@@ -1112,7 +1164,7 @@ pub struct SvmRunBackend<P: PagePool, A: PinAuthority> {
     tlb_flush_pending: bool,
 }
 
-impl<P: PagePool, A: PinAuthority> core::fmt::Debug for SvmRunBackend<P, A> {
+impl<P: PagePool> core::fmt::Debug for SvmRunBackend<P> {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         f.debug_struct("SvmRunBackend")
             .field("asid", &self.asid)
@@ -1136,9 +1188,9 @@ impl<P: PagePool, A: PinAuthority> core::fmt::Debug for SvmRunBackend<P, A> {
 // where residency was not acquired. The
 // backend stays `!Sync`: sharing `&Self` across threads is
 // still refused.
-unsafe impl<P: PagePool + Send, A: PinAuthority + Send> Send for SvmRunBackend<P, A> {}
+unsafe impl<P: PagePool + Send> Send for SvmRunBackend<P> {}
 
-impl<P: PagePool, A: PinAuthority> SvmRunBackend<P, A> {
+impl<P: PagePool> SvmRunBackend<P> {
     /// # Safety
     /// CPL0 with an SVM residency acquired on the calling
     /// CPU via [`ensure_svm_enabled_for_run`] and held for
@@ -1149,8 +1201,8 @@ impl<P: PagePool, A: PinAuthority> SvmRunBackend<P, A> {
     /// `iopm_pa` (12 KiB, deny-all initialised) and
     /// `msrpm_pa` (8 KiB, deny-all initialised) are pinned
     /// physical pages owned for the backend's lifetime; the
-    /// SLAT pool pages and every memslot page the pin
-    /// authority returns stay pinned while installed;
+    /// SLAT pool pages stay pinned while installed (memslot
+    /// pages are pinned by the registry's tokens);
     /// `xsave` areas, when supplied, meet the
     /// `svm::XsaveAreas` contract (required for a general
     /// guest — without them guest vector state is neither
@@ -1158,7 +1210,7 @@ impl<P: PagePool, A: PinAuthority> SvmRunBackend<P, A> {
     #[allow(clippy::too_many_arguments)]
     pub unsafe fn new(
         caps: SvmCaps,
-        slat: SvmSlat<P, A>,
+        slat: SvmSlat<P>,
         vmcb: *mut Vmcb,
         vmcb_pa: u64,
         host_vmcb_pa: u64,
@@ -1245,7 +1297,7 @@ impl<P: PagePool, A: PinAuthority> SvmRunBackend<P, A> {
         self.tlb_flush_pending
     }
 
-    pub fn slat(&self) -> &SvmSlat<P, A> {
+    pub fn slat(&self) -> &SvmSlat<P> {
         &self.slat
     }
 
@@ -1350,7 +1402,7 @@ unsafe fn sync_out_xsave(vcpu: &mut Vcpu, areas: XsaveAreas, guest_xcr0: u64) {
     vcpu.xcrs.set_xcr0(guest_xcr0);
 }
 
-impl<P: PagePool, A: PinAuthority> VcpuBackend for SvmRunBackend<P, A> {
+impl<P: PagePool> VcpuBackend for SvmRunBackend<P> {
     fn run(&mut self, vcpu: &mut Vcpu, memslots: &MemslotRegistry) -> KvmResult<Exit> {
         if vcpu.tsc.guest_tsc_khz != 0 {
             // TSC scaling (MSR_TSC_RATIO) is not applied yet
@@ -1745,7 +1797,7 @@ impl VcpuBackend for VmxRunBackendUnavailable {
 /// SLAT table pages allocated per vCPU at construction.
 /// Memslot sync that outgrows the pool answers `ENOMEM`
 /// (`SlatError::OutOfTables`) rather than allocating under
-/// the run lock; growing it is pin-authority-seam work.
+/// the run lock; growing it is follow-up work.
 pub const BRIDGE_SLAT_PAGES: usize = 32;
 
 /// One contiguous block of pinned, exclusively-owned pages
@@ -1897,7 +1949,7 @@ struct BridgeEntry {
     vm: u32,
     vcpu: u32,
     asid: u32,
-    backend: Option<SvmRunBackend<BridgeSlatPool, NoPinAuthority>>,
+    backend: Option<SvmRunBackend<BridgeSlatPool>>,
     blocks: Vec<BridgePages>,
     /// Constructed with host+guest XSAVE areas (the last
     /// two blocks). Recorded on the entry, not read off the
@@ -1940,7 +1992,7 @@ pub struct CheckedOutBackend {
     vm: u32,
     vcpu: u32,
     cpu: u32,
-    backend: SvmRunBackend<BridgeSlatPool, NoPinAuthority>,
+    backend: SvmRunBackend<BridgeSlatPool>,
 }
 
 impl core::fmt::Debug for CheckedOutBackend {
@@ -1997,12 +2049,16 @@ impl VcpuBackend for CheckedOutBackend {
 /// residency (HSAVE/`EFER.SVME` via the enablement manager
 /// this bridge owns) and hands the backend out so no
 /// bridge lock is held across dispatch. Checkout is gated
-/// ([`RunGate`]): XSAVE areas are wired (constructed per
-/// vCPU below), pin authority (#3701) is not yet, so
-/// checkout still answers `ENOSYS` before allocating or
-/// enabling anything — a constructed backend is necessary,
-/// not sufficient, to execute `VMRUN` soundly, and this
-/// seam does not fake it.
+/// ([`RunGate`]): both preconditions are wired — pin
+/// authority (#3701, memslots backed by real MM pins)
+/// and XSAVE areas (constructed per vCPU below, flag
+/// derived from the host mask) — so checkout proceeds
+/// past the gate on a host with a usable XSAVE mask,
+/// and still answers `ENOSYS` before allocating or
+/// enabling anything where the mask is unusable: a
+/// constructed backend is necessary, not sufficient,
+/// to execute `VMRUN` soundly, and this seam does not
+/// fake it.
 #[derive(Debug)]
 pub struct SvmBridge<
     S: BridgePageSource,
@@ -2032,17 +2088,18 @@ impl<S: BridgePageSource> SvmBridge<S> {
     /// HSAVE allocator over a second instance of the page
     /// source (the production source is the stateless frame
     /// allocator; see [`BridgeHsaveAllocator`]). The run
-    /// gate's `xsave_areas` flag is set from the
-    /// boot-selected host XSAVE mask — areas are allocated
-    /// per vCPU in [`Self::create_vcpu`] exactly when
+    /// gate's flags are both set here, each in the slice
+    /// that wired it: `pin_authority` because pin
+    /// authority is wired end to end (devfs pins at
+    /// `KVM_SET_USER_MEMORY_REGION`, [`VmSlat::sync`]
+    /// installs only from the pinned set), and
+    /// `xsave_areas` derived from the boot-selected host
+    /// XSAVE mask — areas are allocated per vCPU in
+    /// [`Self::create_vcpu`] exactly when
     /// [`xsave_area_pages`] accepts the mask, so the flag
-    /// and the construction cannot disagree. `pin_authority`
-    /// stays false until #3701 merges and wires it; merging
-    /// this slice after #3701, the gate literal here is the
-    /// one textual conflict to resolve, to both flags true
-    /// (merge order: #3701 first, then this — never the
-    /// reverse with the flag flipped by hand, which would
-    /// run guests on unpinned memslots).
+    /// and the construction cannot disagree. The gate is
+    /// therefore open exactly on hosts with a usable
+    /// XSAVE mask.
     ///
     /// # Safety
     /// Every checkout/checkin pair must run at CPL 0 pinned
@@ -2063,7 +2120,7 @@ impl<S: BridgePageSource> SvmBridge<S> {
             ops,
             BridgeHsaveAllocator::new(hsave_source),
             RunGate {
-                pin_authority: false,
+                pin_authority: true,
                 xsave_areas: xsave_area_pages(host_xsave_mask).is_some(),
             },
             host_xsave_mask,
@@ -2096,9 +2153,9 @@ impl<S: BridgePageSource, O: SvmCpuOps, A: HsaveAllocator> SvmBridge<S, O, A> {
         }
     }
 
-    /// The current run gate. On main today `xsave_areas`
-    /// is set (when the host mask allows) and
-    /// `pin_authority` is the missing flag (#3701).
+    /// The current run gate. On main today both
+    /// preconditions are wired: `pin_authority` is set
+    /// (#3701) and `xsave_areas` follows the host mask.
     pub fn run_gate(&self) -> RunGate {
         self.gate
     }
@@ -2119,9 +2176,9 @@ impl<S: BridgePageSource, O: SvmCpuOps, A: HsaveAllocator> SvmBridge<S, O, A> {
 
     /// Open or close the run gate. The bridge owner calls
     /// this only when a precondition is wired end to end
-    /// (#3701 for pin authority; XSAVE areas are derived
-    /// at construction); closing it again refuses new
-    /// checkouts without disturbing a run in flight.
+    /// (pin authority landed with #3701; XSAVE areas are
+    /// derived at construction); closing it again refuses
+    /// new checkouts without disturbing a run in flight.
     pub fn set_run_gate(&mut self, gate: RunGate) {
         self.gate = gate;
     }
@@ -2224,7 +2281,6 @@ impl<S: BridgePageSource, O: SvmCpuOps, A: HsaveAllocator> SvmBridge<S, O, A> {
         }
         let slat = match SvmSlat::new(
             BridgeSlatPool::new(&blocks[4]),
-            NoPinAuthority,
             caps.cache_byte(),
             Vec::new(),
         ) {
@@ -2250,8 +2306,11 @@ impl<S: BridgePageSource, O: SvmCpuOps, A: HsaveAllocator> SvmBridge<S, O, A> {
         // enablement on the executing CPU is a precondition
         // of `run`, discharged by residency checkout before
         // the backend is handed out; the run gate withholds
-        // checkout until pin authority lands (#3701), so no
-        // `VMRUN` can execute against this construction yet.
+        // checkout only where the host XSAVE mask is
+        // unusable (pin authority is wired, #3701), so no
+        // `VMRUN` executes against this construction
+        // without the residency checkout first acquiring
+        // SVM enablement on the executing CPU.
         let backend = unsafe {
             SvmRunBackend::new(
                 svm_caps,
@@ -2346,10 +2405,11 @@ impl<S: BridgePageSource, O: SvmCpuOps, A: HsaveAllocator> SvmBridge<S, O, A> {
     /// one (see [`crate::residency`]).
     ///
     /// Refusals, in order, none of which allocate or
-    /// enable anything: run gate closed → `ENOSYS` (pin
-    /// authority not wired yet — the answer on main today,
-    /// before any other check so a VMM cannot probe entry
-    /// state through errno ordering);
+    /// enable anything: run gate closed → `ENOSYS` (only
+    /// on a host with no usable XSAVE mask now that pin
+    /// authority is wired — before any other check so a
+    /// VMM cannot probe entry state through errno
+    /// ordering);
     /// unknown or destroy-pending vCPU → `EINVAL`; already
     /// checked out (concurrent `KVM_RUN` on one vCPU) →
     /// `EBUSY`. Then residency acquire: no SVM → `ENODEV`,
@@ -2453,7 +2513,6 @@ mod tests {
     use crate::memslot::RangePinValidator;
     use crate::vcpu::{ExitReason, PIO_DATA_OFFSET};
     use alloc::vec;
-    use narf_arch::x86_64::kvm_backend::NoPinAuthority;
     use narf_arch::x86_64::slat::{Perms, ENTRIES_PER_TABLE};
     use narf_arch::x86_64::svm::{IoDirection, IoExit, NpfExit};
 
@@ -2723,8 +2782,9 @@ mod tests {
         assert_eq!(vcpu.msrs.get(MSR_STAR), Ok(0x23));
     }
 
-    // Fixture SLAT pool/authority, same shape as the
-    // kvm_backend fixtures.
+    // Fixture SLAT pool, same shape as the kvm_backend
+    // fixtures. Fixture tokens carry synthetic HPAs at
+    // FIXTURE_HPA_BASE + (hva - 0x1000_0000).
     struct FixturePool {
         tables: Vec<[u64; ENTRIES_PER_TABLE]>,
         used: usize,
@@ -2767,22 +2827,6 @@ mod tests {
         }
     }
 
-    struct FixtureAuthority {
-        hva_base: u64,
-        hpa_base: u64,
-        pins: u64,
-        unpins: u64,
-    }
-    impl PinAuthority for FixtureAuthority {
-        fn pin_page(&mut self, hva: u64, _readonly: bool) -> Result<u64, PinError> {
-            self.pins += 1;
-            Ok(self.hpa_base + (hva - self.hva_base))
-        }
-        fn unpin_page(&mut self, _hva: u64) {
-            self.unpins += 1;
-        }
-    }
-
     fn registry_with(slots: &[(u32, u32, u64, u64, u64)]) -> MemslotRegistry {
         let validator = RangePinValidator {
             allowed: vec![(0x1000_0000, 0x2000_0000)],
@@ -2812,12 +2856,6 @@ mod tests {
                 Vendor::Svm => 0,
                 Vendor::Vmx => narf_arch::x86_64::slat::EPT_CACHE_WB,
             };
-            let authority = FixtureAuthority {
-                hva_base: 0x1000_0000,
-                hpa_base: 0x80_0000,
-                pins: 0,
-                unpins: 0,
-            };
             // Two slots with a hole between them, one readonly.
             let reg = registry_with(&[
                 (0, 0, 0, 0x10_0000, 0x1000_0000),
@@ -2826,8 +2864,7 @@ mod tests {
             let mut flushes = 0;
             match vendor {
                 Vendor::Svm => {
-                    let mut slat =
-                        SvmSlat::new(FixturePool::new(), authority, cache, vec![]).unwrap();
+                    let mut slat = SvmSlat::new(FixturePool::new(), cache, vec![]).unwrap();
                     assert!(slat.sync(&reg, &mut || flushes += 1).unwrap());
                     assert_eq!(slat.applied_len(), 2);
                     assert_eq!(slat.lookup(0x8000), Some((0x80_8000, Perms::RWX)));
@@ -2842,8 +2879,7 @@ mod tests {
                     assert!(slat.lookup(0x20_8000).is_none());
                 }
                 Vendor::Vmx => {
-                    let mut slat =
-                        VmxSlat::new(FixturePool::new(), authority, cache, vec![]).unwrap();
+                    let mut slat = VmxSlat::new(FixturePool::new(), cache, vec![]).unwrap();
                     assert!(slat.sync(&reg, &mut || {}).unwrap());
                     assert_eq!(slat.lookup(0x8000), Some((0x80_8000, Perms::RWX)));
                     assert_eq!(slat.lookup(0x20_8000), Some((0x90_8000, Perms::RX)));
@@ -2859,29 +2895,66 @@ mod tests {
                 }
             }
         }
-        // No pin authority: honest ENOSYS, nothing installed.
+        // Forbidden HPA range: refused even though the slot
+        // is pinned.
         let reg = registry_with(&[(0, 0, 0, 0x10_000, 0x1000_0000)]);
-        let mut slat = SvmSlat::new(FixturePool::new(), NoPinAuthority, 0, vec![]).unwrap();
-        assert_eq!(slat.sync(&reg, &mut || {}), Err(Errno::Enosys));
+        let mut slat = SvmSlat::new(FixturePool::new(), 0, vec![(0x80_0000, 0x81_0000)]).unwrap();
+        assert_eq!(slat.sync(&reg, &mut || {}), Err(Errno::Eperm));
         assert_eq!(slat.applied_len(), 0);
         assert!(slat.lookup(0).is_none());
-        // Forbidden HPA range: refused even though the
-        // authority pins it.
-        let authority = FixtureAuthority {
-            hva_base: 0x1000_0000,
-            hpa_base: 0x80_0000,
-            pins: 0,
-            unpins: 0,
-        };
-        let mut slat = SvmSlat::new(
-            FixturePool::new(),
-            authority,
-            0,
-            vec![(0x80_0000, 0x81_0000)],
+    }
+
+    #[test]
+    fn invalidated_slot_unmapped_and_entry_refused() {
+        use crate::memslot::PinValidator;
+        use alloc::boxed::Box;
+        use alloc::sync::Arc;
+        use core::sync::atomic::{AtomicBool, Ordering};
+        struct FixedToken(core::cell::RefCell<Option<PinToken>>);
+        impl PinValidator for FixedToken {
+            fn validate_and_pin(
+                &self,
+                _userspace_addr: u64,
+                _memory_size: u64,
+                _readonly: bool,
+            ) -> KvmResult<PinToken> {
+                self.0.borrow_mut().take().ok_or(Errno::Enosys)
+            }
+        }
+        let invalidated = Arc::new(AtomicBool::new(false));
+        let token = PinToken::from_pinned(
+            vec![0x80_0000, 0x80_1000],
+            Box::new(()),
+            Arc::clone(&invalidated),
         )
         .unwrap();
-        assert_eq!(slat.sync(&reg, &mut || {}), Err(Errno::Eperm));
-        assert!(slat.lookup(0).is_none());
+        let mut reg = MemslotRegistry::new();
+        reg.set(
+            Memslot {
+                slot: 0,
+                flags: 0,
+                guest_phys_addr: 0,
+                memory_size: 0x2000,
+                userspace_addr: 0x1000_0000,
+            },
+            &FixedToken(core::cell::RefCell::new(Some(token))),
+        )
+        .unwrap();
+        let mut slat = SvmSlat::new(FixturePool::new(), 0, vec![]).unwrap();
+        let mut flushes = 0;
+        assert!(slat.sync(&reg, &mut || flushes += 1).unwrap());
+        assert_eq!(slat.lookup(0x1000), Some((0x80_1000, Perms::RWX)));
+        // The VMM unmaps the backing range: the notifier
+        // fires, and the next sync removes the leaves,
+        // flushes, and refuses entry with EFAULT.
+        invalidated.store(true, Ordering::Release);
+        assert_eq!(slat.sync(&reg, &mut || flushes += 1), Err(Errno::Efault));
+        assert_eq!(flushes, 1);
+        assert_eq!(slat.applied_len(), 0);
+        assert!(slat.lookup(0x1000).is_none());
+        // Still refused until the slot is deleted or re-set.
+        assert_eq!(slat.sync(&reg, &mut || flushes += 1), Err(Errno::Efault));
+        assert_eq!(flushes, 1);
     }
 
     #[test]
