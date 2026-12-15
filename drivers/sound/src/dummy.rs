@@ -103,13 +103,13 @@ pub fn register_if_enabled(cmdline: &str) -> Option<u32> {
             playback_count: 1,
             capture_count: 1,
         },
-        Arc::new(DummyCard::default()),
+        Arc::new(DummyCard),
     ))
 }
 
 /// The dummy card backend: one PCM device, one claimable substream
 /// per direction.
-#[derive(Debug, Default)]
+#[derive(Debug)]
 pub struct DummyCard;
 
 impl DummyCard {
@@ -160,7 +160,7 @@ impl PcmDevice for DummyCard {
             prepared: false,
             running_since_ns: None,
             base_frames: 0,
-            claim: ClaimGuard {
+            _claim: ClaimGuard {
                 flag: claim_flag(capture),
             },
         }))
@@ -199,7 +199,9 @@ struct DummyStream {
     /// Frames already elapsed before the current run segment
     /// (the frozen pointer while stopped or paused).
     base_frames: u64,
-    claim: ClaimGuard,
+    /// Held only for its Drop, which releases the per-direction
+    /// claim; never read.
+    _claim: ClaimGuard,
 }
 
 impl DummyStream {
@@ -356,7 +358,7 @@ mod tests {
     kernel_test_in!("drivers/sound", snd_dummy_opt_in_gate);
 
     fn snd_dummy_timer_pointer() -> TestResult {
-        let card = DummyCard::default();
+        let card = DummyCard;
         let mut stream = match card.open(false, 0) {
             Ok(stream) => stream,
             Err(_) => return TestResult::Fail("dummy playback open failed"),
