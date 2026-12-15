@@ -261,7 +261,7 @@ jobs:
       # `build-module` is crate-agnostic (it reads the allowed set from
       # `modules/src/kabi.rs` at build time), so no xtask change is needed
       # to cover them.
-      - name: Build net/usb/storage crates as .ko
+      - name: Build net/usb/video/storage crates as .ko
         run: |
           set -euo pipefail
           for pkg in \
@@ -283,6 +283,7 @@ jobs:
             narf-drivers-usb-ch341 \
             narf-drivers-usb-pl2303 \
             narf-drivers-usb-storage \
+            narf-drivers-video-uvcvideo \
             narf-drivers-nvme \
             narf-drivers-virtio-blk \
             narf-drivers-platform-system76-kbd; do

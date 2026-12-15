@@ -196,6 +196,23 @@ impl Vm {
         buf: Option<&mut [u8]>,
         pins: &dyn PinValidator,
     ) -> KvmResult<i64> {
+        self.dispatch_at(cmd, arg, buf, pins, 0)
+    }
+
+    /// [`Self::dispatch`] with the host monotonic instant
+    /// (ns) the ioctl ran at, for the clock ioctls:
+    /// `KVM_GET_CLOCK` ticks from the SET/creation anchor
+    /// instead of returning the frozen SET value. `now_ns`
+    /// 0 means the caller supplied no time (fixtures); the
+    /// clock then reads back exactly what was stored.
+    pub fn dispatch_at(
+        &mut self,
+        cmd: u32,
+        arg: u64,
+        buf: Option<&mut [u8]>,
+        pins: &dyn PinValidator,
+        now_ns: u64,
+    ) -> KvmResult<i64> {
         // CHECK_EXTENSION is valid on VM fds too.
         if cmd == KVM_CHECK_EXTENSION {
             return Ok(KvmHost::check_extension_for(arg as u32, Some(self.id)));
@@ -266,8 +283,22 @@ impl Vm {
                     resamplefd: get_u32(buf, 12),
                     pad: [0; 16],
                 };
-                self.irq.irqfd(&req)?;
-                Ok(0)
+                IrqState::validate_irqfd(&req)?;
+                if req.flags & KVM_IRQFD_FLAG_DEASSIGN != 0 {
+                    // Nothing can have been assigned through
+                    // this ioctl (assigns are refused below),
+                    // so the model's answer is ENODEV.
+                    self.irq.irqfd(&req)?;
+                    return Ok(0);
+                }
+                // No eventfd wiring exists yet: nothing polls
+                // the VMM's eventfd or calls signal_irqfd, so
+                // a recorded binding could never assert its
+                // GSI. KVM_CAP_IRQFD answers 0; an assign that
+                // ignores the cap gets honest ENOSYS (the
+                // CREATE_IRQCHIP precedent), never a fake
+                // success for a dead binding.
+                Err(Errno::Enosys)
             }
             KVM_IOEVENTFD => {
                 let buf = buf.ok_or(Errno::Efault)?;
@@ -282,8 +313,17 @@ impl Vm {
                     flags: get_u32(buf, 24),
                     pad: [0; 36],
                 };
-                self.irq.ioeventfd(&req)?;
-                Ok(0)
+                IrqState::validate_ioeventfd(&req)?;
+                if req.flags & KVM_IOEVENTFD_FLAG_DEASSIGN != 0 {
+                    self.irq.ioeventfd(&req)?;
+                    return Ok(0);
+                }
+                // Same honesty as KVM_IRQFD above: the exit
+                // path never calls match_ioeventfd and nothing
+                // signals the eventfd, so KVM_CAP_IOEVENTFD
+                // answers 0 and an assign is ENOSYS, not a
+                // silently dead binding.
+                Err(Errno::Enosys)
             }
             KVM_SIGNAL_MSI => {
                 let buf = buf.ok_or(Errno::Efault)?;
@@ -312,7 +352,18 @@ impl Vm {
                 if flags & !(KVM_CLOCK_TSC_STABLE | KVM_CLOCK_REALTIME | KVM_CLOCK_HOST_TSC) != 0 {
                     return Err(Errno::Einval);
                 }
-                self.clock.set_clock(clock, get_u64(buf, 32));
+                // kvm_clock_data.host_tsc is at offset 24
+                // (clock 0, flags 8, pad 12, realtime 16,
+                // host_tsc 24); it is only meaningful with
+                // KVM_CLOCK_HOST_TSC, and only then recorded
+                // as the TSC anchor for the pvclock page.
+                let host_tsc = if flags & KVM_CLOCK_HOST_TSC != 0 {
+                    get_u64(buf, 24)
+                } else {
+                    0
+                };
+                self.clock
+                    .set_clock_at(clock, host_tsc, (now_ns != 0).then_some(now_ns));
                 self.clock.tsc_stable = flags & KVM_CLOCK_TSC_STABLE != 0;
                 Ok(0)
             }
@@ -324,7 +375,18 @@ impl Vm {
                 for b in buf[..48].iter_mut() {
                     *b = 0;
                 }
-                put_u64(buf, 0, self.clock.clock_ns);
+                // Tick from the SET/creation anchor. A VM
+                // nobody anchored (fixture-created, no time
+                // supplied at creation) anchors at its first
+                // timed observation, so later reads still
+                // advance. realtime/host_tsc stay zero and
+                // their flags clear: KVM_CAP_CLOCKSOURCE2 is
+                // not advertised, so claiming them would be
+                // fabrication.
+                if now_ns != 0 {
+                    self.clock.anchor(now_ns);
+                }
+                put_u64(buf, 0, self.clock.clock_at_ns(now_ns));
                 if self.clock.tsc_stable {
                     put_u32(buf, 8, KVM_CLOCK_TSC_STABLE);
                 }
@@ -751,7 +813,7 @@ impl KvmHost {
         }
         match fd {
             Fd::System => self.dispatch_system(cmd, arg, buf),
-            Fd::Vm(vm) => self.dispatch_vm(vm, cmd, arg, buf, pins),
+            Fd::Vm(vm) => self.dispatch_vm(vm, cmd, arg, buf, pins, now_ns),
             Fd::Vcpu { vm, vcpu } => self.dispatch_vcpu(vm, vcpu, cmd, arg, buf, backend, now_ns),
         }
     }
@@ -827,6 +889,7 @@ impl KvmHost {
         arg: u64,
         buf: Option<&mut [u8]>,
         pins: &dyn PinValidator,
+        now_ns: u64,
     ) -> KvmResult<i64> {
         // CHECK_EXTENSION is answered before the existence
         // check, as before the per-VM split: it is stateless.
@@ -834,7 +897,7 @@ impl KvmHost {
             return Ok(Self::check_extension_for(arg as u32, Some(vm_id)));
         }
         let vm = self.vm_mut(vm_id).ok_or(Errno::Einval)?;
-        vm.dispatch(cmd, arg, buf, pins)
+        vm.dispatch_at(cmd, arg, buf, pins, now_ns)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1141,6 +1204,47 @@ mod tests {
         assert_eq!(
             host.dispatch(Fd::Vm(vm), KVM_CREATE_IRQCHIP, 0, None),
             Err(Errno::Enosys)
+        );
+        // IRQFD/IOEVENTFD assign: caps answer 0 and no
+        // eventfd wiring exists, so an assign is honest
+        // ENOSYS — never a recorded binding that cannot
+        // fire. Malformed requests keep EINVAL, and a
+        // deassign of a never-assigned binding is ENODEV.
+        let mut irqfd = [0u8; 32];
+        put_u32(&mut irqfd, 0, 7); // fd
+        put_u32(&mut irqfd, 4, 24); // gsi
+        assert_eq!(
+            host.dispatch(Fd::Vm(vm), KVM_IRQFD, 0, Some(&mut irqfd)),
+            Err(Errno::Enosys)
+        );
+        put_u32(&mut irqfd, 8, KVM_IRQFD_FLAG_DEASSIGN);
+        assert_eq!(
+            host.dispatch(Fd::Vm(vm), KVM_IRQFD, 0, Some(&mut irqfd)),
+            Err(Errno::Enodev)
+        );
+        put_u32(&mut irqfd, 8, 1 << 9);
+        assert_eq!(
+            host.dispatch(Fd::Vm(vm), KVM_IRQFD, 0, Some(&mut irqfd)),
+            Err(Errno::Einval)
+        );
+        let mut ioeventfd = [0u8; 64];
+        put_u64(&mut ioeventfd, 8, 0xfed0_0000); // addr
+        put_u32(&mut ioeventfd, 16, 4); // len
+        put_u32(&mut ioeventfd, 20, 9); // fd
+        assert_eq!(
+            host.dispatch(Fd::Vm(vm), KVM_IOEVENTFD, 0, Some(&mut ioeventfd)),
+            Err(Errno::Enosys)
+        );
+        put_u32(&mut ioeventfd, 24, KVM_IOEVENTFD_FLAG_DEASSIGN);
+        assert_eq!(
+            host.dispatch(Fd::Vm(vm), KVM_IOEVENTFD, 0, Some(&mut ioeventfd)),
+            Err(Errno::Enodev)
+        );
+        put_u32(&mut ioeventfd, 16, 3); // len not a power-of-two size
+        put_u32(&mut ioeventfd, 24, 0);
+        assert_eq!(
+            host.dispatch(Fd::Vm(vm), KVM_IOEVENTFD, 0, Some(&mut ioeventfd)),
+            Err(Errno::Einval)
         );
     }
 
@@ -1450,6 +1554,40 @@ mod tests {
             .unwrap();
         assert_eq!(get_u64(&out, 0), 5_000_000);
         assert_eq!(get_u32(&out, 8), KVM_CLOCK_TSC_STABLE);
+        // Timed dispatch: SET at t=10ms, GET at t=12.5ms
+        // reads the SET value plus 2.5ms — the clock ticks
+        // instead of returning the frozen SET image.
+        // host_tsc is read from offset 24, and only with
+        // KVM_CLOCK_HOST_TSC.
+        let mut timed = [0u8; 48];
+        put_u64(&mut timed, 0, 7_000_000);
+        put_u32(&mut timed, 8, KVM_CLOCK_HOST_TSC);
+        put_u64(&mut timed, 24, 0x1122_3344);
+        put_u64(&mut timed, 32, 0xdead); // pad: must be ignored
+        host.vm_mut(vm)
+            .unwrap()
+            .dispatch_at(
+                KVM_SET_CLOCK,
+                0,
+                Some(&mut timed),
+                &NoPinValidator,
+                10_000_000,
+            )
+            .unwrap();
+        assert_eq!(host.vm_mut(vm).unwrap().clock.host_tsc_at_set, 0x1122_3344);
+        let mut out = [0u8; 48];
+        host.vm_mut(vm)
+            .unwrap()
+            .dispatch_at(
+                KVM_GET_CLOCK,
+                0,
+                Some(&mut out),
+                &NoPinValidator,
+                12_500_000,
+            )
+            .unwrap();
+        assert_eq!(get_u64(&out, 0), 9_500_000);
+        assert_eq!(get_u32(&out, 8), 0);
         let fd = Fd::Vcpu { vm, vcpu };
         let mut mp = [0u8; 4];
         put_u32(&mut mp, 0, KVM_MP_STATE_HALTED);

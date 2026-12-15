@@ -162,6 +162,7 @@ pub fn send(
         iface::TxSkbInfo {
             priority: options.route.priority,
             rx_queue: None,
+            edt_ns: 0,
         },
     )
     .map_err(|e| match e {

@@ -9554,11 +9554,26 @@ fn smoke_rmi4_f30_keymap_validity_and_mapping() -> TestResult {
     if map.buttons(bm) != (true, true, true) {
         return TestResult::Fail("all mapped buttons must fire together");
     }
-    // A 4th valid line stays reserved (no BTN_SIDE aliasing):
-    // ctrl3 marks lines 0, 1, 4, 5 as buttons.
+    // 4th-6th valid lines map to BTN_SIDE/BTN_EXTRA/BTN_FORWARD
+    // in Linux order (#3723): ctrl3 marks lines 0, 1, 4, 5.
     let map = f30_build_key_map(&q, &[0b0000_0000], &[0b0011_0011]);
-    if map.button_count() != 3 || map.key_for(5) != F30_KEY_RESERVED {
-        return TestResult::Fail("4th valid line must stay reserved");
+    if map.button_count() != 4
+        || map.key_for(5) != narf_input::evdev::key::BTN_SIDE
+        || map.extra_buttons(1 << 5) != [true, false, false]
+        || map.extra_buttons(0b0011_0011) != [true, false, false]
+        || map.buttons(0b0011_0011) != (true, true, true)
+    {
+        return TestResult::Fail("4th valid line must map to BTN_SIDE");
+    }
+    // Six valid lines fill the whole Linux map.
+    let map = f30_build_key_map(&q, &[0b0000_0000], &[0b0011_1111]);
+    if map.button_count() != 6
+        || map.key_for(3) != narf_input::evdev::key::BTN_SIDE
+        || map.key_for(4) != narf_input::evdev::key::BTN_EXTRA
+        || map.key_for(5) != narf_input::evdev::key::BTN_FORWARD
+        || map.extra_buttons(0b0011_1000) != [true, true, true]
+    {
+        return TestResult::Fail("six valid lines must fill L/R/M/SIDE/EXTRA/FORWARD");
     }
     // No GPIO → empty map even with all data bits set.
     let q_no_gpio = F30Query {

@@ -22,9 +22,13 @@
 //! `narf_dma_alloc_mapped` charges a buffer to one device context, but the
 //! driver allocates without naming a device (`alloc_coherent(len, domain)`,
 //! as built in). Buffers are charged to the first device whose probe
-//! succeeded (the anchor, live until unload), and to the probing device
-//! before there is one. A failed probe's context is retired by the bus with
-//! its buffers, which only that probe used.
+//! succeeded (the anchor), and to the probing device before there is
+//! one. When the anchored device is removed, the anchor moves to a
+//! still-bound successor (or clears, so the next probe re-anchors):
+//! charging new buffers to a removed device's retired context would
+//! strand them (tracker #3720 ANCHOR remainder). A failed probe's
+//! context is retired by the bus with its buffers, which only that
+//! probe used.
 
 use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 
@@ -69,6 +73,21 @@ pub fn end_probe(token: u64, ok: bool) {
         let _ = ANCHOR.compare_exchange(0, token, Ordering::AcqRel, Ordering::Acquire);
     }
     let _ = PROBING.compare_exchange(token, 0, Ordering::AcqRel, Ordering::Acquire);
+}
+
+/// The anchored device `token` was removed: move the anchor to
+/// `successor` (another still-bound function) or clear it so the
+/// next successful probe re-anchors. No-op when `token` is not
+/// the anchor. Returns whether the anchor moved.
+pub fn release_anchor(token: u64, successor: Option<u64>) -> bool {
+    ANCHOR
+        .compare_exchange(
+            token,
+            successor.unwrap_or(0),
+            Ordering::AcqRel,
+            Ordering::Acquire,
+        )
+        .is_ok()
 }
 
 // ── interrupt vectors ───────────────────────────────────────────────

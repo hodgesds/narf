@@ -19,9 +19,25 @@ AMD command sets (`src/cfi.rs`, from `chips/cfi_probe.c`,
 flash nodes with several banks. SPI NOR is the second
 (`src/spi_nor.rs` and `src/sfdp.rs`, from `spi-nor/core.c` and
 `sfdp.c`), over the 1-1-1 `spi-mem` ops of `src/spi_mem.rs`, which
-also adapts a `narf-drivers-spi` device. Nothing creates SPI flash
-devices from firmware yet; a controller driver calls
-`spi_nor::new_device()`.
+also adapts a `narf-drivers-spi` device. Raw NAND is the third
+(`src/rawnand.rs`, from `nand/raw/nand_base.c`, `nand_ids.c`,
+`nand_onfi.c` and the memory BBT of `nand_bbt.c`), with software
+Hamming ECC in `src/nand_hamming.rs` (`ecc-sw-hamming.c`); a NAND
+controller implements `NandController::exec_op()` and calls
+`rawnand::new_device()`. SPI NAND is the fourth (`src/spinand.rs`,
+from `nand/spi/core.c`, `nand/core.c`, `nand/bbt.c` and the Winbond,
+Macronix, GigaDevice, Micron and Toshiba part files), over the same
+`spi-mem` ops. Nothing creates SPI flash devices from firmware yet; a
+controller driver calls `spi_nor::new_device()` or
+`spinand::new_device()`.
+
+UBI sits on top (`src/ubi/`, from `drivers/mtd/ubi`): attaching a
+raw-flash MTD device scans its erase and volume headers, and volumes
+of logical eraseblocks are then read, written, atomically changed,
+updated, created, re-sized, renamed and removed through
+`ubi::UbiDevice` and `ubi::UbiVolumeDesc`, with wear-leveling,
+scrubbing and bad-block handling underneath. Erase and wear-leveling
+work runs at the end of the call that queued it, not in a thread.
 
 It has no initcalls, so the storage facade always links it: the
 devfs provider and `/proc/mtd` are set up on the first device
@@ -29,6 +45,7 @@ registration, and the facade registers the `cfi-flash` DT match when
 it is composed. Other flash drivers build on it in separate crates.
 
 - Spec: [`../specification/spec.md`](../specification/spec.md)
-- Smokes: `src/tests.rs`, `src/tests_cfi.rs` and
-  `src/tests_spi_nor.rs`, subsystem
+- Smokes: `src/tests.rs`, `src/tests_cfi.rs`,
+  `src/tests_spi_nor.rs`, `src/tests_rawnand.rs`, `src/tests_spinand.rs`
+  and `src/tests_ubi.rs`, subsystem
   `drivers/storage/mtd`

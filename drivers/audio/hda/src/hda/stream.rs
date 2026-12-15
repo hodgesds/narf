@@ -89,7 +89,7 @@ impl Stream {
             return Err(SoundError::InvalidParams);
         }
         self.stop(dev)?;
-        let mut ring = Ring::new(params)?;
+        let mut ring = Ring::new_masked(params, dev.dma_mask())?;
         ring.noncoherent = dev.noncoherent;
         // SAFETY: Controller owns this live BAR; fixed register offsets are inside the validated window.
         if unsafe { dev.bar0.read16(REG_GCAP) } & 1 == 0

@@ -613,9 +613,14 @@ narf_usb_serial_register(dev, family, kick, cookie, out_port) -> i32
 narf_usb_serial_tx(dev, port, buf, len, out_len) -> i32
 narf_usb_serial_rx(dev, port, data, len) -> i32
 narf_usb_wait(dev, urb, timeout_ns) -> i32
+narf_usb_set_interface(dev, iface, alt, callback, cookie, out_urb) -> i32
+narf_usb_video_register(dev, vs_iface, event, cookie, out_node) -> i32
+narf_usb_video_request(dev, node, out[5]) -> i32
+narf_usb_video_done(dev, node, seq, status) -> i32
+narf_usb_video_frame(dev, node, data, len) -> i32
 ```
 
-All ten require `BusDevice`. Their path is `kabi.rs` → `narf_bus::module_usb`
+All fifteen require `BusDevice`. Their path is `kabi.rs` → `narf_bus::module_usb`
 (shape checks; bus sits below the USB stack) → the USB stack's permanent
 `Datapath` hooks (`drivers/usb/src/module_datapath.rs`).
 
@@ -643,7 +648,14 @@ All ten require `BusDevice`. Their path is `kabi.rs` → `narf_bus::module_usb`
   by address; type, packet size and interval come from the configuration
   descriptor the device was matched with, so a module cannot program an
   endpoint the device does not describe. `SET_ADDRESS` is refused on EP0.
-  Isochronous transfers are not offered.
+  Isochronous IN transfers are offered only on endpoints that
+  `narf_usb_set_interface` configured, because an isochronous endpoint
+  address repeats across a streaming interface's alternate settings and
+  only the selected one says which packet size is in force. That export
+  drops the interface's old endpoints, configures the new alternate's
+  (keeping the high-bandwidth multiplier) and sends `SET_INTERFACE`;
+  it refuses with `-EBUSY` while a transfer is still pending on an old
+  endpoint. Isochronous OUT is not offered.
 - **Cancellation is a request.** A bulk TD is stopped in a kernel task and
   completes `-ECANCELED` (an OUT may already have reached the device); an
   interrupt-IN wait completes `-ECANCELED` with its kernel-page TRB left
@@ -654,7 +666,14 @@ All ten require `BusDevice`. Their path is `kabi.rs` → `narf_bus::module_usb`
   module's kick callback; the module drains them to bulk-OUT and delivers
   bulk-IN payloads to readers. `btusb.ko` hands its controllers to the
   Bluetooth host through the [HCI transport](#bluetooth-hci-transport)
-  export; a WWAN sink (for `cdc_mbim.ko`) is the next extension.
+  export. `narf_usb_video_*` publishes a module-backed `/dev/video<N>`
+  for `uvcvideo.ko`: the kernel builds the node's formats from the
+  device's own VideoStreaming descriptors, each STREAMON / STREAMOFF is
+  posted as a numbered request through the module's event callback and
+  waits (5 s) for the module's `narf_usb_video_done`, so a refused
+  PROBE/COMMIT fails the ioctl, and the module hands over whole frames
+  with `narf_usb_video_frame`. A WWAN sink (for `cdc_mbim.ko`) is the
+  next extension.
   A storage module instead publishes a disk through the
   [block datapath](#block-datapath).
 - **Synchronous waits for synchronous callers.** A block request callback

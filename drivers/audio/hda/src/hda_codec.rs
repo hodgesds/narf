@@ -1006,3 +1006,122 @@ fn trace_to_pin(c: &Codec, from: u8, pin: u8, path: &mut Vec<u8>) -> bool {
     }
     false
 }
+
+/// NVIDIA HDMI/DP codec model (Linux `snd_hda_id_nvhdmi`,
+/// sound/hda/codecs/hdmi/nvhdmi.c): the legacy parts take
+/// `nvhdmi_probe_legacy`, the generic parts
+/// `nvhdmi_probe_generic` (DP MST + the DRM audio component,
+/// neither of which NARF has a display driver to bind yet — the
+/// codec side, pins/ELD/infoframe/chmap, is shared).
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum NvHdmiModel {
+    Legacy,
+    Generic,
+}
+
+/// `snd_hda_id_nvhdmi`: (codec device id, model, chip name as
+/// Linux's `HDA_CODEC_ENTRY` names it). The pre-0x0008 MCP
+/// chipsets are a different Linux driver (nvhdmi-mcp) and are not
+/// claimed here.
+const NVHDMI_CODECS: &[(u16, NvHdmiModel, &str)] = &[
+    (0x0008, NvHdmiModel::Legacy, "GPU 08 HDMI/DP"),
+    (0x0009, NvHdmiModel::Legacy, "GPU 09 HDMI/DP"),
+    (0x000a, NvHdmiModel::Legacy, "GPU 0a HDMI/DP"),
+    (0x000b, NvHdmiModel::Legacy, "GPU 0b HDMI/DP"),
+    (0x000c, NvHdmiModel::Legacy, "MCP89 HDMI"),
+    (0x000d, NvHdmiModel::Legacy, "GPU 0d HDMI/DP"),
+    (0x0010, NvHdmiModel::Legacy, "GPU 10 HDMI/DP"),
+    (0x0011, NvHdmiModel::Legacy, "GPU 11 HDMI/DP"),
+    (0x0012, NvHdmiModel::Legacy, "GPU 12 HDMI/DP"),
+    (0x0013, NvHdmiModel::Legacy, "GPU 13 HDMI/DP"),
+    (0x0014, NvHdmiModel::Legacy, "GPU 14 HDMI/DP"),
+    (0x0015, NvHdmiModel::Legacy, "GPU 15 HDMI/DP"),
+    (0x0016, NvHdmiModel::Legacy, "GPU 16 HDMI/DP"),
+    (0x0018, NvHdmiModel::Legacy, "GPU 18 HDMI/DP"),
+    (0x0019, NvHdmiModel::Legacy, "GPU 19 HDMI/DP"),
+    (0x001a, NvHdmiModel::Legacy, "GPU 1a HDMI/DP"),
+    (0x001b, NvHdmiModel::Legacy, "GPU 1b HDMI/DP"),
+    (0x001c, NvHdmiModel::Legacy, "GPU 1c HDMI/DP"),
+    (0x0040, NvHdmiModel::Generic, "GPU 40 HDMI/DP"),
+    (0x0041, NvHdmiModel::Generic, "GPU 41 HDMI/DP"),
+    (0x0042, NvHdmiModel::Generic, "GPU 42 HDMI/DP"),
+    (0x0043, NvHdmiModel::Generic, "GPU 43 HDMI/DP"),
+    (0x0044, NvHdmiModel::Generic, "GPU 44 HDMI/DP"),
+    (0x0045, NvHdmiModel::Generic, "GPU 45 HDMI/DP"),
+    (0x0050, NvHdmiModel::Generic, "GPU 50 HDMI/DP"),
+    (0x0051, NvHdmiModel::Generic, "GPU 51 HDMI/DP"),
+    (0x0052, NvHdmiModel::Generic, "GPU 52 HDMI/DP"),
+    (0x0060, NvHdmiModel::Generic, "GPU 60 HDMI/DP"),
+    (0x0061, NvHdmiModel::Generic, "GPU 61 HDMI/DP"),
+    (0x0062, NvHdmiModel::Generic, "GPU 62 HDMI/DP"),
+    (0x0070, NvHdmiModel::Generic, "GPU 70 HDMI/DP"),
+    (0x0071, NvHdmiModel::Generic, "GPU 71 HDMI/DP"),
+    (0x0072, NvHdmiModel::Generic, "GPU 72 HDMI/DP"),
+    (0x0073, NvHdmiModel::Generic, "GPU 73 HDMI/DP"),
+    (0x0074, NvHdmiModel::Generic, "GPU 74 HDMI/DP"),
+    (0x0076, NvHdmiModel::Generic, "GPU 76 HDMI/DP"),
+    (0x007b, NvHdmiModel::Generic, "GPU 7b HDMI/DP"),
+    (0x007c, NvHdmiModel::Generic, "GPU 7c HDMI/DP"),
+    (0x007d, NvHdmiModel::Generic, "GPU 7d HDMI/DP"),
+    (0x007e, NvHdmiModel::Generic, "GPU 7e HDMI/DP"),
+    (0x0080, NvHdmiModel::Generic, "GPU 80 HDMI/DP"),
+    (0x0081, NvHdmiModel::Generic, "GPU 81 HDMI/DP"),
+    (0x0082, NvHdmiModel::Generic, "GPU 82 HDMI/DP"),
+    (0x0083, NvHdmiModel::Generic, "GPU 83 HDMI/DP"),
+    (0x0084, NvHdmiModel::Generic, "GPU 84 HDMI/DP"),
+    (0x0090, NvHdmiModel::Generic, "GPU 90 HDMI/DP"),
+    (0x0091, NvHdmiModel::Generic, "GPU 91 HDMI/DP"),
+    (0x0092, NvHdmiModel::Generic, "GPU 92 HDMI/DP"),
+    (0x0093, NvHdmiModel::Generic, "GPU 93 HDMI/DP"),
+    (0x0094, NvHdmiModel::Generic, "GPU 94 HDMI/DP"),
+    (0x0095, NvHdmiModel::Generic, "GPU 95 HDMI/DP"),
+    (0x0097, NvHdmiModel::Generic, "GPU 97 HDMI/DP"),
+    (0x0098, NvHdmiModel::Generic, "GPU 98 HDMI/DP"),
+    (0x0099, NvHdmiModel::Generic, "GPU 99 HDMI/DP"),
+    (0x009a, NvHdmiModel::Generic, "GPU 9a HDMI/DP"),
+    (0x009d, NvHdmiModel::Generic, "GPU 9d HDMI/DP"),
+    (0x009e, NvHdmiModel::Generic, "GPU 9e HDMI/DP"),
+    (0x009f, NvHdmiModel::Generic, "GPU 9f HDMI/DP"),
+    (0x00a0, NvHdmiModel::Generic, "GPU a0 HDMI/DP"),
+    (0x00a3, NvHdmiModel::Generic, "GPU a3 HDMI/DP"),
+    (0x00a4, NvHdmiModel::Generic, "GPU a4 HDMI/DP"),
+    (0x00a5, NvHdmiModel::Generic, "GPU a5 HDMI/DP"),
+    (0x00a6, NvHdmiModel::Generic, "GPU a6 HDMI/DP"),
+    (0x00a7, NvHdmiModel::Generic, "GPU a7 HDMI/DP"),
+];
+
+/// The nvhdmi model for a codec vendor/device id. A future NVIDIA
+/// codec id past the table is Generic, as the class-fallback
+/// controller bind already assumes the generic programming model
+/// for future functions; the digital-pin check in routing keeps
+/// an analog MCP codec (no digital pin) on the generic walk.
+pub fn nvhdmi_model_for(vendor: u16, device: u16) -> Option<NvHdmiModel> {
+    if vendor != 0x10de {
+        return None;
+    }
+    Some(
+        NVHDMI_CODECS
+            .iter()
+            .find(|(id, _, _)| *id == device)
+            .map_or(NvHdmiModel::Generic, |(_, model, _)| *model),
+    )
+}
+
+/// The nvhdmi model of an enumerated codec, if it is one.
+pub fn nvhdmi_model(codec: &Codec) -> Option<NvHdmiModel> {
+    nvhdmi_model_for(codec.vendor_id, codec.device_id)
+}
+
+/// Whether an enumerated codec is an NVIDIA HDMI/DP codec.
+pub fn is_nv_hdmi(codec: &Codec) -> bool {
+    nvhdmi_model(codec).is_some()
+}
+
+/// Linux's chip name for an nvhdmi codec id, `None` past the
+/// table (the core then names it "ID %x").
+pub fn nvhdmi_chip_name(device: u16) -> Option<&'static str> {
+    NVHDMI_CODECS
+        .iter()
+        .find(|(id, _, _)| *id == device)
+        .map(|(_, _, name)| *name)
+}

@@ -2293,7 +2293,8 @@ A stopped queue is not offered the segment at all
 (`netif_xmit_frozen_or_stopped`): the stack answers `Busy` itself.
 
 Every send carries the skb fields queue selection and the qdisc read,
-`iface::TxSkbInfo { priority, rx_queue }` (`NetIfaceSnapshot::xmit_meta_info`
+`iface::TxSkbInfo { priority, rx_queue, edt_ns }`
+(`NetIfaceSnapshot::xmit_meta_info`
 / `xmit_frame_info`; the plain `xmit*` calls pass the default). A device
 whose `ndo_start_xmit` reads them (an upper device: the VLAN egress map,
 MACsec) installs an `iface::SendInfoCtxFn` hook with
@@ -2329,6 +2330,18 @@ A zero-copy pool that runs dry is grown by `txq::TX_POOL_GROW_STEP` (8)
 buffers from a `system_wq` work (`txq::tx_pool_grow`, counted in
 `txq::stats::POOL_GROWN`; its free list keeps at most its cap), so a driver
 may register a pool that starts small.
+
+New TCP data is EDT-stamped from the connection's pacing rate
+(`txq::pacing_rate`, `tcp_update_pacing_rate`: 200% of cwnd/srtt in slow
+start, 120% after, capped by `SO_MAX_PACING_RATE` through
+`tcp::core::set_max_pacing_rate`) into `TxSkbInfo::edt_ns`
+(`txq::edt_stamp`, `tcp_wstamp_ns`). With the `fq` qdisc grafted
+(`net/src/fq.rs`, Linux `sch_fq.c`: per-flow DRR, `TC_PRIO_CONTROL`
+internal FIFO, horizon drop, `qdisc_watchdog` on CLOCK_MONOTONIC) data
+segments are enqueued there and held until their EDT, the TSQ charge
+bounding what pacing holds; other qdiscs ignore the stamp, as in Linux.
+`fq` is also a `net/core/default_qdisc` value. BBR is not implemented;
+this pacing is its prerequisite.
 
 Traffic that is not new TCP data goes through the queue's qdisc
 (`txq`, `pfifo_fast`; see `drivers/net/specification/spec.md` §3): with the

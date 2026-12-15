@@ -5355,6 +5355,8 @@ const COMPRESSED_DRIVER_MODULE_FIXTURES: &[(&str, &str, &str)] = &[
         "Intel PCIe Bluetooth",
     ), // The generic USB HCI transport over the USB and HCI KABI.
     ("narf-drivers-bluetooth-btusb", "btusb", "btusb"),
+    // UVC webcams over the USB and video KABI.
+    ("narf-drivers-video-uvcvideo", "uvcvideo", "uvcvideo"),
 ];
 
 /// Every dual-build driver package whose `.ko` the kernel-test image stages
@@ -5401,6 +5403,7 @@ const DRIVER_MODULE_FIXTURE_TESTS: &[(&str, &[&str])] = &[
         &["modules/e2e/btintel-pcie"],
     ),
     ("narf-drivers-bluetooth-btusb", &["modules/e2e/btusb"]),
+    ("narf-drivers-video-uvcvideo", &["modules/e2e/uvcvideo"]),
 ];
 
 /// The kernel-test subtree every driver `.ko` fixture smoke lives under.
@@ -6125,12 +6128,12 @@ mod narf_versions_tests {
 
     #[test]
     fn kernel_abi_hash_matches_golden() {
-        // Golden value after adding the Intel NPU accel DMA exports. The hash folds the whole
+        // Golden value after adding the LED trigger-attribute exports. The hash folds the whole
         // `kernel_abi!` table, so any export add/remove/signature change
         // moves it — update this in the same PR as the KABI change.
         assert_eq!(
             kernel_abi_hash_from_source(&workspace_root()).unwrap(),
-            0xee8a_4908
+            0xb160_669a
         );
     }
 
@@ -18568,6 +18571,12 @@ fn host_test_cmd() -> Result<()> {
                 // push rather than only inside a booted kernel.
                 "-p",
                 "narf-module-rt",
+                // The UVC codec both webcam drivers link (built-in and
+                // `uvcvideo.ko`): format, frame and alternate-setting
+                // selection run on every push, since QEMU has no USB
+                // camera to exercise them in a booted kernel.
+                "-p",
+                "narf-drivers-video-uvcvideo",
             ],
         ),
         (

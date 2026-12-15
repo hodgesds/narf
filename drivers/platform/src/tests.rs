@@ -2922,6 +2922,55 @@ fn smoke_intel_vsec_feature_ids() -> TestResult {
 }
 kernel_test_in!("drivers/platform/intel_vsec", smoke_intel_vsec_feature_ids);
 
+fn smoke_intel_pmt_telemetry_decode() -> TestResult {
+    use crate::intel_pmt as pmt;
+    // access=2 (BARID), type=0 (PUNIT), size field 0x40 dwords
+    // -> 256 bytes / 32 samples. GUID + packed BAR2 base 0x1000.
+    let words = [(0x40u32 << 12) | 0x2, 0x1000_0000, 0x1002];
+    let Some(e) = pmt::decode_entry(words, 0x800) else {
+        return TestResult::Fail("valid telemetry entry refused");
+    };
+    if e.access_type != pmt::ACCESS_BARID
+        || e.telem_type != pmt::TelemType::Punit
+        || e.guid != pmt::CLIENT_FIXED_BLOCK_GUID
+        || e.size != 256
+        || e.sample_count() != 32
+        || e.disc_offset != 0x800
+    {
+        return TestResult::Fail("telemetry header decoded wrong");
+    }
+    // BARID base resolves only in its own BAR, address masked.
+    if e.sample_base_in_bar(2) != Some(0x1000) || e.sample_base_in_bar(0).is_some() {
+        return TestResult::Fail("ACCESS_BARID base resolution wrong");
+    }
+    // Sample bounds: last sample fits, one past and BAR overrun don't.
+    if e.sample_range(2, 0x2000, 31, 1) != Some((0x10f8, 8))
+        || e.sample_range(2, 0x2000, 32, 1).is_some()
+        || e.sample_range(2, 0x1008, 1, 1).is_some()
+        || e.sample_range(2, 0x2000, 0, 33).is_some()
+    {
+        return TestResult::Fail("telemetry sample bounds wrong");
+    }
+    // Reserved shapes Linux skips: zero size, access 0xF.
+    if pmt::decode_entry([0x2, 1, 0], 0).is_some()
+        || pmt::decode_entry([(0x40 << 12) | 0xF, 1, 0], 0).is_some()
+    {
+        return TestResult::Fail("reserved telemetry entry must be skipped");
+    }
+    // Type field: 2 = PUNIT_FIXED, unknown values recorded raw.
+    let fixed = pmt::decode_entry([(0x10 << 12) | (2 << 4), 7, 0x400], 0);
+    if fixed.map(|e| e.telem_type) != Some(pmt::TelemType::PunitFixed)
+        || pmt::TelemType::from_raw(9) != pmt::TelemType::Unknown(9)
+    {
+        return TestResult::Fail("telemetry type decode wrong");
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "drivers/platform/intel_pmt",
+    smoke_intel_pmt_telemetry_decode
+);
+
 // ── Power-service composition (#868) ───────────────────────────────
 
 /// Park-step hook for the composition smoke: model a wake source
@@ -5789,4 +5838,41 @@ fn smoke_intel_adl_admission_refuses_bind() -> TestResult {
 kernel_test_in!(
     "drivers/platform/intel-adl-admission",
     smoke_intel_adl_admission_refuses_bind
+);
+
+fn smoke_espi_acpi_base_decode() -> TestResult {
+    use crate::intel_adl_admission as adm;
+    // Firmware-programmed ACPIBASE 0x1800 (low bits are enable /
+    // reserved and masked off by & 0xff80, Linux lpc_ich).
+    let Some(b) = adm::decode_acpi_bases(0x0000_1801, 0xfe00_0002) else {
+        return TestResult::Fail("valid ACPIBASE refused");
+    };
+    if b.pmbase != 0x1800
+        || b.pmc() != Some(0x1808)
+        || b.gpe0() != Some(0x1828)
+        || b.smi() != Some(0x1830)
+        || b.tco() != Some(0x1860)
+        || b.acpi_ctrl_pmcbase_raw != 0xfe00_0002
+    {
+        return TestResult::Fail("ACPI window decode wrong");
+    }
+    // Uninitialized base: windows are None, not port 0x28 etc.
+    let Some(z) = adm::decode_acpi_bases(0, 0) else {
+        return TestResult::Fail("zero ACPIBASE must decode");
+    };
+    if z.pmbase != 0 || z.gpe0().is_some() || z.tco().is_some() {
+        return TestResult::Fail("uninitialized ACPIBASE must yield no windows");
+    }
+    // Non-responding function.
+    if adm::decode_acpi_bases(u32::MAX, 0).is_some() {
+        return TestResult::Fail("all-ones ACPIBASE must be refused");
+    }
+    if adm::ACPIBASE_CFG != 0x40 || adm::ACPICTRL_PMCBASE_CFG != 0x44 {
+        return TestResult::Fail("lpc_ich config offsets drifted");
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "drivers/platform/intel-adl-admission",
+    smoke_espi_acpi_base_decode
 );

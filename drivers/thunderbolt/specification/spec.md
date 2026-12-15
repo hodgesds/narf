@@ -123,9 +123,21 @@ such controllers; it never starts, resets, or speaks to the ICM firmware.
   secure-connect devices, `nvm_version` as `%x.%x`, `rx/tx_speed`,
   `rx/tx_lanes`, `unique_id`, `vendor`, `vendor_name`) and retimers
   (`vendor`, `device`, `nvm_version`, `nvm_authenticate`), rendered
-  from snapshot data with ABI-documented formats only. Model only:
-  publishing through the filesystem crate is the follow-on wiring
-  slice (§8), so nothing is reachable from userspace yet.
+  from snapshot data with ABI-documented formats only.
+  `sysfs::publish_domain` publishes the domain/device/retimer
+  directories under `/sys/bus/thunderbolt/devices/` from the CM's
+  live snapshot after every reconcile pass (idempotent; departed
+  routers are withdrawn, CM exit unpublishes): `domainX/security`
+  reads the live level, `deauthorization` reads 1, and a device
+  router's `authorized` is writable — `1` authorizes, `0`
+  deauthorizes, key/challenge writes are refused
+  `EOPNOTSUPP` until `key` staging lands — alongside
+  `vendor`/`device`/`generation`/`boot` and retimer
+  `vendor`/`device`/`nvm_authenticate`. Attrs with no source data
+  (`boot_acl`, `iommu_dma_protection`, DROM names, `unique_id`,
+  `key`, `nvm_version`, link speeds, `tb_nvm`) are omitted, not
+  fabricated; PCI parenting, bus symlinks and uevents are §8
+  remainder.
 - `security` is the authorization policy and its live enforcement
   state: Linux levels (`none`/`user`/`secure`/`dponly`/`usbonly`/
   `nopcie`), per-device `authorized`/`boot`/`key` state and the
@@ -133,7 +145,7 @@ such controllers; it never starts, resets, or speaks to the ICM firmware.
   level `user` (`security::SOFTWARE_CM_LEVEL`), so a PCIe tunnel —
   the DMA-master path — is programmed only for an authorized device
   router (`security::authorize_device`, the call the sysfs
-  `authorized` write will make); DisplayPort and USB tunnels are
+  `authorized` write makes); DisplayPort and USB tunnels are
   never gated. Reconcile creation, tunnel activation and
   suspend/resume replay all consult `security::admits_tunnel`;
   deauthorization (or tightening the level) tears a live PCIe
@@ -141,9 +153,9 @@ such controllers; it never starts, resets, or speaks to the ICM firmware.
   replayed. Authorization is keyed by (domain, route) and is
   dropped when the router leaves the topology, its subtree is
   unplugged, or the CM exits, so a replacement device never
-  inherits it. Until sysfs publication lands there is no userspace
-  authorize path, so PCIe docks enumerate but their PCIe tunnel
-  waits — the flip-timing call on tracker #3749.
+  inherits it. The sysfs `authorized` write is the userspace
+  authorize path; the flip takes effect on the next reconcile
+  pass.
 - `register_initcalls()` registers PCI discovery at Device and starts one
   task per natively managed controller at Late. MSI-X wakes the task, with bounded timed
   polling when MSI-X is unavailable. No config transaction holds a spinlock

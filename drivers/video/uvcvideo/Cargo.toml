@@ -1,0 +1,40 @@
+# USB Video Class (UVC) webcam driver — dual-build.
+#
+#   * `builtin` (default): the UVC codec only (descriptor parsing, control
+#     mapping, payload reassembly, pixel-format helpers). The built-in UVC
+#     binder stays in `narf-drivers-usb::uvc`; `narf-drivers-video`
+#     re-exports this crate as `narf_drivers_video::uvc`, so the built-in
+#     driver and the module parse and reassemble with the same code.
+#   * `module`: `cargo narf build build-module --package
+#     narf-drivers-video-uvcvideo --no-default-features --features module`.
+#     A loadable `uvcvideo.ko`: it matches UVC video-control interfaces
+#     (0e/01) through `narf_register_usb_driver`, negotiates PROBE/COMMIT
+#     and streams through the `narf_usb_*` exports, and publishes
+#     /dev/video<N> through the `narf_video_*` exports.
+
+[package]
+name         = "narf-drivers-video-uvcvideo"
+description  = "USB Video Class webcam driver — shared codec built in, or a loadable uvcvideo module."
+version.workspace      = true
+edition.workspace      = true
+rust-version.workspace = true
+license.workspace      = true
+repository.workspace   = true
+
+[lib]
+name = "narf_drivers_video_uvcvideo"
+path = "src/lib.rs"
+
+[features]
+default = ["builtin"]
+# The codec has no kernel dependencies, so neither build pulls any kernel
+# crate. The module build links the module runtime for its heap.
+builtin = []
+module = ["dep:narf-module-rt"]
+
+[dependencies]
+narf-driver-macros = { path = "../../../driver-macros" }
+narf-module-rt     = { path = "../../../modules/rt", optional = true }
+
+[lints]
+workspace = true

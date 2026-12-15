@@ -6,7 +6,7 @@
 
 use core::sync::atomic::{fence, Ordering};
 use narf_drivers_sound::{format::HwParams, SoundError};
-use narf_io::{alloc_coherent, DmaBuffer};
+use narf_io::{alloc_coherent_masked, DmaBuffer};
 use narf_lib::id::DomainId;
 
 #[derive(Debug)]
@@ -30,6 +30,13 @@ pub struct Ring {
 
 impl Ring {
     pub fn new(params: HwParams) -> Result<Self, SoundError> {
+        Self::new_masked(params, u64::MAX)
+    }
+
+    /// [`Self::new`] with every DMA byte at or below `dma_mask`
+    /// (Linux `AZX_DCAPS_NO_64BIT`: NVIDIA HDA buffers stay below
+    /// 4 GiB whatever GCAP advertises).
+    pub fn new_masked(params: HwParams, dma_mask: u64) -> Result<Self, SoundError> {
         let frame_bytes = params.channels.count() as usize * params.format.bytes_per_sample();
         let period = (params.period_size as usize)
             .checked_mul(frame_bytes)
@@ -44,8 +51,10 @@ impl Ring {
         {
             return Err(SoundError::InvalidParams);
         }
-        let data = alloc_coherent(bytes, DomainId::DRIVER_0).map_err(|_| SoundError::NoMemory)?;
-        let bdl = alloc_coherent(4096, DomainId::DRIVER_0).map_err(|_| SoundError::NoMemory)?;
+        let data = alloc_coherent_masked(bytes, DomainId::DRIVER_0, dma_mask)
+            .map_err(|_| SoundError::NoMemory)?;
+        let bdl = alloc_coherent_masked(4096, DomainId::DRIVER_0, dma_mask)
+            .map_err(|_| SoundError::NoMemory)?;
         for i in 0..params.periods as usize {
             let addr = data.dma_addr_at((i * period) as u64).raw();
             // SAFETY: descriptor slot is in the owned, unpublished 4 KiB BDL.

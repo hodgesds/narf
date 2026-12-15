@@ -49,6 +49,12 @@ pub mod battery_charge;
 /// ACPI battery hooks (`battery_hook_register`).
 #[cfg(target_arch = "x86_64")]
 pub mod battery_hook;
+/// BCM2835/BCM2711 auxiliary clock provider
+/// (`brcm,bcm2835-aux`, Pi 4): the mini-UART/SPI1/SPI2
+/// gate clocks in `AUX_ENABLES`, parented on the CPRMAN
+/// VPU clock; unblocks the AUX SPI probe's clock
+/// resolution.
+pub mod bcm2835_aux_clk;
 /// CPRMAN clock provider (`brcm,bcm2835-cprman` /
 /// `brcm,bcm2711-cprman`, Pi 4): the register-level clock
 /// provider Pi consumers resolve through the clock framework.
@@ -95,6 +101,10 @@ pub mod intel_hid;
 pub mod intel_pmc_core;
 /// Intel PMC USB Type-C mux (`INTC105C`) over the PMC IPC.
 pub mod intel_pmc_mux;
+/// Intel PMT telemetry discovery-table decode (Linux
+/// `drivers/platform/x86/intel/pmt/telemetry.c`).
+#[cfg(target_arch = "x86_64")]
+pub mod intel_pmt;
 /// Intel SCU / PMC IPC mailbox (`INTC1026`).
 pub mod intel_scu_ipc;
 /// Intel VSEC / PMT — telemetry + crashlog capability discovery.
@@ -350,6 +360,12 @@ pub fn register_initcalls() {
     // Stage::Device walk registers the provider before
     // PL011/I2C/SPI/SDHCI resolve their clocks.
     bcm2835_cprman::register_dt_driver();
+    // bcm2835-aux-clk: claim the AUX gate-clock node on
+    // DT boards (Pi 4); binds nothing where absent. The
+    // node sits ahead of its consumers (mini-UART,
+    // SPI1/SPI2) in the tree, so their clock resolutions
+    // find the provider registered.
+    bcm2835_aux_clk::register_dt_driver();
     // bcm2835-dma: claim the DMA engine node on DT boards
     // (Pi 4); binds nothing where absent. Consumers claim
     // channels through `bcm2835_dma::engine()`.

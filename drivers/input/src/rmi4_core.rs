@@ -40,7 +40,7 @@ extern crate alloc;
 use alloc::vec::Vec;
 use core::fmt::Write as _;
 
-use narf_input::evdev::key::{BTN_LEFT, BTN_MIDDLE, BTN_RIGHT};
+use narf_input::evdev::key::{BTN_EXTRA, BTN_FORWARD, BTN_LEFT, BTN_MIDDLE, BTN_RIGHT, BTN_SIDE};
 
 use crate::rmi4_platform::RmiDevicePlatformData;
 use narf_input::{
@@ -691,14 +691,16 @@ pub fn decode_f30_buttons(data_regs: &[u8], gpio_count: u8) -> Result<u32, Rmi4E
 //     says buttonpad OR exactly one button was mapped.
 //
 // NARF has no F$03 and no platform-data surface yet (#2780), so
-// the map covers the first three valid lines as BTN_LEFT /
-// BTN_RIGHT / BTN_MIDDLE — the buttons the shared pump can emit
-// — and leaves any further valid line unmapped (`KEY_RESERVED`).
-// A 4th+ valid line is what Linux maps to BTN_SIDE / BTN_EXTRA /
-// BTN_FORWARD (or to the F$03 trackstick device when trackstick
-// platform data exists); emitting those needs a generic key path
-// in `MtEvdevState::dispatch_frame` plus the F$03 / platform-data
-// work, and is a follow-up, not a silent mapping. The old
+// valid lines map in Linux order BTN_LEFT / BTN_RIGHT /
+// BTN_MIDDLE / BTN_SIDE / BTN_EXTRA / BTN_FORWARD (tracker
+// #3723): the shared pump emits the first three today, and
+// `F30ButtonMap::extra_buttons` reports the rest for the
+// generic key path in `MtEvdevState::dispatch_frame` that is
+// the follow-on (with F$03 trackstick routing when platform
+// data exists). Mapping them in the key map now keeps
+// button_count honest for INPUT_PROP_BUTTONPAD and capability
+// advertisement instead of pretending a 4-button part has 3.
+// The old
 // bit-0-only collapse (`clickpad_btn_left`) is wrong for every
 // multi-button part and for any part whose bit 0 is not a button
 // at all; it survives only for the USB RMI pump, which has its
@@ -757,6 +759,27 @@ impl F30ButtonMap {
         }
         out
     }
+
+    /// The 4th-6th mapped buttons (BTN_SIDE, BTN_EXTRA,
+    /// BTN_FORWARD) from a decoded pressed-bitmap, in Linux
+    /// `rmi_f30_map_gpios` order. The shared pump does not emit
+    /// these yet (generic key path is the follow-on); reporting
+    /// them here keeps the map the single source of truth.
+    pub fn extra_buttons(&self, bitmap: u32) -> [bool; 3] {
+        let mut out = [false; 3];
+        for (i, key) in self.map.iter().enumerate() {
+            if bitmap & (1 << i) == 0 {
+                continue;
+            }
+            match *key {
+                BTN_SIDE => out[0] = true,
+                BTN_EXTRA => out[1] = true,
+                BTN_FORWARD => out[2] = true,
+                _ => {}
+            }
+        }
+        out
+    }
 }
 
 /// Byte offsets of the F$30 ctrl2 (direction) and ctrl3 (data)
@@ -787,17 +810,24 @@ pub fn f30_control_offsets(query: &F30Query) -> (u16, u16) {
 /// A line is a button only when its ctrl2 direction bit is 0
 /// (input mode) AND its ctrl3 data bit is 1 (actual button);
 /// anything else — LED lines, output GPIOs, unconnected lines —
-/// stays `F30_KEY_RESERVED`. Valid lines map in order to
-/// BTN_LEFT, BTN_RIGHT, BTN_MIDDLE; a 4th+ valid line stays
-/// reserved (see the module note above). With no GPIO the map
-/// is empty. Short ctrl slices fail closed: a line whose
+/// stays `F30_KEY_RESERVED`. Valid lines map in Linux order to
+/// BTN_LEFT, BTN_RIGHT, BTN_MIDDLE, BTN_SIDE, BTN_EXTRA,
+/// BTN_FORWARD (see the module note above). With no GPIO the
+/// map is empty. Short ctrl slices fail closed: a line whose
 /// direction/data byte is missing is not a button.
 pub fn f30_build_key_map(query: &F30Query, ctrl2: &[u8], ctrl3: &[u8]) -> F30ButtonMap {
     let mut out = F30ButtonMap::default();
     if !query.has_gpio() {
         return out;
     }
-    const CODES: [u16; 3] = [BTN_LEFT, BTN_RIGHT, BTN_MIDDLE];
+    const CODES: [u16; 6] = [
+        BTN_LEFT,
+        BTN_RIGHT,
+        BTN_MIDDLE,
+        BTN_SIDE,
+        BTN_EXTRA,
+        BTN_FORWARD,
+    ];
     let lines = (query.gpio_led_count as usize).min(F30_MAX_MAPPED_LINES);
     for i in 0..lines {
         let byte = i / 8;
@@ -815,11 +845,8 @@ pub fn f30_build_key_map(query: &F30Query, ctrl2: &[u8], ctrl3: &[u8]) -> F30But
         }
         let mapped = out.count as usize;
         if mapped >= CODES.len() {
-            // 4th+ valid line: Linux maps it to BTN_SIDE /
-            // BTN_EXTRA / BTN_FORWARD (or to F$03 with
-            // trackstick platform data) — no NARF emission path
-            // yet, so it stays reserved rather than aliasing a
-            // button the pump cannot report.
+            // Beyond the six Linux-mapped lines
+            // (TRACKSTICK_RANGE_END): stays reserved.
             continue;
         }
         out.map[i] = CODES[mapped];

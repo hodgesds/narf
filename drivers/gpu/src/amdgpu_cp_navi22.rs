@@ -177,6 +177,29 @@ impl Doorbells {
         // SAFETY: the same BAR2 doorbell page; forwarded mapping contract.
         unsafe { Self::map_navi22(device) }
     }
+    /// Map Navi31's BAR2 doorbell page: `amdgpu_doorbell_init` takes BAR2
+    /// on discrete RDNA3 as on RDNA2, and `soc21_init_doorbell_index`
+    /// selects the NAVI10 assignment the kernel doorbells above use. A
+    /// known Navi32/33 device id is refused; an unknown Navi3-family id
+    /// is admitted by family, as `Rdna3Chip::of` admits it by discovery
+    /// (the ColdBoot owner re-gates on the discovered die).
+    ///
+    /// # Safety
+    /// As `map_rdna2`, for Navi31.
+    pub unsafe fn map_navi31(device: &narf_bus::BusDevice) -> Result<Self, Error> {
+        let admitted = match crate::amdgpu_rdna3::known_device(device.id.device) {
+            Some(known) => known.chip == crate::amdgpu_rdna3::Rdna3Chip::Navi31,
+            None => {
+                crate::amdgpu::family_for_pci_id(device.id.vendor, device.id.device)
+                    == Some(crate::amdgpu::Family::Navi3)
+            }
+        };
+        if device.id.vendor != crate::amdgpu::AMD_VENDOR || !admitted {
+            return Err(Error::Unsupported);
+        }
+        // SAFETY: the same BAR2 doorbell page; forwarded mapping contract.
+        unsafe { Self::map_navi22(device) }
+    }
     pub fn bus_address(&self) -> u64 {
         self.bus
     }

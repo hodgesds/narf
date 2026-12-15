@@ -1,0 +1,296 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
+//! `perf_event_open` with `PERF_FLAG_PID_CGROUP`: a CPU event that counts
+//! only while a task of the cgroup (or of one below it) runs on that CPU
+//! (`perf_cgroup_connect`, `perf_cgroup_match`).
+
+use super::*;
+use narf_linux_perf_uapi::{PERF_ATTR_FLAG_DISABLED, PERF_FLAG_PID_CGROUP};
+
+const PARENT: &[u8] = b"/sys/fs/cgroup/t_perfcg\0";
+const CHILD: &[u8] = b"/sys/fs/cgroup/t_perfcg/c\0";
+const ROOT: &[u8] = b"/sys/fs/cgroup\0";
+
+fn open_path(path: &[u8]) -> Result<i64, &'static str> {
+    match call_open(path.as_ptr() as u64, crate::fd::O_RDONLY as u64) {
+        Some(fd) if fd >= 0 => Ok(fd),
+        _ => Err("opening a directory failed"),
+    }
+}
+
+fn close(fd: i64) {
+    let _ = call(Syscall::Close.raw(), a0(fd as u64));
+}
+
+fn perf_open(attr: &PerfEventAttr, pid: i64, cpu: i64, group: i64, flags: u64) -> Option<i64> {
+    call(
+        Syscall::PerfEventOpen.raw(),
+        SyscallArgs {
+            arg0: attr as *const _ as u64,
+            arg1: pid as u64,
+            arg2: cpu as u64,
+            arg3: group as u64,
+            arg4: flags,
+            ..SyscallArgs::default()
+        },
+    )
+}
+
+fn sw_attr(config: u64) -> PerfEventAttr {
+    PerfEventAttr {
+        type_: PERF_TYPE_SOFTWARE,
+        size: core::mem::size_of::<PerfEventAttr>() as u32,
+        config,
+        flags: PERF_ATTR_FLAG_DISABLED,
+        ..PerfEventAttr::default()
+    }
+}
+
+fn read_count(fd: i64) -> Result<u64, &'static str> {
+    let mut buf = [0u64; 1];
+    match call(
+        Syscall::Read.raw(),
+        a2(fd as u64, buf.as_mut_ptr() as u64, 8),
+    ) {
+        Some(8) => Ok(buf[0]),
+        _ => Err("perf event read did not return one u64 count"),
+    }
+}
+
+fn enable(fd: i64) -> Result<(), &'static str> {
+    if call(
+        Syscall::Ioctl.raw(),
+        a2(fd as u64, PERF_EVENT_IOC_ENABLE, 0),
+    ) != Some(0)
+    {
+        return Err("PERF_EVENT_IOC_ENABLE failed");
+    }
+    Ok(())
+}
+
+/// Make the two test cgroups, run `body` with the parent's fd, then put the
+/// test task back in the root and remove them.
+fn with_cgroups(body: impl FnOnce(i64) -> Result<(), &'static str>) -> TestResult {
+    with_setup(|| {
+        narf_filesystem::cgroupfs::task_exited(FAKE_TASK);
+        let _ = call_rmdir(CHILD.as_ptr() as u64);
+        let _ = call_rmdir(PARENT.as_ptr() as u64);
+        if call_mkdir(PARENT.as_ptr() as u64, 0o755) != Some(0)
+            || call_mkdir(CHILD.as_ptr() as u64, 0o755) != Some(0)
+        {
+            return Err("mkdir of the test cgroups failed");
+        }
+        let cg = open_path(PARENT)?;
+        let outcome = body(cg);
+        narf_filesystem::cgroupfs::task_exited(FAKE_TASK);
+        close(cg);
+        let _ = call_rmdir(CHILD.as_ptr() as u64);
+        let _ = call_rmdir(PARENT.as_ptr() as u64);
+        outcome
+    })
+}
+
+/// What `perf_cgroup_connect` and its callers accept and refuse.
+fn smoke_perf_cgroup_event_open_rules() -> TestResult {
+    with_cgroups(|cg| {
+        let cpu = narf_lib::percpu::current_cpu() as i64;
+        let attr = sw_attr(PERF_COUNT_SW_DUMMY);
+        // "if ((flags & PERF_FLAG_PID_CGROUP) && (pid == -1 || cpu == -1))".
+        if perf_open(&attr, cg, -1, -1, PERF_FLAG_PID_CGROUP) != Some(EINVAL) {
+            return Err("a cgroup event on every CPU was not EINVAL");
+        }
+        // An fd that is not a cgroup2 directory, or no fd at all: EBADF.
+        let not_cgroup = open_path(b"/\0")?;
+        let refused = perf_open(&attr, not_cgroup, cpu, -1, PERF_FLAG_PID_CGROUP);
+        close(not_cgroup);
+        if refused != Some(EBADF) {
+            return Err("a cgroup event on a directory outside cgroupfs was not EBADF");
+        }
+        if perf_open(&attr, 9999, cpu, -1, PERF_FLAG_PID_CGROUP) != Some(EBADF) {
+            return Err("a cgroup event on a closed fd was not EBADF");
+        }
+
+        let before = crate::perf_event::cgroup_event_count_for_test();
+        let leader = perf_open(&attr, cg, cpu, -1, PERF_FLAG_PID_CGROUP)
+            .filter(|fd| *fd >= 0)
+            .ok_or("a cgroup event did not open")?;
+        if crate::perf_event::cgroup_event_count_for_test() != before + 1 {
+            close(leader);
+            return Err("an open cgroup event was not counted for the switch hook");
+        }
+        let outcome = (|| {
+            // A member must be in the leader's cgroup (`group_leader->cgrp
+            // != cgrp`), and a CPU event cannot join a cgroup group.
+            match perf_open(&attr, cg, cpu, leader, PERF_FLAG_PID_CGROUP) {
+                Some(fd) if fd >= 0 => close(fd),
+                _ => return Err("a member in the leader's cgroup was refused"),
+            }
+            let root = open_path(ROOT)?;
+            let other = perf_open(&attr, root, cpu, leader, PERF_FLAG_PID_CGROUP);
+            close(root);
+            if other != Some(EINVAL) {
+                return Err("a member in another cgroup was not EINVAL");
+            }
+            if perf_open(&attr, -1, cpu, leader, 0) != Some(EINVAL) {
+                return Err("a CPU event joined a cgroup event's group");
+            }
+            let cpu_leader = perf_open(&attr, -1, cpu, -1, 0)
+                .filter(|fd| *fd >= 0)
+                .ok_or("a CPU event did not open")?;
+            let joined = perf_open(&attr, cg, cpu, cpu_leader, PERF_FLAG_PID_CGROUP);
+            close(cpu_leader);
+            if joined != Some(EINVAL) {
+                return Err("a cgroup event joined a CPU event's group");
+            }
+            Ok(())
+        })();
+        close(leader);
+        if crate::perf_event::cgroup_event_count_for_test() != before {
+            return Err("a closed cgroup event stayed counted for the switch hook");
+        }
+        outcome
+    })
+}
+kernel_test_in!("syscall_abi/perf", smoke_perf_cgroup_event_open_rules);
+
+/// A cgroup event counts a software event of a task only while the task is
+/// in its cgroup or a cgroup below it; an event on the root counts every
+/// task.
+fn smoke_perf_cgroup_event_counts_members() -> TestResult {
+    with_cgroups(|cg| {
+        narf_lib::perf::set_sw_event_hook(crate::perf_event::note_task_sw_event);
+        let cpu = narf_lib::percpu::current_cpu();
+        let attr = sw_attr(PERF_COUNT_SW_PAGE_FAULTS_MIN);
+        let fd = perf_open(&attr, cg, cpu as i64, -1, PERF_FLAG_PID_CGROUP)
+            .filter(|fd| *fd >= 0)
+            .ok_or("a cgroup page-fault event did not open")?;
+        let root = open_path(ROOT)?;
+        let root_fd = perf_open(&attr, root, cpu as i64, -1, PERF_FLAG_PID_CGROUP);
+        close(root);
+        let Some(root_fd) = root_fd.filter(|fd| *fd >= 0) else {
+            close(fd);
+            return Err("a root cgroup event did not open");
+        };
+        let outcome = (|| {
+            enable(fd)?;
+            enable(root_fd)?;
+            let drive = || {
+                narf_lib::perf::note_sw_event(FAKE_TASK, PERF_COUNT_SW_PAGE_FAULTS_MIN);
+            };
+            // In the root: only the root's event counts.
+            if crate::perf_event::event_tracks_task_for_test(fd as u32, FAKE_TASK) {
+                return Err("a task in the root was in a child cgroup's event");
+            }
+            drive();
+            if read_count(fd)? != 0 || read_count(root_fd)? != 1 {
+                return Err("a root task's fault was not counted by the root event alone");
+            }
+            // In the cgroup.
+            narf_filesystem::cgroupfs::attach_by_path("/t_perfcg", FAKE_TASK)
+                .map_err(|_| "moving the test task into the cgroup failed")?;
+            if !crate::perf_event::event_tracks_task_for_test(fd as u32, FAKE_TASK) {
+                return Err("a member task was not in its cgroup's event");
+            }
+            drive();
+            if read_count(fd)? != 1 || read_count(root_fd)? != 2 {
+                return Err("a member's fault was not counted");
+            }
+            // Below it: still counted (`cgroup_is_descendant`).
+            narf_filesystem::cgroupfs::attach_by_path("/t_perfcg/c", FAKE_TASK)
+                .map_err(|_| "moving the test task into the child cgroup failed")?;
+            drive();
+            if read_count(fd)? != 2 || read_count(root_fd)? != 3 {
+                return Err("a descendant's fault was not counted by the ancestor's event");
+            }
+            // Another task outside the cgroup never counts here.
+            narf_lib::perf::note_sw_event(FAKE_TASK + 1, PERF_COUNT_SW_PAGE_FAULTS_MIN);
+            if read_count(fd)? != 2 {
+                return Err("a task outside the cgroup was counted");
+            }
+            // Out again.
+            narf_filesystem::cgroupfs::task_exited(FAKE_TASK);
+            drive();
+            if read_count(fd)? != 2 {
+                return Err("a task that left the cgroup was still counted");
+            }
+            Ok(())
+        })();
+        close(fd);
+        close(root_fd);
+        outcome
+    })
+}
+kernel_test_in!("syscall_abi/perf", smoke_perf_cgroup_event_counts_members);
+
+/// A cgroup `cpu-clock` counts the time its tasks run on its CPU: nothing
+/// while the enabling task is outside the cgroup, and time once it is in.
+fn smoke_perf_cgroup_event_clock_follows_members() -> TestResult {
+    with_cgroups(|cg| {
+        let cpu = narf_lib::percpu::current_cpu() as i64;
+        let attr = PerfEventAttr {
+            read_format: PERF_FORMAT_TOTAL_TIME_ENABLED | PERF_FORMAT_TOTAL_TIME_RUNNING,
+            ..sw_attr(PERF_COUNT_SW_CPU_CLOCK)
+        };
+        let read3 = |fd: i64| -> Result<[u64; 3], &'static str> {
+            let mut buf = [0u64; 3];
+            match call(
+                Syscall::Read.raw(),
+                a2(fd as u64, buf.as_mut_ptr() as u64, 24),
+            ) {
+                Some(24) => Ok(buf),
+                _ => Err("perf event read did not return count and times"),
+            }
+        };
+        let spin = || {
+            let start = narf_time::local_clock();
+            while narf_time::local_clock().saturating_sub(start) < 2_000_000 {
+                core::hint::spin_loop();
+            }
+        };
+
+        // Enabled while the task is outside: no context, no time.
+        let outside = perf_open(&attr, cg, cpu, -1, PERF_FLAG_PID_CGROUP)
+            .filter(|fd| *fd >= 0)
+            .ok_or("a cgroup cpu-clock event did not open")?;
+        let outcome = (|| {
+            enable(outside)?;
+            spin();
+            let [count, enabled, running] = read3(outside)?;
+            if count != 0 || enabled != 0 || running != 0 {
+                return Err("a cgroup clock ran with no task of its cgroup");
+            }
+            Ok(())
+        })();
+        close(outside);
+        outcome?;
+
+        narf_filesystem::cgroupfs::attach_by_path("/t_perfcg/c", FAKE_TASK)
+            .map_err(|_| "moving the test task into the child cgroup failed")?;
+        let inside = perf_open(&attr, cg, cpu, -1, PERF_FLAG_PID_CGROUP)
+            .filter(|fd| *fd >= 0)
+            .ok_or("a cgroup cpu-clock event did not open")?;
+        let outcome = (|| {
+            if narf_lib::percpu::current_cpu() as i64 != cpu {
+                return Ok(());
+            }
+            enable(inside)?;
+            spin();
+            let [count, enabled, running] = read3(inside)?;
+            if count == 0 || running == 0 || running > enabled {
+                return Err("a cgroup clock did not count its member's time");
+            }
+            if count > running {
+                return Err("a cgroup clock counted more than its running time");
+            }
+            Ok(())
+        })();
+        close(inside);
+        outcome
+    })
+}
+kernel_test_in!(
+    "syscall_abi/perf",
+    smoke_perf_cgroup_event_clock_follows_members
+);

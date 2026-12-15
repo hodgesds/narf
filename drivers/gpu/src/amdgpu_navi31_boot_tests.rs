@@ -37,6 +37,11 @@ fn report() -> Report {
             cp_stat: 0,
             rlc_bootload: 1 << 31,
         }),
+        sdma: Some(sdma_queues::Proof {
+            instances: 2,
+            ring: [true, true],
+            ib_fence: [1, 1],
+        }),
     }
 }
 struct FakeBoot {
@@ -128,7 +133,7 @@ fn navi31_boot_unavailable_stage_is_a_named_error_not_a_skip() -> TestResult {
     // Every stage without an executable owner fails closed with its own
     // name on it. A silent skip would let the sequence claim stages it
     // never ran.
-    for stage in [Stage::Sdma, Stage::Submitter, Stage::Vcn, Stage::Dcn] {
+    for stage in [Stage::Submitter, Stage::Vcn, Stage::Dcn] {
         let error = Error::StageUnavailable(stage);
         if error == Error::Invalid || error == Error::Unsupported {
             return TestResult::Fail("unavailable Navi31 stage collapsed into a generic error");
@@ -137,11 +142,11 @@ fn navi31_boot_unavailable_stage_is_a_named_error_not_a_skip() -> TestResult {
             return TestResult::Fail("unavailable Navi31 stage lost its stage name");
         }
     }
-    // The seven executable stages are exactly the first seven, in
+    // The eight executable stages are exactly the first eight, in
     // Linux IP-init order: GMC before IH, IH before the thermal IRQ
-    // arm, Cp (graphics firmware + RLC boot) before the still-gated
-    // Sdma stage.
-    if STAGES[..7]
+    // arm, Cp (graphics firmware + RLC boot) before Sdma (kernel
+    // rings through BAR2; NBIO-gated inside the stage, module docs).
+    if STAGES[..8]
         != [
             Stage::MemoryTraining,
             Stage::Psp,
@@ -150,12 +155,13 @@ fn navi31_boot_unavailable_stage_is_a_named_error_not_a_skip() -> TestResult {
             Stage::Ih,
             Stage::Thermal,
             Stage::Cp,
+            Stage::Sdma,
         ]
     {
-        return TestResult::Fail("executable Navi31 stages are not the first seven in order");
+        return TestResult::Fail("executable Navi31 stages are not the first eight in order");
     }
-    if STAGES[7..] != [Stage::Sdma, Stage::Submitter, Stage::Vcn, Stage::Dcn] {
-        return TestResult::Fail("gated Navi31 stages are not Sdma..Dcn in order");
+    if STAGES[8..] != [Stage::Submitter, Stage::Vcn, Stage::Dcn] {
+        return TestResult::Fail("gated Navi31 stages are not Submitter..Dcn in order");
     }
     TestResult::Pass
 }

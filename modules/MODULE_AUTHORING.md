@@ -344,6 +344,11 @@ So the surface is small and grows deliberately. Today:
 | `narf_usb_serial_register` | `(u64, u32, usize, u64, *mut u32) -> i32` | publish `/dev/ttyUSB<N>` backed by the device; kick callback on writes |
 | `narf_usb_serial_tx` | `(u64, u32, *mut u8, usize, *mut usize) -> i32` | take bytes writers queued on the node |
 | `narf_usb_serial_rx` | `(u64, u32, *const u8, usize) -> i32` | deliver received bytes to readers; returns bytes accepted |
+| `narf_usb_set_interface` | `(u64, u8, u8, usize, u64, *mut u64) -> i32` | select an alternate setting: reconfigure its endpoints (isochronous IN included) and send `SET_INTERFACE`; `-16` while a transfer is pending on the old endpoints; returns a request id |
+| `narf_usb_video_register` | `(u64, u8, usize, u64, *mut u32) -> i32` | publish `/dev/video<N>` for a VideoStreaming interface; formats come from its descriptors; the event callback runs on each STREAMON / STREAMOFF |
+| `narf_usb_video_request` | `(u64, u32, *mut u32) -> i32` | the waiting request as five `u32`s `[seq, op (1 start, 2 stop), fourcc, width, height]`; `-11` when none waits |
+| `narf_usb_video_done` | `(u64, u32, u32, i32) -> i32` | answer request `seq` with 0 or a negative errno (which fails the ioctl) |
+| `narf_usb_video_frame` | `(u64, u32, *const u8, usize) -> i32` | deliver one whole frame (at most 32 MiB) to the node's readers |
 | `narf_blk_register` | `(u64, *const u8, usize, *const u64, usize, u64) -> i32` | publish a disk: name, geometry `[block size, capacity, max blocks, flags]`, request callback, cookie |
 | `narf_blk_copy_in` | `(u64, u64, u64, u64, usize, usize) -> i32` | inside a write request: copy request bytes into one of the module's DMA buffers |
 | `narf_blk_copy_out` | `(u64, u64, u64, u64, usize, usize) -> i32` | inside a read request: copy DMA buffer bytes into the request |
@@ -375,6 +380,8 @@ So the surface is small and grows deliberately. Today:
 | `narf_led_unregister` | `(*const u8, usize) -> i32` | remove an LED (driven off first); `-ENODEV` when absent; requires `PlatformDriver` |
 | `narf_led_register_trigger` | `(*const u8, usize, usize, u64) -> i32` | publish a trigger: `compute(cookie, value, max) -> level`; requires `PlatformDriver` |
 | `narf_led_unregister_trigger` | `(*const u8, usize) -> i32` | remove a trigger; `-EBUSY` while LEDs use it; requires `PlatformDriver` |
+| `narf_led_register_trigger_attrs` | `(*const u8, usize, *const u8, usize, usize, usize, u64) -> i32` | publish a trigger with per-LED sysfs attributes (NUL/newline-separated names): `compute(cookie, led, max, elapsed_ms) -> level`, optional `validate(cookie, attr, attr_len, value, value_len) -> errno`; requires `PlatformDriver` |
+| `narf_led_trigger_param` | `(u64, *const u8, usize, *mut u8, usize, *mut usize) -> i32` | copy a LED's value of one of the trigger's attributes (from inside `compute`); `-ENOENT` unset, `-105` with the needed length; no cap |
 | `narf_led_audio_mic_muted` | `() -> u8` | current audio mic-mute state (0/1) from the LED core; no cap |
 
 The `more` TX metadata bit is an optional batching hint. PCI and USB
@@ -438,6 +445,14 @@ every field. A module declares `required_caps=PlatformDriver:Write` in
 build registers through these exports, and `drivers/leds/audio_micmute`
 is a trigger-only module that reads the mic-mute feed with
 `narf_led_audio_mic_muted` (the one export in the family with no cap).
+A trigger that needs per-LED settings registers with
+`narf_led_register_trigger_attrs` instead: it names its sysfs
+attributes (Linux `led_trigger.groups`, e.g. `pattern` and `repeat`),
+the LED class publishes them on each LED while the trigger drives it,
+stores the written values per LED, and the trigger's `compute` reads
+them back with `narf_led_trigger_param` using the LED id it was
+called with. A store restarts the trigger's phase on that LED, and an
+optional `validate` callback can refuse a value with `-EINVAL`.
 `drivers/platform/system76_kbd` is the module-only ACPI LED example: it
 publishes `system76_acpi::kbd_backlight` and handles the firmware's
 keyboard hotkeys through the notify export, with no built-in LED.

@@ -382,6 +382,7 @@ pub fn icmp_echo_send_tstamped(
     let info = iface::TxSkbInfo {
         priority: opts.priority,
         rx_queue: None,
+        edt_ns: 0,
     };
     if icmp_len > 0xFFFF {
         return Err(IcmpError2::MsgTooLong);

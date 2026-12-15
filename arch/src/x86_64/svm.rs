@@ -698,15 +698,19 @@ pub enum ExitReason {
     Vintr,         // 0x064
     Cr0SelWrite,   // 0x065
     Rdtsc,         // 0x06E
+    Rdpmc,         // 0x06F (Linux SVM_EXIT_RDPMC)
     Cpuid,         // 0x072
     Iret,          // 0x074
     Swint,         // 0x075 (INTn)
+    Invd,          // 0x076 (Linux SVM_EXIT_INVD)
     Pause,         // 0x077
     Hlt,           // 0x078
     Invlpg,        // 0x079
+    InvLpga,       // 0x07A (Linux SVM_EXIT_INVLPGA)
     Ioio,          // 0x07B
     Msr,           // 0x07C
     TaskSwitch,    // 0x07D
+    FerrFreeze,    // 0x07E (Linux SVM_EXIT_FERR_FREEZE)
     Shutdown,      // 0x07F (triple fault)
     Vmrun,         // 0x080
     Vmmcall,       // 0x081 (hypercall)
@@ -716,10 +720,13 @@ pub enum ExitReason {
     Clgi,          // 0x085
     Skinit,        // 0x086
     Rdtscp,        // 0x087
+    Icebp,         // 0x088 (INT1; Linux SVM_EXIT_ICEBP)
     Wbinvd,        // 0x089
     Monitor,       // 0x08A
     Mwait,         // 0x08B
+    MwaitCond,     // 0x08C (intercept bit 140, word 4)
     Xsetbv,        // 0x08D
+    Rdpru,         // 0x08E (intercept bit 142, word 4)
     EferWriteTrap, // 0x08F
     /// 0x090..0x09F: CRn write trap (n = code - 0x90).
     CrWriteTrap(u8),
@@ -757,15 +764,19 @@ pub fn decode_exit(code: u64) -> ExitReason {
         0x064 => ExitReason::Vintr,
         0x065 => ExitReason::Cr0SelWrite,
         0x06E => ExitReason::Rdtsc,
+        0x06F => ExitReason::Rdpmc,
         0x072 => ExitReason::Cpuid,
         0x074 => ExitReason::Iret,
         0x075 => ExitReason::Swint,
+        0x076 => ExitReason::Invd,
         0x077 => ExitReason::Pause,
         0x078 => ExitReason::Hlt,
         0x079 => ExitReason::Invlpg,
+        0x07A => ExitReason::InvLpga,
         0x07B => ExitReason::Ioio,
         0x07C => ExitReason::Msr,
         0x07D => ExitReason::TaskSwitch,
+        0x07E => ExitReason::FerrFreeze,
         0x07F => ExitReason::Shutdown,
         0x080 => ExitReason::Vmrun,
         0x081 => ExitReason::Vmmcall,
@@ -775,10 +786,13 @@ pub fn decode_exit(code: u64) -> ExitReason {
         0x085 => ExitReason::Clgi,
         0x086 => ExitReason::Skinit,
         0x087 => ExitReason::Rdtscp,
+        0x088 => ExitReason::Icebp,
         0x089 => ExitReason::Wbinvd,
         0x08A => ExitReason::Monitor,
         0x08B => ExitReason::Mwait,
+        0x08C => ExitReason::MwaitCond,
         0x08D => ExitReason::Xsetbv,
+        0x08E => ExitReason::Rdpru,
         0x08F => ExitReason::EferWriteTrap,
         0x090..=0x09F => ExitReason::CrWriteTrap((code - 0x090) as u8),
         0x0A2 => ExitReason::Invpcid,
@@ -811,15 +825,19 @@ impl ExitReason {
             ExitReason::Vintr => "vintr",
             ExitReason::Cr0SelWrite => "cr0_sel_write",
             ExitReason::Rdtsc => "rdtsc",
+            ExitReason::Rdpmc => "rdpmc",
             ExitReason::Cpuid => "cpuid",
             ExitReason::Iret => "iret",
             ExitReason::Swint => "swint",
+            ExitReason::Invd => "invd",
             ExitReason::Pause => "pause",
             ExitReason::Hlt => "hlt",
             ExitReason::Invlpg => "invlpg",
+            ExitReason::InvLpga => "invlpga",
             ExitReason::Ioio => "io",
             ExitReason::Msr => "msr",
             ExitReason::TaskSwitch => "task_switch",
+            ExitReason::FerrFreeze => "ferr_freeze",
             ExitReason::Shutdown => "shutdown",
             ExitReason::Vmrun => "vmrun",
             ExitReason::Vmmcall => "hypercall",
@@ -829,10 +847,13 @@ impl ExitReason {
             ExitReason::Clgi => "clgi",
             ExitReason::Skinit => "skinit",
             ExitReason::Rdtscp => "rdtscp",
+            ExitReason::Icebp => "icebp",
             ExitReason::Wbinvd => "wbinvd",
             ExitReason::Monitor => "monitor",
             ExitReason::Mwait => "mwait",
+            ExitReason::MwaitCond => "mwait_cond",
             ExitReason::Xsetbv => "xsetbv",
+            ExitReason::Rdpru => "rdpru",
             ExitReason::EferWriteTrap => "write_efer_trap",
             ExitReason::CrWriteTrap(_) => "write_cr_trap",
             ExitReason::Invpcid => "invpcid",
@@ -1290,10 +1311,28 @@ pub fn default_intercepts() -> [u32; 6] {
         intercept::MWAIT,
         intercept::MWAIT_COND,
         intercept::XSETBV,
-        intercept::TRAP_EFER_WRITE,
+        // RDPRU reads host MPERF/APERF: intercept it (Linux
+        // svm_set_intercept INTERCEPT_RDPRU) so the guest
+        // cannot observe host counters; dispatch injects
+        // #UD, the feature is not in guest CPUID.
+        intercept::RDPRU,
+        // Word 5: INVLPGB broadcasts TLB invalidation
+        // host-wide and MCOMMIT/TLBSYNC have host-visible
+        // effects; none may execute unintercepted from a
+        // guest. Their exits surface Unhandled until a
+        // handler exists — containment first.
+        intercept::INVLPGB,
+        intercept::INVLPGB_ILLEGAL,
+        intercept::MCOMMIT,
+        intercept::TLBSYNC,
     ] {
         intercept::set(&mut w, bit);
     }
+    // TRAP_EFER_WRITE is deliberately not set: guest EFER
+    // writes already exit through MSR_PROT + the deny-all
+    // MSRPM, where dispatch validates them. The trap exit
+    // (0x08F) had no handler, so an early-boot EFER write
+    // surfaced Unhandled instead of reaching that check.
     w
 }
 
@@ -1836,6 +1875,47 @@ pub fn inject_ud(vmcb: &mut Vmcb) -> bool {
     inject_event(vmcb, 6, EventType::Exception, None)
 }
 
+/// One undelivered event recorded in `exit_int_info`
+/// (APM Table B-1: vector bits 0..7, type bits 8..10,
+/// error-code-valid bit 11, valid bit 31; the error code
+/// itself is `exit_int_info_err`). The CPU sets this when
+/// an injected event could not be delivered before the
+/// exit — interrupt shadow, IF=0, or a higher-priority
+/// exit won — and clears `event_inj`. Dropping it loses
+/// the interrupt/exception outright, so dispatch
+/// reinjects it before anything else (Linux
+/// `svm_handle_exit` does the same via
+/// `kvm_reinject_exception`/interrupt queueing).
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub struct ExitIntInfo {
+    pub vector: u8,
+    pub ty: EventType,
+    pub error_code: Option<u32>,
+}
+
+/// Decode `exit_int_info`/`exit_int_info_err`. `None`
+/// when the valid bit is clear or the type is not one
+/// hardware reports (1 and 5..7 are reserved); a reserved
+/// type with the valid bit set is the caller's Unhandled
+/// case, distinguished via the raw valid bit.
+pub fn decode_exit_int_info(info: u32, err: u32) -> Option<ExitIntInfo> {
+    if info & (1 << 31) == 0 {
+        return None;
+    }
+    let ty = match (info >> 8) & 0x7 {
+        0 => EventType::ExternalInterrupt,
+        2 => EventType::Nmi,
+        3 => EventType::Exception,
+        4 => EventType::SoftwareInterrupt,
+        _ => return None,
+    };
+    Some(ExitIntInfo {
+        vector: (info & 0xFF) as u8,
+        ty,
+        error_code: (info & (1 << 11) != 0).then_some(err),
+    })
+}
+
 /// Ask for an interrupt-window exit: set the VINTR intercept
 /// and mark a virtual interrupt pending, so the CPU exits
 /// with `Vintr` as soon as the guest can accept an interrupt
@@ -2058,10 +2138,13 @@ pub enum Exit {
     /// [`skip_instruction`], or treats it as fatal. RIP is
     /// not advanced.
     Mmio(NpfExit),
-    /// NPF inside the memslot: RAM faulted where the NPT
-    /// should have mapped it. A builder/host bug or a
-    /// permission violation; never emulated. RIP not
-    /// advanced, vCPU `Faulted`.
+    /// NPF that is never MMIO: inside the memslot (RAM
+    /// faulted where the NPT should have mapped it), a
+    /// reserved-bit or instruction-fetch fault, or a
+    /// present-bit fault outside every slot (stale NPT
+    /// leaf). A builder/host bug or a permission
+    /// violation; never emulated. RIP not advanced, vCPU
+    /// `Faulted`.
     NpfInMemslot(NpfExit),
     /// VMMCALL hypercall; RIP advanced. Number/args follow
     /// the KVM convention (RAX, RBX, RCX, RDX) but no
@@ -2182,8 +2265,12 @@ mod guest_msr {
 }
 
 /// Emulate one intercepted RDMSR/WRMSR against VMCB save
-/// state. Returns true if handled (including #GP injection
-/// for denied MSRs); RIP advancement is the caller's job.
+/// state. Returns true when a #GP was injected instead of
+/// completing the access: the fault's saved RIP must be
+/// the MSR instruction itself, so the caller advances RIP
+/// only on false (Linux injects the #GP and does not skip
+/// the instruction; skipping would make the handler's
+/// IRET resume after an access that never happened).
 fn emulate_msr(vmcb: &mut Vmcb, vcpu: &mut Vcpu, write: bool) -> bool {
     let msr = vcpu.regs.rcx as u32;
     let value_in = (vcpu.regs.rdx << 32) | (vmcb.save.rax & 0xFFFF_FFFF);
@@ -2211,9 +2298,10 @@ fn emulate_msr(vmcb: &mut Vmcb, vcpu: &mut Vcpu, write: bool) -> bool {
             }
             None => {
                 inject_gp(vmcb);
+                return true;
             }
         }
-        return true;
+        return false;
     }
     let accepted = match msr {
         guest_msr::EFER => {
@@ -2280,8 +2368,9 @@ fn emulate_msr(vmcb: &mut Vmcb, vcpu: &mut Vcpu, write: bool) -> bool {
     };
     if !accepted {
         inject_gp(vmcb);
+        return true;
     }
-    true
+    false
 }
 
 /// Decode and dispatch the exit recorded in the VMCB after
@@ -2320,6 +2409,36 @@ pub fn dispatch_exit_with(
     let info1 = vmcb.control.exit_info_1;
     let info2 = vmcb.control.exit_info_2;
     let reason = decode_exit(exit_code);
+    // Reinject an undelivered event before handling this
+    // exit: the event is older than whatever just exited,
+    // and re-entering delivers it at the current RIP,
+    // after which the guest re-executes the exiting
+    // instruction and it exits again for real handling
+    // (IO/MMIO/HLT/CPUID all re-present cleanly; nothing
+    // here has consumed them yet). Terminal exits keep
+    // the record untouched — the vCPU is not re-entering.
+    // A valid record we cannot decode, or an event_inj
+    // slot already occupied, surfaces Unhandled rather
+    // than dropping either event.
+    if vmcb.control.exit_int_info & (1 << 31) != 0
+        && !matches!(
+            reason,
+            ExitReason::Shutdown | ExitReason::InvalidGuestState | ExitReason::Init
+        )
+    {
+        let event =
+            decode_exit_int_info(vmcb.control.exit_int_info, vmcb.control.exit_int_info_err);
+        match event {
+            Some(event) if vmcb.control.event_inj & (1 << 31) == 0 => {
+                let injected = inject_event(vmcb, event.vector, event.ty, event.error_code);
+                debug_assert!(injected);
+                vmcb.control.exit_int_info = 0;
+                vmcb.control.exit_int_info_err = 0;
+                return Dispatch::Reenter;
+            }
+            _ => return Dispatch::Exit(Exit::Unhandled { reason, exit_code }),
+        }
+    }
     match reason {
         ExitReason::Hlt => {
             if !advance_rip(vmcb, vcpu, Some(1)) {
@@ -2335,7 +2454,17 @@ pub fn dispatch_exit_with(
         }
         ExitReason::Npf => {
             let npf = decode_npf(info1, info2);
-            if in_memslot(npf.gpa) {
+            // MMIO is exactly a not-present data access
+            // outside every memslot. Anything else is never
+            // a device access to decode: inside a slot the
+            // NPT should have mapped it; a reserved-bit
+            // fault is an NPT encoding bug; an instruction
+            // fetch from a hole is not an MMIO read; and a
+            // present-bit fault outside every slot means a
+            // stale NPT leaf maps a page no slot owns.
+            // All fault the vCPU for the VMM to reset,
+            // rather than fabricating an MMIO exit.
+            if in_memslot(npf.gpa) || npf.reserved_bit || npf.insn_fetch || npf.present {
                 vcpu.state = VcpuState::Faulted;
                 Dispatch::Exit(Exit::NpfInMemslot(npf))
             } else {
@@ -2361,7 +2490,11 @@ pub fn dispatch_exit_with(
         }
         ExitReason::Msr => {
             let write = info1 & 1 != 0;
-            emulate_msr(vmcb, vcpu, write);
+            if emulate_msr(vmcb, vcpu, write) {
+                // #GP injected: RIP stays on the MSR
+                // instruction (see emulate_msr).
+                return Dispatch::Reenter;
+            }
             if advance_rip(vmcb, vcpu, Some(2)) {
                 Dispatch::Reenter
             } else {
@@ -2423,9 +2556,10 @@ pub fn dispatch_exit_with(
             // mandatory, nothing outside the host mask.
             if index != 0 || value & 0b11 != 0b11 || value & !host_mask != 0 {
                 inject_gp(vmcb);
-            } else {
-                vcpu.guest_xcr0 = value;
+                // Fault: RIP stays on the XSETBV.
+                return Dispatch::Reenter;
             }
+            vcpu.guest_xcr0 = value;
             if advance_rip(vmcb, vcpu, Some(3)) {
                 Dispatch::Reenter
             } else {
@@ -2443,46 +2577,53 @@ pub fn dispatch_exit_with(
                 Dispatch::Exit(Exit::Unhandled { reason, exit_code })
             }
         }
+        ExitReason::Rdpmc => {
+            // No guest PMU exists, so every counter index
+            // is invalid: #GP(0), RIP on the RDPMC. (With a
+            // PMU this becomes counter emulation; the cap
+            // story stays honest until then.)
+            inject_gp(vmcb);
+            Dispatch::Reenter
+        }
+        ExitReason::Icebp => {
+            // INT1 is a trap: #DB with the saved RIP after
+            // the one-byte instruction. Inject first so a
+            // refused injection (event already pending)
+            // surfaces Unhandled with RIP unmoved instead
+            // of losing the #DB.
+            if inject_event(vmcb, 1, EventType::Exception, None) {
+                let _ = advance_rip(vmcb, vcpu, Some(1));
+                Dispatch::Reenter
+            } else {
+                Dispatch::Exit(Exit::Unhandled { reason, exit_code })
+            }
+        }
         // Nested-off SVM instructions, debug/perf/cache
         // instructions the guest has no business executing:
-        // #UD, exactly as if the feature were absent.
+        // #UD, exactly as if the feature were absent. RIP
+        // stays on the faulting instruction — the #UD
+        // handler's saved RIP is architectural, and
+        // advancing here would make its IRET resume after
+        // an instruction that never executed (and hide the
+        // fault site from the guest).
         ExitReason::Vmrun
         | ExitReason::Vmload
         | ExitReason::Vmsave
         | ExitReason::Stgi
         | ExitReason::Clgi
         | ExitReason::Skinit
+        | ExitReason::InvLpga
+        | ExitReason::Invd
+        | ExitReason::Rdpru
         | ExitReason::ReadDr(_)
         | ExitReason::WriteDr(_)
         | ExitReason::Invlpg
         | ExitReason::Monitor
         | ExitReason::Mwait
+        | ExitReason::MwaitCond
         | ExitReason::Wbinvd => {
             inject_ud(vmcb);
-            // Fixed lengths where the encoding is fixed
-            // (SVM/debug instructions are 0F 01 xx, WBINVD
-            // is 0F 09); DR/INVLPG moves are variable and
-            // need NRIP/decode assists.
-            let fixed_len = match reason {
-                ExitReason::Vmrun
-                | ExitReason::Vmload
-                | ExitReason::Vmsave
-                | ExitReason::Stgi
-                | ExitReason::Clgi
-                | ExitReason::Skinit
-                | ExitReason::Monitor
-                | ExitReason::Mwait => Some(3),
-                ExitReason::Wbinvd => Some(2),
-                _ => None,
-            };
-            if advance_rip(vmcb, vcpu, fixed_len) {
-                Dispatch::Reenter
-            } else {
-                // Without a length we cannot skip; surface it
-                // rather than re-execute forever. The #UD
-                // stays queued for whoever handles this.
-                Dispatch::Exit(Exit::Unhandled { reason, exit_code })
-            }
+            Dispatch::Reenter
         }
         _ => Dispatch::Exit(Exit::Unhandled { reason, exit_code }),
     }
@@ -2618,12 +2759,26 @@ pub mod tests {
         assert_eq!(decode_exit(0x07F), ExitReason::Shutdown);
         assert_eq!(decode_exit(0x081), ExitReason::Vmmcall);
         assert_eq!(decode_exit(0x094), ExitReason::CrWriteTrap(4));
+        assert_eq!(decode_exit(0x06F), ExitReason::Rdpmc);
+        assert_eq!(decode_exit(0x076), ExitReason::Invd);
+        assert_eq!(decode_exit(0x07A), ExitReason::InvLpga);
+        assert_eq!(decode_exit(0x07E), ExitReason::FerrFreeze);
+        assert_eq!(decode_exit(0x088), ExitReason::Icebp);
+        assert_eq!(decode_exit(0x08C), ExitReason::MwaitCond);
+        assert_eq!(decode_exit(0x08E), ExitReason::Rdpru);
         assert_eq!(decode_exit(0x400), ExitReason::Npf);
         assert_eq!(decode_exit(0x403), ExitReason::Vmgexit);
         assert_eq!(decode_exit(u64::MAX), ExitReason::InvalidGuestState);
         // Unassigned codes survive verbatim.
         assert_eq!(decode_exit(0x0A0), ExitReason::Unknown(0x0A0));
         assert_eq!(decode_exit(0x1234), ExitReason::Unknown(0x1234));
+        // Default intercepts: RDPRU/INVLPGB contained,
+        // EFER writes reach MSR dispatch (no trap exit).
+        let w = default_intercepts();
+        assert!(intercept::is_set(&w, intercept::RDPRU));
+        assert!(intercept::is_set(&w, intercept::INVLPGB));
+        assert!(intercept::is_set(&w, intercept::MSR_PROT));
+        assert!(!intercept::is_set(&w, intercept::TRAP_EFER_WRITE));
         assert_eq!(ExitReason::Npf.name(), "npf");
         assert_eq!(ExitReason::InvalidGuestState.name(), "invalid_guest_state");
         TestResult::Pass
@@ -3066,7 +3221,8 @@ pub mod tests {
         let ctl = vmcb.control.int_ctl;
         assert_eq!(ctl & int_ctl::V_IRQ, 0);
 
-        // Nested-off VMRUN injects #UD and skips via NRIP.
+        // Nested-off VMRUN injects #UD with RIP left on the
+        // faulting instruction, NRIP notwithstanding.
         vmcb.control.exit_code = 0x080;
         vmcb.save.rip = 0x7000;
         vmcb.control.next_rip = 0x7003;
@@ -3076,7 +3232,113 @@ pub mod tests {
         );
         let inj = vmcb.control.event_inj;
         assert_eq!(inj & 0xFF, 6);
+        let rip = vmcb.save.rip;
+        assert_eq!(rip, 0x7000, "#UD saved RIP is the fault site");
         vmcb.control.event_inj = 0;
+
+        // Denied MSR #GP likewise leaves RIP on the RDMSR.
+        vmcb.control.exit_code = 0x07C;
+        vmcb.control.exit_info_1 = 0;
+        vmcb.save.rip = 0x7100;
+        vcpu.regs.rcx = 0xC001_0114;
+        assert_eq!(
+            dispatch_exit(&mut vmcb, &mut vcpu, &slot),
+            Dispatch::Reenter
+        );
+        let rip = vmcb.save.rip;
+        assert_eq!(rip, 0x7100);
+        vmcb.control.event_inj = 0;
+
+        // RDPMC with no guest PMU: #GP, RIP unmoved.
+        vmcb.control.exit_code = 0x06F;
+        vmcb.save.rip = 0x7200;
+        assert_eq!(
+            dispatch_exit(&mut vmcb, &mut vcpu, &slot),
+            Dispatch::Reenter
+        );
+        let inj = vmcb.control.event_inj;
+        assert_eq!(inj & 0xFF, 13);
+        let rip = vmcb.save.rip;
+        assert_eq!(rip, 0x7200);
+        vmcb.control.event_inj = 0;
+
+        // ICEBP: #DB trap, saved RIP after the INT1.
+        vmcb.control.exit_code = 0x088;
+        vmcb.save.rip = 0x7300;
+        vmcb.control.next_rip = 0;
+        assert_eq!(
+            dispatch_exit(&mut vmcb, &mut vcpu, &slot),
+            Dispatch::Reenter
+        );
+        let inj = vmcb.control.event_inj;
+        assert_eq!(inj & 0xFF, 1);
+        let rip = vmcb.save.rip;
+        assert_eq!(rip, 0x7301);
+        vmcb.control.event_inj = 0;
+
+        // exit_int_info: an undelivered external interrupt
+        // is reinjected before the IO exit is handled; the
+        // IO instruction re-presents after delivery.
+        vmcb.control.exit_code = 0x07B;
+        vmcb.control.exit_info_1 = (0x3F8 << 16) | (1 << 4);
+        vmcb.control.exit_int_info = 0x41 | (1 << 31);
+        vmcb.control.exit_int_info_err = 0;
+        assert_eq!(
+            dispatch_exit(&mut vmcb, &mut vcpu, &slot),
+            Dispatch::Reenter
+        );
+        let inj = vmcb.control.event_inj;
+        assert_eq!(inj, 0x41 | (1 << 31));
+        let info = vmcb.control.exit_int_info;
+        assert_eq!(info, 0, "record consumed by reinjection");
+        vmcb.control.event_inj = 0;
+        // Same exit with the record clear handles the IO.
+        assert!(matches!(
+            dispatch_exit(&mut vmcb, &mut vcpu, &slot),
+            Dispatch::Exit(Exit::Io(_))
+        ));
+        vcpu.pending_io = None;
+
+        // Undelivered exception keeps its error code.
+        vmcb.control.exit_code = 0x060;
+        vmcb.control.exit_int_info = 14 | (3 << 8) | (1 << 11) | (1 << 31);
+        vmcb.control.exit_int_info_err = 0x6;
+        assert_eq!(
+            dispatch_exit(&mut vmcb, &mut vcpu, &slot),
+            Dispatch::Reenter
+        );
+        let inj = vmcb.control.event_inj;
+        assert_eq!(inj, 14 | (3 << 8) | (1 << 11) | (1 << 31));
+        let err = vmcb.control.event_inj_err;
+        assert_eq!(err, 0x6);
+        vmcb.control.event_inj = 0;
+
+        // Occupied event_inj: neither event is dropped.
+        vmcb.control.exit_int_info = 0x42 | (1 << 31);
+        vmcb.control.event_inj = 0x43 | (1 << 31);
+        assert!(matches!(
+            dispatch_exit(&mut vmcb, &mut vcpu, &slot),
+            Dispatch::Exit(Exit::Unhandled { .. })
+        ));
+        let info = vmcb.control.exit_int_info;
+        assert_eq!(info, 0x42 | (1 << 31));
+        vmcb.control.exit_int_info = 0;
+        vmcb.control.event_inj = 0;
+
+        // NPF classification: fetch/reserved/present faults
+        // outside the slot are never MMIO.
+        vmcb.control.exit_code = 0x400;
+        vmcb.control.exit_info_2 = 0xFED0_0000;
+        for info1 in [0b1_0000u64, 0b1000, 0b0001] {
+            vmcb.control.exit_info_1 = info1;
+            vcpu.state = VcpuState::Ready;
+            assert!(matches!(
+                dispatch_exit(&mut vmcb, &mut vcpu, &slot),
+                Dispatch::Exit(Exit::NpfInMemslot(_))
+            ));
+            assert_eq!(vcpu.state, VcpuState::Faulted);
+        }
+        vcpu.state = VcpuState::Ready;
 
         // HLT halts and advances; wake re-readies; shutdown
         // and invalid state are terminal.
