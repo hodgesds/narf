@@ -29,7 +29,12 @@
 //!
 //! Protocol byte is 0x00 for UAC1 and 0x20 for UAC2; both are
 //! decoded here (the v2 AC/AS descriptor layouts and the v2 clock
-//! entity model live below the v1 decoders).
+//! entity model live below the v1 decoders). UAC3 devices carry
+//! protocol 0x30 (Linux `include/uapi/linux/usb/audio.h`
+//! `UAC_VERSION_3`) with changed class-specific descriptor layouts
+//! and BADD profiles; there is no UAC3 decoder here yet, so a 0x30
+//! (or any other unknown) protocol is refused explicitly instead
+//! of being misparsed with the UAC1 layouts.
 //!
 //! ## Class-specific AC interface descriptor layout (§4.3.2)
 //!
@@ -63,6 +68,21 @@ pub const USB_AUDIO_SUBCLASS_AUDIOSTREAMING: u8 = 0x02;
 pub const USB_AUDIO_SUBCLASS_MIDISTREAMING: u8 = 0x03;
 pub const USB_AUDIO_PROTOCOL_UAC1: u8 = 0x00;
 pub const USB_AUDIO_PROTOCOL_UAC2: u8 = 0x20;
+/// UAC3 protocol byte (Linux `include/uapi/linux/usb/audio.h`
+/// `UAC_VERSION_3`). Recognised only to refuse it honestly: no
+/// UAC3/BADD descriptor decoder exists here yet.
+pub const USB_AUDIO_PROTOCOL_UAC3: u8 = 0x30;
+
+// Isochronous endpoint `bmAttributes` fields (USB 2.0 §9.6.6,
+// endpoint descriptor): bits 3..2 synchronization type
+// (00 none, 01 asynchronous, 10 adaptive, 11 synchronous),
+// bits 5..4 usage type (00 data, 01 feedback, 10 implicit
+// feedback data, 11 reserved).
+pub const EP_SYNC_TYPE_SHIFT: u8 = 2;
+pub const EP_USAGE_TYPE_SHIFT: u8 = 4;
+pub const EP_USAGE_DATA: u8 = 0x00;
+pub const EP_USAGE_FEEDBACK: u8 = 0x01;
+pub const EP_USAGE_IMPLICIT_FEEDBACK_DATA: u8 = 0x02;
 
 // ── Descriptor types ───────────────────────────────────────────────
 
@@ -127,6 +147,10 @@ pub enum UacError {
     /// Device's interface descriptors didn't include an Audio Class
     /// AudioControl interface — not a UAC device.
     NotAudio,
+    /// AudioControl interface protocol byte this driver does not
+    /// decode (UAC3 `0x30`, or any unknown value). Refused rather
+    /// than parsed with another revision's descriptor layouts.
+    UnsupportedProtocol(u8),
     /// SET_CONFIGURATION control transfer failed during bind.
     SetConfigFailed,
 }
@@ -1111,6 +1135,24 @@ pub struct UacAlt {
     /// (CS_ENDPOINT bmAttributes bit 0; assumed true when the
     /// device carries no CS_ENDPOINT descriptor).
     pub ep_freq_control: bool,
+    /// Isochronous synchronization type of the data endpoint
+    /// (`bmAttributes` bits 3..2, USB 2.0 §9.6.6); 0 when the alt
+    /// has no data endpoint.
+    pub ep_sync_type: u8,
+    /// Data endpoint usage is implicit-feedback data
+    /// (`bmAttributes` bits 5..4 == 0b10): this endpoint also
+    /// carries the rate feedback for a paired stream. Recorded
+    /// for the stream-pairing work; the pump does not yet close
+    /// the feedback loop.
+    pub ep_implicit_feedback: bool,
+    /// Explicit feedback endpoint address in this alt
+    /// (`bmAttributes` bits 5..4 == 0b01), 0 when none. Kept
+    /// separate from `ep_addr`: a feedback endpoint is not a
+    /// data endpoint and must never replace it (or be mistaken
+    /// for a capture endpoint). Not yet driven by the pump.
+    pub feedback_ep_addr: u8,
+    /// Explicit feedback endpoint `bInterval`, 0 when none.
+    pub feedback_ep_interval: u8,
 }
 
 impl UacAlt {
@@ -1165,7 +1207,7 @@ impl UacTopology {
     /// every AS interface's alt settings.
     pub fn parse(cfg: &[u8]) -> Result<Self, UacError> {
         // First pass: locate the AC interface + its protocol.
-        let mut version = UacVersion::V1;
+        let mut version = None;
         let mut ac_iface = None;
         let mut i = 0;
         while i + 2 <= cfg.len() {
@@ -1178,17 +1220,22 @@ impl UacTopology {
                     (cfg[i + 2], cfg[i + 3], cfg[i + 5], cfg[i + 6], cfg[i + 7]);
                 if cls == USB_CLASS_AUDIO && sub == USB_AUDIO_SUBCLASS_AUDIOCONTROL {
                     ac_iface = Some(num);
-                    version = if proto == USB_AUDIO_PROTOCOL_UAC2 {
-                        UacVersion::V2
-                    } else {
-                        UacVersion::V1
-                    };
+                    // Only the revisions decoded here bind. UAC3
+                    // (0x30) changed the class-specific layouts
+                    // and any other value is unknown; parsing
+                    // either as UAC1 would fabricate a topology.
+                    version = Some(match proto {
+                        USB_AUDIO_PROTOCOL_UAC1 => UacVersion::V1,
+                        USB_AUDIO_PROTOCOL_UAC2 => UacVersion::V2,
+                        other => return Err(UacError::UnsupportedProtocol(other)),
+                    });
                     break;
                 }
             }
             i += len;
         }
         let ac_iface = ac_iface.ok_or(UacError::NotAudio)?;
+        let version = version.ok_or(UacError::NotAudio)?;
 
         let mut topo = UacTopology {
             version,
@@ -1249,6 +1296,10 @@ impl UacTopology {
                             ep_max_packet: 0,
                             ep_interval: 0,
                             ep_freq_control: true,
+                            ep_sync_type: 0,
+                            ep_implicit_feedback: false,
+                            feedback_ep_addr: 0,
+                            feedback_ep_interval: 0,
                         });
                         cur_stream = Some(idx);
                     } else {
@@ -1269,11 +1320,30 @@ impl UacTopology {
                     if let Some(si) = cur_stream {
                         let attrs = desc[3];
                         if attrs & 0x03 == 0x01 {
-                            // Isochronous.
+                            // Isochronous. Usage type (bits 5..4)
+                            // decides what this endpoint is: an
+                            // explicit feedback endpoint (0b01)
+                            // carries rate feedback only and must
+                            // not clobber the alt's data endpoint
+                            // (descriptor order is not guaranteed);
+                            // reserved usage (0b11) is ignored.
+                            let usage = (attrs >> EP_USAGE_TYPE_SHIFT) & 0x03;
                             let alt = topo.streams[si].alts.last_mut().unwrap();
-                            alt.ep_addr = desc[2];
-                            alt.ep_max_packet = u16::from_le_bytes([desc[4], desc[5]]);
-                            alt.ep_interval = desc[6];
+                            match usage {
+                                EP_USAGE_FEEDBACK => {
+                                    alt.feedback_ep_addr = desc[2];
+                                    alt.feedback_ep_interval = desc[6];
+                                }
+                                EP_USAGE_DATA | EP_USAGE_IMPLICIT_FEEDBACK_DATA => {
+                                    alt.ep_addr = desc[2];
+                                    alt.ep_max_packet = u16::from_le_bytes([desc[4], desc[5]]);
+                                    alt.ep_interval = desc[6];
+                                    alt.ep_sync_type = (attrs >> EP_SYNC_TYPE_SHIFT) & 0x03;
+                                    alt.ep_implicit_feedback =
+                                        usage == EP_USAGE_IMPLICIT_FEEDBACK_DATA;
+                                }
+                                _ => {}
+                            }
                         }
                     }
                 }
@@ -2577,7 +2647,14 @@ pub fn find_audio_streaming_iso_eps(cfg: &[u8]) -> (u8, u8) {
             // ENDPOINT under an AS interface — check iso (xfer type 1).
             let ep_addr = cfg[i + 2];
             let attrs = cfg[i + 3];
-            if attrs & 0x03 == 1 {
+            // Isochronous data endpoints only: an explicit
+            // feedback endpoint (usage 0b01, bits 5..4) is not a
+            // capture endpoint, and reserved usage (0b11) is not
+            // a data endpoint either.
+            let usage = (attrs >> EP_USAGE_TYPE_SHIFT) & 0x03;
+            if attrs & 0x03 == 1
+                && (usage == EP_USAGE_DATA || usage == EP_USAGE_IMPLICIT_FEEDBACK_DATA)
+            {
                 let ep_num = ep_addr & 0x0F;
                 let is_in = ep_addr & 0x80 != 0;
                 let dci = (ep_num * 2) + (if is_in { 1 } else { 0 });
@@ -2894,10 +2971,30 @@ impl PcmRing {
     }
 }
 
-pub static UAC_MATCH: [crate::class_registry::UsbClassMatch; 1] =
-    [crate::class_registry::UsbClassMatch::class_only(
-        USB_CLASS_AUDIO,
-    )];
+/// Class-registry match: AudioControl interfaces of the revisions
+/// decoded here only (protocol 0x00 UAC1 / 0x20 UAC2), mirroring
+/// the shape of Linux `sound/usb/card.c` `usb_audio_ids[]`
+/// `USB_INTERFACE_INFO(USB_CLASS_AUDIO, 1, protocol)` entries
+/// minus UAC3 (0x30), which this driver refuses until a UAC3/BADD
+/// decoder exists. The previous class-only match claimed every
+/// audio-class interface — MIDIStreaming-only devices, UAC3, and
+/// unknown protocols included — while `probe` bound nothing.
+pub static UAC_MATCH: [crate::class_registry::UsbClassMatch; 2] = [
+    crate::class_registry::UsbClassMatch {
+        vendor_id: 0,
+        product_id: 0,
+        class: Some(USB_CLASS_AUDIO),
+        subclass: Some(USB_AUDIO_SUBCLASS_AUDIOCONTROL),
+        protocol: Some(USB_AUDIO_PROTOCOL_UAC1),
+    },
+    crate::class_registry::UsbClassMatch {
+        vendor_id: 0,
+        product_id: 0,
+        class: Some(USB_CLASS_AUDIO),
+        subclass: Some(USB_AUDIO_SUBCLASS_AUDIOCONTROL),
+        protocol: Some(USB_AUDIO_PROTOCOL_UAC2),
+    },
+];
 
 pub fn probe(
     _device: alloc::sync::Arc<crate::device::USBDevice>,
