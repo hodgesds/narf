@@ -1071,7 +1071,8 @@ struct ModuleDriver {
 /// `composition::module_guest_path` (package with `-` → `_` plus
 /// `.ko`); module names grounded in each crate's `narf_driver!`
 /// name (`e1000`, `forcedeth`, `i40e`, `igb`, `igc`, `ixgbe`,
-/// `mlx4`, `aqc1xx`, `realtek`, `rtl8139`, `tg3`, `vmxnet3`, `nvme`);
+/// `mlx4`, `mlx5`, `aqc1xx`, `realtek`, `rtl8139`, `tg3`, `vmxnet3`,
+/// `nvme`);
 /// built-in names grounded in the facade register sites and the
 /// `*_GROUP_NAMES` tables above. A key gains a row here exactly
 /// when it gains a row in `MODULE_CRATES` — never ahead of it.
@@ -1123,6 +1124,12 @@ const MODULE_DRIVERS: &[ModuleDriver] = &[
         stem: "narf_drivers_net_mlx4",
         module_name: "mlx4",
         builtin_names: &["mlx4"],
+    },
+    ModuleDriver {
+        group: "net",
+        stem: "narf_drivers_net_mlx5",
+        module_name: "mlx5",
+        builtin_names: &["mlx5"],
     },
     ModuleDriver {
         group: "net",

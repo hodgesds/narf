@@ -88,6 +88,9 @@ e1000-module-only = ["e1000"]
 rtl8125-module-only = ["realtek", "narf-drivers-net-realtek/rtl8125-module-only"]
 rtl8127-module-only = ["realtek", "narf-drivers-net-realtek/rtl8127-module-only"]
 mlx4-module-only = ["mlx4"]
+# Keep the mlx5 implementation linked but leave its PCI ids unclaimed so an
+# early-loaded mlx5.ko can be the device's sole owner.
+mlx5-module-only = ["mlx5"]
 # Keep the igc implementation linked but leave its PCI ids unclaimed so an
 # early-loaded igc.ko can be the device's sole owner.
 igc-module-only = ["igc"]

@@ -156,7 +156,7 @@ pub const STORAGE_KEYS: &[&str] = &[
 /// brings the device up (BAR/DMA, rings, netif/block publish)
 /// instead of returning `-ENOSYS`.
 ///
-/// Valid `"m"` keys (13 of 26):
+/// Valid `"m"` keys (14 of 26):
 /// * net `aqc1xx` — full Linux-ported Atlantic driver over the
 ///   module backend (`aq_pci_probe`, rings, 1 ms poller).
 /// * net `e1000` — the reference copy-mode datapath (753-line
@@ -175,6 +175,10 @@ pub const STORAGE_KEYS: &[&str] = &[
 ///   stay built-in only.
 /// * net `mlx4` — ConnectX-3 bring-up over the KABI
 ///   (`Mlx4Eth::bring_up`, `network::publish`).
+/// * net `mlx5` — ConnectX-4/4 Lx/5/5 Ex/6/6 Dx PF bring-up over the
+///   KABI in Linux `mlx5_core`/`mlx5e` order (command queue, firmware
+///   pages, one polled channel, NIC RX steering, budgeted poller,
+///   `network::publish`).
 /// * net `realtek` — RTL8125 bring-up (`RtlNic::bring_up`, MSI-X,
 ///   `network::publish`).
 /// * net `rtl8139` — RTL8139 bring-up over the KABI (64K RX ring
@@ -188,8 +192,8 @@ pub const STORAGE_KEYS: &[&str] = &[
 ///   one TX/RX queue pair, MSI-X or polled, `network::publish`).
 /// * storage `nvme` — polled NVMe host, publishes namespaces.
 ///
-/// NOT valid `"m"` (13 keys): every other net key (`atheros`,
-/// `bnxt`, `cxgb4`, `enic`, `genet`, `mlx5`) and every
+/// NOT valid `"m"` (12 keys): every other net key (`atheros`,
+/// `bnxt`, `cxgb4`, `enic`, `genet`) and every
 /// storage-facade
 /// key (`ahci`, `megaraid`, `mpt3sas`, `rtsx`, `sdhci`,
 /// `smartpqi`, `vmd`). `genet` has no module build at all
@@ -214,6 +218,7 @@ pub const MODULE_CRATES: &[(&str, &str, &str)] = &[
     ("net", "igc", "narf-drivers-net-igc"),
     ("net", "ixgbe", "narf-drivers-net-ixgbe"),
     ("net", "mlx4", "narf-drivers-net-mlx4"),
+    ("net", "mlx5", "narf-drivers-net-mlx5"),
     ("net", "realtek", "narf-drivers-net-realtek"),
     ("net", "rtl8139", "narf-drivers-net-rtl8139"),
     ("net", "tg3", "narf-drivers-net-tg3"),
@@ -1499,7 +1504,7 @@ mod tests {
             stage.contains(r#"dest="assets/$stem-$arch.ko""#),
             "staging step must name assets <stem>-<arch>.ko: {stage}"
         );
-        for check in ["x86_64) want=28", "aarch64) want=28", "-eq 56"] {
+        for check in ["x86_64) want=28", "aarch64) want=29", "-eq 57"] {
             assert!(
                 stage.contains(check),
                 "staging step must check {check}: {stage}"

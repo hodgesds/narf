@@ -103,10 +103,10 @@ a `CONTROLLERS` vec (never shrunk, so cookies stay stable across
 detaches), exposes indexed `controller(index)` /
 `with_controller(index, f)` / `instance_count()` accessors, and
 refuses a second probe of the same live PCI address while binding a
-second function as a new instance. (mlx5, also #1631, keeps its
-controllers in the same `CONTROLLERS` vec but publishes no iface
-yet — its TX/RX datapath is still a stub — so it has no cookie send
-path.) The iface
+second function as a new instance. (The built-in mlx5, also #1631,
+keeps its controllers in the same `CONTROLLERS` vec but publishes no
+iface yet — its TX/RX datapath is still a stub — so it has no cookie
+send path; the mlx5 module publishes through the module platform.) The iface
 registration allocates a dynamic `eth%d` name from the central allocator;
 hardcoded frame-ring names (`eth3`, `eth4`, per-chip labels) survive only as
 pre-publication fallbacks. VMXNET3's `controller(index)` and `instance_count()`
@@ -1212,6 +1212,34 @@ signatures. Unload halts the chip, releases INTx and clears bus
 mastering; DMA buffers are released only when the DMA engines and bus
 mastering read back off. Offloads, jumbo frames, MSI, tagged status and
 power management are not covered. Host KABI-model coverage is
+`src/module_tests.rs`; the `modules/e2e/wired` kernel smoke loads the
+real `.ko`, checks its match rows and probe rejection, and unloads it.
+
+### Wired module bring-up (mlx5)
+
+`narf-drivers-net-mlx5` exposes `register() -> i32` and, under
+`--no-default-features --features module`, compiles `src/engine.rs`,
+`src/engine/ifc.rs` and `src/module_probe.rs` over
+`drivers/net/module_platform.rs`; the built-in `mlx5.rs` path is
+unchanged. The facade feature `mlx5-module-only` suppresses the built-in
+PCI registration. The module claims the six ConnectX-4, 4 Lx, 5, 5 Ex, 6
+and 6 Dx physical-function ids of Linux `mlx5_core_pci_table` and follows
+`mlx5_function_enable`, `mlx5_function_open`, `mlx5_load` and `mlx5e`:
+command queue (entry 0 for regular commands, the last entry for
+MANAGE_PAGES), ENABLE_HCA, ISSI 1, boot and init firmware pages,
+`handle_hca_cap`, INIT_HCA, SET_DRIVER_VERSION when the capability
+allows it, UAR, one polled async EQ (including page requests), PD,
+transport domain, PA mkey, TIS, PAOS down, PMTU, one TX/RX channel, a
+direct TIR and a NIC RX flow table that accepts own unicast, broadcast
+and multicast, then PAOS up. Firmware page requests are answered from
+the budgeted poller and from the wait of any outstanding command; TX
+recovery after an error completion (QUERY_SQ, then ERR→RST→RDY only
+for an SQ in ERR) and the 1 s carrier sample run from the poller. Commands have a 60 s deadline inside a 300 s
+bring-up budget; a timeout is terminal and its mailboxes stay pinned,
+and all device-visible memory stays pinned on every exit. Offloads, RSS,
+interrupts, VFs and unload of a bound device are not covered. Details,
+the Linux sources followed and the validation limits are in
+[`mlx5.md`](./mlx5.md) §10. Host KABI-model coverage is
 `src/module_tests.rs`; the `modules/e2e/wired` kernel smoke loads the
 real `.ko`, checks its match rows and probe rejection, and unloads it.
 
