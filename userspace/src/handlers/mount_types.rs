@@ -19,6 +19,7 @@ pub(crate) fn register_mount_types() {
         narf_drivers_fs_exfat::register_fstypes();
         narf_drivers_fs_minix::register_fstypes();
         narf_drivers_fs_jffs2::register_fstypes();
+        narf_drivers_fs_ubifs::register_fstypes();
         narf_drivers_fs_iso9660::register_fstypes();
         narf_drivers_fs_udf::register_fstypes();
         #[cfg(target_arch = "x86_64")]

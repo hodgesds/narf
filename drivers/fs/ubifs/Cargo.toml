@@ -1,0 +1,25 @@
+[package]
+name = "narf-drivers-fs-ubifs"
+description = "Linux-compatible UBIFS flash filesystem on UBI volumes (read-only)."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[lib]
+name = "narf_drivers_fs_ubifs"
+path = "src/lib.rs"
+
+[dependencies]
+miniz_oxide = { version = "0.8", default-features = false, features = ["with-alloc"] }
+narf-block = { path = "../../../block" }
+narf-drivers-storage-mtd = { path = "../../storage/mtd" }
+narf-filesystem = { path = "../../../filesystem" }
+narf-kernel-test = { path = "../../../verification/kernel-test" }
+narf-lib = { path = "../../../lib" }
+narf-time = { path = "../../../time" }
+ruzstd = { version = "0.8", default-features = false }
+
+[lints]
+workspace = true

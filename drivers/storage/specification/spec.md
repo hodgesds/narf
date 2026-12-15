@@ -280,6 +280,16 @@ All driver code is derived strictly from the references below.
   any offset, with `jffs2_reserve_space()`'s reserves and garbage
   collection on demand; NAND mounts read-only. See
   `drivers/fs/jffs2/specification/spec.md`.
+- **UBIFS on UBI** (`drivers/fs/ubifs`): `mount -t ubifs -o ro` over a
+  UBI volume (`ubiX_Y`, `ubiY`, `ubiX:NAME`, `ubi:NAME`, with `!` for
+  `:` and an optional `/dev/` prefix), a read-only port of Linux
+  `fs/ubifs`. A mount reads the superblock and master node (recovering
+  a torn master write), loads the whole index, replays the journal and,
+  after an unclean unmount, drops the torn tail of the last buds,
+  deletes unlinked orphans and fixes file sizes in memory, as Linux does
+  on a read-only mount. LZO, zlib and zstd data; authenticated and
+  encrypted images are refused. A read-write mount is `EROFS`. See
+  `drivers/fs/ubifs/specification/spec.md`.
 - **AHCI** (`ahci`): binds `8086:2922` / `8086:3a22` by ID and every
   `01:06:01` controller by class (Linux's generic `ahci_pci_tbl` entry; e.g.
   AMD 600-series `1022:43f6`, which Linux drives as `board_ahci` with no
@@ -428,6 +438,6 @@ All driver code is derived strictly from the references below.
   uniform erase, raw NAND beyond 8-bit large-page single-target chips
   with Hamming or no ECC, software BCH ECC, the on-flash BBT,
   SLC-on-MLC emulation, UBI fastmap, character devices and
-  `ubiblock`, UBIFS, other partition parsers (RedBoot, AFS, TRX,
+  `ubiblock`, UBIFS writes, other partition parsers (RedBoot, AFS, TRX,
   ...)
   and the NVMEM provider. Each comes as its own change.
