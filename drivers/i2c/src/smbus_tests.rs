@@ -770,3 +770,22 @@ fn smoke_client_registry_validates_addresses() -> TestResult {
     TestResult::Pass
 }
 kernel_test_in!("drivers-i2c", smoke_client_registry_validates_addresses);
+
+fn smoke_i801_plan_write_word_data() -> TestResult {
+    // #3828 (ADL-P SMBus 8086:51a3): Write Word Data is the
+    // Write[cmd, lo, hi] shape smbus::emulate builds; the i801 host
+    // must program WORD_DATA with the word little-endian in
+    // DAT0/DAT1 (Linux i801_access), not refuse it.
+    use crate::i801::plan_write;
+    // I801_BYTE_DATA = 0x08, I801_WORD_DATA = 0x0c (SMBHSTCNT size).
+    if plan_write(&[0x10]) != Some((0x10, None, None, 0x08))
+        || plan_write(&[0x10, 0xab]) != Some((0x10, Some(0xab), None, 0x08))
+        || plan_write(&[0x10, 0x34, 0x12]) != Some((0x10, Some(0x34), Some(0x12), 0x0c))
+        || plan_write(&[]).is_some()
+        || plan_write(&[1, 2, 3, 4]).is_some()
+    {
+        return TestResult::Fail("i801 write planning drifted");
+    }
+    TestResult::Pass
+}
+kernel_test_in!("drivers-i2c", smoke_i801_plan_write_word_data);

@@ -117,6 +117,22 @@ const I801_WORD_DATA: u8 = 0x0C;
 
 const TRANSFER_TIMEOUT_POLLS: u32 = 100_000;
 
+/// Register programming for a single-op write, as Linux
+/// `i801_access` lays it out: `(SMBHSTCMD, SMBHSTDAT0, SMBHSTDAT1,
+/// SMBHSTCNT size field)`, `None` for a length with no SMBus
+/// protocol. One byte is Send Byte (the byte is the command);
+/// two is Write Byte Data; three is Write Word Data, the word
+/// little-endian in DAT0/DAT1 — the shape `smbus::emulate` builds
+/// for `WriteWordData`, which this host previously refused.
+pub(crate) fn plan_write(data: &[u8]) -> Option<(u8, Option<u8>, Option<u8>, u8)> {
+    match data {
+        [cmd] => Some((*cmd, None, None, I801_BYTE_DATA)),
+        [cmd, value] => Some((*cmd, Some(*value), None, I801_BYTE_DATA)),
+        [cmd, lo, hi] => Some((*cmd, Some(*lo), Some(*hi), I801_WORD_DATA)),
+        _ => None,
+    }
+}
+
 #[derive(Debug)]
 pub struct I801Smbus {
     name: String,
@@ -207,11 +223,13 @@ impl I801Smbus {
 impl I2cBus for I801Smbus {
     /// The SMBus sizes `transfer` maps onto host transactions: receive
     /// byte (`Read[1]`), byte-data read/write (`Write[1]+Read[1]`,
-    /// `Write[2]`) and word-data read (`Write[1]+Read[2]`). Not raw
-    /// I2C: this host runs SMBus protocols only.
+    /// `Write[2]`) and word-data read/write (`Write[1]+Read[2]`,
+    /// `Write[3]`). Not raw I2C: this host runs SMBus protocols only.
+    /// Quick and block sizes remain unimplemented (Linux `i801`
+    /// runs both, block via the block buffer / E32B).
     fn functionality(&self) -> crate::smbus::I2cFunc {
         use crate::smbus::I2cFunc;
-        I2cFunc::SMBUS_READ_BYTE | I2cFunc::SMBUS_BYTE_DATA | I2cFunc::SMBUS_READ_WORD_DATA
+        I2cFunc::SMBUS_READ_BYTE | I2cFunc::SMBUS_BYTE_DATA | I2cFunc::SMBUS_WORD_DATA
     }
 
     async fn transfer(&self, addr: u8, ops: &mut [I2cOp<'_>]) -> Result<(), I2cError> {
@@ -236,25 +254,22 @@ impl I2cBus for I801Smbus {
         if ops.len() == 1 {
             match &mut ops[0] {
                 I2cOp::Write(data) => {
-                    if data.len() == 1 {
-                        // Byte Write
-                        // SAFETY: MMIO access is valid
-                        unsafe {
-                            self.write8(SMBHSTADD, addr << 1);
-                            self.write8(SMBHSTCMD, data[0]);
-                            self.write8(SMBHSTCNT, I801_BYTE_DATA | SMBHSTCNT_START);
-                        }
-                    } else if data.len() == 2 {
-                        // Word Write (assume first byte is command, second is data)
-                        // SAFETY: MMIO access is valid
-                        unsafe {
-                            self.write8(SMBHSTADD, addr << 1);
-                            self.write8(SMBHSTCMD, data[0]);
-                            self.write8(SMBHSTDAT0, data[1]);
-                            self.write8(SMBHSTCNT, I801_BYTE_DATA | SMBHSTCNT_START);
-                        }
-                    } else {
+                    // Send Byte / Write Byte Data / Write Word Data
+                    // (see `plan_write`).
+                    let Some((cmd, dat0, dat1, size)) = plan_write(data) else {
                         return Err(I2cError::BadHardware);
+                    };
+                    // SAFETY: MMIO access is valid
+                    unsafe {
+                        self.write8(SMBHSTADD, addr << 1);
+                        self.write8(SMBHSTCMD, cmd);
+                        if let Some(value) = dat0 {
+                            self.write8(SMBHSTDAT0, value);
+                        }
+                        if let Some(value) = dat1 {
+                            self.write8(SMBHSTDAT1, value);
+                        }
+                        self.write8(SMBHSTCNT, size | SMBHSTCNT_START);
                     }
                 }
                 I2cOp::Read(buf) => {
