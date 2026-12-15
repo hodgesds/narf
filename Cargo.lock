@@ -2782,6 +2782,7 @@ dependencies = [
  "narf-drivers-video",
  "narf-filesystem",
  "narf-firmware",
+ "narf-firmware-fdt",
  "narf-hid",
  "narf-init",
  "narf-input",

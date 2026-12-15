@@ -33,6 +33,7 @@ async-trait       = "0.1"
 narf-block        = { path = "../../block" }
 narf-net          = { path = "../../net" }
 narf-firmware     = { path = "../../firmware" }
+narf-firmware-fdt = { path = "../../firmware/fdt" }
 narf-drivers-video = { path = "../video" }
 narf-drivers-fingerprint = { path = "../fingerprint" }
 narf-drivers-sound = { path = "../sound" }
