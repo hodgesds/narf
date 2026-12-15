@@ -876,3 +876,42 @@ fn mt76_mlo_basic_mle_ap_mld_mac() -> TestResult {
     TestResult::Pass
 }
 kernel_test_in!("drivers/wireless/mt7921/mlo", mt76_mlo_basic_mle_ap_mld_mac);
+
+fn mt76_mlo_eht_operation_disabled_subchannel() -> TestResult {
+    // No information field: params 0 + Basic MCS/NSS, no puncturing.
+    let plain = [255, 6, 106, 0x00, 0x11, 0x11, 0x11, 0x11];
+    match parse_eht_operation(&plain) {
+        Some(op) if op.channel_width.is_none() && op.disabled_subchannel_bitmap == 0 => {}
+        _ => return TestResult::Fail("plain EHT Operation parse wrong"),
+    }
+    // Info + bitmap present: width 2 (80 MHz), ccfs0 42, ccfs1 0,
+    // disabled subchannels 0x0005 (20 MHz subchannels 0 and 2).
+    let punctured = [
+        0, 4, b't', b'e', b's', b't', // SSID first: walker must skip it
+        255, 11, 106, 0x03, 0x11, 0x11, 0x11, 0x11, 0x02, 42, 0, 0x05, 0x00,
+    ];
+    match parse_eht_operation(&punctured) {
+        Some(op)
+            if op.channel_width == Some(2)
+                && op.ccfs0 == Some(42)
+                && op.ccfs1 == Some(0)
+                && op.disabled_subchannel_bitmap == 0x0005 => {}
+        _ => return TestResult::Fail("punctured EHT Operation parse wrong"),
+    }
+    // Bitmap-present without info-present is malformed.
+    let bad = [255, 6, 106, 0x02, 0x11, 0x11, 0x11, 0x11];
+    if parse_eht_operation(&bad).is_some() {
+        return TestResult::Fail("bitmap without info accepted");
+    }
+    // Truncated bitmap / absent element.
+    if parse_eht_operation(&punctured[..punctured.len() - 1]).is_some()
+        || parse_eht_operation(&[]).is_some()
+    {
+        return TestResult::Fail("truncated/absent EHT Operation accepted");
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "drivers/wireless/mt7921/mlo",
+    mt76_mlo_eht_operation_disabled_subchannel
+);
