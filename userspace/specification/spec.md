@@ -28,9 +28,12 @@ applications above NARF.
 A pending interruptible DRM ioctl can arm a completion future against the
 stackful caller's waker before parking. The syscall releases the registration
 after wake, timeout or interruption and rechecks the original request.
-A polled sync_file with a native fence shares one completion watch among its
-poll and epoll registrations. It becomes readable after every leaf has
-terminated. Time-based and uninstrumented fences retain bounded deadline checks.
+A polled sync_file with a pending leaf shares one completion watch among its
+poll and epoll registrations (`sync_file_poll`'s one fence callback), and
+publishes no re-poll deadline. It becomes readable after every leaf has
+terminated. The watch waits for a time-based leaf with a timer at its signal
+time, and for a device leaf with its completion hint, rechecking every 1 ms
+(the only wake for a fence without a hint).
 
 #### Shared L3 cache allocation
 

@@ -332,3 +332,129 @@ kernel_test_in!(
     "syscall_abi/sync-file-info",
     smoke_sync_file_info_reports_signal_times_like_sync_fill_fence_info
 );
+
+/// Run executor rounds and due timers, as a parked poller's CPU does, until
+/// `done`; give up after a second.
+fn run_until(mut done: impl FnMut() -> bool) -> bool {
+    narf_scheduler::responsive_spin_until(
+        || {
+            narf_scheduler::poll_one_round_nested();
+            let _ = narf_time::hrtimer::hrtimer_run_softirq();
+            done()
+        },
+        narf_time::Deadline::after_ns(1_000_000_000),
+    )
+}
+
+#[derive(Default)]
+struct WakeCount(core::sync::atomic::AtomicUsize);
+impl alloc::task::Wake for WakeCount {
+    fn wake(self: Arc<Self>) {
+        self.0.fetch_add(1, Ordering::SeqCst);
+    }
+    fn wake_by_ref(self: &Arc<Self>) {
+        self.0.fetch_add(1, Ordering::SeqCst);
+    }
+}
+
+const POLLER: u64 = 0x5F11_E000;
+
+/// `sync_file_poll` on an atomic commit's out-fence: the poller parks on
+/// the file (no re-poll deadline) and the fence's completion — at its
+/// vblank — wakes it, readable.
+fn sync_file_poll_wakes_when_its_vblank_fence_signals() -> TestResult {
+    use narf_filesystem::{FileOps, POLL_IN};
+    let at = narf_time::wall::monotonic_ns() + 2_000_000;
+    let file = DrmSyncFile::vblank(at);
+    let count = Arc::new(WakeCount::default());
+    let waker = core::task::Waker::from(count.clone());
+    if !matches!(
+        file.arm_readiness(POLLER, POLL_IN, &waker),
+        Some(core::task::Poll::Pending)
+    ) {
+        file.disarm_readiness(POLLER);
+        return TestResult::Fail("pending out-fence poll did not park on the file");
+    }
+    let woke = run_until(|| count.0.load(Ordering::SeqCst) != 0);
+    let now = narf_time::wall::monotonic_ns();
+    file.disarm_readiness(POLLER);
+    if !woke {
+        return TestResult::Fail("out-fence signal did not wake the poller");
+    }
+    if now < at || file.poll_readiness() != POLL_IN {
+        return TestResult::Fail("poller woken before the out-fence signalled");
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "drivers/gpu/drm-sync",
+    sync_file_poll_wakes_when_its_vblank_fence_signals
+);
+
+/// A device fence whose completion hint is its interrupt.
+struct HintedFence {
+    done: core::sync::atomic::AtomicBool,
+    irq: narf_lib::readiness::Readiness,
+}
+impl DrmFence for HintedFence {
+    fn is_signalled(&self) -> bool {
+        self.done.load(Ordering::Acquire)
+    }
+    fn wait(&self, _: u64) -> bool {
+        self.is_signalled()
+    }
+    fn completion_hint(
+        self: Arc<Self>,
+        _deadline_ns: u64,
+    ) -> Option<narf_filesystem::FsFuture<'static, bool>> {
+        Some(alloc::boxed::Box::pin(core::future::poll_fn(move |cx| {
+            self.irq
+                .arm(POLLER + 1, narf_filesystem::POLL_IN, cx.waker())
+                .map(|_| Ok(true))
+        })))
+    }
+}
+
+/// `sync_file_poll` → `dma_fence_add_callback` on a device fence: another
+/// task signalling the fence (its interrupt) wakes the parked poller.
+fn sync_file_poll_wakes_when_another_task_signals_its_device_fence() -> TestResult {
+    use narf_filesystem::{FileOps, POLL_IN};
+    let fence = Arc::new(HintedFence {
+        done: core::sync::atomic::AtomicBool::new(false),
+        irq: narf_lib::readiness::Readiness::new(0),
+    });
+    let file = DrmSyncFile::device(fence.clone());
+    let count = Arc::new(WakeCount::default());
+    let waker = core::task::Waker::from(count.clone());
+    if !matches!(
+        file.arm_readiness(POLLER, POLL_IN, &waker),
+        Some(core::task::Poll::Pending)
+    ) {
+        file.disarm_readiness(POLLER);
+        return TestResult::Fail("pending device-fence poll did not park on the file");
+    }
+    // Let the completion watch start and wait on the fence.
+    let _ = narf_scheduler::poll_one_round_nested();
+    if count.0.load(Ordering::SeqCst) != 0 {
+        file.disarm_readiness(POLLER);
+        return TestResult::Fail("poller woken before its fence signalled");
+    }
+    let signaller = fence.clone();
+    narf_scheduler::spawn(async move {
+        signaller.done.store(true, Ordering::Release);
+        signaller.irq.set(POLL_IN, 0);
+    });
+    let woke = run_until(|| count.0.load(Ordering::SeqCst) != 0);
+    file.disarm_readiness(POLLER);
+    if !woke {
+        return TestResult::Fail("device fence signal did not wake the poller");
+    }
+    if file.poll_readiness() != POLL_IN {
+        return TestResult::Fail("woken poller finds the file unreadable");
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "drivers/gpu/drm-sync",
+    sync_file_poll_wakes_when_another_task_signals_its_device_fence
+);
