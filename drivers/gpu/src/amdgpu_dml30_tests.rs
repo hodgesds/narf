@@ -738,7 +738,8 @@ fn dml30_watermark_sets_a_to_d_follow_dcn30_fpu() -> TestResult {
         (1536, 38),
         (1600, 38),
         (7296, 38),
-        (7840, 9),
+        // The margin comparison is strict: 7840 + 160 is not above 8000.
+        (7840, 38),
         (7841, 9),
         (8000, 9),
         (9841, 8),

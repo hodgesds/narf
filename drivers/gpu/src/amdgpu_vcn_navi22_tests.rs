@@ -3093,7 +3093,13 @@ fn jpeg3_idle_gates_and_begin_use_ungates() -> TestResult {
     // (The model records client frames instead of running them.)
     e.hw.io.stalled[6] = true;
     let client = media_client(&pool);
-    let (vm, user) = client_job();
+    let (vm, _) = client_job();
+    // One JPEG IB whose validated copy is its four dwords.
+    let user = [Ib {
+        va: 0x7000_0030_0000,
+        dwords: 4,
+        flags: 0,
+    }];
     let copied = alloc::vec![0x6000_0000, 0, 0x4000, 7];
     if e.submit_client(
         &client,

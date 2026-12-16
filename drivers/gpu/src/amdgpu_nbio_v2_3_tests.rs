@@ -67,9 +67,17 @@ fn nbio_v2_3_program_aspm_follows_linux() -> TestResult {
         {
             return TestResult::Fail("program_aspm final register values");
         }
+        // nbio_v2_3_program_ltr stores 0x75EB, then clears
+        // LTR_PRIV_MSG_DIS_IN_PM_NON_D0 (0x4000) from it.
         let ltr_en = m.get(false, DEVICE_CNTL2) & 0x400 != 0;
-        let ltr_written = m.writes.iter().any(|w| w.1 == TX_LTR_CNTL && !w.0);
-        if ltr_en != ltr || ltr_written != ltr || (ltr && m.get(false, TX_LTR_CNTL) != 0x75eb) {
+        let ltr_writes: Vec<u32> = m
+            .writes
+            .iter()
+            .filter(|w| !w.0 && w.1 == TX_LTR_CNTL)
+            .map(|w| w.2)
+            .collect();
+        let expected: &[u32] = if ltr { &[0x75eb, 0x35eb] } else { &[] };
+        if ltr_en != ltr || ltr_writes != expected {
             return TestResult::Fail("program_ltr only on an LTR path");
         }
         // LC_CNTL: PMI_TO_L1_DIS set before the strap timers, then cleared
