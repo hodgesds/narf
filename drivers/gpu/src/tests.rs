@@ -247,6 +247,34 @@ fn smoke_amdgpu_pci_matches_registered() -> TestResult {
             return TestResult::Fail("missing RDNA4 PCI match");
         }
     }
+    // The shared identity table the loadable registration walks
+    // (`amdgpu_pci_ids::pci_matches`) is exactly the exact-match set
+    // registered above: no duplicates, no Navi31 USB function, and
+    // its RDNA4 list pinned to `KNOWN_DEVICES`.
+    {
+        use crate::amdgpu::pci_ids;
+        let matches: alloc::vec::Vec<u16> = pci_ids::pci_matches().collect();
+        if matches.len() != 70 {
+            return TestResult::Fail("amdgpu pci_matches count drifted");
+        }
+        for (index, did) in matches.iter().enumerate() {
+            if *did == amdgpu::NAVI31_USB || matches[index + 1..].contains(did) {
+                return TestResult::Fail("amdgpu pci_matches duplicate or USB function");
+            }
+            if !regs.iter().any(|m| {
+                matches!(m.kind, MatchKind::VendorDevice { vendor: 0x1002, device } if device == *did)
+            }) {
+                return TestResult::Fail("pci_matches row not registered built-in");
+            }
+        }
+        if pci_ids::RDNA4_KNOWN_DIDS.len() != crate::amdgpu_rdna4::KNOWN_DEVICES.len()
+            || crate::amdgpu_rdna4::KNOWN_DEVICES
+                .iter()
+                .any(|known| !pci_ids::RDNA4_KNOWN_DIDS.contains(&known.did))
+        {
+            return TestResult::Fail("RDNA4_KNOWN_DIDS drifted from KNOWN_DEVICES");
+        }
+    }
     let class_match = regs.iter().any(|m| {
         matches!(
             m.kind,

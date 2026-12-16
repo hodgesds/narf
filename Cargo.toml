@@ -106,6 +106,7 @@ members = [
     "drivers/gpio",
     "drivers/i3c",
     "drivers/gpu",
+    "drivers/gpu/amdgpu",
     "drivers/gpu/intel",
     "drivers/gpu/nvidia",
     "drivers/psp",

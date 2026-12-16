@@ -39,19 +39,20 @@ narf_driver! {
         description: "Bochs/QEMU display controller",
         target_domain: "graphics",
     },
-    register: do_register,
+    register: do_register => i32,
 }
 
 #[cfg(feature = "builtin")]
-fn do_register() {
+fn do_register() -> i32 {
     // bochs-display is an x86_64 q35 device.
     #[cfg(target_arch = "x86_64")]
     bochs::register_pci_driver();
+    0
 }
 
 #[cfg(feature = "module")]
-fn do_register() {
-    module_probe::register();
+fn do_register() -> i32 {
+    module_probe::register()
 }
 
 /// Stage::Subsys initcalls for this driver crate.

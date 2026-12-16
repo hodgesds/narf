@@ -376,6 +376,25 @@ jobs:
       # `build-module` is crate-agnostic (it reads the allowed set from
       # `modules/src/kabi.rs` at build time), so no xtask change is needed
       # to cover them.
+      # The GPU/display dual-build crates (#1027): amdgpu and intel
+      # registration wrappers over the facade identity tables, nvidia,
+      # and bochs-display. Registration-only today (the GPU datapath
+      # ABI does not exist yet), but building the .ko here is the
+      # E0433 guard: a builtin-only reference leaking into the module
+      # configuration fails this job instead of shipping silently.
+      - name: Build GPU/display crates as .ko
+        run: |
+          set -euo pipefail
+          for pkg in \
+            narf-drivers-gpu-amdgpu \
+            narf-drivers-gpu-intel \
+            narf-drivers-nvidia \
+            narf-graphics-driver; do
+            echo "=== build-module $pkg (${{ matrix.arch }}) ==="
+            cargo narf build build-module --arch=${{ matrix.arch }} \
+              --package "$pkg" --no-default-features --features module
+          done
+
       - name: Build net/usb/video/storage crates as .ko
         run: |
           set -euo pipefail

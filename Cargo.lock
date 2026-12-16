@@ -1696,6 +1696,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "narf-drivers-gpu-amdgpu"
+version = "7.0.0"
+dependencies = [
+ "narf-driver-macros",
+ "narf-drivers-gpu",
+]
+
+[[package]]
 name = "narf-drivers-gpu-intel"
 version = "7.0.0"
 dependencies = [

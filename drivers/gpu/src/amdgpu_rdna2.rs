@@ -178,10 +178,7 @@ macro_rules! firmware {
 
 pub const NAVI21: Profile = Profile {
     asic: "navi21",
-    pci_ids: &[
-        0x73a0, 0x73a1, 0x73a2, 0x73a3, 0x73a5, 0x73a8, 0x73a9, 0x73ab, 0x73ac, 0x73ad, 0x73ae,
-        0x73af, 0x73bf,
-    ],
+    pci_ids: crate::amdgpu::pci_ids::RDNA2_NAVI21_IDS,
     firmware: firmware!("sienna_cichlid"),
     gc_version: (10, 3, 0),
     psp_version: (11, 0, 7),
@@ -192,9 +189,7 @@ pub const NAVI21: Profile = Profile {
 
 pub const NAVI22: Profile = Profile {
     asic: "navi22",
-    pci_ids: &[
-        0x73c0, 0x73c1, 0x73c3, 0x73da, 0x73db, 0x73dc, 0x73dd, 0x73de, 0x73df,
-    ],
+    pci_ids: crate::amdgpu::pci_ids::RDNA2_NAVI22_IDS,
     firmware: firmware!("navy_flounder"),
     gc_version: (10, 3, 2),
     psp_version: (11, 0, 11),
@@ -205,10 +200,7 @@ pub const NAVI22: Profile = Profile {
 
 pub const NAVI23: Profile = Profile {
     asic: "navi23",
-    pci_ids: &[
-        0x73e0, 0x73e1, 0x73e2, 0x73e3, 0x73e8, 0x73e9, 0x73ea, 0x73eb, 0x73ec, 0x73ed, 0x73ef,
-        0x73ff,
-    ],
+    pci_ids: crate::amdgpu::pci_ids::RDNA2_NAVI23_IDS,
     firmware: firmware!("dimgrey_cavefish"),
     gc_version: (10, 3, 4),
     psp_version: (11, 0, 12),
@@ -219,7 +211,7 @@ pub const NAVI23: Profile = Profile {
 
 pub const NAVI24: Profile = Profile {
     asic: "navi24",
-    pci_ids: &[0x7420, 0x7421, 0x7422, 0x7423, 0x7424, 0x743f],
+    pci_ids: crate::amdgpu::pci_ids::RDNA2_NAVI24_IDS,
     firmware: firmware!("beige_goby"),
     gc_version: (10, 3, 5),
     psp_version: (11, 0, 13),
