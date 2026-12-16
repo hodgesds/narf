@@ -391,3 +391,55 @@ fn smoke_x86_chacha_library_matches_portable() -> TestResult {
     TestResult::Pass
 }
 kernel_test_in!("crypto/x86", smoke_x86_chacha_library_matches_portable);
+
+/// The PCLMULQDQ / VPCLMULQDQ CRC folds against the table code, and the
+/// CRC drivers (once the generic `crc32` / `crc32c` names exist) against
+/// the generic ones.
+fn smoke_x86_crc_folding() -> TestResult {
+    use super::crc::{crc_table, crc_update, supported, verified, CrcIsa, CrcPoly};
+    let c = caps();
+    if !c.pclmul {
+        return TestResult::Skip("no PCLMULQDQ");
+    }
+    kt_assert!(verified());
+    for isa in [CrcIsa::Pclmul, CrcIsa::Vpclmul] {
+        if !supported(isa) {
+            continue;
+        }
+        for poly in [CrcPoly::Ieee, CrcPoly::Castagnoli] {
+            for &n in LENS.iter().chain(&[80, 271, 300, 383, 12345]) {
+                let m = pattern(n, 0x11);
+                for seed in [0u32, !0, 0x0BAD_F00D] {
+                    if crc_update(poly, isa, seed, &m) != Some(crc_table(poly, seed, &m)) {
+                        return fail(format!("{poly:?} {isa:?} differs at {n} bytes"));
+                    }
+                }
+            }
+        }
+    }
+    // CRC-32C through the library (SSE4.2, three streams) agrees too.
+    for &n in LENS {
+        let m = pattern(n, 0x22);
+        if narf_lib::crc32c::crc32c(!0, &m) != crc_table(CrcPoly::Castagnoli, !0, &m) {
+            return fail(format!("narf_lib::crc32c differs at {n} bytes"));
+        }
+    }
+    for (name, drivers) in [
+        ("crc32", &["crc32-pclmul", "crc32-vpclmul"][..]),
+        (
+            "crc32c",
+            &["crc32c-intel", "crc32c-pclmul", "crc32c-vpclmul"][..],
+        ),
+    ] {
+        for driver in drivers {
+            let (true, Some(generic)) = (registered(driver), generic_of(name)) else {
+                continue;
+            };
+            if let Err(e) = check_against_generic(driver, &generic, None) {
+                return fail(e);
+            }
+        }
+    }
+    TestResult::Pass
+}
+kernel_test_in!("crypto/x86", smoke_x86_crc_folding);
