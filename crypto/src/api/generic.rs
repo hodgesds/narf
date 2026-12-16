@@ -1581,7 +1581,10 @@ mod host_tests {
     /// Every generic implementation passes its known-answer vectors.
     #[test]
     fn generic_set_passes_vectors() {
-        for (info, imp) in super::algorithms().into_iter().chain(super::kem_algorithms()) {
+        for (info, imp) in super::algorithms()
+            .into_iter()
+            .chain(super::kem_algorithms())
+        {
             assert!(
                 super::super::testmgr::run(&info, &imp),
                 "{} failed its vectors",
