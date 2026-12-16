@@ -52,6 +52,7 @@ pub mod got;
 pub mod kabi;
 mod kabi_accel;
 pub mod kabi_cpufreq;
+pub mod kabi_crypto;
 pub mod kabi_ctl;
 pub mod kabi_data;
 pub mod kabi_data_rx;
