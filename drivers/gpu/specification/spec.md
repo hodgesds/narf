@@ -5990,6 +5990,23 @@ the register route. `mp1_mailbox_base` uses MP1 window 0 for 13.0.11 and
 `smu_v14_0_0_init_msg_ctl` do; only 13.0.4 is on window 1. Model-tested
 only: no APU hardware ran any of these routes.
 
+APU DPM clocks tables. `amdgpu_dpm_level::apu_tables::parse(Generation,
+&[u8]) -> Option<DpmClocks>` decodes `DpmClocks_t` (`TABLE_DPMCLOCKS` = 4)
+for each APU power-play file (`Generation::{Renoir, YellowCarp, Phoenix,
+Raphael, Strix}`, one per `*_set_ppt_funcs`): 328 bytes of `{Freq, Vol}`
+pairs on Renoir, read to the array sizes and with MCLK taken from `FClocks`
+as `renoir_get_dpm_clk_limited` does; 304 bytes on 13.0.1/13.0.3 and
+13.0.4/13.0.11 with FCLK/MCLK from 16-byte `DfPstateTable` entries; 176 bytes
+on 13.0.5 (four levels, 12-byte DF p-states); 404 bytes on 14.0.0 (FCLK from
+`FclkClocks_Freq`, MCLK from `MemPstateTable`). `Levels::get` is
+`*_get_dpm_freq_by_index`, bounded by the enabled count; a count past its
+array refuses the table. `DpmClocks::gfx` is `MinGfxClk`/`MaxGfxClk` (none
+on Renoir). `apu_tables::current_clocks` reads the clocks
+`*_get_smu_metrics_data` serves from a metrics table (Renoir's
+`ClockFrequency[CLOCK_*]`, the 13.0.x `*Frequency` prefix, 14.0.0's own
+offsets with DCLK 0). Offsets are `offsetof` on the v7.1-rc5 headers, pinned
+by tests.
+
 Deep sleep has no separate admission: hw_init starts every DS bit the board
 selects. `smu_v14_0_deep_sleep_control` remains as the workload profile's
 walk (`profile::SLEEP`): DS_GFXCLK, DS_UCLK, DS_FCLK, DS_SOCCLK, DS_LCLK and

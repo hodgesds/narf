@@ -53,6 +53,9 @@
 pub use crate::amdgpu_smu_navi48::GfxLevel;
 use narf_filesystem::FsError;
 
+#[path = "amdgpu_dpm_level_apu_tables.rs"]
+pub mod apu_tables;
+
 /// Linux `enum amd_dpm_forced_level` (amd_shared.h).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ForcedLevel {
