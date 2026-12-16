@@ -45,6 +45,7 @@ pub(crate) mod packet;
 pub(crate) mod proc_sockets;
 mod sockopt;
 mod tstamp;
+pub(crate) mod xfrm;
 pub use inet_dgram::{MSG_ERRQUEUE, SOCKADDR_IN_BODY_LEN};
 pub use packet::{AF_PACKET, SOCK_PACKET, SOL_PACKET};
 pub use proc_sockets::{
@@ -95,6 +96,8 @@ pub const NETLINK_ROUTE: u32 = 0;
 /// `NETLINK_SOCK_DIAG` — Linux socket-table diagnostics used by `ss`.
 /// IPv4 TCP and UDP dumps are sourced from the kernel stack snapshots.
 pub const NETLINK_SOCK_DIAG: u32 = 4;
+/// `NETLINK_XFRM` — the IPsec key-manager protocol (`ip xfrm`, IKE daemons).
+pub const NETLINK_XFRM: u32 = 6;
 /// `NETLINK_AUDIT` — the kernel audit status and rule-enumeration protocol.
 pub const NETLINK_AUDIT: u32 = 9;
 /// `NETLINK_NETFILTER` — read-only nfnetlink conntrack dumps.
@@ -1668,6 +1671,8 @@ enum SocketState {
     NetlinkSink,
     /// `NETLINK_AUDIT` status and rule-enumeration response queue.
     NetlinkAudit { replies: VecDeque<Vec<u8>> },
+    /// `NETLINK_XFRM`: replies, dumps and IPsec events.
+    NetlinkXfrm { replies: VecDeque<Vec<u8>> },
     /// `NETLINK_GENERIC` control-family socket. Requests to `nlctrl` queue
     /// generic-netlink family discovery replies here.
     NetlinkGeneric { replies: VecDeque<Vec<u8>> },
@@ -2146,6 +2151,11 @@ impl SocketFile {
             }
         } else if domain == AF_NETLINK && protocol == NETLINK_AUDIT {
             SocketState::NetlinkAudit {
+                replies: VecDeque::new(),
+            }
+        } else if domain == AF_NETLINK && protocol == NETLINK_XFRM {
+            narf_net::xfrm::install_event_sink(SocketFile::broadcast_netlink_xfrm);
+            SocketState::NetlinkXfrm {
                 replies: VecDeque::new(),
             }
         } else if domain == AF_NETLINK && protocol != NETLINK_KOBJECT_UEVENT {
@@ -4883,7 +4893,8 @@ impl FileOps for SocketFile {
             | SocketState::NetlinkGeneric { .. }
             | SocketState::NetlinkSockDiag { .. }
             | SocketState::NetlinkNetfilter { .. }
-            | SocketState::NetlinkAudit { .. } => D::Netlink,
+            | SocketState::NetlinkAudit { .. }
+            | SocketState::NetlinkXfrm { .. } => D::Netlink,
             SocketState::Packet { sock } => D::Packet(sock.clone()),
             _ => D::Legacy,
         };
@@ -5040,7 +5051,8 @@ impl SocketFile {
             | SocketState::NetlinkGeneric { replies }
             | SocketState::NetlinkSockDiag { replies }
             | SocketState::NetlinkNetfilter { replies }
-            | SocketState::NetlinkAudit { replies } => {
+            | SocketState::NetlinkAudit { replies }
+            | SocketState::NetlinkXfrm { replies } => {
                 Arm::Netlink(!replies.is_empty() || nl_inbox_nonempty)
             }
             SocketState::Packet { sock } => Arm::Packet(sock.clone()),
@@ -5513,7 +5525,7 @@ impl SocketFile {
                 }
                 bits
             }
-            SocketState::NetlinkAudit { replies } => {
+            SocketState::NetlinkAudit { replies } | SocketState::NetlinkXfrm { replies } => {
                 let mut bits = narf_filesystem::POLL_OUT;
                 if !replies.is_empty() {
                     bits |= narf_filesystem::POLL_IN;
@@ -5703,7 +5715,8 @@ impl SocketFile {
             | SocketState::NetlinkGeneric { replies }
             | SocketState::NetlinkSockDiag { replies }
             | SocketState::NetlinkNetfilter { replies }
-            | SocketState::NetlinkAudit { replies } => replies.front().map(Vec::len).unwrap_or(0),
+            | SocketState::NetlinkAudit { replies }
+            | SocketState::NetlinkXfrm { replies } => replies.front().map(Vec::len).unwrap_or(0),
             SocketState::Packet { sock } => sock.inq(),
             // An accepted L2CAP/RFCOMM channel reports its staged
             // inbound bytes; a listener or unconnected socket has
@@ -5841,6 +5854,7 @@ impl SocketFile {
                 self.dispatch_netlink_netfilter(op)
             }
             (AF_NETLINK, _) if self.protocol == NETLINK_AUDIT => self.dispatch_netlink_audit(op),
+            (AF_NETLINK, _) if self.protocol == NETLINK_XFRM => self.dispatch_netlink_xfrm(op),
             (AF_NETLINK, _) if self.protocol != NETLINK_KOBJECT_UEVENT => {
                 self.dispatch_netlink_sink(op)
             }

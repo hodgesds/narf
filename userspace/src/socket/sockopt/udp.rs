@@ -9,8 +9,9 @@
 //! Modelled: `UDP_SEGMENT` (the socket's default GSO size), `UDP_GRO`
 //! (accept coalesced GSO datagrams and report `UDP_GRO` cmsgs) and
 //! `UDP_NO_CHECK6_TX` (zero IPv6 UDP checksums; refused by GSO sends).
-//! `UDP_CORK`, `UDP_ENCAP` and `UDP_NO_CHECK6_RX` are not modelled — NARF has
-//! no UDP corking, no encapsulation receive hooks and no per-socket IPv6
+//! `UDP_ENCAP` is IPsec's (`super::super::xfrm`). `UDP_CORK` and
+//! `UDP_NO_CHECK6_RX` are not modelled — NARF has
+//! no UDP corking and no per-socket IPv6
 //! zero-checksum acceptance — so setting them stays -ENOPROTOOPT; reading
 //! them reports their (never changed) default 0, as Linux does.
 
@@ -64,9 +65,11 @@ impl SocketFile {
                 self.options.lock().ext.udp_no_check6_tx = on;
                 OK
             }
+            // `UDP_ENCAP_ESPINUDP` sockets decapsulate ESP (RFC 3948).
+            UDP_ENCAP => self.udp_encap_opt(val),
             // `UDPLITE_*_CSCOV`: `if (!is_udplite) return -ENOPROTOOPT;`.
-            // UDP_CORK / UDP_ENCAP / UDP_NO_CHECK6_RX: not modelled (see the
-            // module docs); everything else is the switch's default.
+            // UDP_CORK / UDP_NO_CHECK6_RX: not modelled (see the module
+            // docs); everything else is the switch's default.
             _ => ENOPROTOOPT_R,
         }
     }
@@ -79,10 +82,12 @@ impl SocketFile {
             UDP_SEGMENT => i32::from(o.ext.udp_gso_size),
             UDP_GRO => i32::from(o.ext.udp_gro),
             UDP_NO_CHECK6_TX => i32::from(o.ext.udp_no_check6_tx),
+            // `up->encap_type`, kept by the xfrm layer.
+            UDP_ENCAP => i32::from(self.udp_encap()),
             // Never settable here, so their defaults: `udp_test_bit(CORK)`,
-            // `up->encap_type`, `udp_get_no_check6_rx`, `up->pcslen` and
-            // `up->pcrlen` are all 0 on a UDP socket.
-            UDP_CORK | UDP_ENCAP | UDP_NO_CHECK6_RX | UDPLITE_SEND_CSCOV | UDPLITE_RECV_CSCOV => 0,
+            // `udp_get_no_check6_rx`, `up->pcslen` and `up->pcrlen` are all
+            // 0 on a UDP socket.
+            UDP_CORK | UDP_NO_CHECK6_RX | UDPLITE_SEND_CSCOV | UDPLITE_RECV_CSCOV => 0,
             _ => return ENOPROTOOPT_R,
         };
         drop(o);
