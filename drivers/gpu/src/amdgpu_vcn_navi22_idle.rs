@@ -371,7 +371,8 @@ impl<I: Io> Engine<I> {
                 match self.mode {
                     StartMode::Dpg => self.start_instance_dpg(i, gb, pm).await?,
                     StartMode::Static => {
-                        self.start_instance(i, image.ok_or(Error::Invalid)?, gb).await?
+                        self.start_instance(i, image.ok_or(Error::Invalid)?, gb)
+                            .await?
                     }
                 }
             }

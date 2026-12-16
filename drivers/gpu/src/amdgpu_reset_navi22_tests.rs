@@ -674,8 +674,7 @@ fn reset_navi22_recovery_uses_the_cached_pmfw_version() -> TestResult {
         Ok(Some(report)) => report,
         _ => return TestResult::Fail("recovery mode1 reset failed"),
     };
-    if report.method != Method::Smu || report.smu_version != Some(0x003a_4f00) || !report.post.ran
-    {
+    if report.method != Method::Smu || report.smu_version != Some(0x003a_4f00) || !report.post.ran {
         return TestResult::Fail("recovery did not use the cached PMFW version");
     }
     let expected = [
