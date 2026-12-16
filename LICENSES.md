@@ -27,11 +27,13 @@ to the files it covers.
 
 The Redis server fixture is built from [Redis 7.2.5](https://github.com/redis/redis/tree/7.2.5),
 including its [bundled dependencies](https://github.com/redis/redis/tree/7.2.5/deps).
-The ML-KEM and SLH-DSA known-answer subsets under `crypto/src/mlkem/testdata/`
-and `crypto/src/slhdsa/testdata/` come from the National Institute of Standards
-and Technology's [ACVP-Server](https://github.com/usnistgov/ACVP-Server)
+The ML-KEM, ML-DSA and SLH-DSA known-answer subsets under `crypto/src/mlkem/testdata/`,
+`crypto/src/mldsa/testdata/` and `crypto/src/slhdsa/testdata/` come from the National
+Institute of Standards and Technology's [ACVP-Server](https://github.com/usnistgov/ACVP-Server)
 `gen-val/json-files`, selected and re-encoded by NARF contributors; each file's
-header records the revision and the modification.
+header records the revision and the modification. The SP 800-90A DRBG vectors in
+`crypto/src/drbg_cavp.rs` and `crypto/src/api/drbg_kat.rs` come from NIST's CAVP
+DRBG test vectors (CAVS 14.3), likewise selected and re-encoded.
 The libdrm modetest fixture comes from [libdrm 2.4.134](https://dri.freedesktop.org/libdrm/libdrm-2.4.134.tar.xz).
 The Weston simple-shm sources include their full notices under
 [`verification/data/musl-demo/`](verification/data/musl-demo/).
