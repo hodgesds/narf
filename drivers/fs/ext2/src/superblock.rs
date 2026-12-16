@@ -32,6 +32,9 @@ pub mod compat {
     pub const RESIZE_INODE: u32 = 0x0010;
     pub const DIR_INDEX: u32 = 0x0020;
     pub const ORPHAN_FILE: u32 = 0x1000;
+    /// `COMPAT_STABLE_INODES`: inode numbers never change (no shrinking),
+    /// which fscrypt's IV_INO_LBLK_* policies rely on.
+    pub const STABLE_INODES: u32 = 0x0800;
     /// `COMPAT_SPARSE_SUPER2`: superblock backups only in the two groups
     /// `s_backup_bgs` names.
     pub const SPARSE_SUPER2: u32 = 0x0200;
@@ -67,7 +70,10 @@ pub mod incompat {
     // `CSUM_SEED` alters only the checksum seed; the mount path validates
     // that seed and mounts metadata-checksummed volumes read-only until all
     // metadata writers can regenerate their checksums.
-    pub const SUPPORTED: u32 = FILETYPE | EXTENTS | SIXTYFOURBIT | FLEX_BG | RECOVER | CSUM_SEED;
+    // `ENCRYPT` is fscrypt: encrypted inodes carry `EXT4_ENCRYPT_FL` and a
+    // context xattr; everything else on disk is unchanged.
+    pub const SUPPORTED: u32 =
+        FILETYPE | EXTENTS | SIXTYFOURBIT | FLEX_BG | RECOVER | CSUM_SEED | ENCRYPT;
 }
 
 /// `s_feature_ro_compat` bits — if any unknown bit is set the

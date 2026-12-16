@@ -10639,3 +10639,5 @@ kernel_test_in!(
     "drivers/fs/ext2",
     smoke_ext4_extent_read_checks_the_tail_checksum
 );
+
+mod fscrypt;

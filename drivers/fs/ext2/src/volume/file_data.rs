@@ -17,6 +17,8 @@ use alloc::vec;
 use narf_block::BlockDevice;
 use narf_filesystem::{FileFolio, FsError, PAGE_SIZE};
 
+use narf_filesystem::fscrypt::InodeKey;
+
 use super::super::inode::Inode;
 use super::Ext2Volume;
 
@@ -26,11 +28,17 @@ impl<B: BlockDevice + 'static> Ext2Volume<B> {
     /// (Linux zeroes the post-EOF tail of the last folio so a mapping of it
     /// never exposes stale block contents). Physically contiguous blocks of
     /// the page are read with one device request.
+    ///
+    /// With `key` (an encrypted inode, `fscrypt_decrypt_pagecache_blocks`)
+    /// every block of the page holding file bytes is read whole and
+    /// decrypted under its logical block number; holes stay zero, as
+    /// fscrypt never encrypts them.
     pub(crate) async fn read_file_page(
         &self,
         inode: &Inode,
         page: u64,
         dst: &mut [u8],
+        key: Option<&InodeKey>,
     ) -> Result<(), FsError> {
         debug_assert_eq!(dst.len(), PAGE_SIZE);
         let bs = self.block_size() as u64;
@@ -41,6 +49,23 @@ impl<B: BlockDevice + 'static> Ext2Volume<B> {
             return Ok(());
         }
         let valid = (size - start).min(PAGE_SIZE as u64) as usize;
+        if let Some(key) = key {
+            let bsz = bs as usize;
+            for at in (0..valid).step_by(bsz) {
+                let logical = (start + at as u64) / bs;
+                let phys = self.map_block(inode, logical).await?;
+                if phys == 0 {
+                    dst[at..at + bsz].fill(0);
+                    continue;
+                }
+                let mut ct = vec![0u8; bsz];
+                self.read_byte_range(phys * bs, &mut ct).await?;
+                let pt = key.crypt_block(false, logical, ct).await?;
+                dst[at..at + bsz].copy_from_slice(&pt);
+            }
+            dst[valid..].fill(0);
+            return Ok(());
+        }
         // Pending device run: (device byte offset, page offset, length).
         let mut run: Option<(u64, usize, usize)> = None;
         let mut cursor = 0usize;
@@ -108,6 +133,10 @@ impl<B: BlockDevice + 'static> Ext2Volume<B> {
     /// read-modify-write is needed). With `allocate`, holes are allocated
     /// (`inode` gains the blocks; the caller persists it); without, a hole
     /// is skipped — there is nothing on disk to update.
+    ///
+    /// With `key` each block is encrypted under its logical block number
+    /// on the way out (`fscrypt_encrypt_pagecache_blocks` into a bounce
+    /// buffer); the cached folio keeps the plaintext.
     #[allow(clippy::too_many_arguments)]
     pub(crate) async fn write_file_page(
         &self,
@@ -118,6 +147,7 @@ impl<B: BlockDevice + 'static> Ext2Volume<B> {
         lo: usize,
         hi: usize,
         allocate: bool,
+        key: Option<&InodeKey>,
     ) -> Result<(), FsError> {
         debug_assert!(lo <= hi && hi <= PAGE_SIZE);
         let bs = self.block_size() as u64;
@@ -138,6 +168,11 @@ impl<B: BlockDevice + 'static> Ext2Volume<B> {
             if phys != 0 {
                 let mut bytes = vec![0u8; (seg_hi - seg_lo) as usize];
                 folio.read((seg_lo - page_start) as usize, &mut bytes);
+                if let Some(key) = key {
+                    // Blocks are no larger than a page with fscrypt, so the
+                    // segment is the whole block.
+                    bytes = key.crypt_block(true, logical, bytes).await?;
+                }
                 self.write_data_range(phys * bs + (seg_lo - block_start), &bytes)
                     .await?;
             }
