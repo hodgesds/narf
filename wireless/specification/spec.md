@@ -230,7 +230,12 @@ Information must agree with the VHT Operation element and is refused on
 duration, TWT required, TXOP RTS threshold, ER SU disable, basic set,
 co-hosted indicator), `local_capability()` and directional
 `tx_ldpc/rx_ldpc/tx_stbc/rx_stbc/su_beamformee/su_beamformer/mu_beamformee/
-htc_he/twt_requester`. The association request carries the local HE
+htc_he/twt_requester` (`twt_requester` is mac80211
+`ieee80211_twt_req_supported`: local HE TWT_REQ, AP HE TWT_RES and AP
+Extended Capabilities octet-10 TWT Responder Support, element 127, parsed
+last-wins as `ieee802_11_parse_elems`; no in-tree station profile sets
+TWT_REQ, so it is false until a family advertises it with an agreement
+engine). The association request carries the local HE
 Capabilities element only when HE was negotiated (`ieee80211_add_he_ie`);
 an HE offer requires HE in the response and vice versa, and a response can
 neither widen the HE width nor enable a TX map entry or directional feature

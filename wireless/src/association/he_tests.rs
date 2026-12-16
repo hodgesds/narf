@@ -338,8 +338,33 @@ fn offer_and_response() -> Result<(), &'static str> {
             && !he.su_beamformer()
             && !he.mu_beamformee()
             && he.htc_he()
-            && he.twt_requester(),
-        "HE directional features differ"
+            && !he.twt_requester(),
+        "HE directional features differ (TWT needs AP ExtCap responder)"
+    );
+    // mac80211 ieee80211_twt_req_supported: HE TWT_REQ/TWT_RES alone do
+    // not make a requester; the AP must also set Extended Capabilities
+    // octet-10 TWT Responder Support (element 127).
+    let mut with_ext = he_ap();
+    let mut ext = [0u8; 10];
+    ext[9] = 1 << 6;
+    element(&mut with_ext.information_elements, 127, &ext);
+    let plan = prepare(&with_ext, local(local_he(), false)).map_err(|_| "ExtCap HE AP rejected")?;
+    check!(
+        plan.offered_phy()
+            .and_then(|offer| offer.he())
+            .is_some_and(|he| he.twt_requester()),
+        "ExtCap TWT responder not honoured"
+    );
+    // A short Extended Capabilities element does not qualify.
+    let mut short_ext = he_ap();
+    element(&mut short_ext.information_elements, 127, &[0xff; 9]);
+    let plan =
+        prepare(&short_ext, local(local_he(), false)).map_err(|_| "short ExtCap rejected")?;
+    check!(
+        plan.offered_phy()
+            .and_then(|offer| offer.he())
+            .is_some_and(|he| !he.twt_requester()),
+        "short ExtCap qualified as TWT responder"
     );
     let mut plan = ready(&scan, local(local_he(), false));
     let assoc = {
