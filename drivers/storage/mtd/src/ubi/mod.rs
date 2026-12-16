@@ -159,7 +159,11 @@ impl From<MtdError> for UbiError {
             MtdError::NoDevice => UbiError::NoDevice,
             MtdError::NoSpace => UbiError::NoSpace,
             MtdError::Busy => UbiError::Busy,
-            MtdError::NotSupported | MtdError::Io | MtdError::EraseFailed { .. } => UbiError::Io,
+            MtdError::NotSupported
+            | MtdError::Io
+            | MtdError::EraseFailed { .. }
+            | MtdError::NoData
+            | MtdError::CrossDevice => UbiError::Io,
         }
     }
 }
