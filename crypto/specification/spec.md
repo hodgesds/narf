@@ -69,7 +69,7 @@ stricter whole-encryption-sector rule before calling these primitives.
 | MAC       | HMAC-SHA-256                      |
 | Sig       | Ed25519 (primary), ECDSA P-256 (interop) |
 | KDF       | HKDF-SHA-256                      |
-| XOF       | SHAKE-128, SHAKE-256              |
+| XOF       | SHAKE-128, SHAKE-256; four streams in lock step (`sha3x4`) |
 | Stream    | ChaCha20 (via AEAD, not standalone exposed) |
 | Disk      | AES-256-XTS, 512-byte data units, `plain64` little-endian sector tweak |
 | Key wrap  | AES Key Wrap, 128-bit KEK (`aes_kw::aes_wrap` / `aes_unwrap`, RFC 3394; IEEE 802.11 EAPOL-Key Key Data) |
@@ -259,7 +259,8 @@ pub fn hwaccel_status() -> HwAccelReport;     // what we're actually using
 | -------------------------- | -------------------------------------------- | ---------------------------------------------- |
 | AES modes + AEAD           | AES-NI + PCLMULQDQ; VAES + VPCLMULQDQ (AVX2, AVX-512) | ARMv8 AES + PMULL; bit-sliced NEON without CE |
 | SHA-1 / SHA-2              | SHA-NI; AVX2 / SSSE3 fallbacks               | ARMv8 SHA-1 / SHA-2 / SHA-512 extensions      |
-| SHA-3 / SHAKE              | portable (AVX2 multi-way for PQ sampling)    | ARMv8.2 SHA-3 extension (`EOR3`, `RAX1`, …)   |
+| SHA-3 / SHAKE              | portable; four-way AVX2 / AVX-512VL Keccak for `sha3x4` | ARMv8.2 SHA-3 extension (`EOR3`, `RAX1`, …); two-way NEON or SHA-3 Keccak for `sha3x4` |
+| ML-KEM / ML-DSA transforms | AVX2 NTT, inverse NTT, products              | NEON NTT, inverse NTT, products                |
 | ChaCha20 / Poly1305        | SSSE3 / AVX2 / AVX-512                       | NEON                                          |
 | CRC32C / CRC32 / CRC-T10DIF | SSE4.2 `crc32`; PCLMULQDQ / VPCLMULQDQ folding | CRC32 instructions; PMULL folding           |
 | RNG                        | `RDSEED`                                     | `RNDR` / `RNDRRS` (ARMv8.5)                   |
@@ -319,6 +320,21 @@ handles supply fresh kernel entropy for ordinary callers.
   `simd::section_wide` (VEX/EVEX, via `narf_arch::x86_64::kernel_fpu`):
   the kernel is soft-float and the register file belongs to user tasks.
   aarch64 needs no section — exception entry saves the FP/SIMD file.
+- The post-quantum schemes use vector code below their own boundaries,
+  not through the registry: ML-KEM's `ntt` / `invntt` / `basemul_acc`
+  and ML-DSA's `ntt` / `invntt_tomont` / `pointwise_montgomery` reach
+  `arch::pq`, which checks the vector code against the portable
+  functions before first use and falls back to them whenever the vector
+  unit is unusable or `simd::force_portable_for_test` is on. Outputs are
+  bit-identical either way. Matrix and vector sampling reads four
+  SHAKE streams at once through `sha3x4`:
+
+  ```rust
+  pub struct Shake128x4; pub struct Shake256x4;   // new([&[u8]; 4]), squeeze([&mut [u8]; 4])
+  pub fn shake128x4(inputs: [&[u8]; 4], out: [&mut [u8]; 4]);
+  pub fn shake256x4(inputs: [&[u8]; 4], out: [&mut [u8]; 4]);
+  pub fn keccak_f1600_x4(s: &mut State4);       // best checked back end
+  ```
 - `hwaccel_status()` reports the CPU features probed by `accel` and the
   `(algorithm, driver)` pairs currently selected above the generic set.
 - `/proc/crypto` is `list()`.
