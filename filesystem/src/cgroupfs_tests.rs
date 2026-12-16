@@ -4513,6 +4513,160 @@ kernel_test_in!(
     smoke_cgroup_threads_write_moves_one_thread
 );
 
+// Per-thread freeze (Linux `cgroup_freeze_task`, `cgroup_freezer_migrate_task`
+// and `cgroup_post_fork`): `cgroup.freeze` reaches each THREAD in the
+// subtree, not whole processes, so freezing a threaded cgroup leaves the
+// process's other threads running. Moves into and out of a frozen cgroup
+// freeze and thaw the moved thread, and a nested `cgroup.freeze` keeps its
+// subtree frozen when an ancestor thaws.
+static FREEZE_CALLS: narf_lib::sync::IrqSafeSpinLock<alloc::vec::Vec<(u64, bool)>> =
+    narf_lib::sync::IrqSafeSpinLock::new(alloc::vec::Vec::new());
+
+fn record_freeze(tid: u64, freeze: bool) {
+    // Only this smoke's ids: a real process frozen meanwhile is not ours.
+    if (3_300_000_400..3_300_000_500).contains(&tid) {
+        FREEZE_CALLS.lock().push((tid, freeze));
+    }
+}
+
+fn take_freeze_calls() -> alloc::vec::Vec<(u64, bool)> {
+    let mut calls = core::mem::take(&mut *FREEZE_CALLS.lock());
+    calls.sort_unstable();
+    calls
+}
+
+fn smoke_cgroup_freeze_per_thread() -> TestResult {
+    use crate::cgroupfs::{
+        __test_swap_freeze_hook, fork_thread_inherit, thread_exited, thread_frozen,
+    };
+
+    let root = root_dir();
+    let dom_name = "t_thr_freeze_dom";
+    let pid: u64 = 3_300_000_401;
+    let tid1: u64 = 3_300_000_402;
+    let tid2: u64 = 3_300_000_403;
+    let late: u64 = 3_300_000_404;
+    let previous_hook = __test_swap_freeze_hook(Some(record_freeze));
+    let _ = take_freeze_calls();
+    let finish = |result: TestResult| -> TestResult {
+        thread_exited(tid1);
+        thread_exited(tid2);
+        thread_exited(late);
+        task_exited(pid);
+        let root = root_dir();
+        if let Some(d) = root.lookup_dir(dom_name) {
+            if let Some(t) = d.lookup_dir("thr") {
+                let _ = write_attr(&t, "cgroup.freeze", b"0");
+                let _ = poll_once(t.rmdir("deep"));
+            }
+            let _ = write_attr(&d, "cgroup.freeze", b"0");
+            let _ = poll_once(d.rmdir("thr"));
+        }
+        let _ = poll_once(root.rmdir(dom_name));
+        let _ = __test_swap_freeze_hook(previous_hook);
+        let _ = take_freeze_calls();
+        result
+    };
+    let dom = match poll_once(root.mkdir(dom_name)) {
+        Some(Ok(d)) => d,
+        _ => return finish(TestResult::Fail("mkdir failed")),
+    };
+    let thr = match poll_once(dom.mkdir("thr")) {
+        Some(Ok(t)) => t,
+        _ => return finish(TestResult::Fail("mkdir threaded child failed")),
+    };
+    if write_attr(&thr, "cgroup.type", b"threaded").is_err() {
+        return finish(TestResult::Fail("could not make threaded child"));
+    }
+    if attach_pid(&dom, pid).is_err() {
+        return finish(TestResult::Fail("attach process to thread root failed"));
+    }
+    fork_thread_inherit(pid, pid, tid1);
+    fork_thread_inherit(pid, pid, tid2);
+    if write_attr(&thr, "cgroup.threads", tid1.to_string().as_bytes()).is_err() {
+        return finish(TestResult::Fail("cgroup.threads write failed"));
+    }
+    let _ = take_freeze_calls();
+
+    // Freezing the threaded child freezes tid1 alone: not the leader, not tid2.
+    if write_attr(&thr, "cgroup.freeze", b"1").is_err() {
+        return finish(TestResult::Fail("cgroup.freeze=1 on threaded child failed"));
+    }
+    if take_freeze_calls() != [(tid1, true)] {
+        return finish(TestResult::Fail(
+            "threaded freeze did not reach exactly its one thread",
+        ));
+    }
+    if !thread_frozen(tid1, pid) || thread_frozen(tid2, pid) || thread_frozen(pid, pid) {
+        return finish(TestResult::Fail(
+            "thread_frozen disagrees with the placement",
+        ));
+    }
+    // A thread moved in is frozen; moved back out, it is thawed.
+    if write_attr(&thr, "cgroup.threads", tid2.to_string().as_bytes()).is_err()
+        || take_freeze_calls() != [(tid2, true)]
+    {
+        return finish(TestResult::Fail(
+            "a thread moved into a frozen cgroup was not frozen",
+        ));
+    }
+    if write_attr(&dom, "cgroup.threads", tid2.to_string().as_bytes()).is_err()
+        || take_freeze_calls() != [(tid2, false)]
+    {
+        return finish(TestResult::Fail(
+            "a thread moved out of a frozen cgroup was not thawed",
+        ));
+    }
+    // A thread born to a thread in the frozen cgroup starts frozen.
+    fork_thread_inherit(tid1, pid, late);
+    if !thread_frozen(late, pid) {
+        return finish(TestResult::Fail(
+            "a thread cloned in a frozen cgroup is not frozen",
+        ));
+    }
+    thread_exited(late);
+    let _ = take_freeze_calls();
+
+    // Freezing the thread root reaches the threads that were not frozen
+    // yet (the leader and tid2), not tid1 again.
+    if write_attr(&dom, "cgroup.freeze", b"1").is_err() {
+        return finish(TestResult::Fail("cgroup.freeze=1 on thread root failed"));
+    }
+    if take_freeze_calls() != [(pid, true), (tid2, true)] {
+        return finish(TestResult::Fail(
+            "root freeze did not reach exactly the unfrozen threads",
+        ));
+    }
+    // Thawing the root leaves the child, which has its own freeze, frozen.
+    if write_attr(&dom, "cgroup.freeze", b"0").is_err() {
+        return finish(TestResult::Fail("cgroup.freeze=0 on thread root failed"));
+    }
+    if take_freeze_calls() != [(pid, false), (tid2, false)] {
+        return finish(TestResult::Fail(
+            "root thaw thawed a still-frozen descendant",
+        ));
+    }
+    // A freeze under a frozen ancestor moves nobody.
+    let deep = match poll_once(thr.mkdir("deep")) {
+        Some(Ok(d)) => d,
+        _ => return finish(TestResult::Fail("mkdir under threaded child failed")),
+    };
+    if write_attr(&deep, "cgroup.freeze", b"1").is_err() || !take_freeze_calls().is_empty() {
+        return finish(TestResult::Fail(
+            "freeze under a frozen ancestor called the hook",
+        ));
+    }
+    let _ = write_attr(&deep, "cgroup.freeze", b"0");
+    let _ = poll_once(thr.rmdir("deep"));
+    if write_attr(&thr, "cgroup.freeze", b"0").is_err() || take_freeze_calls() != [(tid1, false)] {
+        return finish(TestResult::Fail(
+            "thaw of the threaded child did not reach its thread",
+        ));
+    }
+    finish(TestResult::Pass)
+}
+kernel_test_in!("filesystem/cgroupfs", smoke_cgroup_freeze_per_thread);
+
 // Threaded-controller rules: a threaded cgroup sees only threaded
 // controllers, a thread root refuses domain controllers, and threaded
 // controllers may be enabled next to a thread root's own processes.

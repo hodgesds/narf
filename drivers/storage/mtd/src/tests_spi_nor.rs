@@ -10,8 +10,12 @@
 //! 4-byte address mode (EN4B, EX4B, BRWR), refuses a program or erase
 //! without WEL, an address of the wrong width, a read with the wrong
 //! dummy count or a program that crosses a page, and applies NOR
-//! semantics (program ANDs, erase sets to `0xff`). Every operation is
-//! logged so the smokes can check the opcodes `spi_nor_scan()` picks.
+//! semantics (program ANDs, erase sets to `0xff`). It also has the
+//! Winbond security registers (Read/Program/Erase Security Register at
+//! 0x1000, 0x2000, 0x3000) and an SR2 whose lock bits LB1..LB3 only
+//! ever get set and then make their register ignore programs and
+//! erases. Every operation is logged so the smokes can check the
+//! opcodes `spi_nor_scan()` picks.
 
 use alloc::boxed::Box;
 use alloc::collections::BTreeMap;
@@ -20,13 +24,14 @@ use alloc::vec;
 use alloc::vec::Vec;
 
 use narf_drivers_spi::{SpiDevice, SpiError};
+use narf_filesystem::{FsError, IoctlContext};
 use narf_kernel_test::{kernel_test_in, kt_assert, kt_assert_eq, TestResult};
 use narf_lib::sync::IrqSafeSpinLock;
 
 use crate::sfdp::{self, ParamHeader};
 use crate::spi_mem::{SpiDeviceMem, SpiMem, SpiMemData, SpiMemOp};
 use crate::spi_nor::{self, op, EraseType, FourByteMode, NorParams, F_4B_OPCODES, F_HAS_4BAIT};
-use crate::{MtdError, MtdType, MTD_CAP_NORFLASH};
+use crate::{chardev, otp_op, registry, MtdError, MtdType, OtpInfo, MTD_CAP_NORFLASH};
 
 // ── The flash model ─────────────────────────────────────────────────
 
@@ -55,6 +60,8 @@ struct State {
     max_data: Option<usize>,
     log: Vec<Logged>,
     fault: Option<&'static str>,
+    secr: BTreeMap<u64, Vec<u8>>,
+    sr2: u8,
 }
 
 impl State {
@@ -76,6 +83,21 @@ impl State {
             self.data.remove(&(a / SECTOR));
             a += SECTOR;
         }
+    }
+
+    /// The security register and byte that `addr` names, if the op
+    /// of `len` bytes stays inside one register.
+    fn secr_at(&self, addr: u64, len: usize) -> Option<(u64, usize)> {
+        let reg = addr >> 12;
+        let byte = (addr & 0xfff) as usize;
+        if !(1..=3).contains(&reg) || byte + len > 256 {
+            return None;
+        }
+        Some((reg, byte))
+    }
+
+    fn secr_locked(&self, reg: u64) -> bool {
+        self.sr2 & spi_nor::SR2_LB[reg as usize - 1] != 0
     }
 
     fn fail(&mut self, why: &'static str) -> Result<(), MtdError> {
@@ -269,6 +291,84 @@ impl SpiMem for Model {
                 st.data.clear();
                 st.wel = false;
                 st.busy_polls = 5;
+                Ok(())
+            }
+            op::RDCR => {
+                let sr2 = st.sr2;
+                if let SpiMemData::In(b) = &mut o.data {
+                    b.fill(sr2);
+                }
+                Ok(())
+            }
+            op::WRSR => {
+                let v = match &o.data {
+                    SpiMemData::Out(b) if b.len() == 2 => [b[0], b[1]],
+                    _ => return st.fail("WRSR here takes SR1 and SR2"),
+                };
+                if !st.wel {
+                    return st.fail("WRSR without WEL");
+                }
+                // LB1..LB3 are one-time: once set they stay set.
+                let lb = 0x38;
+                st.sr2 = (v[1] & !lb) | ((st.sr2 | v[1]) & lb);
+                st.wel = false;
+                st.busy_polls = 1;
+                Ok(())
+            }
+            op::RSECR => {
+                if o.addr_nbytes != width || o.dummy_nbytes != 1 {
+                    return st.fail("RSECR with the wrong address width or dummy count");
+                }
+                let Some((reg, byte)) = st.secr_at(addr, o.data.len()) else {
+                    return st.fail("RSECR outside one security register");
+                };
+                let src = st.secr.get(&reg).cloned();
+                if let SpiMemData::In(b) = &mut o.data {
+                    for (i, x) in b.iter_mut().enumerate() {
+                        *x = src.as_ref().map_or(0xff, |r| r[byte + i]);
+                    }
+                }
+                Ok(())
+            }
+            op::PSECR => {
+                if o.addr_nbytes != width {
+                    return st.fail("PSECR with the wrong address width");
+                }
+                if !st.wel {
+                    return st.fail("PSECR without WEL");
+                }
+                let SpiMemData::Out(b) = &o.data else {
+                    return st.fail("PSECR without data");
+                };
+                let b = b.to_vec();
+                let Some((reg, byte)) = st.secr_at(addr, b.len()) else {
+                    return st.fail("PSECR outside one security register");
+                };
+                if !st.secr_locked(reg) {
+                    let r = st.secr.entry(reg).or_insert_with(|| vec![0xff; 256]);
+                    for (i, v) in b.iter().enumerate() {
+                        r[byte + i] &= v;
+                    }
+                }
+                st.wel = false;
+                st.busy_polls = 2;
+                Ok(())
+            }
+            op::ESECR => {
+                if o.addr_nbytes != width {
+                    return st.fail("ESECR with the wrong address width");
+                }
+                if !st.wel {
+                    return st.fail("ESECR without WEL");
+                }
+                let Some((reg, _)) = st.secr_at(addr, 0) else {
+                    return st.fail("ESECR outside the security registers");
+                };
+                if !st.secr_locked(reg) {
+                    st.secr.remove(&reg);
+                }
+                st.wel = false;
+                st.busy_polls = 3;
                 Ok(())
             }
             _ => st.fail("unknown opcode"),
@@ -750,3 +850,306 @@ fn smoke_spi_nor_controller_limit() -> TestResult {
     TestResult::Pass
 }
 kernel_test_in!("drivers/storage/mtd", smoke_spi_nor_controller_limit);
+
+// ── OTP: security registers ─────────────────────────────────────────
+
+fn smoke_spi_nor_otp_security_registers() -> TestResult {
+    // w25q32dw describes three 256-byte security registers; the MTD
+    // layer sees them back to back as a 768-byte user OTP area.
+    let m = Model::new(&[0xef, 0x60, 0x16], 4 << 20, Vec::new());
+    let mtd = match spi_nor::new_device("spi3.0", Box::new(m.clone())) {
+        Ok(x) => x,
+        Err(_) => return TestResult::Fail("w25q32dw did not probe"),
+    };
+    kt_assert_eq!(
+        mtd.otp_ops(),
+        otp_op::USER_INFO
+            | otp_op::USER_READ
+            | otp_op::USER_WRITE
+            | otp_op::USER_LOCK
+            | otp_op::USER_ERASE
+    );
+    kt_assert_eq!(
+        mtd.read_fact_prot_reg(0, &mut [0u8; 4]),
+        Err(MtdError::NotSupported)
+    );
+    let regions = match mtd.get_user_prot_info(4096) {
+        Ok(r) => r,
+        Err(_) => return TestResult::Fail("OTP region info failed"),
+    };
+    kt_assert_eq!(regions.len(), 3);
+    for (i, r) in regions.iter().enumerate() {
+        kt_assert_eq!(
+            *r,
+            OtpInfo {
+                start: i as u32 * 256,
+                length: 256,
+                locked: 0
+            }
+        );
+    }
+    kt_assert_eq!(regions[1].to_user()[..4], 256u32.to_ne_bytes());
+    // spi_nor_mtd_otp_info(): ENOSPC when the regions do not fit.
+    kt_assert_eq!(mtd.get_user_prot_info(24), Err(MtdError::NoSpace));
+
+    // A write across registers 1 and 2 is split at the boundary and
+    // mapped to 0x1000 + 200 and 0x2000.
+    m.take_log();
+    let data: Vec<u8> = (0..300u32).map(|i| i as u8 ^ 0x5a).collect();
+    kt_assert_eq!(mtd.write_user_prot_reg(200, &data), Ok(300));
+    let progs: Vec<(u64, usize)> = m
+        .take_log()
+        .iter()
+        .filter(|l| l.opcode == op::PSECR)
+        .map(|l| (l.addr, l.len))
+        .collect();
+    kt_assert_eq!(progs, vec![(0x1000 + 200, 56), (0x2000, 244)]);
+    let mut back = vec![0u8; 300];
+    kt_assert_eq!(mtd.read_user_prot_reg(200, &mut back), Ok(300));
+    kt_assert_eq!(back, data);
+    let reads: Vec<(u64, u8, u8)> = m
+        .take_log()
+        .iter()
+        .filter(|l| l.opcode == op::RSECR)
+        .map(|l| (l.addr, l.addr_nbytes, l.dummy))
+        .collect();
+    kt_assert_eq!(reads, vec![(0x1000 + 200, 3, 1), (0x2000, 3, 1)]);
+
+    // The area ends at 768: reads are clipped, past the end they
+    // return nothing and a write is ENOSPC.
+    let mut tail = [0u8; 16];
+    kt_assert_eq!(mtd.read_user_prot_reg(760, &mut tail), Ok(8));
+    kt_assert_eq!(tail[..8], [0xff; 8]);
+    kt_assert_eq!(mtd.read_user_prot_reg(768, &mut tail), Ok(0));
+    kt_assert_eq!(mtd.write_user_prot_reg(768, b"x"), Err(MtdError::NoSpace));
+    kt_assert_eq!(mtd.write_user_prot_reg(0, b""), Ok(0));
+
+    // Erase and lock take whole registers inside the area.
+    kt_assert_eq!(mtd.erase_user_prot_reg(0, 100), Err(MtdError::Invalid));
+    kt_assert_eq!(mtd.erase_user_prot_reg(512, 512), Err(MtdError::Invalid));
+    kt_assert_eq!(mtd.lock_user_prot_reg(256, 1024), Err(MtdError::Invalid));
+    kt_assert_eq!(mtd.erase_user_prot_reg(256, 256), Ok(()));
+    kt_assert_eq!(
+        m.take_log()
+            .iter()
+            .filter(|l| l.opcode == op::ESECR)
+            .map(|l| l.addr)
+            .collect::<Vec<_>>(),
+        vec![0x2000]
+    );
+    let mut r2 = [0u8; 44];
+    kt_assert_eq!(mtd.read_user_prot_reg(256, &mut r2), Ok(44));
+    kt_assert_eq!(r2, [0xff; 44]);
+    kt_assert_eq!(mtd.read_user_prot_reg(200, &mut r2), Ok(44));
+    kt_assert_eq!(r2[..], data[..44]);
+
+    // Locking register 2 writes SR1 and SR2 with LB2 set, once.
+    kt_assert_eq!(mtd.lock_user_prot_reg(256, 256), Ok(()));
+    let wrsr: Vec<Vec<u8>> = m
+        .take_log()
+        .iter()
+        .filter(|l| l.opcode == op::WRSR)
+        .map(|l| l.out.clone())
+        .collect();
+    kt_assert_eq!(wrsr, vec![vec![0, spi_nor::SR2_LB[1]]]);
+    kt_assert_eq!(mtd.lock_user_prot_reg(256, 256), Ok(()));
+    kt_assert!(!m.opcodes().contains(&op::WRSR));
+    match mtd.get_user_prot_info(4096) {
+        Ok(r) => kt_assert_eq!(
+            r.iter().map(|x| x.locked).collect::<Vec<_>>(),
+            vec![0, 1, 0]
+        ),
+        Err(_) => return TestResult::Fail("OTP region info after lock failed"),
+    }
+    // A locked register in the range makes all of it read-only.
+    kt_assert_eq!(
+        mtd.write_user_prot_reg(250, &[0u8; 10]),
+        Err(MtdError::ReadOnly)
+    );
+    kt_assert_eq!(mtd.erase_user_prot_reg(0, 512), Err(MtdError::ReadOnly));
+    kt_assert_eq!(mtd.write_user_prot_reg(512, b"ok"), Ok(2));
+    kt_assert_eq!(m.fault(), None);
+
+    // A part without security registers has no OTP hooks.
+    let plain = Model::new(&[0xef, 0x40, 0x17], 8 << 20, Vec::new());
+    let mtd = match spi_nor::new_device("spi3.1", Box::new(plain)) {
+        Ok(x) => x,
+        Err(_) => return TestResult::Fail("w25q64 did not probe"),
+    };
+    kt_assert_eq!(mtd.otp_ops(), 0);
+    kt_assert_eq!(
+        mtd.read_user_prot_reg(0, &mut [0u8; 4]),
+        Err(MtdError::NotSupported)
+    );
+    kt_assert_eq!(mtd.lock_user_prot_reg(0, 0), Err(MtdError::NotSupported));
+    TestResult::Pass
+}
+kernel_test_in!("drivers/storage/mtd", smoke_spi_nor_otp_security_registers);
+
+/// Swaps the device registry out for the length of a smoke.
+struct RegistryGuard(Option<registry::Snapshot>);
+
+impl RegistryGuard {
+    fn new() -> Self {
+        let snap = registry::__snapshot_for_test();
+        registry::__reset_for_test();
+        Self(Some(snap))
+    }
+}
+
+impl Drop for RegistryGuard {
+    fn drop(&mut self) {
+        if let Some(s) = self.0.take() {
+            registry::__restore_for_test(s);
+        }
+    }
+}
+
+/// User memory for the `/dev/mtd` OTP ioctls, at [`USER_BASE`].
+struct UserMem(IrqSafeSpinLock<Vec<u8>>);
+
+const USER_BASE: u64 = 0x20_0000;
+
+impl UserMem {
+    fn range(&self, addr: u64, len: usize) -> Result<core::ops::Range<usize>, FsError> {
+        let start = addr.checked_sub(USER_BASE).ok_or(FsError::BadAddress)? as usize;
+        let end = start.checked_add(len).ok_or(FsError::BadAddress)?;
+        if end > self.0.lock().len() {
+            return Err(FsError::BadAddress);
+        }
+        Ok(start..end)
+    }
+    fn put(&self, addr: u64, bytes: &[u8]) {
+        if let Ok(r) = self.range(addr, bytes.len()) {
+            self.0.lock()[r].copy_from_slice(bytes);
+        }
+    }
+    fn get(&self, addr: u64, len: usize) -> Vec<u8> {
+        self.range(addr, len)
+            .map(|r| self.0.lock()[r].to_vec())
+            .unwrap_or_default()
+    }
+}
+
+impl IoctlContext for UserMem {
+    fn read(&self, address: u64, destination: &mut [u8]) -> Result<(), FsError> {
+        let r = self.range(address, destination.len())?;
+        destination.copy_from_slice(&self.0.lock()[r]);
+        Ok(())
+    }
+    fn write(&self, address: u64, source: &[u8]) -> Result<(), FsError> {
+        let r = self.range(address, source.len())?;
+        self.0.lock()[r].copy_from_slice(source);
+        Ok(())
+    }
+    fn nonblocking(&self) -> bool {
+        false
+    }
+}
+
+fn otp_info_arg(start: u32, length: u32) -> [u8; 12] {
+    OtpInfo {
+        start,
+        length,
+        locked: 0,
+    }
+    .to_user()
+}
+
+fn smoke_mtd_chardev_otp_follows_mtdchar() -> TestResult {
+    use chardev::*;
+    let _g = RegistryGuard::new();
+    let m = Model::new(&[0xef, 0x80, 0x16], 4 << 20, Vec::new());
+    let mtd = match spi_nor::new_device("spi4.0", Box::new(m.clone())) {
+        Ok(x) => x,
+        Err(_) => return TestResult::Fail("w25q32jwm did not probe"),
+    };
+    kt_assert_eq!(registry::add_device(&mtd), Ok(0));
+    let Ok(f) = open(0, true) else {
+        return TestResult::Fail("open mtd0");
+    };
+    let user = UserMem(IrqSafeSpinLock::new(vec![0; 8192]));
+    let arg = USER_BASE;
+
+    // Outside an OTP mode the region and lock requests are EINVAL.
+    kt_assert_eq!(
+        f.ioctl(OTPGETREGIONCOUNT, arg, &user),
+        Err(FsError::InvalidData)
+    );
+    kt_assert_eq!(f.ioctl(OTPLOCK, arg, &user), Err(FsError::InvalidData));
+
+    // SPI NOR has no factory area: OTPSELECT fails and leaves the
+    // descriptor in normal mode; a junk mode is EINVAL.
+    user.put(arg, &MTD_OTP_FACTORY.to_ne_bytes());
+    kt_assert_eq!(
+        f.ioctl(OTPSELECT, arg, &user),
+        Err(FsError::OperationNotSupported)
+    );
+    kt_assert_eq!(f.mode(), MTD_FILE_MODE_NORMAL);
+    user.put(arg, &7i32.to_ne_bytes());
+    kt_assert_eq!(f.ioctl(OTPSELECT, arg, &user), Err(FsError::InvalidData));
+    kt_assert_eq!(
+        f.ioctl(MTDFILEMODE, MTD_FILE_MODE_OTP_FACTORY as u64, &user),
+        Err(FsError::OperationNotSupported)
+    );
+
+    // The user area: three regions, as flash_otp_info prints them.
+    user.put(arg, &MTD_OTP_USER.to_ne_bytes());
+    kt_assert_eq!(f.ioctl(OTPSELECT, arg, &user), Ok(0));
+    kt_assert_eq!(f.mode(), MTD_FILE_MODE_OTP_USER);
+    kt_assert_eq!(f.ioctl(OTPGETREGIONCOUNT, arg, &user), Ok(0));
+    kt_assert_eq!(user.get(arg, 4), 3i32.to_ne_bytes().to_vec());
+    kt_assert_eq!(f.ioctl(OTPGETREGIONINFO, arg, &user), Ok(0));
+    let mut want = Vec::new();
+    for i in 0..3u32 {
+        want.extend_from_slice(&otp_info_arg(i * 256, 256));
+    }
+    kt_assert_eq!(user.get(arg, 36), want);
+
+    // read/write reach the OTP area: flash_otp_write appends, and a
+    // write that runs off the end is clipped, then ENOSPC.
+    kt_assert_eq!(write_at(&mtd, f.mode(), 10, b"serial-0042"), Ok(11));
+    let mut back = [0u8; 11];
+    kt_assert_eq!(read_at(&mtd, f.mode(), 10, &mut back), Ok(11));
+    kt_assert_eq!(&back, b"serial-0042");
+    kt_assert_eq!(write_at(&mtd, f.mode(), 764, b"abcdefgh"), Ok(4));
+    kt_assert_eq!(write_at(&mtd, f.mode(), 768, b"x"), Err(FsError::NoSpace));
+    let mut tail = [0u8; 32];
+    kt_assert_eq!(read_at(&mtd, f.mode(), 760, &mut tail), Ok(8));
+    kt_assert_eq!(&tail[4..8], b"abcd");
+
+    // OTPERASE and OTPLOCK take { start, length } in user mode.
+    user.put(arg, &otp_info_arg(0, 256));
+    kt_assert_eq!(f.ioctl(OTPERASE, arg, &user), Ok(0));
+    kt_assert_eq!(read_at(&mtd, f.mode(), 10, &mut back), Ok(11));
+    kt_assert_eq!(back, [0xff; 11]);
+    user.put(arg, &otp_info_arg(512, 256));
+    kt_assert_eq!(f.ioctl(OTPLOCK, arg, &user), Ok(0));
+    kt_assert_eq!(f.ioctl(OTPGETREGIONINFO, arg, &user), Ok(0));
+    kt_assert_eq!(user.get(arg + 24 + 8, 4), 1u32.to_ne_bytes().to_vec());
+    kt_assert_eq!(write_at(&mtd, f.mode(), 600, b"x"), Err(FsError::ReadOnly));
+    user.put(arg, &otp_info_arg(100, 256));
+    kt_assert_eq!(f.ioctl(OTPLOCK, arg, &user), Err(FsError::InvalidData));
+
+    // A read-only descriptor may not lock or erase.
+    let Ok(ro) = open(1, false) else {
+        return TestResult::Fail("open mtd0ro");
+    };
+    kt_assert_eq!(
+        ro.ioctl(OTPLOCK, arg, &user),
+        Err(FsError::OperationNotPermitted)
+    );
+
+    // The factory mode is read-only, and MTD_OTP_OFF goes back to the
+    // array.
+    kt_assert_eq!(
+        write_at(&mtd, MTD_FILE_MODE_OTP_FACTORY, 0, b"x"),
+        Err(FsError::ReadOnly)
+    );
+    user.put(arg, &MTD_OTP_OFF.to_ne_bytes());
+    kt_assert_eq!(f.ioctl(OTPSELECT, arg, &user), Ok(0));
+    kt_assert_eq!(f.mode(), MTD_FILE_MODE_NORMAL);
+    kt_assert_eq!(m.fault(), None);
+    TestResult::Pass
+}
+kernel_test_in!("drivers/storage/mtd", smoke_mtd_chardev_otp_follows_mtdchar);

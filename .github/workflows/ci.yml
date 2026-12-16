@@ -676,7 +676,6 @@ jobs:
             python3-cryptography \
             ovmf \
             qemu-efi-aarch64 \
-            efi-shell-aa64 \
             xorriso \
             grub-common \
             grub-efi-amd64-bin \
@@ -746,7 +745,7 @@ jobs:
           NARF_UEFI_SKIP_BASE_ISO_BOOT: "1"
         run: packaging/test-aarch64-package-boot.sh
 
-      - name: aarch64 ACPI table dump (AAVMF -> UEFI shell acpiview)
+      - name: aarch64 ACPI table dump (AAVMF -> narf-acpi-dump)
         if: matrix.arch == 'aarch64'
         run: packaging/test-aarch64-acpi-tables.sh
 
@@ -778,9 +777,10 @@ jobs:
         run: cargo narf test boot-smoke --arch=x86_64
 
   # The release image is the one configuration no CI job boots:
-  # configs/release.toml selects ten drivers as "m" (aqc1xx, e1000,
-  # forcedeth, i40e, igb, igc, mlx4, rtl8139, vmxnet3, nvme),
-  # packaging/release-modules.toml adds three more autoload modules, and release.yml builds twelve further
+  # configs/release.toml selects twelve drivers as "m" (aqc1xx, e1000,
+  # forcedeth, i40e, igb, igc, mlx4, rtl8139, vmxnet3, nvme,
+  # thinkpad_led, btintel_pcie), packaging/release-modules.toml adds
+  # two more autoload modules, and release.yml builds eleven further
   # module crates into the initramfs -- but boot-smoke above builds
   # the default all-built-in config, so a broken release composition
   # (module ABI stamp, autoload list, module-only feature ownership)
@@ -841,7 +841,7 @@ jobs:
           done
           cargo narf build efi-image --smoke \
             --config release --composition packaging/release-modules.toml \
-            --features narf-drivers-net/rtl8125-module-only,narf-drivers-net/rtl8127-module-only,narf-drivers-net/ixgbe-module-only,narf-drivers-bluetooth-btintel-pcie/module-only,narf-drivers-wireless/iwlwifi-module-only \
+            --features narf-drivers-net/rtl8125-module-only,narf-drivers-net/rtl8127-module-only,narf-drivers-net/ixgbe-module-only,narf-drivers-wireless/iwlwifi-module-only \
             --allow-unsigned-modules "${module_args[@]}"
 
   # ── musl-demo, split into a build-once job + a per-subsystem-group matrix ──
@@ -1254,6 +1254,10 @@ jobs:
       # cgroup-all,container` builds (the handler adds kernel-test,
       # module-allow-unsigned and narf-modules/firmware-test), so
       # group jobs boot the identical image the serial job built.
+      # The build also runs the stack-frame budget gate
+      # (build/cargo-narf/src/dev/frame_budget.rs): compiler
+      # .stack_sizes data vs build/frame-budget.txt, enforced on
+      # x86_64, report-only on aarch64 until its census lands.
       - name: Build kernel-test image (${{ matrix.arch }})
         run: |
           cargo narf build build --arch=${{ matrix.arch }} \

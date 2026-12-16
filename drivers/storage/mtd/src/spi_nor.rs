@@ -8,8 +8,11 @@
 //   Derived work from Linux: https://github.com/torvalds/linux/blob/v7.4-rc7/drivers/mtd/spi-nor/core.h
 // - include/linux/mtd/spi-nor.h (GPL-2.0+)
 //   Derived work from Linux: https://github.com/torvalds/linux/blob/v7.4-rc7/include/linux/mtd/spi-nor.h
+// - drivers/mtd/spi-nor/otp.c (GPL-2.0)
+//   Derived work from Linux: https://github.com/torvalds/linux/blob/v7.4-rc7/drivers/mtd/spi-nor/otp.c
+//   Original author: Michael Walle
 // - drivers/mtd/spi-nor/winbond.c, macronix.c, gigadevice.c (GPL-2.0)
-//   (part entries only)
+//   (part entries and the Winbond OTP operations)
 //   Derived work from Linux: https://github.com/torvalds/linux/blob/v7.4-rc7/drivers/mtd/spi-nor/winbond.c
 //   Derived work from Linux: https://github.com/torvalds/linux/blob/v7.4-rc7/drivers/mtd/spi-nor/macronix.c
 //   Derived work from Linux: https://github.com/torvalds/linux/blob/v7.4-rc7/drivers/mtd/spi-nor/gigadevice.c
@@ -33,18 +36,21 @@
 //! uniform erase with the 4 KiB sector preferred
 //! (`CONFIG_MTD_SPI_NOR_USE_4K_SECTORS=y`), chip erase, 3- and 4-byte
 //! addressing (4BAIT opcodes, EN4B, WREN+EN4B or BRWR) and the
-//! WIP-polling ready check. Not ported: dual/quad/octal and DTR
-//! protocols, the sector map table (non-uniform erase), block
-//! protection (`swp.c`), OTP, manufacturer fixups, read-while-write,
-//! soft reset and suspend/resume.
+//! WIP-polling ready check, and the user OTP area of parts with
+//! security registers (`otp.c`: Read/Program/Erase Security Register
+//! and the SR2 lock bits, as on the Winbond parts that describe one).
+//! Not ported: dual/quad/octal and DTR protocols, the sector map table
+//! (non-uniform erase), block protection (`swp.c`), manufacturer
+//! fixups, read-while-write, soft reset and suspend/resume.
 
 use alloc::boxed::Box;
 use alloc::sync::Arc;
+use alloc::vec::Vec;
 use core::cell::UnsafeCell;
 use core::sync::atomic::{AtomicBool, Ordering};
 
 use crate::spi_mem::{SpiMem, SpiMemOp};
-use crate::{EccReport, MtdError, MtdGeometry, MtdInfo, MtdOps};
+use crate::{otp_op, EccReport, MtdError, MtdGeometry, MtdInfo, MtdOps, OtpInfo, OTP_INFO_SIZE};
 
 /// `SPINOR_OP_*` opcodes (`include/linux/mtd/spi-nor.h`).
 pub mod op {
@@ -68,6 +74,16 @@ pub mod op {
     pub const CHIP_ERASE: u8 = 0xc7;
     /// Sector erase (usually 64 KiB).
     pub const SE: u8 = 0xd8;
+    /// Write Status Register 1 (and SR2 with a second byte).
+    pub const WRSR: u8 = 0x01;
+    /// Read Configuration Register (SR2 on Winbond parts).
+    pub const RDCR: u8 = 0x35;
+    /// Erase Security Register.
+    pub const ESECR: u8 = 0x44;
+    /// Program Security Register.
+    pub const PSECR: u8 = 0x42;
+    /// Read Security Register.
+    pub const RSECR: u8 = 0x48;
     /// Read JEDEC ID.
     pub const RDID: u8 = 0x9f;
     /// Read SFDP.
@@ -94,6 +110,9 @@ pub mod op {
 
 /// Status register 1: write in progress.
 pub const SR_WIP: u8 = 1 << 0;
+/// Status register 2: `SR2_LB1`..`SR2_LB3`, the security register
+/// lock bits.
+pub const SR2_LB: [u8; 3] = [1 << 3, 1 << 4, 1 << 5];
 /// Status register 1: write enable latch.
 pub const SR_WEL: u8 = 1 << 1;
 
@@ -125,7 +144,50 @@ pub struct FlashInfo {
     pub sector_size: u32,
     /// `SECT_4K` in `no_sfdp_flags`.
     pub sect_4k: bool,
+    /// `otp`: the security-register OTP area, if the part has one.
+    pub otp: Option<OtpOrg>,
 }
+
+/// `struct spi_nor_otp_organization`: `n_regions` regions of `len`
+/// bytes, region `i` at flash address `base + i * offset`. The MTD
+/// layer sees them back to back from offset 0.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct OtpOrg {
+    /// Bytes per region.
+    pub len: u32,
+    /// Address of region 0 in the security-register space.
+    pub base: u32,
+    /// Distance between regions.
+    pub offset: u32,
+    /// Number of regions.
+    pub n_regions: u32,
+}
+
+impl OtpOrg {
+    /// `spi_nor_otp_size()`.
+    pub const fn size(&self) -> u64 {
+        self.len as u64 * self.n_regions as u64
+    }
+
+    /// `spi_nor_otp_region_start()`.
+    const fn region_start(&self, region: u32) -> u64 {
+        self.base as u64 + region as u64 * self.offset as u64
+    }
+}
+
+/// `SNOR_OTP(len, n_regions, base, offset)`.
+const fn snor_otp(len: u32, n_regions: u32, base: u32, offset: u32) -> OtpOrg {
+    OtpOrg {
+        len,
+        base,
+        offset,
+        n_regions,
+    }
+}
+
+/// The Winbond security registers: three 256-byte registers at
+/// 0x1000, 0x2000 and 0x3000.
+pub const WINBOND_OTP: OtpOrg = snor_otp(256, 3, 0x1000, 0x1000);
 
 const fn part(name: &'static str, id: &'static [u8], size: u64, sect_4k: bool) -> FlashInfo {
     FlashInfo {
@@ -134,6 +196,20 @@ const fn part(name: &'static str, id: &'static [u8], size: u64, sect_4k: bool) -
         size,
         sector_size: 0,
         sect_4k,
+        otp: None,
+    }
+}
+
+const fn part_otp(
+    name: &'static str,
+    id: &'static [u8],
+    size: u64,
+    sect_4k: bool,
+    otp: OtpOrg,
+) -> FlashInfo {
+    FlashInfo {
+        otp: Some(otp),
+        ..part(name, id, size, sect_4k)
     }
 }
 
@@ -142,7 +218,8 @@ const MIB: u64 = 1024 * 1024;
 
 /// Part entries, in `manufacturers[]` order (GigaDevice, Macronix,
 /// Winbond). Only the legacy entries that carry a size are ported;
-/// newer parts are handled by the SFDP-only generic part.
+/// newer parts are handled by the SFDP-only generic part, apart from
+/// the Winbond parts ported for their OTP description.
 pub static PARTS: &[FlashInfo] = &[
     part("gd25q16", &[0xc8, 0x40, 0x15], 2 * MIB, true),
     part("gd25q32", &[0xc8, 0x40, 0x16], 4 * MIB, true),
@@ -167,6 +244,10 @@ pub static PARTS: &[FlashInfo] = &[
     part("w25q32", &[0xef, 0x40, 0x16], 4 * MIB, true),
     part("w25q64", &[0xef, 0x40, 0x17], 8 * MIB, true),
     part("w25q128", &[0xef, 0x40, 0x18], 16 * MIB, true),
+    part_otp("w25q32dw", &[0xef, 0x60, 0x16], 4 * MIB, true, WINBOND_OTP),
+    part_otp("w25q512nwq", &[0xef, 0x60, 0x20], 0, false, WINBOND_OTP),
+    part_otp("w25q32jwm", &[0xef, 0x80, 0x16], 4 * MIB, true, WINBOND_OTP),
+    part_otp("w25q512nwm", &[0xef, 0x80, 0x20], 0, false, WINBOND_OTP),
 ];
 
 /// `spi_nor_generic_flash`: a part described only by its SFDP.
@@ -176,6 +257,7 @@ pub static GENERIC: FlashInfo = FlashInfo {
     size: 0,
     sector_size: 0,
     sect_4k: false,
+    otp: None,
 };
 
 /// `spi_nor_match_id()`.
@@ -520,6 +602,86 @@ fn write_disable(mem: &mut dyn SpiMem) -> Result<(), MtdError> {
     exec(mem, SpiMemOp::cmd(op::WRDI))
 }
 
+/// `spi_nor_read_sr2()` with the default `RDCR` opcode.
+fn read_sr2(mem: &mut dyn SpiMem) -> Result<u8, MtdError> {
+    let mut sr = [0u8; 1];
+    exec(mem, SpiMemOp::cmd(op::RDCR).data_in(&mut sr))?;
+    Ok(sr[0])
+}
+
+/// `spi_nor_write_sr1_and_sr2_and_check()` with the default
+/// two-byte `WRSR`: write both, wait, read both back.
+fn write_sr1_and_sr2_and_check(mem: &mut dyn SpiMem, sr: [u8; 2]) -> Result<(), MtdError> {
+    write_enable(mem)?;
+    exec(mem, SpiMemOp::cmd(op::WRSR).data_out(&sr))?;
+    wait_till_ready(mem, READY_WAIT_US)?;
+    if read_sr(mem)? != sr[0] || read_sr2(mem)? != sr[1] {
+        return Err(MtdError::Io);
+    }
+    Ok(())
+}
+
+// ── OTP: drivers/mtd/spi-nor/otp.c ──────────────────────────────────
+
+/// `spi_nor_otp_lock_bit_cr()`.
+fn otp_lock_bit(region: u32) -> Result<u8, MtdError> {
+    SR2_LB
+        .get(region as usize)
+        .copied()
+        .ok_or(MtdError::Invalid)
+}
+
+/// `spi_nor_otp_is_locked_sr2()`.
+fn otp_is_locked_sr2(mem: &mut dyn SpiMem, region: u32) -> Result<bool, MtdError> {
+    let bit = otp_lock_bit(region)?;
+    Ok(read_sr2(mem)? & bit != 0)
+}
+
+/// `spi_nor_otp_lock_sr2()`: set the region's lock bit for good.
+fn otp_lock_sr2(mem: &mut dyn SpiMem, region: u32) -> Result<(), MtdError> {
+    let bit = otp_lock_bit(region)?;
+    let sr1 = read_sr(mem)?;
+    let sr2 = read_sr2(mem)?;
+    if sr2 & bit != 0 {
+        return Ok(());
+    }
+    write_sr1_and_sr2_and_check(mem, [sr1, sr2 | bit])
+}
+
+/// `spi_nor_otp_write_secr()`: WREN, one Program Security Register
+/// (as much as the controller takes), wait. Returns the bytes
+/// written.
+fn otp_write_secr(
+    mem: &mut dyn SpiMem,
+    addr_nbytes: u8,
+    addr: u64,
+    buf: &[u8],
+) -> Result<usize, MtdError> {
+    write_enable(mem)?;
+    let n = mem
+        .max_data_len(1 + addr_nbytes as usize)
+        .ok_or(MtdError::Invalid)?
+        .min(buf.len());
+    if n == 0 {
+        return Err(MtdError::Invalid);
+    }
+    exec(
+        mem,
+        SpiMemOp::cmd(op::PSECR)
+            .with_addr(addr_nbytes, addr)
+            .data_out(&buf[..n]),
+    )?;
+    wait_till_ready(mem, READY_WAIT_US)?;
+    Ok(n)
+}
+
+/// `spi_nor_otp_erase_secr()`.
+fn otp_erase_secr(mem: &mut dyn SpiMem, addr_nbytes: u8, addr: u64) -> Result<(), MtdError> {
+    write_enable(mem)?;
+    exec(mem, SpiMemOp::cmd(op::ESECR).with_addr(addr_nbytes, addr))?;
+    wait_till_ready(mem, READY_WAIT_US)
+}
+
 /// `spi_nor_set_4byte_addr_mode()` with `enable`.
 fn set_4byte_addr_mode(
     mem: &mut dyn SpiMem,
@@ -570,6 +732,121 @@ impl SpiNor {
     /// The selected opcodes and address width.
     pub fn setup(&self) -> NorSetup {
         self.setup
+    }
+
+    /// The OTP organisation when the OTP hooks are set
+    /// (`spi_nor_set_mtd_otp_ops()`: only for power-of-two regions).
+    pub fn otp(&self) -> Option<OtpOrg> {
+        self.info
+            .otp
+            .filter(|o| o.len.is_power_of_two() && o.n_regions != 0)
+    }
+
+    fn otp_org(&self) -> Result<OtpOrg, MtdError> {
+        self.otp().ok_or(MtdError::NotSupported)
+    }
+
+    /// `spi_nor_mtd_otp_range_is_locked()`: any locked region in the
+    /// range locks all of it.
+    fn otp_range_is_locked(
+        mem: &mut dyn SpiMem,
+        org: OtpOrg,
+        ofs: u64,
+        len: u64,
+    ) -> Result<bool, MtdError> {
+        let first = (ofs / org.len as u64) as u32;
+        let last = ((ofs + len - 1) / org.len as u64) as u32;
+        for region in first..=last {
+            if otp_is_locked_sr2(mem, region)? {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
+    /// `spi_nor_mtd_otp_read_write()`: the OTP bytes `[ofs, ofs +
+    /// total)` as `(flash address, buffer range)` pieces, one region
+    /// at a time.
+    fn otp_pieces(org: OtpOrg, ofs: u64, done: usize, total: usize) -> (u64, usize) {
+        let rlen = org.len as u64;
+        let at = ofs + done as u64;
+        let rofs = at & (rlen - 1);
+        let len = (total - done).min((rlen - rofs) as usize);
+        (org.region_start((at / rlen) as u32) + rofs, len)
+    }
+
+    /// `spi_nor_mtd_otp_read_write()` for a read.
+    fn otp_read(&self, ofs: u64, buf: &mut [u8]) -> Result<usize, MtdError> {
+        let org = self.otp_org()?;
+        if ofs >= org.size() {
+            return Ok(0);
+        }
+        let total = (org.size() - ofs).min(buf.len() as u64) as usize;
+        let mut g = self.mem.lock();
+        let mut done = 0;
+        while done < total {
+            let (addr, len) = Self::otp_pieces(org, ofs, done, total);
+            // spi_nor_otp_read_secr(): 8 dummy clocks.
+            let n = read_data(
+                g.mem(),
+                op::RSECR,
+                self.setup.addr_nbytes,
+                1,
+                addr,
+                &mut buf[done..done + len],
+            )?;
+            if n == 0 {
+                return Err(MtdError::Io);
+            }
+            done += n;
+        }
+        Ok(done)
+    }
+
+    /// `spi_nor_mtd_otp_read_write()` for a write: `EROFS` when any
+    /// region in the range is locked.
+    fn otp_write(&self, ofs: u64, buf: &[u8]) -> Result<usize, MtdError> {
+        let org = self.otp_org()?;
+        if ofs >= org.size() {
+            return Ok(0);
+        }
+        let total = (org.size() - ofs).min(buf.len() as u64) as usize;
+        if total == 0 {
+            return Ok(0);
+        }
+        let mut g = self.mem.lock();
+        if Self::otp_range_is_locked(g.mem(), org, ofs, total as u64)? {
+            return Err(MtdError::ReadOnly);
+        }
+        let mut done = 0;
+        while done < total {
+            let (addr, len) = Self::otp_pieces(org, ofs, done, total);
+            let n = otp_write_secr(
+                g.mem(),
+                self.setup.addr_nbytes,
+                addr,
+                &buf[done..done + len],
+            )?;
+            if n == 0 {
+                return Err(MtdError::Io);
+            }
+            done += n;
+        }
+        Ok(done)
+    }
+
+    /// Whole regions only, inside the area (`spi_nor_mtd_otp_lock()`
+    /// and `spi_nor_mtd_otp_erase()`).
+    fn otp_regions(org: OtpOrg, from: u64, len: u64) -> Result<core::ops::Range<u32>, MtdError> {
+        let rlen = org.len as u64;
+        match from.checked_add(len) {
+            Some(end) if end <= org.size() => {}
+            _ => return Err(MtdError::Invalid),
+        }
+        if len % rlen != 0 || from % rlen != 0 {
+            return Err(MtdError::Invalid);
+        }
+        Ok((from / rlen) as u32..((from + len) / rlen) as u32)
     }
 
     fn erase_dice(&self, mem: &mut dyn SpiMem) -> Result<(), MtdError> {
@@ -659,6 +936,74 @@ impl MtdOps for SpiNor {
 
     fn sync(&self) {
         drop(self.mem.lock());
+    }
+
+    // spi_nor_set_mtd_otp_ops(): the user hooks only; the factory
+    // variants of some parts are not described.
+    fn otp_ops(&self) -> u32 {
+        if self.otp().is_some() {
+            otp_op::USER_INFO
+                | otp_op::USER_READ
+                | otp_op::USER_WRITE
+                | otp_op::USER_LOCK
+                | otp_op::USER_ERASE
+        } else {
+            0
+        }
+    }
+
+    // spi_nor_mtd_otp_info()
+    fn get_user_prot_info(&self, len: usize) -> Result<Vec<OtpInfo>, MtdError> {
+        let org = self.otp_org()?;
+        if len < org.n_regions as usize * OTP_INFO_SIZE {
+            return Err(MtdError::NoSpace);
+        }
+        let mut g = self.mem.lock();
+        let mut out = Vec::with_capacity(org.n_regions as usize);
+        for i in 0..org.n_regions {
+            out.push(OtpInfo {
+                start: i * org.len,
+                length: org.len,
+                locked: u32::from(otp_is_locked_sr2(g.mem(), i)?),
+            });
+        }
+        Ok(out)
+    }
+
+    fn read_user_prot_reg(&self, from: u64, buf: &mut [u8]) -> Result<usize, MtdError> {
+        self.otp_read(from, buf)
+    }
+
+    fn write_user_prot_reg(&self, to: u64, buf: &[u8]) -> Result<usize, MtdError> {
+        self.otp_write(to, buf)
+    }
+
+    // spi_nor_mtd_otp_lock()
+    fn lock_user_prot_reg(&self, from: u64, len: u64) -> Result<(), MtdError> {
+        let org = self.otp_org()?;
+        let regions = Self::otp_regions(org, from, len)?;
+        let mut g = self.mem.lock();
+        for region in regions {
+            otp_lock_sr2(g.mem(), region)?;
+        }
+        Ok(())
+    }
+
+    // spi_nor_mtd_otp_erase()
+    fn erase_user_prot_reg(&self, from: u64, len: u64) -> Result<(), MtdError> {
+        let org = self.otp_org()?;
+        if len == 0 {
+            return Ok(());
+        }
+        let regions = Self::otp_regions(org, from, len)?;
+        let mut g = self.mem.lock();
+        if Self::otp_range_is_locked(g.mem(), org, from, len)? {
+            return Err(MtdError::ReadOnly);
+        }
+        for region in regions {
+            otp_erase_secr(g.mem(), self.setup.addr_nbytes, org.region_start(region))?;
+        }
+        Ok(())
     }
 }
 

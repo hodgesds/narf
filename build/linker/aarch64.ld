@@ -383,6 +383,14 @@ SECTIONS
      * 1 GiB block at L0[511]/L1[1]. */
     PROVIDE(stack_top_virt = stack_top + KERNEL_VIRT_BASE);
 
+    /* Compiler frame sizes (-Z emit-stack-sizes) for the stack-frame
+     * budget gate. Non-alloc and pinned at address 0: not part of the
+     * loaded image, and its absolute relocations stay out of the KASLR
+     * slide classification (which selects by section address). */
+    .stack_sizes 0 : {
+        KEEP(*(.stack_sizes .stack_sizes.*))
+    }
+
     /DISCARD/ : {
         *(.eh_frame*)
         *(.comment)

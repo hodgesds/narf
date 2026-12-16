@@ -3094,6 +3094,86 @@ mod tests {
         )
     }
 
+    /// Guest payload fixture, state half: a fresh vCPU's
+    /// reset image syncs into the VMCB as the architectural
+    /// reset state (not the old zeros), and the VMM's
+    /// payload setup — flat long-mode sregs + entry regs,
+    /// the shape a minimal VMM installs for the serial/HLT
+    /// payload — replaces it wholesale with no reset
+    /// residue. Fixture only: no VMRUN, no hardware claim;
+    /// the live payload run still needs SVM silicon/
+    /// nesting (see `svm_payload_skip_reason`).
+    #[test]
+    fn reset_image_then_payload_setup_syncs_to_vmcb() {
+        let mut vcpu = Vcpu::new(0);
+        let mut vmcb = Vmcb::zeroed();
+        let mut guest = svm::GuestRegs::default();
+        let mut cr8 = 0;
+        regs_to_svm(&vcpu.regs, &mut vmcb, &mut guest);
+        sregs_to_svm(&vcpu.sregs, &mut vmcb, &mut cr8);
+        assert_eq!({ vmcb.save.rip }, 0xfff0);
+        assert_eq!({ vmcb.save.rflags }, 0x2);
+        assert_eq!({ vmcb.save.rsp }, 0);
+        assert_eq!({ vmcb.save.cs.selector }, 0xf000);
+        assert_eq!({ vmcb.save.cs.base }, 0xffff_0000);
+        assert_eq!({ vmcb.save.cs.limit }, 0xffff);
+        assert_eq!({ vmcb.save.cs.attrib }, 0x9b);
+        assert_eq!({ vmcb.save.ds.attrib }, 0x93);
+        assert_eq!({ vmcb.save.ss.attrib }, 0x93);
+        assert_eq!({ vmcb.save.tr.attrib }, 0x8b);
+        assert_eq!({ vmcb.save.ldtr.attrib }, 0x82);
+        assert_eq!({ vmcb.save.gdtr.limit }, 0xffff);
+        assert_eq!({ vmcb.save.idtr.limit }, 0xffff);
+        assert_eq!({ vmcb.save.cr0 }, 0x6000_0010);
+        assert_eq!({ vmcb.save.cr3 }, 0);
+        assert_eq!({ vmcb.save.cr4 }, 0);
+        // EFER reset zero; SVME is the host-owned forced bit.
+        assert_eq!({ vmcb.save.efer }, svm::EFER_SVME);
+        assert_eq!({ vmcb.save.cpl }, 0);
+        // Sync-out round-trips the reset image, apic_base
+        // preserved from the stored image.
+        let back = sregs_from_svm(&vmcb, cr8, &vcpu.sregs);
+        assert_eq!(back, vcpu.sregs);
+
+        // VMM payload setup: entry at 0x4000, stack top
+        // 0x1_0000, flat long-mode segments + paging CRs.
+        vcpu.regs.words[16] = 0x4000; // rip
+        vcpu.regs.words[R_RSP] = 0x1_0000;
+        vcpu.regs.words[17] = 0x2;
+        let mut sregs = Sregs::default();
+        let seg = |image: &mut [u8; 312], off: usize, sel: u16, type_: u8, l: u8| {
+            put_u32(image, off + 8, 0xffff_ffff);
+            image[off + 12..off + 14].copy_from_slice(&sel.to_le_bytes());
+            image[off + 14] = type_;
+            image[off + 15] = 1; // present
+            image[off + 17] = 1; // db
+            image[off + 18] = 1; // s
+            image[off + 19] = l;
+            image[off + 20] = 1; // g
+        };
+        seg(&mut sregs.image, SREG_CS, 0x08, 0xb, 1);
+        seg(&mut sregs.image, SREG_DS, 0x10, 0x3, 0);
+        seg(&mut sregs.image, SREG_SS, 0x10, 0x3, 0);
+        put_u64(&mut sregs.image, SREG_CR0, svm::GUEST_CR0_LONG_MODE);
+        put_u64(&mut sregs.image, SREG_CR3, 0x1000);
+        put_u64(&mut sregs.image, SREG_CR4, svm::GUEST_CR4_LONG_MODE);
+        put_u64(&mut sregs.image, SREG_EFER, 0xd00);
+        vcpu.sregs = sregs;
+        regs_to_svm(&vcpu.regs, &mut vmcb, &mut guest);
+        sregs_to_svm(&vcpu.sregs, &mut vmcb, &mut cr8);
+        assert_eq!({ vmcb.save.rip }, 0x4000);
+        assert_eq!({ vmcb.save.rsp }, 0x1_0000);
+        // No reset residue: CS base/selector/limit are the
+        // payload's flat segment, not F000/FFFF0000/FFFF.
+        assert_eq!({ vmcb.save.cs.selector }, 0x08);
+        assert_eq!({ vmcb.save.cs.base }, 0);
+        assert_eq!({ vmcb.save.cs.limit }, 0xffff_ffff);
+        assert_eq!({ vmcb.save.cs.attrib }, 0x0a9b);
+        assert_eq!({ vmcb.save.cr0 }, svm::GUEST_CR0_LONG_MODE);
+        assert_eq!({ vmcb.save.cr3 }, 0x1000);
+        assert_eq!({ vmcb.save.efer }, 0xd00 | svm::EFER_SVME);
+    }
+
     #[test]
     fn bridge_constructs_real_svm_backend_per_vcpu() {
         let caps = fixture_caps();

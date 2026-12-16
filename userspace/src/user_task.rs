@@ -1733,7 +1733,8 @@ mod realtime_park_tests {
 /// resume that lands between the two is not lost.
 fn park_while_stopped(waker: &core::task::Waker) -> bool {
     let tp = crate::handlers::current_task_id();
-    let stopped = || crate::handlers::is_task_stopped(tp);
+    // A stop, a trap or the cgroup freezer (`crate::jobctl::parked`).
+    let stopped = || crate::jobctl::parked(tp);
     if !stopped() {
         return false;
     }
@@ -1773,13 +1774,13 @@ fn park_should_block(
         }
     }
 
-    // A stop of the process or a trap (`stop_sleep` in the legacy model):
-    // parked until SIGCONT, the tracer or SIGKILL clears the flag and wakes the
-    // signal waker. Armed before the second look, so that a resume between the
+    // A stop of the process, a trap or the cgroup freezer (`stop_sleep` in the
+    // legacy model): parked until SIGCONT, the tracer, a thaw or SIGKILL
+    // clears the flag and wakes the signal waker. Armed before the second look, so that a resume between the
     // two is not lost.
-    if crate::handlers::is_task_stopped(task_id) {
+    if crate::jobctl::parked(task_id) {
         crate::handlers::register_signal_waker(task_id, waker.clone());
-        if !crate::handlers::is_task_stopped(task_id) {
+        if !crate::jobctl::parked(task_id) {
             crate::handlers::drop_signal_waker(task_id);
             uc.sleep_deadline_ns.store(0, Ordering::Release);
             return false;
@@ -2292,9 +2293,10 @@ pub(crate) fn own_stack_wait(
     }
 }
 
-/// Sleep in a stop, `TASK_STOPPED` or `TASK_TRACED`, until none of `flags`
-/// ([`crate::jobctl::STOPPED`], [`crate::jobctl::TRACED`]) is set for the
-/// running thread any more: SIGCONT, its tracer or SIGKILL ends it. Whoever
+/// Sleep in a stop, `TASK_STOPPED` or `TASK_TRACED`, or in the cgroup freezer,
+/// until none of `flags` ([`crate::jobctl::STOPPED`], [`crate::jobctl::TRACED`],
+/// [`crate::jobctl::CGROUP_FROZEN`]) holds the running thread any more:
+/// SIGCONT, its tracer, a thaw or SIGKILL ends it. Whoever
 /// clears the flag wakes the thread's signal waker, which is armed before each
 /// look. A freeze stops the thread here too.
 ///
@@ -2305,7 +2307,7 @@ pub(crate) fn own_stack_wait(
 #[track_caller]
 pub(crate) fn stop_sleep(ctx: &mut dyn crate::syscall::TrapContext, flags: u32) -> bool {
     let task = crate::handlers::current_task_id();
-    let stopped = || crate::jobctl::flags(task) & flags != 0;
+    let stopped = || crate::jobctl::holds(task, flags);
     if !stopped() {
         return true;
     }

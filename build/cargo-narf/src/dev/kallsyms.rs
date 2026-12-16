@@ -185,6 +185,18 @@ fn symbols(bytes: &[u8], elf: &Elf) -> Result<Vec<RawSym>> {
     Ok(out)
 }
 
+/// Value of one named `.symtab` symbol, for callers that must pin a
+/// layout contract in the linked image (the bzImage emitter checks
+/// `bzimage_entry64` sits at load base + 0x200). `Ok(None)` when the
+/// symbol is absent; a stripped image is an error, as in `symbols`.
+pub(crate) fn symbol_value(bytes: &[u8], name: &str) -> Result<Option<u64>> {
+    let elf = parse_sections(bytes)?;
+    Ok(symbols(bytes, &elf)?
+        .into_iter()
+        .find(|sym| sym.name == name)
+        .map(|sym| sym.value))
+}
+
 /// The letter `nm(1)` prints for a symbol (binutils `bfd_decode_symclass`),
 /// or `None` for the section/file symbols `nm` does not list.
 fn nm_type(sym: &RawSym, sections: &[Section]) -> Option<u8> {
