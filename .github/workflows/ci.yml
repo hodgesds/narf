@@ -587,6 +587,7 @@ jobs:
             python3-cryptography \
             ovmf \
             qemu-efi-aarch64 \
+            efi-shell-aa64 \
             xorriso \
             grub-common \
             grub-efi-amd64-bin \
