@@ -215,6 +215,31 @@ pub fn sha1(data: &[u8]) -> [u8; 20] {
     h.finalize()
 }
 
+/// [`sha1`] on the portable compression on every CPU: `sha1-generic`,
+/// the reference the CPU drivers are fuzzed against.
+#[cfg(feature = "kernel")]
+pub(crate) fn sha1_portable(data: &[u8]) -> [u8; 20] {
+    let mut state = Sha1::new().state;
+    let (blocks, rest) = crate::as_blocks::<64>(data);
+    for b in blocks {
+        Sha1::compress_block(&mut state, b);
+    }
+    // FIPS 180-4 §5.1.1 padding of the tail, in one or two blocks.
+    let mut tail = [0u8; 128];
+    tail[..rest.len()].copy_from_slice(rest);
+    tail[rest.len()] = 0x80;
+    let n = if rest.len() < 56 { 64 } else { 128 };
+    tail[n - 8..n].copy_from_slice(&(data.len() as u64).wrapping_mul(8).to_be_bytes());
+    for b in crate::as_blocks::<64>(&tail[..n]).0 {
+        Sha1::compress_block(&mut state, b);
+    }
+    let mut out = [0u8; 20];
+    for (o, w) in out.chunks_exact_mut(4).zip(state) {
+        o.copy_from_slice(&w.to_be_bytes());
+    }
+    out
+}
+
 // ── HMAC-SHA1 (RFC 2104 §2) ─────────────────────────────────────────
 
 /// HMAC-SHA1 over `data` using `key`. Returns the 20-byte tag.
@@ -388,4 +413,31 @@ pub mod tests {
         TestResult::Pass
     }
     kernel_test_in!("crypto/pbkdf2_sha1", smoke_wpa2_pmk_length_and_determinism);
+}
+
+#[cfg(all(test, feature = "kernel"))]
+mod portable_tests {
+    /// The portable SHA-1 (`sha1-generic`) gives FIPS 180-2's "abc"
+    /// digest and agrees with the library one (SHA-NI / AVX2 / AVX /
+    /// SSSE3 on x86_64) across the padding boundaries.
+    #[test]
+    fn sha1_portable_matches_library() {
+        assert_eq!(
+            super::sha1_portable(b"abc"),
+            [
+                0xa9, 0x99, 0x3e, 0x36, 0x47, 0x06, 0x81, 0x6a, 0xba, 0x3e, 0x25, 0x71, 0x78, 0x50,
+                0xc2, 0x6c, 0x9c, 0xd0, 0xd8, 0x9d
+            ]
+        );
+        let data: [u8; 1100] = core::array::from_fn(|i| (i * 7 + i / 256) as u8);
+        for n in [
+            0, 1, 55, 56, 57, 63, 64, 65, 119, 120, 127, 128, 129, 1000, 1100,
+        ] {
+            assert_eq!(
+                super::sha1_portable(&data[..n]),
+                super::sha1(&data[..n]),
+                "len {n}"
+            );
+        }
+    }
 }

@@ -77,7 +77,7 @@ struct Sha1;
 
 impl HashImpl for Sha1 {
     fn digest(&self, _key: &[u8], data: Vec<u8>) -> CryptoFuture {
-        ready(Ok(crate::pbkdf2_sha1::sha1(&data).to_vec()))
+        ready(Ok(crate::pbkdf2_sha1::sha1_portable(&data).to_vec()))
     }
 }
 
@@ -966,7 +966,7 @@ impl AeadImpl for CcmAes {
 }
 
 /// `rfc7539(chacha20,poly1305)`: 256-bit key, 96-bit nonce, 16-byte
-/// tag (RFC 8439 §2.8), over the in-tree implementation.
+/// tag (RFC 8439 §2.8), over the in-tree implementation's portable path.
 struct ChaChaPoly;
 
 impl AeadImpl for ChaChaPoly {
@@ -988,7 +988,7 @@ impl AeadImpl for ChaChaPoly {
             let n: &[u8; 12] = nonce.try_into().map_err(|_| CryptoError::BadIv)?;
             match dir {
                 Dir::Encrypt => {
-                    let tag = crate::aead::chacha20_poly1305_seal(k, n, &aad, &mut data);
+                    let tag = crate::aead::chacha20_poly1305_seal_portable(k, n, &aad, &mut data);
                     data.extend_from_slice(&tag);
                     Ok(data)
                 }
@@ -999,7 +999,7 @@ impl AeadImpl for ChaChaPoly {
                         .as_slice()
                         .try_into()
                         .map_err(|_| CryptoError::BadLength)?;
-                    if crate::aead::chacha20_poly1305_open(k, n, &aad, &mut data, tag) {
+                    if crate::aead::chacha20_poly1305_open_portable(k, n, &aad, &mut data, tag) {
                         Ok(data)
                     } else {
                         Err(CryptoError::Auth)
@@ -1584,7 +1584,10 @@ mod host_tests {
     /// Every generic implementation passes its known-answer vectors.
     #[test]
     fn generic_set_passes_vectors() {
-        for (info, imp) in super::algorithms().into_iter().chain(super::kem_algorithms()) {
+        for (info, imp) in super::algorithms()
+            .into_iter()
+            .chain(super::kem_algorithms())
+        {
             assert!(
                 super::super::testmgr::run(&info, &imp),
                 "{} failed its vectors",

@@ -205,6 +205,16 @@ impl fmt::Debug for Poly1305 {
 }
 
 impl Poly1305 {
+    /// [`Poly1305::new`] on the 26-bit limbs on every CPU (no CPU fast
+    /// path): what the crypto API's generic drivers use.
+    pub(crate) fn new_portable(key: &[u8; 32]) -> Self {
+        let p = Self::new(key);
+        // Dropping the radix-2^64 state wipes it.
+        #[cfg(all(target_arch = "x86_64", any(test, feature = "kernel")))]
+        let p = Self { fast: None, ..p };
+        p
+    }
+
     /// Initialize Poly1305 with a 32-byte key.
     /// The first 16 bytes are 'r', the second 16 bytes are 's'.
     pub fn new(key: &[u8; 32]) -> Self {
@@ -303,8 +313,7 @@ impl Poly1305 {
 /// compare the x86_64 radix-2^64 path against it).
 #[cfg(all(test, target_arch = "x86_64"))]
 pub(crate) fn poly1305_portable_for_test(key: &[u8; 32], m: &[u8]) -> [u8; 16] {
-    let mut p = Poly1305::new(key);
-    p.fast = None;
+    let mut p = Poly1305::new_portable(key);
     p.update(m);
     p.finalize()
 }
