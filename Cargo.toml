@@ -132,6 +132,8 @@ members = [
     "drivers/platform",
     "drivers/platform/system76_kbd",
     "drivers/platform/acpi_input",
+    "drivers/platform/samsung_hotkey",
+    "drivers/platform/thinkpad_hkey",
     "drivers/platform/thinkpad_led",
     "drivers/pwm-lpss",
     "drivers/soc/qcom",

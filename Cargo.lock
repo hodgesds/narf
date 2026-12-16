@@ -2416,7 +2416,9 @@ dependencies = [
  "narf-drivers",
  "narf-drivers-extcon",
  "narf-drivers-platform-acpi-input",
+ "narf-drivers-platform-samsung-hotkey",
  "narf-drivers-platform-system76-kbd",
+ "narf-drivers-platform-thinkpad-hkey",
  "narf-drivers-platform-thinkpad-led",
  "narf-drivers-tpm",
  "narf-filesystem",
@@ -2448,10 +2450,31 @@ dependencies = [
 ]
 
 [[package]]
+name = "narf-drivers-platform-samsung-hotkey"
+version = "7.0.0"
+dependencies = [
+ "narf-aml",
+ "narf-driver-macros",
+ "narf-input",
+ "narf-kernel-test",
+]
+
+[[package]]
 name = "narf-drivers-platform-system76-kbd"
 version = "7.0.0"
 dependencies = [
  "narf-driver-macros",
+]
+
+[[package]]
+name = "narf-drivers-platform-thinkpad-hkey"
+version = "7.0.0"
+dependencies = [
+ "narf-aml",
+ "narf-driver-macros",
+ "narf-drivers-platform-thinkpad-led",
+ "narf-input",
+ "narf-kernel-test",
 ]
 
 [[package]]

@@ -442,6 +442,8 @@ jobs:
             narf-drivers-virtio-blk \
             narf-drivers-platform-system76-kbd \
             narf-drivers-platform-acpi-input \
+            narf-drivers-platform-samsung-hotkey \
+            narf-drivers-platform-thinkpad-hkey \
             narf-drivers-fs-minix \
             narf-drivers-storage-vmd; do
             echo "=== build-module $pkg (${{ matrix.arch }}) ==="
