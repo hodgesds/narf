@@ -203,6 +203,15 @@ impl DumpSkb {
         true
     }
 
+    /// The attribute bytes one more message may still carry in this skb
+    /// (`skb_tailroom` less the netlink and generic-netlink headers), for
+    /// a dumpit that sizes a message to fit (`nla_nest_start` failing).
+    pub fn tailroom(&self) -> usize {
+        self.room
+            .saturating_sub(self.used)
+            .saturating_sub(NLMSG_HDRLEN + 4)
+    }
+
     /// `skb->len`: what a dumpit returns; 0 ends the dump.
     pub fn len(&self) -> usize {
         self.used
@@ -635,6 +644,7 @@ fn build_one(
     crate::ethtool::ensure_genl_registered();
     crate::macsec::genl::ensure_registered();
     crate::netdev_genl::ensure_registered();
+    crate::wireguard::netlink::ensure_registered();
     if request.len() < NLMSG_HDRLEN + 4 {
         return Err(());
     }

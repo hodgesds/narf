@@ -2045,6 +2045,10 @@ fn handle_udp6(
             )
         })
         .unwrap_or((0, 0));
+    // `encap_rcv` of a UDP tunnel socket (a `wireguard` device's).
+    if crate::wireguard::device::encap_rcv_v6(net_ns_id, src_ip, dst_ip, datagram, ifindex) {
+        return true;
+    }
     let delivered = crate::udp_sock::user_deliver(
         net_ns_id,
         &src_ip,

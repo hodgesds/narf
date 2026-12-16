@@ -1,9 +1,14 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 // Copyright (C) 2026 Daniel Hodges
-// Related Linux source (v7.4-rc5): drivers/net/wireguard/messages.h.
-//   https://github.com/torvalds/linux/blob/v7.4-rc5/drivers/net/wireguard/messages.h
+// SPDX-FileCopyrightText: NARF contributors
+// Related Linux source (v7.3-rc4): drivers/net/wireguard/messages.h,
+//   drivers/net/wireguard/device.c, drivers/net/wireguard/netlink.c,
+//   include/uapi/linux/wireguard.h
+// Linux kernel credits: see LICENSES.md.
 
-//! WireGuard packet codec — clean-room.
+//! WireGuard: the packet codec (this file) and, in the submodules, the
+//! Noise_IKpsk2 handshake, cookies, timers, the cryptokey routing table
+//! and the `wireguard` network device with its generic-netlink family.
 //!
 //! ## Sources (public only)
 //!
@@ -14,21 +19,55 @@
 //!   - §5.4 — handshake initiation / response message wire layout.
 //!   - §5.5 — cookie-reply message.
 //!   - §5.6 — transport-data message.
+//!   - §6 — timers.
 //! - **WireGuard Protocol & Cryptography** reference page.
 //!   <https://www.wireguard.com/protocol/>
+//! - RFC 6479 (replay window), RFC 7693 (BLAKE2s), RFC 2104 (HMAC),
+//!   RFC 7748 (X25519), RFC 8439 (ChaCha20-Poly1305).
 //!
-//! No GPL / Linux source consulted.
+//! The wire codec in this file is clean-room from those documents; no GPL
+//! source was consulted for it. The handshake computation, the cookie
+//! MACs and the replay window also follow the documents. What they leave
+//! to an implementation (keypair rotation, the initiation flood limit, the
+//! MAC-state checks, the timer hooks) and the device itself (link kind,
+//! MTU, socket and namespace handling, the generic-netlink ABI and its
+//! semantics) follow Linux's `drivers/net/wireguard/` (Copyright (C)
+//! 2015-2019 Jason A. Donenfeld, GPL-2.0) and
+//! `include/uapi/linux/wireguard.h`. Submodules that follow the driver
+//! closely are derived works: their headers carry that copyright and
+//! GPL-2.0-only. The others are NARF's own code whose behaviour matches
+//! the driver's.
 //!
-//! ## What this is
+//! ## What this file is
 //!
 //! Wire-format codec for the four WireGuard message types: framing,
-//! field offsets, type / reserved-byte validation. The actual
-//! cryptography (Curve25519 ECDH, BLAKE2s-keyed MAC, ChaCha20-
-//! Poly1305 AEAD) lives in `crypto/`; this module produces / parses
-//! the byte layout into / out of which those operations slot.
+//! field offsets, type / reserved-byte validation. The cryptography
+//! (Curve25519 ECDH, BLAKE2s-keyed MAC, ChaCha20-Poly1305 AEAD) lives in
+//! `crypto/` and is driven by the `noise` and `cookie` submodules; this module
+//! produces / parses the byte layout into / out of which those operations
+//! slot.
 
 extern crate alloc;
 use alloc::vec::Vec;
+
+pub mod addr;
+pub mod allowedips;
+pub mod cookie;
+pub mod device;
+#[cfg(any(test, feature = "kernel-test"))]
+mod device_tests;
+#[cfg(any(test, feature = "kernel-test"))]
+mod kat_tests;
+#[cfg(any(test, feature = "kernel-test"))]
+mod kat_vectors;
+pub mod netlink;
+pub mod noise;
+mod primitives;
+pub mod ratelimiter;
+pub mod replay;
+#[cfg(any(test, feature = "kernel-test"))]
+mod tests;
+pub mod timers;
 
 /// Message Type (whitepaper §5).
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
@@ -281,6 +320,10 @@ pub fn decode_transport_header(buf: &[u8]) -> Result<TransportHeader, WgError> {
 /// previously seen. A fresh peer state starts with `highest = 0`
 /// and `bitmap = 0` and rejects counter 0 (which is a Sentinel for
 /// "uninitialised" per WireGuard's nonce-once-per-key semantics).
+///
+/// The device does not use this: its receive path takes
+/// [`replay::ReplayCounter`], the 2048-bit RFC 6479 window in which
+/// counter 0 is the first valid nonce.
 #[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
 pub struct AntiReplay {
     pub highest: u64,
