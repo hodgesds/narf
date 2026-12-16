@@ -43,15 +43,61 @@
 
 #![no_std]
 
+#[cfg(feature = "builtin")]
 extern crate alloc;
 
+use narf_driver_macros::narf_driver;
+
+#[cfg(feature = "builtin")]
 pub mod dir;
+#[cfg(feature = "builtin")]
 pub mod inode;
+#[cfg(feature = "builtin")]
 pub mod node;
+/// Pure superblock decoder: the one piece both builds share.
 pub mod superblock;
+#[cfg(feature = "builtin")]
 pub mod volume;
 
+#[cfg(feature = "module")]
+mod module_probe;
+
+#[cfg(feature = "builtin")]
 mod tests;
+
+narf_driver! {
+    name: "minix",
+    module: {
+        version: "0.1.0",
+        license: "GPL-2.0-or-later",
+        author: "narf",
+        description: "MINIX filesystem (V1/V2/V3), phase-1 module mount/statfs",
+        target_domain: "block",
+        required_caps: "FilesystemDriver:Write",
+    },
+    register: do_register => i32,
+    exit: module_probe::exit,
+}
+
+/// Built-in registration. With `module-only` nothing is registered:
+/// the `minix` name stays free for a loaded `minix.ko`, whose
+/// registration would otherwise fail `-EBUSY` against the built-in
+/// type (module types never replace a built-in, issue #2952).
+#[cfg(feature = "builtin")]
+fn do_register() -> i32 {
+    register_fstypes();
+    0
+}
+
+/// Module registration on load: claim the `minix` type through
+/// `narf_fs_register`. The return value is the registration verdict,
+/// so a load against a kernel that still has the built-in type (no
+/// `module-only`) fails honestly with `-EBUSY` instead of loading a
+/// driver that can never mount.
+#[cfg(feature = "module")]
+fn do_register() -> i32 {
+    module_probe::register()
+}
 
 /// The root directory's inode number (`MINIX_ROOT_INO`). Inode 0 is
 /// reserved, so MINIX roots at 1 — not ext2's 2.
@@ -99,7 +145,12 @@ impl NameLen {
 }
 
 /// Register the named mount constructor without probing a device.
+/// A no-op under `module-only`: the composition point
+/// (`register_mount_types`) still calls this, but the name must stay
+/// unclaimed for the `.ko` (see `do_register`).
+#[cfg(feature = "builtin")]
 pub fn register_fstypes() {
+    #[cfg(not(feature = "module-only"))]
     narf_filesystem::register_block_fstype("minix", build_named);
 }
 
@@ -113,6 +164,7 @@ pub fn register_fstypes() {
 /// ordinary as `mount -t minix -o ro /dev/sdb1 /mnt` failed whenever the
 /// mounter left `ro` in the data (which `fsconfig(2)` callers and NARF's own
 /// `fsconfig` path do).
+#[cfg(all(feature = "builtin", not(feature = "module-only")))]
 fn build_named(
     source: &str,
     options: &str,

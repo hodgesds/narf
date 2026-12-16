@@ -191,4 +191,25 @@ impl Superblock {
             MinixVersion::V2 | MinixVersion::V3 => 4,
         }
     }
+
+    /// `minix_statfs` numbers in the `narf_fs_*` statfs slot order
+    /// (block size, blocks, blocks free, blocks available, files,
+    /// files free, name length, fragment size — `module_fs.rs`
+    /// `STAT_*`). Shared by the module frontend, whose only statfs
+    /// channel is that flat array; the built-in volume computes the
+    /// same values into `FsStat`. `free_zones`/`free_inodes` are the
+    /// caller's bitmap counts.
+    pub fn statfs_slots(&self, free_zones: u64, free_inodes: u64) -> [u64; 8] {
+        let zones = u64::from(self.nzones.saturating_sub(self.first_data_zone));
+        [
+            u64::from(self.block_size),
+            zones << self.log_zone_size,
+            free_zones << self.log_zone_size,
+            free_zones << self.log_zone_size,
+            u64::from(self.ninodes),
+            free_inodes,
+            self.name_len.bytes() as u64,
+            u64::from(self.block_size),
+        ]
+    }
 }

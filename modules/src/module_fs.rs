@@ -1274,6 +1274,22 @@ pub fn blk_flush(owner: u64, id: u64) -> i32 {
     }
 }
 
+/// Device geometry for a consumer handle: LBA size in bytes and
+/// capacity in LBAs (Linux `bdev_logical_block_size` /
+/// `bdev_nr_bytes`). Without it a module filesystem cannot form a
+/// legal [`blk_read`] at all — the transfer length must equal
+/// `count * lba_size`, and the LBA size is the device's, not the
+/// filesystem's (512 vs 4096). Returns `-EINVAL` for a handle this
+/// module does not own.
+pub fn blk_geometry(owner: u64, id: u64) -> Result<(u32, u64), i32> {
+    let handles = BLK_HANDLES.lock();
+    let handle = handles
+        .iter()
+        .find(|h| h.owner == owner && h.id == id)
+        .ok_or(EINVAL)?;
+    Ok((handle.dev.lba_size(), handle.dev.capacity()))
+}
+
 /// Close a consumer handle (Linux `blkdev_put`). Closing an unknown,
 /// foreign or already-closed handle is `-EINVAL`.
 pub fn blk_close(owner: u64, id: u64) -> i32 {

@@ -106,6 +106,14 @@ pub enum RootMountError {
     /// The driver factory failed superblock validation. Surfaces
     /// the driver's `FsError` so the boot log can explain why.
     FactoryFailed(FsType, FsError),
+    /// `rootfstype=<name>` was given and this candidate is not that
+    /// type — or the name is not a built-in root type at all (a
+    /// non-root or module filesystem). Linux restricts the root
+    /// mount to the named type (`init/do_mounts.c`); NARF never
+    /// autoloads an `fs-<name>` module for root and never silently
+    /// mounts a different type than the command line named, so the
+    /// candidate is refused and the refusal is the boot error.
+    RootFstypeRefused(FsType),
     /// `root=<spec>` (or, for the ESP mount, `narf.esp_rw=PARTUUID=`) was
     /// given but no registered block device matched. We refuse to silently
     /// mount a different volume.
@@ -186,6 +194,11 @@ pub struct RootMountOptions {
     /// the root is built through the named `mount -t <type>` constructor so
     /// it honours exactly what `mount(2)` would.
     pub flags: Option<String>,
+    /// `rootfstype=`: restrict the root mount to this type name.
+    /// `None` detects from the superblock (the default boot path,
+    /// unchanged). A name that is not a built-in root type refuses
+    /// every candidate — see [`RootMountError::RootFstypeRefused`].
+    pub fstype: Option<String>,
     /// Call [`narf_block::disk_policy::designate_root`] for the matched
     /// device before mounting it (`narf.disks=root-ro|root-rw`).
     pub designate: bool,
@@ -224,6 +237,7 @@ pub fn plan_root(
         tmpfs_overlay,
         read_only,
         flags: spec.flags.clone(),
+        fstype: spec.fstype.clone(),
         designate: designate && spec.selector.is_some(),
     }
 }
@@ -235,6 +249,33 @@ pub fn fstype_name(fs_type: FsType) -> Option<&'static str> {
         FsType::Ext => Some("ext4"),
         FsType::Fat => Some("vfat"),
         _ => None,
+    }
+}
+
+/// The detected type a `rootfstype=` name selects, if it is a
+/// built-in root type. Aliases follow the registered constructors:
+/// the ext driver registers `ext2`/`ext3`/`ext4`, FAT registers
+/// `vfat` (with `fat`/`msdos` as the names Linux's `vfat` driver
+/// also answers to). Every other name — a non-root built-in
+/// (`minix`, `squashfs`, ...), a module type, or an unknown string
+/// — selects nothing: root filesystems stay built-in and there is
+/// no `fs-<name>` autoload (issue #2952), so such a name can never
+/// be satisfied at root-mount time.
+pub fn rootfstype_detect(name: &str) -> Option<FsType> {
+    match name {
+        "btrfs" => Some(FsType::Btrfs),
+        "ext2" | "ext3" | "ext4" => Some(FsType::Ext),
+        "vfat" | "fat" | "msdos" => Some(FsType::Fat),
+        _ => None,
+    }
+}
+
+/// Whether a candidate detected as `detect` may mount under
+/// `rootfstype=` `requested` (`None` = detect, always allowed).
+pub fn rootfstype_allows(requested: Option<&str>, detect: FsType) -> bool {
+    match requested {
+        None => true,
+        Some(name) => rootfstype_detect(name) == Some(detect),
     }
 }
 
@@ -488,6 +529,14 @@ pub fn try_mount_root_with_options(
             && (narf_boot::args().value("rd.luks.key").is_some()
                 || narf_boot::args().value("rd.luks.prompt").is_some())
         {
+            continue;
+        }
+        // `rootfstype=` restricts the mount to the named built-in
+        // root type. A mismatch (or a non-root/module name, which
+        // selects nothing) refuses this candidate instead of
+        // silently mounting whatever detection found.
+        if !rootfstype_allows(options.fstype.as_deref(), detect) {
+            last_error = Some(RootMountError::RootFstypeRefused(detect));
             continue;
         }
         if let Some(crate::root_selector::RootSelector::ByFsUuid(target)) = selector {

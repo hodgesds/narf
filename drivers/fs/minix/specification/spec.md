@@ -36,6 +36,15 @@ Root inode is **inode #1** (NOT 2 — that's ext2; MINIX uses 1).
 The constructor resolves a registered block source, rejects unsupported options,
 and returns an unattached `Arc<dyn FsInstance>` through `MinixVolume::mount`.
 
+Dual-build (issue #2952): `builtin` (default) is the full driver above;
+`module-only` (with `builtin`) leaves the `minix` name unregistered so a
+loaded `minix.ko` can claim it; `module` builds the loadable frontend,
+which registers on load through `narf_fs_register`, validates the
+superblock and counts bitmaps for `statfs` over the `narf_fs_blk_*`
+consumer handles, unregisters on unload, and registers read-only with
+an empty root until the phase-2 file-ops table. It is never a
+root-mount candidate and there is no `fs-minix` autoload.
+
 ### Superblock fields
 
 V1 layout (32 bytes, bytes 0..32 of the on-disk superblock):
