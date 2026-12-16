@@ -24,7 +24,11 @@
 //! completion wait → free IOVA → caller frees frames. `init` selects
 //! `Identity` unless the boot command line opts in with
 //! `iommu.passthrough=0`; AMD-Vi and Intel VT-d then bring up a hardware
-//! DMA backend and enter `PerDomain`. Interrupt remapping
+//! DMA backend and enter `PerDomain`. Entering `PerDomain` first blocks
+//! every requester ID nobody has attached ([`IommuHw::block_unattached`],
+//! Linux's blocking domain): attach is what grants DMA, not what restricts
+//! it. The default polarity is unchanged — translated-by-default awaits
+//! Daniel's scope/perf call on #1286; this is opt-in hardening only. Interrupt remapping
 //! (`crate::irq_remap`, x86_64) is separate and on by default: `init`
 //! brings it up on VT-d or AMD-Vi whatever the DMA mode, unless
 //! `intremap=off`.
@@ -301,7 +305,8 @@ pub fn init() -> Result<IommuMode, IommuInitError> {
         match hw {
             Ok(hw) => match enable_per_domain(hw) {
                 Ok(()) => PerDomainOptIn::Enabled,
-                Err(_) => PerDomainOptIn::AlreadyPerDomain,
+                Err(IoError::DomainMismatch) => PerDomainOptIn::AlreadyPerDomain,
+                Err(e) => PerDomainOptIn::BlockingFailed(e),
             },
             Err(outcome) => outcome,
         }
@@ -338,6 +343,10 @@ pub enum PerDomainOptIn {
     DmaAlreadyHandedOut,
     /// Per-domain mode was already active (test harness).
     AlreadyPerDomain,
+    /// Blocking unattached requester IDs did not complete, so per-domain
+    /// mode was not entered (the backend may be partly blocked, which is
+    /// the safe side); mode stays identity in software.
+    BlockingFailed(IoError),
     /// AMD-Vi bring-up failed; mode stays identity.
     Failed(crate::amd_vi::EnableError),
     /// VT-d DMA bring-up failed; the failure identifies the unavailable
@@ -789,6 +798,18 @@ pub trait IommuHw: Send + Sync {
     /// context entry + context-cache invalidation). A timeout means
     /// hardware may still reference the root even though attach failed.
     fn attach(&self, bdf: Bdf, domain_id: u16, root: u64, levels: u8) -> Result<(), IoError>;
+    /// Block every requester ID not attached to a domain (Linux's
+    /// blocking domain, `init_device_table_dma` / blocked default):
+    /// a device nobody attaches must fault on DMA, not pass through to
+    /// all of RAM. Called once by [`enable_per_domain`] before the mode
+    /// flips and before any attach, so an implementation may instead
+    /// build its tables blocked from the start (VT-d) as long as
+    /// [`Self::detach`] also leaves a blocking entry. Must complete on
+    /// the hardware (invalidation + wait) before returning `Ok`; an
+    /// error keeps the kernel out of `PerDomain` entirely. After this
+    /// returns `Ok`, no path may restore a passthrough/identity entry
+    /// for an unattached device while per-domain mode is active.
+    fn block_unattached(&self) -> Result<(), IoError>;
     /// Block `bdf` (DTE/context entry cleared or set to a blocking
     /// domain), then invalidate its device entry and its domain's IOTLB.
     fn detach(&self, bdf: Bdf, domain_id: u16) -> Result<(), IoError>;
@@ -848,6 +869,9 @@ pub fn enable_per_domain(hw: &'static dyn IommuHw) -> Result<(), IoError> {
     if *mode == IommuMode::PerDomain {
         return Err(IoError::DomainMismatch);
     }
+    // Block first, flip second: if blocking cannot be confirmed the
+    // kernel never claims per-domain isolation it does not have.
+    hw.block_unattached()?;
     *BACKEND.lock() = Some(hw);
     *mode = IommuMode::PerDomain;
     Ok(())
@@ -928,27 +952,26 @@ fn attached_domain_id(bdf: Bdf) -> Option<u16> {
 /// [`crate::DmaBuffer`] still runs its own strict unmap → invalidate →
 /// wait before its frames are freed).
 ///
-/// Idempotent: a device whose default domain exists but is not attached
-/// was detached by an earlier call and is reported `Blocked` (a device
-/// gets a default domain only through a successful attach, and an
-/// AMD-Vi requester that was never attached passes through untranslated,
-/// so "no default domain" is never reported as blocked).
+/// Idempotent: in `PerDomain` every unattached requester is blocked by
+/// construction ([`IommuHw::block_unattached`] at mode entry, blocking
+/// entry on detach), so a device with no default domain — never
+/// attached — is `Blocked`, as is one detached by an earlier call.
 ///
-/// Errors: `NotMapped` (PerDomain, no default domain), `DomainMismatch`
-/// (attached to some other domain), or the backend's detach error
-/// (`Timeout`): the device must then be treated as still able to DMA.
+/// Errors: `DomainMismatch` (attached to some domain other than its
+/// default, or attached with no default domain), or the backend's
+/// detach error (`Timeout`): the device must then be treated as still
+/// able to DMA.
 pub fn block_device_dma(bdf: Bdf) -> Result<DmaBlock, IoError> {
     if mode() != IommuMode::PerDomain {
         return Ok(DmaBlock::Untranslated);
     }
-    let domain = default_domain_of(bdf).ok_or(IoError::NotMapped)?;
-    match attached_domain_id(bdf) {
-        None => Ok(DmaBlock::Blocked),
-        Some(id) if id == domain.domain_id() => {
+    match (default_domain_of(bdf), attached_domain_id(bdf)) {
+        (_, None) => Ok(DmaBlock::Blocked),
+        (Some(domain), Some(id)) if id == domain.domain_id() => {
             domain.detach(bdf)?;
             Ok(DmaBlock::Blocked)
         }
-        Some(_) => Err(IoError::DomainMismatch),
+        _ => Err(IoError::DomainMismatch),
     }
 }
 
@@ -970,12 +993,10 @@ pub fn restore_device_dma(bdf: Bdf) -> Result<(), IoError> {
     }
 }
 
-/// Whether [`block_device_dma`] currently holds `bdf` blocked (always
-/// `false` outside `PerDomain`).
+/// Whether `bdf` is currently blocked (always `false` outside
+/// `PerDomain`): unattached requesters are blocked by construction.
 pub fn device_dma_blocked(bdf: Bdf) -> bool {
-    mode() == IommuMode::PerDomain
-        && default_domain_of(bdf).is_some()
-        && attached_domain_id(bdf).is_none()
+    mode() == IommuMode::PerDomain && attached_domain_id(bdf).is_none()
 }
 
 fn default_domain_of(bdf: Bdf) -> Option<alloc::sync::Arc<IommuDomain>> {

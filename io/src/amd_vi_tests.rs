@@ -1034,3 +1034,39 @@ fn event_interrupt_against_register_model() -> TestResult {
 }
 #[cfg(target_arch = "x86_64")]
 kernel_test_in!("io/iommu/amdvi", event_interrupt_against_register_model);
+
+fn block_unattached_blocks_every_unowned_dte() -> TestResult {
+    result((|| {
+        let (hw, model, _) = bring_up_model(FEATURE_IA, 0)?;
+        // One attached device must survive the sweep translated.
+        let root = 0x0055_5000;
+        hw.attach(Bdf(WIFI), 3, root, 4).map_err(|_| "attach")?;
+        model.clear_log();
+        hw.block_unattached().map_err(|_| "block_unattached")?;
+        if hw.read_dte(WIFI) != dte_translated(dte_initial(ivrs::ACPI_DEVFLAG_LINT0), root, 4, 3) {
+            return Err("attached DTE clobbered by block_unattached");
+        }
+        for id in [0u16, ALIASED, 0x0500, 0xffff] {
+            if hw.read_dte(id) != dte_blocked(dte_initial(0)) {
+                return Err("unattached DTE not blocking after block_unattached");
+            }
+        }
+        let c = model.cmds();
+        if c.len() != 2 || c[0] != cmd_inv_all() || !is_cw(&c[1]) {
+            return Err("block_unattached: INVALIDATE_IOMMU_ALL then COMPLETION_WAIT");
+        }
+        // Identity DMA must not be re-opened under per-domain mode.
+        if hw.attach_identity(Bdf(0x0500)).is_ok() {
+            return Err("attach_identity accepted after block_unattached");
+        }
+        // Idempotent, and detach still blocks.
+        hw.block_unattached()
+            .map_err(|_| "block_unattached again")?;
+        hw.detach(Bdf(WIFI), 3).map_err(|_| "detach")?;
+        if hw.read_dte(WIFI) != dte_blocked(dte_initial(ivrs::ACPI_DEVFLAG_LINT0)) {
+            return Err("detached DTE must block");
+        }
+        Ok(())
+    })())
+}
+kernel_test_in!("io/iommu/amdvi", block_unattached_blocks_every_unowned_dte);
