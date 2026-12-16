@@ -37,6 +37,10 @@ narf-aml          = { path = "../aml" }
 # facade is the producer; this crate is the module-facing consumer).
 narf-acpi         = { path = "../acpi" }
 narf-drivers-leds = { path = "../drivers/leds" }
+# `narf_led_activity`'s backlight source: whether the panel is lit, for
+# the module `backlight` LED trigger. The backlight crate does not
+# depend on this one.
+narf-drivers-backlight = { path = "../drivers/backlight" }
 # `narf_input_*`: the input-report sink (`kabi_input.rs`) module input
 # leaves report key/switch events through.
 narf-input        = { path = "../input" }

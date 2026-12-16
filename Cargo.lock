@@ -1804,7 +1804,39 @@ dependencies = [
 ]
 
 [[package]]
+name = "narf-drivers-leds-activity"
+version = "7.0.0"
+dependencies = [
+ "narf-driver-macros",
+ "narf-kernel-test",
+]
+
+[[package]]
 name = "narf-drivers-leds-audio-micmute"
+version = "7.0.0"
+dependencies = [
+ "narf-driver-macros",
+ "narf-kernel-test",
+]
+
+[[package]]
+name = "narf-drivers-leds-backlight"
+version = "7.0.0"
+dependencies = [
+ "narf-driver-macros",
+ "narf-kernel-test",
+]
+
+[[package]]
+name = "narf-drivers-leds-cpu"
+version = "7.0.0"
+dependencies = [
+ "narf-driver-macros",
+ "narf-kernel-test",
+]
+
+[[package]]
+name = "narf-drivers-leds-input-events"
 version = "7.0.0"
 dependencies = [
  "narf-driver-macros",
@@ -4007,6 +4039,7 @@ dependencies = [
  "narf-capabilities",
  "narf-console",
  "narf-crypto",
+ "narf-drivers-backlight",
  "narf-drivers-hwmon",
  "narf-drivers-leds",
  "narf-drivers-sound",
@@ -4349,6 +4382,10 @@ dependencies = [
  "narf-drivers-fingerprint",
  "narf-drivers-gpu",
  "narf-drivers-hwmon",
+ "narf-drivers-leds-activity",
+ "narf-drivers-leds-backlight",
+ "narf-drivers-leds-cpu",
+ "narf-drivers-leds-input-events",
  "narf-drivers-leds-narf-patterns",
  "narf-drivers-leds-pattern",
  "narf-drivers-leds-transient",

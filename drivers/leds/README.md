@@ -39,11 +39,15 @@ removes the trigger, as in Linux.
 
 The trigger modules live beside the class, each its own crate built only
 as a `.ko`: `audio_micmute/` (`audio-micmute`), `pattern/` (Linux's
-`ledtrig-pattern`), `transient/` (Linux's `ledtrig-transient`), and
+`ledtrig-pattern`), `transient/` (Linux's `ledtrig-transient`),
 `narf_patterns/` (`ledtrig-narf`, NARF's own `breathe`, `candle`,
-`morse`, `pomodoro` and `lighthouse` blink patterns). Their `builtin`
-builds register nothing and exist only to carry the pattern maths and
-its smokes into the kernel-test image.
+`morse`, `pomodoro` and `lighthouse` blink patterns), and four that
+follow system state through `narf_led_activity`: `activity/`
+(`ledtrig-activity`, CPU load), `cpu/` (`ledtrig-cpu`, `cpu` and one
+`cpuN` per CPU), `input_events/` (`ledtrig-input-events`, lit for a
+while after input) and `backlight/` (`ledtrig-backlight`, follows the
+panel). Their `builtin` builds register nothing and exist only to carry
+the maths and its smokes into the kernel-test image.
 
 The crate is the home of the LED device contract itself, which is why the
 backlight subsystem imports it rather than defining its own: the keyboard

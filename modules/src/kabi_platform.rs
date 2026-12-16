@@ -1119,6 +1119,50 @@ pub fn unregister_module_leds(owner: u64) {
     }
 }
 
+// ── Activity counters for trigger modules ────────────────────────────
+
+/// `narf_led_activity` sources. Module triggers that follow system
+/// state (Linux `ledtrig-activity`, `-cpu`, `-input-events`,
+/// `-backlight`) sample these from their `compute` callback; the core
+/// keeps no per-trigger state for them.
+pub mod led_activity_source {
+    /// CPU ids the firmware reported (`cpu_possible_mask` weight).
+    pub const POSSIBLE_CPUS: u32 = 0;
+    /// `1` when CPU `index` is online.
+    pub const CPU_ONLINE: u32 = 1;
+    /// CPU `index`'s accumulated idle ns, iowait included.
+    pub const CPU_IDLE_NS: u32 = 2;
+    /// The monotonic clock, ns.
+    pub const NOW_NS: u32 = 3;
+    /// Moves on every key and pointer event.
+    pub const INPUT_EVENTS: u32 = 4;
+    /// `1` panel backlight lit, `0` at zero, `2` no panel.
+    pub const BACKLIGHT: u32 = 5;
+}
+
+/// Read one activity counter (see [`led_activity_source`]). An
+/// unknown source reads `u64::MAX`.
+pub fn led_activity(source: u32, index: u32) -> u64 {
+    use led_activity_source as src;
+    match source {
+        src::POSSIBLE_CPUS => u64::from(narf_lib::smp::cpu_count()),
+        src::CPU_ONLINE => u64::from(narf_lib::smp::is_online(index)),
+        src::CPU_IDLE_NS => narf_scheduler::cpu_idle_ns(index as usize),
+        src::NOW_NS => narf_time::monotonic_ns(),
+        src::INPUT_EVENTS => {
+            u64::from(narf_input::KEY_PUSH_COUNT.load(core::sync::atomic::Ordering::Relaxed))
+                .wrapping_add(narf_input::pointer_generation())
+        }
+        src::BACKLIGHT => match narf_drivers_backlight::panel_owner() {
+            Some(panel) => {
+                u64::from(narf_drivers_backlight::BacklightDevice::current_brightness(&*panel) > 0)
+            }
+            None => 2,
+        },
+        _ => u64::MAX,
+    }
+}
+
 // ── Module trigger glue ──────────────────────────────────────────────
 //
 // The trigger's `compute` closure is built here (where the gate

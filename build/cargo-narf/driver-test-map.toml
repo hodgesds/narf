@@ -193,3 +193,20 @@ tags = ["drivers/leds/transient"]
 [[leaf]]
 path = "drivers/leds/narf_patterns"
 tags = ["drivers/leds/narf_patterns"]
+
+# Linux system-state LED trigger modules over `narf_led_activity`.
+[[leaf]]
+path = "drivers/leds/activity"
+tags = ["drivers/leds/activity"]
+
+[[leaf]]
+path = "drivers/leds/cpu"
+tags = ["drivers/leds/cpu"]
+
+[[leaf]]
+path = "drivers/leds/input_events"
+tags = ["drivers/leds/input-events"]
+
+[[leaf]]
+path = "drivers/leds/backlight"
+tags = ["drivers/leds/backlight"]
