@@ -130,9 +130,19 @@ unsafe fn init_pl011(base: usize, clock_hz: Option<u32>) {
 /// # Safety
 /// See `init`.
 unsafe fn init_aux(base: usize) {
-    // SAFETY: mini-UART programming sequence — mask IRQ sources,
-    // 8-bit line, RX/TX on; BAUD deliberately untouched.
+    // SAFETY: mini-UART programming sequence — ungate the block in
+    // AUX_ENABLES (at aux_base + 0x04; the UART block sits at
+    // aux_base + 0x40, same page), mask IRQ sources, 8-bit line,
+    // RX/TX on; BAUD deliberately untouched. Without the enable bit
+    // the registers are inert and LSR reads back 0, so polled TX
+    // would spin forever on TX-empty — QEMU's raspi4b hands over a
+    // DTB naming the mini-UART without firmware having ungated it
+    // (Linux's bcm2835aux earlycon sets the same bit). SPI enable
+    // bits are preserved.
     unsafe {
+        let enables = base.wrapping_sub(0x40 - 0x04);
+        let current = read_u32(enables as *const u32);
+        write_u32(enables as *mut u32, current | 1);
         write_u32((base + AUX_IER) as *mut u32, 0);
         write_u32((base + AUX_LCR) as *mut u32, AUX_LCR_8BIT);
         write_u32((base + AUX_CNTL) as *mut u32, AUX_CNTL_RXEN | AUX_CNTL_TXEN);
