@@ -19,6 +19,9 @@
 //! - [`chacha_neon`], [`poly1305_neon`]: ChaCha20/12 and Poly1305 on
 //!   NEON.
 //! - [`nh_neon`]: Adiantum's NH hash on NEON.
+//! - `drivers` (kernel builds): the crypto-API drivers over all of these;
+//!   the functions below are the library fast paths. CRC32/CRC32C live in
+//!   `narf_lib` (`crc_arm64`), which the CRC drivers call.
 //!
 //! No FP section is needed (see [`super`]). Every asm block declares the
 //! vector registers it writes; most go through `neon_asm!`, which
@@ -60,7 +63,11 @@ pub(crate) mod nh_neon;
 pub(crate) mod poly1305_neon;
 pub(crate) mod sha_ce;
 
+#[cfg(feature = "kernel")]
+mod drivers;
 
+#[cfg(feature = "kernel")]
+mod api_tests;
 mod core_tests;
 
 /// Probed CPU features, cached.
@@ -143,8 +150,7 @@ pub(crate) mod cpu {
 /// driver names that failed their self-tests.
 #[cfg(feature = "kernel")]
 pub(crate) fn register_all() -> Vec<String> {
-    install_keccak();
-    Vec::new()
+    drivers::register_all()
 }
 
 // ── Library fast paths ─────────────────────────────────────────────
@@ -172,6 +178,18 @@ impl Engine {
         } else {
             None
         }
+    }
+
+    /// The Crypto Extensions engine (drivers), regardless of the test mask.
+    #[cfg(feature = "kernel")]
+    pub(crate) fn ce(key: &[u8], decrypt: bool) -> Option<Self> {
+        aes_ce::AesCe::new(key, decrypt).map(Engine::Ce)
+    }
+
+    /// The bit-sliced engine (drivers).
+    #[cfg(feature = "kernel")]
+    pub(crate) fn bs(key: &[u8]) -> Option<Self> {
+        neonbs::Bs::new(key).map(|b| Engine::Bs(alloc::boxed::Box::new(b)))
     }
 
     /// Expand `key` for the serial modes (CBC-MAC, CMAC, CCM): the Crypto
