@@ -58,6 +58,7 @@
 pub mod drbg;
 pub mod generic;
 pub mod jent;
+pub mod templates_net;
 pub mod testmgr;
 
 use alloc::boxed::Box;
@@ -202,9 +203,9 @@ pub struct AlgInfo {
     pub out_size: usize,
     /// IV / nonce size; 0 for hashes.
     pub iv_size: usize,
-    /// Accepted key lengths. Empty for an unkeyed hash, and for the
+    /// Accepted key lengths. Empty for an unkeyed hash, for the
     /// asymmetric kinds, whose implementations validate their own key
-    /// encodings.
+    /// encodings, and for an AEAD keyed with an encoded blob (`authenc`).
     pub key_sizes: Vec<usize>,
     /// Runs on an offload engine (`CRYPTO_ALG_ASYNC`).
     pub offload: bool,
@@ -616,11 +617,19 @@ fn lookup(name: &str, kind: Kind) -> Result<Arc<Entry>, CryptoError> {
         let _ = register(info, imp);
         return best(name, kind).ok_or(CryptoError::NotFound);
     }
+    // The network templates: authenc, authencesn, rfc3686, rfc7539esp,
+    // seqiv, echainiv.
+    if let Some(r) = templates_net::instantiate(name, kind) {
+        return r.and_then(|()| best(name, kind).ok_or(CryptoError::NotFound));
+    }
     Err(CryptoError::NotFound)
 }
 
 fn check_key(info: &AlgInfo, key: &[u8]) -> Result<(), CryptoError> {
-    if info.key_sizes.contains(&key.len()) {
+    // An AEAD declaring no lengths takes an encoded key its
+    // implementation validates (an `authenc` key blob).
+    let encoded = info.kind == Kind::Aead && info.key_sizes.is_empty();
+    if encoded || info.key_sizes.contains(&key.len()) {
         Ok(())
     } else {
         Err(CryptoError::BadKey)
@@ -890,6 +899,28 @@ pub fn alloc_skcipher_driver(driver: &str) -> Result<SkcipherTfm, CryptoError> {
 /// length starts at the algorithm's maximum.
 pub fn alloc_aead(name: &str) -> Result<AeadTfm, CryptoError> {
     lookup(name, Kind::Aead).map(aead_tfm)
+}
+
+/// Best tested AEAD named `name` whose requests complete synchronously:
+/// no offload engine (Linux `crypto_alloc_aead(name, 0,
+/// CRYPTO_ALG_ASYNC)`, as `mac80211` allocates). For a caller that runs
+/// each request to completion where it stands, such as a packet path
+/// that cannot park a frame: its `*_sync` calls finish on the first
+/// poll.
+pub fn alloc_aead_sync(name: &str) -> Result<AeadTfm, CryptoError> {
+    lookup(name, Kind::Aead)?;
+    let found = ALGS
+        .lock()
+        .iter()
+        .filter(|e| {
+            e.info.name == name
+                && e.info.kind == Kind::Aead
+                && !e.info.offload
+                && e.state == TestState::Passed
+        })
+        .max_by_key(|e| e.info.priority)
+        .cloned();
+    found.map(aead_tfm).ok_or(CryptoError::NotFound)
 }
 
 /// The AEAD implementation registered as `driver`.

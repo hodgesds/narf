@@ -8,20 +8,23 @@
 //! §4.4.2): DER parsing of the fields the chain check needs, signature
 //! verification, validity windows, and hostname matching.
 //!
-//! Supported signature algorithms (all SHA-256; the TLS client only
-//! advertises SHA-256 schemes, so a chain needing anything else fails
-//! closed with [`X509Error::UnsupportedAlgorithm`]):
+//! Supported signature algorithms (a chain needing anything else fails
+//! closed with [`X509Error::UnsupportedAlgorithm`] or a failed
+//! signature check). The ECDSA and Ed25519 checks and every digest go
+//! through the crypto API ([`crate::tls_crypto::verify`]):
 //! - RSA PKCS#1 v1.5 with SHA-256 (RFC 8017 §8.2) — variable-length
 //!   bignum below; the public exponent is small, so square-and-multiply
 //!   with bitwise long-division reduction is fast enough for verification.
 //! - RSASSA-PSS with SHA-256 (RFC 8017 §8.1), salt length taken from
 //!   the algorithm parameters when present, else the digest length.
-//! - ECDSA with P-256 and SHA-256, via `narf_crypto::p256::ecdsa`.
-//! - Ed25519, via `narf_crypto::ed25519`.
+//! - ECDSA with SHA-256 or SHA-384 (RFC 5758 §3.2), keys on P-256 or
+//!   P-384 (RFC 5480), via the API's `ecdsa-nist-p256` /
+//!   `ecdsa-nist-p384`. A P-384 key parses always and verifies once an
+//!   implementation of `ecdsa-nist-p384` is registered.
+//! - Ed25519, via the API's `ed25519`.
 //!
-//! Deliberately NOT supported: P-384 / SHA-384, RSA with SHA-384/512,
-//! DSA, MD5/SHA-1. A server chain using them is rejected, not silently
-//! accepted. Self-consistent fixtures cannot mask a wrong constant
+//! Deliberately NOT supported: RSA with SHA-384/512, DSA, MD5/SHA-1. A
+//! server chain using them is rejected, not silently accepted. Self-consistent fixtures cannot mask a wrong constant
 //! here: the chain unit tests verify against openssl-generated certs
 //! (see `net/src/tls_fixtures/`) whose signatures openssl itself
 //! validates.
@@ -36,8 +39,6 @@
 use alloc::vec::Vec;
 use core::cmp::Ordering;
 
-use narf_crypto::ed25519::{ed25519_verify, PublicKey as EdPublicKey, Signature as EdSignature};
-use narf_crypto::p256::ecdsa::verify_p256;
 use narf_crypto::rsaes_oaep::mgf1_sha256;
 use narf_crypto::sha256::Sha256;
 
@@ -121,6 +122,11 @@ pub enum Spki<'a> {
         /// Uncompressed point.
         point: &'a [u8],
     },
+    /// ECDSA P-384 (secp384r1): the uncompressed point (97 bytes).
+    EcP384 {
+        /// Uncompressed point.
+        point: &'a [u8],
+    },
     /// Ed25519: the 32-byte public key.
     Ed25519 {
         /// Public key.
@@ -138,8 +144,12 @@ pub enum SigAlg {
         /// Salt length from the algorithm parameters.
         salt_len: usize,
     },
-    /// `ecdsa-with-SHA256` (1.2.840.10045.4.3.2).
+    /// `ecdsa-with-SHA256` (1.2.840.10045.4.3.2), with a key on any
+    /// supported curve.
     EcdsaP256Sha256,
+    /// `ecdsa-with-SHA384` (1.2.840.10045.4.3.3), with a key on any
+    /// supported curve.
+    EcdsaSha384,
     /// Ed25519 (1.3.101.112).
     Ed25519,
     /// Anything else — rejected, never verified.
@@ -250,10 +260,12 @@ impl<'a> Der<'a> {
 const OID_SHA256_WITH_RSA: &[u8] = &[0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x01, 0x0b];
 const OID_RSASSA_PSS: &[u8] = &[0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x01, 0x0a];
 const OID_ECDSA_WITH_SHA256: &[u8] = &[0x2a, 0x86, 0x48, 0xce, 0x3d, 0x04, 0x03, 0x02];
+const OID_ECDSA_WITH_SHA384: &[u8] = &[0x2a, 0x86, 0x48, 0xce, 0x3d, 0x04, 0x03, 0x03];
 const OID_ED25519: &[u8] = &[0x2b, 0x65, 0x70];
 const OID_RSA_ENCRYPTION: &[u8] = &[0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x01, 0x01];
 const OID_EC_PUBLIC_KEY: &[u8] = &[0x2a, 0x86, 0x48, 0xce, 0x3d, 0x02, 0x01];
 const OID_PRIME256V1: &[u8] = &[0x2a, 0x86, 0x48, 0xce, 0x3d, 0x03, 0x01, 0x07];
+const OID_SECP384R1: &[u8] = &[0x2b, 0x81, 0x04, 0x00, 0x22];
 const OID_BASIC_CONSTRAINTS: &[u8] = &[0x55, 0x1d, 0x13];
 const OID_SUBJECT_ALT_NAME: &[u8] = &[0x55, 0x1d, 0x11];
 const OID_COMMON_NAME: &[u8] = &[0x55, 0x04, 0x03];
@@ -418,13 +430,19 @@ fn parse_spki(content: &[u8]) -> Result<Spki<'_>, X509Error> {
             let Some(curve) = params else {
                 return Err(X509Error::UnsupportedAlgorithm);
             };
-            if curve != OID_PRIME256V1 {
-                return Err(X509Error::UnsupportedAlgorithm);
-            }
-            if key.len() != 65 || key[0] != 0x04 {
+            let len = match curve {
+                OID_PRIME256V1 => 65,
+                OID_SECP384R1 => 97,
+                _ => return Err(X509Error::UnsupportedAlgorithm),
+            };
+            if key.len() != len || key[0] != 0x04 {
                 return Err(X509Error::Malformed);
             }
-            Ok(Spki::EcP256 { point: key })
+            if len == 65 {
+                Ok(Spki::EcP256 { point: key })
+            } else {
+                Ok(Spki::EcP384 { point: key })
+            }
         }
         OID_ED25519 => {
             if key.len() != 32 {
@@ -549,6 +567,7 @@ pub fn parse_certificate(der: &[u8]) -> Result<Certificate<'_>, X509Error> {
             salt_len: pss_salt_len(sig_params),
         },
         OID_ECDSA_WITH_SHA256 => SigAlg::EcdsaP256Sha256,
+        OID_ECDSA_WITH_SHA384 => SigAlg::EcdsaSha384,
         OID_ED25519 => SigAlg::Ed25519,
         _ => SigAlg::Unsupported,
     };
@@ -863,77 +882,40 @@ pub(crate) fn pss_verify_sha256(
     h_prime[..] == h[..]
 }
 
-pub(crate) fn sha256(data: &[u8]) -> [u8; 32] {
-    let mut hasher = Sha256::new();
-    hasher.update(data);
-    hasher.finalize()
-}
-
 /// Verify `subject`'s signature with `issuer`'s public key. Returns
 /// `false` for unsupported algorithms, malformed signatures and key
 /// mismatches alike — the caller maps all of these to
 /// `bad_certificate`.
 pub fn verify_cert_signature(issuer: &Certificate, subject: &Certificate) -> bool {
-    let digest = sha256(subject.tbs);
-    match subject.signature_alg {
-        SigAlg::RsaPkcs1Sha256 => match &issuer.spki {
-            Spki::Rsa { n, e } => pkcs1_v15_verify_sha256(n, *e, subject.signature, &digest),
-            _ => false,
-        },
-        SigAlg::RsaPssSha256 { salt_len } => match &issuer.spki {
-            Spki::Rsa { n, e } => pss_verify_sha256(n, *e, subject.signature, &digest, salt_len),
-            _ => false,
-        },
-        SigAlg::EcdsaP256Sha256 => match &issuer.spki {
-            Spki::EcP256 { point } => {
-                // Signature is DER SEQUENCE { INTEGER r, INTEGER s }.
-                let mut d = Der::new(subject.signature);
-                let Ok(mut s) = d.expect_sequence() else {
-                    return false;
-                };
-                let Ok(r) = s.expect(TAG_INTEGER) else {
-                    return false;
-                };
-                let Ok(sv) = s.expect(TAG_INTEGER) else {
-                    return false;
-                };
-                let Some(r32) = int_to_fixed32(r) else {
-                    return false;
-                };
-                let Some(s32) = int_to_fixed32(sv) else {
-                    return false;
-                };
-                verify_p256(point, &digest, &r32, &s32)
-            }
-            _ => false,
-        },
-        SigAlg::Ed25519 => match &issuer.spki {
-            Spki::Ed25519 { point } => {
-                let Ok(pk): Result<EdPublicKey, _> = (*point).try_into() else {
-                    return false;
-                };
-                let Ok(sig): Result<EdSignature, _> = subject.signature.try_into() else {
-                    return false;
-                };
-                ed25519_verify(&pk, subject.tbs, &sig)
-            }
-            _ => false,
-        },
-        SigAlg::Unsupported => false,
-    }
+    use crate::tls_crypto::{verify, SigAlgorithm, SuiteHash};
+    let alg = match subject.signature_alg {
+        SigAlg::RsaPkcs1Sha256 => SigAlgorithm::RsaPkcs1Sha256,
+        SigAlg::RsaPssSha256 { salt_len } => SigAlgorithm::RsaPssSha256 { salt_len },
+        SigAlg::EcdsaP256Sha256 => SigAlgorithm::Ecdsa(SuiteHash::Sha256),
+        SigAlg::EcdsaSha384 => SigAlgorithm::Ecdsa(SuiteHash::Sha384),
+        SigAlg::Ed25519 => SigAlgorithm::Ed25519,
+        SigAlg::Unsupported => return false,
+    };
+    verify(alg, &issuer.spki.key(), subject.tbs, subject.signature).is_ok()
 }
 
-/// A DER INTEGER as a fixed 32-byte big-endian value (for ECDSA r/s).
-/// Leading sign padding is stripped; values longer than 32 bytes are
-/// rejected.
-pub(crate) fn int_to_fixed32(bytes: &[u8]) -> Option<[u8; 32]> {
-    let b = int_bytes(bytes);
-    if b.is_empty() || b.len() > 32 {
-        return None;
+impl Spki<'_> {
+    /// The key for [`crate::tls_crypto::verify`].
+    pub(crate) fn key(&self) -> crate::tls_crypto::PubKey<'_> {
+        use crate::tls_crypto::{Curve, PubKey};
+        match *self {
+            Spki::Rsa { n, e } => PubKey::Rsa { n, e },
+            Spki::EcP256 { point } => PubKey::Ec {
+                curve: Curve::P256,
+                point,
+            },
+            Spki::EcP384 { point } => PubKey::Ec {
+                curve: Curve::P384,
+                point,
+            },
+            Spki::Ed25519 { point } => PubKey::Ed25519(point),
+        }
     }
-    let mut out = [0u8; 32];
-    out[32 - b.len()..].copy_from_slice(b);
-    Some(out)
 }
 
 // ─── Chain verification ─────────────────────────────────────────────────────

@@ -277,6 +277,7 @@ pub fn unregister(driver: &str) -> bool;
 pub fn alloc_hash(name: &str) -> Result<HashTfm, CryptoError>;      // "sha256", "hmac(sha256)", "cmac(aes)"
 pub fn alloc_skcipher(name: &str) -> Result<SkcipherTfm, CryptoError>; // "cbc(aes)", "ctr(aes)", "xts(aes)"
 pub fn alloc_aead(name: &str) -> Result<AeadTfm, CryptoError>;      // "gcm(aes)", "rfc7539(chacha20,poly1305)"
+pub fn alloc_aead_sync(name: &str) -> Result<AeadTfm, CryptoError>; // offload engines masked (CRYPTO_ALG_ASYNC)
 pub fn alloc_sig(name: &str) -> Result<SigTfm, CryptoError>;        // "ed25519", "ecdsa-nist-p256", ML-DSA, SLH-DSA
 pub fn alloc_kpp(name: &str) -> Result<KppTfm, CryptoError>;        // "ecdh-nist-p256", "curve25519"
 pub fn alloc_akcipher(name: &str) -> Result<AkcipherTfm, CryptoError>; // "rsa"
@@ -305,6 +306,19 @@ handles supply fresh kernel entropy for ordinary callers.
   complete from its interrupt; `*_sync` helpers poll to completion.
 - `hmac(<hash>)` is instantiated over the best registered hash on
   first lookup, then self-tested like any other registration.
+- The network templates (`api::templates_net`) are instantiated the
+  same way: `authenc(<hmac>,<skcipher>)` and `authencesn(...)` (keyed
+  with the `crypto_authenc_extractkeys` blob, `authenc_key_blob` /
+  `authenc_extract_keys`; tags 1..digest), `rfc3686(<ctr>)`,
+  `rfc7539esp(chacha20,poly1305)`, and the IV generators
+  `seqiv(<aead>)` / `echainiv(<authenc over cbc>)`. For the ESP AEADs
+  the request AAD is the ESP header without the IV; the IV generators
+  take the sequence number as the request IV and return
+  `IV ‖ ciphertext ‖ tag`. An AEAD that declares no key lengths takes an
+  encoded key its implementation validates.
+- `alloc_aead_sync` returns the best tested implementation that is not
+  an offload engine, for callers that run a request to completion where
+  they stand (MACsec's datapath; Linux masks `CRYPTO_ALG_ASYNC`).
 - An implementation registered above the generic priority must also
   agree with the generic implementation of its algorithm on pseudorandom
   keys, IVs, AAD and lengths (`testmgr::fuzz`, Linux's
