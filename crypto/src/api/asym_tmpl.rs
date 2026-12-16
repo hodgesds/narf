@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 // SPDX-FileCopyrightText: NARF contributors
 // Related Linux source (v7.3-rc4): crypto/rsa-pkcs1pad.c,
-// crypto/rsassa-pkcs1.c, crypto/algapi.c (crypto_grab_spawn).
+// crypto/rsassa-pkcs1.c, crypto/ecdsa-x962.c, crypto/ecdsa-p1363.c,
+// crypto/algapi.c (crypto_grab_spawn).
 // Linux kernel credits: see LICENSES.md.
 
 //! The asymmetric templates, instantiated on lookup over the best
@@ -19,6 +20,15 @@
 //!   hash's length (`none`: any that fits), the signature `k` bytes;
 //!   either wrong is [`CryptoError::BadLength`], a signature that does
 //!   not verify [`CryptoError::Auth`].
+//! - `x962(ecdsa-nist-p256|p384|p521)` (sig): the signature is the DER
+//!   `Ecdsa-Sig-Value` (`SEQUENCE { r INTEGER, s INTEGER }`, X9.62 /
+//!   RFC 3279), decoded strictly (minimal lengths and integers, no
+//!   trailing bytes, each value at most the curve's byte length); a
+//!   signature that does not decode does not verify
+//!   ([`CryptoError::Auth`]). Signing emits minimal DER.
+//! - `p1363(ecdsa-nist-p256|p384|p521)` (sig): `r ‖ s`, exactly twice
+//!   the curve's byte length (IEEE P1363), else
+//!   [`CryptoError::BadLength`].
 //!
 //! An instance's driver names its inner's (`pkcs1pad(rsa-generic)`)
 //! and it takes the inner's priority, so an offload `rsa` registered
@@ -200,6 +210,88 @@ impl SigImpl for Pkcs1Sig {
     }
 }
 
+/// The `r ‖ s` (each `len` bytes) of a strict DER `Ecdsa-Sig-Value`.
+pub(super) fn x962_decode(sig: &[u8], len: usize) -> Option<Vec<u8>> {
+    let v = rsa::der_uint_seq(sig, 2)?;
+    let mut out = vec![0u8; 2 * len];
+    for (i, x) in v.iter().enumerate() {
+        if x.len() > len {
+            return None;
+        }
+        out[(i + 1) * len - x.len()..(i + 1) * len].copy_from_slice(x);
+    }
+    Some(out)
+}
+
+/// Minimal DER `Ecdsa-Sig-Value` of `r ‖ s`.
+pub(super) fn x962_encode(rs: &[u8]) -> Vec<u8> {
+    let (r, s) = rs.split_at(rs.len() / 2);
+    let mut body = Vec::with_capacity(rs.len() + 6);
+    rsa::der_uint(&mut body, r);
+    rsa::der_uint(&mut body, s);
+    rsa::der_seq(&body)
+}
+
+/// Byte length of the curve under an ECDSA name the encoding
+/// templates accept.
+fn ecdsa_len(inner: &str) -> Option<usize> {
+    Some(match inner {
+        "ecdsa-nist-p256" => 32,
+        "ecdsa-nist-p384" => 48,
+        "ecdsa-nist-p521" => 66,
+        _ => return None,
+    })
+}
+
+/// `x962(<ecdsa>)` (`der`) or `p1363(<ecdsa>)` over an inner taking
+/// `r ‖ s`.
+struct EcdsaEncoding {
+    inner: Arc<dyn SigImpl>,
+    len: usize,
+    der: bool,
+}
+
+impl SigImpl for EcdsaEncoding {
+    fn public_key(&self, sk: &[u8]) -> CryptoFuture {
+        self.inner.public_key(sk)
+    }
+
+    fn sign(&self, sk: &[u8], msg: Vec<u8>, ctx: &[u8], rnd: &[u8]) -> CryptoFuture {
+        let fut = self.inner.sign(sk, msg, ctx, rnd);
+        let (len, der) = (self.len, self.der);
+        Box::pin(async move {
+            let rs = fut.await?;
+            if rs.len() != 2 * len {
+                return Err(CryptoError::Hardware);
+            }
+            Ok(if der { x962_encode(&rs) } else { rs })
+        })
+    }
+
+    fn verify(&self, pk: &[u8], msg: Vec<u8>, ctx: &[u8], sig: Vec<u8>) -> CryptoFuture {
+        let rs = if self.der {
+            match x962_decode(&sig, self.len) {
+                Some(rs) => rs,
+                None if ctx.is_empty() => return ready(Err(CryptoError::Auth)),
+                None => return ready(Err(CryptoError::BadLength)),
+            }
+        } else if sig.len() == 2 * self.len {
+            sig
+        } else {
+            return ready(Err(CryptoError::BadLength));
+        };
+        self.inner.verify(pk, msg, ctx, rs)
+    }
+
+    fn rnd_len(&self) -> usize {
+        self.inner.rnd_len()
+    }
+
+    fn can_sign(&self) -> bool {
+        self.inner.can_sign()
+    }
+}
+
 /// Instantiate the template `name` asks for over the current best
 /// `inner_name` of `inner_kind`, unless that instance exists; drop
 /// instances whose inner entry has left the registry first.
@@ -307,6 +399,20 @@ pub(super) fn instantiate(name: &str, kind: Kind) {
                     _ => None,
                 },
             )
+        }
+        (Kind::Sig, "x962" | "p1363") => {
+            let Some(len) = ecdsa_len(args) else {
+                return;
+            };
+            let der = tmpl == "x962";
+            spawn(name, kind, tmpl, args, Kind::Sig, "", |i| match i {
+                Imp::Sig(s) => Some(Imp::Sig(Arc::new(EcdsaEncoding {
+                    inner: s.clone(),
+                    len,
+                    der,
+                }))),
+                _ => None,
+            })
         }
         _ => {}
     }

@@ -1,12 +1,14 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 // SPDX-FileCopyrightText: NARF contributors
-// Related Linux source (v7.3-rc4): crypto/testmgr.c, crypto/rsa.c.
+// Related Linux source (v7.3-rc4): crypto/testmgr.c, crypto/rsa.c,
+// crypto/ecdsa.c, crypto/ecdsa-x962.c, crypto/ecdh.c.
 // Linux kernel credits: see LICENSES.md.
 
 //! Smokes for the asymmetric algorithms through the registry
 //! (subsystem `crypto/akcipher`): known answers at several key sizes,
 //! range checks and malformed keys, the PKCS #1 v1.5 templates and
-//! their re-instantiation over a better inner `rsa`. Big-number work is on the heap
+//! their re-instantiation over a better inner `rsa`, ECDSA P-384/P-521,
+//! ECDH P-384 and the `x962(...)` / `p1363(...)` encodings. Big-number work is on the heap
 //! inside the implementations; these functions hold only handles and
 //! byte vectors.
 
@@ -682,3 +684,107 @@ fn smoke_kpp_ecdh_nist_p384() -> TestResult {
     TestResult::Pass
 }
 kernel_test_in!("crypto/akcipher", smoke_kpp_ecdh_nist_p384);
+
+/// `tag ‖ minimal length ‖ body`.
+fn tlv(tag: u8, body: &[u8]) -> Vec<u8> {
+    let mut out = vec![tag];
+    match body.len() {
+        l @ 0..=0x7f => out.push(l as u8),
+        l => out.extend_from_slice(&[0x81, l as u8]),
+    }
+    out.extend_from_slice(body);
+    out
+}
+
+fn smoke_sig_ecdsa_x962_p1363() -> TestResult {
+    for (inner, l) in [
+        ("ecdsa-nist-p256", 32usize),
+        ("ecdsa-nist-p384", 48),
+        ("ecdsa-nist-p521", 66),
+    ] {
+        let xname = alloc::format!("x962({inner})");
+        let pname = alloc::format!("p1363({inner})");
+        let (Ok(mut x), Ok(mut p), Some(v)) =
+            (alloc_sig(&xname), alloc_sig(&pname), ecdsa_vector(&xname))
+        else {
+            return TestResult::Fail("x962/p1363 not instantiated");
+        };
+        kt_assert!(x.info().driver.starts_with("x962(ecdsa-nist-p"));
+        kt_assert!(p.info().driver.starts_with("p1363(ecdsa-nist-p"));
+        let (sk, pk, d, der) = (hex(v.sk), hex(v.pk), hex(v.msg), hex(v.sig));
+        kt_assert_eq!(x.set_priv_key(&sk), Ok(()));
+        kt_assert_eq!(p.set_priv_key(&sk), Ok(()));
+        kt_assert_eq!(x.public_key(), Some(&pk[..]));
+        kt_assert_eq!(x.verify_sync(&d, &der), Ok(()));
+        let Some(raw) = super::super::asym_tmpl::x962_decode(&der, l) else {
+            return TestResult::Fail("vector DER does not decode");
+        };
+        kt_assert_eq!(p.verify_sync(&d, &raw), Ok(()));
+        match (x.sign_sync(&d), p.sign_sync(&d)) {
+            (Ok(xs), Ok(ps)) => {
+                kt_assert_eq!(xs, der.clone());
+                kt_assert_eq!(ps, raw.clone());
+            }
+            (Err(CryptoError::NotFound), Err(CryptoError::NotFound)) => {}
+            _ => return TestResult::Fail("x962/p1363 sign failed"),
+        }
+        // A SHA-384-sized digest works on every curve (P-256 included).
+        let e = vec![0x77u8; 48];
+        if let Ok(t) = x.sign_sync(&e) {
+            kt_assert_eq!(x.verify_sync(&e, &t), Ok(()));
+        }
+        // P1363 takes exactly 2·len bytes.
+        kt_assert_eq!(p.verify_sync(&d, &raw[1..]), Err(CryptoError::BadLength));
+        kt_assert_eq!(
+            p.verify_sync(&d, &[&raw[..], &[0]].concat()),
+            Err(CryptoError::BadLength)
+        );
+        // DER that is not strict, or not this curve's: refused.
+        let (r, s) = (&raw[..l], &raw[l..]);
+        let int = |v: &[u8]| {
+            let mut out = Vec::new();
+            crate::rsa::der_uint(&mut out, v);
+            out
+        };
+        let strip = |v: &[u8]| v[v.iter().position(|&b| b != 0).unwrap_or(v.len())..].to_vec();
+        let (ri, si) = (int(r), int(s));
+        kt_assert_eq!(tlv(0x30, &[&ri[..], &si[..]].concat()), der.clone());
+        let neg = {
+            let mut m = strip(r);
+            m[0] |= 0x80;
+            tlv(0x02, &m)
+        };
+        let padded = tlv(0x02, &[&[0u8, 0][..], &strip(r)].concat());
+        let long = tlv(0x02, &[&[1u8][..], &vec![0u8; l]].concat());
+        let body = [&ri[..], &si[..]].concat();
+        let mut long_len = vec![0x30, 0x82, 0x00, body.len() as u8];
+        long_len.extend_from_slice(&body);
+        for bad in [
+            Vec::new(),
+            [&der[..], &[0u8][..]].concat(),
+            der[..der.len() - 1].to_vec(),
+            tlv(0x31, &body),
+            tlv(0x30, &ri),
+            tlv(0x30, &[&ri[..], &si[..], &si[..]].concat()),
+            tlv(0x30, &[&neg[..], &si[..]].concat()),
+            tlv(0x30, &[&padded[..], &si[..]].concat()),
+            tlv(0x30, &[&long[..], &si[..]].concat()),
+            tlv(0x30, &[&int(&[0])[..], &si[..]].concat()),
+            long_len,
+            raw.clone(),
+        ] {
+            kt_assert_eq!(x.verify_sync(&d, &bad), Err(CryptoError::Auth));
+        }
+    }
+    // Only the ECDSA curves have these encodings.
+    for name in [
+        "x962(ed25519)",
+        "p1363(rsa)",
+        "x962(ecdsa-nist-p192)",
+        "x962(ecdsa-nist-p384",
+    ] {
+        kt_assert!(alloc_sig(name).is_err());
+    }
+    TestResult::Pass
+}
+kernel_test_in!("crypto/akcipher", smoke_sig_ecdsa_x962_p1363);

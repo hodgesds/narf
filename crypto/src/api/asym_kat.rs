@@ -2,7 +2,7 @@
 // SPDX-FileCopyrightText: NARF contributors
 // Related Linux source (v7.3-rc4): crypto/testmgr.c, crypto/rsa.c,
 // crypto/rsa-pkcs1pad.c, crypto/rsassa-pkcs1.c, crypto/ecdsa.c,
-// crypto/ecdh.c.
+// crypto/ecdsa-x962.c, crypto/ecdsa-p1363.c, crypto/ecdh.c.
 // Linux kernel credits: see LICENSES.md.
 
 //! Known-answer vectors for the RSA and NIST-curve algorithms
@@ -15,9 +15,11 @@
 //! `"narf pkcs1 kat"`; `pkcs1(rsa,none)` signs `MD5 ‖ SHA-1` of it, the
 //! TLS 1.1 shape.
 //!
-//! The ECDSA vectors are RFC 6979 A.2.6 (P-384) and A.2.7 (P-521),
-//! deterministic ECDSA also reproduced by OpenSSL 3.5. The ECDH vector
-//! was generated for NARF (see it).
+//! The ECDSA vectors are RFC 6979 A.2.5 (P-256), A.2.6 (P-384) and
+//! A.2.7 (P-521), deterministic ECDSA also reproduced by OpenSSL 3.5;
+//! `x962(...)` carries the same signatures DER-encoded (by Python
+//! `cryptography`), `p1363(...)` as `r ‖ s`. The ECDH vector was
+//! generated for NARF (see it).
 
 use super::testmgr::{AkVector, KppVector, SigVector};
 
@@ -619,6 +621,34 @@ static ECDSA_P384_KAT: &[SigVector] = &[
     },
 ];
 
+/// `x962(ecdsa-nist-p384)`: the same signatures, DER `Ecdsa-Sig-Value`.
+static X962_P384_KAT: &[SigVector] = &[
+    SigVector {
+        sk: P384_SK,
+        pk: P384_PK,
+        msg: "9a9083505bc92276aec4be312696ef7bf3bf603f4bbd381196a029f340585312\
+              313bca4a9b5b890efee42c77b1ee25fe",
+        ctx: "",
+        rnd: "",
+        sig: "306602310094edbb92a5ecb8aad4736e56c691916b3f88140666ce9fa73d64c4\
+              ea95ad133c81a648152e44acf96e36dd1e80fabe4602310099ef4aeb15f178ce\
+              a1fe40db2603138f130e740a19624526203b6351d0a3a94fa329c145786e679e\
+              7b82c71a38628ac8",
+    },
+    SigVector {
+        sk: P384_SK,
+        pk: P384_PK,
+        msg: "39a5e04aaff7455d9850c605364f514c11324ce64016960d23d5dc57d3ffd8f4\
+              9a739468ab8049bf18eef820cdb1ad6c9015f838556bc7fad4138b23fdf986c7",
+        ctx: "",
+        rnd: "",
+        sig: "3065023100ed0959d5880ab2d869ae7f6c2915c6d60f96507f9cb3e047c00468\
+              61da4a799cfe30f35cc900056d7c99cd78824337090230512c8cceee3890a840\
+              58ce1e22dbc2198f42323ce8aca9135329f03c068e5112dc7cc3ef3446defceb\
+              01a45c2667fdd5",
+    },
+];
+
 /// RFC 6979 A.2.7 key on P-521: the scalar, `04 ‖ X ‖ Y`.
 const P521_SK: &str = "00fad06daa62ba3b25d2fb40133da757205de67f5bb0018fee8c86e1b68c7e75\
      caa896eb32f1f47c70855836a6d16fcc1466f6d8fbec67db89ec0c08b0e996b8\
@@ -660,6 +690,35 @@ static ECDSA_P521_KAT: &[SigVector] = &[
     },
 ];
 
+/// `x962(ecdsa-nist-p521)`: the same signatures, DER `Ecdsa-Sig-Value`.
+static X962_P521_KAT: &[SigVector] = &[
+    SigVector {
+        sk: P521_SK,
+        pk: P521_PK,
+        msg: "39a5e04aaff7455d9850c605364f514c11324ce64016960d23d5dc57d3ffd8f4\
+              9a739468ab8049bf18eef820cdb1ad6c9015f838556bc7fad4138b23fdf986c7",
+        ctx: "",
+        rnd: "",
+        sig: "308187024200c328fafcbd79dd77850370c46325d987cb525569fb63c5d3bc53\
+              950e6d4c5f174e25a1ee9017b5d450606add152b534931d7d4e8455cc91f9b15\
+              bf05ec36e377fa0241617cce7cf5064806c467f678d3b4080d6f1cc50af26ca2\
+              09417308281b68af282623eaa63e5b5c0723d8b8c37ff0777b1a20f8ccb1dccc\
+              43997f1ee0e44da4a67a",
+    },
+    SigVector {
+        sk: P521_SK,
+        pk: P521_PK,
+        msg: "af2bdbe1aa9b6ec1e2ade1d694f41fc71a831d0268e9891562113d8a62add1bf",
+        ctx: "",
+        rnd: "",
+        sig: "308187024201511bb4d675114fe266fc4372b87682baecc01d3cc62cf2303c92\
+              b3526012659d16876e25c7c1e57648f23b73564d67f61c6f14d527d549728104\
+              21e7d87589e1a702414a171143a83163d6df460aaf61522695f207a58b95c064\
+              4d87e52aa1a347916e4f7a72930b1bc06dbe22ce3f58264afd23704cbb63b29b\
+              931f7de6c9d949a7ecfc",
+    },
+];
+
 /// `ecdh-nist-p384` (secret, own `X ‖ Y`, peer `X ‖ Y`, shared `X`):
 /// generated for NARF with Python `cryptography` (OpenSSL 3.5); the two
 /// secrets are SHA-384 of `"narf ecdh-nist-p384 kat a"` / `"… b"`
@@ -675,6 +734,33 @@ static ECDH_P384_KAT: &[KppVector] = &[KppVector {
            a5bc59561d3c07eeea1121e5205d17769a1dcad13c37702248f676f0fd19da73",
     shared: "a6ba9407086c2eef0c3191d05da93e478372b93e159b096a64e61cba7b4d2a13\
              bd06e24372684f642bb3ddd79105067b",
+}];
+
+/// `x962(ecdsa-nist-p256)`: RFC 6979 A.2.5, SHA-256 of `"sample"`.
+static X962_P256_KAT: &[SigVector] = &[SigVector {
+    sk: "c9afa9d845ba75166b5c215767b1d6934e50c3db36e89b127b8a622b120f6721",
+    pk: "0460fed4ba255a9d31c961eb74c6356d68c049b8923b61fa6ce669622e60f29f\
+         b67903fe1008b8bc99a41ae9e95628bc64f2f1b20c2d7e9f5177a3c294d44622\
+         99",
+    msg: "af2bdbe1aa9b6ec1e2ade1d694f41fc71a831d0268e9891562113d8a62add1bf",
+    ctx: "",
+    rnd: "",
+    sig: "3046022100efd48b2aacb6a8fd1140dd9cd45e81d69d2c877b56aaf991c34d0e\
+          a84eaf3716022100f7cb1c942d657c41d436c7a1b6e29f65f3e900dbb9aff406\
+          4dc4ab2f843acda8",
+}];
+
+/// `p1363(ecdsa-nist-p256)`: RFC 6979 A.2.5, SHA-256 of `"sample"`.
+static P1363_P256_KAT: &[SigVector] = &[SigVector {
+    sk: "c9afa9d845ba75166b5c215767b1d6934e50c3db36e89b127b8a622b120f6721",
+    pk: "0460fed4ba255a9d31c961eb74c6356d68c049b8923b61fa6ce669622e60f29f\
+         b67903fe1008b8bc99a41ae9e95628bc64f2f1b20c2d7e9f5177a3c294d44622\
+         99",
+    msg: "af2bdbe1aa9b6ec1e2ade1d694f41fc71a831d0268e9891562113d8a62add1bf",
+    ctx: "",
+    rnd: "",
+    sig: "efd48b2aacb6a8fd1140dd9cd45e81d69d2c877b56aaf991c34d0ea84eaf3716\
+          f7cb1c942d657c41d436c7a1b6e29f65f3e900dbb9aff4064dc4ab2f843acda8",
 }];
 
 /// Raw public-key encryption vectors.
@@ -701,7 +787,13 @@ pub(crate) fn sig_kat(name: &str) -> Option<&'static [SigVector]> {
         "pkcs1(rsa,sha3-384)" => PKCS1_SHA3_384,
         "pkcs1(rsa,sha3-512)" => PKCS1_SHA3_512,
         "ecdsa-nist-p384" => ECDSA_P384_KAT,
+        "x962(ecdsa-nist-p384)" => X962_P384_KAT,
+        "p1363(ecdsa-nist-p384)" => ECDSA_P384_KAT,
         "ecdsa-nist-p521" => ECDSA_P521_KAT,
+        "x962(ecdsa-nist-p521)" => X962_P521_KAT,
+        "p1363(ecdsa-nist-p521)" => ECDSA_P521_KAT,
+        "x962(ecdsa-nist-p256)" => X962_P256_KAT,
+        "p1363(ecdsa-nist-p256)" => P1363_P256_KAT,
         _ => return None,
     })
 }
