@@ -191,7 +191,7 @@ impl<B: BlockDevice + 'static> Ext2Volume<B> {
     /// at a time. Directory entries never cross filesystem-block boundaries,
     /// so flattening the entire inode is both unnecessary and harmful for
     /// large desktop directories.
-    async fn dir_is_empty(&self, dir_no: u32, inode: &Inode) -> Result<bool, FsError> {
+    pub(crate) async fn dir_is_empty(&self, dir_no: u32, inode: &Inode) -> Result<bool, FsError> {
         let size = inode.size as usize;
         let block_size = self.block_size();
         let mut base = 0usize;
@@ -985,12 +985,14 @@ impl<B: BlockDevice + 'static> Ext2Volume<B> {
         name: &[u8],
         mode: u16,
     ) -> Result<u32, FsError> {
-        self.dir_create_leaf(parent_inode_no, name, Inode::new_regular(mode), 0, 0)
+        self.dir_create_leaf(parent_inode_no, name, Inode::new_regular(mode), 0, 0, None)
             .await
     }
 
     /// Publish a regular file or pathname socket with its final type and
-    /// ownership. Only a regular file needs a block map.
+    /// ownership. Only a regular file needs a block map. With `crypt_ctx`
+    /// the inode is encrypted (`EXT4_ENCRYPT_FL` and that fscrypt context),
+    /// and `name` is already the encrypted on-disk name.
     pub(crate) async fn dir_create_leaf(
         &self,
         parent_inode_no: u32,
@@ -998,6 +1000,7 @@ impl<B: BlockDevice + 'static> Ext2Volume<B> {
         mut new_inode: Inode,
         uid: u32,
         gid: u32,
+        crypt_ctx: Option<&[u8]>,
     ) -> Result<u32, FsError> {
         let _update = self.lock_inode_updates().await?;
         let mut parent_inode = self.authoritative_inode(parent_inode_no).await?;
@@ -1021,8 +1024,16 @@ impl<B: BlockDevice + 'static> Ext2Volume<B> {
         new_inode.atime = now;
         new_inode.touch_ctime_mtime(now);
         self.stamp_new_inode(&mut new_inode, now);
+        if crypt_ctx.is_some() {
+            new_inode.flags |= super::volume::fscrypt::EXT4_ENCRYPT_FL;
+        }
         if let Err(error) = self.write_new_inode(new_ino, &new_inode).await {
             let _ = self.abort_inode_allocation(new_ino).await;
+            return Err(error);
+        }
+        if let Err(error) = self.store_new_crypt_context(new_ino, crypt_ctx).await {
+            self.drop_new_crypt_context(new_ino, crypt_ctx).await;
+            let _ = self.free_inode(new_ino).await;
             return Err(error);
         }
         if let Err(e) = self
@@ -1035,6 +1046,7 @@ impl<B: BlockDevice + 'static> Ext2Volume<B> {
             )
             .await
         {
+            self.drop_new_crypt_context(new_ino, crypt_ctx).await;
             let _ = self.free_inode(new_ino).await;
             return Err(e);
         }
@@ -1053,6 +1065,20 @@ impl<B: BlockDevice + 'static> Ext2Volume<B> {
         parent_inode_no: u32,
         name: &[u8],
         mode: u16,
+    ) -> Result<u32, FsError> {
+        self.dir_create_directory_crypt(parent_inode_no, name, mode, None)
+            .await
+    }
+
+    /// [`Self::dir_create_directory`] for an encrypted directory: `name`
+    /// is the on-disk (encrypted) name and `crypt_ctx` the new
+    /// directory's fscrypt context.
+    pub(crate) async fn dir_create_directory_crypt(
+        &self,
+        parent_inode_no: u32,
+        name: &[u8],
+        mode: u16,
+        crypt_ctx: Option<&[u8]>,
     ) -> Result<u32, FsError> {
         let _update = self.lock_inode_updates().await?;
         let now = Ext2Volume::<B>::now_secs();
@@ -1107,10 +1133,19 @@ impl<B: BlockDevice + 'static> Ext2Volume<B> {
             let _ = self.abort_inode_allocation(new_ino).await;
             return Err(e);
         }
+        if crypt_ctx.is_some() {
+            new_inode.flags |= super::volume::fscrypt::EXT4_ENCRYPT_FL;
+        }
         // Persist the new dir inode.
         if let Err(error) = self.write_new_inode(new_ino, &new_inode).await {
             let _ = self.free_block(data_block).await;
             let _ = self.abort_inode_allocation(new_ino).await;
+            return Err(error);
+        }
+        if let Err(error) = self.store_new_crypt_context(new_ino, crypt_ctx).await {
+            self.drop_new_crypt_context(new_ino, crypt_ctx).await;
+            let _ = self.free_inode(new_ino).await;
+            let _ = self.free_block(data_block).await;
             return Err(error);
         }
         // Splice into the parent: the dirent is the commit. Before it, the
@@ -1126,6 +1161,7 @@ impl<B: BlockDevice + 'static> Ext2Volume<B> {
             )
             .await
         {
+            self.drop_new_crypt_context(new_ino, crypt_ctx).await;
             let _ = self.free_inode(new_ino).await;
             let _ = self.free_block(data_block).await;
             return Err(e);
@@ -1502,19 +1538,56 @@ impl<B: BlockDevice + 'static> Ext2Volume<B> {
         name: &[u8],
         target: &[u8],
     ) -> Result<u32, FsError> {
+        self.dir_create_symlink_crypt(parent_inode_no, name, target, None)
+            .await
+    }
+
+    /// [`Self::dir_create_symlink`] for an encrypted symlink: `name` is
+    /// the on-disk name, `crypt_ctx` the link's fscrypt context, and
+    /// `target` the plaintext, encrypted once the inode number its IVs may
+    /// need exists (`fscrypt_encrypt_symlink`).
+    pub(crate) async fn dir_create_symlink_crypt(
+        &self,
+        parent_inode_no: u32,
+        name: &[u8],
+        target: &[u8],
+        crypt_ctx: Option<&[u8]>,
+    ) -> Result<u32, FsError> {
         let _update = self.lock_inode_updates().await?;
         let now = Ext2Volume::<B>::now_secs();
         if target.is_empty() {
             return Err(FsError::InvalidPath);
         }
         // `fscrypt_prepare_symlink`, before any inode exists: the target and
-        // its NUL must fit in one block (-ENAMETOOLONG).
-        if target.len() + 1 > self.block_size() {
+        // its NUL must fit in one block (-ENAMETOOLONG); encrypted, its
+        // padded ciphertext with the length prefix and NUL must.
+        let fits = match crypt_ctx {
+            None => target.len() < self.block_size(),
+            Some(ctx) => self.encrypted_symlink_fits(ctx, target.len())?,
+        };
+        if !fits {
             return Err(FsError::NameTooLong);
         }
         // Allocate the inode.
         let new_ino = self.alloc_inode().await?;
+        let encrypted;
+        let target = match crypt_ctx {
+            None => target,
+            Some(ctx) => match self.encrypt_symlink_target(new_ino, ctx, target) {
+                Ok(body) => {
+                    encrypted = body;
+                    &encrypted[..]
+                }
+                Err(error) => {
+                    let _ = self.abort_inode_allocation(new_ino).await;
+                    return Err(error);
+                }
+            },
+        };
         let mut new_inode = Inode::new_symlink(0o777);
+        if crypt_ctx.is_some() {
+            new_inode.flags |= super::volume::fscrypt::EXT4_ENCRYPT_FL;
+        }
         new_inode.atime = now;
         new_inode.touch_ctime_mtime(now);
         self.stamp_new_inode(&mut new_inode, now);
@@ -1572,10 +1645,16 @@ impl<B: BlockDevice + 'static> Ext2Volume<B> {
             let _ = self.abort_inode_allocation(new_ino).await;
             return Err(error);
         }
+        if let Err(error) = self.store_new_crypt_context(new_ino, crypt_ctx).await {
+            self.drop_new_crypt_context(new_ino, crypt_ctx).await;
+            self.discard_new_inode(new_ino, slow_block).await;
+            return Err(error);
+        }
         // The dirent is the commit; before it, the inode is cleared, then
         // a slow symlink's block is freed (it leaked before).
         let mut parent_inode = self.authoritative_inode(parent_inode_no).await?;
         if !parent_inode.is_dir() {
+            self.drop_new_crypt_context(new_ino, crypt_ctx).await;
             self.discard_new_inode(new_ino, slow_block).await;
             return Err(FsError::InvalidPath);
         }
@@ -1589,6 +1668,7 @@ impl<B: BlockDevice + 'static> Ext2Volume<B> {
             )
             .await
         {
+            self.drop_new_crypt_context(new_ino, crypt_ctx).await;
             self.discard_new_inode(new_ino, slow_block).await;
             return Err(e);
         }
@@ -1603,6 +1683,17 @@ impl<B: BlockDevice + 'static> Ext2Volume<B> {
     /// bytes come from `i_block`; for slow symlinks the first data
     /// block is read.
     pub async fn read_symlink_target(&self, inode: &Inode) -> Result<Vec<u8>, FsError> {
+        self.read_symlink_body(inode, true).await
+    }
+
+    /// The stored body of a symlink, `i_size` bytes. With `cut_nul` it
+    /// ends at the first NUL as the VFS reads a C string; an encrypted
+    /// link's body (`le16 len ‖ ciphertext`) is binary and read whole.
+    pub(crate) async fn read_symlink_body(
+        &self,
+        inode: &Inode,
+        cut_nul: bool,
+    ) -> Result<Vec<u8>, FsError> {
         if !inode.is_symlink() {
             return Err(FsError::InvalidPath);
         }
@@ -1639,7 +1730,11 @@ impl<B: BlockDevice + 'static> Ext2Volume<B> {
         let mut buf = vec![0u8; bs];
         self.read_block(phys, &mut buf).await?;
         let target = &buf[..len.min(bs - 1)];
-        let end = target.iter().position(|&b| b == 0).unwrap_or(target.len());
+        let end = if cut_nul {
+            target.iter().position(|&b| b == 0).unwrap_or(target.len())
+        } else {
+            target.len()
+        };
         Ok(target[..end].to_vec())
     }
 }

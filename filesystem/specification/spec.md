@@ -4311,6 +4311,18 @@ held by the keyring; the filesystem's `lock_files` drops inode keys and their
 plaintext page cache. LINUX-GAP: no hardware-wrapped keys, no `key_id` from
 process keyrings, no legacy `fscrypt:` session-keyring keys.
 
+ext4 (`drivers/fs/ext2`) mounts `INCOMPAT_ENCRYPT`: `EXT4_ENCRYPT_FL` inodes
+with their context in xattr index 9 name `c`, per-block contents encryption
+in the page cache's read and write paths, ciphertext directory entries
+(linear and htree, hashed over the ciphertext), encrypted symlinks,
+`test_dummy_encryption[=v1|v2]`, and the password salt at superblock offset
+0x258. Without the key a directory lists and resolves no-key names, removal by
+no-key name works, and create / link / rename / open of a regular file are
+`ENOKEY`; linking or renaming an inode into a directory of another policy is
+`EXDEV`. LINUX-GAP: no casefolded encrypted directories, no inline-data
+encrypted inodes, no `FILES_BUSY` reporting after key removal. UBIFS
+encryption is pending.
+
 ## 4. Invariants & safety properties
 
 - **No ambient root.** A task that holds no `Cap<FileNode, _>` can
