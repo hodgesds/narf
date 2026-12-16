@@ -961,7 +961,7 @@ impl DrmEventQueue {
     /// When the front event's timer wakes its pollers: its simulated vblank
     /// or predicted vblank count. `None` with nothing queued, or for a
     /// hardware flip, which wakes them as it completes.
-    #[cfg(target_arch = "x86_64")]
+    #[cfg(any(test, feature = "kernel-test", target_arch = "x86_64"))]
     pub(crate) fn next_event_deadline_ns(&self, now: u64) -> Option<u64> {
         self.events.front().and_then(|e| e.deadline(now))
     }
