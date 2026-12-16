@@ -740,7 +740,7 @@ fn smoke_ioremap_capability_boundary() -> TestResult {
     let phys = frame.start_address().raw();
     // SAFETY: the allocated frame is exclusively owned for this test.
     let device_claim = unsafe { claim_device_window(phys, PAGE) };
-    if device_claim != Err(MmioClaimError::SystemRam) {
+    if !matches!(device_claim, Err(MmioClaimError::SystemRam)) {
         crate::free_frame(frame);
         return TestResult::Fail("device claim over System RAM was not refused");
     }
@@ -751,7 +751,7 @@ fn smoke_ioremap_capability_boundary() -> TestResult {
     };
     // SAFETY: exclusive frame; Device attrs must be refused pre-map.
     let refused = unsafe { ioremap_window(&ram_window, MmioAttrs::Device) };
-    if refused != Err(IoremapError::SystemRam) {
+    if !matches!(refused, Err(IoremapError::SystemRam)) {
         crate::free_frame(frame);
         return TestResult::Fail("RAM window mapped with Device attributes");
     }

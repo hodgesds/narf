@@ -58,6 +58,9 @@ impl MmioWindow {
     pub fn len(&self) -> u64 {
         self.len
     }
+    pub fn is_empty(&self) -> bool {
+        self.len == 0
+    }
     pub fn class(&self) -> MmioWindowClass {
         self.class
     }
