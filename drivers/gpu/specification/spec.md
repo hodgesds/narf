@@ -5407,7 +5407,7 @@ DCHUB reference — there is no per-SKU bounding box).
 | `smu_v14_0_2_get_gpu_metrics` energy accumulator | PMFW ≥ 0x685000 | never | not exported |
 | `dcn401_calc_num_avail_chans_for_mall` clamp | 16 channels | 8 channels | `mall_channel_limit`, `mall_bytes` (4 MiB/channel) |
 | `dcn401_resource_construct` `dcc_plane_width_limit` | none | 7680 | `dcc_capable` reads the bound die |
-| `dcn401_is_ppclk_idle_dpm_enabled` | PMFW ≥ 0x681800 | PMFW ≥ 0x661300 | recorded; UCLK/FCLK stay pinned |
+| `dcn401_is_ppclk_idle_dpm_enabled` | PMFW ≥ 0x681800 | PMFW ≥ 0x661300 | recorded; without it the UCLK hard minimum alone, no FCLK message |
 | `dcn401_is_df_throttle_opt_enabled` | never | PMFW ≥ 0x663500 | recorded; no SubVP |
 | `gmc_v12_0_sw_init` ECC IRQ client | `SOC_V1_0_IH_CLIENTID_DF` | `SOC21_IH_CLIENTID_DF` | both 0x17: no difference |
 
@@ -6298,8 +6298,10 @@ a saturated ignored-message counter cannot manufacture it. Native
 `admit_dynamic_power(regs, held)` before runtime relaxation. It checks owned consumers and acknowledged watermarks, refuses
 an outstanding legacy transaction, marks Applying before awaits, then replays
 NumOfDisplays, DCFCLK's maximum floor, and pinned UCLK/FCLK active/idle
-floors with real acknowledgements. On older PMFW without paired idle DPM,
-FCLK keeps an explicitly acknowledged maximum while displays run.
+floors with real acknowledgements. On older PMFW without paired idle DPM no
+FCLK floor is sent at all, as in Linux, whose sequence leaves the active FCLK
+hard minimum out ("automatically set based on DCFCLK"); FCLK P-state support
+is DML's answer on every PMFW version. Model-tested only.
 
 A successful replay publishes `Status::dynamic_power` with Applied. From
 then on bandwidth, display-count, deep-sleep-floor and watermark messages

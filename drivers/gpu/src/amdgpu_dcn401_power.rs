@@ -35,12 +35,6 @@ impl<I: Io> Engine<I> {
                 .await?;
             let dcf = levels.range(Clock::Dcf).max_khz();
             self.hard_min(Clock::Dcf, dcf).await?;
-            if !self.idle_dpm(&levels) {
-                // Older PMFW has no active/idle FCLK pair: keep that fabric
-                // floor pinned. Newer firmware replaces both through the pair.
-                self.hard_min(Clock::Fabric, levels.range(Clock::Fabric).max_khz())
-                    .await?;
-            }
             self.status.bandwidth = Bandwidth::INIT;
             let pinned = Bandwidth {
                 deep_sleep_dcfclk_khz: current.request.deep_sleep_dcfclk_khz,
