@@ -1304,7 +1304,6 @@ async unsafe fn restart(
     unsafe { boot.prove_queue_interrupts().await }.map_err(boot::Error::Queues)?;
     // SAFETY: GC12 proof drained; SDMA exclusively owns the same GMC test pages.
     unsafe { boot.prove_sdma_interrupts().await }.map_err(boot::Error::Sdma)?;
-    boot.configure_graphics_saving().await?;
     if SHADER_PROOF.load(Ordering::Acquire) {
         // SAFETY: new queues are drained and all test-page users stay under OWNER.
         unsafe { boot.prove_shaders().await }.map_err(boot::Error::Queues)?;
@@ -2660,14 +2659,6 @@ async fn prove_queue_interrupts() {
             let proved = unsafe { boot.prove_sdma_interrupts().await };
             // SDMA0 now runs jobs, so it can clear VRAM past the BAR.
             if proved.is_ok() {
-                if let Err(error) = boot.configure_graphics_saving().await {
-                    crate::amdgpu_navi48_interrupts::lose();
-                    let _ = core::fmt::Write::write_fmt(
-                        &mut narf_console::Writer,
-                        format_args!("amdgpu: rdna4 GFX ULV admission failed: {error:?}\n"),
-                    );
-                    return;
-                }
                 if SHADER_PROOF.load(Ordering::Acquire) {
                     // SAFETY: both interrupt proofs drained; OWNER retains every
                     // queue and test page before client/clear work can acquire it.

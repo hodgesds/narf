@@ -2,31 +2,9 @@
 // SPDX-FileCopyrightText: NARF contributors
 // Linux kernel credits: see LICENSES.md.
 
-//! Runtime workload and low-power admission under the platform owner.
+//! Runtime workload and display clock relaxation under the platform owner.
 use super::*;
 impl ColdBoot {
-    pub(crate) async fn configure_graphics_saving(&mut self) -> Result<(), Error> {
-        if !crate::amdgpu_navi48_power::gfx_ulv_requested() {
-            return Ok(());
-        }
-        if self.queue_state() != Some(queues::State::InterruptVerified)
-            || self.sdma_state() != Some(sdma::State::InterruptVerified)
-        {
-            return Err(Error::Busy);
-        }
-        let mut slot = self.smu_slot().await?;
-        // SAFETY: fresh native GC/RLC/GMC and IRQ proofs, all retained under
-        // OWNER before a client publisher or GFXOFF worker can enter.
-        let power = unsafe {
-            slot.as_mut()
-                .ok_or(Error::Invalid)?
-                .admit_sleep(true, false)
-                .await
-        }
-        .map_err(Error::Smu)?;
-        self.sequence.backend.power = Some(power);
-        Ok(())
-    }
     /// Watermark and floor acknowledgements belong to the matching DCN owner.
     pub(super) async fn configure_display_saving(&mut self) -> Result<(), clocks::Error> {
         let status = self.display_clock_status()?;
@@ -44,18 +22,6 @@ impl ColdBoot {
             .map_err(|e| *e)?
             .admit_dynamic_power(regs, &held)
             .await?;
-        let status = self.display_clock_status()?;
-        if status.bandwidth.deep_sleep_dcfclk_khz == 0
-            || !crate::amdgpu_navi48_power::dcf_sleep_requested()
-        {
-            return Ok(());
-        }
-        let mut slot = smu::lock().await;
-        let smu = slot.as_mut().ok_or(clocks::Error::Invalid)?;
-        // SAFETY: DML supplied this floor, the DAL mailbox acknowledged it
-        // and its watermark table, and matching native display owners persist.
-        self.sequence.backend.power =
-            Some(unsafe { smu.admit_sleep(false, true).await }.map_err(clocks::Error::Power)?);
         Ok(())
     }
     pub(crate) fn power_profile(&self) -> smu::PowerProfile {
@@ -68,7 +34,7 @@ impl ColdBoot {
     ) -> Result<Option<smu::ProfileCoefficients>, Error> {
         // Resume replays the selection before the fresh IRQ proofs. This
         // PPSMC-only operation requires stable display owners, not proof-ready
-        // client queues; their sleep admission is a later, separate step.
+        // client queues.
         if self.fams2_pending
             || self.dccg.as_ref().is_ok_and(|d| {
                 !matches!(d.status().state, dccg::State::Ready | dccg::State::Applied)

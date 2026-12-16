@@ -19,7 +19,7 @@
 //! `power1_cap` is writable (amdgpu_hwmon_set_power_cap: microwatts to watts,
 //! checked against `power1_cap_{min,max}`) and reads
 //! `smu->current_power_limit`, not PMFW. Factory workload controls below
-//! change only the selected heuristics and previously admitted sleep bits.
+//! change only the selected heuristics and the workload's deep sleep.
 use crate::amdgpu_smu_navi48 as smu;
 use crate::amdgpu_smu_navi48_telemetry::{Limits, Metrics, CRIT_HYST_MILLI};
 use alloc::{string::String, vec::Vec};
@@ -27,20 +27,6 @@ use core::sync::atomic::{AtomicU64, Ordering};
 use narf_filesystem::FsError;
 use narf_lib::{mutex::Mutex, sync::IrqSafeSpinLock};
 static GENERATION: AtomicU64 = AtomicU64::new(0);
-static GFX_ULV_ALLOWED: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(true);
-static DCF_SLEEP_ALLOWED: core::sync::atomic::AtomicBool =
-    core::sync::atomic::AtomicBool::new(true);
-/// Boot policy, before native ownership is constructed.
-pub fn set_extra_sleep(gfx_ulv: bool, dcf_sleep: bool) {
-    GFX_ULV_ALLOWED.store(gfx_ulv, Ordering::Release);
-    DCF_SLEEP_ALLOWED.store(dcf_sleep, Ordering::Release);
-}
-pub(crate) fn gfx_ulv_requested() -> bool {
-    GFX_ULV_ALLOWED.load(Ordering::Acquire)
-}
-pub(crate) fn dcf_sleep_requested() -> bool {
-    DCF_SLEEP_ALLOWED.load(Ordering::Acquire)
-}
 #[path = "amdgpu_navi48_thermal.rs"]
 pub mod thermal;
 

@@ -635,8 +635,6 @@ pub struct ColdBoot {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct DisplayPowerPolicy {
     pub wm_ranges: Result<(), clocks::Error>,
-    /// `None` without an SMU owner.
-    pub deep_sleep: Option<Result<smu::DeepSleep, smu::Error>>,
 }
 fn log_policy(args: core::fmt::Arguments<'_>) {
     let _ = core::fmt::Write::write_fmt(
@@ -1908,55 +1906,22 @@ impl ColdBoot {
         }
         Ok(())
     }
-    /// What Linux does once DC knows the clocks, and then at COMPLETE_INIT:
-    /// dcn401_init_hw's dcn401_notify_wm_ranges hands PMFW the watermark
-    /// range table (set A, and set 1A for the dummy P-state), and
-    /// smu_bump_power_profile_mode's smu_v14_0_2_set_power_profile_mode runs
-    /// smu_v14_0_deep_sleep_control for the retained workload: enable for
-    /// non-COMPUTE, disable for COMPUTE. Table acknowledgement precedes
-    /// admission; runtime bandwidth replays require strict replies. As in Linux,
-    /// a table that cannot be placed is skipped, and firmware refusals are
-    /// logged and recorded (`display_power_policy`). An interrupted or
-    /// authority-failed watermark transaction leaves the clock owner
-    /// unusable; subsequent preparation refuses it. The table stays excluded.
+    /// What Linux does once DC knows the clocks: dcn401_init_hw's
+    /// dcn401_notify_wm_ranges hands PMFW the watermark range table (set A,
+    /// and set 1A for the dummy P-state). Deep sleep is not the display's:
+    /// it runs from SMU hw_init, and the workload profile switches it.
+    /// Table acknowledgement precedes runtime clock relaxation, whose
+    /// replays require strict replies. As in Linux, a table that cannot be
+    /// placed is skipped, and firmware refusals are logged and recorded
+    /// (`display_power_policy`). An interrupted or authority-failed
+    /// watermark transaction leaves the clock owner unusable; subsequent
+    /// preparation refuses it. The table stays excluded.
     async fn install_display_power_policy(&mut self) {
         let wm_ranges = self.notify_display_wm_ranges().await;
         if let Err(e) = wm_ranges {
             log_policy(format_args!("watermark ranges not sent: {e:?}"));
         }
-        let mut slot = smu::lock().await;
-        let deep_sleep = match slot.as_mut() {
-            // SAFETY: the kernel engines' owners tolerate GFXCLK deep sleep
-            // as Linux's do; every plan's watermarks carry DML's
-            // self-refresh exit latencies and the deep-sleep DCFCLK floor,
-            // and the watermark ranges were offered to PMFW above.
-            Some(smu)
-                if self
-                    .clocks
-                    .as_ref()
-                    .is_ok_and(|c| c.status().watermarks_ready) =>
-            {
-                // SAFETY: the retained display owner acknowledged the table
-                // and its DML plans retain the required latency constraints.
-                Some(unsafe { smu.deep_sleep_control() }.await)
-            }
-            Some(_) => None,
-            None => None,
-        };
-        match deep_sleep {
-            Some(Ok(smu::DeepSleep {
-                refused: Some(r), ..
-            })) => log_policy(format_args!(
-                "failed to enable {} DS: {:?}",
-                r.feature, r.error
-            )),
-            Some(Err(e)) => log_policy(format_args!("deep sleep not enabled: {e:?}")),
-            _ => {}
-        }
-        self.display_power_policy = Some(DisplayPowerPolicy {
-            wm_ranges,
-            deep_sleep,
-        });
+        self.display_power_policy = Some(DisplayPowerPolicy { wm_ranges });
     }
     /// dcn401_notify_wm_ranges with a table in a 4-KiB VRAM range kept out
     /// of reuse (Linux's wm_range_table, which is skipped when it could

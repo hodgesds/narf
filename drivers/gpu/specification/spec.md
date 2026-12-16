@@ -5829,12 +5829,16 @@ TABLE_PPTABLE. The combined driver's 1344-byte prefix is never sent as power
 settings. Board information comes from this GPU's running firmware; no
 Navi22 table layout, reference-board replacement or overdrive is used.
 
-After graphics/RLC boot, `configure_power().await` runs DC BTC, installs a
-board-supported mask for GFX DPM, autonomous thermal/fan/electrical
-protection, BACO (FEATURE_BACO_BIT 19, which runtime PM needs and Linux
-always allows) and PMFW's own idle states FW_DSTATE (17) and ATHUB_MMHUB_PG
-(47), which `smu_v14_0_2_init_allowed_features` allows at SMU hw_init, enables
-it and verifies the running mask and GFX frequency range. Between the allowed
+After graphics/RLC boot, `configure_power().await` runs DC BTC, installs
+`smu_v14_0_2_init_allowed_features`' allow-everything mask restricted to the
+board's FeaturesToRun, less the media owner's MM_DPM and DS_VCN (bits 20 and
+44): GFX/memory/fabric/SoC/link/DCN DPM, every deep sleep including
+DS_DCFCLK, GFX_ULV, GFXOFF, the GFX power optimizer, memory-voltage scaling,
+the MPCLK deep sleeps, SmartShift, GFX DCS, SOC CG, DF C-states, BACO,
+PMFW's own idle states and every autonomous protection. It enables that mask
+with EnableAllSmuFeatures and verifies the running mask (nothing outside the
+mask; GFX DPM, throttlers, FW_CTF and GFX_IMU running) and the GFX frequency
+range. Between the allowed
 mask and EnableAllSmuFeatures it applies `smu_v14_0_2_update_pcie_parameters`
 to the board's SkuTable link levels (PcieGenSpeed/PcieLaneCount/LclkFreq at
 combo 2480/2483/2486; all-zero levels skipped, the rest renumbered): with
@@ -5842,9 +5846,10 @@ dynamic switching each level above the platform `pcie_gen`/`pcie_width` is
 lowered to it, without it every level is forced to the lower of those caps and
 the top level; each changed level is one OverridePcieParameters (0x20,
 `level << 16 | gen << 8 | lanes`), and a refusal fails the configuration as it
-fails Linux's hw_init. Model-tested only.
-Boot display/memory/link clocks and automatic gating remain excluded until
-native DCN owns their constraints. The owner publishes `PowerStatus` only
+fails Linux's hw_init. Deep sleep therefore runs from hw_init, headless or
+not, as in Linux; the driver cooperation the other features need is the link
+override above, the GFXOFF controller and the workload's deep-sleep walk.
+Model-tested only. The owner publishes `PowerStatus` only
 after the whole sequence succeeds. Each operation is single-attempt; timeout,
 cancellation, revocation or an unknown reply prevents reuse. Incomplete SMU
 DMA retains its published buffer. Acknowledged transfer completion alone
@@ -5856,9 +5861,9 @@ only with UCLK/FCLK/SOCCLK/DCN DPM (bits 3/4/5/7). The board must support all
 four; SCPM is checked again and required autonomous protections must remain
 enabled. Only those four bits are enabled with EnableSmuFeaturesLow;
 EnableAll is avoided so a COMPUTE workload cannot regain admitted sleep
-features during display startup. Memory-voltage scaling, link DPM and DF
-C-states stay excluded. Deep sleep, GFX_ULV and GFXOFF have separate owned
-transitions below. It requires retired display consumers and idle engines. Success
+features during display startup. After a cold boot that already started
+those bits it re-sends the same mask; every other board feature already runs
+from hw_init. It requires retired display consumers and idle engines. Success
 publishes the new `PowerStatus`; partial failure/cancellation retains the
 owner and prevents replay. Only the retained DCN4 clock owner initiates this
 transition, after checking every display consumer. With UCLK DPM running it
@@ -5954,61 +5959,53 @@ is not applicable rather than blocked. The owner does not itself register the
 `gpu_temp_mc` provider: `amdgpu_smu_temp::gpu_temp_mc` consults its
 snapshot after the discrete owners'.
 
-`unsafe deep_sleep_control().await` is `smu_v14_0_deep_sleep_control(true)`
-as SMU 14.0.2 maps it: for each DS feature of Linux's walk the board supports
-(FeaturesToRun), in Linux's order DS_GFXCLK, DS_UCLK, DS_FCLK, DS_SOCCLK,
-DS_LCLK, EnableSmuFeaturesLow/High of that bit (sent again when already
-running, as Linux does). DS_VCN, the walk's last bit, is deferred to the
-separate proved media DPG transition below. DS_MP0CLK/DS_MP1CLK have no
-14.0.2 bit. Narf's boot allowed only a restricted mask, so the walk's bits are first
-added to the allowed mask (SetAllowedFeaturesMaskHigh/Low). It runs only
-after the display power transition. The first PMFW refusal ends the walk and
-is returned in `DeepSleep::refused` (`DeepSleepRefused { feature, error }`)
-with the owner reusable, as Linux logs and returns it and its caller ignores
-it. Every recorded protection and display DPM bit must still run afterwards,
-or the owner fails; transport failures are terminal, as for every runtime
-command. Linux runs it from `smu_v14_0_2_set_power_profile_mode`
-(`smu_bump_power_profile_mode` at COMPLETE_INIT and on every profile
-change), and with `PP_SMC_POWER_PROFILE_COMPUTE` in the workload mask it
-disables deep sleep instead. The retained workload selection now applies to
-this walk as well: COMPUTE admits the supported bits without enabling them.
-The display owner runs it after its clock startup and acknowledged watermark
-range transfer. DS_VCN is admitted by the retained media DPG owner; a media
-recovery withdraws that admission before static re-proof. Each later profile
-change affects only bits those owners already admitted.
+Deep sleep has no separate admission: hw_init starts every DS bit the board
+selects. `smu_v14_0_deep_sleep_control` remains as the workload profile's
+walk (`profile::SLEEP`): DS_GFXCLK, DS_UCLK, DS_FCLK, DS_SOCCLK, DS_LCLK and
+DS_VCN, Linux's order; DS_MP0CLK/DS_MP1CLK have no 14.0.2 bit, and DS_DCFCLK
+and GFX_ULV are not in it. `smu_v14_0_2_set_power_profile_mode` runs it
+disabled for COMPUTE and enabled otherwise, over the allowed, board-selected
+bits only (DS_VCN once the retained media DPG owner allowed it; a media
+recovery withdraws that before static re-proof).
 
 `PowerProfile` exposes the seven factory presets in SMU14's workload map:
 BOOTUP_DEFAULT (0), 3D_FULL_SCREEN (1), POWER_SAVING (2), VIDEO (3), VR (4),
 COMPUTE (5) and WINDOW_3D (7). `Smu::set_power_profile` preserves board limits,
 GFXCLK soft bounds, display constraints and all protections. It checks fresh
-running/protection masks, adjusts only already admitted sleep features, then
+running/protection masks, adjusts only the deep-sleep walk's bits, then
 sends SetWorkloadMask (0x24) with the corresponding single-bit factory mask.
-COMPUTE disables admitted DS_GFXCLK/SOCCLK/FCLK/LCLK/UCLK/VCN, DS_DCFCLK and
-GFX_ULV; other profiles restore only admitted, board-supported bits. A clean
+COMPUTE disables DS_GFXCLK/UCLK/FCLK/SOCCLK/LCLK and an allowed DS_VCN;
+other profiles re-enable them. DS_DCFCLK and GFX_ULV keep running, as in
+Linux, where only UMD pstates (which NARF does not offer) switch GFX_ULV.
+NARF sends the walk as one mask per half where Linux sends one bit at a
+time, and a refusal fails the selection where Linux's caller ignores it. A clean
 refusal before a mutation leaves the previous selection reusable; failure
 after partial policy changes is terminal. Cancellation leaves Runtime closed,
 and the selected profile changes only after the whole operation succeeds.
 
-GFX_ULV (feature 16) is admitted after fresh GC/RLC/GMC/IRQ proofs. DS_DCFCLK
-(feature 14) requires the matching display owner's acknowledged watermark
-ranges, successful strict clock-admission replay, and a positive DML deep-sleep
-DCFCLK floor. Both are restricted by FeaturesToRun and the selected profile.
-`amdgpu.rdna4_gfx_ulv=0` and `amdgpu.rdna4_dcf_sleep=0` independently skip
-these admissions. All admitted features retain PMFW's board-defined limits;
-there is no voltage or coefficient tuning interface. Reset/resume reconstructs
-the clock and sleep admissions and restores the last successfully applied
-factory profile before fresh queue/media/display proofs and client publication.
+GFX_ULV (feature 16) and DS_DCFCLK (feature 14) run from hw_init whenever
+FeaturesToRun selects them, as Linux allows them; NARF's former GC-proof and
+display-admission gates and their `amdgpu.rdna4_gfx_ulv` /
+`amdgpu.rdna4_dcf_sleep` switches are gone. DCN still sends DML's deep-sleep
+DCFCLK floor (SetMinDeepSleepDcfclk) with each bandwidth update. All features
+retain PMFW's board-defined limits; there is no voltage or coefficient tuning
+interface. Reset/resume restores the last successfully applied factory
+profile before fresh queue/media/display proofs and client publication.
 
 After the native queue and requested media proofs complete,
 `amdgpu_navi48_gfxoff` starts a separate GC12 controller on both Navi48 and
 Navi44. It shares RDNA2's request-count state machine, with independent
 device epochs and delayed work. The board must support FEATURE_GFXOFF
 (bit 18); the retained RS64 owner requires a running RLC and clears only
-RLC_PG_CNTL.SMU_HANDSHAKE_DISABLE. SMU14 extends the existing allowed mask
-with GFXOFF alone, enables that feature, verifies all previous running
-features/protections, and sends DisallowGfxOff. A zero request count schedules
+RLC_PG_CNTL.SMU_HANDSHAKE_DISABLE. FEATURE_GFXOFF already runs from hw_init;
+SMU14 checks that it and every protection still run and sends
+DisallowGfxOff, so PMFW matches the controller's starting request count (Linux
+assumes that state without a message). A zero request count schedules
 AllowGfxOff after 100 ms. Failed/cancelled messages refuse GC access.
-`amdgpu.rdna4_gfxoff=0` disables startup; unsupported boards remain powered.
+`amdgpu.rdna4_gfxoff=0` disables startup, so AllowGfxOff is never sent;
+unsupported boards remain powered. Linux's equivalent (a ppfeaturemask
+without PP_GFXOFF_MASK) also sets RLC_PG_CNTL.SMU_HANDSHAKE_DISABLE at RLC
+start, which NARF does not.
 
 `amdgpu_navi48_platform::gc_owner().await` acquires a GC reference before
 OWNER and rechecks activation/reset epoch under OWNER. GFX/compute jobs,
@@ -6285,8 +6282,7 @@ so a partially sent watermark sequence cannot be reused.
 `Status::watermarks_ready` records actual success of all three table messages;
 a saturated ignored-message counter cannot manufacture it. Native
 `prepare_display_clocks` and every live bandwidth update pass through
-`admit_dynamic_power(regs, held)` before runtime relaxation or DS_DCFCLK
-admission. It checks owned consumers and acknowledged watermarks, refuses
+`admit_dynamic_power(regs, held)` before runtime relaxation. It checks owned consumers and acknowledged watermarks, refuses
 an outstanding legacy transaction, marks Applying before awaits, then replays
 NumOfDisplays, DCFCLK's maximum floor, and pinned UCLK/FCLK active/idle
 floors with real acknowledgements. On older PMFW without paired idle DPM,
@@ -11778,15 +11774,14 @@ expanded lists (`dcn401_pstate_strategy_lists_match_linux`).
 The display owner applies the answer as dcn401_prepare/optimize_bandwidth.
 `ColdBoot::start_display_clocks`, once the clock owner started, writes
 `wm_range_table` to a 4-KiB VRAM range kept out of reuse, sends
-`notify_wm_ranges` and, only with acknowledged ranges, runs the selected
-profile's `deep_sleep_control`. A table that cannot be placed or acknowledged
-keeps runtime clock relaxation and DS_DCFCLK unavailable. Bootstrap may keep
+`notify_wm_ranges`. A table that cannot be placed or acknowledged keeps
+runtime clock relaxation unavailable; deep sleep is not the display's (it runs
+from SMU hw_init). Bootstrap may keep
 the pinned path, while strict runtime admission requires fresh acknowledged
 constraints before enabling any relaxation. An interrupted or
 authority-failed watermark transaction retains an unusable clock owner,
 which subsequent preparation refuses. Every refusal or error is logged in
-`ColdBoot::display_power_policy()` (`DisplayPowerPolicy { wm_ranges,
-deep_sleep }`). `ColdBoot::converge_uclk_pstate(drr)`, from every display monitor
+`ColdBoot::display_power_policy()` (`DisplayPowerPolicy { wm_ranges }`). `ColdBoot::converge_uclk_pstate(drr)`, from every display monitor
 pass after DRR converges, searches the running configuration on the current
 board clocks, live refresh ranges and FAMS version. A pinned configuration is
 cached with all those inputs. Prepare raises/pins clocks with switching off,
