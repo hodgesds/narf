@@ -6,7 +6,7 @@
 // Copyright (c) 2008 Herbert Xu <herbert@gondor.apana.org.au>
 // Copyright (c) 2019 Google LLC
 // Copyright (c) 2010, Intel Corporation.
-// Copyright (c) 2018 Google LLC (Adiantum test vectors)
+// Copyright (c) 2018 Google LLC (Adiantum and NHPoly1305 test vectors)
 // Copyright (c) 2013-2026 Frank Denis (libsodium XChaCha20 test vectors)
 // Related Linux source (v7.4-rc5): crypto/testmgr.c, crypto/testmgr.h.
 //   https://github.com/torvalds/linux/blob/v7.4-rc5/crypto/testmgr.c
@@ -24,9 +24,13 @@
 //   (des3_ede_tv_template, des3_ede_cbc_tv_template; OpenSSL-derived,
 //   as testmgr.h notes), and the chacha20, xchacha20, xchacha12,
 //   adiantum, crc32c and crc32 vectors.
+// - crypto/testmgr.h at v6.17 (GPL-2.0-or-later): the nhpoly1305 vectors
+//   (nhpoly1305_tv_template, removed in v6.18)
+//   Derived work from Linux: https://github.com/torvalds/linux/blob/v6.17/crypto/testmgr.h
+//   Original authors: as for v7.3-rc4 above
 // Other sources for portions of this file:
-// - https://github.com/google/adiantum (MIT): the Adiantum vectors,
-//   which testmgr.h took from that reference implementation
+// - https://github.com/google/adiantum (MIT): the Adiantum and NHPoly1305
+//   vectors, which testmgr.h took from that reference implementation
 //   Original authors: Google LLC
 // - libsodium test/default/xchacha20.c (ISC): XChaCha20 vectors 0 and 1,
 //   and the inputs of XChaCha12 vectors 0 and 1
@@ -1124,6 +1128,162 @@ static CRC32: &[Vector] = &[
         "6cc656de",
     ),
 ];
+// Linux v6.17 crypto/testmgr.h nhpoly1305_tv_template entries 0, 2 and 4
+// (empty, a partial unit, past one NH chunk), which testmgr.h took from the
+// google/adiantum reference vectors; Linux v6.18 dropped the template with
+// the shash. Rechecked against an independent Python model (bitwise NH,
+// big-integer Poly1305).
+static NHPOLY1305: &[Vector] = &[
+    v(
+        "d25d4cdd8d2b7f7ad9be71ecd18352e3e1add75c0a759dec1d137e5d7107c9e4\
+            572d4468cfd8d6c539697d3275514f7eb24cc690516ed9d6a58b2df194f9f75e\
+            2c847b410f88508930d9a138466cc04fe8dfdc66ab2443419155296586285e45\
+            d52db780089ac3d49a770ad4ef3ee63f6f2f9b3a7d121e806c44a225e1f660e9\
+            0dafc53ca579ae64bca039a34d10e54dd5e7897a13ee0678dca4dc1427e64938\
+            d0e0452536c5f4792e9a9804e42b46527c33cae2565150e2a59aae186a13f8d2\
+            21316602e2da8d7e4119b261ee488ff165242e1e68ce05d92acfa53a57dd3591\
+            9301ca95fc2b3604e6969728f631fea39df66a1e808ddcecaf6611130288d527\
+            33b41acda3f6de318ec00e6cd85a975eddfd606938463f905e97d33276c78249\
+            feba065f2fa2fdff800540e43303fb10c0de658cc98d3a9db57b364bb50ccf00\
+            9c87e449ad90da4addbdffe23257d67836396cd35b9b88592df046e4130e2b35\
+            0d0f738a4f268475883cc55866181ab4645134271ba411c96d918afa32609dd7\
+            87e5aa4372f8dad148441361dc8c76170c854ef3dda242d274c1301beb353129\
+            5bd74c944635a12350f2a28e7e4f234f51ffe2c9a37d568b41f2d0c5577e59ac\
+            bb65f3fef717ef637c6f23dd228eed840e3b09b3f3f48fcd37a8e1a730dbb1a2\
+            9ca2df34173e6844d0de0350d1486b20e26345a5ea87c24295034905ede09029\
+            1ab8cf9b43cf297a6317419fe0c910fd2c568c0855b4a9270f23b1056a1246c7\
+            e1fe289393d72fdc9830db758abe977a02fb8cbabe2509bececba2ef794d0e9d\
+            1b9db6393438fa07ece8fc32851df78563c33cc00275d73fb26860666581c6b1\
+            42654b4b28d7c7aa9bd2dc1b01e0263901c15214d13fb7e66141c793d2a267c6\
+            f711b5f5eadd19fb4d2112d67df110b08907c75a5273702f32ef652b12b2f0f5\
+            20e090597e64f14c41b3a59108e65e5f055676b4b0cd705310489cffc2695524\
+            87ef84eafba7bfa09104ad4f8b57544bb6e9d1ac372f1d2eaba5a4e8fffbd939\
+            2fb7acd1fe0b9a800fb6f436399051e30a2fb6457689cd61fe485f751d130062\
+            802447e7bc37d7e315e86822af806f4ba89f01104814c30252d2c7759b526d30\
+            ac1385c8f7a3584b49f71c45558c399a996d972727e6abdd2c421b35dd9d73bb\
+            6cf364f1fbb9f7e64a3cc092c02eb71abeabb35ae5eab14858135390fdc38e54\
+            f9181673e8cb6d390ed7e0feb69f4397e8d08556833e98687fbd95a89a61218f\
+            069834a6c8d61df33d43a49a8ce5d35a32a20422a4191a46427e4de5e0e60eca\
+            d5589d2cafda335cb0799ec9fccaf02fa8b277eb7aa2dd37358307d6021ab66c\
+            24e259080efd3e46ec4093f400264f2aff472feb0292265b5317c28d2ac7a31b\
+            cdbca7e8d176e38021ca5d3be49c8fa95b7f297f7cd8ed6d8cb28685e777f285\
+            ab38a99dc14ec56433738b5903ad05df259831deef13f19b3c919d7bb1fae6bf\
+            5beda555e6ea6c74f4b9e445647281c24c28d4cdace2def9eb5ceb61605ae528",
+        "",
+        "",
+        "00000000000000000000000000000000",
+    ),
+    v(
+        "2e771e2c6376343f71084f5ae33d7456c7984652e58aba0d724111151472508a\
+            d5ec6009dd71ccb95981652d9e5018f332f3f1e701821cad88a0210c4b805e62\
+            fc81ec52aae4a586c2e60311dc6609863c3bf0590fb3f74424b788c5fcc8779f\
+            8c44c41155ce7aa3e0a2b8bfb53d072c32b66cfcb4429595983281c4e7e2d96a\
+            87f4f41e747cb5cd5145683851db307411e0aaae198f1555dd474a35b90cb44e\
+            a9ce2ffa8fc18a5e5beca5813bb343062481f424e221facb49a8f8bd314a5b2d\
+            640a07f080c90d811458542bba2231baef66c9496969830df2f9809d3036fbe3\
+            c0722bcc5a812c5d3b5ef82bd3142873f91c70e6d8bbac30f9d9a0e2337c3334\
+            a56a776dd5aff4f3c7b30e833dcb01cc81c0f94aae3692f7697b6501c3c8b8ae\
+            16d830bbba6d786e0df07d84b787da287a18100b29ec29f3b07ba128bfbc2b2c\
+            922c16fb0239f9a6a21505a67210bc624a6eb8b55d59ae3c32d368d78e5acd1b\
+            eff6a75e1051154b2ce3ba704f2ca01c7b97d7b2a50517ccf73a296fd54bb824\
+            f4659512c086d16481df46550d220677d8ca8dc887c3fab9e19894e67bed6566\
+            0ec72515ee4ae67eea1b58ee96a0759aa3009e42c226208c3d221f943e744372\
+            e91da6a16ca7b803dfb97aafe9e93bfedf91c101a8ba5d29a5e0989b13e51311\
+            7c043ae8447e78fcd696a8bc7dc1893d7564a90e8633fb73f715bc2c9a3f29ce\
+            1c9d104e85e1774101e2bc88ec81efc26aed4ff7dfac107194ed71a401d4d6be\
+            fe3ec3926af22bb5ab1596b7882cc2e1b00422e73da9c97d2c7c21ff97866b0c\
+            2b5be0b648748f24ef8edd0f2a5fff33f48ec5eb9cd72a45f350f1c0918fc7f9\
+            97c13c9cf4ed8a23615b401a09ee23a87c7a96e131553d12041f217872f00fa5\
+            80587c2f37b567242fcef9f6869fb3340cfe0aaf27e65e0a214468e15d8425ae\
+            2c5a94669a3f0e5ad0602ad53a4e2f4087e9273eee92e107224352ed674913dd\
+            68d754c276727e75af24985ce822aa350f9a1c4c0b43689945ddbf82a56f0aef\
+            449085e7572322412eda2428657f96859f4b0d43b9a8bd84ad0b09cc2c4a0cec\
+            7158baf1fc494cca5c5db2770c99ae1cce70055b736b7c283beb213fa371e16a\
+            f487d0bf73aa0b0bed70b3d4a3ca763adbfad80895ecac59d07990c2337bcc28\
+            65b65f92c4ac2340d120441fd729ab467932c68f79e5aa2ca676703a9e463f8c\
+            1a893228615ccf931ede9e98be063023c48bda1cd16746939d41a28c0322bd55\
+            7e915113dccf5c1ecb5dfb14161a44562777fded7dbdd1497f0dc359486b3c02\
+            6bb5d083d58129e7e0c936238d413377ff5f54de4d3fd24eb64ddd85f89b207d\
+            39276863d38e6139fae1c30474275a347fec592dc56e5423f57b4bbe582bf281\
+            9363cc13d990bb6a41038d95ebbb5d06384c0ed6a95b84973e6472e996070f73\
+            6ec63b32beac1314d00a175fb99c3e34d9ecd68f89bf1ed3da80b229ff2896b3\
+            46505b158097ee1f6cd8e8e0bd09e7208c238ed9bb92fa82aa0fb5f8786011f0",
+        "",
+        "0bb2312dadfecef9ec5d3d645f3f7543055b97",
+        "5f02ae656c132167779ec4435868de8f",
+    ),
+    v(
+        "1b822e1b1723b96ddc9cda9907e35fd8d2f843808d867d801ad0cc13b911053f\
+            7ecf7e800ed825488baa638392d072f54f677e501825a4d1e07e1ebad8a76edb\
+            1acc0dfe9f6d2235e1e6e0a87b9cb166a3f8ff4d908428bcdc19c79149fcf633\
+            c96e657f286f682edf1a75e9c20c96b93122c407c60a2ffd36065f5cc5b13af4\
+            5e48a4452b88a7eea98b52cc99d92fb8a4580a13eb715afae55ebef264ad75bc\
+            0b5b34133b23139a69301e9ab803b88b3e46186d38d9b3d8bff1d028e6515780\
+            5e99fbd0ce1e83f7e9075a63a9efcea5fb3f3717fc0b370ebb4b2162b7830ea9\
+            9eb0c4ad47be35e751b2f2ac2b657b48e33f5fb609040c58ce99a9152f4ec1f2\
+            2448c0d86cd37617835de6e3fd018ef742a5042930dff9004adc71221a3315b6\
+            d772fb9ab8eb2b38eaa861a890119d732e6cce81545a9fcdcfd5bd265d66dbfb\
+            dc1e7c10fe588210162401ce675551d1dd6b44a3208ea9a606a829776e00385b\
+            de4d58d81f34dff92cac3eadfb920d7239a4ac4410c043c4a4773bfcc40d37d3\
+            0584da5371f880d33444db09b42b8ee30075509e4322000b7c70abd441f193cd\
+            252d8474b5f292cd0a28ea9a490296cb859e2f3303861ddc1d31d5fc9daac5e9\
+            9ac457f535edf44b3d34c229138636425dbf90861377e5c362b4fe0b70393565\
+            02eaf6ce570cbb7429e3fd6090fd1038d54e86bd3770f097a6ab3b836452ca66\
+            2ff9a4ca3a556bb0e83a34db9e48502f3beffd082d5fc1375dbe73e4d8e9acca\
+            8aaa487c5cf4a6965ffa70a6b78b50cba6f5a9bd7b754c220b19402ec9393932\
+            8303a8a498e68e16b9de08c5fcbfad39a8c7936c6f23afc1abe1dfbb39ae9329\
+            0e7d808d3e65f3fd96066590a128644b69f9a8842750fc87f7bf558e5613587b\
+            85b46a720f40f14f83811f76de15647a7a80e4c75e630191d76bea0b9ba2993b\
+            6c88d8fd593c8d228656beaba137080150856929ee9fdf213e2020f5b0bb6bd0\
+            9c4138ec546f2dbd0fe1bdf12b6e605629e57a701ce2fc97826867d93d1ffbd8\
+            079fbf9674ba6a0e104820d8131eb544f2ccb18bfbbbecd737701f7c55d24bb9\
+            fd705ea39173635213475a06fb0167a5c0d0491956669a7764af8c259152870e\
+            18f35f97fd7113f805a539cc65d3cc635bdb5f7e5f6eadc4f4a0c5c22b4d9738\
+            4fbcfa3317b447b94324158dd2ed806884db0480ca5e6a352c2ce7c5035f54b0\
+            5e4f1d40543d789aacda80274d154c1a6e80c9c43b840ed92e93018cc3c8914b\
+            b3aa0704685b93a5e7c49de707eef53b4089cc60349db4061bef92e6c12a7d0f\
+            81aa56e3d7eda7d4a73a49c4ad815c83558e9154b77d65a50616d59a16c1b0a2\
+            06d89847737e73a0b823b152bf68745d0bcbfa8c46e324e6abd4698d8cf28a59\
+            be4846508c9ae8e331550a06ed4ff8b74fe3851730bdd520e75bb232cf6b1644\
+            d2f57ed7d12fee643e9d10ef2735436467fb7a7be062319a4ddfa5abc020bb01\
+            e97b54f1deb279506c4b91db7fbb50c15544389ae09fe8296f15f84ea6eca060",
+        "",
+        "15689e2fad1552dff04262242a2deabfc7f3b41af5edb20815601c0077bf0b0e\
+            b72ccf323ac70177efa675d029c76820b29225bf1234e9a4fd327b3f7cbda502\
+            3841dec9c109d9fc6e78228318f7508d8f9c2d02a530acffea632e803783b058\
+            da2fef2155ba7bb1b6edf5d24daa8ca9dddb0fb4cec19ab1c1dcbdab86c2df0b\
+            e12cf9bef6d8da6272dd980952c0c4b67b175cf5d84b88d66bbf844a3ff54dd2\
+            94e29cffc73cd9c83738bc8cf3e7b7d01d78c43907c85e79b65a905b6e97c9d4\
+            829cf3837ae797fc1dbbefdbcee082adca076c54626f81e67a5a966e803aa237\
+            6fc6a429c39e19949fb03e38fb3c2b7daab874da542351124b96368f914f1937\
+            83c9ddc71a322dabc789e207476ce8a6706b8e0cda5c6a5927330ee1e120e8c8\
+            aedcd0e36da8a60641b4d4d4cf913e06b09af7f1aaa623921086f094d17c2e07\
+            30fbc5d8f312a9e8221c971aad96b0a1726a6bb4fdf7e8fae274d8658d35174b\
+            00235c8c70ad71a2cac56c59bfb4c06d86983e195a9092b166576a91687cbcf3\
+            f1db94f848f136d878ac1ca9ccd627ba915422f5e6053fccc28f2c3b2bc32b2b\
+            3bb8b629b72f94b67bfc943ed07a41597b1f9a09a6ed4a829d341cbd4e1c3a66\
+            80740e9a4f55544716ba2a0a033599a35c638da2728b1715683973ebecf2e8f5\
+            953227d6c4feb051d50c50c5cd6d16b3a31e9569ad789506b946f26d245a9976\
+            736a91a6ac12e12879bc084e97009863071c4ed168f3b381a8a65ff101c9c1af\
+            3a96f99db55a5f8f7ec17e770a40c88efc0eede10db0e55e5e6ff57fab337dcd\
+            f0094bb21137dc65973262713a2954b9c7a4bf750ff940a98dd78ba7e09abe15\
+            c6dad80014691aaf5f79c3f5bb6c2a9ddd3c5f9721e13a03846ae976111fd3d5\
+            f054204dc291c3a43625be1b2a06b7f3d1d05529814c83a3a6841e5cd1d06c90\
+            a411f0d7636a4805bc481853cdb08ddbdcfe55115c51b3abab633e315a8b9363\
+            34a9ba2b691ac0e3cb41bcd7f57f823e01a33c72f4fedfbeb167172b37600dca\
+            6fc3942cd2926d9d751877aa293896ed0e207092d5d0b400c031f2c9430e751d\
+            4b64f21ff2296c7b7fec597d8c0dd4d3ac534ca3de4292956da34fd0e63de7ec\
+            7a4d68f1fe6766098322b198438cabb845e66ddf5e5071cef54e40932bfa860e\
+            e830bd82cc1c9c5fadfd0831be52e7e6f206016225159974335152573f578761\
+            b97f293dcd925ea65c3bf1ed5feb82ed567b61e7fd02470e2a15a4ce43869be1\
+            2b4c2ad94297f79ae5474648d3556f4dd9eb4bdd7b212fb3a83628dfcaf1f6d9\
+            10f61cfd2e0c27e001b3ff6d47084dd40025ee554ae9e85bd8f75612d450b2e5\
+            516f346369d24e964ebc79bf18aec613809277b0b40f29946f4cbb531136c39f\
+            428e968a91c8e9fcfebf7c2d6ff9b844891b09530a2a92c3547a3af9e2e47587\
+            a05e4b037a0d8af45559942b63960ef5",
+        "b5b908b3243e03f0d60b57bc0a6d8959",
+    ),
+];
 
 /// Signature vector. `sk` empty: a verify-only vector (then `pk` and
 /// `sig` must be full hex). With `sk`, the public key is derived and
@@ -1265,6 +1425,7 @@ fn vectors(name: &str) -> Option<&'static [Vector]> {
         "adiantum(xchacha20,aes)" => ADIANTUM_XCHACHA20,
         "crc32c" => CRC32C,
         "crc32" => CRC32,
+        "nhpoly1305" => NHPOLY1305,
         "blake2b-160" => BLAKE2B_160,
         "blake2b-256" => BLAKE2B_256,
         "blake2b-384" => BLAKE2B_384,
@@ -1536,6 +1697,7 @@ pub fn names() -> &'static [&'static str] {
         "adiantum(xchacha20,aes)",
         "crc32c",
         "crc32",
+        "nhpoly1305",
         "blake2b-160",
         "blake2b-256",
         "blake2b-384",

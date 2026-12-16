@@ -8,7 +8,7 @@
 // Copyright (c) 2019 Google LLC
 // Copyright (c) 2018 Google LLC (Adiantum test vectors)
 // Related Linux source (v7.3-rc4): crypto/adiantum.c, lib/crypto/nh.c,
-// include/crypto/nh.h.
+// include/crypto/nh.h; (v6.17): crypto/nhpoly1305.c.
 // Linux sources for portions of this file:
 // - crypto/testmgr.h (GPL-2.0-or-later): the Adiantum test
 //   vectors in `tests` (adiantum_xchacha{12,20}_aes_tv_template)
@@ -42,7 +42,8 @@
 //! The subkeys `K_E ‖ K_T ‖ K_L ‖ K_NH` are the first 1136 bytes of
 //! `XChaCha_K(1 ‖ 0^255)`. NH (§6.3) hashes each 1024-byte chunk of the
 //! zero-padded bulk to 32 bytes, which Poly1305 (`r` only, no `s`, every
-//! block with its high bit) absorbs.
+//! block with its high bit) absorbs. That message hash on its own is
+//! Linux's `nhpoly1305` shash (up to v6.17), here [`nhpoly1305`].
 
 use zeroize::{Zeroize, Zeroizing};
 
@@ -63,6 +64,10 @@ pub(crate) const NH_CHUNK: usize = 1024;
 pub(crate) const NH_KEY_WORDS: usize = NH_CHUNK / 4 + 12;
 /// `K_E ‖ K_T ‖ K_L ‖ K_NH`.
 const DERIVED: usize = 32 + 16 + 16 + 4 * NH_KEY_WORDS;
+/// NHPoly1305 key bytes: Poly1305 `r`, then the NH key.
+pub const NHPOLY1305_KEY_LEN: usize = 16 + 4 * NH_KEY_WORDS;
+/// NHPoly1305 digest bytes.
+pub const NHPOLY1305_DIGEST_LEN: usize = 16;
 
 /// NH over `msg` (whole units, at most one chunk) with `key` (at least
 /// `msg.len() / 4 + 12` words): the four pass sums.
@@ -198,7 +203,7 @@ fn message_hash(k: &Keys, bulk: &[u8], ops: &Ops) -> u128 {
 
 /// Poly1305 under `poly_key` (`r ‖ 0`) over the NH hash of each
 /// 1024-byte chunk of `bulk`, its last unit zero-padded: Adiantum's
-/// message hash.
+/// message hash and Linux's `nhpoly1305`.
 fn nh_poly(poly_key: &[u8; 32], nh_key: &[u32], bulk: &[u8], ops: &Ops) -> [u8; 16] {
     let mut p = (ops.poly)(poly_key);
     let whole = bulk.len() & !(NH_UNIT - 1);
@@ -225,6 +230,29 @@ fn nh_poly(poly_key: &[u8; 32], nh_key: &[u32], bulk: &[u8], ops: &Ops) -> [u8; 
         emit((ops.nh)(nh_key, &last[..n]));
     }
     p.finalize()
+}
+
+/// NHPoly1305 over `ops`: `key` is [`NHPOLY1305_KEY_LEN`] bytes.
+pub(crate) fn nhpoly1305_with(key: &[u8], msg: &[u8], ops: &Ops) -> Option<[u8; 16]> {
+    if key.len() != NHPOLY1305_KEY_LEN {
+        return None;
+    }
+    let mut pk = Zeroizing::new([0u8; 32]);
+    pk[..16].copy_from_slice(&key[..16]);
+    let mut nk = Zeroizing::new([0u32; NH_KEY_WORDS]);
+    for (w, c) in nk.iter_mut().zip(key[16..].chunks_exact(4)) {
+        *w = u32::from_le_bytes([c[0], c[1], c[2], c[3]]);
+    }
+    Some(nh_poly(&pk, &nk[..], msg, ops))
+}
+
+/// NHPoly1305 as Linux's `nhpoly1305` shash had it (up to v6.17): the
+/// first 16 key bytes are Poly1305's `r` (no `s`), the remaining 1072
+/// the NH key; NH hashes each 1024-byte chunk of the message (its last
+/// 16-byte unit zero-padded) and Poly1305 absorbs the 32-byte hashes.
+/// `None` for a key of the wrong length.
+pub fn nhpoly1305(key: &[u8], msg: &[u8]) -> Option<[u8; NHPOLY1305_DIGEST_LEN]> {
+    nhpoly1305_with(key, msg, &DISPATCH)
 }
 
 /// Adiantum over `ops` with `rounds`-round XChaCha.
@@ -360,5 +388,24 @@ mod tests {
             crypt_with(&key, &tweak, &mut short, 12, true, &PORTABLE),
             Err(Error::Length)
         );
+    }
+
+    // The dispatching path against the portable one on patterned keys
+    // and messages; the crypto API's generic runs the Linux vectors.
+    #[test]
+    fn nhpoly1305_paths_agree_and_check_key() {
+        let key: Vec<u8> = (0..NHPOLY1305_KEY_LEN)
+            .map(|i| (i * 13 + 7) as u8)
+            .collect();
+        for len in [0usize, 1, 15, 16, 19, 1023, 1024, 1040, 2048, 3001] {
+            let m: Vec<u8> = (0..len).map(|i| (i * 5 + 3) as u8).collect();
+            assert_eq!(
+                nhpoly1305(&key, &m),
+                nhpoly1305_with(&key, &m, &PORTABLE),
+                "len {len}"
+            );
+        }
+        assert_eq!(nhpoly1305(&key[1..], b"x"), None);
+        assert_eq!(nhpoly1305(&key, &[]), Some([0u8; 16]));
     }
 }

@@ -1149,6 +1149,26 @@ impl HashImpl for Crc {
     }
 }
 
+// ── NHPoly1305 ─────────────────────────────────────────────────────
+
+/// `nhpoly1305` (Linux `crypto/nhpoly1305.c` up to v6.17, which v6.18
+/// folded into Adiantum): the key is Poly1305's 16-byte `r` and then the
+/// 1072-byte NH key, the digest Poly1305 without `s`. The generic runs
+/// on [`crate::adiantum::PORTABLE`].
+pub(crate) struct NhPoly1305 {
+    pub(crate) ops: &'static crate::adiantum::Ops,
+}
+
+impl HashImpl for NhPoly1305 {
+    fn digest(&self, key: &[u8], data: Vec<u8>) -> CryptoFuture {
+        ready(
+            crate::adiantum::nhpoly1305_with(key, &data, self.ops)
+                .map(|d| d.to_vec())
+                .ok_or(CryptoError::BadKey),
+        )
+    }
+}
+
 // ── Signatures and key agreement ───────────────────────────────────
 
 /// Ed25519 (RFC 8032): private key is the 32-byte seed, public key the
@@ -1775,6 +1795,20 @@ pub fn algorithms() -> Vec<(AlgInfo, Imp)> {
             Imp::Hash(Arc::new(Crc {
                 castagnoli: false,
                 update: narf_lib::crc32::crc32_le_portable,
+            })),
+        ),
+        (
+            info(
+                "nhpoly1305",
+                "nhpoly1305-generic",
+                Kind::Hash,
+                16,
+                crate::adiantum::NHPOLY1305_DIGEST_LEN,
+                0,
+                &[crate::adiantum::NHPOLY1305_KEY_LEN],
+            ),
+            Imp::Hash(Arc::new(NhPoly1305 {
+                ops: &crate::adiantum::PORTABLE,
             })),
         ),
         (

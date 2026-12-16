@@ -90,6 +90,7 @@ fuzz_tests! {
     arm64_fuzz_adiantum_xchacha20_ce => "adiantum(xchacha20-neon,aes-ce)",
     arm64_fuzz_adiantum_xchacha12_neon => "adiantum(xchacha12-neon,aes-generic)",
     arm64_fuzz_adiantum_xchacha20_neon => "adiantum(xchacha20-neon,aes-generic)",
+    arm64_fuzz_nhpoly1305_neon => "nhpoly1305-neon",
     arm64_fuzz_crc32c_arm64 => "crc32c-arm64",
     arm64_fuzz_crc32_arm64 => "crc32-arm64",
 }

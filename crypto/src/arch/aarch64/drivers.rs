@@ -966,6 +966,23 @@ pub(crate) fn algorithms() -> Vec<(AlgInfo, Imp)> {
         16,
     ));
 
+    // Linux's `nhpoly1305-neon` (up to v6.17): NH on NEON.
+    v.push((
+        info(
+            "nhpoly1305",
+            "nhpoly1305-neon",
+            PRIORITY_CPU,
+            Kind::Hash,
+            16,
+            crate::adiantum::NHPOLY1305_DIGEST_LEN,
+            0,
+            &[crate::adiantum::NHPOLY1305_KEY_LEN],
+        ),
+        Imp::Hash(Arc::new(crate::api::generic::NhPoly1305 {
+            ops: &ADIANTUM_NEON,
+        })),
+    ));
+
     if cpu::has(cpu::CRC32) {
         for (name, driver, castagnoli, update) in [
             (
