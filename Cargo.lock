@@ -2865,6 +2865,7 @@ dependencies = [
  "narf-drivers-fingerprint",
  "narf-drivers-leds",
  "narf-drivers-sound",
+ "narf-drivers-usb-cdc-ecm",
  "narf-drivers-usb-ch341",
  "narf-drivers-usb-cp210x",
  "narf-drivers-usb-ftdi",
@@ -2887,6 +2888,13 @@ dependencies = [
  "narf-power",
  "narf-scheduler",
  "narf-time",
+]
+
+[[package]]
+name = "narf-drivers-usb-cdc-ecm"
+version = "7.0.0"
+dependencies = [
+ "narf-driver-macros",
 ]
 
 [[package]]

@@ -84,18 +84,20 @@ use super::xhci::{EndpointConfig, EndpointKind};
 
 // ── ECM class-specific request codes (ECM 1.2 §6.2, CDC 1.2 §6.2) ──
 
-/// `SET_ETHERNET_PACKET_FILTER` — CDC 1.2 §6.2.4, shared with NCM
-/// (re-exported from `cdc_ncm` so there is exactly one source).
-pub use super::cdc_ncm::REQ_SET_PACKET_FILTER as REQ_SET_ETHERNET_PACKET_FILTER;
+/// `SET_ETHERNET_PACKET_FILTER` — CDC 1.2 §6.2.4. The value lives
+/// in the shared `narf-drivers-usb-cdc-ecm` codec (the `.ko` half
+/// programs the same request); `cdc_ncm` carries the same code for
+/// NCM, which is a different function class.
+pub use narf_drivers_usb_cdc_ecm::codec::REQ_SET_ETHERNET_PACKET_FILTER;
 
 // ── ECM notification codes (CDC 1.2 §6.3) ───────────────────────────
+// Values live in the shared codec crate; re-exported here so the
+// built-in surface is unchanged.
 
-/// `NETWORK_CONNECTION` notification code.
-pub const NOTIFICATION_NETWORK_CONNECTION: u8 = 0x00;
-/// `RESPONSE_AVAILABLE` notification code.
-pub const NOTIFICATION_RESPONSE_AVAILABLE: u8 = 0x01;
-/// `CONNECTION_SPEED_CHANGE` notification code.
-pub const NOTIFICATION_CONNECTION_SPEED_CHANGE: u8 = 0x0A;
+pub use narf_drivers_usb_cdc_ecm::codec::{
+    NOTIFICATION_CONNECTION_SPEED_CHANGE, NOTIFICATION_NETWORK_CONNECTION,
+    NOTIFICATION_RESPONSE_AVAILABLE,
+};
 
 // ── Errors ───────────────────────────────────────────────────────────
 
@@ -142,41 +144,26 @@ pub enum EcmNotification {
 }
 
 impl EcmNotification {
+    /// Decode via the shared codec (`narf-drivers-usb-cdc-ecm`),
+    /// so the built-in pump and cdc_ecm.ko agree byte-for-byte.
     pub fn decode(packet: &[u8]) -> Result<Self, CdcError> {
+        use narf_drivers_usb_cdc_ecm::codec::Notification as N;
         if packet.len() < 8 {
             return Err(CdcError::Short);
         }
-        let code = packet[1];
-        let value = u16::from_le_bytes([packet[2], packet[3]]);
-        let index = u16::from_le_bytes([packet[4], packet[5]]);
-        let length = u16::from_le_bytes([packet[6], packet[7]]) as usize;
-        if packet.len() < 8 + length {
-            return Err(CdcError::Truncated);
+        match narf_drivers_usb_cdc_ecm::codec::decode_notification(packet) {
+            Some(N::NetworkConnection { up }) => Ok(Self::NetworkConnection { up }),
+            Some(N::ResponseAvailable) => Ok(Self::ResponseAvailable),
+            Some(N::ConnectionSpeedChange {
+                downlink_bps,
+                uplink_bps,
+            }) => Ok(Self::ConnectionSpeedChange {
+                downlink_bps,
+                uplink_bps,
+            }),
+            Some(N::Unknown { code, value, index }) => Ok(Self::Unknown { code, value, index }),
+            None => Err(CdcError::Truncated),
         }
-        Ok(match code {
-            NOTIFICATION_NETWORK_CONNECTION => {
-                EcmNotification::NetworkConnection { up: value & 1 != 0 }
-            }
-            NOTIFICATION_RESPONSE_AVAILABLE => EcmNotification::ResponseAvailable,
-            NOTIFICATION_CONNECTION_SPEED_CHANGE => {
-                if length < 8 {
-                    return Err(CdcError::Truncated);
-                }
-                EcmNotification::ConnectionSpeedChange {
-                    downlink_bps: u32::from_le_bytes([
-                        packet[8], packet[9], packet[10], packet[11],
-                    ]),
-                    uplink_bps: u32::from_le_bytes([
-                        packet[12], packet[13], packet[14], packet[15],
-                    ]),
-                }
-            }
-            other => EcmNotification::Unknown {
-                code: other,
-                value,
-                index,
-            },
-        })
     }
 }
 

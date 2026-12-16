@@ -412,6 +412,7 @@ jobs:
             narf-drivers-net-rtl8139 \
             narf-drivers-net-tg3 \
             narf-drivers-net-vmxnet3 \
+            narf-drivers-usb-cdc-ecm \
             narf-drivers-usb-cp210x \
             narf-drivers-usb-ftdi \
             narf-drivers-usb-ch341 \
