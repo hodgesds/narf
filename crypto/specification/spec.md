@@ -255,12 +255,14 @@ Invariants on `Cap<Key, _>`:
 pub fn hwaccel_status() -> HwAccelReport;     // what we're actually using
 ```
 
-| Feature                    | x86_64 path     | aarch64 path              |
-| -------------------------- | --------------- | ------------------------- |
-| AES block + AEAD           | AES-NI + CLMUL  | ARMv8 AES + PMULL         |
-| SHA-2                      | SHA-NI          | ARMv8 SHA-2 extension     |
-| ChaCha20                   | AVX2 / AVX-512  | NEON                      |
-| RNG                        | `RDSEED`        | `RNDR` / `RNDRRS` (ARMv8.5) |
+| Feature                    | x86_64 path                                  | aarch64 path                                   |
+| -------------------------- | -------------------------------------------- | ---------------------------------------------- |
+| AES modes + AEAD           | AES-NI + PCLMULQDQ; VAES + VPCLMULQDQ (AVX2, AVX-512) | ARMv8 AES + PMULL; bit-sliced NEON without CE |
+| SHA-1 / SHA-2              | SHA-NI; AVX2 / SSSE3 fallbacks               | ARMv8 SHA-1 / SHA-2 / SHA-512 extensions      |
+| SHA-3 / SHAKE              | portable (AVX2 multi-way for PQ sampling)    | ARMv8.2 SHA-3 extension (`EOR3`, `RAX1`, …)   |
+| ChaCha20 / Poly1305        | SSSE3 / AVX2 / AVX-512                       | NEON                                          |
+| CRC32C / CRC32 / CRC-T10DIF | SSE4.2 `crc32`; PCLMULQDQ / VPCLMULQDQ folding | CRC32 instructions; PMULL folding           |
+| RNG                        | `RDSEED`                                     | `RNDR` / `RNDRRS` (ARMv8.5)                   |
 
 HW accel is capability-gated via `Cap<HwCrypto, Use>`. Absence of a
 given accelerator never silently changes the algorithm exposed — only
@@ -275,8 +277,22 @@ pub fn unregister(driver: &str) -> bool;
 pub fn alloc_hash(name: &str) -> Result<HashTfm, CryptoError>;      // "sha256", "hmac(sha256)", "cmac(aes)"
 pub fn alloc_skcipher(name: &str) -> Result<SkcipherTfm, CryptoError>; // "cbc(aes)", "ctr(aes)", "xts(aes)"
 pub fn alloc_aead(name: &str) -> Result<AeadTfm, CryptoError>;      // "gcm(aes)", "rfc7539(chacha20,poly1305)"
+pub fn alloc_sig(name: &str) -> Result<SigTfm, CryptoError>;        // "ed25519", "ecdsa-nist-p256", ML-DSA, SLH-DSA
+pub fn alloc_kpp(name: &str) -> Result<KppTfm, CryptoError>;        // "ecdh-nist-p256", "curve25519"
+pub fn alloc_akcipher(name: &str) -> Result<AkcipherTfm, CryptoError>; // "rsa"
+pub fn alloc_rng(name: &str) -> Result<RngTfm, CryptoError>;        // "stdrng" (SP 800-90A DRBG)
+pub fn alloc_kem(name: &str) -> Result<KemTfm, CryptoError>;        // ML-KEM and hybrids (NARF type)
+pub fn fuzz_driver(driver: &str, iters: usize) -> Result<bool, CryptoError>;
 pub fn list() -> Vec<AlgRecord>;                                    // /proc/crypto
 ```
+
+Each `alloc_*` has an `alloc_*_driver(driver)` twin that names one
+implementation. The kinds follow Linux's types (`ahash`, `skcipher`,
+`aead`, `sig`, `kpp`, `akcipher`, `rng`); `kem` is NARF's own, since
+Linux has no key-encapsulation type. Signature requests carry a context
+string and explicit randomness (FIPS 204 / 205), KEM requests their
+seed and encapsulation randomness, so self-tests can pin outputs; the
+handles supply fresh kernel entropy for ordinary callers.
 
 - Each implementation carries an algorithm name, a unique driver name
   and a priority: the portable set at 100 (`*-generic`, registered on
@@ -289,8 +305,25 @@ pub fn list() -> Vec<AlgRecord>;                                    // /proc/cry
   complete from its interrupt; `*_sync` helpers poll to completion.
 - `hmac(<hash>)` is instantiated over the best registered hash on
   first lookup, then self-tested like any other registration.
+- An implementation registered above the generic priority must also
+  agree with the generic implementation of its algorithm on pseudorandom
+  keys, IVs, AAD and lengths (`testmgr::fuzz`, Linux's
+  `CONFIG_CRYPTO_SELFTESTS_FULL` comparison). Lengths are drawn to land
+  on the block strides the SIMD loops branch on.
+- CPU implementations live in `crypto/src/arch/{x86_64,aarch64}` and are
+  registered after the generic set, under Linux's driver names
+  (`gcm-aes-aesni`, `sha256-ce`, …). The plain library functions
+  (`gcm`, `aes_ctr`, `sha256`, …) dispatch to the same code, as Linux's
+  `lib/crypto` arch dispatch does.
+- x86 vector code runs only inside `simd::section` (legacy SSE) or
+  `simd::section_wide` (VEX/EVEX, via `narf_arch::x86_64::kernel_fpu`):
+  the kernel is soft-float and the register file belongs to user tasks.
+  aarch64 needs no section — exception entry saves the FP/SIMD file.
 - `hwaccel_status()` reports the CPU features probed by `accel` and the
   `(algorithm, driver)` pairs currently selected above the generic set.
+- `/proc/crypto` is `list()`.
+- The parity ledger against Linux's hardware crypto is
+  `crypto/research/linux-hw-crypto-gaps.tsv`.
 
 ### 3.6 SecureRing — authenticated IPC channel
 
