@@ -6,6 +6,9 @@
 //! x86_64 back ends: AES-NI, VAES, PCLMULQDQ / VPCLMULQDQ, SHA-NI,
 //! AVX2, AVX-512. See [`super`] for the section and registration rules.
 
+#[cfg(any(test, feature = "kernel"))]
+pub(crate) mod keccak4;
+
 #[cfg(feature = "kernel")]
 use alloc::string::String;
 #[cfg(feature = "kernel")]

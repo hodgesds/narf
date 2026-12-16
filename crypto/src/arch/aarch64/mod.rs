@@ -7,6 +7,8 @@
 //! SHA-256, SHA-512, SHA-3) and NEON. See [`super`] for why no section
 //! is needed here.
 
+pub(crate) mod keccak2;
+
 #[cfg(feature = "kernel")]
 use alloc::string::String;
 #[cfg(feature = "kernel")]
