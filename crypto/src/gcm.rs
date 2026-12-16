@@ -93,6 +93,12 @@ pub fn seal(
     aad: &[u8],
     body: &mut [u8],
 ) -> Result<[u8; TAG_LEN], Error> {
+    #[cfg(all(target_arch = "x86_64", any(test, feature = "kernel")))]
+    if matches!(key.len(), 16 | 32) {
+        if let Some(tag) = crate::arch::x86_64::gcm_seal(key, nonce, aad, body) {
+            return Ok(tag);
+        }
+    }
     Cipher::new(key)?.seal(nonce, aad, body)
 }
 
@@ -104,12 +110,22 @@ pub fn open(
     body: &mut [u8],
     tag: &[u8; TAG_LEN],
 ) -> Result<(), Error> {
+    #[cfg(all(target_arch = "x86_64", any(test, feature = "kernel")))]
+    if matches!(key.len(), 16 | 32) {
+        if let Some(ok) = crate::arch::x86_64::gcm_open(key, nonce, aad, body, tag) {
+            return if ok {
+                Ok(())
+            } else {
+                Err(Error::Authentication)
+            };
+        }
+    }
     Cipher::new(key)?.open(nonce, aad, body, tag)
 }
 
 /// GMAC: GCM over `aad` with an empty plaintext (SP 800-38D §3).
 pub fn gmac(key: &[u8], nonce: &[u8; NONCE_LEN], aad: &[u8]) -> Result<[u8; TAG_LEN], Error> {
-    Cipher::new(key)?.seal(nonce, aad, &mut [])
+    seal(key, nonce, aad, &mut [])
 }
 
 /// Linux `crypto_gcm_check_authsize`: a GCM tag is 4, 8 or 12..=16 octets.
@@ -143,6 +159,9 @@ pub struct Key {
     cipher: Cipher,
     block: BlockCipher,
     tag_len: usize,
+    /// The raw key, for the CPU fast path (which expands it per call).
+    #[cfg(all(target_arch = "x86_64", any(test, feature = "kernel")))]
+    raw: zeroize::Zeroizing<alloc::vec::Vec<u8>>,
 }
 impl core::fmt::Debug for Key {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
@@ -174,6 +193,8 @@ impl Key {
             cipher: Cipher::new(key)?,
             block,
             tag_len,
+            #[cfg(all(target_arch = "x86_64", any(test, feature = "kernel")))]
+            raw: zeroize::Zeroizing::new(key.to_vec()),
         })
     }
     pub fn tag_len(&self) -> usize {
@@ -191,6 +212,11 @@ impl Key {
         if tag.len() != self.tag_len {
             return Err(Error::Length);
         }
+        #[cfg(all(target_arch = "x86_64", any(test, feature = "kernel")))]
+        if let Some(full) = crate::arch::x86_64::gcm_seal(&self.raw, nonce, aad, body) {
+            tag.copy_from_slice(&full[..self.tag_len]);
+            return Ok(());
+        }
         let full = self.cipher.seal(nonce, aad, body)?;
         tag.copy_from_slice(&full[..self.tag_len]);
         Ok(())
@@ -206,6 +232,14 @@ impl Key {
     ) -> Result<(), Error> {
         if tag.len() != self.tag_len {
             return Err(Error::Authentication);
+        }
+        #[cfg(all(target_arch = "x86_64", any(test, feature = "kernel")))]
+        if let Some(ok) = crate::arch::x86_64::gcm_open(&self.raw, nonce, aad, body, tag) {
+            return if ok {
+                Ok(())
+            } else {
+                Err(Error::Authentication)
+            };
         }
         if self.tag_len == TAG_LEN {
             let full: &[u8; TAG_LEN] = tag.try_into().map_err(|_| Error::Authentication)?;

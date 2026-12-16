@@ -11,12 +11,16 @@
 //!
 //! Vectors are from FIPS 180-4 / RFC 1321 ("abc"), RFC 4231 and
 //! RFC 2202 ("Jefe"), SP 800-38A/38B (`2b7e1516…`), FIPS-197 C.1,
-//! IEEE 1619, the GCM specification test cases 2 and 4 (short
-//! form), and for TDEA the OpenSSL-derived vectors Linux's
-//! `testmgr.h` carries (`des3_ede_tv_template`,
-//! `des3_ede_cbc_tv_template`, rechecked with OpenSSL 3.5). Each was rechecked against an independent implementation
-//! when this table was written. Skciphers are checked in both
-//! directions, AEADs also for rejecting a corrupted tag.
+//! IEEE 1619 and the GCM specification test cases 2 and 4 (short
+//! form), 9 and 18; SP 800-38B D.1/D.2, SP 800-38C C.1-C.3, RFC 3610,
+//! RFC 3566, RFC 3962, RFC 8452 Appendix A, and the HCTR2 reference
+//! implementation's XCTR and HCTR2 vectors and the RFC 4106 / 4309 /
+//! 4543 ESP vectors as Linux's `crypto/testmgr.h` carries them, and
+//! for TDEA the OpenSSL-derived vectors `testmgr.h` carries
+//! (`des3_ede_tv_template`, `des3_ede_cbc_tv_template`). Each was
+//! rechecked against an independent implementation (OpenSSL 3.5 for
+//! TDEA) when this table was written. Skciphers are checked in both directions, AEADs also
+//! for rejecting a corrupted tag.
 //!
 //! The asymmetric and generator kinds have their own vector shapes
 //! ([`SigVector`], [`KppVector`], [`AkVector`], [`RngVector`],
@@ -35,13 +39,16 @@ use alloc::vec::Vec;
 
 use super::{run_sync, AlgInfo, CryptoError, Dir, Imp};
 
-/// One known-answer vector. All fields are hex.
+/// One known-answer vector. All fields are hex. `tag` is an AEAD
+/// vector's tag length when it is not the algorithm's maximum
+/// (`AlgInfo::out_size`); 0 means the maximum.
 struct Vector {
     key: &'static str,
     iv: &'static str,
     aad: &'static str,
     input: &'static str,
     output: &'static str,
+    tag: usize,
 }
 
 const fn v(
@@ -56,6 +63,7 @@ const fn v(
         aad: "",
         input,
         output,
+        tag: 0,
     }
 }
 
@@ -152,6 +160,26 @@ static CMAC_AES: &[Vector] = &[
         "6bc1bee22e409f96e93d7e117393172a",
         "28a7023f452e8f82bd4bf28d8c37c35c",
     ),
+    // SP 800-38B D.1 examples 1 and 4, D.2 example 2 (AES-192).
+    v(
+        "2b7e151628aed2a6abf7158809cf4f3c",
+        "",
+        "",
+        "bb1d6929e95937287fa37d129b756746",
+    ),
+    v(
+        "2b7e151628aed2a6abf7158809cf4f3c",
+        "",
+        "6bc1bee22e409f96e93d7e117393172aae2d8a571e03ac9c9eb76fac45af8e51\
+         30c81c46a35ce411",
+        "dfa66747de9ae63030ca32611497c827",
+    ),
+    v(
+        "8e73b0f7da0e6452c810f32b809079e562f8ead2522c6b7b",
+        "",
+        "6bc1bee22e409f96e93d7e117393172a",
+        "9e99a7bf31e710900662f65e617c5184",
+    ),
 ];
 static ECB_AES: &[Vector] = &[v(
     SEQ16,
@@ -219,6 +247,31 @@ static GCM_AES: &[Vector] = &[
         aad: "feedfacedeadbeef",
         input: "d9313225f88406e5a55909c5aff5269a",
         output: "42831ec2217774244b7221b784d0d49ce363fba551dfa93a595384bfdad5b98a",
+        tag: 0,
+    },
+    // GCM specification test case 9 (AES-192), and test case 18
+    // (AES-256 with AAD) with its tag truncated to 96 bits.
+    Vector {
+        key: "feffe9928665731c6d6a8f9467308308feffe9928665731c",
+        iv: "cafebabefacedbaddecaf888",
+        aad: "",
+        input: "d9313225f88406e5a55909c5aff5269a86a7a9531534f7da2e4c303d8a318a72\
+            1c3c0c95956809532fcf0e2449a6b525b16aedf5aa0de657ba637b391aafd255",
+        output: "3980ca0b3c00e841eb06fac4872a2757859e1ceaa6efd984628593b40ca1e19c\
+            7d773d00c144c525ac619d18c84a3f4718e2448b2fe324d9ccda2710acade256\
+            9924a7c8587336bfb118024db8674a14",
+        tag: 16,
+    },
+    Vector {
+        key: "feffe9928665731c6d6a8f9467308308feffe9928665731c6d6a8f9467308308",
+        iv: "cafebabefacedbaddecaf888",
+        aad: "feedfacedeadbeeffeedfacedeadbeefabaddad2",
+        input: "d9313225f88406e5a55909c5aff5269a86a7a9531534f7da2e4c303d8a318a72\
+            1c3c0c95956809532fcf0e2449a6b525b16aedf5aa0de657ba637b39",
+        output: "522dc1f099567d07f47f37a32a84427d643a8cdcbfe5c0c97598a2bd2555d1aa\
+            8cb08e48590dbb3da7b08b1056828838c5f61e6393ba7a0abcc9f66276fc6ece\
+            0f4e1768cddf8853",
+        tag: 12,
     },
 ];
 // Linux testmgr.h des3_ede_tv_template[0..3] (from OpenSSL).
@@ -255,7 +308,442 @@ static CHACHAPOLY: &[Vector] = &[Vector {
     aad: "61616421",
     input: "6e6172662063727970746f206170692073656c662d74657374",
     output: "e79a7a660974d739c7f750d3f96d6743ba15de817c00c8ca92b9da30f71f8165dec99255ebff7e0241",
+    tag: 0,
 }];
+
+// RFC 3566 §4.6 test cases 1-6.
+static XCBC_AES: &[Vector] = &[
+    v(
+        "000102030405060708090a0b0c0d0e0f",
+        "",
+        "",
+        "75f0251d528ac01c4573dfd584d79f29",
+    ),
+    v(
+        "000102030405060708090a0b0c0d0e0f",
+        "",
+        "000102",
+        "5b376580ae2f19afe7219ceef172756f",
+    ),
+    v(
+        "000102030405060708090a0b0c0d0e0f",
+        "",
+        "000102030405060708090a0b0c0d0e0f",
+        "d2a246fa349b68a79998a4394ff7a263",
+    ),
+    v(
+        "000102030405060708090a0b0c0d0e0f",
+        "",
+        "000102030405060708090a0b0c0d0e0f10111213",
+        "47f51b4564966215b8985c63055ed308",
+    ),
+    v(
+        "000102030405060708090a0b0c0d0e0f",
+        "",
+        "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f",
+        "f54f0ec8d2b9f3d36807734bd5283fd4",
+    ),
+    v(
+        "000102030405060708090a0b0c0d0e0f",
+        "",
+        "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f\
+         2021",
+        "becbb3bccdb518a30677d5481fb6b4d8",
+    ),
+];
+
+// Raw CBC-MAC (Linux `cbcmac(aes)`): the empty message, and Linux
+// testmgr's NIST-key vectors, rechecked with an independent CBC-MAC
+// over OpenSSL AES.
+static CBCMAC_AES: &[Vector] = &[
+    v(
+        "2b7e151628aed2a6abf7158809cf4f3c",
+        "",
+        "",
+        "00000000000000000000000000000000",
+    ),
+    v(
+        "2b7e151628aed2a6abf7158809cf4f3c",
+        "",
+        "6bc1bee22e409f96e93d7e117393172a",
+        "3ad77bb40d7a3660a89ecaf32466ef97",
+    ),
+    v(
+        "2b7e151628aed2a6abf7158809cf4f3c",
+        "",
+        "6bc1bee22e409f96e93d7e117393172aae2d8a571e03ac9c9eb76fac45af8e51\
+         30",
+        "9d0dd063fbcb2443f8f27603ac39b09d",
+    ),
+    v(
+        "603deb1015ca71be2b73aef0857d77811f352c073b6108d72d9810a30914dff4",
+        "",
+        "6bc1bee22e409f96e93d7e117393172aae2d8a571e03ac9c9eb76fac45af8e51\
+         30c81c46a35ce411e5fbc1191a0a52eff69f2445df4f9b17ad2b417be66c3710\
+         1c",
+        "6a4edb214751df4fa84d4c103b727dd6",
+    ),
+];
+
+// GHASH from the GCM specification test cases 2 and 4: the hash
+// subkey, `A ‖ C ‖ len(A) ‖ len(C)`, and GHASH (checked as the tag
+// XOR E(K, J0) of OpenSSL's GCM); then a partial final block.
+static GHASH: &[Vector] = &[
+    v(
+        "66e94bd4ef8a2c3b884cfa59ca342b2e",
+        "",
+        "0388dace60b6a392f328c2b971b2fe7800000000000000000000000000000080",
+        "f38cbb1ad69223dcc3457ae5b6b0f885",
+    ),
+    v(
+        "b83b533708bf535d0aa6e52980d53b78",
+        "",
+        "feedfacedeadbeeffeedfacedeadbeefabaddad2000000000000000000000000\
+         42831ec2217774244b7221b784d0d49ce3aa212f2c02a4e035c17e2329aca12e\
+         21d514b25466931c7d8f6a5aac84aa051ba30b396a0aac973d58e09100000000\
+         00000000000000a000000000000001e0",
+        "698e57f70e6ecc7fd9463b7260a9ae5f",
+    ),
+    v(
+        "25629347589242761d31f826ba4b757b",
+        "",
+        "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f\
+         2021222324",
+        "24339cf36a75a1ca81ef3b81f2fcc487",
+    ),
+];
+
+// RFC 8452 Appendix A, then a zero-padded partial input (checked
+// through the RFC 8452 Appendix A identity with GHASH).
+static POLYVAL: &[Vector] = &[
+    v(
+        "25629347589242761d31f826ba4b757b",
+        "",
+        "4f4f95668c83dfb6401762bb2d01a262d1a24ddd2721d006bbe45f20d3c9f362",
+        "f7a3b47b846119fae5b7866cf5e5b77e",
+    ),
+    v(
+        "d9b360279694941ac5dbc6987ada7377",
+        "",
+        "6465666768696a6b6c6d6e6f707172737475767778797a7b7c7d7e7f80818283\
+         8485868788898a8b8c8d8e8f909192939495969798999a",
+        "12a0516778995b60da88074681539b62",
+    ),
+];
+
+// XCTR vectors from the HCTR2 reference implementation (as carried
+// by Linux testmgr), rechecked with an independent XCTR over OpenSSL
+// AES.
+static XCTR_AES: &[Vector] = &[
+    v(
+        "9c8dc4bd7136dc827ca1caa3235adba4",
+        "8de7a56a958642debaea6e690333860f",
+        "bd",
+        "b9",
+    ),
+    v(
+        "4403bf4c30f0a7d6bd54bb668ea60e8a",
+        "e6f726df8c3caa88cec1bd433b0962ad",
+        "3ce346b98f9d3f8deff253ab24e22908f87e1da66d867d60976393297194b4",
+        "d4a3c6b8c16f701a520ced4caf5156234845071034c5ba71e5f81ed8cba6e7",
+    ),
+    v(
+        "c8a02767043feda5b40c51912d277733a5fc2a9f78d81c68",
+        "83991ae284caa9168dc42d1b67c88621",
+        "d62285b85d7e262ebe049d0c0391454a36",
+        "0f44a96272ec12263ac68326625eb71305",
+    ),
+    v(
+        "775cc0739a6497912feee020c204592e97d2a770b3b0216b8fbfb851a8ea0f62",
+        "318e1fcdfd23eb7f8a1f1b23532744e5",
+        "cdff8c9b945a513f409356936639631fbfe6a4fabe799303f5667416fce4ce",
+        "8bd3c3ce66f8664cadd6f50fd8995a75a13cab0b213657728829e9ea4a8de9",
+    ),
+    v(
+        "fbf5b73da69542bfd2946c740fbc5a28353c515884fb7d11161e00973708b716",
+        "9b535740e6d9a72778d49bd2291d24a9",
+        "8b02600a3eb71059c3acd52a7581f2db55ca658644fbfe9126bb45b246223e08\
+         a2bf46cb687d457ba16a3c6e25ebed317a8b47f9deec3d8709202efaba8b9bc5\
+         6c259c9d2ae8ab903f86ee611321d4dee10c95fc5c8a6e0a73cf0869444ede25\
+         afaa5604c4b360443b8b3deeae424bd29a6ca08e5206b2d15d38306d279b1ad8",
+        "a37833789595970753a3a15b183227f70912537083b56a9f266d100de01ce62b\
+         7000dca160ef1beec5a55117aeccf2edc46007dfd57ae9903c9f965d72655def\
+         d09432c4859078a12e64f6ee8e743f202f123b3dd5398e5af98fce945d821866\
+         14af4cfee091c34a85cfe7e8f7cbf031887dc95b719d5fd2faeda624dabbb184",
+    ),
+];
+
+// HCTR2 vectors from the HCTR2 reference implementation (as carried
+// by Linux testmgr), rechecked with an independent implementation of
+// the paper's algorithm over OpenSSL AES.
+static HCTR2_AES: &[Vector] = &[
+    v(
+        "e115663c8dc63affef41d747a2cc8aba",
+        "c3be2acbb53986f191ad6cf4de7445635c7ad5cc8b76ef0ecf2c606937fd0796",
+        "6575aed3e2bc435cb31ad805c3d05629",
+        "1191ea7458ccd5a2d0559e3dfe7fc8fe",
+    ),
+    v(
+        "e7d17748760bcd342a2de774ca119cae",
+        "711c4962d95b505e6887bcf689ffed30e4e5bdb6104f9f6628065af42735cde5",
+        "87038f06a86154da0145d401ef4a22cf78159fbd64bd2cb9401d72ae5363a5",
+        "4ea10527b845e4a1bb30b4a6127463d617c9cc2f1864e0060aa0ff72107b22",
+    ),
+    v(
+        "59653b1d435ec0aeb89d9bdd2203bfca",
+        "ec95fa5acf5ed293a3b5e5bef3017b01d1ca6c0682f0bd67d96ca4dcb4380f74",
+        "45df7587bc72ce55c9facbfc9f40822bc64f4f5b8b3b6d67a69362898c19f4e3\
+         08929cc9472c6ed0a3022bdb2cf28d46cdb09d26634c406b7943e5ce42a8ec3b\
+         5bd0eaa4e6db66557a76ecab7d2a2bbda9ab22641aa1ae84867967e9b250be12\
+         2fb214f0db71d8a7418a88a06a6e9d2afa11374032094c47410731853da8f764",
+        "2d4b9f93ca5a482601cc54e4315012f049ff594268bd878f9e6296cdb92457a4\
+         0b7bf52e0ea86507ab05d5cae79c6c345d4234a462e975483d9e8ffa42e97508\
+         4e54912bbd110f8ef082f524f1c4fcae42547fce15a8b233c086b62be844ce1f\
+         685766946eadebf330f811bd6000c6d54c81f1202b4a5b99793bc95c7423e65d",
+    ),
+    v(
+        "24f6e162e5af99da84ec41b0a30bd5a8a03e7ba6dd6c8fa8",
+        "7f80246232ddab66f2872924ecd24b9f0c3352d9e0cc6ee490854397c4621433",
+        "ef58e77fa9d9b8d7a2919707279ebae8aa",
+        "d7c38191f24017733e3b1c2a8e119c17f1",
+    ),
+    v(
+        "93fa7ee20e67c439e7ca4795689d5e5a7c2619abc6ca6a4c45a69642ae6cffe7",
+        "ea8247953b22a13a6aca244c507e23cd0e50e541b66529d8302300d254a7d656",
+        "db1f1fecad836e5d19a5f63bb4935a576f",
+        "f1466e9db301f06bc2ac5788486d407268",
+    ),
+];
+
+// RFC 3962 Appendix B (AES-128 CTS, key "chicken teriyaki", zero IV).
+static CTS_CBC_AES: &[Vector] = &[
+    v(
+        "636869636b656e207465726979616b69",
+        "00000000000000000000000000000000",
+        "4920776f756c64206c696b652074686520",
+        "c6353568f2bf8cb4d8a580362da7ff7f97",
+    ),
+    v(
+        "636869636b656e207465726979616b69",
+        "00000000000000000000000000000000",
+        "4920776f756c64206c696b65207468652047656e6572616c20476175277320",
+        "fc00783e0efdb2c1d445d4c8eff7ed2297687268d6ecccc0c07b25e25ecfe5",
+    ),
+    v(
+        "636869636b656e207465726979616b69",
+        "00000000000000000000000000000000",
+        "4920776f756c64206c696b65207468652047656e6572616c2047617527732043",
+        "39312523a78662d5be7fcbcc98ebf5a897687268d6ecccc0c07b25e25ecfe584",
+    ),
+    v(
+        "636869636b656e207465726979616b69",
+        "00000000000000000000000000000000",
+        "4920776f756c64206c696b65207468652047656e6572616c2047617527732043\
+         6869636b656e2c20706c656173652c",
+        "97687268d6ecccc0c07b25e25ecfe584b3fffd940c16a18c1b5549d2f838029e\
+         39312523a78662d5be7fcbcc98ebf5",
+    ),
+    v(
+        "636869636b656e207465726979616b69",
+        "00000000000000000000000000000000",
+        "4920776f756c64206c696b65207468652047656e6572616c2047617527732043\
+         6869636b656e2c20706c656173652c20",
+        "97687268d6ecccc0c07b25e25ecfe5849dad8bbb96c4cdc03bc103e1a194bbd8\
+         39312523a78662d5be7fcbcc98ebf5a8",
+    ),
+    v(
+        "636869636b656e207465726979616b69",
+        "00000000000000000000000000000000",
+        "4920776f756c64206c696b65207468652047656e6572616c2047617527732043\
+         6869636b656e2c20706c656173652c20616e6420776f6e746f6e20736f75702e",
+        "97687268d6ecccc0c07b25e25ecfe58439312523a78662d5be7fcbcc98ebf5a8\
+         4807efe836ee89a526730dbc2f7bc8409dad8bbb96c4cdc03bc103e1a194bbd8",
+    ),
+];
+
+// ESSIV (Linux testmgr), rechecked as CBC under AES-256(SHA-256(K), IV).
+static ESSIV_CBC_AES: &[Vector] = &[
+    v(
+        "06a9214036b8a15b512e03d534120006",
+        "3dafba429d9eb4300000000000000000",
+        "53696e676c6520626c6f636b206d7367",
+        "fa59e75f415665c336ca6b72109f8cd4",
+    ),
+    v(
+        "8e73b0f7da0e6452c810f32b809079e562f8ead2522c6b7b",
+        "00010203040506070000000000000000",
+        "6bc1bee22e409f96e93d7e117393172aae2d8a571e03ac9c9eb76fac45af8e51\
+         30c81c46a35ce411e5fbc1191a0a52eff69f2445df4f9b17ad2b417be66c3710",
+        "966da97a42e601c717fca741d3380be55148f77e5e26a9fe45721cd9deabf34d\
+         3947c54f973a55638029644c33e8218a6aef6b6a8f43c0cbf0f36e7454449244",
+    ),
+    v(
+        "603deb1015ca71be2b73aef0857d77811f352c073b6108d72d9810a30914dff4",
+        "00010203040506070000000000000000",
+        "6bc1bee22e409f96e93d7e117393172aae2d8a571e03ac9c9eb76fac45af8e51\
+         30c81c46a35ce411e5fbc1191a0a52eff69f2445df4f9b17ad2b417be66c3710",
+        "2452f14874d0a793759b6346c01c1e174ddc5b3a27932a63f7f1c7b354565b50\
+         a331a58bd6fdb63c8bf6f245050cc8bb320b261ce98b02c0b26f37a75ba8a942",
+    ),
+];
+
+// RFC 4106 ESP vectors (Linux testmgr), `aad` without the trailing
+// IV, rechecked with OpenSSL GCM over salt ‖ IV.
+static RFC4106_GCM_AES: &[Vector] = &[
+    Vector {
+        key: "feffe9928665731c6d6a8f946730830800000000",
+        iv: "0000000000000001",
+        aad: "0000000000000000",
+        input: "00000000000000000000000000000000",
+        output: "c00d8b420f8f341888b1c5bcc5b6d6286a9ddf115efe5e9d2f704492f7f2e3ef",
+        tag: 16,
+    },
+    Vector {
+        key: "feffe9928665731c6d6a8f946730830800000000",
+        iv: "0000000000000001",
+        aad: "0101010101010101",
+        input: "0101010101010101010101010101010101010101010101010101010101010101\
+            0101010101010101010101010101010101010101010101010101010101010101",
+        output: "c10c8a430e8e351989b0c4bdc4b7d7299814a1423780fd90681201a89189b983\
+            5b1177129bff2489945f1812ba27093999967642151ccdcbdcd3da6573af80cd\
+            d2b6c24a76c29285bdcf62985814e5bd",
+        tag: 16,
+    },
+    Vector {
+        key: "abbccddef00112233445566778899aababbccddef00112233445566778899aab\
+            11223344",
+        iv: "0102030405060708",
+        aad: "4a2cbfe300000002",
+        input: "4500003069a6400080062690c0a801029389155e0a9e008b2dc57ee000000000\
+            7002400020bf0000020405b40101040201020201",
+        output: "ff425c9b724599df7a3bcd510194e00d6a78107f1b0b1cbf06efae9d65a5d763\
+            748a637985771d347f0545659f14e99def842d8eb335f4eecfdbf831824b4c49\
+            15956c96",
+        tag: 16,
+    },
+    Vector {
+        key: "feffe9928665731c6d6a8f9467308308feffe9928665731ccafebabe",
+        iv: "facedbaddecaf888",
+        aad: "0000a5f80000000a",
+        input: "45000028a4ad4000400678800a01038f0a010612802306b8cb712602dd6bb03e\
+            501016d075680001",
+        output: "a5b1f8066029aea40e598b8122de02420938b3ab33f828e687b8858b5bfbdbd0\
+            315b27452144cc7795457b9652037f5318027b5b4cd7a636",
+        tag: 16,
+    },
+];
+
+// draft-mcgrew-gcm-test-01 GMAC ESP vector (Linux testmgr), then an
+// AES-256 one; both checked as OpenSSL GMAC over AAD ‖ IV ‖ payload.
+static RFC4543_GCM_AES: &[Vector] = &[
+    Vector {
+        key: "4c80cdefbb5d10da906ac73c3613a63422433c64",
+        iv: "0000000000000000",
+        aad: "0000432100000007",
+        input: "45000030da3a00008001df3bc0a80005c0a800010800c6cd0200070061626364\
+            65666768696a6b6c6d6e6f707172737401020201",
+        output: "45000030da3a00008001df3bc0a80005c0a800010800c6cd0200070061626364\
+            65666768696a6b6c6d6e6f707172737401020201f2a9a836e155106aa8dcd618\
+            e4099aaa",
+        tag: 16,
+    },
+    Vector {
+        key: "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f\
+            0a0b0c0d",
+        iv: "0102030405060708",
+        aad: "00000100deadbeef",
+        input: "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f\
+            202122232425262728292a2b2c2d2e2f303132333435363738393a3b3c3d3e3f\
+            404142434445",
+        output: "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f\
+            202122232425262728292a2b2c2d2e2f303132333435363738393a3b3c3d3e3f\
+            4041424344455f900c922efd2eeaadbe1d274c326d5f",
+        tag: 16,
+    },
+];
+
+// SP 800-38C C.1-C.3 (4-, 6- and 8-byte tags), RFC 3610 packet 1, and
+// an AES-256 16-byte-tag case from OpenSSL. The IV is Linux's:
+// `L - 1 ‖ nonce ‖ zero counter`.
+static CCM_AES: &[Vector] = &[
+    Vector {
+        key: "404142434445464748494a4b4c4d4e4f",
+        iv: "07101112131415160000000000000000",
+        aad: "0001020304050607",
+        input: "20212223",
+        output: "7162015b4dac255d",
+        tag: 4,
+    },
+    Vector {
+        key: "404142434445464748494a4b4c4d4e4f",
+        iv: "06101112131415161700000000000000",
+        aad: "000102030405060708090a0b0c0d0e0f",
+        input: "202122232425262728292a2b2c2d2e2f",
+        output: "d2a1f0e051ea5f62081a7792073d593d1fc64fbfaccd",
+        tag: 6,
+    },
+    Vector {
+        key: "404142434445464748494a4b4c4d4e4f",
+        iv: "02101112131415161718191a1b000000",
+        aad: "000102030405060708090a0b0c0d0e0f10111213",
+        input: "202122232425262728292a2b2c2d2e2f3031323334353637",
+        output: "e3b201a9f5b71a7a9b1ceaeccd97e70b6176aad9a4428aa5484392fbc1b09951",
+        tag: 8,
+    },
+    Vector {
+        key: "c0c1c2c3c4c5c6c7c8c9cacbcccdcecf",
+        iv: "0100000003020100a0a1a2a3a4a50000",
+        aad: "0001020304050607",
+        input: "08090a0b0c0d0e0f101112131415161718191a1b1c1d1e",
+        output: "588c979a61c663d2f066d0c2c0f989806d5f6b61dac38417e8d12cfdf926e0",
+        tag: 8,
+    },
+    Vector {
+        key: "404142434445464748494a4b4c4d4e4f505152535455565758595a5b5c5d5e5f",
+        iv: "03a0a1a2a3a4a5a6a7a8a9aa00000000",
+        aad: "000102030405060708090a0b0c",
+        input: "808182838485868788898a8b8c8d8e8f909192939495969798999a9b9c9d9e9f\
+            a0a1a2a3a4a5a6a7a8a9aaabac",
+        output: "abd7be70bd7148234e514ccbca980845eb5df300846b0d70baf700358b00584c\
+            b0a3adda2285c26b76ef69be40d783e111063525dbe2bf85726a677833",
+        tag: 16,
+    },
+];
+
+// RFC 4309 ESP vectors (Linux testmgr), `aad` without the trailing
+// IV, rechecked with OpenSSL CCM over salt ‖ IV.
+static RFC4309_CCM_AES: &[Vector] = &[
+    Vector {
+        key: "feffe9928665731c6d6a8f9467308308000000",
+        iv: "0000000000000001",
+        aad: "0000000000000000",
+        input: "00000000000000000000000000000000",
+        output: "cfb99917c8860e7f7e76f8e6f8cc1f176ae0539f4b737eda08094ec41eadc6b0",
+        tag: 16,
+    },
+    Vector {
+        key: "abbccddef00112233445566778899aababbccddef00112233445566778899aab\
+            112233",
+        iv: "0102030405060708",
+        aad: "4a2cbfe300000002",
+        input: "4500003069a6400080062690c0a801029389155e0a9e008b2dc57ee000000000\
+            7002400020bf0000020405b40101040201020201",
+        output: "d6310d2b3d6fbd2f58417eff9a9e09b41af7f64231cdbfad270e2cf2db10df55\
+            8f0dd7ac23bd4210d0b2afd837ac6b0b11d40b12ecb4b19223a610b026d6d926\
+            5a486a3e",
+        tag: 16,
+    },
+    Vector {
+        key: "feffe9928665731c6d6a8f9467308308feffe9928665731ccafeba",
+        iv: "facedbaddecaf888",
+        aad: "0000a5f80000000a",
+        input: "45000028a4ad4000400678800a01038f0a010612802306b8cb712602dd6bb03e\
+            501016d075680001",
+        output: "052215d152568504a85c5d6d7e6ef5faea163750f3df843b2f321857342a8c23\
+            67df6d357b540dfb34a59f6c48301e22feb12217178ab95b",
+        tag: 16,
+    },
+];
 
 /// Signature vector. `sk` empty: a verify-only vector (then `pk` and
 /// `sig` must be full hex). With `sk`, the public key is derived and
@@ -368,6 +856,18 @@ fn vectors(name: &str) -> Option<&'static [Vector]> {
         "hmac(sha3-256)" => HMAC_SHA3_256,
         "hmac(sha3-384)" => HMAC_SHA3_384,
         "hmac(sha3-512)" => HMAC_SHA3_512,
+        "xctr(aes)" => XCTR_AES,
+        "cts(cbc(aes))" => CTS_CBC_AES,
+        "hctr2(aes)" => HCTR2_AES,
+        "essiv(cbc(aes),sha256)" => ESSIV_CBC_AES,
+        "ccm(aes)" => CCM_AES,
+        "rfc4309(ccm(aes))" => RFC4309_CCM_AES,
+        "rfc4106(gcm(aes))" => RFC4106_GCM_AES,
+        "rfc4543(gcm(aes))" => RFC4543_GCM_AES,
+        "xcbc(aes)" => XCBC_AES,
+        "cbcmac(aes)" => CBCMAC_AES,
+        "ghash" => GHASH,
+        "polyval" => POLYVAL,
         _ => return None,
     })
 }
@@ -469,6 +969,18 @@ pub fn names() -> &'static [&'static str] {
         "hmac(sha3-256)",
         "hmac(sha3-384)",
         "hmac(sha3-512)",
+        "xctr(aes)",
+        "cts(cbc(aes))",
+        "hctr2(aes)",
+        "essiv(cbc(aes),sha256)",
+        "ccm(aes)",
+        "rfc4309(ccm(aes))",
+        "rfc4106(gcm(aes))",
+        "rfc4543(gcm(aes))",
+        "xcbc(aes)",
+        "cbcmac(aes)",
+        "ghash",
+        "polyval",
     ]
 }
 
@@ -652,7 +1164,10 @@ pub fn run(info: &AlgInfo, imp: &Imp) -> bool {
                 run_sync(s.crypt(&key, &iv, input.clone(), Dir::Encrypt)).is_ok_and(|c| c == output)
                     && run_sync(s.crypt(&key, &iv, output, Dir::Decrypt)).is_ok_and(|p| p == input)
             }
-            Imp::Aead(a) => aead_ok(a.as_ref(), info, &key, &iv, &aad, &input, &output),
+            Imp::Aead(a) => {
+                let tag = if t.tag == 0 { info.out_size } else { t.tag };
+                aead_ok(a.as_ref(), tag, &key, &iv, &aad, &input, &output)
+            }
             _ => false,
         };
         if !ok {
@@ -665,14 +1180,13 @@ pub fn run(info: &AlgInfo, imp: &Imp) -> bool {
 
 fn aead_ok(
     a: &dyn super::AeadImpl,
-    info: &AlgInfo,
+    tag: usize,
     key: &[u8],
     nonce: &[u8],
     aad: &[u8],
     input: &[u8],
     output: &[u8],
 ) -> bool {
-    let tag = info.out_size;
     if !a.tag_ok(tag) || output.len() != input.len() + tag {
         return false;
     }
@@ -793,7 +1307,10 @@ pub fn fuzz(info: &AlgInfo, imp: &Imp, reference: &Imp, iters: usize) -> bool {
                     let at = iv.len() - tail;
                     iv[at..].iter_mut().for_each(|x| *x = 0xff);
                 }
-                let stealing = info.name.starts_with("xts(") || info.name.starts_with("cts(");
+                // Modes that take any length of at least one block.
+                let stealing = info.name.starts_with("xts(")
+                    || info.name.starts_with("cts(")
+                    || info.name.starts_with("hctr2(");
                 let (min, step) = if info.block_size > 1 && stealing {
                     (info.block_size, 1)
                 } else if info.block_size > 1 {
@@ -813,7 +1330,14 @@ pub fn fuzz(info: &AlgInfo, imp: &Imp, reference: &Imp, iters: usize) -> bool {
                 x.is_ok() && x == y
             }
             (Imp::Aead(a), Imp::Aead(b)) => {
-                let nonce = rng.bytes(info.iv_size);
+                let mut nonce = rng.bytes(info.iv_size);
+                // `ccm(...)` takes Linux's IV, whose first byte is
+                // `L - 1` and must be 1..=7.
+                if info.name.starts_with("ccm(") {
+                    if let Some(l) = nonce.first_mut() {
+                        *l = 1 + rng.below(7) as u8;
+                    }
+                }
                 let aad = {
                     let n = if rng.below(3) == 0 {
                         pick_len(&mut rng, 0, 1)

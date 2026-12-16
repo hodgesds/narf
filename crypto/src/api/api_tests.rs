@@ -218,7 +218,8 @@ fn smoke_crypto_api_aead() -> TestResult {
     };
     kt_assert_eq!(g.set_tag_len(12), Ok(()));
     kt_assert_eq!(g.set_tag_len(5), Err(CryptoError::BadLength));
-    kt_assert_eq!(g.setkey(&[0; 24]), Err(CryptoError::BadKey));
+    // AES-192 is a GCM key (Linux parity); 20 bytes is not.
+    kt_assert_eq!(g.setkey(&[0; 20]), Err(CryptoError::BadKey));
     kt_assert_eq!(g.setkey(&[0; 16]), Ok(()));
     let sealed = g.seal_sync(&[0; 12], b"", b"short tag").unwrap_or_default();
     kt_assert_eq!(sealed.len(), 9 + 12);
