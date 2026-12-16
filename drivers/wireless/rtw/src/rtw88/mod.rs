@@ -29,8 +29,11 @@
 //! RTL8821CU / RTL8822BU USB functions: `platform` supplies the kernel
 //! crates' names over `narf-module-rt` and the KABI, `usb_kabi.rs` binds
 //! the USB function (the KABI side of `usb_driver.rs`) and
-//! `iface_module.rs` publishes the station shell's netdev. PCI, system PM
-//! and USB recovery are `builtin`-only. See
+//! `iface_module.rs` publishes the station shell's netdev. The PCI
+//! platform (BAR2/DMA over the KABI, `pci_kabi.rs`, shared `pci_park.rs`)
+//! builds in the module too, but its probe still refuses (`-ENOSYS`)
+//! until the PCI owner compiles there; the PCI owner, system PM and USB
+//! recovery are `builtin`-only. See
 //! `drivers/wireless/specification/spec.md` §4.8.
 //!
 //! ## References (all GPL-2.0; NARF is GPL-2.0-or-later)
@@ -219,7 +222,8 @@ pub use station_profile::Request as C22LegacyWmmRequest;
 pub use station_profile::Request as C21LegacyWmmRequest;
 #[cfg(feature = "builtin")]
 pub mod pci;
-#[cfg(feature = "builtin")]
+/// Parked-DMA command policy, shared by both builds: built in over
+/// `narf-bus`, in the module over `platform::narf_bus`.
 pub mod pci_park;
 
 #[cfg(any(test, feature = "kernel-test"))]
@@ -236,6 +240,11 @@ pub use regs::{REALTEK_VENDOR, RTL_DEV_8821CE, RTL_DEV_8822BE, RTL_DEV_8822CE};
 /// kernel registration built in).
 #[cfg(feature = "module")]
 mod iface_module;
+/// The module build's PCI binding: id registration and the platform
+/// bring-up (`pci.rs`'s bus half). Its probe refuses until the PCI owner
+/// compiles in the module; see `pci_kabi.rs`.
+#[cfg(feature = "module")]
+mod pci_kabi;
 /// What the driver needs from the kernel, under the kernel crates' own names
 /// in the module build (see the module docs).
 #[cfg(feature = "module")]
@@ -246,11 +255,13 @@ pub(crate) mod platform;
 mod usb_kabi;
 
 /// `narf_module_init`: install the kernel DRBG as the protocol code's
-/// entropy source, then register the USB matches. The rest happens in probe.
+/// entropy source, then register the USB and PCI matches. The rest
+/// happens in probe.
 #[cfg(feature = "module")]
 pub fn register_module() {
     platform::install_entropy();
     usb_kabi::register();
+    pci_kabi::register();
 }
 
 /// Entry point invoked from the wireless crate's `register_initcalls`

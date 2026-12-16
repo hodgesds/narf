@@ -153,13 +153,24 @@ fn native_invoke<T>(
     .map_err(|_| Error::Access)?
 }
 
-/// The module carries no PCI function: its `BusDevice` is uninhabited, so
-/// a native publication cannot exist and this is never called.
+/// The module counterpart: the same live command-register check over
+/// `platform::narf_bus::pci`, whose entries re-prove the capability's
+/// binding generation and the recorded function identity before crossing
+/// the KABI. No PCI function binds yet (`pci_kabi`'s probe refuses until
+/// the PCI owner lands), so this is unreachable in practice today — but
+/// it fails closed, never open, if a native publication is ever built
+/// against a stale or foreign binding.
 #[cfg(feature = "module")]
 fn native_invoke<T>(
     device: &BusDevice,
-    _cap: &Cap<BusDeviceCap, Write>,
-    _operation: impl FnOnce() -> Result<T, Error>,
+    cap: &Cap<BusDeviceCap, Write>,
+    operation: impl FnOnce() -> Result<T, Error>,
 ) -> Result<T, Error> {
-    match device.addr {}
+    use narf_bus::pci::cmd::{BUS_MASTER, INTX_DISABLE, MEM_SPACE};
+    let command = narf_bus::pci::read_command(cap, device).map_err(|_| Error::Access)?;
+    if command & (BUS_MASTER | MEM_SPACE | INTX_DISABLE) != (BUS_MASTER | MEM_SPACE | INTX_DISABLE)
+    {
+        return Err(Error::Prerequisite);
+    }
+    operation()
 }

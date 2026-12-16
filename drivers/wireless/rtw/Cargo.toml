@@ -12,8 +12,10 @@
 #     --package narf-drivers-wireless-rtw --no-default-features --features
 #     module`. The rtw88 driver source runs inside the `.ko` for the USB
 #     parts (RTL8821CU/RTL8822BU) over `narf-module-rt`, the kernel-free
-#     protocol crates and the KABI (`src/rtw88/platform/`); the rtw88 and
-#     rtw89 PCIe ids stay registration-only (their probe returns -ENOSYS).
+#     protocol crates and the KABI (`src/rtw88/platform/`). The rtw88 PCIe
+#     platform (BAR2/DMA, `src/rtw88/pci_kabi.rs`) builds in the module
+#     too, but its probe returns -ENOSYS until the PCI owner compiles
+#     there; the rtw89 PCIe ids stay registration-only.
 #
 # Tests gate on a dedicated `kernel-test` feature implying `builtin`.
 
