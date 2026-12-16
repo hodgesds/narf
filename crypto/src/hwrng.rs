@@ -158,6 +158,19 @@ pub trait HwRng: Send + Sync {
     fn cleanup(&self) {}
 }
 
+/// Wait up to `timeout_ms` for `ready`: the bounded wait a source's
+/// `read(.., wait = true)` may do on a status register (Linux sources
+/// sleep in `usleep_range`). Ticks the sleep pumps between checks
+/// (`narf_scheduler::responsive_spin_until`) instead of spinning bare,
+/// so drivers need no scheduler dependency of their own. Returns
+/// whether `ready` held before the deadline.
+pub fn wait_until(ready: &mut dyn FnMut() -> bool, timeout_ms: u64) -> bool {
+    narf_scheduler::responsive_spin_until(
+        ready,
+        narf_scheduler::narf_time::Deadline::after_ms(timeout_ms),
+    )
+}
+
 /// Where the feeder delivers bytes: mixes `buf` into the kernel pool
 /// with a credit of `entropy_bits` and returns whether the pool is
 /// ready (Linux `add_hwgenerator_randomness` + `crng_ready`). A ready
