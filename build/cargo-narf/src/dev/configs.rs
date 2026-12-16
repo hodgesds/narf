@@ -1915,7 +1915,7 @@ mod tests {
             stage.contains(r#"dest="assets/$stem-$arch.ko""#),
             "staging step must name assets <stem>-<arch>.ko: {stage}"
         );
-        for check in ["x86_64) want=28", "aarch64) want=34", "-eq 62"] {
+        for check in ["x86_64) want=28", "aarch64) want=39", "-eq 67"] {
             assert!(
                 stage.contains(check),
                 "staging step must check {check}: {stage}"

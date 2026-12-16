@@ -6746,6 +6746,7 @@ mod config_module_tests {
                 manifest.display()
             );
             let expected = root.join(match (group, key) {
+                ("accel", "intel_npu") => "accel/Cargo.toml".to_string(),
                 ("net", key) => format!("drivers/net/{key}/Cargo.toml"),
                 ("storage", "nvme") => "drivers/nvme/Cargo.toml".to_string(),
                 ("storage", key) => format!("drivers/storage/{key}/Cargo.toml"),
@@ -6756,6 +6757,8 @@ mod config_module_tests {
                     "drivers/platform/thinkpad_led/Cargo.toml".to_string()
                 }
                 ("accel", "intel_npu") => "accel/Cargo.toml".to_string(),
+                ("platform", key) => format!("drivers/platform/{key}/Cargo.toml"),
+                ("serial", key) => format!("drivers/serial/{key}/Cargo.toml"),
                 ("wireless", key) => format!("drivers/wireless/{key}/Cargo.toml"),
                 _ => unreachable!("unmapped MODULE_CRATES entry"),
             });
