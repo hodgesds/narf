@@ -2452,6 +2452,13 @@ fn smoke_cov_ws_rejects_truncated_lengths() -> TestResult {
     if Frame::decode(&[0x81, 5, b'h', b'i']) != Err(WsError::Short) {
         return TestResult::Fail("WebSocket payload shorter than its length accepted");
     }
+    // A declared length just under 2^63: header + length overflows usize
+    // arithmetic on the way to the payload slice. It is a short frame,
+    // not a panic on a peer-controlled header.
+    let huge = [0x82u8, 127, 0x7f, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff];
+    if Frame::decode(&huge) != Err(WsError::Short) {
+        return TestResult::Fail("WebSocket near-2^63 length was not Short");
+    }
     TestResult::Pass
 }
 kernel_test_in!("net/coverage/ws", smoke_cov_ws_rejects_truncated_lengths);
