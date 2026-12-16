@@ -2313,25 +2313,31 @@ async fn gate_graphics(graphics: &mut crate::amdgpu_raphael_boot::ColdBoot) {
         let _ = writeln!(narf_console::Writer, "amdgpu: raphael GFX gate {error:?}");
     }
 }
-/// `amdgpu_device_ip_late_init`'s `set_pg_state(GATE)` for Phoenix GFX,
-/// once clients are served: power gating on and GFXOFF allowed after its
-/// delay. There is no clock-gating owner yet, so the clocks stay ungated.
-/// Failure is reported; graphics stays up with GFX powered.
+/// `amdgpu_device_ip_late_init` for Phoenix GFX once clients are served:
+/// `set_cg_state(GATE)` (GC11 clock gating), then `set_pg_state(GATE)`
+/// (power gating on and GFXOFF allowed after its delay). Failure is
+/// reported; graphics stays up with GFX powered.
 async fn gate_graphics_phoenix(graphics: &mut crate::amdgpu_phoenix_boot::PhoenixColdBoot) {
     use core::fmt::Write as _;
-    if !graphics.queues_verified() || graphics.has_clients() {
-        // Client frames require powered GC. Keep boot's GFXOFF exclusion
-        // until a per-job power reference and idle owner are implemented.
+    if !graphics.queues_verified() {
         return;
     }
-    if let Err(error) = graphics.gate_gfx().await {
+    let gated = if graphics.has_clients() {
+        // Client frames require powered GC. Keep boot's GFXOFF exclusion
+        // until a per-job power reference and idle owner are implemented;
+        // clock gating needs only a powered GC, so it still applies.
+        graphics.gate_clocks().await
+    } else {
+        graphics.gate_gfx().await
+    };
+    if let Err(error) = gated {
         let _ = writeln!(narf_console::Writer, "amdgpu: phoenix GFX gate {error:?}");
     }
 }
-/// `amdgpu_device_ip_late_init`'s `set_pg_state(GATE)` for Strix GFX,
-/// once clients are served: power gating on and GFXOFF allowed after its
-/// delay. There is no clock-gating owner yet, so the clocks stay ungated.
-/// Failure is reported; graphics stays up with GFX powered.
+/// `amdgpu_device_ip_late_init` for Strix GFX once clients are served:
+/// `set_cg_state(GATE)` (GC11 clock gating), then `set_pg_state(GATE)`
+/// (power gating on and GFXOFF allowed after its delay). Failure is
+/// reported; graphics stays up with GFX powered.
 async fn gate_graphics_strix(graphics: &mut crate::amdgpu_strix_boot::StrixColdBoot) {
     use core::fmt::Write as _;
     if !graphics.queues_verified() {

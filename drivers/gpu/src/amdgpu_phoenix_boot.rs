@@ -33,10 +33,12 @@
 //!     `GcPower` (SMU `set_gfxoff` + RLC `gfx_v11_cntl_pg`).
 //!   * Topology — [`crate::amdgpu_gfx11_topology::read_phoenix`].
 //!
-//! Clock gating has NO owner yet (the GC11 `Gating` tables from
-//! `gfx_v11_0_update_gfx_clock_gating` are not transcribed): `gating` is
-//! `None`, the clocks stay ungated, and `gate_gfx` still gates power. The
-//! GC11 `Gating` owner is a flagged remainder.
+//! Clock gating is the shared GC11 owner ([`crate::amdgpu_gc11_gating`],
+//! `gfx_v11_0_update_gfx_clock_gating` under `soc21.c`'s GC 11.0.1 flags
+//! and `amdgpu.cg_mask`): `gate_clocks` gates it once graphics serves
+//! clients, `gate_gfx` gates clocks then power (`amdgpu_device_ip_late_init`'s
+//! `set_cg_state` then `set_pg_state`), and `ungate_gfx` undoes them in
+//! reverse. Model-tested only: no Phoenix silicon has run the GC11 owner.
 //!
 //! Register access in this module follows the owners: Cap-invoked direct
 //! byte-offset MMIO (`Mmio(gpu.regs)` + `access`), never
@@ -54,6 +56,7 @@
 
 use crate::amdgpu::AmdGpu;
 use crate::amdgpu_cp_navi22::{self as cp22, Doorbells};
+use crate::amdgpu_gc11_gating as gc11;
 use crate::amdgpu_gfx::{
     self as gfx, ComputeContext, Gfx11Sequence, GfxContext, GfxStep, SubmitError,
 };
@@ -522,6 +525,7 @@ pub enum Error {
     },
     Topology(topo11::Error),
     GfxOff(gfxoff::Error),
+    ClockGating(gc11::Error),
 }
 
 /// The sixteen stages in prerequisite order; NBIO routing precedes IH/SDMA.
@@ -664,14 +668,14 @@ pub struct PhoenixColdBoot {
     topology: Option<Topology>,
     client_vmids_lent: bool,
     state: State,
-    /// GFX power gating and GFXOFF for this lifetime. There is no
-    /// clock-gating owner yet (the GC11 `Gating` tables are a flagged
-    /// remainder), so the clocks stay ungated; `pg_flags` / `cg_flags`
-    /// ([`gating::PHOENIX_PG`] / [`gating::PHOENIX_CG`] under
-    /// `amdgpu.pg_mask` / `amdgpu.cg_mask`) are consumed at construction
-    /// and not retained — the media owner that reads them does not exist
-    /// yet either.
+    /// GFX power gating and GFXOFF for this lifetime; `pg_flags`
+    /// ([`gating::PHOENIX_PG`] under `amdgpu.pg_mask`) are consumed at
+    /// construction.
     gfxoff: gfxoff::GfxOff,
+    /// GC11 GFX clock gating ([`gc11::PHOENIX_CG`] under `amdgpu.cg_mask`),
+    /// or `None` when its GC banks did not resolve (the clocks then stay
+    /// ungated, as before the owner existed).
+    gating: Option<gc11::Gating>,
     /// `amdgpu.gfxoff`: whether the SMU stage disallows GFXOFF at boot
     /// and the RLC start sequence keeps the SMU handshake enabled.
     gfxoff_enabled: bool,
@@ -1049,8 +1053,19 @@ impl PhoenixColdBoot {
             }
             let options = BootOptions::parse(narf_boot::args().raw());
             let pg_flags = gating::PHOENIX_PG & options.pg_mask;
-            // Reserved: no clock-gating owner consumes the CG mask yet.
-            let _cg_flags = gating::PHOENIX_CG & options.cg_mask;
+            // SAFETY (Gating::new): this coordinator alone writes the GFX
+            // clock-gating registers for its lifetime; resolution does no access.
+            let gating = match gc11::Gating::new(&gpu, authority, options.cg_mask) {
+                Ok(gating) => Some(gating),
+                Err(error) => {
+                    use core::fmt::Write as _;
+                    let _ = writeln!(
+                        narf_console::Writer,
+                        "amdgpu: phoenix clock gating unavailable: {error:?}"
+                    );
+                    None
+                }
+            };
             Ok(Self {
                 gpu,
                 authority,
@@ -1082,6 +1097,7 @@ impl PhoenixColdBoot {
                 client_vmids_lent: false,
                 state: State::Prepared,
                 gfxoff: gfxoff::GfxOff::new(options.gfxoff, pg_flags & gating::pg::GFX_PG != 0),
+                gating,
                 gfxoff_enabled: options.gfxoff,
             })
         }
@@ -2255,27 +2271,59 @@ impl PhoenixColdBoot {
         Ok(())
     }
 
-    /// `amdgpu_device_ip_late_init` once graphics serves clients: RLC power
-    /// gating on, then GFXOFF allowed [`gfxoff::DELAY_MS`] later. There is no
-    /// clock-gating owner yet, so the clocks stay ungated. A second GATE
-    /// does nothing.
+    /// `amdgpu_device_ip_late_init` once graphics serves clients: GC11 clock
+    /// gating, RLC power gating on, then GFXOFF allowed [`gfxoff::DELAY_MS`]
+    /// later. A clock-gating failure does not stop power gating (Linux logs
+    /// a failed `set_cg_state` and goes on); it is returned once GATE is
+    /// scheduled. A second GATE does nothing.
     pub(crate) async fn gate_gfx(&mut self) -> Result<(), Error> {
         if !self.queues_verified() {
             return Err(Error::Busy);
         }
         // GFX is powered: the count is still 1 until the GATE below.
+        let clocks = self.set_clock_gating(true).await;
         let mut hw = Self::gc_power(&mut self.smu, self.banks, self.authority, self.gpu.regs);
         let allow = self.gfxoff.gate(&mut hw).await.map_err(Error::GfxOff)?;
         schedule(allow);
-        Ok(())
+        clocks
+    }
+    /// `amdgpu_device_ip_late_init`'s `set_cg_state(GATE)` alone, for a
+    /// coordinator whose GFX stays powered (clients without a per-job GFXOFF
+    /// reference): GFXOFF stays disallowed, so GC is powered for it.
+    pub(crate) async fn gate_clocks(&mut self) -> Result<(), Error> {
+        if !self.queues_verified() {
+            return Err(Error::Busy);
+        }
+        self.set_clock_gating(true).await
+    }
+    /// `gfx_v11_0_set_clockgating_state`. GFX must be powered. Repeating
+    /// the current state does nothing.
+    async fn set_clock_gating(&mut self, gate: bool) -> Result<(), Error> {
+        let Some(gating) = self.gating.as_mut() else {
+            return Ok(());
+        };
+        let done = match gating.state() {
+            gc11::State::Gated => gate,
+            gc11::State::Idle | gc11::State::Ungated => !gate,
+            gc11::State::Failed => false,
+        };
+        if done {
+            return Ok(());
+        }
+        // SAFETY: the coordinator owns GC; GFXOFF is disallowed for the call
+        // (the count is 1 before GATE, and UNGATE ran first), RLC runs once
+        // the rings are verified, and `amdgpu.cg_mask` admitted the flags.
+        unsafe { gating.set_clockgating(gate) }
+            .await
+            .map_err(Error::ClockGating)
     }
     /// `amdgpu_device_ip_suspend_phase1`, before S3 and before a mode 2
     /// reset: `set_pg_state(UNGATE)` (GFXOFF disallowed, then RLC power
-    /// gating off). GFX is powered on `Ok`. There is no clock-gating owner
-    /// to ungate.
+    /// gating off), then `set_cg_state(UNGATE)`. GFX is powered on `Ok`.
     pub(crate) async fn ungate_gfx(&mut self) -> Result<(), Error> {
         let mut hw = Self::gc_power(&mut self.smu, self.banks, self.authority, self.gpu.regs);
-        self.gfxoff.ungate(&mut hw).await.map_err(Error::GfxOff)
+        self.gfxoff.ungate(&mut hw).await.map_err(Error::GfxOff)?;
+        self.set_clock_gating(false).await
     }
     /// `amdgpu_device_delay_enable_gfx_off` for an allow this coordinator
     /// scheduled; `Ok(false)` when it was cancelled or is from a lifetime

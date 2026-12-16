@@ -5309,7 +5309,12 @@ Linux writes unconditionally. An all-ones RLC_CGTT_MGCG_OVERRIDE is data when
 RLC_CNTL shows the RLC running; any other all-ones read is `DeviceGone`. A
 halted RLC (`RlcHalted`) or an unacknowledged safe-mode request (`Timeout`,
 request withdrawn) is refused, not programmed through. A failed or cancelled
-transition leaves the owner `Failed`. GFX power gating (`gfx_v11_cntl_pg`) stays with the coordinators'
+transition leaves the owner `Failed`. Phoenix and Strix build it in their
+coordinators' constructors: `gate_gfx` gates clocks, then power (a clock
+failure is reported after power gating proceeds, as Linux ignores
+`set_cg_state`'s result at late init), `ungate_gfx` ungates power, then
+clocks, and Phoenix's `gate_clocks` gates clocks alone while clients keep GFX
+powered. GFX power gating (`gfx_v11_cntl_pg`) stays with the coordinators'
 `GcPower`. No GC11 hardware has run it: it is model-tested only
 (`drivers/gpu/gc11-gating`).
 
