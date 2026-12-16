@@ -236,6 +236,11 @@ pub fn free(vector: u8) -> Result<(), VectorError> {
         crate::affinity::unregister_irq_proc(vector);
         crate::affinity::forget(vector);
         crate::irq_desc::forget(vector);
+        // `irq_domain_free_irqs`: an ITS event still translated to this
+        // vector's LPI goes with it. A command-queue error means the ITS
+        // stopped consuming commands; nothing further can be undone then.
+        #[cfg(target_arch = "aarch64")]
+        let _ = crate::aarch64::its::release_vector(vector);
     }
     let prev = USED[w].fetch_and(!bit, Ordering::AcqRel);
     if prev & bit == 0 {

@@ -2185,8 +2185,12 @@ impl Igb {
     }
 
     /// Walk the controller's MSI-X capability, allocate an IDT vector +
-    /// table slot, program slot 0 to deliver to the probe CPU, and flip
-    /// the global MSI-X enable. Failure leaves the device polled-only.
+    /// table slot, activate slot 0 and flip the global MSI-X enable.
+    /// Failure leaves the device polled-only.
+    ///
+    /// Linux `igb_set_interrupt_capability` (`pci_enable_msix_range`) and
+    /// `igb_request_msix` (`request_irq`) set no affinity: the interrupt
+    /// core places the vector.
     fn try_enable_msix(
         cap: &Cap<BusDeviceCap, Write>,
         device: &BusDevice,
@@ -2194,11 +2198,9 @@ impl Igb {
         let mut msix = enable_msix(cap, device).map_err(|_| IgbError::BarMapFailed)?;
         let v = narf_interrupts::vector::alloc().map_err(|_| IgbError::BarMapFailed)?;
         let _ = msix.alloc_vector().ok_or(IgbError::BarMapFailed)?;
-        // SAFETY: interrupt topology is initialized before subsystem probes.
-        let target = unsafe { narf_interrupts::current_cpu_target_id() };
         // SAFETY: caller holds the BusDeviceCap; we own the MSI-X table;
         // this write precedes the global enable.
-        let _ = unsafe { msix.program_vector(0, target, v) }.map_err(|_| IgbError::BarMapFailed)?;
+        let _ = unsafe { msix.activate_vector(0, v, None) }.map_err(|_| IgbError::BarMapFailed)?;
         // SAFETY: cfg-space write to a known cap-list offset.
         unsafe { msix.enable() }.map_err(|_| IgbError::BarMapFailed)?;
         Ok((msix, v))
@@ -4852,8 +4854,13 @@ fn spawn_tx_pump(device: Arc<Igb>, tx_cons: Consumer<Frame, TX_RING_N>) {
     // the ring and dispatches each frame into the kernel TCP stack. It
     // shares the `rx_head` lock with the synchronous `igb_rx_pump_step`
     // busy-wait drain, so the two never double-consume a descriptor.
-    // Probe programmed the vector to the CPU it runs on (`try_enable_msix`).
-    let (spec, deferral) = rx_task_specs(narf_lib::percpu::current_cpu() as u32);
+    // NAPI polls on the CPU the vector is delivered to; a polled-only
+    // device stays on the probe CPU.
+    let cpu = device
+        .irq_vector
+        .and_then(narf_interrupts::affinity::irq_effective_cpu)
+        .unwrap_or_else(narf_lib::percpu::current_cpu);
+    let (spec, deferral) = rx_task_specs(cpu as u32);
     let handoff = Arc::new(narf_net::napi::SoftirqHandoff::new());
     let deferral_task = deferral.is_some();
     if let Some(deferral) = deferral {

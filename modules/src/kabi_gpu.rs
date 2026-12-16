@@ -1,0 +1,334 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
+//! GPU-class module bind registry: the kernel side of the datapath ABI in
+//! `kabi_gpu_abi` (issue #1027, design in `modules/DATAPATH_ABI_DESIGN.md`).
+//!
+//! A loadable GPU driver (intel/amdgpu first customers, Daniel's call
+//! which) binds against the PCI device context its probe received. The
+//! bind stamps a monotonic **generation**; every later operation —
+//! scanout publish/unpublish, unregister, host upcalls — must present
+//! that generation, and retire (remove, context loss, unload sweep)
+//! invalidates it permanently. A stale handle from a previous bind of
+//! the same owner/token therefore fails `-ESTALE` instead of acting on
+//! the new binding: the fleet generation-identity rule, not a boolean
+//! liveness flag.
+//!
+//! The DRM/display core installs [`HostServices`] (the `kabi_hci` seam:
+//! the loader must not depend on the GPU facade). Until a host is
+//! installed, binding records identity only and scanout publish fails
+//! `-ENODEV` without recording anything — registration is never a fake
+//! modeset, and a probe must not claim the display until publish
+//! succeeds. BAR/MMIO/IRQ/MSI/DMA/firmware already cross the boundary
+//! through the generic exports; this registry adds the class surfaces
+//! that were missing: bind identity, scanout/console handoff, quiesce.
+
+use alloc::vec::Vec;
+use core::sync::atomic::{AtomicU64, Ordering};
+
+use narf_bus::driver_match::{module_device_live, module_pci_device};
+use narf_lib::sync::IrqSafeSpinLock;
+
+use crate::kabi_gpu_abi::{caps, is_display_class, op, ScanoutDesc};
+
+const ENODEV: i32 = -19;
+const EINVAL: i32 = -22;
+const EBUSY: i32 = -16;
+/// Linux `ESTALE` (`include/uapi/asm-generic/errno.h`): the generation a
+/// caller presented is not the current bind generation.
+const ESTALE: i32 = -116;
+
+type GpuCallback = extern "C" fn(u64, u64, u32, u64) -> i32;
+
+struct Binding {
+    owner: u64,
+    token: u64,
+    generation: u64,
+    caps: u32,
+    scanout: Option<ScanoutDesc>,
+}
+
+static BINDINGS: IrqSafeSpinLock<Vec<Binding>> = IrqSafeSpinLock::new(Vec::new());
+/// Monotonic bind generation source. Never reused, never 0 (0 means "no
+/// bind" to callers), so a retired generation can never alias a later one.
+static NEXT_GENERATION: AtomicU64 = AtomicU64::new(1);
+
+fn next_generation() -> u64 {
+    loop {
+        let generation = NEXT_GENERATION.fetch_add(1, Ordering::AcqRel);
+        if generation != 0 {
+            return generation;
+        }
+    }
+}
+
+/// Host-side handle to one module GPU bind, captured at registration.
+/// Liveness is generation identity plus the device context: after retire
+/// or rebind this handle is permanently dead even if the same
+/// owner/token binds again.
+#[derive(Clone, Copy, Debug)]
+pub struct ModuleGpuIo {
+    owner: u64,
+    token: u64,
+    generation: u64,
+    caps: u32,
+    callback: GpuCallback,
+}
+
+impl ModuleGpuIo {
+    pub fn generation(&self) -> u64 {
+        self.generation
+    }
+
+    pub fn caps(&self) -> u32 {
+        self.caps
+    }
+
+    /// Whether this handle still names the current bind of a live device
+    /// context.
+    pub fn is_live(&self) -> bool {
+        module_device_live(self.owner, self.token)
+            && BINDINGS.lock().iter().any(|binding| {
+                binding.owner == self.owner
+                    && binding.token == self.token
+                    && binding.generation == self.generation
+            })
+    }
+
+    /// Ask the module to quiesce (stop DMA/submission, release scanout).
+    /// Refuses with `-ESTALE` on a retired/rebound generation instead of
+    /// calling into a binding that no longer exists.
+    pub fn quiesce(&self) -> i32 {
+        if !self.is_live() {
+            return ESTALE;
+        }
+        crate::call_in_module_context(self.owner, || {
+            (self.callback)(self.token, self.generation, op::QUIESCE, 0)
+        })
+    }
+}
+
+/// Services the in-tree DRM/display core installs. `bind` receives the
+/// generation-stamped handle; `scanout_publish` is the console-handoff
+/// point (ownership follows framebuffer registration, boot fb is the
+/// fallback); `retire_*` withdraw whatever the host published, before
+/// the module's text is unmapped. The console holds no reference pinning
+/// the module — unpublish/retire is what makes unload safe.
+#[derive(Clone, Copy, Debug)]
+pub struct HostServices {
+    pub bind: fn(u64, u64, ModuleGpuIo) -> i32,
+    pub scanout_publish: fn(u64, u64, u64, ScanoutDesc) -> i32,
+    pub scanout_unpublish: fn(u64, u64, u64) -> i32,
+    pub retire_token: fn(u64, u64),
+    pub retire_owner: fn(u64),
+}
+
+static HOST: IrqSafeSpinLock<Option<HostServices>> = IrqSafeSpinLock::new(None);
+
+/// Install the DRM/display core's GPU module services.
+pub fn install_host(services: HostServices) {
+    *HOST.lock() = Some(services);
+}
+
+fn callback_in_image(owner: u64, callback: usize) -> bool {
+    crate::registry::lookup_by_id(crate::symbols::ModuleId(owner)).is_some_and(|module| {
+        module.image.lock().as_ref().is_some_and(|image| {
+            (callback as u64)
+                .checked_sub(image.base)
+                .is_some_and(|offset| offset < image.len() as u64)
+        })
+    })
+}
+
+/// Bind `owner`'s display-class PCI context `token`. On success returns
+/// the stamped generation (> 0). Duplicate bind of the same context is
+/// `-EBUSY`; a non-display function (e.g. the card's HDMI audio) is
+/// `-ENODEV`; unknown cap bits are `-EINVAL`.
+pub(crate) fn register(
+    owner: u64,
+    token: u64,
+    declared_caps: u32,
+    callback: usize,
+) -> Result<u64, i32> {
+    if declared_caps & !caps::KNOWN != 0 || callback == 0 {
+        return Err(EINVAL);
+    }
+    let Some((device, _)) = module_pci_device(owner, token) else {
+        return Err(ENODEV);
+    };
+    if !is_display_class(device.id.class) {
+        return Err(ENODEV);
+    }
+    if !callback_in_image(owner, callback) {
+        return Err(EINVAL);
+    }
+    // SAFETY: the address is inside the caller's live module image and it
+    // promises the documented signature. The call gate pins the module
+    // for each upcall, and retire removes the binding before unmap.
+    let callback = unsafe { core::mem::transmute::<usize, GpuCallback>(callback) };
+    let generation = next_generation();
+    let io = ModuleGpuIo {
+        owner,
+        token,
+        generation,
+        caps: declared_caps,
+        callback,
+    };
+    {
+        let mut bindings = BINDINGS.lock();
+        if bindings
+            .iter()
+            .any(|binding| binding.owner == owner && binding.token == token)
+        {
+            return Err(EBUSY);
+        }
+        bindings.push(Binding {
+            owner,
+            token,
+            generation,
+            caps: declared_caps,
+            scanout: None,
+        });
+    }
+    if !io.is_live() {
+        retire_token(owner, token);
+        return Err(ENODEV);
+    }
+    if let Some(host) = *HOST.lock() {
+        let status = (host.bind)(owner, token, io);
+        if status != 0 {
+            retire_token(owner, token);
+            return Err(status);
+        }
+    }
+    Ok(generation)
+}
+
+/// Look up the current binding and fence on its generation.
+fn check_generation(owner: u64, token: u64, generation: u64) -> Result<u32, i32> {
+    let bindings = BINDINGS.lock();
+    let Some(binding) = bindings
+        .iter()
+        .find(|binding| binding.owner == owner && binding.token == token)
+    else {
+        return Err(ENODEV);
+    };
+    if binding.generation != generation {
+        return Err(ESTALE);
+    }
+    Ok(binding.caps)
+}
+
+/// Publish a scanout framebuffer for console/modeset handoff. Requires
+/// the `SCANOUT` cap, the current generation, valid geometry, and an
+/// installed display host; with no host this is `-ENODEV` and nothing is
+/// recorded, so the console stays on the boot framebuffer.
+pub(crate) fn scanout_publish(owner: u64, token: u64, generation: u64, desc: ScanoutDesc) -> i32 {
+    let declared = match check_generation(owner, token, generation) {
+        Ok(declared) => declared,
+        Err(errno) => return errno,
+    };
+    if declared & caps::SCANOUT == 0 {
+        return EINVAL;
+    }
+    if let Err(errno) = desc.validate() {
+        return errno;
+    }
+    if !module_device_live(owner, token) {
+        return ENODEV;
+    }
+    let Some(host) = *HOST.lock() else {
+        return ENODEV;
+    };
+    let status = (host.scanout_publish)(owner, token, generation, desc);
+    if status != 0 {
+        return status;
+    }
+    // Record only after the host accepted, and only if the bind is still
+    // the same generation (retire may have raced the host call).
+    let mut bindings = BINDINGS.lock();
+    match bindings
+        .iter_mut()
+        .find(|binding| binding.owner == owner && binding.token == token)
+    {
+        Some(binding) if binding.generation == generation => {
+            binding.scanout = Some(desc);
+            0
+        }
+        _ => {
+            drop(bindings);
+            let _ = (host.scanout_unpublish)(owner, token, generation);
+            ESTALE
+        }
+    }
+}
+
+/// Withdraw a published scanout; the console falls back to the boot fb.
+pub(crate) fn scanout_unpublish(owner: u64, token: u64, generation: u64) -> i32 {
+    if let Err(errno) = check_generation(owner, token, generation) {
+        return errno;
+    }
+    let had_scanout = {
+        let mut bindings = BINDINGS.lock();
+        match bindings
+            .iter_mut()
+            .find(|binding| binding.owner == owner && binding.token == token)
+        {
+            Some(binding) if binding.generation == generation => binding.scanout.take().is_some(),
+            _ => return ESTALE,
+        }
+    };
+    if had_scanout {
+        if let Some(host) = *HOST.lock() {
+            return (host.scanout_unpublish)(owner, token, generation);
+        }
+    }
+    0
+}
+
+/// Voluntary unbind by the module, fenced on the current generation.
+pub(crate) fn unregister(owner: u64, token: u64, generation: u64) -> i32 {
+    if let Err(errno) = check_generation(owner, token, generation) {
+        return errno;
+    }
+    retire_token(owner, token);
+    0
+}
+
+/// Retire one device context's bind (remove, context loss, unload
+/// sweep): withdraw any published scanout through the host, then drop
+/// the binding so its generation is permanently stale.
+pub(crate) fn retire_token(owner: u64, token: u64) {
+    let retired = {
+        let mut bindings = BINDINGS.lock();
+        bindings
+            .iter()
+            .position(|binding| binding.owner == owner && binding.token == token)
+            .map(|index| bindings.swap_remove(index))
+    };
+    if let Some(binding) = retired {
+        if let Some(host) = *HOST.lock() {
+            if binding.scanout.is_some() {
+                let _ = (host.scanout_unpublish)(owner, token, binding.generation);
+            }
+            (host.retire_token)(owner, token);
+        }
+    }
+}
+
+/// Retire every bind an owner holds (module unload sweep).
+pub(crate) fn retire_owner(owner: u64) {
+    let tokens: Vec<u64> = BINDINGS
+        .lock()
+        .iter()
+        .filter(|binding| binding.owner == owner)
+        .map(|binding| binding.token)
+        .collect();
+    for token in tokens {
+        retire_token(owner, token);
+    }
+    if let Some(host) = *HOST.lock() {
+        (host.retire_owner)(owner);
+    }
+}

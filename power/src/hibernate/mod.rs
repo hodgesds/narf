@@ -468,11 +468,17 @@ impl Secondary {
             cpus.push(cpu);
         }
         for (k, &cpu) in cpus.iter().enumerate() {
+            // `take_cpu_down` → `fixup_irqs`: the device interrupts the CPU
+            // takes move to the CPUs that stay (managed ones whose whole
+            // mask goes away shut down), then `mdelay(1)` lets the ones
+            // already in flight land. The parked CPU still services them.
+            irq_migrate_off(cpu);
             // SAFETY: parked above, between polls.
             if !unsafe { cpu_lifecycle::stop_parked(narf_scheduler::CpuId(cpu)) } {
                 // No way to stop them on this machine: only the first can
                 // fail this way, so every CPU is merely parked.
                 debug_assert_eq!(k, 0);
+                let _ = narf_interrupts::affinity::irq_affinity_online_cpu(cpu as usize);
                 for &p in &cpus {
                     let _ = cpu_lifecycle::cpu_unpark(narf_scheduler::CpuId(p), &cap);
                 }
@@ -492,9 +498,21 @@ impl Secondary {
                 narf_console::write_str(&alloc::format!(
                     "  hibernate: CPU {cpu} did not come back online\n"
                 ));
+                continue;
             }
+            // `irq_affinity_online_cpu`: managed interrupts of the CPU start
+            // again.
+            let _ = narf_interrupts::affinity::irq_affinity_online_cpu(cpu as usize);
         }
     }
+}
+
+/// `fixup_irqs` for `cpu`, which is about to stop: migrate its device
+/// interrupts off ([`narf_interrupts::affinity::irq_migrate_all_off_cpu`])
+/// and wait 1 ms for the ones already in flight (`mdelay(1)`).
+fn irq_migrate_off(cpu: u32) {
+    let _ = narf_interrupts::affinity::irq_migrate_all_off_cpu(cpu as usize);
+    narf_time::busy_wait_cycles(narf_time::ns_to_cycles(1_000_000));
 }
 
 /// Thaw after a failed snapshot: every device resumes (`pm_hibernate_is_recovering`).

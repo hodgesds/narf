@@ -573,10 +573,11 @@ fn live_outcome_consistent() -> TestResult {
 kernel_test_in!("io/irq_remap", live_outcome_consistent);
 
 /// What remapping is for: with x2APIC destinations, a CPU whose APIC ID is
-/// above 255 passes the device-interrupt reach filter, and an entry aimed
-/// at it carries its full ID in the live table. (Boot a second-socket CPU
-/// with such an ID, e.g. `NARF_QEMU_SMP=2,sockets=2,cores=256,maxcpus=512`
-/// plus `-device max-x86_64-cpu,socket-id=1,core-id=0,thread-id=0`.)
+/// above 255 is one the interrupt core may place device vectors on (it is
+/// in their online mask), and an entry aimed at it carries its full ID in
+/// the live table. (Boot a second-socket CPU with such an ID, e.g.
+/// `NARF_QEMU_SMP=2,sockets=2,cores=256,maxcpus=512` plus
+/// `-device max-x86_64-cpu,socket-id=1,core-id=0,thread-id=0`.)
 fn live_high_apic_cpu_reachable() -> TestResult {
     use narf_interrupts::x86_64::remap;
     if !remap::x2apic() {
@@ -592,7 +593,7 @@ fn live_high_apic_cpu_reachable() -> TestResult {
     else {
         return TestResult::Skip("no online CPU with an APIC ID above 255");
     };
-    if !narf_interrupts::msi_reaches_cpu(cpu) || narf_interrupts::msi_target_apic_id(cpu) != apic {
+    if !narf_interrupts::affinity::irq_online_mask().contains(cpu) {
         return TestResult::Fail("a CPU with a wide APIC ID is filtered out of device interrupts");
     }
     // A scratch slot of the first IOAPIC, far above any real pin, never

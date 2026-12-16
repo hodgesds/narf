@@ -1,6 +1,10 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 // SPDX-FileCopyrightText: NARF contributors
 // Linux kernel credits: see LICENSES.md.
+//
+// MSI-X vector placement follows Linux drivers/virtio/virtio_pci_common.c
+// (vp_find_vqs_msix, vp_request_msix_vectors, vp_set_vq_affinity), at
+// ~/git/linux ecd997b0189a.
 
 //! virtio-PCI modern transport (VirtIO 1.2 §4.1).
 //!   <https://docs.oasis-open.org/virtio/virtio/v1.2/virtio-v1.2.html>
@@ -44,6 +48,10 @@
 //! and reads/writes through the resulting `MmioRegion`s.
 
 use narf_bus::{map_bar_control, BusDevice, MmioRegion};
+use narf_interrupts::affinity::IrqAffinityDesc;
+use narf_interrupts::group_cpus::{
+    irq_calc_affinity_vectors, irq_create_affinity_masks, IrqAffinity,
+};
 use narf_memory::PhysAddr;
 
 /// Vendor-specific cap id (PCIe spec § 7.7.4) that virtio uses for
@@ -469,11 +477,45 @@ pub use narf_drivers_virtio_blk::defs::{
 
 // ── MSI-X enablement (shared across virtio-PCI drivers) ────────────
 
+/// The affinity Linux gives the per-queue MSI-X vectors of a virtio-PCI
+/// device whose driver passes `desc` to `virtio_find_vqs`
+/// (`vp_find_vqs_msix`, one vector per queue → `vp_request_msix_vectors`):
+/// the config vector first, as one more pre-vector (`desc->pre_vectors++`),
+/// then `nr_vq_vectors` queue vectors, allocated with
+/// `pci_alloc_irq_vectors_affinity(nvectors, nvectors, PCI_IRQ_MSIX |
+/// PCI_IRQ_AFFINITY, desc)`. Element `i` is the descriptor of the vector of
+/// the `i`th queue that has a callback.
+///
+/// `None` — unmanaged, `irq_default_affinity` — when the driver passes no
+/// `desc` (virtio-net, -console, -gpu, -input, -iommu, 9p, vsock), and
+/// when `irq_calc_affinity_vectors` cannot give every queue a vector or
+/// nothing is spread: Linux then falls back to
+/// `VP_VQ_VECTOR_POLICY_SHARED`, which drops `desc`.
+pub fn vp_vq_affinity(
+    desc: Option<IrqAffinity>,
+    nr_vq_vectors: u32,
+) -> Option<alloc::vec::Vec<IrqAffinityDesc>> {
+    let mut desc = desc?;
+    // virtio config vector
+    desc.pre_vectors += 1;
+    let nvectors = 1 + nr_vq_vectors;
+    if irq_calc_affinity_vectors(nvectors, nvectors, &desc) < nvectors {
+        return None;
+    }
+    let masks = irq_create_affinity_masks(nvectors, &mut desc)?;
+    Some(masks.into_iter().skip(1).collect())
+}
+
 /// Enable MSI-X on a virtio-PCI device and bind one queue to one
 /// MSI-X vector. Factored out of virtio-blk-pci so every live
 /// driver can share it. Returned `(irq_vector, MsixTable)` is
 /// stashed by the driver so completion paths can wait on it via
 /// `narf_interrupts::wait_for_irq(irq_vector)`.
+///
+/// The vector is unmanaged (`irq_default_affinity`; the interrupt core
+/// picks the CPU), as for the Linux drivers that pass no `struct
+/// irq_affinity` to `virtio_find_vqs`. A driver whose Linux counterpart
+/// passes one uses [`enable_msix_queue_affinity`].
 ///
 /// # Safety
 /// Caller owns the device's BAR + cfg-space exclusively.
@@ -483,14 +525,28 @@ pub unsafe fn enable_msix_queue(
     device: &narf_bus::BusDevice,
     q_idx: u16,
 ) -> Result<(u8, narf_bus::MsixTable), VirtioPciError> {
+    // SAFETY: forwarded.
+    unsafe { enable_msix_queue_affinity(common, cap, device, q_idx, None) }
+}
+
+/// [`enable_msix_queue`] with the queue vector's affinity descriptor
+/// (from [`vp_vq_affinity`]; `None` is unmanaged).
+///
+/// # Safety
+/// Caller owns the device's BAR + cfg-space exclusively.
+pub unsafe fn enable_msix_queue_affinity(
+    common: &VirtioRegion,
+    cap: &narf_capabilities::Cap<narf_bus::BusDeviceCap, narf_capabilities::Write>,
+    device: &narf_bus::BusDevice,
+    q_idx: u16,
+    affinity: Option<&IrqAffinityDesc>,
+) -> Result<(u8, narf_bus::MsixTable), VirtioPciError> {
     let mut table =
         narf_bus::msix::enable_msix(cap, device).map_err(|_| VirtioPciError::BarMapFailed)?;
     let v = narf_interrupts::vector::alloc().map_err(|_| VirtioPciError::BarMapFailed)?;
     let _ = table.alloc_vector().ok_or(VirtioPciError::BarMapFailed)?;
-    // SAFETY: x2APIC online for any post-init driver.
-    let target_apic = unsafe { narf_interrupts::current_cpu_target_id() };
     // SAFETY: caller-asserted exclusive ownership.
-    unsafe { table.program_vector(0, target_apic, v) }.map_err(|_| VirtioPciError::BarMapFailed)?;
+    unsafe { table.activate_vector(0, v, affinity) }.map_err(|_| VirtioPciError::BarMapFailed)?;
     // SAFETY: same.
     unsafe { table.enable() }.map_err(|_| VirtioPciError::BarMapFailed)?;
     // SAFETY: identity-mapped MMIO common-cfg region.
@@ -519,12 +575,15 @@ pub struct MsixQueueBinding {
     pub slot: Option<u16>,
 }
 
-/// Enable MSI-X and bind *each* RX queue in `targets` to its own MSI-X
-/// vector, routed to the named CPU's LAPIC. Unlike [`enable_msix_queue`]
-/// (which hardcodes table slot 0 for a single queue), this reserves one
-/// table slot + one IDT vector per entry, so every queue can park on its
-/// own interrupt instead of polling. `targets` is `(queue_index,
-/// target_apic_id)` per RX queue (queue `2*K` for pair `K`).
+/// Enable MSI-X and bind *each* RX queue in `queues` to its own MSI-X
+/// vector. Unlike [`enable_msix_queue`] (which hardcodes table slot 0 for
+/// a single queue), this reserves one table slot + one IDT vector per
+/// entry, so every queue can park on its own interrupt instead of
+/// polling. `queues` holds the RX queue index per entry (queue `2*K` for
+/// pair `K`). Each vector is unmanaged, as Linux virtio-net's
+/// `virtio_find_vqs(.., NULL)`: the interrupt core places it
+/// (`irq_default_affinity`) until the driver applies its own affinity
+/// (`virtnet_set_affinity` → `irq_set_affinity_and_hint`).
 ///
 /// Returns the shared [`MsixTable`] plus a per-entry `Vec<MsixQueueBinding>`
 /// — `None` fields for any queue that couldn't get a slot/vector
@@ -540,16 +599,16 @@ pub unsafe fn enable_msix_rx_queues(
     common: &VirtioRegion,
     cap: &narf_capabilities::Cap<narf_bus::BusDeviceCap, narf_capabilities::Write>,
     device: &narf_bus::BusDevice,
-    targets: &[(u16, u32)],
+    queues: &[u16],
 ) -> Result<(narf_bus::MsixTable, alloc::vec::Vec<MsixQueueBinding>), VirtioPciError> {
     let mut table =
         narf_bus::msix::enable_msix(cap, device).map_err(|_| VirtioPciError::BarMapFailed)?;
     let mut bindings: alloc::vec::Vec<MsixQueueBinding> =
-        alloc::vec::Vec::with_capacity(targets.len());
+        alloc::vec::Vec::with_capacity(queues.len());
     // Program each entry while MSI-X delivery is still gated off (PCIe
-    // §6.1.4 recommended order): reserve a slot, point it at the CPU's
-    // LAPIC, then bind the virtio queue to that slot. Enable once at the end.
-    for &(q_idx, target_apic) in targets {
+    // §6.1.4 recommended order): reserve a slot, activate it, then bind
+    // the virtio queue to that slot. Enable once at the end.
+    for &q_idx in queues {
         let slot = match table.alloc_vector() {
             Some(mv) => mv.vector,
             None => {
@@ -571,7 +630,7 @@ pub unsafe fn enable_msix_rx_queues(
             }
         };
         // SAFETY: caller owns the device's BAR exclusively.
-        if unsafe { table.program_vector(slot, target_apic, v) }.is_err() {
+        if unsafe { table.activate_vector(slot, v, None) }.is_err() {
             bindings.push(MsixQueueBinding {
                 idt_vector: None,
                 slot: None,
@@ -630,9 +689,11 @@ pub unsafe fn bind_config_msix_vector(common: &VirtioRegion, slot: u16) -> bool 
 }
 
 /// Reserve one MSI-X table slot for device configuration changes and
-/// program it to deliver to `target_apic` at a fresh IDT vector.
-/// Returns `(idt_vector, slot)`; the caller binds the slot into the
-/// common cfg with [`bind_config_msix_vector`]. Takes the table
+/// activate it at a fresh IDT vector, unmanaged (Linux
+/// `vp_request_msix_vectors` requests the config vector with a plain
+/// `request_irq`; with a driver `desc` it is a pre-vector, unmanaged
+/// too). Returns `(idt_vector, slot)`; the caller binds the slot into
+/// the common cfg with [`bind_config_msix_vector`]. Takes the table
 /// `&mut` — never re-discovers it — so a driver that already bound
 /// queue vectors on the same table cannot clobber them by
 /// re-acquiring (a fresh `enable_msix` resets the slot allocator
@@ -643,7 +704,6 @@ pub unsafe fn bind_config_msix_vector(common: &VirtioRegion, slot: u16) -> bool 
 /// Caller owns the device's BAR + cfg-space exclusively.
 pub unsafe fn alloc_msix_config_vector(
     table: &mut narf_bus::MsixTable,
-    target_apic: u32,
 ) -> Result<(u8, u16), VirtioPciError> {
     let slot = table
         .alloc_vector()
@@ -651,8 +711,7 @@ pub unsafe fn alloc_msix_config_vector(
         .vector;
     let v = narf_interrupts::vector::alloc().map_err(|_| VirtioPciError::BarMapFailed)?;
     // SAFETY: caller owns the device's BAR exclusively.
-    unsafe { table.program_vector(slot, target_apic, v) }
-        .map_err(|_| VirtioPciError::BarMapFailed)?;
+    unsafe { table.activate_vector(slot, v, None) }.map_err(|_| VirtioPciError::BarMapFailed)?;
     Ok((v, slot))
 }
 

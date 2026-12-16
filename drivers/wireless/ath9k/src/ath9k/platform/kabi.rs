@@ -1156,9 +1156,9 @@ pub mod compat {
             }
         }
 
-        /// Plain MSI over `narf_msi_enable`. The kernel programs the message
-        /// for the one vector it grants; "program" here only confirms the
-        /// vector the driver allocated is that one.
+        /// Plain MSI over `narf_msi_enable`. The kernel activates the message
+        /// for the one vector it grants (and places it); "activate" here only
+        /// confirms the vector the driver allocated is that one.
         pub mod msi {
             use super::*;
 
@@ -1187,14 +1187,19 @@ pub mod compat {
                     .ok_or(MsiError::Unavailable)
             }
 
+            /// No affinity can be requested through the KABI (an empty
+            /// type): the kernel placed the vector when it granted it.
+            #[derive(Clone, Copy, Debug)]
+            pub enum IrqAffinityDesc {}
+
             /// # Safety
             /// The caller owns the function's MSI capability.
-            pub unsafe fn program_msi(
+            pub unsafe fn activate_msi(
                 config: &mut MsiConfig,
-                entry: u16,
                 vector: u8,
+                _affinity: Option<&[IrqAffinityDesc]>,
             ) -> Result<(), MsiError> {
-                (entry == 0 && vector == config.vector)
+                (vector == config.vector)
                     .then_some(())
                     .ok_or(MsiError::Unavailable)
             }

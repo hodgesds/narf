@@ -11,6 +11,13 @@ repository.workspace   = true
 name = "narf_drivers_fs_ext2"
 path = "src/lib.rs"
 
+[features]
+# Do not register the `ext4` type name, so loadable `ext4.ko`
+# (`narf-drivers-fs-ext4`, `--features module`) can claim it.
+# ext2/ext3 names and the root-mount ext factory stay built-in:
+# module types are never root candidates. Off in normal builds.
+ext4-module-only = []
+
 [dependencies]
 narf-lib          = { path = "../../../lib" }
 narf-arch         = { path = "../../../arch" }

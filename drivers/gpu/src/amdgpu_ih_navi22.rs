@@ -1619,9 +1619,11 @@ impl Ih {
         match result {
             Ok(delivery) => {
                 let generation = shared.hub.service.reset();
-                if matches!(delivery, Delivery::Msi { .. } | Delivery::MsiX { .. }) {
+                if let Delivery::Msi { vector } | Delivery::MsiX { vector } = delivery {
                     let owner = shared.clone();
-                    narf_scheduler::spawn(async move {
+                    // amdgpu_irq_handler runs amdgpu_ih_process in the
+                    // vector's hard IRQ: the drain runs where it is delivered.
+                    narf_interrupts::irq_thread::spawn_irq_thread(vector, async move {
                         owner
                             .hub
                             .service
@@ -1655,23 +1657,20 @@ impl Ih {
                 return Delivery::Polling;
             }
             let cookie = &self.shared.hub as *const Hub as u64;
-            // SAFETY: APIC initialization precedes device initcalls.
-            let target = unsafe { narf_interrupts::current_cpu_target_id() };
-            if !narf_interrupts::msi_target_reachable(target) {
-                return Delivery::Polling;
-            }
             let Ok(vector) = vector::alloc() else {
                 return Delivery::Polling;
             };
             // The handler's Hub must outlive every possible delivery.
             core::mem::forget(self.shared.clone());
             dispatch::install_handler_named(vector, "amdgpu-navi22-ih", cookie, interrupt);
+            // amdgpu_irq_init: pci_alloc_irq_vectors(1, 1) and request_irq
+            // with no affinity, so the interrupt core places the vector.
             if let Ok(mut table) = narf_bus::enable_msix(cap, device) {
                 // SAFETY: owned function; IH sources are still disabled.
                 unsafe { table.disable() };
                 if table.alloc_vector().is_some()
-                    // SAFETY: one owned vector, installed handler, valid target.
-                    && unsafe { table.program_vector(0, target, vector) }.is_ok()
+                    // SAFETY: one owned vector, installed handler.
+                    && unsafe { table.activate_vector(0, vector, None) }.is_ok()
                     // SAFETY: same owned config space.
                     && unsafe { table.enable() }.is_ok()
                 {
@@ -1683,7 +1682,7 @@ impl Ih {
             }
             if let Ok(mut cfg) = narf_bus::msi::enable_msi(cap, device, 1) {
                 // SAFETY: owned config space; vector and handler installed.
-                if unsafe { narf_bus::msi::program_msi(&mut cfg, target, vector) }.is_ok()
+                if unsafe { narf_bus::msi::activate_msi(&mut cfg, vector, None) }.is_ok()
                     // SAFETY: same.
                     && unsafe { narf_bus::msi::enable(&cfg) }.is_ok()
                 {
@@ -1702,8 +1701,9 @@ impl Ih {
         }
     }
     /// The route an earlier `initialize` took, for a re-armed ring: the same
-    /// vector and handler, its MSI-X entry or MSI address written again (the
-    /// reset may have cleared them) and enabled. Polling if that fails.
+    /// vector and handler, its MSI-X entry or MSI address written again for
+    /// the CPU the vector already has (the reset may have cleared them;
+    /// Linux `pci_restore_msi_state`) and enabled. Polling if that fails.
     ///
     /// # Safety
     /// As `route`.
@@ -1717,15 +1717,10 @@ impl Ih {
             if narf_bus::pci::set_command(cap, device, narf_bus::pci::cmd::BUS_MASTER).is_err() {
                 return Delivery::Polling;
             }
-            // SAFETY: APIC initialization precedes device initcalls.
-            let target = unsafe { narf_interrupts::current_cpu_target_id() };
-            if !narf_interrupts::msi_target_reachable(target) {
-                return Delivery::Polling;
-            }
             let delivery = match &mut self.route {
                 Route::MsiX(table) => {
                     // SAFETY: owned function and vector; IH sources are disabled.
-                    let programmed = unsafe { table.program_vector(0, target, vector) }.is_ok();
+                    let programmed = unsafe { table.activate_vector(0, vector, None) }.is_ok();
                     // SAFETY: same owned table, its entry programmed above.
                     (programmed && unsafe { table.enable() }.is_ok())
                         .then_some(Delivery::MsiX { vector })
@@ -1733,7 +1728,7 @@ impl Ih {
                 Route::Msi(cfg) => {
                     // SAFETY: owned config space; the vector's handler stays installed.
                     let programmed =
-                        unsafe { narf_bus::msi::program_msi(cfg, target, vector) }.is_ok();
+                        unsafe { narf_bus::msi::activate_msi(cfg, vector, None) }.is_ok();
                     // SAFETY: same owned config space.
                     (programmed && unsafe { narf_bus::msi::enable(cfg) }.is_ok())
                         .then_some(Delivery::Msi { vector })

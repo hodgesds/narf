@@ -36,6 +36,8 @@ pub enum Ext4SuperblockError {
     /// `s_feature_incompat` carries a bit the driver doesn't
     /// implement. Refuse the mount per the ext4 spec contract.
     UnsupportedIncompat(u32),
+    /// Geometry a mount must refuse (shared codec gate).
+    BadGeometry,
 }
 
 /// Validate that `buf` is an ext4 superblock — magic OK, EXTENTS
@@ -45,6 +47,24 @@ pub enum Ext4SuperblockError {
 /// Mirrors the gating in Linux `fs/ext4/super.c::ext4_fill_super`:
 /// magic check, feature-flag check, refuse if unknown incompat.
 pub fn validate(buf: &[u8]) -> Result<Superblock, Ext4SuperblockError> {
+    // Shared codec first: the same magic/EXTENTS/incompat gate the
+    // loadable module's mount path runs, so the two builds refuse
+    // the same volumes for the same reasons.
+    match crate::codec::Ext4Superblock::parse(buf) {
+        Ok(_) => {}
+        Err(crate::codec::CodecError::BadMagic) => {
+            return Err(Ext4SuperblockError::BadMagic);
+        }
+        Err(crate::codec::CodecError::NotExt4) => {
+            return Err(Ext4SuperblockError::NotExt4Flavour);
+        }
+        Err(crate::codec::CodecError::UnsupportedIncompat(unknown)) => {
+            return Err(Ext4SuperblockError::UnsupportedIncompat(unknown));
+        }
+        Err(crate::codec::CodecError::BadGeometry) => {
+            return Err(Ext4SuperblockError::BadGeometry);
+        }
+    }
     let sb = match Superblock::parse(buf) {
         Some(s) => s,
         None => return Err(Ext4SuperblockError::BadMagic),

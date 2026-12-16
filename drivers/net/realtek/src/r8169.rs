@@ -935,7 +935,8 @@ impl RtlNic {
     /// `rtl_alloc_irq` (r8169_main.c:5322): one vector, trying the
     /// interrupt types Linux allows for this version in Linux's order
     /// (`pci_alloc_irq_vectors(.., PCI_IRQ_ALL_TYPES)`: MSI-X, then MSI,
-    /// then INTx; VER_02..17 are INTx-only), wired to this CPU.
+    /// then INTx; VER_02..17 are INTx-only), with no affinity: the
+    /// interrupt core places the vector at `request_irq`.
     ///
     /// LINUX-GAP: NARF's bus layer has no PCI INTx routing for drivers,
     /// so an INTx-only chip (or a failed MSI-X + MSI) leaves the pump on
@@ -955,31 +956,27 @@ impl RtlNic {
         Err(NicError::MsixSetup)
     }
 
-    /// One MSI-X vector: table entry 0 to this CPU.
+    /// One MSI-X vector: table entry 0.
     fn alloc_msix(&self) -> Result<u8, NicError> {
         let (cap, device) = self.bus.as_ref().ok_or(NicError::MsixSetup)?;
         let mut table = narf_bus::enable_msix(cap, device).map_err(|_| NicError::MsixSetup)?;
         let v = narf_interrupts::vector::alloc().map_err(|_| NicError::MsixSetup)?;
         let _ = table.alloc_vector().ok_or(NicError::MsixSetup)?;
-        // SAFETY: x2APIC is online by Stage-4 boot.
-        let target_apic = unsafe { narf_interrupts::current_cpu_target_id() };
         // SAFETY: caller-authority over the device (probe's cap).
-        unsafe { table.program_vector(0, target_apic, v) }.map_err(|_| NicError::MsixSetup)?;
+        unsafe { table.activate_vector(0, v, None) }.map_err(|_| NicError::MsixSetup)?;
         // SAFETY: same.
         unsafe { table.enable() }.map_err(|_| NicError::MsixSetup)?;
         *self.msix.lock() = Some(table);
         Ok(v)
     }
 
-    /// One MSI vector to this CPU (`pci_enable_msi` shape).
+    /// One MSI vector (`pci_enable_msi` shape).
     fn alloc_msi(&self) -> Result<u8, NicError> {
         let (cap, device) = self.bus.as_ref().ok_or(NicError::MsixSetup)?;
         let mut cfg = narf_bus::msi::enable_msi(cap, device, 1).map_err(|_| NicError::MsixSetup)?;
         let v = narf_interrupts::vector::alloc().map_err(|_| NicError::MsixSetup)?;
-        // SAFETY: x2APIC is online by Stage-4 boot.
-        let target_apic = unsafe { narf_interrupts::current_cpu_target_id() };
         // SAFETY: probe's cap grants exclusive config authority.
-        unsafe { narf_bus::msi::program_msi(&mut cfg, target_apic, v) }
+        unsafe { narf_bus::msi::activate_msi(&mut cfg, v, None) }
             .map_err(|_| NicError::MsixSetup)?;
         // SAFETY: same.
         unsafe { narf_bus::msi::enable(&cfg) }.map_err(|_| NicError::MsixSetup)?;

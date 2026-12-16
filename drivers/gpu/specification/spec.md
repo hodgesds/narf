@@ -56,7 +56,31 @@ On RDNA2 and Navi31, an active FULLSCREEN_3D workload hint stays in effect
 for at least one second after the most recent GFX submission and while a GFX
 job is queued or executing. A submission racing a firmware clear restores
 the hint. The idle watch samples only the GFX ring when its ledger still
-shows unfinished work.
+shows unfinished work. The hint is a profile reference, as in Linux's
+`smu_switch_power_profile`: the workload mask is the OR of every referenced
+profile (`amdgpu_workload_profile::ProfileRefs`, `backend_mask`), so it is
+DEFAULT|3D (0x3) while GFX is busy and the user profile (DEFAULT, 0x1) when
+idle, never empty, and is sent only on a change. Under `manual` the hint is
+ignored. On RDNA2 `Smu::switch_power_profile(PowerProfile, bool)` carries it;
+Navi31, without a `pp_power_profile_mode` surface, sends the same two masks
+(`GFX_ACTIVE_MASK`, `GFX_IDLE_MASK`) directly.
+
+`amdgpu_dpm_level::ForcedLevel` and `transition` are Linux's
+`enum amd_dpm_forced_level` and `amdgpu_dpm_force_performance_level`'s rules,
+shared by the discrete owners; Navi31 and Navi48 implement `auto|low|high`
+and refuse the other levels with `EOPNOTSUPP`.
+
+Discrete amdgpu boots at `power_dpm_force_performance_level` `high` (Navi22
+family, Navi31, Navi48) or `auto` (APUs), unless the boot option
+`amdgpu.performance_level=<level>` names another level (any spelling the
+sysfs file accepts; an unknown value warns once and keeps the default;
+`amdgpu_dpm_level::{boot_level, default_level, GpuClass}`). This is a
+deliberate divergence from Linux, which always boots at `auto`; comparisons
+with Linux must set `auto` explicitly. The level is applied once DPM and the
+SMU are up, through the sysfs write path, so the file reads it back;
+`auto` returns to PMFW's ramp. Navi31 and Navi48 warn and keep the default
+for a boot level other than `auto|low|high`, and Navi48 re-applies the
+user's level after a reset.
 
 The shared AMD client GPU VM uses leaf PTE fragments for contiguous VRAM
 runs aligned in both the virtual and device address spaces. A fragment fits
@@ -11457,8 +11481,14 @@ the bridge reads the framebuffer's rows out of its dumb BO
 (`drm_native_planes::cursor_image`) and sends
 `amdgpu_native_kms::request_display_cursor(display, image, position)` after
 the card lock drops. Cursor planes never present frames, set the display's
-format or reserve hardware flip tickets; a cursor-only commit's event is
-software-paced. `platform::request_display_cursor` records the plane per
+format or reserve hardware flip tickets; a cursor-only commit's event (no
+non-cursor plane in the request, the CRTC's primary lit) is
+amdgpu_dm_commit_planes' `acrtc->event`, sent by
+amdgpu_dm_crtc_handle_vblank: `Card::queue_cursor_flip_event` queues it for
+the CRTC's next hardware vblank (`Wait::Vblank`, that vblank's time and
+count), behind any flip event still pending on the file, and it completes
+no flip ticket; a CRTC without a running vblank clock keeps the
+software-paced event. `platform::request_display_cursor` records the plane per
 display (`CursorImage`, premultiplied ARGB8888) and a task converges the
 pipe's hardware cursor under OWNER (`drm_cursor_step`: an image the pipe does
 not hold is uploaded with `set_display_cursor`, the one it holds is moved,
@@ -11494,6 +11524,86 @@ zpos, as on the other native planes (Linux attaches it first); cursor
 updates are not tear-free (one cursor buffer per pipe). Model-tested only
 (`drivers/gpu/drm`, `drivers/gpu/drm_ioctl`, `navi48-kms`); not validated on
 hardware.
+
+### Native amdgpu async (tearing) page flips
+
+`Card::async_page_flip` is drm_mode_config.async_page_flip: the native
+Navi22 (DCN 3.0) and Navi48 (DCN 4.0.1) cards set it when they publish
+(`amdgpu_navi48_kms::apply_routed_vrr`, amdgpu_dm_mode_config_init);
+Phoenix does not. GET_CAP on such a card (`drm_ioctl_bridge::
+amdgpu_get_cap_for`, `async_flip_cap`) answers DRM_CAP_ASYNC_PAGE_FLIP 1 and
+DRM_CAP_ATOMIC_ASYNC_PAGE_FLIP 1 (drm_getcap: async_page_flip, and for the
+atomic cap DRIVER_ATOMIC); every other card answers 0 for both, and
+PAGE_FLIP_TARGET stays 0.
+
+ATOMIC with DRM_MODE_PAGE_FLIP_ASYNC (`atomic_commit`): EINVAL on a card
+without async flips (drm_mode_atomic_ioctl); then drm_atomic_set_property's
+rule per property (`check_async_properties`): a value equal to the one the
+request's state already holds (the committed one, or an earlier entry of
+the same request) is taken; a changed connector or CRTC property, or a
+changed plane property other than FB_ID, IN_FENCE_FD and FB_DAMAGE_CLIPS,
+is EINVAL; a changed FB_ID/IN_FENCE_FD/FB_DAMAGE_CLIPS on a plane other
+than a primary must pass amdgpu_dm_plane_atomic_async_check(flip = true),
+which takes an overlay and refuses a cursor (EINVAL). After the core check,
+amdgpu_dm_atomic_check's fast-update rule (`check_async_fast_update`): a
+non-cursor plane given a framebuffer of another format or modifier, or,
+before DCN 3.2 (Navi22), ALLOW_MODESET with a lit non-cursor plane in the
+request (should_reset_plane), is EINVAL. TEST_ONLY probes get every check.
+Legacy PAGE_FLIP with DRM_MODE_PAGE_FLIP_ASYNC: EINVAL without async flips
+(before the CRTC lookup) or with a TARGET flag (amdgpu_dm's CRTC has
+`page_flip` only); a framebuffer of another format (as before) or modifier
+is EINVAL.
+
+An accepted async commit's hardware flips are amdgpu_dm_commit_planes'
+flip_immediate: `drm_ioctl_bridge::present_native_planes_as` /
+`present_frame_as` → `amdgpu_native_kms::present_planes_as(display, ...,
+immediate)` (a linear dumb frame goes as its primary plane's frame). The
+presenters carry `Frame::immediate` (the newest frame's mode when the
+mailbox merges frames; a relight's committed copy is never immediate) and
+honor it as DC does on a fast update: Navi22 for an address-only flip
+(`FlipPlan::Single(None)`, `navi22_platform::immediate_flip`), Navi48 on a
+display that shows its primary alone (`navi48_platform::immediate_flip`).
+A plane update, a two-plane flip or a display with overlays (DCN20 needs a
+GSL group across MPC bottom pipes, which these presenters do not program)
+flips at VUPDATE. DCN30 (`Flip::program_immediate`,
+`Engine::program_flip_as`) is hubp3_program_surface_flip_and_addr with
+flip_immediate: SURFACE_GSL_ENABLE (FLIP_CONTROL2, written only when it
+differs) as commit_planes_for_stream's fast-update
+hubp2_set_flip_control_surface_gsl sets it, SURFACE_FLIP_TYPE immediate,
+VMID untouched, the low address last; every ODM slice the same way under
+the one OTG lock. DCN401 (`flip_sources(..., immediate)` →
+`Engine::flip_from(p, from, immediate)`) types each re-addressed HUBP the
+same way under the OTG lock (`write_flip_type`) and, once the flip latched,
+returns them to VSYNC with GSL off (the state plane retirement's preflight
+and the power sequence take as quiet). The latch is awaited and followed
+exactly as for a VSYNC flip: the presenter completes the frame's ticket
+only after `follow_flip` and `scanout_access::wait_retired()`, so the event
+never precedes that barrier.
+
+The event of an async commit or flip is the ticket's
+(`Card::queue_hw_flip_event`, as for a VSYNC flip), as dm_pflip_high_irq
+sends it with the flip's vblank time and count. Like every flip event it
+arms no timer: the presenter's completion of the ticket wakes the file's
+`event_wait`, so a poller sees an immediate flip that lands mid-frame at
+once.
+
+Gaps and deviations from Linux: no GSL group, so async commits with
+overlays (MPO) flip at VUPDATE; Navi22 also flips at VUPDATE when only the
+framebuffer's size or pitch changed (DC's medium update keeps
+flip_immediate); immediate flips under VRR are not distinguished from
+fixed refresh; the native planes carry an IN_FORMATS_ASYNC blob equal to
+IN_FORMATS, which amdgpu_dm's planes lack (no format_mod_supported_async),
+so a client sees the same formats either way;
+amdgpu_dm_crtc_mem_type_changed has no counterpart (VRAM scanout only);
+nonblocking commits while a flip is pending are queued
+(the presenter mailbox), not refused with EBUSY as drm_atomic_helper's
+stall_checks does; the latch is polled every `POLL_US` (Navi22) rather
+than taken from the pageflip interrupt. Model-tested in
+`drivers/gpu/drm_ioctl`, `drivers/gpu/drm`, `drivers/gpu/amdgpu/navi22`,
+`drivers/gpu/amdgpu/navi48` and `drivers/gpu/dcn401-scanout`. On Navi22
+hardware, KWin with tearing allowed presents a fullscreen game with
+immediate flips (frame times no longer quantised to the refresh period);
+Navi48 is not yet validated on hardware.
 
 ### Navi 48 UCLK P-state switching
 
@@ -12716,21 +12826,47 @@ subsequent SMU feature enables, floor reductions or GFXOFF startup.
 published PMFW watermark table and the gating owner; a set that is still
 applied refuses `Busy`.
 
-Runtime controls (`amdgpu_rdna2_power_controls`) back two DRM card sysfs
+Runtime controls (`amdgpu_rdna2_power_controls`) back three DRM card sysfs
 attributes through `DrmCard::{performance_level, set_performance_level,
-pp_features, set_pp_features}` (defaults: `"auto"`, `Unsupported`, `None`,
-`Unsupported`; `AmdgpuCard` serves RX 6000 PCI IDs). `publish().await` (fb,
-after power saving; recovery, after success) samples the PMFW running mask
-and marks the controls ready; `withdraw()` clears that. Writes validate
-synchronously (`EINVAL` malformed, `ENODEV` before publication, `EOPNOTSUPP`
-unsupported, `EPERM` forbidden bits) and queue the change to a task;
-`CONTROL` serializes changes and a newer write of the same attribute
-supersedes one not yet started. Reads report the applied state.
-- `power_dpm_force_performance_level`: `auto|low|high` move GFXCLK only
-  through `Smu::set_gfx_level(GfxLevel)` (`smu_v11_0_set_soft_freq_limited_range`:
-  SoftMax then SoftMin, `PPCLK_GFXCLK << 16`, 0xffff/0 automatic bounds,
-  `high`/`low` pinned to the live DPM range). Memory/SoC clocks stay at the
-  display owner's floors; `manual` and `profile_*` are refused.
+power_profiles, set_power_profile, pp_features, set_pp_features}` (defaults:
+`"auto"`, `Unsupported`, `None`, `Unsupported`, `None`, `Unsupported`;
+`AmdgpuCard` serves RX 6000 PCI IDs). `publish().await` (fb, after power
+saving; recovery, after success) samples the PMFW running mask, sends the
+boot workload profile (`Smu::complete_init`, `AMD_PP_TASK_COMPLETE_INIT`),
+applies the boot level (first publish: `amdgpu.performance_level=`, default
+`high`) or, after a recovery, the user's last level and profile, reads the
+activity-monitor tables and marks the controls ready; `withdraw()` clears
+that. Writes validate synchronously (`EINVAL` malformed, `ENODEV` before
+publication, `EOPNOTSUPP` unsupported, `EPERM` forbidden bits) and queue the
+change to a task; `CONTROL` serializes changes and a newer write of the same
+attribute supersedes one not yet started. Reads report the applied state.
+- `power_dpm_force_performance_level`: every Linux level but
+  `perf_determinism` (`EINVAL`, as sienna_cichlid), through
+  `Smu::force_performance_level(ForcedLevel)` = `smu_v11_0_set_performance_level`
+  over `smu_v11_0_set_soft_freq_limited_range` (SoftMax then SoftMin,
+  `PPCLK << 16`, 0xffff/0 automatic bounds, only clocks whose DPM runs):
+  `auto` restores GFXCLK/UCLK/SOCCLK; `profile_standard` pins 1825/1000/960
+  MHz (MP1 11.0.7/11), `profile_min_sclk`/`profile_min_mclk` the GFXCLK/UCLK
+  minimum, `profile_peak` all three maxima; `manual` sends nothing;
+  `profile_exit` restores the saved level and is `EINVAL` outside a profiling
+  level. Entering a profiling level runs `smu_enable_umd_pstate`'s SMU half
+  (`DisallowGpo(1)` (0x56; `SetGpoFeaturePMask` before PMFW 0x3a2500) while
+  DPM_GFX_GPO runs, then the running GFX_ULV and DS_* bits off) and holds a
+  GFXOFF reference; leaving reverses it; a refused clock rolls the entry
+  back. Divergences: `low`/`high` pin GFXCLK only (UCLK/SOCCLK automatic above
+  the display's DAL hard minimums), and GFX CG ungate, RLC safe mode, perfmon
+  MGCG and ASPM of `nv_update_umd_stable_pstate` are not applied yet.
+- `pp_power_profile_mode`: show is `sienna_cichlid_get_power_profile_mode`'s
+  text over PMFW's TABLE_ACTIVITY_MONITOR_COEFF (7) for workload bits 0..=6
+  (`amdgpu_navi22_power_profile::format`), re-read at publish and after each
+  write. A write is `amdgpu_set_pp_power_profile_mode`'s syntax
+  (`amdgpu_navi22_power_profile::parse`): a profile digit, or `6` with none or
+  ten integers (clock 0..2 then nine coefficients); `Smu::set_power_profile_mode`
+  is `smu_set_power_profile_mode` (user profile reference swap; CUSTOM always
+  re-sends; read-modify-write of the CUSTOM table, then SetWorkloadMask).
+  WINDOW_3D/CAPPED/UNCAPPED (unmapped on Sienna Cichlid) and negative clock
+  indices are refused; a failed write restores the previous user profile.
+- `pp_dpm_*` pins need `manual` (Linux `smu_force_smuclk_levels`).
 - `pp_features`: show is `smu_cmn_get_pp_feature_mask`'s text over
   sienna_cichlid's 43 mapped feature bits. A write is a hex mask; bits outside
   `power_policy::policy_smu_bits()` must equal the running mask, each policy
@@ -17112,10 +17248,24 @@ and primary-plane binding; the boot resource is never exposed as a GEM object.
   BO's last EXECBUFFER fence only; fences imported with `IMPORT_SYNC_FILE`
   are not waited by `VIRTGPU_WAIT` or by a later EXECBUFFER (implicit sync of
   imported fences into GPU submissions is not implemented).
-- A queued page-flip deadline remains advertised to poll until its event is
-  consumed, even after the deadline expires. This closes the readiness-scan
-  to park race: an event that becomes due in that interval forces an immediate
-  poll retry instead of leaving the task parked without a future wake edge.
+- `poll`, `epoll` and a blocking `read` on a primary-node open wait on that
+  open's `DrmEventWait` (Linux `drm_file::event_wait`), and report
+  `POLLIN | POLLRDNORM` while the front event is readable (`drm_poll`). Every
+  transition that makes the front event readable wakes it, as
+  `drm_send_event_helper` does: the completion of the hardware flip it waits
+  for (`FlipLog::complete` of that display, through the registry of open
+  files' waits), an hrtimer at its simulated vblank or at the predicted start
+  of the vblank count a WAIT_VBLANK / QUEUE_SEQUENCE event waits for, and an
+  event queued already readable (an Intel latch). No file publishes a re-poll
+  deadline. A waiter arms before the queue is looked at, so a completion in
+  between is never lost. A vblank count predicted reached but not yet read
+  from a clock that does not extrapolate is looked at again every 250 µs. A
+  render node has no events: `poll` reports nothing and parks on its own
+  wait queue, and `read` is `EAGAIN` or blocks (`drm_read`).
+- PRIME dma-buf fds poll as Linux `dma_buf_poll`: `POLLIN` once no WRITE
+  fence is pending, `POLLOUT` once no fence is, each woken by a callback on
+  the first pending fence (the filesystem dma-buf core's
+  `DmaBufObject::arm_readiness`).
 - Linux-compatible DRM devfs nodes have stable metadata shared across
   lookups. Primary and render nodes start at the conservative devtmpfs policy
   `0600 root:root`; `set_owners`/`set_perms` persist the distribution policy

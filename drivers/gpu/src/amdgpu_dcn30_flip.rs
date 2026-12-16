@@ -7,9 +7,13 @@
 //! `dcn_3_0_0_sh_mask.h` at DCN base index 2 (HUBPREQ stride 0xdc, OTG stride
 //! 0x80). Linux:
 //!
-//! - `hubp3_program_surface_flip_and_addr`: VSYNC flip type (latched at the
-//!   OTG's VUPDATE), VMID, stereo off, TMZ off, then the high address and
-//!   the low address last: writing the low half arms the flip.
+//! - `hubp3_program_surface_flip_and_addr`: the flip type (VSYNC, latched
+//!   at the OTG's VUPDATE, or immediate, taken as the HUBP next fetches),
+//!   VMID (VSYNC only), stereo off, TMZ off, then the high address and the
+//!   low address last: writing the low half arms the flip. Before it,
+//!   `commit_planes_for_stream`'s fast update sets the HUBP's
+//!   SURFACE_GSL_ENABLE to the flip type (`hubp2_set_flip_control_surface_gsl`:
+//!   "GSL has to be used for flip immediate").
 //! - `hubp2_is_flip_pending`: a flip is pending while SURFACE_FLIP_PENDING is
 //!   set or SURFACE_EARLIEST_INUSE still names another surface. Once it names
 //!   the new one, no fetch of the old surface remains outstanding.
@@ -37,6 +41,7 @@ pub(crate) const PRIMARY_SURFACE_ADDRESS: u64 = 0x060a;
 pub(crate) const PRIMARY_SURFACE_ADDRESS_HIGH: u64 = 0x060b;
 pub(crate) const SURFACE_CONTROL: u64 = 0x061a; // linux: mmHUBPREQ0_DCSURF_SURFACE_CONTROL
 pub(crate) const FLIP_CONTROL: u64 = 0x061b; // linux: mmHUBPREQ0_DCSURF_FLIP_CONTROL
+pub(crate) const FLIP_CONTROL2: u64 = 0x061c; // linux: mmHUBPREQ0_DCSURF_FLIP_CONTROL2
 pub(crate) const FLIP_INTERRUPT: u64 = 0x0620; // linux: mmHUBPREQ0_DCSURF_SURFACE_FLIP_INTERRUPT
 pub(crate) const EARLIEST_INUSE: u64 = 0x0625; // linux: mmHUBPREQ0_DCSURF_SURFACE_EARLIEST_INUSE
                                                // linux: mmHUBPREQ0_DCSURF_SURFACE_EARLIEST_INUSE_HIGH
@@ -63,6 +68,7 @@ const ADDRESS_HIGH_MASK: u32 = 0xffff;
 const TMZ: u32 = 0x0001_0001;
 const FLIP_TYPE: u32 = 1 << 1; // linux: HUBPREQ0_DCSURF_FLIP_CONTROL__SURFACE_FLIP_TYPE_MASK
 const FLIP_PENDING: u32 = 1 << 8; // linux: HUBPREQ0_DCSURF_FLIP_CONTROL__SURFACE_FLIP_PENDING_MASK
+const SURFACE_GSL_ENABLE: u32 = 1 << 8; // linux: HUBPREQ0_DCSURF_FLIP_CONTROL2__SURFACE_GSL_ENABLE_MASK
 /// SURFACE_FLIP_MODE_FOR_STEREOSYNC | SURFACE_FLIP_IN_STEREOSYNC.
 // linux: HUBPREQ0_DCSURF_FLIP_CONTROL__SURFACE_FLIP_MODE_FOR_STEREOSYNC_MASK | HUBPREQ0_DCSURF_FLIP_CONTROL__SURFACE_FLIP_IN_STEREOSYNC_MASK
 const STEREO: u32 = 0x0000_3000 | 0x0001_0000;
@@ -207,11 +213,17 @@ impl<I: Io> Engine<I> {
     /// `hubp3_program_surface_flip_and_addr` for a graphics surface with no
     /// meta and no TMZ, flipped at VSYNC (VUPDATE) rather than immediately.
     pub(crate) fn program_flip(&mut self, address: u64) -> Result<(), Error> {
+        self.program_flip_as(address, false)
+    }
+    /// [`Engine::program_flip`], flipped immediately when `immediate` (an
+    /// async commit's flip_immediate): every slice of an ODM pair the same
+    /// way, under the one OTG lock.
+    pub(crate) fn program_flip_as(&mut self, address: u64, immediate: bool) -> Result<(), Error> {
         if address == 0 || address >= 1 << ADDRESS_BITS || address % ADDRESS_ALIGN != 0 {
             return Err(Error::Invalid);
         }
         if self.odm.is_none() {
-            self.program_hubp(self.pipe, address)?;
+            self.program_hubp(self.pipe, address, immediate)?;
         } else {
             // commit_planes_for_stream's pipe_control_lock (optc1_lock): every
             // ODM slice's address latches at the same VUPDATE. The lock is
@@ -220,7 +232,7 @@ impl<I: Io> Engine<I> {
             let pipes: [Option<u8>; 2] = [Some(self.pipe), self.odm];
             let mut result = Ok(());
             for pipe in pipes.into_iter().flatten() {
-                result = result.and_then(|()| self.program_hubp(pipe, address));
+                result = result.and_then(|()| self.program_hubp(pipe, address, immediate));
             }
             result.and(self.otg_lock(false))?;
         }
@@ -237,7 +249,7 @@ impl<I: Io> Engine<I> {
         }
         let pipes: [Option<u8>; 2] = [Some(self.pipe), self.odm];
         for pipe in pipes.into_iter().flatten() {
-            self.program_hubp(pipe, address)?;
+            self.program_hubp(pipe, address, false)?;
         }
         self.requested = Some(address);
         Ok(())
@@ -253,7 +265,7 @@ impl<I: Io> Engine<I> {
             return Err(Error::Invalid);
         }
         self.otg_lock(true)?;
-        let programmed = self.program_hubp(overlay, address);
+        let programmed = self.program_hubp(overlay, address, false);
         let unlocked = self.otg_lock(false);
         programmed.and(unlocked)?;
         self.overlay_requested = Some(address);
@@ -266,7 +278,7 @@ impl<I: Io> Engine<I> {
         if address == 0 || address >= 1 << ADDRESS_BITS || address % ADDRESS_ALIGN != 0 {
             return Err(Error::Invalid);
         }
-        self.program_hubp(overlay, address)?;
+        self.program_hubp(overlay, address, false)?;
         self.overlay_requested = Some(address);
         Ok(())
     }
@@ -281,11 +293,21 @@ impl<I: Io> Engine<I> {
     pub(crate) fn pipe_control_lock(&mut self, lock: bool) -> Result<(), Error> {
         self.otg_lock(lock)
     }
-    /// One HUBP's half of [`Engine::program_flip`].
-    fn program_hubp(&mut self, pipe: u8, address: u64) -> Result<(), Error> {
+    /// One HUBP's half of [`Engine::program_flip_as`]: GSL as the flip
+    /// type (written only when it differs, so a VSYNC-only owner never
+    /// touches it), the flip type, then VMID 0 for a VSYNC flip alone (an
+    /// immediate flip leaves VMID as it is, as Linux does).
+    fn program_hubp(&mut self, pipe: u8, address: u64, immediate: bool) -> Result<(), Error> {
+        let gsl = if immediate { SURFACE_GSL_ENABLE } else { 0 };
+        let control2 = Self::hubp_of(pipe, FLIP_CONTROL2);
+        if self.read(control2)? & SURFACE_GSL_ENABLE != gsl {
+            self.update(control2, SURFACE_GSL_ENABLE, gsl)?;
+        }
         let flip = Self::hubp_of(pipe, FLIP_CONTROL);
-        self.update(flip, FLIP_TYPE, 0)?;
-        self.update(Self::hubp_of(pipe, VMID_SETTINGS_0), VMID_MASK, 0)?;
+        self.update(flip, FLIP_TYPE, if immediate { FLIP_TYPE } else { 0 })?;
+        if !immediate {
+            self.update(Self::hubp_of(pipe, VMID_SETTINGS_0), VMID_MASK, 0)?;
+        }
         self.update(flip, STEREO, 0)?;
         self.update(Self::hubp_of(pipe, SURFACE_CONTROL), TMZ, 0)?;
         let high = Self::hubp_of(pipe, PRIMARY_SURFACE_ADDRESS_HIGH);
@@ -596,6 +618,12 @@ impl Flip {
     /// Arm a VSYNC flip to `address`; `wait` observes it latch.
     pub fn program(&mut self, address: u64) -> Result<(), Error> {
         self.0.program_flip(address)
+    }
+    /// Arm an immediate flip to `address` (an async commit's
+    /// flip_immediate): taken as the HUBP next fetches, not at VUPDATE;
+    /// `pending` observes it latch as for a VSYNC flip.
+    pub fn program_immediate(&mut self, address: u64) -> Result<(), Error> {
+        self.0.program_flip_as(address, true)
     }
     /// [`Flip::program`] inside a pipe-control lock the caller holds.
     pub fn program_locked(&mut self, address: u64) -> Result<(), Error> {

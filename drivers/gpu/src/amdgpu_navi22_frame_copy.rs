@@ -75,6 +75,7 @@ impl Frame {
             damage: None,
             placement: p.placement,
             overlay: None,
+            immediate: false,
         })
     }
 }

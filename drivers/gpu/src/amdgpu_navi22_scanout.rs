@@ -473,10 +473,14 @@ impl Scanout {
     /// Program a flip to the owned back surface (`ArmedKind::Back`) or to
     /// the client framebuffer at `external` and return without waiting.
     /// The pipe is `Flipping` until [`Scanout::poll_armed`] sees the latch.
+    /// With `immediate` the HUBP takes the new address as it next fetches
+    /// (`hubp3_program_surface_flip_and_addr` with flip_immediate) instead
+    /// of at VUPDATE; the latch is observed the same way.
     pub fn arm(
         &mut self,
         kind: ArmedKind,
         external: u64,
+        immediate: bool,
         mut flush: impl FnMut() -> Result<(), Error>,
     ) -> Result<Armed, Error> {
         self.running()?;
@@ -490,7 +494,11 @@ impl Scanout {
         }
         // The producer's CPU writes must reach VRAM before the latch.
         flush()?;
-        self.flip.program(address)?;
+        if immediate {
+            self.flip.program_immediate(address)?;
+        } else {
+            self.flip.program(address)?;
+        }
         self.state = State::Flipping;
         if self.vrr.is_some() {
             if let Err(error) = self.flip.manual_trigger() {

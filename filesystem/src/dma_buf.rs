@@ -383,6 +383,8 @@ pub trait DmaBufAttachOps: Send + Sync {
 /// its dynamic attachments (the dynamic part of `dmabuf->attachments`).
 pub struct DmaBufObject {
     pub resv: DmaResv,
+    /// `dmabuf->poll` and its fence callbacks.
+    poll: Arc<DmaBufPoll>,
     name: IrqSafeSpinLock<Option<Vec<u8>>>,
     /// Dynamic importers, held weakly: the importer's attachment owns its
     /// ops and detaches them when it drops.
@@ -393,8 +395,77 @@ impl Default for DmaBufObject {
     fn default() -> Self {
         Self {
             resv: DmaResv::new(),
+            poll: Arc::new(DmaBufPoll::default()),
             name: IrqSafeSpinLock::new(None),
             importers: IrqSafeSpinLock::new(Vec::new()),
+        }
+    }
+}
+
+/// How often a fence callback looks at a pending fence again. A fence with
+/// a completion hint (its interrupt) wakes it sooner; for one without, this
+/// is the only wake.
+const FENCE_RECHECK_NS: u64 = 1_000_000;
+
+/// `dmabuf->poll` with its two fence callbacks, `cb_in` and `cb_out`
+/// (`struct dma_buf_poll_cb_t`).
+#[derive(Debug, Default)]
+struct DmaBufPoll {
+    /// The wait queue `dma_buf_poll` waits on.
+    wait: narf_lib::readiness::WaitQueue,
+    /// `cb_in.active | cb_out.active`: the events a callback in flight
+    /// will wake.
+    active: core::sync::atomic::AtomicU32,
+}
+
+impl DmaBufPoll {
+    /// `dma_buf_poll_add_cb` for `event` on `fence`, unless that event's
+    /// callback is already in flight ("Check that callback isn't busy").
+    fn add_cb(self: &Arc<Self>, event: u32, fence: Arc<dyn DrmFence>) {
+        use core::sync::atomic::Ordering;
+        if self.active.fetch_or(event, Ordering::AcqRel) & event != 0 {
+            return;
+        }
+        narf_scheduler::spawn(Self::fence_cb(Arc::downgrade(self), event, fence));
+    }
+
+    /// `dma_fence_add_callback(fence, .., dma_buf_poll_cb)`: once `fence`
+    /// signals, `dma_buf_poll_cb` wakes the `event` waiters and clears the
+    /// callback's `active` for the next poll. Linux holds the dma-buf file
+    /// until then; this lets go when the buffer goes.
+    async fn fence_cb(poll: Weak<Self>, event: u32, fence: Arc<dyn DrmFence>) {
+        use core::future::Future;
+        use core::sync::atomic::Ordering;
+        while !fence.is_signalled() {
+            if poll.strong_count() == 0 {
+                return;
+            }
+            let deadline = narf_time::monotonic_ns().saturating_add(FENCE_RECHECK_NS);
+            let mut hint = fence.clone().completion_hint(deadline);
+            let mut timer = core::pin::pin!(narf_time::SleepUntil::new(
+                narf_time::Deadline::after_ns(FENCE_RECHECK_NS).as_instant()
+            ));
+            let hinted = core::future::poll_fn(|cx| {
+                if hint
+                    .as_mut()
+                    .is_some_and(|f| f.as_mut().poll(cx).is_ready())
+                {
+                    return core::task::Poll::Ready(true);
+                }
+                timer.as_mut().poll(cx).map(|()| false)
+            })
+            .await;
+            // A hint can end without the fence signalled (an error, a lost
+            // device): wait out the recheck before looking again.
+            if hinted && !fence.is_signalled() {
+                timer.as_mut().await;
+            }
+        }
+        if let Some(poll) = poll.upgrade() {
+            // Cleared first: a poller the wake runs at once may add the
+            // next callback.
+            poll.active.fetch_and(!event, Ordering::AcqRel);
+            poll.wait.wake(event);
         }
     }
 }
@@ -412,6 +483,60 @@ impl core::fmt::Debug for DmaBufObject {
 impl DmaBufObject {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Linux `dma_buf_poll`'s mask: `POLL_IN` once no fence a read must wait
+    /// for is pending (`dma_resv_usage_rw(false)`: the writers), `POLL_OUT`
+    /// once none a write must wait for is (`dma_resv_usage_rw(true)`: every
+    /// reader and writer). For each that is not ready, a callback on the
+    /// first pending fence wakes the pollers when it signals
+    /// (`dma_buf_poll_add_cb`); they then look again, and wait on the next
+    /// pending fence if there is one.
+    pub fn poll_readiness(&self) -> u32 {
+        let mut mask = 0;
+        for (write, event) in [(true, crate::POLL_OUT), (false, crate::POLL_IN)] {
+            match self
+                .resv
+                .fences(dma_resv_usage_rw(write))
+                .into_iter()
+                .next()
+            {
+                None => mask |= event,
+                Some(fence) => self.poll.add_cb(event, fence),
+            }
+        }
+        mask
+    }
+
+    /// `poll_wait(file, &dmabuf->poll, poll)` then [`Self::poll_readiness`],
+    /// for a one-shot `poll(2)` waiter (`FileOps::arm_readiness`).
+    pub fn arm_readiness(
+        &self,
+        id: u64,
+        interest: u32,
+        waker: &core::task::Waker,
+    ) -> core::task::Poll<u32> {
+        self.poll
+            .wait
+            .arm(id, interest, waker, || self.poll_readiness())
+    }
+
+    /// The same for an epoll registration, which stays on `dmabuf->poll`
+    /// until disarmed (`FileOps::arm_readiness_persistent`).
+    pub fn arm_readiness_persistent(
+        &self,
+        id: u64,
+        interest: u32,
+        waker: &core::task::Waker,
+    ) -> u32 {
+        self.poll
+            .wait
+            .arm_persistent(id, interest, waker, || self.poll_readiness())
+    }
+
+    /// Take waiter `id` off `dmabuf->poll`.
+    pub fn disarm_readiness(&self, id: u64) {
+        self.poll.wait.disarm(id);
     }
 
     /// The `DMA_BUF_SET_NAME` name (without its NUL), if one was set.
@@ -514,9 +639,9 @@ pub fn dma_buf_ioctl(
             // user task parks and re-executes this ioctl (everything above is
             // validation only, so re-execution is idempotent), and a signal
             // over the parked ioctl restarts it under SA_RESTART or completes
-            // it with -EINTR, exactly as -ERESTARTSYS does. Fence completion
-            // has no task waker, so the park re-polls every millisecond (the
-            // same policy as a sync_file's device-fence `poll_deadline`).
+            // it with -EINTR, exactly as -ERESTARTSYS does. The park wakes
+            // on the fence's completion hint, and re-polls every millisecond
+            // for a fence without one (as a dma-buf poll's fence callback).
             for fence in obj.resv.fences(dma_resv_usage_rw(write)) {
                 if fence.is_signalled() {
                     continue;
@@ -604,4 +729,174 @@ pub fn dma_buf_ioctl(
         }
         _ => neg(ENOTTY),
     }
+}
+
+#[cfg(feature = "kernel-test")]
+mod poll_tests {
+    //! Linux `dma_buf_poll`: the mask, and the fence callbacks that wake its
+    //! pollers (drivers/dma-buf/dma-buf.c). Every assertion is on the
+    //! pollers' counting waker, never on time.
+    use super::*;
+    use crate::{POLL_IN, POLL_OUT};
+    use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    use narf_kernel_test::{kernel_test_in, TestResult};
+
+    const POLLER: u64 = 0xDB_F011;
+
+    #[derive(Default)]
+    struct WakeCount(AtomicUsize);
+    impl alloc::task::Wake for WakeCount {
+        fn wake(self: Arc<Self>) {
+            self.0.fetch_add(1, Ordering::SeqCst);
+        }
+        fn wake_by_ref(self: &Arc<Self>) {
+            self.0.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+
+    fn counting_waker() -> (Arc<WakeCount>, core::task::Waker) {
+        let count = Arc::new(WakeCount::default());
+        (count.clone(), core::task::Waker::from(count))
+    }
+
+    /// A device fence whose completion hint is its interrupt.
+    struct Fence {
+        done: AtomicBool,
+        irq: narf_lib::readiness::Readiness,
+    }
+    impl Fence {
+        fn pending() -> Arc<Self> {
+            Arc::new(Self {
+                done: AtomicBool::new(false),
+                irq: narf_lib::readiness::Readiness::new(0),
+            })
+        }
+    }
+    impl DrmFence for Fence {
+        fn is_signalled(&self) -> bool {
+            self.done.load(Ordering::Acquire)
+        }
+        fn wait(&self, _: u64) -> bool {
+            self.is_signalled()
+        }
+        fn completion_hint(self: Arc<Self>, _deadline_ns: u64) -> Option<FsFuture<'static, bool>> {
+            Some(alloc::boxed::Box::pin(core::future::poll_fn(move |cx| {
+                self.irq
+                    .arm(POLLER + 1, POLL_IN, cx.waker())
+                    .map(|_| Ok(true))
+            })))
+        }
+    }
+
+    /// Signal `fence` from another task, as its interrupt does, then run
+    /// executor rounds and due timers until `done`.
+    fn signal_from_task(fence: &Arc<Fence>, mut done: impl FnMut() -> bool) -> bool {
+        let fence = fence.clone();
+        narf_scheduler::spawn(async move {
+            fence.done.store(true, Ordering::Release);
+            fence.irq.set(POLL_IN, 0);
+        });
+        narf_scheduler::responsive_spin_until(
+            || {
+                narf_scheduler::poll_one_round_nested();
+                let _ = narf_time::hrtimer::hrtimer_run_softirq();
+                done()
+            },
+            narf_time::Deadline::after_ns(1_000_000_000),
+        )
+    }
+
+    /// `dma_buf_poll`'s mask: `EPOLLIN` waits only for writers, `EPOLLOUT`
+    /// for readers and writers alike.
+    fn dma_buf_poll_mask_follows_the_reservation() -> TestResult {
+        let buffer = DmaBufObject::new();
+        if buffer.poll_readiness() != POLL_IN | POLL_OUT {
+            return TestResult::Fail("idle buffer not readable and writable");
+        }
+        let reader = Fence::pending();
+        buffer.resv.add_fence(reader.clone(), DmaResvUsage::Read);
+        if buffer.poll_readiness() != POLL_IN {
+            return TestResult::Fail("pending reader did not hold back writes only");
+        }
+        let writer = Fence::pending();
+        buffer.resv.add_fence(writer.clone(), DmaResvUsage::Write);
+        if buffer.poll_readiness() != 0 {
+            return TestResult::Fail("pending writer did not hold back reads");
+        }
+        reader.done.store(true, Ordering::Release);
+        writer.done.store(true, Ordering::Release);
+        if buffer.poll_readiness() != POLL_IN | POLL_OUT {
+            return TestResult::Fail("signalled fences still hold the buffer back");
+        }
+        TestResult::Pass
+    }
+    kernel_test_in!(
+        "filesystem/dma_buf",
+        dma_buf_poll_mask_follows_the_reservation
+    );
+
+    /// `poll(2)` on a dma-buf with a pending writer parks on `dmabuf->poll`,
+    /// and the writer's fence signalling in another task wakes it through
+    /// the fence callback (`dma_buf_poll_cb`).
+    fn dma_buf_poll_wakes_when_another_task_signals_the_fence() -> TestResult {
+        let buffer = DmaBufObject::new();
+        let writer = Fence::pending();
+        buffer.resv.add_fence(writer.clone(), DmaResvUsage::Write);
+        let (count, waker) = counting_waker();
+        if buffer.arm_readiness(POLLER, POLL_IN, &waker).is_ready() {
+            buffer.disarm_readiness(POLLER);
+            return TestResult::Fail("buffer readable while its writer is pending");
+        }
+        let woke = signal_from_task(&writer, || count.0.load(Ordering::SeqCst) != 0);
+        buffer.disarm_readiness(POLLER);
+        if !woke {
+            return TestResult::Fail("fence signal did not wake the poller");
+        }
+        if buffer.poll_readiness() & POLL_IN == 0 {
+            return TestResult::Fail("woken poller finds the buffer unreadable");
+        }
+        TestResult::Pass
+    }
+    kernel_test_in!(
+        "filesystem/dma_buf",
+        dma_buf_poll_wakes_when_another_task_signals_the_fence
+    );
+
+    /// An epoll registration stays on `dmabuf->poll`: a later fence, seen
+    /// when epoll looks at the level again, gets its own callback, whose
+    /// signal wakes the same registration.
+    fn dma_buf_epoll_registration_wakes_for_each_fence() -> TestResult {
+        let buffer = DmaBufObject::new();
+        let first = Fence::pending();
+        buffer.resv.add_fence(first.clone(), DmaResvUsage::Read);
+        let (count, waker) = counting_waker();
+        if buffer.arm_readiness_persistent(POLLER, POLL_OUT, &waker) != 0 {
+            buffer.disarm_readiness(POLLER);
+            return TestResult::Fail("buffer writable while a reader is pending");
+        }
+        let result = (|| {
+            if !signal_from_task(&first, || count.0.load(Ordering::SeqCst) != 0) {
+                return TestResult::Fail("first fence did not wake the registration");
+            }
+            let woken = count.0.load(Ordering::SeqCst);
+            let second = Fence::pending();
+            buffer.resv.add_fence(second.clone(), DmaResvUsage::Write);
+            if buffer.poll_readiness() & POLL_OUT != 0 {
+                return TestResult::Fail("buffer writable while a writer is pending");
+            }
+            if !signal_from_task(&second, || count.0.load(Ordering::SeqCst) > woken) {
+                return TestResult::Fail("second fence did not wake the registration");
+            }
+            if buffer.poll_readiness() & POLL_OUT == 0 {
+                return TestResult::Fail("woken registration finds the buffer unwritable");
+            }
+            TestResult::Pass
+        })();
+        buffer.disarm_readiness(POLLER);
+        result
+    }
+    kernel_test_in!(
+        "filesystem/dma_buf",
+        dma_buf_epoll_registration_wakes_for_each_fence
+    );
 }

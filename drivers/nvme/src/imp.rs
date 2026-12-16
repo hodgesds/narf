@@ -1,6 +1,11 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 // SPDX-FileCopyrightText: NARF contributors
 // Linux kernel credits: see LICENSES.md.
+//
+// Interrupt vector setup follows Linux drivers/nvme/host/pci.c
+// (nvme_pci_enable, nvme_setup_irqs, nvme_calc_irq_sets,
+// nvme_setup_io_queues) and drivers/pci/msi/api.c
+// (pci_alloc_irq_vectors_affinity), at ~/git/linux ecd997b0189a.
 
 //! narf-drivers-nvme — NVMe host driver.
 //!
@@ -61,6 +66,10 @@ use narf_block::{
 };
 use narf_bus::{enable_msix, map_bar, BusDevice, BusDeviceCap, MmioRegion, MsixTable};
 use narf_capabilities::{Cap, Write};
+use narf_interrupts::affinity::IrqAffinityDesc;
+use narf_interrupts::group_cpus::{
+    irq_calc_affinity_vectors, irq_create_affinity_masks, IrqAffinity,
+};
 use narf_io::{alloc_coherent, DmaBuffer};
 use narf_lib::id::DomainId;
 use narf_memory::{PhysAddr, PAGE_SIZE};
@@ -260,36 +269,72 @@ fn nvme_admin_irq() {}
 #[doc(hidden)]
 pub static FAIL_IDENTIFY_FOR_TEST: AtomicBool = AtomicBool::new(false);
 
-/// Test hook: the next N MSI-X entry programmings by
+/// Test hook: the next N MSI-X entry activations by
 /// [`Controller::bring_up`] (admin entry 0) / [`Controller::create_io_queue`]
-/// (I/O entry 1) fail, as `MsixTable::program_vector` does when the table
+/// (I/O entry 1) fail, as `MsixTable::activate_vector` does when the table
 /// BAR cannot be mapped. Only the in-kernel smokes set it.
 #[doc(hidden)]
 pub static FAIL_MSIX_PROGRAM_FOR_TEST: AtomicU32 = AtomicU32::new(0);
 
-/// The APIC ID this driver's MSI-X entries are steered to.
+/// Linux `write_queues` (module parameter, default 0). NARF has neither it
+/// nor `poll_queues`: every I/O queue is a default-map queue with its own
+/// interrupt.
+const NR_WRITE_QUEUES: u32 = 0;
+
+/// `enum hctx_type`: the blk-mq maps whose sizes [`nvme_calc_irq_sets`]
+/// sets.
+const HCTX_TYPE_DEFAULT: usize = 0;
+const HCTX_TYPE_READ: usize = 1;
+
+/// `nvme_calc_irq_sets(affd, nrirqs)` for a controller with
+/// `nr_write_queues` write queues: split the `nrirqs` I/O vectors (the
+/// core already reserved the admin one, a pre-vector) into the default
+/// (write) set and the read set.
 ///
-/// Every entry targets one CPU, as before: completions are consumed by
-/// whichever CPU is waiting (the vector's global `fire_count`), so the
-/// target only has to be a CPU that exists and takes interrupts. That CPU
-/// is logical CPU 0 (the boot CPU), resolved to its real APIC ID through
-/// `narf_interrupts::apic_id_of_cpu` (as `drivers/net/igc` does) instead of
-/// the literal 0 the entries used to carry: on a machine whose boot CPU
-/// has APIC ID 0 the destination is unchanged, and on one where it does
-/// not — where a literal 0 addressed another CPU or none, and every
-/// interrupt was lost — the entries go to the boot CPU. 0 when the
-/// topology is not known (no MADT), as before.
-fn msix_target_apic_id() -> u32 {
-    #[cfg(target_arch = "x86_64")]
-    {
-        narf_interrupts::apic_id_of_cpu(0).unwrap_or(0)
+/// If there is no interrupt for queues the default set is one (the core
+/// ignores the set size then); with one interrupt or no write queues, one
+/// combined set; with write queues, at least one read queue is left.
+pub(crate) fn nvme_calc_irq_sets_for(nr_write_queues: u32, affd: &mut IrqAffinity, nrirqs: u32) {
+    let (nrirqs, nr_read_queues) = if nrirqs == 0 {
+        (1, 0)
+    } else if nrirqs == 1 || nr_write_queues == 0 {
+        (nrirqs, 0)
+    } else if nr_write_queues >= nrirqs {
+        (nrirqs, 1)
+    } else {
+        (nrirqs, nrirqs - nr_write_queues)
+    };
+    affd.set_size[HCTX_TYPE_DEFAULT] = nrirqs - nr_read_queues;
+    affd.set_size[HCTX_TYPE_READ] = nr_read_queues;
+    affd.nr_sets = if nr_read_queues != 0 { 2 } else { 1 };
+}
+
+/// `nvme_calc_irq_sets`, the `calc_sets` callback, with this host's
+/// [`NR_WRITE_QUEUES`].
+fn nvme_calc_irq_sets(affd: &mut IrqAffinity, nrirqs: u32) {
+    nvme_calc_irq_sets_for(NR_WRITE_QUEUES, affd, nrirqs);
+}
+
+/// `nvme_setup_irqs`'s `struct irq_affinity`: vector 0, the admin queue's,
+/// is a pre-vector (`irq_default_affinity`, unmanaged); the I/O queues'
+/// vectors after it are spread over the CPUs in the sets
+/// [`nvme_calc_irq_sets`] makes, and managed.
+pub(crate) fn nvme_irq_affinity() -> IrqAffinity {
+    IrqAffinity {
+        pre_vectors: 1,
+        calc_sets: Some(nvme_calc_irq_sets),
+        ..IrqAffinity::default()
     }
-    // No APIC: the argument is the ITS DeviceID, which this driver has
-    // always passed as 0.
-    #[cfg(not(target_arch = "x86_64"))]
-    {
-        0
-    }
+}
+
+/// The affinity descriptors of a controller's `nvecs` vectors, admin
+/// first: `pci_alloc_irq_vectors_affinity(pdev, 1, nvecs,
+/// PCI_IRQ_ALL_TYPES | PCI_IRQ_AFFINITY, &affd)` → `msix_capability_init`
+/// → `irq_create_affinity_masks(nvecs, &affd)` with [`nvme_irq_affinity`].
+/// `None` when nothing is spread (one vector, shared by the admin and the
+/// I/O queue): every vector then takes `irq_default_affinity`, unmanaged.
+fn nvme_irq_masks(nvecs: u32) -> Option<Vec<IrqAffinityDesc>> {
+    irq_create_affinity_masks(nvecs, &mut nvme_irq_affinity())
 }
 
 #[non_exhaustive]
@@ -544,14 +589,18 @@ pub struct Controller {
     /// Set after `create_io_queue*` completes. One entry per granted
     /// I/O queue pair (qid = index+1). `io_queues[0]` is qid=1, the
     /// first I/O queue. Dispatch picks the submitting CPU's queue
-    /// (`pick_queue`). Each queue carries its own tag space, locks and
-    /// completion handling ([`mq::IoQueue`]); the `Arc` is shared with
-    /// every request in flight on it, so a queue torn down under a
-    /// request stays valid memory until the request has seen its reset.
+    /// (`pick_queue`, through `io_queue_map`). Each queue carries its own
+    /// tag space, locks and completion handling ([`mq::IoQueue`]); the
+    /// `Arc` is shared with every request in flight on it, so a queue
+    /// torn down under a request stays valid memory until the request has
+    /// seen its reset.
     ///
     /// NVMe Base Spec 2.0c §3.3 / §4.1.4: qid=0 is admin; I/O queues
     /// use qid >= 1.
     io_queues: Vec<Arc<IoQueue>>,
+    /// CPU → `io_queues` index (Linux `nvme_pci_map_queues`), built with
+    /// the queues by the `create_io_queue*` paths.
+    io_queue_map: req::QueueMap,
     /// One IDT vector per I/O CQ. `io_irq_vectors[i]` is the vector
     /// MSI-X table entry `i` delivers to for completions on
     /// `io_queues[i]`. Empty for the polled-completion path
@@ -1158,6 +1207,7 @@ impl Controller {
             device: None,
             admin: None,
             io_queues: Vec::new(),
+            io_queue_map: req::QueueMap::new(),
             io_path: None,
             io_path_dirty: false,
             io_irq_vectors: Vec::new(),
@@ -1314,6 +1364,7 @@ impl Controller {
         }
         self.io_path = Some(Arc::new(req::IoPath {
             queues: self.io_queues.clone(),
+            queue_map: self.io_queue_map.clone(),
             namespaces: self.namespaces.clone(),
             primary_nsid: self.primary_nsid,
             max_transfer: self.max_transfer,
@@ -1830,11 +1881,16 @@ impl Controller {
         self.msix = narf_bus::msix::enable_msix(cap, device).ok();
         if let Some(table) = self.msix.as_mut() {
             if let Ok(v) = narf_interrupts::vector::alloc() {
-                // Program MSI-X slot 0 for the admin queue, steered to
-                // `msix_target_apic_id`, then set the table's global
-                // enable. Either step can fail (the table BAR does not
-                // map, a config write is refused); an entry that was not
-                // written must not be advertised as this queue's vector.
+                // Activate MSI-X slot 0 for the admin queue, then set the
+                // table's global enable. Linux `nvme_pci_enable` →
+                // `pci_alloc_irq_vectors(pdev, 1, 1, flags)`: no
+                // `PCI_IRQ_AFFINITY`, so the vector is unmanaged and the
+                // interrupt core places it (`irq_default_affinity`); it
+                // keeps that placement as `nvme_setup_irqs`' pre-vector
+                // once the I/O queues are set up. Either step can fail
+                // (the table BAR does not map, a config write is
+                // refused); an entry that was not written must not be
+                // advertised as this queue's vector.
                 let injected = take_test_fault(&FAIL_MSIX_PROGRAM_FOR_TEST);
                 // SAFETY: `table` was just obtained from `enable_msix(cap,
                 // device)` for this device, so we hold its BAR exclusively
@@ -1845,8 +1901,7 @@ impl Controller {
                 // entry is fully programmed (PCIe-recommended order).
                 let programmed = !injected
                     && unsafe {
-                        table.program_vector(0, msix_target_apic_id(), v).is_ok()
-                            && table.enable().is_ok()
+                        table.activate_vector(0, v, None).is_ok() && table.enable().is_ok()
                     };
                 if programmed {
                     self.irq_vector = Some(v);
@@ -2151,8 +2206,13 @@ impl Controller {
                     ien = 1;
                 }
             } else if let Ok(v) = narf_interrupts::vector::alloc() {
-                // Use MSI-X slot 1 for the first I/O queue.
+                // Use MSI-X slot 1 for the first I/O queue, placed as
+                // Linux `nvme_setup_irqs` places one I/O queue's vector
+                // (two vectors, admin pre-vector + one managed vector
+                // spread over every CPU).
                 let injected = take_test_fault(&FAIL_MSIX_PROGRAM_FOR_TEST);
+                let masks = nvme_irq_masks(2);
+                let desc = masks.as_ref().and_then(|m| m.get(1));
                 // SAFETY: `table` is this device's MSI-X table from
                 // `enable_msix`, held exclusively here via the `&mut` borrow
                 // of `self.msix` (no concurrent writer). `v` came from
@@ -2164,8 +2224,7 @@ impl Controller {
                 // disabled table would never interrupt.
                 let programmed = !injected
                     && unsafe {
-                        table.program_vector(1, msix_target_apic_id(), v).is_ok()
-                            && table.enable().is_ok()
+                        table.activate_vector(1, v, desc).is_ok() && table.enable().is_ok()
                     };
                 if programmed {
                     iv = 1;
@@ -2252,6 +2311,10 @@ impl Controller {
         let q = IoQueue::new(IO_QID, depth, sq_buf, cq_buf, bar, db_stride, irq_vec);
         q.install_isr();
         self.io_queues.push(q);
+        // Its own vector makes two (`dev->num_vecs`); otherwise the queue
+        // shares the admin vector or is polled.
+        let num_vecs = if irq_vec.is_some() { 2 } else { 1 };
+        self.io_queue_map = req::nvme_pci_map_queues(&[irq_vec], num_vecs);
         self.io_path_dirty = true;
         if !self.io_queue_mode.starts_with("polled") {
             self.io_queue_mode = if irq_vec.is_some() {
@@ -2460,8 +2523,10 @@ impl Controller {
     ///   2. Compute `granted = min(requested, nsqa, ncqa, MQES+1,
     ///      NVME_MAX_IO_QUEUE_PAIRS)`.
     ///   3. For each queue index `i` in `0..granted`:
-    ///        - Allocate an MSI-X vector + IDT vector; program
-    ///          MSI-X table entry `io_base+i` to deliver to the BSP
+    ///        - Allocate an MSI-X vector + IDT vector; activate
+    ///          MSI-X table entry `io_base+i` with the managed
+    ///          affinity Linux `nvme_setup_irqs` gives it (the
+    ///          interrupt core picks the CPU)
     ///          (`io_base` is 1 when the table has room, so entry 0
     ///          stays the admin queue's — Linux `nvme_create_cq`:
     ///          `vector = num_vecs == 1 ? 0 : qid` — and 0 on a
@@ -2480,8 +2545,9 @@ impl Controller {
     ///   4. Flip the global MSI-X enable bit.
     ///   5. Stash each `Queue` in `io_queues`, each vector in
     ///      `io_irq_vectors`. `io_queues[0]` is qid=1; the
-    ///      submission paths pick a queue via round-robin
-    ///      (`pick_queue`).
+    ///      submission paths pick the submitting CPU's queue
+    ///      (`pick_queue`) from the map `nvme_pci_map_queues`
+    ///      builds from the vectors' affinity.
     ///
     /// Error contract for the probe fallback
     /// ([`Self::create_io_queues_preferred`]): `NvmeError::Msix`
@@ -2567,6 +2633,18 @@ impl Controller {
             self.msix = Some(msix);
             return Err(NvmeError::Msix);
         }
+        // `pci_alloc_irq_vectors_affinity(pdev, 1, irq_queues, ..,
+        // &affd)` → `__pci_enable_msix_range`: the count, clamped to the
+        // table above, goes through `irq_calc_affinity_vectors` (which,
+        // with `calc_sets`, keeps them all); `nvme_setup_io_queues` then
+        // runs `max(result - 1, 1)` I/O queues.
+        let nvec = irq_calc_affinity_vectors(1, u32::from(io_base + granted), &nvme_irq_affinity());
+        if nvec < 1 {
+            self.io_queue_mode = "polled (no MSI-X vector for the I/O queues)";
+            self.msix = Some(msix);
+            return Err(NvmeError::Msix);
+        }
+        let granted = granted.min((nvec - 1).max(1) as u16);
         if msix.alloc_block(granted + io_base).is_err() {
             self.io_queue_mode = "polled (MSI-X table entries already allocated)";
             self.msix = Some(msix);
@@ -2584,7 +2662,7 @@ impl Controller {
             }
         };
 
-        // Program all MSI-X table entries up-front + flip the
+        // Activate all MSI-X table entries up-front + flip the
         // global enable bit BEFORE issuing Create I/O CQ. QEMU's
         // NVMe emulation latches the MSI-X-enabled state at
         // Create-IO-CQ time on some code paths — programming after
@@ -2599,7 +2677,6 @@ impl Controller {
         // `nvme_setup_io_queues` creates that many): run out after at
         // least one and that is the queue count.
         let mut granted = granted;
-        let target_apic = msix_target_apic_id();
         for i in 0..granted {
             let v = match narf_interrupts::vector::alloc() {
                 Ok(v) => v,
@@ -2613,20 +2690,32 @@ impl Controller {
                     return Err(NvmeError::Msix);
                 }
             };
+            vectors.push(v);
+        }
+        // The placement of the `io_base + granted` vectors the device now
+        // has (Linux `nvme_setup_irqs`, built for the final count as a
+        // retried `__pci_enable_msix_range` rebuilds it): the admin
+        // vector is the pre-vector, entry `io_base + i` takes descriptor
+        // `io_base + i` — managed, spread by `nvme_calc_irq_sets`. One
+        // shared vector (`io_base == 0`) spreads nothing.
+        let num_vecs = io_base + granted;
+        let masks = nvme_irq_masks(u32::from(num_vecs));
+        let activated = vectors.iter().enumerate().all(|(i, &v)| {
+            let entry = io_base + i as u16;
+            let desc = masks.as_ref().and_then(|m| m.get(usize::from(entry)));
             // SAFETY: caller holds the BusDeviceCap; we own the
             // MSI-X table exclusively (no concurrent writer); the
             // table-slot index was alloc_block'd above.
             // SAFETY: Valid MMIO bounds or trusted driver environment
-            if unsafe { msix.program_vector(io_base + i, target_apic, v) }.is_err() {
+            unsafe { msix.activate_vector(entry, v, desc) }.is_ok()
+        });
+        if !activated {
+            for v in vectors {
                 let _ = narf_interrupts::vector::free(v);
-                for v in vectors {
-                    let _ = narf_interrupts::vector::free(v);
-                }
-                self.io_queue_mode = "polled (MSI-X table entry could not be programmed)";
-                self.msix = Some(msix);
-                return Err(NvmeError::Msix);
             }
-            vectors.push(v);
+            self.io_queue_mode = "polled (MSI-X table entry could not be programmed)";
+            self.msix = Some(msix);
+            return Err(NvmeError::Msix);
         }
         // ── 4. Flip the global MSI-X enable bit ──────────────
         // SAFETY: `msix` is this device's MSI-X table from `enable_msix`,
@@ -2648,7 +2737,7 @@ impl Controller {
             let v = vectors[i as usize];
             match self.create_one_msix_queue(qid, io_base + i, admin_stride, v) {
                 Ok(q) => {
-                    q.set_irq_route(io_base + i, target_apic);
+                    q.set_irq_route(io_base + i);
                     // The queue's handler goes in before the CQ can
                     // interrupt (the first completion is the first
                     // I/O's, after this returns).
@@ -2679,6 +2768,10 @@ impl Controller {
         }
 
         // ── 5. Publish ────────────────────────────────────────
+        // The CPU → queue map, once per queue setup (Linux
+        // `blk_mq_update_nr_hw_queues` → `nvme_pci_map_queues`).
+        let io_vectors: Vec<Option<u8>> = vectors.iter().copied().map(Some).collect();
+        self.io_queue_map = req::nvme_pci_map_queues(&io_vectors, usize::from(num_vecs));
         self.msix = Some(msix);
         self.irq_vector = vectors.first().copied();
         self.io_irq_vectors = vectors;
@@ -2717,9 +2810,10 @@ impl Controller {
 
     /// The boot-log half of the completion-path self-diagnosis: how many
     /// I/O queues exist, how they complete, and — for MSI-X queues — each
-    /// queue's IDT vector, MSI-X table entry and target APIC ID. Read with
-    /// the counters in `/proc/narf/nvme_queues` after some I/O, one boot
-    /// tells whether completions arrive by interrupt at all.
+    /// queue's IDT vector, MSI-X table entry and the CPU the interrupt
+    /// core delivers it to. Read with the counters in
+    /// `/proc/narf/nvme_queues` after some I/O, one boot tells whether
+    /// completions arrive by interrupt at all.
     pub fn log_io_queue_routes(&self) {
         use core::fmt::Write as _;
         let mut w = narf_console::Writer;
@@ -2734,9 +2828,9 @@ impl Controller {
         );
         for q in &self.io_queues {
             let s = q.stats();
-            match (s.vector, s.msix_entry, s.target_apic) {
-                (Some(v), Some(e), Some(a)) => {
-                    let _ = write!(w, " q{} vec {v} msix {e} apic {a};", s.qid);
+            match (s.vector, s.msix_entry, s.cpu) {
+                (Some(v), Some(e), Some(c)) => {
+                    let _ = write!(w, " q{} vec {v} msix {e} cpu {c};", s.qid);
                 }
                 (Some(v), _, _) => {
                     let _ = write!(w, " q{} vec {v};", s.qid);
@@ -3492,12 +3586,17 @@ impl Controller {
         &self.io_irq_vectors
     }
 
-    /// The I/O queue this CPU submits on (Linux maps each CPU to one
-    /// hardware queue; with fewer queues than CPUs they are shared
-    /// modulo). `None` before any I/O queue exists.
+    /// The I/O queue this CPU submits on (Linux `blk_mq_map_queue`
+    /// through the map `nvme_pci_map_queues` built). `None` before any
+    /// I/O queue exists.
     #[inline]
     fn pick_queue(&self) -> Option<Arc<IoQueue>> {
-        req::pick_queue(&self.io_queues).cloned()
+        req::pick_queue(&self.io_queues, &self.io_queue_map).cloned()
+    }
+
+    /// The `io_queues` index CPU `cpu` submits on.
+    pub(crate) fn io_queue_of_cpu(&self, cpu: usize) -> usize {
+        self.io_queue_map.queue_of(cpu)
     }
 
     /// The I/O queues, for the queued data path and the smokes.
@@ -5761,7 +5860,7 @@ impl narf_filesystem::procfs::ProcFile for NvmeQueuesProc {
         let mut s = alloc::string::String::new();
         let _ = writeln!(
             s,
-            "# ctrl qid depth vector msix_entry target_apic posted in_flight isr_runs \
+            "# ctrl qid depth vector msix_entry cpu posted in_flight isr_runs \
              reaped_isr reaped_poll irq_missed slow_pickups pickup_max_us strays mode"
         );
         let n = CONTROLLERS.lock().len() as u32;
@@ -5776,7 +5875,7 @@ impl narf_filesystem::procfs::ProcFile for NvmeQueuesProc {
                         st.depth,
                         st.vector.map_or(-1, i32::from),
                         st.msix_entry.map_or(-1, i32::from),
-                        st.target_apic.map_or(-1i64, i64::from),
+                        st.cpu.map_or(-1i64, |c| c as i64),
                         st.posted,
                         st.in_flight,
                         st.isr_runs,

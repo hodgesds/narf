@@ -24,7 +24,9 @@ pub(super) fn queue_count(cpus: u16, queues: u16, limit: u16) -> Result<u16, I40
     Ok(1 << (15 - max.leading_zeros()))
 }
 
-/// Prefer different online CPUs; tolerate sparse IDs and later CPU offlining.
+/// `cpumask_local_spread(queue, NUMA_NO_NODE)` (lib/cpumask.c): the
+/// `queue % num_online_cpus()`-th online CPU, as `i40e_vsi_request_irq_msix`
+/// hints each queue vector; tolerates sparse IDs and later CPU offlining.
 pub(super) fn queue_cpu(queue: usize) -> u32 {
     let online = narf_scheduler::online_cpu_set().mask();
     let count = online.count();

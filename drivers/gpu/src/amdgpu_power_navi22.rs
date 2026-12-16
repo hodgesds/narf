@@ -36,10 +36,15 @@ const BOARD_RESERVED: usize = 1592; // linux: offsetof(PPTable_t, BoardReserved)
 // until DCN owns their constraints. No deep sleep, BACO, hub gating or GFXOFF.
 // RSMU_SMN_CG (44) and DF_CSTATE (45) are in every
 // sienna_cichlid_init_allowed_features mask; with PMFW-centralized C-state
-// management (MP0 11.0.11) PMFW owns the DF C-states.
-// linux: (1ULL << FEATURE_DPM_PREFETCHER_BIT) | (1ULL << FEATURE_DPM_GFXCLK_BIT) | (1ULL << FEATURE_PPT_BIT) | (1ULL << FEATURE_TDC_BIT) | (1ULL << FEATURE_VR0HOT_BIT) | (1ULL << FEATURE_FW_CTF_BIT) | (1ULL << FEATURE_FAN_CONTROL_BIT) | (1ULL << FEATURE_THERMAL_BIT) | (1ULL << FEATURE_GFX_SS_BIT) | (1ULL << FEATURE_OUT_OF_BAND_MONITOR_BIT) | (1ULL << FEATURE_APCC_DFLL_BIT) | (1ULL << FEATURE_RSMU_SMN_CG_BIT) | (1ULL << FEATURE_DF_CSTATE_BIT)
+// management (MP0 11.0.11) PMFW owns the DF C-states. DPM_GFX_GPO (2) comes
+// with DPM_GFXCLK as in Linux (PP_SCLK_DPM_MASK), and DPM_MP0CLK (6) is
+// unconditional there. FW_DSTATE (19), also unconditional in Linux, stays
+// out with the other idle power-down states (deep sleep, ULV, GFXOFF, BACO).
+// linux: (1ULL << FEATURE_DPM_PREFETCHER_BIT) | (1ULL << FEATURE_DPM_GFXCLK_BIT) | (1ULL << FEATURE_DPM_GFX_GPO_BIT) | (1ULL << FEATURE_DPM_MP0CLK_BIT) | (1ULL << FEATURE_PPT_BIT) | (1ULL << FEATURE_TDC_BIT) | (1ULL << FEATURE_VR0HOT_BIT) | (1ULL << FEATURE_FW_CTF_BIT) | (1ULL << FEATURE_FAN_CONTROL_BIT) | (1ULL << FEATURE_THERMAL_BIT) | (1ULL << FEATURE_GFX_SS_BIT) | (1ULL << FEATURE_OUT_OF_BAND_MONITOR_BIT) | (1ULL << FEATURE_APCC_DFLL_BIT) | (1ULL << FEATURE_RSMU_SMN_CG_BIT) | (1ULL << FEATURE_DF_CSTATE_BIT)
 const BOOT_ALLOWED: u64 = (1 << 0)
     | (1 << 1)
+    | (1 << 2)
+    | (1 << 6)
     | (1 << 24)
     | (1 << 25)
     | (1 << 29)

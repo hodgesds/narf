@@ -1,6 +1,10 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 // SPDX-FileCopyrightText: NARF contributors
 // Linux kernel credits: see LICENSES.md.
+//
+// Interrupt allocation and placement follow Linux
+// drivers/usb/host/xhci-pci.c (xhci_try_enable_msi), at ~/git/linux
+// ecd997b0189a.
 
 //! xHCI 1.2 USB 3.x host controller driver — clean-room.
 //!
@@ -2320,10 +2324,15 @@ impl Xhci {
     }
 
     /// Walk the controller's MSI-X capability, allocate an IDT
-    /// vector + table slot, program slot 0 to deliver to BSP, and
-    /// flip the global MSI-X enable. Returns `(table, vector)` on
-    /// success. Failure propagates to the bring-up path which
-    /// falls back to INTx (try_install_intx) then to polling.
+    /// vector + table slot, activate slot 0 for the CPU the interrupt
+    /// core chooses, and flip the global MSI-X enable. Returns
+    /// `(table, vector)` on success. Failure propagates to the
+    /// bring-up path which falls back to INTx (try_install_intx)
+    /// then to polling.
+    ///
+    /// Linux `xhci_try_enable_msi` allocates with `PCI_IRQ_MSIX |
+    /// PCI_IRQ_MSI` (no `PCI_IRQ_AFFINITY`) and `request_irq`s vector
+    /// 0, so no affinity is given and the core places it.
     fn try_enable_msix(
         cap: &Cap<BusDeviceCap, Write>,
         device: &BusDevice,
@@ -2331,23 +2340,23 @@ impl Xhci {
         let mut msix = enable_msix(cap, device).map_err(|_| XhciError::NoMemory)?;
         let v = narf_interrupts::vector::alloc().map_err(|_| XhciError::NoMemory)?;
         let _ = msix.alloc_vector().ok_or(XhciError::NoMemory)?;
-        // Deliver to APIC id 0 (BSP). On aarch64 this routes through
-        // the GIC ITS doorbell with EventID=v.
-        // SAFETY: caller holds the BusDeviceCap; we own the MSI-X
-        // table (no other writer); we issue this write before the
-        // global enable so the device can't fire stale data.
         // Install the IDT handler BEFORE enabling MSI-X so an early
         // vector firing cannot land before xhci_isr is bound.
         narf_interrupts::install_handler(v, xhci_isr);
-        // SAFETY: Valid MMIO bounds or trusted driver environment
-        let _ = unsafe { msix.program_vector(0, 0, v) }.map_err(|_| XhciError::NoMemory)?;
+        // On aarch64 this maps the GIC ITS event (EventID=v) to the
+        // chosen CPU's collection.
+        // SAFETY: caller holds the BusDeviceCap; we own the MSI-X
+        // table (no other writer); we issue this write before the
+        // global enable so the device can't fire stale data.
+        let _ = unsafe { msix.activate_vector(0, v, None) }.map_err(|_| XhciError::NoMemory)?;
         // SAFETY: cfg-space write to a known cap-list offset.
         unsafe { msix.enable() }.map_err(|_| XhciError::NoMemory)?;
         Ok((msix, v))
     }
 
     /// Walk the controller's standard MSI capability, allocate an IDT
-    /// vector, program delivery to BSP, and enable MSI. Returns the
+    /// vector, activate it for the CPU the interrupt core chooses (no
+    /// affinity, as `xhci_try_enable_msi`), and enable MSI. Returns the
     /// allocated vector on success.
     #[cfg(target_arch = "x86_64")]
     fn try_enable_msi(cap: &Cap<BusDeviceCap, Write>, device: &BusDevice) -> Result<u8, XhciError> {
@@ -2363,7 +2372,7 @@ impl Xhci {
         // programmed before the enable bit below, so the device cannot
         // fire into an unbound vector or on a half-programmed
         // address/data pair.
-        let _ = unsafe { narf_bus::msi::program_msi(&mut cfg, 0, v) }
+        let _ = unsafe { narf_bus::msi::activate_msi(&mut cfg, v, None) }
             .map_err(|_| XhciError::NoMemory)?;
         // SAFETY: same `cfg` as above — still exclusively owned via the
         // BusDeviceCap; the message address/data were programmed on the

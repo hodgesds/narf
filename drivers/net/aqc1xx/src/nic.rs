@@ -64,7 +64,9 @@ use narf_driver_runtime::Lock as IrqSafeSpinLock;
 use narf_lib::sync::IrqSafeSpinLockGuard;
 
 // The kernel services, through the OS facade (`crate::os`).
-use crate::os::{narf_bus, narf_driver_runtime, narf_lib, narf_net, narf_scheduler, narf_time};
+use crate::os::{
+    narf_bus, narf_driver_runtime, narf_interrupts, narf_lib, narf_net, narf_scheduler, narf_time,
+};
 
 use crate::aq_phy::HW_ATL_PHY_ID_MAX;
 use crate::filters::AqHwRxFltrs;
@@ -1843,10 +1845,16 @@ impl AqNic {
             // napi_enable → napi_hash_add: the instance's napi_id.
             napi.napi_id
                 .store(narf_net::netdev_genl::napi_add(ifname), Ordering::Release);
-            // The vector's interrupt is steered to `aq_ring_param.cpu`
-            // (`irq_set_affinity_hint(.., affinity_mask)`, ignored for a CPU
-            // that is not online), and NAPI polls on the CPU that took it.
-            let cpu = if cpu < online { cpu } else { 0 };
+            // NAPI polls on the CPU that took the vector's interrupt: where
+            // the interrupt core placed it (`aq_pci_func_alloc_irq` only
+            // hints `aq_ring_param.cpu`). Polled (no vector), on
+            // `aq_ring_param.cpu` when it is online.
+            let cpu = self
+                .pdev
+                .as_ref()
+                .and_then(|p| p.pci_irq_vector(i as u32))
+                .and_then(narf_interrupts::affinity::irq_effective_cpu)
+                .map_or(if cpu < online { cpu } else { 0 }, |c| c as u32);
             let nic = self.clone();
             let n = napi.clone();
             let deferral = narf_net::napi::rx_deferral_spec(cpu);

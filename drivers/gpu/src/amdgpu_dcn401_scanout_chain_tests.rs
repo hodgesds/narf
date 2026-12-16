@@ -934,10 +934,14 @@ impl Chain {
         let mut sources = [None; 1 + MAX_OVERLAYS];
         sources[0] = Some(source);
         core::future::ready(run_boxed(|| {
-            self.surfaces
-                .flip_sources(&mut self.e, self.pipe, sources, CRYSTAL_KHZ, move || {
-                    Ok((c, config()))
-                })
+            self.surfaces.flip_sources(
+                &mut self.e,
+                self.pipe,
+                sources,
+                CRYSTAL_KHZ,
+                move || Ok((c, config())),
+                false,
+            )
         }))
     }
     fn hubp(&mut self, r: u64) -> u32 {

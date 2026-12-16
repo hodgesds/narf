@@ -1046,17 +1046,11 @@ impl MessageRoute for PciMsi {
                     narf_bus::pci::write_config32(&self.cap, &self.device, offset, value | 1)
                         .map_err(|_| IrqError::Route)?;
                 }
-                // SAFETY: Late task, APIC initialized; target this online CPU.
-                #[cfg(target_arch = "x86_64")]
-                let target = unsafe { narf_interrupts::x86_64::apic::apic_id() };
-                #[cfg(not(target_arch = "x86_64"))]
-                let target = 0;
-                if !narf_interrupts::msi_target_reachable(target) {
-                    // basic MSI cannot encode x2APIC IDs >255 without remapping
-                    return Err(IrqError::Route);
-                }
+                // xe_irq_install: pci_alloc_irq_vectors(1, 1, PCI_IRQ_MSI)
+                // and request_irq with no affinity; the interrupt core
+                // places the vector.
                 // SAFETY: exclusive PCI owner, disabled MSI, current authority.
-                unsafe { narf_bus::msi::program_msi(&mut self.config, target, vector) }
+                unsafe { narf_bus::msi::activate_msi(&mut self.config, vector, None) }
                     .map_err(|_| IrqError::Route)?;
                 Ok(())
             }))

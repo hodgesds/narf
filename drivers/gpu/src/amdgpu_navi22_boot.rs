@@ -534,7 +534,7 @@ static CP_FAULTS: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64:
 pub(crate) fn route_fences(
     ih: &crate::amdgpu_ih_navi22::Handle,
 ) -> Result<(), crate::amdgpu_ih_navi22::Error> {
-    use crate::amdgpu_ih_navi22::source;
+    use crate::amdgpu_ih_navi22::{source, Delivery};
     let mut subscriptions = ih.subscriptions();
     for from in [
         source::GFX_EOP,
@@ -549,7 +549,7 @@ pub(crate) fn route_fences(
         subscriptions.add(from)?;
     }
     let generation = crate::amdgpu_fence_navi22::generation();
-    narf_scheduler::spawn(async move {
+    let router = async move {
         loop {
             match subscriptions.wait().await {
                 Ok(iv) => {
@@ -587,7 +587,18 @@ pub(crate) fn route_fences(
                 }
             }
         }
-    });
+    };
+    // amdgpu_fence_process runs from the IH vector's hard IRQ
+    // (amdgpu_ih_process → amdgpu_irq_dispatch → gfx_v10_0_eop_irq /
+    // sdma_v5_2_process_trap_irq): the router follows that vector.
+    match ih.delivery() {
+        Delivery::Msi { vector } | Delivery::MsiX { vector } => {
+            narf_interrupts::irq_thread::spawn_irq_thread(vector, router);
+        }
+        Delivery::Pending | Delivery::Polling => {
+            narf_scheduler::spawn(router);
+        }
+    }
     Ok(())
 }
 /// Device loss and revoked authority stop the boot; any other failure of the
@@ -2901,15 +2912,17 @@ impl ColdBoot {
         scanout.flip(flush).await
     }
     /// Arm a flip on the lit pipe without waiting for its latch (see
-    /// `Scanout::arm`); finish it with [`Self::poll_display_flip`].
+    /// `Scanout::arm`), immediate when `immediate` (an async commit's
+    /// address-only flip); finish it with [`Self::poll_display_flip`].
     pub fn arm_display_flip(
         &mut self,
         kind: crate::amdgpu_navi22_scanout::ArmedKind,
         external: u64,
+        immediate: bool,
     ) -> Result<crate::amdgpu_navi22_scanout::Armed, crate::amdgpu_dcn_clk::Error> {
         self.display_lfc_preflip()?;
         let (scanout, _, flush) = self.presentation()?;
-        scanout.arm(kind, external, flush)
+        scanout.arm(kind, external, immediate, flush)
     }
     /// Whether the lit pipe shows its owned front's own full-screen plane
     /// (no client placement left programmed).
@@ -3402,15 +3415,15 @@ impl ColdBoot {
             .as_ref()
             .and_then(crate::amdgpu_navi22_power_saving::Retained::applied)
     }
-    /// `power_dpm_force_performance_level` on GFXCLK.
-    pub(crate) async fn set_gfx_level(
+    /// `power_dpm_force_performance_level`.
+    pub(crate) async fn force_performance_level(
         &mut self,
-        level: crate::amdgpu_smu_navi22::GfxLevel,
+        level: crate::amdgpu_dpm_level::ForcedLevel,
     ) -> Result<(), Error> {
         let mut slot = smu::lock().await;
         slot.as_mut()
             .ok_or(Error::Invalid)?
-            .set_gfx_level(level)
+            .force_performance_level(level)
             .await
             .map_err(Error::Smu)
     }

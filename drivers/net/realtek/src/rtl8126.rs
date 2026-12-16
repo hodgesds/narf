@@ -1007,10 +1007,10 @@ impl Rtl8126Nic {
         let mut table = narf_bus::enable_msix(cap, device).map_err(|_| NicError::MsixSetup)?;
         let v = narf_interrupts::vector::alloc().map_err(|_| NicError::MsixSetup)?;
         let _ = table.alloc_vector().ok_or(NicError::MsixSetup)?;
-        // SAFETY: x2APIC is online by Stage-4 boot.
-        let target_apic = unsafe { narf_interrupts::current_cpu_target_id() };
+        // `rtl_alloc_irq` (r8169_main.c): `pci_alloc_irq_vectors` with no
+        // affinity; the interrupt core places the vector.
         // SAFETY: caller-authority.
-        unsafe { table.program_vector(0, target_apic, v) }.map_err(|_| NicError::MsixSetup)?;
+        unsafe { table.activate_vector(0, v, None) }.map_err(|_| NicError::MsixSetup)?;
         // SAFETY: same.
         unsafe { table.enable() }.map_err(|_| NicError::MsixSetup)?;
 

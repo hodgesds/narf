@@ -435,7 +435,7 @@ pub fn mhi_vector_cookie(
 #[cfg(feature = "builtin")]
 /// Tear down the CPU-vector half of a partially constructed MSI setup.
 ///
-/// `enable_msi` only discovers the capability and `program_msi` writes an
+/// `enable_msi` only discovers the capability and `activate_msi` writes an
 /// address/data pair; delivery stays disabled until power-up.  The IDT
 /// vectors and their dispatch entries are nevertheless live as soon as
 /// [`alloc_msi`] installs them, so every later probe error must reclaim them
@@ -483,10 +483,29 @@ fn quarantine_msi_vectors(n_vectors: u8, base_irq: u8) {
 }
 
 #[cfg(feature = "builtin")]
+/// Linux `ath11k_pci_set_irq_affinity_hint`: with the single shared MSI
+/// vector (`ATH11K_FLAG_MULTI_MSI_VECTORS` clear) `irq_set_affinity_and_hint`
+/// on it — probe asks for `cpumask_of(0)`, every release path clears the hint
+/// (`None`) before the vector goes ("`__free_irq()` expects the caller to
+/// have cleared the affinity hint"). Multi-vector MSI keeps the interrupt
+/// core's placement.
+fn set_irq_affinity_hint(
+    state: &MsiState,
+    mask: Option<&narf_lib::cpumask::CpuMask>,
+) -> Result<(), narf_interrupts::affinity::AffinityError> {
+    if state.n_vectors > 1 {
+        return Ok(());
+    }
+    narf_interrupts::affinity::irq_set_affinity_and_hint(state.base_irq, mask)
+}
+
+#[cfg(feature = "builtin")]
 /// Disable MSI delivery and return the interrupt resources owned by a failed
 /// ath11k probe.  This is deliberately usable before the controller has been
 /// published: no MHI DMA buffers exist yet, but the IRQ plumbing does.
 fn teardown_msi(state: &MsiState, cap: &Cap<BusDeviceCap, Write>) {
+    // `ath11k_pci_probe`'s `err_irq_affinity_cleanup` / `err_free_irq`.
+    let _ = set_irq_affinity_hint(state, None);
     // SAFETY: the caller still owns this function's cfg space.  If the cfg
     // write fails (for example, a surprise-removed function), do not recycle
     // its vector: its MSI source cannot be proven quiesced.
@@ -1207,6 +1226,8 @@ pub fn register_pci_driver() {
 /// `pci_device_shutdown`): NARF's `PciMatch` carries only `probe`, and the
 /// built-in driver never unbinds, so `.remove` has no counterpart.
 fn shutdown_hook() {
+    // `ath11k_pci_set_irq_affinity_hint(ab_pci, NULL)` first, as Linux does.
+    let _ = with_controller(|d| set_irq_affinity_hint(&d.msi, None));
     if let Some(io) = with_controller(|d| d.native) {
         pci_power_down_for_shutdown(io);
     }
@@ -1522,6 +1543,12 @@ fn bring_up_current(
 
     // SAFETY: caller owns cfg space exclusively.
     let msi = unsafe { alloc_msi(device, cap, params.msi) }?;
+    // `ath11k_pci_probe`: `ath11k_pci_set_irq_affinity_hint(ab_pci,
+    // cpumask_of(0))` after `ath11k_pci_alloc_msi`; a failure fails probe.
+    if set_irq_affinity_hint(&msi, Some(&narf_lib::cpumask::CpuMask::single(0))).is_err() {
+        teardown_msi(&msi, cap);
+        return Err(ProbeError::MsiUnavailable);
+    }
 
     // ── Linux `ath11k_pci_power_up`, minus `ath11k_mhi_start` ──
     *WINDOW.lock() = 0; // `ab_pci->register_window = 0`
@@ -1588,9 +1615,11 @@ unsafe fn alloc_msi(
             return None;
         }
         let base_irq = narf_interrupts::vector::alloc_block_aligned(n, n).ok()?;
+        // `pci_alloc_irq_vectors(.., PCI_IRQ_MSI)`: no affinity request,
+        // the interrupt core places the block.
         // SAFETY: caller owns cfg space exclusively; `base_irq..+n`
         // was just reserved for this device.
-        let addr = match unsafe { narf_bus::msi::program_msi(&mut bus_cfg, 0, base_irq) } {
+        let addr = match unsafe { narf_bus::msi::activate_msi(&mut bus_cfg, base_irq, None) } {
             Ok(a) => a,
             Err(_) => {
                 for i in 0..n {

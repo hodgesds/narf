@@ -337,8 +337,8 @@ fn smoke_bus_msix_alloc_vector() -> TestResult {
 }
 kernel_test_in!("bus", smoke_bus_msix_alloc_vector);
 
-fn smoke_bus_msix_program_vector_out_of_range() -> TestResult {
-    // The synthetic table's cfg_phys is 0, so calling program_vector
+fn smoke_bus_msix_activate_vector_out_of_range() -> TestResult {
+    // The synthetic table's cfg_phys is 0, so calling activate_vector
     // with a real index would dereference physical 0 to read the
     // BAR — guaranteed UB. This test exercises only the structural
     // VectorOutOfRange precondition, which short-circuits before the
@@ -348,16 +348,16 @@ fn smoke_bus_msix_program_vector_out_of_range() -> TestResult {
     // SAFETY: VectorOutOfRange is checked before any cfg-space access,
     // so passing a too-large index is safe regardless of cfg_phys.
     // SAFETY: Valid memory or trusted environment
-    match unsafe { t.program_vector(2, 0, 32) } {
+    match unsafe { t.activate_vector(2, 32, None) } {
         Err(crate::MsixError::VectorOutOfRange) => TestResult::Pass,
         Err(e) => {
             let _ = e;
-            TestResult::Fail("wrong error from program_vector(out-of-range)")
+            TestResult::Fail("wrong error from activate_vector(out-of-range)")
         }
-        Ok(_) => TestResult::Fail("program_vector accepted out-of-range index"),
+        Ok(_) => TestResult::Fail("activate_vector accepted out-of-range index"),
     }
 }
-kernel_test_in!("bus", smoke_bus_msix_program_vector_out_of_range);
+kernel_test_in!("bus", smoke_bus_msix_activate_vector_out_of_range);
 
 #[cfg(target_arch = "x86_64")]
 fn smoke_bus_bar_read_on_q35() -> TestResult {
@@ -400,7 +400,7 @@ kernel_test_in!("bus", smoke_bus_bar_read_on_q35);
 
 #[cfg(target_arch = "aarch64")]
 fn smoke_its_doorbell_addr() -> TestResult {
-    // `program_vector` on aarch64 emits GITS_TRANSLATER (ITS base +
+    // `activate_vector` on aarch64 emits GITS_TRANSLATER (ITS base +
     // 0x10040) into msg_addr. The base comes from firmware discovery;
     // QEMU virt describes (and the fallback assumes) 0x0808_0000.
     use narf_interrupts::aarch64::its;
@@ -3832,7 +3832,7 @@ kernel_test_in!("bus", smoke_pci_appended_child_binds_and_detaches);
 // assignment / containment, and MSI remap + demux. The fixtures
 // simulate the hardware conversation against RAM-backed fake config
 // windows — production code (`assign_unprogrammed_bars`, `map_bar`,
-// `enable_msix` / `program_vector`, `program_msi`, the demux) runs
+// `enable_msix` / `activate_vector`, `activate_msi`, the demux) runs
 // unmodified; the only unrealism is BAR *size* decode, because a RAM
 // cell reads back the sizing-dance probe value verbatim and every
 // fake BAR therefore reports the minimum 16-byte size. Addresses,
@@ -4198,8 +4198,8 @@ fn smoke_vmd_irq_remap_msix_and_demux() -> TestResult {
     // at/above first_vec+1), idx2 -> entry 2 (tie broken low).
     for (idx, dv) in dvs.iter().enumerate() {
         // SAFETY: fixture owns both children's tables exclusively.
-        if unsafe { t1.program_vector(idx as u16, 0, *dv) }.is_err() {
-            return TestResult::Fail("program_vector on the VMD child failed");
+        if unsafe { t1.activate_vector(idx as u16, *dv, None) }.is_err() {
+            return TestResult::Fail("activate_vector on the VMD child failed");
         }
     }
     if entry_for_child(SEG, child1.addr, 0) != Some(2)
@@ -4219,15 +4219,15 @@ fn smoke_vmd_irq_remap_msix_and_demux() -> TestResult {
     }
     // Idempotent reprogramming keeps the same entry.
     // SAFETY: fixture-owned table.
-    if unsafe { t1.program_vector(0, 0, dvs[0]) }.is_err()
+    if unsafe { t1.activate_vector(0, dvs[0], None) }.is_err()
         || entry_for_child(SEG, child1.addr, 0) != Some(2)
     {
         return TestResult::Fail("reprogramming a child vector moved its bridge entry");
     }
     // Non-storage class shares first_vec.
     // SAFETY: fixture-owned table.
-    if unsafe { t2.program_vector(0, 0, dvs[0]) }.is_err() {
-        return TestResult::Fail("program_vector on the network-class child failed");
+    if unsafe { t2.activate_vector(0, dvs[0], None) }.is_err() {
+        return TestResult::Fail("activate_vector on the network-class child failed");
     }
     if entry_for_child(SEG, child2.addr, 0) != Some(1) {
         return TestResult::Fail("non-storage child was not assigned the shared first_vec entry");
@@ -4361,9 +4361,9 @@ fn smoke_vmd_irq_remap_legacy_msi() -> TestResult {
         Err(_) => return TestResult::Fail("driver vector allocation failed"),
     };
     // SAFETY: fixture owns the child's cfg window exclusively.
-    let addr = match unsafe { crate::msi::program_msi(&mut msi, 0, dv) } {
+    let addr = match unsafe { crate::msi::activate_msi(&mut msi, dv, None) } {
         Ok(a) => a,
-        Err(_) => return TestResult::Fail("program_msi on the VMD child failed"),
+        Err(_) => return TestResult::Fail("activate_msi on the VMD child failed"),
     };
     // Non-storage class -> shared first_vec entry (1).
     if entry_for_child(SEG, child.addr, 0) != Some(1) {
@@ -4371,7 +4371,7 @@ fn smoke_vmd_irq_remap_legacy_msi() -> TestResult {
     }
     let (exp_addr, exp_data) = crate::vmd_irq::remap_message(1);
     if addr != exp_addr {
-        return TestResult::Fail("program_msi returned the native address, not the remap address");
+        return TestResult::Fail("activate_msi returned the native address, not the remap address");
     }
     // The cap in RAM holds the remap pair: addr at +4/+8, data
     // (u16) at +0xC for a 64-bit cap.

@@ -219,19 +219,17 @@ impl Ring {
             table,
             state,
         };
-        #[cfg(target_arch = "x86_64")]
-        // SAFETY: APIC initialization precedes device initcalls.
-        let target = unsafe { narf_interrupts::current_cpu_target_id() };
-        #[cfg(not(target_arch = "x86_64"))]
-        let target = 0;
-        if !narf_interrupts::msi_target_reachable(target) || route.table.alloc_vector().is_none() {
+        if route.table.alloc_vector().is_none() {
             return Err(Error::Failed);
         }
-        // SAFETY: one owned vector, installed handler, validated CPU target.
+        // Linux `nhi_init_msi` allocates with `PCI_IRQ_MSIX` and
+        // `ring_request_msix` requests the ring's vector with no affinity:
+        // the interrupt core chooses its CPU.
+        // SAFETY: one owned vector and entry, handler installed.
         unsafe {
             route
                 .table
-                .program_vector(0, target, vector)
+                .activate_vector(0, vector, None)
                 .map_err(|_| Error::Failed)?;
             route.table.enable().map_err(|_| Error::Failed)?;
         }

@@ -2177,7 +2177,7 @@ pub fn module_msix_claim(owner: u64, token: u64) -> Result<u16, i32> {
     let programmed = cap.invoke(DeviceOp(|| {
         let was_enabled = table.is_enabled();
         // Function-mask the table before writing an unmasked entry. This is
-        // required on the second and later claims because `program_vector`
+        // required on the second and later claims because `activate_vector`
         // writes vector-control last; otherwise the device could target the
         // new vector before its hard handler exists.
         // SAFETY: the context exclusively owns device config space.
@@ -2185,7 +2185,7 @@ pub fn module_msix_claim(owner: u64, token: u64) -> Result<u16, i32> {
         // SAFETY: the context exclusively owns the MSI-X table; `entry` came
         // from this table and the vector allocator owns `vector`.
         (was_enabled, unsafe {
-            table.program_vector(entry.vector, 0, vector)
+            table.activate_vector(entry.vector, vector, None)
         })
     }));
     match programmed {
@@ -2585,7 +2585,7 @@ pub fn module_msi_enable(owner: u64, token: u64, want: u16) -> Result<ModuleMsiG
     let programmed = cap.invoke(DeviceOp(|| {
         // SAFETY: the context exclusively owns this function's config space,
         // and `base..base+n` was just reserved for it.
-        unsafe { crate::msi::program_msi(&mut cfg, 0, base) }
+        unsafe { crate::msi::activate_msi(&mut cfg, base, None) }
     }));
     let addr = match programmed {
         Ok(Ok(addr)) => addr,

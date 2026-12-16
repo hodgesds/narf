@@ -151,12 +151,11 @@ pub fn probe(device: BusDevice, cap: Cap<BusDeviceCap, Write>) -> Result<(), Pro
         crate::msi::enable_msi(&cap, &device, 1).map_err(|_| ProbeError::NotForThisDriver)?;
     let vector = narf_interrupts::vector::alloc().map_err(|_| ProbeError::NoMemory)?;
     narf_interrupts::dispatch::install_handler_named(vector, "pcieport", 0, port_isr);
-    // SAFETY: interrupt-controller bring-up precedes PCI probing
-    // (the mei_me route_msi contract).
-    let target = unsafe { narf_interrupts::current_cpu_target_id() };
+    // Linux `pcie_port_enable_irq_vec`: `pci_alloc_irq_vectors` with no
+    // affinity, so the interrupt core places the vector.
     // SAFETY: probe owns this function's config space; handler is
     // installed before delivery is enabled below.
-    let programmed = unsafe { crate::msi::program_msi(&mut msi, target, vector) };
+    let programmed = unsafe { crate::msi::activate_msi(&mut msi, vector, None) };
     if programmed.is_err() {
         let _ = narf_interrupts::remove_handler(vector, "pcieport", 0);
         let _ = narf_interrupts::vector::free(vector);

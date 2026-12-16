@@ -84,9 +84,9 @@ device to the highest-specificity matching probe.
   + `requester_id(device)` for GIC ITS DeviceID.
 `bus::msi` — legacy MSI cap (single-vector / multi-vector with
   message-address/data in cfg-space).
-`bus::msix` — MSI-X cap walker, table programming
-  (`program_vector` + `program_vector_block`), per-vector mask /
-  unmask, global enable.
+`bus::msix` — MSI-X cap walker, vector activation through the
+  interrupt core (`activate_vector` + `activate_vectors`; the core
+  picks the CPU), per-vector mask / unmask, global enable.
 `bus::bar` — BAR sizing (write-all-1s / read-back) + `MmioRegion`
   with volatile `read32`/`write32`.
 `bus::pcie` — shared ECAM walker (x86_64 q35 + aarch64 QEMU virt).
@@ -98,5 +98,6 @@ device to the highest-specificity matching probe.
   table.
 `narf_interrupts::wait` — `wait_for_irq(vector).await` future.
 `narf_interrupts::aarch64::its` — GIC ITS bring-up + MAPC/MAPD/MAPTI
-  command issuance (so `MsixTable::program_vector` registers the
-  EventID translation alongside writing the table entry).
+  command issuance (so `MsixTable::activate_vector` registers the
+  EventID translation on the chosen CPU's collection alongside writing
+  the table entry).

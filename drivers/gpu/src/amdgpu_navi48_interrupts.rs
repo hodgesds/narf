@@ -648,11 +648,21 @@ pub(crate) unsafe fn install(
         service.stop(terminal(e));
         return Err(e);
     }
+    let vector = service.routing.ok().flatten();
     drop(slot);
     let generation = GENERATION.load(core::sync::atomic::Ordering::Acquire);
     // Released PASIDs now wait for a drain of IVs that may still name them.
     crate::amdgpu_vmid::track_ih_drains(true);
-    narf_scheduler::spawn(worker(generation));
+    match vector {
+        // amdgpu_irq_handler runs amdgpu_ih_process in the vector's hard
+        // IRQ: the worker drains where the vector is delivered.
+        Some(vector) => {
+            narf_interrupts::irq_thread::spawn_irq_thread(vector, worker(generation));
+        }
+        None => {
+            narf_scheduler::spawn(worker(generation));
+        }
+    }
     Ok(())
 }
 async fn worker(generation: u64) {

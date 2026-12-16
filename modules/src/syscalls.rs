@@ -99,6 +99,7 @@ pub fn sys_init_module_with_params(
         narf_firmware::module_fetch::retire_owner(module.id.0);
         narf_bus::unregister_module_pci_drivers(module.id.0);
         crate::kabi_data::retire_owner(module.id.0);
+        crate::kabi_gpu::retire_owner(module.id.0);
         narf_bus::module_usb::unregister_module_usb_drivers(module.id.0);
         narf_bus::module_sdio::unregister_module_sdio_drivers(module.id.0);
         narf_bus::module_dt::unregister_module_dt_drivers(module.id.0);
@@ -229,6 +230,7 @@ pub fn sys_delete_module(name: &str) -> Result<(), ModuleSyscallError> {
     // copies through the bus context's DMA buffers.
     crate::module_block::retire_owner(module.id.0);
     crate::kabi_hci::retire_owner(module.id.0);
+    crate::kabi_gpu::retire_owner(module.id.0);
     crate::module_fs::retire_owner(module.id.0);
     narf_firmware::module_fetch::retire_owner(module.id.0);
     narf_bus::unregister_module_pci_drivers(module.id.0);

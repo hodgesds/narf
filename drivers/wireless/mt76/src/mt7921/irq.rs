@@ -25,8 +25,14 @@ use crate::platform::bus::{BusDevice, DeviceCap};
 use crate::platform::IrqSafeSpinLock;
 use core::future::Future;
 use core::pin::Pin;
+#[cfg(feature = "builtin")]
+use core::sync::atomic::AtomicU16;
 use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use core::task::{Context, Poll, Waker};
+
+/// [`Line::vector`]'s "no vector bound".
+#[cfg(feature = "builtin")]
+const NO_VECTOR: u16 = u16::MAX;
 
 /// `MT_INT_RX_DONE_ALL`: the event (WM), data and WM2 RX rings.
 pub(super) const MT_INT_RX_DONE_ALL: u32 = (1 << 2) | (1 << 0) | (1 << 22);
@@ -46,6 +52,10 @@ pub(crate) struct Line {
     delivered: AtomicU64,
     /// A device vector is bound and its sources are routed to this line.
     bound: AtomicBool,
+    /// The bound kernel vector ([`NO_VECTOR`]: none), whose placement the
+    /// tasklet and NAPI halves follow.
+    #[cfg(feature = "builtin")]
+    vector: AtomicU16,
     /// The service worker's wait.
     waker: IrqSafeSpinLock<Option<Waker>>,
     /// An owner operation's MCU or scan wait (Linux `mcu.wait`): its own
@@ -61,6 +71,8 @@ impl Line {
             raised: AtomicU64::new(0),
             delivered: AtomicU64::new(0),
             bound: AtomicBool::new(false),
+            #[cfg(feature = "builtin")]
+            vector: AtomicU16::new(NO_VECTOR),
             waker: IrqSafeSpinLock::new(None),
             owner_waker: IrqSafeSpinLock::new(None),
             data_waker: IrqSafeSpinLock::new(None),
@@ -98,6 +110,11 @@ impl Line {
     /// Whether device interrupts reach the line (an MSI vector is bound).
     pub(crate) fn bound(&self) -> bool {
         self.bound.load(Ordering::Acquire)
+    }
+    /// The bound MSI vector, if any.
+    #[cfg(feature = "builtin")]
+    pub(crate) fn vector(&self) -> Option<u8> {
+        u8::try_from(self.vector.load(Ordering::Acquire)).ok()
     }
     /// Wait for any raise after `seen`.
     pub(crate) fn wait(&self, seen: u64) -> Wait<'_> {
@@ -177,9 +194,9 @@ pub(super) struct Binding {
 #[cfg(feature = "builtin")]
 impl Binding {
     /// `pci_alloc_irq_vectors(pdev, 1, 1, ...)` + `devm_request_irq`: one
-    /// MSI vector to the boot CPU (the default affinity). `None` leaves the
-    /// owner polled. Only x86_64 programs MSI here; other architectures
-    /// need an interrupt-translation mapping this owner does not make.
+    /// MSI vector with no affinity request, placed by the interrupt core.
+    /// `None` leaves the owner polled. Only x86_64 binds MSI here; other
+    /// architectures stay polled.
     pub(super) fn bind(device: &BusDevice, authority: &DeviceCap) -> Option<Self> {
         if !cfg!(target_arch = "x86_64") {
             return None;
@@ -196,7 +213,7 @@ impl Binding {
             // SAFETY: the claimed transport exclusively owns this function's
             // configuration space; the vector and its handler are installed.
             unsafe {
-                narf_bus::msi::program_msi(&mut msi, 0, vector)?;
+                narf_bus::msi::activate_msi(&mut msi, vector, None)?;
                 narf_bus::msi::enable(&msi)
             }
         });
@@ -208,6 +225,7 @@ impl Binding {
             release_vector(vector, matches!(disabled, Ok(Ok(()))));
             return None;
         }
+        LINE.vector.store(u16::from(vector), Ordering::Release);
         LINE.bound.store(true, Ordering::Release);
         Some(Self { vector, msi })
     }
@@ -216,6 +234,7 @@ impl Binding {
     /// are masked. A vector the device may still target is quarantined.
     pub(super) fn release(self, authority: &DeviceCap) {
         LINE.bound.store(false, Ordering::Release);
+        LINE.vector.store(NO_VECTOR, Ordering::Release);
         let disabled = crate::platform::bus::invoke(authority, || {
             // SAFETY: exclusive configuration owner of this function.
             unsafe { narf_bus::msi::disable(&self.msi) }
@@ -276,7 +295,8 @@ extern "C" fn module_vector(_cookie: u64) -> i32 {
 #[cfg(feature = "module")]
 impl Binding {
     /// `pci_alloc_irq_vectors(pdev, 1, 1, ...)` + `devm_request_irq`, with
-    /// the built-in policy: x86_64 only, otherwise the owner stays polled.
+    /// the built-in policy (x86_64 only, otherwise the owner stays polled):
+    /// the kernel places the vector.
     pub(super) fn bind(device: &BusDevice, authority: &DeviceCap) -> Option<Self> {
         if !cfg!(target_arch = "x86_64") || authority.check_live().is_err() {
             return None;

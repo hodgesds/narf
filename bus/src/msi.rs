@@ -82,7 +82,7 @@ pub struct MsiConfig {
     /// Cfg-space window for the device.
     cfg_phys: PhysAddr,
     /// Snapshot of the function the cap was discovered on. Kept so
-    /// `program_msi` can apply the VMD remap interposition
+    /// `activate_msi` can apply the VMD remap interposition
     /// (issue #933 item 4) without a second device parameter.
     device: BusDevice,
 }
@@ -105,7 +105,7 @@ impl MsiConfig {
 /// Discover the MSI cap on `device` and reserve up to `n_vectors`
 /// (rounded down to the largest power of 2 the device supports).
 /// Does not yet enable delivery — the caller writes the message
-/// address/data via `program_msi` then flips the enable bit with
+/// address/data via `activate_msi` then flips the enable bit with
 /// `enable`.
 ///
 /// Cap-gated.
@@ -229,7 +229,7 @@ fn msi_retarget(cookie: u64, _vector: u8, cpu: usize) -> bool {
     }
     let (addr, _) = msi_message(apic, 0);
     compiler_fence(Ordering::SeqCst);
-    // SAFETY: `register_retarget` stored the ECAM VA of this function's
+    // SAFETY: `activate_one` registered the ECAM VA of this function's
     // 4-byte-aligned Message Address register, which stays mapped; one
     // aligned store, so the device never sees half an address.
     unsafe { core::ptr::write_volatile(cookie as *mut u32, addr as u32) };
@@ -237,116 +237,18 @@ fn msi_retarget(cookie: u64, _vector: u8, cpu: usize) -> bool {
     true
 }
 
-/// Give each vector `cfg` delivers (`base_irq` + i, aimed at
-/// `target_apic_id`) its `irq_set_affinity` chip hook: under remapping its
-/// own entry moves; without, only a single-message function can move.
-#[cfg(target_arch = "x86_64")]
-fn register_retarget(cfg: &MsiConfig, target_apic_id: u32, base_irq: u8) {
-    let count = u32::from(cfg.vectors_enabled()).clamp(1, 32);
-    let cpu = narf_interrupts::cpu_of_apic_id(target_apic_id).unwrap_or(0);
-    let ir = ir_source(&cfg.device).filter(|_| narf_interrupts::x86_64::remap::enabled());
-    let plain = match ir {
-        Some(_) => None,
-        // The vectors of a multi-message block share one address.
-        None if count == 1 => match crate::ecam::ptr_for(cfg.cfg_phys, cfg.cap_offset + 4) {
-            Some(va) => Some(va as u64),
-            None => return,
-        },
-        None => return,
-    };
-    for i in 0..count {
-        let Some(vector) = base_irq.checked_add(i as u8) else {
-            break;
-        };
-        let (retarget, cookie) = match (ir, plain) {
-            (Some(source), _) => (
-                ir_retarget as fn(u64, u8, usize) -> bool,
-                ir_cookie(source, IR_MSI_SLOT + i),
-            ),
-            (None, Some(va)) => (msi_retarget as fn(u64, u8, usize) -> bool, va),
-            (None, None) => return,
-        };
-        narf_interrupts::affinity::set_retarget(
-            vector,
-            narf_interrupts::affinity::Retarget {
-                kind: "PCI-MSI",
-                retarget,
-                cookie,
-            },
-            cpu,
-        );
-    }
-}
-
-/// Program the MSI message-address + message-data pair, then enable.
-///
-/// On x86_64: addr = `0xFEE0_0000 | (apic<<12)`, data = base IDT
-/// vector. Multi-message MSI fires `data + i` for vector `i`. With
-/// interrupt remapping the message selects the function's remapping
-/// entries instead (`narf_interrupts::x86_64::remap::compose_msi`), one
-/// per vector, which deliver to `target_apic_id`, whatever its width.
-///
-/// On aarch64: addr = `GITS_TRANSLATER`, data = base EventID. The
-/// caller is responsible for issuing ITS `MAPD` + `MAPTI` for every
-/// `(DeviceID, EventID..EventID+N-1)` pair before enabling.
+/// Write `cfg`'s Message Address / Data pair.
 ///
 /// # Safety
 /// Caller owns the device's cfg-space exclusively for the call.
-pub unsafe fn program_msi(
-    cfg: &mut MsiConfig,
-    target_apic_id: u32,
-    base_irq: u8,
-) -> Result<u64, MsiError> {
-    // VMD remap interposition (issue #933 item 4): a child behind a
-    // VMD bridge is programmed with the bridge-entry message, not a
-    // message of its own. Legacy MSI has a single address/data pair,
-    // so all of the device's vectors collapse onto the one assigned
-    // bridge entry — the remap ignores the message data, which is
-    // the only per-vector signal MSI has.
-    let (addr, data) = if let Some(domain) = crate::vmd_domain::domain_for_device(&cfg.device) {
-        let entry = crate::vmd_irq::assign_child_vector(
-            domain.segment,
-            cfg.device.id.class,
-            cfg.device.addr,
-            0,
-            base_irq,
-        )
-        .ok_or(MsiError::Unsupported)?;
-        crate::vmd_irq::remap_message(entry)
-    } else {
-        // Through interrupt remapping when it is on; without it an xAPIC
-        // MSI address carries an 8-bit destination, and a wider APIC ID
-        // is refused rather than alias another CPU.
-        #[cfg(target_arch = "x86_64")]
-        {
-            let count = u32::from(cfg.vectors_enabled()).clamp(1, 32);
-            match ir_source(&cfg.device) {
-                Some(source) => narf_interrupts::x86_64::remap::compose_msi(
-                    source,
-                    IR_MSI_SLOT,
-                    count,
-                    target_apic_id,
-                    base_irq,
-                )
-                .map_err(|_| MsiError::Unsupported)?,
-                None => {
-                    if target_apic_id > 0xFF {
-                        return Err(MsiError::Unsupported);
-                    }
-                    msi_message(target_apic_id, base_irq)
-                }
-            }
-        }
-        #[cfg(not(target_arch = "x86_64"))]
-        msi_message(target_apic_id, base_irq)
-    };
-
+unsafe fn write_message(cfg: &MsiConfig, addr: u64, data: u32) -> Result<(), MsiError> {
     let addr_lo = addr as u32;
     let addr_hi = (addr >> 32) as u32;
-
+    if !cfg.is_64bit && addr_hi != 0 {
+        return Err(MsiError::Unsupported);
+    }
     // SAFETY: cap_offset is < 0x100 by construction; offsets +4 ..
     // +0xC inclusive stay in the type-0 header.
-    // SAFETY: Valid memory or trusted environment
     unsafe {
         cfg_write32(cfg.cfg_phys, cfg.cap_offset + 4, addr_lo);
         if cfg.is_64bit {
@@ -355,24 +257,207 @@ pub unsafe fn program_msi(
         } else {
             // 32-bit MSI: data sits at +8. The high address word
             // doesn't exist on this cap.
-            if addr_hi != 0 {
-                return Err(MsiError::Unsupported);
-            }
             cfg_write16(cfg.cfg_phys, cfg.cap_offset + 8, data as u16);
         }
     }
-    if crate::vmd_domain::domain_for_device(&cfg.device).is_none() {
-        if cfg.per_vec_mask {
-            register_maskbits(cfg, base_irq);
+    Ok(())
+}
+
+/// The MSI chip's activation of vector `i` of `cfg`'s block (`base_irq` +
+/// `i`) for logical CPU `cpu`: write what delivers it there and return its
+/// `irq_set_affinity` hook.
+///
+/// x86_64 with interrupt remapping: vector 0 writes the block's message and
+/// its remapping entries (`compose_msi`), each vector then aims its own
+/// entry, which moves on its own later (`intel_ir_set_affinity` /
+/// `amd_ir_set_affinity`). Without remapping the message names the CPU
+/// (8-bit destination); a single-message function moves by rewriting its
+/// address, a multi-message block cannot move (its vectors share it).
+/// aarch64: MAPTI of the vector's event on the CPU's collection (the
+/// doorbell message is written with vector 0); MOVI moves it.
+///
+/// # Safety
+/// Caller owns the device's cfg-space exclusively for the call.
+unsafe fn activate_one(
+    cfg: &MsiConfig,
+    i: u32,
+    cpu: usize,
+    base_irq: u8,
+    masked: bool,
+) -> Result<Option<narf_interrupts::affinity::Retarget>, MsiError> {
+    let count = u32::from(cfg.vectors_enabled()).clamp(1, 32);
+    let vector = base_irq
+        .checked_add(i as u8)
+        .ok_or(MsiError::TooManyVectors)?;
+    if masked && cfg.per_vec_mask {
+        msi_maskbit(u64::from(vector), true);
+    }
+    #[cfg(target_arch = "x86_64")]
+    {
+        let apic = narf_interrupts::msi_target_apic_id(cpu);
+        let ir = ir_source(&cfg.device).filter(|_| narf_interrupts::x86_64::remap::enabled());
+        if let Some(source) = ir {
+            if i == 0 {
+                let (addr, data) = narf_interrupts::x86_64::remap::compose_msi(
+                    source,
+                    IR_MSI_SLOT,
+                    count,
+                    apic,
+                    base_irq,
+                )
+                .map_err(|_| MsiError::Unsupported)?;
+                // SAFETY: forwarded.
+                unsafe { write_message(cfg, addr, data)? };
+            } else if !ir_retarget(ir_cookie(source, IR_MSI_SLOT + i), vector, cpu) {
+                return Err(MsiError::Unsupported);
+            }
+            return Ok(Some(narf_interrupts::affinity::Retarget {
+                kind: "PCI-MSI",
+                retarget: ir_retarget,
+                cookie: ir_cookie(source, IR_MSI_SLOT + i),
+            }));
         }
+        if apic > 0xFF {
+            return Err(MsiError::Unsupported);
+        }
+        if i == 0 {
+            let (addr, data) = msi_message(apic, base_irq);
+            // SAFETY: forwarded.
+            unsafe { write_message(cfg, addr, data)? };
+        }
+        // The vectors of a multi-message block share one address.
+        if count != 1 {
+            return Ok(None);
+        }
+        Ok(
+            crate::ecam::ptr_for(cfg.cfg_phys, cfg.cap_offset + 4).map(|va| {
+                narf_interrupts::affinity::Retarget {
+                    kind: "PCI-MSI",
+                    retarget: msi_retarget,
+                    cookie: va as u64,
+                }
+            }),
+        )
+    }
+    #[cfg(target_arch = "aarch64")]
+    {
+        use narf_interrupts::aarch64::its;
+        let _ = count;
+        let rid = crate::pci::requester_id(&cfg.device).ok_or(MsiError::NotPcie)?;
+        let segment = match cfg.device.kind {
+            BusKind::Pcie { addr, .. } => addr.segment,
+            _ => 0,
+        };
+        let device_id = its::pci_device_id(segment, rid).ok_or(MsiError::Unsupported)?;
+        let event_id = u32::from(vector);
+        // SAFETY: ITS initialised at boot; the device is ours.
+        unsafe { its::map_event(device_id, event_id, its::lpi_for_vector(vector), cpu) }
+            .map_err(|_| MsiError::Unsupported)?;
+        if i == 0 {
+            let (addr, data) = msi_message(0, base_irq);
+            // SAFETY: forwarded.
+            unsafe { write_message(cfg, addr, data)? };
+        }
+        Ok(Some(narf_interrupts::affinity::Retarget {
+            kind: "PCI-MSI",
+            retarget: crate::msix::msix_retarget,
+            cookie: (u64::from(device_id) << 32) | u64::from(event_id),
+        }))
+    }
+    #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
+    {
+        let _ = (count, cpu, vector);
+        Err(MsiError::Unsupported)
+    }
+}
+
+/// `msi_domain_alloc_irqs` + `request_irq` for `cfg`'s block: vectors
+/// `base_irq .. base_irq + vectors_enabled()` are set up in the interrupt
+/// core for this function (its NUMA node and the optional per-vector
+/// affinity, `affinity[i]`), the core chooses each one's CPU
+/// (`irq_startup`, see [`narf_interrupts::affinity`]) and the message is
+/// written for it ([`activate_one`]). The second and later vectors of a
+/// multi-message block without interrupt remapping share the first one's
+/// address, so they are delivered to its CPU and cannot move (Linux grants
+/// x86 multi-message MSI only with remapping). Returns the message address.
+///
+/// A function behind a VMD bridge gets the bridge-entry message: legacy
+/// MSI has a single address/data pair, so all of the device's vectors
+/// collapse onto the one assigned bridge entry, and they cannot move.
+///
+/// Does not flip MSI Enable; see [`enable`].
+///
+/// # Safety
+/// Caller owns the device's cfg-space exclusively for the call.
+pub unsafe fn activate_msi(
+    cfg: &mut MsiConfig,
+    base_irq: u8,
+    affinity: Option<&[narf_interrupts::affinity::IrqAffinityDesc]>,
+) -> Result<u64, MsiError> {
+    use narf_interrupts::affinity::{self, AffinityError, Startup};
+    if let Some(domain) = crate::vmd_domain::domain_for_device(&cfg.device) {
+        let entry = crate::vmd_irq::assign_child_vector(
+            domain.segment,
+            cfg.device.id.class,
+            cfg.device.addr,
+            0,
+            base_irq,
+        )
+        .ok_or(MsiError::Unsupported)?;
+        let (addr, data) = crate::vmd_irq::remap_message(entry);
+        // SAFETY: forwarded.
+        unsafe { write_message(cfg, addr, data)? };
+        return Ok(addr);
+    }
+    if cfg.per_vec_mask {
+        register_maskbits(cfg, base_irq);
+    }
+    let count = u32::from(cfg.vectors_enabled()).clamp(1, 32);
+    let node = crate::numa::dev_to_node(&cfg.device);
+    let mut first_cpu = None;
+    for i in 0..count {
+        let vector = base_irq
+            .checked_add(i as u8)
+            .ok_or(MsiError::TooManyVectors)?;
+        let aff = affinity.and_then(|a| a.get(i as usize));
+        affinity::irq_domain_alloc_desc(vector, node, aff).map_err(|_| MsiError::Unsupported)?;
+        publish_msi_chip(&cfg.device, "PCI-MSI", vector, u64::from(i));
         #[cfg(target_arch = "x86_64")]
-        register_retarget(cfg, target_apic_id, base_irq);
-        for i in 0..cfg.vectors_enabled().min(32) {
-            if let Some(vector) = base_irq.checked_add(i as u8) {
-                publish_msi_chip(&cfg.device, "PCI-MSI", vector, i as u64);
+        {
+            let remapped =
+                ir_source(&cfg.device).is_some() && narf_interrupts::x86_64::remap::enabled();
+            if i > 0 && !remapped {
+                affinity::irq_startup_fixed(vector, first_cpu.unwrap_or(0));
+                continue;
             }
         }
+        let mut failed = None;
+        let cfg_ref: &MsiConfig = cfg;
+        let started = affinity::irq_startup(vector, &mut |cpu, masked| {
+            // SAFETY: forwarded; the descriptor lock serializes writers.
+            unsafe { activate_one(cfg_ref, i, cpu, base_irq, masked) }.map_err(|e| {
+                failed = Some(e);
+                AffinityError::Chip
+            })
+        });
+        match started {
+            Ok(Startup::Cpu(cpu)) if i == 0 => first_cpu = Some(cpu),
+            Ok(_) => {}
+            Err(_) => return Err(failed.unwrap_or(MsiError::Unsupported)),
+        }
     }
+    let _ = first_cpu;
+    // SAFETY: cap_offset is < 0x100 by construction; the address words
+    // stay in the type-0 header.
+    let addr = unsafe {
+        let lo = u64::from(cfg_read32(cfg.cfg_phys, cfg.cap_offset + 4));
+        let hi = if cfg.is_64bit {
+            u64::from(cfg_read32(cfg.cfg_phys, cfg.cap_offset + 8))
+        } else {
+            0
+        };
+        hi << 32 | lo
+    };
     Ok(addr)
 }
 
@@ -395,7 +480,7 @@ pub unsafe fn program_msi_message(
         return Err(MsiError::Unsupported);
     }
     // SAFETY: cap_offset is < 0x100 by construction; offsets stay
-    // in the type-0 header, as in `program_msi`.
+    // in the type-0 header, as in `write_message`.
     unsafe {
         cfg_write32(cfg.cfg_phys, cfg.cap_offset + 4, addr as u32);
         if cfg.is_64bit {

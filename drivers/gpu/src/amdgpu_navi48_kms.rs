@@ -391,6 +391,10 @@ pub fn apply_routed_vrr(
     // amdgpu is DRIVER_ATOMIC: the bridge's native atomic path validates
     // MODE_ID/format/route against this owner and commits through it.
     card.native_atomic = true;
+    // amdgpu_dm_mode_config_init: mode_config.async_page_flip. Both native
+    // presenters (Navi22's DCN 3.0, Navi48's DCN 4.0.1) program immediate
+    // flips (hubp3/hubp401_program_surface_flip_and_addr).
+    card.async_page_flip = true;
 }
 
 /// The connector index behind a native connector id.

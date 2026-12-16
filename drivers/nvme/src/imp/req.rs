@@ -1,6 +1,11 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 // SPDX-FileCopyrightText: NARF contributors
 // Linux kernel credits: see LICENSES.md.
+//
+// The CPU → hardware-queue map follows Linux block/blk-mq-cpumap.c
+// (blk_mq_map_queues, blk_mq_map_hw_queues), block/blk-mq.c
+// (blk_mq_clear_mq_map) and drivers/nvme/host/pci.c (nvme_pci_map_queues,
+// queue_irq_offset), at ~/git/linux ecd997b0189a.
 
 //! The gate-free block request path (Linux `nvme_queue_rq` and what blk-mq
 //! wraps around it): a [`NvmeRequest`] future per block request, posted on
@@ -34,6 +39,7 @@ use narf_block::{
     BoxedResult, CancelResult, LbaRange, QueueLimits,
 };
 use narf_io::DmaBuffer;
+use narf_lib::cpumask::CpuMask;
 
 use super::mq::{Cmd, CmdId, CmdOutcome, CmdResources, IoQueue, STATUS_COMMAND_ABORT_REQUESTED};
 use super::ns::NamespaceInfo;
@@ -42,6 +48,8 @@ use super::{prp, IoOpcode, NvmeError, Sqe};
 /// The gate-free data path's view of one controller.
 pub struct IoPath {
     pub queues: Vec<Arc<IoQueue>>,
+    /// Which of `queues` each CPU submits on ([`QueueMap`]).
+    pub queue_map: QueueMap,
     pub namespaces: Vec<NamespaceInfo>,
     pub primary_nsid: u32,
     pub max_transfer: u32,
@@ -73,14 +81,148 @@ impl IoPath {
     }
 }
 
-/// The queue the submitting CPU uses (Linux `blk_mq_map_queue`: CPU →
-/// hardware queue, modulo when there are fewer queues than CPUs).
-pub fn pick_queue(queues: &[Arc<IoQueue>]) -> Option<&Arc<IoQueue>> {
-    if queues.is_empty() {
-        return None;
+/// The queue the submitting CPU uses (Linux `blk_mq_map_queue` →
+/// `ctx->hctxs[type]`, i.e. `mq_map[cpu]`): `map` was built with `queues`
+/// ([`nvme_pci_map_queues`]).
+pub fn pick_queue<'a>(queues: &'a [Arc<IoQueue>], map: &QueueMap) -> Option<&'a Arc<IoQueue>> {
+    queues.get(map.queue_of(narf_lib::percpu::current_cpu()))
+}
+
+/// A controller's CPU → hardware-queue map: the `mq_map` of Linux's
+/// default `struct blk_mq_queue_map` (`HCTX_TYPE_DEFAULT`; NARF has no
+/// `write_queues` / `poll_queues` parameters, so the read and poll maps are
+/// empty). Built once per queue setup by [`nvme_pci_map_queues`].
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct QueueMap {
+    /// `mq_map[cpu]`: the queue index CPU `cpu` submits on, for
+    /// `0..nr_cpu_ids`.
+    mq_map: Vec<u16>,
+}
+
+impl QueueMap {
+    /// The map of a controller with no I/O queues yet: every CPU reads
+    /// the cleared entry.
+    pub const fn new() -> Self {
+        Self { mq_map: Vec::new() }
     }
-    let cpu = narf_lib::percpu::current_cpu();
-    queues.get(cpu % queues.len())
+
+    /// A map of `nr_cpu_ids` CPUs, every one on queue 0
+    /// (`blk_mq_clear_mq_map`, run before `map_queues`).
+    fn cleared(nr_cpu_ids: usize) -> Self {
+        Self {
+            mq_map: alloc::vec![0; nr_cpu_ids],
+        }
+    }
+
+    /// `mq_map[cpu] = queue` for each CPU of `mask` (CPUs past
+    /// `nr_cpu_ids` do not exist).
+    fn assign(&mut self, mask: &CpuMask, queue: usize) {
+        for cpu in mask.iter() {
+            if let Some(slot) = self.mq_map.get_mut(cpu) {
+                *slot = queue as u16;
+            }
+        }
+    }
+
+    /// The queue index CPU `cpu` submits on. A CPU the map was not built
+    /// for keeps the cleared entry, queue 0.
+    pub fn queue_of(&self, cpu: usize) -> usize {
+        self.mq_map.get(cpu).map_or(0, |&q| usize::from(q))
+    }
+}
+
+/// `blk_mq_map_queues(qmap)` for `nr_queues` queues at `queue_offset` 0 on
+/// the possible CPUs `possible`, with `groups` the result of
+/// `group_cpus_evenly(nr_queues)`: each queue takes the CPUs of one group
+/// (`masks[queue % nr_masks]`); without groups every possible CPU maps to
+/// the first queue.
+pub fn blk_mq_map_queues_on(
+    possible: &CpuMask,
+    nr_queues: usize,
+    groups: Option<Vec<CpuMask>>,
+) -> QueueMap {
+    let mut map = QueueMap::cleared(nr_cpu_ids(possible));
+    blk_mq_map_queues_into(&mut map, possible, nr_queues, groups);
+    map
+}
+
+/// The body of `blk_mq_map_queues`, writing over `map`.
+fn blk_mq_map_queues_into(
+    map: &mut QueueMap,
+    possible: &CpuMask,
+    nr_queues: usize,
+    groups: Option<Vec<CpuMask>>,
+) {
+    let Some(masks) = groups.filter(|m| !m.is_empty()) else {
+        map.assign(possible, 0);
+        return;
+    };
+    for queue in 0..nr_queues {
+        map.assign(&masks[queue % masks.len()], queue);
+    }
+}
+
+/// `blk_mq_map_hw_queues(qmap, dev, offset)` for `nr_queues` queues on the
+/// possible CPUs `possible`: every CPU in the affinity of the interrupt of
+/// queue `queue` (`irq_get_affinity(dev, queue + offset)`, here
+/// `affinity(queue)`) maps to that queue. If any queue's interrupt has no
+/// affinity, the map is [`blk_mq_map_queues_on`] with `groups(nr_queues)`
+/// instead. CPUs in no mask keep the cleared entry, queue 0.
+pub fn blk_mq_map_hw_queues_on(
+    possible: &CpuMask,
+    nr_queues: usize,
+    affinity: impl Fn(usize) -> Option<CpuMask>,
+    groups: impl FnOnce(usize) -> Option<Vec<CpuMask>>,
+) -> QueueMap {
+    let mut map = QueueMap::cleared(nr_cpu_ids(possible));
+    for queue in 0..nr_queues {
+        let Some(mask) = affinity(queue) else {
+            blk_mq_map_queues_into(&mut map, possible, nr_queues, groups(nr_queues));
+            return map;
+        };
+        map.assign(&mask, queue);
+    }
+    map
+}
+
+/// `nr_cpu_ids`: one past the highest possible CPU.
+fn nr_cpu_ids(possible: &CpuMask) -> usize {
+    possible.last().map_or(1, |cpu| cpu + 1)
+}
+
+/// `queue_irq_offset(dev)`: with more than one vector the admin queue
+/// takes vector 0 and I/O queue `i` vector `i + 1`.
+pub fn queue_irq_offset(num_vecs: usize) -> usize {
+    usize::from(num_vecs > 1)
+}
+
+/// `nvme_pci_map_queues(set)` for the default map: `vectors[i]` is the
+/// interrupt vector of I/O queue `i` (`None`: created polled), `num_vecs`
+/// the device vectors allocated, the admin queue's included. The queues
+/// follow their interrupts' managed affinity (`blk_mq_map_hw_queues` at
+/// [`queue_irq_offset`]) — the CPUs whose completions the queue's
+/// interrupt is spread to submit on it — or, sharing the admin vector,
+/// [`blk_mq_map_queues_on`].
+///
+/// `irq_get_affinity` is `pci_irq_get_affinity`: the vector's
+/// allocation-time mask, `NULL` for a vector allocated without an affinity
+/// descriptor. Every I/O vector is past `pre_vectors`, so it has a
+/// descriptor exactly when it is managed, and a managed vector's mask
+/// cannot change.
+pub fn nvme_pci_map_queues(vectors: &[Option<u8>], num_vecs: usize) -> QueueMap {
+    use narf_interrupts::affinity::{irq_get_affinity, irqd_affinity_is_managed};
+    let possible = narf_lib::smp::possible_mask();
+    let groups = narf_interrupts::group_cpus::group_cpus_evenly;
+    let nr_queues = vectors.len();
+    if queue_irq_offset(num_vecs) != 0 {
+        let affinity = |queue: usize| {
+            let v = vectors.get(queue).copied().flatten()?;
+            irqd_affinity_is_managed(v).then(|| irq_get_affinity(v))
+        };
+        blk_mq_map_hw_queues_on(&possible, nr_queues, affinity, groups)
+    } else {
+        blk_mq_map_queues_on(&possible, nr_queues, groups(nr_queues))
+    }
 }
 
 /// Validate an NVM Read/Write of `n_blocks` at `lba` against `ns` and
@@ -495,7 +637,7 @@ impl NvmeRequest {
             return Ok(Err(Stall::NoPath));
         };
         let ns = path.ns(self.nsid).ok_or(BlockError::DeviceRemoved)?;
-        let Some(q) = pick_queue(&path.queues) else {
+        let Some(q) = pick_queue(&path.queues, &path.queue_map) else {
             return Ok(Err(Stall::NoPath));
         };
         let Some(tag) = q.try_alloc_tag(Some(cx.waker())) else {

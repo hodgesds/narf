@@ -86,6 +86,13 @@ pub struct BootOptions<'a> {
     /// 2026-12-04 Radeon 780M checkpoint; `=0` opts out to the boot
     /// framebuffer; see [`crate::amdgpu_phoenix_handoff`].
     pub phoenix_native_display: bool,
+    /// `amdgpu.performance_level=<level>`: the
+    /// `power_dpm_force_performance_level` value applied once DPM is up, as
+    /// written (a bare key reads as empty). NARF-only: Linux boots every
+    /// device at `auto`, NARF boots discrete GPUs at `high`; see
+    /// [`crate::amdgpu_dpm_level`] for the default, validation and the
+    /// divergence.
+    pub performance_level: Option<&'a str>,
 }
 /// `amdgpu_pp_feature_mask`'s default (amdgpu_drv.c).
 // linux-lit: 0xfff7bfff=amdgpu_pp_feature_mask default
@@ -177,6 +184,7 @@ impl<'a> BootOptions<'a> {
                 _ => u32::MAX,
             },
             phoenix_native_display: switch("amdgpu.phoenix_native_display", None, true),
+            performance_level: value("amdgpu.performance_level").map(|v| v.unwrap_or("")),
         }
     }
 }

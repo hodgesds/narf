@@ -23,8 +23,8 @@ use narf_lib::id::DomainId;
 use narf_lib::sync::IrqSafeSpinLock;
 
 use crate::pci::{
-    discover, enable_msix_queue, map_cap, VirtioCaps, VirtioPciError, VirtioRegion,
-    CC_DEVICE_FEATURE, CC_DEVICE_FEATURE_SELECT, CC_DEVICE_STATUS, CC_DRIVER_FEATURE,
+    discover, enable_msix_queue_affinity, map_cap, vp_vq_affinity, VirtioCaps, VirtioPciError,
+    VirtioRegion, CC_DEVICE_FEATURE, CC_DEVICE_FEATURE_SELECT, CC_DEVICE_STATUS, CC_DRIVER_FEATURE,
     CC_DRIVER_FEATURE_SELECT, CC_NUM_QUEUES, CC_QUEUE_DESC, CC_QUEUE_DEVICE, CC_QUEUE_DRIVER,
     CC_QUEUE_ENABLE, CC_QUEUE_NOTIFY_OFF, CC_QUEUE_SELECT, CC_QUEUE_SIZE,
 };
@@ -201,8 +201,20 @@ impl VirtioScsiPci {
         cap: &Cap<BusDeviceCap, Write>,
         device: &BusDevice,
     ) -> Result<u8, VirtioPciError> {
+        // Linux `virtscsi_init`: `struct irq_affinity desc = { .pre_vectors =
+        // 2 }` over the control, event and request queues, so the first
+        // request queue's vector (the third queue vector) is managed.
+        let masks = vp_vq_affinity(
+            Some(narf_interrupts::group_cpus::IrqAffinity {
+                pre_vectors: 2,
+                ..Default::default()
+            }),
+            3,
+        );
+        let desc = masks.as_ref().and_then(|m| m.get(usize::from(CMDQ0_IDX)));
         // SAFETY: caller-asserted.
-        let (v, table) = unsafe { enable_msix_queue(&self.common, cap, device, CMDQ0_IDX)? };
+        let (v, table) =
+            unsafe { enable_msix_queue_affinity(&self.common, cap, device, CMDQ0_IDX, desc)? };
         self.irq_vector = Some(v);
         self.msix = Some(table);
         Ok(v)

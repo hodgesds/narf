@@ -9,15 +9,20 @@ use crate::amdgpu_navi22_power_policy::{
 };
 use narf_kernel_test::{kernel_test_in, TestResult};
 
-/// Level and mask parsing follow the Linux sysfs spellings; unsupported
-/// Linux levels are refused rather than silently mapped.
+/// Level and mask parsing follow the Linux sysfs spellings: every level is
+/// accepted but `perf_determinism`, which sienna_cichlid refuses.
 fn rdna2_power_controls_parse_linux_spellings() -> TestResult {
     let levels = [
-        ("auto\n", Ok(GfxLevel::Auto)),
-        ("low", Ok(GfxLevel::Low)),
-        (" high ", Ok(GfxLevel::High)),
-        ("manual", Err(FsError::Unsupported)),
-        ("profile_peak", Err(FsError::Unsupported)),
+        ("auto\n", Ok(ForcedLevel::Auto)),
+        ("low", Ok(ForcedLevel::Low)),
+        (" high ", Ok(ForcedLevel::High)),
+        ("manual", Ok(ForcedLevel::Manual)),
+        ("profile_standard", Ok(ForcedLevel::ProfileStandard)),
+        ("profile_min_sclk", Ok(ForcedLevel::ProfileMinSclk)),
+        ("profile_min_mclk", Ok(ForcedLevel::ProfileMinMclk)),
+        ("profile_peak", Ok(ForcedLevel::ProfilePeak)),
+        ("profile_exit", Ok(ForcedLevel::ProfileExit)),
+        ("perf_determinism", Err(FsError::InvalidData)),
         ("turbo", Err(FsError::InvalidData)),
     ];
     if levels.iter().any(|(text, want)| parse_level(text) != *want) {
@@ -118,7 +123,10 @@ fn rdna2_power_controls_refuse_without_device() -> TestResult {
     if request_level("high") != Err(FsError::NoDevice)
         || request_features("0x0") != Err(FsError::NoDevice)
         || request_level("bogus") != Err(FsError::InvalidData)
+        || request_profile("1\n") != Err(FsError::NoDevice)
+        || request_profile("7\n") != Err(FsError::InvalidData)
         || !features().is_empty()
+        || !profiles().is_empty()
         || level() != "auto"
     {
         return TestResult::Fail("controls acted without a device");
@@ -128,4 +136,27 @@ fn rdna2_power_controls_refuse_without_device() -> TestResult {
 kernel_test_in!(
     "drivers/gpu/navi22-power",
     rdna2_power_controls_refuse_without_device
+);
+
+/// The sysfs read reports the level the owner applied, in Linux's spelling,
+/// for every level (the boot level included: `publish` stores it the same
+/// way a write does).
+fn rdna2_power_controls_level_reads_back_applied_level() -> TestResult {
+    if ready() {
+        return TestResult::Skip("an RX 6000 boot published its controls");
+    }
+    let saved = LEVEL.load(Ordering::Acquire);
+    let mut result = TestResult::Pass;
+    for want in crate::amdgpu_dpm_level::LEVELS {
+        LEVEL.store(want.code(), Ordering::Release);
+        if level() != want.name() || applied_level() != want {
+            result = TestResult::Fail("level readback");
+        }
+    }
+    LEVEL.store(saved, Ordering::Release);
+    result
+}
+kernel_test_in!(
+    "drivers/gpu/navi22-power",
+    rdna2_power_controls_level_reads_back_applied_level
 );

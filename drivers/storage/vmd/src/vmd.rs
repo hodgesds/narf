@@ -1,6 +1,10 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 // SPDX-FileCopyrightText: NARF contributors
 // Linux kernel credits: see LICENSES.md.
+//
+// Bridge interrupt vector placement follows Linux
+// drivers/pci/controller/vmd.c (vmd_alloc_irqs), at ~/git/linux
+// ecd997b0189a.
 
 //! Intel VMD (Volume Management Device) bridge enumeration, MEMBAR
 //! resource windows, and MSI remapping.
@@ -456,11 +460,15 @@ unsafe fn setup_irq_domain(
     let mut registered = false;
     let outcome = (|| -> Result<(), VmdError> {
         for (i, &v) in vectors.iter().enumerate() {
+            // Linux `vmd_alloc_irqs`: `pci_alloc_irq_vectors(dev,
+            // first_vec + 1, msix_count, PCI_IRQ_MSIX)` — no
+            // `PCI_IRQ_AFFINITY`, so each entry is unmanaged and the
+            // interrupt core places it (`irq_default_affinity`).
             // SAFETY: this probe owns the bridge's MSI-X table; the
-            // bridge lives on the host segment, so program_vector
+            // bridge lives on the host segment, so activate_vector
             // takes the native path (no remap interposition).
             // SAFETY: Valid memory or trusted environment
-            unsafe { table.program_vector(i as u16, 0, v) }
+            unsafe { table.activate_vector(i as u16, v, None) }
                 .map_err(|_| VmdError::IrqSetupFailed)?;
         }
         // SAFETY: caller owns the bridge's cfg space.

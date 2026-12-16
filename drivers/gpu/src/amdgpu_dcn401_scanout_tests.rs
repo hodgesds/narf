@@ -598,6 +598,88 @@ kernel_test_in!(
     dcn401_scanout_flip_fires_drr_manual_trigger_only_when_active
 );
 
+/// An async commit's flip (amdgpu_dm's flip_immediate):
+/// hubp401_program_surface_flip_and_addr's immediate SURFACE_FLIP_TYPE and
+/// the fast update's SURFACE_GSL_ENABLE on each re-addressed HUBP before
+/// its address, under the OTG lock; the latch is awaited as for a VSYNC
+/// flip, then both return to VSYNC with GSL off, so the pipe passes the
+/// plane-update preflight again. A VSYNC flip writes neither.
+fn dcn401_scanout_immediate_flip_types_each_hubp_and_restores_vsync() -> TestResult {
+    const BACK: u64 = 0x8_0090_0000;
+    for odm in [None, Some(3)] {
+        let pipe = 1;
+        let mut e = staged_odm(pipe, odm);
+        let mut p = target(pipe);
+        if let Some(q) = odm {
+            p.odm = SplitPipes::one(q);
+        }
+        if run(e.start_fetch(p)).is_err() || e.flip_quiet(pipe).is_err() {
+            return TestResult::Fail("start");
+        }
+        let l = e.layout;
+        let hubps: alloc::vec::Vec<u8> = core::iter::once(pipe).chain(odm).collect();
+        e.io.log.clear();
+        let next = Pipe { address: BACK, ..p };
+        if run(e.flip_from(next, Some(p), false)).is_err() {
+            return TestResult::Fail("VSYNC flip");
+        }
+        if e.io
+            .log
+            .iter()
+            .any(|&(at, _)| hubps.iter().any(|&q| at == l.hubp(q, FLIP2)))
+        {
+            return TestResult::Fail("VSYNC flip wrote FLIP_CONTROL2");
+        }
+        e.io.log.clear();
+        if run(e.flip_from(p, Some(next), true)).is_err() || e.live_fetch(pipe, ADDR).is_err() {
+            return TestResult::Fail("immediate flip");
+        }
+        let log = &e.io.log;
+        let at = |reg: u64, set: bool| {
+            log.iter().position(|&(a, v)| {
+                a == reg && (v & (SURFACE_FLIP_TYPE | SURFACE_GSL_ENABLE) != 0) == set
+            })
+        };
+        let lock = log
+            .iter()
+            .position(|&(a, v)| a == l.otg(pipe, LOCK) && v & LOCK_REQUEST != 0);
+        let unlock = log
+            .iter()
+            .position(|&(a, v)| a == l.otg(pipe, LOCK) && v & LOCK_REQUEST == 0);
+        let (Some(lock), Some(unlock)) = (lock, unlock) else {
+            return TestResult::Fail("immediate flip not under the OTG lock");
+        };
+        for &q in &hubps {
+            let address = log.iter().position(|&(a, _)| a == l.hubp(q, ADDRESS));
+            match (
+                at(l.hubp(q, FLIP2), true),
+                at(l.hubp(q, FLIP), true),
+                address,
+            ) {
+                (Some(g), Some(t), Some(a)) if lock < g && g < a && t < a && a < unlock => {}
+                _ => return TestResult::Fail("HUBP not typed immediate before its address"),
+            }
+            match (at(l.hubp(q, FLIP2), false), at(l.hubp(q, FLIP), false)) {
+                (Some(g), Some(t)) if g > unlock && t > unlock => {}
+                _ => return TestResult::Fail("HUBP not restored to VSYNC after the latch"),
+            }
+            if e.io.get(l.hubp(q, FLIP)) & SURFACE_FLIP_TYPE != 0
+                || e.io.get(l.hubp(q, FLIP2)) & SURFACE_GSL_ENABLE != 0
+            {
+                return TestResult::Fail("immediate state left on the HUBP");
+            }
+        }
+        if e.flip_quiet(pipe).is_err() {
+            return TestResult::Fail("pipe not quiet after the immediate flip");
+        }
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "drivers/gpu/dcn401-scanout",
+    dcn401_scanout_immediate_flip_types_each_hubp_and_restores_vsync
+);
+
 fn dcn401_scanout_cursor_programs_under_its_lock_and_stops_with_fetch() -> TestResult {
     for pipe in crate::amdgpu_rdna4::pipe_pool().pipes() {
         let mut e = staged(pipe);
@@ -833,7 +915,7 @@ fn overlays_on(pipe: u8, a: u8, b: u8) -> TestResult {
     let mut next = p;
     next.overlays[1] = overlay(b, None, OVERLAY_B + 0x1000);
     e.io.log.clear();
-    if run(e.flip_from(next, Some(p))).is_err() {
+    if run(e.flip_from(next, Some(p), false)).is_err() {
         return TestResult::Fail("overlay flip");
     }
     let addressed: alloc::vec::Vec<u8> = [pipe, a, b]

@@ -506,17 +506,23 @@ impl narf_filesystem::DrmFence for VblankFence {
     }
 }
 
-/// How a leaf fence's completion is discovered, which decides the file's
-/// `poll_deadline`.
+/// How a leaf fence's completion is discovered, which decides how the
+/// file's completion watch waits for it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum PointKind {
-    /// Driver completion object, with a 1 ms fallback where no IRQ hint exists.
+    /// Driver completion object: its completion hint, rechecked every
+    /// [`DEVICE_RECHECK_NS`] (the only wake for a fence that has no hint).
     Device,
     /// Time-based fence signalling at this `CLOCK_MONOTONIC` instant.
     Vblank(u64),
     /// Signalled from birth.
     Stub,
 }
+
+/// How often a sync_file's completion watch looks at a pending device fence
+/// again. A fence with a completion hint (its interrupt) wakes the watch
+/// sooner; for one without, this is the only wake.
+const DEVICE_RECHECK_NS: u64 = 1_000_000;
 
 /// One leaf of a sync_file's fence (Linux `dma_fence_unwrap` yields these).
 struct SyncPoint {
@@ -617,7 +623,8 @@ fn strscpy(dst: &mut [u8], src: &[u8]) {
 /// `DMA_BUF_IOCTL_IMPORT_SYNC_FILE` reject arbitrary descriptors exactly
 /// like `sync_file_fdget()` does on Linux.
 struct DrmSyncFile {
-    /// Only a file observed through poll/epoll needs a device completion watch.
+    /// `sync_file->wq`: only a file observed through poll/epoll needs a
+    /// completion watch.
     ready: narf_lib::sync::OnceLock<Option<Arc<narf_lib::readiness::Readiness>>>,
     /// `dma_fence_unwrap` leaves; never empty.
     points: Vec<SyncPoint>,
@@ -697,18 +704,16 @@ impl DrmSyncFile {
         }
     }
 
-    /// One shared readiness level for all pollers of this sync_file. Let only
-    /// the successful installer start the watch. Time-only and unsupported
-    /// files keep their original poll deadlines.
+    /// One shared readiness level for all pollers of this sync_file
+    /// (`sync_file->wq`). As `sync_file_poll` adds its one fence callback on
+    /// the first poll (`POLL_ENABLED`), the first poll of a file with a
+    /// pending leaf starts the one completion watch that raises the level;
+    /// only the successful installer starts it. A file already signalled
+    /// needs no watch: its level never changes again.
     fn completion_readiness(&self) -> Option<&narf_lib::readiness::Readiness> {
         if self.ready.get().is_none() {
-            let now = narf_time::monotonic_ns();
-            let native = self.points.iter().any(|p| {
-                p.kind == PointKind::Device
-                    && !p.signalled()
-                    && p.fence.clone().completion_hint(now).is_some()
-            });
-            let cell = native.then(|| Arc::new(narf_lib::readiness::Readiness::new(0)));
+            let pending = self.points.iter().any(|p| !p.signalled());
+            let cell = pending.then(|| Arc::new(narf_lib::readiness::Readiness::new(0)));
             if self.ready.set(cell.clone()).is_ok() {
                 if let Some(cell) = cell {
                     narf_scheduler::spawn(Self::watch_completion(
@@ -721,6 +726,10 @@ impl DrmSyncFile {
         self.ready.get().and_then(Option::as_deref)
     }
 
+    /// `fence_check_cb_func`: raise the file's level once every leaf has
+    /// signalled. A time-based leaf is waited for with a timer at its signal
+    /// time; a device leaf with its completion hint (the fence interrupt),
+    /// looked at again every [`DEVICE_RECHECK_NS`] in case it has none.
     async fn watch_completion(
         cell: alloc::sync::Weak<narf_lib::readiness::Readiness>,
         points: Vec<SyncPoint>,
@@ -732,10 +741,10 @@ impl DrmSyncFile {
                     return;
                 }
                 let now = narf_time::monotonic_ns();
-                let mut deadline = now.saturating_add(1_000_000);
-                if let PointKind::Vblank(at) = point.kind {
-                    deadline = deadline.min(at);
-                }
+                let deadline = match point.kind {
+                    PointKind::Vblank(at) => at,
+                    PointKind::Device | PointKind::Stub => now.saturating_add(DEVICE_RECHECK_NS),
+                };
                 let mut hint = point.fence.clone().completion_hint(deadline);
                 let mut timer = core::pin::pin!(narf_time::SleepUntil::new(
                     narf_time::Deadline::after_ns(deadline.saturating_sub(now)).as_instant()
@@ -1067,46 +1076,14 @@ impl narf_filesystem::FileOps for DrmSyncFile {
         }
     }
 
+    /// `poll_wait(file, &sync_file->wq, wait)`: a pending file's completion
+    /// watch raises this level, so poll and epoll park on it with no timer.
     fn readiness(&self) -> Option<&narf_lib::readiness::Readiness> {
         self.completion_readiness()
     }
 
-    /// The earliest instant an unsignalled leaf needs re-examining: a
-    /// time-based leaf's signal time (`poll.rs::poll_nearest_deadline`
-    /// clamps a parked poll to it, so a compositor sleeping on an atomic
-    /// out-fence wakes at the vblank), or a 1 ms re-poll for a device leaf,
-    /// when no completion watch could be armed.
-    ///
-    /// Once everything has signalled the file keeps publishing an (expired)
-    /// deadline until poll observes the level: expiry between poll's
-    /// readiness scan and this lookup would otherwise produce `None` and
-    /// park the caller forever with no future edge to wake it. Only a file
-    /// made solely of born-signalled stubs, which no scan can see pending,
-    /// publishes none.
-    fn poll_deadline(&self) -> Option<u64> {
-        if self.ready.get().is_some_and(Option::is_some) {
-            return None;
-        }
-        let now = narf_time::wall::monotonic_ns();
-        let mut pending = None::<u64>;
-        let mut settled = None::<u64>;
-        for point in &self.points {
-            let deadline = match point.kind {
-                PointKind::Stub => continue,
-                PointKind::Vblank(deadline) => deadline,
-                PointKind::Device => now.saturating_add(1_000_000),
-            };
-            let slot = if point.signalled() {
-                &mut settled
-            } else {
-                &mut pending
-            };
-            *slot = Some(slot.map_or(deadline, |current| current.min(deadline)));
-        }
-        pending.or(settled)
-    }
-
-    /// Poll can park on the native watch or the published fallback deadline.
+    /// A pending file's level is raised by its completion watch; a signalled
+    /// one is readable for good.
     fn readiness_notifies(&self) -> bool {
         true
     }
@@ -1142,41 +1119,41 @@ mod tests {
         }
     }
 
-    fn smoke_drm_sync_file_poll_deadlines_close_lost_wake_races() -> TestResult {
-        let device = DrmSyncFile::device(Arc::new(PendingFence));
-        let before = narf_time::wall::monotonic_ns();
-        let Some(repoll) = FileOps::poll_deadline(&device) else {
-            return TestResult::Fail("device fence has no completion re-poll deadline");
-        };
-        if repoll < before.saturating_add(1_000_000) {
-            return TestResult::Fail("device fence re-poll deadline is not in the future");
+    /// `sync_file_poll`: every file with a pending leaf parks its pollers on
+    /// `sync_file->wq`, which its completion watch wakes; none publishes a
+    /// re-poll deadline. A signalled file is readable with nothing to wait on.
+    fn smoke_drm_sync_file_poll_waits_on_the_file_not_a_deadline() -> TestResult {
+        // Near enough that the watches this starts end soon after the test.
+        let far = narf_time::wall::monotonic_ns().saturating_add(50_000_000);
+        let pending = [
+            DrmSyncFile::device(Arc::new(PendingFence)),
+            DrmSyncFile::vblank(far),
+            DrmSyncFile::merge(
+                &DrmSyncFile::vblank(far),
+                &DrmSyncFile::vblank(1),
+                &[0; 32],
+            ),
+        ];
+        for file in &pending {
+            if FileOps::poll_deadline(file).is_some() {
+                return TestResult::Fail("pending sync_file published a re-poll deadline");
+            }
+            if FileOps::readiness(file).is_none() || FileOps::poll_readiness(file) != 0 {
+                return TestResult::Fail("pending sync_file has no wait queue to park on");
+            }
         }
-
-        // An expired non-zero time fence must retain its deadline until the
-        // readiness scan observes it. Returning None here strands a poll when
-        // expiry races the scan-to-park window.
-        let expired = DrmSyncFile::vblank(1);
-        if FileOps::poll_deadline(&expired) != Some(1) {
-            return TestResult::Fail("expired time fence stopped publishing its deadline");
-        }
-
-        let signalled = DrmSyncFile::signalled_stub();
-        if FileOps::poll_deadline(&signalled).is_some() {
-            return TestResult::Fail("pre-signalled time fence published a deadline");
-        }
-
-        // A multi-leaf file waits on its earliest pending leaf: the pending
-        // vblank, not the already-expired one.
-        let far = narf_time::wall::monotonic_ns().saturating_add(60_000_000_000);
-        let mixed = DrmSyncFile::merge(&DrmSyncFile::vblank(far), &expired, &[0; 32]);
-        if FileOps::poll_deadline(&mixed) != Some(far) {
-            return TestResult::Fail("merged file did not publish its pending leaf deadline");
+        for file in [DrmSyncFile::vblank(1), DrmSyncFile::signalled_stub()] {
+            if FileOps::poll_deadline(&file).is_some()
+                || FileOps::poll_readiness(&file) != narf_filesystem::POLL_IN
+            {
+                return TestResult::Fail("signalled sync_file not readable without a deadline");
+            }
         }
         TestResult::Pass
     }
     kernel_test_in!(
         "syscall_abi",
-        smoke_drm_sync_file_poll_deadlines_close_lost_wake_races
+        smoke_drm_sync_file_poll_waits_on_the_file_not_a_deadline
     );
 
     // __dma_fence_unwrap_merge drops signalled leaves, keeps one fence per

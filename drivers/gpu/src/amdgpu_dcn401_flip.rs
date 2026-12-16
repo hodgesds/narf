@@ -391,7 +391,7 @@ impl Surfaces {
             return Err(Error::Invalid);
         }
         let sources = core::array::from_fn(|k| (planes & 1 << k != 0).then_some(FlipSource::Back));
-        self.flip_sources(e, pipe, sources, crystal_khz, owners)
+        self.flip_sources(e, pipe, sources, crystal_khz, owners, false)
             .await
     }
     /// Flip each plane `sources` names (index 0 the primary, k the k-th
@@ -404,6 +404,8 @@ impl Surfaces {
     /// plane's report, in plane order. A plane flipped to its back buffer
     /// swaps it with the staged buffer it showed (if it showed one); one
     /// flipped to a client framebuffer keeps both staged buffers unfetched.
+    /// With `immediate` (an async commit's flip_immediate) the HUBPs take
+    /// their new addresses as they next fetch (`Engine::flip_from`).
     pub(in crate::amdgpu_dcn401_otg) async fn flip_sources<I: Io>(
         &mut self,
         e: &mut Engine<I>,
@@ -411,6 +413,7 @@ impl Surfaces {
         sources: [Option<FlipSource>; 1 + MAX_OVERLAYS],
         crystal_khz: u32,
         mut owners: impl FnMut() -> Result<(dccg::Applied, DisplayContext), Error>,
+        immediate: bool,
     ) -> Result<[Option<FlipDone>; 1 + MAX_OVERLAYS], Error> {
         let running = e.status.scanout.ok_or(Error::Invalid)?;
         if e.status.state != State::ScanoutRunning(pipe) || running.pipe != pipe {
@@ -485,7 +488,7 @@ impl Surfaces {
             for (q, from, to, _) in flips.iter().flatten() {
                 e.retarget(*q, *from, *to)?;
             }
-            let frame = e.flip_from(next, Some(p)).await?;
+            let frame = e.flip_from(next, Some(p), immediate).await?;
             if owners()? != current {
                 return Err(Error::Busy);
             }
@@ -674,7 +677,7 @@ impl Otg {
     }
     /// Flip display `pipe`'s planes to what `sources` names (`flip_sources`):
     /// back buffers and client framebuffers scanned out in place, at the
-    /// same VUPDATE.
+    /// same VUPDATE, or immediately when `immediate`.
     /// # Safety
     /// As for `flip`, for every flipping back buffer; every client
     /// framebuffer must stay pinned in VRAM, unmoved and unfreed, until a
@@ -687,6 +690,7 @@ impl Otg {
         sources: [Option<FlipSource>; 1 + MAX_OVERLAYS],
         crystal_khz: u32,
         firmware: Option<&mut crate::amdgpu_dmub_navi48::Dmub>,
+        immediate: bool,
     ) -> Result<[Option<FlipDone>; 1 + MAX_OVERLAYS], Error> {
         let (clocks, dccg, gmc) = owners;
         self.0.select_display(pipe)?;
@@ -704,11 +708,11 @@ impl Otg {
             }
             let mut loan = firmware_timing::Loan::native(&mut self.0, &mut self.2, dmub)?;
             self.1
-                .flip_sources(&mut *loan, pipe, sources, crystal_khz, current)
+                .flip_sources(&mut *loan, pipe, sources, crystal_khz, current, immediate)
                 .await
         } else {
             self.1
-                .flip_sources(&mut self.0, pipe, sources, crystal_khz, current)
+                .flip_sources(&mut self.0, pipe, sources, crystal_khz, current, immediate)
                 .await
         }
     }

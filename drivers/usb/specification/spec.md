@@ -913,6 +913,15 @@ also consult upstream Linux GPL sources.
   module replays the built-in open sequence (`serial::port::init_prefix` +
   `configure_plan` at `LineSettings::default`), so both builds program
   identical values.
+- Feature `ecm-module-only`: the attach cascade skips CDC-ECM and its
+  class-registry entry is not registered, so ECM functions (Comm 02/06)
+  reach a loadable `cdc_ecm` module's match
+  (`narf-drivers-usb-cdc-ecm`). That crate's codec (descriptor walk with
+  the built-in acceptance rule, notification decode, iMACAddress decode,
+  packet-filter encoding) is shared by both builds — `cdc_ecm` takes its
+  request/notification constants and notification decoder from it — and
+  the module replays the built-in bind order over the `narf_usb_*`
+  datapath, publishing a netif with raw-frame TX/RX.
 - Disconnect lifecycle: the supervisor polls connection state each cycle.
   A claimed root port (or bound hub downstream port) that leaves the
   connected set is detached via `attach::detach_slot`: class bindings are

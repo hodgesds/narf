@@ -75,7 +75,12 @@ multipath / fabrics (defer).
   Features — Number of Queues), the MSI-X table and the IDT vector supply
   — each a *bound on the count*, as in Linux `nvme_setup_irqs`, never a
   reason to fall back to polling (a table with fewer entries than CPUs
-  gives `size − 1` MSI-X queues); a CPU submits on queue `cpu % n`.
+  gives `size − 1` MSI-X queues); a CPU submits on the queue the
+  controller's CPU → queue map names (`req::QueueMap`, built once per queue
+  setup by `req::nvme_pci_map_queues` — Linux `nvme_pci_map_queues` →
+  `blk_mq_map_hw_queues`: every CPU in a queue vector's managed affinity
+  maps to that queue; `blk_mq_map_queues` when the I/O queue shares the
+  admin vector).
   Completions are consumed as `nvme-pci` consumes them: on an IRQ-driven
   queue only the queue's MSI-X handler (installed with the queue as its
   cookie, Linux `nvme_irq` → `nvme_process_cq`) reaps the CQ, matching
@@ -136,7 +141,8 @@ multipath / fabrics (defer).
   **Self-diagnosis of the completion path** (one boot answers "do this
   drive's interrupts arrive?"): `create_io_queues_preferred` logs
   `nvme: <bdf>: <n> I/O queue(s), <mode>, depth <d>, <cpus> CPU(s): q<i>
-  vec <v> msix <e> apic <a>; …` — `mode` is `msix` or `polled (<the step
+  vec <v> msix <e> cpu <c>; …` (`cpu`: where the interrupt core delivers
+  the vector now) — `mode` is `msix` or `polled (<the step
   that gave MSI-X up>)` — and `/proc/narf/nvme_queues` lists, per queue,
   the same route with `isr_runs`, `reaped_isr`, `reaped_poll`,
   `irq_missed`, `slow_pickups` (ISR-published completions the waiter
@@ -298,11 +304,17 @@ multipath / fabrics (defer).
   controller instead). MSI-X entry 0 stays the admin queue's (Linux
   `nvme_create_cq`: `vector = num_vecs == 1 ? 0 : qid`); I/O queues
   use entries `1..=granted` with `IV = qid`, `IEN = 1`, one IDT
-  vector + installed handler each. Every entry is steered at one CPU —
-  logical CPU 0 (the boot CPU), resolved to its real APIC ID with
-  `narf_interrupts::apic_id_of_cpu` (a literal 0 only when the topology
-  is unknown) — since
-  completions are consumed by whichever CPU is waiting. An entry that
+  vector + installed handler each. The driver never picks a CPU: entries
+  are activated (`MsixTable::activate_vector`) with Linux's placement and
+  the interrupt core chooses the CPU. The admin entry is unmanaged
+  (`nvme_pci_enable` → `pci_alloc_irq_vectors(pdev, 1, 1, ..)`,
+  `irq_default_affinity`) and keeps that as `nvme_setup_irqs`' pre-vector;
+  the I/O entries take `irq_create_affinity_masks(num_vecs, { pre_vectors:
+  1, calc_sets: nvme_calc_irq_sets })` (NARF has no `write_queues` /
+  `poll_queues`, so one set) — managed, spread over the CPUs — after
+  `irq_calc_affinity_vectors` as `pci_alloc_irq_vectors_affinity` runs
+  it. Completions are reaped in the vector's handler on the CPU it is
+  delivered to (`nvme_irq`). An entry that
   cannot be programmed is never advertised as a vector: a failed admin
   entry leaves the admin queue vector-less (so a single I/O queue that
   would share entry 0 is created with IEN=0); a failed single-I/O-queue
@@ -514,8 +526,8 @@ GPL Linux source consulted.
 **Decision:** **one I/O queue per CPU**, capped at the
 device's `MaxQueueCount`. The driver creates queues at
 bring-up sized to `min(cpu_count, max_q_count_supported)`.
-Each queue is bound to a specific CPU's APIC ID for MSI-X
-delivery.
+Each queue's MSI-X vector is managed and spread over a group of
+CPUs (Linux `nvme_setup_irqs`); those CPUs submit on it.
 
 Per-domain queues were considered but rejected: domains
 multiplex onto CPUs (per `memory/spec` §8.1), so a
@@ -523,7 +535,7 @@ per-CPU queue serves all the domains running on that CPU
 without per-domain bookkeeping.
 
 I/O submissions choose a queue based on the submitting
-task's CPU affinity. Cross-CPU queue submissions are
+CPU (the controller's CPU → queue map). Cross-CPU queue submissions are
 permitted (with the obvious cache-locality cost).
 
 ### 8.2 CMB / HMB (resolved)

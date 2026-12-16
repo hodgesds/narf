@@ -1505,6 +1505,7 @@ dependencies = [
  "narf-arch",
  "narf-block",
  "narf-capabilities",
+ "narf-driver-macros",
  "narf-driver-runtime",
  "narf-drivers",
  "narf-drivers-fs-ext2",
@@ -2865,6 +2866,7 @@ dependencies = [
  "narf-drivers-fingerprint",
  "narf-drivers-leds",
  "narf-drivers-sound",
+ "narf-drivers-usb-cdc-ecm",
  "narf-drivers-usb-ch341",
  "narf-drivers-usb-cp210x",
  "narf-drivers-usb-ftdi",
@@ -2887,6 +2889,13 @@ dependencies = [
  "narf-power",
  "narf-scheduler",
  "narf-time",
+]
+
+[[package]]
+name = "narf-drivers-usb-cdc-ecm"
+version = "7.0.0"
+dependencies = [
+ "narf-driver-macros",
 ]
 
 [[package]]
@@ -3819,6 +3828,7 @@ version = "7.0.0"
 dependencies = [
  "narf-acpi",
  "narf-arch",
+ "narf-boot",
  "narf-console",
  "narf-firmware-fdt",
  "narf-kernel-test",
