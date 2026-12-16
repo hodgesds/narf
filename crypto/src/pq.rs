@@ -45,7 +45,7 @@ use core::marker::PhantomData;
 
 use alloc::vec::Vec;
 
-use narf_capabilities::{Cap, CapKind, CapType, Grant, Invoke, Read};
+use narf_capabilities::{Cap, Grant, Invoke, Read};
 use zeroize::Zeroizing;
 
 use crate::api::{self, KemTfm};
