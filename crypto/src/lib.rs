@@ -58,6 +58,7 @@ pub mod chacha20;
 pub mod cmac_aes128;
 pub mod cmac_aes256;
 pub mod curve25519;
+pub mod ecc;
 pub mod ed25519;
 #[cfg(feature = "kernel")]
 mod entropy;

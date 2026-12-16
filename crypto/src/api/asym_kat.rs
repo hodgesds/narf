@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 // SPDX-FileCopyrightText: NARF contributors
 // Related Linux source (v7.3-rc4): crypto/testmgr.c, crypto/rsa.c,
-// crypto/rsa-pkcs1pad.c, crypto/rsassa-pkcs1.c.
+// crypto/rsa-pkcs1pad.c, crypto/rsassa-pkcs1.c, crypto/ecdsa.c,
+// crypto/ecdh.c.
 // Linux kernel credits: see LICENSES.md.
 
 //! Known-answer vectors for the RSA and NIST-curve algorithms
@@ -13,8 +14,12 @@
 //! and DigestInfo signatures). Signatures sign the named hash of
 //! `"narf pkcs1 kat"`; `pkcs1(rsa,none)` signs `MD5 ‖ SHA-1` of it, the
 //! TLS 1.1 shape.
+//!
+//! The ECDSA vectors are RFC 6979 A.2.6 (P-384) and A.2.7 (P-521),
+//! deterministic ECDSA also reproduced by OpenSSL 3.5. The ECDH vector
+//! was generated for NARF (see it).
 
-use super::testmgr::{AkVector, SigVector};
+use super::testmgr::{AkVector, KppVector, SigVector};
 
 /// RSA-1024 `RSAPrivateKey` (DER).
 pub(crate) const RSA1024_SK: &str =
@@ -578,6 +583,100 @@ static PKCS1_SHA3_512: &[SigVector] = &[SigVector {
           fc6d30860d51af246b4af77bee58bb82a7ec9dffa547fd42c9638969da933d2e",
 }];
 
+/// RFC 6979 A.2.6 key on P-384: the scalar, `04 ‖ X ‖ Y`.
+const P384_SK: &str = "6b9d3dad2e1b8c1c05b19875b6659f4de23c3b667bf297ba9aa47740787137d8\
+     96d5724e4c70a825f872c9ea60d2edf5";
+
+/// See [`P384_SK`].
+const P384_PK: &str = "04ec3a4e415b4e19a4568618029f427fa5da9a8bc4ae92e02e06aae5286b300c\
+     64def8f0ea9055866064a254515480bc138015d9b72d7d57244ea8ef9ac0c621\
+     896708a59367f9dfb9f54ca84b3f1c9db1288b231c3ae0d4fe7344fd25332647\
+     20";
+
+/// `ecdsa-nist-p384` (`r ‖ s`): RFC 6979 SHA-384 and SHA-512 of `"sample"`.
+static ECDSA_P384_KAT: &[SigVector] = &[
+    SigVector {
+        sk: P384_SK,
+        pk: P384_PK,
+        msg: "9a9083505bc92276aec4be312696ef7bf3bf603f4bbd381196a029f340585312\
+              313bca4a9b5b890efee42c77b1ee25fe",
+        ctx: "",
+        rnd: "",
+        sig: "94edbb92a5ecb8aad4736e56c691916b3f88140666ce9fa73d64c4ea95ad133c\
+              81a648152e44acf96e36dd1e80fabe4699ef4aeb15f178cea1fe40db2603138f\
+              130e740a19624526203b6351d0a3a94fa329c145786e679e7b82c71a38628ac8",
+    },
+    SigVector {
+        sk: P384_SK,
+        pk: P384_PK,
+        msg: "39a5e04aaff7455d9850c605364f514c11324ce64016960d23d5dc57d3ffd8f4\
+              9a739468ab8049bf18eef820cdb1ad6c9015f838556bc7fad4138b23fdf986c7",
+        ctx: "",
+        rnd: "",
+        sig: "ed0959d5880ab2d869ae7f6c2915c6d60f96507f9cb3e047c0046861da4a799c\
+              fe30f35cc900056d7c99cd7882433709512c8cceee3890a84058ce1e22dbc219\
+              8f42323ce8aca9135329f03c068e5112dc7cc3ef3446defceb01a45c2667fdd5",
+    },
+];
+
+/// RFC 6979 A.2.7 key on P-521: the scalar, `04 ‖ X ‖ Y`.
+const P521_SK: &str = "00fad06daa62ba3b25d2fb40133da757205de67f5bb0018fee8c86e1b68c7e75\
+     caa896eb32f1f47c70855836a6d16fcc1466f6d8fbec67db89ec0c08b0e996b8\
+     3538";
+
+/// See [`P521_SK`].
+const P521_PK: &str = "0401894550d0785932e00eaa23b694f213f8c3121f86dc97a04e5a7167db4e5b\
+     cd371123d46e45db6b5d5370a7f20fb633155d38ffa16d2bd761dcac474b9a2f\
+     5023a400493101c962cd4d2fddf782285e64584139c2f91b47f87ff82354d663\
+     0f746a28a0db25741b5b34a828008b22acc23f924faafbd4d33f81ea66956dfe\
+     aa2bfdfcf5";
+
+/// `ecdsa-nist-p521` (`r ‖ s`): RFC 6979 SHA-512 and SHA-256 of `"sample"`.
+static ECDSA_P521_KAT: &[SigVector] = &[
+    SigVector {
+        sk: P521_SK,
+        pk: P521_PK,
+        msg: "39a5e04aaff7455d9850c605364f514c11324ce64016960d23d5dc57d3ffd8f4\
+              9a739468ab8049bf18eef820cdb1ad6c9015f838556bc7fad4138b23fdf986c7",
+        ctx: "",
+        rnd: "",
+        sig: "00c328fafcbd79dd77850370c46325d987cb525569fb63c5d3bc53950e6d4c5f\
+              174e25a1ee9017b5d450606add152b534931d7d4e8455cc91f9b15bf05ec36e3\
+              77fa00617cce7cf5064806c467f678d3b4080d6f1cc50af26ca209417308281b\
+              68af282623eaa63e5b5c0723d8b8c37ff0777b1a20f8ccb1dccc43997f1ee0e4\
+              4da4a67a",
+    },
+    SigVector {
+        sk: P521_SK,
+        pk: P521_PK,
+        msg: "af2bdbe1aa9b6ec1e2ade1d694f41fc71a831d0268e9891562113d8a62add1bf",
+        ctx: "",
+        rnd: "",
+        sig: "01511bb4d675114fe266fc4372b87682baecc01d3cc62cf2303c92b352601265\
+              9d16876e25c7c1e57648f23b73564d67f61c6f14d527d54972810421e7d87589\
+              e1a7004a171143a83163d6df460aaf61522695f207a58b95c0644d87e52aa1a3\
+              47916e4f7a72930b1bc06dbe22ce3f58264afd23704cbb63b29b931f7de6c9d9\
+              49a7ecfc",
+    },
+];
+
+/// `ecdh-nist-p384` (secret, own `X ‖ Y`, peer `X ‖ Y`, shared `X`):
+/// generated for NARF with Python `cryptography` (OpenSSL 3.5); the two
+/// secrets are SHA-384 of `"narf ecdh-nist-p384 kat a"` / `"… b"`
+/// reduced into `[1, n − 1]`, and both sides were checked to agree.
+static ECDH_P384_KAT: &[KppVector] = &[KppVector {
+    secret: "daba6532501fe30b50c79e09505c6fcacec2f4e0f0615e7a46b48d352f8548fb\
+             548a141522c06012e9df29d4380bd17a",
+    public: "3bb7241fc41b5869cf2e1472ecb9add20088d4cf4bcf1e66df338f5318c96e8b\
+             094e3de6e8a6e85aadceac099cb2d5ea88fe19e47969099eedca494aba7eb314\
+             2ca65e27fe33658dd048787980d0c980742a8e830e489e330a3db61ce0694057",
+    peer: "a6247363d5df8361dc36d0238afb88a285b446df154d6b1ced97d1457f0f41e5\
+           745c03948212d44c19d17dfc8544de115ff0fea53b8c083876b4c5746326cadf\
+           a5bc59561d3c07eeea1121e5205d17769a1dcad13c37702248f676f0fd19da73",
+    shared: "a6ba9407086c2eef0c3191d05da93e478372b93e159b096a64e61cba7b4d2a13\
+             bd06e24372684f642bb3ddd79105067b",
+}];
+
 /// Raw public-key encryption vectors.
 pub(crate) fn ak_kat(name: &str) -> Option<&'static [AkVector]> {
     Some(match name {
@@ -601,6 +700,16 @@ pub(crate) fn sig_kat(name: &str) -> Option<&'static [SigVector]> {
         "pkcs1(rsa,sha3-256)" => PKCS1_SHA3_256,
         "pkcs1(rsa,sha3-384)" => PKCS1_SHA3_384,
         "pkcs1(rsa,sha3-512)" => PKCS1_SHA3_512,
+        "ecdsa-nist-p384" => ECDSA_P384_KAT,
+        "ecdsa-nist-p521" => ECDSA_P521_KAT,
+        _ => return None,
+    })
+}
+
+/// Key-agreement vectors.
+pub(crate) fn kpp_kat(name: &str) -> Option<&'static [KppVector]> {
+    Some(match name {
+        "ecdh-nist-p384" => ECDH_P384_KAT,
         _ => return None,
     })
 }

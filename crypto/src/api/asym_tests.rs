@@ -533,3 +533,152 @@ fn smoke_akcipher_templates_follow_best_rsa() -> TestResult {
     result
 }
 kernel_test_in!("crypto/akcipher", smoke_akcipher_templates_follow_best_rsa);
+
+/// The ECDSA signature vector of `name` (the first).
+fn ecdsa_vector(name: &str) -> Option<&'static testmgr::SigVector> {
+    sig_kat(name)?.first()
+}
+
+/// Big-endian order `n` of a generic curve.
+fn order<const N: usize>(c: &crate::ecc::Curve<N>) -> Vec<u8> {
+    let mut n = vec![0u8; c.len];
+    crate::ecc::limbs_to_be(&c.n.m, &mut n);
+    n
+}
+
+fn smoke_sig_ecdsa_nist_p384_p521() -> TestResult {
+    let all = list();
+    for (name, l, n) in [
+        ("ecdsa-nist-p384", 48usize, order(&crate::ecc::P384)),
+        ("ecdsa-nist-p521", 66, order(&crate::ecc::P521)),
+    ] {
+        let rec = all
+            .iter()
+            .find(|r| r.info.name == name && r.info.priority == PRIORITY_GENERIC);
+        kt_assert_eq!(rec.map(|r| r.state), Some(TestState::Passed));
+        let (Ok(mut s), Some(v)) = (alloc_sig(name), ecdsa_vector(name)) else {
+            return TestResult::Fail("ecdsa-nist-p384/p521 not registered");
+        };
+        let (sk, pk, d, sig) = (hex(v.sk), hex(v.pk), hex(v.msg), hex(v.sig));
+        kt_assert_eq!(s.set_priv_key(&sk), Ok(()));
+        kt_assert_eq!(s.public_key(), Some(&pk[..]));
+        kt_assert_eq!(s.verify_sync(&d, &sig), Ok(()));
+        match s.sign_sync(&d) {
+            Ok(mine) => kt_assert_eq!(mine, sig.clone()),
+            Err(CryptoError::NotFound) => {}
+            Err(_) => return TestResult::Fail("ecdsa sign failed"),
+        }
+        // Digests shorter and longer than the curve (SHA-256, SHA-512
+        // sized) sign and verify when signing is built in.
+        for dl in [20usize, 32, 64, 80] {
+            let e: Vec<u8> = (0..dl).map(|i| i as u8 ^ 0x3c).collect();
+            if let Ok(t) = s.sign_sync(&e) {
+                kt_assert_eq!(t.len(), 2 * l);
+                kt_assert_eq!(s.verify_sync(&e, &t), Ok(()));
+                kt_assert_eq!(s.verify_sync(&d, &t), Err(CryptoError::Auth));
+            }
+        }
+        // Tampering: a bit of r, of s, of the digest.
+        for i in [0usize, l - 1, l, 2 * l - 1] {
+            let mut t = sig.clone();
+            t[i] ^= 0x04;
+            kt_assert_eq!(s.verify_sync(&d, &t), Err(CryptoError::Auth));
+        }
+        let mut e = d.clone();
+        e[3] ^= 1;
+        kt_assert_eq!(s.verify_sync(&e, &sig), Err(CryptoError::Auth));
+        // r = 0, s = n, r = n + small: out of range.
+        let mut t = sig.clone();
+        t[..l].fill(0);
+        kt_assert_eq!(s.verify_sync(&d, &t), Err(CryptoError::Auth));
+        let mut t = sig.clone();
+        t[l..].copy_from_slice(&n);
+        kt_assert_eq!(s.verify_sync(&d, &t), Err(CryptoError::Auth));
+        let mut t = sig.clone();
+        t[..l].copy_from_slice(&be_add(&n, 1));
+        kt_assert_eq!(s.verify_sync(&d, &t), Err(CryptoError::Auth));
+        kt_assert_eq!(s.verify_sync(&d, &sig[1..]), Err(CryptoError::Auth));
+        // Public keys: compressed tag, a point off the curve, X ≥ p.
+        let Ok(mut v2) = alloc_sig(name) else {
+            return TestResult::Fail("ecdsa lookup");
+        };
+        let mut bad = pk.clone();
+        bad[0] = 0x02;
+        v2.set_pub_key(&bad);
+        kt_assert_eq!(v2.verify_sync(&d, &sig), Err(CryptoError::Auth));
+        let mut bad = pk.clone();
+        bad[2 * l] ^= 1;
+        v2.set_pub_key(&bad);
+        kt_assert_eq!(v2.verify_sync(&d, &sig), Err(CryptoError::Auth));
+        let mut bad = pk.clone();
+        bad[1..=l].fill(0xff);
+        v2.set_pub_key(&bad);
+        kt_assert_eq!(v2.verify_sync(&d, &sig), Err(CryptoError::Auth));
+        // Another key's signature does not verify.
+        let mut sk2 = sk.clone();
+        sk2[l - 1] ^= 1;
+        kt_assert_eq!(v2.set_priv_key(&sk2), Ok(()));
+        kt_assert_eq!(v2.verify_sync(&d, &sig), Err(CryptoError::Auth));
+        // Private keys: zero, n, n − 1 (valid), wrong length.
+        kt_assert_eq!(v2.set_priv_key(&vec![0u8; l]), Err(CryptoError::BadKey));
+        kt_assert_eq!(v2.set_priv_key(&n), Err(CryptoError::BadKey));
+        kt_assert_eq!(v2.set_priv_key(&be_add(&n, -1)), Ok(()));
+        kt_assert_eq!(v2.set_priv_key(&sk[1..]), Err(CryptoError::BadKey));
+        // Contexts are refused.
+        kt_assert_eq!(
+            run_sync(s.verify_ctx(d.clone(), b"ctx", sig.clone())),
+            Err(CryptoError::BadLength)
+        );
+    }
+    TestResult::Pass
+}
+kernel_test_in!("crypto/akcipher", smoke_sig_ecdsa_nist_p384_p521);
+
+fn smoke_kpp_ecdh_nist_p384() -> TestResult {
+    let (Ok(mut a), Ok(mut b), Some(v)) = (
+        alloc_kpp("ecdh-nist-p384"),
+        alloc_kpp("ecdh-nist-p384"),
+        kpp_kat("ecdh-nist-p384").and_then(|v| v.first()),
+    ) else {
+        return TestResult::Fail("ecdh-nist-p384 not registered");
+    };
+    a.set_secret(&hex(v.secret));
+    kt_assert_eq!(run_sync(a.public_key()), Ok(hex(v.public)));
+    kt_assert_eq!(run_sync(a.shared_secret(hex(v.peer))), Ok(hex(v.shared)));
+    // Two parties agree.
+    b.set_secret(&[0x5a; 48]);
+    let (Ok(pa), Ok(pb)) = (run_sync(a.public_key()), run_sync(b.public_key())) else {
+        return TestResult::Fail("ecdh public key failed");
+    };
+    kt_assert_eq!(pb.len(), 96);
+    let (Ok(za), Ok(zb)) = (
+        run_sync(a.shared_secret(pb.clone())),
+        run_sync(b.shared_secret(pa)),
+    ) else {
+        return TestResult::Fail("ecdh shared secret failed");
+    };
+    kt_assert_eq!(za.len(), 48);
+    kt_assert_eq!(za, zb);
+    // Invalid peers: off the curve, short, all zero, X ≥ p.
+    let mut off = pb.clone();
+    off[95] ^= 1;
+    for peer in [off, pb[1..].to_vec(), vec![0u8; 96], vec![0xff; 96]] {
+        kt_assert_eq!(run_sync(a.shared_secret(peer)), Err(CryptoError::BadKey));
+    }
+    // Invalid secrets: zero, n, wrong length.
+    for secret in [vec![0u8; 48], order(&crate::ecc::P384), vec![1u8; 47]] {
+        b.set_secret(&secret);
+        kt_assert_eq!(run_sync(b.public_key()), Err(CryptoError::BadKey));
+        kt_assert_eq!(
+            run_sync(b.shared_secret(pb.clone())),
+            Err(CryptoError::BadKey)
+        );
+    }
+    // Linux 7.3 registers no P-521 ECDH; neither does NARF.
+    kt_assert_eq!(
+        alloc_kpp("ecdh-nist-p521").err(),
+        Some(CryptoError::NotFound)
+    );
+    TestResult::Pass
+}
+kernel_test_in!("crypto/akcipher", smoke_kpp_ecdh_nist_p384);
