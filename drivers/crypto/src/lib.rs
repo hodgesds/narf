@@ -12,8 +12,7 @@
 //!   as a memcpy channel in the DMA engine (Linux `ccp-crypto` and
 //!   `ccp-dmaengine`).
 //! - `bcm2711_rng200`: the BCM2711 (Pi 4) iProc RNG200
-//!   hardware RNG, registered as a provider but deliberately not
-//!   yet wired into the CSPRNG seed ladder (see its module docs).
+//!   hardware RNG, an hwrng source (`iproc-rng200`).
 
 #![no_std]
 #![forbid(unsafe_op_in_unsafe_fn)]
