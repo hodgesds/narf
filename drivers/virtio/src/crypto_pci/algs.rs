@@ -317,8 +317,8 @@ pub struct Registration {
     /// Handed to the registry but not selectable: `(driver, error)`.
     /// `SelfTest` entries stay registered (marked failed) until
     /// [`unregister_algs`]; `Duplicate` means the registry refused the
-    /// name (no self-test vectors yet, as for `rsa` until the generic
-    /// RSA lands).
+    /// registration (a driver name already taken, or a name with no
+    /// self-test vectors).
     pub failed: Vec<(String, CryptoError)>,
     /// Advertised, but the device refused every probe request.
     pub refused: Vec<&'static str>,
@@ -560,8 +560,8 @@ fn build(eng: &Arc<Engine>, spec: &Spec, suffix: &str) -> Built {
             Built::Ok(mk(&g, ks), Imp::Aead(imp))
         }
         Spec::Rsa => {
-            // The registry refuses `rsa` until it has vectors (and the
-            // generic RSA lands); describe it as Linux's virtio `rsa`.
+            // Raw RSA's sizes follow the key (`rsa-generic` declares
+            // none either); describe it as Linux's virtio `rsa`.
             let info = AlgInfo {
                 name: String::from("rsa"),
                 driver,

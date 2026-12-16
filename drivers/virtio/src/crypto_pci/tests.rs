@@ -115,8 +115,7 @@ fn generic_cbc(key: &[u8], iv: &[u8], data: &[u8]) -> Option<Vec<u8>> {
     t.encrypt_sync(iv, data).ok()
 }
 
-/// The names `ModelSpec::full` makes the driver register (besides
-/// `rsa`, which waits for the generic RSA and its vectors).
+/// The names `ModelSpec::full` makes the driver register.
 const MODEL_NAMES: &[&str] = &[
     "ecb(aes)",
     "cbc(aes)",
@@ -143,6 +142,7 @@ const MODEL_NAMES: &[&str] = &[
     "gcm(aes)",
     "ccm(aes)",
     "rfc7539(chacha20,poly1305)",
+    "rsa",
     "ecdsa-nist-p256",
 ];
 
@@ -476,11 +476,7 @@ fn check_registration(
             reg.refused
         )));
     }
-    if let Some((d, e)) = reg
-        .failed
-        .iter()
-        .find(|(d, e)| *e == CryptoError::SelfTest || !d.starts_with("rsa-"))
-    {
+    if let Some((d, e)) = reg.failed.first() {
         return Some(fail_msg(alloc::format!("{d} failed to register: {e:?}")));
     }
     for name in ["cbc(des3_ede)", "shake128", "gmac(aes)", "cbcmac(aes)"] {
@@ -499,11 +495,11 @@ fn check_registration(
         if let Err(why) = diff_fuzz(driver, reference, iters) {
             return Some(fail_msg(why));
         }
+        // `hmac(...)` is compared with the template over the generic
+        // inner hash; `rsa`, which diff_fuzz leaves alone, under the
+        // generic RSA's vector key.
         match api::fuzz_driver(driver, iters) {
             Ok(true) => {}
-            // `hmac(...)`: no generic entry; diff_fuzz compared it with
-            // the template.
-            Err(CryptoError::NotFound) if name.starts_with("hmac(") => {}
             r => {
                 return Some(fail_msg(alloc::format!(
                     "{name} ({driver}): the crypto API's fuzzer disagrees ({r:?}) where diff_fuzz agreed"
@@ -1307,10 +1303,10 @@ fn smoke_vcrypto_pci_registered_algs_kat_fuzz() -> TestResult {
         };
         kt_assert_eq!(rec.state, TestState::Passed);
         kt_assert!(rec.info.offload && rec.info.priority == super::PRIORITY_VIRTIO);
+        // `hmac(...)` is compared with the template over the generic
+        // inner hash.
         match api::fuzz_driver(driver, 500) {
             Ok(true) => {}
-            // No generic `hmac(...)` entry to compare with.
-            Err(CryptoError::NotFound) if name.starts_with("hmac(") => {}
             r => {
                 return TestResult::Fail(fail_msg(alloc::format!(
                     "{name} ({driver}) disagreed with the generic code: {r:?}"
