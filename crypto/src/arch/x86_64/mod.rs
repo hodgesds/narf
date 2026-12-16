@@ -20,9 +20,10 @@
 //! Nothing here exists where no section can be entered (a loadable
 //! module build): the library callers then keep their portable code.
 
-// SHA, BLAKE2s, ChaCha20, Poly1305, NH and CRC paths (lane x86hash). Every
-// module here enters SIMD sections, which exist in the kernel and in host
-// unit tests only (`crate::simd::available`).
+// SHA, BLAKE2s, ChaCha20, Poly1305, NH, CRC and Curve25519 paths (lane
+// x86hash). The modules here use SIMD sections or `simd::caps`, which
+// exist in the kernel and in host unit tests only
+// (`crate::simd::available`).
 #[cfg(any(test, feature = "kernel"))]
 pub(crate) mod blake2s;
 #[cfg(any(test, feature = "kernel"))]
@@ -31,6 +32,8 @@ pub(crate) mod chacha;
 mod chapoly;
 #[cfg(any(test, feature = "kernel"))]
 pub(crate) mod crc;
+#[cfg(any(test, feature = "kernel"))]
+pub(crate) mod curve25519;
 #[cfg(any(test, feature = "kernel"))]
 pub(crate) mod hashes;
 #[cfg(any(test, feature = "kernel"))]
@@ -78,13 +81,14 @@ pub(crate) fn register_all() -> Vec<String> {
     failed
 }
 
-/// The SHA, BLAKE2s, ChaCha20, Poly1305, NH and CRC drivers.
+/// The SHA, BLAKE2s, ChaCha20, Poly1305, NH, CRC and Curve25519 drivers.
 #[cfg(feature = "kernel")]
 fn register_hashes(failed: &mut Vec<String>) {
     hashes::register_hashes(failed);
     chapoly::register(failed);
     crc::api::register(failed);
     nh::api::register(failed);
+    curve25519::api::register(failed);
 }
 
 /// An instruction-set level of the AES family.

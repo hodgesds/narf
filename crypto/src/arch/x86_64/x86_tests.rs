@@ -477,3 +477,87 @@ fn smoke_x86_nh() -> TestResult {
     TestResult::Pass
 }
 kernel_test_in!("crypto/x86", smoke_x86_nh);
+
+/// The BMI2/ADX X25519 ladder against the 51-bit-limb one (RFC 7748
+/// vectors, edge and pseudorandom inputs), the library dispatch with
+/// SIMD on and forced off, and the `curve25519-x86` kpp driver.
+fn smoke_x86_curve25519() -> TestResult {
+    use super::curve25519::{supported, x25519_raw as adx};
+    use crate::api::{alloc_kpp, alloc_kpp_driver, run_sync, TestState};
+    use crate::x25519::{x25519_raw, x25519_raw_portable};
+    if !supported() {
+        kt_assert!(!registered("curve25519-x86"));
+        return TestResult::Skip("no BMI2/ADX");
+    }
+    let passed = list()
+        .iter()
+        .any(|r| r.info.driver == "curve25519-x86" && r.state == TestState::Passed);
+    kt_assert!(passed);
+    let Ok(kpp) = alloc_kpp("curve25519") else {
+        return TestResult::Fail("no curve25519 kpp");
+    };
+    kt_assert_eq!(kpp.info().driver.as_str(), "curve25519-x86");
+
+    let mut inputs: Vec<[u8; 32]> = Vec::new();
+    let mut p = [0xffu8; 32];
+    p[31] = 0x7f;
+    p[0] = 0xed;
+    inputs.push(p); // p
+    p[0] = 0xec;
+    inputs.push(p); // p - 1
+    inputs.push([0xff; 32]); // 2^256 - 1 (top bit ignored)
+    inputs.push([0; 32]);
+    let mut one = [0u8; 32];
+    one[0] = 1;
+    inputs.push(one);
+    for i in 0..40u8 {
+        let b = pattern(32, i.wrapping_mul(7).wrapping_add(1));
+        inputs.push(core::array::from_fn(|j| b[j] ^ i));
+    }
+    for (i, u) in inputs.iter().enumerate() {
+        let b = pattern(32, 0x80 ^ i as u8);
+        let k: [u8; 32] = core::array::from_fn(|j| b[j]);
+        let want = x25519_raw_portable(&k, u);
+        if adx(&k, u) != Some(want) || x25519_raw(&k, u) != want {
+            return fail(format!("X25519 BMI2/ADX differs on input {i}"));
+        }
+    }
+
+    force_portable_for_test(true);
+    let forced = adx(&[9; 32], &[9; 32]);
+    let lib = x25519_raw(&[9; 32], &[9; 32]);
+    force_portable_for_test(false);
+    kt_assert!(forced.is_none());
+    kt_assert_eq!(lib, x25519_raw_portable(&[9; 32], &[9; 32]));
+
+    // RFC 7748 §6.1 through the driver.
+    let hex = |s: &str| -> Vec<u8> {
+        (0..s.len() / 2)
+            .map(|i| u8::from_str_radix(&s[2 * i..2 * i + 2], 16).unwrap_or(0))
+            .collect()
+    };
+    let Ok(mut d) = alloc_kpp_driver("curve25519-x86") else {
+        return TestResult::Fail("curve25519-x86 missing");
+    };
+    d.set_secret(&hex(
+        "77076d0a7318a57d3c16c17251b26645df4c2f87ebc0992ab177fba51db92c2a",
+    ));
+    kt_assert_eq!(
+        run_sync(d.public_key()),
+        Ok(hex(
+            "8520f0098930a754748b7ddcb43ef75a0dbf3a0d26381af4eba4a98eaa9b4e6a"
+        ))
+    );
+    kt_assert_eq!(
+        run_sync(d.shared_secret(hex(
+            "de9edb7d7b7dc1b4d35b61c2ece435373f8343c85b78674dadfc7e146f882b4f"
+        ))),
+        Ok(hex(
+            "4a5d9d5ba4ce2de1728e3bf480350f25e07e21c947d19e3376f09b3c1e161742"
+        ))
+    );
+    // A small-order peer (u = 0) gives an all-zero secret: refused.
+    kt_assert!(run_sync(d.shared_secret(alloc::vec![0; 32])).is_err());
+    TestResult::Pass
+}
+kernel_test_in!("crypto/x86", smoke_x86_curve25519);

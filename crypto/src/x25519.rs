@@ -66,8 +66,20 @@ pub fn clamp(k: &mut [u8; 32]) {
 }
 
 /// The X25519 function value `X25519(k, u)` with no output check.
-/// The top bit of `u` is ignored (`decodeUCoordinate`).
+/// The top bit of `u` is ignored (`decodeUCoordinate`). On x86_64 with
+/// BMI2 and ADX it runs the 64-bit-limb ladder in
+/// `arch::x86_64::curve25519`, as Linux's `curve25519_use_bmi2_adx`
+/// branch does.
 pub fn x25519_raw(scalar: &[u8; 32], u: &[u8; 32]) -> [u8; 32] {
+    #[cfg(all(target_arch = "x86_64", any(test, feature = "kernel")))]
+    if let Some(out) = crate::arch::x86_64::curve25519::x25519_raw(scalar, u) {
+        return out;
+    }
+    x25519_raw_portable(scalar, u)
+}
+
+/// [`x25519_raw`] on the 51-bit-limb field arithmetic, on every CPU.
+pub(crate) fn x25519_raw_portable(scalar: &[u8; 32], u: &[u8; 32]) -> [u8; 32] {
     let mut k = *scalar;
     clamp(&mut k);
 
@@ -115,7 +127,17 @@ pub fn x25519_raw(scalar: &[u8; 32], u: &[u8; 32]) -> [u8; 32] {
 /// `X25519(scalar, point)`, or `None` when the result is all zero
 /// (a small-order `point`; RFC 7748 §6.1, Linux `curve25519()`).
 pub fn x25519(scalar: &[u8; 32], point: &[u8; 32]) -> Option<[u8; 32]> {
-    let mut out = x25519_raw(scalar, point);
+    checked(x25519_raw, scalar, point)
+}
+
+/// `raw(scalar, point)`, or `None` (the output wiped) when it is all
+/// zero.
+fn checked(
+    raw: fn(&[u8; 32], &[u8; 32]) -> [u8; 32],
+    scalar: &[u8; 32],
+    point: &[u8; 32],
+) -> Option<[u8; 32]> {
+    let mut out = raw(scalar, point);
     // Constant-time zero test: OR every byte together.
     let acc = out.iter().fold(0u8, |a, &b| a | b);
     if subtle::ConstantTimeEq::ct_eq(&acc, &0).into() {
@@ -128,11 +150,16 @@ pub fn x25519(scalar: &[u8; 32], point: &[u8; 32]) -> Option<[u8; 32]> {
 /// The public key `X25519(scalar, 9)`, or `None` for an all-zero
 /// `scalar` (Linux `curve25519_generate_public()` refuses it).
 pub fn x25519_public(scalar: &[u8; 32]) -> Option<[u8; 32]> {
+    public_with(x25519_raw, scalar)
+}
+
+/// [`x25519_public`] over `raw`.
+fn public_with(raw: fn(&[u8; 32], &[u8; 32]) -> [u8; 32], scalar: &[u8; 32]) -> Option<[u8; 32]> {
     let acc = scalar.iter().fold(0u8, |a, &b| a | b);
     if bool::from(subtle::ConstantTimeEq::ct_eq(&acc, &0)) {
         return None;
     }
-    x25519(scalar, &BASE_POINT)
+    checked(raw, scalar, &BASE_POINT)
 }
 
 #[cfg(feature = "kernel")]
@@ -158,7 +185,9 @@ pub(crate) mod api {
                 return ready(Err(CryptoError::BadKey));
             };
             ready(
-                super::x25519_public(k)
+                // The generic driver stays on the portable ladder: it is
+                // the reference for the CPU ones (`curve25519-x86`).
+                super::public_with(super::x25519_raw_portable, k)
                     .map(|p| p.to_vec())
                     .ok_or(CryptoError::BadKey),
             )
@@ -172,7 +201,7 @@ pub(crate) mod api {
                 return ready(Err(CryptoError::BadKey));
             };
             ready(
-                super::x25519(k, u)
+                super::checked(super::x25519_raw_portable, k, u)
                     .map(|z| z.to_vec())
                     .ok_or(CryptoError::BadKey),
             )
