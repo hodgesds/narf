@@ -38,8 +38,11 @@
 //!
 //! Loadable modules link this crate without the `kernel` feature and have
 //! no scheduler to ask, so there [`available`] is false and every caller
-//! takes its portable path. Host unit tests run in user mode, where the
-//! process owns its registers: the section only saves and restores them.
+//! takes its portable path. Host builds (this crate's unit tests, and
+//! other crates' host tests that link it with `kernel`) run in user mode,
+//! where the process owns its registers: the section only saves and
+//! restores them. The kernel boundary is taken on `target_os = "none"`
+//! only, as `narf_lib::sync` gates its interrupt masking.
 
 // A loadable module (no `kernel` feature) and aarch64 never enter a section,
 // so their builds read none of this.
@@ -239,7 +242,7 @@ struct XmmSave([u8; 256]);
 /// Only call it when [`caps`] reported the extension `f` uses.
 #[cfg(all(target_arch = "x86_64", any(test, feature = "kernel")))]
 pub(crate) fn section<R>(f: impl FnOnce() -> R) -> R {
-    #[cfg(all(feature = "kernel", not(test)))]
+    #[cfg(all(feature = "kernel", not(test), target_os = "none"))]
     {
         narf_lib::sync::without_interrupts(|| {
             // Clears CR0.TS through the scheduler, keeping its mirror in
@@ -248,7 +251,7 @@ pub(crate) fn section<R>(f: impl FnOnce() -> R) -> R {
             run_saved(f)
         })
     }
-    #[cfg(test)]
+    #[cfg(any(test, not(target_os = "none")))]
     {
         run_saved(f)
     }
@@ -273,7 +276,7 @@ pub(crate) fn section<R>(f: impl FnOnce() -> R) -> R {
 #[cfg(all(target_arch = "x86_64", any(test, feature = "kernel")))]
 #[allow(dead_code)] // Entered by the AVX2 / VAES / AVX-512 back ends.
 pub(crate) fn section_wide<R>(avx512: bool, f: impl FnOnce() -> R) -> Option<R> {
-    #[cfg(all(feature = "kernel", not(test)))]
+    #[cfg(all(feature = "kernel", not(test), target_os = "none"))]
     {
         use narf_arch::x86_64::kernel_fpu::{with_simd, SimdLevel};
         let level = if avx512 {
@@ -283,7 +286,7 @@ pub(crate) fn section_wide<R>(avx512: bool, f: impl FnOnce() -> R) -> Option<R> 
         };
         with_simd(level, f).ok()
     }
-    #[cfg(test)]
+    #[cfg(any(test, not(target_os = "none")))]
     {
         let _ = avx512;
         Some(f())
