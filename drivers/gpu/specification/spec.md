@@ -13269,6 +13269,18 @@ This closes the race with enabling GFXOFF while a caller waits for OWNER.
 Failed/cancelled controller stop and device loss refuse GC access until
 reset; recovery calls `forget_for_reset`. `status()` is diagnostic. Physical
 GFXOFF transitions remain unverified.
+CPU accesses to GC after hw_init, audited against Linux's GFXOFF rules:
+submission writes ring memory, the NBIO-remapped HDP flush and the doorbell
+(which wakes GC) only; TDR samples fence writeback after an HDP invalidate;
+VM flushes, PASID mapping and GFXHUB TLB invalidations after boot are ring
+packets (`gmc_v10_0_emit_flush_gpu_tlb`); the timestamp counter is SMUIO;
+DCN modesets use the cached GB_ADDR_CONFIG; the VM fault service reads the
+GFXHUB fault status only when GC raised a fault, as
+`gmc_v10_0_process_interrupt`; `READ_MMR_REG`, the hang snapshot, SDMA rings
+and kernel SDMA staging hold a `Reference`. VCN and JPEG starts after boot
+(`begin_use` from the idle gate) program the tiling from the boot sample of
+GB_ADDR_CONFIG (`adev->gfx.config.gb_addr_config`, as `vcn_v3_0_start` and
+`jpeg_v3_0_start`), never a live GC read.
 
 ### Navi 22 VCN 3.0 and JPEG 3.0
 
@@ -13395,8 +13407,12 @@ fence signalled (`amdgpu_jpeg_idle_work_handler`), it runs `jpeg_v3_0_stop`
 idle work and, when gated, sends PowerUpJpeg then runs `jpeg_v3_0_start`
 (`Engine::jpeg_start_hw`: UVDJ on, clock gating off, tiling, JMI and
 interrupt enables, ring registers with the ring restarted at zero and its
-fence sequence kept). A gated JPEG takes no job (`submit_client` is
-`Busy`). `Engine::idle_recheck` reports the sooner of the two idle works.
+fence sequence kept). The tiling is the GB_ADDR_CONFIG sampled once at boot
+(by the VCN start, or the JPEG start when VCN did not take it), as
+`jpeg_v3_0_start` programs `adev->gfx.config.gb_addr_config`: an ungate
+while GFXOFF is allowed reads no GC register. A gated JPEG takes no job
+(`submit_client` is `Busy`). `Engine::idle_recheck` reports the sooner of
+the two idle works.
 A JPEG gate or ungate that fails or is cancelled withdraws JPEG alone
 (`JpegState::Failed`; Linux ignores the idle gate's result), and VCN keeps
 serving. Model-tested; on the RX 6750 XT this is the first time UVDJ is
