@@ -4,7 +4,11 @@
 // - include/uapi/linux/virtio_crypto.h (BSD-3-Clause; the header carries
 //   no copyright line, its licence text names IBM)
 //   Derived work from Linux: https://github.com/torvalds/linux/blob/v7.3-rc4/include/uapi/linux/virtio_crypto.h
-//   Original authors: Gonglei (Huawei Technologies), zhenwei pi (ByteDance)
+//   Original authors: Gonglei, Huawei Technologies (virtio-crypto, 2016;
+//   drivers/crypto/virtio/virtio_crypto_core.c "Copyright 2016 HUAWEI
+//   TECHNOLOGIES CO., LTD." and MAINTAINERS); zhenwei pi, Bytedance (the
+//   akcipher service, 2022; virtio_crypto_akcipher_algs.c "Copyright 2022
+//   Bytedance CO., LTD.")
 //   Taken from it: the AKCIPHER algorithm numbering (`DSA = 2`,
 //   `ECDSA = 3`); the rest of the wire format follows the VirtIO 1.2
 //   specification and the 1.3 committee draft.
