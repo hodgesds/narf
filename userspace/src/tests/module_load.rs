@@ -127,6 +127,9 @@ fn smoke_module_load_real_ko_round_trip() -> TestResult {
                             "sys_init_module: a provider module is unloading (retry)"
                         }
                         R::ArchMismatch { .. } => "sys_init_module: relocator arch mismatch",
+                        R::BadAddend(_) => {
+                            "sys_init_module: relocation addend out of bounds"
+                        }
                     }
                 }
                 E::Load(LoadError::Image(_)) => "sys_init_module: the image could not be mapped",
