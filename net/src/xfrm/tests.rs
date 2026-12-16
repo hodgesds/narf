@@ -707,7 +707,7 @@ fn smoke_xfrm_esp_ah_round_trips() -> TestResult {
                     XFRMA_ALG_AEAD,
                     aead("rfc7539esp(chacha20,poly1305)", &k36, 128)
                 )],
-                false
+                true
             ),
             (
                 IPPROTO_ESP,
@@ -880,6 +880,38 @@ fn smoke_xfrm_replay_and_esn() -> TestResult {
         check!(
             decap_one(&x, &a, AF_INET, 20, IPPROTO_ESP, false).is_err(),
             "esn replay refused"
+        );
+        // authencesn: CBC + HMAC with the high half in the ICV.
+        let esn2 = sa(
+            IPPROTO_ESP,
+            0x603,
+            XFRM_MODE_TRANSPORT,
+            AF_INET,
+            &A,
+            &B,
+            0,
+            XFRM_STATE_ESN,
+        );
+        let ek: Vec<u8> = (0..16).collect();
+        let ak: Vec<u8> = (0..32).collect();
+        let crypt = alg("cbc(aes)", &ek, None);
+        let auth = alg("hmac(sha256)", &ak, Some(128));
+        let attrs: &[(u16, &[u8])] = &[
+            (XFRMA_ALG_CRYPT, &crypt),
+            (XFRMA_ALG_AUTH_TRUNC, &auth),
+            (XFRMA_REPLAY_ESN_VAL, &r),
+        ];
+        check!(add_sa(ns, &esn2, attrs) == 0, "authencesn SA");
+        let x = state(ns, &esn2).ok_or("authencesn lookup")?;
+        let a = output_one(&x, udp4(A, B, b"c")).map_err(|_| "authencesn out a")?;
+        let b = output_one(&x, udp4(A, B, b"d")).map_err(|_| "authencesn out b")?;
+        check!(
+            decap_one(&x, &a, AF_INET, 20, IPPROTO_ESP, false).is_ok(),
+            "authencesn in a"
+        );
+        check!(
+            decap_one(&x, &b, AF_INET, 20, IPPROTO_ESP, false).is_ok(),
+            "authencesn in b"
         );
         // Without ESN the counter may not wrap.
         let legacy = sa(

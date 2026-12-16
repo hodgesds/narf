@@ -232,7 +232,10 @@ impl XfrmState {
                         icv_bits: 0,
                     };
                     let crypt = cfg.crypt.as_ref().unwrap_or(&null);
-                    esp = Some(EspCrypto::new_split(crypt, cfg.auth.as_ref()).map_err(alg_errno)?);
+                    let esn = p.flags & XFRM_STATE_ESN != 0;
+                    esp = Some(
+                        EspCrypto::new_split(crypt, cfg.auth.as_ref(), esn).map_err(alg_errno)?,
+                    );
                     ealgo = super::algo::by_name(super::algo::AlgKind::Crypt, &crypt.name, None)
                         .map_or(0, |d| d.sadb_id);
                 }

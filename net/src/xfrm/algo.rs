@@ -14,12 +14,15 @@
 //! (`narf_crypto::api::alloc_*`), so an AES-NI / ARMv8 CE / CCP / virtio
 //! implementation registered for that name is the one used.
 //!
-//! The NARF AEAD request carries the explicit IV and the associated data
-//! separately (the ESP header, plus the high sequence half under ESN;
-//! RFC 4106 §5, RFC 4309 §5, RFC 4543 §3, RFC 7634 §2.1). CBC and CTR
-//! suites are composed here from the cipher and the MAC, with the ICV
-//! over `SPI ‖ seq ‖ IV ‖ ciphertext [‖ seq_hi]` (RFC 4303 §2.8 and
-//! §3.3.2.1, Linux `authenc` / `authencesn`).
+//! ESP runs on the names Linux's `esp_init_aead` / `esp_init_authenc`
+//! build: `seqiv(<aead>)` and `<geniv>(authenc[esn](<auth>,<enc>))`,
+//! allocated without offload engines (`alloc_aead_sync`) because the
+//! packet path cannot park a request. The NARF request's associated data
+//! is the ESP header alone (with the high sequence half under ESN; RFC
+//! 4106 §5, RFC 4309 §5, RFC 4543 §3, RFC 7634 §2.1); the IV generators
+//! put the IV where each mode authenticates it. Only `ecb(cipher_null)`
+//! and `digest_null`, which the crypto API does not register, are
+//! composed here.
 
 use alloc::string::String;
 use alloc::vec::Vec;
@@ -164,30 +167,29 @@ fn hash_tfm(name: &str, key: &[u8]) -> Result<HashTfm, AlgError> {
     Ok(tfm)
 }
 
-/// The block cipher half of a split ESP suite.
-enum Cipher {
+/// The encryption half of a suite the crypto API has no name for.
+enum NullCipher {
     /// `ecb(cipher_null)`.
     Null,
-    /// `cbc(<cipher>)`: explicit random IV of one block.
-    Cbc(SkcipherTfm, usize),
-    /// `rfc3686(ctr(aes))`: 8-byte IV, counter block
-    /// `nonce ‖ IV ‖ 0x00000001` (RFC 3686 §4).
-    Ctr(SkcipherTfm, [u8; 4]),
-}
-
-/// How the AEAD's nonce is formed.
-enum AeadNonce {
-    /// The registered template takes the 8-byte explicit IV
-    /// (`rfc4106`, `rfc4309`, `rfc4543`, `rfc7539esp`).
-    Explicit,
-    /// Composed over a 12-byte-nonce AEAD: `salt ‖ IV`.
-    Salted([u8; 4]),
+    /// A crypto-API skcipher with `digest_null`: `cbc(...)` (random IV)
+    /// or `rfc3686(ctr(aes))` (IV = sequence number XOR salt, as `seqiv`).
+    Skcipher(SkcipherTfm, usize),
 }
 
 enum EspKind {
-    Aead(AeadTfm, AeadNonce),
-    Split {
-        cipher: Cipher,
+    /// The crypto API's transform under its IV generator, named as
+    /// `esp_init_aead` / `esp_init_authenc` name it: `seqiv(<aead>)`,
+    /// `echainiv(authenc[esn](<auth>,cbc(...)))` or
+    /// `seqiv(authenc[esn](<auth>,rfc3686(ctr(aes))))`. Encryption takes
+    /// the 64-bit sequence number as the request IV and returns
+    /// `IV ‖ ciphertext ‖ ICV`.
+    Geniv(AeadTfm),
+    /// `ecb(cipher_null)` or `digest_null`, which the crypto API does not
+    /// register (Linux `crypto/crypto_null.c`): composed here, the ICV
+    /// over `SPI ‖ seq ‖ IV ‖ ciphertext [‖ seq_hi]` as `authenc` /
+    /// `authencesn` place it (RFC 4303 §2.8, §3.3.2.1).
+    Null {
+        cipher: NullCipher,
         auth: Option<(HashTfm, usize)>,
     },
 }
@@ -201,8 +203,7 @@ pub struct EspCrypto {
     pub block: usize,
     /// ICV bytes.
     pub icv_len: usize,
-    /// `seqiv`'s per-transform salt: IV = sequence number XOR salt, so a
-    /// counter-mode IV never repeats under one key.
+    /// Counter-mode IV salt of the encryption-only path.
     iv_salt: u64,
 }
 
@@ -234,79 +235,81 @@ pub fn ct_eq(a: &[u8], b: &[u8]) -> bool {
     core::hint::black_box(acc) == 0
 }
 
+/// `ALIGN(crypto_aead_blocksize(aead), 4)`.
+fn esp_block(block_size: usize) -> usize {
+    block_size.max(1).div_ceil(4) * 4
+}
+
+/// The IV generator Linux's `ealg_list` / `aead_list` give an
+/// algorithm (`geniv`): `echainiv` for CBC, `seqiv` for counter modes
+/// and AEADs, none for `ecb(cipher_null)`.
+fn geniv_of(enc: &str) -> Option<&'static str> {
+    if enc.starts_with("cbc(") {
+        Some("echainiv")
+    } else if enc == "ecb(cipher_null)" {
+        None
+    } else {
+        Some("seqiv")
+    }
+}
+
 impl EspCrypto {
-    /// `esp_init_aead`: an `XFRMA_ALG_AEAD` SA.
+    fn geniv(tfm: AeadTfm, icv: usize) -> Self {
+        let iv_len = tfm.info().iv_size;
+        let block = esp_block(tfm.info().block_size);
+        Self {
+            kind: EspKind::Geniv(tfm),
+            iv_len,
+            block,
+            icv_len: icv,
+            iv_salt: 0,
+        }
+    }
+
+    /// `esp_init_aead`: an `XFRMA_ALG_AEAD` SA on `seqiv(<aead>)`.
     pub fn new_aead(spec: &AlgSpec) -> Result<Self, AlgError> {
         let desc =
             by_name(AlgKind::Aead, &spec.name, Some(spec.icv_bits)).ok_or(AlgError::Unknown)?;
         let icv = (spec.icv_bits / 8) as usize;
-        let key = &spec.key[..];
-        let (tfm, nonce) = match desc.name {
-            "rfc7539esp(chacha20,poly1305)" => {
-                if key.len() != 36 {
-                    return Err(AlgError::Invalid);
-                }
-                match api::alloc_aead(desc.name) {
-                    Ok(mut t) if t.info().iv_size == 8 => {
-                        t.setkey(key)?;
-                        (t, AeadNonce::Explicit)
-                    }
-                    _ => {
-                        let mut t = api::alloc_aead("rfc7539(chacha20,poly1305)")?;
-                        t.setkey(&key[..32])?;
-                        let mut salt = [0u8; 4];
-                        salt.copy_from_slice(&key[32..]);
-                        (t, AeadNonce::Salted(salt))
-                    }
-                }
-            }
-            name => {
-                let mut t = api::alloc_aead(name)?;
-                t.setkey(key)?;
-                (t, AeadNonce::Explicit)
-            }
-        };
-        let mut tfm = tfm;
+        let mut tfm = api::alloc_aead_sync(&alloc::format!("seqiv({})", desc.name))?;
+        tfm.setkey(&spec.key)?;
         tfm.set_tag_len(icv)?;
-        Ok(Self {
-            kind: EspKind::Aead(tfm, nonce),
-            iv_len: 8,
-            block: 4,
-            icv_len: icv,
-            iv_salt: random_u64(),
-        })
+        Ok(Self::geniv(tfm, icv))
     }
 
     /// `esp_init_authenc`: `XFRMA_ALG_CRYPT` with an optional
-    /// `XFRMA_ALG_AUTH[_TRUNC]`.
-    pub fn new_split(crypt: &AlgSpec, auth: Option<&AlgSpec>) -> Result<Self, AlgError> {
+    /// `XFRMA_ALG_AUTH[_TRUNC]`, on `<geniv>(authenc(<auth>,<enc>))`
+    /// (`authencesn` for an ESN SA) with the `crypto_authenc_extractkeys`
+    /// key blob.
+    pub fn new_split(crypt: &AlgSpec, auth: Option<&AlgSpec>, esn: bool) -> Result<Self, AlgError> {
         let desc = by_name(AlgKind::Crypt, &crypt.name, None).ok_or(AlgError::Unknown)?;
-        let key = &crypt.key[..];
-        let (cipher, iv_len, blk) = match desc.name {
-            "ecb(cipher_null)" => (Cipher::Null, 0, 1),
-            "rfc3686(ctr(aes))" => {
-                if key.len() < 4 {
-                    return Err(AlgError::Invalid);
-                }
-                let mut t = api::alloc_skcipher("ctr(aes)")?;
-                t.setkey(&key[..key.len() - 4])?;
-                let mut nonce = [0u8; 4];
-                nonce.copy_from_slice(&key[key.len() - 4..]);
-                (Cipher::Ctr(t, nonce), 8, 1)
-            }
-            name => {
-                let mut t = api::alloc_skcipher(name)?;
-                t.setkey(key)?;
-                let bs = t.info().block_size.max(1);
+        let auth = auth.filter(|a| a.name != "digest_null");
+        let auth_desc = auth
+            .map(|a| by_name(AlgKind::Auth, &a.name, None).ok_or(AlgError::Unknown))
+            .transpose()?;
+        let geniv = geniv_of(desc.name);
+        if let (Some(a), Some(ad), Some(geniv)) = (auth, auth_desc, geniv) {
+            let outer = if esn { "authencesn" } else { "authenc" };
+            let name = alloc::format!("{geniv}({outer}({},{}))", ad.name, desc.name);
+            let icv = (a.icv_bits / 8) as usize;
+            let mut tfm = api::alloc_aead_sync(&name)?;
+            tfm.setkey(&api::templates_net::authenc_key_blob(&a.key, &crypt.key))?;
+            tfm.set_tag_len(icv).map_err(|_| AlgError::Invalid)?;
+            return Ok(Self::geniv(tfm, icv));
+        }
+        // `digest_null` or `ecb(cipher_null)`.
+        let (cipher, iv_len, blk) = match geniv {
+            None => (NullCipher::Null, 0, 1),
+            Some(_) => {
+                let mut t = api::alloc_skcipher(desc.name)?;
+                t.setkey(&crypt.key)?;
                 let iv = t.info().iv_size;
-                (Cipher::Cbc(t, bs), iv, bs)
+                let bs = t.info().block_size.max(1);
+                (NullCipher::Skcipher(t, bs), iv, bs)
             }
         };
-        let auth = match auth {
-            None => None,
-            Some(a) if a.name == "digest_null" => None,
-            Some(a) => {
-                let ad = by_name(AlgKind::Auth, &a.name, None).ok_or(AlgError::Unknown)?;
+        let auth = match (auth, auth_desc) {
+            (Some(a), Some(ad)) => {
                 let tfm = hash_tfm(ad.name, &a.key)?;
                 let icv = (a.icv_bits / 8) as usize;
                 if icv > tfm.digest_size() {
@@ -314,17 +317,21 @@ impl EspCrypto {
                 }
                 Some((tfm, icv))
             }
+            _ => None,
         };
         let icv_len = auth.as_ref().map_or(0, |(_, n)| *n);
         Ok(Self {
-            kind: EspKind::Split { cipher, auth },
+            kind: EspKind::Null { cipher, auth },
             iv_len,
-            block: blk.div_ceil(4) * 4,
+            block: esp_block(blk),
             icv_len,
             iv_salt: random_u64(),
         })
     }
 
+    /// The associated data: the ESP header, with the high sequence half
+    /// between SPI and sequence number under ESN (RFC 4106 §5,
+    /// `esp_output_set_extra`).
     fn aad(spi: u32, seq_lo: u32, seq_hi: Option<u32>) -> Vec<u8> {
         let mut aad = Vec::with_capacity(12);
         aad.extend_from_slice(&spi.to_be_bytes());
@@ -344,7 +351,7 @@ impl EspCrypto {
         iv_ct: &[u8],
     ) -> Result<Vec<u8>, CryptoError> {
         // RFC 4303 §2.2.1 / §3.3.2.1: the high half is appended for the
-        // ICV only (authencesn).
+        // ICV only.
         let mut m = Vec::with_capacity(12 + iv_ct.len());
         m.extend_from_slice(&spi.to_be_bytes());
         m.extend_from_slice(&seq_lo.to_be_bytes());
@@ -369,42 +376,30 @@ impl EspCrypto {
         plain: &[u8],
     ) -> Result<Vec<u8>, CryptoError> {
         let seq64 = (u64::from(seq_hi.unwrap_or(0)) << 32) | u64::from(seq_lo);
-        let ctr_iv = (seq64 ^ self.iv_salt).to_be_bytes();
         match &self.kind {
-            EspKind::Aead(tfm, nonce) => {
-                let aad = Self::aad(spi, seq_lo, seq_hi);
-                let sealed = match nonce {
-                    AeadNonce::Explicit => tfm.seal_sync(&ctr_iv, &aad, plain)?,
-                    AeadNonce::Salted(salt) => {
-                        let mut n = [0u8; 12];
-                        n[..4].copy_from_slice(salt);
-                        n[4..].copy_from_slice(&ctr_iv);
-                        tfm.seal_sync(&n, &aad, plain)?
-                    }
-                };
-                let mut out = Vec::with_capacity(8 + sealed.len());
-                out.extend_from_slice(&ctr_iv);
-                out.extend_from_slice(&sealed);
-                Ok(out)
+            EspKind::Geniv(tfm) => {
+                // `esp_output_tail`: the IV slot carries the sequence
+                // number, right-aligned; the generator turns it into the IV.
+                let mut iv = alloc::vec![0u8; self.iv_len];
+                let n = self.iv_len.min(8);
+                iv[self.iv_len - n..].copy_from_slice(&seq64.to_be_bytes()[8 - n..]);
+                tfm.seal_sync(&iv, &Self::aad(spi, seq_lo, seq_hi), plain)
             }
-            EspKind::Split { cipher, auth } => {
+            EspKind::Null { cipher, auth } => {
                 let mut out = Vec::with_capacity(self.iv_len + plain.len() + self.icv_len);
                 match cipher {
-                    Cipher::Null => out.extend_from_slice(plain),
-                    Cipher::Cbc(tfm, _) => {
+                    NullCipher::Null => out.extend_from_slice(plain),
+                    NullCipher::Skcipher(tfm, bs) => {
                         let mut iv = alloc::vec![0u8; self.iv_len];
-                        crate::ip_output::get_random_bytes(&mut iv);
+                        if *bs > 1 {
+                            crate::ip_output::get_random_bytes(&mut iv);
+                        } else {
+                            let v = (seq64 ^ self.iv_salt).to_be_bytes();
+                            let n = self.iv_len.min(8);
+                            iv[self.iv_len - n..].copy_from_slice(&v[8 - n..]);
+                        }
                         let ct = tfm.encrypt_sync(&iv, plain)?;
                         out.extend_from_slice(&iv);
-                        out.extend_from_slice(&ct);
-                    }
-                    Cipher::Ctr(tfm, nonce) => {
-                        let mut block = [0u8; 16];
-                        block[..4].copy_from_slice(nonce);
-                        block[4..12].copy_from_slice(&ctr_iv);
-                        block[15] = 1;
-                        let ct = tfm.encrypt_sync(&block, plain)?;
-                        out.extend_from_slice(&ctr_iv);
                         out.extend_from_slice(&ct);
                     }
                 }
@@ -431,20 +426,10 @@ impl EspCrypto {
         }
         let iv = &body[..self.iv_len];
         match &self.kind {
-            EspKind::Aead(tfm, nonce) => {
-                let aad = Self::aad(spi, seq_lo, seq_hi);
-                let sealed = &body[self.iv_len..];
-                match nonce {
-                    AeadNonce::Explicit => tfm.open_sync(iv, &aad, sealed),
-                    AeadNonce::Salted(salt) => {
-                        let mut n = [0u8; 12];
-                        n[..4].copy_from_slice(salt);
-                        n[4..].copy_from_slice(iv);
-                        tfm.open_sync(&n, &aad, sealed)
-                    }
-                }
-            }
-            EspKind::Split { cipher, auth } => {
+            // The generator reads the IV from the packet; the request IV
+            // only has to be the right size.
+            EspKind::Geniv(tfm) => tfm.open_sync(iv, &Self::aad(spi, seq_lo, seq_hi), body),
+            EspKind::Null { cipher, auth } => {
                 let (iv_ct, icv) = body.split_at(body.len() - self.icv_len);
                 if let Some((tfm, n)) = auth {
                     let want = Self::mac(tfm, *n, spi, seq_lo, seq_hi, iv_ct)?;
@@ -454,19 +439,12 @@ impl EspCrypto {
                 }
                 let ct = &iv_ct[self.iv_len..];
                 match cipher {
-                    Cipher::Null => Ok(ct.to_vec()),
-                    Cipher::Cbc(tfm, bs) => {
+                    NullCipher::Null => Ok(ct.to_vec()),
+                    NullCipher::Skcipher(tfm, bs) => {
                         if ct.len() % bs != 0 {
                             return Err(CryptoError::BadLength);
                         }
                         tfm.decrypt_sync(iv, ct)
-                    }
-                    Cipher::Ctr(tfm, nonce) => {
-                        let mut block = [0u8; 16];
-                        block[..4].copy_from_slice(nonce);
-                        block[4..12].copy_from_slice(iv);
-                        block[15] = 1;
-                        tfm.decrypt_sync(&block, ct)
                     }
                 }
             }
@@ -570,6 +548,7 @@ mod tests {
         let cbc = EspCrypto::new_split(
             &spec("cbc(aes)", &[1u8; 16], 0),
             Some(&spec("hmac(sha256)", &[2u8; 32], 128)),
+            true,
         )
         .unwrap();
         assert_eq!((cbc.iv_len, cbc.block, cbc.icv_len), (16, 16, 16));
@@ -578,7 +557,8 @@ mod tests {
         assert_eq!(cbc.open(0x200, 9, Some(1), &c).unwrap(), p);
         assert_eq!(cbc.open(0x200, 9, Some(2), &c), Err(CryptoError::Auth));
 
-        let ctr = EspCrypto::new_split(&spec("rfc3686(ctr(aes))", &[3u8; 20], 0), None).unwrap();
+        let ctr =
+            EspCrypto::new_split(&spec("rfc3686(ctr(aes))", &[3u8; 20], 0), None, false).unwrap();
         let p = alloc::vec![0x11u8; 13];
         let c = ctr.seal(1, 1, None, &p).unwrap();
         assert_eq!(ctr.open(1, 1, None, &c).unwrap(), p);

@@ -2202,9 +2202,14 @@ encapsulations).
   and `CONFIG_XFRM_MIGRATE`, sub policies are `-EINVAL` and MIGRATE is
   `-ENOPROTOOPT`.
 - **Packets.** ESP (`esp.rs`) and AH (`ah.rs`, mutable fields zeroed)
-  in transport, tunnel and BEET modes for IPv4 and IPv6; AEADs
-  `rfc4106`/`rfc4309`/`rfc4543`/`rfc7539esp`, cipher + HMAC/XCBC/CMAC
-  pairs, ICV truncation, ESN, TFC padding (tunnel), ESP-in-UDP
+  in transport, tunnel and BEET modes for IPv4 and IPv6. ESP runs on
+  the crypto API names Linux builds: `seqiv(<aead>)` for
+  `rfc4106`/`rfc4309`/`rfc4543`/`rfc7539esp`, and
+  `echainiv|seqiv(authenc[esn](<auth>,<enc>))` for cipher + MAC pairs,
+  allocated with `alloc_aead_sync` (no offload engine: the packet path
+  cannot park a request); only `ecb(cipher_null)` and `digest_null`,
+  which the API does not register, are composed in `algo.rs`. ICV
+  truncation, ESN, TFC padding (tunnel), ESP-in-UDP
   (RFC 3948) with keepalives and `XFRM_MSG_MAPPING`. Hooks: IPv4 local
   delivery (`input::local_deliver4`, after raw sockets), IPv4 forwarding
   (FWD check and `output::forward`), `nf_tx_filter_in` after
