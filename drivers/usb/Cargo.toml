@@ -55,6 +55,8 @@ narf-drivers-usb-cp210x = { path = "cp210x" }
 narf-drivers-usb-pl2303 = { path = "pl2303" }
 narf-drivers-usb-ftdi = { path = "ftdi" }
 narf-drivers-usb-storage = { path = "storage" }
+narf-drivers-usb-cdc-ncm = { path = "cdc-ncm" }
+narf-drivers-usb-rndis = { path = "rndis" }
 
 [features]
 kernel-test = ["narf-ctap2/kernel-test"]
@@ -108,6 +110,17 @@ r8152-module-only = []
 # cascade skips ACM, so the function falls through to the
 # module match. Off in every normal build.
 acm-module-only = []
+# Leave CDC-NCM functions (02/0D) to `cdc_ncm.ko`
+# (`narf-drivers-usb-cdc-ncm`, `--features module`): the attach cascade
+# skips them and the class-registry entry is not registered, so the
+# function falls through to the module match. Off in normal builds.
+ncm-module-only = []
+# Leave RNDIS functions (all four triples) to `rndis_host.ko`
+# (`narf-drivers-usb-rndis`, `--features module`): same fall-through.
+# Note the cascade order: with this on and `ncm-module-only` off, an
+# RNDIS device still cannot be claimed by CDC-ACM (its finder skips
+# protocol 0xFF) or NCM (subclass-gated). Off in normal builds.
+rndis-module-only = []
 # Bind USB CCID smart-card readers in the kernel and publish /dev/ccid<N>.
 # Off by default: as on Linux, pcscd drives readers itself through usbfs,
 # which needs the interface unclaimed.

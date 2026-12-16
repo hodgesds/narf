@@ -446,6 +446,8 @@ jobs:
             narf-drivers-fs-ext4 \
             narf-drivers-audio-hda \
             narf-drivers-audio-acp \
+            narf-drivers-usb-cdc-ncm \
+            narf-drivers-usb-rndis \
             narf-drivers-video-uvcvideo \
             narf-drivers-wwan-cdc-mbim \
             narf-drivers-thunderbolt \

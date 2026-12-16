@@ -201,121 +201,39 @@ use super::cdc_acm::{
 use super::cdc_ncm::is_valid_station_address;
 use super::xhci::{EndpointConfig, EndpointKind};
 
-// ── CDC encapsulated-command channel (CDC 1.2 §6.2) ───────────────
-
-/// bmRequestType for a class-specific IN request to an
-/// interface (device → host, class, interface recipient).
-pub const RT_DEV_TO_HOST_CLASS_IFACE: u8 = 0xA1;
-
-// ── RNDIS versions (RNDIS spec §2, "Remote NDIS Versions") ───────
-
-/// Major version the host offers.
-pub const RNDIS_MAJOR_VERSION: u32 = 1;
-/// Minor version the host offers (spec 1.0).
-pub const RNDIS_MINOR_VERSION: u32 = 0;
-
-// ── Message types (RNDIS spec §"Message Set") ─────────────────────
-
-pub const MSG_PACKET: u32 = 0x0000_0001;
-pub const MSG_INITIALIZE: u32 = 0x0000_0002;
-pub const MSG_HALT: u32 = 0x0000_0003;
-pub const MSG_QUERY: u32 = 0x0000_0004;
-pub const MSG_SET: u32 = 0x0000_0005;
-pub const MSG_RESET: u32 = 0x0000_0006;
-pub const MSG_INDICATE_STATUS: u32 = 0x0000_0007;
-pub const MSG_KEEPALIVE: u32 = 0x0000_0008;
-
-// ── Message completions (RNDIS spec §"Message completion") ────────
-
-pub const CMPLT_INITIALIZE: u32 = 0x8000_0002;
-pub const CMPLT_QUERY: u32 = 0x8000_0004;
-pub const CMPLT_SET: u32 = 0x8000_0005;
-pub const CMPLT_RESET: u32 = 0x8000_0006;
-pub const CMPLT_KEEPALIVE: u32 = 0x8000_0008;
-
-// ── Status values (RNDIS spec §"Status Values") ───────────────────
-
-pub const STATUS_SUCCESS: u32 = 0x0000_0000;
-pub const STATUS_FAILURE: u32 = 0xC000_0001;
-pub const STATUS_INVALID_DATA: u32 = 0xC001_0015;
-pub const STATUS_NOT_SUPPORTED: u32 = 0xC000_00BB;
-pub const STATUS_MEDIA_CONNECT: u32 = 0x4001_000B;
-pub const STATUS_MEDIA_DISCONNECT: u32 = 0x4001_000C;
-
-// ── Device flags / medium (RNDIS spec) ────────────────────────────
-
-/// Connectionless (802.3) device.
-pub const DF_CONNECTIONLESS: u32 = 0x0000_0001;
-/// Connection-oriented device (not supported by this driver).
-pub const DF_CONNECTION_ORIENTED: u32 = 0x0000_0002;
-/// `NDIS_MEDIUM` 802.3 — the only medium this driver binds.
-pub const MEDIUM_802_3: u32 = 0x0000_0000;
-
-// ── OIDs (NDIS OID table, `ntddndis.h`) ───────────────────────────
-
-pub const OID_GEN_SUPPORTED_LIST: u32 = 0x0001_0101;
-pub const OID_GEN_MAXIMUM_FRAME_SIZE: u32 = 0x0001_0106;
-pub const OID_GEN_LINK_SPEED: u32 = 0x0001_0107;
-pub const OID_GEN_CURRENT_PACKET_FILTER: u32 = 0x0001_010E;
-pub const OID_GEN_MEDIA_CONNECT_STATUS: u32 = 0x0001_0114;
-pub const OID_GEN_VENDOR_DRIVER_VERSION: u32 = 0x0001_0116;
-pub const OID_802_3_PERMANENT_ADDRESS: u32 = 0x0101_0101;
-pub const OID_802_3_CURRENT_ADDRESS: u32 = 0x0101_0102;
-pub const OID_802_3_MULTICAST_LIST: u32 = 0x0101_0103;
-pub const OID_802_3_MAXIMUM_LIST_SIZE: u32 = 0x0101_0104;
-
-// ── Packet-filter bits (NDIS_PACKET_TYPE_*, `ntddndis.h`) ─────────
-
-pub const FILTER_DIRECTED: u32 = 0x0000_0001;
-pub const FILTER_MULTICAST: u32 = 0x0000_0002;
-pub const FILTER_ALL_MULTICAST: u32 = 0x0000_0004;
-pub const FILTER_BROADCAST: u32 = 0x0000_0008;
-pub const FILTER_SOURCE_ROUTING: u32 = 0x0000_0010;
-pub const FILTER_PROMISCUOUS: u32 = 0x0000_0020;
-pub const FILTER_SMT: u32 = 0x0000_0040;
-pub const FILTER_ALL_LOCAL: u32 = 0x0000_0080;
-
-// ── Size constants ─────────────────────────────────────────────────
-
-/// Spec constant: maximum Ethernet frame size (RNDIS spec).
-pub const RNDIS_MAXIMUM_FRAME_SIZE: u32 = 1518;
-/// Spec constant: maximum total transfer size (RNDIS spec).
-pub const RNDIS_MAX_TOTAL_SIZE: u32 = 1558;
-/// Largest bulk transfer the host offers in INITIALIZE, and
-/// the RX buffer size. 16 KiB matches the NCM default.
-pub const HOST_MAX_TRANSFER_SIZE: u32 = 16 * 1024;
-/// Clamp on a device-reported MaxTransferSize for RX sizing:
-/// never allocate more than 64 KiB per pump buffer.
-pub const RX_BUFFER_MAX: u32 = 64 * 1024;
-/// Minimum usable device MaxTransferSize (one max frame + header).
-pub const RX_BUFFER_MIN: u32 = 2048;
-
-// ── RNDIS USB interface signature ─────────────────────────────────
-
+// Message/OID/filter constants and the interface triples live in
+// the shared codec crate (`narf-drivers-usb-rndis`), compiled into
+// both the built-in driver and `rndis_host.ko`.
+pub use narf_drivers_usb_rndis::codec::{
+    CMPLT_INITIALIZE, CMPLT_KEEPALIVE, CMPLT_QUERY, CMPLT_RESET, CMPLT_SET, DF_CONNECTIONLESS,
+    DF_CONNECTION_ORIENTED, FILTER_ALL_LOCAL, FILTER_ALL_MULTICAST, FILTER_BROADCAST,
+    FILTER_DIRECTED, FILTER_MULTICAST, FILTER_PROMISCUOUS, FILTER_SMT, FILTER_SOURCE_ROUTING,
+    HOST_MAX_TRANSFER_SIZE, MEDIUM_802_3, MSG_HALT, MSG_INDICATE_STATUS, MSG_INITIALIZE,
+    MSG_KEEPALIVE, MSG_PACKET, MSG_QUERY, MSG_RESET, MSG_SET, OID_802_3_CURRENT_ADDRESS,
+    OID_802_3_MAXIMUM_LIST_SIZE, OID_802_3_MULTICAST_LIST, OID_802_3_PERMANENT_ADDRESS,
+    OID_GEN_CURRENT_PACKET_FILTER, OID_GEN_LINK_SPEED, OID_GEN_MAXIMUM_FRAME_SIZE,
+    OID_GEN_MEDIA_CONNECT_STATUS, OID_GEN_SUPPORTED_LIST, OID_GEN_VENDOR_DRIVER_VERSION,
+    RNDIS_MAJOR_VERSION, RNDIS_MAXIMUM_FRAME_SIZE, RNDIS_MAX_TOTAL_SIZE, RNDIS_MINOR_VERSION,
+    RT_DEV_TO_HOST_CLASS_IFACE, RX_BUFFER_MAX, RX_BUFFER_MIN, STATUS_FAILURE, STATUS_INVALID_DATA,
+    STATUS_MEDIA_CONNECT, STATUS_MEDIA_DISCONNECT, STATUS_NOT_SUPPORTED, STATUS_SUCCESS,
+};
 /// CDC-Comm subclass RNDIS devices present under: ACM (`0x02`).
 pub const RNDIS_SUBCLASS_ACM: u8 = 0x02;
 /// CDC-Comm protocol for RNDIS (vendor-specific, "MSFT RNDIS").
 pub const RNDIS_PROTOCOL: u8 = 0xFF;
-
-/// Wireless Controller class for the wireless RNDIS
-/// variant (Linux `USB_CLASS_WIRELESS_CONTROLLER`).
+/// Wireless Controller class for the wireless RNDIS variant.
 pub const RNDIS_CLASS_WIRELESS: u8 = 0xE0;
 /// RF subclass for the wireless RNDIS variant.
 pub const RNDIS_SUBCLASS_RF: u8 = 0x01;
-/// Protocol for the wireless RNDIS variant (Linux
-/// `rndis_host.c`: `USB_INTERFACE_INFO(USB_CLASS_WIRELESS_CONTROLLER, 1, 3)`).
+/// Protocol for the wireless RNDIS variant.
 pub const RNDIS_PROTOCOL_WIRELESS: u8 = 0x03;
-
-/// Miscellaneous Device class for the ActiveSync and
-/// Misc-WWAN RNDIS variants (`USB_CLASS_MISC`).
+/// Miscellaneous Device class for ActiveSync / Misc-WWAN variants.
 pub const RNDIS_CLASS_MISC: u8 = 0xEF;
 /// Subclass for the ActiveSync RNDIS variant.
 pub const RNDIS_SUBCLASS_ACTIVESYNC: u8 = 0x01;
 /// Protocol for the ActiveSync RNDIS variant.
 pub const RNDIS_PROTOCOL_ACTIVESYNC: u8 = 0x01;
-/// Subclass for the Misc-WWAN RNDIS variant (Novatel
-/// USB730L, Telit FN990A; Linux `rndis_host.c`:
-/// `USB_INTERFACE_INFO(USB_CLASS_MISC, 4, 1)`).
+/// Subclass for the Misc-WWAN RNDIS variant.
 pub const RNDIS_SUBCLASS_MISC_WWAN: u8 = 0x04;
 /// Protocol for the Misc-WWAN RNDIS variant.
 pub const RNDIS_PROTOCOL_MISC_WWAN: u8 = 0x01;
