@@ -2511,15 +2511,17 @@ pub(crate) async fn read_metrics_with<T>(
     };
     publish(metrics)
 }
-/// The `pp_dpm_*` level list for one `PPCLK_e` domain, serialized by the
-/// SMU lock alone: never the platform owner, as [`read_metrics_with`].
-/// `DeviceGone` when no SMU is installed.
+/// The `pp_dpm_*` level list for one `PPCLK_e` domain and whether the
+/// clock is fine-grained (`SMU_DPM_TABLE_FINE_GRAINED`, which a mask write
+/// clamps to two levels), serialized by the SMU lock alone: never the
+/// platform owner, as [`read_metrics_with`]. `DeviceGone` when no SMU is
+/// installed.
 pub(crate) async fn dpm_levels(
     clock: u32,
-) -> Result<alloc::vec::Vec<u32>, crate::amdgpu_smu_navi48::Error> {
+) -> Result<(alloc::vec::Vec<u32>, bool), crate::amdgpu_smu_navi48::Error> {
     let mut slot = crate::amdgpu_smu_navi48::lock().await;
     match slot.as_mut() {
-        Some(smu) => smu.dpm_levels(clock).await.map(|(levels, _)| levels),
+        Some(smu) => smu.dpm_levels(clock).await,
         None => Err(crate::amdgpu_smu_navi48::Error::DeviceGone),
     }
 }

@@ -364,20 +364,24 @@ fn queue_level(level: ForcedLevel) -> Result<(), FsError> {
     Ok(())
 }
 
-/// Queue a `pp_dpm_*` level pin. As in Linux (`smu_force_smuclk_levels`,
-/// drivers/gpu/drm/amd/pm/swsmu/amdgpu_smu.c:2608) a pin needs the
-/// `manual` level: `EINVAL` unless the queued level writes leave
-/// `manual`, and refused again on the executor if the level PMFW runs at
-/// then is not `manual` (a queued `manual` it rejected). The clock name
-/// and index are validated now, so a malformed write fails the write
-/// itself; the index is resolved against the live level list on the
-/// executor, and the pin — that domain's soft min/max at the level's
-/// frequency — applies after every earlier control write, fenced to the
-/// owner that admitted it. It holds until the next level write.
+/// Queue a `pp_dpm_*` write: Linux's level mask (`amdgpu_read_mask`,
+/// [`crate::amdgpu_pp_dpm::parse_mask`]) through
+/// `smu_v13_0_0_force_clk_levels` (smu13/smu_v13_0_0_ppt.c:1941). As in
+/// Linux (`smu_force_smuclk_levels`,
+/// drivers/gpu/drm/amd/pm/swsmu/amdgpu_smu.c:2608) it needs the `manual`
+/// level: `EINVAL` unless the queued level writes leave `manual`, and
+/// refused again on the executor if the level PMFW runs at then is not
+/// `manual` (a queued `manual` it rejected). The clock name and mask are
+/// validated now, so a malformed write fails the write itself; the mask is
+/// resolved against the boot-built table on the executor (`mask_range`)
+/// — a level past the table is refused there with a console line, where
+/// Linux fails the write — and the soft range applies after every earlier
+/// control write, fenced to the owner that admitted it. It holds until
+/// the next level write.
 pub fn request_dpm_level(name: &str, text: &str) -> Result<(), FsError> {
     use crate::amdgpu_pp_dpm::Clock;
     let clock = Clock::parse(name).ok_or(FsError::InvalidData)?;
-    let index = crate::amdgpu_pp_dpm::parse_level(text.as_bytes())?;
+    let mask = crate::amdgpu_pp_dpm::parse_mask(text.as_bytes())?;
     let generation = GENERATION.load(Ordering::Acquire);
     if !controls_live(snapshot()) {
         return Err(FsError::NoDevice);
@@ -396,15 +400,15 @@ pub fn request_dpm_level(name: &str, text: &str) -> Result<(), FsError> {
                 return Err(smu::Error::Invalid);
             }
             let table = smu.dpm_levels(clock.ppclk())?;
-            let pin = pin_level(&table, index).map_err(|_| smu::Error::Invalid)?;
-            smu.set_soft_range(clock.ppclk(), pin.mhz, pin.mhz).await
+            let range = mask_range(&table, mask).map_err(|_| smu::Error::Invalid)?;
+            smu.set_soft_range(clock.ppclk(), range.min_mhz, range.max_mhz).await
         })
         .await;
         if let Err(error) = result {
             use core::fmt::Write as _;
             let _ = writeln!(
                 narf_console::Writer,
-                "amdgpu: rdna3 {} pin to level {index} failed: {error:?}",
+                "amdgpu: rdna3 {} levels {mask:#x} failed: {error:?}",
                 clock.name()
             );
         }
@@ -412,16 +416,15 @@ pub fn request_dpm_level(name: &str, text: &str) -> Result<(), FsError> {
     Ok(())
 }
 
-/// `smu_v13_0_0_force_clk_levels`' level choice for a `pp_dpm_*` pin: a
-/// discrete table's level `index`, refused past its count; a fine-grained
-/// table has "only 2 levels", so any index past 0 selects level 1.
-fn pin_level(table: &smu::DpmTable, index: u32) -> Result<crate::amdgpu_pp_dpm::Pin, FsError> {
-    let index = if table.fine_grained {
-        index.min(1)
-    } else {
-        index
-    };
-    crate::amdgpu_pp_dpm::resolve_pin(&table.levels, index)
+/// `smu_v13_0_0_force_clk_levels`' soft range for a `pp_dpm_*` mask over
+/// one boot-built table: its lowest and highest selected levels, refused
+/// past the table's count; a fine-grained table has "only 2 levels", so
+/// any level past 0 selects level 1.
+fn mask_range(
+    table: &smu::DpmTable,
+    mask: u32,
+) -> Result<crate::amdgpu_pp_dpm::SoftRange, FsError> {
+    crate::amdgpu_pp_dpm::resolve_mask(&table.levels, mask, table.fine_grained)
 }
 
 /// Linux `pp_dpm_*` show for one clock domain

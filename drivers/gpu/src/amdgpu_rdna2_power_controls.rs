@@ -372,15 +372,22 @@ pub fn request_level(text: &str) -> Result<(), FsError> {
     Ok(())
 }
 
-/// Queue a `pp_dpm_*` level pin. As in Linux (`smu_force_smuclk_levels`,
-/// drivers/gpu/drm/amd/pm/swsmu/amdgpu_smu.c:2608) a pin needs the
-/// `manual` level: `EINVAL` unless the queued level writes leave `manual`,
-/// and refused again on the executor if the applied level is not `manual`
-/// then (a queued `manual` PMFW rejected). The clock name and index are
-/// validated now, so a malformed write fails the write itself; the index
-/// is resolved against the live level list on the executor, and the pin —
-/// that domain's soft min/max at the level's frequency — applies after
-/// every earlier control write. It holds until the next level write.
+/// Queue a `pp_dpm_*` write: Linux's level mask (`amdgpu_read_mask`,
+/// [`crate::amdgpu_pp_dpm::parse_mask`]) through
+/// `sienna_cichlid_force_clk_levels` (smu11/sienna_cichlid_ppt.c:1402).
+/// As in Linux (`smu_force_smuclk_levels`,
+/// drivers/gpu/drm/amd/pm/swsmu/amdgpu_smu.c:2608) it needs the `manual`
+/// level: `EINVAL` unless the queued level writes leave `manual`, and
+/// refused again on the executor if the applied level is not `manual` then
+/// (a queued `manual` PMFW rejected). The clock name and mask are
+/// validated now, so a malformed write fails the write itself; the mask is
+/// resolved on the executor against the live `GetDpmFreqByIndex` walk
+/// ([`crate::amdgpu_pp_dpm::resolve_mask`]: lowest to highest selected
+/// level, a fine-grained clock clamped to two levels by its
+/// `DpmDescriptor`), and the soft range applies after every earlier
+/// control write. A level past the table is refused there with a console
+/// line where sienna_cichlid would send the index to PMFW unchecked. It
+/// holds until the next level write.
 pub fn request_dpm_level(name: &str, text: &str) -> Result<(), FsError> {
     use crate::amdgpu_pp_dpm::Clock;
     let clock = Clock::parse(name).ok_or(FsError::InvalidData)?;
@@ -392,7 +399,7 @@ pub fn request_dpm_level(name: &str, text: &str) -> Result<(), FsError> {
     if matches!(clock, Clock::Vclk | Clock::Dclk) {
         return Err(FsError::Unsupported);
     }
-    let index = crate::amdgpu_pp_dpm::parse_level(text.as_bytes())?;
+    let mask = crate::amdgpu_pp_dpm::parse_mask(text.as_bytes())?;
     if !ready() {
         return Err(FsError::NoDevice);
     }
@@ -422,25 +429,33 @@ pub fn request_dpm_level(name: &str, text: &str) -> Result<(), FsError> {
                 return;
             }
         };
-        let pin = match crate::amdgpu_pp_dpm::resolve_pin(&levels, index) {
-            Ok(pin) => pin,
+        let fine_grained = crate::amdgpu_navi22_power::snapshot()
+            .and_then(|s| s.limits)
+            .is_some_and(|l| l.fine_grained(clock.ppclk()));
+        let range = match crate::amdgpu_pp_dpm::resolve_mask(&levels, mask, fine_grained) {
+            Ok(range) => range,
             Err(error) => {
                 let _ = writeln!(
                     narf_console::Writer,
-                    "amdgpu: rdna2 {} level {index} invalid: {error:?}",
+                    "amdgpu: rdna2 {} levels {mask:#x} invalid: {error:?}",
                     clock.name()
                 );
                 return;
             }
         };
-        if let Err(error) =
-            crate::amdgpu_navi22_platform::set_soft_range(clock.ppclk(), pin.mhz, pin.mhz).await
+        if let Err(error) = crate::amdgpu_navi22_platform::set_soft_range(
+            clock.ppclk(),
+            range.min_mhz,
+            range.max_mhz,
+        )
+        .await
         {
             let _ = writeln!(
                 narf_console::Writer,
-                "amdgpu: rdna2 {} pin to {} MHz failed: {error:?}",
+                "amdgpu: rdna2 {} range {}-{} MHz failed: {error:?}",
                 clock.name(),
-                pin.mhz
+                range.min_mhz,
+                range.max_mhz
             );
         }
     });

@@ -303,20 +303,26 @@ fn queue_level(level: ForcedLevel) -> Result<(), FsError> {
     Ok(())
 }
 
-/// Queue a `pp_dpm_*` level pin. As in Linux (`smu_force_smuclk_levels`,
-/// drivers/gpu/drm/amd/pm/swsmu/amdgpu_smu.c:2608) a pin needs the
-/// `manual` level: `EINVAL` unless the queued level writes leave
-/// `manual`, and refused again on the executor if the applied level is not
-/// `manual` then (a queued `manual` PMFW rejected). The clock name and
-/// index are validated now, so a malformed write fails the write itself;
-/// the index is resolved against the live level list on the executor, and
-/// the pin — that domain's soft min/max at the level's frequency — applies
-/// after every earlier control write, fenced to the owner that admitted
-/// it. It holds until the next level write.
+/// Queue a `pp_dpm_*` write: Linux's level mask (`amdgpu_read_mask`,
+/// [`crate::amdgpu_pp_dpm::parse_mask`]) through
+/// `smu_v14_0_2_force_clk_levels` (smu14/smu_v14_0_2_ppt.c:1305). As in
+/// Linux (`smu_force_smuclk_levels`,
+/// drivers/gpu/drm/amd/pm/swsmu/amdgpu_smu.c:2608) it needs the `manual`
+/// level: `EINVAL` unless the queued level writes leave `manual`, and
+/// refused again on the executor if the applied level is not `manual` then
+/// (a queued `manual` PMFW rejected). The clock name and mask are
+/// validated now, so a malformed write fails the write itself; the mask is
+/// resolved on the executor against the live `GetDpmFreqByIndex` walk
+/// ([`crate::amdgpu_pp_dpm::resolve_mask`]: lowest to highest selected
+/// level, a fine-grained clock clamped to two levels) — a level past the
+/// table is refused there with a console line, where Linux fails the
+/// write — and the soft range applies after every earlier control write,
+/// fenced to the owner that admitted it. It holds until the next level
+/// write.
 pub fn request_dpm_level(name: &str, text: &str) -> Result<(), FsError> {
     use crate::amdgpu_pp_dpm::Clock;
     let clock = Clock::parse(name).ok_or(FsError::InvalidData)?;
-    let index = crate::amdgpu_pp_dpm::parse_level(text.as_bytes())?;
+    let mask = crate::amdgpu_pp_dpm::parse_mask(text.as_bytes())?;
     let generation = GENERATION.load(Ordering::Acquire);
     if !controls_live(snapshot()) {
         return Err(FsError::NoDevice);
@@ -331,15 +337,16 @@ pub fn request_dpm_level(name: &str, text: &str) -> Result<(), FsError> {
             if applied_level(snapshot()) != ForcedLevel::Manual {
                 return Err(crate::amdgpu_navi48_boot::Error::Invalid);
             }
-            let levels = crate::amdgpu_navi48_platform::dpm_levels(clock.ppclk())
-                .await
-                .map_err(crate::amdgpu_navi48_boot::Error::Smu)?;
-            let pin = crate::amdgpu_pp_dpm::resolve_pin(&levels, index)
+            let (levels, fine_grained) =
+                crate::amdgpu_navi48_platform::dpm_levels(clock.ppclk())
+                    .await
+                    .map_err(crate::amdgpu_navi48_boot::Error::Smu)?;
+            let range = crate::amdgpu_pp_dpm::resolve_mask(&levels, mask, fine_grained)
                 .map_err(|_| crate::amdgpu_navi48_boot::Error::Invalid)?;
             crate::amdgpu_navi48_platform::set_soft_range_current(
                 clock.ppclk(),
-                pin.mhz,
-                pin.mhz,
+                range.min_mhz,
+                range.max_mhz,
                 generation,
             )
             .await
@@ -349,7 +356,7 @@ pub fn request_dpm_level(name: &str, text: &str) -> Result<(), FsError> {
             use core::fmt::Write as _;
             let _ = writeln!(
                 narf_console::Writer,
-                "amdgpu: rdna4 {} pin to level {index} failed: {error:?}",
+                "amdgpu: rdna4 {} levels {mask:#x} failed: {error:?}",
                 clock.name()
             );
         }
@@ -515,7 +522,7 @@ pub(crate) async fn show(
 /// SOCCLK use their instantaneous `CurrClock` entries.
 pub(crate) async fn pp_dpm(clock: crate::amdgpu_pp_dpm::Clock) -> Result<String, FsError> {
     use crate::amdgpu_pp_dpm::Clock;
-    let levels = crate::amdgpu_navi48_platform::dpm_levels(clock.ppclk())
+    let (levels, _) = crate::amdgpu_navi48_platform::dpm_levels(clock.ppclk())
         .await
         .map_err(crate::amdgpu_info_stats::smu14_error)?;
     let m = read_metrics()

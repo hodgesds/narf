@@ -103,9 +103,9 @@ cap is applied to the DPM table itself: `amdgpu_smu_navi31::Smu::dpm_levels`
 returns the `DpmTable` (levels, `fine_grained`) built once in
 `configure_power` for each clock whose DPM runs, in Linux's order (SOCCLK,
 GFXCLK, UCLK, FCLK, VCLK/DCLK under MM_DPM, DCEFCLK under DPM_DCN), so
-`pp_dpm_sclk` (rendered by `smu_cmn_print_dpm_clk_levels`' rules), pins
-(`smu_v13_0_0_force_clk_levels`: a fine-grained table clamps an index past 0
-to level 1) and `PowerStatus::gfx_{min,max}_mhz` all read one capped table
+`pp_dpm_sclk` (rendered by `smu_cmn_print_dpm_clk_levels`' rules), mask
+writes (`smu_v13_0_0_force_clk_levels`: a fine-grained table clamps each
+selected level past 0 to level 1) and `PowerStatus::gfx_{min,max}_mhz` all read one capped table
 with no PMFW message. A clock whose DPM does not run has no table and its
 `pp_dpm_*` read fails (Linux prints its VBIOS boot clock, which NARF does not
 read for SMU 13.0.0).
@@ -6309,11 +6309,22 @@ and Navi48), and the APU perf-level owner's files on the APUs. A read walks the 
 `GetDpmFreqByIndex` (count first, then every level) and marks the level
 matching the current frequency — instantaneous `CurrClock` on Navi22,
 the metrics average for GFXCLK on Navi48 — with `*`, in Linux's
-`"%d: %uMhz %s\n"` format. A write pins that domain's soft min/max to
-the level's frequency (Linux `smu_force_clk_levels`) and needs `manual`
-first on every discrete owner (`EINVAL` otherwise, as
-`smu_force_smuclk_levels`); the next level write replaces the bounds it
-moves and drops the pin. APU `pp_dpm_*` writes are `EOPNOTSUPP`. The hwmon node is linked from the DRM device node as
+`"%d: %uMhz %s\n"` format. A write is Linux's level list
+(`amdgpu_pp_dpm::parse_mask` = `amdgpu_read_mask`: the first 416 bytes,
+split on spaces and newlines, each token a `kstrtoul` base-0 index 0..=31
+setting one bit, the first empty token ending the list; anything else
+`EINVAL`). `amdgpu_pp_dpm::resolve_mask` is `*_force_clk_levels`: the soft
+minimum is the frequency of the mask's lowest level (`ffs - 1`), the soft
+maximum that of its highest (`fls - 1`), level 0 for the empty mask, a
+fine-grained clock clamped to levels 0..=1 (Navi22 by its `DpmDescriptor`,
+Navi31 by its boot table, Navi48 by bit 31 of the `GetDpmFreqByIndex`
+count), and a level past the table refused. The table lives behind the
+async SMU lock, so that refusal is a console line from the write's task
+where SMU 13/14 Linux fails the write with `EINVAL` (and sienna_cichlid sends
+the index to PMFW unchecked). A write needs `manual` first on every discrete
+owner (`EINVAL` otherwise, as `smu_force_smuclk_levels`); the next level
+write replaces the bounds it moves and drops the range. APU `pp_dpm_*`
+writes are `EOPNOTSUPP`. The hwmon node is linked from the DRM device node as
 `device/hwmon` with a `hwmon<N>` symlink to
 `../../../../class/hwmon/hwmon<N>`, as on Linux: `amdgpu_hwmon::publish`
 returns the node name, the platform links it when the PCI device node
@@ -13271,9 +13282,12 @@ Reads report the applied state.
   re-sends; read-modify-write of the CUSTOM table, then SetWorkloadMask).
   WINDOW_3D/CAPPED/UNCAPPED (unmapped on Sienna Cichlid) and negative clock
   indices are refused; a failed write restores the previous user profile.
-- `pp_dpm_*` pins need `manual` (Linux `smu_force_smuclk_levels`): `EINVAL`
-  unless the queued level writes leave `manual`, and refused with a console
-  line if the applied level is not `manual` when the pin runs.
+- `pp_dpm_*` writes are level masks (`sienna_cichlid_force_clk_levels` over
+  `amdgpu_pp_dpm::resolve_mask`, fine-grained clocks per
+  `Limits::fine_grained`) and need `manual` (Linux
+  `smu_force_smuclk_levels`): `EINVAL` unless the queued level writes leave
+  `manual`, and refused with a console line if the applied level is not
+  `manual` when the write runs.
 - `pp_features`: show is `smu_cmn_get_pp_feature_mask`'s text over
   sienna_cichlid's 43 mapped feature bits. A write is a hex mask; bits outside
   `power_policy::policy_smu_bits()` must equal the running mask, each policy
