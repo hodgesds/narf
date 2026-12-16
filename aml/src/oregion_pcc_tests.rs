@@ -58,7 +58,7 @@ fn fixture() -> Vec<u8> {
     ]);
     let mut list = b"PCCR".to_vec();
     list.push(0x03);
-    list.extend_from_slice(b"FLGS\x20LENG\x20COMD\x20DAT0\x20DAT1\x40");
+    list.extend_from_slice(b"FLGS\x20LENG\x20COMD\x20DAT0\x20DAT1\x40\x04");
     dev.extend_from_slice(&pkg_wrap(&[0x5B, 0x81], &list));
     dev.extend_from_slice(&pkg_wrap(
         &[0x14],
