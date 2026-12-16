@@ -1454,10 +1454,11 @@ fn vcn_navi22_stop_quiesces_without_power_gating() -> TestResult {
             (SOFT_RESET, SOFT_RESET_LMI | SOFT_RESET_LMI_UMC),
             (CGC_CTRL, 0x105 | CGC_CTRL_MODES),
             (SUVD_CGC_CTRL, SUVD_CGC_CTRL_MODES),
-            // JPEG's UVDJ power-up is the last PGFSM command on instance 0.
+            // JPEG's UVDJ power-down (AMD_PG_SUPPORT_JPEG, as the Navi22
+            // flags carry it) is the last PGFSM command on instance 0.
             (
                 PGFSM_CONFIG,
-                if i == 0 { PGFSM_UVDJ_ON } else { PGFSM_ALL_ON },
+                if i == 0 { PGFSM_UVDJ_OFF } else { PGFSM_ALL_ON },
             ),
         ] {
             if m.reg(v(i, reg)) != value {
@@ -1468,11 +1469,12 @@ fn vcn_navi22_stop_quiesces_without_power_gating() -> TestResult {
     if m.reg(v(0, JMI_CNTL)) != 1
         || m.reg(v(0, JPEG_CGC_GATE)) != 0x1f
         || m.reg(v(0, JPEG_POWER_STATUS)) != 1
+        || m.reg(v(0, PGFSM_STATUS)) & PGFSM_UVDJ_STATUS != PGFSM_UVDJ_OFF
         || m.writes
             .iter()
             .filter(|&&(a, _)| a == v(0, PGFSM_CONFIG))
             .count()
-            != 2
+            != 3
     {
         return TestResult::Fail("JPEG stop or power gating re-enabled");
     }
@@ -1956,6 +1958,8 @@ fn dpg_engine(instances: u8) -> (Pool, Engine<Model>, FakePsp) {
 struct RuntimePm {
     psp: FakePsp,
     commands: Vec<([bool; 2], bool)>,
+    /// `amdgpu_dpm_enable_jpeg` requests, in order.
+    jpeg: Vec<bool>,
     gated: bool,
     stall: Option<bool>,
     fail: bool,
@@ -1978,6 +1982,10 @@ impl idle::Control for RuntimePm {
         }
         Ok(self.gated)
     }
+    async fn power_jpeg(&mut self, on: bool) -> Result<bool, Error> {
+        self.jpeg.push(on);
+        Ok(self.gated)
+    }
 }
 fn runtime_engine(mode: StartMode, gated: bool) -> (Pool, Engine<Model>, RuntimePm) {
     let (pool, mut e, psp) = dpg_engine(3);
@@ -1985,6 +1993,7 @@ fn runtime_engine(mode: StartMode, gated: bool) -> (Pool, Engine<Model>, Runtime
     let mut pm = RuntimePm {
         psp,
         commands: Vec::new(),
+        jpeg: Vec::new(),
         gated,
         stall: None,
         fail: false,
@@ -2533,6 +2542,7 @@ fn vcn3_idle_gates_past_a_failed_ring_and_rechecks_each_second() -> TestResult {
     let mut pm = RuntimePm {
         psp,
         commands: Vec::new(),
+        jpeg: Vec::new(),
         gated: true,
         stall: None,
         fail: false,
@@ -2586,6 +2596,7 @@ fn vcn3_dpg_gate_powers_down_past_register_wait_timeouts() -> TestResult {
     let mut pm = RuntimePm {
         psp,
         commands: Vec::new(),
+        jpeg: Vec::new(),
         gated: true,
         stall: None,
         fail: false,
@@ -3040,4 +3051,117 @@ fn vcn_navi22_suspend_carries_the_vcpu_bo_to_the_next_start() -> TestResult {
 kernel_test_in!(
     "drivers/gpu/vcn-navi22",
     vcn_navi22_suspend_carries_the_vcpu_bo_to_the_next_start
+);
+
+/// `amdgpu_jpeg_idle_work_handler` / `amdgpu_jpeg_ring_begin_use` on JPEG
+/// 3.0, which Navi22, Raphael and Rembrandt share: one second after the
+/// ring's last use, with its fences signalled, `jpeg_v3_0_stop` (JMI soft
+/// reset, clock gating, anti-hang, UVDJ off with `AMD_PG_SUPPORT_JPEG`)
+/// then PowerDownJpeg; the next JPEG use sends PowerUpJpeg, then
+/// `jpeg_v3_0_start` restarts the ring at zero with its fence sequence kept.
+/// VCN and JPEG gate independently, and a gated JPEG takes no job before
+/// its `begin_use`.
+fn jpeg3_idle_gates_and_begin_use_ungates() -> TestResult {
+    let (pool, mut e, mut pm) = runtime_engine(StartMode::Dpg, true);
+    let seq = e.jpeg.as_ref().unwrap().ring.seq;
+    if run(e.idle(&mut pm, 0)).is_err()
+        || run(e.idle(&mut pm, 999_999_999)).is_err()
+        || !pm.jpeg.is_empty()
+        || e.runtime.jpeg.phase != idle::Phase::Awake
+    {
+        return TestResult::Fail("JPEG gated before JPEG_IDLE_TIMEOUT");
+    }
+    let from = e.hw.io.writes.len();
+    if run(e.idle(&mut pm, 1_000_000_000)) != Ok(true)
+        || e.runtime.jpeg.phase != idle::Phase::Asleep
+        || pm.jpeg != [false]
+        || e.jpeg_state != JpegState::Verified
+    {
+        return TestResult::Fail("idle JPEG not gated with PowerDownJpeg");
+    }
+    let m = &e.hw.io;
+    let at = |want: (u64, u32)| m.writes[from..].iter().position(|&w| w == want);
+    if m.reg(v(0, JMI_CNTL)) & JMI_SOFT_RESET == 0
+        || m.reg(v(0, JPEG_CGC_GATE)) != JPEG_CGC_GATE_ALL
+        || m.reg(v(0, JPEG_POWER_STATUS)) & JPEG_POWER_STATUS_MASK == 0
+        || at((v(0, PGFSM_CONFIG), PGFSM_UVDJ_OFF)).is_none()
+        || m.reg(v(0, PGFSM_STATUS)) & PGFSM_UVDJ_STATUS != PGFSM_UVDJ_OFF
+    {
+        return TestResult::Fail("jpeg_v3_0_stop register sequence");
+    }
+    // Asleep: the ring takes no job, and the idle work has nothing to do.
+    // (The model records client frames instead of running them.)
+    e.hw.io.stalled[6] = true;
+    let client = media_client(&pool);
+    let (vm, user) = client_job();
+    let copied = alloc::vec![0x6000_0000, 0, 0x4000, 7];
+    if e.submit_client(&client, MediaRing::Jpeg, vm, &user, &[copied.clone()]) != Err(Error::Busy)
+        || e.idle_recheck(1_500_000_000).is_some()
+    {
+        return TestResult::Fail("a gated JPEG accepted a job or kept its idle work");
+    }
+    e.hw.io.regs.insert(v(0, JRBC_RB_WPTR), 0);
+    if run(e.begin_use(&mut pm, MediaRing::Jpeg, 2_000_000_000)).is_err()
+        || e.runtime.jpeg.phase != idle::Phase::Awake
+        || e.runtime.phase != idle::Phase::Asleep
+        || pm.jpeg != [false, true]
+        || pm.commands.len() != 1
+    {
+        return TestResult::Fail("JPEG begin_use did not ungate JPEG alone");
+    }
+    let m = &e.hw.io;
+    let ring = &e.jpeg.as_ref().unwrap().ring;
+    if m.reg(v(0, PGFSM_STATUS)) & PGFSM_UVDJ_STATUS != 0
+        || m.reg(v(0, JMI_CNTL)) & JMI_SOFT_RESET != 0
+        || m.reg(v(0, JPEG_CGC_GATE)) != 0
+        || m.reg(v(0, JRBC_RB_CNTL)) != 2
+        || m.reg(v(0, JRBC_RB_SIZE)) != RING_DW
+        || ring.wptr != 0
+        || ring.seq != seq
+    {
+        return TestResult::Fail("jpeg_v3_0_start after the idle gate");
+    }
+    if e.idle_recheck(2_400_000_000) != Some(600_000_000)
+        || e.submit_client(&client, MediaRing::Jpeg, vm, &user, &[copied])
+            != Ok(seq.wrapping_add(1))
+    {
+        return TestResult::Fail("ungated JPEG idle work or job");
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "drivers/gpu/vcn-navi22",
+    jpeg3_idle_gates_and_begin_use_ungates
+);
+
+/// A JPEG fence still outstanding keeps JPEG up and the idle work looks
+/// again a timeout later (`schedule_delayed_work(JPEG_IDLE_TIMEOUT)`). A
+/// gate that cannot finish withdraws JPEG alone: Linux ignores the
+/// result, and VCN keeps serving.
+fn jpeg3_idle_waits_for_fences_and_isolates_a_failed_gate() -> TestResult {
+    let (_pool, mut e, mut pm) = runtime_engine(StartMode::Dpg, true);
+    e.jpeg.as_mut().unwrap().ring.seq += 1;
+    if run(e.idle(&mut pm, 0)).is_err()
+        || run(e.idle(&mut pm, 1_000_000_000)) != Ok(true)
+        || e.runtime.jpeg.phase != idle::Phase::Awake
+        || !pm.jpeg.is_empty()
+        || e.idle_recheck(1_000_000_000) != Some(1_000_000_000)
+    {
+        return TestResult::Fail("JPEG gated with a fence outstanding");
+    }
+    e.jpeg.as_mut().unwrap().ring.seq -= 1;
+    e.hw.io.pgfsm_stuck = true;
+    if run(e.idle(&mut pm, 2_000_000_000)) != Ok(false)
+        || e.jpeg_state != JpegState::Failed
+        || e.client_ready(MediaRing::Jpeg)
+        || !pm.jpeg.is_empty()
+        || e.state != State::Verified
+    {
+        return TestResult::Fail("a failed JPEG gate was not withdrawn alone");
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "drivers/gpu/vcn-navi22",
+    jpeg3_idle_waits_for_fences_and_isolates_a_failed_gate
 );

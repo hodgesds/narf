@@ -13258,8 +13258,10 @@ five ring dwords at the hardware read pointer. The polling path does no
 logging. A timeout does not release the IB,
 session or fence storage: they share the instance's published reservation,
 which remains excluded from reuse even if the failed owner is dropped.
-`unsafe stop()` runs `vcn_v3_0_stop` (DPG or static) and
-`jpeg_v3_0_stop` without re-enabling static power gating. Each operation has one predecessor state;
+`unsafe stop()` runs `vcn_v3_0_stop` (DPG or static) and, unless the JPEG
+idle work already gated it, `jpeg_v3_0_stop` (`Engine::jpeg_stop_hw`: UVDJ
+off with `AMD_PG_SUPPORT_JPEG`, which `StaticPg::NAVI22` carries as the
+Navi21-23 Linux flags do). Each operation has one predecessor state;
 failure, cancellation, revocation and device loss are terminal and retain
 published memory. `status()` returns `Status { state, jpeg, proof }`.
 `route_interrupts(ih, status)` subscribes the started rings' VCN/VCN1
@@ -13283,7 +13285,27 @@ running, sends PowerDownVcn (0x2b, instance in bits 16+).
 PowerUpVcn (0x2a) when previously gated, then static or PSP DPG restore and
 encode pause when required. It preserves VCPU context, firmware images,
 writebacks and logical fence sequences; cached GB_ADDR_CONFIG avoids GC
-MMIO during resume. JPEG stays independent of VCN idle.
+MMIO during resume.
+
+JPEG 3.0 (Navi22, Raphael, Rembrandt) has its own idle work, gated and
+ungated independently of VCN (`idle::JpegRuntime`, Linux
+`adev->jpeg.cur_state`). `Engine::idle` runs it after VCN's:
+JPEG_IDLE_TIMEOUT (1 s) after the JPEG ring's last use, with the ring's
+fence signalled (`amdgpu_jpeg_idle_work_handler`), it runs `jpeg_v3_0_stop`
+(JMI soft reset, clock gating, anti-hang, UVDJ off and its PGFSM wait), then
+`idle::Control::power_jpeg(false)` (`amdgpu_dpm_enable_jpeg`: PowerDownJpeg,
+0x2d on SMU 11.0.7 only while MM_DPM_PG runs, 0x21 on 13.0.1/3, 18 on
+13.0.5); while a fence is outstanding it looks again a timeout later.
+`begin_use(MediaRing::Jpeg)` (`amdgpu_jpeg_ring_begin_use`) re-arms the
+idle work and, when gated, sends PowerUpJpeg then runs `jpeg_v3_0_start`
+(`Engine::jpeg_start_hw`: UVDJ on, clock gating off, tiling, JMI and
+interrupt enables, ring registers with the ring restarted at zero and its
+fence sequence kept). A gated JPEG takes no job (`submit_client` is
+`Busy`). `Engine::idle_recheck` reports the sooner of the two idle works.
+A JPEG gate or ungate that fails or is cancelled withdraws JPEG alone
+(`JpegState::Failed`; Linux ignores the idle gate's result), and VCN keeps
+serving. Model-tested; on the RX 6750 XT this is the first time UVDJ is
+powered off.
 Quiescing/Waking markers precede the first await; cancellation, failed
 shutdown or failed restore prevents replay and keeps client VCN closed.
 A failed idle work run (`idle::gate_failed`) also withdraws the media rings

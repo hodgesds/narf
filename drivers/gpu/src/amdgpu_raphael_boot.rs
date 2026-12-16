@@ -688,8 +688,10 @@ impl ColdBoot {
             .ok_or(vcn::Error::Invalid)?
             .client_fences(ring)
     }
-    /// The VCN idle work: stop VCN and send `PowerDownVcn` once its rings are
-    /// idle (`amdgpu_vcn_idle_work_handler`). JPEG stays up, as on Navi22.
+    /// The VCN and JPEG idle works: stop VCN and send `PowerDownVcn` once its
+    /// rings are idle (`amdgpu_vcn_idle_work_handler`), and gate JPEG
+    /// (`jpeg_v3_0_stop`, `PowerDownJpeg`) once its ring is
+    /// (`amdgpu_jpeg_idle_work_handler`).
     pub(crate) async fn idle_media(
         &mut self,
         psp: &mut crate::amdgpu_psp_ring::Psp,
@@ -1067,10 +1069,11 @@ impl ColdBoot {
     }
 }
 
-/// VCN power for the idle work and `begin_use`: PMFW 13.0.5's
-/// `PowerUpVcn`/`PowerDownVcn` (`smu_v13_0_5_dpm_set_vcn_enable`; always
-/// sent, there is no MM_DPM_PG feature to consult), and the DPG register
-/// lists through the PSP session that loaded VCN.
+/// VCN and JPEG power for the idle works and `begin_use`: PMFW 13.0.5's
+/// `PowerUpVcn`/`PowerDownVcn` and `PowerUpJpeg`/`PowerDownJpeg`
+/// (`smu_v13_0_5_dpm_set_vcn_enable`/`_jpeg_enable`; always sent, there is
+/// no MM_DPM_PG feature to consult), and the DPG register lists through the
+/// PSP session that loaded VCN.
 struct MediaPower<'a> {
     smu: &'a mut smu::Smu,
     psp: &'a mut crate::amdgpu_psp_ring::Psp,
@@ -1087,6 +1090,15 @@ impl vcn::idle::Control for MediaPower<'_> {
             return Ok(false);
         }
         self.smu.set_vcn_power(on).await.map_err(vcn::Error::Pmfw)?;
+        Ok(true)
+    }
+    /// `smu_v13_0_5_dpm_set_jpeg_enable`: PowerUpJpeg/PowerDownJpeg, always
+    /// sent.
+    async fn power_jpeg(&mut self, on: bool) -> Result<bool, vcn::Error> {
+        self.smu
+            .set_jpeg_power(on)
+            .await
+            .map_err(vcn::Error::Pmfw)?;
         Ok(true)
     }
 }

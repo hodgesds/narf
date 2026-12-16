@@ -2,13 +2,21 @@
 // SPDX-FileCopyrightText: NARF contributors
 // Linux kernel credits: see LICENSES.md.
 
-//! VCN3 begin-use / delayed idle work, serialized by the platform owner.
-//! Keep the PSP image, VCPU context, writebacks and logical sequences across
-//! idle; reset only ring pointers when restoring the hardware.
+//! VCN3 and JPEG 3.0 begin-use / delayed idle work, serialized by the
+//! platform owner. Keep the PSP image, VCPU context, writebacks and logical
+//! sequences across idle; reset only ring pointers when restoring the
+//! hardware.
+//!
+//! JPEG has its own idle work, as in Linux (`amdgpu_jpeg_idle_work_handler`,
+//! `JPEG_IDLE_TIMEOUT` one second after the ring's last use): with its ring's
+//! fences signalled it is gated (`jpeg_v3_0_set_powergating_state(GATE)`:
+//! `jpeg_v3_0_stop`, then `amdgpu_dpm_enable_jpeg(false)`), and
+//! `amdgpu_jpeg_ring_begin_use` ungates it (`amdgpu_dpm_enable_jpeg(true)`,
+//! then `jpeg_v3_0_start`). VCN and JPEG gate independently.
 use super::*;
 use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
-const IDLE_NS: u64 = 1_000_000_000; // Linux VCN_IDLE_TIMEOUT
+const IDLE_NS: u64 = 1_000_000_000; // Linux VCN_IDLE_TIMEOUT and JPEG_IDLE_TIMEOUT
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Phase {
     Awake,
@@ -17,6 +25,15 @@ pub(crate) enum Phase {
     Waking,
     Failed,
 }
+/// The JPEG block's power state (`adev->jpeg.cur_state`) and the last use
+/// its idle work counts from.
+#[derive(Debug)]
+pub(crate) struct JpegRuntime {
+    /// `Awake` is `AMD_PG_STATE_UNGATE`, `Asleep` `AMD_PG_STATE_GATE`;
+    /// `Quiescing`/`Waking` mark a transition in flight.
+    pub phase: Phase,
+    last_use: Option<u64>,
+}
 #[derive(Debug)]
 pub(crate) struct Runtime {
     pub phase: Phase,
@@ -24,6 +41,7 @@ pub(crate) struct Runtime {
     images: [Option<u64>; 2],
     gb: u32,
     gated: bool,
+    pub jpeg: JpegRuntime,
 }
 impl Runtime {
     pub(super) fn gated(&self) -> bool {
@@ -36,6 +54,10 @@ impl Runtime {
             images: [None; 2],
             gb: 0,
             gated: false,
+            jpeg: JpegRuntime {
+                phase: Phase::Awake,
+                last_use: None,
+            },
         }
     }
     pub(super) fn initialized(&mut self, images: [Option<u64>; 2], gb: u32) {
@@ -46,6 +68,9 @@ impl Runtime {
 pub(crate) trait Control: SramLoader {
     /// False means MM_DPM_PG is disabled; no SMU power message was sent.
     async fn power(&mut self, instances: [bool; 2], on: bool) -> Result<bool, Error>;
+    /// `amdgpu_dpm_enable_jpeg`: PowerUpJpeg/PowerDownJpeg. False means no
+    /// SMU power message was sent (MM_DPM_PG disabled, or no SMU owner).
+    async fn power_jpeg(&mut self, on: bool) -> Result<bool, Error>;
 }
 pub(crate) struct Owned<'a> {
     pub smu: Option<&'a mut crate::amdgpu_smu_navi22::Smu>,
@@ -63,6 +88,12 @@ impl Control for Owned<'_> {
             None => Ok(false),
         }
     }
+    async fn power_jpeg(&mut self, on: bool) -> Result<bool, Error> {
+        match self.smu.as_mut() {
+            Some(smu) => smu.set_jpeg_power(on).await.map_err(Error::Power),
+            None => Ok(false),
+        }
+    }
 }
 impl<I: Io> Engine<I> {
     fn unpause_idle(&mut self, i: usize) -> Result<(), Error> {
@@ -77,13 +108,71 @@ impl<I: Io> Engine<I> {
         }
         Ok(())
     }
+    /// The VCN idle work, then the JPEG one. `Ok(true)`: VCN was gated. A
+    /// JPEG that cannot gate is withdrawn alone ([`Self::idle_jpeg`]).
     pub(crate) async fn idle(&mut self, pm: &mut impl Control, now: u64) -> Result<bool, Error> {
         let result = self.idle_inner(pm, now).await;
         if result.is_err() {
             self.runtime.phase = Phase::Failed;
             self.state = State::Failed;
+            return result;
         }
+        self.idle_jpeg(pm, now).await;
         result
+    }
+    /// `amdgpu_jpeg_idle_work_handler`: one second after the JPEG ring's
+    /// last use, with no fence outstanding on it, gate JPEG
+    /// (`jpeg_v3_0_stop`, then `amdgpu_dpm_enable_jpeg(false)`); while one
+    /// is outstanding, look again a timeout later. Linux ignores the gate's
+    /// result; a JPEG left half gated is withdrawn from clients here
+    /// (`JpegState::Failed`) and VCN keeps running. `true`: JPEG was gated.
+    pub(crate) async fn idle_jpeg(&mut self, pm: &mut impl Control, now: u64) -> bool {
+        if self.jpeg_state != JpegState::Verified {
+            return false;
+        }
+        let result = self.idle_jpeg_inner(pm, now).await;
+        match result {
+            Ok(gated) => gated,
+            Err(error) => {
+                self.runtime.jpeg.phase = Phase::Failed;
+                self.jpeg_state = JpegState::Failed;
+                use core::fmt::Write;
+                let _ = writeln!(
+                    narf_console::PriorityWriter::<3>,
+                    "amdgpu: JPEG idle gate failed: {error:?}; JPEG closed, VCN continues"
+                );
+                false
+            }
+        }
+    }
+    async fn idle_jpeg_inner(&mut self, pm: &mut impl Control, now: u64) -> Result<bool, Error> {
+        match self.runtime.jpeg.phase {
+            Phase::Asleep => return Ok(false),
+            Phase::Awake => {}
+            _ => return Err(Error::DeviceGone),
+        }
+        let last = *self.runtime.jpeg.last_use.get_or_insert(now);
+        if now.saturating_sub(last) < IDLE_NS {
+            return Ok(false);
+        }
+        // `amdgpu_fence_count_emitted` on the JPEG ring.
+        let jpeg = self.jpeg.as_ref().ok_or(Error::Invalid)?;
+        let (map, seq) = (jpeg.memory.mapping(), jpeg.ring.seq);
+        let done = self.hw.access(|io, l| {
+            invalidate(io, l);
+            checked(io.read(l.liveness()))?;
+            let done = fence::signaled(io.read_memory(map, JPEG_FENCE), seq);
+            checked(io.read(l.liveness()))?;
+            Ok(done)
+        })?;
+        if !done {
+            return Ok(false);
+        }
+        self.runtime.jpeg.phase = Phase::Quiescing;
+        self.jpeg_stop_hw().await?;
+        pm.power_jpeg(false).await?;
+        self.runtime.jpeg.phase = Phase::Asleep;
+        Ok(true)
     }
     async fn idle_inner(&mut self, pm: &mut impl Control, now: u64) -> Result<bool, Error> {
         match self.runtime.phase {
@@ -166,21 +255,26 @@ impl<I: Io> Engine<I> {
     /// later while fences remain emitted: the rest of the timeout after a
     /// recent use, a full timeout while busy, and `None` once gated or
     /// unusable, until the next `begin_use`.
+    /// JPEG's idle work is folded in: the sooner of the two.
     pub(crate) fn idle_recheck(&self, now: u64) -> Option<u64> {
-        if self.runtime.phase != Phase::Awake
-            || !matches!(self.state, State::Running | State::Verified)
-        {
-            return None;
+        let next = |last: Option<u64>| {
+            let since = last.map_or(0, |last| now.saturating_sub(last));
+            if since < IDLE_NS {
+                IDLE_NS - since
+            } else {
+                IDLE_NS
+            }
+        };
+        let vcn = (self.runtime.phase == Phase::Awake
+            && matches!(self.state, State::Running | State::Verified))
+        .then(|| next(self.runtime.last_use));
+        let jpeg = (self.runtime.jpeg.phase == Phase::Awake
+            && self.jpeg_state == JpegState::Verified)
+            .then(|| next(self.runtime.jpeg.last_use));
+        match (vcn, jpeg) {
+            (Some(vcn), Some(jpeg)) => Some(vcn.min(jpeg)),
+            (vcn, jpeg) => vcn.or(jpeg),
         }
-        let since = self
-            .runtime
-            .last_use
-            .map_or(0, |last| now.saturating_sub(last));
-        Some(if since < IDLE_NS {
-            IDLE_NS - since
-        } else {
-            IDLE_NS
-        })
     }
     pub(crate) async fn begin_use(
         &mut self,
@@ -192,7 +286,12 @@ impl<I: Io> Engine<I> {
             return Err(Error::Invalid);
         }
         if ring == MediaRing::Jpeg {
-            return Ok(());
+            let result = self.begin_jpeg(pm, now).await;
+            if result.is_err() {
+                self.runtime.jpeg.phase = Phase::Failed;
+                self.jpeg_state = JpegState::Failed;
+            }
+            return result;
         }
         let result = self.begin_inner(pm, ring, now).await;
         if result.is_err() {
@@ -200,6 +299,25 @@ impl<I: Io> Engine<I> {
             self.state = State::Failed;
         }
         result
+    }
+    /// `amdgpu_jpeg_ring_begin_use`: the JPEG idle work runs again from
+    /// this use on, and a gated JPEG is ungated (`amdgpu_dpm_enable_jpeg(true)`,
+    /// then `jpeg_v3_0_start`).
+    async fn begin_jpeg(&mut self, pm: &mut impl Control, now: u64) -> Result<(), Error> {
+        let asleep = match self.runtime.jpeg.phase {
+            Phase::Asleep => true,
+            Phase::Awake => false,
+            _ => return Err(Error::DeviceGone),
+        };
+        self.runtime.jpeg.last_use = Some(now);
+        wake_idle_work();
+        if asleep {
+            self.runtime.jpeg.phase = Phase::Waking;
+            pm.power_jpeg(true).await?;
+            self.jpeg_start_hw().await?;
+            self.runtime.jpeg.phase = Phase::Awake;
+        }
+        Ok(())
     }
     async fn begin_inner(
         &mut self,

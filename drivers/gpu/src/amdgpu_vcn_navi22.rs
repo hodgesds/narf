@@ -16,13 +16,17 @@
 //! those VCPU registers never take (they read back as all ones) and the
 //! VCPU never boots. Encode needs the instance paused (`vcn_v3_0_pause_dpg_mode`);
 //! idle work releases that pause after encode fences complete and stops
-//! drained VCN instances after one second. `amdgpu.rdna2_vcn_dpg=0` selects Linux's static path with
+//! drained VCN instances after one second. JPEG has its own idle work, as
+//! in Linux: one second after its ring drained it is stopped
+//! (`jpeg_v3_0_stop`, UVDJ off with `AMD_PG_SUPPORT_JPEG`) and PMFW powers
+//! it down (PowerDownJpeg), and its next use powers it up and restarts it. `amdgpu.rdna2_vcn_dpg=0` selects Linux's static path with
 //! `AMD_PG_SUPPORT_VCN` clear instead: every tile powered on through PGFSM
 //! and the registers written directly, clock gating as
 //! `vcn_v3_0_disable_clock_gating` programs it. As in Linux the SMU boot
 //! policy allows MM_DPM_PG (`AMD_PG_SUPPORT_VCN`/`_JPEG`), so the boot sends
-//! PowerUpVcn and PowerUpJpeg before any write and the idle gate
-//! PowerDownVcn (`sienna_cichlid_dpm_set_vcn_enable`); with
+//! PowerUpVcn and PowerUpJpeg before any write and the idle gates
+//! PowerDownVcn and PowerDownJpeg (`sienna_cichlid_dpm_set_vcn_enable`,
+//! `_jpeg_enable`); with
 //! `amdgpu.rdna2_vcn_smu_pg=0` it stays off and nothing is sent, and a board
 //! where it runs unannounced is refused before any write. Firmware images come from
 //! the PSP-loaded TMR (`AMDGPU_FW_LOAD_PSP`). Client submissions use lent
@@ -913,14 +917,14 @@ pub(crate) struct StaticPg {
 }
 impl StaticPg {
     /// Navi22's fixed policy, which every discrete owner takes: the static
-    /// path with `AMD_PG_SUPPORT_VCN` clear, and UVDJ powered on for JPEG
-    /// and left on. (The Navi21-23 Linux flags carry `AMD_PG_SUPPORT_JPEG`,
-    /// whose stop also powers UVDJ off. Navi24's lack it, and it has no JPEG
-    /// owner.)
+    /// path with `AMD_PG_SUPPORT_VCN` clear, and `AMD_PG_SUPPORT_JPEG` as the
+    /// Navi21-23 Linux flags carry it, so UVDJ is powered on at each JPEG
+    /// start and off at each JPEG stop, the idle gate's included. (Navi24's
+    /// flags lack it, and it has no JPEG owner.)
     pub(crate) const NAVI22: Self = Self {
         vcn: false,
         jpeg_on: true,
-        jpeg_off: false,
+        jpeg_off: true,
     };
     /// Linux's `pg_flags`: `AMD_PG_SUPPORT_VCN`, and `AMD_PG_SUPPORT_JPEG`
     /// for both UVDJ steps.
@@ -2513,7 +2517,13 @@ impl<I: Io> Engine<I> {
         }
         // A cancelled idle/resume may have left a PMFW or PSP command in
         // flight. Full shutdown cannot replay hardware writes in that state.
-        if !matches!(self.runtime.phase, idle::Phase::Awake | idle::Phase::Asleep) {
+        if !matches!(self.runtime.phase, idle::Phase::Awake | idle::Phase::Asleep)
+            || (self.jpeg_state == JpegState::Verified
+                && !matches!(
+                    self.runtime.jpeg.phase,
+                    idle::Phase::Awake | idle::Phase::Asleep
+                ))
+        {
             return Err(Error::DeviceGone);
         }
         self.state = State::Stopping;
@@ -2527,34 +2537,43 @@ impl<I: Io> Engine<I> {
     }
     async fn stop_inner(&mut self) -> Result<(), Error> {
         if self.jpeg_state == JpegState::Verified {
-            let off = self.pg.jpeg_off;
-            self.hw.access(|io, l| {
-                let r = |reg: Reg| l.reg(0, reg);
-                update(io, r(JMI_CNTL), JMI_SOFT_RESET, JMI_SOFT_RESET)?;
-                // jpeg_v3_0_enable_clock_gating, then
-                // jpeg_v3_0_enable_static_power_gating: anti-hang on, and
-                // UVDJ off where the owner powers it off.
-                update(io, r(JPEG_CGC_GATE), JPEG_CGC_GATE_ALL, JPEG_CGC_GATE_ALL)?;
-                update(io, r(JPEG_POWER_STATUS), JPEG_POWER_STATUS_MASK, 1)?;
-                if off {
-                    io.write(r(PGFSM_CONFIG), PGFSM_UVDJ_OFF);
-                }
-                Ok(())
-            })?;
-            if off {
-                let status = self.hw.layout.reg(0, PGFSM_STATUS);
-                self.hw
-                    .wait_reg(
-                        fence::Engine::Jpeg,
-                        status,
-                        PGFSM_UVDJ_OFF,
-                        PGFSM_UVDJ_STATUS,
-                    )
-                    .await?;
+            // jpeg_v3_0_hw_fini: a JPEG the idle work gated is already
+            // stopped.
+            if self.runtime.jpeg.phase == idle::Phase::Awake {
+                self.jpeg_stop_hw().await?;
             }
             self.jpeg_state = JpegState::Stopped;
         }
         self.stop_instances().await
+    }
+    /// `jpeg_v3_0_stop` up to `amdgpu_dpm_enable_jpeg(false)`, which the
+    /// caller sends: JMI soft reset, `jpeg_v3_0_enable_clock_gating`, then
+    /// `jpeg_v3_0_enable_static_power_gating` (anti-hang on, and UVDJ off
+    /// with `AMD_PG_SUPPORT_JPEG`).
+    pub(crate) async fn jpeg_stop_hw(&mut self) -> Result<(), Error> {
+        let off = self.pg.jpeg_off;
+        self.hw.access(|io, l| {
+            let r = |reg: Reg| l.reg(0, reg);
+            update(io, r(JMI_CNTL), JMI_SOFT_RESET, JMI_SOFT_RESET)?;
+            update(io, r(JPEG_CGC_GATE), JPEG_CGC_GATE_ALL, JPEG_CGC_GATE_ALL)?;
+            update(io, r(JPEG_POWER_STATUS), JPEG_POWER_STATUS_MASK, 1)?;
+            if off {
+                io.write(r(PGFSM_CONFIG), PGFSM_UVDJ_OFF);
+            }
+            Ok(())
+        })?;
+        if off {
+            let status = self.hw.layout.reg(0, PGFSM_STATUS);
+            self.hw
+                .wait_reg(
+                    fence::Engine::Jpeg,
+                    status,
+                    PGFSM_UVDJ_OFF,
+                    PGFSM_UVDJ_STATUS,
+                )
+                .await?;
+        }
+        Ok(())
     }
     async fn stop_instances(&mut self) -> Result<(), Error> {
         if self.runtime.phase == idle::Phase::Asleep {
@@ -2646,9 +2665,9 @@ impl<I: Io> Engine<I> {
     }
     async fn start_jpeg_inner(&mut self) -> Result<bool, Error> {
         let jpeg = self.jpeg.as_mut().ok_or(Error::Invalid)?;
-        let (map, address) = (jpeg.memory.mapping(), jpeg.memory.address());
+        let map = jpeg.memory.mapping();
         let r = |l: Layout, reg: Reg| l.reg(0, reg);
-        let (nbio_v7_2, power_on, mgcg) = (self.nbio_v7_2, self.pg.jpeg_on, self.cg.jpeg);
+        let nbio_v7_2 = self.nbio_v7_2;
         let present = self.hw.access(|io, l| {
             if l.jpeg_reads_harvesting() {
                 let harvest = checked(io.read(r(l, CC_UVD_HARVESTING)))?;
@@ -2664,24 +2683,59 @@ impl<I: Io> Engine<I> {
             flush(io, l);
             // jpeg_v3_0_hw_init: the VCN0 range starts at the VCN0 ring base.
             vcn_doorbell_range(io, l, nbio_v7_2, 0, doorbell::VCN_BASE)?;
-            // jpeg_v3_0_disable_static_power_gating: power UVDJ on, where
-            // the owner powers it (AMD_PG_SUPPORT_JPEG).
-            if power_on {
-                io.write(r(l, PGFSM_CONFIG), PGFSM_UVDJ_ON);
-            }
             Ok(true)
         })?;
         if !present {
             return Ok(false);
         }
         jpeg.memory.publish();
+        // The ring test's begin_use: jpeg_v3_0_start (the SMU stage already
+        // sent PowerUpJpeg).
+        self.jpeg_start_hw().await?;
+        let jpeg = self.jpeg.as_mut().ok_or(Error::Invalid)?;
+        let ring = &mut jpeg.ring;
+        self.hw.access(|io, l| {
+            // amdgpu_jpeg_dec_ring_test_ring
+            // linux: n/a (literal in amdgpu_jpeg_dec_ring_test_ring)
+            io.write(r(l, JPEG_PITCH), 0xcafe_dead);
+            checked(io.read(r(l, JPEG_PITCH)))?;
+            ring.emit(
+                io,
+                map,
+                &[cmd::packet0(cmd::JPEG_INTERNAL_PITCH), 0xabad_cafe],
+            )?;
+            ring.commit(io, map, l);
+            Ok(())
+        })?;
+        self.hw
+            .poll(fence::Engine::Jpeg, REG_TIMEOUT_MS, |io, l| {
+                Ok((checked(io.read(r(l, JPEG_PITCH)))? == 0xabad_cafe).then_some(()))
+            })
+            .await?;
+        self.proof.jpeg_ring = true;
+        Ok(true)
+    }
+    /// `jpeg_v3_0_start` after `amdgpu_dpm_enable_jpeg(true)`, which the
+    /// caller sends: `jpeg_v3_0_disable_static_power_gating` (UVDJ on with
+    /// `AMD_PG_SUPPORT_JPEG`, anti-hang off, static PG mode),
+    /// `jpeg_v3_0_disable_clock_gating`, the tiling, JMI and interrupt
+    /// enables and the ring registers. The ring restarts at zero; its fence
+    /// sequence and memory are kept.
+    pub(crate) async fn jpeg_start_hw(&mut self) -> Result<(), Error> {
+        let (power_on, mgcg) = (self.pg.jpeg_on, self.cg.jpeg);
+        let r = |l: Layout, reg: Reg| l.reg(0, reg);
         if power_on {
+            self.hw.access(|io, l| {
+                io.write(r(l, PGFSM_CONFIG), PGFSM_UVDJ_ON);
+                Ok(())
+            })?;
             let status = self.hw.layout.reg(0, PGFSM_STATUS);
             self.hw
                 .wait_reg(fence::Engine::Jpeg, status, 0, PGFSM_UVDJ_STATUS)
                 .await?;
         }
         let jpeg = self.jpeg.as_mut().ok_or(Error::Invalid)?;
+        let address = jpeg.memory.address();
         let ring = &mut jpeg.ring;
         ring.reset();
         self.hw.access(|io, l| {
@@ -2725,25 +2779,8 @@ impl<I: Io> Engine<I> {
                 return Err(Error::Invalid);
             }
             ring.wptr = wptr;
-            // amdgpu_jpeg_dec_ring_test_ring
-            // linux: n/a (literal in amdgpu_jpeg_dec_ring_test_ring)
-            io.write(r(l, JPEG_PITCH), 0xcafe_dead);
-            checked(io.read(r(l, JPEG_PITCH)))?;
-            ring.emit(
-                io,
-                map,
-                &[cmd::packet0(cmd::JPEG_INTERNAL_PITCH), 0xabad_cafe],
-            )?;
-            ring.commit(io, map, l);
             Ok(())
-        })?;
-        self.hw
-            .poll(fence::Engine::Jpeg, REG_TIMEOUT_MS, |io, l| {
-                Ok((checked(io.read(r(l, JPEG_PITCH)))? == 0xabad_cafe).then_some(()))
-            })
-            .await?;
-        self.proof.jpeg_ring = true;
-        Ok(true)
+        })
     }
 }
 
@@ -3362,7 +3399,13 @@ impl<I: Io> Engine<I> {
         ibs: &[Ib],
         copies: &[alloc::vec::Vec<u32>],
     ) -> Result<u32, Error> {
-        if ring != MediaRing::Jpeg && self.runtime.phase != idle::Phase::Awake {
+        // `begin_use` ungated the engine the ring runs on.
+        let awake = if ring == MediaRing::Jpeg {
+            self.runtime.jpeg.phase
+        } else {
+            self.runtime.phase
+        };
+        if awake != idle::Phase::Awake {
             return Err(Error::Busy);
         }
         submit::validate_media(vm, ibs).map_err(|_| Error::Invalid)?;
