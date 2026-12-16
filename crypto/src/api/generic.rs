@@ -787,9 +787,10 @@ pub fn register_all() -> Vec<String> {
 }
 
 /// The KEMs and key agreements that carry their own registrations and
-/// vectors in their modules: ML-KEM and X25519.
+/// vectors in their modules: ML-KEM, X25519 and the hybrids.
 fn kem_algorithms() -> Vec<(AlgInfo, Imp)> {
     let mut v = crate::mlkem::api::algorithms();
     v.extend(crate::x25519::api::algorithms());
+    v.extend(crate::hybrid::api::algorithms());
     v
 }

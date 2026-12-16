@@ -303,7 +303,7 @@ fn rng_vectors(name: &str) -> Option<&'static [RngVector]> {
 }
 
 fn kem_vectors(name: &str) -> Option<&'static [KemVector]> {
-    crate::mlkem::api::kem_kat(name)
+    crate::mlkem::api::kem_kat(name).or_else(|| crate::hybrid::api::kem_kat(name))
 }
 
 fn vectors(name: &str) -> Option<&'static [Vector]> {

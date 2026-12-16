@@ -76,6 +76,7 @@ pub use entropy_hook::{
 pub mod gcm;
 pub mod hdcp;
 pub mod hkdf;
+pub mod hybrid;
 pub mod md5;
 pub mod michael_mic;
 pub mod mlkem;
