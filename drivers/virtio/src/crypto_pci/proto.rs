@@ -1,5 +1,14 @@
-// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-License-Identifier: GPL-2.0-or-later AND BSD-3-Clause
 // SPDX-FileCopyrightText: NARF contributors
+// Linux sources for portions of this file:
+// - include/uapi/linux/virtio_crypto.h (BSD-3-Clause; the header carries
+//   no copyright line, its licence text names IBM)
+//   Derived work from Linux: https://github.com/torvalds/linux/blob/v7.3-rc4/include/uapi/linux/virtio_crypto.h
+//   Original authors: Gonglei (Huawei Technologies), zhenwei pi (ByteDance)
+//   Taken from it: the AKCIPHER algorithm numbering (`DSA = 2`,
+//   `ECDSA = 3`); the rest of the wire format follows the VirtIO 1.2
+//   specification and the 1.3 committee draft.
+// Modified for NARF. Attribution updated 2026-12-15.
 // Related Linux source (v7.3-rc4): include/uapi/linux/virtio_crypto.h,
 // drivers/crypto/virtio/virtio_crypto_skcipher_algs.c,
 // drivers/crypto/virtio/virtio_crypto_akcipher_algs.c.
