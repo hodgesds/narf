@@ -940,6 +940,11 @@ pub(crate) fn boot_phase(phase: &str, result: Result<(), Error>) {
 }
 
 impl PhoenixColdBoot {
+    /// The PMFW mailbox this coordinator owns, for the APU telemetry
+    /// owner's table messages (`amdgpu_smu_apu_telemetry::Coordinator`).
+    pub(crate) fn smu_mut(&mut self) -> &mut Smu {
+        &mut self.smu
+    }
     /// # Safety
     /// Own this physical GPU, permanent mappings, the inventory-derived free
     /// VRAM pool, all GFX/SDMA/MES/IP sources/indexing/reset/PM, and its PCI

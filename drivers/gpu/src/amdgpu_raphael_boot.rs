@@ -188,6 +188,11 @@ impl gfxoff::PowerGating for GcPower<'_> {
     }
 }
 impl ColdBoot {
+    /// The PMFW mailbox this coordinator owns, for the APU telemetry
+    /// owner's table messages (`amdgpu_smu_apu_telemetry::Coordinator`).
+    pub(crate) fn smu_mut(&mut self) -> &mut smu::Smu {
+        &mut self.smu
+    }
     /// Reserve every owner: no register I/O. Refused unless every engine
     /// resolves Raphael's layout.
     ///

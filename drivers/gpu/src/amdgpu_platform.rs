@@ -3081,6 +3081,22 @@ impl Graphics {
     pub(crate) fn get_strix(&mut self) -> Option<&mut crate::amdgpu_strix_boot::StrixColdBoot> {
         self.0.as_mut()?.graphics_strix.as_mut()
     }
+    /// The native coordinator's PMFW mailbox for the APU telemetry owner:
+    /// that coordinator owns the mailbox, so its table messages go through it.
+    pub(crate) fn apu_table_mailbox(
+        &mut self,
+    ) -> Option<crate::amdgpu_smu_apu_telemetry::Coordinator<'_>> {
+        use crate::amdgpu_smu_apu_telemetry::Coordinator;
+        let display = self.0.as_mut()?;
+        if let Some(phoenix) = display.graphics_phoenix.as_deref_mut() {
+            return Some(Coordinator::Phoenix(phoenix.smu_mut()));
+        }
+        if let Some(strix) = display.graphics_strix.as_mut() {
+            return Some(Coordinator::Strix(strix.smu_mut()));
+        }
+        let raphael = display.graphics.as_mut()?;
+        Some(Coordinator::Raphael(raphael.smu_mut()))
+    }
     /// The coordinator with the PSP session that loaded its VCN.
     pub(crate) fn media(
         &mut self,
