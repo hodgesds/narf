@@ -1637,6 +1637,28 @@ extern "C" fn irq_dispatch_body(frame: *mut TrapFrame) {
     // runs and leaves it again on return (Linux `rcu_irq_enter`/`_exit`).
     let _rcu = narf_rcu::IrqEntry::enter();
     narf_lib::context::enter_trap_handler();
+    let user_state = interrupted_state(frame);
+    narf_interrupts::with_interrupted_state(frame.rip, Some(&user_state), || {
+        let tick_vector =
+            narf_time::clockevent::TICK_VECTOR.load(core::sync::atomic::Ordering::Acquire);
+        if frame.vector == 32 && (tick_vector == 0 || tick_vector == 32) {
+            // Hard hrtimers (including perf software clocks) need the original
+            // interrupted IP/CPL before expiry. Keep local timer service ahead
+            // of the generic soft-mask check, on the hardirq stack.
+            narf_interrupts::x86_64::apic::on_timer_tick();
+        }
+        narf_interrupts::on_irq(frame.vector as u8);
+    });
+    // SAFETY: APIC is initialised before interrupts are enabled.
+    unsafe {
+        narf_interrupts::eoi_vector(frame.vector as u8);
+    }
+    narf_lib::context::exit_trap_handler();
+}
+
+/// The register snapshot an interrupt handler may sample from `frame`
+/// (perf's `PERF_SAMPLE_REGS_USER` order; see [`narf_interrupts::InterruptedUserState`]).
+fn interrupted_state(frame: &TrapFrame) -> narf_interrupts::InterruptedUserState {
     let mut regs = [0; 34];
     regs[..20].copy_from_slice(&[
         frame.rax,
@@ -1660,29 +1682,13 @@ extern "C" fn irq_dispatch_body(frame: *mut TrapFrame) {
         frame.r14,
         frame.r15,
     ]);
-    let user_state = narf_interrupts::InterruptedUserState {
+    narf_interrupts::InterruptedUserState {
         user: frame.cs & 3 == 3,
         abi: 1, // PERF_SAMPLE_REGS_ABI_64
         ip: frame.rip,
         sp: frame.rsp,
         regs,
-    };
-    narf_interrupts::with_interrupted_state(frame.rip, Some(&user_state), || {
-        let tick_vector =
-            narf_time::clockevent::TICK_VECTOR.load(core::sync::atomic::Ordering::Acquire);
-        if frame.vector == 32 && (tick_vector == 0 || tick_vector == 32) {
-            // Hard hrtimers (including perf software clocks) need the original
-            // interrupted IP/CPL before expiry. Keep local timer service ahead
-            // of the generic soft-mask check, on the hardirq stack.
-            narf_interrupts::x86_64::apic::on_timer_tick();
-        }
-        narf_interrupts::on_irq(frame.vector as u8);
-    });
-    // SAFETY: APIC is initialised before interrupts are enabled.
-    unsafe {
-        narf_interrupts::eoi_vector(frame.vector as u8);
     }
-    narf_lib::context::exit_trap_handler();
 }
 
 /// Rewrite `frame` so `iretq` resumes kernel code at `pc` on `sp` with
@@ -1973,7 +1979,10 @@ fn dispatch_trap(frame: &mut TrapFrame) {
         // An NMI on an idle CPU rejoins the RCU census for its handlers (the
         // stall detector and crash dump run here) — Linux `rcu_nmi_enter`.
         let _rcu = narf_rcu::IrqEntry::enter();
-        narf_interrupts::on_nmi();
+        // The PMI is delivered here (LVT-PC in NMI mode): publish where the
+        // NMI landed so a sample records it, as an IRQ dispatch does.
+        let state = interrupted_state(frame);
+        narf_interrupts::on_nmi_with_state(frame.rip, Some(&state));
         return;
     }
 

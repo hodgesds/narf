@@ -375,6 +375,15 @@ fn perf_mux_pass(cpu: usize, registry: &[Weak<PerfEventFile>], rotate: bool, in_
 }
 #[cfg(target_arch = "x86_64")]
 static PMI_VECTOR: IrqSafeSpinLock<Option<u8>> = IrqSafeSpinLock::new(None);
+/// [`PMI_VECTOR`] for NMI context, which cannot take its lock; 0 until set.
+#[cfg(target_arch = "x86_64")]
+static PMI_VECTOR_NMI: AtomicU8 = AtomicU8::new(0);
+/// Set once [`pmi_nmi_handler`] is on the NMI chain: LVT-PC then delivers the
+/// PMI as an NMI (Linux's `APIC_DM_NMI`) and [`PMI_VECTOR`] only receives the
+/// self-IPI that hands each sample to the drain. A full NMI chain leaves this
+/// clear and the PMI on the fixed vector.
+#[cfg(target_arch = "x86_64")]
+static PMI_NMI: AtomicBool = AtomicBool::new(false);
 #[cfg(target_arch = "x86_64")]
 static PMI_ROUTED_CPUS: AtomicCpuMask = AtomicCpuMask::new();
 #[cfg(target_arch = "x86_64")]
@@ -1110,10 +1119,14 @@ fn execute_pmu_command(command: RemotePmuCommand) -> RemotePmuReply {
             })
         }
         RemotePmuCommand::RoutePmi(vector) => {
-            // SAFETY: APIC bring-up is complete and this writes only this
-            // CPU's LVT-PC entry.
-            let routed =
-                unsafe { narf_interrupts::x86_64::apic::program_current_lvt_pc(vector, false) };
+            let routed = if PMI_NMI.load(Ordering::Acquire) {
+                // SAFETY: APIC bring-up is complete and this writes only this
+                // CPU's LVT-PC entry.
+                unsafe { narf_interrupts::x86_64::apic::program_current_lvt_pc_nmi(false) }
+            } else {
+                // SAFETY: as above.
+                unsafe { narf_interrupts::x86_64::apic::program_current_lvt_pc(vector, false) }
+            };
             RemotePmuReply::Result(if routed {
                 Ok(())
             } else {
@@ -5223,14 +5236,28 @@ fn capture_sample(cpu: usize, counters: u32, clock: Option<(u64, u64, usize, Per
                     .unwrap_or(0)
             })
             .min(PERF_MAX_USER_STACK_SAMPLE);
-        let copied = if stack_bytes == 0 {
-            0
-        } else if let Some(address_space) = narf_scheduler::current_address_space() {
+        // An NMI may have interrupted a holder of the locks this copy takes,
+        // on this CPU: there it only tries them, and a held one ends the
+        // copy (the sample keeps its registers, with a shorter stack).
+        let nmi = narf_interrupts::in_nmi();
+        let address_space = if stack_bytes == 0 {
+            None
+        } else if nmi {
+            narf_scheduler::try_current_address_space()
+        } else {
+            narf_scheduler::current_address_space()
+        };
+        let copied = if let Some(address_space) = address_space {
             // SAFETY: this producer exclusively owns the claimed state-1 slot.
             let stack = unsafe {
                 core::slice::from_raw_parts_mut(pending.user_stack.as_mut_ptr(), stack_bytes)
             };
-            address_space.copy_user_bytes_nofault(narf_memory::VirtAddr::new(state.sp), stack)
+            let sp = narf_memory::VirtAddr::new(state.sp);
+            if nmi {
+                address_space.try_copy_user_bytes_nofault(sp, stack)
+            } else {
+                address_space.copy_user_bytes_nofault(sp, stack)
+            }
         } else {
             0
         };
@@ -5268,6 +5295,12 @@ fn capture_sample(cpu: usize, counters: u32, clock: Option<(u64, u64, usize, Per
 
 #[cfg(target_arch = "x86_64")]
 fn pmi_handler(_cookie: u64) -> narf_interrupts::IrqStatus {
+    if PMI_NMI.load(Ordering::Acquire) {
+        // The self-IPI from `pmi_nmi_handler`, which already published the
+        // sample and its CPU bit: wake the drain, which an NMI cannot.
+        queue_sample_drain(narf_lib::percpu::current_cpu().min(SAMPLE_CPU_SLOTS - 1));
+        return narf_interrupts::IrqStatus::Handled;
+    }
     // SAFETY: this handler is installed only on LVT-PC and runs at CPL0.
     let counters = unsafe { narf_arch::x86_64::pmu::handle_sampling_overflow_slots() };
     // The APIC masks LVT-PC on delivery, so a PMI that is never unmasked is
@@ -5285,6 +5318,44 @@ fn pmi_handler(_cookie: u64) -> narf_interrupts::IrqStatus {
     // task or an unrelated process's next syscall.
     queue_sample_drain(cpu);
     narf_interrupts::IrqStatus::Handled
+}
+
+/// The PMI as an NMI (`perf_event_nmi_handler`): it lands wherever the CPU
+/// is, interrupts masked or not, so samples cover code a fixed vector could
+/// only report once it unmasked them (syscall entry and exit, IRQ-safe lock
+/// holders, `block_on_spin`). Everything here is lock-free: capture fills a
+/// claimed ring slot with atomics, and the user stack is copied only under
+/// locks it can take at once. The drain wake, which an NMI cannot run, is
+/// handed to [`pmi_handler`] by self-IPI.
+#[cfg(target_arch = "x86_64")]
+fn pmi_nmi_handler(_cookie: u64) -> narf_interrupts::IrqStatus {
+    let cpu = narf_lib::percpu::current_cpu();
+    if cpu >= SAMPLE_CPU_SLOTS || !PMI_ROUTED_CPUS.contains(cpu, Ordering::Acquire) {
+        return narf_interrupts::IrqStatus::None;
+    }
+    // SAFETY: this NMI handler serves this CPU's routed LVT-PC at CPL0; the
+    // NMI variant preserves an exception probe the interrupted code armed.
+    let counters = unsafe { narf_arch::x86_64::pmu::handle_sampling_overflow_slots_nmi() };
+    if counters != 0 {
+        let _ = capture_pending_sample(cpu, counters);
+        SAMPLE_DRAIN_CPUS.set(cpu, Ordering::Release);
+        let vector = PMI_VECTOR_NMI.load(Ordering::Acquire);
+        if vector != 0 {
+            // SAFETY: the LAPIC is up (this CPU's LVT-PC is routed).
+            unsafe { narf_interrupts::x86_64::apic::self_ipi_from_nmi(vector) };
+        }
+    }
+    // The APIC masked LVT-PC on delivery. Re-arm on every NMI this CPU
+    // takes: a PMI that shared the delivery with another NMI source reads
+    // counters == 0 only if nothing overflowed, and unmasking then cannot
+    // retrigger.
+    // SAFETY: this CPU's LVT-PC, routed for NMI delivery.
+    let _ = unsafe { narf_interrupts::x86_64::apic::program_current_lvt_pc_nmi(false) };
+    if counters == 0 {
+        narf_interrupts::IrqStatus::None
+    } else {
+        narf_interrupts::IrqStatus::Handled
+    }
 }
 
 /// Clear the mask bit the APIC set on this CPU's LVT-PC when the PMI was
@@ -5333,6 +5404,11 @@ fn ensure_pmi_route_on(cpu: usize) -> Result<(), ()> {
     } else {
         let vector = narf_interrupts::vector::alloc().map_err(|_| ())?;
         narf_interrupts::install_handler_named(vector, "perf-pmi", 0, pmi_handler);
+        PMI_VECTOR_NMI.store(vector, Ordering::Release);
+        // Before any CPU is routed: every LVT-PC is then programmed the same.
+        if narf_interrupts::add_nmi_handler(pmi_nmi_handler, 0).is_some() {
+            PMI_NMI.store(true, Ordering::Release);
+        }
         *slot = Some(vector);
         vector
     };

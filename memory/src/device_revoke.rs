@@ -122,6 +122,17 @@ pub fn is_revoked(phys: PhysAddr) -> bool {
     active() && entry_for(&REVOKED.lock(), phys.raw()).is_some()
 }
 
+/// [`is_revoked`] without waiting for the registry lock: `None` when it is
+/// held. For NMI context, where the holder may be the interrupted code.
+pub fn try_is_revoked(phys: PhysAddr) -> Option<bool> {
+    if !active() {
+        return Some(false);
+    }
+    REVOKED
+        .try_lock()
+        .map(|registry| entry_for(&registry, phys.raw()).is_some())
+}
+
 /// `slots` with every frame of a live revocation zeroed. Leaf installers
 /// leave a zero slot unmapped, so a revoked frame is never mapped by them.
 /// The registry is consulted in windows of 64 slots, and any copy is made
