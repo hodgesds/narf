@@ -6756,7 +6756,6 @@ mod config_module_tests {
                 ("platform", "thinkpad_led") => {
                     "drivers/platform/thinkpad_led/Cargo.toml".to_string()
                 }
-                ("accel", "intel_npu") => "accel/Cargo.toml".to_string(),
                 ("platform", key) => format!("drivers/platform/{key}/Cargo.toml"),
                 ("serial", key) => format!("drivers/serial/{key}/Cargo.toml"),
                 ("wireless", key) => format!("drivers/wireless/{key}/Cargo.toml"),
