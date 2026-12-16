@@ -60,6 +60,14 @@
 //!   programmed with `0xC0` and locked by clearing the group's bit in
 //!   the field's lock word. A part without protection registers
 //!   answers every OTP request with `ENODATA`, as in Linux.
+//! - **AMD SecSi (OTP).** The Micron M29EW's 256-byte Secured Silicon
+//!   region per chip set is factory locked or user lockable (query
+//!   byte 3, bit 7), read and programmed between the `0x88` entry and
+//!   `0x90`/`0x00` exit sequences, and locked through the lock
+//!   register (`cfi_amdstd_otp_walk()`). The AMD parts of
+//!   `fixup_use_secsi` read 8 SecSi bytes per chip set instead
+//!   (`cfi_amdstd_secsi_read()`). Other AMD parts have the hooks but
+//!   no OTP area, as in Linux.
 //! - **AMD 0002.** The unlock cycles, word program (`0xA0`) and sector
 //!   erase (`0x80` + `0x30`), polling with `chip_good()` (two equal
 //!   reads that equal the expected value) and the `0xF0` reset and
@@ -71,8 +79,8 @@
 //! word's current contents on AMD parts
 //! (`cfi_amdstd_write_words()`), whose completion check compares the
 //! whole word. Buffered
-//! writes, suspend/resume of erases, AMD OTP (SecSi), XIP and the
-//! per-vendor fixup tables are not ported. A primary extended query
+//! writes, suspend/resume of erases, XIP and the per-vendor fixup
+//! tables other than `fixup_use_secsi` are not ported. A primary extended query
 //! of an unknown version, which stops Linux's probe, only leaves the
 //! part without OTP here.
 
@@ -203,6 +211,14 @@ pub const P_ID_INTEL_PERFORMANCE: u16 = 0x0200;
 pub const P_ID_SST_OLD: u16 = 0x0701;
 /// `CFI_MFR_AMD`.
 pub const CFI_MFR_AMD: u16 = 0x0001;
+/// `CFI_MFR_INTEL` (also the Micron M29EW's manufacturer ID).
+pub const CFI_MFR_INTEL: u16 = 0x0089;
+/// The AMD device IDs `cfi_fixup_table` gives `fixup_use_secsi`.
+pub const AMD_SECSI_IDS: [u16; 6] = [0x0050, 0x0053, 0x0055, 0x0056, 0x005C, 0x005F];
+/// Bytes of SecSi per chip set that `cfi_amdstd_secsi_read()` reads.
+const AMD_SECSI_LEN: u64 = 8;
+/// Size of the M29EW's Secured Silicon region.
+const M29EW_OTP_LEN: u64 = 0x100;
 
 /// Bank width, interleave and device type: everything
 /// `cfi_build_cmd()` and friends need.
@@ -1241,6 +1257,246 @@ impl CfiFlash {
         Err(MtdError::Io)
     }
 
+    /// Both OTP reads: the Intel walk, `cfi_amdstd_secsi_read()` on
+    /// `fixup_use_secsi` parts, or the AMD walk.
+    fn otp_read(&self, from: u64, buf: &mut [u8], user: bool) -> Result<usize, MtdError> {
+        match self.cmdset {
+            CmdSet::Intel => self.intel_otp_walk(from, buf.len(), user, |grp, ofs, at, n| {
+                self.intel_otp_read(grp.chip, ofs, &mut buf[at..at + n]);
+                Ok(())
+            }),
+            CmdSet::Amd if self.amd_use_secsi() => Ok(self.amd_secsi_read(from, buf)),
+            CmdSet::Amd => self.amd_otp_walk(from, buf.len(), user, |chip, ofs, at, n, _| {
+                self.amd_read_secsi(chip, ofs, &mut buf[at..at + n]);
+                Ok(())
+            }),
+        }
+    }
+
+    // ── AMD SecSi: cfi_amdstd_otp_walk() ────────────────────────────
+
+    fn chip_start(&self, chipnum: u32) -> u64 {
+        if self.probe.chipshift >= 64 {
+            0
+        } else {
+            (chipnum as u64) << self.probe.chipshift
+        }
+    }
+
+    /// `is_m29ew()`.
+    fn is_m29ew(&self) -> bool {
+        let p = &self.probe;
+        p.mfr == CFI_MFR_INTEL
+            && ((p.bus.device_type == 1 && p.id & 0xff == 0x7e)
+                || (p.bus.device_type == 2 && p.id == 0x227e))
+    }
+
+    /// `fixup_use_secsi`: both OTP reads go to
+    /// `cfi_amdstd_secsi_read()`.
+    fn amd_use_secsi(&self) -> bool {
+        self.probe.mfr == CFI_MFR_AMD && AMD_SECSI_IDS.contains(&self.probe.id)
+    }
+
+    /// `otp_enter()`: the Secured Silicon region replaces the first
+    /// sector.
+    fn amd_otp_enter(&self, chip: u64) {
+        self.amd_unlock(chip);
+        send_cmd(&*self.map, self.bus(), 0x88, self.unlock1, chip);
+    }
+
+    /// `otp_exit()`.
+    fn amd_otp_exit(&self, chip: u64) {
+        self.amd_unlock(chip);
+        send_cmd(&*self.map, self.bus(), 0x90, self.unlock1, chip);
+        send_cmd(&*self.map, self.bus(), 0x00, self.unlock1, chip);
+    }
+
+    /// `do_read_secsi_onechip()`.
+    fn amd_read_secsi(&self, chip: u64, ofs: u64, buf: &mut [u8]) {
+        self.amd_otp_enter(chip);
+        self.map.copy_from(chip + ofs, buf);
+        self.amd_otp_exit(chip);
+    }
+
+    /// `cfi_amdstd_secsi_read()`: 8 bytes per chip set, chip set
+    /// after chip set.
+    fn amd_secsi_read(&self, from: u64, buf: &mut [u8]) -> usize {
+        let _g = self.lock.lock();
+        let mut chipnum = from >> 3;
+        let mut ofs = from & 7;
+        let mut done = 0usize;
+        while done < buf.len() {
+            if chipnum >= self.probe.numchips as u64 {
+                break;
+            }
+            let len = (buf.len() - done) as u64;
+            let thislen = if (len + ofs - 1) >> 3 != 0 {
+                AMD_SECSI_LEN - ofs
+            } else {
+                len
+            } as usize;
+            self.amd_read_secsi(
+                self.chip_start(chipnum as u32),
+                ofs,
+                &mut buf[done..done + thislen],
+            );
+            done += thislen;
+            ofs = 0;
+            chipnum += 1;
+        }
+        done
+    }
+
+    /// Enter the lock register (`0x40`), read it, and leave
+    /// (`0x90`/`0x00`). Linux reads it at offset 0 of the map, which
+    /// is chip set 0's; this reads the chip set's own.
+    fn amd_read_lockreg(&self, chip: u64) -> u8 {
+        let g = *self.bus();
+        self.amd_unlock(chip);
+        send_cmd(&*self.map, &g, 0x40, self.unlock1, chip);
+        let lockreg = read_query(&*self.map, chip);
+        self.map.write(chip, g.cmd(0x90));
+        self.map.write(chip, g.cmd(0x00));
+        lockreg
+    }
+
+    /// One chip set's factory or user region, as
+    /// `cfi_amdstd_otp_walk()` finds it: `(size, locked)`. Only the
+    /// M29EW has one; query byte 3 bit 7 says it is factory locked,
+    /// otherwise it is the user's, locked once the lock register's
+    /// bit 0 is clear.
+    fn amd_otp_region(&self, chip: u64, user: bool) -> Option<(u64, bool)> {
+        if !self.is_m29ew() {
+            return None;
+        }
+        let g = *self.bus();
+        qry_mode_on(&*self.map, &g, chip);
+        let otp = read_query(&*self.map, chip + 3 * g.ofs_factor());
+        qry_mode_off(&*self.map, &g, chip);
+        let factory = otp & 0x80 != 0;
+        match (factory, user) {
+            (true, false) => Some((M29EW_OTP_LEN, true)),
+            (false, true) => {
+                let locked = self.amd_read_lockreg(chip) & 0x01 == 0;
+                Some((M29EW_OTP_LEN, locked))
+            }
+            _ => None,
+        }
+    }
+
+    /// The `NULL` action of `cfi_amdstd_otp_walk()`.
+    fn amd_otp_info(&self, len: usize, user: bool) -> Result<Vec<OtpInfo>, MtdError> {
+        let _g = self.lock.lock();
+        let mut len = len;
+        let mut from = 0u64;
+        let mut out = Vec::new();
+        for chipnum in 0..self.probe.numchips {
+            let Some((size, locked)) = self.amd_otp_region(self.chip_start(chipnum), user) else {
+                continue;
+            };
+            if len <= OTP_INFO_SIZE {
+                return Err(MtdError::NoSpace);
+            }
+            len -= OTP_INFO_SIZE;
+            out.push(OtpInfo {
+                start: from as u32,
+                length: size as u32,
+                locked: u32::from(locked),
+            });
+            from += size;
+        }
+        Ok(out)
+    }
+
+    /// The data actions of `cfi_amdstd_otp_walk()`: `f(chip set,
+    /// offset in the region, offset in the caller's range, size,
+    /// region size)` for each region `[from, from + len)` touches.
+    fn amd_otp_walk(
+        &self,
+        from: u64,
+        len: usize,
+        user: bool,
+        mut f: impl FnMut(u64, u64, usize, usize, u64) -> Result<(), MtdError>,
+    ) -> Result<usize, MtdError> {
+        let _g = self.lock.lock();
+        let mut from = from;
+        let mut done = 0usize;
+        for chipnum in 0..self.probe.numchips {
+            if done == len {
+                break;
+            }
+            let chip = self.chip_start(chipnum);
+            let Some((size, _)) = self.amd_otp_region(chip, user) else {
+                continue;
+            };
+            if from < size {
+                let n = ((size - from) as usize).min(len - done);
+                f(chip, from, done, n, size)?;
+                done += n;
+                from = 0;
+            } else {
+                from -= size;
+            }
+        }
+        Ok(done)
+    }
+
+    /// `do_otp_write()`: one bus word at a time; a partial word is
+    /// padded with its current SecSi contents.
+    fn amd_otp_write(&self, chip: u64, ofs: u64, buf: &[u8]) -> Result<(), MtdError> {
+        let bw = self.bw();
+        let mut done = 0usize;
+        while done < buf.len() {
+            let addr = chip + ofs + done as u64;
+            let bus_ofs = addr & !(bw - 1);
+            let gap = (addr - bus_ofs) as usize;
+            let n = (bw as usize - gap).min(buf.len() - done);
+            let fill = if n != bw as usize {
+                self.amd_otp_enter(chip);
+                let old = self.map.read(bus_ofs);
+                self.amd_otp_exit(chip);
+                old
+            } else {
+                self.ff()
+            };
+            let mut bytes = fill.to_le_bytes();
+            bytes[gap..gap + n].copy_from_slice(&buf[done..done + n]);
+            let datum = u64::from_le_bytes(bytes) & self.ff();
+            // do_write_oneword(FL_OTP_WRITE): the program runs inside
+            // the Secured Silicon region.
+            self.amd_otp_enter(chip);
+            let r = self.amd_write_word(bus_ofs, datum);
+            self.amd_otp_exit(chip);
+            r?;
+            done += n;
+        }
+        Ok(())
+    }
+
+    /// `do_otp_lock()`: the whole region only; clear lock register
+    /// bit 0 and wait for the chip.
+    fn amd_otp_lock(&self, chip: u64, ofs: u64, len: u64, region: u64) -> Result<(), MtdError> {
+        if ofs != 0 || len != region {
+            return Err(MtdError::Invalid);
+        }
+        let g = *self.bus();
+        self.amd_unlock(chip);
+        send_cmd(&*self.map, &g, 0x40, self.unlock1, chip);
+        let lockreg = read_query(&*self.map, chip) & !0x01;
+        self.map.write(chip, g.cmd(0xA0));
+        self.map.write(chip, g.cmd(lockreg as u64));
+        // chip_ready(): two equal reads, within 2 ms.
+        let ready = wait_until(2_000, || self.map.read(chip) == self.map.read(chip));
+        self.map.write(chip, g.cmd(0x90));
+        self.map.write(chip, g.cmd(0x00));
+        if ready {
+            Ok(())
+        } else {
+            narf_console::klog!("cfi: Waiting for chip to be ready timed out.");
+            Err(MtdError::Io)
+        }
+    }
+
     fn amd_erase_block(&self, adr: u64) -> Result<(), MtdError> {
         let base = self.chip_base(adr);
         let ff = self.ff();
@@ -1363,55 +1619,61 @@ impl MtdOps for CfiFlash {
         drop(self.lock.lock());
     }
 
-    // cfi_intelext_setup() installs every protection-register hook;
-    // a part without registers answers them with ENODATA.
+    // cfi_intelext_setup() and cfi_cmdset_0002() install every OTP
+    // hook: an Intel part without protection registers answers them
+    // with ENODATA, an AMD part without a SecSi region with nothing.
     fn otp_ops(&self) -> u32 {
-        match self.cmdset {
-            CmdSet::Intel => {
-                otp_op::FACT_INFO
-                    | otp_op::FACT_READ
-                    | otp_op::USER_INFO
-                    | otp_op::USER_READ
-                    | otp_op::USER_WRITE
-                    | otp_op::USER_LOCK
-            }
-            CmdSet::Amd => 0,
-        }
+        otp_op::FACT_INFO
+            | otp_op::FACT_READ
+            | otp_op::USER_INFO
+            | otp_op::USER_READ
+            | otp_op::USER_WRITE
+            | otp_op::USER_LOCK
     }
 
     fn get_fact_prot_info(&self, len: usize) -> Result<Vec<OtpInfo>, MtdError> {
-        self.intel_otp_info(len, false)
+        match self.cmdset {
+            CmdSet::Intel => self.intel_otp_info(len, false),
+            CmdSet::Amd => self.amd_otp_info(len, false),
+        }
     }
 
     fn get_user_prot_info(&self, len: usize) -> Result<Vec<OtpInfo>, MtdError> {
-        self.intel_otp_info(len, true)
+        match self.cmdset {
+            CmdSet::Intel => self.intel_otp_info(len, true),
+            CmdSet::Amd => self.amd_otp_info(len, true),
+        }
     }
 
     fn read_fact_prot_reg(&self, from: u64, buf: &mut [u8]) -> Result<usize, MtdError> {
-        self.intel_otp_walk(from, buf.len(), false, |grp, ofs, at, n| {
-            self.intel_otp_read(grp.chip, ofs, &mut buf[at..at + n]);
-            Ok(())
-        })
+        self.otp_read(from, buf, false)
     }
 
     fn read_user_prot_reg(&self, from: u64, buf: &mut [u8]) -> Result<usize, MtdError> {
-        self.intel_otp_walk(from, buf.len(), true, |grp, ofs, at, n| {
-            self.intel_otp_read(grp.chip, ofs, &mut buf[at..at + n]);
-            Ok(())
-        })
+        self.otp_read(from, buf, true)
     }
 
     fn write_user_prot_reg(&self, to: u64, buf: &[u8]) -> Result<usize, MtdError> {
-        self.intel_otp_walk(to, buf.len(), true, |grp, ofs, at, n| {
-            self.intel_otp_write(grp.chip, ofs, &buf[at..at + n])
-        })
+        match self.cmdset {
+            CmdSet::Intel => self.intel_otp_walk(to, buf.len(), true, |grp, ofs, at, n| {
+                self.intel_otp_write(grp.chip, ofs, &buf[at..at + n])
+            }),
+            CmdSet::Amd => self.amd_otp_walk(to, buf.len(), true, |chip, ofs, at, n, _| {
+                self.amd_otp_write(chip, ofs, &buf[at..at + n])
+            }),
+        }
     }
 
     fn lock_user_prot_reg(&self, from: u64, len: u64) -> Result<(), MtdError> {
         let len = usize::try_from(len).map_err(|_| MtdError::Invalid)?;
-        self.intel_otp_walk(from, len, true, |grp, _, _, n| {
-            self.intel_otp_lock(grp, n as u64)
-        })
+        match self.cmdset {
+            CmdSet::Intel => self.intel_otp_walk(from, len, true, |grp, _, _, n| {
+                self.intel_otp_lock(grp, n as u64)
+            }),
+            CmdSet::Amd => self.amd_otp_walk(from, len, true, |chip, ofs, _, n, region| {
+                self.amd_otp_lock(chip, ofs, n as u64, region)
+            }),
+        }
         .map(|_| ())
     }
 }

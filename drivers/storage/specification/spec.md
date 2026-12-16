@@ -174,9 +174,15 @@ All driver code is derived strictly from the references below.
   `cfi_intelext_otp_walk()` does: every factory or user group of
   every protection field on every chip set, read in read-identifier
   mode, programmed with `0xC0` and locked a whole group at a time
-  (`EXDEV` otherwise); a part without them answers `ENODATA`.
-  Buffered writes, erase suspend, AMD SecSi OTP, XIP, vendor fixup
-  tables and the JEDEC and ROM probes are not ported.
+  (`EXDEV` otherwise); a part without them answers `ENODATA`. AMD
+  parts get the `cfi_amdstd_otp_walk()` hooks: the Micron M29EW's
+  256-byte Secured Silicon region per chip set is factory locked or
+  user lockable (query byte 3, bit 7), read and programmed between
+  the `0x88` entry and `0x90`/`0x00` exit, and locked whole through
+  the lock register; the `fixup_use_secsi` AMD IDs read 8 SecSi bytes
+  per chip set instead, and other AMD parts have no OTP area.
+  Buffered writes, erase suspend, XIP, the other vendor fixups and
+  the JEDEC and ROM probes are not ported.
 - **SPI NOR flash** (`mtd`): `spi_nor` reads the JEDEC ID (`0x9F`),
   matches the Winbond, Macronix and GigaDevice parts of the vendor
   tables, and otherwise takes any chip with an SFDP signature as
@@ -457,9 +463,7 @@ All driver code is derived strictly from the references below.
   authenticated device-configuration accesses (0x0006/0x0007,
   §6.6.22.4.5/§6.6.22.4.6) — the single-frame protocol is landed;
   these are extensions, not the protocol itself.
-- MTD: OTP areas on AMD CFI NOR (SecSi) and SPI NAND, `BLKPG` partition editing
-  CFI NOR and on SPI NAND parts other than the
-  MT29F2G01ABAGD (ESMT), `BLKPG` partition editing
+- MTD: OTP areas on SPI NAND, `BLKPG` partition editing
   on `/dev/mtdN`,
   SPI NOR and SPI NAND beyond the 1-1-1 protocol, SPI NOR beyond
   uniform erase, raw NAND beyond 8-bit large-page single-target chips

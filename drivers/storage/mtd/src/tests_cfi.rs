@@ -17,7 +17,10 @@
 //! also carry a primary extended query and protection registers
 //! (one field with a factory and a user group, one with sixteen user
 //! groups), read in read-identifier mode and programmed with `0xC0`,
-//! with a group refusing programs once its lock bit is clear.
+//! with a group refusing programs once its lock bit is clear. An AMD
+//! chip has a 256-byte Secured Silicon region behind the `0x88`
+//! entry and `0x90`/`0x00` exit sequences, and a lock register
+//! (`0x40`) whose bit 0 stops programs into it once clear.
 
 use alloc::string::String;
 use alloc::sync::Arc;
@@ -47,6 +50,10 @@ enum Mode {
     Query,
     Id,
     Status,
+    /// AMD Secured Silicon region in place of the array.
+    Secsi,
+    /// AMD lock register.
+    LockReg,
 }
 
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
@@ -56,6 +63,7 @@ enum Pending {
     EraseConfirm,
     LockConfirm,
     OtpProgram,
+    LockRegProgram,
 }
 
 /// One chip: `width` bytes per word, addressed in words.
@@ -79,6 +87,14 @@ struct Chip {
     device_id: u16,
     /// Protection registers from word [`PROT_BASE`], empty without.
     prot: Vec<u8>,
+    /// JEDEC manufacturer ID in read-identifier mode.
+    mfr_id: u16,
+    /// AMD Secured Silicon region.
+    secsi: Vec<u8>,
+    /// AMD lock register.
+    lockreg: u8,
+    /// Query byte 3 (M29EW: bit 7 = SecSi factory locked).
+    qry3: u8,
 }
 
 /// Word address of the first protection field's lock word.
@@ -121,6 +137,9 @@ impl Chip {
     }
 
     fn query_byte(&self, word: u64) -> u64 {
+        if word == 3 {
+            return self.qry3 as u64;
+        }
         if self.p_adr != 0 && word >= self.p_adr && word < self.p_adr + self.pri.len() as u64 {
             return self.pri[(word - self.p_adr) as usize] as u64;
         }
@@ -175,18 +194,21 @@ impl Chip {
             Mode::Array => self.data_word(word),
             Mode::Query => self.query_byte(word),
             Mode::Status => self.sr as u64,
+            Mode::LockReg => self.lockreg as u64,
+            Mode::Secsi => {
+                let at = (word * self.width) as usize;
+                let mut v = 0u64;
+                for i in 0..self.width as usize {
+                    v |= (*self.secsi.get(at + i).unwrap_or(&0xff) as u64) << (8 * i);
+                }
+                v
+            }
             Mode::Id if self.prot_word(word).is_some() => self.prot_word(word).unwrap_or(0),
             Mode::Id => {
                 let byte = word * self.width;
                 let blk = self.blocks[self.block_of(byte)].0;
                 match word {
-                    0 => {
-                        if self.kind == Kind::Intel {
-                            0x89
-                        } else {
-                            0x01
-                        }
-                    }
+                    0 => self.mfr_id as u64,
                     1 => self.device_id as u64,
                     _ if (byte - blk) / self.width == 2 => self.locked[self.block_of(byte)] as u64,
                     _ => 0,
@@ -241,7 +263,7 @@ impl Chip {
                 self.mode = Mode::Status;
                 return;
             }
-            Pending::None => {}
+            Pending::None | Pending::LockRegProgram => {}
         }
         match cmd {
             0xFF | 0xF0 => self.mode = Mode::Array,
@@ -261,12 +283,45 @@ impl Chip {
         let cmd = (v & 0xff) as u8;
         if self.pending == Pending::Program {
             self.pending = Pending::None;
-            self.program(word, v);
+            if self.mode == Mode::Secsi {
+                // A locked region ignores programs.
+                if self.lockreg & 1 != 0 {
+                    let at = (word * self.width) as usize;
+                    for i in 0..self.width as usize {
+                        if let Some(b) = self.secsi.get_mut(at + i) {
+                            *b &= (v >> (8 * i)) as u8;
+                        }
+                    }
+                }
+            } else {
+                self.program(word, v);
+            }
+            return;
+        }
+        if self.pending == Pending::LockRegProgram {
+            self.pending = Pending::None;
+            self.lockreg &= v as u8;
             return;
         }
         if cmd == 0xF0 {
-            self.mode = Mode::Array;
+            // The reset leaves the Secured Silicon region in place.
+            if self.mode != Mode::Secsi {
+                self.mode = Mode::Array;
+            }
             self.unlock = 0;
+            return;
+        }
+        if self.mode == Mode::LockReg && self.unlock == 0 {
+            match cmd {
+                0xA0 => self.pending = Pending::LockRegProgram,
+                0x90 => self.mode = Mode::Id,
+                _ => {}
+            }
+            return;
+        }
+        // The second half of the 0x90/0x00 exit.
+        if cmd == 0x00 && self.unlock == 0 && self.mode == Mode::Id {
+            self.mode = Mode::Array;
             return;
         }
         if cmd == 0x98 && word == 0x55 {
@@ -283,6 +338,14 @@ impl Chip {
             }
             (2, 0x90, 0x555) => {
                 self.mode = Mode::Id;
+                0
+            }
+            (2, 0x88, 0x555) => {
+                self.mode = Mode::Secsi;
+                0
+            }
+            (2, 0x40, 0x555) => {
+                self.mode = Mode::LockReg;
                 0
             }
             (2, 0x80, 0x555) => 3,
@@ -429,6 +492,10 @@ fn chip(kind: Kind, width: u64, dev_size: u8, table: &[(u32, u32)], layout: &[(u
         unlock: 0,
         device_id: if kind == Kind::Intel { 0x18 } else { 0x22c4 },
         prot: Vec::new(),
+        mfr_id: if kind == Kind::Intel { 0x89 } else { 0x01 },
+        secsi: vec![0xff; 256],
+        lockreg: 0xff,
+        qry3: 0,
     }
 }
 
@@ -1175,11 +1242,112 @@ fn smoke_cfi_intel_protection_registers() -> TestResult {
     );
     kt_assert_eq!(MtdError::NoData.errno(), 61);
     kt_assert_eq!(MtdError::CrossDevice.errno(), 18);
-    // AMD parts get no Intel hooks.
-    let Ok(amd) = cfi::new_device("amd", amd_bank()) else {
-        return TestResult::Fail("AMD device refused");
-    };
-    kt_assert_eq!(amd.otp_ops(), 0);
     TestResult::Pass
 }
 kernel_test_in!("drivers/storage/mtd", smoke_cfi_intel_protection_registers);
+
+fn smoke_cfi_amd_secsi() -> TestResult {
+    // Micron M29EW (manufacturer 0x89, x16 ID 0x227e, AMD command
+    // set): chip set 0's region is the user's, chip set 1's was
+    // locked at the factory.
+    let map = amd_bank();
+    let fact: Vec<u8> = (0..=255u8).map(|i| i ^ 0xa5).collect();
+    for (i, set) in map.sets.iter().enumerate() {
+        let mut c = set[0].lock();
+        c.mfr_id = 0x89;
+        c.device_id = 0x227e;
+        if i == 1 {
+            c.qry3 = 0x80;
+            c.secsi.copy_from_slice(&fact);
+        }
+    }
+    let Ok(mtd) = cfi::new_device("m29ew", map.clone()) else {
+        return TestResult::Fail("M29EW refused");
+    };
+    kt_assert_eq!(mtd.otp_ops() & otp_op::USER_LOCK, otp_op::USER_LOCK);
+    let region = OtpInfo {
+        start: 0,
+        length: 256,
+        locked: 0,
+    };
+    kt_assert_eq!(mtd.get_user_prot_info(4096), Ok(vec![region]));
+    kt_assert_eq!(
+        mtd.get_fact_prot_info(4096),
+        Ok(vec![OtpInfo {
+            locked: 1,
+            ..region
+        }])
+    );
+    kt_assert_eq!(mtd.get_user_prot_info(12), Err(MtdError::NoSpace));
+    let mut buf = vec![0u8; 256];
+    kt_assert_eq!(mtd.read_fact_prot_reg(0, &mut buf), Ok(256));
+    kt_assert_eq!(buf, fact);
+    kt_assert_eq!(mtd.read_fact_prot_reg(256, &mut buf), Ok(0));
+
+    // A user write with partial words at both ends goes into chip
+    // set 0's region only; the array and the modes are untouched.
+    let data = [1u8, 2, 3, 4, 5, 6];
+    kt_assert_eq!(mtd.write_user_prot_reg(3, &data), Ok(6));
+    {
+        let c = map.sets[0][0].lock();
+        kt_assert_eq!(&c.secsi[3..9], &data[..]);
+        kt_assert!(c.secsi[..3].iter().all(|&b| b == 0xff));
+        kt_assert!(c.secsi[9..].iter().all(|&b| b == 0xff));
+        kt_assert_eq!(c.mode, Mode::Array);
+        kt_assert!(c.data.iter().all(|&b| b == 0xff));
+    }
+    let mut back = [0u8; 6];
+    kt_assert_eq!(mtd.read_user_prot_reg(3, &mut back), Ok(6));
+    kt_assert_eq!(back, data);
+
+    // Locking takes the whole region and clears lock register bit 0.
+    kt_assert_eq!(mtd.lock_user_prot_reg(1, 255), Err(MtdError::Invalid));
+    kt_assert_eq!(mtd.lock_user_prot_reg(0, 255), Err(MtdError::Invalid));
+    kt_assert_eq!(mtd.lock_user_prot_reg(0, 256), Ok(()));
+    kt_assert_eq!(map.sets[0][0].lock().lockreg, 0xfe);
+    kt_assert_eq!(map.sets[1][0].lock().lockreg, 0xff);
+    kt_assert_eq!(
+        mtd.get_user_prot_info(4096),
+        Ok(vec![OtpInfo {
+            locked: 1,
+            ..region
+        }])
+    );
+    kt_assert!(map.sets.iter().all(|s| s[0].lock().mode == Mode::Array));
+
+    // fixup_use_secsi parts: 8 SecSi bytes per chip set for both
+    // reads, and no regions for the walk.
+    let map = amd_bank();
+    for (i, set) in map.sets.iter().enumerate() {
+        let mut c = set[0].lock();
+        c.device_id = 0x0050;
+        for (j, b) in c.secsi.iter_mut().enumerate().take(8) {
+            *b = (0x10 * i + j) as u8;
+        }
+    }
+    let Ok(amd) = cfi::new_device("am29", map.clone()) else {
+        return TestResult::Fail("AMD 0x50 refused");
+    };
+    let mut six = [0u8; 6];
+    kt_assert_eq!(amd.read_fact_prot_reg(5, &mut six), Ok(6));
+    kt_assert_eq!(six, [5, 6, 7, 0x10, 0x11, 0x12]);
+    let mut all = [0u8; 20];
+    kt_assert_eq!(amd.read_user_prot_reg(0, &mut all), Ok(16));
+    kt_assert_eq!(
+        &all[8..16],
+        &[0x10, 0x11, 0x12, 0x13, 0x14, 0x15, 0x16, 0x17]
+    );
+    kt_assert_eq!(amd.get_user_prot_info(4096), Ok(Vec::new()));
+    kt_assert_eq!(amd.write_user_prot_reg(0, &[0]), Err(MtdError::NoSpace));
+    kt_assert!(map.sets.iter().all(|s| s[0].lock().mode == Mode::Array));
+
+    // Any other AMD part: the hooks, but no OTP area.
+    let Ok(plain) = cfi::new_device("amd", amd_bank()) else {
+        return TestResult::Fail("AMD device refused");
+    };
+    kt_assert_eq!(plain.otp_ops(), mtd.otp_ops());
+    kt_assert_eq!(plain.read_fact_prot_reg(0, &mut six), Ok(0));
+    kt_assert_eq!(plain.get_fact_prot_info(4096), Ok(Vec::new()));
+    TestResult::Pass
+}
+kernel_test_in!("drivers/storage/mtd", smoke_cfi_amd_secsi);
