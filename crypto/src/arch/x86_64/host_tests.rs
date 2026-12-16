@@ -268,3 +268,130 @@ fn universal_hashes_match_reference() {
         }
     }
 }
+
+/// The library fast paths (whatever level [`super::lib_isa`] picks)
+/// against the RustCrypto crates and the generic drivers.
+#[test]
+fn library_paths_match_reference() {
+    use aes_gcm::aead::AeadInPlace;
+    if Isa::new(Level::Ni).is_none() {
+        return;
+    }
+    for len in [0usize, 1, 16, 31, 255, 256, 1500, 9000] {
+        let data = bytes(len as u64, len);
+        let aad = bytes(len as u64 + 5, len % 37);
+        let nonce: [u8; 12] = bytes(2, 12).try_into().unwrap();
+        // GCM, both key sizes, full and truncated tags.
+        for klen in [16usize, 32] {
+            let k = bytes(klen as u64, klen);
+            let mut want = data.clone();
+            let tag_ref = if klen == 16 {
+                aes_gcm::Aes128Gcm::new_from_slice(&k)
+                    .unwrap()
+                    .encrypt_in_place_detached(&nonce.into(), &aad, &mut want)
+                    .unwrap()
+            } else {
+                aes_gcm::Aes256Gcm::new_from_slice(&k)
+                    .unwrap()
+                    .encrypt_in_place_detached(&nonce.into(), &aad, &mut want)
+                    .unwrap()
+            };
+            let mut body = data.clone();
+            let tag = super::gcm_seal(&k, &nonce, &aad, &mut body).expect("fast path");
+            assert!(body == want && tag[..] == tag_ref[..], "gcm seal len={len}");
+            let tag2 = crate::gcm::seal(&k, &nonce, &aad, &mut data.clone()).unwrap();
+            assert_eq!(tag2, tag);
+            let mut bad = tag;
+            bad[3] ^= 1;
+            assert_eq!(
+                super::gcm_open(&k, &nonce, &aad, &mut body, &bad),
+                Some(false)
+            );
+            assert!(body == want, "a failed open leaves the ciphertext");
+            assert_eq!(
+                super::gcm_open(&k, &nonce, &aad, &mut body, &tag[..12]),
+                Some(true)
+            );
+            assert!(body == data);
+            let key = crate::gcm::Key::new(&k, 12).unwrap();
+            let mut body = data.clone();
+            let mut t12 = [0u8; 12];
+            key.seal(&nonce, &aad, &mut body, &mut t12).unwrap();
+            assert_eq!(t12[..], tag[..12]);
+            key.open(&nonce, &aad, &mut body, &t12).unwrap();
+            assert!(body == data);
+        }
+        // CTR.
+        let k: [u8; 16] = bytes(21, 16).try_into().unwrap();
+        let mut iv = [0xffu8; 16];
+        iv[0] = 0x12;
+        let mut counter = crate::aes_ctr::Counter::new(iv);
+        let mut got = data.clone();
+        crate::aes_ctr::apply_keystream(&k, &mut counter, &mut got);
+        let soft = aes::Aes128::new_from_slice(&k).unwrap();
+        let mut want = data.clone();
+        let mut c = u128::from_be_bytes(iv);
+        for b in want.chunks_mut(16) {
+            let mut ks = aes::Block::from(c.to_be_bytes());
+            soft.encrypt_block(&mut ks);
+            b.iter_mut().zip(ks.iter()).for_each(|(x, y)| *x ^= y);
+            c = c.wrapping_add(1);
+        }
+        assert!(got == want, "ctr len={len}");
+        assert_eq!(counter.0, c.to_be_bytes());
+        // CCMP against the generic `ccm(aes)`.
+        let nonce13: [u8; 13] = bytes(31, 13).try_into().unwrap();
+        let mut body = data.clone();
+        let tag = super::ccmp_seal(&k, &nonce13, &aad, &mut body).unwrap();
+        let generic = crate::api::generic::algorithms();
+        let (_, crate::api::Imp::Aead(ccm)) =
+            generic.iter().find(|(i, _)| i.name == "ccm(aes)").unwrap()
+        else {
+            panic!("ccm(aes) is an AEAD");
+        };
+        let mut iv16 = alloc::vec![1u8];
+        iv16.extend_from_slice(&nonce13);
+        iv16.extend_from_slice(&[0, 0]);
+        let want = crate::api::run_sync(ccm.crypt(
+            &k,
+            &iv16,
+            aad.clone(),
+            data.clone(),
+            8,
+            crate::api::Dir::Encrypt,
+        ))
+        .unwrap();
+        assert!(
+            body[..] == want[..len] && tag[..] == want[len..],
+            "ccmp len={len}"
+        );
+        let mut bad = tag;
+        bad[0] ^= 0x80;
+        assert_eq!(
+            super::ccmp_open(&k, &nonce13, &aad, &mut body, &bad),
+            Some(false)
+        );
+        assert!(body[..] == want[..len]);
+        assert_eq!(
+            super::ccmp_open(&k, &nonce13, &aad, &mut body, &tag),
+            Some(true)
+        );
+        assert!(body == data);
+        assert_eq!(
+            crate::aes_ccm::seal(&k, &nonce13, &aad, &mut data.clone()),
+            Ok(tag)
+        );
+        // CMAC, both key sizes, against the generic `cmac(aes)`.
+        let (_, crate::api::Imp::Hash(cm)) =
+            generic.iter().find(|(i, _)| i.name == "cmac(aes)").unwrap()
+        else {
+            panic!("cmac(aes) is a hash");
+        };
+        let k32: [u8; 32] = bytes(41, 32).try_into().unwrap();
+        let want = crate::api::run_sync(cm.digest(&k, data.clone())).unwrap();
+        assert_eq!(crate::cmac_aes128::cmac_aes128(&k, &data)[..], want[..]);
+        assert_eq!(super::cmac(&k, None, &data).unwrap()[..], want[..]);
+        let want = crate::api::run_sync(cm.digest(&k32, data.clone())).unwrap();
+        assert_eq!(crate::cmac_aes256::cmac_aes256(&k32, &data)[..], want[..]);
+    }
+}

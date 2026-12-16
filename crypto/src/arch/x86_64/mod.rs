@@ -13,8 +13,9 @@
 //! and is safe to call. The crypto-API drivers register every level the
 //! CPU has, at ascending priorities, so the best is selected and the
 //! others stay reachable by driver name. The library fast paths
-//! ([`xts_units`]) use AES-NI whenever the CPU has it, and a wide level
-//! only once its drivers have passed their self-tests at registration.
+//! ([`gcm_seal`], [`aes_ctr`], [`ccmp_seal`], [`cmac`], [`xts_units`])
+//! use AES-NI whenever the CPU has it, and a wide level only once its
+//! drivers have passed their self-tests at registration.
 //!
 //! Nothing here exists where no section can be entered (a loadable
 //! module build): the library callers then keep their portable code.
@@ -134,6 +135,141 @@ pub(crate) fn lib_isa() -> Option<Isa> {
         }
     }
     Isa::new(Level::Ni)
+}
+
+/// `crate::gcm` sealing on this CPU: the full tag, or `None` when the
+/// portable path must take the request (no AES-NI, a key that is not
+/// 16, 24 or 32 bytes, or lengths past SP 800-38D's bounds).
+#[cfg(any(test, feature = "kernel"))]
+pub(crate) fn gcm_seal(
+    key: &[u8],
+    nonce: &[u8; 12],
+    aad: &[u8],
+    body: &mut [u8],
+) -> Option<[u8; 16]> {
+    let isa = lib_isa()?;
+    if body.len() as u64 > modes::GCM_MAX_TEXT || aad.len() as u64 > 1 << 36 {
+        return None;
+    }
+    let g = modes::GcmKey::new(isa, key, aad.len().max(body.len()))?;
+    Some(modes::gcm_seal(isa, &g, nonce, aad, body))
+}
+
+/// `crate::gcm` opening on this CPU: verify `tag` (1 to 16 bytes,
+/// compared with the tag's prefix in constant time), and only then
+/// decrypt. `Some(false)` leaves `body` untouched; `None` as for
+/// [`gcm_seal`].
+#[cfg(any(test, feature = "kernel"))]
+pub(crate) fn gcm_open(
+    key: &[u8],
+    nonce: &[u8; 12],
+    aad: &[u8],
+    body: &mut [u8],
+    tag: &[u8],
+) -> Option<bool> {
+    let isa = lib_isa()?;
+    if body.len() as u64 > modes::GCM_MAX_TEXT || aad.len() as u64 > 1 << 36 {
+        return None;
+    }
+    let g = modes::GcmKey::new(isa, key, aad.len().max(body.len()))?;
+    Some(modes::gcm_open(isa, &g, nonce, aad, body, tag))
+}
+
+/// `crate::aes_ctr` on this CPU: AES-128 CTR from the 128-bit
+/// big-endian `counter`, advanced by one per block used (a partial last
+/// block counts). False: use the portable path.
+#[cfg(any(test, feature = "kernel"))]
+pub(crate) fn aes_ctr(key: &[u8; 16], counter: &mut [u8; 16], buf: &mut [u8]) -> bool {
+    let Some(isa) = lib_isa() else {
+        return false;
+    };
+    let Some(k) = modes::new_key(isa, key) else {
+        return false;
+    };
+    modes::ctr_be(isa, &k, counter, buf);
+    true
+}
+
+/// The CCMP counter block `A_0`: flags `L - 1 = 1`, the 13-byte nonce,
+/// a zero counter.
+#[cfg(any(test, feature = "kernel"))]
+fn ccmp_ctr0(nonce: &[u8; 13]) -> [u8; 16] {
+    let mut a = [0u8; 16];
+    a[0] = 1;
+    a[1..14].copy_from_slice(nonce);
+    a
+}
+
+/// `crate::aes_ccm` sealing on this CPU (AES-128, 13-byte nonce, 8-byte
+/// tag); the caller has checked the length.
+#[cfg(any(test, feature = "kernel"))]
+pub(crate) fn ccmp_seal(
+    key: &[u8; 16],
+    nonce: &[u8; 13],
+    aad: &[u8],
+    body: &mut [u8],
+) -> Option<[u8; 8]> {
+    let isa = lib_isa()?;
+    let k = modes::new_key(isa, key)?;
+    let a0 = ccmp_ctr0(nonce);
+    let t = zeroize::Zeroizing::new(modes::ccm_mac(isa, &k, &a0, 2, aad, body, 8));
+    let mut s0 = zeroize::Zeroizing::new(a0);
+    modes::enc1(isa, &k, &mut s0);
+    modes::ccm_ctr(isa, &k, &a0, body);
+    let mut tag = [0u8; 8];
+    for i in 0..8 {
+        tag[i] = t[i] ^ s0[i];
+    }
+    Some(tag)
+}
+
+/// `crate::aes_ccm` opening on this CPU: decrypt into scratch, verify,
+/// and only then write `body`. `Some(false)` leaves `body` untouched.
+#[cfg(any(test, feature = "kernel"))]
+pub(crate) fn ccmp_open(
+    key: &[u8; 16],
+    nonce: &[u8; 13],
+    aad: &[u8],
+    body: &mut [u8],
+    tag: &[u8; 8],
+) -> Option<bool> {
+    use subtle::ConstantTimeEq;
+    let isa = lib_isa()?;
+    let k = modes::new_key(isa, key)?;
+    let a0 = ccmp_ctr0(nonce);
+    let mut plain = modes::scratch(body);
+    modes::ccm_ctr(isa, &k, &a0, &mut plain);
+    let t = zeroize::Zeroizing::new(modes::ccm_mac(isa, &k, &a0, 2, aad, &plain, 8));
+    let mut s0 = zeroize::Zeroizing::new(a0);
+    modes::enc1(isa, &k, &mut s0);
+    let mut want = zeroize::Zeroizing::new([0u8; 8]);
+    for i in 0..8 {
+        want[i] = t[i] ^ s0[i];
+    }
+    if !bool::from(want.ct_eq(tag)) {
+        return Some(false);
+    }
+    body.copy_from_slice(&plain);
+    Some(true)
+}
+
+/// `crate::cmac_aes128` / `crate::cmac_aes256` on this CPU: AES-CMAC
+/// under `key` (16 or 32 bytes), with the caller's subkeys when given.
+#[cfg(any(test, feature = "kernel"))]
+pub(crate) fn cmac(
+    key: &[u8],
+    subkeys: Option<(&[u8; 16], &[u8; 16])>,
+    data: &[u8],
+) -> Option<[u8; 16]> {
+    let isa = lib_isa()?;
+    let k = modes::new_key(isa, key)?;
+    Some(match subkeys {
+        Some((k1, k2)) => modes::cmac(isa, &k, k1, k2, data),
+        None => {
+            let (k1, k2) = modes::cmac_subkeys(isa, &k);
+            modes::cmac(isa, &k, &k1, &k2, data)
+        }
+    })
 }
 
 /// `crate::aes_xts_*` on this CPU: whole-block data units of `unit`
