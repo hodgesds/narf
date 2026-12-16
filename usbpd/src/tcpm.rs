@@ -270,6 +270,14 @@ impl SinkPort {
             .store(if supplying { 1 } else { 0 }, Ordering::Release);
     }
 
+    /// Set the negotiated revision directly. Same carry-across-a-
+    /// swap rationale as `set_dfp`: the revision is negotiated
+    /// with the partner, not with the power role, so it survives
+    /// a PR_Swap until the new source's caps renegotiate it.
+    pub fn set_negotiated_rev(&self, rev: SpecRev) {
+        self.negotiated_rev.store(rev as u8, Ordering::Release);
+    }
+
     /// Return the port to its freshly-constructed state:
     /// `Unattached`, received capabilities and any contract dropped,
     /// message counter reset, data role back to UFP and VConn supply
