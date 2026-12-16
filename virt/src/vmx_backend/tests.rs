@@ -352,6 +352,30 @@ fn out_then_hlt_completes_and_advances() {
     assert_eq!(b.state(), VcpuState::Halted);
 }
 
+/// Guest payload fixture, VMX half: a fresh vCPU enters
+/// at the architectural reset image (RIP 0xfff0 under CS
+/// F000/FFFF0000, real-mode CR0) with no VMM setup, and a
+/// scripted HLT there completes and advances past it.
+/// Fixture only — scripted exit, no VMLAUNCH, no hardware
+/// claim.
+#[test]
+fn fresh_vcpu_enters_at_reset_image() {
+    let reg = registry();
+    let mut b = backend(&NO_PHYS_READ);
+    let mut vmcs = SoftVmcs::new();
+    let mut vcpu = Vcpu::new(0);
+    let exit = run(&mut b, &mut vmcs, &mut vcpu, &reg, &[exit_of(HLT, 0, 1)]).unwrap();
+    assert_eq!(exit, Exit::Hlt);
+    assert_eq!(vmcs.read(field::GUEST_CS_SELECTOR), 0xf000);
+    assert_eq!(vmcs.read(field::GUEST_CS_BASE), 0xffff_0000);
+    // Guest-visible CR0 is the reset value (read shadow);
+    // hardware CR0 additionally carries the fixed bits.
+    assert_eq!(vmcs.read(field::CR0_READ_SHADOW), 0x6000_0010);
+    // HLT at the reset vector, skipped by dispatch.
+    assert_eq!(rip(&vcpu), 0xfff1);
+    assert_eq!(vcpu.regs.rflags(), 0x2);
+}
+
 #[test]
 fn in_completion_lands_in_ax() {
     let reg = registry();

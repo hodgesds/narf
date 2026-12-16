@@ -30,7 +30,8 @@
 //! - [`vcpu`]: vCPU thread model (scheduler task mode bit,
 //!   forced-exit flag, HLT wait queue), `kvm_run` exit
 //!   marshalling, regs/sregs/FPU/XSAVE/XCRS/debugregs
-//!   storage (state save/restore; XSAVE/XCRS sync in/out
+//!   storage at the architectural reset image on a fresh
+//!   vCPU (state save/restore; XSAVE/XCRS sync in/out
 //!   of the SVM backend's guest area around entry, caps
 //!   stay 0 until the cap path is host-aware),
 //!   default-deny MSRs,
