@@ -32,7 +32,7 @@ builtin = [
 # sibling registers the name today); the root-mount ext factory is
 # never suppressed — module types are not root candidates.
 module-only = ["builtin"]
-# Loadable `ext4.ko`: codec + phase-1 consumer only, KSYMTAB imports.
+# Loadable `ext4.ko`: codec + phase-2a read-only consumer, KSYMTAB imports.
 module = []
 kernel-test = ["builtin", "dep:narf-kernel-test"]
 

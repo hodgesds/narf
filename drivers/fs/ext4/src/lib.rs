@@ -24,10 +24,14 @@
 //! function consulted.
 //!
 //! Dual-build (#2952): `builtin` is the contract layer above;
-//! `module` is `ext4.ko` — the pure [`codec`] superblock validation
-//! plus a phase-1 fs C-ABI consumer (mount/statfs, read-only, empty
-//! root). No working filesystem `.ko` is claimed until phase-2 node
-//! ops land (#3980); root ext4 stays built-in.
+//! `module` is `ext4.ko` — the pure [`codec`] on-disk decoders
+//! plus a phase-2a fs C-ABI consumer (`narf_fs_register2`:
+//! mount/statfs and real lookup/readdir/read, read-only by
+//! construction, writes refuse `-EROFS`). It is the labelled
+//! read-only intermediate of the #3980 sequence (ext4 ro →
+//! ext4 rw → btrfs ro → btrfs rw/multi → root-on-module last);
+//! root ext4 stays built-in and module types are never root
+//! candidates.
 //!
 //! References:
 //! - Linux `fs/ext4/extents.c` — `ext4_ext_find_extent`,
@@ -94,7 +98,7 @@ narf_driver! {
         version: "0.1.0",
         license: "GPL-2.0-or-later",
         author: "narf",
-        description: "ext4 filesystem (read-only module slice)",
+        description: "ext4 filesystem (read-only module, node ops)",
         target_domain: "scratch",
         required_caps: "FilesystemDriver:Write",
     },
@@ -109,9 +113,10 @@ fn do_register() -> i32 {
     0
 }
 
-/// Module: register the read-only `ext4` type over the phase-1
-/// fs C-ABI. The registration rc is the load verdict: `-EBUSY`
-/// against a kernel whose built-in ext family owns the name.
+/// Module: register the read-only `ext4` type over the
+/// phase-2a fs C-ABI (`narf_fs_register2`). The registration
+/// rc is the load verdict: `-EBUSY` against a kernel whose
+/// built-in ext family owns the name.
 #[cfg(feature = "module")]
 fn do_register() -> i32 {
     module_probe::register()
