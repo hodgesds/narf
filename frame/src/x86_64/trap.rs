@@ -2642,6 +2642,38 @@ fn dispatch_trap(frame: &mut TrapFrame) {
         }
     }
 
+    // Domain-enforcement fault containment (#4011 S2). A module inside
+    // its domain that touched another domain's memory — PF_PK under
+    // PKS, a private/confined slot refusal under PCID — resumes at
+    // the entry trampoline, which quarantines the module, instead of
+    // panicking the kernel. Placement mirrors the BPF extable above:
+    // after every legitimate recovery surface (demand paging, COW,
+    // user signal, BPF fixup) and before `probe::consume`, whose
+    // single-shot latch a contained fault must not consume. The
+    // classifier and the armed-entry match (owner task, open domain,
+    // RIP inside the module image) are the gate; everything else
+    // falls through unchanged.
+    if (frame.cs & 3) == 0 && frame.vector == 14 {
+        let cr2: u64;
+        // SAFETY: reading CR2 at CPL=0 is always defined.
+        unsafe {
+            core::arch::asm!("mov {v}, cr2", v = out(reg) cr2,
+                options(nostack, preserves_flags));
+        }
+        let owner = narf_scheduler::current_task_id().raw();
+        if let Some((rip, rsp)) = narf_arch::x86_64::domain_fault::recover(
+            owner,
+            narf_arch::current_domain_byte(),
+            frame.rip,
+            frame.error_code,
+            cr2,
+        ) {
+            frame.rip = rip;
+            frame.rsp = rsp;
+            return;
+        }
+    }
+
     // Recoverable-probe path. `consume` is atomic: a second fault
     // inside the handler can't double-claim the recovery.
     let recovery = narf_arch::x86_64::probe::consume(frame.vector as u32, frame.error_code);
