@@ -683,8 +683,11 @@ with X25519:
 - **X25519MLKEM768** (`"x25519-mlkem768"`,
   draft-ietf-tls-ecdhe-mlkem, TLS group 0x11ec): ML-KEM part
   first, shared secret `ss_M ‖ ss_X` fed to the TLS 1.3 key
-  schedule, whose transcript hash binds both shares.
-  `SecureRing` accepts it as its alternative KEM.
+  schedule, whose transcript hash binds both shares. The TLS
+  client (`net/src/tls_client.rs`) offers it first with an
+  X25519 share alongside, and handles a HelloRetryRequest to
+  either group. `SecureRing` accepts it as its alternative
+  KEM.
 
 For module signing, the kernel CA can issue **either** an
 Ed25519-only cert (legacy vendor compat) or an ML-DSA cert
