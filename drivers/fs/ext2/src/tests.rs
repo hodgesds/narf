@@ -4046,15 +4046,21 @@ fn smoke_ext_check_incompat_rejects_unknown_features() -> TestResult {
     let mut buf = alloc::vec![0u8; 512];
     buf[56..58].copy_from_slice(&0xEF53u16.to_le_bytes());
     buf[76..80].copy_from_slice(&1u32.to_le_bytes());
-    // ENCRYPT bit (0x10000) — driver doesn't support, must reject.
-    buf[96..100].copy_from_slice(&incompat::ENCRYPT.to_le_bytes());
+    // CASEFOLD bit (0x20000): the driver does not support it, so the
+    // mount must be refused.
+    buf[96..100].copy_from_slice(&incompat::CASEFOLD.to_le_bytes());
     let sb = Superblock::parse(&buf).expect("parse");
     match sb.check_incompat_features() {
-        Err(FeatureError::UnsupportedIncompat(bits)) if bits & incompat::ENCRYPT != 0 => {
-            TestResult::Pass
-        }
-        _ => TestResult::Fail("ENCRYPT incompat must trigger rejection"),
+        Err(FeatureError::UnsupportedIncompat(bits)) if bits & incompat::CASEFOLD != 0 => {}
+        _ => return TestResult::Fail("CASEFOLD incompat must trigger rejection"),
     }
+    // ENCRYPT (fscrypt) is supported, so it alone must not be refused.
+    buf[96..100].copy_from_slice(&incompat::ENCRYPT.to_le_bytes());
+    let sb = Superblock::parse(&buf).expect("parse");
+    if sb.check_incompat_features().is_err() {
+        return TestResult::Fail("ENCRYPT incompat must be accepted");
+    }
+    TestResult::Pass
 }
 kernel_test_in!(
     "drivers/fs/ext2",
