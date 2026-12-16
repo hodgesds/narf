@@ -609,8 +609,13 @@ pub struct ColdBoot {
     /// VBIOS DCE_INFO_CAPS_LTTPR_SUPPORT_ENABLE: train DP repeaters hop by hop.
     lttpr_non_transparent: bool,
     clocks: Result<clocks::ClockManager, clocks::Error>,
-    dccg: Result<dccg::Dccg, dccg::Error>,
-    otg: Result<otg::Otg, otg::Error>,
+    /// Boxed inside the `Result`: these two owners are 1632 and 2224
+    /// bytes by value (measured), and holding them in `ColdBoot`
+    /// (7776 bytes) beside the `Sequence` under construction put
+    /// `ColdBoot::new` at 11592 bytes, past its 10328-byte entry in
+    /// `build/frame-budget.txt` (main run 49724435291).
+    dccg: Result<alloc::boxed::Box<dccg::Dccg>, dccg::Error>,
+    otg: Result<alloc::boxed::Box<otg::Otg>, otg::Error>,
     /// Ports running DP MST, by `display_paths` index.
     mst: alloc::collections::BTreeMap<usize, mst::MstLink>,
     teardowns: teardown::Teardowns,
@@ -722,6 +727,118 @@ pub(crate) fn reserve_client_chunk(pool: &Pool) -> Result<crate::amdgpu_vram::Re
     }
 }
 
+/// Stage the DCCG owner into its box, out of line: the 1632-byte
+/// owner built in `ColdBoot::new`'s frame (and moved into a box
+/// there) is part of what put that frame past its frame-budget entry
+/// (main run 49724435291). Only the pointer returns.
+/// # Safety
+/// Same contract as `dccg::Dccg::new`.
+#[inline(never)]
+unsafe fn stage_dccg(
+    gpu: &AmdGpu,
+    authority: Cap<BusDeviceCap, Write>,
+) -> Result<alloc::boxed::Box<dccg::Dccg>, dccg::Error> {
+    // SAFETY: forwarded contract.
+    unsafe { dccg::Dccg::new(gpu, authority) }.map(alloc::boxed::Box::new)
+}
+
+/// Stage the OTG owner into its box, out of line, as
+/// [`stage_dccg`]: the 2224-byte owner never joins
+/// `ColdBoot::new`'s frame.
+/// # Safety
+/// Same contract as `otg::Otg::new`.
+#[inline(never)]
+unsafe fn stage_otg(
+    gpu: &AmdGpu,
+    authority: Cap<BusDeviceCap, Write>,
+) -> Result<alloc::boxed::Box<otg::Otg>, otg::Error> {
+    // SAFETY: forwarded contract.
+    unsafe { otg::Otg::new(gpu, authority) }.map(alloc::boxed::Box::new)
+}
+
+/// Build the boot `Sequence` straight into its heap allocation, one
+/// field at a time: `Hardware` is 8896 bytes (measured), and
+/// `Box::new(Sequence { .. })` in `ColdBoot::new` builds that value on
+/// `new`'s stack first and only then moves it into the box, which put
+/// `new` at 11592 bytes against its 10328-byte frame-budget entry
+/// (main run 49724435291). No `Sequence`/`Hardware` value is ever
+/// constructed on any stack here. Same `Box::new_uninit` species as
+/// `boxed_navi48_images` in `amdgpu_psp_ring.rs`.
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+fn stage_sequence(
+    gpu: AmdGpu,
+    pci: narf_bus::BusDevice,
+    authority: Cap<BusDeviceCap, Write>,
+    pool: Pool,
+    unmapped: Option<crate::amdgpu_vram::UnmappedPool>,
+    firmware: Firmware,
+    dmub: dmub::Dmub,
+    trainer: Option<training::Trainer>,
+    rs64: rs64::Rs64,
+    setup: setup::Setup,
+    ih: ih::Rings,
+    interrupt_route: Result<msi::Route, msi::Error>,
+    faults: faults::Monitor,
+) -> alloc::boxed::Box<Sequence<Hardware>> {
+    let media_idle = media_idle::Idle::new();
+    let mut slot = alloc::boxed::Box::<Sequence<Hardware>>::new_uninit();
+    let base = core::ptr::addr_of_mut!(*slot) as *mut Sequence<Hardware>;
+    // SAFETY: `base` points into the fresh allocation above. Every
+    // field of `Sequence`/`Hardware` is written exactly once below,
+    // and between the first write and `assume_init` there is no
+    // fallible or panicking operation (only moves of values already
+    // constructed), so the partially written allocation is never
+    // dropped or read.
+    unsafe {
+        let backend = core::ptr::addr_of_mut!((*base).backend);
+        core::ptr::addr_of_mut!((*backend).media_idle).write(media_idle);
+        core::ptr::addr_of_mut!((*backend).gpu).write(gpu);
+        core::ptr::addr_of_mut!((*backend).pci).write(pci);
+        core::ptr::addr_of_mut!((*backend).authority).write(authority);
+        core::ptr::addr_of_mut!((*backend).pool).write(pool);
+        core::ptr::addr_of_mut!((*backend).unmapped).write(unmapped);
+        core::ptr::addr_of_mut!((*backend).update_fw_reservation).write(true);
+        core::ptr::addr_of_mut!((*backend).firmware).write(firmware);
+        core::ptr::addr_of_mut!((*backend).dmub).write(dmub);
+        core::ptr::addr_of_mut!((*backend).trainer).write(trainer);
+        core::ptr::addr_of_mut!((*backend).training_resume).write(false);
+        core::ptr::addr_of_mut!((*backend).smu_resident).write(false);
+        core::ptr::addr_of_mut!((*backend).sos).write(None);
+        core::ptr::addr_of_mut!((*backend).psp).write(None);
+        core::ptr::addr_of_mut!((*backend).smu).write(None);
+        core::ptr::addr_of_mut!((*backend).versions).write(None);
+        core::ptr::addr_of_mut!((*backend).graphics).write(None);
+        core::ptr::addr_of_mut!((*backend).power).write(None);
+        core::ptr::addr_of_mut!((*backend).topology).write(None);
+        core::ptr::addr_of_mut!((*backend).rs64).write(rs64);
+        core::ptr::addr_of_mut!((*backend).setup).write(setup);
+        core::ptr::addr_of_mut!((*backend).ih).write(Some(ih));
+        core::ptr::addr_of_mut!((*backend).interrupt_report).write(None);
+        core::ptr::addr_of_mut!((*backend).interrupt_route).write(Some(interrupt_route));
+        core::ptr::addr_of_mut!((*backend).faults).write(Some(faults));
+        core::ptr::addr_of_mut!((*backend).gmc).write(None);
+        core::ptr::addr_of_mut!((*backend).sdma).write(None);
+        core::ptr::addr_of_mut!((*backend).mes).write(None);
+        core::ptr::addr_of_mut!((*backend).queues).write(None);
+        core::ptr::addr_of_mut!((*backend).vcn).write(None);
+        core::ptr::addr_of_mut!((*backend).jpeg).write(None);
+        core::ptr::addr_of_mut!((*backend).jpeg_test).write(None);
+        core::ptr::addr_of_mut!((*backend).jpeg_owner).write(None);
+        core::ptr::addr_of_mut!((*backend).media_test).write(None);
+        core::ptr::addr_of_mut!((*backend).media_request).write(None);
+        core::ptr::addr_of_mut!((*backend).media_decode_required).write(false);
+        core::ptr::addr_of_mut!((*backend).media_encode_required).write(false);
+        core::ptr::addr_of_mut!((*backend).media_jpeg_required).write(false);
+        core::ptr::addr_of_mut!((*backend).media_jpeg_decode_required).write(false);
+        core::ptr::addr_of_mut!((*backend).media_jpeg_clients).write(false);
+        core::ptr::addr_of_mut!((*backend).vcn_owner).write(None);
+        core::ptr::addr_of_mut!((*base).state).write(State::Prepared);
+    }
+    // SAFETY: every field was written by the block just above.
+    unsafe { slot.assume_init() }
+}
+
 impl ColdBoot {
     /// # Safety
     /// Caller owns a physical Navi48 GPU, permanent mappings and a pool made
@@ -826,9 +943,9 @@ impl ColdBoot {
         // only. Optional display failures do not block non-display engines.
         let clocks = unsafe { clocks::ClockManager::new(gpu, authority) };
         // SAFETY: matching retained display owner; metadata validation only.
-        let dccg = unsafe { dccg::Dccg::new(gpu, authority) };
+        let dccg = unsafe { stage_dccg(gpu, authority) };
         // SAFETY: matching display/PM owner; no timing or firmware writers.
-        let otg = unsafe { otg::Otg::new(gpu, authority) };
+        let otg = unsafe { stage_otg(gpu, authority) };
         let mut blocks = Vec::new();
         blocks
             .try_reserve_exact(gpu.ip_blocks.len())
@@ -865,57 +982,24 @@ impl ColdBoot {
         let dmub =
             unsafe { dmub::Dmub::new(&saved, authority, pool, prepared) }.map_err(Error::Dmub)?;
         let unmapped_vram = unmapped.clone();
-        // Built in its allocation: `Box::new(Sequence { .. })` assembles the
-        // whole hardware owner on this frame first and then copies it.
-        let mut sequence = alloc::boxed::Box::<Sequence<Hardware>>::new_uninit();
-        sequence.write(Sequence {
-            backend: Hardware {
-                media_idle: media_idle::Idle::new(),
-                gpu: saved,
-                pci,
-                authority,
-                pool: pool.clone(),
-                unmapped,
-                update_fw_reservation: true,
-                firmware,
-                dmub,
-                trainer,
-                training_resume: false,
-                smu_resident: false,
-                sos: None,
-                psp: None,
-                smu: None,
-                versions: None,
-                graphics: None,
-                power: None,
-                topology: None,
-                rs64,
-                setup,
-                ih: Some(ih),
-                interrupt_report: None,
-                interrupt_route: Some(interrupt_route),
-                faults: Some(faults),
-                gmc: None,
-                sdma: None,
-                vcn: None,
-                jpeg: None,
-                jpeg_test: None,
-                jpeg_owner: None,
-                media_test: None,
-                media_request: None,
-                media_decode_required: false,
-                media_encode_required: false,
-                media_jpeg_required: false,
-                media_jpeg_decode_required: false,
-                media_jpeg_clients: false,
-                vcn_owner: None,
-                mes: None,
-                queues: None,
-            },
-            state: State::Prepared,
-        });
-        // SAFETY: `write` initialised it just above.
-        let sequence = unsafe { sequence.assume_init() };
+        // Built field-by-field into its allocation out of line: the
+        // inline `new_uninit().write(Sequence { .. })` this replaces
+        // still assembled the 8896-byte `Hardware` in this frame.
+        let sequence = stage_sequence(
+            saved,
+            pci,
+            authority,
+            pool.clone(),
+            unmapped,
+            firmware,
+            dmub,
+            trainer,
+            rs64,
+            setup,
+            ih,
+            interrupt_route,
+            faults,
+        );
         Ok(Self {
             display,
             ddc,
@@ -1965,7 +2049,7 @@ impl ColdBoot {
         self.display_power_policy
     }
     pub fn display_pipe_clock_status(&self) -> Result<dccg::Status, dccg::Error> {
-        self.dccg.as_ref().map(dccg::Dccg::status).map_err(|e| *e)
+        self.dccg.as_ref().map(|d| d.status()).map_err(|e| *e)
     }
     /// Divide acknowledged global clocks for a retired native display pipe.
     /// The link/modeset owner must still program its PLL, PHY and scanout.
@@ -2091,7 +2175,7 @@ impl ColdBoot {
     }
     /// The selected display's records, borrowed (a `Status` is 14 KiB).
     pub fn display_timing_status(&self) -> Result<&otg::Status, otg::Error> {
-        self.otg.as_ref().map(otg::Otg::status_ref).map_err(|e| *e)
+        self.otg.as_ref().map(|o| o.status_ref()).map_err(|e| *e)
     }
     /// Make `display` (0-3) the one following display operations address;
     /// see `Otg::select_display`. Global and pipe clocks are programmed with
@@ -2103,7 +2187,7 @@ impl ColdBoot {
     pub fn selected_display(&self) -> Result<u8, otg::Error> {
         self.otg
             .as_ref()
-            .map(otg::Otg::selected_display)
+            .map(|o| o.selected_display())
             .map_err(|e| *e)
     }
     /// Any display's records, borrowed (a `Status` is 14 KiB).
