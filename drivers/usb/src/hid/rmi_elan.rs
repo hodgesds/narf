@@ -1555,9 +1555,11 @@ pub enum RmiElanKind {
     /// Synaptics RMI4-over-HID: probed PDT + the transport the
     /// pump re-reads registers through (multi-source ATTN, F$30
     /// buttons). The transport is boxed behind the trait so the
-    /// binding type stays concrete across backends.
+    /// binding type stays concrete across backends. The probe is
+    /// boxed too: inline it made this variant far larger than
+    /// `Elan` (`clippy::large_enum_variant`).
     Rmi {
-        probe: RmiProbe,
+        probe: Box<RmiProbe>,
         transport: IrqSafeSpinLock<Box<dyn Rmi4Transport + Send + Sync>>,
         /// HID-layer physical buttons (`HAS_PHYS_BUTTONS`, issue
         /// #2781): `Some` only for a quirked device whose
@@ -2132,7 +2134,7 @@ async fn probe_and_register(
                 interface_num,
                 hub_port: topo.hub_port,
                 kind: RmiElanKind::Rmi {
-                    probe,
+                    probe: Box::new(probe),
                     transport: IrqSafeSpinLock::new(Box::new(transport)),
                     phys_buttons,
                 },
@@ -2685,7 +2687,7 @@ pub(crate) mod tests {
             interface_num: 0,
             hub_port: None,
             kind: RmiElanKind::Rmi {
-                probe,
+                probe: Box::new(probe),
                 transport: IrqSafeSpinLock::new(Box::new(transport)),
                 phys_buttons,
             },
