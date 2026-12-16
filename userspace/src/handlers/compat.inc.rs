@@ -3212,6 +3212,14 @@ impl narf_filesystem::FileOps for DirFdFile {
     ) -> narf_filesystem::FsFuture<'a, narf_filesystem::FsIoctlReply> {
         self.dir.ioctl_async(cmd, arg, input, out_size)
     }
+    fn ioctl_user<'a>(
+        &'a self,
+        cmd: u32,
+        arg: u64,
+        context: &'a dyn narf_filesystem::IoctlContext,
+    ) -> narf_filesystem::FsFuture<'a, u64> {
+        self.dir.ioctl_user(cmd, arg, context)
+    }
     /// A directory fd has no readable/writable stream (read/write are
     /// EISDIR; enumeration is getdents64). Report NOT ready so a poll/epoll
     /// consumer never spuriously wakes on it — the always-ready FileOps

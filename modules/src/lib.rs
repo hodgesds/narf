@@ -52,6 +52,7 @@ pub mod got;
 pub mod kabi;
 mod kabi_accel;
 pub mod kabi_cpufreq;
+pub mod kabi_crypto;
 pub mod kabi_ctl;
 pub mod kabi_data;
 pub mod kabi_data_rx;
@@ -530,7 +531,7 @@ pub fn register_initcalls() {
         kabi::register_all();
         symbols::set_kernel_abi(symbols::compute_abi_hash());
         sign::install_build_trusted_signers();
-        sign::install_verifier(alloc::boxed::Box::new(sign::Ed25519Verifier));
+        sign::install_verifier(alloc::boxed::Box::new(sign::SignatureVerifier::from_build()));
         InitResult::Ok
     });
 

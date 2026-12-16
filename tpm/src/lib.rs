@@ -27,6 +27,7 @@ use narf_capabilities::{CapKind, CapType};
 
 pub mod attest;
 pub mod commands;
+pub mod hwrng;
 pub mod tpm2;
 pub mod types;
 

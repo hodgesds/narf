@@ -1123,3 +1123,8 @@ fn lower_events(lower: &Lower, dev: &Arc<MacsecDev>) -> core::result::Result<(),
     }
     Ok(())
 }
+
+/// MACsec on the crypto API: bit-exact against the library path, XPN,
+/// and the synchronous-implementation mask.
+#[path = "macsec_api_tests.rs"]
+mod api_tests;

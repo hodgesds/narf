@@ -69,7 +69,7 @@ stricter whole-encryption-sector rule before calling these primitives.
 | MAC       | HMAC-SHA-256                      |
 | Sig       | Ed25519 (primary), ECDSA P-256 (interop) |
 | KDF       | HKDF-SHA-256                      |
-| XOF       | SHAKE-128, SHAKE-256              |
+| XOF       | SHAKE-128, SHAKE-256; four streams in lock step (`sha3x4`) |
 | Stream    | ChaCha20 (via AEAD, not standalone exposed) |
 | Disk      | AES-256-XTS, 512-byte data units, `plain64` little-endian sector tweak |
 | Key wrap  | AES Key Wrap, 128-bit KEK (`aes_kw::aes_wrap` / `aes_unwrap`, RFC 3394; IEEE 802.11 EAPOL-Key Key Data) |
@@ -122,6 +122,14 @@ refuses an empty key or one longer than 256 octets; both wipe their state on
 drop. Tests: `crypto/md5` (RFC 1321 A.5 suite, RFC 2202 cases 1-3 and 6),
 `crypto/rc4` (RFC 6229 40-bit key at offsets 0/16/240/256, the ARC4
 examples).
+
+`blake2::{blake2s, blake2b, Blake2s, Blake2b}` are BLAKE2s and BLAKE2b
+(RFC 7693) in the shape of Linux's `lib/crypto` BLAKE2 API: keyed (up to 32
+/ 64 bytes) or unkeyed, any digest length from 1 to 32 / 64 bytes, one-shot
+or streaming; keys and state are wiped on drop. The crypto API names are
+Linux's `blake2b-{160,256,384,512}` and, for BLAKE2s, `blake2s-{128,160,224,256}`.
+Tests: RFC 7693 Appendix A/B and the Appendix E self-test, keyed reference
+KATs.
 
 Post-quantum: algorithm choice left as an open question (§8).
 
@@ -259,7 +267,8 @@ pub fn hwaccel_status() -> HwAccelReport;     // what we're actually using
 | -------------------------- | -------------------------------------------- | ---------------------------------------------- |
 | AES modes + AEAD           | AES-NI + PCLMULQDQ; VAES + VPCLMULQDQ (AVX2, AVX-512) | ARMv8 AES + PMULL; bit-sliced NEON without CE |
 | SHA-1 / SHA-2              | SHA-NI; AVX2 / SSSE3 fallbacks               | ARMv8 SHA-1 / SHA-2 / SHA-512 extensions      |
-| SHA-3 / SHAKE              | portable (AVX2 multi-way for PQ sampling)    | ARMv8.2 SHA-3 extension (`EOR3`, `RAX1`, …)   |
+| SHA-3 / SHAKE              | portable; four-way AVX2 / AVX-512VL Keccak for `sha3x4` | ARMv8.2 SHA-3 extension (`EOR3`, `RAX1`, …); two-way NEON or SHA-3 Keccak for `sha3x4` |
+| ML-KEM / ML-DSA transforms | AVX2 NTT, inverse NTT, products              | NEON NTT, inverse NTT, products                |
 | ChaCha20 / Poly1305        | SSSE3 / AVX2 / AVX-512                       | NEON                                          |
 | CRC32C / CRC32 / CRC-T10DIF | SSE4.2 `crc32`; PCLMULQDQ / VPCLMULQDQ folding | CRC32 instructions; PMULL folding           |
 | RNG                        | `RDSEED`                                     | `RNDR` / `RNDRRS` (ARMv8.5)                   |
@@ -277,6 +286,7 @@ pub fn unregister(driver: &str) -> bool;
 pub fn alloc_hash(name: &str) -> Result<HashTfm, CryptoError>;      // "sha256", "hmac(sha256)", "cmac(aes)"
 pub fn alloc_skcipher(name: &str) -> Result<SkcipherTfm, CryptoError>; // "cbc(aes)", "ctr(aes)", "xts(aes)"
 pub fn alloc_aead(name: &str) -> Result<AeadTfm, CryptoError>;      // "gcm(aes)", "rfc7539(chacha20,poly1305)"
+pub fn alloc_aead_sync(name: &str) -> Result<AeadTfm, CryptoError>; // offload engines masked (CRYPTO_ALG_ASYNC)
 pub fn alloc_sig(name: &str) -> Result<SigTfm, CryptoError>;        // "ed25519", "ecdsa-nist-p256", ML-DSA, SLH-DSA
 pub fn alloc_kpp(name: &str) -> Result<KppTfm, CryptoError>;        // "ecdh-nist-p256", "curve25519"
 pub fn alloc_akcipher(name: &str) -> Result<AkcipherTfm, CryptoError>; // "rsa"
@@ -305,6 +315,23 @@ handles supply fresh kernel entropy for ordinary callers.
   complete from its interrupt; `*_sync` helpers poll to completion.
 - `hmac(<hash>)` is instantiated over the best registered hash on
   first lookup, then self-tested like any other registration.
+- The network templates (`api::templates_net`) are instantiated the
+  same way: `authenc(<hmac>,<skcipher>)` and `authencesn(...)` (keyed
+  with the `crypto_authenc_extractkeys` blob, `authenc_key_blob` /
+  `authenc_extract_keys`; tags 1..digest), `rfc3686(<ctr>)`,
+  `rfc7539esp(chacha20,poly1305)`, and the IV generators
+  `seqiv(<aead>)` / `echainiv(<authenc over cbc>)`. For the ESP AEADs
+  the request AAD is the ESP header without the IV; the IV generators
+  take the sequence number as the request IV and return
+  `IV ‖ ciphertext ‖ tag`. An AEAD that declares no key lengths takes an
+  encoded key its implementation validates.
+- `alloc_aead_sync` returns the best tested implementation that is not
+  an offload engine, for callers that run a request to completion where
+  they stand (MACsec's datapath; Linux masks `CRYPTO_ALG_ASYNC`).
+- A hash whose `AlgInfo::key_sizes` contains 0 takes an optional key
+  (Linux `CRYPTO_ALG_OPTIONAL_KEY`: `blake2b-*`, `blake2s-*`, `crc32`,
+  `crc32c`): without `setkey` it digests unkeyed instead of failing with
+  `NoKey`.
 - An implementation registered above the generic priority must also
   agree with the generic implementation of its algorithm on pseudorandom
   keys, IVs, AAD and lengths (`testmgr::fuzz`, Linux's
@@ -312,15 +339,47 @@ handles supply fresh kernel entropy for ordinary callers.
   on the block strides the SIMD loops branch on.
 - CPU implementations live in `crypto/src/arch/{x86_64,aarch64}` and are
   registered after the generic set, under Linux's driver names
-  (`gcm-aes-aesni`, `sha256-ce`, …). The plain library functions
+  (`gcm-aes-aesni`, `sha256-ce`, …). Where Linux v7.3 dispatches inside
+  `lib/crypto` behind one `*-lib` driver, x86 registers each
+  instruction-set variant under the name Linux used before
+  (`sha256-ni`, `sha512-avx2`, `blake2s-256-ssse3`, `chacha20-avx2`,
+  `crc32c-intel`, `crc32-pclmul`, `nhpoly1305-avx2`, `curve25519-x86`),
+  ranked within the CPU band, so each is tested and reachable by driver
+  name. The `*-generic` drivers call only portable code (never a
+  library function with a CPU fast path), so the fuzz compares two
+  independent implementations. The plain library functions
   (`gcm`, `aes_ctr`, `sha256`, …) dispatch to the same code, as Linux's
   `lib/crypto` arch dispatch does.
 - x86 vector code runs only inside `simd::section` (legacy SSE) or
   `simd::section_wide` (VEX/EVEX, via `narf_arch::x86_64::kernel_fpu`):
   the kernel is soft-float and the register file belongs to user tasks.
   aarch64 needs no section — exception entry saves the FP/SIMD file.
+- The post-quantum schemes use vector code below their own boundaries,
+  not through the registry: ML-KEM's `ntt` / `invntt` / `basemul_acc`
+  and ML-DSA's `ntt` / `invntt_tomont` / `pointwise_montgomery` reach
+  `arch::pq`, which checks the vector code against the portable
+  functions before first use and falls back to them whenever the vector
+  unit is unusable or `simd::force_portable_for_test` is on. Outputs are
+  bit-identical either way. Matrix and vector sampling reads four
+  SHAKE streams at once through `sha3x4`:
+
+  ```rust
+  pub struct Shake128x4; pub struct Shake256x4;   // new([&[u8]; 4]), squeeze([&mut [u8]; 4])
+  pub fn shake128x4(inputs: [&[u8]; 4], out: [&mut [u8]; 4]);
+  pub fn shake256x4(inputs: [&[u8]; 4], out: [&mut [u8]; 4]);
+  pub fn keccak_f1600_x4(s: &mut State4);       // best checked back end
+  ```
 - `hwaccel_status()` reports the CPU features probed by `accel` and the
   `(algorithm, driver)` pairs currently selected above the generic set.
+- Offload drivers queue requests per device the way Linux's CCP does:
+  idle engine queues are taken round-robin, then up to 100 requests
+  wait for one, then requests that may backlog are accepted with
+  `-EBUSY` and the rest refused with `-ENOSPC`.
+- Loadable modules provide algorithms and hwrng sources through the
+  `narf_crypto_*` / `narf_hwrng_*` exports (`modules/src/kabi_crypto.rs`,
+  ABI version 1: hash, skcipher and AEAD kinds; synchronous callback).
+  The self-test of a module algorithm runs from a kernel task after
+  the module is Live.
 - `/proc/crypto` is `list()`.
 - The parity ledger against Linux's hardware crypto is
   `crypto/research/linux-hw-crypto-gaps.tsv`.

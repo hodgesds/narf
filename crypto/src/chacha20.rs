@@ -150,6 +150,28 @@ pub fn chacha20_xor(key: &[u8; 32], nonce: &[u8; 12], counter: u32, data: &mut [
     if crate::arch::aarch64::chacha20_xor(key, nonce, counter, data).is_some() {
         return;
     }
+    // SSSE3 / AVX2 / AVX-512VL past one block (`arch::x86_64::chacha`).
+    #[cfg(all(target_arch = "x86_64", any(test, feature = "kernel")))]
+    {
+        let mut state = chacha20_init(key, nonce, counter);
+        let done = crate::arch::x86_64::chacha::lib_xor(&mut state, data, 20);
+        zeroize::Zeroize::zeroize(&mut state);
+        if done {
+            return;
+        }
+    }
+    chacha20_xor_portable(key, nonce, counter, data);
+}
+
+/// [`chacha20_xor`] in portable code on every CPU: what the crypto
+/// API's generic drivers use, so the CPU paths are fuzzed against
+/// independent code.
+pub(crate) fn chacha20_xor_portable(
+    key: &[u8; 32],
+    nonce: &[u8; 12],
+    counter: u32,
+    data: &mut [u8],
+) {
     let mut state = chacha20_init(key, nonce, counter);
     let mut block = [0u8; 64];
 

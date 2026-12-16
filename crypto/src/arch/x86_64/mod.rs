@@ -20,6 +20,41 @@
 //! Nothing here exists where no section can be entered (a loadable
 //! module build): the library callers then keep their portable code.
 
+#[cfg(any(test, feature = "kernel"))]
+pub(crate) mod keccak4;
+#[cfg(any(test, feature = "kernel"))]
+pub(crate) mod mldsa_avx2;
+#[cfg(any(test, feature = "kernel"))]
+pub(crate) mod mlkem_avx2;
+// SHA, BLAKE2s, ChaCha20, Poly1305, NH, CRC and Curve25519 paths (lane
+// x86hash). The modules here use SIMD sections or `simd::caps`, which
+// exist in the kernel and in host unit tests only
+// (`crate::simd::available`).
+#[cfg(any(test, feature = "kernel"))]
+pub(crate) mod blake2s;
+#[cfg(any(test, feature = "kernel"))]
+pub(crate) mod chacha;
+#[cfg(feature = "kernel")]
+mod chapoly;
+#[cfg(any(test, feature = "kernel"))]
+pub(crate) mod crc;
+#[cfg(any(test, feature = "kernel"))]
+pub(crate) mod curve25519;
+#[cfg(any(test, feature = "kernel"))]
+pub(crate) mod hashes;
+#[cfg(any(test, feature = "kernel"))]
+pub(crate) mod nh;
+#[cfg(any(test, feature = "kernel"))]
+pub(crate) mod poly1305;
+#[cfg(any(test, feature = "kernel"))]
+pub(crate) mod sha1;
+#[cfg(any(test, feature = "kernel"))]
+pub(crate) mod sha256;
+#[cfg(any(test, feature = "kernel"))]
+pub(crate) mod sha512;
+#[cfg(feature = "kernel")]
+mod x86_tests;
+
 #[cfg(feature = "kernel")]
 use alloc::string::String;
 #[cfg(feature = "kernel")]
@@ -47,7 +82,19 @@ mod host_tests;
 /// Register the x86 implementations this CPU supports.
 #[cfg(feature = "kernel")]
 pub(crate) fn register_all() -> Vec<String> {
-    drivers::register_all()
+    let mut failed = drivers::register_all();
+    register_hashes(&mut failed);
+    failed
+}
+
+/// The SHA, BLAKE2s, ChaCha20, Poly1305, NH, CRC and Curve25519 drivers.
+#[cfg(feature = "kernel")]
+fn register_hashes(failed: &mut Vec<String>) {
+    hashes::register_hashes(failed);
+    chapoly::register(failed);
+    crc::api::register(failed);
+    nh::api::register(failed);
+    curve25519::api::register(failed);
 }
 
 /// An instruction-set level of the AES family.

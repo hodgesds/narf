@@ -26,7 +26,7 @@ pub(crate) const K: [u32; 64] = [
 
 /// SHA-256 Initial Hash Value (H)
 /// Reference: <https://nvlpubs.nist.gov/nistpubs/FIPS/NIST.FIPS.180-4.pdf#page=14> (Section 5.3.3)
-const H0: [u32; 8] = [
+pub(crate) const H0: [u32; 8] = [
     0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c, 0x1f83d9ab, 0x5be0cd19,
 ];
 
@@ -72,7 +72,9 @@ fn sigma1_small(x: u32) -> u32 {
     x.rotate_right(17) ^ x.rotate_right(19) ^ (x >> 10)
 }
 
-/// SHA-256 State
+/// SHA-256 State. `Clone` lets a caller hash a common prefix once and
+/// continue from the copy (SLH-DSA's `PK.seed` block).
+#[derive(Clone)]
 pub struct Sha256 {
     h: [u32; 8],
     block: [u8; 64],
@@ -116,11 +118,24 @@ impl Sha256 {
     /// Reference: <https://nvlpubs.nist.gov/nistpubs/FIPS/NIST.FIPS.180-4.pdf#page=22> (Section 6.2.2)
     fn process_block(&mut self) {
         let block = self.block;
+        Self::compress_blocks(&mut self.h, &[block]);
+    }
+
+    /// Compress whole blocks into `state` on the fastest path this CPU
+    /// has (`crate::arch::x86_64::sha256`: SHA-NI, AVX2, AVX, SSSE3), or
+    /// in portable code.
+    pub(crate) fn compress_blocks(state: &mut [u32; 8], blocks: &[[u8; 64]]) {
         #[cfg(target_arch = "aarch64")]
-        if crate::arch::aarch64::sha256_blocks(&mut self.h, &block) {
+        if crate::arch::aarch64::sha256_blocks(state, blocks.as_flattened()) {
             return;
         }
-        Self::compress_portable(&mut self.h, &block);
+        #[cfg(all(target_arch = "x86_64", any(test, feature = "kernel")))]
+        if crate::arch::x86_64::sha256::lib_blocks(state, blocks) {
+            return;
+        }
+        for b in blocks {
+            Self::compress_portable(state, b);
+        }
     }
 
     /// One SHA-256 compression of `block` into `state`, in portable code.
@@ -183,28 +198,25 @@ impl Sha256 {
     }
 
     pub fn update(&mut self, data: &[u8]) {
-        let mut pos = 0;
-        while pos < data.len() {
-            #[cfg(target_arch = "aarch64")]
-            if self.block_len == 0 && data.len() - pos >= 64 {
-                let n = (data.len() - pos) & !63;
-                if crate::arch::aarch64::sha256_blocks(&mut self.h, &data[pos..pos + n]) {
-                    pos += n;
-                    continue;
-                }
-            }
-            let take = core::cmp::min(data.len() - pos, 64 - self.block_len);
-            self.block[self.block_len..self.block_len + take]
-                .copy_from_slice(&data[pos..pos + take]);
-            self.block_len += take;
-            pos += take;
-
-            if self.block_len == 64 {
-                self.process_block();
-                self.block_len = 0;
-            }
-        }
         self.total_len += (data.len() as u64) * 8;
+        let mut data = data;
+        if self.block_len > 0 {
+            let take = core::cmp::min(data.len(), 64 - self.block_len);
+            self.block[self.block_len..self.block_len + take].copy_from_slice(&data[..take]);
+            self.block_len += take;
+            data = &data[take..];
+            if self.block_len < 64 {
+                return;
+            }
+            self.process_block();
+            self.block_len = 0;
+        }
+        // Whole blocks straight from the input, so the accelerated paths
+        // see them all at once.
+        let (blocks, rest) = crate::as_blocks::<64>(data);
+        Self::compress_blocks(&mut self.h, blocks);
+        self.block[..rest.len()].copy_from_slice(rest);
+        self.block_len = rest.len();
     }
 
     /// Finalize and return the 32-byte digest

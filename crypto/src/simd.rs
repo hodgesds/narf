@@ -88,6 +88,9 @@ pub(crate) struct Caps {
     pub avx512: bool,
     /// SHA512 extension (CPUID.(7,1):EAX bit 0) with AVX2 usable.
     pub sha512: bool,
+    /// AVX (CPUID.01H:ECX bit 28) with YMM state enabled: the VEX
+    /// 128-bit encodings without AVX2 (Sandy Bridge, Bulldozer).
+    pub avx: bool,
 }
 
 /// Bit layout of [`CAPS`]: bit `i` is the `i`-th field of [`Caps`]
@@ -100,7 +103,6 @@ const PROBED: u32 = 1 << 31;
 
 /// Test hook: force the portable paths even where the CPU has the
 /// extensions, so both paths can be compared on one machine.
-#[cfg(target_arch = "x86_64")]
 static FORCE_PORTABLE: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
 
 /// What this CPU offers, probed once. All false where no section can be
@@ -111,7 +113,7 @@ pub(crate) fn caps() -> Caps {
     }
     #[cfg(target_arch = "x86_64")]
     {
-        if FORCE_PORTABLE.load(Ordering::Relaxed) {
+        if portable_forced() {
             return Caps::default();
         }
         let mut bits = CAPS.load(Ordering::Relaxed);
@@ -135,6 +137,7 @@ pub(crate) fn caps() -> Caps {
             gfni: b(11),
             avx512: b(12),
             sha512: b(13),
+            avx: b(14),
         }
     }
     #[cfg(not(target_arch = "x86_64"))]
@@ -207,7 +210,7 @@ fn probe() -> u32 {
     let sha512 = avx2 && bit(eax7_1, 0);
     [
         aes, sha, pclmul, ssse3, sse41, sse42, avx2, bmi2, adx, vaes, vpclmulqdq, gfni, avx512,
-        sha512,
+        sha512, avx,
     ]
     .iter()
     .enumerate()
@@ -221,13 +224,18 @@ pub(crate) const fn available() -> bool {
 }
 
 /// Test hook: while set, [`caps`] reports nothing, so every caller takes
-/// its portable path.
+/// its portable path. The aarch64 NEON paths, which need no section,
+/// consult [`portable_forced`] instead.
 #[doc(hidden)]
 pub fn force_portable_for_test(on: bool) {
-    #[cfg(target_arch = "x86_64")]
-    FORCE_PORTABLE.store(on, Ordering::Relaxed);
-    #[cfg(not(target_arch = "x86_64"))]
-    let _ = on;
+    FORCE_PORTABLE.store(on, core::sync::atomic::Ordering::Relaxed);
+}
+
+/// Whether [`force_portable_for_test`] is in effect, on every arch.
+/// Scalar fast paths that need no section (the radix-2^64 Poly1305) and
+/// the aarch64 NEON paths honour it too.
+pub(crate) fn portable_forced() -> bool {
+    FORCE_PORTABLE.load(core::sync::atomic::Ordering::Relaxed)
 }
 
 /// Sixteen saved XMM registers. 16-byte aligned for `movdqa`.

@@ -54,10 +54,13 @@ pub mod aes_siv;
 mod aes_xts_ni;
 pub mod bip;
 pub mod bip_cmac;
+pub mod blake2;
 pub mod chacha20;
 pub mod cmac_aes128;
 pub mod cmac_aes256;
 pub mod curve25519;
+pub mod des;
+pub mod drbg;
 pub mod ed25519;
 #[cfg(feature = "kernel")]
 mod entropy;
@@ -77,8 +80,14 @@ pub use entropy_hook::{
 pub mod gcm;
 pub mod hdcp;
 pub mod hkdf;
+#[cfg(feature = "kernel")]
+pub mod hwrng;
+pub mod hybrid;
+pub mod jitter;
 pub mod md5;
 pub mod michael_mic;
+pub mod mldsa;
+pub mod mlkem;
 pub mod p256;
 pub mod pbkdf2;
 pub mod pbkdf2_sha1;
@@ -87,12 +96,17 @@ pub mod rc4;
 pub mod rsaes_oaep;
 pub mod sha256;
 pub mod sha3;
+pub mod sha3x4;
 pub mod sha512;
 pub mod simd;
+pub mod slhdsa;
+pub mod x25519;
 pub mod xchacha;
 
 #[cfg(feature = "kernel")]
 mod e2e_tests;
+#[cfg(feature = "kernel")]
+mod pq_tests;
 #[cfg(test)]
 mod primitive_tests;
 #[cfg(feature = "kernel")]
@@ -132,6 +146,33 @@ pub enum KeyAlg {
     Hkdf = 0x05,
     AesXts256 = 0x06,
     AesXts128 = 0x07,
+    // Key establishment (`pq`): 0x10..0x1f.
+    MlKem512 = 0x10,
+    MlKem768 = 0x11,
+    MlKem1024 = 0x12,
+    X25519 = 0x13,
+    X25519MlKem768 = 0x14,
+    XWing = 0x15,
+    // ML-DSA (`pq`), verification and signing key per set: 0x20..0x2f.
+    MlDsa44Verify = 0x20,
+    MlDsa44Sign = 0x21,
+    MlDsa65Verify = 0x22,
+    MlDsa65Sign = 0x23,
+    MlDsa87Verify = 0x24,
+    MlDsa87Sign = 0x25,
+    // SLH-DSA (`pq`), FIPS 205 Table 2 order: 0x30..0x3b.
+    SlhDsaSha2_128s = 0x30,
+    SlhDsaShake128s = 0x31,
+    SlhDsaSha2_128f = 0x32,
+    SlhDsaShake128f = 0x33,
+    SlhDsaSha2_192s = 0x34,
+    SlhDsaShake192s = 0x35,
+    SlhDsaSha2_192f = 0x36,
+    SlhDsaShake192f = 0x37,
+    SlhDsaSha2_256s = 0x38,
+    SlhDsaShake256s = 0x39,
+    SlhDsaSha2_256f = 0x3a,
+    SlhDsaShake256f = 0x3b,
 }
 
 /// Marker trait every algorithm tag implements; the constant lets the
@@ -139,6 +180,10 @@ pub enum KeyAlg {
 /// trait objects.
 pub trait KeyAlgorithm: 'static {
     const ALG: KeyAlg;
+    /// Whether the algorithm resists a quantum adversary (spec §9.4):
+    /// true for the ML-DSA key markers in the `pq` module, so policy
+    /// code can demand a post-quantum key at compile time.
+    const PQ_SECURE: bool = false;
 }
 
 /// Type-level marker: Ed25519 public-key verification.
@@ -568,6 +613,19 @@ pub fn aes_xts_256_decrypt_with_sector_size(
 }
 
 // ── BLAKE3 (un-gated content hash) ───────────────────────────────────
+
+/// `data` as whole `N`-byte blocks and the bytes after them:
+/// `<[u8]>::as_chunks`, which is newer than the workspace MSRV (1.85).
+pub(crate) fn as_blocks<const N: usize>(data: &[u8]) -> (&[[u8; N]], &[u8]) {
+    const { assert!(N > 0) };
+    let n = data.len() / N;
+    let (head, rest) = data.split_at(n * N);
+    // SAFETY: `[u8; N]` is `N` bytes with alignment 1, so the `n * N`
+    // initialized bytes of `head` are exactly `n` of them, borrowed for
+    // the same lifetime.
+    let blocks = unsafe { core::slice::from_raw_parts(head.as_ptr().cast::<[u8; N]>(), n) };
+    (blocks, rest)
+}
 
 /// BLAKE3 over a single message, returning the 32-byte default digest.
 /// Un-gated per spec — content hashes name reproducible build artefacts

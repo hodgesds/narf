@@ -54,6 +54,9 @@ use super::inode::{Inode, S_IFMT};
 use super::superblock::compat;
 use super::volume::Ext2Volume;
 
+mod fscrypt;
+use fscrypt::Crypt;
+
 /// The most one hold of the volume's update lock copies into the page cache
 /// in `write(2)`, after which the writer is throttled against the dirty
 /// limits before it goes on: 256 pages.
@@ -96,6 +99,9 @@ pub struct Ext2Node<B: BlockDevice + 'static> {
     /// with references outstanding). The inode and its blocks are released
     /// when the node drops, not at unlink.
     orphaned: core::sync::atomic::AtomicBool,
+    /// An encrypted inode's key once unlocked (`i_crypt_info`); `None`
+    /// while locked or for an unencrypted inode. See [`fscrypt`].
+    crypt: IrqSafeSpinLock<Option<Arc<narf_filesystem::fscrypt::InodeKey>>>,
 }
 
 impl<B: BlockDevice + 'static> Drop for Ext2Node<B> {
@@ -133,6 +139,7 @@ impl<B: BlockDevice + 'static> Ext2Node<B> {
                 wb,
                 ordered: core::sync::atomic::AtomicBool::new(false),
                 orphaned: core::sync::atomic::AtomicBool::new(false),
+                crypt: IrqSafeSpinLock::new(None),
                 state: IrqSafeSpinLock::new(Ext2NodeState {
                     inode_no,
                     stat: Self::stat_from_inode(&volume, &inode),
@@ -183,9 +190,10 @@ impl<B: BlockDevice + 'static> Ext2Node<B> {
         Box::pin(async move {
             let _path_mutation = narf_filesystem::begin_path_mutation(self, &[name]);
             let parent = self.state.lock().inode_no;
+            let (disk, ctx) = self.new_entry(name, inode.is_regular()).await?;
             let ino = self
                 .volume
-                .dir_create_leaf(parent, name.as_bytes(), inode, uid, gid)
+                .dir_create_leaf(parent, &disk, inode, uid, gid, ctx.as_deref())
                 .await?;
             Ok(self.volume.iget(ino).await? as Arc<dyn FileOps>)
         })
@@ -233,16 +241,23 @@ impl<B: BlockDevice + 'static> Ext2Node<B> {
         new_parent: u32,
         new_name: &str,
     ) -> Result<(), FsError> {
-        let parent_inode = self.volume.read_inode(old_parent).await?;
-        let (target, _) = self
-            .volume
-            .dir_lookup(old_parent, &parent_inode, old_name.as_bytes())
-            .await?;
+        debug_assert_eq!(old_parent, self.inode_no);
+        let (_, target, _) = self.find_entry(old_name).await?;
         if target == 0 {
             return Err(FsError::NotFound);
         }
+        let new_dir = if new_parent == self.inode_no {
+            None
+        } else {
+            Some(self.volume.iget(new_parent).await?)
+        };
+        let new_disk = new_dir
+            .as_deref()
+            .unwrap_or(self)
+            .prepare_link(target, new_name)
+            .await?;
         self.volume
-            .dir_hardlink(new_parent, new_name.as_bytes(), target)
+            .dir_hardlink(new_parent, &new_disk, target)
             .await
     }
 
@@ -336,8 +351,9 @@ impl<B: BlockDevice + 'static> Ext2Node<B> {
         self.mapping
             .get_or_fill(page, |mut folio| async move {
                 let inode = self.load_inode().await?;
+                let key = self.contents_key().await?;
                 self.volume
-                    .read_file_page(&inode, page, &mut folio[..PAGE_SIZE])
+                    .read_file_page(&inode, page, &mut folio[..PAGE_SIZE], key.as_deref())
                     .await?;
                 Ok(folio)
             })
@@ -369,7 +385,10 @@ impl<B: BlockDevice + 'static> Ext2Node<B> {
                         .map_err(|_| FsError::OutOfMemory)?;
                     bytes.resize(PAGE_SIZE, 0);
                     let inode = self.load_inode().await?;
-                    self.volume.read_file_page(&inode, page, &mut bytes).await?;
+                    let key = self.contents_key().await?;
+                    self.volume
+                        .read_file_page(&inode, page, &mut bytes, key.as_deref())
+                        .await?;
                     dst[done..done + n].copy_from_slice(&bytes[in_page..in_page + n]);
                 }
                 Err(error) => return Err(error),
@@ -469,8 +488,18 @@ impl<B: BlockDevice + 'static> Ext2Node<B> {
         };
         folio.zero(in_page, PAGE_SIZE - in_page);
         let inode_no = self.inode_no;
+        let key = self.contents_key().await?;
         self.volume
-            .write_file_page(inode_no, inode, page, &folio, in_page, PAGE_SIZE, false)
+            .write_file_page(
+                inode_no,
+                inode,
+                page,
+                &folio,
+                in_page,
+                PAGE_SIZE,
+                false,
+                key.as_deref(),
+            )
             .await
     }
 
@@ -734,6 +763,17 @@ impl<B: BlockDevice + 'static> Ext2Node<B> {
         if phys == 0 {
             return Ok(());
         }
+        // An encrypted block is zeroed in plaintext and re-encrypted
+        // (`__ext4_block_zero_page_range` decrypts the folio first).
+        if let Some(key) = self.contents_key().await? {
+            let logical = from / bs;
+            let mut ct = alloc::vec![0u8; bs as usize];
+            self.volume.read_byte_range(phys * bs, &mut ct).await?;
+            let mut pt = key.crypt_block(false, logical, ct).await?;
+            pt[(from % bs) as usize..(from % bs + (to - from)) as usize].fill(0);
+            let ct = key.crypt_block(true, logical, pt).await?;
+            return self.volume.write_data_range(phys * bs, &ct).await;
+        }
         let zeros = alloc::vec![0u8; (to - from) as usize];
         self.volume
             .write_data_range(phys * bs + from % bs, &zeros)
@@ -878,6 +918,7 @@ impl<B: BlockDevice + 'static> Ext2Node<B> {
         // write leaves the cache ahead of disk until writeback, so the
         // cache, not the disk, is the freshest known state.
         let mut inode = self.load_inode().await?;
+        let key = self.contents_key().await?;
         let before = (inode.blocks, inode.block);
         let size = inode.size;
         let mut result = Ok(());
@@ -898,6 +939,7 @@ impl<B: BlockDevice + 'static> Ext2Node<B> {
                     0,
                     hi,
                     folio.mapped(),
+                    key.as_deref(),
                 )
                 .await;
             if result.is_err() {
@@ -977,9 +1019,18 @@ impl<B: BlockDevice + 'static> Ext2Node<B> {
         folio: &WritebackFolio,
         segments: &[(u64, usize, usize, usize)],
     ) -> Result<(), FsError> {
+        let key = self.contents_key().await?;
+        let bs = self.volume.block_size() as u64;
         for &(byte_off, index, in_page, len) in segments {
             let mut bytes = vec![0u8; len];
             folio.folio(index).read(in_page, &mut bytes);
+            if let Some(key) = &key {
+                // A whole block (fscrypt volumes have blocks no larger than
+                // a page), encrypted under its logical number.
+                let logical =
+                    ((folio.page() + index as u64) * PAGE_SIZE as u64 + in_page as u64) / bs;
+                bytes = key.crypt_block(true, logical, bytes).await?;
+            }
             self.volume.write_data_range(byte_off, &bytes).await?;
         }
         Ok(())
@@ -1092,6 +1143,25 @@ impl<B: BlockDevice + 'static> Ext2Node<B> {
         from: u64,
         mut f: F,
     ) -> Result<(), FsError> {
+        self.walk_dir_raw_from(
+            inode,
+            from,
+            |raw, ino, ft, next| match core::str::from_utf8(raw) {
+                Ok(name) => f(name, ino, ft, next),
+                Err(_) => true,
+            },
+        )
+        .await
+    }
+
+    /// [`Self::walk_dir_from`] with the on-disk name bytes, UTF-8 or not
+    /// (an encrypted directory's names are ciphertext).
+    pub(crate) async fn walk_dir_raw_from<F: FnMut(&[u8], u32, u8, u64) -> bool>(
+        &self,
+        inode: &Inode,
+        from: u64,
+        mut f: F,
+    ) -> Result<(), FsError> {
         let size = inode.size;
         let block_size = self.volume.block_size() as u64;
         let mut block_start = from - from % block_size;
@@ -1115,12 +1185,11 @@ impl<B: BlockDevice + 'static> Ext2Node<B> {
                         .ok_or(FsError::Corrupted)?;
                     let here = block_start + off as u64;
                     let next = here + entry.rec_len as u64;
-                    if here >= from && entry.inode != 0 {
-                        if let Ok(name) = core::str::from_utf8(entry.name) {
-                            if !f(name, entry.inode, entry.file_type, next) {
-                                return Ok(());
-                            }
-                        }
+                    if here >= from
+                        && entry.inode != 0
+                        && !f(entry.name, entry.inode, entry.file_type, next)
+                    {
+                        return Ok(());
                     }
                     off += entry.rec_len as usize;
                 }
@@ -1277,7 +1346,7 @@ impl<B: BlockDevice + 'static> FileOps for Ext2Node<B> {
             // unresolvable (and every busybox applet "not found" in a mounted
             // distro rootfs). Serve the link target from the symlink-aware path.
             if inode.is_symlink() {
-                let target = self.volume.read_symlink_target(&inode).await?;
+                let target = self.symlink_target(&inode).await?;
                 let start = offset as usize;
                 if start >= target.len() {
                     return Ok(0);
@@ -1368,6 +1437,9 @@ impl<B: BlockDevice + 'static> FileOps for Ext2Node<B> {
         context: &'a dyn narf_filesystem::IoctlContext,
     ) -> FsFuture<'a, u64> {
         Box::pin(async move {
+            if let Some(result) = self.fscrypt_ioctl(cmd, arg, context).await {
+                return result;
+            }
             if cmd != super::fitrim::FITRIM {
                 return self.ioctl(cmd, arg as usize);
             }
@@ -1523,6 +1595,11 @@ impl<B: BlockDevice + 'static> FileOps for Ext2Node<B> {
                 return self.zero_range(mode & KEEP_SIZE != 0, offset, len).await;
             }
             if mode == COLLAPSE_RANGE || mode == INSERT_RANGE {
+                // `ext4_fallocate`: shifting would move ciphertext to block
+                // numbers its IVs do not belong to.
+                if self.is_encrypted() {
+                    return Err(FsError::Unsupported);
+                }
                 return self.shift_range(mode == INSERT_RANGE, offset, len).await;
             }
             // Modes this filesystem implements; anything else is
@@ -1728,6 +1805,16 @@ impl<B: BlockDevice + 'static> FileOps for Ext2Node<B> {
     /// to recover the `DirOps` view. Returns `None` for non-directories
     /// so `getdents64` on a regular-file fd is ENOTDIR. The view is this
     /// same node: one in-memory inode per on-disk inode.
+    /// `fscrypt_file_open`: an encrypted regular file opens only with its
+    /// key (`ENOKEY`); a directory or symlink opens either way.
+    fn open_instance_checked(&self, _write: bool) -> Result<Option<Arc<dyn FileOps>>, FsError> {
+        let regular = self.state.lock().inode.is_some_and(|i| i.is_regular());
+        if regular && self.is_encrypted() {
+            narf_filesystem::wait_sync(self.contents_key())?;
+        }
+        Ok(None)
+    }
+
     fn as_dir(&self) -> Option<Arc<dyn DirOps>> {
         if self.state.lock().stat.mode.file_type != FileType::Dir {
             return None;
@@ -1761,8 +1848,11 @@ impl<B: BlockDevice + 'static> DirOps for Ext2Node<B> {
         )
     }
 
+    /// Not for an encrypted directory: its names change meaning when the
+    /// key is added or removed, so they are never served from the dentry
+    /// cache (fscrypt's `d_revalidate` drops them).
     fn rcu_walkable(&self) -> bool {
-        true
+        !self.is_encrypted()
     }
 
     /// FITRIM on this directory fd — the path `fstrim(8)` uses (it
@@ -1802,6 +1892,22 @@ impl<B: BlockDevice + 'static> DirOps for Ext2Node<B> {
         })
     }
 
+    /// The fscrypt ioctls on a directory descriptor, where
+    /// `FS_IOC_SET_ENCRYPTION_POLICY` and `FS_IOC_ADD_ENCRYPTION_KEY` are
+    /// usually issued.
+    fn ioctl_user<'a>(
+        &'a self,
+        cmd: u32,
+        arg: u64,
+        context: &'a dyn narf_filesystem::IoctlContext,
+    ) -> FsFuture<'a, u64> {
+        Box::pin(async move {
+            self.fscrypt_ioctl(cmd, arg, context)
+                .await
+                .unwrap_or(Err(FsError::Unsupported))
+        })
+    }
+
     fn lookup(&self, name: &str) -> Option<Arc<dyn FileOps>> {
         // Ext2 lookups are fundamentally async (inode + directory-block reads),
         // but the sync VFS API must still work for callers that can't await —
@@ -1828,11 +1934,7 @@ impl<B: BlockDevice + 'static> DirOps for Ext2Node<B> {
 
     fn lookup_async<'a>(&'a self, name: &'a str) -> FsFuture<'a, Arc<dyn FileOps>> {
         Box::pin(async move {
-            let inode = self.load_inode().await?;
-            let (found_ino, _) = self
-                .volume
-                .dir_lookup(self.inode_no, &inode, name.as_bytes())
-                .await?;
+            let (_, found_ino, _) = self.find_entry(name).await?;
             Ok(self.volume.iget(found_ino).await? as Arc<dyn FileOps>)
         })
     }
@@ -1845,11 +1947,7 @@ impl<B: BlockDevice + 'static> DirOps for Ext2Node<B> {
 
     fn lookup_dir_async<'a>(&'a self, name: &'a str) -> FsFuture<'a, Arc<dyn DirOps>> {
         Box::pin(async move {
-            let inode = self.load_inode().await?;
-            let (found_ino, found_type) = self
-                .volume
-                .dir_lookup(self.inode_no, &inode, name.as_bytes())
-                .await?;
+            let (_, found_ino, found_type) = self.find_entry(name).await?;
             let node = self.volume.iget(found_ino).await?;
             // Honour the on-disk inode mode rather than the rev-0
             // dirent type byte, which is unreliable on rev-0 volumes
@@ -1877,6 +1975,22 @@ impl<B: BlockDevice + 'static> DirOps for Ext2Node<B> {
     ) -> FsFuture<'a, Vec<(String, FileType)>> {
         Box::pin(async move {
             let inode = self.load_inode().await?;
+            let crypt = self.crypt_state_for(&inode).await?;
+            if !matches!(crypt, Crypt::Plain) {
+                // The listing an encrypted directory shows, through the
+                // same name translation as `readdir`.
+                let mut out = Vec::new();
+                let mut pos = DIR_POS_FIRST;
+                while out.len() < cursor.saturating_add(max) {
+                    let batch = self.readdir_async(pos, 64).await?;
+                    let Some(last) = batch.last() else {
+                        break;
+                    };
+                    pos = last.next;
+                    out.extend(batch.into_iter().map(|e| (e.name, e.file_type)));
+                }
+                return Ok(out.into_iter().skip(cursor).take(max).collect());
+            }
             let mut out: Vec<(String, FileType)> = Vec::new();
             let mut unknown_types = Vec::new();
             let mut idx = 0usize;
@@ -1934,6 +2048,9 @@ impl<B: BlockDevice + 'static> DirOps for Ext2Node<B> {
             if max == 0 {
                 return Ok(out);
             }
+            let crypt = self.crypt_state_for(&inode).await?;
+            let encrypted = !matches!(crypt, Crypt::Plain);
+            let mut crypt_error = None;
             let mut unknown_types = Vec::new();
             let mut push = |name: &str, ino: u32, ft: u8, next: u64| {
                 let file_type = match ft {
@@ -1960,7 +2077,7 @@ impl<B: BlockDevice + 'static> DirOps for Ext2Node<B> {
                 self.volume.superblock.feature_compat & compat::DIR_INDEX != 0 && inode.is_htree();
             let hashed = if indexed {
                 self.volume
-                    .dx_readdir(self.inode_no, &inode, pos, max)
+                    .dx_readdir(self.inode_no, &inode, pos, max, encrypted)
                     .await?
             } else {
                 None
@@ -1968,10 +2085,42 @@ impl<B: BlockDevice + 'static> DirOps for Ext2Node<B> {
             match hashed {
                 Some(names) => {
                     for (name, next) in names {
-                        push(&name.name, name.inode, name.file_type, next);
+                        let shown = match Self::user_name(
+                            &crypt,
+                            &name.name,
+                            (name.hash.hash, name.hash.minor),
+                        ) {
+                            Ok(shown) => shown,
+                            Err(error) => return Err(error),
+                        };
+                        if let Some(shown) = shown {
+                            if !push(&shown, name.inode, name.file_type, next) {
+                                break;
+                            }
+                        }
                     }
                 }
+                // `ext4_readdir` of an encrypted directory read linearly:
+                // no-key names carry a zero dirhash.
+                None if encrypted => {
+                    self.walk_dir_raw_from(
+                        &inode,
+                        from,
+                        |raw, ino, ft, next| match Self::user_name(&crypt, raw, (0, 0)) {
+                            Ok(Some(shown)) => push(&shown, ino, ft, next),
+                            Ok(None) => true,
+                            Err(error) => {
+                                crypt_error = Some(error);
+                                false
+                            }
+                        },
+                    )
+                    .await?
+                }
                 None => self.walk_dir_from(&inode, from, push).await?,
+            }
+            if let Some(error) = crypt_error {
+                return Err(error);
             }
             for (index, ino) in unknown_types {
                 out[index].file_type = Self::inode_file_type(&self.volume.read_inode(ino).await?);
@@ -2066,9 +2215,10 @@ impl<B: BlockDevice + 'static> DirOps for Ext2Node<B> {
         Box::pin(async move {
             let _path_mutation = narf_filesystem::begin_path_mutation(self, &[name]);
             let parent_ino = self.state.lock().inode_no;
+            let (disk, ctx) = self.new_entry(name, true).await?;
             let new_ino = self
                 .volume
-                .dir_create_directory(parent_ino, name.as_bytes(), 0o755)
+                .dir_create_directory_crypt(parent_ino, &disk, 0o755, ctx.as_deref())
                 .await?;
             Ok(self.volume.iget(new_ino).await? as Arc<dyn DirOps>)
         })
@@ -2077,7 +2227,8 @@ impl<B: BlockDevice + 'static> DirOps for Ext2Node<B> {
         Box::pin(async move {
             let _path_mutation = narf_filesystem::begin_path_mutation(self, &[name]);
             let parent_ino = self.state.lock().inode_no;
-            self.volume.dir_unlink(parent_ino, name.as_bytes()).await
+            let (disk, _, _) = self.find_entry(name).await?;
+            self.volume.dir_unlink(parent_ino, &disk).await
         })
     }
     /// `link(2)` within this directory: ext2/ext4 `ext4_link` adds a dirent
@@ -2143,11 +2294,13 @@ impl<B: BlockDevice + 'static> DirOps for Ext2Node<B> {
             let _old_mutation = narf_filesystem::begin_path_mutation(self, &[old_name]);
             let _new_mutation = narf_filesystem::begin_path_mutation(new_dir, &[new_name]);
             let old_parent = self.state.lock().inode_no;
+            let new_node = self.volume.iget(new_parent).await?;
+            let (old_disk, new_disk) = self.prepare_rename(old_name, &new_node, new_name).await?;
             if flags & RENAME_NOREPLACE != 0 {
                 let new_parent_inode = self.volume.read_inode(new_parent).await?;
                 if self
                     .volume
-                    .dir_lookup(new_parent, &new_parent_inode, new_name.as_bytes())
+                    .dir_lookup(new_parent, &new_parent_inode, &new_disk)
                     .await
                     .is_ok()
                 {
@@ -2155,12 +2308,7 @@ impl<B: BlockDevice + 'static> DirOps for Ext2Node<B> {
                 }
             }
             self.volume
-                .dir_rename(
-                    old_parent,
-                    old_name.as_bytes(),
-                    new_parent,
-                    new_name.as_bytes(),
-                )
+                .dir_rename(old_parent, &old_disk, new_parent, &new_disk)
                 .await
         })
     }
@@ -2169,20 +2317,17 @@ impl<B: BlockDevice + 'static> DirOps for Ext2Node<B> {
         Box::pin(async move {
             let _path_mutation = narf_filesystem::begin_path_mutation(self, &[name]);
             let parent_ino = self.state.lock().inode_no;
-            self.volume.dir_rmdir(parent_ino, name.as_bytes()).await
+            let (disk, _, _) = self.find_entry(name).await?;
+            self.volume.dir_rmdir(parent_ino, &disk).await
         })
     }
     fn rename<'a>(&'a self, old_name: &'a str, new_name: &'a str) -> FsFuture<'a, ()> {
         Box::pin(async move {
             let _path_mutation = narf_filesystem::begin_path_mutation(self, &[old_name, new_name]);
             let parent_ino = self.state.lock().inode_no;
+            let (old_disk, new_disk) = self.prepare_rename(old_name, self, new_name).await?;
             self.volume
-                .dir_rename(
-                    parent_ino,
-                    old_name.as_bytes(),
-                    parent_ino,
-                    new_name.as_bytes(),
-                )
+                .dir_rename(parent_ino, &old_disk, parent_ino, &new_disk)
                 .await
         })
     }
@@ -2190,9 +2335,10 @@ impl<B: BlockDevice + 'static> DirOps for Ext2Node<B> {
         Box::pin(async move {
             let _path_mutation = narf_filesystem::begin_path_mutation(self, &[name]);
             let parent_ino = self.state.lock().inode_no;
+            let (disk, ctx) = self.new_entry(name, true).await?;
             let new_ino = self
                 .volume
-                .dir_create_symlink(parent_ino, name.as_bytes(), target.as_bytes())
+                .dir_create_symlink_crypt(parent_ino, &disk, target.as_bytes(), ctx.as_deref())
                 .await?;
             Ok(self.volume.iget(new_ino).await? as Arc<dyn FileOps>)
         })

@@ -2750,6 +2750,8 @@ impl Arch {
                         "virtio-sound-pci,audiodev=snd0,disable-legacy=on,disable-modern=off"
                             .into(),
                     ]);
+                    // Last, so the devices above keep their slots.
+                    args.extend(virtio_crypto_qemu_args(Arch::X86_64.qemu_bin()));
                 }
 
                 // Optional kernel cmdline (multiboot2 `-append`). Used to
@@ -2960,6 +2962,8 @@ impl Arch {
                         "virtio-sound-pci,audiodev=snd0,disable-legacy=on,disable-modern=off"
                             .into(),
                     ]);
+                    // Last, so the devices above keep their slots.
+                    args.extend(virtio_crypto_qemu_args(Arch::Aarch64.qemu_bin()));
                 }
 
                 // The kernel command line reaches aarch64 through the DEVICE
@@ -3699,6 +3703,76 @@ fn idle_bridge_fixture_qemu_args(qemu: &str) -> Vec<String> {
         "-device".into(),
         "edu,bus=narf_idle_rp".into(),
     ]
+}
+
+/// Kernel-test fixture: a virtio-crypto device on QEMU's builtin
+/// cryptodev backend, for the `drivers/virtio/crypto` smokes (probe,
+/// sessions, the registered algorithms' self-tests and fuzzing against
+/// the generic code). The builtin backend implements the CIPHER service
+/// (AES-CBC advertised) and, when QEMU links a crypto library with raw
+/// RSA, AKCIPHER. Added to kernel-test runs and to any run with
+/// `XTASK_QEMU_VIRTIO_CRYPTO=1`; `XTASK_QEMU_NO_VIRTIO_CRYPTO=1` drops it
+/// (the smokes then skip). Omitted on QEMU builds without the model.
+fn virtio_crypto_qemu_args(qemu: &str) -> Vec<String> {
+    virtio_crypto_qemu_args_from(
+        KERNEL_TEST_DISK.load(std::sync::atomic::Ordering::Relaxed),
+        std::env::var_os("XTASK_QEMU_VIRTIO_CRYPTO").is_some_and(|v| v == "1"),
+        std::env::var_os("XTASK_QEMU_NO_VIRTIO_CRYPTO").is_some(),
+        || qemu_supports_device(qemu, "\"virtio-crypto-pci\""),
+    )
+}
+
+fn virtio_crypto_qemu_args_from(
+    kernel_test: bool,
+    opt_in: bool,
+    opt_out: bool,
+    supported: impl FnOnce() -> bool,
+) -> Vec<String> {
+    if opt_out || !(kernel_test || opt_in) || !supported() {
+        return Vec::new();
+    }
+    vec![
+        "-object".into(),
+        "cryptodev-backend-builtin,id=cryptodev0".into(),
+        "-device".into(),
+        "virtio-crypto-pci,cryptodev=cryptodev0,disable-legacy=on,disable-modern=off".into(),
+    ]
+}
+
+#[cfg(test)]
+mod virtio_crypto_fixture_tests {
+    use super::virtio_crypto_qemu_args_from;
+
+    #[test]
+    fn kernel_tests_get_the_device() {
+        let a = virtio_crypto_qemu_args_from(true, false, false, || true);
+        assert_eq!(
+            a,
+            [
+                "-object",
+                "cryptodev-backend-builtin,id=cryptodev0",
+                "-device",
+                "virtio-crypto-pci,cryptodev=cryptodev0,disable-legacy=on,disable-modern=off",
+            ]
+        );
+    }
+
+    #[test]
+    fn other_runs_only_on_request() {
+        assert!(virtio_crypto_qemu_args_from(false, false, false, || true).is_empty());
+        assert_eq!(
+            virtio_crypto_qemu_args_from(false, true, false, || true).len(),
+            4
+        );
+    }
+
+    #[test]
+    fn opt_out_and_missing_model_drop_it() {
+        assert!(virtio_crypto_qemu_args_from(true, true, true, || true).is_empty());
+        assert!(virtio_crypto_qemu_args_from(true, false, false, || false).is_empty());
+        // The QEMU probe is not run when the device is not wanted.
+        assert!(virtio_crypto_qemu_args_from(false, false, false, || panic!()).is_empty());
+    }
 }
 
 fn second_nvme_qemu_args() -> Vec<String> {
@@ -4455,6 +4529,18 @@ pub(crate) struct BuildModuleArgs {
     /// in the fixed NARF module trailer.
     #[arg(long, requires = "signature")]
     public_key: Option<PathBuf>,
+
+    /// Detached ML-DSA-65 signature (3309 raw bytes, FIPS 204 pure
+    /// ML-DSA) over the exact module bytes written before the trailer,
+    /// with the context string `narf-module-v2`. Alone or together with
+    /// `--signature` (dual signature).
+    #[arg(long, requires = "mldsa_public_key")]
+    mldsa_signature: Option<PathBuf>,
+
+    /// ML-DSA-65 public key: 1952 raw bytes, or the DER
+    /// SubjectPublicKeyInfo `openssl pkey -pubout -outform DER` writes.
+    #[arg(long, requires = "mldsa_signature")]
+    mldsa_public_key: Option<PathBuf>,
 }
 
 #[derive(clap::Args)]
@@ -4463,11 +4549,23 @@ pub(crate) struct AttachModuleSignatureArgs {
     #[arg(long)]
     module: PathBuf,
     /// Detached Ed25519 signature (64 raw bytes) over BLAKE3(module bytes).
-    #[arg(long)]
-    signature: PathBuf,
+    #[arg(
+        long,
+        requires = "public_key",
+        required_unless_present = "mldsa_signature"
+    )]
+    signature: Option<PathBuf>,
     /// Ed25519 public key (32 raw bytes).
-    #[arg(long)]
-    public_key: PathBuf,
+    #[arg(long, requires = "signature")]
+    public_key: Option<PathBuf>,
+    /// Detached ML-DSA-65 signature (3309 raw bytes) over the module bytes
+    /// with the context string `narf-module-v2`. With `--signature` too,
+    /// the trailer carries both (dual signature).
+    #[arg(long, requires = "mldsa_public_key")]
+    mldsa_signature: Option<PathBuf>,
+    /// ML-DSA-65 public key: 1952 raw bytes or a DER SubjectPublicKeyInfo.
+    #[arg(long, requires = "mldsa_signature")]
+    mldsa_public_key: Option<PathBuf>,
 }
 
 /// Overwrite the `kernel_abi=0x........` value inside a `.ko`'s `.modinfo`.
@@ -4545,9 +4643,23 @@ fn stamp_kernel_abi(ko: &Path, value: u32) -> Result<()> {
     Ok(())
 }
 
+// Module signature trailers: the host half of `modules/src/sign.rs`.
 const MODULE_TRAILER_MAGIC: &[u8; 4] = b"NRFM";
 const MODULE_TRAILER_VERSION: u16 = 1;
 const MODULE_TRAILER_ALG_ED25519_BLAKE3: u16 = 1;
+const MODULE_TRAILER_VERSION_2: u16 = 2;
+const MODULE_TRAILER_ALG_MLDSA65: u16 = 2;
+const MODULE_TRAILER_ALG_ED25519_MLDSA65: u16 = 3;
+/// FIPS 204 context string of module ML-DSA signatures.
+const MODULE_MLDSA_CONTEXT: &[u8] = b"narf-module-v2";
+const MLDSA65_PUBLIC_KEY_LEN: usize = 1952;
+const MLDSA65_SIGNATURE_LEN: usize = 3309;
+/// DER SubjectPublicKeyInfo header of an ML-DSA-65 key (RFC 9881:
+/// id-ml-dsa-65, 2.16.840.1.101.3.4.3.18, absent parameters).
+const MLDSA65_SPKI_PREFIX: [u8; 22] = [
+    0x30, 0x82, 0x07, 0xb2, 0x30, 0x0b, 0x06, 0x09, 0x60, 0x86, 0x48, 0x01, 0x65, 0x03, 0x04, 0x03,
+    0x12, 0x03, 0x82, 0x07, 0xa1, 0x00,
+];
 const MODULE_COMPRESSION_MAGIC: &[u8; 8] = b"NRFCMOD\0";
 const MODULE_COMPRESSION_VERSION: u16 = 1;
 const MODULE_COMPRESSION_LZ4: u16 = 1;
@@ -4717,12 +4829,11 @@ fn compress_module(ko: &Path) -> Result<()> {
     Ok(())
 }
 
-fn attach_module_signature(
-    payload: &mut Vec<u8>,
+fn verify_ed25519_module(
+    payload: &[u8],
     signature: &[u8; 64],
     public_key: &[u8; 32],
 ) -> Result<()> {
-    use sha2::Digest;
     let digest = blake3::hash(payload);
     let key = ed25519_dalek::VerifyingKey::from_bytes(public_key)
         .map_err(|_| anyhow!("invalid Ed25519 public key"))?;
@@ -4730,29 +4841,175 @@ fn attach_module_signature(
         digest.as_bytes(),
         &ed25519_dalek::Signature::from_bytes(signature),
     )
-    .map_err(|_| anyhow!("detached module signature does not match payload and public key"))?;
+    .map_err(|_| anyhow!("detached module signature does not match payload and public key"))
+}
+
+fn verify_mldsa65_module(payload: &[u8], signature: &[u8], public_key: &[u8]) -> Result<()> {
+    if public_key.len() != MLDSA65_PUBLIC_KEY_LEN {
+        bail!(
+            "ML-DSA-65 public key must be {MLDSA65_PUBLIC_KEY_LEN} bytes, got {}",
+            public_key.len()
+        );
+    }
+    if signature.len() != MLDSA65_SIGNATURE_LEN {
+        bail!(
+            "ML-DSA-65 signature must be {MLDSA65_SIGNATURE_LEN} bytes, got {}",
+            signature.len()
+        );
+    }
+    narf_crypto::mldsa::verify(
+        narf_crypto::mldsa::ParamSet::MlDsa65,
+        public_key,
+        payload,
+        MODULE_MLDSA_CONTEXT,
+        signature,
+    )
+    .map_err(|_| {
+        anyhow!(
+            "detached ML-DSA-65 module signature does not match payload and public key \
+             (signed with context string `narf-module-v2`?)"
+        )
+    })
+}
+
+/// Append the trailer for the signatures given — version 1 for Ed25519
+/// alone, version 2 when an ML-DSA-65 signature is present — after
+/// checking every one of them against the payload.
+fn attach_module_signatures(
+    payload: &mut Vec<u8>,
+    ed25519: Option<(&[u8; 64], &[u8; 32])>,
+    mldsa65: Option<(&[u8], &[u8])>,
+) -> Result<()> {
+    use sha2::Digest;
+    if let Some((signature, public_key)) = ed25519 {
+        verify_ed25519_module(payload, signature, public_key)?;
+    }
+    if let Some((signature, public_key)) = mldsa65 {
+        verify_mldsa65_module(payload, signature, public_key)?;
+    }
+    let start = payload.len();
+    if let Some((signature, public_key)) = ed25519 {
+        payload.extend_from_slice(signature);
+        payload.extend_from_slice(&sha2::Sha256::digest(public_key));
+    }
+    let Some((signature, public_key)) = mldsa65 else {
+        if ed25519.is_none() {
+            bail!("no module signature to attach");
+        }
+        payload.extend_from_slice(&MODULE_TRAILER_VERSION.to_le_bytes());
+        payload.extend_from_slice(&MODULE_TRAILER_ALG_ED25519_BLAKE3.to_le_bytes());
+        payload.extend_from_slice(MODULE_TRAILER_MAGIC);
+        return Ok(());
+    };
     payload.extend_from_slice(signature);
     payload.extend_from_slice(&sha2::Sha256::digest(public_key));
-    payload.extend_from_slice(&MODULE_TRAILER_VERSION.to_le_bytes());
-    payload.extend_from_slice(&MODULE_TRAILER_ALG_ED25519_BLAKE3.to_le_bytes());
+    let alg = if ed25519.is_some() {
+        MODULE_TRAILER_ALG_ED25519_MLDSA65
+    } else {
+        MODULE_TRAILER_ALG_MLDSA65
+    };
+    let trailer_len = (payload.len() - start + 4 + 2 + 2 + 4) as u32;
+    payload.extend_from_slice(&trailer_len.to_le_bytes());
+    payload.extend_from_slice(&MODULE_TRAILER_VERSION_2.to_le_bytes());
+    payload.extend_from_slice(&alg.to_le_bytes());
     payload.extend_from_slice(MODULE_TRAILER_MAGIC);
     Ok(())
 }
 
-fn sign_module(ko: &Path, signature: &Path, public_key: &Path) -> Result<()> {
-    let signature_bytes = std::fs::read(signature)
-        .with_context(|| format!("read module signature {}", signature.display()))?;
-    let public_key_bytes = std::fs::read(public_key)
-        .with_context(|| format!("read module public key {}", public_key.display()))?;
-    let signature: [u8; 64] = signature_bytes.try_into().map_err(|bytes: Vec<u8>| {
-        anyhow!("module signature must be 64 raw bytes, got {}", bytes.len())
-    })?;
-    let public_key: [u8; 32] = public_key_bytes.try_into().map_err(|bytes: Vec<u8>| {
-        anyhow!(
-            "module public key must be 32 raw bytes, got {}",
-            bytes.len()
-        )
-    })?;
+/// An ML-DSA-65 public key file: raw, or a DER SubjectPublicKeyInfo.
+fn read_mldsa65_public_key(path: &Path) -> Result<Vec<u8>> {
+    let bytes = std::fs::read(path)
+        .with_context(|| format!("read module ML-DSA public key {}", path.display()))?;
+    if bytes.len() == MLDSA65_PUBLIC_KEY_LEN {
+        return Ok(bytes);
+    }
+    if let Some(raw) = bytes.strip_prefix(&MLDSA65_SPKI_PREFIX[..]) {
+        if raw.len() == MLDSA65_PUBLIC_KEY_LEN {
+            return Ok(raw.to_vec());
+        }
+    }
+    bail!(
+        "module ML-DSA public key {} must be {MLDSA65_PUBLIC_KEY_LEN} raw bytes or an \
+         ML-DSA-65 DER SubjectPublicKeyInfo, got {} bytes",
+        path.display(),
+        bytes.len()
+    )
+}
+
+/// Signature files for [`sign_module`]: Ed25519, ML-DSA-65, or both.
+#[derive(Default)]
+struct ModuleSignatureFiles<'a> {
+    /// Ed25519 signature and public key.
+    ed25519: Option<(&'a Path, &'a Path)>,
+    /// ML-DSA-65 signature and public key.
+    mldsa65: Option<(&'a Path, &'a Path)>,
+}
+
+impl<'a> ModuleSignatureFiles<'a> {
+    fn new(
+        signature: Option<&'a PathBuf>,
+        public_key: Option<&'a PathBuf>,
+        mldsa_signature: Option<&'a PathBuf>,
+        mldsa_public_key: Option<&'a PathBuf>,
+    ) -> Result<Self> {
+        let pair = |sig: Option<&'a PathBuf>, key: Option<&'a PathBuf>, what: &str| match (sig, key)
+        {
+            (Some(sig), Some(key)) => Ok(Some((sig.as_path(), key.as_path()))),
+            (None, None) => Ok(None),
+            _ => Err(anyhow!(
+                "{what} signature and public key must be supplied together"
+            )),
+        };
+        Ok(Self {
+            ed25519: pair(signature, public_key, "Ed25519")?,
+            mldsa65: pair(mldsa_signature, mldsa_public_key, "ML-DSA-65")?,
+        })
+    }
+
+    fn is_empty(&self) -> bool {
+        self.ed25519.is_none() && self.mldsa65.is_none()
+    }
+
+    fn describe(&self) -> &'static str {
+        match (self.ed25519.is_some(), self.mldsa65.is_some()) {
+            (true, true) => "Ed25519 + ML-DSA-65",
+            (false, true) => "ML-DSA-65",
+            _ => "Ed25519",
+        }
+    }
+}
+
+fn sign_module(ko: &Path, files: &ModuleSignatureFiles<'_>) -> Result<()> {
+    if files.is_empty() {
+        bail!("no module signature given");
+    }
+    let ed25519 = match files.ed25519 {
+        Some((signature, public_key)) => {
+            let signature_bytes = std::fs::read(signature)
+                .with_context(|| format!("read module signature {}", signature.display()))?;
+            let public_key_bytes = std::fs::read(public_key)
+                .with_context(|| format!("read module public key {}", public_key.display()))?;
+            let signature: [u8; 64] = signature_bytes.try_into().map_err(|bytes: Vec<u8>| {
+                anyhow!("module signature must be 64 raw bytes, got {}", bytes.len())
+            })?;
+            let public_key: [u8; 32] = public_key_bytes.try_into().map_err(|bytes: Vec<u8>| {
+                anyhow!(
+                    "module public key must be 32 raw bytes, got {}",
+                    bytes.len()
+                )
+            })?;
+            Some((signature, public_key))
+        }
+        None => None,
+    };
+    let mldsa65 = match files.mldsa65 {
+        Some((signature, public_key)) => {
+            let signature_bytes = std::fs::read(signature)
+                .with_context(|| format!("read module ML-DSA signature {}", signature.display()))?;
+            Some((signature_bytes, read_mldsa65_public_key(public_key)?))
+        }
+        None => None,
+    };
     let mut image = std::fs::read(ko).with_context(|| format!("read {}", ko.display()))?;
     if image.ends_with(MODULE_TRAILER_MAGIC) {
         bail!(
@@ -4760,7 +5017,11 @@ fn sign_module(ko: &Path, signature: &Path, public_key: &Path) -> Result<()> {
             ko.display()
         );
     }
-    attach_module_signature(&mut image, &signature, &public_key)?;
+    attach_module_signatures(
+        &mut image,
+        ed25519.as_ref().map(|(s, k)| (s, k)),
+        mldsa65.as_ref().map(|(s, k)| (&s[..], &k[..])),
+    )?;
     std::fs::write(ko, image).with_context(|| format!("write signed {}", ko.display()))?;
     Ok(())
 }
@@ -4825,7 +5086,7 @@ mod module_signature_tests {
         let public = key.verifying_key().to_bytes();
         let mut image = b"module payload".to_vec();
         let signature = key.sign(blake3::hash(&image).as_bytes()).to_bytes();
-        attach_module_signature(&mut image, &signature, &public).unwrap();
+        attach_module_signatures(&mut image, Some((&signature, &public)), None).unwrap();
 
         let trailer = &image[b"module payload".len()..];
         assert_eq!(trailer.len(), 104);
@@ -4833,7 +5094,223 @@ mod module_signature_tests {
         assert_eq!(&trailer[100..], MODULE_TRAILER_MAGIC);
 
         let mut changed = b"changed payload".to_vec();
-        assert!(attach_module_signature(&mut changed, &signature, &public).is_err());
+        assert!(attach_module_signatures(&mut changed, Some((&signature, &public)), None).is_err());
+    }
+
+    /// The ML-DSA-65 test key: FIPS 204 KeyGen from the seed `00..1f`.
+    fn mldsa_seed() -> [u8; 32] {
+        std::array::from_fn(|i| i as u8)
+    }
+
+    fn mldsa_pk() -> Vec<u8> {
+        narf_crypto::mldsa::public_key(narf_crypto::mldsa::ParamSet::MlDsa65, &mldsa_seed())
+            .unwrap()
+    }
+
+    fn mldsa_sign(payload: &[u8], ctx: &[u8]) -> Vec<u8> {
+        narf_crypto::mldsa::sign(
+            narf_crypto::mldsa::ParamSet::MlDsa65,
+            &mldsa_seed(),
+            payload,
+            ctx,
+            &narf_crypto::mldsa::DETERMINISTIC,
+        )
+        .unwrap()
+    }
+
+    fn sha3_hex(bytes: &[u8]) -> String {
+        narf_crypto::sha3::sha3_256(bytes)
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect()
+    }
+
+    /// The deterministic module signature agrees with OpenSSL 3.5
+    /// (`openssl pkeyutl -sign -rawin -pkeyopt deterministic:1
+    /// -pkeyopt context-string:narf-module-v2` over "abc" with the key
+    /// from `-pkeyopt hexseed:000102…1f`), pinned by SHA3-256; the
+    /// kernel smoke `modules/sign` pins the same values.
+    #[test]
+    fn mldsa65_module_signature_matches_openssl() {
+        let pk = mldsa_pk();
+        assert_eq!(
+            sha3_hex(&pk),
+            "1800725067e388d837d911fe4f66101cc1961b1bb755030dc574272cfb00013f"
+        );
+        let sig = mldsa_sign(b"abc", MODULE_MLDSA_CONTEXT);
+        assert_eq!(
+            sha3_hex(&sig),
+            "ab81d228a530931b4610e66985e818cdab578b0dc4e0ee3cac33ca5e90e04ea0"
+        );
+    }
+
+    fn v2_tail(trailer: &[u8]) -> (u32, u16, u16) {
+        let n = trailer.len();
+        (
+            u32::from_le_bytes(trailer[n - 12..n - 8].try_into().unwrap()),
+            u16::from_le_bytes(trailer[n - 8..n - 6].try_into().unwrap()),
+            u16::from_le_bytes(trailer[n - 6..n - 4].try_into().unwrap()),
+        )
+    }
+
+    #[test]
+    fn mldsa65_trailer_layout_and_verification() {
+        use sha2::Digest;
+        let pk = mldsa_pk();
+        let payload = b"module payload".to_vec();
+        let sig = mldsa_sign(&payload, MODULE_MLDSA_CONTEXT);
+        let mut image = payload.clone();
+        attach_module_signatures(&mut image, None, Some((&sig, &pk))).unwrap();
+
+        let trailer = &image[payload.len()..];
+        assert_eq!(trailer.len(), MLDSA65_SIGNATURE_LEN + 32 + 12);
+        assert_eq!(&trailer[..MLDSA65_SIGNATURE_LEN], &sig[..]);
+        assert_eq!(
+            &trailer[MLDSA65_SIGNATURE_LEN..MLDSA65_SIGNATURE_LEN + 32],
+            &sha2::Sha256::digest(&pk)[..]
+        );
+        assert_eq!(
+            v2_tail(trailer),
+            (
+                trailer.len() as u32,
+                MODULE_TRAILER_VERSION_2,
+                MODULE_TRAILER_ALG_MLDSA65
+            )
+        );
+        assert!(trailer.ends_with(MODULE_TRAILER_MAGIC));
+
+        // Another payload, another context, a short signature, a
+        // wrong-length key: refused before anything is appended.
+        let mut other = b"changed payload".to_vec();
+        assert!(attach_module_signatures(&mut other, None, Some((&sig, &pk))).is_err());
+        assert_eq!(other, b"changed payload");
+        let no_ctx = mldsa_sign(&payload, b"");
+        let mut image = payload.clone();
+        assert!(attach_module_signatures(&mut image, None, Some((&no_ctx, &pk))).is_err());
+        assert!(attach_module_signatures(&mut image, None, Some((&sig[1..], &pk))).is_err());
+        assert!(attach_module_signatures(&mut image, None, Some((&sig, &pk[1..]))).is_err());
+        assert!(attach_module_signatures(&mut image, None, None).is_err());
+        assert_eq!(image, payload);
+    }
+
+    #[test]
+    fn dual_trailer_layout_and_verification() {
+        let key = ed25519_dalek::SigningKey::from_bytes(&[0x53; 32]);
+        let public = key.verifying_key().to_bytes();
+        let payload = b"module payload".to_vec();
+        let ed = key.sign(blake3::hash(&payload).as_bytes()).to_bytes();
+        let pk = mldsa_pk();
+        let sig = mldsa_sign(&payload, MODULE_MLDSA_CONTEXT);
+        let mut image = payload.clone();
+        attach_module_signatures(&mut image, Some((&ed, &public)), Some((&sig, &pk))).unwrap();
+
+        let trailer = &image[payload.len()..];
+        assert_eq!(trailer.len(), 64 + 32 + MLDSA65_SIGNATURE_LEN + 32 + 12);
+        assert_eq!(&trailer[..64], &ed);
+        assert_eq!(&trailer[96..96 + MLDSA65_SIGNATURE_LEN], &sig[..]);
+        assert_eq!(
+            v2_tail(trailer),
+            (
+                trailer.len() as u32,
+                MODULE_TRAILER_VERSION_2,
+                MODULE_TRAILER_ALG_ED25519_MLDSA65
+            )
+        );
+
+        // Either signature wrong fails the whole attach.
+        let mut bad_ed = ed;
+        bad_ed[0] ^= 1;
+        let mut image = payload.clone();
+        assert!(
+            attach_module_signatures(&mut image, Some((&bad_ed, &public)), Some((&sig, &pk)))
+                .is_err()
+        );
+        let mut bad_pq = sig.clone();
+        bad_pq[10] ^= 1;
+        assert!(
+            attach_module_signatures(&mut image, Some((&ed, &public)), Some((&bad_pq, &pk)))
+                .is_err()
+        );
+        assert_eq!(image, payload);
+    }
+
+    #[test]
+    fn sign_module_reads_files_and_refuses_double_signing() {
+        let dir = std::env::temp_dir().join(format!(
+            "narf-module-mldsa-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let ko = dir.join("m.ko");
+        let payload = b"\x7fELF module bytes".to_vec();
+        std::fs::write(&ko, &payload).unwrap();
+        let pk = mldsa_pk();
+        let sig_path = dir.join("m.ko.mldsa");
+        std::fs::write(&sig_path, mldsa_sign(&payload, MODULE_MLDSA_CONTEXT)).unwrap();
+        // The public key as OpenSSL writes it: DER SubjectPublicKeyInfo.
+        let pk_path = dir.join("pk.der");
+        let mut der = MLDSA65_SPKI_PREFIX.to_vec();
+        der.extend_from_slice(&pk);
+        std::fs::write(&pk_path, &der).unwrap();
+        assert_eq!(read_mldsa65_public_key(&pk_path).unwrap(), pk);
+        let bad_path = dir.join("bad.der");
+        std::fs::write(&bad_path, &der[1..]).unwrap();
+        assert!(read_mldsa65_public_key(&bad_path).is_err());
+
+        let files = ModuleSignatureFiles {
+            ed25519: None,
+            mldsa65: Some((&sig_path, &pk_path)),
+        };
+        assert_eq!(files.describe(), "ML-DSA-65");
+        sign_module(&ko, &files).unwrap();
+        let signed = std::fs::read(&ko).unwrap();
+        assert_eq!(
+            signed.len(),
+            payload.len() + MLDSA65_SIGNATURE_LEN + 32 + 12
+        );
+        assert!(sign_module(&ko, &files).is_err(), "signed twice");
+        assert!(sign_module(&ko, &ModuleSignatureFiles::default()).is_err());
+        let half = PathBuf::from("x");
+        assert!(ModuleSignatureFiles::new(None, None, Some(&half), None).is_err());
+        assert!(ModuleSignatureFiles::new(Some(&half), None, None, None).is_err());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn attach_module_signature_cli_accepts_each_form() {
+        use clap::Parser;
+        #[derive(clap::Parser)]
+        struct Cli {
+            #[command(flatten)]
+            args: AttachModuleSignatureArgs,
+        }
+        let ed = [
+            "x",
+            "--module",
+            "m",
+            "--signature",
+            "s",
+            "--public-key",
+            "k",
+        ];
+        let pq = [
+            "x",
+            "--module",
+            "m",
+            "--mldsa-signature",
+            "s",
+            "--mldsa-public-key",
+            "k",
+        ];
+        assert!(Cli::try_parse_from(ed).is_ok());
+        assert!(Cli::try_parse_from(pq).is_ok());
+        assert!(Cli::try_parse_from(ed.iter().chain(&pq[3..])).is_ok());
+        assert!(Cli::try_parse_from(["x", "--module", "m"]).is_err());
+        assert!(Cli::try_parse_from(["x", "--module", "m", "--mldsa-signature", "s"]).is_err());
     }
 
     #[test]
@@ -5330,9 +5807,18 @@ fn build_module(args: &BuildModuleArgs, root: &Path) -> Result<PathBuf> {
         println!("cargo narf build build-module: wrapped module in bounded LZ4 envelope");
     }
 
-    if let (Some(signature), Some(public_key)) = (&args.signature, &args.public_key) {
-        sign_module(&out, signature, public_key)?;
-        println!("cargo narf build build-module: attached verified Ed25519 signature");
+    let signatures = ModuleSignatureFiles::new(
+        args.signature.as_ref(),
+        args.public_key.as_ref(),
+        args.mldsa_signature.as_ref(),
+        args.mldsa_public_key.as_ref(),
+    )?;
+    if !signatures.is_empty() {
+        sign_module(&out, &signatures)?;
+        println!(
+            "cargo narf build build-module: attached verified {} signature",
+            signatures.describe()
+        );
     }
 
     let size = std::fs::metadata(&out).map(|m| m.len()).unwrap_or(0);
@@ -5691,6 +6177,8 @@ fn build_module_fixture_inner(
         compress,
         signature: None,
         public_key: None,
+        mldsa_signature: None,
+        mldsa_public_key: None,
     };
     let ko = build_module(&ko_args, root)?;
     Ok(std::fs::read(&ko)?)
@@ -6731,6 +7219,8 @@ fn build_module_args_for_component(
         compress: component.compress,
         signature: component.signature.clone(),
         public_key: component.public_key.clone(),
+        mldsa_signature: None,
+        mldsa_public_key: None,
     }
 }
 
@@ -7884,6 +8374,8 @@ fn run_boot(
                 compress,
                 signature: None,
                 public_key: None,
+                mldsa_signature: None,
+                mldsa_public_key: None,
             };
             build_module(&ko_args, &root).and_then(|ko| Ok(std::fs::read(&ko)?))
         };
@@ -7911,6 +8403,8 @@ fn run_boot(
             compress: false,
             signature: None,
             public_key: None,
+            mldsa_signature: None,
+            mldsa_public_key: None,
         };
         match build_module(&rt_smoke, &root).and_then(|ko| Ok(std::fs::read(&ko)?)) {
             Ok(bytes) => fixtures.push(("lib/modules/narf_module_rt_smoke.ko".into(), bytes)),
@@ -16912,6 +17406,8 @@ fn image_cmd(args: &BuildArgs) -> Result<()> {
             compress: false,
             signature: None,
             public_key: None,
+            mldsa_signature: None,
+            mldsa_public_key: None,
         };
         match build_module(&ko_args, &root) {
             Ok(path) => match std::fs::read(&path) {
@@ -18696,9 +19192,16 @@ fn run_flat(cmd: Cmd) -> Result<()> {
             Ok(())
         }
         Cmd::AttachModuleSignature(args) => {
-            sign_module(&args.module, &args.signature, &args.public_key)?;
+            let signatures = ModuleSignatureFiles::new(
+                args.signature.as_ref(),
+                args.public_key.as_ref(),
+                args.mldsa_signature.as_ref(),
+                args.mldsa_public_key.as_ref(),
+            )?;
+            sign_module(&args.module, &signatures)?;
             println!(
-                "cargo narf build attach-module-signature: attached verified Ed25519 trailer to {}",
+                "cargo narf build attach-module-signature: attached verified {} trailer to {}",
+                signatures.describe(),
                 args.module.display()
             );
             Ok(())

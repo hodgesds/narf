@@ -4,7 +4,8 @@
 // crypto/sha512_generic.c, crypto/ecb.c, crypto/cbc.c, crypto/ctr.c,
 // crypto/xts.c, crypto/gcm.c, crypto/chacha20poly1305.c, crypto/cmac.c,
 // crypto/hmac.c, crypto/xctr.c, crypto/cts.c, crypto/hctr2.c,
-// crypto/essiv.c, crypto/ccm.c, crypto/xcbc.c, crypto/aes.c.
+// crypto/essiv.c, crypto/ccm.c, crypto/xcbc.c, crypto/aes.c,
+// crypto/des_generic.c.
 //   https://github.com/torvalds/linux/tree/v7.4-rc5/crypto
 // Linux kernel credits: see LICENSES.md.
 
@@ -17,6 +18,10 @@
 //! block function: ECB, CBC, CTR with Linux's full 128-bit
 //! big-endian counter, XCTR, CTS-CBC, ESSIV, HCTR2, GCM and its
 //! RFC 4106/4543 forms, CCM and RFC 4309, CMAC, XCBC and CBC-MAC.
+//! The in-tree TDEA ([`crate::des`]) backs `ecb(des3_ede)` and
+//! `cbc(des3_ede)`. NARF has no single-block `cipher` type, so the
+//! `des3_ede` primitive itself is [`crate::des::Des3Ede`], reached
+//! through those two modes, as `aes` is reached through its modes.
 //!
 //! These are the references every CPU and offload implementation is
 //! fuzzed against ([`super::testmgr::fuzz`]), so none of them may
@@ -77,7 +82,7 @@ struct Sha1;
 
 impl HashImpl for Sha1 {
     fn digest(&self, _key: &[u8], data: Vec<u8>) -> CryptoFuture {
-        ready(Ok(crate::pbkdf2_sha1::sha1(&data).to_vec()))
+        ready(Ok(crate::pbkdf2_sha1::sha1_portable(&data).to_vec()))
     }
 }
 
@@ -397,6 +402,59 @@ fn xts(key: &[u8], iv: &[u8], mut data: Vec<u8>, dir: Dir) -> Result<Vec<u8>, Cr
 impl SkcipherImpl for XtsAes {
     fn crypt(&self, key: &[u8], iv: &[u8], data: Vec<u8>, dir: Dir) -> CryptoFuture {
         ready(xts(key, iv, data, dir))
+    }
+}
+
+/// `ecb(des3_ede)` / `cbc(des3_ede)` (Linux `des3_ede-generic` under
+/// the `ecb` and `cbc` templates): 24-byte `K1 ‖ K2 ‖ K3` keys, 8-byte
+/// blocks.
+struct Des3Mode {
+    cbc: bool,
+}
+
+fn des3_mode(
+    cbc: bool,
+    key: &[u8],
+    iv: &[u8],
+    mut data: Vec<u8>,
+    dir: Dir,
+) -> Result<Vec<u8>, CryptoError> {
+    use crate::des::{Des3Ede, BLOCK_LEN};
+    let key: &[u8; 24] = key.try_into().map_err(|_| CryptoError::BadKey)?;
+    if data.len() % BLOCK_LEN != 0 {
+        return Err(CryptoError::BadLength);
+    }
+    let c = Des3Ede::new(key);
+    let mut chain = [0u8; BLOCK_LEN];
+    if cbc {
+        chain.copy_from_slice(iv.get(..BLOCK_LEN).ok_or(CryptoError::BadIv)?);
+    }
+    for b in data.chunks_exact_mut(BLOCK_LEN) {
+        let mut blk = [0u8; BLOCK_LEN];
+        blk.copy_from_slice(b);
+        match (cbc, dir) {
+            (false, Dir::Encrypt) => c.encrypt_block(&mut blk),
+            (false, Dir::Decrypt) => c.decrypt_block(&mut blk),
+            (true, Dir::Encrypt) => {
+                blk.iter_mut().zip(chain.iter()).for_each(|(x, k)| *x ^= k);
+                c.encrypt_block(&mut blk);
+                chain = blk;
+            }
+            (true, Dir::Decrypt) => {
+                let saved = blk;
+                c.decrypt_block(&mut blk);
+                blk.iter_mut().zip(chain.iter()).for_each(|(x, k)| *x ^= k);
+                chain = saved;
+            }
+        }
+        b.copy_from_slice(&blk);
+    }
+    Ok(data)
+}
+
+impl SkcipherImpl for Des3Mode {
+    fn crypt(&self, key: &[u8], iv: &[u8], data: Vec<u8>, dir: Dir) -> CryptoFuture {
+        ready(des3_mode(self.cbc, key, iv, data, dir))
     }
 }
 
@@ -966,7 +1024,7 @@ impl AeadImpl for CcmAes {
 }
 
 /// `rfc7539(chacha20,poly1305)`: 256-bit key, 96-bit nonce, 16-byte
-/// tag (RFC 8439 §2.8), over the in-tree implementation.
+/// tag (RFC 8439 §2.8), over the in-tree implementation's portable path.
 struct ChaChaPoly;
 
 impl AeadImpl for ChaChaPoly {
@@ -988,7 +1046,7 @@ impl AeadImpl for ChaChaPoly {
             let n: &[u8; 12] = nonce.try_into().map_err(|_| CryptoError::BadIv)?;
             match dir {
                 Dir::Encrypt => {
-                    let tag = crate::aead::chacha20_poly1305_seal(k, n, &aad, &mut data);
+                    let tag = crate::aead::chacha20_poly1305_seal_portable(k, n, &aad, &mut data);
                     data.extend_from_slice(&tag);
                     Ok(data)
                 }
@@ -999,7 +1057,7 @@ impl AeadImpl for ChaChaPoly {
                         .as_slice()
                         .try_into()
                         .map_err(|_| CryptoError::BadLength)?;
-                    if crate::aead::chacha20_poly1305_open(k, n, &aad, &mut data, tag) {
+                    if crate::aead::chacha20_poly1305_open_portable(k, n, &aad, &mut data, tag) {
                         Ok(data)
                     } else {
                         Err(CryptoError::Auth)
@@ -1296,7 +1354,7 @@ pub(crate) fn sig_kat(name: &str) -> Option<&'static [SigVector]> {
     Some(match name {
         "ed25519" => ED25519_KAT,
         "ecdsa-nist-p256" => ECDSA_P256_KAT,
-        _ => return None,
+        _ => return crate::mldsa::api::sig_kat(name),
     })
 }
 
@@ -1336,7 +1394,7 @@ fn info(
 pub fn algorithms() -> Vec<(AlgInfo, Imp)> {
     use core::marker::PhantomData;
     let aes_keys: &[usize] = &[16, 24, 32];
-    vec![
+    let mut v = vec![
         (
             info("md5", "md5-generic", Kind::Hash, 64, 16, 0, &[]),
             Imp::Hash(Arc::new(Md5)),
@@ -1496,6 +1554,30 @@ pub fn algorithms() -> Vec<(AlgInfo, Imp)> {
                 &[32, 48, 64],
             ),
             Imp::Skcipher(Arc::new(XtsAes)),
+        ),
+        (
+            info(
+                "ecb(des3_ede)",
+                "ecb-des3_ede-generic",
+                Kind::Skcipher,
+                8,
+                0,
+                0,
+                &[24],
+            ),
+            Imp::Skcipher(Arc::new(Des3Mode { cbc: false })),
+        ),
+        (
+            info(
+                "cbc(des3_ede)",
+                "cbc-des3_ede-generic",
+                Kind::Skcipher,
+                8,
+                0,
+                8,
+                &[24],
+            ),
+            Imp::Skcipher(Arc::new(Des3Mode { cbc: true })),
         ),
         (
             info(
@@ -1706,7 +1788,10 @@ pub fn algorithms() -> Vec<(AlgInfo, Imp)> {
             ),
             Imp::Aead(Arc::new(ChaChaPoly)),
         ),
-    ]
+    ];
+    // BLAKE2b / BLAKE2s (`crate::blake2`).
+    v.extend(crate::blake2::api::algorithms());
+    v
 }
 
 /// Register the generic set (idempotent: already-registered driver
@@ -1714,13 +1799,36 @@ pub fn algorithms() -> Vec<(AlgInfo, Imp)> {
 /// self-test, which should be none.
 pub fn register_all() -> Vec<String> {
     let mut failed = Vec::new();
-    for (info, imp) in algorithms() {
+    for (info, imp) in algorithms()
+        .into_iter()
+        .chain(kem_algorithms())
+        .chain(crate::mldsa::api::algorithms())
+    {
         let driver = info.driver.clone();
         if let Err(CryptoError::SelfTest) = super::register(info, imp) {
             failed.push(driver);
         }
     }
     failed
+}
+
+/// Generic implementations registered on the first lookup of their
+/// name or driver name rather than at boot (SLH-DSA, whose self-tests
+/// are slow): the analogue of a module `crypto_larval_lookup` loads.
+pub(super) fn on_demand(name: &str, kind: Kind) -> Option<(AlgInfo, Imp)> {
+    match kind {
+        Kind::Sig => crate::slhdsa::api::on_demand(name),
+        _ => None,
+    }
+}
+
+/// The KEMs and key agreements that carry their own registrations and
+/// vectors in their modules: ML-KEM, X25519 and the hybrids.
+fn kem_algorithms() -> Vec<(AlgInfo, Imp)> {
+    let mut v = crate::mlkem::api::algorithms();
+    v.extend(crate::x25519::api::algorithms());
+    v.extend(crate::hybrid::api::algorithms());
+    v
 }
 
 #[cfg(test)]
@@ -1730,7 +1838,10 @@ mod host_tests {
     /// Every generic implementation passes its known-answer vectors.
     #[test]
     fn generic_set_passes_vectors() {
-        for (info, imp) in super::algorithms() {
+        for (info, imp) in super::algorithms()
+            .into_iter()
+            .chain(super::kem_algorithms())
+        {
             assert!(
                 super::super::testmgr::run(&info, &imp),
                 "{} failed its vectors",

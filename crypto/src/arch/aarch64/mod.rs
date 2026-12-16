@@ -30,6 +30,12 @@
 //!
 //! Nothing here branches on, or indexes memory with, secret data.
 
+pub(crate) mod keccak2;
+#[cfg(any(test, feature = "kernel"))]
+pub(crate) mod mldsa_neon;
+#[cfg(any(test, feature = "kernel"))]
+pub(crate) mod mlkem_neon;
+
 #[cfg(feature = "kernel")]
 use alloc::string::String;
 #[cfg(feature = "kernel")]
