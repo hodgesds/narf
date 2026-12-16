@@ -294,6 +294,11 @@ pub const SCO_BANDWIDTH_8KHZ: u32 = 8_000;
 /// CVSD voice setting for HFP (Vol 3 Part B §4.3.2, vol2 part E §6.12).
 /// 0x0060 = Linear PCM, 16-bit, 8 kHz.
 pub const SCO_VOICE_SETTING_CVSD: u16 = 0x0060;
+/// Transparent-air-coding voice setting (mSBC wideband speech,
+/// HFP 1.8 §5.7): air-coding bits 0..1 = 0b11 transparent, the
+/// rest linear PCM 16-bit. Only lawful when mgmt wideband
+/// speech is enabled (SET_WIDEBAND_SPEECH).
+pub const SCO_VOICE_SETTING_TRANSPARENT: u16 = 0x0063;
 
 /// eSCO packet type bits for `HCI_Setup_Synchronous_Connection`.
 /// 0x003F allows all SCO + eSCO packet types (EV3, EV4, EV5, 2-EV3,

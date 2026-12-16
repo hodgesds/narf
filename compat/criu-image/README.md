@@ -1,0 +1,13 @@
+# criu-image — CRIU image parser (slice 0, #4054)
+
+Userspace-side parser for a pinned subset of the CRIU checkpoint image
+format: framing/magics, `inventory` / `pstree` / `fdinfo` decode,
+`inet_sk_entry` head decode, and the restore refusal policy
+(GPU/device fds, io_uring rings, BPF maps, and connected TCP refuse
+with the fd named; io_uring/BPF support is not scoped).
+
+Decisions follow the #4054 leans: CRIU-compatible subset
+(`img_version` v1.1 only, refuse-unknown), restorer in userspace,
+restore-first. This crate restores nothing; slice 1 (single static
+process) builds on it. Format constants are transcribed from upstream
+CRIU `magic.h` / `images/*.proto` — see `src/lib.rs` header.

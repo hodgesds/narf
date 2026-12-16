@@ -60,6 +60,8 @@ pub enum IommuVendor {
     AmdVi = 1,
     /// Intel Virtualization Technology for Directed I/O (VT-d).
     IntelVtd = 2,
+    /// Arm SMMUv3 (stage-2 only; see `crate::smmuv3`).
+    ArmSmmuV3 = 3,
 }
 
 /// Outcome of [`init`]. Stored alongside the active backend.
@@ -193,6 +195,17 @@ pub fn init() -> Result<IommuMode, IommuInitError> {
     };
 
     if !amd_present && !intel_present {
+        // aarch64 has no IVRS/DMAR: discovery is Devicetree
+        // (`arm,smmu-v3` node + PCI `iommu-map`), which lives in
+        // `narf_bus` (the FDT owner) and registers the unit + SID map
+        // here through `crate::smmuv3::register_dt_unit`. Without a
+        // registered unit there is no backend and DMA stays identity —
+        // stated, not silent: `per_domain_opt_in` reports NoBackend
+        // when translation was requested.
+        #[cfg(target_arch = "aarch64")]
+        if let Some(unit) = crate::smmuv3::dt_unit() {
+            return init_smmuv3(unit, bail);
+        }
         if !narf_acpi::is_ivrs_known() && !narf_acpi::is_dmar_known() {
             return Err(bail(IommuInitError::NoTablesParsed));
         }
@@ -228,7 +241,8 @@ pub fn init() -> Result<IommuMode, IommuInitError> {
         // Intel branch where `amd_present` was false and DMAR DRHDs
         // were found, so the base belongs to a VT-d unit.
         IommuVendor::IntelVtd => unsafe { read_vtd_caps(mmio_base) },
-        IommuVendor::None => unreachable!(),
+        // SMMUv3 takes the init_smmuv3 path above, never this one.
+        IommuVendor::None | IommuVendor::ArmSmmuV3 => unreachable!(),
     };
     let caps = match caps {
         Some(c) => c,
@@ -315,6 +329,51 @@ pub fn init() -> Result<IommuMode, IommuInitError> {
     Ok(mode())
 }
 
+/// aarch64 SMMUv3 arm of [`init`]: identity unless per-domain was
+/// requested, in which case the DT-registered unit is brought up as
+/// the [`IommuHw`] backend. No unit / bring-up failure leaves DMA
+/// identity with the outcome recorded in `per_domain_opt_in`.
+#[cfg(target_arch = "aarch64")]
+fn init_smmuv3(
+    unit: crate::smmuv3::DtUnit,
+    bail: impl Fn(IommuInitError) -> IommuInitError,
+) -> Result<IommuMode, IommuInitError> {
+    let _ = bail;
+    *STATE.caps.lock() = IommuCaps {
+        vendor: IommuVendor::ArmSmmuV3 as u8,
+        raw_caps_lo: 0,
+        raw_caps_hi: 0,
+        max_iova_bits: PT_IOVA_BITS,
+        interrupt_remap: false,
+    };
+    STATE
+        .vendor
+        .store(IommuVendor::ArmSmmuV3 as u8, Ordering::Release);
+    STATE.units.store(1, Ordering::Release);
+    STATE
+        .primary_mmio_base
+        .store(unit.reg_base, Ordering::Release);
+    *STATE.mode.lock() = IommuMode::Identity;
+    if !per_domain_requested_in(narf_boot::cmdline()) {
+        *OPT_IN.lock() = PerDomainOptIn::NotRequested;
+        return Ok(IommuMode::Identity);
+    }
+    let outcome = if IDENTITY_DMA_ISSUED.load(Ordering::Acquire) {
+        PerDomainOptIn::DmaAlreadyHandedOut
+    } else {
+        match crate::smmuv3::boot_enable() {
+            Ok(hw) => match enable_per_domain(hw) {
+                Ok(()) => PerDomainOptIn::Enabled,
+                Err(IoError::DomainMismatch) => PerDomainOptIn::AlreadyPerDomain,
+                Err(e) => PerDomainOptIn::BlockingFailed(e),
+            },
+            Err(_) => PerDomainOptIn::NoBackend,
+        }
+    };
+    *OPT_IN.lock() = outcome;
+    Ok(mode())
+}
+
 /// Boot switch for per-domain translation: Linux `iommu.passthrough=0`
 /// (default DMA domains instead of identity). Absent ⇒ [`IommuMode::Identity`].
 pub const PER_DOMAIN_CMDLINE_KEY: &str = "iommu.passthrough";
@@ -379,6 +438,7 @@ pub fn vendor() -> IommuVendor {
     match STATE.vendor.load(Ordering::Acquire) {
         1 => IommuVendor::AmdVi,
         2 => IommuVendor::IntelVtd,
+        3 => IommuVendor::ArmSmmuV3,
         _ => IommuVendor::None,
     }
 }
@@ -552,6 +612,7 @@ impl fmt::Display for IommuVendor {
             IommuVendor::None => f.write_str("none"),
             IommuVendor::AmdVi => f.write_str("AMD-Vi"),
             IommuVendor::IntelVtd => f.write_str("Intel VT-d"),
+            IommuVendor::ArmSmmuV3 => f.write_str("Arm SMMUv3"),
         }
     }
 }
@@ -566,9 +627,12 @@ pub fn __reset_for_test() {
     *STATE.caps.lock() = IommuCaps::default();
     *BACKEND.lock() = None;
     let defaults = core::mem::take(&mut *DEFAULT_DOMAINS.lock());
-    for (bdf, domain) in defaults {
-        let _ = domain.detach(bdf);
+    for entry in defaults {
+        for bdf in entry.members {
+            let _ = entry.domain.detach(bdf);
+        }
     }
+    GROUP_OF.lock().clear();
     ATTACHED.lock().clear();
 }
 
@@ -681,6 +745,10 @@ pub enum PageTableFormat {
     AmdV1,
     /// Intel VT-d second-stage table (Linux `generic_pt/fmt/vtdss.h`).
     VtdSecondStage,
+    /// Arm VMSAv8-64 stage-2 table, 4 KiB granule (Linux
+    /// `io-pgtable-arm.c` `ARM_64_LPAE_S2`): type `0b11` table/page,
+    /// MemAttr OIWB, S2AP at bits 7:6, inner-shareable, AF set, XN.
+    ArmS2,
 }
 
 /// Levels of every NARF per-domain table: 4 × 9 index bits + 12-bit
@@ -698,6 +766,14 @@ const AMDV1_IW: u64 = 1 << 62;
 // VT-d second-stage bits (Linux `generic_pt/fmt/vtdss.h`).
 const VTDSS_R: u64 = 1 << 0;
 const VTDSS_W: u64 = 1 << 1;
+// Arm stage-2 descriptor bits (Linux io-pgtable-arm.c).
+const ARMS2_TYPE_TABLE: u64 = 0b11;
+const ARMS2_MEMATTR_OIWB: u64 = 0xF << 2;
+const ARMS2_S2AP_READ: u64 = 0b01 << 6;
+const ARMS2_S2AP_WRITE: u64 = 0b10 << 6;
+const ARMS2_SH_INNER: u64 = 0b11 << 8;
+const ARMS2_AF: u64 = 1 << 10;
+const ARMS2_XN: u64 = 0b11 << 53;
 /// Output-address field shared by both formats (bits 51:12).
 const PTE_OA_MASK: u64 = 0x000F_FFFF_FFFF_F000;
 
@@ -709,6 +785,7 @@ impl PageTableFormat {
         match self {
             PageTableFormat::AmdV1 => pte & AMDV1_PR != 0,
             PageTableFormat::VtdSecondStage => pte & (VTDSS_R | VTDSS_W) != 0,
+            PageTableFormat::ArmS2 => pte & 0b11 == ARMS2_TYPE_TABLE,
         }
     }
 
@@ -728,6 +805,7 @@ impl PageTableFormat {
                     | AMDV1_IW
             }
             PageTableFormat::VtdSecondStage => VTDSS_R | VTDSS_W | oa,
+            PageTableFormat::ArmS2 => ARMS2_TYPE_TABLE | oa,
         }
     }
 
@@ -759,6 +837,21 @@ impl PageTableFormat {
                 }
                 e
             }
+            PageTableFormat::ArmS2 => {
+                let mut e = ARMS2_TYPE_TABLE
+                    | ARMS2_MEMATTR_OIWB
+                    | ARMS2_SH_INNER
+                    | ARMS2_AF
+                    | ARMS2_XN
+                    | oa;
+                if perms.read() {
+                    e |= ARMS2_S2AP_READ;
+                }
+                if perms.write() {
+                    e |= ARMS2_S2AP_WRITE;
+                }
+                e
+            }
         }
     }
 
@@ -770,6 +863,9 @@ impl PageTableFormat {
                 ((pte & AMDV1_IR != 0) as u8) | (((pte & AMDV1_IW != 0) as u8) << 1),
             ),
             PageTableFormat::VtdSecondStage => IommuPerms::from_bits((pte & 0b11) as u8),
+            PageTableFormat::ArmS2 => IommuPerms::from_bits(
+                ((pte & ARMS2_S2AP_READ != 0) as u8) | (((pte & ARMS2_S2AP_WRITE != 0) as u8) << 1),
+            ),
         }
     }
 }
@@ -855,9 +951,61 @@ static NEXT_DOMAIN_ID: core::sync::atomic::AtomicU32 = core::sync::atomic::Atomi
 static ATTACHED: IrqSafeSpinLock<alloc::vec::Vec<(Bdf, u16)>> =
     IrqSafeSpinLock::new(alloc::vec::Vec::new());
 
-/// Default DMA domain per device (Linux `iommu_group::default_domain`).
-static DEFAULT_DOMAINS: IrqSafeSpinLock<alloc::vec::Vec<(Bdf, alloc::sync::Arc<IommuDomain>)>> =
+/// ACS/IOMMU group of each requester, registered by `narf_bus`
+/// (`bus/src/iommu_group.rs`, the ACS topology owner) as groups are
+/// computed. `narf_io` cannot depend on `narf_bus`, so the grouping is
+/// pushed down here; a requester with no registered group is its own
+/// singleton group.
+static GROUP_OF: IrqSafeSpinLock<alloc::vec::Vec<(Bdf, u32)>> =
     IrqSafeSpinLock::new(alloc::vec::Vec::new());
+
+/// Record `bdf`'s IOMMU group (Linux `iommu_group_add_device`).
+/// Re-registering replaces the group; callers must do this before the
+/// device's first [`default_domain`] so the shared domain is the one
+/// created.
+pub fn register_group_member(bdf: Bdf, group: u32) {
+    let mut g = GROUP_OF.lock();
+    if let Some(slot) = g.iter_mut().find(|(b, _)| *b == bdf) {
+        slot.1 = group;
+    } else {
+        g.push((bdf, group));
+    }
+}
+
+/// Forget `bdf`'s group (device removal).
+pub fn unregister_group_member(bdf: Bdf) {
+    GROUP_OF.lock().retain(|(b, _)| *b != bdf);
+}
+
+/// `bdf`'s registered IOMMU group, if any.
+pub fn group_of(bdf: Bdf) -> Option<u32> {
+    GROUP_OF
+        .lock()
+        .iter()
+        .find(|(b, _)| *b == bdf)
+        .map(|(_, g)| *g)
+}
+
+/// One group's default DMA domain and the members attached through it.
+#[derive(Debug)]
+struct DefaultDomain {
+    /// Group id, or `None` for a singleton (unregistered) requester.
+    group: Option<u32>,
+    domain: alloc::sync::Arc<IommuDomain>,
+    members: alloc::vec::Vec<Bdf>,
+}
+
+/// Default DMA domain per IOMMU group (Linux
+/// `iommu_group::default_domain`): functions the hardware cannot
+/// distinguish (one ACS-alias group) share one page table, because
+/// separate tables would advertise an isolation boundary the topology
+/// does not provide (#4016).
+static DEFAULT_DOMAINS: IrqSafeSpinLock<alloc::vec::Vec<DefaultDomain>> =
+    IrqSafeSpinLock::new(alloc::vec::Vec::new());
+
+/// Serializes default-domain creation/attach so two functions of one
+/// group racing their first DMA setup cannot create two domains.
+static DEFAULT_DOMAIN_CREATE: IrqSafeSpinLock<()> = IrqSafeSpinLock::new(());
 
 /// Switch to [`IommuMode::PerDomain`] with `hw` as the translation
 /// backend. Must run before any device is handed a DMA address: buffers
@@ -888,35 +1036,66 @@ fn alloc_domain_id() -> Result<u16, IoError> {
 }
 
 /// Linux `iommu_get_dma_domain`: the device's default DMA domain,
-/// created and attached on first use. Only valid in
+/// created and attached on first use. Functions in one registered
+/// IOMMU group share the group's domain (each still gets its own
+/// hardware attach pointing at the shared root). Only valid in
 /// [`IommuMode::PerDomain`] (`NotMapped` otherwise).
 pub fn default_domain(bdf: Bdf) -> Result<alloc::sync::Arc<IommuDomain>, IoError> {
     if mode() != IommuMode::PerDomain {
         return Err(IoError::NotMapped);
     }
-    let mut defaults = DEFAULT_DOMAINS.lock();
-    if let Some((_, d)) = defaults.iter().find(|(b, _)| *b == bdf) {
-        return Ok(d.clone());
+    let _create = DEFAULT_DOMAIN_CREATE.lock();
+    let group = group_of(bdf);
+    let existing = {
+        let defaults = DEFAULT_DOMAINS.lock();
+        defaults
+            .iter()
+            .find(|e| match (e.group, group) {
+                (Some(a), Some(b)) => a == b,
+                (None, None) => e.members.contains(&bdf),
+                _ => false,
+            })
+            .map(|e| (e.domain.clone(), e.members.contains(&bdf)))
+    };
+    if let Some((domain, member)) = existing {
+        if !member {
+            domain.attach(bdf)?;
+            let mut defaults = DEFAULT_DOMAINS.lock();
+            if let Some(entry) = defaults
+                .iter_mut()
+                .find(|e| e.group == group && group.is_some())
+            {
+                if !entry.members.contains(&bdf) {
+                    entry.members.push(bdf);
+                }
+            }
+        }
+        return Ok(domain);
     }
     let domain = alloc::sync::Arc::new(IommuDomain::new(alloc_domain_id()?));
     domain.attach(bdf)?;
-    defaults.push((bdf, domain.clone()));
+    DEFAULT_DOMAINS.lock().push(DefaultDomain {
+        group,
+        domain: domain.clone(),
+        members: alloc::vec![bdf],
+    });
     Ok(domain)
 }
 
-/// Detach `bdf` from its default domain and forget it. Buffers still
-/// holding the domain keep it (and its page table) alive until they are
-/// freed; the device can no longer reach them.
+/// Detach `bdf` from its (possibly group-shared) default domain and
+/// forget its membership. The shared domain survives until its last
+/// member is released. Buffers still holding the domain keep it (and
+/// its page table) alive until they are freed; the device can no
+/// longer reach them.
 pub fn release_default_domain(bdf: Bdf) -> Result<(), IoError> {
-    let domain = {
-        let mut defaults = DEFAULT_DOMAINS.lock();
-        let pos = defaults
-            .iter()
-            .position(|(b, _)| *b == bdf)
-            .ok_or(IoError::NotMapped)?;
-        defaults.swap_remove(pos).1
-    };
-    domain.detach(bdf)
+    let domain = default_domain_of(bdf).ok_or(IoError::NotMapped)?;
+    domain.detach(bdf)?;
+    let mut defaults = DEFAULT_DOMAINS.lock();
+    for entry in defaults.iter_mut() {
+        entry.members.retain(|b| *b != bdf);
+    }
+    defaults.retain(|e| !e.members.is_empty());
+    Ok(())
 }
 
 /// Outcome of [`block_device_dma`].
@@ -1003,8 +1182,8 @@ fn default_domain_of(bdf: Bdf) -> Option<alloc::sync::Arc<IommuDomain>> {
     DEFAULT_DOMAINS
         .lock()
         .iter()
-        .find(|(b, _)| *b == bdf)
-        .map(|(_, d)| d.clone())
+        .find(|e| e.members.contains(&bdf))
+        .map(|e| e.domain.clone())
 }
 
 #[inline]
