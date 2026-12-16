@@ -26,7 +26,12 @@
 //!   never carry ACPI (`acpi_rsdp_phys = None`), so `_CCA` has no source.
 //! * In `narf_io::iommu::IommuMode::PerDomain` a PCI function also gets its
 //!   default IOMMU DMA domain (Linux `iommu_probe_device` →
-//!   `iommu_setup_dma_ops`), so its coherent buffers carry IOVAs.
+//!   `iommu_setup_dma_ops`), so its coherent buffers carry IOVAs. A
+//!   non-PCI device (virtio-mmio / platform: no requester ID source yet —
+//!   DT `iommus` / SMMU stream ID is future work) or a PCI segment other
+//!   than 0 (the backends drive segment 0 only) is refused there. There
+//!   is deliberately no trusted-device exemption list: under translation
+//!   a device either attaches to a domain or does not DMA.
 
 use narf_io::{CoherentPool, DmaCoherence, DmaDevice, IoError};
 
@@ -47,7 +52,7 @@ pub fn configure(device: &BusDevice) -> Result<DmaDevice, IoError> {
     if matches!(device.kind, crate::BusKind::Pcie { .. }) {
         // pci_setup_device: a PCI function starts at DMA_BIT_MASK(32)
         // until its driver calls dma_set_mask_and_coherent.
-        dma = dma.with_pci_default_masks();
+        dma = dma.with_pci().with_pci_default_masks();
     }
     if narf_io::iommu::mode() != narf_io::iommu::IommuMode::PerDomain {
         return Ok(dma);

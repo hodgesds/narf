@@ -14,7 +14,7 @@ use core::sync::atomic::{compiler_fence, Ordering};
 
 use narf_bus::{BusDevice, BusDeviceCap};
 use narf_capabilities::{Cap, Write};
-use narf_io::{alloc_coherent, DmaBuffer};
+use narf_io::{DmaBuffer, DmaDevice};
 use narf_lib::id::DomainId;
 use narf_lib::sync::IrqSafeSpinLock;
 
@@ -34,6 +34,7 @@ pub const VIRTIO_RNG_PCI_VENDOR: u16 = 0x1AF4;
 pub const VIRTIO_RNG_PCI_DEVICE: u16 = 0x1044;
 
 pub struct VirtioRngPci {
+    dma: DmaDevice,
     notify: VirtioRegion,
     notify_off_multiplier: u32,
     queue: IrqSafeSpinLock<Option<Virtqueue>>,
@@ -57,6 +58,14 @@ impl VirtioRngPci {
         device: &BusDevice,
         _cap: &Cap<BusDeviceCap, Write>,
     ) -> Result<Self, VirtioPciError> {
+        // Per-device DMA scoping (Linux `dma_configure` at probe): in
+        // per-domain IOMMU mode this attaches the function to its
+        // default domain, so every buffer below carries an IOVA and an
+        // unattached device stays blocked. Virtio descriptors carry
+        // 64-bit addresses, so widen the PCI default 32-bit masks —
+        // exactly the addresses the unscoped allocator could return.
+        let mut dma = narf_bus::dma::configure(device).map_err(|_| VirtioPciError::BarMapFailed)?;
+        let _ = dma.dma_set_mask_and_coherent(u64::MAX);
         // SAFETY: bounded walk.
         let caps: VirtioCaps = unsafe { discover(device) }?;
         // SAFETY: caller-owned.
@@ -129,8 +138,8 @@ impl VirtioRngPci {
             qsize = 1;
         }
 
-        let q_buf =
-            alloc_coherent(4096, DomainId::DRIVER_0).map_err(|_| VirtioPciError::BarMapFailed)?;
+        let q_buf = narf_io::dma_alloc_coherent(&dma, 4096, DomainId::DRIVER_0)
+            .map_err(|_| VirtioPciError::BarMapFailed)?;
         let layout = VirtqueueLayout::new(qsize, q_buf.dma_addr().raw())
             .ok_or(VirtioPciError::QueueTooSmall)?;
         // SAFETY: identity-mapped MMIO.
@@ -166,6 +175,7 @@ impl VirtioRngPci {
         // SAFETY: q_buf is zero-initialised coherent DMA.
         let queue = unsafe { Virtqueue::new(layout) };
         Ok(Self {
+            dma,
             notify,
             notify_off_multiplier,
             queue: IrqSafeSpinLock::new(Some(queue)),
@@ -195,8 +205,8 @@ impl VirtioRngPci {
             return Ok(0);
         }
         let len = out.len().min(4096);
-        let buf =
-            alloc_coherent(4096, DomainId::DRIVER_0).map_err(|_| VirtioPciError::BarMapFailed)?;
+        let buf = narf_io::dma_alloc_coherent(&self.dma, 4096, DomainId::DRIVER_0)
+            .map_err(|_| VirtioPciError::BarMapFailed)?;
         let phys = buf.dma_addr().raw();
         // SAFETY: page-sized.
         unsafe {

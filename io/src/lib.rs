@@ -39,7 +39,8 @@ use core::fmt;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 pub use coherent_pool::{
-    alloc_coherent_for, dma_alloc_coherent, dma_bit_mask, CoherentPool, DmaCoherence, DmaDevice,
+    alloc_coherent_for, alloc_coherent_for_unzeroed, dma_alloc_coherent,
+    dma_alloc_coherent_unzeroed, dma_bit_mask, CoherentPool, DmaCoherence, DmaDevice,
 };
 use core::sync::atomic::{AtomicUsize, Ordering};
 use narf_capabilities::{Cap, CapError, CapKind, CapOp, CapType};
