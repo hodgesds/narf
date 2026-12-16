@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: NIST-Software
-# SPDX-FileCopyrightText: NARF contributors
+# SPDX-FileCopyrightText: National Institute of Standards and Technology
 #
 # ML-DSA (FIPS 204) known-answer vectors: a subset of the NIST ACVP-Server
 # test vectors in gen-val/json-files/ML-DSA-{keyGen,sigGen,sigVer}-FIPS204

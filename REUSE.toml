@@ -149,3 +149,12 @@ SPDX-FileCopyrightText = [
 ]
 SPDX-License-Identifier = "BSD-3-Clause AND BSD-2-Clause AND MIT"
 SPDX-FileComment = "Redis 7.2.5 with bundled libraries. See REGEN_redis.sh and LICENSES.md."
+
+# A subset of the NIST ACVP-Server ML-DSA gen-val vectors, re-encoded for
+# the host tests; the selection and modification notice is in the file's
+# header.
+[[annotations]]
+path = ["crypto/src/mldsa/testdata/*.txt"]
+SPDX-FileCopyrightText = "National Institute of Standards and Technology"
+SPDX-License-Identifier = "NIST-Software"
+SPDX-FileComment = "From https://github.com/usnistgov/ACVP-Server gen-val/json-files, modified 2026-12-15."

@@ -13,6 +13,12 @@
 //! the standard's root of unity `ζ = 1753` and its bit-reversal order
 //! (§7.5), so it cannot drift from the text.
 //!
+//! The helper names (`invntt_tomont`, `reduce32`, `caddq`, …) and the
+//! Montgomery-domain transform contracts follow the conventions of the
+//! CRYSTALS-Dilithium reference implementation
+//! (<https://github.com/pq-crystals/dilithium>); no code was taken from
+//! it.
+//!
 //! The three transforms a vector back end would replace are behind
 //! one boundary, [`ntt`], [`invntt_tomont`] and
 //! [`pointwise_montgomery`], with these contracts:
