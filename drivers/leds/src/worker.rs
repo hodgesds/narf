@@ -200,9 +200,12 @@ fn apply(idx: usize, action: u32, value: u32) {
             }
         }
         ACTION_SET_COLOR => {
-            if let Some(dev) = crate::multicolor::rgb_led_devices().get(idx) {
-                dev.set_color((value >> 16) as u8, (value >> 8) as u8, value as u8);
-            }
+            crate::multicolor::set_rgb_color(
+                idx,
+                (value >> 16) as u8,
+                (value >> 8) as u8,
+                value as u8,
+            );
         }
         // Unknown action: dropped. The kfunc validates before enqueue, so this
         // is only reachable through a raw `submit_command` caller.
