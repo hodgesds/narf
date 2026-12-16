@@ -3095,7 +3095,13 @@ fn jpeg3_idle_gates_and_begin_use_ungates() -> TestResult {
     let client = media_client(&pool);
     let (vm, user) = client_job();
     let copied = alloc::vec![0x6000_0000, 0, 0x4000, 7];
-    if e.submit_client(&client, MediaRing::Jpeg, vm, &user, &[copied.clone()]) != Err(Error::Busy)
+    if e.submit_client(
+        &client,
+        MediaRing::Jpeg,
+        vm,
+        &user,
+        core::slice::from_ref(&copied),
+    ) != Err(Error::Busy)
         || e.idle_recheck(1_500_000_000).is_some()
     {
         return TestResult::Fail("a gated JPEG accepted a job or kept its idle work");
