@@ -15,9 +15,11 @@
 //! parts (RTL8821CU / RTL8822BU): it registers their USB ids through
 //! `narf_register_usb_driver` and drives the function through the USB KABI
 //! (`narf_usb_*`), with the kernel services the driver names supplied by
-//! `rtw88::platform` over `narf-module-rt` and the KABI. The rtw88 and
-//! rtw89 PCIe ids stay registration-only in the module (`module_probe`,
-//! probe `-ENOSYS`); rtw89 does not build into the `.ko` at all.
+//! `rtw88::platform` over `narf-module-rt` and the KABI. The rtw88 PCIe
+//! platform (BAR2/DMA, `rtw88::pci_kabi`) builds in the module, but its
+//! probe still refuses (`-ENOSYS`) until the PCI owner compiles there;
+//! the rtw89 PCIe ids stay registration-only (`module_probe`, probe
+//! `-ENOSYS`) and rtw89 does not build into the `.ko` at all.
 //!
 //! ## Hardware validation is gated
 //!

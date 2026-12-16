@@ -10,6 +10,9 @@
 //! which owns the programmed rings and the firmware download over CH12
 //! (Linux `rtw89_pci_claim_device` -> `pci_set_master`, `pci.c`); it parks
 //! again ([`park`]) when the boot fails.
+#[cfg(feature = "module")]
+#[allow(unused_imports)]
+use crate::rtw88::platform::{narf_bus, narf_capabilities};
 use narf_bus::{BarError, BusDevice, BusDeviceCap, MmioRegion};
 use narf_capabilities::{Cap, CapError, CapOp, Write};
 

@@ -41,14 +41,21 @@
 //!   `iface_module.rs`, which crosses to the kernel through the netif bridge
 //!   and the `WIFI` family host. The regulatory database is the world
 //!   domain: a module cannot read the kernel's regdb.
-//! - **PCI-only types** ([`narf_bus`], [`narf_power`]): uninhabited. The
-//!   module build carries no PCI function, so every path that would need one
-//!   is statically unreachable, which the compiler checks.
+//! - **PCI** ([`narf_bus`], [`narf_io`]): the BAR2 register window and
+//!   coherent DMA over `narf_bar_map_control` / `narf_mmio_*` /
+//!   `narf_dma_alloc_mapped`, with the built-in types' names and shapes.
+//!   `pci_kabi.rs` is the binding half; its probe still refuses (`-ENOSYS`)
+//!   until the PCI owner (`pci.rs` and friends) compiles in the module, so
+//!   no PCI function binds yet and nothing here allocates eagerly: DMA is
+//!   allocated only by a bound owner, and every BAR/DMA handle is stamped
+//!   with the binding generation so a stale handle from a previous bind or
+//!   unload can never reach a later function. [`narf_power`] stays
+//!   uninhabited (system PM is built-in only).
 
 #![allow(missing_debug_implementations)]
 
 use core::future::Future;
-use core::sync::atomic::{AtomicU64, Ordering};
+use core::sync::atomic::{AtomicU64, AtomicU8, Ordering};
 
 use narf_module_rt::exec::Executor;
 
@@ -101,6 +108,25 @@ pub(crate) mod ffi {
         ) -> i32;
         pub fn narf_firmware_signed(handle: u64) -> i32;
         pub fn narf_firmware_close(handle: u64) -> i32;
+        pub fn narf_mmio_read8(dev: u64, bar: u64, off: u64, out: *mut u8) -> i32;
+        pub fn narf_mmio_read16(dev: u64, bar: u64, off: u64, out: *mut u16) -> i32;
+        pub fn narf_mmio_read32(dev: u64, bar: u64, off: u64, out: *mut u32) -> i32;
+        pub fn narf_mmio_write8(dev: u64, bar: u64, off: u64, val: u8) -> i32;
+        pub fn narf_mmio_write16(dev: u64, bar: u64, off: u64, val: u16) -> i32;
+        pub fn narf_mmio_write32(dev: u64, bar: u64, off: u64, val: u32) -> i32;
+        pub fn narf_bar_map_control(dev: u64, bar_idx: u8) -> u64;
+        pub fn narf_bar_len(dev: u64, bar: u64, out_len: *mut u64) -> i32;
+        pub fn narf_pci_command(dev: u64, clear: u16, set: u16, out_cmd: *mut u16) -> i32;
+        pub fn narf_pci_config_read32(dev: u64, offset: u16, out: *mut u32) -> i32;
+        pub fn narf_dma_alloc_mapped(
+            dev: u64,
+            len: usize,
+            addr_bits: u32,
+            out_cpu: *mut usize,
+            out_bus: *mut u64,
+            out_len: *mut usize,
+        ) -> u64;
+        pub fn narf_dma_free(dev: u64, dma: u64) -> i32;
     }
 }
 
@@ -108,15 +134,100 @@ pub(crate) mod ffi {
 /// completion upcalls and the 1 ms device poller.
 pub static EXEC: Executor = Executor::new();
 
-/// The probed USB function's token; 0 until probe.
-static DEVICE: AtomicU64 = AtomicU64::new(0);
-
-/// Record the probed device (the token every device export takes).
-pub fn set_device(dev: u64) {
-    DEVICE.store(dev, Ordering::Release);
+/// Which transport the bound function arrived on. One function binds at a
+/// time (every device export takes the one token), so a USB station and a
+/// PCI function can never replace each other's token.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Transport {
+    Usb,
+    Pci,
 }
 
-/// The probed device's token.
+const TRANSPORT_NONE: u8 = 0;
+const TRANSPORT_USB: u8 = 1;
+const TRANSPORT_PCI: u8 = 2;
+
+/// The bound function's token; 0 until probe.
+static DEVICE: AtomicU64 = AtomicU64::new(0);
+/// Monotonic binding identity: bumped on every bind, never reused, so a
+/// BAR region, DMA buffer or capability stamped with an older generation
+/// is recognisably stale after an unbind, a rebind or an unload/reload of
+/// a different function. 0 means "never bound".
+static GENERATION: AtomicU64 = AtomicU64::new(0);
+static TRANSPORT: AtomicU8 = AtomicU8::new(TRANSPORT_NONE);
+/// Serialises bind against unbind so the three words above move together.
+static BIND_LOCK: narf_lib::sync::IrqSafeSpinLock<()> = narf_lib::sync::IrqSafeSpinLock::new(());
+
+/// Bind `dev` as the module's one function, returning its generation.
+/// `None` (and no state change) when a function is already bound or `dev`
+/// is the null token: the caller refuses the second function (`-EBUSY`)
+/// instead of replacing the live token under its owner.
+pub fn bind_device(dev: u64, transport: Transport) -> Option<u64> {
+    let _guard = BIND_LOCK.lock();
+    if dev == 0 || DEVICE.load(Ordering::Acquire) != 0 {
+        return None;
+    }
+    let generation = GENERATION.fetch_add(1, Ordering::AcqRel) + 1;
+    TRANSPORT.store(
+        match transport {
+            Transport::Usb => TRANSPORT_USB,
+            Transport::Pci => TRANSPORT_PCI,
+        },
+        Ordering::Release,
+    );
+    DEVICE.store(dev, Ordering::Release);
+    Some(generation)
+}
+
+/// Release the binding, but only the exact `(dev, generation)` that took
+/// it: a late teardown from a previous bind must not clear a newer one.
+/// The generation counter itself is never rewound.
+pub fn unbind_device(dev: u64, generation: u64) {
+    let _guard = BIND_LOCK.lock();
+    if binding_current(dev, generation) {
+        TRANSPORT.store(TRANSPORT_NONE, Ordering::Release);
+        DEVICE.store(0, Ordering::Release);
+    }
+}
+
+fn transport_of() -> Option<Transport> {
+    match TRANSPORT.load(Ordering::Acquire) {
+        TRANSPORT_USB => Some(Transport::Usb),
+        TRANSPORT_PCI => Some(Transport::Pci),
+        _ => None,
+    }
+}
+
+/// The current binding: `(token, generation, transport)`.
+pub fn binding() -> Option<(u64, u64, Transport)> {
+    let dev = DEVICE.load(Ordering::Acquire);
+    if dev == 0 {
+        return None;
+    }
+    Some((dev, GENERATION.load(Ordering::Acquire), transport_of()?))
+}
+
+/// Whether `(dev, generation)` is still the live binding. Every BAR
+/// access, DMA free and PCI command check goes through this, so handles
+/// outliving their bind fail closed (all-ones reads, dropped writes)
+/// instead of reaching whatever function bound next.
+pub fn binding_current(dev: u64, generation: u64) -> bool {
+    generation != 0 && binding().is_some_and(|(bound, gen, _)| bound == dev && gen == generation)
+}
+
+/// Record the probed USB device (the token every device export takes).
+/// Kept for `usb_kabi.rs`; `set_device(0)` releases that binding.
+pub fn set_device(dev: u64) {
+    if dev == 0 {
+        if let Some((bound, generation, Transport::Usb)) = binding() {
+            unbind_device(bound, generation);
+        }
+    } else {
+        let _ = bind_device(dev, Transport::Usb);
+    }
+}
+
+/// The bound device's token; 0 when nothing is bound.
 pub fn device() -> u64 {
     DEVICE.load(Ordering::Acquire)
 }

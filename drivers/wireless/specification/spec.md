@@ -2666,8 +2666,10 @@ gSPI) stays built-in only: no SDIO I/O KABI exists.
 `narf-drivers-wireless-rtw --no-default-features --features module` builds
 the rtw88 driver tree (`src/rtw88/`) into a `.ko` (x86_64 and aarch64) from
 the same source as the built-in, for its USB parts. rtw89 does not build
-into the module; the rtw88 and rtw89 PCIe ids stay registration-only
-(`module_probe.rs`, probe `-ENOSYS`).
+into the module and its PCIe ids stay registration-only
+(`module_probe.rs`, probe `-ENOSYS`). The rtw88 PCIe platform builds in
+the module (below), but its probe likewise refuses until the PCI owner
+compiles there.
 
 - **Platform** (`src/rtw88/platform/`). rtw88 names some twenty kernel
   crates directly (`narf_scheduler`, `narf_time`, `narf_wireless::reg`,
@@ -2689,10 +2691,25 @@ into the module; the rtw88 and rtw89 PCIe ids stay registration-only
   - stack hooks: `narf_net::iface::{lookup, set_link_metadata,
     on_rx_frame_from}`, `nl80211::notify_disconnect` and the shell's
     withdrawal land on the module netdev (`iface_module.rs`);
-  - PCI types (`BusDevice`, `MmioRegion`, `BusAddr`): uninhabited, so every
-    PCI-only branch of the shared code builds and is statically unreachable.
-  PCI, PCI power/recovery, system PM, runtime idle, rejoin and the B22 PCI
-  owner are `builtin`-only.
+  - PCI (`platform/bus.rs`, `platform/io.rs`, `pci_kabi.rs`, shared
+    `pci_park.rs`): the built-in `narf_bus`/`narf_io` names and shapes over
+    the KABI — BAR2 mapped with Device attributes
+    (`narf_bar_map_control`, Linux `rtw_pci_io_mapping` `bar_id = 2`),
+    8/16/32-bit register access (`narf_mmio_*`), config/command access
+    (`narf_pci_config_read32`, `narf_pci_command`) and coherent DMA
+    (`narf_dma_alloc_mapped`; masked allocations are PCI-only and fail
+    without a PCI binding, small frame buffers pool in 1 MiB chunks).
+    One function binds at a time, stamped with a monotonic generation;
+    every BAR region, DMA buffer and `BusDeviceCap` carries it, so a
+    handle from a previous bind or unload fails closed instead of
+    reaching a later function. DMA is lazy (nothing allocates at bind)
+    and retained on teardown until the owner's DMA-stop proof. The
+    `pci_kabi` probe validates identity and returns `-ENOSYS` without
+    binding, parking, mapping or allocating until the PCI owner
+    (`pci.rs`, `pci_firmware.rs`, `firmware_native`, `sibling`,
+    `native8822b`, `functions`) compiles in the module.
+  The PCI owner, PCI power/recovery, system PM, runtime idle, rejoin and
+  the B22 PCI owner are `builtin`-only.
 - **Probe** (`usb_kabi.rs`, Linux `rtw_usb_probe` order). Every
   RTL8821CU / RTL8822BU VID:PID (50 entries, vendor-specific interface
   0xff/0xff/0xff) is registered with `narf_register_usb_driver`. Probe reads
