@@ -1,0 +1,177 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
+//! PM debug knobs: Linux `kernel/power/main.c` under `CONFIG_PM_DEBUG`
+//! (`pm_test`, `pm_print_times`, `pm_debug_messages`), exposed by
+//! [`crate::sysfs_power`].
+//!
+//! `pm_test` makes the suspend core run up to a named point, wait
+//! `pm_test_delay` (5 s, Linux's `suspend.pm_test_delay` default),
+//! then unwind through the resume path and report success — the
+//! bring-up bisect for "which phase hangs" without entering S3.
+//! Offered levels are the ones NARF's suspend core actually has
+//! abort points for: `freezer` (after processes freeze, in
+//! [`crate::suspend::suspend_frozen`]), `devices` (after the device
+//! fan-out suspends) and `platform` (after the platform prepare —
+//! ACPI transition begun, framebuffer blanked — before the
+//! platform-off step), in both the S3 and s2idle cores.
+//!
+//! LINUX-GAP: `processors` / `core` are not offered. Linux tests
+//! them after `disable_nonboot_cpus()` and `syscore_suspend()`;
+//! NARF's suspend core has neither phase (no nonboot-CPU disable,
+//! no syscore device class), so accepting the labels would promise
+//! a test point that never fires. They join the list when those
+//! phases exist. The synchronous `suspend()` / `suspend_to_idle()`
+//! entries do not freeze, so `freezer` fires only on the async
+//! entries, as in Linux where the freeze is `enter_state`'s.
+//!
+//! `pm_print_times` prints each device-PM callback's duration
+//! (Linux `dpm_show_time`); `pm_debug_messages` enables the PM
+//! core's extra console lines at the test points and device
+//! callbacks (Linux `pm_debug_messages_on` gating `dev_dbg`).
+
+use core::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, Ordering};
+
+/// A `pm_test` level (`suspend_test_level_t`, offered subset).
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+#[repr(u8)]
+pub enum PmTestLevel {
+    None = 0,
+    Freezer = 1,
+    Devices = 2,
+    Platform = 3,
+}
+
+impl PmTestLevel {
+    /// Offered levels in `pm_test_show` order.
+    pub const ALL: [PmTestLevel; 4] = [
+        PmTestLevel::None,
+        PmTestLevel::Freezer,
+        PmTestLevel::Devices,
+        PmTestLevel::Platform,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            PmTestLevel::None => "none",
+            PmTestLevel::Freezer => "freezer",
+            PmTestLevel::Devices => "devices",
+            PmTestLevel::Platform => "platform",
+        }
+    }
+
+    pub fn parse(label: &[u8]) -> Option<PmTestLevel> {
+        PmTestLevel::ALL
+            .into_iter()
+            .find(|level| level.label().as_bytes() == label)
+    }
+}
+
+static TEST_LEVEL: AtomicU8 = AtomicU8::new(PmTestLevel::None as u8);
+static PRINT_TIMES: AtomicBool = AtomicBool::new(false);
+static DEBUG_MESSAGES: AtomicBool = AtomicBool::new(false);
+/// `suspend.pm_test_delay` in milliseconds (Linux default 5000).
+static TEST_DELAY_MS: AtomicU64 = AtomicU64::new(5000);
+/// Device callbacks timed while `pm_print_times` was on.
+static TIMES_PRINTED: AtomicU64 = AtomicU64::new(0);
+
+pub fn test_level() -> PmTestLevel {
+    match TEST_LEVEL.load(Ordering::Acquire) {
+        1 => PmTestLevel::Freezer,
+        2 => PmTestLevel::Devices,
+        3 => PmTestLevel::Platform,
+        _ => PmTestLevel::None,
+    }
+}
+
+pub fn set_test_level(level: PmTestLevel) {
+    TEST_LEVEL.store(level as u8, Ordering::Release);
+}
+
+pub fn print_times() -> bool {
+    PRINT_TIMES.load(Ordering::Acquire)
+}
+
+pub fn set_print_times(on: bool) {
+    PRINT_TIMES.store(on, Ordering::Release);
+}
+
+pub fn debug_messages() -> bool {
+    DEBUG_MESSAGES.load(Ordering::Acquire)
+}
+
+pub fn set_debug_messages(on: bool) {
+    DEBUG_MESSAGES.store(on, Ordering::Release);
+}
+
+/// A `pm_debug_messages`-gated console line.
+pub fn debug_log(message: &str) {
+    if debug_messages() {
+        narf_console::write_str(message);
+    }
+}
+
+/// Linux `suspend_test(level)`: at the selected level, announce,
+/// wait `pm_test_delay`, and tell the caller to unwind as a
+/// successful suspend. Every other level is a no-op.
+pub fn suspend_test(level: PmTestLevel) -> bool {
+    if level == PmTestLevel::None || test_level() != level {
+        return false;
+    }
+    narf_console::write_str(&alloc::format!(
+        "PM: suspend_test: {} level reached, waiting {} ms\n",
+        level.label(),
+        TEST_DELAY_MS.load(Ordering::Acquire)
+    ));
+    let delay_ms = TEST_DELAY_MS.load(Ordering::Acquire);
+    if delay_ms > 0 {
+        // The caller holds the suspend transition with devices
+        // quiesced; a plain wait, pumps running, as Linux's msleep
+        // in this spot also just waits out the observation window.
+        let deadline =
+            narf_time::wall::monotonic_ns().saturating_add(delay_ms.saturating_mul(1_000_000));
+        while narf_time::wall::monotonic_ns() < deadline {
+            narf_scheduler::sleep_pumps::run();
+            core::hint::spin_loop();
+        }
+    }
+    true
+}
+
+/// `dpm_show_time`: one device callback's duration, when
+/// `pm_print_times` is on.
+pub fn show_device_time(name: &str, phase: &str, elapsed_ns: u64) {
+    if !print_times() {
+        return;
+    }
+    TIMES_PRINTED.fetch_add(1, Ordering::Relaxed);
+    narf_console::write_str(&alloc::format!(
+        "PM: {phase} of {name} complete after {}.{:03} msecs\n",
+        elapsed_ns / 1_000_000,
+        (elapsed_ns % 1_000_000) / 1_000
+    ));
+}
+
+/// Restore defaults (`none`, both switches off, 5 s delay).
+#[doc(hidden)]
+pub fn __reset_for_test() {
+    set_test_level(PmTestLevel::None);
+    set_print_times(false);
+    set_debug_messages(false);
+    TEST_DELAY_MS.store(5000, Ordering::Release);
+    TIMES_PRINTED.store(0, Ordering::Release);
+}
+
+/// Shorten the observation wait so a kernel test does not sit out
+/// Linux's 5 s.
+#[doc(hidden)]
+pub fn __test_set_delay_ms(ms: u64) {
+    TEST_DELAY_MS.store(ms, Ordering::Release);
+}
+
+/// Device callbacks timed under `pm_print_times` since the reset.
+#[doc(hidden)]
+pub fn __test_times_printed() -> u64 {
+    TIMES_PRINTED.load(Ordering::Acquire)
+}
