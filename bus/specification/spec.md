@@ -1235,6 +1235,9 @@ pub fn pci_link::{speed_cap, width_cap}(&BusDevice) -> u8;
 pub fn pci_link::bandwidth_available(&BusDevice) -> (u8, u8);
 pub fn pci_link::narrowest_link(impl IntoIterator<Item = (u8, u8)>) -> (u8, u8);
 pub const fn pci_link::speed_mbps(speed: u8) -> u32;
+// pci_configure_ltr's ltr_path for firmware-enabled LTR; ltr_chain its fold.
+pub fn pci_link::ltr_path(&BusDevice) -> bool;
+pub fn pci_link::ltr_chain(impl IntoIterator<Item = (bool, bool)>) -> bool;
 // pci_driver_core: device lock, driver_override, dynamic IDs, bind / unbind.
 pub fn pci_driver_core::device_lock(BusAddr) -> Result<DeviceLockGuard, PciOpError>;
 pub fn pci_driver_core::device_trylock(BusAddr) -> Option<DeviceLockGuard>;

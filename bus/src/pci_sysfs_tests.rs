@@ -102,6 +102,17 @@ fn smoke_pci_link_caps_and_available_bandwidth() -> TestResult {
             return TestResult::Fail("pcie_get_speed_cap differs from max_link_speed");
         }
     }
+    // `pci_configure_ltr`: endpoint, switch ports, root port, nearest first.
+    use pci_link::ltr_chain;
+    if !ltr_chain([(true, false), (true, false), (true, false), (true, true)])
+        || ltr_chain([(true, false), (false, false), (true, true)])
+        || !ltr_chain([(true, false), (true, true), (false, false)])
+        || ltr_chain([(true, false), (true, false)])
+        || ltr_chain([(false, true)])
+        || ltr_chain([])
+    {
+        return TestResult::Fail("ltr_path chain");
+    }
     TestResult::Pass
 }
 kernel_test_in!("bus/pci_sysfs", smoke_pci_link_caps_and_available_bandwidth);

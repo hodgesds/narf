@@ -7,7 +7,8 @@
 //!
 //! Linux: `pci_speed_string` and `pcie_link_speed[]` (`drivers/pci/probe.c`),
 //! `pcie_get_supported_speeds` / `pcie_get_speed_cap` / `pcie_get_width_cap`
-//! and `pcie_bandwidth_available` (`drivers/pci/pci.c`), the
+//! and `pcie_bandwidth_available` (`drivers/pci/pci.c`), `pci_configure_ltr`'s
+//! `ltr_path` (`drivers/pci/probe.c`), the
 //! `PCIE_LNKCAP2_SLS2SPEED` / `PCIE_SPEED2MBS_ENC` decodes
 //! (`drivers/pci/pci.h`) and `pci_set_bus_speed` (`drivers/pci/probe.c`).
 
@@ -194,6 +195,48 @@ pub fn bandwidth_available(device: &BusDevice) -> (u8, u8) {
         next = crate::pci::upstream_bridge(&dev);
     }
     narrowest_link(chain)
+}
+
+/// `pci_configure_ltr`'s `ltr_path` over the chain from a function up to
+/// its root port, nearest first: each element is (`PCI_EXP_DEVCAP2_LTR` and
+/// `PCI_EXP_DEVCTL2_LTR_EN` both set, the element is a root port). A root
+/// port with LTR enabled starts the path; every function below it needs
+/// LTR enabled too. A chain that never reaches a root port has none.
+pub fn ltr_chain(chain: impl IntoIterator<Item = (bool, bool)>) -> bool {
+    for (enabled, root_port) in chain {
+        if !enabled {
+            return false;
+        }
+        if root_port {
+            return true;
+        }
+    }
+    false
+}
+
+/// `pdev->ltr_path` as `pci_configure_ltr` leaves it for LTR the firmware
+/// enabled (NARF's PCI core enables none itself): the function and every
+/// bridge above it, up to and including the root port, support LTR and
+/// have it enabled.
+pub fn ltr_path(device: &BusDevice) -> bool {
+    let mut chain = alloc::vec::Vec::new();
+    let mut next = Some(*device);
+    // A bus number bounds the depth, as in `upstream_bridge_commands`.
+    for _ in 0..256 {
+        let Some(dev) = next else { break };
+        let cap = pci_cfg::pcie_read32(&dev, exp::DEVCAP2).unwrap_or(0);
+        let ctl = pci_cfg::pcie_read16(&dev, exp::DEVCTL2).unwrap_or(0);
+        let root = pci_cfg::pcie_type(&dev) == Some(pci_cfg::port_type::ROOT_PORT);
+        chain.push((
+            cap & exp::DEVCAP2_LTR != 0 && ctl & exp::DEVCTL2_LTR_EN != 0,
+            root,
+        ));
+        if root {
+            break;
+        }
+        next = crate::pci::upstream_bridge(&dev);
+    }
+    ltr_chain(chain)
 }
 
 /// `max_link_speed`: `pci_speed_string(pcie_get_speed_cap(pdev))`.
