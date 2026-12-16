@@ -72,7 +72,9 @@ fn sigma1_small(x: u32) -> u32 {
     x.rotate_right(17) ^ x.rotate_right(19) ^ (x >> 10)
 }
 
-/// SHA-256 State
+/// SHA-256 State. `Clone` lets a caller hash a common prefix once and
+/// continue from the copy (SLH-DSA's `PK.seed` block).
+#[derive(Clone)]
 pub struct Sha256 {
     h: [u32; 8],
     block: [u8; 64],
