@@ -246,6 +246,10 @@ impl Poly1305 {
     /// Update the state with variable-length data.
     pub fn update(&mut self, data: &[u8]) {
         let mut pos = 0;
+        #[cfg(target_arch = "aarch64")]
+        if self.buffer_len == 0 {
+            pos = crate::arch::aarch64::poly1305_blocks(&mut self.h.0, &self.r.0, data);
+        }
         while pos < data.len() {
             let take = core::cmp::min(16 - self.buffer_len, data.len() - pos);
             self.buffer[self.buffer_len..self.buffer_len + take]

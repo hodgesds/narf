@@ -68,6 +68,10 @@ pub fn cmac_aes256_with_subkeys(
     if let Some(tag) = crate::arch::x86_64::cmac(aes_key, Some((k1, k2)), data) {
         return tag;
     }
+    #[cfg(target_arch = "aarch64")]
+    if let Some(tag) = crate::arch::aarch64::aes_cmac(aes_key, k1, k2, data) {
+        return tag;
+    }
     let cipher = Aes256::new(GenericArray::from_slice(aes_key));
     let block_count = data.len().div_ceil(16);
     let complete_last = block_count != 0 && data.len() % 16 == 0;

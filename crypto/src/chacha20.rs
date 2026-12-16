@@ -146,6 +146,10 @@ pub fn chacha20_init(key: &[u8; 32], nonce: &[u8; 12], counter: u32) -> [u32; 16
 /// ChaCha20 encryption/decryption function.
 /// Reference: <https://datatracker.ietf.org/doc/html/rfc8439#section-2.4>
 pub fn chacha20_xor(key: &[u8; 32], nonce: &[u8; 12], counter: u32, data: &mut [u8]) {
+    #[cfg(target_arch = "aarch64")]
+    if crate::arch::aarch64::chacha20_xor(key, nonce, counter, data).is_some() {
+        return;
+    }
     let mut state = chacha20_init(key, nonce, counter);
     let mut block = [0u8; 64];
 

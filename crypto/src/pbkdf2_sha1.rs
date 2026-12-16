@@ -131,6 +131,10 @@ impl Sha1 {
     }
 
     fn process_block(&mut self, block: &[u8; 64]) {
+        #[cfg(target_arch = "aarch64")]
+        if crate::arch::aarch64::sha1_blocks(&mut self.state, block) {
+            return;
+        }
         Self::compress_block(&mut self.state, block);
     }
 

@@ -13,7 +13,7 @@ use core::fmt;
 
 /// SHA-256 Constants (K)
 /// Reference: <https://nvlpubs.nist.gov/nistpubs/FIPS/NIST.FIPS.180-4.pdf#page=11> (Section 4.2.2)
-const K: [u32; 64] = [
+pub(crate) const K: [u32; 64] = [
     0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5,
     0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe, 0x9bdc06a7, 0xc19bf174,
     0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f, 0x4a7484aa, 0x5cb0a9dc, 0x76f988da,
@@ -116,6 +116,10 @@ impl Sha256 {
     /// Reference: <https://nvlpubs.nist.gov/nistpubs/FIPS/NIST.FIPS.180-4.pdf#page=22> (Section 6.2.2)
     fn process_block(&mut self) {
         let block = self.block;
+        #[cfg(target_arch = "aarch64")]
+        if crate::arch::aarch64::sha256_blocks(&mut self.h, &block) {
+            return;
+        }
         Self::compress_portable(&mut self.h, &block);
     }
 
@@ -181,6 +185,14 @@ impl Sha256 {
     pub fn update(&mut self, data: &[u8]) {
         let mut pos = 0;
         while pos < data.len() {
+            #[cfg(target_arch = "aarch64")]
+            if self.block_len == 0 && data.len() - pos >= 64 {
+                let n = (data.len() - pos) & !63;
+                if crate::arch::aarch64::sha256_blocks(&mut self.h, &data[pos..pos + n]) {
+                    pos += n;
+                    continue;
+                }
+            }
             let take = core::cmp::min(data.len() - pos, 64 - self.block_len);
             self.block[self.block_len..self.block_len + take]
                 .copy_from_slice(&data[pos..pos + take]);

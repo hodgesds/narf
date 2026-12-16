@@ -11,7 +11,7 @@
 
 use core::fmt;
 
-const K: [u64; 80] = [
+pub(crate) const K: [u64; 80] = [
     0x428a2f98d728ae22,
     0x7137449123ef65cd,
     0xb5c0fbcfec4d3b2f,
@@ -147,6 +147,14 @@ impl Sha512 {
         self.total_len += (data.len() as u128) * 8;
         let mut pos = 0;
         while pos < data.len() {
+            #[cfg(target_arch = "aarch64")]
+            if self.buffer_len == 0 && data.len() - pos >= 128 {
+                let n = (data.len() - pos) & !127;
+                if crate::arch::aarch64::sha512_blocks(&mut self.h, &data[pos..pos + n]) {
+                    pos += n;
+                    continue;
+                }
+            }
             let take = if 128 - self.buffer_len < data.len() - pos {
                 128 - self.buffer_len
             } else {
@@ -200,6 +208,10 @@ impl Sha512 {
     }
 
     fn compress(&mut self, block: &[u8; 128]) {
+        #[cfg(target_arch = "aarch64")]
+        if crate::arch::aarch64::sha512_blocks(&mut self.h, block) {
+            return;
+        }
         Self::compress_block(&mut self.h, block);
     }
 
