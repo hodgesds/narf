@@ -32,6 +32,10 @@ pub fn seal(
     body: &mut [u8],
 ) -> Result<[u8; TAG_LEN], Error> {
     validate(body.len())?;
+    #[cfg(all(target_arch = "x86_64", any(test, feature = "kernel")))]
+    if let Some(tag) = crate::arch::x86_64::ccmp_seal(key, nonce, aad, body) {
+        return Ok(tag);
+    }
     let cipher = Aes128::new(GenericArray::from_slice(key));
     let tag = authenticate(&cipher, nonce, aad, body);
     crypt(&cipher, nonce, body);
@@ -49,6 +53,14 @@ pub fn open(
     tag: &[u8; TAG_LEN],
 ) -> Result<(), Error> {
     validate(body.len())?;
+    #[cfg(all(target_arch = "x86_64", any(test, feature = "kernel")))]
+    if let Some(ok) = crate::arch::x86_64::ccmp_open(key, nonce, aad, body, tag) {
+        return if ok {
+            Ok(())
+        } else {
+            Err(Error::Authentication)
+        };
+    }
     let cipher = Aes128::new(GenericArray::from_slice(key));
     let mut plaintext = Zeroizing::new(body.to_vec());
     crypt(&cipher, nonce, &mut plaintext);
