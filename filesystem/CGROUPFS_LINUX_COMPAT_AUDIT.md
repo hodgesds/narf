@@ -45,7 +45,7 @@ The audit followed both the VFS surface and the task/accounting paths:
 | Limits on tree shape | `max` or a non-negative signed-int bound | `cgroup.max.depth` and `.descendants` reject malformed and out-of-range values. |
 | Namespaces | Paths are relative to the reader's cgroup namespace root; visible siblings use `..` | `/proc/<pid>/cgroup` projection computes the lowest common ancestor and emits relative components. |
 | Membership | Process placement is exclusive and inherited across fork | The reverse PID index moves a task atomically through controller prechecks/hooks; fork and clone hooks inherit membership. |
-| Freeze/kill | Non-root control files use Linux value syntax; kill is invalid for a threaded cgroup | Freezer state/events and recursive kill are wired; threaded kill is rejected. |
+| Freeze/kill | Non-root control files use Linux value syntax; kill is invalid for a threaded cgroup; the freezer traps each thread (`JOBCTL_TRAP_FREEZE`), not the process, without job-control signals | Freezer state/events and recursive kill are wired; threaded kill is rejected. `cgroup.freeze` reaches each thread in the subtree whose effective state changes; moves into and out of a frozen cgroup and new threads follow it; a frozen thread keeps its signals pending, reads as `S`, and SIGKILL still ends it. |
 | Threaded transition | A populated/domain-controller cgroup cannot become threaded | The writable transition validates population and domain-only controllers and that the parent's threaded domain is valid and can anchor a threaded subtree. |
 | Thread mode | `cgroup.type` is derived (`domain`, `threaded`, `domain threaded`, `domain invalid`); `cgroup.threads` moves one thread within its threaded domain; threaded cgroups see only `cpu`, `cpuset`, `perf_event` and `pids` | Only "threaded" is stored and the other types follow from the tree, reverting when threaded children go away. `cgroup.threads` lists every thread including leaders and moves one thread (or just the leader), refusing cross-domain moves with `EOPNOTSUPP`. `cgroup.procs` moves every thread, lists a thread root's whole threaded subtree, and refuses reads on a threaded cgroup. Migrations run `cgroup_migrate_vet_dst`, subtree_control runs `cgroup_vet_subtree_control_enable`, and a fork starts in the forking thread's cgroup. |
 | Local statistics | Current Linux exposes `cgroup.stat.local` and `cpu.stat.local` | Both files are present at the correct levels; unsupported freezer/throttle duration counters report honest zeroes. |
@@ -126,9 +126,9 @@ conformance.
 6. **perf_event sampling breadth.** `PERF_SAMPLE_CGROUP` is still refused,
    and a task moved out of a cgroup while it runs keeps that cgroup's events
    until its next switch-out instead of switching them out at the move.
-7. **Threaded freeze granularity.** `cgroup.freeze` on a threaded
-   cgroup stops whole processes whose leader sits there instead of only the
-   threads placed in it, because the freeze hook works per process.
+7. **Freezer completion reporting.** `cgroup.events` reports `frozen 1` as
+   soon as `cgroup.freeze` is written, while Linux waits until every thread
+   in the subtree has entered the freezer trap.
 
 ## Regression coverage
 
@@ -136,7 +136,7 @@ Kernel smokes cover core root/non-root placement, stable kernfs metadata,
 sync/async readdir agreement, ordered subtree-control writes, child-delegation
 dependencies, namespace-relative sibling paths, populated threaded-transition
 rejection, threaded kill rejection, derived thread-mode types, per-thread
-`cgroup.threads` moves, threaded-controller rules, PSI feature absence/presence, strict CPU
+`cgroup.threads` moves, per-thread freeze, threaded-controller rules, PSI feature absence/presence, strict CPU
 and I/O parsing, cpuset v2 file shape, registered misc resource rendering, hugetlb file
 placement, limits, charging, events, and uncharge, perf cgroup events'
 open rules, member-only counting and clocks, and root controller-file

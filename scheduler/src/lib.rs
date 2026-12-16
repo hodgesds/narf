@@ -95,6 +95,7 @@ pub mod cpu_lifecycle;
 pub mod cputime;
 #[cfg(feature = "kernel-test")]
 mod cputime_tests;
+pub mod domain_scope;
 pub mod donation;
 pub mod eevdf;
 pub mod isolation;

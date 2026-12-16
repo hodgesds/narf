@@ -43,86 +43,13 @@ use crate::registry::{BlockDeviceSync, BlockIoError};
 #[path = "dm_crypt_tests.rs"]
 mod dm_crypt_tests;
 
-/// Synchronous KEYS entry, using the same scheduler and hardware transitions
-/// as module/BPF confinement. Never retained over backing I/O or an await.
-struct KeysScope {
-    previous: Option<u8>,
-    saved: Option<<narf_arch::Domain as narf_arch::DomainPrimitive>::SavedState>,
-    #[cfg(target_arch = "aarch64")]
-    tco: Option<bool>,
-    _preempt: narf_scheduler::PreemptGuard,
-    _not_send: core::marker::PhantomData<*mut ()>,
-}
-impl KeysScope {
-    fn enter() -> Self {
-        use narf_arch::DomainPrimitive;
-        let preempt = narf_scheduler::preempt_disable();
-        if current_domain() == DomainId::KEYS {
-            return Self {
-                previous: None,
-                saved: None,
-                #[cfg(target_arch = "aarch64")]
-                tco: None,
-                _preempt: preempt,
-                _not_send: core::marker::PhantomData,
-            };
-        }
-        let previous = narf_scheduler::enter_domain_scope(DomainId::KEYS.raw());
-        #[cfg(target_arch = "x86_64")]
-        let active = narf_arch::x86_64::pks::is_active() || narf_arch::x86_64::pcid::is_active();
-        #[cfg(target_arch = "aarch64")]
-        let active = narf_arch::aarch64::mte::supported();
-        #[cfg(target_arch = "aarch64")]
-        let tco = active.then(|| {
-            // SAFETY: MTE is present, and preemption is pinned for this scope.
-            unsafe { narf_arch::aarch64::mte::tco() }
-        });
-        let saved = if active {
-            #[cfg(target_arch = "aarch64")]
-            // SAFETY: MTE is present. Enable checking as module entry does;
-            // exception entry can otherwise leave TCO masking tag faults.
-            unsafe {
-                narf_arch::aarch64::mte::set_tco(false);
-            }
-            // SAFETY: a hardware backend is active, both domains are valid,
-            // and preemption remains disabled until matching restoration.
-            // FRAME stays accessible for the kernel stack, copied ioctl
-            // input, block buffers and existing key storage. No user pointer
-            // is dereferenced and no backing driver is called in this scope.
-            Some(unsafe {
-                narf_arch::Domain::enter_domain(DomainId::FRAME.raw(), DomainId::KEYS.raw())
-            })
-        } else {
-            None
-        };
-        Self {
-            previous: Some(previous),
-            saved,
-            #[cfg(target_arch = "aarch64")]
-            tco,
-            _preempt: preempt,
-            _not_send: core::marker::PhantomData,
-        }
-    }
-}
-impl Drop for KeysScope {
-    fn drop(&mut self) {
-        use narf_arch::DomainPrimitive;
-        if let Some(saved) = self.saved {
-            // SAFETY: matching entry above, still pinned to the same CPU;
-            // restore caller rights before returning to its logical domain.
-            unsafe { narf_arch::Domain::exit_domain(saved) };
-        }
-        #[cfg(target_arch = "aarch64")]
-        if let Some(tco) = self.tco {
-            // SAFETY: restore this CPU's original PSTATE.TCO, captured above.
-            unsafe { narf_arch::aarch64::mte::set_tco(tco) };
-        }
-        if let Some(previous) = self.previous {
-            narf_scheduler::exit_domain_scope(previous);
-        }
-    }
-}
+/// Synchronous KEYS entry: the shared built-in domain scope
+/// (`narf_scheduler::domain_scope`, #4011 S4), which this file used to
+/// hand-roll. Never retained over backing I/O or an await; FRAME stays
+/// accessible for the kernel stack, copied ioctl input, block buffers
+/// and existing key storage, and no user pointer is dereferenced and
+/// no backing driver is called inside the scope.
+type KeysScope = narf_scheduler::domain_scope::BuiltinDomainScope;
 
 /// LUKS metadata generation detected on a block device.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
@@ -355,7 +282,7 @@ impl Drop for VkBytes {
     /// volatile the compiler is free to drop the writes since no
     /// subsequent read of `self.0` is reachable.
     fn drop(&mut self) {
-        let _keys = KeysScope::enter();
+        let _keys = KeysScope::enter(DomainId::KEYS);
         for b in self.bytes.iter_mut() {
             // SAFETY: `b` is a live, exclusive reference into a
             // local-to-this-Drop array; volatile write of a u8 is
@@ -594,7 +521,7 @@ impl EncryptedBlockDevice {
             return Err(DmCryptError::InvalidKeyLength);
         }
         Self::from_dm_crypt_key(inner, params, || {
-            let _keys = KeysScope::enter();
+            let _keys = KeysScope::enter(DomainId::KEYS);
             VkBytes::from_slice(key).map_err(|_| DmCryptError::InvalidKeyLength)
         })
     }
@@ -673,7 +600,7 @@ impl EncryptedBlockDevice {
             return Err(DmCryptError::InvalidKeyLength);
         }
         Self::from_dm_crypt_key(inner, params, || {
-            let _keys = KeysScope::enter();
+            let _keys = KeysScope::enter(DomainId::KEYS);
             let mut key = Zeroizing::new(alloc::vec![0u8; hex.len() / 2]);
             for (out, pair) in key.iter_mut().zip(hex.as_bytes().chunks_exact(2)) {
                 let hi = (pair[0] as char)
@@ -732,7 +659,7 @@ impl EncryptedBlockDevice {
         if first_sector % sector_scale != 0 {
             return Err(BlockIoError::OutOfRange);
         }
-        let _keys = KeysScope::enter();
+        let _keys = KeysScope::enter(DomainId::KEYS);
         if self.iv_large_sectors || sector_scale == 1 {
             return self.crypt_units(encrypt, first_sector / sector_scale, data);
         }

@@ -1306,6 +1306,37 @@ kernel_test_in!(
     smoke_domain_placement_resolves_text_domain
 );
 
+fn smoke_frame_confinement_reclaims_scratch_key() -> TestResult {
+    // #4011 S5 slice 1: gate off keeps today's SCRATCH fallback;
+    // gate on refuses undeclared, explicit-scratch, and aliased
+    // key-15 placements, while a declared domain still resolves.
+    crate::domain::__reset_for_test();
+    crate::domain::install_standard_domains();
+    crate::domain::register_domain("tcb_alias", narf_lib::id::DomainId::FRAME_TCB);
+    use crate::domain::DomainError;
+    if crate::domain::resolve_module_gated("", false) != Ok(narf_lib::id::DomainId::SCRATCH) {
+        return TestResult::Fail("gate off: undeclared should fall back to SCRATCH");
+    }
+    if crate::domain::resolve_module_gated("", true) != Err(DomainError::ScratchReclaimed) {
+        return TestResult::Fail("gate on: undeclared module must be refused");
+    }
+    if crate::domain::resolve_module_gated("scratch", true) != Err(DomainError::ScratchReclaimed) {
+        return TestResult::Fail("gate on: explicit scratch must be refused");
+    }
+    if crate::domain::resolve_module_gated("tcb_alias", true) != Err(DomainError::ScratchReclaimed)
+    {
+        return TestResult::Fail("gate on: key-15 alias must be refused");
+    }
+    if crate::domain::resolve_module_gated("net", true) != Ok(narf_lib::id::DomainId::DRIVER_0) {
+        return TestResult::Fail("gate on: declared domain must still resolve");
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "modules/domain",
+    smoke_frame_confinement_reclaims_scratch_key
+);
+
 fn smoke_lifecycle_loading_to_live() -> TestResult {
     crate::registry::__reset_for_test();
     crate::symbols::__reset_for_test();
@@ -2285,6 +2316,114 @@ kernel_test_in!(
     "modules/domain",
     smoke_domain_scope_tracks_the_current_domain
 );
+
+/// #4011 S2: a domain-enforcement fault inside armed module code is
+/// contained by the entry trampoline instead of panicking, and the
+/// classifier refuses everything that is not an enforcement refusal.
+///
+/// The fault is real: loading the base of DRIVER_0's private slot
+/// (PML4 265) from inside a SCRATCH scope is not-present in every
+/// table this runner has — under PCID because only DRIVER_0's clone
+/// carries the slot, unenforced because nothing maps it — so the
+/// trap handler, classifier, entry scan and trampoline resume all
+/// execute. The armed image range is the page holding the faulting
+/// function, standing in for a module image.
+#[cfg(target_arch = "x86_64")]
+fn smoke_domain_fault_contained_by_trampoline() -> TestResult {
+    use narf_arch::x86_64::domain_fault::{
+        classify, contained_count, run_guarded, DomainFaultKind,
+    };
+    use narf_lib::id::DomainId;
+
+    // Classifier: only enforcement refusals qualify.
+    let private_base = 0xFFFF_0000_0000_0000u64 | ((256 + 9) << 39);
+    let cases = [
+        // PF_PK present supervisor: contained.
+        (
+            (1 << 5) | 1,
+            0xFFFF_8000_0000_0000,
+            15,
+            Some(DomainFaultKind::ProtectionKey),
+        ),
+        // PF_PK from user: signal surface, not containment.
+        ((1 << 5) | 1 | (1 << 2), 0x1000, 15, None),
+        // Other domain's private slot, not-present: contained.
+        (0, private_base, 15, Some(DomainFaultKind::PrivateSlot)),
+        // Own private slot: a bug in the owner, not a fence refusal.
+        (0, private_base, 9, None),
+        // Confined BPF slot from a driver domain: contained; from BPF: no.
+        (
+            0,
+            0xFFFF_0000_0000_0000 | (273 << 39),
+            15,
+            Some(DomainFaultKind::ConfinedSlot),
+        ),
+        (0, 0xFFFF_0000_0000_0000 | (273 << 39), 14, None),
+        // FRAME faults are kernel bugs, never containment.
+        (0, private_base, 0, None),
+        // Ordinary not-present kernel address: panic surface.
+        (0, 0xFFFF_8000_0000_1000, 15, None),
+        // Present-page violation without PF_PK (read-only text): no.
+        (1 | (1 << 1), 0xFFFF_8000_0000_1000, 15, None),
+    ];
+    for (ec, addr, domain, want) in cases {
+        if classify(ec, addr, domain) != want {
+            return TestResult::Fail("domain fault classifier verdict drifted");
+        }
+    }
+
+    #[inline(never)]
+    extern "C" fn load_foreign_private_slot() -> u8 {
+        // SAFETY: deliberately faulting load; the trampoline below is
+        // armed for exactly this address and range.
+        unsafe { core::ptr::read_volatile(private_base_addr() as *const u8) }
+    }
+    #[inline(never)]
+    fn private_base_addr() -> u64 {
+        0xFFFF_0000_0000_0000u64 | ((256 + 9) << 39)
+    }
+
+    let owner = narf_scheduler::current_task_id().raw();
+    let rip = load_foreign_private_slot as usize as u64;
+    let (lo, hi) = (rip & !0xFFF, (rip & !0xFFF) + 0x1000);
+
+    // Normal return passes through untouched.
+    match run_guarded(owner, DomainId::SCRATCH.raw(), lo, hi, || 7u8) {
+        Ok(7) => {}
+        _ => return TestResult::Fail("guarded call did not return its value"),
+    }
+
+    let before = contained_count();
+    let scope = crate::domain::enter(DomainId::SCRATCH);
+    let outcome = run_guarded(owner, DomainId::SCRATCH.raw(), lo, hi, || {
+        load_foreign_private_slot()
+    });
+    crate::domain::exit(scope);
+    match outcome {
+        Err(fault)
+            if fault.kind == DomainFaultKind::PrivateSlot
+                && fault.addr == private_base
+                && fault.domain == DomainId::SCRATCH.raw() => {}
+        Err(_) => return TestResult::Fail("contained fault misclassified"),
+        Ok(_) => return TestResult::Fail("foreign private-slot load did not fault"),
+    }
+    if contained_count() != before + 1 {
+        return TestResult::Fail("contained fault was not counted");
+    }
+
+    // Quarantine is one-way from Live and refuses re-entry by state.
+    let module = arc_test_module("fault_quarantine", 0x1225);
+    *module.state.lock() = crate::lifecycle::ModuleState::Live;
+    if !crate::fault_guard::quarantine(&module)
+        || *module.state.lock() != crate::lifecycle::ModuleState::Quarantined
+        || crate::fault_guard::quarantine(&module)
+    {
+        return TestResult::Fail("quarantine transition is not one-way from Live");
+    }
+    TestResult::Pass
+}
+#[cfg(target_arch = "x86_64")]
+kernel_test_in!("modules/domain", smoke_domain_fault_contained_by_trampoline);
 
 /// Measurement for `domain-stacks.md`: what scrubbing the kernel stack on
 /// domain-scope exit would cost.

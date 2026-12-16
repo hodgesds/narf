@@ -31,7 +31,9 @@
 //!
 //! ## Interrupt-driven RX
 //!
-//! The console PL011 (the one `stdout_pl011` selects) is IRQ-fed,
+//! The console PL011 (the one `stdout_console_node` selects as a
+//! PL011; when `stdout-path` names the mini-UART there is none and
+//! every PL011 here is a non-console port) is IRQ-fed,
 //! mirroring Linux `pl011_startup` / `pl011_int` and NARF's x86 IRQ 4
 //! path: `IFLS` gets the ARM vendor trigger levels, `IMSC` unmasks
 //! RX + receive-timeout, and the handler drains the FIFO into
@@ -326,7 +328,13 @@ fn register_pl011s() {
         // the port keeps the firmware's line settings with no
         // stated rate — never an invented UARTCLK.
         narf_clk::register_dt_fixed_clocks(blob);
-        let console = narf_firmware_fdt::console::stdout_pl011(blob);
+        // Only a PL011 console arms console RX here: when
+        // stdout-path names the mini-UART, the PL011 is some other
+        // consumer's port (Bluetooth H5 on the Pi) and draining it
+        // into the console ring would steal its bytes.
+        let console = narf_firmware_fdt::console::stdout_console_node(blob)
+            .filter(|node| node.kind == narf_firmware_fdt::console::ConsoleKind::Pl011)
+            .map(|node| node.base);
         let blank = narf_firmware_fdt::console::Pl011Node {
             base: 0,
             size: 0,

@@ -30,6 +30,10 @@ pub fn early_init(base: PhysAddr, uart: UartKind);
 /// The PL011 backend derives baud divisors from it; `None` keeps
 /// the QEMU virt 24 MHz assumption for a UART firmware left
 /// disabled, and a firmware-enabled UART keeps its line settings.
+/// `UartKind::Bcm2835Aux` (aarch64 mini-UART) never derives a
+/// divisor here: the aux clock rate is unresolved this early, so
+/// the firmware-programmed baud is preserved and only IRQ mask,
+/// 8-bit line and RX/TX enable are written.
 pub fn early_init_with_clock(base: PhysAddr, uart: UartKind, clock_hz: Option<u32>);
 
 /// PL011 `(IBRD, FBRD)` for `baud` from `clock_hz`; `None` when
@@ -270,7 +274,10 @@ goes silent at the worst possible moment.
 
 ### aarch64
 - PL011 UART on QEMU virt (MMIO at `0x0900_0000`).
-- Real hardware: usually PL011 via devicetree; configurable.
+- Real hardware: the UART `chosen.stdout-path` names via
+  devicetree — PL011, or the BCM2835 mini-UART on a Raspberry Pi
+  routing its console there; PL011 fallback when it names
+  nothing usable.
 
 ## 6. Dependencies
 
