@@ -21,7 +21,10 @@
 //! - [`algs`]: the crypto-API implementations. [`algs::register_algs`]
 //!   is the one registration entry point and hands the registry trait
 //!   objects only, so the driver can move into a loadable module
-//!   unchanged.
+//!   unchanged;
+//! - [`model`]: a software device behind the same transport, for the
+//!   kernel tests (`drivers/virtio/crypto`) of what QEMU's backend does
+//!   not implement.
 //!
 //! Probe registers what the device advertises at priority 150 (Linux's
 //! virtio priority) with `offload: true`. Bound devices are listed by
@@ -45,7 +48,10 @@ pub mod algs;
 pub mod der;
 pub mod device;
 pub mod engine;
+pub mod model;
 pub mod proto;
+
+mod tests;
 
 pub use algs::{register_algs, unregister_algs, Registration, PRIORITY_VIRTIO};
 pub use device::VirtioCryptoPci;
