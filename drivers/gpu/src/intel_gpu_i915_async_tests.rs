@@ -283,7 +283,10 @@ fn smoke_i915_object_async_real_overlap_prime_cpu_exclusion_and_retirement() -> 
     assert_eq!(context_b.engine(), Engine::Bcs8);
     assert!(!Arc::ptr_eq(&context_a, &context_b));
     assert_eq!(object.dma_buf.resv.fences(DmaResvUsage::Write).len(), 2);
-    finish_policy(&mut gt, &w, &fence_b, &mut registered, 521, 2);
+    // A stays registered: wait for B's own retirement.
+    finish_policy_until(&mut gt, &w, &fence_b, &mut registered, 521, 2, |_| {
+        !context_b.busy()
+    });
     assert_eq!(registered.get(&guc_a), Some(&base_a));
     assert_eq!(device_word(&object, 0x80), 0);
     assert_eq!(device_word(&object, 0x84), 0x18180002);

@@ -583,7 +583,10 @@ fn smoke_parallel_matrix_queued_placement_progress_and_finished_lane_exclusion()
             let (_, done) = gt
                 .submit_user_batch(start, busy.clone(), UserBatch(batch))
                 .unwrap();
-            finish(&mut gt, &w, &done, &mut registered, start + 1);
+            // The gang stays in flight: wait for this job's own retirement.
+            finish_policy_until(&mut gt, &w, &done, &mut registered, start + 1, 2, |_| {
+                !busy.busy()
+            });
             assert_eq!(result.verify(), Ok(()));
             assert!(context.busy() && fence.result().is_none());
         }

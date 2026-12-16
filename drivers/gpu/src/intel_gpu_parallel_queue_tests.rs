@@ -806,7 +806,10 @@ fn smoke_parallel_queue_queued_gang_progress_and_finished_lane_exclusion() -> Te
             let (_, done) = gt
                 .submit_user_batch(start, busy.clone(), UserBatch(batch))
                 .unwrap();
-            finish(&mut gt, &w, &done, &mut registered, start + 1);
+            // The gang stays in flight: wait for this job's own retirement.
+            finish_policy_until(&mut gt, &w, &done, &mut registered, start + 1, 2, |_| {
+                !busy.busy()
+            });
             assert_eq!(result.verify(), Ok(()));
             assert!(!busy.busy() && !busy.banned());
             assert!(context.busy() && !context.banned() && fence.result().is_none());
