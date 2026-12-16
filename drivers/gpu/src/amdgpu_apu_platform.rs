@@ -112,10 +112,9 @@ struct Retained {
 }
 static TELEMETRY: Mutex<Option<Retained>> = Mutex::new(None);
 
-/// The `/sys/class/hwmon/hwmon<N>` index this owner published, for the
+/// The class node's index and the PCI device directory, for the
 /// device-directory node of the same device.
-static CLASS_INDEX: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(u32::MAX);
-static DEVICE_PUBLISHED: AtomicBool = AtomicBool::new(false);
+static DEVICE_NODE: crate::amdgpu_hwmon::DeviceNode = crate::amdgpu_hwmon::DeviceNode::new();
 
 /// No APU attribute is writable (the Linux APU set has no power caps),
 /// so no store ever runs; the shared helper still takes one. Refuse,
@@ -126,15 +125,12 @@ fn store(_name: &str, _bytes: &[u8]) -> Result<(), FsError> {
 
 /// Publish this card's hwmon node under its PCI device directory
 /// (`.../device/hwmon/hwmon<N>`), the Linux path, with the same attributes
-/// as the class node. No-op until the class node exists: the attach runs
-/// at the top of `amdgpu_platform::start()`, before the Stage::Late DRM
-/// projection populates the device directory. A re-populate finds the
-/// existing node.
+/// as the class node, once both exist, in whichever order the attach and
+/// the Stage::Late DRM projection run ([`crate::amdgpu_hwmon::DeviceNode`]).
 pub(crate) fn publish_device_hwmon(dev_kobj: &alloc::sync::Arc<narf_filesystem::sysfs::Kobject>) {
-    let index = CLASS_INDEX.load(core::sync::atomic::Ordering::Acquire);
-    if index == u32::MAX || DEVICE_PUBLISHED.swap(true, core::sync::atomic::Ordering::AcqRel) {
-        return;
-    }
+    DEVICE_NODE.device_dir(dev_kobj, publish_device);
+}
+fn publish_device(dev_kobj: &alloc::sync::Arc<narf_filesystem::sysfs::Kobject>, index: u32) {
     crate::amdgpu_hwmon::publish_under_device(
         dev_kobj,
         index,
@@ -334,7 +330,7 @@ pub(crate) fn attach() {
     if let Some(index) = crate::amdgpu_hwmon::publish(attributes(), |name| {
         narf_filesystem::wait_sync(show(&mut Owner, name))
     }) {
-        CLASS_INDEX.store(index, Ordering::Release);
+        DEVICE_NODE.class_node(index, publish_device);
     }
     let _ = writeln!(
         narf_console::Writer,

@@ -541,26 +541,23 @@ pub(crate) fn publish(limits: Option<Limits>) -> Option<u32> {
         store,
     );
     if let Some(index) = index {
-        CLASS_INDEX.store(index, core::sync::atomic::Ordering::Release);
+        DEVICE_NODE.class_node(index, publish_device);
     }
     index
 }
 
-/// The `/sys/class/hwmon/hwmon<N>` index this owner published, for the
+/// The class node's index and the PCI device directory, for the
 /// device-directory node of the same device.
-static CLASS_INDEX: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(u32::MAX);
-static DEVICE_PUBLISHED: core::sync::atomic::AtomicBool =
-    core::sync::atomic::AtomicBool::new(false);
+static DEVICE_NODE: crate::amdgpu_hwmon::DeviceNode = crate::amdgpu_hwmon::DeviceNode::new();
 
 /// Publish this card's hwmon node under its PCI device directory
 /// (`.../device/hwmon/hwmon<N>`), the Linux path, with the same attributes
-/// as the class node. No-op until the class node exists; a re-populate
-/// finds the existing node.
+/// as the class node, once both exist, in whichever order they arrive
+/// ([`crate::amdgpu_hwmon::DeviceNode`]).
 pub(crate) fn publish_device_hwmon(dev_kobj: &alloc::sync::Arc<narf_filesystem::sysfs::Kobject>) {
-    let index = CLASS_INDEX.load(core::sync::atomic::Ordering::Acquire);
-    if index == u32::MAX || DEVICE_PUBLISHED.swap(true, core::sync::atomic::Ordering::AcqRel) {
-        return;
-    }
+    DEVICE_NODE.device_dir(dev_kobj, publish_device);
+}
+fn publish_device(dev_kobj: &alloc::sync::Arc<narf_filesystem::sysfs::Kobject>, index: u32) {
     let limits = snapshot().and_then(|s| s.limits);
     crate::amdgpu_hwmon::publish_under_device(
         dev_kobj,

@@ -23,7 +23,7 @@
 use crate::amdgpu_smu_navi31 as smu;
 use crate::amdgpu_smu_navi31_telemetry::{Limits, Metrics, CRIT_HYST_MILLI};
 use alloc::{string::String, vec::Vec};
-use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use narf_filesystem::FsError;
 use narf_lib::{mutex::Mutex, sync::IrqSafeSpinLock};
 static GENERATION: AtomicU64 = AtomicU64::new(0);
@@ -560,14 +560,13 @@ pub fn publish(limits: Option<Limits>) {
         store,
     );
     if let Some(index) = index {
-        CLASS_INDEX.store(index, Ordering::Release);
+        DEVICE_NODE.class_node(index, publish_device);
     }
 }
 
-/// The `/sys/class/hwmon/hwmon<N>` index this owner published, for the
+/// The class node's index and the PCI device directory, for the
 /// device-directory node of the same device.
-static CLASS_INDEX: AtomicU32 = AtomicU32::new(u32::MAX);
-static DEVICE_PUBLISHED: AtomicBool = AtomicBool::new(false);
+static DEVICE_NODE: crate::amdgpu_hwmon::DeviceNode = crate::amdgpu_hwmon::DeviceNode::new();
 
 fn store(name: &'static str, bytes: &[u8]) -> Result<(), FsError> {
     if name != "power1_cap" {
@@ -605,15 +604,13 @@ fn store(name: &'static str, bytes: &[u8]) -> Result<(), FsError> {
 
 /// Publish this card's hwmon node under its PCI device directory
 /// (`.../device/hwmon/hwmon<N>`), the Linux path, with the same
-/// attributes as the class node. No-op until the class node exists:
-/// the platform seeds/starts during boot, before the Stage::Late DRM
-/// projection populates the device directory. A re-populate finds the
-/// existing node.
+/// attributes as the class node, once both exist: the Stage::Late DRM
+/// projection usually populates the directory before the platform
+/// starts ([`crate::amdgpu_hwmon::DeviceNode`]).
 pub fn publish_device_hwmon(dev_kobj: &alloc::sync::Arc<narf_filesystem::sysfs::Kobject>) {
-    let index = CLASS_INDEX.load(Ordering::Acquire);
-    if index == u32::MAX || DEVICE_PUBLISHED.swap(true, Ordering::AcqRel) {
-        return;
-    }
+    DEVICE_NODE.device_dir(dev_kobj, publish_device);
+}
+fn publish_device(dev_kobj: &alloc::sync::Arc<narf_filesystem::sysfs::Kobject>, index: u32) {
     let limits = snapshot().and_then(|s| s.limits);
     crate::amdgpu_hwmon::publish_under_device(
         dev_kobj,

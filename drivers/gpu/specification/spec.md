@@ -6041,7 +6041,12 @@ wins per domain. The hwmon node is linked from the DRM device node as
 `../../../../class/hwmon/hwmon<N>`, as on Linux: `amdgpu_hwmon::publish`
 returns the node name, the platform links it when the PCI device node
 already exists, and the sysfs projection completes the link from the
-recorded name if hwmon published first.
+recorded name if hwmon published first. Each generation's own
+device-directory publication (Navi22, Navi31, Navi48, APU) goes through one
+`amdgpu_hwmon::DeviceNode`: `class_node(index, publish)` records the class
+index, `device_dir(dir, publish)` the PCI device directory, and whichever
+arrives second publishes, once, outside the lock, so the link appears in
+either initcall order.
 They issue no mailbox transaction. Stores accept one decimal profile ID or
 `6 <clock> <fps> <min_type> <min_mhz> <booster_type> <booster_mhz> <limit>
 <error> <error_rate>`; clock 0 is GFXCLK and 1 FCLK. Surrounding whitespace is
