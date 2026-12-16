@@ -96,7 +96,7 @@ static BPF_JIT_KALLSYMS: AtomicU32 = AtomicU32::new(0);
 // `net/core/default_qdisc` lives in `narf_lib::sysctl::core`: procfs
 // writes the name, `net/src/txq.rs` grafts it on default queues at
 // activation. Only implemented qdiscs (`pfifo_fast`, `pfifo`,
-// `fq_codel`, `fq`) are accepted; anything else (`cake`, ...) is
+// `pfifo_head_drop`, `bfifo`, `fq_codel`, `fq`) are accepted; anything else (`cake`, ...) is
 // rejected rather than stored-and-ignored, mirroring Linux's
 // `proc_do_default_qdisc` (`net/core/sysctl_net_core.c`), which only
 // accepts a registered qdisc name.
