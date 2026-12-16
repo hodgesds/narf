@@ -59,3 +59,65 @@ fn live_decoded_ram_bar_survives_sizing() -> TestResult {
     }
 }
 kernel_test_in!("bus/bar/vfio", live_decoded_ram_bar_survives_sizing);
+
+/// #4016: MmioRegion bounds. Checked accessors refuse out-of-region
+/// offsets without touching memory; subregions enforce the narrower
+/// bound. The region is backed by an owned RAM frame so in-bounds
+/// accesses are safe.
+fn mmio_region_bounds_enforced() -> TestResult {
+    let Ok(frame) = narf_memory::alloc_pages_on(0, 0) else {
+        return TestResult::Skip("frame allocator drained");
+    };
+    let phys = frame.start_address();
+    // SAFETY: the frame is exclusively owned; RAM claim + write-back map.
+    let window = unsafe { narf_memory::ioremap_cap::claim_ram_window(phys.raw(), 0x1000) };
+    let Ok(window) = window else {
+        narf_memory::free_pages(frame, 0);
+        return TestResult::Fail("RAM window claim refused");
+    };
+    // SAFETY: exclusive frame, write-back.
+    let mapping = unsafe {
+        narf_memory::ioremap::ioremap_window(&window, narf_memory::ioremap::MmioAttrs::WriteBack)
+    };
+    let Ok(mapping) = mapping else {
+        narf_memory::free_pages(frame, 0);
+        return TestResult::Fail("RAM window mapping failed");
+    };
+    let region = MmioRegion {
+        phys,
+        virt: mapping.va(),
+        len: 0x100,
+        kind: BarKind::Mmio64 {
+            prefetchable: false,
+        },
+    };
+    // SAFETY: in-bounds accesses hit the owned frame via the direct map.
+    let in_bounds = unsafe {
+        region.write32(0xFC, 0xCAFE_F00D);
+        region.read32(0xFC)
+    };
+    if in_bounds != 0xCAFE_F00D || !region.contains(0xFC, 4) || region.contains(0xFD, 4) {
+        // SAFETY: no access through the mapping is outstanding.
+        unsafe { narf_memory::ioremap::iounmap(mapping) };
+        narf_memory::free_pages(frame, 0);
+        return TestResult::Fail("in-bounds MmioRegion access failed");
+    }
+    // SAFETY: out-of-bounds checked accesses must not touch memory.
+    let refused = unsafe {
+        region.try_read32(0x100).is_none()
+            && !region.try_write32(0x100, 1)
+            && region.try_read32(0xFC) == Some(0xCAFE_F00D)
+    };
+    let sub = region.subregion(0x80, 0x80);
+    let sub_ok = matches!(&sub, Some(s) if s.len == 0x80 && s.phys.raw() == phys.raw() + 0x80)
+        && region.subregion(0x80, 0x81).is_none()
+        && region.subregion(0, 0).is_none();
+    // SAFETY: no access through the mapping is outstanding.
+    unsafe { narf_memory::ioremap::iounmap(mapping) };
+    narf_memory::free_pages(frame, 0);
+    if !refused || !sub_ok {
+        return TestResult::Fail("MmioRegion bounds not enforced");
+    }
+    TestResult::Pass
+}
+kernel_test_in!("bus/bar", mmio_region_bounds_enforced);
