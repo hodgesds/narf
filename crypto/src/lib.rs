@@ -58,6 +58,7 @@ pub mod cmac_aes128;
 pub mod cmac_aes256;
 pub mod curve25519;
 pub mod des;
+pub mod drbg;
 pub mod ed25519;
 #[cfg(feature = "kernel")]
 mod entropy;
@@ -80,6 +81,7 @@ pub mod hkdf;
 #[cfg(feature = "kernel")]
 pub mod hwrng;
 pub mod hybrid;
+pub mod jitter;
 pub mod md5;
 pub mod michael_mic;
 pub mod mldsa;

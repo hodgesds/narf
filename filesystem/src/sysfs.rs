@@ -79,6 +79,7 @@ mod firmware_efi;
 #[cfg(target_arch = "x86_64")]
 mod firmware_memmap;
 mod hugetlb;
+mod hw_random;
 pub(crate) mod kernel_irq;
 mod ksm;
 mod ksysfs;
@@ -5764,6 +5765,10 @@ fn builtin_providers() -> Vec<SysfsProvider> {
         SysfsProvider {
             name: "clocksource",
             populate: clocksource::populate
+        },
+        SysfsProvider {
+            name: "hw_random",
+            populate: hw_random::populate
         },
         SysfsProvider {
             name: "edac",

@@ -1387,6 +1387,7 @@ dependencies = [
 name = "narf-drivers-crypto"
 version = "7.0.0"
 dependencies = [
+ "narf-arch",
  "narf-bus",
  "narf-capabilities",
  "narf-console",

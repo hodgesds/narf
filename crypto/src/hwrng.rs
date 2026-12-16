@@ -1,8 +1,25 @@
-// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-License-Identifier: GPL-2.0-only
 // SPDX-FileCopyrightText: NARF contributors
-// Related Linux source (v7.3-rc4): drivers/char/hw_random/core.c,
-// include/linux/hw_random.h, drivers/char/random.c
-// (add_hwgenerator_randomness, crng_reseed_interval).
+// Copyright 2006 Michael Buesch <m@bues.ch>
+// Copyright 2005 (c) MontaVista Software, Inc.
+// Copyright (C) 2017-2024 Jason A. Donenfeld <Jason@zx2c4.com>. All Rights Reserved.
+// Copyright Matt Mackall <mpm@selenic.com>, 2003, 2004, 2005
+// Copyright Theodore Ts'o, 1994, 1995, 1996, 1997, 1998, 1999. All rights reserved.
+// Linux sources for portions of this file:
+// - drivers/char/hw_random/core.c (GPL-2.0-only)
+//   Derived work from Linux: https://github.com/torvalds/linux/blob/v7.3-rc4/drivers/char/hw_random/core.c
+//   Original authors: Michael Buesch; MontaVista Software, Inc.
+//   Taken: the selection rules (hwrng_register, enable_best_rng,
+//   set_current_rng, rng_current_store, rng_quality_store), the
+//   feeder's credit arithmetic and ten-second back-off
+//   (hwrng_fillfn) and RNG_BUFFER_SIZE.
+// - drivers/char/random.c (GPL-2.0 OR BSD-3-Clause)
+//   Derived work from Linux: https://github.com/torvalds/linux/blob/v7.3-rc4/drivers/char/random.c
+//   Original authors: Jason A. Donenfeld; Matt Mackall; Theodore Ts'o
+//   Taken: the crng_reseed_interval schedule.
+// Related Linux source (v7.3-rc4): include/linux/hw_random.h,
+// drivers/char/random.c (add_hwgenerator_randomness).
+// Modified for NARF. Attribution updated 2026-12-15.
 // Linux kernel credits: see LICENSES.md.
 
 //! Hardware RNG core (Linux `drivers/char/hw_random/core.c`).
@@ -139,6 +156,19 @@ pub trait HwRng: Send + Sync {
     /// Quiesce the device once it is no longer current and no read of
     /// it is in flight (Linux `hwrng::cleanup`). Default: nothing.
     fn cleanup(&self) {}
+}
+
+/// Wait up to `timeout_ms` for `ready`: the bounded wait a source's
+/// `read(.., wait = true)` may do on a status register (Linux sources
+/// sleep in `usleep_range`). Ticks the sleep pumps between checks
+/// (`narf_scheduler::responsive_spin_until`) instead of spinning bare,
+/// so drivers need no scheduler dependency of their own. Returns
+/// whether `ready` held before the deadline.
+pub fn wait_until(ready: &mut dyn FnMut() -> bool, timeout_ms: u64) -> bool {
+    narf_scheduler::responsive_spin_until(
+        ready,
+        narf_scheduler::narf_time::Deadline::after_ms(timeout_ms),
+    )
 }
 
 /// Where the feeder delivers bytes: mixes `buf` into the kernel pool

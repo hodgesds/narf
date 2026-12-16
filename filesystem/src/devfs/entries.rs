@@ -137,6 +137,13 @@ pub(super) const ENTRIES: &[Entry] = &[
         visible: || true,
     },
     Entry {
+        name: "hwrng",
+        file_type: FileType::Special,
+        file: || Some(Arc::new(crate::devfs_hwrng::DevHwRng)),
+        directory: || None,
+        visible: || true,
+    },
+    Entry {
         name: "kmsg",
         file_type: FileType::Special,
         file: || Some(Arc::new(DevKmsg::new())),

@@ -91,6 +91,7 @@ pub mod csprng;
 pub mod debugfs;
 pub mod devfs;
 pub mod devfs_block;
+pub mod devfs_hwrng;
 pub mod devfs_input;
 pub mod devfs_kvm;
 pub mod devfs_misc;

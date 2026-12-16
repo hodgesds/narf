@@ -6,7 +6,7 @@ A04	api	crypto/hmac.c	hmac() template	have	crypto/src/api/mod.rs lookup()	-	inst
 A05	api	crypto/sig.c, include/crypto/sig.h	sig type	have	crypto/src/api/mod.rs SigImpl/SigTfm	phase0	ctx + explicit rnd for FIPS 204/205
 A06	api	crypto/kpp.c, include/crypto/kpp.h	kpp type	have	crypto/src/api/mod.rs KppImpl/KppTfm	phase0	raw secrets (no kpp_secret header packing)
 A07	api	crypto/akcipher.c, crypto/rsa.c	akcipher type + rsa	partial	crypto/src/api/mod.rs AkcipherImpl	wave2-akcipher	type only; generic rsa, pkcs1pad/rsassa-pkcs1/pss templates missing
-A08	api	crypto/rng.c, crypto/drbg.c	rng type + DRBG (stdrng)	partial	crypto/src/api/mod.rs RngImpl/RngTfm	wave2-rng	type and CAVS vector runner only; no DRBG registered
+A08	api	crypto/rng.c, crypto/drbg.c	rng type + DRBG (stdrng)	have	crypto/src/api/mod.rs RngImpl/RngTfm, crypto/src/api/drbg.rs, crypto/src/api/testmgr.rs	wave2-rng	18 DRBGs (drbg_{pr,nopr}_{hmac_sha*,sha*,ctr_aes*}) under stdrng, drbg_nopr_hmac_sha512 at 201 is the default as in v7.3; set_entropy test mode; testmgr runs NIST CAVP pr_false/pr_true vectors per driver; lookup also matches driver names
 A09	api	(none)	kem type	have	crypto/src/api/mod.rs KemImpl/KemTfm	phase0	NARF-only; ML-KEM and hybrids
 A10	api	crypto/proc.c	/proc/crypto	have	filesystem/src/procfs/aggregate.rs gen_crypto	phase0	was a fixed list; now the live registry
 A11	api	crypto/crypto_user.c	NETLINK_CRYPTO (crypto_user getalg/list)	missing	-	wave3-uapi	
@@ -71,14 +71,14 @@ R20	arm64	arch/arm64/crypto/sm*	SM3 / SM4	out-of-scope	-	-	decided 2026-12-15
 R21	arm64	(none)	ML-KEM / ML-DSA NTT NEON	missing	-	wave2-pqsimd	beyond Linux
 G01	rng	arch/x86/include/asm/archrandom.h	RDRAND / RDSEED	have	arch/src/x86_64/hwrng.rs, crypto/src/entropy.rs	-	
 G02	rng	arch/arm64/include/asm/archrandom.h	RNDR / RNDRRS	have	arch/src/aarch64/rndr.rs	-	
-G03	rng	drivers/char/hw_random/core.c	hwrng core: /dev/hwrng, sysfs rng_current/rng_available/rng_selected/rng_quality, entropy-feeding thread	missing	-	wave2-rng	/proc/misc lists 183 hw_random but no device exists
-G04	rng	drivers/char/hw_random/virtio-rng.c	virtio-rng under hwrng	partial	drivers/virtio/src/rng_pci.rs	wave2-rng	feeds the CSPRNG directly
-G05	rng	drivers/char/hw_random/iproc-rng200.c	BCM2711 RNG200 under hwrng	partial	drivers/crypto/src/bcm2711_rng200.rs	wave2-rng	
+G03	rng	drivers/char/hw_random/core.c	hwrng core: /dev/hwrng, sysfs rng_current/rng_available/rng_selected/rng_quality, entropy-feeding thread	have	crypto/src/hwrng.rs, filesystem/src/devfs_hwrng.rs, filesystem/src/sysfs/hw_random.rs, filesystem/src/csprng_hwrng_input.rs	wave2-rng	Linux selection/quality/init-cleanup rules; /dev/hwrng 10:183; rng_current/rng_available/rng_selected/rng_quality; feeder is an executor task crediting bytes*8*quality/1024 to the pool (seeds it as the HwRng class only without an architectural source); per-source SP 800-90B RCT/APT latch zeroes credit (NARF addition)
+G04	rng	drivers/char/hw_random/virtio-rng.c	virtio-rng under hwrng	have	drivers/virtio/src/rng_pci.rs	wave2-rng	registers virtio_rng.0 at default quality; the pool's virtio rung became the hwrng-credit rung, no direct feed
+G05	rng	drivers/char/hw_random/iproc-rng200.c	BCM2711 RNG200 under hwrng	have	drivers/crypto/src/bcm2711_rng200.rs	wave2-rng	registers iproc-rng200 with init/cleanup via the core; waiting read up to 1 s idle; untested on hardware
 G06	rng	drivers/crypto/ccp/ccp-dev-v5.c (trng), ccp-dev.c ccp_trng_read	CCP TRNG as hwrng	have	drivers/crypto/src/ccp_rng.rs	-	hwrng "ccp-<n>-rng", default quality; TRNG_OUT_REG words, -EIO after TRNG_RETRIES (10) zero reads
-G07	rng	drivers/char/tpm/tpm-chip.c (hwrng)	TPM RNG as hwrng	missing	drivers/tpm/src/tpm2/commands.rs (GetRandom)	wave2-rng	
-G08	rng	drivers/char/hw_random/arm_smccc_trng.c	SMCCC TRNG	missing	-	wave2-rng	
-G09	rng	crypto/drbg.c	SP 800-90A DRBG (HMAC/Hash/CTR), stdrng	missing	-	wave2-rng	
-G10	rng	crypto/jitterentropy*.c	jitter entropy source	missing	-	wave2-rng	
+G07	rng	drivers/char/tpm/tpm-chip.c (hwrng)	TPM RNG as hwrng	have	tpm/src/hwrng.rs, drivers/platform/src/tpm.rs	wave2-rng	tpm-rng-N (lowest free N) per probed chip, one TPM2_GetRandom of <=128 bytes per read polled without an executor; removed before Shutdown at teardown
+G08	rng	drivers/char/hw_random/arm_smccc_trng.c	SMCCC TRNG	have	arch/src/aarch64/psci.rs (trng_*), drivers/crypto/src/smccc_trng.rs	wave2-rng	DEN0098 TRNG_VERSION/FEATURES/RND64 over SMCCC 1.1+ only; absent on QEMU TCG (SMCCC 1.0), fake-firmware tested; untested on real firmware
+G09	rng	crypto/drbg.c	SP 800-90A DRBG (HMAC/Hash/CTR), stdrng	have	crypto/src/drbg.rs, crypto/src/api/drbg.rs	wave2-rng	HMAC/Hash/CTR(df) DRBGs, reseed after 4096 requests, PR variants reseed per request, 64 KiB request split, nopr adds 32 random bytes to addtl (v7.3); seeds from kernel entropy + jitterentropy; 108 CAVP host vectors; state zeroized on drop
+G10	rng	crypto/jitterentropy*.c	jitter entropy source	have	crypto/src/jitter.rs, crypto/src/api/jent.rs	wave2-rng	jitterentropy_rng at priority 100 when the cycle counter passes the power-up test; RCT 30/60*osr and APT cutoffs (osr 3), fail closed; SHA3-256 conditioning; under QEMU TCG the timer is the host's, so the claim is weak there
 G11	rng	drivers/char/hw_random/{amd,intel,via,timeriomem,…}-rng.c	legacy chipset and board RNGs	out-of-scope	-	-	no NARF hardware
 O01	offload	drivers/crypto/ccp/ccp-crypto-aes.c	CCP AES ecb/cbc/ctr	have	drivers/crypto/src/ccp_crypto.rs, ccp_ops.rs	-	
 O02	offload	drivers/crypto/ccp/ccp-crypto-sha.c	CCP SHA-1/224/256/384/512 + hmac	have	drivers/crypto/src/ccp_crypto.rs, ccp_ops.rs	-	hmac(shaN) bound as hmac-shaN-ccp (ipad/opad, two engine passes)
