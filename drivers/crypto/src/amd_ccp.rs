@@ -1666,7 +1666,9 @@ fn smoke_ccp_ecdh_fake_mmio_descriptor() -> TestResult {
     }
     let func = ((ring[0] >> 5) & 0x7FFF) as u16;
     if func != ECC_FUNC_PMUL << 12 {
-        return TestResult::Fail("ECC descriptor function should be ECC_FUNC_PMUL (4) in bits 14:12");
+        return TestResult::Fail(
+            "ECC descriptor function should be ECC_FUNC_PMUL (4) in bits 14:12",
+        );
     }
     if ring[1] != ECC_SRC_BUF_SIZE as u32 {
         return TestResult::Fail("ECC descriptor length should be 448");
