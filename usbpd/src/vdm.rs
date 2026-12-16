@@ -369,6 +369,14 @@ pub fn dp_select_pin(advertised: u8, prefer_multi_func: bool) -> Option<DpPinAss
                 advertised & DP_PIN_DP_ONLY_MASK,
                 &[DpPinAssignment::C, DpPinAssignment::E, DpPinAssignment::A],
             )
+        } else if advertised & DP_PIN_MULTI_FUNC_MASK != 0 {
+            // No DP-only pin offered: a multi-function pin is the
+            // only way to configure DP at all (a D-only partner
+            // without the preference bit must not strand the mode).
+            (
+                advertised & DP_PIN_MULTI_FUNC_MASK,
+                &[DpPinAssignment::D, DpPinAssignment::F, DpPinAssignment::B],
+            )
         } else {
             return None;
         };

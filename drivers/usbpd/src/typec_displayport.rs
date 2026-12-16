@@ -232,7 +232,9 @@ impl DpAltmode {
                 pin_assign =
                     dp_cap_ufp_d_pin_assign(self.alt_vdo) & dp_cap_dfp_d_pin_assign(self.port_vdo);
                 if let Some(pv) = plug_vdo {
-                    pin_assign &= dp_cap_dfp_d_pin_assign(pv);
+                    // Plug-aware: a plug's pin sets live in the
+                    // opposite fields (DP_CAP_PIN_ASSIGN_*).
+                    pin_assign &= dp_cap_pin_assign_dfp_d(pv);
                 }
             }
             DP_STATUS_CON_UFP_D | DP_STATUS_CON_BOTH => {
@@ -241,7 +243,10 @@ impl DpAltmode {
                 pin_assign =
                     dp_cap_pin_assign_ufp_d(self.alt_vdo) & dp_cap_pin_assign_dfp_d(self.port_vdo);
                 if let Some(pv) = plug_vdo {
-                    pin_assign &= dp_cap_ufp_d_pin_assign(pv);
+                    // Plug-aware, as above: the raw UFP_D field of a
+                    // plug VDO is empty, which zeroed every pin and
+                    // refused the Status Update with EINVAL.
+                    pin_assign &= dp_cap_pin_assign_ufp_d(pv);
                 }
             }
             _ => {}
