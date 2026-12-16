@@ -41,6 +41,8 @@ mod inet6_dgram;
 mod inet_dgram;
 mod inet_port;
 mod inet_raw;
+mod ktls;
+pub(crate) use ktls::render_tls_stat;
 pub(crate) mod packet;
 pub(crate) mod proc_sockets;
 mod sockopt;
@@ -1318,6 +1320,8 @@ pub struct SocketFile {
     /// poll_readiness reconciles it against `subscribed && reader.has_pending()`.
     /// notify(0) stays belt-and-suspenders during the migration.
     uevent_readiness: Arc<narf_lib::readiness::Readiness>,
+    /// The `tls` upper-layer protocol (`TCP_ULP`), see `socket/ktls.rs`.
+    ktls: ktls::KtlsSlot,
 }
 
 /// Per-open ICMP echo compatibility state. The net socket is allocated on
@@ -2311,6 +2315,7 @@ impl SocketFile {
             netlink_user_inbox: IrqSafeSpinLock::new(VecDeque::new()),
             netlink_uevent_subscribed: AtomicBool::new(false),
             uevent_readiness: Arc::new(narf_lib::readiness::Readiness::new(0)),
+            ktls: ktls::KtlsSlot::new(),
         });
         if proc_sockets::tracked(domain, kind) && !pending_accept {
             proc_sockets::track(&socket);
@@ -4761,7 +4766,8 @@ impl FileOps for SocketFile {
         if self.domain == AF_NETLINK && !self.netlink_user_inbox.lock().is_empty() {
             return narf_filesystem::POLL_IN | narf_filesystem::POLL_OUT;
         }
-        self.readiness_bits_for_state(&self.state.lock())
+        let bits = self.readiness_bits_for_state(&self.state.lock());
+        self.ktls_poll_adjust(bits)
     }
 
     fn arm_readiness(
@@ -4943,6 +4949,9 @@ impl SocketFile {
         mut arm_one: F,
         one_shot_id: Option<u64>,
     ) -> Option<u32> {
+        if let Some(ready) = self.ktls_arm(interest, &mut arm_one, one_shot_id) {
+            return Some(ready);
+        }
         let want_in = interest & narf_filesystem::POLL_IN != 0;
         let want_out = interest & narf_filesystem::POLL_OUT != 0;
         // An interest naming neither direction can still be a real wait on a
@@ -5748,6 +5757,11 @@ impl SocketFile {
                     .unwrap_or(SocketOpResult::Err(SockError::WouldBlock));
             }
             other => other,
+        };
+        // A kernel-TLS socket's data path (`socket/ktls.rs`).
+        let op = match self.ktls_dispatch(op) {
+            Ok(r) => return r,
+            Err(op) => op,
         };
         // Cross-family ops handled here directly: getsockname /
         // getpeername / set/getsockopt operate on storage that's
@@ -8329,12 +8343,10 @@ impl SocketFile {
         if level == IPPROTO_TCP && self.kind != SOCK_STREAM {
             return SocketOpResult::Err(SockError::NoProtoOpt);
         }
-        // Kernel TLS offload is not implemented. Reporting success for
-        // `TCP_ULP "tls"` / `SOL_TLS` would make OpenSSL/GnuTLS hand the kernel
-        // plaintext records it never encrypts. Linux answers an unknown ULP
-        // with -ENOENT (`tcp_set_ulp` → `__tcp_ulp_find_autoload`), and a
-        // SOL_TLS option with no TLS ULP attached reaches `ip_setsockopt`,
-        // which rejects the foreign level with -ENOPROTOOPT.
+        // `TCP_ULP "tls"` and the `SOL_TLS` options (kernel TLS).
+        if let Some(r) = self.ktls_setsockopt(level, name, value) {
+            return r;
+        }
         if level == IPPROTO_TCP && name == TCP_ULP {
             return SocketOpResult::Err(SockError::NoEntry);
         }
@@ -8958,6 +8970,9 @@ impl SocketFile {
     /// returns the byte count via `OptValue`. Integers are
     /// native-endian 4 bytes per Linux ABI.
     fn handle_getsockopt(&self, level: u32, name: u32, buf: &mut [u8]) -> SocketOpResult {
+        if let Some(r) = self.ktls_getsockopt(level, name, buf) {
+            return r;
+        }
         if level == crate::xdp_socket::SOL_XDP {
             let state = match &*self.state.lock() {
                 SocketState::Bypass { state } => state.clone(),
@@ -12936,6 +12951,8 @@ fn unix_skb_truesize(unit: usize) -> usize {
 /// so it does not pin the refcount.)
 impl Drop for SocketFile {
     fn drop(&mut self) {
+        // Push sealed TLS records TCP will still take, scrub the keys.
+        self.ktls_release();
         // Reports for frames still in flight would reach a socket nobody
         // reads.
         narf_net::sock_tstamp::forget_socket(&self.tstamp);

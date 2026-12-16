@@ -307,7 +307,7 @@ pub(crate) fn sys_read(ctx: &mut dyn TrapContext) {
     // as is, and a blocking read honours SO_RCVTIMEO (`sock_rcvtimeo`). The
     // generic FileOps path could do neither.
     if let Some(sock) = socket_from_file_ops(endpoint.ops.clone()) {
-        if let Some(tcb) = sock.kernel_tcb_id() {
+        if let Some(tcb) = sock.kernel_tcb_stream_id() {
             let resumed = handler_sys_socket_recv::sock_timeo_take(ctx, &sock);
             let nonblock = endpoint.nonblocking() || sock.is_nonblock();
             let Ok(mut staging) = try_zeroed_staging(count.min(1 << 20)) else {

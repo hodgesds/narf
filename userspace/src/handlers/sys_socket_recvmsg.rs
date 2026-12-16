@@ -99,6 +99,8 @@ pub(crate) fn sys_socket_recvmsg(ctx: &mut dyn TrapContext) {
     let mut resumed = resumed;
     let mut waited = false;
     let result = loop {
+        // kTLS needs the control-buffer room before it reads a record.
+        sock.ktls_recv_control(field(32), field(40));
         let result = sock.dispatch_op(crate::socket::SocketOp::Recv {
             buf: &mut staging,
             flags,
@@ -243,7 +245,12 @@ pub(crate) fn sys_socket_recvmsg(ctx: &mut dyn TrapContext) {
                 };
                 const MSG_CMSG_CLOEXEC: u32 = 0x4000_0000;
                 let mut errqueue = false;
-                let ancillary_truncated = if sock.domain == crate::socket::AF_INET {
+                // kTLS: `TLS_GET_RECORD_TYPE` and `MSG_EOR`.
+                let mut tls_flags = 0;
+                let ancillary_truncated = if let Some((records, extra)) = sock.ktls_recv_cmsgs() {
+                    tls_flags = extra;
+                    put_cmsgs(msg_ptr, &records)
+                } else if sock.domain == crate::socket::AF_INET {
                     let rx = sock.take_inet4_recv_ancillary();
                     // MSG_ERRQUEUE: the errqueue recv stashed a queued
                     // extended error — `ip_recv_error` emits it as the
@@ -310,6 +317,7 @@ pub(crate) fn sys_socket_recvmsg(ctx: &mut dyn TrapContext) {
                 // Preserve these for the msg_flags OR below (MSG_TRUNC is added
                 // there). A bare write matches the prior MSG_CTRUNC behaviour.
                 let mut out_flags = if ancillary_truncated { 0x8 } else { 0 }; // MSG_CTRUNC
+                out_flags |= tls_flags;
                 if errqueue {
                     out_flags |= crate::socket::MSG_ERRQUEUE;
                 }

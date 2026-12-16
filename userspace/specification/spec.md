@@ -4213,6 +4213,51 @@ setuid (23), setgid (46), setreuid / setregid (70/71), setresuid /
 setresgid (164/170), setfsuid / setfsgid (138/139), getresuid / getresgid
 (165/171), getgroups (80) and setgroups (81).
 
+### 3.8 Kernel TLS (`TCP_ULP "tls"`, `SOL_TLS`)
+
+`socket/ktls.rs` attaches Linux's `tls` upper-layer protocol to an
+AF_INET / AF_INET6 TCP socket, loopback ring or kernel TCB alike.
+
+- `setsockopt(IPPROTO_TCP, TCP_ULP, name)`: `optlen < 1` → `EINVAL`; any
+  name but `tls` → `ENOENT`; an attached ULP → `EEXIST`; a socket that is
+  not ESTABLISHED (fresh, listening, closing) → `ENOTCONN`.
+  `getsockopt(TCP_ULP)` returns `min(len, 16)` bytes of the NUL-padded
+  name, or length 0 with no ULP. A ULP cannot be detached;
+  `connect(AF_UNSPEC)` is `EOPNOTSUPP`.
+- `SOL_TLS` without the ULP is `ENOPROTOOPT`. With it: `TLS_TX` / `TLS_RX`
+  take `tls12_crypto_info_{aes_gcm_128, aes_gcm_256, aes_ccm_128,
+  chacha20_poly1305}` (and SM4 / ARIA when the crypto API has them) for
+  TLS 1.2 and 1.3, with `narf_net::ktls::validate_conf`'s errnos; a TLS 1.3
+  direction may be set again (rekey, same cipher). `getsockopt` returns the
+  4-byte header or the whole struct with the live IV / sequence (`EBUSY`
+  unset, `EINVAL` other lengths). `TLS_TX_ZEROCOPY_RO` (stored, no device
+  offload), `TLS_RX_EXPECT_NO_PAD` (TLS 1.3 RX only),
+  `TLS_TX_MAX_PAYLOAD_LEN` (64, or 63 on TLS 1.3, up to 16384; `EBUSY`
+  with an open record) follow `tls_main.c`.
+- Transmit (`send`, `sendmsg`, `write`, `writev`, `sendfile`, `splice`
+  from a pipe): flags beyond `tls_sw_sendmsg`'s set → `EOPNOTSUPP`;
+  `MSG_MORE` keeps the record open; `MSG_MORE | MSG_EOR` → `EINVAL`; a
+  `SOL_TLS`/`TLS_SET_RECORD_TYPE` cmsg closes the open record and sends
+  one record of that type (`EINVAL` with `MSG_MORE`, or when the control
+  buffer has no valid `SOL_TLS` record). A wrapped sequence fails the send
+  with `EBADMSG` and latches it. Sealed bytes TCP cannot take yet are
+  pushed by later operations on the socket, including poll and close.
+- Receive (`recv`, `recvmsg`, `read`, `readv`, `splice` to a pipe): one
+  content type per call, reported as `SOL_TLS`/`TLS_GET_RECORD_TYPE`;
+  a non-data record without room for that cmsg is `EIO`; `MSG_EOR` when a
+  whole record was consumed; `MSG_PEEK`, `MSG_WAITALL` and `SO_RCVLOWAT`
+  as `tls_sw_recvmsg`. Decrypt failure → `EBADMSG` (sticky); a bad header
+  → `EMSGSIZE` / `EBADMSG` / `EINVAL` once, then the parser stays stopped;
+  after a TLS 1.3 KeyUpdate → `EKEYEXPIRED` until `TLS_RX` is set again.
+  Splice refuses non-data records with `EINVAL`. `POLLIN` needs a whole
+  record. A blocking receive that must wait consumes nothing and parks
+  until another whole record arrives.
+- `read(2)` / `write(2)` on a TLS socket report protocol errors through
+  the generic file path, so `EBADMSG` / `EIO` / `EKEYEXPIRED` surface as
+  that path's errno; `recv`/`recvmsg`/`send`/`sendmsg` carry them exactly.
+- `/proc/net/tls_stat` renders `narf_net::ktls::stats` for the reader's
+  network namespace.
+
 ## 4. Invariants & safety properties
 
 - No ambient authority: a new process has only the caps explicitly granted.
