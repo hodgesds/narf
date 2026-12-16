@@ -40,6 +40,7 @@ const SET_POLICY: u32 = 0x800c_6613;
 const GET_POLICY_EX: u32 = 0xc009_6616;
 const GET_NONCE: u32 = 0x8010_661b;
 const GET_PWSALT: u32 = 0x4010_6614;
+const ENOTEMPTY: i64 = 39;
 
 const KEY_IDENTIFIER: [u8; 16] = hex16("8699c2c53707405da5aba5ae4d8583c0");
 const NAME_CT: [u8; 16] = hex16("7ef345a3ece72d8afe8e91ca600beafe");
@@ -389,7 +390,10 @@ kernel_test_in!(
 
 /// The policy ioctls on a real volume: SET on an empty directory, GET_EX
 /// returns it, GET_NONCE a nonce, a second SET with another policy is
-/// EEXIST, and the password salt is generated once and then stable.
+/// EEXIST, and the password salt is generated once and then stable. SET on
+/// the root follows `fscrypt_ioctl_set_policy`: a non-empty root is
+/// ENOTEMPTY before `ext4_set_context` is reached, an empty one is EPERM
+/// there.
 fn smoke_ext4_fscrypt_policy_ioctls() -> TestResult {
     let device = RamBlockDevice::from_image(512, image());
     let volume = match mount(device) {
@@ -401,11 +405,22 @@ fn smoke_ext4_fscrypt_policy_ioctls() -> TestResult {
     if add_key(&*root, &cx).is_err() {
         return TestResult::Fail("ADD_ENCRYPTION_KEY failed");
     }
+    let mut policy = vec![2u8, 1, 4, 0x02, 0, 0, 0, 0];
+    policy.extend_from_slice(&KEY_IDENTIFIER);
+    // The image's root holds only `data` (no lost+found): with it gone the
+    // root is empty, and ext4 itself refuses to encrypt it.
+    if !matches!(poll_once(root.unlink("data")), Some(Ok(()))) {
+        return TestResult::Fail("unlink /data failed");
+    }
+    if !matches!(
+        ioctl(&*root, &cx, SET_POLICY, &policy),
+        Err(FsError::OperationNotPermitted)
+    ) {
+        return TestResult::Fail("setting a policy on the empty root was not EPERM");
+    }
     let Some(Ok(d)) = poll_once(root.mkdir("d")) else {
         return TestResult::Fail("mkdir /d failed");
     };
-    let mut policy = vec![2u8, 1, 4, 0x02, 0, 0, 0, 0];
-    policy.extend_from_slice(&KEY_IDENTIFIER);
     if ioctl(&*d, &cx, SET_POLICY, &policy) != Ok(0) {
         return TestResult::Fail("SET_ENCRYPTION_POLICY on an empty directory failed");
     }
@@ -425,11 +440,9 @@ fn smoke_ext4_fscrypt_policy_ioctls() -> TestResult {
     ) {
         return TestResult::Fail("changing a directory's policy was not EEXIST");
     }
-    if !matches!(
-        ioctl(&*root, &cx, SET_POLICY, &policy),
-        Err(FsError::OperationNotPermitted)
-    ) {
-        return TestResult::Fail("setting a policy on the root was not EPERM");
+    // The root now holds /d: the empty-directory check comes first.
+    if ioctl(&*root, &cx, SET_POLICY, &policy) != Ok(ENOTEMPTY.wrapping_neg() as u64) {
+        return TestResult::Fail("setting a policy on a non-empty root was not ENOTEMPTY");
     }
     if ioctl(&*root, &cx, GET_PWSALT, &[]) != Ok(0) {
         return TestResult::Fail("GET_ENCRYPTION_PWSALT failed");
