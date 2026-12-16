@@ -131,12 +131,13 @@ pub enum KeyAlg {
     Hkdf = 0x05,
     AesXts256 = 0x06,
     AesXts128 = 0x07,
-    MlDsa44Verify = 0x08,
-    MlDsa44Sign = 0x09,
-    MlDsa65Verify = 0x0A,
-    MlDsa65Sign = 0x0B,
-    MlDsa87Verify = 0x0C,
-    MlDsa87Sign = 0x0D,
+    // ML-DSA (`pq`), verification and signing key per set: 0x20..0x2f.
+    MlDsa44Verify = 0x20,
+    MlDsa44Sign = 0x21,
+    MlDsa65Verify = 0x22,
+    MlDsa65Sign = 0x23,
+    MlDsa87Verify = 0x24,
+    MlDsa87Sign = 0x25,
 }
 
 /// Marker trait every algorithm tag implements; the constant lets the
