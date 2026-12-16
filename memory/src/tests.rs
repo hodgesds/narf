@@ -1117,6 +1117,71 @@ fn smoke_pcid_confined_slots_applied() -> TestResult {
 #[cfg(target_arch = "x86_64")]
 kernel_test_in!("memory", smoke_pcid_confined_slots_applied);
 
+/// S6 validation smoke (#4011): the cross-domain fault itself, not
+/// just the clone structure. On PCID silicon, entering DRIVER_0's
+/// clone and loading from DRIVER_1's private slot — and from a
+/// confined BPF slot — must #PF not-present at the PML4 level. This
+/// is the run that turns "reviewed and unexercised" into exercised;
+/// it skips everywhere without an active PCID enforcer, which is
+/// every runner available today (see docs/DOMAIN_BACKENDS.md), and
+/// the skip is the honest state until a PCID-capable runner exists.
+#[cfg(target_arch = "x86_64")]
+fn smoke_pcid_cross_domain_private_va_faults() -> TestResult {
+    use core::arch::asm;
+    use narf_arch::x86_64::{pcid, probe};
+
+    if !pcid::is_active() || !pcid::pcide_enabled() {
+        return TestResult::Skip("PCID enforcer not active (no PCID-capable runner)");
+    }
+    let Some(foreign_private) = crate::domain::domain_va_base(10) else {
+        return TestResult::Fail("domain_va_base rejected DRIVER_1");
+    };
+    let confined =
+        0xFFFF_0000_0000_0000u64 | ((crate::bpf_text::BPF_TEXT_PML4_SLOT as u64) << 39);
+
+    for addr in [foreign_private, confined] {
+        let recovery: u64;
+        // SAFETY: LEA of a local label is always safe.
+        unsafe {
+            asm!(
+                "lea {rec}, [98f + rip]",
+                rec = out(reg) recovery,
+                options(nostack, preserves_flags),
+            );
+        }
+        // SAFETY: PCID active with PCIDE on; domains 0/9 are valid.
+        // The clone shares the kernel image and stack slots, so the
+        // trap handler and the recovery label stay reachable.
+        let scope = unsafe { pcid::enter_domain(0, 9) };
+        probe::arm(recovery);
+        // SAFETY: deliberately faulting load, probe-armed; if the
+        // load succeeds the fence leaked and the test fails below.
+        unsafe {
+            asm!(
+                "mov {v}, byte ptr [{ptr}]",
+                "98:",
+                ptr = in(reg) addr,
+                v = out(reg_byte) _,
+                options(nostack),
+            );
+        }
+        let caught = probe::disarm();
+        // SAFETY: matched scope.
+        unsafe { pcid::exit_domain(scope) };
+        match caught.vector {
+            Some(14) if caught.error_code & 1 == 0 => {}
+            Some(14) => {
+                return TestResult::Fail("cross-domain load faulted present, not absent")
+            }
+            Some(_) => return TestResult::Fail("cross-domain load caught wrong vector"),
+            None => return TestResult::Fail("cross-domain load did not fault: fence leaked"),
+        }
+    }
+    TestResult::Pass
+}
+#[cfg(target_arch = "x86_64")]
+kernel_test_in!("memory", smoke_pcid_cross_domain_private_va_faults);
+
 #[cfg(target_arch = "x86_64")]
 fn smoke_pcid_domain_private_va_layout() -> TestResult {
     use crate::domain;
