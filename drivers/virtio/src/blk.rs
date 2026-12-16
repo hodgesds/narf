@@ -27,12 +27,12 @@ use core::task::{Context, Poll, Waker};
 
 use crate::pci::{discover, map_cap, VirtioPciError};
 use crate::{
-    queue::{VirtqDesc, Virtqueue, VirtqueueLayout, VIRTQ_DESC_F_WRITE},
-    VirtioMmioDevice,
+    negotiate_features, VIRTIO_F_ACCESS_PLATFORM, VIRTIO_F_VERSION_1, VIRTIO_STATUS_ACKNOWLEDGE,
+    VIRTIO_STATUS_DRIVER, VIRTIO_STATUS_DRIVER_OK, VIRTIO_STATUS_FAILED, VIRTIO_STATUS_FEATURES_OK,
 };
 use crate::{
-    VIRTIO_F_VERSION_1, VIRTIO_STATUS_ACKNOWLEDGE, VIRTIO_STATUS_DRIVER, VIRTIO_STATUS_DRIVER_OK,
-    VIRTIO_STATUS_FEATURES_OK,
+    queue::{VirtqDesc, Virtqueue, VirtqueueLayout, VIRTQ_DESC_F_WRITE},
+    VirtioMmioDevice,
 };
 use narf_block::{
     BlockCompletion, BlockDevice, BlockError, BlockFeature, BlockOp, BlockRequest, CancelResult,
@@ -62,6 +62,9 @@ pub struct VirtioBlkDevice {
     /// enabled. `None` means polled-only completion. Async callers
     /// observe completion via
     /// `narf_interrupts::wait_for_irq(self.irq_vector.unwrap())`.
+    /// Capacity in 512-byte sectors from device config (§5.2.4),
+    /// read generation-bracketed during `init`; 0 before init.
+    capacity_sectors: u64,
     pub irq_vector: Option<u8>,
     /// MSI-X table mapping kept alive for the lifetime of the device
     /// so the programmed vector stays delivered.
@@ -105,6 +108,8 @@ struct InFlightRequest {
 #[derive(Debug)]
 pub enum VirtioError {
     NoMemory,
+    /// Reset never completed (status never read back 0).
+    ResetTimeout,
     DeviceRejectedFeatures,
     NoQueues,
     UnsupportedVersion,
@@ -176,6 +181,7 @@ impl VirtioBlkDevice {
             inner: IrqSafeSpinLock::new(None),
             queue_buf: None,
             pool: None,
+            capacity_sectors: 0,
             irq_vector: None,
             msix: None,
         }
@@ -192,35 +198,52 @@ impl VirtioBlkDevice {
     /// domain for the DMA allocations. Calling this with bogus MMIO or while
     /// another agent drives the same device is undefined behaviour.
     pub unsafe fn init(&mut self, domain: DomainId) -> Result<(), VirtioError> {
-        // 1. Reset device.
-        self.mmio.write_u32(VirtioMmioDevice::REG_STATUS, 0);
-        // 2. Set ACKNOWLEDGE status bit.
-        self.mmio
-            .write_u32(VirtioMmioDevice::REG_STATUS, VIRTIO_STATUS_ACKNOWLEDGE);
-        // 3. Set DRIVER status bit.
-        self.mmio.write_u32(
-            VirtioMmioDevice::REG_STATUS,
-            VIRTIO_STATUS_ACKNOWLEDGE | VIRTIO_STATUS_DRIVER,
-        );
-
-        // 4. Feature negotiation.
-        let features = self.mmio.read_u32(VirtioMmioDevice::REG_DEVICE_FEATURES);
-        if (features & (VIRTIO_F_VERSION_1 as u32)) == 0 {
-            return Err(VirtioError::UnsupportedVersion);
+        // 1. Reset device and wait for the reset to complete
+        // (§3.1.1: status must read back 0 before proceeding).
+        if !self.mmio.reset(narf_time::Deadline::after_ms(1_000)) {
+            return Err(VirtioError::ResetTimeout);
         }
-        self.mmio.write_u32(
-            VirtioMmioDevice::REG_DRIVER_FEATURES,
-            VIRTIO_F_VERSION_1 as u32,
-        );
+        // 2. Set ACKNOWLEDGE status bit.
+        self.mmio.set_status(VIRTIO_STATUS_ACKNOWLEDGE);
+        // 3. Set DRIVER status bit.
+        self.mmio
+            .set_status(VIRTIO_STATUS_ACKNOWLEDGE | VIRTIO_STATUS_DRIVER);
 
-        // 5. Set FEATURES_OK.
-        self.mmio.write_u32(
-            VirtioMmioDevice::REG_STATUS,
+        // 4. Feature negotiation over the full 64-bit bitmap. The
+        // transport bits VERSION_1 (32) and ACCESS_PLATFORM (33)
+        // live in the high word behind the SEL registers; the old
+        // code read only the low word and tested it against the
+        // number 32, i.e. bit 5 (`VIRTIO_BLK_F_RO`), rejecting every
+        // read-write device and negotiating garbage on read-only
+        // ones. ACCESS_PLATFORM tells the device the descriptor
+        // addresses are platform bus addresses (IOMMU-translated
+        // where a domain is attached), as `virtio_blk.ko` already
+        // negotiates on PCI.
+        let offered = self.mmio.read_device_features();
+        let want = (1u64 << VIRTIO_F_VERSION_1) | (1u64 << VIRTIO_F_ACCESS_PLATFORM);
+        let Some(negotiated) = negotiate_features(offered, want) else {
+            self.mmio.set_status(
+                VIRTIO_STATUS_ACKNOWLEDGE | VIRTIO_STATUS_DRIVER | VIRTIO_STATUS_FAILED,
+            );
+            return Err(VirtioError::UnsupportedVersion);
+        };
+        self.mmio.write_driver_features(negotiated);
+
+        // 5. Set FEATURES_OK and re-read: the device clears it if it
+        // cannot honour the negotiated set (§3.1.1 step 6).
+        self.mmio.set_status(
             VIRTIO_STATUS_ACKNOWLEDGE | VIRTIO_STATUS_DRIVER | VIRTIO_STATUS_FEATURES_OK,
         );
-        if (self.mmio.read_u32(VirtioMmioDevice::REG_STATUS) & VIRTIO_STATUS_FEATURES_OK) == 0 {
+        if self.mmio.status() & VIRTIO_STATUS_FEATURES_OK == 0 {
+            self.mmio.set_status(
+                VIRTIO_STATUS_ACKNOWLEDGE | VIRTIO_STATUS_DRIVER | VIRTIO_STATUS_FAILED,
+            );
             return Err(VirtioError::DeviceRejectedFeatures);
         }
+
+        // 5b. Capacity (§5.2.4, u64 LE at config +0), bracketed by
+        // config_generation so a resize cannot tear it (§2.4).
+        self.capacity_sectors = self.read_capacity();
 
         // 6. Virtqueue setup.
         self.mmio.write_u32(VirtioMmioDevice::REG_QUEUE_SEL, 0);
@@ -287,6 +310,23 @@ impl VirtioBlkDevice {
         });
 
         Ok(())
+    }
+
+    /// Capacity in 512-byte sectors, generation-bracketed (§2.4):
+    /// re-read while `config_generation` moves, give up after 8 torn
+    /// reads and report 0 rather than a torn value. The PCI driver's
+    /// `stable_capacity` and the .ko's `stable_config` apply the
+    /// same rule.
+    fn read_capacity(&self) -> u64 {
+        for _ in 0..8 {
+            let before = self.mmio.config_generation();
+            let lo = self.mmio.read_config_u32(0) as u64;
+            let hi = self.mmio.read_config_u32(4) as u64;
+            if before == self.mmio.config_generation() {
+                return lo | (hi << 32);
+            }
+        }
+        0
     }
 
     /// Bind the request virtqueue (queue 0) to a fresh MSI-X vector.
@@ -452,7 +492,7 @@ impl BlockDevice for VirtioBlkDevice {
         512
     }
     fn capacity_blocks(&self) -> u64 {
-        0
+        self.capacity_sectors
     }
     fn supports(&self, _feat: BlockFeature) -> bool {
         false
