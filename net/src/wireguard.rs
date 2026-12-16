@@ -55,9 +55,12 @@ pub mod allowedips;
 pub mod cookie;
 pub mod device;
 #[cfg(any(test, feature = "kernel-test"))]
+mod device_tests;
+#[cfg(any(test, feature = "kernel-test"))]
 mod kat_tests;
 #[cfg(any(test, feature = "kernel-test"))]
 mod kat_vectors;
+pub mod netlink;
 pub mod noise;
 mod primitives;
 pub mod ratelimiter;
