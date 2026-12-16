@@ -1,0 +1,324 @@
+// SPDX-License-Identifier: GPL-2.0-only
+// SPDX-FileCopyrightText: NARF contributors
+// Copyright (C) 2002 David S. Miller (davem@redhat.com)
+// Linux sources for portions of this file:
+// - net/xfrm/xfrm_state.c (GPL-2.0-only)
+//   Derived work from Linux: https://github.com/torvalds/linux/blob/v7.3-rc4/net/xfrm/xfrm_state.c
+//   Original authors: Mitsuru KANDA (USAGI), Kazunori MIYAZAWA (USAGI), Kunihiro Ishiguro, YOSHIFUJI Hideaki (USAGI), Derek Atkins
+// - net/xfrm/xfrm_user.c (GPL-2.0-only)
+//   Derived work from Linux: https://github.com/torvalds/linux/blob/v7.3-rc4/net/xfrm/xfrm_user.c
+//   Original authors: David S. Miller; changes by Mitsuru KANDA (USAGI), Kazunori MIYAZAWA (USAGI), Kunihiro Ishiguro
+// - net/xfrm/xfrm_policy.c (GPL-2.0-only)
+//   Derived work from Linux: https://github.com/torvalds/linux/blob/v7.3-rc4/net/xfrm/xfrm_policy.c
+//   Original authors: Mitsuru KANDA (USAGI), Kazunori MIYAZAWA (USAGI), Kunihiro Ishiguro, YOSHIFUJI Hideaki, Derek Atkins
+// - net/ipv4/udp.c (GPL-2.0-or-later)
+//   Derived work from Linux: https://github.com/torvalds/linux/blob/v7.3-rc4/net/ipv4/udp.c
+//   Original authors: Ross Biro, Fred N. van Kempen, Arnt Gulbrandsen, Alan Cox, Hirokazu Takahashi
+// Modified for NARF. Attribution updated 2026-12-15.
+// License texts are in the repository LICENSES directory.
+
+//! Per-socket IPsec state: socket policies (`IP_XFRM_POLICY` /
+//! `IPV6_XFRM_POLICY`) and UDP encapsulation sockets (`UDP_ENCAP`).
+//!
+//! Sockets live in the socket layer, which registers them here through
+//! [`XfrmSock`]: the packet hooks find a socket by what it is bound to
+//! (namespace, family, protocol, local address and port), as the
+//! datagram path would. Entries hold the socket weakly and fall away
+//! when it closes.
+
+use alloc::sync::{Arc, Weak};
+use alloc::vec::Vec;
+
+use narf_lib::sync::IrqSafeSpinLock;
+
+use super::policy::{validate_tmpls, verify_policy_info, XfrmPolicy};
+use super::selector::{addr_any, addr_equal, selector_match, Flow};
+use super::state::{EINVAL, EMSGSIZE, ENOPROTOOPT, EOPNOTSUPP};
+use super::uapi::*;
+
+/// `IP_IPSEC_POLICY` / `IP_XFRM_POLICY` / `IPV6_*` option numbers.
+pub const IP_IPSEC_POLICY: i32 = 16;
+pub const IP_XFRM_POLICY: i32 = 17;
+pub const IPV6_IPSEC_POLICY: i32 = 34;
+pub const IPV6_XFRM_POLICY: i32 = 35;
+
+/// What a socket is bound to.
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
+pub struct SockBinding {
+    pub net_ns_id: u64,
+    pub family: u16,
+    pub proto: u8,
+    pub addr: XAddr,
+    /// Host order; 0 while unbound.
+    pub port: u16,
+}
+
+/// A socket as the xfrm layer sees it.
+pub trait XfrmSock: Send + Sync {
+    /// The current local binding, `None` when it has none.
+    fn xfrm_binding(&self) -> Option<SockBinding>;
+    /// `sk->sk_mark`.
+    fn xfrm_mark(&self) -> u32 {
+        0
+    }
+}
+
+struct Entry {
+    sock: Weak<dyn XfrmSock>,
+    net_ns_id: u64,
+    /// In, out.
+    pols: [Option<Arc<XfrmPolicy>>; 2],
+    /// `up->encap_type` once `UDP_ENCAP` was set.
+    encap: Option<u16>,
+}
+
+impl Entry {
+    fn objects(&self) -> usize {
+        self.pols.iter().flatten().count() + usize::from(self.encap.is_some())
+    }
+}
+
+static SOCKS: IrqSafeSpinLock<Vec<Entry>> = IrqSafeSpinLock::new(Vec::new());
+
+fn prune(v: &mut Vec<Entry>) {
+    let mut gone = 0;
+    v.retain(|e| {
+        let live = e.sock.strong_count() != 0 && e.objects() != 0;
+        if !live {
+            gone += e.objects();
+        }
+        live
+    });
+    super::active_sub(gone);
+}
+
+fn entry<'a>(v: &'a mut Vec<Entry>, sock: &Weak<dyn XfrmSock>, net_ns_id: u64) -> &'a mut Entry {
+    let i = match v.iter().position(|e| Weak::ptr_eq(&e.sock, sock)) {
+        Some(i) => i,
+        None => {
+            v.push(Entry {
+                sock: sock.clone(),
+                net_ns_id,
+                pols: [None, None],
+                encap: None,
+            });
+            v.len() - 1
+        }
+    };
+    &mut v[i]
+}
+
+/// `xfrm_sk_policy_insert`: set (or clear) one direction.
+fn insert(sock: &Weak<dyn XfrmSock>, net_ns_id: u64, dir: u8, pol: Option<Arc<XfrmPolicy>>) {
+    if let Some(p) = &pol {
+        let idx = super::net(net_ns_id)
+            .spd
+            .lock()
+            .gen_index(XFRM_POLICY_MAX + dir, 0);
+        p.set_index(idx);
+    }
+    let mut v = SOCKS.lock();
+    let e = entry(&mut v, sock, net_ns_id);
+    let had = e.pols[usize::from(dir)].is_some();
+    let has = pol.is_some();
+    if let Some(old) = core::mem::replace(&mut e.pols[usize::from(dir)], pol) {
+        old.kill();
+    }
+    match (had, has) {
+        (false, true) => super::active_add(1),
+        (true, false) => super::active_sub(1),
+        _ => {}
+    }
+    prune(&mut v);
+}
+
+/// `setsockopt(IP_XFRM_POLICY / IPV6_XFRM_POLICY / IP_IPSEC_POLICY /
+/// IPV6_IPSEC_POLICY)` (`xfrm_user_policy` with the netlink key manager's
+/// `xfrm_compile_policy`). `data` is `None` for a null `optval` with a
+/// zero length, which clears both directions. `sk_family` is the
+/// socket's family. The PF_KEY form (`*_IPSEC_POLICY`) needs a PF_KEY
+/// key manager, which NARF lacks: `-EOPNOTSUPP`, as on a Linux built
+/// without `CONFIG_NET_KEY`.
+pub fn user_policy(
+    sock: &Weak<dyn XfrmSock>,
+    net_ns_id: u64,
+    sk_family: u16,
+    optname: i32,
+    data: Option<&[u8]>,
+) -> Result<(), i32> {
+    let Some(data) = data else {
+        insert(sock, net_ns_id, XFRM_POLICY_IN, None);
+        insert(sock, net_ns_id, XFRM_POLICY_OUT, None);
+        return Ok(());
+    };
+    if data.is_empty() || data.len() > 4096 {
+        return Err(EMSGSIZE);
+    }
+    match (sk_family, optname) {
+        (AF_INET, IP_XFRM_POLICY) | (AF_INET6, IPV6_XFRM_POLICY) => {}
+        (AF_INET | AF_INET6, _) => return Err(EOPNOTSUPP),
+        _ => return Err(EINVAL),
+    }
+    if data.len() < USERPOLICY_INFO_LEN {
+        return Err(EINVAL);
+    }
+    let p = UserpolicyInfo::parse(data);
+    verify_policy_info(&p).map_err(|_| EINVAL)?;
+    let mut tmpls: Vec<UserTmpl> = data[USERPOLICY_INFO_LEN..]
+        .chunks_exact(USER_TMPL_LEN)
+        .map(UserTmpl::parse)
+        .collect();
+    validate_tmpls(&mut tmpls, p.sel.family, p.dir).map_err(|_| EINVAL)?;
+    if p.dir > XFRM_POLICY_OUT {
+        return Err(EINVAL);
+    }
+    let pol = XfrmPolicy::new(&p, &tmpls, XFRM_POLICY_TYPE_MAIN, Mark::default(), 0);
+    insert(sock, net_ns_id, p.dir, Some(pol));
+    Ok(())
+}
+
+/// `setsockopt(UDP_ENCAP)`: 0 and `UDP_ENCAP_ESPINUDP` install the ESP
+/// decapsulation hook, `UDP_ENCAP_L2TPINUDP` only records the type.
+pub fn set_udp_encap(sock: &Weak<dyn XfrmSock>, net_ns_id: u64, val: i32) -> Result<(), i32> {
+    let ty = match val {
+        0 => 0,
+        v if v == i32::from(UDP_ENCAP_ESPINUDP) => UDP_ENCAP_ESPINUDP,
+        v if v == i32::from(UDP_ENCAP_L2TPINUDP) => UDP_ENCAP_L2TPINUDP,
+        _ => return Err(ENOPROTOOPT),
+    };
+    let mut v = SOCKS.lock();
+    let e = entry(&mut v, sock, net_ns_id);
+    if e.encap.replace(ty).is_none() {
+        super::active_add(1);
+    }
+    Ok(())
+}
+
+/// `getsockopt(UDP_ENCAP)`.
+pub fn udp_encap(sock: &Weak<dyn XfrmSock>) -> u16 {
+    SOCKS
+        .lock()
+        .iter()
+        .find(|e| Weak::ptr_eq(&e.sock, sock))
+        .and_then(|e| e.encap)
+        .unwrap_or(0)
+}
+
+fn bound_to(
+    b: &SockBinding,
+    net_ns_id: u64,
+    family: u16,
+    proto: u8,
+    addr: &XAddr,
+    port: u16,
+) -> bool {
+    b.net_ns_id == net_ns_id
+        && b.proto == proto
+        && b.port == port
+        && port != 0
+        && (b.family == family || (b.family == AF_INET6 && family == AF_INET))
+        && (addr_any(&b.addr, b.family)
+            || addr_equal(&b.addr, addr, family)
+            || (b.family == AF_INET6
+                && family == AF_INET
+                && b.addr[..12] == V4MAPPED_PREFIX
+                && b.addr[12..] == addr[..4]))
+}
+
+const V4MAPPED_PREFIX: [u8; 12] = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xff, 0xff];
+
+/// The encapsulation type of the UDP socket a datagram to
+/// `daddr:dport` reaches, if it set `UDP_ENCAP` to an ESP type.
+pub fn encap_for(net_ns_id: u64, family: u16, daddr: &XAddr, dport: u16) -> Option<u16> {
+    let v = SOCKS.lock();
+    v.iter().find_map(|e| {
+        let ty = e.encap?;
+        if ty == UDP_ENCAP_L2TPINUDP {
+            return None;
+        }
+        let s = e.sock.upgrade()?;
+        let b = s.xfrm_binding()?;
+        bound_to(&b, net_ns_id, family, IPPROTO_UDP, daddr, dport).then_some(ty)
+    })
+}
+
+/// `xfrm_sk_policy_lookup`: the policy of the socket that owns the local
+/// end of `fl` for `dir` (in: destination, out: source).
+pub fn sock_policy(net_ns_id: u64, dir: u8, fl: &Flow, if_id: u32) -> Option<Arc<XfrmPolicy>> {
+    if dir > XFRM_POLICY_OUT {
+        return None;
+    }
+    let (addr, port) = if dir == XFRM_POLICY_IN {
+        (fl.daddr, fl.dport)
+    } else {
+        (fl.saddr, fl.sport)
+    };
+    let v = SOCKS.lock();
+    for e in v.iter() {
+        let Some(pol) = &e.pols[usize::from(dir)] else {
+            continue;
+        };
+        let Some(s) = e.sock.upgrade() else {
+            continue;
+        };
+        let Some(b) = s.xfrm_binding() else {
+            continue;
+        };
+        if !bound_to(&b, net_ns_id, fl.family, fl.proto, &addr, port) {
+            continue;
+        }
+        if !pol.mark.matches(s.xfrm_mark()) || pol.if_id != if_id {
+            return None;
+        }
+        return selector_match(&pol.sel, fl, fl.family).then(|| pol.clone());
+    }
+    None
+}
+
+/// Whether a socket policy holds `index`.
+pub(crate) fn index_in_use(index: u32) -> bool {
+    SOCKS
+        .lock()
+        .iter()
+        .any(|e| e.pols.iter().flatten().any(|p| p.index() == index))
+}
+
+/// Socket policies per direction (in, out, fwd) for `GETSPDINFO`.
+pub(crate) fn policy_counts(net_ns_id: u64) -> [u32; 3] {
+    let mut c = [0u32; 3];
+    for e in SOCKS.lock().iter().filter(|e| e.net_ns_id == net_ns_id) {
+        for (d, p) in e.pols.iter().enumerate() {
+            c[d] += u32::from(p.is_some());
+        }
+    }
+    c
+}
+
+/// The namespace's live socket policies with their direction.
+pub(crate) fn socket_policies(net_ns_id: u64) -> Vec<(u8, Arc<XfrmPolicy>)> {
+    let mut v = SOCKS.lock();
+    prune(&mut v);
+    let mut out = Vec::new();
+    for e in v.iter().filter(|e| e.net_ns_id == net_ns_id) {
+        for (d, p) in e.pols.iter().enumerate() {
+            if let Some(p) = p {
+                out.push((d as u8, p.clone()));
+            }
+        }
+    }
+    out
+}
+
+/// Forget the namespace's sockets.
+pub(crate) fn remove_namespace(net_ns_id: u64) {
+    let mut v = SOCKS.lock();
+    let mut gone = 0;
+    v.retain(|e| {
+        let keep = e.net_ns_id != net_ns_id;
+        if !keep {
+            gone += e.objects();
+        }
+        keep
+    });
+    super::active_sub(gone);
+}

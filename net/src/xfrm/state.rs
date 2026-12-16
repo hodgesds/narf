@@ -1,0 +1,1190 @@
+// SPDX-License-Identifier: GPL-2.0-only
+// SPDX-FileCopyrightText: NARF contributors
+// Linux sources for portions of this file:
+// - net/xfrm/xfrm_state.c (GPL-2.0-only)
+//   Derived work from Linux: https://github.com/torvalds/linux/blob/v7.3-rc4/net/xfrm/xfrm_state.c
+//   Original authors: Mitsuru KANDA (USAGI), Kazunori MIYAZAWA (USAGI), Kunihiro Ishiguro, YOSHIFUJI Hideaki (USAGI), Derek Atkins
+// - include/net/xfrm.h (GPL-2.0-only)
+//   Derived work from Linux: https://github.com/torvalds/linux/blob/v7.3-rc4/include/net/xfrm.h
+//   Original authors: none named in the Linux source file header at v7.3-rc4 — see history: https://github.com/torvalds/linux/commits/v7.3-rc4/include/net/xfrm.h
+// Modified for NARF. Attribution updated 2026-12-15.
+// License texts are in the repository LICENSES directory.
+
+//! The Security Association Database (RFC 4301 §4.4.2, Linux
+//! `xfrm_state.c`).
+//!
+//! An SA is an [`XfrmState`] behind an `Arc`: the namespace's [`Sad`]
+//! holds one reference, packets in flight hold others. Its identity
+//! (`daddr`, protocol, family, mark) and transforms never change; the
+//! SPI changes once on a larval state (`XFRM_MSG_ALLOCSPI`); lifetimes,
+//! encapsulation, counters and the replay window live under the state's
+//! own lock, taken after the SAD lock and never across crypto.
+//!
+//! Lifetimes: byte and packet limits are checked on every packet
+//! (`xfrm_state_check_expire`); time limits by the one-second xfrm tick
+//! ([`tick`], Linux's per-state `mtimer`). A soft limit sends
+//! `XFRM_MSG_EXPIRE` (hard = 0) once and marks the SA dying; a hard one
+//! deletes it and sends the hard expire.
+
+use alloc::sync::Arc;
+use alloc::vec::Vec;
+use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicU8, Ordering};
+
+use narf_lib::sync::IrqSafeSpinLock;
+
+use super::algo::{AhCrypto, AlgSpec, EspCrypto};
+use super::replay::Replay;
+use super::selector::{addr_any, addr_equal, selector_match, Flow};
+use super::uapi::*;
+use super::NetXfrm;
+
+/// `enum xfrm_state_*` (`km.state`).
+pub const KM_VOID: u8 = 0;
+pub const KM_ACQ: u8 = 1;
+pub const KM_VALID: u8 = 2;
+pub const KM_ERROR: u8 = 3;
+pub const KM_EXPIRED: u8 = 4;
+pub const KM_DEAD: u8 = 5;
+
+/// Errno values the SAD returns.
+pub const EPERM: i32 = 1;
+pub const ENOENT: i32 = 2;
+pub const ESRCH: i32 = 3;
+pub const EAGAIN: i32 = 11;
+pub const EEXIST: i32 = 17;
+pub const EINVAL: i32 = 22;
+pub const ENOSYS: i32 = 38;
+pub const EOPNOTSUPP: i32 = 95;
+pub const EPROTONOSUPPORT: i32 = 93;
+pub const ENOPROTOOPT: i32 = 92;
+pub const EMSGSIZE: i32 = 90;
+pub const ENOBUFS: i32 = 105;
+pub const EOVERFLOW: i32 = 75;
+
+static SERIAL: AtomicU64 = AtomicU64::new(1);
+static ACQSEQ: AtomicU32 = AtomicU32::new(0);
+
+/// `xfrm_get_acqseq`: never 0.
+pub fn next_acqseq() -> u32 {
+    loop {
+        let v = ACQSEQ.fetch_add(1, Ordering::Relaxed).wrapping_add(1);
+        if v != 0 {
+            return v;
+        }
+    }
+}
+
+/// The parts of an SA that change after creation.
+#[derive(Debug)]
+pub struct StateDyn {
+    pub sel: Selector,
+    pub lft: LifetimeCfg,
+    pub curlft: LifetimeCur,
+    pub stats: Stats,
+    pub replay: Replay,
+    pub encap: Option<EncapTmpl>,
+    pub coaddr: Option<XAddr>,
+    /// `XFRMA_SET_MARK` / `XFRMA_SET_MARK_MASK` (`props.smark`).
+    pub smark: Mark,
+    /// `x->lastused`.
+    pub lastused: u64,
+    /// `XFRM_SOFT_EXPIRE` + `saved_tmo`.
+    pub soft_pending: Option<u64>,
+    /// `replay_maxdiff` / `replay_maxage` (`XFRMA_REPLAY_THRESH`,
+    /// `XFRMA_ETIMER_THRESH`, tenths of a second).
+    pub replay_maxdiff: u32,
+    pub replay_maxage: u32,
+    /// Sequence numbers at the last AEVENT.
+    pub aevent_seq: u32,
+    pub aevent_oseq: u32,
+    /// Next NAT keepalive (seconds).
+    pub next_keepalive: u64,
+    /// Last mapping notification time (`mapping_maxage` throttle).
+    pub new_mapping: u64,
+}
+
+impl StateDyn {
+    /// `xfrm_replay_notify(x, XFRM_REPLAY_UPDATE)`: whether either
+    /// sequence number moved `replay_maxdiff` past the last `XFRM_AE_CR`
+    /// event, recording the new ones if so. The caller sends the event
+    /// after dropping the lock.
+    pub(crate) fn replay_update_due(&mut self) -> bool {
+        if self.replay_maxdiff == 0 {
+            return false;
+        }
+        let seq = self.replay.seq();
+        let oseq = self.replay.oseq64() as u32;
+        if seq.wrapping_sub(self.aevent_seq) < self.replay_maxdiff
+            && oseq.wrapping_sub(self.aevent_oseq) < self.replay_maxdiff
+        {
+            return false;
+        }
+        self.aevent_seq = seq;
+        self.aevent_oseq = oseq;
+        true
+    }
+}
+
+/// One SA (`struct xfrm_state`).
+pub struct XfrmState {
+    pub serial: u64,
+    pub net_ns_id: u64,
+    /// `props.family`: the outer family.
+    pub family: u16,
+    pub daddr: XAddr,
+    pub proto: u8,
+    spi: AtomicU32,
+    /// `props.saddr`.
+    pub saddr: XAddr,
+    pub mode: u8,
+    pub reqid: u32,
+    pub flags: u8,
+    pub extra_flags: u32,
+    /// Legacy `props.replay_window` as configured.
+    pub replay_window: u8,
+    pub mark: Mark,
+    /// `km.seq`: the ACQUIRE sequence a larval state answers.
+    pub km_seq: u32,
+    /// `XFRMA_SA_DIR` (`XFRM_MSG_ALLOCSPI` may set it on a larval SA).
+    dir: AtomicU8,
+    pub tfcpad: u32,
+    pub nat_keepalive_interval: u32,
+    pub mapping_maxage: u32,
+    /// `XFRMA_SA_PCPU` (`u32::MAX`: none).
+    pub pcpu_num: u32,
+    pub aead: Option<AlgSpec>,
+    pub auth: Option<AlgSpec>,
+    pub crypt: Option<AlgSpec>,
+    pub comp: Option<AlgSpec>,
+    /// `props.aalgo` / `props.ealgo` / `props.calgo` (PF_KEY ids).
+    pub aalgo: u8,
+    pub ealgo: u8,
+    pub calgo: u8,
+    pub esp: Option<EspCrypto>,
+    pub ah: Option<AhCrypto>,
+    km: AtomicU8,
+    dying: AtomicBool,
+    pub if_id: AtomicU32,
+    pub dynm: IrqSafeSpinLock<StateDyn>,
+}
+
+impl core::fmt::Debug for XfrmState {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("XfrmState")
+            .field("serial", &self.serial)
+            .field("proto", &self.proto)
+            .field("spi", &self.spi())
+            .field("mode", &self.mode)
+            .field("km", &self.km_state())
+            .finish_non_exhaustive()
+    }
+}
+
+/// What a new SA is made of (`xfrm_state_construct`'s input).
+#[derive(Debug, Default)]
+pub struct StateConfig {
+    pub info: UsersaInfo,
+    pub aead: Option<AlgSpec>,
+    pub auth: Option<AlgSpec>,
+    pub crypt: Option<AlgSpec>,
+    pub comp: Option<AlgSpec>,
+    pub encap: Option<EncapTmpl>,
+    pub coaddr: Option<XAddr>,
+    pub tfcpad: u32,
+    pub mark: Mark,
+    pub smark: Mark,
+    pub if_id: u32,
+    pub extra_flags: u32,
+    pub replay_esn: Option<ReplayStateEsn>,
+    pub replay_val: Option<ReplayState>,
+    pub ltime_val: Option<LifetimeCur>,
+    pub replay_thresh: Option<u32>,
+    pub etimer_thresh: Option<u32>,
+    pub dir: u8,
+    pub nat_keepalive_interval: u32,
+    pub mapping_maxage: u32,
+    pub pcpu_num: Option<u32>,
+}
+
+impl XfrmState {
+    /// `xfrm_state_construct` + `__xfrm_init_state`: build the SA and its
+    /// transforms. Errors are errno values.
+    pub fn build(net_ns_id: u64, cfg: StateConfig) -> Result<Arc<Self>, i32> {
+        let p = &cfg.info;
+        let mut sel = p.sel;
+        if sel.family == 0 && p.flags & XFRM_STATE_AF_UNSPEC == 0 {
+            sel.family = p.family;
+        }
+        let (mut esp, mut ah) = (None, None);
+        let (mut aalgo, mut ealgo, mut calgo) = (0u8, 0u8, 0u8);
+        match p.id.proto {
+            IPPROTO_ESP => {
+                if let Some(a) = &cfg.aead {
+                    esp = Some(EspCrypto::new_aead(a).map_err(alg_errno)?);
+                    ealgo =
+                        super::algo::by_name(super::algo::AlgKind::Aead, &a.name, Some(a.icv_bits))
+                            .map_or(0, |d| d.sadb_id);
+                } else {
+                    let null = AlgSpec {
+                        name: alloc::string::String::from("ecb(cipher_null)"),
+                        key: zeroize::Zeroizing::new(Vec::new()),
+                        key_bits: 0,
+                        icv_bits: 0,
+                    };
+                    let crypt = cfg.crypt.as_ref().unwrap_or(&null);
+                    esp = Some(EspCrypto::new_split(crypt, cfg.auth.as_ref()).map_err(alg_errno)?);
+                    ealgo = super::algo::by_name(super::algo::AlgKind::Crypt, &crypt.name, None)
+                        .map_or(0, |d| d.sadb_id);
+                }
+                if let Some(a) = &cfg.auth {
+                    aalgo = super::algo::by_name(super::algo::AlgKind::Auth, &a.name, None)
+                        .map_or(0, |d| d.sadb_id);
+                }
+            }
+            IPPROTO_AH => {
+                let a = cfg.auth.as_ref().ok_or(EINVAL)?;
+                ah = Some(AhCrypto::new(a).map_err(alg_errno)?);
+                aalgo = super::algo::by_name(super::algo::AlgKind::Auth, &a.name, None)
+                    .map_or(0, |d| d.sadb_id);
+            }
+            IPPROTO_COMP => {
+                // IPComp: the SA is kept (key managers pair it with ESP),
+                // but NARF has no compressor; `xfrm_input` drops its
+                // packets and output never selects it (see the ledger).
+                if let Some(c) = &cfg.comp {
+                    calgo = super::algo::by_name(super::algo::AlgKind::Comp, &c.name, None)
+                        .ok_or(ENOSYS)?
+                        .sadb_id;
+                }
+            }
+            _ => return Err(EPROTONOSUPPORT),
+        }
+        // `xfrm_init_replay`.
+        if let Some(r) = &cfg.replay_esn {
+            if r.replay_window > r.bmp_len * 32 {
+                return Err(EINVAL);
+            }
+            if p.flags & XFRM_STATE_ESN != 0 && r.replay_window == 0 && cfg.dir != XFRM_SA_DIR_OUT {
+                return Err(EINVAL);
+            }
+        }
+        let mut replay = Replay::new(
+            p.replay_window,
+            cfg.replay_esn.clone(),
+            p.flags & XFRM_STATE_ESN != 0,
+        );
+        replay.oseq_may_wrap = cfg.extra_flags & XFRM_SA_XFLAG_OSEQ_MAY_WRAP != 0;
+        if let Some(r) = cfg.replay_val {
+            replay.set_legacy(r);
+        }
+        let now = super::now_secs();
+        let mut curlft = LifetimeCur {
+            add_time: now,
+            ..Default::default()
+        };
+        if let Some(l) = cfg.ltime_val {
+            curlft.bytes = l.bytes;
+            curlft.packets = l.packets;
+            curlft.add_time = l.add_time;
+            curlft.use_time = l.use_time;
+        }
+        let x = Arc::new(XfrmState {
+            serial: SERIAL.fetch_add(1, Ordering::Relaxed),
+            net_ns_id,
+            family: p.family,
+            daddr: p.id.daddr,
+            proto: p.id.proto,
+            spi: AtomicU32::new(p.id.spi),
+            saddr: p.saddr,
+            mode: p.mode,
+            reqid: p.reqid,
+            flags: p.flags,
+            extra_flags: cfg.extra_flags,
+            replay_window: p.replay_window.min(32),
+            mark: cfg.mark,
+            km_seq: p.seq,
+            dir: AtomicU8::new(cfg.dir),
+            tfcpad: cfg.tfcpad,
+            nat_keepalive_interval: cfg.nat_keepalive_interval,
+            mapping_maxage: cfg.mapping_maxage,
+            pcpu_num: cfg.pcpu_num.unwrap_or(u32::MAX),
+            aead: cfg.aead,
+            auth: cfg.auth,
+            crypt: cfg.crypt,
+            comp: cfg.comp,
+            aalgo,
+            ealgo,
+            calgo,
+            esp,
+            ah,
+            km: AtomicU8::new(KM_VALID),
+            dying: AtomicBool::new(false),
+            if_id: AtomicU32::new(cfg.if_id),
+            dynm: IrqSafeSpinLock::new(StateDyn {
+                sel,
+                lft: p.lft,
+                curlft,
+                stats: Stats::default(),
+                replay,
+                encap: cfg.encap,
+                coaddr: cfg.coaddr,
+                smark: cfg.smark,
+                lastused: 0,
+                soft_pending: None,
+                replay_maxdiff: cfg.replay_thresh.unwrap_or(2),
+                replay_maxage: cfg.etimer_thresh.unwrap_or(10 * 10),
+                aevent_seq: 0,
+                aevent_oseq: 0,
+                next_keepalive: now + u64::from(cfg.nat_keepalive_interval),
+                new_mapping: 0,
+            }),
+        });
+        Ok(x)
+    }
+
+    /// A larval state (`xfrm_state_alloc` + `xfrm_init_tempstate` or
+    /// `__find_acq_core`'s creation), in `XFRM_STATE_ACQ`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn larval(
+        net_ns_id: u64,
+        sel: Selector,
+        id: XfrmId,
+        saddr: XAddr,
+        family: u16,
+        mode: u8,
+        reqid: u32,
+        mark: Mark,
+        if_id: u32,
+        km_seq: u32,
+        dir: u8,
+        acq_expires: u32,
+    ) -> Arc<Self> {
+        let now = super::now_secs();
+        Arc::new(XfrmState {
+            serial: SERIAL.fetch_add(1, Ordering::Relaxed),
+            net_ns_id,
+            family,
+            daddr: id.daddr,
+            proto: id.proto,
+            spi: AtomicU32::new(id.spi),
+            saddr,
+            mode,
+            reqid,
+            flags: 0,
+            extra_flags: 0,
+            replay_window: 0,
+            mark,
+            km_seq,
+            dir: AtomicU8::new(dir),
+            tfcpad: 0,
+            nat_keepalive_interval: 0,
+            mapping_maxage: 0,
+            pcpu_num: u32::MAX,
+            aead: None,
+            auth: None,
+            crypt: None,
+            comp: None,
+            aalgo: 0,
+            ealgo: 0,
+            calgo: 0,
+            esp: None,
+            ah: None,
+            km: AtomicU8::new(KM_ACQ),
+            dying: AtomicBool::new(false),
+            if_id: AtomicU32::new(if_id),
+            dynm: IrqSafeSpinLock::new(StateDyn {
+                sel,
+                lft: LifetimeCfg {
+                    hard_add_expires_seconds: u64::from(acq_expires),
+                    ..LifetimeCfg::default()
+                },
+                curlft: LifetimeCur {
+                    add_time: now,
+                    ..Default::default()
+                },
+                stats: Stats::default(),
+                replay: Replay::new(0, None, false),
+                encap: None,
+                coaddr: None,
+                smark: Mark::default(),
+                lastused: 0,
+                soft_pending: None,
+                replay_maxdiff: 0,
+                replay_maxage: 0,
+                aevent_seq: 0,
+                aevent_oseq: 0,
+                next_keepalive: 0,
+                new_mapping: 0,
+            }),
+        })
+    }
+
+    pub fn dir(&self) -> u8 {
+        self.dir.load(Ordering::Relaxed)
+    }
+    pub fn set_dir(&self, d: u8) {
+        self.dir.store(d, Ordering::Relaxed);
+    }
+    pub fn spi(&self) -> u32 {
+        self.spi.load(Ordering::Acquire)
+    }
+    pub fn km_state(&self) -> u8 {
+        self.km.load(Ordering::Acquire)
+    }
+    pub fn is_valid(&self) -> bool {
+        self.km_state() == KM_VALID
+    }
+    pub fn dying(&self) -> bool {
+        self.dying.load(Ordering::Relaxed)
+    }
+    pub fn if_id(&self) -> u32 {
+        self.if_id.load(Ordering::Relaxed)
+    }
+    /// `x->km.state = XFRM_STATE_DEAD`.
+    pub fn kill(&self) {
+        self.km.store(KM_DEAD, Ordering::Release);
+    }
+    pub fn esn(&self) -> bool {
+        self.flags & XFRM_STATE_ESN != 0
+    }
+    /// The inner (selector) family; the outer one when `AF_UNSPEC`.
+    pub fn inner_family(&self) -> u16 {
+        match self.dynm.lock().sel.family {
+            0 => self.family,
+            f => f,
+        }
+    }
+
+    /// `copy_to_user_state`.
+    pub fn usersa_info(&self) -> UsersaInfo {
+        let d = self.dynm.lock();
+        UsersaInfo {
+            sel: d.sel,
+            id: XfrmId {
+                daddr: self.daddr,
+                spi: self.spi(),
+                proto: self.proto,
+            },
+            saddr: self.saddr,
+            lft: d.lft,
+            curlft: d.curlft,
+            stats: d.stats,
+            seq: self.km_seq,
+            reqid: self.reqid,
+            family: self.family,
+            mode: self.mode,
+            replay_window: self.replay_window,
+            flags: self.flags,
+        }
+    }
+
+    /// `xfrm_state_check_expire` on a packet: start the use clock, refuse
+    /// a state past a hard byte / packet limit (it expires on the next
+    /// tick), warn once past a soft one.
+    pub fn check_expire(&self) -> Result<(), ()> {
+        let soft = {
+            let mut d = self.dynm.lock();
+            if d.curlft.use_time == 0 {
+                d.curlft.use_time = super::now_secs();
+            }
+            if d.curlft.bytes >= d.lft.hard_byte_limit
+                || d.curlft.packets >= d.lft.hard_packet_limit
+            {
+                drop(d);
+                self.km.store(KM_EXPIRED, Ordering::Release);
+                arm_tick_now();
+                return Err(());
+            }
+            !self.dying()
+                && (d.curlft.bytes >= d.lft.soft_byte_limit
+                    || d.curlft.packets >= d.lft.soft_packet_limit)
+        };
+        if soft && !self.dying.swap(true, Ordering::Relaxed) {
+            super::netlink::notify_expire(self.net_ns_id, self, false);
+        }
+        Ok(())
+    }
+
+    /// Count a packet of `bytes` (`curlft.bytes` / `curlft.packets`,
+    /// `lastused`).
+    pub fn account(&self, bytes: usize) {
+        let mut d = self.dynm.lock();
+        d.curlft.bytes = d.curlft.bytes.saturating_add(bytes as u64);
+        d.curlft.packets = d.curlft.packets.saturating_add(1);
+        d.lastused = super::now_secs();
+    }
+
+    /// `xfrm_state_addr_check`.
+    fn addr_check(&self, daddr: &XAddr, saddr: &XAddr, family: u16) -> bool {
+        addr_equal(&self.daddr, daddr, family)
+            && (addr_equal(&self.saddr, saddr, family)
+                || addr_any(saddr, family)
+                || addr_any(&self.saddr, family))
+    }
+}
+
+fn alg_errno(e: super::algo::AlgError) -> i32 {
+    match e {
+        super::algo::AlgError::Unknown => ENOSYS,
+        super::algo::AlgError::Invalid => EINVAL,
+    }
+}
+
+/// The namespace's SAD (`net->xfrm.state_all` and its hashes).
+#[derive(Debug)]
+pub struct Sad {
+    pub states: Vec<Arc<XfrmState>>,
+    /// `net.core.xfrm_acq_expires`.
+    pub acq_expires: u32,
+    /// `net.core.xfrm_aevent_etime` / `xfrm_aevent_rseqth`.
+    pub aevent_etime: u32,
+    pub aevent_rseqth: u32,
+}
+
+impl Default for Sad {
+    fn default() -> Self {
+        Self {
+            states: Vec::new(),
+            acq_expires: 30,
+            aevent_etime: 10,
+            aevent_rseqth: 2,
+        }
+    }
+}
+
+/// `xfrm_id_proto_match(proto, IPSEC_PROTO_ANY)` / with a user protocol.
+pub fn proto_match(proto: u8, userproto: u8) -> bool {
+    userproto == 0
+        || proto == userproto
+        || (userproto == IPSEC_PROTO_ANY
+            && matches!(proto, IPPROTO_AH | IPPROTO_ESP | IPPROTO_COMP))
+}
+
+/// Whether `proto` is keyed by SPI (`xfrm_id_proto_match(proto,
+/// IPSEC_PROTO_ANY)`).
+pub fn uses_spi(proto: u8) -> bool {
+    matches!(proto, IPPROTO_AH | IPPROTO_ESP | IPPROTO_COMP)
+}
+
+/// What an output lookup for one template found (`xfrm_state_find`).
+#[derive(Debug)]
+pub enum Found {
+    Valid(Arc<XfrmState>),
+    /// An ACQUIRE is in flight, or one was just sent (`-EAGAIN`).
+    Pending,
+    /// No SA and no key manager to ask (`-ESRCH`), or an error state.
+    None(i32),
+}
+
+impl NetXfrm {
+    /// `xfrm_state_lookup` (`__xfrm_state_lookup`): by
+    /// `(daddr, SPI, protocol, family)` and a mark value.
+    pub fn state_lookup(
+        &self,
+        daddr: &XAddr,
+        spi: u32,
+        proto: u8,
+        family: u16,
+        mark: u32,
+    ) -> Option<Arc<XfrmState>> {
+        self.sad
+            .lock()
+            .states
+            .iter()
+            .find(|x| {
+                x.spi() == spi
+                    && x.proto == proto
+                    && x.family == family
+                    && addr_equal(&x.daddr, daddr, family)
+                    && x.mark.matches(mark)
+            })
+            .cloned()
+    }
+
+    /// The SA with `serial`, if still in the SAD.
+    pub fn state_by_serial(&self, serial: u64) -> Option<Arc<XfrmState>> {
+        self.sad
+            .lock()
+            .states
+            .iter()
+            .find(|x| x.serial == serial)
+            .cloned()
+    }
+
+    fn find_acq_byseq_locked(sad: &Sad, mark: u32, seq: u32) -> Option<Arc<XfrmState>> {
+        sad.states
+            .iter()
+            .find(|x| x.km_seq == seq && x.km_state() == KM_ACQ && x.mark.matches(mark))
+            .cloned()
+    }
+
+    /// `xfrm_find_acq_byseq`.
+    pub fn find_acq_byseq(&self, mark: u32, seq: u32) -> Option<Arc<XfrmState>> {
+        Self::find_acq_byseq_locked(&self.sad.lock(), mark, seq)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn find_acq_core_locked(
+        sad: &Sad,
+        mark: &Mark,
+        family: u16,
+        mode: u8,
+        reqid: u32,
+        if_id: u32,
+        proto: u8,
+        daddr: &XAddr,
+        saddr: &XAddr,
+    ) -> Option<Arc<XfrmState>> {
+        sad.states
+            .iter()
+            .find(|x| {
+                x.reqid == reqid
+                    && x.mode == mode
+                    && x.proto == proto
+                    && x.mark.v == mark.v
+                    && x.mark.m == mark.m
+                    && x.if_id() == if_id
+                    && x.km_state() == KM_ACQ
+                    && x.spi() == 0
+                    && x.family == family
+                    && addr_equal(&x.daddr, daddr, family)
+                    && addr_equal(&x.saddr, saddr, family)
+            })
+            .cloned()
+    }
+
+    /// `xfrm_find_acq` (`__find_acq_core` with `create`): the larval
+    /// state for `(mode, reqid, proto, daddr, saddr)`, made when absent.
+    #[allow(clippy::too_many_arguments)]
+    pub fn find_acq(
+        &self,
+        mark: &Mark,
+        mode: u8,
+        reqid: u32,
+        if_id: u32,
+        proto: u8,
+        daddr: &XAddr,
+        saddr: &XAddr,
+        create: bool,
+        family: u16,
+    ) -> Option<Arc<XfrmState>> {
+        let mut sad = self.sad.lock();
+        if let Some(x) =
+            Self::find_acq_core_locked(&sad, mark, family, mode, reqid, if_id, proto, daddr, saddr)
+        {
+            return Some(x);
+        }
+        if !create {
+            return None;
+        }
+        let host = if family == AF_INET { 32 } else { 128 };
+        let sel = Selector {
+            daddr: *daddr,
+            saddr: *saddr,
+            prefixlen_d: host,
+            prefixlen_s: host,
+            ..Default::default()
+        };
+        let x = XfrmState::larval(
+            self.net_ns_id,
+            sel,
+            XfrmId {
+                daddr: *daddr,
+                spi: 0,
+                proto,
+            },
+            *saddr,
+            family,
+            mode,
+            reqid,
+            *mark,
+            if_id,
+            0,
+            0,
+            sad.acq_expires,
+        );
+        sad.states.push(x.clone());
+        drop(sad);
+        super::active_add(1);
+        arm_tick();
+        Some(x)
+    }
+
+    /// `__xfrm_state_locate` for an SA about to be inserted.
+    fn locate_locked(sad: &Sad, x: &XfrmState) -> Option<Arc<XfrmState>> {
+        let mark = x.mark.v & x.mark.m;
+        sad.states
+            .iter()
+            .find(|y| {
+                if uses_spi(x.proto) {
+                    y.spi() == x.spi()
+                        && y.proto == x.proto
+                        && y.family == x.family
+                        && addr_equal(&y.daddr, &x.daddr, x.family)
+                        && y.mark.matches(mark)
+                } else {
+                    y.proto == x.proto
+                        && y.family == x.family
+                        && addr_equal(&y.daddr, &x.daddr, x.family)
+                        && addr_equal(&y.saddr, &x.saddr, x.family)
+                        && y.mark.matches(mark)
+                }
+            })
+            .cloned()
+    }
+
+    fn remove_locked(sad: &mut Sad, x: &Arc<XfrmState>) -> bool {
+        let before = sad.states.len();
+        sad.states.retain(|y| !Arc::ptr_eq(y, x));
+        let removed = sad.states.len() != before;
+        if removed {
+            x.kill();
+        }
+        removed
+    }
+
+    /// `xfrm_state_add`: `-EEXIST` for a duplicate; the larval state it
+    /// answers (by ACQUIRE sequence, or by addresses and reqid) goes.
+    pub fn state_add(&self, x: &Arc<XfrmState>) -> Result<(), i32> {
+        let mut sad = self.sad.lock();
+        if Self::locate_locked(&sad, x).is_some() {
+            return Err(EEXIST);
+        }
+        let use_spi = uses_spi(x.proto);
+        let mark = x.mark.v & x.mark.m;
+        let mut acq = None;
+        if use_spi && x.km_seq != 0 {
+            acq = Self::find_acq_byseq_locked(&sad, mark, x.km_seq)
+                .filter(|a| a.proto == x.proto && addr_equal(&a.daddr, &x.daddr, x.family));
+        }
+        if use_spi && acq.is_none() {
+            acq = Self::find_acq_core_locked(
+                &sad,
+                &x.mark,
+                x.family,
+                x.mode,
+                x.reqid,
+                x.if_id(),
+                x.proto,
+                &x.daddr,
+                &x.saddr,
+            );
+        }
+        sad.states.push(x.clone());
+        let removed = acq.is_some_and(|a| Self::remove_locked(&mut sad, &a));
+        drop(sad);
+        super::active_add(1);
+        if removed {
+            super::active_sub(1);
+        }
+        arm_tick();
+        Ok(())
+    }
+
+    /// `xfrm_state_update`: replace the larval state with the same SPI,
+    /// or update a valid one's encapsulation, care-of address, lifetimes,
+    /// output mark and `if_id`. Returns the SA now in the SAD.
+    pub fn state_update(&self, x: &Arc<XfrmState>) -> Result<Arc<XfrmState>, i32> {
+        let mut sad = self.sad.lock();
+        let Some(x1) = Self::locate_locked(&sad, x) else {
+            return Err(ESRCH);
+        };
+        if x1.km_state() == KM_ACQ {
+            if x.dir() != 0 && x1.dir() != x.dir() {
+                return Err(ESRCH);
+            }
+            sad.states.push(x.clone());
+            Self::remove_locked(&mut sad, &x1);
+            drop(sad);
+            arm_tick();
+            return Ok(x.clone());
+        }
+        if x1.dir() != x.dir() {
+            return Err(ESRCH);
+        }
+        drop(sad);
+        if x1.km_state() != KM_VALID {
+            return Err(EINVAL);
+        }
+        let (new_encap, new_coaddr, new_lft, new_smark) = {
+            let d = x.dynm.lock();
+            (d.encap, d.coaddr, d.lft, d.smark)
+        };
+        {
+            let mut d1 = x1.dynm.lock();
+            match (new_encap, d1.encap) {
+                (Some(n), Some(o)) if n.encap_type == o.encap_type => d1.encap = Some(n),
+                (None, None) => {}
+                _ => return Err(EINVAL),
+            }
+            if let (Some(c), Some(_)) = (new_coaddr, d1.coaddr) {
+                d1.coaddr = Some(c);
+            }
+            d1.lft = new_lft;
+            d1.soft_pending = None;
+            if new_smark.m != 0 || new_smark.v != 0 {
+                d1.smark = new_smark;
+            }
+        }
+        x1.dying.store(false, Ordering::Relaxed);
+        if x.if_id() != 0 {
+            x1.if_id.store(x.if_id(), Ordering::Relaxed);
+        }
+        if x1.dynm.lock().curlft.use_time != 0 {
+            let _ = x1.check_expire();
+        }
+        arm_tick();
+        Ok(x1)
+    }
+
+    /// `__xfrm_state_delete`: unlink and mark dead. `false` when it was
+    /// already gone.
+    pub fn state_delete(&self, x: &Arc<XfrmState>) -> bool {
+        let removed = Self::remove_locked(&mut self.sad.lock(), x);
+        if removed {
+            super::active_sub(1);
+        }
+        removed
+    }
+
+    /// `xfrm_state_flush`: every SA whose protocol matches `proto`.
+    pub fn state_flush(&self, proto: u8) -> usize {
+        let gone: Vec<Arc<XfrmState>> = {
+            let mut sad = self.sad.lock();
+            let (gone, keep): (Vec<_>, Vec<_>) = core::mem::take(&mut sad.states)
+                .into_iter()
+                .partition(|x| proto_match(x.proto, proto));
+            sad.states = keep;
+            gone
+        };
+        for x in &gone {
+            x.kill();
+        }
+        super::active_sub(gone.len());
+        gone.len()
+    }
+
+    /// A snapshot of the SAD (dumps, the tick).
+    pub fn states(&self) -> Vec<Arc<XfrmState>> {
+        self.sad.lock().states.clone()
+    }
+
+    /// `xfrm_alloc_spi`: give the larval state `x` an SPI in
+    /// `[min, max]` not used by another SA to the same destination.
+    pub fn alloc_spi(&self, x: &Arc<XfrmState>, min: u32, max: u32) -> Result<(), i32> {
+        let sad = self.sad.lock();
+        if x.km_state() == KM_DEAD {
+            return Err(ENOENT);
+        }
+        if x.spi() != 0 {
+            return Ok(());
+        }
+        let used = |spi: u32| {
+            sad.states.iter().any(|y| {
+                y.spi() == spi
+                    && y.proto == x.proto
+                    && y.family == x.family
+                    && addr_equal(&y.daddr, &x.daddr, x.family)
+                    && y.mark.matches(x.mark.v & x.mark.m)
+            })
+        };
+        if min == max {
+            if used(min) || min == 0 {
+                return Err(ENOENT);
+            }
+            x.spi.store(min, Ordering::Release);
+            return Ok(());
+        }
+        let range = u64::from(max - min) + 1;
+        for _ in 0..range.min(4096) {
+            let mut b = [0u8; 4];
+            crate::ip_output::get_random_bytes(&mut b);
+            let spi = min + (u64::from(u32::from_ne_bytes(b)) % range) as u32;
+            if spi != 0 && !used(spi) {
+                x.spi.store(spi, Ordering::Release);
+                return Ok(());
+            }
+        }
+        // A dense range: scan it.
+        let mut spi = min;
+        loop {
+            if spi != 0 && !used(spi) {
+                x.spi.store(spi, Ordering::Release);
+                return Ok(());
+            }
+            if spi == max {
+                return Err(ENOENT);
+            }
+            spi += 1;
+        }
+    }
+
+    /// `xfrm_state_find` for one template: the best valid SA (not dying
+    /// over dying, newest over older), else a larval state and an
+    /// ACQUIRE to the key manager.
+    #[allow(clippy::too_many_arguments)]
+    pub fn state_find(
+        &self,
+        daddr: &XAddr,
+        saddr: &XAddr,
+        fl: &Flow,
+        tmpl: &super::policy::XfrmTmpl,
+        pol: &super::policy::XfrmPolicy,
+        family: u16,
+        if_id: u32,
+    ) -> Found {
+        let encap_family = tmpl.encap_family;
+        let mut best: Option<Arc<XfrmState>> = None;
+        let mut acquire_in_progress = false;
+        let mut error = 0;
+        {
+            let sad = self.sad.lock();
+            for wildcard in [false, true] {
+                for x in &sad.states {
+                    let addr_ok = if wildcard {
+                        addr_equal(&x.daddr, daddr, encap_family)
+                    } else {
+                        x.addr_check(daddr, saddr, encap_family)
+                    };
+                    if !(x.family == encap_family
+                        && x.reqid == tmpl.reqid
+                        && x.mark.matches(fl.mark)
+                        && x.if_id() == if_id
+                        && x.flags & XFRM_STATE_WILDRECV == 0
+                        && addr_ok
+                        && tmpl.mode == x.mode
+                        && tmpl.id.proto == x.proto
+                        && (tmpl.id.spi == x.spi() || tmpl.id.spi == 0))
+                    {
+                        continue;
+                    }
+                    // `xfrm_state_look_at`.
+                    match x.km_state() {
+                        KM_VALID => {
+                            let sel = x.dynm.lock().sel;
+                            if sel.family != 0
+                                && (sel.family != family || !selector_match(&sel, fl, family))
+                            {
+                                continue;
+                            }
+                            let better = match &best {
+                                None => true,
+                                Some(b) => {
+                                    (b.dying() && !x.dying())
+                                        || (b.dying() == x.dying()
+                                            && b.dynm.lock().curlft.add_time
+                                                < x.dynm.lock().curlft.add_time)
+                                }
+                            };
+                            if better {
+                                best = Some(x.clone());
+                            }
+                        }
+                        KM_ACQ => acquire_in_progress = true,
+                        KM_ERROR | KM_EXPIRED => {
+                            let sel = x.dynm.lock().sel;
+                            if sel.family == 0 || selector_match(&sel, fl, family) {
+                                error = ESRCH;
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+                if best.is_some() || acquire_in_progress {
+                    break;
+                }
+            }
+        }
+        if let Some(x) = best {
+            if x.dir() != 0 && x.dir() != XFRM_SA_DIR_OUT {
+                self.inc(super::Mib::OutStateDirError);
+                return Found::None(EINVAL);
+            }
+            return Found::Valid(x);
+        }
+        if acquire_in_progress {
+            return Found::Pending;
+        }
+        if error != 0 {
+            return Found::None(error);
+        }
+        if tmpl.id.spi != 0
+            && self
+                .state_lookup(daddr, tmpl.id.spi, tmpl.id.proto, encap_family, fl.mark)
+                .is_some()
+        {
+            return Found::None(EEXIST);
+        }
+        // `xfrm_init_tempstate` + `km_query`.
+        let mut id = tmpl.id;
+        if addr_any(&id.daddr, encap_family) {
+            id.daddr = *daddr;
+        }
+        let mut props_saddr = tmpl.saddr;
+        if addr_any(&props_saddr, encap_family) {
+            props_saddr = *saddr;
+        }
+        let seq = next_acqseq();
+        let acq_expires = self.sad.lock().acq_expires;
+        let x = XfrmState::larval(
+            self.net_ns_id,
+            super::selector::tempsel(fl),
+            id,
+            props_saddr,
+            encap_family,
+            tmpl.mode,
+            tmpl.reqid,
+            pol.mark,
+            if_id,
+            seq,
+            XFRM_SA_DIR_OUT,
+            acq_expires,
+        );
+        let delivered = super::netlink::send_acquire(self.net_ns_id, &x, tmpl, pol);
+        if !super::km_delivered(delivered) {
+            self.inc(super::Mib::AcquireError);
+            return Found::None(ESRCH);
+        }
+        self.sad.lock().states.push(x);
+        super::active_add(1);
+        arm_tick();
+        Found::Pending
+    }
+}
+
+// ── the xfrm tick (`xfrm_timer_handler`, `xfrm_policy_timer`) ─────────
+
+fn tick_fn(_: narf_scheduler::narf_time::timer::TimerRef) {
+    tick();
+    if super::active() {
+        arm_tick();
+    }
+}
+
+static TICK: narf_scheduler::narf_time::timer::TimerList =
+    narf_scheduler::narf_time::timer::TimerList::new(tick_fn, 0);
+
+/// Arm the one-second tick if it is idle.
+pub(crate) fn arm_tick() {
+    use narf_scheduler::narf_time::timer;
+    if TICK.is_pending() {
+        return;
+    }
+    let j = timer::jiffies() + timer::HZ;
+    // SAFETY: `TICK` is a static: it never moves and is never freed.
+    unsafe {
+        let _ = timer::mod_timer_checked(&TICK, j, true);
+    }
+}
+
+/// Run the tick at the next jiffy (a state hit a hard limit).
+fn arm_tick_now() {
+    use narf_scheduler::narf_time::timer;
+    // SAFETY: as in `arm_tick`.
+    unsafe {
+        let _ = timer::mod_timer_checked(&TICK, timer::jiffies() + 1, true);
+    }
+}
+
+/// What the tick decided for one SA.
+enum Verdict {
+    Keep,
+    Soft,
+    Hard,
+}
+
+/// `xfrm_timer_handler` for one SA at `now`.
+fn state_timer(x: &XfrmState, now: u64) -> Verdict {
+    let km = x.km_state();
+    if km == KM_DEAD {
+        return Verdict::Keep;
+    }
+    if km == KM_EXPIRED {
+        return Verdict::Hard;
+    }
+    let mut d = x.dynm.lock();
+    let lft = d.lft;
+    if lft.hard_add_expires_seconds != 0 {
+        let tmo = (lft.hard_add_expires_seconds + d.curlft.add_time) as i64 - now as i64;
+        if tmo <= 0 {
+            if let Some(saved) = d.soft_pending.take() {
+                // A clock step jumped past the soft limit: take the soft
+                // expiry first (Linux's `XFRM_SOFT_EXPIRE` work-around).
+                d.curlft.add_time = now - saved - 1;
+            } else {
+                return Verdict::Hard;
+            }
+        }
+    }
+    if lft.hard_use_expires_seconds != 0 {
+        let used = if d.curlft.use_time != 0 {
+            d.curlft.use_time
+        } else {
+            now
+        };
+        if (lft.hard_use_expires_seconds + used) as i64 - now as i64 <= 0 {
+            return Verdict::Hard;
+        }
+    }
+    if x.dying() {
+        return Verdict::Keep;
+    }
+    let mut warn = false;
+    if lft.soft_add_expires_seconds != 0 {
+        let tmo = (lft.soft_add_expires_seconds + d.curlft.add_time) as i64 - now as i64;
+        if tmo <= 0 {
+            warn = true;
+            d.soft_pending = None;
+        } else {
+            d.soft_pending = Some(tmo as u64);
+        }
+    }
+    if lft.soft_use_expires_seconds != 0 {
+        let used = if d.curlft.use_time != 0 {
+            d.curlft.use_time
+        } else {
+            now
+        };
+        if (lft.soft_use_expires_seconds + used) as i64 - now as i64 <= 0 {
+            warn = true;
+        }
+    }
+    if warn {
+        Verdict::Soft
+    } else {
+        Verdict::Keep
+    }
+}
+
+/// One pass of the xfrm timers over every namespace at the current time.
+pub fn tick() {
+    tick_at(super::now_secs());
+}
+
+/// [`tick`] at `now` (tests drive the clock).
+pub fn tick_at(now: u64) {
+    for n in super::all_nets() {
+        for x in n.states() {
+            match state_timer(&x, now) {
+                Verdict::Keep => {}
+                Verdict::Soft => {
+                    if !x.dying.swap(true, Ordering::Relaxed) {
+                        super::netlink::notify_expire(n.net_ns_id, &x, false);
+                    }
+                }
+                Verdict::Hard => {
+                    if x.km_state() == KM_ACQ && x.spi() == 0 {
+                        x.km.store(KM_EXPIRED, Ordering::Release);
+                    }
+                    if n.state_delete(&x) {
+                        super::netlink::notify_expire(n.net_ns_id, &x, true);
+                    }
+                }
+            }
+            if x.is_valid() {
+                super::output::nat_keepalive(&n, &x, now);
+            }
+        }
+        super::policy::policy_tick(&n, now);
+    }
+}

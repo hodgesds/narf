@@ -1,0 +1,559 @@
+// SPDX-License-Identifier: GPL-2.0-only
+// SPDX-FileCopyrightText: NARF contributors
+// Linux sources for portions of this file:
+// - net/xfrm/xfrm_input.c (GPL-2.0-only)
+//   Derived work from Linux: https://github.com/torvalds/linux/blob/v7.3-rc4/net/xfrm/xfrm_input.c
+//   Original authors: none named in the Linux source file header at v7.3-rc4 — see history: https://github.com/torvalds/linux/commits/v7.3-rc4/net/xfrm/xfrm_input.c
+// - net/ipv4/xfrm4_input.c (GPL-2.0-only)
+//   Derived work from Linux: https://github.com/torvalds/linux/blob/v7.3-rc4/net/ipv4/xfrm4_input.c
+//   Original authors: Derek Atkins
+// - net/ipv4/esp4.c (GPL-2.0-only)
+//   Derived work from Linux: https://github.com/torvalds/linux/blob/v7.3-rc4/net/ipv4/esp4.c
+//   Original authors: none named in the Linux source file header at v7.3-rc4 — see history: https://github.com/torvalds/linux/commits/v7.3-rc4/net/ipv4/esp4.c
+// - net/xfrm/xfrm_policy.c (GPL-2.0-only)
+//   Derived work from Linux: https://github.com/torvalds/linux/blob/v7.3-rc4/net/xfrm/xfrm_policy.c
+//   Original authors: Mitsuru KANDA (USAGI), Kazunori MIYAZAWA (USAGI), Kunihiro Ishiguro, YOSHIFUJI Hideaki, Derek Atkins
+// Modified for NARF. Attribution updated 2026-12-15.
+// License texts are in the repository LICENSES directory.
+
+//! IPsec receive: ESP, AH and ESP-in-UDP (RFC 3948) for IPv4 and IPv6,
+//! and the inbound policy check every locally delivered packet passes.
+//!
+//! A decapsulated packet re-enters the IP receive path, as Linux's
+//! `xfrm_input` hands it back (`xfrm4_transport_finish`, `netif_rx`), so
+//! netfilter, forwarding and a nested SA all see it. Its security path —
+//! the SAs it came through — travels with that synchronous call in a
+//! per-CPU slot ([`SecPathScope`]) and is what [`policy_check4`] /
+//! the IPv6 equivalent compare with the policy's templates.
+
+use alloc::vec::Vec;
+use core::ptr;
+use core::sync::atomic::{AtomicPtr, Ordering};
+
+use narf_lib::percpu::{current_cpu, MAX_CPUS};
+
+use super::policy::{policy_check, SpEntry};
+use super::selector::{a4, addr_equal, flow4, flow6, Flow};
+use super::state::XfrmState;
+use super::uapi::*;
+use super::{Mib, NetXfrm};
+
+/// A packet's security path (`struct sec_path`).
+#[derive(Copy, Clone, Debug, Default)]
+pub struct SecPath {
+    pub xvec: [SpEntry; XFRM_MAX_DEPTH],
+    pub len: usize,
+    /// Entries a policy check already accepted (`verified_cnt`).
+    pub verified: usize,
+}
+
+impl SecPath {
+    pub fn entries(&self) -> &[SpEntry] {
+        &self.xvec[..self.len]
+    }
+}
+
+static CURRENT: [AtomicPtr<SecPath>; MAX_CPUS] =
+    [const { AtomicPtr::new(ptr::null_mut()) }; MAX_CPUS];
+
+/// While alive, packets this CPU receives carry the security path.
+struct SecPathScope {
+    cpu: usize,
+    prev: *mut SecPath,
+}
+
+impl SecPathScope {
+    fn enter(sp: &mut SecPath) -> Self {
+        let cpu = current_cpu().min(MAX_CPUS - 1);
+        let prev = CURRENT[cpu].swap(sp, Ordering::Relaxed);
+        Self { cpu, prev }
+    }
+}
+
+impl Drop for SecPathScope {
+    fn drop(&mut self) {
+        CURRENT[self.cpu].store(self.prev, Ordering::Relaxed);
+    }
+}
+
+/// The security path of the packet being received on this CPU.
+pub fn current() -> SecPath {
+    let cpu = current_cpu().min(MAX_CPUS - 1);
+    let p = CURRENT[cpu].load(Ordering::Relaxed);
+    if p.is_null() {
+        return SecPath::default();
+    }
+    // SAFETY: the pointer is set only by a live `SecPathScope` on this CPU,
+    // whose `SecPath` outlives the scope; the receive path is synchronous.
+    unsafe { *p }
+}
+
+fn set_verified(n: usize) {
+    let cpu = current_cpu().min(MAX_CPUS - 1);
+    let p = CURRENT[cpu].load(Ordering::Relaxed);
+    if !p.is_null() {
+        // SAFETY: as in `current`.
+        unsafe { (*p).verified = n };
+    }
+}
+
+/// How the packet reached the SA: UDP-encapsulated (`encap_type`, the
+/// peer's address and source port) or not.
+#[derive(Copy, Clone, Debug)]
+struct Encap {
+    ty: u16,
+    peer: XAddr,
+    sport: u16,
+}
+
+fn ns_of(iface: &str) -> u64 {
+    crate::iface::lookup(iface).map_or(0, |e| e.net_ns_id)
+}
+
+/// The IPv4 local-delivery hook (`ip_local_deliver_finish` dispatch +
+/// the transports' `xfrm4_policy_check`): `true` when the packet was
+/// consumed — ESP / AH / ESP-in-UDP handled, a NAT keepalive eaten, or
+/// the inbound policy refused it.
+pub(crate) fn local_deliver4(
+    net_ns_id: u64,
+    iface_in: &str,
+    eth: &crate::pkt::EthHeader,
+    pkt: &[u8],
+) -> bool {
+    if pkt.len() < 20 {
+        return false;
+    }
+    let ihl = usize::from(pkt[0] & 0x0f) * 4;
+    let frag = u16::from_be_bytes([pkt[6], pkt[7]]) & 0x1fff != 0;
+    let Some(n) = super::net_if_exists(net_ns_id) else {
+        return false;
+    };
+    match pkt[9] {
+        IPPROTO_ESP | IPPROTO_AH => {
+            rcv(&n, iface_in, Some(eth), pkt, AF_INET, ihl, pkt[9], None);
+            return true;
+        }
+        IPPROTO_UDP if !frag && pkt.len() >= ihl + 8 => {
+            let dport = u16::from_be_bytes([pkt[ihl + 2], pkt[ihl + 3]]);
+            let dst = a4([pkt[16], pkt[17], pkt[18], pkt[19]]);
+            if let Some(ty) = super::sock::encap_for(net_ns_id, AF_INET, &dst, dport) {
+                if let Some(done) = udp_encap_rcv(&n, iface_in, Some(eth), pkt, AF_INET, ihl, ty) {
+                    return done;
+                }
+            }
+        }
+        _ => {}
+    }
+    !policy_check_pkt(&n, XFRM_POLICY_IN, pkt, AF_INET)
+}
+
+/// The IPv6 hook in `dispatch_l4`: `Some(true)` when consumed, `None` to
+/// continue delivery. `pkt` is the whole packet, the upper-layer header
+/// `proto` at `pkt.len() - l4_len`.
+pub(crate) fn dispatch6(iface: &str, proto: u8, l4_len: usize, pkt: &[u8]) -> Option<bool> {
+    let net_ns_id = ns_of(iface);
+    let n = super::net_if_exists(net_ns_id)?;
+    let off = pkt.len().checked_sub(l4_len)?;
+    match proto {
+        IPPROTO_ESP | IPPROTO_AH => {
+            rcv(&n, iface, None, pkt, AF_INET6, off, proto, None);
+            return Some(true);
+        }
+        IPPROTO_UDP if pkt.len() >= off + 8 => {
+            let dport = u16::from_be_bytes([pkt[off + 2], pkt[off + 3]]);
+            let mut dst = [0u8; 16];
+            dst.copy_from_slice(&pkt[24..40]);
+            if let Some(ty) = super::sock::encap_for(net_ns_id, AF_INET6, &dst, dport) {
+                if let Some(done) = udp_encap_rcv(&n, iface, None, pkt, AF_INET6, off, ty) {
+                    return Some(done);
+                }
+            }
+        }
+        _ => {}
+    }
+    (!policy_check_pkt(&n, XFRM_POLICY_IN, pkt, AF_INET6)).then_some(true)
+}
+
+/// `xfrm4_udp_encap_rcv` / `xfrm6_udp_encap_rcv` for a datagram to a
+/// `UDP_ENCAP` socket, the UDP header at `uoff`: `None` passes an IKE
+/// message (non-ESP marker) on to the socket.
+fn udp_encap_rcv(
+    n: &NetXfrm,
+    iface: &str,
+    eth: Option<&crate::pkt::EthHeader>,
+    pkt: &[u8],
+    family: u16,
+    uoff: usize,
+    ty: u16,
+) -> Option<bool> {
+    let data = &pkt[uoff + 8..];
+    if data.len() == 1 && data[0] == 0xff {
+        // NAT keepalive (RFC 3948 §2.3): eaten.
+        return Some(true);
+    }
+    if data.len() > 8 && data[..4] != [0, 0, 0, 0] {
+        let sport = u16::from_be_bytes([pkt[uoff], pkt[uoff + 1]]);
+        let peer = src_addr(pkt, family);
+        rcv(
+            n,
+            iface,
+            eth,
+            pkt,
+            family,
+            uoff + 8,
+            IPPROTO_ESP,
+            Some(Encap {
+                ty: if ty == 0 { UDP_ENCAP_ESPINUDP } else { ty },
+                peer,
+                sport,
+            }),
+        );
+        return Some(true);
+    }
+    None
+}
+
+fn src_addr(pkt: &[u8], family: u16) -> XAddr {
+    let mut a = [0u8; 16];
+    if family == AF_INET {
+        a[..4].copy_from_slice(&pkt[12..16]);
+    } else {
+        a.copy_from_slice(&pkt[8..24]);
+    }
+    a
+}
+
+fn dst_addr(pkt: &[u8], family: u16) -> XAddr {
+    let mut a = [0u8; 16];
+    if family == AF_INET {
+        a[..4].copy_from_slice(&pkt[16..20]);
+    } else {
+        a.copy_from_slice(&pkt[24..40]);
+    }
+    a
+}
+
+/// `xfrm_input` for the ESP or AH header at `off` of `pkt`.
+#[allow(clippy::too_many_arguments)]
+fn rcv(
+    n: &NetXfrm,
+    iface: &str,
+    eth: Option<&crate::pkt::EthHeader>,
+    pkt: &[u8],
+    family: u16,
+    off: usize,
+    proto: u8,
+    encap: Option<Encap>,
+) {
+    let hdr = &pkt[off..];
+    let spi = match proto {
+        IPPROTO_ESP => super::esp::spi_seq(hdr).map(|s| s.0),
+        _ => super::ah::spi_seq(hdr).map(|s| s.0),
+    };
+    let Some(spi) = spi else {
+        n.inc(Mib::InHdrError);
+        return;
+    };
+    let daddr = dst_addr(pkt, family);
+    let Some(x) = n.state_lookup(&daddr, spi, proto, family, 0) else {
+        n.inc(Mib::InNoStates);
+        return;
+    };
+    if x.dir() != 0 && x.dir() != XFRM_SA_DIR_IN {
+        n.inc(Mib::InStateDirError);
+        return;
+    }
+    if !x.is_valid() {
+        n.inc(Mib::InStateInvalid);
+        return;
+    }
+    let sa_encap = x.dynm.lock().encap.map_or(0, |e| e.encap_type);
+    if sa_encap != encap.map_or(0, |e| e.ty) {
+        n.inc(Mib::InStateMismatch);
+        return;
+    }
+    if x.check_expire().is_err() {
+        n.inc(Mib::InStateExpired);
+        return;
+    }
+    let (inner, csum_unnecessary) = match decap_one(&x, pkt, family, off, proto, encap.is_some()) {
+        Ok(r) => r,
+        Err(m) => {
+            n.inc(m);
+            return;
+        }
+    };
+    if let Some(e) = encap {
+        mapping_check(n, &x, &e);
+    }
+    let mut sp = current();
+    if sp.len >= XFRM_MAX_DEPTH {
+        n.inc(Mib::InBufferError);
+        return;
+    }
+    sp.xvec[sp.len] = SpEntry::of(&x);
+    sp.len += 1;
+    drop(x);
+    let _scope = SecPathScope::enter(&mut sp);
+    reinject(n.net_ns_id, iface, eth, inner, csum_unnecessary);
+}
+
+/// The protocol and mode part of `xfrm_input` for an SA already found:
+/// verify and strip ESP or AH at `off` of `pkt` (behind a UDP header when
+/// `encapsulated`) and undo the mode. Returns the inner packet and
+/// whether its transport checksum needs no check (transport mode behind
+/// NAT-T, whose addresses the NAT rewrote).
+pub(crate) fn decap_one(
+    x: &XfrmState,
+    pkt: &[u8],
+    family: u16,
+    off: usize,
+    proto: u8,
+    encapsulated: bool,
+) -> Result<(Vec<u8>, bool), Mib> {
+    let decoded = match proto {
+        IPPROTO_ESP => super::esp::input(x, &pkt[off..]),
+        _ => {
+            super::ah::input(x, pkt, off, family).map(|(nh, alen)| (nh, pkt[off + alen..].to_vec()))
+        }
+    };
+    let (nexthdr, payload) = decoded?;
+    let hlen = if encapsulated { off - 8 } else { off };
+    let inner = match x.mode {
+        XFRM_MODE_TRANSPORT => transport_decap(&pkt[..hlen], family, nexthdr, &payload),
+        XFRM_MODE_TUNNEL => tunnel_decap(x, pkt, family, nexthdr, payload),
+        XFRM_MODE_BEET => beet_decap(x, &pkt[..hlen], family, nexthdr, &payload),
+        _ => None,
+    };
+    let inner = inner.ok_or(Mib::InStateModeError)?;
+    Ok((inner, encapsulated && x.mode == XFRM_MODE_TRANSPORT))
+}
+
+/// Feed a decapsulated packet back to the receive path of its family.
+fn reinject(
+    net_ns_id: u64,
+    iface: &str,
+    eth: Option<&crate::pkt::EthHeader>,
+    inner: Vec<u8>,
+    csum_unnecessary: bool,
+) {
+    match inner.first().map(|b| b >> 4) {
+        Some(4) => {
+            let eth = eth.copied().unwrap_or(crate::pkt::EthHeader {
+                dst: [0; 6],
+                src: [0; 6],
+                ethertype: 0x0800,
+            });
+            let eth = crate::pkt::EthHeader {
+                ethertype: 0x0800,
+                ..eth
+            };
+            crate::tcp_stack::xfrm_rcv_ipv4(&inner, net_ns_id, iface, &eth, csum_unnecessary);
+        }
+        Some(6) => {
+            crate::ipv6_stack::rx_frame_csum(iface, &inner, csum_unnecessary);
+        }
+        _ => {}
+    }
+}
+
+/// `km_new_mapping` for an ESP-in-UDP SA whose peer moved, throttled by
+/// `XFRMA_MTIMER_THRESH` (`mapping_maxage`).
+fn mapping_check(n: &NetXfrm, x: &XfrmState, e: &Encap) {
+    let (sport, moved) = {
+        let d = x.dynm.lock();
+        let sport = d.encap.map_or(0, |e| e.sport);
+        (
+            sport,
+            !addr_equal(&e.peer, &x.saddr, x.family) || e.sport != sport,
+        )
+    };
+    let _ = sport;
+    if !moved || x.proto != IPPROTO_ESP {
+        return;
+    }
+    if x.mapping_maxage != 0 {
+        let now = super::now_secs();
+        let mut d = x.dynm.lock();
+        if now.saturating_sub(d.new_mapping) <= u64::from(x.mapping_maxage) && d.new_mapping != 0 {
+            return;
+        }
+        d.new_mapping = now;
+    }
+    super::netlink::notify_mapping(n.net_ns_id, x, &e.peer, e.sport);
+}
+
+/// IPv4 header checksum over `h`.
+pub(crate) fn ip_csum(h: &[u8]) -> u16 {
+    let mut s: u32 = 0;
+    for c in h.chunks(2) {
+        s += u32::from(u16::from_be_bytes([c[0], *c.get(1).unwrap_or(&0)]));
+    }
+    while s >> 16 != 0 {
+        s = (s & 0xffff) + (s >> 16);
+    }
+    !(s as u16)
+}
+
+/// Rewrite the IPv4 header's length and protocol and its checksum.
+pub(crate) fn fix_v4(h: &mut [u8], total: usize, proto: u8) {
+    let ihl = usize::from(h[0] & 0x0f) * 4;
+    h[2..4].copy_from_slice(&(total as u16).to_be_bytes());
+    h[9] = proto;
+    h[10] = 0;
+    h[11] = 0;
+    let c = ip_csum(&h[..ihl]);
+    h[10..12].copy_from_slice(&c.to_be_bytes());
+}
+
+/// Point the header chain of the IPv6 headers `h` (40-byte header plus
+/// any extension headers) at `proto` and set the payload length.
+pub(crate) fn fix_v6(h: &mut [u8], payload_len: usize, proto: u8) -> Option<()> {
+    let plen = h.len() - 40 + payload_len;
+    h[4..6].copy_from_slice(&(plen as u16).to_be_bytes());
+    let mut at = 6;
+    let mut off = 40;
+    while off < h.len() {
+        let l = (usize::from(*h.get(off + 1)?) + 1) * 8;
+        at = off;
+        off += l;
+    }
+    if off != h.len() {
+        return None;
+    }
+    h[at] = proto;
+    Some(())
+}
+
+/// `xfrm4_transport_input` / `xfrm6_transport_input`.
+fn transport_decap(h: &[u8], family: u16, nexthdr: u8, payload: &[u8]) -> Option<Vec<u8>> {
+    let mut v = Vec::with_capacity(h.len() + payload.len());
+    v.extend_from_slice(h);
+    if family == AF_INET {
+        let ihl = usize::from(v[0] & 0x0f) * 4;
+        v.truncate(ihl);
+        let total = ihl + payload.len();
+        fix_v4(&mut v, total, nexthdr);
+    } else {
+        fix_v6(&mut v, payload.len(), nexthdr)?;
+    }
+    v.extend_from_slice(payload);
+    Some(v)
+}
+
+/// `xfrm4_remove_tunnel_encap` / `xfrm6_remove_tunnel_encap`, with
+/// `ipip_ecn_decapsulate` and `XFRM_STATE_DECAP_DSCP`.
+fn tunnel_decap(
+    x: &XfrmState,
+    outer: &[u8],
+    family: u16,
+    nexthdr: u8,
+    mut inner: Vec<u8>,
+) -> Option<Vec<u8>> {
+    let outer_ds = if family == AF_INET {
+        outer[1]
+    } else {
+        ((outer[0] & 0x0f) << 4) | (outer[1] >> 4)
+    };
+    match (nexthdr, inner.first().map(|b| b >> 4)) {
+        (IPPROTO_IPIP, Some(4)) if inner.len() >= 20 => {
+            let mut ds = inner[1];
+            if outer_ds & 3 == 3 && ds & 3 != 0 {
+                ds |= 3;
+            }
+            if x.flags & XFRM_STATE_DECAP_DSCP != 0 {
+                ds = (outer_ds & 0xfc) | (ds & 3);
+            }
+            if ds != inner[1] {
+                inner[1] = ds;
+                let ihl = usize::from(inner[0] & 0x0f) * 4;
+                let total = u16::from_be_bytes([inner[2], inner[3]]) as usize;
+                let proto = inner[9];
+                fix_v4(&mut inner[..ihl.max(20)], total, proto);
+            }
+            Some(inner)
+        }
+        (IPPROTO_IPV6, Some(6)) if inner.len() >= 40 => {
+            let mut ds = ((inner[0] & 0x0f) << 4) | (inner[1] >> 4);
+            if outer_ds & 3 == 3 && ds & 3 != 0 {
+                ds |= 3;
+            }
+            if x.flags & XFRM_STATE_DECAP_DSCP != 0 {
+                ds = (outer_ds & 0xfc) | (ds & 3);
+            }
+            inner[0] = 0x60 | (ds >> 4);
+            inner[1] = (ds << 4) | (inner[1] & 0x0f);
+            Some(inner)
+        }
+        _ => None,
+    }
+}
+
+/// `xfrm4_beet_input` / `xfrm6_beet_input` (no options pseudo-header):
+/// the inner addresses are the SA selector's.
+fn beet_decap(
+    x: &XfrmState,
+    h: &[u8],
+    family: u16,
+    nexthdr: u8,
+    payload: &[u8],
+) -> Option<Vec<u8>> {
+    let sel = x.dynm.lock().sel;
+    if nexthdr == IPPROTO_BEETPH {
+        return None;
+    }
+    let mut v = transport_decap(h, family, nexthdr, payload)?;
+    if family == AF_INET {
+        v[12..16].copy_from_slice(&sel.saddr[..4]);
+        v[16..20].copy_from_slice(&sel.daddr[..4]);
+        let total = v.len();
+        fix_v4(&mut v, total, nexthdr);
+    } else {
+        v.truncate(40);
+        v.extend_from_slice(payload);
+        v[6] = nexthdr;
+        v[8..24].copy_from_slice(&sel.saddr);
+        v[24..40].copy_from_slice(&sel.daddr);
+    }
+    Some(v)
+}
+
+/// `__xfrm_policy_check` for the packet `pkt` in direction `dir` with
+/// this CPU's security path: `false` to drop.
+pub(crate) fn policy_check_pkt(n: &NetXfrm, dir: u8, pkt: &[u8], family: u16) -> bool {
+    let fl = match family {
+        AF_INET => flow4(pkt),
+        _ => flow6(pkt),
+    };
+    let Some(fl) = fl else {
+        n.inc(Mib::InHdrError);
+        return false;
+    };
+    policy_check_flow(n, dir, &fl)
+}
+
+/// [`policy_check_pkt`] for a decoded flow.
+pub(crate) fn policy_check_flow(n: &NetXfrm, dir: u8, fl: &Flow) -> bool {
+    let sp = current();
+    let sock_pol = if dir == XFRM_POLICY_IN {
+        super::sock::sock_policy(n.net_ns_id, dir, fl, 0)
+    } else {
+        None
+    };
+    match policy_check(n, dir, fl, sp.entries(), sp.verified, sock_pol, 0) {
+        Some(k) => {
+            set_verified(k);
+            true
+        }
+        None => false,
+    }
+}
+
+/// The forwarding check (`xfrm4_route_forward`'s `__xfrm_policy_check(…,
+/// XFRM_POLICY_FWD, …)`) for an IPv4 packet: `false` to drop.
+pub(crate) fn forward_check4(net_ns_id: u64, pkt: &[u8]) -> bool {
+    let Some(n) = super::net_if_exists(net_ns_id) else {
+        return true;
+    };
+    policy_check_pkt(&n, XFRM_POLICY_FWD, pkt, AF_INET)
+}

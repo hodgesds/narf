@@ -87,7 +87,8 @@ pub fn skip_extension_headers(initial_nh: u8, payload: &[u8]) -> Option<L4> {
                 nh = next;
                 off += 8;
             }
-            NEXT_HEADER_TCP | NEXT_HEADER_UDP | NEXT_HEADER_ICMPV6 => {
+            // ESP (50) and AH (51) end the chain for the xfrm hook.
+            NEXT_HEADER_TCP | NEXT_HEADER_UDP | NEXT_HEADER_ICMPV6 | 50 | 51 => {
                 return Some(L4 {
                     proto: nh,
                     offset: off,
@@ -921,6 +922,20 @@ fn emit_udp6(
         rx_queue: None,
         edt_ns,
     };
+    if crate::xfrm::active()
+        && crate::xfrm::output::local_out6(
+            iface.net_ns_id,
+            &source,
+            &destination,
+            NEXT_HEADER_UDP,
+            hop_limit,
+            traffic_class,
+            udp,
+            mtu,
+        )
+    {
+        return Ok(());
+    }
     if IPV6_HDR_LEN + udp.len() <= mtu as usize {
         return xmit_ipv6_tstamped(
             iface,
@@ -1169,6 +1184,20 @@ fn emit_icmp6_frame_prio(
     let cks = pseudo_checksum(src_ip, dst_ip, NEXT_HEADER_ICMPV6, &body);
     body[2] = (cks >> 8) as u8;
     body[3] = (cks & 0xFF) as u8;
+    if crate::xfrm::active()
+        && crate::xfrm::output::local_out6(
+            iface.net_ns_id,
+            &src_ip,
+            &dst_ip,
+            NEXT_HEADER_ICMPV6,
+            hop_limit,
+            0,
+            &body,
+            iface.mtu,
+        )
+    {
+        return Ok(());
+    }
     xmit_ipv6(
         iface,
         Ipv6FrameSpec {
@@ -1978,6 +2007,13 @@ fn dispatch_l4(
     err_ctx: Icmp6ErrorCtx<'_>,
 ) -> bool {
     let csum_unnecessary = err_ctx.csum_unnecessary;
+    // IPsec: ESP / AH / ESP-in-UDP, and the inbound policy check.
+    if crate::xfrm::active() {
+        if let Some(done) = crate::xfrm::input::dispatch6(iface, proto, l4.len(), err_ctx.invoking)
+        {
+            return done;
+        }
+    }
     match proto {
         NEXT_HEADER_ICMPV6 => handle_icmp6(iface, src_ip, dst_ip, meta.ttl, l4, csum_unnecessary),
         NEXT_HEADER_UDP => handle_udp6(iface, src_ip, dst_ip, meta, l4, err_ctx),

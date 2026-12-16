@@ -73,6 +73,7 @@ pub fn release_network_namespace(net_ns_id: u64) {
     ipv6::route::remove_namespace(net_ns_id);
     ipv6::ndp::remove_namespace(net_ns_id);
     ipv6_stack::remove_namespace(net_ns_id);
+    xfrm::remove_namespace(net_ns_id);
     netfilter::namespace::remove(net_ns_id);
     iface::release_namespace(net_ns_id);
 }
@@ -172,6 +173,7 @@ pub mod vlan;
 pub mod watchdog;
 pub mod wireguard;
 pub mod ws;
+pub mod xfrm;
 pub use stack::{
     initial_loopback_admin, kernel_admin, AdminCap, AdminEmissionAuthority, AdminError,
     AdminHandle, AdminIpv4Route, AdminIpv6Route, AttachError, ControlRetirement, StackAttach,

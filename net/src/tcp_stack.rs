@@ -982,6 +982,22 @@ fn reverse_path_ok(net_ns_id: u64, iface_in: &str, src: [u8; 4]) -> bool {
 /// `ip_local_deliver_finish`: hand a whole, LOCAL_IN-accepted datagram to
 /// its transport protocol. `csum_verified` is the driver/GRO
 /// `CHECKSUM_UNNECESSARY` verdict; it never covers a reassembled datagram.
+/// Re-enter IPv4 receive with a packet IPsec decapsulated
+/// (`xfrm4_rcv_encap_finish`); `csum_unnecessary` as for a driver.
+pub(crate) fn xfrm_rcv_ipv4(
+    body: &[u8],
+    net_ns_id: u64,
+    iface_in: &str,
+    eth: &pkt::EthHeader,
+    csum_unnecessary: bool,
+) {
+    let csum = RxCsum {
+        l4: csum_unnecessary,
+        rx_queue: None,
+    };
+    handle_ipv4(body, net_ns_id, iface_in, eth, csum);
+}
+
 fn local_deliver_finish(
     net_ns_id: u64,
     iface_in: &str,
@@ -997,6 +1013,17 @@ fn local_deliver_finish(
         // Linux raw_local_deliver runs before the transport validates its
         // header. UDP datagram sockets still receive through handle_udp.
         protocol.deliver_rx(net_ns_id, iface_in, eth, &body[..usize::from(ip.total_len)]);
+    }
+    // IPsec: ESP / AH / ESP-in-UDP, and the inbound policy check.
+    if crate::xfrm::active()
+        && crate::xfrm::input::local_deliver4(
+            net_ns_id,
+            iface_in,
+            eth,
+            &body[..usize::from(ip.total_len)],
+        )
+    {
+        return;
     }
     // TTL is at byte offset 8 in the raw IPv4 header, TOS at offset 1.
     let ttl = if body.len() >= 9 { body[8] } else { 64 };
@@ -1232,12 +1259,24 @@ pub fn nf_tx_filter_in(
             return v;
         }
     }
-    let mut ctx = crate::netfilter::PktCtx::new_ipv4(
-        crate::netfilter::HookPoint::PostRouting,
-        "",
-        iface_out,
-        ipv4_packet,
-    )
-    .with_net_ns(net_ns_id);
-    crate::netfilter::nf_dispatch(&mut ctx)
+    let v = {
+        let mut ctx = crate::netfilter::PktCtx::new_ipv4(
+            crate::netfilter::HookPoint::PostRouting,
+            "",
+            iface_out,
+            ipv4_packet,
+        )
+        .with_net_ns(net_ns_id);
+        crate::netfilter::nf_dispatch(&mut ctx)
+    };
+    // IPsec output: a packet an outbound policy covers leaves transformed.
+    if v == crate::netfilter::Verdict::Accept && crate::xfrm::active() {
+        let mtu = iface::lookup_in(net_ns_id, iface_out).map_or(0, |d| d.mtu);
+        if crate::xfrm::output::local_out(net_ns_id, ipv4_packet, mtu)
+            == crate::xfrm::output::Out::Consumed
+        {
+            return crate::netfilter::Verdict::Stolen;
+        }
+    }
+    v
 }
