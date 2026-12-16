@@ -11,8 +11,10 @@
 //!
 //! Vectors are from FIPS 180-4 / RFC 1321 ("abc"), RFC 4231 and
 //! RFC 2202 ("Jefe"), SP 800-38A/38B (`2b7e1516…`), FIPS-197 C.1,
-//! IEEE 1619 and the GCM specification test cases 2 and 4 (short
-//! form). Each was rechecked against an independent implementation
+//! IEEE 1619, the GCM specification test cases 2 and 4 (short
+//! form), and for TDEA the OpenSSL-derived vectors Linux's
+//! `testmgr.h` carries (`des3_ede_tv_template`,
+//! `des3_ede_cbc_tv_template`, rechecked with OpenSSL 3.5). Each was rechecked against an independent implementation
 //! when this table was written. Skciphers are checked in both
 //! directions, AEADs also for rejecting a corrupted tag.
 //!
@@ -219,6 +221,34 @@ static GCM_AES: &[Vector] = &[
         output: "42831ec2217774244b7221b784d0d49ce363fba551dfa93a595384bfdad5b98a",
     },
 ];
+// Linux testmgr.h des3_ede_tv_template[0..3] (from OpenSSL).
+static ECB_DES3_EDE: &[Vector] = &[
+    v(
+        "0123456789abcdef5555555555555555fedcba9876543210",
+        "",
+        "736f6d6564617461",
+        "18d748e563620572",
+    ),
+    v(
+        "0352020767208217860287665908219864056abdfea93457",
+        "",
+        "7371756967676c65",
+        "c07d2a0fa566fa30",
+    ),
+    v(
+        "10461034899880209107d0158919010119079210981a0101",
+        "",
+        "0000000000000000",
+        "e1ef62c332fe825b",
+    ),
+];
+// Linux testmgr.h des3_ede_cbc_tv_template[0], first four blocks.
+static CBC_DES3_EDE: &[Vector] = &[v(
+    "e9c0ff2e760b6424444d995a12d640c0eac284e81495dbe8",
+    "7d3388930f93b242",
+    "6f54206f614d796e532063656572737454206f6f4d206e612079655372637465",
+    "0e2db6973c5633f4671721c76e8ad54974b34905c51cd0ed12565c5396b6007d",
+)];
 static CHACHAPOLY: &[Vector] = &[Vector {
     key: "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f",
     iv: "000102030405060708090a0b",
@@ -327,6 +357,8 @@ fn vectors(name: &str) -> Option<&'static [Vector]> {
         "ctr(aes)" => CTR_AES,
         "xts(aes)" => XTS_AES,
         "gcm(aes)" => GCM_AES,
+        "ecb(des3_ede)" => ECB_DES3_EDE,
+        "cbc(des3_ede)" => CBC_DES3_EDE,
         "rfc7539(chacha20,poly1305)" => CHACHAPOLY,
         "sha3-224" => SHA3_224,
         "sha3-256" => SHA3_256,
@@ -426,6 +458,8 @@ pub fn names() -> &'static [&'static str] {
         "ctr(aes)",
         "xts(aes)",
         "gcm(aes)",
+        "ecb(des3_ede)",
+        "cbc(des3_ede)",
         "rfc7539(chacha20,poly1305)",
         "sha3-224",
         "sha3-256",
