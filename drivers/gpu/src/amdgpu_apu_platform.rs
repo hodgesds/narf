@@ -17,18 +17,19 @@
 //!      coordinator;
 //!   3. otherwise (Renoir, Rembrandt, Phoenix without native graphics) ask
 //!      the register mailbox for its driver-interface version, require the
-//!      matching metrics ABI, publish the buffer's address once
+//!      matching metrics ABI (on Renoir also the PMFW version, for the
+//!      socket-power unit), publish the buffer's address once
 //!      (`publish_dram_addr`) and retain owner and mailbox in [`TELEMETRY`];
 //!   4. publish the hwmon node.
 //!
 //! The same retained owner carries the APU perf level
 //! (`amdgpu_dpm_level::apu::ApuDpm`): `power_dpm_force_performance_level`
-//! ([`performance_level`], [`request_level`]) and the `pp_dpm_*` files
-//! ([`pp_dpm_names`], [`pp_dpm`]) send their messages through the route
+//! (`performance_level`, `request_level`) and the `pp_dpm_*` files
+//! (`pp_dpm_names`, `pp_dpm`) send their messages through the route
 //! that owns the mailbox, under the same locks as a sensor read. The level
 //! starts at `auto`, as in Linux; a non-`auto` `amdgpu.performance_level=`
 //! is applied once the PMFW answers (at attach on the register route, by
-//! [`apply_boot_level`] from the graphics bring-up on a coordinator).
+//! `apply_boot_level` from the graphics bring-up on a coordinator).
 //!
 //! # Sensors on demand
 //!
@@ -40,16 +41,17 @@
 //! such reading (`amdgpu_smu_temp`) and never asks the SMU itself.
 //!
 //! The hwmon node carries the measurements `hwmon_attributes_visible`
-//! shows for an APU whose Linux definition does not depend on the PMFW
-//! version: `temp1_input` (edge), `in0_input` (vddgfx), `in1_input`
-//! (vddnb) and `freq1_input` (sclk), with their labels. Fan, limit,
-//! junction and memory attributes are hidden for APUs there too. The
-//! same node is published under the DRM device directory
-//! (`.../device/hwmon/hwmon<N>`), the Linux path, with the same
-//! attributes, wherever a DRM card is registered.
-//! TODO(narf): `power1_input` — Renoir's `METRICS_CURR_SOCKETPOWER`
-//! scaling depends on the PMFW version (`renoir_get_smu_metrics_data`),
-//! which this owner does not read yet.
+//! shows for an APU: `temp1_input` (edge), `in0_input` (vddgfx),
+//! `in1_input` (vddnb) and `freq1_input` (sclk), with their labels, and
+//! `power1_label` (`PPT`). Renoir also has `power1_input`
+//! (`AMDGPU_PP_SENSOR_GPU_INPUT_POWER`; its `power1_average` is hidden,
+//! the sensor being `EOPNOTSUPP` there), whose unit follows the PMFW
+//! version read at attach (`SocketPower`). The SMU 13/14 APUs' power
+//! sensors are not published yet. Fan, limit, junction and memory
+//! attributes are hidden for APUs there too. The same node is
+//! published under the DRM device directory (`.../device/hwmon/hwmon<N>`),
+//! the Linux path, with the same attributes, wherever a DRM card is
+//! registered.
 //!
 //! # The `'static` handle story
 //!
@@ -142,6 +144,63 @@ static LEVEL: AtomicU8 = AtomicU8::new(ForcedLevel::Auto.code());
 /// `amdgpu.performance_level=` was considered: once per boot, on the first
 /// PMFW lifetime.
 static BOOT_LEVEL: AtomicBool = AtomicBool::new(false);
+
+/// The unit of Renoir's `CurrentSocketPower` ([`SocketPower::code`]); 0
+/// while `power1_input` is not published (every other APU, or a Renoir
+/// whose PMFW version was not read).
+static SOCKET_POWER: AtomicU8 = AtomicU8::new(0);
+
+/// The unit Renoir's PMFW reports `CurrentSocketPower` in.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum SocketPower {
+    Milliwatts,
+    Watts,
+}
+
+impl SocketPower {
+    /// `renoir_get_smu_metrics_data(METRICS_CURR_SOCKETPOWER)`: whole watts
+    /// from PMFW 0x40000f on MP1 12.0.1 and from 0x373200 on 12.0.0
+    /// (`adev->pm.fw_version`, the `GetSmuVersion` answer), milliwatts
+    /// before.
+    pub(crate) const fn for_pmfw(mp1: (u8, u8, u8), fw_version: u32) -> Self {
+        let watts = match mp1 {
+            (12, 0, 1) => fw_version >= 0x0040_000f,
+            (12, 0, 0) => fw_version >= 0x0037_3200,
+            _ => false,
+        };
+        if watts {
+            Self::Watts
+        } else {
+            Self::Milliwatts
+        }
+    }
+    /// The sensor value: watts in 8.8 fixed point.
+    pub(crate) const fn query(self, current_socket_power: u16) -> u32 {
+        let shifted = (current_socket_power as u32) << 8;
+        match self {
+            Self::Watts => shifted,
+            Self::Milliwatts => shifted / 1000,
+        }
+    }
+    const fn code(self) -> u8 {
+        match self {
+            Self::Milliwatts => 1,
+            Self::Watts => 2,
+        }
+    }
+    fn published() -> Option<Self> {
+        match SOCKET_POWER.load(Ordering::Acquire) {
+            1 => Some(Self::Milliwatts),
+            2 => Some(Self::Watts),
+            _ => None,
+        }
+    }
+}
+
+/// `amdgpu_hwmon_get_power`: 8.8 fixed-point watts to microwatts.
+pub(crate) const fn microwatts(query: u32) -> u32 {
+    (query >> 8) * 1_000_000 + (query & 0xff) * 1000
+}
 
 /// How the owner's table messages reach PMFW.
 enum Route {
@@ -436,7 +495,7 @@ impl Source for Owner {
 /// The APU hwmon attributes; see the module docs for what Linux shows
 /// and what is left out.
 pub(crate) fn attributes() -> Vec<&'static str> {
-    alloc::vec![
+    let mut names = alloc::vec![
         "temp1_input",
         "temp1_label",
         "in0_input",
@@ -445,7 +504,12 @@ pub(crate) fn attributes() -> Vec<&'static str> {
         "in1_label",
         "freq1_input",
         "freq1_label",
-    ]
+        "power1_label",
+    ];
+    if SocketPower::published().is_some() {
+        names.push("power1_input");
+    }
+    names
 }
 
 fn reading(metrics: ApuMetrics) -> crate::amdgpu_hwmon::Reading {
@@ -482,6 +546,16 @@ pub(crate) async fn show(source: &mut impl Source, name: &str) -> Result<String,
         ApuError::NotPublished => FsError::NoDevice,
         _ => FsError::InvalidData,
     })?;
+    if name == "power1_input" {
+        // amdgpu_hwmon_show_power_input over renoir_read_sensor.
+        return match (metrics, SocketPower::published()) {
+            (ApuMetrics::V12(m), Some(unit)) => {
+                let uw = microwatts(unit.query(m.current_socket_power_w));
+                Ok(alloc::format!("{uw}\n"))
+            }
+            _ => Err(FsError::Unsupported),
+        };
+    }
     Ok(crate::amdgpu_hwmon::show(&reading(metrics), name))
 }
 
@@ -567,6 +641,11 @@ pub(crate) fn attach() {
         );
         return;
     };
+    let power_unit = if layout == MetricsLayout::V12 {
+        socket_power(&mut mailbox, mp1_base, mp1_ip)
+    } else {
+        None
+    };
     let owner = match ApuTelemetryOwner::coherent_with_layout(version, layout, mp1_base) {
         Ok(owner) => owner,
         Err(error) => {
@@ -598,6 +677,10 @@ pub(crate) fn attach() {
     // Retain both for the device lifetime: the SMU keeps DMAing into
     // the published buffer. The leak is deliberate — see the module
     // docs. `ATTACHED` admits one attach, so the slot is free.
+    // Before `retain` publishes the hwmon node, whose attributes it sets.
+    if let Some(unit) = power_unit {
+        SOCKET_POWER.store(unit.code(), Ordering::Release);
+    }
     if !retain(owner, Route::Registers(mailbox)) {
         return;
     }
@@ -609,6 +692,29 @@ pub(crate) fn attach() {
     // write's way.
     if let Some(level) = boot_level() {
         report_boot_level(level, narf_filesystem::wait_sync(operate(Op::Level(level))));
+    }
+}
+
+/// Renoir's `CurrentSocketPower` unit from its PMFW version
+/// (`smu_cmn_check_fw_version` stores the `GetSmuVersion` answer in
+/// `adev->pm.fw_version`); `None`, and no `power1_input`, if the PMFW does
+/// not answer.
+fn socket_power<M: SmuMmio>(
+    mailbox: &mut M,
+    mp1_base: u32,
+    mp1_ip: (u8, u8, u8),
+) -> Option<SocketPower> {
+    use core::fmt::Write as _;
+    let message = crate::amdgpu_smu::PPSMC_MSG_GET_SMU_VERSION;
+    match crate::amdgpu_smu::send_message_get(mailbox, mp1_base, message, 0) {
+        Ok(fw_version) => Some(SocketPower::for_pmfw(mp1_ip, fw_version)),
+        Err(error) => {
+            let _ = writeln!(
+                narf_console::Writer,
+                "amdgpu: Renoir PMFW version unavailable ({error:?}): no power1_input"
+            );
+            None
+        }
     }
 }
 

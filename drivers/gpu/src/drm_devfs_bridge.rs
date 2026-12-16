@@ -2820,8 +2820,8 @@ impl crate::drm_registry::DrmCard for AmdgpuCard {
             // empty for the Navi32/33 skeleton.
             crate::amdgpu_navi31_power::publish_device_hwmon(dev_kobj);
         } else if self.apu() {
-            // The Linux APU set (temp1/in0/in1/freq1), mirroring the
-            // class node. No power caps on an APU.
+            // The Linux APU set (temp1/in0/in1/freq1/power1), mirroring
+            // the class node. No power caps on an APU.
             crate::amdgpu_apu_platform::publish_device_hwmon(dev_kobj);
         }
         // Vega/Navi1 have no SMU owner at all, so no class node to mirror

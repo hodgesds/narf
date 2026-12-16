@@ -14,8 +14,9 @@
 //! `amdgpu_smu_apu_telemetry_tests` beside the fake buffer and the
 //! hand-built metrics tables; this file pins the version-detection
 //! half of the attach (the step that refuses any SMU generation
-//! outside the discovered Renoir/Phoenix IPs and their metrics ABIs)
-//! and the hwmon node's on-demand reads.
+//! outside the discovered Renoir/Phoenix IPs and their metrics ABIs),
+//! the hwmon node's on-demand reads (with Renoir's PMFW-dependent socket
+//! power), and the perf-level owner's two mailbox routes and files.
 
 use crate::amdgpu_smu::{
     detect_version, MockSmu, SmuVersion, MP1_C2PMSG_ARG_REL, MP1_C2PMSG_MSG_REL,
@@ -149,6 +150,8 @@ fn apu_hwmon_reads_metrics_on_demand() -> TestResult {
         ("in0_label", "vddgfx\n"),
         ("in1_label", "vddnb\n"),
         ("freq1_label", "sclk\n"),
+        // amdgpu_hwmon_show_power_label: every APU but Van Gogh.
+        ("power1_label", "PPT\n"),
     ] {
         if run(show(&mut owner, name)).as_deref() != Ok(text) {
             return TestResult::Fail("APU hwmon label");
@@ -169,8 +172,14 @@ fn apu_hwmon_reads_metrics_on_demand() -> TestResult {
             return TestResult::Fail("one metrics read per APU measurement, in hwmon units");
         }
     }
-    // Every published attribute is one of the two kinds above.
-    if super::attributes().len() != 8 {
+    // Every published attribute is one of the two kinds above;
+    // `power1_input` only once a Renoir PMFW version set its unit.
+    let names = super::attributes();
+    let renoir_power = super::SocketPower::published().is_some();
+    if names.len() != 9 + usize::from(renoir_power)
+        || names.contains(&"power1_input") != renoir_power
+        || names.contains(&"power1_average")
+    {
         return TestResult::Fail("APU hwmon attribute set");
     }
     // Renoir reads the same attributes from its own layout.
@@ -566,4 +575,63 @@ fn apu_perf_level_through_the_coordinator() -> TestResult {
 kernel_test_in!(
     "drivers/gpu/amdgpu/apu_platform",
     apu_perf_level_through_the_coordinator
+);
+
+/// `renoir_get_smu_metrics_data(METRICS_CURR_SOCKETPOWER)`: whole watts
+/// from PMFW 0x40000f on MP1 12.0.1 and 0x373200 on 12.0.0, milliwatts
+/// before (and on any other MP1), as 8.8 fixed point; then
+/// `amdgpu_hwmon_get_power`'s microwatts. Not Renoir, no `power1_input`.
+fn apu_renoir_socket_power_follows_the_pmfw_version() -> TestResult {
+    use super::{microwatts, show, ApuMetrics, SocketPower};
+    use crate::amdgpu_smu::{SmuMetrics, SmuMetricsV12};
+    use narf_filesystem::FsError;
+    for (mp1, fw_version, unit) in [
+        ((12, 0, 1), 0x0040_000f, SocketPower::Watts),
+        ((12, 0, 1), 0x0040_000e, SocketPower::Milliwatts),
+        ((12, 0, 1), 0x0037_3200, SocketPower::Milliwatts),
+        ((12, 0, 0), 0x0037_3200, SocketPower::Watts),
+        ((12, 0, 0), 0x0037_31ff, SocketPower::Milliwatts),
+        ((12, 0, 0), 0x0040_000f, SocketPower::Watts),
+        ((13, 0, 4), 0x0050_0000, SocketPower::Milliwatts),
+    ] {
+        if SocketPower::for_pmfw(mp1, fw_version) != unit {
+            return TestResult::Fail("socket-power unit by PMFW version");
+        }
+    }
+    // 15 W from a new PMFW; 15000 mW from an old one truncates through
+    // the 8.8 division exactly as Linux does: (15000 << 8) / 1000 = 3840.
+    if microwatts(SocketPower::Watts.query(15)) != 15_000_000
+        || SocketPower::Milliwatts.query(15_000) != 3840
+        || microwatts(SocketPower::Milliwatts.query(15_000)) != 15_000_000
+        || microwatts(SocketPower::Milliwatts.query(12_345)) != 12_088_000
+    {
+        return TestResult::Fail("socket power in microwatts");
+    }
+    // The file reads Renoir's metrics through the published unit and is
+    // refused on any other layout.
+    let unit = super::SOCKET_POWER.swap(2, core::sync::atomic::Ordering::AcqRel);
+    let mut owner = Readings {
+        metrics: Ok(ApuMetrics::V12(SmuMetricsV12 {
+            current_socket_power_w: 23,
+            ..SmuMetricsV12::default()
+        })),
+        reads: 0,
+    };
+    let renoir = run(show(&mut owner, "power1_input"));
+    let listed = super::attributes().contains(&"power1_input");
+    owner.metrics = Ok(ApuMetrics::V13(SmuMetrics::default()));
+    let phoenix = run(show(&mut owner, "power1_input"));
+    super::SOCKET_POWER.store(unit, core::sync::atomic::Ordering::Release);
+    if renoir.as_deref() != Ok("23000000\n")
+        || !listed
+        || phoenix != Err(FsError::Unsupported)
+        || owner.reads != 2
+    {
+        return TestResult::Fail("renoir power1_input");
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "drivers/gpu/amdgpu/apu_platform",
+    apu_renoir_socket_power_follows_the_pmfw_version
 );

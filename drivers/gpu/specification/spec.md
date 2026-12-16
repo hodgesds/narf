@@ -5945,9 +5945,18 @@ It registers the Linux APU hwmon set that the metrics table backs
 (`hwmon_attributes_visible`: no fan, PWM, temperature limits,
 temp2/temp3, power caps or freq2 on an APU): `temp1_input`/`_label`
 (edge, whole degrees as `METRICS_TEMPERATURE_EDGE`), `in0` vddgfx,
-`in1` vddnb and `freq1` sclk, each measurement one `read_metrics`.
-`power1_average` is not published: Renoir's socket-power unit depends
-on the PMFW version. The same node is published under the DRM device
+`in1` vddnb and `freq1` sclk, each measurement one `read_metrics`, and
+`power1_label` (`PPT`, `amdgpu_hwmon_show_power_label` off Van Gogh).
+Renoir/Cezanne also publish `power1_input`
+(`AMDGPU_PP_SENSOR_GPU_INPUT_POWER`, `METRICS_CURR_SOCKETPOWER`):
+`CurrentSocketPower` is whole watts from PMFW 0x40000f on MP1 12.0.1 and
+0x373200 on 12.0.0 and milliwatts before, read once at attach with
+`GetSmuVersion` (`adev->pm.fw_version`), and is reported as Linux does
+(8.8 fixed point, then `amdgpu_hwmon_get_power`'s microwatts, the
+milliwatt division truncating). A PMFW that does not answer the version
+leaves `power1_input` unpublished. Renoir's `power1_average` stays hidden
+(its sensor is `EOPNOTSUPP` in Linux); the SMU 13/14 APUs' power sensors
+are not published yet. The same node is published under the DRM device
 directory (`.../device/hwmon/hwmon<N>`), the Linux path, with the same
 attributes, for every APU that registers a DRM card (Renoir/Cezanne/
 Rembrandt/Raphael); Phoenix registers no DRM card, so it has the class
