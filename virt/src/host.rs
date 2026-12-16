@@ -1372,6 +1372,17 @@ mod tests {
         let fd = Fd::Vcpu { vm, vcpu };
 
         // Fresh vCPU: architectural reset images.
+        let mut regs = alloc::vec![0u8; KVM_REGS_SIZE];
+        host.dispatch(fd, KVM_GET_REGS, 0, Some(&mut regs)).unwrap();
+        assert_eq!(get_u64(&regs, 16 * 8), 0xfff0); // rip
+        assert_eq!(get_u64(&regs, 17 * 8), 0x2); // rflags
+        let mut sregs = alloc::vec![0u8; KVM_SREGS_SIZE];
+        host.dispatch(fd, KVM_GET_SREGS, 0, Some(&mut sregs))
+            .unwrap();
+        assert_eq!(get_u64(&sregs, 0), 0xffff_0000); // cs base
+        assert_eq!(u16::from_le_bytes([sregs[12], sregs[13]]), 0xf000);
+        assert_eq!(get_u64(&sregs, 224), 0x6000_0010); // cr0
+        assert_eq!(get_u64(&sregs, 272), 0xfee0_0900); // apic_base, BSP
         let mut fpu = alloc::vec![0u8; KVM_FPU_SIZE];
         host.dispatch(fd, KVM_GET_FPU, 0, Some(&mut fpu)).unwrap();
         assert_eq!(u16::from_le_bytes([fpu[128], fpu[129]]), 0x037f); // fcw

@@ -73,7 +73,13 @@ stay coherent and SET_FPU preserves extended state;
 `kvm_xcrs` 392 B, `nr_xcrs` > 16 or nonzero flags →
 `EINVAL`; `kvm_debugregs` 128 B, nonzero flags or
 DR6/DR7 past 32 bits → `EINVAL`; XSAVE header reserved
-bytes nonzero → `EINVAL`. Reset images: FCW 0x037f /
+bytes nonzero → `EINVAL`. Reset images: a fresh vCPU
+reports the architectural reset state through
+`GET_REGS`/`GET_SREGS` (RIP 0xfff0, RFLAGS 0x2, CS
+F000/FFFF0000, real-mode data/TR/LDT segments, GDTR/IDTR
+limit 0xffff, CR0 0x60000010, `apic_base` 0xfee00000 +
+enable + BSP bit on vCPU 0; reset EDX signature not
+modelled), plus FCW 0x037f /
 MXCSR 0x1f80, XCR0 = 1, DR6 0xffff0ff0 / DR7 0x400. The
 XSAVE2 `extra[]` tail is not stored or transferred.
 The SVM backend applies XSAVE/XCRS on entry (stored image
