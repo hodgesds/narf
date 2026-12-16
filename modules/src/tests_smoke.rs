@@ -1306,6 +1306,37 @@ kernel_test_in!(
     smoke_domain_placement_resolves_text_domain
 );
 
+fn smoke_frame_confinement_reclaims_scratch_key() -> TestResult {
+    // #4011 S5 slice 1: gate off keeps today's SCRATCH fallback;
+    // gate on refuses undeclared, explicit-scratch, and aliased
+    // key-15 placements, while a declared domain still resolves.
+    crate::domain::__reset_for_test();
+    crate::domain::install_standard_domains();
+    crate::domain::register_domain("tcb_alias", narf_lib::id::DomainId::FRAME_TCB);
+    use crate::domain::DomainError;
+    if crate::domain::resolve_module_gated("", false) != Ok(narf_lib::id::DomainId::SCRATCH) {
+        return TestResult::Fail("gate off: undeclared should fall back to SCRATCH");
+    }
+    if crate::domain::resolve_module_gated("", true) != Err(DomainError::ScratchReclaimed) {
+        return TestResult::Fail("gate on: undeclared module must be refused");
+    }
+    if crate::domain::resolve_module_gated("scratch", true) != Err(DomainError::ScratchReclaimed) {
+        return TestResult::Fail("gate on: explicit scratch must be refused");
+    }
+    if crate::domain::resolve_module_gated("tcb_alias", true) != Err(DomainError::ScratchReclaimed)
+    {
+        return TestResult::Fail("gate on: key-15 alias must be refused");
+    }
+    if crate::domain::resolve_module_gated("net", true) != Ok(narf_lib::id::DomainId::DRIVER_0) {
+        return TestResult::Fail("gate on: declared domain must still resolve");
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "modules/domain",
+    smoke_frame_confinement_reclaims_scratch_key
+);
+
 fn smoke_lifecycle_loading_to_live() -> TestResult {
     crate::registry::__reset_for_test();
     crate::symbols::__reset_for_test();
