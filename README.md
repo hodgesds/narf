@@ -21,10 +21,15 @@ the [source notices](LICENSES.md).
 
 A **framekernel** is a kernel architecture in which a small trusted
 core — the *frame* — establishes the system's protection rules, while
-the rest of the kernel runs in hardware-isolated domains. The frame
+kernel services run in hardware-isolated domains. The frame
 handles the operations that must be globally trusted: bootstrapping
 the machine, entering and leaving protection domains, dispatching
-traps, scheduling work, and managing memory protection.
+traps, scheduling work, and managing memory protection. In NARF today
+that isolation is cross-domain: a domain is kept out of other
+domains' tagged or private resources, but the frame's own domain
+stays reachable from inside a domain, so ordinary kernel memory is
+not yet confined (see
+[`docs/DOMAIN_BACKENDS.md`](docs/DOMAIN_BACKENDS.md)).
 
 A framekernel occupies a middle ground between familiar kernel models:
 
@@ -32,22 +37,31 @@ A framekernel occupies a middle ground between familiar kernel models:
 |---|---|---|
 | Monolithic kernel | One privileged address space | The whole kernel, including every in-kernel driver |
 | Microkernel | Separate user processes and address spaces | A small kernel; service calls cross address-space boundaries |
-| Framekernel | One privileged address space split into hardware-enforced domains | The frame; isolated services remain outside the TCB |
+| Framekernel | One privileged address space split into hardware-enforced domains | The frame; isolated services remain outside the TCB in the full model |
 
 Sharing an address space preserves direct calls and shared-memory data
-paths. Hardware domains prevent “runs in Ring 0” from meaning “may
-read or overwrite the entire kernel.” The result is a small security
-boundary without requiring a process and page-table switch for every
-kernel service.
+paths. Hardware domains narrow what “runs in Ring 0” may reach: code
+running inside a domain faults on other domains' protected resources
+instead of reading or overwriting them freely. The result is a
+security boundary without requiring a process and page-table switch
+for every kernel service — with the current limits stated below.
 
 ## How NARF uses the framekernel model
 
 NARF's frame consists of `frame/`, the memory domain manager, the
 capability core, and the executor core; `security-model/` defines that
 trusted boundary. Drivers and other kernel subsystems execute at Ring
-0 / EL1. On the x86_64 backends, domain protection prevents them from
-freely accessing the frame or one another; the aarch64 design applies
-the same boundary with MTE tags.
+0 / EL1. Domain entry currently wraps loaded-module `init()`/`exit()`
+and BPF program runs: inside that scope, the x86_64 backends (PKS
+rights narrowing, or a PCID-tagged page-table swap) and aarch64 MTE
+tag checking keep the running domain out of other domains' protected
+resources. They do not yet confine it from the frame or ordinary
+kernel memory, built-in driver code does not yet run inside a
+domain, and a domain fault currently panics the kernel rather than
+being contained to the domain. The enforcement matrix, coverage
+differences, and validation limits are in
+[`docs/DOMAIN_BACKENDS.md`](docs/DOMAIN_BACKENDS.md); the remainder is
+tracked in issue #4011.
 
 NARF turns that architecture into a complete system with three
 connected mechanisms:
@@ -55,8 +69,11 @@ connected mechanisms:
 1. **Domain backends.** NARF defines up to 16 protection domains. On
    x86_64, boot-time feature detection selects **PKS** on supported
    Intel systems or **PCID-tagged page tables** on AMD and older Intel
-   systems. The aarch64 design maps the same contract to **MTE** tags.
-   See
+   systems; on aarch64, **MTE** tags protect domain data where the
+   silicon supports them. Coverage differs by backend — PKS follows
+   the page's protection key, PCID covers per-domain private VA
+   slots, MTE checks tagged allocations — and machines with no
+   usable backend run in single-domain mode. See
    [`docs/DOMAIN_BACKENDS.md`](docs/DOMAIN_BACKENDS.md).
 
 2. **The async executor is the scheduler.** Syscalls, IRQ work, and
