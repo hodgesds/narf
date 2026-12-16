@@ -107,6 +107,7 @@ pub mod ip_output;
 pub mod ipv4;
 pub mod ipv6;
 pub mod ipv6_stack;
+pub mod ktls;
 pub mod macsec;
 pub mod mqtt;
 pub mod napi;

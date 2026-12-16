@@ -11299,9 +11299,8 @@ fn smoke_abi_socket_getsockopt_len_errnos() -> TestResult {
 kernel_test_in!("syscall_abi/socket", smoke_abi_socket_getsockopt_len_errnos);
 
 /// Option levels: AF_UNIX has no proto setsockopt (`do_sock_setsockopt` →
-/// -EOPNOTSUPP); kTLS is not implemented, so `TCP_ULP` is -ENOENT
-/// (`tcp_set_ulp`) instead of a silent success; SO_BINDTODEVICE accepts a
-/// zero optlen (unbind).
+/// -EOPNOTSUPP); `TCP_ULP "tls"` on a socket that is not ESTABLISHED is
+/// -ENOTCONN (`tls_init`); SO_BINDTODEVICE accepts a zero optlen (unbind).
 fn smoke_abi_socket_setsockopt_level_errnos() -> TestResult {
     with_setup(|| {
         let set = |fd: u64, level: u64, name: u64, val: &[u8]| {
@@ -11326,8 +11325,8 @@ fn smoke_abi_socket_setsockopt_level_errnos() -> TestResult {
         if tcp < 0 {
             return Err("socket(AF_INET, SOCK_STREAM) failed");
         }
-        if set(tcp as u64, IPPROTO_TCP, TCP_ULP, b"tls\0") != Some(ENOENT) {
-            return Err("setsockopt(TCP_ULP, \"tls\") is not -ENOENT");
+        if set(tcp as u64, IPPROTO_TCP, TCP_ULP, b"tls\0") != Some(ENOTCONN) {
+            return Err("setsockopt(TCP_ULP, \"tls\") on an unconnected socket is not -ENOTCONN");
         }
         let udp = socket_errno(AF_INET, SOCK_DGRAM, 0)?;
         if udp < 0 {

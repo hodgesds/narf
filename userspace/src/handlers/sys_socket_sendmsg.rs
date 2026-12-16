@@ -353,11 +353,15 @@ pub(super) fn sendmsg_on_socket(
     if let Some(priority) = ancillary.priority {
         sock.stash_send_priority(priority);
     }
+    let tls_cmsg = sock.ktls_send_control(ctrl_len_u64 as usize, ancillary.tls);
     let result = sock.dispatch_op(crate::socket::SocketOp::Send {
         buf: &total,
         flags,
         addr: dest,
     });
+    if tls_cmsg {
+        sock.ktls_send_control_done();
+    }
     if ancillary.priority.is_some() {
         let _ = sock.take_send_priority();
     }

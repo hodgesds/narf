@@ -17830,6 +17830,9 @@ struct ScmSendAncillary {
     ts_opt_id: Option<u32>,
     /// `sockc.priority` from an `SO_PRIORITY` cmsg (`__sock_cmsg_send`).
     priority: Option<u32>,
+    /// kTLS `tls_process_cmsg`: the last `TLS_SET_RECORD_TYPE`, or the
+    /// -EINVAL of the first malformed `SOL_TLS` record.
+    tls: Option<Result<u8, i64>>,
 }
 
 /// Parse Linux `SOL_SOCKET` send control messages. `SCM_RIGHTS` descriptors
@@ -17858,6 +17861,7 @@ fn parse_scm_send_ancillary(
         tsflags: None,
         ts_opt_id: None,
         priority: None,
+        tls: None,
     };
     if ctrl_len == 0 {
         return Ok(out);
@@ -17980,6 +17984,18 @@ fn parse_scm_send_ancillary(
                 out.udp_gso = Some(
                     if ctype as u32 == narf_net::udp_gso::UDP_SEGMENT && cmsg_len == 16 + 2 {
                         Ok(u16::from_ne_bytes([ctrl[off + 16], ctrl[off + 17]]))
+                    } else {
+                        Err(EINVAL)
+                    },
+                );
+            }
+        } else if level == narf_net::ktls::SOL_TLS as i32 {
+            // `tls_process_cmsg`: TLS_SET_RECORD_TYPE needs CMSG_LEN(1);
+            // any other SOL_TLS type is -EINVAL.
+            if !matches!(out.tls, Some(Err(_))) {
+                out.tls = Some(
+                    if ctype == narf_net::ktls::TLS_SET_RECORD_TYPE && cmsg_len > 16 {
+                        Ok(ctrl[off + 16])
                     } else {
                         Err(EINVAL)
                     },
