@@ -389,8 +389,10 @@ impl Backend for Hardware {
             Stage::SmuVersions => {
                 // SAFETY: SMU upload acknowledged; all owners/mappings remain retained.
                 self.smu = Some(
-                    unsafe { smu::Smu::after_upload(&self.gpu, self.authority, &self.pool) }
-                        .map_err(Error::Smu)?,
+                    unsafe {
+                        smu::Smu::after_upload(&self.gpu, self.authority, &self.pool, &self.pci)
+                    }
+                    .map_err(Error::Smu)?,
                 );
                 self.versions = Some(
                     self.smu

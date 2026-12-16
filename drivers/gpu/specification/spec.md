@@ -5804,11 +5804,21 @@ state), boot framebuffer and explicit other clients remain protected before
 CPU-visible BAR clipping. `into_pool` retains the existing unsafe exclusive-
 client contract. The inventory performs no hardware writes.
 
-`unsafe amdgpu_smu_navi48::Smu::after_upload(gpu, pci_cap, pool)` requires
+`unsafe amdgpu_smu_navi48::Smu::after_upload(gpu, pci_cap, pool, pci)` requires
 successfully loaded SMU14 firmware, trained VRAM, retained PSP/TMR and exclusive
 MP1/index/HDP/reset/power ownership. It validates the exact MP1 14.0.2/3 bank-one
 mailbox (`0x82/0x92/0x9a`) and the GMC12/BAR0 pool mapping, then reserves a
-16 KiB transfer buffer without publishing it. `verify().await` requires driver
+16 KiB transfer buffer without publishing it. It also reads the platform link
+caps from the PCI function `pci` and its upstream bridges, as
+`amdgpu_device_get_pcie_info` does at probe (`pcie::platform_caps`): on a root
+bus the default GEN1|GEN2 / x1..x16 masks; otherwise, with dynamic switching
+(`amdgpu_device_pcie_dynamic_switching_supported`: not on an Intel host; narf
+detects no removable device), the LNKCAP/LNKCAP2 speed and width of the first
+bridge outside the dGPU's own ATI switches
+(`amdgpu_device_partner_bandwidth`), or without it the narrowest negotiated
+link of the chain (`pcie_bandwidth_available`); reduced to `pcie_gen`
+(0 = Gen1..4 = Gen5) and `pcie_width` (1 = x1..6 = x16, 7 = x32) as
+`smu_smc_hw_setup` reduces them. `verify().await` requires driver
 interface `0x2e` and a nonzero firmware version.
 
 `read_board().await` obtains TABLE_COMBO_PPTABLE from the running SMU. It checks
@@ -5824,7 +5834,15 @@ board-supported mask for GFX DPM, autonomous thermal/fan/electrical
 protection, BACO (FEATURE_BACO_BIT 19, which runtime PM needs and Linux
 always allows) and PMFW's own idle states FW_DSTATE (17) and ATHUB_MMHUB_PG
 (47), which `smu_v14_0_2_init_allowed_features` allows at SMU hw_init, enables
-it and verifies the running mask and GFX frequency range.
+it and verifies the running mask and GFX frequency range. Between the allowed
+mask and EnableAllSmuFeatures it applies `smu_v14_0_2_update_pcie_parameters`
+to the board's SkuTable link levels (PcieGenSpeed/PcieLaneCount/LclkFreq at
+combo 2480/2483/2486; all-zero levels skipped, the rest renumbered): with
+dynamic switching each level above the platform `pcie_gen`/`pcie_width` is
+lowered to it, without it every level is forced to the lower of those caps and
+the top level; each changed level is one OverridePcieParameters (0x20,
+`level << 16 | gen << 8 | lanes`), and a refusal fails the configuration as it
+fails Linux's hw_init. Model-tested only.
 Boot display/memory/link clocks and automatic gating remain excluded until
 native DCN owns their constraints. The owner publishes `PowerStatus` only
 after the whole sequence succeeds. Each operation is single-attempt; timeout,

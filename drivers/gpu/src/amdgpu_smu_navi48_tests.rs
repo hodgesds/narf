@@ -144,7 +144,7 @@ impl Io for Fake {
             0x1f if p & 0xffff == 0xff => self.dpm_count,
             0x1f if p >> 16 == 2 => 1258,
             0x1f => 3100,
-            0x4d | 0x36 | 0x24 | 0x19 | 0x1a | 0x28..=0x2d | 0x32 | 0x15..=0x17 => 0,
+            0x4d | 0x36 | 0x24 | 0x19 | 0x1a | 0x20 | 0x28..=0x2d | 0x32 | 0x3b | 0x15..=0x17 => 0,
             6 => {
                 self.enabled = self.allowed;
                 0
@@ -249,6 +249,11 @@ fn fixture() -> (Pool, Engine<Fake>) {
             boot_enabled: 0,
             metrics: None,
             pstates: None,
+            pcie: pcie::PcieCaps {
+                gen: 4,
+                width: 6,
+                dynamic: true,
+            },
         },
     )
 }
@@ -592,6 +597,189 @@ kernel_test_in!(
     "drivers/gpu/smu14",
     smu14_boot_runs_pmfw_idle_power_states_the_board_supports
 );
+
+/// `amdgpu_device_get_pcie_info` + `smu_smc_hw_setup`: the platform link
+/// caps come from the first bridge outside the dGPU's own (ATI) switches
+/// when the link may switch dynamically, from the narrowest negotiated link
+/// of the chain otherwise, and from the default masks on a root bus.
+fn smu14_pcie_caps_follow_linux_partner_rules() -> TestResult {
+    use pcie::{platform_caps, Link, PcieCaps};
+    // LNKCAP: max speed in bits 3:0, max width in bits 9:4. LNKCAP2: the
+    // supported-speeds vector in bits 7:1. LNKSTA: speed 3:0, width 9:4.
+    let link = |vendor, speed: u32, width: u32, lnksta: u16| Link {
+        vendor,
+        lnkcap: speed | width << 4,
+        lnkcap2: ((1 << (speed + 1)) - 1) & 0xfe,
+        lnksta,
+    };
+    let gpu = link(0x1002, 5, 16, 5 | 16 << 4);
+    let usp = link(0x1002, 5, 16, 5 | 16 << 4);
+    let dsp = link(0x1002, 5, 16, 5 | 16 << 4);
+    let caps = |gen, width, dynamic| PcieCaps {
+        gen,
+        width,
+        dynamic,
+    };
+    // A Gen4 x16 root port above the dGPU's internal switches.
+    let root = link(0x1022, 4, 16, 3 | 8 << 4);
+    if platform_caps(&[gpu, usp, dsp, root], true) != caps(3, 6, true) {
+        return TestResult::Fail("partner caps skip the dGPU's own switches");
+    }
+    // Gen5 x8 partner; the pre-3.0 LNKCAP-only form of a Gen2 x4 one.
+    if platform_caps(&[gpu, link(0x8086, 5, 8, 0)], true) != caps(4, 4, true)
+        || platform_caps(
+            &[
+                gpu,
+                Link {
+                    lnkcap2: 0,
+                    ..link(0x1022, 2, 4, 0)
+                },
+            ],
+            true,
+        ) != caps(1, 3, true)
+    {
+        return TestResult::Fail("partner speed and width ladder");
+    }
+    // Only the dGPU's own switches, or a root bus: the default masks.
+    if platform_caps(&[gpu, usp, dsp], true) != caps(1, 6, true)
+        || platform_caps(&[gpu], false) != caps(1, 6, false)
+    {
+        return TestResult::Fail("unknown partner or root bus defaults");
+    }
+    // 2.5 GT/s and 64 GT/s fall to GEN1 alone; a zero LNKCAP is an unknown
+    // width; x32 is width 7.
+    if platform_caps(&[gpu, link(0x1022, 1, 32, 0)], true) != caps(0, 7, true)
+        || platform_caps(&[gpu, link(0x1022, 6, 16, 0)], true) != caps(0, 6, true)
+        || platform_caps(
+            &[
+                gpu,
+                Link {
+                    lnkcap: 0,
+                    lnkcap2: 0,
+                    ..root
+                },
+            ],
+            true,
+        ) != caps(1, 6, true)
+    {
+        return TestResult::Fail("speed/width outside the ladder");
+    }
+    // No dynamic switching: the narrowest negotiated link of the whole
+    // chain (the root port's Gen3 x8 here), the dGPU's switches included.
+    if platform_caps(&[gpu, usp, dsp, root], false) != caps(2, 4, false) {
+        return TestResult::Fail("current bandwidth without dynamic switching");
+    }
+    // A later link of equal bandwidth wins (Gen2 x8 and Gen1 x16 both
+    // carry 32000 Mb/s); a link reporting no bandwidth wins, as an unknown
+    // speed and a width outside the ladder.
+    let x8_gen2 = link(0x1022, 2, 8, 2 | 8 << 4);
+    let x16_gen1 = link(0x1022, 1, 16, 1 | 16 << 4);
+    if platform_caps(&[gpu, x8_gen2, x16_gen1], false) != caps(0, 6, false)
+        || platform_caps(&[gpu, x16_gen1, x8_gen2], false) != caps(1, 4, false)
+        || platform_caps(&[gpu, link(0x1022, 4, 16, 0)], false) != caps(1, 0, false)
+    {
+        return TestResult::Fail("pcie_bandwidth_available tie and zero rules");
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "drivers/gpu/smu14",
+    smu14_pcie_caps_follow_linux_partner_rules
+);
+
+/// `smu_v14_0_2_update_pcie_parameters` from `smu_smc_hw_setup`: after the
+/// allowed mask and before EnableAllSmuFeatures, one OverridePcieParameters
+/// per board link level the platform cannot carry (all levels, forced to
+/// one setting, without dynamic switching). All-zero levels are skipped
+/// and the remaining ones renumbered.
+fn smu14_boot_overrides_pcie_levels_before_enabling_features() -> TestResult {
+    // SkuTable_t's PcieGenSpeed / PcieLaneCount / LclkFreq, at
+    // PPTable_t offsets 1136 / 1139 / 1142 after the 1344-byte header.
+    let table = |e: &mut Engine<Fake>| {
+        for (level, (gen, lanes, lclk)) in [(1u8, 6u8, 300u16), (0, 0, 0), (4, 6, 1000)]
+            .into_iter()
+            .enumerate()
+        {
+            e.io.board[2480 + level] = gen;
+            e.io.board[2483 + level] = lanes;
+            e.io.board[2486 + 2 * level..2488 + 2 * level].copy_from_slice(&lclk.to_le_bytes());
+        }
+    };
+    let boot = |gen, width, dynamic, board: bool| {
+        let (pool, mut e) = fixture();
+        e.pcie = pcie::PcieCaps {
+            gen,
+            width,
+            dynamic,
+        };
+        if board {
+            table(&mut e);
+        }
+        run(e.verify()).unwrap();
+        run(e.read_board()).unwrap();
+        run(e.upload_board()).unwrap();
+        e.io.commands.clear();
+        let result = run(e.configure_power());
+        (pool, e, result)
+    };
+    let overrides = |e: &Engine<Fake>| -> Option<Vec<u32>> {
+        let start = e.io.commands.iter().position(|&(m, _)| m == 4)?;
+        let end = e.io.commands.iter().position(|&(m, _)| m == 6)?;
+        Some(
+            e.io.commands[start + 1..end]
+                .iter()
+                .map(|&(m, arg)| if m == 0x20 { arg } else { u32::MAX })
+                .collect(),
+        )
+    };
+    // (slot gen, slot width, dynamic link switching), expected 0x20 args.
+    type Case = ((u8, u8, bool), &'static [u32]);
+    let cases: [Case; 5] = [
+        // Fits the slot: nothing to override.
+        ((4, 6, true), &[]),
+        // Gen4 x8 slot: level 0 narrowed, level 1 (board level 2) slowed.
+        ((3, 4, true), &[1 << 8 | 4, 1 << 16 | 3 << 8 | 4]),
+        // No dynamic switching: every level forced to the top level.
+        ((4, 6, false), &[4 << 8 | 6, 1 << 16 | 4 << 8 | 6]),
+        // ... capped by the slot where it is lower.
+        ((2, 7, false), &[2 << 8 | 6, 1 << 16 | 2 << 8 | 6]),
+        ((0, 0, false), &[0, 1 << 16]),
+    ];
+    for ((gen, width, dynamic), want) in cases {
+        let (_pool, e, result) = boot(gen, width, dynamic, true);
+        if result.is_err() || overrides(&e).as_deref() != Some(want) {
+            return TestResult::Fail("OverridePcieParameters levels or order");
+        }
+    }
+    // A board without a link table sends nothing.
+    let (_pool, e, result) = boot(0, 0, false, false);
+    if result.is_err() || overrides(&e).as_deref() != Some(&[] as &[u32]) {
+        return TestResult::Fail("override without a board link table");
+    }
+    // A refusal fails hw_init before any feature is enabled.
+    let (_pool, mut e) = fixture();
+    e.pcie = pcie::PcieCaps {
+        gen: 1,
+        width: 6,
+        dynamic: false,
+    };
+    table(&mut e);
+    e.io.reject = Some(0x20);
+    run(e.verify()).unwrap();
+    run(e.read_board()).unwrap();
+    run(e.upload_board()).unwrap();
+    if run(e.configure_power()) != Err(Error::Rejected(0xfd))
+        || e.state != State::Failed
+        || e.io.commands.iter().any(|&(m, _)| m == 6)
+    {
+        return TestResult::Fail("refused link override must fail hw_init");
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "drivers/gpu/smu14",
+    smu14_boot_overrides_pcie_levels_before_enabling_features
+);
 fn smu14_rejects_malformed_board_and_tolerates_foreign_interface() -> TestResult {
     let valid = board();
     for end in 0..valid.len() {
@@ -704,6 +892,26 @@ kernel_test_in!(
     smu14_cancelled_dma_and_revocation_do_not_recycle_or_retry
 );
 
+/// A PCI function outside every ECAM segment, with no bridge registered
+/// above it: its config reads are all ones (no PCIe capability), so the
+/// constructor derives Linux's root-bus default link caps.
+fn no_pci() -> narf_bus::BusDevice {
+    let addr = narf_bus::PcieAddr::new(0, 0xc4, 0, 0);
+    narf_bus::BusDevice {
+        addr: narf_bus::BusAddr::Pcie(addr),
+        kind: narf_bus::BusKind::Pcie {
+            addr,
+            cfg_phys: narf_memory::PhysAddr::new(0),
+        },
+        id: narf_bus::DeviceId {
+            vendor: 0x1002,
+            device: 0x7550,
+            class: 0x030000,
+            subsystem_vendor: 0,
+            subsystem_id: 0,
+        },
+    }
+}
 fn smu14_constructor_resolves_bank_one_and_validates_pool() -> TestResult {
     let (pool, e) = fixture();
     drop(e);
@@ -746,17 +954,22 @@ fn smu14_constructor_resolves_bank_one_and_validates_pool() -> TestResult {
     regs[0x1615] = 0xbff;
     regs[0x15a7] = 0x100;
     let before = regs.clone();
+    let pci = no_pci();
     // SAFETY: constructor reads only modeled GMC registers; no run calls occur.
-    let smu = unsafe { Smu::after_upload(&g, Cap::bootstrap(), &pool) }.unwrap();
+    let smu = unsafe { Smu::after_upload(&g, Cap::bootstrap(), &pool, &pci) }.unwrap();
     if smu.engine.io.base != 0x44000 || smu.state() != State::Prepared || regs != before {
         return TestResult::Fail("SMU14 used MP1 bank zero or wrote hardware at construction");
+    }
+    // amdgpu_device_get_pcie_info on a root-bus function: Gen1|Gen2, x1-x16.
+    if (smu.engine.pcie.gen, smu.engine.pcie.width) != (1, 6) {
+        return TestResult::Fail("SMU14 platform link caps without a PCIe chain");
     }
     drop(smu);
     // smu_v14_0_2_ppt serves MP1 14.0.2 (Navi44) and 14.0.3 (Navi48) alike.
     for profile in crate::amdgpu_rdna4::tests::Profile::ALL {
         profile.apply(&mut g);
         // SAFETY: as above; construction only.
-        let smu = unsafe { Smu::after_upload(&g, Cap::bootstrap(), &pool) };
+        let smu = unsafe { Smu::after_upload(&g, Cap::bootstrap(), &pool, &pci) };
         if !smu.is_ok_and(|s| s.engine.io.base == 0x44000 && s.state() == State::Prepared) {
             return TestResult::Fail("SMU14 constructor refused an RDNA4 profile");
         }
@@ -766,7 +979,7 @@ fn smu14_constructor_resolves_bank_one_and_validates_pool() -> TestResult {
     cap.revoke();
     if !matches!(
         // SAFETY: revoked constructor cannot access MMIO.
-        unsafe { Smu::after_upload(&g, cap, &pool) },
+        unsafe { Smu::after_upload(&g, cap, &pool, &pci) },
         Err(Error::Revoked)
     ) {
         return TestResult::Fail("SMU14 constructor ignored current PCI authority");
@@ -774,7 +987,7 @@ fn smu14_constructor_resolves_bank_one_and_validates_pool() -> TestResult {
     g.fb_bar.phys = narf_memory::PhysAddr::new(0xa0000000);
     if !matches!(
         // SAFETY: wrong mapping must be rejected before any buffer use.
-        unsafe { Smu::after_upload(&g, Cap::bootstrap(), &pool) },
+        unsafe { Smu::after_upload(&g, Cap::bootstrap(), &pool, &pci) },
         Err(Error::Invalid)
     ) {
         return TestResult::Fail("SMU14 accepted another GPU's pool");

@@ -362,6 +362,9 @@ struct Engine<I: Io> {
     /// (`smu_v14_0_2_populate_umd_state_clk`) and serves every later
     /// `AMDGPU_INFO_SENSOR_*_PSTATE_*` read from it.
     pstates: Option<crate::amdgpu_info_stats::Pstates>,
+    /// The platform link caps `update_pcie_parameters` applies, read at
+    /// probe as `amdgpu_device_get_pcie_info` does.
+    pcie: pcie::PcieCaps,
 }
 impl<I: Io> Engine<I> {
     fn access<T>(&mut self, f: impl FnOnce(&mut I) -> T) -> Result<T, Error> {
@@ -533,6 +536,9 @@ impl<I: Io> Engine<I> {
             self.command(0x36, 0).await?; // DC BTC on the firmware's board table.
             self.command(5, (allowed >> 32) as u32).await?;
             self.command(4, allowed as u32).await?;
+            // smu_smc_hw_setup: link levels within the slot's caps before
+            // PMFW starts link DPM.
+            self.update_pcie_parameters().await?;
             self.command(6, 0).await?;
             let low = self.command(0xc, 0).await? as u64;
             let enabled = low | ((self.command(0xd, 0).await? as u64) << 32);
@@ -1255,6 +1261,7 @@ impl Smu {
         gpu: &AmdGpu,
         authority: Cap<BusDeviceCap, Write>,
         pool: &Pool,
+        pci: &narf_bus::BusDevice,
     ) -> Result<Self, Error> {
         let layout = crate::amdgpu_psp_ring::navi48_layout(gpu).map_err(|_| Error::Unsupported)?;
         let base = crate::amdgpu_psp_ring::bank(
@@ -1281,6 +1288,10 @@ impl Smu {
             .reserve(TRANSFER_BYTES as u64)
             .map_err(|_| Error::Allocation)?;
         let buffer = memory.mapping();
+        let pcie = pcie::platform_caps(
+            &pcie::read_chain(pci, &authority),
+            pcie::dynamic_switching_supported(),
+        );
         Ok(Self {
             engine: Engine {
                 io: Mmio {
@@ -1308,6 +1319,7 @@ impl Smu {
                 custom_coefficients: None,
                 baco: BacoState::Exit,
                 boot_enabled: 0,
+                pcie,
             },
             // smu_v14_0_get_vbios_bootup_values: 10 kHz, used in MHz.
             boot_uclk_mhz: gpu
@@ -1463,6 +1475,8 @@ impl Smu {
 mod gfxoff;
 #[path = "amdgpu_smu_navi48_media.rs"]
 mod media;
+#[path = "amdgpu_smu_navi48_pcie.rs"]
+mod pcie;
 #[path = "amdgpu_smu_navi48_profile.rs"]
 mod profile;
 #[cfg(feature = "kernel-test")]
