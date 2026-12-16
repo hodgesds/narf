@@ -362,6 +362,11 @@ fn u16_at(b: &[u8], at: usize) -> u16 {
 fn u32_at(b: &[u8], at: usize) -> u32 {
     u32::from_le_bytes(b[at..at + 4].try_into().unwrap())
 }
+/// `PPTable_t.SkuTable.DriverReportedClocks.GameClockAc` in the combo table:
+/// PPTable_t at 832, the field at its byte 2782 (smu13_driver_if_v13_0_0.h,
+/// 28 bytes before MsgLimits at 3640).
+// linux: n/a (832 + offsetof(PPTable_t, SkuTable.DriverReportedClocks.GameClockAc))
+const GAME_CLOCK_AC: usize = 3614;
 /// Validate the PMFW combo PPTable and extract what boot needs:
 /// FeaturesToRun, platform caps and the thermal controller type.
 /// Offsets are `smu_13_0_0_powerplay_table` (smu_v13_0_0_pptable.h,
@@ -602,6 +607,13 @@ impl<I: Io> Engine<I> {
             if min == 0 || min > max || max > u32::from(u16::MAX) {
                 return Err(Error::Invalid);
             }
+            // smu_v13_0_0_set_default_dpm_table: the table's top level is
+            // capped at SkuTable.DriverReportedClocks.GameClockAc.
+            let max = crate::amdgpu_dpm_level::reported_gfx_max_mhz(
+                max,
+                u16_at(&self.board, GAME_CLOCK_AC),
+            )
+            .max(min);
             let uclk = if enabled & FEATURE_DPM_UCLK != 0 {
                 let min = self.command(MIN_DPM_FREQ, PPCLK_UCLK << 16).await?;
                 let max = self.command(MAX_DPM_FREQ, PPCLK_UCLK << 16).await?;

@@ -416,6 +416,15 @@ async fn navi31_smu_boot_sequence_async() -> TestResult {
     e.io.commands.clear();
     check!(e.read_ppt_limit().await == Ok(304), "ppt read");
     check!(e.io.commands == [(0x33, 0)], "ppt read command");
+    // smu_v13_0_0_set_default_dpm_table: a GameClockAc below PMFW's maximum
+    // caps the table's top level, which `high` pins.
+    let mut e = engine(Variant::Navi31);
+    e.io.board[3614..3616].copy_from_slice(&2400u16.to_le_bytes());
+    let power = match boot(&mut e).await {
+        Ok(power) => power,
+        Err(_) => return TestResult::Fail("boot with GameClockAc failed"),
+    };
+    check!(power.gfx_max_mhz == 2400, "gfx max capped at GameClockAc");
     TestResult::Pass
 }
 

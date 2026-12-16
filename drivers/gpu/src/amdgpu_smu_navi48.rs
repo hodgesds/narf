@@ -544,6 +544,11 @@ impl<I: Io> Engine<I> {
             if min == 0 || min > max || max > u16::MAX as u32 {
                 return Err(Error::Invalid);
             }
+            // smu_v14_0_2_set_default_dpm_table: the table's top level is
+            // capped at SkuTable.DriverReportedClocks.GameClockAc (combo
+            // 3950, as the pstates below read it).
+            let max = crate::amdgpu_dpm_level::reported_gfx_max_mhz(max, u16_at(&self.board, 3950))
+                .max(min);
             // smu_v14_0_get_dpm_ultimate_freq: GetMin/MaxDpmFreq of PPCLK_UCLK
             // now that its DPM runs at cold boot (was display-only).
             let uclk = if enabled & FEATURE_DPM_UCLK != 0 {

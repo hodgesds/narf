@@ -174,3 +174,20 @@ kernel_test_in!(
     "drivers/gpu/dpm-level",
     dpm_level_boot_option_and_per_class_default
 );
+
+/// `high` pins the GFXCLK table's top level, which SMU 13.0.0/14.0.2 cap at
+/// GameClockAc; an unset (0) or higher GameClockAc leaves PMFW's maximum.
+fn dpm_level_gfx_max_is_capped_at_game_clock() -> TestResult {
+    if reported_gfx_max_mhz(3100, 2520) != 2520
+        || reported_gfx_max_mhz(2500, 0) != 2500
+        || reported_gfx_max_mhz(2500, 2600) != 2500
+        || reported_gfx_max_mhz(2500, 2500) != 2500
+    {
+        return TestResult::Fail("GameClockAc cap");
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "drivers/gpu/dpm-level",
+    dpm_level_gfx_max_is_capped_at_game_clock
+);

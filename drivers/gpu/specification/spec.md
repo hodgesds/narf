@@ -68,7 +68,11 @@ Navi31, without a `pp_power_profile_mode` surface, sends the same two masks
 `amdgpu_dpm_level::ForcedLevel` and `transition` are Linux's
 `enum amd_dpm_forced_level` and `amdgpu_dpm_force_performance_level`'s rules,
 shared by the discrete owners; Navi31 and Navi48 implement `auto|low|high`
-and refuse the other levels with `EOPNOTSUPP`.
+and refuse the other levels with `EOPNOTSUPP`. Their GFXCLK maximum, which
+`high` pins, is `amdgpu_dpm_level::reported_gfx_max_mhz`: PMFW's maximum
+lowered to the board's `SkuTable.DriverReportedClocks.GameClockAc` when that is
+nonzero and lower, as `smu_v13_0_0_set_default_dpm_table` and
+`smu_v14_0_2_set_default_dpm_table` cap the table's top level.
 
 Discrete amdgpu boots at `power_dpm_force_performance_level` `high` (Navi22
 family, Navi31, Navi48) or `auto` (APUs), unless the boot option

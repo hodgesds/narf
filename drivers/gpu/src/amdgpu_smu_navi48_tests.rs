@@ -350,6 +350,29 @@ kernel_test_in!(
     rdna4_pstates_use_board_base_game_and_live_dpm_tables
 );
 
+/// `smu_v14_0_2_set_default_dpm_table` caps the GFXCLK table's top level at
+/// GameClockAc, and `high` (`smu_v14_0_set_performance_level`) pins that
+/// level: 2800 MHz on a board whose PMFW maximum is 3100, never above.
+fn smu14_high_pins_the_game_clock_capped_gfx_max() -> TestResult {
+    let (_pool, mut e) = pstate_engine();
+    let Some(power) = e.power else {
+        return TestResult::Fail("no power status");
+    };
+    if power.gfx_max_mhz != 2800 {
+        return TestResult::Fail("GFX max not capped at GameClockAc");
+    }
+    e.io.commands.clear();
+    run(e.set_gfx_level(GfxLevel::High)).unwrap();
+    if e.io.commands != [(0x1a, 2801), (0x19, 2800)] {
+        return TestResult::Fail("high pins above the reported maximum");
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "drivers/gpu/navi48",
+    smu14_high_pins_the_game_clock_capped_gfx_max
+);
+
 fn rdna4_pstate_errors_and_cancellation_keep_native_mailbox_ownership() -> TestResult {
     let (_pool, mut e) = pstate_engine();
     for count in [0, 0x8000_0000, 0x100, u32::MAX] {
