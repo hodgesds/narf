@@ -5,6 +5,26 @@
 //! Runtime workload and display clock relaxation under the platform owner.
 use super::*;
 impl ColdBoot {
+    /// The SMU half of `amdgpu_device_ip_suspend_phase1`, before a reset or
+    /// suspend: `amdgpu_dpm_set_df_cstate(DF_CSTATE_DISALLOW)` ("Per PMFW
+    /// team's suggestion, driver needs to handle gfxoff and df cstate
+    /// features disablement for gpu reset"). A failure is logged and the
+    /// transition goes on, as Linux's `dev_warn` does; without an SMU owner
+    /// there is nothing to send (Linux's `-EOPNOTSUPP`).
+    pub(crate) async fn disallow_df_cstate(&mut self) {
+        let Ok(mut slot) = self.smu_slot().await else {
+            return;
+        };
+        let Some(smu) = slot.as_mut() else {
+            return;
+        };
+        if let Err(e) = smu.set_df_cstate(false).await {
+            let _ = core::fmt::Write::write_fmt(
+                &mut narf_console::Writer,
+                format_args!("amdgpu: navi48 failed to disallow df cstate: {e:?}\n"),
+            );
+        }
+    }
     /// Watermark and floor acknowledgements belong to the matching DCN owner.
     pub(super) async fn configure_display_saving(&mut self) -> Result<(), clocks::Error> {
         let status = self.display_clock_status()?;

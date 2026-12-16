@@ -1189,7 +1189,7 @@ async unsafe fn quiesce(
     RECOVERY_STATE.store(1, Ordering::Release);
     idle::stop();
     crate::amdgpu_navi48_gfxoff::invalidate();
-    let retained = RecoveryOwner {
+    let mut retained = RecoveryOwner {
         boot: owner.take(),
         armed: true,
     };
@@ -1231,6 +1231,13 @@ async unsafe fn quiesce(
     crate::amdgpu_navi48_interrupts::stop_for_reset()
         .await
         .map_err(boot::Error::Interrupts)?;
+    // amdgpu_device_ip_suspend_phase1, which every reset and suspend runs:
+    // DF C-states disallowed before the device goes down. Like Linux, the
+    // successful path never sends ALLOW; the reset/resume re-runs PMFW's
+    // hw_init.
+    if let Some(boot) = retained.boot.as_mut() {
+        boot.disallow_df_cstate().await;
+    }
     Ok(Quiesced {
         retained,
         old_submitter,

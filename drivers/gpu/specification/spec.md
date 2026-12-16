@@ -5848,8 +5848,8 @@ the top level; each changed level is one OverridePcieParameters (0x20,
 `level << 16 | gen << 8 | lanes`), and a refusal fails the configuration as it
 fails Linux's hw_init. Deep sleep therefore runs from hw_init, headless or
 not, as in Linux; the driver cooperation the other features need is the link
-override above, the GFXOFF controller and the workload's deep-sleep walk.
-Model-tested only. The owner publishes `PowerStatus` only
+override above, the GFXOFF controller, the workload's deep-sleep walk and
+`set_df_cstate`. Model-tested only. The owner publishes `PowerStatus` only
 after the whole sequence succeeds. Each operation is single-attempt; timeout,
 cancellation, revocation or an unknown reply prevents reuse. Incomplete SMU
 DMA retains its published buffer. Acknowledged transfer completion alone
@@ -6017,6 +6017,19 @@ Initialization holds the controller until its result is known, so a waiting
 submission cannot misclassify initialization as device loss.
 `Diagnostics::gfxoff` / `gfxoff::status()` expose the software request state;
 SMU acceptance does not establish physical GFXOFF entry.
+
+`Smu::set_df_cstate(allow).await` is `smu_v14_0_2_set_df_cstate`:
+SetExternalClientDfCstateAllow (0x3b) with `DF_CSTATE_DISALLOW` (0) or
+`DF_CSTATE_ALLOW` (1), whatever FEATURE_DF_CSTATE's state. A refusal leaves
+the owner reusable; a timeout, revocation or cancellation closes it.
+`ColdBoot::disallow_df_cstate().await` sends DISALLOW from
+`amdgpu_navi48_platform::quiesce`, once the IH service has stopped, for every
+reset, recovery, S3 and runtime (BACO) suspend, as
+`amdgpu_device_ip_suspend_phase1` does "per PMFW team's suggestion". A
+failure is only logged, as Linux warns; without an SMU owner nothing is sent.
+Like Linux, which re-allows them only in that function's failure unwind,
+NARF sends no ALLOW afterwards. FEATURE_DF_CSTATE itself runs from hw_init.
+Model-tested only.
 
 After a successful retained boot, `amdgpu_navi48_platform::run` starts
 `amdgpu_navi48_power` with `ColdBoot::power_seed()` (board limits, the

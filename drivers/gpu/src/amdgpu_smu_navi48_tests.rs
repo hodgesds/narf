@@ -2042,3 +2042,35 @@ kernel_test_in!(
     "drivers/gpu/navi48-power",
     smu14_thermal_host_interrupt_allow_is_owned_and_cancellation_safe
 );
+
+/// smu_v14_0_2_set_df_cstate: one SetExternalClientDfCstateAllow with the
+/// `pp_df_cstate` value. A refusal leaves the owner reusable, a cancelled
+/// message closes it, and an owner without configured power sends nothing.
+fn smu14_df_cstate_control_is_one_message() -> TestResult {
+    let (_, mut e) = fixture();
+    assert_eq!(run(e.set_df_cstate(false)), Err(Error::Busy));
+    assert!(e.io.commands.is_empty());
+    let (_, mut e) = powered();
+    run(e.set_df_cstate(false)).unwrap();
+    run(e.set_df_cstate(true)).unwrap();
+    assert_eq!(e.io.commands, [(0x3b, 0), (0x3b, 1)]);
+    assert_eq!(e.state, State::PowerReady);
+    e.io.reject = Some(0x3b);
+    assert_eq!(run(e.set_df_cstate(false)), Err(Error::Rejected(0xfd)));
+    assert_eq!(e.state, State::PowerReady);
+    e.io.reject = None;
+    e.io.stall = Some(0x3b);
+    {
+        let mut future = core::pin::pin!(e.set_df_cstate(false));
+        assert!(future
+            .as_mut()
+            .poll(&mut Context::from_waker(Waker::noop()))
+            .is_pending());
+    }
+    assert_eq!(e.state, State::Runtime);
+    let count = e.io.commands.len();
+    assert_eq!(run(e.set_df_cstate(false)), Err(Error::Busy));
+    assert_eq!(e.io.commands.len(), count);
+    TestResult::Pass
+}
+kernel_test_in!("drivers/gpu/smu14", smu14_df_cstate_control_is_one_message);

@@ -38,8 +38,9 @@ const DISPLAY: u64 = (1 << 3) | (1 << 4) | (1 << 5) | (1 << 7);
 // idle states and all protections, before any display or engine owner
 // exists. The driver cooperation some of them need is PCIe link levels
 // (`update_pcie_parameters`, before EnableAll), the GFXOFF request count
-// (`gfxoff`) and the workload's deep-sleep walk (`profile`). Only MM_DPM
-// and DS_VCN wait for the retained media owner's proved DPG transition.
+// (`gfxoff`), the workload's deep-sleep walk (`profile`) and DF C-states
+// disallowed before a reset or suspend (`set_df_cstate`). Only MM_DPM and
+// DS_VCN wait for the retained media owner's proved DPG transition.
 const MEDIA: u64 = crate::amdgpu_navi48_media_power::FEATURES;
 // Autonomous protection PMFW must keep running once boot enabled it:
 // THROTTLERS (PPT/TDC/thermal), GTHR, ACDC, VR0HOT, FW_CTF, FAN_CONTROL and
@@ -60,6 +61,8 @@ const FEATURE_DPM_SOCCLK: u64 = 1 << 5;
 const MSG_ENTER_BACO: u32 = 0x15;
 const MSG_EXIT_BACO: u32 = 0x16;
 const MSG_ARM_D3: u32 = 0x17;
+/// smu_v14_0_2_ppsmc.h `PPSMC_MSG_SetExternalClientDfCstateAllow`.
+const MSG_DF_CSTATE: u32 = 0x3b;
 // smu14_driver_if_v14_0.h FEATURE_BACO_BIT.
 const FEATURE_BACO: u64 = 1 << 19;
 // offsetof(struct smu_14_0_2_powerplay_table, platform_caps) and
@@ -920,6 +923,19 @@ impl<I: Io> Engine<I> {
         self.end_runtime(resume, &result);
         result
     }
+    /// `smu_v14_0_2_set_df_cstate`: PPSMC_MSG_SetExternalClientDfCstateAllow
+    /// (0x3b) with `DF_CSTATE_DISALLOW` (0) or `DF_CSTATE_ALLOW` (1), sent
+    /// whatever FEATURE_DF_CSTATE's state, as Linux does. A refusal leaves the
+    /// owner reusable.
+    async fn set_df_cstate(&mut self, allow: bool) -> Result<(), Error> {
+        let resume = self.begin_runtime()?;
+        let result = self
+            .command(MSG_DF_CSTATE, u32::from(allow))
+            .await
+            .map(drop);
+        self.end_runtime(resume, &result);
+        result
+    }
     /// Linux smu_v14_0_set_ppt_limit: PPT0 SetPptLimit in watts, which needs
     /// the PPT feature (FEATURE_THROTTLERS_BIT on SMU14.0.2) running.
     async fn set_ppt_limit(&mut self, watts: u32) -> Result<(), Error> {
@@ -1267,6 +1283,13 @@ impl Smu {
     /// running and a clean PMFW rejection leaves the owner usable.
     pub async fn set_ppt_limit(&mut self, watts: u32) -> Result<(), Error> {
         self.engine.set_ppt_limit(watts).await
+    }
+    /// `amdgpu_dpm_set_df_cstate`: allow or disallow DF C-states. PMFW wants
+    /// them disallowed before a GPU reset or suspend
+    /// (`amdgpu_device_ip_suspend_phase1`); only that function's failure
+    /// unwind allows them again.
+    pub(crate) async fn set_df_cstate(&mut self, allow: bool) -> Result<(), Error> {
+        self.engine.set_df_cstate(allow).await
     }
     /// SMU14 dGPU PowerUpVcn/PowerDownVcn for instance 0, with a fresh
     /// protection/static-clock policy check. No display or GFX clocks move.
