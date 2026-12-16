@@ -105,6 +105,12 @@ macro_rules! register_kernel_abi_export {
 /// Not a real CRC despite the field name it feeds; the property that matters
 /// is that any change to the signature changes the value, and FNV-1a gives
 /// that in a `const fn` with no table.
+/// CRCs for the stack-protector runtime pair modules reference.
+/// Registered by the frame (which owns the symbols) into KSYMTAB;
+/// cargo-narf's symvers table carries the same values.
+pub const STACK_CHK_GUARD_CRC: u32 = crc_for_signature("__stack_chk_guard");
+pub const STACK_CHK_FAIL_CRC: u32 = crc_for_signature("__stack_chk_fail()");
+
 pub const fn crc_for_signature(sig: &str) -> u32 {
     let b = sig.as_bytes();
     let mut h: u32 = 0x811C_9DC5;
