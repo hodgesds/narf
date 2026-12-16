@@ -122,7 +122,7 @@ mod drivers {
     impl HashImpl for Sha1 {
         fn digest(&self, _key: &[u8], data: Vec<u8>) -> CryptoFuture {
             let mut st = SHA1_IV;
-            let (blocks, rest) = crate::as_blocks::<64>(data);
+            let (blocks, rest) = crate::as_blocks::<64>(&data);
             let mut tail = [[0u8; 64]; 2];
             let n = md_pad::<64, 8>(rest, data.len() as u64, &mut tail);
             let ok = super::super::sha1::blocks(self.0, &mut st, blocks)
@@ -148,7 +148,7 @@ mod drivers {
             } else {
                 crate::sha256::H0
             };
-            let (blocks, rest) = crate::as_blocks::<64>(data);
+            let (blocks, rest) = crate::as_blocks::<64>(&data);
             let mut tail = [[0u8; 64]; 2];
             let n = md_pad::<64, 8>(rest, data.len() as u64, &mut tail);
             let ok = super::super::sha256::blocks(self.isa, &mut st, blocks)
@@ -202,7 +202,7 @@ mod drivers {
             } else {
                 crate::sha512::H0
             };
-            let (blocks, rest) = crate::as_blocks::<128>(data);
+            let (blocks, rest) = crate::as_blocks::<128>(&data);
             let mut tail = [[0u8; 128]; 2];
             let n = md_pad::<128, 16>(rest, data.len() as u64, &mut tail);
             let ok = super::super::sha512::blocks(self.isa, &mut st, blocks)
