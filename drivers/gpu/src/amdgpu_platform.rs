@@ -2303,15 +2303,18 @@ impl narf_power::system_pm::AsyncSystemPm for GraphicsSystemPm {
 /// `amdgpu.rdna2_accel` on, the switch the discrete boot turns this on with.
 /// `amdgpu_device_ip_late_init`'s `set_pg_state(GATE)` for GFX, once clients
 /// are served: power gating on and GFXOFF allowed after its delay. Failure is
-/// reported; graphics stays up with GFX powered.
+/// reported; graphics stays up with GFX powered. Served or not, the
+/// coordinator then answers the APU perf-level owner's boot level, once per
+/// boot.
 async fn gate_graphics(graphics: &mut crate::amdgpu_raphael_boot::ColdBoot) {
     use core::fmt::Write as _;
-    if !graphics.queues_verified() {
-        return;
+    if graphics.queues_verified() {
+        if let Err(error) = graphics.gate_gfx().await {
+            let _ = writeln!(narf_console::Writer, "amdgpu: raphael GFX gate {error:?}");
+        }
     }
-    if let Err(error) = graphics.gate_gfx().await {
-        let _ = writeln!(narf_console::Writer, "amdgpu: raphael GFX gate {error:?}");
-    }
+    let mailbox = crate::amdgpu_smu_apu_telemetry::Coordinator::Raphael(graphics.smu_mut());
+    crate::amdgpu_apu_platform::apply_boot_level(mailbox).await;
 }
 /// `amdgpu_device_ip_late_init` for Phoenix GFX, once clients are served:
 /// `set_cg_state(GATE)` (GC11 clock gating), then `set_pg_state(GATE)`
@@ -2323,28 +2326,34 @@ async fn gate_graphics(graphics: &mut crate::amdgpu_raphael_boot::ColdBoot) {
 /// from the CPU (fences and pointers are writeback memory, the TLB flush is a
 /// ring packet, `READ_MMR_REG` answers from the boot topology, and the
 /// timestamp is SMUIO's), so the same holds here.
-/// Failure is reported; graphics stays up with GFX powered.
+/// Failure is reported; graphics stays up with GFX powered. Served or not,
+/// the coordinator then answers the APU perf-level owner's boot level, once
+/// per boot.
 async fn gate_graphics_phoenix(graphics: &mut crate::amdgpu_phoenix_boot::PhoenixColdBoot) {
     use core::fmt::Write as _;
-    if !graphics.queues_verified() {
-        return;
+    if graphics.queues_verified() {
+        if let Err(error) = graphics.gate_gfx().await {
+            let _ = writeln!(narf_console::Writer, "amdgpu: phoenix GFX gate {error:?}");
+        }
     }
-    if let Err(error) = graphics.gate_gfx().await {
-        let _ = writeln!(narf_console::Writer, "amdgpu: phoenix GFX gate {error:?}");
-    }
+    let mailbox = crate::amdgpu_smu_apu_telemetry::Coordinator::Phoenix(graphics.smu_mut());
+    crate::amdgpu_apu_platform::apply_boot_level(mailbox).await;
 }
 /// `amdgpu_device_ip_late_init` for Strix GFX once clients are served:
 /// `set_cg_state(GATE)` (GC11 clock gating), then `set_pg_state(GATE)`
 /// (power gating on and GFXOFF allowed after its delay). Failure is
-/// reported; graphics stays up with GFX powered.
+/// reported; graphics stays up with GFX powered. Served or not, the
+/// coordinator then answers the APU perf-level owner's boot level, once per
+/// boot.
 async fn gate_graphics_strix(graphics: &mut crate::amdgpu_strix_boot::StrixColdBoot) {
     use core::fmt::Write as _;
-    if !graphics.queues_verified() {
-        return;
+    if graphics.queues_verified() {
+        if let Err(error) = graphics.gate_gfx().await {
+            let _ = writeln!(narf_console::Writer, "amdgpu: strix GFX gate {error:?}");
+        }
     }
-    if let Err(error) = graphics.gate_gfx().await {
-        let _ = writeln!(narf_console::Writer, "amdgpu: strix GFX gate {error:?}");
-    }
+    let mailbox = crate::amdgpu_smu_apu_telemetry::Coordinator::Strix(graphics.smu_mut());
+    crate::amdgpu_apu_platform::apply_boot_level(mailbox).await;
 }
 /// `gfx_off_delay_work`: deliver `allow` [`DELAY_MS`] from now to the
 /// coordinator that scheduled it. A disable request in between, or a newer
