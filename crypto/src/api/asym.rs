@@ -90,3 +90,7 @@ pub(super) fn algorithms() -> Vec<(AlgInfo, Imp)> {
 
 #[path = "asym_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+#[path = "asym_bulk.rs"]
+mod bulk;

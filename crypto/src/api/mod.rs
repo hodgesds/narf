@@ -57,6 +57,7 @@
 
 pub mod asym;
 pub(crate) mod asym_kat;
+mod asym_tmpl;
 pub mod generic;
 pub mod testmgr;
 
@@ -521,9 +522,11 @@ fn by_driver(driver: &str, kind: Kind) -> Option<Arc<Entry>> {
 }
 
 /// Resolve `name`, instantiating the `hmac(...)` template on a miss
-/// (`crypto_larval_lookup` → `crypto_lookup_template`).
+/// (`crypto_larval_lookup` → `crypto_lookup_template`) and the
+/// asymmetric templates ([`asym_tmpl`]) over the current best inner.
 fn lookup(name: &str, kind: Kind) -> Result<Arc<Entry>, CryptoError> {
     ensure_generic();
+    asym_tmpl::instantiate(name, kind);
     if let Some(e) = best(name, kind) {
         return Ok(e);
     }

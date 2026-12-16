@@ -5,7 +5,8 @@
 
 //! Smokes for the asymmetric algorithms through the registry
 //! (subsystem `crypto/akcipher`): known answers at several key sizes,
-//! range checks and malformed keys. Big-number work is on the heap
+//! range checks and malformed keys, the PKCS #1 v1.5 templates and
+//! their re-instantiation over a better inner `rsa`. Big-number work is on the heap
 //! inside the implementations; these functions hold only handles and
 //! byte vectors.
 
@@ -217,3 +218,318 @@ fn smoke_akcipher_rsa_malformed_keys() -> TestResult {
     TestResult::Pass
 }
 kernel_test_in!("crypto/akcipher", smoke_akcipher_rsa_malformed_keys);
+
+/// The `pkcs1pad(rsa)` vector (OpenSSL ciphertext).
+fn pad_vector() -> Option<&'static testmgr::AkVector> {
+    ak_kat("pkcs1pad(rsa)")?.first()
+}
+
+fn pkcs1pad_tfm() -> Option<AkcipherTfm> {
+    let mut t = alloc_akcipher("pkcs1pad(rsa)").ok()?;
+    t.set_pub_key(&hex(RSA2048_PK));
+    t.set_priv_key(&hex(RSA2048_SK));
+    Some(t)
+}
+
+fn smoke_akcipher_pkcs1pad_round_trip() -> TestResult {
+    let Some(t) = pkcs1pad_tfm() else {
+        return TestResult::Fail("pkcs1pad(rsa) not instantiated");
+    };
+    kt_assert!(t.info().driver.starts_with("pkcs1pad("));
+    kt_assert_eq!(t.info().kind, Kind::Akcipher);
+    let k = 256;
+    for len in [0usize, 1, 17, k - 11] {
+        let m: Vec<u8> = (0..len).map(|i| (i as u8) ^ 0xa5).collect();
+        let (Ok(c1), Ok(c2)) = (
+            run_sync(t.encrypt(m.clone())),
+            run_sync(t.encrypt(m.clone())),
+        ) else {
+            return TestResult::Fail("pkcs1pad encrypt failed");
+        };
+        kt_assert_eq!(c1.len(), k);
+        // Fresh random padding: two encryptions differ.
+        kt_assert!(c1 != c2);
+        kt_assert_eq!(run_sync(t.decrypt(c1)), Ok(m.clone()));
+        kt_assert_eq!(run_sync(t.decrypt(c2)), Ok(m));
+    }
+    // The OpenSSL ciphertext of the vector decrypts.
+    let Some(v) = pad_vector() else {
+        return TestResult::Fail("no pkcs1pad(rsa) vector");
+    };
+    kt_assert_eq!(run_sync(t.decrypt(hex(v.ct))), Ok(hex(v.msg)));
+    TestResult::Pass
+}
+kernel_test_in!("crypto/akcipher", smoke_akcipher_pkcs1pad_round_trip);
+
+fn smoke_akcipher_pkcs1pad_rejects() -> TestResult {
+    let (Some(t), Some(raw), Some(v)) = (
+        pkcs1pad_tfm(),
+        rsa_tfm(&hex(RSA2048_PK), &hex(RSA2048_SK)),
+        pad_vector(),
+    ) else {
+        return TestResult::Fail("pkcs1pad(rsa) not instantiated");
+    };
+    let k = 256;
+    // More than k − 11 bytes of message.
+    kt_assert_eq!(
+        run_sync(t.encrypt(vec![1; k - 10])),
+        Err(CryptoError::BadLength)
+    );
+    // Decryption takes exactly k bytes.
+    kt_assert_eq!(
+        run_sync(t.decrypt(vec![1; k - 1])),
+        Err(CryptoError::BadLength)
+    );
+    kt_assert_eq!(
+        run_sync(t.decrypt(vec![1; k + 1])),
+        Err(CryptoError::BadLength)
+    );
+    // A ciphertext not below n.
+    kt_assert_eq!(
+        run_sync(t.decrypt(vec![0xff; k])),
+        Err(CryptoError::BadLength)
+    );
+    // A corrupted ciphertext decrypts to garbage, refused.
+    let mut c = hex(v.ct);
+    c[k / 2] ^= 1;
+    kt_assert_eq!(run_sync(t.decrypt(c)), Err(CryptoError::Auth));
+    // Hand-built blocks through raw RSA: only `00 02 PS(≥ 8) 00 M` decodes.
+    let block = |head: [u8; 2], ps: usize, sep: bool| -> Vec<u8> {
+        let mut em = vec![0x42u8; k];
+        em[..2].copy_from_slice(&head);
+        if sep {
+            em[2 + ps] = 0;
+        }
+        em
+    };
+    for (em, ok) in [
+        (block([0, 2], 8, true), true),
+        (block([0, 2], 200, true), true),
+        (block([0, 2], 7, true), false),
+        (block([0, 2], 0, true), false),
+        (block([0, 2], 0, false), false),
+        (block([0, 1], 8, true), false),
+        (block([1, 2], 8, true), false),
+    ] {
+        let Ok(c) = run_sync(raw.encrypt(em.clone())) else {
+            return TestResult::Fail("raw encrypt failed");
+        };
+        let r = run_sync(t.decrypt(c));
+        if ok {
+            let sep = em.iter().skip(2).position(|&b| b == 0).unwrap_or(0) + 2;
+            kt_assert_eq!(r, Ok(em[sep + 1..].to_vec()));
+        } else {
+            kt_assert_eq!(r, Err(CryptoError::Auth));
+        }
+    }
+    // A message ending in its own zero bytes keeps them.
+    let Ok(c) = run_sync(t.encrypt(vec![0, 0])) else {
+        return TestResult::Fail("encrypt of zeros failed");
+    };
+    kt_assert_eq!(run_sync(t.decrypt(c)), Ok(vec![0, 0]));
+    // No keys.
+    let Ok(bare) = alloc_akcipher("pkcs1pad(rsa)") else {
+        return TestResult::Fail("pkcs1pad(rsa) lookup");
+    };
+    kt_assert_eq!(run_sync(bare.encrypt(vec![1])), Err(CryptoError::NoKey));
+    kt_assert_eq!(run_sync(bare.decrypt(vec![1; k])), Err(CryptoError::NoKey));
+    // A malformed key is refused before any padding is drawn.
+    let mut bad = alloc_akcipher("pkcs1pad(rsa)").ok();
+    if let Some(b) = bad.as_mut() {
+        b.set_pub_key(&hex(RSA2048_PK)[..100]);
+        kt_assert_eq!(run_sync(b.encrypt(vec![1])), Err(CryptoError::BadKey));
+    }
+    // Not a template this registry knows, or an inner without one.
+    kt_assert!(alloc_akcipher("pkcs1pad(sha256)").is_err());
+    kt_assert!(alloc_akcipher("pkcs1pad(rsa").is_err());
+    TestResult::Pass
+}
+kernel_test_in!("crypto/akcipher", smoke_akcipher_pkcs1pad_rejects);
+
+/// Every hash Linux's `rsassa-pkcs1` names, with its digest length.
+const PKCS1_HASHES: &[(&str, usize)] = &[
+    ("md5", 16),
+    ("sha1", 20),
+    ("rmd160", 20),
+    ("sha224", 28),
+    ("sha256", 32),
+    ("sha384", 48),
+    ("sha512", 64),
+    ("sha3-256", 32),
+    ("sha3-384", 48),
+    ("sha3-512", 64),
+];
+
+fn pkcs1_tfm(hash: &str) -> Option<SigTfm> {
+    let mut s = alloc_sig(&alloc::format!("pkcs1(rsa,{hash})")).ok()?;
+    s.set_priv_key(&hex(RSA2048_SK)).ok()?;
+    Some(s)
+}
+
+fn smoke_sig_pkcs1_rsa_sign_verify() -> TestResult {
+    let k = 256;
+    for &(hash, dlen) in PKCS1_HASHES {
+        let Some(s) = pkcs1_tfm(hash) else {
+            return TestResult::Fail("pkcs1(rsa,<hash>) not instantiated");
+        };
+        kt_assert_eq!(s.public_key(), Some(&hex(RSA2048_PK)[..]));
+        let d: Vec<u8> = (0..dlen).map(|i| i as u8 * 7 + 1).collect();
+        let Ok(sig) = s.sign_sync(&d) else {
+            return TestResult::Fail("pkcs1 sign failed");
+        };
+        kt_assert_eq!(sig.len(), k);
+        // Deterministic.
+        kt_assert_eq!(s.sign_sync(&d), Ok(sig.clone()));
+        kt_assert_eq!(s.verify_sync(&d, &sig), Ok(()));
+        // Verification needs only the public key.
+        let Ok(mut v) = alloc_sig(&alloc::format!("pkcs1(rsa,{hash})")) else {
+            return TestResult::Fail("pkcs1 lookup");
+        };
+        v.set_pub_key(&hex(RSA2048_PK));
+        kt_assert_eq!(v.verify_sync(&d, &sig), Ok(()));
+        let mut t = sig.clone();
+        t[k - 1] ^= 0x80;
+        kt_assert_eq!(v.verify_sync(&d, &t), Err(CryptoError::Auth));
+        let mut e = d.clone();
+        e[0] ^= 1;
+        kt_assert_eq!(v.verify_sync(&e, &sig), Err(CryptoError::Auth));
+        // The digest must have the hash's length; the signature k bytes.
+        kt_assert_eq!(s.sign_sync(&d[1..]), Err(CryptoError::BadLength));
+        kt_assert_eq!(v.verify_sync(&d[1..], &sig), Err(CryptoError::BadLength));
+        kt_assert_eq!(v.verify_sync(&d, &sig[1..]), Err(CryptoError::BadLength));
+    }
+    TestResult::Pass
+}
+kernel_test_in!("crypto/akcipher", smoke_sig_pkcs1_rsa_sign_verify);
+
+fn smoke_sig_pkcs1_rsa_rejects() -> TestResult {
+    let k = 256;
+    let (Some(s256), Some(s3), Some(none)) = (
+        pkcs1_tfm("sha256"),
+        pkcs1_tfm("sha3-256"),
+        pkcs1_tfm("none"),
+    ) else {
+        return TestResult::Fail("pkcs1 templates not instantiated");
+    };
+    let d = vec![0x11u8; 32];
+    let Ok(sig) = s256.sign_sync(&d) else {
+        return TestResult::Fail("pkcs1 sign failed");
+    };
+    // The DigestInfo binds the hash: same digest, other hash.
+    kt_assert_eq!(s3.verify_sync(&d, &sig), Err(CryptoError::Auth));
+    // `none`: any digest that fits k − 11, no DigestInfo.
+    let Ok(raw) = none.sign_sync(&d) else {
+        return TestResult::Fail("pkcs1 none sign failed");
+    };
+    kt_assert!(raw != sig);
+    kt_assert_eq!(none.verify_sync(&d, &raw), Ok(()));
+    kt_assert_eq!(none.verify_sync(&d, &sig), Err(CryptoError::Auth));
+    kt_assert!(none.sign_sync(&vec![3u8; k - 11]).is_ok());
+    kt_assert_eq!(
+        none.sign_sync(&vec![3u8; k - 10]),
+        Err(CryptoError::BadLength)
+    );
+    // A signature value not below n.
+    kt_assert_eq!(s256.verify_sync(&d, &vec![0xff; k]), Err(CryptoError::Auth));
+    // Contexts are refused.
+    kt_assert_eq!(
+        run_sync(s256.sign_with(d.clone(), b"ctx", &[])),
+        Err(CryptoError::BadLength)
+    );
+    kt_assert_eq!(
+        run_sync(s256.verify_ctx(d.clone(), b"ctx", sig.clone())),
+        Err(CryptoError::BadLength)
+    );
+    // Malformed private keys fail at set_priv_key.
+    let Ok(mut b) = alloc_sig("pkcs1(rsa,sha256)") else {
+        return TestResult::Fail("pkcs1 lookup");
+    };
+    kt_assert_eq!(b.set_priv_key(&hex(RSA2048_PK)), Err(CryptoError::BadKey));
+    kt_assert_eq!(
+        b.set_priv_key(&hex(RSA2048_SK)[..200]),
+        Err(CryptoError::BadKey)
+    );
+    // Names with no such hash or inner.
+    for name in [
+        "pkcs1(rsa,sha1024)",
+        "pkcs1(rsa)",
+        "pkcs1(rsa,)",
+        "pkcs1(sha256,sha256)",
+        "pkcs1(rsa,sha256",
+    ] {
+        kt_assert!(alloc_sig(name).is_err());
+    }
+    TestResult::Pass
+}
+kernel_test_in!("crypto/akcipher", smoke_sig_pkcs1_rsa_rejects);
+
+/// Counts operations, delegating to the generic `rsa`.
+struct CountingRsa;
+
+static COUNTED: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
+
+impl AkcipherImpl for CountingRsa {
+    fn encrypt(&self, pk: &[u8], data: Vec<u8>) -> CryptoFuture {
+        COUNTED.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+        super::RsaGeneric.encrypt(pk, data)
+    }
+
+    fn decrypt(&self, sk: &[u8], data: Vec<u8>) -> CryptoFuture {
+        COUNTED.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+        super::RsaGeneric.decrypt(sk, data)
+    }
+}
+
+fn smoke_akcipher_templates_follow_best_rsa() -> TestResult {
+    const DRIVER: &str = "rsa-kt-counting";
+    let info = AlgInfo {
+        name: alloc::string::String::from("rsa"),
+        driver: alloc::string::String::from(DRIVER),
+        priority: 1000,
+        kind: Kind::Akcipher,
+        block_size: 0,
+        out_size: 0,
+        iv_size: 0,
+        key_sizes: Vec::new(),
+        offload: true,
+    };
+    kt_assert_eq!(
+        register(info, Imp::Akcipher(alloc::sync::Arc::new(CountingRsa))),
+        Ok(())
+    );
+    let result = (|| {
+        let Some(t) = pkcs1pad_tfm() else {
+            return TestResult::Fail("pkcs1pad(rsa) over the new rsa");
+        };
+        kt_assert_eq!(t.info().driver.as_str(), "pkcs1pad(rsa-kt-counting)");
+        kt_assert_eq!(t.info().priority, 1000);
+        let Some(s) = pkcs1_tfm("sha256") else {
+            return TestResult::Fail("pkcs1(rsa,sha256) over the new rsa");
+        };
+        kt_assert_eq!(s.info().driver.as_str(), "pkcs1(rsa-kt-counting,sha256)");
+        let before = COUNTED.load(core::sync::atomic::Ordering::Relaxed);
+        let Ok(c) = run_sync(t.encrypt(b"via the counting rsa".to_vec())) else {
+            return TestResult::Fail("encrypt over the new rsa");
+        };
+        kt_assert_eq!(run_sync(t.decrypt(c)), Ok(b"via the counting rsa".to_vec()));
+        kt_assert!(COUNTED.load(core::sync::atomic::Ordering::Relaxed) >= before + 2);
+        kt_assert!(unregister(DRIVER));
+        // The instances over it go with it; lookups fall back.
+        let Some(t2) = pkcs1pad_tfm() else {
+            return TestResult::Fail("pkcs1pad(rsa) after unregister");
+        };
+        kt_assert!(t2.info().driver != "pkcs1pad(rsa-kt-counting)");
+        kt_assert!(by_driver("pkcs1pad(rsa-kt-counting)", Kind::Akcipher).is_none());
+        let Some(s2) = pkcs1_tfm("sha256") else {
+            return TestResult::Fail("pkcs1(rsa,sha256) after unregister");
+        };
+        kt_assert!(s2.info().driver != "pkcs1(rsa-kt-counting,sha256)");
+        kt_assert!(by_driver("pkcs1(rsa-kt-counting,sha256)", Kind::Sig).is_none());
+        // A handle taken before keeps working.
+        kt_assert_eq!(run_sync(t.encrypt(vec![7; 3])).map(|c| c.len()), Ok(256));
+        TestResult::Pass
+    })();
+    unregister(DRIVER);
+    result
+}
+kernel_test_in!("crypto/akcipher", smoke_akcipher_templates_follow_best_rsa);

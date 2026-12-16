@@ -14,7 +14,7 @@
 //! `"narf pkcs1 kat"`; `pkcs1(rsa,none)` signs `MD5 ‖ SHA-1` of it, the
 //! TLS 1.1 shape.
 
-use super::testmgr::AkVector;
+use super::testmgr::{AkVector, SigVector};
 
 /// RSA-1024 `RSAPrivateKey` (DER).
 pub(crate) const RSA1024_SK: &str =
@@ -381,10 +381,226 @@ static RSA_KAT: &[AkVector] = &[AkVector {
     randomized: false,
 }];
 
+/// `"narf pkcs1pad kat"` under EME-PKCS1-v1_5, encrypted by OpenSSL.
+static PKCS1PAD_KAT: &[AkVector] = &[AkVector {
+    pk: RSA2048_PK,
+    sk: RSA2048_SK,
+    msg: "6e61726620706b637331706164206b6174",
+    ct: "2292027cff6cc848b6ee3e53b0e412711ed335f2b5128bd97441f8c5f304362e\
+         6a5c06d04063933d0a2797679be54d3b8cfa148d5d4721c3abf78dabb023a989\
+         41cb84143ad872c0bc83ad778d371fdb9c1df1ef358a579353243824cbf7f82f\
+         a6dc678aa31fc455bbc32a3266444b86140841e89bef74fb7471c743b8c23844\
+         4b239ca83d84055068ba556762f437d974d4f7934af860800f41ccb51698b06e\
+         3bdbb53a53187d3f3dad868cb915b5eed32fb6976466064171cd4753dd049aa1\
+         b0f23b4cdcd95afcb0b08e5bd511e2550f0c19a1aca0b58eca3b1a42614df7b5\
+         e108515e9a500b553fa4fc9a62d9ee5289525b39cd7ee7ac1a5d626dba9ae0b3",
+    randomized: true,
+}];
+
+static PKCS1_NONE: &[SigVector] = &[SigVector {
+    sk: RSA2048_SK,
+    pk: RSA2048_PK,
+    msg: "ac64308295891e22f7a846bbe2ec65ab9d777f6fbe3af9114f135ec1b0628632\
+          df12756d",
+    ctx: "",
+    rnd: "",
+    sig: "3a02ed636555f6205e1c2e32daadb4ba94f594b23d0771548cf63a6071d7f4b1\
+          718943d674e93f5c7ad76ce07cd5aefc72b52e5f9944bbc67ce90ba96d086ea7\
+          ab42bac378c02b87c463cc8f7d5afb2c39eca70d33898e68a5e6ed09c4dd87f5\
+          b5910c427399667cbe3a01bbd3df62e3b6792915ee199cd96487d2828dc285b7\
+          cbb9d596d62d4b3e05876a57bffc9947da301a1f26688a5f2fbe55c96b06a957\
+          53d2bb435f9f77a6da0b8e5114442025a15f2214c80dd5aa4da0d79f0d0bf647\
+          7890ff03a609e485e876a34be740fba522017d62076650cfc1d98a31d4b4b012\
+          6bae70b211a02a3b965cf87bec204771111b9593299e44e66ad0508c269257b5",
+}];
+
+static PKCS1_MD5: &[SigVector] = &[SigVector {
+    sk: RSA2048_SK,
+    pk: RSA2048_PK,
+    msg: "ac64308295891e22f7a846bbe2ec65ab",
+    ctx: "",
+    rnd: "",
+    sig: "89d331552653f8e5457e93cade408df8768266a54d38ae772a6120b1ca01d5d5\
+          9064472efae08cee5decb83bdc9edbff84cf35585adc6c1bad890545a7a4b660\
+          6b8ac64691df2421f264137eb613a7b48a125a0fdcef9fde66b211c65cefa6c3\
+          26f321a01d156197b70056910735f66933c1061ddbc4024cf7b123cd9c618b76\
+          e18b03df06b90bb44e168fc2905308e863d28f595e7a242157099038c4d3f1b0\
+          2787c5d50a4ef57059685d9701ee261f3d50759dada237609896e4aa13c35761\
+          7102e0edfd41c0e82842f9ccea70410f9310e2c146a17719122513cc747cd56f\
+          c37e5373c1f990e57f2b8f98be663e944c1ada95b48c339b945ca8869bef0e50",
+}];
+
+static PKCS1_SHA1: &[SigVector] = &[SigVector {
+    sk: RSA2048_SK,
+    pk: RSA2048_PK,
+    msg: "9d777f6fbe3af9114f135ec1b0628632df12756d",
+    ctx: "",
+    rnd: "",
+    sig: "0686f6a0ba40a87d1e43dc254e8b1df29463d8c9819300d36fb5a744b12da951\
+          734630e6a9b65fbe55a9325f94f7b6fe224fe72db68edbefd721fda33729b37c\
+          7dd7950b3865a4bce82abe570a2a753dddcf05c0dbfa286780ca53d32bfd5e7e\
+          4e77b5e770f60ebe9b1db56e9633207177aa587ef0bc81e8857d6aa4b01b6aa5\
+          73dcc2a0fa820b6be2349f77577e727ad8de167f52b93cf63c45acb2e1cfbd15\
+          3e6fa80eb93052e552a56648a3841945d972ac5682a7c721939903be1c2b56da\
+          bf22268b662b9d514be5610147220cb35e1dcb2814a119a62221957bbdcd6ee0\
+          6e33f984a3a78e3c7a53f35fa0325d73f87977a4d36d1cac07207f50a3ade5ec",
+}];
+
+static PKCS1_RMD160: &[SigVector] = &[SigVector {
+    sk: RSA2048_SK,
+    pk: RSA2048_PK,
+    msg: "7f199f9515850a3d315eda3b6ac97a38cb047b15",
+    ctx: "",
+    rnd: "",
+    sig: "67964844a83250c2bc32018e7d2298d0947fc497372891afcada98d211c49759\
+          32b991cf15bea4f407a62d39137b891ee9e795d154cedb15a384d95d7e8b44ed\
+          9bc37ee91675dcd33bc881db9340e21173b1e6eb5cf9784fc47b24648e875441\
+          e7f54ceb37c30c9003606203699ea6be46c37647500c9573d8cdf6b6ac2d229e\
+          6d35269a34d3d0293d500b7910270e7f910405ba1785d76cad8f577df6789ec9\
+          266b68865cbf02fee8a4cd37736050ba59d8ae3bf9c87c775ed0b7ea54317615\
+          fe11d65a57377904959f3d9bfc4f22fafd7a4c65b5cf417659e8a2cfbeb659d9\
+          91e352ed1f7e82e09c9cd3f67d0483802e6a55a5ff99cc8a52019cabdce4ecd8",
+}];
+
+static PKCS1_SHA224: &[SigVector] = &[SigVector {
+    sk: RSA2048_SK,
+    pk: RSA2048_PK,
+    msg: "b70a686859a6754372891fdcad76180f1f16c12e94927780f7c2aadb",
+    ctx: "",
+    rnd: "",
+    sig: "9f187ffbb7af2c57dab637aca92a2c8a8b923f9396db88e2746e3ec04c8c17c6\
+          828e45aed8aeb880beb2e4fbbf6f194bde15bfa970d0014ce541dc493dd2bf50\
+          cd05016752737bd90c22271208fd16b92c41b9a3d90c3f2905d573bb4e16b081\
+          7b8152f23bcb9166e194b6590a6d7cc8ab9e265e250d5c6cebfdb3867880f332\
+          1412011a418a56de57814c546dd18b23cb4ee8f4d9b3085562236c0c1bc00e05\
+          812721aa26b09d54c3e840aeb8e0b3725e6eeb7c4fe5fcc07fe284d61c15202a\
+          aec8ab27c9d946033644a4bde52e0c27c3f41aae9981b3544fed7eda658ec354\
+          4c10df5793635d63eadd1251f878b123724c7d638ad1e2ce21d15a91ee20b178",
+}];
+
+static PKCS1_SHA256: &[SigVector] = &[SigVector {
+    sk: RSA2048_SK,
+    pk: RSA2048_PK,
+    msg: "57a1c28fc1ad37420e4e9b77b5b47727746413b6b07781fdbc08423bc728048e",
+    ctx: "",
+    rnd: "",
+    sig: "085c4a6df56a8446584b2da27622234d1cecacc840e8242d8fd93f2358b430b5\
+          31d173ddd09d895a6f6e3a4e7dc4f87e3c8761891c41aea2270c946f4f64ca72\
+          c2ffea4fa8c39b78f15c21c31cc80b8b7991b92d32cfc124e1f042c1cc0b7fa1\
+          e3dc33b3deb11e18995baa5eeef1785abefe4767c4823ace32e7ca71c5eeaa75\
+          e6c30e4e1526a71ecd41e87629376d0fd26ae6e89679bad033c97bdcefa2501d\
+          bb50c8b7c07ac2d2b147320966cd250e677fa8e269455fb985fc1f819439eefa\
+          c92310b527579a429392c4cabaa38e6474b6d8e6fe6ee7228345556127190c79\
+          ca8192befce6fada86d36f8344e7f2dd163a80274ae4ff42f3de18df475a5b75",
+}];
+
+static PKCS1_SHA384: &[SigVector] = &[SigVector {
+    sk: RSA2048_SK,
+    pk: RSA2048_PK,
+    msg: "31d14d44c485feb572e2e59c09c463d310ad9882fa4502d1b2b8356a440c1f6e\
+          91ed34854c13de48dcfc7c6d33d1b4b4",
+    ctx: "",
+    rnd: "",
+    sig: "24ef998a3799993c21b6fc8c31803792c865f9e3f1b0ac6b82421ac5c8eed3c6\
+          a936527ab81526b62a7c223a8b0a811f59cc148181ec36ae0e238482d301b34b\
+          3ffdbb6c63b1c53a8b737c4a5edcb14d0ecb2b91fd0da327cb8edddcc00a82c7\
+          ddaf0cc2192f0d6146bf452eea3e396e65cd97f56e5bffe79c4462dc49e39a74\
+          8f34ad44387541e4bcf517a88e94f5f92f3d8291f95832a577c80cbe11eca7a6\
+          2bf006920095dcbe69c82e37e58a7dda9132e8e64e6b60333a6c00fd74965085\
+          5174e431e781c7bdfeb97c61ca4ef5d28da1ea08d134d377332e87dfce0daf54\
+          c4c96812466213aa1faf80aa8034a7a31f6de71c937744791fe9f72d30978a79",
+}];
+
+static PKCS1_SHA512: &[SigVector] = &[SigVector {
+    sk: RSA2048_SK,
+    pk: RSA2048_PK,
+    msg: "43b0211765b85d1d56876e69d9379e1b6bf94592cb9007af9c9c16387c37a81e\
+          ab39f0dff15a7a6b3d25d8318b81443a0aeae37dce8497e5087bcc4bf16cb0a9",
+    ctx: "",
+    rnd: "",
+    sig: "03d3e6f20c09e02d8974c1511bd4b18570b7b2826c998fd30861e9895addf934\
+          e15c930b3d1d06d327b09d3ca24667a1c3d3148af08bc2419bb4490c5e99c68c\
+          ac6fa175d5249e35fc6b2ff429555cf5255876118c447626c637f3ffd53c3c33\
+          775b9a4cb4741ba409561cf1894dd6b7964332dfadc959f865b90666336fb4af\
+          d5704d587c6463c834fe04554891c157ff63eaa36b0dcf3e95e400012e3c5d6e\
+          78d660210a53c746808eda0be66ade63840daf3b6ce6f645fb7a74c2430c079f\
+          e9142943794a44d1c4d6c16bd34bff2bd1637eef58a8af3e187d6e654887f5ee\
+          b522a1d6febffcccd85d516bb01b4c569b709f797d8e45ecb16006706ff73cfd",
+}];
+
+static PKCS1_SHA3_256: &[SigVector] = &[SigVector {
+    sk: RSA2048_SK,
+    pk: RSA2048_PK,
+    msg: "6c0198ef24a433fb6c9dfe2ae3ba5d74938616478ba2d1e836051321e6da578d",
+    ctx: "",
+    rnd: "",
+    sig: "34f769e4a017407a4238887c1ea87b6d522f22acc6c23cf77d604b1f0109fcc0\
+          c49f2f50a092bc27528753c959bebe906ed8315a8f23c639a29468428a0df162\
+          4a406905aab668aba7371a1619d48d0f48080d3dda1c7cc5abdccce409591c71\
+          f893eae9e722d3bdc5d5e35da91f4f8bd1aecaf76546c2f475bfe959de6af671\
+          f4032a788c7dd0743167fd773db09bf8ebc8a8e0a6a8bd1f51c7d5f14238d315\
+          14971156f3e22adc6d39921a9c7a34d53641a5f58b2d46f856d48d24be1cbb6f\
+          9b4c837b352736547128e719d16e3adeb86073551ad285e80a1490562608d1ec\
+          3d888d2018507fe594de32bed08714220bfb2014747d9d60c10a16ebaf9179bd",
+}];
+
+static PKCS1_SHA3_384: &[SigVector] = &[SigVector {
+    sk: RSA2048_SK,
+    pk: RSA2048_PK,
+    msg: "9c2557f3e97c57a69d119346795fdf2f26054217cb5186233c341fae7fbbcbf9\
+          9038e0db4eb870222eab7b0cca367cc3",
+    ctx: "",
+    rnd: "",
+    sig: "38e116adfa120f60dcae643df326f5cdb94a490f8bcea9dc2974768956f6dad0\
+          3d736c55f6972ad1321e89a522e27238281e3a355aaa6eefebcf953a7d98a283\
+          82ddd1c38809bf77c4bf891ec74e91f6da5e99225a5c24908cf396e1f985e7d7\
+          cdef85633a486af0750d0356dc67c5957be2c6bcaefa73175a604c477ca6b173\
+          dde80478f2a8ac3df2b9be936311e2af82c26cce146491598dfbae3529f29915\
+          3b5c724e7f57907a2898f7013f60b77bacf2737019e012f83cb014c33e6d2364\
+          4e78f18eb84b97894aad0d3bbebdbc11485ffcd9cde75c97563e11eb94720a23\
+          f3d126b5d72bab76357da2b63bcc1b0aa54f17305bbf82011b1cae4535c9696e",
+}];
+
+static PKCS1_SHA3_512: &[SigVector] = &[SigVector {
+    sk: RSA2048_SK,
+    pk: RSA2048_PK,
+    msg: "c8eddd7e2901ed61d652ba6d3c42c13616291c48967a761bcd27e7be04dbbdf3\
+          bdbddd07ca1347e2d5c2df1a616478cfd427c25cd6ad0c75120ffb9a35b56356",
+    ctx: "",
+    rnd: "",
+    sig: "a93b7f7229faf25b9453809848310a5c2b710b2ffd7a7c27a206ba035890f257\
+          0e98c8d8cdfee229588d876f686f2f4d68c04480099127c2e0b69a10a9669be0\
+          419b1bad0031153791261332e5526f00d6a3bb5dc31a4b691a3fee9720828ba9\
+          a9d4c53bbe4db684d7258a8593bc8157d23a82166a4d07035b62f8aaade626a7\
+          13d497588b7395c8b66d15a8d0da1e3d0c124719c58b5fd7c982993fff2b76dd\
+          4795093a96ba53be7aa22b53fc8f7a9fbe131ae50e1cc2f5740c2c207f8a8157\
+          1815c466e4076de67ed59a898a7f171ea1c5f7cc1863172f8163a5fab6ce230a\
+          fc6d30860d51af246b4af77bee58bb82a7ec9dffa547fd42c9638969da933d2e",
+}];
+
 /// Raw public-key encryption vectors.
 pub(crate) fn ak_kat(name: &str) -> Option<&'static [AkVector]> {
     Some(match name {
         "rsa" => RSA_KAT,
+        "pkcs1pad(rsa)" => PKCS1PAD_KAT,
+        _ => return None,
+    })
+}
+
+/// Signature vectors.
+pub(crate) fn sig_kat(name: &str) -> Option<&'static [SigVector]> {
+    Some(match name {
+        "pkcs1(rsa,none)" => PKCS1_NONE,
+        "pkcs1(rsa,md5)" => PKCS1_MD5,
+        "pkcs1(rsa,sha1)" => PKCS1_SHA1,
+        "pkcs1(rsa,rmd160)" => PKCS1_RMD160,
+        "pkcs1(rsa,sha224)" => PKCS1_SHA224,
+        "pkcs1(rsa,sha256)" => PKCS1_SHA256,
+        "pkcs1(rsa,sha384)" => PKCS1_SHA384,
+        "pkcs1(rsa,sha512)" => PKCS1_SHA512,
+        "pkcs1(rsa,sha3-256)" => PKCS1_SHA3_256,
+        "pkcs1(rsa,sha3-384)" => PKCS1_SHA3_384,
+        "pkcs1(rsa,sha3-512)" => PKCS1_SHA3_512,
         _ => return None,
     })
 }
