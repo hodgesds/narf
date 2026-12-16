@@ -27,7 +27,12 @@ narf-bus          = { path = "../../bus" }
 narf-firmware-fdt = { path = "../../firmware/fdt" }
 
 [features]
-kernel-test = []
+# The ACPI GPIO-event smokes parse fixtures into the real AML namespace
+# behind `narf_aml::__test_namespace_scope`, which lives behind
+# `narf-aml/kernel-test` (backlight/platform idiom). Without the forward,
+# an isolated gpio kernel-test build fails E0425; feature unification
+# with other crates masked it in full-image builds.
+kernel-test = ["narf-aml/kernel-test"]
 
 [lints]
 workspace = true
