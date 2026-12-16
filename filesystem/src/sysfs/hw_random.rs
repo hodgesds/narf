@@ -19,8 +19,9 @@
 //! - `rng_selected` (0444): `1` when the user chose the current
 //!   source (or `none`), else `0`.
 //! - `rng_quality` (0644): the current source's quality, `ENODEV` with
-//!   none. Writing a number (`kstrtou16` base 0, at most 1024) sets it
-//!   and re-runs the automatic choice, clearing `rng_selected`.
+//!   none. Writing a number (`kstrtou16` base 0, at most 1024, the write
+//!   at least two bytes) sets it and re-runs the automatic choice,
+//!   clearing `rng_selected`.
 
 use alloc::format;
 use alloc::string::{String, ToString};
@@ -87,8 +88,13 @@ fn quality() -> Result<String, FsError> {
         .map_err(fs_error)
 }
 
-/// `rng_quality_store`.
+/// `rng_quality_store`: a write shorter than two bytes is `EINVAL`
+/// before anything is parsed, then a bad number or one above 1024, and
+/// only then `ENODEV` without a current source.
 fn store_quality(buf: &[u8]) -> Result<(), FsError> {
+    if buf.len() < 2 {
+        return Err(FsError::InvalidData);
+    }
     let q = hwrng::parse_quality(buf).map_err(fs_error)?;
     hwrng::store_quality(q).map_err(fs_error)
 }
