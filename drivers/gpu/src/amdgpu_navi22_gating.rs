@@ -422,6 +422,9 @@ pub enum State {
 pub(crate) trait Io {
     fn read(&mut self, reg: Reg) -> u32;
     fn write(&mut self, reg: Reg, value: u32);
+    /// `reg` read all ones where that value cannot be register data: the
+    /// sequence is about to fail with [`Error::DeviceGone`].
+    fn lost(&mut self, _reg: Reg) {}
 }
 #[derive(Debug)]
 struct Mmio {
@@ -454,25 +457,24 @@ impl Mmio {
 }
 impl Io for Mmio {
     fn read(&mut self, reg: Reg) -> u32 {
-        let offset = self.at(reg);
         // SAFETY: every bank was bounded through the highest register this
         // module names on it at construction; every caller passes a constant.
-        let value = unsafe { self.regs.read32(offset) };
-        if value == u32::MAX {
-            use core::fmt::Write;
-            let _ = writeln!(
-                narf_console::Writer,
-                "amdgpu: navi22 gating {reg:?} BAR5+{offset:#x} returned all ones after {} register writes",
-                self.writes
-            );
-        }
-        value
+        unsafe { self.regs.read32(self.at(reg)) }
     }
     fn write(&mut self, reg: Reg, value: u32) {
         self.writes = self.writes.saturating_add(1);
         // SAFETY: same bounds; the owner's contract excludes other writers of
         // these clock-gating registers.
         unsafe { self.regs.write32(self.at(reg), value) }
+    }
+    fn lost(&mut self, reg: Reg) {
+        use core::fmt::Write;
+        let _ = writeln!(
+            narf_console::Writer,
+            "amdgpu: navi22 gating {reg:?} BAR5+{:#x} returned all ones after {} register writes",
+            self.at(reg),
+            self.writes
+        );
     }
 }
 struct Op<F>(F);
@@ -497,7 +499,10 @@ impl<I: Io> Seq<'_, I> {
                 }
                 Ok(u32::MAX)
             }
-            u32::MAX => Err(Error::DeviceGone),
+            u32::MAX => {
+                self.io.lost(reg);
+                Err(Error::DeviceGone)
+            }
             value => Ok(value),
         }
     }

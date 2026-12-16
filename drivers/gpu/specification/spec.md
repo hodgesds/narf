@@ -12814,11 +12814,13 @@ common→gmc→ih→gfx→sdma, reverse to ungate, GC under RLC safe mode),
 smu_cmn_feature_update_enable_state with running-set and protection checks),
 the initial `DisallowGfxOff`, and UCLK/FCLK hard minimums at the admitted
 floors (`ClockManager::hard_min`). It then starts the GFXOFF controller.
-An all-ones gating read logs its discovery block, BAR5 byte address and the
-number of register writes by that gating owner. Status/control reads fail
-with `DeviceGone`. RLC_CGTT_MGCG_OVERRIDE alone is a full-word RMW operand:
-an all-set value is retained only after a fresh RLC_CNTL read proves the
-RLC F32 is running; a missing or halted RLC still refuses programming.
+Status/control reads that return all ones fail with `DeviceGone`, and only
+such a read logs its discovery block, BAR5 byte address and the number of
+register writes by that gating owner. RLC_CGTT_MGCG_OVERRIDE alone is a
+full-word RMW operand (`gfx_v10_0_update_medium_grain_clock_gating`): every
+override and reserved bit set is a valid value, so an all-set word is register
+data, neither logged nor refused once a fresh RLC_CNTL read proves the RLC F32
+is running; a missing or halted RLC still refuses programming.
 The gating owner remains terminal `Failed`: earlier IP blocks may already be
 programmed, and no successful rollback is implied. Failure returns before
 subsequent SMU feature enables, floor reductions or GFXOFF startup.
