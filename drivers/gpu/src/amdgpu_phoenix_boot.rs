@@ -902,8 +902,11 @@ impl EarlyBoot {
             hw.smu.enable_gfx_imu().await.map_err(Error::Smu)?;
         }
         // smu_hw_init precedes display and GC; retain the same mailbox owner.
-        hw.smu.set_vcn_power(true).await.map_err(Error::Smu)?;
-        hw.smu.set_jpeg_power(true).await.map_err(Error::Smu)?;
+        // smu_dpm_set_vcn_enable/smu_dpm_set_jpeg_enable: VCN/JPEG 4.0.2 have
+        // no engine owner, so `is_vcn_enabled` is false and neither is
+        // powered up; PMFW keeps them power gated.
+        hw.smu.dpm_set_vcn_enable(true).await.map_err(Error::Smu)?;
+        hw.smu.dpm_set_jpeg_enable(true).await.map_err(Error::Smu)?;
         hw.smu.set_gfxoff(false).await.map_err(Error::Smu)?;
         hw.versions = Some(versions);
         self.state = EarlyState::Ready;
