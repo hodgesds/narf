@@ -426,7 +426,9 @@ pub unsafe fn prepare(framebuffer: Option<GenericFb>) -> Result<Option<bool>, Er
 pub async unsafe fn run() -> Result<boot::Report, boot::Error> {
     let mut owner = OWNER.lock().await;
     let boot = owner.as_mut().ok_or(boot::Error::Invalid)?;
-    let mut report = boot.run().await?;
+    // The whole cold-boot sequence polls in a frame of its own: inlined
+    // here, it put this handoff's poll past the 8 KiB frame budget.
+    let mut report = crate::out_of_line::boxed!(boot.run()).await?;
     // amdgpu_device_ip_late_init's clock gating, after GC hw_init.
     boot.set_gfx_clock_gating(true).await;
     // SAFETY: final boot handoff has CPU IRQ/executor initialization and keeps
