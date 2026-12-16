@@ -291,7 +291,11 @@ fn smoke_ccp_aes_lsb_layout_and_scrub() -> TestResult {
     kt_assert_eq!((d.dw[3] >> 18) & 0xff, q.sb_ctx);
     kt_assert!(d.dw[0] & (1 << 3) != 0, "CBC must set INIT");
     // Every command asks for an interrupt (ccp5_perform_*: IOC = 1).
-    kt_assert!(m.executed.iter().all(|d| d.dw[0] & (1 << 2) != 0));
+    // `struct dword0` is soc, ioc, rsvd1, init, eom: IOC is bit 1 and
+    // bit 2 is reserved, left clear.
+    const IOC: u32 = 1 << 1;
+    const RSVD1: u32 = 1 << 2;
+    kt_assert!(m.executed.iter().all(|d| d.dw[0] & (IOC | RSVD1) == IOC));
     TestResult::Pass
 }
 kernel_test_in!("drivers/crypto", smoke_ccp_aes_lsb_layout_and_scrub);

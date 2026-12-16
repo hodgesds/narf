@@ -503,8 +503,17 @@ fn ensure_generic() {
 }
 
 /// The tested generic implementation of `name`, if any.
+///
+/// The generic set registers no `hmac(<hash>)`: it is a template, and
+/// an instance takes its inner hash's priority, so once a CPU or
+/// offload `<hash>` outranks the generic one no generic-priority
+/// instance ever exists. For that name the reference is the template
+/// over the generic `<hash>`, built here and not registered, as
+/// Linux's testmgr compares an `hmac(...)` driver with
+/// `hmac-<hash>-lib` / `hmac(<hash>-lib)` (its `generic_driver`).
 fn generic_of(name: &str, kind: Kind) -> Option<Arc<Entry>> {
-    ALGS.lock()
+    let found = ALGS
+        .lock()
         .iter()
         .find(|e| {
             e.info.name == name
@@ -512,7 +521,37 @@ fn generic_of(name: &str, kind: Kind) -> Option<Arc<Entry>> {
                 && e.info.priority == PRIORITY_GENERIC
                 && e.state == TestState::Passed
         })
-        .cloned()
+        .cloned();
+    if found.is_some() || kind != Kind::Hash {
+        return found;
+    }
+    let inner = name.strip_prefix("hmac(")?.strip_suffix(')')?;
+    let base = generic_of(inner, Kind::Hash)?;
+    // `lookup` refuses the template over a keyed hash too.
+    if !base.info.key_sizes.is_empty() {
+        return None;
+    }
+    let Imp::Hash(h) = &base.imp else {
+        return None;
+    };
+    Some(Arc::new(Entry {
+        info: AlgInfo {
+            name: String::from(name),
+            driver: format!("hmac({})", base.info.driver),
+            priority: PRIORITY_GENERIC,
+            kind: Kind::Hash,
+            block_size: base.info.block_size,
+            out_size: base.info.out_size,
+            iv_size: 0,
+            key_sizes: Vec::new(),
+            offload: false,
+        },
+        imp: Imp::Hash(Arc::new(generic::Hmac {
+            inner: h.clone(),
+            block: base.info.block_size,
+        })),
+        state: TestState::Passed,
+    }))
 }
 
 /// Register an implementation (`crypto_register_alg`): refuses a
@@ -1471,7 +1510,8 @@ alloc_pair!(
 /// generic implementation of its algorithm on `iters` pseudorandom
 /// requests ([`testmgr::fuzz`]). `Ok(true)` when every request agreed;
 /// [`CryptoError::NotFound`] when the driver or a generic counterpart
-/// is missing.
+/// is missing. An `hmac(<hash>)` driver is compared with the template
+/// over the generic `<hash>`.
 pub fn fuzz_driver(driver: &str, iters: usize) -> Result<bool, CryptoError> {
     ensure_generic();
     let entry = ALGS

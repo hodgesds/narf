@@ -363,7 +363,9 @@ handles supply fresh kernel entropy for ordinary callers.
   agree with the generic implementation of its algorithm on pseudorandom
   keys, IVs, AAD and lengths (`testmgr::fuzz`, Linux's
   `CONFIG_CRYPTO_SELFTESTS_FULL` comparison). Lengths are drawn to land
-  on the block strides the SIMD loops branch on.
+  on the block strides the SIMD loops branch on. For `hmac(<hash>)`,
+  which the generic set does not register, the reference is the
+  template over the generic `<hash>` (Linux's `hmac-<hash>-lib`).
 - CPU implementations live in `crypto/src/arch/{x86_64,aarch64}` and are
   registered after the generic set, under Linux's driver names
   (`gcm-aes-aesni`, `sha256-ce`, …). Where Linux v7.3 dispatches inside
