@@ -88,6 +88,9 @@ pub(crate) struct Caps {
     pub avx512: bool,
     /// SHA512 extension (CPUID.(7,1):EAX bit 0) with AVX2 usable.
     pub sha512: bool,
+    /// AVX (CPUID.01H:ECX bit 28) with YMM state enabled: the VEX
+    /// 128-bit encodings without AVX2 (Sandy Bridge, Bulldozer).
+    pub avx: bool,
 }
 
 /// Bit layout of [`CAPS`]: bit `i` is the `i`-th field of [`Caps`]
@@ -134,6 +137,7 @@ pub(crate) fn caps() -> Caps {
             gfni: b(11),
             avx512: b(12),
             sha512: b(13),
+            avx: b(14),
         }
     }
     #[cfg(not(target_arch = "x86_64"))]
@@ -206,7 +210,7 @@ fn probe() -> u32 {
     let sha512 = avx2 && bit(eax7_1, 0);
     [
         aes, sha, pclmul, ssse3, sse41, sse42, avx2, bmi2, adx, vaes, vpclmulqdq, gfni, avx512,
-        sha512,
+        sha512, avx,
     ]
     .iter()
     .enumerate()
@@ -227,7 +231,9 @@ pub fn force_portable_for_test(on: bool) {
     FORCE_PORTABLE.store(on, core::sync::atomic::Ordering::Relaxed);
 }
 
-/// Whether [`force_portable_for_test`] is in effect.
+/// Whether [`force_portable_for_test`] is in effect, on every arch.
+/// Scalar fast paths that need no section (the radix-2^64 Poly1305) and
+/// the aarch64 NEON paths honour it too.
 pub(crate) fn portable_forced() -> bool {
     FORCE_PORTABLE.load(core::sync::atomic::Ordering::Relaxed)
 }

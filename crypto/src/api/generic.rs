@@ -82,7 +82,7 @@ struct Sha1;
 
 impl HashImpl for Sha1 {
     fn digest(&self, _key: &[u8], data: Vec<u8>) -> CryptoFuture {
-        ready(Ok(crate::pbkdf2_sha1::sha1(&data).to_vec()))
+        ready(Ok(crate::pbkdf2_sha1::sha1_portable(&data).to_vec()))
     }
 }
 
@@ -1024,7 +1024,7 @@ impl AeadImpl for CcmAes {
 }
 
 /// `rfc7539(chacha20,poly1305)`: 256-bit key, 96-bit nonce, 16-byte
-/// tag (RFC 8439 §2.8), over the in-tree implementation.
+/// tag (RFC 8439 §2.8), over the in-tree implementation's portable path.
 struct ChaChaPoly;
 
 impl AeadImpl for ChaChaPoly {
@@ -1046,7 +1046,7 @@ impl AeadImpl for ChaChaPoly {
             let n: &[u8; 12] = nonce.try_into().map_err(|_| CryptoError::BadIv)?;
             match dir {
                 Dir::Encrypt => {
-                    let tag = crate::aead::chacha20_poly1305_seal(k, n, &aad, &mut data);
+                    let tag = crate::aead::chacha20_poly1305_seal_portable(k, n, &aad, &mut data);
                     data.extend_from_slice(&tag);
                     Ok(data)
                 }
@@ -1057,7 +1057,7 @@ impl AeadImpl for ChaChaPoly {
                         .as_slice()
                         .try_into()
                         .map_err(|_| CryptoError::BadLength)?;
-                    if crate::aead::chacha20_poly1305_open(k, n, &aad, &mut data, tag) {
+                    if crate::aead::chacha20_poly1305_open_portable(k, n, &aad, &mut data, tag) {
                         Ok(data)
                     } else {
                         Err(CryptoError::Auth)
@@ -1315,7 +1315,7 @@ fn info(
 pub fn algorithms() -> Vec<(AlgInfo, Imp)> {
     use core::marker::PhantomData;
     let aes_keys: &[usize] = &[16, 24, 32];
-    vec![
+    let mut v = vec![
         (
             info("md5", "md5-generic", Kind::Hash, 64, 16, 0, &[]),
             Imp::Hash(Arc::new(Md5)),
@@ -1620,7 +1620,10 @@ pub fn algorithms() -> Vec<(AlgInfo, Imp)> {
             ),
             Imp::Aead(Arc::new(ChaChaPoly)),
         ),
-    ]
+    ];
+    // BLAKE2b / BLAKE2s (`crate::blake2`).
+    v.extend(crate::blake2::api::algorithms());
+    v
 }
 
 /// Register the generic set (idempotent: already-registered driver

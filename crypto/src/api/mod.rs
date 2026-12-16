@@ -206,6 +206,9 @@ pub struct AlgInfo {
     /// Accepted key lengths. Empty for an unkeyed hash, for the
     /// asymmetric kinds, whose implementations validate their own key
     /// encodings, and for an AEAD keyed with an encoded blob (`authenc`).
+    /// A hash whose list contains 0 takes an optional key (Linux
+    /// `CRYPTO_ALG_OPTIONAL_KEY`, e.g. `blake2b-*`): without `setkey` it
+    /// digests unkeyed.
     pub key_sizes: Vec<usize>,
     /// Runs on an offload engine (`CRYPTO_ALG_ASYNC`).
     pub offload: bool,
@@ -685,6 +688,7 @@ impl HashTfm {
         let key: &[u8] = match (&self.key, hash_keyed(&self.entry.info)) {
             (Some(k), _) => k,
             (None, false) => &[],
+            (None, true) if self.entry.info.key_sizes.contains(&0) => &[],
             (None, true) => return ready(Err(CryptoError::NoKey)),
         };
         match &self.entry.imp {

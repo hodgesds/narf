@@ -32,18 +32,18 @@ X10	x86	lib/crypto/x86/ghash-pclmul.S	GHASH PCLMULQDQ	missing	-	L1
 X11	x86	lib/crypto/x86/polyval-pclmul-avx.S	POLYVAL	missing	-	L1	
 X12	x86	crypto/hctr2.c	hctr2(aes)	missing	-	L1	fscrypt filenames
 X13	x86	crypto/essiv.c	essiv(cbc(aes),sha256)	missing	-	L1	dm-crypt/fscrypt
-X14	x86	lib/crypto/x86/sha1-*.S	SHA-1 NI / AVX2 / SSSE3	missing	-	wave2-x86hash	
-X15	x86	lib/crypto/x86/sha256-ni-asm.S	SHA-256 NI	partial	crypto/src/sha256.rs	wave2-x86hash	used by Sha256 and PBKDF2; not registered with the API
-X16	x86	lib/crypto/x86/sha256-avx2-asm.S, -avx-, -ssse3-	SHA-256 AVX2/AVX/SSSE3	missing	-	wave2-x86hash	for CPUs without SHA-NI
-X17	x86	lib/crypto/x86/sha512-avx2-asm.S, -avx-, -ssse3-	SHA-512 AVX2/AVX/SSSE3	missing	-	wave2-x86hash	
-X18	x86	(none in v7.3)	SHA512 instruction extension (CPUID.(7,1):EAX[0])	deferred	-	wave2-x86hash	probed in simd::caps
-X19	x86	lib/crypto/x86/chacha-{ssse3,avx2,avx512vl}-x86_64.S	ChaCha20 SIMD	missing	-	wave2-x86hash	
-X20	x86	lib/crypto/x86/poly1305-x86_64-cryptogams.S	Poly1305 scalar/AVX/AVX2/AVX-512	missing	-	wave2-x86hash	
-X21	x86	lib/crypto/x86/blake2s-core.S	BLAKE2s AVX/AVX-512	missing	-	wave2-x86hash	no generic BLAKE2s/2b either (S02)
-X22	x86	lib/crypto/x86/curve25519.h	Curve25519 ADX/BMI2	missing	-	wave2-x86hash	
-X23	x86	lib/crypto/x86/nh-{sse2,avx2}.S	NH for Adiantum	missing	-	wave2-x86hash	
-X24	x86	lib/crc/x86/	CRC32C SSE4.2	missing	lib/src/crc32c.rs (portable)	wave2-x86hash	btrfs, ext2 journal, SCTP use lib/src/crc32c.rs
-X25	x86	lib/crc/x86/	CRC32 / CRC-T10DIF / CRC64 PCLMULQDQ / VPCLMULQDQ	missing	-	wave2-x86hash	
+X14	x86	lib/crypto/x86/sha1-*.S	SHA-1 NI / AVX2 / SSSE3	have	crypto/src/arch/x86_64/sha1.rs, crypto/src/arch/x86_64/hashes.rs	wave2-x86hash	sha1-{ssse3,avx,avx2,ni} (SHA-NI: SHA1RNDS4/SHA1NEXTE/SHA1MSG1/2); library SHA-1 (pbkdf2_sha1::Sha1) and PBKDF2-HMAC-SHA1 dispatch
+X15	x86	lib/crypto/x86/sha256-ni-asm.S	SHA-256 NI	have	crypto/src/sha256.rs, crypto/src/arch/x86_64/hashes.rs	wave2-x86hash	sha224-ni / sha256-ni registered (PRIORITY_CPU+50); Sha256 and PBKDF2 keep using it
+X16	x86	lib/crypto/x86/sha256-avx2-asm.S, -avx-, -ssse3-	SHA-256 AVX2/AVX/SSSE3	have	crypto/src/arch/x86_64/sha256.rs	wave2-x86hash	sha224/256-{ssse3,avx,avx2}: message schedule (W+K) in vector registers, AVX2 two blocks at once, scalar rounds; library dispatch for CPUs without SHA-NI
+X17	x86	lib/crypto/x86/sha512-avx2-asm.S, -avx-, -ssse3-	SHA-512 AVX2/AVX/SSSE3	have	crypto/src/arch/x86_64/sha512.rs	wave2-x86hash	sha384/512-{ssse3,avx,avx2}, same schedule split; Sha512 library and PBKDF2-HMAC-SHA512 (SSSE3/AVX) dispatch
+X18	x86	(none in v7.3)	SHA512 instruction extension (CPUID.(7,1):EAX[0])	partial	crypto/src/arch/x86_64/sha512.rs	wave2-x86hash	sha384-ni / sha512-ni on VSHA512RNDS2/MSG1/MSG2; not run on hardware (no CPU with it here): enabled only after a first-use comparison with portable, besides the registration self-test
+X19	x86	lib/crypto/x86/chacha-{ssse3,avx2,avx512vl}-x86_64.S	ChaCha20 SIMD	have	crypto/src/arch/x86_64/chacha.rs, crypto/src/arch/x86_64/chapoly.rs	wave2-x86hash	SSSE3 (2 blocks), AVX2 and AVX-512VL (4 blocks); rfc7539-chacha20-poly1305-{ssse3,avx2,avx512vl}; chacha20/xchacha20/xchacha12-* register once the arm64 lane generics merge; chacha20_xor dispatches; AVX-512VL not run on hardware (first-use check)
+X20	x86	lib/crypto/x86/poly1305-x86_64-cryptogams.S	Poly1305 scalar/AVX/AVX2/AVX-512	partial	crypto/src/arch/x86_64/poly1305.rs	wave2-x86hash	radix-2^64 scalar (library Poly1305 default on x86_64) and AVX2 four-way radix 2^26; no AVX / AVX-512 variants
+X21	x86	lib/crypto/x86/blake2s-core.S	BLAKE2s AVX/AVX-512	have	crypto/src/arch/x86_64/blake2s.rs	wave2-x86hash	SSSE3 and AVX-512VL, the variants Linux has; blake2s-*-{ssse3,avx512} and the library; AVX-512VL not run on hardware (first-use check)
+X22	x86	lib/crypto/x86/curve25519.h	Curve25519 ADX/BMI2	have	crypto/src/arch/x86_64/curve25519.rs	wave2-x86hash	x25519_raw takes a 4x64-bit-limb ladder (mulx + adcx/adox) when BMI2 and ADX are present, like curve25519_use_bmi2_adx; kpp driver curve25519-x86 (Linux's former name); curve25519-generic stays portable
+X23	x86	lib/crypto/x86/nh-{sse2,avx2}.S	NH for Adiantum	have	crypto/src/arch/x86_64/nh.rs	wave2-x86hash	NH SSE2/AVX2; nhpoly1305-{sse2,avx2} with the pre-v6.18 shash semantics, registered once the generic nhpoly1305 merges
+X24	x86	lib/crc/x86/	CRC32C SSE4.2	have	lib/src/crc32c.rs, lib/src/crc32c_x86.rs	wave2-x86hash	SSE4.2 crc32: single stream below 504 bytes, three interleaved streams (table-driven combine, GP registers only) above; crc32c-intel driver; btrfs, ext2/ext4, SCTP use it
+X25	x86	lib/crc/x86/	CRC32 / CRC-T10DIF / CRC64 PCLMULQDQ / VPCLMULQDQ	partial	crypto/src/arch/x86_64/crc.rs	wave2-x86hash	CRC-32 and CRC-32C PCLMULQDQ (xmm) and VPCLMULQDQ (ymm) folding: crc32-{pclmul,vpclmul}, crc32c-{pclmul,vpclmul}; no zmm variant; CRC-T10DIF and CRC64 not added (no users, no v7.3 shash)
 X26	x86	arch/x86/crypto/aegis128-aesni-*	AEGIS-128 AES-NI	deferred	-	-	no NARF consumer
 X27	x86	arch/x86/crypto/{aria,camellia,sm4,serpent,twofish,cast5,cast6,blowfish}*	legacy and regional ciphers	out-of-scope	-	-	decided 2026-12-15
 X28	x86	(none)	ML-KEM / ML-DSA NTT AVX2	have	crypto/src/arch/x86_64/mlkem_avx2.rs, crypto/src/arch/x86_64/mldsa_avx2.rs, crypto/src/arch/pq.rs	wave2-pqsimd	beyond Linux; NTT, inverse NTT, basemul / pointwise behind each scheme's boundary, outputs bit-identical to portable; first-use (ML-KEM) or registration (ML-DSA) self-test; host tests + crypto/pq kernel tests
@@ -108,7 +108,7 @@ P08	pq	(none)	X25519MLKEM768 and X-Wing hybrids	missing	crypto/src/pq.rs HybridM
 P09	pq	(none)	SLH-DSA (12 sets)	missing	crypto/src/pq.rs (marker)	L4	
 P10	pq	(none)	SecureRing hybrid handshake	missing	crypto/src/lib.rs secure_ring (placeholder)	wave3-pq	
 S01	generic	crypto/des_generic.c, lib/crypto/des.c	des3_ede	have	crypto/src/des.rs, crypto/src/api/generic.rs	-	ecb/cbc(des3_ede) generic with testmgr vectors; table-driven, not constant-time (legacy use only)
-S02	generic	lib/crypto/blake2s.c, blake2b.c	BLAKE2s / BLAKE2b	missing	-	wave2-x86hash	
+S02	generic	lib/crypto/blake2s.c, blake2b.c	BLAKE2s / BLAKE2b	have	crypto/src/blake2.rs	wave2-x86hash	RFC 7693 library (blake2s/blake2b, streaming types); blake2b-{160,256,384,512}-generic and blake2s-{128,160,224,256}-generic with vectors; optional key via key_sizes containing 0
 S03	generic	crypto/chacha.c	chacha20 / xchacha20 / xchacha12 skciphers	missing	crypto/src/chacha20.rs (library)	L2	
 S04	generic	crypto/adiantum.c, crypto/nhpoly1305.c	adiantum, nhpoly1305	missing	-	L2	
 S05	generic	crypto/crc32c.c, crypto/crc32.c	crc32c / crc32 shash	missing	lib/src/crc32c.rs (library)	L2	

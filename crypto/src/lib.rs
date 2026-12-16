@@ -53,6 +53,7 @@ pub mod aes_siv;
 mod aes_xts_ni;
 pub mod bip;
 pub mod bip_cmac;
+pub mod blake2;
 pub mod chacha20;
 pub mod cmac_aes128;
 pub mod cmac_aes256;
@@ -594,6 +595,19 @@ pub fn aes_xts_256_decrypt_with_sector_size(
 }
 
 // ── BLAKE3 (un-gated content hash) ───────────────────────────────────
+
+/// `data` as whole `N`-byte blocks and the bytes after them:
+/// `<[u8]>::as_chunks`, which is newer than the workspace MSRV (1.85).
+pub(crate) fn as_blocks<const N: usize>(data: &[u8]) -> (&[[u8; N]], &[u8]) {
+    const { assert!(N > 0) };
+    let n = data.len() / N;
+    let (head, rest) = data.split_at(n * N);
+    // SAFETY: `[u8; N]` is `N` bytes with alignment 1, so the `n * N`
+    // initialized bytes of `head` are exactly `n` of them, borrowed for
+    // the same lifetime.
+    let blocks = unsafe { core::slice::from_raw_parts(head.as_ptr().cast::<[u8; N]>(), n) };
+    (blocks, rest)
+}
 
 /// BLAKE3 over a single message, returning the 32-byte default digest.
 /// Un-gated per spec — content hashes name reproducible build artefacts

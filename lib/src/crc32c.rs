@@ -37,10 +37,12 @@
 //! no XMM/YMM/ZMM or NEON state, no MXCSR, no `#NM` under CR0.TS.
 //! They are therefore safe in any kernel context, including early
 //! boot and interrupt context, with no section and no interrupt
-//! masking. PCLMULQDQ folding (x86) and VPCLMULQDQ (VEX/EVEX) are
-//! *not* used: the former would need the guarded section (which
-//! lives in `crypto`, above this crate) and the latter cannot run
-//! under the current guard at all. Both are tracked as follow-ups.
+//! masking. On x86, buffers of 504 bytes and more run three
+//! interleaved `crc32` streams joined by table-driven shifts
+//! (`crc32c_x86.rs`), still general-purpose registers only.
+//! PCLMULQDQ / VPCLMULQDQ folding needs a SIMD section, which lives in
+//! `crypto` above this crate: the crypto API's `crc32c-pclmul` /
+//! `crc32c-vpclmul` drivers fold there.
 //!
 //! Feature detection: x86 CPUID.01H:ECX bit 20 (SSE4.2); aarch64
 //! `ID_AA64ISAR0_EL1` CRC32 field (bits 19:16) >= 1 (FEAT_CRC32).
@@ -51,6 +53,11 @@
 //! the booted CPU selects.
 
 use core::sync::atomic::{AtomicU8, Ordering};
+
+/// Three interleaved `crc32` streams for long buffers (x86 SSE4.2).
+#[cfg(target_arch = "x86_64")]
+#[path = "crc32c_x86.rs"]
+mod x86;
 
 /// Reflected Castagnoli polynomial (0x1EDC6F41 bit-reversed).
 const POLY: u32 = 0x82F6_3B78;
@@ -188,6 +195,8 @@ fn probe_hw() -> bool {
 /// The caller must have probed CPUID.01H:ECX bit 20 (SSE4.2).
 #[cfg(target_arch = "x86_64")]
 unsafe fn crc32c_hw(seed: u32, data: &[u8]) -> u32 {
+    // SAFETY: SSE4.2 probed by the caller, as `three_way` requires.
+    let (seed, data) = unsafe { x86::three_way(seed, data) };
     let mut crc = u64::from(seed);
     let mut words = data.chunks_exact(8);
     for word in &mut words {
