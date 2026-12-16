@@ -13280,7 +13280,8 @@ GFXHUB fault status only when GC raised a fault, as
 and kernel SDMA staging hold a `Reference`. VCN and JPEG starts after boot
 (`begin_use` from the idle gate) program the tiling from the boot sample of
 GB_ADDR_CONFIG (`adev->gfx.config.gb_addr_config`, as `vcn_v3_0_start` and
-`jpeg_v3_0_start`), never a live GC read.
+`jpeg_v3_0_start`), never a live GC read. A display turned off sends PMFW
+NumOfDisplays(0) like DC's zero-stream commit (Navi 22 DCN30 clocks).
 
 ### Navi 22 VCN 3.0 and JPEG 3.0
 
@@ -13863,7 +13864,18 @@ carries a grant into a new owner before its modeset); without it UCLK stays at
 the top level, as before memory DPM was opted into. `update_clocks(clocks,
 streams, safe_to_lower)` is the runtime pass for a plane update
 (`prepare_bandwidth` / `optimize_bandwidth`); DISPCLK and DPPCLK stay
-modeset-only. DCN30's bounding box uses DCFCLK as its fabric clock; separate
+modeset-only. `display_off()` is DC's commit of a zero-stream context (a
+CRTC turned off; `amdgpu_dm_commit_zero_streams` before a reset): both
+passes with `display_count` 0 over the running context's clocks, so the only
+message is NumOfDisplays(0) from the `safe_to_lower` pass ("pplib is notified
+if disp_num changed"); floors and p-state support stay, a later memory DPM
+grant re-applies the dark context with no display, and the next modeset's
+first pass reports its streams again. It is a no-op before the first
+modeset. `Pipeline::disable` and `Group::disable` run it
+(`modeset::zero_streams`) after a completed teardown, once every OTG is off;
+a refusal is logged and the teardown stands, as DC only logs DAL failures.
+Before this, PMFW still counted the stopped stream while the display was
+dark. DCN30's bounding box uses DCFCLK as its fabric clock; separate
 SOC/FCLK floors and the unused DF C-state message are not sent. Refused display-count/deep-sleep notifications are logged
 without aborting the modeset, as with Linux's void notification wrappers;
 transport errors and rejected, inadequate or out-of-range required floors

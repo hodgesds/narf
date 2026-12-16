@@ -586,6 +586,58 @@ kernel_test_in!(
     navi22_dal_joint_preparation_reports_stream_count
 );
 
+/// A display turned off is a DC commit of a zero-stream context: its
+/// `prepare_bandwidth` (`safe_to_lower` false) sends nothing, its
+/// `optimize_bandwidth` sends NumOfDisplays(0) and keeps every floor (the
+/// copied context's clocks). The memory DPM grant re-applies the dark
+/// context with no display, and the next modeset reports its stream
+/// before any floor. Nothing is sent before the first modeset, and a
+/// failed owner refuses.
+fn navi22_dal_display_off_reports_zero_displays() -> TestResult {
+    let mut e = engine();
+    let l = run(e.start(core::future::ready(Ok(())))).unwrap();
+    let p = l.plan(148_500, 148_500).unwrap();
+    e.io.commands.clear();
+    if run(e.display_off()) != Ok(()) || !e.io.commands.is_empty() || e.state != State::Ready {
+        return TestResult::Fail("display off before a modeset reached PMFW");
+    }
+    e.memory_dpm = true;
+    run(e.prepare(p, dc(), &mut Sink::new())).unwrap();
+    let lit = e.clks;
+    e.io.commands.clear();
+    if run(e.display_off()) != Ok(())
+        || e.io.commands != [(DISPLAYS, 0)]
+        || e.clks != lit
+        || e.state != State::Configured
+        || e.uclk_floor_mhz() != Ok(100)
+    {
+        return TestResult::Fail("zero-stream commit");
+    }
+    e.io.commands.clear();
+    if run(e.memory_dpm(false)) != Ok(1200)
+        || e.io.commands != [(HARD_MIN, 0x204b0)]
+        || run(e.memory_dpm(true)) != Ok(100)
+        || e.io.commands != [(HARD_MIN, 0x204b0), (DISPLAYS, 0), (HARD_MIN, 0x20064)]
+    {
+        return TestResult::Fail("memory DPM grant on the dark context");
+    }
+    e.io.commands.clear();
+    run(e.prepare(p, dc(), &mut Sink::new())).unwrap();
+    if e.io.commands.first() != Some(&(DISPLAYS, 1)) {
+        return TestResult::Fail("relight did not report its stream first");
+    }
+    e.state = State::Failed;
+    e.io.commands.clear();
+    if run(e.display_off()) != Err(Error::Busy) || !e.io.commands.is_empty() {
+        return TestResult::Fail("failed owner sent NumOfDisplays");
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "drivers/gpu/dcn30-clk",
+    navi22_dal_display_off_reports_zero_displays
+);
+
 fn navi22_dal_runtime_operations_retain_cancelled_transactions() -> TestResult {
     for state in [State::Ready, State::Configured] {
         for floor in [false, true] {
