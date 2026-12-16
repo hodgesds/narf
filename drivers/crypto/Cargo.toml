@@ -21,13 +21,14 @@ narf-memory       = { path = "../../memory" }
 narf-kernel-test  = { path = "../../verification/kernel-test" }
 narf-capabilities = { path = "../../capabilities" }
 narf-io           = { path = "../../io" }
+narf-arch         = { path = "../../arch" }
 narf-crypto       = { path = "../../crypto" }
 narf-drivers-dma  = { path = "../dma" }
 # The CCP register model's SHA engine (kernel tests only).
 sha2              = { version = "0.10", default-features = false, features = ["compress"], optional = true }
 
 [features]
-kernel-test = ["dep:sha2"]
+kernel-test = ["dep:sha2", "narf-arch/kernel-test"]
 
 [lints]
 workspace = true

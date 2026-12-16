@@ -13,6 +13,8 @@
 //!   `ccp-dmaengine`).
 //! - `bcm2711_rng200`: the BCM2711 (Pi 4) iProc RNG200
 //!   hardware RNG, an hwrng source (`iproc-rng200`).
+//! - `smccc_trng` (aarch64): the Arm SMCCC TRNG firmware interface,
+//!   an hwrng source (`smccc_trng`) when the firmware has one.
 
 #![no_std]
 #![forbid(unsafe_op_in_unsafe_fn)]
@@ -27,6 +29,8 @@ pub mod ccp;
 pub mod ccp_model;
 #[cfg(feature = "kernel-test")]
 mod ccp_tests;
+#[cfg(target_arch = "aarch64")]
+pub mod smccc_trng;
 
 /// Register this crate's Stage::Subsys initcalls. Frame calls
 /// this next to the watchdog crate; the RNG200 DT match binds at
@@ -40,6 +44,13 @@ pub fn register_initcalls() {
     });
     narf_init::register(Stage::Subsys, "amd-ccp", || {
         ccp::register_pci_driver();
+        InitResult::Ok
+    });
+    // Arm SMCCC TRNG (DEN0098): firmware discovery after PSCI has
+    // negotiated the conduit; absent firmware leaves it unregistered.
+    #[cfg(target_arch = "aarch64")]
+    narf_init::register(Stage::Device, "smccc-trng", || {
+        let _ = smccc_trng::probe();
         InitResult::Ok
     });
 }
