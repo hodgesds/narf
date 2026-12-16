@@ -366,7 +366,7 @@ fn boot_root_mapping() -> Result<(), &'static str> {
     let raw = EncryptedBlockDevice::from_dm_crypt(
         backing.clone(),
         &[0x35; 64],
-        DmCryptParams {
+        narf_block::encrypted::DmCryptParams {
             data_offset_sectors: 320,
             length_sectors: 256,
             iv_offset_sectors: 0,

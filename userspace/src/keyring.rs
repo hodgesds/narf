@@ -178,6 +178,33 @@ pub fn sys_request_key(ctx: &mut dyn TrapContext) {
     }
 }
 
+/// A kernel caller's key lookup (Linux `request_key` from inside the kernel,
+/// then the payload read under the key's semaphore): the payload of the live
+/// key of `ktype` and `desc`, or the positive errno `ENOKEY` (none) /
+/// `EKEYREVOKED` (only a revoked one). dm-crypt's `:<size>:logon:<desc>`
+/// table keys come through here; userspace never reads a `logon` key back.
+pub fn kernel_key_payload(
+    ktype: &str,
+    desc: &str,
+) -> Result<narf_block::dm_crypt::KeyPayload, i32> {
+    use narf_block::dm_crypt::errno::{EKEYREVOKED, ENOKEY};
+    use narf_block::dm_crypt::KeyPayload;
+    with_keys(|m| {
+        let mut revoked = false;
+        for k in m.values() {
+            if k.ktype != ktype || k.description != desc {
+                continue;
+            }
+            if k.revoked {
+                revoked = true;
+                continue;
+            }
+            return Ok(KeyPayload::new(k.payload.clone()));
+        }
+        Err(if revoked { EKEYREVOKED } else { ENOKEY })
+    })
+}
+
 fn find_serial(ktype: &str, desc: &str) -> Option<i32> {
     with_keys(|m| {
         m.values()
