@@ -25,19 +25,14 @@ impl XfrmSock for SocketFile {
             } => {
                 let mut a = [0u8; 16];
                 a[..4].copy_from_slice(&local_addr.to_be_bytes());
-                (
-                    AF_INET as u16,
-                    narf_net::xfrm::uapi::IPPROTO_UDP,
-                    a,
-                    *local_port,
-                )
+                (AF_INET, narf_net::xfrm::uapi::IPPROTO_UDP, a, *local_port)
             }
             SocketState::Inet6Dgram {
                 local_addr,
                 local_port,
                 ..
             } => (
-                AF_INET6 as u16,
+                AF_INET6,
                 narf_net::xfrm::uapi::IPPROTO_UDP,
                 *local_addr,
                 *local_port,
@@ -65,7 +60,7 @@ impl SocketFile {
         narf_net::xfrm::sock::user_policy(
             &self.xfrm_weak(),
             self.net_ns_id(),
-            self.domain as u16,
+            self.domain,
             optname,
             data,
         )

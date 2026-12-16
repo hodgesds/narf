@@ -219,9 +219,9 @@ impl<const N: usize> Field<N> {
         }
         let mask = borrow.wrapping_neg();
         let mut carry = 0u64;
-        for j in 0..N {
-            let v = u128::from(d[j]) + u128::from(self.m[j] & mask) + u128::from(carry);
-            d[j] = v as u64;
+        for (dj, &mj) in d.iter_mut().zip(&self.m) {
+            let v = u128::from(*dj) + u128::from(mj & mask) + u128::from(carry);
+            *dj = v as u64;
             carry = (v >> 64) as u64;
         }
         d
@@ -270,8 +270,8 @@ impl<const N: usize> Field<N> {
     /// `x < m` as all-ones.
     pub fn is_reduced(&self, x: &[u64; N]) -> u64 {
         let mut borrow = 0u64;
-        for j in 0..N {
-            let (d, b1) = x[j].overflowing_sub(self.m[j]);
+        for (&xj, &mj) in x.iter().zip(&self.m) {
+            let (d, b1) = xj.overflowing_sub(mj);
             let (_, b2) = d.overflowing_sub(borrow);
             borrow = u64::from(b1 | b2);
         }

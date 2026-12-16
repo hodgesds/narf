@@ -1114,7 +1114,7 @@ impl CryptFeatures {
         let count = args
             .first()
             .and_then(|count| exact_u32(count))
-            .filter(|&n| n <= MAX_FEATURES && n as usize <= args.len() - 1)
+            .filter(|&n| n <= MAX_FEATURES && (n as usize) < args.len())
             .ok_or(CtrError::inval(FEATURE_COUNT))?;
         for index in 0..count as usize {
             let option = *args

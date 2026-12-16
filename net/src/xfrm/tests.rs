@@ -672,6 +672,11 @@ kernel_test_in!("net/ipsec", smoke_xfrm_interop_vectors);
 
 /// Output then input through the same SA for each algorithm, mode and
 /// family.
+/// One SA suite: protocol, its netlink algorithm attributes, and whether
+/// the suite is required (a missing algorithm fails the test rather than
+/// skipping the suite).
+type Suite = (u8, Vec<(u16, Vec<u8>)>, bool);
+
 fn smoke_xfrm_esp_ah_round_trips() -> TestResult {
     in_ns(5, |ns| {
         let k16: Vec<u8> = (0..16).collect();
@@ -680,7 +685,7 @@ fn smoke_xfrm_esp_ah_round_trips() -> TestResult {
         let k32: Vec<u8> = (0..32).collect();
         let k36: Vec<u8> = (0..36).collect();
         let aead = |n: &str, k: &[u8], icv: u32| alg(n, k, Some(icv));
-        let suites: Vec<(u8, Vec<(u16, Vec<u8>)>, bool)> = alloc::vec![
+        let suites: Vec<Suite> = alloc::vec![
             (
                 IPPROTO_ESP,
                 alloc::vec![(XFRMA_ALG_AEAD, aead("rfc4106(gcm(aes))", &k20, 128))],

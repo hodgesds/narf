@@ -332,7 +332,7 @@ kernel_test_in!("net/ktls", ktls_conf_validation);
 
 /// `/proc/net/tls_stat` shape: 17 `%-32s\t%lu` lines in Linux's order.
 pub(crate) fn ktls_stat_file_shape() -> TestResult {
-    const NS: u64 = 0x6b_746c_73;
+    const NS: u64 = 0x6b74_6c73;
     stats::inc(NS, stats::Stat::TxSw);
     stats::inc(NS, stats::Stat::CurrTxSw);
     stats::dec(NS, stats::Stat::CurrTxSw);

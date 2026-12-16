@@ -168,6 +168,10 @@ pub(crate) fn register_all() -> Vec<String> {
 
 /// The AES engine of the library paths: the Crypto Extensions, else the
 /// bit-sliced NEON cipher.
+///
+/// The Crypto Extensions schedule stays inline so the common path
+/// allocates nothing; only the much larger bit-sliced schedule is boxed.
+#[allow(clippy::large_enum_variant)]
 pub(crate) enum Engine {
     Ce(aes_ce::AesCe),
     Bs(alloc::boxed::Box<neonbs::Bs>),

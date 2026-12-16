@@ -518,11 +518,11 @@ fn teardown(a: &Side, b: &Side) -> R {
 fn smoke_wg_two_namespaces() -> TestResult {
     device::__set_inline_handshakes_for_test(true);
     WIRE.lock().clear();
-    let mut a = match Side::new(0x5747_0001, 0x5747_a, 1, 51820) {
+    let mut a = match Side::new(0x5747_0001, 0x0005_747a, 1, 51820) {
         Ok(s) => s,
         Err(e) => return TestResult::Fail(e),
     };
-    let mut b = match Side::new(0x5747_0002, 0x5747_b, 2, 51821) {
+    let mut b = match Side::new(0x5747_0002, 0x0005_747b, 2, 51821) {
         Ok(s) => s,
         Err(e) => return TestResult::Fail(e),
     };

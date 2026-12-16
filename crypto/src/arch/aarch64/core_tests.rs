@@ -497,11 +497,7 @@ fn arm64_ghash_polyval_match_crates() -> TestResult {
     let mut rng = Rng(0x6ae5_0001);
     for round in 0..40 {
         let h = a16(&rng.bytes(16));
-        let len = if round < LENS.len() {
-            LENS[round]
-        } else {
-            rng.below(700)
-        };
+        let len = LENS.get(round).copied().unwrap_or_else(|| rng.below(700));
         let data = rng.bytes(len);
         let split = rng.below(len + 1);
 
@@ -1263,11 +1259,7 @@ fn arm64_poly1305_neon_matches_portable() -> TestResult {
     let mut rng = Rng(0x9017_0001);
     for round in 0..60 {
         let key: [u8; 32] = core::array::from_fn(|_| rng.next() as u8);
-        let len = if round < LENS.len() {
-            LENS[round]
-        } else {
-            rng.below(3000)
-        };
+        let len = LENS.get(round).copied().unwrap_or_else(|| rng.below(3000));
         let data = rng.bytes(len);
         let split = rng.below(len + 1);
         let fast = {

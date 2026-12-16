@@ -75,6 +75,10 @@ use narf_net::ktls::{
     RecordCipher, Zeroizing,
 };
 
+/// The control messages (`(level, type, data)`) and `msg_flags` bits a
+/// TLS `recvmsg` adds.
+pub(crate) type RecvCmsgs = (Vec<(i32, i32, Vec<u8>)>, u32);
+
 const MSG_DONTWAIT_: u32 = 0x40;
 const MSG_WAITALL_: u32 = 0x100;
 const MSG_EOR_: u32 = 0x80;
@@ -1035,7 +1039,7 @@ impl SocketFile {
 
     /// The control messages and `msg_flags` bits a TLS `recvmsg` adds:
     /// `TLS_GET_RECORD_TYPE` and `MSG_EOR`. `None` when TLS RX is off.
-    pub(crate) fn ktls_recv_cmsgs(&self) -> Option<(Vec<(i32, i32, Vec<u8>)>, u32)> {
+    pub(crate) fn ktls_recv_cmsgs(&self) -> Option<RecvCmsgs> {
         let ctx = self.ktls()?;
         if !ctx.rx_on.load(Ordering::Acquire) {
             return None;
