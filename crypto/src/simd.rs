@@ -105,8 +105,22 @@ static CAPS: AtomicU32 = AtomicU32::new(0);
 const PROBED: u32 = 1 << 31;
 
 /// Test hook: force the portable paths even where the CPU has the
-/// extensions, so both paths can be compared on one machine.
+/// extensions, so both paths can be compared on one machine. Kernel
+/// tests run one at a time, so one flag serves them.
+#[cfg(not(test))]
 static FORCE_PORTABLE: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+
+#[cfg(test)]
+extern crate std;
+
+// Host unit tests run in parallel threads: a shared flag set by one test
+// would turn a vector path off under another test mid-run (an x25519
+// ladder returning `None` between two rounds). Each test thread gets
+// its own.
+#[cfg(test)]
+std::thread_local! {
+    static FORCE_PORTABLE: core::cell::Cell<bool> = const { core::cell::Cell::new(false) };
+}
 
 /// What this CPU offers, probed once. All false where no section can be
 /// entered ([`available`]).
@@ -231,14 +245,20 @@ pub(crate) const fn available() -> bool {
 /// consult [`portable_forced`] instead.
 #[doc(hidden)]
 pub fn force_portable_for_test(on: bool) {
+    #[cfg(not(test))]
     FORCE_PORTABLE.store(on, core::sync::atomic::Ordering::Relaxed);
+    #[cfg(test)]
+    FORCE_PORTABLE.with(|f| f.set(on));
 }
 
 /// Whether [`force_portable_for_test`] is in effect, on every arch.
 /// Scalar fast paths that need no section (the radix-2^64 Poly1305) and
 /// the aarch64 NEON paths honour it too.
 pub(crate) fn portable_forced() -> bool {
-    FORCE_PORTABLE.load(core::sync::atomic::Ordering::Relaxed)
+    #[cfg(not(test))]
+    return FORCE_PORTABLE.load(core::sync::atomic::Ordering::Relaxed);
+    #[cfg(test)]
+    return FORCE_PORTABLE.with(|f| f.get());
 }
 
 /// Sixteen saved XMM registers. 16-byte aligned for `movdqa`.
