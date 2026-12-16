@@ -52,6 +52,13 @@ use alloc::vec::Vec;
 
 pub mod addr;
 pub mod allowedips;
+pub mod cookie;
+#[cfg(any(test, feature = "kernel-test"))]
+mod kat_tests;
+#[cfg(any(test, feature = "kernel-test"))]
+mod kat_vectors;
+pub mod noise;
+mod primitives;
 pub mod ratelimiter;
 pub mod replay;
 #[cfg(any(test, feature = "kernel-test"))]
