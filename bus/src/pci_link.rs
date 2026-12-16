@@ -7,7 +7,8 @@
 //!
 //! Linux: `pci_speed_string` and `pcie_link_speed[]` (`drivers/pci/probe.c`),
 //! `pcie_get_supported_speeds` / `pcie_get_speed_cap` / `pcie_get_width_cap`
-//! (`drivers/pci/pci.c`), the `PCIE_LNKCAP2_SLS2SPEED` decode
+//! and `pcie_bandwidth_available` (`drivers/pci/pci.c`), the
+//! `PCIE_LNKCAP2_SLS2SPEED` / `PCIE_SPEED2MBS_ENC` decodes
 //! (`drivers/pci/pci.h`) and `pci_set_bus_speed` (`drivers/pci/probe.c`).
 
 use crate::device::BusDevice;
@@ -124,6 +125,75 @@ pub const fn sls_to_speed(speeds: u8) -> u8 {
 /// the link attributes (`pcie_dev_attrs_are_visible`).
 pub fn is_pcie(device: &BusDevice) -> bool {
     pci_cfg::pcie_cap(device).is_some()
+}
+
+/// `pcie_get_speed_cap`: the fastest speed of the function's Supported
+/// Link Speeds vector (`PCIE_LNKCAP2_SLS2SPEED(dev->supported_speeds)`),
+/// `PCI_SPEED_UNKNOWN` without a PCIe capability.
+pub fn speed_cap(device: &BusDevice) -> u8 {
+    match (
+        pci_cfg::pcie_read32(device, exp::LNKCAP),
+        pci_cfg::pcie_read32(device, exp::LNKCAP2),
+    ) {
+        (Some(lnkcap), Some(lnkcap2)) => sls_to_speed(supported_speeds(lnkcap, lnkcap2)),
+        _ => PCI_SPEED_UNKNOWN,
+    }
+}
+
+/// `pcie_get_width_cap`: LNKCAP Maximum Link Width, or
+/// `PCIE_LNK_WIDTH_UNKNOWN` when LNKCAP reads 0 (or no PCIe capability).
+pub fn width_cap(device: &BusDevice) -> u8 {
+    match pci_cfg::pcie_read32(device, exp::LNKCAP) {
+        Some(lnkcap) if lnkcap != 0 => ((lnkcap >> 4) & 0x3f) as u8,
+        _ => PCIE_LNK_WIDTH_UNKNOWN,
+    }
+}
+
+/// `PCIE_SPEED2MBS_ENC`: one lane's usable Mb/s after line encoding.
+pub const fn speed_mbps(speed: u8) -> u32 {
+    match speed {
+        PCIE_SPEED_64_0GT => 64000,
+        PCIE_SPEED_32_0GT => 32000 * 128 / 130,
+        PCIE_SPEED_16_0GT => 16000 * 128 / 130,
+        PCIE_SPEED_8_0GT => 8000 * 128 / 130,
+        PCIE_SPEED_5_0GT => 5000 * 8 / 10,
+        PCIE_SPEED_2_5GT => 2500 * 8 / 10,
+        _ => 0,
+    }
+}
+
+/// `pcie_bandwidth_available`'s fold over `(speed, width)` samples from the
+/// device up to the root: a link at or below the narrowest bandwidth seen
+/// so far becomes the answer (`!bw || next_bw <= bw`). `(PCI_SPEED_UNKNOWN,
+/// PCIE_LNK_WIDTH_UNKNOWN)` for an empty chain.
+pub fn narrowest_link(links: impl IntoIterator<Item = (u8, u8)>) -> (u8, u8) {
+    let mut found = (PCI_SPEED_UNKNOWN, PCIE_LNK_WIDTH_UNKNOWN);
+    let mut bw = 0;
+    for (speed, width) in links {
+        let next = u32::from(width) * speed_mbps(speed);
+        if bw == 0 || next <= bw {
+            bw = next;
+            found = (speed, width);
+        }
+    }
+    found
+}
+
+/// `pcie_bandwidth_available(dev, NULL, &speed, &width)`: the negotiated
+/// speed and width (LNKSTA) of the link that limits `device`'s bandwidth,
+/// walking `pci_upstream_bridge` to the root. A function without a PCIe
+/// capability reads LNKSTA as 0, as `pcie_capability_read_word` returns.
+pub fn bandwidth_available(device: &BusDevice) -> (u8, u8) {
+    let mut chain = alloc::vec::Vec::new();
+    let mut next = Some(*device);
+    // A bus number bounds the depth, as in `upstream_bridge_commands`.
+    for _ in 0..256 {
+        let Some(dev) = next else { break };
+        let lnksta = pci_cfg::pcie_read16(&dev, exp::LNKSTA).unwrap_or(0);
+        chain.push((link_speed(u32::from(lnksta)), ((lnksta >> 4) & 0x3f) as u8));
+        next = crate::pci::upstream_bridge(&dev);
+    }
+    narrowest_link(chain)
 }
 
 /// `max_link_speed`: `pci_speed_string(pcie_get_speed_cap(pdev))`.

@@ -1228,6 +1228,13 @@ pub fn pci_events::set_hook(fn(&PciEvent));
 pub fn pci_link::{max_link_speed, current_link_speed}(&BusDevice) -> Option<&'static str>;
 pub fn pci_link::{max_link_width, current_link_width}(&BusDevice) -> Option<u32>;
 pub fn pci_link::bus_speeds(bridge: &BusDevice) -> (u8, u8);
+// pcie_get_speed_cap / pcie_get_width_cap (enum pci_bus_speed, lanes).
+pub fn pci_link::{speed_cap, width_cap}(&BusDevice) -> u8;
+// pcie_bandwidth_available: the limiting link's LNKSTA (speed, width)
+// up to the root; narrowest_link is its fold, speed_mbps PCIE_SPEED2MBS_ENC.
+pub fn pci_link::bandwidth_available(&BusDevice) -> (u8, u8);
+pub fn pci_link::narrowest_link(impl IntoIterator<Item = (u8, u8)>) -> (u8, u8);
+pub const fn pci_link::speed_mbps(speed: u8) -> u32;
 // pci_driver_core: device lock, driver_override, dynamic IDs, bind / unbind.
 pub fn pci_driver_core::device_lock(BusAddr) -> Result<DeviceLockGuard, PciOpError>;
 pub fn pci_driver_core::device_trylock(BusAddr) -> Option<DeviceLockGuard>;
