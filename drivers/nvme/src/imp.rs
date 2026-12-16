@@ -5653,7 +5653,7 @@ fn run_with_replay<T>(
             "nvme: {name}: {what} timed out ({streak} consecutive command timeout(s)); \
              resetting the controller"
         );
-        ctrl = match recover_held(slot, ctrl) {
+        ctrl = match recover_held(slot, ctrl, false) {
             Ok(Some(ctrl)) => ctrl,
             Ok(None) => {
                 let _ = writeln!(
@@ -6231,7 +6231,50 @@ fn sysfs_set_ps_max_latency_us(instance: u32, value: u64) -> bool {
 /// [`remove_controller`].
 fn recover_slot(instance: u32) -> Result<(), NvmeError> {
     let slot = slot_of(instance).ok_or(NvmeError::NotReady)?;
-    recover_held(slot, acquire(slot)?).map(|_| ())
+    recover_held(slot, acquire(slot)?, false).map(|_| ())
+}
+
+/// `NVME_IOCTL_RESET` on `/dev/nvme<C>` (Linux `nvme_dev_ioctl` →
+/// `nvme_reset_ctrl`): reset and re-initialise controller
+/// `instance` even when it is not dead, through the same
+/// identity-gated [`Controller::reset_recover`] path a timeout
+/// recovery takes — a different controller answering after the
+/// reset is treated as removed, never adopted. Synchronous
+/// (Linux queues reset work and returns at once; NARF has no
+/// reset workqueue, and returning before the controller is back
+/// would let the caller race the teardown). Suspended
+/// controllers are refused: resume owns their re-init.
+pub(crate) fn reset_controller_at(instance: u32) -> Result<(), NvmeError> {
+    let slot = slot_of(instance).ok_or(NvmeError::NotReady)?;
+    recover_held(slot, acquire(slot)?, true).map(|_| ())
+}
+
+/// `NVME_IOCTL_RESCAN` on `/dev/nvme<C>` (Linux
+/// `nvme_rescan_ctrl`): re-scan controller `instance`'s
+/// namespaces and re-publish its block devices when the set
+/// changed, the same withdraw + register pair the AER
+/// supervisor runs on a namespace-attribute-changed event.
+/// Synchronous for the same reason as [`reset_controller_at`].
+pub(crate) fn rescan_controller_at(instance: u32) -> Result<(), NvmeError> {
+    let slot = slot_of(instance).ok_or(NvmeError::NotReady)?;
+    let (changed, device) = {
+        let mut ctrl = acquire(slot)?;
+        if slot.removed.load(Ordering::Acquire) {
+            return Err(NvmeError::NotReady);
+        }
+        let changed = ctrl.rescan_namespaces()?;
+        (changed, ctrl.bus_device())
+    };
+    if !changed {
+        return Ok(());
+    }
+    let device = device.ok_or(NvmeError::NotReady)?;
+    let authority = narf_bus::bootstrap_registry_authority();
+    let (_handle, cap) = narf_bus::claim_device_cap(&authority, device.addr)
+        .map_err(|_| NvmeError::ControllerFailed)?;
+    withdraw_controller_publications(instance);
+    register_controller(instance, device, cap);
+    Ok(())
 }
 
 /// [`recover_slot`] under a gate the caller already holds. Returns the
@@ -6247,6 +6290,7 @@ fn recover_slot(instance: u32) -> Result<(), NvmeError> {
 fn recover_held(
     slot: &'static InstalledController,
     mut ctrl: ControllerGuard,
+    force: bool,
 ) -> Result<Option<ControllerGuard>, NvmeError> {
     use core::fmt::Write as _;
     let instance = slot.instance;
@@ -6262,7 +6306,7 @@ fn recover_held(
         // the refusal holds whatever state the teardown left.
         return Err(NvmeError::NotReady);
     }
-    if !ctrl.is_dead() {
+    if !force && !ctrl.is_dead() {
         return Ok(Some(ctrl));
     }
     let device = ctrl.bus_device().ok_or(NvmeError::NotReady)?;
@@ -6271,7 +6315,12 @@ fn recover_held(
         .map_err(|_| NvmeError::ControllerFailed)?;
     let _ = writeln!(
         narf_console::Writer,
-        "nvme: {name}: controller dead (command timeout); resetting in place"
+        "nvme: {name}: {}; resetting in place",
+        if force {
+            "reset requested (NVME_IOCTL_RESET)"
+        } else {
+            "controller dead (command timeout)"
+        }
     );
     let outcome = ctrl.reset_recover(&cap);
     if matches!(outcome, Err(NvmeError::IdentityChanged)) {
