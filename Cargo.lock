@@ -1291,6 +1291,7 @@ dependencies = [
 name = "narf-drivers-audio-hda"
 version = "7.0.0"
 dependencies = [
+ "narf-acpi",
  "narf-aml",
  "narf-bus",
  "narf-capabilities",

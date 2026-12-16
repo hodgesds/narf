@@ -3112,6 +3112,11 @@ pub unsafe extern "C" fn _start_rust(raw: RawBootInfo) -> ! {
                             "  acpi: GPE blocks parsed, {} AML handler(s)",
                             n
                         );
+                        // SAFETY: same RSDP, validated above. Best
+                        // effort: no NHLT simply means no DSP-owned
+                        // links are known, and Intel DSP selection
+                        // (#869) decides on class + PCI id alone.
+                        let _ = unsafe { narf_acpi::parse_nhlt(p) };
                         // SAFETY: same.
                         match unsafe { narf_acpi::parse_pmtt(p) } {
                             Ok(n) => {

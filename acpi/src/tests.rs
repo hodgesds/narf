@@ -1323,11 +1323,11 @@ fn smoke_acpi_nhlt_synthetic_decode() -> TestResult {
     buf.push(5); // instance_id
     buf.extend_from_slice(&0x8086u16.to_le_bytes()); // vendor
     buf.extend_from_slice(&0x1234u16.to_le_bytes()); // device
-    buf.extend_from_slice(&0u16.to_le_bytes()); // revision
-    buf.extend_from_slice(&0u32.to_le_bytes()); // subsystem
-    buf.push(0); // device type
+    buf.extend_from_slice(&0x0002u16.to_le_bytes()); // revision
+    buf.extend_from_slice(&0x17aa_22d5u32.to_le_bytes()); // subsystem
+    buf.push(1); // device type = DMIC
     buf.push(1); // direction = capture
-    buf.push(0); // virtual bus id
+    buf.push(3); // virtual bus id
 
     let n = crate::__test_parse_nhlt_body(&buf);
     if n != 1 {
@@ -1340,7 +1340,11 @@ fn smoke_acpi_nhlt_synthetic_decode() -> TestResult {
         || eps[0].instance_id != 5
         || eps[0].vendor_id != 0x8086
         || eps[0].device_id != 0x1234
+        || eps[0].revision_id != 0x0002
+        || eps[0].subsystem_id != 0x17aa_22d5
+        || eps[0].device_type != 1
         || eps[0].direction != 1
+        || eps[0].virtual_bus_id != 3
     {
         return TestResult::Fail("NHLT endpoint decode mismatch");
     }
