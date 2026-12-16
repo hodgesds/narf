@@ -2461,6 +2461,13 @@ fn rtnl_newlink_create(
     if find_attr(request, 16, 12).is_some() || find_attr(request, 16, 14).is_some() {
         return Err(EOPNOTSUPP);
     }
+    // Creating a device already enslaved (`IFLA_MASTER` on the create
+    // request) is not wired; enslave it after creation instead.
+    if find_attr(request, 16, IFLA_MASTER)
+        .is_some_and(|raw| raw.get(..4).is_some_and(|v| v != [0, 0, 0, 0]))
+    {
+        return Err(EOPNOTSUPP);
+    }
     let Some(ops) = ops else {
         *msg = Some("Unknown device type");
         return Err(EOPNOTSUPP);
@@ -2716,6 +2723,37 @@ fn apply_mutation(
                     .and_then(|ops| ops.changelink)
                     .ok_or(EOPNOTSUPP)?;
                 changelink(&iface_name, Some(data))?;
+            }
+            // `IFLA_MASTER` (`rtnl_setlink` → `netdev_master_upper_dev_link`
+            // through the master's `ndo_add_slave`): enslave to a bond, or
+            // release with index 0 (`nomaster`). Before the flags, so one
+            // request can enslave a down slave and bring it up. A master
+            // that is not a bond is -EOPNOTSUPP, never a silent no-op.
+            if let Some(raw) = find_attr(request, 16, IFLA_MASTER) {
+                if !authority.net_admin {
+                    return Err(EPERM);
+                }
+                let master: [u8; 4] = raw.get(..4).ok_or(EINVAL)?.try_into().unwrap();
+                let master = u32::from_ne_bytes(master);
+                let current = crate::bonding::bond_of_slave(&iface_name);
+                if master == 0 {
+                    if let Some(bond) = current {
+                        crate::bonding::release_slave(&bond, &iface_name)?;
+                    }
+                } else {
+                    let bond =
+                        iface_name_for_index_in(authority.net_ns_id, master).ok_or(ENODEV)?;
+                    if current.as_deref() != Some(bond.as_str()) {
+                        if !crate::bonding::is_bond_master(&bond) {
+                            *msg = Some("master device is not a bond");
+                            return Err(EOPNOTSUPP);
+                        }
+                        let _ = link_ops::take_extack();
+                        crate::bonding::enslave(&bond, &iface_name).inspect_err(|_| {
+                            *msg = link_ops::take_extack();
+                        })?;
+                    }
+                }
             }
             let flags = u32::from_ne_bytes(request[24..28].try_into().map_err(|_| EINVAL)?);
             let change = u32::from_ne_bytes(request[28..32].try_into().map_err(|_| EINVAL)?);
