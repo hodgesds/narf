@@ -2806,9 +2806,11 @@ kernel_abi! {
         narf_bus::module_usb::wait(crate::symbols::current_execution_id().0, dev, urb, timeout_ns)
     }
 
-    /// Publish a `/dev/ttyUSB<N>` node backed by this device and store its
+    /// Publish a serial node backed by this device and store its
     /// port number through `out_port`. `family` names the chip for sysfs
-    /// (0 ch341, 1 ftdi_sio, 2 pl2303, 3 cp210x). `kick` (0 or an `extern
+    /// (0 ch341, 1 ftdi_sio, 2 pl2303, 3 cp210x — `/dev/ttyUSB<N>`; 4
+    /// cdc_acm — `/dev/ttyACM<N>`, termios actuation kernel-side).
+    /// `kick` (0 or an `extern
     /// "C" fn(u64) -> i32`) runs with `cookie` whenever a writer queues bytes.
     ///
     /// # Safety

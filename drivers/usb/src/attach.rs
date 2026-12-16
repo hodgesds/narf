@@ -1982,7 +1982,9 @@ async fn class_cascade(
         }
         // CDC-ACM serial — Comm + Data interface pair (bare or
         // IAD-led composite).
-        if crate::cdc_acm::find_acm_interfaces(&cfg_blob).is_some()
+        // `acm-module-only` hands ACM functions to cdc_acm.ko.
+        if !cfg!(feature = "acm-module-only")
+            && crate::cdc_acm::find_acm_interfaces(&cfg_blob).is_some()
             && crate::cdc_acm::try_bind_cdc_acm_already_addressed(
                 xhci_dev,
                 slot_id,

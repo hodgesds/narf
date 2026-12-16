@@ -194,10 +194,14 @@ pub fn register_initcalls() {
         InitResult::Ok
     });
     narf_init::register(Stage::Subsys, "usb-r8152", || {
+        // With `r8152-module-only` the parts belong to r8152.ko.
+        #[cfg(not(feature = "r8152-module-only"))]
         r8152::register();
         InitResult::Ok
     });
     narf_init::register(Stage::Subsys, "usb-ax88179", || {
+        // With `ax88179-module-only` the part belongs to ax88179.ko.
+        #[cfg(not(feature = "ax88179-module-only"))]
         ax88179::register();
         InitResult::Ok
     });
@@ -346,10 +350,14 @@ pub fn register_initcalls() {
     // AttachOutcome::MassStorage — same retry / hot-plug semantics
     // as keyboard and mouse. Removed cleanly per the no-shims rule.
     narf_init::register(Stage::Subsys, "usb-r8152", || {
+        // With `r8152-module-only` the parts belong to r8152.ko.
+        #[cfg(not(feature = "r8152-module-only"))]
         r8152::register();
         InitResult::Ok
     });
     narf_init::register(Stage::Subsys, "usb-ax88179", || {
+        // With `ax88179-module-only` the part belongs to ax88179.ko.
+        #[cfg(not(feature = "ax88179-module-only"))]
         ax88179::register();
         InitResult::Ok
     });

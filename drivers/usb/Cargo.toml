@@ -46,7 +46,10 @@ narf-filesystem   = { path = "../../filesystem" }
 narf-kernel-test  = { path = "../../verification/kernel-test" }
 narf-ctap2        = { path = "../../ctap2" }
 narf-crypto       = { path = "../../crypto" }
+narf-drivers-usb-ax88179 = { path = "ax88179" }
+narf-drivers-usb-cdc-acm = { path = "cdc-acm" }
 narf-drivers-usb-cdc-ecm = { path = "cdc-ecm" }
+narf-drivers-usb-r8152 = { path = "r8152" }
 narf-drivers-usb-ch341 = { path = "ch341" }
 narf-drivers-usb-cp210x = { path = "cp210x" }
 narf-drivers-usb-pl2303 = { path = "pl2303" }
@@ -91,6 +94,20 @@ uvc-module-only = []
 # falls through to the module's `narf_register_usb_driver` match. Off in
 # every normal build.
 ecm-module-only = []
+# Leave AX88179 (0b95:1790) to `ax88179.ko`
+# (`narf-drivers-usb-ax88179`, `--features module`): the built-in
+# class-registry entry is not registered, so the part falls
+# through to the module match. Off in every normal build.
+ax88179-module-only = []
+# Leave RTL8152-family parts to `r8152.ko`
+# (`narf-drivers-usb-r8152`, `--features module`): same
+# class-registry gating as `ax88179-module-only`.
+r8152-module-only = []
+# Leave CDC-ACM functions to `cdc_acm.ko`
+# (`narf-drivers-usb-cdc-acm`, `--features module`): the attach
+# cascade skips ACM, so the function falls through to the
+# module match. Off in every normal build.
+acm-module-only = []
 # Bind USB CCID smart-card readers in the kernel and publish /dev/ccid<N>.
 # Off by default: as on Linux, pcscd drives readers itself through usbfs,
 # which needs the interface unclaimed.

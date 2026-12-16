@@ -113,53 +113,31 @@ use crate::class_registry::{
 use crate::device::USBDevice;
 use crate::xhci::{EndpointConfig, EndpointKind};
 
-// ── OCP vendor-request protocol ──────────────────────────────────
+// Wire constants/types/codec shared with r8152.ko
+// (`narf-drivers-usb-r8152`); see that crate's codec. The
+// version-switched init tables below stay built-in-only.
+pub use narf_drivers_usb_r8152::codec::{
+    cr_with_datapath_enabled, ipv4_udp_zero_checksum, mac_from_station_bytes, ocp_read_setup,
+    ocp_write_byte_pack, ocp_write_dword_pack, ocp_write_word_pack, rcr_with_accept_filters,
+    rx_csum_result, rx_csum_result_v2, rx_len_v2, rx_segment_deliverable, rx_vlan_enable,
+    rx_vlan_tag_from_opts2, rx_vlan_tag_v2, uses_rx_desc_v2, version_from_tcr1, RtlVersion,
+    RxCsumResult,
+};
+pub use narf_drivers_usb_r8152::codec::{
+    BYTE_EN_BYTE, BYTE_EN_DWORD, BYTE_EN_WORD, CPCR_RX_VLAN, CR_RE, CR_RST, CR_TE, MCU_TYPE_PLA,
+    MCU_TYPE_USB, OCP_READ_CHUNK, PHYSTAT_1000M, PHYSTAT_100M, PHYSTAT_10M, PHYSTAT_FULL_DUP,
+    PHYSTAT_LINK, PLA_BACKUP, PLA_CPCR, PLA_CR, PLA_IDR, PLA_MAR, PLA_PHYSTATUS, PLA_RCR, PLA_RCR1,
+    PLA_RMS, PLA_TCR1, RCR1_INNER_VLAN, RCR1_OUTER_VLAN, RD_IPV4_CS, RD_IPV4_CS_V2, RD_IPV6_CS,
+    RD_IPV6_CS_V2, RD_TCP_CS, RD_TCP_CS_V2, RD_UDP_CS, RD_UDP_CS_V2, REQT_READ, REQT_WRITE,
+    REQ_GET_REGS, REQ_SET_REGS, RX_BUF_LEN, RX_DESC_ALIGN, RX_DESC_LEN, RX_DESC_V2_ALIGN,
+    RX_DESC_V2_LEN, RX_FCS_LEN, RX_IPF, RX_IPF_V2, RX_LEN_MASK, RX_MIN_FRAME, RX_TCPF, RX_TCPF_V2,
+    RX_UDPF, RX_UDPF_V2, RX_V2_LEN_MASK, RX_V2_LEN_SHIFT, RX_V2_VER_MASK, RX_V2_VLAN_TAG_BIT,
+    RX_VLAN_TAG_BIT, TCR1_VERSION_MASK, TX_DESC_V2_ALIGN, TX_DESC_V2_LEN, TX_FS, TX_LEN_MASK,
+    TX_LS, TX_V2_LEN_SHIFT, TX_V2_SIG,
+};
 
-/// MCU window selector for `wIndex` (high byte).
-pub const MCU_TYPE_PLA: u16 = 0x0100;
-pub const MCU_TYPE_USB: u16 = 0x0000;
-
-/// `bmRequestType` for register reads (device-to-host, vendor).
-pub const REQT_READ: u8 = 0xC0;
-/// `bmRequestType` for register writes (host-to-device, vendor).
-pub const REQT_WRITE: u8 = 0x40;
-/// `bRequest` for register reads.
-pub const REQ_GET_REGS: u8 = 0x05;
-/// `bRequest` for register writes.
-pub const REQ_SET_REGS: u8 = 0x05;
-
-/// Byte-enable patterns packed into `wIndex` (low byte), shifted
-/// left by the accessed byte-lane offset before use.
-pub const BYTE_EN_DWORD: u16 = 0xFF;
-pub const BYTE_EN_WORD: u16 = 0x33;
-pub const BYTE_EN_BYTE: u16 = 0x11;
-
-/// Largest single OCP read chunk (the reference model caps reads
-/// at 64 bytes per control transfer).
-pub const OCP_READ_CHUNK: usize = 64;
-
-// ── PLA register map (subset the datapath needs) ─────────────────
-
-/// Permanent station address (6 bytes used of an 8-byte read).
-pub const PLA_IDR: u16 = 0xC000;
-/// Receive Configuration Register (accept-filter bits).
-pub const PLA_RCR: u16 = 0xC010;
-/// Receive Maximum Size (bytes).
-pub const PLA_RMS: u16 = 0xC016;
-/// Multicast Address Registers (8 bytes; all-ones = accept all
-/// multicast groups the RCR filter admits).
-pub const PLA_MAR: u16 = 0xCD00;
-/// Backup station address — the live MAC on GbE generations.
-pub const PLA_BACKUP: u16 = 0xD000;
-/// Transmit Configuration Register 1 (chip-version bits).
-pub const PLA_TCR1: u16 = 0xE612;
-/// Chip command byte register (reset / RX enable / TX enable).
-pub const PLA_CR: u16 = 0xE813;
-/// PHY link-status byte (speed / duplex / link).
-pub const PLA_PHYSTATUS: u16 = 0xE908;
-
-/// `PLA_TCR1` version field mask.
-pub const TCR1_VERSION_MASK: u16 = 0x7CF0;
+// ── PLA register map (init-table registers; datapath subset
+// is re-exported from the codec above) ───────────────────────
 
 /// OCP PHY-register window base register (Linux `PLA_OCP_GPHY_BASE`).
 pub const PLA_OCP_GPHY_BASE: u16 = 0xE86C;
@@ -717,9 +695,6 @@ pub const USB_BP2_EN: u16 = 0xFC48;
 pub const EXTRA_STATUS_U3P3_CHECK_EN: u16 = 0x0080;
 
 // `PLA_CR` bits.
-pub const CR_RST: u8 = 0x10;
-pub const CR_RE: u8 = 0x08;
-pub const CR_TE: u8 = 0x04;
 
 // `PLA_RCR` accept-filter bits.
 pub const RCR_AAP: u32 = 1 << 0; // accept all (promiscuous)
@@ -728,20 +703,6 @@ pub const RCR_AM: u32 = 1 << 2; // accept multicast
 pub const RCR_AB: u32 = 1 << 3; // accept broadcast
 
 // `PLA_PHYSTATUS` bits.
-pub const PHYSTAT_1000M: u8 = 0x10;
-pub const PHYSTAT_100M: u8 = 0x08;
-pub const PHYSTAT_10M: u8 = 0x04;
-pub const PHYSTAT_LINK: u8 = 0x02;
-pub const PHYSTAT_FULL_DUP: u8 = 0x01;
-
-/// VLAN receive-enable registers (Linux `rtl_rx_vlan_en`):
-/// VER_01–VER_09 and VER_14 use `PLA_CPCR`, newer versions use
-/// `PLA_RCR1` (Linux's default arm covers TEST_01 too).
-pub const PLA_CPCR: u16 = 0xE854;
-pub const CPCR_RX_VLAN: u16 = 0x0040;
-pub const PLA_RCR1: u16 = 0xC012;
-pub const RCR1_OUTER_VLAN: u16 = 0x0080;
-pub const RCR1_INNER_VLAN: u16 = 0x0040;
 
 /// Wake-on-LAN registers (Linux `__rtl_get_wol` /
 /// `__rtl_set_wol`).
@@ -773,18 +734,10 @@ pub const TX_TCPHO_SHIFT: u32 = 17;
 pub const TX_TCPHO_MAX: u32 = 0x7FF;
 pub const TX_VLAN_TAG_BIT: u32 = 1 << 16;
 // `rx_desc.opts2` VLAN bit (Linux `RX_VLAN_TAG`).
-pub const RX_VLAN_TAG_BIT: u32 = 1 << 16;
 // `rx_desc.opts2` RX checksum report bits (Linux `RD_*_CS`, v1
 // descriptor): which checksums the chip examined on this frame.
-pub const RD_IPV4_CS: u32 = 1 << 19;
-pub const RD_IPV6_CS: u32 = 1 << 20;
-pub const RD_TCP_CS: u32 = 1 << 22;
-pub const RD_UDP_CS: u32 = 1 << 23;
 // `rx_desc.opts3` RX checksum fail bits (Linux `IPF` / `UDPF` /
 // `TCPF`, v1 descriptor): the examined checksum was wrong.
-pub const RX_IPF: u32 = 1 << 23;
-pub const RX_UDPF: u32 = 1 << 22;
-pub const RX_TCPF: u32 = 1 << 21;
 
 // ── RTL8157 v2 descriptor formats (Linux `rx_desc_v2` /
 // `tx_desc_v2`, `r8157_desc_init`) ──────────────────────────
@@ -799,47 +752,30 @@ pub const RX_TCPF: u32 = 1 << 21;
 
 /// RX aggregation segment header length for v2 (`rx_desc_v2`,
 /// 4 × u32).
-pub const RX_DESC_V2_LEN: usize = 16;
 /// RX aggregation alignment for v2 (Linux `r8157_desc_init`:
 /// `rx_desc.align = 16` — the next segment starts at the next
 /// 16-byte boundary after frame + FCS).
-pub const RX_DESC_V2_ALIGN: usize = 16;
 /// `rx_desc_v2.opts1` frame-length mask / shift (Linux
 /// `RX_LEN_MASK_2` / `rx_v2_get_len`): bits 17..31 hold the
 /// frame length INCLUDING the trailing FCS (`RX_FCS_LEN`).
-pub const RX_V2_LEN_MASK: u32 = 0xFFFE_0000;
-pub const RX_V2_LEN_SHIFT: u32 = 17;
 /// `rx_desc_v2.opts1` VLAN-tag-present bit (Linux
 /// `RX_VLAN_TAG_2`); the TCI itself lives in the high half of
 /// `opts2` (see [`rx_vlan_tag_v2`]).
-pub const RX_V2_VLAN_TAG_BIT: u32 = 1 << 3;
 /// `rx_desc_v2.opts1` descriptor-version field mask (Linux
 /// `RX_VER_MASK`). Linux's walk does not validate it, and
 /// neither does this parser — it is defined here so a reader
 /// of a raw descriptor can name the low two bits.
-pub const RX_V2_VER_MASK: u32 = 0x3;
 /// `rx_desc_v2.opts3` RX checksum report bits (Linux
 /// `RD_*_CS_2`): which checksums the chip examined on this
 /// frame. Unlike v1, report and fail bits share `opts3`.
-pub const RD_IPV4_CS_V2: u32 = 1 << 14;
-pub const RD_IPV6_CS_V2: u32 = 1 << 15;
-pub const RD_TCP_CS_V2: u32 = 1 << 10;
-pub const RD_UDP_CS_V2: u32 = 1 << 11;
 /// `rx_desc_v2.opts3` RX checksum fail bits (Linux `IPF_2` /
 /// `UDPF_2` / `TCPF_2`): the examined checksum was wrong.
-pub const RX_IPF_V2: u32 = 1 << 26;
-pub const RX_UDPF_V2: u32 = 1 << 25;
-pub const RX_TCPF_V2: u32 = 1 << 24;
 /// TX descriptor length / aggregation alignment for v2
 /// (Linux `tx_desc_v2`, `r8157_desc_init`: `tx_desc.size` =
 /// 16, `tx_desc.align` = 16).
-pub const TX_DESC_V2_LEN: usize = 16;
-pub const TX_DESC_V2_ALIGN: usize = 16;
 /// `tx_desc_v2.opts3` length encoding (Linux `tx_v2_set_len`:
 /// `len << 4`).
-pub const TX_V2_LEN_SHIFT: u32 = 4;
 /// `tx_desc_v2.opts4` signature (Linux `TX_SIG`: `0x15 << 27`).
-pub const TX_V2_SIG: u32 = 0x15 << 27;
 /// TX transport-offset cap for v2 (Linux `TCPHO_MAX_2`: 0x3FF,
 /// vs `TX_TCPHO_MAX` 0x7FF for v1). The TSO cap is unchanged
 /// (`TX_GTTCPHO_MAX`): Linux's `r8157_tx_csum` tightens only
@@ -849,84 +785,7 @@ pub const TX_TCPHO_MAX_V2: u32 = 0x3FF;
 
 // ── Datapath descriptor formats ──────────────────────────────────
 
-/// RX aggregation segment header length (`rx_desc`, 6 × u32).
-pub const RX_DESC_LEN: usize = 24;
-/// RX aggregation segment alignment (Linux `RX_ALIGN`:
-/// `rx_agg_align` rounds the end of frame + FCS up to the
-/// next 8-byte boundary, where the next `rx_desc` starts).
-pub const RX_DESC_ALIGN: usize = 8;
-/// FCS bytes trailing each RX frame inside the descriptor's
-/// length field (Linux `ETH_FCS_LEN`); the walk strips them,
-/// so `RxSegment.len` stays "delivered frame bytes".
-pub const RX_FCS_LEN: usize = 4;
-/// `rx_desc.opts1` frame-length mask.
-pub const RX_LEN_MASK: u32 = 0x7FFF;
-/// Minimum Ethernet frame the chip hands up (`ETH_ZLEN`); a
-/// shorter length field means the aggregation stream is corrupt
-/// or exhausted — stop the walk.
-pub const RX_MIN_FRAME: u32 = 60;
-
-/// `tx_desc.opts1` first-segment bit.
-pub const TX_FS: u32 = 1 << 31;
-/// `tx_desc.opts1` last-segment bit.
-pub const TX_LS: u32 = 1 << 30;
-/// `tx_desc.opts1` length mask / maximum.
-pub const TX_LEN_MASK: u32 = 0x3FFFF;
-
-/// RX aggregation buffer posted on bulk IN. Covers the RTL8153
-/// 9 KiB max frame plus aggregation slack; the FE generation's
-/// frames are ≤ 1522 bytes so several aggregate per transfer.
-pub const RX_BUF_LEN: usize = 16 * 1024;
-
 // ── Pure SETUP-packet packing (fixture-pinned) ───────────────────
-
-/// SETUP fields for an OCP register read:
-/// `(bmRequestType, bRequest, wValue, wIndex)`.
-pub fn ocp_read_setup(mcu: u16, addr: u16) -> (u8, u8, u16, u16) {
-    (REQT_READ, REQ_GET_REGS, addr, mcu)
-}
-
-/// SETUP fields + data-stage bytes for an OCP dword write:
-/// `(bmRequestType, bRequest, wValue, wIndex, data)`. `wValue` is
-/// the (already 4-aligned) register address; `wIndex` is the MCU
-/// window OR'd with the dword byte-enable.
-pub fn ocp_write_dword_pack(mcu: u16, addr: u16, value: u32) -> (u8, u8, u16, u16, [u8; 4]) {
-    (
-        REQT_WRITE,
-        REQ_SET_REGS,
-        addr,
-        mcu | BYTE_EN_DWORD,
-        value.to_le_bytes(),
-    )
-}
-
-/// SETUP fields + data-stage bytes for an OCP word write. The
-/// address is aligned down to a dword; the value is placed in its
-/// byte lanes and the word byte-enable is shifted to match.
-pub fn ocp_write_word_pack(mcu: u16, addr: u16, value: u16) -> (u8, u8, u16, u16, [u8; 4]) {
-    let shift = addr & 2;
-    let packed = (value as u32) << (shift * 8);
-    (
-        REQT_WRITE,
-        REQ_SET_REGS,
-        addr & !3,
-        mcu | (BYTE_EN_WORD << shift),
-        packed.to_le_bytes(),
-    )
-}
-
-/// SETUP fields + data-stage bytes for an OCP byte write.
-pub fn ocp_write_byte_pack(mcu: u16, addr: u16, value: u8) -> (u8, u8, u16, u16, [u8; 4]) {
-    let shift = addr & 3;
-    let packed = (value as u32) << (shift * 8);
-    (
-        REQT_WRITE,
-        REQ_SET_REGS,
-        addr & !3,
-        mcu | (BYTE_EN_BYTE << shift),
-        packed.to_le_bytes(),
-    )
-}
 
 // ── OCP accessors over the USB core device handle ────────────────
 
@@ -1024,59 +883,6 @@ async fn ocp_write_byte(dev: &USBDevice, mcu: u16, addr: u16, value: u8) -> Resu
 // the Linux source; no chip version is on hand in this VM, so
 // only the silicon itself remains untested (fixture-validated
 // end-to-end, per #1255's symptom-led rule).
-
-/// Chip version, decoded from the `PLA_TCR1` version field.
-/// Names follow Linux's `rtl_version` enum.
-#[derive(Copy, Clone, Debug, PartialEq, Eq)]
-pub enum RtlVersion {
-    Unknown,
-    Ver01,
-    Ver02,
-    Ver03,
-    Ver04,
-    Ver05,
-    Ver06,
-    Ver07,
-    Ver08,
-    Ver09,
-    Test01,
-    Ver10,
-    Ver11,
-    Ver12,
-    Ver13,
-    Ver14,
-    Ver15,
-    Ver16,
-    Ver17,
-}
-
-/// Decode a raw `PLA_TCR1` word into its chip version (the
-/// version-field mask is applied here, so callers pass the raw
-/// register word). The code table is Linux's
-/// `__rtl_get_hw_ver` switch, verbatim.
-pub fn version_from_tcr1(raw: u16) -> RtlVersion {
-    match raw & TCR1_VERSION_MASK {
-        0x4C00 => RtlVersion::Ver01,
-        0x4C10 => RtlVersion::Ver02,
-        0x5C00 => RtlVersion::Ver03,
-        0x5C10 => RtlVersion::Ver04,
-        0x5C20 => RtlVersion::Ver05,
-        0x5C30 => RtlVersion::Ver06,
-        0x4800 => RtlVersion::Ver07,
-        0x6000 => RtlVersion::Ver08,
-        0x6010 => RtlVersion::Ver09,
-        0x7010 => RtlVersion::Test01,
-        0x7020 => RtlVersion::Ver10,
-        0x7030 => RtlVersion::Ver11,
-        0x7400 => RtlVersion::Ver12,
-        0x7410 => RtlVersion::Ver13,
-        0x6400 => RtlVersion::Ver14,
-        0x7420 => RtlVersion::Ver15,
-        0x1030 => RtlVersion::Ver16,
-        0x2020 => RtlVersion::Ver17,
-        _ => RtlVersion::Unknown,
-    }
-}
 
 /// How the firmware step decides `power_cut` (Linux
 /// `rtl8152_apply_firmware(tp, power_cut)`), per family. The
@@ -6218,29 +6024,6 @@ pub async fn apply_usb_init(
 
 // ── Pure datapath helpers (fixture-pinned) ───────────────────────
 
-/// Extract and validate the station address from an 8-byte
-/// station-address register read (IDR or BACKUP). Returns `None`
-/// for the unprogrammed patterns (all-zero, all-ones) and for
-/// multicast addresses — the caller falls back to the other
-/// register, then fails the bind.
-pub fn mac_from_station_bytes(raw: &[u8; 8]) -> Option<[u8; 6]> {
-    let mac: [u8; 6] = raw[..6].try_into().ok()?;
-    if mac.iter().all(|&b| b == 0) || mac.iter().all(|&b| b == 0xFF) {
-        return None;
-    }
-    if mac[0] & 1 != 0 {
-        return None; // multicast bit set — not a station address
-    }
-    Some(mac)
-}
-
-/// The `PLA_RCR` value for normal operation: keep the device's
-/// other configuration bits, drop promiscuous, accept unicast to
-/// us + multicast + broadcast.
-pub fn rcr_with_accept_filters(old: u32) -> u32 {
-    (old & !RCR_AAP) | RCR_APM | RCR_AM | RCR_AB
-}
-
 /// Decode a `PLA_PHYSTATUS` byte into
 /// `(carrier, speed_mbps, duplex)` for `iface::set_link_metadata`.
 pub fn decode_link_status(byte: u8) -> (bool, Option<u32>, Option<narf_net::iface::LinkDuplex>) {
@@ -6284,139 +6067,6 @@ pub struct RxSegment {
     pub csum: RxCsumResult,
 }
 
-/// Extract the VLAN tag (TCI) from an `rx_desc` `opts2` word:
-/// bit 16 marks a tag, the low 16 bits carry it byte-swapped
-/// (Linux `r8152_rx_vlan_tag` applies `swab16` to recover the
-/// TCI).
-pub fn rx_vlan_tag_from_opts2(opts2: u32) -> Option<u16> {
-    if opts2 & RX_VLAN_TAG_BIT != 0 {
-        Some(((opts2 & 0xFFFF) as u16).swap_bytes())
-    } else {
-        None
-    }
-}
-
-/// What the device concluded about a received frame's checksums,
-/// decoded from the v1 `rx_desc` report bits (Linux
-/// `r8152_rx_csum`). The RTL8157 v2 descriptor carries the same
-/// verdict in different bit positions — see
-/// [`rx_csum_result_v2`] (Linux `r8157_rx_csum`).
-#[derive(Copy, Clone, Debug, PartialEq, Eq)]
-pub enum RxCsumResult {
-    /// The device did not examine L3/L4 (non-IP frame, or no
-    /// checked protocol). Delivered as before; the stack does
-    /// not verify RX checksums, so nothing changes for these.
-    NotChecked,
-    /// Checked and correct.
-    Good,
-    /// Checked and wrong: `ip` = IP header checksum failed,
-    /// `l4` = transport checksum failed.
-    Bad { ip: bool, l4: bool },
-}
-
-/// Decode the RX checksum verdict from a v1 `rx_desc` `opts2` /
-/// `opts3` pair, mirroring Linux `r8152_rx_csum` with one
-/// fail-closed deviation: Linux's final `CHECKSUM_NONE` branch
-/// conflates "checked and failed" with "not checked" (both go to
-/// the stack, which re-verifies in software). NARF's stack has
-/// no RX software-verification consumer, so this function must
-/// distinguish them — any checked protocol failed means `Bad`,
-/// even on a contradictory descriptor (Linux would
-/// optimistically return `CHECKSUM_UNNECESSARY` if a later L4
-/// branch hits; a corrupt descriptor must not pass here).
-/// Fail bits for protocols the device did not mark checked are
-/// ignored, as in Linux.
-pub fn rx_csum_result(opts2: u32, opts3: u32) -> RxCsumResult {
-    if opts2 & (RD_IPV4_CS | RD_IPV6_CS) == 0 {
-        return RxCsumResult::NotChecked;
-    }
-    let ip_fail = opts2 & RD_IPV4_CS != 0 && opts3 & RX_IPF != 0;
-    let l4_fail = (opts2 & RD_UDP_CS != 0 && opts3 & RX_UDPF != 0)
-        || (opts2 & RD_TCP_CS != 0 && opts3 & RX_TCPF != 0);
-    if ip_fail || l4_fail {
-        return RxCsumResult::Bad {
-            ip: ip_fail,
-            l4: l4_fail,
-        };
-    }
-    let l4_ok = (opts2 & RD_UDP_CS != 0 && opts3 & RX_UDPF == 0)
-        || (opts2 & RD_TCP_CS != 0 && opts3 & RX_TCPF == 0);
-    if l4_ok {
-        RxCsumResult::Good
-    } else {
-        RxCsumResult::NotChecked
-    }
-}
-
-/// Whether a chip version uses the v2 packet descriptor format
-/// (Linux `rtl_ops_init`: only `RTL_VER_16` — the RTL8157 —
-/// selects `r8157_desc_init`; every other version selects
-/// `r8152_desc_init`). The RTL8159 is documented in the same
-/// upstream series as sharing the v2 format, but Linux master
-/// carries no version id for it, so it is not selected here
-/// until its `PLA_TCR1` id is known.
-pub fn uses_rx_desc_v2(version: RtlVersion) -> bool {
-    matches!(version, RtlVersion::Ver16)
-}
-
-/// Decode the raw frame length from a v2 `rx_desc_v2` `opts1`
-/// word (Linux `r8157_rx_len` / `rx_v2_get_len`): bits 17..31.
-/// The value INCLUDES the trailing FCS (`RX_FCS_LEN`); the
-/// walk strips it before reporting the segment length.
-pub fn rx_len_v2(opts1: u32) -> u32 {
-    (opts1 & RX_V2_LEN_MASK) >> RX_V2_LEN_SHIFT
-}
-
-/// Extract the VLAN tag (TCI) from a v2 `rx_desc_v2` word pair:
-/// `opts1` bit 3 marks a tag (Linux `RX_VLAN_TAG_2`) and the
-/// TCI sits in the HIGH half of `opts2`, byte-swapped (Linux
-/// `r8157_rx_vlan_tag` applies `swab16` to `(opts2 >> 16) &
-/// 0xffff`). Note the two moves from v1: the present-bit left
-/// `opts2` for `opts1`, and the TCI moved from the low half of
-/// `opts2` to the high half.
-pub fn rx_vlan_tag_v2(opts1: u32, opts2: u32) -> Option<u16> {
-    if opts1 & RX_V2_VLAN_TAG_BIT != 0 {
-        Some((((opts2 >> 16) & 0xFFFF) as u16).swap_bytes())
-    } else {
-        None
-    }
-}
-
-/// Decode the RX checksum verdict from a v2 `rx_desc_v2`
-/// `opts3` word, mirroring Linux `r8157_rx_csum` with the same
-/// fail-closed deviation as [`rx_csum_result`]: Linux's
-/// `CHECKSUM_NONE` conflates "checked and failed" with "not
-/// checked" (both go to the stack, which re-verifies in
-/// software). NARF's stack has no RX software-verification
-/// consumer, so this function must distinguish them — any
-/// checked protocol failed means `Bad`, even when Linux's
-/// first branch (IPv4 examined + IP fail) would return `NONE`
-/// before looking at a passing L4 result. All report and fail
-/// bits live in `opts3` here (v1 splits them across `opts2` /
-/// `opts3`); fail bits for protocols the device did not mark
-/// checked are ignored, as in Linux.
-pub fn rx_csum_result_v2(opts3: u32) -> RxCsumResult {
-    if opts3 & (RD_IPV4_CS_V2 | RD_IPV6_CS_V2) == 0 {
-        return RxCsumResult::NotChecked;
-    }
-    let ip_fail = opts3 & RD_IPV4_CS_V2 != 0 && opts3 & RX_IPF_V2 != 0;
-    let l4_fail = (opts3 & RD_UDP_CS_V2 != 0 && opts3 & RX_UDPF_V2 != 0)
-        || (opts3 & RD_TCP_CS_V2 != 0 && opts3 & RX_TCPF_V2 != 0);
-    if ip_fail || l4_fail {
-        return RxCsumResult::Bad {
-            ip: ip_fail,
-            l4: l4_fail,
-        };
-    }
-    let l4_ok = (opts3 & RD_UDP_CS_V2 != 0 && opts3 & RX_UDPF_V2 == 0)
-        || (opts3 & RD_TCP_CS_V2 != 0 && opts3 & RX_TCPF_V2 == 0);
-    if l4_ok {
-        RxCsumResult::Good
-    } else {
-        RxCsumResult::NotChecked
-    }
-}
-
 /// Walk an RTL8157 (v2) RX aggregation buffer into its frames,
 /// mirroring Linux's `rx_bottom` walk with `r8157_desc_init`'s
 /// geometry: 16-byte descriptors, the length field counting
@@ -6455,73 +6105,6 @@ pub fn parse_rx_aggregate_v2(buf: &[u8]) -> Vec<RxSegment> {
         off = (off + RX_DESC_V2_LEN + pkt_len + RX_DESC_V2_ALIGN - 1) & !(RX_DESC_V2_ALIGN - 1);
     }
     out
-}
-
-/// Whether an IPv4/UDP frame carries a zero UDP checksum field,
-/// i.e. RFC 768 "no checksum" — a legal frame even if the device
-/// flagged UDPF. Only the IPv4 case qualifies (IPv6 UDP checksums
-/// are mandatory). Parses the Ethernet header plus one optional
-/// VLAN tag, then the IPv4 header (IHL-aware); any parse failure
-/// or short frame returns `false` (fail closed).
-pub fn ipv4_udp_zero_checksum(frame: &[u8]) -> bool {
-    let read_u16 = |off: usize| -> Option<u16> {
-        frame
-            .get(off..off + 2)
-            .map(|b| u16::from_be_bytes([b[0], b[1]]))
-    };
-    let mut et_off = 12usize;
-    let Some(mut ethertype) = read_u16(et_off) else {
-        return false;
-    };
-    if ethertype == 0x8100 || ethertype == 0x88A8 {
-        et_off = 16;
-        let Some(inner) = read_u16(et_off) else {
-            return false;
-        };
-        ethertype = inner;
-    }
-    if ethertype != 0x0800 {
-        return false;
-    }
-    let l3 = et_off + 2;
-    let Some(&vihl) = frame.get(l3) else {
-        return false;
-    };
-    if vihl >> 4 != 4 {
-        return false;
-    }
-    let ihl = (vihl & 0x0F) as usize * 4;
-    if ihl < 20 || frame.len() < l3 + ihl + 8 {
-        return false;
-    }
-    if frame[l3 + 9] != 17 {
-        return false;
-    }
-    let csum_off = l3 + ihl + 6;
-    frame[csum_off] == 0 && frame[csum_off + 1] == 0
-}
-
-/// Whether a parsed RX segment reaches the stack — the delivery
-/// half of the RX checksum channel (the stack has no RX metadata
-/// consumer, so a device-verified corrupt frame is dropped here
-/// rather than marked: that is the outcome the stack's software
-/// verification would produce).
-/// - `Good` / `NotChecked` → deliver.
-/// - `Bad` with an IP failure → drop (a corrupt IP header's
-///   fields cannot be trusted for any exception).
-/// - `Bad` L4-only → drop, except an IPv4/UDP frame with a zero
-///   checksum field (legal "no checksum", see
-///   [`ipv4_udp_zero_checksum`]).
-pub fn rx_segment_deliverable(csum: RxCsumResult, frame: &[u8]) -> bool {
-    match csum {
-        RxCsumResult::Good | RxCsumResult::NotChecked => true,
-        RxCsumResult::Bad { ip: true, .. } => false,
-        RxCsumResult::Bad {
-            ip: false,
-            l4: true,
-        } => ipv4_udp_zero_checksum(frame),
-        RxCsumResult::Bad { .. } => false,
-    }
 }
 
 /// Walk an RX aggregation buffer into its frames, mirroring
@@ -6925,27 +6508,6 @@ pub async fn read_wol_opts(dev: &USBDevice) -> WolOpts {
         return WolOpts::default();
     };
     wol_opts_from_regs(config34, config5, cfg_wol)
-}
-
-/// The RX VLAN enable for `version` (Linux `rtl_rx_vlan_en`):
-/// `PLA_CPCR`'s `CPCR_RX_VLAN` bit for VER_01–VER_09 and
-/// VER_14, `PLA_RCR1`'s outer+inner VLAN bits otherwise
-/// (Linux's default arm, which also covers TEST_01 and
-/// unknown versions). Returns the `(address, bits)` to set.
-pub fn rx_vlan_enable(version: RtlVersion) -> (u16, u16) {
-    match version {
-        RtlVersion::Ver01
-        | RtlVersion::Ver02
-        | RtlVersion::Ver03
-        | RtlVersion::Ver04
-        | RtlVersion::Ver05
-        | RtlVersion::Ver06
-        | RtlVersion::Ver07
-        | RtlVersion::Ver08
-        | RtlVersion::Ver09
-        | RtlVersion::Ver14 => (PLA_CPCR, CPCR_RX_VLAN),
-        _ => (PLA_RCR1, RCR1_OUTER_VLAN | RCR1_INNER_VLAN),
-    }
 }
 
 /// Walk the vendor-specific (class 0xFF) interface's endpoints
@@ -7405,12 +6967,6 @@ async fn read_station_address(dev: &USBDevice, gen: RtlGen) -> Result<[u8; 6], (
         }
     }
     Err(())
-}
-
-/// `PLA_CR` value with receiver + transmitter enabled (reset and
-/// all other bits preserved from the read-back value).
-pub fn cr_with_datapath_enabled(old: u8) -> u8 {
-    (old & !CR_RST) | CR_RE | CR_TE
 }
 
 /// Full bind for an addressed RTL8152/8153 device: configuration,
