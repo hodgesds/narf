@@ -576,7 +576,7 @@ pub(crate) fn sig_kat(name: &str) -> Option<&'static [SigVector]> {
     Some(match name {
         "ed25519" => ED25519_KAT,
         "ecdsa-nist-p256" => ECDSA_P256_KAT,
-        _ => return None,
+        _ => return crate::mldsa::api::sig_kat(name),
     })
 }
 
@@ -777,7 +777,10 @@ pub fn algorithms() -> Vec<(AlgInfo, Imp)> {
 /// self-test, which should be none.
 pub fn register_all() -> Vec<String> {
     let mut failed = Vec::new();
-    for (info, imp) in algorithms() {
+    for (info, imp) in algorithms()
+        .into_iter()
+        .chain(crate::mldsa::api::algorithms())
+    {
         let driver = info.driver.clone();
         if let Err(CryptoError::SelfTest) = super::register(info, imp) {
             failed.push(driver);

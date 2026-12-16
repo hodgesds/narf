@@ -49,8 +49,12 @@ mod params;
 pub(crate) mod poly;
 mod sample;
 
-#[cfg(test)]
+#[cfg(feature = "kernel")]
+pub(crate) mod api;
+#[cfg(any(test, feature = "kernel"))]
 mod kat;
+#[cfg(feature = "kernel")]
+mod kernel_tests;
 #[cfg(test)]
 mod tests;
 
