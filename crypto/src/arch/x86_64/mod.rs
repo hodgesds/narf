@@ -20,6 +20,8 @@ pub(crate) mod crc;
 #[cfg(any(test, feature = "kernel"))]
 pub(crate) mod hashes;
 #[cfg(any(test, feature = "kernel"))]
+pub(crate) mod nh;
+#[cfg(any(test, feature = "kernel"))]
 pub(crate) mod poly1305;
 #[cfg(any(test, feature = "kernel"))]
 pub(crate) mod sha1;
@@ -49,4 +51,5 @@ fn register_hashes(failed: &mut Vec<String>) {
     hashes::register_hashes(failed);
     chapoly::register(failed);
     crc::api::register(failed);
+    nh::api::register(failed);
 }

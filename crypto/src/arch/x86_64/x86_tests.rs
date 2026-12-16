@@ -443,3 +443,37 @@ fn smoke_x86_crc_folding() -> TestResult {
     TestResult::Pass
 }
 kernel_test_in!("crypto/x86", smoke_x86_crc_folding);
+
+/// NH on SSE2 / AVX2 against the portable NH, and the `nhpoly1305-*`
+/// drivers (once the generic name exists) against the generic one.
+fn smoke_x86_nh() -> TestResult {
+    use super::nh::{nh, nh_portable, supported, NhIsa, NH_KEY_WORDS};
+    if !caps().ssse3 {
+        return TestResult::Skip("no SSE");
+    }
+    let key: [u32; NH_KEY_WORDS] =
+        core::array::from_fn(|i| (i as u32).wrapping_mul(0x0101_0101) ^ 0xF0F0_1234);
+    let msg = pattern(1024, 0x5d);
+    for isa in [NhIsa::Sse2, NhIsa::Avx2] {
+        if !supported(isa) {
+            continue;
+        }
+        for len in (0..=1024).step_by(16) {
+            if nh(isa, &key, &msg[..len]) != Some(nh_portable(&key, &msg[..len])) {
+                return fail(format!("NH {isa:?} differs at {len} bytes"));
+            }
+        }
+        let driver = format!(
+            "nhpoly1305-{}",
+            if isa == NhIsa::Sse2 { "sse2" } else { "avx2" }
+        );
+        if let (true, Some(generic)) = (registered(&driver), generic_of("nhpoly1305")) {
+            let key = pattern(16 + 4 * NH_KEY_WORDS, 0x3b);
+            if let Err(e) = check_against_generic(&driver, &generic, Some(&key)) {
+                return fail(e);
+            }
+        }
+    }
+    TestResult::Pass
+}
+kernel_test_in!("crypto/x86", smoke_x86_nh);
