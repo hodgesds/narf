@@ -1096,14 +1096,19 @@ pub unsafe extern "C" fn _start_rust(raw: RawBootInfo) -> ! {
     }
     #[cfg(target_arch = "aarch64")]
     {
-        // The PL011 the devicetree names (the Pi 4's uart0 at 0xfe20_1000),
-        // or QEMU virt's at 0x0900_0000 when it names none the boot page
-        // tables map.
+        // The UART the devicetree names (the Pi 4's PL011 uart0 at
+        // 0xfe20_1000, or its mini-UART at 0xfe21_5040 when firmware
+        // routes stdout-path there), or QEMU virt's PL011 at
+        // 0x0900_0000 when it names none the boot page tables map.
         // SAFETY: boot CPU, boot identity map still installed, the loader's
         // devicetree untouched.
-        let (console_base, console_clock_hz) =
+        let (console_base, console_clock_hz, console_kind) =
             unsafe { narf_boot::aarch64::select_console(&raw, crate::aarch64::loaded_low()) };
-        console::early_init_with_clock(console_base, UartKind::Pl011, console_clock_hz);
+        let uart_kind = match console_kind {
+            narf_firmware_fdt::console::ConsoleKind::Pl011 => UartKind::Pl011,
+            narf_firmware_fdt::console::ConsoleKind::Bcm2835Aux => UartKind::Bcm2835Aux,
+        };
+        console::early_init_with_clock(console_base, uart_kind, console_clock_hz);
 
         // Physical relocation must move the active BSP stack with the image.
         // Catch a stale direct-map alias before the source image is donated to
@@ -5589,6 +5594,8 @@ pub unsafe extern "C" fn _start_rust(raw: RawBootInfo) -> ! {
             // completion timeout (cycles_to_ns is identity until calibration).
             // Failure is non-fatal — alloc_coherent + the IommuContext::map
             // fallback still hand out identity-equivalent addresses.
+            // aarch64 SMMUv3 discovery (DT) must register before init.
+            let _ = narf_bus::smmu_dt::discover();
             match narf_io::iommu::init() {
                 Ok(mode) => {
                     let caps = narf_io::iommu::caps();

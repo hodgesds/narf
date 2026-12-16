@@ -6201,14 +6201,14 @@ mod narf_versions_tests {
         // narf_usb4_native_control, narf_usb_netif_set_ipv4) and the
         // narf_gpu_* register/scanout exports, then
         // narf_pci_vmd_child_bus_*, narf_acpi_fixed_event_* and
-        // narf_fs_blk_geometry, then the narf_led_fw_* firmware-LED
-        // exports in the table.
+        // narf_fs_blk_geometry, then narf_led_register_multicolor and
+        // the narf_led_fw_* firmware-LED exports in the table.
         // The hash folds the whole `kernel_abi!` table, so any export
         // add/remove/signature change moves it — update this in the same
         // PR as the KABI change.
         assert_eq!(
             kernel_abi_hash_from_source(&workspace_root()).unwrap(),
-            0x0a6b_3b3f
+            0xc363_e217
         );
     }
 
@@ -6324,6 +6324,13 @@ fn kernel_rustflags(root: &Path, arch: Arch, board: Board) -> Vec<String> {
         "relocation-model=static",
         "-C",
         "link-arg=--emit-relocs",
+        // Compiler frame accounting for the stack-frame budget gate
+        // (dev/frame_budget.rs): LLVM records every function's frame
+        // size in a non-alloc .stack_sizes section. Both arches, so
+        // the gate is not x86_64-only like the prologue scan it
+        // replaced.
+        "-Z",
+        "emit-stack-sizes",
     ]
     .into_iter()
     .map(str::to_string)
@@ -6576,6 +6583,8 @@ mod board_profile_tests {
 fn config_module_manifest(selection: &configs::ModuleSelection, root: &Path) -> Result<PathBuf> {
     let relative = match (selection.group, selection.key) {
         ("accel", "intel_npu") => "accel/Cargo.toml".to_string(),
+        ("bluetooth", "btintel_pcie") => "drivers/bluetooth/btintel-pcie/Cargo.toml".to_string(),
+        ("bluetooth", "btusb") => "drivers/bluetooth/btusb/Cargo.toml".to_string(),
         ("net", key) => format!("drivers/net/{key}/Cargo.toml"),
         ("storage", "nvme") => "drivers/nvme/Cargo.toml".to_string(),
         ("storage", key) => format!("drivers/storage/{key}/Cargo.toml"),
@@ -6642,6 +6651,13 @@ fn composition_plan(args: &BuildArgs, root: &Path) -> Result<composition::Plan> 
     )?;
     if args.arch != Arch::X86_64 && plan.modules().any(|module| module.package == "narf-accel") {
         bail!("the loadable Intel NPU driver requires --arch x86_64");
+    }
+    if args.arch != Arch::X86_64
+        && plan
+            .modules()
+            .any(|module| module.package == "narf-drivers-bluetooth-btintel-pcie")
+    {
+        bail!("the loadable btintel_pcie driver requires --arch x86_64");
     }
     Ok(plan)
 }
@@ -6762,6 +6778,10 @@ mod config_module_tests {
                 }
                 ("accel", "intel_npu") => "accel/Cargo.toml".to_string(),
                 ("wireless", key) => format!("drivers/wireless/{key}/Cargo.toml"),
+                ("bluetooth", "btintel_pcie") => {
+                    "drivers/bluetooth/btintel-pcie/Cargo.toml".to_string()
+                }
+                ("bluetooth", "btusb") => "drivers/bluetooth/btusb/Cargo.toml".to_string(),
                 _ => unreachable!("unmapped MODULE_CRATES entry"),
             });
             assert_eq!(manifest, expected, "key {key:?} maps to its crate manifest");
@@ -7085,10 +7105,17 @@ fn cargo_build(args: &BuildArgs, root: &Path) -> Result<PathBuf> {
                 }
             }
             // Stack-frame budget on the image the merge gates test: every
-            // function's frame within 8 KiB unless listed, and the list only
-            // shrinks (frame_budget.rs).
-            if matches!(args.arch, Arch::X86_64) && features.contains("kernel-test") {
-                frame_budget::check(&elf, &root.join("build/frame-budget.txt"))?;
+            // function's compiler-reported frame within 8 KiB unless
+            // allowlisted with a reason, and the list only shrinks
+            // (frame_budget.rs). Enforced on x86_64, whose allowlist
+            // census exists; aarch64 reports until its census is taken
+            // and the list extended, then flips to enforce.
+            if features.contains("kernel-test") {
+                frame_budget::check(
+                    &elf,
+                    &root.join("build/frame-budget.txt"),
+                    matches!(args.arch, Arch::X86_64),
+                )?;
             }
         }
     }

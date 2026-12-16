@@ -480,6 +480,9 @@ fn do_fork(ctx: &mut dyn TrapContext, vfork: bool) {
     if pid_plan.is_closed() {
         raise_group_signal(child_tid.raw(), 9, GroupSigInfo::Kernel);
     }
+    // A child forked into a frozen cgroup starts frozen.
+    #[cfg(feature = "cgroup")]
+    cgroup_post_fork(child_tid.raw(), child_pid.raw(), child_pid.raw());
     // All child-visible state is now installed, so it is safe for the child
     // to execute on another CPU.
     pending_child.spawn();

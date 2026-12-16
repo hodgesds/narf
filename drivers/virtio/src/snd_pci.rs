@@ -31,7 +31,7 @@ use alloc::sync::Arc;
 use alloc::vec::Vec;
 use narf_bus::{BusDevice, BusDeviceCap};
 use narf_capabilities::{Cap, Write};
-use narf_io::{alloc_coherent, DmaBuffer};
+use narf_io::{DmaBuffer, DmaDevice};
 use narf_lib::id::DomainId;
 use narf_lib::sync::IrqSafeSpinLock;
 
@@ -378,6 +378,9 @@ pub(crate) fn parse_ctl_info_record(record: &[u8]) -> Option<CtlInfo> {
 
 #[derive(Debug)]
 pub struct VirtioSoundPci {
+    /// Per-device DMA scope; `sound_card` allocates its PCM
+    /// payload/meta buffers through it.
+    pub(super) dma: DmaDevice,
     /// Common configuration window retained so teardown can reset the
     /// transport before any queue-backed DMA memory is released.
     common: VirtioRegion,
@@ -484,6 +487,7 @@ impl VirtioSoundPci {
         device: &BusDevice,
         _cap: &Cap<BusDeviceCap, Write>,
     ) -> Result<Self, VirtioPciError> {
+        let dma = crate::pci::configure_dma(device)?;
         // SAFETY: bounded walk.
         let caps: VirtioCaps = unsafe { discover(device) }?;
         // SAFETY: caller-owned.
@@ -610,7 +614,7 @@ impl VirtioSoundPci {
                 _ => 4,
             }
             .min(qmax);
-            let buf = alloc_coherent(4096, DomainId::DRIVER_0)
+            let buf = narf_io::dma_alloc_coherent(&dma, 4096, DomainId::DRIVER_0)
                 .map_err(|_| VirtioPciError::BarMapFailed)?;
             let layout = VirtqueueLayout::new(qsize, buf.dma_addr().raw())
                 .ok_or(VirtioPciError::QueueTooSmall)?;
@@ -636,17 +640,17 @@ impl VirtioSoundPci {
         // Scratch DMA buffers for ctrl + tx round-trips. Allocated
         // once at probe so submissions don't allocate on the hot
         // path.
-        let ctrl_scratch =
-            alloc_coherent(4096, DomainId::DRIVER_0).map_err(|_| VirtioPciError::BarMapFailed)?;
-        let tx_scratch =
-            alloc_coherent(4096, DomainId::DRIVER_0).map_err(|_| VirtioPciError::BarMapFailed)?;
+        let ctrl_scratch = narf_io::dma_alloc_coherent(&dma, 4096, DomainId::DRIVER_0)
+            .map_err(|_| VirtioPciError::BarMapFailed)?;
+        let tx_scratch = narf_io::dma_alloc_coherent(&dma, 4096, DomainId::DRIVER_0)
+            .map_err(|_| VirtioPciError::BarMapFailed)?;
         // Event-queue slot memory (4 × 8-byte device-writable slots)
         // and the CTL_WRITE scratch (520-byte request + 4-byte status
         // at +1024). Both allocated once at probe.
-        let event_slot_buf =
-            alloc_coherent(128, DomainId::DRIVER_0).map_err(|_| VirtioPciError::BarMapFailed)?;
-        let ctl_write_buf =
-            alloc_coherent(2048, DomainId::DRIVER_0).map_err(|_| VirtioPciError::BarMapFailed)?;
+        let event_slot_buf = narf_io::dma_alloc_coherent(&dma, 128, DomainId::DRIVER_0)
+            .map_err(|_| VirtioPciError::BarMapFailed)?;
+        let ctl_write_buf = narf_io::dma_alloc_coherent(&dma, 2048, DomainId::DRIVER_0)
+            .map_err(|_| VirtioPciError::BarMapFailed)?;
 
         // DRIVER_OK.
         // SAFETY: same.
@@ -695,6 +699,7 @@ impl VirtioSoundPci {
             notify.write16(notify_off_multiplier as u64 * queue_notify_off[1] as u64, 1);
         }
         Ok(Self {
+            dma,
             common,
             control_q: IrqSafeSpinLock::new(Some(control_q)),
             event_q: IrqSafeSpinLock::new(Some(event_q)),

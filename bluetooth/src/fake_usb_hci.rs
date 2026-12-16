@@ -435,7 +435,7 @@ impl FakeUsbHci {
                 // legacy devices take none, newgen take [0xFF];
                 // either is a version query in bootloader mode.
                 let mut ret = vec![0u8];
-                ret.extend_from_slice(&[TLV_CNVI_BT, 4, 0x00, 0x00, 0x17, 0x37]);
+                ret.extend_from_slice(&[TLV_CNVI_BT, 4, 0x00, 0x37, 0x17, 0x00]);
                 ret.extend_from_slice(&[TLV_IMAGE_TYPE, 1, IMG_TYPE_BOOTLOADER]);
                 ret.extend_from_slice(&[TLV_LIMITED_CCE, 1, 0x00]);
                 ret.extend_from_slice(&[TLV_SBE_TYPE, 1, 0x01]);

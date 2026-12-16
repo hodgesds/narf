@@ -11,8 +11,12 @@
 //! a few polls, a page cache per die, and a sparse array with NAND
 //! semantics (program ANDs the cache in, erase sets a block to
 //! `0xff`). It refuses a program or erase without write enable or
-//! while blocks are locked, a page read while OTP mode is on, and a
-//! column whose plane bit is wrong. Bitflip counts, uncorrectable
+//! while blocks are locked, a page read while OTP mode is on (on parts
+//! without OTP pages), and a column whose plane bit is wrong. Parts
+//! with OTP pages get the MT29F2G01ABAGD OTP area: in OTP mode page
+//! reads and programs go to the OTP pages (factory pages and a locked
+//! area fail to program), and in the OTP lock state a program locks
+//! the user area and a read gives zeros once it is locked. Bitflip counts, uncorrectable
 //! pages and program or erase failures are injected per row, and are
 //! only reported while the configuration register has ECC on. Every
 //! operation is logged so the smokes can check what the driver sent.
@@ -28,10 +32,11 @@ use narf_lib::sync::IrqSafeSpinLock;
 
 use crate::spi_mem::{SpiMem, SpiMemData, SpiMemOp};
 use crate::spinand::{
-    self, op, BbtEntry, OobLayout, ReadIdMethod, SpinandInfo, CFG_ECC_ENABLE, CFG_OTP_ENABLE,
-    CFG_QUAD_ENABLE, REG_BLOCK_LOCK, REG_CFG, REG_STATUS,
+    self, op, BbtEntry, OobLayout, OtpOps, ReadIdMethod, SpinandInfo, CFG_ECC_ENABLE,
+    CFG_OTP_ENABLE, CFG_QUAD_ENABLE, MICRON_MT29F2G01ABAGD_CFG_OTP_STATE, REG_BLOCK_LOCK, REG_CFG,
+    REG_STATUS,
 };
-use crate::{MtdError, MtdType, OobMode, OobReadOps, OobWriteOps};
+use crate::{otp_op, MtdError, MtdType, OobMode, OobReadOps, OobWriteOps, OtpInfo};
 
 // ── The chip model ──────────────────────────────────────────────────
 
@@ -78,6 +83,10 @@ struct State {
     erase_fail: BTreeSet<(usize, u32)>,
     log: Vec<Logged>,
     fault: Option<&'static str>,
+    /// `(target, OTP page)` → page and OOB.
+    otp: BTreeMap<(usize, u32), Vec<u8>>,
+    /// The user OTP area is locked.
+    otp_locked: bool,
 }
 
 impl State {
@@ -120,6 +129,17 @@ impl State {
 
     /// The plane of the block the die's cache was last loaded from or
     /// is about to be programmed to (`None` before any page read).
+    /// The part has OTP pages.
+    fn has_otp(&self) -> bool {
+        self.info().otp.ops != OtpOps::None
+    }
+
+    /// Pages of the OTP area: factory then user.
+    fn otp_pages(&self) -> u32 {
+        let otp = self.info().otp;
+        otp.user.start_page + otp.user.npages
+    }
+
     fn last_plane(&self) -> Option<u32> {
         let planes = self.info().memorg.planes_per_lun;
         self.log
@@ -278,6 +298,25 @@ impl SpiMem for Model {
                 st.target = buf[0] as usize;
             }
             (op::WR_EN, SpiMemData::None) => st.dies[t].wel = true,
+            (op::PAGE_READ, SpiMemData::None)
+                if o.addr_nbytes == 3 && st.has_otp() && st.dies[t].cfg & CFG_OTP_ENABLE != 0 =>
+            {
+                let cfg = st.dies[t].cfg;
+                let row = o.addr as u32;
+                let len = st.page_len();
+                if cfg & MICRON_MT29F2G01ABAGD_CFG_OTP_STATE != 0 {
+                    // The lock state: zeros once the area is locked.
+                    let v = if st.otp_locked { 0 } else { 0xff };
+                    st.dies[t].cache = vec![v; len];
+                } else {
+                    if row >= st.otp_pages() {
+                        return st.fail("OTP page read past the OTP area");
+                    }
+                    let page = st.otp.get(&(t, row)).cloned().unwrap_or(vec![0xff; len]);
+                    st.dies[t].cache = page;
+                }
+                st.busy_polls = 1;
+            }
             (op::PAGE_READ, SpiMemData::None) if o.addr_nbytes == 3 => {
                 if st.dies[t].cfg & CFG_OTP_ENABLE != 0 {
                     return st.fail("page read in OTP mode");
@@ -325,6 +364,39 @@ impl SpiMem for Model {
                 die.cache[col..col + buf.len()].copy_from_slice(buf);
                 // Remember the plane bit for PROG_EXEC.
                 die.load_plane = plane;
+            }
+            (op::PROG_EXEC, SpiMemData::None)
+                if o.addr_nbytes == 3 && st.dies[t].cfg & CFG_OTP_ENABLE != 0 =>
+            {
+                if !st.has_otp() {
+                    return st.fail("program in OTP mode");
+                }
+                if !st.dies[t].wel {
+                    return st.fail("program without write enable");
+                }
+                st.dies[t].wel = false;
+                st.busy_polls = 2;
+                let row = o.addr as u32;
+                let user_start = st.info().otp.user.start_page;
+                if st.dies[t].cfg & MICRON_MT29F2G01ABAGD_CFG_OTP_STATE != 0 {
+                    if row != 0 {
+                        return st.fail("OTP lock not at row 0");
+                    }
+                    st.otp_locked = true;
+                    st.dies[t].status &= !spinand::STATUS_PROG_FAILED;
+                } else if row >= st.otp_pages() {
+                    return st.fail("OTP program past the OTP area");
+                } else if row < user_start || st.otp_locked {
+                    st.dies[t].status |= spinand::STATUS_PROG_FAILED;
+                } else {
+                    st.dies[t].status &= !spinand::STATUS_PROG_FAILED;
+                    let len = st.page_len();
+                    let cache = st.dies[t].cache.clone();
+                    let page = st.otp.entry((t, row)).or_insert(vec![0xff; len]);
+                    for (p, c) in page.iter_mut().zip(cache) {
+                        *p &= c;
+                    }
+                }
             }
             (op::PROG_EXEC, SpiMemData::None) if o.addr_nbytes == 3 => {
                 if !st.dies[t].wel {
@@ -870,3 +942,144 @@ fn smoke_spinand_targets_and_planes() -> TestResult {
 }
 
 kernel_test_in!("drivers/storage/mtd", smoke_spinand_targets_and_planes);
+
+// ── OTP areas (nand/spi/otp.c, micron.c) ────────────────────────────
+
+fn smoke_spinand_otp_areas() -> TestResult {
+    let info = part(spinand::MICRON, "MT29F2G01ABAGD");
+    let model = Model::new(spinand::MFR_MICRON, info);
+    // Two factory pages, written at the factory.
+    let ps = 2048 + 128;
+    let fact = pattern(2 * ps, 7);
+    {
+        let mut st = model.0.lock();
+        st.otp.insert((0, 0), fact[..ps].to_vec());
+        st.otp.insert((0, 1), fact[ps..].to_vec());
+    }
+    let (mtd, nand) = match spinand::new_device_with_chip("spi0.0", Box::new(model.clone())) {
+        Ok(v) => v,
+        Err(_) => return TestResult::Fail("MT29F2G01ABAGD not detected"),
+    };
+    kt_assert_eq!(model.fault(), None);
+    kt_assert_eq!(nand.otp_page_size(), ps);
+    kt_assert_eq!(nand.user_otp_size(), 12 * ps as u64);
+    kt_assert_eq!(nand.fact_otp_size(), 2 * ps as u64);
+    kt_assert_eq!(
+        mtd.otp_ops(),
+        otp_op::FACT_INFO
+            | otp_op::FACT_READ
+            | otp_op::USER_INFO
+            | otp_op::USER_READ
+            | otp_op::USER_WRITE
+            | otp_op::USER_LOCK
+    );
+    let otp_off = |model: &Model| {
+        model.die(0).cfg & (CFG_OTP_ENABLE | MICRON_MT29F2G01ABAGD_CFG_OTP_STATE) == 0
+    };
+
+    // One region per area, unlocked.
+    let user = OtpInfo {
+        start: 0,
+        length: 12 * ps as u32,
+        locked: 0,
+    };
+    kt_assert_eq!(mtd.get_user_prot_info(12), Ok(vec![user]));
+    kt_assert_eq!(
+        mtd.get_fact_prot_info(4096),
+        Ok(vec![OtpInfo {
+            length: 2 * ps as u32,
+            ..user
+        }])
+    );
+    kt_assert_eq!(mtd.get_user_prot_info(11), Err(MtdError::Invalid));
+    kt_assert!(otp_off(&model));
+
+    // The factory area reads back page by page, OOB included, raw.
+    let _ = model.take_log();
+    let mut buf = vec![0u8; 2 * ps];
+    kt_assert_eq!(mtd.read_fact_prot_reg(0, &mut buf), Ok(2 * ps));
+    kt_assert_eq!(buf, fact);
+    let log = model.take_log();
+    let rows: Vec<u64> = log
+        .iter()
+        .filter(|l| l.opcode == op::PAGE_READ)
+        .map(|l| l.addr)
+        .collect();
+    kt_assert_eq!(rows, vec![0, 1]);
+    kt_assert!(log
+        .iter()
+        .filter(|l| l.opcode == op::PAGE_READ)
+        .all(|l| !l.ecc));
+    kt_assert!(otp_off(&model));
+    // A range past the area is refused whole, not clipped.
+    let mut buf = vec![0u8; 16];
+    kt_assert_eq!(
+        mtd.read_fact_prot_reg(2 * ps as u64 - 8, &mut buf),
+        Err(MtdError::Invalid)
+    );
+
+    // A user write across a page boundary lands in OTP pages 2 and 3;
+    // the rest of each page stays erased.
+    let data = pattern(500, 3);
+    kt_assert_eq!(mtd.write_user_prot_reg(2000, &data), Ok(500));
+    kt_assert_eq!(model.fault(), None);
+    kt_assert!(otp_off(&model));
+    {
+        let st = model.0.lock();
+        let p2 = st.otp.get(&(0, 2)).cloned().unwrap_or_default();
+        let p3 = st.otp.get(&(0, 3)).cloned().unwrap_or_default();
+        kt_assert_eq!(p2.len(), ps);
+        kt_assert_eq!(&p2[2000..], &data[..ps - 2000]);
+        kt_assert!(p2[..2000].iter().all(|&b| b == 0xff));
+        kt_assert_eq!(&p3[..500 - (ps - 2000)], &data[ps - 2000..]);
+        kt_assert!(p3[500 - (ps - 2000)..].iter().all(|&b| b == 0xff));
+        // The main array was not touched.
+        kt_assert!(!st.array.contains_key(&(0, 2)));
+    }
+    let mut back = vec![0u8; 500];
+    kt_assert_eq!(mtd.read_user_prot_reg(2000, &mut back), Ok(500));
+    kt_assert_eq!(back, data);
+    kt_assert_eq!(
+        mtd.write_user_prot_reg(12 * ps as u64, &[0]),
+        Err(MtdError::Invalid)
+    );
+    // The normal array still reads with OTP mode off.
+    let mut page = vec![0u8; 2048];
+    kt_assert_eq!(mtd.read(0, &mut page).map(|_| ()), Ok(()));
+    kt_assert_eq!(model.fault(), None);
+
+    // Locking programs row 0 in the lock state; the area then reads
+    // as locked and refuses programs.
+    kt_assert_eq!(mtd.lock_user_prot_reg(0, 12 * ps as u64), Ok(()));
+    kt_assert!(model.0.lock().otp_locked);
+    kt_assert!(otp_off(&model));
+    kt_assert_eq!(
+        mtd.get_user_prot_info(12),
+        Ok(vec![OtpInfo { locked: 1, ..user }])
+    );
+    kt_assert_eq!(mtd.write_user_prot_reg(0, &[0]), Err(MtdError::Io));
+    kt_assert!(otp_off(&model));
+    kt_assert_eq!(nand.cfg(0), Some(model.die(0).cfg));
+    kt_assert_eq!(
+        mtd.lock_user_prot_reg(0, 12 * ps as u64 + 1),
+        Err(MtdError::Invalid)
+    );
+    kt_assert_eq!(model.fault(), None);
+
+    // A part without OTP pages offers no OTP hooks.
+    let info = part(spinand::WINBOND, "W25N02KV");
+    let model = Model::new(spinand::MFR_WINBOND, info);
+    let (mtd, _) = match spinand::new_device_with_chip("spi0.1", Box::new(model.clone())) {
+        Ok(v) => v,
+        Err(_) => return TestResult::Fail("W25N02KV not detected"),
+    };
+    kt_assert_eq!(mtd.otp_ops(), 0);
+    let mut buf = [0u8; 4];
+    kt_assert_eq!(
+        mtd.read_user_prot_reg(0, &mut buf),
+        Err(MtdError::NotSupported)
+    );
+    kt_assert_eq!(model.fault(), None);
+    TestResult::Pass
+}
+kernel_test_in!("drivers/storage/mtd", smoke_spinand_otp_areas);

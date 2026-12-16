@@ -87,7 +87,7 @@ The newest cap-gated family is `PlatformDriver` (`CapKind::PlatformDriver`,
 (tracker #2448): `narf_register_acpi_driver` / `narf_unregister_acpi_driver`,
 `narf_aml_evaluate_method`, `narf_acpi_find_devices_by_hid`,
 `narf_acpi_register_notify_handler` / `narf_acpi_unregister_notify_handler`,
-`narf_led_register` / `narf_led_unregister`,
+`narf_led_register` / `narf_led_unregister`, `narf_led_register_multicolor`,
 `narf_led_register_trigger` / `narf_led_unregister_trigger`,
 `narf_led_fw_count` / `narf_led_fw_describe` / `narf_led_fw_claim` /
 `narf_led_fw_release` / `narf_led_fw_drive` (the firmware GPIO/PWM LED

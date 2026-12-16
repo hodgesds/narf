@@ -130,6 +130,8 @@ fn is_infra_path(rel: &str) -> bool {
         || rel == ".cargo/config"
         || rel.starts_with(".github/")
         || rel.starts_with("build/cargo-narf/")
+        || rel.starts_with("build/linker/")
+        || rel == "build/frame-budget.txt"
         || rel == "run_ci_locally.sh"
 }
 

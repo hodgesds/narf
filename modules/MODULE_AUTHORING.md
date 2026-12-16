@@ -379,7 +379,8 @@ So the surface is small and grows deliberately. Today:
 | `narf_acpi_register_notify_handler` | `(*const u8, usize, usize, u64) -> i32` | subscribe a handler to ACPI notify events on a path; `-ENODEV` unknown path, `-EEXIST` duplicate; requires `PlatformDriver` |
 | `narf_acpi_unregister_notify_handler` | `(*const u8, usize, usize) -> i32` | remove a notify subscription; `-ENODEV` when absent; requires `PlatformDriver` |
 | `narf_led_register` | `(*const u8, usize, u32, usize, usize, usize, u64, *const u8, usize) -> i32` | publish an LED with set/get/trigger callbacks and an optional default trigger; requires `PlatformDriver` |
-| `narf_led_unregister` | `(*const u8, usize) -> i32` | remove an LED (driven off first); `-ENODEV` when absent; requires `PlatformDriver` |
+| `narf_led_unregister` | `(*const u8, usize) -> i32` | remove an LED, single-color or multicolor (driven off first); `-ENODEV` when absent; requires `PlatformDriver` |
+| `narf_led_register_multicolor` | `(*const u8, usize, *const u32, usize, u32, usize, u64, *const u8, usize) -> i32` | publish a multicolor LED: name, `LED_COLOR_ID_*` channel table, max brightness, `set_channels(cookie, levels, n)`, cookie, optional default trigger; sysfs gains `multi_index` / `multi_intensity`; requires `PlatformDriver` |
 | `narf_led_register_trigger` | `(*const u8, usize, usize, u64) -> i32` | publish a trigger: `compute(cookie, value, max) -> level`; requires `PlatformDriver` |
 | `narf_led_unregister_trigger` | `(*const u8, usize) -> i32` | remove a trigger; `-EBUSY` while LEDs use it; requires `PlatformDriver` |
 | `narf_led_register_trigger_attrs` | `(*const u8, usize, *const u8, usize, usize, usize, u64) -> i32` | publish a trigger with per-LED sysfs attributes (NUL/newline-separated names): `compute(cookie, led, max, elapsed_ms) -> level`, optional `validate(cookie, attr, attr_len, value, value_len) -> errno`; requires `PlatformDriver` |
@@ -460,6 +461,15 @@ stores the written values per LED, and the trigger's `compute` reads
 them back with `narf_led_trigger_param` using the LED id it was
 called with. A store restarts the trigger's phase on that LED, and an
 optional `validate` callback can refuse a value with `-EINVAL`.
+A LED with several colored channels (an RGB status LED, a
+white-plus-amber charge LED) registers with
+`narf_led_register_multicolor` instead of `narf_led_register`: it
+lists its channel colors as Linux `LED_COLOR_ID_*` values, and the
+LED class keeps brightness, the per-channel `multi_intensity` values
+and the trigger. The module gets one `set_channels` call with every
+channel's level already scaled (`brightness * intensity /
+max_brightness`), so a trigger blinks the LED in the color userspace
+chose. `narf_led_unregister` removes it like any module LED.
 GPIO and PWM LEDs that the firmware describes (`gpio-leds` and
 `pwm-leds` Devicetree nodes) are driven by the module-only
 `drivers/leds/gpio_leds` (`leds-gpio`) and `drivers/leds/pwm_leds`
