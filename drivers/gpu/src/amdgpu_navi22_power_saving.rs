@@ -20,8 +20,9 @@
 //!    a UMD pstate exits (`smu_v11_0_deep_sleep_control`,
 //!    `smu_v11_0_gfx_ulv_control`), and sends `DisallowGfxOff` only when it
 //!    enabled FEATURE_GFXOFF itself.
-//! 4. The UCLK hard minimum lowered to what the display admission validated
-//!    (`dcn3_update_clocks`; DC sets no FCLK floor).
+//! 4. The memory DPM grant: from here `dcn3_update_clocks` owns the UCLK
+//!    hard minimum, the context's `dramclk` while it supports the DRAM clock
+//!    change and the top level while not (DC sets no FCLK floor).
 //! 5. After the owner lock is released, the platform starts the GFXOFF
 //!    controller, which gates GFX (`amdgpu_gfx_off_ctrl(true)`).
 //!
@@ -119,7 +120,8 @@ pub struct Applied {
     /// PMFW bits enabled here (and disabled again by `remove`).
     pub smu_bits: u64,
     pub blocks: Blocks,
-    /// The UCLK hard minimum in MHz after the change, when moved.
+    /// With memory DPM granted: the UCLK hard minimum in MHz it left in
+    /// force (`ClockManager::memory_dpm`).
     pub uclk_floor_mhz: Option<u16>,
 }
 
@@ -286,8 +288,9 @@ pub(crate) async unsafe fn apply(
         }
     }
     if plan.policy.gate(Feature::MemoryDpm) == policy::Gate::Allowed {
-        let mhz = admission.unwrap_or_default().min_uclk_mhz;
-        if parts.smu.state() != smu::State::DisplayPowerReady || mhz == 0 {
+        if parts.smu.state() != smu::State::DisplayPowerReady
+            || admission.unwrap_or_default().min_uclk_mhz == 0
+        {
             return Err(Error::NoDisplay);
         }
         let clocks = parts
@@ -295,14 +298,8 @@ pub(crate) async unsafe fn apply(
             .as_deref_mut()
             .ok_or(Error::NoDisplay)?
             .clock_manager();
-        clocks
-            .hard_min(
-                crate::amdgpu_dcn30_clk::Clock::Memory,
-                u32::from(mhz) * 1000,
-            )
-            .await
-            .map_err(Error::Clocks)?;
-        applied.uclk_floor_mhz = Some(mhz);
+        let mhz = clocks.memory_dpm(true).await.map_err(Error::Clocks)?;
+        applied.uclk_floor_mhz = Some(u16::try_from(mhz).unwrap_or(u16::MAX));
         r.applied = applied;
     }
     Ok(applied)
@@ -325,18 +322,12 @@ pub(crate) async unsafe fn remove(
     r.removed = true;
     let applied = r.applied;
     if applied.uclk_floor_mhz.is_some() {
-        let clock = crate::amdgpu_dcn30_clk::Clock::Memory;
         let clocks = parts
             .pipeline
             .as_deref_mut()
             .ok_or(Error::NoDisplay)?
             .clock_manager();
-        let top = clocks
-            .levels()
-            .ok_or(Error::NoDisplay)?
-            .range(clock)
-            .max_khz();
-        clocks.hard_min(clock, top).await.map_err(Error::Clocks)?;
+        clocks.memory_dpm(false).await.map_err(Error::Clocks)?;
     }
     if applied.smu_bits != 0 {
         // SAFETY: switching off bits this path enabled.

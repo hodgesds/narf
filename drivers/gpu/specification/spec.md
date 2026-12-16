@@ -12932,12 +12932,14 @@ common→gmc→ih→gfx→sdma, reverse to ungate, GC under RLC safe mode),
 `Smu::update_gating_features(mask, enable)` (only `GATING_FEATURES`,
 smu_cmn_feature_update_enable_state with running-set and protection checks;
 an enable asks only for the bits the board's `FeaturesToRun` lists, `Applied::
-smu_bits` records what runs), and the UCLK hard minimum at the admitted floor
-(`ClockManager::hard_min`, UCLK only: DC sets no FCLK floor). It then starts
-the GFXOFF controller. The PMFW bits normally already run from SMU hw_init
-(`BootPolicy::with_init`); the apply enables only those still off (after a
-`pp_features` removal), sending `DisallowGfxOff` only when it enabled
-FEATURE_GFXOFF itself.
+smu_bits` records what runs), and the memory DPM grant
+(`ClockManager::memory_dpm(true)`: the UCLK hard minimum then follows
+`dcn3_update_clocks` — the context's `dramclk` while it supports the DRAM
+clock change, the top level while not; a relit display keeps the grant; DC
+sets no FCLK floor). It then starts the GFXOFF controller. The PMFW bits
+normally already run from SMU hw_init (`BootPolicy::with_init`); the apply
+enables only those still off (after a `pp_features` removal), sending
+`DisallowGfxOff` only when it enabled FEATURE_GFXOFF itself.
 Status/control reads that return all ones fail with `DeviceGone`, and only
 such a read logs its discovery block, BAR5 byte address and the number of
 register writes by that gating owner. RLC_CGTT_MGCG_OVERRIDE alone is a

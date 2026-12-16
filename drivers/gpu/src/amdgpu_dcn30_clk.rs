@@ -833,17 +833,6 @@ impl ClockManager {
     pub fn memory_dpm_granted(&self) -> bool {
         self.engine.memory_dpm
     }
-    /// Temporary: the power-saving path's direct UCLK floor until it moves
-    /// to [`ClockManager::memory_dpm`].
-    pub(crate) async fn hard_min(&mut self, clock: Clock, khz: u32) -> Result<(), Error> {
-        if self.engine.state != State::Configured {
-            return Err(Error::Busy);
-        }
-        if clock != Clock::Memory {
-            return Err(Error::Invalid);
-        }
-        self.engine.runtime_floor(clock, khz).await
-    }
 }
 /// `dcn3_notify_wm_ranges`' three DAL messages, and nothing else.
 impl crate::amdgpu_dcn30_watermarks::DalMailbox for ClockManager {
