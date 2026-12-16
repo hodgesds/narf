@@ -170,7 +170,7 @@ pub struct x86_64::kernel_ctx::KernelContext {
 }
 #[cfg(target_arch = "aarch64")]
 pub struct aarch64::kernel_ctx::KernelContext {
-    /* x19-x29, SP, PC, DAIF, opaque SCTLR/GCR state */
+    /* x19-x29, SP, PC, DAIF, opaque SCTLR/GCR/TCO state, d8-d15 */
 }
 #[cfg(target_arch = "x86_64")]
 pub unsafe extern "C" fn x86_64::kernel_ctx::kernel_switch(
