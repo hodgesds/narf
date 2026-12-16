@@ -1944,7 +1944,7 @@ unsafe fn setup_queue(
     if qsize == 0 {
         qsize = 1;
     }
-    let buf = narf_io::dma_alloc_coherent(&dma, 4096, DomainId::DRIVER_0)
+    let buf = narf_io::dma_alloc_coherent(dma, 4096, DomainId::DRIVER_0)
         .map_err(|_| VirtioPciError::BarMapFailed)?;
     let layout =
         VirtqueueLayout::new(qsize, buf.dma_addr().raw()).ok_or(VirtioPciError::QueueTooSmall)?;
