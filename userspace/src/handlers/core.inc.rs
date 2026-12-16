@@ -1642,6 +1642,8 @@ pub fn init_per_task_state() {
     narf_filesystem::procfs::net::register_table("net/unix", crate::socket::proc_sockets::render_unix);
     // `/proc/net/tls_stat` (`tls_proc_init`).
     narf_filesystem::procfs::net::register_table("net/tls_stat", crate::socket::render_tls_stat);
+    // `/proc/net/xfrm_stat` (`xfrm_proc_init`).
+    crate::socket::xfrm::install_proc();
     // `/proc/narf/tasks`: scheduler tasks `/proc` does not list, and what
     // they still hold (see `narf_tasks_report`).
     narf_filesystem::procfs::register_proc("narf/tasks", Arc::new(NarfTasksFile));

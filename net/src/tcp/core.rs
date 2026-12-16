@@ -647,12 +647,21 @@ fn emit_tcb_frame_on(
         discard(frame);
         return Ok(());
     }
-    let accepted = is_ipv6
-        || crate::tcp_stack::nf_tx_filter_in(
+    let accepted = if is_ipv6 {
+        // IPsec output for IPv6 (IPv4's is in `nf_tx_filter_in`).
+        !(crate::xfrm::active()
+            && crate::xfrm::output::local_out(
+                net_ns_id,
+                &frame.bytes()[crate::pkt::ETH_HDR_LEN..],
+                dev.mtu,
+            ) == crate::xfrm::output::Out::Consumed)
+    } else {
+        crate::tcp_stack::nf_tx_filter_in(
             net_ns_id,
             iface_name,
             &mut frame.bytes_mut()[crate::pkt::ETH_HDR_LEN..],
-        ) == crate::netfilter::Verdict::Accept;
+        ) == crate::netfilter::Verdict::Accept
+    };
     if !accepted {
         discard(frame);
         return Ok(());

@@ -272,9 +272,9 @@ impl SocketFile {
                 if !capable(crate::handlers::CAP_NET_ADMIN) {
                     return Some(EPERM_R);
                 }
-                // LINUX-GAP: xfrm_user_policy — NARF has no IPsec, which is
-                // what a kernel without CONFIG_XFRM answers.
-                ENOPROTOOPT_R
+                // `xfrm_user_policy`; the socket's options are not involved.
+                drop(o);
+                return Some(self.xfrm_policy_opt(name, value));
             }
             _ => return None,
         };
