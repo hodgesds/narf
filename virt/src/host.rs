@@ -42,7 +42,7 @@ use alloc::vec::Vec;
 
 use crate::abi::*;
 use crate::clock::VmClock;
-use crate::irq::{validate_vector, IrqState, PendingIrq, RoutingEntry};
+use crate::irq::{validate_vector, IrqState, MsiDelivery, MsiDest, PendingIrq, RoutingEntry};
 use crate::memslot::{Memslot, MemslotRegistry, NoPinValidator, PinValidator, MAX_MEMSLOTS};
 use crate::vcpu::{
     filter_cpuid, ExitReason, NoBackend, Regs, Sregs, Vcpu, VcpuBackend, MAX_CPUID_ENTRIES,
@@ -251,6 +251,21 @@ impl Vm {
                 // VMM never calls this.
                 Err(Errno::Enosys)
             }
+            KVM_GET_IRQCHIP | KVM_SET_IRQCHIP | KVM_GET_PIT | KVM_SET_PIT | KVM_GET_PIT2
+            | KVM_SET_PIT2 | KVM_REINJECT_CONTROL => {
+                // State of an in-kernel irqchip/PIT that does
+                // not exist: ENXIO, as Linux answers when no
+                // irqchip was created — not a zeroed state
+                // image a VMM could mistake for a real chip,
+                // and not the unknown-ioctl EINVAL.
+                Err(Errno::Enxio)
+            }
+            KVM_CREATE_PIT | KVM_CREATE_PIT2 => {
+                // Same honesty as CREATE_IRQCHIP: the PIT is
+                // the VMM's to emulate in this model, and
+                // KVM_CAP_PIT answers 0.
+                Err(Errno::Enosys)
+            }
             KVM_IRQ_LINE => {
                 let buf = buf.ok_or(Errno::Efault)?;
                 if buf.len() < 8 {
@@ -260,8 +275,12 @@ impl Vm {
                     irq: get_u32(buf, 0),
                     level: get_u32(buf, 4),
                 };
-                if let Some(irq) = self.irq.set_gsi_level(level.irq, level.level != 0) {
-                    queue_on_first_vcpu(self, irq);
+                // Userspace irqchip: only an MSI route can
+                // deliver, to the vCPU its address word
+                // names. Unrouted/irqchip GSIs are ENXIO
+                // (set_gsi_level), never recorded success.
+                if let Some(delivery) = self.irq.set_gsi_level(level.irq, level.level != 0)? {
+                    queue_msi(self, delivery)?;
                 }
                 Ok(0)
             }
@@ -338,8 +357,9 @@ impl Vm {
                     devid: get_u32(buf, 16),
                     pad: [0; 12],
                 };
-                let irq = self.irq.signal_msi(&msi);
-                queue_on_first_vcpu(self, irq);
+                if let Some(delivery) = self.irq.signal_msi(&msi)? {
+                    queue_msi(self, delivery)?;
+                }
                 Ok(0)
             }
             KVM_SET_CLOCK => {
@@ -584,6 +604,13 @@ impl Vm {
                 let buf = buf.ok_or(Errno::Efault)?;
                 write_cpuid_entries(buf, &vcpu.cpuid)
             }
+            KVM_GET_LAPIC | KVM_SET_LAPIC => {
+                // No in-kernel LAPIC exists to read or write;
+                // the VMM owns LAPIC state in the userspace
+                // irqchip model. ENXIO, as Linux without an
+                // irqchip — never a fabricated register image.
+                Err(Errno::Enxio)
+            }
             KVM_INTERRUPT => {
                 let buf = buf.ok_or(Errno::Efault)?;
                 if buf.len() < 4 {
@@ -733,11 +760,15 @@ impl KvmHost {
             KVM_CAP_NR_VCPUS => MAX_VCPUS as i64,
             KVM_CAP_MAX_VCPUS => MAX_VCPUS as i64,
             KVM_CAP_NR_MEMSLOTS => MAX_MEMSLOTS as i64,
-            // Not implemented yet, however close the foundations
+            // Not advertised, however close the foundations
             // are: in-kernel irqchip/PIT, irqfd/ioeventfd eventfd
-            // wiring, GSI routing delivery, coalesced MMIO, TSC
-            // scaling applied by a backend, HLT exit delivery
-            // (needs the execution loop), signal-MSI delivery.
+            // wiring, coalesced MMIO, TSC scaling applied by a
+            // backend, HLT exit delivery (needs the execution
+            // loop). GSI routing / SIGNAL_MSI deliver decoded
+            // fixed/NMI MSIs to the addressed vCPU, but irqchip
+            // routes and the other delivery modes are refused,
+            // so the routing/signal-MSI caps stay 0 until the
+            // full Linux surface delivers.
             // XSAVE/XCRS ioctls round-trip stored state
             // that the SVM backend now applies on guest
             // entry (guest XSAVE area sync), and DEBUGREGS
@@ -915,12 +946,26 @@ impl KvmHost {
         vm.dispatch_vcpu(vcpu_id, cmd, arg, buf, backend, now_ns)
     }
 }
-fn queue_on_first_vcpu(vm: &mut Vm, irq: PendingIrq) {
-    // MSI destination decoding needs the LAPIC model (P3b).
-    // Until then the message is queued on the first vCPU so it
-    // is recorded and wakes a halted vCPU, not dropped.
-    if let Some(vcpu) = vm.vcpus.first_mut() {
-        vcpu.inject(irq);
+/// Queue a decoded MSI on the vCPU(s) it addresses. A
+/// destination naming no existing vCPU is `ENXIO` — the
+/// message is refused, not dropped under a success return
+/// and never delivered to vCPU 0 by default.
+fn queue_msi(vm: &mut Vm, delivery: MsiDelivery) -> KvmResult<()> {
+    match delivery.dest {
+        MsiDest::Vcpu(id) => {
+            let vcpu = vm.vcpu_mut(id).ok_or(Errno::Enxio)?;
+            vcpu.inject(delivery.irq);
+            Ok(())
+        }
+        MsiDest::Broadcast => {
+            if vm.vcpus.is_empty() {
+                return Err(Errno::Enxio);
+            }
+            for vcpu in vm.vcpus.iter_mut() {
+                vcpu.inject(delivery.irq);
+            }
+            Ok(())
+        }
     }
 }
 
@@ -1205,6 +1250,28 @@ mod tests {
             host.dispatch(Fd::Vm(vm), KVM_CREATE_IRQCHIP, 0, None),
             Err(Errno::Enosys)
         );
+        // In-kernel irqchip/PIT/LAPIC state ioctls: ENXIO (no
+        // such chip), PIT creation ENOSYS like CREATE_IRQCHIP.
+        for cmd in [
+            KVM_GET_IRQCHIP,
+            KVM_SET_IRQCHIP,
+            KVM_GET_PIT,
+            KVM_SET_PIT,
+            KVM_GET_PIT2,
+            KVM_SET_PIT2,
+            KVM_REINJECT_CONTROL,
+        ] {
+            assert_eq!(host.dispatch(Fd::Vm(vm), cmd, 0, None), Err(Errno::Enxio));
+        }
+        for cmd in [KVM_CREATE_PIT, KVM_CREATE_PIT2] {
+            assert_eq!(host.dispatch(Fd::Vm(vm), cmd, 0, None), Err(Errno::Enosys));
+        }
+        for cmd in [KVM_GET_LAPIC, KVM_SET_LAPIC] {
+            assert_eq!(
+                host.dispatch(Fd::Vcpu { vm, vcpu }, cmd, 0, None),
+                Err(Errno::Enxio)
+            );
+        }
         // IRQFD/IOEVENTFD assign: caps answer 0 and no
         // eventfd wiring exists, so an assign is honest
         // ENOSYS — never a recorded binding that cannot
@@ -1245,6 +1312,82 @@ mod tests {
         assert_eq!(
             host.dispatch(Fd::Vm(vm), KVM_IOEVENTFD, 0, Some(&mut ioeventfd)),
             Err(Errno::Einval)
+        );
+    }
+
+    #[test]
+    fn userspace_irqchip_msi_delivery() {
+        let (mut host, vm, _vcpu) = host_with_vm_vcpu();
+        // Second vCPU so destination decoding is observable.
+        assert_eq!(host.dispatch(Fd::Vm(vm), KVM_CREATE_VCPU, 1, None), Ok(1));
+        let pending = |host: &mut KvmHost, id: u32| {
+            host.vm_mut(vm)
+                .unwrap()
+                .vcpus
+                .iter()
+                .find(|v| v.id == id)
+                .unwrap()
+                .pending
+                .clone()
+        };
+        // SIGNAL_MSI addressed to vCPU 1 queues there only.
+        let mut msi = [0u8; 32];
+        put_u32(&mut msi, 0, 0xfee0_1000);
+        put_u32(&mut msi, 8, 0x41);
+        assert_eq!(
+            host.dispatch(Fd::Vm(vm), KVM_SIGNAL_MSI, 0, Some(&mut msi)),
+            Ok(0)
+        );
+        assert!(pending(&mut host, 0).is_empty());
+        assert_eq!(pending(&mut host, 1), alloc::vec![PendingIrq::Vector(0x41)]);
+        // Destination naming no vCPU: ENXIO, nothing queued.
+        put_u32(&mut msi, 0, 0xfee0_7000);
+        assert_eq!(
+            host.dispatch(Fd::Vm(vm), KVM_SIGNAL_MSI, 0, Some(&mut msi)),
+            Err(Errno::Enxio)
+        );
+        // Broadcast reaches both.
+        put_u32(&mut msi, 0, 0xfee0_ff00);
+        put_u32(&mut msi, 8, 0x42);
+        assert_eq!(
+            host.dispatch(Fd::Vm(vm), KVM_SIGNAL_MSI, 0, Some(&mut msi)),
+            Ok(0)
+        );
+        assert_eq!(pending(&mut host, 0), alloc::vec![PendingIrq::Vector(0x42)]);
+        assert_eq!(pending(&mut host, 1).len(), 2);
+        // IRQ_LINE on an unrouted GSI: ENXIO, not fake success.
+        let mut line = [0u8; 8];
+        put_u32(&mut line, 0, 24);
+        put_u32(&mut line, 4, 1);
+        assert_eq!(
+            host.dispatch(Fd::Vm(vm), KVM_IRQ_LINE, 0, Some(&mut line)),
+            Err(Errno::Enxio)
+        );
+        // MSI route for GSI 24 -> vCPU 0, then IRQ_LINE delivers.
+        let mut routing = [0u8; 8 + 48];
+        put_u32(&mut routing, 0, 1);
+        put_u32(&mut routing, 8, 24); // gsi
+        put_u32(&mut routing, 12, KVM_IRQ_ROUTING_MSI);
+        put_u32(&mut routing, 24, 0xfee0_0000); // address_lo
+        put_u32(&mut routing, 32, 0x43); // data
+        assert_eq!(
+            host.dispatch(Fd::Vm(vm), KVM_SET_GSI_ROUTING, 0, Some(&mut routing)),
+            Ok(0)
+        );
+        assert_eq!(
+            host.dispatch(Fd::Vm(vm), KVM_IRQ_LINE, 0, Some(&mut line)),
+            Ok(0)
+        );
+        assert_eq!(pending(&mut host, 0).len(), 2);
+        // Irqchip-pin route: ENXIO at install, old table kept.
+        put_u32(&mut routing, 12, KVM_IRQ_ROUTING_IRQCHIP);
+        assert_eq!(
+            host.dispatch(Fd::Vm(vm), KVM_SET_GSI_ROUTING, 0, Some(&mut routing)),
+            Err(Errno::Enxio)
+        );
+        assert_eq!(
+            host.dispatch(Fd::Vm(vm), KVM_IRQ_LINE, 0, Some(&mut line)),
+            Ok(0)
         );
     }
 

@@ -68,7 +68,8 @@
 //!   `KVM_CREATE_IRQCHIP` stays `ENOSYS` in [`host`].
 //! - [`irq`]: userspace-irqchip injection path —
 //!   `KVM_INTERRUPT`, irqfd/ioeventfd tables and matching, GSI
-//!   routing types.
+//!   routing to decoded MSI delivery on the addressed vCPU
+//!   (irqchip-pin routes refused `ENXIO`; no in-kernel LAPIC).
 //! - [`clock`]: kvmclock pvclock page production,
 //!   steal-time production (guest half in
 //!   `memory/src/kvm_pv.rs`), TSC offset/scaling types.

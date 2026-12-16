@@ -46,12 +46,18 @@ VM: `CREATE_VCPU` (id < 128, duplicates `EEXIST`),
 replace, size-0 delete, readonly/dirty-log flags, guest-memfd
 refused, pin validation injected — frame/TCB ranges always
 refused; default validator is honest `ENOSYS` until the memory
-manager pin path is wired), `IRQ_LINE`, `SET_GSI_ROUTING`
-(irqchip + MSI entries; duplicate GSI refused — a deliberate
-deviation from Linux last-wins, revisit if a VMM depends on
-it), `IRQFD` / `IOEVENTFD` (assign/deassign tables and match
-rules), `SIGNAL_MSI` (queued; destination decoding needs the
-LAPIC model), `GET_CLOCK` / `SET_CLOCK`, `GET/SET_TSC_KHZ`
+manager pin path is wired), `IRQ_LINE` (MSI-routed GSIs
+only; unrouted/irqchip GSIs `ENXIO`), `SET_GSI_ROUTING`
+(MSI entries only — irqchip-pin entries `ENXIO`, no
+in-kernel irqchip exists; duplicate GSI refused — a
+deliberate deviation from Linux last-wins, revisit if a
+VMM depends on it), `IRQFD` / `IOEVENTFD` (assign refused
+`ENOSYS` until eventfd wiring; tables and match rules
+modelled), `SIGNAL_MSI` (destination + delivery mode
+decoded; fixed/NMI to the addressed vCPU, broadcast
+`0xff` to all; logical/lowest-priority/SMI/INIT/SIPI/
+ExtINT `ENOSYS`, unknown destination `ENXIO`),
+`GET_CLOCK` / `SET_CLOCK`, `GET/SET_TSC_KHZ`
 (stored; applied scaling needs a backend), VM-fd
 `CHECK_EXTENSION`.
 
@@ -144,8 +150,14 @@ bridge owns actual sleeping; `run_once` never sleeps.
 Userspace irqchip: VMM emulates LAPIC/IOAPIC/PIC, injects via
 `KVM_INTERRUPT`; irqfd binds eventfd→GSI, ioeventfd binds
 eventfd→PIO/MMIO address with optional datamatch (virtio
-notify); GSI routing resolves MSI routes to queued messages
-and records irqchip-route level state. Eventfd subsystem
+notify); GSI routing and `SIGNAL_MSI` decode the MSI
+address/data words and queue fixed/NMI delivery only on
+the addressed vCPU (vCPU id = APIC ID) — undeliverable
+routes/modes/destinations are refused (`ENXIO`/`ENOSYS`),
+never recorded under a success return, and there is no
+in-kernel LAPIC state to read (`GET/SET_LAPIC`,
+`GET/SET_IRQCHIP`, `GET/SET_PIT{,2}`, `REINJECT_CONTROL`
+→ `ENXIO`; `CREATE_PIT{,2}` → `ENOSYS`). Eventfd subsystem
 wiring (poll/wait queues) is the follow-up that calls
 `signal_irqfd` / `match_ioeventfd`.
 
@@ -177,7 +189,9 @@ These flip only when guest-visible delivery works end to end.
 
 ## Stubbed honest
 
-`CREATE_IRQCHIP` → `ENOSYS` (P3b in-kernel irqchip).
+`CREATE_IRQCHIP` / `CREATE_PIT{,2}` → `ENOSYS` (P3b
+in-kernel irqchip). In-kernel irqchip/PIT/LAPIC state
+ioctls → `ENXIO`. IRQFD/IOEVENTFD assign → `ENOSYS`.
 `RUN` with no backend → `ENOSYS` + `FAIL_ENTRY`.
 Memslot pinning with the default validator → `ENOSYS`.
 MP states other than RUNNABLE/HALTED → `EINVAL`.
