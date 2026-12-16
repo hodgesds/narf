@@ -12394,7 +12394,7 @@ enters D3hot. `runtime_resume`, after D0 and the config restore,
 runs `sienna_cichlid_baco_exit` (10 ms then ArmD3(BACO_SEQ_ULPS), or ExitBaco,
 BIOS_SCRATCH_6/7 cleared and `smu_v11_0_poll_baco_exit`'s 100 x 1 ms wait on
 THM_BACO_CNTL bit 8; errors logged and ignored, as Linux does), then rebuilds
-the owner through `into_recovery` (mode1, post, full bring-up, requested
+the owner through `into_resumed` (mode1, post, full bring-up, requested
 power saving re-applied, GFXOFF controller restarted) and puts the evicted
 buffers' domains back. Divergence: Linux resumes the IP blocks after
 `amdgpu_device_need_post`'s ASIC_Init; NARF rebuilds as recovery does. S3
@@ -13937,7 +13937,25 @@ Navi: when MP0 C2PMSG_81 shows a running SOS, `amdgpu_reset_navi22::Reset`
 caches PCI state (type-0 header, PCIe DevCtl/LnkCtl/DevCtl2/LnkCtl2 and
 Resizable BAR controls), clears bus mastering, and issues a mode1 reset through
 PMFW (`Mode1Reset`, PMFW >= 58.26) or else through the PSP
-(`GFX_CTRL_CMD_ID_MODE1_RST` after TOS ready). After the 500 ms settle — with no
+(`GFX_CTRL_CMD_ID_MODE1_RST` after TOS ready). Every message follows
+`smu_msg_v1_send_msg`: the first after load skips the pre-poll (SMU_FW_INIT);
+every later one first waits up to the message timeout for the previous
+response and is not sent while the mailbox still answers nothing
+(`Error::Timeout`, Linux `-ETIME`) or answers an undecodable status. Reset on
+init asks `GetSmuVersion`. `Reset::new_recovery(.., Some(smu_version))`
+(`ColdBoot::into_recovery`, for `amdgpu_device_gpu_recover`) takes the
+version the booted SMU owner read (`smu->smc_fw_version`, which
+`smu_cmn_get_smc_version` returns cached), runs with SMU_FW_RUNTIME and
+chooses SMU mode1 only with SOS alive (C2PMSG_81 != 0, "mode1 reset relies
+on PSP", as `sienna_cichlid_is_mode1_reset_supported`). A recovery after a
+PMFW message timed out (a `DisallowGfxOff` that never completed) therefore
+fails at the Mode1Reset pre-poll before any reset, PCI restore or post, as
+Linux's "GPU mode1 reset failed", instead of falling back to a PSP mode1 on
+a version query that timed out and posting a card that was not reset. The
+rebuild after S3 or BACO resume (`ColdBoot::into_resumed`, `None`) has no
+running PMFW to trust: it asks `GetSmuVersion` with the first message
+unpolled and the version alone decides, as before; Linux resets nothing
+there (the runtime PM divergence). After the 500 ms settle — with no
 MMIO while config space is reset — it restores and verifies config space,
 waits up to 2 s for the PSP bootloader (C2PMSG_35 bit 31) and 100 ms for NBIO
 MEMSIZE, and brackets the reset with the ATOM BIOS_SCRATCH_3 engine-hung flag.
