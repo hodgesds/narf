@@ -180,12 +180,9 @@ pub(crate) fn attributes() -> Vec<&'static str> {
 }
 
 fn reading(metrics: ApuMetrics) -> crate::amdgpu_hwmon::Reading {
-    let (vddgfx_mv, vddsoc_mv, sclk_mhz) = match metrics {
-        // METRICS_AVERAGE_GFXCLK is `ClockFrequency[CLOCK_GFXCLK]` on
-        // Renoir and `GfxclkFrequency` on SMU 13.0.4.
-        ApuMetrics::V12(m) => (m.vddgfx_mv, m.vddsoc_mv, m.gfxclk_mhz),
-        ApuMetrics::V13(m) => (m.vddgfx_mv, m.vddsoc_mv, m.gfxclk_mhz),
-    };
+    // METRICS_AVERAGE_GFXCLK is `ClockFrequency[CLOCK_GFXCLK]` on Renoir and
+    // `GfxclkFrequency` elsewhere; 14.0.0 reports both voltages as 0.
+    let (vddgfx_mv, vddsoc_mv, sclk_mhz) = metrics.vddgfx_vddsoc_sclk();
     crate::amdgpu_hwmon::Reading {
         // METRICS_TEMPERATURE_EDGE: `GfxTemperature / 100 *
         // SMU_TEMPERATURE_UNITS_PER_CENTIGRADES`, whole degrees.
@@ -304,7 +301,7 @@ pub(crate) fn attach() {
     // Firmware may retain this address as soon as either table transfer is
     // attempted, including a timeout. Keep the buffer even if setup fails.
     let owner = Box::leak(Box::new(owner));
-    if owner.version() == crate::amdgpu_smu::SmuVersion::V12 {
+    if owner.version() == Some(crate::amdgpu_smu::SmuVersion::V12) {
         if let Err(error) = owner.capture_display_levels(&mut mailbox) {
             let _ = writeln!(
                 narf_console::Writer,
