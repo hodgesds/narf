@@ -617,7 +617,7 @@ kernel_abi! {
     /// # Safety
     /// `name` must name `name_len` readable bytes; `out`/`out_len`
     /// must name writable storage of `cap` bytes / one `usize`.
-    requires narf_capabilities::CapKind::BusDevice;
+    requires (narf_capabilities::CapKind::BusDevice, CAP_READ);
     fn narf_dt_property(
         dev: u64,
         name: *const u8,
@@ -663,7 +663,7 @@ kernel_abi! {
     /// Both names must name their readable byte lengths; `out` and
     /// `out_len` as `narf_dt_property`.
     #[allow(clippy::too_many_arguments)]
-    requires narf_capabilities::CapKind::BusDevice;
+    requires (narf_capabilities::CapKind::BusDevice, CAP_READ);
     fn narf_dt_phandle_property(
         dev: u64,
         handle_name: *const u8,
@@ -723,7 +723,7 @@ kernel_abi! {
     ///
     /// # Safety
     /// `out` must name writable `u32` storage.
-    requires narf_capabilities::CapKind::BusDevice;
+    requires (narf_capabilities::CapKind::BusDevice, CAP_READ);
     fn narf_dt_phandle(dev: u64, out: *mut u32) -> i32 {
         if out.is_null() {
             return -22;
@@ -751,7 +751,7 @@ kernel_abi! {
     /// # Safety
     /// `callback` must stay mapped while registered; unload
     /// unregisters it before unmapping the owner's text.
-    requires narf_capabilities::CapKind::Clock;
+    requires (narf_capabilities::CapKind::Clock, CAP_WRITE);
     fn narf_clk_register_provider(dev: u64, callback: usize, cookie: u64) -> i32 {
         let owner = crate::kabi_platform::calling_owner();
         crate::kabi_dt::register_clk_provider(owner, dev, callback, cookie)
@@ -761,7 +761,7 @@ kernel_abi! {
     ///
     /// # Safety
     /// `dev` must be the caller's DT token.
-    requires narf_capabilities::CapKind::Clock;
+    requires (narf_capabilities::CapKind::Clock, CAP_WRITE);
     fn narf_clk_unregister_provider(dev: u64) -> i32 {
         let owner = crate::kabi_platform::calling_owner();
         crate::kabi_dt::unregister_clk_provider(owner, dev)
@@ -774,7 +774,7 @@ kernel_abi! {
     ///
     /// # Safety
     /// `spec` must name `spec_len` readable cells.
-    requires narf_capabilities::CapKind::Clock;
+    requires (narf_capabilities::CapKind::Clock, CAP_WRITE);
     fn narf_clk_prepare_enable(phandle: u32, spec: *const u32, spec_len: usize) -> i32 {
         if spec_len > 8 || (spec_len > 0 && spec.is_null()) {
             return -22;
@@ -795,7 +795,7 @@ kernel_abi! {
     ///
     /// # Safety
     /// As `narf_clk_prepare_enable`.
-    requires narf_capabilities::CapKind::Clock;
+    requires (narf_capabilities::CapKind::Clock, CAP_WRITE);
     fn narf_clk_disable_unprepare(phandle: u32, spec: *const u32, spec_len: usize) -> i32 {
         if spec_len > 8 || (spec_len > 0 && spec.is_null()) {
             return -22;
@@ -816,7 +816,7 @@ kernel_abi! {
     ///
     /// # Safety
     /// `spec` names `spec_len` cells; `out_hz` writable `u64`.
-    requires narf_capabilities::CapKind::Clock;
+    requires (narf_capabilities::CapKind::Clock, CAP_READ);
     fn narf_clk_get_rate(
         phandle: u32,
         spec: *const u32,
@@ -847,7 +847,7 @@ kernel_abi! {
     ///
     /// # Safety
     /// As `narf_clk_get_rate`.
-    requires narf_capabilities::CapKind::Clock;
+    requires (narf_capabilities::CapKind::Clock, CAP_WRITE);
     fn narf_clk_set_rate(
         phandle: u32,
         spec: *const u32,
@@ -879,7 +879,7 @@ kernel_abi! {
     ///
     /// # Safety
     /// As `narf_clk_get_rate`.
-    requires narf_capabilities::CapKind::Clock;
+    requires (narf_capabilities::CapKind::Clock, CAP_READ);
     fn narf_clk_round_rate(
         phandle: u32,
         spec: *const u32,
@@ -915,7 +915,7 @@ kernel_abi! {
     ///
     /// # Safety
     /// `callback` must stay mapped while registered.
-    requires narf_capabilities::CapKind::Pwm;
+    requires (narf_capabilities::CapKind::Pwm, CAP_WRITE);
     fn narf_pwm_register_controller(
         dev: u64,
         channels: u32,
@@ -930,7 +930,7 @@ kernel_abi! {
     ///
     /// # Safety
     /// `dev` must be the caller's DT token.
-    requires narf_capabilities::CapKind::Pwm;
+    requires (narf_capabilities::CapKind::Pwm, CAP_WRITE);
     fn narf_pwm_unregister_controller(dev: u64) -> i32 {
         let owner = crate::kabi_platform::calling_owner();
         crate::kabi_dt::unregister_pwm_controller(owner, dev)
@@ -945,7 +945,7 @@ kernel_abi! {
     /// # Safety
     /// `name` must name `name_len` readable bytes.
     #[allow(clippy::too_many_arguments)]
-    requires narf_capabilities::CapKind::PlatformDriver;
+    requires (narf_capabilities::CapKind::PlatformDriver, CAP_WRITE);
     fn narf_serial_register_dt(
         dev: u64,
         family: u32,
@@ -971,7 +971,7 @@ kernel_abi! {
     ///
     /// # Safety
     /// `dev` must be the caller's DT token.
-    requires narf_capabilities::CapKind::PlatformDriver;
+    requires (narf_capabilities::CapKind::PlatformDriver, CAP_WRITE);
     fn narf_serial_unregister_dt(dev: u64) -> i32 {
         let owner = crate::kabi_platform::calling_owner();
         crate::kabi_dt::unregister_serial_port(owner, dev)
