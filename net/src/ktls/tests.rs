@@ -159,8 +159,10 @@ pub(crate) fn ktls_tampered_record_is_ebadmsg() -> TestResult {
 }
 kernel_test_in!("net/ktls", ktls_tampered_record_is_ebadmsg);
 
-/// TLS 1.3: an all-zero inner plaintext has no content type (`EBADMSG`);
-/// a handshake record keeps its type.
+/// TLS 1.3: an all-zero inner plaintext has no content type (`EBADMSG`)
+/// and leaves the sequence where it was, so the record can never be read
+/// past (`tls_rx_one_record` advances only after a good decrypt); a
+/// handshake record keeps its type.
 pub(crate) fn ktls_tls13_inner_type() -> TestResult {
     let info = unhex(KATS[4].info);
     let (Some(mut tx), Some(mut rx)) = (tri!(cipher_for(&info)), tri!(cipher_for(&info))) else {
@@ -168,6 +170,14 @@ pub(crate) fn ktls_tls13_inner_type() -> TestResult {
     };
     let rec = tri!(tx.seal(0, &[0; 4])).wire;
     kt_assert_eq!(rx.open(&rec).err(), Some(errno::EBADMSG as i32));
+    kt_assert_eq!(rx.open(&rec).err(), Some(errno::EBADMSG as i32));
+    kt_assert_eq!(
+        Some(rx.rec_seq()),
+        tri!(cipher_for(&info)).map(|c| c.rec_seq())
+    );
+    let (Some(mut tx), Some(mut rx)) = (tri!(cipher_for(&info)), tri!(cipher_for(&info))) else {
+        return TestResult::Fail("gcm(aes) missing");
+    };
     let rec = tri!(tx.seal(TLS_RECORD_TYPE_HANDSHAKE, &[24, 0, 0, 1, 0])).wire;
     let o = tri!(rx.open(&rec));
     kt_assert_eq!(
