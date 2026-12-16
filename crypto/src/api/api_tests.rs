@@ -115,7 +115,17 @@ fn smoke_crypto_api_hash_and_hmac() -> TestResult {
     let Ok(mut m) = alloc_hash("hmac(sha256)") else {
         return TestResult::Fail("hmac(sha256) template did not instantiate");
     };
-    kt_assert_eq!(m.info().driver.as_str(), "hmac(sha256-generic)");
+    // The instance is built over the best tested `sha256` (a CPU driver
+    // such as `sha256-ni` or `sha256-ce` where the CPU has one, else
+    // `sha256-generic`), is named after it and takes its priority.
+    let Ok(inner) = alloc_hash("sha256") else {
+        return TestResult::Fail("sha256 not found");
+    };
+    kt_assert_eq!(
+        m.info().driver,
+        alloc::format!("hmac({})", inner.info().driver)
+    );
+    kt_assert_eq!(m.info().priority, inner.info().priority);
     kt_assert_eq!(m.digest_sync(b"x"), Err(CryptoError::NoKey));
     kt_assert_eq!(m.setkey(b"Jefe"), Ok(()));
     kt_assert_eq!(
@@ -231,14 +241,34 @@ fn smoke_crypto_api_aead() -> TestResult {
 }
 kernel_test_in!("crypto", smoke_crypto_api_aead);
 
+/// Unregisters a smoke's driver when dropped, so a smoke that fails
+/// part-way leaves no test driver selected for the smokes after it.
+struct Unregister(&'static str);
+
+impl Drop for Unregister {
+    fn drop(&mut self) {
+        unregister(self.0);
+    }
+}
+
 fn smoke_crypto_api_offload_priority() -> TestResult {
+    // What lookups pick now: a CPU driver (`sha256-ni`, `sha256-ce`,
+    // above the offload priority) where the CPU has one, else
+    // `sha256-generic`. The engine registers at its own priority or,
+    // when that would not outrank the current pick, just above it.
+    let Ok(prev) = alloc_hash("sha256") else {
+        return TestResult::Fail("sha256 not found");
+    };
+    let prev_driver = prev.info().driver.clone();
+    let priority = PRIORITY_OFFLOAD.max(prev.info().priority + 1);
     let polls = Arc::new(AtomicUsize::new(0));
     let imp = Imp::Hash(Arc::new(SlowSha256 {
         polls: polls.clone(),
     }));
+    let _cleanup = Unregister("sha256-kt-offload");
     kt_assert_eq!(
         register(
-            sha256_info("sha256-kt-offload", PRIORITY_OFFLOAD, true),
+            sha256_info("sha256-kt-offload", priority, true),
             imp.clone()
         ),
         Ok(())
@@ -246,10 +276,7 @@ fn smoke_crypto_api_offload_priority() -> TestResult {
     // The self-test awaited the pending request.
     kt_assert!(polls.load(Ordering::Relaxed) >= 4);
     kt_assert_eq!(
-        register(
-            sha256_info("sha256-kt-offload", PRIORITY_OFFLOAD, true),
-            imp
-        ),
+        register(sha256_info("sha256-kt-offload", priority, true), imp),
         Err(CryptoError::Duplicate)
     );
 
@@ -268,13 +295,13 @@ fn smoke_crypto_api_offload_priority() -> TestResult {
         .any(|(n, d)| n == "sha256" && d == "sha256-kt-offload"));
     kt_assert!(alloc_hash_driver("sha256-generic").is_ok());
 
-    // Unregistering hands the name back to the generic driver; the
+    // Unregistering hands the name back to the driver it displaced; the
     // handle already allocated keeps working.
     kt_assert!(unregister("sha256-kt-offload"));
     kt_assert!(!unregister("sha256-kt-offload"));
     kt_assert_eq!(
         alloc_hash("sha256").map(|t| t.info().driver.clone()),
-        Ok(String::from("sha256-generic"))
+        Ok(prev_driver)
     );
     kt_assert!(h.digest_sync(b"abc").is_ok());
     TestResult::Pass
@@ -282,12 +309,16 @@ fn smoke_crypto_api_offload_priority() -> TestResult {
 kernel_test_in!("crypto", smoke_crypto_api_offload_priority);
 
 fn smoke_crypto_api_selftest_gate() -> TestResult {
+    // Registered above every tested `sha256`, the broken driver would
+    // win the lookup if the self-test did not keep it out.
+    let Ok(best) = alloc_hash("sha256") else {
+        return TestResult::Fail("sha256 not found");
+    };
+    let best_driver = best.info().driver.clone();
+    let above = best.info().priority + 1;
     let imp = Imp::Hash(Arc::new(BrokenSha256));
     kt_assert_eq!(
-        register(
-            sha256_info("sha256-kt-broken", PRIORITY_CPU + 1, true),
-            imp.clone()
-        ),
+        register(sha256_info("sha256-kt-broken", above, true), imp.clone()),
         Err(CryptoError::SelfTest)
     );
     let rec = list()
@@ -299,7 +330,7 @@ fn smoke_crypto_api_selftest_gate() -> TestResult {
     );
     kt_assert_eq!(
         alloc_hash("sha256").map(|t| t.info().driver.clone()),
-        Ok(String::from("sha256-generic"))
+        Ok(best_driver)
     );
     kt_assert!(alloc_hash_driver("sha256-kt-broken").is_err());
     kt_assert!(unregister("sha256-kt-broken"));
