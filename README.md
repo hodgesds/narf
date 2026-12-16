@@ -267,24 +267,6 @@ with `--esp-size-mib` / `--root-fs` / `--root-label` flags.
 
 ---
 
-## How it differs from Linux / BSD
-
-| | Linux / BSD | NARF |
-|---|---|---|
-| TCB | Monolithic kernel — every driver is in the TCB | Minimal `frame/` + memory domain manager + caps core + executor + `security-model/`; drivers are *not* in the TCB |
-| Isolation | Address space (rings 0/3) | Up to 16 Ring-0 domains; PKS / PCID enforcement on x86_64, MTE design on aarch64 |
-| IPC | pipes / UDS / SysV / futex / io_uring | `Narf-Ring` — typed zero-copy ownership transfer with explicit acquire/release |
-| Concurrency | Threads + locks | Stackless `Future`s and stackful tasks on a domain-aware executor; direct context transfer |
-| ACPI / AML | ACPICA (C, imported) | From-scratch Rust parser + AML interpreter inside the TCB |
-
-A Linux-compat persona (`--features linux-compat`) sits on top of the
-native surface and exposes Linux syscall numbers so musl-static binaries
-can run. A `container` persona adds PID / mount / network / UTS / IPC
-namespaces orthogonally. See [`docs/PERSONAS.md`](docs/PERSONAS.md) and
-[`COMPARISON.md`](COMPARISON.md) (longer-form comparison with Linux,
-the BSDs, and classical microkernels).
-
----
 
 ## Repository layout
 

@@ -400,7 +400,10 @@ jobs:
               --package "$pkg" --no-default-features --features module
           done
 
-      - name: Build net/usb/video/storage crates as .ko
+      # HDA + ACP audio (#3758) ride this loop as registration-only
+      # `.ko`s (probe `-ENOSYS` until the PCM+mixer KABI, #3962) — the
+      # same E0433 guard as the GPU/display step above.
+      - name: Build net/usb/audio/video/storage crates as .ko
         run: |
           set -euo pipefail
           for pkg in \
@@ -420,20 +423,30 @@ jobs:
             narf-drivers-net-rtl8139 \
             narf-drivers-net-tg3 \
             narf-drivers-net-vmxnet3 \
+            narf-drivers-usb-ax88179 \
+            narf-drivers-usb-cdc-acm \
             narf-drivers-usb-cdc-ecm \
+            narf-drivers-usb-r8152 \
             narf-drivers-usb-cp210x \
             narf-drivers-usb-ftdi \
             narf-drivers-usb-ch341 \
             narf-drivers-usb-pl2303 \
             narf-drivers-usb-storage \
             narf-drivers-fs-ext4 \
+            narf-drivers-audio-hda \
+            narf-drivers-audio-acp \
             narf-drivers-video-uvcvideo \
             narf-drivers-wwan-cdc-mbim \
             narf-drivers-thunderbolt \
             narf-drivers-nvme \
+            narf-drivers-storage-ahci \
+            narf-drivers-storage-rtsx \
+            narf-drivers-storage-sdhci \
             narf-drivers-virtio-blk \
             narf-drivers-platform-system76-kbd \
             narf-drivers-platform-acpi-input \
+            narf-drivers-platform-samsung-hotkey \
+            narf-drivers-platform-thinkpad-hkey \
             narf-drivers-fs-minix \
             narf-drivers-storage-vmd; do
             echo "=== build-module $pkg (${{ matrix.arch }}) ==="

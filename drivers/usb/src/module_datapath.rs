@@ -35,7 +35,10 @@
 //! * **Serial node.** A module USB-serial driver can publish a
 //!   `/dev/ttyUSB<N>` node backed by its device: writers' bytes queue in the
 //!   node's TX ring and kick the module; the module moves them with
-//!   `serial_tx` and delivers received bytes with `serial_rx`.
+//!   `serial_tx` and delivers received bytes with `serial_rx`. Family
+//!   code 4 publishes a `/dev/ttyACM<N>` node instead (cdc_acm.ko):
+//!   same byte datapath, termios/modem actuation through the ttyACM
+//!   bridge transport seam below.
 //!
 //! Lock order: `CONTEXTS` → xHCI-internal locks. No lock is held across an
 //! `.await` or a module callback.
@@ -142,6 +145,8 @@ struct Context {
     urbs: Vec<Urb>,
     pump_running: bool,
     serial: Option<u32>,
+    /// The serial node is a ttyACM (family 4), not a ttyUSB.
+    serial_acm: bool,
     /// Alternate settings a completed `set_interface` selected, with the
     /// endpoints it configured: `(interface, alt, endpoint addresses)`.
     alt_settings: Vec<(u8, u8, Vec<u8>)>,
@@ -151,6 +156,8 @@ struct Context {
 
 struct ModulePort {
     index: u32,
+    /// ttyACM index namespace (family 4) vs ttyUSB.
+    acm: bool,
     owner: u64,
     token: u64,
     kick: Completion,
@@ -204,6 +211,7 @@ pub(crate) fn open(owner: u64, token: u64, device: Arc<USBDevice>, config: &[u8]
         urbs: Vec::new(),
         pump_running: false,
         serial: None,
+        serial_acm: false,
         alt_settings: Vec::new(),
         video: None,
     });
@@ -249,7 +257,11 @@ fn teardown(ctx: Context) {
         PORTS
             .lock()
             .retain(|p| !(p.owner == ctx.owner && p.token == ctx.token));
-        devfs_bridge::unregister_tty_usb(index as usize);
+        if ctx.serial_acm {
+            crate::cdc_acm_bridge::unregister_tty_acm(index as usize);
+        } else {
+            devfs_bridge::unregister_tty_usb(index as usize);
+        }
     }
     if let Some(node) = ctx.video {
         crate::module_video::retire(ctx.owner, ctx.token, node);
@@ -918,19 +930,120 @@ fn family(code: u32) -> Option<ChipFamily> {
     }
 }
 
+/// Family code 4: CDC-ACM. Publishes a `/dev/ttyACM<N>`
+/// node; the byte datapath is the module's, termios/modem
+/// actuation runs through [`ModuleAcmTransport`].
+const FAMILY_CDC_ACM: u32 = 4;
+
+/// ttyACM bridge transport for a module-owned ACM function:
+/// class requests issued kernel-side on the module's device
+/// (EP0 is shared; the module owns bulk datapath). The
+/// Comm interface + capabilities come from the same codec
+/// walk the module probed with, over the context's config
+/// descriptor — never from module-supplied values.
+#[derive(Debug)]
+struct ModuleAcmTransport {
+    device: Arc<USBDevice>,
+    comm_iface: u8,
+    capabilities: crate::cdc_acm::AcmCapabilities,
+}
+
+impl ModuleAcmTransport {
+    async fn class_out(
+        &self,
+        request: u8,
+        value: u16,
+        data: &[u8],
+    ) -> Result<(), crate::cdc_acm_bridge::AcmError> {
+        self.device
+            .control_out(
+                crate::cdc_acm::RT_HOST_TO_DEV_CLASS_IFACE,
+                request,
+                value,
+                u16::from(self.comm_iface),
+                data,
+            )
+            .await
+            .map(|_| ())
+            .map_err(|_| crate::cdc_acm_bridge::AcmError::Transfer)
+    }
+}
+
+impl crate::cdc_acm_bridge::AcmTransport for ModuleAcmTransport {
+    fn set_line_coding<'a>(
+        &'a self,
+        coding: crate::cdc_acm::LineCoding,
+    ) -> crate::cdc_acm_bridge::AcmFuture<'a> {
+        alloc::boxed::Box::pin(async move {
+            self.class_out(crate::cdc_acm::REQ_SET_LINE_CODING, 0, &coding.encode())
+                .await
+        })
+    }
+    fn set_control_lines<'a>(
+        &'a self,
+        dtr: bool,
+        rts: bool,
+    ) -> crate::cdc_acm_bridge::AcmFuture<'a> {
+        let mut state = 0u16;
+        if dtr {
+            state |= crate::cdc_acm::CTRL_DTR;
+        }
+        if rts {
+            state |= crate::cdc_acm::CTRL_RTS;
+        }
+        alloc::boxed::Box::pin(async move {
+            self.class_out(crate::cdc_acm::REQ_SET_CONTROL_LINE_STATE, state, &[])
+                .await
+        })
+    }
+    fn send_break<'a>(&'a self, duration_ms: u16) -> crate::cdc_acm_bridge::AcmFuture<'a> {
+        alloc::boxed::Box::pin(async move {
+            if !self.capabilities.send_break {
+                return Err(crate::cdc_acm_bridge::AcmError::Unsupported);
+            }
+            self.class_out(crate::cdc_acm::REQ_SEND_BREAK, duration_ms, &[])
+                .await
+        })
+    }
+}
+
 fn serial_register(owner: u64, token: u64, code: u32, kick: Completion) -> Result<u32, i32> {
-    let chip = family(code).ok_or(EINVAL)?;
-    {
+    let acm = code == FAMILY_CDC_ACM;
+    let chip = if acm {
+        None
+    } else {
+        Some(family(code).ok_or(EINVAL)?)
+    };
+    let (device, config) = {
         let mut contexts = CONTEXTS.lock();
         let ctx = find(&mut contexts, owner, token)?;
         if ctx.serial.is_some() {
             return Err(EBUSY);
         }
-    }
-    // Publish outside the context lock (the devfs registry has its own).
-    let index = devfs_bridge::register_tty_usb(chip);
+        (Arc::clone(&ctx.device), ctx.config.clone())
+    };
+    // Publish outside the context lock (the devfs registries
+    // have their own). For ACM the function must parse under
+    // the shared codec acceptance rule, or no node is made.
+    let index = if acm {
+        let f = narf_drivers_usb_cdc_acm::codec::find_function(&config).ok_or(EINVAL)?;
+        crate::cdc_acm_bridge::register_tty_acm(Arc::new(ModuleAcmTransport {
+            device,
+            comm_iface: f.comm_iface,
+            capabilities: f.capabilities,
+        }))
+    } else {
+        devfs_bridge::register_tty_usb(chip.expect("vendor family"))
+    };
+    let withdraw = |index: usize| {
+        if acm {
+            crate::cdc_acm_bridge::unregister_tty_acm(index);
+        } else {
+            devfs_bridge::unregister_tty_usb(index);
+        }
+    };
     let Ok(index32) = u32::try_from(index) else {
-        devfs_bridge::unregister_tty_usb(index);
+        withdraw(index);
         return Err(ENOSPC);
     };
     let claimed = {
@@ -938,8 +1051,10 @@ fn serial_register(owner: u64, token: u64, code: u32, kick: Completion) -> Resul
         match find(&mut contexts, owner, token) {
             Ok(ctx) if ctx.serial.is_none() => {
                 ctx.serial = Some(index32);
+                ctx.serial_acm = acm;
                 PORTS.lock().push(ModulePort {
                     index: index32,
+                    acm,
                     owner,
                     token,
                     kick,
@@ -952,22 +1067,28 @@ fn serial_register(owner: u64, token: u64, code: u32, kick: Completion) -> Resul
     };
     if claimed.is_err() {
         // Retired or raced while publishing: withdraw the node again.
-        devfs_bridge::unregister_tty_usb(index);
+        withdraw(index);
     }
     claimed
 }
 
-fn owned_port(owner: u64, token: u64, port: u32) -> Result<(), i32> {
+/// Returns whether the owned node is a ttyACM.
+fn owned_port(owner: u64, token: u64, port: u32) -> Result<bool, i32> {
     let mut contexts = CONTEXTS.lock();
     let ctx = find(&mut contexts, owner, token)?;
     if ctx.serial != Some(port) {
         return Err(EINVAL);
     }
-    Ok(())
+    Ok(ctx.serial_acm)
 }
 
 fn serial_tx(owner: u64, token: u64, port: u32, out: &mut [u8]) -> Result<usize, i32> {
-    owned_port(owner, token, port)?;
+    if owned_port(owner, token, port)? {
+        // ttyACM: peek/skip discipline, TCXONC-stopped reads empty.
+        let n = crate::cdc_acm_bridge::tx_peek(port as usize, out);
+        crate::cdc_acm_bridge::tx_skip(port as usize, n);
+        return Ok(n);
+    }
     let node = devfs_bridge::get_port(port as usize).ok_or(ENODEV)?;
     let mut node = node.lock();
     if node.tx_stopped {
@@ -977,20 +1098,23 @@ fn serial_tx(owner: u64, token: u64, port: u32, out: &mut [u8]) -> Result<usize,
 }
 
 fn serial_rx(owner: u64, token: u64, port: u32, data: &[u8]) -> Result<usize, i32> {
-    owned_port(owner, token, port)?;
+    if owned_port(owner, token, port)? {
+        return Ok(crate::cdc_acm_bridge::feed_rx(port as usize, data));
+    }
     let node = devfs_bridge::get_port(port as usize).ok_or(ENODEV)?;
     let pushed = node.lock().rx.push(data);
     Ok(pushed)
 }
 
-/// A writer queued bytes on `/dev/ttyUSB<index>`. If a module owns that
-/// node, run its kick callback (task context, module gate). Called by the
-/// devfs node after it released its own lock.
-pub(crate) fn serial_kick(index: usize) {
+/// A writer queued bytes on a serial node (`acm` selects the
+/// ttyACM index namespace). If a module owns that node, run
+/// its kick callback (task context, module gate). Called by
+/// the devfs node after it released its own lock.
+pub(crate) fn serial_kick(index: usize, acm: bool) {
     let kick = PORTS
         .lock()
         .iter()
-        .find(|p| p.index as usize == index)
+        .find(|p| p.index as usize == index && p.acm == acm)
         .map(|p| (p.owner, p.kick));
     if let Some((owner, kick)) = kick {
         fire(owner, kick);

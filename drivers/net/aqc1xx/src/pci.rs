@@ -29,7 +29,7 @@ use narf_driver_runtime::{BusDevice, BusDeviceCap, Cap, Lock as IrqSafeSpinLock,
 // The kernel services, through the OS facade (`crate::os`).
 use crate::os::{
     narf_bus, narf_driver_runtime, narf_drivers, narf_firmware_fdt, narf_interrupts, narf_io,
-    narf_lib, narf_power, narf_time,
+    narf_lib, narf_power, narf_scheduler, narf_time,
 };
 
 use crate::hw::{

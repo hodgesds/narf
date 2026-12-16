@@ -1,0 +1,89 @@
+# thinkpad-hkey — ThinkPad HKEY hotkey input leaf, dual-build.
+#
+# The HKEY notify half of `drivers/platform/src/thinkpad_acpi.rs`
+# (Fn-key hotkeys, dock/tablet decode, mic-mute LED sync on
+# LEN0268/IBM0068/LEN0018), promoted into its own crate so it
+# builds two ways from one source, exactly like
+# `drivers/platform/acpi_input/` (tracker #3944, input/platform
+# lane E). The fan control, battery charge hook and fan
+# registration stay in the facade: they are EC-field/thermal
+# surfaces, not input leaves.
+#
+#   * `builtin` (default): an rlib the `narf-drivers-platform`
+#     facade registers from its ThinkPad registry dispatch. The
+#     builtin backend reports into `narf-input` directly and
+#     re-asserts the mic-mute LED through the thinkpad_led crate
+#     on the 0x60C0 sync notify, as the facade always has.
+#   * `module`: built to a relocatable `.ko` via
+#     `cargo narf build build-module --package narf-drivers-platform-thinkpad-hkey \
+#        --no-default-features --features module`. The kernel crates
+#     drop from the graph; the driver registers through
+#     `narf_register_acpi_driver` / `narf_acpi_register_notify_handler`
+#     and reports through the input-report KABI (`narf_input_*`,
+#     `modules/src/kabi_input.rs`), presenting the generation the
+#     kernel minted at registration on every report.
+#
+# Both builds share the HID/decode/keymap definitions (`defs.rs`)
+# and the notify logic (`driver.rs`) behind the `Backend` trait,
+# so they cannot drift in behavior. Allocation is lazy in both:
+# nothing registers or allocates until a matching ACPI device is
+# probed (the module build never allocates — statics only).
+#
+# Remainder (tracker #3944): no `[drivers.platform]` config `"m"`
+# row yet — that table is draft #3965, and this lane sequences
+# after it rather than stacking. The facade's
+# `thinkpad-hkey-module-only` feature already suppresses the
+# builtin subscription, so the config row only has to stage the
+# `.ko` and set that feature; loading the `.ko` while the builtin
+# leaf is also subscribed would report each hotkey twice. The
+# module build also cannot re-assert the mic-mute LED on 0x60C0:
+# the LED lives in the separate thinkpad_led leaf and there is no
+# cross-module LED-set export yet, so that arm is a disclosed
+# no-op in the `.ko` (the KEY_MICMUTE report itself is unaffected).
+
+[package]
+name         = "narf-drivers-platform-thinkpad-hkey"
+description  = "ThinkPad HKEY hotkeys as input events — built-in or loadable module."
+version.workspace      = true
+edition.workspace      = true
+rust-version.workspace = true
+license.workspace      = true
+repository.workspace   = true
+
+[lib]
+name = "narf_drivers_platform_thinkpad_hkey"
+path = "src/lib.rs"
+# rlib for the built-in facade dependency and the kernel link. The `.ko` build
+# overrides this to `staticlib` via `cargo narf build build-module`.
+
+[features]
+default = ["builtin"]
+# Built-in: pull the real kernel crates. The driver body only compiles here.
+builtin = [
+    "dep:narf-aml",
+    "dep:narf-input",
+    "dep:narf-drivers-platform-thinkpad-led",
+    "dep:narf-kernel-test",
+]
+# Module: NO kernel crates. The only undefined symbols in the `.ko` are the
+# C-ABI KSYMTAB exports; `cargo narf build build-module`'s `nm -u` gate enforces that.
+module = []
+# Enables the fixture smokes (shared decode/keymap + notify logic).
+# The fixture tests also require the builtin build (default feature).
+kernel-test = []
+
+[dependencies]
+# Always present: a decl-macro crate with no object code of its own, so it is
+# safe to link into the `.ko`.
+narf-driver-macros = { path = "../../../driver-macros" }
+
+# Real kernel crates — present for `builtin`, absent for `module`.
+narf-aml         = { path = "../../../aml", optional = true }
+narf-input       = { path = "../../../input", optional = true }
+narf-kernel-test = { path = "../../../verification/kernel-test", optional = true }
+# Builtin only: the 0x60C0 mic-mute LED re-assert calls back into
+# the LED leaf, as the facade did before the split.
+narf-drivers-platform-thinkpad-led = { path = "../thinkpad_led", optional = true }
+
+[lints]
+workspace = true

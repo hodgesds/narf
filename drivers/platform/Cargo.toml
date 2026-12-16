@@ -21,6 +21,12 @@ narf-memory       = { path = "../../memory" }
 narf-drivers      = { path = "../" }
 narf-drivers-extcon = { path = "../extcon" }
 narf-drivers-platform-acpi-input = { path = "acpi_input" }
+# Samsung/ThinkPad hotkey input leaves (dual-build, tracker #3944 lane E):
+# the facade delegates its hotkey halves to these crates; the
+# `*-module-only` features below suppress the builtin subscription
+# when the `.ko` owns the device.
+narf-drivers-platform-samsung-hotkey = { path = "samsung_hotkey" }
+narf-drivers-platform-thinkpad-hkey = { path = "thinkpad_hkey" }
 narf-drivers-platform-thinkpad-led = { path = "thinkpad_led" }
 # HID and keyboard-backlight definitions shared with the System76 `.ko`
 # (`system76_acpi.rs` re-exports the HID; the LED itself is module-only).
@@ -62,6 +68,19 @@ zeroize           = { version = "1", default-features = false, features = ["allo
 # `narf-aml/kernel-test` (backlight idiom). The ThinkPad LED fixture
 # smokes moved with the driver to `drivers/platform/thinkpad_led`.
 kernel-test = ["narf-power/wake-test", "narf-aml/kernel-test"]
+# Leave Samsung hotkeys to the loadable `samsung-hotkey` module
+# (`narf-drivers-platform-samsung-hotkey`, `--features module`): the
+# facade registry dispatch skips the builtin subscription, so the
+# module owns the ACPI notifies and each hotkey reports once. The
+# `[drivers.platform]` table landed in #3965; the `"m"` row that
+# sets this is the follow-up slice (tracker #3944), so the feature
+# is off in every normal build until then.
+samsung-hotkey-module-only = []
+# Leave ThinkPad HKEY hotkeys to the loadable `thinkpad-hkey` module
+# (`narf-drivers-platform-thinkpad-hkey`, `--features module`): same
+# suppression contract as `samsung-hotkey-module-only` above; the
+# fan/battery surface stays builtin either way.
+thinkpad-hkey-module-only = []
 # Suppress the built-in ThinkPad LED initcall so an early-loaded
 # thinkpad-led.ko owns the LEDs (the ath11k-module-only precedent).
 # Selected by `[drivers.platform] thinkpad_led = "m"` / `"n"` in

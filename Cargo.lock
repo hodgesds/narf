@@ -1698,6 +1698,7 @@ dependencies = [
  "narf-kernel-test",
  "narf-lib",
  "narf-memory",
+ "narf-modules",
  "narf-power",
  "narf-scheduler",
  "narf-time",
@@ -2423,7 +2424,9 @@ dependencies = [
  "narf-drivers",
  "narf-drivers-extcon",
  "narf-drivers-platform-acpi-input",
+ "narf-drivers-platform-samsung-hotkey",
  "narf-drivers-platform-system76-kbd",
+ "narf-drivers-platform-thinkpad-hkey",
  "narf-drivers-platform-thinkpad-led",
  "narf-drivers-tpm",
  "narf-filesystem",
@@ -2455,10 +2458,31 @@ dependencies = [
 ]
 
 [[package]]
+name = "narf-drivers-platform-samsung-hotkey"
+version = "7.0.0"
+dependencies = [
+ "narf-aml",
+ "narf-driver-macros",
+ "narf-input",
+ "narf-kernel-test",
+]
+
+[[package]]
 name = "narf-drivers-platform-system76-kbd"
 version = "7.0.0"
 dependencies = [
  "narf-driver-macros",
+]
+
+[[package]]
+name = "narf-drivers-platform-thinkpad-hkey"
+version = "7.0.0"
+dependencies = [
+ "narf-aml",
+ "narf-driver-macros",
+ "narf-drivers-platform-thinkpad-led",
+ "narf-input",
+ "narf-kernel-test",
 ]
 
 [[package]]
@@ -2875,11 +2899,14 @@ dependencies = [
  "narf-drivers-fingerprint",
  "narf-drivers-leds",
  "narf-drivers-sound",
+ "narf-drivers-usb-ax88179",
+ "narf-drivers-usb-cdc-acm",
  "narf-drivers-usb-cdc-ecm",
  "narf-drivers-usb-ch341",
  "narf-drivers-usb-cp210x",
  "narf-drivers-usb-ftdi",
  "narf-drivers-usb-pl2303",
+ "narf-drivers-usb-r8152",
  "narf-drivers-usb-storage",
  "narf-drivers-video",
  "narf-filesystem",
@@ -2898,6 +2925,20 @@ dependencies = [
  "narf-power",
  "narf-scheduler",
  "narf-time",
+]
+
+[[package]]
+name = "narf-drivers-usb-ax88179"
+version = "7.0.0"
+dependencies = [
+ "narf-driver-macros",
+]
+
+[[package]]
+name = "narf-drivers-usb-cdc-acm"
+version = "7.0.0"
+dependencies = [
+ "narf-driver-macros",
 ]
 
 [[package]]
@@ -2930,6 +2971,13 @@ dependencies = [
 
 [[package]]
 name = "narf-drivers-usb-pl2303"
+version = "7.0.0"
+dependencies = [
+ "narf-driver-macros",
+]
+
+[[package]]
+name = "narf-drivers-usb-r8152"
 version = "7.0.0"
 dependencies = [
  "narf-driver-macros",

@@ -33,3 +33,15 @@ slot is never gated, so insertions keep being detected.
 Fixture-validated end to end in `pm.rs`.
 
 - Spec: [`../specification/spec.md`](../specification/spec.md)
+
+## Loadable module (#3944 lane 3)
+
+The `.ko` (`src/module_probe.rs`, `rtsx = "m"`) is a real polled
+datapath: all 14 PCI IDs registered, host-command-buffer batches +
+ping-pong-buffer CMD17/CMD24, SD identification, and 500 ms
+card-detect polling with CID+capacity identity checks, publishing
+the card as `mmcblk<N>` through `narf_blk_register`. The command
+page is allocated lazily on first card presence and refused above
+4 GiB (HCBAR is 32-bit). SD slot only, 1-bit, single-block; MS/XD,
+ADMA ring, 4-bit/UHS and runtime PM stay built-in only. Pure wire
+encoders live in `src/codec.rs` (both builds, host fixtures).

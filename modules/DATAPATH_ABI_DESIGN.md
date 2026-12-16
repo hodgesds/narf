@@ -1274,7 +1274,7 @@ references and the PCI context's capability still gate each callback.
 
 ## GPU-class datapath (#1027)
 
-Status: **substrate implemented; no GPU driver consumes it yet.** First
+Status: **substrate + DRM host implemented; no GPU driver consumes it yet.** First
 customer (intel vs amdgpu) is Daniel's call — the ABI is deliberately
 both-consumable and neither driver's probe changes in this slice.
 
@@ -1293,8 +1293,13 @@ one: flat scalar exports (`narf_gpu_register/unregister`,
 op-dispatch callback (`extern "C" fn(token, generation, op, arg)`),
 versioned constants in `kabi_gpu_abi`, and a host-services seam
 (`kabi_gpu::install_host`) so the loader never depends on the GPU
-facade. The DRM/display core installs the host; until it does, scanout
-publish returns `-ENODEV` and records nothing. Registration is bind
+facade. The DRM core installs the host from
+`drivers/gpu/src/drm_module_host.rs` at composition time,
+vendor-feature independent and allocating nothing until a module
+binds; publish records the scanout geometry in the DRM core,
+generation-fenced, and withdraw/retire removes it before module text
+unmaps. (A kernel built without the GPU facade installs no host and
+publish stays `-ENODEV`, recording nothing.) Registration is bind
 identity, never a modeset: a probe must not claim the display (return
 0) until publish succeeds, which is why the registration-only intel/
 amdgpu `.ko`s keep declining probe today.
@@ -1315,14 +1320,19 @@ first and stays as fallback, publish takes the console over,
 unpublish/retire falls back, and the console holds no reference
 pinning the module. Scanout geometry is validated kernel-side (DRM
 fourcc `XR24`/`AR24` only in v1, stride covers the row, bounded
-dimensions); framebuffer memory stays module-owned via the generic DMA
-exports.
+dimensions). The geometry-only descriptor cannot take the console
+over — there is no framebuffer memory for it to walk — so the host
+slice records publish in the DRM core and says so, rather than
+claiming a takeover that did not happen. Naming the framebuffer
+memory (generic DMA handle vs VRAM/BAR offset) is first-customer
+dependent and lands with that customer's probe conversion; only then
+does publish register a framebuffer the console rebinds to.
 
-Remainder, in order: (1) DRM core installs `HostServices` and wires
-publish to the real console/fb registry; (2) first customer converts
-its probe (intel feature split is the seam, or amdgpu's wrapper from
-#3975) and proves load → publish → unload in a fixture; (3) submission
-record + fence/syncobj surface; (4) `[drivers.gpu]` `"m"` config row —
-only after (2), never ahead of a real datapath. Calls owed (Daniel):
-first customer; console-handoff rule confirmation; whether submission
-v1 is copy-mode records (accel-style) or ring publish (netif-style).
+Remainder, in order: (1) first customer converts its probe (intel
+feature split is the seam, or amdgpu's wrapper) and proves
+load → publish → unload in a fixture, including the framebuffer-memory
+handle shape and console rebind; (2) submission record + fence/syncobj
+surface; (3) `[drivers.gpu]` `"m"` config row — only after (1), never
+ahead of a real datapath. Calls owed (Daniel): first customer;
+console-handoff rule confirmation; whether submission v1 is copy-mode
+records (accel-style) or ring publish (netif-style).

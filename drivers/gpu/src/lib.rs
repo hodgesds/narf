@@ -871,6 +871,7 @@ pub mod drm_file;
 pub mod drm_i2c;
 pub mod drm_ioctl_bridge;
 pub mod drm_kms_debugfs;
+pub mod drm_module_host;
 #[cfg(feature = "amdgpu")]
 pub mod drm_native_planes;
 pub mod drm_registry;
@@ -1207,6 +1208,12 @@ mod drm_sync_tests;
 /// VESA DP negotiation can hand off to the right display engine.
 pub fn register_initcalls() {
     use narf_init::{InitResult, Stage};
+    // DRM core as the GPU-class module host (#1027): installed at
+    // composition time, before any module can load, independent of the
+    // vendor features — a loadable intel/amdgpu/nvidia/bochs driver
+    // binds against the same host whichever customer converts first.
+    // Allocates nothing until a module binds.
+    drm_module_host::install();
     #[cfg(feature = "amdgpu")]
     narf_init::register(Stage::Subsys, "amdgpu-pci", || {
         amdgpu::register_pci_driver();

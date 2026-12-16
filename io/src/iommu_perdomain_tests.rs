@@ -16,7 +16,10 @@ use narf_lib::id::DomainId;
 use crate::iommu::{self, Bdf, IommuDomain, IommuPerms, PageTableFormat};
 use crate::iommu_model::{ModelEvent, ModelIommu};
 use crate::iova::IovaAllocator;
-use crate::{alloc_coherent_for, DmaDevice, IoError};
+use crate::{
+    alloc_coherent, alloc_coherent_for, alloc_coherent_masked, alloc_coherent_masked_unzeroed,
+    DmaDevice, IoError,
+};
 
 static MODEL: ModelIommu = ModelIommu::new(PageTableFormat::AmdV1);
 static MODEL_VTD: ModelIommu = ModelIommu::new(PageTableFormat::VtdSecondStage);
@@ -282,6 +285,17 @@ fn perdomain_dma_buffer_carries_iova_not_phys() -> TestResult {
             != Some(IoError::NotMapped)
         {
             return Err("domain-less device got a buffer under PerDomain");
+        }
+        // Nor may the unscoped allocators, which take no device at all:
+        // their physical DMA address would fault on an attached device
+        // and silently pass through on an unattached one.
+        if alloc_coherent(4096, DomainId::DRIVER_0).err() != Some(IoError::NotMapped)
+            || alloc_coherent_masked(4096, DomainId::DRIVER_0, u64::MAX).err()
+                != Some(IoError::NotMapped)
+            || alloc_coherent_masked_unzeroed(4096, DomainId::DRIVER_0, u64::MAX).err()
+                != Some(IoError::NotMapped)
+        {
+            return Err("unscoped allocator handed out a physical address under PerDomain");
         }
         Ok(())
     })

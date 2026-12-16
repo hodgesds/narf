@@ -462,13 +462,13 @@ impl IntelHda {
         let codec_mask = reset_link(bar)?;
         // SAFETY: Controller owns this live BAR; fixed register offsets are inside the validated window.
         let gcap = unsafe { bar.read16(REG_GCAP) };
+        let gcap_decoded = crate::codec::Gcap::decode(gcap);
         let counts = (
-            ((gcap >> 8) & 15) as u8,
-            ((gcap >> 12) & 15) as u8,
-            ((gcap >> 4) & 15) as u8,
+            gcap_decoded.input_streams,
+            gcap_decoded.output_streams,
+            gcap_decoded.bidi_streams,
         );
-        if counts.0 + counts.1 + counts.2 > 30 || sd_base(counts.0 + counts.1 + counts.2) > bar.len
-        {
+        if !gcap_decoded.fits_bar(bar.len) {
             return Err(HdaError::BarMapFailed);
         }
         let dma_mask = if preset.no_64bit {

@@ -9,7 +9,9 @@
 //! ## Features
 //!
 //! - SABI SMI invocation header encoding (0x5AA5 magic + class/function)
-//! - Hotkey decode via SABI events
+//! - Hotkey decode via ACPI notify events (dual-build leaf
+//!   `drivers/platform/samsung_hotkey`, tracker #3944 lane E;
+//!   this file delegates its hotkey half there)
 //! - Backlight via ACPI `_BCM` (preferred) or SABI legacy fallback
 //! - Performance mode (Quiet / Normal / Performance) via SABI
 //! - USB charge in sleep mode
@@ -34,7 +36,7 @@
 extern crate alloc;
 
 use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
-use narf_input::{push_key, KeyCode};
+use narf_input::KeyCode;
 
 // ── SABI protocol constants ───────────────────────────────────────────
 
@@ -150,34 +152,24 @@ pub fn set_usb_charge_sleep(enable: bool) {
     let _ = cmd.encode();
 }
 
-// ── Hotkey decoder ────────────────────────────────────────────────────
+// ── Hotkey decoder (dual-build leaf) ─────────────────────────────────
+//
+// The keymap, notify dispatch and ACPI subscription live in
+// `narf-drivers-platform-samsung-hotkey` (tracker #3944 lane E),
+// shared between the builtin build and the loadable `.ko` over
+// the input-report KABI. This facade keeps the SABI surface
+// above and delegates the hotkey half.
 
 /// Map Samsung hotkey event codes to `KeyCode`.
 /// Reference: `samsung-laptop.c::samsung_keymap[]` sparse keymap (~line 730).
 pub fn samsung_keycode(code: u32) -> Option<KeyCode> {
-    match code {
-        0xA8 => Some(KeyCode::WLan),           // Fn+F9 wireless toggle
-        0xA9 => Some(KeyCode::TouchpadToggle), // Fn+F5 touchpad
-        0xAA => Some(KeyCode::BrightnessUp),
-        0xAB => Some(KeyCode::BrightnessDown),
-        0xAC => Some(KeyCode::Sleep), // Fn+F12
-        0xAD => Some(KeyCode::Mute),
-        0xAE => Some(KeyCode::VolumeDown),
-        0xAF => Some(KeyCode::VolumeUp),
-        _ => None,
-    }
+    narf_drivers_platform_samsung_hotkey::defs::key_code(u64::from(code)).map(KeyCode::from_evdev)
 }
 
-// ── Statistics ─────────────────────────────────────────────────────────
-
-static HOTKEY_COUNT: AtomicU32 = AtomicU32::new(0);
-
-/// Number of Samsung hotkey events dispatched.
+/// Count of Samsung hotkey events dispatched.
 pub fn hotkey_count() -> u32 {
-    HOTKEY_COUNT.load(Ordering::Relaxed)
+    narf_drivers_platform_samsung_hotkey::builtin::hotkey_count()
 }
-
-// ── ACPI notify handler ────────────────────────────────────────────────
 
 /// Handle an ACPI notify from the Samsung platform device.
 ///
@@ -185,30 +177,22 @@ pub fn hotkey_count() -> u32 {
 /// fires notifies with SABI-encoded event codes.
 /// Reference: `samsung-laptop.c::samsung_acpi_notify()` (~line 800).
 pub fn handle_samsung_notify(value: u32) {
-    handle_samsung_notify_aml("", value as u64);
-}
-
-/// AML notify trampoline — matches `NotifyHandler` signature.
-fn handle_samsung_notify_aml(_target: &str, value: u64) {
-    HOTKEY_COUNT.fetch_add(1, Ordering::Relaxed);
-    if let Some(kc) = samsung_keycode(value as u32) {
-        let _ = push_key(kc, true);
-        let _ = push_key(kc, false);
-    }
+    narf_drivers_platform_samsung_hotkey::builtin::handle_notify(u64::from(value));
 }
 
 // ── Init ──────────────────────────────────────────────────────────────
 
 /// Initialise the Samsung laptop platform driver.
 ///
-/// Registers the ACPI notify handler for known Samsung ACPI device HIDs.
+/// Registers the ACPI notify handler for known Samsung ACPI device HIDs
+/// through the dual-build hotkey leaf, unless the
+/// `samsung-hotkey-module-only` feature leaves the device to the
+/// loadable module (tracker #3944; the config `"m"` row sequences
+/// after draft #3965).
 /// Reference: `samsung-laptop.c::samsung_laptop_init()`.
 pub fn init() {
-    for hid in &["SAM0002", "SECL0001", "SECL0015"] {
-        for dev in narf_aml::find_all_devices_by_hid(hid) {
-            narf_aml::sync::register_notify_handler(&dev.path, handle_samsung_notify_aml);
-        }
-    }
+    #[cfg(not(feature = "samsung-hotkey-module-only"))]
+    narf_drivers_platform_samsung_hotkey::builtin::register();
 }
 
 // ── Test helpers ──────────────────────────────────────────────────────
@@ -216,7 +200,7 @@ pub fn init() {
 /// Reset Samsung driver state for tests.
 #[doc(hidden)]
 pub fn __test_reset() {
-    HOTKEY_COUNT.store(0, Ordering::Relaxed);
+    narf_drivers_platform_samsung_hotkey::builtin::__test_reset();
     PERF_MODE.store(1, Ordering::Relaxed);
     USB_CHARGE_SLEEP.store(false, Ordering::Relaxed);
 }

@@ -19,3 +19,16 @@ holding the module-build registration path and the `block` target
 domain declared in `src/lib.rs`.
 
 - Spec: [`../specification/spec.md`](../specification/spec.md) (AHCI 1.3.1 sources)
+
+## Loadable module (#3944 lane 3)
+
+The `.ko` (`src/module_probe.rs`, `ahci = "m"`) is a real polled
+datapath, not registration-only: class match 01:06:01, HBA bring-up
+with BIOS/OS handoff and saved-config restore, per-port COMRESET +
+IDENTIFY, and READ/WRITE DMA EXT + FLUSH CACHE EXT publishing each
+LBA48 ATA disk as `sata<N>` through `narf_blk_register`. ATAPI/PMP/
+SEMB ports and LBA28-only disks are classified and left to the
+built-in driver; no hot-plug, NCQ, TRIM or runtime PM in the module.
+Pure wire encoders live in `src/codec.rs` (both builds, host
+fixtures). Keep the built-in fallback for a boot disk until
+autoload-before-root is proven for this driver.

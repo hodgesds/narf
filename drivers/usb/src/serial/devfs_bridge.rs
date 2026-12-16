@@ -972,7 +972,7 @@ impl FileOps for TtyUsbFile {
         // (outside the port lock) that bytes are queued; a built-in
         // binding's supervisor pump is kicked the same way.
         if n > 0 {
-            crate::module_datapath::serial_kick(index);
+            crate::module_datapath::serial_kick(index, false);
             port::kick_tty(index);
         }
         Box::pin(async move { Ok(n) })

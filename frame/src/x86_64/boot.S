@@ -5,7 +5,8 @@
 /*
  * NARF x86_64 boot stub.
  *
- * Two entry protocols share `_start`:
+ * Two entry protocols share `_start` directly, and a third reaches it
+ * through the bzImage shim at the end of this file:
  *
  *   1. Xen PVH (`.note.Xen` ELFNOTE 18) — QEMU `-kernel` direct boot.
  *      Loader sets EBX = phys(`hvm_start_info`); EAX is undefined, so
@@ -14,6 +15,12 @@
  *   2. Multiboot2 (`.multiboot2_header` in the first 32 KiB of the
  *      file) — Limine, GRUB, and any other multiboot2-aware loader.
  *      Loader sets EAX = 0x36d76289 and EBX = phys(mbi struct).
+ *   3. bzImage / kexec (#4008) — purgatory enters `bzimage_entry64`
+ *      (image offset 0x200, the protocol's 64-bit entry) in long mode
+ *      with RSI = phys(`boot_params`). The shim drops back to 32-bit
+ *      protected mode with paging off and enters `_start` with
+ *      EAX = 0x4e425a49 (`bzimage::BOOT_MAGIC`), EBX = phys(boot_params),
+ *      so slide / relocation / paging bring-up is shared, not forked.
  *
  * The code in `_start` doesn't need to know which protocol it was
  * launched under: it just stashes EAX + EBX in (RDI, RSI) for
@@ -1010,3 +1017,111 @@ reloc_avoid:    .fill 32, 8, 0                  /* 32 x (base, length) */
 stack_bottom:
     .skip 4096 * 16
 stack_top:
+
+/* ─── bzImage 64-bit entry shim (kexec, #4008) ────────────────────── */
+/*
+ * The Linux x86 boot protocol's 64-bit entry: the loader (kexec
+ * purgatory, or `kexec_file_load`'s) has loaded the protected-mode
+ * payload at `code32_start`, identity-mapped low memory, enabled long
+ * mode, and jumps to `code32_start + 0x200` with RSI = physical
+ * address of `boot_params` (the zero page), interrupts off. The
+ * linker script places this section at image offset 0x200 so the
+ * payload the slice-1b post-processor extracts has the entry exactly
+ * where the protocol puts it; the setup header the loader parsed
+ * lives in the bzImage file's setup area, not in this image.
+ *
+ * NARF's bring-up (`_start`) is 32-bit, paging-off code that builds
+ * its own page tables, applies the KASLR slide/relocations and
+ * records the physical delta. Rather than fork that logic into a
+ * second 64-bit path, this shim only undoes what purgatory did:
+ * load a GDT with 32-bit segments, far-jump to compatibility mode,
+ * turn paging off, and enter `_start` with the handoff in EAX/EBX
+ * exactly as multiboot2 leaves it. Everything after that — including
+ * the placement rules (`_start` runs the image at its link address
+ * or a 2 MiB multiple above it, which is why the setup header
+ * honestly says `relocatable_kernel = 0` and `pref_address` is the
+ * link base) — is the existing, exercised path.
+ *
+ * Constraints honored here:
+ *   - No stack is assumed: purgatory's is not part of the protocol
+ *     contract we rely on, so the shim switches to the image's own
+ *     `stack_top` (RIP-relative, so the physical delta cancels) and
+ *     builds its GDT on it. `_start` resets the stack anyway.
+ *   - Only RIP-relative references into the boot stub, which the
+ *     KASLR relocation classifier leaves alone (PC32 within one
+ *     half); the one absolute value, `_start`'s link address, gets
+ *     the runtime delta added explicitly, as `_start` itself does
+ *     for `long_mode_start`.
+ *   - EBX (boot_params) survives untouched from RSI to `_start`.
+ *     `_start` borrows its first dword for the call/pop delta probe
+ *     and puts it back; the zero page is writable RAM, so that holds
+ *     here as it does for the other handoffs.
+ *   - IA32_EFER.LME is left set with paging off. `_start` sets it
+ *     again (a no-op write of the same value) before enabling its
+ *     own paging, so no MSR dance is needed on the way down.
+ */
+.section .boot.bzimage, "ax"
+.code64
+.global bzimage_entry64
+.type bzimage_entry64, @function
+bzimage_entry64:
+    cli
+    cld
+    mov rbx, rsi                        /* boot_params, for _start's EBX */
+
+    /* Our own stack, at its runtime physical address. */
+    lea rsp, [rip + stack_top]
+
+    /* GDT on the stack: null, 32-bit code (0x08), 32-bit data
+     * (0x10), both flat 4 GiB. Pushed high-to-low so RSP ends at the
+     * null descriptor. */
+    mov rax, 0x00cf92000000ffff         /* data: G|D, P, S, type 0010 */
+    push rax
+    mov rax, 0x00cf9a000000ffff         /* code: G|D, P, S, type 1010 */
+    push rax
+    push 0                              /* null */
+    mov rdx, rsp                        /* GDT base */
+    sub rsp, 16
+    mov word ptr [rsp], 23              /* limit: 3 descriptors - 1 */
+    mov [rsp + 2], rdx
+    lgdt [rsp]
+    add rsp, 16
+
+    /* Far jump into the 32-bit code segment: long mode ->
+     * compatibility mode, still identity-mapped by purgatory's
+     * tables. */
+    lea rax, [rip + .Lbzim_compat]
+    push 0x08
+    push rax
+    retfq
+
+.code32
+.Lbzim_compat:
+    mov ax, 0x10
+    mov ds, ax
+    mov es, ax
+    mov fs, ax
+    mov gs, ax
+    mov ss, ax
+
+    /* Paging off: back to the state `_start` was written for. The
+     * identity map means the next instruction fetch is unaffected. */
+    mov eax, cr0
+    and eax, 0x7fffffff                 /* clear CR0.PG */
+    mov cr0, eax
+
+    /* Enter `_start` at its runtime address: link address + delta,
+     * where delta is this shim's runtime address minus its link
+     * address. `_start` re-derives and validates the delta itself
+     * (2 MiB grid, not below the link base) and stops if the loader
+     * placed the image somewhere it cannot run. */
+    call .Lbzim_where
+.Lbzim_where:
+    pop eax
+    sub eax, offset .Lbzim_where        /* eax = delta */
+    add eax, offset _start
+    mov ecx, eax                        /* target, clear of EAX/EBX */
+    mov eax, 0x4e425a49                 /* bzimage::BOOT_MAGIC */
+    /* EBX already holds boot_params. */
+    jmp ecx
+.size bzimage_entry64, . - bzimage_entry64

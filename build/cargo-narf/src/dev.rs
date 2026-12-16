@@ -6195,13 +6195,15 @@ mod narf_versions_tests {
         // uvcvideo exports (#3909), and the ten exports added after them
         // (narf_fs_register2, the narf_input_* and narf_snd_* sets,
         // narf_usb4_native_control, narf_usb_netif_set_ipv4) and the
-        // narf_gpu_* register/scanout exports in the table.
+        // narf_gpu_* register/scanout exports, then
+        // narf_pci_vmd_child_bus_*, narf_acpi_fixed_event_* and
+        // narf_fs_blk_geometry in the table.
         // The hash folds the whole `kernel_abi!` table, so any export
         // add/remove/signature change moves it — update this in the same
         // PR as the KABI change.
         assert_eq!(
             kernel_abi_hash_from_source(&workspace_root()).unwrap(),
-            0xe9a7_10ef
+            0x6f31_0b5c
         );
     }
 
@@ -6745,6 +6747,13 @@ mod config_module_tests {
             let expected = root.join(match (group, key) {
                 ("net", key) => format!("drivers/net/{key}/Cargo.toml"),
                 ("storage", "nvme") => "drivers/nvme/Cargo.toml".to_string(),
+                ("storage", key) => format!("drivers/storage/{key}/Cargo.toml"),
+                ("platform", "system76_kbd") => {
+                    "drivers/platform/system76_kbd/Cargo.toml".to_string()
+                }
+                ("platform", "thinkpad_led") => {
+                    "drivers/platform/thinkpad_led/Cargo.toml".to_string()
+                }
                 ("accel", "intel_npu") => "accel/Cargo.toml".to_string(),
                 _ => unreachable!("unmapped MODULE_CRATES entry"),
             });

@@ -59,3 +59,14 @@ EMMC2 is admitted only inside the bus `dma-ranges` window
 `0xc0000000`): buffers are allocation-masked to the window,
 verified inside it, and programmed at translated bus addresses,
 falling back to PIO when no buffer can be placed there.
+
+## Loadable module (#3944 lane 3)
+
+The `.ko` (`src/module_probe.rs`, `sdhci = "m"`) is a real polled
+datapath: class match 08:05:01, host reset/power/init-clock, SD
+identification, 25 MHz default-speed clock, and CMD17/CMD24 PIO
+publishing the card as `sd<N>` through `narf_blk_register`, with
+500 ms card-detect polling and CID+capacity identity checks on
+reinsertion. SD only, 1-bit, no DMA allocation; eMMC, 4-bit/UHS,
+SDMA/ADMA2, IRQ completion and runtime PM stay built-in only. Pure
+wire encoders live in `src/codec.rs` (both builds, host fixtures).

@@ -165,6 +165,17 @@ tags = ["drivers/platform/thinkpad-led"]
 path = "drivers/platform/acpi_input"
 tags = ["drivers/platform/acpi-input"]
 
+# Samsung/ThinkPad hotkey input leaves (dual-build crates, tracker
+# #3944 lane E). Their tests register under
+# `drivers/platform/samsung-hotkey` / `drivers/platform/thinkpad-hkey`.
+[[leaf]]
+path = "drivers/platform/samsung_hotkey"
+tags = ["drivers/platform/samsung-hotkey"]
+
+[[leaf]]
+path = "drivers/platform/thinkpad_hkey"
+tags = ["drivers/platform/thinkpad-hkey"]
+
 [[leaf]]
 path = "drivers/leds/audio_micmute"
 tags = ["drivers/leds/audio-micmute"]

@@ -170,7 +170,7 @@ pub const PLATFORM_KEYS: &[&str] = &["system76_kbd", "thinkpad_led"];
 /// brings the device up (BAR/DMA, rings, netif/block publish)
 /// instead of returning `-ENOSYS`.
 ///
-/// Valid `"m"` keys (15 of 26):
+/// Valid `"m"` keys (18 of 26):
 /// * net `aqc1xx` — full Linux-ported Atlantic driver over the
 ///   module backend (`aq_pci_probe`, rings, 1 ms poller).
 /// * net `atheros` — atl1c (AR813x/AR815x) bring-up over the KABI
@@ -208,12 +208,20 @@ pub const PLATFORM_KEYS: &[&str] = &["system76_kbd", "thinkpad_led"];
 /// * net `vmxnet3` — VMware paravirtual NIC bring-up (shared area,
 ///   one TX/RX queue pair, MSI-X or polled, `network::publish`).
 /// * storage `nvme` — polled NVMe host, publishes namespaces.
+/// * storage `ahci` — polled AHCI host (#3944 lane 3): HBA
+///   bring-up, per-port COMRESET/IDENTIFY, READ/WRITE DMA EXT,
+///   publishes each ATA disk as `sata<N>`.
+/// * storage `rtsx` — polled Realtek card reader (#3944 lane 3):
+///   host-command-buffer batches + ping-pong-buffer CMD17/CMD24,
+///   publishes the SD card as `mmcblk<N>`.
+/// * storage `sdhci` — polled SDHCI host (#3944 lane 3): SD
+///   identification + CMD17/CMD24 PIO, publishes `sd<N>`; eMMC
+///   stays built-in only.
 ///
-/// NOT valid `"m"` (11 keys): every other net key (`bnxt`,
-/// `cxgb4`, `enic`, `genet`) and every
-/// storage-facade
-/// key (`ahci`, `megaraid`, `mpt3sas`, `rtsx`, `sdhci`,
-/// `smartpqi`, `vmd`). `genet` has no module build at all
+/// NOT valid `"m"` (8 keys): every other net key (`bnxt`, `cxgb4`,
+/// `enic`, `genet`) and the RAID-HBA storage keys (`megaraid`,
+/// `mpt3sas`, `smartpqi`, `vmd` — tracker #3944 remainder).
+/// `genet` has no module build at all
 /// (DT-only, built-in). The rest split two ways, and the split
 /// decides what conversion means (tracker #3944 lane 2):
 /// * `bnxt`/`cxgb4`/`enic` have NO datapath in either build yet —
@@ -248,7 +256,10 @@ pub const MODULE_CRATES: &[(&str, &str, &str)] = &[
     ("net", "rtl8139", "narf-drivers-net-rtl8139"),
     ("net", "tg3", "narf-drivers-net-tg3"),
     ("net", "vmxnet3", "narf-drivers-net-vmxnet3"),
+    ("storage", "ahci", "narf-drivers-storage-ahci"),
     ("storage", "nvme", "narf-drivers-nvme"),
+    ("storage", "rtsx", "narf-drivers-storage-rtsx"),
+    ("storage", "sdhci", "narf-drivers-storage-sdhci"),
     (
         "platform",
         "system76_kbd",
@@ -1005,7 +1016,7 @@ mod tests {
         // and the reason (probe returns -ENOSYS).
         for (text, key) in [
             ("[drivers.net]\nbnxt = \"m\"\n", "bnxt"),
-            ("[drivers.storage]\nahci = \"m\"\n", "ahci"),
+            ("[drivers.storage]\nmegaraid = \"m\"\n", "megaraid"),
             ("[drivers.storage]\nvmd = \"m\"\n", "vmd"),
         ] {
             let err = resolve_text(text).expect_err("stub-only \"m\" must fail");
@@ -1279,6 +1290,7 @@ mod tests {
             ("accel", "intel_npu") => "accel".to_string(),
             ("net", key) => format!("drivers/net/{key}"),
             ("storage", "nvme") => "drivers/nvme".to_string(),
+            ("storage", key) => format!("drivers/storage/{key}"),
             ("platform", "system76_kbd") => "drivers/platform/system76_kbd".to_string(),
             ("platform", "thinkpad_led") => "drivers/platform/thinkpad_led".to_string(),
             (group, key) => panic!("no manifest mapping for {group}/{key}"),
@@ -1615,7 +1627,7 @@ mod tests {
             stage.contains(r#"dest="assets/$stem-$arch.ko""#),
             "staging step must name assets <stem>-<arch>.ko: {stage}"
         );
-        for check in ["x86_64) want=28", "aarch64) want=30", "-eq 58"] {
+        for check in ["x86_64) want=28", "aarch64) want=34", "-eq 62"] {
             assert!(
                 stage.contains(check),
                 "staging step must check {check}: {stage}"
