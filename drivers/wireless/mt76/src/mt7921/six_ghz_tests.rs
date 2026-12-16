@@ -255,6 +255,47 @@ fn unit() -> Result<(), &'static str> {
     {
         return Err("cfg80211_6ghz_power_type_valid / indoor / 320 MHz grant policy");
     }
+    // wireless-regdb KR: (5925 - 6425 @ 320), (18), NO-OUTDOOR, AUTO-BW
+    // and (6425 - 7125 @ 320), (15), NO-OUTDOOR, AUTO-BW. AUTO_BW shapes
+    // bandwidth, it is not a restriction, and a 320 MHz channel centred
+    // on the 6425 boundary crosses it through AUTO_BW on both sides;
+    // the grant power is the lower rule's. Without AUTO_BW on one side
+    // the same span is refused.
+    let kr_rule = |start, end, power, flags| RegRule {
+        freq_start_mhz: start,
+        freq_end_mhz: end,
+        max_bandwidth_mhz: 320,
+        max_power_dbm: power,
+        flags,
+    };
+    let kr_flags = RegFlags::INDOOR_ONLY | RegFlags::AUTO_BW;
+    let kr = RegulatoryDomain {
+        country_code: *b"KR",
+        rules: vec![
+            kr_rule(5925, 6425, 18, kr_flags),
+            kr_rule(6425, 7125, 15, kr_flags),
+        ],
+    };
+    let crossing = narf_wireless::association::six_ghz::SixGhzOperatingChannel {
+        primary: 85,
+        primary_mhz: 6375,
+        width: narf_wireless::association::six_ghz::SixGhzWidth::ThreeTwenty,
+        discontiguous: false,
+        center: 95,
+        center_mhz: 6425,
+        center2: None,
+        center2_mhz: None,
+    };
+    match TxPermission::six_ghz_channel(&kr, &crossing, PowerType6Ghz::Lpi) {
+        Some(grant) if grant.power_dbm == 15 => {}
+        _ => return Err("KR AUTO-BW 320 MHz span crossing 6425 refused or overpowered"),
+    }
+    let mut one_sided = kr.clone();
+    one_sided.rules[1].flags = RegFlags::INDOOR_ONLY;
+    one_sided.rules[1].max_bandwidth_mhz = 80;
+    if TxPermission::six_ghz_channel(&one_sided, &crossing, PowerType6Ghz::Lpi).is_some() {
+        return Err("320 MHz span crossed a rule boundary without AUTO_BW");
+    }
     if crate::mt7921::six_ghz::env_6g(PowerType6Ghz::Lpi) != 2
         || crate::mt7921::six_ghz::env_6g(PowerType6Ghz::Sp) != 3
         || crate::mt7921::six_ghz::env_6g(PowerType6Ghz::Vlp) != 4
