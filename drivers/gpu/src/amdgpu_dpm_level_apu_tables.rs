@@ -94,6 +94,113 @@ impl Generation {
     }
 }
 
+/// The PMFW messages of the APU perf-level owner (Linux `enum
+/// smu_message_type`). Each generation maps them through its
+/// `*_message_map`; a message the map lacks has no id.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DpmMsg {
+    /// Argument 0 answers features 31:0, argument 1 features 63:32
+    /// (`smu_cmn_get_enabled_mask`).
+    GetEnabledSmuFeatures,
+    GetGfxclkFrequency,
+    GetFclkFrequency,
+    GetMinGfxclkFrequency,
+    GetMaxGfxclkFrequency,
+    SetHardMinGfxClk,
+    SetSoftMaxGfxClk,
+    SetHardMinFclkByFreq,
+    SetSoftMaxFclkByFreq,
+    SetHardMinSocclkByFreq,
+    SetSoftMaxSocclkByFreq,
+    /// `SetHardMinVcn0` on 14.0.0.
+    SetHardMinVcn,
+    /// `SetSoftMaxVcn0` on 14.0.0.
+    SetSoftMaxVcn,
+}
+
+impl Generation {
+    /// The PMFW id of `msg` (`smu_v12_0_ppsmc.h`, `smu_v13_0_1_ppsmc.h`,
+    /// `smu_v13_0_4_ppsmc.h`, `smu_v13_0_5_ppsmc.h`, `smu_v14_0_0_ppsmc.h`),
+    /// or `None` where the generation's message map has no entry.
+    pub const fn message(self, msg: DpmMsg) -> Option<u32> {
+        use DpmMsg as M;
+        match self {
+            Generation::Renoir => match msg {
+                M::GetEnabledSmuFeatures => None,
+                M::GetGfxclkFrequency => Some(0x2a), // linux: PPSMC_MSG_GetGfxclkFrequency
+                M::GetFclkFrequency => Some(0x2b), // linux: PPSMC_MSG_GetFclkFrequency
+                M::GetMinGfxclkFrequency => Some(0x2c), // linux: PPSMC_MSG_GetMinGfxclkFrequency
+                M::GetMaxGfxclkFrequency => Some(0x2d), // linux: PPSMC_MSG_GetMaxGfxclkFrequency
+                M::SetHardMinGfxClk => Some(0x31), // linux: PPSMC_MSG_SetHardMinGfxClk
+                M::SetSoftMaxGfxClk => Some(0x30), // linux: PPSMC_MSG_SetSoftMaxGfxClk
+                M::SetHardMinFclkByFreq => Some(0x3f), // linux: PPSMC_MSG_SetHardMinFclkByFreq
+                M::SetSoftMaxFclkByFreq => Some(0x33), // linux: PPSMC_MSG_SetSoftMaxFclkByFreq
+                M::SetHardMinSocclkByFreq => Some(0x21), // linux: PPSMC_MSG_SetHardMinSocclkByFreq
+                M::SetSoftMaxSocclkByFreq => Some(0x32), // linux: PPSMC_MSG_SetSoftMaxSocclkByFreq
+                M::SetHardMinVcn => Some(0x10), // linux: PPSMC_MSG_SetHardMinVcn
+                M::SetSoftMaxVcn => Some(0x34), // linux: PPSMC_MSG_SetSoftMaxVcn
+            },
+            // smu_v13_0_1_ppsmc.h and smu_v13_0_4_ppsmc.h number these alike.
+            Generation::YellowCarp | Generation::Phoenix => match msg {
+                M::GetEnabledSmuFeatures => Some(0x12), // linux: PPSMC_MSG_GetEnabledSmuFeatures
+                M::GetGfxclkFrequency => Some(0x17), // linux: PPSMC_MSG_GetGfxclkFrequency
+                M::GetFclkFrequency => Some(0x18), // linux: PPSMC_MSG_GetFclkFrequency
+                M::GetMinGfxclkFrequency | M::GetMaxGfxclkFrequency => None,
+                M::SetHardMinGfxClk => Some(0x1c), // linux: PPSMC_MSG_SetHardMinGfxClk
+                M::SetSoftMaxGfxClk => Some(0x1b), // linux: PPSMC_MSG_SetSoftMaxGfxClk
+                M::SetHardMinFclkByFreq => Some(0x23), // linux: PPSMC_MSG_SetHardMinFclkByFreq
+                M::SetSoftMaxFclkByFreq => Some(0x1e), // linux: PPSMC_MSG_SetSoftMaxFclkByFreq
+                M::SetHardMinSocclkByFreq => Some(0x13), // linux: PPSMC_MSG_SetHardMinSocclkByFreq
+                M::SetSoftMaxSocclkByFreq => Some(0x1d), // linux: PPSMC_MSG_SetSoftMaxSocclkByFreq
+                M::SetHardMinVcn => Some(0x08), // linux: PPSMC_MSG_SetHardMinVcn
+                M::SetSoftMaxVcn => Some(0x1f), // linux: PPSMC_MSG_SetSoftMaxVcn
+            },
+            Generation::Raphael => match msg {
+                M::GetEnabledSmuFeatures => Some(16), // linux: PPSMC_MSG_GetEnabledSmuFeatures
+                M::GetGfxclkFrequency => Some(15), // linux: PPSMC_MSG_GetGfxclkFrequency
+                M::SetHardMinGfxClk => Some(21), // linux: PPSMC_MSG_SetHardMinGfxClk
+                M::SetSoftMaxGfxClk => Some(20), // linux: PPSMC_MSG_SetSoftMaxGfxClk
+                M::SetHardMinVcn => Some(7), // linux: PPSMC_MSG_SetHardMinVcn
+                M::SetSoftMaxVcn => Some(17), // linux: PPSMC_MSG_SetSoftMaxVcn
+                _ => None,
+            },
+            Generation::Strix => match msg {
+                M::GetEnabledSmuFeatures => Some(0x12), // linux: PPSMC_MSG_GetEnabledSmuFeatures
+                M::SetHardMinGfxClk => Some(0x1c), // linux: PPSMC_MSG_SetHardMinGfxClk
+                M::SetSoftMaxGfxClk => Some(0x1b), // linux: PPSMC_MSG_SetSoftMaxGfxClk
+                M::SetHardMinFclkByFreq => Some(0x23), // linux: PPSMC_MSG_SetHardMinFclkByFreq
+                M::SetSoftMaxFclkByFreq => Some(0x1e), // linux: PPSMC_MSG_SetSoftMaxFclkByFreq
+                M::SetHardMinSocclkByFreq => Some(0x13), // linux: PPSMC_MSG_SetHardMinSocclkByFreq
+                M::SetSoftMaxSocclkByFreq => Some(0x1d), // linux: PPSMC_MSG_SetSoftMaxSocclkByFreq
+                M::SetHardMinVcn => Some(0x08), // linux: PPSMC_MSG_SetHardMinVcn0
+                M::SetSoftMaxVcn => Some(0x1f), // linux: PPSMC_MSG_SetSoftMaxVcn0
+                _ => None,
+            },
+        }
+    }
+    /// The PMFW feature bit `*_clk_dpm_is_enabled` tests for a clock
+    /// (`FEA_MAP_HALF_REVERSE(GFX)`, `FEA_MAP_REVERSE(FCLK)`,
+    /// `FEA_MAP_REVERSE(SOCCLK)`, `FEA_MAP(VCN_DPM)` over
+    /// `smu_v13_0_1_pmfw.h`, `smu_v13_0_4_pmfw.h`, `smu_v13_0_5_pmfw.h`,
+    /// `smu_v14_0_0_pmfw.h`). `None` on Renoir: `renoir_get_enabled_mask`
+    /// reports every feature enabled.
+    pub const fn feature_bit(self, clock: Clock) -> Option<u32> {
+        // (GFX_DPM, FCLK_DPM, SOCCLK_DPM, VCN_DPM)
+        let (gfx, fclk, socclk, vcn) = match self {
+            Generation::Renoir => return None,
+            Generation::YellowCarp => (19, 13, 14, 11),
+            Generation::Phoenix | Generation::Strix => (20, 12, 13, 10),
+            Generation::Raphael => (31, 9, 44, 36),
+        };
+        Some(match clock {
+            Clock::Sclk => gfx,
+            Clock::Mclk | Clock::Fclk => fclk,
+            Clock::Socclk => socclk,
+            Clock::Vclk | Clock::Dclk => vcn,
+        })
+    }
+}
+
 /// `smu12_driver_if.h`: arrays of `DpmClock_t {Freq, Vol}`.
 mod renoir {
     pub const STRIDE: usize = 8;

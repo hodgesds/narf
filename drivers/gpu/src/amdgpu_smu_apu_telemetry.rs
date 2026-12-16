@@ -69,6 +69,7 @@ use narf_driver_runtime::{alloc_coherent, DmaBuffer, DomainId};
 use narf_io::DmaDirection;
 use narf_lib::sync::IrqSafeSpinLock;
 
+use crate::amdgpu_dpm_level::apu_tables::{self, Clocks, DpmClocks, DpmMsg, Generation};
 use crate::amdgpu_smu::{
     parse_metrics, parse_metrics_v12, send_msg, PpsmcMsg, SmuError, SmuMetrics, SmuMetricsV12,
     SmuMmio, SmuVersion,
@@ -239,6 +240,12 @@ pub(crate) trait TableMailbox {
     async fn transfer_metrics(&mut self) -> Result<(), ApuError>;
     /// `smc_fw_version` once the PMFW answered.
     fn pmfw_version(&self) -> Option<u32>;
+    /// `smu_cmn_update_table(SMU_TABLE_DPMCLOCKS, smu2drv)`:
+    /// `TransferTableSmu2Dram` with `TABLE_DPMCLOCKS`.
+    async fn transfer_dpm_clocks(&mut self) -> Result<(), ApuError>;
+    /// One perf-level message (`smu_cmn_send_smc_msg_with_param`): the
+    /// response argument.
+    async fn dpm(&mut self, msg: DpmMsg, arg: u32) -> Result<u32, ApuError>;
 }
 
 /// APU telemetry owner failures.
@@ -362,6 +369,20 @@ impl TableMailbox for Coordinator<'_> {
             Coordinator::Strix(smu) => smu.versions().map(|v| v.smu),
         }
     }
+    async fn transfer_dpm_clocks(&mut self) -> Result<(), ApuError> {
+        match self {
+            Coordinator::Phoenix(smu) => smu.transfer_dpm_clocks().await.map_err(phoenix_error),
+            Coordinator::Raphael(smu) => smu.transfer_dpm_clocks().await.map_err(raphael_error),
+            Coordinator::Strix(smu) => smu.transfer_dpm_clocks().await.map_err(strix_error),
+        }
+    }
+    async fn dpm(&mut self, msg: DpmMsg, arg: u32) -> Result<u32, ApuError> {
+        match self {
+            Coordinator::Phoenix(smu) => smu.dpm_message(msg, arg).await.map_err(phoenix_error),
+            Coordinator::Raphael(smu) => smu.dpm_message(msg, arg).await.map_err(raphael_error),
+            Coordinator::Strix(smu) => smu.dpm_message(msg, arg).await.map_err(strix_error),
+        }
+    }
 }
 
 /// The APU SMU telemetry owner: a retained DMA transfer buffer, the
@@ -388,6 +409,11 @@ pub struct ApuTelemetryOwner<B: MetricsBuffer> {
     fetched_at: Option<u64>,
     samples: u64,
     error: Option<ApuError>,
+    /// The current clocks of the table `last` came from.
+    clocks: Option<Clocks>,
+    /// `smu->smu_table.clocks_table`: transferred once per PMFW lifetime
+    /// through this owner's buffer (`set_default_dpm_table`).
+    dpm: Option<DpmClocks>,
 }
 
 impl<B: MetricsBuffer> ApuTelemetryOwner<B> {
@@ -442,6 +468,8 @@ impl<B: MetricsBuffer> ApuTelemetryOwner<B> {
             fetched_at: None,
             samples: 0,
             error: None,
+            clocks: None,
+            dpm: None,
         })
     }
 
@@ -496,6 +524,73 @@ impl<B: MetricsBuffer> ApuTelemetryOwner<B> {
     /// Error of the latest refresh, cleared by the next success.
     pub fn error(&self) -> Option<ApuError> {
         self.error
+    }
+
+    /// The current clocks (`*_get_smu_metrics_data`) of the last decoded
+    /// metrics table.
+    pub fn clocks(&self) -> Option<Clocks> {
+        self.clocks
+    }
+
+    /// The clocks table on the register route: `smu_cmn_update_table
+    /// (SMU_TABLE_DPMCLOCKS)` through this owner's published buffer, once;
+    /// the BIOS-resident PMFW of this route has one lifetime. A failure is
+    /// this call's error and leaves the metrics state alone.
+    pub fn dpm_clocks<M: SmuMmio>(&mut self, mmio: &mut M) -> Result<DpmClocks, ApuError> {
+        if let Some(table) = self.dpm {
+            return Ok(table);
+        }
+        let version = self.registers()?;
+        if !self.published {
+            return Err(ApuError::NotPublished);
+        }
+        self.buffer.as_mut_slice().fill(0);
+        send_msg(
+            mmio,
+            self.mp1_base,
+            version,
+            PpsmcMsg::TransferTableSmu2Dram,
+            apu_tables::TABLE_DPMCLOCKS,
+        )?;
+        self.decode_dpm_clocks()
+    }
+
+    /// [`Self::dpm_clocks`] through a coordinator's mailbox: the buffer is
+    /// published if this PMFW lifetime does not hold it, and a new lifetime
+    /// transfers the table again, as `smu_hw_init` does.
+    pub(crate) async fn dpm_clocks_with(
+        &mut self,
+        mailbox: &mut impl TableMailbox,
+    ) -> Result<DpmClocks, ApuError> {
+        self.publish_with(mailbox).await?;
+        if let Some(table) = self.dpm {
+            return Ok(table);
+        }
+        self.buffer.as_mut_slice().fill(0);
+        mailbox.transfer_dpm_clocks().await?;
+        self.decode_dpm_clocks()
+    }
+
+    fn decode_dpm_clocks(&mut self) -> Result<DpmClocks, ApuError> {
+        self.buffer.sync_after_transfer();
+        let generation = Generation::for_layout(self.layout);
+        let table =
+            apu_tables::parse(generation, self.buffer.as_slice()).ok_or(ApuError::DecodeFailed)?;
+        self.dpm = Some(table);
+        Ok(table)
+    }
+
+    /// `smu_set_driver_table_location` for a coordinator that does not
+    /// hold this buffer: a new PMFW lifetime, whose clocks table is
+    /// fetched again.
+    async fn publish_with(&mut self, mailbox: &mut impl TableMailbox) -> Result<(), ApuError> {
+        let addr = self.buffer.dma_addr();
+        if mailbox.driver_table() != Some(addr) {
+            mailbox.set_driver_table(addr).await?;
+            self.dpm = None;
+        }
+        self.published = true;
+        Ok(())
     }
 
     /// Publish the transfer buffer to the SMU: `SetDriverDramAddrHigh`
@@ -596,13 +691,9 @@ impl<B: MetricsBuffer> ApuTelemetryOwner<B> {
                 return Ok(metrics);
             }
         }
-        let addr = self.buffer.dma_addr();
-        if mailbox.driver_table() != Some(addr) {
-            if let Err(error) = mailbox.set_driver_table(addr).await {
-                return Err(self.record_err(error));
-            }
+        if let Err(error) = self.publish_with(mailbox).await {
+            return Err(self.record_err(error));
         }
-        self.published = true;
         self.buffer.as_mut_slice().fill(0);
         if let Err(error) = mailbox.transfer_metrics().await {
             return Err(self.record_err(error));
@@ -623,6 +714,8 @@ impl<B: MetricsBuffer> ApuTelemetryOwner<B> {
         let decoded = decode(self.layout, self.buffer.as_slice(), pmfw_version);
         match decoded {
             Some(metrics) => {
+                let generation = Generation::for_layout(self.layout);
+                self.clocks = apu_tables::current_clocks(generation, self.buffer.as_slice());
                 self.last = Some(metrics);
                 self.samples += 1;
                 self.error = None;

@@ -268,6 +268,14 @@ impl<I: SmuMmio> Engine<I> {
         self.driver_table = Some(addr);
         Ok(())
     }
+    /// One message of the perf-level owner (`smu_cmn_send_smc_msg_with_param`
+    /// in this PMFW lifetime): the response argument.
+    async fn dpm(&mut self, message: u32, argument: u32) -> Result<u32, Error> {
+        if self.versions.is_none() {
+            return Err(Error::NotStarted);
+        }
+        self.send(message, argument).await
+    }
     async fn transfer_metrics(&mut self) -> Result<(), Error> {
         self.started_with(
             v14::V14_MSG_XFER_SMU2DRAM,
@@ -349,6 +357,23 @@ impl Smu {
     /// `TransferTableSmu2Dram(TABLE_SMU_METRICS)`.
     pub async fn transfer_metrics(&mut self) -> Result<(), Error> {
         self.0.transfer_metrics().await
+    }
+    /// `smu_cmn_update_table(SMU_TABLE_DPMCLOCKS)`, PMFW to DRAM
+    /// (`smu_v14_0_set_default_dpm_tables`): `TransferTableSmu2Dram(TABLE_DPMCLOCKS)`.
+    pub async fn transfer_dpm_clocks(&mut self) -> Result<(), Error> {
+        let table = crate::amdgpu_dpm_level::apu_tables::TABLE_DPMCLOCKS;
+        self.0.dpm(v14::V14_MSG_XFER_SMU2DRAM, table).await.map(|_| ())
+    }
+    /// One perf-level message by its 14.0.0 id; `Unsupported` where
+    /// `smu_v14_0_0_message_map` has none.
+    pub async fn dpm_message(
+        &mut self,
+        msg: crate::amdgpu_dpm_level::apu_tables::DpmMsg,
+        argument: u32,
+    ) -> Result<u32, Error> {
+        use crate::amdgpu_dpm_level::apu_tables::Generation;
+        let id = Generation::Strix.message(msg).ok_or(Error::Unsupported)?;
+        self.0.dpm(id, argument).await
     }
     /// `smu_v14_0_0_mode2_reset`: GfxDeviceDriverReset(MODE2_RESET). PMFW
     /// resets the graphics, SDMA and multimedia engines; nothing they ran

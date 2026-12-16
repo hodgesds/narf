@@ -352,3 +352,32 @@ kernel_test_in!(
     "drivers/gpu/smu-raphael",
     smu_raphael_driver_table_and_metrics_transfer
 );
+
+/// The perf-level owner's messages on 13.0.5: nothing before `start`, then
+/// the id and argument it was given, answering PMFW's response argument;
+/// `TABLE_DPMCLOCKS` (4) goes with `TransferTableSmu2Dram` 13.
+fn smu_raphael_dpm_messages() -> TestResult {
+    let mut e = engine(&[
+        Some((RESP_OK, DRIVER_IF_VERSION)),
+        Some((RESP_OK, 0x0040_5000)),
+        Some((RESP_OK, 1800)),
+        Some((RESP_OK, 0)),
+    ]);
+    if run(e.dpm(15, 0)) != Err(Error::NotStarted) || run(e.start()).is_err() {
+        return TestResult::Fail("start ordering");
+    }
+    let base = e.io.log.len();
+    let table = crate::amdgpu_dpm_level::apu_tables::TABLE_DPMCLOCKS;
+    if run(e.dpm(15, 0)) != Ok(1800) || run(e.dpm(MSG_TRANSFER_TABLE_SMU2DRAM, table)).is_err() {
+        return TestResult::Fail("dpm message refused or answer lost");
+    }
+    let sent: Vec<(u32, u32)> = e.io.log[base..]
+        .chunks(3)
+        .map(|w| (w[2].1, w[1].1))
+        .collect();
+    if sent != [(15, 0), (13, 4)] {
+        return TestResult::Fail("13.0.5 dpm message ids or arguments");
+    }
+    TestResult::Pass
+}
+kernel_test_in!("drivers/gpu/smu-raphael", smu_raphael_dpm_messages);

@@ -6007,6 +6007,25 @@ on Renoir). `apu_tables::current_clocks` reads the clocks
 offsets with DCLK 0). Offsets are `offsetof` on the v7.1-rc5 headers, pinned
 by tests.
 
+The perf-level messages are `apu_tables::DpmMsg` (`GetEnabledSmuFeatures`,
+`Get{,Min,Max}GfxclkFrequency`, `GetFclkFrequency`, `SetHardMin*`/`SetSoftMax*`
+for GFXCLK, FCLK, SOCCLK and VCN); `Generation::message` gives each
+generation's id from its `*_ppsmc.h`, `None` where its `*_message_map` has
+no entry (13.0.5 has no FCLK/SOCCLK setters, 14.0.0 no clock getters, only
+Renoir has `GetMin/MaxGfxclkFrequency`), and `Generation::feature_bit` the
+`*_pmfw.h` bit `*_clk_dpm_is_enabled` tests (`None` on Renoir, where
+`renoir_get_enabled_mask` reports every feature). The Phoenix, Raphael and
+Strix coordinator SMUs carry them as `Smu::dpm_message(DpmMsg, u32) ->
+Result<u32, Error>` (`Unsupported` without an id, `NotStarted` before
+`start`) and `Smu::transfer_dpm_clocks` (`TransferTableSmu2Dram(4)`);
+`TableMailbox` gains `transfer_dpm_clocks` and `dpm`. `ApuTelemetryOwner`
+transfers the clocks table through its own published buffer, the one
+driver table Linux shares between tables: `dpm_clocks(mmio)` on the
+register route once, `dpm_clocks_with(mailbox)` once per coordinator PMFW
+lifetime (a republished driver table drops the cached table, as
+`smu_hw_init` refetches it). Each metrics decode also keeps
+`ApuTelemetryOwner::clocks`, the current clocks of that table.
+
 Deep sleep has no separate admission: hw_init starts every DS bit the board
 selects. `smu_v14_0_deep_sleep_control` remains as the workload profile's
 walk (`profile::SLEEP`): DS_GFXCLK, DS_UCLK, DS_FCLK, DS_SOCCLK, DS_LCLK and

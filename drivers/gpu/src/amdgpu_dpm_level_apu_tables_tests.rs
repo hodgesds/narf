@@ -189,3 +189,120 @@ kernel_test_in!(
     "drivers/gpu/amdgpu/dpm_level_apu",
     apu_current_clocks_from_metrics
 );
+
+/// Message ids from each generation's `*_ppsmc.h`, present only where its
+/// `*_message_map` has them; feature bits from its `*_pmfw.h`.
+fn apu_dpm_messages_and_features_match_linux() -> TestResult {
+    use DpmMsg as M;
+    let ids = |g: Generation| {
+        [
+            M::GetEnabledSmuFeatures,
+            M::GetGfxclkFrequency,
+            M::GetFclkFrequency,
+            M::GetMinGfxclkFrequency,
+            M::GetMaxGfxclkFrequency,
+            M::SetHardMinGfxClk,
+            M::SetSoftMaxGfxClk,
+            M::SetHardMinFclkByFreq,
+            M::SetSoftMaxFclkByFreq,
+            M::SetHardMinSocclkByFreq,
+            M::SetSoftMaxSocclkByFreq,
+            M::SetHardMinVcn,
+            M::SetSoftMaxVcn,
+        ]
+        .map(|m| g.message(m))
+    };
+    let s = Some;
+    if ids(Generation::Renoir)
+        != [
+            None,
+            s(0x2a),
+            s(0x2b),
+            s(0x2c),
+            s(0x2d),
+            s(0x31),
+            s(0x30),
+            s(0x3f),
+            s(0x33),
+            s(0x21),
+            s(0x32),
+            s(0x10),
+            s(0x34),
+        ]
+    {
+        return TestResult::Fail("smu_v12_0_ppsmc.h ids");
+    }
+    let v13 = [
+        s(0x12),
+        s(0x17),
+        s(0x18),
+        None,
+        None,
+        s(0x1c),
+        s(0x1b),
+        s(0x23),
+        s(0x1e),
+        s(0x13),
+        s(0x1d),
+        s(0x08),
+        s(0x1f),
+    ];
+    if ids(Generation::Phoenix) != v13 || ids(Generation::YellowCarp) != v13 {
+        return TestResult::Fail("smu_v13_0_1/4_ppsmc.h ids");
+    }
+    if ids(Generation::Raphael)
+        != [
+            s(16),
+            s(15),
+            None,
+            None,
+            None,
+            s(21),
+            s(20),
+            None,
+            None,
+            None,
+            None,
+            s(7),
+            s(17),
+        ]
+    {
+        return TestResult::Fail("smu_v13_0_5_ppsmc.h ids");
+    }
+    if ids(Generation::Strix)
+        != [
+            s(0x12),
+            None,
+            None,
+            None,
+            None,
+            s(0x1c),
+            s(0x1b),
+            s(0x23),
+            s(0x1e),
+            s(0x13),
+            s(0x1d),
+            s(0x08),
+            s(0x1f),
+        ]
+    {
+        return TestResult::Fail("smu_v14_0_0_ppsmc.h ids");
+    }
+    let bits = |g: Generation| {
+        [Clock::Sclk, Clock::Fclk, Clock::Mclk, Clock::Socclk, Clock::Vclk, Clock::Dclk]
+            .map(|c| g.feature_bit(c))
+    };
+    if bits(Generation::Renoir) != [None; 6]
+        || bits(Generation::YellowCarp) != [s(19), s(13), s(13), s(14), s(11), s(11)]
+        || bits(Generation::Phoenix) != [s(20), s(12), s(12), s(13), s(10), s(10)]
+        || bits(Generation::Strix) != bits(Generation::Phoenix)
+        || bits(Generation::Raphael) != [s(31), s(9), s(9), s(44), s(36), s(36)]
+    {
+        return TestResult::Fail("feature bits");
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "drivers/gpu/amdgpu/dpm_level_apu",
+    apu_dpm_messages_and_features_match_linux
+);
