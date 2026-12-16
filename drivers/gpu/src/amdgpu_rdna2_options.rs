@@ -6,8 +6,8 @@
 //!
 //! Every functionally complete feature is on by default: native display
 //! (retiring the GOP for the native HDMI/DP modeset), the DCN3.0 hardware
-//! cursor, native client submission (`accel`), power saving (except GFXOFF;
-//! see [`DEFAULT_POWER_SAVING`]) and automatic
+//! cursor, native client submission (`accel`), power saving (GFXOFF
+//! included; see [`DEFAULT_POWER_SAVING`]) and automatic
 //! GPU recovery after a hang. Each has an off switch
 //! (`amdgpu.rdna2_accel=0`, `amdgpu.native_display=0`,
 //! `amdgpu.gpu_recovery=0`, ...).
@@ -25,13 +25,13 @@
 /// Power-saving features requested when `amdgpu.rdna2_pg=` is absent. Each is
 /// still refused unless its display admission and driver prerequisites hold.
 ///
-/// Every feature except GFXOFF (`amdgpu.rdna2_pg=gfxoff,...` opts in). Linux
-/// enables SMU_FEATURE_GFXOFF in `EnableAllSmuFeatures` at SMU hw_init,
-/// before any ring exists and together with DS_GFXCLK, GFX_ULV, DPM_GFX_GPO
-/// and GFX_DCS. NARF enables it alone, late, with the CP already running:
-/// a firmware configuration Linux never exercises. It stays opt-in until it
-/// is enabled with that set or validated on silicon as it is.
-pub const DEFAULT_POWER_SAVING: &str = "cg,gfxcg,hubpg,memdpm,fclkdpm,ds,wm";
+/// Every feature, as Linux's default `amdgpu.ppfeaturemask` (`PP_GFXOFF_MASK`
+/// set) and Navi22 `cg_flags`/`pg_flags`: SMU hw_init enables
+/// FEATURE_GFXOFF in `EnableAllSmuFeatures` with the deep-sleep and hub
+/// power-gating bits, before any ring exists, and the GFXOFF controller
+/// allows it 100 ms after the last GC user. `amdgpu.rdna2_pg=` without
+/// `gfxoff` (or `=none`) keeps GFX powered.
+pub const DEFAULT_POWER_SAVING: &str = "gfxoff,cg,gfxcg,hubpg,memdpm,fclkdpm,ds,wm";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct BootOptions<'a> {
@@ -234,11 +234,12 @@ mod tests {
         assert!(default.vcn_smu_pg);
         assert!(!BootOptions::parse("amdgpu.rdna2_vcn_smu_pg=0").vcn_smu_pg);
         assert_eq!(default.power_saving, Some(DEFAULT_POWER_SAVING));
-        // GFXOFF is opt-in until it is enabled with Linux's SMU-init set.
-        assert!(!DEFAULT_POWER_SAVING.split(',').any(|t| t == "gfxoff"));
+        // GFXOFF is on by default, enabled with Linux's SMU-init set; a list
+        // without it opts out.
+        assert!(DEFAULT_POWER_SAVING.split(',').any(|t| t == "gfxoff"));
         assert_eq!(
-            BootOptions::parse("amdgpu.rdna2_pg=gfxoff,cg").power_saving,
-            Some("gfxoff,cg")
+            BootOptions::parse("amdgpu.rdna2_pg=cg,ds").power_saving,
+            Some("cg,ds")
         );
         let off = BootOptions::parse(
             "amdgpu.native_display=0 amdgpu.rdna2_accel=0 amdgpu.navi22_hw_cursor=off \

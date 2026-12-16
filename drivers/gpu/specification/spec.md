@@ -5019,9 +5019,10 @@ pg_mask}`. Switches
 corresponding `amdgpu.navi22_*` spellings remain aliases; the canonical name
 wins. Defaults: native display, accel and hardware cursor on; multi-display
 off (secondary CRTCs cannot present or deliver vblank yet). `power_saving` is
-the `amdgpu.rdna2_pg=` list, or `DEFAULT_POWER_SAVING` (every feature except
-`gfxoff`, which Linux enables only at SMU init alongside its GFX siblings) when
-absent; `=none|off|0` or an empty value applies nothing. The first canonical
+the `amdgpu.rdna2_pg=` list, or `DEFAULT_POWER_SAVING` (every feature,
+`gfxoff` included, as Linux's default `ppfeaturemask` and Navi22 `pg_flags`)
+when absent; `=none|off|0` or an empty value applies nothing, and a list
+without `gfxoff` keeps GFX powered. The first canonical
 power value takes precedence over the first legacy value, including an empty
 or invalid canonical value; invalid power lists enable nothing. Defaulted
 power features still pass every display-admission and driver prerequisite.
@@ -12941,9 +12942,14 @@ attribute supersedes one not yet started. Reads report the applied state.
 at 1, `DELAY_MS` (100) before `AllowGfxOff`, cancellation by a disable request,
 `DisallowGfxOff` before the count rises, imbalance refused, failed or cancelled
 allow/disallow terminal. `Reference::acquire().await` is the disable reference every
-GC MMIO path (queue submission, `READ_MMR_REG`, the TDR sampler) holds; it is
+GC MMIO path (`READ_MMR_REG`, the TDR sampler) holds, and every SDMA ring
+emit from allocation to commit (`sdma_v5_2_ring_begin_use`/`end_use`; GFX and
+compute submissions take none, as `amdgpu_ib_schedule`); it is
 a no-op without the opt-in, and must not be awaited with the platform owner
 lock held. Native submitter registration now declares these paths guarded.
+`start` turns a stopped or reset controller on again in Linux's init state
+(a re-applied opt-in, or the rebuild after recovery or BACO); a running
+controller refuses `Busy`.
 `amdgpu_navi22_platform::gc_owner().await` acquires the reference before
 OWNER and rechecks controller activation and reset epoch under OWNER,
 retrying a stale/no-op lease. Kernel SDMA VRAM work uses the same guard.

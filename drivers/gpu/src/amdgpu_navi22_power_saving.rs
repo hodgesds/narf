@@ -403,20 +403,18 @@ mod tests {
     );
 
     /// The default boot list (`BootOptions::power_saving`,
-    /// "cg,gfxcg,hubpg,memdpm,fclkdpm,ds,wm") over the live 4K60 HDMI
+    /// "gfxoff,cg,gfxcg,hubpg,memdpm,fclkdpm,ds,wm") over the live 4K60 HDMI
     /// admission plans every idle feature Linux's sienna_cichlid init mask
-    /// and late init enable (GC/SoC clock gating, MMHUB/ATHUB PG, every DS_*,
-    /// GFX ULV and FW_DSTATE, the UCLK floor) and never admits GFXOFF:
-    /// GFXOFF stays opt-in (runtime PM arms it separately, through the same
-    /// first application). Before Linux parity it refused hub PG, deep sleep
-    /// and FCLK DPM for this display.
-    fn navi22_power_saving_default_list_gates_idle_without_gfxoff() -> TestResult {
+    /// and late init enable: GC/SoC clock gating, MMHUB/ATHUB PG, every DS_*,
+    /// GFX ULV and FW_DSTATE, the UCLK floor, and GFXOFF once the CS owner
+    /// declared its GC paths guarded.
+    fn navi22_power_saving_default_list_gates_idle_with_gfxoff() -> TestResult {
         let Some(list) = crate::amdgpu_rdna2::options::BootOptions::parse("").power_saving else {
             return TestResult::Fail("default boot has no power-saving list");
         };
         let optin = OptIn::parse(Some(list));
-        if optin.contains(Feature::GfxOff) {
-            return TestResult::Fail("default list opts into GFXOFF");
+        if !optin.contains(Feature::GfxOff) {
+            return TestResult::Fail("default list leaves GFXOFF out");
         }
         let guarded = DriverReadiness {
             gfxoff_safe_gc_access: true,
@@ -429,13 +427,12 @@ mod tests {
             ..kms_admission()
         };
         let p = plan(optin, Some(&wm), &guarded);
-        if p.policy.gfxoff()
-            || p.smu_enable() != IDLE
+        if !p.policy.gfxoff()
+            || p.smu_enable() != IDLE | policy::SMU_GFXOFF
             || p.blocks() != Blocks::GFX.union(Blocks::SOC)
             || p.policy.gate(Feature::MemoryDpm) != policy::Gate::Allowed
             || p.policy.gate(Feature::FabricDpm) != policy::Gate::Allowed
-            || p.refusals
-                != FEATURES.map(|f| (f == Feature::GfxOff).then_some(Refusal::NotOptedIn(f)))
+            || p.refusals.iter().any(Option::is_some)
         {
             return TestResult::Fail("default list plan");
         }
@@ -445,14 +442,21 @@ mod tests {
             aspm: false,
             ..guarded
         };
-        if plan(optin, Some(&wm), &no_aspm).smu_enable() != IDLE & !policy::SMU_DS_LCLK {
+        if plan(optin, Some(&wm), &no_aspm).smu_enable()
+            != (IDLE | policy::SMU_GFXOFF) & !policy::SMU_DS_LCLK
+        {
             return TestResult::Fail("DS_LCLK without ASPM");
+        }
+        // `amdgpu.rdna2_pg` without `gfxoff` opts out of it.
+        let no_gfxoff = OptIn::parse(Some("cg,gfxcg,hubpg,memdpm,fclkdpm,ds,wm"));
+        if plan(no_gfxoff, Some(&wm), &guarded).policy.gfxoff() {
+            return TestResult::Fail("GFXOFF without the opt-in");
         }
         TestResult::Pass
     }
     kernel_test_in!(
         "drivers/gpu/navi22-power",
-        navi22_power_saving_default_list_gates_idle_without_gfxoff
+        navi22_power_saving_default_list_gates_idle_with_gfxoff
     );
 
     fn navi22_power_saving_plan_enforces_admission() -> TestResult {
