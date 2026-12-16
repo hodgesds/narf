@@ -1103,6 +1103,72 @@ kernel_abi! {
         crate::kabi_accel::register(crate::symbols::current_execution_id().0, dev, compute_units, callback)
     }
 
+    /// Bind a display-class PCI function as a GPU-class module device
+    /// (#1027). `caps` declares the surfaces the driver services
+    /// (`kabi_gpu_abi::caps`); the stamped bind generation is written to
+    /// `out_generation` and must be presented to every later GPU export
+    /// and checked on every callback upcall. Registration records bind
+    /// identity only — it is not a modeset, and the probe must not claim
+    /// the display until scanout publish succeeds.
+    ///
+    /// # Safety
+    /// `out_generation` must name writable storage. Callback is valid
+    /// module text with signature
+    /// `extern "C" fn(u64, u64, u32, u64) -> i32` (token, generation, op,
+    /// arg), mapped until the bind retires.
+    requires narf_capabilities::CapKind::BusDevice;
+    fn narf_gpu_register(dev: u64, version: u32, caps: u32, callback: usize, out_generation: *mut u64) -> i32 {
+        if version != crate::kabi_gpu_abi::VERSION || callback == 0 || out_generation.is_null() {
+            return -22;
+        }
+        match crate::kabi_gpu::register(crate::symbols::current_execution_id().0, dev, caps, callback) {
+            Ok(generation) => {
+                // SAFETY: non-null; the module promises writable storage.
+                unsafe { out_generation.write(generation) };
+                0
+            }
+            Err(errno) => errno,
+        }
+    }
+
+    /// Withdraw a GPU bind. A stale `generation` is `-ESTALE` and leaves
+    /// the current bind untouched.
+    ///
+    /// # Safety
+    /// The token/generation pair must be the caller's own bind.
+    requires narf_capabilities::CapKind::BusDevice;
+    fn narf_gpu_unregister(dev: u64, generation: u64) -> i32 {
+        crate::kabi_gpu::unregister(crate::symbols::current_execution_id().0, dev, generation)
+    }
+
+    /// Publish a scanout framebuffer geometry for console/modeset
+    /// handoff (ownership follows framebuffer registration; the boot fb
+    /// is the fallback). `format` is a DRM fourcc (`kabi_gpu_abi::fourcc`).
+    /// With no display host installed this is `-ENODEV` and nothing is
+    /// recorded — never a fake takeover.
+    ///
+    /// # Safety
+    /// The framebuffer memory behind the geometry stays module-owned and
+    /// must remain valid until unpublish/retire.
+    requires narf_capabilities::CapKind::BusDevice;
+    fn narf_gpu_scanout_publish(dev: u64, generation: u64, width: u32, height: u32, stride: u32, format: u32) -> i32 {
+        crate::kabi_gpu::scanout_publish(
+            crate::symbols::current_execution_id().0,
+            dev,
+            generation,
+            crate::kabi_gpu_abi::ScanoutDesc { width, height, stride, format },
+        )
+    }
+
+    /// Withdraw a published scanout; the console falls back to the boot fb.
+    ///
+    /// # Safety
+    /// The token/generation pair must be the caller's own bind.
+    requires narf_capabilities::CapKind::BusDevice;
+    fn narf_gpu_scanout_unpublish(dev: u64, generation: u64) -> i32 {
+        crate::kabi_gpu::scanout_unpublish(crate::symbols::current_execution_id().0, dev, generation)
+    }
+
     /// Allocate a coherent DMA buffer the module's CPU code may dereference:
     /// at least `len` bytes, wholly below `2^addr_bits` (32..=64), zeroed.
     /// Writes the CPU address, the device address and the reserved length,
@@ -5171,6 +5237,37 @@ fn smoke_kabi_irq_exports_require_cap() -> TestResult {
     TestResult::Pass
 }
 kernel_test_in!("modules/kabi", smoke_kabi_irq_exports_require_cap);
+
+/// GPU-class exports (#1027) are BusDevice-cap-gated at link time like
+/// the accel family: a module that does not declare the cap never
+/// receives the bind/scanout function addresses.
+fn smoke_kabi_gpu_exports_require_cap() -> TestResult {
+    register_all();
+    let denied = crate::manifest::Manifest::default();
+    let mut allowed = crate::manifest::Manifest::default();
+    allowed.required_caps.push(crate::manifest::RequiredCap {
+        kind: narf_capabilities::CapKind::BusDevice,
+        right: <narf_capabilities::Write as narf_capabilities::Rights>::BITS,
+    });
+    for name in [
+        "narf_gpu_register",
+        "narf_gpu_unregister",
+        "narf_gpu_scanout_publish",
+        "narf_gpu_scanout_unpublish",
+    ] {
+        match crate::symbols::resolve(name, None, &denied) {
+            Err(crate::symbols::ResolveError::CapMissing(
+                narf_capabilities::CapKind::BusDevice,
+            )) => {}
+            _ => return TestResult::Fail("GPU export resolved without BusDevice cap declaration"),
+        }
+        if crate::symbols::resolve(name, None, &allowed).is_err() {
+            return TestResult::Fail("GPU export stayed hidden with BusDevice cap declaration");
+        }
+    }
+    TestResult::Pass
+}
+kernel_test_in!("modules/kabi", smoke_kabi_gpu_exports_require_cap);
 
 fn smoke_kabi_netif_exports_require_cap() -> TestResult {
     register_all();
