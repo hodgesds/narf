@@ -514,10 +514,22 @@ fn best(name: &str, kind: Kind) -> Option<Arc<Entry>> {
 
 fn by_driver(driver: &str, kind: Kind) -> Option<Arc<Entry>> {
     ensure_generic();
-    ALGS.lock()
-        .iter()
-        .find(|e| e.info.driver == driver && e.info.kind == kind && e.state == TestState::Passed)
-        .cloned()
+    let find = || {
+        ALGS.lock()
+            .iter()
+            .find(|e| {
+                e.info.driver == driver && e.info.kind == kind && e.state == TestState::Passed
+            })
+            .cloned()
+    };
+    find().or_else(|| {
+        let (info, imp) = generic::on_demand(driver, kind)?;
+        if info.driver != driver {
+            return None;
+        }
+        let _ = register(info, imp);
+        find()
+    })
 }
 
 /// Resolve `name`, instantiating the `hmac(...)` template on a miss
@@ -556,6 +568,12 @@ fn lookup(name: &str, kind: Kind) -> Result<Arc<Entry>, CryptoError> {
             let _ = register(info, imp);
             return best(name, kind).ok_or(CryptoError::NotFound);
         }
+    }
+    // Generic algorithms registered (and self-tested) on first use,
+    // as Linux loads a module from `crypto_larval_lookup`.
+    if let Some((info, imp)) = generic::on_demand(name, kind) {
+        let _ = register(info, imp);
+        return best(name, kind).ok_or(CryptoError::NotFound);
     }
     Err(CryptoError::NotFound)
 }
@@ -1148,10 +1166,13 @@ impl KemTfm {
         Ok(self.imp()?.sizes())
     }
 
-    /// Generate a key pair from `seed`, keep the decapsulation key and
-    /// return the encapsulation key.
-    pub fn keygen_from_seed(&mut self, seed: &[u8]) -> Result<Vec<u8>, CryptoError> {
-        let k = self.imp()?.clone();
+    /// The key pair `(ek, dk)` generated from `seed`, without keeping
+    /// either (for a caller that stores the decapsulation key itself).
+    pub fn keypair_from_seed(
+        &self,
+        seed: &[u8],
+    ) -> Result<(Vec<u8>, Zeroizing<Vec<u8>>), CryptoError> {
+        let k = self.imp()?;
         let sz = k.sizes();
         if seed.len() != sz.seed {
             return Err(CryptoError::BadKey);
@@ -1160,8 +1181,18 @@ impl KemTfm {
         if both.len() != sz.ek + sz.dk {
             return Err(CryptoError::Hardware);
         }
-        self.dk = Some(Zeroizing::new(both[sz.ek..].to_vec()));
-        Ok(both[..sz.ek].to_vec())
+        Ok((
+            both[..sz.ek].to_vec(),
+            Zeroizing::new(both[sz.ek..].to_vec()),
+        ))
+    }
+
+    /// Generate a key pair from `seed`, keep the decapsulation key and
+    /// return the encapsulation key.
+    pub fn keygen_from_seed(&mut self, seed: &[u8]) -> Result<Vec<u8>, CryptoError> {
+        let (ek, dk) = self.keypair_from_seed(seed)?;
+        self.dk = Some(dk);
+        Ok(ek)
     }
 
     /// Generate a key pair from fresh entropy; returns the
