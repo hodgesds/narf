@@ -609,11 +609,14 @@ fn unregister_sysfs(idx: usize) {
 
 /// Push freshly-received device bytes into the node's RX ring,
 /// counting them for `TIOCGICOUNT`.
-pub fn feed_rx(index: usize, bytes: &[u8]) {
+pub fn feed_rx(index: usize, bytes: &[u8]) -> usize {
     if let Some(port) = get_port(index) {
         let mut p = port.lock();
         let accepted = p.rx.push(bytes);
         p.icount.rx_bytes = p.icount.rx_bytes.wrapping_add(accepted as i32);
+        accepted
+    } else {
+        0
     }
 }
 

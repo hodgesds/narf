@@ -74,220 +74,38 @@ use crate::class_registry::{register_class_driver_with_unbind, UsbClassMatch, Us
 use crate::device::USBDevice;
 use crate::r8152::{find_rtl_endpoints, find_rtl_interrupt_endpoint};
 
-// ── Vendor control transport ───────────────────────────────────────
+// Wire constants/tables/codec shared with ax88179.ko
+// (`narf-drivers-usb-ax88179`); see that crate's codec.
+pub use narf_drivers_usb_ax88179::codec::{
+    ax_eeprom_setup, ax_ether_crc, ax_interrupt_link, ax_mac_setup, ax_multicast_program,
+    ax_phy_setup, mac_is_valid, AxMacWrite, RESET_CLK, RESET_POST, RESET_PRE,
+};
+pub use narf_drivers_usb_ax88179::codec::{
+    AX_ACCESS_EEPROM, AX_ACCESS_EFUS, AX_ACCESS_MAC, AX_ACCESS_PHY, AX_CLK_SELECT,
+    AX_CLK_SELECT_ACS, AX_CLK_SELECT_BCS, AX_CLK_SELECT_ULR, AX_COE_IP, AX_COE_TCP, AX_COE_TCPV6,
+    AX_COE_UDP, AX_COE_UDPV6, AX_INT_PPLS_LINK, AX_MAX_MCAST, AX_MCAST_FLTSIZE,
+    AX_MEDIUM_EN_125MHZ, AX_MEDIUM_FULL_DUPLEX, AX_MEDIUM_GIGAMODE, AX_MEDIUM_PS,
+    AX_MEDIUM_RECEIVE_EN, AX_MEDIUM_RXFLOW_CTRLEN, AX_MEDIUM_STATUS_MODE, AX_MEDIUM_TXFLOW_CTRLEN,
+    AX_MONITOR_MOD, AX_MONITOR_MODE_PMEPOL, AX_MONITOR_MODE_PMETYPE, AX_MONITOR_MODE_RWMP,
+    AX_MULFLTARY, AX_NODE_ID, AX_PAUSE_WATERLVL_HIGH, AX_PAUSE_WATERLVL_LOW, AX_PHYPWR_RSTCTL,
+    AX_PHYPWR_RSTCTL_AT, AX_PHYPWR_RSTCTL_IPRL, AX_PHYSICAL_LINK_STATUS, AX_PHY_ID,
+    AX_RELOAD_EEPROM_EFUSE, AX_REQT_READ, AX_REQT_WRITE, AX_RXCOE_CTL, AX_RXHDR_CRC_ERR,
+    AX_RXHDR_DROP_ERR, AX_RXHDR_L3CSUM_ERR, AX_RXHDR_L4CSUM_ERR, AX_RX_BUF_LEN, AX_RX_BULKIN_QCTRL,
+    AX_RX_BULKIN_SIZE, AX_RX_CTL, AX_RX_CTL_AB, AX_RX_CTL_AM, AX_RX_CTL_AMALL, AX_RX_CTL_AP,
+    AX_RX_CTL_DROPCRCERR, AX_RX_CTL_IPE, AX_RX_CTL_PRO, AX_RX_CTL_RESET, AX_RX_CTL_START,
+    AX_RX_CTL_STOP, AX_TXCOE_CTL, AX_TX_FIFO_BUSY, AX_TX_FIFO_STATUS_REQ, AX_TX_FIFO_STATUS_VALUE,
+    AX_USB_HS, AX_USB_SS, BMCR_ANENABLE, BMCR_ANRESTART, BMSR_LSTATUS, GMII_PHY_PHYSR,
+    GMII_PHY_PHYSR_100, GMII_PHY_PHYSR_FULL, GMII_PHY_PHYSR_GIGA, GMII_PHY_PHYSR_LINK,
+    GMII_PHY_PHYSR_SMASK, MII_BMCR, MII_BMSR,
+};
 
-/// `bRequest` access classes (audit §3; Linux `ax88179_178a.c:30–34`).
-pub const AX_ACCESS_MAC: u8 = 0x01;
-pub const AX_ACCESS_PHY: u8 = 0x02;
-pub const AX_ACCESS_EEPROM: u8 = 0x04;
-pub const AX_ACCESS_EFUS: u8 = 0x05;
-pub const AX_RELOAD_EEPROM_EFUSE: u8 = 0x06;
-
-/// `bmRequestType` for vendor reads/writes (device recipient).
-pub const AX_REQT_READ: u8 = 0xC0;
-pub const AX_REQT_WRITE: u8 = 0x40;
-
-// ── MAC register map (driver-observed; see module docs) ────────────
-
-/// RX control (Linux `:54`; bits `:55–63`).
-pub const AX_RX_CTL: u16 = 0x0B;
-pub const AX_RX_CTL_DROPCRCERR: u16 = 0x0100;
-pub const AX_RX_CTL_IPE: u16 = 0x0200;
-pub const AX_RX_CTL_START: u16 = 0x0080;
-pub const AX_RX_CTL_AP: u16 = 0x0020;
-pub const AX_RX_CTL_AM: u16 = 0x0010;
-pub const AX_RX_CTL_AMALL: u16 = 0x0002;
-pub const AX_RX_CTL_AB: u16 = 0x0008;
-pub const AX_RX_CTL_PRO: u16 = 0x0001;
-pub const AX_RX_CTL_STOP: u16 = 0x0000;
-
-/// RX control programmed by the reset sequence (Linux `ax88179_reset`):
-/// the single source of truth for the record's tracked `rxctl` — the
-/// link-change path restores exactly this value, and the multicast
-/// hook replaces it with its own computed value.
-pub const AX_RX_CTL_RESET: u16 = AX_RX_CTL_DROPCRCERR
-    | AX_RX_CTL_IPE
-    | AX_RX_CTL_START
-    | AX_RX_CTL_AP
-    | AX_RX_CTL_AMALL
-    | AX_RX_CTL_AB;
-
-/// Station address, 6 bytes, read via MAC access (Linux `:65`).
-pub const AX_NODE_ID: u16 = 0x10;
-/// Medium status / mode (Linux `:68`; bits `:69–76`).
-pub const AX_MEDIUM_STATUS_MODE: u16 = 0x22;
-pub const AX_MEDIUM_GIGAMODE: u16 = 0x01;
-pub const AX_MEDIUM_FULL_DUPLEX: u16 = 0x02;
-pub const AX_MEDIUM_RXFLOW_CTRLEN: u16 = 0x10;
-pub const AX_MEDIUM_TXFLOW_CTRLEN: u16 = 0x20;
-pub const AX_MEDIUM_RECEIVE_EN: u16 = 0x0100;
-/// Monitor mode (Linux `:78`; bits `:79–82`).
-pub const AX_MONITOR_MOD: u16 = 0x24;
-pub const AX_MONITOR_MODE_RWMP: u8 = 0x04;
-pub const AX_MONITOR_MODE_PMEPOL: u8 = 0x20;
-pub const AX_MONITOR_MODE_PMETYPE: u8 = 0x40;
-/// PHY power / reset control (Linux `:89`; bits `:90–92`).
-pub const AX_PHYPWR_RSTCTL: u16 = 0x26;
-pub const AX_PHYPWR_RSTCTL_IPRL: u16 = 0x0020;
-pub const AX_PHYPWR_RSTCTL_AT: u16 = 0x1000;
-/// RX bulk-IN queue control (Linux `:94`).
-pub const AX_RX_BULKIN_QCTRL: u16 = 0x2E;
-/// Clock select (Linux `:95`; bits `:96–98`).
-pub const AX_CLK_SELECT: u16 = 0x33;
-pub const AX_CLK_SELECT_BCS: u8 = 0x01;
-pub const AX_CLK_SELECT_ACS: u8 = 0x02;
-pub const AX_CLK_SELECT_ULR: u8 = 0x08;
-/// Pause watermarks: register addresses (Linux `:35–36`).
-pub const AX_PAUSE_WATERLVL_LOW: u16 = 0x54;
-pub const AX_PAUSE_WATERLVL_HIGH: u16 = 0x55;
-/// Checksum offload controls (Linux `:100–112`). Written by the
-/// reset sequence (mirroring Linux reset) but NOT advertised via
-/// `set_offloads` in v1 — advertisement is audit item 2.
-pub const AX_RXCOE_CTL: u16 = 0x34;
-pub const AX_TXCOE_CTL: u16 = 0x35;
-pub const AX_COE_IP: u8 = 0x01;
-pub const AX_COE_TCP: u8 = 0x02;
-pub const AX_COE_UDP: u8 = 0x04;
-pub const AX_COE_TCPV6: u8 = 0x20;
-pub const AX_COE_UDPV6: u8 = 0x40;
-
-// ── Link-status interrupt + link-change (audit item 2) ───────────
-
-/// Link bit in the interrupt event's first word (Linux `:22`,
-/// `ax88179_status`: `link = (intdata1 & AX_INT_PPLS_LINK) >> 16`).
-pub const AX_INT_PPLS_LINK: u32 = 1 << 16;
-
-/// USB link-status byte (Linux `:38–40`).
-pub const AX_PHYSICAL_LINK_STATUS: u16 = 0x02;
-pub const AX_USB_SS: u8 = 0x04;
-pub const AX_USB_HS: u8 = 0x02;
-
-/// PHY status page (Linux `:116–121`).
-pub const GMII_PHY_PHYSR: u16 = 0x11;
-pub const GMII_PHY_PHYSR_SMASK: u16 = 0xC000;
-pub const GMII_PHY_PHYSR_GIGA: u16 = 0x8000;
-pub const GMII_PHY_PHYSR_100: u16 = 0x4000;
-pub const GMII_PHY_PHYSR_FULL: u16 = 0x2000;
-pub const GMII_PHY_PHYSR_LINK: u16 = 0x0400;
-
-/// Medium-mode bits used only by the link-change path (Linux
-/// `:69–76`); the reset-programmed bits live above.
-pub const AX_MEDIUM_EN_125MHZ: u16 = 0x08;
-pub const AX_MEDIUM_PS: u16 = 0x200;
-
-/// Bulk-IN queue table, indexed by link speed + USB speed
-/// (Linux `AX88179_BULKIN_SIZE`: [0] SS giga, [1] HS giga,
-/// [2] SS/HS 100M, [3] everything else). Entry [0] is also the
-/// reset-programmed value (see `RESET_POST`).
-pub const AX_RX_BULKIN_SIZE: &[[u8; 5]] = &[
-    [0x07, 0x4F, 0x00, 0x12, 0xFF],
-    [0x07, 0x20, 0x03, 0x16, 0xFF],
-    [0x07, 0xAE, 0x07, 0x18, 0xFF],
-    [0x07, 0xCC, 0x4C, 0x18, 0x08],
-];
-
-/// TX FIFO quiesce poll (Linux `ax88179_link_reset`): a vendor IN
-/// request (`bRequest` 0x81, `wValue` 0x8c, 4 bytes) whose bit
-/// 0x40000000 reports TX FIFO busy. The register meaning is
-/// driver-observed, not datasheet-verified — only the wire
-/// behavior (request, bit, 100 ms budget) is pinned.
-pub const AX_TX_FIFO_STATUS_REQ: u8 = 0x81;
-pub const AX_TX_FIFO_STATUS_VALUE: u16 = 0x8C;
-pub const AX_TX_FIFO_BUSY: u32 = 0x4000_0000;
-
-/// Multicast filter (Linux `:20–21`, `:66`, `:867–905`).
-pub const AX_MULFLTARY: u16 = 0x16;
-pub const AX_MCAST_FLTSIZE: usize = 8;
-pub const AX_MAX_MCAST: usize = 64;
-
-// ── PHY (IEEE 802.3 Clause 22 standard registers) ──────────────────
-
-/// Internal GbE PHY id (audit §3; Linux `:17`).
-pub const AX_PHY_ID: u16 = 0x03;
-/// Standard Clause 22 registers (IEEE 802.3, not ASIX-proprietary).
-pub const MII_BMCR: u16 = 0x00;
-pub const MII_BMSR: u16 = 0x01;
-pub const BMCR_ANENABLE: u16 = 0x1000;
-pub const BMCR_ANRESTART: u16 = 0x0200;
-/// BMSR link-status bit (latched-low: read twice for current state).
-pub const BMSR_LSTATUS: u16 = 0x0004;
-
-// ── RX metadata bits (Linux `:23–29`) ───────────────────────────────
-
-pub const AX_RXHDR_L3CSUM_ERR: u32 = 2;
-pub const AX_RXHDR_L4CSUM_ERR: u32 = 1;
-pub const AX_RXHDR_CRC_ERR: u32 = 1 << 29;
-pub const AX_RXHDR_DROP_ERR: u32 = 1 << 31;
-
-/// RX bulk buffer size (Linux reset: `rx_urb_size = 1024 * 20`).
-pub const AX_RX_BUF_LEN: usize = 20 * 1024;
-
-/// Ethernet header length (destination + source + ethertype).
-const ETH_HLEN: usize = 14;
-
-// ── SETUP packing (pure; fixture-pinned) ────────────────────────────
-
-/// MAC access: `wValue` = register, `wIndex` = byte count. The count
-/// rule is the shipped driver's observed packing (e.g. a 2-byte
-/// `AX_PHYPWR_RSTCTL` write carries `wIndex = 2`, a 6-byte
-/// `AX_NODE_ID` read carries `wIndex = 6`).
-pub fn ax_mac_setup(read: bool, reg: u16, len: u16) -> (u8, u8, u16, u16) {
-    (
-        if read { AX_REQT_READ } else { AX_REQT_WRITE },
-        AX_ACCESS_MAC,
-        reg,
-        len,
-    )
-}
-
-/// PHY access: `wValue` = PHY id, `wIndex` = register. This CORRECTS
-/// audit §3 (see module docs): the MDIO path passes
-/// `value = phy_id, index = loc` into `usbnet_read_cmd`, which maps
-/// them verbatim to `wValue`/`wIndex`.
-pub fn ax_phy_setup(read: bool, reg: u16) -> (u8, u8, u16, u16) {
-    (
-        if read { AX_REQT_READ } else { AX_REQT_WRITE },
-        AX_ACCESS_PHY,
-        AX_PHY_ID,
-        reg,
-    )
-}
-
-/// EEPROM access for the auto-detach probe: `wValue` = word address,
-/// `wIndex` = 1 as observed in the shipped driver's auto-detach read
-/// (`0x43`, `1`, 2 bytes). The `wIndex` semantics here are
-/// driver-observed, not datasheet-verified.
-pub fn ax_eeprom_setup(read: bool, word: u16) -> (u8, u8, u16, u16) {
-    (
-        if read { AX_REQT_READ } else { AX_REQT_WRITE },
-        AX_ACCESS_EEPROM,
-        word,
-        1,
-    )
-}
-
-// ── Pure datapath functions (fixture-pinned) ────────────────────────
-
-/// Linux `is_valid_ether_addr` equivalent: unicast (bit 0 of byte 0
-/// clear), not all-zero. Broadcast is multicast, so it fails here.
-pub fn mac_is_valid(mac: &[u8; 6]) -> bool {
-    mac[0] & 0x01 == 0 && mac.iter().any(|b| *b != 0)
-}
-
-/// TX segment: 8-byte header (`tx_hdr1` = frame length LE,
-/// `tx_hdr2` = 0 in v1 — no TSO — plus the `0x80008000` padding flag
-/// when `(len + 8) % maxpacket == 0`) followed by the frame.
-/// A zero `max_packet` (broken descriptor; bind rejects it) disables
-/// the padding flag rather than dividing by zero.
+/// TX segment: codec header + frame (see codec `tx_header`).
 pub fn build_tx_segment(frame: &[u8], max_packet: u16) -> Vec<u8> {
     let mut seg = Vec::with_capacity(frame.len() + 8);
-    let hdr1 = frame.len() as u32;
-    let mut hdr2: u32 = 0;
-    if max_packet > 0 && (frame.len() + 8) % (max_packet as usize) == 0 {
-        hdr2 |= 0x8000_8000;
-    }
-    seg.extend_from_slice(&hdr1.to_le_bytes());
-    seg.extend_from_slice(&hdr2.to_le_bytes());
+    seg.extend_from_slice(&narf_drivers_usb_ax88179::codec::tx_header(
+        frame.len(),
+        max_packet,
+    ));
     seg.extend_from_slice(frame);
     seg
 }
@@ -318,77 +136,18 @@ pub struct AxRxOutcome {
 /// - a packet whose padded length overruns the data region stops
 ///   the parse, keeping already-extracted frames.
 pub fn parse_rx_aggregate(buf: &[u8]) -> AxRxOutcome {
-    let mut out = AxRxOutcome {
-        frames: Vec::new(),
-        dropped: 0,
-    };
-    if buf.len() < 4 {
-        return out;
+    let mut walk = narf_drivers_usb_ax88179::codec::RxWalk::new(buf);
+    let frames = walk
+        .by_ref()
+        .map(|f| buf[f.offset..f.offset + f.len].to_vec())
+        .collect();
+    AxRxOutcome {
+        frames,
+        dropped: walk.dropped,
     }
-    let body_len = buf.len() - 4;
-    let rx_hdr = u32::from_le_bytes([
-        buf[body_len],
-        buf[body_len + 1],
-        buf[body_len + 2],
-        buf[body_len + 3],
-    ]);
-    let pkt_cnt = (rx_hdr & 0xFFFF) as usize;
-    let hdr_off = (rx_hdr >> 16) as usize;
-    if pkt_cnt == 0 {
-        return out;
-    }
-    let meta_len = match pkt_cnt.checked_mul(4) {
-        Some(m) => m,
-        None => return out,
-    };
-    if meta_len + hdr_off > body_len {
-        // Truncated metadata array: drop the whole buffer.
-        return out;
-    }
-    let mut cursor = 0usize;
-    for i in 0..pkt_cnt {
-        let woff = hdr_off + i * 4;
-        let word_bytes = match buf.get(woff..woff + 4) {
-            Some(b) => b,
-            None => break,
-        };
-        let word = u32::from_le_bytes([word_bytes[0], word_bytes[1], word_bytes[2], word_bytes[3]]);
-        let pkt_len = ((word >> 16) & 0x1FFF) as usize;
-        if pkt_len == 0 {
-            // Dummy header: metadata-only, consumes no data bytes.
-            continue;
-        }
-        let pkt_len_plus_padd = (pkt_len + 7) & !7;
-        let remaining = hdr_off - cursor;
-        if pkt_len_plus_padd > remaining {
-            // Truncated packet data: stop, keep prior frames.
-            out.dropped += 1;
-            break;
-        }
-        if word & (AX_RXHDR_CRC_ERR | AX_RXHDR_DROP_ERR) != 0 || pkt_len < 2 + ETH_HLEN {
-            out.dropped += 1;
-            cursor += pkt_len_plus_padd;
-            continue;
-        }
-        out.frames.push(buf[cursor + 2..cursor + pkt_len].to_vec());
-        cursor += pkt_len_plus_padd;
-    }
-    out
 }
 
 // ── Item-2 pure functions (fixture-pinned) ────────────────────────
-
-/// Decode one interrupt-IN transfer (Linux `ax88179_status`):
-/// the event is two little-endian words; link state is bit 16
-/// of the first. Transfers shorter than 8 bytes carry no event
-/// and are ignored, exactly like the reference.
-pub fn ax_interrupt_link(buf: &[u8]) -> Option<bool> {
-    if buf.len() < 8 {
-        return None;
-    }
-    let intdata1 = u32::from_le_bytes([buf[0], buf[1], buf[2], buf[3]]);
-    Some(intdata1 & AX_INT_PPLS_LINK != 0)
-}
 
 /// Link-change computation (Linux `ax88179_link_reset`, minus the
 /// EEE check and the jumbo branch — neither is in this lane):
@@ -439,60 +198,6 @@ pub fn ax_link_mode(
     Some((mode, bulkin, speed, duplex))
 }
 
-/// Ethernet CRC for the multicast filter (Linux `ether_crc`:
-/// `bitrev32(crc32_le(~0, addr, 6))`, `include/linux/crc32.h`).
-/// Bitwise reflected CRC-32 (polynomial 0xEDB88320), seeded
-/// all-ones, with NO final inversion (that is the `crc32_le`
-/// semantic — the final xor belongs to zlib-style callers, not
-/// here); the 32-bit reversal is `u32::reverse_bits`.
-pub fn ax_ether_crc(addr: &[u8; 6]) -> u32 {
-    let mut crc: u32 = 0xFFFF_FFFF;
-    for &b in addr.iter() {
-        crc ^= b as u32;
-        for _ in 0..8 {
-            crc = if crc & 1 != 0 {
-                (crc >> 1) ^ 0xEDB8_8320
-            } else {
-                crc >> 1
-            };
-        }
-    }
-    crc.reverse_bits()
-}
-
-/// Multicast programming (Linux `ax88179_set_multicast`, exact):
-/// from (promiscuous, all-multicast, multicast addresses) to
-/// (RX control, filter). The filter is `Some` only for a
-/// non-empty filtered list; promiscuous wins over all-multicast
-/// (the Linux if/else-if chain); more than `AX_MAX_MCAST`
-/// addresses fall back to accept-all-multicast. Note the base
-/// drops `DROPCRCERR` and `AP` relative to `AX_RX_CTL_RESET` —
-/// Linux recomputes from the same base on every call, and
-/// directed delivery is unaffected (CRC-error frames are still
-/// dropped by the RX parse; `AP` is never the directed gate,
-/// since Linux filtering works without it).
-pub fn ax_multicast_program(
-    promiscuous: bool,
-    all_multicast: bool,
-    addrs: &[[u8; 6]],
-) -> (u16, Option<[u8; AX_MCAST_FLTSIZE]>) {
-    let base = AX_RX_CTL_START | AX_RX_CTL_AB | AX_RX_CTL_IPE;
-    if promiscuous {
-        (base | AX_RX_CTL_PRO, None)
-    } else if all_multicast || addrs.len() > AX_MAX_MCAST {
-        (base | AX_RX_CTL_AMALL, None)
-    } else if addrs.is_empty() {
-        (base, None)
-    } else {
-        let mut filter = [0u8; AX_MCAST_FLTSIZE];
-        for addr in addrs {
-            let bits = ax_ether_crc(addr) >> 26;
-            filter[(bits >> 3) as usize] |= 1 << (bits & 7);
-        }
-        (base | AX_RX_CTL_AM, Some(filter))
-    }
-}
-
 /// Offload capabilities advertised at bind (mirrors
 /// `r8152_offloads`): TX checksum generation is real — the chip
 /// computes TCP/UDP checksums whenever TXCOE is programmed
@@ -523,90 +228,6 @@ pub fn ax_tx_meta_accepted(meta: narf_net::TxMeta) -> bool {
         && meta.tso_mss.is_none()
         && meta.vlan_tag.is_none()
 }
-
-// ── Reset program (ordered MAC writes; fixture-pinned) ─────────────
-
-/// One fixed reset write: register + payload. The executor derives
-/// `wIndex` = payload length (the MAC packing rule), so the table
-/// cannot drift out of sync with the wire format.
-#[derive(Debug)]
-pub struct AxMacWrite {
-    pub reg: u16,
-    pub data: &'static [u8],
-}
-
-/// Reset writes before the clock-select step (Linux reset order):
-/// power up the PHY (`0`), then set IPRL. A 500 ms sleep follows.
-pub const RESET_PRE: &[AxMacWrite] = &[
-    AxMacWrite {
-        reg: AX_PHYPWR_RSTCTL,
-        data: &[0x00, 0x00],
-    },
-    AxMacWrite {
-        reg: AX_PHYPWR_RSTCTL,
-        data: &[0x20, 0x00],
-    },
-];
-
-/// Clock-select write (ACS | BCS). A 200 ms sleep follows.
-pub const RESET_CLK: AxMacWrite = AxMacWrite {
-    reg: AX_CLK_SELECT,
-    data: &[AX_CLK_SELECT_ACS | AX_CLK_SELECT_BCS],
-};
-
-/// Reset writes after the MAC read (Linux reset order): bulk-IN
-/// queue config (`BULKIN_SIZE[0]`, the SuperSpeed/giga entry —
-/// entries [1]–[3] are link-speed variants for the link-change
-/// path, audit item 2), pause watermarks, checksum offload
-/// controls (advertised by item 2 via `set_offloads`), RX control
-/// (`AX_RX_CTL_RESET`), monitor mode, medium mode (giga +
-/// full-duplex + flow control + receive enable).
-pub const RESET_POST: &[AxMacWrite] = &[
-    AxMacWrite {
-        reg: AX_RX_BULKIN_QCTRL,
-        data: &[0x07, 0x4F, 0x00, 0x12, 0xFF],
-    },
-    AxMacWrite {
-        reg: AX_PAUSE_WATERLVL_HIGH,
-        data: &[0x34],
-    },
-    AxMacWrite {
-        reg: AX_PAUSE_WATERLVL_LOW,
-        data: &[0x52],
-    },
-    AxMacWrite {
-        reg: AX_RXCOE_CTL,
-        data: &[AX_COE_IP | AX_COE_TCP | AX_COE_UDP | AX_COE_TCPV6 | AX_COE_UDPV6],
-    },
-    AxMacWrite {
-        reg: AX_TXCOE_CTL,
-        data: &[AX_COE_IP | AX_COE_TCP | AX_COE_UDP | AX_COE_TCPV6 | AX_COE_UDPV6],
-    },
-    AxMacWrite {
-        reg: AX_RX_CTL,
-        data: &[(AX_RX_CTL_RESET as u8), ((AX_RX_CTL_RESET >> 8) as u8)],
-    },
-    AxMacWrite {
-        reg: AX_MONITOR_MOD,
-        data: &[AX_MONITOR_MODE_PMETYPE | AX_MONITOR_MODE_PMEPOL | AX_MONITOR_MODE_RWMP],
-    },
-    AxMacWrite {
-        reg: AX_MEDIUM_STATUS_MODE,
-        data: &[
-            (AX_MEDIUM_RECEIVE_EN
-                | AX_MEDIUM_TXFLOW_CTRLEN
-                | AX_MEDIUM_RXFLOW_CTRLEN
-                | AX_MEDIUM_FULL_DUPLEX
-                | AX_MEDIUM_GIGAMODE) as u8,
-            ((AX_MEDIUM_RECEIVE_EN
-                | AX_MEDIUM_TXFLOW_CTRLEN
-                | AX_MEDIUM_RXFLOW_CTRLEN
-                | AX_MEDIUM_FULL_DUPLEX
-                | AX_MEDIUM_GIGAMODE)
-                >> 8) as u8,
-        ],
-    },
-];
 
 // ── Async control helpers ──────────────────────────────────────────
 

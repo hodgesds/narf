@@ -1,0 +1,38 @@
+# USB CDC-ACM serial — dual-build.
+#
+#   * `builtin` (default): the wire codec only (`codec`). The
+#     built-in binding stays in `narf-drivers-usb` (`cdc_acm`,
+#     attach cascade), which re-exports this crate's constants,
+#     SETUP packing and wire tables.
+#   * `module`: `cargo narf build build-module --package
+#     narf-drivers-usb-cdc-acm --no-default-features --features
+#     module`. A working loadable driver: it registers the
+#     CDC-Comm/ACM interface match through `narf_register_usb_driver` and
+#     drives the device through the `narf_usb_*` datapath
+#     exports, publishing a ttyACM node via
+#     `narf_usb_serial_register` family 4. Leave the part to
+#     it with the facade's `acm-module-only` feature.
+
+[package]
+name         = "narf-drivers-usb-cdc-acm"
+description  = "USB CDC-ACM serial driver — shared codec built in, or a working loadable module."
+version.workspace      = true
+edition.workspace      = true
+rust-version.workspace = true
+license.workspace      = true
+repository.workspace   = true
+
+[lib]
+name = "narf_drivers_usb_cdc_acm"
+path = "src/lib.rs"
+
+[features]
+default = ["builtin"]
+builtin = []
+module = []
+
+[dependencies]
+narf-driver-macros = { path = "../../../driver-macros" }
+
+[lints]
+workspace = true

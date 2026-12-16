@@ -922,6 +922,26 @@ also consult upstream Linux GPL sources.
   request/notification constants and notification decoder from it — and
   the module replays the built-in bind order over the `narf_usb_*`
   datapath, publishing a netif with raw-frame TX/RX.
+- Features `ax88179-module-only` / `r8152-module-only`: the built-in
+  class-registry entries are not registered, so AX88179 (0b95:1790) /
+  RTL8152-family parts reach loadable `ax88179` / `r8152` modules
+  (`narf-drivers-usb-ax88179`, `narf-drivers-usb-r8152`). Their codecs
+  (vendor-control/OCP packing, reset/bring-up tables, descriptor
+  walks, TX/RX framing) are shared by both builds — the built-in
+  drivers re-export them — and the modules replay the built-in
+  datapath bring-up over `narf_usb_*`, publishing netifs. Slice-1
+  scope: r8152 module bring-up runs on reset defaults (the
+  version-switched USB/LPM + PHY-init tables and firmware step stay
+  built-in-only); neither module advertises offloads or programs
+  multicast/MTU (no module netif control hook yet).
+- Feature `acm-module-only`: the attach cascade skips CDC-ACM, so ACM
+  functions (Comm 02/02, protocols 00-06; 0xFF is RNDIS) reach a
+  loadable `cdc_acm` module (`narf-drivers-usb-cdc-acm`) publishing
+  `/dev/ttyACM<N>` via `narf_usb_serial_register` family 4. The codec
+  (descriptor walk with the RNDIS-protocol guard, line coding,
+  notification decode) is shared by both builds; termios/modem
+  actuation for a module-owned node runs kernel-side through the
+  ttyACM bridge transport seam, the byte datapath is the module's.
 - Disconnect lifecycle: the supervisor polls connection state each cycle.
   A claimed root port (or bound hub downstream port) that leaves the
   connected set is detached via `attach::detach_slot`: class bindings are

@@ -1,0 +1,38 @@
+# Realtek RTL8152/8153 USB ethernet — dual-build.
+#
+#   * `builtin` (default): the wire codec only (`codec`). The
+#     built-in binding stays in `narf-drivers-usb` (`r8152`,
+#     class registry), which re-exports this crate's constants,
+#     SETUP packing and wire tables.
+#   * `module`: `cargo narf build build-module --package
+#     narf-drivers-usb-r8152 --no-default-features --features
+#     module`. A working loadable driver: it registers the
+#     VID/PID table matches through `narf_register_usb_driver` and
+#     drives the device through the `narf_usb_*` datapath
+#     exports, publishing a netif via
+#     `narf_usb_netif_register_with_context`. Leave the part to
+#     it with the facade's `r8152-module-only` feature.
+
+[package]
+name         = "narf-drivers-usb-r8152"
+description  = "Realtek RTL8152/8153 USB ethernet driver — shared codec built in, or a working loadable module."
+version.workspace      = true
+edition.workspace      = true
+rust-version.workspace = true
+license.workspace      = true
+repository.workspace   = true
+
+[lib]
+name = "narf_drivers_usb_r8152"
+path = "src/lib.rs"
+
+[features]
+default = ["builtin"]
+builtin = []
+module = []
+
+[dependencies]
+narf-driver-macros = { path = "../../../driver-macros" }
+
+[lints]
+workspace = true
