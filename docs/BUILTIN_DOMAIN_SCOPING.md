@@ -1,0 +1,82 @@
+# Built-in Domain Scoping — Census (#4011 S4)
+
+Module callbacks run inside their module's domain (call gate), BPF
+programs inside the BPF domain, and dm-crypt key handling inside
+KEYS. Everything else built-in — driver tasks, IRQ work, subsystem
+dispatch — runs unscoped in FRAME, with every domain reachable.
+This file is the census that decides, per subsystem, whether its
+dispatch path can tolerate entering a driver domain, and records
+the audit behind each assignment. It is the S4 remainder tracker:
+a subsystem moves from "unscoped" to a domain only with its row
+filled in.
+
+## The mechanism
+
+`narf_scheduler::domain_scope::BuiltinDomainScope` is the shared
+synchronous scope (logical domain + hardware rights + preemption
+pin, aarch64 TCO handled). Workqueue work declares its domain at
+construction — `WorkStruct::new_in_domain` /
+`DelayedWork::new_in_domain` — and the pool enters it around sync
+work and around each poll of async work (never across an await).
+Undeclared work defaults to FRAME, which is a no-op scope, so
+adoption is per-subsystem and opt-in.
+
+Entering domain D leaves FRAME + D reachable and denies the other
+fourteen (PKS), or runs on D's PCID clone with foreign private
+slots and the BPF windows unmapped. FRAME staying open is what
+makes built-in scoping possible at all today — built-in text,
+stacks and the ordinary heap are FRAME — and also its limit: this
+is cross-domain isolation, not frame confinement (#4011 S5).
+
+## The audit a subsystem must pass
+
+Before declaring a domain, its dispatch path must be shown to not:
+
+1. touch another domain's tagged heap (`domain_heap` allocations,
+   e.g. a module's `narf_kmalloc` buffers) or private PML4 slot
+   (MMIO claimed into a module's slot);
+2. touch the confined BPF windows (slots 273/275) or run BPF
+   without nesting the BPF scope (tracepoint/XDP hooks nest it
+   themselves; direct arena/text access does not);
+3. sleep inside synchronous work while the scope pins preemption
+   (async work is fine: the scope is per-poll);
+4. hand a pointer allocated inside the scope to code that will
+   dereference it from another domain — ordinary heap allocations
+   are FRAME and safe; `narf_kmalloc`-style domain-heap allocations
+   are not, and built-in code does not use them.
+
+## Census
+
+| Subsystem dispatch | Domain | Status |
+|---|---|---|
+| Module init/exit + call-gate callbacks | module's | scoped (pre-existing) |
+| BPF program runs | BPF (14) | scoped (pre-existing) |
+| dm-crypt / LUKS key handling (`block::encrypted`) | KEYS (6) | scoped; migrated to the shared guard |
+| LED trigger engine work (`drivers/leds`) | DRIVER_3 "input" (12) | **scoped in this change** — mailbox drain + trigger tick + `set_brightness` into FRAME device code or a module shim (nests its own scope); no foreign tagged heap, private slot or BPF window on the path |
+| Net TX action / pool-grow / watchdog work (`net::txq`, `net::watchdog`) | DRIVER_0 "net" (9) candidate | unscoped — audit owed: XDP/BPF hooks on the TX path and module netdev callbacks (nest via call gate) must be traced before declaring |
+| ARP cache work (`net::arp_cache`) | DRIVER_0 candidate | unscoped — audit owed with net TX |
+| Wireless watchdog work (`drivers/wireless/core`) | DRIVER_0 candidate | unscoped — audit owed: module wifi callbacks nest via call gate, firmware/DMA paths untraced |
+| Block / storage driver tasks + IRQ work | DRIVER_1 "block" (10) candidate | unscoped — no single dispatch seam yet; IRQ handlers run in trap context, where entering a domain needs the trap-prologue rights save that does not exist yet |
+| Graphics / GPU work | DRIVER_2 "graphics" (11) candidate | unscoped — audit owed; GPU module host callbacks nest via call gate |
+| Crypto accelerators (CCP etc.) | DRIVER_4 "crypto" (13) candidate | unscoped — audit owed; note DMA coherent allocations are hardcoded `DRIVER_0` across audio/bluetooth/crypto today, which must be reconciled with per-subsystem domains before any of them declare one |
+| Audio / bluetooth / input IRQ + work | DRIVER_3 candidate | unscoped — audit owed, same DMA-domain note |
+| ACPI / platform / power work (`power::ac`, devfreq) | unassigned | unscoped — platform code touches firmware tables and module notify shims; needs its own audit |
+| IRQ handlers generally | per-device candidate | unscoped — hard IRQ context has no domain entry seam; deferred work is the scoping point until trap-entry rights save/restore lands |
+
+## Remainder, honestly
+
+- One built-in dispatch (LED engine) is scoped by this change, plus
+  the mechanism and the KEYS migration. The rest of the table is
+  audit work, in the order net → block → graphics → crypto, each
+  landing as its own main-based PR with its row updated.
+- The hardcoded `DRIVER_0` DMA-coherent domain across unrelated
+  subsystems is a pre-existing inconsistency the census surfaced:
+  DMA buffers are not CPU-domain-tagged the way `domain_heap` is,
+  so it does not block scoping, but the label should mean the
+  owning subsystem before anyone reads it as isolation.
+- IRQ-context scoping is blocked on trap-entry PKRS/CR3
+  save-and-switch-to-FRAME, which the frame spec describes and the
+  trap path does not yet implement. Until then a domain scope
+  entered in task context also covers IRQ handlers that interrupt
+  it — they inherit the narrowed rights, which is safe only
+  because FRAME stays open.
