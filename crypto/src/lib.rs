@@ -131,6 +131,12 @@ pub enum KeyAlg {
     Hkdf = 0x05,
     AesXts256 = 0x06,
     AesXts128 = 0x07,
+    MlDsa44Verify = 0x08,
+    MlDsa44Sign = 0x09,
+    MlDsa65Verify = 0x0A,
+    MlDsa65Sign = 0x0B,
+    MlDsa87Verify = 0x0C,
+    MlDsa87Sign = 0x0D,
 }
 
 /// Marker trait every algorithm tag implements; the constant lets the
@@ -138,6 +144,10 @@ pub enum KeyAlg {
 /// trait objects.
 pub trait KeyAlgorithm: 'static {
     const ALG: KeyAlg;
+    /// Whether the algorithm resists a quantum adversary (spec §9.4):
+    /// true for the ML-DSA key markers in the `pq` module, so policy
+    /// code can demand a post-quantum key at compile time.
+    const PQ_SECURE: bool = false;
 }
 
 /// Type-level marker: Ed25519 public-key verification.

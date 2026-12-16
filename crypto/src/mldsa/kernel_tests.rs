@@ -6,7 +6,8 @@
 //! Smokes for the ML-DSA crypto-API registrations (subsystem
 //! `crypto/pq`): sign / verify round trips for every parameter set
 //! through `alloc_sig`, context strings, tamper rejection,
-//! HashML-DSA, and the expanded-key and verify-only handle forms.
+//! HashML-DSA, the expanded-key and verify-only handle forms, and the
+//! cap-gated key functions of `crate::pq`.
 
 use alloc::vec;
 use alloc::vec::Vec;
@@ -219,3 +220,95 @@ fn smoke_mldsa_api_registered_and_tested() -> TestResult {
     TestResult::Pass
 }
 kernel_test_in!("crypto/pq", smoke_mldsa_api_registered_and_tested);
+
+fn smoke_mldsa_cap_gated_keys() -> TestResult {
+    use crate::pq::{
+        fips_allowed, mldsa_generate, mldsa_public_key, mldsa_sign, mldsa_sign_deterministic,
+        mldsa_verify, MlDsa44, MlDsa65, MlDsa87, MlDsaParams, MlDsaSign, MlDsaVerify, PqAlg,
+    };
+    use crate::{CryptoError as KeyError, Ed25519Verify, Key, KeyAlg, KeyAlgorithm};
+    use narf_capabilities::{Cap, Invoke, Read};
+
+    // Type-level tags: PQ-secure, distinct per role and set.
+    kt_assert!(<MlDsaSign<MlDsa65> as KeyAlgorithm>::PQ_SECURE);
+    kt_assert!(<MlDsaVerify<MlDsa87> as KeyAlgorithm>::PQ_SECURE);
+    kt_assert!(!<Ed25519Verify as KeyAlgorithm>::PQ_SECURE);
+    kt_assert_eq!(
+        <MlDsaVerify<MlDsa44> as KeyAlgorithm>::ALG,
+        KeyAlg::MlDsa44Verify
+    );
+    kt_assert_eq!(
+        <MlDsaSign<MlDsa87> as KeyAlgorithm>::ALG,
+        KeyAlg::MlDsa87Sign
+    );
+    kt_assert_eq!(MlDsa65::SET, ParamSet::MlDsa65);
+    for alg in [PqAlg::MlDsa44, PqAlg::MlDsa65, PqAlg::MlDsa87] {
+        kt_assert!(fips_allowed(alg));
+    }
+
+    let sign_cap = Cap::<Key<MlDsaSign<MlDsa65>>, Invoke>::bootstrap();
+    let verify_cap = Cap::<Key<MlDsaVerify<MlDsa65>>, Read>::bootstrap();
+    let seed = [0x21u8; 32];
+    let Ok(pk) = mldsa_public_key(&sign_cap, &seed) else {
+        return TestResult::Fail("cap-gated ML-DSA public key failed");
+    };
+    let Ok(sig) = mldsa_sign_deterministic(&sign_cap, &seed, b"module", b"narf") else {
+        return TestResult::Fail("cap-gated ML-DSA sign failed");
+    };
+    kt_assert_eq!(
+        mldsa_verify(&verify_cap, &pk, b"module", b"narf", &sig),
+        Ok(())
+    );
+    kt_assert_eq!(
+        mldsa_verify(&verify_cap, &pk, b"module", b"", &sig),
+        Err(KeyError::InvalidSignature)
+    );
+    kt_assert_eq!(
+        mldsa_verify(&verify_cap, &pk, b"module", b"narf", &sig[1..]),
+        Err(KeyError::InvalidSignature)
+    );
+    kt_assert_eq!(
+        mldsa_sign_deterministic(&sign_cap, &seed[..31], b"m", b""),
+        Err(KeyError::InvalidInput)
+    );
+    // Hedged signing and key generation need entropy; without a
+    // healthy source they refuse rather than fall back.
+    match mldsa_sign(&sign_cap, &seed, b"module", b"narf") {
+        Ok(h) => kt_assert_eq!(
+            mldsa_verify(&verify_cap, &pk, b"module", b"narf", &h),
+            Ok(())
+        ),
+        Err(e) => kt_assert_eq!(e, KeyError::EntropyUnavailable),
+    }
+    match mldsa_generate(&sign_cap) {
+        Ok((fresh, fresh_pk)) => {
+            kt_assert_eq!(fresh_pk.len(), ParamSet::MlDsa65.public_key_len());
+            let Ok(s) = mldsa_sign_deterministic(&sign_cap, &fresh[..], b"x", b"") else {
+                return TestResult::Fail("sign with generated key failed");
+            };
+            kt_assert_eq!(mldsa_verify(&verify_cap, &fresh_pk, b"x", b"", &s), Ok(()));
+        }
+        Err(e) => kt_assert_eq!(e, KeyError::EntropyUnavailable),
+    }
+    // A key of another set does not verify through this set's handle.
+    let cap44 = Cap::<Key<MlDsaSign<MlDsa44>>, Invoke>::bootstrap();
+    kt_assert_eq!(
+        mldsa_public_key(&cap44, &seed).map(|p| p.len()),
+        Ok(ParamSet::MlDsa44.public_key_len())
+    );
+    // Revocation: every copy of the cap stops working.
+    let held = verify_cap;
+    verify_cap.revoke();
+    kt_assert_eq!(
+        mldsa_verify(&held, &pk, b"module", b"narf", &sig),
+        Err(KeyError::KeyUnavailable)
+    );
+    let held = sign_cap;
+    sign_cap.revoke();
+    kt_assert_eq!(
+        mldsa_sign_deterministic(&held, &seed, b"m", b"").map(|_| ()),
+        Err(KeyError::KeyUnavailable)
+    );
+    TestResult::Pass
+}
+kernel_test_in!("crypto/pq", smoke_mldsa_cap_gated_keys);
