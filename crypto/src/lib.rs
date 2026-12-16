@@ -90,6 +90,7 @@ pub mod sha256;
 pub mod sha3;
 pub mod sha512;
 pub mod simd;
+pub mod slhdsa;
 pub mod x25519;
 
 #[cfg(feature = "kernel")]
