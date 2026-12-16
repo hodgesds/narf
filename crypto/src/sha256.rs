@@ -125,6 +125,10 @@ impl Sha256 {
     /// has (`crate::arch::x86_64::sha256`: SHA-NI, AVX2, AVX, SSSE3), or
     /// in portable code.
     pub(crate) fn compress_blocks(state: &mut [u32; 8], blocks: &[[u8; 64]]) {
+        #[cfg(target_arch = "aarch64")]
+        if crate::arch::aarch64::sha256_blocks(state, blocks.as_flattened()) {
+            return;
+        }
         #[cfg(all(target_arch = "x86_64", any(test, feature = "kernel")))]
         if crate::arch::x86_64::sha256::lib_blocks(state, blocks) {
             return;

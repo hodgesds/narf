@@ -91,6 +91,10 @@ pub fn apply_keystream(key: &[u8; 16], counter: &mut Counter, buf: &mut [u8]) {
     if crate::arch::x86_64::aes_ctr(key, &mut counter.0, buf) {
         return;
     }
+    #[cfg(target_arch = "aarch64")]
+    if crate::arch::aarch64::aes_ctr128(key, &mut counter.0, buf).is_some() {
+        return;
+    }
     let cipher = Aes128::new(GenericArray::from_slice(key));
 
     let mut off = 0;

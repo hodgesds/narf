@@ -180,6 +180,9 @@ pub struct Keccak {
     pos: usize,
     ds: u8,
     squeezing: bool,
+    /// Always [`keccak_f1600_portable`], never the accelerated
+    /// permutation: the crypto API's generic drivers.
+    portable: bool,
 }
 
 impl core::fmt::Debug for Keccak {
@@ -208,6 +211,26 @@ impl Keccak {
             pos: 0,
             ds,
             squeezing: false,
+            portable: false,
+        }
+    }
+
+    /// [`Keccak::new`] on [`keccak_f1600_portable`] whatever
+    /// [`set_accel`] installed: what the crypto API's generic SHA-3
+    /// drivers use, so an accelerated permutation is checked against
+    /// independent code.
+    pub(crate) fn new_portable(rate: usize, ds: u8) -> Self {
+        let mut k = Self::new(rate, ds);
+        k.portable = true;
+        k
+    }
+
+    #[inline]
+    fn permute(&mut self) {
+        if self.portable {
+            keccak_f1600_portable(&mut self.a);
+        } else {
+            keccak_f1600(&mut self.a);
         }
     }
 
@@ -233,7 +256,7 @@ impl Keccak {
                 for (i, lane) in data[..self.rate].chunks_exact(8).enumerate() {
                     self.a[i] ^= load64(lane);
                 }
-                keccak_f1600(&mut self.a);
+                self.permute();
                 data = &data[self.rate..];
                 continue;
             }
@@ -244,7 +267,7 @@ impl Keccak {
             self.pos += take;
             data = &data[take..];
             if self.pos == self.rate {
-                keccak_f1600(&mut self.a);
+                self.permute();
                 self.pos = 0;
             }
         }
@@ -253,7 +276,7 @@ impl Keccak {
     fn pad(&mut self) {
         self.xor_byte(self.pos, self.ds);
         self.xor_byte(self.rate - 1, 0x80);
-        keccak_f1600(&mut self.a);
+        self.permute();
         self.pos = 0;
         self.squeezing = true;
     }
@@ -276,7 +299,7 @@ impl Keccak {
         let mut out = out;
         while !out.is_empty() {
             if self.pos == self.rate {
-                keccak_f1600(&mut self.a);
+                self.permute();
                 self.pos = 0;
             }
             if self.pos == 0 && out.len() >= self.rate {

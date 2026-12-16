@@ -43,6 +43,7 @@ pub mod tpm;
 // directly from its public specification (FIPS / RFC / paper) with the
 // authoritative reference linked in-module. See `crypto/specification/
 // spec.md` §9.2.1 for the licensing posture and reference table.
+pub mod adiantum;
 pub mod aead;
 pub mod aes_ccm;
 pub mod aes_ctr;
@@ -102,6 +103,7 @@ pub mod sha512;
 pub mod simd;
 pub mod slhdsa;
 pub mod x25519;
+pub mod xchacha;
 
 #[cfg(feature = "kernel")]
 mod e2e_tests;
@@ -446,6 +448,10 @@ pub fn aes_xts_128_encrypt(
     if aes_xts_ni::xts(true, key_bytes, sector_id, sector_size, data) {
         return Ok(());
     }
+    #[cfg(target_arch = "aarch64")]
+    if arch::aarch64::aes_xts_area(true, key_bytes, sector_id, sector_size, data) {
+        return Ok(());
+    }
 
     use aes::cipher::KeyInit;
     use aes::Aes128;
@@ -480,6 +486,10 @@ pub fn aes_xts_128_decrypt(
 
     #[cfg(target_arch = "x86_64")]
     if aes_xts_ni::xts(false, key_bytes, sector_id, sector_size, data) {
+        return Ok(());
+    }
+    #[cfg(target_arch = "aarch64")]
+    if arch::aarch64::aes_xts_area(false, key_bytes, sector_id, sector_size, data) {
         return Ok(());
     }
 
@@ -529,6 +539,10 @@ pub fn aes_xts_256_encrypt_with_sector_size(
 
     #[cfg(target_arch = "x86_64")]
     if aes_xts_ni::xts(true, key_bytes, sector_id, sector_size, data) {
+        return Ok(());
+    }
+    #[cfg(target_arch = "aarch64")]
+    if arch::aarch64::aes_xts_area(true, key_bytes, sector_id, sector_size, data) {
         return Ok(());
     }
 
@@ -581,6 +595,10 @@ pub fn aes_xts_256_decrypt_with_sector_size(
 
     #[cfg(target_arch = "x86_64")]
     if aes_xts_ni::xts(false, key_bytes, sector_id, sector_size, data) {
+        return Ok(());
+    }
+    #[cfg(target_arch = "aarch64")]
+    if arch::aarch64::aes_xts_area(false, key_bytes, sector_id, sector_size, data) {
         return Ok(());
     }
 

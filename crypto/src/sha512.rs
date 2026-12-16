@@ -208,6 +208,10 @@ impl Sha512 {
     /// has (`crate::arch::x86_64::sha512`: the SHA512 extension, AVX2,
     /// AVX, SSSE3), or in portable code.
     pub(crate) fn compress_blocks(state: &mut [u64; 8], blocks: &[[u8; 128]]) {
+        #[cfg(target_arch = "aarch64")]
+        if crate::arch::aarch64::sha512_blocks(state, blocks.as_flattened()) {
+            return;
+        }
         #[cfg(all(target_arch = "x86_64", any(test, feature = "kernel")))]
         if crate::arch::x86_64::sha512::lib_blocks(state, blocks) {
             return;

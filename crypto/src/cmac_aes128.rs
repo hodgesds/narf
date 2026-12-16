@@ -124,6 +124,10 @@ pub fn cmac_aes128_with_subkeys(
     if let Some(tag) = crate::arch::x86_64::cmac(aes_key, Some((k1, k2)), data) {
         return tag;
     }
+    #[cfg(target_arch = "aarch64")]
+    if let Some(tag) = crate::arch::aarch64::aes_cmac(aes_key, k1, k2, data) {
+        return tag;
+    }
     let cipher = Aes128::new(GenericArray::from_slice(aes_key));
     let n_blocks = data.len().div_ceil(AES_BLOCK_LEN);
 

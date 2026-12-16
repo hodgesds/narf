@@ -142,9 +142,13 @@ impl Sha1 {
     }
 
     /// Compress whole blocks into `state` on the fastest path this CPU
-    /// has (`crate::arch::x86_64::sha1`: SHA-NI, AVX2, AVX, SSSE3), or in
-    /// portable code.
+    /// has (`crate::arch::x86_64::sha1`: SHA-NI, AVX2, AVX, SSSE3;
+    /// `crate::arch::aarch64`: FEAT_SHA1), or in portable code.
     pub(crate) fn compress_blocks(state: &mut [u32; 5], blocks: &[[u8; 64]]) {
+        #[cfg(target_arch = "aarch64")]
+        if crate::arch::aarch64::sha1_blocks(state, blocks.as_flattened()) {
+            return;
+        }
         #[cfg(all(target_arch = "x86_64", any(test, feature = "kernel")))]
         if crate::arch::x86_64::sha1::lib_blocks(state, blocks) {
             return;

@@ -63,7 +63,7 @@ struct Sha3<const N: usize>;
 impl<const N: usize> HashImpl for Sha3<N> {
     fn digest(&self, _key: &[u8], data: Vec<u8>) -> CryptoFuture {
         let mut out = vec![0u8; N];
-        let mut k = crate::sha3::Keccak::new(200 - 2 * N, 0x06);
+        let mut k = crate::sha3::Keccak::new_portable(200 - 2 * N, 0x06);
         k.absorb(&data);
         k.squeeze(&mut out);
         ready(Ok(out))
@@ -1165,6 +1165,106 @@ impl AeadImpl for ChaChaPoly {
     }
 }
 
+// ── ChaCha, Adiantum ───────────────────────────────────────────────
+
+#[derive(Clone, Copy)]
+enum ChaMode {
+    /// `chacha20`: 16-byte IV (counter ‖ nonce).
+    Chacha,
+    /// `xchacha20`, `xchacha12`: 32-byte IV.
+    XChacha,
+    /// `adiantum(xchacha*,aes)`: 32-byte tweak.
+    Adiantum,
+}
+
+/// The ChaCha family (Linux `crypto/chacha.c`, `crypto/adiantum.c`) on
+/// the portable keystream.
+struct Chacha {
+    mode: ChaMode,
+    rounds: u32,
+}
+
+impl SkcipherImpl for Chacha {
+    fn crypt(&self, key: &[u8], iv: &[u8], mut data: Vec<u8>, dir: Dir) -> CryptoFuture {
+        use crate::xchacha::{chacha_with, stream_xor_portable, xchacha_with};
+        let r = (|| {
+            let k: &[u8; 32] = key.try_into().map_err(|_| CryptoError::BadKey)?;
+            match self.mode {
+                ChaMode::Chacha => {
+                    let v: &[u8; 16] = iv.try_into().map_err(|_| CryptoError::BadIv)?;
+                    chacha_with(k, v, self.rounds, &mut data, stream_xor_portable);
+                }
+                ChaMode::XChacha => {
+                    let v: &[u8; 32] = iv.try_into().map_err(|_| CryptoError::BadIv)?;
+                    xchacha_with(k, v, self.rounds, &mut data, stream_xor_portable);
+                }
+                ChaMode::Adiantum => {
+                    let v: &[u8; 32] = iv.try_into().map_err(|_| CryptoError::BadIv)?;
+                    crate::adiantum::crypt_with(
+                        k,
+                        v,
+                        &mut data,
+                        self.rounds,
+                        dir == Dir::Encrypt,
+                        &crate::adiantum::PORTABLE,
+                    )
+                    .map_err(|_| CryptoError::BadLength)?;
+                }
+            }
+            Ok(data)
+        })();
+        ready(r)
+    }
+}
+
+// ── CRC ────────────────────────────────────────────────────────────
+
+/// `crc32c` / `crc32` (Linux `crypto/crc32c.c`, `crypto/crc32.c`): an
+/// optional 4-byte little-endian key is the seed (`crc32c` defaults to
+/// `~0` and inverts the result, `crc32` defaults to 0 and is raw); the
+/// digest is little-endian. `update` is the raw running CRC; the
+/// generics pass a table implementation, never a dispatching one.
+pub(crate) struct Crc {
+    pub(crate) castagnoli: bool,
+    pub(crate) update: fn(u32, &[u8]) -> u32,
+}
+
+impl HashImpl for Crc {
+    fn digest(&self, key: &[u8], data: Vec<u8>) -> CryptoFuture {
+        let seed = match key {
+            [a, b, c, d] => u32::from_le_bytes([*a, *b, *c, *d]),
+            [] if self.castagnoli => !0,
+            [] => 0,
+            _ => return ready(Err(CryptoError::BadKey)),
+        };
+        let mut crc = (self.update)(seed, &data);
+        if self.castagnoli {
+            crc = !crc;
+        }
+        ready(Ok(crc.to_le_bytes().to_vec()))
+    }
+}
+
+// ── NHPoly1305 ─────────────────────────────────────────────────────
+
+/// `nhpoly1305` (Linux `crypto/nhpoly1305.c` up to v6.17, which v6.18
+/// folded into Adiantum): the key is Poly1305's 16-byte `r` and then the
+/// 1072-byte NH key, the digest Poly1305 without `s`. The generic runs
+/// on [`crate::adiantum::PORTABLE`].
+pub(crate) struct NhPoly1305 {
+    pub(crate) ops: &'static crate::adiantum::Ops,
+}
+
+impl HashImpl for NhPoly1305 {
+    fn digest(&self, key: &[u8], data: Vec<u8>) -> CryptoFuture {
+        ready(
+            crate::adiantum::nhpoly1305_with(key, &data, self.ops)
+                .map(|d| d.to_vec())
+                .ok_or(CryptoError::BadKey),
+        )
+    }
+}
+
 // ── Signatures and key agreement ───────────────────────────────────
 
 /// Ed25519 (RFC 8032): private key is the 32-byte seed, public key the
@@ -1712,6 +1812,109 @@ pub fn algorithms() -> Vec<(AlgInfo, Imp)> {
                 &[19, 27, 35],
             ),
             Imp::Aead(Arc::new(CcmAes(CcmKind::Rfc4309))),
+        ),
+        (
+            info(
+                "chacha20",
+                "chacha20-generic",
+                Kind::Skcipher,
+                1,
+                0,
+                16,
+                &[32],
+            ),
+            Imp::Skcipher(Arc::new(Chacha {
+                mode: ChaMode::Chacha,
+                rounds: 20,
+            })),
+        ),
+        (
+            info(
+                "xchacha20",
+                "xchacha20-generic",
+                Kind::Skcipher,
+                1,
+                0,
+                32,
+                &[32],
+            ),
+            Imp::Skcipher(Arc::new(Chacha {
+                mode: ChaMode::XChacha,
+                rounds: 20,
+            })),
+        ),
+        (
+            info(
+                "xchacha12",
+                "xchacha12-generic",
+                Kind::Skcipher,
+                1,
+                0,
+                32,
+                &[32],
+            ),
+            Imp::Skcipher(Arc::new(Chacha {
+                mode: ChaMode::XChacha,
+                rounds: 12,
+            })),
+        ),
+        (
+            info(
+                "adiantum(xchacha12,aes)",
+                "adiantum(xchacha12-generic,aes-generic)",
+                Kind::Skcipher,
+                16,
+                0,
+                32,
+                &[32],
+            ),
+            Imp::Skcipher(Arc::new(Chacha {
+                mode: ChaMode::Adiantum,
+                rounds: 12,
+            })),
+        ),
+        (
+            info(
+                "adiantum(xchacha20,aes)",
+                "adiantum(xchacha20-generic,aes-generic)",
+                Kind::Skcipher,
+                16,
+                0,
+                32,
+                &[32],
+            ),
+            Imp::Skcipher(Arc::new(Chacha {
+                mode: ChaMode::Adiantum,
+                rounds: 20,
+            })),
+        ),
+        (
+            info("crc32c", "crc32c-generic", Kind::Hash, 1, 4, 0, &[0, 4]),
+            Imp::Hash(Arc::new(Crc {
+                castagnoli: true,
+                update: narf_lib::crc32c::crc32c_portable,
+            })),
+        ),
+        (
+            info("crc32", "crc32-generic", Kind::Hash, 1, 4, 0, &[0, 4]),
+            Imp::Hash(Arc::new(Crc {
+                castagnoli: false,
+                update: narf_lib::crc32::crc32_le_portable,
+            })),
+        ),
+        (
+            info(
+                "nhpoly1305",
+                "nhpoly1305-generic",
+                Kind::Hash,
+                16,
+                crate::adiantum::NHPOLY1305_DIGEST_LEN,
+                0,
+                &[crate::adiantum::NHPOLY1305_KEY_LEN],
+            ),
+            Imp::Hash(Arc::new(NhPoly1305 {
+                ops: &crate::adiantum::PORTABLE,
+            })),
         ),
         (
             info(

@@ -36,6 +36,10 @@ pub fn seal(
     if let Some(tag) = crate::arch::x86_64::ccmp_seal(key, nonce, aad, body) {
         return Ok(tag);
     }
+    #[cfg(target_arch = "aarch64")]
+    if let Some(tag) = crate::arch::aarch64::aes_ccm13_seal(key, nonce, aad, body) {
+        return Ok(tag);
+    }
     let cipher = Aes128::new(GenericArray::from_slice(key));
     let tag = authenticate(&cipher, nonce, aad, body);
     crypt(&cipher, nonce, body);
@@ -55,6 +59,14 @@ pub fn open(
     validate(body.len())?;
     #[cfg(all(target_arch = "x86_64", any(test, feature = "kernel")))]
     if let Some(ok) = crate::arch::x86_64::ccmp_open(key, nonce, aad, body, tag) {
+        return if ok {
+            Ok(())
+        } else {
+            Err(Error::Authentication)
+        };
+    }
+    #[cfg(target_arch = "aarch64")]
+    if let Some(ok) = crate::arch::aarch64::aes_ccm13_open(key, nonce, aad, body, tag) {
         return if ok {
             Ok(())
         } else {
