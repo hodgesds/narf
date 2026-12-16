@@ -101,6 +101,9 @@ pub const NETLINK_SOCK_DIAG: u32 = 4;
 pub const NETLINK_AUDIT: u32 = 9;
 /// `NETLINK_NETFILTER` — read-only nfnetlink conntrack dumps.
 pub const NETLINK_NETFILTER: u32 = 12;
+/// `NETLINK_CRYPTO` — the crypto API registry (`crypto_user`), answered by
+/// `narf_net::netlink_crypto`.
+pub const NETLINK_CRYPTO: u32 = narf_net::netlink_crypto::NETLINK_CRYPTO;
 /// `NETLINK_KOBJECT_UEVENT` — the udev hotplug-monitor netlink protocol.
 /// libudev opens `socket(AF_NETLINK, SOCK_DGRAM|SOCK_RAW, 15)` and reads
 /// device-uevent messages off it; we bridge it to the kernel uevent ring.
@@ -1670,6 +1673,8 @@ enum SocketState {
     NetlinkSink,
     /// `NETLINK_AUDIT` status and rule-enumeration response queue.
     NetlinkAudit { replies: VecDeque<Vec<u8>> },
+    /// `NETLINK_CRYPTO` registry report / update response queue.
+    NetlinkCrypto { replies: VecDeque<Vec<u8>> },
     /// `AF_ALG`: unbound, bound to an algorithm, or an operation socket
     /// accepted from a bound one (`af_alg`).
     Alg(af_alg::AlgState),
@@ -2153,6 +2158,10 @@ impl SocketFile {
             }
         } else if domain == AF_NETLINK && protocol == NETLINK_AUDIT {
             SocketState::NetlinkAudit {
+                replies: VecDeque::new(),
+            }
+        } else if domain == AF_NETLINK && protocol == NETLINK_CRYPTO {
+            SocketState::NetlinkCrypto {
                 replies: VecDeque::new(),
             }
         } else if domain == AF_NETLINK && protocol != NETLINK_KOBJECT_UEVENT {
@@ -4891,7 +4900,8 @@ impl FileOps for SocketFile {
             | SocketState::NetlinkGeneric { .. }
             | SocketState::NetlinkSockDiag { .. }
             | SocketState::NetlinkNetfilter { .. }
-            | SocketState::NetlinkAudit { .. } => D::Netlink,
+            | SocketState::NetlinkAudit { .. }
+            | SocketState::NetlinkCrypto { .. } => D::Netlink,
             SocketState::Packet { sock } => D::Packet(sock.clone()),
             _ => D::Legacy,
         };
@@ -5051,7 +5061,8 @@ impl SocketFile {
             | SocketState::NetlinkGeneric { replies }
             | SocketState::NetlinkSockDiag { replies }
             | SocketState::NetlinkNetfilter { replies }
-            | SocketState::NetlinkAudit { replies } => {
+            | SocketState::NetlinkAudit { replies }
+            | SocketState::NetlinkCrypto { replies } => {
                 Arm::Netlink(!replies.is_empty() || nl_inbox_nonempty)
             }
             SocketState::Packet { sock } => Arm::Packet(sock.clone()),
@@ -5541,7 +5552,7 @@ impl SocketFile {
                 }
                 bits
             }
-            SocketState::NetlinkAudit { replies } => {
+            SocketState::NetlinkAudit { replies } | SocketState::NetlinkCrypto { replies } => {
                 let mut bits = narf_filesystem::POLL_OUT;
                 if !replies.is_empty() {
                     bits |= narf_filesystem::POLL_IN;
@@ -5734,7 +5745,8 @@ impl SocketFile {
             | SocketState::NetlinkGeneric { replies }
             | SocketState::NetlinkSockDiag { replies }
             | SocketState::NetlinkNetfilter { replies }
-            | SocketState::NetlinkAudit { replies } => replies.front().map(Vec::len).unwrap_or(0),
+            | SocketState::NetlinkAudit { replies }
+            | SocketState::NetlinkCrypto { replies } => replies.front().map(Vec::len).unwrap_or(0),
             SocketState::Packet { sock } => sock.inq(),
             // An accepted L2CAP/RFCOMM channel reports its staged
             // inbound bytes; a listener or unconnected socket has
@@ -5876,6 +5888,7 @@ impl SocketFile {
                 self.dispatch_netlink_netfilter(op)
             }
             (AF_NETLINK, _) if self.protocol == NETLINK_AUDIT => self.dispatch_netlink_audit(op),
+            (AF_NETLINK, _) if self.protocol == NETLINK_CRYPTO => self.dispatch_netlink_crypto(op),
             (AF_NETLINK, _) if self.protocol != NETLINK_KOBJECT_UEVENT => {
                 self.dispatch_netlink_sink(op)
             }
@@ -8063,6 +8076,78 @@ impl SocketFile {
                     let mut state = self.state.lock();
                     match &mut *state {
                         SocketState::NetlinkAudit { replies } => {
+                            if flags & MSG_PEEK != 0 {
+                                replies.front().cloned()
+                            } else {
+                                replies.pop_front()
+                            }
+                        }
+                        _ => return SocketOpResult::Err(SockError::InvalidArg),
+                    }
+                };
+                match message {
+                    Some(message) => {
+                        let group = self.record_queued_netlink_group(flags);
+                        let n = buf.len().min(message.len());
+                        buf[..n].copy_from_slice(&message[..n]);
+                        let peer = Some(Self::netlink_sockaddr(0, Self::netlink_group_mask(group)));
+                        if n < message.len() {
+                            SocketOpResult::ReceivedTruncated {
+                                copied: n,
+                                full_len: message.len(),
+                                peer,
+                            }
+                        } else {
+                            SocketOpResult::Received { n, peer }
+                        }
+                    }
+                    None => SocketOpResult::Err(SockError::WouldBlock),
+                }
+            }
+            SocketOp::Shutdown { how: _ } => SocketOpResult::Ok(0),
+            _ => SocketOpResult::Err(SockError::NotSupported),
+        }
+    }
+
+    /// `AF_NETLINK` / `NETLINK_CRYPTO` dispatcher: each datagram is handed
+    /// to `narf_net::netlink_crypto`, which reads and changes the crypto
+    /// registry; the replies queue here, one message per datagram.
+    fn dispatch_netlink_crypto(self: &Arc<Self>, op: SocketOp<'_>) -> SocketOpResult {
+        match op {
+            SocketOp::Bind { addr } => self.bind_netlink(&addr),
+            SocketOp::Connect { addr } => self.connect_netlink(&addr),
+            SocketOp::Send { buf, addr, .. } => {
+                if let Some(result) = self.send_netlink_user(buf, addr.as_ref(), None) {
+                    return result;
+                }
+                let dest_portid = self.ensure_netlink_portid();
+                let ctx = narf_net::netlink_crypto::RequestContext {
+                    admin: self.netlink_init_net_admin(),
+                    cap_ack: self.netlink_cap_ack.load(Ordering::Acquire),
+                };
+                // Registry work (self-tests on a template instantiation
+                // included) runs before the state lock is taken.
+                let mut replies = narf_net::netlink_crypto::build_replies(buf, ctx);
+                Self::stamp_netlink_reply_portid(&mut replies, dest_portid);
+                let reply_count = replies.len();
+                let mut state = self.state.lock();
+                match &mut *state {
+                    SocketState::NetlinkCrypto { replies: queue } => {
+                        queue.extend(replies);
+                        self.queue_netlink_reply_groups(reply_count);
+                    }
+                    _ => return SocketOpResult::Err(SockError::InvalidArg),
+                }
+                drop(state);
+                self.wake_netlink_readable();
+                narf_net::readiness::notify(0);
+                SocketOpResult::Ok(buf.len() as u64)
+            }
+            SocketOp::Recv { buf, flags } => {
+                let message = {
+                    let mut state = self.state.lock();
+                    match &mut *state {
+                        SocketState::NetlinkCrypto { replies } => {
                             if flags & MSG_PEEK != 0 {
                                 replies.front().cloned()
                             } else {
