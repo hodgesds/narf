@@ -1323,8 +1323,7 @@ fn smoke_frame_confinement_reclaims_scratch_key() -> TestResult {
     if crate::domain::resolve_module_gated("scratch", true) != Err(DomainError::ScratchReclaimed) {
         return TestResult::Fail("gate on: explicit scratch must be refused");
     }
-    if crate::domain::resolve_module_gated("tcb_alias", true)
-        != Err(DomainError::ScratchReclaimed)
+    if crate::domain::resolve_module_gated("tcb_alias", true) != Err(DomainError::ScratchReclaimed)
     {
         return TestResult::Fail("gate on: key-15 alias must be refused");
     }
