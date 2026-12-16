@@ -83,7 +83,7 @@ All driver code is derived strictly from the references below.
   `nand/raw/nand_onfi.c`, `nand/raw/nand_bbt.c`,
   `nand/raw/nand_timings.c`, `nand/ecc.c`, `nand/ecc-sw-hamming.c`,
   `include/linux/mtd/rawnand.h`, `include/linux/mtd/onfi.h`,
-  `nand/core.c`, `nand/bbt.c`, `nand/spi/core.c`,
+  `nand/core.c`, `nand/bbt.c`, `nand/spi/core.c`, `nand/spi/otp.c`,
   `nand/spi/gigadevice.c`, `nand/spi/macronix.c`,
   `nand/spi/micron.c`, `nand/spi/toshiba.c`, `nand/spi/winbond.c`,
   `include/linux/mtd/nand.h`, `include/linux/mtd/spinand.h`,
@@ -257,7 +257,15 @@ All driver code is derived strictly from the references below.
   stopping at bad, reserved or failing blocks and a raw zero-marker
   `markbad` are as in Linux. A controller driver calls
   `spinand::new_device()` with a `SpiMem` and registers the result.
-  Continuous read, read retry, the randomizer, OTP, quad/dual/octal
+  OTP pages follow `otp.c`: the Micron MT29F2G01ABAGD's two factory
+  and twelve user pages (each a page and its OOB) are read and
+  programmed raw with the configuration register's OTP bit set, a
+  range past the area is refused whole, and the user area is locked
+  by a Program Execute in the vendor's lock state and reads as all
+  zeros there once locked. Linux tests each step of
+  `mt29f2g01abagd_otp_lock()` the wrong way round and so never
+  issues the program; narf issues it.
+  Continuous read, read retry, the randomizer, quad/dual/octal
   I/O, the other vendors' tables and an on-flash BBT are not ported.
 - **UBI** (`mtd::ubi`): `attach_mtd_dev()` scans every PEB's EC and
   VID headers (`attach.c`), picks the newer copy of each LEB by
@@ -443,7 +451,8 @@ All driver code is derived strictly from the references below.
   authenticated device-configuration accesses (0x0006/0x0007,
   §6.6.22.4.5/§6.6.22.4.6) — the single-frame protocol is landed;
   these are extensions, not the protocol itself.
-- MTD: OTP areas on CFI NOR and SPI NAND, `BLKPG` partition editing
+- MTD: OTP areas on CFI NOR and on SPI NAND parts other than the
+  MT29F2G01ABAGD (ESMT), `BLKPG` partition editing
   on `/dev/mtdN`,
   SPI NOR and SPI NAND beyond the 1-1-1 protocol, SPI NOR beyond
   uniform erase, raw NAND beyond 8-bit large-page single-target chips
