@@ -1451,7 +1451,10 @@ fn gen_crypto() -> Vec<u8> {
         let _ = writeln!(s, "driver       : {}", i.driver);
         let _ = writeln!(s, "module       : kernel");
         let _ = writeln!(s, "priority     : {}", i.priority);
-        let _ = writeln!(s, "refcnt       : 1");
+        // `cra_refcnt`: the registration's own reference plus its users
+        // (live handles, AF_ALG sockets, template instances built on it).
+        let refcnt = 1 + api::user::users(&i.driver).unwrap_or(0);
+        let _ = writeln!(s, "refcnt       : {}", refcnt);
         let _ = writeln!(
             s,
             "selftest     : {}",

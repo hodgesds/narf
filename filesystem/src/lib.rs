@@ -11158,6 +11158,7 @@ pub fn register_initcalls() {
         procfs::sys_kernel::register_all();
         procfs::sys_vm::register_all();
         procfs::sys_net::register_all();
+        procfs::sys_crypto::register_all();
         procfs::aggregate::register_all();
         procfs::irq::init();
         procfs::kallsyms::register_all();
