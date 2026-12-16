@@ -2130,6 +2130,49 @@ fn smoke_imported_addend_escape_rejected() -> TestResult {
 }
 kernel_test_in!("modules/deps", smoke_imported_addend_escape_rejected);
 
+/// A module-local x86_64 PC32 reference whose instruction ends in a
+/// 32-bit immediate (`movq $-1, sym(%rip)`) carries addend -8 against a
+/// symbol at section offset 0; rustc emits it for a store of a constant
+/// to a static. The local addend gate must load it, and must still
+/// refuse an addend that reaches before the section.
+#[cfg(target_arch = "x86_64")]
+fn smoke_local_pc32_immediate_addend_loads() -> TestResult {
+    use crate::elf::reloc::R_X86_64_PC32;
+    let image = |addend: i64| {
+        ElfBuilder::new_native()
+            .modinfo(&modinfo_text("pc32-imm", crate::symbols::kernel_abi()))
+            .text(&[0u8; 16])
+            .local_sym("narf_module_init", 0, (1 << 4) | 2, 5)
+            .local_sym("state", 0, (1 << 4) | 1, 5)
+            .add_rela(5, 8, 2, R_X86_64_PC32, addend)
+            .build()
+    };
+    crate::registry::__reset_for_test();
+    crate::symbols::__reset_for_test();
+    crate::domain::__reset_for_test();
+    crate::domain::install_standard_domains();
+    match crate::loader::load_image(&image(-8)) {
+        Ok(m) => {
+            // SAFETY: never registered or initialised.
+            unsafe { crate::loader::release_image(&m) };
+        }
+        Err(_) => return TestResult::Fail("PC32 with an imm32 after the field (-8) refused"),
+    }
+    match crate::loader::load_image(&image(-9)) {
+        Err(crate::loader::LoadError::Relocator(crate::relocator::RelocatorError::BadAddend(
+            _,
+        ))) => TestResult::Pass,
+        Ok(m) => {
+            // SAFETY: never registered or initialised.
+            unsafe { crate::loader::release_image(&m) };
+            TestResult::Fail("PC32 reaching before its section (-9) loaded")
+        }
+        Err(_) => TestResult::Fail("PC32 at -9 refused for the wrong reason"),
+    }
+}
+#[cfg(target_arch = "x86_64")]
+kernel_test_in!("modules/deps", smoke_local_pc32_immediate_addend_loads);
+
 /// `insert_unique` must be the only way in, and must refuse a duplicate name.
 fn smoke_registry_insert_unique_refuses_duplicate() -> TestResult {
     crate::registry::__reset_for_test();
