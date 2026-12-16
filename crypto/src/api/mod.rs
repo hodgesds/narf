@@ -55,7 +55,9 @@
 //! - [`list`] is `/proc/crypto`; [`hwaccel_status`] is spec
 //!   §3.5's report of what is accelerated.
 
+pub mod drbg;
 pub mod generic;
+pub mod jent;
 pub mod testmgr;
 
 use alloc::boxed::Box;
@@ -304,6 +306,13 @@ pub trait RngState: Send {
     fn reseed(&mut self, entropy: &[u8], addtl: &[u8]) -> Result<(), CryptoError>;
     /// Fill `out`, mixing in `addtl` (SP 800-90A `Generate`).
     fn generate(&mut self, addtl: &[u8], out: &mut [u8]) -> Result<(), CryptoError>;
+    /// Test mode (`crypto_rng_set_entropy`): the instance's own
+    /// reseeds take `entropy` and draw nothing from the kernel, so a
+    /// known-answer test is deterministic. A no-op for generators
+    /// without internal reseeding.
+    fn set_entropy(&mut self, entropy: &[u8]) {
+        let _ = entropy;
+    }
 }
 
 /// DRBG implementation (`rng_alg`).
@@ -311,6 +320,17 @@ pub trait RngImpl: Send + Sync {
     /// Instantiate from `seed` (entropy input ‖ nonce) and a
     /// personalization string.
     fn instantiate(&self, seed: &[u8], pers: &[u8]) -> Result<Box<dyn RngState>, CryptoError>;
+    /// Instantiate from fresh kernel entropy (`crypto_rng_reset` with
+    /// no seed): `seed_len` bytes by default. A DRBG overrides this to
+    /// gather its seed as Linux does.
+    fn instantiate_fresh(
+        &self,
+        seed_len: usize,
+        pers: &[u8],
+    ) -> Result<Box<dyn RngState>, CryptoError> {
+        let seed = fresh(seed_len)?;
+        self.instantiate(&seed, pers)
+    }
 }
 
 /// Byte lengths of a KEM's objects.
@@ -418,6 +438,7 @@ struct Entry {
 static ALGS: IrqSafeSpinLock<Vec<Arc<Entry>>> = IrqSafeSpinLock::new(Vec::new());
 static GENERIC: Once = Once::new();
 static CPU: Once = Once::new();
+static RNG: Once = Once::new();
 
 /// Register (and self-test) the generic software set.
 fn ensure_generic_only() {
@@ -441,6 +462,13 @@ fn ensure_generic() {
     CPU.call_once(|| {
         let _ = crate::arch::register_all();
     });
+    // The random number generators last: `jitterentropy_rng` (if the
+    // timer passes its power-up test), then the DRBGs, which mix it
+    // into their seeds and which need the hash and cipher set above.
+    RNG.call_once(|| {
+        let _ = jent::register();
+        let _ = drbg::register_all();
+    });
 }
 
 /// The tested generic implementation of `name`, if any.
@@ -457,12 +485,15 @@ fn generic_of(name: &str, kind: Kind) -> Option<Arc<Entry>> {
 }
 
 /// Register an implementation (`crypto_register_alg`): refuses a
-/// taken driver name, a kind that disagrees with `info.kind`, or a
-/// name with no self-test vectors; runs the vectors, then adds the
+/// taken driver name, a kind that disagrees with `info.kind`, or an
+/// algorithm with no self-test vectors under its name or driver name
+/// (Linux `alg_test` looks up both); runs the vectors, then adds the
 /// entry either way, returning [`CryptoError::SelfTest`] if it
 /// failed (it is kept, marked failed, never selected).
 pub fn register(info: AlgInfo, imp: Imp) -> Result<(), CryptoError> {
-    if imp.kind() != info.kind || !testmgr::has_vectors(&info.name) {
+    if imp.kind() != info.kind
+        || !(testmgr::has_vectors(&info.name) || testmgr::has_vectors(&info.driver))
+    {
         return Err(CryptoError::Duplicate);
     }
     if ALGS.lock().iter().any(|e| e.info.driver == info.driver) {
@@ -555,7 +586,13 @@ fn lookup(name: &str, kind: Kind) -> Result<Arc<Entry>, CryptoError> {
             return best(name, kind).ok_or(CryptoError::NotFound);
         }
     }
-    Err(CryptoError::NotFound)
+    // A driver name resolves too (`__crypto_alg_lookup` matches
+    // `cra_driver_name` exactly): `crypto_alloc_rng("drbg_nopr_sha256")`.
+    ALGS.lock()
+        .iter()
+        .find(|e| e.info.driver == name && e.info.kind == kind && e.state == TestState::Passed)
+        .cloned()
+        .ok_or(CryptoError::NotFound)
 }
 
 fn check_key(info: &AlgInfo, key: &[u8]) -> Result<(), CryptoError> {
@@ -1080,15 +1117,24 @@ impl RngTfm {
         let Imp::Rng(r) = &self.entry.imp else {
             return Err(CryptoError::NotFound);
         };
-        let fresh_seed;
-        let seed = if seed.is_empty() {
-            fresh_seed = fresh(self.entry.info.out_size.max(32))?;
-            &fresh_seed[..]
+        self.state = Some(if seed.is_empty() {
+            r.instantiate_fresh(self.entry.info.out_size.max(32), pers)?
         } else {
-            seed
-        };
-        self.state = Some(r.instantiate(seed, pers)?);
+            r.instantiate(seed, pers)?
+        });
         Ok(())
+    }
+
+    /// `crypto_rng_set_entropy`: put a running instance in test mode,
+    /// its own reseeds taking `entropy` ([`RngState::set_entropy`]).
+    pub fn set_entropy(&mut self, entropy: &[u8]) -> Result<(), CryptoError> {
+        match &mut self.state {
+            Some(st) => {
+                st.set_entropy(entropy);
+                Ok(())
+            }
+            None => Err(CryptoError::NoKey),
+        }
     }
 
     /// Reseed a running instance.
@@ -1344,7 +1390,10 @@ pub struct HwAccelReport {
 pub fn hwaccel_status() -> HwAccelReport {
     let accelerated = list()
         .into_iter()
-        .filter(|r| r.selected && r.info.priority > PRIORITY_GENERIC)
+        // The DRBGs sit above the generic priority only to order
+        // themselves under "stdrng" (Linux's priorities); they are
+        // software and accelerate nothing.
+        .filter(|r| r.selected && r.info.priority > PRIORITY_GENERIC && r.info.kind != Kind::Rng)
         .map(|r| (r.info.name, r.info.driver))
         .collect();
     HwAccelReport {

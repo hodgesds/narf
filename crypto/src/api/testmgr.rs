@@ -260,15 +260,21 @@ pub(crate) struct AkVector {
     pub ct: &'static str,
 }
 
-/// DRBG vector in the CAVS no-prediction-resistance shape:
-/// instantiate(`seed`, `pers`); reseed(`reseed`, "") when given;
-/// generate(`addtl1`); generate(`addtl2`) must return `out`.
+/// DRBG vector in the CAVS shape (Linux `struct drbg_testvec`):
+/// instantiate(`seed`, `pers`); test entropy `entpr1`; reseed
+/// (`reseed`, `reseed_addtl`) when given; generate(`addtl1`); test
+/// entropy `entpr2`; generate(`addtl2`) must return `out`. A
+/// prediction-resistant DRBG reseeds from the test entropy before
+/// each generate; others leave `entpr*` empty.
 pub(crate) struct RngVector {
     pub seed: &'static str,
     pub pers: &'static str,
     pub reseed: &'static str,
+    pub reseed_addtl: &'static str,
     pub addtl1: &'static str,
     pub addtl2: &'static str,
+    pub entpr1: &'static str,
+    pub entpr2: &'static str,
     pub out: &'static str,
 }
 
@@ -298,8 +304,13 @@ fn ak_vectors(name: &str) -> Option<&'static [AkVector]> {
 }
 
 fn rng_vectors(name: &str) -> Option<&'static [RngVector]> {
-    let _ = name;
-    None
+    super::drbg::kat(name)
+}
+
+/// Generators tested only for instantiating (Linux `alg_test_null`):
+/// a noise source has no known answer.
+fn null_tested(name: &str) -> bool {
+    name == "jitterentropy_rng"
 }
 
 fn kem_vectors(name: &str) -> Option<&'static [KemVector]> {
@@ -402,6 +413,7 @@ pub fn has_vectors(name: &str) -> bool {
         || kpp_vectors(name).is_some()
         || ak_vectors(name).is_some()
         || rng_vectors(name).is_some()
+        || null_tested(name)
         || kem_vectors(name).is_some()
 }
 
@@ -551,13 +563,16 @@ fn rng_ok(r: &dyn super::RngImpl, t: &RngVector) -> bool {
     let Ok(mut st) = r.instantiate(&unhex(t.seed), &unhex(t.pers)) else {
         return false;
     };
-    if !t.reseed.is_empty() && st.reseed(&unhex(t.reseed), &[]).is_err() {
+    st.set_entropy(&unhex(t.entpr1));
+    if !t.reseed.is_empty() && st.reseed(&unhex(t.reseed), &unhex(t.reseed_addtl)).is_err() {
         return false;
     }
     let mut buf = vec![0u8; out.len()];
-    st.generate(&unhex(t.addtl1), &mut buf).is_ok()
-        && st.generate(&unhex(t.addtl2), &mut buf).is_ok()
-        && buf == out
+    if st.generate(&unhex(t.addtl1), &mut buf).is_err() {
+        return false;
+    }
+    st.set_entropy(&unhex(t.entpr2));
+    st.generate(&unhex(t.addtl2), &mut buf).is_ok() && buf == out
 }
 
 fn kem_ok(k: &dyn super::KemImpl, t: &KemVector) -> bool {
@@ -598,7 +613,13 @@ pub fn run(info: &AlgInfo, imp: &Imp) -> bool {
         Imp::Sig(s) => return all(sig_vectors(&info.name), |t| sig_ok(s.as_ref(), t)),
         Imp::Kpp(k) => return all(kpp_vectors(&info.name), |t| kpp_ok(k.as_ref(), t)),
         Imp::Akcipher(a) => return all(ak_vectors(&info.name), |t| ak_ok(a.as_ref(), t)),
-        Imp::Rng(r) => return all(rng_vectors(&info.name), |t| rng_ok(r.as_ref(), t)),
+        Imp::Rng(r) => {
+            if null_tested(&info.name) {
+                return r.instantiate_fresh(0, &[]).is_ok();
+            }
+            let vecs = rng_vectors(&info.driver).or_else(|| rng_vectors(&info.name));
+            return all(vecs, |t| rng_ok(r.as_ref(), t));
+        }
         Imp::Kem(k) => return all(kem_vectors(&info.name), |t| kem_ok(k.as_ref(), t)),
         Imp::Hash(_) | Imp::Skcipher(_) | Imp::Aead(_) => {}
     }
