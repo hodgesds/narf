@@ -16199,7 +16199,9 @@ Media power-up is `Smu::dpm_set_vcn_enable`/`dpm_set_jpeg_enable`, Linux's
 `smu_dpm_set_vcn_enable`/`smu_dpm_set_jpeg_enable` over
 `amdgpu_vcn_apu_power::PowerGate` (`smu_power_gate`: blocks start gated,
 a message is sent only on a state change and the state follows only an
-accepted message).
+accepted message). Phoenix's VCN/JPEG 4.0.2 have no engine owner, so
+`is_vcn_enabled` is false and `smu_hw_init` powers neither up; PMFW keeps
+them power gated. The raw PowerUp/PowerDown senders are not public.
 `Smu::set_driver_table`/`driver_table`/`transfer_metrics` carry the APU
 telemetry owner's table messages through this owner (also on Raphael's
 and Strix Point's SMU owners).

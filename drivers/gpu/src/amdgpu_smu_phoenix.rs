@@ -283,24 +283,6 @@ impl Smu {
         };
         self.0.started(message).await
     }
-    /// `smu_v13_0_4_dpm_set_vcn_enable`: VCN is power gated by default.
-    pub async fn set_vcn_power(&mut self, up: bool) -> Result<(), Error> {
-        let message = if up {
-            v13::V13_MSG_POWER_UP_VCN
-        } else {
-            v13::V13_MSG_POWER_DOWN_VCN
-        };
-        self.0.started(message).await
-    }
-    /// `smu_v13_0_4_dpm_set_jpeg_enable`.
-    pub async fn set_jpeg_power(&mut self, up: bool) -> Result<(), Error> {
-        let message = if up {
-            v13::V13_MSG_POWER_UP_JPEG
-        } else {
-            v13::V13_MSG_POWER_DOWN_JPEG
-        };
-        self.0.started(message).await
-    }
     /// `smu_v13_0_set_driver_table_location`: the metrics buffer's DRAM
     /// address, high half then low. Held for this PMFW lifetime once both
     /// halves were accepted.
