@@ -121,9 +121,64 @@ impl Skcipher {
     }
 }
 
+impl Skcipher {
+    /// [`SkcipherImpl::crypt_units`] for the disk modes: one key schedule
+    /// per run, and for XTS one section per [`modes::CHUNK`]. Other modes,
+    /// and XTS units that need stealing, take a request per unit.
+    fn units(
+        &self,
+        key: &[u8],
+        ivs: &[u8],
+        unit: usize,
+        data: &mut [u8],
+        enc: bool,
+    ) -> Option<Result<(), CryptoError>> {
+        let isa = self.isa;
+        if unit % 16 != 0 {
+            return None;
+        }
+        match self.mode {
+            Sk::Xts => Some(if modes::xts_units_iv(isa, enc, key, ivs, unit, data) {
+                Ok(())
+            } else {
+                Err(CryptoError::BadKey)
+            }),
+            Sk::Ecb | Sk::Cbc => {
+                let Some(k) = modes::new_key(isa, key) else {
+                    return Some(Err(CryptoError::BadKey));
+                };
+                for (index, chunk) in data.chunks_exact_mut(unit).enumerate() {
+                    if self.mode == Sk::Ecb {
+                        modes::ecb(isa, &k, chunk, enc);
+                        continue;
+                    }
+                    let mut chain = match iv16(&ivs[index * 16..]) {
+                        Ok(iv) => Zeroizing::new(iv),
+                        Err(error) => return Some(Err(error)),
+                    };
+                    modes::cbc(isa, &k, &mut chain, chunk, enc);
+                }
+                Some(Ok(()))
+            }
+            _ => None,
+        }
+    }
+}
+
 impl SkcipherImpl for Skcipher {
     fn crypt(&self, key: &[u8], iv: &[u8], data: Vec<u8>, dir: Dir) -> CryptoFuture {
         ready(self.run(key, iv, data, dir))
+    }
+
+    fn crypt_units(
+        &self,
+        key: &[u8],
+        ivs: &[u8],
+        unit: usize,
+        data: &mut [u8],
+        dir: Dir,
+    ) -> Option<Result<(), CryptoError>> {
+        self.units(key, ivs, unit, data, dir == Dir::Encrypt)
     }
 }
 
