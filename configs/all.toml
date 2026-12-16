@@ -1,8 +1,7 @@
 # All drivers built in — today's build, bit-for-bit.
 # Every key the file expresses is "y"; groups with no selection
-# surface yet (gpu, wireless, usb, ...) are always in, so the
-# effective selection is exactly a plain `cargo narf build`.
-# Lane 1: net + storage tables only (design §5.2).
+# surface yet (gpu, usb, ...) are always in, so the effective
+# selection is exactly a plain `cargo narf build`.
 
 [drivers.net]
 aqc1xx = "y"
@@ -37,3 +36,12 @@ nvme = "y"
 [drivers.platform]
 system76_kbd = "y"
 thinkpad_led = "y"
+[drivers.wireless]
+ath9k = "y"
+ath10k = "y"
+ath11k = "y"
+brcm = "y"
+iwlwifi = "y"
+mt76 = "y"
+rtl = "y"
+rtw = "y"

@@ -49,3 +49,13 @@ sdhci = "y"
 smartpqi = "y"
 vmd = "y"
 nvme = "y"
+
+[drivers.wireless]
+ath9k = "y"
+ath10k = "y"
+ath11k = "y"
+brcm = "y"
+iwlwifi = "y"
+mt76 = "y"
+rtl = "y"
+rtw = "y"
