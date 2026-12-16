@@ -146,16 +146,309 @@ const MODEL_NAMES: &[&str] = &[
     "ecdsa-nist-p256",
 ];
 
-/// Register the model's algorithms under `suffix`, fuzz each against the
-/// generic code `iters` times, unregister. `None` on success.
+/// A failure message naming what failed. The smoke harness carries
+/// `&'static str`, so the formatted text is leaked; it is printed on the
+/// console too.
+fn fail_msg(text: String) -> &'static str {
+    use core::fmt::Write as _;
+    let _ = writeln!(narf_console::Writer, "virtio-crypto test: {text}");
+    alloc::boxed::Box::leak(text.into_boxed_str())
+}
+
+/// xorshift64* for [`diff_fuzz`]; seeded from the driver name, so a
+/// failure repeats.
+struct Rng(u64);
+
+impl Rng {
+    fn new(seed: &str) -> Self {
+        let h = seed.bytes().fold(0xcbf2_9ce4_8422_2325u64, |h, b| {
+            (h ^ u64::from(b)).wrapping_mul(0x0100_0000_01b3)
+        });
+        Rng(h | 1)
+    }
+    fn next(&mut self) -> u64 {
+        self.0 ^= self.0 >> 12;
+        self.0 ^= self.0 << 25;
+        self.0 ^= self.0 >> 27;
+        self.0.wrapping_mul(0x2545_f491_4f6c_dd1d)
+    }
+    fn below(&mut self, n: usize) -> usize {
+        (self.next() % n.max(1) as u64) as usize
+    }
+    fn bytes(&mut self, n: usize) -> Vec<u8> {
+        (0..n).map(|_| self.next() as u8).collect()
+    }
+}
+
+/// Lengths around block and page edges, as the crypto API's fuzzer
+/// picks them.
+const EDGES: &[usize] = &[
+    0, 1, 3, 15, 16, 17, 31, 32, 33, 47, 48, 63, 64, 65, 112, 127, 128, 129, 191, 192, 255, 256,
+    257, 383, 384, 511, 512, 513, 1023, 1024, 1025, 2047, 4095, 4096, 4097,
+];
+
+fn pick_len(rng: &mut Rng, min: usize, step: usize) -> usize {
+    let raw = if rng.below(2) == 0 {
+        EDGES[rng.below(EDGES.len())]
+    } else {
+        rng.below(4200)
+    };
+    let raw = raw.max(min);
+    if step > 1 {
+        (raw / step).max(1) * step
+    } else {
+        raw
+    }
+}
+
+/// How a result reads in a failure message.
+fn show(r: &Result<Vec<u8>, CryptoError>, other: &Result<Vec<u8>, CryptoError>) -> String {
+    match (r, other) {
+        (Ok(a), Ok(b)) => match a.iter().zip(b.iter()).position(|(x, y)| x != y) {
+            Some(at) => alloc::format!("{} bytes, first difference at byte {at}", a.len()),
+            None => alloc::format!("{} bytes", a.len()),
+        },
+        (Ok(a), Err(_)) => alloc::format!("{} bytes", a.len()),
+        (Err(e), _) => alloc::format!("{e:?}"),
+    }
+}
+
+/// Compare the registered `driver` with `reference` on `iters` requests
+/// made the way the crypto API's fuzzer makes them; on a mismatch, say
+/// which algorithm, iteration, direction and sizes.
+fn diff_fuzz(driver: &str, reference: &str, iters: usize) -> Result<(), String> {
+    let Some(info) = api::list()
+        .into_iter()
+        .map(|r| r.info)
+        .find(|i| i.driver == driver)
+    else {
+        return Err(alloc::format!("{driver}: not registered"));
+    };
+    let name = &info.name;
+    let mut rng = Rng::new(driver);
+    let pick_key = |rng: &mut Rng| -> Vec<u8> {
+        if !info.key_sizes.is_empty() {
+            let n = info.key_sizes[rng.below(info.key_sizes.len())];
+            rng.bytes(n)
+        } else if name.starts_with("hmac(") {
+            let n = rng.below(2 * info.block_size + 8);
+            rng.bytes(n)
+        } else {
+            Vec::new()
+        }
+    };
+    let bad =
+        |i: usize, what: String| Err(alloc::format!("{name} ({driver}), iteration {i}: {what}"));
+    match info.kind {
+        Kind::Skcipher => {
+            let (Ok(mut a), Ok(mut b)) = (
+                api::alloc_skcipher_driver(driver),
+                api::alloc_skcipher_driver(reference),
+            ) else {
+                return Err(alloc::format!(
+                    "{name}: cannot allocate {driver} or {reference}"
+                ));
+            };
+            let stealing = name.starts_with("xts(");
+            let (min, step) = if info.block_size > 1 && stealing {
+                (info.block_size, 1)
+            } else if info.block_size > 1 {
+                (info.block_size, info.block_size)
+            } else {
+                (0, 1)
+            };
+            for i in 0..iters {
+                let key = pick_key(&mut rng);
+                let mut iv = rng.bytes(info.iv_size);
+                if rng.below(4) == 0 {
+                    let tail = iv.len().min(8);
+                    let at = iv.len() - tail;
+                    iv[at..].iter_mut().for_each(|x| *x = 0xff);
+                }
+                let n = pick_len(&mut rng, min, step);
+                let data = rng.bytes(n);
+                let enc = rng.below(2) == 0;
+                if a.setkey(&key).is_err() || b.setkey(&key).is_err() {
+                    return bad(i, alloc::format!("setkey of {} bytes refused", key.len()));
+                }
+                let (x, y) = if enc {
+                    (a.encrypt_sync(&iv, &data), b.encrypt_sync(&iv, &data))
+                } else {
+                    (a.decrypt_sync(&iv, &data), b.decrypt_sync(&iv, &data))
+                };
+                if x.is_err() || x != y {
+                    let dir = if enc { "encrypt" } else { "decrypt" };
+                    return bad(
+                        i,
+                        alloc::format!(
+                            "{dir}, key {} bytes, {n} bytes: driver {}, reference {}",
+                            key.len(),
+                            show(&x, &y),
+                            show(&y, &x)
+                        ),
+                    );
+                }
+            }
+        }
+        Kind::Hash => {
+            let (Ok(mut a), Ok(mut b)) = (
+                api::alloc_hash_driver(driver),
+                api::alloc_hash_driver(reference),
+            ) else {
+                return Err(alloc::format!(
+                    "{name}: cannot allocate {driver} or {reference}"
+                ));
+            };
+            let keyed = !info.key_sizes.is_empty() || name.starts_with("hmac(");
+            for i in 0..iters {
+                let key = pick_key(&mut rng);
+                let n = pick_len(&mut rng, 0, 1);
+                let data = rng.bytes(n);
+                if keyed && (a.setkey(&key).is_err() || b.setkey(&key).is_err()) {
+                    return bad(i, alloc::format!("setkey of {} bytes refused", key.len()));
+                }
+                let (x, y) = (a.digest_sync(&data), b.digest_sync(&data));
+                if x.is_err() || x != y {
+                    return bad(
+                        i,
+                        alloc::format!(
+                            "digest, key {} bytes, {n} bytes: driver {}, reference {}",
+                            key.len(),
+                            show(&x, &y),
+                            show(&y, &x)
+                        ),
+                    );
+                }
+            }
+        }
+        Kind::Aead => {
+            let (Ok(mut a), Ok(mut b)) = (
+                api::alloc_aead_driver(driver),
+                api::alloc_aead_driver(reference),
+            ) else {
+                return Err(alloc::format!(
+                    "{name}: cannot allocate {driver} or {reference}"
+                ));
+            };
+            for i in 0..iters {
+                let key = pick_key(&mut rng);
+                let mut nonce = rng.bytes(info.iv_size);
+                if name.starts_with("ccm(") {
+                    if let Some(l) = nonce.first_mut() {
+                        *l = 1 + rng.below(7) as u8;
+                    }
+                }
+                let alen = if rng.below(3) == 0 {
+                    pick_len(&mut rng, 0, 1)
+                } else {
+                    rng.below(48)
+                };
+                let aad = rng.bytes(alen);
+                let n = pick_len(&mut rng, 0, 1);
+                let data = rng.bytes(n);
+                if a.setkey(&key).is_err()
+                    || b.setkey(&key).is_err()
+                    || a.set_tag_len(info.out_size).is_err()
+                    || b.set_tag_len(info.out_size).is_err()
+                {
+                    return bad(i, alloc::format!("setkey of {} bytes refused", key.len()));
+                }
+                let what = |dir: &str| {
+                    alloc::format!(
+                        "{dir}, key {} bytes, nonce {} bytes, aad {alen} bytes, {n} bytes",
+                        key.len(),
+                        nonce.len()
+                    )
+                };
+                let (x, y) = (
+                    a.seal_sync(&nonce, &aad, &data),
+                    b.seal_sync(&nonce, &aad, &data),
+                );
+                if x.is_err() || x != y {
+                    return bad(
+                        i,
+                        alloc::format!(
+                            "{}: driver {}, reference {}",
+                            what("seal"),
+                            show(&x, &y),
+                            show(&y, &x)
+                        ),
+                    );
+                }
+                let sealed = x.unwrap_or_default();
+                let opened = a.open_sync(&nonce, &aad, &sealed);
+                if opened.as_deref() != Ok(&data[..]) {
+                    let want = Ok(data.clone());
+                    return bad(
+                        i,
+                        alloc::format!("{}: driver {}", what("open"), show(&opened, &want)),
+                    );
+                }
+                let mut tampered = sealed;
+                let mid = tampered.len() / 2;
+                if let Some(x) = tampered.get_mut(mid) {
+                    *x ^= 1;
+                }
+                let r = a.open_sync(&nonce, &aad, &tampered);
+                if r != Err(CryptoError::Auth) {
+                    return bad(
+                        i,
+                        alloc::format!("{} (tampered): driver {}", what("open"), show(&r, &r)),
+                    );
+                }
+            }
+        }
+        _ => {}
+    }
+    Ok(())
+}
+
+/// The reference a registration is compared with: the generic
+/// implementation, or for `hmac(...)` (a template the generic set does
+/// not register) the template over the best inner hash. Both are
+/// instantiated here, before the virtio drivers exist: generics such as
+/// `ccm(aes)` register on first lookup, and the crypto API's fuzzer
+/// finds no counterpart until they have.
+fn references(names: &[&str]) -> Vec<(String, String)> {
+    let mut out = Vec::new();
+    for &name in names {
+        let driver = if name.starts_with("hmac(") {
+            api::alloc_hash(name).ok().map(|t| t.info().driver.clone())
+        } else {
+            let _ = api::alloc_skcipher(name);
+            let _ = api::alloc_hash(name);
+            let _ = api::alloc_aead(name);
+            [
+                Kind::Skcipher,
+                Kind::Hash,
+                Kind::Aead,
+                Kind::Sig,
+                Kind::Akcipher,
+            ]
+            .into_iter()
+            .find_map(|k| super::algs::generic_info(name, k))
+            .map(|g| g.driver)
+        };
+        if let Some(d) = driver {
+            out.push((String::from(name), d));
+        }
+    }
+    out
+}
+
+/// Register the model's algorithms under `suffix`, check what was
+/// registered, compare each with its reference `iters` times (and with
+/// the crypto API's own fuzzer where a generic exists), unregister.
+/// `None` on success.
 fn register_and_fuzz(
     model: &Model,
     eng: &Arc<Engine>,
     suffix: &str,
     iters: usize,
 ) -> Option<&'static str> {
+    let refs = references(MODEL_NAMES);
     let reg = register_algs(eng, suffix);
-    let r = check_registration(&reg, iters);
+    let r = check_registration(&reg, &refs, iters);
     unregister_algs(&reg);
     if r.is_none() && model.stats.malformed.load(Ordering::Relaxed) != 0 {
         return Some("the model saw malformed requests");
@@ -163,30 +456,59 @@ fn register_and_fuzz(
     r
 }
 
-fn check_registration(reg: &Registration, iters: usize) -> Option<&'static str> {
+fn check_registration(
+    reg: &Registration,
+    refs: &[(String, String)],
+    iters: usize,
+) -> Option<&'static str> {
     for name in MODEL_NAMES {
         if reg.driver_for(name).is_none() {
-            return Some("an algorithm the model offers was not registered");
+            return Some(fail_msg(alloc::format!(
+                "{name} was not registered (failed {:?}, refused {:?})",
+                reg.failed,
+                reg.refused
+            )));
         }
     }
     if !reg.refused.is_empty() {
-        return Some("the model refused a probe request");
+        return Some(fail_msg(alloc::format!(
+            "the model refused probe requests for {:?}",
+            reg.refused
+        )));
     }
-    if reg
+    if let Some((d, e)) = reg
         .failed
         .iter()
-        .any(|(d, e)| *e == CryptoError::SelfTest || !d.starts_with("rsa-"))
+        .find(|(d, e)| *e == CryptoError::SelfTest || !d.starts_with("rsa-"))
     {
-        return Some("a registration failed its self-test");
+        return Some(fail_msg(alloc::format!("{d} failed to register: {e:?}")));
     }
     for name in ["cbc(des3_ede)", "shake128", "gmac(aes)", "cbcmac(aes)"] {
         if !reg.unsupported.contains(&name) {
-            return Some("an advertised algorithm without a counterpart was not reported");
+            return Some(fail_msg(alloc::format!(
+                "{name} was not reported unsupported"
+            )));
         }
     }
-    for (_, driver) in &reg.registered {
-        if api::fuzz_driver(driver, iters) != Ok(true) {
-            return Some("a registered algorithm disagreed with the generic code");
+    for (name, driver) in &reg.registered {
+        let Some((_, reference)) = refs.iter().find(|(n, _)| n == name) else {
+            return Some(fail_msg(alloc::format!(
+                "{name}: no reference to compare with"
+            )));
+        };
+        if let Err(why) = diff_fuzz(driver, reference, iters) {
+            return Some(fail_msg(why));
+        }
+        match api::fuzz_driver(driver, iters) {
+            Ok(true) => {}
+            // `hmac(...)`: no generic entry; diff_fuzz compared it with
+            // the template.
+            Err(CryptoError::NotFound) if name.starts_with("hmac(") => {}
+            r => {
+                return Some(fail_msg(alloc::format!(
+                    "{name} ({driver}): the crypto API's fuzzer disagrees ({r:?}) where diff_fuzz agreed"
+                )))
+            }
         }
     }
     None
