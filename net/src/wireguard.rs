@@ -25,12 +25,18 @@
 //! - RFC 6479 (replay window), RFC 7693 (BLAKE2s), RFC 2104 (HMAC),
 //!   RFC 7748 (X25519), RFC 8439 (ChaCha20-Poly1305).
 //!
-//! The protocol logic — this codec, the handshake, cookies, timers and the
-//! replay window — is clean-room from those documents; no GPL source was
-//! consulted for it. Linux `drivers/net/wireguard/` and
-//! `include/uapi/linux/wireguard.h` were consulted only for the
-//! generic-netlink ABI and device-level behaviour (link kind, MTU,
-//! namespace and socket handling, netlink semantics).
+//! The wire codec in this file is clean-room from those documents; no GPL
+//! source was consulted for it. The handshake computation, the cookie
+//! MACs and the replay window also follow the documents. What they leave
+//! to an implementation (keypair rotation, the initiation flood limit, the
+//! MAC-state checks, the timer hooks) and the device itself (link kind,
+//! MTU, socket and namespace handling, the generic-netlink ABI and its
+//! semantics) follow Linux's `drivers/net/wireguard/` (Copyright (C)
+//! 2015-2019 Jason A. Donenfeld, GPL-2.0) and
+//! `include/uapi/linux/wireguard.h`. Submodules that follow the driver
+//! closely are derived works: their headers carry that copyright and
+//! GPL-2.0-only. The others are NARF's own code whose behaviour matches
+//! the driver's.
 //!
 //! ## What this file is
 //!
