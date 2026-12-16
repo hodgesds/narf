@@ -2,40 +2,43 @@
 // SPDX-FileCopyrightText: NARF contributors
 // Linux kernel credits: see LICENSES.md.
 
-//! Transparent block-level encryption (AES-XTS).
+//! Transparent block-level encryption: dm-crypt targets and LUKS volumes.
 //!
 //! Spec: `block/specification/encrypted.md`.
 //!
+//! The data path is a [`CryptEngine`] (`crate::dm_crypt`): the cipher
+//! specification's transforms, allocated by name through the crypto API,
+//! and its IV generator. `aes-xts-plain64` is one specification among the
+//! others Linux's dm-crypt accepts.
+//!
 //! ## Key-material isolation
 //!
-//! `EncryptedBlockDevice::vk_bytes` is the 64-byte Volume Key the AES-
-//! XTS primitive needs in clear. Per `security-model/specification/
-//! spec.md` §4.1, plaintext key material belongs to `DomainId::KEYS`
-//! and "the only domain whose contents are forbidden from crossing a
-//! domain boundary even via Narf-Ring". The bytes live in [`VkBytes`]
-//! whose constructor asserts `current_domain() == DomainId::KEYS`, so
-//! unsealed material only enters NARF memory while the caller is in
-//! the KEYS domain. The accessor (`with_bytes`) yields the slice only
-//! to a closure — there is no `as_slice()` and no public `Deref` —
-//! so the bytes can't escape into a `&[u8]` an unprivileged task
-//! could capture. `Drop` zeroises on free so a re-used heap chunk
-//! doesn't carry residual key material. Hardware PKS/MTE backs the
-//! domain assertion once Stage-5 fully wires those gates.
+//! A LUKS unlock recovers the volume key into [`VkBytes`]. Per
+//! `security-model/specification/spec.md` §4.1, plaintext key material
+//! belongs to `DomainId::KEYS` and "the only domain whose contents are
+//! forbidden from crossing a domain boundary even via Narf-Ring". The
+//! wrapper's constructor asserts `current_domain() == DomainId::KEYS`, so
+//! unsealed material only enters NARF memory while the caller is in the
+//! KEYS domain. The accessor (`with_bytes`) yields the slice only to a
+//! closure — there is no `as_slice()` and no public `Deref` — so the bytes
+//! can't escape into a `&[u8]` an unprivileged task could capture. `Drop`
+//! zeroises on free so a re-used heap chunk doesn't carry residual key
+//! material. Keys reach the engine's transforms only inside a
+//! [`KeysScope`], and the transforms keep them in zeroizing storage.
+//! Hardware PKS/MTE backs the domain assertion once Stage-5 fully wires
+//! those gates.
 
 use alloc::string::String;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
-use narf_capabilities::{Cap, Grant};
-use narf_crypto::{
-    aes_xts_128_decrypt, aes_xts_128_encrypt, aes_xts_256_decrypt_with_sector_size,
-    aes_xts_256_encrypt_with_sector_size, AesXts128, AesXts256, Key,
-};
+use narf_crypto::api::Dir;
 use narf_lib::assert::current_domain;
 use narf_lib::id::DomainId;
 use narf_lib::sync::IrqSafeSpinLock;
 use narf_tpm::TpmDevice;
 use zeroize::Zeroizing;
 
+use crate::dm_crypt::{CryptEngine, CryptFeatures, CryptOptions, CryptTableInfo, CtrError};
 use crate::luks1::{self, Luks1Error, Luks1UnlockPolicy};
 use crate::luks2::{self, Luks2Error, Luks2UnlockPolicy};
 use crate::registry::{BlockDeviceSync, BlockIoError};
@@ -49,7 +52,18 @@ mod dm_crypt_tests;
 /// accessible for the kernel stack, copied ioctl input, block buffers
 /// and existing key storage, and no user pointer is dereferenced and
 /// no backing driver is called inside the scope.
-type KeysScope = narf_scheduler::domain_scope::BuiltinDomainScope;
+pub(crate) struct KeysScope {
+    _scope: narf_scheduler::domain_scope::BuiltinDomainScope,
+}
+
+impl KeysScope {
+    /// Enter the KEYS domain for the life of the returned guard.
+    pub(crate) fn enter() -> Self {
+        Self {
+            _scope: narf_scheduler::domain_scope::BuiltinDomainScope::enter(DomainId::KEYS),
+        }
+    }
+}
 
 /// LUKS metadata generation detected on a block device.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
@@ -189,7 +203,7 @@ pub fn open_luks_with_provider(
     unreachable!("attempt count is nonzero")
 }
 
-/// Wrapper around the 64-byte AES-XTS Volume Key. Construction is
+/// Wrapper around a recovered volume key (up to 64 bytes). Construction is
 /// gated on the active domain (`DomainId::KEYS` per security-model
 /// §4.1) so unsealed key bytes only ever enter NARF runtime memory
 /// while the caller is in the keys domain. After construction the
@@ -232,10 +246,11 @@ impl VkBytes {
         Self { bytes, len: 64 }
     }
 
-    /// Construct a redacted key wrapper for either AES-128-XTS (32 bytes) or
-    /// AES-256-XTS (64 bytes). Domain gating is identical to [`Self::new`].
+    /// Construct a redacted key wrapper for a volume key of 1 to 64 bytes
+    /// (whatever the cipher specification takes). Domain gating is
+    /// identical to [`Self::new`].
     pub(crate) fn from_slice(bytes: &[u8]) -> Result<Self, ()> {
-        if !matches!(bytes.len(), 32 | 64) {
+        if !(1..=64).contains(&bytes.len()) {
             return Err(());
         }
         let dom = current_domain();
@@ -265,6 +280,16 @@ impl VkBytes {
     pub fn with_bytes<R>(&self, f: impl FnOnce(&[u8]) -> R) -> R {
         f(&self.bytes[..usize::from(self.len)])
     }
+
+    /// Key length in bytes (public: a table status prints it).
+    pub fn len(&self) -> usize {
+        usize::from(self.len)
+    }
+
+    /// Never true: a volume key has at least one byte.
+    pub fn is_empty(&self) -> bool {
+        self.len == 0
+    }
 }
 
 impl core::fmt::Debug for VkBytes {
@@ -282,7 +307,7 @@ impl Drop for VkBytes {
     /// volatile the compiler is free to drop the writes since no
     /// subsequent read of `self.0` is reachable.
     fn drop(&mut self) {
-        let _keys = KeysScope::enter(DomainId::KEYS);
+        let _keys = KeysScope::enter();
         for b in self.bytes.iter_mut() {
             // SAFETY: `b` is a live, exclusive reference into a
             // local-to-this-Drop array; volatile write of a u8 is
@@ -311,7 +336,7 @@ pub struct EncryptionHeader {
     pub sealed_key_len: u32,
 }
 
-/// Geometry for a Linux `crypt` target using `aes-xts-plain64`.
+/// Geometry of a Linux `crypt` target.
 /// Offsets and lengths are in 512-byte sectors, regardless of the backing
 /// logical block size. These fields contain no key material.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -331,6 +356,8 @@ pub enum DmCryptError {
     UnsupportedSectorSize,
     InvalidGeometry,
     OutOfRange,
+    /// The cipher specification was refused (Linux's message).
+    Cipher(CtrError),
 }
 
 /// A block device that transparently encrypts/decrypts data.
@@ -342,7 +369,7 @@ pub struct EncryptedBlockDevice {
     data_size_bytes: Option<u64>,
     /// Starting `plain64` tweak declared by the encrypted segment.
     iv_tweak: u64,
-    /// AES-XTS data-unit size (independent of the block device LBA size).
+    /// Encryption data-unit size (independent of the block device LBA size).
     crypto_sector_size: usize,
     /// Interpret the plain64 tweak in encryption-sector units instead of
     /// Linux's default 512-byte units (`iv_large_sectors`).
@@ -350,19 +377,11 @@ pub struct EncryptedBlockDevice {
     /// Only an authenticated LUKS open can prove the encrypted-root policy
     /// contract. A caller-supplied DM key is not a LUKS authentication proof.
     authenticated_luks: bool,
-    /// Volume Key (VK) capability handle.
-    vk_cap: VolumeKeyCap,
-    /// Raw Volume Key material gated by [`VkBytes`] —
-    /// constructed only when the caller is in `DomainId::KEYS`
-    /// (`security-model/` §4.1), private to the struct, redacted
-    /// from `Debug` output, zeroised on drop. Only the in-tree
-    /// [`Self::crypt_buffer`] reaches in via `with_bytes`.
-    vk_bytes: VkBytes,
-}
-
-enum VolumeKeyCap {
-    Aes128(Cap<Key<AesXts128>, Grant>),
-    Aes256(Cap<Key<AesXts256>, Grant>),
+    /// The cipher's transforms and IV generator, keyed inside a
+    /// [`KeysScope`]; the key lives only in their zeroizing storage.
+    engine: CryptEngine,
+    /// Cipher string, key length and features for the table status.
+    table: CryptTableInfo,
 }
 
 impl core::fmt::Debug for EncryptedBlockDevice {
@@ -374,6 +393,7 @@ impl core::fmt::Debug for EncryptedBlockDevice {
             .field("iv_tweak", &self.iv_tweak)
             .field("crypto_sector_size", &self.crypto_sector_size)
             .field("iv_large_sectors", &self.iv_large_sectors)
+            .field("engine", &self.engine)
             .finish_non_exhaustive()
     }
 }
@@ -398,11 +418,36 @@ impl EncryptedBlockDevice {
         }
     }
 
-    /// Volume-key length in bytes (32 for AES-128-XTS, 64 for AES-256-XTS).
-    /// The length is public: a crypt table status prints that many redacted
-    /// key bytes. The bytes themselves never leave [`VkBytes`].
+    /// Key length in bytes (64 for AES-256-XTS). The length is public: a
+    /// crypt table status prints that many redacted key bytes. The bytes
+    /// themselves never leave the engine's transforms.
     pub fn key_len(&self) -> usize {
-        usize::from(self.vk_bytes.len)
+        self.table.key_size
+    }
+
+    /// The cipher specification, as a table status prints it.
+    pub fn cipher(&self) -> &str {
+        &self.table.cipher
+    }
+
+    /// The data path (selected driver, IV mode).
+    pub fn engine(&self) -> &CryptEngine {
+        &self.engine
+    }
+
+    /// Cipher string, key length and features, as the table status
+    /// reports them (no key material).
+    pub fn table_info(&self) -> &CryptTableInfo {
+        &self.table
+    }
+
+    /// `crypt_status(STATUSTYPE_TABLE)` of this adapter as a target on
+    /// `device` (`major:minor`): cipher, redacted key, IV offset, device,
+    /// start and features (Linux's order). See [`CryptTableInfo::status`].
+    pub fn table_status(&self, device: &str) -> String {
+        let params = self.dm_crypt_params();
+        self.table
+            .status(params.iv_offset_sectors, device, params.data_offset_sectors)
     }
 
     /// Attempts to "mount" an encrypted volume by unsealed its key.
@@ -420,8 +465,8 @@ impl EncryptedBlockDevice {
         raw[..32].copy_from_slice(b"NARF_ENCRYPTION_KEY_MATERIAL_001");
         raw[32..].copy_from_slice(b"NARF_ENCRYPTION_KEY_MATERIAL_002");
         let vk_bytes = VkBytes::new(raw);
-
-        let vk_cap = Cap::<Key<AesXts256>, Grant>::bootstrap();
+        let (engine, table) = keyed_engine(XTS_PLAIN64, &vk_bytes, CryptFeatures::luks(512))
+            .map_err(|_| BlockIoError::DriverError)?;
 
         Ok(Self {
             inner,
@@ -431,16 +476,19 @@ impl EncryptedBlockDevice {
             crypto_sector_size: luks1::SECTOR_BYTES,
             iv_large_sectors: true,
             authenticated_luks: false,
-            vk_cap: VolumeKeyCap::Aes256(vk_cap),
-            vk_bytes,
+            engine,
+            table,
         })
     }
 
     /// Open an existing LUKS1 partition with the default bounded-work policy.
     ///
-    /// Supported volumes use AES-256-XTS, `plain64`, 512-byte encryption
-    /// sectors, and PBKDF2-HMAC-SHA1/SHA256/SHA512. The passphrase is borrowed
-    /// and never retained; explicit derived-key byte buffers are zeroized.
+    /// The header's cipher specification (`aes-xts-plain64`,
+    /// `aes-cbc-essiv:sha256`, ...) must name transforms the crypto API has;
+    /// encryption sectors are 512 bytes and the PBKDF2 hash is any the API
+    /// has (SHA-1/256/512 on their dedicated code). The passphrase is
+    /// borrowed and never retained; explicit derived-key byte buffers are
+    /// zeroized.
     pub fn open_luks1(
         inner: Arc<dyn BlockDeviceSync>,
         passphrase: &[u8],
@@ -455,6 +503,20 @@ impl EncryptedBlockDevice {
         policy: Luks1UnlockPolicy,
     ) -> Result<Self, Luks1Error> {
         let unlocked = luks1::unlock(inner.clone(), passphrase, policy)?;
+        let mut engine = unlocked.engine;
+        {
+            let _keys = KeysScope::enter();
+            unlocked
+                .volume_key
+                .with_bytes(|key| engine.set_key(key))
+                .map_err(luks1::cipher_error)?;
+        }
+        let table = CryptTableInfo {
+            cipher: unlocked.header.cipher_spec(),
+            key_size: unlocked.volume_key.len(),
+            key_string: None,
+            features: CryptFeatures::luks(luks1::SECTOR_BYTES as u32),
+        };
         Ok(Self {
             inner,
             data_offset_lbas: u64::from(unlocked.header.payload_offset),
@@ -463,8 +525,8 @@ impl EncryptedBlockDevice {
             crypto_sector_size: luks1::SECTOR_BYTES,
             iv_large_sectors: true,
             authenticated_luks: true,
-            vk_cap: VolumeKeyCap::Aes256(Cap::<Key<AesXts256>, Grant>::bootstrap()),
-            vk_bytes: unlocked.volume_key,
+            engine,
+            table,
         })
     }
 
@@ -485,10 +547,19 @@ impl EncryptedBlockDevice {
         let unlocked = luks2::unlock(inner.clone(), passphrase, policy)?;
         let block_size = u64::from(inner.lba_size());
         let data_offset_lbas = unlocked.data_offset_bytes / block_size;
-        let vk_cap = match unlocked.volume_key.with_bytes(|key| key.len()) {
-            32 => VolumeKeyCap::Aes128(Cap::<Key<AesXts128>, Grant>::bootstrap()),
-            64 => VolumeKeyCap::Aes256(Cap::<Key<AesXts256>, Grant>::bootstrap()),
-            _ => return Err(Luks2Error::InvalidMetadata),
+        let mut engine = unlocked.engine;
+        {
+            let _keys = KeysScope::enter();
+            unlocked
+                .volume_key
+                .with_bytes(|key| engine.set_key(key))
+                .map_err(|_| Luks2Error::UnsupportedFeature)?;
+        }
+        let table = CryptTableInfo {
+            cipher: unlocked.cipher,
+            key_size: unlocked.volume_key.len(),
+            key_string: None,
+            features: CryptFeatures::luks(unlocked.sector_size as u32),
         };
         let _authenticated_header = unlocked.header;
         Ok(Self {
@@ -499,8 +570,8 @@ impl EncryptedBlockDevice {
             crypto_sector_size: unlocked.sector_size,
             iv_large_sectors: true,
             authenticated_luks: true,
-            vk_cap,
-            vk_bytes: unlocked.volume_key,
+            engine,
+            table,
         })
     }
 
@@ -520,72 +591,75 @@ impl EncryptedBlockDevice {
         if !matches!(key.len(), 32 | 64) {
             return Err(DmCryptError::InvalidKeyLength);
         }
-        Self::from_dm_crypt_key(inner, params, || {
-            let _keys = KeysScope::enter(DomainId::KEYS);
-            VkBytes::from_slice(key).map_err(|_| DmCryptError::InvalidKeyLength)
+        Self::from_dm_crypt_key(inner, params, key.len(), |engine| {
+            let _keys = KeysScope::enter();
+            engine
+                .set_key(key)
+                .map_err(|_| DmCryptError::InvalidKeyLength)
         })
     }
 
+    /// An `aes-xts-plain64` target of `key_len` bytes, keyed by `mint`
+    /// once the geometry has been checked.
     fn from_dm_crypt_key(
         inner: Arc<dyn BlockDeviceSync>,
         params: DmCryptParams,
-        mint: impl FnOnce() -> Result<VkBytes, DmCryptError>,
+        key_len: usize,
+        mint: impl FnOnce(&mut CryptEngine) -> Result<(), DmCryptError>,
     ) -> Result<Self, DmCryptError> {
-        if !matches!(params.sector_size, 512 | 1024 | 2048 | 4096) {
-            return Err(DmCryptError::UnsupportedSectorSize);
-        }
-        let backing_lba = u64::from(inner.lba_size());
-        if !(512..=4096).contains(&backing_lba) || !backing_lba.is_power_of_two() {
-            return Err(DmCryptError::InvalidGeometry);
-        }
-        let offset = params
-            .data_offset_sectors
-            .checked_mul(512)
-            .ok_or(DmCryptError::OutOfRange)?;
-        let length = params
-            .length_sectors
-            .checked_mul(512)
-            .ok_or(DmCryptError::OutOfRange)?;
-        let visible_lba = backing_lba.max(u64::from(params.sector_size));
-        let crypto_scale = u64::from(params.sector_size) / 512;
-        if length == 0
-            || offset % backing_lba != 0
-            || length % visible_lba != 0
-            || params.iv_offset_sectors % crypto_scale != 0
-        {
-            return Err(DmCryptError::InvalidGeometry);
-        }
-        let backing_bytes = inner
-            .capacity()
-            .checked_mul(backing_lba)
-            .ok_or(DmCryptError::OutOfRange)?;
-        if offset
-            .checked_add(length)
-            .is_none_or(|end| end > backing_bytes)
-            || params
-                .iv_offset_sectors
-                .checked_add(params.length_sectors - 1)
-                .is_none()
-        {
-            return Err(DmCryptError::OutOfRange);
-        }
-        let vk_bytes = mint()?;
-        let vk_cap = if vk_bytes.len == 32 {
-            VolumeKeyCap::Aes128(Cap::<Key<AesXts128>, Grant>::bootstrap())
-        } else {
-            VolumeKeyCap::Aes256(Cap::<Key<AesXts256>, Grant>::bootstrap())
+        let geometry = check_geometry(inner.as_ref(), &params)?;
+        let mut engine = CryptEngine::prepare(
+            XTS_PLAIN64,
+            key_len,
+            CryptOptions {
+                sector_size: params.sector_size,
+                iv_large_sectors: params.iv_large_sectors,
+            },
+        )
+        .map_err(DmCryptError::Cipher)?;
+        mint(&mut engine)?;
+        let table = CryptTableInfo {
+            cipher: XTS_PLAIN64.into(),
+            key_size: key_len,
+            key_string: None,
+            features: CryptFeatures {
+                sector_size: params.sector_size,
+                iv_large_sectors: params.iv_large_sectors,
+                ..CryptFeatures::default()
+            },
         };
-        Ok(Self {
+        Ok(Self::assemble(inner, geometry, params, engine, table))
+    }
+
+    /// A target from a keyed engine (`dm_crypt::crypt_ctr`).
+    pub(crate) fn from_engine(
+        inner: Arc<dyn BlockDeviceSync>,
+        engine: CryptEngine,
+        params: DmCryptParams,
+        table: CryptTableInfo,
+    ) -> Result<Self, DmCryptError> {
+        let geometry = check_geometry(inner.as_ref(), &params)?;
+        Ok(Self::assemble(inner, geometry, params, engine, table))
+    }
+
+    fn assemble(
+        inner: Arc<dyn BlockDeviceSync>,
+        (offset_lbas, length): (u64, u64),
+        params: DmCryptParams,
+        engine: CryptEngine,
+        table: CryptTableInfo,
+    ) -> Self {
+        Self {
             inner,
-            data_offset_lbas: offset / backing_lba,
+            data_offset_lbas: offset_lbas,
             data_size_bytes: Some(length),
             iv_tweak: params.iv_offset_sectors,
             crypto_sector_size: params.sector_size as usize,
             iv_large_sectors: params.iv_large_sectors,
             authenticated_luks: false,
-            vk_cap,
-            vk_bytes,
-        })
+            engine,
+            table,
+        }
     }
 
     /// Decode a Linux crypt-table key and construct its target inside KEYS.
@@ -599,8 +673,8 @@ impl EncryptedBlockDevice {
         if !matches!(hex.len(), 64 | 128) {
             return Err(DmCryptError::InvalidKeyLength);
         }
-        Self::from_dm_crypt_key(inner, params, || {
-            let _keys = KeysScope::enter(DomainId::KEYS);
+        Self::from_dm_crypt_key(inner, params, hex.len() / 2, |engine| {
+            let _keys = KeysScope::enter();
             let mut key = Zeroizing::new(alloc::vec![0u8; hex.len() / 2]);
             for (out, pair) in key.iter_mut().zip(hex.as_bytes().chunks_exact(2)) {
                 let hi = (pair[0] as char)
@@ -611,7 +685,9 @@ impl EncryptedBlockDevice {
                     .ok_or(DmCryptError::InvalidKeyEncoding)?;
                 *out = ((hi << 4) | lo) as u8;
             }
-            VkBytes::from_slice(&key).map_err(|_| DmCryptError::InvalidKeyLength)
+            engine
+                .set_key(&key)
+                .map_err(|_| DmCryptError::InvalidKeyLength)
         })
     }
 
@@ -640,17 +716,12 @@ impl EncryptedBlockDevice {
             return Err(BlockIoError::BufferTooSmall);
         }
 
-        // Single domain-asserted window per crypt_buffer call. The
-        // primitive is synchronous (no awaits), so a `with_bytes`
-        // around the whole loop is safe: the active domain can't
-        // flip out from under us. Spec note: KEYS-domain reads
-        // never cross a Narf-Ring boundary, so the slice the
-        // closure sees never escapes.
-        // LUKS stores `iv_tweak` in dm-crypt's 512-byte sector units. Linux
-        // adds it to the mapped bio sector and, with `iv_large_sectors`, shifts
-        // the result into the configured encryption-sector units before
-        // generating the plain64 IV. Keep that ordering for 1/2/4 KiB LUKS2
-        // sectors. Reference: ~/git/linux/drivers/md/dm-crypt.c
+        // One KEYS window per call: the engine is synchronous (no awaits),
+        // so the active domain can't flip under it, and its key never
+        // crosses a Narf-Ring boundary. LUKS stores `iv_tweak` in dm-crypt's
+        // 512-byte sector units; dm-crypt adds it to the mapped sector
+        // (`cc_sector`) and, with `iv_large_sectors`, shifts the result into
+        // encryption-sector units for the IV. The engine does that shift.
         let sector_scale = (self.crypto_sector_size / luks1::SECTOR_BYTES) as u64;
         let first_sector = self
             .iv_tweak
@@ -659,63 +730,11 @@ impl EncryptedBlockDevice {
         if first_sector % sector_scale != 0 {
             return Err(BlockIoError::OutOfRange);
         }
-        let _keys = KeysScope::enter(DomainId::KEYS);
-        if self.iv_large_sectors || sector_scale == 1 {
-            return self.crypt_units(encrypt, first_sector / sector_scale, data);
-        }
-        // Without iv_large_sectors, Linux increments the IV by the number
-        // of 512-byte sectors in each data unit. The crypto area helpers
-        // increment by one, so submit each larger unit with its own IV.
-        for (index, unit) in data.chunks_exact_mut(self.crypto_sector_size).enumerate() {
-            let sector = (index as u64)
-                .checked_mul(sector_scale)
-                .and_then(|delta| first_sector.checked_add(delta))
-                .ok_or(BlockIoError::OutOfRange)?;
-            self.crypt_units(encrypt, sector, unit)?;
-        }
-        Ok(())
-    }
-
-    fn crypt_units(
-        &self,
-        encrypt: bool,
-        first_sector: u64,
-        data: &mut [u8],
-    ) -> Result<(), BlockIoError> {
-        self.vk_bytes
-            .with_bytes(|key| match (&self.vk_cap, key.len()) {
-                (VolumeKeyCap::Aes128(cap), 32) => {
-                    let key: &[u8; 32] = key.try_into().map_err(|_| BlockIoError::DriverError)?;
-                    let result = if encrypt {
-                        aes_xts_128_encrypt(cap, key, first_sector, self.crypto_sector_size, data)
-                    } else {
-                        aes_xts_128_decrypt(cap, key, first_sector, self.crypto_sector_size, data)
-                    };
-                    result.map_err(|_| BlockIoError::DriverError)
-                }
-                (VolumeKeyCap::Aes256(cap), 64) => {
-                    let key: &[u8; 64] = key.try_into().map_err(|_| BlockIoError::DriverError)?;
-                    let result = if encrypt {
-                        aes_xts_256_encrypt_with_sector_size(
-                            cap,
-                            key,
-                            first_sector,
-                            self.crypto_sector_size,
-                            data,
-                        )
-                    } else {
-                        aes_xts_256_decrypt_with_sector_size(
-                            cap,
-                            key,
-                            first_sector,
-                            self.crypto_sector_size,
-                            data,
-                        )
-                    };
-                    result.map_err(|_| BlockIoError::DriverError)
-                }
-                _ => Err(BlockIoError::DriverError),
-            })
+        let _keys = KeysScope::enter();
+        let dir = if encrypt { Dir::Encrypt } else { Dir::Decrypt };
+        self.engine
+            .crypt(dir, first_sector, data)
+            .map_err(|_| BlockIoError::DriverError)
     }
 
     fn read_inner_blocks(
@@ -775,6 +794,84 @@ impl EncryptedBlockDevice {
         }
         Ok(())
     }
+}
+
+/// The cipher specification of raw-key targets ([`EncryptedBlockDevice::from_dm_crypt`]).
+const XTS_PLAIN64: &str = "aes-xts-plain64";
+
+/// The checks a crypt target's geometry must pass against its device;
+/// returns the payload offset in device blocks and the length in bytes.
+fn check_geometry(
+    inner: &dyn BlockDeviceSync,
+    params: &DmCryptParams,
+) -> Result<(u64, u64), DmCryptError> {
+    if !matches!(params.sector_size, 512 | 1024 | 2048 | 4096) {
+        return Err(DmCryptError::UnsupportedSectorSize);
+    }
+    let backing_lba = u64::from(inner.lba_size());
+    if !(512..=4096).contains(&backing_lba) || !backing_lba.is_power_of_two() {
+        return Err(DmCryptError::InvalidGeometry);
+    }
+    let offset = params
+        .data_offset_sectors
+        .checked_mul(512)
+        .ok_or(DmCryptError::OutOfRange)?;
+    let length = params
+        .length_sectors
+        .checked_mul(512)
+        .ok_or(DmCryptError::OutOfRange)?;
+    let visible_lba = backing_lba.max(u64::from(params.sector_size));
+    let crypto_scale = u64::from(params.sector_size) / 512;
+    if length == 0
+        || offset % backing_lba != 0
+        || length % visible_lba != 0
+        || params.iv_offset_sectors % crypto_scale != 0
+    {
+        return Err(DmCryptError::InvalidGeometry);
+    }
+    let backing_bytes = inner
+        .capacity()
+        .checked_mul(backing_lba)
+        .ok_or(DmCryptError::OutOfRange)?;
+    if offset
+        .checked_add(length)
+        .is_none_or(|end| end > backing_bytes)
+        || params
+            .iv_offset_sectors
+            .checked_add(params.length_sectors - 1)
+            .is_none()
+    {
+        return Err(DmCryptError::OutOfRange);
+    }
+    Ok((offset / backing_lba, length))
+}
+
+/// An engine for `spec` keyed with `key` inside KEYS, with the table
+/// information a LUKS mapping of it reports.
+fn keyed_engine(
+    spec: &str,
+    key: &VkBytes,
+    features: CryptFeatures,
+) -> Result<(CryptEngine, CryptTableInfo), CtrError> {
+    let mut engine = CryptEngine::prepare(
+        spec,
+        key.len(),
+        CryptOptions {
+            sector_size: features.sector_size,
+            iv_large_sectors: true,
+        },
+    )?;
+    {
+        let _keys = KeysScope::enter();
+        key.with_bytes(|bytes| engine.set_key(bytes))?;
+    }
+    let table = CryptTableInfo {
+        cipher: spec.into(),
+        key_size: key.len(),
+        key_string: None,
+        features,
+    };
+    Ok((engine, table))
 }
 
 impl BlockDeviceSync for EncryptedBlockDevice {
