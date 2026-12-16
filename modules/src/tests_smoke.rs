@@ -2203,7 +2203,7 @@ fn smoke_domain_fault_contained_by_trampoline() -> TestResult {
         0xFFFF_0000_0000_0000u64 | ((256 + 9) << 39)
     }
 
-    let owner = u64::from(narf_scheduler::current_task_id().raw());
+    let owner = narf_scheduler::current_task_id().raw();
     let rip = load_foreign_private_slot as usize as u64;
     let (lo, hi) = (rip & !0xFFF, (rip & !0xFFF) + 0x1000);
 

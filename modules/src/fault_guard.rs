@@ -50,7 +50,7 @@ pub fn run_module_code<T>(module: &Module, call: impl FnOnce() -> T) -> Result<T
     #[cfg(target_arch = "x86_64")]
     {
         let (lo, hi) = image_range(module);
-        let owner = u64::from(narf_scheduler::current_task_id().raw());
+        let owner = narf_scheduler::current_task_id().raw();
         narf_arch::x86_64::domain_fault::run_guarded(owner, module.domain.raw(), lo, hi, call)
             .map_err(|fault| ContainedFault {
                 addr: fault.addr,
