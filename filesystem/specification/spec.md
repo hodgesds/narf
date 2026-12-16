@@ -185,8 +185,9 @@ options, creator uid/gid and whether this is the initial mount namespace.
 `device_mapper::Control` implements `/dev/mapper/control` (character device
 10:236, mode 0600) using Linux's `dm_ioctl` ABI. Every request also requires
 `caller_capable(CAP_SYS_ADMIN)` in the initial user namespace. The supported
-interface version is 4.26.0 and the `crypt` target reports 1.17.0; in
-particular, kernel keyring descriptors and deferred removal are not advertised.
+interface version is 4.26.0 and the `crypt` target reports 1.17.0 (keyring
+keys, which cryptsetup uses from crypt 1.15 on, are supported); deferred
+removal is not advertised.
 
 The initial command set supports VERSION, LIST_DEVICES, LIST_VERSIONS,
 DEV_CREATE, DEV_REMOVE, DEV_RENAME (including initial UUID assignment),
@@ -201,13 +202,22 @@ does suspension of such an active mapping (an unheld one reports the
 unimplemented live suspension as unsupported).
 
 `cryptsetup` performs LUKS parsing, key derivation and key authentication in
-userspace. The target accepts an explicit 32- or 64-byte AES-XTS key with
-`aes-xts-plain64` (or `capi:xts(aes)-plain64`), validated payload bounds and
-512/1024/2048/4096-byte encryption sectors. The ordinary single-segment
-LUKS1/LUKS2 activation path can therefore use the existing Linux tool.
-`sector_size`, `iv_large_sectors`, and explicit `allow_discards` are supported.
-The workqueue placement options are accepted by the synchronous crypt engine;
-unsupported ciphers, integrity profiles and options are rejected.
+userspace. TABLE_LOAD hands the target line to `narf_block::dm_crypt::crypt_ctr`
+(block `encrypted.md` §3.5): any cipher specification in either Linux syntax
+whose transforms the crypto API has (`aes-xts-plain64`,
+`capi:xts(aes)-plain64`, `aes-cbc-essiv:sha256`, `aes-cbc-lmk`, ...), a hex
+key or a `:<size>:logon|user:<desc>` key from the keyring `add_key` fills,
+validated payload bounds and 512/1024/2048/4096-byte encryption sectors. The
+ordinary single-segment LUKS1/LUKS2 activation path can therefore use the
+existing Linux tool. `sector_size`, `iv_large_sectors`, and explicit
+`allow_discards` are supported. The workqueue placement options are
+accepted by the synchronous crypt engine and reported in the status.
+Integrity profiles (`integrity:`, AEAD, the `random` IV) and unknown options
+are rejected. A refused table logs Linux's `device-mapper: table: 253:<minor>:
+crypt: <message>` and fails with its errno where the filesystem error set has
+it (ENOENT, ENOMEM, ENODEV, EROFS, EACCES; otherwise EINVAL). The status
+lists the features in Linux's fixed order and a keyring key by its
+description.
 
 Ioctl allocation is capped at 1 MiB and mapping count at 256. Copied table
 buffers and decoded keys use zeroizing storage. SECURE_DATA requests clear

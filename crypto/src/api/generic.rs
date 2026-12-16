@@ -311,6 +311,18 @@ fn aes_mode(
     dir: Dir,
 ) -> Result<Vec<u8>, CryptoError> {
     let aes = Aes::new(key)?;
+    aes_mode_with(&aes, mode, iv, &mut data, dir)?;
+    Ok(data)
+}
+
+/// One request under an expanded key.
+fn aes_mode_with(
+    aes: &Aes,
+    mode: Mode,
+    iv: &[u8],
+    data: &mut [u8],
+    dir: Dir,
+) -> Result<(), CryptoError> {
     match mode {
         Mode::Ecb | Mode::Cbc if data.len() % 16 != 0 => return Err(CryptoError::BadLength),
         _ => {}
@@ -356,10 +368,83 @@ fn aes_mode(
             }
         }
     }
-    Ok(data)
+    Ok(())
+}
+
+/// [`SkcipherImpl::crypt_units`] for the block modes: the key
+/// expanded once for the whole run.
+fn aes_mode_units(
+    mode: Mode,
+    key: &[u8],
+    ivs: &[u8],
+    unit: usize,
+    data: &mut [u8],
+    dir: Dir,
+) -> Result<(), CryptoError> {
+    let aes = Aes::new(key)?;
+    let iv_size = match mode {
+        Mode::Ecb => 0,
+        Mode::Cbc | Mode::Ctr => 16,
+    };
+    for (index, chunk) in data.chunks_exact_mut(unit).enumerate() {
+        let iv = &ivs[index * iv_size..(index + 1) * iv_size];
+        aes_mode_with(&aes, mode, iv, chunk, dir)?;
+    }
+    Ok(())
+}
+
+/// [`SkcipherImpl::crypt_units`] for `xts(aes)`: both keys expanded
+/// once for the whole run.
+fn xts_units(
+    key: &[u8],
+    ivs: &[u8],
+    unit: usize,
+    data: &mut [u8],
+    dir: Dir,
+) -> Result<(), CryptoError> {
+    use xts_mode::Xts128;
+    if unit < 16 {
+        return Err(CryptoError::BadLength);
+    }
+    let half = key.len() / 2;
+    let (k1, k2) = key.split_at(half);
+    macro_rules! run {
+        ($c:ty) => {{
+            let x = Xts128::<$c>::new(
+                <$c>::new_from_slice(k1).map_err(|_| CryptoError::BadKey)?,
+                <$c>::new_from_slice(k2).map_err(|_| CryptoError::BadKey)?,
+            );
+            for (index, chunk) in data.chunks_exact_mut(unit).enumerate() {
+                let mut tweak = [0u8; 16];
+                tweak.copy_from_slice(&ivs[index * 16..(index + 1) * 16]);
+                match dir {
+                    Dir::Encrypt => x.encrypt_sector(chunk, tweak),
+                    Dir::Decrypt => x.decrypt_sector(chunk, tweak),
+                }
+            }
+        }};
+    }
+    match key.len() {
+        32 => run!(Aes128),
+        48 => run!(Aes192),
+        64 => run!(Aes256),
+        _ => return Err(CryptoError::BadKey),
+    }
+    Ok(())
 }
 
 impl SkcipherImpl for AesMode {
+    fn crypt_units(
+        &self,
+        key: &[u8],
+        ivs: &[u8],
+        unit: usize,
+        data: &mut [u8],
+        dir: Dir,
+    ) -> Option<Result<(), CryptoError>> {
+        Some(aes_mode_units(self.0, key, ivs, unit, data, dir))
+    }
+
     fn crypt(&self, key: &[u8], iv: &[u8], data: Vec<u8>, dir: Dir) -> CryptoFuture {
         ready(aes_mode(self.0, key, iv, data, dir))
     }
@@ -400,6 +485,17 @@ fn xts(key: &[u8], iv: &[u8], mut data: Vec<u8>, dir: Dir) -> Result<Vec<u8>, Cr
 }
 
 impl SkcipherImpl for XtsAes {
+    fn crypt_units(
+        &self,
+        key: &[u8],
+        ivs: &[u8],
+        unit: usize,
+        data: &mut [u8],
+        dir: Dir,
+    ) -> Option<Result<(), CryptoError>> {
+        Some(xts_units(key, ivs, unit, data, dir))
+    }
+
     fn crypt(&self, key: &[u8], iv: &[u8], data: Vec<u8>, dir: Dir) -> CryptoFuture {
         ready(xts(key, iv, data, dir))
     }

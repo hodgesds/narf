@@ -6,9 +6,12 @@
 //! mapping the kernel's boot unlock publishes for an encrypted root.
 //!
 //! Reference: Linux include/uapi/linux/dm-ioctl.h and drivers/md/dm-ioctl.c.
-//! The first target is bounded, single-segment aes-xts-plain64. Userspace
-//! authenticates LUKS metadata and supplies the volume key. Raw table buffers
-//! and decoded keys are zeroized; status never returns volume-key bytes.
+//! The target is a bounded, single-segment `crypt` target with any cipher
+//! specification `narf_block::dm_crypt` takes (Linux's `crypt_ctr` syntax,
+//! checks and messages, including `:<size>:logon:<desc>` keyring keys).
+//! Userspace authenticates LUKS metadata and supplies the volume key. Raw
+//! table buffers and decoded keys are zeroized; status never returns
+//! volume-key bytes.
 //!
 //! [`activate_boot_root`] stands in for the initrd's `systemd-cryptsetup`:
 //! the boot-unlocked root becomes an ordinary active mapping (`dm-N`, the
@@ -25,7 +28,8 @@ use alloc::{
 };
 use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use narf_block::{
-    encrypted::{DmCryptParams, EncryptedBlockDevice},
+    dm_crypt::{self, errno, CtrError},
+    encrypted::EncryptedBlockDevice,
     registry::{BlockDeviceSync, BlockIoError},
 };
 use narf_lib::{mutex::Mutex, sync::IrqSafeSpinLock};
@@ -342,9 +346,6 @@ fn selected_table(map: &Mapping, flags: u32) -> Option<Arc<Table>> {
         map.live.active.lock().clone()
     }
 }
-fn decimal(s: &str) -> Result<u64, FsError> {
-    s.parse().map_err(|_| FsError::InvalidData)
-}
 fn backing(spec: &str) -> Result<(narf_block::RegisteredBlockDevice, u64), FsError> {
     let requested = spec.strip_prefix("/dev/").unwrap_or(spec);
     let devnum = if let Some((major, minor)) = requested.split_once(':') {
@@ -387,74 +388,37 @@ fn load_table(map: &Mapping, b: &[u8], flags: u32) -> Result<Arc<Table>, FsError
         return Err(FsError::InvalidData);
     }
     let params = cstr(&target[40..if next == 0 { target.len() } else { next }])?;
-    let mut words = params.split_ascii_whitespace();
-    let cipher = words.next().ok_or(FsError::InvalidData)?;
-    if !matches!(cipher, "aes-xts-plain64" | "capi:xts(aes)-plain64") {
-        return Err(FsError::Unsupported);
-    }
-    let hex = words.next().ok_or(FsError::InvalidData)?;
-    if !matches!(hex.len(), 64 | 128) {
-        return Err(FsError::InvalidData);
-    }
-    let iv = decimal(words.next().ok_or(FsError::InvalidData)?)?;
-    let (entry, dev) = backing(words.next().ok_or(FsError::InvalidData)?)?;
-    let (name, backing_id, inner) = (entry.name, entry.dev_id, entry.dev);
-    if name == map.registry_name {
-        return Err(FsError::InvalidData);
-    }
-    let offset = decimal(words.next().ok_or(FsError::InvalidData)?)?;
-    let mut sector_size = 512;
-    let mut large = false;
-    let mut discard = false;
-    let mut options = Vec::new();
-    if let Some(count) = words.next() {
-        let count = decimal(count)?;
-        if count > 16 {
-            return Err(FsError::InvalidData);
-        }
-        for _ in 0..count {
-            let option = words.next().ok_or(FsError::InvalidData)?;
-            if options.contains(&option) {
-                return Err(FsError::InvalidData);
-            }
-            match option {
-                "allow_discards" => discard = true,
-                "iv_large_sectors" => large = true,
-                "same_cpu_crypt"
-                | "submit_from_crypt_cpus"
-                | "no_read_workqueue"
-                | "no_write_workqueue" => {}
-                _ if option.starts_with("sector_size:") => {
-                    sector_size = option[12..].parse().map_err(|_| FsError::InvalidData)?
-                }
-                _ => return Err(FsError::Unsupported),
-            }
-            options.push(option);
-        }
-    }
-    if words.next().is_some() {
-        return Err(FsError::InvalidData);
-    }
-    let read_only = flags & READONLY != 0;
-    if !read_only
-        && (inner.is_read_only() || !narf_block::disk_policy::write_allowed(map.registry_name))
-    {
-        return Err(FsError::ReadOnly);
-    }
     let length = u64_at(target, 8);
-    let crypt = EncryptedBlockDevice::from_dm_crypt_hex(
-        inner,
-        hex,
-        DmCryptParams {
-            data_offset_sectors: offset,
-            length_sectors: length,
-            iv_offset_sectors: iv,
-            sector_size,
-            iv_large_sectors: large,
-        },
-    )
-    .map_err(|_| FsError::InvalidData)?;
-    let status = crypt_status(hex.len() / 2, iv, dev, offset, &options);
+    let read_only = flags & READONLY != 0;
+    // `dm_get_device`: the device argument, opened with the table's mode.
+    let lookup = |path: &str| {
+        let failed = |errno| CtrError::new(dm_crypt::DEVICE_LOOKUP, errno);
+        let (entry, dev) = backing(path).map_err(|_| failed(errno::ENODEV))?;
+        if entry.name == map.registry_name {
+            return Err(failed(errno::EINVAL));
+        }
+        if !read_only
+            && (entry.dev.is_read_only()
+                || !narf_block::disk_policy::write_allowed(map.registry_name))
+        {
+            return Err(failed(errno::EROFS));
+        }
+        Ok((entry.dev, (entry.name, entry.dev_id, dev)))
+    };
+    let (crypt, (name, backing_id, dev)) =
+        dm_crypt::crypt_ctr(params, length, lookup).map_err(|error| {
+            use core::fmt::Write as _;
+            let _ = writeln!(
+                narf_console::Writer,
+                "device-mapper: table: 253:{}: crypt: {} (-{})",
+                map.minor,
+                error.message,
+                error.errno
+            );
+            ctr_fs_error(error)
+        })?;
+    let discard = crypt.table_info().features.allow_discards;
+    let status = crypt.table_status(&dev_text(dev));
     Ok(Arc::new(Table {
         crypt,
         backing: name,
@@ -467,20 +431,26 @@ fn load_table(map: &Mapping, b: &[u8], flags: u32) -> Result<Arc<Table>, FsError
     }))
 }
 
-/// `crypt_status(STATUSTYPE_TABLE)` for an aes-xts-plain64 target, with the
-/// key printed as `key_len` zero bytes: the length cryptsetup checks, never
-/// the volume key.
-fn crypt_status(key_len: usize, iv: u64, dev: u64, offset: u64, options: &[&str]) -> String {
-    let zeros = "0".repeat(key_len * 2);
-    let mut status = format!(
-        "aes-xts-plain64 {zeros} {iv} {}:{} {offset}",
+/// The ioctl error for a refused crypt table: Linux's errno where the
+/// filesystem error set has it, else `EINVAL`.
+fn ctr_fs_error(error: CtrError) -> FsError {
+    match error.errno {
+        errno::ENOENT => FsError::NotFound,
+        errno::ENOMEM => FsError::OutOfMemory,
+        errno::ENODEV => FsError::NoDevice,
+        errno::EROFS => FsError::ReadOnly,
+        errno::EACCES => FsError::PermissionDenied,
+        _ => FsError::InvalidData,
+    }
+}
+
+/// `major:minor` of a Linux `dev_t`, as `crypt_status` prints the device.
+fn dev_text(dev: u64) -> String {
+    format!(
+        "{}:{}",
         ((dev >> 8) & 0xfff) as u32,
         ((dev & 0xff) | ((dev >> 12) & 0xfffff00)) as u32
-    );
-    if !options.is_empty() {
-        status.push_str(&format!(" {} {}", options.len(), options.join(" ")));
-    }
-    status
+    )
 }
 
 /// A DM name `dm_hash_insert` accepts and `/dev/mapper` can hold.
@@ -626,21 +596,7 @@ pub fn activate_boot_root(
         return Err(BlockIoError::DeviceRemoved);
     }
     let params = crypt.dm_crypt_params();
-    let mut options = Vec::new();
-    let sector_feature = format!("sector_size:{}", params.sector_size);
-    if params.sector_size != 512 {
-        options.push(sector_feature.as_str());
-        if params.iv_large_sectors {
-            options.push("iv_large_sectors");
-        }
-    }
-    let status = crypt_status(
-        crypt.key_len(),
-        params.iv_offset_sectors,
-        backing_dev,
-        params.data_offset_sectors,
-        &options,
-    );
+    let status = crypt.table_status(&dev_text(backing_dev));
     let table = Arc::new(Table {
         crypt,
         backing: entry.name,

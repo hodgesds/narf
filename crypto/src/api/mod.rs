@@ -60,6 +60,7 @@ pub mod generic;
 pub mod jent;
 pub mod templates_net;
 pub mod testmgr;
+mod units;
 
 use alloc::boxed::Box;
 use alloc::format;
@@ -227,6 +228,28 @@ pub trait SkcipherImpl: Send + Sync {
     /// the registry; the data length is the implementation's to
     /// check.
     fn crypt(&self, key: &[u8], iv: &[u8], data: Vec<u8>, dir: Dir) -> CryptoFuture;
+
+    /// Transform `data` in place, synchronously, as consecutive data
+    /// units of `unit` bytes, unit `i` under the IV at
+    /// `ivs[i * iv_size..]`: the run of one-request-per-sector that a
+    /// disk-encryption caller issues (dm-crypt's `skcipher_request` per
+    /// sector), handed over at once so a CPU path expands its key and
+    /// enters its SIMD section once per run, not per sector. Must equal
+    /// one [`SkcipherImpl::crypt`] per unit. `None` (the default): no
+    /// synchronous path, as for an offload engine; the caller then
+    /// issues one `crypt` request per unit ([`SkcipherTfm::crypt_units_sync`]).
+    /// The registry has checked the key, the IV array length and that
+    /// `unit` divides `data`.
+    fn crypt_units(
+        &self,
+        _key: &[u8],
+        _ivs: &[u8],
+        _unit: usize,
+        _data: &mut [u8],
+        _dir: Dir,
+    ) -> Option<Result<(), CryptoError>> {
+        None
+    }
 }
 
 /// AEAD implementation (`aead_alg`).
@@ -503,7 +526,7 @@ pub fn register(info: AlgInfo, imp: Imp) -> Result<(), CryptoError> {
     if ALGS.lock().iter().any(|e| e.info.driver == info.driver) {
         return Err(CryptoError::Duplicate);
     }
-    let mut passed = testmgr::run(&info, &imp);
+    let mut passed = testmgr::run(&info, &imp) && units::consistent(&info, &imp);
     if passed && info.priority > PRIORITY_GENERIC {
         ensure_generic_only();
         if let Some(reference) = generic_of(&info.name, info.kind) {
@@ -762,6 +785,45 @@ impl SkcipherTfm {
     /// Decrypt, polled to completion.
     pub fn decrypt_sync(&self, iv: &[u8], data: &[u8]) -> Result<Vec<u8>, CryptoError> {
         run_sync(self.decrypt(iv, data.to_vec()))
+    }
+
+    /// Encrypt or decrypt `data` in place as data units of `unit` bytes,
+    /// unit `i` under the IV at `ivs[i * iv_size..]`, completed before
+    /// returning ([`SkcipherImpl::crypt_units`]; `ivs` is empty for a
+    /// cipher without an IV). An implementation without a synchronous
+    /// path gets one request per unit, each awaited in turn.
+    pub fn crypt_units_sync(
+        &self,
+        ivs: &[u8],
+        unit: usize,
+        data: &mut [u8],
+        dir: Dir,
+    ) -> Result<(), CryptoError> {
+        let Some(key) = &self.key else {
+            return Err(CryptoError::NoKey);
+        };
+        if unit == 0 || data.len() % unit != 0 {
+            return Err(CryptoError::BadLength);
+        }
+        let iv_size = self.entry.info.iv_size;
+        if ivs.len() != (data.len() / unit) * iv_size {
+            return Err(CryptoError::BadIv);
+        }
+        let Imp::Skcipher(s) = &self.entry.imp else {
+            return Err(CryptoError::NotFound);
+        };
+        if let Some(done) = s.crypt_units(key, ivs, unit, data, dir) {
+            return done;
+        }
+        for (index, chunk) in data.chunks_exact_mut(unit).enumerate() {
+            let iv = &ivs[index * iv_size..(index + 1) * iv_size];
+            let out = run_sync(s.crypt(key, iv, chunk.to_vec(), dir))?;
+            if out.len() != chunk.len() {
+                return Err(CryptoError::Hardware);
+            }
+            chunk.copy_from_slice(&out);
+        }
+        Ok(())
     }
 }
 

@@ -5,24 +5,33 @@
 //! Read-only LUKS1 metadata parsing and passphrase-based keyslot unlock.
 //!
 //! This module deliberately does not format volumes or edit keyslots. Its
-//! scope is the minimum needed to open an existing Linux installation:
-//! AES-256-XTS with the `plain64` IV mode and PBKDF2-HMAC-SHA1/SHA256/SHA512.
-//! The on-disk structures follow the LUKS1 format specification; the XTS
-//! sector/tweak behavior is cross-checked against
-//! `~/git/linux/drivers/md/dm-crypt.c`.
+//! scope is opening an existing volume: the header's cipher specification
+//! (`aes-xts-plain64`, `aes-cbc-essiv:sha256`, ...) through the dm-crypt
+//! parser and the crypto API, both for the keyslot areas (as cryptsetup
+//! encrypts them, [`CryptEngine::prepare_keyslot`]) and for the payload;
+//! PBKDF2 and the anti-forensic diffusion with any hash the API has
+//! (SHA-1/256/512 on dedicated PBKDF2 code).
+//!
+//! The on-disk structures (the `phdr` fields and offsets, keyslot layout,
+//! anti-forensic split with its hash diffusion, master-key digest) follow
+//! the LUKS1 On-Disk Format Specification, version 1.2.3, by Clemens
+//! Fruhwirth. The payload sector/IV behaviour is cross-checked against
+//! Linux `drivers/md/dm-crypt.c`.
 
+use alloc::format;
 use alloc::string::String;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 
-use narf_capabilities::{Cap, Grant};
+use narf_crypto::api::{self, Dir};
 use narf_crypto::pbkdf2::{pbkdf2_hmac_sha1, pbkdf2_hmac_sha256, pbkdf2_hmac_sha512};
 use narf_crypto::pbkdf2_sha1::Sha1;
 use narf_crypto::sha256::Sha256;
 use narf_crypto::sha512::Sha512;
-use narf_crypto::{aes_xts_256_decrypt, AesXts256, CryptoError, Key};
+use narf_crypto::CryptoError;
 use zeroize::{Zeroize, Zeroizing};
 
+use crate::dm_crypt::{CryptEngine, CryptOptions, CtrError};
 use crate::encrypted::VkBytes;
 use crate::registry::{BlockDeviceSync, BlockIoError};
 
@@ -41,7 +50,58 @@ const KEY_DISABLED_OLD: u32 = 0;
 const MAGIC: &[u8; 6] = b"LUKS\xba\xbe";
 const MAX_KEYSLOT_BYTES: usize = 16 * 1024 * 1024;
 
-/// Hash algorithms permitted by this LUKS1 reader.
+/// A hash name from LUKS metadata, stored inline: at most 31 bytes (the
+/// LUKS1 field's limit) of letters, digits, `-` and `_`.
+#[derive(Copy, Clone, PartialEq, Eq)]
+pub struct HashName {
+    bytes: [u8; 31],
+    len: u8,
+}
+
+impl HashName {
+    /// `name` if it can be a hash name.
+    pub fn new(name: &str) -> Option<Self> {
+        if name.is_empty()
+            || name.len() > 31
+            || !name
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+        {
+            return None;
+        }
+        let mut bytes = [0u8; 31];
+        bytes[..name.len()].copy_from_slice(name.as_bytes());
+        Some(Self {
+            bytes,
+            len: name.len() as u8,
+        })
+    }
+
+    /// The name as the metadata spells it.
+    pub fn as_str(&self) -> &str {
+        core::str::from_utf8(&self.bytes[..usize::from(self.len)]).unwrap_or_default()
+    }
+
+    /// The crypto API's name for it: cryptsetup's names for a few hashes
+    /// differ from the kernel's (`crypto_backend/crypto_kernel.c`).
+    pub fn api_name(&self) -> &str {
+        match self.as_str() {
+            "ripemd160" => "rmd160",
+            "whirlpool" => "wp512",
+            "stribog256" => "streebog256",
+            "stribog512" => "streebog512",
+            other => other,
+        }
+    }
+}
+
+impl core::fmt::Debug for HashName {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+/// The PBKDF2 / anti-forensic hash of a LUKS header.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub enum Luks1Hash {
     /// SHA-1, the original LUKS1 default.
@@ -50,15 +110,44 @@ pub enum Luks1Hash {
     Sha256,
     /// SHA-512.
     Sha512,
+    /// Any other hash, through the crypto API (`sha384`, `sha3-256`, ...):
+    /// usable when the API has it and its HMAC ([`Self::available`]).
+    Named(HashName),
 }
 
 impl Luks1Hash {
+    /// The hash a header names (`None` for something that cannot be one).
+    pub fn from_name(name: &str) -> Option<Self> {
+        Some(match name {
+            "sha1" => Self::Sha1,
+            "sha256" => Self::Sha256,
+            "sha512" => Self::Sha512,
+            other => Self::Named(HashName::new(other)?),
+        })
+    }
+
     pub(crate) fn digest_len(self) -> usize {
         match self {
             Self::Sha1 => 20,
             Self::Sha256 => 32,
             Self::Sha512 => 64,
+            Self::Named(name) => api::alloc_hash(name.api_name())
+                .map(|h| h.digest_size())
+                .unwrap_or(0),
         }
+    }
+
+    /// Whether the hash can be used: the three built in always; a named one
+    /// when the crypto API has it unkeyed, with at most a 64-byte digest,
+    /// and has its HMAC.
+    pub fn available(self) -> bool {
+        let Self::Named(name) = self else {
+            return true;
+        };
+        let name = name.api_name();
+        api::alloc_hash(name)
+            .is_ok_and(|h| h.info().key_sizes.is_empty() && (1..=64).contains(&h.digest_size()))
+            && api::alloc_hash(&format!("hmac({name})")).is_ok()
     }
 }
 
@@ -82,7 +171,11 @@ pub struct Luks1KeySlot {
 pub struct Luks1Header {
     /// First encrypted payload sector, relative to the containing partition.
     pub payload_offset: u32,
-    /// Volume-key length in bytes. This implementation accepts 64 only.
+    /// Cipher name (`aes`).
+    pub cipher_name: String,
+    /// Cipher mode and IV generator (`xts-plain64`, `cbc-essiv:sha256`).
+    pub cipher_mode: String,
+    /// Volume-key length in bytes (1 to 64).
     pub key_bytes: u32,
     /// Hash used by both keyslot PBKDF2 and anti-forensic diffusion.
     pub hash: Luks1Hash,
@@ -111,13 +204,13 @@ pub enum Luks1Error {
     BadMagic,
     /// Only version 1 is supported.
     UnsupportedVersion,
-    /// Only AES is supported.
+    /// The cipher is not in the crypto API.
     UnsupportedCipher,
-    /// Only XTS with the `plain64` IV generator is supported.
+    /// The mode or IV generator is malformed or not supported.
     UnsupportedCipherMode,
-    /// The named PBKDF2/diffusion hash is not implemented.
+    /// The named PBKDF2/diffusion hash is not in the crypto API.
     UnsupportedHash,
-    /// Only a 64-byte AES-256-XTS volume key is supported.
+    /// The volume-key length does not fit the cipher (or exceeds 64 bytes).
     UnsupportedKeySize,
     /// A fixed-width string or numeric/range field is malformed.
     InvalidHeader,
@@ -186,22 +279,19 @@ impl Luks1Header {
         if be_u16(bytes, 6) != 1 {
             return Err(Luks1Error::UnsupportedVersion);
         }
-        if fixed_string(bytes, 8, 32)? != "aes" {
+        let cipher_name = String::from(fixed_string(bytes, 8, 32)?);
+        let cipher_mode = String::from(fixed_string(bytes, 40, 32)?);
+        if cipher_name.is_empty() || cipher_name.contains(['-', ':', '(']) {
             return Err(Luks1Error::UnsupportedCipher);
         }
-        if fixed_string(bytes, 40, 32)? != "xts-plain64" {
-            return Err(Luks1Error::UnsupportedCipherMode);
-        }
-        let hash = match fixed_string(bytes, 72, 32)? {
-            "sha1" => Luks1Hash::Sha1,
-            "sha256" => Luks1Hash::Sha256,
-            "sha512" => Luks1Hash::Sha512,
-            _ => return Err(Luks1Error::UnsupportedHash),
-        };
+        crate::dm_crypt::parse_cipher_spec(&format!("{cipher_name}-{cipher_mode}"), false)
+            .map_err(|_| Luks1Error::UnsupportedCipherMode)?;
+        let hash = Luks1Hash::from_name(fixed_string(bytes, 72, 32)?)
+            .ok_or(Luks1Error::UnsupportedHash)?;
 
         let payload_offset = be_u32(bytes, 104);
         let key_bytes = be_u32(bytes, 108);
-        if key_bytes != 64 {
+        if !(1..=64).contains(&key_bytes) {
             return Err(Luks1Error::UnsupportedKeySize);
         }
         if payload_offset < HEADER_BYTES.div_ceil(SECTOR_BYTES) as u32 {
@@ -260,6 +350,8 @@ impl Luks1Header {
 
         Ok(Self {
             payload_offset,
+            cipher_name,
+            cipher_mode,
             key_bytes,
             hash,
             master_key_digest,
@@ -268,6 +360,34 @@ impl Luks1Header {
             uuid,
             keyslots,
         })
+    }
+}
+
+impl Luks1Header {
+    /// The dm-crypt cipher specification: `<cipher>-<mode>`, as
+    /// cryptsetup builds the table.
+    pub fn cipher_spec(&self) -> String {
+        format!("{}-{}", self.cipher_name, self.cipher_mode)
+    }
+}
+
+/// The primitive-level error for a failed crypto API request.
+pub(crate) fn api_crypto_error(error: api::CryptoError) -> CryptoError {
+    match error {
+        api::CryptoError::BadLength | api::CryptoError::BadIv => CryptoError::InvalidInput,
+        api::CryptoError::NoKey | api::CryptoError::BadKey => CryptoError::KeyUnavailable,
+        _ => CryptoError::BackendUnavailable,
+    }
+}
+
+/// The LUKS1 error for a cipher specification the engine refused.
+pub(crate) fn cipher_error(error: CtrError) -> Luks1Error {
+    if error.is_missing_algorithm() {
+        Luks1Error::UnsupportedCipher
+    } else if error.is_bad_key() {
+        Luks1Error::UnsupportedKeySize
+    } else {
+        Luks1Error::UnsupportedCipherMode
     }
 }
 
@@ -347,6 +467,9 @@ fn be_u32(bytes: &[u8], offset: usize) -> u32 {
 pub(crate) struct UnlockedLuks1 {
     pub(crate) header: Luks1Header,
     pub(crate) volume_key: VkBytes,
+    /// The payload's engine, allocated and checked before any PBKDF2 work,
+    /// not yet keyed.
+    pub(crate) engine: CryptEngine,
 }
 
 pub(crate) fn unlock(
@@ -371,13 +494,30 @@ pub(crate) fn unlock(
     if !header.keyslots.iter().any(|slot| slot.active) {
         return Err(Luks1Error::NoActiveKeyslot);
     }
+    // Everything the unlock needs must exist before any PBKDF2 runs: the
+    // hash, the keyslot cipher (cryptsetup's userspace encryption) and the
+    // payload cipher (dm-crypt's), with a key of this length.
+    if !header.hash.available() {
+        return Err(Luks1Error::UnsupportedHash);
+    }
+    let key_bytes = header.key_bytes as usize;
+    let spec = header.cipher_spec();
+    let mut keyslot = CryptEngine::prepare_keyslot(&spec, key_bytes).map_err(cipher_error)?;
+    let mut engine =
+        CryptEngine::prepare(&spec, key_bytes, CryptOptions::default()).map_err(cipher_error)?;
+    {
+        // Check the key length against both before spending PBKDF2 time
+        // (the payload engine is keyed again with the volume key).
+        let probe = Zeroizing::new(alloc::vec![0u8; key_bytes]);
+        keyslot.set_key(&probe).map_err(cipher_error)?;
+        engine.set_key(&probe).map_err(cipher_error)?;
+    }
 
     // Slots are tried in order and the first that opens wins, as cryptsetup's
     // `LUKS_open_key_with_hdr` does. Only the slots actually tried count
     // against the budget, as in the LUKS2 path: summing every enabled slot up
     // front would refuse a correct passphrase in slot 0 for slot 1's cost.
     let mut work = 0u64;
-    let xts_cap = Cap::<Key<AesXts256>, Grant>::bootstrap();
     for slot in header.keyslots.iter().filter(|slot| slot.active) {
         work = charge_attempt(
             policy,
@@ -386,7 +526,6 @@ pub(crate) fn unlock(
             header.master_key_digest_iterations,
         )?;
 
-        let key_bytes = header.key_bytes as usize;
         let material_bytes = key_bytes * slot.stripes as usize;
         let material_sectors = material_bytes.div_ceil(SECTOR_BYTES);
         if material_sectors > u16::MAX as usize
@@ -402,11 +541,10 @@ pub(crate) fn unlock(
             slot.iterations,
             key_bytes,
         );
-        let mut xts_key = Zeroizing::new([0u8; 64]);
-        xts_key.copy_from_slice(&derived);
+        keyslot.set_key(&derived).map_err(cipher_error)?;
 
         // cryptsetup encrypts/decrypts the complete 512-byte-aligned AF area,
-        // starting its plain64 tweak at zero regardless of the keyslot's
+        // starting its IV sector at zero regardless of the keyslot's
         // physical offset. AF_merge consumes only key_bytes * stripes.
         let mut material = Zeroizing::new(alloc::vec![0u8; material_sectors * SECTOR_BYTES]);
         inner.read(
@@ -414,7 +552,9 @@ pub(crate) fn unlock(
             material_sectors as u16,
             &mut material,
         )?;
-        aes_xts_256_decrypt(&xts_cap, &xts_key, 0, &mut material)?;
+        keyslot
+            .crypt(Dir::Decrypt, 0, &mut material)
+            .map_err(api_crypto_error)?;
 
         let master_key = af_merge(
             header.hash,
@@ -430,11 +570,12 @@ pub(crate) fn unlock(
             header.master_key_digest.len(),
         );
         if constant_time_eq(&digest, &header.master_key_digest) {
-            let mut volume_key = [0u8; 64];
-            volume_key.copy_from_slice(&master_key);
+            let volume_key =
+                VkBytes::from_slice(&master_key).map_err(|_| Luks1Error::UnsupportedKeySize)?;
             return Ok(UnlockedLuks1 {
                 header,
-                volume_key: VkBytes::new(volume_key),
+                volume_key,
+                engine,
             });
         }
     }
@@ -477,8 +618,45 @@ pub(crate) fn pbkdf2(
         Luks1Hash::Sha1 => pbkdf2_hmac_sha1(password, salt, iterations, &mut output),
         Luks1Hash::Sha256 => pbkdf2_hmac_sha256(password, salt, iterations, &mut output),
         Luks1Hash::Sha512 => pbkdf2_hmac_sha512(password, salt, iterations, &mut output),
+        Luks1Hash::Named(name) => {
+            // Callers check `available()` first; a failure here leaves an
+            // empty key, which no digest or cipher accepts.
+            if pbkdf2_api(name.api_name(), password, salt, iterations, &mut output).is_err() {
+                output.clear();
+            }
+        }
     }
     output
+}
+
+/// PBKDF2 (RFC 8018 §5.2) over the crypto API's `hmac(<name>)`.
+fn pbkdf2_api(
+    name: &str,
+    password: &[u8],
+    salt: &[u8],
+    iterations: u32,
+    output: &mut [u8],
+) -> Result<(), api::CryptoError> {
+    let mut mac = api::alloc_hash(&format!("hmac({name})"))?;
+    mac.setkey(password)?;
+    let h_len = mac.digest_size();
+    if h_len == 0 {
+        return Err(api::CryptoError::NotFound);
+    }
+    let mut first = Zeroizing::new(Vec::with_capacity(salt.len() + 4));
+    for (index, chunk) in output.chunks_mut(h_len).enumerate() {
+        first.clear();
+        first.extend_from_slice(salt);
+        first.extend_from_slice(&(index as u32 + 1).to_be_bytes());
+        let mut u = Zeroizing::new(mac.digest_sync(&first)?);
+        let mut t = u.clone();
+        for _ in 1..iterations {
+            u = Zeroizing::new(mac.digest_sync(&u)?);
+            xor_in_place(&mut t, &u);
+        }
+        chunk.copy_from_slice(&t[..chunk.len()]);
+    }
+    Ok(())
 }
 
 fn hash_into(hash: Luks1Hash, prefix: &[u8], data: &[u8], out: &mut [u8; 64]) {
@@ -504,6 +682,17 @@ fn hash_into(hash: Luks1Hash, prefix: &[u8], data: &[u8], out: &mut [u8; 64]) {
             hasher.update(data);
             let digest = Zeroizing::new(hasher.finalize());
             out.copy_from_slice(&digest[..]);
+        }
+        Luks1Hash::Named(name) => {
+            let mut input = Zeroizing::new(Vec::with_capacity(prefix.len() + data.len()));
+            input.extend_from_slice(prefix);
+            input.extend_from_slice(data);
+            if let Ok(digest) = api::alloc_hash(name.api_name()).and_then(|h| h.digest_sync(&input))
+            {
+                let digest = Zeroizing::new(digest);
+                let len = digest.len().min(out.len());
+                out[..len].copy_from_slice(&digest[..len]);
+            }
         }
     }
 }
@@ -565,6 +754,8 @@ pub(crate) fn constant_time_eq(left: &[u8], right: &[u8]) -> bool {
 
 pub(crate) mod tests {
     use super::*;
+    use narf_capabilities::{Cap, Grant};
+    use narf_crypto::{AesXts256, Key};
     use narf_kernel_test::{kernel_test_in, TestResult};
 
     fn header_fixture() -> [u8; 1024] {

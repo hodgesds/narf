@@ -639,6 +639,9 @@ pub fn install_task_id_lookup(lookup: TaskIdLookupFn) {
     narf_block::knobs::install_disk_randomness(Some(
         narf_filesystem::csprng::add_device_randomness,
     ));
+    // dm-crypt table keys given as `:<size>:logon:<desc>` (cryptsetup's
+    // default for LUKS2) come from the keyring `add_key` fills.
+    narf_block::dm_crypt::install_keyring_lookup(Some(crate::keyring::kernel_key_payload));
 }
 
 static SYNC_WAIT_HOOKS: narf_filesystem::sync_wait::SyncWaitHooks =

@@ -472,6 +472,49 @@ pub(crate) fn xts_units(
     true
 }
 
+/// XTS over consecutive data units of `unit` bytes (whole blocks), unit
+/// `i` with the tweak `E(K2, ivs[16 i..16 i + 16])`: the explicit-IV form
+/// of [`xts_units`], for the crypto API's multi-unit request (dm-crypt
+/// with any IV generator). Several units share a section. False for a
+/// bad key length, IV array or unit.
+pub(crate) fn xts_units_iv(
+    isa: Isa,
+    enc: bool,
+    keys: &[u8],
+    ivs: &[u8],
+    unit: usize,
+    data: &mut [u8],
+) -> bool {
+    if !matches!(keys.len(), 32 | 48 | 64)
+        || unit < 16
+        || unit % 16 != 0
+        || data.len() % unit != 0
+        || ivs.len() != data.len() / unit * 16
+    {
+        return false;
+    }
+    let (k1, k2) = keys.split_at(keys.len() / 2);
+    let (Some(k1), Some(k2)) = (new_key(isa, k1), new_key(isa, k2)) else {
+        return false;
+    };
+    let mut tweaks = ivs.chunks_exact(16);
+    for piece in data.chunks_mut(CHUNK.max(unit)) {
+        enter(isa, |isa| {
+            for (u, iv) in piece.chunks_mut(unit).zip(tweaks.by_ref()) {
+                let mut t = Zeroizing::new([0u8; 16]);
+                t.copy_from_slice(iv);
+                // SAFETY: inside the section `enter` opened for `isa`
+                // (which includes AES-NI); `u` is whole writable blocks.
+                unsafe {
+                    aesni::enc_block(&k2, &mut t);
+                    xts_run(isa, enc, &k1, &mut t, u.as_mut_ptr(), u.len() / 16);
+                }
+            }
+        });
+    }
+    true
+}
+
 // ── GHASH / POLYVAL ───────────────────────────────────────────────
 
 /// Powers of `h` a hash over at most `blocks` blocks per call at
