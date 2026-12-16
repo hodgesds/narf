@@ -28,14 +28,17 @@
 //!   `MEM{READ,WRITE}OOB(64)`, `MEMREAD`, `MEMWRITE`, `MEMLOCK`,
 //!   `MEMUNLOCK`, `MEMISLOCKED`, `MEMGETREGIONCOUNT`,
 //!   `MEMGETREGIONINFO`, `MEMGETBADBLOCK`, `MEMSETBADBLOCK`,
-//!   `ECCGETSTATS`, `MTDFILEMODE` (normal and raw) and `BLKRRPART`.
-//!   Commands that change the flash need a descriptor opened for
-//!   writing (`EPERM`). There is no OTP support in any driver yet, so
-//!   the OTP requests and the deprecated layout requests are
-//!   `EOPNOTSUPP`; `BLKPG` partition editing is not offered (`ENOTTY`).
+//!   `ECCGETSTATS`, `MTDFILEMODE`, `BLKRRPART` and the OTP requests
+//!   `OTPSELECT`, `OTPGETREGIONCOUNT`, `OTPGETREGIONINFO`, `OTPLOCK`
+//!   and `OTPERASE`. Commands that change the flash need a descriptor
+//!   opened for writing (`EPERM`). In an OTP mode `read` and `write`
+//!   reach the factory or user OTP area instead of the array, and
+//!   writing the factory area is `EROFS`. The deprecated layout
+//!   requests are `EOPNOTSUPP`; `BLKPG` partition editing is not
+//!   offered (`ENOTTY`).
 //!
-//! Two differences from Linux: `MTDFILEMODE` does not rewind the
-//! descriptor (the position belongs to the VFS here), and the
+//! Two differences from Linux: `MTDFILEMODE` and `OTPSELECT` do not
+//! rewind the descriptor (the position belongs to the VFS here), and the
 //! per-request ECC counts of `MEMREAD` are taken from the device's
 //! statistics around each call, so a concurrent reader's errors can
 //! be counted in.
@@ -50,7 +53,10 @@ use core::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use narf_block::BlockError;
 use narf_filesystem::{FileOps, FileType, FsError, FsFuture, IoctlContext, Mode, Stat};
 
-use crate::{MtdError, MtdInfo, MtdType, OobMode, OobReadOps, OobWriteOps, MTD_WRITEABLE};
+use crate::{
+    otp_op, MtdError, MtdInfo, MtdType, OobMode, OobReadOps, OobWriteOps, MTD_WRITEABLE,
+    OTP_INFO_SIZE,
+};
 
 /// `MTD_CHAR_MAJOR`.
 pub const MTD_CHAR_MAJOR: u32 = 90;
@@ -61,6 +67,18 @@ pub const MTD_FILE_MODE_NORMAL: u8 = 0;
 pub const MTD_FILE_MODE_OTP_FACTORY: u8 = 1;
 /// `MTD_FILE_MODE_OTP_USER`.
 pub const MTD_FILE_MODE_OTP_USER: u8 = 2;
+/// `MTD_OTP_OFF`, `MTD_OTP_FACTORY`, `MTD_OTP_USER`: the `OTPSELECT`
+/// argument.
+pub const MTD_OTP_OFF: i32 = 0;
+/// `MTD_OTP_FACTORY`.
+pub const MTD_OTP_FACTORY: i32 = 1;
+/// `MTD_OTP_USER`.
+pub const MTD_OTP_USER: i32 = 2;
+
+/// The buffer `OTPGETREGIONCOUNT` / `OTPGETREGIONINFO` hand the
+/// driver.
+const OTP_INFO_BUF: usize = 4096;
+
 /// `MTD_FILE_MODE_RAW`.
 pub const MTD_FILE_MODE_RAW: u8 = 3;
 
@@ -203,7 +221,7 @@ pub fn read_at(mtd: &MtdInfo, mode: u8, pos: u64, buf: &mut [u8]) -> Result<usiz
             res.map(|_| ops.retlen).map_err(|e| (e, ops.retlen))
         }
         MTD_FILE_MODE_NORMAL => mtd.read(pos, buf).map(|_| count).map_err(|e| (e, count)),
-        // OTP modes cannot be selected: no driver has OTP areas.
+        MTD_FILE_MODE_OTP_FACTORY | MTD_FILE_MODE_OTP_USER => return read_otp(mtd, mode, pos, buf),
         _ => return Err(FsError::OperationNotSupported),
     };
     match res {
@@ -240,8 +258,43 @@ pub fn write_at(mtd: &MtdInfo, mode: u8, pos: u64, buf: &[u8]) -> Result<usize, 
             Ok(ops.retlen)
         }
         MTD_FILE_MODE_OTP_FACTORY => Err(FsError::ReadOnly),
+        MTD_FILE_MODE_OTP_USER => write_otp(mtd, pos, buf),
         _ => Err(FsError::OperationNotSupported),
     }
+}
+
+/// `mtdchar_read()`'s OTP loop: read until `buf` is full or the area
+/// ends (`retlen == 0`). `buf` is already clamped to the device size.
+fn read_otp(mtd: &MtdInfo, mode: u8, pos: u64, buf: &mut [u8]) -> Result<usize, FsError> {
+    let mut done = 0;
+    while done < buf.len() {
+        let at = pos + done as u64;
+        let res = if mode == MTD_FILE_MODE_OTP_FACTORY {
+            mtd.read_fact_prot_reg(at, &mut buf[done..])
+        } else {
+            mtd.read_user_prot_reg(at, &mut buf[done..])
+        };
+        match res {
+            Ok(0) => break,
+            Ok(n) => done += n,
+            Err(e) => return Err(fs_error(e)),
+        }
+    }
+    Ok(done)
+}
+
+/// `mtdchar_write()`'s OTP loop: `ENOSPC` only when nothing at all
+/// was written.
+fn write_otp(mtd: &MtdInfo, pos: u64, buf: &[u8]) -> Result<usize, FsError> {
+    let mut done = 0;
+    while done < buf.len() {
+        match mtd.write_user_prot_reg(pos + done as u64, &buf[done..]) {
+            Ok(n) => done += n,
+            Err(MtdError::NoSpace) if done != 0 => break,
+            Err(e) => return Err(fs_error(e)),
+        }
+    }
+    Ok(done)
 }
 
 /// `mtd_has_oob()`: drivers here report OOB through a non-zero OOB
@@ -334,6 +387,29 @@ impl MtdFile {
     /// The current `MTDFILEMODE` mode.
     pub fn mode(&self) -> u8 {
         self.mode.load(Ordering::Relaxed)
+    }
+
+    /// `otp_select_filemode()`: a mode whose read hook is missing is
+    /// `EOPNOTSUPP` and leaves the descriptor in normal mode.
+    fn otp_select_filemode(&self, otp: i32) -> Result<(), FsError> {
+        let mode = match otp {
+            MTD_OTP_FACTORY => {
+                if self.mtd.otp_ops() & otp_op::FACT_READ == 0 {
+                    return Err(FsError::OperationNotSupported);
+                }
+                MTD_FILE_MODE_OTP_FACTORY
+            }
+            MTD_OTP_USER => {
+                if self.mtd.otp_ops() & otp_op::USER_READ == 0 {
+                    return Err(FsError::OperationNotSupported);
+                }
+                MTD_FILE_MODE_OTP_USER
+            }
+            MTD_OTP_OFF => MTD_FILE_MODE_NORMAL,
+            _ => return Err(FsError::InvalidData),
+        };
+        self.mode.store(mode, Ordering::Relaxed);
+        Ok(())
     }
 
     /// `mtdchar_ioctl()`'s first switch: commands that change the
@@ -435,11 +511,10 @@ impl MtdFile {
             MTDFILEMODE => {
                 self.mode.store(MTD_FILE_MODE_NORMAL, Ordering::Relaxed);
                 match arg {
-                    // `otp_select_filemode()`: no driver has OTP.
                     a if a == MTD_FILE_MODE_OTP_FACTORY as u64
                         || a == MTD_FILE_MODE_OTP_USER as u64 =>
                     {
-                        Err(FsError::OperationNotSupported)
+                        self.otp_select_filemode(a as i32).map(|()| 0)
                     }
                     a if a == MTD_FILE_MODE_RAW as u64 => {
                         if !has_oob(mtd) {
@@ -454,13 +529,45 @@ impl MtdFile {
             }
             // No reread-partitions feature: Linux returns 0 too.
             BLKRRPART => Ok(0),
-            // OTPSELECT resets the mode before failing, as Linux does.
             OTPSELECT => {
+                let mut m = [0u8; 4];
+                user.read(arg, &mut m)?;
                 self.mode.store(MTD_FILE_MODE_NORMAL, Ordering::Relaxed);
-                Err(FsError::OperationNotSupported)
+                self.otp_select_filemode(i32::from_ne_bytes(m)).map(|()| 0)
             }
-            // Not in normal mode Linux says EINVAL; OTP never gets set.
-            OTPGETREGIONCOUNT | OTPGETREGIONINFO | OTPLOCK | OTPERASE => Err(FsError::InvalidData),
+            OTPGETREGIONCOUNT | OTPGETREGIONINFO => {
+                let regions = match self.mode() {
+                    MTD_FILE_MODE_OTP_FACTORY => mtd.get_fact_prot_info(OTP_INFO_BUF),
+                    MTD_FILE_MODE_OTP_USER => mtd.get_user_prot_info(OTP_INFO_BUF),
+                    _ => return Err(FsError::InvalidData),
+                }
+                .map_err(fs_error)?;
+                if cmd == OTPGETREGIONCOUNT {
+                    user.write(arg, &(regions.len() as i32).to_ne_bytes())?;
+                } else {
+                    let mut out = Vec::with_capacity(regions.len() * OTP_INFO_SIZE);
+                    for r in &regions {
+                        out.extend_from_slice(&r.to_user());
+                    }
+                    user.write(arg, &out)?;
+                }
+                Ok(0)
+            }
+            OTPLOCK | OTPERASE => {
+                if self.mode() != MTD_FILE_MODE_OTP_USER {
+                    return Err(FsError::InvalidData);
+                }
+                let mut oi = [0u8; OTP_INFO_SIZE];
+                user.read(arg, &mut oi)?;
+                let (start, length) = (rd_u32(&oi, 0) as u64, rd_u32(&oi, 4) as u64);
+                if cmd == OTPLOCK {
+                    mtd.lock_user_prot_reg(start, length)
+                } else {
+                    mtd.erase_user_prot_reg(start, length)
+                }
+                .map(|()| 0)
+                .map_err(fs_error)
+            }
             // Layout requests need `mtd->ooblayout`, which no driver
             // provides yet.
             _ => Err(FsError::OperationNotSupported),
