@@ -36,7 +36,7 @@ use alloc::vec::Vec;
 use narf_bus::{BusDevice, BusDeviceCap};
 use narf_capabilities::{Cap, Write};
 use narf_graphics::Framebuffer;
-use narf_io::{alloc_coherent, DmaBuffer};
+use narf_io::{DmaBuffer, DmaDevice};
 use narf_lib::id::DomainId;
 use narf_lib::sync::IrqSafeSpinLock;
 
@@ -253,6 +253,7 @@ fn programmed_scanout_mode(width: u32, height: u32) -> DisplayMode {
 
 #[doc(hidden)]
 pub struct VirtioGpuPci {
+    dma: DmaDevice,
     notify: VirtioRegion,
     notify_off_multiplier: u32,
     pub irq_vector: Option<u8>,
@@ -354,6 +355,7 @@ impl VirtioGpuPci {
         device: &BusDevice,
         cap: &Cap<BusDeviceCap, Write>,
     ) -> Result<Self, VirtioPciError> {
+        let dma = crate::pci::configure_dma(device)?;
         // SAFETY: bounded walk.
         let caps: VirtioCaps = unsafe { discover(device) }?;
         // SAFETY: caller-owned.
@@ -429,10 +431,10 @@ impl VirtioGpuPci {
         // Set up controlQ (queue 0) and cursorQ (queue 1).
         let (ctrl_q, ctrl_buf, ctrl_q_notify_off) =
             // SAFETY: identity-mapped MMIO.
-            unsafe { setup_queue(&common, 0, 16)? };
+            unsafe { setup_queue(&dma, &common, 0, 16)? };
         let (cursor_q, cursor_buf, _) =
             // SAFETY: same.
-            unsafe { setup_queue(&common, 1, 4)? };
+            unsafe { setup_queue(&dma, &common, 1, 4)? };
 
         // DRIVER_OK.
         // SAFETY: same.
@@ -449,10 +451,10 @@ impl VirtioGpuPci {
         // Buffers for the request/response pair. Mesa's opaque VirGL command
         // streams can span multiple pages; responses remain bounded to one
         // page (the largest enumerated capset currently fits in 1,408 bytes).
-        let req_buf = alloc_coherent(CONTROL_REQUEST_BYTES, DomainId::DRIVER_0)
+        let req_buf = narf_io::dma_alloc_coherent(&dma, CONTROL_REQUEST_BYTES, DomainId::DRIVER_0)
             .map_err(|_| VirtioPciError::BarMapFailed)?;
-        let resp_buf =
-            alloc_coherent(4096, DomainId::DRIVER_0).map_err(|_| VirtioPciError::BarMapFailed)?;
+        let resp_buf = narf_io::dma_alloc_coherent(&dma, 4096, DomainId::DRIVER_0)
+            .map_err(|_| VirtioPciError::BarMapFailed)?;
 
         // Best-effort MSI-X for the controlq (queue 0).
         // SAFETY: caller-asserted exclusive ownership.
@@ -480,7 +482,14 @@ impl VirtioGpuPci {
             _ => None,
         };
 
+        // Allocated once here and retained for the controller lifetime;
+        // this makes `/dev/fb0` aliases and the `&'static` accessor
+        // stable. Four MiB covers the normal QEMU GTK desktop mode.
+        let scanout_buf = narf_io::dma_alloc_coherent(&dma, MAX_SCANOUT_BYTES, DomainId::DRIVER_0)
+            .map_err(|_| VirtioPciError::BarMapFailed)?;
+
         let me = Self {
+            dma,
             notify,
             notify_off_multiplier,
             irq_vector,
@@ -495,11 +504,7 @@ impl VirtioGpuPci {
             _cursor_layout_buf: cursor_buf,
             req_buf,
             resp_buf,
-            // Allocated once here and retained for the controller lifetime;
-            // this makes `/dev/fb0` aliases and the `&'static` accessor
-            // stable. Four MiB covers the normal QEMU GTK desktop mode.
-            scanout_buf: alloc_coherent(MAX_SCANOUT_BYTES, DomainId::DRIVER_0)
-                .map_err(|_| VirtioPciError::BarMapFailed)?,
+            scanout_buf,
             ctrl_q_notify_off,
             mode: IrqSafeSpinLock::new(DisplayMode::default()),
             ready: AtomicBool::new(false),
@@ -892,9 +897,10 @@ impl VirtioGpuPci {
         }
         let mut pool = Vec::with_capacity(FENCE_SLOT_COUNT);
         for _ in 0..FENCE_SLOT_COUNT {
-            let req = alloc_coherent(CONTROL_REQUEST_BYTES, DomainId::DRIVER_0)
-                .map_err(|_| VirtioPciError::BarMapFailed)?;
-            let resp = alloc_coherent(FENCE_RESP_BYTES, DomainId::DRIVER_0)
+            let req =
+                narf_io::dma_alloc_coherent(&self.dma, CONTROL_REQUEST_BYTES, DomainId::DRIVER_0)
+                    .map_err(|_| VirtioPciError::BarMapFailed)?;
+            let resp = narf_io::dma_alloc_coherent(&self.dma, FENCE_RESP_BYTES, DomainId::DRIVER_0)
                 .map_err(|_| VirtioPciError::BarMapFailed)?;
             pool.push(FenceSlot {
                 req,
@@ -1050,7 +1056,7 @@ impl VirtioGpuPci {
         let data = if commands.is_empty() {
             None
         } else {
-            let buf = alloc_coherent(commands.len(), DomainId::DRIVER_0)
+            let buf = narf_io::dma_alloc_coherent(&self.dma, commands.len(), DomainId::DRIVER_0)
                 .map_err(|_| VirtioPciError::OutOfMemory)?;
             // SAFETY: `buf` is a fresh coherent kernel-mapped allocation of
             // exactly `commands.len()` bytes, owned here until it is parked
@@ -1918,6 +1924,7 @@ impl VirtioGpuPci {
 /// returning the queue, its layout backing buffer, and the
 /// notify-off slot.
 unsafe fn setup_queue(
+    dma: &DmaDevice,
     common: &VirtioRegion,
     idx: u16,
     default_depth: u16,
@@ -1937,7 +1944,8 @@ unsafe fn setup_queue(
     if qsize == 0 {
         qsize = 1;
     }
-    let buf = alloc_coherent(4096, DomainId::DRIVER_0).map_err(|_| VirtioPciError::BarMapFailed)?;
+    let buf = narf_io::dma_alloc_coherent(&dma, 4096, DomainId::DRIVER_0)
+        .map_err(|_| VirtioPciError::BarMapFailed)?;
     let layout =
         VirtqueueLayout::new(qsize, buf.dma_addr().raw()).ok_or(VirtioPciError::QueueTooSmall)?;
     // SAFETY: identity-mapped MMIO.
