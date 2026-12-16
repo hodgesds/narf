@@ -1,0 +1,96 @@
+# Booting NARF via Linux kexec (bzImage)
+
+NARF can be loaded straight from a running Linux host with `kexec` —
+no firmware reboot, disk untouched, and a reboot returns to Linux.
+This is the demo/installer path from issue #4008. Status: the
+`boot_params` parser and 64-bit entry shim (slices 1+2) and bzImage
+image emission (slice 1b) are in tree; the end-to-end guest-kexec
+validation (slice 6) has **not** run yet, so treat the first boot on
+any machine as a bring-up experiment, not a supported install path.
+
+## Build the image
+
+```sh
+cargo narf build bzimage \
+  --initrd=target/initrd.cpio \
+  --append="init=/usr/lib/systemd/systemd root=PARTLABEL=NARF_ROOT"
+# -> target/narf-bzImage, plus the exact kexec recipe and SHA256s
+cargo narf build bzimage --verify target/narf-bzImage   # re-check a file
+```
+
+`--prebuilt ELF` post-processes an existing canonical kernel ELF
+(KASLR/kallsyms tables patched, `.symtab` retained) instead of
+rebuilding. Emission flattens the ELF's `PT_LOAD` span behind a
+2560-byte setup area carrying the protocol 2.12 setup header at
+offset `0x1f1`, verifies the `bzimage_entry64` shim sits at payload
+offset `0x200` (where purgatory jumps), and round-trips the written
+file through the same header reader the kernel parser uses.
+
+## Load it from Linux
+
+```sh
+sha256sum -c narf.sha256        # verify what you downloaded, always
+sudo kexec -l /tmp/narf-bzImage --initrd=/tmp/initrd.cpio \
+  --append="init=/usr/lib/systemd/systemd root=PARTLABEL=NARF_ROOT"
+sync && sudo kexec -e
+```
+
+## Initrd and cmdline handling
+
+Neither is embedded in the bzImage file. The protocol carries both
+through the loader: `kexec --initrd=` and `--append=` fill
+`ramdisk_image`/`ramdisk_size`/`cmd_line_ptr` in the zero page, and
+the file's copies of those fields are zero. The header advertises
+`initrd_addr_max = 0x7fffffff` (the loader must place the initrd
+below 2 GiB) and `cmdline_size = 2048` (the kernel's cmdline buffer,
+including the terminating NUL).
+
+- **Initrd** must be an **uncompressed CPIO newc** archive — that is
+  what the kernel's initramfs parser reads. A gzip/zstd initrd that
+  Linux would accept is rejected by `cargo narf build bzimage
+  --initrd=` at packaging time; unpack it first.
+- **Cmdline**: `--append=` is transport only. The string is stored
+  verbatim (`/proc/cmdline` echoes it for userspace), but the kernel
+  honors only its own recognized parameter set (`init=`, `root=`,
+  `quiet`/`debug`/`loglevel=`, …). Linux parameters NARF does not
+  implement (`console=`, `rootwait`, `iommu=`, …) are ignored and
+  counted, never silently honored and never fatal; `systemd.*` is
+  userspace's, read by PID 1 from `/proc/cmdline`. Tokens after `--`
+  are init argv.
+
+## Honest limits
+
+- **Not relocatable.** `relocatable_kernel = 0`,
+  `pref_address = code32_start` = the 256 MiB link base, 2 MiB
+  alignment. The stub runs the image at its link address or a 2 MiB
+  multiple above it, never below, so the header does not claim
+  otherwise: the range `[256 MiB, 256 MiB + init_size)` must be free
+  RAM on the host or `kexec -l` fails visibly. Teaching the stub
+  negative deltas is a later slice; only then does the byte become 1.
+- **Unsigned.** With Secure Boot on, Linux lockdown restricts kexec
+  to signed images and this image has no signature yet (slice 5).
+  The demo path is Secure-Boot-off machines first. Never run a
+  downloaded image under `sudo` without verifying its hash/signature
+  first.
+- **No EFI runtime services.** `xloadflags` claims only the 64-bit
+  entry — no EFI handover. ACPI comes from `acpi_rsdp_addr` (EBDA
+  scan fallback); efivars writes refuse honestly until the
+  `SETUP_EFI` setup-data slice lands.
+- **`.bss` rides in the file.** Linux zeroes `.bss` in its
+  decompressor; NARF has none and the stub does not clear it, while
+  kexec copies exactly `syssize` paragraphs — so the payload carries
+  the zero tail. The file is larger than a Linux bzImage of the same
+  kernel; trimming waits on a stub that clears `.bss` itself.
+- **No BIOS boot.** There is no real-mode setup code behind the
+  header; it exists for kexec loaders (`kexec-tools`,
+  `kexec_file_load`) to parse. GRUB/Limine/UEFI paths are unchanged.
+- **x86_64 only.** aarch64 kexec (Image header + DTB) is a later
+  slice; aarch64 already has a DTB handoff.
+
+## Remainder (#4008)
+
+AP bringup verification, device-state tolerance after Linux
+quiesce (GPU/wifi/NVMe reset-first, IOMMU state), Secure Boot
+signing, QEMU guest-kexec then real-hardware validation, and the
+curl installer script. Reverse kexec (NARF → Linux) and kdump are
+separate issues when those land.

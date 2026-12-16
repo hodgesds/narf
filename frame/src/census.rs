@@ -650,6 +650,7 @@ const BASELINE_X86_64: [&[&str]; 8] = [
         "usb-r8152",
         "usb-ax88179",
         "usb-lan95xx",
+        #[cfg(not(feature = "btusb-no-builtin"))]
         "usb-btusb",
         "video-devfs",
         "intel-ipu3-pci",
@@ -731,6 +732,7 @@ const BASELINE_X86_64: [&[&str]; 8] = [
         "hda-pci",
         "acp6-pci",
         "acp63-sdw-pci",
+        #[cfg(not(feature = "btintel-pcie-no-builtin"))]
         "btintel-pcie",
         "devfreq",
         "lps0",
@@ -894,6 +896,7 @@ const BASELINE_X86_64: [&[&str]; 8] = [
         "root-mount-settled",
         "firmware-scan-rootfs",
         "amdgpu-phoenix-display",
+        #[cfg(not(feature = "btintel-pcie-no-builtin"))]
         "btintel-pcie-firmware",
         "bluetooth-bringup",
         "rtl8127-phy-firmware",
@@ -1043,7 +1046,7 @@ const STORAGE_GROUP_NAMES: &[&str] = &[
 // check) but cannot map an unknown stem to a manifest name, so it
 // excuses one unknown loaded name per unknown `modules_load`
 // entry. The exclusion smoke ignores unknown stems entirely. A
-// `--module-crate` entry for one of the twenty drivers below in a
+// `--module-crate` entry for one of the twenty-two drivers below in a
 // build where that driver is ALSO built in (no `*-module-only`
 // hatch) trips the exclusion smoke: built-in + `.ko` for the same
 // driver is only sound with the hatch, which suppresses the
@@ -1052,7 +1055,7 @@ const STORAGE_GROUP_NAMES: &[&str] = &[
 /// One config `"m"` driver as the census can observe it.
 struct ModuleDriver {
     /// Config group (`"net"` / `"storage"` / `"platform"` /
-    /// `"serial"`), for the group-granular assertion.
+    /// `"serial"` / `"bluetooth"`), for the group-granular assertion.
     group: &'static str,
     /// Guest `.ko` stem: the cargo package with `-` → `_`
     /// (`composition::module_guest_path`), e.g.
@@ -1060,8 +1063,8 @@ struct ModuleDriver {
     /// `lib/modules/narf_drivers_net_e1000.ko`.
     stem: &'static str,
     /// `Module::name()`: the crate's `narf_driver! { name: ... }`
-    /// manifest name — equal to the config key for the net/storage
-    /// rows; the bcm2835 leaf rows use the hyphenated form.
+    /// manifest name — equal to the config key for the net/storage/
+    /// bluetooth rows; the bcm2835 leaf rows use the hyphenated form.
     module_name: &'static str,
     /// Built-in initcall names the driver registers when linked
     /// (`narf_init::registered_names`), from the facade register
@@ -1072,9 +1075,9 @@ struct ModuleDriver {
     builtin_names: &'static [&'static str],
 }
 
-/// Twenty census rows for valid `"m"` keys (net, storage,
-/// platform, serial; accel, the lane-H platform keys, the
-/// storage `ahci`/`rtsx`/`sdhci` keys and the wireless keys
+/// Twenty-two census rows for valid `"m"` keys (net, storage,
+/// platform, serial, bluetooth; accel, the lane-H platform keys,
+/// the storage `ahci`/`rtsx`/`sdhci` keys and the wireless keys
 /// have no row yet)
 /// (translator authority:
 /// `configs::MODULE_CRATES` in `build/cargo-narf/src/dev/configs.rs`),
@@ -1084,12 +1087,12 @@ struct ModuleDriver {
 /// name (`atheros`, `e1000`, `forcedeth`, `i40e`, `igb`, `igc`,
 /// `ixgbe`, `mlx4`, `mlx5`, `aqc1xx`, `realtek`, `rtl8139`, `tg3`, `vmxnet3`,
 /// `nvme`, `genet`, `bcm2835-aux-clk`, `bcm2835-pwm`,
-/// `bcm2835-i2s`, `bcm2835-aux-uart`);
+/// `bcm2835-i2s`, `bcm2835-aux-uart`, `btintel_pcie`, `btusb`);
 /// built-in names grounded in the facade register sites and the
 /// `*_GROUP_NAMES` tables above. A key gains a row here when
 /// it gains a row in `MODULE_CRATES` — never ahead of it; the
 /// accel, lane-H platform, storage `ahci`/`rtsx`/`sdhci` and
-/// wireless rows are the known lag (20 rows of 34 valid `"m"`
+/// wireless rows are the known lag (22 rows of 36 valid `"m"`
 /// keys).
 const MODULE_DRIVERS: &[ModuleDriver] = &[
     ModuleDriver {
@@ -1222,6 +1225,18 @@ const MODULE_DRIVERS: &[ModuleDriver] = &[
         stem: "narf_drivers_serial_bcm2835_aux_uart",
         module_name: "bcm2835-aux-uart",
         builtin_names: &["serial-bcm2835-aux-uart"],
+    },
+    ModuleDriver {
+        group: "bluetooth",
+        stem: "narf_drivers_bluetooth_btintel_pcie",
+        module_name: "btintel_pcie",
+        builtin_names: &["btintel-pcie", "btintel-pcie-firmware"],
+    },
+    ModuleDriver {
+        group: "bluetooth",
+        stem: "narf_drivers_bluetooth_btusb",
+        module_name: "btusb",
+        builtin_names: &["usb-btusb"],
     },
 ];
 

@@ -82,6 +82,21 @@ pub const KVM_CREATE_VCPU: u32 = io(0x41);
 pub const KVM_SET_USER_MEMORY_REGION: u32 = iow(0x46, KVM_USERSPACE_MEMORY_REGION_SIZE as u32);
 pub const KVM_CREATE_IRQCHIP: u32 = io(0x60);
 pub const KVM_IRQ_LINE: u32 = iow(0x61, 8);
+// In-kernel irqchip/PIT state ioctls. Named so dispatch can
+// answer them explicitly (ENXIO: no in-kernel irqchip exists
+// in the userspace-irqchip model) instead of the generic
+// unknown-ioctl EINVAL. Sizes probe-verified against the
+// system UAPI headers (kvm_irqchip 520, kvm_pit_state 72,
+// kvm_pit_config 64, kvm_pit_state2 112, 2026-12-16).
+pub const KVM_GET_IRQCHIP: u32 = iowr(0x62, 520);
+pub const KVM_SET_IRQCHIP: u32 = ior(0x63, 520);
+pub const KVM_CREATE_PIT: u32 = io(0x64);
+pub const KVM_GET_PIT: u32 = iowr(0x65, 72);
+pub const KVM_SET_PIT: u32 = ior(0x66, 72);
+pub const KVM_REINJECT_CONTROL: u32 = io(0x71);
+pub const KVM_CREATE_PIT2: u32 = iow(0x77, 64);
+pub const KVM_GET_PIT2: u32 = ior(0x9f, 112);
+pub const KVM_SET_PIT2: u32 = iow(0xa0, 112);
 pub const KVM_SET_GSI_ROUTING: u32 = iow(0x6a, 8);
 pub const KVM_IRQFD: u32 = iow(0x76, 32);
 pub const KVM_IOEVENTFD: u32 = iow(0x79, 64);
@@ -107,6 +122,10 @@ pub const KVM_GET_CPUID2: u32 = iowr(0x91, 8);
 pub const KVM_GET_MP_STATE: u32 = ior(0x98, 4);
 pub const KVM_SET_MP_STATE: u32 = iow(0x99, 4);
 pub const KVM_NMI: u32 = io(0x9a);
+// kvm_lapic_state is 1024 bytes; ENXIO in dispatch (no
+// in-kernel LAPIC to read or write — see VM ioctls above).
+pub const KVM_GET_LAPIC: u32 = ior(0x8e, 1024);
+pub const KVM_SET_LAPIC: u32 = iow(0x8f, 1024);
 // Note the nr-byte overlap with the VM-fd TSC ioctls above:
 // KVM_SET_DEBUGREGS is _IOW(0xa2, 128) on a vCPU fd while
 // KVM_SET_TSC_KHZ is _IO(0xa2) — distinct encodings, as in
@@ -165,6 +184,11 @@ pub const KVM_IOEVENTFD_FLAG_PIO: u32 = 1 << 1;
 pub const KVM_IOEVENTFD_FLAG_DEASSIGN: u32 = 1 << 2;
 pub const KVM_IOEVENTFD_FLAG_VIRTIO_CCW_NOTIFY: u32 = 1 << 3;
 pub const KVM_IOEVENTFD_FLAG_FAST_MMIO: u32 = 1 << 4;
+
+/// `kvm_msi.flags`: the only defined bit. `devid` names the
+/// originating device for interrupt-remapping lookups; with
+/// no remapping unit modelled it does not change delivery.
+pub const KVM_MSI_VALID_DEVID: u32 = 1 << 0;
 
 // GSI routing entry types.
 pub const KVM_IRQ_ROUTING_IRQCHIP: u32 = 1;
@@ -466,6 +490,17 @@ const _: () = {
     assert!(KVM_SET_TSC_KHZ == 0xAEA2);
     assert!(KVM_GET_TSC_KHZ == 0xAEA3);
     assert!(KVM_SIGNAL_MSI == 0x4020_AEA5);
+    assert!(KVM_GET_IRQCHIP == 0xC208_AE62);
+    assert!(KVM_SET_IRQCHIP == 0x8208_AE63);
+    assert!(KVM_CREATE_PIT == 0xAE64);
+    assert!(KVM_GET_PIT == 0xC048_AE65);
+    assert!(KVM_SET_PIT == 0x8048_AE66);
+    assert!(KVM_REINJECT_CONTROL == 0xAE71);
+    assert!(KVM_CREATE_PIT2 == 0x4040_AE77);
+    assert!(KVM_GET_PIT2 == 0x8070_AE9F);
+    assert!(KVM_SET_PIT2 == 0x4070_AEA0);
+    assert!(KVM_GET_LAPIC == 0x8400_AE8E);
+    assert!(KVM_SET_LAPIC == 0x4400_AE8F);
     assert!(KVM_RUN == 0xAE80);
     assert!(KVM_GET_REGS == 0x8090_AE81);
     assert!(KVM_SET_REGS == 0x4090_AE82);
@@ -497,6 +532,7 @@ pub enum Errno {
     Eperm = 1,
     Eintr = 4,
     Eio = 5,
+    Enxio = 6,
     E2big = 7,
     Enomem = 12,
     Eacces = 13,

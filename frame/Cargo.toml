@@ -134,6 +134,12 @@ bcm2835-aux-clk-no-builtin = ["narf-drivers-platform/bcm2835-aux-clk-module-only
 bcm2835-pwm-no-builtin = ["narf-drivers-platform/bcm2835-pwm-module-only"]
 bcm2835-i2s-no-builtin = ["narf-drivers-platform/bcm2835-i2s-module-only"]
 bcm2835-aux-uart-no-builtin = ["narf-drivers-serial/bcm2835-aux-uart-module-only"]
+# Bluetooth controller selection ([drivers.bluetooth] in configs/*.toml):
+# "n"/"m" suppress the linked built-in's registration via each crate's
+# module-only feature, so a loaded btintel_pcie.ko / btusb.ko (or no
+# controller at all) owns the match. The narf-bluetooth host stack stays in.
+btintel-pcie-no-builtin = ["narf-drivers-bluetooth-btintel-pcie/module-only"]
+btusb-no-builtin = ["narf-drivers-bluetooth-btusb/module-only"]
 # Native userspace ring ABI. Kernel IPC remains available independently.
 # Off by default; enable with `cargo narf build build --features native-ring`.
 native-ring = ["narf-userspace/native-ring"]

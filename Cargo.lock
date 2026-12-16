@@ -970,6 +970,7 @@ dependencies = [
 name = "narf-boot"
 version = "7.0.0"
 dependencies = [
+ "narf-boot-protocol",
  "narf-efi",
  "narf-firmware-fdt",
  "narf-kernel-test",
@@ -1177,6 +1178,10 @@ dependencies = [
  "narf-lib",
  "narf-memory",
 ]
+
+[[package]]
+name = "narf-criu-image"
+version = "7.0.0"
 
 [[package]]
 name = "narf-crypto"

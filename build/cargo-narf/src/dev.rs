@@ -16,6 +16,7 @@
 // `cargo narf test host-test`                      — fast host unit-test gate
 // `cargo narf build image --arch=<arch>`           — bootable UEFI media
 // `cargo narf build grub-image --arch=x86_64`      — GRUB bundle (direct BIOS + UEFI shim)
+// `cargo narf build bzimage`                        — kexec-loadable bzImage (x86_64)
 
 use std::ffi::OsString;
 use std::io::{BufRead, BufReader, Read, Write};
@@ -39,6 +40,7 @@ mod btrfs_crash;
 mod btrfs_cycles;
 mod btrfs_host;
 mod btrfs_interop;
+mod bzimage_image;
 /// `cachyos-gate`: the pre-hardware validation matrix for the installed
 /// CachyOS root (docs/BOOTING_ON_CACHYOS.md, "Pre-hardware validation gate").
 mod cachyos_gate;
@@ -140,6 +142,11 @@ pub(crate) enum BuildCmd {
     AttachModuleSignature(AttachModuleSignatureArgs),
     /// Build a self-contained x86_64 EFI image; optionally run it through OVMF.
     EfiImage(efi_image::Args),
+    /// Emit a kexec-loadable bzImage (x86_64) from the kernel ELF:
+    /// setup header + flattened payload, initrd/cmdline supplied by
+    /// the host loader at `kexec -l` time, never embedded.
+    #[command(name = "bzimage")]
+    BzImage(bzimage_image::Args),
     /// Produce a bootable image.
     Image(BuildArgs),
     /// Produce a GRUB bundle. BIOS boots the generated Multiboot2 ELF
@@ -308,6 +315,7 @@ fn to_flat(cmd: TopCommand) -> Cmd {
             BuildCmd::BuildModule(a) => Cmd::BuildModule(a),
             BuildCmd::AttachModuleSignature(a) => Cmd::AttachModuleSignature(a),
             BuildCmd::EfiImage(a) => Cmd::EfiImage(a),
+            BuildCmd::BzImage(a) => Cmd::BzImage(a),
             BuildCmd::Image(a) => Cmd::Image(a),
             BuildCmd::GrubImage(a) => Cmd::GrubImage(a),
             BuildCmd::IsoBoot(a) => Cmd::IsoBoot(a),
@@ -456,6 +464,8 @@ enum Cmd {
     Build(BuildArgs),
     /// Build a self-contained x86_64 EFI image; optionally run it through OVMF.
     EfiImage(efi_image::Args),
+    /// Emit a kexec-loadable bzImage (x86_64) from the kernel ELF.
+    BzImage(bzimage_image::Args),
     /// Cross-compile and boot under QEMU.
     Run(BuildArgs),
     /// Cross-compile and run kernel tests under QEMU.
@@ -6194,14 +6204,14 @@ mod narf_versions_tests {
         // Golden value recomputed for this tree: main's table
         // (incl. the LED trigger-attribute, uvcvideo, fs/input/
         // snd, usb4, usb-netif, GPU, VMD child-bus, ACPI
-        // fixed-event and fs-geometry exports) plus this PR's
-        // DT/clock/PWM/serial leaf-framework exports. The hash
-        // folds the whole `kernel_abi!` table, so any export
+        // fixed-event, fs-geometry and LED multicolor exports) plus
+        // this PR's DT/clock/PWM/serial leaf-framework exports. The
+        // hash folds the whole `kernel_abi!` table, so any export
         // add/remove/signature change moves it — update this in
         // the same PR as the KABI change.
         assert_eq!(
             kernel_abi_hash_from_source(&workspace_root()).unwrap(),
-            0x572a_3ae8
+            0x1022_e1c0
         );
     }
 
@@ -6317,6 +6327,13 @@ fn kernel_rustflags(root: &Path, arch: Arch, board: Board) -> Vec<String> {
         "relocation-model=static",
         "-C",
         "link-arg=--emit-relocs",
+        // Compiler frame accounting for the stack-frame budget gate
+        // (dev/frame_budget.rs): LLVM records every function's frame
+        // size in a non-alloc .stack_sizes section. Both arches, so
+        // the gate is not x86_64-only like the prologue scan it
+        // replaced.
+        "-Z",
+        "emit-stack-sizes",
     ]
     .into_iter()
     .map(str::to_string)
@@ -6569,6 +6586,8 @@ mod board_profile_tests {
 fn config_module_manifest(selection: &configs::ModuleSelection, root: &Path) -> Result<PathBuf> {
     let relative = match (selection.group, selection.key) {
         ("accel", "intel_npu") => "accel/Cargo.toml".to_string(),
+        ("bluetooth", "btintel_pcie") => "drivers/bluetooth/btintel-pcie/Cargo.toml".to_string(),
+        ("bluetooth", "btusb") => "drivers/bluetooth/btusb/Cargo.toml".to_string(),
         ("net", key) => format!("drivers/net/{key}/Cargo.toml"),
         ("storage", "nvme") => "drivers/nvme/Cargo.toml".to_string(),
         ("storage", key) => format!("drivers/storage/{key}/Cargo.toml"),
@@ -6637,6 +6656,13 @@ fn composition_plan(args: &BuildArgs, root: &Path) -> Result<composition::Plan> 
     )?;
     if args.arch != Arch::X86_64 && plan.modules().any(|module| module.package == "narf-accel") {
         bail!("the loadable Intel NPU driver requires --arch x86_64");
+    }
+    if args.arch != Arch::X86_64
+        && plan
+            .modules()
+            .any(|module| module.package == "narf-drivers-bluetooth-btintel-pcie")
+    {
+        bail!("the loadable btintel_pcie driver requires --arch x86_64");
     }
     Ok(plan)
 }
@@ -6759,6 +6785,10 @@ mod config_module_tests {
                 ("platform", key) => format!("drivers/platform/{key}/Cargo.toml"),
                 ("serial", key) => format!("drivers/serial/{key}/Cargo.toml"),
                 ("wireless", key) => format!("drivers/wireless/{key}/Cargo.toml"),
+                ("bluetooth", "btintel_pcie") => {
+                    "drivers/bluetooth/btintel-pcie/Cargo.toml".to_string()
+                }
+                ("bluetooth", "btusb") => "drivers/bluetooth/btusb/Cargo.toml".to_string(),
                 _ => unreachable!("unmapped MODULE_CRATES entry"),
             });
             assert_eq!(manifest, expected, "key {key:?} maps to its crate manifest");
@@ -7082,10 +7112,17 @@ fn cargo_build(args: &BuildArgs, root: &Path) -> Result<PathBuf> {
                 }
             }
             // Stack-frame budget on the image the merge gates test: every
-            // function's frame within 8 KiB unless listed, and the list only
-            // shrinks (frame_budget.rs).
-            if matches!(args.arch, Arch::X86_64) && features.contains("kernel-test") {
-                frame_budget::check(&elf, &root.join("build/frame-budget.txt"))?;
+            // function's compiler-reported frame within 8 KiB unless
+            // allowlisted with a reason, and the list only shrinks
+            // (frame_budget.rs). Enforced on x86_64, whose allowlist
+            // census exists; aarch64 reports until its census is taken
+            // and the list extended, then flips to enforce.
+            if features.contains("kernel-test") {
+                frame_budget::check(
+                    &elf,
+                    &root.join("build/frame-budget.txt"),
+                    matches!(args.arch, Arch::X86_64),
+                )?;
             }
         }
     }
@@ -18612,6 +18649,7 @@ fn run_flat(cmd: Cmd) -> Result<()> {
             Ok(())
         }
         Cmd::EfiImage(args) => efi_image::run(&args),
+        Cmd::BzImage(args) => bzimage_image::run(&args),
         Cmd::BuildModule(args) => {
             if !ci_build_module_selected(
                 &args.package,

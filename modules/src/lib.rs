@@ -47,6 +47,7 @@ pub mod compression;
 mod device_pm;
 pub mod domain;
 pub mod elf;
+pub mod fault_guard;
 pub mod got;
 pub mod kabi;
 mod kabi_accel;
@@ -197,6 +198,8 @@ fn autoload_initramfs_modules() -> narf_init::InitResult {
 /// its separately compiled probe callback. The bus stores only the opaque
 /// module id and delegates placement policy back here.
 fn call_in_module_context(owner: u64, call: impl FnOnce() -> i32) -> i32 {
+    use core::fmt::Write as _;
+
     if owner == symbols::KERNEL_MODULE_ID.0 {
         return call();
     }
@@ -215,9 +218,34 @@ fn call_in_module_context(owner: u64, call: impl FnOnce() -> i32) -> i32 {
     drop(state);
     let previous_owner = symbols::swap_execution_context(module.id);
     let scope = domain::enter(module.domain);
-    let rc = call();
+    // Fault-contained entry (#4011 S2): a domain-enforcement fault
+    // inside the module image abandons the callback's frames and
+    // lands here instead of panicking. The scope exit below restores
+    // PKRS/CR3 exactly as on the normal path.
+    let outcome = fault_guard::run_module_code(&module, call);
     domain::exit(scope);
     symbols::swap_execution_context(previous_owner);
+    let rc = match outcome {
+        Ok(rc) => rc,
+        Err(fault) => {
+            // Quarantine before dropping the pin: the gate admits only
+            // Live, so no new callback can enter while in-flight ones
+            // on other CPUs finish. The image and registrations are
+            // deliberately leaked until reboot — the abandoned frames
+            // may have held locks, and running exit or retire sweeps
+            // against that state is how containment becomes corruption.
+            if fault_guard::quarantine(&module) {
+                let _ = writeln!(
+                    narf_console::Writer,
+                    "  modules: {} quarantined after domain fault at {:#x} (rip {:#x})",
+                    module.name(),
+                    fault.addr,
+                    fault.rip
+                );
+            }
+            -5 // -EIO: the callback faulted against its domain fence.
+        }
+    };
     module.refcount.put();
     rc
 }
@@ -490,6 +518,12 @@ pub fn register_initcalls() {
     use narf_init::{InitResult, Stage};
 
     narf_init::register(Stage::Subsys, "modules-abi", || {
+        // #4011 S5 slice 1: `frame_confinement` reclaims key 15
+        // (SCRATCH) as FRAME_TCB; undeclared modules then refuse to
+        // load instead of sharing the TCB key. Off by default until
+        // the docs/FRAME_CONFINEMENT.md perf gate passes on PKS
+        // hardware. Set before any module can resolve a domain.
+        domain::set_frame_confinement(narf_boot::args().has_flag("frame_confinement"));
         domain::install_standard_domains();
         install_bus_call_gate();
         install_module_mount_pin_hooks();

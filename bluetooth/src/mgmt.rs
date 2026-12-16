@@ -85,6 +85,7 @@ const OP_START_DISCOVERY: u16 = 0x0023;
 const OP_STOP_DISCOVERY: u16 = 0x0024;
 const OP_BLOCK_DEVICE: u16 = 0x0026;
 const OP_UNBLOCK_DEVICE: u16 = 0x0027;
+const OP_SET_DEVICE_ID: u16 = 0x0028;
 const OP_SET_ADVERTISING: u16 = 0x0029;
 const OP_SET_BREDR: u16 = 0x002a;
 const OP_SET_STATIC_ADDRESS: u16 = 0x002b;
@@ -94,7 +95,9 @@ const OP_SET_PRIVACY: u16 = 0x002f;
 const OP_LOAD_IRKS: u16 = 0x0030;
 const OP_ADD_DEVICE: u16 = 0x0033;
 const OP_REMOVE_DEVICE: u16 = 0x0034;
+const OP_GET_CONN_INFO: u16 = 0x0031;
 const OP_LOAD_CONN_PARAM: u16 = 0x0035;
+const OP_SET_WIDEBAND_SPEECH: u16 = 0x0047;
 
 // Events (mgmt.h MGMT_EV_*).
 const EV_CMD_COMPLETE: u16 = 0x0001;
@@ -166,6 +169,7 @@ const SETTING_ADVERTISING: u32 = 1 << 10;
 const SETTING_SECURE_CONN: u32 = 1 << 11;
 const SETTING_PRIVACY: u32 = 1 << 13;
 const SETTING_STATIC_ADDRESS: u32 = 1 << 15;
+const SETTING_WIDEBAND_SPEECH: u32 = 1 << 17;
 
 /// Per-controller current settings bitmap, keyed by HCI index. A controller
 /// comes up configured (BR/EDR + LE capable) but not powered, matching how
@@ -183,8 +187,10 @@ static DISCOVERING: IrqSafeSpinLock<BTreeMap<u16, u8>> = IrqSafeSpinLock::new(BT
 /// UNBLOCK_DEVICE 0x0027): `[address_type, bd_addr]` keys, the
 /// same peer key shape as [`PENDING_PAIR`]. Linux keeps this as
 /// the hdev blocked list and refuses connections from it; the
-/// LE auto-connect engine skips blocked peers, and enforcement in
-/// the remaining connect paths is the follow-on (tracker #3748).
+/// Enforcement: the LE auto-connect engine skips blocked peers,
+/// PAIR_DEVICE refuses them, BLOCK_DEVICE drops a live link to
+/// the peer, and the pump disconnects a blocked peer whose link
+/// completes anyway (inbound or paged).
 static BLOCKED: IrqSafeSpinLock<BTreeMap<u16, BTreeSet<[u8; 7]>>> =
     IrqSafeSpinLock::new(BTreeMap::new());
 
@@ -196,6 +202,20 @@ pub(crate) fn is_blocked(index: u16, peer: &[u8; 7]) -> bool {
         .lock()
         .get(&index)
         .is_some_and(|set| set.contains(peer))
+}
+
+/// Device ID recorded by SET_DEVICE_ID (0x0028), keyed by HCI
+/// index: `(source, vendor, product, version)`. Linux puts this
+/// in the BR/EDR EIR; NARF does not emit EIR yet, so the value is
+/// stored (and survives power/SSP toggles, per mgmt(7)) for the
+/// EIR writer, not advertised today — disclosed, not faked.
+static DEVICE_ID: IrqSafeSpinLock<BTreeMap<u16, [u16; 4]>> = IrqSafeSpinLock::new(BTreeMap::new());
+
+/// Whether wideband speech (mSBC eSCO) is enabled on `index`
+/// (SET_WIDEBAND_SPEECH 0x0047). The SCO setup path consults
+/// this before accepting a transparent-air-coding voice setting.
+pub(crate) fn wideband_speech(index: u16) -> bool {
+    current_settings(index) & SETTING_WIDEBAND_SPEECH != 0
 }
 
 /// LE scan parameters recorded by SET_SCAN_PARAMS, keyed by HCI
@@ -389,6 +409,7 @@ pub fn __test_reset() {
     SETTINGS.lock().clear();
     DISCOVERING.lock().clear();
     BLOCKED.lock().clear();
+    DEVICE_ID.lock().clear();
     SCAN_PARAMS.lock().clear();
     PENDING_PAIR.lock().clear();
     PENDING_PAIR_BREDR.lock().clear();
@@ -1114,6 +1135,14 @@ fn pair_device(index: u16, params: &[u8]) -> Vec<u8> {
     if current_settings(index) & SETTING_POWERED == 0 {
         return cmd_status(index, OP_PAIR_DEVICE, STATUS_NOT_POWERED);
     }
+    // BLOCK_DEVICE enforcement: Linux refuses pairing with a
+    // blocked peer (hci_bdaddr_is_blocked in pair_device).
+    let mut blocked_key = [0u8; 7];
+    blocked_key[0] = addr_type;
+    blocked_key[1..7].copy_from_slice(&params[..6]);
+    if is_blocked(index, &blocked_key) {
+        return cmd_status(index, OP_PAIR_DEVICE, STATUS_REJECTED);
+    }
     if addr_type == ADDR_BREDR {
         return pair_device_bredr(index, params, io_cap);
     }
@@ -1693,7 +1722,8 @@ const SUPPORTED_SETTINGS: u32 = SETTING_POWERED
     | SETTING_ADVERTISING
     | SETTING_SECURE_CONN
     | SETTING_PRIVACY
-    | SETTING_STATIC_ADDRESS;
+    | SETTING_STATIC_ADDRESS
+    | SETTING_WIDEBAND_SPEECH;
 
 fn read_info_rp(info: &controller::ControllerInfo, current: u32) -> Vec<u8> {
     let mut d = Vec::with_capacity(
@@ -2826,6 +2856,73 @@ pub fn passkey_notify(index: usize, peer: [u8; 7], passkey: u32) {
     narf_filesystem::bluetooth::publish_mgmt_event(&frame(EV_PASSKEY_NOTIFY, index as u16, &data));
 }
 
+/// SET_DEVICE_ID (0x0028): `source, vendor, product, version`
+/// (2 bytes LE each). Source 0 disables, 1 = Bluetooth SIG,
+/// 2 = USB-IF; anything else is INVALID_PARAMS (mgmt(7)).
+/// No return parameters. Stored for the EIR writer (see
+/// [`DEVICE_ID`]); usable while unpowered.
+fn set_device_id(index: u16, params: &[u8]) -> Vec<u8> {
+    if (index as usize) >= controller::controller_count() {
+        return cmd_status(index, OP_SET_DEVICE_ID, STATUS_INVALID_INDEX);
+    }
+    if params.len() < 8 {
+        return cmd_status(index, OP_SET_DEVICE_ID, STATUS_INVALID_PARAMS);
+    }
+    let mut id = [0u16; 4];
+    for (i, v) in id.iter_mut().enumerate() {
+        *v = u16::from_le_bytes([params[2 * i], params[2 * i + 1]]);
+    }
+    if id[0] > 2 {
+        return cmd_status(index, OP_SET_DEVICE_ID, STATUS_INVALID_PARAMS);
+    }
+    if id[0] == 0 {
+        DEVICE_ID.lock().remove(&index);
+    } else {
+        DEVICE_ID.lock().insert(index, id);
+    }
+    cmd_complete(index, OP_SET_DEVICE_ID, STATUS_SUCCESS, &[])
+}
+
+/// GET_CONN_INFO (0x0031): `mgmt_addr_info` in, the same plus
+/// `rssi, tx_power, max_tx_power` (i8 each) out. NARF does not
+/// issue HCI Read RSSI / Read Transmit Power yet, so all three
+/// report 127 — the mgmt(7) value for unknown — rather than a
+/// fabricated measurement. A peer with no live link is
+/// NOT_CONNECTED (reply still echoes the address, per mgmt(7)).
+fn get_conn_info(index: u16, params: &[u8]) -> Vec<u8> {
+    if (index as usize) >= controller::controller_count() {
+        return cmd_status(index, OP_GET_CONN_INFO, STATUS_INVALID_INDEX);
+    }
+    if params.len() < 7 || params[6] > ADDR_LE_RANDOM {
+        return cmd_status(index, OP_GET_CONN_INFO, STATUS_INVALID_PARAMS);
+    }
+    if current_settings(index) & SETTING_POWERED == 0 {
+        return cmd_status(index, OP_GET_CONN_INFO, STATUS_NOT_POWERED);
+    }
+    let mut reply = Vec::with_capacity(10);
+    reply.extend_from_slice(&params[..7]);
+    reply.extend_from_slice(&[127, 127, 127]);
+    let connected = crate::pump::connections(index as usize).is_some_and(|conns| {
+        conns.iter().any(|c| {
+            let ty = if c.le {
+                if c.peer_addr[0] == 0 {
+                    ADDR_LE_PUBLIC
+                } else {
+                    ADDR_LE_RANDOM
+                }
+            } else {
+                ADDR_BREDR
+            };
+            ty == params[6] && c.peer_addr[1..7] == params[..6]
+        })
+    });
+    if connected {
+        cmd_complete(index, OP_GET_CONN_INFO, STATUS_SUCCESS, &reply)
+    } else {
+        cmd_complete(index, OP_GET_CONN_INFO, STATUS_NOT_CONNECTED, &reply)
+    }
+}
+
 /// BLOCK_DEVICE (0x0026) / UNBLOCK_DEVICE (0x0027): params are
 /// one `mgmt_addr_info` (bdaddr 6 + address type 1); the reply
 /// echoes it (`mgmt_rp_block_device`). An all-zero address or an
@@ -2852,6 +2949,30 @@ fn block_device(index: u16, opcode: u16, params: &[u8], block: bool) -> Vec<u8> 
             blocked.entry(index).or_default().insert(peer);
         } else if let Some(set) = blocked.get_mut(&index) {
             set.remove(&peer);
+        }
+    }
+    if block {
+        // Linux mgmt_block_device drops any live link to the peer
+        // it just blocked; a blocked peer must not stay connected
+        // merely because it connected first. Best-effort: the
+        // block itself already succeeded.
+        if let Some(conns) = crate::pump::connections(index as usize) {
+            for c in conns {
+                let mut key = [0u8; 7];
+                key[0] = if c.le {
+                    if c.peer_addr[0] == 0 {
+                        ADDR_LE_PUBLIC
+                    } else {
+                        ADDR_LE_RANDOM
+                    }
+                } else {
+                    ADDR_BREDR
+                };
+                key[1..7].copy_from_slice(&c.peer_addr[1..7]);
+                if key == peer {
+                    let _ = crate::pump::disconnect(index as usize, c.handle);
+                }
+            }
         }
     }
     cmd_complete(index, opcode, STATUS_SUCCESS, &params[..7])
@@ -3087,6 +3208,7 @@ pub fn handle(command: &[u8]) -> Vec<Vec<u8>> {
                 OP_STOP_DISCOVERY,
                 OP_BLOCK_DEVICE,
                 OP_UNBLOCK_DEVICE,
+                OP_SET_DEVICE_ID,
                 OP_SET_ADVERTISING,
                 OP_SET_BREDR,
                 OP_SET_STATIC_ADDRESS,
@@ -3096,7 +3218,9 @@ pub fn handle(command: &[u8]) -> Vec<Vec<u8>> {
                 OP_LOAD_IRKS,
                 OP_ADD_DEVICE,
                 OP_REMOVE_DEVICE,
+                OP_GET_CONN_INFO,
                 OP_LOAD_CONN_PARAM,
+                OP_SET_WIDEBAND_SPEECH,
             ];
             let events = [
                 EV_CMD_COMPLETE,
@@ -3210,6 +3334,21 @@ pub fn handle(command: &[u8]) -> Vec<Vec<u8>> {
         OP_START_DISCOVERY => alloc::vec![start_discovery(index, params)],
         OP_STOP_DISCOVERY => alloc::vec![stop_discovery(index, params)],
         OP_BLOCK_DEVICE => alloc::vec![block_device(index, opcode, params, true)],
+        OP_SET_DEVICE_ID => alloc::vec![set_device_id(index, params)],
+        OP_GET_CONN_INFO => alloc::vec![get_conn_info(index, params)],
+        OP_SET_WIDEBAND_SPEECH => {
+            // Host policy only (no HCI command): recorded in the
+            // settings bitmap; the SCO path gates transparent
+            // (mSBC) voice settings on it. BR/EDR off -> the
+            // setting is meaningless, NOT_SUPPORTED as Linux.
+            if current_settings(index) & SETTING_BREDR == 0
+                && params.first().is_some_and(|v| *v != 0)
+            {
+                alloc::vec![cmd_status(index, opcode, STATUS_NOT_SUPPORTED)]
+            } else {
+                alloc::vec![set_mode(index, opcode, params, SETTING_WIDEBAND_SPEECH, 1)]
+            }
+        }
         OP_ADD_DEVICE => alloc::vec![add_device(index, params)],
         OP_REMOVE_DEVICE => alloc::vec![remove_device(index, params)],
         OP_LOAD_CONN_PARAM => alloc::vec![load_conn_param(index, params)],
@@ -3273,6 +3412,8 @@ pub fn set_powered(index: u16, on: bool) -> bool {
 pub fn forget_settings(index: u16) {
     SETTINGS.lock().remove(&index);
     ADVERTISING.lock().remove(&index);
+    DEVICE_ID.lock().remove(&index);
+    BLOCKED.lock().remove(&index);
     STATIC_ADDR.lock().remove(&index);
     PRIVACY.lock().remove(&index);
     IRKS.lock().remove(&index);
@@ -3571,6 +3712,98 @@ mod tests {
         TestResult::Pass
     }
     kernel_test_in!("bluetooth/mgmt", smoke_mgmt_block_unblock_device);
+
+    fn smoke_mgmt_device_id_wideband_conn_info() -> TestResult {
+        let (_lt, index) = setup_controller(controller::ControllerInfo::default());
+        // SET_DEVICE_ID: SIG source stored, bad source/short refused.
+        let id = [1u8, 0, 0x4C, 0, 0x02, 0, 0x01, 0];
+        let r = handle(&mgmt_cmd(OP_SET_DEVICE_ID, index, &id));
+        if !is_cmd_complete(&r, OP_SET_DEVICE_ID, STATUS_SUCCESS)
+            || DEVICE_ID.lock().get(&index) != Some(&[1, 0x004C, 2, 1])
+        {
+            return TestResult::Fail("SET_DEVICE_ID not stored");
+        }
+        let bad = handle(&mgmt_cmd(
+            OP_SET_DEVICE_ID,
+            index,
+            &[3, 0, 0, 0, 0, 0, 0, 0],
+        ));
+        let short = handle(&mgmt_cmd(OP_SET_DEVICE_ID, index, &[1, 0]));
+        if !is_cmd_status(&bad, OP_SET_DEVICE_ID, STATUS_INVALID_PARAMS)
+            || !is_cmd_status(&short, OP_SET_DEVICE_ID, STATUS_INVALID_PARAMS)
+        {
+            return TestResult::Fail("SET_DEVICE_ID validation wrong");
+        }
+        // Source 0 disables.
+        let r = handle(&mgmt_cmd(OP_SET_DEVICE_ID, index, &[0; 8]));
+        if !is_cmd_complete(&r, OP_SET_DEVICE_ID, STATUS_SUCCESS)
+            || DEVICE_ID.lock().contains_key(&index)
+        {
+            return TestResult::Fail("SET_DEVICE_ID source 0 must clear");
+        }
+        // SET_WIDEBAND_SPEECH toggles bit 17 (unpowered: recorded).
+        let r = handle(&mgmt_cmd(OP_SET_WIDEBAND_SPEECH, index, &[1]));
+        if !is_cmd_complete(&r, OP_SET_WIDEBAND_SPEECH, STATUS_SUCCESS) || !wideband_speech(index) {
+            return TestResult::Fail("SET_WIDEBAND_SPEECH(1) not recorded");
+        }
+        let r = handle(&mgmt_cmd(OP_SET_WIDEBAND_SPEECH, index, &[2]));
+        if !is_cmd_status(&r, OP_SET_WIDEBAND_SPEECH, STATUS_INVALID_PARAMS) {
+            return TestResult::Fail("SET_WIDEBAND_SPEECH(2) must be INVALID_PARAMS");
+        }
+        let r = handle(&mgmt_cmd(OP_SET_WIDEBAND_SPEECH, index, &[0]));
+        if !is_cmd_complete(&r, OP_SET_WIDEBAND_SPEECH, STATUS_SUCCESS) || wideband_speech(index) {
+            return TestResult::Fail("SET_WIDEBAND_SPEECH(0) not recorded");
+        }
+        // GET_CONN_INFO unpowered -> NOT_POWERED; bad type refused.
+        let addr = [0xAA, 0xBB, 0xCC, 0xDD, 0xEE, 0xFF, ADDR_LE_PUBLIC];
+        let r = handle(&mgmt_cmd(OP_GET_CONN_INFO, index, &addr));
+        if !is_cmd_status(&r, OP_GET_CONN_INFO, STATUS_NOT_POWERED) {
+            return TestResult::Fail("GET_CONN_INFO unpowered must be NOT_POWERED");
+        }
+        let bad = handle(&mgmt_cmd(
+            OP_GET_CONN_INFO,
+            index,
+            &[1, 2, 3, 4, 5, 6, 0x03],
+        ));
+        if !is_cmd_status(&bad, OP_GET_CONN_INFO, STATUS_INVALID_PARAMS) {
+            return TestResult::Fail("GET_CONN_INFO bad type must be INVALID_PARAMS");
+        }
+        cleanup_mgmt();
+        TestResult::Pass
+    }
+    kernel_test_in!("bluetooth/mgmt", smoke_mgmt_device_id_wideband_conn_info);
+
+    fn smoke_mgmt_blocked_pair_refused() -> TestResult {
+        let (lt, index) = setup_controller(controller::ControllerInfo::default());
+        if !power_on(&lt, index, &[0u8; 248], &[0u8; 3], false, false) {
+            return TestResult::Fail("power_on failed");
+        }
+        let addr = [0xAA, 0xBB, 0xCC, 0xDD, 0xEE, 0xFF, ADDR_LE_PUBLIC];
+        let r = handle(&mgmt_cmd(OP_BLOCK_DEVICE, index, &addr));
+        if !is_cmd_complete(&r, OP_BLOCK_DEVICE, STATUS_SUCCESS) {
+            return TestResult::Fail("BLOCK_DEVICE failed");
+        }
+        // PAIR_DEVICE to the blocked peer: REJECTED, not NOT_CONNECTED.
+        let mut pair = alloc::vec::Vec::new();
+        pair.extend_from_slice(&addr[..6]);
+        pair.push(ADDR_LE_PUBLIC);
+        pair.push(0x03); // NoInputNoOutput
+        let r = handle(&mgmt_cmd(OP_PAIR_DEVICE, index, &pair));
+        if !is_cmd_status(&r, OP_PAIR_DEVICE, STATUS_REJECTED) {
+            return TestResult::Fail("PAIR_DEVICE to blocked peer must be REJECTED");
+        }
+        // GET_CONN_INFO powered, no link: NOT_CONNECTED + echo + 127s.
+        let r = handle(&mgmt_cmd(OP_GET_CONN_INFO, index, &addr));
+        if !is_cmd_complete(&r, OP_GET_CONN_INFO, STATUS_NOT_CONNECTED)
+            || r[0][9..16] != addr[..]
+            || r[0][16..19] != [127, 127, 127]
+        {
+            return TestResult::Fail("GET_CONN_INFO not-connected reply wrong");
+        }
+        cleanup_mgmt();
+        TestResult::Pass
+    }
+    kernel_test_in!("bluetooth/mgmt", smoke_mgmt_blocked_pair_refused);
 
     fn smoke_mgmt_set_powered_toggles_settings() -> TestResult {
         use crate::transport::LoopbackTransport;
