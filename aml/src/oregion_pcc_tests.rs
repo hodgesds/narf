@@ -27,10 +27,17 @@ fn pcc(region: &OpRegionInfo, buffer: &mut [u8]) -> Result<(), FieldAccessError>
     Ok(())
 }
 
+/// `prefix` then a PkgLength (one or two bytes) and `body`.
 fn pkg_wrap(prefix: &[u8], body: &[u8]) -> Vec<u8> {
-    assert!(body.len() + 1 < 64);
     let mut v = prefix.to_vec();
-    v.push((body.len() + 1) as u8);
+    if body.len() + 1 < 64 {
+        v.push((body.len() + 1) as u8);
+    } else {
+        let len = body.len() + 2;
+        assert!(len < 4096);
+        v.push(0x40 | (len & 0x0F) as u8);
+        v.push((len >> 4) as u8);
+    }
     v.extend_from_slice(body);
     v
 }
