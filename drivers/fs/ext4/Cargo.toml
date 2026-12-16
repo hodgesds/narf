@@ -18,21 +18,40 @@ path = "src/lib.rs"
 # crate re-exports those types behind ext4-flavour names and layers
 # the ext4-specific contract (must have EXTENTS, must validate
 # extent-tree on every inode) on top.
+[features]
+default = ["builtin"]
+# Built-in: full contract layer over the ext2 sibling crate.
+builtin = [
+    "dep:narf-lib", "dep:narf-arch", "dep:narf-drivers",
+    "dep:narf-driver-runtime", "dep:narf-capabilities", "dep:narf-memory",
+    "dep:narf-block", "dep:narf-filesystem", "dep:narf-io", "dep:narf-init",
+    "dep:narf-scheduler", "dep:narf-time", "dep:narf-drivers-fs-ext2",
+]
+# Built-in present but unregistered. Claiming the `ext4` type name
+# additionally needs `narf-drivers-fs-ext2/ext4-module-only` (the
+# sibling registers the name today); the root-mount ext factory is
+# never suppressed — module types are not root candidates.
+module-only = ["builtin"]
+# Loadable `ext4.ko`: codec + phase-1 consumer only, KSYMTAB imports.
+module = []
+kernel-test = ["builtin", "dep:narf-kernel-test"]
+
 [dependencies]
-narf-lib              = { path = "../../../lib" }
-narf-arch             = { path = "../../../arch" }
-narf-drivers          = { path = "../../" }
-narf-driver-runtime   = { path = "../../runtime" }
-narf-capabilities     = { path = "../../../capabilities" }
-narf-memory           = { path = "../../../memory" }
-narf-block            = { path = "../../../block" }
-narf-filesystem       = { path = "../../../filesystem" }
-narf-io               = { path = "../../../io" }
-narf-init             = { path = "../../../init" }
-narf-scheduler        = { path = "../../../scheduler" }
-narf-time             = { path = "../../../time" }
-narf-drivers-fs-ext2  = { path = "../ext2" }
-narf-kernel-test      = { path = "../../../verification/kernel-test" }
+narf-driver-macros    = { path = "../../../driver-macros" }
+narf-lib              = { path = "../../../lib", optional = true }
+narf-arch             = { path = "../../../arch", optional = true }
+narf-drivers          = { path = "../../", optional = true }
+narf-driver-runtime   = { path = "../../runtime", optional = true }
+narf-capabilities     = { path = "../../../capabilities", optional = true }
+narf-memory           = { path = "../../../memory", optional = true }
+narf-block            = { path = "../../../block", optional = true }
+narf-filesystem       = { path = "../../../filesystem", optional = true }
+narf-io               = { path = "../../../io", optional = true }
+narf-init             = { path = "../../../init", optional = true }
+narf-scheduler        = { path = "../../../scheduler", optional = true }
+narf-time             = { path = "../../../time", optional = true }
+narf-drivers-fs-ext2  = { path = "../ext2", optional = true }
+narf-kernel-test      = { path = "../../../verification/kernel-test", optional = true }
 
 [lints]
 workspace = true
