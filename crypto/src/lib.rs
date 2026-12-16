@@ -95,6 +95,8 @@ pub mod x25519;
 
 #[cfg(feature = "kernel")]
 mod e2e_tests;
+#[cfg(feature = "kernel")]
+mod pq_tests;
 #[cfg(test)]
 mod primitive_tests;
 #[cfg(feature = "kernel")]
@@ -134,6 +136,26 @@ pub enum KeyAlg {
     Hkdf = 0x05,
     AesXts256 = 0x06,
     AesXts128 = 0x07,
+    // Key establishment (`pq`): 0x10..0x1f.
+    MlKem512 = 0x10,
+    MlKem768 = 0x11,
+    MlKem1024 = 0x12,
+    X25519 = 0x13,
+    X25519MlKem768 = 0x14,
+    XWing = 0x15,
+    // SLH-DSA (`pq`), FIPS 205 Table 2 order: 0x30..0x3b.
+    SlhDsaSha2_128s = 0x30,
+    SlhDsaShake128s = 0x31,
+    SlhDsaSha2_128f = 0x32,
+    SlhDsaShake128f = 0x33,
+    SlhDsaSha2_192s = 0x34,
+    SlhDsaShake192s = 0x35,
+    SlhDsaSha2_192f = 0x36,
+    SlhDsaShake192f = 0x37,
+    SlhDsaSha2_256s = 0x38,
+    SlhDsaShake256s = 0x39,
+    SlhDsaSha2_256f = 0x3a,
+    SlhDsaShake256f = 0x3b,
 }
 
 /// Marker trait every algorithm tag implements; the constant lets the

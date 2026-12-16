@@ -1163,10 +1163,13 @@ impl KemTfm {
         Ok(self.imp()?.sizes())
     }
 
-    /// Generate a key pair from `seed`, keep the decapsulation key and
-    /// return the encapsulation key.
-    pub fn keygen_from_seed(&mut self, seed: &[u8]) -> Result<Vec<u8>, CryptoError> {
-        let k = self.imp()?.clone();
+    /// The key pair `(ek, dk)` generated from `seed`, without keeping
+    /// either (for a caller that stores the decapsulation key itself).
+    pub fn keypair_from_seed(
+        &self,
+        seed: &[u8],
+    ) -> Result<(Vec<u8>, Zeroizing<Vec<u8>>), CryptoError> {
+        let k = self.imp()?;
         let sz = k.sizes();
         if seed.len() != sz.seed {
             return Err(CryptoError::BadKey);
@@ -1175,8 +1178,18 @@ impl KemTfm {
         if both.len() != sz.ek + sz.dk {
             return Err(CryptoError::Hardware);
         }
-        self.dk = Some(Zeroizing::new(both[sz.ek..].to_vec()));
-        Ok(both[..sz.ek].to_vec())
+        Ok((
+            both[..sz.ek].to_vec(),
+            Zeroizing::new(both[sz.ek..].to_vec()),
+        ))
+    }
+
+    /// Generate a key pair from `seed`, keep the decapsulation key and
+    /// return the encapsulation key.
+    pub fn keygen_from_seed(&mut self, seed: &[u8]) -> Result<Vec<u8>, CryptoError> {
+        let (ek, dk) = self.keypair_from_seed(seed)?;
+        self.dk = Some(dk);
+        Ok(ek)
     }
 
     /// Generate a key pair from fresh entropy; returns the
