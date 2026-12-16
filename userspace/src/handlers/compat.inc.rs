@@ -17711,6 +17711,13 @@ fn accept_common(ctx: &mut dyn TrapContext, flags: u32) {
             // name is reported through `move_addr_to_user` BEFORE the new fd
             // is installed; a faulting addrlen/address (-EFAULT) or a negative
             // *addrlen (-EINVAL) fails the call and the connection is dropped.
+            // AF_ALG has no getname (`sock_no_getname`): asking for the
+            // peer fails the accept with -ECONNABORTED and drops the new
+            // socket.
+            if addr_out != 0 && socket.domain == crate::socket::AF_ALG {
+                ctx.set_return(errno_ret(ECONNABORTED));
+                return;
+            }
             if addr_out != 0 {
                 let peer = peer.or_else(|| socket.peer_addr()).or_else(|| {
                     // `unix_getname(peer=2)` of an unbound client: family only.

@@ -154,7 +154,28 @@ pub(super) fn sendmsg_on_socket(
     if ctrl_len_u64 > i32::MAX as u64 || ctrl_len_u64 > MAX_USER_COPY as u64 {
         return SendMsgResult::Error(105); // ENOBUFS
     }
-    let ancillary = match parse_scm_send_ancillary(ctrl_ptr, ctrl_len_u64 as usize) {
+    // AF_ALG reads its own `SOL_ALG` records (`af_alg_cmsg_send`) and skips
+    // every other level, SCM_RIGHTS included: hand it the raw buffer and
+    // give the generic SCM import nothing.
+    let alg_control = if sock.domain == crate::socket::AF_ALG && ctrl_len_u64 != 0 {
+        if ctrl_ptr == 0 {
+            return SendMsgResult::Error(EFAULT);
+        }
+        let mut control = alloc::vec![0u8; ctrl_len_u64 as usize];
+        // SAFETY: copy_from_user range-validates the control buffer.
+        if unsafe { copy_from_user(&mut control, ctrl_ptr) }.is_err() {
+            return SendMsgResult::Error(EFAULT);
+        }
+        Some(control)
+    } else {
+        None
+    };
+    let scm_len = if alg_control.is_some() {
+        0
+    } else {
+        ctrl_len_u64 as usize
+    };
+    let ancillary = match parse_scm_send_ancillary(ctrl_ptr, scm_len) {
         Ok(ancillary) => ancillary,
         Err(errno) => return SendMsgResult::Error(errno),
     };
@@ -198,6 +219,19 @@ pub(super) fn sendmsg_on_socket(
     #[cfg(feature = "syscall-trace")]
     crate::socket::dbg_dbus_peek("TX", &total);
 
+    if sock.domain == crate::socket::AF_ALG {
+        return match sock.alg_sendmsg(&total, flags, alg_control.as_deref()) {
+            crate::socket::SocketOpResult::Ok(n) => SendMsgResult::Sent {
+                written: n as usize,
+                complete: n as usize >= total_len,
+            },
+            crate::socket::SocketOpResult::Err(crate::socket::SockError::WouldBlock) => {
+                SendMsgResult::WouldBlock
+            }
+            crate::socket::SocketOpResult::Err(error) => SendMsgResult::Error(error.errno() as i64),
+            _ => SendMsgResult::Error(EINVAL),
+        };
+    }
     // SCM_RIGHTS is an AF_UNIX facility. `__scm_send` rejects it for any
     // other family and `ip_cmsg_send` / `sock_cmsg_send` (TCP, UDP) fall to
     // their default arm: -EINVAL, not the -ENOTCONN of the unix send path.

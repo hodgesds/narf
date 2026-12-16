@@ -4357,6 +4357,7 @@ dependencies = [
  "narf-bpf-verifier",
  "narf-capabilities",
  "narf-console",
+ "narf-crypto",
  "narf-ctap2",
  "narf-drivers-fs-9p",
  "narf-drivers-fs-btrfs",
@@ -4386,6 +4387,7 @@ dependencies = [
  "narf-scheduler",
  "narf-time",
  "narf-tracing",
+ "zeroize",
 ]
 
 [[package]]

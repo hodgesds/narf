@@ -37,6 +37,7 @@ use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicU8, Ordering};
 use narf_filesystem::{FileOps, FsError, FsFuture, Mode, Stat};
 use narf_lib::sync::IrqSafeSpinLock;
 
+pub(crate) mod af_alg;
 mod inet6_dgram;
 mod inet_dgram;
 mod inet_port;
@@ -45,6 +46,7 @@ pub(crate) mod packet;
 pub(crate) mod proc_sockets;
 mod sockopt;
 mod tstamp;
+pub use af_alg::{AF_ALG, SOL_ALG};
 pub use inet_dgram::{MSG_ERRQUEUE, SOCKADDR_IN_BODY_LEN};
 pub use packet::{AF_PACKET, SOCK_PACKET, SOL_PACKET};
 pub use proc_sockets::{
@@ -1668,6 +1670,9 @@ enum SocketState {
     NetlinkSink,
     /// `NETLINK_AUDIT` status and rule-enumeration response queue.
     NetlinkAudit { replies: VecDeque<Vec<u8>> },
+    /// `AF_ALG`: unbound, bound to an algorithm, or an operation socket
+    /// accepted from a bound one (`af_alg`).
+    Alg(af_alg::AlgState),
     /// `NETLINK_GENERIC` control-family socket. Requests to `nlctrl` queue
     /// generic-netlink family discovery replies here.
     NetlinkGeneric { replies: VecDeque<Vec<u8>> },
@@ -2122,6 +2127,8 @@ impl SocketFile {
             SocketState::Bypass {
                 state: Arc::new(crate::xdp_socket::XdpSocketState::new()),
             }
+        } else if domain == AF_ALG {
+            SocketState::Alg(af_alg::AlgState::Unbound)
         } else if domain == AF_NETLINK && protocol == NETLINK_ROUTE {
             // rtnetlink dump socket: replies are built on-demand from a
             // send(RTM_GET*) request, so start with an empty reply queue.
@@ -4874,7 +4881,8 @@ impl FileOps for SocketFile {
             SocketState::UnixDgram { .. }
             | SocketState::InetDgram { .. }
             | SocketState::Inet6Dgram { .. }
-            | SocketState::InetRaw { .. } => D::Dgram,
+            | SocketState::InetRaw { .. }
+            | SocketState::Alg(_) => D::Dgram,
             SocketState::UnixListener { .. }
             | SocketState::InetListener { .. }
             | SocketState::Inet6Listener { .. } => D::Listener,
@@ -5006,6 +5014,9 @@ impl SocketFile {
             // reply queued OR a userspace unicast/broadcast in the inbox).
             Netlink(bool),
             Packet(Arc<narf_net::raw_sock::PacketSock>),
+            // AF_ALG: the datagram cell, reconciled to what a parked send or
+            // receive can make progress on (`AlgState::wake_mask`).
+            Alg(u32),
             Legacy,
         }
         // A userspace message in the inbox makes ANY netlink socket readable
@@ -5044,6 +5055,7 @@ impl SocketFile {
                 Arm::Netlink(!replies.is_empty() || nl_inbox_nonempty)
             }
             SocketState::Packet { sock } => Arm::Packet(sock.clone()),
+            SocketState::Alg(alg) => Arm::Alg(alg.wake_mask()),
             _ => Arm::Legacy,
         };
         match arm {
@@ -5215,6 +5227,22 @@ impl SocketFile {
                 if ready != 0 {
                     if let Some(id) = one_shot_id {
                         self.netlink_readiness.disarm(id);
+                    }
+                }
+                Some(ready)
+            }
+            // AF_ALG: publish the waiter, then reconcile the cell to the
+            // sampled mask; a send or receive racing the sample re-sets and
+            // notifies the cell itself (`alg_wake`).
+            Arm::Alg(mask) => {
+                let both = narf_filesystem::POLL_IN | narf_filesystem::POLL_OUT;
+                let interested = interest & both;
+                let armed = arm_one(&self.dgram_readiness, interested);
+                self.dgram_readiness.set(mask & both, both & !mask);
+                let ready = armed | (self.dgram_readiness.mask() & interested);
+                if ready != 0 {
+                    if let Some(id) = one_shot_id {
+                        self.dgram_readiness.disarm(id);
                     }
                 }
                 Some(ready)
@@ -5523,6 +5551,9 @@ impl SocketFile {
             // No-op sink (audit/netfilter/etc.): always writable (sends are
             // accepted + dropped), never readable (nothing is ever queued).
             SocketState::NetlinkSink => narf_filesystem::POLL_OUT,
+            // `af_alg_poll` for skcipher/aead operation sockets; every other
+            // AF_ALG socket has no poll and is never ready.
+            SocketState::Alg(alg) => alg.poll_mask(),
             // AF_BLUETOOTH/HCI: always sendable; readable when a mgmt/HCI
             // reply or event is queued.
             SocketState::Bluetooth { replies, .. } => {
@@ -5738,6 +5769,10 @@ impl SocketFile {
         // route it before the cross-family defaults (like AF_PACKET).
         if self.domain == AF_BLUETOOTH {
             return self.dispatch_bluetooth(op);
+        }
+        // AF_ALG has its own (mostly `sock_no_*`) getname and option ops.
+        if self.domain == AF_ALG {
+            return self.dispatch_alg(op);
         }
         let op = match op {
             SocketOp::Recv { buf, flags }
