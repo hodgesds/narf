@@ -147,6 +147,10 @@ impl BootPolicy {
         }
         .validate_enabled(enabled)
     }
+    /// The board table's `FeaturesToRun`: what PMFW runs of an allowed mask.
+    pub(crate) fn board_features(self) -> u64 {
+        self.board_features
+    }
     pub(crate) fn display_allowed(self) -> Result<u64, Error> {
         if self.board_features & DISPLAY_REQUIRED != DISPLAY_REQUIRED {
             return Err(Error::Unsupported);

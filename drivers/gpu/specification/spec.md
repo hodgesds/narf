@@ -12786,24 +12786,38 @@ successes; platform `Diagnostics` adds `tdr` and `recovery`. Model-tested only.
 Linux enables by default on sienna_cichlid — GFXOFF, SoC clock gating
 (`ClockGating`: MMHUB/ATHUB/HDP/IH/SDMA/SMUIO), GC clock gating
 (`GfxClockGating`), MMHUB/ATHUB power gating, memory (UCLK) and fabric (FCLK)
-DPM and deep sleep. `requirement` states what each needs: SMU feature bits,
-display admission (`DisplayAdmission`: watermark sets/PMFW watermark table,
-DML DRAM- and FCLK-change support, stutter with the deep-sleep DCEFCLK floor,
-bandwidth floors) and driver readiness (GFXOFF-safe GC access, RLC safe mode,
-validated recovery). `Policy::new()`/`Default` disable everything; `request`
-refuses with `NotValidated` while `HARDWARE_VALIDATED` is false.
+DPM and deep sleep (`SMU_DEEP_SLEEP`: DS_GFXCLK/SOCCLK/FCLK/LCLK/DCEFCLK/UCLK,
+GFX_ULV and FW_DSTATE, bits 12-19). `requirement` states what each needs: SMU
+feature bits, display admission (`DisplayAdmission { active_streams,
+dram_clock_change, watermarks, min_uclk_mhz }`) and driver readiness
+(`DriverReadiness`: GFXOFF-safe GC access, RLC safe mode, validated recovery,
+`aspm`). It asks only what Linux's ordering implies: hub power gating, FCLK
+DPM and deep sleep are in the mask `sienna_cichlid_init_allowed_features`
+enables at SMU hw_init before DC exists, so they need no admission; memory
+DPM needs the watermark sets and DML DRAM clock change (the UCLK floor of
+`dcn3_update_clocks`); SoC clock gating needs the watermark sets (late init
+after `dcn30_init_hw`'s `notify_wm_ranges`); GFXOFF needs GFXOFF-safe GC
+access and RLC safe mode; GC clock gating RLC safe mode. DS_LCLK
+(`SMU_DS_LCLK`) runs only when `aspm` holds (`amdgpu::should_use_aspm`, Linux
+`amdgpu_device_should_use_aspm` at `amdgpu.aspm=-1`: not an APU, not an
+`amdgpu_device_aspm_support_quirk` Intel host, and ASPM enabled on the GPU's
+link). `Policy::new()`/`Default` disable everything; `request` refuses with
+`NotValidated` while `HARDWARE_VALIDATED` is false.
 `OptIn::parse(Option<&str>)` reads the `amdgpu.rdna2_pg=` value, or
 `DEFAULT_POWER_SAVING` when it is absent (tokens
 `gfxoff`, `cg`, `gfxcg`, `hubpg`, `memdpm`, `fclkdpm`, `ds`, `wm`; any unknown
 token yields `OptIn::NONE`), and `request_opted_in(feature, admission, driver,
 optin)` opens a gate only for a named feature whose display and driver-software
 prerequisites hold (`NotOptedIn` otherwise), waiving only the hardware
-validation facts. `revoke` closes a gate.
+validation facts. `revoke` closes a gate. `OptIn::with_smu_mask` (the
+`pp_features` view) takes each feature all-or-none, deep sleep with or
+without DS_LCLK but never DS_LCLK alone.
 
 `amdgpu_navi22_power_saving::plan(optin, admission, driver) -> Plan` evaluates
-every feature (pure; `Plan::blocks`, `smu_enable`, per-feature `refusals`);
-`readiness()` reports RLC safe mode implemented, recovery unvalidated and GC
-access GFXOFF-safe only after `amdgpu_navi22_gfxoff::declare_submission_guarded`.
+every feature (pure; `Plan::blocks`, `smu_enable` without DS_LCLK unless
+`Plan::aspm`, per-feature `refusals`); `readiness()` reports RLC safe mode
+implemented, recovery unvalidated, ASPM from the GPU's link and GC access
+GFXOFF-safe only after `amdgpu_navi22_gfxoff::declare_submission_guarded`.
 `amdgpu_navi22_platform::power_saving(value)` (fb calls it with the boot
 argument's list, or the default list) runs `ColdBoot::apply_power_saving`: optional PMFW
 watermark upload (`amdgpu_dcn30_watermarks`: `navi22_ranges`, `encode`,
@@ -12811,9 +12825,13 @@ watermark upload (`amdgpu_dcn30_watermarks`: `navi22_ranges`, `encode`,
 (`amdgpu_navi22_gating::Gating::set_clockgating(gate, Blocks)`, Linux IP order
 common→gmc→ih→gfx→sdma, reverse to ungate, GC under RLC safe mode),
 `Smu::update_gating_features(mask, enable)` (only `GATING_FEATURES`,
-smu_cmn_feature_update_enable_state with running-set and protection checks),
-the initial `DisallowGfxOff`, and UCLK/FCLK hard minimums at the admitted
-floors (`ClockManager::hard_min`). It then starts the GFXOFF controller.
+smu_cmn_feature_update_enable_state with running-set and protection checks;
+an enable asks only for the bits the board's `FeaturesToRun` lists, `Applied::
+smu_bits` records what runs), the initial `DisallowGfxOff`, and the UCLK hard
+minimum at the admitted floor (`ClockManager::hard_min`, UCLK only: DC sets no
+FCLK floor). It then starts the GFXOFF controller. Linux enables the PMFW bits
+at SMU hw_init; here they follow the first native modeset, the transition
+Linux makes when a UMD pstate exits.
 Status/control reads that return all ones fail with `DeviceGone`, and only
 such a read logs its discovery block, BAR5 byte address and the number of
 register writes by that gating owner. RLC_CGTT_MGCG_OVERRIDE alone is a
@@ -14131,7 +14149,7 @@ attempt waits for the next request, `attempted_group`).
 apply to any CRTC. `display_admission(admitted, streams)` (`DisplayAdmission`:
 DML30 DRAM clock change; `watermarks` the HUBBUB half — sets A-D programmed
 from the plan — which power saving ANDs with its PMFW table upload;
-stutter/FCLK/deep sleep false). `amdgpu_native_kms`
+`min_uclk_mhz` the plan's UCLK state). `amdgpu_native_kms`
 dispatches the DRM bridges to Navi22 once it published, else Navi48.
 `amdgpu_navi22_platform::{modeset_displays(draw), spawn_display_monitor(),
 flip_display(), set_display_cursor(), set_hw_cursor(), present_frame(),

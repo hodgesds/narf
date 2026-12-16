@@ -4180,12 +4180,11 @@ async unsafe fn apply_optin(
     }
     let _ = writeln!(
         narf_console::Writer,
-        "amdgpu: navi22 power saving (unvalidated opt-in): cg {:?}, smu {:#x}, wm {}, uclk {:?}, fclk {:?}, gfxoff {}",
+        "amdgpu: navi22 power saving (unvalidated opt-in): cg {:?}, smu {:#x}, wm {}, uclk {:?}, gfxoff {}",
         applied.blocks,
         applied.smu_bits,
         applied.watermarks,
         applied.uclk_floor_mhz,
-        applied.fclk_floor_mhz,
         applied.plan.policy.gfxoff()
     );
     Ok(applied)

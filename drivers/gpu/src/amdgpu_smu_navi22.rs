@@ -1315,13 +1315,24 @@ impl<I: Io> Engine<I> {
     /// Low then High with `mask`. An enable first re-sends the allowed mask
     /// cold boot sent (boot + display DPM bits) with them added, so it never
     /// drops the cold-boot DPM enablement (as the display transition does).
-    /// The running set is read back: the change must have taken effect and
-    /// every boot protection feature must still run.
+    /// PMFW runs only the allowed features the board's `FeaturesToRun`
+    /// lists, as with Linux's init mask, so an enable asks for those
+    /// (`Unsupported` if none). The running set is read back: the change
+    /// must have taken effect and every boot protection feature must still
+    /// run.
     async fn update_features(&mut self, mask: u64, enable: bool) -> Result<u64, Error> {
         if mask == 0 || mask & !GATING_FEATURES != 0 {
             return Err(Error::Invalid);
         }
         let policy = self.power_policy.ok_or(Error::Invalid)?;
+        let mask = if enable {
+            mask & policy.board_features()
+        } else {
+            mask
+        };
+        if mask == 0 {
+            return Err(Error::Unsupported);
+        }
         let resume = self.begin_runtime().await?;
         let result = async {
             let base = if resume == State::DisplayPowerReady {

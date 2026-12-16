@@ -554,13 +554,8 @@ fn navi22_display_admission_reports_only_what_dml30_proved() -> TestResult {
     let d = display_admission(&a, 1);
     if d.active_streams != 1
         || d.dram_clock_change != (plan.dram_clock_change != dml30::DramClockChange::Unsupported)
-        || d.fclk_change
-        || d.stutter
         || !d.watermarks
-        || d.deep_sleep_dcefclk
         || d.min_uclk_mhz != 1000
-        || d.min_fclk_mhz != 1200
-        || u32::from(d.min_dcefclk_mhz) != plan.clocks.dcfclk_khz / 1000
     {
         return TestResult::Fail("admission fields");
     }

@@ -5,12 +5,18 @@
 //! Discrete RDNA2 power-saving policy. Linux enables GFXOFF, GC/hub clock and
 //! power gating, memory/fabric DPM and deep sleep on sienna_cichlid by
 //! default (`amdgpu_pp_feature_mask`, `adev->cg_flags`/`pg_flags` in nv.c,
-//! `sienna_cichlid_get_allowed_feature_mask`), but on that platform DC has
-//! already admitted every stream: DML validated p-state/stutter support,
-//! HUBBUB watermark sets and the PMFW `TABLE_WATERMARKS` are installed, and
-//! clock floors are requested through `smu_display_clock_voltage_request`.
-//! This module states, as types, what each feature needs from display
-//! admission and from the driver.
+//! `sienna_cichlid_init_allowed_features`). This module states, as types,
+//! what each feature needs from display admission and from the driver, and
+//! asks only what Linux's ordering implies:
+//! * deep sleep (DS_*, GFX ULV, FW_DSTATE), MMHUB/ATHUB power gating and
+//!   FCLK DPM are in the allowed mask `smu_smc_hw_setup` enables at SMU
+//!   hw_init, before DC exists: no display prerequisite. DS_LCLK follows
+//!   `amdgpu_device_should_use_aspm`.
+//! * UCLK switching moves the floor `dcn3_update_clocks` derives from DML's
+//!   DRAM clock change support, with DC's watermark ranges installed.
+//! * hub clock gating runs at late init, after `dcn30_init_hw` sent the
+//!   watermark ranges (`notify_wm_ranges`).
+//! * GFXOFF and GC clock gating need the driver's GC-side readiness.
 //!
 //! `Policy::new()`/`Default` disable every feature and `request` refuses
 //! everything (`HARDWARE_VALIDATED` is false). A gate opens only through
@@ -37,9 +43,15 @@ pub const SMU_DPM_FCLK: u64 = bit(4); // linux-lit: 4=FEATURE_DPM_FCLK_BIT
 pub const SMU_DPM_SOCCLK: u64 = bit(5); // linux-lit: 5=FEATURE_DPM_SOCCLK_BIT
 pub const SMU_MEM_VDDCI_SCALING: u64 = bit(10); // linux-lit: 10=FEATURE_MEM_VDDCI_SCALING_BIT
 pub const SMU_MEM_MVDD_SCALING: u64 = bit(11); // linux-lit: 11=FEATURE_MEM_MVDD_SCALING_BIT
-/// DS_GFXCLK, DS_SOCCLK, DS_FCLK, DS_LCLK, DS_DCEFCLK, DS_UCLK, GFX_ULV.
-// linux-lit: 12=FEATURE_DS_GFXCLK_BIT; 13=FEATURE_DS_SOCCLK_BIT; 14=FEATURE_DS_FCLK_BIT; 15=FEATURE_DS_LCLK_BIT; 16=FEATURE_DS_DCEFCLK_BIT; 17=FEATURE_DS_UCLK_BIT; 18=FEATURE_GFX_ULV_BIT
-pub const SMU_DEEP_SLEEP: u64 = bit(12) | bit(13) | bit(14) | bit(15) | bit(16) | bit(17) | bit(18);
+/// DS_GFXCLK, DS_SOCCLK, DS_FCLK, DS_LCLK, DS_DCEFCLK, DS_UCLK, GFX_ULV and
+/// FW_DSTATE: every idle power-down state in Linux's init mask. DS_LCLK is
+/// allowed only where Linux's is ([`SMU_DS_LCLK`]).
+// linux-lit: 12=FEATURE_DS_GFXCLK_BIT; 13=FEATURE_DS_SOCCLK_BIT; 14=FEATURE_DS_FCLK_BIT; 15=FEATURE_DS_LCLK_BIT; 16=FEATURE_DS_DCEFCLK_BIT; 17=FEATURE_DS_UCLK_BIT; 18=FEATURE_GFX_ULV_BIT; 19=FEATURE_FW_DSTATE_BIT
+pub const SMU_DEEP_SLEEP: u64 =
+    bit(12) | bit(13) | bit(14) | bit(15) | bit(16) | bit(17) | bit(18) | bit(19);
+/// The deep-sleep bit `sienna_cichlid_init_allowed_features` allows only
+/// when `amdgpu_device_should_use_aspm`: the GPU's link runs ASPM.
+pub const SMU_DS_LCLK: u64 = bit(15); // linux-lit: 15=FEATURE_DS_LCLK_BIT
 pub const SMU_GFXOFF: u64 = bit(20); // linux-lit: 20=FEATURE_GFXOFF_BIT
 pub const SMU_BACO: u64 = bit(21); // linux-lit: 21=FEATURE_BACO_BIT
 pub const SMU_MM_DPM_PG: u64 = bit(22); // linux-lit: 22=FEATURE_MM_DPM_PG_BIT
@@ -57,11 +69,14 @@ pub enum Feature {
     ClockGating,
     /// MMHUB/ATHUB power gating (`FEATURE_MMHUB_PG/ATHUB_PG`).
     HubPowerGating,
-    /// UCLK switching (`FEATURE_DPM_UCLK` with VDDCI/MVDD scaling).
+    /// UCLK switching (`FEATURE_DPM_UCLK` with VDDCI/MVDD scaling): the UCLK
+    /// floor drops to the admitted one.
     MemoryDpm,
-    /// FCLK switching (`FEATURE_DPM_FCLK`).
+    /// FCLK switching (`FEATURE_DPM_FCLK`). The DPM runs from cold boot, as
+    /// in Linux's init mask, and DC never sets an FCLK floor
+    /// (`dcn3_update_clocks`), so admitting it moves no floor.
     FabricDpm,
-    /// DS_* clocks and GFX ULV.
+    /// DS_* clocks, GFX ULV and FW_DSTATE.
     DeepSleep,
     /// GC MGCG/CGCG/CGLS/3D CGCG (`gfx_v10_0_update_gfx_clock_gating`).
     /// GC-internal: display fetch does not pass through GC.
@@ -85,19 +100,11 @@ pub struct DisplayAdmission {
     pub active_streams: u8,
     /// DML `DRAMClockChangeSupport` (UCLK switch inside vblank or none).
     pub dram_clock_change: bool,
-    /// DML FCLK change support for the admitted configuration.
-    pub fclk_change: bool,
-    /// DML stutter (self-refresh) support with its enter/exit latencies.
-    pub stutter: bool,
     /// HUBBUB watermark sets A-D and the PMFW `TABLE_WATERMARKS` installed
     /// (`smu_set_watermarks_for_clock_ranges`).
     pub watermarks: bool,
-    /// Bandwidth floors requested from PMFW (MHz).
+    /// The UCLK hard minimum the admitted plan needs (MHz).
     pub min_uclk_mhz: u16,
-    pub min_fclk_mhz: u16,
-    pub min_dcefclk_mhz: u16,
-    /// Deep-sleep DCEFCLK floor (`SetMinDeepSleepDcefclk`) accepted.
-    pub deep_sleep_dcefclk: bool,
 }
 
 /// Driver-side prerequisites, independent of display.
@@ -110,6 +117,8 @@ pub struct DriverReadiness {
     pub rlc_safe_mode: bool,
     /// Hang recovery has been hardware-validated (gating complicates it).
     pub recovery_validated: bool,
+    /// `amdgpu_device_should_use_aspm`: DS_LCLK may run.
+    pub aspm: bool,
 }
 
 /// What one feature needs before it may be allowed.
@@ -120,8 +129,6 @@ pub struct Requirement {
     pub smu_bits: u64,
     pub needs_watermarks: bool,
     pub needs_dram_clock_change: bool,
-    pub needs_fclk_change: bool,
-    pub needs_stutter: bool,
     pub needs_gfxoff_safe_access: bool,
     pub needs_rlc_safe_mode: bool,
 }
@@ -131,8 +138,6 @@ pub const fn requirement(feature: Feature) -> Requirement {
         smu_bits: 0,
         needs_watermarks: false,
         needs_dram_clock_change: false,
-        needs_fclk_change: false,
-        needs_stutter: false,
         needs_gfxoff_safe_access: false,
         needs_rlc_safe_mode: false,
     };
@@ -145,19 +150,21 @@ pub const fn requirement(feature: Feature) -> Requirement {
             needs_rlc_safe_mode: true,
             ..none
         },
-        // Hub clock gating adds latency to display fetch: watermarks must
-        // account for it.
+        // Linux gates the hubs at late init, after `dcn30_init_hw` sent DC's
+        // watermark ranges.
         Feature::ClockGating => Requirement {
             needs_watermarks: true,
             needs_rlc_safe_mode: true,
             ..none
         },
+        // In Linux's init mask, enabled at SMU hw_init before DC exists:
+        // Linux asks nothing of display admission for it.
         Feature::HubPowerGating => Requirement {
             smu_bits: SMU_HUB_PG,
-            needs_watermarks: true,
-            needs_stutter: true,
             ..none
         },
+        // `dcn3_update_clocks`: the UCLK floor follows DML's DRAM clock
+        // change support.
         Feature::MemoryDpm => Requirement {
             smu_bits: SMU_DPM_UCLK | SMU_MEM_VDDCI_SCALING | SMU_MEM_MVDD_SCALING,
             needs_watermarks: true,
@@ -166,14 +173,12 @@ pub const fn requirement(feature: Feature) -> Requirement {
         },
         Feature::FabricDpm => Requirement {
             smu_bits: SMU_DPM_FCLK,
-            needs_watermarks: true,
-            needs_fclk_change: true,
             ..none
         },
+        // As hub power gating. Linux allows every DS_* whether or not DC
+        // runs stutter (`PP_STUTTER_MODE` only switches DCN self-refresh).
         Feature::DeepSleep => Requirement {
             smu_bits: SMU_DEEP_SLEEP,
-            needs_watermarks: true,
-            needs_stutter: true,
             ..none
         },
         Feature::GfxClockGating => Requirement {
@@ -248,7 +253,9 @@ impl OptIn {
     /// Replace the PMFW-backed features with exactly those whose bits are
     /// set in `mask`, keeping clock gating and watermarks. A feature must be
     /// named by all of its bits or none (`InvalidData` otherwise); bits no
-    /// policy feature owns are not part of the result.
+    /// policy feature owns are not part of the result. DS_LCLK runs only
+    /// with ASPM, so deep sleep is named with or without it, but never by
+    /// DS_LCLK alone.
     pub fn with_smu_mask(self, mask: u64) -> Option<Self> {
         let mut optin = self;
         for feature in FEATURES {
@@ -256,9 +263,10 @@ impl OptIn {
             if bits == 0 {
                 continue;
             }
-            match mask & bits {
-                0 => optin = optin.with(feature, false),
-                set if set == bits => optin = optin.with(feature, true),
+            let core = bits & !SMU_DS_LCLK;
+            match mask & core {
+                0 if mask & bits == 0 => optin = optin.with(feature, false),
+                set if set == core => optin = optin.with(feature, true),
                 _ => return None,
             }
         }
@@ -379,16 +387,12 @@ fn check(
     driver: &DriverReadiness,
 ) -> Result<(), Refusal> {
     let r = requirement(feature);
-    let display_needed =
-        r.needs_watermarks || r.needs_dram_clock_change || r.needs_fclk_change || r.needs_stutter;
-    if display_needed {
+    if r.needs_watermarks || r.needs_dram_clock_change {
         let a = admission.ok_or(Refusal::NoAdmission)?;
         // Retired pipes impose no display constraint.
         if a.active_streams != 0
             && ((r.needs_watermarks && !a.watermarks)
-                || (r.needs_dram_clock_change && !a.dram_clock_change)
-                || (r.needs_fclk_change && !a.fclk_change)
-                || (r.needs_stutter && !(a.stutter && a.deep_sleep_dcefclk)))
+                || (r.needs_dram_clock_change && !a.dram_clock_change))
         {
             return Err(Refusal::Display(feature));
         }
@@ -446,18 +450,14 @@ mod tests {
         let full = DisplayAdmission {
             active_streams: 1,
             dram_clock_change: true,
-            fclk_change: true,
-            stutter: true,
             watermarks: true,
             min_uclk_mhz: 1000,
-            min_fclk_mhz: 1200,
-            min_dcefclk_mhz: 600,
-            deep_sleep_dcefclk: true,
         };
         let ready = DriverReadiness {
             gfxoff_safe_gc_access: true,
             rlc_safe_mode: true,
             recovery_validated: true,
+            aspm: true,
         };
         let mut policy = Policy::new();
         for feature in FEATURES {
@@ -487,11 +487,25 @@ mod tests {
             watermarks: false,
             ..full
         };
-        for feature in [Feature::ClockGating, Feature::DeepSleep, Feature::FabricDpm] {
+        for feature in [Feature::ClockGating, Feature::MemoryDpm] {
             if policy.request(feature, Some(&no_watermarks), &ready)
                 != Err(Refusal::Display(feature))
             {
                 return TestResult::Fail("watermark requirement");
+            }
+        }
+        // Linux's SMU hw_init features need neither an admission nor its
+        // watermarks.
+        for feature in [
+            Feature::HubPowerGating,
+            Feature::FabricDpm,
+            Feature::DeepSleep,
+        ] {
+            for admission in [None, Some(&no_watermarks)] {
+                if policy.request(feature, admission, &ready) != Err(Refusal::NotValidated(feature))
+                {
+                    return TestResult::Fail("SMU init feature asked for display admission");
+                }
             }
         }
         // GFXOFF needs no display admission, but GFXOFF-safe GC access.
@@ -540,17 +554,13 @@ mod tests {
             gfxoff_safe_gc_access: true,
             rlc_safe_mode: true,
             recovery_validated: false,
+            aspm: true,
         };
         let full = DisplayAdmission {
             active_streams: 1,
             dram_clock_change: true,
-            fclk_change: true,
-            stutter: true,
             watermarks: true,
             min_uclk_mhz: 1000,
-            min_fclk_mhz: 1200,
-            min_dcefclk_mhz: 600,
-            deep_sleep_dcefclk: true,
         };
         let mut policy = Policy::new();
         for feature in FEATURES {
@@ -570,21 +580,12 @@ mod tests {
         if OptIn::parse(Some("gfxcg")).contains(Feature::ClockGating) {
             return TestResult::Fail("gfxcg opted into SoC gating");
         }
-        // The kms admission today: DML DRAM change only, no watermarks.
+        // A lit display without the PMFW watermark table.
         let kms = DisplayAdmission {
-            fclk_change: false,
-            stutter: false,
             watermarks: false,
-            deep_sleep_dcefclk: false,
             ..full
         };
-        for feature in [
-            Feature::ClockGating,
-            Feature::HubPowerGating,
-            Feature::MemoryDpm,
-            Feature::FabricDpm,
-            Feature::DeepSleep,
-        ] {
+        for feature in [Feature::ClockGating, Feature::MemoryDpm] {
             if policy.request_opted_in(feature, Some(&kms), &ready, optin)
                 != Err(Refusal::Display(feature))
                 || policy.request_opted_in(feature, None, &ready, optin)
@@ -636,5 +637,74 @@ mod tests {
     kernel_test_in!(
         "drivers/gpu/navi22-power",
         navi22_power_policy_opt_in_is_explicit_and_keeps_prerequisites
+    );
+
+    /// Linux enables deep sleep (every DS_*, GFX ULV, FW_DSTATE), MMHUB/ATHUB
+    /// power gating and FCLK DPM at SMU hw_init, before DC exists
+    /// (`sienna_cichlid_init_allowed_features`). A lit 4K60 HDMI stream whose
+    /// owner runs no stutter and sets no FCLK floor, and a GOP-only boot,
+    /// admit them all.
+    fn navi22_power_policy_smu_init_features_need_no_display() -> TestResult {
+        let optin = OptIn::parse(Some("hubpg,fclkdpm,ds"));
+        let ready = DriverReadiness {
+            gfxoff_safe_gc_access: false,
+            rlc_safe_mode: true,
+            recovery_validated: false,
+            aspm: false,
+        };
+        let lit = DisplayAdmission {
+            active_streams: 1,
+            dram_clock_change: false,
+            watermarks: true,
+            min_uclk_mhz: 1125,
+        };
+        for admission in [None, Some(&lit)] {
+            let mut policy = Policy::new();
+            for feature in [
+                Feature::HubPowerGating,
+                Feature::FabricDpm,
+                Feature::DeepSleep,
+            ] {
+                if policy.request_opted_in(feature, admission, &ready, optin) != Ok(()) {
+                    return TestResult::Fail("SMU init feature refused for display admission");
+                }
+            }
+            if policy.smu_features() != SMU_HUB_PG | SMU_DPM_FCLK | SMU_DEEP_SLEEP {
+                return TestResult::Fail("admitted bits");
+            }
+        }
+        // FEATURE_DS_GFXCLK_BIT (12) through FEATURE_FW_DSTATE_BIT (19).
+        if SMU_DEEP_SLEEP != 0xff << 12 || SMU_DS_LCLK != 1 << 15 {
+            return TestResult::Fail("deep-sleep bits differ from Linux's init mask");
+        }
+        // `amdgpu_device_aspm_support_quirk`: Intel Alder Lake and friends
+        // only, by model.
+        if !crate::amdgpu::aspm_quirk_host(true, 0x97)
+            || !crate::amdgpu::aspm_quirk_host(true, 0x8c)
+            || crate::amdgpu::aspm_quirk_host(false, 0x97)
+            || crate::amdgpu::aspm_quirk_host(true, 0xaa)
+        {
+            return TestResult::Fail("ASPM host quirk");
+        }
+        // `pp_features`: deep sleep is named with or without DS_LCLK (ASPM),
+        // never by DS_LCLK alone or without FW_DSTATE.
+        let none = OptIn::NONE;
+        let on = |mask| {
+            none.with_smu_mask(mask)
+                .map(|o| o.contains(Feature::DeepSleep))
+        };
+        if on(SMU_DEEP_SLEEP) != Some(true)
+            || on(SMU_DEEP_SLEEP & !SMU_DS_LCLK) != Some(true)
+            || on(0) != Some(false)
+            || on(SMU_DS_LCLK).is_some()
+            || on(SMU_DEEP_SLEEP & !(1 << 19)).is_some()
+        {
+            return TestResult::Fail("pp_features deep-sleep grouping");
+        }
+        TestResult::Pass
+    }
+    kernel_test_in!(
+        "drivers/gpu/navi22-power",
+        navi22_power_policy_smu_init_features_need_no_display
     );
 }

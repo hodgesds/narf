@@ -12,10 +12,14 @@
 //!
 //! 1. `wm`: the PMFW watermark range table (`dcn3_notify_wm_ranges`).
 //! 2. Clock gating over the admitted blocks (`amdgpu_navi22_gating`).
-//! 3. PMFW feature bits: MMHUB/ATHUB PG, DS_* and FEATURE_GFXOFF, then the
-//!    initial `DisallowGfxOff` (Linux's `gfx_off_req_count = 1`).
-//! 4. UCLK/FCLK hard minimums lowered to what the display admission
-//!    validated (`dcn3_update_clocks`).
+//! 3. PMFW feature bits: MMHUB/ATHUB PG, DS_*, GFX ULV, FW_DSTATE and
+//!    FEATURE_GFXOFF, then the initial `DisallowGfxOff` (Linux's
+//!    `gfx_off_req_count = 1`). Linux enables the PMFW bits at SMU hw_init,
+//!    before DC; here they follow the display's first modeset, a transition
+//!    Linux makes too when a UMD pstate exits (`smu_v11_0_deep_sleep_control`,
+//!    `smu_v11_0_gfx_ulv_control`).
+//! 4. The UCLK hard minimum lowered to what the display admission validated
+//!    (`dcn3_update_clocks`; DC sets no FCLK floor).
 //! 5. After the owner lock is released, the platform starts the GFXOFF
 //!    controller, which gates GFX (`amdgpu_gfx_off_ctrl(true)`).
 //!
@@ -47,6 +51,8 @@ pub enum Error {
 pub struct Plan {
     pub policy: Policy,
     pub refusals: [Option<Refusal>; FEATURES.len()],
+    /// [`DriverReadiness::aspm`]: deep sleep includes DS_LCLK.
+    pub aspm: bool,
 }
 impl Plan {
     /// Clock-gating blocks the plan admits.
@@ -61,11 +67,13 @@ impl Plan {
         blocks
     }
     /// PMFW bits this path enables. UCLK/FCLK DPM and their rails are the
-    /// display transition's (`Smu::enable_display_power`); here only their
-    /// floors move.
+    /// display transition's (`Smu::enable_display_power`); here only the
+    /// UCLK floor moves. DS_LCLK needs ASPM, as Linux's init mask does.
     pub fn smu_enable(&self) -> u64 {
+        let lclk = if self.aspm { 0 } else { policy::SMU_DS_LCLK };
         self.policy.smu_features()
             & (policy::SMU_GFXOFF | policy::SMU_HUB_PG | policy::SMU_DEEP_SLEEP)
+            & !lclk
     }
     pub fn is_empty(&self) -> bool {
         self.policy == Policy::new()
@@ -81,16 +89,22 @@ pub fn plan(optin: OptIn, admission: Option<&DisplayAdmission>, driver: &DriverR
             .request_opted_in(feature, admission, driver, optin)
             .err();
     }
-    Plan { policy, refusals }
+    Plan {
+        policy,
+        refusals,
+        aspm: driver.aspm,
+    }
 }
 /// What the driver can certify: RLC safe mode is implemented by the gating
 /// owner; GC access is GFXOFF-safe only once the uapi/CS owner declared its
-/// GC MMIO paths guarded. Recovery is not hardware-validated.
+/// GC MMIO paths guarded. Recovery is not hardware-validated. ASPM is read
+/// from the GPU's link (`amdgpu_device_should_use_aspm`).
 pub fn readiness() -> DriverReadiness {
     DriverReadiness {
         gfxoff_safe_gc_access: crate::amdgpu_navi22_gfxoff::gc_access_guarded(),
         rlc_safe_mode: true,
         recovery_validated: false,
+        aspm: crate::amdgpu::should_use_aspm(false),
     }
 }
 
@@ -103,9 +117,8 @@ pub struct Applied {
     /// PMFW bits enabled here (and disabled again by `remove`).
     pub smu_bits: u64,
     pub blocks: Blocks,
-    /// UCLK/FCLK hard minimums in MHz after the change, when moved.
+    /// The UCLK hard minimum in MHz after the change, when moved.
     pub uclk_floor_mhz: Option<u16>,
-    pub fclk_floor_mhz: Option<u16>,
 }
 
 /// Retained across the boot: the gating owner and the watermark buffer
@@ -209,7 +222,6 @@ pub(crate) async unsafe fn apply(
         smu_bits: 0,
         blocks: Blocks::NONE,
         uclk_floor_mhz: None,
-        fclk_floor_mhz: None,
     };
     // Retain everything that touched hardware before any later step fails.
     *retained = Some(Retained {
@@ -243,37 +255,27 @@ pub(crate) async unsafe fn apply(
     let bits = plan.smu_enable();
     if bits != 0 {
         // SAFETY: the policy admitted every feature these bits belong to.
-        if let Err(e) = unsafe { parts.smu.update_gating_features(bits, true) }.await {
-            // EnableSmuFeaturesLow may have succeeded before High failed:
-            // retain the bits the SMU owner reports as possibly running so
-            // `remove` disables them.
-            applied.smu_bits = parts.smu.gating_features() & bits;
-            r.applied = applied;
-            return Err(Error::Smu(e));
-        }
-        applied.smu_bits = bits;
+        let running = match unsafe { parts.smu.update_gating_features(bits, true) }.await {
+            Ok(running) => running,
+            Err(e) => {
+                // EnableSmuFeaturesLow may have succeeded before High
+                // failed: retain the bits the SMU owner reports as possibly
+                // running so `remove` disables them.
+                applied.smu_bits = parts.smu.gating_features() & bits;
+                r.applied = applied;
+                return Err(Error::Smu(e));
+            }
+        };
+        // Bits the board's table does not run were not requested.
+        applied.smu_bits = running & bits;
         r.applied = applied;
-        if bits & policy::SMU_GFXOFF != 0 {
+        if applied.smu_bits & policy::SMU_GFXOFF != 0 {
             // Linux's initial state: requests = 1, GFX powered.
             parts.smu.gfx_off_control(false).await.map_err(Error::Smu)?;
         }
     }
-    let admitted = admission.unwrap_or_default();
-    for (feature, clock, mhz) in [
-        (
-            Feature::MemoryDpm,
-            crate::amdgpu_dcn30_clk::Clock::Memory,
-            admitted.min_uclk_mhz,
-        ),
-        (
-            Feature::FabricDpm,
-            crate::amdgpu_dcn30_clk::Clock::Fabric,
-            admitted.min_fclk_mhz,
-        ),
-    ] {
-        if plan.policy.gate(feature) != policy::Gate::Allowed {
-            continue;
-        }
+    if plan.policy.gate(Feature::MemoryDpm) == policy::Gate::Allowed {
+        let mhz = admission.unwrap_or_default().min_uclk_mhz;
         if parts.smu.state() != smu::State::DisplayPowerReady || mhz == 0 {
             return Err(Error::NoDisplay);
         }
@@ -283,20 +285,19 @@ pub(crate) async unsafe fn apply(
             .ok_or(Error::NoDisplay)?
             .clock_manager();
         clocks
-            .hard_min(clock, u32::from(mhz) * 1000)
+            .hard_min(
+                crate::amdgpu_dcn30_clk::Clock::Memory,
+                u32::from(mhz) * 1000,
+            )
             .await
             .map_err(Error::Clocks)?;
-        if feature == Feature::MemoryDpm {
-            applied.uclk_floor_mhz = Some(mhz);
-        } else {
-            applied.fclk_floor_mhz = Some(mhz);
-        }
+        applied.uclk_floor_mhz = Some(mhz);
         r.applied = applied;
     }
     Ok(applied)
 }
 
-/// Undo [`apply`] in reverse: floors back to the top levels, PMFW bits off,
+/// Undo [`apply`] in reverse: the UCLK floor back to the top level, PMFW bits off,
 /// clock gating ungated. The PMFW watermark table stays (Linux never
 /// withdraws it). The platform stops GFXOFF before calling this.
 ///
@@ -312,19 +313,8 @@ pub(crate) async unsafe fn remove(
     }
     r.removed = true;
     let applied = r.applied;
-    for (floor, clock) in [
-        (
-            applied.fclk_floor_mhz,
-            crate::amdgpu_dcn30_clk::Clock::Fabric,
-        ),
-        (
-            applied.uclk_floor_mhz,
-            crate::amdgpu_dcn30_clk::Clock::Memory,
-        ),
-    ] {
-        if floor.is_none() {
-            continue;
-        }
+    if applied.uclk_floor_mhz.is_some() {
+        let clock = crate::amdgpu_dcn30_clk::Clock::Memory;
         let clocks = parts
             .pipeline
             .as_deref_mut()
@@ -357,19 +347,17 @@ mod tests {
     use super::*;
     use narf_kernel_test::{kernel_test_in, TestResult};
 
+    /// The live RX 6750 XT's one 4K60 HDMI stream: DML30 at the top state
+    /// supports the DRAM clock change; stutter off, no FCLK floor.
     fn kms_admission() -> DisplayAdmission {
         DisplayAdmission {
             active_streams: 1,
             dram_clock_change: true,
-            fclk_change: false,
-            stutter: false,
             watermarks: false,
-            min_uclk_mhz: 1000,
-            min_fclk_mhz: 1940,
-            min_dcefclk_mhz: 1200,
-            deep_sleep_dcefclk: false,
+            min_uclk_mhz: 1125,
         }
     }
+    const IDLE: u64 = policy::SMU_HUB_PG | policy::SMU_DEEP_SLEEP;
     /// No opt-in list (`amdgpu.rdna2_pg=none`) plans nothing: no clock-gating
     /// block, no PMFW bit, no floor, no GFXOFF.
     fn navi22_power_saving_default_boot_plans_nothing() -> TestResult {
@@ -377,6 +365,7 @@ mod tests {
             gfxoff_safe_gc_access: true,
             rlc_safe_mode: true,
             recovery_validated: true,
+            aspm: true,
         };
         for admission in [None, Some(kms_admission())] {
             let p = plan(OptIn::parse(None), admission.as_ref(), &ready);
@@ -403,10 +392,13 @@ mod tests {
     );
 
     /// The default boot list (`BootOptions::power_saving`,
-    /// "cg,gfxcg,hubpg,memdpm,fclkdpm,ds,wm") plans the idle gates
-    /// admission allows and never admits GFXOFF: idle power-gating is on
-    /// by default, GFXOFF stays opt-in (runtime PM arms it separately,
-    /// through the same first application).
+    /// "cg,gfxcg,hubpg,memdpm,fclkdpm,ds,wm") over the live 4K60 HDMI
+    /// admission plans every idle feature Linux's sienna_cichlid init mask
+    /// and late init enable (GC/SoC clock gating, MMHUB/ATHUB PG, every DS_*,
+    /// GFX ULV and FW_DSTATE, the UCLK floor) and never admits GFXOFF:
+    /// GFXOFF stays opt-in (runtime PM arms it separately, through the same
+    /// first application). Before Linux parity it refused hub PG, deep sleep
+    /// and FCLK DPM for this display.
     fn navi22_power_saving_default_list_gates_idle_without_gfxoff() -> TestResult {
         let Some(list) = crate::amdgpu_rdna2::options::BootOptions::parse("").power_saving else {
             return TestResult::Fail("default boot has no power-saving list");
@@ -419,6 +411,7 @@ mod tests {
             gfxoff_safe_gc_access: true,
             rlc_safe_mode: true,
             recovery_validated: false,
+            aspm: true,
         };
         let wm = DisplayAdmission {
             watermarks: true,
@@ -426,12 +419,23 @@ mod tests {
         };
         let p = plan(optin, Some(&wm), &guarded);
         if p.policy.gfxoff()
-            || p.smu_enable() != 0
+            || p.smu_enable() != IDLE
             || p.blocks() != Blocks::GFX.union(Blocks::SOC)
             || p.policy.gate(Feature::MemoryDpm) != policy::Gate::Allowed
-            || p.refusals[Feature::GfxOff as usize] != Some(Refusal::NotOptedIn(Feature::GfxOff))
+            || p.policy.gate(Feature::FabricDpm) != policy::Gate::Allowed
+            || p.refusals
+                != FEATURES.map(|f| (f == Feature::GfxOff).then_some(Refusal::NotOptedIn(f)))
         {
             return TestResult::Fail("default list plan");
+        }
+        // Without ASPM on the GPU's link, deep sleep leaves DS_LCLK off
+        // (`amdgpu_device_should_use_aspm`).
+        let no_aspm = DriverReadiness {
+            aspm: false,
+            ..guarded
+        };
+        if plan(optin, Some(&wm), &no_aspm).smu_enable() != IDLE & !policy::SMU_DS_LCLK {
+            return TestResult::Fail("DS_LCLK without ASPM");
         }
         TestResult::Pass
     }
@@ -446,13 +450,15 @@ mod tests {
             gfxoff_safe_gc_access: false,
             rlc_safe_mode: true,
             recovery_validated: false,
+            aspm: false,
         };
-        // Today's kms admission (no watermarks/stutter/FCLK) with the CS path
-        // unguarded: only GC clock gating passes; memory DPM still needs the
-        // watermarks even though DML supports the DRAM clock change.
+        let idle = IDLE & !policy::SMU_DS_LCLK;
+        // No PMFW watermark table and the CS path unguarded: GC clock gating
+        // and the SMU init features pass; memory DPM and SoC clock gating
+        // still need DC's watermark ranges.
         let p = plan(all, Some(&kms_admission()), &unguarded);
         if p.blocks() != Blocks::GFX
-            || p.smu_enable() != 0
+            || p.smu_enable() != idle
             || p.refusals[Feature::GfxOff as usize] != Some(Refusal::Driver(Feature::GfxOff))
             || p.refusals[Feature::MemoryDpm as usize] != Some(Refusal::Display(Feature::MemoryDpm))
             || p.refusals[Feature::ClockGating as usize]
@@ -471,17 +477,28 @@ mod tests {
         };
         let p = plan(all, Some(&wm), &guarded);
         if p.blocks() != Blocks::GFX.union(Blocks::SOC)
-            || p.smu_enable() != policy::SMU_GFXOFF
+            || p.smu_enable() != policy::SMU_GFXOFF | idle
             || p.policy.gate(Feature::MemoryDpm) != policy::Gate::Allowed
-            || p.policy.gate(Feature::FabricDpm) == policy::Gate::Allowed
-            || p.policy.gate(Feature::DeepSleep) == policy::Gate::Allowed
+            || p.refusals.iter().any(Option::is_some)
         {
             return TestResult::Fail("watermarked plan");
         }
-        // No display admission (GOP scanout, native display off): only the
-        // GC-internal features.
+        // A DRAM clock change DML cannot hide keeps the UCLK floor where the
+        // display transition pinned it; nothing else changes.
+        let pinned = DisplayAdmission {
+            dram_clock_change: false,
+            ..wm
+        };
+        let p = plan(all, Some(&pinned), &guarded);
+        if p.refusals[Feature::MemoryDpm as usize] != Some(Refusal::Display(Feature::MemoryDpm))
+            || p.smu_enable() != policy::SMU_GFXOFF | idle
+        {
+            return TestResult::Fail("pinned UCLK plan");
+        }
+        // No display admission (GOP scanout, native display off): the
+        // GC-internal features and Linux's SMU init features.
         let p = plan(all, None, &guarded);
-        if p.blocks() != Blocks::GFX || p.smu_enable() != policy::SMU_GFXOFF {
+        if p.blocks() != Blocks::GFX || p.smu_enable() != policy::SMU_GFXOFF | idle {
             return TestResult::Fail("GOP plan");
         }
         TestResult::Pass

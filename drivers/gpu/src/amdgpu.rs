@@ -3776,6 +3776,49 @@ pub(crate) fn pci_authority() -> Option<Cap<BusDeviceCap, Write>> {
     *PCI_AUTHORITY.lock()
 }
 
+/// Linux `amdgpu_device_should_use_aspm` at its default `amdgpu.aspm=-1`:
+/// never on an APU or a host `amdgpu_device_aspm_support_quirk` names,
+/// otherwise whether ASPM runs on the GPU's own link (`pcie_aspm_enabled`).
+pub(crate) fn should_use_aspm(apu: bool) -> bool {
+    if apu || aspm_support_quirk() {
+        return false;
+    }
+    let (Some(device), Some(cap)) = (pci_device(), pci_authority()) else {
+        return false;
+    };
+    narf_bus::pci::device_power::DevicePower::new(cap, device)
+        .aspm_enabled()
+        .unwrap_or(false)
+}
+
+/// `amdgpu_device_aspm_support_quirk` for a discrete GPU: ASPM caused hangs
+/// with these Intel hosts. Linux compares `x86_model` only, against the
+/// model of INTEL_TIGERLAKE_L (0x8c), INTEL_TIGERLAKE (0x8d),
+/// INTEL_ALDERLAKE (0x97), INTEL_ALDERLAKE_L (0x9a), INTEL_RAPTORLAKE (0xb7),
+/// INTEL_RAPTORLAKE_P (0xba) and INTEL_RAPTORLAKE_S (0xbf).
+pub(crate) const fn aspm_quirk_host(intel: bool, model: u16) -> bool {
+    intel && matches!(model, 0x8c | 0x8d | 0x97 | 0x9a | 0xb7 | 0xba | 0xbf)
+}
+
+fn aspm_support_quirk() -> bool {
+    let (intel, model) = host_cpu();
+    aspm_quirk_host(intel, model)
+}
+/// Whether the host CPU is Intel, and its model.
+#[cfg(target_arch = "x86_64")]
+fn host_cpu() -> (bool, u16) {
+    use narf_arch::x86_64::microcode::{vendor, FamilyModelStepping, Vendor};
+    (
+        vendor() == Vendor::Intel,
+        FamilyModelStepping::current().model,
+    )
+}
+/// The quirk is `CONFIG_X86` only: no other host matches it.
+#[cfg(not(target_arch = "x86_64"))]
+fn host_cpu() -> (bool, u16) {
+    (false, 0)
+}
+
 pub fn probe(device: BusDevice, cap: Cap<BusDeviceCap, Write>) -> Result<(), narf_bus::ProbeError> {
     if CONTROLLER.lock().is_some() {
         return Ok(());

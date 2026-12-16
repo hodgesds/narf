@@ -650,15 +650,16 @@ impl ClockManager {
     }
 }
 /// Opt-in power saving (amdgpu_navi22_power_policy): release or restore the
-/// memory/fabric floors `prepare` pinned. `dcn3_update_clocks` sets the UCLK
-/// hard minimum to DML's dramclk when p-state switching is supported and to
-/// the top level when not; the caller passes the admitted value.
+/// memory floor `prepare` pinned. `dcn3_update_clocks` sets the UCLK hard
+/// minimum to DML's dramclk when p-state switching is supported and to the
+/// top level when not; the caller passes the admitted value. DC sets no
+/// FCLK hard minimum, so neither does this.
 impl ClockManager {
     pub(crate) async fn hard_min(&mut self, clock: Clock, khz: u32) -> Result<(), Error> {
         if self.engine.state != State::Configured {
             return Err(Error::Busy);
         }
-        if !matches!(clock, Clock::Memory | Clock::Fabric) {
+        if clock != Clock::Memory {
             return Err(Error::Invalid);
         }
         self.engine.runtime_floor(clock, khz).await
