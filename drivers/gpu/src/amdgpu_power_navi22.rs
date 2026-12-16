@@ -276,6 +276,11 @@ pub struct Info {
     /// table, when the board supports PPT overdrive; `None` otherwise.
     /// `Limits::ppt_range` turns it into the `power1_cap` minimum.
     pub od_power_min_percent: Option<u32>,
+    /// The PCI revision (`pdev->revision`), for SKU quirks.
+    pub revision: u8,
+    /// FirmwareInfo `bios_scratch_reg_startaddr`
+    /// (`adev->bios_scratch_reg_offset`, a dword index).
+    pub scratch_base: u32,
 }
 /// Immutable board configuration. Bytes can be inspected but not modified;
 /// only this module constructs the image accepted by the SMU upload path.
@@ -405,6 +410,8 @@ fn prepare_for<'a>(
     }
     // linux-lit: 60=offsetof(struct atom_firmware_info_v3_4, pplib_pptable_id)
     let table_id = u32_at(fw_info, 60);
+    // linux-lit: 24=offsetof(struct atom_firmware_info_v3_4, bios_scratch_reg_startaddr)
+    let scratch_base = u32_at(fw_info, 24);
     // SMC v2.0 contains one table; v2.1 selects the matching directory ID.
     // No fallback to the other source is allowed after the board selected one.
     let (source, table) = if table_id == 0 {
@@ -478,6 +485,8 @@ fn prepare_for<'a>(
                 table,
             ),
             oem_quirk,
+            revision: identity.revision,
+            scratch_base,
         },
     })
 }

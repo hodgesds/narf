@@ -129,7 +129,9 @@ struct Fake {
     table_flushed: bool,
     invalidates: usize,
     ppt_limit: u32,
-    thm: [u32; 0x6d],
+    thm: [u32; 0x82],
+    /// RCC_BIF_STRAP0.
+    strap: u32,
     smuio_vid: u32,
     mp1_sw: [u32; 2],
     banks: bool,
@@ -176,6 +178,14 @@ impl Io for Fake {
         }
         self.writes.push((0x1_0000 | register, value));
         self.thm[register as usize] = value;
+        Ok(())
+    }
+    fn bif_strap0(&mut self) -> Result<u32, Error> {
+        Ok(self.strap)
+    }
+    fn clear_bios_scratch(&mut self, base: u32) -> Result<(), Error> {
+        self.writes.push((0x2_0000 | (base + 6), 0));
+        self.writes.push((0x2_0000 | (base + 7), 0));
         Ok(())
     }
     fn smuio(&mut self, register: u32) -> Result<u32, Error> {
@@ -290,6 +300,7 @@ impl Io for Fake {
                         | DISALLOW_GPO
                         | SET_GPO_FEATURE_PMASK
                         | OVERRIDE_PCIE_PARAMETERS
+                        | ARM_D3
                 ) {
                     assert_eq!(self.argument, 0);
                 }
@@ -339,6 +350,11 @@ impl Io for Fake {
                         SET_WORKLOAD_MASK | DISALLOW_GPO | SET_GPO_FEATURE_PMASK => 0,
                         GET_PPT_LIMIT => self.ppt_limit,
                         OVERRIDE_PCIE_PARAMETERS => 0,
+                        ENTER_BACO | EXIT_BACO | ARM_D3 => 0,
+                        DISABLE_ALL_FEATURES => {
+                            self.running &= self.sticky;
+                            0
+                        }
                         _ => panic!("unexpected SMU command"),
                     };
                 }
@@ -385,7 +401,8 @@ fn engine() -> Engine<Fake> {
             table_flushed: false,
             invalidates: 0,
             ppt_limit: 186,
-            thm: [0; 0x6d],
+            thm: [0; 0x82],
+            strap: 0,
             smuio_vid: 0x0040_0000,
             mp1_sw: [0, 1],
             banks: true,
@@ -412,6 +429,11 @@ fn engine() -> Engine<Fake> {
         saved_level: ForcedLevel::Auto,
         umd_features: 0,
         pcie_overrides: [None; 2],
+        device: 0x73df,
+        baco_platform: false,
+        scratch_base: None,
+        boot_features: 0,
+        baco: BacoState::Exit,
     }
 }
 fn run<T>(future: impl Future<Output = T>) -> T {
@@ -1127,6 +1149,197 @@ fn smu_navi22_pcie_overrides_follow_update_pcie_parameters() -> TestResult {
 kernel_test_in!(
     "drivers/gpu/smu-navi22",
     smu_navi22_pcie_overrides_follow_update_pcie_parameters
+);
+
+/// A PowerReady owner with the board limits whose hw_init mask carried
+/// FEATURE_BACO (Linux's init mask always does), on a PX-capable board with
+/// BACO circuitry.
+fn baco_engine() -> (Engine<Fake>, crate::amdgpu_vram::Pool) {
+    let (mut e, pool) = powered_engine(0x413f00);
+    e.io.running |= FEATURE_BACO;
+    e.boot_features = e.io.running;
+    e.io.strap = STRAP_PX_CAPABLE;
+    e.check_bxco_support(PLATFORM_CAP_BACO, 0xc1);
+    e.scratch_base = Some(0x5c0);
+    e.io.writes.clear();
+    (e, pool)
+}
+
+/// `smu_v11_0_get_bamaco_support` with `sienna_cichlid_check_bxco_support`.
+fn smu_navi22_bamaco_support_follows_sienna_cichlid() -> TestResult {
+    let (mut e, _pool) = baco_engine();
+    if run(e.bamaco_support()) != Ok(BACO_SUPPORT)
+        || commands(&e.io.writes) != [(RUNNING_LOW, 0), (RUNNING_HIGH, 0)]
+    {
+        return TestResult::Fail("BACO support with FEATURE_BACO running");
+    }
+    // FEATURE_BACO supported at hw_init but no longer enabled.
+    e.io.running &= !FEATURE_BACO;
+    if run(e.bamaco_support()) != Ok(0) {
+        return TestResult::Fail("BACO support without FEATURE_BACO");
+    }
+    e.io.running |= FEATURE_BACO;
+    // sienna_cichlid_check_bxco_support: the board cap and the PX_CAPABLE
+    // strap, outside the excluded SKUs.
+    e.io.strap = 0;
+    e.check_bxco_support(PLATFORM_CAP_BACO, 0xc1);
+    if run(e.bamaco_support()) != Ok(0) {
+        return TestResult::Fail("BACO support without PX_CAPABLE");
+    }
+    e.io.strap = STRAP_PX_CAPABLE;
+    e.check_bxco_support(0, 0xc1);
+    if run(e.bamaco_support()) != Ok(0) {
+        return TestResult::Fail("BACO support without the board cap");
+    }
+    e.device = 0x73a3;
+    e.check_bxco_support(PLATFORM_CAP_BACO, 0);
+    if run(e.bamaco_support()) != Ok(0) {
+        return TestResult::Fail("BACO support on an excluded SKU");
+    }
+    // The SKUs Linux excludes; the RX 6750 XT (73df) is not one.
+    if baco_sku_excluded(0x73df, 0xc1)
+        || baco_sku_excluded(0x73a1, 0x01)
+        || !baco_sku_excluded(0x73a1, 0x00)
+        || !baco_sku_excluded(0x73bf, 0xcf)
+        || !baco_sku_excluded(0x7422, 0x00)
+        || !baco_sku_excluded(0x73a3, 0x00)
+        || !baco_sku_excluded(0x73e3, 0x00)
+    {
+        return TestResult::Fail("sienna_cichlid_check_bxco_support SKUs");
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "drivers/gpu/smu-navi22",
+    smu_navi22_bamaco_support_follows_sienna_cichlid
+);
+
+/// `smu_v11_0_baco_enter`/`_exit` and the ArmD3 path of
+/// `sienna_cichlid_baco_enter`/`_exit`.
+fn smu_navi22_baco_follows_smu_v11_0() -> TestResult {
+    let (mut e, _pool) = baco_engine();
+    if run(e.baco_enter(false)).is_err()
+        || commands(&e.io.writes) != [(ENTER_BACO, BACO_SEQ_BACO)]
+        || e.state != State::Baco
+        || e.baco != BacoState::Enter
+    {
+        return TestResult::Fail("EnterBaco");
+    }
+    // In BACO: supported without a query; nothing else reaches PMFW.
+    e.io.writes.clear();
+    if run(e.bamaco_support()) != Ok(BACO_SUPPORT)
+        || run(e.running_features()) != Err(Error::Busy)
+        || !commands(&e.io.writes).is_empty()
+    {
+        return TestResult::Fail("owner in BACO");
+    }
+    // ExitBaco, the BIOS scratch 6/7 clear, then the exit poll; the owner
+    // retires.
+    e.io.thm[THM_BACO_CNTL as usize] = 0;
+    if run(e.baco_exit(false)).is_err()
+        || commands(&e.io.writes) != [(EXIT_BACO, 0)]
+        || !e.io.writes.contains(&(0x2_0000 | 0x5c6, 0))
+        || !e.io.writes.contains(&(0x2_0000 | 0x5c7, 0))
+        || e.state != State::BacoExited
+        || e.baco != BacoState::Exit
+        || run(e.baco_enter(false)) != Err(Error::Busy)
+    {
+        return TestResult::Fail("ExitBaco");
+    }
+    // Without the scratch base nothing is sent.
+    let (mut e, _pool) = baco_engine();
+    run(e.baco_enter(false)).unwrap();
+    e.scratch_base = None;
+    e.io.writes.clear();
+    if run(e.baco_exit(false)) != Err(Error::Invalid) || !e.io.writes.is_empty() {
+        return TestResult::Fail("ExitBaco without the scratch base");
+    }
+    // Audio function enabled during runtime PM: ArmD3(BACO), and after D0
+    // ArmD3(ULPS); smu_baco->state is untouched and no scratch is written.
+    let (mut e, _pool) = baco_engine();
+    run(e.baco_enter(true)).unwrap();
+    run(e.baco_exit(true)).unwrap();
+    if commands(&e.io.writes) != [(ARM_D3, BACO_SEQ_BACO), (ARM_D3, BACO_SEQ_ULPS)]
+        || e.io.writes.iter().any(|w| w.0 >= 0x2_0000)
+        || e.state != State::BacoExited
+        || e.baco != BacoState::Exit
+    {
+        return TestResult::Fail("ArmD3 path");
+    }
+    // A rejected EnterBaco leaves the owner powered and reusable.
+    let (mut e, _pool) = baco_engine();
+    e.io.reject = Some((ENTER_BACO, 0xff));
+    if run(e.baco_enter(false)) != Err(Error::Rejected(0xff))
+        || e.state != State::PowerReady
+        || e.baco != BacoState::Exit
+    {
+        return TestResult::Fail("rejected EnterBaco");
+    }
+    TestResult::Pass
+}
+kernel_test_in!("drivers/gpu/smu-navi22", smu_navi22_baco_follows_smu_v11_0);
+
+/// `smu_smc_hw_cleanup` before runtime BACO on navy_flounder (MP1 11.0.11):
+/// thermal alert off (`smu_v11_0_set_irq_state(DISABLE)`), then every
+/// feature but BACO off; sienna_cichlid (11.0.7) leaves the features to
+/// PMFW.
+fn smu_navi22_baco_suspend_follows_smu_smc_hw_cleanup() -> TestResult {
+    let (mut e, _pool) = baco_engine();
+    e.io.thm[THM_INT_CTRL as usize] = 0x1234;
+    e.io.mp1_sw[1] = 0;
+    let not_baco = !FEATURE_BACO;
+    if run(e.suspend_for_baco()).is_err()
+        || e.io.thm[THM_INT_CTRL as usize] != 0x1234 | INT_CTRL_INTH_MASK | INT_CTRL_INTL_MASK
+        || e.io.thm[THM_INT_ENA as usize] != 0
+        || e.io.mp1_sw[1] != SW_INT_CTRL_MASK
+        || commands(&e.io.writes)
+            != [
+                (RUNNING_LOW, 0),
+                (RUNNING_HIGH, 0),
+                (DISABLE_FEATURES_LOW, not_baco as u32),
+                (DISABLE_FEATURES_HIGH, (not_baco >> 32) as u32),
+            ]
+        || e.io.running & !e.io.sticky != FEATURE_BACO & !e.io.sticky
+        || e.state != State::PowerReady
+    {
+        return TestResult::Fail("hw cleanup keeping BACO");
+    }
+    // BACO no longer running: DisableAllSmuFeatures.
+    let (mut e, _pool) = baco_engine();
+    e.io.running &= !FEATURE_BACO;
+    run(e.suspend_for_baco()).unwrap();
+    if commands(&e.io.writes)
+        != [
+            (RUNNING_LOW, 0),
+            (RUNNING_HIGH, 0),
+            (DISABLE_ALL_FEATURES, 0),
+        ]
+    {
+        return TestResult::Fail("hw cleanup without BACO");
+    }
+    // sienna_cichlid: PMFW disables the features on BACO entry.
+    let (mut e, _pool) = baco_engine();
+    e.profile = &crate::amdgpu_rdna2::NAVI21;
+    run(e.suspend_for_baco()).unwrap();
+    if !commands(&e.io.writes).is_empty() {
+        return TestResult::Fail("sienna_cichlid features left to PMFW");
+    }
+    // No thermal controller: no THM or MP1 interrupt writes.
+    let (mut e, _pool) = baco_engine();
+    e.limits.as_mut().unwrap().thermal_controller = 0;
+    run(e.suspend_for_baco()).unwrap();
+    if e.io
+        .writes
+        .iter()
+        .any(|w| w.0 >= 0x1_0000 || w.0 == MP1_SW_INT_CTRL)
+    {
+        return TestResult::Fail("thermal alert touched without a controller");
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "drivers/gpu/smu-navi22",
+    smu_navi22_baco_suspend_follows_smu_smc_hw_cleanup
 );
 
 fn smu_navi22_power_setup_faults_never_replay_or_release() -> TestResult {

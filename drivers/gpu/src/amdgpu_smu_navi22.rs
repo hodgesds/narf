@@ -11,6 +11,7 @@
 //! `smu_cmn_get_metrics_table` caches them (nothing here refreshes on a
 //! timer), and the owner arms the SMU11 THM/MP1 alert sources
 //! (`smu_v11_0_set_irq_state`).
+use crate::amdgpu_nbio_v2_3::{RCC_BIF_STRAP0, STRAP_PX_CAPABLE};
 use crate::amdgpu_smu_navi22_telemetry::{self as telemetry, METRICS_BYTES, METRICS_TABLE};
 pub use crate::amdgpu_smu_navi22_telemetry::{Layout, Limits, Metrics, Sensor, Value};
 use crate::{amdgpu::AmdGpu, amdgpu_discovery as discovery, amdgpu_smc_firmware as firmware};
@@ -62,7 +63,43 @@ const GET_PPT_LIMIT: u32 = 0x33; // linux: PPSMC_MSG_GetPptLimit
 const SET_PPT_LIMIT: u32 = 0x32; // linux: PPSMC_MSG_SetPptLimit
 const REENABLE_ACDC_INTERRUPT: u32 = 0x34; // linux: PPSMC_MSG_ReenableAcDcInterrupt
 const OVERRIDE_PCIE_PARAMETERS: u32 = 0x20; // linux: PPSMC_MSG_OverridePcieParameters
-                                            // smu_v11_0_7_ppsmc.h runtime feature and GFXOFF messages.
+const DISABLE_ALL_FEATURES: u32 = 0x7; // linux: PPSMC_MSG_DisableAllSmuFeatures
+const ENTER_BACO: u32 = 0x15; // linux: PPSMC_MSG_EnterBaco
+const EXIT_BACO: u32 = 0x16; // linux: PPSMC_MSG_ExitBaco
+const ARM_D3: u32 = 0x17; // linux: PPSMC_MSG_ArmD3
+/// amdgpu_dpm.h `BACO_SUPPORT`, as `amdgpu_device_supports_baco` returns
+/// it (sienna_cichlid has no MACO).
+pub const BACO_SUPPORT: u8 = 1;
+/// amdgpu_smu.h `enum smu_baco_seq`: the EnterBaco / ArmD3 argument.
+// linux-lit: 0=BACO_SEQ_BACO; 3=BACO_SEQ_ULPS
+const BACO_SEQ_BACO: u32 = 0;
+const BACO_SEQ_ULPS: u32 = 3;
+// linux: SMU_11_0_7_PP_PLATFORM_CAP_BACO
+const PLATFORM_CAP_BACO: u32 = 0x8;
+// linux-lit: 21=FEATURE_BACO_BIT
+const FEATURE_BACO: u64 = 1 << 21;
+/// `smu_v11_0_poll_baco_exit`: up to 100 polls, 1 ms apart, while
+/// THM_BACO_CNTL bit 8 is set.
+// linux: n/a (literal loop < 100 and 0x100 in smu_v11_0.c:smu_v11_0_poll_baco_exit)
+const BACO_EXIT_POLLS: u32 = 100;
+const BACO_EXIT_BUSY: u32 = 0x100;
+/// `enum smu_baco_state`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BacoState {
+    Exit,
+    Enter,
+}
+/// `sienna_cichlid_check_bxco_support`'s SKU list: BACO entry/exit is
+/// disabled on these (device, revision) pairs "to avoid hardware
+/// intermittent failures".
+pub(crate) fn baco_sku_excluded(device: u16, revision: u8) -> bool {
+    // linux: n/a (literal PCI ids in sienna_cichlid_ppt.c:sienna_cichlid_check_bxco_support)
+    matches!(
+        (device, revision),
+        (0x73a1, 0x00) | (0x73bf, 0xcf) | (0x7422, 0x00) | (0x73a3, 0x00) | (0x73e3, 0x00)
+    )
+}
+// smu_v11_0_7_ppsmc.h runtime feature and GFXOFF messages.
 const ENABLE_FEATURES_LOW: u32 = 0x8; // linux: PPSMC_MSG_EnableSmuFeaturesLow
 const ENABLE_FEATURES_HIGH: u32 = 0x9; // linux: PPSMC_MSG_EnableSmuFeaturesHigh
 const DISABLE_FEATURES_LOW: u32 = 0xa; // linux: PPSMC_MSG_DisableSmuFeaturesLow
@@ -158,6 +195,8 @@ pub(crate) const THM_INT_CTRL: u32 = 0x0b;
 pub(crate) const CG_FDO_CTRL1: u32 = 0x68;
 // linux: mmCG_THERMAL_STATUS
 pub(crate) const CG_THERMAL_STATUS: u32 = 0x6c;
+// linux: mmTHM_BACO_CNTL
+pub(crate) const THM_BACO_CNTL: u32 = 0x81;
 // THM_THERMAL_INT_CTRL / _ENA fields (thm_11_0_2_sh_mask.h).
 // linux-ctx: reset
 // linux: THM_THERMAL_INT_CTRL__DIG_THERM_INTH_MASK
@@ -343,6 +382,13 @@ pub enum State {
     AwaitingReply {
         display_power_ready: bool,
     },
+    /// PMFW accepted EnterBaco or ArmD3(BACO): only the matching exit may
+    /// follow.
+    Baco,
+    /// A BACO entry or exit message is in flight; cancellation leaves it.
+    BacoTransition,
+    /// BACO was exited: this owner retired; the rebuild makes a new one.
+    BacoExited,
     Failed,
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -398,6 +444,10 @@ trait Io {
     fn thm(&mut self, register: u32) -> Result<u32, Error>;
     fn set_thm(&mut self, register: u32, value: u32) -> Result<(), Error>;
     fn smuio(&mut self, register: u32) -> Result<u32, Error>;
+    /// RREG32_SOC15(NBIO, 0, mmRCC_BIF_STRAP0).
+    fn bif_strap0(&mut self) -> Result<u32, Error>;
+    /// WREG32(bios_scratch_reg_offset + 6 and + 7, 0).
+    fn clear_bios_scratch(&mut self, base: u32) -> Result<(), Error>;
     /// RREG32_PCIE(MP1_FIRMWARE_FLAGS) (`smu_v11_0_check_fw_status`).
     fn firmware_flags(&mut self) -> Result<u32, Error>;
     /// Monotonic nanoseconds: the `jiffies` the metrics cache is aged by.
@@ -503,12 +553,12 @@ impl Io for Mmio {
         Ok(())
     }
     fn thm(&mut self, register: u32) -> Result<u32, Error> {
-        let at = Self::bank(self.thm, register, CG_THERMAL_STATUS)?;
-        // SAFETY: THM bank bounded through CG_THERMAL_STATUS at construction.
+        let at = Self::bank(self.thm, register, THM_BACO_CNTL)?;
+        // SAFETY: THM bank bounded through THM_BACO_CNTL at construction.
         Ok(unsafe { self.regs.read32(at) })
     }
     fn set_thm(&mut self, register: u32, value: u32) -> Result<(), Error> {
-        let at = Self::bank(self.thm, register, CG_THERMAL_STATUS)?;
+        let at = Self::bank(self.thm, register, THM_BACO_CNTL)?;
         // SAFETY: same bounds; the SMU owner exclusively owns THM alerts.
         unsafe { self.regs.write32(at, value) };
         Ok(())
@@ -517,6 +567,25 @@ impl Io for Mmio {
         let at = Self::bank(self.smuio, register, SVI0_TEL_PLANE0)?;
         // SAFETY: SMUIO bank bounded through SVI0_TEL_PLANE0; read-only.
         Ok(unsafe { self.regs.read32(at) })
+    }
+    fn bif_strap0(&mut self) -> Result<u32, Error> {
+        let at = Self::bank(self.nbio, RCC_BIF_STRAP0, 0x12d)?;
+        // SAFETY: the NBIO base-2 bank was bounded through
+        // REMAP_HDP_MEM_FLUSH_CNTL at construction; a read-only strap.
+        Ok(unsafe { self.regs.read32(at) })
+    }
+    fn clear_bios_scratch(&mut self, base: u32) -> Result<(), Error> {
+        let last = (u64::from(base) + 7) * 4;
+        if last + 4 > self.regs.len {
+            return Err(Error::Invalid);
+        }
+        for register in [6, 7] {
+            // SAFETY: BIOS_SCRATCH_6/7 lie inside the mapped register BAR
+            // (checked above); the SMU owner's BACO exit owns them, as
+            // smu_v11_0_baco_set_state does.
+            unsafe { self.regs.write32((u64::from(base) + register) * 4, 0) };
+        }
+        Ok(())
     }
     fn now_ns(&self) -> u64 {
         narf_time::monotonic_ns()
@@ -669,6 +738,17 @@ struct Engine<I: Io> {
     /// `OverridePcieParameters` arguments `smu_smc_hw_setup` sends before
     /// `EnableAllSmuFeatures` ([`pcie_overrides`]).
     pcie_overrides: [Option<u32>; 2],
+    /// The PCI device id (`adev->pdev->device`).
+    device: u16,
+    /// `smu_baco->platform_support` ([`Self::check_bxco_support`]).
+    baco_platform: bool,
+    /// `adev->bios_scratch_reg_offset` from the board's FirmwareInfo.
+    scratch_base: Option<u32>,
+    /// The features running after hw_init: the SUPPORTED list
+    /// `smu_smc_hw_setup` records.
+    boot_features: u64,
+    /// `smu_baco->state`.
+    baco: BacoState,
 }
 /// `sienna_cichlid_set_power_profile_mode`'s CUSTOM argument check: no
 /// parameters, or ten whose first is a clock index below three (NARF also
@@ -961,7 +1041,174 @@ impl<I: Io> Engine<I> {
             State::Failed
         };
         self.protection = result.ok().map(|status| status.enabled & PROTECTION);
+        self.boot_features = result.map_or(0, |status| status.enabled);
         result
+    }
+    /// `sienna_cichlid_check_bxco_support`, run with the power-table
+    /// check: the board's BACO circuitry cap and the RCC_BIF_STRAP0
+    /// PX_CAPABLE strap, except on the SKUs Linux excludes. An unreadable
+    /// strap counts as not capable.
+    fn check_bxco_support(&mut self, platform_caps: u32, revision: u8) {
+        self.baco_platform = platform_caps & PLATFORM_CAP_BACO != 0
+            && matches!(
+                self.access(|io| io.bif_strap0()),
+                Ok(Ok(strap)) if strap & STRAP_PX_CAPABLE != 0
+            )
+            && !baco_sku_excluded(self.device, revision);
+    }
+    /// `smu_v11_0_get_bamaco_support`: nothing without `platform_support`
+    /// (sienna_cichlid has no MACO); already in BACO, supported;
+    /// FEATURE_BACO supported at hw_init but no longer running, not
+    /// supported.
+    async fn bamaco_support(&mut self) -> Result<u8, Error> {
+        if !self.baco_platform {
+            return Ok(0);
+        }
+        if self.baco == BacoState::Enter {
+            return Ok(BACO_SUPPORT);
+        }
+        if self.boot_features & FEATURE_BACO != 0 {
+            let resume = self.begin_runtime().await?;
+            let result = self.running().await;
+            self.end_runtime(resume, &result);
+            if result? & FEATURE_BACO == 0 {
+                return Ok(0);
+            }
+        }
+        Ok(BACO_SUPPORT)
+    }
+    /// `smu_smc_hw_cleanup` when runtime PM suspends through BACO:
+    /// `smu_v11_0_disable_thermal_alert` (with a thermal controller,
+    /// `smu_v11_0_set_irq_state(DISABLE)` masks THM L2H/H2L, clears
+    /// THM_THERMAL_INT_ENA and masks the MP1 software interrupt), then
+    /// `smu_disable_dpms` with `use_baco`: sienna_cichlid (MP1 11.0.7)
+    /// leaves the features to PMFW's BACO entry; navy_flounder and the
+    /// other MP1 11.0.x parts disable every feature but BACO while it runs
+    /// (`smu_cmn_disable_all_features_with_exception`), else every feature
+    /// (`smu_system_features_control(false)`, not permitted under SCPM).
+    async fn suspend_for_baco(&mut self) -> Result<(), Error> {
+        let limits = self.limits.ok_or(Error::Invalid)?;
+        let resume = self.begin_runtime().await?;
+        let result = async {
+            if limits.thermal_controller != 0 {
+                self.access(|io| {
+                    let ctrl = io.thm(THM_INT_CTRL)?;
+                    if ctrl == u32::MAX {
+                        return Err(Error::DeviceGone);
+                    }
+                    io.set_thm(THM_INT_CTRL, ctrl | INT_CTRL_INTH_MASK | INT_CTRL_INTL_MASK)?;
+                    io.set_thm(THM_INT_ENA, 0)?;
+                    let ctrl = io.read(MP1_SW_INT_CTRL);
+                    io.write(MP1_SW_INT_CTRL, ctrl | SW_INT_CTRL_MASK);
+                    Ok(())
+                })??;
+            }
+            if self.profile.psp_version == (11, 0, 7) {
+                return Ok(());
+            }
+            if self.running().await? & FEATURE_BACO != 0 {
+                let mask = !FEATURE_BACO;
+                self.command(DISABLE_FEATURES_LOW, mask as u32).await?;
+                self.command(DISABLE_FEATURES_HIGH, (mask >> 32) as u32)
+                    .await?;
+            } else if !self.scpm {
+                self.command(DISABLE_ALL_FEATURES, 0).await?;
+            }
+            Ok(())
+        }
+        .await;
+        self.end_runtime(resume, &result);
+        result
+    }
+    /// One BACO message from a powered owner (entry) or a BACO owner
+    /// (exit). A clean rejection restores the previous state; anything else
+    /// is terminal, and cancellation leaves `BacoTransition`.
+    async fn baco_message(
+        &mut self,
+        message: u32,
+        parameter: u32,
+        enter: bool,
+    ) -> Result<(), Error> {
+        self.check_runtime_mailbox().await?;
+        let resume = self.state;
+        let allowed = if enter {
+            matches!(resume, State::PowerReady | State::DisplayPowerReady)
+        } else {
+            resume == State::Baco
+        };
+        if !allowed {
+            return Err(Error::Busy);
+        }
+        self.state = State::BacoTransition;
+        let result = self.command(message, parameter).await.map(|_| ());
+        self.state = match (&result, enter) {
+            (Ok(()), true) => State::Baco,
+            (Ok(()), false) => State::BacoExited,
+            (Err(Error::Rejected(_)), _) => resume,
+            (Err(_), _) => State::Failed,
+        };
+        result
+    }
+    /// `smu_v11_0_baco_set_state`: EnterBaco(D3HOT_BACO_SEQUENCE) on MP1
+    /// 11.0.11, or ExitBaco then the BIOS scratch 6/7 clear for the coming
+    /// ASIC re-init; nothing when already in that state.
+    async fn baco_set_state(&mut self, state: BacoState) -> Result<(), Error> {
+        if self.baco == state {
+            self.access(|_| ())?;
+            return Ok(());
+        }
+        match state {
+            // linux-lit: 0=D3HOT_BACO_SEQUENCE (smu_v11_0.c; no MACO, so never BAMACO)
+            BacoState::Enter => self.baco_message(ENTER_BACO, 0, true).await?,
+            BacoState::Exit => {
+                let base = self.scratch_base.ok_or(Error::Invalid)?;
+                self.baco_message(EXIT_BACO, 0, false).await?;
+                self.access(|io| io.clear_bios_scratch(base))??;
+            }
+        }
+        self.baco = state;
+        Ok(())
+    }
+    /// `sienna_cichlid_baco_enter`: with the audio function enabled during
+    /// runtime PM (`armd3`), ArmD3(BACO_SEQ_BACO) and PMFW enters BACO on
+    /// the functions' D3; otherwise `smu_v11_0_baco_enter` (EnterBaco, then
+    /// 10 ms).
+    async fn baco_enter(&mut self, armd3: bool) -> Result<(), Error> {
+        if armd3 {
+            return self.baco_message(ARM_D3, BACO_SEQ_BACO, true).await;
+        }
+        self.baco_set_state(BacoState::Enter).await?;
+        self.sleep_ms(10).await;
+        Ok(())
+    }
+    /// msleep/usleep_range of the BACO sequences; register models yield.
+    async fn sleep_ms(&mut self, ms: u64) {
+        #[cfg(feature = "kernel-test")]
+        if self.io.wait_poll_limit().is_some() {
+            narf_scheduler::yield_now().await;
+            return;
+        }
+        narf_time::SleepUntil::new(narf_time::Deadline::after_ms(ms).as_instant()).await;
+    }
+    /// `sienna_cichlid_baco_exit`: with `armd3`, 10 ms for PMFW's D-state
+    /// handling, then ArmD3(BACO_SEQ_ULPS); otherwise
+    /// `smu_v11_0_baco_exit` (ExitBaco and the scratch clear, then
+    /// `smu_v11_0_poll_baco_exit`).
+    async fn baco_exit(&mut self, armd3: bool) -> Result<(), Error> {
+        if armd3 {
+            self.sleep_ms(10).await;
+            return self.baco_message(ARM_D3, BACO_SEQ_ULPS, false).await;
+        }
+        self.baco_set_state(BacoState::Exit).await?;
+        // PMFW finished the exit once THM_BACO_CNTL bit 8 clears; Linux
+        // proceeds after 100 polls either way.
+        for _ in 0..BACO_EXIT_POLLS {
+            self.sleep_ms(1).await;
+            if self.access(|io| io.thm(THM_BACO_CNTL))?? & BACO_EXIT_BUSY == 0 {
+                break;
+            }
+        }
+        Ok(())
     }
     /// Linux's pre-poll (`smu_msg_v1_send_msg`): a command that timed out
     /// still owns the mailbox, so the next runtime command first waits up
@@ -2090,7 +2337,7 @@ impl Smu {
                         &[(5, 0, 0), (5, 0, 1), (5, 0, 2), (5, 0, 3), (5, 0, 4)],
                         0xd1, // linux-lit: 0xd1=mmHDP_READ_CACHE_INVALIDATE
                     ),
-                    thm: runtime_bank(gpu, discovery::HW_ID_THM, CG_THERMAL_STATUS).ok(),
+                    thm: runtime_bank(gpu, discovery::HW_ID_THM, THM_BACO_CNTL).ok(),
                     smuio: runtime_bank(gpu, discovery::HW_ID_SMUIO, SVI0_TEL_PLANE0).ok(),
                     pcie: optional(discovery::HW_ID_NBIF, &nbio_versions, PCIE_DATA2),
                     vram: gpu.fb_bar,
@@ -2135,6 +2382,11 @@ impl Smu {
                 saved_level: ForcedLevel::Auto,
                 umd_features: 0,
                 pcie_overrides: [None; 2],
+                device: gpu.chip.did,
+                baco_platform: false,
+                scratch_base: None,
+                boot_features: 0,
+                baco: BacoState::Exit,
             },
         })
     }
@@ -2182,6 +2434,9 @@ impl Smu {
         }));
         self.engine.pcie_overrides = pcie_overrides(gen, lane, pcie);
         self.engine.limits = limits;
+        self.engine
+            .check_bxco_support(info.platform_caps, info.revision);
+        self.engine.scratch_base = Some(info.scratch_base);
         Ok(())
     }
     /// Run board calibration and enable the uploaded table's boot policy
@@ -2328,6 +2583,47 @@ impl Smu {
     /// Opt-in bits enabled at runtime through `update_gating_features`.
     pub fn gating_features(&self) -> u64 {
         self.engine.gating_allowed
+    }
+    /// `amdgpu_device_supports_baco` (`smu_v11_0_get_bamaco_support`):
+    /// `BACO_SUPPORT`, or 0 without board BACO support or when the query
+    /// fails.
+    pub async fn bamaco_support(&mut self) -> u8 {
+        self.engine.bamaco_support().await.unwrap_or(0)
+    }
+    pub fn baco_state(&self) -> BacoState {
+        self.engine.baco
+    }
+    /// `smu_suspend`'s `smu_smc_hw_cleanup` for runtime PM through BACO:
+    /// thermal alert off, then every feature but BACO off (PMFW does that
+    /// itself on sienna_cichlid).
+    ///
+    /// # Safety
+    /// As [`Self::baco_enter`], which must follow.
+    pub async unsafe fn suspend_for_baco(&mut self) -> Result<(), Error> {
+        self.engine.suspend_for_baco().await
+    }
+    /// `sienna_cichlid_baco_enter`. For runtime PM with the audio function
+    /// enabled (`armd3`), ArmD3(BACO): PMFW enters on the next D3 of both
+    /// functions. Otherwise EnterBaco, then the 10 ms of
+    /// `smu_v11_0_baco_enter`.
+    ///
+    /// # Safety
+    /// Every engine, display, IH and CPU accessor of this GPU is quiesced
+    /// and client VRAM is evicted; until the matching [`Self::baco_exit`]
+    /// only the PCI layer touches the function.
+    pub async unsafe fn baco_enter(&mut self, armd3: bool) -> Result<(), Error> {
+        self.engine.baco_enter(armd3).await
+    }
+    /// `sienna_cichlid_baco_exit`: after the PCI layer restored D0, wait
+    /// 10 ms and ArmD3(ULPS) (`armd3`), else ExitBaco, clear
+    /// BIOS_SCRATCH_6/7 for the coming ASIC re-init and wait for PMFW
+    /// (`smu_v11_0_poll_baco_exit`). The owner retires either way: the card
+    /// is rebuilt.
+    ///
+    /// # Safety
+    /// As [`Self::baco_enter`]; the PCI function is back in D0.
+    pub async unsafe fn baco_exit(&mut self, armd3: bool) -> Result<(), Error> {
+        self.engine.baco_exit(armd3).await
     }
     /// The board table's `FeaturesToRun` (0 before the table upload).
     pub fn board_features(&self) -> u64 {
