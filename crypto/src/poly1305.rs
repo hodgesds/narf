@@ -182,6 +182,10 @@ pub struct Poly1305 {
     s: [u32; 4],
     buffer: [u8; 16],
     buffer_len: usize,
+    /// The radix-2^64 x86_64 path, which replaces the limbs above when
+    /// set (`crate::arch::x86_64::poly1305`).
+    #[cfg(all(target_arch = "x86_64", any(test, feature = "kernel")))]
+    fast: Option<crate::arch::x86_64::poly1305::Poly64>,
 }
 
 /// SEC-C2 (#1551): `r` and `s` ARE the one-time key halves and
@@ -228,6 +232,9 @@ impl Poly1305 {
             s,
             buffer: [0; 16],
             buffer_len: 0,
+            #[cfg(all(target_arch = "x86_64", any(test, feature = "kernel")))]
+            fast: crate::arch::x86_64::poly1305::lib_enabled()
+                .then(|| crate::arch::x86_64::poly1305::Poly64::new(key)),
         }
     }
 
@@ -245,6 +252,11 @@ impl Poly1305 {
 
     /// Update the state with variable-length data.
     pub fn update(&mut self, data: &[u8]) {
+        #[cfg(all(target_arch = "x86_64", any(test, feature = "kernel")))]
+        if let Some(f) = &mut self.fast {
+            f.update(data);
+            return;
+        }
         let mut pos = 0;
         while pos < data.len() {
             let take = core::cmp::min(16 - self.buffer_len, data.len() - pos);
@@ -262,6 +274,10 @@ impl Poly1305 {
 
     /// Finalize the authentication tag.
     pub fn finalize(mut self) -> [u8; 16] {
+        #[cfg(all(target_arch = "x86_64", any(test, feature = "kernel")))]
+        if let Some(f) = self.fast.take() {
+            return f.finalize();
+        }
         if self.buffer_len > 0 {
             let b = self.buffer[..self.buffer_len].to_vec();
             self.process_block(&b);
@@ -281,4 +297,14 @@ impl Poly1305 {
 
         tag
     }
+}
+
+/// The 26-bit-limb tag of `m`, whatever the CPU offers (host tests
+/// compare the x86_64 radix-2^64 path against it).
+#[cfg(all(test, target_arch = "x86_64"))]
+pub(crate) fn poly1305_portable_for_test(key: &[u8; 32], m: &[u8]) -> [u8; 16] {
+    let mut p = Poly1305::new(key);
+    p.fast = None;
+    p.update(m);
+    p.finalize()
 }

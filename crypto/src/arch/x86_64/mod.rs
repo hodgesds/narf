@@ -12,7 +12,13 @@
 #[cfg(any(test, feature = "kernel"))]
 pub(crate) mod blake2s;
 #[cfg(any(test, feature = "kernel"))]
+pub(crate) mod chacha;
+#[cfg(feature = "kernel")]
+mod chapoly;
+#[cfg(any(test, feature = "kernel"))]
 pub(crate) mod hashes;
+#[cfg(any(test, feature = "kernel"))]
+pub(crate) mod poly1305;
 #[cfg(any(test, feature = "kernel"))]
 pub(crate) mod sha1;
 #[cfg(any(test, feature = "kernel"))]
@@ -39,4 +45,5 @@ pub(crate) fn register_all() -> Vec<String> {
 #[cfg(feature = "kernel")]
 fn register_hashes(failed: &mut Vec<String>) {
     hashes::register_hashes(failed);
+    chapoly::register(failed);
 }

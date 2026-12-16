@@ -147,6 +147,12 @@ pub fn chacha20_init(key: &[u8; 32], nonce: &[u8; 12], counter: u32) -> [u32; 16
 /// Reference: <https://datatracker.ietf.org/doc/html/rfc8439#section-2.4>
 pub fn chacha20_xor(key: &[u8; 32], nonce: &[u8; 12], counter: u32, data: &mut [u8]) {
     let mut state = chacha20_init(key, nonce, counter);
+    // SSSE3 / AVX2 / AVX-512VL past one block (`arch::x86_64::chacha`).
+    #[cfg(all(target_arch = "x86_64", any(test, feature = "kernel")))]
+    if crate::arch::x86_64::chacha::lib_xor(&mut state, data, 20) {
+        zeroize::Zeroize::zeroize(&mut state);
+        return;
+    }
     let mut block = [0u8; 64];
 
     let chunks = data.chunks_mut(64);

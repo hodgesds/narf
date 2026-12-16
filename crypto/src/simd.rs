@@ -234,6 +234,15 @@ pub fn force_portable_for_test(on: bool) {
     let _ = on;
 }
 
+/// Whether [`force_portable_for_test`] is on. Scalar fast paths that
+/// need no section (the radix-2^64 Poly1305) honour it too.
+pub(crate) fn portable_forced() -> bool {
+    #[cfg(target_arch = "x86_64")]
+    return FORCE_PORTABLE.load(Ordering::Relaxed);
+    #[cfg(not(target_arch = "x86_64"))]
+    false
+}
+
 /// Sixteen saved XMM registers. 16-byte aligned for `movdqa`.
 #[cfg(all(target_arch = "x86_64", any(test, feature = "kernel")))]
 #[repr(C, align(16))]

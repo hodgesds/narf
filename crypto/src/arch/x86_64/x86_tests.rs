@@ -271,3 +271,123 @@ fn smoke_x86_blake2s_library_matches_portable() -> TestResult {
     TestResult::Pass
 }
 kernel_test_in!("crypto/x86", smoke_x86_blake2s_library_matches_portable);
+
+/// The generic driver registered for `name`, if any (the arm64 lane
+/// brings several; their driver names are theirs).
+fn generic_of(name: &str) -> Option<String> {
+    list()
+        .iter()
+        .find(|r| r.info.name == name && r.info.priority == crate::api::PRIORITY_GENERIC)
+        .map(|r| r.info.driver.clone())
+}
+
+fn smoke_x86_chacha_drivers() -> TestResult {
+    use super::chacha::{supported, ChaIsa};
+    use crate::api::{alloc_aead_driver, alloc_skcipher_driver};
+    if !caps().ssse3 {
+        return TestResult::Skip("no SSSE3");
+    }
+    let key = pattern(32, 0x42);
+    for isa in ChaIsa::ALL {
+        let sfx = isa.suffix();
+        let aead = format!("rfc7539-chacha20-poly1305-{sfx}");
+        if registered(&aead) != supported(isa) {
+            return fail(format!("{aead}: registered != {}", supported(isa)));
+        }
+        if !supported(isa) {
+            continue;
+        }
+        let (Ok(mut a), Ok(mut g)) = (
+            alloc_aead_driver(&aead),
+            alloc_aead_driver("rfc7539-chacha20-poly1305-generic"),
+        ) else {
+            return fail(format!("{aead}: allocation failed"));
+        };
+        kt_assert!(a.setkey(&key).is_ok() && g.setkey(&key).is_ok());
+        let nonce = pattern(12, 3);
+        for &n in LENS {
+            let pt = pattern(n, 5);
+            let aad = pattern(n % 37, 6);
+            let sealed = a.seal_sync(&nonce, &aad, &pt);
+            if sealed.is_err() || sealed != g.seal_sync(&nonce, &aad, &pt) {
+                return fail(format!("{aead} seal differs at {n} bytes"));
+            }
+            let sealed = sealed.unwrap_or_default();
+            kt_assert_eq!(a.open_sync(&nonce, &aad, &sealed), Ok(pt.clone()));
+            let mut bad = sealed.clone();
+            if let Some(b) = bad.last_mut() {
+                *b ^= 1;
+            }
+            kt_assert_eq!(
+                a.open_sync(&nonce, &aad, &bad),
+                Err(crate::api::CryptoError::Auth)
+            );
+        }
+        match fuzz_driver(&aead, 2000) {
+            Ok(true) => {}
+            other => return fail(format!("{aead} fuzz: {other:?}")),
+        }
+        // The plain skciphers register once their generic drivers and
+        // vectors exist (arm64 lane); check them when they do.
+        for name in ["chacha20", "xchacha20", "xchacha12"] {
+            let driver = format!("{name}-{sfx}");
+            let (true, Some(generic)) = (registered(&driver), generic_of(name)) else {
+                continue;
+            };
+            let iv = pattern(if name == "chacha20" { 16 } else { 32 }, 1);
+            let (Ok(mut d), Ok(mut gen)) = (
+                alloc_skcipher_driver(&driver),
+                alloc_skcipher_driver(&generic),
+            ) else {
+                return fail(format!("{driver}: allocation failed"));
+            };
+            kt_assert!(d.setkey(&key).is_ok() && gen.setkey(&key).is_ok());
+            for &n in LENS {
+                let m = pattern(n, 2);
+                let c = d.encrypt_sync(&iv, &m);
+                if c.is_err() || c != gen.encrypt_sync(&iv, &m) {
+                    return fail(format!("{driver} differs at {n} bytes"));
+                }
+            }
+            match fuzz_driver(&driver, 2000) {
+                Ok(true) => {}
+                other => return fail(format!("{driver} fuzz: {other:?}")),
+            }
+        }
+    }
+    TestResult::Pass
+}
+kernel_test_in!("crypto/x86", smoke_x86_chacha_drivers);
+
+/// The library ChaCha20, Poly1305 and ChaCha20-Poly1305 give the same
+/// output with the x86 paths on and forced off.
+fn smoke_x86_chacha_library_matches_portable() -> TestResult {
+    if !caps().ssse3 {
+        return TestResult::Skip("no SSSE3");
+    }
+    let key: [u8; 32] = core::array::from_fn(|i| (i * 11 + 1) as u8);
+    let nonce: [u8; 12] = core::array::from_fn(|i| (i * 5) as u8);
+    let run = |n: usize| {
+        let mut ks = pattern(n, 1);
+        crate::chacha20::chacha20_xor(&key, &nonce, u32::MAX - 1, &mut ks);
+        let mut p = crate::poly1305::Poly1305::new(&key);
+        for piece in ks.chunks(23) {
+            p.update(piece);
+        }
+        let tag = p.finalize();
+        let mut sealed = pattern(n, 4);
+        let atag = crate::aead::chacha20_poly1305_seal(&key, &nonce, &ks[..n % 40], &mut sealed);
+        (ks, tag, sealed, atag)
+    };
+    for &n in LENS {
+        let fast = run(n);
+        force_portable_for_test(true);
+        let slow = run(n);
+        force_portable_for_test(false);
+        if fast != slow {
+            return fail(format!("ChaCha/Poly1305 library differs at {n} bytes"));
+        }
+    }
+    TestResult::Pass
+}
+kernel_test_in!("crypto/x86", smoke_x86_chacha_library_matches_portable);
