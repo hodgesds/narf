@@ -2,3 +2,7 @@
 # x86_64 driver. Load firmware from the normal kernel firmware registry.
 [drivers.accel]
 intel_npu = "m"
+
+[drivers.bluetooth]
+btintel_pcie = "y"
+btusb = "y"
