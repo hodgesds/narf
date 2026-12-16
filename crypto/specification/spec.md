@@ -321,6 +321,15 @@ handles supply fresh kernel entropy for ordinary callers.
   aarch64 needs no section — exception entry saves the FP/SIMD file.
 - `hwaccel_status()` reports the CPU features probed by `accel` and the
   `(algorithm, driver)` pairs currently selected above the generic set.
+- Offload drivers queue requests per device the way Linux's CCP does:
+  idle engine queues are taken round-robin, then up to 100 requests
+  wait for one, then requests that may backlog are accepted with
+  `-EBUSY` and the rest refused with `-ENOSPC`.
+- Loadable modules provide algorithms and hwrng sources through the
+  `narf_crypto_*` / `narf_hwrng_*` exports (`modules/src/kabi_crypto.rs`,
+  ABI version 1: hash, skcipher and AEAD kinds; synchronous callback).
+  The self-test of a module algorithm runs from a kernel task after
+  the module is Live.
 - `/proc/crypto` is `list()`.
 - The parity ledger against Linux's hardware crypto is
   `crypto/research/linux-hw-crypto-gaps.tsv`.
