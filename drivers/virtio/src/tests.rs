@@ -1945,58 +1945,57 @@ fn smoke_virtio_rng_pci_probe() -> TestResult {
     if !rng_pci::is_probed() {
         return TestResult::Fail("rng probe did not install controller");
     }
+    // The controller is an hwrng source at the default quality.
+    if narf_crypto::hwrng::quality_of(rng_pci::HWRNG_NAME) != Some(1024) {
+        return TestResult::Fail("virtio_rng.0 is not registered with the hwrng core");
+    }
+    if narf_crypto::hwrng::current_name() == rng_pci::HWRNG_NAME {
+        let mut buf = [0u8; 48];
+        match narf_crypto::hwrng::read(&mut buf, true) {
+            Ok(n) if n > 0 && buf[..n].iter().any(|&b| b != 0) => {}
+            _ => return TestResult::Fail("hwrng read of virtio_rng.0 returned nothing"),
+        }
+    }
     TestResult::Pass
 }
 kernel_test_in!("drivers/virtio/rng-pci", smoke_virtio_rng_pci_probe);
 
-fn smoke_virtio_rng_seed_fill_loop() -> TestResult {
+fn smoke_virtio_rng_hwrng_read_contract() -> TestResult {
     use crate::pci::VirtioPciError;
-    use crate::rng_pci::fill_seed_from_reads;
+    use crate::rng_pci::hwrng_read_from;
+    use narf_crypto::hwrng::HwRngError;
 
-    // Partial completions concatenate in order: a device that
-    // writes 5 bytes, then the remaining 27, fills the seed with
-    // the first chunk's bytes first. Distinct per-chunk patterns
-    // prove order, not just length.
-    let script = [(5usize, 0xA1u8), (27usize, 0xB2u8)];
-    let mut step = 0usize;
-    let mut read = |out: &mut [u8]| -> Result<usize, VirtioPciError> {
-        if step >= script.len() {
-            return Err(VirtioPciError::NoQueues);
-        }
-        let (n, tag) = script[step];
-        step += 1;
-        let n = n.min(out.len());
-        out[..n].fill(tag);
-        Ok(n)
+    // A short completion is passed through as a short read, in order.
+    let mut short = |out: &mut [u8]| -> Result<usize, VirtioPciError> {
+        out[..5].fill(0xA1);
+        Ok(5)
     };
-    let mut seed = [0u8; 32];
-    if fill_seed_from_reads(&mut seed, &mut read).is_err() {
-        return TestResult::Fail("partial-read seed fill refused");
+    let mut buf = [0u8; 32];
+    if hwrng_read_from(&mut buf, &mut short) != Ok(5) || buf[..5] != [0xA1; 5] {
+        return TestResult::Fail("short completion not passed through");
     }
-    if seed[..5].iter().any(|&b| b != 0xA1) || seed[5..].iter().any(|&b| b != 0xB2) {
-        return TestResult::Fail("partial-read seed bytes out of order");
+    // A zero completion is an empty read for the core to handle, and
+    // a device that claims more than the buffer is clamped.
+    let mut empty = |_out: &mut [u8]| -> Result<usize, VirtioPciError> { Ok(0) };
+    let mut over = |_out: &mut [u8]| -> Result<usize, VirtioPciError> { Ok(4096) };
+    if hwrng_read_from(&mut buf, &mut empty) != Ok(0)
+        || hwrng_read_from(&mut buf, &mut over) != Ok(32)
+    {
+        return TestResult::Fail("empty or oversized completion mishandled");
     }
-
-    // A zero-progress completion is a stalled device, not a
-    // retryable short read: it must fail, never spin.
-    let mut stalled = |_out: &mut [u8]| -> Result<usize, VirtioPciError> { Ok(0) };
-    let mut seed = [0u8; 32];
-    match fill_seed_from_reads(&mut seed, &mut stalled) {
-        Err(VirtioPciError::CompletionTimeout) => {}
-        _ => return TestResult::Fail("zero-progress completion did not fail as stalled"),
-    }
-
-    // A device error propagates instead of being papered over.
-    let mut failing =
-        |_out: &mut [u8]| -> Result<usize, VirtioPciError> { Err(VirtioPciError::NoQueues) };
-    let mut seed = [0u8; 32];
-    match fill_seed_from_reads(&mut seed, &mut failing) {
-        Err(VirtioPciError::NoQueues) => {}
-        _ => return TestResult::Fail("device error did not fail the seed fill"),
+    // A transport failure is a device error, never data.
+    let mut failing = |_out: &mut [u8]| -> Result<usize, VirtioPciError> {
+        Err(VirtioPciError::CompletionTimeout)
+    };
+    if hwrng_read_from(&mut buf, &mut failing) != Err(HwRngError::Io) {
+        return TestResult::Fail("device error did not fail the read");
     }
     TestResult::Pass
 }
-kernel_test_in!("drivers/virtio/rng-pci", smoke_virtio_rng_seed_fill_loop);
+kernel_test_in!(
+    "drivers/virtio/rng-pci",
+    smoke_virtio_rng_hwrng_read_contract
+);
 
 fn smoke_virtio_snd_pci_probe() -> TestResult {
     use crate::snd_pci;

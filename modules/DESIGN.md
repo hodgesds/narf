@@ -82,6 +82,18 @@ the module polls its DMA and MMIO state over the PCI task-context
 call gate. Device-context retirement withdraws the adapter and
 blocks DMA before releasing outstanding job buffers.
 
+Crypto offload modules register algorithms and entropy sources
+through the `HwCrypto`-gated exports in `kabi_crypto.rs`
+(`narf_crypto_register_alg`, `narf_crypto_alg_state`,
+`narf_crypto_unregister_alg`, `narf_hwrng_register`,
+`narf_hwrng_unregister`): a plain-data `AlgDesc` or a name and quality,
+plus one C-ABI callback each. The kernel never calls a module from
+inside one of that module's own export calls, so a registered
+algorithm's self-test runs later from a kernel task, once the module
+is Live; the module polls `narf_crypto_alg_state` for the outcome.
+Unregistering or unloading removes both kinds and fails transforms
+still held with `NotFound` rather than calling freed module text.
+
 The newest cap-gated family is `PlatformDriver` (`CapKind::PlatformDriver`,
 `0x008B`), added for ACPI platform drivers as loadable modules
 (tracker #2448): `narf_register_acpi_driver` / `narf_unregister_acpi_driver`,
@@ -467,10 +479,14 @@ only briefly between layout completion and `invoke_init`.
 
 There are three trust tiers:
 
-  1. **Signature-verified.** Production boot installs the Ed25519 verifier.
-     A fixed trailer carries an Ed25519 signature over `BLAKE3(payload)` and
-     the SHA-256 fingerprint of a public key provisioned at build time through
-     `NARF_MODULE_TRUSTED_KEYS`. Payload is either the raw ABI-stamped ELF or
+  1. **Signature-verified.** Production boot installs the signature
+     verifier. A trailer carries an Ed25519 signature over `BLAKE3(payload)`,
+     a pure ML-DSA-65 signature over the payload (context `narf-module-v2`),
+     or both, each with the SHA-256 fingerprint of a public key provisioned
+     at build time through `NARF_MODULE_TRUSTED_KEYS` /
+     `NARF_MODULE_TRUSTED_MLDSA_KEYS`; every signature present must verify,
+     and `NARF_MODULE_SIGNATURE_POLICY` (any / pq / dual) decides which
+     kinds are required. Payload is either the raw ABI-stamped ELF or
      the complete `NRFCMOD` header + compressed LZ4 bytes. Compressed input is
      authenticated before its lengths are trusted or the decoder runs.
      Missing, unknown, malformed, and invalid signatures fail closed. Unsigned

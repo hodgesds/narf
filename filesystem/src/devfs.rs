@@ -3076,6 +3076,7 @@ fn smoke_dev_static_linux_metadata() -> TestResult {
         ("console", linux_makedev(5, 1), 0o600),
         ("tty", linux_makedev(5, 0), 0o666),
         ("ttyS0", linux_makedev(4, 64), 0o660),
+        ("hwrng", linux_makedev(10, 183), 0o600),
         ("uinput", linux_makedev(10, 223), 0o660),
         ("fuse", linux_makedev(10, 229), 0o666),
     ];

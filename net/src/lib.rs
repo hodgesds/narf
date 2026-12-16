@@ -164,6 +164,7 @@ pub mod tcp;
 pub mod tcp_stack;
 pub mod tls;
 pub mod tls_client;
+pub mod tls_crypto;
 pub mod tls_x25519;
 pub mod tls_x509;
 pub mod txq;
@@ -211,6 +212,8 @@ mod tcp_robust_tests;
 mod tcp_timer_e2e_tests;
 #[cfg(any(test, feature = "kernel-test"))]
 mod tests;
+#[cfg(any(test, feature = "kernel-test"))]
+mod tls_client_suite_tests;
 #[cfg(any(test, feature = "kernel-test"))]
 mod tls_client_tests;
 #[cfg(any(test, feature = "kernel-test"))]

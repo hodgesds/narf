@@ -2726,6 +2726,7 @@ fn open_impl_reserved(
                         narf_filesystem::FsError::NameTooLong => 36,      // ENAMETOOLONG
                         narf_filesystem::FsError::Canceled => 125,        // ECANCELED
                         narf_filesystem::FsError::Interrupted => 4,       // EINTR
+                        narf_filesystem::FsError::NoKey => 126,           // ENOKEY
                         narf_filesystem::FsError::NoSpace => 28,
                         narf_filesystem::FsError::NoDevice => 19, // ENODEV
                         narf_filesystem::FsError::Deadlock => 35, // EDEADLK
@@ -4777,6 +4778,8 @@ fn unlink_errno(e: narf_filesystem::FsError) -> u64 {
         FsError::BadChecksum => -EBADMSG,
         // The path walk's own failures (`lookup_slow`'s ERR_PTR).
         FsError::Interrupted => -EINTR,
+        // An encrypted directory whose key is absent (`fscrypt_prepare_*`).
+        FsError::NoKey => -narf_lib::errno::ENOKEY,
         FsError::OutOfMemory => -ENOMEM,
         FsError::ArgumentListTooLong => -E2BIG,
         _ => -EPERM,  // `if (!dir->i_op->unlink)`
@@ -4840,6 +4843,8 @@ fn rmdir_errno(e: narf_filesystem::FsError) -> u64 {
         FsError::BadChecksum => -EBADMSG,
         // The path walk's own failures (`lookup_slow`'s ERR_PTR).
         FsError::Interrupted => -EINTR,
+        // An encrypted directory whose key is absent (`fscrypt_prepare_*`).
+        FsError::NoKey => -narf_lib::errno::ENOKEY,
         FsError::OutOfMemory => -ENOMEM,
         FsError::ArgumentListTooLong => -E2BIG,
         FsError::Unsupported => -EPERM,  // `if (!dir->i_op->rmdir)`
@@ -4884,6 +4889,8 @@ fn rename_errno(e: narf_filesystem::FsError) -> u64 {
         FsError::BadChecksum => -EBADMSG,
         // The path walk's own failures (`lookup_slow`'s ERR_PTR).
         FsError::Interrupted => -EINTR,
+        // An encrypted directory whose key is absent (`fscrypt_prepare_*`).
+        FsError::NoKey => -narf_lib::errno::ENOKEY,
         FsError::OutOfMemory => -ENOMEM,
         FsError::ArgumentListTooLong => -E2BIG,
         // "everything else → EPERM", per the doc comment above.
@@ -5998,6 +6005,7 @@ pub(crate) fn copy_fs_errno(error: narf_filesystem::FsError) -> i64 {
         narf_filesystem::FsError::NameTooLong => ENAMETOOLONG,
         narf_filesystem::FsError::Canceled => 125, // ECANCELED
         narf_filesystem::FsError::Interrupted => EINTR,
+        narf_filesystem::FsError::NoKey => narf_lib::errno::ENOKEY,
         narf_filesystem::FsError::Deadlock => EDEADLK,
         narf_filesystem::FsError::NoLocks => ENOLCK,
         narf_filesystem::FsError::TooManyOpenFiles => EMFILE,

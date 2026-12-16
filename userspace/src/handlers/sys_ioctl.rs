@@ -264,6 +264,12 @@ impl narf_filesystem::IoctlContext for DeviceIoctlContext {
     fn capable(&self, cap: u32) -> bool {
         capable(cap)
     }
+    fn fsuid(&self) -> Option<u32> {
+        Some(current_host_fsuid(current_task_id()))
+    }
+    fn inode_owner_or_capable(&self, uid: u32, gid: u32) -> bool {
+        inode_owner_or_capable(current_task_id(), uid, gid)
+    }
     fn file(
         &self,
         number: i32,
@@ -2606,6 +2612,17 @@ pub(crate) fn sys_ioctl(ctx: &mut dyn TrapContext) {
         // event's: `perf_ioctl`'s `if (!is_perf_file(output)) return -EBADF;`.
         Err(narf_filesystem::FsError::BadFd) if crate::perf_event::is_set_output(&ops, cmd) => {
             ctx.set_return(errno_ret(EBADF));
+        }
+        // An fscrypt ioctl on a filesystem with no key for it, or a key the
+        // keyring does not hold (`FS_IOC_REMOVE_ENCRYPTION_KEY`).
+        Err(narf_filesystem::FsError::NoKey) => {
+            ctx.set_return(errno_ret(narf_lib::errno::ENOKEY));
+        }
+        // The fscrypt ioctls' remaining errors are the filesystem's own
+        // (EOPNOTSUPP without the `encrypt` feature, EROFS, EUCLEAN): the
+        // full FsError map, not the blanket EINVAL below.
+        Err(e) if narf_filesystem::fscrypt::ioctl::is_fscrypt_ioctl(cmd) => {
+            ctx.set_return(errno_ret(crate::handlers::copy_fs_errno(e)));
         }
         Err(_) => {
             ctx.set_return(errno_ret(EINVAL));

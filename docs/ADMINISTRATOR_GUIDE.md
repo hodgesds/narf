@@ -223,6 +223,11 @@ cargo narf build attach-module-signature --module module.ko.lz4 \
   --signature module.sig --public-key module.pub
 ```
 
+For post-quantum signatures, ML-DSA-65 trust roots come from
+`NARF_MODULE_TRUSTED_MLDSA_KEYS`, `--mldsa-signature`/`--mldsa-public-key`
+attach them (alone or with Ed25519), and `NARF_MODULE_SIGNATURE_POLICY=pq`
+or `dual` makes the kernel require them; see `modules/MODULE_AUTHORING.md`.
+
 The loader authenticates a compressed envelope before decompression. Unsigned
 loads are accepted only when the kernel was deliberately built with the
 developer/CI `module-allow-unsigned` feature.
