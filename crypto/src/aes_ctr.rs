@@ -87,6 +87,10 @@ impl Counter {
 ///     T_{j+1} = T_j + 1 mod 2^128         (counter increment)
 /// ```
 pub fn apply_keystream(key: &[u8; 16], counter: &mut Counter, buf: &mut [u8]) {
+    #[cfg(all(target_arch = "x86_64", any(test, feature = "kernel")))]
+    if crate::arch::x86_64::aes_ctr(key, &mut counter.0, buf) {
+        return;
+    }
     let cipher = Aes128::new(GenericArray::from_slice(key));
 
     let mut off = 0;
