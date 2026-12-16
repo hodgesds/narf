@@ -1,8 +1,20 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 // SPDX-FileCopyrightText: NARF contributors
+// Copyright (c) 2002 James Morris <jmorris@intercode.com.au>
+// Copyright (c) 2002 Jean-Francois Dive <jef@linuxbe.org>
+// Copyright (c) 2007 Nokia Siemens Networks
+// Copyright (c) 2008 Herbert Xu <herbert@gondor.apana.org.au>
+// Copyright (c) 2010 Intel Corporation
+// Copyright (c) 2019 Google LLC
 // Related Linux source (v7.4-rc5): crypto/testmgr.c, crypto/testmgr.h.
 //   https://github.com/torvalds/linux/blob/v7.4-rc5/crypto/testmgr.c
+// Linux sources for portions of this file (vectors copied from it, among
+// them ECB_DES3_EDE and CBC_DES3_EDE):
+// - crypto/testmgr.h (GPL-2.0-or-later)
+//   Derived work from Linux: https://github.com/torvalds/linux/blob/v7.3-rc4/crypto/testmgr.h
+//   Original authors: James Morris, Jean-Francois Dive, Herbert Xu, Aidan O'Mahony (Intel Corporation), Nokia Siemens Networks, Google LLC
 // Linux kernel credits: see LICENSES.md.
+// Modified for NARF. Attribution updated 2026-12-15.
 
 //! Known-answer self-tests run on every registration (Linux
 //! `alg_test`). An algorithm name with no vectors here cannot be
@@ -274,7 +286,8 @@ static GCM_AES: &[Vector] = &[
         tag: 12,
     },
 ];
-// Linux testmgr.h des3_ede_tv_template[0..3] (from OpenSSL).
+// Linux crypto/testmgr.h des3_ede_tv_template[0..3] (GPL-2.0-or-later;
+// holders in this file's header; the template credits OpenSSL).
 static ECB_DES3_EDE: &[Vector] = &[
     v(
         "0123456789abcdef5555555555555555fedcba9876543210",
@@ -295,7 +308,8 @@ static ECB_DES3_EDE: &[Vector] = &[
         "e1ef62c332fe825b",
     ),
 ];
-// Linux testmgr.h des3_ede_cbc_tv_template[0], first four blocks.
+// Linux crypto/testmgr.h des3_ede_cbc_tv_template[0], first four blocks
+// (GPL-2.0-or-later; holders in this file's header).
 static CBC_DES3_EDE: &[Vector] = &[v(
     "e9c0ff2e760b6424444d995a12d640c0eac284e81495dbe8",
     "7d3388930f93b242",

@@ -1,6 +1,27 @@
-// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-License-Identifier: GPL-2.0-only
 // SPDX-FileCopyrightText: NARF contributors
+// Copyright (C) 2013-2019 Advanced Micro Devices, Inc.
+// Linux sources for portions of this file:
+// - include/linux/ccp.h (GPL-2.0-only)
+//   Derived work from Linux: https://github.com/torvalds/linux/blob/v7.3-rc4/include/linux/ccp.h
+//   Original authors: Tom Lendacky, Gary R Hook (Advanced Micro Devices, Inc.)
+// - drivers/crypto/ccp/ccp-dev.h (GPL-2.0-only)
+//   Derived work from Linux: https://github.com/torvalds/linux/blob/v7.3-rc4/drivers/crypto/ccp/ccp-dev.h
+//   Original authors: Tom Lendacky, Gary R Hook (Advanced Micro Devices, Inc.)
+// - drivers/crypto/ccp/ccp-dev-v5.c (GPL-2.0-only)
+//   Derived work from Linux: https://github.com/torvalds/linux/blob/v7.3-rc4/drivers/crypto/ccp/ccp-dev-v5.c
+//   Original authors: Gary R Hook (Advanced Micro Devices, Inc.)
+// - drivers/crypto/ccp/ccp-ops.c (GPL-2.0-only)
+//   Derived work from Linux: https://github.com/torvalds/linux/blob/v7.3-rc4/drivers/crypto/ccp/ccp-ops.c
+//   Original authors: Tom Lendacky, Gary R Hook (Advanced Micro Devices, Inc.)
+// - drivers/crypto/ccp/ccp-crypto-aes-xts.c (GPL-2.0-only)
+//   Derived work from Linux: https://github.com/torvalds/linux/blob/v7.3-rc4/drivers/crypto/ccp/ccp-crypto-aes-xts.c
+//   Original authors: Gary R Hook, Tom Lendacky (Advanced Micro Devices, Inc.)
+// - drivers/crypto/ccp/sp-pci.c (GPL-2.0-only)
+//   Derived work from Linux: https://github.com/torvalds/linux/blob/v7.3-rc4/drivers/crypto/ccp/sp-pci.c
+//   Original authors: Tom Lendacky, Gary R Hook (Advanced Micro Devices, Inc.)
 // Linux kernel credits: see LICENSES.md.
+// Modified for NARF. Attribution updated 2026-12-15.
 
 //! AMD CCP (Crypto Co-Processor) v5 driver.
 //!
