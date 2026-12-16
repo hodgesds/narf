@@ -4,9 +4,10 @@
 
 //! Loadable-module registration path for the HD Audio controller driver.
 //!
-//! Registration-only: the probe thunk returns `-ENOSYS` because the
-//! controller/codec body is not yet ported onto the PCM+mixer KABI
-//! (`narf_snd_card_register`, `modules/src/kabi_sound.rs`) — registering
+//! Registration-only for now: the probe thunk returns `-ENOSYS` until
+//! the PCM+mixer KABI (#3962) merges and the body port (slice 1 is the
+//! shared [`crate::codec`] geometry) can register a real card through
+//! `narf_snd_card_register` (`modules/src/kabi_sound.rs`) — registering
 //! a card whose ops no body answers would publish a dead card. It
 //! registers every id in
 //! [`crate::ids`] — the same table the built-in driver binds — so the two
@@ -32,7 +33,8 @@ unsafe extern "C" {
 }
 
 extern "C" fn probe_c(_dev_token: u64, _reserved: u64) -> i32 {
-    // -ENOSYS: the HDA body is not yet ported onto the PCM KABI.
+    // -ENOSYS: the HDA body is not yet ported onto the PCM KABI;
+    // the body port sequences after #3962 (sound KABI) merges.
     -38
 }
 
