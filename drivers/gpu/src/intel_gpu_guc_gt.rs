@@ -1107,7 +1107,15 @@ impl<M: MmioWindow, A: BootAllocator> GuCGt<M, A> {
                 scheduler.submit_trusted_on_user_context(now, binding.context.clone(), job.words())
             } {
                 Ok((_, fence)) => Ok(fence),
-                Err(SchedulingError::Busy | SchedulingError::Full) => Err(FsError::WouldBlock),
+                // The bound context is still claimed by its previous job,
+                // which may have signalled its fence at the breadcrumb and
+                // still be retiring: the caller retries, as the exec ioctls
+                // do for the same claim.
+                Err(
+                    SchedulingError::Busy
+                    | SchedulingError::Full
+                    | SchedulingError::Residency(FsError::WouldBlock),
+                ) => Err(FsError::WouldBlock),
                 Err(_) => Err(FsError::NoDevice),
             }
         } else {
