@@ -19,7 +19,7 @@ use core::sync::atomic::{compiler_fence, Ordering};
 
 use narf_bus::{BusDevice, BusDeviceCap};
 use narf_capabilities::{Cap, Write};
-use narf_io::{alloc_coherent, DmaBuffer};
+use narf_io::DmaBuffer;
 use narf_lib::id::DomainId;
 use narf_lib::sync::IrqSafeSpinLock;
 
@@ -73,6 +73,14 @@ impl VirtioBalloonPci {
         device: &BusDevice,
         _cap: &Cap<BusDeviceCap, Write>,
     ) -> Result<Self, VirtioPciError> {
+        // Per-device DMA scoping (Linux `dma_configure` at probe): in
+        // per-domain IOMMU mode this attaches the function to its
+        // default domain, so every buffer below carries an IOVA and an
+        // unattached device stays blocked. Virtio descriptors carry
+        // 64-bit addresses, so widen the PCI default 32-bit masks —
+        // exactly the addresses the unscoped allocator could return.
+        let mut dma = narf_bus::dma::configure(device).map_err(|_| VirtioPciError::BarMapFailed)?;
+        let _ = dma.dma_set_mask_and_coherent(u64::MAX);
         // SAFETY: bounded walk.
         let caps: VirtioCaps = unsafe { discover(device) }?;
         // SAFETY: caller-owned.
@@ -136,7 +144,7 @@ impl VirtioBalloonPci {
                 return Err(VirtioPciError::QueueTooSmall);
             }
             let qsize = 4u16.min(qmax);
-            let buf = alloc_coherent(4096, DomainId::DRIVER_0)
+            let buf = narf_io::dma_alloc_coherent(&dma, 4096, DomainId::DRIVER_0)
                 .map_err(|_| VirtioPciError::BarMapFailed)?;
             let layout = VirtqueueLayout::new(qsize, buf.dma_addr().raw())
                 .ok_or(VirtioPciError::QueueTooSmall)?;
@@ -159,10 +167,10 @@ impl VirtioBalloonPci {
         // Scratch DMA buffers for the per-call PFN arrays. One page
         // each → 1024 PFNs per submission. Allocated once at probe so
         // inflate / deflate don't allocate on the hot path.
-        let inflate_buf =
-            alloc_coherent(4096, DomainId::DRIVER_0).map_err(|_| VirtioPciError::BarMapFailed)?;
-        let deflate_buf =
-            alloc_coherent(4096, DomainId::DRIVER_0).map_err(|_| VirtioPciError::BarMapFailed)?;
+        let inflate_buf = narf_io::dma_alloc_coherent(&dma, 4096, DomainId::DRIVER_0)
+            .map_err(|_| VirtioPciError::BarMapFailed)?;
+        let deflate_buf = narf_io::dma_alloc_coherent(&dma, 4096, DomainId::DRIVER_0)
+            .map_err(|_| VirtioPciError::BarMapFailed)?;
 
         // DRIVER_OK.
         // SAFETY: same.

@@ -34,7 +34,7 @@ use alloc::vec::Vec;
 
 use narf_bus::{BusDevice, BusDeviceCap};
 use narf_capabilities::{Cap, Write};
-use narf_io::{alloc_coherent, DmaBuffer};
+use narf_io::{DmaBuffer, DmaDevice};
 use narf_lib::id::DomainId;
 use narf_lib::sync::IrqSafeSpinLock;
 
@@ -183,6 +183,7 @@ pub fn decode_control(b: &[u8]) -> Option<ControlMsg> {
 // ── Live driver state ────────────────────────────────────────────
 
 pub struct VirtioConsolePci {
+    dma: DmaDevice,
     common: VirtioRegion,
     notify: VirtioRegion,
     notify_off_multiplier: u32,
@@ -226,6 +227,14 @@ impl VirtioConsolePci {
         device: &BusDevice,
         _cap: &Cap<BusDeviceCap, Write>,
     ) -> Result<Self, VirtioPciError> {
+        // Per-device DMA scoping (Linux `dma_configure` at probe): in
+        // per-domain IOMMU mode this attaches the function to its
+        // default domain, so every buffer below carries an IOVA and an
+        // unattached device stays blocked. Virtio descriptors carry
+        // 64-bit addresses, so widen the PCI default 32-bit masks —
+        // exactly the addresses the unscoped allocator could return.
+        let mut dma = narf_bus::dma::configure(device).map_err(|_| VirtioPciError::BarMapFailed)?;
+        let _ = dma.dma_set_mask_and_coherent(u64::MAX);
         // SAFETY: bounded walk against identity-mapped cfg.
         let caps: VirtioCaps = unsafe { discover(device) }?;
         // SAFETY: caller-asserted exclusive ownership.
@@ -315,10 +324,10 @@ impl VirtioConsolePci {
         // RX queue (index 0) + TX queue (index 1).
         let (rx_buf, rx_q, rx_notify_off) =
             // SAFETY: identity-mapped MMIO.
-            unsafe { setup_queue(&common, QIDX_RX) }?;
+            unsafe { setup_queue(&common, QIDX_RX, &dma) }?;
         let (tx_buf, tx_q, tx_notify_off) =
             // SAFETY: same.
-            unsafe { setup_queue(&common, QIDX_TX) }?;
+            unsafe { setup_queue(&common, QIDX_TX, &dma) }?;
 
         // SAFETY: identity-mapped MMIO.
         unsafe {
@@ -333,8 +342,8 @@ impl VirtioConsolePci {
 
         // RX pool — pre-post RX_PREPOST descriptors so the device
         // can deliver bytes immediately.
-        let rx_pool =
-            alloc_coherent(4096, DomainId::DRIVER_0).map_err(|_| VirtioPciError::BarMapFailed)?;
+        let rx_pool = narf_io::dma_alloc_coherent(&dma, 4096, DomainId::DRIVER_0)
+            .map_err(|_| VirtioPciError::BarMapFailed)?;
         let rx_pool_phys = rx_pool.dma_addr().raw();
         // SAFETY: page-sized DMA buffer.
         unsafe {
@@ -375,6 +384,7 @@ impl VirtioConsolePci {
         let _ = &mut rx_q_lock;
 
         Ok(Self {
+            dma,
             common,
             notify,
             notify_off_multiplier,
@@ -432,8 +442,8 @@ impl VirtioConsolePci {
         }
 
         // Stage payload in a fresh DMA page.
-        let buf =
-            alloc_coherent(4096, DomainId::DRIVER_0).map_err(|_| VirtioPciError::BarMapFailed)?;
+        let buf = narf_io::dma_alloc_coherent(&self.dma, 4096, DomainId::DRIVER_0)
+            .map_err(|_| VirtioPciError::BarMapFailed)?;
         let phys = buf.dma_addr().raw();
         // SAFETY: page-sized DMA buffer.
         unsafe {
@@ -568,6 +578,7 @@ impl VirtioConsolePci {
 unsafe fn setup_queue(
     common: &VirtioRegion,
     idx: u16,
+    dma: &DmaDevice,
 ) -> Result<(DmaBuffer, Virtqueue, u16), VirtioPciError> {
     // SAFETY: identity-mapped MMIO.
     let qsize_max = unsafe {
@@ -580,7 +591,8 @@ unsafe fn setup_queue(
     let qsize = qsize_max.min(64).next_power_of_two() / 2;
     let qsize = if qsize == 0 { 4 } else { qsize.min(qsize_max) };
 
-    let buf = alloc_coherent(4096, DomainId::DRIVER_0).map_err(|_| VirtioPciError::BarMapFailed)?;
+    let buf = narf_io::dma_alloc_coherent(&dma, 4096, DomainId::DRIVER_0)
+        .map_err(|_| VirtioPciError::BarMapFailed)?;
     let layout =
         VirtqueueLayout::new(qsize, buf.dma_addr().raw()).ok_or(VirtioPciError::QueueTooSmall)?;
 
@@ -598,7 +610,7 @@ unsafe fn setup_queue(
         common.write16(CC_QUEUE_ENABLE, 1);
     }
 
-    // SAFETY: Virtqueue::new wipes the layout regions; alloc_coherent
+    // SAFETY: Virtqueue::new wipes the layout regions; dma_alloc_coherent
     // pages are recycled and may carry stale bytes.
     // SAFETY: Valid MMIO bounds or trusted driver environment
     let q = unsafe { Virtqueue::new(layout) };

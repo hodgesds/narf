@@ -17,7 +17,7 @@ use alloc::sync::Arc;
 use alloc::vec::Vec;
 use narf_bus::{BusDevice, BusDeviceCap};
 use narf_capabilities::{Cap, Write};
-use narf_io::{alloc_coherent, DmaBuffer};
+use narf_io::DmaBuffer;
 use narf_lib::id::DomainId;
 use narf_lib::sync::IrqSafeSpinLock;
 use narf_memory::{MemoryHotplugError, PhysAddr};
@@ -123,6 +123,14 @@ impl VirtioMemPci {
         device: &BusDevice,
         _cap: &Cap<BusDeviceCap, Write>,
     ) -> Result<Self, VirtioMemError> {
+        // Per-device DMA scoping (Linux `dma_configure` at probe): in
+        // per-domain IOMMU mode this attaches the function to its
+        // default domain, so every buffer below carries an IOVA and an
+        // unattached device stays blocked. Virtio descriptors carry
+        // 64-bit addresses, so widen the PCI default 32-bit masks —
+        // exactly the addresses the unscoped allocator could return.
+        let mut dma = narf_bus::dma::configure(device).map_err(|_| VirtioPciError::BarMapFailed)?;
+        let _ = dma.dma_set_mask_and_coherent(u64::MAX);
         // SAFETY: bounded capability walk of the caller-owned function.
         let caps: VirtioCaps = unsafe { discover(device) }?;
         // SAFETY: caller owns all mapped BAR windows.
@@ -199,8 +207,8 @@ impl VirtioMemPci {
         while !qsize.is_power_of_two() {
             qsize -= 1;
         }
-        let queue_dma =
-            alloc_coherent(4096, DomainId::DRIVER_0).map_err(|_| VirtioPciError::BarMapFailed)?;
+        let queue_dma = narf_io::dma_alloc_coherent(&dma, 4096, DomainId::DRIVER_0)
+            .map_err(|_| VirtioPciError::BarMapFailed)?;
         let layout = VirtqueueLayout::new(qsize.max(2), queue_dma.dma_addr().raw())
             .ok_or(VirtioPciError::QueueTooSmall)?;
         // SAFETY: fixed queue fields for selected queue 0.
@@ -215,8 +223,8 @@ impl VirtioMemPci {
         let queue_notify_off = unsafe { common.read16(CC_QUEUE_NOTIFY_OFF) };
         // SAFETY: queue layout is fully published.
         unsafe { common.write16(CC_QUEUE_ENABLE, 1) };
-        let request_dma =
-            alloc_coherent(4096, DomainId::DRIVER_0).map_err(|_| VirtioPciError::BarMapFailed)?;
+        let request_dma = narf_io::dma_alloc_coherent(&dma, 4096, DomainId::DRIVER_0)
+            .map_err(|_| VirtioPciError::BarMapFailed)?;
 
         let config = Self::read_config_stable(&common, &device_cfg)?;
         Self::validate_config(config)?;
