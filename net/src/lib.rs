@@ -81,6 +81,9 @@ pub mod arp;
 pub mod arp_cache;
 #[cfg(any(test, feature = "kernel-test"))]
 mod bench;
+pub mod bonding;
+#[cfg(any(test, feature = "kernel-test"))]
+mod bonding_tests;
 pub mod bypass;
 pub mod cbpf;
 pub mod dhcp;
