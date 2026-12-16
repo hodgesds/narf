@@ -1077,12 +1077,26 @@ fn dir_block(name: &[u8]) -> Vec<u8> {
 }
 
 /// An ext3 image (has_journal, no metadata_csum) whose 1024-block journal
-/// (inode 8, its first 12 blocks mapped) holds one committed transaction
-/// that rewrites the root directory: on disk the root lists "ondisk", the
-/// journal's copy lists "REPLAYED". `recover` sets the superblock's
-/// RECOVER; `links` is the journal inode's link count and `mode` its type.
+/// (inode 8, every block mapped: the first 12 at [`JOURNAL_AT`], the rest
+/// through indirect blocks at the far end of the volume) holds one
+/// committed transaction that rewrites the root directory: on disk the
+/// root lists "ondisk", the journal's copy lists "REPLAYED". `recover`
+/// sets the superblock's RECOVER; `links` is the journal inode's link
+/// count and `mode` its type.
+///
+/// The journal must be mapped end to end, as a real one is: `s_maxlen`
+/// cannot go below `JBD2_MIN_JOURNAL_BLOCKS` (1024), and a commit whose
+/// head walks past the last mapped log block is EFSCORRUPTED
+/// (`ext4_journal_bmap`). Mapping only the 12 direct blocks left every
+/// test that committed more than 11 log blocks in total aborting its
+/// journal on a hole (#3985).
 pub(crate) fn ext3_image(recover: bool, links: u16, mode: u16) -> Vec<u8> {
-    const TOTAL_BLOCKS: u32 = 128;
+    const TOTAL_BLOCKS: u32 = 2048;
+    /// The journal's indirect blocks (single, double, then its leaves),
+    /// clear of the metadata and data blocks the tests use.
+    const JOURNAL_INDIRECT_AT: u32 = 1000;
+    /// Physical block of journal logical block 12; the rest follow it.
+    const JOURNAL_REST_AT: u32 = 1024;
     const INODES_PER_GROUP: u32 = 32;
     const INODE_SIZE: usize = 128;
     let mut img = vec![0u8; FS_BS * TOTAL_BLOCKS as usize];
@@ -1091,7 +1105,7 @@ pub(crate) fn ext3_image(recover: bool, links: u16, mode: u16) -> Vec<u8> {
     put_le32(sb, 4, TOTAL_BLOCKS);
     put_le32(sb, 20, 1);
     put_le32(sb, 24, 0);
-    put_le32(sb, 32, 128);
+    put_le32(sb, 32, TOTAL_BLOCKS); // s_blocks_per_group: one group
     put_le32(sb, 40, INODES_PER_GROUP);
     put_le16(sb, 56, 0xEF53);
     put_le16(sb, 58, 1); // EXT2_VALID_FS: Linux journals keep it set
@@ -1115,14 +1129,66 @@ pub(crate) fn ext3_image(recover: bool, links: u16, mode: u16) -> Vec<u8> {
     put_le16(&mut img, root + 26, 2);
     put_le32(&mut img, root + 28, (FS_BS / 512) as u32);
     put_le32(&mut img, root + 40, ROOT_DIR_BLOCK as u32);
-    // Journal, inode 8: 1024 blocks, the first 12 mapped at JOURNAL_AT.
+    // Journal, inode 8: 1024 blocks, the first 12 mapped at JOURNAL_AT
+    // and the rest through the indirect blocks, so a commit head can
+    // walk the whole log. The block bitmap marks every journal block
+    // (data and indirect) used, as mke2fs leaves it.
     let jino = itab + 7 * INODE_SIZE;
     put_le16(&mut img, jino, mode);
     put_le32(&mut img, jino + 4, (MAXLEN as usize * FS_BS) as u32);
     put_le16(&mut img, jino + 26, links);
-    put_le32(&mut img, jino + 28, 24);
+    // i_blocks: the 1024 log blocks plus five indirect blocks, in
+    // 512-byte sectors.
+    put_le32(&mut img, jino + 28, (MAXLEN + 5) * (FS_BS as u32 / 512));
     for i in 0..12 {
         put_le32(&mut img, jino + 40 + i * 4, (JOURNAL_AT + i) as u32);
+    }
+    put_le32(&mut img, jino + 40 + 12 * 4, JOURNAL_INDIRECT_AT);
+    put_le32(&mut img, jino + 40 + 13 * 4, JOURNAL_INDIRECT_AT + 1);
+    let journal_phys = |logical: u32| JOURNAL_REST_AT + (logical - 12);
+    let pointers = (FS_BS / 4) as u32;
+    // Single indirect: logical 12..12 + pointers.
+    for i in 0..pointers {
+        put_le32(
+            &mut img,
+            JOURNAL_INDIRECT_AT as usize * FS_BS + i as usize * 4,
+            journal_phys(12 + i),
+        );
+    }
+    // Double indirect: leaves for the logical blocks past that, up to
+    // the end of the log; entries past it stay zero.
+    let double_first = 12 + pointers;
+    for leaf in 0..3u32 {
+        put_le32(
+            &mut img,
+            (JOURNAL_INDIRECT_AT + 1) as usize * FS_BS + leaf as usize * 4,
+            JOURNAL_INDIRECT_AT + 2 + leaf,
+        );
+        for i in 0..pointers {
+            let logical = double_first + leaf * pointers + i;
+            if logical < MAXLEN {
+                put_le32(
+                    &mut img,
+                    (JOURNAL_INDIRECT_AT + 2 + leaf) as usize * FS_BS + i as usize * 4,
+                    journal_phys(logical),
+                );
+            }
+        }
+    }
+    // Bitmap bit `block - s_first_data_block` (1) for each journal block.
+    let bitmap = 3 * FS_BS;
+    let mark_used = |img: &mut [u8], block: u32| {
+        let bit = (block - 1) as usize;
+        img[bitmap + bit / 8] |= 1 << (bit % 8);
+    };
+    for block in JOURNAL_AT as u32..JOURNAL_AT as u32 + 12 {
+        mark_used(&mut img, block);
+    }
+    for block in JOURNAL_INDIRECT_AT..JOURNAL_INDIRECT_AT + 5 {
+        mark_used(&mut img, block);
+    }
+    for logical in 12..MAXLEN {
+        mark_used(&mut img, journal_phys(logical));
     }
     img[ROOT_DIR_BLOCK * FS_BS..(ROOT_DIR_BLOCK + 1) * FS_BS]
         .copy_from_slice(&dir_block(b"ondisk"));
@@ -1130,6 +1196,7 @@ pub(crate) fn ext3_image(recover: bool, links: u16, mode: u16) -> Vec<u8> {
     let mut log = Log::new(FS_BS, 12, 0, feature::INCOMPAT_REVOKE);
     let next = log.descriptor(1, 5, &[(ROOT_DIR_BLOCK as u64, dir_block(b"REPLAYED"))]);
     log.commit(next, 5, 1);
+    // `s_maxlen` is the whole 1024-block log the inode maps above.
     log.blocks.resize(MAXLEN as usize, vec![0u8; FS_BS]);
     log.superblock(5, 1, 0);
     log.blocks.truncate(12);
