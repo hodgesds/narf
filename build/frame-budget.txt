@@ -30,7 +30,6 @@
 10984 <narf_drivers_wireless_rtl::rtl8xxxu::interface::Device<C,B,E> as narf_wireless::WirelessNetIface>::associate::{{closure}}
 10808 narf_drivers_wireless_rtl::rtl8xxxu::service_runtime::Service<C,B,E>::connect::{{closure}}
 10408 narf_drivers_wireless_rtl::rtlwifi::prepare_native::initialize_registered_on_channel::{{closure}}
-10328 narf_drivers_gpu::amdgpu_navi48_boot::ColdBoot::new
 9512 narf_drivers_net_igb::igb::vmdq::VtState::set_vf_vlan_admin
 9160 narf_drivers_gpu::amdgpu_dcn401_dml::pstate::search_config
 8984 narf_drivers_gpu::amdgpu_navi48_boot::media_transport::<impl narf_drivers_gpu::amdgpu_navi48_boot::ColdBoot>::prepare_media_transport
