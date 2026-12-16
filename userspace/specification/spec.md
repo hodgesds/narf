@@ -154,6 +154,31 @@ UMEM/ring setup through `SOL_XDP` (including user-page `XDP_UMEM_REG`,
 and direct queue binding through `XDP_ZEROCOPY` (flag 4), with network
 administration permission for hardware binding and truthful `XDP_OPTIONS`.
 
+`AF_ALG` (38, `SOCK_SEQPACKET`, protocol 0; `crypto.af_alg_restrict` 2 →
+`EAFNOSUPPORT`) binds a `sockaddr_alg` of type `hash`, `skcipher`, `aead` or
+`rng` to an algorithm or driver name through the crypto API (templates such
+as `hmac(sha256)` instantiate; at restriction level 1 Linux's per-type
+allowlists apply and a refused bind is `ENOENT`). `setsockopt(SOL_ALG)` on
+the bound socket takes `ALG_SET_KEY` (bounded by `net.core.optmem_max`,
+`ENOMEM`), `ALG_SET_KEY_BY_KEY_SERIAL` (user and logon keys),
+`ALG_SET_AEAD_AUTHSIZE` (value = optlen) and `ALG_SET_DRBG_ENTROPY`
+(`CAP_SYS_ADMIN`, once, ≤ 128 bytes); options are `EBUSY` once a keyed
+operation socket exists. `accept` returns an operation socket (`ECONNABORTED`
+when an address is requested); accepted before the key, it answers `ENOKEY`
+until the parent is keyed. Hash sockets stream with `MSG_MORE`, truncate a
+short `recv` with `MSG_TRUNC`, and clone partial state on `accept`. Cipher
+sockets take `ALG_SET_OP` / `ALG_SET_IV` / `ALG_SET_AEAD_ASSOCLEN` control
+messages, queue up to `max(sk_sndbuf & PAGE_MASK, PAGE_SIZE)` (a send past it
+is short; a full queue is `EAGAIN`/blocks), process whole chunks while
+`MSG_MORE` keeps a request open, and carry the IV forward (CBC, CTR). AEAD
+input is `AAD ‖ text`, output `AAD ‖ result`; a failed tag is `EBADMSG`. Rng
+sockets return ≤ 128 bytes per `recv`; `ALG_SET_KEY` reseeds. `poll` follows
+`af_alg_poll` for cipher sockets and reports nothing for hash and rng
+sockets. Two concurrent requests on one operation socket: the second is
+`EBUSY` (Linux sleeps on the socket lock). Keys and queued data are wiped on
+release. `/proc/sys/crypto/af_alg_restrict` (default 1) and
+`/proc/sys/net/core/optmem_max` (default 131072) are the sysctls.
+
 The file-backed ELF loader returns `LoadedElf` (address space, entry, load
 bias, parsed image). `load_elf_into_at_file` returns the entry; the
 byte-only wrappers retain their existing return types. Demand-paged PT_LOAD

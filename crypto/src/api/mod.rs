@@ -61,6 +61,7 @@ pub mod jent;
 pub mod templates_net;
 pub mod testmgr;
 mod units;
+pub mod user;
 
 use alloc::boxed::Box;
 use alloc::format;

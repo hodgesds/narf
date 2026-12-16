@@ -93,6 +93,7 @@ pub mod pid_ext;
 pub mod pressure;
 pub mod stubs;
 pub mod sys;
+pub mod sys_crypto;
 pub mod sys_fs;
 pub mod sys_kernel;
 pub mod sys_net;

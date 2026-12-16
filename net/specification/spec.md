@@ -1972,6 +1972,29 @@ not confer NARF audit authority. Obsolete `AUDIT_LIST`/`AUDIT_ADD`/`AUDIT_DEL`
 and unimplemented read queries return `EOPNOTSUPP`; unknown message types
 return `EINVAL` (`audit_netlink_ok`).
 
+`NETLINK_CRYPTO` (protocol 21, `narf_net::netlink_crypto`) answers
+`crypto_user` against the crypto API registry. `CRYPTO_MSG_GETALG` reports
+the first registration (in registration order) whose driver name — or, with
+no driver given, algorithm name — matches after the `cru_type`/`cru_mask`
+flag filter, as `struct crypto_user_alg` (module `kernel`, `cru_refcnt` = 2 +
+users: the lookup holds one; a dump reports 1 + users) plus `CRYPTOCFGA_PRIORITY_VAL` and the type's report attribute
+(`REPORT_HASH` for every hash, `REPORT_BLKCIPHER`, `REPORT_AEAD`,
+`REPORT_RNG`, `REPORT_AKCIPHER`, `REPORT_KPP`, `REPORT_SIG`; a KEM has
+none); with `NLM_F_DUMP` it reports every registration, one datagram each,
+then `NLMSG_DONE`. `cru_flags` carries the `CRYPTO_ALG_TYPE_*` bits,
+`CRYPTO_ALG_TESTED` for a passed self-test, `CRYPTO_ALG_ASYNC |
+CRYPTO_ALG_KERN_DRIVER_ONLY` for an offload driver and `CRYPTO_ALG_INSTANCE`
+for a template instance (a driver name with arguments). `UPDATEALG` (exact
+driver match; a priority needs a driver name) removes the instances built on
+the driver and sets its priority; `DELALG` deletes an instance nothing uses
+(`EBUSY` while one does, `EINVAL` for a core algorithm); `NEWALG`
+instantiates a template (`EEXIST` if it is registered); `DELRNG` succeeds
+with nothing to free. All four need `CAP_NET_ADMIN` in the initial user
+namespace for opener and sender (`EPERM`). `CRYPTO_MSG_GETSTAT` is
+`-ENOTSUPP` (524), types past it `EINVAL`, a short `crypto_user_alg` or an
+unterminated name `EINVAL`, a short `CRYPTOCFGA_PRIORITY_VAL` `ERANGE`. Acks
+follow `netlink_ack` (`NETLINK_CAP_ACK` caps the echoed request).
+
 AF_NETLINK sockets retain their bound `sockaddr_nl` port ID and group mask,
 support a connected kernel or userspace destination, auto-bind before the
 first send, and expose Linux `SOL_NETLINK` membership and feature-option

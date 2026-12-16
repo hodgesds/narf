@@ -93,6 +93,23 @@ pub fn __test_keyring_reset() {
     NEXT_SERIAL.store(1000, Ordering::Relaxed);
 }
 
+/// The payload of key `serial` for an in-kernel consumer that takes its
+/// secret from a `user` or `logon` key, as `AF_ALG`'s
+/// `ALG_SET_KEY_BY_KEY_SERIAL` does (`key_data_ptr_user` in
+/// `crypto/af_alg.c`): `ENOKEY` for no such key, `EKEYREVOKED` for a
+/// revoked one, `ENOPROTOOPT` for a key of another type. NARF has no
+/// `encrypted` or `trusted` key types to unwrap.
+pub(crate) fn user_key_payload(serial: i32) -> Result<zeroize::Zeroizing<Vec<u8>>, i64> {
+    with_keys(|m| match m.get(&serial) {
+        None => Err(ENOKEY),
+        Some(k) if k.revoked => Err(EKEYREVOKED),
+        Some(k) if k.ktype == "user" || k.ktype == "logon" => {
+            Ok(zeroize::Zeroizing::new(k.payload.clone()))
+        }
+        Some(_) => Err(ENOPROTOOPT),
+    })
+}
+
 /// `add_key(type, description, payload, plen, keyring)` → key serial.
 ///
 /// Adding a `(type, description)` that already names a live key updates its

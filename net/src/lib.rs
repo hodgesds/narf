@@ -121,6 +121,7 @@ pub mod netdev_printk;
 pub use narf_console as __console;
 pub mod netfilter;
 pub mod netlink_audit;
+pub mod netlink_crypto;
 pub mod netlink_diag;
 pub mod netlink_generic;
 pub mod netlink_netfilter;

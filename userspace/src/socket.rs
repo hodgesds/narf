@@ -37,6 +37,7 @@ use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicU8, Ordering};
 use narf_filesystem::{FileOps, FsError, FsFuture, Mode, Stat};
 use narf_lib::sync::IrqSafeSpinLock;
 
+pub(crate) mod af_alg;
 mod inet6_dgram;
 mod inet_dgram;
 mod inet_port;
@@ -45,6 +46,7 @@ pub(crate) mod packet;
 pub(crate) mod proc_sockets;
 mod sockopt;
 mod tstamp;
+pub use af_alg::{AF_ALG, SOL_ALG};
 pub use inet_dgram::{MSG_ERRQUEUE, SOCKADDR_IN_BODY_LEN};
 pub use packet::{AF_PACKET, SOCK_PACKET, SOL_PACKET};
 pub use proc_sockets::{
@@ -99,6 +101,9 @@ pub const NETLINK_SOCK_DIAG: u32 = 4;
 pub const NETLINK_AUDIT: u32 = 9;
 /// `NETLINK_NETFILTER` — read-only nfnetlink conntrack dumps.
 pub const NETLINK_NETFILTER: u32 = 12;
+/// `NETLINK_CRYPTO` — the crypto API registry (`crypto_user`), answered by
+/// `narf_net::netlink_crypto`.
+pub const NETLINK_CRYPTO: u32 = narf_net::netlink_crypto::NETLINK_CRYPTO;
 /// `NETLINK_KOBJECT_UEVENT` — the udev hotplug-monitor netlink protocol.
 /// libudev opens `socket(AF_NETLINK, SOCK_DGRAM|SOCK_RAW, 15)` and reads
 /// device-uevent messages off it; we bridge it to the kernel uevent ring.
@@ -1668,6 +1673,11 @@ enum SocketState {
     NetlinkSink,
     /// `NETLINK_AUDIT` status and rule-enumeration response queue.
     NetlinkAudit { replies: VecDeque<Vec<u8>> },
+    /// `NETLINK_CRYPTO` registry report / update response queue.
+    NetlinkCrypto { replies: VecDeque<Vec<u8>> },
+    /// `AF_ALG`: unbound, bound to an algorithm, or an operation socket
+    /// accepted from a bound one (`af_alg`).
+    Alg(af_alg::AlgState),
     /// `NETLINK_GENERIC` control-family socket. Requests to `nlctrl` queue
     /// generic-netlink family discovery replies here.
     NetlinkGeneric { replies: VecDeque<Vec<u8>> },
@@ -2122,6 +2132,8 @@ impl SocketFile {
             SocketState::Bypass {
                 state: Arc::new(crate::xdp_socket::XdpSocketState::new()),
             }
+        } else if domain == AF_ALG {
+            SocketState::Alg(af_alg::AlgState::Unbound)
         } else if domain == AF_NETLINK && protocol == NETLINK_ROUTE {
             // rtnetlink dump socket: replies are built on-demand from a
             // send(RTM_GET*) request, so start with an empty reply queue.
@@ -2146,6 +2158,10 @@ impl SocketFile {
             }
         } else if domain == AF_NETLINK && protocol == NETLINK_AUDIT {
             SocketState::NetlinkAudit {
+                replies: VecDeque::new(),
+            }
+        } else if domain == AF_NETLINK && protocol == NETLINK_CRYPTO {
+            SocketState::NetlinkCrypto {
                 replies: VecDeque::new(),
             }
         } else if domain == AF_NETLINK && protocol != NETLINK_KOBJECT_UEVENT {
@@ -4874,7 +4890,8 @@ impl FileOps for SocketFile {
             SocketState::UnixDgram { .. }
             | SocketState::InetDgram { .. }
             | SocketState::Inet6Dgram { .. }
-            | SocketState::InetRaw { .. } => D::Dgram,
+            | SocketState::InetRaw { .. }
+            | SocketState::Alg(_) => D::Dgram,
             SocketState::UnixListener { .. }
             | SocketState::InetListener { .. }
             | SocketState::Inet6Listener { .. } => D::Listener,
@@ -4883,7 +4900,8 @@ impl FileOps for SocketFile {
             | SocketState::NetlinkGeneric { .. }
             | SocketState::NetlinkSockDiag { .. }
             | SocketState::NetlinkNetfilter { .. }
-            | SocketState::NetlinkAudit { .. } => D::Netlink,
+            | SocketState::NetlinkAudit { .. }
+            | SocketState::NetlinkCrypto { .. } => D::Netlink,
             SocketState::Packet { sock } => D::Packet(sock.clone()),
             _ => D::Legacy,
         };
@@ -5006,6 +5024,9 @@ impl SocketFile {
             // reply queued OR a userspace unicast/broadcast in the inbox).
             Netlink(bool),
             Packet(Arc<narf_net::raw_sock::PacketSock>),
+            // AF_ALG: the datagram cell, reconciled to what a parked send or
+            // receive can make progress on (`AlgState::wake_mask`).
+            Alg(u32),
             Legacy,
         }
         // A userspace message in the inbox makes ANY netlink socket readable
@@ -5040,10 +5061,12 @@ impl SocketFile {
             | SocketState::NetlinkGeneric { replies }
             | SocketState::NetlinkSockDiag { replies }
             | SocketState::NetlinkNetfilter { replies }
-            | SocketState::NetlinkAudit { replies } => {
+            | SocketState::NetlinkAudit { replies }
+            | SocketState::NetlinkCrypto { replies } => {
                 Arm::Netlink(!replies.is_empty() || nl_inbox_nonempty)
             }
             SocketState::Packet { sock } => Arm::Packet(sock.clone()),
+            SocketState::Alg(alg) => Arm::Alg(alg.wake_mask()),
             _ => Arm::Legacy,
         };
         match arm {
@@ -5215,6 +5238,22 @@ impl SocketFile {
                 if ready != 0 {
                     if let Some(id) = one_shot_id {
                         self.netlink_readiness.disarm(id);
+                    }
+                }
+                Some(ready)
+            }
+            // AF_ALG: publish the waiter, then reconcile the cell to the
+            // sampled mask; a send or receive racing the sample re-sets and
+            // notifies the cell itself (`alg_wake`).
+            Arm::Alg(mask) => {
+                let both = narf_filesystem::POLL_IN | narf_filesystem::POLL_OUT;
+                let interested = interest & both;
+                let armed = arm_one(&self.dgram_readiness, interested);
+                self.dgram_readiness.set(mask & both, both & !mask);
+                let ready = armed | (self.dgram_readiness.mask() & interested);
+                if ready != 0 {
+                    if let Some(id) = one_shot_id {
+                        self.dgram_readiness.disarm(id);
                     }
                 }
                 Some(ready)
@@ -5513,7 +5552,7 @@ impl SocketFile {
                 }
                 bits
             }
-            SocketState::NetlinkAudit { replies } => {
+            SocketState::NetlinkAudit { replies } | SocketState::NetlinkCrypto { replies } => {
                 let mut bits = narf_filesystem::POLL_OUT;
                 if !replies.is_empty() {
                     bits |= narf_filesystem::POLL_IN;
@@ -5523,6 +5562,9 @@ impl SocketFile {
             // No-op sink (audit/netfilter/etc.): always writable (sends are
             // accepted + dropped), never readable (nothing is ever queued).
             SocketState::NetlinkSink => narf_filesystem::POLL_OUT,
+            // `af_alg_poll` for skcipher/aead operation sockets; every other
+            // AF_ALG socket has no poll and is never ready.
+            SocketState::Alg(alg) => alg.poll_mask(),
             // AF_BLUETOOTH/HCI: always sendable; readable when a mgmt/HCI
             // reply or event is queued.
             SocketState::Bluetooth { replies, .. } => {
@@ -5703,7 +5745,8 @@ impl SocketFile {
             | SocketState::NetlinkGeneric { replies }
             | SocketState::NetlinkSockDiag { replies }
             | SocketState::NetlinkNetfilter { replies }
-            | SocketState::NetlinkAudit { replies } => replies.front().map(Vec::len).unwrap_or(0),
+            | SocketState::NetlinkAudit { replies }
+            | SocketState::NetlinkCrypto { replies } => replies.front().map(Vec::len).unwrap_or(0),
             SocketState::Packet { sock } => sock.inq(),
             // An accepted L2CAP/RFCOMM channel reports its staged
             // inbound bytes; a listener or unconnected socket has
@@ -5738,6 +5781,10 @@ impl SocketFile {
         // route it before the cross-family defaults (like AF_PACKET).
         if self.domain == AF_BLUETOOTH {
             return self.dispatch_bluetooth(op);
+        }
+        // AF_ALG has its own (mostly `sock_no_*`) getname and option ops.
+        if self.domain == AF_ALG {
+            return self.dispatch_alg(op);
         }
         let op = match op {
             SocketOp::Recv { buf, flags }
@@ -5841,6 +5888,7 @@ impl SocketFile {
                 self.dispatch_netlink_netfilter(op)
             }
             (AF_NETLINK, _) if self.protocol == NETLINK_AUDIT => self.dispatch_netlink_audit(op),
+            (AF_NETLINK, _) if self.protocol == NETLINK_CRYPTO => self.dispatch_netlink_crypto(op),
             (AF_NETLINK, _) if self.protocol != NETLINK_KOBJECT_UEVENT => {
                 self.dispatch_netlink_sink(op)
             }
@@ -8028,6 +8076,78 @@ impl SocketFile {
                     let mut state = self.state.lock();
                     match &mut *state {
                         SocketState::NetlinkAudit { replies } => {
+                            if flags & MSG_PEEK != 0 {
+                                replies.front().cloned()
+                            } else {
+                                replies.pop_front()
+                            }
+                        }
+                        _ => return SocketOpResult::Err(SockError::InvalidArg),
+                    }
+                };
+                match message {
+                    Some(message) => {
+                        let group = self.record_queued_netlink_group(flags);
+                        let n = buf.len().min(message.len());
+                        buf[..n].copy_from_slice(&message[..n]);
+                        let peer = Some(Self::netlink_sockaddr(0, Self::netlink_group_mask(group)));
+                        if n < message.len() {
+                            SocketOpResult::ReceivedTruncated {
+                                copied: n,
+                                full_len: message.len(),
+                                peer,
+                            }
+                        } else {
+                            SocketOpResult::Received { n, peer }
+                        }
+                    }
+                    None => SocketOpResult::Err(SockError::WouldBlock),
+                }
+            }
+            SocketOp::Shutdown { how: _ } => SocketOpResult::Ok(0),
+            _ => SocketOpResult::Err(SockError::NotSupported),
+        }
+    }
+
+    /// `AF_NETLINK` / `NETLINK_CRYPTO` dispatcher: each datagram is handed
+    /// to `narf_net::netlink_crypto`, which reads and changes the crypto
+    /// registry; the replies queue here, one message per datagram.
+    fn dispatch_netlink_crypto(self: &Arc<Self>, op: SocketOp<'_>) -> SocketOpResult {
+        match op {
+            SocketOp::Bind { addr } => self.bind_netlink(&addr),
+            SocketOp::Connect { addr } => self.connect_netlink(&addr),
+            SocketOp::Send { buf, addr, .. } => {
+                if let Some(result) = self.send_netlink_user(buf, addr.as_ref(), None) {
+                    return result;
+                }
+                let dest_portid = self.ensure_netlink_portid();
+                let ctx = narf_net::netlink_crypto::RequestContext {
+                    admin: self.netlink_init_net_admin(),
+                    cap_ack: self.netlink_cap_ack.load(Ordering::Acquire),
+                };
+                // Registry work (self-tests on a template instantiation
+                // included) runs before the state lock is taken.
+                let mut replies = narf_net::netlink_crypto::build_replies(buf, ctx);
+                Self::stamp_netlink_reply_portid(&mut replies, dest_portid);
+                let reply_count = replies.len();
+                let mut state = self.state.lock();
+                match &mut *state {
+                    SocketState::NetlinkCrypto { replies: queue } => {
+                        queue.extend(replies);
+                        self.queue_netlink_reply_groups(reply_count);
+                    }
+                    _ => return SocketOpResult::Err(SockError::InvalidArg),
+                }
+                drop(state);
+                self.wake_netlink_readable();
+                narf_net::readiness::notify(0);
+                SocketOpResult::Ok(buf.len() as u64)
+            }
+            SocketOp::Recv { buf, flags } => {
+                let message = {
+                    let mut state = self.state.lock();
+                    match &mut *state {
+                        SocketState::NetlinkCrypto { replies } => {
                             if flags & MSG_PEEK != 0 {
                                 replies.front().cloned()
                             } else {
