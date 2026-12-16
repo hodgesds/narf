@@ -29,6 +29,9 @@ const METRICS_CACHE_NS: u64 = 1_000_000;
 const COMBO_BYTES: usize = 5812;
 const DRIVER_BYTES: usize = 1344;
 const POWER_BYTES: usize = 4468;
+/// `SkuTable.DriverReportedClocks.GameClockAc` in the combo table
+/// (`DriverReportedClocks_t` is the 28 bytes before MsgLimits at 3976).
+const GAME_CLOCK_AC: usize = 3950;
 const REQUIRED: u64 = (1 << 1) | (1 << 23) | (1 << 28) | (1 << 36);
 const DISPLAY: u64 = (1 << 3) | (1 << 4) | (1 << 5) | (1 << 7);
 // smu_v14_0_2_init_allowed_features allows every feature at SMU hw_init
@@ -517,8 +520,11 @@ impl<I: Io> Engine<I> {
             // smu_v14_0_2_set_default_dpm_table: the table's top level is
             // capped at SkuTable.DriverReportedClocks.GameClockAc (combo
             // 3950, as the pstates below read it).
-            let max = crate::amdgpu_dpm_level::reported_gfx_max_mhz(max, u16_at(&self.board, 3950))
-                .max(min);
+            let max = crate::amdgpu_dpm_level::reported_gfx_max_mhz(
+                max,
+                u16_at(&self.board, GAME_CLOCK_AC),
+            )
+            .max(min);
             // smu_v14_0_get_dpm_ultimate_freq: GetMin/MaxDpmFreq of PPCLK_UCLK
             // now that its DPM runs at cold boot (was display-only).
             let uclk = if enabled & FEATURE_DPM_UCLK != 0 {
@@ -643,7 +649,11 @@ impl<I: Io> Engine<I> {
     /// count response is set for a fine-grained clock (Linux
     /// `dcn30_smu_get_dpm_freq_by_index`: bit 31 set means fine-grained,
     /// only min and max; the count itself is the low byte). The DPM level
-    /// table behind a `pp_dpm_*` file.
+    /// table behind a `pp_dpm_*` file, and the one its level pins resolve
+    /// against: GFXCLK's top level is capped at the board's
+    /// `SkuTable.DriverReportedClocks.GameClockAc` as
+    /// `smu_v14_0_2_set_default_dpm_table` caps `gfx_table`, so
+    /// `pp_dpm_sclk` shows (and pins) the same maximum as `high`.
     async fn dpm_levels(&mut self, clock: u32) -> Result<(Vec<u32>, bool), Error> {
         let resume = self.begin_runtime()?;
         let result = async {
@@ -654,6 +664,14 @@ impl<I: Io> Engine<I> {
             for index in 0..=count {
                 let raw = self.command(0x1f, clock << 16 | index).await?;
                 levels.push(crate::amdgpu_info_stats::dpm_mhz(raw).ok_or(Error::Invalid)?);
+            }
+            if clock == PPCLK_GFXCLK {
+                if let Some(top) = levels.last_mut() {
+                    *top = crate::amdgpu_dpm_level::reported_gfx_max_mhz(
+                        *top,
+                        u16_at(&self.board, GAME_CLOCK_AC),
+                    );
+                }
             }
             Ok((levels, fine_grained))
         }
@@ -696,7 +714,7 @@ impl<I: Io> Engine<I> {
             // smu_v14_0_2_populate_umd_state_clk. DriverReportedClocks_t is
             // 28 bytes immediately before MsgLimits (combo offset 3976).
             let base = u32::from(u16_at(&self.board, 3948)); // BaseClockAc
-            let game = u32::from(u16_at(&self.board, 3950)); // GameClockAc
+            let game = u32::from(u16_at(&self.board, GAME_CLOCK_AC));
             Ok((
                 crate::amdgpu_info_stats::Pstates {
                     gfx_standard: if base != 0 && base < gfx_max {

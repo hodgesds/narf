@@ -439,7 +439,8 @@ fn rdna4_dpm_levels_walk_the_full_table() -> TestResult {
     e.io.dpm_count = 3;
     let before = e.io.commands.len();
     let (levels, fine_grained) = run(e.dpm_levels(0)).unwrap();
-    assert_eq!(levels, alloc::vec![3100, 3100, 3100]);
+    // GFXCLK's top level is the fixture board's GameClockAc (2800).
+    assert_eq!(levels, alloc::vec![3100, 3100, 2800]);
     assert!(!fine_grained);
     assert_eq!(
         e.io.commands[before..],
@@ -463,7 +464,7 @@ fn rdna4_dpm_levels_enumerate_and_flag_fine_grained() -> TestResult {
     let (_pool, mut e) = pstate_engine();
     let before = e.io.commands.len();
     let (levels, fine_grained) = run(e.dpm_levels(PPCLK_GFXCLK)).unwrap();
-    assert_eq!(levels, vec![3100, 3100]);
+    assert_eq!(levels, vec![3100, 2800]);
     assert!(fine_grained);
     assert_eq!(
         &e.io.commands[before..],
@@ -479,7 +480,7 @@ fn rdna4_dpm_levels_enumerate_and_flag_fine_grained() -> TestResult {
     );
     e.io.dpm_count = 2;
     let (levels, fine_grained) = run(e.dpm_levels(PPCLK_GFXCLK)).unwrap();
-    assert_eq!(levels, vec![3100, 3100]);
+    assert_eq!(levels, vec![3100, 2800]);
     assert!(!fine_grained);
     for count in [0, 0x8000_0000, 0x100, u32::MAX] {
         e.io.dpm_count = count;
@@ -493,6 +494,26 @@ fn rdna4_dpm_levels_enumerate_and_flag_fine_grained() -> TestResult {
 kernel_test_in!(
     "drivers/gpu/navi48",
     rdna4_dpm_levels_enumerate_and_flag_fine_grained
+);
+
+/// smu_v14_0_2_set_default_dpm_table: the GFXCLK table's top level is
+/// lowered to a nonzero, lower GameClockAc (combo 3950); a higher or zero
+/// GameClockAc and every other clock leave PMFW's levels alone.
+fn rdna4_pp_dpm_sclk_top_level_is_capped_at_game_clock() -> TestResult {
+    for (game, top) in [(2970u16, 2970), (3200, 3100), (0, 3100)] {
+        let (_pool, mut e) = pstate_engine();
+        e.board[GAME_CLOCK_AC..GAME_CLOCK_AC + 2].copy_from_slice(&game.to_le_bytes());
+        e.io.dpm_count = 3;
+        let (levels, _) = run(e.dpm_levels(PPCLK_GFXCLK)).unwrap();
+        assert_eq!(levels, vec![3100, 3100, top]);
+        let (levels, _) = run(e.dpm_levels(PPCLK_UCLK)).unwrap();
+        assert_eq!(levels, vec![1258, 1258, 1258]);
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "drivers/gpu/navi48",
+    rdna4_pp_dpm_sclk_top_level_is_capped_at_game_clock
 );
 
 /// A `pp_dpm_*` pin is SoftMax then SoftMin on that domain, with

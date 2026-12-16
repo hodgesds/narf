@@ -6078,7 +6078,11 @@ polling. The levels come from `Smu::dpm_levels` (`PPSMC_MSG_GetDpmFreqByIndex`
 0x1f, 0xff count, then one read per level); the fine-grained flag is bit 31
 of the count response (Linux `dcn30_smu_get_dpm_freq_by_index`: bit 31 set
 means fine-grained, only min and max); the current clock is the metrics
-table's current clock. Both Navi48 and Navi44 take this path.
+table's current clock. GFXCLK's top level is `reported_gfx_max_mhz` (the
+board's GameClockAc when nonzero and lower), as
+`smu_v14_0_2_set_default_dpm_table` caps `gfx_table`, so `pp_dpm_sclk` lists,
+and a level pin resolves to, the same maximum `high` pins. Both Navi48 and
+Navi44 take this path.
 `power1_input` uses the firmware-averaged socket power of that read, and
 `in1_input` reports VDD_SOC as described above. A board limit that does not
 exist reads empty, never as a fake zero. Nothing diffs successive readings:
