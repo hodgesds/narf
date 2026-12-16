@@ -1006,6 +1006,17 @@ pub fn try_init_default() {
             }
         }
         narf_tpm::registry::register(dev.clone());
+        // Entropy (Linux `tpm_add_hwrng`): the chip becomes the
+        // hwrng source `tpm-rng-N`, fed to the pool by the hwrng
+        // core and served on /dev/hwrng while current.
+        let dev_dyn: Arc<dyn narf_tpm::TpmDevice> = dev.clone();
+        if let Err(e) = narf_tpm::hwrng::add(&dev_dyn) {
+            use core::fmt::Write as _;
+            let _ = writeln!(
+                narf_console::Writer,
+                "  tpm: hwrng registration failed ({e:?})"
+            );
+        }
         // Userspace publication (#940): the devfs/sysfs
         // bridges, composed onto the same started device
         // the registry now dispatches through.
@@ -1044,8 +1055,10 @@ pub fn try_init_default() {
 /// `block_on_spin`, the same bridge `try_init_default` uses, and
 /// the Shutdown itself is a millisecond-scale command.
 ///
-/// The order is the point: `TPM2_Shutdown(TPM_SU_CLEAR)` first,
-/// while the device is still registered and dispatchable, then
+/// The order is the point: the hwrng source is withdrawn first (no
+/// more GetRandom from the entropy feeder), then
+/// `TPM2_Shutdown(TPM_SU_CLEAR)`, while the device is still
+/// registered and dispatchable, then
 /// the unregisters — the registry (so `frame::measure` stops
 /// dispatching hardware extends to a shut-down TPM), the devfs
 /// transport (so `/dev/tpm0` writes fail cleanly instead of
@@ -1065,6 +1078,10 @@ fn tpm_shutdown_hook() {
     let Some(dev) = TPM.lock().take() else {
         return;
     };
+    // The hwrng source goes first, so the feeder stops asking a
+    // TPM that is about to shut down (Linux `tpm_chip_unregister`).
+    let dev_dyn: Arc<dyn narf_tpm::TpmDevice> = dev.clone();
+    let _ = narf_tpm::hwrng::remove(&dev_dyn);
     if let Err(e) = narf_scheduler::block_on_spin(dev.shutdown(narf_tpm::StartupType::Clear)) {
         use core::fmt::Write as _;
         let _ = writeln!(
@@ -1072,7 +1089,7 @@ fn tpm_shutdown_hook() {
             "  tpm: TPM2_Shutdown(CLEAR) failed ({e:?}) at power-off; unregistering anyway"
         );
     }
-    let dev_dyn: Arc<dyn narf_tpm::TpmDevice> = dev;
+    drop(dev);
     let _ = narf_tpm::registry::unregister(&dev_dyn);
     narf_drivers_tpm::devfs_bridge::unregister_transport();
     narf_drivers_tpm::devfs_bridge::unregister_dev_nodes();
