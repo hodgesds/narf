@@ -53,6 +53,8 @@
 pub use crate::amdgpu_smu_navi48::GfxLevel;
 use narf_filesystem::FsError;
 
+#[path = "amdgpu_dpm_level_apu.rs"]
+pub mod apu;
 #[path = "amdgpu_dpm_level_apu_tables.rs"]
 pub mod apu_tables;
 

@@ -6026,6 +6026,34 @@ lifetime (a republished driver table drops the cached table, as
 `smu_hw_init` refetches it). Each metrics decode also keeps
 `ApuTelemetryOwner::clocks`, the current clocks of that table.
 
+The APU perf-level owner is `amdgpu_dpm_level::apu::ApuDpm` (one per
+APU, `level()` starting at `auto`) over the crate-internal `DpmSmu` trait
+(`send(DpmMsg, u32)`, `dpm_clocks()`, `clocks()`). `set_level(smu,
+ForcedLevel)` is `amdgpu_dpm_force_performance_level` with the shared
+`transition` rules and the generation's `*_set_performance_level`; the
+level is kept only once its clocks were accepted, and every failure is
+`InvalidData` (`-EINVAL`). SMU 13/14 (`yellow_carp_ppt.c`,
+`smu_v13_0_4_ppt.c`, `smu_v13_0_5_ppt.c`, `smu_v14_0_0_ppt.c`): one
+`GetEnabledSmuFeatures` pair, then GFXCLK, FCLK, SOCCLK, VCLK, DCLK
+(13.0.5: GFXCLK, VCLK, DCLK) each set with hard minimum then soft maximum
+when both bounds are nonzero; `high`/`low`/`auto` take the
+`*_get_dpm_ultimate_freq` ends, the `profile_*` levels the UMD clocks
+(`umd_pstate`) with the requested end overriding them and VCN at its
+maximum; a clock whose DPM feature is off fails at its turn (Linux's VBIOS
+boot clock there is refused the same way); VCLK is shifted by 16 on SMU 13
+only; 14.0.0 answers only the last message of a pair; `manual` and
+`profile_exit` change no clock, `perf_determinism` and 13.0.5's
+`profile_min_mclk` are refused. Renoir (`renoir_ppt.c`): no feature
+query, GFXCLK limits from `GetMax/GetMinGfxclkFrequency`, MCLK on the FCLK
+messages, `profile_standard` the eight fixed UMD messages,
+`profile_min_*` results ignored, `perf_determinism` accepted without a
+message. `pp_dpm(smu, Clock)` is `amdgpu_get_pp_dpm_clock` over the
+generation's `*_emit_clk_levels` (`"\n"` when empty), and
+`apu::pp_dpm_clocks`/`pp_dpm_names` the files Linux creates (no
+`pp_dpm_vclk`/`pp_dpm_dclk` on Renoir). The UMD stable-pstate GFX
+power/clock ungating (`amdgpu_dpm_enter_umd_state`) and the workload
+profile bump are not run.
+
 Deep sleep has no separate admission: hw_init starts every DS bit the board
 selects. `smu_v14_0_deep_sleep_control` remains as the workload profile's
 walk (`profile::SLEEP`): DS_GFXCLK, DS_UCLK, DS_FCLK, DS_SOCCLK, DS_LCLK and
