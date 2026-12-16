@@ -14,11 +14,11 @@ A12	api	crypto/algif_hash.c, crypto/af_alg.c	AF_ALG hash sockets	missing	-	wave3
 A13	api	crypto/algif_skcipher.c	AF_ALG skcipher sockets	missing	-	wave3-uapi	
 A14	api	crypto/algif_aead.c	AF_ALG aead sockets	missing	-	wave3-uapi	
 A15	api	crypto/algif_rng.c	AF_ALG rng sockets	missing	-	wave3-uapi	
-A16	api	crypto/crypto_engine.c, crypto/cryptd.c	async request queueing for offload engines	missing	-	wave2-ccp	NARF requests are futures; engines still need a per-device queue + backlog
+A16	api	crypto/crypto_engine.c, crypto/cryptd.c	async request queueing for offload engines	have	drivers/crypto/src/ccp.rs	-	CCP: per-device command list (MAX_CMD_QLEN 100) and backlog with Linux ccp_crypto_enqueue_request rules (-EBUSY backlog, -ENOSPC without MAY_BACKLOG), idle queues taken round-robin; crypto_engine/cryptd themselves not ported (NARF requests are futures)
 A17	api	arch/x86/kernel/fpu/core.c kernel_fpu_begin/end	kernel SIMD section	have	crypto/src/simd.rs, arch/src/x86_64/kernel_fpu.rs	phase0	section() legacy SSE; section_wide() AVX/AVX-512 via kernel_fpu::with_simd
 A18	api	crypto/algapi.c crypto_lookup_template	general templates (cbc(), ctr(), gcm() over any cipher)	deferred	-	-	only hmac() is a runtime template; modes are registered per cipher
 A19	api	lib/crypto/{x86,arm64}/*.h	library arch dispatch	partial	crypto/src/arch/	L1,L2	SHA-256 NI and XTS NI were the only library fast paths
-A20	api	include/linux/module.h EXPORT_SYMBOL of crypto API	module interface for crypto drivers (kabi_crypto)	missing	-	wave2-ccp	needed for offload drivers built as "m"
+A20	api	include/linux/module.h EXPORT_SYMBOL of crypto API	module interface for crypto drivers (kabi_crypto)	partial	modules/src/kabi_crypto.rs	wave2-ccp	KABI v1: narf_crypto_register_alg / narf_crypto_alg_state / narf_crypto_unregister_alg (hash, skcipher, aead; synchronous C-ABI callback; self-test deferred to a kernel task once the module is Live) and narf_hwrng_register / narf_hwrng_unregister; unload drops both. Missing for a CCP "m" build: the crate also holds the RNG200 DT driver so the CCP needs its own crate first; a module links no kernel crates and has no allocator, so the engine (multi-queue state, futures, generic fallbacks) needs a no-alloc rewrite over the narf_pci/narf_bar/narf_dma/narf_msix exports as e1000 module_probe.rs is; no KABI for kpp/akcipher (ECDH, RSA) or for the DMA-engine memcpy channel
 X01	x86	arch/x86/crypto/aesni-intel_glue.c, aes-aesni.S	AES-NI ecb/cbc/ctr/xctr/cts	missing	-	L1	
 X02	x86	arch/x86/crypto/aes-xts-avx-x86_64.S	XTS AES-NI / VAES-AVX2 / VAES-AVX512	partial	crypto/src/aes_xts_ni.rs	L1	AES-NI XTS existed but was not registered; no VAES
 X03	x86	arch/x86/crypto/aes-gcm-aesni-x86_64.S	GCM AES-NI + PCLMULQDQ	missing	-	L1	
@@ -74,22 +74,22 @@ G02	rng	arch/arm64/include/asm/archrandom.h	RNDR / RNDRRS	have	arch/src/aarch64/
 G03	rng	drivers/char/hw_random/core.c	hwrng core: /dev/hwrng, sysfs rng_current/rng_available/rng_selected/rng_quality, entropy-feeding thread	missing	-	wave2-rng	/proc/misc lists 183 hw_random but no device exists
 G04	rng	drivers/char/hw_random/virtio-rng.c	virtio-rng under hwrng	partial	drivers/virtio/src/rng_pci.rs	wave2-rng	feeds the CSPRNG directly
 G05	rng	drivers/char/hw_random/iproc-rng200.c	BCM2711 RNG200 under hwrng	partial	drivers/crypto/src/bcm2711_rng200.rs	wave2-rng	
-G06	rng	drivers/crypto/ccp/ccp-dev-v5.c (trng), ccp-dev.c ccp_trng_read	CCP TRNG as hwrng	missing	drivers/crypto/src/ccp.rs (TRNG_OUT_REG defined)	wave2-ccp	
+G06	rng	drivers/crypto/ccp/ccp-dev-v5.c (trng), ccp-dev.c ccp_trng_read	CCP TRNG as hwrng	have	drivers/crypto/src/ccp_rng.rs	-	hwrng "ccp-<n>-rng", default quality; TRNG_OUT_REG words, -EIO after TRNG_RETRIES (10) zero reads
 G07	rng	drivers/char/tpm/tpm-chip.c (hwrng)	TPM RNG as hwrng	missing	drivers/tpm/src/tpm2/commands.rs (GetRandom)	wave2-rng	
 G08	rng	drivers/char/hw_random/arm_smccc_trng.c	SMCCC TRNG	missing	-	wave2-rng	
 G09	rng	crypto/drbg.c	SP 800-90A DRBG (HMAC/Hash/CTR), stdrng	missing	-	wave2-rng	
 G10	rng	crypto/jitterentropy*.c	jitter entropy source	missing	-	wave2-rng	
 G11	rng	drivers/char/hw_random/{amd,intel,via,timeriomem,…}-rng.c	legacy chipset and board RNGs	out-of-scope	-	-	no NARF hardware
-O01	offload	drivers/crypto/ccp/ccp-crypto-aes.c	CCP AES ecb/cbc/ctr	have	drivers/crypto/src/ccp.rs	-	
-O02	offload	drivers/crypto/ccp/ccp-crypto-sha.c	CCP SHA-1/224/256/384/512 + hmac	have	drivers/crypto/src/ccp.rs	-	
+O01	offload	drivers/crypto/ccp/ccp-crypto-aes.c	CCP AES ecb/cbc/ctr	have	drivers/crypto/src/ccp_crypto.rs, ccp_ops.rs	-	
+O02	offload	drivers/crypto/ccp/ccp-crypto-sha.c	CCP SHA-1/224/256/384/512 + hmac	have	drivers/crypto/src/ccp_crypto.rs, ccp_ops.rs	-	hmac(shaN) bound as hmac-shaN-ccp (ipad/opad, two engine passes)
 O03	offload	drivers/crypto/ccp/ccp-dmaengine.c	CCP passthrough as DMA memcpy	have	drivers/crypto/src/ccp.rs	-	
-O04	offload	drivers/crypto/ccp/ccp-crypto-aes-xts.c	CCP AES-XTS	missing	-	wave2-ccp	
-O05	offload	drivers/crypto/ccp/ccp-crypto-aes-cmac.c	CCP AES-CMAC	missing	-	wave2-ccp	
-O06	offload	drivers/crypto/ccp/ccp-crypto-aes-galois.c	CCP AES-GCM	missing	-	wave2-ccp	
-O07	offload	drivers/crypto/ccp/ccp-crypto-rsa.c	CCP RSA	missing	-	wave2-ccp	needs generic rsa (A07)
-O08	offload	drivers/crypto/ccp/ccp-ops.c (ECC)	CCP ECC engine	missing	-	wave2-ccp	Linux has the engine op but no crypto-API binding
-O09	offload	drivers/crypto/ccp/ccp-crypto-des3.c	CCP 3DES	missing	-	wave2-ccp	needs generic des3_ede (S01)
-O10	offload	drivers/crypto/ccp/ccp-dev.c (irq)	CCP interrupt-driven completion	partial	drivers/crypto/src/ccp.rs	wave2-ccp	polled today
+O04	offload	drivers/crypto/ccp/ccp-crypto-aes-xts.c	CCP AES-XTS	have	drivers/crypto/src/ccp_crypto.rs, ccp_ops.rs	-	engine only for one 16/512/1024/2048/4096-byte unit with AES-128/256 (ccp_aes_xts_crypt); everything else on the best CPU xts(aes)
+O05	offload	drivers/crypto/ccp/ccp-crypto-aes-cmac.c	CCP AES-CMAC	have	drivers/crypto/src/ccp_crypto.rs, ccp_ops.rs	-	AES-128/192/256; K1/K2 derived on the engine
+O06	offload	drivers/crypto/ccp/ccp-crypto-aes-galois.c	CCP AES-GCM	have	drivers/crypto/src/ccp_crypto.rs, ccp_ops.rs	-	authsizes 4, 8, 12-16; rfc4106 not bound (Linux CCP binds gcm(aes) only)
+O07	offload	drivers/crypto/ccp/ccp-crypto-rsa.c	CCP RSA	partial	drivers/crypto/src/ccp_crypto.rs, ccp_ops.rs	wave2-ccp	rsa-ccp implemented (8-4096-bit, DER keys, model-tested against OpenSSL); registration returns Duplicate until a generic rsa with vectors lands (A07)
+O08	offload	drivers/crypto/ccp/ccp-ops.c (ECC)	CCP ECC engine	have	drivers/crypto/src/ccp_crypto.rs, ccp_ops.rs	-	engine point multiply/add (P-256 curve params); ecdh-nist-p256-ccp bound with software peer/secret validation, beyond Linux (no API binding there); ECDSA not bound
+O09	offload	drivers/crypto/ccp/ccp-crypto-des3.c	CCP 3DES	have	drivers/crypto/src/ccp_crypto.rs, ccp_ops.rs	-	ecb/cbc(des3_ede), three-key only
+O10	offload	drivers/crypto/ccp/ccp-dev.c (irq)	CCP interrupt-driven completion	have	drivers/crypto/src/ccp.rs	-	MSI-X then MSI (x86_64) as sp-pci.c, IOC on every command, IRQ wakes the request; bounded polling when no vector
 O11	offload	drivers/crypto/ccp/ccp-dev-v3.c	CCP v3 (pre-Zen)	out-of-scope	-	-	no NARF hardware
 O12	offload	drivers/crypto/ccp/{psp,sev,tee,dbc,hsti,sfs,platform-access}*	PSP services	partial	drivers/psp/	-	not crypto offload; outside this effort
 O13	offload	drivers/crypto/virtio/virtio_crypto_skcipher_algs.c	virtio-crypto skcipher	have	drivers/virtio/src/crypto_pci/{device,engine,algs}.rs	wave2-virtio	ecb/cbc/ctr/xts(aes) at priority 150, offload, for what the device advertises and completes a probe request for; QEMU's builtin backend runs cbc(aes) (kernel tests drivers/virtio/crypto), the rest run against the software device model; DES/3DES and the 3GPP ciphers skipped (no NARF counterpart)
@@ -107,7 +107,7 @@ P07	pq	lib/crypto/curve25519.c, kpp "curve25519"	X25519 in the crypto crate + kp
 P08	pq	(none)	X25519MLKEM768 and X-Wing hybrids	missing	crypto/src/pq.rs HybridMode	L4	
 P09	pq	(none)	SLH-DSA (12 sets)	missing	crypto/src/pq.rs (marker)	L4	
 P10	pq	(none)	SecureRing hybrid handshake	missing	crypto/src/lib.rs secure_ring (placeholder)	wave3-pq	
-S01	generic	crypto/des_generic.c, lib/crypto/des.c	des3_ede	missing	-	wave2-ccp	only for CCP parity and legacy peers
+S01	generic	crypto/des_generic.c, lib/crypto/des.c	des3_ede	have	crypto/src/des.rs, crypto/src/api/generic.rs	-	ecb/cbc(des3_ede) generic with testmgr vectors; table-driven, not constant-time (legacy use only)
 S02	generic	lib/crypto/blake2s.c, blake2b.c	BLAKE2s / BLAKE2b	missing	-	wave2-x86hash	
 S03	generic	crypto/chacha.c	chacha20 / xchacha20 / xchacha12 skciphers	missing	crypto/src/chacha20.rs (library)	L2	
 S04	generic	crypto/adiantum.c, crypto/nhpoly1305.c	adiantum, nhpoly1305	missing	-	L2	

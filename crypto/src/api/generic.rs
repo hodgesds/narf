@@ -4,7 +4,8 @@
 // crypto/sha512_generic.c, crypto/ecb.c, crypto/cbc.c, crypto/ctr.c,
 // crypto/xts.c, crypto/gcm.c, crypto/chacha20poly1305.c, crypto/cmac.c,
 // crypto/hmac.c, crypto/xctr.c, crypto/cts.c, crypto/hctr2.c,
-// crypto/essiv.c, crypto/ccm.c, crypto/xcbc.c, crypto/aes.c.
+// crypto/essiv.c, crypto/ccm.c, crypto/xcbc.c, crypto/aes.c,
+// crypto/des_generic.c.
 //   https://github.com/torvalds/linux/tree/v7.4-rc5/crypto
 // Linux kernel credits: see LICENSES.md.
 
@@ -17,6 +18,10 @@
 //! block function: ECB, CBC, CTR with Linux's full 128-bit
 //! big-endian counter, XCTR, CTS-CBC, ESSIV, HCTR2, GCM and its
 //! RFC 4106/4543 forms, CCM and RFC 4309, CMAC, XCBC and CBC-MAC.
+//! The in-tree TDEA ([`crate::des`]) backs `ecb(des3_ede)` and
+//! `cbc(des3_ede)`. NARF has no single-block `cipher` type, so the
+//! `des3_ede` primitive itself is [`crate::des::Des3Ede`], reached
+//! through those two modes, as `aes` is reached through its modes.
 //!
 //! These are the references every CPU and offload implementation is
 //! fuzzed against ([`super::testmgr::fuzz`]), so none of them may
@@ -397,6 +402,59 @@ fn xts(key: &[u8], iv: &[u8], mut data: Vec<u8>, dir: Dir) -> Result<Vec<u8>, Cr
 impl SkcipherImpl for XtsAes {
     fn crypt(&self, key: &[u8], iv: &[u8], data: Vec<u8>, dir: Dir) -> CryptoFuture {
         ready(xts(key, iv, data, dir))
+    }
+}
+
+/// `ecb(des3_ede)` / `cbc(des3_ede)` (Linux `des3_ede-generic` under
+/// the `ecb` and `cbc` templates): 24-byte `K1 ‖ K2 ‖ K3` keys, 8-byte
+/// blocks.
+struct Des3Mode {
+    cbc: bool,
+}
+
+fn des3_mode(
+    cbc: bool,
+    key: &[u8],
+    iv: &[u8],
+    mut data: Vec<u8>,
+    dir: Dir,
+) -> Result<Vec<u8>, CryptoError> {
+    use crate::des::{Des3Ede, BLOCK_LEN};
+    let key: &[u8; 24] = key.try_into().map_err(|_| CryptoError::BadKey)?;
+    if data.len() % BLOCK_LEN != 0 {
+        return Err(CryptoError::BadLength);
+    }
+    let c = Des3Ede::new(key);
+    let mut chain = [0u8; BLOCK_LEN];
+    if cbc {
+        chain.copy_from_slice(iv.get(..BLOCK_LEN).ok_or(CryptoError::BadIv)?);
+    }
+    for b in data.chunks_exact_mut(BLOCK_LEN) {
+        let mut blk = [0u8; BLOCK_LEN];
+        blk.copy_from_slice(b);
+        match (cbc, dir) {
+            (false, Dir::Encrypt) => c.encrypt_block(&mut blk),
+            (false, Dir::Decrypt) => c.decrypt_block(&mut blk),
+            (true, Dir::Encrypt) => {
+                blk.iter_mut().zip(chain.iter()).for_each(|(x, k)| *x ^= k);
+                c.encrypt_block(&mut blk);
+                chain = blk;
+            }
+            (true, Dir::Decrypt) => {
+                let saved = blk;
+                c.decrypt_block(&mut blk);
+                blk.iter_mut().zip(chain.iter()).for_each(|(x, k)| *x ^= k);
+                chain = saved;
+            }
+        }
+        b.copy_from_slice(&blk);
+    }
+    Ok(data)
+}
+
+impl SkcipherImpl for Des3Mode {
+    fn crypt(&self, key: &[u8], iv: &[u8], data: Vec<u8>, dir: Dir) -> CryptoFuture {
+        ready(des3_mode(self.cbc, key, iv, data, dir))
     }
 }
 
@@ -1417,6 +1475,30 @@ pub fn algorithms() -> Vec<(AlgInfo, Imp)> {
                 &[32, 48, 64],
             ),
             Imp::Skcipher(Arc::new(XtsAes)),
+        ),
+        (
+            info(
+                "ecb(des3_ede)",
+                "ecb-des3_ede-generic",
+                Kind::Skcipher,
+                8,
+                0,
+                0,
+                &[24],
+            ),
+            Imp::Skcipher(Arc::new(Des3Mode { cbc: false })),
+        ),
+        (
+            info(
+                "cbc(des3_ede)",
+                "cbc-des3_ede-generic",
+                Kind::Skcipher,
+                8,
+                0,
+                8,
+                &[24],
+            ),
+            Imp::Skcipher(Arc::new(Des3Mode { cbc: true })),
         ),
         (
             info(

@@ -1394,11 +1394,13 @@ dependencies = [
  "narf-drivers-dma",
  "narf-firmware-fdt",
  "narf-init",
+ "narf-interrupts",
  "narf-io",
  "narf-kernel-test",
  "narf-lib",
  "narf-memory",
  "sha2",
+ "zeroize",
 ]
 
 [[package]]
@@ -4100,6 +4102,7 @@ dependencies = [
  "narf-scheduler",
  "narf-time",
  "narf-wireless",
+ "zeroize",
 ]
 
 [[package]]

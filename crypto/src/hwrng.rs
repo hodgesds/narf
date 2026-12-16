@@ -1,0 +1,803 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Related Linux source (v7.3-rc4): drivers/char/hw_random/core.c,
+// include/linux/hw_random.h, drivers/char/random.c
+// (add_hwgenerator_randomness, crng_reseed_interval).
+// Linux kernel credits: see LICENSES.md.
+
+//! Hardware RNG core (Linux `drivers/char/hw_random/core.c`).
+//!
+//! Device drivers register named entropy sources here
+//! ([`register`]); the core keeps one of them *current*, serves it
+//! to `/dev/hwrng` ([`read`]) and runs the feeder that moves its
+//! output into the kernel pool with an entropy credit (Linux
+//! `hwrng_fillfn`).
+//!
+//! # Selection (Linux `hwrng_register` / `enable_best_rng`)
+//!
+//! - Each source carries a **quality**: bits of entropy per 1024
+//!   bits of output, 0..=1024. A registration with quality 0 means
+//!   "unspecified" and takes the default, [`QUALITY_MAX`] (Linux
+//!   `default_quality`, 1024 since v5.19).
+//! - Unless the user picked a source, a newly registered source
+//!   becomes current when there is none or its quality is strictly
+//!   higher than the current one's (ties keep the earlier source).
+//! - The user picks through `rng_current`
+//!   ([`store_current`]): a name selects that source, `"none"`
+//!   drops the current source, and `""` returns to automatic
+//!   selection of the best source. Either explicit choice sets
+//!   `rng_selected`; writing `rng_quality` re-runs the automatic
+//!   choice and clears it, as Linux's `rng_quality_store` does.
+//! - Unregistering the current source falls back to the best of
+//!   the rest.
+//!
+//! # Lifecycle
+//!
+//! A source's [`HwRng::init`] runs before it first becomes current
+//! and [`HwRng::cleanup`] once it is no longer current and the last
+//! in-flight read of it has returned (Linux's `kref` +
+//! `cleanup_work`). An `init` failure leaves the source registered
+//! but not current — at registration it fails the registration, as
+//! Linux's does.
+//!
+//! # Feeder
+//!
+//! While a source is current and an entropy sink is installed
+//! ([`set_entropy_sink`], the CSPRNG pool's
+//! `add_hwgenerator_randomness`), an async task on the
+//! `narf_scheduler` executor reads up to [`RNG_BUFFER_SIZE`] bytes
+//! from the current source and hands them to the sink with a credit
+//! of `bytes * 8 * quality / 1024` bits, carrying the fractional
+//! remainder to the next read (Linux keeps it in 1/1024 bit units
+//! too). The sink reports whether the pool is ready; once it is, the
+//! task sleeps for the pool's reseed interval between reads (one
+//! second growing to a minute over the first two minutes of uptime,
+//! Linux `crng_reseed_interval`), and after a failed or empty read it
+//! sleeps ten seconds (Linux `hwrng_msleep(rng, 10000)`). It never
+//! spins.
+//!
+//! Each source's feeder output also passes the SP 800-90B §4.4
+//! continuous health tests (repetition count and adaptive proportion,
+//! at the conservative cutoffs `crate::entropy` uses for the
+//! architectural source). A source that trips them still has its
+//! bytes mixed — mixing cannot hurt — but is credited nothing for
+//! the rest of the boot. Linux has no such check; it is NARF's floor
+//! for device sources whose silicon health tests it cannot see.
+//!
+//! # Module boundary
+//!
+//! The registration surface is plain data and trait objects —
+//! `register(&str, u16, Arc<dyn HwRng>)`, `unregister(&str)` — so a
+//! loadable module can register a source without sharing generics
+//! with the kernel.
+
+use alloc::string::String;
+use alloc::sync::Arc;
+use alloc::vec::Vec;
+use core::sync::atomic::{AtomicBool, AtomicU16, AtomicU64, AtomicUsize, Ordering};
+
+use narf_lib::sync::IrqSafeSpinLock;
+
+/// Maximum (and default) quality: full entropy, 1024 bits per 1024
+/// bits of output.
+pub const QUALITY_MAX: u16 = 1024;
+
+/// Bytes the feeder and each `/dev/hwrng` chunk read at once (Linux
+/// `RNG_BUFFER_SIZE`, `max(32, SMP_CACHE_BYTES)`).
+pub const RNG_BUFFER_SIZE: usize = 64;
+
+/// Misc-device minor of `/dev/hwrng` (Linux `HWRNG_MINOR`).
+pub const HWRNG_MINOR: u32 = 183;
+
+/// Errors from the core and from sources.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum HwRngError {
+    /// No current source (`-ENODEV`).
+    NoDevice,
+    /// A source with that name is already registered (`-EEXIST`).
+    Exists,
+    /// Empty name or quality above [`QUALITY_MAX`] (`-EINVAL`).
+    Invalid,
+    /// The source failed (`-EIO`), including an `init` refusal.
+    Io,
+    /// Nothing available without waiting (`-EAGAIN`).
+    WouldBlock,
+}
+
+impl HwRngError {
+    /// The Linux errno this error is reported as (positive).
+    pub const fn errno(self) -> i32 {
+        match self {
+            HwRngError::NoDevice => 19,   // ENODEV
+            HwRngError::Exists => 17,     // EEXIST
+            HwRngError::Invalid => 22,    // EINVAL
+            HwRngError::Io => 5,          // EIO
+            HwRngError::WouldBlock => 11, // EAGAIN
+        }
+    }
+}
+
+/// A hardware entropy source (Linux `struct hwrng`).
+///
+/// `read` may be called concurrently from the feeder and from
+/// `/dev/hwrng` readers on different CPUs (the core does not hold a
+/// lock across it; Linux serializes with `reading_mutex`, NARF sources
+/// lock their own device state). It must never wait unboundedly.
+pub trait HwRng: Send + Sync {
+    /// Fill up to `buf.len()` bytes and return how many were written
+    /// (Linux `hwrng::read`). With `wait == false` return what is
+    /// available now, possibly 0; with `wait == true` the source may
+    /// wait a bounded time for data. Errors mean the device failed.
+    fn read(&self, buf: &mut [u8], wait: bool) -> Result<usize, HwRngError>;
+
+    /// Prepare the device before it first becomes current (Linux
+    /// `hwrng::init`). Default: nothing to do.
+    fn init(&self) -> Result<(), HwRngError> {
+        Ok(())
+    }
+
+    /// Quiesce the device once it is no longer current and no read of
+    /// it is in flight (Linux `hwrng::cleanup`). Default: nothing.
+    fn cleanup(&self) {}
+}
+
+/// Where the feeder delivers bytes: mixes `buf` into the kernel pool
+/// with a credit of `entropy_bits` and returns whether the pool is
+/// ready (Linux `add_hwgenerator_randomness` + `crng_ready`). A ready
+/// pool throttles the feeder to the reseed interval.
+pub type EntropySink = fn(buf: &[u8], entropy_bits: u32) -> bool;
+
+struct Source {
+    name: String,
+    rng: Arc<dyn HwRng>,
+    quality: AtomicU16,
+    /// References: one for being current plus one per in-flight read.
+    /// Changed under the core's `reg` lock.
+    refs: AtomicUsize,
+    /// `init` ran and `cleanup` has not. Changed under `config`.
+    live: AtomicBool,
+    /// Feeder-side SP 800-90B continuous tests over this source.
+    health: IrqSafeSpinLock<crate::entropy::HealthTests>,
+    /// The continuous tests tripped: credit nothing from here on.
+    unhealthy: AtomicBool,
+}
+
+struct Registry {
+    list: Vec<Arc<Source>>,
+    current: Option<Arc<Source>>,
+    /// `rng_selected`: the current choice (a name or "none") came
+    /// from the user, so registrations do not override it.
+    by_user: bool,
+}
+
+/// One hwrng core: the kernel's is [`CORE`]; kernel tests build
+/// private ones so they never disturb the sources the boot
+/// registered.
+struct Core {
+    reg: IrqSafeSpinLock<Registry>,
+    /// Serializes configuration changes (register, unregister,
+    /// current and quality stores, cleanup) so `init` and `cleanup`
+    /// never race on one device. Not an IRQ-safe lock: `init` may
+    /// take a while and runs under it, never under `reg`.
+    config: AtomicBool,
+    /// Fractional feeder credit carried between reads, 1/1024 bit.
+    remainder: AtomicU64,
+    /// This core drives the kernel's feeder task.
+    feeds: bool,
+}
+
+static CORE: Core = Core::new(true);
+
+struct ConfigGuard<'a>(&'a AtomicBool);
+
+impl Drop for ConfigGuard<'_> {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::Release);
+    }
+}
+
+impl Core {
+    const fn new(feeds: bool) -> Self {
+        Self {
+            reg: IrqSafeSpinLock::new(Registry {
+                list: Vec::new(),
+                current: None,
+                by_user: false,
+            }),
+            config: AtomicBool::new(false),
+            remainder: AtomicU64::new(0),
+            feeds,
+        }
+    }
+
+    fn config_lock(&self) -> ConfigGuard<'_> {
+        while self
+            .config
+            .compare_exchange_weak(false, true, Ordering::Acquire, Ordering::Relaxed)
+            .is_err()
+        {
+            core::hint::spin_loop();
+        }
+        ConfigGuard(&self.config)
+    }
+
+    /// The source currently selected, with a read reference taken.
+    fn get_current(&self) -> Option<Arc<Source>> {
+        let reg = self.reg.lock();
+        let cur = reg.current.clone()?;
+        cur.refs.fetch_add(1, Ordering::AcqRel);
+        Some(cur)
+    }
+
+    /// Drop a reference; the last one of a source that is no longer
+    /// current runs its cleanup.
+    fn put(&self, src: Arc<Source>) {
+        let last = {
+            let _reg = self.reg.lock();
+            src.refs.fetch_sub(1, Ordering::AcqRel) == 1
+        };
+        if last {
+            let _cfg = self.config_lock();
+            self.cleanup_if_idle(&src);
+        }
+    }
+
+    /// Under `config`: run `cleanup` if `src` is live with no
+    /// references.
+    fn cleanup_if_idle(&self, src: &Arc<Source>) {
+        let run = {
+            let _reg = self.reg.lock();
+            src.refs.load(Ordering::Acquire) == 0 && src.live.swap(false, Ordering::AcqRel)
+        };
+        if run {
+            src.rng.cleanup();
+        }
+    }
+
+    /// Under `config`: make `new` current (Linux `set_current_rng`),
+    /// running its `init` first if it is not live.
+    fn set_current(&self, new: &Arc<Source>) -> Result<(), HwRngError> {
+        if !new.live.load(Ordering::Acquire) {
+            new.rng.init()?;
+            new.live.store(true, Ordering::Release);
+        }
+        let (old, was_none) = {
+            let mut reg = self.reg.lock();
+            if reg.current.as_ref().is_some_and(|c| Arc::ptr_eq(c, new)) {
+                return Ok(());
+            }
+            new.refs.fetch_add(1, Ordering::AcqRel);
+            let old = reg.current.replace(new.clone());
+            if let Some(o) = &old {
+                o.refs.fetch_sub(1, Ordering::AcqRel);
+            }
+            let was_none = old.is_none();
+            (old, was_none)
+        };
+        if let Some(o) = old {
+            self.cleanup_if_idle(&o);
+        }
+        if was_none && self.feeds {
+            start_feeder();
+        }
+        Ok(())
+    }
+
+    /// Under `config`: leave no source current (Linux
+    /// `drop_current_rng`).
+    fn drop_current(&self) {
+        let old = self.reg.lock().current.take();
+        if let Some(o) = old {
+            o.refs.fetch_sub(1, Ordering::AcqRel);
+            if self.feeds {
+                stop_feeder();
+            }
+            self.cleanup_if_idle(&o);
+        }
+    }
+
+    /// Under `config`: select the best-quality source, or none when
+    /// the list is empty; clears the user selection on success
+    /// (Linux `enable_best_rng`).
+    fn enable_best(&self) -> Result<(), HwRngError> {
+        let best = {
+            let reg = self.reg.lock();
+            let mut best: Option<Arc<Source>> = None;
+            for s in &reg.list {
+                let q = s.quality.load(Ordering::Relaxed);
+                if best
+                    .as_ref()
+                    .is_none_or(|b| q > b.quality.load(Ordering::Relaxed))
+                {
+                    best = Some(s.clone());
+                }
+            }
+            best
+        };
+        let r = match best {
+            None => {
+                self.drop_current();
+                Ok(())
+            }
+            Some(b) => self.set_current(&b),
+        };
+        if r.is_ok() {
+            self.reg.lock().by_user = false;
+        }
+        r
+    }
+
+    fn register(&self, name: &str, quality: u16, rng: Arc<dyn HwRng>) -> Result<(), HwRngError> {
+        if name.is_empty() {
+            return Err(HwRngError::Invalid);
+        }
+        let quality = if quality == 0 {
+            QUALITY_MAX
+        } else {
+            quality.min(QUALITY_MAX)
+        };
+        let _cfg = self.config_lock();
+        let src = Arc::new(Source {
+            name: String::from(name),
+            rng,
+            quality: AtomicU16::new(quality),
+            refs: AtomicUsize::new(0),
+            live: AtomicBool::new(false),
+            health: IrqSafeSpinLock::new(crate::entropy::HealthTests::new()),
+            unhealthy: AtomicBool::new(false),
+        });
+        let take_over = {
+            let mut reg = self.reg.lock();
+            if reg.list.iter().any(|s| s.name == name) {
+                return Err(HwRngError::Exists);
+            }
+            reg.list.push(src.clone());
+            !reg.by_user
+                && reg
+                    .current
+                    .as_ref()
+                    .is_none_or(|c| quality > c.quality.load(Ordering::Relaxed))
+        };
+        if take_over {
+            if let Err(e) = self.set_current(&src) {
+                self.reg.lock().list.retain(|s| !Arc::ptr_eq(s, &src));
+                return Err(e);
+            }
+        }
+        Ok(())
+    }
+
+    fn unregister(&self, name: &str) -> bool {
+        let _cfg = self.config_lock();
+        let (removed, was_current) = {
+            let mut reg = self.reg.lock();
+            let Some(pos) = reg.list.iter().position(|s| s.name == name) else {
+                return false;
+            };
+            let removed = reg.list.remove(pos);
+            let was_current = reg
+                .current
+                .as_ref()
+                .is_some_and(|c| Arc::ptr_eq(c, &removed));
+            (removed, was_current)
+        };
+        if was_current && self.enable_best().is_err() {
+            self.drop_current();
+            self.reg.lock().by_user = false;
+        }
+        self.cleanup_if_idle(&removed);
+        true
+    }
+
+    fn read(&self, buf: &mut [u8], wait: bool) -> Result<usize, HwRngError> {
+        const MAX_EMPTY: u32 = 3;
+        let mut done = 0usize;
+        let mut empty = 0u32;
+        while done < buf.len() {
+            let Some(src) = self.get_current() else {
+                return if done > 0 {
+                    Ok(done)
+                } else {
+                    Err(HwRngError::NoDevice)
+                };
+            };
+            let end = buf.len().min(done + RNG_BUFFER_SIZE);
+            let r = src.rng.read(&mut buf[done..end], wait);
+            self.put(src);
+            match r {
+                Ok(n) if n > 0 => {
+                    done += n.min(end - done);
+                    empty = 0;
+                }
+                Ok(_) => {
+                    empty += 1;
+                    if !wait || empty >= MAX_EMPTY {
+                        return if done > 0 {
+                            Ok(done)
+                        } else {
+                            Err(HwRngError::WouldBlock)
+                        };
+                    }
+                }
+                Err(e) => return if done > 0 { Ok(done) } else { Err(e) },
+            }
+        }
+        Ok(done)
+    }
+
+    fn current_name(&self) -> String {
+        self.reg
+            .lock()
+            .current
+            .as_ref()
+            .map_or_else(|| String::from("none"), |c| c.name.clone())
+    }
+
+    fn available(&self) -> Vec<String> {
+        self.reg
+            .lock()
+            .list
+            .iter()
+            .map(|s| s.name.clone())
+            .collect()
+    }
+
+    fn selected_by_user(&self) -> bool {
+        self.reg.lock().by_user
+    }
+
+    fn current_quality(&self) -> Result<u16, HwRngError> {
+        self.reg
+            .lock()
+            .current
+            .as_ref()
+            .map(|c| c.quality.load(Ordering::Relaxed))
+            .ok_or(HwRngError::NoDevice)
+    }
+
+    fn find(&self, name: &str) -> Option<Arc<Source>> {
+        self.reg
+            .lock()
+            .list
+            .iter()
+            .find(|s| s.name == name)
+            .cloned()
+    }
+
+    fn store_current(&self, name: &str) -> Result<(), HwRngError> {
+        let _cfg = self.config_lock();
+        if name.is_empty() {
+            return self.enable_best();
+        }
+        if name == "none" {
+            self.reg.lock().by_user = true;
+            self.drop_current();
+            return Ok(());
+        }
+        if let Some(src) = self.find(name) {
+            self.set_current(&src)?;
+            self.reg.lock().by_user = true;
+        }
+        Ok(())
+    }
+
+    fn store_quality(&self, quality: u16) -> Result<(), HwRngError> {
+        if quality > QUALITY_MAX {
+            return Err(HwRngError::Invalid);
+        }
+        let _cfg = self.config_lock();
+        {
+            let reg = self.reg.lock();
+            let cur = reg.current.as_ref().ok_or(HwRngError::NoDevice)?;
+            cur.quality.store(quality, Ordering::Relaxed);
+        }
+        self.enable_best()
+    }
+
+    fn feed_once_into(&self, sink: EntropySink) -> Feed {
+        let Some(src) = self.get_current() else {
+            return Feed::NoSource;
+        };
+        let mut buf = zeroize::Zeroizing::new([0u8; RNG_BUFFER_SIZE]);
+        let r = src.rng.read(&mut buf[..], true);
+        let quality = src.quality.load(Ordering::Relaxed);
+        let n = match r {
+            Ok(n) if n > 0 => n.min(RNG_BUFFER_SIZE),
+            _ => {
+                self.put(src);
+                return Feed::Empty;
+            }
+        };
+        if src.health.lock().feed_all(&buf[..n]).is_err() {
+            src.unhealthy.store(true, Ordering::Release);
+        }
+        let unhealthy = src.unhealthy.load(Ordering::Acquire);
+        self.put(src);
+        let bits = if unhealthy {
+            0
+        } else {
+            let mut rem = self.remainder.load(Ordering::Relaxed);
+            let bits = credit_for(n, quality, &mut rem);
+            self.remainder.store(rem, Ordering::Relaxed);
+            bits
+        };
+        let ready = sink(&buf[..n], bits);
+        if self.feeds {
+            CREDITED_BITS.fetch_add(u64::from(bits), Ordering::Relaxed);
+        }
+        Feed::Fed {
+            bytes: n,
+            bits,
+            ready,
+        }
+    }
+}
+
+/// Register a source (Linux `hwrng_register`). `quality` 0 takes the
+/// default ([`QUALITY_MAX`]); above [`QUALITY_MAX`] is clamped, as
+/// Linux's `min3` does. The source becomes current when the user has
+/// not chosen one and it beats the current source's quality; its
+/// `init` failing then fails the registration.
+pub fn register(name: &str, quality: u16, rng: Arc<dyn HwRng>) -> Result<(), HwRngError> {
+    CORE.register(name, quality, rng)
+}
+
+/// Unregister the source named `name` (Linux `hwrng_unregister`):
+/// when it was current, the best remaining source takes over. Its
+/// `cleanup` runs once no read of it is in flight. Returns whether a
+/// source was removed.
+pub fn unregister(name: &str) -> bool {
+    CORE.unregister(name)
+}
+
+/// Read from the current source (the core of Linux `rng_dev_read`):
+/// fills `buf` in [`RNG_BUFFER_SIZE`] chunks, re-reading which source
+/// is current for each. Without `wait`, returns what the source had
+/// at once, or [`HwRngError::WouldBlock`] if that was nothing. With
+/// `wait`, a source that keeps returning nothing after its own
+/// bounded wait ends the read short (or `WouldBlock` when nothing at
+/// all was read) instead of hanging the caller.
+pub fn read(buf: &mut [u8], wait: bool) -> Result<usize, HwRngError> {
+    CORE.read(buf, wait)
+}
+
+// ── sysfs (`/sys/class/misc/hw_random/`) ─────────────────────────────
+
+/// `rng_current`: the current source's name, or `"none"`.
+pub fn current_name() -> String {
+    CORE.current_name()
+}
+
+/// `rng_available`: registered names in registration order (the
+/// sysfs show appends `"none"`).
+pub fn available() -> Vec<String> {
+    CORE.available()
+}
+
+/// `rng_selected`: whether the current choice came from the user.
+pub fn selected_by_user() -> bool {
+    CORE.selected_by_user()
+}
+
+/// `rng_quality` show: the current source's quality.
+pub fn current_quality() -> Result<u16, HwRngError> {
+    CORE.current_quality()
+}
+
+/// Quality of the source named `name`.
+pub fn quality_of(name: &str) -> Option<u16> {
+    CORE.find(name).map(|s| s.quality.load(Ordering::Relaxed))
+}
+
+/// `rng_current` store (Linux `rng_current_store`), `name` already
+/// stripped of its trailing newline: `""` re-selects the best source
+/// automatically, `"none"` drops the current source, a registered
+/// name selects it. Both explicit choices set `rng_selected`. An
+/// unknown name changes nothing and is not an error, as in Linux.
+pub fn store_current(name: &str) -> Result<(), HwRngError> {
+    CORE.store_current(name)
+}
+
+/// `rng_quality` store (Linux `rng_quality_store`): set the current
+/// source's quality, then re-run the automatic choice (which clears
+/// `rng_selected`).
+pub fn store_quality(quality: u16) -> Result<(), HwRngError> {
+    CORE.store_quality(quality)
+}
+
+/// Parse a `rng_quality` write the way `kstrtou16(buf, 0, …)` does:
+/// decimal, `0x` hex or leading-`0` octal, one trailing newline.
+pub fn parse_quality(text: &[u8]) -> Result<u16, HwRngError> {
+    let s = core::str::from_utf8(text).map_err(|_| HwRngError::Invalid)?;
+    let s = s.strip_suffix('\n').unwrap_or(s);
+    let s = s.strip_prefix('+').unwrap_or(s);
+    let (digits, radix) = if let Some(h) = s.strip_prefix("0x").or_else(|| s.strip_prefix("0X")) {
+        (h, 16)
+    } else if s.len() > 1 && s.starts_with('0') {
+        (&s[1..], 8)
+    } else {
+        (s, 10)
+    };
+    if digits.is_empty() || digits.starts_with('+') {
+        return Err(HwRngError::Invalid);
+    }
+    u16::from_str_radix(digits, radix).map_err(|_| HwRngError::Invalid)
+}
+
+/// Whether the source named `name` failed its continuous health
+/// tests (it is fed but credited nothing).
+pub fn source_unhealthy(name: &str) -> Option<bool> {
+    CORE.find(name).map(|s| s.unhealthy.load(Ordering::Relaxed))
+}
+
+// ── Feeder (Linux `hwrng_fillfn`) ────────────────────────────────────
+
+static SINK: AtomicUsize = AtomicUsize::new(0);
+/// Generation of the running feeder task; 0 = none. A task exits when
+/// it sees a generation other than its own.
+static FEEDER_GEN: AtomicU64 = AtomicU64::new(0);
+static FEEDER_NEXT: AtomicU64 = AtomicU64::new(1);
+/// Spawning the feeder is on; kernel tests turn it off so their fake
+/// sources are fed only through [`feed_once_into`].
+static FEEDER_AUTOSTART: AtomicBool = AtomicBool::new(true);
+/// Total bits credited to the sink since boot.
+static CREDITED_BITS: AtomicU64 = AtomicU64::new(0);
+
+/// Install the pool's entropy sink and, when a source is current,
+/// start the feeder. The CSPRNG pool installs
+/// `add_hwgenerator_randomness` here at its init.
+pub fn set_entropy_sink(sink: EntropySink) {
+    SINK.store(sink as usize, Ordering::Release);
+    if CORE.reg.lock().current.is_some() {
+        start_feeder();
+    }
+}
+
+fn sink() -> Option<EntropySink> {
+    let addr = SINK.load(Ordering::Acquire);
+    if addr == 0 {
+        return None;
+    }
+    // SAFETY: only `set_entropy_sink` stores here, always a valid
+    // `EntropySink` fn pointer cast to usize; fn pointers are
+    // address-sized and never null.
+    Some(unsafe { core::mem::transmute::<usize, EntropySink>(addr) })
+}
+
+/// Bits of entropy credited to the pool since boot.
+pub fn credited_bits() -> u64 {
+    CREDITED_BITS.load(Ordering::Relaxed)
+}
+
+/// Whether the feeder task is running.
+pub fn feeder_running() -> bool {
+    FEEDER_GEN.load(Ordering::Acquire) != 0
+}
+
+/// One feeder step.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum Feed {
+    /// No source is current.
+    NoSource,
+    /// The source returned nothing or failed.
+    Empty,
+    /// `bytes` were delivered with a credit of `bits`; `ready` is the
+    /// sink's answer.
+    Fed {
+        bytes: usize,
+        bits: u32,
+        ready: bool,
+    },
+}
+
+/// Credit for `bytes` at `quality`, with `remainder` (1/1024 bit) in
+/// and out: `floor((bytes*8*quality + remainder) / 1024)` bits.
+pub fn credit_for(bytes: usize, quality: u16, remainder: &mut u64) -> u32 {
+    let total = (bytes as u64) * 8 * u64::from(quality) + *remainder;
+    *remainder = total & 1023;
+    u32::try_from(total >> 10).unwrap_or(u32::MAX)
+}
+
+/// One `hwrng_fillfn` iteration into `sink`: read up to
+/// [`RNG_BUFFER_SIZE`] bytes from the current source (waiting), run
+/// the continuous health tests, compute the credit and deliver.
+pub fn feed_once_into(sink: EntropySink) -> Feed {
+    CORE.feed_once_into(sink)
+}
+
+/// [`feed_once_into`] the installed sink; [`Feed::NoSource`] when no
+/// sink is installed yet.
+pub fn feed_once() -> Feed {
+    match sink() {
+        Some(s) => feed_once_into(s),
+        None => Feed::NoSource,
+    }
+}
+
+/// Linux `crng_reseed_interval`: during the first two minutes of
+/// uptime, half the uptime but at least a second; then a minute.
+pub fn reseed_interval_ms(uptime_ns: u64) -> u64 {
+    const INTERVAL_MS: u64 = 60_000;
+    let uptime_s = uptime_ns / 1_000_000_000;
+    if uptime_s >= 2 * INTERVAL_MS / 1000 {
+        INTERVAL_MS
+    } else {
+        (uptime_s / 2 * 1000).max(1000)
+    }
+}
+
+async fn feeder_task(gen: u64) {
+    use narf_scheduler::narf_time;
+    loop {
+        if FEEDER_GEN.load(Ordering::Acquire) != gen {
+            return;
+        }
+        match feed_once() {
+            Feed::NoSource => break,
+            Feed::Empty => narf_time::sleep_ms(10_000).await,
+            Feed::Fed { bits, ready, .. } => {
+                if ready || bits == 0 {
+                    let ms = reseed_interval_ms(narf_time::monotonic_ns());
+                    narf_time::sleep_ms(ms).await;
+                } else {
+                    narf_scheduler::yield_now().await;
+                }
+            }
+        }
+    }
+    let _ = FEEDER_GEN.compare_exchange(gen, 0, Ordering::AcqRel, Ordering::Acquire);
+}
+
+fn start_feeder() {
+    if !FEEDER_AUTOSTART.load(Ordering::Acquire) || sink().is_none() {
+        return;
+    }
+    let gen = FEEDER_NEXT.fetch_add(1, Ordering::Relaxed);
+    if FEEDER_GEN
+        .compare_exchange(0, gen, Ordering::AcqRel, Ordering::Acquire)
+        .is_ok()
+    {
+        narf_scheduler::spawn(feeder_task(gen));
+    }
+}
+
+fn stop_feeder() {
+    FEEDER_GEN.store(0, Ordering::Release);
+}
+
+/// Test support: turn feeder spawning on or off, returning the old
+/// setting. Turning it off also stops a running feeder at its next
+/// wake, so a test's fake sources are only fed explicitly.
+#[doc(hidden)]
+pub fn __test_set_feeder_autostart(on: bool) -> bool {
+    let old = FEEDER_AUTOSTART.swap(on, Ordering::AcqRel);
+    if on {
+        if CORE.reg.lock().current.is_some() {
+            start_feeder();
+        }
+    } else {
+        stop_feeder();
+    }
+    old
+}
+
+/// Test support: the registry's user-visible state (current name,
+/// `rng_selected`), to restore after a test.
+#[doc(hidden)]
+pub fn __test_snapshot() -> (String, bool) {
+    (current_name(), selected_by_user())
+}
+
+/// Test support: restore a [`__test_snapshot`].
+#[doc(hidden)]
+pub fn __test_restore(snap: &(String, bool)) {
+    let (name, by_user) = snap;
+    if *by_user {
+        let _ = store_current(name);
+    } else {
+        let _ = store_current("");
+    }
+}
+
+#[path = "hwrng_tests.rs"]
+mod tests;
