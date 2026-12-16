@@ -300,7 +300,21 @@ pub fn apply_one_rela_section(
                 }
             }
         } else {
-            resolve_local_symbol(&sym, placements).unwrap_or(sym.st_value)
+            // A defined symbol must live in a section the loader placed.
+            // `SHN_ABS` / `SHN_COMMON` / reserved-index symbols and symbols
+            // in non-loadable sections have no placement, and falling back
+            // to the raw `st_value` would let the image name an arbitrary
+            // kernel address — bypassing KSYMTAB, its CRC check, and its
+            // cap gate entirely (an `SHN_ABS` symbol's `st_value` is
+            // whatever address the image author wrote). Reject instead:
+            // the only addresses a relocation may reach are the module's
+            // own placed sections and resolved kernel exports.
+            match resolve_local_symbol(&sym, placements) {
+                Some(addr) => addr,
+                None => {
+                    return Err(RelocatorError::SymbolNotFound(symbols.name(&sym).into()));
+                }
+            }
         };
 
         let loc = r.r_offset as usize;
