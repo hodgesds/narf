@@ -11,7 +11,9 @@
 
 use zeroize::Zeroizing;
 
-use crate::chacha20::{chacha20_block, chacha20_init, chacha20_xor, chacha20_xor_portable};
+use crate::chacha20::{
+    chacha20_block, chacha20_init, chacha20_xor, chacha20_xor_portable, chacha_block,
+};
 use crate::poly1305::Poly1305;
 
 /// A Poly1305 state, on the portable limbs when `portable`.
@@ -174,12 +176,19 @@ fn open_with(
 /// The block function adds the input state back, so the subkey words are
 /// the block output less the input words.
 pub fn hchacha20(key: &[u8; 32], nonce: &[u8; 16]) -> Zeroizing<[u8; 32]> {
+    hchacha(key, nonce, 20)
+}
+
+/// HChaCha with `rounds` rounds: [`hchacha20`] for 20, and the subkey
+/// Linux's `xchacha12` (`hchacha_block` with the instance's round count)
+/// and Adiantum's XChaCha12 use for 12.
+pub(crate) fn hchacha(key: &[u8; 32], nonce: &[u8; 16], rounds: u32) -> Zeroizing<[u8; 32]> {
     let counter = u32::from_le_bytes([nonce[0], nonce[1], nonce[2], nonce[3]]);
     let mut rest = [0u8; 12];
     rest.copy_from_slice(&nonce[4..]);
     let state = Zeroizing::new(chacha20_init(key, &rest, counter));
     let mut block = Zeroizing::new([0u8; 64]);
-    chacha20_block(&state, &mut block);
+    chacha_block(&state, rounds, &mut block);
     let mut out = Zeroizing::new([0u8; 32]);
     for (o, i) in [0usize, 1, 2, 3, 12, 13, 14, 15].into_iter().enumerate() {
         let w = u32::from_le_bytes([

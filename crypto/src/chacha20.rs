@@ -36,11 +36,18 @@ fn quarter_round(a: &mut u32, b: &mut u32, c: &mut u32, d: &mut u32) {
 ///
 /// Transforms a 64-byte state into a 64-byte keystream block.
 pub fn chacha20_block(state: &[u32; 16], out: &mut [u8; 64]) {
+    chacha_block(state, 20, out);
+}
+
+/// The ChaCha block function with `rounds` rounds (an even count: 20,
+/// or 12 for Linux's `xchacha12` and Adiantum's XChaCha12; Bernstein,
+/// "ChaCha, a variant of Salsa20", 2008). Portable code on every CPU.
+pub(crate) fn chacha_block(state: &[u32; 16], rounds: u32, out: &mut [u8; 64]) {
     let mut x = *state;
 
-    // 10 iterations of 8 quarter-rounds each (20 rounds total)
+    // `rounds / 2` iterations of 8 quarter-rounds each
     // Reference: <https://datatracker.ietf.org/doc/html/rfc8439#section-2.3.1>
-    for _ in 0..10 {
+    for _ in 0..rounds / 2 {
         // Column rounds
         let (mut a, mut b, mut c, mut d) = (x[0], x[4], x[8], x[12]);
         quarter_round(&mut a, &mut b, &mut c, &mut d);
