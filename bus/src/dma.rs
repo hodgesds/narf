@@ -63,6 +63,9 @@ pub fn configure(device: &BusDevice) -> Result<DmaDevice, IoError> {
     if addr.segment != 0 {
         return Err(IoError::NotMapped);
     }
+    // Compute (and register) ACS groups before the first default
+    // domain is created, so group members share it (#4016).
+    let _ = crate::iommu_group::group_id(device);
     let bdf = narf_io::iommu::Bdf::new(addr.bus, addr.device, addr.function);
     Ok(dma.with_iommu_domain(narf_io::iommu::default_domain(bdf)?))
 }

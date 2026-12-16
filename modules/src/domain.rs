@@ -21,6 +21,7 @@
 
 use alloc::string::{String, ToString};
 use alloc::vec::Vec;
+use core::sync::atomic::{AtomicBool, Ordering};
 
 use narf_lib::id::DomainId;
 use narf_lib::sync::IrqSafeSpinLock;
@@ -32,6 +33,36 @@ pub enum DomainError {
     Unknown(String),
     /// Runtime-loaded modules may not join the Frame's TCB domain.
     FrameReserved,
+    /// Frame confinement is on (#4011 S5 slice 1): key 15 is reclaimed
+    /// as `FRAME_TCB`, so an undeclared module (the old `SCRATCH`
+    /// fallback) or an explicit `scratch`/key-15 placement is refused
+    /// instead of silently sharing the TCB key.
+    ScratchReclaimed,
+}
+
+/// Frame-confinement gate (#4011 S5, docs/FRAME_CONFINEMENT.md).
+///
+/// Off by default and set once from the `frame_confinement` boot flag
+/// in the modules initcall. Slice 1 is the key reclaim only: with the
+/// gate on, key 15 stops being a module placement (`SCRATCH`) and is
+/// reserved as `DomainId::FRAME_TCB`. Tagging TCB pages with it, the
+/// direct-map alias audit, and the ABI-window narrowing are later
+/// slices, and the perf gate in the design doc must pass on PKS
+/// hardware before this can become a default -- no performance
+/// numbers are claimed for any of it yet.
+static FRAME_CONFINEMENT: AtomicBool = AtomicBool::new(false);
+
+/// Turn the frame-confinement key reclaim on or off. Boot-time only
+/// in production (the `frame_confinement` flag); tests use the
+/// `*_gated` resolvers below instead of racing this global.
+pub fn set_frame_confinement(enabled: bool) {
+    FRAME_CONFINEMENT.store(enabled, Ordering::Release);
+}
+
+/// True when key 15 is reclaimed as `FRAME_TCB` and module placement
+/// into it is refused.
+pub fn frame_confinement_enabled() -> bool {
+    FRAME_CONFINEMENT.load(Ordering::Acquire)
 }
 
 /// One registered driver domain. The kernel boot path registers all
@@ -72,6 +103,7 @@ pub fn count() -> usize {
 #[doc(hidden)]
 pub fn __reset_for_test() {
     REGISTRY.lock().clear();
+    set_frame_confinement(false);
 }
 
 /// Pre-populate with the standard driver-domain slots from
@@ -97,9 +129,21 @@ pub fn install_standard_domains() {
 
 /// Resolve a domain name (from a manifest) to a DomainId, returning
 /// `DomainError::Unknown` if it isn't registered. The empty string
-/// (no `target_domain` declared) falls back to `SCRATCH`.
+/// (no `target_domain` declared) falls back to `SCRATCH` -- unless
+/// frame confinement has reclaimed key 15, in which case an
+/// undeclared module is refused (`DomainError::ScratchReclaimed`)
+/// and must declare a real domain.
 pub fn resolve(name: &str) -> Result<DomainId, DomainError> {
+    resolve_gated(name, frame_confinement_enabled())
+}
+
+/// [`resolve`] with the gate passed in, so tests can exercise both
+/// states without racing the boot-time global.
+pub(crate) fn resolve_gated(name: &str, confinement: bool) -> Result<DomainId, DomainError> {
     if name.is_empty() {
+        if confinement {
+            return Err(DomainError::ScratchReclaimed);
+        }
         return Ok(DomainId::SCRATCH);
     }
     lookup_domain(name).ok_or_else(|| DomainError::Unknown(name.to_string()))
@@ -112,9 +156,22 @@ pub fn resolve(name: &str) -> Result<DomainId, DomainError> {
 /// subsequently registered alias cannot accidentally make `FRAME` available
 /// to untrusted module text.
 pub fn resolve_module(name: &str) -> Result<DomainId, DomainError> {
-    let id = resolve(name)?;
+    resolve_module_gated(name, frame_confinement_enabled())
+}
+
+/// [`resolve_module`] with the gate passed in (see [`resolve_gated`]).
+///
+/// The key-15 check lives here, not only in [`resolve_gated`]'s
+/// empty-name arm, so an explicit `scratch` manifest entry -- or any
+/// later-registered alias that happens to point at key 15 -- is
+/// refused under confinement too, exactly as a `FRAME` alias is.
+pub(crate) fn resolve_module_gated(name: &str, confinement: bool) -> Result<DomainId, DomainError> {
+    let id = resolve_gated(name, confinement)?;
     if id == DomainId::FRAME {
         return Err(DomainError::FrameReserved);
+    }
+    if confinement && id == DomainId::FRAME_TCB {
+        return Err(DomainError::ScratchReclaimed);
     }
     Ok(id)
 }

@@ -1024,6 +1024,11 @@ fn move_process(pid: u64, dst: &Arc<Cgroup>, all_threads: bool) -> Result<(), Fs
     mutate_task_cgroup(|membership| membership.insert(pid, dst.clone()));
     #[cfg(feature = "cgroup-psi")]
     psi::publish(pid, Some(dst));
+    freeze_on_move(
+        pid,
+        prev.as_ref().is_some_and(|p| p.effective_frozen()),
+        dst,
+    );
     if all_threads {
         migrate_process_threads(pid, dst);
     }
@@ -1064,6 +1069,11 @@ fn place_forced(pid: u64, dst: &Arc<Cgroup>) {
     mutate_task_cgroup(|membership| membership.insert(pid, dst.clone()));
     #[cfg(feature = "cgroup-psi")]
     psi::publish(pid, Some(dst));
+    freeze_on_move(
+        pid,
+        prev.as_ref().is_some_and(|p| p.effective_frozen()),
+        dst,
+    );
     migrate_process_threads(pid, dst);
     if let Some(prev) = &prev {
         prev.notify_events();
@@ -1180,6 +1190,13 @@ fn place_thread(tid: u64, tgid: u64, dst: &Arc<Cgroup>) -> Result<bool, FsError>
     if tgid != 0 {
         THREAD_TGID.lock().insert(tid, tgid);
     }
+    // A thread with no placement of its own was where its process is.
+    let was_frozen = match &previous {
+        Some(old) => old.effective_frozen(),
+        None if tgid != 0 => cgroup_of(tgid).effective_frozen(),
+        None => false,
+    };
+    freeze_on_move(tid, was_frozen, dst);
     dst.notify_events();
     Ok(true)
 }
@@ -2156,18 +2173,27 @@ fn store_subtree_control(cg: &Arc<Cgroup>, text: &str) -> Result<(), FsError> {
 // ── Freeze / kill (delegated to the signal subsystem) ───────────────
 
 /// Hooks the userspace crate installs at boot so cgroupfs can freeze /
-/// thaw / kill processes through the signal subsystem. filesystem
-/// cannot depend on userspace, so this is the standard NARF
-/// fn-pointer indirection.
-type FreezeHook = fn(pid: u64, freeze: bool);
+/// thaw threads and kill processes. filesystem cannot depend on userspace,
+/// so this is the standard NARF fn-pointer indirection. The freeze hook is
+/// Linux's `cgroup_freeze_task` and takes ONE thread's Linux tid (a
+/// leader's tid is its pid): a threaded subtree can freeze some threads of
+/// a process and not the others.
+type FreezeHook = fn(tid: u64, freeze: bool);
 type KillHook = fn(pid: u64);
 
 static FREEZE_HOOK: IrqSafeSpinLock<Option<FreezeHook>> = IrqSafeSpinLock::new(None);
 static KILL_HOOK: IrqSafeSpinLock<Option<KillHook>> = IrqSafeSpinLock::new(None);
 
-/// Install the freeze hook (SIGSTOP/SIGCONT delivery).
+/// Install the freeze hook (the per-thread cgroup freezer trap).
 pub fn install_freeze_hook(h: FreezeHook) {
     *FREEZE_HOOK.lock() = Some(h);
+}
+
+/// Test seam: put `h` in place of the freeze hook and return the one it
+/// replaces, so a smoke can record the calls and then restore it.
+#[doc(hidden)]
+pub fn __test_swap_freeze_hook(h: Option<FreezeHook>) -> Option<FreezeHook> {
+    core::mem::replace(&mut *FREEZE_HOOK.lock(), h)
 }
 
 /// Install the kill hook (SIGKILL delivery).
@@ -2194,15 +2220,67 @@ fn bump_events_subtree(cg: &Arc<Cgroup>) {
     }
 }
 
-/// `cgroup.freeze` — freeze or thaw every process in the subtree.
+/// Every thread sitting in `cg` itself: its member processes' leaders and
+/// the non-leader threads placed in it. Threads of a member process that
+/// sit elsewhere (a threaded subtree) are not here; threads of a process
+/// whose leader sits elsewhere but who were placed here are.
+fn cgroup_tids(cg: &Arc<Cgroup>, out: &mut Vec<u64>) {
+    out.extend(cg.members.lock().iter().copied());
+    out.extend(cg.threads.lock().iter().copied());
+}
+
+/// Tell the freeze hook about every thread in `cg`'s subtree, whose
+/// effective frozen state just became `freeze`. Like `cgroup_do_freeze`,
+/// the walk skips a descendant with its own `cgroup.freeze`: it was frozen
+/// already, and it stays frozen when an ancestor thaws.
+fn freeze_subtree(cg: &Arc<Cgroup>, freeze: bool, hook: FreezeHook) {
+    let mut tids = Vec::new();
+    cgroup_tids(cg, &mut tids);
+    for tid in tids {
+        hook(tid, freeze);
+    }
+    let children: Vec<Arc<Cgroup>> = cg.children.lock().values().cloned().collect();
+    for child in children {
+        if !child.frozen.load(Ordering::Acquire) {
+            freeze_subtree(&child, freeze, hook);
+        }
+    }
+}
+
+/// A thread moved from a cgroup whose effective frozen state was
+/// `was_frozen` into `dst`: `cgroup_freezer_migrate_task` freezes or thaws
+/// it when the two differ.
+fn freeze_on_move(tid: u64, was_frozen: bool, dst: &Arc<Cgroup>) {
+    let frozen = dst.effective_frozen();
+    if frozen == was_frozen {
+        return;
+    }
+    let hook = *FREEZE_HOOK.lock();
+    if let Some(h) = hook {
+        h(tid, frozen);
+    }
+}
+
+/// Is the thread `tid` of process `tgid` (`tid == tgid` for a leader) in
+/// a frozen cgroup? The clone paths ask this of a new thread before it
+/// first runs (`cgroup_post_fork`), as its tid is not published yet when
+/// it is placed.
+pub fn thread_frozen(tid: u64, tgid: u64) -> bool {
+    thread_cgroup_of(tid, tgid).effective_frozen()
+}
+
+/// `cgroup.freeze` — freeze or thaw every thread in the subtree whose
+/// effective state this changes.
 fn set_frozen(cg: &Arc<Cgroup>, freeze: bool) {
+    let was = cg.effective_frozen();
     let changed = cg.frozen.swap(freeze, Ordering::AcqRel) != freeze;
     let hook = *FREEZE_HOOK.lock();
     if let Some(h) = hook {
-        let mut pids = Vec::new();
-        subtree_pids(cg, &mut pids);
-        for pid in pids {
-            h(pid, freeze);
+        // Only a change of this cgroup's effective state reaches its
+        // threads: freezing under a frozen ancestor, or thawing one whose
+        // ancestor is still frozen, moves nobody.
+        if changed && was != cg.effective_frozen() {
+            freeze_subtree(cg, freeze, h);
         }
     }
     // The `frozen` field of `cgroup.events` flipped — for this cgroup

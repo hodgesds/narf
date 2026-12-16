@@ -22,6 +22,7 @@ pub mod cpu_validate;
 pub mod cpuid;
 pub mod cr;
 pub mod debugreg;
+pub mod domain_fault;
 pub mod ept;
 pub mod errata;
 pub mod fred;

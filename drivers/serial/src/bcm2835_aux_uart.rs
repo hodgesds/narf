@@ -48,10 +48,11 @@
 //!   slice, after which RX can go interrupt-driven.
 //! - Console integration: `chosen/stdout-path` naming
 //!   the mini-UART (the Pi's default `serial0` when
-//!   Bluetooth owns the PL011) is not yet honoured by
-//!   the early console, which still resolves PL011s
-//!   only. This port registers for polled consumers;
-//!   making it the console is its own slice.
+//!   Bluetooth owns the PL011) is honoured by the early
+//!   console, which preserves the firmware-programmed
+//!   baud until this probe re-derives the divisor from
+//!   the resolved aux clock. Console RX stays polled
+//!   (see interrupts above).
 //! - Flow control: CNTL auto-RTS/auto-CTS are left
 //!   off, as Linux `8250_bcm2835aux` leaves them.
 //! - Pin muxing: GPIO 14/15 ALT5 selection is the
