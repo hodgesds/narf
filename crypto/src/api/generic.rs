@@ -3,18 +3,26 @@
 // Related Linux source (v7.4-rc5): crypto/sha256_generic.c,
 // crypto/sha512_generic.c, crypto/ecb.c, crypto/cbc.c, crypto/ctr.c,
 // crypto/xts.c, crypto/gcm.c, crypto/chacha20poly1305.c, crypto/cmac.c,
-// crypto/hmac.c.
+// crypto/hmac.c, crypto/xctr.c, crypto/cts.c, crypto/hctr2.c,
+// crypto/essiv.c, crypto/ccm.c, crypto/xcbc.c, crypto/aes.c.
 //   https://github.com/torvalds/linux/tree/v7.4-rc5/crypto
 // Linux kernel credits: see LICENSES.md.
 
 //! The portable software set, registered at
 //! [`super::PRIORITY_GENERIC`] (Linux's `*-generic` drivers). Each
-//! wraps a primitive NARF already carries: the in-tree MD5, SHA-1,
-//! CMAC, GCM and ChaCha20-Poly1305, and the RustCrypto `sha2`,
-//! `aes` and `xts-mode` crates the crate already depends on.
-//! Block-cipher modes are written here over the `aes` block
-//! function (ECB, CBC, and CTR with Linux's full 128-bit
-//! big-endian counter).
+//! wraps a primitive NARF already carries: the in-tree MD5, SHA-1
+//! and ChaCha20-Poly1305, and the RustCrypto `sha2`, `aes`,
+//! `xts-mode`, `ghash` and `polyval` crates the crate already
+//! depends on. Block-cipher modes are written here over the `aes`
+//! block function: ECB, CBC, CTR with Linux's full 128-bit
+//! big-endian counter, XCTR, CTS-CBC, ESSIV, HCTR2, GCM and its
+//! RFC 4106/4543 forms, CCM and RFC 4309, CMAC, XCBC and CBC-MAC.
+//!
+//! These are the references every CPU and offload implementation is
+//! fuzzed against ([`super::testmgr::fuzz`]), so none of them may
+//! call a library function that has a CPU fast path (`crate::gcm`,
+//! `crate::cmac_aes128`, …): the comparison would then be of the
+//! fast path with itself.
 
 use alloc::boxed::Box;
 use alloc::string::String;
@@ -26,6 +34,7 @@ use aes::cipher::generic_array::GenericArray;
 use aes::cipher::{BlockDecrypt, BlockEncrypt, KeyInit};
 use aes::{Aes128, Aes192, Aes256};
 use sha2::Digest;
+use subtle::ConstantTimeEq;
 use zeroize::Zeroizing;
 
 use super::testmgr::{KppVector, SigVector};
@@ -105,19 +114,135 @@ impl HashImpl for Hmac {
     }
 }
 
-/// `cmac(aes)` with 128- or 256-bit keys (the in-tree CMAC).
+/// Multiply by `x` in GF(2^128) under the CMAC / XTS-style big-endian
+/// convention (SP 800-38B §6.1: shift left, reduce with `0x87`).
+fn dbl_be(b: &[u8; 16]) -> [u8; 16] {
+    let v = u128::from_be_bytes(*b);
+    let carry = (v >> 127) as u8;
+    let mut out = (v << 1).to_be_bytes();
+    // Constant time: the reduction is masked, not branched on.
+    out[15] ^= 0x87 & 0u8.wrapping_sub(carry);
+    out
+}
+
+/// The CBC-MAC core shared by CMAC and XCBC (SP 800-38B §6.2, RFC 3566
+/// §4): every block but the last is chained through `aes`; the last is
+/// XORed with `k_full` when it is a whole block, or padded with
+/// `0x80 0…` and XORed with `k_part` when partial or empty.
+fn cmac_core(aes: &Aes, k_full: &[u8; 16], k_part: &[u8; 16], data: &[u8]) -> [u8; 16] {
+    let mut x = Zeroizing::new([0u8; 16]);
+    let n = data.len().div_ceil(16).max(1);
+    for blk in data.chunks(16).take(n - 1) {
+        x.iter_mut().zip(blk).for_each(|(a, b)| *a ^= b);
+        aes.enc(&mut x[..]);
+    }
+    let tail = &data[(n - 1) * 16..];
+    let mut last = Zeroizing::new([0u8; 16]);
+    last[..tail.len()].copy_from_slice(tail);
+    let k = if tail.len() == 16 {
+        k_full
+    } else {
+        last[tail.len()] = 0x80;
+        k_part
+    };
+    for i in 0..16 {
+        x[i] ^= last[i] ^ k[i];
+    }
+    aes.enc(&mut x[..]);
+    *x
+}
+
+/// `cmac(aes)` (SP 800-38B), 128-, 192- or 256-bit keys, over the
+/// portable block function (not the in-tree `cmac_aes128` /
+/// `cmac_aes256`, which take CPU fast paths: the reference the
+/// accelerated drivers are fuzzed against must not be one of them).
 struct CmacAes;
 
 impl HashImpl for CmacAes {
     fn digest(&self, key: &[u8], data: Vec<u8>) -> CryptoFuture {
-        let tag = if let Ok(k) = <&[u8; 16]>::try_from(key) {
-            crate::cmac_aes128::cmac_aes128(k, &data)
-        } else if let Ok(k) = <&[u8; 32]>::try_from(key) {
-            crate::cmac_aes256::cmac_aes256(k, &data)
-        } else {
-            return ready(Err(CryptoError::BadKey));
+        let aes = match Aes::new(key) {
+            Ok(a) => a,
+            Err(e) => return ready(Err(e)),
         };
-        ready(Ok(tag.to_vec()))
+        let mut l = Zeroizing::new([0u8; 16]);
+        aes.enc(&mut l[..]);
+        let k1 = Zeroizing::new(dbl_be(&l));
+        let k2 = Zeroizing::new(dbl_be(&k1));
+        ready(Ok(cmac_core(&aes, &k1, &k2, &data).to_vec()))
+    }
+}
+
+/// `xcbc(aes)`: AES-XCBC-MAC (RFC 3566 §4), 128-bit key, full 16-byte
+/// digest (IPsec truncates to 96 bits itself). `K1 = E(K, 0x01…)` keys
+/// the chain; `K2 = E(K, 0x02…)` and `K3 = E(K, 0x03…)` whiten a whole
+/// or a padded final block.
+struct XcbcAes;
+
+impl HashImpl for XcbcAes {
+    fn digest(&self, key: &[u8], data: Vec<u8>) -> CryptoFuture {
+        if key.len() != 16 {
+            return ready(Err(CryptoError::BadKey));
+        }
+        let r = Aes::new(key).and_then(|aes| {
+            let mut k = Zeroizing::new([[1u8; 16], [2u8; 16], [3u8; 16]]);
+            k.iter_mut().for_each(|b| aes.enc(&mut b[..]));
+            let chain = Aes::new(&k[0])?;
+            Ok(cmac_core(&chain, &k[1], &k[2], &data).to_vec())
+        });
+        ready(r)
+    }
+}
+
+/// `cbcmac(aes)`: the raw CBC-MAC CCM is built on (Linux
+/// `cbcmac-aes-lib`): zero IV, the final partial block zero-padded, and
+/// an empty message gives the zero block.
+struct CbcmacAes;
+
+impl HashImpl for CbcmacAes {
+    fn digest(&self, key: &[u8], data: Vec<u8>) -> CryptoFuture {
+        let r = Aes::new(key).map(|aes| {
+            let mut x = Zeroizing::new([0u8; 16]);
+            for blk in data.chunks(16) {
+                x.iter_mut().zip(blk).for_each(|(a, b)| *a ^= b);
+                aes.enc(&mut x[..]);
+            }
+            x.to_vec()
+        });
+        ready(r)
+    }
+}
+
+/// `ghash`: GHASH (SP 800-38D §6.4) keyed by the 16-byte hash subkey
+/// `H`, over the data zero-padded to whole blocks, with no length block
+/// (Linux's `ghash` shash). RustCrypto `ghash`: constant-time
+/// multiplication, no secret-indexed table.
+struct Ghash;
+
+impl HashImpl for Ghash {
+    fn digest(&self, key: &[u8], data: Vec<u8>) -> CryptoFuture {
+        use ghash::universal_hash::{KeyInit as _, UniversalHash as _};
+        if key.len() != 16 {
+            return ready(Err(CryptoError::BadKey));
+        }
+        let mut g = ghash::GHash::new(GenericArray::from_slice(key));
+        g.update_padded(&data);
+        ready(Ok(g.finalize().to_vec()))
+    }
+}
+
+/// `polyval`: POLYVAL (RFC 8452 §3) keyed by the 16-byte `H`, over the
+/// data zero-padded to whole blocks (Linux's `polyval` shash).
+struct Polyval;
+
+impl HashImpl for Polyval {
+    fn digest(&self, key: &[u8], data: Vec<u8>) -> CryptoFuture {
+        use polyval::universal_hash::{KeyInit as _, UniversalHash as _};
+        if key.len() != 16 {
+            return ready(Err(CryptoError::BadKey));
+        }
+        let mut p = polyval::Polyval::new(GenericArray::from_slice(key));
+        p.update_padded(&data);
+        ready(Ok(p.finalize().to_vec()))
     }
 }
 
@@ -275,15 +400,349 @@ impl SkcipherImpl for XtsAes {
     }
 }
 
+/// XCTR (HCTR2 paper §3.1): keystream block `i` (from 1) is
+/// `E(K, IV xor le128(i))`. A stream cipher; encryption and decryption
+/// are the same.
+fn xctr_apply(aes: &Aes, iv: &[u8], data: &mut [u8]) {
+    let mut ks = Zeroizing::new([0u8; 16]);
+    for (i, b) in data.chunks_mut(16).enumerate() {
+        let ctr = (i as u128 + 1).to_le_bytes();
+        for j in 0..16 {
+            ks[j] = iv[j] ^ ctr[j];
+        }
+        aes.enc(&mut ks[..]);
+        b.iter_mut().zip(ks.iter()).for_each(|(x, k)| *x ^= k);
+    }
+}
+
+/// `xctr(aes)`.
+struct XctrAes;
+
+impl SkcipherImpl for XctrAes {
+    fn crypt(&self, key: &[u8], iv: &[u8], mut data: Vec<u8>, _dir: Dir) -> CryptoFuture {
+        ready(Aes::new(key).map(|aes| {
+            xctr_apply(&aes, iv, &mut data);
+            data
+        }))
+    }
+}
+
+/// `cts(cbc(aes))`: CBC with ciphertext stealing in the CS3 form Linux
+/// uses (SP 800-38A Addendum; RFC 3962 for Kerberos): at least one
+/// block; a single block is plain CBC; otherwise the last two blocks
+/// are always swapped and the final one truncated to the input's tail.
+struct CtsCbcAes;
+
+fn cts_cbc(key: &[u8], iv: &[u8], data: Vec<u8>, dir: Dir) -> Result<Vec<u8>, CryptoError> {
+    let n = data.len();
+    if n < 16 {
+        return Err(CryptoError::BadLength);
+    }
+    if n == 16 {
+        return aes_mode(Mode::Cbc, key, iv, data, dir);
+    }
+    let aes = Aes::new(key)?;
+    let d = match n % 16 {
+        0 => 16,
+        r => r,
+    };
+    // `head` is every block before the last two (possibly none).
+    let head = n - d - 16;
+    let mut out = data;
+    let mut tail_in = Zeroizing::new([0u8; 32]);
+    tail_in[..16 + d].copy_from_slice(&out[head..]);
+    match dir {
+        Dir::Encrypt => {
+            out.truncate(head + 16);
+            let mut enc = aes_mode(Mode::Cbc, key, iv, out, Dir::Encrypt)?;
+            // C_{n-1}: the CBC encryption of the penultimate block.
+            let mut last = Zeroizing::new([0u8; 16]);
+            last.copy_from_slice(&enc[head..]);
+            // C_n = E(pad(P_n) ^ C_{n-1}), then swap.
+            let mut x = Zeroizing::new([0u8; 16]);
+            for i in 0..16 {
+                let p = if i < d { tail_in[16 + i] } else { 0 };
+                x[i] = p ^ last[i];
+            }
+            aes.enc(&mut x[..]);
+            enc[head..].copy_from_slice(&x[..]);
+            enc.extend_from_slice(&last[..d]);
+            Ok(enc)
+        }
+        Dir::Decrypt => {
+            // Input: … ‖ C_n (full) ‖ first d bytes of C_{n-1}.
+            let mut z = Zeroizing::new([0u8; 16]);
+            z.copy_from_slice(&tail_in[..16]);
+            aes.dec(&mut z[..]);
+            // Recover C_{n-1}: its first d bytes are the tail, the rest
+            // is what decrypting C_n left past the padding.
+            let mut cn1 = Zeroizing::new([0u8; 16]);
+            cn1[..d].copy_from_slice(&tail_in[16..16 + d]);
+            cn1[d..].copy_from_slice(&z[d..]);
+            let mut p_last = Zeroizing::new([0u8; 16]);
+            for i in 0..d {
+                p_last[i] = z[i] ^ cn1[i];
+            }
+            let mut prev = [0u8; 16];
+            if head == 0 {
+                prev.copy_from_slice(iv);
+            } else {
+                prev.copy_from_slice(&out[head - 16..head]);
+            }
+            out.truncate(head);
+            let mut dec = aes_mode(Mode::Cbc, key, iv, out, Dir::Decrypt)?;
+            let mut p = Zeroizing::new(*cn1);
+            aes.dec(&mut p[..]);
+            p.iter_mut().zip(prev.iter()).for_each(|(a, b)| *a ^= b);
+            dec.extend_from_slice(&p[..]);
+            dec.extend_from_slice(&p_last[..d]);
+            Ok(dec)
+        }
+    }
+}
+
+impl SkcipherImpl for CtsCbcAes {
+    fn crypt(&self, key: &[u8], iv: &[u8], data: Vec<u8>, dir: Dir) -> CryptoFuture {
+        ready(cts_cbc(key, iv, data, dir))
+    }
+}
+
+/// `essiv(cbc(aes),sha256)` (Linux `crypto/essiv.c`, dm-crypt's
+/// `aes-cbc-essiv:sha256`): CBC whose IV is `AES-256(SHA-256(K), IV)`.
+struct EssivCbcAes;
+
+impl SkcipherImpl for EssivCbcAes {
+    fn crypt(&self, key: &[u8], iv: &[u8], data: Vec<u8>, dir: Dir) -> CryptoFuture {
+        let r = (|| {
+            Aes::new(key)?;
+            let mut salt = Zeroizing::new([0u8; 32]);
+            let mut sha = sha2::Sha256::new();
+            sha.update(key);
+            sha.finalize_into(GenericArray::from_mut_slice(&mut salt[..]));
+            let essiv = Aes::new(&salt[..])?;
+            let mut iv2 = Zeroizing::new([0u8; 16]);
+            iv2.copy_from_slice(iv);
+            essiv.enc(&mut iv2[..]);
+            aes_mode(Mode::Cbc, key, &iv2[..], data, dir)
+        })();
+        ready(r)
+    }
+}
+
+/// `hctr2(aes)` (Crowley, Huckleberry, Biggers, "Length-preserving
+/// encryption with HCTR2", 2021; Linux `crypto/hctr2.c`): a wide-block
+/// tweakable cipher over messages of at least one block, with a 32-byte
+/// tweak. `h = E(K, 0)` keys POLYVAL, `L = E(K, le128(1))`.
+struct Hctr2Aes;
+
+/// `H_h(T, X)`: POLYVAL over a block holding `2·|T|·8 + 2` (`+ 1` when
+/// the message is not a whole number of blocks), the tweak, and `X`
+/// padded with `0x01 0…` when it is not block aligned.
+fn hctr2_hash(h: &[u8; 16], tweak: &[u8], x: &[u8], msg_len: usize) -> [u8; 16] {
+    use polyval::universal_hash::{KeyInit as _, UniversalHash as _};
+    let mut p = polyval::Polyval::new(GenericArray::from_slice(h));
+    let rem = u128::from(msg_len % 16 != 0);
+    let first = (tweak.len() as u128 * 8 * 2 + 2 + rem).to_le_bytes();
+    p.update_padded(&first);
+    p.update_padded(tweak);
+    let whole = x.len() / 16 * 16;
+    p.update_padded(&x[..whole]);
+    if whole < x.len() {
+        let mut last = Zeroizing::new([0u8; 16]);
+        last[..x.len() - whole].copy_from_slice(&x[whole..]);
+        last[x.len() - whole] = 0x01;
+        p.update_padded(&last[..]);
+    }
+    let mut out = [0u8; 16];
+    out.copy_from_slice(&p.finalize());
+    out
+}
+
+fn hctr2(key: &[u8], tweak: &[u8], mut data: Vec<u8>, dir: Dir) -> Result<Vec<u8>, CryptoError> {
+    if data.len() < 16 {
+        return Err(CryptoError::BadLength);
+    }
+    let aes = Aes::new(key)?;
+    let mut h = Zeroizing::new([0u8; 16]);
+    aes.enc(&mut h[..]);
+    let mut l = Zeroizing::new(1u128.to_le_bytes());
+    aes.enc(&mut l[..]);
+    let n = data.len();
+    let (first, rest) = data.split_at_mut(16);
+    let hv = Zeroizing::new(hctr2_hash(&h, tweak, rest, n));
+    // MM = M ^ H(T, N) (encrypt) or UU = U ^ H(T, V) (decrypt).
+    let mut a = Zeroizing::new([0u8; 16]);
+    for i in 0..16 {
+        a[i] = first[i] ^ hv[i];
+    }
+    let mut b = Zeroizing::new(*a);
+    match dir {
+        Dir::Encrypt => aes.enc(&mut b[..]),
+        Dir::Decrypt => aes.dec(&mut b[..]),
+    }
+    // S = MM ^ UU ^ L; the bulk is XCTR under S.
+    let mut s = Zeroizing::new([0u8; 16]);
+    for i in 0..16 {
+        s[i] = a[i] ^ b[i] ^ l[i];
+    }
+    xctr_apply(&aes, &s[..], rest);
+    let hv2 = Zeroizing::new(hctr2_hash(&h, tweak, rest, n));
+    for i in 0..16 {
+        first[i] = b[i] ^ hv2[i];
+    }
+    Ok(data)
+}
+
+impl SkcipherImpl for Hctr2Aes {
+    fn crypt(&self, key: &[u8], iv: &[u8], data: Vec<u8>, dir: Dir) -> CryptoFuture {
+        ready(hctr2(key, iv, data, dir))
+    }
+}
+
 // ── AEADs ──────────────────────────────────────────────────────────
 
-/// `gcm(aes)`, 96-bit nonce, tags of 4, 8 and 12–16 bytes
-/// (Linux `crypto_gcm_setauthsize`), over the in-tree GCM.
-struct GcmAes;
+/// Which GCM construction a [`GcmAes`] is.
+#[derive(Copy, Clone, PartialEq, Eq)]
+enum GcmKind {
+    /// `gcm(aes)`: 96-bit nonce, tags of 4, 8 and 12–16 bytes (Linux
+    /// `crypto_gcm_setauthsize`).
+    Plain,
+    /// `rfc4106(gcm(aes))` (IPsec ESP): the key carries a 4-byte salt
+    /// after the AES key, the request IV is the 8-byte explicit IV, the
+    /// GCM nonce is `salt ‖ IV`; tags of 8, 12 or 16 bytes.
+    Rfc4106,
+    /// `rfc4543(gcm(aes))` (ENCR_NULL_AUTH_AES_GMAC): keyed and nonced
+    /// as RFC 4106, nothing is encrypted, and the tag (16 bytes)
+    /// authenticates `AAD ‖ IV ‖ payload` (RFC 4543 §3.2).
+    Rfc4543,
+}
+
+/// The GCM family (SP 800-38D) over the portable block function and
+/// RustCrypto GHASH (constant-time, no secret-indexed table). Not the
+/// in-tree `crate::gcm`, which takes CPU fast paths.
+///
+/// The NARF request carries the associated data and the IV separately:
+/// for RFC 4106/4543 the `aad` argument is the ESP header alone
+/// (SPI ‖ sequence number), where Linux's request has the IV appended
+/// to it. Any AAD length is accepted.
+struct GcmAes(GcmKind);
+
+/// `GHASH_H(A ‖ C ‖ len) xor E(K, J0)` (SP 800-38D Algorithm 4 step 5-6).
+fn gcm_tag(aes: &Aes, iv: &[u8; 12], aad: &[u8], ct: &[u8]) -> [u8; 16] {
+    use ghash::universal_hash::{KeyInit as _, UniversalHash as _};
+    let mut h = Zeroizing::new([0u8; 16]);
+    aes.enc(&mut h[..]);
+    let mut g = ghash::GHash::new(GenericArray::from_slice(&h[..]));
+    g.update_padded(aad);
+    g.update_padded(ct);
+    let mut lens = [0u8; 16];
+    lens[..8].copy_from_slice(&(aad.len() as u64 * 8).to_be_bytes());
+    lens[8..].copy_from_slice(&(ct.len() as u64 * 8).to_be_bytes());
+    g.update_padded(&lens);
+    let mut s = Zeroizing::new([0u8; 16]);
+    s.copy_from_slice(&g.finalize());
+    let mut j0 = Zeroizing::new([0u8; 16]);
+    j0[..12].copy_from_slice(iv);
+    j0[15] = 1;
+    aes.enc(&mut j0[..]);
+    let mut tag = [0u8; 16];
+    for i in 0..16 {
+        tag[i] = s[i] ^ j0[i];
+    }
+    tag
+}
+
+/// GCTR from `inc32(J0)` (SP 800-38D §6.5): the 32-bit counter wraps
+/// without carrying into the nonce.
+fn gcm_ctr(aes: &Aes, iv: &[u8; 12], data: &mut [u8]) {
+    let mut ks = Zeroizing::new([0u8; 16]);
+    for (i, b) in data.chunks_mut(16).enumerate() {
+        ks[..12].copy_from_slice(iv);
+        ks[12..].copy_from_slice(&(i as u32).wrapping_add(2).to_be_bytes());
+        aes.enc(&mut ks[..]);
+        b.iter_mut().zip(ks.iter()).for_each(|(x, k)| *x ^= k);
+    }
+}
+
+/// SP 800-38D §5.2.1.1 bound on the plaintext (2^39 - 256 bits).
+const GCM_MAX_TEXT: u64 = (1 << 36) - 32;
+
+fn gcm_generic(
+    kind: GcmKind,
+    key: &[u8],
+    nonce: &[u8],
+    aad: &[u8],
+    mut data: Vec<u8>,
+    tag_len: usize,
+    dir: Dir,
+) -> Result<Vec<u8>, CryptoError> {
+    let mut iv = [0u8; 12];
+    let aes = if kind == GcmKind::Plain {
+        iv.copy_from_slice(nonce.get(..12).ok_or(CryptoError::BadIv)?);
+        Aes::new(key)?
+    } else {
+        let split = key.len().checked_sub(4).ok_or(CryptoError::BadKey)?;
+        iv[..4].copy_from_slice(&key[split..]);
+        iv[4..].copy_from_slice(nonce.get(..8).ok_or(CryptoError::BadIv)?);
+        Aes::new(&key[..split])?
+    };
+    let body = match dir {
+        Dir::Encrypt => data.len(),
+        Dir::Decrypt => data
+            .len()
+            .checked_sub(tag_len)
+            .ok_or(CryptoError::BadLength)?,
+    };
+    if body as u64 > GCM_MAX_TEXT {
+        return Err(CryptoError::BadLength);
+    }
+    if kind == GcmKind::Rfc4543 {
+        let mut ad = Zeroizing::new(Vec::with_capacity(aad.len() + 8 + body));
+        ad.extend_from_slice(aad);
+        ad.extend_from_slice(&iv[4..]);
+        ad.extend_from_slice(&data[..body]);
+        let tag = gcm_tag(&aes, &iv, &ad, &[]);
+        return match dir {
+            Dir::Encrypt => {
+                data.extend_from_slice(&tag[..tag_len]);
+                Ok(data)
+            }
+            Dir::Decrypt => {
+                if bool::from(tag[..tag_len].ct_eq(&data[body..])) {
+                    data.truncate(body);
+                    Ok(data)
+                } else {
+                    Err(CryptoError::Auth)
+                }
+            }
+        };
+    }
+    match dir {
+        Dir::Encrypt => {
+            gcm_ctr(&aes, &iv, &mut data);
+            let tag = gcm_tag(&aes, &iv, aad, &data);
+            data.extend_from_slice(&tag[..tag_len]);
+            Ok(data)
+        }
+        Dir::Decrypt => {
+            let tag = gcm_tag(&aes, &iv, aad, &data[..body]);
+            if !bool::from(tag[..tag_len].ct_eq(&data[body..])) {
+                return Err(CryptoError::Auth);
+            }
+            data.truncate(body);
+            gcm_ctr(&aes, &iv, &mut data);
+            Ok(data)
+        }
+    }
+}
 
 impl AeadImpl for GcmAes {
     fn tag_ok(&self, tag_len: usize) -> bool {
-        matches!(tag_len, 4 | 8 | 12..=16)
+        match self.0 {
+            GcmKind::Plain => matches!(tag_len, 4 | 8 | 12..=16),
+            GcmKind::Rfc4106 => matches!(tag_len, 8 | 12 | 16),
+            GcmKind::Rfc4543 => tag_len == 16,
+        }
     }
 
     fn crypt(
@@ -291,36 +750,218 @@ impl AeadImpl for GcmAes {
         key: &[u8],
         nonce: &[u8],
         aad: Vec<u8>,
-        mut data: Vec<u8>,
+        data: Vec<u8>,
         tag_len: usize,
         dir: Dir,
     ) -> CryptoFuture {
-        let r = (|| {
-            let k = crate::gcm::Key::new(key, tag_len).map_err(|_| CryptoError::BadKey)?;
-            let n: &[u8; 12] = nonce.try_into().map_err(|_| CryptoError::BadIv)?;
-            match dir {
-                Dir::Encrypt => {
-                    let mut tag = vec![0u8; tag_len];
-                    k.seal(n, &aad, &mut data, &mut tag)
-                        .map_err(|_| CryptoError::BadLength)?;
-                    data.extend_from_slice(&tag);
-                    Ok(data)
-                }
-                Dir::Decrypt => {
-                    let split = data
-                        .len()
-                        .checked_sub(tag_len)
-                        .ok_or(CryptoError::BadLength)?;
-                    let tag = data.split_off(split);
-                    k.open(n, &aad, &mut data, &tag).map_err(|e| match e {
-                        crate::gcm::Error::Authentication => CryptoError::Auth,
-                        _ => CryptoError::BadLength,
-                    })?;
-                    Ok(data)
-                }
+        if !self.tag_ok(tag_len) {
+            return ready(Err(CryptoError::BadLength));
+        }
+        ready(gcm_generic(self.0, key, nonce, &aad, data, tag_len, dir))
+    }
+}
+
+/// Which CCM construction a [`CcmAes`] is.
+#[derive(Copy, Clone, PartialEq, Eq)]
+enum CcmKind {
+    /// `ccm(aes)` with Linux's 16-byte IV: byte 0 is `L - 1` (1..=7),
+    /// bytes 1..16-L the nonce, the counter field ignored; tags of
+    /// 4..=16 even bytes (SP 800-38C §A.1).
+    Plain,
+    /// `rfc4309(ccm(aes))` (IPsec ESP): the key carries a 3-byte salt
+    /// after the AES key, the request IV is the 8-byte explicit IV, the
+    /// CCM nonce is `salt ‖ IV` (L = 4); tags of 8, 12 or 16 bytes. As
+    /// with RFC 4106, `aad` excludes the IV.
+    Rfc4309,
+}
+
+/// CCM (SP 800-38C) over the portable block function.
+struct CcmAes(CcmKind);
+
+/// Streaming CBC-MAC with zero padding at [`CbcMac::pad`].
+struct CbcMac<'a> {
+    aes: &'a Aes,
+    x: Zeroizing<[u8; 16]>,
+    used: usize,
+}
+
+impl<'a> CbcMac<'a> {
+    fn new(aes: &'a Aes) -> Self {
+        Self {
+            aes,
+            x: Zeroizing::new([0u8; 16]),
+            used: 0,
+        }
+    }
+
+    fn update(&mut self, mut data: &[u8]) {
+        while !data.is_empty() {
+            let take = (16 - self.used).min(data.len());
+            self.x[self.used..self.used + take]
+                .iter_mut()
+                .zip(&data[..take])
+                .for_each(|(a, b)| *a ^= b);
+            self.used += take;
+            data = &data[take..];
+            if self.used == 16 {
+                self.aes.enc(&mut self.x[..]);
+                self.used = 0;
             }
-        })();
-        ready(r)
+        }
+    }
+
+    /// Close a partial block with zeros (a no-op when aligned).
+    fn pad(&mut self) {
+        if self.used != 0 {
+            self.aes.enc(&mut self.x[..]);
+            self.used = 0;
+        }
+    }
+}
+
+/// Linux's CCM IV (`iv[0] = L - 1`) checked, with the counter field
+/// cleared: the counter block `A_0`.
+fn ccm_ctr0(iv: &[u8]) -> Result<([u8; 16], usize), CryptoError> {
+    let mut a = [0u8; 16];
+    a.copy_from_slice(iv.get(..16).ok_or(CryptoError::BadIv)?);
+    if !(1..=7).contains(&a[0]) {
+        return Err(CryptoError::BadIv);
+    }
+    let l = usize::from(a[0]) + 1;
+    a[16 - l..].fill(0);
+    Ok((a, l))
+}
+
+/// The CCM MAC `T` (SP 800-38C §6.1 steps 1-4) over `msg`.
+fn ccm_mac(
+    aes: &Aes,
+    ctr0: &[u8; 16],
+    l: usize,
+    aad: &[u8],
+    msg: &[u8],
+    tag_len: usize,
+) -> [u8; 16] {
+    let mut b0 = Zeroizing::new(*ctr0);
+    b0[0] |= (u8::from(!aad.is_empty()) << 6) | (((tag_len as u8 - 2) / 2) << 3);
+    b0[16 - l..].copy_from_slice(&(msg.len() as u64).to_be_bytes()[8 - l..]);
+    let mut mac = CbcMac::new(aes);
+    mac.update(&b0[..]);
+    if !aad.is_empty() {
+        let a = aad.len() as u64;
+        if a < 0xff00 {
+            mac.update(&(a as u16).to_be_bytes());
+        } else if a <= u64::from(u32::MAX) {
+            mac.update(&[0xff, 0xfe]);
+            mac.update(&(a as u32).to_be_bytes());
+        } else {
+            mac.update(&[0xff, 0xff]);
+            mac.update(&a.to_be_bytes());
+        }
+        mac.update(aad);
+        mac.pad();
+    }
+    mac.update(msg);
+    mac.pad();
+    *mac.x
+}
+
+/// CTR with `A_i = A_0 + i` for `i >= 1` (SP 800-38C §6.1 step 5); the
+/// message length check keeps the counter inside its `L`-byte field.
+fn ccm_ctr(aes: &Aes, ctr0: &[u8; 16], data: &mut [u8]) {
+    let base = u64::from_be_bytes([
+        ctr0[8], ctr0[9], ctr0[10], ctr0[11], ctr0[12], ctr0[13], ctr0[14], ctr0[15],
+    ]);
+    let mut ks = Zeroizing::new([0u8; 16]);
+    for (i, b) in data.chunks_mut(16).enumerate() {
+        ks[..8].copy_from_slice(&ctr0[..8]);
+        ks[8..].copy_from_slice(&base.wrapping_add(i as u64 + 1).to_be_bytes());
+        aes.enc(&mut ks[..]);
+        b.iter_mut().zip(ks.iter()).for_each(|(x, k)| *x ^= k);
+    }
+}
+
+fn ccm_generic(
+    kind: CcmKind,
+    key: &[u8],
+    nonce: &[u8],
+    aad: &[u8],
+    mut data: Vec<u8>,
+    tag_len: usize,
+    dir: Dir,
+) -> Result<Vec<u8>, CryptoError> {
+    let (aes, ctr0, l) = match kind {
+        CcmKind::Plain => {
+            let (c, l) = ccm_ctr0(nonce)?;
+            (Aes::new(key)?, c, l)
+        }
+        CcmKind::Rfc4309 => {
+            let split = key.len().checked_sub(3).ok_or(CryptoError::BadKey)?;
+            let mut iv = [0u8; 16];
+            iv[0] = 3;
+            iv[1..4].copy_from_slice(&key[split..]);
+            iv[4..12].copy_from_slice(nonce.get(..8).ok_or(CryptoError::BadIv)?);
+            let (c, l) = ccm_ctr0(&iv)?;
+            (Aes::new(&key[..split])?, c, l)
+        }
+    };
+    let body = match dir {
+        Dir::Encrypt => data.len(),
+        Dir::Decrypt => data
+            .len()
+            .checked_sub(tag_len)
+            .ok_or(CryptoError::BadLength)?,
+    };
+    if l < 8 && (body as u64) >> (8 * l) != 0 {
+        return Err(CryptoError::BadLength);
+    }
+    let mut s0 = Zeroizing::new(ctr0);
+    aes.enc(&mut s0[..]);
+    match dir {
+        Dir::Encrypt => {
+            let t = Zeroizing::new(ccm_mac(&aes, &ctr0, l, aad, &data, tag_len));
+            ccm_ctr(&aes, &ctr0, &mut data);
+            data.extend((0..tag_len).map(|i| t[i] ^ s0[i]));
+            Ok(data)
+        }
+        Dir::Decrypt => {
+            let mut plain = Zeroizing::new(data[..body].to_vec());
+            ccm_ctr(&aes, &ctr0, &mut plain);
+            let t = Zeroizing::new(ccm_mac(&aes, &ctr0, l, aad, &plain, tag_len));
+            let mut want = Zeroizing::new([0u8; 16]);
+            for i in 0..16 {
+                want[i] = t[i] ^ s0[i];
+            }
+            if !bool::from(want[..tag_len].ct_eq(&data[body..])) {
+                return Err(CryptoError::Auth);
+            }
+            data.truncate(body);
+            data.copy_from_slice(&plain);
+            Ok(data)
+        }
+    }
+}
+
+impl AeadImpl for CcmAes {
+    fn tag_ok(&self, tag_len: usize) -> bool {
+        match self.0 {
+            CcmKind::Plain => matches!(tag_len, 4 | 6 | 8 | 10 | 12 | 14 | 16),
+            CcmKind::Rfc4309 => matches!(tag_len, 8 | 12 | 16),
+        }
+    }
+
+    fn crypt(
+        &self,
+        key: &[u8],
+        nonce: &[u8],
+        aad: Vec<u8>,
+        data: Vec<u8>,
+        tag_len: usize,
+        dir: Dir,
+    ) -> CryptoFuture {
+        if !self.tag_ok(tag_len) {
+            return ready(Err(CryptoError::BadLength));
+        }
+        ready(ccm_generic(self.0, key, nonce, &aad, data, tag_len, dir))
     }
 }
 
@@ -693,9 +1334,41 @@ pub fn algorithms() -> Vec<(AlgInfo, Imp)> {
                 16,
                 16,
                 0,
-                &[16, 32],
+                aes_keys,
             ),
             Imp::Hash(Arc::new(CmacAes)),
+        ),
+        (
+            info(
+                "xcbc(aes)",
+                "xcbc-aes-generic",
+                Kind::Hash,
+                16,
+                16,
+                0,
+                &[16],
+            ),
+            Imp::Hash(Arc::new(XcbcAes)),
+        ),
+        (
+            info(
+                "cbcmac(aes)",
+                "cbcmac-aes-generic",
+                Kind::Hash,
+                16,
+                16,
+                0,
+                aes_keys,
+            ),
+            Imp::Hash(Arc::new(CbcmacAes)),
+        ),
+        (
+            info("ghash", "ghash-generic", Kind::Hash, 16, 16, 0, &[16]),
+            Imp::Hash(Arc::new(Ghash)),
+        ),
+        (
+            info("polyval", "polyval-generic", Kind::Hash, 16, 16, 0, &[16]),
+            Imp::Hash(Arc::new(Polyval)),
         ),
         (
             info(
@@ -747,15 +1420,111 @@ pub fn algorithms() -> Vec<(AlgInfo, Imp)> {
         ),
         (
             info(
+                "xctr(aes)",
+                "xctr-aes-generic",
+                Kind::Skcipher,
+                1,
+                0,
+                16,
+                aes_keys,
+            ),
+            Imp::Skcipher(Arc::new(XctrAes)),
+        ),
+        (
+            info(
+                "cts(cbc(aes))",
+                "cts-cbc-aes-generic",
+                Kind::Skcipher,
+                16,
+                0,
+                16,
+                aes_keys,
+            ),
+            Imp::Skcipher(Arc::new(CtsCbcAes)),
+        ),
+        (
+            info(
+                "hctr2(aes)",
+                "hctr2-aes-generic",
+                Kind::Skcipher,
+                16,
+                0,
+                32,
+                aes_keys,
+            ),
+            Imp::Skcipher(Arc::new(Hctr2Aes)),
+        ),
+        (
+            info(
+                "essiv(cbc(aes),sha256)",
+                "essiv-cbc-aes-sha256-generic",
+                Kind::Skcipher,
+                16,
+                0,
+                16,
+                aes_keys,
+            ),
+            Imp::Skcipher(Arc::new(EssivCbcAes)),
+        ),
+        (
+            info(
                 "gcm(aes)",
                 "gcm-aes-generic",
                 Kind::Aead,
                 1,
                 16,
                 12,
-                &[16, 32],
+                aes_keys,
             ),
-            Imp::Aead(Arc::new(GcmAes)),
+            Imp::Aead(Arc::new(GcmAes(GcmKind::Plain))),
+        ),
+        (
+            info(
+                "rfc4106(gcm(aes))",
+                "rfc4106-gcm-aes-generic",
+                Kind::Aead,
+                1,
+                16,
+                8,
+                &[20, 28, 36],
+            ),
+            Imp::Aead(Arc::new(GcmAes(GcmKind::Rfc4106))),
+        ),
+        (
+            info(
+                "rfc4543(gcm(aes))",
+                "rfc4543-gcm-aes-generic",
+                Kind::Aead,
+                1,
+                16,
+                8,
+                &[20, 28, 36],
+            ),
+            Imp::Aead(Arc::new(GcmAes(GcmKind::Rfc4543))),
+        ),
+        (
+            info(
+                "ccm(aes)",
+                "ccm-aes-generic",
+                Kind::Aead,
+                1,
+                16,
+                16,
+                aes_keys,
+            ),
+            Imp::Aead(Arc::new(CcmAes(CcmKind::Plain))),
+        ),
+        (
+            info(
+                "rfc4309(ccm(aes))",
+                "rfc4309-ccm-aes-generic",
+                Kind::Aead,
+                1,
+                16,
+                8,
+                &[19, 27, 35],
+            ),
+            Imp::Aead(Arc::new(CcmAes(CcmKind::Rfc4309))),
         ),
         (
             info(
@@ -784,4 +1553,21 @@ pub fn register_all() -> Vec<String> {
         }
     }
     failed
+}
+
+#[cfg(test)]
+mod host_tests {
+    extern crate std;
+
+    /// Every generic implementation passes its known-answer vectors.
+    #[test]
+    fn generic_set_passes_vectors() {
+        for (info, imp) in super::algorithms() {
+            assert!(
+                super::super::testmgr::run(&info, &imp),
+                "{} failed its vectors",
+                info.driver
+            );
+        }
+    }
 }
