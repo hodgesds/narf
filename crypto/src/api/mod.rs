@@ -512,10 +512,22 @@ fn best(name: &str, kind: Kind) -> Option<Arc<Entry>> {
 
 fn by_driver(driver: &str, kind: Kind) -> Option<Arc<Entry>> {
     ensure_generic();
-    ALGS.lock()
-        .iter()
-        .find(|e| e.info.driver == driver && e.info.kind == kind && e.state == TestState::Passed)
-        .cloned()
+    let find = || {
+        ALGS.lock()
+            .iter()
+            .find(|e| {
+                e.info.driver == driver && e.info.kind == kind && e.state == TestState::Passed
+            })
+            .cloned()
+    };
+    find().or_else(|| {
+        let (info, imp) = generic::on_demand(driver, kind)?;
+        if info.driver != driver {
+            return None;
+        }
+        let _ = register(info, imp);
+        find()
+    })
 }
 
 /// Resolve `name`, instantiating the `hmac(...)` template on a miss
@@ -554,6 +566,12 @@ fn lookup(name: &str, kind: Kind) -> Result<Arc<Entry>, CryptoError> {
             let _ = register(info, imp);
             return best(name, kind).ok_or(CryptoError::NotFound);
         }
+    }
+    // Generic algorithms registered (and self-tested) on first use,
+    // as Linux loads a module from `crypto_larval_lookup`.
+    if let Some((info, imp)) = generic::on_demand(name, kind) {
+        let _ = register(info, imp);
+        return best(name, kind).ok_or(CryptoError::NotFound);
     }
     Err(CryptoError::NotFound)
 }

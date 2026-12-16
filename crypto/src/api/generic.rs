@@ -786,6 +786,16 @@ pub fn register_all() -> Vec<String> {
     failed
 }
 
+/// Generic implementations registered on the first lookup of their
+/// name or driver name rather than at boot (SLH-DSA, whose self-tests
+/// are slow): the analogue of a module `crypto_larval_lookup` loads.
+pub(super) fn on_demand(name: &str, kind: Kind) -> Option<(AlgInfo, Imp)> {
+    match kind {
+        Kind::Sig => crate::slhdsa::api::on_demand(name),
+        _ => None,
+    }
+}
+
 /// The KEMs and key agreements that carry their own registrations and
 /// vectors in their modules: ML-KEM, X25519 and the hybrids.
 fn kem_algorithms() -> Vec<(AlgInfo, Imp)> {

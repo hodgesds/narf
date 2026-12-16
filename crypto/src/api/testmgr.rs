@@ -285,7 +285,7 @@ pub(crate) struct KemVector {
 }
 
 fn sig_vectors(name: &str) -> Option<&'static [SigVector]> {
-    super::generic::sig_kat(name)
+    super::generic::sig_kat(name).or_else(|| crate::slhdsa::api::sig_kat(name))
 }
 
 fn kpp_vectors(name: &str) -> Option<&'static [KppVector]> {

@@ -665,5 +665,8 @@ pub fn hash_verify(p: &Params, msg: &[u8], ctx: &[u8], ph: PreHash, sig: &[u8], 
     verify_parts(p, &[&[1, cl], ctx, &tail], sig, pk)
 }
 
+#[cfg(feature = "kernel")]
+pub(crate) mod api;
+
 #[cfg(test)]
 mod tests;
