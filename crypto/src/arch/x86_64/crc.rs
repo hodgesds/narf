@@ -62,6 +62,7 @@ impl CrcIsa {
 
 /// Fold constants: `[x^(D+31), x^(D-33)] mod P`, bit-reflected, for
 /// D = 512 and 128 (`xmm`) and D = 1024 and 256 (`ymm`, both lanes).
+/// Computed at build time from the generator polynomial ([`consts`]).
 #[repr(C, align(32))]
 struct Consts {
     k512: [u64; 2],
@@ -70,19 +71,49 @@ struct Consts {
     k256: [u64; 4],
 }
 
-static IEEE: Consts = Consts {
-    k512: [0x8f35_2d95, 0x1d95_13d7],
-    k128: [0xae68_9191, 0xccaa_009e],
-    k1024: [0x33ff_f533, 0x910e_eec1, 0x33ff_f533, 0x910e_eec1],
-    k256: [0xf1da_05aa, 0x8125_6527, 0xf1da_05aa, 0x8125_6527],
-};
+/// `x^n mod P` over GF(2), `P` given by its coefficients below `x^32` in
+/// normal (unreflected) order; bit `i` of the result is the coefficient
+/// of `x^i`.
+const fn xpow_mod(n: u32, poly: u32) -> u32 {
+    let mut r = 1u32;
+    let mut i = 0;
+    while i < n {
+        let carry = r & 0x8000_0000 != 0;
+        r <<= 1;
+        if carry {
+            r ^= poly;
+        }
+        i += 1;
+    }
+    r
+}
 
-static CASTAGNOLI: Consts = Consts {
-    k512: [0x740e_ef02, 0x9e4a_ddf8],
-    k128: [0xf20c_0dfe, 0x493c_7d27],
-    k1024: [0x6992_cea2, 0x0d3b_6092, 0x6992_cea2, 0x0d3b_6092],
-    k256: [0x3da6_d0cb, 0xba4f_c28e, 0x3da6_d0cb, 0xba4f_c28e],
-};
+/// The bit-reflected pair `[x^(d+31), x^(d-33)] mod P` for a fold over
+/// `d` bits.
+const fn fold_pair(d: u32, poly: u32) -> [u64; 2] {
+    [
+        xpow_mod(d + 31, poly).reverse_bits() as u64,
+        xpow_mod(d - 33, poly).reverse_bits() as u64,
+    ]
+}
+
+/// Every fold constant of the CRC with generator `poly` (normal form).
+const fn consts(poly: u32) -> Consts {
+    let k1024 = fold_pair(1024, poly);
+    let k256 = fold_pair(256, poly);
+    Consts {
+        k512: fold_pair(512, poly),
+        k128: fold_pair(128, poly),
+        k1024: [k1024[0], k1024[1], k1024[0], k1024[1]],
+        k256: [k256[0], k256[1], k256[0], k256[1]],
+    }
+}
+
+/// CRC-32 (IEEE 802.3): `P = 0x04C11DB7` in normal form.
+static IEEE: Consts = consts(0x04C1_1DB7);
+
+/// CRC-32C (Castagnoli): `P = 0x1EDC6F41` in normal form.
+static CASTAGNOLI: Consts = consts(0x1EDC_6F41);
 
 const fn table(poly: u32) -> [u32; 256] {
     let mut t = [0u32; 256];
@@ -558,6 +589,10 @@ mod tests {
     use super::*;
     use alloc::vec::Vec;
 
+    /// The check values (CRC of ASCII "123456789") of CRC-32/ISO-HDLC
+    /// and CRC-32/ISCSI, as listed in Greg Cook's catalogue of
+    /// parametrised CRC algorithms (reveng.sourceforge.io); recomputed for
+    /// NARF with Python's `zlib.crc32` and a bitwise CRC-32C.
     #[test]
     fn check_values() {
         assert_eq!(!crc_table(CrcPoly::Ieee, !0, b"123456789"), 0xCBF4_3926);

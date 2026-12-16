@@ -642,7 +642,7 @@ mod tests {
         assert_eq!(&msg[msg.len() - 2..], &[0x87, 0x4d]);
     }
 
-    /// The XChaCha draft §2.2.1 HChaCha20 test vector.
+    /// The HChaCha20 test vector of draft-irtf-cfrg-xchacha-03 §2.2.1.
     #[test]
     fn hchacha20_vector() {
         let key: [u8; 32] = core::array::from_fn(|i| i as u8);

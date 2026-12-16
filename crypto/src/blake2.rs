@@ -20,7 +20,7 @@
 //! (`crate::arch::x86_64::blake2s`) where present.
 //!
 //! References: RFC 7693 (algorithm, parameter block, Appendix A/B
-//! examples, Appendix E self-test); Aumasson, Neves, Wilcox-O'Hearn,
+//! examples); Aumasson, Neves, Wilcox-O'Hearn,
 //! Winnerlein, "BLAKE2: simpler, smaller, fast as MD5" (2013).
 
 use core::fmt;
@@ -557,17 +557,10 @@ mod tests {
             .collect()
     }
 
-    /// RFC 7693 Appendix E `selftest_seq`.
-    fn seq(len: usize, seed: u32) -> Vec<u8> {
-        let mut a = 0xDEAD_4BADu32.wrapping_mul(seed);
-        let mut b = 1u32;
+    /// Input bytes for [`multi_length_aggregate`] (NARF's own pattern).
+    fn msg(len: usize, seed: usize) -> Vec<u8> {
         (0..len)
-            .map(|_| {
-                let t = a.wrapping_add(b);
-                a = b;
-                b = t;
-                (t >> 24) as u8
-            })
+            .map(|i| (i * 31 + seed * 17 + (i >> 8)) as u8)
             .collect()
     }
 
@@ -590,19 +583,20 @@ mod tests {
         );
     }
 
-    /// RFC 7693 Appendix E: the hash of 48 hashes over several digest
-    /// lengths, input lengths and keys.
+    /// Every digest length the crypto API names use, over input lengths
+    /// around the block size, unkeyed and keyed with `out_len` bytes: the
+    /// 48 digests per function, hashed together. The expected values were
+    /// generated for NARF with Python 3's `hashlib` over the same inputs.
     #[test]
-    fn rfc7693_appendix_e_selftest() {
+    fn multi_length_aggregate() {
         let mut ctx = Blake2b::new(32);
         for outlen in [20usize, 32, 48, 64] {
             for inlen in [0usize, 3, 128, 129, 255, 1024] {
-                let input = seq(inlen, inlen as u32);
+                let input = msg(inlen, inlen);
                 let mut md = vec![0u8; outlen];
                 blake2b(&mut md, &input, &[]);
                 ctx.update(&md);
-                let key = seq(outlen, outlen as u32);
-                blake2b(&mut md, &input, &key);
+                blake2b(&mut md, &input, &msg(outlen, outlen + 1));
                 ctx.update(&md);
             }
         }
@@ -610,17 +604,16 @@ mod tests {
         ctx.finalize_into(&mut res);
         assert_eq!(
             res.to_vec(),
-            hex("c23a7800d98123bd10f506c61e29da5603d763b8bbad2e737f5e765a7bccd475")
+            hex("6303cfa69e25d073091d4d4643b5d5db6e8cf4e3072e08913e4e0b64911fb6eb")
         );
         let mut ctx = Blake2s::new(32);
         for outlen in [16usize, 20, 28, 32] {
             for inlen in [0usize, 3, 64, 65, 255, 1024] {
-                let input = seq(inlen, inlen as u32);
+                let input = msg(inlen, inlen);
                 let mut md = vec![0u8; outlen];
                 blake2s(&mut md, &input, &[]);
                 ctx.update(&md);
-                let key = seq(outlen, outlen as u32);
-                blake2s(&mut md, &input, &key);
+                blake2s(&mut md, &input, &msg(outlen, outlen + 1));
                 ctx.update(&md);
             }
         }
@@ -628,12 +621,16 @@ mod tests {
         ctx.finalize_into(&mut res);
         assert_eq!(
             res.to_vec(),
-            hex("6a411f08ce25adcdfb02aba641451cec53c598b24f4fc787fbdc88797f4c1dfe")
+            hex("ee25f936a6f2ae5227c5f0a93483901dd2841aed5c83b0ca32d7f58f7349d478")
         );
     }
 
-    /// The BLAKE2 reference KATs' shape (key 00..3f / 00..1f, message
-    /// 00..n-1), checked against Python's `hashlib`.
+    /// Keyed digests (key 00..3f / 00..1f, message 00..n-1), generated
+    /// for NARF with Python 3's `hashlib`. The inputs have the pattern of
+    /// the BLAKE2 reference KATs (github.com/BLAKE2/BLAKE2, testvectors/;
+    /// CC0-1.0; Aumasson, Neves, Wilcox-O'Hearn, Winnerlein), whose
+    /// matching entries give the same digests; nothing was copied from
+    /// them.
     #[test]
     fn reference_kat_keyed() {
         let kb: Vec<u8> = (0..64).collect();

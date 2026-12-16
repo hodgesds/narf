@@ -849,9 +849,12 @@ fn vectors(name: &str) -> Option<&'static [Vector]> {
 
 // BLAKE2 (RFC 7693): the empty message, "abc" keyed with "Jefe", and a
 // 255-byte message 00..fe unkeyed (and, for the 512/256-bit names, keyed
-// with the reference KAT key 00..3f / 00..1f). Computed with Python's
-// `hashlib` (the BLAKE2 reference code); "abc" unkeyed at full length is
-// RFC 7693 Appendix A / B.
+// with 00..3f / 00..1f). Generated for NARF with Python 3's
+// `hashlib.blake2b` / `hashlib.blake2s`. The keyed 255-byte inputs have
+// the pattern of the BLAKE2 reference KATs (github.com/BLAKE2/BLAKE2,
+// testvectors/; CC0-1.0; Aumasson, Neves, Wilcox-O'Hearn, Winnerlein),
+// whose matching entries give the same digests; nothing was copied from
+// them. "abc" unkeyed at full length is RFC 7693 Appendix A / B.
 const SEQ255: &str = "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f\
      202122232425262728292a2b2c2d2e2f303132333435363738393a3b3c3d3e3f\
      404142434445464748494a4b4c4d4e4f505152535455565758595a5b5c5d5e5f\

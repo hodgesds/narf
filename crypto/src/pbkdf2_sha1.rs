@@ -417,8 +417,8 @@ pub mod tests {
 
 #[cfg(all(test, feature = "kernel"))]
 mod portable_tests {
-    /// The portable SHA-1 (`sha1-generic`) gives FIPS 180-2's "abc"
-    /// digest and agrees with the library one (SHA-NI / AVX2 / AVX /
+    /// The portable SHA-1 (`sha1-generic`) gives the "abc" digest of
+    /// FIPS 180-2 Appendix A.1 and agrees with the library one (SHA-NI / AVX2 / AVX /
     /// SSSE3 on x86_64) across the padding boundaries.
     #[test]
     fn sha1_portable_matches_library() {

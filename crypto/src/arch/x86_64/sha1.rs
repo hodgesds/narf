@@ -894,7 +894,8 @@ mod tests {
         }
     }
 
-    /// FIPS 180-4 example: SHA-1("abc"), one padded block, on SHA-NI.
+    /// FIPS 180-2 Appendix A.1: SHA-1("abc"), one padded block, on
+    /// SHA-NI.
     #[test]
     fn ni_abc() {
         if !supported(Isa::Ni) {

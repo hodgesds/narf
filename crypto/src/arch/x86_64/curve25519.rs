@@ -198,7 +198,9 @@ fn sqr_n(a: &Fe, n: usize) -> Fe {
     r
 }
 
-/// `z^(p-2)` (Fermat inversion; the usual 2^255 - 21 addition chain).
+/// `z^(p-2)` (Fermat inversion): `z^(2^255 - 21)` by 254 squarings and
+/// 11 multiplications, the chain of Bernstein, "Curve25519: new
+/// Diffie-Hellman speed records" (PKC 2006).
 fn invert(z: &Fe) -> Fe {
     let z2 = sqr(z);
     let z9 = mul(&sqr_n(&z2, 2), z);
