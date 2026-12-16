@@ -94,7 +94,8 @@ const PMFW_VERSION: u32 = 0x000E_0100;
 /// window-1 C2PMSG_66/82/90 mailbox — and the v14 opcodes are the
 /// `smu_v14_0_0_ppsmc.h` ids, not the v13 ids.
 fn smu_strix_mailbox_offsets_and_v14_opcodes() -> TestResult {
-    if (MP1_C2PMSG_ARG_REL, MP1_C2PMSG_MSG_REL, MP1_C2PMSG_RESP_REL) != (0xA08, 0xA48, 0xA68) {
+    // `smu_v14_0_0_init_msg_ctl`: message C2PMSG_66, argument C2PMSG_82.
+    if (MP1_C2PMSG_ARG_REL, MP1_C2PMSG_MSG_REL, MP1_C2PMSG_RESP_REL) != (0xA48, 0xA08, 0xA68) {
         return TestResult::Fail("C2PMSG_66/82/90 offsets");
     }
     if (

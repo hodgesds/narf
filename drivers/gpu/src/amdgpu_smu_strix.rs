@@ -3,8 +3,8 @@
 // Linux kernel credits: see LICENSES.md.
 
 //! Strix Point SMU 14.0.0 graphics mailbox: the `smu_v14_0_0_ppsmc.h`
-//! messages a GFX bring-up needs, sent over the `C2PMSG_66` (argument) /
-//! `82` (message) / `90` (response) MMIO mailbox through the shared
+//! messages a GFX bring-up needs, sent over the `C2PMSG_66` (message) /
+//! `82` (argument) / `90` (response) MMIO mailbox through the shared
 //! `amdgpu_smu` `smu_msg_v1` protocol.
 //!
 //! PMFW is BIOS-resident on an APU: nothing is loaded, and `start` only

@@ -4,8 +4,8 @@
 
 //! Phoenix SMU 13.0.4 mailbox, following smu_v13_0_4_init_msg_ctl:
 //! C2PMSG_66 is the message register, C2PMSG_82 the argument/result and
-//! C2PMSG_90 the response, all in MP1 BASE_IDX 1. The generic carried
-//! amdgpu_smu offsets have the first two reversed and are not used here.
+//! C2PMSG_90 the response, all in MP1 BASE_IDX 1 (the generic `amdgpu_smu`
+//! offsets name the same registers, on BASE_IDX 0).
 //! BIOS-resident PMFW needs version discovery and EnableGfxImu before GC
 //! autoload completion is checked; no firmware upload or FIRMWARE_FLAGS
 //! liveness test is needed for MP1 13.0.4/13.0.11.

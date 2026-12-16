@@ -74,9 +74,10 @@ fn run<T>(future: impl Future<Output = T>) -> T {
 }
 
 /// `MP1_C2PMSG_66/82/90`'s byte offsets within the MP1 window (`0x240 + N`,
-/// times four): argument 0xA08, message 0xA48, response 0xA68.
+/// times four), as `smu_v13_0_init_msg_ctl` assigns them: message 0xA08
+/// (C2PMSG_66), argument 0xA48 (C2PMSG_82), response 0xA68 (C2PMSG_90).
 fn smu_rembrandt_mailbox_offsets_follow_linux() -> TestResult {
-    if (ARGUMENT, MSG, RESPONSE) != (0xA08, 0xA48, 0xA68) {
+    if (ARGUMENT, MSG, RESPONSE) != (0xA48, 0xA08, 0xA68) {
         return TestResult::Fail("SMU 13.0.1/13.0.3 mailbox offsets");
     }
     if (MSG_GFX_DEVICE_DRIVER_RESET, MODE2_RESET, DRIVER_IF_VERSION) != (0x11, 2, 4) {
