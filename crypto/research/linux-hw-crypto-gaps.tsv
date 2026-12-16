@@ -5,7 +5,7 @@ A03	api	crypto/testmgr.c (CONFIG_CRYPTO_SELFTESTS_FULL)	differential fuzz agains
 A04	api	crypto/hmac.c	hmac() template	have	crypto/src/api/mod.rs lookup()	-	instantiated over the best registered hash
 A05	api	crypto/sig.c, include/crypto/sig.h	sig type	have	crypto/src/api/mod.rs SigImpl/SigTfm	phase0	ctx + explicit rnd for FIPS 204/205
 A06	api	crypto/kpp.c, include/crypto/kpp.h	kpp type	have	crypto/src/api/mod.rs KppImpl/KppTfm	phase0	raw secrets (no kpp_secret header packing)
-A07	api	crypto/akcipher.c, crypto/rsa.c	akcipher type + rsa	partial	crypto/src/api/mod.rs AkcipherImpl	wave2-akcipher	type only; generic rsa, pkcs1pad/rsassa-pkcs1/pss templates missing
+A07	api	crypto/akcipher.c, crypto/rsa.c	akcipher type + rsa	have	crypto/src/api/mod.rs AkcipherImpl; crypto/src/api/asym.rs; crypto/src/api/asym_tmpl.rs	wave2-akcipher	generic rsa registered; pkcs1pad(rsa) and pkcs1(rsa,<hash>) instantiated on lookup over the best rsa (re-instantiated when a better one registers, retired when it goes). Linux 7.3 has no PSS or OAEP template, so neither is registered; OAEP stays a library call (rsaes_oaep.rs)
 A08	api	crypto/rng.c, crypto/drbg.c	rng type + DRBG (stdrng)	partial	crypto/src/api/mod.rs RngImpl/RngTfm	wave2-rng	type and CAVS vector runner only; no DRBG registered
 A09	api	(none)	kem type	have	crypto/src/api/mod.rs KemImpl/KemTfm	phase0	NARF-only; ML-KEM and hybrids
 A10	api	crypto/proc.c	/proc/crypto	have	filesystem/src/procfs/aggregate.rs gen_crypto	phase0	was a fixed list; now the live registry
@@ -112,8 +112,8 @@ S02	generic	lib/crypto/blake2s.c, blake2b.c	BLAKE2s / BLAKE2b	missing	-	wave2-x8
 S03	generic	crypto/chacha.c	chacha20 / xchacha20 / xchacha12 skciphers	missing	crypto/src/chacha20.rs (library)	L2	
 S04	generic	crypto/adiantum.c, crypto/nhpoly1305.c	adiantum, nhpoly1305	missing	-	L2	
 S05	generic	crypto/crc32c.c, crypto/crc32.c	crc32c / crc32 shash	missing	lib/src/crc32c.rs (library)	L2	
-S06	generic	crypto/ecdh.c, crypto/ecdsa.c	P-384 / P-521 ECDH and ECDSA	missing	-	wave2-akcipher	P-256 registered in phase 0
-S07	generic	crypto/rsa.c, rsassa-pkcs1.c, rsa-pkcs1pad.c	rsa + padding templates	missing	crypto/src/rsaes_oaep.rs (OAEP only)	wave2-akcipher	
+S06	generic	crypto/ecdh.c, crypto/ecdsa.c	P-384 / P-521 ECDH and ECDSA	have	crypto/src/ecc/; crypto/src/api/asym.rs	wave2-akcipher	ecdsa-nist-p384/p521 (verify; RFC 6979 sign behind ecdsa-sign as P-256), ecdh-nist-p384; x962(...) and p1363(...) for p256/p384/p521. Linux 7.3 registers no ecdh-nist-p521, so neither does NARF. P-192 not done. ECDSA P-256 now takes any digest length (bits2int) as Linux does
+S07	generic	crypto/rsa.c, rsassa-pkcs1.c, rsa-pkcs1pad.c	rsa + padding templates	have	crypto/src/bignum.rs; crypto/src/rsa.rs; crypto/src/api/asym.rs; crypto/src/api/asym_tmpl.rs	wave2-akcipher	DER RSAPublicKey/RSAPrivateKey, Linux key sizes 512-4096, CRT + constant-time fixed-window Montgomery exponentiation, base blinding, fault check; rsaes_oaep.rs now on the shared bignum. FIPS-mode refusal of keys below 2048 bits not wired (pq::fips_mode is const false). DH/FFDHE (crypto/dh.c) not done
 S08	generic	crypto/authenc.c, authencesn.c	authenc(hmac(sha*),cbc(aes))	missing	-	wave3	IPsec
 S09	generic	crypto/seqiv.c, echainiv.c	IV generators	missing	-	wave3	IPsec
 S10	generic	crypto/{lz4,lzo,deflate,zstd}.c	compression (acomp)	out-of-scope	-	-	not crypto
