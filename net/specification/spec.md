@@ -2777,6 +2777,66 @@ bond down with no slaves (-EBUSY otherwise).
   `/proc/net/bonding/<dev>`, ARP monitoring, `fail_over_mac`, peer
   notifiers, 802.3ad/tlb/alb (remainder of #4060).
 
+### WireGuard devices (`wireguard`, Linux `drivers/net/wireguard`)
+
+`net::wireguard` is the WireGuard device and its generic-netlink family.
+The wire codec is clean-room from the whitepaper and wireguard.com.
+`noise`, `cookie`, `timers`, `device` and `netlink` follow the protocol
+documents and Linux `drivers/net/wireguard/` (Copyright (C) 2015-2019
+Jason A. Donenfeld, GPL-2.0) and are GPL-2.0-only derived works;
+`allowedips`, `replay`, `ratelimiter`, `addr` and `primitives` are NARF's
+own code with the driver's observable behaviour.
+
+- *Link kind* `wireguard` (`device::WG_LINK_OPS`, registered by
+  `link_ops::ensure_builtin`): `ip link add <name> type wireguard` creates
+  the device in the sender's namespace (`device::create(name, net_ns_id,
+  mtu, ifindex)`), default MTU 1420, `MIN_MTU`..`MAX_MTU` (68..65475)
+  else -EINVAL; no `IFLA_INFO_DATA`. The device is Ethernet-framed in
+  NARF (the stack has no `ARPHRD_NONE` path), so `ip link` shows
+  `link/ether` with a random local address; `arp_cache::lookup` /
+  `ipv6::ndp::neigh_lookup_in` answer its neighbours at once
+  (`device::noarp_ha`, Linux `IFF_NOARP`).
+- *Socket namespace* (`creating_net`): the namespace the device was
+  created in holds its UDP port, also after the device moves; `ndo_open`
+  binds the port there (0: random) and sends the persistent keepalives,
+  `ndo_stop` drops every session, handshake and staged packet. When that
+  namespace goes (`release_network_namespace` → `device::netns_pre_exit`)
+  a device still in it is unregistered and one elsewhere loses its socket
+  (open then fails -ENODEV). Outer datagrams enter through
+  `device::encap_rcv_v4` / `encap_rcv_v6`, called by `udp_sock::deliver_in`
+  and `ipv6_stack::handle_udp6` before the socket table (Linux
+  `encap_rcv`); a route back into a `wireguard` device is -ELOOP.
+  `fwmark` is stored and reported; NARF has no policy routing.
+- *Data path*: transmit routes by allowed IPs (no peer: tx error; no
+  endpoint: tx error), stages at most 128 packets per peer while a
+  handshake runs, pads to 16 under the MTU and encrypts with no device
+  lock held; receive decrypts in the UDP receive path, checks the replay
+  window after authentication, roams the endpoint, and delivers only a
+  packet whose source the peer's allowed IPs contain (else rx error).
+  Handshake messages go to one workqueue item (`system_unbound_wq`); a
+  backlog of 512 or one within the last second means "under load":
+  MAC2 / cookie replies and the per-source rate limiter (20/s, burst 5).
+- *Timers* (`timers::PeerTimers`): the whitepaper table — retransmit
+  after Rekey-Timeout + jitter, give up after 18 retries, keepalive after
+  Keepalive-Timeout, new handshake after Keepalive + Rekey-Timeout of
+  silence, zero keys after 3 × Reject-After-Time, persistent keepalive —
+  driven by one kernel timer per peer at its next deadline.
+- *Generic netlink*: family `wireguard`, version 1, id
+  `netlink::WG_GENL_ID` (0x1F, resolved by name), registered from
+  `netlink_generic::build_one`. `WG_CMD_GET_DEVICE` (dump,
+  `GENL_UNS_ADMIN_PERM`) and `WG_CMD_SET_DEVICE` (do,
+  `GENL_UNS_ADMIN_PERM`) with Linux's attribute set, policies and errnos:
+  exactly one of `WGDEVICE_A_IFINDEX` / `IFNAME` (-EBADR), -ENODEV,
+  -EOPNOTSUPP for another kind, -EPFNOSUPPORT for a protocol version other
+  than 1, listen port / fwmark needing `CAP_NET_ADMIN` over the socket
+  namespace (-EPERM), `WGDEVICE_F_REPLACE_PEERS`, `WGPEER_F_REMOVE_ME`,
+  `WGPEER_F_REPLACE_ALLOWEDIPS`, `WGPEER_F_UPDATE_ONLY`,
+  `WGALLOWEDIP_F_REMOVE_ME`. The dump puts one message per pass; a peer
+  list or one peer's allowed IPs that do not fit continue in the next
+  message (the peer's public key repeated), as `wg` expects;
+  `DumpSkb::tailroom()` gives a dumpit the space left. Request
+  attributes holding keys are zeroed after use.
+
 ### Receive pumps in softirq context (`napi`)
 
 A NIC queue's receive pump runs the way Linux runs NAPI from

@@ -61,6 +61,8 @@ pub fn release_network_namespace(net_ns_id: u64) {
     if net_ns_id == 0 {
         return;
     }
+    // `wg_netns_pre_exit`: devices whose socket lived here.
+    wireguard::device::netns_pre_exit(net_ns_id);
     tcp::core::remove_namespace(net_ns_id);
     udp_sock::remove_namespace(net_ns_id);
     raw_sock::remove_namespace(net_ns_id);

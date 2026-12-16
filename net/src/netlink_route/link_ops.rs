@@ -98,6 +98,7 @@ fn ensure_builtin() {
     let _ = rtnl_link_register(&crate::bonding::BOND_LINK_OPS);
     let _ = rtnl_link_register(&crate::macsec::dev::MACSEC_LINK_OPS);
     let _ = rtnl_link_register(&crate::vlan::VLAN_LINK_OPS);
+    let _ = rtnl_link_register(&crate::wireguard::device::WG_LINK_OPS);
 }
 
 /// `rtnl_link_ops_get(kind)`.

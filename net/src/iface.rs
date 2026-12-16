@@ -1987,6 +1987,13 @@ pub fn dev_sw_netstats_tx_add(name: &str, packets: u64, len: usize) {
     });
 }
 
+/// `DEV_STATS_ADD(dev, tx_errors, n)`.
+pub fn note_tx_errors(name: &str, n: u64) {
+    with_stats_mut(name, |stats| {
+        stats.tx_errs = stats.tx_errs.saturating_add(n);
+    });
+}
+
 /// `DEV_STATS_ADD(dev, tx_dropped, n)`.
 pub fn note_tx_dropped(name: &str, n: u64) {
     with_stats_mut(name, |stats| {
