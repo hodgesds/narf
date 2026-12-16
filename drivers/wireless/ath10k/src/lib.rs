@@ -55,7 +55,7 @@ narf_driver! {
         author: "narf",
         description: "Qualcomm Atheros ath10k PCIe Wi-Fi",
         target_domain: "net",
-        required_caps: "BusDevice:Write,NetIface:Write,DmaBuffer:Write,Firmware:Read",
+        required_caps: "BusDevice:Write,NetIface:Write,DmaBuffer:Write,Firmware:Read,Rng:Read",
     },
     register: do_register,
 }

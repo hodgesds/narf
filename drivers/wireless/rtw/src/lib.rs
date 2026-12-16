@@ -65,7 +65,7 @@ narf_driver! {
         author: "narf",
         description: "Realtek RTW88/RTW89 PCIe Wi-Fi + RTL8821CU/8822BU USB",
         target_domain: "net",
-        required_caps: "BusDevice:Write,NetIface:Write,Firmware:Read",
+        required_caps: "BusDevice:Write,NetIface:Write,Firmware:Read,Rng:Read",
     },
     register: do_register,
 }

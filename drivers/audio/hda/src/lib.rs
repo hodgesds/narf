@@ -51,6 +51,7 @@ narf_driver! {
         author: "narf",
         description: "HD Audio controller",
         target_domain: "scratch",
+        required_caps: "BusDevice:Write",
     },
     register: do_register,
 }

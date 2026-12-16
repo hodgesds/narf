@@ -54,9 +54,21 @@ Linux's `EXPORT_SYMBOL` family has one bit of authorization
 (`GPL` / non-GPL). NARF gives each exported symbol an optional
 `required_cap`. When the relocator resolves an undefined reference
 to a cap-gated export, it checks the module's manifest for a
-matching `required_caps=` entry; if absent, load fails with
-`-EINVAL` and a diagnostic identifying both the symbol and the
-missing cap.
+matching `required_caps=` entry — kind *and* a right satisfying the
+export's required right under the capabilities subset lattice
+(`Read` ⊂ `Write`/`Invoke`/`Grant`, so `X:Read` never resolves a
+write export); if absent, load fails with `-EINVAL` and a diagnostic
+identifying both the symbol and the missing cap. The only ungated
+exports are the reviewed ambient set (`AMBIENT_EXPORTS` in
+`kabi.rs`: clock/CPU reads, own module parameters, console, heap
+pair), pinned by a smoke so a new ungated export is a deliberate
+decision. Registration exports (`narf_register_*_driver`) are
+cap-gated like the datapath and refuse owner-0 attribution, which
+unload would never sweep. A module-owned export may not shadow an
+existing kernel/other-module export, and a relocation against an
+imported symbol accepts only the canonical addend for its type
+(`-4` x86_64 PC-relative, else `0`) — `export + offset` is not a
+reference the gate authorised (#4018).
 
 This pushes cap enforcement to *link time* instead of first call.
 A buggy out-of-tree driver can't accidentally invoke a privileged
@@ -77,7 +89,8 @@ The newest cap-gated family is `PlatformDriver` (`CapKind::PlatformDriver`,
 `narf_acpi_register_notify_handler` / `narf_acpi_unregister_notify_handler`,
 `narf_led_register` / `narf_led_unregister`,
 `narf_led_register_trigger` / `narf_led_unregister_trigger`, plus
-`narf_led_audio_mic_muted` (the one export in the family with no cap —
+`narf_led_audio_mic_muted` (cap-gated `PlatformDriver:Read` since
+#4018 —
 it only reads a core atomic). AML values cross as flat 32-byte quads,
 not a shared `repr(C)` struct: the in-tree rule (see the USB export's
 comment in `kabi.rs`) is flat C arguments, one per value field, so the

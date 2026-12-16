@@ -1178,6 +1178,119 @@ fn smoke_cap_typed_export_blocks_missing_cap() -> TestResult {
 }
 kernel_test_in!("modules/symbols", smoke_cap_typed_export_blocks_missing_cap);
 
+/// #4018 item 5: the manifest *right* is enforced, not just the kind.
+/// `BlockDevice:Read` must not resolve a write export; `Write` resolves
+/// both write and read exports (Read \u{2282} Write in the lattice).
+fn smoke_cap_right_is_enforced() -> TestResult {
+    crate::symbols::__reset_for_test();
+    crate::symbols::export_with_cap_right(
+        "block_write_right",
+        0x1234usize,
+        0x9999,
+        CapKind::BlockDevice,
+        0b0_0010, // Write
+    );
+    crate::symbols::export_with_cap_right(
+        "block_read_right",
+        0x5678usize,
+        0x8888,
+        CapKind::BlockDevice,
+        0b0_0001, // Read
+    );
+    let manifest = |right: u32| Manifest {
+        required_caps: alloc::vec![crate::manifest::RequiredCap {
+            kind: CapKind::BlockDevice,
+            right,
+        }],
+        ..Default::default()
+    };
+    if crate::symbols::resolve("block_write_right", None, &manifest(0b0_0001)).is_ok() {
+        return TestResult::Fail("Read manifest resolved a Write export");
+    }
+    if crate::symbols::resolve("block_write_right", None, &manifest(0b0_0010)).is_err() {
+        return TestResult::Fail("Write manifest did not resolve a Write export");
+    }
+    if crate::symbols::resolve("block_read_right", None, &manifest(0b0_0010)).is_err() {
+        return TestResult::Fail("Write manifest did not resolve a Read export");
+    }
+    if crate::symbols::resolve("block_read_right", None, &manifest(0b0_0001)).is_err() {
+        return TestResult::Fail("Read manifest did not resolve a Read export");
+    }
+    TestResult::Pass
+}
+kernel_test_in!("modules/symbols", smoke_cap_right_is_enforced);
+
+/// #4018 item 7: a module-owned registration may not shadow an existing
+/// kernel (or other-module) export; same-owner re-registration is fine.
+fn smoke_export_shadowing_refused() -> TestResult {
+    crate::symbols::__reset_for_test();
+    let kernel_name = crate::kabi::NAMES[0];
+    let before = crate::symbols::resolve(kernel_name, None, &Manifest::default());
+    let module = crate::symbols::alloc_module_id();
+    let shadowed = crate::symbols::register_export_owned_by(
+        module,
+        crate::symbols::KernelExport {
+            name: kernel_name,
+            addr: 0xDEAD,
+            crc: 0,
+            required_cap: None,
+            owner: module,
+        },
+    );
+    if shadowed {
+        return TestResult::Fail("module shadowed a kernel export");
+    }
+    let after = crate::symbols::resolve(kernel_name, None, &Manifest::default());
+    match (before, after) {
+        (Ok(a), Ok(b)) if a.addr == b.addr && b.owner == crate::symbols::KERNEL_MODULE_ID => {}
+        _ => return TestResult::Fail("kernel export changed under a shadow attempt"),
+    }
+    // Same owner replacing its own entry still works.
+    let own = crate::symbols::KernelExport {
+        name: "narf_smoke_shadow_own",
+        addr: 0x1000,
+        crc: 1,
+        required_cap: None,
+        owner: module,
+    };
+    if !crate::symbols::register_export_owned_by(module, own)
+        || !crate::symbols::register_export_owned_by(
+            module,
+            crate::symbols::KernelExport {
+                addr: 0x2000,
+                ..own
+            },
+        )
+    {
+        return TestResult::Fail("same-owner re-registration refused");
+    }
+    crate::symbols::unregister_exports_of(module);
+    TestResult::Pass
+}
+kernel_test_in!("modules/symbols", smoke_export_shadowing_refused);
+
+/// #4018 ambient census: every KABI export either resolves only with a
+/// manifest cap or is on the reviewed AMBIENT_EXPORTS allowlist. A new
+/// ungated export fails here until it is gated or allowlisted.
+fn smoke_kabi_ambient_exports_are_pinned() -> TestResult {
+    crate::symbols::__reset_for_test();
+    let empty = Manifest::default();
+    for name in crate::kabi::NAMES {
+        let ambient = crate::kabi::AMBIENT_EXPORTS.contains(name);
+        match crate::symbols::resolve(name, None, &empty) {
+            Ok(_) if !ambient => {
+                return TestResult::Fail("ungated KABI export not on the ambient allowlist");
+            }
+            Err(crate::symbols::ResolveError::CapMissing(_)) if ambient => {
+                return TestResult::Fail("allowlisted ambient export is cap-gated");
+            }
+            _ => {}
+        }
+    }
+    TestResult::Pass
+}
+kernel_test_in!("modules/kabi", smoke_kabi_ambient_exports_are_pinned);
+
 fn smoke_domain_placement_resolves_text_domain() -> TestResult {
     crate::domain::__reset_for_test();
     crate::domain::install_standard_domains();
@@ -1980,6 +2093,42 @@ kernel_test_in!(
     "modules/deps",
     smoke_kernel_owned_symbols_create_no_dependency
 );
+
+/// #4018 item 3: a relocation against an imported export with a
+/// non-canonical addend (`export + 0x1000`) must not load — the addend
+/// would move the address off the symbol the cap/CRC gate authorised.
+fn smoke_imported_addend_escape_rejected() -> TestResult {
+    crate::registry::__reset_for_test();
+    crate::symbols::__reset_for_test();
+    crate::domain::__reset_for_test();
+    crate::domain::install_standard_domains();
+    let abi = crate::symbols::kernel_abi();
+    let name = crate::kabi::NAMES[0];
+    let crc = match crate::symbols::resolve(name, None, &Manifest::default()) {
+        Ok(r) => r.crc,
+        Err(_) => return TestResult::Fail("could not read the kernel export CRC"),
+    };
+    let bytes = ElfBuilder::new_native()
+        .modinfo(&modinfo_text("addend-escape", abi))
+        .text(&[0u8; 16])
+        .local_sym("narf_module_init", 0, (1 << 4) | 2, 5)
+        .undef_sym(name, 1u8 << 4)
+        .version_entry(name, crc)
+        .add_rela(5, 8, 2, ABS64_RELOC, 0x1000)
+        .build();
+    match crate::loader::load_image(&bytes) {
+        Err(crate::loader::LoadError::Relocator(crate::relocator::RelocatorError::BadAddend(
+            symbol,
+        ))) if symbol == name => TestResult::Pass,
+        Ok(m) => {
+            // SAFETY: never registered or initialised.
+            unsafe { crate::loader::release_image(&m) };
+            TestResult::Fail("addend escape loaded")
+        }
+        Err(_) => TestResult::Fail("addend escape rejected for the wrong reason"),
+    }
+}
+kernel_test_in!("modules/deps", smoke_imported_addend_escape_rejected);
 
 /// `insert_unique` must be the only way in, and must refuse a duplicate name.
 fn smoke_registry_insert_unique_refuses_duplicate() -> TestResult {
