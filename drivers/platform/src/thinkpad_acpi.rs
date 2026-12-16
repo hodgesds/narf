@@ -5,7 +5,10 @@
 //!
 //! Implements the Lenovo ThinkPad-specific ACPI surface:
 //!   - HKEY hotkey decode (Fn+F1–F12, volume, brightness, mute, mic-mute,
-//!     wireless toggle, tablet mode for Yoga/X1 Fold families)
+//!     wireless toggle, tablet mode for Yoga/X1 Fold families) lives in
+//!     the dual-build leaf `drivers/platform/thinkpad_hkey` (tracker
+//!     #3944 lane E); this file delegates its HKEY half there and
+//!     re-exports the decode surface.
 //!   - LED control lives in the dual-build driver crate
 //!     `drivers/platform/thinkpad_led` (tracker #2448): keyboard
 //!     backlight, mute/micmute LEDs, and the Linux-safe generic LEDs
@@ -60,28 +63,20 @@ extern crate alloc;
 
 use core::sync::atomic::{AtomicU32, Ordering};
 
-use narf_input::{push_key, KeyCode};
+use narf_input::KeyCode;
 
-// ── HKEY notify-value ranges ───────────────────────────────────────────
+// ── HKEY notify-value ranges (dual-build leaf) ────────────────────────
+//
+// The decode, keymap, notify dispatch and ACPI subscription live
+// in `narf-drivers-platform-thinkpad-hkey` (tracker #3944 lane
+// E), shared between the builtin build and the loadable `.ko`
+// over the input-report KABI. The names below are re-exported so
+// existing facade consumers keep their paths.
 
-/// Hotkey range: 0x1001 to 0x10FF — Fn + function key combos.
-/// Reference: `thinkpad_acpi.c::TP_ACPI_HOTKEYSCAN_FNF1` etc.
-pub const HKEY_FN_RANGE_LO: u32 = 0x1001;
-pub const HKEY_FN_RANGE_HI: u32 = 0x10FF;
-
-/// Dock connect/disconnect notify values.
-/// Reference: `thinkpad_acpi.c` dock probe notify filter (line ~7100).
-pub const HKEY_DOCK_IN: u32 = 0x4010;
-pub const HKEY_DOCK_OUT: u32 = 0x4011;
-
-/// Tablet-mode (Yoga) enter/exit.
-/// Reference: `thinkpad_acpi.c::TP_ACPI_WGSV_GET_TABLET_SW` (line ~6010).
-pub const HKEY_TABLET_ENTER: u32 = 0x6020;
-pub const HKEY_TABLET_EXIT: u32 = 0x6021;
-
-/// Mic-mute LED sync notification.
-/// Reference: `thinkpad_acpi.c` notify 0x60C0 micmute-led handler.
-pub const HKEY_MIC_MUTE_LED: u32 = 0x60C0;
+pub use narf_drivers_platform_thinkpad_hkey::defs::{
+    decode_hkey_event, HkeyEvent, HKEY_DOCK_IN, HKEY_DOCK_OUT, HKEY_FN_RANGE_HI, HKEY_FN_RANGE_LO,
+    HKEY_MIC_MUTE_LED, HKEY_TABLET_ENTER, HKEY_TABLET_EXIT,
+};
 
 // ── Fan control ────────────────────────────────────────────────────────
 
@@ -136,139 +131,39 @@ pub fn set_fan_level(level: FanLevel) {
     let _ = narf_aml::oregion::write_field(r"\_SB.PCI0.LPC0.EC0.HFSP", lvl);
 }
 
-// ── HKEY hotkey decoder ────────────────────────────────────────────────
-
-/// Decoded ThinkPad HKEY hotkey event.
-///
-/// Reference: `thinkpad_acpi.c::tp_acpi_hkey_event` enum + keymap tables.
-#[derive(Copy, Clone, Debug, PartialEq, Eq)]
-pub enum HkeyEvent {
-    /// Fn+key hotkey. `code` is the raw HKEY notify value.
-    FnKey { code: u32 },
-    /// Dock connected.
-    DockIn,
-    /// Dock disconnected.
-    DockOut,
-    /// Entered tablet mode.
-    TabletEnter,
-    /// Exited tablet mode (laptop mode).
-    TabletExit,
-    /// Mic-mute LED synchronisation.
-    MicMuteLed,
-    /// Unknown / unhandled notify value.
-    Unknown { value: u32 },
-}
-
-/// Decode a raw HKEY notify value into a `HkeyEvent`.
-///
-/// Reference: `thinkpad_acpi.c::hotkey_notify_hotkey()` — the notify
-/// handler dispatches on the integer value received from the HKEY ACPI
-/// notify.
-pub fn decode_hkey_event(value: u32) -> HkeyEvent {
-    match value {
-        HKEY_DOCK_IN => HkeyEvent::DockIn,
-        HKEY_DOCK_OUT => HkeyEvent::DockOut,
-        HKEY_TABLET_ENTER => HkeyEvent::TabletEnter,
-        HKEY_TABLET_EXIT => HkeyEvent::TabletExit,
-        HKEY_MIC_MUTE_LED => HkeyEvent::MicMuteLed,
-        v if (HKEY_FN_RANGE_LO..=HKEY_FN_RANGE_HI).contains(&v) => HkeyEvent::FnKey { code: v },
-        other => HkeyEvent::Unknown { value: other },
-    }
-}
+// ── HKEY hotkey decoder (dual-build leaf) ─────────────────────────────
 
 /// Map a ThinkPad HKEY Fn-key notify value to a `KeyCode`.
 ///
 /// Reference: `thinkpad_acpi.c` `hotkey_map` — `tp_acpi_hkey_event`
-/// sparse keymap (line ~1370–1450).
-///
-/// | HKEY  | Key meaning          | Linux KEY_*           |
-/// |-------|----------------------|-----------------------|
-/// | 0x1004 | Brightness Up       | KEY_BRIGHTNESSUP (225)|
-/// | 0x1005 | Brightness Down     | KEY_BRIGHTNESSDOWN    |
-/// | 0x1011 | Volume Up           | KEY_VOLUMEUP          |
-/// | 0x1012 | Volume Down         | KEY_VOLUMEDOWN        |
-/// | 0x1013 | Mute                | KEY_MUTE              |
-/// | 0x100B | Mic-Mute            | KEY_MICMUTE (synonyms KEY_F20) |
-/// | 0x1014 | ThinkVantage        | KEY_VENDOR            |
-/// | 0x1015 | Fn+F5 wireless      | KEY_WLAN              |
-/// | 0x1009 | Fn+F9               | KEY_CONFIG            |
-/// | 0x101B | Keyboard backlight  | KEY_KBDILLUMTOGGLE    |
+/// sparse keymap (line ~1370–1450). The table itself lives in the
+/// leaf (`defs::key_code`, evdev codes); this wrapper keeps the
+/// facade's `KeyCode` surface.
 pub fn hkey_to_keycode(hkey: u32) -> Option<KeyCode> {
-    match hkey {
-        0x1004 => Some(KeyCode::BrightnessUp),
-        0x1005 => Some(KeyCode::BrightnessDown),
-        0x1011 => Some(KeyCode::VolumeUp),
-        0x1012 => Some(KeyCode::VolumeDown),
-        0x1013 => Some(KeyCode::Mute),
-        0x100B => Some(KeyCode::MicMute), // KEY_MICMUTE — distinct
-        // from speaker mute (was conflated with KeyCode::Mute).
-        0x1015 => Some(KeyCode::WLan),
-        0x101B => Some(KeyCode::KbdIlluminationToggle),
-        0x1016 => Some(KeyCode::KbdIlluminationDown),
-        0x1017 => Some(KeyCode::KbdIlluminationUp),
-        _ => None,
-    }
+    narf_drivers_platform_thinkpad_hkey::defs::key_code(hkey).map(KeyCode::from_evdev)
 }
 
-// ── Statistics ─────────────────────────────────────────────────────────
-
-static HOTKEY_COUNT: AtomicU32 = AtomicU32::new(0);
-static DOCK_IN_COUNT: AtomicU32 = AtomicU32::new(0);
-
-/// Number of HKEY hotkey events dispatched since init.
+/// Number of HKEY Fn-key events dispatched since init.
 pub fn hotkey_count() -> u32 {
-    HOTKEY_COUNT.load(Ordering::Relaxed)
+    narf_drivers_platform_thinkpad_hkey::builtin::hotkey_count()
 }
 
 /// Number of dock-connected events dispatched since init.
 pub fn dock_in_count() -> u32 {
-    DOCK_IN_COUNT.load(Ordering::Relaxed)
+    narf_drivers_platform_thinkpad_hkey::builtin::dock_in_count()
 }
-
-// ── ACPI notify handler ────────────────────────────────────────────────
 
 /// Process a raw HKEY ACPI notify value.
 ///
 /// Called by the ACPI notify dispatcher when any notify arrives on the
 /// HKEY device (`LEN0268` / `IBM0068`). Decodes the value, bumps stats,
-/// and pushes a key event into `narf_input` when appropriate.
+/// and pushes a key event into `narf_input` when appropriate — all in
+/// the leaf's shared notify logic.
 ///
 /// Reference: `thinkpad_acpi.c::hotkey_inputdev_send_key()` + the
 /// switch statement in the notify handler.
 pub fn handle_hkey_notify(value: u32) {
-    handle_hkey_notify_aml("", value as u64);
-}
-
-/// AML notify dispatcher trampoline — signature matches `NotifyHandler`.
-fn handle_hkey_notify_aml(_target: &str, value: u64) {
-    let value = value as u32;
-    let ev = decode_hkey_event(value);
-    match ev {
-        HkeyEvent::FnKey { code } => {
-            HOTKEY_COUNT.fetch_add(1, Ordering::Relaxed);
-            if let Some(kc) = hkey_to_keycode(code) {
-                let _ = push_key(kc, true);
-                let _ = push_key(kc, false);
-            }
-        }
-        HkeyEvent::DockIn => {
-            DOCK_IN_COUNT.fetch_add(1, Ordering::Relaxed);
-        }
-        HkeyEvent::DockOut => {}
-        HkeyEvent::TabletEnter | HkeyEvent::TabletExit => {
-            // Route to platform event bus in Wave 16.
-        }
-        HkeyEvent::MicMuteLed => {
-            // 0x60C0: firmware says the mic-mute LED may be out of
-            // sync — re-assert the last state the LED driver wrote.
-            // The audio mic-mute feed (lane 4) replaces this cache
-            // read when it lands; do not invent a feed here.
-            let _ = narf_drivers_platform_thinkpad_led::builtin::set_micmute(
-                narf_drivers_platform_thinkpad_led::builtin::micmute_state(),
-            );
-        }
-        HkeyEvent::Unknown { .. } => {}
-    }
+    narf_drivers_platform_thinkpad_hkey::builtin::handle_notify(value);
 }
 
 // ── Init ───────────────────────────────────────────────────────────────
@@ -286,10 +181,16 @@ fn handle_hkey_notify_aml(_target: &str, value: u64) {
 /// Reference: `thinkpad_acpi.c::tpacpi_acpi_driver_init()` — installs
 /// the notify handler for each HKEY HID variant.
 pub fn init() {
+    // Hotkey subscription through the dual-build leaf, unless the
+    // `thinkpad-hkey-module-only` feature leaves the HKEY notifies
+    // to the loadable module (tracker #3944; the config `"m"` row
+    // sequences after draft #3965). The battery/fan surface below
+    // stays builtin either way.
+    #[cfg(not(feature = "thinkpad-hkey-module-only"))]
+    narf_drivers_platform_thinkpad_hkey::builtin::register();
     let mut hkey = None;
     for hid in &["LEN0268", "IBM0068", "LEN0018"] {
         for dev in narf_aml::find_all_devices_by_hid(hid) {
-            narf_aml::sync::register_notify_handler(&dev.path, handle_hkey_notify_aml);
             hkey.get_or_insert(dev.path);
         }
     }
@@ -308,7 +209,6 @@ pub fn init() {
 /// Reset all ThinkPad driver state for unit tests.
 #[doc(hidden)]
 pub fn __test_reset() {
-    HOTKEY_COUNT.store(0, Ordering::Relaxed);
-    DOCK_IN_COUNT.store(0, Ordering::Relaxed);
+    narf_drivers_platform_thinkpad_hkey::builtin::__test_reset();
     FAN_LEVEL.store(0, Ordering::Relaxed);
 }
