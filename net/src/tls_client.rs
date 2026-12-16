@@ -22,8 +22,13 @@
 //! implementation the API selects runs, CPU instructions or an offload
 //! engine (any implementation, as Linux's software TLS path takes),
 //! each request run to completion in place: the client runs in task
-//! context with no lock held. Key exchange is X25519 only; the
-//! signature schemes offered are `rsa_pkcs1_sha256`,
+//! context with no lock held. Key exchange is the `X25519MLKEM768`
+//! post-quantum hybrid (0x11ec, preferred) or X25519: the default
+//! ClientHello sends a share for both, so a server without the hybrid
+//! still completes in one round trip, and a HelloRetryRequest may
+//! select either. The hybrid is the crypto API's `x25519-mlkem768` KEM
+//! and is not offered when that is not registered. The signature
+//! schemes offered are `rsa_pkcs1_sha256`,
 //! `ecdsa_secp256r1_sha256`, `ecdsa_secp384r1_sha384` (when an
 //! `ecdsa-nist-p384` implementation is registered),
 //! `rsa_pss_rsae_sha256` and `ed25519`.
@@ -46,6 +51,9 @@
 //! - RFC 8448 §3 — the full-handshake trace the fixture reproduces
 //!   byte-exactly (see `tls_client_tests.rs`).
 //! - RFC 7748 §5 — X25519.
+//! - draft-ietf-tls-ecdhe-mlkem-05 §4 — X25519MLKEM768 share and
+//!   shared-secret layout (ML-KEM part first).
+//!   <https://datatracker.ietf.org/doc/draft-ietf-tls-ecdhe-mlkem/05/>
 //!
 //! Remainders (not implemented, fail closed where a peer offers them):
 //! - PSK / session resumption / 0-RTT / early data: the client offers
@@ -70,16 +78,18 @@ use crate::tls::{
     CONTENT_TYPE_CHANGE_CIPHER_SPEC, CONTENT_TYPE_HANDSHAKE, EXT_COOKIE, EXT_EARLY_DATA,
     EXT_KEY_SHARE, EXT_PSK_KEY_EXCHANGE_MODES, EXT_RECORD_SIZE_LIMIT, EXT_RENEGOTIATION_INFO,
     EXT_SERVER_NAME, EXT_SESSION_TICKET, EXT_SIGNATURE_ALGORITHMS, EXT_SUPPORTED_GROUPS,
-    EXT_SUPPORTED_VERSIONS, GROUP_X25519, HRR_RANDOM, HS_CERTIFICATE, HS_CERTIFICATE_REQUEST,
-    HS_CERTIFICATE_VERIFY, HS_ENCRYPTED_EXTENSIONS, HS_FINISHED, HS_KEY_UPDATE, HS_MESSAGE_HASH,
-    HS_NEW_SESSION_TICKET, HS_SERVER_HELLO, MAX_PLAINTEXT_LEN, SIG_ECDSA_SECP256R1_SHA256,
-    SIG_ED25519, SIG_RSA_PKCS1_SHA256, SIG_RSA_PSS_RSAE_SHA256, TLS_VERSION_TLS_1_0,
-    TLS_VERSION_TLS_1_2, TLS_VERSION_TLS_1_3,
+    EXT_SUPPORTED_VERSIONS, GROUP_X25519, GROUP_X25519_MLKEM768, HRR_RANDOM, HS_CERTIFICATE,
+    HS_CERTIFICATE_REQUEST, HS_CERTIFICATE_VERIFY, HS_ENCRYPTED_EXTENSIONS, HS_FINISHED,
+    HS_KEY_UPDATE, HS_MESSAGE_HASH, HS_NEW_SESSION_TICKET, HS_SERVER_HELLO, MAX_PLAINTEXT_LEN,
+    SIG_ECDSA_SECP256R1_SHA256, SIG_ED25519, SIG_RSA_PKCS1_SHA256, SIG_RSA_PSS_RSAE_SHA256,
+    TLS_VERSION_TLS_1_0, TLS_VERSION_TLS_1_2, TLS_VERSION_TLS_1_3,
 };
 use crate::tls::{CIPHER_TLS_AES_256_GCM_SHA384, SIG_ECDSA_SECP384R1_SHA384};
 use crate::tls_crypto::{self as tc, Curve, PubKey, Secret, SigError, SuiteHash};
 use crate::tls_x25519::{x25519, x25519_public};
 use crate::tls_x509::{parse_certificate, Certificate, RootStore, Spki, X509Error};
+use narf_crypto::api::{alloc_kem, KemTfm};
+use zeroize::Zeroizing;
 
 // ─── Errors ─────────────────────────────────────────────────────────────────
 
@@ -335,14 +345,30 @@ pub struct ClientConfig<'a> {
     /// Injected client random (fixtures). `None` → entropy.
     pub client_random: Option<[u8; 32]>,
     /// Injected ephemeral X25519 private key (fixtures). `None` →
-    /// entropy.
+    /// entropy. Used for the first X25519 share the client generates
+    /// (ClientHello, or the retry when a HelloRetryRequest selects
+    /// X25519); any later share draws entropy.
     pub ephemeral_private: Option<[u8; 32]>,
+    /// Injected X25519MLKEM768 key-generation seed (fixtures): ML-KEM-768
+    /// `d ‖ z` (64 bytes) ‖ X25519 secret (32). `None` → entropy. Used
+    /// like `ephemeral_private`: first hybrid share only.
+    pub ephemeral_hybrid_seed: Option<[u8; 96]>,
     /// Ciphersuites offered, in preference order. Default: the three
     /// implemented suites, AES-128-GCM first. A ServerHello selecting a
     /// suite not offered here is refused.
     pub offered_suites: &'a [u16],
-    /// Named groups offered for key_share. Default: X25519 only.
+    /// Named groups offered in `supported_groups`, in preference
+    /// order. Default: X25519MLKEM768, then X25519. Unimplemented groups
+    /// may be listed (the RFC 8448 fixture does) but never get a key
+    /// share; X25519MLKEM768 is left out when no `x25519-mlkem768` KEM
+    /// is registered with the crypto API.
     pub offered_groups: &'a [u16],
+    /// Groups that get a `key_share` entry in the first ClientHello,
+    /// taken from `offered_groups` in its order. Default: both
+    /// implemented groups, so a server without the hybrid still
+    /// completes in one round trip. An offered group with no share can
+    /// still be chosen by a HelloRetryRequest.
+    pub key_share_groups: &'a [u16],
     /// Signature schemes offered. Default: every scheme of
     /// [`crate::tls_crypto::TLS_SCHEMES`] the crypto API can check
     /// (`ecdsa_secp384r1_sha384` only with an `ecdsa-nist-p384`
@@ -373,12 +399,14 @@ impl<'a> ClientConfig<'a> {
             now_unix,
             client_random: None,
             ephemeral_private: None,
+            ephemeral_hybrid_seed: None,
             offered_suites: &[
                 CIPHER_TLS_AES_128_GCM_SHA256,
                 CIPHER_TLS_AES_256_GCM_SHA384,
                 CIPHER_TLS_CHACHA20_POLY1305_SHA256,
             ],
-            offered_groups: &[GROUP_X25519],
+            offered_groups: &[GROUP_X25519_MLKEM768, GROUP_X25519],
+            key_share_groups: &[GROUP_X25519_MLKEM768, GROUP_X25519],
             offered_sig_algs: if tc::curve_available(Curve::P384) {
                 &[
                     SIG_RSA_PKCS1_SHA256,
@@ -399,6 +427,67 @@ impl<'a> ClientConfig<'a> {
             record_size_limit: None,
             offer_renegotiation_info: false,
             offer_session_ticket: false,
+        }
+    }
+}
+
+// ─── Key shares (RFC 8446 §4.2.8; draft-ietf-tls-ecdhe-mlkem-05 §4) ────────
+
+/// The crypto-API KEM behind `X25519MLKEM768`. Its objects use the TLS
+/// layout (ML-KEM part first): 96-byte seed `d ‖ z ‖ X25519 secret`,
+/// encapsulation key = client share, ciphertext = server share, 64-byte
+/// shared secret `ss_M ‖ ss_X`.
+const HYBRID_KEM: &str = "x25519-mlkem768";
+/// X25519MLKEM768 key-generation seed length.
+const HYBRID_SEED_LEN: usize = 64 + 32;
+/// X25519MLKEM768 client share: ML-KEM-768 ek ‖ X25519 public key.
+const HYBRID_CLIENT_SHARE_LEN: usize = 1184 + 32;
+/// X25519MLKEM768 server share: ML-KEM-768 ciphertext ‖ X25519 public key.
+const HYBRID_SERVER_SHARE_LEN: usize = 1088 + 32;
+
+/// Groups this client can complete a key exchange for.
+fn is_implemented_group(group: u16) -> bool {
+    matches!(group, GROUP_X25519 | GROUP_X25519_MLKEM768)
+}
+
+/// The private half of one `key_share` entry the client sent.
+enum SharePrivate {
+    /// X25519 ephemeral secret.
+    X25519(Zeroizing<[u8; 32]>),
+    /// X25519MLKEM768: the KEM transform holds the decapsulation key
+    /// and zeroizes it when dropped.
+    Hybrid(KemTfm),
+}
+
+/// One `key_share` entry the client sent.
+struct KeyShare {
+    group: u16,
+    public: Vec<u8>,
+    private: SharePrivate,
+}
+
+impl KeyShare {
+    /// The key-exchange output for the server's share: the 32-byte
+    /// X25519 result, or for X25519MLKEM768 the 64-byte `ss_M ‖ ss_X`
+    /// (draft-ietf-tls-ecdhe-mlkem-05 §4.3). A share of the wrong
+    /// length is `illegal_parameter` (§4.3, RFC 8446 §4.2.8.2); a failed
+    /// decapsulation or an all-zero X25519 result fails the exchange.
+    fn shared_secret(&self, server_share: &[u8]) -> Result<Zeroizing<Vec<u8>>, TlsError> {
+        match &self.private {
+            SharePrivate::X25519(secret) => {
+                let server_pub: &[u8; 32] =
+                    server_share.try_into().map_err(|_| TlsError::BadKeyShare)?;
+                let ss =
+                    Zeroizing::new(x25519(secret, server_pub).ok_or(TlsError::KeyExchangeFailed)?);
+                Ok(Zeroizing::new(ss.to_vec()))
+            }
+            SharePrivate::Hybrid(kem) => {
+                if server_share.len() != HYBRID_SERVER_SHARE_LEN {
+                    return Err(TlsError::BadKeyShare);
+                }
+                kem.decaps(server_share)
+                    .map_err(|_| TlsError::KeyExchangeFailed)
+            }
         }
     }
 }
@@ -612,31 +701,33 @@ fn split_inner_plaintext(plaintext: &[u8]) -> Option<(&[u8], u8)> {
 /// `ClientConfig` fields below. The difference is deliberate and
 /// documented: the production hello advertises only implemented
 /// features, so a real server can never negotiate something this
-/// client cannot do.
+/// client cannot do. This entry point builds the single-X25519-share
+/// hello the RFC 8448 fixture checks; the handshake itself builds from
+/// its key shares ([`TlsClient`]).
+#[cfg(any(test, feature = "kernel-test"))]
 pub(crate) fn build_client_hello(
     config: &ClientConfig,
     random: &[u8; 32],
     key_share_pub: &[u8; 32],
 ) -> Vec<u8> {
-    build_client_hello_inner(config, random, key_share_pub, None)
+    build_client_hello_inner(
+        config,
+        config.offered_groups,
+        random,
+        &[(GROUP_X25519, &key_share_pub[..])],
+        None,
+    )
 }
 
-/// A ClientHello answering a HelloRetryRequest: identical to
-/// [`build_client_hello`] but with the server's cookie as the FIRST
-/// extension (RFC 8446 §4.2.2).
-pub(crate) fn build_client_hello_with_cookie(
-    config: &ClientConfig,
-    random: &[u8; 32],
-    key_share_pub: &[u8; 32],
-    cookie: Option<&[u8]>,
-) -> Vec<u8> {
-    build_client_hello_inner(config, random, key_share_pub, cookie)
-}
-
+/// Build a ClientHello offering `groups` in `supported_groups` with one
+/// `key_share` entry per `(group, public share)` in `shares`. A hello
+/// answering a HelloRetryRequest carries the server's cookie as the
+/// FIRST extension (RFC 8446 §4.2.2).
 fn build_client_hello_inner(
     config: &ClientConfig,
+    groups: &[u16],
     random: &[u8; 32],
-    key_share_pub: &[u8; 32],
+    shares: &[(u16, &[u8])],
     cookie: Option<&[u8]>,
 ) -> Vec<u8> {
     let mut body = Vec::with_capacity(256);
@@ -683,9 +774,9 @@ fn build_client_hello_inner(
     }
     // supported_groups.
     {
-        let mut v = Vec::with_capacity(2 + config.offered_groups.len() * 2);
-        v.extend_from_slice(&((config.offered_groups.len() * 2) as u16).to_be_bytes());
-        for g in config.offered_groups {
+        let mut v = Vec::with_capacity(2 + groups.len() * 2);
+        v.extend_from_slice(&((groups.len() * 2) as u16).to_be_bytes());
+        for g in groups {
             v.extend_from_slice(&g.to_be_bytes());
         }
         push_ext(&mut exts, EXT_SUPPORTED_GROUPS, &v);
@@ -698,13 +789,16 @@ fn build_client_hello_inner(
     if config.offer_session_ticket {
         push_ext(&mut exts, EXT_SESSION_TICKET, &[]);
     }
-    // key_share: one X25519 entry.
+    // key_share: one entry per share, in preference order.
     {
-        let mut v = Vec::with_capacity(2 + 2 + 2 + 32);
-        v.extend_from_slice(&((2 + 2 + 32) as u16).to_be_bytes());
-        v.extend_from_slice(&GROUP_X25519.to_be_bytes());
-        v.extend_from_slice(&32u16.to_be_bytes());
-        v.extend_from_slice(key_share_pub);
+        let total: usize = shares.iter().map(|(_, k)| 4 + k.len()).sum();
+        let mut v = Vec::with_capacity(2 + total);
+        v.extend_from_slice(&(total as u16).to_be_bytes());
+        for (group, key) in shares {
+            v.extend_from_slice(&group.to_be_bytes());
+            v.extend_from_slice(&(key.len() as u16).to_be_bytes());
+            v.extend_from_slice(key);
+        }
         push_ext(&mut exts, EXT_KEY_SHARE, &v);
     }
     // supported_versions: TLS 1.3 only. The data is a u8 length (2
@@ -839,7 +933,13 @@ pub struct TlsClient<'a, T: Transport> {
     client_protection: Protection,
     server_protection: Protection,
     client_random: [u8; 32],
-    ephemeral_private: [u8; 32],
+    /// The key shares sent in the latest ClientHello. Private halves
+    /// zeroize on drop; the list is cleared once the shared secret is
+    /// derived.
+    shares: Vec<KeyShare>,
+    /// Injected fixture X25519 key / hybrid seed already used.
+    injected_x25519_used: bool,
+    injected_hybrid_used: bool,
     /// The `CertificateRequest` context to echo, if the server asked
     /// for client authentication.
     cert_request_context: Option<Vec<u8>>,
@@ -886,7 +986,9 @@ impl<'a, T: Transport> TlsClient<'a, T> {
             client_protection: Protection::Plaintext,
             server_protection: Protection::Plaintext,
             client_random: [0; 32],
-            ephemeral_private: [0; 32],
+            shares: Vec::new(),
+            injected_x25519_used: false,
+            injected_hybrid_used: false,
             cert_request_context: None,
             received_close_notify: false,
         };
@@ -918,20 +1020,30 @@ impl<'a, T: Transport> TlsClient<'a, T> {
                 r
             }
         };
-        self.ephemeral_private = match self.config.ephemeral_private {
-            Some(k) => k,
-            None => {
-                let mut k = [0u8; 32];
-                try_fill_random_bytes(&mut k).map_err(|_| TlsError::NoEntropy)?;
-                k
+        // Key shares (RFC 8446 §4.2.8): offer the configured groups,
+        // minus X25519MLKEM768 when the crypto API has no hybrid KEM to
+        // complete it with, and send a share for every offered group
+        // named in `key_share_groups` that this client implements, in
+        // preference order.
+        let hybrid_ok = alloc_kem(HYBRID_KEM).is_ok();
+        let groups: Vec<u16> = self
+            .config
+            .offered_groups
+            .iter()
+            .copied()
+            .filter(|&g| g != GROUP_X25519_MLKEM768 || hybrid_ok)
+            .collect();
+        for &group in &groups {
+            if self.config.key_share_groups.contains(&group) && is_implemented_group(group) {
+                let share = self.make_share(group)?;
+                self.shares.push(share);
             }
-        };
-        let pub_key = x25519_public(&self.ephemeral_private).ok_or(TlsError::KeyExchangeFailed)?;
+        }
 
         // ClientHello (record version 0x0301 for the initial hello;
         // RFC 8446 §5.1 allows 0x0303 too, but the RFC 8448 trace
         // uses 0x0301 and the fixture asserts byte-exactness).
-        let hello = build_client_hello(&self.config, &self.client_random, &pub_key);
+        let hello = self.client_hello(&groups, None);
         self.write_record_plaintext(CONTENT_TYPE_HANDSHAKE, TLS_VERSION_TLS_1_0, &hello)?;
         self.transcript.extend_from_slice(&hello);
 
@@ -941,11 +1053,18 @@ impl<'a, T: Transport> TlsClient<'a, T> {
             return Err(TlsError::UnexpectedMessage);
         }
         let mut server_hello = body;
+        let mut hrr_group = None;
         if is_hrr(&server_hello) {
             let (group, cookie) = parse_hrr(&server_hello)?;
-            if group != GROUP_X25519 {
+            // RFC 8446 §4.1.4: the selected group must be one we
+            // offered and not one we already sent a share for.
+            if !groups.contains(&group) || self.shares.iter().any(|s| s.group == group) {
+                return Err(TlsError::BadKeyShare);
+            }
+            if !is_implemented_group(group) {
                 return Err(TlsError::UnsupportedGroup);
             }
+            hrr_group = Some(group);
             // RFC 8446 §4.4.1: the transcript becomes
             // message_hash(ClientHello1) || HRR, then ClientHello2, under
             // the hash of the suite the HRR selects (§4.1.4: the
@@ -962,17 +1081,13 @@ impl<'a, T: Transport> TlsClient<'a, T> {
                 .extend_from_slice(&((server_hello.len() as u32) & 0xff_ffff).to_be_bytes()[1..]);
             new_transcript.extend_from_slice(&server_hello);
             self.transcript = new_transcript;
-            // Fresh ephemeral key for the second hello.
-            let mut k = [0u8; 32];
-            try_fill_random_bytes(&mut k).map_err(|_| TlsError::NoEntropy)?;
-            self.ephemeral_private = k;
-            let pub2 = x25519_public(&self.ephemeral_private).ok_or(TlsError::KeyExchangeFailed)?;
-            let hello2 = build_client_hello_with_cookie(
-                &self.config,
-                &self.client_random,
-                &pub2,
-                cookie.as_deref(),
-            );
+            // The second hello carries exactly one share, for the
+            // selected group; the first hello's shares are dropped (and
+            // their private halves zeroized).
+            self.shares.clear();
+            let share = self.make_share(group)?;
+            self.shares.push(share);
+            let hello2 = self.client_hello(&groups, cookie.as_deref());
             // A hello after HRR uses record version 0x0303.
             self.write_record_plaintext(CONTENT_TYPE_HANDSHAKE, TLS_VERSION_TLS_1_2, &hello2)?;
             self.transcript.extend_from_slice(&hello2);
@@ -987,14 +1102,22 @@ impl<'a, T: Transport> TlsClient<'a, T> {
         }
 
         // Parse the (real) ServerHello and derive handshake secrets.
-        let (suite, server_pub) = parse_server_hello(&server_hello)?;
+        // The server must answer one of our shares — after a retry, the
+        // group it asked for (RFC 8446 §4.1.4, §4.2.8).
+        let (suite, group, server_share) = parse_server_hello(&server_hello)?;
+        if hrr_group.is_some_and(|g| g != group) {
+            return Err(TlsError::BadKeyShare);
+        }
         let cipher = Cipher::from_u16(suite)
             .filter(|c| self.config.offered_suites.contains(&c.suite()))
             .filter(|c| self.cipher.is_none_or(|hrr| hrr == *c))
             .ok_or(TlsError::UnsupportedCipher)?;
         self.cipher = Some(cipher);
-        let shared =
-            x25519(&self.ephemeral_private, &server_pub).ok_or(TlsError::KeyExchangeFailed)?;
+        let Some(share) = self.shares.iter().find(|s| s.group == group) else {
+            return Err(TlsError::BadKeyShare);
+        };
+        let shared = share.shared_secret(&server_share)?;
+        self.shares.clear();
         self.transcript
             .extend_from_slice(&handshake_message_bytes(HS_SERVER_HELLO, &server_hello));
         let (hs_client, hs_server, hs_client_secret, hs_server_secret, handshake_secret) =
@@ -1122,6 +1245,59 @@ impl<'a, T: Transport> TlsClient<'a, T> {
         self.client_protection = Protection::Application;
         self.client_seq = 0;
         Ok(())
+    }
+
+    /// A ClientHello offering `groups` with the current key shares.
+    fn client_hello(&self, groups: &[u16], cookie: Option<&[u8]>) -> Vec<u8> {
+        let shares: Vec<(u16, &[u8])> = self
+            .shares
+            .iter()
+            .map(|s| (s.group, &s.public[..]))
+            .collect();
+        build_client_hello_inner(&self.config, groups, &self.client_random, &shares, cookie)
+    }
+
+    /// Generate the client's share for `group`. Injected fixture
+    /// material is used the first time a group needs a share; every
+    /// other share draws from the health-checked entropy source.
+    fn make_share(&mut self, group: u16) -> Result<KeyShare, TlsError> {
+        match group {
+            GROUP_X25519 => {
+                let mut secret = Zeroizing::new([0u8; 32]);
+                match self.config.ephemeral_private {
+                    Some(k) if !self.injected_x25519_used => *secret = k,
+                    _ => try_fill_random_bytes(&mut secret[..]).map_err(|_| TlsError::NoEntropy)?,
+                }
+                self.injected_x25519_used = true;
+                let public = x25519_public(&secret).ok_or(TlsError::KeyExchangeFailed)?;
+                Ok(KeyShare {
+                    group,
+                    public: public.to_vec(),
+                    private: SharePrivate::X25519(secret),
+                })
+            }
+            GROUP_X25519_MLKEM768 => {
+                let mut kem = alloc_kem(HYBRID_KEM).map_err(|_| TlsError::UnsupportedGroup)?;
+                let mut seed = Zeroizing::new([0u8; HYBRID_SEED_LEN]);
+                match self.config.ephemeral_hybrid_seed {
+                    Some(k) if !self.injected_hybrid_used => *seed = k,
+                    _ => try_fill_random_bytes(&mut seed[..]).map_err(|_| TlsError::NoEntropy)?,
+                }
+                self.injected_hybrid_used = true;
+                let public = kem
+                    .keygen_from_seed(&seed[..])
+                    .map_err(|_| TlsError::KeyExchangeFailed)?;
+                if public.len() != HYBRID_CLIENT_SHARE_LEN {
+                    return Err(TlsError::Internal);
+                }
+                Ok(KeyShare {
+                    group,
+                    public,
+                    private: SharePrivate::Hybrid(kem),
+                })
+            }
+            _ => Err(TlsError::UnsupportedGroup),
+        }
     }
 
     // ── record I/O ───────────────────────────────────────────────────────
@@ -1562,9 +1738,10 @@ fn parse_hrr(body: &[u8]) -> Result<(u16, Option<Vec<u8>>), TlsError> {
     Ok((group, cookie))
 }
 
-/// Parse a ServerHello body. Returns (negotiated ciphersuite,
-/// server key_share public key).
-fn parse_server_hello(body: &[u8]) -> Result<(u16, [u8; 32]), TlsError> {
+/// Parse a ServerHello body. Returns (negotiated ciphersuite, key_share
+/// group, server key_share). The group and share length are checked
+/// against the client's shares by the caller.
+fn parse_server_hello(body: &[u8]) -> Result<(u16, u16, Vec<u8>), TlsError> {
     if body.len() < 34 + 1 + 2 + 1 + 2 {
         return Err(TlsError::DecodeError);
     }
@@ -1592,7 +1769,7 @@ fn parse_server_hello(body: &[u8]) -> Result<(u16, [u8; 32]), TlsError> {
     }
     let exts = &body[pos..];
     let mut saw_versions = false;
-    let mut server_pub: Option<[u8; 32]> = None;
+    let mut server_share: Option<(u16, Vec<u8>)> = None;
     walk_extensions(exts, |ext_type, data| {
         match ext_type {
             EXT_SUPPORTED_VERSIONS => {
@@ -1608,12 +1785,10 @@ fn parse_server_hello(body: &[u8]) -> Result<(u16, [u8; 32]), TlsError> {
                 }
                 let group = u16::from_be_bytes([data[0], data[1]]);
                 let len = u16::from_be_bytes([data[2], data[3]]) as usize;
-                if group != GROUP_X25519 || len != 32 || data.len() != 4 + 32 {
+                if data.len() != 4 + len {
                     return Err(TlsError::BadKeyShare);
                 }
-                let mut pub_key = [0u8; 32];
-                pub_key.copy_from_slice(&data[4..36]);
-                server_pub = Some(pub_key);
+                server_share = Some((group, data[4..].to_vec()));
             }
             _ => {}
         }
@@ -1622,10 +1797,10 @@ fn parse_server_hello(body: &[u8]) -> Result<(u16, [u8; 32]), TlsError> {
     if !saw_versions {
         return Err(TlsError::DecodeError);
     }
-    let Some(server_pub) = server_pub else {
+    let Some((group, share)) = server_share else {
         return Err(TlsError::BadKeyShare);
     };
-    Ok((suite, server_pub))
+    Ok((suite, group, share))
 }
 
 /// Parse EncryptedExtensions: only structure is checked, plus a

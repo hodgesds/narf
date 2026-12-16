@@ -3352,12 +3352,14 @@ its Ethernet driver brings up a link. References (public-only):
   §4.6.1 NewSessionTicket (parsed, discarded — no PSK resumption).
   **RFC 8448** — §3 full-handshake test vectors (fixture anchor).
   **RFC 7748** — §5.2 X25519 (Montgomery ladder, all-zero shared
-  secret rejected).
+  secret rejected). **draft-ietf-tls-ecdhe-mlkem-05** — §4
+  X25519MLKEM768 (group 0x11ec): shares and shared secret ML-KEM-768
+  part first.
 - Surfaced: `TlsClient::connect` / `send_app_data` /
   `recv_app_data` / `close` / `negotiated_cipher` over a
   `Transport` trait (`SliceTransport` for fixtures, `TcpTransport`
   over `tcp::core`); `ClientConfig` (server_name, roots, offered
-  suites/groups/sig-algs, hostname-check flag); `RootStore`
+  suites/groups/sig-algs, `key_share_groups`, hostname-check flag); `RootStore`
   (empty by default, `add_root_der` provisioning; a pinned
   non-CA cert authenticates only itself as a leaf, never as an
   issuer). Production ciphersuites (`Cipher`): TLS_AES_128_GCM_SHA256
@@ -3365,7 +3367,7 @@ its Ethernet driver brings up a link. References (public-only):
   TLS_CHACHA20_POLY1305_SHA256 (0x1303); a ServerHello selecting a
   suite not offered is refused. Record protection, the key schedule
   and the Ed25519 / ECDSA checks run on the kernel crypto API (the
-  X25519 key share does not): per direction and key change one
+  plain X25519 key share does not): per direction and key change one
   `alloc_aead` transform
   (`gcm(aes)` / `rfc7539(chacha20,poly1305)`, any implementation, as
   Linux's software TLS path takes); HKDF and the transcript hash over
@@ -3374,7 +3376,12 @@ its Ethernet driver brings up a link. References (public-only):
   `ecdsa-nist-p256`, `ecdsa-nist-p384`; RSA PKCS#1 v1.5 / PSS on the
   `tls_x509` verifier until the API registers RSA signature names).
   `tls_crypto::TLS_SCHEMES` is the SignatureScheme table. Groups:
-  X25519 only; signature schemes offered: rsa_pkcs1_sha256,
+  X25519MLKEM768 (preferred; the crypto API's `x25519-mlkem768` KEM,
+  left out when that is not registered) and X25519. The default
+  ClientHello carries a share for both, so a server without the hybrid
+  completes in one round trip; a HelloRetryRequest may select either
+  offered group that has no share yet, and the ServerHello must then
+  answer that group. Signature schemes offered: rsa_pkcs1_sha256,
   ecdsa_secp256r1_sha256, ecdsa_secp384r1_sha384 (only when an
   `ecdsa-nist-p384` implementation is registered), rsa_pss_rsae_sha256,
   ed25519. X.509: `Spki::EcP384` keys (secp384r1) and

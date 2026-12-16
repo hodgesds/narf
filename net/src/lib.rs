@@ -218,6 +218,8 @@ mod tls_client_suite_tests;
 #[cfg(any(test, feature = "kernel-test"))]
 mod tls_client_tests;
 #[cfg(any(test, feature = "kernel-test"))]
+mod tls_pq_tests;
+#[cfg(any(test, feature = "kernel-test"))]
 mod txpool_queue_tests;
 #[cfg(any(test, feature = "kernel-test"))]
 mod udp_gso_tests;

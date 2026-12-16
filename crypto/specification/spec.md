@@ -386,21 +386,131 @@ handles supply fresh kernel entropy for ordinary callers.
 
 ### 3.6 SecureRing — authenticated IPC channel
 
+Implemented in `crypto/src/secure_ring/` (`kernel` feature). Protocol
+version 1; module docs carry the byte layouts.
+
 ```rust
-pub struct SecureRing<T>;                     // wraps ipc::Ring<T> with AEAD + replay protection
+pub struct SecureRingKey;                                  // KeyAlg::SecureRing (0x40), PQ_SECURE
+pub type KeyCap = Cap<Key<SecureRingKey>, Invoke>;
+
+pub enum Frame { Hello(Vec<u8>), Inline(InlineRecord), Bulk(BulkRecord) }  // impl Retag
+pub struct RingEnd<const N: usize> { /* Producer<Frame, N>, Consumer<Frame, N> */ }
+pub fn ring_pair<const N: usize>() -> (RingEnd<N>, RingEnd<N>);
+
+pub enum Kem { XWing, X25519MlKem768 }                     // crypto API "xwing" / "x25519-mlkem768"
+pub enum Aead { ChaCha20Poly1305, Aes256Gcm }               // "rfc7539(chacha20,poly1305)" / "gcm(aes)"
+pub enum SigAlg { Ed25519, MlDsa65 }                        // "ed25519" / "mldsa65", 32-byte seeds
+pub struct Config { kems, aeads, rekey_after: u64, max_auth_failures: u32 }
+pub struct LocalIdentity;   // signing seeds (Zeroizing); add / generate / public
+pub struct PeerIdentity;    // pinned public keys; pin
+
+impl<const N: usize> Handshake<N> {
+    pub fn initiate(end: RingEnd<N>, cap: KeyCap, local: &LocalIdentity,
+                    peer: &PeerIdentity, cfg: &Config) -> Result<Self, Error>;
+    pub fn respond(/* same */) -> Result<Self, Error>;
+    pub fn poll(&mut self) -> Result<Progress, Error>;          // non-blocking step
+    pub async fn complete(self) -> Result<SecureRing<N>, Error>;
+    pub fn into_ring(self) -> Result<SecureRing<N>, Error>;      // after Established
+}
+impl<const N: usize> SecureRing<N> {
+    pub fn co_trusted_pair(cap: &KeyCap, measurement: &[u8; 32], cfg: &Config)
+        -> Result<(Self, Self), Error>;
+    pub fn from_direct_key(end: RingEnd<N>, cap: KeyCap, role: Role,
+                           direct_key: &[u8; 32], measurement: &[u8; 32],
+                           cfg: &Config) -> Result<Self, Error>;
+    pub fn try_send(&mut self, msg: &[u8]) -> Result<(), Error>;  // Error::Full on a full ring
+    pub async fn send(&mut self, msg: &[u8]) -> Result<(), Error>;    // waits on the ring's waker
+    pub fn try_recv(&mut self) -> Result<Option<Zeroizing<Vec<u8>>>, Error>;
+    pub async fn recv(&mut self) -> Result<Zeroizing<Vec<u8>>, Error>;
+    pub fn close(&mut self) -> Result<(), Error>;
+}
 ```
 
-- Handshake establishes a per-direction AEAD key using an X25519-ish
-  exchange *if peers are not already co-trusted*; co-trusted peers
-  (same TCB, same kernel image) skip handshake and use a direct key.
-- Per-message nonce = epoch counter + direction bit; replay detection
-  via a sliding window on the receive side.
-- Fast-path: inline AEAD over the ring slot. For large payloads, the
-  slot carries a capability + `Tag`, payload in a separate
-  domain-tagged buffer.
-- Primary use cases: cross-machine Narf-Rings (post-Stage-4),
-  cross-trust-boundary userspace ↔ kernel channels, audited tracing
-  streams.
+Transport: two Narf-Rings of `Frame`, one per direction, used
+unchanged (release/acquire indices, waker back-pressure, `Result` on
+receive; `Frame` implements `Retag`, a no-op today because no frame
+carries a cross-domain pointer).
+
+**Handshake** (unless co-trusted). The initiator sends `Hello`
+(version, KEM id, offered AEADs, 32-byte nonce, a fresh ephemeral
+encapsulation key); the responder picks the first AEAD of its own list
+the initiator offered, encapsulates and answers `Reply` (version, KEM,
+AEAD, nonce, ciphertext), then sends `Auth ‖ Finished` under its
+handshake keys; the initiator verifies and answers with its own `Auth
+‖ Finished`. `Auth` carries one signature per identity key of the
+sender over `"NARF SecureRing v1 " ‖ "initiator auth"|"responder
+auth" ‖ 0 ‖ alg ‖ SHA-256(public key) ‖ SHA-256(transcript so far)`;
+the receiver requires exactly one valid signature from each key it
+pinned for the peer and no other. Mutual authentication is Ed25519,
+ML-DSA-65, or both (hybrid identities: both must verify). `Finished`
+is HMAC-SHA-256 over the transcript hash under a finished key.
+
+KEM choice: **X-Wing** (draft-connolly-cfrg-xwing-kem: ML-KEM-768 +
+X25519, SHA3-256 combiner over both shared secrets and the X25519
+ciphertext and public key) is the default; `X25519MLKEM768` (the TLS
+group's KEM, `ss_M ‖ ss_X`) is the alternative. X-Wing is preferred
+because it is a stand-alone IND-CCA KEM whose combiner binds the
+classical ciphertext itself, so the channel's security does not depend
+on its own transcript binding the way the TLS group's concatenation
+depends on TLS's; it is the CFRG's general-purpose hybrid; and its
+decapsulation key is a 32-byte seed. `Config::default()` lists X-Wing
+then X25519MLKEM768 and the initiator uses the first one the crypto
+API provides, so a build without X-Wing (the FIPS policy approves only
+X25519MLKEM768) still handshakes; the KEM id is in the signed
+transcript, so it cannot be downgraded in flight. Either keeps the
+channel confidential if ML-KEM-768 or X25519 holds (§9.4).
+
+**Key schedule** (HKDF-SHA-256, TLS 1.3-style `Expand-Label` with the
+label prefix `"nsr1 "`): `hs = Extract("NARF SecureRing v1", ss)`;
+`i hs` / `r hs` secrets from `hs` over `H(Hello ‖ Reply)`; `master =
+Extract(Expand-Label(hs, "derived", ""), 0^32)`; `i ap` / `r ap`
+traffic secrets from `master` over the full transcript hash;
+`"finished"`, `"key"`, `"iv"` and `"upd"` (next epoch) expansions.
+Co-trusted peers (same kernel image and TCB) skip the handshake: `prk
+= Extract(measurement, direct_key)`, traffic secrets `"i direct"` /
+`"r direct"`; the measured-boot digest as salt keeps endpoints of
+different images apart.
+
+**Records.** Header `(content type, direction, epoch u32, sequence
+u64, length u32)` travels in clear and is the AEAD's AAD (with a
+`"NSR1"` prefix). Nonce = per-direction IV ⊕ (direction bit ‖ 31-bit
+epoch ‖ 64-bit sequence), so the two directions and all epochs use
+disjoint nonces under any key. Receive side: a 128-record sliding
+window (RFC 4303 style) rejects duplicates and records older than the
+window; the window commits only after the tag verifies. Rekey: after
+`Config::rekey_after` records (default 2^24, under RFC 8446 §5.5's
+AES-GCM limit) the sender ratchets to `Expand-Label(secret, "upd")`
+and epoch + 1; the receiver follows only when a record of epoch + 1
+authenticates, and rejects any other epoch. Epoch 2^31 − 1 exhausted
+fails with `Error::Exhausted` (the peers must re-handshake). Wrong
+direction, epoch or replay are errors returned to the caller; more than
+`max_auth_failures` authentication failures poison the channel.
+
+**Inline vs large payloads.** Payloads up to `INLINE_MAX` (192 bytes)
+are sealed inline in the slot (`InlineRecord`, fixed-size body). Larger
+payloads (up to 16 MiB) are sealed into a separate buffer; the slot
+carries the header and the 16-byte tag (`BulkRecord`). Within one
+domain the buffer is an owned heap allocation moved through the ring.
+Across domains it becomes a `Cap<SharedRegion, Read>` plus length in
+place of the `Vec`: the sender seals into the region before publishing
+the slot, revokes its own write right, and the receiver retags the
+region pointer in `Retag::retag` (aarch64) and opens from it; the tag
+and header in the slot authenticate the region's contents, so a peer
+that keeps write access can only cause an `Auth` failure. That
+cross-domain form needs the ipc §8.2 bulk-message path and is not
+implemented yet; today `SecureRing` endpoints live in one domain.
+
+**Keys.** Each endpoint holds a `KeyCap`; every operation calls
+`Cap::invoke`, so revoking the key object stops the channel and wipes
+its keys at the next operation (`Error::KeyRevoked`). The shared
+secret, handshake and traffic secrets, IVs, AEAD keys (`setkey` with
+zeros on wipe) and identity seeds live in `Zeroizing` storage; close,
+failure, revocation and drop wipe them, and the handshake drops its
+secrets once the traffic secrets exist.
+
+Use cases: cross-trust-boundary userspace ↔ kernel channels, audited
+tracing streams, cross-machine Narf-Rings (post-Stage-4, over a
+transport that carries `Frame`s).
 
 ### 3.7 Attestation / measured boot (Stage 4 outline)
 
@@ -597,9 +707,23 @@ The default algorithm selections at v1.0:
 **Hybrid mode** is the recommended default for cross-system
 communication during the migration window: combine a
 classical primitive with a PQ primitive so the connection is
-secure if **either** holds. NARF's `SecureRing` handshake
-(see `ipc/spec` §8.4 + `crypto/`'s ring spec) defaults to
-hybrid X25519+ML-KEM-768.
+secure if **either** holds. Both in-tree hybrids pair ML-KEM-768
+with X25519:
+
+- **X-Wing** (`"xwing"`, draft-connolly-cfrg-xwing-kem): a
+  stand-alone KEM whose SHA3-256 combiner hashes both shared
+  secrets with the X25519 ciphertext and public key. The
+  `SecureRing` handshake (§3.6; `ipc/spec` §8.4) uses it by
+  default because its IND-CCA security does not depend on the
+  surrounding protocol binding the classical ciphertext.
+- **X25519MLKEM768** (`"x25519-mlkem768"`,
+  draft-ietf-tls-ecdhe-mlkem, TLS group 0x11ec): ML-KEM part
+  first, shared secret `ss_M ‖ ss_X` fed to the TLS 1.3 key
+  schedule, whose transcript hash binds both shares. The TLS
+  client (`net/src/tls_client.rs`) offers it first with an
+  X25519 share alongside, and handles a HelloRetryRequest to
+  either group. `SecureRing` accepts it as its alternative
+  KEM.
 
 For module signing, the kernel CA can issue **either** an
 Ed25519-only cert (legacy vendor compat) or an ML-DSA cert
@@ -629,19 +753,16 @@ impl KeyAlg for Hybrid<X25519, MlKem768>  { const PQ_SECURE: bool = true; ... }
 The `PQ_SECURE` flag lets policy code reject PQ-insecure caps
 in security-sensitive contexts at compile time.
 
-**Implementation status** at v1.0: the audited
-implementations consumed are:
-
-- **ML-KEM**: the `pqcrypto-mlkem` reference impl, vendored +
-  audited at the FIPS 203 final draft commit.
-- **ML-DSA**: the `pqcrypto-mldsa` reference impl, similarly
-  vendored.
-- **Hybrid combiners**: implemented in-tree (~50 LoC each),
-  composing classical + PQ KEM outputs via HKDF-Expand.
-
-Both PQ libraries are larger than the classical equivalents
-(~100 KB code, vs ~10 KB for Ed25519). This is acceptable;
-the kernel image budget already accounts for it.
+**Implementation status:** no external PQ crates are vendored.
+ML-KEM (FIPS 203), ML-DSA (FIPS 204), SLH-DSA (FIPS 205) and both
+hybrid combiners are clean-room in-tree implementations written
+from the FIPS documents and the IETF drafts, checked against the
+NIST ACVP vectors and registered with the crypto API (§3.5) like
+every other algorithm, so hardware or SIMD back ends can register
+under the same names. The hybrid combiners are the drafts' own
+(X-Wing's SHA3-256 combiner; the TLS group's concatenation), not
+an HKDF construction of NARF's. PQ code is larger than the
+classical equivalents; the kernel image budget accounts for it.
 
 **Performance** at v1.0 (Cascade Lake, KVM):
 - Ed25519 sign: ~50 µs; verify: ~150 µs.

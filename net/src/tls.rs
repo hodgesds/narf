@@ -149,8 +149,16 @@ pub const SIG_ED25519: u16 = 0x0807;
 
 // ── NamedGroup (RFC 8446 §4.2.7) ─────────────────────────────────────
 //
-// X25519 only — the only Diffie-Hellman group implemented.
+// X25519 and the X25519MLKEM768 post-quantum hybrid — the only groups
+// implemented.
 pub const GROUP_X25519: u16 = 0x001d;
+/// `X25519MLKEM768` (draft-ietf-tls-ecdhe-mlkem-05 §4; IANA value
+/// 4588). The ML-KEM part comes first in every object: client share =
+/// ML-KEM-768 encapsulation key (1184) ‖ X25519 public key (32); server
+/// share = ML-KEM-768 ciphertext (1088) ‖ X25519 public key (32);
+/// shared secret = ML-KEM shared secret (32) ‖ X25519 shared secret
+/// (32), fed to the key schedule as one 64-byte input.
+pub const GROUP_X25519_MLKEM768: u16 = 0x11ec;
 
 /// The HelloRetryRequest magic random (RFC 8446 §4.1.3): a ServerHello
 /// carrying this random is a HelloRetryRequest, not a real ServerHello.
