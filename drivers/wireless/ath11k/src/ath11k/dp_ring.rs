@@ -896,6 +896,8 @@ pub struct DpStats {
     pub rx_dup: u32,
     pub rx_delivered: u32,
     pub rx_buf_alloc_fail: u32,
+    /// RX refill retry deadlines serviced (`service_refill_retry`).
+    pub rx_refill_retries: u32,
     /// Fragments refused by `ath11k_dp_rx_frag_h_mpdu` (freed, link
     /// descriptor returned).
     pub rx_err_frags_dropped: u32,
@@ -1270,6 +1272,10 @@ pub struct DpServiceOutput {
 
 // ── the DP context ────────────────────────────────────────────────
 
+/// RX refill retry interval after an allocation short-post, mirroring
+/// the CE replenish retry (`ATH11K_CE_RX_POST_RETRY_MS`).
+pub const ATH11K_DP_RX_REFILL_RETRY_MS: u64 = 50;
+
 /// `struct ath11k_dp` + the single pdev's `struct ath11k_pdev_dp`.
 #[derive(Debug)]
 pub struct Dp {
@@ -1326,6 +1332,10 @@ pub struct Dp {
     pub peer_rx: super::dp_peer::DpPeerRx,
     /// The service pass's clock (ms; `jiffies` for the fragment timer).
     pub now_ms: u64,
+    /// Deadline for retrying an RX refill that short-posted on an
+    /// allocation / IDR failure, if one is armed
+    /// ([`Self::service_refill_retry`]).
+    rx_refill_retry_at: Option<u64>,
 }
 
 fn dp_err(step: u32, detail: u32, errno: i32) -> TransportError {
@@ -2101,6 +2111,7 @@ impl Dp {
             stats: DpStats::default(),
             peer_rx: super::dp_peer::DpPeerRx::default(),
             now_ms: 0,
+            rx_refill_retry_at: None,
         })
     }
 
@@ -2871,6 +2882,7 @@ impl Dp {
         }
         req = req.min(num_free);
         let mut num_remain = req;
+        let mut short = false;
         while num_remain > 0 {
             // Unzeroed, as Linux posts refill skbs: the device writes
             // the RX descriptor and MSDU, and every host read is
@@ -2884,6 +2896,7 @@ impl Dp {
                 Ok(m) => m,
                 Err(_) => {
                     self.stats.rx_buf_alloc_fail += 1;
+                    short = true;
                     break;
                 }
             };
@@ -2898,10 +2911,14 @@ impl Dp {
                 rx_ring.bufs_max * 3 + 1,
             ) {
                 Ok(b) => b,
-                Err(_) => break,
+                Err(_) => {
+                    short = true;
+                    break;
+                }
             };
             let Some(off) = hal.src_get_next_entry(id) else {
                 rx_ring.bufs.remove(buf_id);
+                short = true;
                 break;
             };
             let cookie = field_prep(DP_RXDMA_BUF_COOKIE_PDEV_ID, mac_id)
@@ -2910,7 +2927,54 @@ impl Dp {
             hal.desc_wr(id, off, &buf_addr_words(paddr, cookie, mgr));
         }
         hal.access_end(io, id);
+        if short && num_remain > 0 {
+            self.note_refill_shortfall();
+        }
         req - num_remain
+    }
+
+    /// Arm the RX refill retry after a short-post. Linux has no DP
+    /// equivalent of the CE replenish retry
+    /// (`ath11k_ce_rx_replenish_retry`, 50 ms): a refill that fails an
+    /// allocation there is only retried by the next reap, and NARF's
+    /// `req_entries = 0` top-up only fires when more than 3/4 of the
+    /// ring is free, so a partially drained ring can stay underfilled
+    /// indefinitely once traffic stops. Mirror the CE interval. The
+    /// earliest deadline wins: reap paths that keep failing must not
+    /// push the retry out forever.
+    pub(super) fn note_refill_shortfall(&mut self) {
+        if self.rx_refill_retry_at.is_none() {
+            self.rx_refill_retry_at =
+                Some(self.now_ms.saturating_add(ATH11K_DP_RX_REFILL_RETRY_MS));
+        }
+    }
+
+    /// Armed RX refill retry deadline, if any (tests / diagnostics).
+    pub fn refill_retry_at(&self) -> Option<u64> {
+        self.rx_refill_retry_at
+    }
+
+    /// Service a due RX refill retry: top every pdev's refill ring
+    /// back to full (an explicit request, not the `req_entries = 0`
+    /// 3/4-free top-up). A retry that short-posts again re-arms from
+    /// the service pass's clock. Monitor/status buffer rings arm the
+    /// same deadline on a short-post but are not topped here: their
+    /// buffer manager differs by monitor mode (`rx_buf_rbm` vs
+    /// `SW3_BM`), so they still rely on their reap-path replenish.
+    pub fn service_refill_retry(&mut self, hal: &mut Hal, io: &impl ChipIo, now_ms: u64) {
+        let Some(at) = self.rx_refill_retry_at else {
+            return;
+        };
+        if now_ms < at || self.crash_flush {
+            return;
+        }
+        self.rx_refill_retry_at = None;
+        self.stats.rx_refill_retries += 1;
+        for mac_id in self.pdev_mac_ids() {
+            // Capped to the ring's free entries inside
+            // `rxbufs_replenish`; `u32::MAX` is "fill the ring".
+            self.replenish_refill_for(hal, io, mac_id, u32::MAX);
+        }
     }
 
     /// Post `n` buffers to the owning pdev's refill ring with the RX
@@ -4724,5 +4788,8 @@ impl Dp {
             timer.started = false;
         }
         self.reo_cmd_timer.started = false;
+        // Firmware owns the radio in M3: no refill MMIO until resume,
+        // whose service passes re-top the ring via the usual paths.
+        self.rx_refill_retry_at = None;
     }
 }
