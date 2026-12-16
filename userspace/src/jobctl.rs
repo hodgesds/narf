@@ -481,6 +481,7 @@ pub(crate) fn killed(task: u64) {
 /// changes: the others of its process may sit in other cgroups of a threaded
 /// subtree. A frozen thread sleeps in the freezer at its next return to user
 /// mode, with its signals pending; SIGKILL still ends it.
+#[cfg(feature = "cgroup")]
 pub(crate) fn set_cgroup_freeze(task: u64, freeze: bool) {
     with_group(task, |t, _, wakes| {
         if freeze {
