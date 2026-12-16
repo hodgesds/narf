@@ -4202,8 +4202,10 @@ kernel_abi! {
     // record's `*const NarfFsTypeOps`; see `module_fs.rs`.
     //
     // Phase 1 mounts a type and serves superblock operations
-    // (statfs, syncfs, remount, kill) only. Serving paths is the
-    // phase-2 file-ops table; a phase-1 mount's root is empty.
+    // (statfs, syncfs, remount, kill) only; its root is empty.
+    // Phase 2a (`narf_fs_register2`) adds read-only path serving
+    // (lookup/readdir/read over node handles); writes and
+    // namespace mutation refuse until the phase-2b table.
 
     /// Register a filesystem type for this module (Linux
     /// `register_filesystem`). `flags` bit 0 = requires a block
@@ -4255,6 +4257,82 @@ kernel_abi! {
                 }),
                 remount: (remount != 0).then(|| {
                     core::mem::transmute::<usize, crate::module_fs::RemountFn>(remount)
+                }),
+                nodes: None,
+            }
+        };
+        let owner = crate::kabi_platform::calling_owner();
+        crate::module_fs::register(owner, name, flags, ops)
+    }
+
+    /// Register a filesystem type with phase-2a node operations
+    /// (issue #3978 item 1): everything [`narf_fs_register`] takes,
+    /// plus `lookup`/`readdir`/`read` callbacks over opaque node
+    /// handles (contract in `module_fs.rs`) and an optional
+    /// `release`. The three node callbacks are required as a set —
+    /// a partial set is `-EINVAL`, because a namespace that can be
+    /// listed but not read is a fake datapath; a type with no node
+    /// ops uses `narf_fs_register` and keeps the phase-1 empty
+    /// root. Serving is read-only in this slice: writes refuse
+    /// `-EROFS`/`-EOPNOTSUPP` at the VFS adapter until the phase-2b
+    /// write table lands. A separate export, not extra arguments
+    /// on `narf_fs_register`, so the phase-1 signature CRC (and
+    /// every module built against it) is unchanged.
+    ///
+    /// # Safety
+    /// As `narf_fs_register`; every non-zero callback must be a
+    /// valid `extern "C" fn` with the `module_fs.rs` signature.
+    #[allow(clippy::too_many_arguments)]
+    requires narf_capabilities::CapKind::FilesystemDriver;
+    fn narf_fs_register2(
+        name: *const u8,
+        name_len: usize,
+        flags: u32,
+        mount: usize,
+        unmount: usize,
+        statfs: usize,
+        syncfs: usize,
+        remount: usize,
+        lookup: usize,
+        readdir: usize,
+        read: usize,
+        release: usize,
+    ) -> i32 {
+        if name.is_null()
+            || name_len == 0
+            || mount == 0
+            || unmount == 0
+            || lookup == 0
+            || readdir == 0
+            || read == 0
+        {
+            return -22;
+        }
+        // SAFETY: as `narf_fs_register`.
+        let name = unsafe { core::slice::from_raw_parts(name, name_len) };
+        // SAFETY: each non-zero address has the documented C
+        // signature, and the type is unregistered (and its mounts
+        // drained) before the module's text is unmapped.
+        let ops = unsafe {
+            crate::module_fs::FsOps {
+                mount: core::mem::transmute::<usize, crate::module_fs::MountFn>(mount),
+                unmount: core::mem::transmute::<usize, crate::module_fs::UnmountFn>(unmount),
+                statfs: (statfs != 0).then(|| {
+                    core::mem::transmute::<usize, crate::module_fs::StatfsFn>(statfs)
+                }),
+                syncfs: (syncfs != 0).then(|| {
+                    core::mem::transmute::<usize, crate::module_fs::SyncfsFn>(syncfs)
+                }),
+                remount: (remount != 0).then(|| {
+                    core::mem::transmute::<usize, crate::module_fs::RemountFn>(remount)
+                }),
+                nodes: Some(crate::module_fs::NodeOps {
+                    lookup: core::mem::transmute::<usize, crate::module_fs::LookupFn>(lookup),
+                    readdir: core::mem::transmute::<usize, crate::module_fs::ReaddirFn>(readdir),
+                    read: core::mem::transmute::<usize, crate::module_fs::NodeReadFn>(read),
+                    release: (release != 0).then(|| {
+                        core::mem::transmute::<usize, crate::module_fs::NodeReleaseFn>(release)
+                    }),
                 }),
             }
         };
@@ -6259,6 +6337,267 @@ fn smoke_kabi_fs_register_roundtrip() -> TestResult {
 }
 kernel_test_in!("modules/kabi", smoke_kabi_fs_register_roundtrip);
 
+/// Phase-2a node ops serve paths read-only: lookup/readdir/read
+/// (file and symlink target), absence is `NotFound` (never an
+/// empty success), a write refuses `ReadOnly`, a partial node-op
+/// set refuses `-EINVAL` at registration, and every lookup
+/// reference — root included — is released exactly once.
+fn smoke_kabi_fs_node_ops_roundtrip() -> TestResult {
+    use core::sync::atomic::{AtomicUsize, Ordering};
+    static RELEASES: AtomicUsize = AtomicUsize::new(0);
+    extern "C" fn mount(
+        _source: *const u8,
+        _source_len: usize,
+        _options: *const u8,
+        _options_len: usize,
+        _uid: u32,
+        _gid: u32,
+        _umask: u16,
+        _read_only: u8,
+        out_instance: *mut u64,
+    ) -> i32 {
+        // SAFETY: the kernel passes a writable `u64` out-slot.
+        unsafe { out_instance.write(7) };
+        0
+    }
+    extern "C" fn unmount(instance: u64) -> i32 {
+        if instance == 7 {
+            0
+        } else {
+            -22
+        }
+    }
+    #[allow(clippy::too_many_arguments)]
+    extern "C" fn lookup(
+        instance: u64,
+        parent: u64,
+        name: *const u8,
+        name_len: usize,
+        out_node: *mut u64,
+        out_kind: *mut u32,
+        out_ino: *mut u64,
+        out_size: *mut u64,
+        out_perms: *mut u32,
+        out_uid: *mut u32,
+        out_gid: *mut u32,
+    ) -> i32 {
+        if instance != 7 {
+            return -22;
+        }
+        // SAFETY: the kernel passes `name_len` readable bytes and
+        // writable out-slots.
+        let name = unsafe { core::slice::from_raw_parts(name, name_len) };
+        // (node, kind, ino, size): root, hello, sub, link.
+        let found = match (parent, name) {
+            (0, b"") => (1, 4, 1, 0),
+            (1, b"hello") => (2, 8, 2, 5),
+            (1, b"sub") => (3, 4, 3, 0),
+            (1, b"link") => (4, 10, 4, 5),
+            _ => return -2,
+        };
+        // SAFETY: out-slots are writable per the contract.
+        unsafe {
+            out_node.write(found.0);
+            out_kind.write(found.1);
+            out_ino.write(found.2);
+            out_size.write(found.3);
+            out_perms.write(0o444);
+            out_uid.write(1000);
+            out_gid.write(100);
+        }
+        0
+    }
+    #[allow(clippy::too_many_arguments)]
+    extern "C" fn readdir(
+        instance: u64,
+        dir: u64,
+        cursor: u64,
+        name_buf: *mut u8,
+        name_cap: usize,
+        out_name_len: *mut usize,
+        out_kind: *mut u32,
+        out_ino: *mut u64,
+        out_next: *mut u64,
+    ) -> i32 {
+        if instance != 7 || dir != 1 {
+            return -2;
+        }
+        let (name, kind, ino): (&[u8], u32, u64) = match cursor {
+            0 => (b"hello", 8, 2),
+            1 => (b"sub", 4, 3),
+            2 => (b"link", 10, 4),
+            _ => return -2,
+        };
+        if name.len() > name_cap {
+            return -22;
+        }
+        // SAFETY: the kernel passes `name_cap` writable bytes and
+        // writable out-slots.
+        unsafe {
+            core::ptr::copy_nonoverlapping(name.as_ptr(), name_buf, name.len());
+            out_name_len.write(name.len());
+            out_kind.write(kind);
+            out_ino.write(ino);
+            out_next.write(cursor + 1);
+        }
+        0
+    }
+    extern "C" fn read(
+        instance: u64,
+        node: u64,
+        offset: u64,
+        buf: *mut u8,
+        len: usize,
+        out_read: *mut usize,
+    ) -> i32 {
+        if instance != 7 || (node != 2 && node != 4) {
+            return -22;
+        }
+        let data = b"hello";
+        let start = (offset as usize).min(data.len());
+        let n = (data.len() - start).min(len);
+        // SAFETY: the kernel passes `len` writable bytes and a
+        // writable out-slot.
+        unsafe {
+            core::ptr::copy_nonoverlapping(data[start..].as_ptr(), buf, n);
+            out_read.write(n);
+        }
+        0
+    }
+    extern "C" fn release(instance: u64, _node: u64) -> i32 {
+        if instance == 7 {
+            RELEASES.fetch_add(1, Ordering::Relaxed);
+            0
+        } else {
+            -22
+        }
+    }
+    let name = b"testfs2a2952";
+    let releases_before = RELEASES.load(Ordering::Relaxed);
+    // SAFETY: callbacks are valid `extern "C" fn`s in this image,
+    // registered under the kernel owner. A partial node set (no
+    // read) must refuse before the real registration.
+    let partial = unsafe {
+        narf_fs_register2(
+            name.as_ptr(),
+            name.len(),
+            2,
+            mount as usize,
+            unmount as usize,
+            0,
+            0,
+            0,
+            lookup as usize,
+            readdir as usize,
+            0,
+            release as usize,
+        )
+    };
+    if partial != -22 {
+        return TestResult::Fail("partial fs node-op set was not refused");
+    }
+    // SAFETY: as above; flags bit 1 = always read-only.
+    let rc = unsafe {
+        narf_fs_register2(
+            name.as_ptr(),
+            name.len(),
+            2,
+            mount as usize,
+            unmount as usize,
+            0,
+            0,
+            0,
+            lookup as usize,
+            readdir as usize,
+            read as usize,
+            release as usize,
+        )
+    };
+    if rc != 0 {
+        return TestResult::Fail("narf_fs_register2 failed");
+    }
+    let cleanup = |fs: Option<alloc::sync::Arc<dyn narf_filesystem::FsInstance>>| {
+        if let Some(fs) = fs {
+            fs.kill_sb();
+            drop(fs);
+        }
+        // SAFETY: unregistering restores the catalog.
+        unsafe { narf_fs_unregister(name.as_ptr(), name.len()) };
+    };
+    let Some(descriptor) = narf_filesystem::lookup_fstype("testfs2a2952") else {
+        cleanup(None);
+        return TestResult::Fail("node-ops fs type missing from the catalog");
+    };
+    let request = narf_filesystem::MountRequest {
+        fs_type: "testfs2a2952",
+        source: "none",
+        options: "",
+        uid: 0,
+        gid: 0,
+        umask: 0o022,
+        initial_namespace: false,
+        read_only: true,
+    };
+    let fs = match descriptor.init(&request) {
+        Ok(fs) => fs,
+        Err(_) => {
+            cleanup(None);
+            return TestResult::Fail("mount via node-ops fs type failed");
+        }
+    };
+    let root = fs.root();
+    let entries = root.enumerate(0, 16);
+    let names: alloc::vec::Vec<&str> = entries.iter().map(|(n, _)| n.as_str()).collect();
+    if names != ["hello", "sub", "link"] {
+        cleanup(Some(fs));
+        return TestResult::Fail("module fs readdir did not list the root");
+    }
+    if root.try_lookup("missing").is_ok() {
+        cleanup(Some(fs));
+        return TestResult::Fail("module fs lookup invented a missing name");
+    }
+    let hello = match root.try_lookup("hello") {
+        Ok(hello) => hello,
+        Err(_) => {
+            cleanup(Some(fs));
+            return TestResult::Fail("module fs lookup of hello failed");
+        }
+    };
+    if hello.ino() != 2 || hello.stat().size != 5 || hello.owners() != (1000, 100) {
+        cleanup(Some(fs));
+        return TestResult::Fail("module fs node stat/owners were not forwarded");
+    }
+    let mut buf = [0u8; 8];
+    let mut read_fut = hello.read(0, &mut buf);
+    let waker = core::task::Waker::noop();
+    let mut cx = core::task::Context::from_waker(waker);
+    let read_ok = matches!(
+        read_fut.as_mut().poll(&mut cx),
+        core::task::Poll::Ready(Ok(5))
+    );
+    drop(read_fut);
+    let read_ok = read_ok && &buf[..5] == b"hello";
+    let mut write_fut = hello.write(0, b"x");
+    let write_refused = matches!(
+        write_fut.as_mut().poll(&mut cx),
+        core::task::Poll::Ready(Err(narf_filesystem::FsError::ReadOnly))
+    );
+    drop(write_fut);
+    if !read_ok || !write_refused {
+        cleanup(Some(fs));
+        return TestResult::Fail("module fs read/write contract was not honoured");
+    }
+    drop(hello);
+    drop(root);
+    cleanup(Some(fs));
+    // Root (at kill) + hello (at drop): two releases, no more.
+    if RELEASES.load(Ordering::Relaxed) - releases_before != 2 {
+        return TestResult::Fail("module fs node releases were not exactly root+hello");
+    }
+    TestResult::Pass
+}
+kernel_test_in!("modules/kabi", smoke_kabi_fs_node_ops_roundtrip);
+
 /// The block consumer exports reject malformed arguments and
 /// foreign handles, and opening an unknown device is `-ENODEV`.
 fn smoke_kabi_fs_blk_validates_arguments() -> TestResult {
@@ -6284,7 +6623,7 @@ fn smoke_kabi_fs_blk_validates_arguments() -> TestResult {
 }
 kernel_test_in!("modules/kabi", smoke_kabi_fs_blk_validates_arguments);
 
-/// The seven filesystem exports resolve only with
+/// The eight filesystem exports resolve only with
 /// `FilesystemDriver` declared.
 fn smoke_kabi_fs_exports_require_cap() -> TestResult {
     use narf_capabilities::CapKind;
@@ -6292,6 +6631,7 @@ fn smoke_kabi_fs_exports_require_cap() -> TestResult {
     let denied = crate::manifest::Manifest::default();
     for name in [
         "narf_fs_register",
+        "narf_fs_register2",
         "narf_fs_unregister",
         "narf_fs_blk_open",
         "narf_fs_blk_read",
@@ -6315,6 +6655,7 @@ fn smoke_kabi_fs_exports_require_cap() -> TestResult {
     });
     for name in [
         "narf_fs_register",
+        "narf_fs_register2",
         "narf_fs_unregister",
         "narf_fs_blk_open",
         "narf_fs_blk_read",
