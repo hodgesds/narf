@@ -214,12 +214,19 @@ pub const PLATFORM_KEYS: &[&str] = &["system76_kbd", "thinkpad_led"];
 /// storage-facade
 /// key (`ahci`, `megaraid`, `mpt3sas`, `rtsx`, `sdhci`,
 /// `smartpqi`, `vmd`). `genet` has no module build at all
-/// (DT-only, built-in); each other key has a `module` feature and a
-/// `module_probe.rs`, but the probe is registration-only: it
-/// registers the primary PCI id and returns `-ENOSYS` on probe,
-/// because the device datapath ABI for its class is not yet
-/// exported. A `"m"` on any of these is a hard error, never a
-/// silent `"n"`.
+/// (DT-only, built-in). The rest split two ways, and the split
+/// decides what conversion means (tracker #3944 lane 2):
+/// * `bnxt`/`cxgb4`/`enic` have NO datapath in either build yet —
+///   explicit refusal markers whose datapath programmes
+///   (#3948/#3949/#3950) have landed slice-1 wire formats but no
+///   transport/probe wiring. Their `module_probe.rs` returning
+///   `-ENOSYS` is not an unexported-ABI gap: there is no engine
+///   to convert until those programmes land a datapath, so B->A
+///   for these sequences after them, not as a module conversion.
+/// * The remaining keys have a `module` feature and a
+///   registration-only `module_probe.rs` whose datapath exists
+///   built-in but is not yet wired over the KABI.
+/// A `"m"` on any of these is a hard error, never a silent `"n"`.
 ///
 /// This table is the translator's only `"m"` authority: if a
 /// driver gains a real datapath, its row is added here (and the
@@ -578,8 +585,9 @@ pub fn translate(config: DriverConfig, source: PathBuf) -> Result<ResolvedConfig
                 bail!(
                     "--config {} selects {key:?} = \"m\" in [drivers.{group}], but no loadable module \
                      can be built for it (design §5.2/§5.6): its module crate is registration-only — \
-                     the module probe registers the PCI id and returns `-ENOSYS`, because the device \
-                     datapath ABI for its class is not yet exported. A driver with no real-datapath \
+                     the module probe registers the PCI id and returns `-ENOSYS` (for bnxt/cxgb4/enic \
+                     there is no datapath in either build yet, #3948/#3949/#3950; for the rest the built-in \
+                     datapath is not yet wired over the KABI). A driver with no real-datapath \
                      module crate cannot be \"m\"; use \"y\" to build it in or \"n\" to leave it out",
                     source.display()
                 );

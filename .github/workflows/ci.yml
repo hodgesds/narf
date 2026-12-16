@@ -370,10 +370,14 @@ jobs:
       # forcedeth + i40e + igb + igc + ixgbe + realtek + rtl8139 + tg3 +
       # vmxnet3 (net), CP210x + FTDI + CH341 + PL2303 + USB mass storage
       # (usb), CDC-MBIM (wwan), Thunderbolt NHI ring 0, UVC webcams
-      # (video), NVMe and virtio-blk (storage), System76 keyboard
-      # backlight (platform), and minix (filesystems, #2952 phase-1
-      # mount/statfs; empty root until the phase-2 file-ops table). Same
-      # invocation as the wifi step; the `nm -u` KSYMTAB gate inside
+      # (video), NVMe and virtio-blk + VMD child-bus (storage), System76 keyboard
+      # backlight (platform). Plus three refusal-only net crates
+      # (bnxt + cxgb4 + enic): probe still declines in both builds
+      # (datapath programmes #3948/#3949/#3950, slice-1 wire formats
+      # landed, transport not yet wired), built here purely as the
+      # E0433-class guard that their `module` configuration still
+      # compiles and passes the KSYMTAB gate (tracker #3944 lane 2).
+      # Same invocation as the wifi step; the `nm -u` KSYMTAB gate inside
       # `build-module` is crate-agnostic (it reads the allowed set from
       # `modules/src/kabi.rs` at build time), so no xtask change is needed
       # to cover them.
@@ -402,6 +406,9 @@ jobs:
           for pkg in \
             narf-drivers-net-aqc1xx \
             narf-drivers-net-atheros \
+            narf-drivers-net-bnxt \
+            narf-drivers-net-cxgb4 \
+            narf-drivers-net-enic \
             narf-drivers-net-e1000 \
             narf-drivers-net-forcedeth \
             narf-drivers-net-i40e \
