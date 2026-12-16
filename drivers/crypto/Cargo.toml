@@ -23,6 +23,8 @@ narf-capabilities = { path = "../../capabilities" }
 narf-io           = { path = "../../io" }
 narf-crypto       = { path = "../../crypto" }
 narf-drivers-dma  = { path = "../dma" }
+narf-interrupts   = { path = "../../interrupts" }
+zeroize           = { version = "1", default-features = false, features = ["alloc"] }
 # The CCP register model's SHA engine (kernel tests only).
 sha2              = { version = "0.10", default-features = false, features = ["compress"], optional = true }
 
