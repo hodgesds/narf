@@ -78,6 +78,7 @@ pub mod hdcp;
 pub mod hkdf;
 pub mod md5;
 pub mod michael_mic;
+pub mod mlkem;
 pub mod p256;
 pub mod pbkdf2;
 pub mod pbkdf2_sha1;
