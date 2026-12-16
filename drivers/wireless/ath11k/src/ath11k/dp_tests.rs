@@ -1145,6 +1145,54 @@ kernel_test_in!(
     smoke_ath11k_dp_rx_replenish_cookies
 );
 
+/// A refill that short-posts on an allocation failure arms a retry
+/// deadline (mirroring the CE replenish retry); servicing it tops the
+/// ring back to full even where the `req_entries = 0` top-up would
+/// not fire (<= 3/4 free). The allocation-failure branch itself has
+/// no injection seam in this rig, so the arm is driven directly.
+fn smoke_ath11k_dp_rx_refill_retry() -> TestResult {
+    let mut r = rig(SMALL);
+    let mut refill = lmac(&r.msgs[0]);
+    check!(refill.pending(&r.io) == 15, "15 of 16 entries posted");
+    check!(r.dp.refill_retry_at().is_none(), "no retry armed at setup");
+    // Firmware takes 4: 4/15 free, below the req=0 top-up threshold.
+    for _ in 0..4 {
+        fw_take(&r.io, &mut refill);
+    }
+    r.dp.now_ms = 1_000;
+    r.dp.note_refill_shortfall();
+    check!(
+        r.dp.refill_retry_at() == Some(1_000 + ATH11K_DP_RX_REFILL_RETRY_MS),
+        "short-post arms the retry deadline"
+    );
+    // A later short-post does not push the deadline out.
+    r.dp.now_ms = 1_020;
+    r.dp.note_refill_shortfall();
+    check!(
+        r.dp.refill_retry_at() == Some(1_000 + ATH11K_DP_RX_REFILL_RETRY_MS),
+        "earliest deadline wins"
+    );
+    // Not yet due: nothing posted.
+    r.dp.service_refill_retry(&mut r.hal, &r.io, 1_049);
+    check!(refill.pending(&r.io) == 11, "retry waits for its deadline");
+    // Due: ring topped back to full, deadline cleared, counted.
+    r.dp.now_ms = 1_050;
+    r.dp.service_refill_retry(&mut r.hal, &r.io, 1_050);
+    check!(refill.pending(&r.io) == 15, "retry refills the ring");
+    check!(r.dp.refill_retry_at().is_none(), "deadline cleared");
+    check!(r.dp.stats.rx_refill_retries == 1, "retry counted");
+    // WoW stop cancels an armed retry (firmware owns the radio).
+    r.dp.note_refill_shortfall();
+    check!(r.dp.refill_retry_at().is_some(), "retry re-armed");
+    r.dp.stop_shadow_timers();
+    check!(
+        r.dp.refill_retry_at().is_none(),
+        "WoW stop cancels the retry"
+    );
+    TestResult::Pass
+}
+kernel_test_in!("drivers/wireless/ath11k", smoke_ath11k_dp_rx_refill_retry);
+
 fn smoke_ath11k_dp_rx_reap_nwifi_and_eth() -> TestResult {
     let mut r = rig(SMALL);
     let mut refill = lmac(&r.msgs[0]);

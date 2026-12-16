@@ -91,6 +91,7 @@ pub mod pcie_port;
 pub mod pcie_recovery;
 pub mod pm_qos;
 pub mod registry;
+pub mod smmu_dt;
 pub mod sriov;
 pub mod vgaarb;
 pub mod vl805;

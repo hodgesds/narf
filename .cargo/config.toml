@@ -40,6 +40,9 @@ rustflags = [
     # `-mcmodel=kernel`, NOT a PIC build; the 32-bit entry in boot.S needs
     # absolute R_X86_64_32 relocations that PIC rejects outright.
     "-C", "link-arg=--emit-relocs",
+    # Compiler frame sizes for the stack-frame budget gate
+    # (build/cargo-narf/src/dev/frame_budget.rs).
+    "-Z", "emit-stack-sizes",
     "-C", "code-model=kernel",
     "-C", "link-arg=-Tbuild/linker/x86_64.ld",
     "-C", "link-arg=--gc-sections",
@@ -79,6 +82,7 @@ rustflags = [
     # (arch/arm64/kernel/pi/relocate.c); NARF reuses its own `--emit-relocs`
     # pipeline on both arches so there is one table format and one apply pass.
     "-C", "link-arg=--emit-relocs",
+    "-Z", "emit-stack-sizes",
     "-C", "code-model=small",
     "-C", "target-feature=+lse",
     "-C", "link-arg=-Tbuild/linker/aarch64.ld",

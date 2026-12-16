@@ -2167,6 +2167,7 @@ impl<Io: RtIo, Irq: DpIrq, Q: RtQmi> Rt<Io, Irq, Q> {
             let hif = &mut self.core.hif;
             self.dp.service_shadow_timers(&mut hif.ce.hal, &hif.io, now);
             self.dp.service_frag_timers(&mut hif.ce.hal, &hif.io, now);
+            self.dp.service_refill_retry(&mut hif.ce.hal, &hif.io, now);
         }
         // ath11k_dp_service_mon_ring (non-full-monitor: status rings).
         if let Some(at) = self.mon_reap_at {

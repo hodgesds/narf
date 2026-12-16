@@ -2,6 +2,7 @@
 # Every key the file expresses is "y"; groups with no selection
 # surface yet (gpu, usb, ...) are always in, so the effective
 # selection is exactly a plain `cargo narf build`.
+# Net + storage + wireless + bluetooth tables (design §5.2).
 
 [drivers.net]
 aqc1xx = "y"
@@ -45,3 +46,6 @@ iwlwifi = "y"
 mt76 = "y"
 rtl = "y"
 rtw = "y"
+[drivers.bluetooth]
+btintel_pcie = "y"
+btusb = "y"

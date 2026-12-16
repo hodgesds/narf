@@ -14160,6 +14160,16 @@ fn do_clone3(ctx: &mut dyn TrapContext, ca: CloneArgs, legacy: bool, requested_t
         // process stops with it.
         crate::jobctl::join(parent_pid, child_tid.raw());
     }
+    #[cfg(feature = "cgroup")]
+    if share_thread {
+        cgroup_post_fork(
+            child_tid.raw(),
+            allocated_linux_id,
+            task_to_pid_raw(parent_pid).unwrap_or(parent_pid),
+        );
+    } else {
+        cgroup_post_fork(child_tid.raw(), child_visible_pid, child_visible_pid);
+    }
     #[cfg(feature = "container")]
     if pid_plan.is_closed() {
         raise_group_signal(child_tid.raw(), 9, GroupSigInfo::Kernel);
@@ -15293,14 +15303,28 @@ fn cgroup_kill_hook(pid: u64) {
     }
 }
 
-/// `cgroup.freeze` hook — SIGSTOP (19) to freeze, SIGCONT (18) to thaw.
-/// Real freezing relies on the scheduler honouring the SIGSTOP default
-/// action (Stop); thaw resumes via SIGCONT.
+/// `cgroup.freeze` hook: `cgroup_freeze_task` for ONE thread, named by its
+/// Linux tid (a leader's tid is its pid). The cgroup v2 freezer is not job
+/// control: it sends no SIGSTOP or SIGCONT, the parent hears nothing, and
+/// the other threads of the process stay as they are, since in a threaded
+/// subtree they may sit in other cgroups. cgroupfs calls this for every
+/// thread whose effective frozen state changes.
 #[cfg(feature = "cgroup")]
-fn cgroup_freeze_hook(pid: u64, freeze: bool) {
-    if let Some(task) = pid_to_task_raw(pid) {
-        // Freeze/thaw the whole process: a group stop / group continue.
-        let _ = raise_group_signal(task, if freeze { 19 } else { 18 }, GroupSigInfo::Kernel);
+fn cgroup_freeze_hook(tid: u64, freeze: bool) {
+    // A thread not yet published (clone places it before its tid is mapped)
+    // is caught by `cgroup_post_fork` before it first runs.
+    if let Some(task) = linux_tid_to_task_raw(tid).or_else(|| pid_to_task_raw(tid)) {
+        crate::jobctl::set_cgroup_freeze(task, freeze);
+    }
+}
+
+/// `cgroup_post_fork`'s freezer part: a new thread or process whose cgroup
+/// is frozen starts frozen, before it runs a user instruction. Called after
+/// its ids are published and before it is spawned.
+#[cfg(feature = "cgroup")]
+pub(crate) fn cgroup_post_fork(child_task: u64, child_tid: u64, child_tgid: u64) {
+    if narf_filesystem::cgroupfs::thread_frozen(child_tid, child_tgid) {
+        crate::jobctl::set_cgroup_freeze(child_task, true);
     }
 }
 

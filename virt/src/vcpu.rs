@@ -220,6 +220,20 @@ pub struct Regs {
 }
 
 impl Regs {
+    /// Architectural reset image (SDM reset state, as Linux
+    /// `kvm_vcpu_reset` installs it): every GPR zero, RIP at
+    /// the reset vector offset `0xfff0` (CS base carries the
+    /// `0xffff_0000` half, see [`Sregs::reset`]), RFLAGS the
+    /// fixed `0x2`. The reset EDX signature (family/model/
+    /// stepping) is not modelled — it reads zero, a named
+    /// divergence a firmware payload must not rely on.
+    pub fn reset() -> Self {
+        let mut words = [0u64; 18];
+        words[16] = 0xfff0; // rip
+        words[17] = 0x2; // rflags (bit 1 fixed)
+        Self { words }
+    }
+
     pub fn rip(&self) -> u64 {
         self.words[16]
     }
@@ -255,7 +269,72 @@ impl Default for Sregs {
     }
 }
 
+/// Write one 24-byte `kvm_segment` image at `off`
+/// (base, limit, selector, type, present, dpl, db, s, l, g,
+/// avl, unusable, padding — `linux/kvm.h` order).
+#[allow(clippy::too_many_arguments)]
+fn put_segment(
+    image: &mut [u8; 312],
+    off: usize,
+    base: u64,
+    limit: u32,
+    selector: u16,
+    type_: u8,
+    s: u8,
+) {
+    put_u64(image, off, base);
+    put_u32(image, off + 8, limit);
+    image[off + 12..off + 14].copy_from_slice(&selector.to_le_bytes());
+    image[off + 14] = type_;
+    // Present; dpl/db/l/g/avl/unusable stay zero (16-bit
+    // real-mode reset segments are byte-granular).
+    image[off + 15] = 1;
+    image[off + 18] = s;
+}
+
 impl Sregs {
+    /// Architectural reset image (SDM reset state, as Linux
+    /// `kvm_vcpu_reset` installs it): CS selector `0xf000`
+    /// base `0xffff_0000` limit `0xffff` type `0xb`
+    /// (execute/read/accessed), DS/ES/FS/GS/SS selector 0
+    /// base 0 limit `0xffff` type 3 (read/write/accessed),
+    /// TR type `0xb` and LDT type 2, both selector/base 0
+    /// limit `0xffff`, GDTR/IDTR base 0 limit `0xffff`,
+    /// CR0 `0x6000_0010` (CD+NW+ET, PE/PG clear — real
+    /// mode), CR2/CR3/CR4/CR8/EFER zero, interrupt bitmap
+    /// zero, and `apic_base` at the architectural default
+    /// `0xfee0_0000` with the enable bit (and the BSP bit
+    /// when `bsp`). TR/LDT attribute encodings follow the
+    /// in-tree SVM reset attribs (`svm::seg_attrib`).
+    ///
+    /// A VMM that wants a payload guest overwrites this
+    /// wholesale with `KVM_SET_SREGS` (flat long-mode
+    /// segments, paging CRs) before the first `KVM_RUN`;
+    /// a VMM that runs the reset image as-is enters at
+    /// `0xffff_fff0` real-mode, which is only meaningful
+    /// with firmware mapped there. No hardware run of
+    /// either shape is claimed by this image existing.
+    pub fn reset(bsp: bool) -> Self {
+        let mut image = [0u8; 312];
+        // Segments in cs, ds, es, fs, gs, ss, tr, ldt order.
+        put_segment(&mut image, 0, 0xffff_0000, 0xffff, 0xf000, 0xb, 1);
+        for off in [24, 48, 72, 96, 120] {
+            put_segment(&mut image, off, 0, 0xffff, 0, 3, 1);
+        }
+        // tr, then ldt.
+        put_segment(&mut image, 144, 0, 0xffff, 0, 0xb, 0);
+        put_segment(&mut image, 168, 0, 0xffff, 0, 2, 0);
+        // gdt (192) / idt (208): base 0 (already), limit
+        // 0xffff in the u16 at +8.
+        image[200..202].copy_from_slice(&0xffffu16.to_le_bytes());
+        image[216..218].copy_from_slice(&0xffffu16.to_le_bytes());
+        // cr0 CD|NW|ET; cr2/cr3/cr4/cr8/efer stay zero.
+        put_u64(&mut image, 224, 0x6000_0010);
+        let apic_base = 0xfee0_0000 | (1 << 11) | if bsp { 1 << 8 } else { 0 };
+        put_u64(&mut image, 272, apic_base);
+        Self { image }
+    }
+
     pub fn cr0(&self) -> u64 {
         get_u64(&self.image, 224)
     }
@@ -798,11 +877,21 @@ pub struct Vcpu {
 }
 
 impl Vcpu {
+    /// Fresh vCPU at the architectural reset image: regs/
+    /// sregs per [`Regs::reset`]/[`Sregs::reset`] (id 0 is
+    /// the BSP for `apic_base`), FPU/XSAVE/XCRS/debugregs
+    /// at their reset images, MSRs unset (allowlisted reads
+    /// answer 0 until set — PAT's reset value lives in the
+    /// backend, not this storage). This is what
+    /// `KVM_GET_REGS`/`KVM_GET_SREGS` report before any
+    /// `KVM_SET_*`, matching Linux; it replaces the old
+    /// all-zero image, whose RIP/RFLAGS/segments/CR0 no
+    /// guest could enter on.
     pub fn new(id: u32) -> Self {
         Self {
             id,
-            regs: Regs::default(),
-            sregs: Sregs::default(),
+            regs: Regs::reset(),
+            sregs: Sregs::reset(id == 0),
             xsave: XsaveState::default(),
             xcrs: XcrsState::default(),
             debugregs: DebugregsState::default(),
@@ -816,6 +905,34 @@ impl Vcpu {
             tsc: TscState::default(),
             run_area: alloc::vec![0; VCPU_MMAP_SIZE],
         }
+    }
+
+    /// Restore the architectural reset image in place, as
+    /// a VMM system-reset does before re-entering: regs,
+    /// sregs, FPU/XSAVE/XCRS/debugregs and MSR storage
+    /// back to fresh-vCPU state, pending interrupts and
+    /// the forced-exit flag dropped, thread runnable.
+    /// Deliberately not reset: the installed CPUID table
+    /// (VMM policy, survives guest reset in Linux), TSC/
+    /// steal accounting (host time does not rewind), task
+    /// mode charges, and the run area (the VMM owns its
+    /// input fields; the next exit marshal overwrites the
+    /// output image). The vendor backend object is the
+    /// bridge's and resets separately
+    /// (`SvmRunBackend::reset` / `VmxRunBackend::reset`);
+    /// this method alone does not make a faulted backend
+    /// runnable again. No production caller yet — the
+    /// bridge reset path is the wiring that remains.
+    pub fn reset(&mut self) {
+        self.regs = Regs::reset();
+        self.sregs = Sregs::reset(self.id == 0);
+        self.xsave = XsaveState::default();
+        self.xcrs = XcrsState::default();
+        self.debugregs = DebugregsState::default();
+        self.msrs = MsrState::default();
+        self.pending.clear();
+        self.forced_exit = false;
+        self.thread_state = VcpuThreadState::Runnable;
     }
 
     /// Queue an interrupt; wakes a halted vCPU (HLT wait queue).
@@ -1213,6 +1330,82 @@ mod tests {
         assert_eq!(s.validate(), Ok(()));
         put_u64(&mut s.image, 264, 1 << 10); // LMA without LME
         assert_eq!(s.validate(), Err(Errno::Einval));
+    }
+
+    #[test]
+    fn fresh_vcpu_reset_image() {
+        let vcpu = Vcpu::new(0);
+        // Regs: GPRs zero, RIP reset vector, RFLAGS fixed bit.
+        assert!(vcpu.regs.words[..16].iter().all(|&w| w == 0));
+        assert_eq!(vcpu.regs.rip(), 0xfff0);
+        assert_eq!(vcpu.regs.rflags(), 0x2);
+        // Sregs: CS is the reset segment, data segments
+        // flat real-mode, CR0 real-mode with CD/NW/ET.
+        let img = &vcpu.sregs.image;
+        assert_eq!(get_u64(img, 0), 0xffff_0000); // cs base
+        assert_eq!(get_u32(img, 8), 0xffff); // cs limit
+        assert_eq!(u16::from_le_bytes([img[12], img[13]]), 0xf000);
+        assert_eq!(img[14], 0xb); // cs type exec/read/accessed
+        assert_eq!(img[15], 1); // present
+        assert_eq!(img[18], 1); // s
+        assert_eq!(img[22], 0); // usable
+        for off in [24, 48, 72, 96, 120] {
+            assert_eq!(get_u64(img, off), 0, "data base at {off}");
+            assert_eq!(get_u32(img, off + 8), 0xffff);
+            assert_eq!(img[off + 14], 3, "data type at {off}");
+            assert_eq!(img[off + 15], 1);
+        }
+        assert_eq!(img[144 + 14], 0xb); // tr type
+        assert_eq!(img[144 + 18], 0); // tr s=0 (system)
+        assert_eq!(img[168 + 14], 2); // ldt type
+        assert_eq!(img[168 + 18], 0);
+        assert_eq!(u16::from_le_bytes([img[200], img[201]]), 0xffff); // gdt limit
+        assert_eq!(u16::from_le_bytes([img[216], img[217]]), 0xffff); // idt limit
+        assert_eq!(vcpu.sregs.cr0(), 0x6000_0010);
+        assert_eq!(vcpu.sregs.cr3(), 0);
+        assert_eq!(vcpu.sregs.cr4(), 0);
+        assert_eq!(vcpu.sregs.efer(), 0);
+        // BSP apic_base: default base + enable + BSP bits.
+        assert_eq!(get_u64(img, 272), 0xfee0_0900);
+        assert_eq!(vcpu.sregs.validate(), Ok(()));
+        // AP: no BSP bit.
+        let ap = Vcpu::new(1);
+        assert_eq!(get_u64(&ap.sregs.image, 272), 0xfee0_0800);
+        // The other reset images ride along.
+        assert_eq!(vcpu.xcrs.xcr0(), Some(1));
+        assert_eq!(vcpu.debugregs.dr6, 0xffff_0ff0);
+        assert_eq!(vcpu.debugregs.dr7, 0x400);
+    }
+
+    #[test]
+    fn vcpu_reset_restores_image_and_keeps_cpuid() {
+        let mut vcpu = Vcpu::new(0);
+        // Dirty every resettable field, as a run would.
+        vcpu.regs.words[16] = 0x4000;
+        vcpu.regs.words[17] = 0x202;
+        put_u64(&mut vcpu.sregs.image, 224, 0x8000_0031);
+        vcpu.xsave.image[160] = 0x5a;
+        vcpu.xcrs.set_xcr0(0b111);
+        vcpu.debugregs.dr7 = 0x401;
+        vcpu.msrs.set(0xc000_0082, 0x1000).unwrap();
+        vcpu.inject(PendingIrq::Vector(0x41));
+        vcpu.thread_state = VcpuThreadState::BlockedHlt;
+        vcpu.cpuid.push(KvmCpuidEntry2 {
+            function: 1,
+            ..Default::default()
+        });
+        vcpu.reset();
+        let fresh = Vcpu::new(0);
+        assert_eq!(vcpu.regs, fresh.regs);
+        assert_eq!(vcpu.sregs, fresh.sregs);
+        assert_eq!(vcpu.xsave, fresh.xsave);
+        assert_eq!(vcpu.xcrs, fresh.xcrs);
+        assert_eq!(vcpu.debugregs, fresh.debugregs);
+        assert_eq!(vcpu.msrs.get(0xc000_0082), Ok(0));
+        assert!(vcpu.pending.is_empty());
+        assert_eq!(vcpu.thread_state, VcpuThreadState::Runnable);
+        // CPUID policy survives guest reset.
+        assert_eq!(vcpu.cpuid.len(), 1);
     }
 
     #[test]

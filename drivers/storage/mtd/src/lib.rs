@@ -66,6 +66,7 @@ pub mod concat;
 pub mod mtdblock;
 pub mod mtdram;
 pub mod nand_hamming;
+pub mod nvmem;
 pub mod ofpart;
 pub mod partitions;
 pub mod physmap;
@@ -190,6 +191,15 @@ pub enum MtdError {
     NoSpace,
     /// The device is busy (`-EBUSY`), e.g. removing an open device.
     Busy,
+    /// The device has no data of the kind asked for (`-ENODATA`), e.g.
+    /// OTP on a CFI part without protection registers.
+    NoData,
+    /// The request crosses a boundary it must not (`-EXDEV`), e.g.
+    /// locking part of a CFI protection register group.
+    CrossDevice,
+    /// An NVMEM access past the end of the device (`-ERANGE`,
+    /// `nvmem_access_locked()`).
+    OutOfRange,
 }
 
 impl MtdError {
@@ -202,9 +212,12 @@ impl MtdError {
             MtdError::EccFailed => 74,    // EBADMSG
             MtdError::Io => 5,            // EIO
             MtdError::EraseFailed { .. } => 5,
-            MtdError::NoDevice => 19, // ENODEV
-            MtdError::NoSpace => 28,  // ENOSPC
-            MtdError::Busy => 16,     // EBUSY
+            MtdError::NoDevice => 19,    // ENODEV
+            MtdError::NoSpace => 28,     // ENOSPC
+            MtdError::Busy => 16,        // EBUSY
+            MtdError::NoData => 61,      // ENODATA
+            MtdError::CrossDevice => 18, // EXDEV
+            MtdError::OutOfRange => 34,  // ERANGE
         }
     }
 }
@@ -335,6 +348,54 @@ pub struct OobWriteOps<'a> {
     pub oobretlen: usize,
 }
 
+// ── OTP (protection registers) ──────────────────────────────────────
+
+/// `struct otp_info` (`include/uapi/mtd/mtd-abi.h`): one OTP region
+/// as `OTPGETREGIONINFO` reports it, in the OTP area's own offsets.
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
+pub struct OtpInfo {
+    /// First byte of the region.
+    pub start: u32,
+    /// Size of the region in bytes.
+    pub length: u32,
+    /// Non-zero when the region is locked (no more programming).
+    pub locked: u32,
+}
+
+/// `sizeof(struct otp_info)`.
+pub const OTP_INFO_SIZE: usize = 12;
+
+impl OtpInfo {
+    /// The 12 bytes `OTPGETREGIONINFO` copies out.
+    pub fn to_user(&self) -> [u8; OTP_INFO_SIZE] {
+        let mut out = [0u8; OTP_INFO_SIZE];
+        out[0..4].copy_from_slice(&self.start.to_ne_bytes());
+        out[4..8].copy_from_slice(&self.length.to_ne_bytes());
+        out[8..12].copy_from_slice(&self.locked.to_ne_bytes());
+        out
+    }
+}
+
+/// Which `mtd_info` OTP hooks a driver sets ([`MtdOps::otp_ops`]).
+/// The core and `mtdchar` test the hooks the way Linux tests the
+/// `_xxx_prot_*` pointers.
+pub mod otp_op {
+    /// `_get_fact_prot_info`.
+    pub const FACT_INFO: u32 = 1 << 0;
+    /// `_read_fact_prot_reg`.
+    pub const FACT_READ: u32 = 1 << 1;
+    /// `_get_user_prot_info`.
+    pub const USER_INFO: u32 = 1 << 2;
+    /// `_read_user_prot_reg`.
+    pub const USER_READ: u32 = 1 << 3;
+    /// `_write_user_prot_reg`.
+    pub const USER_WRITE: u32 = 1 << 4;
+    /// `_lock_user_prot_reg`.
+    pub const USER_LOCK: u32 = 1 << 5;
+    /// `_erase_user_prot_reg`.
+    pub const USER_ERASE: u32 = 1 << 6;
+}
+
 // ── Driver hooks ────────────────────────────────────────────────────
 
 /// What a flash driver implements: the `mtd_info->_xxx()` hooks of
@@ -419,6 +480,54 @@ pub trait MtdOps: Send + Sync + core::fmt::Debug {
 
     /// `_sync()`: wait for outstanding operations.
     fn sync(&self) {}
+
+    /// The OTP hooks this driver sets, as [`otp_op`] bits. Without
+    /// a bit the matching method below is never called.
+    fn otp_ops(&self) -> u32 {
+        0
+    }
+
+    /// `_get_fact_prot_info()`: the factory OTP regions. `len` is the
+    /// caller's buffer size in bytes; a driver whose regions do not
+    /// fit returns [`MtdError::NoSpace`].
+    fn get_fact_prot_info(&self, _len: usize) -> Result<Vec<OtpInfo>, MtdError> {
+        Err(MtdError::NotSupported)
+    }
+
+    /// `_read_fact_prot_reg()`: read the factory OTP area at `from`.
+    /// Returns the bytes read (`retlen`), short at the end of the area.
+    fn read_fact_prot_reg(&self, _from: u64, _buf: &mut [u8]) -> Result<usize, MtdError> {
+        Err(MtdError::NotSupported)
+    }
+
+    /// `_get_user_prot_info()`: the user OTP regions.
+    fn get_user_prot_info(&self, _len: usize) -> Result<Vec<OtpInfo>, MtdError> {
+        Err(MtdError::NotSupported)
+    }
+
+    /// `_read_user_prot_reg()`: read the user OTP area at `from`.
+    fn read_user_prot_reg(&self, _from: u64, _buf: &mut [u8]) -> Result<usize, MtdError> {
+        Err(MtdError::NotSupported)
+    }
+
+    /// `_write_user_prot_reg()`: program the user OTP area at `to`.
+    /// Returns the bytes written, short at the end of the area.
+    fn write_user_prot_reg(&self, _to: u64, _buf: &[u8]) -> Result<usize, MtdError> {
+        Err(MtdError::NotSupported)
+    }
+
+    /// `_lock_user_prot_reg()`: lock the user OTP regions covering
+    /// `[from, from + len)` for good.
+    fn lock_user_prot_reg(&self, _from: u64, _len: u64) -> Result<(), MtdError> {
+        Err(MtdError::NotSupported)
+    }
+
+    /// `_erase_user_prot_reg()`: erase the user OTP regions covering
+    /// `[from, from + len)`, on parts whose OTP area erases until
+    /// locked.
+    fn erase_user_prot_reg(&self, _from: u64, _len: u64) -> Result<(), MtdError> {
+        Err(MtdError::NotSupported)
+    }
 }
 
 // ── The device record ───────────────────────────────────────────────
@@ -1071,6 +1180,104 @@ impl MtdInfo {
     /// `mtd_sync()`.
     pub fn sync(&self) {
         self.master.sync();
+    }
+
+    // ── OTP: mtd_get_fact_prot_info() and friends ───────────────────
+    //
+    // The OTP area belongs to the chip, not to a partition: like
+    // `mtd_get_master()`, every call goes to the master with the
+    // OTP area's own offsets.
+
+    /// The [`otp_op`] hooks of the master.
+    pub fn otp_ops(&self) -> u32 {
+        self.master.otp_ops()
+    }
+
+    fn has_otp(&self, op: u32) -> bool {
+        self.master.otp_ops() & op != 0
+    }
+
+    /// `mtd_get_fact_prot_info()`: the factory OTP regions that fit
+    /// in a `len`-byte buffer of `struct otp_info`.
+    pub fn get_fact_prot_info(&self, len: usize) -> Result<Vec<OtpInfo>, MtdError> {
+        if !self.has_otp(otp_op::FACT_INFO) {
+            return Err(MtdError::NotSupported);
+        }
+        if len == 0 {
+            return Ok(Vec::new());
+        }
+        self.master.get_fact_prot_info(len)
+    }
+
+    /// `mtd_read_fact_prot_reg()`: the bytes read.
+    pub fn read_fact_prot_reg(&self, from: u64, buf: &mut [u8]) -> Result<usize, MtdError> {
+        if !self.has_otp(otp_op::FACT_READ) {
+            return Err(MtdError::NotSupported);
+        }
+        if buf.is_empty() {
+            return Ok(0);
+        }
+        self.master.read_fact_prot_reg(from, buf)
+    }
+
+    /// `mtd_get_user_prot_info()`.
+    pub fn get_user_prot_info(&self, len: usize) -> Result<Vec<OtpInfo>, MtdError> {
+        if !self.has_otp(otp_op::USER_INFO) {
+            return Err(MtdError::NotSupported);
+        }
+        if len == 0 {
+            return Ok(Vec::new());
+        }
+        self.master.get_user_prot_info(len)
+    }
+
+    /// `mtd_read_user_prot_reg()`: the bytes read.
+    pub fn read_user_prot_reg(&self, from: u64, buf: &mut [u8]) -> Result<usize, MtdError> {
+        if !self.has_otp(otp_op::USER_READ) {
+            return Err(MtdError::NotSupported);
+        }
+        if buf.is_empty() {
+            return Ok(0);
+        }
+        self.master.read_user_prot_reg(from, buf)
+    }
+
+    /// `mtd_write_user_prot_reg()`: the bytes written. Writing
+    /// nothing at all (past the end of the area) is
+    /// [`MtdError::NoSpace`].
+    pub fn write_user_prot_reg(&self, to: u64, buf: &[u8]) -> Result<usize, MtdError> {
+        if !self.has_otp(otp_op::USER_WRITE) {
+            return Err(MtdError::NotSupported);
+        }
+        if buf.is_empty() {
+            return Ok(0);
+        }
+        match self.master.write_user_prot_reg(to, buf)? {
+            0 => Err(MtdError::NoSpace),
+            n => Ok(n),
+        }
+    }
+
+    /// `mtd_lock_user_prot_reg()`.
+    pub fn lock_user_prot_reg(&self, from: u64, len: u64) -> Result<(), MtdError> {
+        if !self.has_otp(otp_op::USER_LOCK) {
+            return Err(MtdError::NotSupported);
+        }
+        if len == 0 {
+            return Ok(());
+        }
+        self.master.lock_user_prot_reg(from, len)
+    }
+
+    /// `mtd_erase_user_prot_reg()`.
+    pub fn erase_user_prot_reg(&self, from: u64, len: u64) -> Result<(), MtdError> {
+        if !self.has_otp(otp_op::USER_ERASE) {
+            return Err(MtdError::NotSupported);
+        }
+        if len == 0 {
+            return Ok(());
+        }
+        self.master.erase_user_prot_reg(from, len)
     }
 
     /// Count bad and reserved blocks into this record's statistics,
