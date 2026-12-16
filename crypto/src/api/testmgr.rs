@@ -336,9 +336,155 @@ fn vectors(name: &str) -> Option<&'static [Vector]> {
         "hmac(sha3-256)" => HMAC_SHA3_256,
         "hmac(sha3-384)" => HMAC_SHA3_384,
         "hmac(sha3-512)" => HMAC_SHA3_512,
+        "blake2b-160" => BLAKE2B_160,
+        "blake2b-256" => BLAKE2B_256,
+        "blake2b-384" => BLAKE2B_384,
+        "blake2b-512" => BLAKE2B_512,
+        "blake2s-128" => BLAKE2S_128,
+        "blake2s-160" => BLAKE2S_160,
+        "blake2s-224" => BLAKE2S_224,
+        "blake2s-256" => BLAKE2S_256,
         _ => return None,
     })
 }
+
+// BLAKE2 (RFC 7693): the empty message, "abc" keyed with "Jefe", and a
+// 255-byte message 00..fe unkeyed (and, for the 512/256-bit names, keyed
+// with the reference KAT key 00..3f / 00..1f). Computed with Python's
+// `hashlib` (the BLAKE2 reference code); "abc" unkeyed at full length is
+// RFC 7693 Appendix A / B.
+const SEQ255: &str = "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f\
+     202122232425262728292a2b2c2d2e2f303132333435363738393a3b3c3d3e3f\
+     404142434445464748494a4b4c4d4e4f505152535455565758595a5b5c5d5e5f\
+     606162636465666768696a6b6c6d6e6f707172737475767778797a7b7c7d7e7f\
+     808182838485868788898a8b8c8d8e8f909192939495969798999a9b9c9d9e9f\
+     a0a1a2a3a4a5a6a7a8a9aaabacadaeafb0b1b2b3b4b5b6b7b8b9babbbcbdbebf\
+     c0c1c2c3c4c5c6c7c8c9cacbcccdcecfd0d1d2d3d4d5d6d7d8d9dadbdcdddedf\
+     e0e1e2e3e4e5e6e7e8e9eaebecedeeeff0f1f2f3f4f5f6f7f8f9fafbfcfdfe";
+const KEY64: &str = "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f\
+     202122232425262728292a2b2c2d2e2f303132333435363738393a3b3c3d3e3f";
+const KEY32: &str = "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f";
+static BLAKE2B_160: &[Vector] = &[
+    v("", "", "", "3345524abf6bbe1809449224b5972c41790b6cf2"),
+    v(JEFE, "", ABC, "c54f0157a473365614e6e6838971e4e20c4ceeaa"),
+    v("", "", SEQ255, "db5a3ce0593548c3931b518da2f02c0550694841"),
+];
+static BLAKE2B_256: &[Vector] = &[
+    v(
+        "",
+        "",
+        "",
+        "0e5751c026e543b2e8ab2eb06099daa1d1e5df47778f7787faab45cdf12fe3a8",
+    ),
+    v(
+        JEFE,
+        "",
+        ABC,
+        "1793e0eb540d233d2406fd93a8298ea97f3b2ed662e1e8ee4ade871ad110b028",
+    ),
+    v(
+        "",
+        "",
+        SEQ255,
+        "1d0850ee9bca0abc9601e9deabe1418fedec2fb6ac4150bd5302d2430f9be943",
+    ),
+];
+static BLAKE2B_384: &[Vector] = &[
+    v(
+        "",
+        "",
+        "",
+        "b32811423377f52d7862286ee1a72ee540524380fda1724a6f25d7978c6fd324\
+         4a6caf0498812673c5e05ef583825100",
+    ),
+    v(
+        JEFE,
+        "",
+        ABC,
+        "f9f30972bfcd20077dbaf9ae602414c254070613b25dd7ca8270e9153d847732\
+         4bd580eee83c897b83eed3a3f806045a",
+    ),
+    v(
+        "",
+        "",
+        SEQ255,
+        "cbc5a8273028ce5cf0ebe5651c5910ecf16b6f18e4dd28749a72c0dcf2110dca\
+         0a7bea48512a9ee96277ab0f8a12a3cb",
+    ),
+];
+static BLAKE2B_512: &[Vector] = &[
+    v(
+        "",
+        "",
+        ABC,
+        "ba80a53f981c4d0d6a2797b69f12f6e94c212f14685ac4b74b12bb6fdbffa2d1\
+         7d87c5392aab792dc252d5de4533cc9518d38aa8dbf1925ab92386edd4009923",
+    ),
+    v(
+        JEFE,
+        "",
+        ABC,
+        "e3273144bfa7f9fccd57a52f2b7e3b1a91207a669233c8e67ae06d8ddf45050e\
+         0e87162c463c402bbbe654a562b1abd5ba5477ed2501578099bd722b1911b5b3",
+    ),
+    v(
+        KEY64,
+        "",
+        SEQ255,
+        "142709d62e28fcccd0af97fad0f8465b971e82201dc51070faa0372aa43e9248\
+         4be1c1e73ba10906d5d1853db6a4106e0a7bf9800d373d6dee2d46d62ef2a461",
+    ),
+];
+static BLAKE2S_128: &[Vector] = &[
+    v("", "", "", "64550d6ffe2c0a01a14aba1eade0200c"),
+    v(JEFE, "", ABC, "684772f90e8af04e9bc631bd79ab122c"),
+    v("", "", SEQ255, "b504e782a6ba7a75eca305c265cf3633"),
+];
+static BLAKE2S_160: &[Vector] = &[
+    v("", "", "", "354c9c33f735962418bdacb9479873429c34916f"),
+    v(JEFE, "", ABC, "1ba240b674d6129c0101d1bb2e37642659cb75ea"),
+    v("", "", SEQ255, "2163455c5083ae10c0b7e9ca01e57d633e5c9e6e"),
+];
+static BLAKE2S_224: &[Vector] = &[
+    v(
+        "",
+        "",
+        "",
+        "1fa1291e65248b37b3433475b2a0dd63d54a11ecc4e3e034e7bc1ef4",
+    ),
+    v(
+        JEFE,
+        "",
+        ABC,
+        "47bb7f4e3d582de02a710d5495d89653edc4220ecea86e190c2fd973",
+    ),
+    v(
+        "",
+        "",
+        SEQ255,
+        "970d27de72e52a60dfeea96a2e3a6c848b93d6998fca9e171e3004bf",
+    ),
+];
+static BLAKE2S_256: &[Vector] = &[
+    v(
+        "",
+        "",
+        ABC,
+        "508c5e8c327c14e2e1a72ba34eeb452f37458b209ed63a294d999b4c86675982",
+    ),
+    v(
+        JEFE,
+        "",
+        ABC,
+        "c4fad4f19a99ab0ad11e04dbc24047cda8c394c1c7e9720c3c9742b9c1565a1b",
+    ),
+    v(
+        KEY32,
+        "",
+        SEQ255,
+        "3fb735061abc519dfe979e54c1ee5bfad0a9d858b3315bad34bde999efd724dd",
+    ),
+];
 
 // FIPS 202 "abc" digests and HMAC-SHA3 over RFC 2202's "Jefe" case,
 // computed with OpenSSL 3.5 (Python `hashlib` / `hmac`).
@@ -435,6 +581,14 @@ pub fn names() -> &'static [&'static str] {
         "hmac(sha3-256)",
         "hmac(sha3-384)",
         "hmac(sha3-512)",
+        "blake2b-160",
+        "blake2b-256",
+        "blake2b-384",
+        "blake2b-512",
+        "blake2s-128",
+        "blake2s-160",
+        "blake2s-224",
+        "blake2s-256",
     ]
 }
 

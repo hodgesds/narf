@@ -10,6 +10,8 @@
 // module here enters SIMD sections, which exist in the kernel and in host
 // unit tests only (`crate::simd::available`).
 #[cfg(any(test, feature = "kernel"))]
+pub(crate) mod blake2s;
+#[cfg(any(test, feature = "kernel"))]
 pub(crate) mod hashes;
 #[cfg(any(test, feature = "kernel"))]
 pub(crate) mod sha1;
