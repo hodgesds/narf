@@ -167,6 +167,7 @@ pub fn fs_error(e: MtdError) -> FsError {
         MtdError::Busy => FsError::Busy,
         MtdError::NoData => FsError::NoData,
         MtdError::CrossDevice => FsError::CrossDevice,
+        MtdError::OutOfRange => FsError::OutOfRange,
     }
 }
 

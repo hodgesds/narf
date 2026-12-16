@@ -163,7 +163,8 @@ impl From<MtdError> for UbiError {
             | MtdError::Io
             | MtdError::EraseFailed { .. }
             | MtdError::NoData
-            | MtdError::CrossDevice => UbiError::Io,
+            | MtdError::CrossDevice
+            | MtdError::OutOfRange => UbiError::Io,
         }
     }
 }

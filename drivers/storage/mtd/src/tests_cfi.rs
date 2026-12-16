@@ -1351,3 +1351,146 @@ fn smoke_cfi_amd_secsi() -> TestResult {
     TestResult::Pass
 }
 kernel_test_in!("drivers/storage/mtd", smoke_cfi_amd_secsi);
+
+fn smoke_mtd_nvmem_providers() -> TestResult {
+    use crate::nvmem::{self, NvmemCellInfo, NvmemSource, NvmemType};
+    use crate::partitions::{self, MtdPartition, ParserData};
+    use alloc::format;
+    let _g = RegistryGuard::new();
+    let data = ParserData {
+        of_node: None,
+        mtdparts: Some(""),
+    };
+
+    // A flash with protection registers: the OTP providers come with
+    // mtd_device_parse_register(), the device's own with
+    // add_mtd_device().
+    let Ok(mtd) = cfi::new_device("intel-otp", intel_otp_bank()) else {
+        return TestResult::Fail("Intel device refused");
+    };
+    let Ok(devs) = partitions::device_parse_register(&mtd, None, &data, &[]) else {
+        return TestResult::Fail("device_parse_register failed");
+    };
+    kt_assert_eq!(devs.len(), 1);
+    let provs = nvmem::of_mtd(&mtd);
+    kt_assert_eq!(provs.len(), 3);
+    let by = |s: NvmemSource| provs.iter().find(|d| d.source() == s).cloned();
+    let (Some(user), Some(fact), Some(whole)) = (
+        by(NvmemSource::UserOtp),
+        by(NvmemSource::FactoryOtp),
+        by(NvmemSource::Mtd),
+    ) else {
+        return TestResult::Fail("a provider is missing");
+    };
+    // NVMEM_DEVID_AUTO names; the MTD one is the device's name.
+    kt_assert_eq!(user.name(), format!("user-otp{}", user.id()).as_str());
+    kt_assert_eq!(fact.name(), format!("factory-otp{}", fact.id()).as_str());
+    kt_assert_eq!(whole.name(), format!("mtd{}", mtd.index()).as_str());
+    kt_assert!(user.id() != fact.id() && fact.id() != whole.id());
+    kt_assert!(nvmem::get(whole.name()).is_some_and(|d| Arc::ptr_eq(&d, &whole)));
+    // Sizes: the sums of the OTP regions (16 + 16 * 32 user bytes).
+    kt_assert_eq!(user.size(), 528);
+    kt_assert_eq!(fact.size(), 16);
+    kt_assert_eq!(whole.size(), mtd.size());
+    kt_assert_eq!(user.nvmem_type(), NvmemType::Otp);
+    kt_assert_eq!(whole.nvmem_type().sysfs_name(), "Unknown");
+    kt_assert_eq!(fact.nvmem_type().sysfs_name(), "OTP");
+    kt_assert!(whole.read_only() && whole.root_only());
+    kt_assert_eq!(whole.mode(), 0o400);
+
+    // Reads go through the OTP and array readers.
+    let mut f = [0u8; 16];
+    kt_assert_eq!(fact.read(0, &mut f), Ok(()));
+    kt_assert_eq!(
+        f,
+        [1, 2, 0x11, 0x12, 3, 4, 0x13, 0x14, 5, 6, 0x15, 0x16, 7, 8, 0x17, 0x18]
+    );
+    let data_w: Vec<u8> = (0..24u8).map(|i| i ^ 0xa5).collect();
+    kt_assert_eq!(mtd.write_user_prot_reg(500, &data_w), Ok(24));
+    let mut u = [0u8; 24];
+    kt_assert_eq!(user.read(500, &mut u), Ok(()));
+    kt_assert_eq!(&u[..], &data_w[..]);
+    // nvmem_access_locked(): -ERANGE past the end; up to it is fine.
+    kt_assert_eq!(user.read(520, &mut u), Err(MtdError::OutOfRange));
+    kt_assert_eq!(user.read(529, &mut []), Err(MtdError::OutOfRange));
+    kt_assert_eq!(user.read(528, &mut []), Ok(()));
+    kt_assert_eq!(MtdError::OutOfRange.errno(), 34);
+    let mut arr = [0u8; 32];
+    kt_assert_eq!(whole.read(0, &mut arr), Ok(()));
+    kt_assert!(arr.iter().all(|&b| b == 0xff));
+    // The sysfs file: clamped to the size, 0 bytes at or past it.
+    kt_assert_eq!(fact.bin_read(12, &mut arr), Ok(4));
+    kt_assert_eq!(&arr[..4], &[7, 8, 0x17, 0x18]);
+    kt_assert_eq!(fact.bin_read(16, &mut arr), Ok(0));
+    kt_assert_eq!(fact.bin_read(0, &mut []), Ok(0));
+    let root = narf_filesystem::sysfs::Kobject::new_root("nvmem-smoke");
+    let dir = narf_filesystem::sysfs::get_or_create_child(&root, fact.name());
+    nvmem::populate(&dir, &fact);
+    kt_assert_eq!(dir.attr_show("type").unwrap_or_default(), "OTP\n");
+    kt_assert_eq!(dir.attr_mode("nvmem"), Some(0o400));
+    kt_assert_eq!(dir.bin_attr_size("nvmem"), Some(16));
+    kt_assert_eq!(dir.bin_attr_read("nvmem", 14, &mut arr), Some(2));
+    kt_assert_eq!(&arr[..2], &[0x17, 0x18]);
+
+    // Cells: whole bytes, and a bit field shifted down
+    // (nvmem_shift_read_buffer_in_place()): bits 4..12 of 0x11 0x12
+    // are 0x21, and the byte past nbits is cleared.
+    let cell = NvmemCellInfo {
+        offset: 4,
+        bytes: 4,
+        ..NvmemCellInfo::default()
+    };
+    kt_assert_eq!(fact.cell_read(&cell), Ok(vec![3, 4, 0x13, 0x14]));
+    let bits = NvmemCellInfo {
+        offset: 2,
+        bytes: 0,
+        bit_offset: 4,
+        nbits: 8,
+    };
+    kt_assert_eq!(fact.cell_read(&bits), Ok(vec![0x21, 0x00]));
+    let past = NvmemCellInfo {
+        offset: 14,
+        bytes: 4,
+        ..NvmemCellInfo::default()
+    };
+    kt_assert_eq!(fact.cell_read(&past), Err(MtdError::OutOfRange));
+
+    // mtd_device_unregister() takes all three away; a reader holding
+    // one sees -ENODEV once the device is gone.
+    kt_assert_eq!(partitions::device_unregister(&mtd), Ok(()));
+    kt_assert!(nvmem::of_mtd(&mtd).is_empty());
+    kt_assert!(nvmem::get(fact.name()).is_none());
+    drop(devs);
+    drop(mtd);
+    kt_assert_eq!(fact.read(0, &mut f), Err(MtdError::NoDevice));
+
+    // Without protection registers the info hooks answer -ENODATA:
+    // no OTP providers, and registration still succeeds.
+    let Ok(plain) = cfi::new_device("intel", intel_bank()) else {
+        return TestResult::Fail("Intel device refused");
+    };
+    kt_assert!(partitions::device_parse_register(&plain, None, &data, &[]).is_ok());
+    let provs = nvmem::of_mtd(&plain);
+    kt_assert_eq!(provs.len(), 1);
+    kt_assert_eq!(provs[0].source(), NvmemSource::Mtd);
+
+    // Partitions are providers too; the master is not registered.
+    let _ = partitions::device_unregister(&plain);
+    let parts = [
+        MtdPartition::new("a", 0, 64 * 1024),
+        MtdPartition::new("b", 64 * 1024, 64 * 1024),
+    ];
+    let Ok(children) = partitions::device_parse_register(&plain, None, &data, &parts) else {
+        return TestResult::Fail("partitioned registration failed");
+    };
+    kt_assert!(nvmem::of_mtd(&plain).is_empty());
+    let Some(b) = nvmem::of_mtd(&children[1]).pop() else {
+        return TestResult::Fail("partition provider missing");
+    };
+    kt_assert_eq!(b.size(), 64 * 1024);
+    kt_assert_eq!(b.name(), format!("mtd{}", children[1].index()).as_str());
+    kt_assert_eq!(partitions::device_unregister(&plain), Ok(()));
+    kt_assert!(nvmem::of_mtd(&children[1]).is_empty());
+    TestResult::Pass
+}
+kernel_test_in!("drivers/storage/mtd", smoke_mtd_nvmem_providers);
