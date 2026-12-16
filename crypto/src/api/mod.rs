@@ -57,6 +57,7 @@
 
 pub mod generic;
 pub mod testmgr;
+pub mod user;
 
 use alloc::boxed::Box;
 use alloc::format;
