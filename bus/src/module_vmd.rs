@@ -316,8 +316,10 @@ unsafe fn setup_irq_domain(
     let outcome = (|| -> Result<(), i32> {
         for (i, &v) in vectors.iter().enumerate() {
             // SAFETY: this publish owns the bridge MSI-X table;
-            // the bridge is on the host segment (native path).
-            unsafe { table.program_vector(i as u16, 0, v) }.map_err(|_| -5)?;
+            // the bridge is on the host segment, so activate_vector
+            // takes the native path (no remap interposition), as in
+            // the built-in VMD driver.
+            unsafe { table.activate_vector(i as u16, v, None) }.map_err(|_| -5)?;
         }
         // VMCONFIG read-modify-write: clear MSI_RMP_DIS, preserve
         // firmware-owned fields.
