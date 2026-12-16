@@ -1753,6 +1753,103 @@ kernel_abi! {
         }
     }
 
+    /// Queue a crypto API algorithm served by this module (Linux
+    /// `crypto_register_alg`). `desc` is a `kabi_crypto::AlgDesc` of
+    /// `desc_len` bytes; the handle is written to `out_handle`. The
+    /// self-test runs after this call returns; poll
+    /// `narf_crypto_alg_state`. `-EINVAL` for a bad descriptor or
+    /// callback, `-EEXIST` for a driver name already queued.
+    ///
+    /// # Safety
+    /// `desc` must name `desc_len` readable bytes and `out_handle`
+    /// writable storage. Callback is valid module text with signature
+    /// `extern "C" fn(u64, u32, *const u8, usize, *mut u8, usize,
+    /// *mut usize) -> i32` (`kabi_crypto::AlgCallback`), mapped until
+    /// the algorithm is unregistered.
+    requires narf_capabilities::CapKind::HwCrypto;
+    fn narf_crypto_register_alg(version: u32, desc: *const u8, desc_len: usize, callback: usize, cookie: u64, out_handle: *mut u64) -> i32 {
+        if version != crate::kabi_crypto::VERSION
+            || desc.is_null()
+            || out_handle.is_null()
+            || desc_len != core::mem::size_of::<crate::kabi_crypto::AlgDesc>()
+        {
+            return -22;
+        }
+        // SAFETY: non-null, `desc_len` bytes promised readable; the
+        // descriptor is plain data, read unaligned.
+        let d = unsafe { desc.cast::<crate::kabi_crypto::AlgDesc>().read_unaligned() };
+        match crate::kabi_crypto::register_alg(crate::symbols::current_execution_id().0, &d, callback, cookie) {
+            Ok(handle) => {
+                // SAFETY: non-null; the module promises writable storage.
+                unsafe { out_handle.write_unaligned(handle) };
+                0
+            }
+            Err(e) => e,
+        }
+    }
+
+    /// Where this module's algorithm `handle` stands: 0 queued, 1 live,
+    /// `-ELIBBAD` failed its self-test, `-EEXIST` refused, `-ENOENT`
+    /// unknown.
+    ///
+    /// # Safety
+    /// None beyond the ABI's blanket contract; it holds the calling upcall.
+    requires narf_capabilities::CapKind::HwCrypto;
+    fn narf_crypto_alg_state(handle: u64) -> i32 {
+        crate::kabi_crypto::alg_state(crate::symbols::current_execution_id().0, handle)
+    }
+
+    /// Remove this module's algorithm `handle` from the crypto API
+    /// (Linux `crypto_unregister_alg`). Transforms still holding it fail
+    /// with `NotFound` from then on.
+    ///
+    /// # Safety
+    /// None beyond the ABI's blanket contract; it holds the calling upcall.
+    requires narf_capabilities::CapKind::HwCrypto;
+    fn narf_crypto_unregister_alg(handle: u64) -> i32 {
+        crate::kabi_crypto::unregister_alg(crate::symbols::current_execution_id().0, handle)
+    }
+
+    /// Register an entropy source (Linux `hwrng_register`); `quality`
+    /// is entropy bits per 1024 bits, 0 for the default. Errors are
+    /// `-EEXIST` (name taken), `-EINVAL`, `-EIO` (its init failed).
+    ///
+    /// # Safety
+    /// `name` must name `name_len` readable UTF-8 bytes. Callback is
+    /// valid module text with signature
+    /// `extern "C" fn(u64, *mut u8, usize, u32) -> i64`
+    /// (`kabi_crypto::RngCallback`), mapped until unregistered.
+    requires narf_capabilities::CapKind::HwCrypto;
+    fn narf_hwrng_register(version: u32, name: *const u8, name_len: usize, quality: u32, callback: usize, cookie: u64) -> i32 {
+        if version != crate::kabi_crypto::VERSION || name.is_null() || name_len == 0 || name_len > 64 {
+            return -22;
+        }
+        // SAFETY: non-null; the module promises `name_len` readable bytes.
+        let raw = unsafe { core::slice::from_raw_parts(name, name_len) };
+        let Ok(name) = core::str::from_utf8(raw) else {
+            return -22;
+        };
+        let quality = u16::try_from(quality).unwrap_or(u16::MAX);
+        crate::kabi_crypto::register_hwrng(crate::symbols::current_execution_id().0, name, quality, callback, cookie)
+    }
+
+    /// Remove this module's entropy source `name`.
+    ///
+    /// # Safety
+    /// `name` must name `name_len` readable bytes.
+    requires narf_capabilities::CapKind::HwCrypto;
+    fn narf_hwrng_unregister(name: *const u8, name_len: usize) -> i32 {
+        if name.is_null() || name_len == 0 || name_len > 64 {
+            return -22;
+        }
+        // SAFETY: non-null; the module promises `name_len` readable bytes.
+        let raw = unsafe { core::slice::from_raw_parts(name, name_len) };
+        let Ok(name) = core::str::from_utf8(raw) else {
+            return -22;
+        };
+        crate::kabi_crypto::unregister_hwrng(crate::symbols::current_execution_id().0, name)
+    }
+
     /// Copy the firmware's SMBIOS structure table, starting `off` bytes in,
     /// into `buf` (up to `len` bytes; `len` may be 0 to only size it). The
     /// table's total length is written through `out_total`. `-ENODATA` when

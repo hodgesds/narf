@@ -19,6 +19,7 @@ narf-drivers      = { path = "../" }
 narf-drivers-sound = { path = "../sound" }
 narf-drivers-leds  = { path = "../leds" }
 narf-capabilities = { path = "../../capabilities" }
+narf-crypto       = { path = "../../crypto" }
 narf-interrupts   = { path = "../../interrupts" }
 narf-scheduler    = { path = "../../scheduler" }
 narf-time         = { path = "../../time" }
@@ -36,6 +37,8 @@ narf-kernel-test  = { path = "../../verification/kernel-test" }
 narf-drivers-virtio-blk = { path = "blk" }
 narf-drivers-i2c = { path = "../i2c" }
 async-trait       = "0.1"
+narf-console      = { path = "../../console" }
+zeroize           = { version = "1", default-features = false, features = ["alloc"] }
 
 [features]
 # Leave virtio-blk PCI functions to the loadable `virtio_blk` module

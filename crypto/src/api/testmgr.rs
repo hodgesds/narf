@@ -1,7 +1,27 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 // SPDX-FileCopyrightText: NARF contributors
+// Copyright (c) 2002 James Morris <jmorris@intercode.com.au>
+// Copyright (c) 2002 Jean-Francois Dive <jef@linuxbe.org>
+// Copyright (c) 2007 Nokia Siemens Networks
+// Copyright (c) 2008 Herbert Xu <herbert@gondor.apana.org.au>
+// Copyright (c) 2019 Google LLC
+// Copyright (c) 2010, Intel Corporation.
 // Related Linux source (v7.4-rc5): crypto/testmgr.c, crypto/testmgr.h.
 //   https://github.com/torvalds/linux/blob/v7.4-rc5/crypto/testmgr.c
+// Linux sources for portions of this file:
+// - crypto/testmgr.h (GPL-2.0-or-later)
+//   Derived work from Linux: https://github.com/torvalds/linux/blob/v7.3-rc4/crypto/testmgr.h
+//   Original authors: James Morris, Jean-Francois Dive, Herbert Xu,
+//   Aidan O'Mahony, Adrian Hoban, Gabriele Paoloni, Tadeusz Struk
+//   (RFC 4106 AES-GCM vectors, Intel Corporation), and the contributors
+//   of the RFC 4309 / 4543 ESP and the XCTR / HCTR2 vectors (Google LLC,
+//   from the HCTR2 reference implementation).
+//   Used here: the rfc4106(gcm(aes)), rfc4309(ccm(aes)),
+//   rfc4543(gcm(aes)), xctr(aes) and hctr2(aes) vectors as testmgr.h
+//   carries them, and the ecb(des3_ede) and cbc(des3_ede) vectors
+//   (des3_ede_tv_template, des3_ede_cbc_tv_template; OpenSSL-derived,
+//   as testmgr.h notes).
+// Modified for NARF. Attribution updated 2026-12-15.
 // Linux kernel credits: see LICENSES.md.
 
 //! Known-answer self-tests run on every registration (Linux
@@ -15,9 +35,11 @@
 //! form), 9 and 18; SP 800-38B D.1/D.2, SP 800-38C C.1-C.3, RFC 3610,
 //! RFC 3566, RFC 3962, RFC 8452 Appendix A, and the HCTR2 reference
 //! implementation's XCTR and HCTR2 vectors and the RFC 4106 / 4309 /
-//! 4543 ESP vectors as Linux's `crypto/testmgr.h` carries them. Each
-//! was rechecked against an independent implementation when this table
-//! was written. Skciphers are checked in both directions, AEADs also
+//! 4543 ESP vectors as Linux's `crypto/testmgr.h` carries them, and
+//! for TDEA the OpenSSL-derived vectors `testmgr.h` carries
+//! (`des3_ede_tv_template`, `des3_ede_cbc_tv_template`). Each was
+//! rechecked against an independent implementation (OpenSSL 3.5 for
+//! TDEA) when this table was written. Skciphers are checked in both directions, AEADs also
 //! for rejecting a corrupted tag.
 //!
 //! The asymmetric and generator kinds have their own vector shapes
@@ -272,6 +294,36 @@ static GCM_AES: &[Vector] = &[
         tag: 12,
     },
 ];
+// Linux crypto/testmgr.h des3_ede_tv_template[0..3] (GPL-2.0-or-later;
+// holders in this file's header; the template credits OpenSSL).
+static ECB_DES3_EDE: &[Vector] = &[
+    v(
+        "0123456789abcdef5555555555555555fedcba9876543210",
+        "",
+        "736f6d6564617461",
+        "18d748e563620572",
+    ),
+    v(
+        "0352020767208217860287665908219864056abdfea93457",
+        "",
+        "7371756967676c65",
+        "c07d2a0fa566fa30",
+    ),
+    v(
+        "10461034899880209107d0158919010119079210981a0101",
+        "",
+        "0000000000000000",
+        "e1ef62c332fe825b",
+    ),
+];
+// Linux crypto/testmgr.h des3_ede_cbc_tv_template[0], first four blocks
+// (GPL-2.0-or-later; holders in this file's header).
+static CBC_DES3_EDE: &[Vector] = &[v(
+    "e9c0ff2e760b6424444d995a12d640c0eac284e81495dbe8",
+    "7d3388930f93b242",
+    "6f54206f614d796e532063656572737454206f6f4d206e612079655372637465",
+    "0e2db6973c5633f4671721c76e8ad54974b34905c51cd0ed12565c5396b6007d",
+)];
 static CHACHAPOLY: &[Vector] = &[Vector {
     key: "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f",
     iv: "000102030405060708090a0b",
@@ -748,15 +800,21 @@ pub(crate) struct AkVector {
     pub ct: &'static str,
 }
 
-/// DRBG vector in the CAVS no-prediction-resistance shape:
-/// instantiate(`seed`, `pers`); reseed(`reseed`, "") when given;
-/// generate(`addtl1`); generate(`addtl2`) must return `out`.
+/// DRBG vector in the CAVS shape (Linux `struct drbg_testvec`):
+/// instantiate(`seed`, `pers`); test entropy `entpr1`; reseed
+/// (`reseed`, `reseed_addtl`) when given; generate(`addtl1`); test
+/// entropy `entpr2`; generate(`addtl2`) must return `out`. A
+/// prediction-resistant DRBG reseeds from the test entropy before
+/// each generate; others leave `entpr*` empty.
 pub(crate) struct RngVector {
     pub seed: &'static str,
     pub pers: &'static str,
     pub reseed: &'static str,
+    pub reseed_addtl: &'static str,
     pub addtl1: &'static str,
     pub addtl2: &'static str,
+    pub entpr1: &'static str,
+    pub entpr2: &'static str,
     pub out: &'static str,
 }
 
@@ -773,11 +831,11 @@ pub(crate) struct KemVector {
 }
 
 fn sig_vectors(name: &str) -> Option<&'static [SigVector]> {
-    super::generic::sig_kat(name)
+    super::generic::sig_kat(name).or_else(|| crate::slhdsa::api::sig_kat(name))
 }
 
 fn kpp_vectors(name: &str) -> Option<&'static [KppVector]> {
-    super::generic::kpp_kat(name)
+    super::generic::kpp_kat(name).or_else(|| crate::x25519::api::kpp_kat(name))
 }
 
 fn ak_vectors(name: &str) -> Option<&'static [AkVector]> {
@@ -786,13 +844,17 @@ fn ak_vectors(name: &str) -> Option<&'static [AkVector]> {
 }
 
 fn rng_vectors(name: &str) -> Option<&'static [RngVector]> {
-    let _ = name;
-    None
+    super::drbg::kat(name)
+}
+
+/// Generators tested only for instantiating (Linux `alg_test_null`):
+/// a noise source has no known answer.
+fn null_tested(name: &str) -> bool {
+    name == "jitterentropy_rng"
 }
 
 fn kem_vectors(name: &str) -> Option<&'static [KemVector]> {
-    let _ = name;
-    None
+    crate::mlkem::api::kem_kat(name).or_else(|| crate::hybrid::api::kem_kat(name))
 }
 
 fn vectors(name: &str) -> Option<&'static [Vector]> {
@@ -815,6 +877,8 @@ fn vectors(name: &str) -> Option<&'static [Vector]> {
         "ctr(aes)" => CTR_AES,
         "xts(aes)" => XTS_AES,
         "gcm(aes)" => GCM_AES,
+        "ecb(des3_ede)" => ECB_DES3_EDE,
+        "cbc(des3_ede)" => CBC_DES3_EDE,
         "rfc7539(chacha20,poly1305)" => CHACHAPOLY,
         "sha3-224" => SHA3_224,
         "sha3-256" => SHA3_256,
@@ -902,7 +966,9 @@ pub fn has_vectors(name: &str) -> bool {
         || kpp_vectors(name).is_some()
         || ak_vectors(name).is_some()
         || rng_vectors(name).is_some()
+        || null_tested(name)
         || kem_vectors(name).is_some()
+        || super::templates_net::has_vectors(name)
 }
 
 /// Names that have vectors, for documentation and tests.
@@ -926,6 +992,8 @@ pub fn names() -> &'static [&'static str] {
         "ctr(aes)",
         "xts(aes)",
         "gcm(aes)",
+        "ecb(des3_ede)",
+        "cbc(des3_ede)",
         "rfc7539(chacha20,poly1305)",
         "sha3-224",
         "sha3-256",
@@ -1063,13 +1131,16 @@ fn rng_ok(r: &dyn super::RngImpl, t: &RngVector) -> bool {
     let Ok(mut st) = r.instantiate(&unhex(t.seed), &unhex(t.pers)) else {
         return false;
     };
-    if !t.reseed.is_empty() && st.reseed(&unhex(t.reseed), &[]).is_err() {
+    st.set_entropy(&unhex(t.entpr1));
+    if !t.reseed.is_empty() && st.reseed(&unhex(t.reseed), &unhex(t.reseed_addtl)).is_err() {
         return false;
     }
     let mut buf = vec![0u8; out.len()];
-    st.generate(&unhex(t.addtl1), &mut buf).is_ok()
-        && st.generate(&unhex(t.addtl2), &mut buf).is_ok()
-        && buf == out
+    if st.generate(&unhex(t.addtl1), &mut buf).is_err() {
+        return false;
+    }
+    st.set_entropy(&unhex(t.entpr2));
+    st.generate(&unhex(t.addtl2), &mut buf).is_ok() && buf == out
 }
 
 fn kem_ok(k: &dyn super::KemImpl, t: &KemVector) -> bool {
@@ -1106,11 +1177,20 @@ fn all<T>(vecs: Option<&'static [T]>, ok: impl Fn(&T) -> bool) -> bool {
 /// Run `name`'s vectors against `imp`. True only when at least one
 /// vector applied and every applicable one matched.
 pub fn run(info: &AlgInfo, imp: &Imp) -> bool {
+    if let Some(passed) = super::templates_net::self_test(info, imp) {
+        return passed;
+    }
     match imp {
         Imp::Sig(s) => return all(sig_vectors(&info.name), |t| sig_ok(s.as_ref(), t)),
         Imp::Kpp(k) => return all(kpp_vectors(&info.name), |t| kpp_ok(k.as_ref(), t)),
         Imp::Akcipher(a) => return all(ak_vectors(&info.name), |t| ak_ok(a.as_ref(), t)),
-        Imp::Rng(r) => return all(rng_vectors(&info.name), |t| rng_ok(r.as_ref(), t)),
+        Imp::Rng(r) => {
+            if null_tested(&info.name) {
+                return r.instantiate_fresh(0, &[]).is_ok();
+            }
+            let vecs = rng_vectors(&info.driver).or_else(|| rng_vectors(&info.name));
+            return all(vecs, |t| rng_ok(r.as_ref(), t));
+        }
         Imp::Kem(k) => return all(kem_vectors(&info.name), |t| kem_ok(k.as_ref(), t)),
         Imp::Hash(_) | Imp::Skcipher(_) | Imp::Aead(_) => {}
     }
@@ -1251,6 +1331,9 @@ fn pick_key(rng: &mut Prng, info: &AlgInfo) -> Vec<u8> {
 /// for opening their own output and refusing a corrupted tag); other
 /// kinds rely on their known-answer vectors and return true.
 pub fn fuzz(info: &AlgInfo, imp: &Imp, reference: &Imp, iters: usize) -> bool {
+    if let Some(agreed) = super::templates_net::fuzz(info, imp, reference, iters) {
+        return agreed;
+    }
     let mut rng = Prng(seed_of(&info.driver));
     for _ in 0..iters {
         let key = pick_key(&mut rng, info);
