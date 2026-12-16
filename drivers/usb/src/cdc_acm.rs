@@ -100,8 +100,8 @@ use crate::cdc::{CDC_SUBCLASS_ACM, USB_CLASS_CDC_COMM, USB_CLASS_CDC_DATA};
 use crate::serial::port::{apply_plan, ControlTransport, ControlXfer};
 use crate::xhci::{EndpointConfig, EndpointKind, PortSpeed, Xhci, XhciError};
 
-/// `bmRequestType` for ACM class requests (Host-to-Device, Class,
-/// Interface recipient — USB 2.0 §9.3).
+// `bmRequestType` for ACM class requests (Host-to-Device, Class,
+// Interface recipient — USB 2.0 §9.3).
 
 /// One bound CDC-ACM device. Held in the global [`ACM_DEVICES`]
 /// registry; the supervisor drains its bulk-IN endpoint each cycle
