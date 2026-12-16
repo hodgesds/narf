@@ -382,8 +382,12 @@ refuses with -EOPNOTSUPP), so existing implementers need no change.
   address-list sync through `DeviceControl` (`macsec_change_mtu` -ERANGE,
   `macsec_set_mac_address`, `macsec_dev_change_rx_flags`,
   `macsec_dev_set_rx_mode`), the software datapath (`macsec_start_xmit` /
-  `macsec_encrypt` with GCM-AES-128/256 and XPN through
-  `narf_crypto::gcm::Key`, `macsec_handle_frame` as the lower device's
+  `macsec_encrypt` with GCM-AES-128/256 and XPN through the crypto API's
+  `gcm(aes)`: one transform per SA (`macsec_alloc_tfm`) from
+  `narf_crypto::api::alloc_aead_sync`, i.e. synchronous implementations
+  only (`CRYPTO_ALG_ASYNC` masked, as mac80211 allocates; Linux macsec
+  accepts async and parks the skb), each request run to completion with
+  no lock held; `macsec_handle_frame` as the lower device's
   `rx_handler`: SecTAG validation, replay window, validation modes,
   `macsec_post_decrypt`, `handle_not_macsec`, the `nosci` path) and the
   counters Linux keeps (per-SA / per-SC / per-SecY, `tstats` packets and
@@ -3272,7 +3276,7 @@ its Ethernet driver brings up a link. References (public-only):
   ExtensionType values (server_name = 0, supported_versions = 43,
   key_share = 51, etc.). **No crypto** — codec-only.
 
-### TLS 1.3 client (`tls_client`, `tls_x25519`, `tls_x509`)
+### TLS 1.3 client (`tls_client`, `tls_crypto`, `tls_x25519`, `tls_x509`)
 - **RFC 8446** — TLS 1.3 (E. Rescorla, Aug 2018). §4.1.2 ClientHello
   (extension order: SNI, renegotiation_info, supported_groups,
   session_ticket, key_share, supported_versions,
@@ -3296,15 +3300,28 @@ its Ethernet driver brings up a link. References (public-only):
   suites/groups/sig-algs, hostname-check flag); `RootStore`
   (empty by default, `add_root_der` provisioning; a pinned
   non-CA cert authenticates only itself as a leaf, never as an
-  issuer). Production ciphersuites: TLS_AES_128_GCM_SHA256
-  (0x1301) + TLS_CHACHA20_POLY1305_SHA256 (0x1302); groups:
-  X25519 only; signature schemes: rsa_pkcs1_sha256,
-  ecdsa_secp256r1_sha256, rsa_pss_rsae_sha256, ed25519 (SHA-256
-  only — no SHA-384 suite, no P-384). Cert validity uses an
-  injected `now_unix`; the caller owns clock accuracy (no
-  SNTP/NTP client in tree). Known gap: no full ChaCha handshake
-  fixture (record layer + derivation covered; a ChaCha handshake
-  needs re-signing CertificateVerify for a different transcript).
+  issuer). Production ciphersuites (`Cipher`): TLS_AES_128_GCM_SHA256
+  (0x1301), TLS_AES_256_GCM_SHA384 (0x1302) and
+  TLS_CHACHA20_POLY1305_SHA256 (0x1303); a ServerHello selecting a
+  suite not offered is refused. Record protection, the key schedule
+  and the Ed25519 / ECDSA checks run on the kernel crypto API (the
+  X25519 key share does not): per direction and key change one
+  `alloc_aead` transform
+  (`gcm(aes)` / `rfc7539(chacha20,poly1305)`, any implementation, as
+  Linux's software TLS path takes); HKDF and the transcript hash over
+  `hmac(sha256|sha384)` / `sha256|sha384` (`tls_crypto::SuiteHash`);
+  signatures through `tls_crypto::verify` (`alloc_sig`: `ed25519`,
+  `ecdsa-nist-p256`, `ecdsa-nist-p384`; RSA PKCS#1 v1.5 / PSS on the
+  `tls_x509` verifier until the API registers RSA signature names).
+  `tls_crypto::TLS_SCHEMES` is the SignatureScheme table. Groups:
+  X25519 only; signature schemes offered: rsa_pkcs1_sha256,
+  ecdsa_secp256r1_sha256, ecdsa_secp384r1_sha384 (only when an
+  `ecdsa-nist-p384` implementation is registered), rsa_pss_rsae_sha256,
+  ed25519. X.509: `Spki::EcP384` keys (secp384r1) and
+  `SigAlg::EcdsaSha384` (ecdsa-with-SHA384) parse; a P-384 check fails
+  closed without an `ecdsa-nist-p384` implementation. Cert validity uses
+  an injected `now_unix`; the caller owns clock accuracy (no SNTP/NTP
+  client in tree).
 
 ### HTTP/1.1 framing (`http`)
 - **RFC 9112** — HTTP/1.1 (R. Fielding et al, June 2022). §3

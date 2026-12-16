@@ -39,13 +39,13 @@ use aes_gcm::{
     aead::{AeadInPlace, KeyInit},
     Aes128Gcm, Key as GcmKey, Nonce as GcmNonce,
 };
-use narf_crypto::hkdf::{hkdf_extract, hmac_sha256};
 
 use crate::tls_client::{
     aead_open, aead_seal, build_client_hello, derive_handshake_secrets, derive_secret,
     hkdf_expand_label, traffic_keys, Cipher, ClientConfig, SliceTransport, TlsClient, TlsError,
 };
-use crate::tls_x509::{parse_certificate, sha256, RootStore, X509Error};
+use crate::tls_crypto::SuiteHash;
+use crate::tls_x509::{parse_certificate, RootStore, X509Error};
 use narf_kernel_test::{kernel_test_in, kt_assert, kt_assert_eq, TestResult};
 
 /// Hex decoder for the trace constants.
@@ -328,59 +328,101 @@ fn rfc_store() -> RootStore<'static> {
 
 // ─── Tests ──────────────────────────────────────────────────────────────────
 
-/// The key schedule against every intermediate value in RFC 8448 §3.
+/// A crypto API failure.
+fn api<E>(_: E) -> &'static str {
+    "crypto API"
+}
+
+/// `cond` or the failure `msg`.
+fn chk(cond: bool, msg: &'static str) -> Result<(), &'static str> {
+    if cond {
+        Ok(())
+    } else {
+        Err(msg)
+    }
+}
+
+/// The key schedule against every intermediate value in RFC 8448 §3,
+/// through the crypto API's SHA-256 / HMAC-SHA-256.
 fn key_schedule_matches_rfc8448() -> TestResult {
+    match key_schedule_rfc8448() {
+        Ok(()) => TestResult::Pass,
+        Err(e) => TestResult::Fail(e),
+    }
+}
+
+fn key_schedule_rfc8448() -> Result<(), &'static str> {
+    let h = SuiteHash::Sha256;
     let ch = &hex(CLIENT_HELLO_RECORD)[5..];
     let sh = &hex(SERVER_HELLO_RECORD)[5..];
     let mut transcript = Vec::with_capacity(ch.len() + sh.len());
     transcript.extend_from_slice(ch);
     transcript.extend_from_slice(sh);
+    let empty = h.digest(b"").map_err(api)?;
 
     // Early secret + derived (empty transcript hash).
-    let early = hkdf_extract(None, &[0u8; 32]);
-    kt_assert_eq!(early, arr32(EARLY_SECRET));
-    let derived = derive_secret(&early, "derived", &sha256(b""));
-    kt_assert_eq!(derived, arr32(DERIVED_SECRET));
+    let early = h.hkdf_extract(None, &[0u8; 32]).map_err(api)?;
+    chk(early[..] == arr32(EARLY_SECRET), "early secret")?;
+    let derived = derive_secret(h, &early, "derived", &empty).map_err(|_| "derived")?;
+    chk(derived[..] == arr32(DERIVED_SECRET), "derived secret")?;
 
     // Handshake secret + traffic secrets/keys.
     let (c_keys, s_keys, c_hs, s_hs, hs_secret) =
-        derive_handshake_secrets(Cipher::Aes128Gcm, &arr32(SHARED_SECRET), &transcript);
-    kt_assert_eq!(hs_secret, arr32(HANDSHAKE_SECRET));
-    kt_assert_eq!(c_hs, arr32(C_HS_TRAFFIC));
-    kt_assert_eq!(s_hs, arr32(S_HS_TRAFFIC));
-    kt_assert_eq!(&c_keys.key[..16], arr16(C_HS_KEY).as_slice());
-    kt_assert_eq!(c_keys.iv, arr12(C_HS_IV));
-    kt_assert_eq!(&s_keys.key[..16], arr16(S_HS_KEY).as_slice());
-    kt_assert_eq!(s_keys.iv, arr12(S_HS_IV));
+        derive_handshake_secrets(Cipher::Aes128Gcm, &arr32(SHARED_SECRET), &transcript)
+            .map_err(|_| "handshake secrets")?;
+    chk(hs_secret[..] == arr32(HANDSHAKE_SECRET), "handshake secret")?;
+    chk(c_hs[..] == arr32(C_HS_TRAFFIC), "c hs traffic")?;
+    chk(s_hs[..] == arr32(S_HS_TRAFFIC), "s hs traffic")?;
+    let key = |secret: &[u8]| hkdf_expand_label(h, secret, "key", b"", 16).map_err(api);
+    chk(
+        key(c_hs.as_slice())?[..] == arr16(C_HS_KEY),
+        "client handshake key",
+    )?;
+    chk(c_keys.iv == arr12(C_HS_IV), "client handshake iv")?;
+    chk(
+        key(s_hs.as_slice())?[..] == arr16(S_HS_KEY),
+        "server handshake key",
+    )?;
+    chk(s_keys.iv == arr12(S_HS_IV), "server handshake iv")?;
+    chk(c_keys.aead.info().name == "gcm(aes)", "record transform")?;
 
     // Master secret + application traffic secrets/keys. The transcript
     // is now CH || SH || EE || Cert || CV || server Finished.
     let mut full = transcript.clone();
     full.extend_from_slice(&flight_plaintext());
-    let derived2 = derive_secret(&hs_secret, "derived", &sha256(b""));
-    let master = hkdf_extract(Some(&derived2), &[0u8; 32]);
-    kt_assert_eq!(master, arr32(MASTER_SECRET));
-    let th = sha256(&full);
-    let c_ap = derive_secret(&master, "c ap traffic", &th);
-    let s_ap = derive_secret(&master, "s ap traffic", &th);
-    kt_assert_eq!(c_ap, arr32(C_AP_TRAFFIC));
-    kt_assert_eq!(s_ap, arr32(S_AP_TRAFFIC));
-    let c_ap_keys = traffic_keys(Cipher::Aes128Gcm, &c_ap);
-    let s_ap_keys = traffic_keys(Cipher::Aes128Gcm, &s_ap);
-    kt_assert_eq!(&c_ap_keys.key[..16], arr16(C_AP_KEY).as_slice());
-    kt_assert_eq!(c_ap_keys.iv, arr12(C_AP_IV));
-    kt_assert_eq!(&s_ap_keys.key[..16], arr16(S_AP_KEY).as_slice());
-    kt_assert_eq!(s_ap_keys.iv, arr12(S_AP_IV));
+    let derived2 = derive_secret(h, &hs_secret, "derived", &empty).map_err(api)?;
+    let master = h
+        .hkdf_extract(Some(derived2.as_slice()), &[0u8; 32])
+        .map_err(api)?;
+    chk(master[..] == arr32(MASTER_SECRET), "master secret")?;
+    let th = h.digest(&full).map_err(api)?;
+    let c_ap = derive_secret(h, &master, "c ap traffic", &th).map_err(api)?;
+    let s_ap = derive_secret(h, &master, "s ap traffic", &th).map_err(api)?;
+    chk(c_ap[..] == arr32(C_AP_TRAFFIC), "c ap traffic")?;
+    chk(s_ap[..] == arr32(S_AP_TRAFFIC), "s ap traffic")?;
+    let c_ap_keys = traffic_keys(Cipher::Aes128Gcm, &c_ap).map_err(api)?;
+    let s_ap_keys = traffic_keys(Cipher::Aes128Gcm, &s_ap).map_err(api)?;
+    chk(
+        key(c_ap.as_slice())?[..] == arr16(C_AP_KEY),
+        "client application key",
+    )?;
+    chk(c_ap_keys.iv == arr12(C_AP_IV), "client application iv")?;
+    chk(
+        key(s_ap.as_slice())?[..] == arr16(S_AP_KEY),
+        "server application key",
+    )?;
+    chk(s_ap_keys.iv == arr12(S_AP_IV), "server application iv")?;
 
     // Exporter + resumption masters.
-    let exp = derive_secret(&master, "exp master", &th);
-    kt_assert_eq!(exp, arr32(EXP_MASTER));
+    let exp = derive_secret(h, &master, "exp master", &th).map_err(api)?;
+    chk(exp[..] == arr32(EXP_MASTER), "exporter master")?;
     let mut with_client_finished = full.clone();
     with_client_finished.extend_from_slice(&hex(
         "14000020a8ec436d677634ae525ac1fcebe11a039ec17694fac6e98527b642f2edd5ce61",
     ));
-    let res = derive_secret(&master, "res master", &sha256(&with_client_finished));
-    kt_assert_eq!(res, arr32(RES_MASTER));
+    let th2 = h.digest(&with_client_finished).map_err(api)?;
+    let res = derive_secret(h, &master, "res master", &th2).map_err(api)?;
+    chk(res[..] == arr32(RES_MASTER), "resumption master")?;
 
     // Finished verify_data values.
     // The server Finished verify_data is over the transcript WITHOUT
@@ -389,17 +431,20 @@ fn key_schedule_matches_rfc8448() -> TestResult {
     // not for this one.
     let mut pre_finished = full.clone();
     pre_finished.truncate(pre_finished.len() - hex(SERVER_FINISHED).len());
-    let s_finished_key = hkdf_expand_label(&s_hs, "finished", b"", 32);
-    kt_assert_eq!(
-        hmac_sha256(&s_finished_key, &sha256(&pre_finished)).as_slice(),
-        hex(SERVER_FINISHED_VERIFY).as_slice()
-    );
-    let c_finished_key = hkdf_expand_label(&c_hs, "finished", b"", 32);
-    kt_assert_eq!(
-        hmac_sha256(&c_finished_key, &sha256(&full)).as_slice(),
-        hex(CLIENT_FINISHED_VERIFY).as_slice()
-    );
-    TestResult::Pass
+    let s_finished_key = hkdf_expand_label(h, &s_hs, "finished", b"", 32).map_err(api)?;
+    let s_th = h.digest(&pre_finished).map_err(api)?;
+    let s_fin = h.hmac(&s_finished_key, &s_th).map_err(api)?;
+    chk(
+        s_fin[..] == hex(SERVER_FINISHED_VERIFY)[..],
+        "server Finished",
+    )?;
+    let c_finished_key = hkdf_expand_label(h, &c_hs, "finished", b"", 32).map_err(api)?;
+    let c_fin = h.hmac(&c_finished_key, &th).map_err(api)?;
+    chk(
+        c_fin[..] == hex(CLIENT_FINISHED_VERIFY)[..],
+        "client Finished",
+    )?;
+    Ok(())
 }
 
 kernel_test_in!("net/tls", key_schedule_matches_rfc8448);
@@ -494,83 +539,84 @@ fn full_handshake_matches_rfc8448() -> TestResult {
 
 kernel_test_in!("net/tls", full_handshake_matches_rfc8448);
 
-/// ChaCha20-Poly1305 at the record layer: key derivation (32-byte
-/// keys), seal/open round-trip, cross-check of the seal against the
-/// in-tree AEAD directly (same nonce/AAD), and tag failure.
-///
-/// A full ChaCha handshake against the trace is not possible without
-/// re-signing CertificateVerify for a different transcript (the trace
-/// server's private key is published in RFC 8448 §2, but this lane
-/// does not implement RSA signing); the record layer and derivation
-/// are the client-specific ChaCha logic, and they are covered here.
+/// The record layer on the crypto API for each suite's AEAD: a record
+/// sealed through the suite's transform equals an independent seal
+/// (in-tree ChaCha20-Poly1305 / RustCrypto AES-GCM) with the same key,
+/// nonce (IV XOR seq) and AAD; it opens, and a flipped tag fails.
 fn chacha_record_layer() -> TestResult {
+    match record_layer_each_suite() {
+        Ok(()) => TestResult::Pass,
+        Err(e) => TestResult::Fail(e),
+    }
+}
+
+fn record_layer_each_suite() -> Result<(), &'static str> {
+    use aes_gcm::Aes256Gcm;
     use narf_crypto::aead::chacha20_poly1305_seal;
 
-    let secret = [7u8; 32];
-    let keys = traffic_keys(Cipher::ChaCha20Poly1305, &secret);
-    kt_assert_eq!(keys.key_len, 32);
-    kt_assert_eq!(
-        keys.key,
-        hkdf_expand_label(&secret, "key", b"", 32).as_slice()
-    );
-    kt_assert_eq!(
-        keys.iv,
-        hkdf_expand_label(&secret, "iv", b"", 12).as_slice()
-    );
-
+    let secret = [7u8; 48];
     let aad = [0x17u8, 0x03, 0x03, 0x00, 0x1a];
-    let mut plaintext = b"hello tls".to_vec();
-    let tag = aead_seal(Cipher::ChaCha20Poly1305, &keys, 5, &aad, &mut plaintext);
-
-    // Independent seal with the same nonce (IV XOR seq 5).
-    let mut nonce = keys.iv;
-    for (i, b) in 5u64.to_be_bytes().iter().enumerate() {
-        nonce[4 + i] ^= b;
-    }
-    let mut expected = b"hello tls".to_vec();
-    let tag2 = chacha20_poly1305_seal(&keys.key, &nonce, &aad, &mut expected);
-    kt_assert_eq!(tag, tag2);
-    kt_assert_eq!(plaintext, expected);
-
-    // Open round-trips; a flipped tag fails.
-    let mut ct = plaintext.clone();
-    kt_assert!(aead_open(
-        Cipher::ChaCha20Poly1305,
-        &keys,
-        5,
-        &aad,
-        &mut ct,
-        &tag
-    ));
-    kt_assert_eq!(ct, b"hello tls");
-    let mut bad_tag = tag;
-    bad_tag[0] ^= 1;
-    let mut ct2 = plaintext.clone();
-    kt_assert!(!aead_open(
-        Cipher::ChaCha20Poly1305,
-        &keys,
-        5,
-        &aad,
-        &mut ct2,
-        &bad_tag
-    ));
-
-    // The AES path round-trips too (16-byte keys).
-    let aes_keys = traffic_keys(Cipher::Aes128Gcm, &secret);
-    kt_assert_eq!(aes_keys.key_len, 16);
-    let mut pt = b"aes test".to_vec();
-    let tag = aead_seal(Cipher::Aes128Gcm, &aes_keys, 0, &aad, &mut pt);
-    let mut ct = pt.clone();
-    kt_assert!(aead_open(
+    for cipher in [
         Cipher::Aes128Gcm,
-        &aes_keys,
-        0,
-        &aad,
-        &mut ct,
-        &tag
-    ));
-    kt_assert_eq!(ct, b"aes test");
-    TestResult::Pass
+        Cipher::Aes256Gcm,
+        Cipher::ChaCha20Poly1305,
+    ] {
+        let h = cipher.hash();
+        let secret = &secret[..h.digest_len()];
+        let keys = traffic_keys(cipher, secret).map_err(|_| "traffic keys")?;
+        let key = hkdf_expand_label(h, secret, "key", b"", cipher.key_len()).map_err(|_| "key")?;
+        let iv = hkdf_expand_label(h, secret, "iv", b"", 12).map_err(|_| "iv")?;
+        chk(keys.iv[..] == iv[..], "record IV")?;
+
+        let mut plaintext = b"hello tls".to_vec();
+        let tag = aead_seal(&keys, 5, &aad, &mut plaintext).map_err(|_| "seal")?;
+
+        // Independent seal with the same nonce (IV XOR seq 5).
+        let mut nonce = keys.iv;
+        for (i, b) in 5u64.to_be_bytes().iter().enumerate() {
+            nonce[4 + i] ^= b;
+        }
+        let mut expected = b"hello tls".to_vec();
+        let tag2: [u8; 16] = match cipher {
+            Cipher::ChaCha20Poly1305 => {
+                let k: [u8; 32] = key[..].try_into().map_err(|_| "key length")?;
+                chacha20_poly1305_seal(&k, &nonce, &aad, &mut expected)
+            }
+            Cipher::Aes128Gcm => Aes128Gcm::new(GcmKey::<Aes128Gcm>::from_slice(&key))
+                .encrypt_in_place_detached(GcmNonce::from_slice(&nonce), &aad, &mut expected)
+                .map_err(|_| "aes-128-gcm")?
+                .into(),
+            Cipher::Aes256Gcm => Aes256Gcm::new(GcmKey::<Aes256Gcm>::from_slice(&key))
+                .encrypt_in_place_detached(GcmNonce::from_slice(&nonce), &aad, &mut expected)
+                .map_err(|_| "aes-256-gcm")?
+                .into(),
+        };
+        chk(tag == tag2, "tag differs from the independent seal")?;
+        chk(
+            plaintext == expected,
+            "ciphertext differs from the independent seal",
+        )?;
+
+        // Open round-trips; a flipped tag fails.
+        let mut ct = plaintext.clone();
+        chk(aead_open(&keys, 5, &aad, &mut ct, &tag), "open")?;
+        chk(ct == b"hello tls", "opened plaintext")?;
+        let mut bad_tag = tag;
+        bad_tag[0] ^= 1;
+        let mut ct2 = plaintext.clone();
+        chk(
+            !aead_open(&keys, 5, &aad, &mut ct2, &bad_tag),
+            "flipped tag opened",
+        )?;
+        chk(ct2 == plaintext, "failed open changed the ciphertext")?;
+        // The wrong sequence number fails too.
+        let mut ct3 = plaintext.clone();
+        chk(
+            !aead_open(&keys, 6, &aad, &mut ct3, &tag),
+            "wrong sequence opened",
+        )?;
+    }
+    Ok(())
 }
 
 kernel_test_in!("net/tls", chacha_record_layer);

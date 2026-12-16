@@ -278,45 +278,36 @@ impl VirtioRngPci {
     }
 }
 
-/// Fill a full 32-byte seed from a read closure, looping over
-/// partial completions the way a virtio-rng device is allowed to
-/// produce them (VirtIO 1.2 §5.4: the device fills the offered
-/// buffer and reports how much it wrote; a short completion is
-/// normal, not an error). The closure is the seam the smokes drive
-/// without hardware; production passes `|b| ctrl.read_bytes(b)`.
-/// `pub(crate)` so the crate's smoke tests can drive it directly.
-///
-/// A zero-progress completion — the device completes a request
-/// having written nothing — can never satisfy a 32-byte seed, so
-/// it fails as a stalled device (`CompletionTimeout`) instead of
-/// spinning forever on a device that will never make progress.
-pub(crate) fn fill_seed_from_reads(
-    buf: &mut [u8; 32],
+/// The hwrng source name (Linux `virtio_rng.%d`; NARF binds one
+/// controller).
+pub const HWRNG_NAME: &str = "virtio_rng.0";
+
+/// One device read on the hwrng contract (Linux `virtio_read`): the
+/// count the device wrote, which may be short or zero (the core
+/// treats a zero as an empty read), and any transport failure as a
+/// device error. The closure is the seam the smokes drive without
+/// hardware; production passes `|b| ctrl.read_bytes(b)`.
+pub(crate) fn hwrng_read_from(
+    buf: &mut [u8],
     read: &mut dyn FnMut(&mut [u8]) -> Result<usize, VirtioPciError>,
-) -> Result<(), VirtioPciError> {
-    let mut filled = 0;
-    while filled < buf.len() {
-        match read(&mut buf[filled..])? {
-            0 => return Err(VirtioPciError::CompletionTimeout),
-            n => filled += n,
-        }
+) -> Result<usize, narf_crypto::hwrng::HwRngError> {
+    match read(buf) {
+        Ok(n) => Ok(n.min(buf.len())),
+        Err(_) => Err(narf_crypto::hwrng::HwRngError::Io),
     }
-    Ok(())
 }
 
-/// The csprng seed draw for a probed virtio-rng controller: loop
-/// `read_bytes` until a full 32-byte seed is filled, mapping every
-/// virtio failure — including "no controller" — to the pool's
-/// `EntropyUnavailable` at the boundary. Registered with the pool
-/// by [`probe`]; see `narf_filesystem::csprng::VirtioRng` for the
-/// class semantics (degraded, host-provided, never key-generation).
-fn fill_seed_from_controller(
-    buf: &mut [u8; 32],
-) -> Result<(), narf_filesystem::csprng::CsprngError> {
-    let filled = with_controller(|ctrl| fill_seed_from_reads(buf, &mut |b| ctrl.read_bytes(b)));
-    match filled {
-        Some(Ok(())) => Ok(()),
-        _ => Err(narf_filesystem::csprng::CsprngError::EntropyUnavailable),
+/// The probed controller as an hwrng source. Quality is left to the
+/// core's default (1024), as Linux's virtio-rng does. Reads are
+/// serialized by the controller lock and complete or time out within
+/// `read_bytes`'s one-second bound, with or without `wait`.
+#[derive(Debug)]
+struct VirtioHwRng;
+
+impl narf_crypto::hwrng::HwRng for VirtioHwRng {
+    fn read(&self, buf: &mut [u8], _wait: bool) -> Result<usize, narf_crypto::hwrng::HwRngError> {
+        with_controller(|ctrl| hwrng_read_from(buf, &mut |b| ctrl.read_bytes(b)))
+            .unwrap_or(Err(narf_crypto::hwrng::HwRngError::NoDevice))
     }
 }
 
@@ -340,12 +331,12 @@ pub fn probe(device: BusDevice, cap: Cap<BusDeviceCap, Write>) -> Result<(), nar
         Err(_) => return Err(narf_bus::ProbeError::BadDevice),
     };
     *CONTROLLER.lock() = Some(dev);
-    // Wire the probed device into the csprng ladder as the
-    // explicitly-labelled VirtioRng class (issue #1074): the pool
-    // seeds from this draw only when no architectural source exists,
-    // and the next fill after probe is what seeds (see
-    // `narf_filesystem::csprng::register_virtio_rng_source`).
-    narf_filesystem::csprng::register_virtio_rng_source(fill_seed_from_controller);
+    // Register with the hwrng core (Linux `virtrng_scan` →
+    // `hwrng_register`): its feeder credits the bytes to the csprng
+    // pool, which seeds from them as the labelled HwRng class only
+    // when no architectural source exists (issue #1074), and
+    // /dev/hwrng serves them while this source is current.
+    let _ = narf_crypto::hwrng::register(HWRNG_NAME, 0, alloc::sync::Arc::new(VirtioHwRng));
     narf_drivers::record_bound(narf_drivers::BoundDriver {
         name: alloc::string::String::from("vrng0"),
         kind: narf_drivers::BoundKind::Rng,

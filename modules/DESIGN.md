@@ -82,6 +82,18 @@ the module polls its DMA and MMIO state over the PCI task-context
 call gate. Device-context retirement withdraws the adapter and
 blocks DMA before releasing outstanding job buffers.
 
+Crypto offload modules register algorithms and entropy sources
+through the `HwCrypto`-gated exports in `kabi_crypto.rs`
+(`narf_crypto_register_alg`, `narf_crypto_alg_state`,
+`narf_crypto_unregister_alg`, `narf_hwrng_register`,
+`narf_hwrng_unregister`): a plain-data `AlgDesc` or a name and quality,
+plus one C-ABI callback each. The kernel never calls a module from
+inside one of that module's own export calls, so a registered
+algorithm's self-test runs later from a kernel task, once the module
+is Live; the module polls `narf_crypto_alg_state` for the outcome.
+Unregistering or unloading removes both kinds and fails transforms
+still held with `NotFound` rather than calling freed module text.
+
 The newest cap-gated family is `PlatformDriver` (`CapKind::PlatformDriver`,
 `0x008B`), added for ACPI platform drivers as loadable modules
 (tracker #2448): `narf_register_acpi_driver` / `narf_unregister_acpi_driver`,

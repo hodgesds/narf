@@ -2,19 +2,31 @@
 // SPDX-FileCopyrightText: NARF contributors
 // Linux kernel credits: see LICENSES.md.
 
-//! TLS 1.3 client (RFC 8446) over the in-tree software crypto.
+//! TLS 1.3 client (RFC 8446) on the kernel crypto API.
 //!
 //! A transport-agnostic, synchronous client: handshake + HKDF key
 //! schedule + AEAD record protection + server certificate-chain
 //! verification. No PSK, no 0-RTT, no early data, no resumption —
 //! those are remainders, documented at the bottom of this file.
 //!
-//! Ciphersuites: `TLS_AES_128_GCM_SHA256` (0x1301) and
-//! `TLS_CHACHA20_POLY1305_SHA256` (0x1302) only — the in-tree HKDF is
-//! SHA-256 only, so there is no SHA-384 suite and no P-384. Key
-//! exchange is X25519 only; the signature schemes offered are
-//! `rsa_pkcs1_sha256`, `ecdsa_secp256r1_sha256`,
-//! `rsa_pss_rsae_sha256` and `ed25519` (all SHA-256).
+//! Ciphersuites: `TLS_AES_128_GCM_SHA256` (0x1301),
+//! `TLS_AES_256_GCM_SHA384` (0x1302) and `TLS_CHACHA20_POLY1305_SHA256`
+//! (0x1303). The cryptography is the crypto API's: record protection is
+//! an AEAD transform per direction and key (`gcm(aes)`,
+//! `rfc7539(chacha20,poly1305)`), allocated at each key change, never
+//! per record; the key schedule is HKDF over `hmac(sha256)` /
+//! `hmac(sha384)` and the transcript hash `sha256` / `sha384`
+//! ([`crate::tls_crypto`]); signatures go through `alloc_sig`
+//! (`ed25519`, `ecdsa-nist-p256`, `ecdsa-nist-p384`; RSA on the in-tree
+//! verifier until the API has RSA signature names). Whichever
+//! implementation the API selects runs, CPU instructions or an offload
+//! engine (any implementation, as Linux's software TLS path takes),
+//! each request run to completion in place: the client runs in task
+//! context with no lock held. Key exchange is X25519 only; the
+//! signature schemes offered are `rsa_pkcs1_sha256`,
+//! `ecdsa_secp256r1_sha256`, `ecdsa_secp384r1_sha384` (when an
+//! `ecdsa-nist-p384` implementation is registered),
+//! `rsa_pss_rsae_sha256` and `ed25519`.
 //!
 //! The root store starts empty: there are no baked-in public roots.
 //! Callers provision roots with [`RootStore::add_root_der`] (for
@@ -42,19 +54,11 @@
 //!   a `CertificateRequest` is answered with an empty `Certificate`
 //!   (and no `CertificateVerify`), per RFC 8446 §4.4.2/§4.4.3.
 //! - `NewSessionTicket` messages are parsed and discarded.
-//! - P-384 / SHA-384: no SHA-384 HKDF in tree.
 
 use alloc::vec::Vec;
 use core::fmt::{Debug, Formatter};
 
-use aes_gcm::{
-    aead::{AeadInPlace, KeyInit},
-    Aes128Gcm, Key as GcmKey, Nonce as GcmNonce,
-};
-use narf_crypto::aead::{chacha20_poly1305_open, chacha20_poly1305_seal};
-use narf_crypto::ed25519::{ed25519_verify, PublicKey as EdPublicKey, Signature as EdSignature};
-use narf_crypto::hkdf::{hkdf_expand, hkdf_extract, hmac_sha256};
-use narf_crypto::p256::ecdsa::verify_p256;
+use narf_crypto::api::{alloc_aead, run_sync, AeadTfm, CryptoError};
 use narf_crypto::try_fill_random_bytes;
 
 use crate::tls::{
@@ -72,11 +76,10 @@ use crate::tls::{
     SIG_ED25519, SIG_RSA_PKCS1_SHA256, SIG_RSA_PSS_RSAE_SHA256, TLS_VERSION_TLS_1_0,
     TLS_VERSION_TLS_1_2, TLS_VERSION_TLS_1_3,
 };
+use crate::tls::{CIPHER_TLS_AES_256_GCM_SHA384, SIG_ECDSA_SECP384R1_SHA384};
+use crate::tls_crypto::{self as tc, Curve, PubKey, Secret, SigError, SuiteHash};
 use crate::tls_x25519::{x25519, x25519_public};
-use crate::tls_x509::{
-    int_to_fixed32, parse_certificate, pkcs1_v15_verify_sha256, pss_verify_sha256, sha256,
-    Certificate, RootStore, Spki, X509Error,
-};
+use crate::tls_x509::{parse_certificate, Certificate, RootStore, Spki, X509Error};
 
 // ─── Errors ─────────────────────────────────────────────────────────────────
 
@@ -334,12 +337,16 @@ pub struct ClientConfig<'a> {
     /// Injected ephemeral X25519 private key (fixtures). `None` →
     /// entropy.
     pub ephemeral_private: Option<[u8; 32]>,
-    /// Ciphersuites offered, in preference order. Default: the two
-    /// implemented suites, AES-128-GCM first.
+    /// Ciphersuites offered, in preference order. Default: the three
+    /// implemented suites, AES-128-GCM first. A ServerHello selecting a
+    /// suite not offered here is refused.
     pub offered_suites: &'a [u16],
     /// Named groups offered for key_share. Default: X25519 only.
     pub offered_groups: &'a [u16],
-    /// Signature schemes offered. Default: the four SHA-256 schemes.
+    /// Signature schemes offered. Default: every scheme of
+    /// [`crate::tls_crypto::TLS_SCHEMES`] the crypto API can check
+    /// (`ecdsa_secp384r1_sha384` only with an `ecdsa-nist-p384`
+    /// implementation registered).
     pub offered_sig_algs: &'a [u16],
     /// Offer `psk_key_exchange_modes` (fixture seam only — the RFC
     /// 8448 trace includes it). Production: `false`; this client
@@ -368,15 +375,26 @@ impl<'a> ClientConfig<'a> {
             ephemeral_private: None,
             offered_suites: &[
                 CIPHER_TLS_AES_128_GCM_SHA256,
+                CIPHER_TLS_AES_256_GCM_SHA384,
                 CIPHER_TLS_CHACHA20_POLY1305_SHA256,
             ],
             offered_groups: &[GROUP_X25519],
-            offered_sig_algs: &[
-                SIG_RSA_PKCS1_SHA256,
-                SIG_ECDSA_SECP256R1_SHA256,
-                SIG_RSA_PSS_RSAE_SHA256,
-                SIG_ED25519,
-            ],
+            offered_sig_algs: if tc::curve_available(Curve::P384) {
+                &[
+                    SIG_RSA_PKCS1_SHA256,
+                    SIG_ECDSA_SECP256R1_SHA256,
+                    SIG_ECDSA_SECP384R1_SHA384,
+                    SIG_RSA_PSS_RSAE_SHA256,
+                    SIG_ED25519,
+                ]
+            } else {
+                &[
+                    SIG_RSA_PKCS1_SHA256,
+                    SIG_ECDSA_SECP256R1_SHA256,
+                    SIG_RSA_PSS_RSAE_SHA256,
+                    SIG_ED25519,
+                ]
+            },
             offer_psk_modes: false,
             record_size_limit: None,
             offer_renegotiation_info: false,
@@ -387,14 +405,22 @@ impl<'a> ClientConfig<'a> {
 
 // ─── Key schedule (RFC 8446 §7.1) ───────────────────────────────────────────
 
-/// HKDF-Expand-Label(Secret, Label, Context, Length) — RFC 8446 §7.1.
-/// The label is prefixed with `"tls13 "`.
+/// A crypto API failure in the key schedule or the record layer. The
+/// suites' algorithms are always registered (the generic set), so this
+/// is an internal error.
+fn crypto_err(_: CryptoError) -> TlsError {
+    TlsError::Internal
+}
+
+/// HKDF-Expand-Label(Secret, Label, Context, Length) — RFC 8446 §7.1,
+/// over the suite's hash. The label is prefixed with `"tls13 "`.
 pub(crate) fn hkdf_expand_label(
-    secret: &[u8; 32],
+    hash: SuiteHash,
+    secret: &[u8],
     label: &str,
     context: &[u8],
     len: usize,
-) -> Vec<u8> {
+) -> Result<Secret, TlsError> {
     let mut full_label = Vec::with_capacity(6 + label.len());
     full_label.extend_from_slice(b"tls13 ");
     full_label.extend_from_slice(label.as_bytes());
@@ -404,45 +430,50 @@ pub(crate) fn hkdf_expand_label(
     info.extend_from_slice(&full_label);
     info.push(context.len() as u8);
     info.extend_from_slice(context);
-    hkdf_expand(secret, &info, len)
+    hash.hkdf_expand(secret, &info, len).map_err(crypto_err)
 }
 
 /// Derive-Secret(Secret, Label, Messages) — RFC 8446 §7.1:
-/// `HKDF-Expand-Label(Secret, Label, Hash(Messages), 32)`. The caller
-/// passes the already-hashed transcript.
+/// `HKDF-Expand-Label(Secret, Label, Hash(Messages), Hash.length)`. The
+/// caller passes the already-hashed transcript.
 pub(crate) fn derive_secret(
-    secret: &[u8; 32],
+    hash: SuiteHash,
+    secret: &[u8],
     label: &str,
-    transcript_hash: &[u8; 32],
-) -> [u8; 32] {
-    let out = hkdf_expand_label(secret, label, transcript_hash, 32);
-    out.try_into()
-        .expect("hkdf_expand_label(32) returns 32 bytes")
+    transcript_hash: &[u8],
+) -> Result<Secret, TlsError> {
+    hkdf_expand_label(hash, secret, label, transcript_hash, hash.digest_len())
 }
 
-/// The traffic keys for one direction: AEAD key + per-record IV.
-#[derive(Debug, Clone)]
+/// `Hash(transcript)` under the suite's hash.
+fn transcript_hash(hash: SuiteHash, transcript: &[u8]) -> Result<Vec<u8>, TlsError> {
+    hash.digest(transcript).map_err(crypto_err)
+}
+
+/// Record protection for one direction (RFC 8446 §7.3): the suite's
+/// AEAD transform keyed with `[sender]_write_key`, and
+/// `[sender]_write_iv`.
+#[derive(Debug)]
 pub(crate) struct TrafficKeys {
-    /// AEAD key; only the first `key_len` bytes are used.
-    pub(crate) key: [u8; 32],
-    /// Key length in bytes (16 for AES-128-GCM, 32 for ChaCha20).
-    pub(crate) key_len: usize,
+    /// The keyed AEAD (16-byte tags).
+    pub(crate) aead: AeadTfm,
     /// Per-record IV (12 bytes).
     pub(crate) iv: [u8; 12],
 }
 
-pub(crate) fn traffic_keys(cipher: Cipher, secret: &[u8; 32]) -> TrafficKeys {
-    let key_len = match cipher {
-        Cipher::Aes128Gcm => 16,
-        Cipher::ChaCha20Poly1305 => 32,
-    };
-    let key_bytes = hkdf_expand_label(secret, "key", b"", key_len);
-    let iv_bytes = hkdf_expand_label(secret, "iv", b"", 12);
-    let mut key = [0u8; 32];
-    key[..key_len].copy_from_slice(&key_bytes);
+/// The traffic keys for `secret`: the key and IV derived with the
+/// suite's hash, the key set into a fresh API transform of the suite's
+/// AEAD (allocated once per key change).
+pub(crate) fn traffic_keys(cipher: Cipher, secret: &[u8]) -> Result<TrafficKeys, TlsError> {
+    let hash = cipher.hash();
+    let key = hkdf_expand_label(hash, secret, "key", b"", cipher.key_len())?;
+    let iv_bytes = hkdf_expand_label(hash, secret, "iv", b"", 12)?;
+    let mut aead = alloc_aead(cipher.aead_name()).map_err(crypto_err)?;
+    aead.setkey(&key).map_err(crypto_err)?;
+    aead.set_tag_len(16).map_err(crypto_err)?;
     let mut iv = [0u8; 12];
     iv.copy_from_slice(&iv_bytes);
-    TrafficKeys { key, key_len, iv }
+    Ok(TrafficKeys { aead, iv })
 }
 
 /// The negotiated ciphersuite.
@@ -450,16 +481,53 @@ pub(crate) fn traffic_keys(cipher: Cipher, secret: &[u8; 32]) -> TrafficKeys {
 pub enum Cipher {
     /// `TLS_AES_128_GCM_SHA256` (0x1301).
     Aes128Gcm,
-    /// `TLS_CHACHA20_POLY1305_SHA256` (0x1302).
+    /// `TLS_AES_256_GCM_SHA384` (0x1302).
+    Aes256Gcm,
+    /// `TLS_CHACHA20_POLY1305_SHA256` (0x1303).
     ChaCha20Poly1305,
 }
 
 impl Cipher {
-    fn from_u16(v: u16) -> Option<Self> {
+    /// The suite for a CipherSuite code point.
+    pub fn from_u16(v: u16) -> Option<Self> {
         match v {
             CIPHER_TLS_AES_128_GCM_SHA256 => Some(Cipher::Aes128Gcm),
+            CIPHER_TLS_AES_256_GCM_SHA384 => Some(Cipher::Aes256Gcm),
             CIPHER_TLS_CHACHA20_POLY1305_SHA256 => Some(Cipher::ChaCha20Poly1305),
             _ => None,
+        }
+    }
+
+    /// The CipherSuite code point.
+    pub fn suite(self) -> u16 {
+        match self {
+            Cipher::Aes128Gcm => CIPHER_TLS_AES_128_GCM_SHA256,
+            Cipher::Aes256Gcm => CIPHER_TLS_AES_256_GCM_SHA384,
+            Cipher::ChaCha20Poly1305 => CIPHER_TLS_CHACHA20_POLY1305_SHA256,
+        }
+    }
+
+    /// The suite's hash (HKDF and transcript).
+    pub fn hash(self) -> SuiteHash {
+        match self {
+            Cipher::Aes256Gcm => SuiteHash::Sha384,
+            Cipher::Aes128Gcm | Cipher::ChaCha20Poly1305 => SuiteHash::Sha256,
+        }
+    }
+
+    /// AEAD key length.
+    pub fn key_len(self) -> usize {
+        match self {
+            Cipher::Aes128Gcm => 16,
+            Cipher::Aes256Gcm | Cipher::ChaCha20Poly1305 => 32,
+        }
+    }
+
+    /// The crypto API name of the suite's AEAD.
+    pub fn aead_name(self) -> &'static str {
+        match self {
+            Cipher::Aes128Gcm | Cipher::Aes256Gcm => "gcm(aes)",
+            Cipher::ChaCha20Poly1305 => "rfc7539(chacha20,poly1305)",
         }
     }
 }
@@ -481,29 +549,28 @@ fn record_nonce(iv: &[u8; 12], seq: u64) -> [u8; 12] {
 /// 16-byte tag. `aad` is the 5-byte record header that will be sent
 /// (RFC 8446 §5.2: the additional data is the record header itself).
 pub(crate) fn aead_seal(
-    cipher: Cipher,
     keys: &TrafficKeys,
     seq: u64,
     aad: &[u8],
     plaintext: &mut [u8],
-) -> [u8; 16] {
+) -> Result<[u8; 16], TlsError> {
     let nonce = record_nonce(&keys.iv, seq);
-    match cipher {
-        Cipher::Aes128Gcm => {
-            let cipher = Aes128Gcm::new(GcmKey::<Aes128Gcm>::from_slice(&keys.key[..keys.key_len]));
-            cipher
-                .encrypt_in_place_detached(GcmNonce::from_slice(&nonce), aad, plaintext)
-                .expect("aes-gcm seal cannot fail on valid inputs")
-                .into()
-        }
-        Cipher::ChaCha20Poly1305 => chacha20_poly1305_seal(&keys.key, &nonce, aad, plaintext),
+    let mut data = Vec::with_capacity(plaintext.len() + 16);
+    data.extend_from_slice(plaintext);
+    let out = run_sync(keys.aead.seal(&nonce, aad.to_vec(), data)).map_err(crypto_err)?;
+    if out.len() != plaintext.len() + 16 {
+        return Err(TlsError::Internal);
     }
+    let (ct, tag) = out.split_at(plaintext.len());
+    plaintext.copy_from_slice(ct);
+    let mut t = [0u8; 16];
+    t.copy_from_slice(tag);
+    Ok(t)
 }
 
 /// Decrypt `ciphertext` in place under `keys`/`seq`; returns `false`
 /// when the tag does not verify (nothing is decrypted then).
 pub(crate) fn aead_open(
-    cipher: Cipher,
     keys: &TrafficKeys,
     seq: u64,
     aad: &[u8],
@@ -511,19 +578,15 @@ pub(crate) fn aead_open(
     tag: &[u8; 16],
 ) -> bool {
     let nonce = record_nonce(&keys.iv, seq);
-    match cipher {
-        Cipher::Aes128Gcm => {
-            let cipher = Aes128Gcm::new(GcmKey::<Aes128Gcm>::from_slice(&keys.key[..keys.key_len]));
-            cipher
-                .decrypt_in_place_detached(
-                    GcmNonce::from_slice(&nonce),
-                    aad,
-                    ciphertext,
-                    tag.into(),
-                )
-                .is_ok()
+    let mut sealed = Vec::with_capacity(ciphertext.len() + 16);
+    sealed.extend_from_slice(ciphertext);
+    sealed.extend_from_slice(tag);
+    match run_sync(keys.aead.open(&nonce, aad.to_vec(), sealed)) {
+        Ok(pt) if pt.len() == ciphertext.len() => {
+            ciphertext.copy_from_slice(&pt);
+            true
         }
-        Cipher::ChaCha20Poly1305 => chacha20_poly1305_open(&keys.key, &nonce, aad, ciphertext, tag),
+        _ => false,
     }
 }
 
@@ -730,8 +793,21 @@ enum Protection {
 #[derive(Debug, Clone)]
 enum LeafKey {
     Rsa { n: Vec<u8>, e: u32 },
-    EcP256 { point: [u8; 65] },
+    Ec { curve: Curve, point: Vec<u8> },
     Ed25519 { point: [u8; 32] },
+}
+
+impl LeafKey {
+    fn key(&self) -> PubKey<'_> {
+        match self {
+            LeafKey::Rsa { n, e } => PubKey::Rsa { n, e: *e },
+            LeafKey::Ec { curve, point } => PubKey::Ec {
+                curve: *curve,
+                point,
+            },
+            LeafKey::Ed25519 { point } => PubKey::Ed25519(point),
+        }
+    }
 }
 
 /// A TLS 1.3 client connection. Created by [`TlsClient::connect`]
@@ -748,16 +824,16 @@ pub struct TlsClient<'a, T: Transport> {
     hs_client: Option<TrafficKeys>,
     hs_server: Option<TrafficKeys>,
     /// Handshake traffic secrets (needed for Finished keys; the
-    /// `TrafficKeys` hold only the derived key/iv).
-    hs_client_secret: Option<[u8; 32]>,
-    hs_server_secret: Option<[u8; 32]>,
+    /// `TrafficKeys` hold only the keyed AEAD and the IV).
+    hs_client_secret: Option<Secret>,
+    hs_server_secret: Option<Secret>,
     /// Handshake secret (needed for the application-traffic secrets
     /// derived after the server Finished).
-    handshake_secret: Option<[u8; 32]>,
+    handshake_secret: Option<Secret>,
     ap_client: Option<TrafficKeys>,
     ap_server: Option<TrafficKeys>,
-    client_ap_secret: Option<[u8; 32]>,
-    server_ap_secret: Option<[u8; 32]>,
+    client_ap_secret: Option<Secret>,
+    server_ap_secret: Option<Secret>,
     client_seq: u64,
     server_seq: u64,
     client_protection: Protection,
@@ -871,11 +947,15 @@ impl<'a, T: Transport> TlsClient<'a, T> {
                 return Err(TlsError::UnsupportedGroup);
             }
             // RFC 8446 §4.4.1: the transcript becomes
-            // message_hash(ClientHello1) || HRR, then ClientHello2.
-            let ch1_hash = sha256(&self.transcript);
-            let mut new_transcript = Vec::with_capacity(4 + 32 + server_hello.len() + 4);
+            // message_hash(ClientHello1) || HRR, then ClientHello2, under
+            // the hash of the suite the HRR selects (§4.1.4: the
+            // ServerHello must select it too).
+            let hrr_suite = hrr_cipher(&server_hello, self.config.offered_suites)?;
+            self.cipher = Some(hrr_suite);
+            let ch1_hash = transcript_hash(hrr_suite.hash(), &self.transcript)?;
+            let mut new_transcript = Vec::with_capacity(4 + 48 + server_hello.len() + 4);
             new_transcript.push(HS_MESSAGE_HASH);
-            new_transcript.extend_from_slice(&[0, 0, 32]);
+            new_transcript.extend_from_slice(&[0, 0, ch1_hash.len() as u8]);
             new_transcript.extend_from_slice(&ch1_hash);
             new_transcript.push(HS_SERVER_HELLO);
             new_transcript
@@ -908,14 +988,17 @@ impl<'a, T: Transport> TlsClient<'a, T> {
 
         // Parse the (real) ServerHello and derive handshake secrets.
         let (suite, server_pub) = parse_server_hello(&server_hello)?;
-        let cipher = Cipher::from_u16(suite).ok_or(TlsError::UnsupportedCipher)?;
+        let cipher = Cipher::from_u16(suite)
+            .filter(|c| self.config.offered_suites.contains(&c.suite()))
+            .filter(|c| self.cipher.is_none_or(|hrr| hrr == *c))
+            .ok_or(TlsError::UnsupportedCipher)?;
         self.cipher = Some(cipher);
         let shared =
             x25519(&self.ephemeral_private, &server_pub).ok_or(TlsError::KeyExchangeFailed)?;
         self.transcript
             .extend_from_slice(&handshake_message_bytes(HS_SERVER_HELLO, &server_hello));
         let (hs_client, hs_server, hs_client_secret, hs_server_secret, handshake_secret) =
-            derive_handshake_secrets(cipher, &shared, &self.transcript);
+            derive_handshake_secrets(cipher, &shared, &self.transcript)?;
         self.hs_client = Some(hs_client);
         self.hs_server = Some(hs_server);
         self.hs_client_secret = Some(hs_client_secret);
@@ -958,7 +1041,7 @@ impl<'a, T: Transport> TlsClient<'a, T> {
                     if !saw_certificate {
                         return Err(TlsError::UnexpectedMessage);
                     }
-                    verify_certificate_verify(leaf, &body, &self.transcript)?;
+                    verify_certificate_verify(cipher.hash(), leaf, &body, &self.transcript)?;
                     self.transcript
                         .extend_from_slice(&handshake_message_bytes(msg_type, &body));
                     saw_cert_verify = true;
@@ -967,11 +1050,13 @@ impl<'a, T: Transport> TlsClient<'a, T> {
                     if !saw_certificate || !saw_cert_verify {
                         return Err(TlsError::UnexpectedMessage);
                     }
-                    let Some(hs_server_secret) = self.hs_server_secret else {
+                    let Some(hs_server_secret) = &self.hs_server_secret else {
                         return Err(TlsError::Internal);
                     };
-                    let finished_key = hkdf_expand_label(&hs_server_secret, "finished", b"", 32);
-                    verify_finished(&finished_key, &body, &self.transcript)?;
+                    let h = cipher.hash();
+                    let finished_key =
+                        hkdf_expand_label(h, hs_server_secret, "finished", b"", h.digest_len())?;
+                    verify_finished(h, &finished_key, &body, &self.transcript)?;
                     self.transcript
                         .extend_from_slice(&handshake_message_bytes(msg_type, &body));
                     break;
@@ -992,17 +1077,20 @@ impl<'a, T: Transport> TlsClient<'a, T> {
         }
 
         // Application secrets (RFC 8446 §7.1).
-        let Some(handshake_secret) = self.handshake_secret else {
+        let Some(handshake_secret) = &self.handshake_secret else {
             return Err(TlsError::Internal);
         };
-        let derived = derive_secret(&handshake_secret, "derived", &sha256(b""));
-        let master_secret = hkdf_extract(Some(&derived), &[0u8; 32]);
-        let th = sha256(&self.transcript);
-        let cipher = self.cipher.ok_or(TlsError::Internal)?;
-        let c_ap = derive_secret(&master_secret, "c ap traffic", &th);
-        let s_ap = derive_secret(&master_secret, "s ap traffic", &th);
-        self.ap_client = Some(traffic_keys(cipher, &c_ap));
-        self.ap_server = Some(traffic_keys(cipher, &s_ap));
+        let h = cipher.hash();
+        let empty_hash = transcript_hash(h, b"")?;
+        let derived = derive_secret(h, handshake_secret, "derived", &empty_hash)?;
+        let master_secret = h
+            .hkdf_extract(Some(derived.as_slice()), &[0u8; 48][..h.digest_len()])
+            .map_err(crypto_err)?;
+        let th = transcript_hash(h, &self.transcript)?;
+        let c_ap = derive_secret(h, &master_secret, "c ap traffic", &th)?;
+        let s_ap = derive_secret(h, &master_secret, "s ap traffic", &th)?;
+        self.ap_client = Some(traffic_keys(cipher, &c_ap)?);
+        self.ap_server = Some(traffic_keys(cipher, &s_ap)?);
         self.client_ap_secret = Some(c_ap);
         self.server_ap_secret = Some(s_ap);
         self.server_protection = Protection::Application;
@@ -1023,11 +1111,11 @@ impl<'a, T: Transport> TlsClient<'a, T> {
             self.write_protected_handshake(&msg)?;
             self.transcript.extend_from_slice(&msg);
         }
-        let Some(hs_client_secret) = self.hs_client_secret else {
+        let Some(hs_client_secret) = &self.hs_client_secret else {
             return Err(TlsError::Internal);
         };
-        let finished_key = hkdf_expand_label(&hs_client_secret, "finished", b"", 32);
-        let finished = compute_finished(&finished_key, &self.transcript);
+        let finished_key = hkdf_expand_label(h, hs_client_secret, "finished", b"", h.digest_len())?;
+        let finished = compute_finished(h, &finished_key, &self.transcript)?;
         let msg = handshake_message_bytes(HS_FINISHED, &finished);
         self.write_protected_handshake(&msg)?;
         self.transcript.extend_from_slice(&msg);
@@ -1056,15 +1144,13 @@ impl<'a, T: Transport> TlsClient<'a, T> {
     /// Write one protected record: `fragment || inner_type`, AEAD
     /// sealed under the current client keys (handshake or application).
     fn write_protected_record(&mut self, inner_type: u8, fragment: &[u8]) -> Result<(), TlsError> {
-        let (cipher, keys, seq) = match self.client_protection {
+        let (keys, seq) = match self.client_protection {
             Protection::Plaintext => return Err(TlsError::Internal),
             Protection::Handshake => (
-                self.cipher.ok_or(TlsError::Internal)?,
                 self.hs_client.as_ref().ok_or(TlsError::Internal)?,
                 self.client_seq,
             ),
             Protection::Application => (
-                self.cipher.ok_or(TlsError::Internal)?,
                 self.ap_client.as_ref().ok_or(TlsError::Internal)?,
                 self.client_seq,
             ),
@@ -1078,7 +1164,7 @@ impl<'a, T: Transport> TlsClient<'a, T> {
         header[0] = CONTENT_TYPE_APPLICATION_DATA;
         header[1..3].copy_from_slice(&TLS_VERSION_TLS_1_2.to_be_bytes());
         header[3..5].copy_from_slice(&(total as u16).to_be_bytes());
-        let tag = aead_seal(cipher, keys, seq, &header, &mut plaintext);
+        let tag = aead_seal(keys, seq, &header, &mut plaintext)?;
         let mut out = Vec::with_capacity(5 + total);
         out.extend_from_slice(&header);
         out.extend_from_slice(&plaintext);
@@ -1169,15 +1255,13 @@ impl<'a, T: Transport> TlsClient<'a, T> {
         if fragment.len() < 17 {
             return Err(TlsError::BadRecordMac);
         }
-        let (cipher, keys, seq) = match self.server_protection {
+        let (keys, seq) = match self.server_protection {
             Protection::Plaintext => return Err(TlsError::Internal),
             Protection::Handshake => (
-                self.cipher.ok_or(TlsError::Internal)?,
                 self.hs_server.as_ref().ok_or(TlsError::Internal)?,
                 self.server_seq,
             ),
             Protection::Application => (
-                self.cipher.ok_or(TlsError::Internal)?,
                 self.ap_server.as_ref().ok_or(TlsError::Internal)?,
                 self.server_seq,
             ),
@@ -1186,7 +1270,7 @@ impl<'a, T: Transport> TlsClient<'a, T> {
         let mut tag = [0u8; 16];
         tag.copy_from_slice(&fragment[split..]);
         let mut body = fragment[..split].to_vec();
-        if !aead_open(cipher, keys, seq, header, &mut body, &tag) {
+        if !aead_open(keys, seq, header, &mut body, &tag) {
             return Err(TlsError::BadRecordMac);
         }
         self.server_seq = self.server_seq.wrapping_add(1);
@@ -1296,7 +1380,7 @@ impl<'a, T: Transport> TlsClient<'a, T> {
                 if body.len() != 1 || body[0] > 1 {
                     return Err(TlsError::DecodeError);
                 }
-                self.ratchet_server_keys();
+                self.ratchet_server_keys()?;
                 if body[0] == 1 {
                     // Peer requested an update of our keys too.
                     self.send_key_update(false)?;
@@ -1326,35 +1410,34 @@ impl<'a, T: Transport> TlsClient<'a, T> {
     fn send_key_update(&mut self, request: bool) -> Result<(), TlsError> {
         let msg = handshake_message_bytes(HS_KEY_UPDATE, &[request as u8]);
         self.write_protected_record(CONTENT_TYPE_HANDSHAKE, &msg)?;
-        self.ratchet_client_keys();
+        self.ratchet_client_keys()
+    }
+
+    fn ratchet_client_keys(&mut self) -> Result<(), TlsError> {
+        if let (Some(cipher), Some(secret)) = (self.cipher, &self.client_ap_secret) {
+            // RFC 8446 §7.2: the next secret is
+            // HKDF-Expand-Label(secret, "traffic upd", "", Hash.length) —
+            // the context is EMPTY, not the empty transcript hash (that
+            // is what Derive-Secret uses; KeyUpdate does not use
+            // Derive-Secret).
+            let h = cipher.hash();
+            let next = hkdf_expand_label(h, secret, "traffic upd", b"", h.digest_len())?;
+            self.ap_client = Some(traffic_keys(cipher, &next)?);
+            self.client_ap_secret = Some(next);
+            self.client_seq = 0;
+        }
         Ok(())
     }
 
-    fn ratchet_client_keys(&mut self) {
-        if let (Some(cipher), Some(secret)) = (self.cipher, self.client_ap_secret) {
-            // RFC 8446 §7.2: the next secret is
-            // HKDF-Expand-Label(secret, "traffic upd", "", 32) — the
-            // context is EMPTY, not the empty transcript hash (that
-            // is what Derive-Secret uses; KeyUpdate does not use
-            // Derive-Secret).
-            let next_bytes = hkdf_expand_label(&secret, "traffic upd", b"", 32);
-            let mut next = [0u8; 32];
-            next.copy_from_slice(&next_bytes);
-            self.client_ap_secret = Some(next);
-            self.ap_client = Some(traffic_keys(cipher, &next));
-            self.client_seq = 0;
-        }
-    }
-
-    fn ratchet_server_keys(&mut self) {
-        if let (Some(cipher), Some(secret)) = (self.cipher, self.server_ap_secret) {
-            let next_bytes = hkdf_expand_label(&secret, "traffic upd", b"", 32);
-            let mut next = [0u8; 32];
-            next.copy_from_slice(&next_bytes);
+    fn ratchet_server_keys(&mut self) -> Result<(), TlsError> {
+        if let (Some(cipher), Some(secret)) = (self.cipher, &self.server_ap_secret) {
+            let h = cipher.hash();
+            let next = hkdf_expand_label(h, secret, "traffic upd", b"", h.digest_len())?;
+            self.ap_server = Some(traffic_keys(cipher, &next)?);
             self.server_ap_secret = Some(next);
-            self.ap_server = Some(traffic_keys(cipher, &next));
             self.server_seq = 0;
         }
+        Ok(())
     }
 
     /// Send `close_notify` and drop the connection (dropping the
@@ -1390,6 +1473,18 @@ fn handshake_message_bytes(msg_type: u8, body: &[u8]) -> Vec<u8> {
 /// random (RFC 8446 §4.1.3).
 fn is_hrr(body: &[u8]) -> bool {
     body.len() >= 34 && body[2..34] == HRR_RANDOM
+}
+
+/// The cipher suite a HelloRetryRequest selects, which must be one
+/// the client offered. It fixes the transcript hash from the HRR on
+/// (RFC 8446 §4.4.1).
+fn hrr_cipher(body: &[u8], offered: &[u16]) -> Result<Cipher, TlsError> {
+    let pos = 35 + usize::from(*body.get(34).ok_or(TlsError::DecodeError)?);
+    let suite = body.get(pos..pos + 2).ok_or(TlsError::DecodeError)?;
+    let suite = u16::from_be_bytes([suite[0], suite[1]]);
+    Cipher::from_u16(suite)
+        .filter(|_| offered.contains(&suite))
+        .ok_or(TlsError::UnsupportedCipher)
 }
 
 /// Parse a HelloRetryRequest body. Returns (selected group, cookie).
@@ -1606,11 +1701,14 @@ fn parse_certificate_message(body: &[u8]) -> Result<(Vec<Certificate<'_>>, LeafK
             n: n.to_vec(),
             e: *e,
         },
-        Spki::EcP256 { point } => {
-            let mut p = [0u8; 65];
-            p.copy_from_slice(point);
-            LeafKey::EcP256 { point: p }
-        }
+        Spki::EcP256 { point } => LeafKey::Ec {
+            curve: Curve::P256,
+            point: point.to_vec(),
+        },
+        Spki::EcP384 { point } => LeafKey::Ec {
+            curve: Curve::P384,
+            point: point.to_vec(),
+        },
         Spki::Ed25519 { point } => {
             let mut p = [0u8; 32];
             p.copy_from_slice(point);
@@ -1623,9 +1721,12 @@ fn parse_certificate_message(body: &[u8]) -> Result<(Vec<Certificate<'_>>, LeafK
 /// Verify a CertificateVerify message (RFC 8446 §4.4.3) against the
 /// leaf key and the transcript hash (which excludes this message).
 /// The signature is over `0x20×64 || "TLS 1.3, server
-/// CertificateVerify" || 0x00 || Hash(transcript)`. The scheme must be
-/// one we offered; anything else is a protocol violation.
+/// CertificateVerify" || 0x00 || Hash(transcript)`, `Hash` the suite's.
+/// The scheme must be one of [`crate::tls_crypto::TLS_SCHEMES`] for the
+/// leaf's key type; anything else is a protocol violation. A scheme whose
+/// algorithm has no registered implementation fails closed.
 fn verify_certificate_verify(
+    hash: SuiteHash,
     leaf: &LeafKey,
     body: &[u8],
     transcript: &[u8],
@@ -1639,123 +1740,86 @@ fn verify_certificate_verify(
         return Err(TlsError::DecodeError);
     }
     let sig = &body[4..];
-    let mut context = Vec::with_capacity(64 + 33 + 1 + 32);
-    context.extend_from_slice(&[0x20u8; 64]);
-    context.extend_from_slice(b"TLS 1.3, server CertificateVerify");
-    context.push(0);
-    context.extend_from_slice(&sha256(transcript));
-    let digest = sha256(&context);
-    let ok = match (scheme, leaf) {
-        (SIG_RSA_PKCS1_SHA256, LeafKey::Rsa { n, e }) => {
-            pkcs1_v15_verify_sha256(n, *e, sig, &digest)
-        }
-        (SIG_RSA_PSS_RSAE_SHA256, LeafKey::Rsa { n, e }) => {
-            // TLS mandates salt length == hash length (RFC 8446
-            // §4.4.3).
-            pss_verify_sha256(n, *e, sig, &digest, 32)
-        }
-        (SIG_ECDSA_SECP256R1_SHA256, LeafKey::EcP256 { point }) => {
-            let Some((r, s)) = parse_ecdsa_sig(sig) else {
-                return Err(TlsError::DecodeError);
-            };
-            verify_p256(point, &digest, &r, &s)
-        }
-        (SIG_ED25519, LeafKey::Ed25519 { point }) => {
-            // EdPublicKey is [u8; 32]: the conversion is infallible.
-            let pk: EdPublicKey = *point;
-            let Ok(s): Result<EdSignature, _> = sig.try_into() else {
-                return Err(TlsError::DecodeError);
-            };
-            ed25519_verify(&pk, &context, &s)
-        }
-        _ => return Err(TlsError::DecodeError),
-    };
-    if ok {
-        Ok(())
-    } else {
-        Err(TlsError::CertError(X509Error::InvalidSignature))
+    let key = leaf.key();
+    let alg = tc::tls_scheme(scheme, &key).ok_or(TlsError::DecodeError)?;
+    let mut content = Vec::with_capacity(64 + 33 + 1 + hash.digest_len());
+    content.extend_from_slice(&[0x20u8; 64]);
+    content.extend_from_slice(b"TLS 1.3, server CertificateVerify");
+    content.push(0);
+    content.extend_from_slice(&transcript_hash(hash, transcript)?);
+    match tc::verify(alg, &key, &content, sig) {
+        Ok(()) => Ok(()),
+        Err(SigError::Malformed) => Err(TlsError::DecodeError),
+        Err(SigError::Unsupported) => Err(TlsError::CertError(X509Error::UnsupportedAlgorithm)),
+        Err(SigError::Invalid) => Err(TlsError::CertError(X509Error::InvalidSignature)),
     }
-}
-
-/// Parse a DER ECDSA signature `SEQUENCE { INTEGER r, INTEGER s }`
-/// into fixed 32-byte values.
-fn parse_ecdsa_sig(sig: &[u8]) -> Option<([u8; 32], [u8; 32])> {
-    if sig.len() < 2 || sig[0] != 0x30 {
-        return None;
-    }
-    // Short-form length only (r/s are ≤33 bytes each).
-    let len = sig[1] as usize;
-    if sig.len() != 2 + len || len < 4 {
-        return None;
-    }
-    let mut pos = 2;
-    if sig[pos] != 0x02 {
-        return None;
-    }
-    let r_len = sig[pos + 1] as usize;
-    pos += 2;
-    if pos + r_len > sig.len() {
-        return None;
-    }
-    let r = int_to_fixed32(&sig[pos..pos + r_len])?;
-    pos += r_len;
-    if pos + 2 > sig.len() || sig[pos] != 0x02 {
-        return None;
-    }
-    let s_len = sig[pos + 1] as usize;
-    pos += 2;
-    if pos + s_len != sig.len() {
-        return None;
-    }
-    let s = int_to_fixed32(&sig[pos..pos + s_len])?;
-    Some((r, s))
 }
 
 /// Verify a Finished message body: `HMAC(finished_key,
-/// Hash(transcript))` (RFC 8446 §4.4.4).
-fn verify_finished(finished_key: &[u8], body: &[u8], transcript: &[u8]) -> Result<(), TlsError> {
-    if body.len() != 32 {
+/// Hash(transcript))` (RFC 8446 §4.4.4), compared in constant time.
+fn verify_finished(
+    hash: SuiteHash,
+    finished_key: &[u8],
+    body: &[u8],
+    transcript: &[u8],
+) -> Result<(), TlsError> {
+    if body.len() != hash.digest_len() {
         return Err(TlsError::DecodeError);
     }
-    let expected = hmac_sha256(finished_key, &sha256(transcript));
+    let expected = compute_finished(hash, finished_key, transcript)?;
     let mut diff = 0u8;
-    for i in 0..32 {
-        diff |= body[i] ^ expected[i];
+    for (a, b) in body.iter().zip(expected.iter()) {
+        diff |= a ^ b;
     }
-    if diff == 0 {
+    if diff == 0 && expected.len() == body.len() {
         Ok(())
     } else {
         Err(TlsError::BadFinished)
     }
 }
 
-/// Compute our Finished `verify_data` for the current transcript.
-fn compute_finished(finished_key: &[u8], transcript: &[u8]) -> Vec<u8> {
-    hmac_sha256(finished_key, &sha256(transcript)).to_vec()
+/// Compute a Finished `verify_data` for the current transcript.
+fn compute_finished(
+    hash: SuiteHash,
+    finished_key: &[u8],
+    transcript: &[u8],
+) -> Result<Vec<u8>, TlsError> {
+    let th = transcript_hash(hash, transcript)?;
+    hash.hmac(finished_key, &th)
+        .map(|m| m.to_vec())
+        .map_err(crypto_err)
 }
 
 /// The handshake key schedule (RFC 8446 §7.1) for a negotiated
 /// ciphersuite: early secret (no PSK) → handshake secret → client/
-/// server handshake traffic secrets + keys. Returns (client keys,
-/// server keys, client secret, server secret, handshake secret).
+/// server handshake traffic secrets + keys. `shared_secret` is the
+/// (EC)DHE output. Returns (client keys, server keys, client secret,
+/// server secret, handshake secret).
+#[allow(clippy::type_complexity)]
 pub(crate) fn derive_handshake_secrets(
     cipher: Cipher,
-    shared_secret: &[u8; 32],
+    shared_secret: &[u8],
     transcript: &[u8],
-) -> (TrafficKeys, TrafficKeys, [u8; 32], [u8; 32], [u8; 32]) {
-    let early_secret = hkdf_extract(None, &[0u8; 32]);
-    let derived = derive_secret(&early_secret, "derived", &sha256(b""));
-    let handshake_secret = hkdf_extract(Some(&derived), shared_secret);
-    let th = sha256(transcript);
-    let c_hs = derive_secret(&handshake_secret, "c hs traffic", &th);
-    let s_hs = derive_secret(&handshake_secret, "s hs traffic", &th);
-    (
-        traffic_keys(cipher, &c_hs),
-        traffic_keys(cipher, &s_hs),
+) -> Result<(TrafficKeys, TrafficKeys, Secret, Secret, Secret), TlsError> {
+    let h = cipher.hash();
+    let zeros = [0u8; 48];
+    let early_secret = h
+        .hkdf_extract(None, &zeros[..h.digest_len()])
+        .map_err(crypto_err)?;
+    let derived = derive_secret(h, &early_secret, "derived", &transcript_hash(h, b"")?)?;
+    let handshake_secret = h
+        .hkdf_extract(Some(derived.as_slice()), shared_secret)
+        .map_err(crypto_err)?;
+    let th = transcript_hash(h, transcript)?;
+    let c_hs = derive_secret(h, &handshake_secret, "c hs traffic", &th)?;
+    let s_hs = derive_secret(h, &handshake_secret, "s hs traffic", &th)?;
+    Ok((
+        traffic_keys(cipher, &c_hs)?,
+        traffic_keys(cipher, &s_hs)?,
         c_hs,
         s_hs,
         handshake_secret,
-    )
+    ))
 }
 
 /// Validate a NewSessionTicket body structurally (lifetime, age_add,

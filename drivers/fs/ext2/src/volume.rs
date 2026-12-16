@@ -45,6 +45,7 @@ use super::superblock::{ExtFlavour, Superblock};
 mod extent_write;
 mod file_data;
 mod free_list;
+pub(crate) mod fscrypt;
 pub(crate) mod jbd;
 pub(crate) mod orphan;
 pub mod sb_state;
@@ -421,6 +422,12 @@ pub struct Ext2Volume<B: BlockDevice + 'static> {
     pub(crate) jbd: Option<jbd::Jbd>,
     /// The superblock's `st_dev`, allocated at mount.
     pub dev: u64,
+    /// The fscrypt master keys added on this filesystem (`s_master_keys`),
+    /// wiped at unmount.
+    pub(crate) fscrypt: narf_filesystem::fscrypt::Keyring,
+    /// `test_dummy_encryption`: the policy new files in unencrypted
+    /// directories inherit.
+    pub(crate) dummy_encryption: Option<narf_filesystem::fscrypt::DummyPolicy>,
 }
 
 /// One filesystem block retained either directly from the unified folio cache
@@ -963,6 +970,18 @@ impl<B: BlockDevice + 'static> Ext2Volume<B> {
             .errors
             .unwrap_or_else(|| super::mount_opts::ErrorsPolicy::from_superblock(superblock.errors));
         let data_err_abort = policy.data_err_abort.unwrap_or(false);
+        // `ext4_check_test_dummy_encryption`: the option needs the
+        // `encrypt` feature, and a value fscrypt does not know is EINVAL.
+        let dummy_encryption = match policy.dummy_encryption {
+            None => None,
+            Some(None) => return Err(FsError::InvalidData),
+            Some(Some(_))
+                if superblock.feature_incompat & super::superblock::incompat::ENCRYPT == 0 =>
+            {
+                return Err(FsError::InvalidData);
+            }
+            Some(dummy) => dummy,
+        };
         let block_size = superblock.block_size() as usize;
         let page_cache = Arc::new(PageCache::new());
         let dev = narf_filesystem::inode_id::alloc_anon_dev();
@@ -1005,6 +1024,8 @@ impl<B: BlockDevice + 'static> Ext2Volume<B> {
             dirty_marked: core::sync::atomic::AtomicBool::new(false),
             jbd: jbd_state.map(|(journal, inode)| jbd::Jbd::new(journal, inode, block_size)),
             dev,
+            fscrypt: narf_filesystem::fscrypt::Keyring::new(),
+            dummy_encryption,
         });
         // `ext4_setup_system_zone`, before the root inode is read.
         volume.setup_system_zone().await?;
@@ -3815,6 +3836,7 @@ impl<B: BlockDevice + 'static> FsInstance for Ext2Volume<B> {
     /// it names take effect at once.
     fn reconfigure(&self, options: &str) -> Result<(), FsError> {
         super::mount_opts::validate_remount(options)?;
+        self.check_dummy_remount(options)?;
         self.apply_policy(super::mount_opts::parse_policy(options));
         Ok(())
     }
@@ -3826,6 +3848,10 @@ impl<B: BlockDevice + 'static> FsInstance for Ext2Volume<B> {
         let mut out = alloc::format!(",errors={}", self.errors_policy().as_str());
         if self.data_err_abort() {
             out.push_str(",data_err=abort");
+        }
+        if let Some(dummy) = self.dummy_encryption {
+            out.push_str(",test_dummy_encryption=");
+            out.push_str(dummy.name());
         }
         out
     }
@@ -3851,6 +3877,7 @@ impl<B: BlockDevice + 'static> FsInstance for Ext2Volume<B> {
         alloc::boxed::Box::pin(async move {
             use narf_filesystem::sb_flags::RDONLY;
             super::mount_opts::validate_remount(options)?;
+            self.check_dummy_remount(options)?;
             let mut want_ro = (sb_mask & RDONLY != 0).then_some(sb_flags & RDONLY != 0);
             for option in options.split(',') {
                 match option {
@@ -3883,6 +3910,9 @@ impl<B: BlockDevice + 'static> Drop for Ext2Volume<B> {
     /// safe.
     fn drop(&mut self) {
         use core::sync::atomic::Ordering;
+        // `fscrypt_destroy_keyring`: every master key and key derived from
+        // it is wiped with the superblock.
+        self.fscrypt.clear();
         // `bdi_unregister`: no inode is left to write (each one on a
         // writeback list holds its node, and through it this volume).
         self.bdi.unregister();

@@ -724,6 +724,8 @@ impl FsError {
 }
 // FsError::Interrupted: a killable wait (narf_filesystem::killable) was
 // abandoned because the caller was sent SIGKILL. Maps to EINTR.
+// FsError::NoKey: an fscrypt key is absent (an encrypted file opened or a
+// directory changed while locked, a key the keyring does not hold). ENOKEY.
 
 pub fn begin_path_mutation(
     parent: &dyn DirOps,
@@ -992,6 +994,8 @@ pub trait DrmFence: Send + Sync {
 pub enum InstallFdError { NoDescriptor /* EMFILE */, Report(FsError) }
 
 // IoctlContext additions (defaults: None / Err / false):
+fn fsuid(&self) -> Option<u32>;  // current_fsuid(): fscrypt v2 key claims
+fn inode_owner_or_capable(&self, uid: u32, gid: u32) -> bool;
 fn install_file(&self, file: Arc<dyn FileOps>, cloexec: bool)
     -> Result<i32, FsError>; // O_RDONLY; full table is TooManyOpenFiles (EMFILE)
 fn reserve_fd(&self, cloexec: bool)
@@ -4268,6 +4272,56 @@ there are no tasks (`ESRCH`).
 CPU has protection keys. `sched` has the load averages of the scheduler's `pelt` and what
 NUMA balancing counted (`numa_faults`). `FileOps::is_shmem()` says that a file's
 pages are shared memory, for `RssShmem`.
+
+### 3.18 fscrypt (`filesystem/src/fscrypt/`)
+
+Linux-compatible per-file encryption (`Documentation/filesystems/fscrypt.rst`),
+byte-compatible with Linux on disk and at the ioctl ABI so a tree Linux
+encrypted unlocks here and the other way round.
+
+```rust
+pub mod policy;  // Policy::{V1, V2}, Context (28 / 40 bytes on disk), FsParams,
+                 // mode_info(num) -> ModeInfo { cipher, key_size, iv_size, .. },
+                 // Policy::supported(&FsParams) (fscrypt_supported_policy)
+pub mod kdf;     // Hkdf (HKDF-SHA512 over the crypto API's hmac(sha512)),
+                 // v1_derive (AES-128-ECB KDF), siphash24
+pub mod keyring; // Keyring (per superblock): add / begin_remove / finish_remove /
+                 // status / verify_added / clear; v2 user claims by fsuid
+pub mod inode;   // InodeKey::setup(keyring, ctx, ino, kind, fs, uuid, dirhash)
+                 //   -> Setup::{Unlocked(Arc<InodeKey>), Locked};
+                 // crypt_block (async, per data unit), encrypt_name /
+                 // decrypt_name, iv(index)
+pub mod fname;   // encrypted_len, nokey_name / decode_nokey_name (base64url of
+                 // {le32 hash[2]; bytes[149]; sha256[32]}), symlink_disk
+// DirOps::ioctl_user(cmd, arg, ctx) -> FsFuture<u64>: guarded user access for
+// directory fds (default Unsupported, which falls back to ioctl_async).
+pub mod ioctl;   // FS_IOC_{SET,GET}_ENCRYPTION_POLICY(_EX), _PWSALT, _NONCE,
+                 // {ADD,REMOVE}_ENCRYPTION_KEY(_ALL_USERS), _KEY_STATUS over
+                 // trait FscryptInode; ioctl(inode, cmd, arg, cx) -> Option<Result>
+pub enum DummyPolicy { V1, V2 } // test_dummy_encryption
+```
+
+Ciphers are allocated from the crypto API by Linux name (`xts(aes)`,
+`cts(cbc(aes))`, `hctr2(aes)`, `essiv(cbc(aes),sha256)`,
+`adiantum(xchacha12,aes)`); a mode whose algorithm is not registered cannot be
+unlocked (`EOPNOTSUPP`). Errors without an `FsError` variant (`ENOTDIR`,
+`ENOTEMPTY` from SET_POLICY) are returned as a raw negative errno in the
+ioctl's `Ok` value. Key removal wipes the secret and every key derived from it
+held by the keyring; the filesystem's `lock_files` drops inode keys and their
+plaintext page cache. LINUX-GAP: no hardware-wrapped keys, no `key_id` from
+process keyrings, no legacy `fscrypt:` session-keyring keys.
+
+ext4 (`drivers/fs/ext2`) mounts `INCOMPAT_ENCRYPT`: `EXT4_ENCRYPT_FL` inodes
+with their context in xattr index 9 name `c`, per-block contents encryption
+in the page cache's read and write paths, ciphertext directory entries
+(linear and htree, hashed over the ciphertext), encrypted symlinks,
+`test_dummy_encryption[=v1|v2]`, and the password salt at superblock offset
+0x258. Without the key a directory lists and resolves no-key names, removal by
+no-key name works, and create / link / rename / open of a regular file are
+`ENOKEY`; linking or renaming an inode into a directory of another policy is
+`EXDEV`. LINUX-GAP: no casefolded encrypted directories, no inline-data
+encrypted inodes, no `FILES_BUSY` reporting after key removal. UBIFS
+encryption is pending.
 
 ## 4. Invariants & safety properties
 
