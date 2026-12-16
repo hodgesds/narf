@@ -1136,8 +1136,7 @@ fn smoke_pcid_cross_domain_private_va_faults() -> TestResult {
     let Some(foreign_private) = crate::domain::domain_va_base(10) else {
         return TestResult::Fail("domain_va_base rejected DRIVER_1");
     };
-    let confined =
-        0xFFFF_0000_0000_0000u64 | ((crate::bpf_text::BPF_TEXT_PML4_SLOT as u64) << 39);
+    let confined = 0xFFFF_0000_0000_0000u64 | ((crate::bpf_text::BPF_TEXT_PML4_SLOT as u64) << 39);
 
     for addr in [foreign_private, confined] {
         let recovery: u64;
@@ -1170,9 +1169,7 @@ fn smoke_pcid_cross_domain_private_va_faults() -> TestResult {
         unsafe { pcid::exit_domain(scope) };
         match caught.vector {
             Some(14) if caught.error_code & 1 == 0 => {}
-            Some(14) => {
-                return TestResult::Fail("cross-domain load faulted present, not absent")
-            }
+            Some(14) => return TestResult::Fail("cross-domain load faulted present, not absent"),
             Some(_) => return TestResult::Fail("cross-domain load caught wrong vector"),
             None => return TestResult::Fail("cross-domain load did not fault: fence leaked"),
         }
