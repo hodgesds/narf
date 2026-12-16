@@ -769,7 +769,6 @@ jobs:
             drivers/wireless/rtl \
             drivers/usb/ftdi \
             drivers/usb/storage \
-            drivers/platform/thinkpad_led \
             drivers/leds/audio_micmute; do
             module_args+=(--module-crate "$crate")
           done

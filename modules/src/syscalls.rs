@@ -106,6 +106,7 @@ pub fn sys_init_module_with_params(
         narf_bus::module_dt::unregister_module_dt_drivers(module.id.0);
         crate::kabi_platform::unregister_module_acpi_drivers(module.id.0);
         crate::kabi_platform::unregister_module_notify_shims(module.id.0);
+        crate::kabi_platform::unregister_module_fixed_event_subscribers(module.id.0);
         crate::kabi_platform::unregister_module_leds(module.id.0);
         crate::kabi_platform::unregister_module_triggers(module.id.0);
         crate::kabi_input::unregister_module_input_sinks(module.id.0);
@@ -242,6 +243,7 @@ pub fn sys_delete_module(name: &str) -> Result<(), ModuleSyscallError> {
     narf_bus::module_dt::unregister_module_dt_drivers(module.id.0);
     crate::kabi_platform::unregister_module_acpi_drivers(module.id.0);
     crate::kabi_platform::unregister_module_notify_shims(module.id.0);
+    crate::kabi_platform::unregister_module_fixed_event_subscribers(module.id.0);
     crate::kabi_platform::unregister_module_leds(module.id.0);
     crate::kabi_platform::unregister_module_triggers(module.id.0);
     crate::kabi_input::unregister_module_input_sinks(module.id.0);

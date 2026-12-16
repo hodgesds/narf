@@ -781,6 +781,7 @@ const BASELINE_X86_64: [&[&str]; 8] = [
         "intel-pmc-core",
         "amd-pmc",
         "amd-pmf",
+        #[cfg(not(feature = "thinkpad-led-module-only"))]
         "thinkpad-led",
         "intel-scu-ipc",
         "watchdog/itco",

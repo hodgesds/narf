@@ -18,7 +18,9 @@
 //! `acpi_get_event_status` and the enable / disable / clear operations of
 //! `evxfevnt.c`.
 
-use core::sync::atomic::{AtomicU32, AtomicU8, Ordering};
+use core::sync::atomic::{AtomicU32, AtomicU64, AtomicU8, Ordering};
+
+use narf_lib::sync::IrqSafeSpinLock;
 
 use super::{
     GpeBlockInfo, PM1_EN_GBL, PM1_EN_PWRBTN, PM1_EN_RTC, PM1_EN_SLPBTN, PM1_EN_TMR, PM1_STS_GBL,
@@ -199,6 +201,118 @@ pub fn remove_fixed_event_handler(event: u8) {
 /// Whether fixed event `event` has a handler.
 pub fn fixed_event_has_handler(event: u8) -> bool {
     event < ACPI_NUM_FIXED_EVENTS && FIXED_HANDLERS.load(Ordering::Acquire) & (1 << event) != 0
+}
+
+// ── Fixed-event subscribers ───────────────────────────────────────────
+//
+// Task-context subscribers for the button fixed events
+// (`ACPI_EVENT_POWER_BUTTON` / `ACPI_EVENT_SLEEP_BUTTON`), the
+// `acpi_install_fixed_event_handler` consumer shape (Linux
+// drivers/acpi/acpica/evxfevnt.c) for drivers that are not the SCI
+// dispatcher itself: a loadable module's ACPI button leaf subscribes
+// through the KABI (`narf_acpi_fixed_event_subscribe`) and the
+// platform SCI drain forwards each drained PWRBTN/SLPBTN bit here.
+// Only the two button events are subscribable — the timer, global
+// lock and RTC events have kernel owners (global lock, RTC alarm)
+// and are refused, never silently widened.
+//
+// Identity is a kernel-minted, never-reused subscription id: a
+// subscriber that unsubscribes (or whose module unloads) cannot be
+// aliased by a later subscription, and dispatch snapshots the
+// matching handlers under the lock, then calls them unlocked, so a
+// handler may unsubscribe itself.
+
+/// A fixed-event handler plus its opaque cookie, snapshotted under
+/// the registry lock for unlocked dispatch.
+type FixedEventHandler = (fn(u64, u8), u64);
+
+/// One fixed-event subscription: event mask, handler, opaque cookie.
+#[derive(Copy, Clone, Debug)]
+struct FixedEventSubscriber {
+    id: u64,
+    mask: u8,
+    handler: fn(u64, u8),
+    cookie: u64,
+}
+
+/// Live subscriptions. Empty (and unallocated) until the first
+/// subscriber registers — lazy allocation, no boot cost.
+static FIXED_SUBSCRIBERS: IrqSafeSpinLock<alloc::vec::Vec<FixedEventSubscriber>> =
+    IrqSafeSpinLock::new(alloc::vec::Vec::new());
+
+/// Next subscription id. Monotonic, never reused; 0 is never minted
+/// (it is the KABI's "no subscription" value).
+static NEXT_SUBSCRIBER_ID: AtomicU64 = AtomicU64::new(1);
+
+/// The subscribable fixed events: power and sleep buttons only.
+pub const ACPI_FIXED_EVENT_SUBSCRIBABLE: u8 =
+    (1 << ACPI_EVENT_POWER_BUTTON) | (1 << ACPI_EVENT_SLEEP_BUTTON);
+
+/// Cap on live subscriptions (one button leaf per machine is the
+/// expected shape; the cap bounds dispatch fan-out).
+pub const ACPI_FIXED_EVENT_MAX_SUBSCRIBERS: usize = 16;
+
+/// Subscribe `handler(cookie, event)` to the button fixed events in
+/// `mask` (bits `1 << ACPI_EVENT_*`). Returns the subscription id,
+/// or `None` for an empty/out-of-scope mask or a full registry.
+/// The handler runs in task context (the SCI drain), never IRQ.
+pub fn subscribe_fixed_events(mask: u8, handler: fn(u64, u8), cookie: u64) -> Option<u64> {
+    if mask == 0 || mask & !ACPI_FIXED_EVENT_SUBSCRIBABLE != 0 {
+        return None;
+    }
+    let mut g = FIXED_SUBSCRIBERS.lock();
+    if g.len() >= ACPI_FIXED_EVENT_MAX_SUBSCRIBERS {
+        return None;
+    }
+    let id = NEXT_SUBSCRIBER_ID.fetch_add(1, Ordering::AcqRel);
+    g.push(FixedEventSubscriber {
+        id,
+        mask,
+        handler,
+        cookie,
+    });
+    Some(id)
+}
+
+/// Drop subscription `id`. `false` when no such subscription exists
+/// (already dropped, or minted by a previous load).
+pub fn unsubscribe_fixed_events(id: u64) -> bool {
+    let mut g = FIXED_SUBSCRIBERS.lock();
+    match g.iter().position(|s| s.id == id) {
+        Some(pos) => {
+            g.remove(pos);
+            true
+        }
+        None => false,
+    }
+}
+
+/// Deliver one drained button fixed event to its subscribers.
+/// Called by the platform SCI drain (task context) for every
+/// PWRBTN/SLPBTN bit it forwards; a no-op for other events and
+/// while nobody is subscribed.
+pub fn dispatch_fixed_event(event: u8) {
+    if event >= ACPI_NUM_FIXED_EVENTS || ACPI_FIXED_EVENT_SUBSCRIBABLE & (1 << event) == 0 {
+        return;
+    }
+    // Snapshot under the lock (bounded by the subscriber cap),
+    // call unlocked: a handler may unsubscribe itself or register
+    // further work without deadlocking the registry.
+    let handlers: alloc::vec::Vec<FixedEventHandler> = {
+        let g = FIXED_SUBSCRIBERS.lock();
+        g.iter()
+            .filter(|s| s.mask & (1 << event) != 0)
+            .map(|s| (s.handler, s.cookie))
+            .collect()
+    };
+    for (handler, cookie) in handlers {
+        handler(cookie, event);
+    }
+}
+
+/// Live subscription count (diagnostics + fixtures).
+pub fn fixed_event_subscriber_count() -> usize {
+    FIXED_SUBSCRIBERS.lock().len()
 }
 
 // ── PM1 enable register ───────────────────────────────────────────────
@@ -424,3 +538,55 @@ fn smoke_acpi_event_counters() -> narf_kernel_test::TestResult {
     result
 }
 narf_kernel_test::kernel_test_in!("acpi/events", smoke_acpi_event_counters);
+
+fn smoke_acpi_fixed_event_subscribers() -> narf_kernel_test::TestResult {
+    use core::sync::atomic::AtomicU32;
+    use narf_kernel_test::TestResult;
+    static SEEN: AtomicU32 = AtomicU32::new(0);
+    fn record(cookie: u64, event: u8) {
+        SEEN.fetch_add((cookie as u32) << 8 | u32::from(event), Ordering::AcqRel);
+    }
+    let before = fixed_event_subscriber_count();
+    // Out-of-scope masks are refused: empty, timer, RTC, unknown bit.
+    for mask in [0u8, 1 << ACPI_EVENT_PMTIMER, 1 << ACPI_EVENT_RTC, 1 << 7] {
+        if subscribe_fixed_events(mask, record, 1).is_some() {
+            return TestResult::Fail("out-of-scope fixed-event mask must be refused");
+        }
+    }
+    let power = match subscribe_fixed_events(1 << ACPI_EVENT_POWER_BUTTON, record, 1) {
+        Some(id) if id != 0 => id,
+        _ => return TestResult::Fail("power-button subscription must succeed"),
+    };
+    let both = match subscribe_fixed_events(ACPI_FIXED_EVENT_SUBSCRIBABLE, record, 2) {
+        Some(id) if id != power => id,
+        _ => return TestResult::Fail("second subscription must mint a fresh id"),
+    };
+    SEEN.store(0, Ordering::Release);
+    dispatch_fixed_event(ACPI_EVENT_POWER_BUTTON);
+    // Both subscribers saw it: (1<<8|2) + (2<<8|2).
+    if SEEN.load(Ordering::Acquire) != (1 << 8 | 2) + (2 << 8 | 2) {
+        return TestResult::Fail("power dispatch must reach both subscribers");
+    }
+    dispatch_fixed_event(ACPI_EVENT_SLEEP_BUTTON);
+    // Only the both-mask subscriber: +(2<<8|3). Non-button events
+    // dispatch to nobody.
+    dispatch_fixed_event(ACPI_EVENT_RTC);
+    if SEEN.load(Ordering::Acquire) != (1 << 8 | 2) + (2 << 8 | 2) + (2 << 8 | 3) {
+        return TestResult::Fail("sleep dispatch must respect the mask");
+    }
+    if !unsubscribe_fixed_events(power) || unsubscribe_fixed_events(power) {
+        return TestResult::Fail("unsubscribe must succeed once, then refuse");
+    }
+    if !unsubscribe_fixed_events(both) || fixed_event_subscriber_count() != before {
+        return TestResult::Fail("registry must return to its prior size");
+    }
+    // A later subscription never reuses a dropped id.
+    match subscribe_fixed_events(1 << ACPI_EVENT_SLEEP_BUTTON, record, 3) {
+        Some(id) if id != power && id != both => {
+            let _ = unsubscribe_fixed_events(id);
+        }
+        _ => return TestResult::Fail("subscription ids must never be reused"),
+    }
+    TestResult::Pass
+}
+narf_kernel_test::kernel_test_in!("acpi/events", smoke_acpi_fixed_event_subscribers);
