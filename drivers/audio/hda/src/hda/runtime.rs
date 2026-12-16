@@ -42,8 +42,9 @@ pub enum HdaError {
 }
 #[derive(Debug, Default)]
 struct Commands {
-    wp: u16,
-    rp: u16,
+    /// CORB/RIRB shadow cursors + ring generation, shared with the
+    /// future `hda.ko` body (`crate::codec::CommandRings`, #3963).
+    rings: CommandRings,
 }
 
 pub struct IntelHda {
@@ -787,8 +788,7 @@ impl IntelHda {
             bar.write32(REG_GCTL, bar.read32(REG_GCTL) | GCTL_UNSOL);
         }
         let mut state = self.commands.lock();
-        state.wp = 0;
-        state.rp = 0;
+        state.rings.restart();
         Ok(())
     }
 
@@ -1140,12 +1140,11 @@ impl IntelHda {
     }
     fn post(&self, verb: u32) -> Result<(), HdaError> {
         let mut state = self.commands.lock();
-        let next = (state.wp + 1) & 255;
         // SAFETY: Controller owns this live BAR; fixed register offsets are inside the validated window.
-        let rp = unsafe { self.bar0.read16(REG_CORBRP) } & 255;
-        if next == rp {
+        let rp = unsafe { self.bar0.read16(REG_CORBRP) };
+        let Some(next) = state.rings.next_corb_slot(rp) else {
             return Err(HdaError::Busy);
-        }
+        };
         // SAFETY: Command lock owns the next in-range CORB slot; the BAR remains mapped.
         unsafe {
             self.corb
@@ -1157,7 +1156,7 @@ impl IntelHda {
         if self.noncoherent {
             self.corb.sync(next as usize * 4, 4);
         }
-        state.wp = next;
+        state.rings.commit_corb(next);
         // SAFETY: Command lock owns the next in-range CORB slot; the BAR remains mapped.
         unsafe {
             self.bar0.write16(REG_CORBWP, next);
@@ -1195,25 +1194,22 @@ impl IntelHda {
         // status here too: controllers may pause CORB at the RINTCNT threshold.
         // SAFETY: Controller owns this live BAR; fixed register offsets are inside the validated window.
         unsafe { self.bar0.write8(REG_RIRBSTS, status & 1) };
-        while state.rp != (wp & 255) {
-            state.rp = (state.rp + 1) & 255;
+        while let Some(slot) = state.rings.next_rirb_slot(wp) {
             if self.noncoherent {
-                self.rirb.sync(state.rp as usize * 8, 8);
+                self.rirb.sync(slot as usize * 8, 8);
             }
             fence(Ordering::Acquire);
             // SAFETY: Masked RIRB index is within the owned 256-entry coherent completion ring.
             let (value, extra) = unsafe {
-                let p = self.rirb.cpu_ptr::<u32>().add(state.rp as usize * 2);
+                let p = self.rirb.cpu_ptr::<u32>().add(slot as usize * 2);
                 (p.read_volatile(), p.add(1).read_volatile())
             };
-            // Unsolicited jack events advance RIRB independently of CORB:
-            // never a reply; the jack service re-reads the jack.
-            if extra & RIRB_EX_UNSOL != 0 {
-                *unsolicited |= self.is_jack_tag(value);
-                continue;
-            }
-            if extra as u8 & 15 == cad {
-                return Ok(Some(value));
+            match classify_rirb(value, extra, cad) {
+                // Unsolicited jack events advance RIRB independently of
+                // CORB: never a reply; the jack service re-reads the jack.
+                RirbEntry::Unsolicited(value) => *unsolicited |= self.is_jack_tag(value),
+                RirbEntry::Reply(value) => return Ok(Some(value)),
+                RirbEntry::OtherCodec(_) => {}
             }
         }
         Ok(None)
@@ -1456,18 +1452,21 @@ impl IntelHda {
                     let status = self.bar0.read8(REG_RIRBSTS);
                     self.bar0.write8(REG_RIRBSTS, status & 1);
                 }
-                while state.rp != (wp & 255) {
-                    state.rp = (state.rp + 1) & 255;
+                while let Some(slot) = state.rings.next_rirb_slot(wp) {
                     if self.noncoherent {
-                        self.rirb.sync(state.rp as usize * 8, 8);
+                        self.rirb.sync(slot as usize * 8, 8);
                     }
                     fence(Ordering::Acquire);
                     // SAFETY: Masked RIRB index is within the owned 256-entry coherent completion ring.
                     let (res, extra) = unsafe {
-                        let p = self.rirb.cpu_ptr::<u32>().add(state.rp as usize * 2);
+                        let p = self.rirb.cpu_ptr::<u32>().add(slot as usize * 2);
                         (p.read_volatile(), p.add(1).read_volatile())
                     };
-                    unsolicited |= extra & RIRB_EX_UNSOL != 0 && self.is_jack_tag(res);
+                    // No command in flight: cad 0xFF matches no codec, so
+                    // only unsolicited entries classify as jack events.
+                    unsolicited |=
+                        matches!(classify_rirb(res, extra, 0xFF), RirbEntry::Unsolicited(_))
+                            && self.is_jack_tag(res);
                 }
             }
         }

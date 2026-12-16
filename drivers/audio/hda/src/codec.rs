@@ -4,15 +4,16 @@
 
 //! HD Audio controller/codec wire codec, compiled in both builds.
 //!
-//! Slice 1 of the HDA body port onto the sound KABI (#3758): the
-//! register map, GCAP decode, verb encoding and stream-descriptor
-//! geometry the built-in driver (`crate::hda`) and the future
-//! `hda.ko` body must agree on byte-for-byte, extracted pure and
-//! allocation-free. The body itself (CORB/RIRB DMA, codec walk,
-//! PCM streams over `narf_snd_card_register`) sequences after the
-//! PCM+mixer KABI (#3962) merges — registering a card no body
-//! answers would publish a dead card, so the module probe stays
-//! `-ENOSYS` until then.
+//! Slices 1–2 of the HDA body port onto the sound KABI (#3963):
+//! the register map, GCAP decode, verb encoding, stream-descriptor
+//! geometry and CORB/RIRB ring cursors the built-in driver
+//! (`crate::hda`) and the future `hda.ko` body must agree on
+//! byte-for-byte, extracted pure and allocation-free. The PCM+mixer
+//! KABI (#3962) has merged; the body itself (BAR map, CORB/RIRB DMA
+//! alloc on probe, codec walk, PCM streams over
+//! `narf_snd_card_register`) is the remaining slice — registering a
+//! card no body answers would publish a dead card, so the module
+//! probe stays `-ENOSYS` until it lands.
 //!
 //! References: Intel HD Audio Specification 1.0a §3.3 (controller
 //! registers), §7.3 (codec verbs). Linux
@@ -157,6 +158,108 @@ impl Gcap {
     }
 }
 
+/// Shadow cursors for the 256-entry CORB/RIRB command rings
+/// (§3.3.21–§3.3.34), shared by the built-in driver and the future
+/// `hda.ko` body so the two cannot drift on ring arithmetic.
+///
+/// Pure state, no allocation: the DMA buffers are owned by the
+/// caller and allocated only on probe/bind, never at init. A ring
+/// restart (probe, resume, timeout recovery) resets both cursors
+/// with the hardware pointers and bumps a monotonic generation, so
+/// a lease minted against the pre-restart rings can be refused
+/// instead of walking stale RIRB slots and taking the first reply
+/// whose codec address matches — the fleet's generation-identity
+/// answer to the flag-only-stop defect class.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub struct CommandRings {
+    corb_wp: u16,
+    rirb_rp: u16,
+    generation: u64,
+}
+
+impl Default for CommandRings {
+    fn default() -> Self {
+        Self {
+            corb_wp: 0,
+            rirb_rp: 0,
+            generation: 1,
+        }
+    }
+}
+
+/// Ring index mask: 256 entries in both rings.
+const RING_MASK: u16 = (CORB_ENTRIES - 1) as u16;
+
+impl CommandRings {
+    /// The current ring generation; a command lease captures it and
+    /// compares with [`Self::is_current`] before trusting a reply.
+    pub fn generation(&self) -> u64 {
+        self.generation
+    }
+
+    pub fn is_current(&self, generation: u64) -> bool {
+        generation == self.generation
+    }
+
+    /// Restart both cursors with the hardware pointers and mint a
+    /// fresh generation. Returns the new generation.
+    pub fn restart(&mut self) -> u64 {
+        self.corb_wp = 0;
+        self.rirb_rp = 0;
+        self.generation = self.generation.wrapping_add(1).max(1);
+        self.generation
+    }
+
+    /// The next CORB slot to post into, or `None` when the ring is
+    /// full (`next == CORBRP`: one slot always stays empty so full
+    /// and empty are distinguishable). Does not advance; call
+    /// [`Self::commit_corb`] after the slot is written and fenced,
+    /// before publishing it in CORBWP.
+    pub fn next_corb_slot(&self, corb_rp: u16) -> Option<u16> {
+        let next = (self.corb_wp + 1) & RING_MASK;
+        (next != corb_rp & RING_MASK).then_some(next)
+    }
+
+    pub fn commit_corb(&mut self, slot: u16) {
+        self.corb_wp = slot & RING_MASK;
+    }
+
+    /// Advance the RIRB read cursor toward the hardware write
+    /// pointer `rirb_wp`, returning the slot to consume, or `None`
+    /// when caught up. Callers loop until `None` (or a reply).
+    pub fn next_rirb_slot(&mut self, rirb_wp: u16) -> Option<u16> {
+        if self.rirb_rp == rirb_wp & RING_MASK {
+            return None;
+        }
+        self.rirb_rp = (self.rirb_rp + 1) & RING_MASK;
+        Some(self.rirb_rp)
+    }
+}
+
+/// One consumed RIRB entry, classified for a command waiting on
+/// codec address `cad` (§3.3.34: response, then codec address in
+/// the low nibble of the extra word, unsolicited flag at bit 4).
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum RirbEntry {
+    /// Unsolicited response (jack event): never a command reply.
+    Unsolicited(u32),
+    /// Solicited reply from the awaited codec.
+    Reply(u32),
+    /// Solicited reply from another codec: consume and keep
+    /// scanning; it is not this command's response.
+    OtherCodec(u32),
+}
+
+pub fn classify_rirb(value: u32, extra: u32, cad: u8) -> RirbEntry {
+    if extra & RIRB_EX_UNSOL != 0 {
+        RirbEntry::Unsolicited(value)
+    } else if extra as u8 & 15 == cad {
+        RirbEntry::Reply(value)
+    } else {
+        RirbEntry::OtherCodec(value)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -183,5 +286,46 @@ mod tests {
         );
         assert_eq!(sd_base(0), 0x80);
         assert_eq!(sd_base(4), 0x100);
+    }
+
+    #[test]
+    fn command_rings() {
+        let mut rings = CommandRings::default();
+        let gen = rings.generation();
+        // CORB: posts advance from slot 1; full when next == CORBRP.
+        assert_eq!(rings.next_corb_slot(0), Some(1));
+        rings.commit_corb(1);
+        assert_eq!(rings.next_corb_slot(2), None);
+        assert_eq!(rings.next_corb_slot(0), Some(2));
+        // Wrap: committing 255 makes the next slot 0.
+        rings.commit_corb(255);
+        assert_eq!(rings.next_corb_slot(1), Some(0));
+        // RIRB: advance toward WP, stop when caught up, wrap too.
+        assert_eq!(rings.next_rirb_slot(0), None);
+        assert_eq!(rings.next_rirb_slot(2), Some(1));
+        assert_eq!(rings.next_rirb_slot(2), Some(2));
+        assert_eq!(rings.next_rirb_slot(2), None);
+        // Restart resets cursors and stales the old generation.
+        let gen2 = rings.restart();
+        assert_ne!(gen, gen2);
+        assert!(!rings.is_current(gen));
+        assert!(rings.is_current(gen2));
+        assert_eq!(rings.next_corb_slot(0), Some(1));
+        assert_eq!(rings.next_rirb_slot(0), None);
+    }
+
+    #[test]
+    fn rirb_classify() {
+        assert_eq!(classify_rirb(7, 0, 0), RirbEntry::Reply(7));
+        assert_eq!(classify_rirb(7, 1, 0), RirbEntry::OtherCodec(7));
+        assert_eq!(
+            classify_rirb(7, RIRB_EX_UNSOL, 0),
+            RirbEntry::Unsolicited(7)
+        );
+        // Unsolicited wins even when the codec address matches.
+        assert_eq!(
+            classify_rirb(7, RIRB_EX_UNSOL | 2, 2),
+            RirbEntry::Unsolicited(7)
+        );
     }
 }

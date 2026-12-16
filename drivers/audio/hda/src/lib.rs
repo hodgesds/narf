@@ -12,11 +12,13 @@
 //! The `module` build registers the same ids through the
 //! `narf_register_pci_driver` KSYMTAB export (registration-only until the
 //! controller/codec body is ported onto the PCM+mixer KABI,
-//! `narf_snd_card_register`). Body slice 1 (#3758): [`codec`] carries
-//! the shared register/verb geometry both builds compile; the probe
-//! stays `-ENOSYS` until the PCM+mixer KABI (#3962) merges and the
-//! body can register a real card through `narf_snd_card_register` —
-//! a card no body answers is a dead card. See `narf-drivers-net-bnxt`
+//! `narf_snd_card_register`). Body slices 1–2 (#3963): [`codec`]
+//! carries the shared register/verb geometry and CORB/RIRB ring
+//! cursors both builds compile; the PCM+mixer KABI (#3962) has
+//! merged, and the probe stays `-ENOSYS` until the remaining body
+//! slice (BAR/DMA/codec walk) can register a real card through
+//! `narf_snd_card_register` — a card no body answers is a dead
+//! card. See `narf-drivers-net-bnxt`
 //! for the registration-only shape.
 
 #![no_std]
