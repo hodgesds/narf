@@ -403,7 +403,8 @@ async fn apply_dpm(
     }
     let table = smu.dpm_levels(clock.ppclk())?;
     let range = mask_range(&table, mask).map_err(|_| smu::Error::Invalid)?;
-    smu.set_soft_range(clock.ppclk(), range.min_mhz, range.max_mhz).await
+    smu.set_soft_range(clock.ppclk(), range.min_mhz, range.max_mhz)
+        .await
 }
 /// Validate synchronously, then apply on the executor after every write
 /// accepted before it, in order ([`crate::amdgpu_dpm_level::ControlQueue`]):

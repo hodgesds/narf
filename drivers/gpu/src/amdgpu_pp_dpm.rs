@@ -183,7 +183,7 @@ pub fn parse_mask(bytes: &[u8]) -> Result<u32, FsError> {
 fn kstrtoul(token: &[u8]) -> Option<u64> {
     let token = token.strip_prefix(b"+").unwrap_or(token);
     let (base, digits) = match token {
-        [b'0', x, hex, ..] if x.to_ascii_lowercase() == b'x' && hex.is_ascii_hexdigit() => {
+        [b'0', x, hex, ..] if x.eq_ignore_ascii_case(&b'x') && hex.is_ascii_hexdigit() => {
             (16, &token[2..])
         }
         [b'0', ..] => (8, token),

@@ -402,13 +402,12 @@ fn smu14_high_pins_the_game_clock_capped_gfx_max() -> TestResult {
     }
     e.io.commands.clear();
     run(e.set_performance_level(ForcedLevel::High)).unwrap();
-    let gfx: Vec<_> = e
-        .io
-        .commands
-        .iter()
-        .copied()
-        .filter(|&(msg, arg)| matches!(msg, 0x19 | 0x1a) && arg >> 16 == 0)
-        .collect();
+    let gfx: Vec<_> =
+        e.io.commands
+            .iter()
+            .copied()
+            .filter(|&(msg, arg)| matches!(msg, 0x19 | 0x1a) && arg >> 16 == 0)
+            .collect();
     if gfx != [(0x1a, 2801), (0x19, 2800)] {
         return TestResult::Fail("high pins above the reported maximum");
     }
@@ -1731,17 +1730,32 @@ fn smu14_levels_move_every_running_clock() -> TestResult {
     for (level, pins, walked) in [
         (
             ForcedLevel::Low,
-            [(0, 3101, 3100), (2, 1259, 1258), (1, 401, 400), (3, 601, 600)],
+            [
+                (0, 3101, 3100),
+                (2, 1259, 1258),
+                (1, 401, 400),
+                (3, 601, 600),
+            ],
             true,
         ),
         (
             ForcedLevel::High,
-            [(0, 3101, 3100), (2, 1259, 1258), (1, 1201, 1200), (3, 2001, 2000)],
+            [
+                (0, 3101, 3100),
+                (2, 1259, 1258),
+                (1, 1201, 1200),
+                (3, 2001, 2000),
+            ],
             true,
         ),
         (
             ForcedLevel::Auto,
-            [(0, 0xffff, 0), (2, 0xffff, 0), (1, 0xffff, 0), (3, 0xffff, 0)],
+            [
+                (0, 0xffff, 0),
+                (2, 0xffff, 0),
+                (1, 0xffff, 0),
+                (3, 0xffff, 0),
+            ],
             false,
         ),
     ] {
@@ -1813,10 +1827,7 @@ fn smu14_levels_skip_stopped_clocks() -> TestResult {
     assert_eq!((e.level, e.state), (ForcedLevel::Low, State::PowerReady));
     TestResult::Pass
 }
-kernel_test_in!(
-    "drivers/gpu/smu-navi48",
-    smu14_levels_skip_stopped_clocks
-);
+kernel_test_in!("drivers/gpu/smu-navi48", smu14_levels_skip_stopped_clocks);
 
 /// `manual` (`smu_v14_0_set_performance_level` returns at once for it)
 /// sends nothing and keeps the bounds the previous level left; a pin under

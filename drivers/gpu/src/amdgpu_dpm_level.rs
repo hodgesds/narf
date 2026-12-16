@@ -354,10 +354,12 @@ pub fn soft_limit_level(level: ForcedLevel) -> Result<ForcedLevel, FsError> {
 /// `smu_dpm_context`'s `dpm_level` and `saved_dpm_level` for the queued
 /// writes through [`transition`]; the owner's task checks the applied level
 /// again, so a queued write PMFW refuses cannot admit a later pin.
+#[derive(Debug)]
 pub struct PendingLevel {
     state: IrqSafeSpinLock<Queue>,
 }
 
+#[derive(Debug)]
 struct Queue {
     /// The last ticket handed out.
     ticket: u64,
@@ -430,6 +432,7 @@ impl Default for PendingLevel {
 /// One queued level write, held by its task. Dropped when the write was
 /// applied, refused, or its task went away: once no newer write is
 /// queued, the applied level answers [`PendingLevel::level`] again.
+#[derive(Debug)]
 pub struct LevelTicket {
     queue: &'static PendingLevel,
     ticket: u64,
@@ -501,6 +504,7 @@ pub const fn reported_gfx_max_mhz(max_mhz: u32, game_clock_ac_mhz: u16) -> u32 {
 /// does not apply its own write: the writes still apply one at a time, in
 /// the order the stores accepted them, as Linux applies each before its
 /// `write()` returns.
+#[derive(Debug)]
 pub struct ControlQueue<R> {
     pending: IrqSafeSpinLock<VecDeque<R>>,
 }

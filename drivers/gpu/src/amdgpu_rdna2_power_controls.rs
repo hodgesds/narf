@@ -455,7 +455,10 @@ enum DpmFailure {
     NotManual(ForcedLevel),
     Unreadable(crate::amdgpu_smu_navi22::Error),
     Invalid(FsError),
-    Rejected(crate::amdgpu_pp_dpm::SoftRange, crate::amdgpu_navi22_boot::Error),
+    Rejected(
+        crate::amdgpu_pp_dpm::SoftRange,
+        crate::amdgpu_navi22_boot::Error,
+    ),
 }
 
 impl DpmFailure {

@@ -739,7 +739,10 @@ async fn navi31_smu_levels_move_every_running_clock_async() -> TestResult {
         all
     };
     e.io.commands.clear();
-    check!(e.set_performance_level(ForcedLevel::Low).await.is_ok(), "low");
+    check!(
+        e.set_performance_level(ForcedLevel::Low).await.is_ok(),
+        "low"
+    );
     check!(
         e.io.commands
             == expect([
@@ -752,7 +755,10 @@ async fn navi31_smu_levels_move_every_running_clock_async() -> TestResult {
     );
     check!(e.level == ForcedLevel::Low, "low recorded");
     e.io.commands.clear();
-    check!(e.set_performance_level(ForcedLevel::High).await.is_ok(), "high");
+    check!(
+        e.set_performance_level(ForcedLevel::High).await.is_ok(),
+        "high"
+    );
     check!(
         e.io.commands
             == expect([
@@ -765,9 +771,15 @@ async fn navi31_smu_levels_move_every_running_clock_async() -> TestResult {
     );
     // An unchanged level sends nothing (amdgpu_dpm_force_performance_level).
     e.io.commands.clear();
-    check!(e.set_performance_level(ForcedLevel::High).await.is_ok(), "high again");
+    check!(
+        e.set_performance_level(ForcedLevel::High).await.is_ok(),
+        "high again"
+    );
     check!(e.io.commands.is_empty(), "unchanged level is a no-op");
-    check!(e.set_performance_level(ForcedLevel::Auto).await.is_ok(), "auto");
+    check!(
+        e.set_performance_level(ForcedLevel::Auto).await.is_ok(),
+        "auto"
+    );
     check!(
         e.io.commands
             == expect([
@@ -806,7 +818,10 @@ async fn navi31_smu_levels_skip_stopped_clocks_async() -> TestResult {
     // UCLK and FCLK DPM stopped: only GFXCLK and SOCCLK move.
     e.io.enabled_override = Some(booted & !((1 << 3) | (1 << 4)));
     e.io.commands.clear();
-    check!(e.set_performance_level(ForcedLevel::High).await.is_ok(), "high");
+    check!(
+        e.set_performance_level(ForcedLevel::High).await.is_ok(),
+        "high"
+    );
     let mut want = alloc::vec![(0x0c, 0), (0x0d, 0)];
     want.extend(soft(0, 2501, 2500));
     want.extend(soft(1, 1301, 1300));
@@ -815,18 +830,30 @@ async fn navi31_smu_levels_skip_stopped_clocks_async() -> TestResult {
     // too, after SOCCLK and before FCLK.
     e.io.enabled_override = Some(booted | (1 << 21));
     e.io.commands.clear();
-    check!(e.set_performance_level(ForcedLevel::Auto).await.is_ok(), "auto");
+    check!(
+        e.set_performance_level(ForcedLevel::Auto).await.is_ok(),
+        "auto"
+    );
     let mut want = alloc::vec![(0x0c, 0), (0x0d, 0)];
     for clock in [0, 2, 1, 5, 4, 3] {
         want.extend(soft(clock, 0xffff, 0));
     }
-    check!(e.io.commands == want, "auto covers media clocks under MM_DPM");
+    check!(
+        e.io.commands == want,
+        "auto covers media clocks under MM_DPM"
+    );
     // Under `low` they have no boot table (MM_DPM was withheld at boot),
     // so they keep their automatic range.
     e.io.commands.clear();
-    check!(e.set_performance_level(ForcedLevel::Low).await.is_ok(), "low");
     check!(
-        !e.io.commands.iter().any(|&(_, arg)| matches!(arg >> 16, 4 | 5)),
+        e.set_performance_level(ForcedLevel::Low).await.is_ok(),
+        "low"
+    );
+    check!(
+        !e.io
+            .commands
+            .iter()
+            .any(|&(_, arg)| matches!(arg >> 16, 4 | 5)),
         "no media pin without a table"
     );
     // A rejection mid-walk: the level stays, the owner stays usable.
@@ -882,9 +909,15 @@ kernel_test_in!(
 async fn navi31_smu_manual_sends_nothing_and_freezes_workload_async() -> TestResult {
     let mut e = engine(Variant::Navi31);
     check!(boot(&mut e).await.is_ok(), "boot");
-    check!(e.set_performance_level(ForcedLevel::High).await.is_ok(), "high");
+    check!(
+        e.set_performance_level(ForcedLevel::High).await.is_ok(),
+        "high"
+    );
     e.io.commands.clear();
-    check!(e.set_performance_level(ForcedLevel::Manual).await.is_ok(), "manual");
+    check!(
+        e.set_performance_level(ForcedLevel::Manual).await.is_ok(),
+        "manual"
+    );
     check!(e.io.commands.is_empty(), "manual sends nothing");
     check!(
         e.level == ForcedLevel::Manual && e.state == State::PowerReady,
@@ -896,7 +929,10 @@ async fn navi31_smu_manual_sends_nothing_and_freezes_workload_async() -> TestRes
     check!(e.set_soft_range(2, 1000, 1000).await.is_ok(), "pin");
     check!(e.level == ForcedLevel::Manual, "pin is not a level");
     e.io.commands.clear();
-    check!(e.set_performance_level(ForcedLevel::Auto).await.is_ok(), "auto");
+    check!(
+        e.set_performance_level(ForcedLevel::Auto).await.is_ok(),
+        "auto"
+    );
     check!(
         e.io.commands.len() == 2 + 2 * 4,
         "leaving manual moves every running clock"

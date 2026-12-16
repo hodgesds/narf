@@ -6,6 +6,15 @@
 use super::*;
 use narf_kernel_test::{kernel_test_in, TestResult};
 
+/// One `plan_knobs` input: the level, the clocks it moves, the boot knobs,
+/// and each knob's DPM table as (level count, fine-grained).
+type KnobCase<'a> = (
+    ForcedLevel,
+    &'a [Clock],
+    &'a [BootKnob<'static>],
+    &'a [Option<(usize, bool)>],
+);
+
 /// Every Linux spelling round-trips; whitespace is ignored; anything else
 /// is `-EINVAL`.
 fn dpm_level_parses_every_linux_spelling() -> TestResult {
@@ -334,8 +343,7 @@ fn dpm_level_control_queue_applies_in_acceptance_order() -> TestResult {
     drop(dropped);
     drop(held);
     let mut next = Box::pin(queue.run_next(&serial, record));
-    if next.as_mut().poll(&mut cx) != Poll::Ready(()) || *applied.borrow() != [Auto, Manual, High]
-    {
+    if next.as_mut().poll(&mut cx) != Poll::Ready(()) || *applied.borrow() != [Auto, Manual, High] {
         return TestResult::Fail("a dropped task lost its write");
     }
     // Nothing queued: a task applies nothing.
@@ -417,12 +425,11 @@ fn dpm_level_boot_knobs_read_the_command_line() -> TestResult {
         "amdgpu.pp_dpm_fclk",
     ];
     if knobs.len() != want.len()
-        || knobs
-            .iter()
-            .zip(want.into_iter().zip(options))
-            .any(|(k, ((clock, text, knob), option))| {
+        || knobs.iter().zip(want.into_iter().zip(options)).any(
+            |(k, ((clock, text, knob), option))| {
                 k.clock != clock || k.text != text || k.knob != knob || k.option != option
-            })
+            },
+        )
     {
         return TestResult::Fail("boot knob options");
     }
@@ -476,7 +483,7 @@ fn dpm_level_boot_knobs_matching_the_level_change_nothing() -> TestResult {
     let four = Some((4, false));
     let fine = Some((2, true));
     let none = KnobPlan::default();
-    let cases: [(ForcedLevel, &[Clock], &[BootKnob<'static>], &[Option<(usize, bool)>]); 8] = [
+    let cases: [KnobCase<'_>; 8] = [
         (
             High,
             smu13,

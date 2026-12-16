@@ -5,8 +5,8 @@
 //! Navi48 SMU14 cold boot: version handshake, firmware-owned board table and
 //! bounded GFX DPM/protection policy. Linux smu_v14_0{,_2_ppt}.c,
 //! smu14_driver_if_v14_0.h and smu_v14_0_2_pptable.h define this wire format.
-pub use crate::amdgpu_smu_navi48_telemetry::{Limits, Metrics};
 use crate::amdgpu_dpm_level::ForcedLevel;
+pub use crate::amdgpu_smu_navi48_telemetry::{Limits, Metrics};
 use crate::{
     amdgpu::AmdGpu,
     amdgpu_discovery as ip,
