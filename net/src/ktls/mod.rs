@@ -56,7 +56,7 @@
 //! direction is dropped (detach, rekey, close).
 
 use alloc::vec::Vec;
-use narf_crypto::api::{alloc_aead, AeadTfm, CryptoError};
+use narf_crypto::api::{alloc_aead_sync, AeadTfm, CryptoError};
 use narf_lib::errno;
 use zeroize::Zeroize;
 /// Scrubbed-on-drop buffer for key material and plaintext, re-exported so
@@ -407,7 +407,9 @@ impl RecordCipher {
         let key_at = iv_at + desc.iv;
         let salt_at = key_at + desc.key;
         let seq_at = salt_at + desc.salt;
-        let mut aead = alloc_aead(desc.alg).map_err(crypto_errno)?;
+        // Seal and open run to completion where they stand, under the
+        // socket's TLS lock: no offload engine (`CRYPTO_ALG_ASYNC` mask).
+        let mut aead = alloc_aead_sync(desc.alg).map_err(crypto_errno)?;
         if desc.ccm && aead.info().iv_size != 16 {
             return Err(errno::ENOENT as i32);
         }

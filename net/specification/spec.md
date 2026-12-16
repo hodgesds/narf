@@ -2828,9 +2828,11 @@ rec_seq sizes, crypto-info length, crypto API name).
   equal the cipher's struct). `ConfError::rekey` marks the
   `Tls{Tx,Rx}RekeyError` cases.
 - `RecordCipher::new(desc, optval)` allocates and keys the AEAD with
-  `narf_crypto::api::alloc_aead(desc.alg)` (`gcm(aes)`, `ccm(aes)` with
-  Linux's 16-byte IV, `rfc7539(chacha20,poly1305)`; SM4 / ARIA resolve
-  only if registered, else `ENOENT`). `seal(type, data) -> Sealed { wire,
+  `narf_crypto::api::alloc_aead_sync(desc.alg)` (`gcm(aes)`, `ccm(aes)`
+  with Linux's 16-byte IV, `rfc7539(chacha20,poly1305)`; SM4 / ARIA
+  resolve only if registered, else `ENOENT`). Records are sealed and
+  opened in place under the socket's TLS lock, so offload engines are
+  excluded (Linux's software path also accepts async ones). `seal(type, data) -> Sealed { wire,
   seq_wrapped }` frames one record (TLS 1.2 AES: nonce = salt + the 8-byte
   crypto_info IV, sent as the explicit nonce and incremented per record,
   13-byte AAD; TLS 1.3 and ChaCha20: nonce = IV XOR sequence;
