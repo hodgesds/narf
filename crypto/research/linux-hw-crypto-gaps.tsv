@@ -9,11 +9,11 @@ A07	api	crypto/akcipher.c, crypto/rsa.c	akcipher type + rsa	partial	crypto/src/a
 A08	api	crypto/rng.c, crypto/drbg.c	rng type + DRBG (stdrng)	partial	crypto/src/api/mod.rs RngImpl/RngTfm	wave2-rng	type and CAVS vector runner only; no DRBG registered
 A09	api	(none)	kem type	have	crypto/src/api/mod.rs KemImpl/KemTfm	phase0	NARF-only; ML-KEM and hybrids
 A10	api	crypto/proc.c	/proc/crypto	have	filesystem/src/procfs/aggregate.rs gen_crypto	phase0	was a fixed list; now the live registry
-A11	api	crypto/crypto_user.c	NETLINK_CRYPTO (crypto_user getalg/list)	missing	-	wave3-uapi	
-A12	api	crypto/algif_hash.c, crypto/af_alg.c	AF_ALG hash sockets	missing	-	wave3-uapi	
-A13	api	crypto/algif_skcipher.c	AF_ALG skcipher sockets	missing	-	wave3-uapi	
-A14	api	crypto/algif_aead.c	AF_ALG aead sockets	missing	-	wave3-uapi	
-A15	api	crypto/algif_rng.c	AF_ALG rng sockets	missing	-	wave3-uapi	
+A11	api	crypto/crypto_user.c	NETLINK_CRYPTO (crypto_user getalg/list)	have	net/src/netlink_crypto.rs; userspace/src/socket.rs NetlinkCrypto	wave3-uapi	GETALG exact match and NLM_F_DUMP with report attributes, CRYPTO_ALG_* flags, refcnt and priority; UPDATEALG/DELALG/NEWALG/DELRNG gated on CAP_NET_ADMIN via crypto::api::user; GETSTAT -ENOTSUPP; one message per datagram; DELRNG has no default RNG to drop
+A12	api	crypto/algif_hash.c, crypto/af_alg.c	AF_ALG hash sockets	have	userspace/src/socket/af_alg.rs	wave3-uapi	bind by name or driver (templates instantiate), af_alg_restrict allowlists, ALG_SET_KEY / KEY_BY_KEY_SERIAL, nokey children, MSG_MORE, MSG_TRUNC, accept clone; MSG_MORE input buffered (≤16 MiB) because the hash implementations are one-shot
+A13	api	crypto/algif_skcipher.c	AF_ALG skcipher sockets	have	userspace/src/socket/af_alg.rs	wave3-uapi	ALG_SET_OP/IV cmsgs, send budget max(sndbuf&PAGE_MASK, PAGE_SIZE), chunked receives while MSG_MORE, IV carried forward for cbc and ctr only; a send past the budget returns short instead of sleeping
+A14	api	crypto/algif_aead.c	AF_ALG aead sockets	have	userspace/src/socket/af_alg.rs	wave3-uapi	ALG_SET_AEAD_ASSOCLEN, AAD‖text in / AAD‖result out, ALG_SET_AEAD_AUTHSIZE, EBADMSG consuming the input; authenc/seqiv appear once the registry has them
+A15	api	crypto/algif_rng.c	AF_ALG rng sockets	partial	userspace/src/socket/af_alg.rs	wave3-uapi	socket side done (≤128 bytes per recv, ALG_SET_KEY reseed, ALG_SET_DRBG_ENTROPY test mode with additional input); no rng is registered on this base, so smoke_af_alg_rng skips until one is
 A16	api	crypto/crypto_engine.c, crypto/cryptd.c	async request queueing for offload engines	missing	-	wave2-ccp	NARF requests are futures; engines still need a per-device queue + backlog
 A17	api	arch/x86/kernel/fpu/core.c kernel_fpu_begin/end	kernel SIMD section	have	crypto/src/simd.rs, arch/src/x86_64/kernel_fpu.rs	phase0	section() legacy SSE; section_wide() AVX/AVX-512 via kernel_fpu::with_simd
 A18	api	crypto/algapi.c crypto_lookup_template	general templates (cbc(), ctr(), gcm() over any cipher)	deferred	-	-	only hmac() is a runtime template; modes are registered per cipher
