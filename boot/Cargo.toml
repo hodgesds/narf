@@ -12,6 +12,8 @@ name = "narf_boot"
 path = "src/lib.rs"
 
 [dependencies]
+# Shared bzImage setup-header layout with the host image post-processor.
+narf-boot-protocol = { path = "protocol" }
 narf-lib    = { path = "../lib" }
 narf-memory = { path = "../memory" }
 narf-efi    = { path = "../efi" }

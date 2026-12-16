@@ -970,6 +970,7 @@ dependencies = [
 name = "narf-boot"
 version = "7.0.0"
 dependencies = [
+ "narf-boot-protocol",
  "narf-efi",
  "narf-firmware-fdt",
  "narf-kernel-test",

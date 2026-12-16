@@ -16,6 +16,7 @@
 // `cargo narf test host-test`                      — fast host unit-test gate
 // `cargo narf build image --arch=<arch>`           — bootable UEFI media
 // `cargo narf build grub-image --arch=x86_64`      — GRUB bundle (direct BIOS + UEFI shim)
+// `cargo narf build bzimage`                        — kexec-loadable bzImage (x86_64)
 
 use std::ffi::OsString;
 use std::io::{BufRead, BufReader, Read, Write};
@@ -39,6 +40,7 @@ mod btrfs_crash;
 mod btrfs_cycles;
 mod btrfs_host;
 mod btrfs_interop;
+mod bzimage_image;
 /// `cachyos-gate`: the pre-hardware validation matrix for the installed
 /// CachyOS root (docs/BOOTING_ON_CACHYOS.md, "Pre-hardware validation gate").
 mod cachyos_gate;
@@ -140,6 +142,11 @@ pub(crate) enum BuildCmd {
     AttachModuleSignature(AttachModuleSignatureArgs),
     /// Build a self-contained x86_64 EFI image; optionally run it through OVMF.
     EfiImage(efi_image::Args),
+    /// Emit a kexec-loadable bzImage (x86_64) from the kernel ELF:
+    /// setup header + flattened payload, initrd/cmdline supplied by
+    /// the host loader at `kexec -l` time, never embedded.
+    #[command(name = "bzimage")]
+    BzImage(bzimage_image::Args),
     /// Produce a bootable image.
     Image(BuildArgs),
     /// Produce a GRUB bundle. BIOS boots the generated Multiboot2 ELF
@@ -308,6 +315,7 @@ fn to_flat(cmd: TopCommand) -> Cmd {
             BuildCmd::BuildModule(a) => Cmd::BuildModule(a),
             BuildCmd::AttachModuleSignature(a) => Cmd::AttachModuleSignature(a),
             BuildCmd::EfiImage(a) => Cmd::EfiImage(a),
+            BuildCmd::BzImage(a) => Cmd::BzImage(a),
             BuildCmd::Image(a) => Cmd::Image(a),
             BuildCmd::GrubImage(a) => Cmd::GrubImage(a),
             BuildCmd::IsoBoot(a) => Cmd::IsoBoot(a),
@@ -456,6 +464,8 @@ enum Cmd {
     Build(BuildArgs),
     /// Build a self-contained x86_64 EFI image; optionally run it through OVMF.
     EfiImage(efi_image::Args),
+    /// Emit a kexec-loadable bzImage (x86_64) from the kernel ELF.
+    BzImage(bzimage_image::Args),
     /// Cross-compile and boot under QEMU.
     Run(BuildArgs),
     /// Cross-compile and run kernel tests under QEMU.
@@ -18638,6 +18648,7 @@ fn run_flat(cmd: Cmd) -> Result<()> {
             Ok(())
         }
         Cmd::EfiImage(args) => efi_image::run(&args),
+        Cmd::BzImage(args) => bzimage_image::run(&args),
         Cmd::BuildModule(args) => {
             if !ci_build_module_selected(
                 &args.package,
