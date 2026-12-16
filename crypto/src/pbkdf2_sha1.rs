@@ -94,19 +94,26 @@ impl Sha1 {
     }
 
     pub fn update(&mut self, data: &[u8]) {
-        let mut off = 0;
-        while off < data.len() {
-            let take = (64 - self.buf_len).min(data.len() - off);
-            self.buf[self.buf_len..self.buf_len + take].copy_from_slice(&data[off..off + take]);
+        self.count += (data.len() as u64) * 8;
+        let mut data = data;
+        if self.buf_len > 0 {
+            let take = (64 - self.buf_len).min(data.len());
+            self.buf[self.buf_len..self.buf_len + take].copy_from_slice(&data[..take]);
             self.buf_len += take;
-            off += take;
-            self.count += (take as u64) * 8;
-            if self.buf_len == 64 {
-                let block = self.buf;
-                self.process_block(&block);
-                self.buf_len = 0;
+            data = &data[take..];
+            if self.buf_len < 64 {
+                return;
             }
+            let block = self.buf;
+            self.process_block(&block);
+            self.buf_len = 0;
         }
+        // Whole blocks straight from the input, so the accelerated paths
+        // see them all at once.
+        let (blocks, rest) = crate::as_blocks::<64>(data);
+        Self::compress_blocks(&mut self.state, blocks);
+        self.buf[..rest.len()].copy_from_slice(rest);
+        self.buf_len = rest.len();
     }
 
     pub fn finalize(mut self) -> [u8; 20] {
@@ -131,7 +138,20 @@ impl Sha1 {
     }
 
     fn process_block(&mut self, block: &[u8; 64]) {
-        Self::compress_block(&mut self.state, block);
+        Self::compress_blocks(&mut self.state, core::slice::from_ref(block));
+    }
+
+    /// Compress whole blocks into `state` on the fastest path this CPU
+    /// has (`crate::arch::x86_64::sha1`: SHA-NI, AVX2, AVX, SSSE3), or in
+    /// portable code.
+    pub(crate) fn compress_blocks(state: &mut [u32; 5], blocks: &[[u8; 64]]) {
+        #[cfg(all(target_arch = "x86_64", any(test, feature = "kernel")))]
+        if crate::arch::x86_64::sha1::lib_blocks(state, blocks) {
+            return;
+        }
+        for b in blocks {
+            Self::compress_block(state, b);
+        }
     }
 
     /// One SHA-1 compression of `block` into `state` (FIPS 180-4 §6.1.2).
