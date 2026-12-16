@@ -5034,9 +5034,11 @@ Navi22 boot modeset light that kind of sink first when one is connected
 (`amdgpu_navi22_modeset::set_connector_preference`, `choose_preferring`);
 `Any` keeps Linux's order, HDMI first. Raphael takes Linux's own knobs:
 `gfxoff` is `amdgpu.ppfeaturemask`'s `PP_GFXOFF_MASK`, and `cg_mask` and
-`pg_mask` are `amdgpu.cg_mask` and `amdgpu.pg_mask`. Each is a `uint`
-(`0x` hex, a leading `0` octal, otherwise decimal), and a malformed value
-keeps Linux's default (`0xfff7bfff`, all ones, all ones). Raphael keeps
+`pg_mask` are `amdgpu.cg_mask` and `amdgpu.pg_mask`. `ppfeaturemask` and
+`pg_mask` are `uint`s and `cg_mask` (`u64`) a `ullong`, as in Linux, so the
+GC11 flags above bit 31 (`REPEATER_FGCG`, `GFX_PERF_CLK`) survive the default
+mask; each takes `0x` hex, a leading `0` octal, otherwise decimal, and a
+malformed value keeps Linux's default (`0xfff7bfff`, all ones, all ones). Raphael keeps
 `RAPHAEL_CG & cg_mask` and `RAPHAEL_PG & pg_mask` of `nv_common_early_init`'s
 GC 10.3.6 flags. Its `pg_flags` decide three things:
 - whether GATE sets RLC's CGPG enable (`AMD_PG_SUPPORT_GFX_PG`);

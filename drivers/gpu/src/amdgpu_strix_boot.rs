@@ -670,7 +670,7 @@ impl StrixColdBoot {
             let options = BootOptions::parse(narf_boot::args().raw());
             let pg_flags = gating::STRIX_PG & options.pg_mask;
             // Reserved: no clock-gating owner consumes the CG mask yet.
-            let _cg_flags = gating::STRIX_CG & u64::from(options.cg_mask);
+            let _cg_flags = gating::STRIX_CG & options.cg_mask;
             Ok(Self {
                 gpu,
                 authority,

@@ -1216,7 +1216,7 @@ impl Gating {
     pub unsafe fn new_raphael(
         gpu: &AmdGpu,
         authority: Cap<BusDeviceCap, Write>,
-        cg_mask: u32,
+        cg_mask: u64,
     ) -> Result<Self, Error> {
         let profile = &crate::amdgpu_rdna2::RAPHAEL;
         if crate::amdgpu_rdna2::apu_for_pci_id(gpu.chip.vid, gpu.chip.did) != Some(profile) {
@@ -1275,7 +1275,7 @@ impl Gating {
                 io,
                 authority,
                 // amdgpu_device_ip_early_init: cg_flags &= amdgpu_cg_mask.
-                cg_flags: RAPHAEL_CG & u64::from(cg_mask),
+                cg_flags: RAPHAEL_CG & cg_mask,
                 sdma_count: 1,
                 rom_force_on: false,
                 hub: Hub::V2_3,
@@ -1299,7 +1299,7 @@ impl Gating {
     pub unsafe fn new_rembrandt(
         gpu: &AmdGpu,
         authority: Cap<BusDeviceCap, Write>,
-        cg_mask: u32,
+        cg_mask: u64,
     ) -> Result<Self, Error> {
         let profile = &crate::amdgpu_rdna2::REMBRANDT;
         if crate::amdgpu_rdna2::apu_for_pci_id(gpu.chip.vid, gpu.chip.did) != Some(profile) {
@@ -1358,7 +1358,7 @@ impl Gating {
                 io,
                 authority,
                 // amdgpu_device_ip_early_init: cg_flags &= amdgpu_cg_mask.
-                cg_flags: REMBRANDT_CG & u64::from(cg_mask),
+                cg_flags: REMBRANDT_CG & cg_mask,
                 sdma_count: 1,
                 rom_force_on: false,
                 hub: Hub::V2_3,

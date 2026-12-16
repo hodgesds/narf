@@ -762,7 +762,7 @@ fn raphael_gating_resolves_raphaels_blocks() -> TestResult {
     };
     // SAFETY: resolution performs no register access.
     let resolve = |gpu: &AmdGpu, mask| unsafe { Gating::new_raphael(gpu, Cap::bootstrap(), mask) };
-    let Ok(g) = resolve(&build((2, 3, 0), Some((2, 1, 2)), 1), u32::MAX) else {
+    let Ok(g) = resolve(&build((2, 3, 0), Some((2, 1, 2)), 1), u64::MAX) else {
         return TestResult::Fail("Raphael gating refused");
     };
     let e = &g.engine;
@@ -776,7 +776,7 @@ fn raphael_gating_resolves_raphaels_blocks() -> TestResult {
     {
         return TestResult::Fail("Raphael gating banks or flags");
     }
-    match resolve(&build((2, 4, 1), Some((2, 3, 0)), 1), !(cg::MC_MGCG as u32)) {
+    match resolve(&build((2, 4, 1), Some((2, 3, 0)), 1), !cg::MC_MGCG) {
         Ok(g)
             if g.engine.athub == Athub::None
                 && g.engine.io.athub == 0
@@ -788,14 +788,14 @@ fn raphael_gating_resolves_raphaels_blocks() -> TestResult {
         (build((2, 3, 0), None, 2), "took a second SDMA0"),
         (build((2, 3, 0), None, 0), "took no SDMA0"),
     ] {
-        if resolve(&gpu, u32::MAX).is_ok() {
+        if resolve(&gpu, u64::MAX).is_ok() {
             return TestResult::Fail(why);
         }
     }
     let mut navi22 = build((2, 3, 0), None, 1);
     navi22.chip =
         crate::amdgpu::__test_chip_info_for_pci_id(0x1002, crate::amdgpu::NAVI22).unwrap();
-    if resolve(&navi22, u32::MAX).is_ok() {
+    if resolve(&navi22, u64::MAX).is_ok() {
         return TestResult::Fail("Raphael gating took a discrete GPU");
     }
     TestResult::Pass

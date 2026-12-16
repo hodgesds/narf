@@ -233,7 +233,7 @@ impl ColdBoot {
                 .map_err(Error::Queues)?;
             let options = crate::amdgpu_rdna2::options::BootOptions::parse(narf_boot::args().raw());
             let pg_flags = gating::RAPHAEL_PG & options.pg_mask;
-            let cg_flags = gating::RAPHAEL_CG & u64::from(options.cg_mask);
+            let cg_flags = gating::RAPHAEL_CG & options.cg_mask;
             // This coordinator alone writes the gating registers; no access.
             let gating = match gating::Gating::new_raphael(&gpu, authority, options.cg_mask) {
                 Ok(gating) => Some(gating),

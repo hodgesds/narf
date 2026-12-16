@@ -1050,7 +1050,7 @@ impl PhoenixColdBoot {
             let options = BootOptions::parse(narf_boot::args().raw());
             let pg_flags = gating::PHOENIX_PG & options.pg_mask;
             // Reserved: no clock-gating owner consumes the CG mask yet.
-            let _cg_flags = gating::PHOENIX_CG & u64::from(options.cg_mask);
+            let _cg_flags = gating::PHOENIX_CG & options.cg_mask;
             Ok(Self {
                 gpu,
                 authority,

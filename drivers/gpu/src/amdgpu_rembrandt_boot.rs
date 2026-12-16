@@ -248,7 +248,7 @@ impl ColdBoot {
                 .map_err(Error::Queues)?;
             let options = crate::amdgpu_rdna2::options::BootOptions::parse(narf_boot::args().raw());
             let pg_flags = gating::REMBRANDT_PG & options.pg_mask;
-            let cg_flags = gating::REMBRANDT_CG & u64::from(options.cg_mask);
+            let cg_flags = gating::REMBRANDT_CG & options.cg_mask;
             // This coordinator alone writes the gating registers; no access.
             let gating = match gating::Gating::new_rembrandt(&gpu, authority, options.cg_mask) {
                 Ok(gating) => Some(gating),

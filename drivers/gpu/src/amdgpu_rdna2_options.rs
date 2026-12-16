@@ -73,9 +73,12 @@ pub struct BootOptions<'a> {
     /// GFXOFF. Linux's default mask, `0xfff7bfff`, sets it; a mask without it
     /// keeps GFX powered. Navi22's GFXOFF follows `amdgpu.rdna2_pg` instead.
     pub gfxoff: bool,
-    /// Linux `amdgpu.cg_mask`: the clock-gating flags Raphael keeps
-    /// (`cg_flags &= amdgpu_cg_mask`). Every bit by default.
-    pub cg_mask: u32,
+    /// Linux `amdgpu.cg_mask`: the clock-gating flags the APUs and the GC11
+    /// owner keep (`cg_flags &= amdgpu_cg_mask`). Like Linux's `ullong`
+    /// parameter it is 64 bits wide, so `AMD_CG_SUPPORT_REPEATER_FGCG` and
+    /// `AMD_CG_SUPPORT_GFX_PERF_CLK` (bits 32 and 33) survive the default.
+    /// Every bit by default.
+    pub cg_mask: u64,
     /// Linux `amdgpu.pg_mask`: the power-gating flags Raphael keeps
     /// (`pg_flags &= amdgpu_pg_mask`; `0` disables power gating). Every bit
     /// by default.
@@ -101,10 +104,15 @@ const PP_GFXOFF_MASK: u32 = 0x8000; // linux: PP_GFXOFF_MASK
 /// A `uint` module parameter (`kstrtouint` base 0): `0x` hex, a leading `0`
 /// octal, else decimal.
 fn parse_uint(v: &str) -> Option<u32> {
+    parse_ullong(v).and_then(|v| u32::try_from(v).ok())
+}
+/// A `ullong` module parameter (`kstrtoull` base 0), as `amdgpu.cg_mask`
+/// is (amdgpu_drv.c).
+fn parse_ullong(v: &str) -> Option<u64> {
     if let Some(hex) = v.strip_prefix("0x").or_else(|| v.strip_prefix("0X")) {
-        u32::from_str_radix(hex, 16).ok()
+        u64::from_str_radix(hex, 16).ok()
     } else if v.len() > 1 && v.starts_with('0') {
-        u32::from_str_radix(&v[1..], 8).ok()
+        u64::from_str_radix(&v[1..], 8).ok()
     } else {
         v.parse().ok()
     }
@@ -176,8 +184,8 @@ impl<'a> BootOptions<'a> {
             } & PP_GFXOFF_MASK
                 != 0,
             cg_mask: match value("amdgpu.cg_mask") {
-                Some(Some(v)) => parse_uint(v).unwrap_or(u32::MAX),
-                _ => u32::MAX,
+                Some(Some(v)) => parse_ullong(v).unwrap_or(u64::MAX),
+                _ => u64::MAX,
             },
             pg_mask: match value("amdgpu.pg_mask") {
                 Some(Some(v)) => parse_uint(v).unwrap_or(u32::MAX),
@@ -264,9 +272,18 @@ mod tests {
         ] {
             assert_eq!(BootOptions::parse(raw).gfxoff, want, "{raw}");
         }
-        assert_eq!(default.cg_mask, u32::MAX);
-        assert_eq!(BootOptions::parse("amdgpu.cg_mask=0xfffffffb").cg_mask, !4);
-        assert_eq!(BootOptions::parse("amdgpu.cg_mask=nope").cg_mask, u32::MAX);
+        assert_eq!(default.cg_mask, u64::MAX);
+        // Linux's ullong: a 32-bit value clears bits 32 and up, as it does
+        // there.
+        assert_eq!(
+            BootOptions::parse("amdgpu.cg_mask=0xfffffffb").cg_mask,
+            0xffff_fffb
+        );
+        assert_eq!(
+            BootOptions::parse("amdgpu.cg_mask=0xfffffffeffffffff").cg_mask,
+            !(1 << 32)
+        );
+        assert_eq!(BootOptions::parse("amdgpu.cg_mask=nope").cg_mask, u64::MAX);
         assert_eq!(default.pg_mask, u32::MAX);
         assert_eq!(BootOptions::parse("amdgpu.pg_mask=0").pg_mask, 0);
         assert_eq!(
