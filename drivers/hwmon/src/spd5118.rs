@@ -253,6 +253,11 @@ impl crate::HwmonDevice for Spd5118 {
 
     /// `spd5118_is_visible`.
     fn temp_attr_mode(&self, _label: &str, attr: TempAttr) -> Option<AttrMode> {
+        // No temp1_max_hyst: the hub's limits are independent
+        // registers, not a Tos/Thyst pair.
+        if attr == TempAttr::MaxHyst {
+            return None;
+        }
         Some(match attr {
             TempAttr::Min | TempAttr::Max | TempAttr::Lcrit | TempAttr::Crit | TempAttr::Enable => {
                 AttrMode::ReadWrite
@@ -260,7 +265,8 @@ impl crate::HwmonDevice for Spd5118 {
             TempAttr::MinAlarm
             | TempAttr::MaxAlarm
             | TempAttr::CritAlarm
-            | TempAttr::LcritAlarm => AttrMode::ReadOnly,
+            | TempAttr::LcritAlarm
+            | TempAttr::MaxHyst => AttrMode::ReadOnly,
         })
     }
 

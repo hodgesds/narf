@@ -15,15 +15,35 @@
 //! and the one Pi/embedded boards carry. This slice is the
 //! register codec as pure functions — chip table with per-chip
 //! resolution, `lm75_reg_to_mc` decode, limit encode with
-//! Linux's clamping, config bits — so the I2C-client bind slice
-//! that follows only does SMBus word transfers and publishes
-//! `temp1_input`/`temp1_max`/`temp1_max_hyst` through the sysfs
-//! bridge. Nothing here touches a bus yet.
+//! Linux's clamping, config bits.
 //!
 //! Registers (Linux `lm75.c`): TEMP 0x00, CONF 0x01, HYST 0x02,
 //! MAX (Tos) 0x03; 16-bit big-endian on the wire, temperature
 //! left-justified at the chip's resolution (9-12 bits).
 //! Normal I2C addresses 0x48-0x4f.
+//!
+//! The bind half (this file, #3755 remainder 4): a client
+//! instantiated under a chip name from [`CHIPS`] — by firmware
+//! description or a sysfs `new_device` write, as in Linux, where
+//! `lm75` binds `i2c_device_id` / DT compatible names and only
+//! *detects* on adapters that opt into scanning — is probed and
+//! published as a hwmon device (`temp1_input`, writable
+//! `temp1_max` / `temp1_max_hyst`). No address scanning: 0x48-0x4f
+//! collides with too many other parts to probe blind.
+
+extern crate alloc;
+
+use alloc::sync::Arc;
+use alloc::vec;
+use alloc::vec::Vec;
+use core::fmt::Write as _;
+
+use narf_console::Writer;
+use narf_drivers_i2c::client::I2cClient;
+use narf_drivers_i2c::smbus::{self, I2cFunc};
+use narf_drivers_i2c::{I2cBus, I2cError};
+
+use crate::{AttrMode, HwmonError, TempAttr};
 
 /// `LM75_REG_TEMP` (input).
 pub const REG_TEMP: u8 = 0x00;
@@ -148,6 +168,203 @@ pub fn mc_to_reg(mc: i32, resolution_bits: u8) -> i16 {
 /// Is `addr` in the family's normal scan range?
 pub fn addr_in_range(addr: u8) -> bool {
     (ADDR_FIRST..=ADDR_LAST).contains(&addr)
+}
+
+// ── Driver object ────────────────────────────────────────────────────
+
+/// Why [`probe`] did not bind a client.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum ProbeError {
+    /// Unknown chip name, or an adapter without SMBus word data.
+    NoDevice,
+    /// A register access failed.
+    Bus(I2cError),
+}
+
+impl From<I2cError> for ProbeError {
+    fn from(e: I2cError) -> Self {
+        ProbeError::Bus(e)
+    }
+}
+
+fn hwmon_error(e: I2cError) -> HwmonError {
+    match e {
+        I2cError::Nack => HwmonError::NoResponse,
+        I2cError::Timeout => HwmonError::Timeout,
+        I2cError::Busy => HwmonError::Busy,
+        I2cError::ArbLost => HwmonError::Again,
+        I2cError::InvalidArgs => HwmonError::InvalidValue,
+        I2cError::Abort(_) | I2cError::BadHardware | I2cError::Unsupported | I2cError::Protocol => {
+            HwmonError::Io
+        }
+    }
+}
+
+/// One bound LM75-family sensor.
+#[derive(Debug)]
+pub struct Lm75 {
+    bus: Arc<dyn I2cBus>,
+    addr: u8,
+    chip: &'static Chip,
+}
+
+impl Lm75 {
+    /// A 16-bit register, big-endian on the wire (`lm75_read_value`'s
+    /// `i2c_smbus_read_word_swapped`).
+    async fn read_reg(&self, reg: u8) -> Result<i16, I2cError> {
+        smbus::read_word_swapped(self.bus.as_ref(), self.addr, reg)
+            .await
+            .map(|v| v as i16)
+    }
+
+    async fn write_reg(&self, reg: u8, value: i16) -> Result<(), I2cError> {
+        smbus::write_word_data(
+            self.bus.as_ref(),
+            self.addr,
+            reg,
+            (value as u16).swap_bytes(),
+        )
+        .await
+    }
+}
+
+impl crate::HwmonDevice for Lm75 {
+    fn name(&self) -> &str {
+        self.chip.name
+    }
+
+    fn read_temp(&self, label: &str) -> Option<i32> {
+        if label != "temp1" {
+            return None;
+        }
+        let reg = narf_filesystem::wait_sync(self.read_reg(REG_TEMP)).ok()?;
+        Some(reg_to_mc(reg, self.chip.resolution_bits))
+    }
+
+    fn read_fan(&self, _label: &str) -> Option<u32> {
+        None
+    }
+
+    fn read_voltage(&self, _label: &str) -> Option<i32> {
+        None
+    }
+
+    fn set_fan(&self, _label: &str, _level: u8) -> bool {
+        false
+    }
+
+    /// Linux lm75.c publishes `temp1_max` (Tos) and
+    /// `temp1_max_hyst` (Thyst), both writable.
+    fn temp_attr_mode(&self, _label: &str, attr: TempAttr) -> Option<AttrMode> {
+        matches!(attr, TempAttr::Max | TempAttr::MaxHyst).then_some(AttrMode::ReadWrite)
+    }
+
+    fn read_temp_attr(&self, _label: &str, attr: TempAttr) -> Option<i64> {
+        let reg = match attr {
+            TempAttr::Max => REG_MAX,
+            TempAttr::MaxHyst => REG_HYST,
+            _ => return None,
+        };
+        let value = narf_filesystem::wait_sync(self.read_reg(reg)).ok()?;
+        Some(i64::from(reg_to_mc(value, self.chip.resolution_bits)))
+    }
+
+    fn write_temp_attr(&self, _label: &str, attr: TempAttr, value: i64) -> Result<(), HwmonError> {
+        let reg = match attr {
+            TempAttr::Max => REG_MAX,
+            TempAttr::MaxHyst => REG_HYST,
+            _ => return Err(HwmonError::InvalidValue),
+        };
+        // lm75_write clamps to the chip range; mc_to_reg does the same.
+        let mc = i32::try_from(value.clamp(i64::from(TEMP_MIN_MC), i64::from(TEMP_MAX_MC)))
+            .unwrap_or(TEMP_MAX_MC);
+        narf_filesystem::wait_sync(self.write_reg(reg, mc_to_reg(mc, self.chip.resolution_bits)))
+            .map_err(hwmon_error)
+    }
+
+    /// Linux lm75 has no `temp1_label`.
+    fn temp_label_visible(&self, _label: &str) -> bool {
+        false
+    }
+
+    fn list_labels(&self) -> Vec<&str> {
+        vec!["temp1"]
+    }
+}
+
+/// `lm75_probe` for one instantiated client: the chip is the
+/// client's kind name; a part with a programmable resolution gets
+/// it programmed (Linux `set_mask` in `lm75_probe`), preserving the
+/// rest of CONF. A CONF read failure refuses the bind — a named
+/// client whose chip does not answer is not a sensor.
+pub async fn probe(client: &I2cClient) -> Result<Lm75, ProbeError> {
+    let chip = chip_by_name(client.kind()).ok_or(ProbeError::NoDevice)?;
+    let bus = client.bus().clone();
+    if !bus
+        .functionality()
+        .contains(I2cFunc::SMBUS_BYTE_DATA | I2cFunc::SMBUS_WORD_DATA)
+    {
+        return Err(ProbeError::NoDevice);
+    }
+    let addr = client.addr();
+    let conf = smbus::read_byte_data(bus.as_ref(), addr, REG_CONF).await?;
+    if let Some(resolution) = chip.conf_resolution {
+        let want = (conf & !conf::RESOLUTION_MASK) | resolution;
+        if want != conf {
+            smbus::write_byte_data(bus.as_ref(), addr, REG_CONF, want).await?;
+        }
+    }
+    Ok(Lm75 { bus, addr, chip })
+}
+
+/// Register the Stage::Device job that binds every LM75-family
+/// client (the spd5118 ordering: after adapter probes, before the
+/// Stage::Late sysfs bridge snapshots the registry).
+pub fn register_initcalls() {
+    use narf_init::{InitResult, Stage};
+    narf_init::register(Stage::Device, "lm75", || {
+        if bind_clients() == 0 {
+            InitResult::NotPresent
+        } else {
+            InitResult::Ok
+        }
+    });
+}
+
+/// Probe every client named for a chip in [`CHIPS`] and register
+/// the ones that bind as hwmon devices. Returns how many bound.
+pub fn bind_clients() -> usize {
+    let mut bound = 0usize;
+    for chip in CHIPS {
+        for client in narf_drivers_i2c::client::clients_of_kind(chip.name) {
+            if client.is_bound() {
+                continue;
+            }
+            match narf_scheduler::block_on_spin(probe(&client)) {
+                Ok(dev) => {
+                    client.mark_bound();
+                    crate::registry::register(crate::registry::RegisteredSensor {
+                        name: chip.name,
+                        description: "LM75-family I2C temperature sensor",
+                        bus_loc: "i2c",
+                    });
+                    crate::registry::register_device(Arc::new(dev));
+                    bound += 1;
+                }
+                Err(e) => {
+                    let _ = writeln!(
+                        Writer,
+                        "  hwmon: {} @ 0x{:02x} on {} did not bind: {:?}",
+                        chip.name,
+                        client.addr(),
+                        client.bus().name(),
+                        e
+                    );
+                }
+            }
+        }
+    }
+    bound
 }
 
 #[cfg(any(test, feature = "kernel-test"))]
