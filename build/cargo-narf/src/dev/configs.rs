@@ -1405,6 +1405,11 @@ mod tests {
                     key: "nvme",
                     package: "narf-drivers-nvme",
                 },
+                ModuleSelection {
+                    group: "platform",
+                    key: "thinkpad_led",
+                    package: "narf-drivers-platform-thinkpad-led",
+                },
             ]
         );
         let removed = [
@@ -1419,10 +1424,12 @@ mod tests {
             "narf-drivers-net/vmxnet3",
             "drivers-nvme",
         ];
-        let expected: Vec<String> = all_features()
+        let mut expected: Vec<String> = all_features()
             .into_iter()
             .filter(|f| !removed.contains(&f.as_str()))
             .collect();
+        // thinkpad_led = "m" suppresses its built-in initcall.
+        expected.push("thinkpad-led-module-only".to_string());
         assert_eq!(resolved.features, expected);
     }
 
@@ -1437,7 +1444,7 @@ mod tests {
         let plan = composition::load(&root, Some(&manifest), &[], &config_modules, true)
             .expect("load release module composition");
 
-        assert_eq!(plan.modules().count(), 13);
+        assert_eq!(plan.modules().count(), 14);
         assert!(plan.modules().all(|component| component.autoload));
         assert_eq!(
             composition::boot_arguments(&plan),
@@ -1454,7 +1461,8 @@ mod tests {
                 "lib/modules/narf_drivers_net_mlx4.ko,",
                 "lib/modules/narf_drivers_net_rtl8139.ko,",
                 "lib/modules/narf_drivers_net_vmxnet3.ko,",
-                "lib/modules/narf_drivers_nvme.ko"
+                "lib/modules/narf_drivers_nvme.ko,",
+                "lib/modules/narf_drivers_platform_thinkpad_led.ko"
             )]
         );
     }
