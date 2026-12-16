@@ -692,6 +692,16 @@ impl CcpDevice {
         seen
     }
 
+    /// One read of `TRNG_OUT_REG` (0 = no data); `None` once the
+    /// device is shut down.
+    pub fn trng_word(&self) -> Option<u32> {
+        let mut hw = self.hw.lock();
+        if hw.stopped {
+            return None;
+        }
+        Some(hw.mmio.read(TRNG_OUT_REG))
+    }
+
     /// Refuse new requests and fail the ones still waiting for a
     /// queue with [`CcpError::Stopped`]. Requests already running
     /// finish; [`Self::idle`] reports when they have.
@@ -1372,6 +1382,8 @@ pub fn probe(device: BusDevice, cap: Cap<BusDeviceCap, Write>) -> Result<(), Pro
     let Some(variant) = variant_for(device.id.device) else {
         return Err(ProbeError::NotForThisDriver);
     };
+    // ccp_alloc_struct numbers every CCP, usable or not.
+    let rng_name = crate::ccp_rng::next_name();
     use narf_bus::pci::cmd;
     narf_bus::pci::set_command(
         &cap,
@@ -1426,14 +1438,17 @@ pub fn probe(device: BusDevice, cap: Cap<BusDeviceCap, Write>) -> Result<(), Pro
     // Like the crypto self-tests: the memcpy channel is offered only
     // after one copy through the engine checks out.
     let dma = memcpy_selftest(&dev) && register_dma(&dev, &name).is_ok();
+    // ccp5_init → ccp_register_rng.
+    let rng = crate::ccp_rng::register(&dev, &rng_name);
     log(format_args!(
-        "  {name}: CCP {:?}, {} queues, irq {:?}, {} algorithms, {} failed self-test, dma memcpy {}\n",
+        "  {name}: CCP {:?}, {} queues, irq {:?}, {} algorithms, {} failed self-test, dma memcpy {}, hwrng {}\n",
         variant,
         dev.queues().len(),
         irq_kind,
         ok.len(),
         failed.len(),
         if dma { "on" } else { "off" },
+        if rng.is_ok() { rng_name.as_str() } else { "off" },
     ));
     for d in &failed {
         log(format_args!(

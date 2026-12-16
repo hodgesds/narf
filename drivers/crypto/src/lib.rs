@@ -15,6 +15,8 @@
 //!   SHA, RSA, ECC; Linux `ccp-ops.c`).
 //! - `ccp_crypto`: the crypto API bindings at offload priority
 //!   (Linux `ccp-crypto-*.c`).
+//! - `ccp_rng`: the CCP TRNG as an hwrng source (Linux
+//!   `ccp_trng_read`).
 //! - `bcm2711_rng200`: the BCM2711 (Pi 4) iProc RNG200
 //!   hardware RNG, registered as a provider but deliberately not
 //!   yet wired into the CSPRNG seed ladder (see its module docs).
@@ -32,6 +34,7 @@ pub mod ccp_crypto;
 #[cfg(feature = "kernel-test")]
 pub mod ccp_model;
 pub mod ccp_ops;
+pub mod ccp_rng;
 #[cfg(feature = "kernel-test")]
 mod ccp_tests;
 
