@@ -1,9 +1,10 @@
 # Boot-to-shell floor: frame core only. Every key the file
 # expresses is "n" — the net and storage driver groups are
-# neither compiled into the kernel nor registered, and every
+# neither compiled into the kernel nor registered, every
 # wireless family leaves its module-carried ids unclaimed
 # (partial remainders such as ath11k AHB stay built in; see
-# [drivers.wireless] in build/cargo-narf/src/dev/configs.rs).
+# [drivers.wireless] in build/cargo-narf/src/dev/configs.rs),
+# and the Bluetooth controllers do not bind (host stack stays in).
 
 [drivers.net]
 aqc1xx = "n"
@@ -44,3 +45,6 @@ iwlwifi = "n"
 mt76 = "n"
 rtl = "n"
 rtw = "n"
+[drivers.bluetooth]
+btintel_pcie = "n"
+btusb = "n"

@@ -1,6 +1,16 @@
 # Frame Confinement — Design and Perf Gate (#4011 S5, with S6/S7)
 
-Status: **design + gate, no code.** Frame confinement is the slice
+Status: **slice 1 landed gated; perf gate still open.** Slice 1 is
+the key reclaim only: `DomainId::FRAME_TCB` names key 15, and the
+`frame_confinement` boot flag (off by default) makes module
+placement refuse the old `SCRATCH` fallback -- undeclared modules,
+explicit `scratch`, and any key-15 alias fail to load instead of
+sharing the future TCB key. Nothing tags TCB pages with key 15 yet,
+so with the flag on the kernel gains no confinement, only the
+placement discipline the tagging slices need; with it off, behaviour
+is unchanged. The alias audit, TCB tagging, and ABI-window work
+below remain, and the perf gate must still pass on PKS hardware
+before the flag can become a default. Frame confinement is the slice
 that turns cross-domain isolation into the README's stronger claim
 ("prevents them from freely accessing the frame"). Today
 `enter_domain(FRAME, D)` re-allows key 0, and key 0 is what every

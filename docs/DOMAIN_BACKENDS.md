@@ -116,8 +116,12 @@ Confinement is safe only if nothing running inside a driver-domain guard
 legitimately needs those regions. That graph is small enough to state in
 full:
 
-  * Driver domains are entered at exactly two sites, both in
-    `modules/src/loader.rs`: around a module's `init()` and its `exit()`.
+  * Driver domains are entered around a module's `init()` and
+    `exit()` (`modules/src/loader.rs`) and around every call-gate
+    callback into module text (`call_in_module_context` in
+    `modules/src/lib.rs`, which the probe/poll/datapath shims all
+    route through). Built-in drivers and IRQ work still run unscoped
+    in FRAME; that is the S4 remainder in #4011.
   * The kernel ABI a module may call is the `kernel_abi!` table in
     `modules/src/kabi.rs` — `narf_printk`, `narf_kmalloc`, `narf_kfree`,
     `narf_monotonic_ns`. None reach slots 273 or 275, and `register_all`
@@ -158,6 +162,43 @@ windows and both guards on the boot path.
 Every slot in the table above now has exactly one tenant, which is the
 property that makes it reviewable. Anything added later should hold to it:
 confine a slot only when its whole span belongs to the domains listed.
+
+### Fault containment: a refused access quarantines, it does not panic
+
+Cross-domain enforcement used to contain integrity only: the fault
+that proved the fence worked panicked the kernel, so a buggy module
+was a denial of service. On x86_64 every synchronous entry into
+module code (init, exit, call-gate callbacks) now runs under a
+recoverable trampoline (`arch/src/x86_64/domain_fault.rs`, entered
+via `modules/src/fault_guard.rs`). A domain-enforcement fault —
+`PF_PK` under PKS, or a not-present fault on another domain's
+private slot (256+D) or a confined slot (273/275) under PCID —
+whose RIP is inside the module image abandons the module's frames
+and resumes at the entry point, which restores the domain scope and
+quarantines the module: state `Quarantined`, no new callbacks or
+provider pins admitted (both require `Live`), callback callers get
+`-EIO`, and the image and registrations are leaked until reboot
+rather than swept against abandoned frames that may have held
+locks. A fault during `init` unwinds the load like an init error; a
+fault during `exit` aborts the unload the same way.
+
+The boundary is deliberate. Only enforcement refusals are
+contained: a null dereference, a write to sealed text, or a fault
+in kernel ABI code the module called still panics, because those
+say nothing about which locks the abandoned frames held. Even a
+contained fault leaks whatever the faulting call held — containment
+is availability for the rest of the kernel, not a module restart.
+aarch64 has no trampoline yet, so an MTE tag fault inside a module
+still reaches the panic surface; that is the S2 remainder in #4011,
+along with deferred retire-sweeps once a quarantined module's
+refcount drains.
+
+`smoke_domain_fault_contained_by_trampoline` executes the whole
+path on any x86_64 runner: a load of a foreign private slot from
+inside a domain scope is not-present with or without PCID silicon,
+so classifier, trap hook and trampoline resume all run. The PKS
+`PF_PK` arm of the classifier is unit-covered there but, like the
+rest of the PKS path, only executes on PKS hardware.
 
 ### What is verified and what is not
 

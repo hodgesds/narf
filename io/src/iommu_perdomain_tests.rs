@@ -402,3 +402,97 @@ kernel_test_in!(
     "io/iommu/perdomain",
     perdomain_entry_refused_when_blocking_fails
 );
+
+/// #4016: two functions in one ACS group share one default domain
+/// (same Arc, same domain id, both attached); a function in another
+/// group gets its own. Releasing one member leaves the shared domain
+/// alive for the other.
+fn perdomain_group_members_share_default_domain() -> TestResult {
+    with_model(&MODEL, || {
+        let a = Bdf::new(0x7a, 0, 0);
+        let b = Bdf::new(0x7a, 0, 1);
+        let c = Bdf::new(0x7a, 1, 0);
+        iommu::register_group_member(a, 7);
+        iommu::register_group_member(b, 7);
+        iommu::register_group_member(c, 8);
+        let da = iommu::default_domain(a).map_err(|_| "domain a")?;
+        let db = iommu::default_domain(b).map_err(|_| "domain b")?;
+        let dc = iommu::default_domain(c).map_err(|_| "domain c")?;
+        if !alloc::sync::Arc::ptr_eq(&da, &db) || da.domain_id() != db.domain_id() {
+            return Err("group members got separate default domains");
+        }
+        if alloc::sync::Arc::ptr_eq(&da, &dc) {
+            return Err("different groups shared a default domain");
+        }
+        if da.device_count() != 2 {
+            return Err("shared domain does not count both members");
+        }
+        // A mapping made through one member translates for the group.
+        let frame = narf_memory::alloc_pages_on(0, 0).map_err(|_| "frame allocator unavailable")?;
+        let phys = frame.start_address().raw();
+        let iova = da
+            .map(0, phys, 4096, IommuPerms::READ_WRITE)
+            .map_err(|_| "map")?;
+        if db.translate(iova) != Some((phys, IommuPerms::READ_WRITE)) {
+            return Err("mapping not visible through the other group member");
+        }
+        da.unmap(iova, 4096).map_err(|_| "unmap")?;
+        iommu::release_default_domain(a).map_err(|_| "release a")?;
+        // b's domain is still the shared one and still usable.
+        let db2 = iommu::default_domain(b).map_err(|_| "domain b again")?;
+        if !alloc::sync::Arc::ptr_eq(&db, &db2) {
+            return Err("releasing one member replaced the shared domain");
+        }
+        iommu::release_default_domain(b).map_err(|_| "release b")?;
+        iommu::release_default_domain(c).map_err(|_| "release c")?;
+        narf_memory::free_pages(frame, 0);
+        Ok(())
+    })
+}
+kernel_test_in!(
+    "io/iommu/perdomain",
+    perdomain_group_members_share_default_domain
+);
+
+/// Arm stage-2 descriptor + STE encodings (#4016), pinned against the
+/// Linux io-pgtable-arm / arm-smmu-v3 field layouts.
+fn arms2_pte_and_ste_encodings() -> TestResult {
+    let fmt = PageTableFormat::ArmS2;
+    // Table: type 0b11 | OA. Leaf RW: type | MemAttr OIWB (0xF<<2) |
+    // S2AP RW (0b11<<6) | SH inner (0b11<<8) | AF | XN (0b11<<53) | OA.
+    if fmt.table_entry(4, 0x1234_5000) != (0b11 | 0x1234_5000) {
+        return TestResult::Fail("ArmS2 table entry");
+    }
+    let leaf = fmt.leaf_entry(0xABC_D000, IommuPerms::READ_WRITE);
+    let want =
+        0b11 | (0xF << 2) | (0b11 << 6) | (0b11 << 8) | (1 << 10) | (0b11u64 << 53) | 0xABC_D000;
+    if leaf != want || fmt.leaf_perms(leaf) != IommuPerms::READ_WRITE {
+        return TestResult::Fail("ArmS2 leaf entry");
+    }
+    if fmt.leaf_perms(fmt.leaf_entry(0x1000, IommuPerms::READ)) != IommuPerms::READ
+        || fmt.leaf_perms(fmt.leaf_entry(0x1000, IommuPerms::WRITE)) != IommuPerms::WRITE
+        || fmt.present(0)
+        || !fmt.present(leaf)
+    {
+        return TestResult::Fail("ArmS2 perms/present decode");
+    }
+    let ste = crate::smmuv3::ste_words(0x1234, 0x4000_0000);
+    // Dword0: V | CFG=S2_TRANS (6<<1). Dword2: VMID | VTCR<<32 |
+    // S2AA64 | S2PTW | S2R. Dword3: S2TTB.
+    if ste[0] != (1 | (6 << 1)) || ste[3] != 0x4000_0000 {
+        return TestResult::Fail("STE config/TTB encoding");
+    }
+    if ste[2] & 0xFFFF != 0x1234
+        || ste[2] & (1 << 51) == 0
+        || ste[2] & (1 << 54) == 0
+        || ste[2] & (1 << 58) == 0
+    {
+        return TestResult::Fail("STE VMID/flags encoding");
+    }
+    // VTCR T0SZ field (STE dword2 bits 37:32) = 16 for a 48-bit IPA.
+    if (ste[2] >> 32) & 0x3F != 16 {
+        return TestResult::Fail("STE VTCR T0SZ encoding");
+    }
+    TestResult::Pass
+}
+kernel_test_in!("io/iommu/perdomain", arms2_pte_and_ste_encodings);

@@ -853,6 +853,7 @@ fn map_errno(errno: Errno) -> FsError {
         // not return Eio today, so this arm is unreachable
         // until a backend reports hardware failure.
         Errno::Eio => FsError::RemoteIo,
+        Errno::Enxio => FsError::NoDeviceAddress,
         Errno::E2big => FsError::ArgumentListTooLong,
         Errno::Enomem => FsError::OutOfMemory,
         Errno::Eacces => FsError::PermissionDenied,

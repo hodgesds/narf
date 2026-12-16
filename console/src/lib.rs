@@ -5,8 +5,9 @@
 //! narf-console — early boot serial, panic sink, MMU-enable handoff.
 //!
 //! Spec: `console/specification/spec.md` §3 + §3.1. Stage-1 scope: 16550A
-//! on x86_64, PL011 on aarch64, plus `remap_to_virtual` so `memory/`'s
-//! MMU bring-up doesn't silently kill the UART.
+//! on x86_64, PL011 or BCM2835 mini-UART on aarch64, plus
+//! `remap_to_virtual` so `memory/`'s MMU bring-up doesn't silently
+//! kill the UART.
 
 #![no_std]
 #![forbid(unsafe_op_in_unsafe_fn)]
@@ -39,6 +40,11 @@ pub enum UartKind {
     Uart16550,
     /// PL011 UART on aarch64. `base` is an MMIO address.
     Pl011,
+    /// BCM2835/BCM2711 mini-UART on aarch64 (Raspberry Pi `uart1`).
+    /// `base` is an MMIO address. The early backend preserves the
+    /// firmware-programmed baud: the aux clock rate is not known
+    /// before the clock framework, so no divisor is derived here.
+    Bcm2835Aux,
 }
 
 /// PL011 baud divisors `(IBRD, FBRD)` for `baud` from a UARTCLK of

@@ -153,6 +153,22 @@ pub enum VirtioPciError {
     InvalidArgument,
 }
 
+/// Per-device DMA scoping for a virtio-PCI function (Linux
+/// `dma_configure` at probe, `vp_modern_probe`): in per-domain IOMMU
+/// mode this attaches the function to its default domain, so every
+/// buffer the driver allocates carries an IOVA and an unattached
+/// device stays blocked (#4015). Virtio descriptors carry 64-bit
+/// addresses, so widen the PCI default 32-bit masks — exactly the
+/// addresses the unscoped allocator could already return, so
+/// identity-mode behaviour is unchanged. Call before touching the
+/// device: a configure failure (non-PCI / segment != 0 in PerDomain)
+/// must fail probe before any DMA address is handed out.
+pub fn configure_dma(device: &BusDevice) -> Result<narf_io::DmaDevice, VirtioPciError> {
+    let mut dma = narf_bus::dma::configure(device).map_err(|_| VirtioPciError::BarMapFailed)?;
+    let _ = dma.dma_set_mask_and_coherent(u64::MAX);
+    Ok(dma)
+}
+
 /// Walk the standard cap list looking for the four virtio caps and
 /// return them as a tuple `(common, notify, isr, device)`. Notify
 /// includes the `notify_off_multiplier` extracted from offset 16 of

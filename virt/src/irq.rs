@@ -18,15 +18,23 @@
 //!   guest write there signals the VMM without a `KVM_RUN` exit
 //!   (virtio notify queues are the canonical user).
 //! - `KVM_SET_GSI_ROUTING` / `KVM_IRQ_LINE` / `KVM_SIGNAL_MSI`:
-//!   the routing table maps GSIs to irqchip pins or MSI
-//!   messages. Without an in-kernel irqchip an irqchip route
-//!   cannot deliver yet — asserting one queues a pending GSI
-//!   the VMM-visible state records, and `KVM_CAP_IRQ_ROUTING`
-//!   stays 0. An MSI route resolves to a vector from the MSI
-//!   data word, queued on the target vCPU the VMM selected by
-//!   destination — destination decoding needs the LAPIC model,
-//!   so MSI routes queue on vCPU 0's pending list as a recorded
-//!   foundation, not a delivery claim.
+//!   the routing table maps GSIs to MSI messages. An MSI is
+//!   decoded here — destination APIC ID and delivery mode from
+//!   the address/data words (Intel SDM Vol. 3, MSI address and
+//!   data register formats) — and queued only on the vCPU it
+//!   addresses (physical destination; `0xff` broadcasts).
+//!   Anything this layer cannot deliver honestly is refused,
+//!   never recorded-and-reported-success: irqchip-pin routes
+//!   and unrouted GSIs are `ENXIO` (no in-kernel irqchip
+//!   exists to deliver them — Linux answers the same for
+//!   `KVM_IRQ_LINE` without an irqchip), logical-destination
+//!   and lowest-priority/SMI/INIT/SIPI/ExtINT modes are
+//!   `ENOSYS` (they need per-vCPU LAPIC state the userspace
+//!   VMM owns), and a destination naming no vCPU is `ENXIO`
+//!   at signal time. `KVM_CAP_IRQ_ROUTING`/`KVM_CAP_SIGNAL_MSI`
+//!   still answer 0: MSI delivery works for the modes above,
+//!   but the full Linux routing surface (irqchip routes,
+//!   default routing) does not, so the caps are not claimed.
 //!
 //! Eventfds are identified by the VMM's fd number. The real
 //! wiring (poll/wait-queue registration in the userspace
@@ -40,7 +48,7 @@ use crate::abi::{
     Errno, KvmIoeventfd, KvmIrqRoutingEntry, KvmIrqfd, KvmMsi, KvmResult,
     KVM_IOEVENTFD_FLAG_DATAMATCH, KVM_IOEVENTFD_FLAG_DEASSIGN, KVM_IOEVENTFD_FLAG_FAST_MMIO,
     KVM_IOEVENTFD_FLAG_PIO, KVM_IOEVENTFD_FLAG_VIRTIO_CCW_NOTIFY, KVM_IRQFD_FLAG_DEASSIGN,
-    KVM_IRQFD_FLAG_RESAMPLE, KVM_IRQ_ROUTING_IRQCHIP, KVM_IRQ_ROUTING_MSI,
+    KVM_IRQFD_FLAG_RESAMPLE, KVM_IRQ_ROUTING_IRQCHIP, KVM_IRQ_ROUTING_MSI, KVM_MSI_VALID_DEVID,
 };
 
 /// Vectors are 8-bit; 0..32 are CPU exceptions, but Linux
@@ -53,14 +61,94 @@ pub const MAX_VECTOR: u32 = 255;
 pub enum PendingIrq {
     Vector(u8),
     Nmi,
-    /// MSI message queued via routing/SIGNAL_MSI; `data` low
-    /// byte is the vector, the rest is delivery mode etc. for
-    /// the LAPIC model to decode.
+    /// Raw MSI message, for a future in-kernel LAPIC model
+    /// to decode at delivery. The userspace-irqchip path
+    /// decodes at signal time (`decode_msi`) and queues
+    /// `Vector`/`Nmi` instead, so nothing constructs this
+    /// today; backends still handle it as `data`'s vector.
     Msi {
         address_lo: u32,
         address_hi: u32,
         data: u32,
     },
+}
+
+/// Where a decoded MSI goes: the vCPU whose APIC ID the
+/// address word names (vCPU ids are the APIC IDs in this
+/// host — the VMM creates vCPU `n` for APIC ID `n`, the
+/// QEMU/firecracker convention), or every vCPU for the
+/// physical broadcast destination `0xff`.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum MsiDest {
+    Vcpu(u32),
+    Broadcast,
+}
+
+/// One decoded MSI ready to queue: destination plus the
+/// pending interrupt it becomes.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub struct MsiDelivery {
+    pub dest: MsiDest,
+    pub irq: PendingIrq,
+}
+
+/// Decode an MSI address/data pair into a delivery.
+///
+/// Address word (SDM MSI address register): bits 31:20 are
+/// the fixed `0xfee` prefix, bits 19:12 the destination ID,
+/// bit 3 the redirection hint, bit 2 the destination mode
+/// (0 physical, 1 logical). Data word: bits 7:0 vector,
+/// bits 10:8 delivery mode, bit 12 level, bit 13 trigger
+/// mode (1 = level-triggered; a level-triggered deassert,
+/// trigger=1/level=0, delivers nothing and answers `None`).
+///
+/// Only fixed delivery (vector) and NMI are modelled — the
+/// modes a userspace-irqchip VMM can mean without in-kernel
+/// LAPIC state. Lowest-priority needs LAPIC arbitration,
+/// INIT/SIPI need the MP-state/reset model, SMI/ExtINT have
+/// no model at all, and logical destination needs the
+/// LDR/DFR the VMM's LAPIC emulation owns: all `ENOSYS`,
+/// never silently delivered as a plain vector to the wrong
+/// vCPU. `address_hi` nonzero is the x2APIC extended
+/// destination, also unmodelled (`ENOSYS`).
+pub fn decode_msi(address_lo: u32, address_hi: u32, data: u32) -> KvmResult<Option<MsiDelivery>> {
+    if address_lo >> 20 != 0xfee {
+        return Err(Errno::Einval);
+    }
+    if address_hi != 0 {
+        return Err(Errno::Enosys);
+    }
+    // Destination mode logical, or redirection hint set:
+    // both select through LAPIC state we do not own.
+    if address_lo & 0b1100 != 0 {
+        return Err(Errno::Enosys);
+    }
+    let dest_id = (address_lo >> 12) & 0xff;
+    let dest = if dest_id == 0xff {
+        MsiDest::Broadcast
+    } else {
+        MsiDest::Vcpu(dest_id)
+    };
+    // Level-triggered deassert: nothing to queue. (Level
+    // state itself is not tracked here; reassertion after
+    // EOI is the VMM's, exactly as it re-signals an irqfd.)
+    if data & (1 << 13) != 0 && data & (1 << 12) == 0 {
+        return Ok(None);
+    }
+    let irq = match (data >> 8) & 0b111 {
+        0 => {
+            // Fixed: vectors 0..16 are CPU exceptions, not
+            // deliverable interrupt vectors.
+            let vector = (data & 0xff) as u8;
+            if vector < 16 {
+                return Err(Errno::Einval);
+            }
+            PendingIrq::Vector(vector)
+        }
+        4 => PendingIrq::Nmi,
+        _ => return Err(Errno::Enosys),
+    };
+    Ok(Some(MsiDelivery { dest, irq }))
 }
 
 /// Decoded GSI routing entry.
@@ -167,6 +255,24 @@ impl IrqState {
             if entries[..i].iter().any(|o| o.gsi() == e.gsi()) {
                 return Err(Errno::Einval);
             }
+            match *e {
+                // No in-kernel irqchip exists to deliver to
+                // a PIC/IOAPIC pin; storing the route would
+                // make a later IRQ_LINE fake-succeed.
+                RoutingEntry::Irqchip { .. } => return Err(Errno::Enxio),
+                // Fail at install time, not first signal, for
+                // an MSI this layer cannot decode/deliver.
+                // Destination existence is checked at signal
+                // time (the vCPU may be created later).
+                RoutingEntry::Msi {
+                    address_lo,
+                    address_hi,
+                    data,
+                    ..
+                } => {
+                    decode_msi(address_lo, address_hi, data)?;
+                }
+            }
         }
         self.routing = entries;
         Ok(())
@@ -177,42 +283,48 @@ impl IrqState {
     }
 
     /// Assert/deassert a GSI (`KVM_IRQ_LINE`, irqfd signal).
-    /// Returns the interrupt to queue on a vCPU when the route
-    /// resolves to MSI; irqchip/unrouted GSIs only record level
-    /// state (userspace irqchip: the VMM is the delivery path).
-    pub fn set_gsi_level(&mut self, gsi: u32, level: bool) -> Option<PendingIrq> {
-        if level {
-            if !self.asserted_gsis.contains(&gsi) {
-                self.asserted_gsis.push(gsi);
-            }
-        } else {
-            self.asserted_gsis.retain(|&g| g != gsi);
-        }
-        if !level {
-            return None;
-        }
-        match self.route(gsi) {
+    /// An MSI route decodes to the delivery to queue on the
+    /// addressed vCPU. An unrouted GSI (or, defensively, an
+    /// irqchip route, which `set_routing` refuses to store)
+    /// is `ENXIO`: with no in-kernel irqchip there is nothing
+    /// to assert, and recording the level while answering
+    /// success would tell the VMM an interrupt was delivered
+    /// that no guest will ever see. Deasserting an MSI route
+    /// is a no-op success (MSI is edge-delivered here; the
+    /// level bit lives in the data word, see `decode_msi`).
+    pub fn set_gsi_level(&mut self, gsi: u32, level: bool) -> KvmResult<Option<MsiDelivery>> {
+        let route = self.route(gsi).copied();
+        match route {
             Some(RoutingEntry::Msi {
                 address_lo,
                 address_hi,
                 data,
                 ..
-            }) => Some(PendingIrq::Msi {
-                address_lo: *address_lo,
-                address_hi: *address_hi,
-                data: *data,
-            }),
-            _ => None,
+            }) => {
+                if level {
+                    if !self.asserted_gsis.contains(&gsi) {
+                        self.asserted_gsis.push(gsi);
+                    }
+                    decode_msi(address_lo, address_hi, data)
+                } else {
+                    self.asserted_gsis.retain(|&g| g != gsi);
+                    Ok(None)
+                }
+            }
+            _ => Err(Errno::Enxio),
         }
     }
 
-    /// `KVM_SIGNAL_MSI`: queue the message directly.
-    pub fn signal_msi(&self, msi: &KvmMsi) -> PendingIrq {
-        PendingIrq::Msi {
-            address_lo: msi.address_lo,
-            address_hi: msi.address_hi,
-            data: msi.data,
+    /// `KVM_SIGNAL_MSI`: decode the message for delivery to
+    /// the vCPU it addresses. Unknown flag bits are `EINVAL`
+    /// (Linux); `KVM_MSI_VALID_DEVID` is accepted and the
+    /// devid ignored (no interrupt-remapping unit modelled,
+    /// so it cannot change the destination).
+    pub fn signal_msi(&self, msi: &KvmMsi) -> KvmResult<Option<MsiDelivery>> {
+        if msi.flags & !KVM_MSI_VALID_DEVID != 0 {
+            return Err(Errno::Einval);
         }
+        decode_msi(msi.address_lo, msi.address_hi, msi.data)
     }
 
     /// Validate a `KVM_IRQFD` request without recording it.
@@ -266,7 +378,7 @@ impl IrqState {
     /// Returns interrupts to queue (MSI routes) — the caller
     /// wakes halted vCPUs when this is non-empty or a GSI was
     /// asserted.
-    pub fn signal_irqfd(&mut self, fd: u32) -> Vec<PendingIrq> {
+    pub fn signal_irqfd(&mut self, fd: u32) -> Vec<MsiDelivery> {
         let gsis: Vec<u32> = self
             .irqfds
             .iter()
@@ -275,8 +387,11 @@ impl IrqState {
             .collect();
         let mut out = Vec::new();
         for gsi in gsis {
-            if let Some(irq) = self.set_gsi_level(gsi, true) {
-                out.push(irq);
+            // An irqfd bound to an unrouted GSI delivers
+            // nowhere; assign is refused at dispatch today,
+            // so this only guards the internal table.
+            if let Ok(Some(delivery)) = self.set_gsi_level(gsi, true) {
+                out.push(delivery);
             }
         }
         out
@@ -399,22 +514,26 @@ mod tests {
         let pin =
             RoutingEntry::from_wire(&wire(4, KVM_IRQ_ROUTING_IRQCHIP, [1, 4, 0, 0, 0, 0, 0, 0]))
                 .unwrap();
-        irq.set_routing(vec![msi, pin]).unwrap();
-        assert_eq!(irq.routing_len(), 2);
-        // MSI route resolves to a queued message; irqchip route
-        // only records level (userspace irqchip).
+        // An irqchip-pin route cannot deliver without an
+        // in-kernel irqchip: refused at install, table empty.
+        assert_eq!(irq.set_routing(vec![msi, pin]), Err(Errno::Enxio));
+        assert_eq!(irq.routing_len(), 0);
+        irq.set_routing(vec![msi]).unwrap();
+        assert_eq!(irq.routing_len(), 1);
+        // MSI route decodes to the addressed vCPU (dest 0).
         assert_eq!(
             irq.set_gsi_level(24, true),
-            Some(PendingIrq::Msi {
-                address_lo: 0xfee0_0000,
-                address_hi: 0,
-                data: 0x41
-            })
+            Ok(Some(MsiDelivery {
+                dest: MsiDest::Vcpu(0),
+                irq: PendingIrq::Vector(0x41),
+            }))
         );
-        assert_eq!(irq.set_gsi_level(4, true), None);
-        assert_eq!(irq.asserted_gsis(), &[24, 4]);
-        irq.set_gsi_level(4, false);
+        // Unrouted GSI: ENXIO, not recorded success.
+        assert_eq!(irq.set_gsi_level(4, true), Err(Errno::Enxio));
+        assert_eq!(irq.set_gsi_level(4, false), Err(Errno::Enxio));
         assert_eq!(irq.asserted_gsis(), &[24]);
+        assert_eq!(irq.set_gsi_level(24, false), Ok(None));
+        assert!(irq.asserted_gsis().is_empty());
         // Duplicate GSI refused, table unchanged.
         assert_eq!(irq.set_routing(vec![msi, msi]), Err(Errno::Einval));
         assert_eq!(irq.routing_len(), 2);
@@ -437,9 +556,9 @@ mod tests {
         };
         irq.irqfd(&req).unwrap();
         assert_eq!(irq.irqfd(&req), Err(Errno::Eexist));
-        // Unrouted GSI: asserted, nothing queued.
+        // Unrouted GSI: nothing queued, nothing recorded.
         assert!(irq.signal_irqfd(7).is_empty());
-        assert_eq!(irq.asserted_gsis(), &[24]);
+        assert!(irq.asserted_gsis().is_empty());
         let mut deassign = req;
         deassign.flags = KVM_IRQFD_FLAG_DEASSIGN;
         irq.irqfd(&deassign).unwrap();
@@ -473,6 +592,58 @@ mod tests {
         deassign.flags = KVM_IOEVENTFD_FLAG_DEASSIGN;
         irq.ioeventfd(&deassign).unwrap();
         assert!(irq.match_ioeventfd(false, 0xfed0_0000, 4, 0x42).is_empty());
+    }
+
+    #[test]
+    fn msi_decode_destination_and_modes() {
+        // Physical dest 3, fixed vector 0x41.
+        assert_eq!(
+            decode_msi(0xfee0_3000, 0, 0x41),
+            Ok(Some(MsiDelivery {
+                dest: MsiDest::Vcpu(3),
+                irq: PendingIrq::Vector(0x41),
+            }))
+        );
+        // Broadcast dest, NMI delivery mode (4 << 8).
+        assert_eq!(
+            decode_msi(0xfee0_ff00, 0, 4 << 8),
+            Ok(Some(MsiDelivery {
+                dest: MsiDest::Broadcast,
+                irq: PendingIrq::Nmi,
+            }))
+        );
+        // Level-triggered deassert delivers nothing; assert does.
+        assert_eq!(decode_msi(0xfee0_0000, 0, 0x41 | (1 << 13)), Ok(None));
+        assert!(decode_msi(0xfee0_0000, 0, 0x41 | (1 << 13) | (1 << 12))
+            .unwrap()
+            .is_some());
+        // Bad prefix and exception-range vector: EINVAL.
+        assert_eq!(decode_msi(0x1234_0000, 0, 0x41), Err(Errno::Einval));
+        assert_eq!(decode_msi(0xfee0_0000, 0, 0x05), Err(Errno::Einval));
+        // Logical dest, redirection hint, x2APIC extended dest,
+        // lowest-priority/INIT/SIPI modes: ENOSYS, never a
+        // plain vector to the wrong vCPU.
+        assert_eq!(decode_msi(0xfee0_0004, 0, 0x41), Err(Errno::Enosys));
+        assert_eq!(decode_msi(0xfee0_0008, 0, 0x41), Err(Errno::Enosys));
+        assert_eq!(decode_msi(0xfee0_0000, 1, 0x41), Err(Errno::Enosys));
+        for mode in [1u32, 2, 5, 6, 7] {
+            assert_eq!(
+                decode_msi(0xfee0_0000, 0, 0x41 | (mode << 8)),
+                Err(Errno::Enosys)
+            );
+        }
+        // SIGNAL_MSI flag validation.
+        let mut msi = KvmMsi {
+            address_lo: 0xfee0_0000,
+            data: 0x41,
+            flags: 1 << 3,
+            ..Default::default()
+        };
+        let irq = IrqState::new();
+        assert_eq!(irq.signal_msi(&msi), Err(Errno::Einval));
+        msi.flags = KVM_MSI_VALID_DEVID;
+        msi.devid = 9;
+        assert!(irq.signal_msi(&msi).unwrap().is_some());
     }
 
     #[test]
