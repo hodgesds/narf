@@ -345,7 +345,7 @@ impl Io for Fake {
                             0
                         }
                         ALLOW_GFXOFF | DISALLOW_GFXOFF => 0,
-                        POWER_UP_VCN | POWER_DOWN_VCN | POWER_UP_JPEG => 0,
+                        POWER_UP_VCN | POWER_DOWN_VCN | POWER_UP_JPEG | POWER_DOWN_JPEG => 0,
                         SET_SOFT_MIN_BY_FREQ | SET_SOFT_MAX_BY_FREQ => 0,
                         SET_WORKLOAD_MASK | DISALLOW_GPO | SET_GPO_FEATURE_PMASK => 0,
                         GET_PPT_LIMIT => self.ppt_limit,
@@ -1579,6 +1579,34 @@ fn rdna2_vcn_runtime_power_obeys_running_features_and_cancellation() -> TestResu
 kernel_test_in!(
     "drivers/gpu/smu-navi22",
     rdna2_vcn_runtime_power_obeys_running_features_and_cancellation
+);
+
+/// `sienna_cichlid_dpm_set_jpeg_enable`: PowerUpJpeg (0x2c) or PowerDownJpeg
+/// (0x2d) with argument 0, only while MM_DPM_PG runs.
+fn rdna2_jpeg_runtime_power_obeys_running_features() -> TestResult {
+    let (mut e, _pool) = powered_engine(0x413f00);
+    e.io.running &= !MM_DPM_PG;
+    e.io.writes.clear();
+    if run(e.set_jpeg_power(false)) != Ok(false)
+        || commands(&e.io.writes) != [(RUNNING_LOW, 0), (RUNNING_HIGH, 0)]
+    {
+        return TestResult::Fail("JPEG power sent without MM_DPM_PG");
+    }
+    e.io.running |= MM_DPM_PG;
+    for (on, id) in [(false, 0x2d), (true, 0x2c)] {
+        e.io.writes.clear();
+        if run(e.set_jpeg_power(on)) != Ok(true)
+            || commands(&e.io.writes) != [(RUNNING_LOW, 0), (RUNNING_HIGH, 0), (id, 0)]
+            || e.state != State::PowerReady
+        {
+            return TestResult::Fail("PowerUpJpeg/PowerDownJpeg");
+        }
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "drivers/gpu/smu-navi22",
+    rdna2_jpeg_runtime_power_obeys_running_features
 );
 
 /// `smu_switch_power_profile` / `smu_bump_power_profile_mode` on SMU

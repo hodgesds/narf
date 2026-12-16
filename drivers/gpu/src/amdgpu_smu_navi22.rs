@@ -109,7 +109,8 @@ const DISALLOW_GFXOFF: u32 = 0x29; // linux: PPSMC_MSG_DisallowGfxOff
 const POWER_UP_VCN: u32 = 0x2a; // linux: PPSMC_MSG_PowerUpVcn
 const POWER_DOWN_VCN: u32 = 0x2b; // linux: PPSMC_MSG_PowerDownVcn
 const POWER_UP_JPEG: u32 = 0x2c; // linux: PPSMC_MSG_PowerUpJpeg
-                                 // linux-lit: 22=FEATURE_MM_DPM_PG_BIT
+const POWER_DOWN_JPEG: u32 = 0x2d; // linux: PPSMC_MSG_PowerDownJpeg
+                                   // linux-lit: 22=FEATURE_MM_DPM_PG_BIT
 const MM_DPM_PG: u64 = 1 << 22;
 // linux-lit: 1=FEATURE_DPM_GFXCLK_BIT
 const DPM_GFXCLK: u64 = 1 << 1;
@@ -2149,6 +2150,23 @@ impl<I: Io> Engine<I> {
         self.end_runtime(resume, &result);
         result
     }
+    /// `sienna_cichlid_dpm_set_jpeg_enable`: PowerUpJpeg or PowerDownJpeg
+    /// (argument 0), sent only while MM_DPM_PG runs. False when it does not
+    /// run and nothing was sent.
+    async fn set_jpeg_power(&mut self, on: bool) -> Result<bool, Error> {
+        let resume = self.begin_runtime().await?;
+        let result = async {
+            if self.running().await? & MM_DPM_PG == 0 {
+                return Ok(false);
+            }
+            self.command(if on { POWER_UP_JPEG } else { POWER_DOWN_JPEG }, 0)
+                .await?;
+            Ok(true)
+        }
+        .await;
+        self.end_runtime(resume, &result);
+        result
+    }
     async fn enable_display_power(&mut self) -> Result<(), Error> {
         self.check_runtime_mailbox().await?;
         if self.state == State::DisplayPowerReady {
@@ -2515,6 +2533,11 @@ impl Smu {
         on: bool,
     ) -> Result<bool, Error> {
         self.engine.set_vcn_power(instances, on).await
+    }
+    /// JPEG power for the JPEG idle work and `begin_use` (see
+    /// [`Engine::set_jpeg_power`]).
+    pub(crate) async fn set_jpeg_power(&mut self, on: bool) -> Result<bool, Error> {
+        self.engine.set_jpeg_power(on).await
     }
     /// `power_dpm_force_performance_level`; see
     /// [`Engine::force_performance_level`]. `Invalid` refuses the level
