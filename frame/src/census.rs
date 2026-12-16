@@ -530,6 +530,14 @@ pub fn capture() {
 // `intel-npu` entry keeps main's `intel-npu-no-builtin` cfg
 // gate (semantic union). CI's census smoke on the rebased
 // head is the judge.
+// DELTA (2026-12-16, platform sensors lane, #3755 remainder 4):
+// Subsys gains `hwmon-lm75` and `hwmon-ina226` (directly after
+// `hwmon-spd5118`, their registration order in
+// `drivers/hwmon/src/lib.rs`); each registers a Stage::Device
+// bind job, so device gains `lm75` and `ina226` after `spd5118`.
+// Subsys is now 198, device 46, total 364. Derived from the
+// registration sites, not a fresh capture; CI's census smoke
+// is the judge.
 //
 // The recording is reality, not an ideal: `ipmi`, `itco_wdt`,
 // and `usb-r8152` each register
@@ -705,6 +713,8 @@ const BASELINE_X86_64: [&[&str]; 8] = [
         "hwmon-dell-smm",
         "hwmon-jc42",
         "hwmon-spd5118",
+        "hwmon-lm75",
+        "hwmon-ina226",
         "hwmon-bcm-thermal",
         "watchdog-bcm2835",
         "rng200-bcm2711",
@@ -752,7 +762,7 @@ const BASELINE_X86_64: [&[&str]; 8] = [
         "itco_wdt",
         "pl011",
         "psmouse",
-    ], // subsys: 196
+    ], // subsys: 198
     &[
         "modules-sysfs",
         "dynamic-debug-control",
@@ -811,7 +821,9 @@ const BASELINE_X86_64: [&[&str]; 8] = [
         "pci-probe-all",
         "jc42",
         "spd5118",
-    ], // device: 44
+        "lm75",
+        "ina226",
+    ], // device: 46
     &[
         "bpf-leds/worker",
         "nvme-aer-supervisor",
