@@ -300,26 +300,34 @@ jobs:
   # The eight wifi family crates (ath9k, ath10k, ath11k, iwlwifi, mt76,
   # brcm, rtw, rtl) are dual-build: `builtin` (default) links them into
   # the kernel, `module` builds them as a loadable `.ko` against the
-  # KABI (see `cargo narf build build-module`). The rtw88-USB `.ko` already
-  # carries a real datapath (PRs #2327/#2337/#2338) and every other
-  # family crate builds a registration-only `.ko` — but no CI job ever
-  # built any of them, so a break in the module configuration (a
+  # KABI (see `cargo narf build build-module`). The family crates carry
+  # the same driver in the `.ko` as built in (netif bridge + `WIFI` host
+  # exports); only the rtw `.ko` is partial — real datapath for rtw88-USB
+  # (PRs #2327/#2337/#2338), registration-only for its PCIe ids. But no CI
+  # job ever built any of them, so a break in the module configuration (a
   # `builtin`-only dep leaking into `module`, a missing `narf_driver!`
   # entry) would ship silently until a human built one locally. This job
   # builds all eight `.ko` outputs on both kernel arches and fails if
   # any build — or the `nm -u` KSYMTAB gate inside `build-module` — fails.
-  # The same applies to the twenty-one dual-build crates with real
-  # `.ko` datapaths outside wifi (aqc1xx, atheros, e1000, forcedeth, i40e, igb,
-  # igc, ixgbe, mlx5, realtek, rtl8139, tg3, vmxnet3, CP210x, FTDI, CH341,
-  # PL2303, USB mass storage, NVMe, virtio-blk, System76 keyboard
-  # backlight), built
-  # by the second step below (issue #2860).
+  # The same applies to the forty-six dual-build crates outside wifi
+  # (aqc1xx, atheros, e1000, forcedeth, i40e, igb, igc, ixgbe, mlx4,
+  # mlx5, realtek, rtl8139, tg3, vmxnet3, ax88179, CDC-ACM, CDC-ECM,
+  # r8152, CP210x, FTDI, CH341, PL2303, USB mass storage, HDA, ACP,
+  # CDC-MBIM, Thunderbolt, UVC webcams, NVMe, AHCI, RTSX, SDHCI,
+  # virtio-blk, VMD, btintel-pcie, btusb, System76 keyboard
+  # backlight, ThinkPad LEDs, ACPI input, Samsung hotkey, ThinkPad
+  # hotkey, ext4, minix, plus the three refusal-only net crates bnxt,
+  # cxgb4 and enic built as an E0433 guard), built by the
+  # net/usb/audio/wwan/video/storage/bluetooth/platform/fs step below
+  # (issue #2860; #3944), plus the four GPU/display crates, the four
+  # LED trigger modules, the three sound crates, and the x86_64-only
+  # Intel NPU module (`narf-accel`) in their own steps below.
   #
   # Gated on the lint gate like every other test job, and skipped on a
-  # docs-only diff (`docs_only`): fifty-one `.ko` builds per arch is the
-  # most expensive unconditional work in the workflow, and a
-  # documentation change cannot break it. The job builds `.ko` outputs
-  # only; it uploads no artifacts.
+  # docs-only diff (`docs_only`): sixty-six `.ko` builds on x86_64
+  # (sixty-five on aarch64) is the most expensive unconditional work in
+  # the workflow, and a documentation change cannot break it. The job
+  # builds `.ko` outputs only; it uploads no artifacts.
   build-module:
     name: build-module / .ko / ${{ matrix.arch }}
     needs: [changes, lint-gate]
@@ -365,22 +373,6 @@ jobs:
               --package "$pkg" --no-default-features --features module
           done
 
-      # The dual-build crates with real `.ko` datapaths
-      # outside wifi (issue #2860, #3944 lane 7): aqc1xx + atheros + e1000 +
-      # forcedeth + i40e + igb + igc + ixgbe + realtek + rtl8139 + tg3 +
-      # vmxnet3 (net), CP210x + FTDI + CH341 + PL2303 + USB mass storage
-      # (usb), CDC-MBIM (wwan), Thunderbolt NHI ring 0, UVC webcams
-      # (video), NVMe and virtio-blk + VMD child-bus (storage), System76 keyboard
-      # backlight (platform). Plus three refusal-only net crates
-      # (bnxt + cxgb4 + enic): probe still declines in both builds
-      # (datapath programmes #3948/#3949/#3950, slice-1 wire formats
-      # landed, transport not yet wired), built here purely as the
-      # E0433-class guard that their `module` configuration still
-      # compiles and passes the KSYMTAB gate (tracker #3944 lane 2).
-      # Same invocation as the wifi step; the `nm -u` KSYMTAB gate inside
-      # `build-module` is crate-agnostic (it reads the allowed set from
-      # `modules/src/kabi.rs` at build time), so no xtask change is needed
-      # to cover them.
       # The GPU/display dual-build crates (#1027): amdgpu and intel
       # registration wrappers over the facade identity tables, nvidia,
       # and bochs-display. Registration-only today (the GPU datapath
@@ -400,10 +392,28 @@ jobs:
               --package "$pkg" --no-default-features --features module
           done
 
-      # HDA + ACP audio (#3758) ride this loop as registration-only
-      # `.ko`s (probe `-ENOSYS` until the PCM+mixer KABI, #3962) — the
-      # same E0433 guard as the GPU/display step above.
-      - name: Build net/usb/audio/video/storage crates as .ko
+      # The forty-six dual-build crates outside wifi (issue #2860;
+      # #3944 lanes 1, 2 and 7): aqc1xx + atheros + e1000 + forcedeth +
+      # i40e + igb + igc + ixgbe + mlx4 + mlx5 + realtek + rtl8139 + tg3 +
+      # vmxnet3 (net), ax88179 + CDC-ACM + CDC-ECM + r8152 + CP210x +
+      # FTDI + CH341 + PL2303 + USB mass storage (usb), HDA + ACP
+      # (audio; registration-only `.ko`s, probe `-ENOSYS` until the
+      # PCM+mixer KABI, #3962 — the same E0433 guard as the GPU/display
+      # step above, #3758), CDC-MBIM (wwan), Thunderbolt NHI ring 0, UVC
+      # webcams (video), NVMe + AHCI + RTSX + SDHCI + virtio-blk + VMD
+      # child-bus (storage), btintel-pcie + btusb (bluetooth), System76
+      # keyboard backlight + ThinkPad LEDs + ACPI input + Samsung
+      # hotkey + ThinkPad hotkey (platform), ext4 + minix (fs). Plus
+      # three refusal-only net crates (bnxt + cxgb4 + enic): probe still
+      # declines in both builds (datapath programmes #3948/#3949/#3950,
+      # slice-1 wire formats landed, transport not yet wired), built
+      # here purely as the E0433-class guard that their `module`
+      # configuration still compiles and passes the KSYMTAB gate
+      # (tracker #3944 lane 2). Same invocation as the wifi step; the
+      # `nm -u` KSYMTAB gate inside `build-module` is crate-agnostic
+      # (it reads the allowed set from `modules/src/kabi.rs` at build
+      # time), so no xtask change is needed to cover them.
+      - name: Build net/usb/audio/wwan/video/storage/bluetooth/platform/fs crates as .ko
         run: |
           set -euo pipefail
           for pkg in \
@@ -418,6 +428,7 @@ jobs:
             narf-drivers-net-igb \
             narf-drivers-net-igc \
             narf-drivers-net-ixgbe \
+            narf-drivers-net-mlx4 \
             narf-drivers-net-mlx5 \
             narf-drivers-net-realtek \
             narf-drivers-net-rtl8139 \
@@ -443,7 +454,10 @@ jobs:
             narf-drivers-storage-rtsx \
             narf-drivers-storage-sdhci \
             narf-drivers-virtio-blk \
+            narf-drivers-bluetooth-btintel-pcie \
+            narf-drivers-bluetooth-btusb \
             narf-drivers-platform-system76-kbd \
+            narf-drivers-platform-thinkpad-led \
             narf-drivers-platform-acpi-input \
             narf-drivers-platform-samsung-hotkey \
             narf-drivers-platform-thinkpad-hkey \
@@ -486,6 +500,18 @@ jobs:
             cargo narf build build-module --arch=${{ matrix.arch }} \
               --package "$pkg" --no-default-features --features module
           done
+
+      # The Intel NPU module (`narf-accel`, `[drivers.accel] intel_npu =
+      # "m"`): x86_64 only — the crate `compile_error!`s on other arches
+      # (`accel/src/lib.rs`), and `cargo narf` likewise refuses it for
+      # aarch64 compositions. Same invocation as above.
+      - name: Build Intel NPU crate as .ko (x86_64)
+        if: matrix.arch == 'x86_64'
+        run: |
+          set -euo pipefail
+          echo "=== build-module narf-accel (${{ matrix.arch }}) ==="
+          cargo narf build build-module --arch=${{ matrix.arch }} \
+            --package narf-accel --no-default-features --features module
 
   clippy-kernel:
     name: clippy-kernel / ${{ matrix.arch }}
