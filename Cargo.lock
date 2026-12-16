@@ -1690,6 +1690,7 @@ dependencies = [
  "narf-kernel-test",
  "narf-lib",
  "narf-memory",
+ "narf-modules",
  "narf-power",
  "narf-scheduler",
  "narf-time",

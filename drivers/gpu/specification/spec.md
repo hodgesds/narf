@@ -129,6 +129,18 @@ rest of that backend. Generic DRM/DP fixtures stay enabled with either or
 both vendors disabled. The registration census has its own test subsystem,
 `drivers/gpu/vendor_features`, for focused boot checks.
 
+The DRM core is also the host for the GPU-class module datapath ABI
+(#1027): `drm_module_host` installs `kabi_gpu::HostServices` from
+`register_initcalls`, vendor-feature independent, allocating nothing
+until a loadable GPU driver binds. Bind/publish/unpublish/retire are
+generation-fenced (`-ESTALE` on a retired generation, including after
+a same owner/token rebind); publish records the module's scanout
+geometry in the DRM core, queryable via `module_gpu_binds`. Publish is
+not console takeover and registers no DRM card: ABI v1's descriptor
+carries geometry only, so the console stays on the boot framebuffer
+until the first customer's slice adds a framebuffer memory handle and
+the console rebind that follows framebuffer registration.
+
 Intel and AMD share the DRM HDR metadata decoder in `drm::hdr` and the
 monitor and DisplayID range readers in `dp_edid`. The DP receiver capability
 decoder supplies the MSA timing bit for both drivers. The AMD module paths
