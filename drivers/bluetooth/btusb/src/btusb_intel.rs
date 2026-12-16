@@ -16,25 +16,29 @@
 //! `btintel_secure_send`, `btintel_load_ddc_config`), GPL-2.0,
 //! consulted under NARF's GPL-2.0-or-later licensing.
 //!
-//! Sequence implemented here (newgen / TLV devices — USB PIDs
-//! 0x0032 AX210, 0x0033 AX211, 0x0036 BE200 — and the legacy
-//! `intel_version` devices 0x0026 / 0x0029, which share the same
-//! secure-send machinery with an RSA-only header):
+//! Sequence implemented here (newgen / TLV devices — hw variants
+//! 0x17–0x1D: AX210, AX211, BE200, … — and the legacy bootloader
+//! `intel_version` devices, hw variants 0x0B / 0x0C / 0x11–0x14,
+//! which share the same secure-send machinery with an RSA-only
+//! header):
 //!
-//! 1. Read Version — opcode 0xFC05. Newgen devices take one 0xFF
-//!    parameter and answer with a TLV stream; `img_type` 0x01 =
-//!    bootloader, 0x03 = operational firmware already running (skip
-//!    to DDC). Legacy devices answer the fixed 10-byte
-//!    `intel_version` struct; `fw_variant` 0x06 = bootloader,
-//!    0x23 = operational.
+//! 1. Read Version — opcode 0xFC05 with one 0xFF parameter, as
+//!    Linux's `btintel_setup_combined` sends to every part. A reply
+//!    of exactly the 10-byte `intel_version` struct with platform
+//!    0x37 is a legacy part (`fw_variant` 0x06 = bootloader, 0x23 =
+//!    operational); anything else is a TLV stream (`img_type` 0x01 =
+//!    bootloader, 0x03 = operational firmware already running, skip
+//!    to DDC). A TLV reply naming a legacy variant (JfP … CcP
+//!    operational firmware answers both formats) is re-read with no
+//!    parameter and handled as legacy, as Linux does.
 //! 2. Read Boot Params — opcode 0xFC0D (26-byte `intel_boot_params`).
-//! 3. Firmware selection: the candidate (`.sfi`, `.ddc`) pairs named
-//!    by `narf_bluetooth::btusb_quirks::firmware_paths` under the
-//!    `intel/` prefix; the first pair whose `.sfi` the firmware
-//!    registry can open wins. (Linux computes the name from the
-//!    version fields instead; the NARF firmware provisioning stages
-//!    blobs under the quirk table's names, so selection is by
-//!    provisioned name.)
+//! 3. Firmware selection: the name Linux computes from the version
+//!    (`btintel_get_fw_name_tlv` / `btintel_get_fw_name`) under the
+//!    `intel/` prefix first. For the PIDs narf first supported
+//!    (0x0026 / 0x0029 / 0x0032 / 0x0033 / 0x0036) the provisioned
+//!    pairs named by `narf_bluetooth::btusb_quirks::firmware_paths`
+//!    stay as a fallback; any other part loads only the image its
+//!    own version names, so it never boots another chip's image.
 //! 4. If the image's embedded build (in its Write Boot Params
 //!    command, opcode 0xFC0E) matches the running build, the
 //!    download is skipped and only the boot runs.
@@ -124,6 +128,10 @@ const IMG_TYPE_OPERATIONAL: u8 = 0x03;
 const FW_VARIANT_BOOTLOADER: u8 = 0x06;
 /// Legacy `fw_variant` value for operational firmware.
 const FW_VARIANT_OPERATIONAL: u8 = 0x23;
+/// Hardware platform every supported Intel Bluetooth part reports.
+const HW_PLATFORM: u8 = 0x37;
+/// Length of the legacy `intel_version` reply, status included.
+const LEGACY_VERSION_LEN: usize = 10;
 
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub(crate) enum IntelError {
@@ -231,9 +239,10 @@ impl IntelVersionTlv {
         Some(ver)
     }
 
-    /// Hardware platform packed in `cnvi_bt` (must be 0x37).
+    /// Hardware platform packed in `cnvi_bt` (must be 0x37):
+    /// bits 8..16, Linux `INTEL_HW_PLATFORM`.
     pub(crate) fn hw_platform(&self) -> u8 {
-        ((self.cnvi_bt >> 24) & 0xFF) as u8
+        ((self.cnvi_bt >> 8) & 0xFF) as u8
     }
 
     /// Hardware variant packed in `cnvi_bt` (0x17 TyP = AX210, …).
@@ -247,7 +256,9 @@ impl IntelVersionTlv {
 pub(crate) struct IntelVersion {
     pub hw_platform: u8,
     pub hw_variant: u8,
+    pub hw_revision: u8,
     pub fw_variant: u8,
+    pub fw_revision: u8,
     pub fw_build_num: u8,
     pub fw_build_ww: u8,
     pub fw_build_yy: u8,
@@ -261,12 +272,64 @@ impl IntelVersion {
         Some(Self {
             hw_platform: ret[1],
             hw_variant: ret[2],
+            hw_revision: ret[3],
             fw_variant: ret[4],
+            fw_revision: ret[5],
             fw_build_num: ret[6],
             fw_build_ww: ret[7],
             fw_build_yy: ret[8],
         })
     }
+}
+
+/// Whether a Read Version reply is the legacy fixed struct rather
+/// than a TLV stream: exactly [`LEGACY_VERSION_LEN`] bytes with the
+/// Intel platform in byte 1 (Linux `btintel_setup_combined`).
+pub(crate) fn is_legacy_version(ret: &[u8]) -> bool {
+    ret.len() == LEGACY_VERSION_LEN && ret[1] == HW_PLATFORM
+}
+
+/// Linux `INTEL_CNVX_TOP_PACK_SWAB(INTEL_CNVX_TOP_TYPE(top),
+/// INTEL_CNVX_TOP_STEP(top))`: the 12-bit type and 4-bit step of a
+/// CNVi / CNVr top register, packed and byte-swapped.
+pub(crate) fn cnvx_top_pack(top: u32) -> u16 {
+    let ty = (top & 0x0fff) as u16;
+    let step = ((top >> 24) & 0x0f) as u16;
+    ((ty << 4) | step).swap_bytes()
+}
+
+/// Firmware basename (no `intel/` prefix, no extension) for a TLV
+/// part, Linux `btintel_get_fw_name_tlv` for variants below 0x1E:
+/// `ibt-<cnvi>-<cnvr>`.
+pub(crate) fn tlv_firmware_base(ver: &IntelVersionTlv) -> String {
+    format!(
+        "ibt-{:04x}-{:04x}",
+        cnvx_top_pack(ver.cnvi_top),
+        cnvx_top_pack(ver.cnvr_top)
+    )
+}
+
+/// Firmware basename for a legacy bootloader part, Linux
+/// `btintel_get_fw_name`: `ibt-<variant>-<dev_revid>` for SfP / WsP
+/// (which needs the boot params), `ibt-<variant>-<hw_rev>-<fw_rev>`
+/// for JfP … CcP. `None` for any other variant, or SfP / WsP without
+/// boot params.
+pub(crate) fn legacy_firmware_base(ver: &IntelVersion, dev_revid: Option<u16>) -> Option<String> {
+    match ver.hw_variant {
+        0x0B | 0x0C => dev_revid.map(|revid| format!("ibt-{}-{}", ver.hw_variant, revid)),
+        0x11..=0x14 => Some(format!(
+            "ibt-{}-{}-{}",
+            ver.hw_variant, ver.hw_revision, ver.fw_revision
+        )),
+        _ => None,
+    }
+}
+
+/// Whether the provisioned [`btusb_quirks::firmware_paths`] pairs may
+/// stand in for the computed name: only for the PIDs they were
+/// staged for.
+pub(crate) fn uses_provisioned_fallback(product_id: u16) -> bool {
+    matches!(product_id, 0x0026 | 0x0029 | 0x0032 | 0x0033 | 0x0036)
 }
 
 /// Parsed `intel_boot_params` (fields this loader uses).
@@ -452,13 +515,26 @@ async fn secure_send(
     Ok(())
 }
 
-/// Select the provisioned firmware pair for this controller: the
-/// first `btusb_quirks` Intel pair whose `.sfi` opens. Returns the
-/// blob cap and the `.ddc` name (if the pair has one).
-fn select_firmware() -> Option<(
+/// Select the firmware for this controller: `intel/<base>.sfi` (with
+/// `intel/<base>.ddc`) when the version names a `base` and that image
+/// opens, else — only when `fallback` is set — the first
+/// `btusb_quirks` Intel pair whose `.sfi` opens. Returns the blob cap
+/// and the `.ddc` name (if any).
+fn select_firmware(
+    base: Option<&str>,
+    fallback: bool,
+) -> Option<(
     narf_capabilities::Cap<narf_firmware::FirmwareBlob, narf_capabilities::Read>,
     Option<String>,
 )> {
+    if let Some(base) = base {
+        if let Some(cap) = btusb::firmware_cap(&format!("intel/{base}.sfi")) {
+            return Some((cap, Some(format!("intel/{base}.ddc"))));
+        }
+    }
+    if !fallback {
+        return None;
+    }
     for (sfi, ddc) in btusb_quirks::firmware_paths(Quirk::Intel) {
         let name = format!("intel/{sfi}");
         if let Some(cap) = btusb::firmware_cap(&name) {
@@ -503,6 +579,58 @@ async fn load_ddc(xhci: &Xhci, slot_id: u8, interface: u8, event_dci: u8, ddc_na
     }
 }
 
+/// A Read Version reply, by format.
+enum Version {
+    Tlv(IntelVersionTlv),
+    Legacy(IntelVersion),
+}
+
+async fn read_version(
+    xhci: &Xhci,
+    slot_id: u8,
+    interface: u8,
+    event_dci: u8,
+) -> Result<Version, IntelError> {
+    let ret = btusb::send_command_and_await_complete(
+        xhci,
+        slot_id,
+        interface,
+        event_dci,
+        OP_READ_VERSION,
+        &[0xFF],
+    )
+    .await?;
+    if is_legacy_version(&ret) {
+        return IntelVersion::parse(&ret)
+            .map(Version::Legacy)
+            .ok_or(IntelError::Version);
+    }
+    let ver = IntelVersionTlv::parse(&ret).ok_or(IntelError::Version)?;
+    if ver.hw_platform() != HW_PLATFORM {
+        return Err(IntelError::UnsupportedPlatform);
+    }
+    if !matches!(ver.hw_variant(), 0x11..=0x14) {
+        return Ok(Version::Tlv(ver));
+    }
+    // JfP … CcP operational firmware answers in TLV too, but their
+    // firmware names come from the legacy fields: read those.
+    let ret = btusb::send_command_and_await_complete(
+        xhci,
+        slot_id,
+        interface,
+        event_dci,
+        OP_READ_VERSION,
+        &[],
+    )
+    .await?;
+    if ret.len() != LEGACY_VERSION_LEN {
+        return Err(IntelError::Version);
+    }
+    IntelVersion::parse(&ret)
+        .map(Version::Legacy)
+        .ok_or(IntelError::Version)
+}
+
 /// Run the Intel firmware setup for a just-configured USB Bluetooth
 /// controller. On success the controller is running operational
 /// firmware (or already was) and the generic bring-up may proceed.
@@ -513,82 +641,75 @@ pub(crate) async fn setup_intel(
     event_dci: u8,
     product_id: u16,
 ) -> Result<(), IntelError> {
-    // Newgen (TLV) parts vs legacy `intel_version` parts, by USB PID
-    // — the same split Linux's btusb device table makes.
-    let newgen = matches!(product_id, 0x0032 | 0x0033 | 0x0036);
+    let fallback = uses_provisioned_fallback(product_id);
 
-    let (hw_variant, sbe_type, running_build, operational) = if newgen {
-        let ret = btusb::send_command_and_await_complete(
-            xhci,
-            slot_id,
-            interface,
-            event_dci,
-            OP_READ_VERSION,
-            &[0xFF],
-        )
-        .await?;
-        let ver = IntelVersionTlv::parse(&ret).ok_or(IntelError::Version)?;
-        if ver.hw_platform() != 0x37 {
-            return Err(IntelError::UnsupportedPlatform);
-        }
-        if !matches!(ver.hw_variant(), 0x17 | 0x18 | 0x19 | 0x1B | 0x1C) {
-            return Err(IntelError::UnsupportedVariant);
-        }
-        match ver.img_type {
-            IMG_TYPE_OPERATIONAL => (ver.hw_variant(), ver.sbe_type, (0, 0, 0), true),
-            IMG_TYPE_BOOTLOADER => {
-                if ver.limited_cce != 0x00 {
-                    return Err(IntelError::LimitedCce);
+    // `legacy` carries the legacy version for naming SfP / WsP images
+    // once the boot params give the device revision.
+    let (hw_variant, sbe_type, running_build, operational, mut base, legacy) =
+        match read_version(xhci, slot_id, interface, event_dci).await? {
+            Version::Tlv(ver) => {
+                // 0x1E and later load an intermediate loader (IML)
+                // first; that two-stage download is not implemented.
+                if !matches!(ver.hw_variant(), 0x17 | 0x18 | 0x19 | 0x1B | 0x1C | 0x1D) {
+                    return Err(IntelError::UnsupportedVariant);
                 }
-                if ver.sbe_type > 0x01 {
-                    return Err(IntelError::SecureBootEngine);
+                let base = Some(tlv_firmware_base(&ver));
+                match ver.img_type {
+                    IMG_TYPE_OPERATIONAL => {
+                        (ver.hw_variant(), ver.sbe_type, (0, 0, 0), true, base, None)
+                    }
+                    IMG_TYPE_BOOTLOADER => {
+                        if ver.limited_cce != 0x00 {
+                            return Err(IntelError::LimitedCce);
+                        }
+                        if ver.sbe_type > 0x01 {
+                            return Err(IntelError::SecureBootEngine);
+                        }
+                        (
+                            ver.hw_variant(),
+                            ver.sbe_type,
+                            (
+                                ver.min_fw_build_nn,
+                                ver.min_fw_build_cw,
+                                ver.min_fw_build_yy,
+                            ),
+                            false,
+                            base,
+                            None,
+                        )
+                    }
+                    _ => return Err(IntelError::UnsupportedImage),
                 }
-                (
-                    ver.hw_variant(),
-                    ver.sbe_type,
-                    (
-                        ver.min_fw_build_nn,
-                        ver.min_fw_build_cw,
-                        ver.min_fw_build_yy,
-                    ),
-                    false,
-                )
             }
-            _ => return Err(IntelError::UnsupportedImage),
-        }
-    } else {
-        let ret = btusb::send_command_and_await_complete(
-            xhci,
-            slot_id,
-            interface,
-            event_dci,
-            OP_READ_VERSION,
-            &[],
-        )
-        .await?;
-        let ver = IntelVersion::parse(&ret).ok_or(IntelError::Version)?;
-        if ver.hw_platform != 0x37 {
-            return Err(IntelError::UnsupportedPlatform);
-        }
-        if !matches!(ver.hw_variant, 0x0B | 0x0C | 0x11 | 0x12 | 0x13 | 0x14) {
-            return Err(IntelError::UnsupportedVariant);
-        }
-        match ver.fw_variant {
-            FW_VARIANT_OPERATIONAL => (ver.hw_variant, 0, (0, 0, 0), true),
-            FW_VARIANT_BOOTLOADER => (
-                ver.hw_variant,
-                0,
-                (ver.fw_build_num, ver.fw_build_ww, ver.fw_build_yy),
-                false,
-            ),
-            _ => return Err(IntelError::UnsupportedImage),
-        }
-    };
+            Version::Legacy(ver) => {
+                if ver.hw_platform != HW_PLATFORM {
+                    return Err(IntelError::UnsupportedPlatform);
+                }
+                // 0x07 / 0x08 are ROM parts patched from `.bseq`
+                // files (`btintel_legacy_rom_setup`), not implemented.
+                if !matches!(ver.hw_variant, 0x0B | 0x0C | 0x11 | 0x12 | 0x13 | 0x14) {
+                    return Err(IntelError::UnsupportedVariant);
+                }
+                let base = legacy_firmware_base(&ver, None);
+                match ver.fw_variant {
+                    FW_VARIANT_OPERATIONAL => (ver.hw_variant, 0, (0, 0, 0), true, base, Some(ver)),
+                    FW_VARIANT_BOOTLOADER => (
+                        ver.hw_variant,
+                        0,
+                        (ver.fw_build_num, ver.fw_build_ww, ver.fw_build_yy),
+                        false,
+                        base,
+                        Some(ver),
+                    ),
+                    _ => return Err(IntelError::UnsupportedImage),
+                }
+            }
+        };
 
     if operational {
         // Already running operational firmware: apply DDC if a pair
         // is provisioned, and finish. Nothing here may fail the bind.
-        if let Some((_cap, Some(ddc_name))) = select_firmware() {
+        if let Some((_cap, Some(ddc_name))) = select_firmware(base.as_deref(), fallback) {
             load_ddc(xhci, slot_id, interface, event_dci, &ddc_name).await;
         }
         return Ok(());
@@ -605,9 +726,15 @@ pub(crate) async fn setup_intel(
         &[],
     )
     .await?;
-    let _boot_params = IntelBootParams::parse(&ret).ok_or(IntelError::BootParams)?;
+    let boot_params = IntelBootParams::parse(&ret).ok_or(IntelError::BootParams)?;
+    if base.is_none() {
+        base = legacy
+            .as_ref()
+            .and_then(|ver| legacy_firmware_base(ver, Some(boot_params.dev_revid)));
+    }
 
-    let (cap, ddc_name) = select_firmware().ok_or(IntelError::FirmwareUnavailable)?;
+    let (cap, ddc_name) =
+        select_firmware(base.as_deref(), fallback).ok_or(IntelError::FirmwareUnavailable)?;
     let view = narf_firmware::view_of(&cap).map_err(|_| IntelError::FirmwareUnavailable)?;
     let image = view.bytes;
 
@@ -685,12 +812,12 @@ mod unit {
 
     #[test]
     fn version_tlv_parses_newgen_fields() {
-        // status + CNVI_BT(0x3717_0000) + IMAGE_TYPE(1) +
+        // status + CNVI_BT(0x0017_3700) + IMAGE_TYPE(1) +
         // LIMITED_CCE(0) + SBE_TYPE(1) + BUILD_NUM(nn=0x35) +
         // TIME_STAMP(cw=0x28, yy=0x18).
         let mut ret = alloc::vec![0u8];
         ret.extend_from_slice(&[TLV_CNVI_BT, 4]);
-        ret.extend_from_slice(&0x3717_0000u32.to_le_bytes());
+        ret.extend_from_slice(&0x0017_3700u32.to_le_bytes());
         ret.extend_from_slice(&[TLV_IMAGE_TYPE, 1, 0x01]);
         ret.extend_from_slice(&[TLV_LIMITED_CCE, 1, 0x00]);
         ret.extend_from_slice(&[TLV_SBE_TYPE, 1, 0x01]);

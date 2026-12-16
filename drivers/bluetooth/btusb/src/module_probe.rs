@@ -283,12 +283,12 @@ fn device(token: u64) -> Option<Arc<Device>> {
 
 /// Whether a controller needs a vendor setup sequence before generic HCI
 /// works: a `btusb_quirks` family with a firmware download (the built-in
-/// driver's `setup_*` dispatch), or a vendor Linux routes wholesale
-/// through its vendor driver (`USB_VENDOR_AND_INTERFACE_INFO` rows for
-/// Intel 0x8087, Realtek 0x0bda and MediaTek 0x0e8d).
+/// driver's `setup_*` dispatch, which also covers Linux's vendor-wide
+/// Realtek 0x0bda and MediaTek 0x0e8d rows), or any other Intel 0x8087
+/// part, which Linux leaves to its Intel driver rather than generic HCI.
 fn needs_vendor_setup(vendor: u16, product: u16) -> bool {
     use btusb_quirks::Quirk;
-    if matches!(vendor, 0x8087 | 0x0bda | 0x0e8d) {
+    if vendor == 0x8087 {
         return true;
     }
     btusb_quirks::identify(vendor, product)

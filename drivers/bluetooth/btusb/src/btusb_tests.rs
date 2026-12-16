@@ -901,3 +901,82 @@ fn smoke_btusb_rtl_chip_from_local_version() -> TestResult {
     TestResult::Pass
 }
 kernel_test_in!("drivers/usb/btusb", smoke_btusb_rtl_chip_from_local_version);
+
+/// Intel Read Version: the reply format picks the legacy or TLV path
+/// (Linux `btintel_setup_combined`), the TLV hardware platform sits in
+/// bits 8..16 of CNVI_BT, and firmware names follow Linux's
+/// `btintel_get_fw_name_tlv` / `btintel_get_fw_name`.
+fn smoke_btusb_intel_version_and_firmware_names() -> TestResult {
+    use crate::btusb_intel::{
+        cnvx_top_pack, is_legacy_version, legacy_firmware_base, tlv_firmware_base,
+        uses_provisioned_fallback, IntelVersion, IntelVersionTlv,
+    };
+
+    // Legacy `intel_version`: status, platform 0x37, variant 0x11
+    // (JfP), hw rev 0x10, fw variant 0x06 (bootloader), fw rev 0x22,
+    // build 1 / week 2 / year 3, patch 0.
+    let legacy = [0x00, 0x37, 0x11, 0x10, 0x06, 0x22, 0x01, 0x02, 0x03, 0x00];
+    if !is_legacy_version(&legacy) {
+        return TestResult::Fail("legacy Read Version reply not recognised");
+    }
+    let Some(ver) = IntelVersion::parse(&legacy) else {
+        return TestResult::Fail("legacy Read Version reply did not parse");
+    };
+    if legacy_firmware_base(&ver, None).as_deref() != Some("ibt-17-16-34") {
+        return TestResult::Fail("JfP firmware name wrong");
+    }
+    // SfP (0x0b) names its image by the boot params' device revision.
+    let sfp = IntelVersion {
+        hw_variant: 0x0b,
+        ..ver
+    };
+    if legacy_firmware_base(&sfp, None).is_some()
+        || legacy_firmware_base(&sfp, Some(16)).as_deref() != Some("ibt-11-16")
+    {
+        return TestResult::Fail("SfP firmware name wrong");
+    }
+    // A ROM part (WP, 0x07) has no bootloader image name.
+    let wp = IntelVersion {
+        hw_variant: 0x07,
+        ..ver
+    };
+    if legacy_firmware_base(&wp, Some(16)).is_some() {
+        return TestResult::Fail("ROM part named a bootloader image");
+    }
+
+    // TLV: CNVI_BT 0x0017_3700 is platform 0x37, variant 0x17 (TyP).
+    let mut tlv = alloc::vec![0x00u8];
+    tlv.extend_from_slice(&[0x10, 4]); // CNVI_TOP: type 0x410, step 0
+    tlv.extend_from_slice(&0x0000_0410u32.to_le_bytes());
+    tlv.extend_from_slice(&[0x11, 4]); // CNVR_TOP: type 0x410, step 0
+    tlv.extend_from_slice(&0x0000_0410u32.to_le_bytes());
+    tlv.extend_from_slice(&[0x12, 4]);
+    tlv.extend_from_slice(&0x0017_3700u32.to_le_bytes());
+    tlv.extend_from_slice(&[0x15, 1, 0x01]);
+    if is_legacy_version(&tlv) {
+        return TestResult::Fail("TLV reply taken for legacy");
+    }
+    let Some(tver) = IntelVersionTlv::parse(&tlv) else {
+        return TestResult::Fail("TLV Read Version reply did not parse");
+    };
+    if tver.hw_platform() != 0x37 || tver.hw_variant() != 0x17 {
+        return TestResult::Fail("TLV platform / variant decoded from wrong bits");
+    }
+    if tlv_firmware_base(&tver) != "ibt-0041-0041" {
+        return TestResult::Fail("TLV firmware name wrong");
+    }
+    // The step nibble (bits 24..28) packs below the type, then swaps.
+    if cnvx_top_pack(0x0200_0400) != 0x0240 {
+        return TestResult::Fail("CNVx top step packed wrong");
+    }
+
+    // Only the PIDs the provisioned pairs were staged for fall back.
+    if !uses_provisioned_fallback(0x0032) || uses_provisioned_fallback(0x0037) {
+        return TestResult::Fail("provisioned firmware fallback scope wrong");
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "drivers/usb/btusb",
+    smoke_btusb_intel_version_and_firmware_names
+);
