@@ -2168,6 +2168,66 @@ or modulo by a zero X returns 0, a failed packet load returns 0, `SKF_NET_OFF`
 (`SKF_AD_PAY_OFFSET` dissects Ethernet IPv4/IPv6 only — LINUX-GAP for other
 encapsulations).
 
+### 3.6c IPsec (`xfrm`, Linux `net/xfrm`, `esp4/6`, `ah4/6`)
+
+`net/src/xfrm/` is the IPsec layer that strongSwan, libreswan and
+`ip xfrm` drive over `NETLINK_XFRM`, following RFC 4301/4302/4303/4106/
+4309/4543/7634/3948 and the `xfrm.h` uapi:
+
+- **State.** `xfrm::net(ns)` is a namespace's `NetXfrm`: the SAD
+  (`state.rs`: lookup by SPI/proto/daddr/family and mark, larval SAs,
+  `ALLOCSPI`, `find_acq`/`state_find`, soft/hard byte, packet, add and use
+  lifetimes on a 1 s timer, `XFRMA_REPLAY_THRESH`/`ETIMER_THRESH`, marks,
+  `if_id`, `XFRMA_SA_DIR`), the SPD (`policy.rs`: in/out/fwd, priorities,
+  selectors, templates, `SETDEFAULT`, policy lifetimes) and the
+  `LINUX_MIB_XFRM*` counters (`Mib`, `stat_snapshot`). `remove_namespace`
+  drops both. `replay.rs` is the legacy, bitmap and ESN windows.
+  `algo.rs` maps Linux algorithm names (`xfrm_algo.c`'s table) onto
+  `narf_crypto::api` transforms; keys are `Zeroizing` and freed with
+  the SA.
+- **Netlink.** `netlink::handle(ns, admin, portid, datagram)` is
+  `xfrm_netlink_rcv`: NEWSA/UPDSA/DELSA/GETSA (+dump with
+  `XFRMA_PROTO`/`XFRMA_ADDRESS_FILTER`), ALLOCSPI, FLUSHSA,
+  NEWPOLICY/UPDPOLICY/DELPOLICY/GETPOLICY (+dump), FLUSHPOLICY,
+  POLEXPIRE, EXPIRE (user), NEWAE/GETAE, GETSADINFO, GETSPDINFO/
+  NEWSPDINFO, SETDEFAULT/GETDEFAULT, with Linux's minimum sizes,
+  attribute policy and acks. Every message needs `CAP_NET_ADMIN`
+  (`-EPERM`). Kernel events (ACQUIRE, EXPIRE, POLEXPIRE, NEWSA/DELSA,
+  policy changes, NEWAE, MAPPING) go through the sink set by
+  `install_event_sink`. As on a kernel without `CONFIG_XFRM_SUB_POLICY`
+  and `CONFIG_XFRM_MIGRATE`, sub policies are `-EINVAL` and MIGRATE is
+  `-ENOPROTOOPT`.
+- **Packets.** ESP (`esp.rs`) and AH (`ah.rs`, mutable fields zeroed)
+  in transport, tunnel and BEET modes for IPv4 and IPv6; AEADs
+  `rfc4106`/`rfc4309`/`rfc4543`/`rfc7539esp`, cipher + HMAC/XCBC/CMAC
+  pairs, ICV truncation, ESN, TFC padding (tunnel), ESP-in-UDP
+  (RFC 3948) with keepalives and `XFRM_MSG_MAPPING`. Hooks: IPv4 local
+  delivery (`input::local_deliver4`, after raw sockets), IPv4 forwarding
+  (FWD check and `output::forward`), `nf_tx_filter_in` after
+  POST_ROUTING (`output::local_out`, verdict `Stolen` when taken), IPv6
+  `dispatch_l4` (`input::dispatch6`), and IPv6 UDP, ICMPv6 and TCP
+  transmit (`output::local_out6` / `local_out`). Decapsulated packets
+  re-enter IPv4/IPv6 receive with a per-CPU security path, which the
+  inbound policy check reads. A forwarded IPv4 tunnel packet with DF
+  that no longer fits gets ICMP fragmentation-needed.
+- **Sockets.** `NETLINK_XFRM` (protocol 6) sockets live in
+  `userspace/src/socket/xfrm.rs`. `IP_XFRM_POLICY`/`IPV6_XFRM_POLICY`
+  set per-socket policies (`sock::user_policy`); `IP_IPSEC_POLICY`/
+  `IPV6_IPSEC_POLICY` answer `-EOPNOTSUPP` as Linux does without
+  `CONFIG_NET_KEY`. `UDP_ENCAP` takes 0, `UDP_ENCAP_ESPINUDP` and
+  `UDP_ENCAP_L2TPINUDP`, and `getsockopt` reports it.
+  `/proc/net/xfrm_stat` shows the namespace's `Mib` counters.
+- **Not yet:** PF_KEY v2 (`AF_KEY`), xfrm interfaces (`IFLA_INFO_KIND`
+  "xfrm"; `if_id` matching itself works), IPComp (SAs are accepted, no
+  compression), hardware offload (`XFRMA_OFFLOAD_DEV`), bundle caching,
+  TCP MSS reduction for transforms, the `replay_maxage` timer event
+  (`XFRM_AE_CE`; the `replay_maxdiff` event `XFRM_AE_CR` is sent), and
+  MIGRATE. xfrm interfaces need L3 (`ARPHRD_NONE`, no-ARP) devices,
+  which the interface layer does not have yet. NARF has no IPv6
+  forwarding path, so there is no IPv6 FWD policy check.
+
+Kernel tests: `net/ipsec` (`net/src/xfrm/tests.rs`).
+
 ### 3.7 In-kernel TCP socket calls and errno (`tcp_stack`)
 
 The kernel-TCP socket paths (`SocketState::InetWired` and

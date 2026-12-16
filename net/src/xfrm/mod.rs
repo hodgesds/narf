@@ -46,6 +46,9 @@ pub mod sock;
 pub mod state;
 pub mod uapi;
 
+#[cfg(any(test, feature = "kernel-test"))]
+mod tests;
+
 use alloc::collections::BTreeMap;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
