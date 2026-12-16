@@ -55,6 +55,8 @@
 //! - [`list`] is `/proc/crypto`; [`hwaccel_status`] is spec
 //!   §3.5's report of what is accelerated.
 
+pub mod asym;
+pub(crate) mod asym_kat;
 pub mod generic;
 pub mod testmgr;
 

@@ -51,6 +51,7 @@ pub mod aes_kw;
 pub mod aes_siv;
 #[cfg(all(target_arch = "x86_64", any(test, feature = "kernel")))]
 mod aes_xts_ni;
+pub mod bignum;
 pub mod bip;
 pub mod bip_cmac;
 pub mod chacha20;
@@ -83,6 +84,7 @@ pub mod pbkdf2;
 pub mod pbkdf2_sha1;
 pub mod poly1305;
 pub mod rc4;
+pub mod rsa;
 pub mod rsaes_oaep;
 pub mod sha256;
 pub mod sha3;
