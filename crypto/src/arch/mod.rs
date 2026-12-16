@@ -35,6 +35,10 @@ pub(crate) mod aarch64;
 #[cfg(target_arch = "x86_64")]
 pub(crate) mod x86_64;
 
+pub(crate) mod pq;
+#[cfg(any(test, feature = "kernel"))]
+pub(crate) mod pqref;
+
 #[cfg(feature = "kernel")]
 use alloc::string::String;
 #[cfg(feature = "kernel")]
@@ -50,6 +54,11 @@ pub(crate) fn register_all() -> Vec<String> {
     failed.extend(x86_64::register_all());
     #[cfg(target_arch = "aarch64")]
     failed.extend(aarch64::register_all());
+    // Not a crypto-API algorithm: ML-DSA's transform boundary
+    // (`crate::mldsa::poly::set_accel`), installed once checked.
+    if pq::install_mldsa() == Some(false) {
+        failed.push(String::from("mldsa-ntt-simd"));
+    }
     failed
 }
 

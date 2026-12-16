@@ -258,6 +258,15 @@ impl Keccak {
         self.squeezing = true;
     }
 
+    /// Pad and return the state the first output block is read from;
+    /// the multi-way sponges (`crate::sha3x4`) continue from it.
+    pub(crate) fn padded_state(mut self) -> [u64; LANES] {
+        if !self.squeezing {
+            self.pad();
+        }
+        self.a
+    }
+
     /// Squeeze `out.len()` bytes, continuing where the last squeeze
     /// stopped. The first squeeze pads.
     pub fn squeeze(&mut self, out: &mut [u8]) {

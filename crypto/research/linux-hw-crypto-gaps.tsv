@@ -46,8 +46,8 @@ X24	x86	lib/crc/x86/	CRC32C SSE4.2	missing	lib/src/crc32c.rs (portable)	wave2-x8
 X25	x86	lib/crc/x86/	CRC32 / CRC-T10DIF / CRC64 PCLMULQDQ / VPCLMULQDQ	missing	-	wave2-x86hash	
 X26	x86	arch/x86/crypto/aegis128-aesni-*	AEGIS-128 AES-NI	deferred	-	-	no NARF consumer
 X27	x86	arch/x86/crypto/{aria,camellia,sm4,serpent,twofish,cast5,cast6,blowfish}*	legacy and regional ciphers	out-of-scope	-	-	decided 2026-12-15
-X28	x86	(none)	ML-KEM / ML-DSA NTT AVX2	missing	-	wave2-pqsimd	beyond Linux
-X29	x86	(none)	Keccak-f[1600] AVX2 4-way	missing	-	wave2-pqsimd	SHAKE matrix expansion for ML-KEM/ML-DSA
+X28	x86	(none)	ML-KEM / ML-DSA NTT AVX2	have	crypto/src/arch/x86_64/mlkem_avx2.rs, crypto/src/arch/x86_64/mldsa_avx2.rs, crypto/src/arch/pq.rs	wave2-pqsimd	beyond Linux; NTT, inverse NTT, basemul / pointwise behind each scheme's boundary, outputs bit-identical to portable; first-use (ML-KEM) or registration (ML-DSA) self-test; host tests + crypto/pq kernel tests
+X29	x86	(none)	Keccak-f[1600] AVX2 4-way	have	crypto/src/sha3x4.rs, crypto/src/arch/x86_64/keccak4.rs	wave2-pqsimd	SHAKE128/256 x4 for the ML-KEM matrix and ML-DSA ExpandA/ExpandS/ExpandMask; AVX-512VL variant (VPTERNLOGQ, VPROLQ, 4 lanes) has no hardware or QEMU run yet
 R01	arm64	arch/arm64/crypto/aes-ce-core.S, lib/crypto/arm64/aes-ce.S	AES CE block cipher	missing	crypto/src/accel.rs (single-round wrapper only)	L2	
 R02	arm64	lib/crypto/arm64/aes-modes.S, arch/arm64/crypto/aes-glue.c	AES CE ecb/cbc/ctr/xctr/xts/cts/essiv	missing	-	L2	
 R03	arm64	arch/arm64/crypto/aes-glue.c	AES CE cmac/xcbc/cbcmac	missing	-	L2	
@@ -68,7 +68,7 @@ R17	arm64	lib/crypto/arm64/poly1305-armv8.pl	Poly1305 NEON	missing	-	L2
 R18	arm64	lib/crypto/arm64/nh-neon-core.S	NH NEON	missing	-	L2	
 R19	arm64	lib/crc/arm64/	CRC32/CRC32C instructions, CRC-T10DIF/CRC64 PMULL	missing	lib/src/crc32c.rs (portable)	L2	
 R20	arm64	arch/arm64/crypto/sm*	SM3 / SM4	out-of-scope	-	-	decided 2026-12-15
-R21	arm64	(none)	ML-KEM / ML-DSA NTT NEON	missing	-	wave2-pqsimd	beyond Linux
+R21	arm64	(none)	ML-KEM / ML-DSA NTT NEON	have	crypto/src/arch/aarch64/mlkem_neon.rs, crypto/src/arch/aarch64/mldsa_neon.rs, crypto/src/arch/aarch64/keccak2.rs, crypto/src/arch/pq.rs	wave2-pqsimd	beyond Linux; also Keccak x4 as 2x2-way NEON and FEAT_SHA3 (EOR3/RAX1/XAR/BCAX); checked in an instruction simulator, crypto/pq kernel tests are the first Arm run
 G01	rng	arch/x86/include/asm/archrandom.h	RDRAND / RDSEED	have	arch/src/x86_64/hwrng.rs, crypto/src/entropy.rs	-	
 G02	rng	arch/arm64/include/asm/archrandom.h	RNDR / RNDRRS	have	arch/src/aarch64/rndr.rs	-	
 G03	rng	drivers/char/hw_random/core.c	hwrng core: /dev/hwrng, sysfs rng_current/rng_available/rng_selected/rng_quality, entropy-feeding thread	have	crypto/src/hwrng.rs, filesystem/src/devfs_hwrng.rs, filesystem/src/sysfs/hw_random.rs, filesystem/src/csprng_hwrng_input.rs	wave2-rng	Linux selection/quality/init-cleanup rules; /dev/hwrng 10:183; rng_current/rng_available/rng_selected/rng_quality; feeder is an executor task crediting bytes*8*quality/1024 to the pool (seeds it as the HwRng class only without an architectural source); per-source SP 800-90B RCT/APT latch zeroes credit (NARF addition)

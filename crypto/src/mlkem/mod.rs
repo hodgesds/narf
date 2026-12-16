@@ -39,6 +39,7 @@ use subtle::{ConditionallySelectable, ConstantTimeEq};
 use zeroize::{Zeroize, Zeroizing};
 
 use crate::sha3::{Sha3_512, Shake128, Shake256};
+use crate::sha3x4::Shake128x4;
 use ntt::{Poly, N, Q};
 
 /// Length of the key-generation seed `d ‖ z`.
@@ -266,22 +267,78 @@ fn sample_ntt(rho: &[u8], j: u8, i: u8, a: &mut Poly) {
     let mut n = 0;
     while n < N {
         xof.squeeze(&mut buf);
-        for c in buf.chunks_exact(3) {
-            let d1 = c[0] as u16 | ((c[1] as u16 & 0x0f) << 8);
-            let d2 = (c[1] as u16 >> 4) | ((c[2] as u16) << 4);
-            if (d1 as u32) < Q {
-                a[n] = d1;
-                n += 1;
-            }
-            if (d2 as u32) < Q && n < N {
-                a[n] = d2;
-                n += 1;
-            }
-            if n == N {
-                break;
-            }
+        sample_ntt_block(&buf, a, &mut n);
+    }
+}
+
+/// Algorithm 7's loop body over one squeezed block: append the accepted
+/// coefficients to `a[*n..]`, stopping at `N`.
+fn sample_ntt_block(buf: &[u8], a: &mut Poly, n: &mut usize) {
+    for c in buf.chunks_exact(3) {
+        if *n == N {
+            break;
+        }
+        let d1 = c[0] as u16 | ((c[1] as u16 & 0x0f) << 8);
+        let d2 = (c[1] as u16 >> 4) | ((c[2] as u16) << 4);
+        if (d1 as u32) < Q {
+            a[*n] = d1;
+            *n += 1;
+        }
+        if (d2 as u32) < Q && *n < N {
+            a[*n] = d2;
+            *n += 1;
         }
     }
+}
+
+/// [`sample_ntt`] for four index pairs at once, through the lock-step
+/// SHAKE128 of [`crate::sha3x4`]: `out[e] = SampleNTT(ρ ‖ idx[e])`.
+/// The streams are read a block at a time until all four are full.
+fn sample_ntt_x4(rho: &[u8], idx: [(u8, u8); 4], out: &mut [Poly]) {
+    let mut seeds = [[0u8; 34]; 4];
+    for (s, (b0, b1)) in seeds.iter_mut().zip(idx) {
+        s[..32].copy_from_slice(rho);
+        s[32] = b0;
+        s[33] = b1;
+    }
+    let mut xof = Shake128x4::new([&seeds[0][..], &seeds[1][..], &seeds[2][..], &seeds[3][..]]);
+    let mut buf = [[0u8; Shake128::RATE]; 4];
+    let mut n = [0usize; 4];
+    while n.iter().any(|&c| c < N) {
+        let [b0, b1, b2, b3] = &mut buf;
+        xof.squeeze([&mut b0[..], &mut b1[..], &mut b2[..], &mut b3[..]]);
+        for ((b, a), c) in buf.iter().zip(out.iter_mut()).zip(n.iter_mut()) {
+            sample_ntt_block(b, a, c);
+        }
+    }
+}
+
+/// The matrix `Â` (`transpose = false`; entry `i·k + j` is
+/// `Â[i][j] = SampleNTT(ρ ‖ j ‖ i)`) or `Âᵀ` (`transpose = true`;
+/// entry `i·k + j` is `Â[j][i] = SampleNTT(ρ ‖ i ‖ j)`), four entries at
+/// a time. Public data: kept on the heap, not wiped.
+fn sample_matrix(rho: &[u8], k: usize, transpose: bool) -> Vec<Poly> {
+    let mut m = vec![[0u16; N]; k * k];
+    let idx = |e: usize| {
+        let (i, j) = ((e / k) as u8, (e % k) as u8);
+        if transpose {
+            (i, j)
+        } else {
+            (j, i)
+        }
+    };
+    let mut quads = m.chunks_exact_mut(4);
+    let mut e = 0;
+    for q in &mut quads {
+        sample_ntt_x4(rho, [idx(e), idx(e + 1), idx(e + 2), idx(e + 3)], q);
+        e += 4;
+    }
+    for a in quads.into_remainder() {
+        let (b0, b1) = idx(e);
+        sample_ntt(rho, b0, b1, a);
+        e += 1;
+    }
+    m
 }
 
 /// `PRF_η(s, b) = SHAKE256(s ‖ b, 8·64·η)` followed by Algorithm 8,
@@ -358,13 +415,12 @@ fn kpke_keygen(p: &Params, d: &[u8; 32], ek: &mut [u8], dk: &mut [u8]) {
     }
 
     // t̂ = Â∘ŝ + ê, row by row; Â[i][j] = SampleNTT(ρ ‖ j ‖ i).
-    let mut a = heap_poly();
+    let a = sample_matrix(&rho, k, false);
     for i in 0..k {
         let mut t = heap_poly();
         *t = e.0[i];
         for j in 0..k {
-            sample_ntt(&rho, j as u8, i as u8, &mut a);
-            ntt::basemul_acc(&mut t, &a, &s.0[j]);
+            ntt::basemul_acc(&mut t, &a[i * k + j], &s.0[j]);
         }
         encode12(&t, &mut ek[384 * i..384 * (i + 1)]);
         encode12(&s.0[i], &mut dk[384 * i..384 * (i + 1)]);
@@ -396,14 +452,13 @@ fn kpke_encrypt(p: &Params, ek: &[u8], m: &[u8; 32], r: &[u8; 32], c: &mut [u8])
         ntt::ntt(yi);
     }
 
-    let mut a = heap_poly();
+    let a = sample_matrix(rho, k, true);
     let du_bytes = 32 * p.du as usize;
     // u = NTT⁻¹(Âᵀ∘ŷ) + e₁; (Âᵀ)[i][j] = Â[j][i] = SampleNTT(ρ ‖ i ‖ j).
     for i in 0..k {
         let mut u = heap_poly();
         for j in 0..k {
-            sample_ntt(rho, i as u8, j as u8, &mut a);
-            ntt::basemul_acc(&mut u, &a, &y.0[j]);
+            ntt::basemul_acc(&mut u, &a[i * k + j], &y.0[j]);
         }
         ntt::invntt(&mut u);
         ntt::poly_add(&mut u, &e1.0[i]);

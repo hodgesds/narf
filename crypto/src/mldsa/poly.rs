@@ -241,7 +241,7 @@ static ACCEL: core::sync::atomic::AtomicPtr<NttOps> =
 /// Install (or with `None`, remove) a vector back end. The caller must
 /// have checked it against the portable functions; the architecture
 /// back end does this once when it registers.
-#[allow(dead_code)] // Installed by a future AVX2 / NEON back end.
+#[cfg_attr(not(any(test, feature = "kernel")), allow(dead_code))] // crate::arch::pq installs it.
 pub(crate) fn set_accel(ops: Option<&'static NttOps>) {
     let p = ops.map_or(core::ptr::null_mut(), |o| o as *const NttOps as *mut NttOps);
     ACCEL.store(p, core::sync::atomic::Ordering::Release);

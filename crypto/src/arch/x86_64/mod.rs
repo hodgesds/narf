@@ -20,6 +20,13 @@
 //! Nothing here exists where no section can be entered (a loadable
 //! module build): the library callers then keep their portable code.
 
+#[cfg(any(test, feature = "kernel"))]
+pub(crate) mod keccak4;
+#[cfg(any(test, feature = "kernel"))]
+pub(crate) mod mldsa_avx2;
+#[cfg(any(test, feature = "kernel"))]
+pub(crate) mod mlkem_avx2;
+
 #[cfg(feature = "kernel")]
 use alloc::string::String;
 #[cfg(feature = "kernel")]

@@ -265,12 +265,20 @@ fn h64(parts: &[&[u8]]) -> [u8; 64] {
     out
 }
 
-/// Row `i` of `Â · v` (with `Â` generated on the fly from `ρ`), times
-/// `2^-32`, reduced into `(−q, q)`.
-fn row_times(out: &mut Poly, rho: &[u8; 32], i: usize, v: &[Poly], a: &mut Poly, tmp: &mut Poly) {
+/// Row `i` of `Â · v` (with row `i` of `Â` generated on the fly from
+/// `ρ` into `row`, one entry per entry of `v`), times `2^-32`, reduced
+/// into `(−q, q)`.
+fn row_times(
+    out: &mut Poly,
+    rho: &[u8; 32],
+    i: usize,
+    v: &[Poly],
+    row: &mut [Poly],
+    tmp: &mut Poly,
+) {
     *out = Poly::ZERO;
-    for (j, vj) in v.iter().enumerate() {
-        sample::rej_ntt_poly(a, rho, j as u8, i as u8);
+    sample::rej_ntt_polys(&mut row[..v.len()], rho, |j| (j as u8, i as u8));
+    for (a, vj) in row.iter().zip(v.iter()) {
         poly::pointwise_montgomery(tmp, a, vj);
         poly::add_assign(out, tmp);
     }
@@ -290,10 +298,10 @@ fn ntt_vec(v: &[Poly]) -> PolyVec {
 fn compute_t(par: &Params, rho: &[u8; 32], s1: &[Poly], s2: &[Poly]) -> PolyVec {
     let s1_hat = ntt_vec(s1);
     let mut t = PolyVec::zero(par.k);
-    let mut scratch = PolyVec::zero(2);
-    let (a, tmp) = scratch.split_at_mut(1);
+    let mut scratch = PolyVec::zero(s1.len() + 1);
+    let (row, tmp) = scratch.split_at_mut(s1.len());
     for (i, ti) in t.iter_mut().enumerate() {
-        row_times(ti, rho, i, &s1_hat, &mut a[0], &mut tmp[0]);
+        row_times(ti, rho, i, &s1_hat, row, &mut tmp[0]);
         poly::invntt_tomont(ti);
         poly::add_assign(ti, &s2[i]);
         poly::freeze_poly(ti);
@@ -333,12 +341,8 @@ fn keygen_internal(par: &Params, xi: &[u8; 32]) -> (PrivateKey, Vec<u8>) {
     // Algorithm 33, ExpandS.
     let mut s1 = PolyVec::zero(par.l);
     let mut s2 = PolyVec::zero(par.k);
-    for (r, p) in s1.iter_mut().enumerate() {
-        sample::rej_bounded_poly(p, &rho_prime, r as u16, par.eta);
-    }
-    for (r, p) in s2.iter_mut().enumerate() {
-        sample::rej_bounded_poly(p, &rho_prime, (par.l + r) as u16, par.eta);
-    }
+    sample::rej_bounded_polys(&mut s1, &rho_prime, 0, par.eta);
+    sample::rej_bounded_polys(&mut s2, &rho_prime, par.l as u16, par.eta);
     let mut t1 = compute_t(par, &rho, &s1, &s2);
     let t0 = split_t(&mut t1, par.k);
     let mut pk = vec![0u8; par.pk_len()];
@@ -398,11 +402,7 @@ fn sign_mu_internal(par: &Params, sk: &PrivateKey, mu: &[u8; 64], rnd: &[u8; 32]
     let t0_hat = ntt_vec(&sk.t0);
     // Algorithm 32, ExpandA: Â[r][s] = RejNTTPoly(ρ ‖ s ‖ r).
     let mut a_hat = PolyVec::zero(k * l);
-    for r in 0..k {
-        for s in 0..l {
-            sample::rej_ntt_poly(&mut a_hat[r * l + s], &sk.rho, s as u8, r as u8);
-        }
-    }
+    sample::rej_ntt_polys(&mut a_hat, &sk.rho, |e| ((e % l) as u8, (e / l) as u8));
     let rho2 = Zeroizing::new(h64(&[&sk.key, rnd, mu]));
 
     let mut y = PolyVec::zero(l);
@@ -423,8 +423,8 @@ fn sign_mu_internal(par: &Params, sk: &PrivateKey, mu: &[u8; 64], rnd: &[u8; 32]
     let mut kappa: u16 = 0;
     loop {
         // Algorithm 34, ExpandMask; ŷ goes into `z` for now.
-        for (r, (yr, zr)) in y.iter_mut().zip(z.iter_mut()).enumerate() {
-            sample::expand_mask_poly(yr, &rho2, kappa.wrapping_add(r as u16), par.gamma1, z_bits);
+        sample::expand_mask_polys(&mut y, &rho2, kappa, par.gamma1, z_bits);
+        for (yr, zr) in y.iter().zip(z.iter_mut()) {
             *zr = yr.clone();
             poly::ntt(zr);
         }
@@ -535,8 +535,8 @@ fn verify_mu_internal(par: &Params, pk: &[u8], mu: &[u8; 64], sig: &[u8]) -> Res
     {
         return Err(Error::MalformedSignature);
     }
-    let mut scratch = PolyVec::zero(4);
-    let [c, acc, a, tmp] = &mut scratch[..] else {
+    let mut scratch = PolyVec::zero(3 + l);
+    let [c, acc, tmp, row @ ..] = &mut scratch[..] else {
         unreachable!()
     };
     sample::sample_in_ball(c, ctilde, par.tau);
@@ -550,7 +550,7 @@ fn verify_mu_internal(par: &Params, pk: &[u8], mu: &[u8; 64], sig: &[u8]) -> Res
     let mut packed = [0u8; 32 * 6];
     let w1_len = 32 * par.w1_bits() as usize;
     for i in 0..k {
-        row_times(acc, &rho, i, &z, a, tmp);
+        row_times(acc, &rho, i, &z, row, tmp);
         for x in t1[i].c.iter_mut() {
             *x <<= D;
         }

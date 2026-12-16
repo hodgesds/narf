@@ -100,7 +100,6 @@ const PROBED: u32 = 1 << 31;
 
 /// Test hook: force the portable paths even where the CPU has the
 /// extensions, so both paths can be compared on one machine.
-#[cfg(target_arch = "x86_64")]
 static FORCE_PORTABLE: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
 
 /// What this CPU offers, probed once. All false where no section can be
@@ -111,7 +110,7 @@ pub(crate) fn caps() -> Caps {
     }
     #[cfg(target_arch = "x86_64")]
     {
-        if FORCE_PORTABLE.load(Ordering::Relaxed) {
+        if portable_forced() {
             return Caps::default();
         }
         let mut bits = CAPS.load(Ordering::Relaxed);
@@ -221,13 +220,16 @@ pub(crate) const fn available() -> bool {
 }
 
 /// Test hook: while set, [`caps`] reports nothing, so every caller takes
-/// its portable path.
+/// its portable path. The aarch64 NEON paths, which need no section,
+/// consult [`portable_forced`] instead.
 #[doc(hidden)]
 pub fn force_portable_for_test(on: bool) {
-    #[cfg(target_arch = "x86_64")]
-    FORCE_PORTABLE.store(on, Ordering::Relaxed);
-    #[cfg(not(target_arch = "x86_64"))]
-    let _ = on;
+    FORCE_PORTABLE.store(on, core::sync::atomic::Ordering::Relaxed);
+}
+
+/// Whether [`force_portable_for_test`] is in effect.
+pub(crate) fn portable_forced() -> bool {
+    FORCE_PORTABLE.load(core::sync::atomic::Ordering::Relaxed)
 }
 
 /// Sixteen saved XMM registers. 16-byte aligned for `movdqa`.

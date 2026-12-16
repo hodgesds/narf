@@ -142,6 +142,9 @@ pub fn poly_rsub(f: &mut Poly, g: &Poly) {
 
 /// Algorithm 9, `NTT(f)`: `R_q → T_q`, in place.
 pub fn ntt(f: &mut Poly) {
+    if crate::arch::pq::mlkem_ntt(f) {
+        return;
+    }
     let mut i = 1;
     let mut len = 128;
     while len >= 2 {
@@ -162,6 +165,9 @@ pub fn ntt(f: &mut Poly) {
 
 /// Algorithm 10, `NTT⁻¹(f̂)`: `T_q → R_q`, in place.
 pub fn invntt(f: &mut Poly) {
+    if crate::arch::pq::mlkem_invntt(f) {
+        return;
+    }
     let mut i = 127;
     let mut len = 2;
     while len <= 128 {
@@ -187,6 +193,9 @@ pub fn invntt(f: &mut Poly) {
 /// Algorithm 12 (`BaseCaseMultiply`) inlined, accumulated into `acc`
 /// (every caller sums products over a vector).
 pub fn basemul_acc(acc: &mut Poly, f: &Poly, g: &Poly) {
+    if crate::arch::pq::mlkem_basemul_acc(acc, f, g) {
+        return;
+    }
     for i in 0..128 {
         let (a0, a1) = (f[2 * i] as u32, f[2 * i + 1] as u32);
         let (b0, b1) = (g[2 * i] as u32, g[2 * i + 1] as u32);
