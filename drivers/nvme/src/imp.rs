@@ -699,6 +699,19 @@ pub struct Controller {
     vs: u32,
     /// Flush commands completed (see [`Controller::flush_nsid`]).
     flushes_completed: u64,
+    /// APST exit-latency budget, microseconds (Linux
+    /// `nvme_ctrl.ps_max_latency_us`, sysfs `ps_max_latency_us`;
+    /// 0 disables APST). Survives reset/resume re-bring-up, as
+    /// Linux's per-controller field does.
+    ps_max_latency_us: u64,
+    /// Identify Controller APSTA bit 0, from the last bring-up.
+    apst_supported: bool,
+    /// Power State Descriptors from the last bring-up's Identify
+    /// Controller page, retained so a `ps_max_latency_us` sysfs
+    /// write can rebuild the APST table without re-identifying.
+    apst_psd: [Option<apst::PowerStateDesc>; apst::MAX_POWER_STATES],
+    /// Whether the last APST Set Features left APSTE set.
+    apst_enabled: bool,
 }
 
 impl Drop for Controller {
@@ -1231,6 +1244,10 @@ impl Controller {
             primary_nsid: DEFAULT_NSID,
             vs: 0,
             flushes_completed: 0,
+            ps_max_latency_us: apst::DEFAULT_PS_MAX_LATENCY_US,
+            apst_supported: false,
+            apst_psd: [None; apst::MAX_POWER_STATES],
+            apst_enabled: false,
         }
     }
 
@@ -1874,6 +1891,7 @@ impl Controller {
         ready_ms: u64,
     ) -> Result<(), NvmeError> {
         let bar0 = self.bar0_region.as_ref().ok_or(NvmeError::NotReady)?;
+        let bar_phys = bar0.phys.raw();
         // ── 6. Wait for CSTS.RDY = 1 ──────────────────────────────
         wait_csts(bar0, ready_ms, |s| (s & CSTS_RDY) != 0)?;
 
@@ -1954,6 +1972,18 @@ impl Controller {
         }
         // SAFETY: id_buf is a live, identity-mapped DMA page.
         let id = unsafe { parse_identify(&id_buf) };
+        // APST inputs (APSTA + PSD array) are not in the parsed
+        // subset; retain them for `configure_apst` (step 9a and
+        // later `ps_max_latency_us` sysfs writes).
+        let id_page = identify_page_bytes(&id_buf);
+        let apst_supported = id_page
+            .get(apst::APSTA_OFFSET)
+            .is_some_and(|b| b & apst::APSTA_SUPPORTED != 0);
+        let apst_psd = if apst_supported {
+            apst::parse_psd(&id_page, id_page.get(263).copied().unwrap_or(0))
+        } else {
+            [None; apst::MAX_POWER_STATES]
+        };
         drop(id_buf);
 
         // ── 8. Namespace scan (Linux `nvme_scan_work`) ────────────
@@ -1994,6 +2024,9 @@ impl Controller {
         }
         self.namespaces = namespaces;
         self.dsm_page = Some(dsm_page);
+        self.apst_supported = apst_supported;
+        self.apst_psd = apst_psd;
+        self.apst_enabled = false;
         self.io_path_dirty = true;
 
         // ── 9. Async Event Configuration + AERs (#928) ────────────
@@ -2014,6 +2047,36 @@ impl Controller {
         let _ = self
             .set_features_async_event_config(admin::AEC_SMART_HEALTH | admin::AEC_NS_ATTR_CHANGED);
         let _ = self.post_aer_commands(aer_post_count(device.id.vendor, device.id.device, id.aerl));
+
+        // ── 9a. APST (Linux `nvme_configure_apst`, #3752) ─────────
+        // Program the autonomous power-state table under the
+        // current `ps_max_latency_us` budget (Linux default
+        // 25000 us; a sysfs write reconfigures). Best-effort like
+        // AEC above: Linux logs and continues when the Set
+        // Features fails, and a controller without APSTA is sent
+        // nothing at all. Idle power is not worth failing
+        // bring-up over.
+        if self.apst_supported {
+            use core::fmt::Write as _;
+            match self.configure_apst(self.ps_max_latency_us) {
+                Ok(enabled) => {
+                    let _ = writeln!(
+                        narf_console::Writer,
+                        "nvme: bar {:#x}: APST {} (ps_max_latency_us={})",
+                        bar_phys,
+                        if enabled { "enabled" } else { "disabled" },
+                        self.ps_max_latency_us
+                    );
+                }
+                Err(e) => {
+                    let _ = writeln!(
+                        narf_console::Writer,
+                        "nvme: bar {:#x}: WARNING: APST configure failed ({e:?}); continuing without it",
+                        bar_phys
+                    );
+                }
+            }
+        }
         self.dead = false;
         Ok(())
     }
@@ -3049,6 +3112,72 @@ impl Controller {
         // SAFETY: same.
         let cqe = unsafe { admin.submit(bar0, sqe)? };
         Ok(cqe.cmd_specific)
+    }
+
+    /// Current APST exit-latency budget (Linux
+    /// `ps_max_latency_us` sysfs show).
+    pub fn ps_max_latency_us(&self) -> u64 {
+        self.ps_max_latency_us
+    }
+
+    /// Whether APST is currently enabled on the controller.
+    pub fn apst_enabled(&self) -> bool {
+        self.apst_enabled
+    }
+
+    /// Linux `nvme_configure_apst`: rebuild the APST table from
+    /// the retained PSDs under `ps_max_latency_us` and program it
+    /// with Set Features FID 0x0C, returning whether APSTE ended
+    /// set. A controller without APSTA is sent nothing (Linux
+    /// returns early) and the budget is still recorded, so the
+    /// sysfs show/store pair behaves the same either way. A
+    /// supported controller is always sent the command — budget
+    /// 0 or no qualifying state sends the zero table with APSTE
+    /// clear, which is how Linux turns a previously enabled APST
+    /// off. On a failed submit the table page is retained in
+    /// `in_flight_dma`: a timed-out command may still read it.
+    pub fn configure_apst(&mut self, ps_max_latency_us: u64) -> Result<bool, NvmeError> {
+        self.ps_max_latency_us = ps_max_latency_us;
+        if !self.apst_supported {
+            self.apst_enabled = false;
+            return Ok(false);
+        }
+        let (table, apste) = apst::build_apst_table(&self.apst_psd, ps_max_latency_us);
+        let wire = apst::encode_apst_table(&table);
+        let page =
+            alloc_coherent(4096, DomainId::DRIVER_0).map_err(|_| NvmeError::OutOfDmaMemory)?;
+        // SAFETY: `page` is a fresh 4 KiB coherent buffer no
+        // command targets yet; the 256-byte table fits it.
+        unsafe {
+            core::ptr::write_bytes(page.cpu_mut_ptr::<u8>(), 0, 4096);
+            core::ptr::copy_nonoverlapping(wire.as_ptr(), page.cpu_mut_ptr::<u8>(), wire.len());
+        }
+        compiler_fence(Ordering::Release);
+        let mut sqe = Sqe::zero();
+        sqe.cdw0 = AdminOpcode::SetFeatures as u32;
+        sqe.prp1 = page.dma_addr().raw();
+        sqe.cdw10 = apst::FID_AUTO_PST as u32;
+        sqe.cdw11 = u32::from(apste);
+        let outcome = {
+            let admin = self.admin.as_mut().ok_or(NvmeError::NotReady)?;
+            let bar0 = self.bar0_region.as_ref().ok_or(NvmeError::NotReady)?;
+            // SAFETY: admin queue and BAR0 are live (bring-up
+            // completed or is in its final step); `page` stays
+            // allocated across the submit and is retained on
+            // failure below.
+            unsafe { admin.submit(bar0, sqe) }
+        };
+        match outcome {
+            Ok(_) => {
+                drop(page);
+                self.apst_enabled = apste;
+                Ok(apste)
+            }
+            Err(e) => {
+                self.in_flight_dma.push(page);
+                Err(e)
+            }
+        }
     }
 
     // ── Admin: Identify Namespace List + enumeration ──────────────────
@@ -5949,6 +6078,8 @@ fn register_controller(instance: u32, device: narf_bus::BusDevice, cap: Cap<BusD
                     sqsize,
                     devt: (chardev::NVME_CHAR_MAJOR, instance & 0xff),
                     state: sysfs_state,
+                    ps_max_latency_us: sysfs_ps_max_latency_us,
+                    set_ps_max_latency_us: sysfs_set_ps_max_latency_us,
                 },
             );
         }
@@ -6040,6 +6171,31 @@ fn sysfs_state(instance: u32) -> &'static str {
         Some(slot) if slot.io_path().is_some() => "live",
         Some(_) => "dead",
     }
+}
+
+/// `ps_max_latency_us` sysfs show (Linux `ps_max_latency_us_show`):
+/// the controller's recorded budget, or the Linux default when the
+/// instance is gone or its gate never came free.
+fn sysfs_ps_max_latency_us(instance: u32) -> u64 {
+    with_controller_at(instance, |c| c.ps_max_latency_us())
+        .unwrap_or(apst::DEFAULT_PS_MAX_LATENCY_US)
+}
+
+/// `ps_max_latency_us` sysfs store (Linux
+/// `ps_max_latency_us_store`): record the budget and reconfigure
+/// APST under the request gate. `false` when the controller is
+/// gone, suspended/dead (its admin queue cannot take the Set
+/// Features; the budget is not recorded either, so a later read
+/// does not claim a value the device never got), or the command
+/// failed.
+fn sysfs_set_ps_max_latency_us(instance: u32, value: u64) -> bool {
+    let Some(mut ctrl) = controller_at(instance) else {
+        return false;
+    };
+    if ctrl.is_dead() || ctrl.is_suspended() {
+        return false;
+    }
+    ctrl.configure_apst(value).is_ok()
 }
 
 /// Recover installed controller `instance` after it was marked
