@@ -5458,19 +5458,19 @@ kernel_test_in!("arch/rar", smoke_rar_supported_path);
 #[cfg(target_arch = "aarch64")]
 fn smoke_smmuv3_caps_decode() -> TestResult {
     use crate::aarch64::smmuv3;
-    // S1P + S2P, TTF = 0b11 (4K + 16K + 64K), QUEUE share = 0b11
-    let idr0 = 0b11u32 | (0b11 << 10) | (0b11 << 12);
-    let idr1 = 0x10u32; // SIDSIZE = 16
-    let idr5 = 0x5u32; // OAS class = 5
+    // S1P + S2P, TTF = 0b10 (AArch64), COHACC.
+    let idr0 = 0b11u32 | (0b10 << 2) | (1 << 4);
+    let idr1 = 0x10u32 | (10 << 21); // SIDSIZE = 16, CMDQS = 10
+    let idr5 = 0x5u32 | (1 << 4) | (1 << 6); // OAS 48-bit, 4K + 64K granules
     let c = smmuv3::decode_caps(idr0, idr1, idr5);
-    if !c.s1p || !c.s2p {
-        return TestResult::Fail("S1P/S2P decode mismatch");
+    if !c.s1p || !c.s2p || !c.ttf_aarch64 || !c.cohacc {
+        return TestResult::Fail("IDR0 decode mismatch");
     }
-    if !c.ttf16 || !c.ttf64 {
-        return TestResult::Fail("TTF granule decode mismatch");
+    if !c.gran4k || c.gran16k || !c.gran64k {
+        return TestResult::Fail("IDR5 granule decode mismatch");
     }
-    if c.sid_width != 0x10 || c.oas != 5 || c.queue_base_share != 0b11 {
-        return TestResult::Fail("idr1/5/queue-share decode mismatch");
+    if c.sid_width != 0x10 || c.oas != 5 || c.cmdq_log2 != 10 {
+        return TestResult::Fail("idr1/5 decode mismatch");
     }
     TestResult::Pass
 }
