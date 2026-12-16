@@ -1135,6 +1135,12 @@ pub struct SocketFile {
     /// `connect(2)` resolves its peer once; subsequent `send(2)` calls do not
     /// re-resolve it in whichever namespace happens to own a passed fd.
     connected_unix_path: IrqSafeSpinLock<Option<UnixPathKey>>,
+    /// Name of the connected AF_UNIX stream/seqpacket peer, captured at
+    /// connect() (the listener's address on the client end, the client's
+    /// bound address — if any — on the accepted end). `getpeername` and
+    /// accept()'s address report it; `None` is an unnamed peer (socketpair,
+    /// or a client that never bound), reported as family-only.
+    peer_unix_addr: IrqSafeSpinLock<Option<UnixAddr>>,
     #[cfg(feature = "container")]
     net_namespace: IrqSafeSpinLock<Option<Arc<crate::namespaces::NetNamespace>>>,
     /// Credentials of the process that owns this socket end. Stamped by
@@ -2259,6 +2265,7 @@ impl SocketFile {
             icmp_echo: IrqSafeSpinLock::new(IcmpEchoState::default()),
             bound_unix_path: IrqSafeSpinLock::new(None),
             connected_unix_path: IrqSafeSpinLock::new(None),
+            peer_unix_addr: IrqSafeSpinLock::new(None),
             #[cfg(feature = "container")]
             net_namespace: IrqSafeSpinLock::new(None),
             local_cred: IrqSafeSpinLock::new(Ucred::default()),
@@ -3720,11 +3727,16 @@ impl SocketFile {
             }),
             // Linux reports a connected unnamed AF_UNIX peer (including
             // socketpair endpoints) as a minimal sockaddr_un containing only
-            // sa_family.  The crossed-ring state does not currently retain a
-            // named peer address, but it still proves that a peer exists.
+            // sa_family; a named peer (the listener a client connected to,
+            // or a bound client on the accepted end) reports its address.
             SocketState::UnixConnected { .. } => Some(SockAddr {
                 family: AF_UNIX,
-                body: alloc::vec::Vec::new(),
+                body: self
+                    .peer_unix_addr
+                    .lock()
+                    .as_ref()
+                    .map(|a| a.to_body())
+                    .unwrap_or_default(),
             }),
             SocketState::Inet6Connected {
                 peer_addr,
@@ -10062,7 +10074,7 @@ impl SocketFile {
                 // Autobind (`Unnamed`) mints a fresh abstract name; a leading
                 // NUL selects the abstract namespace; otherwise it's a path.
                 let uaddr = match UnixAddr::parse(&addr.body) {
-                    Some(UnixAddr::Unnamed) => UnixAddr::Abstract(autobind_name(true)),
+                    Some(UnixAddr::Unnamed) => UnixAddr::Abstract(autobind_name()),
                     Some(a) => a,
                     None => return SocketOpResult::Err(SockError::InvalidArg),
                 };
@@ -10075,31 +10087,45 @@ impl SocketFile {
                 if !matches!(&*state, SocketState::Fresh) {
                     return SocketOpResult::Err(SockError::InvalidArg);
                 }
-                // Address-in-use check up front against the right registry.
-                let in_use = match (&uaddr, &key) {
-                    (UnixAddr::Path(_), Some(key)) => LISTENERS
-                        .lock()
-                        .as_ref()
-                        .is_some_and(|m| m.contains_key(key)),
-                    (UnixAddr::Abstract(n), _) => ABSTRACT_STREAM
-                        .lock()
-                        .as_ref()
-                        .is_some_and(|m| m.contains_key(&(self.net_ns_id(), n.clone()))),
-                    _ => false,
-                };
-                if in_use {
-                    return SocketOpResult::Err(SockError::AddrInUse);
-                }
-                // Abstract binds are complete at bind() (no separate listen
-                // insert needed): register the socket now. Pathname binds keep
-                // the historical bind-records-path / listen-inserts sequence.
-                if let UnixAddr::Abstract(n) = &uaddr {
-                    let mut reg = ABSTRACT_STREAM.lock();
-                    reg.get_or_insert_with(BTreeMap::new)
-                        .insert((self.net_ns_id(), n.clone()), self.clone());
-                }
-                if key.is_some() {
-                    *self.bound_unix_path.lock() = key;
+                // Linux has ONE unix table: a name in use is EADDRINUSE
+                // whatever type holds it, so each bind checks the other
+                // type's registry too. The check and (for abstract) the
+                // insert run under both registry locks — dropping the lock
+                // between them let two binds of one name both pass, the
+                // second overwriting the first's registration. Lock order
+                // is ABSTRACT_STREAM -> ABSTRACT_DGRAM and LISTENERS ->
+                // UNIX_DGRAM_BOUND everywhere both are taken.
+                match (&uaddr, &key) {
+                    (UnixAddr::Abstract(n), _) => {
+                        let name = (self.net_ns_id(), n.clone());
+                        let mut stream_reg = ABSTRACT_STREAM.lock();
+                        let dgram_reg = ABSTRACT_DGRAM.lock();
+                        let in_use = stream_reg.as_ref().is_some_and(|m| m.contains_key(&name))
+                            || dgram_reg.as_ref().is_some_and(|m| m.contains_key(&name));
+                        if in_use {
+                            return SocketOpResult::Err(SockError::AddrInUse);
+                        }
+                        // Abstract binds are complete at bind() (no separate
+                        // listen insert needed): register the socket now.
+                        stream_reg
+                            .get_or_insert_with(BTreeMap::new)
+                            .insert(name, self.clone());
+                    }
+                    (UnixAddr::Path(_), Some(key)) => {
+                        // Pathname binds keep the historical
+                        // bind-records-path / listen-inserts sequence; the
+                        // filesystem node created by the syscall layer is
+                        // what excludes a second pathname binder.
+                        let listeners = LISTENERS.lock();
+                        let dgram_bound = UNIX_DGRAM_BOUND.lock();
+                        let in_use = listeners.as_ref().is_some_and(|m| m.contains_key(key))
+                            || dgram_bound.as_ref().is_some_and(|m| m.contains_key(key));
+                        if in_use {
+                            return SocketOpResult::Err(SockError::AddrInUse);
+                        }
+                        *self.bound_unix_path.lock() = Some(key.clone());
+                    }
+                    _ => return SocketOpResult::Err(SockError::InvalidArg),
                 }
                 *state = SocketState::UnixBound { addr: uaddr };
                 SocketOpResult::Ok(0)
@@ -10343,6 +10369,10 @@ impl SocketFile {
                 server_end.set_local_groups(listener_groups.clone());
                 server_end.set_peer_cred(client_cred);
                 server_end.set_peer_groups(client_groups);
+                // The accepted end's peer name is the client's bound address
+                // (unnamed when it never bound); the client's peer name is
+                // the listener address it connected to, set at commit below.
+                *server_end.peer_unix_addr.lock() = local_addr.clone();
                 {
                     let mut lst = listener.state.lock();
                     if let SocketState::UnixListener { pending, addr } = &mut *lst {
@@ -10436,6 +10466,7 @@ impl SocketFile {
                 self.set_passcred(self.passcred());
                 self.set_peer_cred(listener_cred);
                 self.set_peer_groups(listener_groups);
+                *self.peer_unix_addr.lock() = Some(uaddr.clone());
                 SocketOpResult::Ok(0)
             }
             // `unix_stream_sendmsg`: a destination address on a stream socket
@@ -10463,6 +10494,11 @@ impl SocketFile {
             SocketOp::Recv { buf, flags }
                 if self.kind == SOCK_SEQPACKET || self.kind == SOCK_DGRAM =>
             {
+                // `unix_dgram_recvmsg` (seqpacket shares it): MSG_OOB is
+                // -EOPNOTSUPP without CONFIG_AF_UNIX_OOB, before any dequeue.
+                if flags & MSG_OOB != 0 {
+                    return SocketOpResult::Err(SockError::NotSupported);
+                }
                 let state = self.state.lock();
                 let rx = match &*state {
                     SocketState::UnixConnected { rx, .. } => rx.clone(),
@@ -11446,7 +11482,7 @@ impl SocketFile {
             return;
         }
         loop {
-            let name = autobind_name(false);
+            let name = autobind_name();
             // Keep the same state -> registry lock order as bind(2). Holding
             // state across the registry insertion also makes a concurrent
             // explicit bind and this implicit bind mutually exclusive.
@@ -11457,14 +11493,23 @@ impl SocketFile {
             ) {
                 return;
             }
+            // ABSTRACT_STREAM -> ABSTRACT_DGRAM, as in bind(2): an explicit
+            // stream bind may have taken this autobind name since it was
+            // minted, and the name is one namespace across types.
+            let stream_registry = ABSTRACT_STREAM.lock();
             let mut registry = ABSTRACT_DGRAM.lock();
-            let map = registry.get_or_insert_with(BTreeMap::new);
             let key = (self.net_ns_id(), name.clone());
-            if map.contains_key(&key) {
+            let taken = stream_registry
+                .as_ref()
+                .is_some_and(|m| m.contains_key(&key))
+                || registry.as_ref().is_some_and(|m| m.contains_key(&key));
+            if taken {
                 drop(registry);
+                drop(stream_registry);
                 drop(state);
                 continue;
             }
+            let map = registry.get_or_insert_with(BTreeMap::new);
             let installed = match &mut *state {
                 SocketState::Fresh => {
                     *state = SocketState::UnixDgram {
@@ -11518,7 +11563,7 @@ impl SocketFile {
                     return SocketOpResult::Err(SockError::InvalidArg);
                 }
                 let uaddr = match UnixAddr::parse(&addr.body) {
-                    Some(UnixAddr::Unnamed) => UnixAddr::Abstract(autobind_name(false)),
+                    Some(UnixAddr::Unnamed) => UnixAddr::Abstract(autobind_name()),
                     Some(a) => a,
                     None => return SocketOpResult::Err(SockError::InvalidArg),
                 };
@@ -11531,24 +11576,36 @@ impl SocketFile {
                 if !matches!(&*state, SocketState::Fresh) {
                     return SocketOpResult::Err(SockError::InvalidArg);
                 }
+                // One unix table in Linux: check the stream registry as
+                // well as the datagram one, under both locks (order
+                // LISTENERS -> UNIX_DGRAM_BOUND, ABSTRACT_STREAM ->
+                // ABSTRACT_DGRAM, as in the stream bind).
                 match (&uaddr, key) {
                     (UnixAddr::Path(_), Some(key)) => {
+                        let listeners = LISTENERS.lock();
                         let mut bound = UNIX_DGRAM_BOUND.lock();
-                        let map = bound.get_or_insert_with(BTreeMap::new);
-                        if map.contains_key(&key) {
+                        let in_use = listeners.as_ref().is_some_and(|m| m.contains_key(&key))
+                            || bound.as_ref().is_some_and(|m| m.contains_key(&key));
+                        if in_use {
                             return SocketOpResult::Err(SockError::AddrInUse);
                         }
                         *self.bound_unix_path.lock() = Some(key.clone());
-                        map.insert(key, self.clone());
+                        bound
+                            .get_or_insert_with(BTreeMap::new)
+                            .insert(key, self.clone());
                     }
                     (UnixAddr::Abstract(n), _) => {
+                        let stream_reg = ABSTRACT_STREAM.lock();
                         let mut bound = ABSTRACT_DGRAM.lock();
-                        let map = bound.get_or_insert_with(BTreeMap::new);
                         let key = (self.net_ns_id(), n.clone());
-                        if map.contains_key(&key) {
+                        let in_use = stream_reg.as_ref().is_some_and(|m| m.contains_key(&key))
+                            || bound.as_ref().is_some_and(|m| m.contains_key(&key));
+                        if in_use {
                             return SocketOpResult::Err(SockError::AddrInUse);
                         }
-                        map.insert(key, self.clone());
+                        bound
+                            .get_or_insert_with(BTreeMap::new)
+                            .insert(key, self.clone());
                     }
                     _ => return SocketOpResult::Err(SockError::InvalidArg),
                 }
@@ -11774,6 +11831,11 @@ impl SocketFile {
                 SocketOpResult::Ok(buf.len() as u64)
             }
             SocketOp::Recv { buf, flags } => {
+                // `unix_dgram_recvmsg`: MSG_OOB is -EOPNOTSUPP without
+                // CONFIG_AF_UNIX_OOB, before any dequeue.
+                if flags & MSG_OOB != 0 {
+                    return SocketOpResult::Err(SockError::NotSupported);
+                }
                 // MSG_PEEK must LOOK without consuming: Linux's
                 // `unix_dgram_recvmsg` takes a reference to the skb and leaves
                 // it queued. Ignoring the flag and popping destroys the very
@@ -11829,15 +11891,18 @@ impl SocketFile {
                         }
                     }
                     if peek {
-                        // Per-message credentials are still reported for a
-                        // peek, but the SCM_RIGHTS batch stays attached to the
-                        // queued datagram: taking it here would hand the fds
-                        // to the peek and leave the real receive with none.
+                        // Linux `unix_peek_fds`: a peek DUPLICATES the queued
+                        // SCM_RIGHTS references — each peek installs its own
+                        // descriptors and the real receive still gets the
+                        // original batch. (The stream/seqpacket ring peeks
+                        // already clone theirs.) Omitting them here made a
+                        // peeking receiver silently lose the descriptors
+                        // Linux would have handed it.
                         self.dgram_recv_ancillary.lock().insert(
                             receiver,
                             DgramRecvAncillary {
                                 cred: sender_cred,
-                                fds: Vec::new(),
+                                fds: front.fds.clone(),
                             },
                         );
                     } else if let Some(pkt) = inbox.pop_front() {
@@ -12563,6 +12628,12 @@ impl SocketFile {
                 });
             }
         };
+        // `unix_stream_read_generic`: the state check above (-EINVAL)
+        // precedes MSG_OOB, which is -EOPNOTSUPP without CONFIG_AF_UNIX_OOB
+        // — it must not return (and consume) ordinary stream data.
+        if self.domain == AF_UNIX && flags & MSG_OOB != 0 {
+            return Err(SockError::NotSupported);
+        }
         // The ring is read, and a writer waiting for room woken, without this
         // socket's state lock: Linux `unix_write_space` runs from the skb
         // destructor, outside `unix_state_lock`.
@@ -14162,20 +14233,18 @@ static AUTOBIND_NEXT: AtomicU32 = AtomicU32::new(1);
 /// Mint a fresh, unused abstract name for an autobind (`bind` with
 /// `addrlen == sizeof(sa_family_t)`). Linux uses `[0-9a-f]{5}`; we do the
 /// same, retrying on the (vanishingly unlikely) collision.
-fn autobind_name(stream: bool) -> Vec<u8> {
+fn autobind_name() -> Vec<u8> {
     loop {
         let n = AUTOBIND_NEXT.fetch_add(1, Ordering::Relaxed);
         let name = alloc::format!("{:05x}", n & 0xf_ffff).into_bytes();
-        let taken = {
-            let reg = if stream {
-                ABSTRACT_STREAM.lock()
-            } else {
-                ABSTRACT_DGRAM.lock()
-            };
-            reg.as_ref()
-                .map(|m| m.keys().any(|(_, existing)| existing == &name))
-                .unwrap_or(false)
-        };
+        // One abstract namespace across socket types: a name either
+        // registry holds is taken.
+        let taken = [ABSTRACT_STREAM.lock(), ABSTRACT_DGRAM.lock()]
+            .iter()
+            .any(|reg| {
+                reg.as_ref()
+                    .is_some_and(|m| m.keys().any(|(_, existing)| existing == &name))
+            });
         if !taken {
             return name;
         }
@@ -14567,6 +14636,209 @@ fn smoke_unix_dgram_scm_rights_delivers_per_datagram() -> TestResult {
 kernel_test_in!(
     "userspace/socket",
     smoke_unix_dgram_scm_rights_delivers_per_datagram
+);
+
+/// Linux `unix_peek_fds`: recvmsg(MSG_PEEK) on a datagram carrying
+/// SCM_RIGHTS duplicates the references — every peek gets its own batch
+/// and the consuming receive still gets the original.
+fn smoke_unix_dgram_peek_duplicates_scm_rights() -> TestResult {
+    let receiver = SocketFile::new(AF_UNIX, SOCK_DGRAM);
+    let sender = SocketFile::new(AF_UNIX, SOCK_DGRAM);
+    let addr = SockAddr {
+        family: AF_UNIX,
+        body: b"\0narf-test-peek-fds".to_vec(),
+    };
+    if !matches!(
+        receiver.dispatch_op(SocketOp::Bind { addr: addr.clone() }),
+        SocketOpResult::Ok(0)
+    ) {
+        return TestResult::Fail("failed to bind peek-fds datagram receiver");
+    }
+    let passed: Arc<dyn FileOps> = SocketFile::new(AF_UNIX, SOCK_STREAM);
+    let right = ScmRightsFile {
+        ops: passed.clone(),
+        status_flags: 0,
+        description: None,
+    };
+    if sender
+        .unix_dgram_sendmsg(b"peek", 0, Some(addr), alloc::vec![right], None)
+        .is_err()
+    {
+        return TestResult::Fail("peek-fds datagram send failed");
+    }
+    for round in 0..3 {
+        let flags = if round < 2 { MSG_PEEK } else { 0 };
+        let mut payload = [0u8; 8];
+        match receiver.dispatch_op(SocketOp::Recv {
+            buf: &mut payload,
+            flags,
+        }) {
+            SocketOpResult::Received { n, .. } if &payload[..n] == b"peek" => {}
+            _ => return TestResult::Fail("peek-fds datagram payload was not delivered"),
+        }
+        let fds = receiver.unix_take_recv_fds();
+        if fds.len() != 1 || !Arc::ptr_eq(&fds[0].ops, &passed) {
+            return TestResult::Fail("peek did not duplicate the SCM_RIGHTS batch");
+        }
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "userspace/socket",
+    smoke_unix_dgram_peek_duplicates_scm_rights
+);
+
+/// Without CONFIG_AF_UNIX_OOB, recv(MSG_OOB) is -EOPNOTSUPP on every
+/// AF_UNIX type and must not consume the queued data.
+fn smoke_unix_recv_msg_oob_is_eopnotsupp() -> TestResult {
+    let (a, b) = SocketFile::unix_stream_pair();
+    if !matches!(
+        a.dispatch_op(SocketOp::Send {
+            buf: b"x",
+            flags: 0,
+            addr: None,
+        }),
+        SocketOpResult::Ok(1)
+    ) {
+        return TestResult::Fail("stream pair send failed");
+    }
+    let mut buf = [0u8; 4];
+    if !matches!(
+        b.dispatch_op(SocketOp::Recv {
+            buf: &mut buf,
+            flags: MSG_OOB,
+        }),
+        SocketOpResult::Err(SockError::NotSupported)
+    ) {
+        return TestResult::Fail("stream recv(MSG_OOB) was not EOPNOTSUPP");
+    }
+    match b.dispatch_op(SocketOp::Recv {
+        buf: &mut buf,
+        flags: 0,
+    }) {
+        SocketOpResult::Received { n: 1, .. } if buf[0] == b'x' => {}
+        _ => return TestResult::Fail("MSG_OOB recv consumed stream data"),
+    }
+    let (a, b) = SocketFile::unix_pair(SOCK_SEQPACKET);
+    if !matches!(
+        a.dispatch_op(SocketOp::Send {
+            buf: b"y",
+            flags: 0,
+            addr: None,
+        }),
+        SocketOpResult::Ok(1)
+    ) {
+        return TestResult::Fail("seqpacket pair send failed");
+    }
+    if !matches!(
+        b.dispatch_op(SocketOp::Recv {
+            buf: &mut buf,
+            flags: MSG_OOB,
+        }),
+        SocketOpResult::Err(SockError::NotSupported)
+    ) {
+        return TestResult::Fail("seqpacket recv(MSG_OOB) was not EOPNOTSUPP");
+    }
+    TestResult::Pass
+}
+kernel_test_in!("userspace/socket", smoke_unix_recv_msg_oob_is_eopnotsupp);
+
+/// A connected client's peer name is the listener address; the accepted
+/// end's peer name is the client's bound address.
+fn smoke_unix_peer_name_reports_bound_addresses() -> TestResult {
+    let listener = SocketFile::new(AF_UNIX, SOCK_STREAM);
+    let client = SocketFile::new(AF_UNIX, SOCK_STREAM);
+    let listen_addr = SockAddr {
+        family: AF_UNIX,
+        body: b"\0narf-test-peer-listener".to_vec(),
+    };
+    let client_addr = SockAddr {
+        family: AF_UNIX,
+        body: b"\0narf-test-peer-client".to_vec(),
+    };
+    if !matches!(
+        listener.dispatch_op(SocketOp::Bind {
+            addr: listen_addr.clone(),
+        }),
+        SocketOpResult::Ok(0)
+    ) || !matches!(
+        listener.dispatch_op(SocketOp::Listen { backlog: 4 }),
+        SocketOpResult::Ok(0)
+    ) || !matches!(
+        client.dispatch_op(SocketOp::Bind {
+            addr: client_addr.clone(),
+        }),
+        SocketOpResult::Ok(0)
+    ) || !matches!(
+        client.dispatch_op(SocketOp::Connect { addr: listen_addr }),
+        SocketOpResult::Ok(0)
+    ) {
+        return TestResult::Fail("peer-name bind/listen/connect failed");
+    }
+    if client.peer_addr().map(|a| a.body) != Some(b"\0narf-test-peer-listener".to_vec()) {
+        return TestResult::Fail("client getpeername did not report the listener address");
+    }
+    let accepted = match listener.dispatch_op(SocketOp::Accept) {
+        SocketOpResult::Accepted { socket, .. } => socket,
+        _ => return TestResult::Fail("accept failed"),
+    };
+    if accepted.peer_addr().map(|a| a.body) != Some(b"\0narf-test-peer-client".to_vec()) {
+        return TestResult::Fail("accepted getpeername did not report the client address");
+    }
+    if accepted.local_addr().map(|a| a.body) != Some(b"\0narf-test-peer-listener".to_vec()) {
+        return TestResult::Fail("accepted getsockname did not report the listener address");
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "userspace/socket",
+    smoke_unix_peer_name_reports_bound_addresses
+);
+
+/// One abstract namespace across types: a name bound by a stream socket
+/// refuses a datagram bind (and vice versa) with EADDRINUSE.
+fn smoke_unix_abstract_bind_collision_across_types() -> TestResult {
+    let stream = SocketFile::new(AF_UNIX, SOCK_STREAM);
+    let dgram = SocketFile::new(AF_UNIX, SOCK_DGRAM);
+    let addr = SockAddr {
+        family: AF_UNIX,
+        body: b"\0narf-test-cross-type-a".to_vec(),
+    };
+    if !matches!(
+        stream.dispatch_op(SocketOp::Bind { addr: addr.clone() }),
+        SocketOpResult::Ok(0)
+    ) {
+        return TestResult::Fail("stream abstract bind failed");
+    }
+    if !matches!(
+        dgram.dispatch_op(SocketOp::Bind { addr }),
+        SocketOpResult::Err(SockError::AddrInUse)
+    ) {
+        return TestResult::Fail("datagram bind of a stream abstract name was not EADDRINUSE");
+    }
+    let dgram = SocketFile::new(AF_UNIX, SOCK_DGRAM);
+    let stream = SocketFile::new(AF_UNIX, SOCK_STREAM);
+    let addr = SockAddr {
+        family: AF_UNIX,
+        body: b"\0narf-test-cross-type-b".to_vec(),
+    };
+    if !matches!(
+        dgram.dispatch_op(SocketOp::Bind { addr: addr.clone() }),
+        SocketOpResult::Ok(0)
+    ) {
+        return TestResult::Fail("datagram abstract bind failed");
+    }
+    if !matches!(
+        stream.dispatch_op(SocketOp::Bind { addr }),
+        SocketOpResult::Err(SockError::AddrInUse)
+    ) {
+        return TestResult::Fail("stream bind of a datagram abstract name was not EADDRINUSE");
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "userspace/socket",
+    smoke_unix_abstract_bind_collision_across_types
 );
 
 /// The socket ioctl recognises ONLY `SIOCINQ`; any other request is an
