@@ -12,10 +12,12 @@ impl<I: Io> Engine<I> {
         self.set(DLDO_CONFIG, 3 << 4, 2 << 4)?;
         self.wait(DLDO_STATUS, 4, 4).await?;
         self.set(POWER, 0x10, 0x10)?;
-        // jpeg_engine_5_0_0_dpg_clock_gating_mode: both dies support MGCG.
+        // jpeg_engine_5_0_0_dpg_clock_gating_mode: neither die's soc24
+        // cg_flags has AMD_CG_SUPPORT_JPEG_MGCG, so JPEG_CGC_CTRL is
+        // DYN_CLOCK_MODE 0, CLK_GATE_DLY_TIMER 1, CLK_OFF_DELAY 4 (0x82).
         // Final NO_OP is required by PSP's SRAM payload size check.
         let words = [
-            0x4161, 0x83, 0x4160, 0, 0x404a, config, 0x4141, 0x100, 0x29, 0,
+            0x4161, 0x82, 0x4160, 0, 0x404a, config, 0x4141, 0x100, 0x29, 0,
         ];
         self.access(|_, _| Ok(()))?;
         sram.load(true, &words).await.map_err(Error::Sram)?;
