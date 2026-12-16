@@ -5589,6 +5589,8 @@ pub unsafe extern "C" fn _start_rust(raw: RawBootInfo) -> ! {
             // completion timeout (cycles_to_ns is identity until calibration).
             // Failure is non-fatal — alloc_coherent + the IommuContext::map
             // fallback still hand out identity-equivalent addresses.
+            // aarch64 SMMUv3 discovery (DT) must register before init.
+            let _ = narf_bus::smmu_dt::discover();
             match narf_io::iommu::init() {
                 Ok(mode) => {
                     let caps = narf_io::iommu::caps();
