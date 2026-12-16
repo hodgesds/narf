@@ -24,7 +24,9 @@ pub mod affinity;
 pub mod bcm2835_intc;
 pub mod dispatch;
 pub mod gic_dt;
+pub mod group_cpus;
 pub mod irq_desc;
+pub mod irq_thread;
 pub mod its_core;
 pub mod its_fw;
 pub mod of_irq;
@@ -34,6 +36,7 @@ pub mod vector;
 pub mod wait;
 pub mod wake;
 
+mod affinity_tests;
 mod console_lines_tests;
 mod gic_dt_tests;
 mod gic_spi_tests;

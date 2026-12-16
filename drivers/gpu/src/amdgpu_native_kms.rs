@@ -286,6 +286,21 @@ pub fn present_planes(
         crate::amdgpu_dcn401_otg::MAX_OVERLAYS],
     ticket: Option<u64>,
 ) -> bool {
+    present_planes_as(display, primary, overlays, ticket, false)
+}
+/// [`present_planes`] for an async commit when `immediate` is set
+/// (amdgpu_dm_commit_planes' flip_immediate): the presenter flips the
+/// planes' addresses immediately where DC would (a fast, address-only
+/// update; see each presenter), else at VUPDATE as before. Phoenix
+/// publishes no async flips and never gets one.
+pub fn present_planes_as(
+    display: u8,
+    primary: Option<crate::amdgpu_navi48_platform::PlaneFrame>,
+    overlays: [Option<crate::amdgpu_navi48_platform::PlaneFrame>;
+        crate::amdgpu_dcn401_otg::MAX_OVERLAYS],
+    ticket: Option<u64>,
+    immediate: bool,
+) -> bool {
     if phoenix::registered() {
         return overlays.iter().all(Option::is_none)
             && primary.is_some_and(|f| phoenix::present(display, f, ticket));
@@ -299,9 +314,13 @@ pub fn present_planes(
             crate::drm::card::complete_flip_ticket(display, ticket);
             return false;
         }
-        crate::amdgpu_navi22_platform::present_planes(display, primary, overlay, ticket)
+        crate::amdgpu_navi22_platform::present_planes_as(
+            display, primary, overlay, ticket, immediate,
+        )
     } else {
-        crate::amdgpu_navi48_platform::present_planes(display, primary, overlays, ticket)
+        crate::amdgpu_navi48_platform::present_planes_as(
+            display, primary, overlays, ticket, immediate,
+        )
     }
 }
 /// The display the console runs on.

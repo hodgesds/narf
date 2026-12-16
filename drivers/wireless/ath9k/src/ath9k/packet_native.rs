@@ -918,10 +918,12 @@ impl Native {
         let Ok(vector) = narf_interrupts::vector::alloc() else {
             return false;
         };
+        // `pci_enable_msi` + `request_irq` with no affinity request: the
+        // interrupt core places the vector (Linux `ath_pci_probe` sets none).
         // SAFETY: this sole retained function owns its cfg space; delivery
         // is disabled again below before any chip interrupt is unmasked.
         let programmed =
-            self.invoke_cfg(|| unsafe { narf_bus::msi::program_msi(&mut config, 0, vector) });
+            self.invoke_cfg(|| unsafe { narf_bus::msi::activate_msi(&mut config, vector, None) });
         if !matches!(programmed, Ok(Ok(_))) {
             let _ = narf_interrupts::vector::free(vector);
             return false;

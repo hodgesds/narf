@@ -1,6 +1,9 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 // SPDX-FileCopyrightText: NARF contributors
 // Linux kernel credits: see LICENSES.md.
+//
+// Request-queue MSI-X placement follows Linux drivers/block/virtio_blk.c
+// (init_vq), at ~/git/linux ecd997b0189a.
 
 //! virtio-blk over modern virtio-PCI transport.
 //!
@@ -13,6 +16,7 @@ use core::sync::atomic::{compiler_fence, AtomicU64, Ordering};
 
 use narf_bus::{BusDevice, BusDeviceCap};
 use narf_capabilities::{Cap, Write};
+use narf_interrupts::group_cpus::IrqAffinity;
 use narf_io::{alloc_coherent, DmaBuffer};
 use narf_lib::id::DomainId;
 use narf_lib::sync::IrqSafeSpinLock;
@@ -385,10 +389,10 @@ impl VirtioBlkPci {
     }
 
     /// Switch the controller to MSI-X-driven completion. Walks the
-    /// MSI-X cap, allocates an IDT vector, programs MSI-X table
-    /// entry 0 to deliver to APIC 0, flips global enable, then
-    /// writes `queue_msix_vector = 0` so the device delivers MSI-X
-    /// vector 0 on used-ring activity.
+    /// MSI-X cap, allocates an IDT vector, activates MSI-X table
+    /// entry 0 with the request queue's managed affinity, flips global
+    /// enable, then writes `queue_msix_vector = 0` so the device
+    /// delivers MSI-X vector 0 on used-ring activity.
     ///
     /// After this call, completion is observed via
     /// `narf_interrupts::wait_for_irq(self.irq_vector.unwrap())`.
@@ -406,15 +410,16 @@ impl VirtioBlkPci {
         // 2. Alloc IDT vector + reserve table slot 0.
         let v = narf_interrupts::vector::alloc().map_err(|_| VirtioPciError::BarMapFailed)?;
         let _ = table.alloc_vector().ok_or(VirtioPciError::BarMapFailed)?;
-        // 3. Program slot 0 to fire on this CPU. SAFETY: x2APIC
-        //    online by the time any driver is brought up.
-        // Hardcoded `target_apic_id=0` here was wrong: with -smp >1
-        // sockets, the BSP's APIC ID may not be 0, and the MSI-X
-        // would route to a CPU that isn't running the driver.
-        // SAFETY: Valid MMIO bounds or trusted driver environment
-        let target_apic = unsafe { narf_interrupts::current_cpu_target_id() };
+        // 3. Activate slot 0 as Linux places the request queue's vector:
+        //    `init_vq` passes `struct irq_affinity desc = { 0, }` to
+        //    `virtio_find_vqs`, so the vector is managed, spread with the
+        //    config vector as the pre-vector (`vp_request_msix_vectors`).
+        //    This driver runs one request queue; the interrupt core picks
+        //    the CPU from its mask.
+        let masks = crate::pci::vp_vq_affinity(Some(IrqAffinity::default()), 1);
+        let desc = masks.as_ref().and_then(|m| m.first());
         // SAFETY: caller-authority, exclusive ownership.
-        let _ = unsafe { table.program_vector(0, target_apic, v) }
+        let _ = unsafe { table.activate_vector(0, v, desc) }
             .map_err(|_| VirtioPciError::BarMapFailed)?;
         // SAFETY: same.
         unsafe { table.enable() }.map_err(|_| VirtioPciError::BarMapFailed)?;

@@ -93,9 +93,10 @@ CPU masks handed to `apic::send_fixed_ipi` (reschedule, TLB shootdown,
 membarrier) and the panic-stop / stall NMIs name **logical** CPUs; each
 target is resolved to its APIC ID through `narf_acpi::apic_id_of_cpu`
 before the ICR write or the KVM `PV_SEND_IPI` bitmap (identity before the
-MADT is parsed). Drivers steer MSI/MSI-X at logical CPU `c` with
-`apic_id_of_cpu(c)`, at the running CPU with `current_cpu_target_id()`;
-`cpu_of_apic_id(apic)` is the inverse. There is no MADT-index lookup in
+MADT is parsed). Drivers do not steer device interrupts: the interrupt
+core chooses the logical CPU (`affinity::irq_startup`) and the MSI / MSI-X /
+IO-APIC chip writes `apic_id_of_cpu(c)` for it; `cpu_of_apic_id(apic)` is
+the inverse. There is no MADT-index lookup in
 this crate's interface: firmware order is not CPU order (the Ryzen 7600X
 MADT lists APIC IDs 0,2,4,..,1,3,..).
 
@@ -103,11 +104,11 @@ MADT lists APIC IDs 0,2,4,..,1,3,..).
 entry names an 8-bit destination (`MSI_MAX_APIC_ID = 255`). With
 x2APIC-mode interrupt remapping any APIC ID is reachable:
 `msi_max_apic_id()` is `u32::MAX` then, else 255;
-`msi_target_reachable(target)` (true off x86_64) is what drivers test
-instead of `target > 255`; `msi_target_apic_id(cpu)` /
-`current_cpu_target_id()` fall back to the boot CPU's APIC ID for a CPU a
-device interrupt cannot name, and `msi_reaches_cpu(cpu)` filters
-`irq_set_affinity`.
+`msi_target_reachable(target)` (true off x86_64) replaces `target > 255`
+checks; `msi_target_apic_id(cpu)` / `current_cpu_target_id()` fall back to
+the boot CPU's APIC ID for a CPU a device interrupt cannot name (chip
+helpers, not driver API), and `msi_reaches_cpu(cpu)` filters the online
+mask device-interrupt placement uses (`affinity::irq_online_mask`).
 
 **Interrupt remapping (`x86_64::remap`).** The vendor-neutral half; the
 VT-d and AMD-Vi chips live in `narf_io::irq_remap` (`io/` §3), which
@@ -299,7 +300,7 @@ pub const fn its::lpi_for_vector(v: u8) -> u32; // LPI_BASE + v
 #[cfg(target_arch = "aarch64")]
 pub unsafe fn its::create_device(device_id: u32, nvecs: u32) -> Result<its::DeviceInfo, its::ItsError>;
 #[cfg(target_arch = "aarch64")]
-pub unsafe fn its::map_event(device_id: u32, event: u32, lpi: u32, collection: u16) -> Result<(), its::ItsError>;
+pub unsafe fn its::map_event(device_id: u32, event: u32, lpi: u32, cpu: usize) -> Result<(), its::ItsError>;
 #[cfg(target_arch = "aarch64")]
 pub unsafe fn its::unmap_event(device_id: u32, event: u32) -> Result<(), its::ItsError>;
 #[cfg(target_arch = "aarch64")]
@@ -329,32 +330,93 @@ pub fn vector::alloc_block(n: u8) -> Result<u8, VectorError>;
 pub fn vector::alloc_block_aligned(n: u8, align: u8) -> Result<u8, VectorError>;
 pub fn vector::free(vector: u8) -> Result<(), VectorError>;
 
-/// Linux `irq_update_affinity_hint`: `desc->affinity_hint` per allocated
-/// vector, a `u64` CPU mask (CPU n = bit n). `NoVector` (-EINVAL) for a
-/// vector nobody allocated; `vector::free` drops the hint.
-pub fn affinity::irq_update_affinity_hint(vector: u8, mask: Option<u64>)
-    -> Result<(), affinity::AffinityError>;
-pub fn affinity::affinity_hint(vector: u8) -> Option<u64>;
+/// Interrupt placement (Linux kernel/irq/{manage,chip,matrix,cpuhotplug,
+/// irqdesc}.c, arch/x86/kernel/apic/vector.c, irq-gic-v3-its.c). Masks are
+/// narf_lib::cpumask::CpuMask. Drivers never choose a CPU: the bus calls
+/// irq_domain_alloc_desc (dev_to_node + optional managed affinity) and then
+/// irq_startup, whose chip closure writes the message for the CPU the core
+/// chose (irq_setup_affinity: IRQD_AFFINITY_SET mask with an online CPU,
+/// else irq_default_affinity; ∩ online; narrowed to the node; x86
+/// matrix_find_best_cpu with the assign_irq_vector_any_locked fallbacks /
+/// ITS least-loaded; managed: matrix_find_best_cpu_managed within its mask,
+/// IRQ_STARTUP_ABORT → masked "managed shutdown" without an online CPU).
+pub struct affinity::IrqAffinityDesc { pub mask: CpuMask, pub is_managed: bool }
 pub enum affinity::AffinityError { NoVector, NotSettable, NoOnlineCpu, Chip, NoSpace }
-/// The MSI chip's irq_set_affinity for one vector, installed by whoever
-/// programmed its message (narf_bus::msix for every MSI-X entry).
 pub struct affinity::Retarget { kind: &'static str,
     retarget: fn(cookie: u64, vector: u8, cpu: usize) -> bool, cookie: u64 }
+pub fn affinity::irq_domain_alloc_desc(vector: u8, node: Option<u32>,
+    affinity: Option<&IrqAffinityDesc>) -> Result<(), AffinityError>;
+pub enum affinity::Startup { Cpu(usize), ManagedShutdown }
+pub type affinity::StartupChip<'a> =
+    &'a mut dyn FnMut(usize /*cpu*/, bool /*masked*/) -> Result<Option<Retarget>, AffinityError>;
+pub fn affinity::irq_startup(vector: u8, chip: StartupChip<'_>) -> Result<Startup, AffinityError>;
+pub fn affinity::irq_startup_fixed(vector: u8, cpu: usize); // multi-MSI followers w/o IR
+pub fn affinity::irq_shutdown(vector: u8);           // keeps affinity + IRQD_AFFINITY_SET
+/// Fixtures / chips the core does not compose: the vector counts as started on `cpu`.
 pub fn affinity::set_retarget(vector: u8, r: Retarget, cpu: usize);
 pub fn affinity::clear_retarget(vector: u8);
-pub fn affinity::irq_set_affinity(vector: u8, mask: u64) -> Result<(), AffinityError>;
-pub fn affinity::irq_set_affinity_and_hint(vector: u8, mask: Option<u64>) -> Result<(), AffinityError>;
-pub fn affinity::irq_set_affinity_hint(vector: u8, mask: Option<u64>) -> Result<(), AffinityError>;
-pub fn affinity::irq_get_affinity(vector: u8) -> u64;        // u64::MAX = default
+/// irq_set_affinity: started → chip hook (assign_vector_locked keeps a CPU in
+/// the mask; managed searches mask ∩ its managed mask); allocated but not
+/// started → stored for startup (irq_set_affinity_deactivated). Sets
+/// IRQD_AFFINITY_SET. -EINVAL / -ENOSPC / -EIO as Linux.
+pub fn affinity::irq_set_affinity(vector: u8, mask: &CpuMask) -> Result<(), AffinityError>;
+pub fn affinity::irq_update_affinity_hint(vector: u8, mask: Option<&CpuMask>) -> Result<(), AffinityError>;
+pub fn affinity::affinity_hint(vector: u8) -> Option<CpuMask>;
+pub fn affinity::irq_set_affinity_and_hint(vector: u8, mask: Option<&CpuMask>) -> Result<(), AffinityError>;
+pub fn affinity::irq_set_affinity_hint(vector: u8, mask: Option<&CpuMask>) -> Result<(), AffinityError>;
+pub fn affinity::irq_get_affinity(vector: u8) -> CpuMask;  // FULL for a free vector
 pub fn affinity::irq_effective_cpu(vector: u8) -> Option<usize>;
-/// Linux irq_matrix (kernel/irq/matrix.c): device vectors per effective CPU.
+pub fn affinity::irq_desc_get_node(vector: u8) -> Option<u32>; // None = NUMA_NO_NODE (-1)
+pub fn affinity::irqd_affinity_is_managed(vector: u8) -> bool;
+pub fn affinity::irqd_affinity_was_set(vector: u8) -> bool;
+pub fn affinity::irqd_is_managed_and_shutdown(vector: u8) -> bool;
+pub fn affinity::irqd_is_started(vector: u8) -> bool;
+/// Linux irq_matrix (kernel/irq/matrix.c) per-CPU counts (vectors are global
+/// on NARF): allocated, managed reservations, managed allocated.
+pub struct affinity::CpuMap { pub allocated: u16, pub managed: u16, pub managed_allocated: u16 }
 pub const affinity::MATRIX_ALLOC_SIZE: u16;
-pub fn affinity::irq_matrix_allocated(cpu: usize) -> u16;
-/// irq_default_affinity (desc_smp_init copies it into each new vector) and
-/// /proc/irq/default_smp_affinity's write (-EINVAL without an online CPU).
-pub fn affinity::irq_default_affinity() -> u64;
-pub fn affinity::set_irq_default_affinity(mask: u64) -> Result<(), AffinityError>;
+pub fn affinity::irq_matrix_allocated(cpu: usize) -> u16; // unmanaged
+pub fn affinity::irq_matrix_cpu(cpu: usize) -> CpuMap;
+pub fn affinity::cpumask_of_node(node: u32) -> CpuMask;
+/// cpu_online_mask as device vectors see it (x86: CPUs an MSI can name).
+pub fn affinity::irq_online_mask() -> CpuMask;
+/// irq_default_affinity: every CPU, or `irqaffinity=<cpulist>` with the boot
+/// CPU added (irq_affinity_setup); /proc/irq/default_smp_affinity's write
+/// (-EINVAL without an online CPU).
+pub fn affinity::irq_affinity_setup(value: Option<&str>) -> CpuMask;
+pub fn affinity::irq_default_affinity() -> CpuMask;
+pub fn affinity::set_irq_default_affinity(mask: &CpuMask) -> Result<(), AffinityError>;
+/// irq_can_set_affinity_usr: settable and not managed (/proc 0644 vs 0444, -EPERM).
 pub fn affinity::irq_can_set_affinity_usr(vector: u8) -> bool;
+/// CPU hotplug (kernel/irq/cpuhotplug.c), called by power/ hibernation
+/// around stopping / restarting a secondary CPU: migrate_one_irq for every
+/// vector on `cpu` (managed with no online CPU left → masked shutdown), and
+/// irq_restore_affinity_of_irq for managed vectors of a returning CPU.
+pub struct affinity::Migrated { pub vector: u8, pub cpu: Option<usize>, pub broken: bool,
+    pub error: Option<AffinityError> }
+pub fn affinity::irq_migrate_all_off_cpu(cpu: usize) -> Vec<Migrated>;
+pub fn affinity::irq_affinity_online_cpu(cpu: usize) -> Vec<u8>;
+/// IRQTF_AFFINITY: bumped on every placement change of the vector.
+pub fn affinity::thread_affinity_generation(vector: u8) -> u32;
+/// Multiqueue spreading (lib/group_cpus.c, kernel/irq/affinity.c).
+pub struct group_cpus::IrqAffinity { pub pre_vectors: u32, pub post_vectors: u32,
+    pub nr_sets: u32, pub set_size: [u32; 4], pub calc_sets: Option<fn(&mut IrqAffinity, u32)> }
+pub struct group_cpus::CpuTopology<'a> { present, possible, nr_node_ids, node_of, sibling, cluster }
+pub fn group_cpus::group_cpus_evenly(numgrps: usize) -> Option<Vec<CpuMask>>;
+pub fn group_cpus::group_cpus_evenly_on(topo: &CpuTopology<'_>, numgrps: usize) -> Option<Vec<CpuMask>>;
+pub fn group_cpus::irq_create_affinity_masks(nvecs: u32, affd: &mut IrqAffinity)
+    -> Option<Vec<IrqAffinityDesc>>;
+pub fn group_cpus::irq_calc_affinity_vectors(minvec: u32, maxvec: u32, affd: &IrqAffinity) -> u32;
+pub fn group_cpus::cpu_to_node(cpu: usize) -> u32;
+/// Threaded handlers (setup_irq_thread / irq_thread_check_affinity): the
+/// task starts pinned to the vector's effective CPU and re-pins itself on
+/// each poll after the vector moved; hotplug re-pins it directly. Uses only
+/// narf_scheduler::{spawn_with_spec, set_task_affinity}.
+pub fn irq_thread::spawn_irq_thread<F: Future<Output = ()> + Send + 'static>(vector: u8, f: F) -> TaskId;
+pub fn irq_thread::irq_threads(vector: u8) -> Vec<TaskId>;
+pub fn irq_thread::follow_vectors(vectors: &[u8]);
+/// IO-APIC lines are activated through the core too (shared_intx /
+/// oneshot): ioapic_set_affinity rewrites the redirection entry.
 /// init_irq_proc: procfs's register_irq_proc / unregister_irq_proc, called
 /// for every allocated vector now and by vector alloc / free from then on.
 pub fn affinity::set_irq_proc_hooks(register: fn(u8), unregister: fn(u8));
@@ -511,7 +573,16 @@ BSP redistributor (found by `GICR_TYPER` affinity) a 64 KiB-aligned pending
 table, and maps collection 0 to it. `map_event` creates a device's ITT on
 first use (`DEFAULT_DEVICE_EVENTS` entries; `create_device` picks the size),
 sets the LPI's enable bit, and issues MAPD / MAPTI / INV / SYNC; a second map
-for the same DeviceID reuses its ITT. Every LPI targets collection 0. Command
+for the same DeviceID reuses its ITT. The MAPTI targets the collection of the
+CPU the core chose (`its_irq_domain_activate`; `collection_for` brings that
+CPU's redistributor up for LPIs on first use), and re-mapping an event to the
+same LPI only moves it (MOVI). Each event records its collection's
+redistributor, and the SYNC after a MOVI, DISCARD or INT names it
+(`dev_event_to_col`). `vector::free` releases the ITS side of the vector
+(`irq_shutdown` + `its_irq_domain_deactivate` + `its_irq_domain_free`): every
+event still translated to its LPI is invalidated with the LPI disabled, then
+DISCARDed, and a device left with no events is unmapped (MAPD V=0) and its ITT
+freed; a later `map_event` maps it again. Command
 submission is bounded (~1 s per wait) and reports `GITS_CREADR.Stalled` as
 `ItsError::CmdStalled`. MSI-X (`narf_bus::msix`) and the Navi48 MSI route
 translate the PCI RID through `pci_device_id` before mapping.

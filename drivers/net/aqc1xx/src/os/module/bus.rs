@@ -855,11 +855,12 @@ pub mod narf_bus {
         })
     }
 
-    /// `MsixTable`. Each `program_vector` is one `narf_msix_claim`: the
-    /// kernel allocates the vector, programs the next table entry and
-    /// enables MSI-X. The table's size is not reported; a claim past it
-    /// fails, which ends `pci_enable_msix_range`'s loop as an allocation
-    /// failure does built in.
+    /// `MsixTable`. Each `activate_vector` is one `narf_msix_claim`: the
+    /// kernel allocates the vector, activates the next table entry (its
+    /// interrupt core places it) and enables MSI-X. The table's size is
+    /// not reported; a claim past it fails, which ends
+    /// `pci_enable_msix_range`'s loop as an allocation failure does built
+    /// in.
     #[derive(Debug)]
     pub struct MsixTable {
         dev: u64,
@@ -878,16 +879,17 @@ pub mod narf_bus {
             (!self.exhausted).then_some(())
         }
 
-        /// Program entry `_entry` for vector id `v` (claims run in entry
-        /// order) and attach the module's interrupt callback.
+        /// Activate entry `_entry` for vector id `v` (claims run in entry
+        /// order) and attach the module's interrupt callback. The kernel
+        /// places the vector; the module build passes no affinity.
         ///
         /// # Safety
         /// As built in: the probe owns the function's MSI-X table.
-        pub unsafe fn program_vector(
+        pub unsafe fn activate_vector(
             &mut self,
             _entry: u16,
-            _target: u32,
             v: u8,
+            _affinity: Option<&super::narf_interrupts::affinity::IrqAffinityDesc>,
         ) -> Result<(), i32> {
             let mut kvec = 0u16;
             // SAFETY: a live output; the KABI validates the token.
@@ -979,11 +981,15 @@ pub mod narf_bus {
         }
 
         /// Bind vector ids `base..base + granted` to the granted kernel
-        /// vectors.
+        /// vectors (`activate_msi`: the kernel placed them at the grant).
         ///
         /// # Safety
         /// As built in.
-        pub unsafe fn program_msi(cfg: &mut MsiConfig, _target: u32, base: u8) -> Result<(), i32> {
+        pub unsafe fn activate_msi(
+            cfg: &mut MsiConfig,
+            base: u8,
+            _affinity: Option<&[super::super::narf_interrupts::affinity::IrqAffinityDesc]>,
+        ) -> Result<(), i32> {
             for i in 0..cfg.granted {
                 rt::vec_bind(base + i as u8, cfg.dev, cfg.base_kvec + i)?;
             }
@@ -1224,15 +1230,6 @@ pub mod narf_interrupts {
     #[derive(Copy, Clone, Debug, PartialEq, Eq)]
     pub struct WaitError;
 
-    /// `current_cpu_target_id`: MSI-X / MSI messages are programmed by the
-    /// kernel (`narf_msix_claim`, `narf_msi_enable`); the target is unused.
-    ///
-    /// # Safety
-    /// None here.
-    pub unsafe fn current_cpu_target_id() -> u32 {
-        0
-    }
-
     /// `narf_interrupts::vector`: module-local ids (see `rt`).
     pub mod vector {
         use super::super::super::rt;
@@ -1258,17 +1255,44 @@ pub mod narf_interrupts {
         }
     }
 
-    /// `narf_interrupts::affinity`: hints only, as built in (the KABI
-    /// programs every vector for the probing CPU).
+    /// `narf_interrupts::affinity`: hints only, as built in (the kernel's
+    /// interrupt core places every vector the KABI claims).
     pub mod affinity {
         #[derive(Copy, Clone, Debug, PartialEq, Eq)]
         pub struct AffinityError;
+
+        /// `IrqAffinityDesc`: the module build passes none (no managed
+        /// affinity through the KABI).
+        #[derive(Copy, Clone, Debug, PartialEq, Eq)]
+        pub enum IrqAffinityDesc {}
+
+        /// `irq_effective_cpu`: the CPU of a module vector id is not
+        /// reported by the KABI.
+        pub fn irq_effective_cpu(_vector: u8) -> Option<usize> {
+            None
+        }
 
         pub fn irq_update_affinity_hint(
             _vector: u8,
             _mask: Option<&crate::os::narf_lib::cpumask::CpuMask>,
         ) -> Result<(), AffinityError> {
             Ok(())
+        }
+    }
+
+    /// `narf_interrupts::irq_thread`: the module executor has no
+    /// placement, so an interrupt task is a plain task there.
+    pub mod irq_thread {
+        use core::future::Future;
+
+        use super::super::super::sched::narf_scheduler::{self, TaskId};
+
+        /// `spawn_irq_thread`: [`narf_scheduler::spawn`].
+        pub fn spawn_irq_thread<F: Future<Output = ()> + Send + 'static>(
+            _vector: u8,
+            f: F,
+        ) -> TaskId {
+            narf_scheduler::spawn(f)
         }
     }
 

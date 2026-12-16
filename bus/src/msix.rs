@@ -7,15 +7,18 @@
 //! Spec: `bus/specification/spec.md` §3 + §5. Stage 3 landed the
 //! discovery + enable surface (cap walk + table-size sniff). Stage 4
 //! grows that into actual LAPIC-directed delivery on x86_64:
-//! `program_vector` does the BAR-mapped table write (msg_addr +
+//! `activate_vector` does the BAR-mapped table write (msg_addr +
 //! msg_data + vector_control), and `enable` flips the
 //! Message-Control "MSI-X enable" bit so the device starts using the
 //! programmed entries.
 //!
-//! On aarch64 the same `program_vector` API will eventually emit a
-//! GIC ITS doorbell (`GITS_TRANSLATER` address + EventID), but the
-//! Stage-4 cut here is x86_64-only; aarch64 callers get an
-//! `Unsupported` error.
+//! On aarch64 the same `activate_vector` API emits a
+//! GIC ITS doorbell (`GITS_TRANSLATER` address + EventID) after mapping
+//! the event to the chosen CPU's collection.
+//!
+//! Drivers never choose the CPU: `activate_vector` hands the vector to
+//! the interrupt core (`narf_interrupts::affinity::irq_startup`), which
+//! places it as Linux's MSI domain activation does.
 //!
 //! Cap-gating: `enable_msix` takes the `Cap<BusDevice, Write>` the
 //! caller got from `claim_device_cap`. The `MsixTable` is `!Copy`; the
@@ -80,7 +83,7 @@ pub enum MsixError {
     /// Device has no PCIe cfg window (e.g. a virtio-mmio transport);
     /// MSI-X applies only to PCIe devices.
     NotPcie,
-    /// `program_vector` was given a vector index >= the table size.
+    /// `activate_vector` was given a vector index >= the table size.
     VectorOutOfRange,
     /// The BAR named by `MsixTable::bir()` couldn't be mapped (BAR
     /// unimplemented / unprogrammed / out-of-range).
@@ -106,7 +109,7 @@ impl From<BarError> for MsixError {
 /// the kernel VA of its Vector Control dword. Bit 0 is the per-entry mask;
 /// the rest are reserved and written 0, as `mask_vector` does.
 fn msix_entry_mask(cookie: u64, masked: bool) {
-    // SAFETY: `program_vector` registered the VA of a live, retained MSI-X
+    // SAFETY: `activate_vector` registered the VA of a live, retained MSI-X
     // table mapping; a write to Vector Control has no side effect beyond
     // the mask.
     unsafe { narf_arch::mmio::write32(cookie, masked as u32) }
@@ -118,7 +121,7 @@ fn msix_entry_mask(cookie: u64, masked: bool) {
 /// `__pci_write_msi_msg` writes an MSI-X entry (masked around the write when
 /// it was unmasked, then read back). aarch64: `cookie` is `DeviceID << 32 |
 /// EventID`; the doorbell message stays, the ITS moves the event (MOVI).
-fn msix_retarget(cookie: u64, vector: u8, cpu: usize) -> bool {
+pub(crate) fn msix_retarget(cookie: u64, vector: u8, cpu: usize) -> bool {
     #[cfg(target_arch = "x86_64")]
     {
         let Some(apic) = narf_interrupts::apic_id_of_cpu(cpu) else {
@@ -129,7 +132,7 @@ fn msix_retarget(cookie: u64, vector: u8, cpu: usize) -> bool {
             return false;
         }
         let words = msix_entry_words(apic, vector);
-        // SAFETY: `program_vector` registered the VA of a live, retained
+        // SAFETY: `activate_vector` registered the VA of a live, retained
         // table entry; the vector's descriptor lock serializes movers.
         unsafe {
             let ctrl = narf_arch::mmio::read32(cookie + 12);
@@ -150,7 +153,7 @@ fn msix_retarget(cookie: u64, vector: u8, cpu: usize) -> bool {
     #[cfg(target_arch = "aarch64")]
     {
         let _ = vector;
-        // SAFETY: program_vector mapped this device's event.
+        // SAFETY: activate_vector mapped this device's event.
         unsafe {
             narf_interrupts::aarch64::its::move_event((cookie >> 32) as u32, cookie as u32, cpu)
         }
@@ -182,14 +185,14 @@ pub struct MsixTable {
     /// vector programming knows which config window to hit.
     cfg_phys: PhysAddr,
     /// BusDevice the table was discovered against. Stored so
-    /// `program_vector` can call `map_bar` without making the caller
+    /// `activate_vector` can call `map_bar` without making the caller
     /// thread the device through a second time.
     device: BusDevice,
     /// Offset in cfg-space of the MSI-X capability header. Stage-4
     /// uses this in `enable` to flip the Message-Control "MSI-X
     /// enable" bit (bit 15 at cap_ptr + 2).
     cap_offset: u64,
-    /// Mapping of the table BAR, kept from the first `program_vector`.
+    /// Mapping of the table BAR, kept from the first `activate_vector`.
     /// Resolving it again would re-size the BAR, and sizing clears the
     /// function's memory decoding for the duration: on a running device
     /// every concurrent register access in that window is lost.
@@ -320,7 +323,7 @@ impl MsixTable {
 
     /// As `table_region` for `&self` callers: reuses the retained mapping
     /// and only falls back to resolving the BAR before the first
-    /// `program_vector`.
+    /// `activate_vector`.
     ///
     /// # Safety
     /// Same as `table_region`.
@@ -365,96 +368,174 @@ impl MsixTable {
         Ok(())
     }
 
-    /// Program a previously-allocated MSI-X table entry to deliver
-    /// IRQs to a target CPU's LAPIC at vector `irq_vector`.
+    /// `msi_domain_alloc_irqs` + `request_irq` for one allocated entry:
+    /// interrupt vector `irq_vector` is set up in the interrupt core for
+    /// this function (its NUMA node, [`crate::numa::dev_to_node`], and the
+    /// optional managed affinity of a multiqueue block,
+    /// [`narf_interrupts::group_cpus::irq_create_affinity_masks`]), the core
+    /// chooses the CPU (`irq_startup`, see [`narf_interrupts::affinity`])
+    /// and entry `vector_idx` is written for it: an x86_64 LAPIC message
+    /// (or its remapping entry), an aarch64 ITS event mapped to the CPU's
+    /// collection. The entry's mask is registered for the unhandled-IRQ
+    /// detector and its `irq_set_affinity` for `/proc/irq` and hotplug.
     ///
-    /// LAPIC-directed MSI on x86_64 (Intel SDM Vol 3 §10.11.1):
-    ///   - Address: `0xFEE0_0000 | (target_apic_id << 12)` with bits
-    ///     12..=11 of the field encoding redirection-hint / dest-mode
-    ///     left at 0 (physical, no redirection).
-    ///   - Data: bits 7..0 = vector, bits 10..8 = delivery-mode (0 =
-    ///     Fixed), bits 14 = level, 15 = trigger-mode (0 / 0 for
-    ///     edge-triggered Fixed delivery).
-    ///
-    /// The MSI-X table entry layout (PCIe §6.1.4) is four naturally
-    /// aligned u32s, total 16 bytes: `[msg_addr_lo, msg_addr_hi,
-    /// msg_data, vector_control]`. `vector_control` bit 0 is the
-    /// per-entry mask; we clear it here so the entry starts unmasked.
+    /// A managed vector with no online CPU in its mask is written masked
+    /// and started when one comes online. An entry activated again (after
+    /// a reset) is written for the CPU it already has. A function behind a
+    /// VMD bridge gets the bridge's message instead and cannot be moved
+    /// (`vmd_irq_set_affinity` is `-EINVAL`).
     ///
     /// The caller must have `enable_msix`-discovered the table on
-    /// `self.device`, and `enable()` must run before MSI delivery
-    /// actually starts (Message-Control's enable bit is the global
-    /// gate). Programming entries while disabled is the documented
-    /// PCIe-recommended order.
-    ///
-    /// On aarch64 the `target_apic_id` argument is reinterpreted as
-    /// the GIC ITS DeviceID (24 bits, opaque to the caller — drivers
-    /// pick a sequential id per device) and `irq_vector` is the
-    /// EventID written to `GITS_TRANSLATER`. The caller is responsible
-    /// for issuing the ITS `MAPD` + `MAPTI` commands beforehand via
-    /// `narf_interrupts::aarch64::its::map_event`.
+    /// `self.device`; `enable()` runs after (the PCIe-recommended order).
     ///
     /// # Safety
-    /// - The caller owns the device's BAR for the duration of this
-    ///   call (no other writer to the MSI-X table).
-    /// - `vector_idx` must have come from `alloc_vector` against
-    ///   `self`, otherwise this writes into a slot another driver may
-    ///   eventually claim.
-    pub unsafe fn program_vector(
+    /// - The caller owns the device's BAR for the duration of this call
+    ///   (no other writer to the MSI-X table).
+    /// - `vector_idx` must have come from `alloc_vector` against `self`,
+    ///   otherwise this writes into a slot another driver may claim.
+    pub unsafe fn activate_vector(
         &mut self,
         vector_idx: u16,
-        target_apic_id: u32,
         irq_vector: u8,
+        affinity: Option<&narf_interrupts::affinity::IrqAffinityDesc>,
     ) -> Result<MsixVector, MsixError> {
         if vector_idx >= self.size {
             return Err(MsixError::VectorOutOfRange);
         }
+        if crate::vmd_domain::domain_for_device(&self.device).is_some() {
+            // SAFETY: forwarded.
+            return unsafe { self.write_vmd_entry(vector_idx, irq_vector) };
+        }
+        let node = crate::numa::dev_to_node(&self.device);
+        narf_interrupts::affinity::irq_domain_alloc_desc(irq_vector, node, affinity)
+            .map_err(|_| MsixError::Unsupported)?;
+        let mut written = None;
+        let mut failed = None;
+        let started = narf_interrupts::affinity::irq_startup(irq_vector, &mut |cpu, masked| {
+            // SAFETY: forwarded; the descriptor lock serializes this with
+            // every other writer of the vector's message.
+            match unsafe { self.write_entry(vector_idx, cpu, irq_vector, masked) } {
+                Ok((v, hook)) => {
+                    written = Some(v);
+                    Ok(hook)
+                }
+                Err(e) => {
+                    failed = Some(e);
+                    Err(narf_interrupts::affinity::AffinityError::Chip)
+                }
+            }
+        });
+        match started {
+            Ok(_) => written.ok_or(MsixError::Unsupported),
+            Err(_) => Err(failed.unwrap_or(MsixError::Unsupported)),
+        }
+    }
 
+    /// [`Self::activate_vector`] for `n` consecutive entries from
+    /// `start_idx`, delivering `irq_base + i`, with `affinity[i]` when
+    /// given (one descriptor per entry, as
+    /// `irq_create_affinity_masks` returns them).
+    ///
+    /// # Safety
+    /// Same as [`Self::activate_vector`] for every entry.
+    pub unsafe fn activate_vectors(
+        &mut self,
+        start_idx: u16,
+        n: u16,
+        irq_base: u8,
+        affinity: Option<&[narf_interrupts::affinity::IrqAffinityDesc]>,
+    ) -> Result<alloc::vec::Vec<MsixVector>, MsixError> {
+        if u32::from(start_idx) + u32::from(n) > u32::from(self.size) {
+            return Err(MsixError::VectorOutOfRange);
+        }
+        let mut out = alloc::vec::Vec::with_capacity(usize::from(n));
+        for i in 0..n {
+            let irq =
+                u8::try_from(u16::from(irq_base) + i).map_err(|_| MsixError::VectorOutOfRange)?;
+            let aff = affinity.and_then(|a| a.get(usize::from(i)));
+            // SAFETY: forwarded; in range by the check above.
+            out.push(unsafe { self.activate_vector(start_idx + i, irq, aff) }?);
+        }
+        Ok(out)
+    }
+
+    /// The VMD interposition (issue #933 item 4): a child behind a VMD
+    /// bridge is programmed with the bridge-entry message from `vmd_irq`,
+    /// not a LAPIC / ITS message of its own — the bridge intercepts the
+    /// message and re-issues it through its own MSI-X table. Assigning
+    /// here also records the (child vector → bridge entry) mapping the
+    /// bridge demux dispatches on, and deliberately skips the ITS
+    /// MAPD/MAPTI: translations belong to the bridge's entries, which were
+    /// set up when the bridge itself was programmed.
+    ///
+    /// # Safety
+    /// As [`Self::activate_vector`].
+    unsafe fn write_vmd_entry(
+        &mut self,
+        vector_idx: u16,
+        irq_vector: u8,
+    ) -> Result<MsixVector, MsixError> {
+        let domain =
+            crate::vmd_domain::domain_for_device(&self.device).ok_or(MsixError::Unsupported)?;
         // SAFETY: caller holds the device exclusively.
         let region = unsafe { self.table_region()? };
-
-        // VMD remap interposition (issue #933 item 4): a child
-        // behind a VMD bridge is programmed with the bridge-entry
-        // message from `vmd_irq`, not a LAPIC / ITS message of its
-        // own — the bridge intercepts the message and re-issues it
-        // through its own MSI-X table. Assigning here also records
-        // the (child vector → bridge entry) mapping the bridge demux
-        // dispatches on, and deliberately skips the ITS MAPD/MAPTI
-        // below: translations belong to the bridge's entries, which
-        // were set up when the bridge itself was programmed.
-        if let Some(domain) = crate::vmd_domain::domain_for_device(&self.device) {
-            let entry = crate::vmd_irq::assign_child_vector(
-                domain.segment,
-                self.device.id.class,
-                self.device.addr,
-                vector_idx,
-                irq_vector,
-            )
-            .ok_or(MsixError::Unsupported)?;
-            let words = crate::vmd_irq::remap_entry_words(entry);
-            let entry_off = self.table_offset as u64 + (vector_idx as u64) * 16;
-            // SAFETY: entry_off bounds as per the native path below;
-            // the caller owns the table BAR for the call.
-            // SAFETY: Valid memory or trusted environment
-            unsafe {
-                region.write32(entry_off, words[0]);
-                region.write32(entry_off + 4, words[1]);
-                region.write32(entry_off + 8, words[2]);
-                region.write32(entry_off + 12, words[3]);
-            }
-            let (addr, data) = crate::vmd_irq::remap_message(entry);
-            return Ok(MsixVector {
-                vector: vector_idx,
-                address: addr,
-                data,
-            });
+        let entry = crate::vmd_irq::assign_child_vector(
+            domain.segment,
+            self.device.id.class,
+            self.device.addr,
+            vector_idx,
+            irq_vector,
+        )
+        .ok_or(MsixError::Unsupported)?;
+        let words = crate::vmd_irq::remap_entry_words(entry);
+        let entry_off = self.table_offset as u64 + (vector_idx as u64) * 16;
+        // SAFETY: entry_off bounds as per `write_entry`; the caller owns
+        // the table BAR for the call.
+        unsafe {
+            region.write32(entry_off, words[0]);
+            region.write32(entry_off + 4, words[1]);
+            region.write32(entry_off + 8, words[2]);
+            region.write32(entry_off + 12, words[3]);
         }
+        let (addr, data) = crate::vmd_irq::remap_message(entry);
+        Ok(MsixVector {
+            vector: vector_idx,
+            address: addr,
+            data,
+        })
+    }
+
+    /// The MSI-X chip's activation for logical CPU `cpu`
+    /// (`msi_domain_activate` → `irq_chip_compose_msi_msg` →
+    /// `__pci_write_msi_msg`): write entry `vector_idx`'s message, masked
+    /// when `masked`, register its mask, and return its
+    /// `irq_set_affinity` hook.
+    ///
+    /// LAPIC-directed MSI on x86_64 (Intel SDM Vol 3 §10.11.1): address
+    /// `0xFEE0_0000 | (apic_id << 12)` (physical, no redirection), data =
+    /// vector, edge, Fixed; through interrupt remapping when it is on. The
+    /// MSI-X table entry layout (PCIe §6.1.4) is `[msg_addr_lo,
+    /// msg_addr_hi, msg_data, vector_control]`; `vector_control` bit 0 is
+    /// the per-entry mask. aarch64: MAPD/MAPTI of the (DeviceID, EventID)
+    /// → LPI translation on the CPU's collection, then the
+    /// `GITS_TRANSLATER` doorbell message.
+    ///
+    /// # Safety
+    /// As [`Self::activate_vector`].
+    unsafe fn write_entry(
+        &mut self,
+        vector_idx: u16,
+        cpu: usize,
+        irq_vector: u8,
+        masked: bool,
+    ) -> Result<(MsixVector, Option<narf_interrupts::affinity::Retarget>), MsixError> {
+        // SAFETY: caller holds the device exclusively.
+        let region = unsafe { self.table_region()? };
 
         // aarch64-only: register the (DeviceID, EventID) → LPI
         // translation in the GIC ITS before the device fires its
         // first MSI. Without this, a write to GITS_TRANSLATER has
-        // no entry and the IRQ is silently dropped. On x86_64 the
-        // LAPIC delivers directly so no analog is needed.
+        // no entry and the IRQ is silently dropped.
         #[cfg(target_arch = "aarch64")]
         let its_event = {
             use narf_interrupts::aarch64::its;
@@ -467,11 +548,10 @@ impl MsixTable {
             let device_id = its::pci_device_id(segment, rid).ok_or(MsixError::Unsupported)?;
             let event_id = irq_vector as u32;
             let lpi = its::lpi_for_vector(irq_vector);
-            let collection = (target_apic_id & 0xFFFF) as u16;
             // SAFETY: ITS is initialised at boot; lpi is bounded by
             // its::NUM_LPIS (a u8 vector); the device is ours.
             unsafe {
-                its::map_event(device_id, event_id, lpi, collection)
+                its::map_event(device_id, event_id, lpi, cpu)
                     .map_err(|_| MsixError::Unsupported)?;
             }
             (u64::from(device_id) << 32) | u64::from(event_id)
@@ -481,6 +561,8 @@ impl MsixTable {
         // selects its remapping entry, which names the CPU). Without it an
         // xAPIC MSI address carries an 8-bit destination; a wider APIC ID
         // would silently alias another CPU instead of reaching its target.
+        #[cfg(target_arch = "x86_64")]
+        let target_apic_id = narf_interrupts::msi_target_apic_id(cpu);
         #[cfg(target_arch = "x86_64")]
         let ir = match crate::msi::ir_source(&self.device) {
             Some(source) if narf_interrupts::x86_64::remap::enabled() => Some(source),
@@ -500,14 +582,18 @@ impl MsixTable {
             None => msi_message(target_apic_id, irq_vector),
         };
         #[cfg(not(target_arch = "x86_64"))]
-        let (msg_addr, msg_data) = msi_message(target_apic_id, irq_vector);
-        let words = [msg_addr as u32, (msg_addr >> 32) as u32, msg_data, 0];
+        let (msg_addr, msg_data) = msi_message(0, irq_vector);
+        let words = [
+            msg_addr as u32,
+            (msg_addr >> 32) as u32,
+            msg_data,
+            u32::from(masked),
+        ];
 
         let entry_off = self.table_offset as u64 + (vector_idx as u64) * 16;
         // SAFETY: entry_off + 16 <= bar.size by spec — table_offset
         // is u32-aligned and the table sits inside the BAR; map_bar
         // returned `region.len` as the BAR size.
-        // SAFETY: Valid memory or trusted environment
         unsafe {
             region.write32(entry_off, words[0]);
             region.write32(entry_off + 4, words[1]);
@@ -516,8 +602,9 @@ impl MsixTable {
         }
         // Linux `pci_msi_mask_irq` for this vector: its entry's Vector
         // Control mask bit, for the unhandled-IRQ detector to silence a
-        // source nobody claims. The table mapping is retained for the
-        // table's life; freeing the vector forgets the registration.
+        // source nobody claims and for a managed shutdown. The table
+        // mapping is retained for the table's life; freeing the vector
+        // forgets the registration.
         narf_interrupts::dispatch::set_hw_mask(
             irq_vector,
             narf_interrupts::dispatch::HwMask {
@@ -526,78 +613,41 @@ impl MsixTable {
                 cookie: region.virt + entry_off + 12,
             },
         );
+        crate::msi::publish_msi_chip(&self.device, "PCI-MSIX", irq_vector, u64::from(vector_idx));
         // The MSI chip's irq_set_affinity for this vector: x86_64 rewrites
         // the entry's destination (or, remapped, its remapping entry),
         // aarch64 moves the ITS event.
         #[cfg(target_arch = "x86_64")]
-        let (retarget, cookie, cpu) = (
-            match ir {
+        let hook = Some(narf_interrupts::affinity::Retarget {
+            kind: "PCI-MSIX",
+            retarget: match ir {
                 Some(_) => crate::msi::ir_retarget as fn(u64, u8, usize) -> bool,
                 None => msix_retarget,
             },
-            match ir {
+            cookie: match ir {
                 Some(source) => crate::msi::ir_cookie(source, u32::from(vector_idx)),
                 None => region.virt + entry_off,
             },
-            narf_interrupts::cpu_of_apic_id(target_apic_id).unwrap_or(0),
-        );
-        // map_event routes every event to collection 0, the BSP.
+        });
         #[cfg(target_arch = "aarch64")]
-        let (retarget, cookie, cpu) = (msix_retarget as fn(u64, u8, usize) -> bool, its_event, 0);
-        #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
-        narf_interrupts::affinity::set_retarget(
-            irq_vector,
-            narf_interrupts::affinity::Retarget {
-                kind: "PCI-MSIX",
-                retarget,
-                cookie,
+        let hook = Some(narf_interrupts::affinity::Retarget {
+            kind: "PCI-MSIX",
+            retarget: msix_retarget,
+            cookie: its_event,
+        });
+        #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
+        let hook = {
+            let _ = cpu;
+            None
+        };
+        Ok((
+            MsixVector {
+                vector: vector_idx,
+                address: msg_addr,
+                data: msg_data,
             },
-            cpu,
-        );
-        crate::msi::publish_msi_chip(&self.device, "PCI-MSIX", irq_vector, u64::from(vector_idx));
-
-        Ok(MsixVector {
-            vector: vector_idx,
-            address: msg_addr,
-            data: msg_data,
-        })
-    }
-
-    /// Program a contiguous block of `n_vectors` MSI-X table entries
-    /// starting at `start_idx`, each delivering `irq_base + i` to the
-    /// same target. Useful for per-CPU IO queues in storage / NIC
-    /// drivers — a single call sets up N completions in one go.
-    ///
-    /// Returns a Vec of the resulting `MsixVector`s. Errors at the
-    /// first failing entry; entries before that have already been
-    /// written and the table-control "enable" bit hasn't been
-    /// flipped, so the caller can recover by writing the masked
-    /// vector_control.
-    ///
-    /// # Safety
-    /// Same preconditions as `program_vector` — exclusive ownership
-    /// of the device + each `start_idx + i` came from `alloc_vector`
-    /// or `alloc_block` against this table.
-    pub unsafe fn program_vector_block(
-        &mut self,
-        start_idx: u16,
-        n_vectors: u16,
-        target_apic_id: u32,
-        irq_base: u8,
-    ) -> Result<alloc::vec::Vec<MsixVector>, MsixError> {
-        if start_idx as u32 + n_vectors as u32 > self.size as u32 {
-            return Err(MsixError::VectorOutOfRange);
-        }
-        let mut out = alloc::vec::Vec::with_capacity(n_vectors as usize);
-        for i in 0..n_vectors {
-            let irq = irq_base
-                .checked_add(i as u8)
-                .ok_or(MsixError::VectorOutOfRange)?;
-            // SAFETY: forwarded; per-vector_idx in range by check above.
-            let v = unsafe { self.program_vector(start_idx + i, target_apic_id, irq) }?;
-            out.push(v);
-        }
-        Ok(out)
+            hook,
+        ))
     }
 
     /// Mask MSI-X entry `idx`. Sets vector_control bit 0 in the
@@ -1037,7 +1087,7 @@ pub fn __synth_msix_table(size: u16) -> MsixTable {
 /// x86_64: LAPIC-directed MSI per Intel SDM Vol 3 §10.11.1.
 /// aarch64: GIC ITS doorbell + EventID. The caller wires the EventID
 /// → LPI translation through `narf_interrupts::aarch64::its::map_event`
-/// before calling `program_vector`.
+/// before calling `activate_vector`.
 #[inline]
 fn msi_message(target: u32, vector_or_event: u8) -> (u64, u32) {
     #[cfg(target_arch = "x86_64")]

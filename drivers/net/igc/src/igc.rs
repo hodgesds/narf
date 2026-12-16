@@ -501,8 +501,6 @@ static NEXT_COOKIE: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU6
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct IrqRoute {
     vector: u8,
-    #[cfg(target_arch = "x86_64")]
-    cpu: u32,
     index: u8,
 }
 /// Hardware bound to each kernel vector, with the EIMS bits its handler
@@ -840,8 +838,6 @@ impl Igc {
             };
             routes.push(IrqRoute {
                 vector,
-                #[cfg(target_arch = "x86_64")]
-                cpu: queue_cpu(i.saturating_sub(1) as usize),
                 index: i as u8,
             });
         }
@@ -870,12 +866,16 @@ impl Igc {
     fn tx_pools(&self) -> Vec<Arc<narf_io::pool::DmaPool>> {
         self.queues().iter().map(|q| q.tx_pool().clone()).collect()
     }
-    /// The CPU queue `q`'s MSI-X vector is steered to, where its receive
-    /// pump runs (Linux NAPI polls on the CPU that took the interrupt).
+    /// The CPU queue `q`'s MSI-X vector is delivered to, where its receive
+    /// pump runs (Linux NAPI polls on the CPU that took the interrupt). The
+    /// interrupt core placed the vector (`igc_request_msix` sets no
+    /// affinity); without one the queue is polled on a CPU of its own.
     fn queue_cpu_of(&self, q: usize) -> u32 {
-        #[cfg(target_arch = "x86_64")]
-        if let Some(route) = self.route(q) {
-            return route.cpu;
+        if let Some(cpu) = self
+            .route(q)
+            .and_then(|r| narf_interrupts::affinity::irq_effective_cpu(r.vector))
+        {
+            return cpu as u32;
         }
         queue_cpu(q)
     }
@@ -984,12 +984,11 @@ impl Igc {
         }
         if let Some(table) = self.msix.lock().as_mut() {
             for route in &self.irq_routes {
-                #[cfg(target_arch = "x86_64")]
-                let target = narf_interrupts::msi_target_apic_id(route.cpu as usize);
-                #[cfg(target_arch = "aarch64")]
-                let target = 0;
+                // `igc_request_msix`: `request_irq` with no affinity hint;
+                // the interrupt core places each vector (a reset re-writes
+                // it for the CPU it already has).
                 // SAFETY: device and allocated MSI-X entries are exclusively owned.
-                unsafe { table.program_vector(u16::from(route.index), target, route.vector) }
+                unsafe { table.activate_vector(u16::from(route.index), route.vector, None) }
                     .map_err(|_| IgcError::BarMapFailed)?;
                 *ISR_HW[route.vector as usize].lock() =
                     Some((self.hw, isr_rearm_mask(route.index)));

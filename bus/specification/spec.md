@@ -156,14 +156,42 @@ around the message write, read back) and its Vector Control restored, then
 MASKALL cleared. `narf_power::pci_pm::EcamSleepIo` saves and restores it with
 the header and MSI.
 
-`MsixTable::program_vector` installs the vector's
-`narf_interrupts::affinity::Retarget` (`irq_set_affinity` for MSI-X:
-x86_64 recomposes the entry's address for the target CPU's APIC, masking an
-unmasked entry around the write; aarch64 moves the ITS event to the CPU's
-collection). VMD children are not retargetable.
+Drivers never choose an interrupt's CPU (Linux `pci_alloc_irq_vectors_affinity`
++ `request_irq`):
+
+```rust
+pub unsafe fn MsixTable::activate_vector(&mut self, vector_idx: u16, irq_vector: u8,
+    affinity: Option<&narf_interrupts::affinity::IrqAffinityDesc>) -> Result<MsixVector, MsixError>;
+pub unsafe fn MsixTable::activate_vectors(&mut self, start_idx: u16, n: u16, irq_base: u8,
+    affinity: Option<&[IrqAffinityDesc]>) -> Result<Vec<MsixVector>, MsixError>;
+pub unsafe fn msi::activate_msi(cfg: &mut MsiConfig, base_irq: u8,
+    affinity: Option<&[IrqAffinityDesc]>) -> Result<u64, MsiError>;
+/// dev_to_node / pcibus_to_node: the host bridge's node (ACPI _PXM of the
+/// PCI root or its nearest ancestor, through SRAT), None = NUMA_NO_NODE.
+pub fn numa::dev_to_node(device: &BusDevice) -> Option<u32>;
+pub fn numa::pcibus_to_node(segment: u16, bus: u8) -> Option<u32>;
+pub fn numa::set_pci_root_node(segment: u16, bus: u8, node: Option<u32>);
+```
+
+Each vector is set up in the interrupt core with the function's node and the
+optional managed affinity (`irq_domain_alloc_desc`), the core chooses the
+CPU (`irq_startup`, `interrupts/` §3) and the entry / capability is written
+for it, masked for a managed vector without an online CPU in its mask. The
+vector's `narf_interrupts::affinity::Retarget` (`irq_set_affinity` for
+MSI-X: x86_64 recomposes the entry's address for the target CPU's APIC,
+masking an unmasked entry around the write; aarch64 moves the ITS event to
+the CPU's collection) and its entry mask are registered. An entry activated
+again keeps its CPU. On aarch64 the ITS MAPD/MAPTI for the chosen CPU happens
+inside activation. VMD children get the bridge's message and are not
+retargetable (`vmd_irq_set_affinity` is `-EINVAL`). The second and later
+vectors of a multi-message MSI block without interrupt remapping share the
+first one's address: they are delivered to its CPU and cannot move
+(LINUX-GAP: Linux grants x86 multi-message MSI only with remapping).
+`program_msi_message` stays for host-bridge-internal MSI controllers
+(brcmstb), whose messages are not arch MSIs.
 
 Interrupt remapping (x86_64, `interrupts/` §3 `x86_64::remap`):
-`program_msi` and `program_vector` compose their message through
+`activate_msi` and `activate_vector` compose their message through
 `remap::compose_msi` for the function's source
 `msi::ir_source(device) -> Option<IrSource>` (requester ID; exact
 validation for a PCIe or bus-0 function, by bus for conventional PCI
@@ -176,7 +204,7 @@ entry. Entries stay bound per (function, slot) across `MsixTable::disable`
 rewrites its entry in place, so a function never holds more entries than
 it has slots.
 
-`program_msi` installs each vector's `Retarget` too (x86_64; `PCI-MSI`):
+`activate_msi` installs each vector's `Retarget` too (x86_64; `PCI-MSI`):
 under remapping each vector of the block moves its own entry (slot
 `IR_MSI_SLOT` + n); without remapping only a single-message function moves,
 its Message Address rewritten for the new APIC (Linux `msi_set_affinity`
@@ -786,7 +814,7 @@ bridge's own MSI-X table with one host vector per entry, clears
 VMCONFIG's `MSI_RMP_DIS` bit, and registers the entries with
 `vmd_irq::register_bridge_domain`, which installs a demux handler
 on each bridge vector. Child drivers see no API change:
-`MsixTable::program_vector` and `program_msi` check whether the
+`MsixTable::activate_vector` and `activate_msi` check whether the
 device lives on a registered VMD segment and, if so, substitute
 the remap message — the standard MSI address base carrying the
 *bridge entry index* in the destination field, data zero (the

@@ -1,6 +1,9 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 // SPDX-FileCopyrightText: NARF contributors
 // Linux kernel credits: see LICENSES.md.
+//
+// Queue-vector affinity follows Linux drivers/net/virtio_net.c
+// (virtnet_find_vqs, virtnet_set_affinity), at ~/git/linux ecd997b0189a.
 
 //! virtio-net over modern virtio-PCI transport (VirtIO 1.2 §5.1).
 //!   <https://docs.oasis-open.org/virtio/virtio/v1.2/virtio-v1.2.html>
@@ -93,6 +96,7 @@ use narf_bus::{BusDevice, BusDeviceCap};
 use narf_capabilities::{Cap, Write};
 use narf_io::pool::DmaPool;
 use narf_io::{alloc_coherent, DmaBuffer};
+use narf_lib::cpumask::CpuMask;
 use narf_lib::id::DomainId;
 use narf_lib::sync::IrqSafeSpinLock;
 
@@ -563,7 +567,8 @@ pub struct VirtioNetPci {
     pub irq_vector: Option<u8>,
     /// Per-RX-pair MSI-X IDT vectors, indexed by pair (queue `2*K`).
     /// `rx_irq_vectors[K] == Some(v)` means pair K's forwarder parks on
-    /// IRQ `v` (routed to pair K's CPU); `None` means it polls. Empty
+    /// IRQ `v` (affine to pair K's CPU group, `virtnet_set_affinity`);
+    /// `None` means it polls. Empty
     /// until `enable_rx_msix_all` runs; `rx_irq_vectors[0]` mirrors
     /// `irq_vector`. This is what makes a multi-queue NIC wake every
     /// forwarder on its own interrupt instead of pairs 1..N blind-sleeping.
@@ -582,8 +587,8 @@ pub struct VirtioNetPci {
     /// free slot (or the device rejected the binding) and link
     /// state stays poll-based via `link_up()`; `Some(v)` means the
     /// config-change watcher parks on `v` and republishes link
-    /// metadata on every config-change interrupt. Routed to the
-    /// BSP: config changes are rare, no per-pair affinity applies.
+    /// metadata on every config-change interrupt. Unmanaged, with no
+    /// affinity of its own (Linux `vp_request_msix_vectors`).
     pub config_irq_vector: Option<u8>,
     /// MSI-X table handle, retained across suspend so resume can
     /// re-enable the same programmed vectors without the probe-time
@@ -1982,17 +1987,19 @@ impl VirtioNetPci {
         self.cfg_phys
     }
 
-    /// Bind EVERY active RX queue pair to its own MSI-X vector, each routed
-    /// to the CPU its forwarder will run on, so no forwarder has to fall
-    /// back to a blind 2ms poll sleep between sparse frames. This is the
-    /// multi-queue completion of the old pair-0-only MSI-X setup.
+    /// Bind EVERY active RX queue pair to its own MSI-X vector, so no
+    /// forwarder has to fall back to a blind 2ms poll sleep between
+    /// sparse frames. This is the multi-queue completion of the old
+    /// pair-0-only MSI-X setup.
     /// Each pair's TX queue (2K+1) shares its RX queue's (2K) table
     /// slot — one vector per pair, which VirtIO 1.2 §4.1.5.2
     /// permits — so the pair's RX forwarder is the ISR consumer for
-    /// both queues (see `bind_tx_queue_shares`). The per-pair
-    /// routing CPU mirrors the forwarder placement in the
-    /// RX-forwarder spawn (`partition` ⇒ pair K → CPU K, else CPU 0) so
-    /// the RX IRQ lands locally on the core that services the queue.
+    /// both queues (see `bind_tx_queue_shares`). The vectors are placed
+    /// as Linux places them: allocated unmanaged (`virtnet_find_vqs` →
+    /// `virtio_find_vqs(.., NULL)`), then each pair's vector is given its
+    /// group of online CPUs as affinity and hint (`virtnet_set_affinity`
+    /// → `virtqueue_set_affinity` → `irq_set_affinity_and_hint`, for the
+    /// RX and the TX queue, which share it here).
     ///
     /// Best-effort per pair: a pair that can't get a vector (MSI-X table
     /// full, IDT exhausted) keeps `None` and its forwarder polls — correct,
@@ -2008,40 +2015,37 @@ impl VirtioNetPci {
         device: &BusDevice,
     ) -> Result<(), VirtioPciError> {
         let num_pairs = self.pairs.len();
-        // Mirror the forwarder placement decision (see the RX-forwarder
-        // spawn): with enough cores, pair K's forwarder is pinned to CPU K;
-        // otherwise all forwarders share the BSP. Route each queue's IRQ to
-        // the same CPU so the wake is local.
+        // The forwarder placement decision (see the RX-forwarder spawn):
+        // with enough cores, pair K's forwarder is pinned to CPU K;
+        // otherwise all forwarders share the BSP.
         let online = narf_lib::smp::online_count() as usize;
         let partition = num_pairs >= 2 && online > num_pairs;
         // Gate flow-affine TX on the same condition (see the `flow_affine`
         // field): sticky-queue TX only helps when forwarders own distinct CPUs.
         self.flow_affine = partition;
         // Per-queue MSI-X only PAYS OFF when each forwarder owns a core
-        // (`partition`): then pair K's RX IRQ lands on CPU K, a dedicated
-        // forwarder core, waking it without disturbing any worker. When
-        // forwarders SHARE a core with workers (`!partition` — a single-vCPU
-        // guest, or a single-threaded server like redis), an extra queue's IRQ
-        // instead INTERRUPTS the busy worker core on every burst (~5% redis
-        // throughput at smp=1). So bind a vector for pairs 1..N only under
-        // `partition`; pair 0 always keeps its (BSP) MSI-X. Ungated pairs fall
-        // back to the polled cadence — exactly the pre-per-queue behaviour.
+        // (`partition`). When forwarders SHARE a core with workers
+        // (`!partition` — a single-vCPU guest, or a single-threaded server
+        // like redis), an extra queue's IRQ instead INTERRUPTS the busy
+        // worker core on every burst (~5% redis throughput at smp=1). So
+        // bind a vector for pairs 1..N only under `partition`; pair 0
+        // always keeps its MSI-X. Ungated pairs fall back to the polled
+        // cadence — exactly the pre-per-queue behaviour.
         let msix_pairs = if partition { num_pairs } else { 1 };
-        let mut targets: alloc::vec::Vec<(u16, u32)> = alloc::vec::Vec::with_capacity(msix_pairs);
-        for k in 0..msix_pairs {
-            let cpu = if partition { k } else { 0 };
-            // Fall back to the BSP's APIC id (cpu 0) if the topology lookup
-            // fails or an MSI cannot name the CPU — delivery still works,
-            // just not core-local.
-            let apic = narf_interrupts::msi_target_apic_id(cpu);
-            targets.push((2 * k as u16, apic));
-        }
+        let queues: alloc::vec::Vec<u16> = (0..msix_pairs).map(|k| 2 * k as u16).collect();
         // SAFETY: caller owns the device exclusively.
         let (table, bindings) =
-            unsafe { crate::pci::enable_msix_rx_queues(&self.common, cap, device, &targets) }?;
+            unsafe { crate::pci::enable_msix_rx_queues(&self.common, cap, device, &queues) }?;
         // Share each pair's vector with its TX queue (see
         // `bind_tx_queue_shares`): one vector per pair, not per queue.
         self.bind_tx_queue_shares(&bindings);
+        // `virtnet_set_affinity` over the active pairs.
+        let masks = virtnet_affinity_masks(&narf_lib::smp::online_bitmap(), num_pairs);
+        for (b, mask) in bindings.iter().zip(&masks) {
+            if let Some(v) = b.idt_vector {
+                let _ = narf_interrupts::affinity::irq_set_affinity_and_hint(v, Some(mask));
+            }
+        }
         self.irq_vector = bindings.first().and_then(|b| b.idt_vector);
         self.rx_irq_vectors = bindings.iter().map(|b| b.idt_vector).collect();
         *self.msix.lock() = Some(table);
@@ -2082,8 +2086,8 @@ impl VirtioNetPci {
     }
 
     /// Bind the device-config-change MSI-X vector (`msix_config`,
-    /// common-cfg 0x10, VirtIO 1.2 §4.1.5.2) to a fresh IDT vector
-    /// routed to the BSP, so link/config changes arrive as an
+    /// common-cfg 0x10, VirtIO 1.2 §4.1.5.2) to a fresh unmanaged IDT
+    /// vector, so link/config changes arrive as an
     /// interrupt instead of waiting for a `link_up()` poll. Uses
     /// the table retained by `enable_rx_msix_all` — never
     /// re-discovers it (a fresh `enable_msix` resets the slot
@@ -2103,8 +2107,6 @@ impl VirtioNetPci {
         cap: &Cap<BusDeviceCap, Write>,
         device: &BusDevice,
     ) -> Result<u8, VirtioPciError> {
-        // Config changes are rare; route to the BSP.
-        let apic = narf_interrupts::apic_id_of_cpu(0).unwrap_or(0);
         let mut guard = self.msix.lock();
         if guard.is_none() {
             // SAFETY: caller owns the device.
@@ -2114,7 +2116,7 @@ impl VirtioNetPci {
         }
         let table = guard.as_mut().ok_or(VirtioPciError::BarMapFailed)?;
         // SAFETY: caller owns the device's BAR exclusively.
-        let (v, slot) = unsafe { alloc_msix_config_vector(&mut *table, apic) }?;
+        let (v, slot) = unsafe { alloc_msix_config_vector(&mut *table) }?;
         // SAFETY: caller owns the common-cfg region exclusively.
         if !unsafe { bind_config_msix_vector(&self.common, slot) } {
             return Err(VirtioPciError::BarMapFailed);
@@ -3742,6 +3744,35 @@ pub(crate) fn rx_csum_deliver(hdr_flags: u8, payload: &[u8]) -> bool {
     }
 }
 
+/// Linux `virtnet_set_affinity`'s masks: the `curr_queue_pairs` pairs
+/// take consecutive groups of the `online` CPUs, `num_cpu / pairs` each
+/// (at least one) and the first `num_cpu % pairs` one more, walking the
+/// online CPUs in order and wrapping (`for_each_online_cpu_wrap`), so with
+/// more pairs than CPUs the CPUs are reused round-robin. Element `i` is
+/// pair `i`'s mask.
+pub(crate) fn virtnet_affinity_masks(online: &CpuMask, curr_queue_pairs: usize) -> Vec<CpuMask> {
+    let pairs = curr_queue_pairs.max(1);
+    let num_cpu = online.count();
+    let stride = (num_cpu / pairs).max(1);
+    let stragglers = if num_cpu >= pairs { num_cpu % pairs } else { 0 };
+    let mut start = 0;
+    let mut masks = Vec::with_capacity(pairs);
+    for i in 0..pairs {
+        let mut group_size = stride + usize::from(i < stragglers);
+        let mut mask = CpuMask::EMPTY;
+        for cpu in online.iter_wrap(start) {
+            if group_size == 0 {
+                start = cpu;
+                break;
+            }
+            group_size -= 1;
+            mask.set(cpu);
+        }
+        masks.push(mask);
+    }
+    masks
+}
+
 // ── Driver-match registration ────────────────────────────────────────
 
 /// Every bound virtio-net device. A modern host can attach more than
@@ -4068,7 +4099,7 @@ fn register_net_interface(idx: usize, bus_info: alloc::string::String) {
 
     // Core-partitioned RX placement. Under multi-queue with enough cores,
     // give each per-queue forwarder its OWN low CPU (pair K → CPU K, pair
-    // 0 on the BSP where its MSI-X lands) and reserve those cores so the
+    // 0 on the BSP) and reserve those cores so the
     // scheduler steers user-task workers to the REMAINING cores
     // (`reserve_rx_forwarder_cores`). This spreads RX dispatch across
     // cores WITHOUT the forwarders contending the AP-biased workers — the
@@ -4086,7 +4117,8 @@ fn register_net_interface(idx: usize, bus_info: alloc::string::String) {
     for pair_idx in 0..num_pairs {
         let rx_prod = Arc::clone(&rx_prod);
         // Each pair parks on its OWN MSI-X vector (`enable_rx_msix_all`
-        // routed pair K's IRQ to CPU K). A `None` entry (MSI-X table/IDT
+        // made pair K's IRQ affine to pair K's CPU group, as Linux
+        // `virtnet_set_affinity` does). A `None` entry (MSI-X table/IDT
         // exhausted, or single-queue) falls back to the polled cadence
         // below — correct, just without the per-queue IRQ fast-path.
         let irq = rx_irq_vectors.get(pair_idx).copied().flatten();
@@ -7252,7 +7284,7 @@ mod tx_tests {
     /// the slots come out 0..4 and a 6th allocation fails; on a
     /// 1-slot table pair 0 takes the only slot and the config
     /// allocation fails. Exercises the real `MsixTable` allocator
-    /// via the synthetic table (no MMIO: `program_vector` is
+    /// via the synthetic table (no MMIO: `activate_vector` is
     /// hardware-only, covered by the live-device smokes).
     fn smoke_virtio_net_msix_alloc_order() -> TestResult {
         let run = || -> Result<(), &'static str> {
@@ -7280,6 +7312,42 @@ mod tx_tests {
         }
     }
     kernel_test_in!("drivers/virtio/net-pci", smoke_virtio_net_msix_alloc_order);
+
+    /// Queue-pair IRQ affinity follows Linux `virtnet_set_affinity`:
+    /// `num_cpu / pairs` online CPUs per pair in CPU order, the first
+    /// `num_cpu % pairs` pairs one more, wrapping round-robin when there
+    /// are more pairs than CPUs.
+    fn smoke_virtio_net_set_affinity_matches_linux() -> TestResult {
+        let m = |cpus: &[usize]| cpus.iter().copied().collect::<CpuMask>();
+        let cases: [(CpuMask, usize, Vec<CpuMask>); 4] = [
+            (
+                CpuMask::first_n(8),
+                4,
+                alloc::vec![m(&[0, 1]), m(&[2, 3]), m(&[4, 5]), m(&[6, 7])],
+            ),
+            (
+                CpuMask::first_n(7),
+                3,
+                alloc::vec![m(&[0, 1, 2]), m(&[3, 4]), m(&[5, 6])],
+            ),
+            (
+                CpuMask::first_n(2),
+                3,
+                alloc::vec![m(&[0]), m(&[1]), m(&[0])],
+            ),
+            (m(&[0, 2, 5]), 2, alloc::vec![m(&[0, 2]), m(&[5])]),
+        ];
+        for (online, pairs, want) in cases {
+            if virtnet_affinity_masks(&online, pairs) != want {
+                return TestResult::Fail("virtnet_set_affinity masks differ from Linux");
+            }
+        }
+        TestResult::Pass
+    }
+    kernel_test_in!(
+        "drivers/virtio/net-pci",
+        smoke_virtio_net_set_affinity_matches_linux
+    );
 
     /// Config-change link republish (gap 10 + gap 12 mechanism):
     /// `refresh_link_from_status` must follow the device-cfg

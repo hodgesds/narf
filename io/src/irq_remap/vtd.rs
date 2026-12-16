@@ -496,19 +496,27 @@ impl Unit {
     }
 
     /// Write the fault-event message and unmask it (Linux `dmar_msi_write`
-    /// then `dmar_msi_unmask`): physical destination, fixed delivery, bits
-    /// 31:8 of an x2APIC destination in `FEUADDR`.
+    /// then `dmar_msi_unmask`).
     fn program_fault_event(&self) {
+        if self.write_fault_msg() {
+            self.regs.write32(DMAR_FECTL_REG, 0);
+        }
+    }
+
+    /// Write the fault-event message (Linux `dmar_msi_write`): physical
+    /// destination, fixed delivery, bits 31:8 of an x2APIC destination in
+    /// `FEUADDR`. `false` before one is set.
+    fn write_fault_msg(&self) -> bool {
         let ev = self.fault_event.load(Ordering::Acquire);
         if ev & FAULT_EVENT_SET == 0 {
-            return;
+            return false;
         }
         let (vector, dest) = (ev as u8, (ev >> 8) as u32);
         self.regs.write32(DMAR_FEDATA_REG, u32::from(vector));
         self.regs
             .write32(DMAR_FEADDR_REG, 0xFEE0_0000 | ((dest & 0xff) << 12));
         self.regs.write32(DMAR_FEUADDR_REG, dest & !0xff);
-        self.regs.write32(DMAR_FECTL_REG, 0);
+        true
     }
 
     /// Log and clear the recorded faults (Linux `dmar_fault`); returns how
@@ -806,9 +814,21 @@ impl VtdIr {
     }
 
     /// Deliver every unit's fault events to `vector` on APIC `dest` (Linux
-    /// `dmar_set_interrupt`), then clear what was recorded before. `false`
-    /// when `dest` does not fit the 8-bit destination without x2APIC mode.
+    /// `dmar_set_interrupt`), then clear what was recorded before
+    /// (`enable_drhd_fault_handling`). `false` when `dest` does not fit the
+    /// 8-bit destination without x2APIC mode.
     pub fn set_fault_interrupt(&self, vector: u8, dest: u32) -> bool {
+        if !self.program_fault_interrupt(vector, dest) {
+            return false;
+        }
+        self.handle_fault_interrupt();
+        true
+    }
+
+    /// [`Self::set_fault_interrupt`] without clearing the recorded faults:
+    /// the chip half of the interrupt's startup, run under the interrupt
+    /// core's descriptor lock.
+    pub fn program_fault_interrupt(&self, vector: u8, dest: u32) -> bool {
         if !self.eim && dest > 0xff {
             return false;
         }
@@ -818,7 +838,28 @@ impl VtdIr {
                 Ordering::Release,
             );
             u.program_fault_event();
-            u.poll_faults();
+        }
+        true
+    }
+
+    /// The fault-event interrupt's `irq_set_affinity` (Linux
+    /// `msi_domain_set_affinity` → `dmar_msi_write`): aim every unit's
+    /// message at APIC `dest`, keeping its vector and mask. `false`, with
+    /// nothing changed, when `dest` does not fit without x2APIC mode.
+    pub fn retarget_fault_interrupt(&self, dest: u32) -> bool {
+        if !self.eim && dest > 0xff {
+            return false;
+        }
+        for u in &self.units {
+            let ev = u.fault_event.load(Ordering::Acquire);
+            if ev & FAULT_EVENT_SET == 0 {
+                continue;
+            }
+            u.fault_event.store(
+                FAULT_EVENT_SET | (u64::from(dest) << 8) | (ev & 0xff),
+                Ordering::Release,
+            );
+            u.write_fault_msg();
         }
         true
     }

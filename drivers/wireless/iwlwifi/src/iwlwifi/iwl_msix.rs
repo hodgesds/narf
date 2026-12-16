@@ -246,16 +246,25 @@ impl QueueVectorPlan {
         }
     }
 
-    /// CPU a queue's vector/pump pair spreads to: queue 0 (the
-    /// fallback/control queue) stays on CPU 0 and the RSS data queues
-    /// spread from CPU 1, wrapping when queues outnumber CPUs. This
-    /// is the affinity-hint candidate for the servicing phase; it
-    /// pins no task by itself.
-    pub const fn cpu_for_queue(self, queue: u8, online_cpus: u32) -> Option<u32> {
-        if queue >= self.queues || online_cpus == 0 {
+    /// The CPU Linux `iwl_pcie_irq_set_affinity` hints queue `queue`'s
+    /// vector to (`irq_set_affinity_hint`), `None` for a vector it leaves
+    /// to the interrupt core. Only the RSS queues of the per-queue layout
+    /// get one: not the default queue 0, not the non-RX `def_irq` entry,
+    /// and nothing in the single layout (no RSS vector of its own, like
+    /// Linux's MSI fallback). The per-queue layout shares no vector, so
+    /// Linux's loop runs `i` = 1 .. `num_rxqs - 1` with `offset` = 2 and
+    /// RSS queue `q` gets `cpumask_next(q - 2, cpu_online_mask)`: the first
+    /// online CPU at or after `q - 1`.
+    #[cfg(feature = "builtin")]
+    pub fn affinity_hint_cpu(
+        self,
+        queue: u8,
+        online: &narf_lib::cpumask::CpuMask,
+    ) -> Option<usize> {
+        if !self.per_queue || queue == 0 || queue >= self.queues {
             None
         } else {
-            Some(queue as u32 % online_cpus)
+            online.next_set(usize::from(queue) - 1)
         }
     }
 }
@@ -351,11 +360,17 @@ impl Interrupts {
             vector,
             shared,
         };
+        // `pci_enable_msix_range` + `request_threaded_irq` with no affinity
+        // request: the interrupt core places the vector. The single layout
+        // has no RSS vector, so no `iwl_pcie_irq_set_affinity` hint applies
+        // ([`QueueVectorPlan::affinity_hint_cpu`]). Both entries carry the
+        // one host vector, and its chip hook is the last entry activated:
+        // the RX entry goes last so that it follows a later move.
         super::mmio::invoke(cap, || {
-            for slot in 0..2 {
+            for slot in [1, 0] {
                 // SAFETY: reserved entries and exclusive config/BAR ownership
                 // remain within the current capability invocation.
-                unsafe { this.table.program_vector(slot, 0, vector) }
+                unsafe { this.table.activate_vector(slot, vector, None) }
                     .map_err(|_| "cannot route Wi-Fi MSI-X")?;
             }
             Ok(())
@@ -655,14 +670,22 @@ mod tests {
         {
             return TestResult::Fail("per-queue plan mapping differs from the Linux layout");
         }
-        // Spread: fallback queue on CPU 0, data queues from CPU 1,
-        // wrapping past the online count; no CPUs, no assignment.
-        let spread = [0, 1, 0, 1];
-        if (0..4).any(|queue| per_queue.cpu_for_queue(queue, 2) != Some(spread[usize::from(queue)]))
-            || per_queue.cpu_for_queue(4, 2).is_some()
-            || per_queue.cpu_for_queue(0, 0).is_some()
+        // `iwl_pcie_irq_set_affinity`: no hint for the default queue, RSS
+        // queue q on `cpumask_next(q - 2, online)`; none in the single
+        // layout, past the queues, or without an online CPU there.
+        use narf_lib::cpumask::CpuMask;
+        let online = CpuMask::first_n(4);
+        let spread = [None, Some(0), Some(1), Some(2)];
+        let sparse = CpuMask::EMPTY.with(0).with(2).with(3);
+        let sparse_spread = [None, Some(0), Some(2), Some(2)];
+        if (0..4).any(|queue| {
+            per_queue.affinity_hint_cpu(queue, &online) != spread[usize::from(queue)]
+                || per_queue.affinity_hint_cpu(queue, &sparse) != sparse_spread[usize::from(queue)]
+                || single.affinity_hint_cpu(queue, &online).is_some()
+        }) || per_queue.affinity_hint_cpu(4, &online).is_some()
+            || per_queue.affinity_hint_cpu(1, &CpuMask::EMPTY).is_some()
         {
-            return TestResult::Fail("queue CPU spread differs from the pinned mapping");
+            return TestResult::Fail("queue affinity hint differs from iwl_pcie_irq_set_affinity");
         }
         TestResult::Pass
     }

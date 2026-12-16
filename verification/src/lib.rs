@@ -937,7 +937,7 @@ kernel_test!(smoke_x86_64_shoot_range_one_ipi);
 
 // `smoke_bus_msix_alloc_vector` migrated to bus/src/tests.rs (subsystem `"bus"`).
 
-// `smoke_bus_msix_program_vector_out_of_range` migrated to bus/src/tests.rs (subsystem `"bus"`).
+// `smoke_bus_msix_activate_vector_out_of_range` migrated to bus/src/tests.rs (subsystem `"bus"`).
 
 // `smoke_bus_bar_read_on_q35` migrated to bus/src/tests.rs (subsystem `"bus"`).
 

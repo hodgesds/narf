@@ -1,8 +1,9 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 // Copyright (C) 2026 Daniel Hodges
 // Related Linux source (v7.4-rc5): drivers/iommu/amd/init.c
-//   (iommu_init_irq, iommu_setup_msi, intcapxt_unmask_irq,
-//   amd_iommu_restart_log), drivers/iommu/amd/iommu.c
+//   (iommu_init_irq, iommu_setup_msi, __iommu_setup_intcapxt,
+//   intcapxt_unmask_irq, intcapxt_set_affinity, amd_iommu_restart_log),
+//   arch/x86/kernel/apic/msi.c (msi_set_affinity), drivers/iommu/amd/iommu.c
 //   (amd_iommu_handle_irq, amd_iommu_int_thread_evtlog),
 //   drivers/pci/msi/msi.c (msi_capability_init, __pci_write_msi_msg).
 //   https://github.com/torvalds/linux/blob/v7.4-rc5/drivers/iommu/amd/init.c
@@ -17,6 +18,10 @@
 //! remapping (`XTEn`). Linux uses `intcapxt` for every unit in that mode;
 //! NARF keeps the MSI while the destination fits, since every
 //! implementation has it (QEMU's amd-iommu has no XT registers).
+//!
+//! The interrupt core chooses the CPU, as Linux's vector domain does when
+//! the interrupt is requested (`request_threaded_irq` → `irq_startup`), and
+//! moves it later (`intcapxt_set_affinity`, `msi_set_affinity`).
 //!
 //! The handler acknowledges `EVT_INT`, drains the log (restarting it after
 //! an overflow), and looks at the status again while it still shows an
@@ -123,11 +128,24 @@ fn find_msi(cfg: &dyn ConfigSpace, bus: u8, devfn: u8) -> Option<u8> {
     None
 }
 
+/// How a unit with extended features `efr` reaches APIC `dest`, if it can:
+/// the MSI while the destination fits its 8 bits, else the XT register in
+/// x2APIC-mode remapping (`xt`).
+fn event_route(dest: u32, xt: bool, efr: u64) -> Option<EventIrqRoute> {
+    if dest <= 0xff {
+        Some(EventIrqRoute::Msi)
+    } else if xt && efr & FEATURE_X2APIC != 0 {
+        Some(EventIrqRoute::IntCapXt)
+    } else {
+        None
+    }
+}
+
 /// Turn the function's MSI off, then, with `msg`, write that message and
 /// enable one vector, unmasked (Linux `msi_capability_init` +
 /// `__pci_write_msi_msg`). `false`: `msg` given but the function has no
 /// MSI capability.
-fn program_msi(cfg: &dyn ConfigSpace, devid: u16, msg: Option<(u32, u16)>) -> bool {
+fn write_unit_msi(cfg: &dyn ConfigSpace, devid: u16, msg: Option<(u32, u16)>) -> bool {
     let (bus, devfn) = ((devid >> 8) as u8, devid as u8);
     let Some(cap) = find_msi(cfg, bus, devfn) else {
         return msg.is_none();
@@ -172,17 +190,26 @@ impl AmdVi {
         vector: u8,
         dest: u32,
     ) -> usize {
+        let taken = self.program_event_interrupt(cfg, vector, dest);
+        // Whatever was logged before the interrupt existed.
+        self.handle_event_interrupt();
+        taken
+    }
+
+    /// [`Self::set_event_interrupt`] without draining the logs: the chip
+    /// half of the interrupt's startup, run under the interrupt core's
+    /// descriptor lock.
+    fn program_event_interrupt(
+        &self,
+        cfg: &'static dyn ConfigSpace,
+        vector: u8,
+        dest: u32,
+    ) -> usize {
         *self.evt_cfg.lock() = Some(cfg);
         let xt = self.ir == IrMode::Ga { xt: true };
         let mut taken = 0;
         for u in &self.units {
-            let route = if dest <= 0xff {
-                Some(EventIrqRoute::Msi)
-            } else if xt && u.efr & FEATURE_X2APIC != 0 {
-                Some(EventIrqRoute::IntCapXt)
-            } else {
-                None
-            };
+            let route = event_route(dest, xt, u.efr);
             let packed = route.map_or(0, |route| {
                 pack(EventIrq {
                     route,
@@ -197,9 +224,62 @@ impl AmdVi {
                 u.evt_irq.store(0, Ordering::Release);
             }
         }
-        // Whatever was logged before the interrupt existed.
-        self.handle_event_interrupt();
         taken
+    }
+
+    /// The event-log interrupt's `irq_set_affinity` (Linux
+    /// `intcapxt_set_affinity`; `msi_set_affinity` for a unit's MSI): aim
+    /// every unit that raises it at APIC `dest`. A unit's MSI keeps its
+    /// vector, so only its Message Address is rewritten (one aligned store);
+    /// the XT register is written whole. A unit whose route changes (the
+    /// destination crossed 255) is programmed again. `false`, with nothing
+    /// changed, when a unit could not reach `dest`.
+    fn retarget_event_interrupt(&self, dest: u32) -> bool {
+        let Some(cfg) = *self.evt_cfg.lock() else {
+            return false;
+        };
+        let xt = self.ir == IrMode::Ga { xt: true };
+        let live = || {
+            self.units
+                .iter()
+                .filter_map(|u| unpack(u.evt_irq.load(Ordering::Acquire)).map(|e| (u, e)))
+        };
+        if live().any(|(u, _)| event_route(dest, xt, u.efr).is_none()) {
+            return false;
+        }
+        for (u, e) in live() {
+            let Some(route) = event_route(dest, xt, u.efr) else {
+                continue;
+            };
+            let moved = EventIrq {
+                route,
+                vector: e.vector,
+                dest,
+            };
+            u.evt_irq.store(pack(moved), Ordering::Release);
+            if route != e.route {
+                self.program_event_irq(u, cfg);
+                continue;
+            }
+            match route {
+                EventIrqRoute::Msi => {
+                    let (bus, devfn) = ((u.devid >> 8) as u8, u.devid as u8);
+                    if let Some(cap) = find_msi(cfg, bus, devfn) {
+                        cfg.write32(
+                            bus,
+                            devfn,
+                            cap + PCI_MSI_ADDRESS_LO,
+                            0xFEE0_0000 | (dest << 12),
+                        );
+                    }
+                }
+                EventIrqRoute::IntCapXt => {
+                    u.regs()
+                        .write64(MMIO_INTCAPXT_EVT, intcapxt(e.vector, dest));
+                }
+            }
+        }
+        true
     }
 
     /// Program unit `u`'s stored event-log interrupt, or turn it off;
@@ -209,19 +289,19 @@ impl AmdVi {
         feature_set(r, CONTROL_EVT_INT_EN, false);
         let Some(e) = unpack(u.evt_irq.load(Ordering::Acquire)) else {
             feature_set(r, CONTROL_INTCAPXT_EN, false);
-            program_msi(cfg, u.devid, None);
+            write_unit_msi(cfg, u.devid, None);
             return false;
         };
         match e.route {
             EventIrqRoute::Msi => {
                 feature_set(r, CONTROL_INTCAPXT_EN, false);
                 let msg = (0xFEE0_0000 | (e.dest << 12), u16::from(e.vector));
-                if !program_msi(cfg, u.devid, Some(msg)) {
+                if !write_unit_msi(cfg, u.devid, Some(msg)) {
                     return false;
                 }
             }
             EventIrqRoute::IntCapXt => {
-                program_msi(cfg, u.devid, None);
+                write_unit_msi(cfg, u.devid, None);
                 r.write64(MMIO_INTCAPXT_EVT, intcapxt(e.vector, e.dest));
                 feature_set(r, CONTROL_INTCAPXT_EN, true);
             }
@@ -255,19 +335,50 @@ impl AmdVi {
     }
 }
 
-/// Give the live backend its event-log interrupt: a vector of its own on
-/// this CPU, named [`EVENT_IRQ_NAME`]. When no unit can raise it the
-/// vector goes back and the logs stay polled.
+/// Give the live backend its event-log interrupt: a vector of its own,
+/// named [`EVENT_IRQ_NAME`], on the CPU the interrupt core chooses (Linux
+/// `iommu_setup_msi` / `__iommu_setup_intcapxt`: an unmanaged interrupt
+/// with the default affinity, placed by the vector domain at
+/// `request_threaded_irq`). When no unit can raise it the vector goes back
+/// and the logs stay polled.
+///
+/// LINUX-GAP: Linux allocates on the IOMMU function's NUMA node
+/// (`dev_to_node`); narf-io sits below narf-bus's `dev_to_node`, so the
+/// descriptor has no node.
 pub(super) fn install(hw: &'static AmdVi) {
+    use narf_interrupts::affinity::{self, AffinityError, Retarget};
     let Ok(vector) = narf_interrupts::vector::alloc() else {
         return;
     };
     narf_interrupts::dispatch::install_handler_named(vector, EVENT_IRQ_NAME, 0, event_isr);
-    // SAFETY: the local APIC is up (the IOMMU comes up after it).
-    let dest = unsafe { narf_interrupts::current_cpu_target_id() };
-    if hw.set_event_interrupt(&crate::pci_cfg::PortConfig, vector, dest) == 0 {
+    let started = affinity::irq_domain_alloc_desc(vector, None, None).is_ok()
+        && affinity::irq_startup(vector, &mut |cpu, _masked| {
+            let dest = narf_interrupts::apic_id_of_cpu(cpu).ok_or(AffinityError::Chip)?;
+            if hw.program_event_interrupt(&crate::pci_cfg::PortConfig, vector, dest) == 0 {
+                return Err(AffinityError::Chip);
+            }
+            Ok(Some(Retarget {
+                kind: "AMD-Vi-MSI",
+                retarget: event_irq_retarget,
+                cookie: 0,
+            }))
+        })
+        .is_ok();
+    if !started {
         narf_interrupts::dispatch::remove_handler(vector, EVENT_IRQ_NAME, 0);
         let _ = narf_interrupts::vector::free(vector);
+        return;
+    }
+    // Whatever was logged before the interrupt existed.
+    hw.handle_event_interrupt();
+}
+
+/// [`Retarget`](narf_interrupts::affinity::Retarget) of the event-log
+/// interrupt: move every unit's to logical CPU `cpu`.
+fn event_irq_retarget(_cookie: u64, _vector: u8, cpu: usize) -> bool {
+    match (super::active(), narf_interrupts::apic_id_of_cpu(cpu)) {
+        (Some(hw), Some(dest)) => hw.retarget_event_interrupt(dest),
+        _ => false,
     }
 }
 

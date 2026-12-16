@@ -39,10 +39,20 @@ const ALLOWED_LOW: u32 = 4; // linux: PPSMC_MSG_SetAllowedFeaturesMaskLow
 const ENABLE_FEATURES: u32 = 6; // linux: PPSMC_MSG_EnableAllSmuFeatures
 const RUNNING_LOW: u32 = 0xc; // linux: PPSMC_MSG_GetRunningSmuFeaturesLow
 const RUNNING_HIGH: u32 = 0xd; // linux: PPSMC_MSG_GetRunningSmuFeaturesHigh
+use crate::amdgpu_dpm_level::{ForcedLevel, Umd};
+use crate::amdgpu_navi22_power_profile::{ActivityMonitor, ACTIVITY_MONITOR_BYTES};
 /// GFXCLK performance levels, shared with the Navi48 owner.
 pub use crate::amdgpu_smu_navi48::GfxLevel;
+use crate::amdgpu_workload_profile::{PowerProfile, SIENNA_CICHLID_WORKLOAD_MAP};
 const SET_SOFT_MIN_BY_FREQ: u32 = 0x19; // linux: PPSMC_MSG_SetSoftMinByFreq
 const SET_WORKLOAD_MASK: u32 = 0x22; // linux: PPSMC_MSG_SetWorkloadMask
+const SET_GPO_FEATURE_PMASK: u32 = 0x45; // linux: PPSMC_MSG_SetGpoFeaturePMask
+const DISALLOW_GPO: u32 = 0x56; // linux: PPSMC_MSG_DisallowGpo
+/// `sienna_cichlid_gpo_control`: PMFW from 58.37.0 takes DisallowGpo;
+/// older PMFW takes a SetGpoFeaturePMask of PACE|DEM.
+const GPO_DISALLOW_FIRMWARE: u32 = 0x003a_2500;
+// linux-lit: 1=GFX_GPO_PACE_MASK; 2=GFX_GPO_DEM_MASK
+const GPO_PACE_DEM: u32 = 0x3;
 const SET_SOFT_MAX_BY_FREQ: u32 = 0x1a; // linux: PPSMC_MSG_SetSoftMaxByFreq
 const MIN_DPM_FREQ: u32 = 0x1d; // linux: PPSMC_MSG_GetMinDpmFreq
 const MAX_DPM_FREQ: u32 = 0x1e; // linux: PPSMC_MSG_GetMaxDpmFreq
@@ -63,6 +73,25 @@ const POWER_DOWN_VCN: u32 = 0x2b; // linux: PPSMC_MSG_PowerDownVcn
 const POWER_UP_JPEG: u32 = 0x2c; // linux: PPSMC_MSG_PowerUpJpeg
                                  // linux-lit: 22=FEATURE_MM_DPM_PG_BIT
 const MM_DPM_PG: u64 = 1 << 22;
+// linux-lit: 1=FEATURE_DPM_GFXCLK_BIT
+const DPM_GFXCLK: u64 = 1 << 1;
+// linux-lit: 2=FEATURE_DPM_GFX_GPO_BIT
+const DPM_GFX_GPO: u64 = 1 << 2;
+/// `smu_v11_0_gfx_ulv_control`'s feature.
+// linux-lit: 18=FEATURE_GFX_ULV_BIT
+const GFX_ULV: u64 = 1 << 18;
+/// `smu_v11_0_deep_sleep_control`'s features, in its order: DS_GFXCLK,
+/// DS_UCLK, DS_FCLK, DS_SOCCLK, DS_LCLK.
+// linux-lit: 12=FEATURE_DS_GFXCLK_BIT; 17=FEATURE_DS_UCLK_BIT; 14=FEATURE_DS_FCLK_BIT; 13=FEATURE_DS_SOCCLK_BIT; 15=FEATURE_DS_LCLK_BIT
+const DEEP_SLEEP: [u64; 5] = [1 << 12, 1 << 17, 1 << 14, 1 << 13, 1 << 15];
+/// The `PPCLK_e` clocks `smu_v11_0_set_performance_level` moves, with the
+/// feature that gates each (`smu_cmn_clk_dpm_is_enabled`).
+// linux-lit: 0=PPCLK_GFXCLK; 1=PPCLK_SOCCLK; 2=PPCLK_UCLK; 5=FEATURE_DPM_SOCCLK_BIT
+const LEVEL_CLOCKS: [(u32, u64); 3] = [
+    (0, DPM_GFXCLK),
+    (2, crate::amdgpu_navi22_power_policy::SMU_DPM_UCLK),
+    (1, crate::amdgpu_navi22_power_policy::SMU_DPM_SOCCLK),
+];
 /// The only feature bits the opt-in power-saving path may switch at runtime
 /// (amdgpu_navi22_power_policy): UCLK/FCLK DPM with memory rail scaling,
 /// DS_* and GFX ULV, GFXOFF and MMHUB/ATHUB PG. Never a protection bit.
@@ -164,7 +193,8 @@ pub enum Error {
     Revoked,
     Busy,
     Timeout,
-    /// A timed-out sensor query still owns the mailbox and transfer buffer.
+    /// A timed-out command still owns the mailbox and transfer buffer
+    /// (Linux `-ETIME` from the pre-poll).
     TelemetryPending,
     DeviceGone,
     Rejected(u32),
@@ -307,8 +337,9 @@ pub enum State {
     DisplayPowerReady,
     /// A runtime telemetry/thermal command is in flight; cancellation keeps it.
     Runtime,
-    /// Only a late firmware acknowledgement can release a timed-out sensor query.
-    AwaitingTelemetry {
+    /// A runtime command timed out: only its late firmware reply releases
+    /// the mailbox (Linux's pre-poll before the next message).
+    AwaitingReply {
         display_power_ready: bool,
     },
     Failed,
@@ -585,6 +616,34 @@ struct Engine<I: Io> {
     /// (`sienna_cichlid_populate_umd_state_clk`) and serves every later
     /// `AMDGPU_INFO_SENSOR_*_PSTATE_*` read from it.
     pstates: Option<crate::amdgpu_info_stats::Pstates>,
+    /// `smu->workload_refcount`, `power_profile_mode` and `workload_mask`.
+    profiles: crate::amdgpu_workload_profile::ProfileRefs,
+    /// `smu->custom_profile_params`, allocated by the first CUSTOM use.
+    custom_profile: Option<crate::amdgpu_navi22_power_profile::CustomParams>,
+    /// `smu_dpm_context.dpm_level` and `saved_dpm_level`.
+    dpm_level: ForcedLevel,
+    saved_level: ForcedLevel,
+    /// GFX ULV / deep-sleep bits the UMD stable pstate switched off, to
+    /// switch back on when it ends.
+    umd_features: u64,
+}
+/// `sienna_cichlid_set_power_profile_mode`'s CUSTOM argument check: no
+/// parameters, or ten whose first is a clock index below three (NARF also
+/// refuses a negative index, which Linux would use to index its array).
+/// The clock such a write records.
+fn custom_clock(params: &[i64]) -> Result<Option<usize>, Error> {
+    use crate::amdgpu_navi22_power_profile::{CUSTOM_CLOCKS, CUSTOM_PARAMS};
+    if params.is_empty() {
+        return Ok(None);
+    }
+    if params.len() != CUSTOM_PARAMS {
+        return Err(Error::Invalid);
+    }
+    usize::try_from(params[0])
+        .ok()
+        .filter(|clock| *clock < CUSTOM_CLOCKS)
+        .map(Some)
+        .ok_or(Error::Invalid)
 }
 /// SMU11 PPSMC result codes, as decoded by Linux's smu_msg_v1_decode_response.
 fn mailbox_complete(response: u32) -> Result<bool, Error> {
@@ -855,39 +914,65 @@ impl<I: Io> Engine<I> {
         self.protection = result.ok().map(|status| status.enabled & PROTECTION);
         result
     }
-    /// A late reply completes the old read. Discard its payload before allowing
-    /// any caller to zero the DMA buffer or submit another command.
-    fn check_runtime_mailbox(&mut self) -> Result<(), Error> {
+    /// Linux's pre-poll (`smu_msg_v1_send_msg`): a command that timed out
+    /// still owns the mailbox, so the next runtime command first waits up
+    /// to the message timeout for its late reply. A completed reply (OK or
+    /// a PMFW rejection) releases the mailbox and the caller proceeds, a
+    /// transfer buffer included: the late reply has landed before anyone
+    /// rewrites it. A mailbox still busy after the wait refuses the new
+    /// command without sending it (Linux's `-ETIME`; here
+    /// `TelemetryPending`), and the next command polls again. An
+    /// unknown reply is Linux's `SMU_FW_HANG` (`-EREMOTEIO`): terminal.
+    async fn check_runtime_mailbox(&mut self) -> Result<(), Error> {
         if let Some(error) = self.runtime_error {
             return Err(error);
         }
-        if let State::AwaitingTelemetry {
+        let State::AwaitingReply {
             display_power_ready,
         } = self.state
-        {
+        else {
+            return Ok(());
+        };
+        let deadline = narf_time::Deadline::after_ms(MESSAGE_TIMEOUT_MS);
+        #[cfg(feature = "kernel-test")]
+        let mut polls = self.io.wait_poll_limit();
+        loop {
             match self
                 .access(|io| io.read(RESPONSE))
                 .and_then(mailbox_complete)
             {
-                Ok(false) => return Err(Error::TelemetryPending),
                 Ok(true) | Err(Error::Rejected(_)) => {
                     self.state = if display_power_ready {
                         State::DisplayPowerReady
                     } else {
                         State::PowerReady
                     };
+                    return Ok(());
                 }
+                Ok(false) => {}
                 Err(error) => {
                     self.runtime_error = Some(error);
                     self.state = State::Failed;
                     return Err(error);
                 }
             }
+            #[cfg(feature = "kernel-test")]
+            if let Some(left) = &mut polls {
+                if *left == 0 {
+                    return Err(Error::TelemetryPending);
+                }
+                *left -= 1;
+                narf_scheduler::yield_now().await;
+                continue;
+            }
+            if deadline.expired() {
+                return Err(Error::TelemetryPending);
+            }
+            narf_time::SleepUntil::new(narf_time::Deadline::after_ms(1).as_instant()).await;
         }
-        Ok(())
     }
-    fn begin_runtime(&mut self) -> Result<State, Error> {
-        self.check_runtime_mailbox()?;
+    async fn begin_runtime(&mut self) -> Result<State, Error> {
+        self.check_runtime_mailbox().await?;
         let resume = self.state;
         if !matches!(resume, State::PowerReady | State::DisplayPowerReady) {
             return Err(Error::Busy);
@@ -895,11 +980,19 @@ impl<I: Io> Engine<I> {
         self.state = State::Runtime;
         Ok(resume)
     }
-    /// A clean PMFW rejection leaves the mailbox idle and the owner reusable,
-    /// as in Linux. A timeout in a state-changing operation is terminal.
+    /// As in Linux, a clean PMFW rejection leaves the mailbox idle and a
+    /// timeout leaves the command pending in it ([`check_runtime_mailbox`]
+    /// waits for its reply before the next command); neither retires the
+    /// owner. Any other failure (an unknown reply, a removed device, a
+    /// revoked capability) is terminal.
+    ///
+    /// [`check_runtime_mailbox`]: Self::check_runtime_mailbox
     fn end_runtime<T>(&mut self, resume: State, result: &Result<T, Error>) {
         self.state = match result {
             Ok(_) | Err(Error::Rejected(_)) => resume,
+            Err(Error::Timeout) => State::AwaitingReply {
+                display_power_ready: resume == State::DisplayPowerReady,
+            },
             Err(error) => {
                 self.runtime_error = Some(*error);
                 State::Failed
@@ -917,7 +1010,7 @@ impl<I: Io> Engine<I> {
     /// smu_v11_0_get_dpm_ultimate_freq: fixed boot MCLK when UCLK DPM
     /// is disabled, otherwise the PMFW UCLK range (PPCLK_UCLK == 2).
     async fn memory_range(&mut self, boot_khz: u64) -> Result<(u64, u64), Error> {
-        let resume = self.begin_runtime()?;
+        let resume = self.begin_runtime().await?;
         let result = async {
             let enabled = self.running().await?;
             if enabled & crate::amdgpu_navi22_power_policy::SMU_DPM_UCLK == 0 {
@@ -963,7 +1056,7 @@ impl<I: Io> Engine<I> {
         if let Some(pstates) = self.pstates {
             return Ok(pstates);
         }
-        let resume = self.begin_runtime()?;
+        let resume = self.begin_runtime().await?;
         let result = async {
             let enabled = self.running().await?;
             let gfx_fallback = if enabled & (1 << 1) == 0 {
@@ -983,12 +1076,7 @@ impl<I: Io> Engine<I> {
             let memory_peak = self.pstate_max(2, memory_fallback).await?;
             // sienna_cichlid_populate_umd_state_clk; *_UMD_PSTATE_PROFILING_*
             // in sienna_cichlid_ppt.h, in MHz, not instantaneous clocks.
-            let (gfx_standard, memory_standard) = match self.profile.psp_version {
-                (11, 0, 7 | 11) => (1825, 1000),
-                (11, 0, 12) => (1950, 676),
-                (11, 0, 13) => (2200, 1000),
-                _ => return Err(Error::Unsupported),
-            };
+            let [gfx_standard, memory_standard, _] = self.umd_standard()?;
             Ok((
                 crate::amdgpu_info_stats::Pstates {
                     gfx_standard,
@@ -1016,17 +1104,15 @@ impl<I: Io> Engine<I> {
         };
         result.map(|(pstates, _)| pstates)
     }
-    /// A sensor query that timed out leaves its command in the mailbox:
-    /// only the late acknowledgement releases it (`check_runtime_mailbox`).
+    /// A sensor query that timed out leaves its command in the mailbox, as
+    /// every runtime command does ([`end_runtime`](Self::end_runtime)); the
+    /// reader sees `TelemetryPending`.
     fn end_sensor<T>(&mut self, resume: State, result: Result<T, Error>) -> Result<T, Error> {
-        if matches!(result, Err(Error::Timeout)) {
-            self.state = State::AwaitingTelemetry {
-                display_power_ready: resume == State::DisplayPowerReady,
-            };
-            return Err(Error::TelemetryPending);
-        }
         self.end_runtime(resume, &result);
-        result
+        match result {
+            Err(Error::Timeout) => Err(Error::TelemetryPending),
+            result => result,
+        }
     }
     /// Linux `smu_cmn_get_metrics_table`: SMU -> DRAM of TABLE_SMU_METRICS
     /// into the retained driver table, unless the last transfer is within
@@ -1042,7 +1128,7 @@ impl<I: Io> Engine<I> {
         }
         // A cached table is admitted like a transfer: a failed, busy or
         // powered-down owner answers with its error, not with old data.
-        let resume = self.begin_runtime()?;
+        let resume = self.begin_runtime().await?;
         if let Some((at, bytes)) = &self.metrics {
             if self.io.now_ns().saturating_sub(*at) <= METRICS_CACHE_NS {
                 self.state = resume;
@@ -1069,7 +1155,7 @@ impl<I: Io> Engine<I> {
     /// every `power1_cap` read for MP1 11.0.7/11/12/13 (`smu_get_power_limit`).
     async fn power_limit(&mut self) -> Result<u32, Error> {
         let table = u32::from(self.limits.ok_or(Error::Invalid)?.ppt_table_w);
-        let resume = self.begin_runtime()?;
+        let resume = self.begin_runtime().await?;
         let result = async {
             if self.running().await? & telemetry::FEATURE_PPT == 0 {
                 return Ok(table);
@@ -1090,7 +1176,7 @@ impl<I: Io> Engine<I> {
         if watts == 0 || watts > 0xffff {
             return Err(Error::Invalid);
         }
-        let resume = self.begin_runtime()?;
+        let resume = self.begin_runtime().await?;
         let result = async {
             if self.running().await? & telemetry::FEATURE_PPT == 0 {
                 return Err(Error::Unsupported);
@@ -1106,7 +1192,7 @@ impl<I: Io> Engine<I> {
     /// each index returns that level in MHz. The DPM level table behind a
     /// `pp_dpm_*` file.
     async fn dpm_levels(&mut self, clock: u32) -> Result<Vec<u32>, Error> {
-        let resume = self.begin_runtime()?;
+        let resume = self.begin_runtime().await?;
         let result = async {
             let raw = self.command(DPM_FREQ_BY_INDEX, clock << 16 | 0xff).await?;
             let count = crate::amdgpu_info_stats::last_dpm_index(raw).ok_or(Error::Invalid)?;
@@ -1168,7 +1254,7 @@ impl<I: Io> Engine<I> {
     /// then `smu_v11_0_process_pending_interrupt` re-arms AC/DC delivery.
     async fn enable_thermal_alert(&mut self) -> Result<Alert, Error> {
         let limits = self.limits.ok_or(Error::Invalid)?;
-        let resume = self.begin_runtime()?;
+        let resume = self.begin_runtime().await?;
         let result = async {
             let mut alert = Alert {
                 armed: false,
@@ -1220,7 +1306,7 @@ impl<I: Io> Engine<I> {
     }
     /// `smu_v11_0_ack_ac_dc_interrupt` (AC/DC context of the SMU interrupt).
     async fn reenable_acdc(&mut self) -> Result<(), Error> {
-        let resume = self.begin_runtime()?;
+        let resume = self.begin_runtime().await?;
         let result = self.command(REENABLE_ACDC_INTERRUPT, 0).await.map(|_| ());
         self.end_runtime(resume, &result);
         result
@@ -1236,7 +1322,7 @@ impl<I: Io> Engine<I> {
             return Err(Error::Invalid);
         }
         let policy = self.power_policy.ok_or(Error::Invalid)?;
-        let resume = self.begin_runtime()?;
+        let resume = self.begin_runtime().await?;
         let result = async {
             let base = if resume == State::DisplayPowerReady {
                 policy.display_allowed().map_err(|_| Error::Unsupported)?
@@ -1286,41 +1372,388 @@ impl<I: Io> Engine<I> {
         self.end_runtime(resume, &result);
         result
     }
-    /// `smu_v11_0_gfx_off_control`: AllowGfxOff / DisallowGfxOff, only once
-    /// the opt-in enabled FEATURE_GFXOFF through `update_features`.
-    /// `smu_v11_0_set_performance_level` restricted to GFXCLK, through
-    /// `smu_v11_0_set_soft_freq_limited_range`: SoftMax then SoftMin, with
-    /// 0xffff/0 as PMFW's automatic bounds. Memory and SoC clocks stay with
-    /// the display owner's admitted floors, so no admission reruns.
-    async fn set_gfx_level(&mut self, level: GfxLevel) -> Result<(), Error> {
-        let resume = self.begin_runtime()?;
-        let result = async {
-            let clk = 0u32 << 16; // linux-lit: 0=PPCLK_GFXCLK
-            let (min, max) = match level {
-                GfxLevel::Auto => (0, 0xffff),
-                GfxLevel::Low | GfxLevel::High => {
+    /// `smu_v11_0_set_performance_level` for sienna_cichlid, through
+    /// `smu_v11_0_set_soft_freq_limited_range` (SoftMax then SoftMin, only
+    /// for a clock whose DPM runs, 0xffff/0 as PMFW's automatic bounds).
+    /// GFXCLK, UCLK and SOCCLK take the level's bounds: the table minimum
+    /// or maximum (`GetMinDpmFreq`/`GetMaxDpmFreq`), the UMD profiling
+    /// clocks, or automatic. NARF divergence (`amdgpu_dpm_level`): `low` and
+    /// `high` pin GFXCLK only and leave UCLK/SOCCLK automatic, so the
+    /// display's DAL hard minimums stay the only memory/SoC floor. `manual`
+    /// sends nothing; `perf_determinism` is refused.
+    async fn set_level_clocks(
+        &mut self,
+        level: ForcedLevel,
+        running: u64,
+        standard: [u32; 3],
+    ) -> Result<(), Error> {
+        #[derive(Clone, Copy)]
+        enum Bound {
+            Auto,
+            Min,
+            Max,
+            Fixed(u32),
+        }
+        use Bound::*;
+        let bounds = match level {
+            ForcedLevel::Auto => [Some(Auto); 3],
+            ForcedLevel::Low => [Some(Min), Some(Auto), Some(Auto)],
+            ForcedLevel::High => [Some(Max), Some(Auto), Some(Auto)],
+            ForcedLevel::ProfileStandard => standard.map(|mhz| Some(Fixed(mhz))),
+            ForcedLevel::ProfileMinSclk => [Some(Min), None, None],
+            ForcedLevel::ProfileMinMclk => [None, Some(Min), None],
+            ForcedLevel::ProfilePeak => [Some(Max); 3],
+            ForcedLevel::Manual | ForcedLevel::ProfileExit => return Ok(()),
+            ForcedLevel::PerfDeterminism => return Err(Error::Invalid),
+        };
+        for ((clock, feature), bound) in LEVEL_CLOCKS.into_iter().zip(bounds) {
+            let Some(bound) = bound else { continue };
+            if running & feature == 0 {
+                continue;
+            }
+            let clk = clock << 16;
+            let (min, max) = match bound {
+                Auto => (0, 0xffff),
+                Fixed(mhz) => (mhz, mhz),
+                Min | Max => {
                     let min = self.command(MIN_DPM_FREQ, clk).await?;
                     let max = self.command(MAX_DPM_FREQ, clk).await?;
                     if min == 0 || min > max || max > u32::from(u16::MAX) {
                         return Err(Error::Invalid);
                     }
-                    let pinned = if level == GfxLevel::High { max } else { min };
+                    let pinned = if matches!(bound, Max) { max } else { min };
                     (pinned, pinned)
                 }
             };
             self.command(SET_SOFT_MAX_BY_FREQ, clk | max).await?;
             self.command(SET_SOFT_MIN_BY_FREQ, clk | min).await?;
-            Ok(())
+        }
+        Ok(())
+    }
+    /// `sienna_cichlid_populate_umd_state_clk`: the profiling GFXCLK,
+    /// MEMCLK and SOCCLK (`*_UMD_PSTATE_PROFILING_*`, sienna_cichlid_ppt.h).
+    fn umd_standard(&self) -> Result<[u32; 3], Error> {
+        match self.profile.psp_version {
+            (11, 0, 7 | 11) => Ok([1825, 1000, 960]),
+            (11, 0, 12) => Ok([1950, 676, 960]),
+            (11, 0, 13) => Ok([2200, 1000, 960]),
+            _ => Err(Error::Unsupported),
+        }
+    }
+    /// `smu_cmn_feature_update_enable_state` for one mask: Low then High.
+    async fn feature_set(&mut self, mask: u64, enable: bool) -> Result<(), Error> {
+        let (low, high) = if enable {
+            (ENABLE_FEATURES_LOW, ENABLE_FEATURES_HIGH)
+        } else {
+            (DISABLE_FEATURES_LOW, DISABLE_FEATURES_HIGH)
+        };
+        self.command(low, mask as u32).await?;
+        self.command(high, (mask >> 32) as u32).await.map(|_| ())
+    }
+    /// `sienna_cichlid_gpo_control`, only while DPM_GFX_GPO runs.
+    async fn gpo_control(&mut self, enable: bool, running: u64) -> Result<(), Error> {
+        if running & DPM_GFX_GPO == 0 {
+            return Ok(());
+        }
+        let firmware = self.versions.ok_or(Error::Invalid)?.firmware;
+        let (message, argument) = match (firmware < GPO_DISALLOW_FIRMWARE, enable) {
+            (true, true) => (SET_GPO_FEATURE_PMASK, GPO_PACE_DEM),
+            (true, false) => (SET_GPO_FEATURE_PMASK, 0),
+            (false, true) => (DISALLOW_GPO, 0),
+            (false, false) => (DISALLOW_GPO, 1),
+        };
+        self.command(message, argument).await.map(|_| ())
+    }
+    /// The SMU half of `smu_enable_umd_pstate`. Entry: GPO off, then GFX
+    /// ULV, then deep sleep (DS_GFXCLK, DS_UCLK, DS_FCLK, DS_SOCCLK,
+    /// DS_LCLK); exit in reverse. Linux switches the bits its driver allowed
+    /// (`smu_cmn_feature_is_supported`); NARF allows ULV and deep sleep only
+    /// through the power-saving opt-in, so the bits running at entry are the
+    /// ones switched off and back on. Like Linux, a PMFW refusal does not
+    /// stop the sequence; a timeout or a lost device does, since no further
+    /// message may follow an unanswered one.
+    async fn umd_pstate(&mut self, enter: bool, running: u64) -> Result<(), Error> {
+        fn tolerate(result: Result<(), Error>) -> Result<(), Error> {
+            match result {
+                Err(Error::Rejected(_)) => Ok(()),
+                result => result,
+            }
+        }
+        if enter {
+            tolerate(self.gpo_control(false, running).await)?;
+            for bit in core::iter::once(GFX_ULV).chain(DEEP_SLEEP) {
+                if running & bit != 0 {
+                    tolerate(self.feature_set(bit, false).await)?;
+                    self.umd_features |= bit;
+                }
+            }
+        } else {
+            for bit in DEEP_SLEEP.into_iter().chain(core::iter::once(GFX_ULV)) {
+                if self.umd_features & bit != 0 {
+                    tolerate(self.feature_set(bit, true).await)?;
+                    self.umd_features &= !bit;
+                }
+            }
+            tolerate(self.gpo_control(true, running).await)?;
+        }
+        Ok(())
+    }
+    /// `amdgpu_dpm_force_performance_level` → `smu_force_performance_level`:
+    /// an unchanged level is a no-op; `profile_exit` resolves to the saved
+    /// level and is refused outside a profiling level; entering or leaving
+    /// the profiling levels runs the UMD stable-pstate sequence, which is
+    /// undone if the clocks are refused. Then, outside `manual`, the
+    /// workload profile is re-sent if it changed
+    /// (`smu_adjust_power_state_dynamic`, whose result Linux ignores).
+    async fn force_performance_level(&mut self, requested: ForcedLevel) -> Result<(), Error> {
+        let Some(step) =
+            crate::amdgpu_dpm_level::transition(self.dpm_level, self.saved_level, requested)
+                .map_err(|_| Error::Invalid)?
+        else {
+            return Ok(());
+        };
+        if matches!(
+            step.target,
+            ForcedLevel::PerfDeterminism | ForcedLevel::ProfileExit
+        ) {
+            return Err(Error::Invalid);
+        }
+        let standard = if step.target == ForcedLevel::ProfileStandard {
+            self.umd_standard()?
+        } else {
+            [0; 3]
+        };
+        self.bump_ready()?;
+        let resume = self.begin_runtime().await?;
+        let result = async {
+            let running = self.running().await?;
+            match step.umd {
+                Umd::Enter => self.umd_pstate(true, running).await?,
+                Umd::Exit => self.umd_pstate(false, running).await?,
+                Umd::Stay => {}
+            }
+            let set = self.set_level_clocks(step.target, running, standard).await;
+            // "If new level failed, retain the umd state as before", while
+            // the mailbox is still free to take the reverse sequence.
+            if let Err(Error::Rejected(_)) = set {
+                let _ = match step.umd {
+                    Umd::Enter => self.umd_pstate(false, running).await,
+                    Umd::Exit => self.umd_pstate(true, running).await,
+                    Umd::Stay => Ok(()),
+                };
+            }
+            set
         }
         .await;
+        let mut mailbox = result;
+        if result.is_ok() {
+            self.dpm_level = step.target;
+            self.saved_level = step.saved;
+            if !crate::amdgpu_dpm_level::freezes_workload(step.target) {
+                mailbox = self.bump_profiles(None).await;
+            }
+        }
+        self.end_runtime(resume, &mailbox);
+        result
+    }
+    /// `smu_handle_task(AMD_PP_TASK_COMPLETE_INIT)`: outside `manual`, send
+    /// the boot workload profile (`BOOTUP_DEFAULT`, firmware mask 0x1).
+    async fn complete_init(&mut self) -> Result<(), Error> {
+        if crate::amdgpu_dpm_level::freezes_workload(self.dpm_level) {
+            return Ok(());
+        }
+        self.bump_ready()?;
+        let resume = self.begin_runtime().await?;
+        let result = self.bump_profiles(None).await;
         self.end_runtime(resume, &result);
         result
     }
+    /// The activity-monitor table and the driver table share the retained
+    /// transfer buffer; it is the board table's until that is parsed.
+    fn tables_ready(&self) -> Result<(), Error> {
+        if self.limits.is_none() || self.power_memory.is_none() {
+            return Err(Error::Invalid);
+        }
+        Ok(())
+    }
+    /// A bump re-applies the CUSTOM coefficients while the user's profile
+    /// is CUSTOM, which needs the transfer buffer: check before the runtime
+    /// state is entered, so a missing table is not a firmware failure.
+    fn bump_ready(&self) -> Result<(), Error> {
+        if self.profiles.user() == PowerProfile::Custom {
+            self.tables_ready()?;
+        }
+        Ok(())
+    }
+    /// `smu_cmn_update_table(SMU_TABLE_ACTIVITY_MONITOR_COEFF, bit, .., false)`:
+    /// TransferTableSmu2Dram into zeroed staging (an acknowledged but
+    /// unwritten table reads as zeros), then the HDP-invalidated read.
+    async fn read_activity_monitor(&mut self, workload_bit: u8) -> Result<ActivityMonitor, Error> {
+        use crate::amdgpu_navi22_power_profile::transfer_argument;
+        self.access_table(|io, memory| io.write_table(memory, &[0; ACTIVITY_MONITOR_BYTES]))?;
+        self.command(TRANSFER_TO_DRIVER, transfer_argument(workload_bit))
+            .await?;
+        let mut bytes = [0; ACTIVITY_MONITOR_BYTES];
+        self.access_table(|io, memory| io.read_table(memory, &mut bytes))?;
+        Ok(ActivityMonitor(bytes))
+    }
+    /// `smu_cmn_update_table(.., true)`: HDP-flushed staging write, then
+    /// TransferTableDram2Smu.
+    async fn write_activity_monitor(
+        &mut self,
+        workload_bit: u8,
+        table: &ActivityMonitor,
+    ) -> Result<(), Error> {
+        use crate::amdgpu_navi22_power_profile::transfer_argument;
+        self.access_table(|io, memory| io.write_table(memory, &table.0))?;
+        self.command(TRANSFER_TABLE, transfer_argument(workload_bit))
+            .await
+            .map(|_| ())
+    }
+    /// `sienna_cichlid_set_power_profile_mode` for the profile mask `mask`:
+    /// with CUSTOM in it, record a new CUSTOM write's coefficients, merge
+    /// every recorded clock into PMFW's CUSTOM activity-monitor table
+    /// (`sienna_cichlid_set_power_profile_mode_coeff`); without it, forget
+    /// them. Then `SetWorkloadMask` of the firmware bits. A failure clears
+    /// the set flag of the clock this call recorded. `custom` was checked
+    /// by [`custom_clock`].
+    async fn apply_profile_mask(&mut self, mask: u32, custom: &[i64]) -> Result<(), Error> {
+        use crate::amdgpu_navi22_power_profile::{CUSTOM_CLOCKS, CUSTOM_PARAMS};
+        let backend =
+            crate::amdgpu_workload_profile::backend_mask(mask, &SIENNA_CICHLID_WORKLOAD_MAP);
+        let mut recorded = None;
+        if mask & 1 << PowerProfile::Custom as u32 != 0 {
+            let mut params = self
+                .custom_profile
+                .unwrap_or([[0; CUSTOM_PARAMS]; CUSTOM_CLOCKS]);
+            if let Some(clock) = custom_clock(custom)? {
+                params[clock][0] = 1;
+                params[clock][1..].copy_from_slice(&custom[1..]);
+                recorded = Some(clock);
+            }
+            self.custom_profile = Some(params);
+            // linux-lit: 6=WORKLOAD_PPLIB_CUSTOM_BIT
+            let custom_bit = 6;
+            let coefficients = async {
+                let mut table = self.read_activity_monitor(custom_bit).await?;
+                table.apply(&params);
+                self.write_activity_monitor(custom_bit, &table).await
+            }
+            .await;
+            if let Err(error) = coefficients {
+                self.forget_custom_clock(recorded);
+                return Err(error);
+            }
+        } else if let Some(params) = &mut self.custom_profile {
+            *params = [[0; CUSTOM_PARAMS]; CUSTOM_CLOCKS];
+        }
+        if let Err(error) = self.command(SET_WORKLOAD_MASK, backend).await {
+            self.forget_custom_clock(recorded);
+            return Err(error);
+        }
+        Ok(())
+    }
+    fn forget_custom_clock(&mut self, clock: Option<usize>) {
+        if let (Some(clock), Some(params)) = (clock, &mut self.custom_profile) {
+            params[clock][0] = 0;
+        }
+    }
+    /// `smu_bump_power_profile_mode`: send the referenced profiles when they
+    /// differ from the mask PMFW last accepted.
+    async fn bump_profiles(&mut self, custom: Option<&[i64]>) -> Result<(), Error> {
+        let Some(mask) = self.profiles.pending() else {
+            return Ok(());
+        };
+        self.apply_profile_mask(mask, custom.unwrap_or(&[])).await?;
+        self.profiles.applied(mask);
+        Ok(())
+    }
+    /// `smu_switch_power_profile`: take or drop one reference on a driver
+    /// profile (below CUSTOM) and re-send the mask if it changed; a failed
+    /// send undoes the reference. Under `manual` the references and the
+    /// mask stay as they are.
+    async fn switch_power_profile(
+        &mut self,
+        profile: PowerProfile,
+        enable: bool,
+    ) -> Result<(), Error> {
+        if profile as u8 >= PowerProfile::Custom as u8 {
+            return Err(Error::Invalid);
+        }
+        if crate::amdgpu_dpm_level::freezes_workload(self.dpm_level) {
+            return Ok(());
+        }
+        self.bump_ready()?;
+        let resume = self.begin_runtime().await?;
+        if enable {
+            self.profiles.get(profile);
+        } else {
+            self.profiles.put(profile);
+        }
+        let result = self.bump_profiles(None).await;
+        if result.is_err() {
+            if enable {
+                self.profiles.put(profile);
+            } else {
+                self.profiles.get(profile);
+            }
+        }
+        self.end_runtime(resume, &result);
+        result
+    }
+    /// `smu_set_power_profile_mode` (`pp_power_profile_mode` writes): swap
+    /// the user's profile reference and re-send. CUSTOM always re-sends, so
+    /// new coefficients reach PMFW. A failure restores the previous user
+    /// profile (Linux drops the new reference but does not retake the old).
+    async fn set_power_profile_mode(
+        &mut self,
+        profile: PowerProfile,
+        params: &[i64],
+    ) -> Result<(), Error> {
+        let custom = profile == PowerProfile::Custom;
+        if SIENNA_CICHLID_WORKLOAD_MAP[profile as usize].is_none()
+            || (!custom && !params.is_empty())
+        {
+            return Err(Error::Invalid);
+        }
+        custom_clock(params)?;
+        if custom {
+            self.tables_ready()?;
+        } else if profile == self.profiles.user() {
+            return Ok(());
+        }
+        let resume = self.begin_runtime().await?;
+        if custom {
+            self.profiles.forget_applied();
+        }
+        let old = self.profiles.select_user(profile);
+        let result = self.bump_profiles(custom.then_some(params)).await;
+        if result.is_err() {
+            self.profiles.restore_user(profile, old);
+        }
+        self.end_runtime(resume, &result);
+        result
+    }
+    /// `sienna_cichlid_get_power_profile_mode`'s reads: the activity-monitor
+    /// table of every listed profile, and the user's profile.
+    async fn power_profiles(&mut self) -> Result<(Vec<ActivityMonitor>, PowerProfile), Error> {
+        self.tables_ready()?;
+        let resume = self.begin_runtime().await?;
+        let result = async {
+            let mut tables = Vec::new();
+            for (_, bit) in crate::amdgpu_navi22_power_profile::listed_profiles() {
+                tables.push(self.read_activity_monitor(bit).await?);
+            }
+            Ok(tables)
+        }
+        .await;
+        self.end_runtime(resume, &result);
+        result.map(|tables| (tables, self.profiles.user()))
+    }
     /// `smu_v11_0_set_soft_freq_limited_range` for one `PPCLK_e` domain:
-    /// SoftMax then SoftMin, the order `set_gfx_level` uses. A
-    /// `pp_dpm_*` pin passes the same frequency for both bounds; unlike
-    /// the GFXCLK-only level path this reaches UCLK, SOCCLK and FCLK
-    /// too, so the caller owns the display-floor consequences (see
+    /// SoftMax then SoftMin, the order `set_level_clocks` uses. A
+    /// `pp_dpm_*` pin passes the same frequency for both bounds and also
+    /// reaches FCLK, so the caller owns the display-floor consequences (see
     /// `amdgpu_pp_dpm`).
     async fn set_soft_range(
         &mut self,
@@ -1335,7 +1768,7 @@ impl<I: Io> Engine<I> {
         if min_mhz == 0 || min_mhz > max_mhz || max_mhz > u32::from(u16::MAX) {
             return Err(Error::Invalid);
         }
-        let resume = self.begin_runtime()?;
+        let resume = self.begin_runtime().await?;
         let result = async {
             let clk = clock << 16;
             self.command(SET_SOFT_MAX_BY_FREQ, clk | max_mhz).await?;
@@ -1346,30 +1779,20 @@ impl<I: Io> Engine<I> {
         self.end_runtime(resume, &result);
         result
     }
-    /// `PPSMC_MSG_SetWorkloadMask` (`smu_v11_0_7_ppsmc.h`: 0x22): the
-    /// FULLSCREEN_3D hint Linux sends on first GFX use
-    /// (`amdgpu_gfx_profile_ring_begin_use`) and clears after a second
-    /// idle (`amdgpu_gfx_profile_idle_work_handler`). A clean PMFW
-    /// rejection leaves the owner reusable, as for every other runtime
-    /// message; a timeout is terminal.
-    async fn set_workload_mask(&mut self, mask: u32) -> Result<(), Error> {
-        let resume = self.begin_runtime()?;
-        let result = self.command(SET_WORKLOAD_MASK, mask).await.map(|_| ());
-        self.end_runtime(resume, &result);
-        result
-    }
     /// The PMFW running feature mask (`smu_cmn_get_enabled_mask`).
     async fn running_features(&mut self) -> Result<u64, Error> {
-        let resume = self.begin_runtime()?;
+        let resume = self.begin_runtime().await?;
         let result = self.running().await;
         self.end_runtime(resume, &result);
         result
     }
+    /// `smu_v11_0_gfx_off_control`: AllowGfxOff / DisallowGfxOff, only once
+    /// the opt-in enabled FEATURE_GFXOFF through `update_features`.
     async fn gfx_off_control(&mut self, allow: bool) -> Result<(), Error> {
         if self.gating_allowed & crate::amdgpu_navi22_power_policy::SMU_GFXOFF == 0 {
             return Err(Error::Invalid);
         }
-        let resume = self.begin_runtime()?;
+        let resume = self.begin_runtime().await?;
         let message = if allow { ALLOW_GFXOFF } else { DISALLOW_GFXOFF };
         let result = self.command(message, 0).await.map(|_| ());
         self.end_runtime(resume, &result);
@@ -1381,7 +1804,7 @@ impl<I: Io> Engine<I> {
     /// while MM_DPM_PG runs, as Linux does. False when it does not run and
     /// nothing was sent.
     async fn power_up_media(&mut self, instances: [bool; 2]) -> Result<bool, Error> {
-        let resume = self.begin_runtime()?;
+        let resume = self.begin_runtime().await?;
         let result = async {
             if self.running().await? & MM_DPM_PG == 0 {
                 return Ok(false);
@@ -1397,7 +1820,7 @@ impl<I: Io> Engine<I> {
         result
     }
     async fn set_vcn_power(&mut self, instances: [bool; 2], on: bool) -> Result<bool, Error> {
-        let resume = self.begin_runtime()?;
+        let resume = self.begin_runtime().await?;
         let result = async {
             if self.running().await? & MM_DPM_PG == 0 {
                 return Ok(false);
@@ -1418,7 +1841,7 @@ impl<I: Io> Engine<I> {
         result
     }
     async fn enable_display_power(&mut self) -> Result<(), Error> {
-        self.check_runtime_mailbox()?;
+        self.check_runtime_mailbox().await?;
         if self.state == State::DisplayPowerReady {
             return self.access(|_| ());
         }
@@ -1646,6 +2069,11 @@ impl Smu {
                 gating_allowed: 0,
                 metrics: None,
                 pstates: None,
+                profiles: crate::amdgpu_workload_profile::ProfileRefs::new(),
+                custom_profile: None,
+                dpm_level: ForcedLevel::Auto,
+                saved_level: ForcedLevel::Auto,
+                umd_features: 0,
             },
         })
     }
@@ -1761,10 +2189,20 @@ impl Smu {
     ) -> Result<bool, Error> {
         self.engine.set_vcn_power(instances, on).await
     }
-    /// `power_dpm_force_performance_level` for GFXCLK; see
-    /// [`Engine::set_gfx_level`]. Rejection leaves the owner reusable.
-    pub async fn set_gfx_level(&mut self, level: GfxLevel) -> Result<(), Error> {
-        self.engine.set_gfx_level(level).await
+    /// `power_dpm_force_performance_level`; see
+    /// [`Engine::force_performance_level`]. `Invalid` refuses the level
+    /// before any message (`profile_exit` outside a profiling level,
+    /// `perf_determinism`); a rejection leaves the owner reusable.
+    pub async fn force_performance_level(&mut self, level: ForcedLevel) -> Result<(), Error> {
+        self.engine.force_performance_level(level).await
+    }
+    /// The level last applied (`smu_dpm_context.dpm_level`).
+    pub fn performance_level(&self) -> ForcedLevel {
+        self.engine.dpm_level
+    }
+    /// `AMD_PP_TASK_COMPLETE_INIT`: send the boot workload profile.
+    pub async fn complete_init(&mut self) -> Result<(), Error> {
+        self.engine.complete_init().await
     }
     /// Set the PPT0 power limit in watts through PMFW; see
     /// [`Engine::set_ppt_limit`].
@@ -1786,11 +2224,30 @@ impl Smu {
     ) -> Result<(), Error> {
         self.engine.set_soft_range(clock, min_mhz, max_mhz).await
     }
-    /// FULLSCREEN_3D workload hint (`PPSMC_MSG_SetWorkloadMask`, 0x22 on
-    /// SMU 11.0.7): `amdgpu_workload_profile::FULLSCREEN_3D_MASK` on first
-    /// GFX use, `CLEAR_MASK` on idle. Rejection leaves the owner reusable.
-    pub(crate) async fn set_workload_mask(&mut self, mask: u32) -> Result<(), Error> {
-        self.engine.set_workload_mask(mask).await
+    /// `amdgpu_dpm_switch_power_profile`: the GFX submitter takes the
+    /// FULLSCREEN_3D reference on first use and drops it after an idle
+    /// second (`PPSMC_MSG_SetWorkloadMask`, 0x22 on SMU 11.0.7). Rejection
+    /// leaves the owner reusable.
+    pub(crate) async fn switch_power_profile(
+        &mut self,
+        profile: PowerProfile,
+        enable: bool,
+    ) -> Result<(), Error> {
+        self.engine.switch_power_profile(profile, enable).await
+    }
+    /// A `pp_power_profile_mode` write; see
+    /// [`Engine::set_power_profile_mode`].
+    pub async fn set_power_profile_mode(
+        &mut self,
+        profile: PowerProfile,
+        params: &[i64],
+    ) -> Result<(), Error> {
+        self.engine.set_power_profile_mode(profile, params).await
+    }
+    /// The tables behind a `pp_power_profile_mode` read, and the user's
+    /// profile.
+    pub async fn power_profiles(&mut self) -> Result<(Vec<ActivityMonitor>, PowerProfile), Error> {
+        self.engine.power_profiles().await
     }
     /// The PMFW running feature mask, for `pp_features`.
     pub async fn running_features(&mut self) -> Result<u64, Error> {

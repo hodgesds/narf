@@ -30,7 +30,9 @@
 //! - **Devices** (`its_create_device`): each DeviceID gets a real ITT
 //!   (`nr_ites × ITT_entry_size`, 256-byte aligned) and `MAPD` carries its
 //!   address and `Size = ilog2(nr_ites) - 1`; later maps reuse it;
-//!   [`unmap_event`] / [`free_device`] tear down with DISCARD / MAPD V=0.
+//!   [`unmap_event`] / [`free_device`] tear down with DISCARD / MAPD V=0,
+//!   and freeing a vector releases the events on its LPI
+//!   (`release_vector`, `its_irq_domain_free`).
 //! - **Commands**: a 64 KiB queue under `CMD_LOCK`, bounded `GITS_CREADR`
 //!   polling, wrap handling, and `GITS_CREADR.Stalled` reported as an error.
 //!
@@ -101,8 +103,18 @@ struct Device {
     itt_pa: u64,
     itt_order: u8,
     nr_ites: u32,
-    /// `(event, lpi)` pairs currently mapped.
-    events: Vec<(u32, u32)>,
+    /// Events currently mapped.
+    events: Vec<Event>,
+}
+
+/// One mapped event: its LPI, and the redistributor of the collection it
+/// targets, which a later command's SYNC on it must name
+/// (`dev_event_to_col`).
+#[derive(Copy, Clone)]
+struct Event {
+    id: u32,
+    lpi: u32,
+    target: u64,
 }
 
 static STATE: IrqSafeSpinLock<Option<Its>> = IrqSafeSpinLock::new(None);
@@ -765,11 +777,11 @@ pub unsafe fn create_device(device_id: u32, nvecs: u32) -> Result<DeviceInfo, It
     Ok(info(&its.devices[i], its.typer))
 }
 
-/// Map `(device_id, event_id)` → `lpi_intid` on `collection` (MAPD on
-/// first use with a [`DEFAULT_DEVICE_EVENTS`]-entry ITT, then MAPTI, enable
-/// bit, INV, SYNC). Re-mapping the same event moves it (DISCARD first).
-/// Only collection 0 (the BSP) is mapped; any other collection is routed
-/// there.
+/// Map `(device_id, event_id)` → `lpi_intid` on logical CPU `cpu`'s
+/// collection (MAPD on first use with a [`DEFAULT_DEVICE_EVENTS`]-entry
+/// ITT, then MAPTI, enable bit, INV, SYNC). Re-mapping the same event to
+/// another LPI moves it (DISCARD first); to the same LPI it only targets
+/// `cpu` (MOVI).
 ///
 /// # Safety
 /// `init_bsp` succeeded; `device_id` is the caller's device.
@@ -777,9 +789,8 @@ pub unsafe fn map_event(
     device_id: u32,
     event_id: u32,
     lpi_intid: u32,
-    collection: u16,
+    cpu: usize,
 ) -> Result<(), ItsError> {
-    let _ = collection;
     if !(LPI_BASE..LPI_BASE + NUM_LPIS).contains(&lpi_intid) {
         return Err(ItsError::LpiOutOfRange);
     }
@@ -793,33 +804,47 @@ pub unsafe fn map_event(
     if event_id >= its.devices[i].nr_ites {
         return Err(ItsError::EventOutOfRange);
     }
-    let prev = its.devices[i]
-        .events
-        .iter()
-        .position(|&(e, _)| e == event_id);
+    let prev = its.devices[i].events.iter().position(|e| e.id == event_id);
     if let Some(p) = prev {
-        if its.devices[i].events[p].1 == lpi_intid {
+        if its.devices[i].events[p].lpi == lpi_intid {
+            let (icid, target) = collection_for(its, cpu)?;
+            submit(&[
+                itsc::cmd_movi(device_id, event_id, icid),
+                itsc::cmd_sync(target),
+            ])?;
+            its.devices[i].events[p].target = target;
             return Ok(());
         }
     }
+    // `its_irq_domain_activate`: MAPTI straight to the collection of the
+    // CPU the core chose (`its_select_cpu`), SYNC on its redistributor.
+    let (icid, target) = collection_for(its, cpu)?;
     set_lpi_config(its, lpi_intid, true);
-    let target = its.rd_target;
     let d = &its.devices[i];
-    let mut cmds: Vec<Cmd> = Vec::with_capacity(5);
+    let mut cmds: Vec<Cmd> = Vec::with_capacity(6);
     if new {
         cmds.push(mapd(d, true));
     }
-    if prev.is_some() {
+    if let Some(p) = prev {
         cmds.push(itsc::cmd_discard(device_id, event_id));
+        let old = d.events[p].target;
+        if old != target {
+            cmds.push(itsc::cmd_sync(old));
+        }
     }
-    cmds.push(itsc::cmd_mapti(device_id, event_id, lpi_intid, 0));
+    cmds.push(itsc::cmd_mapti(device_id, event_id, lpi_intid, icid));
     cmds.push(itsc::cmd_inv(device_id, event_id));
     cmds.push(itsc::cmd_sync(target));
     submit(&cmds)?;
+    let event = Event {
+        id: event_id,
+        lpi: lpi_intid,
+        target,
+    };
     let d = &mut its.devices[i];
     match prev {
-        Some(p) => d.events[p].1 = lpi_intid,
-        None => d.events.push((event_id, lpi_intid)),
+        Some(p) => d.events[p] = event,
+        None => d.events.push(event),
     }
     Ok(())
 }
@@ -876,21 +901,53 @@ fn collection_for(its: &Its, cpu: usize) -> Result<(u16, u64), ItsError> {
 /// `init_bsp` succeeded; the event was mapped by [`map_event`] for the
 /// caller's device.
 pub unsafe fn move_event(device_id: u32, event_id: u32, cpu: usize) -> Result<(), ItsError> {
-    let g = STATE.lock();
-    let its = g.as_ref().ok_or(ItsError::NotInitialised)?;
-    let mapped = its
-        .devices
-        .iter()
-        .find(|d| d.id == device_id)
-        .is_some_and(|d| d.events.iter().any(|&(e, _)| e == event_id));
-    if !mapped {
-        return Err(ItsError::UnknownDevice);
-    }
+    let mut g = STATE.lock();
+    let its = g.as_mut().ok_or(ItsError::NotInitialised)?;
+    let (i, p) = event_slot(its, device_id, event_id)?;
     let (icid, target) = collection_for(its, cpu)?;
     submit(&[
         itsc::cmd_movi(device_id, event_id, icid),
         itsc::cmd_sync(target),
-    ])
+    ])?;
+    its.devices[i].events[p].target = target;
+    Ok(())
+}
+
+/// `(device, event)` indices of a mapped event.
+fn event_slot(its: &Its, device_id: u32, event_id: u32) -> Result<(usize, usize), ItsError> {
+    let i = its
+        .devices
+        .iter()
+        .position(|d| d.id == device_id)
+        .ok_or(ItsError::UnknownDevice)?;
+    let p = its.devices[i]
+        .events
+        .iter()
+        .position(|e| e.id == event_id)
+        .ok_or(ItsError::UnknownDevice)?;
+    Ok((i, p))
+}
+
+/// Disable `lpi` in the property table once no event translates to it.
+fn release_lpi(its: &Its, lpi: u32) {
+    if !its
+        .devices
+        .iter()
+        .any(|d| d.events.iter().any(|e| e.lpi == lpi))
+    {
+        set_lpi_config(its, lpi, false);
+    }
+}
+
+/// SYNC on each distinct redistributor in `targets`.
+fn push_syncs(cmds: &mut Vec<Cmd>, targets: impl IntoIterator<Item = u64>) {
+    let mut seen: Vec<u64> = Vec::new();
+    for target in targets {
+        if !seen.contains(&target) {
+            seen.push(target);
+            cmds.push(itsc::cmd_sync(target));
+        }
+    }
 }
 
 /// DISCARD one event and disable its LPI.
@@ -900,29 +957,14 @@ pub unsafe fn move_event(device_id: u32, event_id: u32, cpu: usize) -> Result<()
 pub unsafe fn unmap_event(device_id: u32, event_id: u32) -> Result<(), ItsError> {
     let mut g = STATE.lock();
     let its = g.as_mut().ok_or(ItsError::NotInitialised)?;
-    let i = its
-        .devices
-        .iter()
-        .position(|d| d.id == device_id)
-        .ok_or(ItsError::UnknownDevice)?;
-    let p = its.devices[i]
-        .events
-        .iter()
-        .position(|&(e, _)| e == event_id)
-        .ok_or(ItsError::UnknownDevice)?;
-    let (_, lpi) = its.devices[i].events[p];
+    let (i, p) = event_slot(its, device_id, event_id)?;
+    let event = its.devices[i].events[p];
     submit(&[
         itsc::cmd_discard(device_id, event_id),
-        itsc::cmd_sync(its.rd_target),
+        itsc::cmd_sync(event.target),
     ])?;
     its.devices[i].events.swap_remove(p);
-    if !its
-        .devices
-        .iter()
-        .any(|d| d.events.iter().any(|&(_, l)| l == lpi))
-    {
-        set_lpi_config(its, lpi, false);
-    }
+    release_lpi(its, event.lpi);
     Ok(())
 }
 
@@ -938,28 +980,96 @@ pub unsafe fn free_device(device_id: u32) -> Result<(), ItsError> {
         .iter()
         .position(|d| d.id == device_id)
         .ok_or(ItsError::UnknownDevice)?;
-    let mut cmds: Vec<Cmd> = its.devices[i]
+    let d = &its.devices[i];
+    let mut cmds: Vec<Cmd> = d
         .events
         .iter()
-        .map(|&(e, _)| itsc::cmd_discard(device_id, e))
+        .map(|e| itsc::cmd_discard(device_id, e.id))
         .collect();
-    cmds.push(mapd(&its.devices[i], false));
-    cmds.push(itsc::cmd_sync(its.rd_target));
+    cmds.push(mapd(d, false));
+    push_syncs(
+        &mut cmds,
+        d.events
+            .iter()
+            .map(|e| e.target)
+            .chain(core::iter::once(its.rd_target)),
+    );
     submit(&cmds)?;
     let d = its.devices.swap_remove(i);
-    for &(_, lpi) in &d.events {
-        if !its
-            .devices
-            .iter()
-            .any(|o| o.events.iter().any(|&(_, l)| l == lpi))
-        {
-            set_lpi_config(its, lpi, false);
-        }
+    for e in &d.events {
+        release_lpi(its, e.lpi);
     }
     narf_memory::frame::free_pages(
         narf_memory::PhysFrame::new(PhysAddr::new(d.itt_pa)),
         d.itt_order,
     );
+    Ok(())
+}
+
+/// The ITS side of releasing `vector` (`free_irq` → `irq_shutdown`, then
+/// `its_irq_domain_free`): the LPI is disabled and every event still
+/// translated to it invalidated (`its_mask_irq`: property byte, then INV),
+/// then DISCARDed (`its_irq_domain_deactivate`), with a SYNC on each
+/// event's redistributor. A device left with no events is unmapped (MAPD
+/// V=0) and its ITT freed, as `its_irq_domain_free` does when the last LPI
+/// of a device goes; a later [`map_event`] maps the device again.
+///
+/// The LPI of a vector is fixed ([`lpi_for_vector`]), so an event left
+/// mapped would translate the old device's writes into the vector's next
+/// owner, and keep the LPI enabled under it.
+///
+/// Called by [`crate::vector::free`] before the vector can be allocated
+/// again. Without an ITS this does nothing.
+pub(crate) fn release_vector(vector: u8) -> Result<(), ItsError> {
+    let lpi = lpi_for_vector(vector);
+    let mut g = STATE.lock();
+    let Some(its) = g.as_mut() else {
+        return Ok(());
+    };
+    if !its
+        .devices
+        .iter()
+        .any(|d| d.events.iter().any(|e| e.lpi == lpi))
+    {
+        return Ok(());
+    }
+    set_lpi_config(its, lpi, false);
+    let mut i = 0;
+    while i < its.devices.len() {
+        let d = &its.devices[i];
+        if !d.events.iter().any(|e| e.lpi == lpi) {
+            i += 1;
+            continue;
+        }
+        let last = d.events.iter().all(|e| e.lpi == lpi);
+        let mut cmds: Vec<Cmd> = Vec::new();
+        for e in d.events.iter().filter(|e| e.lpi == lpi) {
+            cmds.push(itsc::cmd_inv(d.id, e.id));
+            cmds.push(itsc::cmd_discard(d.id, e.id));
+        }
+        if last {
+            cmds.push(mapd(d, false));
+        }
+        push_syncs(
+            &mut cmds,
+            d.events
+                .iter()
+                .filter(|e| e.lpi == lpi)
+                .map(|e| e.target)
+                .chain(last.then_some(its.rd_target)),
+        );
+        submit(&cmds)?;
+        if last {
+            let d = its.devices.swap_remove(i);
+            narf_memory::frame::free_pages(
+                narf_memory::PhysFrame::new(PhysAddr::new(d.itt_pa)),
+                d.itt_order,
+            );
+        } else {
+            its.devices[i].events.retain(|e| e.lpi != lpi);
+            i += 1;
+        }
+    }
     Ok(())
 }
 
@@ -973,9 +1083,10 @@ pub unsafe fn free_device(device_id: u32) -> Result<(), ItsError> {
 pub unsafe fn __test_inject(device_id: u32, event_id: u32) -> Result<(), ItsError> {
     let g = STATE.lock();
     let its = g.as_ref().ok_or(ItsError::NotInitialised)?;
+    let (i, p) = event_slot(its, device_id, event_id)?;
     submit(&[
         itsc::cmd_int(device_id, event_id),
-        itsc::cmd_sync(its.rd_target),
+        itsc::cmd_sync(its.devices[i].events[p].target),
     ])
 }
 

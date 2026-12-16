@@ -192,8 +192,7 @@ impl SharedLine {
         #[cfg(target_arch = "x86_64")]
         {
             use narf_acpi::ioapic::{
-                gsi_route, route_gsi_to_vector, MASKED, POLARITY_HIGH, POLARITY_LOW, TRIGGER_EDGE,
-                TRIGGER_LEVEL,
+                gsi_route, MASKED, POLARITY_HIGH, POLARITY_LOW, TRIGGER_EDGE, TRIGGER_LEVEL,
             };
             if let Some(r) = Self::join(gsi, trigger) {
                 return r;
@@ -213,11 +212,9 @@ impl SharedLine {
             } else {
                 TRIGGER_EDGE
             };
-            // SAFETY: caller-asserted live interrupt controller.
-            let target = unsafe { crate::current_cpu_target_id() };
             // SAFETY: a fresh vector; the route stays masked until an
             // action exists.
-            if !unsafe { route_gsi_to_vector(gsi, vector, target, flags | MASKED) } {
+            if !unsafe { activate_gsi(gsi, vector, flags | MASKED) } {
                 let _ = crate::vector::free(vector);
                 return Err(Error::Route);
             }
@@ -417,3 +414,68 @@ impl Drop for SharedLine {
 
 #[path = "shared_intx_tests.rs"]
 mod tests;
+
+/// The IO-APIC chip's `irq_set_affinity` (Linux `ioapic_set_affinity` →
+/// the vector domain → `ioapic_configure_entry`): rewrite the redirection
+/// entry of GSI `cookie` for `cpu`, keeping its vector, polarity, trigger
+/// and mask; masked across the rewrite (`irq_move_masked_irq`). Under
+/// interrupt remapping the entry's remapping entry is rewritten too.
+#[cfg(target_arch = "x86_64")]
+fn ioapic_retarget(cookie: u64, vector: u8, cpu: usize) -> bool {
+    use narf_acpi::ioapic::{
+        gsi_route, route_gsi_to_vector, set_gsi_masked, MASKED, POLARITY_LOW, TRIGGER_LEVEL,
+    };
+    let gsi = cookie as u32;
+    // SAFETY: the GSI was activated through the live IOAPIC; the vector's
+    // descriptor lock serializes movers.
+    unsafe {
+        let Some((_, _, low)) = gsi_route(gsi) else {
+            return false;
+        };
+        let flags = low & (POLARITY_LOW | TRIGGER_LEVEL);
+        if !route_gsi_to_vector(gsi, vector, crate::msi_target_apic_id(cpu), flags | MASKED) {
+            return false;
+        }
+        if low & MASKED == 0 {
+            set_gsi_masked(gsi, false);
+        }
+    }
+    true
+}
+
+/// `request_irq` → `irq_startup` for an IOAPIC line: `vector`'s descriptor
+/// is set up in the interrupt core (no NUMA node, the default affinity),
+/// the core chooses the CPU and GSI `gsi`'s redirection entry is written
+/// for it with `flags` (`POLARITY_* | TRIGGER_* | MASKED`), its
+/// `irq_set_affinity` registered. `false` when the entry cannot be written.
+///
+/// # Safety
+/// MADT/IOAPIC initialization precedes this call; `vector` is a fresh
+/// vector the caller owns, and `gsi` is its device's pin.
+#[cfg(target_arch = "x86_64")]
+pub(crate) unsafe fn activate_gsi(gsi: u32, vector: u8, flags: u32) -> bool {
+    use crate::affinity::{self, AffinityError, Retarget};
+    if affinity::irq_domain_alloc_desc(vector, None, None).is_err() {
+        return false;
+    }
+    affinity::irq_startup(vector, &mut |cpu, _masked| {
+        // SAFETY: the caller's contract.
+        let ok = unsafe {
+            narf_acpi::ioapic::route_gsi_to_vector(
+                gsi,
+                vector,
+                crate::msi_target_apic_id(cpu),
+                flags,
+            )
+        };
+        if !ok {
+            return Err(AffinityError::Chip);
+        }
+        Ok(Some(Retarget {
+            kind: "IO-APIC",
+            retarget: ioapic_retarget,
+            cookie: u64::from(gsi),
+        }))
+    })
+    .is_ok()
+}

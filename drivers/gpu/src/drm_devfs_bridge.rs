@@ -32,7 +32,7 @@ use alloc::sync::Arc;
 use alloc::vec::Vec;
 
 use narf_filesystem::{
-    DirEntry, DirOps, FileOps, FileType, FsError, FsFuture, MmapLifetime, Mode, Stat, POLL_IN,
+    DirEntry, DirOps, FileOps, FileType, FsError, FsFuture, MmapLifetime, Mode, Stat,
 };
 
 /// `st_rdev` for `/dev/dri/card<N>` — `DRM_MAJOR`(226):minor(`index`).
@@ -153,6 +153,12 @@ pub struct DriCardFile {
     /// this opener's address space, so it must never be visible to another
     /// compositor across a greeter-to-session handoff.
     events: Arc<narf_lib::sync::IrqSafeSpinLock<crate::drm::card::DrmEventQueue>>,
+    /// `drm_file::event_wait`: what `poll`, `epoll` and a blocking `read`
+    /// wait on, woken by every transition that makes an event in `events`
+    /// readable.
+    event_wait: Arc<crate::drm::card::DrmEventWait>,
+    /// `event_wait` on the flip logs' wake list while this file is open.
+    _event_wait_registration: crate::drm::card::DrmEventWaitRegistration,
     /// `OUT_FENCE_PTR` results of the last atomic commit: (user pointer,
     /// vblank deadline ns) pairs. The syscall layer drains these via
     /// [`FileOps::drm_take_out_fences`] right after the ioctl returns and
@@ -245,6 +251,7 @@ impl DriCardFile {
         // lookup is synchronous and the first ioctl waits for it).
         #[cfg(feature = "amdgpu")]
         crate::amdgpu_navi48_runtime_pm::on_open(index);
+        let event_wait = crate::drm::card::DrmEventWait::new();
         Some(DriCardFile {
             index,
             open_id,
@@ -262,8 +269,10 @@ impl DriCardFile {
             amdgpu_bo_lists: crate::amdgpu_bo_list::BoListTable::new(),
             client_caps: crate::drm_ioctl_bridge::DrmClientCaps::new(),
             events: Arc::new(narf_lib::sync::IrqSafeSpinLock::new(
-                crate::drm::card::DrmEventQueue::new(),
+                crate::drm::card::DrmEventQueue::with_wait(event_wait.clone()),
             )),
+            _event_wait_registration: event_wait.register(),
+            event_wait,
             pending_out_fences: narf_lib::sync::IrqSafeSpinLock::new(Vec::new()),
             drm_file: crate::drm_file::DrmFileHandle::open(index, index, open_id),
             #[cfg(feature = "intel")]
@@ -411,7 +420,8 @@ impl FileOps for DriCardFile {
     /// Drain one pending DRM event (`drm_event_vblank`) into `buf`. The
     /// compositor render loop poll/select()s the fd then read()s the
     /// flip-complete event here. An empty queue is `WouldBlock`: `sys_read`
-    /// maps that to `EAGAIN` for `O_NONBLOCK`, while a blocking fd parks.
+    /// maps that to `EAGAIN` for `O_NONBLOCK`, while a blocking fd parks on
+    /// `event_wait` (`drm_read`).
     fn read<'a>(&'a self, _offset: u64, buf: &'a mut [u8]) -> FsFuture<'a, usize> {
         Box::pin(async move {
             let now = narf_time::wall::monotonic_ns();
@@ -425,49 +435,57 @@ impl FileOps for DriCardFile {
         })
     }
 
-    /// `POLL_IN` once a flip-complete event's simulated vblank has arrived, so
-    /// `select`/`poll` on the DRM fd wakes the render loop AT the vblank — not
-    /// the instant the flip was issued. Combined with `poll_deadline`, this
-    /// parks the compositor between frames instead of spinning it.
+    /// `drm_poll`: `POLLIN | POLLRDNORM` while the front event is readable —
+    /// its simulated vblank has arrived, its hardware flip completed or the
+    /// vblank count it waits for began.
     fn poll_readiness(&self) -> u32 {
         let now = narf_time::wall::monotonic_ns();
-        if self.events.lock().has_deliverable_event(now) {
-            POLL_IN
-        } else {
-            0
-        }
-    }
-
-    /// Earliest not-yet-due flip event's simulated-vblank time. A poll/epoll set
-    /// containing this DRM fd clamps its park wake-up to this deadline (see
-    /// `poll.rs::poll_nearest_deadline`), so a compositor waiting for
-    /// flip-complete sleeps until the vblank and then wakes — the mechanism that
-    /// throttles its repaint loop to the mode's refresh rate. An already-due
-    /// front event keeps returning its expired deadline until read: this closes
-    /// the scan-to-park race where readiness changes just before the deadline
-    /// lookup and no later edge exists to wake an infinite poll.
-    fn poll_deadline(&self) -> Option<u64> {
-        let now = narf_time::wall::monotonic_ns();
-        let deadline = self.events.lock().next_event_deadline_ns(now);
-        // A poller parked on an event that never comes is where a lost
-        // flip strands a compositor: say so in the log, once.
-        if deadline.is_some() {
+        let (ready, flip_pending) = self.events.lock().poll(now);
+        // A poller waiting on a flip that never comes is where a lost flip
+        // strands a compositor: say so in the log, once.
+        if flip_pending {
             crate::drm::card::note_flip_stalls(now);
         }
-        deadline
+        ready
     }
 
-    /// The DRM card fd is a PARKABLE readiness source: a poll/epoll set
-    /// containing it may block instead of busy-spinning. Without this the
-    /// fd defaulted "silent" (readiness_notifies == false), which poisons
-    /// the whole poll set — a compositor's main-loop poll over {wayland,
-    /// DRM, input, dbus} then busy-polls at 100% CPU and, under the
-    /// cooperative own-stack scheduler, starves every same-CPU peer (the
-    /// exact starvation that stalled kwin's launcher before plasmashell
-    /// could paint; same class as the eventfd fix). Flip-complete events
-    /// are queued synchronously by SETCRTC/PAGE_FLIP and read straight
-    /// after the ioctl (not via a parked poll), and any parked poll self-
-    /// heals within the ~10 ms backstop, so no explicit wake is required.
+    /// `drm_poll`'s `poll_wait(filp, &file_priv->event_wait, wait)`, then the
+    /// mask: queued on `event_wait` before the queue is looked at, so an event
+    /// becoming readable in between wakes this waiter.
+    fn arm_readiness(
+        &self,
+        id: u64,
+        interest: u32,
+        waker: &core::task::Waker,
+    ) -> Option<core::task::Poll<u32>> {
+        Some(
+            self.event_wait
+                .queue()
+                .arm(id, interest, waker, || self.poll_readiness()),
+        )
+    }
+
+    /// The epoll registration (`ep_ptable_queue_proc` on `event_wait`) for
+    /// the fd's lifetime in the set.
+    fn arm_readiness_persistent(
+        &self,
+        id: u64,
+        interest: u32,
+        waker: &core::task::Waker,
+    ) -> Option<u32> {
+        Some(
+            self.event_wait
+                .queue()
+                .arm_persistent(id, interest, waker, || self.poll_readiness()),
+        )
+    }
+
+    fn disarm_readiness(&self, id: u64) -> bool {
+        self.event_wait.queue().disarm(id);
+        true
+    }
+
+    /// Every way an event becomes readable wakes `event_wait`.
     fn readiness_notifies(&self) -> bool {
         true
     }
@@ -1083,6 +1101,48 @@ impl FileOps for DriCardFile {
 
 // ── PrimeDmaBufFile ─────────────────────────────────────────────────────────
 
+/// Linux `dma_buf_poll` for a dma-buf file, whose type provides
+/// `dma_buf_object`: every dma-buf file polls its buffer's reservation and
+/// waits on the buffer's `dmabuf->poll`, which its fence callbacks wake.
+macro_rules! dma_buf_poll_ops {
+    () => {
+        fn poll_readiness(&self) -> u32 {
+            self.dma_buf_object().poll_readiness()
+        }
+
+        fn arm_readiness(
+            &self,
+            id: u64,
+            interest: u32,
+            waker: &core::task::Waker,
+        ) -> Option<core::task::Poll<u32>> {
+            Some(self.dma_buf_object().arm_readiness(id, interest, waker))
+        }
+
+        fn arm_readiness_persistent(
+            &self,
+            id: u64,
+            interest: u32,
+            waker: &core::task::Waker,
+        ) -> Option<u32> {
+            Some(
+                self.dma_buf_object()
+                    .arm_readiness_persistent(id, interest, waker),
+            )
+        }
+
+        fn disarm_readiness(&self, id: u64) -> bool {
+            self.dma_buf_object().disarm_readiness(id);
+            true
+        }
+
+        /// A fence callback wakes the buffer's pollers as each fence signals.
+        fn readiness_notifies(&self) -> bool {
+            true
+        }
+    };
+}
+
 /// The fd handed back by `DRM_IOCTL_PRIME_HANDLE_TO_FD` — a dma-buf
 /// exporting a dumb buffer's physical frames. Mesa GBM's `gbm_bo_get_fd`
 /// needs this fd to CPU-mmap the buffer it renders into (the kwin QPainter
@@ -1173,7 +1233,16 @@ pub(crate) fn intel_prime_import(
 }
 
 #[cfg(feature = "intel")]
+impl IntelPrimeDmaBufFile {
+    fn dma_buf_object(&self) -> &narf_filesystem::dma_buf::DmaBufObject {
+        &self.object.dma_buf
+    }
+}
+
+#[cfg(feature = "intel")]
 impl FileOps for IntelPrimeDmaBufFile {
+    dma_buf_poll_ops!();
+
     fn as_any(&self) -> Option<&dyn core::any::Any> {
         Some(self)
     }
@@ -1303,7 +1372,15 @@ fn retain_dumb_mapping(card_index: u32, offset: u64, len: usize) -> Option<Arc<D
     }))
 }
 
+impl PrimeDmaBufFile {
+    fn dma_buf_object(&self) -> &narf_filesystem::dma_buf::DmaBufObject {
+        &self.dma_buf
+    }
+}
+
 impl FileOps for PrimeDmaBufFile {
+    dma_buf_poll_ops!();
+
     fn as_any(&self) -> Option<&dyn core::any::Any> {
         Some(self)
     }
@@ -1383,7 +1460,15 @@ struct VirtGpuPrimeDmaBufFile {
     inode: narf_filesystem::inode_id::InodeId,
 }
 
+impl VirtGpuPrimeDmaBufFile {
+    fn dma_buf_object(&self) -> &narf_filesystem::dma_buf::DmaBufObject {
+        &self.resource.dma_buf
+    }
+}
+
 impl FileOps for VirtGpuPrimeDmaBufFile {
+    dma_buf_poll_ops!();
+
     fn ino(&self) -> u64 {
         self.inode.ino
     }
@@ -1526,7 +1611,16 @@ pub(crate) fn amdgpu_dma_buf_file(
 }
 
 #[cfg(feature = "amdgpu")]
+impl AmdgpuDmaBufFile {
+    fn dma_buf_object(&self) -> &narf_filesystem::dma_buf::DmaBufObject {
+        self.object.dma_buf()
+    }
+}
+
+#[cfg(feature = "amdgpu")]
 impl FileOps for AmdgpuDmaBufFile {
+    dma_buf_poll_ops!();
+
     fn mmap_backing(
         &self,
         offset: u64,
@@ -1672,6 +1766,10 @@ pub struct DriRenderFile {
     client_caps: crate::drm_ioctl_bridge::DrmClientCaps,
     /// This open on the device's file list (`drm_file`, `dev->filelist`).
     drm_file: crate::drm_file::DrmFileHandle,
+    /// `drm_file::event_wait`. No KMS ioctl is `DRM_RENDER_ALLOW`, so a
+    /// render open never has an event and nothing wakes this; `poll` and a
+    /// blocking `read` wait on it as on Linux.
+    event_wait: narf_lib::readiness::WaitQueue,
     /// Outlives GEM/VM/queue namespaces, including their destructor work.
     #[cfg(feature = "intel")]
     _intel_client: Option<crate::intel_gpu_ccs_control::ClientLease>,
@@ -1728,8 +1826,45 @@ impl FileOps for DriRenderFile {
         #[cfg(not(any(feature = "intel", feature = "amdgpu")))]
         let _ = lifetime;
     }
+    /// `drm_read` on a file with no event: `EAGAIN` for `O_NONBLOCK`,
+    /// otherwise it waits on `event_wait`.
     fn read<'a>(&'a self, _offset: u64, _buf: &'a mut [u8]) -> FsFuture<'a, usize> {
-        Box::pin(async move { Ok(0) })
+        Box::pin(async move { Err(FsError::WouldBlock) })
+    }
+
+    /// `drm_poll`: an empty `event_list` is not readable (and a DRM file is
+    /// never writable).
+    fn poll_readiness(&self) -> u32 {
+        0
+    }
+
+    fn arm_readiness(
+        &self,
+        id: u64,
+        interest: u32,
+        waker: &core::task::Waker,
+    ) -> Option<core::task::Poll<u32>> {
+        Some(
+            self.event_wait
+                .arm(id, interest, waker, || self.poll_readiness()),
+        )
+    }
+
+    fn arm_readiness_persistent(
+        &self,
+        id: u64,
+        interest: u32,
+        waker: &core::task::Waker,
+    ) -> Option<u32> {
+        Some(
+            self.event_wait
+                .arm_persistent(id, interest, waker, || self.poll_readiness()),
+        )
+    }
+
+    fn disarm_readiness(&self, id: u64) -> bool {
+        self.event_wait.disarm(id);
+        true
     }
 
     fn write<'a>(&'a self, _offset: u64, _buf: &'a [u8]) -> FsFuture<'a, usize> {
@@ -2178,6 +2313,7 @@ impl DirOps for DriDir {
                                 render_idx,
                                 NO_MASTER_OPEN_ID,
                             ),
+                            event_wait: narf_lib::readiness::WaitQueue::new(),
                             #[cfg(feature = "intel")]
                             _intel_client: intel_client,
                         }));
@@ -2567,11 +2703,19 @@ impl crate::drm_registry::DrmCard for AmdgpuCard {
         }
     }
     fn power_profiles(&self) -> Option<String> {
-        self.rdna4().then(crate::amdgpu_navi48_power::profiles)
+        if self.rdna4() {
+            Some(crate::amdgpu_navi48_power::profiles())
+        } else if self.rdna2() {
+            Some(crate::amdgpu_rdna2_power_controls::profiles())
+        } else {
+            None
+        }
     }
     fn set_power_profile(&self, profile: &str) -> Result<(), FsError> {
         if self.rdna4() {
             crate::amdgpu_navi48_power::request_profile(profile)
+        } else if self.rdna2() {
+            crate::amdgpu_rdna2_power_controls::request_profile(profile)
         } else {
             Err(FsError::Unsupported)
         }
@@ -2929,3 +3073,7 @@ impl crate::drm_registry::DrmCard for IntelGpuCard {
         crate::intel_gpu_pm::power_state_str()
     }
 }
+
+#[cfg(feature = "kernel-test")]
+#[path = "drm_event_wait_tests.rs"]
+mod event_wait_tests;

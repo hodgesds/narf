@@ -3828,6 +3828,7 @@ version = "7.0.0"
 dependencies = [
  "narf-acpi",
  "narf-arch",
+ "narf-boot",
  "narf-console",
  "narf-firmware-fdt",
  "narf-kernel-test",

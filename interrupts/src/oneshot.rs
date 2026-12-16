@@ -144,7 +144,7 @@ impl Line {
         #[cfg(target_arch = "x86_64")]
         {
             use narf_acpi::ioapic::{
-                gsi_route, route_gsi_to_vector, MASKED, POLARITY_HIGH, POLARITY_LOW, TRIGGER_LEVEL,
+                gsi_route, MASKED, POLARITY_HIGH, POLARITY_LOW, TRIGGER_LEVEL,
             };
             let polarity = if active_low {
                 POLARITY_LOW
@@ -171,11 +171,9 @@ impl Line {
             });
             let cookie = Arc::as_ptr(&state) as u64;
             dispatch::install_handler_named(vector, name, cookie, handler);
-            // SAFETY: caller-asserted live interrupt controller.
-            let target = unsafe { crate::current_cpu_target_id() };
             // SAFETY: fresh vector with its handler installed; route masked.
             if !unsafe {
-                route_gsi_to_vector(gsi, vector, target, polarity | TRIGGER_LEVEL | MASKED)
+                crate::shared_intx::activate_gsi(gsi, vector, polarity | TRIGGER_LEVEL | MASKED)
             } {
                 dispatch::remove_handler(vector, name, cookie);
                 dispatch::synchronize_irq(vector);

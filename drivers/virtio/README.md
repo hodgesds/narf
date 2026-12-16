@@ -47,7 +47,11 @@ working.
 
 Each driver with a live virtqueue path calls
 `pci::enable_msix_queue(common, cap, device, q_idx)` from inside its
-`probe` (best-effort — failure falls through to the polled path).
+`probe` (best-effort — failure falls through to the polled path). The
+interrupt core places the vector. The drivers whose Linux counterparts pass
+a `struct irq_affinity` to `virtio_find_vqs` (blk, scsi, fs) call
+`pci::enable_msix_queue_affinity` with the descriptor `pci::vp_vq_affinity`
+gives their queue, a managed vector, as `vp_request_msix_vectors` does.
 The returned IDT vector is stored in `Self::irq_vector`; consumers wait
 on it via `narf_interrupts::wait_for_irq(vector).await`. The bound
 queues per driver are listed in the table above.

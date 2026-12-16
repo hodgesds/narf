@@ -56,6 +56,7 @@ fn device(name: &str, handle: &str, ids: &[&str], status: u64) -> AcpiDevice {
         power_resources: Default::default(),
         wakeup_resources: None,
         pci_root: None,
+        pxm: None,
     }
 }
 

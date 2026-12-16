@@ -5320,6 +5320,198 @@ fn handle_getpropblob(
     Ok(0)
 }
 
+/// OBJ_GETPROPERTIES' properties and committed values of object `obj_id`
+/// of DRM_MODE_OBJECT_* type `obj_type` (drm_mode_object_get_properties
+/// over drm_atomic_get_property): what an atomic request starts from.
+fn object_property_values(
+    card: &mut crate::drm::card::Card,
+    obj_id: u32,
+    obj_type: u32,
+) -> Result<(Vec<u32>, Vec<u64>), FsError> {
+    // A native card's plane (primary or overlay): the core plane
+    // properties from its state, then amdgpu_dm's.
+    #[cfg(feature = "amdgpu")]
+    let native = (obj_type == DRM_MODE_OBJECT_PLANE)
+        .then(|| crate::drm_native_planes::plane_state(card, obj_id))
+        .flatten();
+    #[cfg(not(feature = "amdgpu"))]
+    let native: Option<crate::drm::atomic::PlaneState> = None;
+    let pair = if let Some(p) = native {
+        let plane_type = card
+            .native_plane(obj_id)
+            .map_or(DRM_PLANE_TYPE_PRIMARY, |n| {
+                if n.is_cursor() {
+                    DRM_PLANE_TYPE_CURSOR
+                } else if n.is_overlay() {
+                    DRM_PLANE_TYPE_OVERLAY
+                } else {
+                    DRM_PLANE_TYPE_PRIMARY
+                }
+            });
+        let props = vec![
+            PLANE_TYPE_PROP_ID,
+            PLANE_FB_ID_PROP_ID,
+            PLANE_CRTC_ID_PROP_ID,
+            PLANE_SRC_X_PROP_ID,
+            PLANE_SRC_Y_PROP_ID,
+            PLANE_SRC_W_PROP_ID,
+            PLANE_SRC_H_PROP_ID,
+            PLANE_CRTC_X_PROP_ID,
+            PLANE_CRTC_Y_PROP_ID,
+            PLANE_CRTC_W_PROP_ID,
+            PLANE_CRTC_H_PROP_ID,
+            PLANE_IN_FENCE_FD_PROP_ID,
+        ];
+        let values = vec![
+            plane_type,
+            u64::from(p.fb_id.unwrap_or(0)),
+            u64::from(p.crtc_id.unwrap_or(0)),
+            u64::from(p.src_x) << 16,
+            u64::from(p.src_y) << 16,
+            u64::from(p.src_w) << 16,
+            u64::from(p.src_h) << 16,
+            p.crtc_x as i64 as u64,
+            p.crtc_y as i64 as u64,
+            u64::from(p.crtc_w),
+            u64::from(p.crtc_h),
+            (-1i64) as u64,
+        ];
+        #[cfg(any(feature = "amdgpu", feature = "intel"))]
+        let (mut props, mut values) = (props, values);
+        #[cfg(feature = "intel")]
+        if (card.intel_x_tiled || card.intel_tile4 || card.intel_xr30) && obj_id == PLANE_ID_BASE {
+            props.push(0x6e);
+            values.push(u64::from(INTEL_PRIMARY_FORMATS_BLOB));
+        }
+        #[cfg(feature = "amdgpu")]
+        if let Some((ids, vals)) = crate::drm_native_planes::object_properties(card, obj_id) {
+            props.extend(ids);
+            values.extend(vals);
+        }
+        (props, values)
+    } else if obj_type == DRM_MODE_OBJECT_PLANE {
+        let Some(crtc_idx) = primary_plane_index(card, obj_id) else {
+            return Err(invalid_at(line!()));
+        };
+        let crtc = &card.crtcs[crtc_idx];
+        let fb = crtc.primary_fb.and_then(|id| card.framebuffer(id).ok());
+        #[cfg(feature = "intel")]
+        let fixed_intel_view = card.intel_display;
+        #[cfg(not(feature = "intel"))]
+        let fixed_intel_view = false;
+        let source_width = fb
+            .map(|f| f.width)
+            .or_else(|| crtc.mode.map(|m| m.width))
+            .unwrap_or(0);
+        let source_height = fb
+            .map(|f| f.height)
+            .or_else(|| crtc.mode.map(|m| m.height))
+            .unwrap_or(0);
+        let (width, height) = if fixed_intel_view {
+            crtc.mode.map_or((0, 0), |mode| (mode.width, mode.height))
+        } else {
+            (source_width, source_height)
+        };
+        // The rectangles the last atomic commit gave the plane
+        // (drm_atomic_plane_get_property reads the plane state); a
+        // legacy primary shows the framebuffer from the CRTC's x/y at
+        // the CRTC's origin.
+        let (src, dst) = match card.primary_placement(crtc.id) {
+            Some(p) if !fixed_intel_view => (p.src, p.dst),
+            _ => ((crtc.x, crtc.y, width, height), (0, 0, width, height)),
+        };
+        let (props, values) = (
+            vec![
+                PLANE_TYPE_PROP_ID,
+                PLANE_FB_ID_PROP_ID,
+                PLANE_CRTC_ID_PROP_ID,
+                PLANE_SRC_X_PROP_ID,
+                PLANE_SRC_Y_PROP_ID,
+                PLANE_SRC_W_PROP_ID,
+                PLANE_SRC_H_PROP_ID,
+                PLANE_CRTC_X_PROP_ID,
+                PLANE_CRTC_Y_PROP_ID,
+                PLANE_CRTC_W_PROP_ID,
+                PLANE_CRTC_H_PROP_ID,
+                PLANE_IN_FENCE_FD_PROP_ID,
+            ],
+            vec![
+                DRM_PLANE_TYPE_PRIMARY,
+                crtc.primary_fb.unwrap_or(0) as u64,
+                if crtc.primary_fb.is_some() {
+                    crtc.id as u64
+                } else {
+                    0
+                },
+                (src.0 as u64) << 16,
+                (src.1 as u64) << 16,
+                (src.2 as u64) << 16,
+                (src.3 as u64) << 16,
+                // CRTC_X/Y are signed range properties.
+                dst.0 as i64 as u64,
+                dst.1 as i64 as u64,
+                dst.2 as u64,
+                dst.3 as u64,
+                // IN_FENCE_FD reads back as -1 (never a live fd),
+                // matching drm_atomic_plane_get_property.
+                (-1i64) as u64,
+            ],
+        );
+        #[cfg(any(feature = "amdgpu", feature = "intel"))]
+        let (mut props, mut values) = (props, values);
+        // skl_universal_plane_create: display 12+ planes carry
+        // FB_DAMAGE_CLIPS. It reads back 0: the blob is per commit, and
+        // this driver keeps no committed plane state holding it.
+        #[cfg(feature = "intel")]
+        if fixed_intel_view {
+            props.push(PLANE_FB_DAMAGE_CLIPS_PROP_ID);
+            values.push(0);
+        }
+        #[cfg(feature = "amdgpu")]
+        if crate::amdgpu_native_kms::linear_gem_card(card) {
+            // GBM must choose LINEAR explicitly for the DCN30 copy
+            // presenter rather than infer an AMD tiled layout.
+            props.push(crate::drm_native_planes::IN_FORMATS_PROP_ID);
+            values.push(u64::from(crate::drm_native_planes::in_formats_blob_id(
+                obj_id,
+            )));
+        }
+        (props, values)
+    } else if obj_type == DRM_MODE_OBJECT_CRTC {
+        // drm_atomic_crtc_get_property: MODE_ID reads back the state's
+        // mode blob (0 without a mode).
+        let mode_blob = card.mode_blob(obj_id);
+        let crtc = card.crtc(obj_id).map_err(|_| invalid_at(line!()))?;
+        let mut props = vec![
+            CRTC_ACTIVE_PROP_ID,
+            CRTC_MODE_ID_PROP_ID,
+            CRTC_OUT_FENCE_PTR_PROP_ID,
+        ];
+        // OUT_FENCE_PTR reads back as 0 (write-only request),
+        // matching drm_atomic_crtc_get_property.
+        let mut values = vec![crtc.enabled as u64, u64::from(mode_blob), 0];
+        if let Some(vrr) = crtc_vrr_enabled(card, obj_id) {
+            props.push(CRTC_VRR_ENABLED_PROP_ID);
+            values.push(u64::from(vrr));
+        }
+        let (color_props, color_values) = crtc_color_properties(card, obj_id);
+        props.extend(color_props);
+        values.extend(color_values);
+        (props, values)
+    } else if obj_type == DRM_MODE_OBJECT_CONNECTOR {
+        let connector = card.connector(obj_id).map_err(|_| invalid_at(line!()))?;
+        let crtc_id = connector
+            .encoder_id
+            .and_then(|id| card.encoder(id).ok())
+            .and_then(|encoder| encoder.crtc_id)
+            .unwrap_or(0);
+        connector_properties(card, obj_id, crtc_id)
+    } else {
+        return Err(invalid_at(line!()));
+    };
+    Ok(pair)
+}
+
 /// DRM_IOCTL_MODE_OBJ_GETPROPERTIES — `struct drm_mode_obj_get_properties`
 /// (28 bytes): props_ptr, prop_values_ptr, count_props@16, obj_id@20,
 /// obj_type@24. A synthesised plane carries exactly one property — the
@@ -5341,192 +5533,7 @@ fn handle_obj_getproperties(
     let obj_id = u32::from_le_bytes(bytes[20..24].try_into().unwrap());
     let obj_type = u32::from_le_bytes(bytes[24..28].try_into().unwrap());
 
-    let (props, values): (Vec<u32>, Vec<u64>) = {
-        let mut card = mode_state.lock();
-        // A native card's plane (primary or overlay): the core plane
-        // properties from its state, then amdgpu_dm's.
-        #[cfg(feature = "amdgpu")]
-        let native = (obj_type == DRM_MODE_OBJECT_PLANE)
-            .then(|| crate::drm_native_planes::plane_state(&card, obj_id))
-            .flatten();
-        #[cfg(not(feature = "amdgpu"))]
-        let native: Option<crate::drm::atomic::PlaneState> = None;
-        if let Some(p) = native {
-            let plane_type = card
-                .native_plane(obj_id)
-                .map_or(DRM_PLANE_TYPE_PRIMARY, |n| {
-                    if n.is_cursor() {
-                        DRM_PLANE_TYPE_CURSOR
-                    } else if n.is_overlay() {
-                        DRM_PLANE_TYPE_OVERLAY
-                    } else {
-                        DRM_PLANE_TYPE_PRIMARY
-                    }
-                });
-            let props = vec![
-                PLANE_TYPE_PROP_ID,
-                PLANE_FB_ID_PROP_ID,
-                PLANE_CRTC_ID_PROP_ID,
-                PLANE_SRC_X_PROP_ID,
-                PLANE_SRC_Y_PROP_ID,
-                PLANE_SRC_W_PROP_ID,
-                PLANE_SRC_H_PROP_ID,
-                PLANE_CRTC_X_PROP_ID,
-                PLANE_CRTC_Y_PROP_ID,
-                PLANE_CRTC_W_PROP_ID,
-                PLANE_CRTC_H_PROP_ID,
-                PLANE_IN_FENCE_FD_PROP_ID,
-            ];
-            let values = vec![
-                plane_type,
-                u64::from(p.fb_id.unwrap_or(0)),
-                u64::from(p.crtc_id.unwrap_or(0)),
-                u64::from(p.src_x) << 16,
-                u64::from(p.src_y) << 16,
-                u64::from(p.src_w) << 16,
-                u64::from(p.src_h) << 16,
-                p.crtc_x as i64 as u64,
-                p.crtc_y as i64 as u64,
-                u64::from(p.crtc_w),
-                u64::from(p.crtc_h),
-                (-1i64) as u64,
-            ];
-            #[cfg(any(feature = "amdgpu", feature = "intel"))]
-            let (mut props, mut values) = (props, values);
-            #[cfg(feature = "intel")]
-            if (card.intel_x_tiled || card.intel_tile4 || card.intel_xr30)
-                && obj_id == PLANE_ID_BASE
-            {
-                props.push(0x6e);
-                values.push(u64::from(INTEL_PRIMARY_FORMATS_BLOB));
-            }
-            #[cfg(feature = "amdgpu")]
-            if let Some((ids, vals)) = crate::drm_native_planes::object_properties(&card, obj_id) {
-                props.extend(ids);
-                values.extend(vals);
-            }
-            (props, values)
-        } else if obj_type == DRM_MODE_OBJECT_PLANE {
-            let Some(crtc_idx) = primary_plane_index(&card, obj_id) else {
-                return Err(invalid_at(line!()));
-            };
-            let crtc = &card.crtcs[crtc_idx];
-            let fb = crtc.primary_fb.and_then(|id| card.framebuffer(id).ok());
-            #[cfg(feature = "intel")]
-            let fixed_intel_view = card.intel_display;
-            #[cfg(not(feature = "intel"))]
-            let fixed_intel_view = false;
-            let source_width = fb
-                .map(|f| f.width)
-                .or_else(|| crtc.mode.map(|m| m.width))
-                .unwrap_or(0);
-            let source_height = fb
-                .map(|f| f.height)
-                .or_else(|| crtc.mode.map(|m| m.height))
-                .unwrap_or(0);
-            let (width, height) = if fixed_intel_view {
-                crtc.mode.map_or((0, 0), |mode| (mode.width, mode.height))
-            } else {
-                (source_width, source_height)
-            };
-            // The rectangles the last atomic commit gave the plane
-            // (drm_atomic_plane_get_property reads the plane state); a
-            // legacy primary shows the framebuffer from the CRTC's x/y at
-            // the CRTC's origin.
-            let (src, dst) = match card.primary_placement(crtc.id) {
-                Some(p) if !fixed_intel_view => (p.src, p.dst),
-                _ => ((crtc.x, crtc.y, width, height), (0, 0, width, height)),
-            };
-            let (props, values) = (
-                vec![
-                    PLANE_TYPE_PROP_ID,
-                    PLANE_FB_ID_PROP_ID,
-                    PLANE_CRTC_ID_PROP_ID,
-                    PLANE_SRC_X_PROP_ID,
-                    PLANE_SRC_Y_PROP_ID,
-                    PLANE_SRC_W_PROP_ID,
-                    PLANE_SRC_H_PROP_ID,
-                    PLANE_CRTC_X_PROP_ID,
-                    PLANE_CRTC_Y_PROP_ID,
-                    PLANE_CRTC_W_PROP_ID,
-                    PLANE_CRTC_H_PROP_ID,
-                    PLANE_IN_FENCE_FD_PROP_ID,
-                ],
-                vec![
-                    DRM_PLANE_TYPE_PRIMARY,
-                    crtc.primary_fb.unwrap_or(0) as u64,
-                    if crtc.primary_fb.is_some() {
-                        crtc.id as u64
-                    } else {
-                        0
-                    },
-                    (src.0 as u64) << 16,
-                    (src.1 as u64) << 16,
-                    (src.2 as u64) << 16,
-                    (src.3 as u64) << 16,
-                    // CRTC_X/Y are signed range properties.
-                    dst.0 as i64 as u64,
-                    dst.1 as i64 as u64,
-                    dst.2 as u64,
-                    dst.3 as u64,
-                    // IN_FENCE_FD reads back as -1 (never a live fd),
-                    // matching drm_atomic_plane_get_property.
-                    (-1i64) as u64,
-                ],
-            );
-            #[cfg(any(feature = "amdgpu", feature = "intel"))]
-            let (mut props, mut values) = (props, values);
-            // skl_universal_plane_create: display 12+ planes carry
-            // FB_DAMAGE_CLIPS. It reads back 0: the blob is per commit, and
-            // this driver keeps no committed plane state holding it.
-            #[cfg(feature = "intel")]
-            if fixed_intel_view {
-                props.push(PLANE_FB_DAMAGE_CLIPS_PROP_ID);
-                values.push(0);
-            }
-            #[cfg(feature = "amdgpu")]
-            if crate::amdgpu_native_kms::linear_gem_card(&card) {
-                // GBM must choose LINEAR explicitly for the DCN30 copy
-                // presenter rather than infer an AMD tiled layout.
-                props.push(crate::drm_native_planes::IN_FORMATS_PROP_ID);
-                values.push(u64::from(crate::drm_native_planes::in_formats_blob_id(
-                    obj_id,
-                )));
-            }
-            (props, values)
-        } else if obj_type == DRM_MODE_OBJECT_CRTC {
-            // drm_atomic_crtc_get_property: MODE_ID reads back the state's
-            // mode blob (0 without a mode).
-            let mode_blob = card.mode_blob(obj_id);
-            let crtc = card.crtc(obj_id).map_err(|_| invalid_at(line!()))?;
-            let mut props = vec![
-                CRTC_ACTIVE_PROP_ID,
-                CRTC_MODE_ID_PROP_ID,
-                CRTC_OUT_FENCE_PTR_PROP_ID,
-            ];
-            // OUT_FENCE_PTR reads back as 0 (write-only request),
-            // matching drm_atomic_crtc_get_property.
-            let mut values = vec![crtc.enabled as u64, u64::from(mode_blob), 0];
-            if let Some(vrr) = crtc_vrr_enabled(&card, obj_id) {
-                props.push(CRTC_VRR_ENABLED_PROP_ID);
-                values.push(u64::from(vrr));
-            }
-            let (color_props, color_values) = crtc_color_properties(&card, obj_id);
-            props.extend(color_props);
-            values.extend(color_values);
-            (props, values)
-        } else if obj_type == DRM_MODE_OBJECT_CONNECTOR {
-            let connector = card.connector(obj_id).map_err(|_| invalid_at(line!()))?;
-            let crtc_id = connector
-                .encoder_id
-                .and_then(|id| card.encoder(id).ok())
-                .and_then(|encoder| encoder.crtc_id)
-                .unwrap_or(0);
-            connector_properties(&card, obj_id, crtc_id)
-        } else {
-            return Err(invalid_at(line!()));
-        }
-    };
+    let (props, values) = object_property_values(&mut mode_state.lock(), obj_id, obj_type)?;
     if props_ptr != 0 && values_ptr != 0 && user_count as usize >= props.len() {
         let mut prop_bytes = Vec::with_capacity(props.len() * 4);
         let mut value_bytes = Vec::with_capacity(values.len() * 8);
@@ -6056,6 +6063,163 @@ fn note_atomic_rejection(
     let _ = writeln!(narf_console::Writer, "{line}");
 }
 
+/// The DRM_MODE_OBJECT_* type and, for a plane, the DRM_PLANE_TYPE_* of
+/// atomic object `id`, found as the atomic decode finds it (a native
+/// plane, a synthesized primary, a CRTC, a connector). None for any other
+/// id, which the decode refuses.
+fn atomic_object_type(card: &crate::drm::card::Card, id: u32) -> Option<(u32, u64)> {
+    #[cfg(feature = "amdgpu")]
+    if let Some(n) = card.native_plane(id) {
+        let plane_type = if n.is_cursor() {
+            DRM_PLANE_TYPE_CURSOR
+        } else if n.is_overlay() {
+            DRM_PLANE_TYPE_OVERLAY
+        } else {
+            DRM_PLANE_TYPE_PRIMARY
+        };
+        return Some((DRM_MODE_OBJECT_PLANE, plane_type));
+    }
+    if primary_plane_index(card, id).is_some() {
+        Some((DRM_MODE_OBJECT_PLANE, DRM_PLANE_TYPE_PRIMARY))
+    } else if card.crtc(id).is_ok() {
+        Some((DRM_MODE_OBJECT_CRTC, 0))
+    } else if card.connector(id).is_ok() {
+        Some((DRM_MODE_OBJECT_CONNECTOR, 0))
+    } else {
+        None
+    }
+}
+
+/// drm_atomic_set_property's async_flip rule for a request carrying
+/// DRM_MODE_PAGE_FLIP_ASYNC: any property may be set to the value it
+/// already has in the request's state (the committed value, or the one an
+/// earlier entry of the same request gave it, as drm_atomic_*_get_property
+/// reads the new state); a plane may change only FB_ID, IN_FENCE_FD and
+/// FB_DAMAGE_CLIPS, and a plane other than a primary only when
+/// amdgpu_dm_plane_atomic_async_check(flip = true) takes it, which it does
+/// for an overlay alone (a cursor is EINVAL). Every other change is EINVAL
+/// ("No prop can be changed during async flip"). An object or property the
+/// card does not have is left to the decode, which refuses it.
+pub(crate) fn check_async_properties(
+    card: &mut crate::drm::card::Card,
+    objects: &[u32],
+    prop_counts: &[u32],
+    props: &[u32],
+    values: &[u64],
+) -> Result<(), FsError> {
+    let mut set: Vec<(u32, u32, u64)> = Vec::new();
+    let mut at = 0usize;
+    for (&object, &count) in objects.iter().zip(prop_counts) {
+        // A count past the arrays is the decode's EINVAL.
+        let Some(end) = at
+            .checked_add(count as usize)
+            .filter(|&end| end <= props.len() && end <= values.len())
+        else {
+            return Ok(());
+        };
+        let entries = props[at..end].iter().zip(&values[at..end]);
+        at = end;
+        let Some((object_type, plane_type)) = atomic_object_type(card, object) else {
+            continue;
+        };
+        // The values OBJ_GETPROPERTIES reads back: a legacy mode's MODE_ID
+        // gets its kernel blob here, as a read would give it.
+        let Ok((ids, committed)) = object_property_values(card, object, object_type) else {
+            continue;
+        };
+        for (&prop, &value) in entries {
+            let old = set
+                .iter()
+                .rev()
+                .find(|&&(o, p, _)| o == object && p == prop)
+                .map(|&(_, _, v)| v)
+                .or_else(|| ids.iter().position(|&id| id == prop).map(|k| committed[k]));
+            let Some(old) = old else {
+                continue;
+            };
+            set.push((object, prop, value));
+            if value == old {
+                continue;
+            }
+            let flip_property = object_type == DRM_MODE_OBJECT_PLANE
+                && matches!(
+                    prop,
+                    PLANE_FB_ID_PROP_ID | PLANE_IN_FENCE_FD_PROP_ID | PLANE_FB_DAMAGE_CLIPS_PROP_ID
+                );
+            if !flip_property {
+                return Err(invalid_why(
+                    line!(),
+                    "No prop can be changed during async flip (drm_atomic_set_property)",
+                ));
+            }
+            if plane_type == DRM_PLANE_TYPE_CURSOR {
+                return Err(invalid_why(
+                    line!(),
+                    "cursor plane does not support async flips (amdgpu_dm_plane_atomic_async_check)",
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// The framebuffer plane `id` shows now (its committed FB_ID).
+fn committed_plane_fb(card: &crate::drm::card::Card, id: u32) -> Option<u32> {
+    #[cfg(feature = "amdgpu")]
+    if card.native_plane(id).is_some() {
+        return crate::drm_native_planes::plane_state(card, id)?.fb_id;
+    }
+    card.crtcs.get(primary_plane_index(card, id)?)?.primary_fb
+}
+
+/// amdgpu_dm_atomic_check's last word on an async commit: async flips are
+/// only supported for fast updates, so a request that needs DC's global
+/// validation (lock_and_validation_needed) is EINVAL. With the property
+/// rule above, what is left of should_reset_plane's triggers is a
+/// framebuffer of another pixel format or tiling (modifier) on a
+/// non-cursor plane, and, before DCN 3.2 (the DCN 3.0 Navi22 card: every
+/// amdgpu card without GFX12 modifiers), ALLOW_MODESET with any lit
+/// non-cursor plane in the request. amdgpu_dm_crtc_mem_type_changed adds
+/// nothing: these cards scan out VRAM only.
+pub(crate) fn check_async_fast_update(
+    card: &crate::drm::card::Card,
+    state: &crate::drm::atomic::AtomicState,
+) -> Result<(), FsError> {
+    let before_dcn32 = card.driver_name == "amdgpu" && !card.gfx12_modifiers;
+    for plane in &state.planes {
+        if atomic_object_type(card, plane.id)
+            .is_none_or(|(_, plane_type)| plane_type == DRM_PLANE_TYPE_CURSOR)
+        {
+            continue;
+        }
+        let old = committed_plane_fb(card, plane.id);
+        let lit = old.is_some()
+            && plane
+                .crtc_id
+                .and_then(|c| card.crtc(c).ok())
+                .is_some_and(|c| c.enabled);
+        if before_dcn32 && state.allow_modeset && lit {
+            return Err(invalid_why(
+                line!(),
+                "async flips are only supported for fast updates: ALLOW_MODESET resets every plane before DCN 3.2 (should_reset_plane)",
+            ));
+        }
+        let (Some(old), Some(new)) = (old, plane.fb_id) else {
+            continue;
+        };
+        let (Ok(old), Ok(new)) = (card.framebuffer(old), card.framebuffer(new)) else {
+            continue;
+        };
+        if old.format != new.format || old.modifier != new.modifier {
+            return Err(invalid_why(
+                line!(),
+                "async flips are only supported for fast updates: framebuffer format or tiling changes (should_reset_plane)",
+            ));
+        }
+    }
+    Ok(())
+}
+
 /// One decoded DRM_IOCTL_MODE_ATOMIC request: its flags and event cookie
 /// and the object/property/value arrays copied in from userspace (or built
 /// by the kernel, as `set_property_atomic` does for a legacy set).
@@ -6080,8 +6244,12 @@ fn atomic_commit(
     admission: Option<&scanout_kms::CommitAdmission<'_>>,
 ) -> Result<u64, FsError> {
     const PAGE_FLIP_EVENT: u32 = 0x0001;
+    const PAGE_FLIP_ASYNC: u32 = 0x0002;
     const TEST_ONLY: u32 = 0x0100;
     const ALLOW_MODESET: u32 = 0x0400;
+    // amdgpu_dm_commit_planes: flip_immediate for every plane of the
+    // commit's CRTCs (crtc_state->async_flip, set_async_flip).
+    let async_flip = req.flags & PAGE_FLIP_ASYNC != 0;
     let AtomicRequest {
         objects,
         prop_counts,
@@ -6123,6 +6291,18 @@ fn atomic_commit(
         let mut card = mode_state.lock();
         if let Some(a) = admission {
             a.check(&card)?;
+        }
+        if async_flip {
+            // drm_mode_atomic_ioctl: DRM_MODE_PAGE_FLIP_ASYNC needs
+            // mode_config.async_page_flip; then drm_atomic_set_property's
+            // rule for each property.
+            if !card.async_page_flip {
+                return Err(invalid_why(
+                    line!(),
+                    "DRM_MODE_PAGE_FLIP_ASYNC not supported (drm_mode_atomic_ioctl)",
+                ));
+            }
+            check_async_properties(&mut card, objects, prop_counts, props, values)?;
         }
         // Linux's atomic state grows implicitly while properties are decoded:
         // drm_atomic_get_plane_state() adds the plane's old CRTC and
@@ -6535,6 +6715,9 @@ fn atomic_commit(
             return Err(invalid_at(line!()));
         }
         check_native_atomic(&card, &state)?;
+        if async_flip {
+            check_async_fast_update(&card, &state)?;
+        }
         // amdgpu_dm's plane checks on a card with its native planes, and
         // each touched display's planes after this commit.
         #[cfg(feature = "amdgpu")]
@@ -6977,6 +7160,17 @@ fn atomic_commit(
                     .then_some(crtc_id)
                 })
                 .collect();
+            // CRTCs this commit changes only the cursor plane of, with their
+            // primary lit (amdgpu_dm_commit_planes' cursor_update with
+            // active_planes): the event waits for the next vblank.
+            #[cfg(feature = "amdgpu")]
+            let cursor_crtcs = cursor_requests.iter().map(|r| r.crtc_id);
+            #[cfg(not(feature = "amdgpu"))]
+            let cursor_crtcs = core::iter::empty::<u32>();
+            let cursor_only: Vec<u32> = cursor_crtcs
+                .filter(|&c| !active_planes.iter().any(|&(a, _)| a == c))
+                .filter(|&c| card.crtc(c).is_ok_and(|x| x.primary_fb.is_some()))
+                .collect();
             let mut flip_tickets: Vec<(u32, u64)> = Vec::new();
             if let (Some(queue), Some(crtc_ids)) = (event_queue.as_mut(), event_crtc_ids) {
                 for crtc_id in crtc_ids {
@@ -6986,9 +7180,21 @@ fn atomic_commit(
                     let display: Option<u8> = None;
                     if let (true, Some(display)) = (hardware_crtcs.contains(&crtc_id), display) {
                         let ticket = crate::drm::card::flips(display).lock().reserve();
+                        // An async flip's event is the ticket's as well:
+                        // dm_pflip_high_irq sends it when the flip latches.
                         card.queue_hw_flip_event(queue, req.user_data, crtc_id, display, ticket)
                             .map_err(|_| FsError::OutOfMemory)?;
                         flip_tickets.push((crtc_id, ticket));
+                        continue;
+                    }
+                    // amdgpu_dm_crtc_handle_vblank sends a cursor-only
+                    // commit's event at the next vblank, with its time and
+                    // count: never at once, never off the hardware clock.
+                    if cursor_only.contains(&crtc_id)
+                        && card
+                            .queue_cursor_flip_event(queue, req.user_data, crtc_id)
+                            .map_err(|_| FsError::OutOfMemory)?
+                    {
                         continue;
                     }
                     let at = present_at_for(&mut card, &mut presented, crtc_id);
@@ -7149,7 +7355,7 @@ fn atomic_commit(
     #[cfg(feature = "amdgpu")]
     for (crtc_id, primary, overlays, ticket) in native_presentation {
         dispatched_crtcs.push(crtc_id);
-        present_native_planes(card_index, crtc_id, primary, overlays, ticket);
+        present_native_planes_as(card_index, crtc_id, primary, overlays, ticket, async_flip);
     }
     #[cfg(not(feature = "amdgpu"))]
     let _ = &native_presentation;
@@ -7169,11 +7375,11 @@ fn atomic_commit(
         if let Some(resource) = resource {
             present_virgl_frame(&resource, width, height)?;
         } else if let Some(frame) = gem_frame {
-            present_frame(card_index, crtc_id, frame, flip_ticket);
+            present_frame_as(card_index, crtc_id, frame, flip_ticket, async_flip);
         } else if let Some(frame) = intel {
             present_intel_frame(card_index, &frame)?;
         } else if let Some(src_phys) = src_phys {
-            present_frame(
+            present_frame_as(
                 card_index,
                 crtc_id,
                 crate::drm::card::PlaneFrame {
@@ -7181,6 +7387,7 @@ fn atomic_commit(
                     ..crate::drm::card::PlaneFrame::linear(src_phys, pitch, width, height, format)
                 },
                 flip_ticket,
+                async_flip,
             );
         } else {
             note_missing_backing("ATOMIC", fb_id);
@@ -8527,11 +8734,17 @@ fn handle_page_flip_decoded(
     // DRM_MODE_PAGE_FLIP_EVENT — queue a flip-complete event the client
     // reads off the DRM fd after poll/select (the compositor render loop).
     const DRM_MODE_PAGE_FLIP_EVENT: u32 = 0x01;
-    // Linux virtio-gpu does not advertise async flips and its CRTC exposes
-    // `page_flip`, not `page_flip_target`, so ASYNC/TARGET are EINVAL.
-    if req.flags & !DRM_MODE_PAGE_FLIP_EVENT != 0 || req.reserved != 0 {
+    const DRM_MODE_PAGE_FLIP_ASYNC: u32 = 0x02;
+    // Every CRTC here (virtio-gpu's, amdgpu_dm's) exposes `page_flip`, not
+    // `page_flip_target`, so TARGET is EINVAL; ASYNC is taken where the
+    // card advertises async flips (below).
+    if req.flags & !(DRM_MODE_PAGE_FLIP_EVENT | DRM_MODE_PAGE_FLIP_ASYNC) != 0 || req.reserved != 0
+    {
         return Err(invalid_at(line!()));
     }
+    // page_flip_common's crtc_state->async_flip: amdgpu_dm_commit_planes'
+    // flip_immediate for the primary.
+    let async_flip = req.flags & DRM_MODE_PAGE_FLIP_ASYNC != 0;
 
     let src_phys: Option<u64>;
     let virgl_resource: Option<Arc<VirtGpuResource>>;
@@ -8544,6 +8757,14 @@ fn handle_page_flip_decoded(
     let mut flip_ticket = None;
     {
         let mut card = mode_state.lock();
+        // drm_mode_page_flip_ioctl refuses ASYNC on a card without
+        // mode_config.async_page_flip before it looks the CRTC up.
+        if async_flip && !card.async_page_flip {
+            return Err(invalid_why(
+                line!(),
+                "DRM_MODE_PAGE_FLIP_ASYNC not supported (drm_mode_page_flip_ioctl)",
+            ));
+        }
         if let Some(a) = admission {
             a.check(&card)?;
         }
@@ -8554,13 +8775,22 @@ fn handle_page_flip_decoded(
             .map_err(|_| FsError::NotFound)?
             .primary_fb
             .ok_or(FsError::Busy)?;
-        let old_format = card
+        let (old_format, old_modifier) = card
             .framebuffer(old_fb_id)
-            .map_err(|_| FsError::Busy)?
-            .format;
+            .map(|f| (f.format, f.modifier))
+            .map_err(|_| FsError::Busy)?;
         let fb = card.framebuffer(req.fb_id).map_err(|_| FsError::NotFound)?;
         if fb.format != old_format {
             return Err(invalid_at(line!()));
+        }
+        // amdgpu_dm_atomic_check: an async flip must be a fast update; a
+        // framebuffer of another tiling resets the plane
+        // (should_reset_plane), which needs DC's global validation.
+        if async_flip && fb.modifier != old_modifier {
+            return Err(invalid_why(
+                line!(),
+                "async flips are only supported for fast updates: framebuffer tiling changes (should_reset_plane)",
+            ));
         }
         let mode = card.crtc(req.crtc_id).ok().and_then(|c| c.mode);
         let (x, y) = card
@@ -8675,6 +8905,8 @@ fn handle_page_flip_decoded(
             if let Some(display) = hardware {
                 // The event waits for the hardware flip of this frame.
                 let ticket = crate::drm::card::flips(display).lock().reserve();
+                // Async or not, dm_pflip_high_irq sends it when the flip
+                // latches.
                 card.queue_hw_flip_event(queue, req.user_data, req.crtc_id, display, ticket)
                     .map_err(|_| FsError::OutOfMemory)?;
                 flip_ticket = Some(ticket);
@@ -8704,11 +8936,11 @@ fn handle_page_flip_decoded(
     if let Some(resource) = virgl_resource {
         present_virgl_frame(&resource, src_w, src_h)?;
     } else if let Some(f) = gem_frame {
-        present_frame(card_index, req.crtc_id, f, flip_ticket);
+        present_frame_as(card_index, req.crtc_id, f, flip_ticket, async_flip);
     } else if let Some(frame) = intel {
         present_intel_frame(card_index, &frame)?;
     } else if let Some(src) = src_phys {
-        present_frame(
+        present_frame_as(
             card_index,
             req.crtc_id,
             crate::drm::card::PlaneFrame {
@@ -8716,6 +8948,7 @@ fn handle_page_flip_decoded(
                 ..src_frame
             },
             flip_ticket,
+            async_flip,
         );
     } else {
         note_missing_backing("PAGE_FLIP", req.fb_id);
@@ -9145,6 +9378,22 @@ pub(crate) fn present_native_planes(
     overlays: [Option<crate::drm::card::PlaneFrame>; crate::amdgpu_dcn401_otg::MAX_OVERLAYS],
     ticket: Option<u64>,
 ) {
+    present_native_planes_as(card_index, crtc_id, primary, overlays, ticket, false);
+}
+
+/// [`present_native_planes`] for an async commit when `immediate` is set
+/// (DRM_MODE_PAGE_FLIP_ASYNC): amdgpu_dm's flip_immediate, the planes'
+/// addresses flipped as the hardware next fetches rather than at VUPDATE,
+/// where the presenter can (see `amdgpu_native_kms::present_planes_as`).
+#[cfg(feature = "amdgpu")]
+fn present_native_planes_as(
+    card_index: u32,
+    crtc_id: u32,
+    primary: Option<crate::drm::card::PlaneFrame>,
+    overlays: [Option<crate::drm::card::PlaneFrame>; crate::amdgpu_dcn401_otg::MAX_OVERLAYS],
+    ticket: Option<u64>,
+    immediate: bool,
+) {
     let Some(display) = crate::amdgpu_native_kms::crtc_display(crtc_id) else {
         crate::drm::card::complete_flip_ticket(0, ticket);
         return;
@@ -9158,7 +9407,7 @@ pub(crate) fn present_native_planes(
     }
     // A client framebuffer scanned out in place has no CPU fallback.
     let fallback = primary.clone().filter(|f| f.bo.is_none());
-    if crate::amdgpu_native_kms::present_planes(display, primary, overlays, ticket) {
+    if crate::amdgpu_native_kms::present_planes_as(display, primary, overlays, ticket, immediate) {
         narf_console::fb_take_for_user();
         return;
     }
@@ -9179,10 +9428,24 @@ fn present_frame(
     f: crate::drm::card::PlaneFrame,
     flip_ticket: Option<u64>,
 ) {
+    present_frame_as(card_index, crtc_id, f, flip_ticket, false);
+}
+
+/// [`present_frame`] for an async flip when `immediate` is set: a native
+/// amdgpu display flips it immediately where its presenter can (as
+/// [`present_native_planes_as`]); every other path is unchanged, an
+/// immediate request there being only a request.
+fn present_frame_as(
+    card_index: u32,
+    crtc_id: u32,
+    f: crate::drm::card::PlaneFrame,
+    flip_ticket: Option<u64>,
+    immediate: bool,
+) {
     let (src_phys, src_pitch, src_w, src_h, src_format) =
         (f.phys, f.pitch, f.width, f.height, f.format);
     #[cfg(not(feature = "amdgpu"))]
-    let _ = (crtc_id, flip_ticket, src_format);
+    let _ = (crtc_id, flip_ticket, src_format, immediate);
     let driver = crate::drm_registry::driver_name(card_index);
     // A native amdgpu display presents tear-free through its back buffer
     // and a VUPDATE-latched flip instead of copying onto the visible front.
@@ -9199,7 +9462,17 @@ fn present_frame(
                 && f.chroma_pitch == 0
                 && f.placement.is_none();
             let gem = f.bo.is_some();
-            let native = if linear {
+            let native = if immediate {
+                // The frame as its primary plane's, which carries the
+                // immediate flip (a linear dumb frame included).
+                crate::amdgpu_native_kms::present_planes_as(
+                    display,
+                    Some(f),
+                    core::array::from_fn(|_| None),
+                    flip_ticket,
+                    true,
+                )
+            } else if linear {
                 crate::amdgpu_native_kms::present_frame(
                     display,
                     src_phys,
@@ -9640,6 +9913,20 @@ pub fn amdgpu_get_cap_for(
         // SAFETY: as above.
         return Some(unsafe { copy_out(arg, &b) }.map(|()| 0));
     }
+    if matches!(
+        cap,
+        crate::drm::ioctl::drm_cap::ASYNC_PAGE_FLIP
+            | crate::drm::ioctl::drm_cap::ATOMIC_ASYNC_PAGE_FLIP
+    ) {
+        // drm_getcap: mode_config.async_page_flip, and for the atomic cap
+        // also DRIVER_ATOMIC.
+        let value = card_index
+            .and_then(crate::drm_registry::mode_state)
+            .map(|m| async_flip_cap(&m.lock(), cap))?;
+        b[8..16].copy_from_slice(&value.to_le_bytes());
+        // SAFETY: as above.
+        return Some(unsafe { copy_out(arg, &b) }.map(|()| 0));
+    }
     if !matches!(
         cap,
         crate::drm::ioctl::drm_cap::SYNCOBJ_TIMELINE
@@ -9653,6 +9940,14 @@ pub fn amdgpu_get_cap_for(
     b[8..16].copy_from_slice(&value.to_le_bytes());
     // SAFETY: as above.
     Some(unsafe { copy_out(arg, &b) }.map(|()| 0))
+}
+
+/// drm_getcap's DRM_CAP_ASYNC_PAGE_FLIP (`mode_config.async_page_flip`) and
+/// DRM_CAP_ATOMIC_ASYNC_PAGE_FLIP (that and DRIVER_ATOMIC) for `card`.
+#[cfg(feature = "amdgpu")]
+pub(crate) fn async_flip_cap(card: &crate::drm::card::Card, cap: u64) -> u64 {
+    let atomic = cap != crate::drm::ioctl::drm_cap::ATOMIC_ASYNC_PAGE_FLIP || atomic_card(card);
+    u64::from(card.async_page_flip && atomic)
 }
 
 /// `DRM_IOCTL_AMDGPU_GEM_METADATA` on one of the native amdgpu card's dumb

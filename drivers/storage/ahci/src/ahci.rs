@@ -1,6 +1,9 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 // SPDX-FileCopyrightText: NARF contributors
 // Linux kernel credits: see LICENSES.md.
+//
+// Interrupt vector placement follows Linux drivers/ata/ahci.c
+// (ahci_init_irq), at ~/git/linux ecd997b0189a.
 
 //! AHCI HBA driver (Intel ICH9 + compatible).
 //!
@@ -4523,8 +4526,12 @@ impl AhciRegs for VolatileAbar {
 
 /// Try to bring up MSI-X for the AHCI controller. Mirrors
 /// `Xhci::try_enable_msix` — walks the cap, allocates an IDT vector,
-/// programs MSI-X table entry 0 to deliver to the BSP, then flips
-/// the global enable. Returns `(table, vector)` on success.
+/// activates MSI-X table entry 0, then flips the global enable.
+/// Linux `ahci_init_irq` allocates its single vector with plain
+/// `pci_alloc_irq_vectors(pdev, 1, 1, PCI_IRQ_MSIX | ..)` — no
+/// `PCI_IRQ_AFFINITY` — so the entry is unmanaged and the interrupt core
+/// places it (`irq_default_affinity`). Returns `(table, vector)` on
+/// success.
 fn try_enable_msix_ahci(
     cap: &Cap<BusDeviceCap, Write>,
     device: &BusDevice,
@@ -4535,7 +4542,7 @@ fn try_enable_msix_ahci(
     // SAFETY: we hold the BusDeviceCap and own the MSI-X table; the
     // vector + handler are installed by the caller before enable().
     // SAFETY: Valid MMIO bounds or trusted driver environment
-    unsafe { msix.program_vector(0, 0, v) }.ok()?;
+    unsafe { msix.activate_vector(0, v, None) }.ok()?;
     // SAFETY: cfg-space write to a known cap-list offset.
     unsafe { msix.enable() }.ok()?;
     Some((msix, v))
@@ -4543,13 +4550,14 @@ fn try_enable_msix_ahci(
 
 /// Try MSI (single-vector) as a middle fallback between MSI-X and
 /// legacy INTx. Some emulated AHCI controllers expose the MSI cap
-/// but not MSI-X.
+/// but not MSI-X. Unmanaged, as Linux `ahci_init_irq`'s
+/// `pci_alloc_irq_vectors(pdev, 1, 1, PCI_IRQ_MSI)`.
 #[cfg(target_arch = "x86_64")]
 fn try_enable_msi_ahci(cap: &Cap<BusDeviceCap, Write>, device: &BusDevice) -> Option<u8> {
     let mut cfg = narf_bus::msi::enable_msi(cap, device, 1).ok()?;
     let v = narf_interrupts::vector::alloc().ok()?;
     // SAFETY: caller-authority over cfg space; vector reserved.
-    let _ = unsafe { narf_bus::msi::program_msi(&mut cfg, 0, v) }.ok()?;
+    let _ = unsafe { narf_bus::msi::activate_msi(&mut cfg, v, None) }.ok()?;
     // SAFETY: same.
     unsafe { narf_bus::msi::enable(&cfg) }.ok()?;
     Some(v)

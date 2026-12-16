@@ -24,6 +24,7 @@ use std::process::Command;
 fn main() {
     println!("cargo:rerun-if-changed=../userspace/testbin/src/main.rs");
     println!("cargo:rerun-if-changed=../userspace/testbin/testbin.ld");
+    println!("cargo:rerun-if-changed=../userspace/testbin/testbin-aarch64.ld");
     println!("cargo:rerun-if-changed=../userspace/testbin/Cargo.toml");
     println!("cargo:rerun-if-changed=../narf-libc/src/lib.rs");
     println!("cargo:rerun-if-changed=../narf-libc/src/arch.rs");

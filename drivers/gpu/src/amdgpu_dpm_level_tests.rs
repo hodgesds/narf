@@ -1,0 +1,176 @@
+// SPDX-License-Identifier: GPL-2.0-or-later AND MIT
+// Copyright (C) 2026 NARF contributors
+// Linux kernel credits: see LICENSES.md (drivers/gpu/drm/amd/pm/amdgpu_dpm.c,
+// amdgpu_pm.c, swsmu/amdgpu_smu.c, v7.1-rc5).
+
+use super::*;
+use narf_kernel_test::{kernel_test_in, TestResult};
+
+/// Every Linux spelling round-trips; whitespace is ignored; anything else
+/// is `-EINVAL`.
+fn dpm_level_parses_every_linux_spelling() -> TestResult {
+    for level in LEVELS {
+        if ForcedLevel::parse(level.name()) != Ok(level)
+            || ForcedLevel::from_code(level.code()) != Some(level)
+        {
+            return TestResult::Fail("level spelling or code round trip");
+        }
+    }
+    if ForcedLevel::parse(" profile_peak\n") != Ok(ForcedLevel::ProfilePeak)
+        || ForcedLevel::parse("turbo") != Err(FsError::InvalidData)
+        || ForcedLevel::parse("") != Err(FsError::InvalidData)
+        || ForcedLevel::parse("HIGH") != Err(FsError::InvalidData)
+        || ForcedLevel::from_code(10).is_some()
+    {
+        return TestResult::Fail("invalid spellings accepted");
+    }
+    let profiles: alloc::vec::Vec<_> = LEVELS.into_iter().filter(|l| l.is_profile()).collect();
+    if profiles
+        != [
+            ForcedLevel::ProfileStandard,
+            ForcedLevel::ProfileMinSclk,
+            ForcedLevel::ProfileMinMclk,
+            ForcedLevel::ProfilePeak,
+        ]
+    {
+        return TestResult::Fail("profile_mode_mask");
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "drivers/gpu/dpm-level",
+    dpm_level_parses_every_linux_spelling
+);
+
+/// amdgpu_dpm_force_performance_level + smu_enable_umd_pstate.
+fn dpm_level_transitions_follow_amdgpu_dpm_force_performance_level() -> TestResult {
+    use ForcedLevel::*;
+    // Unchanged: no-op.
+    if transition(High, Auto, High) != Ok(None) {
+        return TestResult::Fail("unchanged level not a no-op");
+    }
+    // profile_exit outside profiling: -EINVAL.
+    if transition(Auto, Auto, ProfileExit) != Err(FsError::InvalidData)
+        || transition(Manual, Auto, ProfileExit) != Err(FsError::InvalidData)
+    {
+        return TestResult::Fail("profile_exit outside a profile");
+    }
+    // Entering saves the current level.
+    let enter = transition(High, Auto, ProfileStandard).unwrap().unwrap();
+    if enter.umd != Umd::Enter || enter.saved != High || enter.target != ProfileStandard {
+        return TestResult::Fail("UMD entry");
+    }
+    // Profile to profile stays inside, keeps the saved level.
+    let stay = transition(ProfileStandard, High, ProfilePeak)
+        .unwrap()
+        .unwrap();
+    if stay.umd != Umd::Stay || stay.saved != High || stay.target != ProfilePeak {
+        return TestResult::Fail("profile to profile");
+    }
+    // profile_exit restores the saved level.
+    let exit = transition(ProfilePeak, High, ProfileExit).unwrap().unwrap();
+    if exit.umd != Umd::Exit || exit.target != High {
+        return TestResult::Fail("profile_exit restore");
+    }
+    // Leaving to an explicit level exits too.
+    let leave = transition(ProfileMinSclk, Low, Auto).unwrap().unwrap();
+    if leave.umd != Umd::Exit || leave.target != Auto {
+        return TestResult::Fail("explicit exit");
+    }
+    // auto <-> high is a plain round trip.
+    let up = transition(Auto, Auto, High).unwrap().unwrap();
+    let down = transition(High, Auto, Auto).unwrap().unwrap();
+    if up.umd != Umd::Stay || up.target != High || down.umd != Umd::Stay || down.target != Auto {
+        return TestResult::Fail("auto/high round trip");
+    }
+    // The workload hint keeps running except under manual/perf_determinism.
+    if LEVELS
+        .into_iter()
+        .any(|l| freezes_workload(l) != matches!(l, Manual | PerfDeterminism))
+    {
+        return TestResult::Fail("freezes_workload");
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "drivers/gpu/dpm-level",
+    dpm_level_transitions_follow_amdgpu_dpm_force_performance_level
+);
+
+/// The boot option: dGPU default high, APU default auto, any sysfs
+/// spelling overrides, an unknown value keeps the default and is reported.
+fn dpm_level_boot_option_and_per_class_default() -> TestResult {
+    use ForcedLevel::*;
+    if default_level(GpuClass::Discrete) != High || default_level(GpuClass::Apu) != Auto {
+        return TestResult::Fail("per-class defaults");
+    }
+    let cases: [(&str, GpuClass, ForcedLevel, Option<&str>); 9] = [
+        ("", GpuClass::Discrete, High, None),
+        ("", GpuClass::Apu, Auto, None),
+        (
+            "quiet amdgpu.performance_level=auto",
+            GpuClass::Discrete,
+            Auto,
+            None,
+        ),
+        ("amdgpu.performance_level=high", GpuClass::Apu, High, None),
+        (
+            "amdgpu.performance_level=profile_peak",
+            GpuClass::Discrete,
+            ProfilePeak,
+            None,
+        ),
+        (
+            "amdgpu.performance_level=manual",
+            GpuClass::Apu,
+            Manual,
+            None,
+        ),
+        (
+            "amdgpu.performance_level=turbo",
+            GpuClass::Discrete,
+            High,
+            Some("turbo"),
+        ),
+        ("amdgpu.performance_level=", GpuClass::Apu, Auto, Some("")),
+        // The first occurrence wins, as for every amdgpu.* option.
+        (
+            "amdgpu.performance_level=low amdgpu.performance_level=auto",
+            GpuClass::Discrete,
+            Low,
+            None,
+        ),
+    ];
+    for (cmdline, class, level, rejected) in cases {
+        let boot = boot_level(cmdline, class);
+        if boot.level != level || boot.rejected != rejected {
+            return TestResult::Fail("boot option parse");
+        }
+    }
+    // A similar-looking key is not the option; a bare key is unknown.
+    if boot_level("xamdgpu.performance_level=low", GpuClass::Discrete).level != High
+        || boot_level("amdgpu.performance_level", GpuClass::Apu)
+            != (BootLevel {
+                level: Auto,
+                rejected: Some(""),
+            })
+    {
+        return TestResult::Fail("prefixed or bare key");
+    }
+    // GFXCLK-only owners: auto/low/high map, the rest is EOPNOTSUPP.
+    if LEVELS.into_iter().any(|l| {
+        gfx_level(l).map(from_gfx_level)
+            != if matches!(l, Auto | Low | High) {
+                Ok(l)
+            } else {
+                Err(FsError::Unsupported)
+            }
+    }) {
+        return TestResult::Fail("GFXCLK-only mapping");
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "drivers/gpu/dpm-level",
+    dpm_level_boot_option_and_per_class_default
+);
