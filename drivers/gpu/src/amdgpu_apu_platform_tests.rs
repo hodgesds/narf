@@ -338,7 +338,14 @@ fn apu_pp_dpm_files_follow_the_discovered_mp1() -> TestResult {
     {
         return TestResult::Fail("renoir/cezanne pp_dpm files");
     }
-    for mp1 in [(13, 0, 1), (13, 0, 3), (13, 0, 4), (13, 0, 11), (13, 0, 5), (14, 0, 0)] {
+    for mp1 in [
+        (13, 0, 1),
+        (13, 0, 3),
+        (13, 0, 4),
+        (13, 0, 11),
+        (13, 0, 5),
+        (14, 0, 0),
+    ] {
         if names_for_mp1(Some(mp1)).len() != 6 {
             return TestResult::Fail("SMU 13/14 APU pp_dpm files");
         }
@@ -428,7 +435,10 @@ fn apu_perf_level_through_the_register_mailbox() -> TestResult {
     };
     let result = run(on(&mut dpm, &mut register, Op::Level(ForcedLevel::High)));
     let level = super::performance_level();
-    LEVEL.store(ForcedLevel::Auto.code(), core::sync::atomic::Ordering::Release);
+    LEVEL.store(
+        ForcedLevel::Auto.code(),
+        core::sync::atomic::Ordering::Release,
+    );
     if result.is_err() || dpm.level() != ForcedLevel::High || level != "high" {
         return TestResult::Fail("renoir high over the register mailbox");
     }
@@ -545,7 +555,10 @@ fn apu_perf_level_through_the_coordinator() -> TestResult {
         mailbox: None::<&mut Mailbox>,
     };
     let refused = run(on(&mut dpm, &mut none, Op::Level(ForcedLevel::Low)));
-    super::LEVEL.store(ForcedLevel::Auto.code(), core::sync::atomic::Ordering::Release);
+    super::LEVEL.store(
+        ForcedLevel::Auto.code(),
+        core::sync::atomic::Ordering::Release,
+    );
     if refused != Err(narf_filesystem::FsError::InvalidData) || dpm.level() != ForcedLevel::High {
         return TestResult::Fail("no coordinator, no level change");
     }

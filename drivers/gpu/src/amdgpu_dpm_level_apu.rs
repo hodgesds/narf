@@ -89,7 +89,7 @@ pub const fn umd_pstate(generation: Generation, clock: Clock) -> u32 {
         (Generation::Phoenix, Clock::Socclk) => 938, // linux: SMU_13_0_4_UMD_PSTATE_SOCCLK
         (Generation::Phoenix, Clock::Fclk) => 1875, // linux: SMU_13_0_4_UMD_PSTATE_FCLK
         (Generation::Raphael, Clock::Sclk) => 700, // linux: SMU_13_0_5_UMD_PSTATE_GFXCLK
-        (Generation::Strix, Clock::Sclk) => 700, // linux: SMU_14_0_0_UMD_PSTATE_GFXCLK
+        (Generation::Strix, Clock::Sclk) => 700,  // linux: SMU_14_0_0_UMD_PSTATE_GFXCLK
         (Generation::Strix, Clock::Socclk) => 678, // linux: SMU_14_0_0_UMD_PSTATE_SOCCLK
         (Generation::Strix, Clock::Fclk) => 1800, // linux: SMU_14_0_0_UMD_PSTATE_FCLK
         _ => 0,
@@ -129,12 +129,7 @@ pub const fn pp_dpm_clocks(generation: Generation) -> &'static [Clock] {
 /// [`pp_dpm_clocks`] as file names.
 pub const fn pp_dpm_names(generation: Generation) -> &'static [&'static str] {
     match generation {
-        Generation::Renoir => &[
-            "pp_dpm_sclk",
-            "pp_dpm_mclk",
-            "pp_dpm_fclk",
-            "pp_dpm_socclk",
-        ],
+        Generation::Renoir => &["pp_dpm_sclk", "pp_dpm_mclk", "pp_dpm_fclk", "pp_dpm_socclk"],
         _ => &[
             "pp_dpm_sclk",
             "pp_dpm_mclk",
@@ -237,7 +232,10 @@ const fn range_messages(clock: Clock) -> (DpmMsg, DpmMsg) {
     match clock {
         Clock::Sclk => (DpmMsg::SetHardMinGfxClk, DpmMsg::SetSoftMaxGfxClk),
         Clock::Fclk | Clock::Mclk => (DpmMsg::SetHardMinFclkByFreq, DpmMsg::SetSoftMaxFclkByFreq),
-        Clock::Socclk => (DpmMsg::SetHardMinSocclkByFreq, DpmMsg::SetSoftMaxSocclkByFreq),
+        Clock::Socclk => (
+            DpmMsg::SetHardMinSocclkByFreq,
+            DpmMsg::SetSoftMaxSocclkByFreq,
+        ),
         Clock::Vclk | Clock::Dclk => (DpmMsg::SetHardMinVcn, DpmMsg::SetSoftMaxVcn),
     }
 }
@@ -318,7 +316,10 @@ async fn renoir_ultimate(
     } else {
         (levels.get(0), levels.last())
     };
-    Ok((min.ok_or(FsError::InvalidData)?, max.ok_or(FsError::InvalidData)?))
+    Ok((
+        min.ok_or(FsError::InvalidData)?,
+        max.ok_or(FsError::InvalidData)?,
+    ))
 }
 
 /// One `pp_dpm_*` line: `"%d: %uMhz %s\n"`.
@@ -458,11 +459,7 @@ impl ApuDpm {
     }
 
     /// `renoir_set_performance_level`.
-    async fn apply_renoir(
-        &self,
-        smu: &mut impl DpmSmu,
-        level: ForcedLevel,
-    ) -> Result<(), FsError> {
+    async fn apply_renoir(&self, smu: &mut impl DpmSmu, level: ForcedLevel) -> Result<(), FsError> {
         const FORCED: [Clock; 3] = [Clock::Sclk, Clock::Mclk, Clock::Socclk];
         match level {
             // renoir_force_dpm_limit_value / renoir_unforce_dpm_levels.
@@ -620,8 +617,16 @@ impl ApuDpm {
         if clock == Clock::Sclk {
             let (default_min, default_max) = table.gfx.unwrap_or((0, 0));
             let (actual_min, actual_max) = self.gfx_actual;
-            let min = if actual_min > 0 { actual_min } else { default_min };
-            let max = if actual_max > 0 { actual_max } else { default_max };
+            let min = if actual_min > 0 {
+                actual_min
+            } else {
+                default_min
+            };
+            let max = if actual_max > 0 {
+                actual_max
+            } else {
+                default_max
+            };
             sclk_lines(out, min, cur, max, sclk_middle(generation));
             return Ok(());
         }

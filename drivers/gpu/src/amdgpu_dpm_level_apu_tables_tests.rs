@@ -289,8 +289,15 @@ fn apu_dpm_messages_and_features_match_linux() -> TestResult {
         return TestResult::Fail("smu_v14_0_0_ppsmc.h ids");
     }
     let bits = |g: Generation| {
-        [Clock::Sclk, Clock::Fclk, Clock::Mclk, Clock::Socclk, Clock::Vclk, Clock::Dclk]
-            .map(|c| g.feature_bit(c))
+        [
+            Clock::Sclk,
+            Clock::Fclk,
+            Clock::Mclk,
+            Clock::Socclk,
+            Clock::Vclk,
+            Clock::Dclk,
+        ]
+        .map(|c| g.feature_bit(c))
     };
     if bits(Generation::Renoir) != [None; 6]
         || bits(Generation::YellowCarp) != [s(19), s(13), s(13), s(14), s(11), s(11)]

@@ -8,6 +8,7 @@
 
 use super::*;
 use crate::amdgpu_dpm_level::apu_tables::parse;
+use crate::amdgpu_dpm_level::apu_tables::DpmMsg as M;
 use alloc::{vec, vec::Vec};
 use core::{
     future::Future,
@@ -15,7 +16,6 @@ use core::{
     task::{Context, Poll, Waker},
 };
 use narf_kernel_test::{kernel_test_in, TestResult};
-use crate::amdgpu_dpm_level::apu_tables::DpmMsg as M;
 
 fn run<T>(future: impl Future<Output = T>) -> T {
     let mut future = pin!(future);

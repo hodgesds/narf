@@ -128,23 +128,23 @@ impl Generation {
             Generation::Renoir => match msg {
                 M::GetEnabledSmuFeatures => None,
                 M::GetGfxclkFrequency => Some(0x2a), // linux: PPSMC_MSG_GetGfxclkFrequency
-                M::GetFclkFrequency => Some(0x2b), // linux: PPSMC_MSG_GetFclkFrequency
+                M::GetFclkFrequency => Some(0x2b),   // linux: PPSMC_MSG_GetFclkFrequency
                 M::GetMinGfxclkFrequency => Some(0x2c), // linux: PPSMC_MSG_GetMinGfxclkFrequency
                 M::GetMaxGfxclkFrequency => Some(0x2d), // linux: PPSMC_MSG_GetMaxGfxclkFrequency
-                M::SetHardMinGfxClk => Some(0x31), // linux: PPSMC_MSG_SetHardMinGfxClk
-                M::SetSoftMaxGfxClk => Some(0x30), // linux: PPSMC_MSG_SetSoftMaxGfxClk
+                M::SetHardMinGfxClk => Some(0x31),   // linux: PPSMC_MSG_SetHardMinGfxClk
+                M::SetSoftMaxGfxClk => Some(0x30),   // linux: PPSMC_MSG_SetSoftMaxGfxClk
                 M::SetHardMinFclkByFreq => Some(0x3f), // linux: PPSMC_MSG_SetHardMinFclkByFreq
                 M::SetSoftMaxFclkByFreq => Some(0x33), // linux: PPSMC_MSG_SetSoftMaxFclkByFreq
                 M::SetHardMinSocclkByFreq => Some(0x21), // linux: PPSMC_MSG_SetHardMinSocclkByFreq
                 M::SetSoftMaxSocclkByFreq => Some(0x32), // linux: PPSMC_MSG_SetSoftMaxSocclkByFreq
-                M::SetHardMinVcn => Some(0x10), // linux: PPSMC_MSG_SetHardMinVcn
-                M::SetSoftMaxVcn => Some(0x34), // linux: PPSMC_MSG_SetSoftMaxVcn
+                M::SetHardMinVcn => Some(0x10),      // linux: PPSMC_MSG_SetHardMinVcn
+                M::SetSoftMaxVcn => Some(0x34),      // linux: PPSMC_MSG_SetSoftMaxVcn
             },
             // smu_v13_0_1_ppsmc.h and smu_v13_0_4_ppsmc.h number these alike.
             Generation::YellowCarp | Generation::Phoenix => match msg {
                 M::GetEnabledSmuFeatures => Some(0x12), // linux: PPSMC_MSG_GetEnabledSmuFeatures
-                M::GetGfxclkFrequency => Some(0x17), // linux: PPSMC_MSG_GetGfxclkFrequency
-                M::GetFclkFrequency => Some(0x18), // linux: PPSMC_MSG_GetFclkFrequency
+                M::GetGfxclkFrequency => Some(0x17),    // linux: PPSMC_MSG_GetGfxclkFrequency
+                M::GetFclkFrequency => Some(0x18),      // linux: PPSMC_MSG_GetFclkFrequency
                 M::GetMinGfxclkFrequency | M::GetMaxGfxclkFrequency => None,
                 M::SetHardMinGfxClk => Some(0x1c), // linux: PPSMC_MSG_SetHardMinGfxClk
                 M::SetSoftMaxGfxClk => Some(0x1b), // linux: PPSMC_MSG_SetSoftMaxGfxClk
@@ -152,28 +152,28 @@ impl Generation {
                 M::SetSoftMaxFclkByFreq => Some(0x1e), // linux: PPSMC_MSG_SetSoftMaxFclkByFreq
                 M::SetHardMinSocclkByFreq => Some(0x13), // linux: PPSMC_MSG_SetHardMinSocclkByFreq
                 M::SetSoftMaxSocclkByFreq => Some(0x1d), // linux: PPSMC_MSG_SetSoftMaxSocclkByFreq
-                M::SetHardMinVcn => Some(0x08), // linux: PPSMC_MSG_SetHardMinVcn
-                M::SetSoftMaxVcn => Some(0x1f), // linux: PPSMC_MSG_SetSoftMaxVcn
+                M::SetHardMinVcn => Some(0x08),    // linux: PPSMC_MSG_SetHardMinVcn
+                M::SetSoftMaxVcn => Some(0x1f),    // linux: PPSMC_MSG_SetSoftMaxVcn
             },
             Generation::Raphael => match msg {
                 M::GetEnabledSmuFeatures => Some(16), // linux: PPSMC_MSG_GetEnabledSmuFeatures
-                M::GetGfxclkFrequency => Some(15), // linux: PPSMC_MSG_GetGfxclkFrequency
-                M::SetHardMinGfxClk => Some(21), // linux: PPSMC_MSG_SetHardMinGfxClk
-                M::SetSoftMaxGfxClk => Some(20), // linux: PPSMC_MSG_SetSoftMaxGfxClk
-                M::SetHardMinVcn => Some(7), // linux: PPSMC_MSG_SetHardMinVcn
-                M::SetSoftMaxVcn => Some(17), // linux: PPSMC_MSG_SetSoftMaxVcn
+                M::GetGfxclkFrequency => Some(15),    // linux: PPSMC_MSG_GetGfxclkFrequency
+                M::SetHardMinGfxClk => Some(21),      // linux: PPSMC_MSG_SetHardMinGfxClk
+                M::SetSoftMaxGfxClk => Some(20),      // linux: PPSMC_MSG_SetSoftMaxGfxClk
+                M::SetHardMinVcn => Some(7),          // linux: PPSMC_MSG_SetHardMinVcn
+                M::SetSoftMaxVcn => Some(17),         // linux: PPSMC_MSG_SetSoftMaxVcn
                 _ => None,
             },
             Generation::Strix => match msg {
                 M::GetEnabledSmuFeatures => Some(0x12), // linux: PPSMC_MSG_GetEnabledSmuFeatures
-                M::SetHardMinGfxClk => Some(0x1c), // linux: PPSMC_MSG_SetHardMinGfxClk
-                M::SetSoftMaxGfxClk => Some(0x1b), // linux: PPSMC_MSG_SetSoftMaxGfxClk
-                M::SetHardMinFclkByFreq => Some(0x23), // linux: PPSMC_MSG_SetHardMinFclkByFreq
-                M::SetSoftMaxFclkByFreq => Some(0x1e), // linux: PPSMC_MSG_SetSoftMaxFclkByFreq
+                M::SetHardMinGfxClk => Some(0x1c),      // linux: PPSMC_MSG_SetHardMinGfxClk
+                M::SetSoftMaxGfxClk => Some(0x1b),      // linux: PPSMC_MSG_SetSoftMaxGfxClk
+                M::SetHardMinFclkByFreq => Some(0x23),  // linux: PPSMC_MSG_SetHardMinFclkByFreq
+                M::SetSoftMaxFclkByFreq => Some(0x1e),  // linux: PPSMC_MSG_SetSoftMaxFclkByFreq
                 M::SetHardMinSocclkByFreq => Some(0x13), // linux: PPSMC_MSG_SetHardMinSocclkByFreq
                 M::SetSoftMaxSocclkByFreq => Some(0x1d), // linux: PPSMC_MSG_SetSoftMaxSocclkByFreq
-                M::SetHardMinVcn => Some(0x08), // linux: PPSMC_MSG_SetHardMinVcn0
-                M::SetSoftMaxVcn => Some(0x1f), // linux: PPSMC_MSG_SetSoftMaxVcn0
+                M::SetHardMinVcn => Some(0x08),         // linux: PPSMC_MSG_SetHardMinVcn0
+                M::SetSoftMaxVcn => Some(0x1f),         // linux: PPSMC_MSG_SetSoftMaxVcn0
                 _ => None,
             },
         }

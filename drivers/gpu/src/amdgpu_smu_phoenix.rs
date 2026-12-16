@@ -310,7 +310,10 @@ impl Smu {
     /// (`smu_v13_0_set_default_dpm_tables`): `TransferTableSmu2Dram(TABLE_DPMCLOCKS)`.
     pub async fn transfer_dpm_clocks(&mut self) -> Result<(), Error> {
         let table = crate::amdgpu_dpm_level::apu_tables::TABLE_DPMCLOCKS;
-        self.0.dpm(v13::V13_MSG_XFER_SMU2DRAM, table).await.map(|_| ())
+        self.0
+            .dpm(v13::V13_MSG_XFER_SMU2DRAM, table)
+            .await
+            .map(|_| ())
     }
     /// One perf-level message by its 13.0.4 id; `Unsupported` where
     /// `smu_v13_0_4_message_map` has none.
