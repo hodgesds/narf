@@ -389,8 +389,10 @@ impl Backend for Hardware {
             Stage::SmuVersions => {
                 // SAFETY: SMU upload acknowledged; all owners/mappings remain retained.
                 self.smu = Some(
-                    unsafe { smu::Smu::after_upload(&self.gpu, self.authority, &self.pool) }
-                        .map_err(Error::Smu)?,
+                    unsafe {
+                        smu::Smu::after_upload(&self.gpu, self.authority, &self.pool, &self.pci)
+                    }
+                    .map_err(Error::Smu)?,
                 );
                 self.versions = Some(
                     self.smu
@@ -633,8 +635,6 @@ pub struct ColdBoot {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct DisplayPowerPolicy {
     pub wm_ranges: Result<(), clocks::Error>,
-    /// `None` without an SMU owner.
-    pub deep_sleep: Option<Result<smu::DeepSleep, smu::Error>>,
 }
 fn log_policy(args: core::fmt::Arguments<'_>) {
     let _ = core::fmt::Write::write_fmt(
@@ -864,6 +864,58 @@ impl ColdBoot {
         // SAFETY: caller grants DCN and pool ownership for this GPU and board.
         let dmub =
             unsafe { dmub::Dmub::new(&saved, authority, pool, prepared) }.map_err(Error::Dmub)?;
+        let unmapped_vram = unmapped.clone();
+        // Built in its allocation: `Box::new(Sequence { .. })` assembles the
+        // whole hardware owner on this frame first and then copies it.
+        let mut sequence = alloc::boxed::Box::<Sequence<Hardware>>::new_uninit();
+        sequence.write(Sequence {
+            backend: Hardware {
+                media_idle: media_idle::Idle::new(),
+                gpu: saved,
+                pci,
+                authority,
+                pool: pool.clone(),
+                unmapped,
+                update_fw_reservation: true,
+                firmware,
+                dmub,
+                trainer,
+                training_resume: false,
+                smu_resident: false,
+                sos: None,
+                psp: None,
+                smu: None,
+                versions: None,
+                graphics: None,
+                power: None,
+                topology: None,
+                rs64,
+                setup,
+                ih: Some(ih),
+                interrupt_report: None,
+                interrupt_route: Some(interrupt_route),
+                faults: Some(faults),
+                gmc: None,
+                sdma: None,
+                vcn: None,
+                jpeg: None,
+                jpeg_test: None,
+                jpeg_owner: None,
+                media_test: None,
+                media_request: None,
+                media_decode_required: false,
+                media_encode_required: false,
+                media_jpeg_required: false,
+                media_jpeg_decode_required: false,
+                media_jpeg_clients: false,
+                vcn_owner: None,
+                mes: None,
+                queues: None,
+            },
+            state: State::Prepared,
+        });
+        // SAFETY: `write` initialised it just above.
+        let sequence = unsafe { sequence.assume_init() };
         Ok(Self {
             display,
             ddc,
@@ -880,7 +932,7 @@ impl ColdBoot {
             scanned_sinks: Vec::new(),
             client_vram: None,
             client_heap: None,
-            unmapped_vram: unmapped.clone(),
+            unmapped_vram,
             display_power_policy: None,
             power_profile: smu::PowerProfile::BootupDefault,
             custom_profile: [None; 2],
@@ -888,52 +940,7 @@ impl ColdBoot {
             fams2_pending: false,
             reset: None,
             baco_exited: false,
-            sequence: alloc::boxed::Box::new(Sequence {
-                backend: Hardware {
-                    media_idle: media_idle::Idle::new(),
-                    gpu: saved,
-                    pci,
-                    authority,
-                    pool: pool.clone(),
-                    unmapped,
-                    update_fw_reservation: true,
-                    firmware,
-                    dmub,
-                    trainer,
-                    training_resume: false,
-                    smu_resident: false,
-                    sos: None,
-                    psp: None,
-                    smu: None,
-                    versions: None,
-                    graphics: None,
-                    power: None,
-                    topology: None,
-                    rs64,
-                    setup,
-                    ih: Some(ih),
-                    interrupt_report: None,
-                    interrupt_route: Some(interrupt_route),
-                    faults: Some(faults),
-                    gmc: None,
-                    sdma: None,
-                    vcn: None,
-                    jpeg: None,
-                    jpeg_test: None,
-                    jpeg_owner: None,
-                    media_test: None,
-                    media_request: None,
-                    media_decode_required: false,
-                    media_encode_required: false,
-                    media_jpeg_required: false,
-                    media_jpeg_decode_required: false,
-                    media_jpeg_clients: false,
-                    vcn_owner: None,
-                    mes: None,
-                    queues: None,
-                },
-                state: State::Prepared,
-            }),
+            sequence,
         })
     }
     /// Prepare reset before withdrawing any service. Training replay is not
@@ -1906,55 +1913,22 @@ impl ColdBoot {
         }
         Ok(())
     }
-    /// What Linux does once DC knows the clocks, and then at COMPLETE_INIT:
-    /// dcn401_init_hw's dcn401_notify_wm_ranges hands PMFW the watermark
-    /// range table (set A, and set 1A for the dummy P-state), and
-    /// smu_bump_power_profile_mode's smu_v14_0_2_set_power_profile_mode runs
-    /// smu_v14_0_deep_sleep_control for the retained workload: enable for
-    /// non-COMPUTE, disable for COMPUTE. Table acknowledgement precedes
-    /// admission; runtime bandwidth replays require strict replies. As in Linux,
-    /// a table that cannot be placed is skipped, and firmware refusals are
-    /// logged and recorded (`display_power_policy`). An interrupted or
-    /// authority-failed watermark transaction leaves the clock owner
-    /// unusable; subsequent preparation refuses it. The table stays excluded.
+    /// What Linux does once DC knows the clocks: dcn401_init_hw's
+    /// dcn401_notify_wm_ranges hands PMFW the watermark range table (set A,
+    /// and set 1A for the dummy P-state). Deep sleep is not the display's:
+    /// it runs from SMU hw_init, and the workload profile switches it.
+    /// Table acknowledgement precedes runtime clock relaxation, whose
+    /// replays require strict replies. As in Linux, a table that cannot be
+    /// placed is skipped, and firmware refusals are logged and recorded
+    /// (`display_power_policy`). An interrupted or authority-failed
+    /// watermark transaction leaves the clock owner unusable; subsequent
+    /// preparation refuses it. The table stays excluded.
     async fn install_display_power_policy(&mut self) {
         let wm_ranges = self.notify_display_wm_ranges().await;
         if let Err(e) = wm_ranges {
             log_policy(format_args!("watermark ranges not sent: {e:?}"));
         }
-        let mut slot = smu::lock().await;
-        let deep_sleep = match slot.as_mut() {
-            // SAFETY: the kernel engines' owners tolerate GFXCLK deep sleep
-            // as Linux's do; every plan's watermarks carry DML's
-            // self-refresh exit latencies and the deep-sleep DCFCLK floor,
-            // and the watermark ranges were offered to PMFW above.
-            Some(smu)
-                if self
-                    .clocks
-                    .as_ref()
-                    .is_ok_and(|c| c.status().watermarks_ready) =>
-            {
-                // SAFETY: the retained display owner acknowledged the table
-                // and its DML plans retain the required latency constraints.
-                Some(unsafe { smu.deep_sleep_control() }.await)
-            }
-            Some(_) => None,
-            None => None,
-        };
-        match deep_sleep {
-            Some(Ok(smu::DeepSleep {
-                refused: Some(r), ..
-            })) => log_policy(format_args!(
-                "failed to enable {} DS: {:?}",
-                r.feature, r.error
-            )),
-            Some(Err(e)) => log_policy(format_args!("deep sleep not enabled: {e:?}")),
-            _ => {}
-        }
-        self.display_power_policy = Some(DisplayPowerPolicy {
-            wm_ranges,
-            deep_sleep,
-        });
+        self.display_power_policy = Some(DisplayPowerPolicy { wm_ranges });
     }
     /// dcn401_notify_wm_ranges with a table in a 4-KiB VRAM range kept out
     /// of reuse (Linux's wm_range_table, which is skipped when it could

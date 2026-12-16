@@ -710,7 +710,7 @@ impl Scanout {
         }
         let frame = self.flip.position().map(|p| p.frame).unwrap_or(0);
         let back = self.buffers.show_owned_front();
-        pipeline.optimize_plane().map_err(pipeline_error)?;
+        pipeline.optimize_plane().await.map_err(pipeline_error)?;
         Ok(Some(FlipDone { front, back, frame }))
     }
     /// One non-blocking check of an armed flip: acknowledge pending

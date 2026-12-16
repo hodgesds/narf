@@ -38,6 +38,7 @@ pub(crate) mod exp {
     pub const SLTCTL: u64 = 0x18;
     pub const SLTSTA: u64 = 0x1a;
     pub const RTCTL: u64 = 0x1c;
+    pub const DEVCAP2: u64 = 0x24;
     pub const DEVCTL2: u64 = 0x28;
     pub const LNKCAP2: u64 = 0x2c;
     pub const LNKCTL2: u64 = 0x30;
@@ -49,6 +50,10 @@ pub(crate) mod exp {
     pub const DEVCAP_FLR: u32 = 1 << 28;
     /// `PCI_EXP_DEVCTL_BCR_FLR`.
     pub const DEVCTL_BCR_FLR: u16 = 0x8000;
+    /// `PCI_EXP_DEVCAP2_LTR`: Latency Tolerance Reporting supported.
+    pub const DEVCAP2_LTR: u32 = 0x0000_0800;
+    /// `PCI_EXP_DEVCTL2_LTR_EN`.
+    pub const DEVCTL2_LTR_EN: u16 = 0x0400;
     /// `PCI_EXP_DEVSTA_TRPND`: Transactions Pending.
     pub const DEVSTA_TRPND: u16 = 0x0020;
     /// `PCI_EXP_SLTCAP_HPC`: Hot-Plug Capable.

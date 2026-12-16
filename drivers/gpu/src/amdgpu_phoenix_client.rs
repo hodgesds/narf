@@ -2,8 +2,10 @@
 //!
 //! Boot transfers the original tested queues exactly once. Client job/VM
 //! writebacks are fresh slots, separate from boot and publication probes.
-//! GFXOFF stays excluded for this lifetime. Withdrawal closes the doorbells
-//! under the queue lock; it never turns an error into physical retirement.
+//! Like Linux, a job takes no GFXOFF reference: it writes ring memory and
+//! rings the doorbell, which wakes GFX, and the CPU never touches a GC
+//! register on this path. Withdrawal closes the doorbells under the queue
+//! lock; it never turns an error into physical retirement.
 use crate::amdgpu_kernel_memory::Memory;
 use alloc::sync::Arc;
 use core::sync::atomic::{AtomicBool, Ordering};
@@ -113,7 +115,7 @@ fn offset(ring: Ring, vm: bool) -> Option<u64> {
 impl Backend {
     /// # Safety
     /// Original, verified queues of this GPU; caller retains the returned
-    /// Arc and GFXOFF exclusion until reset. writeback is a fresh, exclusive
+    /// Arc until reset. writeback is a fresh, exclusive
     /// coherent page. bar2 is the GPU's permanent, exclusive doorbell map.
     pub(crate) unsafe fn new(
         gfx: GfxContext,

@@ -11,6 +11,25 @@ use core::{
     task::{Context, Waker},
 };
 use narf_kernel_test::{kernel_test_in, TestResult};
+/// What cold boot allows, and the model PMFW then runs, for the fixture's
+/// all-features board: every feature but the media owner's MM_DPM/DS_VCN.
+const BOOT: u64 = !crate::amdgpu_navi48_media_power::FEATURES;
+/// A running mask with only GFX DPM, protections, BACO and PMFW's own idle
+/// states (no display DPM, deep sleep, GFX_ULV, GFXOFF or link DPM), for
+/// fixtures that model an owner before its display transition.
+const BASELINE: u64 = REQUIRED
+    | (1 << 0)
+    | (1 << 17)
+    | FEATURE_BACO
+    | (1 << 25)
+    | (1 << 26)
+    | (1 << 27)
+    | (1 << 29)
+    | (1 << 37)
+    | (1 << 38)
+    | (1 << 41)
+    | (0x3f << 46)
+    | (0xf << 55);
 fn put(b: &mut [u8], at: usize, v: u32) {
     b[at..at + 4].copy_from_slice(&v.to_le_bytes());
 }
@@ -144,7 +163,7 @@ impl Io for Fake {
             0x1f if p & 0xffff == 0xff => self.dpm_count,
             0x1f if p >> 16 == 2 => 1258,
             0x1f => 3100,
-            0x4d | 0x36 | 0x24 | 0x19 | 0x1a | 0x28..=0x2d | 0x32 | 0x15..=0x17 => 0,
+            0x4d | 0x36 | 0x24 | 0x19 | 0x1a | 0x20 | 0x28..=0x2d | 0x32 | 0x3b | 0x15..=0x17 => 0,
             6 => {
                 self.enabled = self.allowed;
                 0
@@ -249,6 +268,11 @@ fn fixture() -> (Pool, Engine<Fake>) {
             boot_enabled: 0,
             metrics: None,
             pstates: None,
+            pcie: pcie::PcieCaps {
+                gen: 4,
+                width: 6,
+                dynamic: true,
+            },
         },
     )
 }
@@ -350,6 +374,29 @@ kernel_test_in!(
     rdna4_pstates_use_board_base_game_and_live_dpm_tables
 );
 
+/// `smu_v14_0_2_set_default_dpm_table` caps the GFXCLK table's top level at
+/// GameClockAc, and `high` (`smu_v14_0_set_performance_level`) pins that
+/// level: 2800 MHz on a board whose PMFW maximum is 3100, never above.
+fn smu14_high_pins_the_game_clock_capped_gfx_max() -> TestResult {
+    let (_pool, mut e) = pstate_engine();
+    let Some(power) = e.power else {
+        return TestResult::Fail("no power status");
+    };
+    if power.gfx_max_mhz != 2800 {
+        return TestResult::Fail("GFX max not capped at GameClockAc");
+    }
+    e.io.commands.clear();
+    run(e.set_gfx_level(GfxLevel::High)).unwrap();
+    if e.io.commands != [(0x1a, 2801), (0x19, 2800)] {
+        return TestResult::Fail("high pins above the reported maximum");
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "drivers/gpu/navi48",
+    smu14_high_pins_the_game_clock_capped_gfx_max
+);
+
 fn rdna4_pstate_errors_and_cancellation_keep_native_mailbox_ownership() -> TestResult {
     let (_pool, mut e) = pstate_engine();
     for count in [0, 0x8000_0000, 0x100, u32::MAX] {
@@ -392,7 +439,8 @@ fn rdna4_dpm_levels_walk_the_full_table() -> TestResult {
     e.io.dpm_count = 3;
     let before = e.io.commands.len();
     let (levels, fine_grained) = run(e.dpm_levels(0)).unwrap();
-    assert_eq!(levels, alloc::vec![3100, 3100, 3100]);
+    // GFXCLK's top level is the fixture board's GameClockAc (2800).
+    assert_eq!(levels, alloc::vec![3100, 3100, 2800]);
     assert!(!fine_grained);
     assert_eq!(
         e.io.commands[before..],
@@ -416,7 +464,7 @@ fn rdna4_dpm_levels_enumerate_and_flag_fine_grained() -> TestResult {
     let (_pool, mut e) = pstate_engine();
     let before = e.io.commands.len();
     let (levels, fine_grained) = run(e.dpm_levels(PPCLK_GFXCLK)).unwrap();
-    assert_eq!(levels, vec![3100, 3100]);
+    assert_eq!(levels, vec![3100, 2800]);
     assert!(fine_grained);
     assert_eq!(
         &e.io.commands[before..],
@@ -432,7 +480,7 @@ fn rdna4_dpm_levels_enumerate_and_flag_fine_grained() -> TestResult {
     );
     e.io.dpm_count = 2;
     let (levels, fine_grained) = run(e.dpm_levels(PPCLK_GFXCLK)).unwrap();
-    assert_eq!(levels, vec![3100, 3100]);
+    assert_eq!(levels, vec![3100, 2800]);
     assert!(!fine_grained);
     for count in [0, 0x8000_0000, 0x100, u32::MAX] {
         e.io.dpm_count = count;
@@ -446,6 +494,26 @@ fn rdna4_dpm_levels_enumerate_and_flag_fine_grained() -> TestResult {
 kernel_test_in!(
     "drivers/gpu/navi48",
     rdna4_dpm_levels_enumerate_and_flag_fine_grained
+);
+
+/// smu_v14_0_2_set_default_dpm_table: the GFXCLK table's top level is
+/// lowered to a nonzero, lower GameClockAc (combo 3950); a higher or zero
+/// GameClockAc and every other clock leave PMFW's levels alone.
+fn rdna4_pp_dpm_sclk_top_level_is_capped_at_game_clock() -> TestResult {
+    for (game, top) in [(2970u16, 2970), (3200, 3100), (0, 3100)] {
+        let (_pool, mut e) = pstate_engine();
+        e.board[GAME_CLOCK_AC..GAME_CLOCK_AC + 2].copy_from_slice(&game.to_le_bytes());
+        e.io.dpm_count = 3;
+        let (levels, _) = run(e.dpm_levels(PPCLK_GFXCLK)).unwrap();
+        assert_eq!(levels, vec![3100, 3100, top]);
+        let (levels, _) = run(e.dpm_levels(PPCLK_UCLK)).unwrap();
+        assert_eq!(levels, vec![1258, 1258, 1258]);
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "drivers/gpu/navi48",
+    rdna4_pp_dpm_sclk_top_level_is_capped_at_game_clock
 );
 
 /// A `pp_dpm_*` pin is SoftMax then SoftMin on that domain, with
@@ -487,8 +555,8 @@ fn smu14_board_roundtrip_and_protection_policy() -> TestResult {
     if e.io.violation
         || e.io.uploaded != e.io.board[DRIVER_BYTES..]
         || e.state != State::PowerReady
-        || p.allowed != ALLOWED | DISPLAY
-        || p.enabled != ALLOWED | DISPLAY
+        || p.allowed != BOOT
+        || p.enabled != BOOT
         || p.gfx_min_mhz != 500
         || p.gfx_max_mhz != 3100
         || p.uclk_mhz != Some((96, 1258))
@@ -503,8 +571,8 @@ fn smu14_board_roundtrip_and_protection_policy() -> TestResult {
                 (0xf, 0x3000),
                 (0x13, 0),
                 (0x36, 0),
-                (5, ((ALLOWED | DISPLAY) >> 32) as u32),
-                (4, (ALLOWED | DISPLAY) as u32),
+                (5, (BOOT >> 32) as u32),
+                (4, BOOT as u32),
                 (6, 0),
                 (0xc, 0),
                 (0xd, 0),
@@ -534,6 +602,223 @@ fn smu14_board_roundtrip_and_protection_policy() -> TestResult {
 kernel_test_in!(
     "drivers/gpu/smu14",
     smu14_board_roundtrip_and_protection_policy
+);
+
+/// smu_v14_0_2_init_allowed_features allows every feature at SMU hw_init, so
+/// PMFW's FW_DSTATE (17) and ATHUB_MMHUB_PG (47) idle states run from cold
+/// boot whenever the board's FeaturesToRun has them, and never otherwise.
+fn smu14_boot_runs_pmfw_idle_power_states_the_board_supports() -> TestResult {
+    let bits: u64 = (1 << 17) | (1 << 47);
+    for supported in [true, false] {
+        let (_pool, mut e) = fixture();
+        if !supported {
+            let at = DRIVER_BYTES + 4;
+            let features = u64::from(u32::from_le_bytes(
+                e.io.board[at..at + 4].try_into().unwrap(),
+            )) | u64::from(u32::from_le_bytes(
+                e.io.board[at + 4..at + 8].try_into().unwrap(),
+            )) << 32;
+            let features = features & !bits;
+            e.io.board[at..at + 4].copy_from_slice(&(features as u32).to_le_bytes());
+            e.io.board[at + 4..at + 8].copy_from_slice(&((features >> 32) as u32).to_le_bytes());
+        }
+        run(e.verify()).unwrap();
+        run(e.read_board()).unwrap();
+        run(e.upload_board()).unwrap();
+        let p = run(e.configure_power()).unwrap();
+        let want = if supported { bits } else { 0 };
+        if p.allowed & bits != want || p.enabled & bits != want {
+            return TestResult::Fail("PMFW idle power states do not follow the board");
+        }
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "drivers/gpu/smu14",
+    smu14_boot_runs_pmfw_idle_power_states_the_board_supports
+);
+
+/// `amdgpu_device_get_pcie_info` + `smu_smc_hw_setup`: the platform link
+/// caps come from the first bridge outside the dGPU's own (ATI) switches
+/// when the link may switch dynamically, from the narrowest negotiated link
+/// of the chain otherwise, and from the default masks on a root bus.
+fn smu14_pcie_caps_follow_linux_partner_rules() -> TestResult {
+    use pcie::{platform_caps, Link, PcieCaps};
+    // LNKCAP: max speed in bits 3:0, max width in bits 9:4. LNKCAP2: the
+    // supported-speeds vector in bits 7:1. LNKSTA: speed 3:0, width 9:4.
+    let link = |vendor, speed: u32, width: u32, lnksta: u16| Link {
+        vendor,
+        lnkcap: speed | width << 4,
+        lnkcap2: ((1 << (speed + 1)) - 1) & 0xfe,
+        lnksta,
+    };
+    let gpu = link(0x1002, 5, 16, 5 | 16 << 4);
+    let usp = link(0x1002, 5, 16, 5 | 16 << 4);
+    let dsp = link(0x1002, 5, 16, 5 | 16 << 4);
+    let caps = |gen, width, dynamic| PcieCaps {
+        gen,
+        width,
+        dynamic,
+    };
+    // A Gen4 x16 root port above the dGPU's internal switches.
+    let root = link(0x1022, 4, 16, 3 | 8 << 4);
+    if platform_caps(&[gpu, usp, dsp, root], true) != caps(3, 6, true) {
+        return TestResult::Fail("partner caps skip the dGPU's own switches");
+    }
+    // Gen5 x8 partner; the pre-3.0 LNKCAP-only form of a Gen2 x4 one.
+    if platform_caps(&[gpu, link(0x8086, 5, 8, 0)], true) != caps(4, 4, true)
+        || platform_caps(
+            &[
+                gpu,
+                Link {
+                    lnkcap2: 0,
+                    ..link(0x1022, 2, 4, 0)
+                },
+            ],
+            true,
+        ) != caps(1, 3, true)
+    {
+        return TestResult::Fail("partner speed and width ladder");
+    }
+    // Only the dGPU's own switches, or a root bus: the default masks.
+    if platform_caps(&[gpu, usp, dsp], true) != caps(1, 6, true)
+        || platform_caps(&[gpu], false) != caps(1, 6, false)
+    {
+        return TestResult::Fail("unknown partner or root bus defaults");
+    }
+    // 2.5 GT/s and 64 GT/s fall to GEN1 alone; a zero LNKCAP is an unknown
+    // width; x32 is width 7.
+    if platform_caps(&[gpu, link(0x1022, 1, 32, 0)], true) != caps(0, 7, true)
+        || platform_caps(&[gpu, link(0x1022, 6, 16, 0)], true) != caps(0, 6, true)
+        || platform_caps(
+            &[
+                gpu,
+                Link {
+                    lnkcap: 0,
+                    lnkcap2: 0,
+                    ..root
+                },
+            ],
+            true,
+        ) != caps(1, 6, true)
+    {
+        return TestResult::Fail("speed/width outside the ladder");
+    }
+    // No dynamic switching: the narrowest negotiated link of the whole
+    // chain (the root port's Gen3 x8 here), the dGPU's switches included.
+    if platform_caps(&[gpu, usp, dsp, root], false) != caps(2, 4, false) {
+        return TestResult::Fail("current bandwidth without dynamic switching");
+    }
+    // A later link of equal bandwidth wins (Gen2 x8 and Gen1 x16 both
+    // carry 32000 Mb/s); a link reporting no bandwidth wins, as an unknown
+    // speed and a width outside the ladder.
+    let x8_gen2 = link(0x1022, 2, 8, 2 | 8 << 4);
+    let x16_gen1 = link(0x1022, 1, 16, 1 | 16 << 4);
+    if platform_caps(&[gpu, x8_gen2, x16_gen1], false) != caps(0, 6, false)
+        || platform_caps(&[gpu, x16_gen1, x8_gen2], false) != caps(1, 4, false)
+        || platform_caps(&[gpu, link(0x1022, 4, 16, 0)], false) != caps(1, 0, false)
+    {
+        return TestResult::Fail("pcie_bandwidth_available tie and zero rules");
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "drivers/gpu/smu14",
+    smu14_pcie_caps_follow_linux_partner_rules
+);
+
+/// `smu_v14_0_2_update_pcie_parameters` from `smu_smc_hw_setup`: after the
+/// allowed mask and before EnableAllSmuFeatures, one OverridePcieParameters
+/// per board link level the platform cannot carry (all levels, forced to
+/// one setting, without dynamic switching). All-zero levels are skipped
+/// and the remaining ones renumbered.
+fn smu14_boot_overrides_pcie_levels_before_enabling_features() -> TestResult {
+    // SkuTable_t's PcieGenSpeed / PcieLaneCount / LclkFreq, at
+    // PPTable_t offsets 1136 / 1139 / 1142 after the 1344-byte header.
+    let table = |e: &mut Engine<Fake>| {
+        for (level, (gen, lanes, lclk)) in [(1u8, 6u8, 300u16), (0, 0, 0), (4, 6, 1000)]
+            .into_iter()
+            .enumerate()
+        {
+            e.io.board[2480 + level] = gen;
+            e.io.board[2483 + level] = lanes;
+            e.io.board[2486 + 2 * level..2488 + 2 * level].copy_from_slice(&lclk.to_le_bytes());
+        }
+    };
+    let boot = |gen, width, dynamic, board: bool| {
+        let (pool, mut e) = fixture();
+        e.pcie = pcie::PcieCaps {
+            gen,
+            width,
+            dynamic,
+        };
+        if board {
+            table(&mut e);
+        }
+        run(e.verify()).unwrap();
+        run(e.read_board()).unwrap();
+        run(e.upload_board()).unwrap();
+        e.io.commands.clear();
+        let result = run(e.configure_power());
+        (pool, e, result)
+    };
+    let overrides = |e: &Engine<Fake>| -> Option<Vec<u32>> {
+        let start = e.io.commands.iter().position(|&(m, _)| m == 4)?;
+        let end = e.io.commands.iter().position(|&(m, _)| m == 6)?;
+        Some(
+            e.io.commands[start + 1..end]
+                .iter()
+                .map(|&(m, arg)| if m == 0x20 { arg } else { u32::MAX })
+                .collect(),
+        )
+    };
+    // (slot gen, slot width, dynamic link switching), expected 0x20 args.
+    type Case = ((u8, u8, bool), &'static [u32]);
+    let cases: [Case; 5] = [
+        // Fits the slot: nothing to override.
+        ((4, 6, true), &[]),
+        // Gen4 x8 slot: level 0 narrowed, level 1 (board level 2) slowed.
+        ((3, 4, true), &[1 << 8 | 4, 1 << 16 | 3 << 8 | 4]),
+        // No dynamic switching: every level forced to the top level.
+        ((4, 6, false), &[4 << 8 | 6, 1 << 16 | 4 << 8 | 6]),
+        // ... capped by the slot where it is lower.
+        ((2, 7, false), &[2 << 8 | 6, 1 << 16 | 2 << 8 | 6]),
+        ((0, 0, false), &[0, 1 << 16]),
+    ];
+    for ((gen, width, dynamic), want) in cases {
+        let (_pool, e, result) = boot(gen, width, dynamic, true);
+        if result.is_err() || overrides(&e).as_deref() != Some(want) {
+            return TestResult::Fail("OverridePcieParameters levels or order");
+        }
+    }
+    // A board without a link table sends nothing.
+    let (_pool, e, result) = boot(0, 0, false, false);
+    if result.is_err() || overrides(&e).as_deref() != Some(&[] as &[u32]) {
+        return TestResult::Fail("override without a board link table");
+    }
+    // A refusal fails hw_init before any feature is enabled.
+    let (_pool, mut e) = fixture();
+    e.pcie = pcie::PcieCaps {
+        gen: 1,
+        width: 6,
+        dynamic: false,
+    };
+    table(&mut e);
+    e.io.reject = Some(0x20);
+    run(e.verify()).unwrap();
+    run(e.read_board()).unwrap();
+    run(e.upload_board()).unwrap();
+    if run(e.configure_power()) != Err(Error::Rejected(0xfd))
+        || e.state != State::Failed
+        || e.io.commands.iter().any(|&(m, _)| m == 6)
+    {
+        return TestResult::Fail("refused link override must fail hw_init");
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "drivers/gpu/smu14",
+    smu14_boot_overrides_pcie_levels_before_enabling_features
 );
 fn smu14_rejects_malformed_board_and_tolerates_foreign_interface() -> TestResult {
     let valid = board();
@@ -647,6 +932,26 @@ kernel_test_in!(
     smu14_cancelled_dma_and_revocation_do_not_recycle_or_retry
 );
 
+/// A PCI function outside every ECAM segment, with no bridge registered
+/// above it: its config reads are all ones (no PCIe capability), so the
+/// constructor derives Linux's root-bus default link caps.
+fn no_pci() -> narf_bus::BusDevice {
+    let addr = narf_bus::PcieAddr::new(0, 0xc4, 0, 0);
+    narf_bus::BusDevice {
+        addr: narf_bus::BusAddr::Pcie(addr),
+        kind: narf_bus::BusKind::Pcie {
+            addr,
+            cfg_phys: narf_memory::PhysAddr::new(0),
+        },
+        id: narf_bus::DeviceId {
+            vendor: 0x1002,
+            device: 0x7550,
+            class: 0x030000,
+            subsystem_vendor: 0,
+            subsystem_id: 0,
+        },
+    }
+}
 fn smu14_constructor_resolves_bank_one_and_validates_pool() -> TestResult {
     let (pool, e) = fixture();
     drop(e);
@@ -689,17 +994,22 @@ fn smu14_constructor_resolves_bank_one_and_validates_pool() -> TestResult {
     regs[0x1615] = 0xbff;
     regs[0x15a7] = 0x100;
     let before = regs.clone();
+    let pci = no_pci();
     // SAFETY: constructor reads only modeled GMC registers; no run calls occur.
-    let smu = unsafe { Smu::after_upload(&g, Cap::bootstrap(), &pool) }.unwrap();
+    let smu = unsafe { Smu::after_upload(&g, Cap::bootstrap(), &pool, &pci) }.unwrap();
     if smu.engine.io.base != 0x44000 || smu.state() != State::Prepared || regs != before {
         return TestResult::Fail("SMU14 used MP1 bank zero or wrote hardware at construction");
+    }
+    // amdgpu_device_get_pcie_info on a root-bus function: Gen1|Gen2, x1-x16.
+    if (smu.engine.pcie.gen, smu.engine.pcie.width) != (1, 6) {
+        return TestResult::Fail("SMU14 platform link caps without a PCIe chain");
     }
     drop(smu);
     // smu_v14_0_2_ppt serves MP1 14.0.2 (Navi44) and 14.0.3 (Navi48) alike.
     for profile in crate::amdgpu_rdna4::tests::Profile::ALL {
         profile.apply(&mut g);
         // SAFETY: as above; construction only.
-        let smu = unsafe { Smu::after_upload(&g, Cap::bootstrap(), &pool) };
+        let smu = unsafe { Smu::after_upload(&g, Cap::bootstrap(), &pool, &pci) };
         if !smu.is_ok_and(|s| s.engine.io.base == 0x44000 && s.state() == State::Prepared) {
             return TestResult::Fail("SMU14 constructor refused an RDNA4 profile");
         }
@@ -709,7 +1019,7 @@ fn smu14_constructor_resolves_bank_one_and_validates_pool() -> TestResult {
     cap.revoke();
     if !matches!(
         // SAFETY: revoked constructor cannot access MMIO.
-        unsafe { Smu::after_upload(&g, cap, &pool) },
+        unsafe { Smu::after_upload(&g, cap, &pool, &pci) },
         Err(Error::Revoked)
     ) {
         return TestResult::Fail("SMU14 constructor ignored current PCI authority");
@@ -717,7 +1027,7 @@ fn smu14_constructor_resolves_bank_one_and_validates_pool() -> TestResult {
     g.fb_bar.phys = narf_memory::PhysAddr::new(0xa0000000);
     if !matches!(
         // SAFETY: wrong mapping must be rejected before any buffer use.
-        unsafe { Smu::after_upload(&g, Cap::bootstrap(), &pool) },
+        unsafe { Smu::after_upload(&g, Cap::bootstrap(), &pool, &pci) },
         Err(Error::Invalid)
     ) {
         return TestResult::Fail("SMU14 accepted another GPU's pool");
@@ -765,14 +1075,14 @@ kernel_test_in!(
 fn display_engine() -> (Pool, Engine<Fake>) {
     let (pool, mut e) = fixture();
     e.state = State::PowerReady;
-    e.features = ALLOWED | DISPLAY;
+    e.features = BASELINE | DISPLAY;
     // Startup already enabled the baseline. Allowed-mask writes alone must
     // never manufacture running features in this display-only fixture.
-    e.io.allowed = ALLOWED;
-    e.io.enabled = ALLOWED;
+    e.io.allowed = BASELINE;
+    e.io.enabled = BASELINE;
     e.power = Some(PowerStatus {
-        allowed: ALLOWED,
-        enabled: ALLOWED,
+        allowed: BASELINE,
+        enabled: BASELINE,
         gfx_min_mhz: 500,
         gfx_max_mhz: 3100,
         uclk_mhz: None,
@@ -827,7 +1137,7 @@ fn smu14_display_power_after_cold_boot_keeps_authority() -> TestResult {
     run(e.read_board()).unwrap();
     run(e.upload_board()).unwrap();
     let power = run(e.configure_power()).unwrap();
-    if power.allowed != ALLOWED | DISPLAY || power.uclk_mhz != Some((96, 1258)) {
+    if power.allowed != BOOT || power.uclk_mhz != Some((96, 1258)) {
         return TestResult::Fail("cold boot did not enable UCLK DPM");
     }
     e.io.commands.clear();
@@ -859,8 +1169,8 @@ kernel_test_in!(
 /// and the UCLK one once it runs, the boot UCLK before.
 fn smu14_dev_info_clocks_follow_dpm_state() -> TestResult {
     let mut power = PowerStatus {
-        allowed: ALLOWED,
-        enabled: ALLOWED,
+        allowed: BASELINE,
+        enabled: BASELINE,
         gfx_min_mhz: 500,
         gfx_max_mhz: 3100,
         uclk_mhz: None,
@@ -888,9 +1198,9 @@ fn smu14_display_power_rejects_missing_or_unprotected_features() -> TestResult {
         match case {
             0 => e.features &= !(1 << 7),
             1 => e.io.policy = 1,
-            2 => e.io.reported = Some((ALLOWED | DISPLAY) & !(1 << 36)),
-            3 => e.io.reported = Some(ALLOWED),
-            _ => e.io.reported = Some(ALLOWED | DISPLAY | (1 << 18)),
+            2 => e.io.reported = Some((BASELINE | DISPLAY) & !(1 << 36)),
+            3 => e.io.reported = Some(BASELINE),
+            _ => e.io.reported = Some(BASELINE | DISPLAY | (1 << 18)),
         }
         assert!(run(e.enable_display_power()).is_err());
         assert_eq!(e.power, old);
@@ -1084,30 +1394,20 @@ kernel_test_in!(
     "drivers/gpu/rdna4-dpg",
     smu14_media_policy_checks_protections_and_quarantines_cancelled_mailboxes
 );
-fn smu14_gfxoff_admits_only_board_features_and_keeps_protections() -> TestResult {
+/// GFXOFF runs from hw_init; starting the controller only checks that it
+/// (and every protection) still runs and sends DisallowGfxOff, to match the
+/// controller's starting request count. Nothing is enabled or allowed here.
+fn smu14_gfxoff_runs_from_hw_init_and_starts_disallowed() -> TestResult {
     let (_pool, mut e) = powered();
     let old = e.power.unwrap();
+    assert_ne!(old.enabled & (1 << 18), 0);
     e.features &= !(1 << 18);
     assert_eq!(run(e.configure_gfxoff()), Ok(false));
     assert!(e.io.commands.is_empty());
     e.features |= 1 << 18;
     assert_eq!(run(e.configure_gfxoff()), Ok(true));
-    let allowed = old.allowed | 0x40000;
-    assert_eq!(
-        e.io.commands,
-        [
-            (0xc, 0),
-            (0xd, 0),
-            (5, (allowed >> 32) as u32),
-            (4, allowed as u32),
-            (8, 0x40000),
-            (9, 0),
-            (0xc, 0),
-            (0xd, 0),
-            (0x29, 0)
-        ]
-    );
-    assert_eq!(e.power.unwrap().enabled & old.enabled, old.enabled);
+    assert_eq!(e.io.commands, [(0xc, 0), (0xd, 0), (0x29, 0)]);
+    assert_eq!(e.power, Some(old));
     e.io.commands.clear();
     run(e.gfx_off_control(true)).unwrap();
     run(e.gfx_off_control(false)).unwrap();
@@ -1123,11 +1423,16 @@ fn smu14_gfxoff_admits_only_board_features_and_keeps_protections() -> TestResult
     ));
     assert_eq!(e.io.commands, [(0xc, 0), (0xd, 0)]);
     assert_eq!(e.state, State::Failed);
+    // A board feature PMFW did not start (or stopped) is not GFXOFF.
+    let (_pool, mut e) = powered();
+    e.io.reported = Some(e.io.enabled & !(1 << 18));
+    assert!(matches!(run(e.configure_gfxoff()), Err(Error::Features(_))));
+    assert!(!e.io.commands.iter().any(|&(m, _)| m == 0x29));
     TestResult::Pass
 }
 kernel_test_in!(
     "drivers/gpu/rdna4-idle",
-    smu14_gfxoff_admits_only_board_features_and_keeps_protections
+    smu14_gfxoff_runs_from_hw_init_and_starts_disallowed
 );
 fn smu14_gfxoff_rejection_and_cancellation_never_replay_transport() -> TestResult {
     let (_pool, mut e) = powered();
@@ -1159,9 +1464,8 @@ kernel_test_in!(
 /// After the display power transition, with boot's protection recorded.
 fn displayed() -> (Pool, Engine<Fake>) {
     let (pool, mut e) = display_engine();
-    e.protection = ALLOWED & PROTECTION;
+    e.protection = BASELINE & PROTECTION;
     run(e.enable_display_power()).unwrap();
-    e.features |= WALK;
     e.io.commands.clear();
     (pool, e)
 }
@@ -1239,9 +1543,9 @@ fn smu14_telemetry_decodes_metrics_limits_and_protection() -> TestResult {
     hot.hotspot_milli = 118_000;
     assert!(limits.software_shutdown(&hot));
     // Protection is the running autonomous set recorded at boot.
-    assert!(e.protected(ALLOWED));
-    assert!(!e.protected(ALLOWED & !(1 << 28)));
-    assert!(!e.protected(ALLOWED & !(1 << 29)));
+    assert!(e.protected(BASELINE));
+    assert!(!e.protected(BASELINE & !(1 << 28)));
+    assert!(!e.protected(BASELINE & !(1 << 29)));
     drop(e);
     if pool.available() != 1 << 20 {
         return TestResult::Fail("completed metrics transfer leaked its buffer");
@@ -1430,17 +1734,17 @@ fn smu14_vcn_power_requires_current_static_policy_and_protection() -> TestResult
     let (_, mut e) = powered();
     for (enabled, command) in [(true, 0x2a), (false, 0x2b)] {
         e.io.commands.clear();
-        // Cold boot enables the board's display DPM bits (see
-        // `configure_power`'s Linux init mask), so the running mask the
-        // status reports is ALLOWED | DISPLAY, not bare ALLOWED.
-        assert_eq!(
-            run(e.set_vcn_power(enabled)).unwrap().enabled,
-            ALLOWED | DISPLAY
-        );
+        // Cold boot runs every board feature but the media owner's (see
+        // `configure_power`'s Linux init mask).
+        assert_eq!(run(e.set_vcn_power(enabled)).unwrap().enabled, BOOT);
         assert_eq!(e.io.commands, [(0xc, 0), (0xd, 0), (command, 0)]);
         assert_eq!(e.state, State::PowerReady);
     }
-    for running in [ALLOWED | 1 << 20, ALLOWED | 1 << 44, ALLOWED & !(1 << 28)] {
+    for running in [
+        BASELINE | 1 << 20,
+        BASELINE | 1 << 44,
+        BASELINE & !(1 << 28),
+    ] {
         let (_, mut e) = powered();
         e.io.reported = Some(running);
         assert_eq!(run(e.set_vcn_power(true)), Err(Error::Features(running)));
@@ -1473,15 +1777,16 @@ fn smu14_jpeg_power_requires_current_static_policy_and_protection() -> TestResul
     let (_, mut e) = powered();
     for (enabled, command) in [(true, 0x2c), (false, 0x2d)] {
         e.io.commands.clear();
-        // As above: cold boot leaves the display DPM bits running.
-        assert_eq!(
-            run(e.set_jpeg_power(enabled)).unwrap().enabled,
-            ALLOWED | DISPLAY
-        );
+        // As above: cold boot leaves every non-media board feature running.
+        assert_eq!(run(e.set_jpeg_power(enabled)).unwrap().enabled, BOOT);
         assert_eq!(e.io.commands, [(0xc, 0), (0xd, 0), (command, 0)]);
         assert_eq!(e.state, State::PowerReady);
     }
-    for running in [ALLOWED | 1 << 20, ALLOWED | 1 << 44, ALLOWED & !(1 << 28)] {
+    for running in [
+        BASELINE | 1 << 20,
+        BASELINE | 1 << 44,
+        BASELINE & !(1 << 28),
+    ] {
         let (_, mut e) = powered();
         e.io.reported = Some(running);
         assert_eq!(run(e.set_jpeg_power(true)), Err(Error::Features(running)));
@@ -1510,129 +1815,67 @@ kernel_test_in!(
     smu14_jpeg_power_requires_current_static_policy_and_protection
 );
 
-/// Every DS bit of smu_v14_0_deep_sleep_control's 14.0.2 walk.
-const WALK: u64 = (1 << 10) | (1 << 15) | (1 << 12) | (1 << 11) | (1 << 13);
-/// EnableSmuFeaturesLow/High per supported bit, in Linux's order.
-fn walk_commands(bits: &[u64]) -> Vec<(u32, u32)> {
-    bits.iter()
-        .flat_map(|&b| [(8, b as u32), (9, (b >> 32) as u32)])
-        .collect()
-}
-
-/// smu_v14_0_deep_sleep_control(true): only after the display power
-/// transition; the walk's supported bits allowed, then each enabled in
-/// Linux's order (GFXCLK, UCLK, FCLK, SOCCLK, LCLK), the running mask
-/// checked for every protection and display DPM bit.
-fn smu14_deep_sleep_walks_linux_order_and_keeps_protection() -> TestResult {
-    let (_, mut e) = powered();
-    assert_eq!(run(e.deep_sleep_control()), Err(Error::Busy));
-    assert!(e.io.commands.is_empty());
-    let (_, mut e) = displayed();
-    let before = e.power.unwrap();
-    let allowed = before.allowed | WALK;
-    let d = run(e.deep_sleep_control()).unwrap();
-    let mut expected = vec![(5, (allowed >> 32) as u32), (4, allowed as u32)];
-    expected.extend(walk_commands(&[
-        1 << 10,
-        1 << 15,
-        1 << 12,
-        1 << 11,
-        1 << 13,
-    ]));
-    expected.extend([(0xc, 0), (0xd, 0)]);
-    assert_eq!(e.io.commands, expected);
-    assert_eq!(d.refused, None);
-    assert_eq!(d.power.allowed, allowed);
-    assert_eq!(d.power.enabled & WALK, WALK);
-    assert_eq!(
-        (e.state, e.power),
-        (State::DisplayPowerReady, Some(d.power))
-    );
-    // Run again: Linux sends every supported bit again; allowed already.
-    e.io.commands.clear();
-    assert!(run(e.deep_sleep_control()).unwrap().refused.is_none());
-    let mut again = walk_commands(&[1 << 10, 1 << 15, 1 << 12, 1 << 11, 1 << 13]);
-    again.extend([(0xc, 0), (0xd, 0)]);
-    assert_eq!(e.io.commands, again);
-    // Bits the board does not support are not sent.
-    let (_, mut e) = displayed();
-    e.features &= !((1 << 15) | (1 << 11));
-    run(e.deep_sleep_control()).unwrap();
-    assert!(!e.io.commands.contains(&(8, 1 << 15)));
-    assert!(!e.io.commands.contains(&(8, 1 << 11)));
-    assert!(e.io.commands.contains(&(8, 1 << 12)));
-    // No supported bit: nothing at all.
-    let (_, mut e) = displayed();
-    e.features &= !WALK;
-    assert!(run(e.deep_sleep_control()).is_ok());
-    assert!(e.io.commands.is_empty());
-    // Losing any protection or display DPM bit is terminal.
-    for lost in [1u64 << 28, 1 << 29, 1 << 3] {
-        let (_, mut e) = displayed();
-        e.io.reported = Some((ALLOWED | DISPLAY | WALK) & !lost);
-        assert!(matches!(
-            run(e.deep_sleep_control()),
-            Err(Error::Features(_))
-        ));
-        assert_eq!(e.state, State::Failed);
-        assert_eq!(run(e.read_metrics()), Err(Error::Busy));
-    }
-    TestResult::Pass
-}
-kernel_test_in!(
-    "drivers/gpu/smu-navi48",
-    smu14_deep_sleep_walks_linux_order_and_keeps_protection
-);
-
-/// A PMFW refusal stops the walk at that feature, as Linux's "Failed to
-/// enable FCLK DS" return does, and is reported, not raised: the owner
-/// stays reusable and the features enabled before it keep running.
-fn smu14_deep_sleep_refusal_stops_the_walk_and_is_not_terminal() -> TestResult {
-    let (_, mut e) = displayed();
-    e.io.reject_arg = Some((8, 1 << 12));
-    let d = run(e.deep_sleep_control()).unwrap();
-    assert_eq!(
-        d.refused,
-        Some(DeepSleepRefused {
-            feature: "FCLK",
-            error: Error::Rejected(0xfd)
-        })
-    );
-    let sent: Vec<(u32, u32)> = e.io.commands[2..].to_vec();
-    let mut expected = walk_commands(&[1 << 10, 1 << 15]);
-    expected.extend([(8, 1 << 12), (0xc, 0), (0xd, 0)]);
-    assert_eq!(sent, expected);
-    assert_eq!(e.state, State::DisplayPowerReady);
-    assert!(run(e.read_metrics()).is_ok());
-    // The high half refused on the first bit: nothing after GFXCLK.
-    let (_, mut e) = displayed();
-    e.io.reject = Some(9);
-    let d = run(e.deep_sleep_control()).unwrap();
-    assert_eq!(d.refused.map(|r| r.feature), Some("GFXCLK"));
-    assert_eq!(e.state, State::DisplayPowerReady);
-    // The narf-only allowed-mask step refused: no feature is enabled.
-    let (_, mut e) = displayed();
-    e.io.reject = Some(5);
-    let d = run(e.deep_sleep_control()).unwrap();
-    assert_eq!(d.refused.map(|r| r.feature), Some("allowed mask"));
-    assert!(!e.io.commands.iter().any(|&(m, _)| m == 8));
-    assert_eq!(e.state, State::DisplayPowerReady);
-    // A transport failure stays terminal, as for every runtime command.
-    let (_, mut e) = displayed();
-    e.io.stall = Some(8);
+/// smu_v14_0_2_init_allowed_features + EnableAllSmuFeatures: cold boot
+/// allows and starts every board-selected feature at hw_init, headless,
+/// before any display or engine owner: every deep sleep (DS_GFXCLK..DS_UCLK
+/// including DS_DCFCLK), GFX_ULV, GFXOFF, GFX power optimizer, link DPM,
+/// memory-voltage scaling, the MPCLK deep sleeps, SmartShift, GFX DCS,
+/// SOC CG and DF C-states. Only the media owner's MM_DPM/DS_VCN wait, and
+/// a feature the board does not select is neither allowed nor started.
+fn smu14_cold_boot_enables_deep_sleep_and_board_features_at_hw_init() -> TestResult {
+    let restricted: u64 = (1 << 2)
+        | (1 << 6)
+        | (1 << 8)
+        | (1 << 9)
+        | (0x7f << 10)
+        | (1 << 18)
+        | (1 << 21)
+        | (1 << 22)
+        | (1 << 24)
+        | (1 << 30)
+        | (1 << 39)
+        | (1 << 40);
+    let (_pool, e) = powered();
+    let power = e.power.unwrap();
+    if power.enabled & restricted != restricted
+        || power.allowed & restricted != restricted
+        || power.enabled & crate::amdgpu_navi48_media_power::FEATURES != 0
+        || e.state != State::PowerReady
     {
-        let mut future = core::pin::pin!(e.deep_sleep_control());
-        assert!(future
-            .as_mut()
-            .poll(&mut Context::from_waker(Waker::noop()))
-            .is_pending());
+        return TestResult::Fail("hw_init left a board feature off");
     }
-    assert_eq!(e.state, State::Runtime);
+    // A board without DS_UCLK, GFX_ULV and DF_CSTATE: never allowed.
+    let missing: u64 = (1 << 15) | (1 << 16) | (1 << 40);
+    let (_pool, mut e) = fixture();
+    let features = !missing;
+    put(&mut e.io.board, DRIVER_BYTES + 4, features as u32);
+    put(&mut e.io.board, DRIVER_BYTES + 8, (features >> 32) as u32);
+    run(e.verify()).unwrap();
+    run(e.read_board()).unwrap();
+    run(e.upload_board()).unwrap();
+    let power = run(e.configure_power()).unwrap();
+    let allowed = features & BOOT;
+    if power.allowed != allowed
+        || power.enabled != allowed
+        || !e.io.commands.contains(&(5, (allowed >> 32) as u32))
+        || !e.io.commands.contains(&(4, allowed as u32))
+    {
+        return TestResult::Fail("a feature the board does not select was allowed");
+    }
+    // PMFW starting anything outside that mask is refused.
+    let (_pool, mut e) = fixture();
+    e.io.reported = Some(u64::MAX);
+    run(e.verify()).unwrap();
+    run(e.read_board()).unwrap();
+    run(e.upload_board()).unwrap();
+    if !matches!(run(e.configure_power()), Err(Error::Features(_))) || e.state != State::Failed {
+        return TestResult::Fail("media features running at hw_init were accepted");
+    }
     TestResult::Pass
 }
 kernel_test_in!(
-    "drivers/gpu/smu-navi48",
-    smu14_deep_sleep_refusal_stops_the_walk_and_is_not_terminal
+    "drivers/gpu/smu14",
+    smu14_cold_boot_enables_deep_sleep_and_board_features_at_hw_init
 );
 
 /// A configured owner whose board table carries `caps` as platform_caps.
@@ -1668,7 +1911,7 @@ fn smu14_baco_messages_follow_smu_v14_0_2() -> TestResult {
     }
     // A board-supported BACO feature PMFW stopped running: no BACO.
     let (_, mut e) = baco_powered(PLATFORM_CAP_BACO);
-    if e.boot_enabled & FEATURE_BACO == 0 || ALLOWED & FEATURE_BACO == 0 {
+    if e.boot_enabled & FEATURE_BACO == 0 || BOOT & FEATURE_BACO == 0 {
         return TestResult::Fail("FEATURE_BACO not allowed at boot");
     }
     e.power.as_mut().unwrap().enabled &= !FEATURE_BACO;
@@ -1820,3 +2063,35 @@ kernel_test_in!(
     "drivers/gpu/navi48-power",
     smu14_thermal_host_interrupt_allow_is_owned_and_cancellation_safe
 );
+
+/// smu_v14_0_2_set_df_cstate: one SetExternalClientDfCstateAllow with the
+/// `pp_df_cstate` value. A refusal leaves the owner reusable, a cancelled
+/// message closes it, and an owner without configured power sends nothing.
+fn smu14_df_cstate_control_is_one_message() -> TestResult {
+    let (_, mut e) = fixture();
+    assert_eq!(run(e.set_df_cstate(false)), Err(Error::Busy));
+    assert!(e.io.commands.is_empty());
+    let (_, mut e) = powered();
+    run(e.set_df_cstate(false)).unwrap();
+    run(e.set_df_cstate(true)).unwrap();
+    assert_eq!(e.io.commands, [(0x3b, 0), (0x3b, 1)]);
+    assert_eq!(e.state, State::PowerReady);
+    e.io.reject = Some(0x3b);
+    assert_eq!(run(e.set_df_cstate(false)), Err(Error::Rejected(0xfd)));
+    assert_eq!(e.state, State::PowerReady);
+    e.io.reject = None;
+    e.io.stall = Some(0x3b);
+    {
+        let mut future = core::pin::pin!(e.set_df_cstate(false));
+        assert!(future
+            .as_mut()
+            .poll(&mut Context::from_waker(Waker::noop()))
+            .is_pending());
+    }
+    assert_eq!(e.state, State::Runtime);
+    let count = e.io.commands.len();
+    assert_eq!(run(e.set_df_cstate(false)), Err(Error::Busy));
+    assert_eq!(e.io.commands.len(), count);
+    TestResult::Pass
+}
+kernel_test_in!("drivers/gpu/smu14", smu14_df_cstate_control_is_one_message);

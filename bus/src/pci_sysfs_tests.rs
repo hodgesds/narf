@@ -60,6 +60,63 @@ fn smoke_pci_link_speed_strings() -> TestResult {
 }
 kernel_test_in!("bus/pci_sysfs", smoke_pci_link_speed_strings);
 
+/// `pcie_get_speed_cap` / `pcie_get_width_cap` and `pcie_bandwidth_available`:
+/// the narrowest link of a chain wins, a tie goes to the link nearer the
+/// root, and each PCIe function's caps come from the Linux tables.
+fn smoke_pci_link_caps_and_available_bandwidth() -> TestResult {
+    use pci_link::{
+        narrowest_link, speed_mbps, PCIE_LNK_WIDTH_UNKNOWN, PCIE_SPEED_16_0GT, PCIE_SPEED_2_5GT,
+        PCIE_SPEED_32_0GT, PCIE_SPEED_8_0GT, PCI_SPEED_UNKNOWN,
+    };
+    if speed_mbps(PCIE_SPEED_2_5GT) != 2000
+        || speed_mbps(PCIE_SPEED_8_0GT) != 7876
+        || speed_mbps(PCIE_SPEED_16_0GT) != 15753
+        || speed_mbps(PCI_SPEED_UNKNOWN) != 0
+    {
+        return TestResult::Fail("PCIE_SPEED2MBS_ENC");
+    }
+    // GPU Gen4 x16 behind its own Gen4 x16 switch, a Gen3 x16 root port.
+    let chain = [
+        (PCIE_SPEED_16_0GT, 16),
+        (PCIE_SPEED_16_0GT, 16),
+        (PCIE_SPEED_8_0GT, 16),
+    ];
+    if narrowest_link(chain) != (PCIE_SPEED_8_0GT, 16)
+        || narrowest_link([(PCIE_SPEED_32_0GT, 4), (PCIE_SPEED_8_0GT, 16)])
+            != (PCIE_SPEED_8_0GT, 16)
+        || narrowest_link([(PCIE_SPEED_16_0GT, 8), (PCIE_SPEED_8_0GT, 16)])
+            != (PCIE_SPEED_8_0GT, 16)
+        || narrowest_link([]) != (PCI_SPEED_UNKNOWN, PCIE_LNK_WIDTH_UNKNOWN)
+    {
+        return TestResult::Fail("pcie_bandwidth_available fold");
+    }
+    for d in crate::registry::devices() {
+        if !pci_link::is_pcie(&d) {
+            continue;
+        }
+        let width = pci_link::width_cap(&d);
+        if pci_link::max_link_width(&d) != Some(u32::from(width)) {
+            return TestResult::Fail("pcie_get_width_cap differs from max_link_width");
+        }
+        if pci_link::max_link_speed(&d) != Some(speed_string(pci_link::speed_cap(&d))) {
+            return TestResult::Fail("pcie_get_speed_cap differs from max_link_speed");
+        }
+    }
+    // `pci_configure_ltr`: endpoint, switch ports, root port, nearest first.
+    use pci_link::ltr_chain;
+    if !ltr_chain([(true, false), (true, false), (true, false), (true, true)])
+        || ltr_chain([(true, false), (false, false), (true, true)])
+        || !ltr_chain([(true, false), (true, true), (false, false)])
+        || ltr_chain([(true, false), (true, false)])
+        || ltr_chain([(false, true)])
+        || ltr_chain([])
+    {
+        return TestResult::Fail("ltr_path chain");
+    }
+    TestResult::Pass
+}
+kernel_test_in!("bus/pci_sysfs", smoke_pci_link_caps_and_available_bandwidth);
+
 fn smoke_pci_driver_override_store() -> TestResult {
     let addr = BusAddr::Pcie(PcieAddr::new(0x7f45, 0, 2, 0));
     let r = (|| {

@@ -426,7 +426,11 @@ pub unsafe fn prepare(framebuffer: Option<GenericFb>) -> Result<Option<bool>, Er
 pub async unsafe fn run() -> Result<boot::Report, boot::Error> {
     let mut owner = OWNER.lock().await;
     let boot = owner.as_mut().ok_or(boot::Error::Invalid)?;
-    let mut report = boot.run().await?;
+    // The whole cold-boot sequence polls in a frame of its own: inlined
+    // here, it put this handoff's poll past the 8 KiB frame budget.
+    let mut report = crate::out_of_line::boxed!(boot.run()).await?;
+    // amdgpu_device_ip_late_init's clock gating, after GC hw_init.
+    boot.set_gfx_clock_gating(true).await;
     // SAFETY: final boot handoff has CPU IRQ/executor initialization and keeps
     // all device reset/PM access excluded. The service owns IH independently.
     unsafe { boot.start_interrupt_service() }.await?;
@@ -1189,7 +1193,7 @@ async unsafe fn quiesce(
     RECOVERY_STATE.store(1, Ordering::Release);
     idle::stop();
     crate::amdgpu_navi48_gfxoff::invalidate();
-    let retained = RecoveryOwner {
+    let mut retained = RecoveryOwner {
         boot: owner.take(),
         armed: true,
     };
@@ -1231,6 +1235,13 @@ async unsafe fn quiesce(
     crate::amdgpu_navi48_interrupts::stop_for_reset()
         .await
         .map_err(boot::Error::Interrupts)?;
+    // amdgpu_device_ip_suspend_phase1, which every reset and suspend runs:
+    // GC clock gating released, then DF C-states disallowed, before the
+    // device goes down. The fresh owner gates GC again at its late init.
+    if let Some(boot) = retained.boot.as_mut() {
+        boot.set_gfx_clock_gating(false).await;
+        boot.disallow_df_cstate().await;
+    }
     Ok(Quiesced {
         retained,
         old_submitter,
@@ -1298,13 +1309,14 @@ async unsafe fn restart(
     let boot = retained.boot.as_mut().unwrap();
     let report = boot.run().await?;
     crate::amdgpu_navi48_dispatch::TABLE.lock().restart();
+    // The resumed/reset owner's late init gates GC again.
+    boot.set_gfx_clock_gating(true).await;
     // SAFETY: new retained IH/queues on the same exclusively owned GPU.
     unsafe { boot.start_interrupt_service() }.await?;
     // SAFETY: OWNER retains the new queues/GMC and the independent IH service.
     unsafe { boot.prove_queue_interrupts().await }.map_err(boot::Error::Queues)?;
     // SAFETY: GC12 proof drained; SDMA exclusively owns the same GMC test pages.
     unsafe { boot.prove_sdma_interrupts().await }.map_err(boot::Error::Sdma)?;
-    boot.configure_graphics_saving().await?;
     if SHADER_PROOF.load(Ordering::Acquire) {
         // SAFETY: new queues are drained and all test-page users stay under OWNER.
         unsafe { boot.prove_shaders().await }.map_err(boot::Error::Queues)?;
@@ -2660,14 +2672,6 @@ async fn prove_queue_interrupts() {
             let proved = unsafe { boot.prove_sdma_interrupts().await };
             // SDMA0 now runs jobs, so it can clear VRAM past the BAR.
             if proved.is_ok() {
-                if let Err(error) = boot.configure_graphics_saving().await {
-                    crate::amdgpu_navi48_interrupts::lose();
-                    let _ = core::fmt::Write::write_fmt(
-                        &mut narf_console::Writer,
-                        format_args!("amdgpu: rdna4 GFX ULV admission failed: {error:?}\n"),
-                    );
-                    return;
-                }
                 if SHADER_PROOF.load(Ordering::Acquire) {
                     // SAFETY: both interrupt proofs drained; OWNER retains every
                     // queue and test page before client/clear work can acquire it.

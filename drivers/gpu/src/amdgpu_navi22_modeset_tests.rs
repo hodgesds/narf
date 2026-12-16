@@ -1477,7 +1477,7 @@ fn navi22_modeset_dp_offers_follow_the_verified_link() -> TestResult {
     if hbr4.contains(&uhd)
         || select_dp_on(
             &dp,
-            &soc(),
+            &dml30::States::single(soc()),
             3_650_000,
             Some(uhd),
             Some(DpLink { rate: 10, lanes: 4 }),
@@ -1489,7 +1489,7 @@ fn navi22_modeset_dp_offers_follow_the_verified_link() -> TestResult {
     }
     if select_dp_on(
         &dp,
-        &soc(),
+        &dml30::States::single(soc()),
         3_650_000,
         None,
         Some(DpLink { rate: 10, lanes: 4 }),

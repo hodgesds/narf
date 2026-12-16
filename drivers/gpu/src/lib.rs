@@ -488,6 +488,9 @@ pub mod amdgpu_rdna2_gating;
 /// Compatibility alias for the original Navi22 API.
 #[cfg(feature = "amdgpu")]
 pub use amdgpu_rdna2_gating as amdgpu_navi22_gating;
+/// GC11 (`gfx_v11_0`) clock gating for Navi31, Phoenix and Strix Point.
+#[cfg(feature = "amdgpu")]
+pub mod amdgpu_gc11_gating;
 #[path = "amdgpu_navi22_gfxoff.rs"]
 #[cfg(feature = "amdgpu")]
 pub mod amdgpu_rdna2_gfxoff;
@@ -625,6 +628,8 @@ pub mod amdgpu_offsets;
 #[cfg(feature = "amdgpu")]
 pub mod amdgpu_pageflip;
 #[cfg(feature = "amdgpu")]
+pub(crate) mod amdgpu_pcie_info;
+#[cfg(feature = "amdgpu")]
 pub mod amdgpu_pcie_recovery;
 #[cfg(feature = "amdgpu")]
 pub mod amdgpu_phoenix_handoff;
@@ -642,6 +647,8 @@ pub mod amdgpu_rdna2_board_power;
 pub use amdgpu_rdna2_board_power as amdgpu_power_navi22;
 #[cfg(feature = "amdgpu")]
 mod amdgpu_admission;
+#[cfg(feature = "amdgpu")]
+pub mod amdgpu_gfx12_gating;
 #[cfg(feature = "amdgpu")]
 pub mod amdgpu_pp_dpm;
 #[cfg(feature = "amdgpu")]
@@ -737,6 +744,8 @@ pub(crate) mod amdgpu_dm_i2c;
 #[cfg(feature = "amdgpu")]
 pub mod amdgpu_dp_bridge;
 #[cfg(feature = "amdgpu")]
+pub(crate) mod amdgpu_nbio_v2_3;
+#[cfg(feature = "amdgpu")]
 pub mod amdgpu_nbio_v7_2;
 #[cfg(feature = "amdgpu")]
 pub mod amdgpu_phoenix_boot;
@@ -819,6 +828,8 @@ mod amdgpu_media_reservation;
 #[path = "amdgpu_video_caps_navi22.rs"]
 #[cfg(feature = "amdgpu")]
 pub mod amdgpu_rdna2_video_caps;
+#[cfg(feature = "amdgpu")]
+pub mod amdgpu_vcn_apu_power;
 #[cfg(feature = "amdgpu")]
 pub mod amdgpu_vcn_navi31;
 #[cfg(feature = "amdgpu")]

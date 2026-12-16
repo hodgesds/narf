@@ -112,65 +112,9 @@ pub const REMBRANDT_CG: u64 = RAPHAEL_CG | cg::SDMA_MGCG;
 /// The same case's `pg_flags`: identical to Raphael's.
 pub const REMBRANDT_PG: u32 = RAPHAEL_PG;
 
-/// `soc21.c` `nv_common_early_init`, `case IP_VERSION(11, 0, 1)`
-/// (Phoenix). The full GC11 `Gating` owner — the `gfx_v11_0_update_gfx_*
-/// clock_gating` tables — is still a flagged remainder; these flags are
-/// what the Phoenix coordinator records and the power-gating predicate
-/// (`gfx_v11_cntl_pg` runs only with `GFX_PG`) reads.
-pub const PHOENIX_CG: u64 = cg::GFX_CGCG
-    | cg::GFX_CGLS
-    | cg::GFX_MGCG
-    | cg::GFX_FGCG
-    | cg::REPEATER_FGCG
-    | cg::GFX_PERF_CLK
-    | cg::MC_MGCG
-    | cg::MC_LS
-    | cg::HDP_MGCG
-    | cg::HDP_LS
-    | cg::ATHUB_MGCG
-    | cg::ATHUB_LS
-    | cg::IH_CG
-    | cg::BIF_MGCG
-    | cg::BIF_LS
-    | cg::VCN_MGCG
-    | cg::JPEG_MGCG;
-
-/// The same case's `pg_flags`: identical to Raphael's — GFX_PG (which
-/// gates `gfx_v11_cntl_pg`), VCN, VCN_DPG, JPEG.
-pub const PHOENIX_PG: u32 = pg::GFX_PG | pg::VCN | pg::VCN_DPG | pg::JPEG;
-
-/// `soc21.c` `nv_common_early_init`, `case IP_VERSION(11, 5, 0)`
-/// (Strix Point). Phoenix's flags plus `GFX_3D_CGCG`, `GFX_3D_CGLS`,
-/// `HDP_DS` and `HDP_SD`, minus `HDP_MGCG`: the 11.5.0 arm lists
-/// `GFX_3D_CGCG`, `GFX_3D_CGLS`, `HDP_DS`, `HDP_SD` and no `HDP_MGCG`,
-/// where the 11.0.1 arm has `HDP_MGCG` and neither 3D flag nor DS/SD.
-/// The full GC11 `Gating` owner is still a flagged remainder; these
-/// flags are what the Strix coordinator records and the power-gating
-/// predicate (`gfx_v11_cntl_pg` runs only with `GFX_PG`) reads.
-pub const STRIX_CG: u64 = cg::GFX_CGCG
-    | cg::GFX_CGLS
-    | cg::GFX_MGCG
-    | cg::GFX_FGCG
-    | cg::REPEATER_FGCG
-    | cg::GFX_PERF_CLK
-    | cg::MC_MGCG
-    | cg::MC_LS
-    | cg::HDP_LS
-    | cg::HDP_DS
-    | cg::HDP_SD
-    | cg::ATHUB_MGCG
-    | cg::ATHUB_LS
-    | cg::IH_CG
-    | cg::BIF_MGCG
-    | cg::BIF_LS
-    | cg::VCN_MGCG
-    | cg::JPEG_MGCG
-    | cg::GFX_3D_CGCG
-    | cg::GFX_3D_CGLS;
-
-/// The same case's `pg_flags`: Phoenix's plus `JPEG_DPG` — the 11.5.0
-/// arm lists `JPEG_DPG` where the 11.0.1 arm does not.
-pub const STRIX_PG: u32 = pg::GFX_PG | pg::VCN | pg::VCN_DPG | pg::JPEG | pg::JPEG_DPG;
+/// The GC11 parts' `soc21_common_early_init` flags, owned by the GC11
+/// clock-gating module and kept here for the APU coordinators' paths.
+pub use crate::amdgpu_gc11_gating::{PHOENIX_CG, PHOENIX_PG, STRIX_CG, STRIX_PG};
 
 /// `nv_common_early_init` flags for bare-metal discrete RDNA2.
 pub fn profile_flags(profile: &crate::amdgpu_rdna2::Profile) -> (u64, u32) {
@@ -422,6 +366,9 @@ pub enum State {
 pub(crate) trait Io {
     fn read(&mut self, reg: Reg) -> u32;
     fn write(&mut self, reg: Reg, value: u32);
+    /// `reg` read all ones where that value cannot be register data: the
+    /// sequence is about to fail with [`Error::DeviceGone`].
+    fn lost(&mut self, _reg: Reg) {}
 }
 #[derive(Debug)]
 struct Mmio {
@@ -454,25 +401,24 @@ impl Mmio {
 }
 impl Io for Mmio {
     fn read(&mut self, reg: Reg) -> u32 {
-        let offset = self.at(reg);
         // SAFETY: every bank was bounded through the highest register this
         // module names on it at construction; every caller passes a constant.
-        let value = unsafe { self.regs.read32(offset) };
-        if value == u32::MAX {
-            use core::fmt::Write;
-            let _ = writeln!(
-                narf_console::Writer,
-                "amdgpu: navi22 gating {reg:?} BAR5+{offset:#x} returned all ones after {} register writes",
-                self.writes
-            );
-        }
-        value
+        unsafe { self.regs.read32(self.at(reg)) }
     }
     fn write(&mut self, reg: Reg, value: u32) {
         self.writes = self.writes.saturating_add(1);
         // SAFETY: same bounds; the owner's contract excludes other writers of
         // these clock-gating registers.
         unsafe { self.regs.write32(self.at(reg), value) }
+    }
+    fn lost(&mut self, reg: Reg) {
+        use core::fmt::Write;
+        let _ = writeln!(
+            narf_console::Writer,
+            "amdgpu: navi22 gating {reg:?} BAR5+{:#x} returned all ones after {} register writes",
+            self.at(reg),
+            self.writes
+        );
     }
 }
 struct Op<F>(F);
@@ -497,7 +443,10 @@ impl<I: Io> Seq<'_, I> {
                 }
                 Ok(u32::MAX)
             }
-            u32::MAX => Err(Error::DeviceGone),
+            u32::MAX => {
+                self.io.lost(reg);
+                Err(Error::DeviceGone)
+            }
             value => Ok(value),
         }
     }
@@ -1211,7 +1160,7 @@ impl Gating {
     pub unsafe fn new_raphael(
         gpu: &AmdGpu,
         authority: Cap<BusDeviceCap, Write>,
-        cg_mask: u32,
+        cg_mask: u64,
     ) -> Result<Self, Error> {
         let profile = &crate::amdgpu_rdna2::RAPHAEL;
         if crate::amdgpu_rdna2::apu_for_pci_id(gpu.chip.vid, gpu.chip.did) != Some(profile) {
@@ -1270,7 +1219,7 @@ impl Gating {
                 io,
                 authority,
                 // amdgpu_device_ip_early_init: cg_flags &= amdgpu_cg_mask.
-                cg_flags: RAPHAEL_CG & u64::from(cg_mask),
+                cg_flags: RAPHAEL_CG & cg_mask,
                 sdma_count: 1,
                 rom_force_on: false,
                 hub: Hub::V2_3,
@@ -1294,7 +1243,7 @@ impl Gating {
     pub unsafe fn new_rembrandt(
         gpu: &AmdGpu,
         authority: Cap<BusDeviceCap, Write>,
-        cg_mask: u32,
+        cg_mask: u64,
     ) -> Result<Self, Error> {
         let profile = &crate::amdgpu_rdna2::REMBRANDT;
         if crate::amdgpu_rdna2::apu_for_pci_id(gpu.chip.vid, gpu.chip.did) != Some(profile) {
@@ -1353,7 +1302,7 @@ impl Gating {
                 io,
                 authority,
                 // amdgpu_device_ip_early_init: cg_flags &= amdgpu_cg_mask.
-                cg_flags: REMBRANDT_CG & u64::from(cg_mask),
+                cg_flags: REMBRANDT_CG & cg_mask,
                 sdma_count: 1,
                 rom_force_on: false,
                 hub: Hub::V2_3,

@@ -129,7 +129,9 @@ struct Fake {
     table_flushed: bool,
     invalidates: usize,
     ppt_limit: u32,
-    thm: [u32; 0x6d],
+    thm: [u32; 0x82],
+    /// RCC_BIF_STRAP0.
+    strap: u32,
     smuio_vid: u32,
     mp1_sw: [u32; 2],
     banks: bool,
@@ -176,6 +178,14 @@ impl Io for Fake {
         }
         self.writes.push((0x1_0000 | register, value));
         self.thm[register as usize] = value;
+        Ok(())
+    }
+    fn bif_strap0(&mut self) -> Result<u32, Error> {
+        Ok(self.strap)
+    }
+    fn clear_bios_scratch(&mut self, base: u32) -> Result<(), Error> {
+        self.writes.push((0x2_0000 | (base + 6), 0));
+        self.writes.push((0x2_0000 | (base + 7), 0));
         Ok(())
     }
     fn smuio(&mut self, register: u32) -> Result<u32, Error> {
@@ -289,6 +299,8 @@ impl Io for Fake {
                         | SET_WORKLOAD_MASK
                         | DISALLOW_GPO
                         | SET_GPO_FEATURE_PMASK
+                        | OVERRIDE_PCIE_PARAMETERS
+                        | ARM_D3
                 ) {
                     assert_eq!(self.argument, 0);
                 }
@@ -333,10 +345,16 @@ impl Io for Fake {
                             0
                         }
                         ALLOW_GFXOFF | DISALLOW_GFXOFF => 0,
-                        POWER_UP_VCN | POWER_DOWN_VCN | POWER_UP_JPEG => 0,
+                        POWER_UP_VCN | POWER_DOWN_VCN | POWER_UP_JPEG | POWER_DOWN_JPEG => 0,
                         SET_SOFT_MIN_BY_FREQ | SET_SOFT_MAX_BY_FREQ => 0,
                         SET_WORKLOAD_MASK | DISALLOW_GPO | SET_GPO_FEATURE_PMASK => 0,
                         GET_PPT_LIMIT => self.ppt_limit,
+                        OVERRIDE_PCIE_PARAMETERS => 0,
+                        ENTER_BACO | EXIT_BACO | ARM_D3 => 0,
+                        DISABLE_ALL_FEATURES => {
+                            self.running &= self.sticky;
+                            0
+                        }
                         _ => panic!("unexpected SMU command"),
                     };
                 }
@@ -383,7 +401,8 @@ fn engine() -> Engine<Fake> {
             table_flushed: false,
             invalidates: 0,
             ppt_limit: 186,
-            thm: [0; 0x6d],
+            thm: [0; 0x82],
+            strap: 0,
             smuio_vid: 0x0040_0000,
             mp1_sw: [0, 1],
             banks: true,
@@ -409,6 +428,12 @@ fn engine() -> Engine<Fake> {
         dpm_level: ForcedLevel::Auto,
         saved_level: ForcedLevel::Auto,
         umd_features: 0,
+        pcie_overrides: [None; 2],
+        device: 0x73df,
+        baco_platform: false,
+        scratch_base: None,
+        boot_features: 0,
+        baco: BacoState::Exit,
     }
 }
 fn run<T>(future: impl Future<Output = T>) -> T {
@@ -964,8 +989,7 @@ kernel_test_in!(
 
 /// Cold boot enables UCLK DPM and programs Linux-AUTO soft ranges, so
 /// `memory_range` reports the live UCLK range before any modeset; the
-/// display transition still runs afterwards and re-sends the same mask,
-/// keeping its later authority over clock floors.
+/// display transition only verifies that the display DPM bits run.
 fn smu_navi22_cold_boot_enables_uclk_dpm_and_auto_ranges() -> TestResult {
     use crate::amdgpu_navi22_power_policy::{SMU_DPM_SOCCLK, SMU_DPM_UCLK};
     let (mut engine, _pool) = uploaded_engine();
@@ -983,15 +1007,9 @@ fn smu_navi22_cold_boot_enables_uclk_dpm_and_auto_ranges() -> TestResult {
     engine.io.running = allowed;
     engine.io.writes.clear();
     run(engine.enable_display_power()).unwrap();
-    if commands(&engine.io.writes)
-        != [
-            (5, (allowed >> 32) as u32),
-            (4, allowed as u32),
-            (6, 0),
-            (12, 0),
-            (13, 0),
-        ]
-        || engine.state != State::DisplayPowerReady
+    // The hw_init mask enabled the display DPM bits: DC sends no mask and
+    // re-enables nothing, it only finds them running.
+    if commands(&engine.io.writes) != [(12, 0), (13, 0)] || engine.state != State::DisplayPowerReady
     {
         return TestResult::Fail("display transition after cold-boot DPM");
     }
@@ -1000,6 +1018,328 @@ fn smu_navi22_cold_boot_enables_uclk_dpm_and_auto_ranges() -> TestResult {
 kernel_test_in!(
     "drivers/gpu/smu-navi22",
     smu_navi22_cold_boot_enables_uclk_dpm_and_auto_ranges
+);
+
+/// `smu_smc_hw_setup` on the RX 6750 XT: `sienna_cichlid_init_allowed_features`
+/// with every opt-in group (deep sleep, hub power gating, GFXOFF), link DPM
+/// and no GPIO-signalled DC, masked by the board's `FeaturesToRun`, is
+/// Linux's mask. `OverridePcieParameters` goes between the allowed mask and
+/// `EnableAllSmuFeatures`. FEATURE_GFXOFF runs disallowed: nothing is sent
+/// for it at init, and the controller's messages need no late enable.
+fn smu_navi22_hw_init_follows_sienna_cichlid_init_allowed_features() -> TestResult {
+    use crate::amdgpu_navi22_power_policy::{
+        SMU_BACO, SMU_DEEP_SLEEP, SMU_DPM_UCLK, SMU_GFXOFF, SMU_HUB_PG,
+    };
+    use crate::amdgpu_pcie_info::Caps;
+    use crate::amdgpu_power_navi22::{BootPolicy, Init};
+    // The live board's FeaturesToRun.
+    const FEATURES_TO_RUN: u64 = 0x0010_376b_a37f_fdff;
+    let (mut e, _pool) = uploaded_engine();
+    let all = Init {
+        link_dpm: true,
+        power_saving: SMU_GFXOFF | SMU_HUB_PG | SMU_DEEP_SLEEP,
+        acdc: false,
+    };
+    e.power_policy = Some(
+        BootPolicy::from_features(FEATURES_TO_RUN)
+            .unwrap()
+            .with_init(all),
+    );
+    // A Gen3 host under a Gen4 board table: link level 1 is overridden.
+    e.pcie_overrides = pcie_overrides(
+        [1, 3],
+        [6, 6],
+        Caps {
+            gen: 2,
+            width: 6,
+            dpm: true,
+        },
+    );
+    let allowed = e.power_policy.unwrap().cold_boot_allowed();
+    // Linux: bits 0-8, 10-22, 24, 25, 29, 31, 32, 33, 37, 38, 40-42, 44, 45.
+    if allowed != 0x0000_3763_a37f_fdff {
+        return TestResult::Fail("hw_init mask differs from Linux's");
+    }
+    e.io.running = allowed;
+    let status = run(e.configure_power()).unwrap();
+    let sent = commands(&e.io.writes);
+    if sent.len() < 6
+        || sent[..6]
+            != [
+                (RUN_DC_BTC, 0),
+                (ALLOWED_HIGH, 0x3763),
+                (ALLOWED_LOW, 0xa37f_fdff),
+                (OVERRIDE_PCIE_PARAMETERS, 1 << 16 | 2 << 8 | 6),
+                (ENABLE_FEATURES, 0),
+                (RUNNING_LOW, 0),
+            ]
+        || status.enabled != allowed
+        || sent
+            .iter()
+            .any(|c| matches!(c.0, ALLOW_GFXOFF | DISALLOW_GFXOFF))
+    {
+        return TestResult::Fail("smu_smc_hw_setup order");
+    }
+    e.io.writes.clear();
+    if run(e.gfx_off_control(true)).is_err() || commands(&e.io.writes) != [(ALLOW_GFXOFF, 0)] {
+        return TestResult::Fail("GFXOFF control after hw_init");
+    }
+    // BACO always; link DPM only with PP_PCIE_DPM; ACDC only with GPIO DC;
+    // power-saving bits outside the init groups are ignored.
+    let board = BootPolicy::from_features(u64::MAX).unwrap();
+    let bare = board.with_init(Init::default()).allowed();
+    let link_acdc = (1 << 7) | (1 << 28);
+    if bare & SMU_BACO == 0
+        || bare & (link_acdc | SMU_GFXOFF | SMU_DEEP_SLEEP | SMU_HUB_PG) != 0
+        || board
+            .with_init(Init {
+                link_dpm: true,
+                acdc: true,
+                ..Init::default()
+            })
+            .allowed()
+            & link_acdc
+            != link_acdc
+        || board
+            .with_init(Init {
+                power_saving: SMU_DPM_UCLK,
+                ..Init::default()
+            })
+            .allowed()
+            != bare
+    {
+        return TestResult::Fail("init conditions");
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "drivers/gpu/smu-navi22",
+    smu_navi22_hw_init_follows_sienna_cichlid_init_allowed_features
+);
+
+/// `sienna_cichlid_update_pcie_parameters`: which link levels PMFW is told
+/// about, and with what.
+fn smu_navi22_pcie_overrides_follow_update_pcie_parameters() -> TestResult {
+    use crate::amdgpu_pcie_info::Caps;
+    let caps = |gen, width, dpm| Caps { gen, width, dpm };
+    // The table within the platform's caps: link DPM runs it unchanged.
+    if pcie_overrides([1, 3], [6, 6], caps(3, 6, true)) != [None, None] {
+        return TestResult::Fail("table within caps");
+    }
+    // A narrower platform: both levels clamped to it.
+    if pcie_overrides([1, 3], [5, 6], caps(1, 4, true))
+        != [Some(1 << 8 | 4), Some(1 << 16 | 1 << 8 | 4)]
+    {
+        return TestResult::Fail("narrow platform");
+    }
+    // No link DPM (PP_PCIE_DPM cleared): both levels at the platform maximum.
+    if pcie_overrides([1, 3], [5, 6], caps(3, 6, false))
+        != [Some(3 << 8 | 6), Some(1 << 16 | 3 << 8 | 6)]
+    {
+        return TestResult::Fail("link DPM off");
+    }
+    // The minimum lane count is at least x1.
+    if pcie_overrides([4, 4], [0, 6], caps(3, 6, true))
+        != [Some(3 << 8 | 1), Some(1 << 16 | 3 << 8 | 6)]
+    {
+        return TestResult::Fail("x1 floor");
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "drivers/gpu/smu-navi22",
+    smu_navi22_pcie_overrides_follow_update_pcie_parameters
+);
+
+/// A PowerReady owner with the board limits whose hw_init mask carried
+/// FEATURE_BACO (Linux's init mask always does), on a PX-capable board with
+/// BACO circuitry.
+fn baco_engine() -> (Engine<Fake>, crate::amdgpu_vram::Pool) {
+    let (mut e, pool) = powered_engine(0x413f00);
+    e.io.running |= FEATURE_BACO;
+    e.boot_features = e.io.running;
+    e.io.strap = STRAP_PX_CAPABLE;
+    e.check_bxco_support(PLATFORM_CAP_BACO, 0xc1);
+    e.scratch_base = Some(0x5c0);
+    e.io.writes.clear();
+    (e, pool)
+}
+
+/// `smu_v11_0_get_bamaco_support` with `sienna_cichlid_check_bxco_support`.
+fn smu_navi22_bamaco_support_follows_sienna_cichlid() -> TestResult {
+    let (mut e, _pool) = baco_engine();
+    if run(e.bamaco_support()) != Ok(BACO_SUPPORT)
+        || commands(&e.io.writes) != [(RUNNING_LOW, 0), (RUNNING_HIGH, 0)]
+    {
+        return TestResult::Fail("BACO support with FEATURE_BACO running");
+    }
+    // FEATURE_BACO supported at hw_init but no longer enabled.
+    e.io.running &= !FEATURE_BACO;
+    if run(e.bamaco_support()) != Ok(0) {
+        return TestResult::Fail("BACO support without FEATURE_BACO");
+    }
+    e.io.running |= FEATURE_BACO;
+    // sienna_cichlid_check_bxco_support: the board cap and the PX_CAPABLE
+    // strap, outside the excluded SKUs.
+    e.io.strap = 0;
+    e.check_bxco_support(PLATFORM_CAP_BACO, 0xc1);
+    if run(e.bamaco_support()) != Ok(0) {
+        return TestResult::Fail("BACO support without PX_CAPABLE");
+    }
+    e.io.strap = STRAP_PX_CAPABLE;
+    e.check_bxco_support(0, 0xc1);
+    if run(e.bamaco_support()) != Ok(0) {
+        return TestResult::Fail("BACO support without the board cap");
+    }
+    e.device = 0x73a3;
+    e.check_bxco_support(PLATFORM_CAP_BACO, 0);
+    if run(e.bamaco_support()) != Ok(0) {
+        return TestResult::Fail("BACO support on an excluded SKU");
+    }
+    // The SKUs Linux excludes; the RX 6750 XT (73df) is not one.
+    if baco_sku_excluded(0x73df, 0xc1)
+        || baco_sku_excluded(0x73a1, 0x01)
+        || !baco_sku_excluded(0x73a1, 0x00)
+        || !baco_sku_excluded(0x73bf, 0xcf)
+        || !baco_sku_excluded(0x7422, 0x00)
+        || !baco_sku_excluded(0x73a3, 0x00)
+        || !baco_sku_excluded(0x73e3, 0x00)
+    {
+        return TestResult::Fail("sienna_cichlid_check_bxco_support SKUs");
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "drivers/gpu/smu-navi22",
+    smu_navi22_bamaco_support_follows_sienna_cichlid
+);
+
+/// `smu_v11_0_baco_enter`/`_exit` and the ArmD3 path of
+/// `sienna_cichlid_baco_enter`/`_exit`.
+fn smu_navi22_baco_follows_smu_v11_0() -> TestResult {
+    let (mut e, _pool) = baco_engine();
+    if run(e.baco_enter(false)).is_err()
+        || commands(&e.io.writes) != [(ENTER_BACO, BACO_SEQ_BACO)]
+        || e.state != State::Baco
+        || e.baco != BacoState::Enter
+    {
+        return TestResult::Fail("EnterBaco");
+    }
+    // In BACO: supported without a query; nothing else reaches PMFW.
+    e.io.writes.clear();
+    if run(e.bamaco_support()) != Ok(BACO_SUPPORT)
+        || run(e.running_features()) != Err(Error::Busy)
+        || !commands(&e.io.writes).is_empty()
+    {
+        return TestResult::Fail("owner in BACO");
+    }
+    // ExitBaco, the BIOS scratch 6/7 clear, then the exit poll; the owner
+    // retires.
+    e.io.thm[THM_BACO_CNTL as usize] = 0;
+    if run(e.baco_exit(false)).is_err()
+        || commands(&e.io.writes) != [(EXIT_BACO, 0)]
+        || !e.io.writes.contains(&(0x2_0000 | 0x5c6, 0))
+        || !e.io.writes.contains(&(0x2_0000 | 0x5c7, 0))
+        || e.state != State::BacoExited
+        || e.baco != BacoState::Exit
+        || run(e.baco_enter(false)) != Err(Error::Busy)
+    {
+        return TestResult::Fail("ExitBaco");
+    }
+    // Without the scratch base nothing is sent.
+    let (mut e, _pool) = baco_engine();
+    run(e.baco_enter(false)).unwrap();
+    e.scratch_base = None;
+    e.io.writes.clear();
+    if run(e.baco_exit(false)) != Err(Error::Invalid) || !e.io.writes.is_empty() {
+        return TestResult::Fail("ExitBaco without the scratch base");
+    }
+    // Audio function enabled during runtime PM: ArmD3(BACO), and after D0
+    // ArmD3(ULPS); smu_baco->state is untouched and no scratch is written.
+    let (mut e, _pool) = baco_engine();
+    run(e.baco_enter(true)).unwrap();
+    run(e.baco_exit(true)).unwrap();
+    if commands(&e.io.writes) != [(ARM_D3, BACO_SEQ_BACO), (ARM_D3, BACO_SEQ_ULPS)]
+        || e.io.writes.iter().any(|w| w.0 >= 0x2_0000)
+        || e.state != State::BacoExited
+        || e.baco != BacoState::Exit
+    {
+        return TestResult::Fail("ArmD3 path");
+    }
+    // A rejected EnterBaco leaves the owner powered and reusable.
+    let (mut e, _pool) = baco_engine();
+    e.io.reject = Some((ENTER_BACO, 0xff));
+    if run(e.baco_enter(false)) != Err(Error::Rejected(0xff))
+        || e.state != State::PowerReady
+        || e.baco != BacoState::Exit
+    {
+        return TestResult::Fail("rejected EnterBaco");
+    }
+    TestResult::Pass
+}
+kernel_test_in!("drivers/gpu/smu-navi22", smu_navi22_baco_follows_smu_v11_0);
+
+/// `smu_smc_hw_cleanup` before runtime BACO on navy_flounder (MP1 11.0.11):
+/// thermal alert off (`smu_v11_0_set_irq_state(DISABLE)`), then every
+/// feature but BACO off; sienna_cichlid (11.0.7) leaves the features to
+/// PMFW.
+fn smu_navi22_baco_suspend_follows_smu_smc_hw_cleanup() -> TestResult {
+    let (mut e, _pool) = baco_engine();
+    e.io.thm[THM_INT_CTRL as usize] = 0x1234;
+    e.io.mp1_sw[1] = 0;
+    let not_baco = !FEATURE_BACO;
+    if run(e.suspend_for_baco()).is_err()
+        || e.io.thm[THM_INT_CTRL as usize] != 0x1234 | INT_CTRL_INTH_MASK | INT_CTRL_INTL_MASK
+        || e.io.thm[THM_INT_ENA as usize] != 0
+        || e.io.mp1_sw[1] != SW_INT_CTRL_MASK
+        || commands(&e.io.writes)
+            != [
+                (RUNNING_LOW, 0),
+                (RUNNING_HIGH, 0),
+                (DISABLE_FEATURES_LOW, not_baco as u32),
+                (DISABLE_FEATURES_HIGH, (not_baco >> 32) as u32),
+            ]
+        || e.io.running & !e.io.sticky != FEATURE_BACO & !e.io.sticky
+        || e.state != State::PowerReady
+    {
+        return TestResult::Fail("hw cleanup keeping BACO");
+    }
+    // BACO no longer running: DisableAllSmuFeatures.
+    let (mut e, _pool) = baco_engine();
+    e.io.running &= !FEATURE_BACO;
+    run(e.suspend_for_baco()).unwrap();
+    if commands(&e.io.writes)
+        != [
+            (RUNNING_LOW, 0),
+            (RUNNING_HIGH, 0),
+            (DISABLE_ALL_FEATURES, 0),
+        ]
+    {
+        return TestResult::Fail("hw cleanup without BACO");
+    }
+    // sienna_cichlid: PMFW disables the features on BACO entry.
+    let (mut e, _pool) = baco_engine();
+    e.profile = &crate::amdgpu_rdna2::NAVI21;
+    run(e.suspend_for_baco()).unwrap();
+    if !commands(&e.io.writes).is_empty() {
+        return TestResult::Fail("sienna_cichlid features left to PMFW");
+    }
+    // No thermal controller: no THM or MP1 interrupt writes.
+    let (mut e, _pool) = baco_engine();
+    e.limits.as_mut().unwrap().thermal_controller = 0;
+    run(e.suspend_for_baco()).unwrap();
+    if e.io
+        .writes
+        .iter()
+        .any(|w| w.0 >= 0x1_0000 || w.0 == MP1_SW_INT_CTRL)
+    {
+        return TestResult::Fail("thermal alert touched without a controller");
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "drivers/gpu/smu-navi22",
+    smu_navi22_baco_suspend_follows_smu_smc_hw_cleanup
 );
 
 fn smu_navi22_power_setup_faults_never_replay_or_release() -> TestResult {
@@ -1095,16 +1435,7 @@ fn smu_navi22_display_policy_requires_retained_protected_power() -> TestResult {
             .chunks_exact(3)
             .map(|w| (w[2].1, w[1].1))
             .collect();
-    if commands
-        != [
-            (5, (allowed >> 32) as u32),
-            (4, allowed as u32),
-            (6, 0),
-            (12, 0),
-            (13, 0),
-        ]
-        || e.state != State::DisplayPowerReady
-    {
+    if commands != [(12, 0), (13, 0)] || e.state != State::DisplayPowerReady {
         return TestResult::Fail("display power transition protocol");
     }
     let n = e.io.writes.len();
@@ -1127,11 +1458,11 @@ fn smu_navi22_display_policy_failure_and_cancellation_are_terminal() -> TestResu
         run(e.configure_power()).unwrap();
         e.io.running = e.power_policy.unwrap().display_allowed().unwrap();
         match fault {
-            0 => e.io.reject = Some((ENABLE_FEATURES, 0xfd)),
+            0 => e.io.reject = Some((RUNNING_LOW, 0xfd)),
             1 => e.io.running &= !(1 << 8),
             2 => e.io.running |= 1 << 17,
-            3 => e.io.revoke_on = Some((ALLOWED_LOW, e.authority)),
-            _ => e.io.stall = Some(ENABLE_FEATURES),
+            3 => e.io.revoke_on = Some((RUNNING_LOW, e.authority)),
+            _ => e.io.stall = Some(RUNNING_HIGH),
         }
         if fault == 4 {
             let mut f = core::pin::pin!(e.enable_display_power());
@@ -1248,6 +1579,34 @@ fn rdna2_vcn_runtime_power_obeys_running_features_and_cancellation() -> TestResu
 kernel_test_in!(
     "drivers/gpu/smu-navi22",
     rdna2_vcn_runtime_power_obeys_running_features_and_cancellation
+);
+
+/// `sienna_cichlid_dpm_set_jpeg_enable`: PowerUpJpeg (0x2c) or PowerDownJpeg
+/// (0x2d) with argument 0, only while MM_DPM_PG runs.
+fn rdna2_jpeg_runtime_power_obeys_running_features() -> TestResult {
+    let (mut e, _pool) = powered_engine(0x413f00);
+    e.io.running &= !MM_DPM_PG;
+    e.io.writes.clear();
+    if run(e.set_jpeg_power(false)) != Ok(false)
+        || commands(&e.io.writes) != [(RUNNING_LOW, 0), (RUNNING_HIGH, 0)]
+    {
+        return TestResult::Fail("JPEG power sent without MM_DPM_PG");
+    }
+    e.io.running |= MM_DPM_PG;
+    for (on, id) in [(false, 0x2d), (true, 0x2c)] {
+        e.io.writes.clear();
+        if run(e.set_jpeg_power(on)) != Ok(true)
+            || commands(&e.io.writes) != [(RUNNING_LOW, 0), (RUNNING_HIGH, 0), (id, 0)]
+            || e.state != State::PowerReady
+        {
+            return TestResult::Fail("PowerUpJpeg/PowerDownJpeg");
+        }
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "drivers/gpu/smu-navi22",
+    rdna2_jpeg_runtime_power_obeys_running_features
 );
 
 /// `smu_switch_power_profile` / `smu_bump_power_profile_mode` on SMU
@@ -2143,7 +2502,8 @@ kernel_test_in!(
 
 /// Opt-in gating bits: `smu_cmn_feature_update_enable_state` (Low then
 /// High) after the allowed mask, running set read back; GFXOFF messages only
-/// after FEATURE_GFXOFF; nothing outside GATING_FEATURES.
+/// once FEATURE_GFXOFF is allowed (here: no hw_init opt-in, so after the
+/// late enable); nothing outside GATING_FEATURES.
 fn smu_navi22_gating_features_follow_smu_cmn() -> TestResult {
     use crate::amdgpu_navi22_power_policy::{SMU_DEEP_SLEEP, SMU_GFXOFF, SMU_HUB_PG};
     let (mut e, _pool) = powered_engine(0x413f00);

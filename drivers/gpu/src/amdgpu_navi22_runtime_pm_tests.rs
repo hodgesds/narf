@@ -3,11 +3,11 @@
 // Linux kernel credits: see LICENSES.md.
 
 //! Navi22 runtime-PM policy over the generic core with a fake clock: mode
-//! selection (amdgpu_device_detect_runtime_pm_mode), autosuspend timing,
-//! resume on ioctl, the display/console refusals and failures during each
-//! transition. Card and PCI function are models. There is no audio gate:
-//! GFXOFF is GC-scoped and the HDMI/DP audio function is not in the GC
-//! power domain.
+//! selection (amdgpu_device_detect_runtime_pm_mode over
+//! amdgpu_device_supports_baco), autosuspend timing, resume on ioctl, the
+//! display/console refusals, the HDMI audio function's BACO path
+//! (sienna_cichlid_baco_enter) and failures during each transition. Card
+//! and PCI function are models.
 
 use super::*;
 use alloc::string::String;
@@ -46,6 +46,7 @@ struct Card {
     resume: AtomicU8,
     native: AtomicBool,
     scan: IrqSafeSpinLock<Option<bool>>,
+    audio: IrqSafeSpinLock<Audio>,
 }
 struct Model(Arc<Card>);
 impl Backend for Model {
@@ -57,8 +58,18 @@ impl Backend for Model {
         let scan = *self.0.scan.lock();
         Box::pin(async move { scan })
     }
-    fn suspend(&self) -> BoxFuture<'_, Result<(), crate::amdgpu_navi22_boot::Error>> {
-        push(&self.0.log, "card:suspend gfxoff");
+    fn audio(&self) -> Audio {
+        *self.0.audio.lock()
+    }
+    fn suspend(&self, armd3: bool) -> BoxFuture<'_, Result<(), crate::amdgpu_navi22_boot::Error>> {
+        push(
+            &self.0.log,
+            if armd3 {
+                "card:suspend armd3"
+            } else {
+                "card:suspend baco"
+            },
+        );
         let r = result(&self.0.suspend);
         Box::pin(async move { r })
     }
@@ -130,6 +141,8 @@ fn fixture(runpm: i32, mode: Mode, console_on_gpu: bool) -> Fixture {
         resume: AtomicU8::new(OK),
         native: AtomicBool::new(true),
         scan: IrqSafeSpinLock::new(None),
+        // The RX 6750 XT's HDMI audio function with no driver bound.
+        audio: IrqSafeSpinLock::new(Audio::Unbound),
     });
     let function = Arc::new(Function {
         log: log.clone(),
@@ -168,29 +181,34 @@ fn navi22_runpm_mode_selection_matches_linux() -> TestResult {
         f(&mut p);
         p
     };
-    for (runpm, gfxoff, platform, want) in [
-        (-1, false, none, Mode::None),
-        (-1, true, none, Mode::GfxOff),
-        (-2, true, none, Mode::GfxOff),
-        (0, true, none, Mode::None),
-        (1, true, none, Mode::GfxOff),
-        (1, false, none, Mode::None),
-        (2, true, none, Mode::GfxOff),
-        (2, false, none, Mode::None),
-        (3, true, none, Mode::None),
-        (-3, true, none, Mode::None),
-        (-1, true, with(|p| p.external = true), Mode::None),
-        (2, true, with(|p| p.external = true), Mode::None),
-        (-1, true, with(|p| p.passthrough = true), Mode::None),
-        (1, true, with(|p| p.passthrough = true), Mode::GfxOff),
+    let baco = BACO_SUPPORT;
+    for (runpm, support, platform, want) in [
+        (-1, 0, none, Mode::None),
+        (-1, baco, none, Mode::Baco),
+        (-2, baco, none, Mode::Baco),
+        (0, baco, none, Mode::None),
+        (1, baco, none, Mode::Baco),
+        (1, 0, none, Mode::None),
+        // BAMACO requested: sienna_cichlid has no MACO, BACO instead.
+        (2, baco, none, Mode::Baco),
+        (2, 0, none, Mode::None),
+        (3, baco, none, Mode::None),
+        (-3, baco, none, Mode::None),
+        (-1, baco, with(|p| p.external = true), Mode::None),
+        (2, baco, with(|p| p.external = true), Mode::None),
+        (-1, baco, with(|p| p.passthrough = true), Mode::None),
+        (1, baco, with(|p| p.passthrough = true), Mode::Baco),
     ] {
-        if detect_mode(runpm, gfxoff, platform) != want {
+        if detect_mode(runpm, support, platform) != want {
             return TestResult::Fail("amdgpu_device_detect_runtime_pm_mode table");
         }
     }
-    if describe(-1, true, Mode::GfxOff, none) != "Using GFXOFF for runtime pm"
-        || describe(1, true, Mode::GfxOff, none) != "Forcing GFXOFF for runtime pm"
-        || describe(0, true, Mode::None, none) != "runtime pm is manually disabled"
+    if describe(-1, Mode::Baco, none) != "Using BACO for runtime pm"
+        || describe(1, Mode::Baco, none) != "Forcing BACO for runtime pm"
+        || describe(2, Mode::Baco, none)
+            != "Requested mode BAMACO not available,fallback to use BACO"
+        || describe(0, Mode::None, none) != "runtime pm is manually disabled"
+        || describe(-1, Mode::None, none) != "Runtime PM not available"
     {
         return TestResult::Fail("runtime PM dev_info text");
     }
@@ -209,21 +227,21 @@ kernel_test_in!(
 );
 
 fn navi22_runtime_autosuspend_and_resume_on_ioctl() -> TestResult {
-    let f = fixture(-1, Mode::GfxOff, false);
+    let f = fixture(-1, Mode::Baco, false);
     f.advance(AUTOSUSPEND_MS as u64 - 1);
     if f.device.status() != RpmStatus::Active || !taken(&f.log).is_empty() {
         return TestResult::Fail("suspended before the 5 s autosuspend delay");
     }
     f.advance(1);
     if f.device.status() != RpmStatus::Suspended
-        || taken(&f.log) != ["card:suspend gfxoff", "pci:save", "pci:D3hot"]
+        || taken(&f.log) != ["card:suspend baco", "pci:save", "pci:D3hot"]
     {
-        return TestResult::Fail("autosuspend: GFXOFF entry, then PCI save and D3hot");
+        return TestResult::Fail("autosuspend: BACO entry, then PCI save and D3hot");
     }
     // An ioctl: amdgpu_drm_ioctl's get_sync resumes; the guard keeps it up.
     let (guard, resumed) = run(narf_power::runtime_pm::active_auto(&f.device));
     if resumed != Ok(RpmOk::Done) || taken(&f.log) != ["pci:D0", "pci:restore", "card:resume"] {
-        return TestResult::Fail("resume on ioctl: D0, config restore, then GFXOFF exit");
+        return TestResult::Fail("resume on ioctl: D0, config restore, then BACO exit");
     }
     f.advance(60_000);
     if f.device.status() != RpmStatus::Active {
@@ -249,7 +267,7 @@ kernel_test_in!(
 
 fn navi22_runtime_refuses_lit_displays_connectors_and_console() -> TestResult {
     // A lit CRTC holds a reference (amdgpu_dm's commit tail): never idle.
-    let f = fixture(-1, Mode::GfxOff, false);
+    let f = fixture(-1, Mode::Baco, false);
     apply_refs(&f.device, displays_changed(0b10, true));
     f.advance(60_000);
     if f.device.status() != RpmStatus::Active || run(f.ops.runtime_idle()) != Err(RpmError::Busy) {
@@ -269,14 +287,14 @@ fn navi22_runtime_refuses_lit_displays_connectors_and_console() -> TestResult {
     if f.device.status() != RpmStatus::Suspended {
         return TestResult::Fail("no suspend once the display was unplugged");
     }
-    let f = fixture(-2, Mode::GfxOff, false);
+    let f = fixture(-2, Mode::Baco, false);
     apply_refs(&f.device, displays_changed(0, true));
     f.advance(AUTOSUSPEND_MS as u64);
     if f.device.status() != RpmStatus::Suspended {
         return TestResult::Fail("runpm=-2 must suspend with displays connected but off");
     }
     // Without a native display stack, suspend scans the board sinks.
-    let f = fixture(-1, Mode::GfxOff, false);
+    let f = fixture(-1, Mode::Baco, false);
     f.card.native.store(false, Ordering::Release);
     *f.card.scan.lock() = Some(true);
     f.advance(AUTOSUSPEND_MS as u64);
@@ -299,7 +317,7 @@ fn navi22_runtime_refuses_lit_displays_connectors_and_console() -> TestResult {
         return TestResult::Fail("no sink found but no suspend");
     }
     // A kernel console in this GPU's VRAM holds it for good (fbcon).
-    let f = fixture(-1, Mode::GfxOff, true);
+    let f = fixture(-1, Mode::Baco, true);
     f.advance(3_600_000);
     if f.device.status() != RpmStatus::Active || f.device.state().usage_count != 1 {
         return TestResult::Fail("console on the GPU did not hold it active");
@@ -311,9 +329,50 @@ kernel_test_in!(
     navi22_runtime_refuses_lit_displays_connectors_and_console
 );
 
+/// `sienna_cichlid_baco_enter` under runtime PM: ArmD3 when
+/// `smu_cmn_is_audio_func_enabled` (a bound audio driver, or no audio
+/// function), EnterBaco otherwise; a bound audio function still in D0
+/// refuses, since PMFW would wait for its D3 forever.
+fn navi22_runtime_baco_path_follows_the_audio_function() -> TestResult {
+    if armd3(Audio::Unbound)
+        || !armd3(Audio::Absent)
+        || !armd3(Audio::Bound { d3: true })
+        || !armd3(Audio::Bound { d3: false })
+    {
+        return TestResult::Fail("smu_cmn_is_audio_func_enabled");
+    }
+    for (audio, want) in [
+        (Audio::Absent, "card:suspend armd3"),
+        (Audio::Bound { d3: true }, "card:suspend armd3"),
+        (Audio::Unbound, "card:suspend baco"),
+    ] {
+        let f = fixture(-1, Mode::Baco, false);
+        *f.card.audio.lock() = audio;
+        f.advance(AUTOSUSPEND_MS as u64);
+        if f.device.status() != RpmStatus::Suspended
+            || taken(&f.log).first().map(String::as_str) != Some(want)
+        {
+            return TestResult::Fail("BACO path for the audio function");
+        }
+    }
+    let f = fixture(-1, Mode::Baco, false);
+    *f.card.audio.lock() = Audio::Bound { d3: false };
+    f.advance(AUTOSUSPEND_MS as u64);
+    if f.device.status() != RpmStatus::Active
+        || taken(&f.log).iter().any(|e| e.starts_with("card:suspend"))
+    {
+        return TestResult::Fail("suspended with the audio function in D0");
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "drivers/gpu/navi22-runtime-pm",
+    navi22_runtime_baco_path_follows_the_audio_function
+);
+
 fn navi22_runtime_failure_during_each_transition() -> TestResult {
     // Suspend refused (ring drain timeout): transient, running.
-    let f = fixture(-1, Mode::GfxOff, false);
+    let f = fixture(-1, Mode::Baco, false);
     f.card.suspend.store(BUSY, Ordering::Release);
     f.advance(AUTOSUSPEND_MS as u64);
     if f.device.status() != RpmStatus::Active
@@ -330,8 +389,8 @@ fn navi22_runtime_failure_during_each_transition() -> TestResult {
     if f.device.status() != RpmStatus::Suspended {
         return TestResult::Fail("suspend not retried after an access");
     }
-    // A hard suspend failure (GFXOFF entry refused, card restarted) is sticky.
-    let f = fixture(-1, Mode::GfxOff, false);
+    // A hard suspend failure (BACO entry refused, card rebuilt) is sticky.
+    let f = fixture(-1, Mode::Baco, false);
     f.card.suspend.store(FAIL, Ordering::Release);
     f.advance(AUTOSUSPEND_MS as u64);
     let (guard, r) = run(narf_power::runtime_pm::active_auto(&f.device));
@@ -341,7 +400,7 @@ fn navi22_runtime_failure_during_each_transition() -> TestResult {
     }
     drop(guard);
     // A failed resume (owner rebuild) loses the device.
-    let f = fixture(-1, Mode::GfxOff, false);
+    let f = fixture(-1, Mode::Baco, false);
     f.advance(AUTOSUSPEND_MS as u64);
     f.card.resume.store(FAIL, Ordering::Release);
     let (guard, r) = run(narf_power::runtime_pm::active_auto(&f.device));
@@ -355,7 +414,7 @@ fn navi22_runtime_failure_during_each_transition() -> TestResult {
         return TestResult::Fail("lost device resumed again");
     }
     // A function that vanished in D3 never reaches the card resume.
-    let f = fixture(-1, Mode::GfxOff, false);
+    let f = fixture(-1, Mode::Baco, false);
     f.function.vanish.store(true, Ordering::Release);
     f.advance(AUTOSUSPEND_MS as u64);
     let _ = taken(&f.log);

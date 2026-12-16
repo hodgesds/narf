@@ -453,8 +453,9 @@ fn candidate(
 ) -> Result<(StreamPlan, dml30::Stream), Error> {
     if r.connector.signal == Signal::Hdmi {
         let limits = extra.hdmi.unwrap_or(hdmi::Limits::DEFAULT);
+        let top = dml30::States::single(*soc);
         let (timing, stream, _) =
-            select_hdmi_with(&r.sink, soc, vco_khz, r.want, limits, r.hdmi_settings)?;
+            select_hdmi_with(&r.sink, &top, vco_khz, r.want, limits, r.hdmi_settings)?;
         if stream.avi.is_none() {
             return Err(Error::NoSink);
         }
@@ -523,16 +524,17 @@ fn candidate(
 /// whole context): each stream's candidate, the MST streams' slots
 /// together within one link, then one DML30 plan for all of them.
 ///
-/// `states` are the bounding-box states ascending ([`dml30::Soc::states`]);
-/// each stream is chosen at the top one, the joint plan is the lowest state
-/// that supports them all, which is also returned.
+/// `states` is the bounding box ([`dml30::States`]); each stream is chosen
+/// at its top state, the joint plan is the lowest state the voltage-level
+/// search accepts for them all ([`dml30::plan_joint_lowest`]), whose index
+/// is also returned.
 pub fn admit(
     requests: &[Request],
     extras: &[DpExtra],
-    states: &[dml30::Soc],
+    states: &dml30::States,
     vco_khz: u32,
-) -> Result<(Vec<StreamPlan>, JointPlan, dml30::Soc), Error> {
-    let soc = states.last().ok_or(Error::Invalid)?;
+) -> Result<(Vec<StreamPlan>, JointPlan, usize), Error> {
+    let soc = &states.top();
     if requests.is_empty() || requests.len() > usize::from(PIPES) || extras.len() != requests.len()
     {
         return Err(Error::Invalid);
@@ -570,7 +572,7 @@ pub fn admit(
         }
     }
     let (state, joint) = dml30::plan_joint_lowest(&streams, states).map_err(Error::Mode)?;
-    Ok((plans, joint, states[state]))
+    Ok((plans, joint, state))
 }
 
 // ── The multi-stream owner ─────────────────────────────────────────────
@@ -1023,10 +1025,12 @@ impl Group {
             .hubbub
             .dchub_refclk_khz(board.crystal_khz)
             .map_err(Error::Hubbub)?;
-        let soc =
+        let states =
             dml30::Soc::from_board(&levels, board.channels, board.channel_width_bytes, refclk)
                 .and_then(|soc| soc.for_gpu(&self.gpu))
+                .and_then(|soc| dml30::States::for_board(soc, &levels))
                 .map_err(Error::Mode)?;
+        let soc = states.top();
 
         // Every stream's pipeline on its provisional route: the pipe, the
         // frontend and the kind of clock source are what the final lease
@@ -1088,8 +1092,7 @@ impl Group {
             link.start(&mut mst::NativeAux(&mut port), &caps).await?;
             self.mst = Some(link);
         }
-        let states = soc.states(levels.range(crate::amdgpu_dcn30_clk::Clock::Memory).mhz());
-        let (plans, joint, soc) = admit(&self.requests, &extras, &states, levels.vco_khz)?;
+        let (plans, joint, _) = admit(&self.requests, &extras, &states, levels.vco_khz)?;
         self.at(Phase::Admitted);
 
         // The pool from empty: every stream's lease.
@@ -1138,6 +1141,7 @@ impl Group {
         for (k, member) in self.members.iter_mut().enumerate() {
             member.admitted = Some(Admitted {
                 soc,
+                states,
                 refclk_khz: refclk,
                 vco_khz: levels.vco_khz,
                 plan: single_plan(&joint, k)?,
@@ -1190,14 +1194,10 @@ impl Group {
             ATOM_S6_ACC_MODE,
         )?;
         let clocks = levels
-            .plan(
-                joint.clocks.dispclk_khz,
-                joint.clocks.dppclk_khz,
-                joint.clocks.dcfclk_khz,
-            )
+            .plan(joint.clocks.dispclk_khz, joint.clocks.dppclk_khz)
             .map_err(Error::Block)?;
         lead.clocks
-            .prepare_displays(clocks, self.requests.len() as u8)
+            .prepare_displays(clocks, joint.dc_clocks(), self.requests.len() as u8)
             .await
             .map_err(Error::Block)?;
         lead.at(Step::Watermarks);
@@ -1823,6 +1823,7 @@ fn single_plan(joint: &JointPlan, k: usize) -> Result<dml30::Plan, Error> {
         registers: pipe.registers,
         hubbub: joint.hubbub,
         dram_clock_change: joint.dram_clock_change,
+        dramclk_khz: joint.dramclk_khz,
         urgent_bandwidth_thousandths: joint.urgent_bandwidth_thousandths,
         cursor: pipe.cursor,
     })

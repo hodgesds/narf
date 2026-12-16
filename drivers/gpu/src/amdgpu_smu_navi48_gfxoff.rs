@@ -6,36 +6,27 @@
 use super::*;
 const FEATURE: u64 = 1 << 18; // FEATURE_GFXOFF_BIT
 impl<I: Io> Engine<I> {
+    /// Start the GFXOFF controller's PMFW side. FEATURE_GFXOFF already runs
+    /// from hw_init (`smu_v14_0_2_init_allowed_features` allows it and
+    /// EnableAllSmuFeatures starts it for a board that selects it); this
+    /// checks it still does, with every protection, and sends DisallowGfxOff
+    /// so PMFW matches the controller's starting request count of one
+    /// (`adev->gfx.gfx_off_req_count`, which Linux assumes without a
+    /// message).
     pub(super) async fn configure_gfxoff(&mut self) -> Result<bool, Error> {
         if self.features & FEATURE == 0 {
             self.access(|_| ())?;
             return Ok(false);
         }
-        let previous = self.power.ok_or(Error::Invalid)?;
+        self.power.ok_or(Error::Invalid)?;
         let resume = self.begin_runtime()?;
         let result = async {
             self.access(|io| io.check_policy())??;
             let running = self.running().await?;
-            if !self.protected(running) {
+            if running & FEATURE == 0 || !self.protected(running) {
                 return Err(Error::Features(running));
             }
-            let allowed = previous.allowed | FEATURE;
-            self.command(5, (allowed >> 32) as u32).await?;
-            self.command(4, allowed as u32).await?;
-            self.command(8, FEATURE as u32).await?; // EnableSmuFeaturesLow
-            self.command(9, 0).await?;
-            let enabled = self.running().await?;
-            if enabled & (previous.enabled | FEATURE) != previous.enabled | FEATURE
-                || !self.protected(enabled)
-            {
-                return Err(Error::Features(enabled));
-            }
             self.command(0x29, 0).await?; // PPSMC_MSG_DisallowGfxOff
-            self.power = Some(PowerStatus {
-                allowed,
-                enabled,
-                ..previous
-            });
             Ok(true)
         }
         .await;

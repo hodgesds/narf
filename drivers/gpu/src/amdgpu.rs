@@ -3230,17 +3230,20 @@ impl AmdGpu {
         if !self.is_apu() {
             return None;
         }
-        // The window follows the discovered MP1 version: 13.0.4/13.0.11 on
-        // window 1, the generic `psp_v13_0` family on window 0. Renoir /
-        // Cezanne's SMU12 C2PMSG66/82/90 also use window 0, per
-        // mp_12_0_0_offset.h. A window-1 fallback there would prevent both
-        // telemetry and the display's DPMCLOCKS inventory from answering.
+        // The window follows the discovered MP1 version: only 13.0.4 uses
+        // window 1 (`smu_v13_0_4_init_msg_ctl`, mp_13_0_4_offset.h). The
+        // generic `smu_v13_0_init_msg_ctl` (13.0.1/2/3 and 13.0.11, which
+        // `smu_v13_0_4_set_ppt_funcs` gives the generic control) and
+        // `smu_v14_0_0_init_msg_ctl` (14.0.0) address C2PMSG_66/82/90 in
+        // window 0. Renoir / Cezanne's SMU12 C2PMSG66/82/90 also use window
+        // 0, per mp_12_0_0_offset.h. A window-1 fallback there would prevent
+        // both telemetry and the display's DPMCLOCKS inventory from answering.
         let window =
             match amdgpu_discovery::find_ip(&self.ip_blocks, amdgpu_discovery::HW_ID_MP1, 0)
                 .map(|b| (b.major, b.minor, b.revision))
             {
                 Some((12, 0, 0)) | Some((12, 0, 1)) | Some((13, 0, 1)) | Some((13, 0, 2))
-                | Some((13, 0, 3)) | Some((13, 0, 5)) => 0,
+                | Some((13, 0, 3)) | Some((13, 0, 5)) | Some((13, 0, 11)) | Some((14, 0, 0)) => 0,
                 _ => 1,
             };
         self.ip_block_base_idx(amdgpu_discovery::HW_ID_MP1, 0, window)
@@ -3774,6 +3777,69 @@ pub(crate) fn pci_device() -> Option<BusDevice> {
 }
 pub(crate) fn pci_authority() -> Option<Cap<BusDeviceCap, Write>> {
     *PCI_AUTHORITY.lock()
+}
+
+/// Linux `amdgpu.aspm` (`amdgpu_aspm`, int, default -1): -1 decides from
+/// the platform, 0 disables, 1 enables, and any other value disables.
+pub(crate) fn parse_aspm(value: Option<&str>) -> i32 {
+    value
+        .and_then(|v| v.trim().parse::<i32>().ok())
+        .unwrap_or(-1)
+}
+
+/// `amdgpu_device_should_use_aspm`'s decision: `amdgpu.aspm` first (1 on,
+/// -1 continue, anything else off), then never on an APU or a quirked host,
+/// otherwise `link` (`pcie_aspm_enabled`, read only when needed).
+pub(crate) fn use_aspm(aspm: i32, apu: bool, quirk: bool, link: impl FnOnce() -> bool) -> bool {
+    match aspm {
+        -1 => !apu && !quirk && link(),
+        1 => true,
+        _ => false,
+    }
+}
+
+/// Linux `amdgpu_device_should_use_aspm`: `amdgpu.aspm`, then never on an
+/// APU or a host `amdgpu_device_aspm_support_quirk` names, otherwise whether
+/// ASPM runs on the GPU's own link (`pcie_aspm_enabled`). It decides
+/// `nv_program_aspm` and the DS_LCLK bit of the SMU init mask.
+pub(crate) fn should_use_aspm(apu: bool) -> bool {
+    let aspm = parse_aspm(narf_boot::args().value("amdgpu.aspm"));
+    use_aspm(aspm, apu, aspm == -1 && aspm_support_quirk(), || {
+        let (Some(device), Some(cap)) = (pci_device(), pci_authority()) else {
+            return false;
+        };
+        narf_bus::pci::device_power::DevicePower::new(cap, device)
+            .aspm_enabled()
+            .unwrap_or(false)
+    })
+}
+
+/// `amdgpu_device_aspm_support_quirk` for a discrete GPU: ASPM caused hangs
+/// with these Intel hosts. Linux compares `x86_model` only, against the
+/// model of INTEL_TIGERLAKE_L (0x8c), INTEL_TIGERLAKE (0x8d),
+/// INTEL_ALDERLAKE (0x97), INTEL_ALDERLAKE_L (0x9a), INTEL_RAPTORLAKE (0xb7),
+/// INTEL_RAPTORLAKE_P (0xba) and INTEL_RAPTORLAKE_S (0xbf).
+pub(crate) const fn aspm_quirk_host(intel: bool, model: u16) -> bool {
+    intel && matches!(model, 0x8c | 0x8d | 0x97 | 0x9a | 0xb7 | 0xba | 0xbf)
+}
+
+fn aspm_support_quirk() -> bool {
+    let (intel, model) = host_cpu();
+    aspm_quirk_host(intel, model)
+}
+/// Whether the host CPU is Intel, and its model.
+#[cfg(target_arch = "x86_64")]
+fn host_cpu() -> (bool, u16) {
+    use narf_arch::x86_64::microcode::{vendor, FamilyModelStepping, Vendor};
+    (
+        vendor() == Vendor::Intel,
+        FamilyModelStepping::current().model,
+    )
+}
+/// The quirk is `CONFIG_X86` only: no other host matches it.
+#[cfg(not(target_arch = "x86_64"))]
+fn host_cpu() -> (bool, u16) {
+    (false, 0)
 }
 
 pub fn probe(device: BusDevice, cap: Cap<BusDeviceCap, Write>) -> Result<(), narf_bus::ProbeError> {

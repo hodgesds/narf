@@ -3708,10 +3708,13 @@ Memory/fabric DPM already had DML admission and P-state convergence; its
 runtime path now requires acknowledged watermark ranges and a strict replay
 of clock constraints before relaxation. Refused or incomplete runtime floors
 cannot be published as applied. Newer per-die PMFW uses active/idle UCLK/FCLK
-pairs; older PMFW retains a checked FCLK maximum until the last display leaves.
-Board-supported GFX_ULV follows native GC proofs, and DS_DCFCLK follows the
-acknowledged DML deep-sleep floor. Independent `amdgpu.rdna4_gfx_ulv=0` and
-`amdgpu.rdna4_dcf_sleep=0` switches skip those features. Software models cover
+pairs; older PMFW, as in Linux, gets no FCLK floor. SMU hw_init now starts
+every board-selected feature as Linux does (deep sleep headless included,
+GFX_ULV, DS_DCFCLK, GFXOFF, link DPM after PCIe level overrides, DF C-states,
+which reset and suspend disallow first); only media DPM waits for its owner,
+and the `amdgpu.rdna4_gfx_ulv` / `amdgpu.rdna4_dcf_sleep` switches are gone.
+GC12 graphics clock gating follows late init and is released before reset or
+suspend; `pp_dpm_sclk` caps its top level at GameClockAc. Software models cover
 factory masks, compute/display/media interactions, reset selection replay,
 per-die thresholds, partial failures and cancellation; physical acceptance
 remains pending on both dies.

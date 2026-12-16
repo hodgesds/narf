@@ -251,6 +251,64 @@ pub(crate) fn publish_under_device(
     }
 }
 
+/// The device-directory half of one card's hwmon node. Linux registers one
+/// hwmon device under the PCI device (`hwmon_device_register_with_groups(
+/// adev->dev, ...)`), so `device/hwmon/hwmon<N>` exists whenever
+/// `/sys/class/hwmon/hwmon<N>` does. Here the class node (the SMU owner's
+/// start) and the PCI directory (the DRM sysfs projection) come from
+/// independent initcalls, in either order: each records its half, and
+/// whichever arrives second publishes the device node, once.
+pub(crate) struct DeviceNode(narf_lib::sync::IrqSafeSpinLock<DeviceNodeState>);
+struct DeviceNodeState {
+    class: Option<u32>,
+    dir: Option<alloc::sync::Arc<narf_filesystem::sysfs::Kobject>>,
+    published: bool,
+}
+impl DeviceNode {
+    pub(crate) const fn new() -> Self {
+        Self(narf_lib::sync::IrqSafeSpinLock::new(DeviceNodeState {
+            class: None,
+            dir: None,
+            published: false,
+        }))
+    }
+    /// The class node `hwmon<index>` exists.
+    pub(crate) fn class_node(
+        &self,
+        index: u32,
+        publish: impl FnOnce(&alloc::sync::Arc<narf_filesystem::sysfs::Kobject>, u32),
+    ) {
+        if let Some((dir, index)) = self.complete(|s| s.class = Some(index)) {
+            publish(&dir, index);
+        }
+    }
+    /// The card's PCI device directory exists.
+    pub(crate) fn device_dir(
+        &self,
+        dir: &alloc::sync::Arc<narf_filesystem::sysfs::Kobject>,
+        publish: impl FnOnce(&alloc::sync::Arc<narf_filesystem::sysfs::Kobject>, u32),
+    ) {
+        if let Some((dir, index)) = self.complete(|s| s.dir = Some(dir.clone())) {
+            publish(&dir, index);
+        }
+    }
+    /// Record one half; the pair to publish under, once both are known.
+    /// Publishing runs outside the lock (it allocates sysfs nodes).
+    fn complete(
+        &self,
+        record: impl FnOnce(&mut DeviceNodeState),
+    ) -> Option<(alloc::sync::Arc<narf_filesystem::sysfs::Kobject>, u32)> {
+        let mut state = self.0.lock();
+        record(&mut state);
+        if state.published {
+            return None;
+        }
+        let pair = (state.dir.clone()?, state.class?);
+        state.published = true;
+        Some(pair)
+    }
+}
+
 /// `kstrtou32(buf, 10)` as sysfs stores parse it: decimal, optional
 /// trailing newline.
 pub(crate) fn parse_u32(bytes: &[u8]) -> Option<u32> {
@@ -260,4 +318,44 @@ pub(crate) fn parse_u32(bytes: &[u8]) -> Option<u32> {
         return None;
     }
     text.parse().ok()
+}
+
+#[cfg(feature = "kernel-test")]
+mod tests {
+    use super::*;
+    use narf_kernel_test::{kernel_test_in, TestResult};
+
+    /// The class node and the PCI directory arrive in either order (the
+    /// DRM sysfs projection runs before the discrete SMU owner starts on
+    /// the RX 6750 XT and RX 7900): the device node is published exactly
+    /// once, under that directory with the class index. Before this, the
+    /// directory-first order never published it.
+    fn amdgpu_hwmon_device_node_publishes_in_either_order() -> TestResult {
+        let root = narf_filesystem::sysfs::Kobject::new_root("hwmon-device-node");
+        let dir = narf_filesystem::sysfs::get_or_create_child(&root, "0000:03:00.0");
+        for directory_first in [true, false] {
+            let node = DeviceNode::new();
+            let mut published = Vec::new();
+            let mut record = |d: &alloc::sync::Arc<narf_filesystem::sysfs::Kobject>, index: u32| {
+                published.push((alloc::sync::Arc::ptr_eq(d, &dir), index))
+            };
+            if directory_first {
+                node.device_dir(&dir, &mut record);
+                node.class_node(7, &mut record);
+            } else {
+                node.class_node(7, &mut record);
+                node.device_dir(&dir, &mut record);
+            }
+            // A re-populate of the directory publishes nothing more.
+            node.device_dir(&dir, &mut record);
+            if published != [(true, 7)] {
+                return TestResult::Fail("device hwmon node not published exactly once");
+            }
+        }
+        TestResult::Pass
+    }
+    kernel_test_in!(
+        "drivers/gpu/amdgpu/hwmon",
+        amdgpu_hwmon_device_node_publishes_in_either_order
+    );
 }

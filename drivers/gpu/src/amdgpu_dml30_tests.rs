@@ -114,7 +114,7 @@ fn vector_inputs(fields: &[u32]) -> Option<(Soc, Vec<Stream>)> {
 
 /// The retained fixture's PLAN tokens for `plan`, in their serialized order.
 fn observed_joint(plan: &JointPlan) -> Vec<u32> {
-    let w = &plan.hubbub;
+    let w = &plan.hubbub.a;
     let mut out = alloc::vec![
         plan.prefetch_mode as u32,
         plan.clocks.dispclk_khz,
@@ -409,7 +409,7 @@ fn dml30_joint_plan_shares_clocks_latency_and_watermarks() -> TestResult {
     // CalculateExtraLatency counts every active DPP's pixel chunk: a second
     // pipe raises the urgent watermark every plane runs under.
     if two.watermarks.extra_latency_us <= one.watermarks.extra_latency_us
-        || two.hubbub.urgent <= one.hubbub.urgent
+        || two.hubbub.a.urgent <= one.hubbub.a.urgent
     {
         return TestResult::Fail("extra latency per active DPP");
     }
@@ -504,28 +504,187 @@ kernel_test_in!(
     dml30_odm_combines_where_one_pipe_cannot_carry_the_stream
 );
 
-fn dml30_admits_at_the_lowest_supporting_uclk_state() -> TestResult {
-    let top = soc();
-    let states = top.states(&[96, 456, 456, 772, 1000]);
-    // One state per lower UCLK level ascending, then the top state itself.
-    let mts: Vec<u32> = states.iter().map(|s| s.dram_speed_mts).collect();
-    if mts != vec![1536, 7296, 12_352, 16_000]
-        || states.iter().any(|s| s.dcfclk_khz != top.dcfclk_khz)
+/// The RX 6750 XT board: the top state's DCFCLK, UCLK 1124 MHz on twelve
+/// 16-bit channels.
+fn navi22() -> Soc {
+    Soc {
+        dram_speed_mts: 1124 * 16,
+        ..soc()
+    }
+}
+/// The DAL table the board's PMFW reports: DCEFCLK fine-grained 418..1200
+/// MHz, UCLK 96/456/675/1124 MHz.
+fn navi22_states() -> States {
+    States::bounding_box(navi22(), &[418, 1200], &[96, 456, 675, 1124]).expect("bounding box")
+}
+fn clocks_of(states: &States) -> Vec<(u32, u32)> {
+    (0..states.len())
+        .filter_map(|i| states.state(i))
+        .map(|s| (s.dcfclk_khz / 1000, s.dram_speed_mts))
+        .collect()
+}
+
+/// `dcn30_update_bw_bounding_box`: the DCFCLK STA targets {694, 875, 1000,
+/// 1200} paired with the first UCLK whose optimal DCFCLK (40% of its DRAM
+/// bandwidth over 60% of a 64-byte return bus) exceeds them, merged with
+/// each UCLK at its optimal DCFCLK while that fits the top DCFCLK.
+fn dml30_bounding_box_matches_dcn30_update_bw_bounding_box() -> TestResult {
+    // Twelve channels: 96 MHz needs 384 MHz DCFCLK (raised to the 418 MHz
+    // DPM0), 456 MHz 1824 — above the top, so every STA target pairs with
+    // 456 MHz and 675/1124 MHz have no state of their own.
+    let states = navi22_states();
+    if clocks_of(&states)
+        != vec![
+            (418, 1536),
+            (694, 7296),
+            (875, 7296),
+            (1000, 7296),
+            (1200, 7296),
+        ]
     {
-        return TestResult::Fail("bounding-box states");
+        return TestResult::Fail("RX 6750 XT bounding box");
+    }
+    let top = states.top();
+    if top.dcfclk_khz != 1_200_000
+        || top.fabric_khz != 1_200_000
+        || top.dram_speed_mts != 7296
+        || top.max_dispclk_khz != navi22().max_dispclk_khz
+        || states.max_memclk_khz() != 1_124_000
+        || states.max_dram_speed_mts() != 1124 * 16
+    {
+        return TestResult::Fail("top state and UCLK ceiling");
+    }
+    // Four channels: lower optimal DCFCLKs interleave with the targets.
+    let narrow = Soc {
+        channels: 4,
+        ..navi22()
+    };
+    let Ok(narrow) = States::bounding_box(narrow, &[418, 1200], &[96, 456, 675, 1124]) else {
+        return TestResult::Fail("four-channel bounding box refused");
+    };
+    if clocks_of(&narrow)
+        != vec![
+            (418, 1536),
+            (608, 7296),
+            (694, 10_800),
+            (875, 10_800),
+            (900, 10_800),
+            (1000, 17_984),
+            (1200, 17_984),
+        ]
+    {
+        return TestResult::Fail("interleaved bounding box");
+    }
+    // A top DCFCLK between targets caps the first target above it and drops
+    // the rest; one above them all is appended.
+    let low = Soc {
+        dcfclk_khz: 900_000,
+        fabric_khz: 900_000,
+        ..navi22()
+    };
+    let high = Soc {
+        dcfclk_khz: 1_400_000,
+        fabric_khz: 1_400_000,
+        ..navi22()
+    };
+    let (Ok(low), Ok(high)) = (
+        States::bounding_box(low, &[300, 900], &[96, 456]),
+        States::bounding_box(high, &[500, 1400], &[96, 456, 675, 1124]),
+    ) else {
+        return TestResult::Fail("capped or extended targets refused");
+    };
+    if clocks_of(&low) != vec![(384, 1536), (694, 7296), (875, 7296), (900, 7296)]
+        || clocks_of(&high)
+            != vec![
+                (500, 1536),
+                (694, 7296),
+                (875, 7296),
+                (1000, 7296),
+                (1200, 7296),
+                (1400, 7296),
+            ]
+    {
+        return TestResult::Fail("STA target cap and append");
+    }
+    // No UCLK level, or a board below min_dcfclk, has no bounding box; a
+    // DCN 3.0.2/3.0.3 board keeps its one top state.
+    let slow = Soc {
+        dcfclk_khz: 400_000,
+        fabric_khz: 400_000,
+        ..navi22()
+    };
+    if States::bounding_box(navi22(), &[418, 1200], &[]).is_ok()
+        || States::bounding_box(slow, &[300, 400], &[96]).is_ok()
+        || States::single(navi22()).len() != 1
+        || States::single(navi22()).top() != navi22()
+    {
+        return TestResult::Fail("degenerate bounding boxes");
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "drivers/gpu/dml30",
+    dml30_bounding_box_matches_dcn30_update_bw_bounding_box
+);
+
+/// `dcn30_internal_validate_bw`: the lowest state prefetch mode 0 supports
+/// when it also supports the DRAM clock change; otherwise the lowest state
+/// prefetch mode 1 supports. The plan is that state's.
+fn dml30_admits_at_the_lowest_supporting_uclk_state() -> TestResult {
+    // Six channels, UCLK 125/1000 MHz: DPM0 is the slow state the joint
+    // admission test refuses six 4K streams on.
+    let board = Soc {
+        channels: 6,
+        ..soc()
+    };
+    let Ok(states) = States::bounding_box(board, &[500, 1200], &[125, 1000]) else {
+        return TestResult::Fail("bounding box refused");
+    };
+    if clocks_of(&states)
+        != vec![
+            (500, 2000),
+            (694, 16_000),
+            (875, 16_000),
+            (1000, 16_000),
+            (1200, 16_000),
+        ]
+    {
+        return TestResult::Fail("six-channel bounding box");
     }
     let a = stream(config(148_500, 1920, 2200, 88, 44, 1080, 1125, 4));
     let b = stream(config(533_250, 3840, 4000, 48, 32, 2160, 2222, 3));
-    for set in [vec![a], vec![a, b], vec![b, b, b, b]] {
+    let wm_a = Fx::int(DRAM_CLOCK_CHANGE_LATENCY_US);
+    for set in [vec![a], vec![b], vec![a, b], vec![b; 6]] {
         let Ok((i, plan)) = plan_joint_lowest(&set, &states) else {
             return TestResult::Fail("configuration refused at every state");
         };
-        // The first state that supports it: every lower one refuses, and
-        // the plan is that state's.
-        if states[..i].iter().any(|s| plan_joint(&set, s).is_ok())
-            || plan_joint(&set, &states[i]).ok() != Some(plan)
-        {
+        let Some(soc) = states.state(i) else {
+            return TestResult::Fail("state index");
+        };
+        // A prefetch mode 0 plan is the first state mode 0 supports, with
+        // p-state support there. A prefetch mode 1 plan means that state
+        // (if any) lacks p-state support, and is the first mode 1 supports.
+        let mode0 = |s: &Soc| joint(&set, s, s.dcfclk_khz, 0, wm_a).ok();
+        let mode1 = |s: &Soc| joint(&set, s, s.dcfclk_khz, 1, wm_a).is_ok();
+        let lower = || (0..i).filter_map(|k| states.state(k));
+        let first0 = (0..states.len())
+            .filter_map(|k| states.state(k).and_then(|s| mode0(&s).map(|p| (k, p))))
+            .next();
+        let skipped = match (plan.prefetch_mode, first0) {
+            (0, Some((k, p))) => k != i || p.dram_clock_change == DramClockChange::Unsupported,
+            (0, None) => true,
+            (_, first0) => {
+                lower().any(|s| mode1(&s))
+                    || first0
+                        .is_some_and(|(_, p)| p.dram_clock_change != DramClockChange::Unsupported)
+            }
+        };
+        if skipped || plan.dramclk_khz != soc.dram_speed_mts * 1000 / 16 {
             return TestResult::Fail("not the lowest supporting state");
+        }
+        // One stream fits DPM0; six 4K streams exceed it.
+        if (set.len() == 1 && i != 0) || (set.len() == 6 && i == 0) {
+            return TestResult::Fail("voltage level for the bandwidth");
         }
     }
     TestResult::Pass
@@ -533,6 +692,150 @@ fn dml30_admits_at_the_lowest_supporting_uclk_state() -> TestResult {
 kernel_test_in!(
     "drivers/gpu/dml30",
     dml30_admits_at_the_lowest_supporting_uclk_state
+);
+
+/// CTA VIC 97 (594 MHz 4K60) over HDMI with one cursor.
+fn vic97() -> Stream {
+    let mut c = config(594_000, 3840, 4400, 176, 88, 2160, 2250, 8);
+    c.timing.v_sync_width = 10;
+    stream(c)
+}
+/// The live desktop (CTA VIC 97, 594 MHz 4K60 over HDMI, one cursor): DPM0
+/// supports it with prefetch mode 0 and a vblank DRAM clock change, so DC
+/// asks for UCLK 96 MHz. Mode support ran at DPM0's 418 MHz; the plan, its
+/// watermarks and its DCEFCLK floor at min_dcfclk (500 MHz).
+fn dml30_4k60_desktop_runs_at_uclk_dpm0() -> TestResult {
+    let Ok((state, plan)) = plan_joint_lowest(&[vic97()], &navi22_states()) else {
+        return TestResult::Fail("4K60 refused");
+    };
+    let dc = plan.dc_clocks();
+    if state != 0
+        || plan.prefetch_mode != 0
+        || plan.dram_clock_change != DramClockChange::Vblank
+        || plan.dramclk_khz != 96_000
+        || dc.dramclk_khz != 96_000
+        || !dc.p_state_change_support
+        || dc.dcfclk_khz != 500_000
+        || plan.clocks.dcfclk_khz != 500_000
+    {
+        return TestResult::Fail("4K60 voltage level");
+    }
+    // DCFCLKDeepSleep: the pixel rate over the DPP's 64-byte delivery
+    // (Linux 40.837 MHz at the top state), sent rounded up.
+    if !(40_830..=40_840).contains(&dc.dcfclk_deep_sleep_khz) {
+        return TestResult::Fail("deep-sleep DCFCLK");
+    }
+    TestResult::Pass
+}
+kernel_test_in!("drivers/gpu/dml30", dml30_4k60_desktop_runs_at_uclk_dpm0);
+
+/// `dcn30_fpu_calculate_wm_and_dlg`: set C runs on the dummy p-state
+/// latency for the state's DRAM speed (`dummy_pstate_table`, largest entry
+/// below it plus 160 MT/s, DPM0's below all); set B on set A's latencies;
+/// D is A. They differ only in the p-state watermark.
+fn dml30_watermark_sets_a_to_d_follow_dcn30_fpu() -> TestResult {
+    let table = [
+        (1536, 38),
+        (1600, 38),
+        (7296, 38),
+        // The margin comparison is strict: 7840 + 160 is not above 8000.
+        (7840, 38),
+        (7841, 9),
+        (8000, 9),
+        (9841, 8),
+        (10_800, 8),
+        (15_840, 8),
+        (15_841, 5),
+        (17_984, 5),
+    ];
+    if table
+        .iter()
+        .any(|&(mts, us)| dummy_pstate_latency_us(mts) != us)
+    {
+        return TestResult::Fail("dummy p-state index");
+    }
+    let Ok((_, plan)) = plan_joint_lowest(&[vic97()], &navi22_states()) else {
+        return TestResult::Fail("4K60 refused");
+    };
+    let w = plan.hubbub;
+    // The urgent and self-refresh watermarks do not depend on the p-state
+    // latency (the prefetch schedule, and with it frac_urg_bw, may).
+    let same_but_pstate = |x: &WatermarkSet, y: &WatermarkSet| {
+        (x.urgent, x.urgent_latency, x.sr_enter, x.sr_exit)
+            == (y.urgent, y.urgent_latency, y.sr_enter, y.sr_exit)
+    };
+    // DPM0 (1536 MT/s): 38 us against set A's 404 us.
+    if w.a != w.b
+        || w.d != w.a
+        || !same_but_pstate(&w.a, &w.c)
+        || w.c.dram_clock_change == 0
+        || w.c.dram_clock_change >= w.a.dram_clock_change
+    {
+        return TestResult::Fail("p-state supported sets");
+    }
+    // Without p-state support (the reference vectors' 1440p240 DP stream,
+    // which only prefetch mode 1 carries) set A takes set C's values with no
+    // p-state watermark, and C runs at the top UCLK's 5 us; in prefetch mode
+    // 1 the p-state latency does not move the prefetch schedule, so A is
+    // otherwise B.
+    let dp = Stream {
+        phy_khz: 810_000,
+        ..stream(config(586_586, 2560, 2720, 48, 32, 1440, 1525, 3))
+    };
+    let Ok((_, unsupported)) = plan_joint_lowest(&[dp], &States::single(soc())) else {
+        return TestResult::Fail("1440p240 refused");
+    };
+    let w = unsupported.hubbub;
+    if unsupported.dram_clock_change != DramClockChange::Unsupported
+        || unsupported.prefetch_mode != 1
+        || unsupported.dc_clocks().p_state_change_support
+        || w.a.dram_clock_change != 0
+        || w.a
+            != (WatermarkSet {
+                dram_clock_change: 0,
+                ..w.c
+            })
+        || w.a
+            != (WatermarkSet {
+                dram_clock_change: 0,
+                ..w.b
+            })
+        || w.d != w.a
+        || w.c.dram_clock_change == 0
+        || w.c.dram_clock_change >= w.b.dram_clock_change
+    {
+        return TestResult::Fail("p-state unsupported sets");
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "drivers/gpu/dml30",
+    dml30_watermark_sets_a_to_d_follow_dcn30_fpu
+);
+
+/// Mode-only validation (`dm_validate_stream_and_context`): the top state,
+/// prefetch mode 1; it answers the ODM mode support chose.
+fn dml30_validate_mode_checks_the_top_state() -> TestResult {
+    let states = navi22_states();
+    let uhd = config(594_000, 3840, 4400, 176, 88, 2160, 2250, 8);
+    let low = Soc {
+        max_dispclk_khz: 600_000,
+        max_dppclk_khz: 600_000,
+        ..states.top()
+    };
+    let mut fast = uhd;
+    fast.timing.pixel_clock_khz = 1_188_000;
+    if validate_mode(&uhd, &states.top()) != Ok(Odm::None)
+        || validate_mode(&uhd, &low) != Ok(Odm::TwoToOne)
+        || validate_mode(&fast, &low).is_ok()
+    {
+        return TestResult::Fail("mode-only validation");
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "drivers/gpu/dml30",
+    dml30_validate_mode_checks_the_top_state
 );
 
 /// `base`'s timing showing a `vp` viewport of a surface that size in a

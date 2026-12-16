@@ -355,7 +355,7 @@ fn navi22_multi_hdmi_and_dp_share_init_clocks_and_watermarks() -> TestResult {
     };
     // Set A is the joint plan's, and each HUBP carries its own plane's
     // DLG/TTU from the same plan.
-    if last(&log, d2(0x509)).map(|v| v & 0x3fff) != Some(joint.hubbub.urgent) {
+    if last(&log, d2(0x509)).map(|v| v & 0x3fff) != Some(joint.hubbub.a.urgent) {
         return TestResult::Fail("watermark set A is not the joint plan's");
     }
     for (k, pipe) in [(0usize, 0u32), (1, 1)] {

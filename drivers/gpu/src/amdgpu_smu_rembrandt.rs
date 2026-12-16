@@ -7,7 +7,7 @@
 //!
 //! PMFW is BIOS-resident on an APU: nothing is loaded, and `start` only proves
 //! it runs — a TestMessage echo, then its versions — in `amdgpu_smu::bring_up`'s
-//! order. The mailbox is `MP1_C2PMSG_66` (argument), `_82` (message) and `_90`
+//! order. The mailbox is `MP1_C2PMSG_66` (message), `_82` (argument) and `_90`
 //! (response) on MP1 window 0: the generic `psp_v13_0` family puts every C2PMSG
 //! register on `_BASE_IDX` 0 (`mp_13_0_0/13_0_2/13_0_5_offset.h`), Phoenix's
 //! 13.0.4 alone on 1. This is not the display's mailbox (C2PMSG_67/83/91, the
@@ -22,10 +22,10 @@ use crate::{
 use narf_bus::{BusDeviceCap, MmioRegion};
 use narf_capabilities::{Cap, CapError, CapOp, Write};
 
-/// `MP1_SMN_C2PMSG_66` — argument register (host → SMU), byte offset within
+/// `MP1_SMN_C2PMSG_82` — argument register (host → SMU), byte offset within
 /// the MP1 window.
 const ARGUMENT: u32 = MP1_C2PMSG_ARG_REL;
-/// `MP1_SMN_C2PMSG_82` — message-id register (host → SMU).
+/// `MP1_SMN_C2PMSG_66` — message-id register (host → SMU).
 const MSG: u32 = MP1_C2PMSG_MSG_REL;
 /// `MP1_SMN_C2PMSG_90` — response register (SMU → host).
 const RESPONSE: u32 = MP1_C2PMSG_RESP_REL;

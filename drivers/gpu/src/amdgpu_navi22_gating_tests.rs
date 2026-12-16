@@ -33,6 +33,8 @@ pub(super) struct Fake {
     pub rlc_acks: bool,
     /// Reads of this register return all-ones (device lost).
     pub gone: Option<u32>,
+    /// Registers the sequence reported as lost (`Io::lost`).
+    pub lost: Vec<u32>,
 }
 impl Fake {
     fn new() -> Self {
@@ -69,6 +71,7 @@ impl Fake {
             unexpected: false,
             rlc_acks: true,
             gone: None,
+            lost: Vec::new(),
         }
     }
     pub fn get(&self, dword: u32) -> u32 {
@@ -106,6 +109,9 @@ impl Io for Fake {
             Some(slot) => slot.1 = stored,
             None => self.unexpected = true,
         }
+    }
+    fn lost(&mut self, reg: Reg) {
+        self.lost.push(abs(reg));
     }
 }
 fn engine() -> Engine<Fake> {
@@ -238,18 +244,29 @@ fn navi22_clock_gating_distinguishes_override_data_from_device_loss() -> TestRes
     if e.io.writes != expected || e.io.unexpected {
         return TestResult::Fail("all-set override handling differs from Linux RMW");
     }
+    // Register data is not a lost device: nothing is reported for it.
+    if !e.io.lost.is_empty() {
+        return TestResult::Fail("all-set override data reported as a lost read");
+    }
     // Re-check the independent RLC control at the ambiguous read, rather
     // than relying only on the earlier safe-mode entry check.
     if e.io.reads.iter().filter(|r| **r == 0xec00).count() != 2 {
         return TestResult::Fail("ambiguous override data lacked a fresh RLC probe");
     }
-    for (control, error) in [(u32::MAX, Error::DeviceGone), (0, Error::RlcHalted)] {
+    for (control, error, lost) in [
+        (u32::MAX, Error::DeviceGone, &[0xec00][..]),
+        (0, Error::RlcHalted, &[][..]),
+    ] {
         let mut io = Fake::new();
         io.regs.iter_mut().find(|(r, _)| *r == 0xec48).unwrap().1 = u32::MAX;
         io.regs.iter_mut().find(|(r, _)| *r == 0xec00).unwrap().1 = control;
         let mut seq = Seq { io: &mut io };
         if seq.rd(RLC_CGTT_MGCG_OVERRIDE) != Err(error) || !io.writes.is_empty() {
             return TestResult::Fail("unhealthy RLC accepted ambiguous override data");
+        }
+        // Only the read that fails the sequence is reported.
+        if io.lost != lost {
+            return TestResult::Fail("lost-read report differs from the failing read");
         }
     }
     TestResult::Pass
@@ -373,6 +390,7 @@ fn navi22_clock_gating_refuses_unsafe_states() -> TestResult {
             .any(|(r, v)| *r == 0xecc5 || *v == u32::MAX)
         || e.io.writes.last() != Some(&(0xeca0, 0x1))
         || e.state != State::Failed
+        || e.io.lost != [0xecc5]
     {
         return TestResult::Fail("device loss");
     }
@@ -744,7 +762,7 @@ fn raphael_gating_resolves_raphaels_blocks() -> TestResult {
     };
     // SAFETY: resolution performs no register access.
     let resolve = |gpu: &AmdGpu, mask| unsafe { Gating::new_raphael(gpu, Cap::bootstrap(), mask) };
-    let Ok(g) = resolve(&build((2, 3, 0), Some((2, 1, 2)), 1), u32::MAX) else {
+    let Ok(g) = resolve(&build((2, 3, 0), Some((2, 1, 2)), 1), u64::MAX) else {
         return TestResult::Fail("Raphael gating refused");
     };
     let e = &g.engine;
@@ -758,7 +776,7 @@ fn raphael_gating_resolves_raphaels_blocks() -> TestResult {
     {
         return TestResult::Fail("Raphael gating banks or flags");
     }
-    match resolve(&build((2, 4, 1), Some((2, 3, 0)), 1), !(cg::MC_MGCG as u32)) {
+    match resolve(&build((2, 4, 1), Some((2, 3, 0)), 1), !cg::MC_MGCG) {
         Ok(g)
             if g.engine.athub == Athub::None
                 && g.engine.io.athub == 0
@@ -770,14 +788,14 @@ fn raphael_gating_resolves_raphaels_blocks() -> TestResult {
         (build((2, 3, 0), None, 2), "took a second SDMA0"),
         (build((2, 3, 0), None, 0), "took no SDMA0"),
     ] {
-        if resolve(&gpu, u32::MAX).is_ok() {
+        if resolve(&gpu, u64::MAX).is_ok() {
             return TestResult::Fail(why);
         }
     }
     let mut navi22 = build((2, 3, 0), None, 1);
     navi22.chip =
         crate::amdgpu::__test_chip_info_for_pci_id(0x1002, crate::amdgpu::NAVI22).unwrap();
-    if resolve(&navi22, u32::MAX).is_ok() {
+    if resolve(&navi22, u64::MAX).is_ok() {
         return TestResult::Fail("Raphael gating took a discrete GPU");
     }
     TestResult::Pass

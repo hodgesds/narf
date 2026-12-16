@@ -53,6 +53,11 @@
 pub use crate::amdgpu_smu_navi48::GfxLevel;
 use narf_filesystem::FsError;
 
+#[path = "amdgpu_dpm_level_apu.rs"]
+pub mod apu;
+#[path = "amdgpu_dpm_level_apu_tables.rs"]
+pub mod apu_tables;
+
 /// Linux `enum amd_dpm_forced_level` (amd_shared.h).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ForcedLevel {
@@ -285,6 +290,20 @@ pub fn boot_gfx_level_from_args(owner: &str) -> GfxLevel {
         );
         gfx_level(default).unwrap_or(GfxLevel::Auto)
     })
+}
+
+/// The GFXCLK DPM table's top level as SMU 13.0.0 and 14.0.2 report it
+/// (`smu_v13_0_0_set_default_dpm_table`, `smu_v14_0_2_set_default_dpm_table`):
+/// PMFW's maximum, lowered to the board's `SkuTable.DriverReportedClocks.
+/// GameClockAc` when that is set and lower. `high` pins this level; the
+/// hardware may still boost past it.
+pub const fn reported_gfx_max_mhz(max_mhz: u32, game_clock_ac_mhz: u16) -> u32 {
+    let game = game_clock_ac_mhz as u32;
+    if game != 0 && max_mhz > game {
+        game
+    } else {
+        max_mhz
+    }
 }
 
 #[cfg(feature = "kernel-test")]

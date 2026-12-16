@@ -248,7 +248,7 @@ impl ColdBoot {
                 .map_err(Error::Queues)?;
             let options = crate::amdgpu_rdna2::options::BootOptions::parse(narf_boot::args().raw());
             let pg_flags = gating::REMBRANDT_PG & options.pg_mask;
-            let cg_flags = gating::REMBRANDT_CG & u64::from(options.cg_mask);
+            let cg_flags = gating::REMBRANDT_CG & options.cg_mask;
             // This coordinator alone writes the gating registers; no access.
             let gating = match gating::Gating::new_rembrandt(&gpu, authority, options.cg_mask) {
                 Ok(gating) => Some(gating),
@@ -698,8 +698,10 @@ impl ColdBoot {
             .ok_or(vcn::Error::Invalid)?
             .client_fences(ring)
     }
-    /// The VCN idle work: stop VCN and send `PowerDownVcn` once its rings are
-    /// idle (`amdgpu_vcn_idle_work_handler`). JPEG stays up, as on Navi22.
+    /// The VCN and JPEG idle works: stop VCN and send `PowerDownVcn` once its
+    /// rings are idle (`amdgpu_vcn_idle_work_handler`), and gate JPEG
+    /// (`jpeg_v3_0_stop`, `PowerDownJpeg`) once its ring is
+    /// (`amdgpu_jpeg_idle_work_handler`).
     pub(crate) async fn idle_media(
         &mut self,
         psp: &mut crate::amdgpu_psp_ring::Psp,
@@ -1077,10 +1079,11 @@ impl ColdBoot {
     }
 }
 
-/// VCN power for the idle work and `begin_use`: PMFW 13.0.1/13.0.3's
-/// `PowerUpVcn`/`PowerDownVcn` (`yellow_carp_dpm_set_vcn_enable`; always
-/// sent, there is no MM_DPM_PG feature to consult), and the DPG register
-/// lists through the PSP session that loaded VCN.
+/// VCN and JPEG power for the idle works and `begin_use`: PMFW
+/// 13.0.1/13.0.3's `PowerUpVcn`/`PowerDownVcn` and
+/// `PowerUpJpeg`/`PowerDownJpeg` (`yellow_carp_dpm_set_vcn_enable`/
+/// `_jpeg_enable`; always sent, there is no MM_DPM_PG feature to consult),
+/// and the DPG register lists through the PSP session that loaded VCN.
 // Unwired: constructed by `submit_media` once the platform wiring lands
 // (amdgpu.rs:1012).
 #[allow(dead_code)]
@@ -1101,6 +1104,15 @@ impl vcn::idle::Control for MediaPower<'_> {
         }
         self.smu
             .set_vcn_power(on)
+            .await
+            .map_err(vcn::Error::PmfwRembrandt)?;
+        Ok(true)
+    }
+    /// `yellow_carp_dpm_set_jpeg_enable`: PowerUpJpeg/PowerDownJpeg, always
+    /// sent.
+    async fn power_jpeg(&mut self, on: bool) -> Result<bool, vcn::Error> {
+        self.smu
+            .set_jpeg_power(on)
             .await
             .map_err(vcn::Error::PmfwRembrandt)?;
         Ok(true)

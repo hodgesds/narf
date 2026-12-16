@@ -113,16 +113,26 @@ fn navi22_gfxoff_follows_linux_request_counting() -> TestResult {
     if c.allow() != Err(Error::Imbalance) || c.status().requests != 0 {
         return TestResult::Fail("imbalanced enable");
     }
-    // Ungate/stop: GFX powered, controller inert, cannot restart.
+    // Ungate/stop: GFX powered, controller inert.
     run(c.stop(&mut pmfw)).unwrap();
     if pmfw.messages != [true, false, true, false]
         || c.status().enabled
         || c.status().off
-        || c.start() != Err(Error::Busy)
         || run(c.disallow(&mut pmfw)) != Ok(())
         || pmfw.messages.len() != 4
     {
         return TestResult::Fail("stop");
+    }
+    // A later GATE (a re-applied opt-in, or the rebuild after a reset or
+    // BACO) restarts it in Linux's init state; a running one refuses.
+    let epoch = c.epoch;
+    if c.start().is_err()
+        || c.status().requests != 1
+        || c.status().allows != 0
+        || c.epoch != epoch
+        || c.start() != Err(Error::Busy)
+    {
+        return TestResult::Fail("restart");
     }
     TestResult::Pass
 }

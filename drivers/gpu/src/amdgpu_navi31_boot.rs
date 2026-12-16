@@ -35,11 +35,20 @@
 //! `Prepared` borrows its image and VBIOS, so it cannot be retained
 //! here). Silicon-untested: no 7000-series card; fixture-validated
 //! sequencing only.
+//!
+//! Once every stage completes, `amdgpu_device_ip_late_init`'s
+//! `set_cg_state(GATE)` runs: the shared GC11 clock-gating owner
+//! ([`crate::amdgpu_gc11_gating`], `soc21.c`'s GC 11.0.0 flags under
+//! `amdgpu.cg_mask`). Its failure is logged, not fatal, as Linux ignores
+//! that call's result. GC 11.0.0's `set_pg_state(GATE)` is
+//! `amdgpu_gfx_off_ctrl(true)` only, and this boot never allows GFXOFF, so
+//! there is no power-gating half. Until Submitter, Vcn and Dcn execute the
+//! late init is unreachable on hardware; it is model-tested only.
 use crate::{
     amdgpu::AmdGpu,
     amdgpu_cp_navi22::Doorbells,
-    amdgpu_dmub as dmub, amdgpu_gddr6 as training, amdgpu_gmc_navi31 as gmc,
-    amdgpu_ih_navi31 as ih,
+    amdgpu_dmub as dmub, amdgpu_gc11_gating as gc11, amdgpu_gddr6 as training,
+    amdgpu_gmc_navi31 as gmc, amdgpu_ih_navi31 as ih,
     amdgpu_navi31_platform::{Skeleton, Stage, STAGES},
     amdgpu_navi31_power as power,
     amdgpu_psp13::Psp13FirmwareSet,
@@ -78,6 +87,10 @@ pub struct Report {
     pub gfx_boot: Option<psp::GfxBootStatus>,
     /// SDMA ring/IB proof once the Sdma stage has run.
     pub sdma: Option<sdma_queues::Proof>,
+    /// The GC11 clock-gating owner's state after late init (`Gated`, or
+    /// `Failed` / `Idle` when the GATE did not complete); `None` when the
+    /// owner could not be built.
+    pub gfx_clock_gating: Option<gc11::State>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -208,6 +221,10 @@ impl Firmware {
 
 trait Backend {
     async fn step(&mut self, stage: Stage) -> Result<(), Error>;
+    /// `amdgpu_device_ip_late_init`, once every stage completed. Its
+    /// failures are logged, never returned: Linux ignores the
+    /// `set_cg_state(GATE)` result there.
+    async fn late_init(&mut self);
     fn report(&self) -> Result<Report, Error>;
 }
 #[derive(Debug)]
@@ -227,6 +244,7 @@ impl<B: Backend> Sequence<B> {
                 return Err(e);
             }
         }
+        self.backend.late_init().await;
         let report = self.backend.report().inspect_err(|&e| {
             self.state = State::Failed(Stage::Dcn, e);
         })?;
@@ -306,6 +324,8 @@ struct Hardware {
     /// The retained BAR2 doorbell page, consumed by the Sdma stage.
     doorbells: Option<Doorbells>,
     sdma: Option<sdma_queues::Sdma>,
+    /// GC11 GFX clock gating, built at late init.
+    gating: Option<gc11::Gating>,
 }
 impl Backend for Hardware {
     async fn step(&mut self, stage: Stage) -> Result<(), Error> {
@@ -520,6 +540,32 @@ impl Backend for Hardware {
         }
         Ok(())
     }
+    async fn late_init(&mut self) {
+        use core::fmt::Write as _;
+        let cg_mask =
+            crate::amdgpu_rdna2::options::BootOptions::parse(narf_boot::args().raw()).cg_mask;
+        // SAFETY: constructor ownership of the GPU persists and this
+        // backend alone writes the GFX clock-gating registers; no access.
+        let gating = match unsafe { gc11::Gating::new(&self.gpu, self.authority, cg_mask) } {
+            Ok(gating) => self.gating.insert(gating),
+            Err(error) => {
+                let _ = writeln!(
+                    narf_console::Writer,
+                    "amdgpu: navi31 clock gating unavailable: {error:?}"
+                );
+                return;
+            }
+        };
+        // SAFETY: every stage completed: the Cp stage proved the RLC
+        // booted, GFXOFF was never allowed (GC is powered), and nothing
+        // else programs the RLC.
+        if let Err(error) = unsafe { gating.set_clockgating(true) }.await {
+            let _ = writeln!(
+                narf_console::Writer,
+                "amdgpu: navi31 GFX clock gating {error:?}"
+            );
+        }
+    }
     fn report(&self) -> Result<Report, Error> {
         Ok(Report {
             chip: self.chip,
@@ -530,6 +576,7 @@ impl Backend for Hardware {
             ih_delivery: self.ih_delivery,
             gfx_boot: self.gfx_boot,
             sdma: self.sdma.as_ref().map(sdma_queues::Sdma::proof),
+            gfx_clock_gating: self.gating.as_ref().map(gc11::Gating::state),
         })
     }
 }
@@ -666,6 +713,7 @@ impl ColdBoot {
                     gfx_boot: None,
                     doorbells: Some(doorbells),
                     sdma: None,
+                    gating: None,
                 },
                 state: State::Prepared,
             }),

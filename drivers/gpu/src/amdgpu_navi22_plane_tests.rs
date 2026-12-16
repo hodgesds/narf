@@ -22,6 +22,10 @@ fn soc() -> dml30::Soc {
         dchub_refclk_khz: 50_000,
     }
 }
+/// The one-state bounding box the placement tests plan on.
+fn states() -> dml30::States {
+    dml30::States::single(soc())
+}
 fn timing(pclk: u32, h: (u32, u32, u32, u32), v: (u32, u32, u32, u32)) -> Timing {
     Timing {
         pixel_clock_khz: pclk,
@@ -62,7 +66,7 @@ fn navi22_plane_full_screen_request_is_the_lit_plan() -> TestResult {
     let t = timing(148_500, (1920, 2200, 88, 44), (1080, 1125, 4, 5));
     let lit = lit(&t);
     let full = Request::full_screen(1920, 1920, 1080, &t);
-    let Ok(u) = plan(&t, 3_650_000, &soc(), &lit, &full) else {
+    let Ok(u) = plan(&t, 3_650_000, &states(), &lit, &full) else {
         return TestResult::Fail("full-screen request refused");
     };
     // An identity Scale with the recout equal to the viewport is DML's
@@ -91,7 +95,7 @@ fn navi22_plane_plans_positioned_and_scaled_primaries() -> TestResult {
         src: (0, 0, 55, 55),
         dst: (1912, 1073, 55, 55),
     };
-    let Ok(k) = plan(&uhd, 3_650_000, &soc(), &lit_uhd, &kwin) else {
+    let Ok(k) = plan(&uhd, 3_650_000, &states(), &lit_uhd, &kwin) else {
         return TestResult::Fail("KWin placement refused");
     };
     if k.scaler.recout != scl::Rect::new(1912, 1073, 55, 55)
@@ -118,8 +122,8 @@ fn navi22_plane_plans_positioned_and_scaled_primaries() -> TestResult {
         dst: (0, 0, 1920, 1080),
     };
     let (Ok(u), Ok(d)) = (
-        plan(&t, 3_650_000, &soc(), &lit, &up),
-        plan(&t, 3_650_000, &soc(), &lit, &down),
+        plan(&t, 3_650_000, &states(), &lit, &up),
+        plan(&t, 3_650_000, &states(), &lit, &down),
     ) else {
         return TestResult::Fail("2x up or 2:1 down refused");
     };
@@ -147,7 +151,7 @@ fn navi22_plane_refusals() -> TestResult {
         src: (0, 0, 5760, 3240),
         dst: (0, 0, 1920, 1080),
     };
-    if plan(&t, 3_650_000, &soc(), &lit, &three) != Err(Refusal::Clock) {
+    if plan(&t, 3_650_000, &states(), &lit, &three) != Err(Refusal::Clock) {
         return TestResult::Fail("DPPCLK raise admitted");
     }
     // SRC past the framebuffer, and a pitch past the HUBP's field.
@@ -162,8 +166,8 @@ fn navi22_plane_refusals() -> TestResult {
         pitch: 0x4001,
         ..outside
     };
-    if plan(&t, 3_650_000, &soc(), &lit, &outside) != Err(Refusal::Invalid)
-        || plan(&t, 3_650_000, &soc(), &lit, &wide) != Err(Refusal::Invalid)
+    if plan(&t, 3_650_000, &states(), &lit, &outside) != Err(Refusal::Invalid)
+        || plan(&t, 3_650_000, &states(), &lit, &wide) != Err(Refusal::Invalid)
     {
         return TestResult::Fail("malformed request");
     }
@@ -175,7 +179,7 @@ fn navi22_plane_refusals() -> TestResult {
         src: (0, 0, 1920, 5940),
         dst: (0, 0, 1920, 1080),
     };
-    if plan(&t, 3_650_000, &soc(), &lit, &taps) != Err(Refusal::Geometry(scl::Error::Taps)) {
+    if plan(&t, 3_650_000, &states(), &lit, &taps) != Err(Refusal::Geometry(scl::Error::Taps)) {
         return TestResult::Fail("tap refusal");
     }
     TestResult::Pass
@@ -194,7 +198,7 @@ fn navi22_plane_plans_two_planes_jointly() -> TestResult {
         src: (0, 0, 480, 270),
         dst: (720, 405, 960, 540),
     };
-    let Ok(two) = plan_two(&t, 3_650_000, &soc(), &lit, &primary, &overlay) else {
+    let Ok(two) = plan_two(&t, 3_650_000, &states(), &lit, &primary, &overlay) else {
         return TestResult::Fail("two-plane plan refused");
     };
     // The primary keeps the lit placement; the overlay scales 2x.
@@ -239,7 +243,7 @@ fn navi22_plane_two_plane_refusals() -> TestResult {
         src: (100, 0, 480, 270),
         dst: (0, 0, 480, 270),
     };
-    if plan_two(&t, 3_650_000, &soc(), &lit, &primary, &outside) != Err(Refusal::Invalid) {
+    if plan_two(&t, 3_650_000, &states(), &lit, &primary, &outside) != Err(Refusal::Invalid) {
         return TestResult::Fail("malformed overlay admitted");
     }
     // 3:1 down needs 2.25x the pixel rate of DPPCLK.
@@ -250,14 +254,14 @@ fn navi22_plane_two_plane_refusals() -> TestResult {
         src: (0, 0, 5760, 3240),
         dst: (0, 0, 1920, 1080),
     };
-    if plan_two(&t, 3_650_000, &soc(), &lit, &primary, &three) != Err(Refusal::Clock) {
+    if plan_two(&t, 3_650_000, &states(), &lit, &primary, &three) != Err(Refusal::Clock) {
         return TestResult::Fail("over-clock overlay admitted");
     }
     // An ODM stream refuses the two-plane path.
     let basis = Basis {
         timing: t,
         vco_khz: 3_650_000,
-        soc: soc(),
+        states: states(),
         lit,
         odm: true,
     };
@@ -322,7 +326,7 @@ fn navi22_plane_admits_what_the_presenter_programs() -> TestResult {
     let basis = Basis {
         timing: t,
         vco_khz: 3_650_000,
-        soc: soc(),
+        states: states(),
         lit: lit(&t),
         odm: false,
     };
@@ -407,7 +411,7 @@ fn navi22_plane_admits_one_overlay() -> TestResult {
     let basis = Basis {
         timing: t,
         vco_khz: 3_650_000,
-        soc: soc(),
+        states: states(),
         lit: lit(&t),
         odm: false,
     };

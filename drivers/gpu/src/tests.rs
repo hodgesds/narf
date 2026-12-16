@@ -7180,6 +7180,19 @@ fn smoke_amdgpu_navi31_mp0_mp1_bases() -> TestResult {
     if gpu.mp1_mailbox_base() != Some(0x0001_3000) {
         return TestResult::Fail("Phoenix mailbox must stay MP1 window 1");
     }
+    // MP1 13.0.11 (and Strix's 14.0.0) take the generic msg ctl on
+    // window 0; only 13.0.4 uses smu_v13_0_4_init_msg_ctl's window 1.
+    for v in [(13, 0, 11), (14, 0, 0)] {
+        if let Some(mp1) = gpu.ip_blocks.iter_mut().find(|b| b.hw_id == HW_ID_MP1) {
+            (mp1.major, mp1.minor, mp1.revision) = v;
+        }
+        if gpu.mp1_mailbox_base() != Some(0x0001_2000) {
+            return TestResult::Fail("MP1 13.0.11/14.0.0 mailbox must be window 0");
+        }
+    }
+    if let Some(mp1) = gpu.ip_blocks.iter_mut().find(|b| b.hw_id == HW_ID_MP1) {
+        (mp1.major, mp1.minor, mp1.revision) = (13, 0, 0);
+    }
     if gpu.expected_smu_driver_if_version() != Some(0x07) {
         return TestResult::Fail("Phoenix driver-IF version must stay 0x07");
     }
@@ -16017,8 +16030,8 @@ fn smoke_amdgpu_smu_mailbox_offsets_match_mp13() -> TestResult {
     let want: &[(u32, u32)] = &[
         (MP1_C2PMSG_PMFW_LO_REL, 0x0280), // C2PMSG_64
         (MP1_C2PMSG_PMFW_HI_REL, 0x0281), // C2PMSG_65
-        (MP1_C2PMSG_ARG_REL, 0x0282),     // C2PMSG_66
-        (MP1_C2PMSG_MSG_REL, 0x0292),     // C2PMSG_82
+        (MP1_C2PMSG_MSG_REL, 0x0282),     // C2PMSG_66: msg_reg
+        (MP1_C2PMSG_ARG_REL, 0x0292),     // C2PMSG_82: arg_regs[0]
         (MP1_C2PMSG_RESP_REL, 0x029A),    // C2PMSG_90
     ];
     for (got, dword) in want.iter().copied() {
@@ -16035,11 +16048,11 @@ fn smoke_amdgpu_smu_mailbox_offsets_match_mp13() -> TestResult {
         return TestResult::Fail("the SMU mailbox registers must be distinct");
     }
     // The firmware-load pair is adjacent — C2PMSG_64 and 65 — and below the
-    // argument register, which the spacing confirms.
+    // message register, which the spacing confirms.
     if MP1_C2PMSG_PMFW_HI_REL != MP1_C2PMSG_PMFW_LO_REL + 4 {
         return TestResult::Fail("the PMFW address halves are adjacent registers");
     }
-    if MP1_C2PMSG_ARG_REL != MP1_C2PMSG_PMFW_HI_REL + 4 {
+    if MP1_C2PMSG_MSG_REL != MP1_C2PMSG_PMFW_HI_REL + 4 {
         return TestResult::Fail("C2PMSG_66 follows C2PMSG_65");
     }
     TestResult::Pass

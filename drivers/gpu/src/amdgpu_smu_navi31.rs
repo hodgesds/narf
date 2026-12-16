@@ -28,10 +28,12 @@
 //! Navi32/33 are fixture-validated through the same engine and
 //! activate when their boot path lands.
 //!
-//! Boot policy is the restricted mask the other discrete owners use:
-//! GFX/UCLK/FCLK/SOCCLK/DCN DPM plus the autonomous protections the
-//! board supports. Deep sleep, GFXOFF, BACO, DF C-state and hub power
-//! gating stay off until their owners exist. The combo PPTable is
+//! Boot policy is Linux's allowed mask (`smu_v13_0_0_init_allowed_features`
+//! every bit; `smu_v13_0_7_init_allowed_features`' list on Navi33) minus
+//! [`WITHHELD`]: the bits Linux pairs with driver cooperation NARF does not
+//! have yet (DCN 3.2 watermarks and deep-sleep DCFCLK, PCIe link parameters,
+//! a VCN owner, a GFXOFF reference count). PMFW keeps the intersection with
+//! the board's FeaturesToRun. The combo PPTable is
 //! read from PMFW (Linux `smu_v13_0_0_get_pptable_from_pmfw`) and
 //! validated, but not re-uploaded: Linux's re-upload carries the
 //! VBIOS `smc_dpm_info` BoardTable appended over PMFW's copy, and
@@ -40,7 +42,7 @@
 //! PPTable transfer and the allowed-mask messages are skipped, as in
 //! Linux `smu_smc_hw_setup`.
 use crate::amdgpu_smu_navi31_telemetry::{
-    self as telemetry, COMBO_BYTES, COMBO_TABLE, METRICS_BYTES, METRICS_TABLE, PROTECTION,
+    self as telemetry, COMBO_BYTES, COMBO_TABLE, METRICS_BYTES, METRICS_TABLE,
 };
 pub use crate::amdgpu_smu_navi31_telemetry::{Limits, Metrics};
 use crate::{
@@ -75,8 +77,6 @@ const SET_DRIVER_LOW: u32 = 0x0f; // linux: PPSMC_MSG_SetDriverDramAddrLow
 const TRANSFER_TO_DRIVER: u32 = 0x12; // linux: PPSMC_MSG_TransferTableSmu2Dram
 const SET_SOFT_MIN: u32 = 0x19; // linux: PPSMC_MSG_SetSoftMinByFreq
 const SET_SOFT_MAX: u32 = 0x1a; // linux: PPSMC_MSG_SetSoftMaxByFreq
-const MIN_DPM_FREQ: u32 = 0x1d; // linux: PPSMC_MSG_GetMinDpmFreq
-const MAX_DPM_FREQ: u32 = 0x1e; // linux: PPSMC_MSG_GetMaxDpmFreq
 const DPM_FREQ_BY_INDEX: u32 = 0x1f; // linux: PPSMC_MSG_GetDpmFreqByIndex
 const SET_WORKLOAD_MASK: u32 = 0x24; // linux: PPSMC_MSG_SetWorkloadMask
 const SET_PPT_LIMIT: u32 = 0x32; // linux: PPSMC_MSG_SetPptLimit
@@ -90,31 +90,132 @@ pub const DRIVER_INTERFACE: u32 = telemetry::DRIVER_IF_VERSION;
 /// Feature bits, smu13_driver_if_v13_0_0.h `FEATURE_*_BIT`.
 const FEATURE_FW_DATA_READ: u64 = 1 << 0;
 const FEATURE_DPM_GFXCLK: u64 = 1 << 1;
+const FEATURE_DPM_GFX_POWER_OPTIMIZER: u64 = 1 << 2;
 const FEATURE_DPM_UCLK: u64 = 1 << 3;
 const FEATURE_DPM_FCLK: u64 = 1 << 4;
 const FEATURE_DPM_SOCCLK: u64 = 1 << 5;
+const FEATURE_DPM_MP0CLK: u64 = 1 << 6;
+const FEATURE_DPM_LINK: u64 = 1 << 7;
 const FEATURE_DPM_DCN: u64 = 1 << 8;
+const FEATURE_VMEMP_SCALING: u64 = 1 << 9;
+const FEATURE_VDDIO_MEM_SCALING: u64 = 1 << 10;
+const FEATURE_DS_GFXCLK: u64 = 1 << 11;
+const FEATURE_DS_SOCCLK: u64 = 1 << 12;
+const FEATURE_DS_FCLK: u64 = 1 << 13;
+const FEATURE_DS_LCLK: u64 = 1 << 14;
+const FEATURE_DS_DCFCLK: u64 = 1 << 15;
+const FEATURE_DS_UCLK: u64 = 1 << 16;
+const FEATURE_GFX_ULV: u64 = 1 << 17;
+const FEATURE_FW_DSTATE: u64 = 1 << 18;
+const FEATURE_GFXOFF: u64 = 1 << 19;
+const FEATURE_BACO: u64 = 1 << 20;
+const FEATURE_SOC_MPCLK_DS: u64 = 1 << 22;
+const FEATURE_BACO_MPCLK_DS: u64 = 1 << 23;
+const FEATURE_THROTTLERS: u64 = 1 << 24;
+const FEATURE_VR0HOT: u64 = 1 << 28;
+const FEATURE_FW_CTF: u64 = 1 << 29;
+const FEATURE_FAN_CONTROL: u64 = 1 << 30;
+const FEATURE_GFXCLK_SPREAD_SPECTRUM: u64 = 1 << 34;
+const FEATURE_GFX_IMU: u64 = 1 << 37;
+const FEATURE_GFX_PCC_DFLL: u64 = 1 << 39;
+const FEATURE_SOC_CG: u64 = 1 << 40;
+const FEATURE_DF_CSTATE: u64 = 1 << 41;
+const FEATURE_DS_VCN: u64 = 1 << 45;
 const FEATURE_MEM_TEMP_READ: u64 = 1 << 47;
+const FEATURE_ATHUB_MMHUB_PG: u64 = 1 << 48;
 /// Features boot must end with running: GFX DPM and the throttlers
 /// (PPT maps to FEATURE_THROTTLERS, `smu_v13_0_0_feature_mask_map`).
-const REQUIRED: u64 = FEATURE_DPM_GFXCLK | (1 << 24);
-/// The restricted boot allowed mask, intersected with the board's
-/// FeaturesToRun: clock DPM the pp_dpm/hwmon surface reads, plus the
-/// autonomous protections. Everything else Linux allows (deep sleep,
-/// GFXOFF, BACO, DF C-state, hub PG, link/MP0 DPM) waits for its
-/// owner, as on Navi22/Navi48.
-const ALLOWED: u64 = FEATURE_FW_DATA_READ
+const REQUIRED: u64 = FEATURE_DPM_GFXCLK | FEATURE_THROTTLERS;
+/// `smu_v13_0_0_init_allowed_features` and
+/// `smu_v13_0_7_init_allowed_features` refuse GFXOFF on older PMFW
+/// (`smc_fw_version < 0x004e3a00`; 13.0.7 has no such check).
+// linux-lit: 0x004e3a00=smu_v13_0_0_init_allowed_features GFXOFF PMFW floor
+const GFXOFF_MIN_PMFW: u32 = 0x004e_3a00;
+/// The bits Linux allows at SMU hw_init that NARF withholds until the
+/// cooperation Linux pairs them with exists:
+/// - DS_FCLK, DS_DCFCLK, DS_UCLK and DF_CSTATE: fabric, DCFCLK and memory
+///   deep sleep under scanout. Linux's DC sends the watermark range table
+///   (`dcn32_notify_wm_ranges`), programs the hubbub watermark sets A-D for
+///   the active mode (`hubbub32_program_watermarks` from
+///   `dcn32_calculate_wm_and_dlg`) and floors the deep-sleep DCFCLK
+///   (`dcn32_update_clocks`). NARF has no DCN 3.2 owner: the GOP's pipes
+///   keep scanning out on the GOP's watermarks, and no range table maps
+///   them to clock states.
+/// - DPM_LINK and DS_LCLK: Linux bounds the PPTable's link levels by the
+///   platform's first (`smu_v13_0_update_pcie_parameters`,
+///   OverridePcieParameters); NARF has no SMU 13.0.0 implementation.
+/// - MM_DPM and DS_VCN: the VCN/JPEG clocks, whose owner (the Vcn stage)
+///   fails closed.
+/// - GFXOFF: Linux pairs it with the AllowGfxOff/DisallowGfxOff reference
+///   count (`amdgpu_gfx_off_ctrl`); GC 11.0.0 has none in NARF, and the GC11
+///   clock-gating owner needs GC powered.
+const WITHHELD: u64 = FEATURE_DS_FCLK
+    | FEATURE_DS_DCFCLK
+    | FEATURE_DS_UCLK
+    | FEATURE_DF_CSTATE
+    | FEATURE_DPM_LINK
+    | FEATURE_DS_LCLK
+    | FEATURE_MM_DPM
+    | FEATURE_DS_VCN
+    | FEATURE_GFXOFF;
+/// `smu_v13_0_7_init_allowed_features` (Navi33) under Linux's default
+/// `amdgpu_pp_feature_mask`: an explicit list, unlike 13.0.0's every bit.
+const LINUX_13_0_7: u64 = FEATURE_FW_DATA_READ
     | FEATURE_DPM_GFXCLK
+    | FEATURE_GFX_IMU
+    | FEATURE_DPM_GFX_POWER_OPTIMIZER
+    | FEATURE_GFXOFF
     | FEATURE_DPM_UCLK
     | FEATURE_DPM_FCLK
+    | FEATURE_VMEMP_SCALING
+    | FEATURE_VDDIO_MEM_SCALING
     | FEATURE_DPM_SOCCLK
-    | FEATURE_DPM_DCN
+    | FEATURE_DPM_LINK
+    | FEATURE_DS_GFXCLK
+    | FEATURE_GFX_ULV
+    | FEATURE_DS_LCLK
+    | FEATURE_DPM_MP0CLK
+    | FEATURE_MM_DPM
+    | FEATURE_DS_VCN
+    | FEATURE_DS_FCLK
+    | FEATURE_DF_CSTATE
+    | FEATURE_THROTTLERS
+    | FEATURE_VR0HOT
+    | FEATURE_FW_CTF
+    | FEATURE_FAN_CONTROL
+    | FEATURE_DS_SOCCLK
+    | FEATURE_GFXCLK_SPREAD_SPECTRUM
     | FEATURE_MEM_TEMP_READ
-    | PROTECTION;
+    | FEATURE_FW_DSTATE
+    | FEATURE_SOC_MPCLK_DS
+    | FEATURE_BACO_MPCLK_DS
+    | FEATURE_GFX_PCC_DFLL
+    | FEATURE_SOC_CG
+    | FEATURE_BACO
+    | FEATURE_DPM_DCN;
+/// `FEATURE_MM_DPM_BIT`: VCLK and DCLK DPM (`smu_v13_0_0_feature_mask_map`
+/// maps both SMU_FEATURE_DPM_VCLK_BIT and _DCLK_BIT to it).
+const FEATURE_MM_DPM: u64 = 1 << 21;
 /// PPCLK_e indices, smu13_driver_if_v13_0_0.h.
 pub(crate) const PPCLK_GFXCLK: u32 = 0;
 const PPCLK_SOCCLK: u32 = 1;
 pub(crate) const PPCLK_UCLK: u32 = 2;
+const PPCLK_FCLK: u32 = 3;
+const PPCLK_DCLK_0: u32 = 4;
+const PPCLK_VCLK_0: u32 = 5;
+const PPCLK_DCFCLK: u32 = 11;
+/// `smu_v13_0_0_set_default_dpm_table`'s tables in its order (soc, gfx,
+/// uclk, fclk, vclk, dclk, dcef), each with the DPM feature that makes
+/// Linux enumerate it through `smu_v13_0_set_single_dpm_table`.
+const DPM_TABLES: [(u32, u64); 7] = [
+    (PPCLK_SOCCLK, FEATURE_DPM_SOCCLK),
+    (PPCLK_GFXCLK, FEATURE_DPM_GFXCLK),
+    (PPCLK_UCLK, FEATURE_DPM_UCLK),
+    (PPCLK_FCLK, FEATURE_DPM_FCLK),
+    (PPCLK_VCLK_0, FEATURE_MM_DPM),
+    (PPCLK_DCLK_0, FEATURE_MM_DPM),
+    (PPCLK_DCFCLK, FEATURE_DPM_DCN),
+];
 /// `smu_cmn`: `default_timeout = adev->usec_timeout * 20` polls of
 /// udelay(1), i.e. at least 2 s per message.
 // linux: n/a (NARF bound for smu_cmn's usec_timeout * 20 polls)
@@ -167,13 +268,25 @@ pub struct Versions {
     pub firmware: u32,
     pub interface: u32,
 }
+/// One clock's `struct smu_dpm_table`: its levels in MHz, ascending, and
+/// whether PMFW reports it fine-grained (`SMU_DPM_TABLE_FINE_GRAINED`: only
+/// the first and last levels are real, the clock runs anywhere between).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct DpmTable {
+    pub levels: Vec<u32>,
+    pub fine_grained: bool,
+}
 /// Observed SMU policy and board frequency limits, not a clock override.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct PowerStatus {
     pub allowed: u64,
     pub enabled: u64,
+    /// The GFXCLK DPM table's first level (`SMU_DPM_TABLE_MIN`).
     pub gfx_min_mhz: u16,
+    /// The GFXCLK DPM table's top level (`SMU_DPM_TABLE_MAX`), capped at the
+    /// board's GameClockAc as the table is.
     pub gfx_max_mhz: u16,
+    /// The UCLK DPM table's first and top levels, when UCLK DPM runs.
     pub uclk_mhz: Option<(u16, u16)>,
     /// SCPM enabled (PSP runtime DB): PSP owns the PPTable transfer
     /// and the allowed-feature mask messages are not permitted.
@@ -211,6 +324,40 @@ impl Variant {
             Self::Navi31 | Self::Navi32 => telemetry::DRIVER_IF_VERSION,
             Self::Navi33 => telemetry::DRIVER_IF_VERSION_13_0_7,
         }
+    }
+    /// `soc21_common_early_init`'s `pg_flags` for this die's GC version
+    /// (Navi31 11.0.0, Navi32 11.0.3, Navi33 11.0.2), before `amdgpu.pg_mask`.
+    pub const fn soc21_pg_flags(self) -> u32 {
+        use crate::amdgpu_gc11_gating::pg;
+        match self {
+            Self::Navi31 => crate::amdgpu_gc11_gating::NAVI31_PG,
+            Self::Navi32 => pg::VCN | pg::VCN_DPG | pg::JPEG,
+            Self::Navi33 => pg::VCN | pg::VCN_DPG | pg::JPEG | pg::ATHUB | pg::MMHUB,
+        }
+    }
+    /// The allowed mask Linux's `init_allowed_features` builds under the
+    /// default `amdgpu_pp_feature_mask`: every bit on 13.0.0/13.0.10, the
+    /// 13.0.7 list on Navi33; GFXOFF only from PMFW 0x004e3a00 on 13.0.0;
+    /// ATHUB_MMHUB_PG only with both hub PG flags in `pg_flags`.
+    pub const fn linux_allowed(self, firmware: u32, pg_flags: u32) -> u64 {
+        use crate::amdgpu_gc11_gating::pg;
+        let mut mask = match self {
+            Self::Navi31 | Self::Navi32 => {
+                if firmware < GFXOFF_MIN_PMFW {
+                    !FEATURE_GFXOFF
+                } else {
+                    u64::MAX
+                }
+            }
+            Self::Navi33 => LINUX_13_0_7,
+        };
+        let hubs = pg::ATHUB | pg::MMHUB;
+        if pg_flags & hubs == hubs {
+            mask |= FEATURE_ATHUB_MMHUB_PG;
+        } else {
+            mask &= !FEATURE_ATHUB_MMHUB_PG;
+        }
+        mask
     }
 }
 struct Op<F>(F);
@@ -362,6 +509,11 @@ fn u16_at(b: &[u8], at: usize) -> u16 {
 fn u32_at(b: &[u8], at: usize) -> u32 {
     u32::from_le_bytes(b[at..at + 4].try_into().unwrap())
 }
+/// `PPTable_t.SkuTable.DriverReportedClocks.GameClockAc` in the combo table:
+/// PPTable_t at 832, the field at its byte 2782 (smu13_driver_if_v13_0_0.h,
+/// 28 bytes before MsgLimits at 3640).
+// linux: n/a (832 + offsetof(PPTable_t, SkuTable.DriverReportedClocks.GameClockAc))
+const GAME_CLOCK_AC: usize = 3614;
 /// Validate the PMFW combo PPTable and extract what boot needs:
 /// FeaturesToRun, platform caps and the thermal controller type.
 /// Offsets are `smu_13_0_0_powerplay_table` (smu_v13_0_0_pptable.h,
@@ -384,7 +536,7 @@ fn board_info(combo: &[u8]) -> Result<(u64, u32, u8), Error> {
     let features = u64::from(u32_at(combo, 836)) | (u64::from(u32_at(combo, 840)) << 32);
     if features & REQUIRED != REQUIRED {
         return Err(Error::Features {
-            allowed: ALLOWED,
+            allowed: !WITHHELD,
             enabled: features,
         });
     }
@@ -406,6 +558,12 @@ struct Engine<I: Io> {
     thermal_controller: u8,
     limits: Option<Limits>,
     power: Option<PowerStatus>,
+    /// `adev->pg_flags`: this die's soc21 flags under `amdgpu.pg_mask`.
+    pg_flags: u32,
+    /// `smu_13_0_dpm_context.dpm_tables`, built once at boot power
+    /// configuration (`smu_v13_0_0_set_default_dpm_table`) for each clock
+    /// whose DPM runs; every `pp_dpm_*` read and pin uses these.
+    dpm: Vec<(u32, DpmTable)>,
     /// PROTECTION features running when boot power configuration completed.
     protection: u64,
     gfx_level: GfxLevel,
@@ -576,7 +734,9 @@ impl<I: Io> Engine<I> {
         self.state = State::ConfiguringPower;
         let result = async {
             let scpm = self.access(|io| io.check_scpm())??;
-            let allowed = self.features & ALLOWED;
+            let firmware = self.versions.ok_or(Error::Invalid)?.firmware;
+            let allowed =
+                self.features & self.variant.linux_allowed(firmware, self.pg_flags) & !WITHHELD;
             self.command(RUN_DC_BTC, 0).await?;
             // With SCPM the allowed-mask messages are "not needed and
             // permitted" (smu_smc_hw_setup); the enabled set is still
@@ -597,21 +757,38 @@ impl<I: Io> Engine<I> {
                     "amdgpu: navi31 smu features enabled={enabled:#018x} allowed={allowed:#018x}"
                 );
             }
-            let min = self.command(MIN_DPM_FREQ, PPCLK_GFXCLK << 16).await?;
-            let max = self.command(MAX_DPM_FREQ, PPCLK_GFXCLK << 16).await?;
-            if min == 0 || min > max || max > u32::from(u16::MAX) {
-                return Err(Error::Invalid);
-            }
-            let uclk = if enabled & FEATURE_DPM_UCLK != 0 {
-                let min = self.command(MIN_DPM_FREQ, PPCLK_UCLK << 16).await?;
-                let max = self.command(MAX_DPM_FREQ, PPCLK_UCLK << 16).await?;
-                if min == 0 || min > max || max > u32::from(u16::MAX) {
-                    return Err(Error::Invalid);
+            // smu_v13_0_0_set_default_dpm_table. A clock whose DPM does not
+            // run gets Linux's one boot-value level there; NARF has no
+            // VBIOS boot clock table for SMU 13.0.0, so it gets no table.
+            let mut tables = Vec::new();
+            tables
+                .try_reserve_exact(DPM_TABLES.len())
+                .map_err(|_| Error::Allocation)?;
+            for (clock, feature) in DPM_TABLES {
+                if enabled & feature == 0 {
+                    continue;
                 }
-                Some((min as u16, max as u16))
-            } else {
-                None
+                let mut table = self.single_dpm_table(clock).await?;
+                if clock == PPCLK_GFXCLK {
+                    // The table's top level is capped at
+                    // SkuTable.DriverReportedClocks.GameClockAc, so every
+                    // reader (pp_dpm_sclk, `high`, pins) sees the cap.
+                    let top = table.levels.last_mut().ok_or(Error::Invalid)?;
+                    *top = crate::amdgpu_dpm_level::reported_gfx_max_mhz(
+                        *top,
+                        u16_at(&self.board, GAME_CLOCK_AC),
+                    );
+                }
+                tables.push((clock, table));
+            }
+            let bounds = |clock: u32| {
+                tables
+                    .iter()
+                    .find(|(c, _)| *c == clock)
+                    .and_then(|(_, t)| Some((*t.levels.first()?, *t.levels.last()?)))
             };
+            let (min, max) = bounds(PPCLK_GFXCLK).ok_or(Error::Invalid)?;
+            let uclk = bounds(PPCLK_UCLK).map(|(min, max)| (min as u16, max as u16));
             // Linux-AUTO soft ranges (smu_v13_0_set_soft_freq_limited_range
             // with automatic=true, as smu_late_init replays them):
             // soft-max 0xffff then soft-min 0, only for clocks whose
@@ -626,14 +803,17 @@ impl<I: Io> Engine<I> {
                     self.command(SET_SOFT_MIN, clk << 16).await?;
                 }
             }
-            Ok(PowerStatus {
-                allowed,
-                enabled,
-                gfx_min_mhz: min as u16,
-                gfx_max_mhz: max as u16,
-                uclk_mhz: uclk,
-                scpm,
-            })
+            Ok((
+                PowerStatus {
+                    allowed,
+                    enabled,
+                    gfx_min_mhz: min as u16,
+                    gfx_max_mhz: max as u16,
+                    uclk_mhz: uclk,
+                    scpm,
+                },
+                tables,
+            ))
         }
         .await;
         self.state = if result.is_ok() {
@@ -641,11 +821,12 @@ impl<I: Io> Engine<I> {
         } else {
             State::Failed
         };
-        if let Ok(power) = result {
+        result.map(|(power, tables)| {
             self.power = Some(power);
+            self.dpm = tables;
             self.protection = telemetry::protection_baseline(power.enabled);
-        }
-        result
+            power
+        })
     }
     /// A late reply completes the old read. Discard its payload before
     /// allowing any caller to zero the DMA buffer or submit another
@@ -769,34 +950,45 @@ impl<I: Io> Engine<I> {
         result
     }
     /// `smu_v13_0_set_single_dpm_table`'s enumeration, via
-    /// GetDpmFreqByIndex: index 0xff returns the level count (bit 31
-    /// set means fine-grained, only min/max are real levels), then
-    /// each index returns that level in MHz. The DPM level table
-    /// behind a `pp_dpm_*` file.
-    async fn dpm_levels(&mut self, clock: u32) -> Result<(Vec<u32>, bool), Error> {
-        self.begin_runtime()?;
-        let result = async {
-            let raw = self.command(DPM_FREQ_BY_INDEX, clock << 16 | 0xff).await?;
-            let fine_grained = raw & 0x8000_0000 != 0;
-            let count = crate::amdgpu_info_stats::last_dpm_index(raw)
-                .map(|last| last + 1)
-                .ok_or(Error::Invalid)?;
-            let mut levels = Vec::with_capacity(count as usize);
-            for index in 0..count {
-                let raw = self.command(DPM_FREQ_BY_INDEX, clock << 16 | index).await?;
-                levels.push(crate::amdgpu_info_stats::dpm_mhz(raw).ok_or(Error::Invalid)?);
-            }
-            Ok((levels, fine_grained))
+    /// GetDpmFreqByIndex: index 0xff returns the level count with bit 31
+    /// set for a fine-grained clock (Linux asks twice, for the count and
+    /// for `smu_v13_0_get_fine_grained_status`; one answer carries both),
+    /// then each index returns that level in MHz.
+    async fn single_dpm_table(&mut self, clock: u32) -> Result<DpmTable, Error> {
+        let raw = self.command(DPM_FREQ_BY_INDEX, clock << 16 | 0xff).await?;
+        let fine_grained = raw & 0x8000_0000 != 0;
+        let count = crate::amdgpu_info_stats::last_dpm_index(raw)
+            .map(|last| last + 1)
+            .ok_or(Error::Invalid)?;
+        let mut levels = Vec::new();
+        levels
+            .try_reserve_exact(count as usize)
+            .map_err(|_| Error::Allocation)?;
+        for index in 0..count {
+            let raw = self.command(DPM_FREQ_BY_INDEX, clock << 16 | index).await?;
+            levels.push(crate::amdgpu_info_stats::dpm_mhz(raw).ok_or(Error::Invalid)?);
         }
-        .await;
-        if result == Err(Error::Invalid) {
-            // A malformed read-only table is unknown metadata. The
-            // acknowledged mailbox remains reusable.
-            self.state = State::PowerReady;
-            result
-        } else {
-            self.end_sensor(result)
+        Ok(DpmTable {
+            levels,
+            fine_grained,
+        })
+    }
+    /// The boot-built DPM table for `clock` (`dpm_context->dpm_tables`), as
+    /// `smu_v13_0_0_emit_clk_levels` and `smu_v13_0_0_force_clk_levels`
+    /// read it: no PMFW message. `Unsupported` for a clock whose DPM does
+    /// not run (Linux shows its VBIOS boot clock, which NARF does not read).
+    fn dpm_levels(&self, clock: u32) -> Result<DpmTable, Error> {
+        if let Some(error) = self.runtime_error {
+            return Err(error);
         }
+        if self.power.is_none() {
+            return Err(Error::Busy);
+        }
+        self.dpm
+            .iter()
+            .find(|(c, _)| *c == clock)
+            .map(|(_, table)| table.clone())
+            .ok_or(Error::Unsupported)
     }
     /// `smu_v13_0_set_soft_freq_limited_range` for one PPCLK domain:
     /// SoftMax then SoftMin, with `SMU_V13_SOFT_FREQ_ROUND` (max + 1,
@@ -992,6 +1184,10 @@ impl Smu {
                 thermal_controller: 0,
                 limits: None,
                 power: None,
+                pg_flags: variant.soc21_pg_flags()
+                    & crate::amdgpu_rdna2::options::BootOptions::parse(narf_boot::args().raw())
+                        .pg_mask,
+                dpm: Vec::new(),
                 protection: 0,
                 gfx_level: GfxLevel::Auto,
                 metrics: None,
@@ -1057,10 +1253,11 @@ impl Smu {
     pub async fn set_ppt_limit(&mut self, watts: u32) -> Result<(), Error> {
         self.engine.set_ppt_limit(watts).await
     }
-    /// The DPM level table for `clock`, with whether the clock is
-    /// fine-grained. The table behind a `pp_dpm_*` file.
-    pub(crate) async fn dpm_levels(&mut self, clock: u32) -> Result<(Vec<u32>, bool), Error> {
-        self.engine.dpm_levels(clock).await
+    /// The DPM level table for `clock`, as boot power configuration built
+    /// it (GFXCLK's top level capped at GameClockAc). The table behind a
+    /// `pp_dpm_*` file.
+    pub(crate) fn dpm_levels(&self, clock: u32) -> Result<DpmTable, Error> {
+        self.engine.dpm_levels(clock)
     }
     /// Pin one PPCLK domain's soft min/max; see
     /// [`Engine::set_soft_range`].

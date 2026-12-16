@@ -2,21 +2,20 @@
 // SPDX-FileCopyrightText: NARF contributors
 // Linux kernel credits: see LICENSES.md.
 
-use super::super::profile::{DS_DCFCLK, GFX_ULV, SLEEP};
-fn smu14_resume_replays_factory_workload_before_low_power_readmission() -> TestResult {
+use super::super::profile::SLEEP;
+const DS_DCFCLK: u64 = 1 << 14;
+const GFX_ULV: u64 = 1 << 16;
+fn smu14_resume_replays_factory_workload_over_hw_init_deep_sleep() -> TestResult {
     let (_pool, mut old) = powered();
     run(old.set_power_profile(PowerProfile::Compute)).unwrap();
     let retained = old.profile;
-    // A fresh PMFW owner has bootstrap masks again. The retained profile is
-    // replayed before queue/media/display proof paths admit their sleep bits.
+    // A fresh PMFW owner runs every board deep sleep from hw_init again.
+    // The retained profile is replayed before queue/media/display proofs.
     let (_pool, mut resumed) = powered();
     assert_eq!(resumed.profile, PowerProfile::BootupDefault);
+    assert_eq!(resumed.power.unwrap().enabled & SLEEP, SLEEP & BOOT);
     run(resumed.set_power_profile(retained)).unwrap();
-    resumed.features |= GFX_ULV | DS_DCFCLK;
-    run(resumed.admit_sleep(GFX_ULV)).unwrap();
     run(resumed.enable_display_power()).unwrap();
-    run(resumed.deep_sleep_control()).unwrap();
-    run(resumed.admit_sleep(DS_DCFCLK)).unwrap();
     assert_eq!(resumed.profile, PowerProfile::Compute);
     assert_eq!(resumed.power.unwrap().enabled & SLEEP, 0);
     assert_eq!(
@@ -27,7 +26,7 @@ fn smu14_resume_replays_factory_workload_before_low_power_readmission() -> TestR
 }
 kernel_test_in!(
     "drivers/gpu/rdna4-policy",
-    smu14_resume_replays_factory_workload_before_low_power_readmission
+    smu14_resume_replays_factory_workload_over_hw_init_deep_sleep
 );
 use super::*;
 fn smu14_factory_workloads_use_linux_masks_and_preserve_limits() -> TestResult {
@@ -45,7 +44,15 @@ fn smu14_factory_workloads_use_linux_masks_and_preserve_limits() -> TestResult {
         let limits = e.limits;
         run(e.set_power_profile(profile)).unwrap();
         assert_eq!(e.profile, profile);
-        assert_eq!(e.power, power);
+        // COMPUTE also turns hw_init's deep sleep off; nothing else moves.
+        let sleep = if profile.compute() { SLEEP } else { 0 };
+        assert_eq!(
+            e.power,
+            power.map(|p| PowerStatus {
+                enabled: p.enabled & !sleep,
+                ..p
+            })
+        );
         assert_eq!(e.limits, limits);
         assert_eq!(
             e.io.commands
@@ -59,7 +66,7 @@ fn smu14_factory_workloads_use_linux_masks_and_preserve_limits() -> TestResult {
             .io
             .commands
             .iter()
-            .all(|&(m, _)| matches!(m, 0xc | 0xd | 0x24)));
+            .all(|&(m, _)| matches!(m, 0xc | 0xd | 0x24) || (sleep != 0 && m == 0xa)));
     }
     TestResult::Pass
 }
@@ -72,12 +79,8 @@ fn smu14_compute_sleep_policy_survives_later_display_and_media_admission() -> Te
     let (_pool, mut e) = powered();
     e.features |= SLEEP | (1 << 20);
     run(e.set_power_profile(PowerProfile::Compute)).unwrap();
-    run(e.admit_sleep(GFX_ULV)).unwrap();
     run(e.enable_display_power()).unwrap();
     assert_eq!(e.power.unwrap().enabled & SLEEP, 0);
-    run(e.deep_sleep_control()).unwrap();
-    assert_eq!(e.power.unwrap().enabled & SLEEP, 0);
-    run(e.admit_sleep(DS_DCFCLK)).unwrap();
     run(e.configure_media_power(true)).unwrap();
     assert_eq!(e.power.unwrap().enabled & SLEEP, 0);
     assert_ne!(e.power.unwrap().enabled & (1 << 20), 0);
@@ -98,32 +101,35 @@ kernel_test_in!(
     smu14_compute_sleep_policy_survives_later_display_and_media_admission
 );
 
-fn smu14_extra_sleep_requires_board_support_and_display_admission() -> TestResult {
+/// smu_v14_0_2_set_power_profile_mode: COMPUTE runs
+/// smu_v14_0_deep_sleep_control(false), every other profile (true), over
+/// its walk alone. DS_DCFCLK and GFX_ULV stay as hw_init left them, and a
+/// walk bit the board does not select is never sent.
+fn smu14_compute_walks_only_linux_deep_sleep_bits() -> TestResult {
     let (_pool, mut e) = powered();
-    assert_eq!(run(e.admit_sleep(DS_DCFCLK)), Err(Error::Busy));
-    assert!(e.io.commands.is_empty());
-    e.features &= !GFX_ULV;
-    let before = e.power;
-    run(e.admit_sleep(GFX_ULV)).unwrap();
-    assert_eq!(e.power, before);
-    assert!(!e
-        .io
-        .commands
-        .iter()
-        .any(|&(m, _)| matches!(m, 4 | 5 | 8 | 9)));
-    let (_pool, mut e) = displayed();
-    e.features |= DS_DCFCLK | GFX_ULV;
-    let old = e.power.unwrap();
-    let new = run(e.admit_sleep(DS_DCFCLK | GFX_ULV)).unwrap();
-    assert_eq!(new.allowed, old.allowed | DS_DCFCLK | GFX_ULV);
-    assert_eq!(new.enabled, old.enabled | DS_DCFCLK | GFX_ULV);
-    assert!(e.io.commands.contains(&(8, (DS_DCFCLK | GFX_ULV) as u32)));
-    assert_eq!(run(e.admit_sleep(1 << 17)), Err(Error::Invalid));
+    let boot = e.power.unwrap().enabled;
+    assert_eq!(boot & (DS_DCFCLK | GFX_ULV), DS_DCFCLK | GFX_ULV);
+    run(e.set_power_profile(PowerProfile::Compute)).unwrap();
+    let off = SLEEP & BOOT;
+    assert!(e.io.commands.contains(&(0xa, off as u32)));
+    assert!(!e.io.commands.iter().any(|&(m, _)| matches!(m, 4 | 5)));
+    let power = e.power.unwrap();
+    assert_eq!(power.enabled, boot & !off);
+    assert_eq!(power.allowed, boot);
+    e.io.commands.clear();
+    run(e.set_power_profile(PowerProfile::Video)).unwrap();
+    assert!(e.io.commands.contains(&(8, off as u32)));
+    assert_eq!(e.power.unwrap().enabled, boot);
+    let (_pool, mut e) = powered();
+    e.features &= !(1 << 15);
+    run(e.set_power_profile(PowerProfile::Compute)).unwrap();
+    assert!(e.io.commands.contains(&(0xa, (off & !(1 << 15)) as u32)));
+    assert_ne!(e.power.unwrap().enabled & (1 << 15), 0);
     TestResult::Pass
 }
 kernel_test_in!(
     "drivers/gpu/rdna4-policy",
-    smu14_extra_sleep_requires_board_support_and_display_admission
+    smu14_compute_walks_only_linux_deep_sleep_bits
 );
 
 fn smu14_profile_rejection_and_partial_failure_publish_only_accepted_profiles() -> TestResult {
@@ -137,8 +143,6 @@ fn smu14_profile_rejection_and_partial_failure_publish_only_accepted_profiles() 
     assert_eq!(e.profile, PowerProfile::BootupDefault);
     e.io.reject = None;
     run(e.set_power_profile(PowerProfile::Video)).unwrap();
-    e.features |= GFX_ULV;
-    run(e.admit_sleep(GFX_ULV)).unwrap();
     e.io.reject = Some(0x24);
     assert_eq!(
         run(e.set_power_profile(PowerProfile::Compute)),

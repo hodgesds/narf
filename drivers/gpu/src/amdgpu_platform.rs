@@ -2303,43 +2303,57 @@ impl narf_power::system_pm::AsyncSystemPm for GraphicsSystemPm {
 /// `amdgpu.rdna2_accel` on, the switch the discrete boot turns this on with.
 /// `amdgpu_device_ip_late_init`'s `set_pg_state(GATE)` for GFX, once clients
 /// are served: power gating on and GFXOFF allowed after its delay. Failure is
-/// reported; graphics stays up with GFX powered.
+/// reported; graphics stays up with GFX powered. Served or not, the
+/// coordinator then answers the APU perf-level owner's boot level, once per
+/// boot.
 async fn gate_graphics(graphics: &mut crate::amdgpu_raphael_boot::ColdBoot) {
     use core::fmt::Write as _;
-    if !graphics.queues_verified() {
-        return;
+    if graphics.queues_verified() {
+        if let Err(error) = graphics.gate_gfx().await {
+            let _ = writeln!(narf_console::Writer, "amdgpu: raphael GFX gate {error:?}");
+        }
     }
-    if let Err(error) = graphics.gate_gfx().await {
-        let _ = writeln!(narf_console::Writer, "amdgpu: raphael GFX gate {error:?}");
-    }
+    let mailbox = crate::amdgpu_smu_apu_telemetry::Coordinator::Raphael(graphics.smu_mut());
+    crate::amdgpu_apu_platform::apply_boot_level(mailbox).await;
 }
-/// `amdgpu_device_ip_late_init`'s `set_pg_state(GATE)` for Phoenix GFX,
-/// once clients are served: power gating on and GFXOFF allowed after its
-/// delay. There is no clock-gating owner yet, so the clocks stay ungated.
-/// Failure is reported; graphics stays up with GFX powered.
+/// `amdgpu_device_ip_late_init` for Phoenix GFX, once clients are served:
+/// `set_cg_state(GATE)` (GC11 clock gating), then `set_pg_state(GATE)`
+/// (power gating on and GFXOFF allowed after its delay;
+/// `gfx_v11_0_set_powergating_state` for GC 11.0.1/11.0.4). Linux gates at
+/// late init whether or not clients exist, and a client job takes no GFXOFF
+/// reference: its ring writes go to memory and the doorbell, and the doorbell
+/// wakes GFX. Nothing on the Phoenix client path reads or writes GC registers
+/// from the CPU (fences and pointers are writeback memory, the TLB flush is a
+/// ring packet, `READ_MMR_REG` answers from the boot topology, and the
+/// timestamp is SMUIO's), so the same holds here.
+/// Failure is reported; graphics stays up with GFX powered. Served or not,
+/// the coordinator then answers the APU perf-level owner's boot level, once
+/// per boot.
 async fn gate_graphics_phoenix(graphics: &mut crate::amdgpu_phoenix_boot::PhoenixColdBoot) {
     use core::fmt::Write as _;
-    if !graphics.queues_verified() || graphics.has_clients() {
-        // Client frames require powered GC. Keep boot's GFXOFF exclusion
-        // until a per-job power reference and idle owner are implemented.
-        return;
+    if graphics.queues_verified() {
+        if let Err(error) = graphics.gate_gfx().await {
+            let _ = writeln!(narf_console::Writer, "amdgpu: phoenix GFX gate {error:?}");
+        }
     }
-    if let Err(error) = graphics.gate_gfx().await {
-        let _ = writeln!(narf_console::Writer, "amdgpu: phoenix GFX gate {error:?}");
-    }
+    let mailbox = crate::amdgpu_smu_apu_telemetry::Coordinator::Phoenix(graphics.smu_mut());
+    crate::amdgpu_apu_platform::apply_boot_level(mailbox).await;
 }
-/// `amdgpu_device_ip_late_init`'s `set_pg_state(GATE)` for Strix GFX,
-/// once clients are served: power gating on and GFXOFF allowed after its
-/// delay. There is no clock-gating owner yet, so the clocks stay ungated.
-/// Failure is reported; graphics stays up with GFX powered.
+/// `amdgpu_device_ip_late_init` for Strix GFX once clients are served:
+/// `set_cg_state(GATE)` (GC11 clock gating), then `set_pg_state(GATE)`
+/// (power gating on and GFXOFF allowed after its delay). Failure is
+/// reported; graphics stays up with GFX powered. Served or not, the
+/// coordinator then answers the APU perf-level owner's boot level, once per
+/// boot.
 async fn gate_graphics_strix(graphics: &mut crate::amdgpu_strix_boot::StrixColdBoot) {
     use core::fmt::Write as _;
-    if !graphics.queues_verified() {
-        return;
+    if graphics.queues_verified() {
+        if let Err(error) = graphics.gate_gfx().await {
+            let _ = writeln!(narf_console::Writer, "amdgpu: strix GFX gate {error:?}");
+        }
     }
-    if let Err(error) = graphics.gate_gfx().await {
-        let _ = writeln!(narf_console::Writer, "amdgpu: strix GFX gate {error:?}");
-    }
+    let mailbox = crate::amdgpu_smu_apu_telemetry::Coordinator::Strix(graphics.smu_mut());
+    crate::amdgpu_apu_platform::apply_boot_level(mailbox).await;
 }
 /// `gfx_off_delay_work`: deliver `allow` [`DELAY_MS`] from now to the
 /// coordinator that scheduled it. A disable request in between, or a newer
@@ -2380,7 +2394,8 @@ fn serve_clients(graphics: &mut crate::amdgpu_raphael_boot::ColdBoot) {
     );
 }
 /// Publish the native Phoenix submitter after fresh preamble/frame proofs.
-/// S3/s0ix remain unavailable; client queue lifetime retains GFXOFF exclusion.
+/// S3/s0ix remain unavailable. GFX is gated afterwards, clients or not
+/// ([`gate_graphics_phoenix`]).
 async fn serve_clients_phoenix(
     graphics: &mut crate::amdgpu_phoenix_boot::PhoenixColdBoot,
     versions: Option<(crate::amdgpu_info_navi22::Firmware, u32)>,
@@ -3074,6 +3089,22 @@ impl Graphics {
     }
     pub(crate) fn get_strix(&mut self) -> Option<&mut crate::amdgpu_strix_boot::StrixColdBoot> {
         self.0.as_mut()?.graphics_strix.as_mut()
+    }
+    /// The native coordinator's PMFW mailbox for the APU telemetry owner:
+    /// that coordinator owns the mailbox, so its table messages go through it.
+    pub(crate) fn apu_table_mailbox(
+        &mut self,
+    ) -> Option<crate::amdgpu_smu_apu_telemetry::Coordinator<'_>> {
+        use crate::amdgpu_smu_apu_telemetry::Coordinator;
+        let display = self.0.as_mut()?;
+        if let Some(phoenix) = display.graphics_phoenix.as_deref_mut() {
+            return Some(Coordinator::Phoenix(phoenix.smu_mut()));
+        }
+        if let Some(strix) = display.graphics_strix.as_mut() {
+            return Some(Coordinator::Strix(strix.smu_mut()));
+        }
+        let raphael = display.graphics.as_mut()?;
+        Some(Coordinator::Raphael(raphael.smu_mut()))
     }
     /// The coordinator with the PSP session that loaded its VCN.
     pub(crate) fn media(

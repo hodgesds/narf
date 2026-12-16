@@ -96,16 +96,13 @@ impl Levels {
             .filter(|&khz| khz >= self.range(clock).min_khz())
             .ok_or(Error::Invalid)
     }
-    pub fn plan(&self, display_khz: u32, pixel_khz: u32, dcf_khz: u32) -> Result<Plan, Error> {
+    /// The DENTIST plan for a modeset's DISPCLK and DPPCLK.
+    pub fn plan(&self, display_khz: u32, pixel_khz: u32) -> Result<Plan, Error> {
         let (display_did, display_khz) = self.quantize(Clock::Display, display_khz)?;
         let (pixel_did, pixel_khz) = self.quantize(Clock::Pixel, pixel_khz)?;
-        if dcf_khz == 0 || dcf_khz > self.range(Clock::Dcf).max_khz() {
-            return Err(Error::Invalid);
-        }
         Ok(Plan {
             display_khz,
             pixel_khz,
-            dcf_khz: dcf_khz.max(self.range(Clock::Dcf).min_khz()),
             display_did,
             pixel_did,
             vco_khz: self.vco_khz,
@@ -130,7 +127,6 @@ impl Levels {
 pub struct Plan {
     pub display_khz: u32,
     pub pixel_khz: u32,
-    pub dcf_khz: u32,
     display_did: u8,
     pixel_did: u8,
     vco_khz: u32,
@@ -171,6 +167,30 @@ fn vco(pll: u32) -> Result<u32, Error> {
 }
 // linux: n/a (dcn3_clk_mgr_construct: dentist_vco_freq_khz = 3650000 fallback)
 const DENTIST_VCO_KHZ: u32 = 3_650_000;
+/// What `dcn3_update_clocks` reads of a context's `bw.dcn.clk` besides
+/// DISPCLK and DPPCLK, as `dcn20_calculate_dlg_params` fills it from the
+/// DML plan; also the clock owner's `clk_mgr_base->clks` cache of the same.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct DcClocks {
+    /// The DCEFCLK hard minimum (`DCFCLK`, at least `min_dcfclk`).
+    pub dcfclk_khz: u32,
+    /// `SetMinDeepSleepDcefclk` (`DCFCLKDeepSleep`).
+    pub dcfclk_deep_sleep_khz: u32,
+    /// The UCLK hard minimum while p-state switching is supported
+    /// (`DRAMSpeed * 1000 / 16` of the chosen state).
+    pub dramclk_khz: u32,
+    /// `DRAMClockChangeSupport != dm_dram_clock_change_unsupported`.
+    pub p_state_change_support: bool,
+}
+/// `should_set_clock`: raise at once, lower only when it is safe.
+fn should_set_clock(safe_to_lower: bool, calc: u32, cur: u32) -> bool {
+    (safe_to_lower && calc < cur) || calc > cur
+}
+/// `should_update_pstate_support`: losing support applies before the
+/// update (`!safe_to_lower`), gaining it only after (`safe_to_lower`).
+fn should_update_pstate_support(safe_to_lower: bool, calc: bool, cur: bool) -> bool {
+    cur != calc && calc == safe_to_lower
+}
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum State {
     Dormant,
@@ -267,6 +287,19 @@ struct Engine<I: Io> {
     /// Shared PHYCLK must cover every active or verified DP link. This
     /// owner conservatively retains its peak until GPU restart.
     phy_floor_mhz: u16,
+    /// `clk_mgr_base->clks`: what was last sent (`dcn3_init_clocks` zeroes
+    /// it with p-state support set).
+    clks: DcClocks,
+    /// `clks.prev_p_state_change_support`.
+    prev_p_state: bool,
+    /// The last context's clocks and stream count, which a change of
+    /// `memory_dpm` re-applies.
+    requested: Option<(DcClocks, u8)>,
+    /// The memory DPM opt-in (`amdgpu_navi22_power_policy`'s `MemoryDpm`):
+    /// until granted, DC's p-state support is withheld from PMFW and UCLK
+    /// stays at its top level, the state `dcn3_update_clocks` sets without
+    /// p-state support.
+    memory_dpm: bool,
 }
 impl<I: Io> Engine<I> {
     fn access<T>(&mut self, f: impl FnOnce(&mut I) -> T) -> Result<T, Error> {
@@ -478,12 +511,115 @@ impl<I: Io> Engine<I> {
         };
         result
     }
-    async fn prepare(&mut self, plan: Plan, dentist: &mut impl Dentist) -> Result<(), Error> {
-        self.prepare_displays(plan, dentist, 1).await
+    /// `dcn3_update_clocks` up to DPPCLK: the stream count, the DCEFCLK hard
+    /// minimum, the deep-sleep DCEFCLK, then the UCLK hard minimum by p-state
+    /// support. Each clock rises at once and falls only when `safe_to_lower`
+    /// (`should_set_clock`); losing p-state support pins UCLK at its top level
+    /// before an update, gaining it releases UCLK to `dramclk` only after.
+    /// DC sets no SOCCLK or FCLK floor. Runs inside an owner transition.
+    async fn update_dc(
+        &mut self,
+        new: DcClocks,
+        displays: u8,
+        safe_to_lower: bool,
+    ) -> Result<(), Error> {
+        let levels = self.levels.ok_or(Error::Invalid)?;
+        self.requested = Some((new, displays));
+        if (displays == 0) == safe_to_lower {
+            self.notify(DISPLAYS, u32::from(displays)).await?;
+        }
+        if should_set_clock(safe_to_lower, new.dcfclk_khz, self.clks.dcfclk_khz) {
+            self.clks.dcfclk_khz = new.dcfclk_khz;
+            self.floor(Clock::Dcf, new.dcfclk_khz).await?;
+        }
+        if should_set_clock(
+            safe_to_lower,
+            new.dcfclk_deep_sleep_khz,
+            self.clks.dcfclk_deep_sleep_khz,
+        ) {
+            self.clks.dcfclk_deep_sleep_khz = new.dcfclk_deep_sleep_khz;
+            self.notify(DEEP_SLEEP_MIN, new.dcfclk_deep_sleep_khz.div_ceil(1000))
+                .await?;
+        }
+        self.prev_p_state = self.clks.p_state_change_support;
+        let p_state = new.p_state_change_support && self.memory_dpm;
+        if should_update_pstate_support(safe_to_lower, p_state, self.clks.p_state_change_support) {
+            self.clks.p_state_change_support = p_state;
+            // "to disable P-State switching, set UCLK min = max"
+            if !p_state {
+                self.floor(Clock::Memory, levels.range(Clock::Memory).max_khz())
+                    .await?;
+            }
+        }
+        // The cache follows even while p-state support pins UCLK.
+        let mut update_uclk = false;
+        if should_set_clock(safe_to_lower, new.dramclk_khz, self.clks.dramclk_khz) {
+            self.clks.dramclk_khz = new.dramclk_khz;
+            update_uclk = true;
+        }
+        if self.clks.p_state_change_support && (update_uclk || !self.prev_p_state) {
+            self.floor(Clock::Memory, self.clks.dramclk_khz).await?;
+        }
+        Ok(())
+    }
+    /// The UCLK hard minimum now in force, MHz.
+    fn uclk_floor_mhz(&self) -> Result<u32, Error> {
+        let levels = self.levels.ok_or(Error::Invalid)?;
+        let khz = if self.clks.p_state_change_support {
+            self.clks.dramclk_khz
+        } else {
+            levels.range(Clock::Memory).max_khz()
+        };
+        self.floor_mhz(Clock::Memory, khz)
+    }
+    /// A runtime `dcn3_update_clocks` for the running context's update.
+    async fn update_clocks(
+        &mut self,
+        new: DcClocks,
+        displays: u8,
+        safe_to_lower: bool,
+    ) -> Result<(), Error> {
+        if self.state != State::Configured {
+            return Err(Error::Busy);
+        }
+        if displays > 6 {
+            return Err(Error::Invalid);
+        }
+        let resume = self.begin_runtime()?;
+        let result = self.update_dc(new, displays, safe_to_lower).await;
+        self.state = if result.is_ok() {
+            resume
+        } else {
+            State::Failed
+        };
+        result
+    }
+    /// Grant or withdraw memory DPM, then re-apply the running context's
+    /// clocks: granting releases UCLK to its `dramclk` the way an update
+    /// gaining p-state support does after it latched (`safe_to_lower`; the
+    /// programmed p-state watermarks already allow the switch), withdrawing
+    /// pins it before anything else changes. Returns the UCLK floor in MHz.
+    async fn memory_dpm(&mut self, granted: bool) -> Result<u32, Error> {
+        if self.state != State::Configured {
+            return Err(Error::Busy);
+        }
+        let (clocks, displays) = self.requested.ok_or(Error::Invalid)?;
+        self.memory_dpm = granted;
+        self.update_clocks(clocks, displays, granted).await?;
+        self.uclk_floor_mhz()
+    }
+    async fn prepare(
+        &mut self,
+        plan: Plan,
+        clocks: DcClocks,
+        dentist: &mut impl Dentist,
+    ) -> Result<(), Error> {
+        self.prepare_displays(plan, clocks, dentist, 1).await
     }
     async fn prepare_displays(
         &mut self,
         plan: Plan,
+        clocks: DcClocks,
         dentist: &mut impl Dentist,
         displays: u8,
     ) -> Result<(), Error> {
@@ -496,22 +632,19 @@ impl<I: Io> Engine<I> {
         }
         let levels = self.levels.ok_or(Error::Invalid)?;
         // Revalidate public frequency fields, provenance and both divider ids.
-        if levels.plan(plan.display_khz, plan.pixel_khz, plan.dcf_khz)? != plan {
+        if levels.plan(plan.display_khz, plan.pixel_khz)? != plan {
             return Err(Error::Invalid);
         }
         self.access(|io| io.idle())??;
         self.state = State::InFlight;
         let result = async {
-            // dcn3_update_clocks: request only display-owned floors. DCN30
-            // admission uses DCFCLK as its fabric clock; Linux does not set
-            // separate SOC/FCLK floors or send the unused DF C-state message.
-            // Pin UCLK at the top board state to disable p-state switching.
-            self.notify(DISPLAYS, u32::from(displays)).await?;
-            self.floor(Clock::Dcf, plan.dcf_khz).await?;
-            self.notify(DEEP_SLEEP_MIN, plan.dcf_khz.div_ceil(1000))
-                .await?;
-            self.floor(Clock::Memory, levels.range(Clock::Memory).max_khz())
-                .await?;
+            // dcn3_update_clocks with every OTG idle: prepare_bandwidth's
+            // pass raises, optimize_bandwidth's lowers; nothing fetches in
+            // between. Only display-owned floors: DCN30 admission uses
+            // DCFCLK as its fabric clock, and Linux sets no SOC/FCLK floor
+            // nor sends the unused DF C-state message.
+            self.update_dc(clocks, displays, false).await?;
+            self.update_dc(clocks, displays, true).await?;
             self.floor(Clock::Pixel, plan.pixel_khz).await?;
             self.floor(Clock::Display, plan.display_khz).await?;
             // Check again after firmware waits, and before touching DENTIST.
@@ -580,6 +713,13 @@ impl ClockManager {
                 levels: None,
                 applied: None,
                 phy_floor_mhz: 0,
+                clks: DcClocks {
+                    p_state_change_support: true,
+                    ..DcClocks::default()
+                },
+                prev_p_state: true,
+                requested: None,
+                memory_dpm: false,
             },
             dccg,
         })
@@ -609,21 +749,46 @@ impl ClockManager {
     ) -> Result<Levels, Error> {
         self.engine.start(power).await
     }
-    /// Configure a single-display mode with all six OTGs and DIG streams idle.
-    /// The SMU display/memory DPM policy must have been enabled by the retained
-    /// Navi22 SMU owner. Floors remain pinned on failure; no rollback guesses.
-    pub async fn prepare(&mut self, plan: Plan) -> Result<(), Error> {
-        self.engine.prepare(plan, &mut self.dccg).await?;
+    /// Configure a single-display mode with all six OTGs and DIG streams idle:
+    /// the context's DC clocks, then the DENTIST `plan`. The SMU display/memory
+    /// DPM policy must have been enabled by the retained Navi22 SMU owner.
+    /// Floors remain pinned on failure; no rollback guesses.
+    pub async fn prepare(&mut self, plan: Plan, clocks: DcClocks) -> Result<(), Error> {
+        self.engine.prepare(plan, clocks, &mut self.dccg).await?;
         self.dccg.set_reference_dppclk(plan.pixel_khz);
         Ok(())
     }
     /// Joint modeset: report the admitted streams rather than one display.
-    pub(crate) async fn prepare_displays(&mut self, plan: Plan, displays: u8) -> Result<(), Error> {
+    pub(crate) async fn prepare_displays(
+        &mut self,
+        plan: Plan,
+        clocks: DcClocks,
+        displays: u8,
+    ) -> Result<(), Error> {
         self.engine
-            .prepare_displays(plan, &mut self.dccg, displays)
+            .prepare_displays(plan, clocks, &mut self.dccg, displays)
             .await?;
         self.dccg.set_reference_dppclk(plan.pixel_khz);
         Ok(())
+    }
+    /// `dcn3_update_clocks` for an update of the running `displays`-stream
+    /// context: `prepare_bandwidth` (`safe_to_lower` false) before it is
+    /// programmed, `optimize_bandwidth` (true) once it latched. DISPCLK and
+    /// DPPCLK are modeset-only here (the plane planner admits no update that
+    /// needs more).
+    pub(crate) async fn update_clocks(
+        &mut self,
+        clocks: DcClocks,
+        displays: u8,
+        safe_to_lower: bool,
+    ) -> Result<(), Error> {
+        self.engine
+            .update_clocks(clocks, displays, safe_to_lower)
+            .await
+    }
+    /// `clk_mgr_base->clks`: what the owner last sent.
+    pub fn dc_clocks(&self) -> DcClocks {
+        self.engine.clks
     }
     /// `dcn30_notify_link_rate_change`: the PHYCLK hard minimum for a DP link
     /// at `khz` (link rate code x 27 MHz).
@@ -649,19 +814,24 @@ impl ClockManager {
         self.dccg.update_dpp_dto(pipe, khz)
     }
 }
-/// Opt-in power saving (amdgpu_navi22_power_policy): release or restore the
-/// memory/fabric floors `prepare` pinned. `dcn3_update_clocks` sets the UCLK
-/// hard minimum to DML's dramclk when p-state switching is supported and to
-/// the top level when not; the caller passes the admitted value.
+/// Opt-in power saving (amdgpu_navi22_power_policy): the memory DPM grant.
+/// With it, `dcn3_update_clocks` sets the UCLK hard minimum to DML's
+/// `dramclk` while the context supports p-state switching and to the top
+/// level while it does not; without it UCLK stays at the top level. DC sets
+/// no FCLK hard minimum, so neither does this.
 impl ClockManager {
-    pub(crate) async fn hard_min(&mut self, clock: Clock, khz: u32) -> Result<(), Error> {
-        if self.engine.state != State::Configured {
-            return Err(Error::Busy);
-        }
-        if !matches!(clock, Clock::Memory | Clock::Fabric) {
-            return Err(Error::Invalid);
-        }
-        self.engine.runtime_floor(clock, khz).await
+    /// Grant or withdraw memory DPM on the configured context, re-applying
+    /// its clocks; the UCLK hard minimum now in force, MHz.
+    pub async fn memory_dpm(&mut self, granted: bool) -> Result<u32, Error> {
+        self.engine.memory_dpm(granted).await
+    }
+    /// Carry a grant made on an earlier owner into this one before its
+    /// first modeset (a relit or re-planned display).
+    pub(crate) fn grant_memory_dpm(&mut self, granted: bool) {
+        self.engine.memory_dpm = granted;
+    }
+    pub fn memory_dpm_granted(&self) -> bool {
+        self.engine.memory_dpm
     }
 }
 /// `dcn3_notify_wm_ranges`' three DAL messages, and nothing else.

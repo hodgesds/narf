@@ -19,7 +19,7 @@
 //! `power1_cap` is writable (amdgpu_hwmon_set_power_cap: microwatts to watts,
 //! checked against `power1_cap_{min,max}`) and reads
 //! `smu->current_power_limit`, not PMFW. Factory workload controls below
-//! change only the selected heuristics and previously admitted sleep bits.
+//! change only the selected heuristics and the workload's deep sleep.
 use crate::amdgpu_smu_navi48 as smu;
 use crate::amdgpu_smu_navi48_telemetry::{Limits, Metrics, CRIT_HYST_MILLI};
 use alloc::{string::String, vec::Vec};
@@ -27,20 +27,6 @@ use core::sync::atomic::{AtomicU64, Ordering};
 use narf_filesystem::FsError;
 use narf_lib::{mutex::Mutex, sync::IrqSafeSpinLock};
 static GENERATION: AtomicU64 = AtomicU64::new(0);
-static GFX_ULV_ALLOWED: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(true);
-static DCF_SLEEP_ALLOWED: core::sync::atomic::AtomicBool =
-    core::sync::atomic::AtomicBool::new(true);
-/// Boot policy, before native ownership is constructed.
-pub fn set_extra_sleep(gfx_ulv: bool, dcf_sleep: bool) {
-    GFX_ULV_ALLOWED.store(gfx_ulv, Ordering::Release);
-    DCF_SLEEP_ALLOWED.store(dcf_sleep, Ordering::Release);
-}
-pub(crate) fn gfx_ulv_requested() -> bool {
-    GFX_ULV_ALLOWED.load(Ordering::Acquire)
-}
-pub(crate) fn dcf_sleep_requested() -> bool {
-    DCF_SLEEP_ALLOWED.load(Ordering::Acquire)
-}
 #[path = "amdgpu_navi48_thermal.rs"]
 pub mod thermal;
 
@@ -541,26 +527,23 @@ pub(crate) fn publish(limits: Option<Limits>) -> Option<u32> {
         store,
     );
     if let Some(index) = index {
-        CLASS_INDEX.store(index, core::sync::atomic::Ordering::Release);
+        DEVICE_NODE.class_node(index, publish_device);
     }
     index
 }
 
-/// The `/sys/class/hwmon/hwmon<N>` index this owner published, for the
+/// The class node's index and the PCI device directory, for the
 /// device-directory node of the same device.
-static CLASS_INDEX: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(u32::MAX);
-static DEVICE_PUBLISHED: core::sync::atomic::AtomicBool =
-    core::sync::atomic::AtomicBool::new(false);
+static DEVICE_NODE: crate::amdgpu_hwmon::DeviceNode = crate::amdgpu_hwmon::DeviceNode::new();
 
 /// Publish this card's hwmon node under its PCI device directory
 /// (`.../device/hwmon/hwmon<N>`), the Linux path, with the same attributes
-/// as the class node. No-op until the class node exists; a re-populate
-/// finds the existing node.
+/// as the class node, once both exist, in whichever order they arrive
+/// ([`crate::amdgpu_hwmon::DeviceNode`]).
 pub(crate) fn publish_device_hwmon(dev_kobj: &alloc::sync::Arc<narf_filesystem::sysfs::Kobject>) {
-    let index = CLASS_INDEX.load(core::sync::atomic::Ordering::Acquire);
-    if index == u32::MAX || DEVICE_PUBLISHED.swap(true, core::sync::atomic::Ordering::AcqRel) {
-        return;
-    }
+    DEVICE_NODE.device_dir(dev_kobj, publish_device);
+}
+fn publish_device(dev_kobj: &alloc::sync::Arc<narf_filesystem::sysfs::Kobject>, index: u32) {
     let limits = snapshot().and_then(|s| s.limits);
     crate::amdgpu_hwmon::publish_under_device(
         dev_kobj,

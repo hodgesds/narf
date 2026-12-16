@@ -18,7 +18,8 @@
 //!   ignores it); so does this.
 //!
 //! In Linux `PP_GFXOFF_MASK` gates all of it; here GFXOFF is disabled until
-//! the admitted `amdgpu.rdna2_pg` policy starts the controller, and
+//! the admitted `amdgpu.rdna2_pg` policy (`gfxoff` is in the default list)
+//! starts the controller, and
 //! while cleanly disabled [`Reference::acquire`] is a no-op that never touches the
 //! SMU. Queue submission and every other GC MMIO path take a [`Reference`]
 //! for the duration of the access (doorbell writes alone wake GC in hardware,
@@ -41,7 +42,7 @@ pub enum Error {
     /// An allow/disallow failed or was cancelled: GC power is unknown, so every
     /// later request is refused until the device is reset.
     Failed,
-    /// `start` on a controller that is running or was stopped this boot.
+    /// `start` on a controller that is already running.
     Busy,
 }
 
@@ -72,7 +73,6 @@ pub(crate) struct Controller {
     generation: u64,
     /// Bumped by stop/reset; references from an older epoch release nothing.
     epoch: u64,
-    stopped: bool,
     /// `RESETS` value this state belongs to.
     resets: u64,
 }
@@ -89,18 +89,19 @@ impl Controller {
             },
             generation: 0,
             epoch: 0,
-            stopped: false,
             resets: 0,
         }
     }
     pub(crate) fn status(&self) -> Status {
         self.status
     }
-    /// Turn the controller on in Linux's init state (count 1, GFX on). The
-    /// caller enabled `FEATURE_GFXOFF` and sent `DisallowGfxOff`. Once per
-    /// boot: a stopped controller stays stopped.
+    /// Turn the controller on in Linux's init state (count 1, GFX on):
+    /// FEATURE_GFXOFF runs disallowed (SMU hw_init enabled it, or the opt-in
+    /// enabled it and sent `DisallowGfxOff`). A stopped or reset controller
+    /// starts again in a new epoch, as each GATE after an UNGATE or a
+    /// re-init does in Linux.
     pub(crate) fn start(&mut self) -> Result<(), Error> {
-        if self.status.enabled || self.stopped {
+        if self.status.enabled {
             return Err(Error::Busy);
         }
         self.status = Status {
@@ -194,14 +195,14 @@ impl Controller {
         self.forget();
         result
     }
-    /// Device reset: PMFW state is gone; forget everything, stay off.
+    /// Device reset: PMFW state is gone; forget everything, stay off until
+    /// the next [`start`](Self::start).
     fn forget(&mut self) {
         let (epoch, generation, resets) = (self.epoch + 1, self.generation + 1, self.resets);
         *self = Self::new();
         self.epoch = epoch;
         self.generation = generation;
         self.resets = resets;
-        self.stopped = true;
     }
 }
 
@@ -322,8 +323,9 @@ async fn delayed(epoch: u64, generation: u64) {
 }
 
 /// Start GFXOFF and gate it (`set_powergating_state(GATE)`): the first
-/// allow is sent after [`DELAY_MS`]. The caller (opt-in path, owner lock
-/// released) already enabled `FEATURE_GFXOFF` and sent `DisallowGfxOff`.
+/// allow is sent after [`DELAY_MS`]. FEATURE_GFXOFF runs disallowed (SMU
+/// hw_init, or the opt-in path's enable and `DisallowGfxOff`); the owner
+/// lock is released.
 pub(crate) async fn start() -> Result<(), Error> {
     if FAILED.load(Ordering::Acquire) {
         return Err(Error::Failed);

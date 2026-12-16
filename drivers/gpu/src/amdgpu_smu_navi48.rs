@@ -29,47 +29,27 @@ const METRICS_CACHE_NS: u64 = 1_000_000;
 const COMBO_BYTES: usize = 5812;
 const DRIVER_BYTES: usize = 1344;
 const POWER_BYTES: usize = 4468;
+/// `SkuTable.DriverReportedClocks.GameClockAc` in the combo table
+/// (`DriverReportedClocks_t` is the 28 bytes before MsgLimits at 3976).
+const GAME_CLOCK_AC: usize = 3950;
 const REQUIRED: u64 = (1 << 1) | (1 << 23) | (1 << 28) | (1 << 36);
 const DISPLAY: u64 = (1 << 3) | (1 << 4) | (1 << 5) | (1 << 7);
-// Keep boot display/memory/link clocks fixed until DCN owns their constraints.
-// SMU throttlers, fan/thermal shutdown and electrical protections stay enabled.
-// FEATURE_BACO_BIT (19): runtime PM's BACO/BAMACO needs PMFW's BACO feature
-// running (smu_v14_0_get_bamaco_support); Linux allows every feature.
-const ALLOWED: u64 = REQUIRED
-    | (1 << 0)
-    | FEATURE_BACO
-    | (1 << 25)
-    | (1 << 26)
-    | (1 << 27)
-    | (1 << 29)
-    | (1 << 37)
-    | (1 << 38)
-    | (1 << 41)
-    | (1 << 46)
-    | (1 << 48)
-    | (1 << 49)
-    | (1 << 50)
-    | (1 << 51)
-    | (1 << 55)
-    | (1 << 56)
-    | (1 << 57)
-    | (1 << 58);
+// smu_v14_0_2_init_allowed_features allows every feature at SMU hw_init
+// (smu_feature_list_set_all) and EnableAllSmuFeatures starts whatever the
+// board's FeaturesToRun selects: GFX/memory/fabric/link DPM, every deep
+// sleep, GFX_ULV, GFXOFF, memory-voltage scaling, DF C-states, PMFW's own
+// idle states and all protections, before any display or engine owner
+// exists. The driver cooperation some of them need is PCIe link levels
+// (`update_pcie_parameters`, before EnableAll), the GFXOFF request count
+// (`gfxoff`), the workload's deep-sleep walk (`profile`) and DF C-states
+// disallowed before a reset or suspend (`set_df_cstate`). Only MM_DPM and
+// DS_VCN wait for the retained media owner's proved DPG transition.
+const MEDIA: u64 = crate::amdgpu_navi48_media_power::FEATURES;
 // Autonomous protection PMFW must keep running once boot enabled it:
 // THROTTLERS (PPT/TDC/thermal), GTHR, ACDC, VR0HOT, FW_CTF, FAN_CONTROL and
 // FAN_ABNORMAL. Linux never disables these at runtime; neither does narf.
 const PROTECTION: u64 =
     (1 << 23) | (1 << 25) | (1 << 26) | (1 << 27) | (1 << 28) | (1 << 29) | (1 << 57);
-// smu_v14_0_deep_sleep_control's walk as smu_v14_0_2_ppt.c maps it, in its
-// order: DS_GFXCLK, DS_UCLK, DS_FCLK, DS_SOCCLK, DS_LCLK (then DS_VCN, left
-// out until the proved media DPG transition; DS_MP0CLK and DS_MP1CLK have
-// no SMU 14.0.2 bit).
-const DEEP_SLEEP_WALK: [(u64, &str); 5] = [
-    (1 << 10, "GFXCLK"),
-    (1 << 15, "UCLK"),
-    (1 << 12, "FCLK"),
-    (1 << 11, "SOCCLK"),
-    (1 << 13, "LCLK"),
-];
 /// `PPCLK_GFXCLK` / `PPCLK_UCLK` — GPU shader / memory clock ids for
 /// `GetDpmFreqByIndex`, shared with the platform `pp_dpm_*` readers.
 pub(crate) const PPCLK_GFXCLK: u32 = 0;
@@ -84,6 +64,8 @@ const FEATURE_DPM_SOCCLK: u64 = 1 << 5;
 const MSG_ENTER_BACO: u32 = 0x15;
 const MSG_EXIT_BACO: u32 = 0x16;
 const MSG_ARM_D3: u32 = 0x17;
+/// smu_v14_0_2_ppsmc.h `PPSMC_MSG_SetExternalClientDfCstateAllow`.
+const MSG_DF_CSTATE: u32 = 0x3b;
 // smu14_driver_if_v14_0.h FEATURE_BACO_BIT.
 const FEATURE_BACO: u64 = 1 << 19;
 // offsetof(struct smu_14_0_2_powerplay_table, platform_caps) and
@@ -156,21 +138,6 @@ pub enum GfxLevel {
     /// Pinned to the minimum or maximum DPM frequency.
     Low,
     High,
-}
-/// The deep-sleep feature PMFW refused, where the walk stopped.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct DeepSleepRefused {
-    /// Linux's name for it ("GFXCLK", "UCLK", ...).
-    pub feature: &'static str,
-    pub error: Error,
-}
-/// What `deep_sleep_control` left running.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct DeepSleep {
-    pub power: PowerStatus,
-    /// The first refusal, which ended the walk (Linux logs and returns it;
-    /// its caller ignores it).
-    pub refused: Option<DeepSleepRefused>,
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Versions {
@@ -355,6 +322,9 @@ struct Engine<I: Io> {
     /// (`smu_v14_0_2_populate_umd_state_clk`) and serves every later
     /// `AMDGPU_INFO_SENSOR_*_PSTATE_*` read from it.
     pstates: Option<crate::amdgpu_info_stats::Pstates>,
+    /// The platform link caps `update_pcie_parameters` applies, read at
+    /// probe as `amdgpu_device_get_pcie_info` does.
+    pcie: pcie::PcieCaps,
 }
 impl<I: Io> Engine<I> {
     fn access<T>(&mut self, f: impl FnOnce(&mut I) -> T) -> Result<T, Error> {
@@ -517,15 +487,18 @@ impl<I: Io> Engine<I> {
         }
         self.state = State::ConfiguringPower;
         let result = async {
-            // Linux's init mask (`smu_smc_hw_setup`): the boot mask plus the
-            // board-supported display DPM bits (UCLK/FCLK/SOCCLK/DCN), so
-            // UCLK DPM is live from cold boot instead of waiting for the
-            // first modeset. The display transition re-sends this same mask
-            // and keeps its later authority over clock floors.
-            let allowed = self.features & (ALLOWED | DISPLAY);
+            // Linux's init mask (`smu_smc_hw_setup` after
+            // `smu_v14_0_2_init_allowed_features`): every board feature, so
+            // deep sleep, GFX_ULV, GFXOFF and display DPM run from hw_init,
+            // headless or not. The display transition re-sends this same
+            // mask and keeps its later authority over clock floors.
+            let allowed = self.features & !MEDIA;
             self.command(0x36, 0).await?; // DC BTC on the firmware's board table.
             self.command(5, (allowed >> 32) as u32).await?;
             self.command(4, allowed as u32).await?;
+            // smu_smc_hw_setup: link levels within the slot's caps before
+            // PMFW starts link DPM.
+            self.update_pcie_parameters().await?;
             self.command(6, 0).await?;
             let low = self.command(0xc, 0).await? as u64;
             let enabled = low | ((self.command(0xd, 0).await? as u64) << 32);
@@ -544,6 +517,14 @@ impl<I: Io> Engine<I> {
             if min == 0 || min > max || max > u16::MAX as u32 {
                 return Err(Error::Invalid);
             }
+            // smu_v14_0_2_set_default_dpm_table: the table's top level is
+            // capped at SkuTable.DriverReportedClocks.GameClockAc (combo
+            // 3950, as the pstates below read it).
+            let max = crate::amdgpu_dpm_level::reported_gfx_max_mhz(
+                max,
+                u16_at(&self.board, GAME_CLOCK_AC),
+            )
+            .max(min);
             // smu_v14_0_get_dpm_ultimate_freq: GetMin/MaxDpmFreq of PPCLK_UCLK
             // now that its DPM runs at cold boot (was display-only).
             let uclk = if enabled & FEATURE_DPM_UCLK != 0 {
@@ -668,7 +649,11 @@ impl<I: Io> Engine<I> {
     /// count response is set for a fine-grained clock (Linux
     /// `dcn30_smu_get_dpm_freq_by_index`: bit 31 set means fine-grained,
     /// only min and max; the count itself is the low byte). The DPM level
-    /// table behind a `pp_dpm_*` file.
+    /// table behind a `pp_dpm_*` file, and the one its level pins resolve
+    /// against: GFXCLK's top level is capped at the board's
+    /// `SkuTable.DriverReportedClocks.GameClockAc` as
+    /// `smu_v14_0_2_set_default_dpm_table` caps `gfx_table`, so
+    /// `pp_dpm_sclk` shows (and pins) the same maximum as `high`.
     async fn dpm_levels(&mut self, clock: u32) -> Result<(Vec<u32>, bool), Error> {
         let resume = self.begin_runtime()?;
         let result = async {
@@ -679,6 +664,14 @@ impl<I: Io> Engine<I> {
             for index in 0..=count {
                 let raw = self.command(0x1f, clock << 16 | index).await?;
                 levels.push(crate::amdgpu_info_stats::dpm_mhz(raw).ok_or(Error::Invalid)?);
+            }
+            if clock == PPCLK_GFXCLK {
+                if let Some(top) = levels.last_mut() {
+                    *top = crate::amdgpu_dpm_level::reported_gfx_max_mhz(
+                        *top,
+                        u16_at(&self.board, GAME_CLOCK_AC),
+                    );
+                }
             }
             Ok((levels, fine_grained))
         }
@@ -721,7 +714,7 @@ impl<I: Io> Engine<I> {
             // smu_v14_0_2_populate_umd_state_clk. DriverReportedClocks_t is
             // 28 bytes immediately before MsgLimits (combo offset 3976).
             let base = u32::from(u16_at(&self.board, 3948)); // BaseClockAc
-            let game = u32::from(u16_at(&self.board, 3950)); // GameClockAc
+            let game = u32::from(u16_at(&self.board, GAME_CLOCK_AC));
             Ok((
                 crate::amdgpu_info_stats::Pstates {
                     gfx_standard: if base != 0 && base < gfx_max {
@@ -948,6 +941,19 @@ impl<I: Io> Engine<I> {
         self.end_runtime(resume, &result);
         result
     }
+    /// `smu_v14_0_2_set_df_cstate`: PPSMC_MSG_SetExternalClientDfCstateAllow
+    /// (0x3b) with `DF_CSTATE_DISALLOW` (0) or `DF_CSTATE_ALLOW` (1), sent
+    /// whatever FEATURE_DF_CSTATE's state, as Linux does. A refusal leaves the
+    /// owner reusable.
+    async fn set_df_cstate(&mut self, allow: bool) -> Result<(), Error> {
+        let resume = self.begin_runtime()?;
+        let result = self
+            .command(MSG_DF_CSTATE, u32::from(allow))
+            .await
+            .map(drop);
+        self.end_runtime(resume, &result);
+        result
+    }
     /// Linux smu_v14_0_set_ppt_limit: PPT0 SetPptLimit in watts, which needs
     /// the PPT feature (FEATURE_THROTTLERS_BIT on SMU14.0.2) running.
     async fn set_ppt_limit(&mut self, watts: u32) -> Result<(), Error> {
@@ -1065,104 +1071,6 @@ impl<I: Io> Engine<I> {
         self.end_runtime(resume, &result);
         result
     }
-    /// Linux `smu_v14_0_deep_sleep_control(true)`: for every DS feature of
-    /// the walk the board supports (its FeaturesToRun), in Linux's order,
-    /// EnableSmuFeaturesLow/High of that bit, stopping at the first PMFW
-    /// refusal, which is reported in `DeepSleep::refused` and leaves the
-    /// owner reusable. PMFW was allowed only the restricted boot mask, so the
-    /// walk's bits are added to the allowed mask first. Afterwards every
-    /// protection and display DPM feature must still run. Transport failures
-    /// (timeout, revocation, device loss, cancellation) are terminal, as for
-    /// every runtime command.
-    async fn deep_sleep_control(&mut self) -> Result<DeepSleep, Error> {
-        let previous = self.power.ok_or(Error::Invalid)?;
-        // UCLK/FCLK/SOCCLK deep sleep only once display DPM runs.
-        if self.state != State::DisplayPowerReady {
-            return Err(Error::Busy);
-        }
-        let walk: alloc::vec::Vec<(u64, &'static str)> = DEEP_SLEEP_WALK
-            .iter()
-            .copied()
-            .filter(|(bit, _)| bit & self.features != 0)
-            .collect();
-        let bits = walk.iter().fold(0, |m, (bit, _)| m | bit);
-        if bits == 0 {
-            self.access(|_| ())?;
-            return Ok(DeepSleep {
-                power: previous,
-                refused: None,
-            });
-        }
-        let required = REQUIRED | self.protection | (previous.enabled & DISPLAY);
-        let resume = self.begin_runtime()?;
-        let result = async {
-            self.access(|io| io.check_policy())??;
-            let mut allowed = previous.allowed;
-            let mut refused = None;
-            if bits & !allowed != 0 {
-                let wanted = allowed | bits;
-                let set = async {
-                    self.command(5, (wanted >> 32) as u32).await?;
-                    self.command(4, wanted as u32).await
-                }
-                .await;
-                match set {
-                    Ok(_) => allowed = wanted,
-                    Err(error @ Error::Rejected(_)) => {
-                        refused = Some(DeepSleepRefused {
-                            feature: "allowed mask",
-                            error,
-                        })
-                    }
-                    Err(e) => return Err(e),
-                }
-            }
-            if refused.is_none() {
-                for (bit, feature) in walk {
-                    let sent = async {
-                        self.command(if self.profile.compute() { 0xa } else { 8 }, bit as u32)
-                            .await?;
-                        self.command(
-                            if self.profile.compute() { 0xb } else { 9 },
-                            (bit >> 32) as u32,
-                        )
-                        .await
-                    }
-                    .await;
-                    match sent {
-                        Ok(_) => {}
-                        Err(error @ Error::Rejected(_)) => {
-                            refused = Some(DeepSleepRefused { feature, error });
-                            break;
-                        }
-                        Err(e) => return Err(e),
-                    }
-                }
-            }
-            let enabled = self.running().await?;
-            // Nothing outside the allowed mask and the walk may run.
-            if enabled & required != required
-                || enabled & !(allowed | bits) != 0
-                || (self.profile.compute() && enabled & bits != 0)
-            {
-                return Err(Error::Features(enabled));
-            }
-            Ok(DeepSleep {
-                power: PowerStatus {
-                    allowed,
-                    enabled,
-                    ..previous
-                },
-                refused,
-            })
-        }
-        .await;
-        self.end_runtime(resume, &result);
-        if let Ok(d) = result {
-            self.power = Some(d.power);
-        }
-        result
-    }
 }
 #[derive(Debug)]
 pub struct Smu {
@@ -1243,6 +1151,7 @@ impl Smu {
         gpu: &AmdGpu,
         authority: Cap<BusDeviceCap, Write>,
         pool: &Pool,
+        pci: &narf_bus::BusDevice,
     ) -> Result<Self, Error> {
         let layout = crate::amdgpu_psp_ring::navi48_layout(gpu).map_err(|_| Error::Unsupported)?;
         let base = crate::amdgpu_psp_ring::bank(
@@ -1269,6 +1178,10 @@ impl Smu {
             .reserve(TRANSFER_BYTES as u64)
             .map_err(|_| Error::Allocation)?;
         let buffer = memory.mapping();
+        let pcie = pcie::platform_caps(
+            &pcie::read_chain(pci, &authority),
+            pcie::dynamic_switching_supported(),
+        );
         Ok(Self {
             engine: Engine {
                 io: Mmio {
@@ -1296,6 +1209,7 @@ impl Smu {
                 custom_coefficients: None,
                 baco: BacoState::Exit,
                 boot_enabled: 0,
+                pcie,
             },
             // smu_v14_0_get_vbios_bootup_values: 10 kHz, used in MHz.
             boot_uclk_mhz: gpu
@@ -1388,6 +1302,13 @@ impl Smu {
     pub async fn set_ppt_limit(&mut self, watts: u32) -> Result<(), Error> {
         self.engine.set_ppt_limit(watts).await
     }
+    /// `amdgpu_dpm_set_df_cstate`: allow or disallow DF C-states. PMFW wants
+    /// them disallowed before a GPU reset or suspend
+    /// (`amdgpu_device_ip_suspend_phase1`); only that function's failure
+    /// unwind allows them again.
+    pub(crate) async fn set_df_cstate(&mut self, allow: bool) -> Result<(), Error> {
+        self.engine.set_df_cstate(allow).await
+    }
     /// SMU14 dGPU PowerUpVcn/PowerDownVcn for instance 0, with a fresh
     /// protection/static-clock policy check. No display or GFX clocks move.
     /// # Safety
@@ -1434,23 +1355,14 @@ impl Smu {
     pub async unsafe fn baco_exit(&mut self, armd3: bool) -> Result<bool, Error> {
         self.engine.baco_exit(armd3).await
     }
-    /// `smu_v14_0_deep_sleep_control(true)` as the default (non-compute)
-    /// power profile runs it; see `Engine::deep_sleep_control`. A refusal is
-    /// reported, not an error.
-    ///
-    /// # Safety
-    /// The kernel engines' owners tolerate GFXCLK deep sleep, and the
-    /// exclusive display owner has installed PMFW's watermark ranges and
-    /// plans with DML's self-refresh exit latencies.
-    pub(crate) async unsafe fn deep_sleep_control(&mut self) -> Result<DeepSleep, Error> {
-        self.engine.deep_sleep_control().await
-    }
 }
 
 #[path = "amdgpu_smu_navi48_gfxoff.rs"]
 mod gfxoff;
 #[path = "amdgpu_smu_navi48_media.rs"]
 mod media;
+#[path = "amdgpu_smu_navi48_pcie.rs"]
+mod pcie;
 #[path = "amdgpu_smu_navi48_profile.rs"]
 mod profile;
 #[cfg(feature = "kernel-test")]

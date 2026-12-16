@@ -201,6 +201,8 @@ struct DisplayPrep {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Stage {
     ResetOnInit,
+    /// `nv_common_hw_init`'s `nv_program_aspm` (NBIO 2.3 ASPM).
+    Common,
     MemoryTraining,
     Sos,
     Ring,
@@ -232,8 +234,11 @@ pub enum Stage {
     MediaIbTests,
     ReadTopology,
 }
-const STAGES: [Stage; 31] = [
+const STAGES: [Stage; 32] = [
     Stage::ResetOnInit,
+    // The COMMON block's hw_init (phase 1) precedes PSP and SMU hw_init,
+    // memory training included, and follows the reset on init.
+    Stage::Common,
     Stage::MemoryTraining,
     Stage::Sos,
     Stage::Ring,
@@ -713,6 +718,12 @@ impl Backend for Hardware {
                 if let Some(reset) = self.reset.as_mut() {
                     self.reset_report = reset.run().await.map_err(Error::Reset)?;
                 }
+            }
+            Stage::Common => {
+                // SAFETY: ColdBoot owns the GPU exclusively and no engine
+                // runs yet; the SMN pair goes through amdgpu_smn's latch.
+                unsafe { crate::amdgpu_nbio_v2_3::common_hw_init(&self.gpu, self.authority) }
+                    .map_err(|_| Error::Invalid)?;
             }
             Stage::MemoryTraining => {
                 if let Some(training) = self.training.as_mut() {
@@ -2364,6 +2375,12 @@ impl ColdBoot {
     ) -> Result<crate::amdgpu_navi22_modeset::Output, Error> {
         use crate::amdgpu_navi22_modeset::{self as modeset, State as M, Step};
         self.display_mut()?;
+        // The memory DPM grant power saving made stays with the display
+        // across a relight: the new context's own p-state support decides
+        // UCLK (`dcn3_update_clocks`).
+        let memory_dpm = self
+            .power_saving()
+            .is_some_and(|applied| applied.uclk_floor_mhz.is_some());
         let h = &mut self.sequence.backend;
         if h.scanout.is_some()
             || h.modeset
@@ -2398,6 +2415,7 @@ impl ColdBoot {
         let mut pipeline = unsafe { modeset::Pipeline::new(&h.gpu, h.authority, connector, route) }
             .map_err(Error::Modeset)?;
         pipeline.request(want);
+        pipeline.clock_manager().grant_memory_dpm(memory_dpm);
         pipeline.set_hdmi_settings(hdmi_settings);
         pipeline.set_lttpr_policy(crate::amdgpu_dcn30_dp_link::VbiosLttpr::from_vbios(vbios));
         pipeline.assume_link_cap(display.verified_link(index, sink.dpcd));
@@ -3050,12 +3068,12 @@ impl ColdBoot {
             .arm_two_planes(kind, external, overlay_address, pipeline, update, blend)
             .await
     }
-    /// `optimize_bandwidth` once a plane update latched: the watermarks it
-    /// lowers.
-    pub fn optimize_display_plane(&mut self) -> Result<(), crate::amdgpu_dcn_clk::Error> {
+    /// `optimize_bandwidth` once a plane update latched: the watermarks and
+    /// DC clocks it lowers.
+    pub async fn optimize_display_plane(&mut self) -> Result<(), crate::amdgpu_dcn_clk::Error> {
         use crate::amdgpu_dcn_clk::Error as E;
         let pipeline = self.sequence.backend.modeset.as_mut().ok_or(E::Invalid)?;
-        pipeline.optimize_plane().map_err(|e| match e {
+        pipeline.optimize_plane().await.map_err(|e| match e {
             crate::amdgpu_navi22_modeset::Error::Block(e) => e,
             _ => E::Busy,
         })
