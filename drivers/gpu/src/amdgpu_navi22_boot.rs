@@ -201,6 +201,8 @@ struct DisplayPrep {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Stage {
     ResetOnInit,
+    /// `nv_common_hw_init`'s `nv_program_aspm` (NBIO 2.3 ASPM).
+    Common,
     MemoryTraining,
     Sos,
     Ring,
@@ -232,8 +234,11 @@ pub enum Stage {
     MediaIbTests,
     ReadTopology,
 }
-const STAGES: [Stage; 31] = [
+const STAGES: [Stage; 32] = [
     Stage::ResetOnInit,
+    // The COMMON block's hw_init (phase 1) precedes PSP and SMU hw_init,
+    // memory training included, and follows the reset on init.
+    Stage::Common,
     Stage::MemoryTraining,
     Stage::Sos,
     Stage::Ring,
@@ -713,6 +718,12 @@ impl Backend for Hardware {
                 if let Some(reset) = self.reset.as_mut() {
                     self.reset_report = reset.run().await.map_err(Error::Reset)?;
                 }
+            }
+            Stage::Common => {
+                // SAFETY: ColdBoot owns the GPU exclusively and no engine
+                // runs yet; the SMN pair goes through amdgpu_smn's latch.
+                unsafe { crate::amdgpu_nbio_v2_3::common_hw_init(&self.gpu, self.authority) }
+                    .map_err(|_| Error::Invalid)?;
             }
             Stage::MemoryTraining => {
                 if let Some(training) = self.training.as_mut() {
