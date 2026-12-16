@@ -1395,3 +1395,95 @@ fn arm64_library_paths_match_portable() -> TestResult {
 }
 narf_kernel_test::kernel_test_in!("crypto/arm64", arm64_library_paths_match_portable);
 
+// ── NH, XChaCha, Adiantum ──────────────────────────────────────────
+
+fn arm64_nh_neon_matches_portable() -> TestResult {
+    let mut rng = Rng(0x4e48_0001);
+    let key: Vec<u32> = (0..crate::adiantum::NH_KEY_WORDS)
+        .map(|_| rng.next() as u32)
+        .collect();
+    for units in 0..=64usize {
+        let msg = rng.bytes(16 * units);
+        let Some(got) = super::nh_neon::nh(&key, &msg) else {
+            return TestResult::Fail("NH NEON refused a valid input");
+        };
+        if got != crate::adiantum::nh_portable(&key, &msg) {
+            return TestResult::Fail("NH NEON differs from portable");
+        }
+    }
+    // Lanes at their bounds: every sum wraps.
+    let ones = [u32::MAX; crate::adiantum::NH_KEY_WORDS];
+    let msg = [0xffu8; crate::adiantum::NH_CHUNK];
+    if super::nh_neon::nh(&ones, &msg) != Some(crate::adiantum::nh_portable(&ones, &msg)) {
+        return TestResult::Fail("NH NEON differs at the lane bounds");
+    }
+    if super::nh_neon::nh(&key[..12], &[0u8; 16]).is_some() {
+        return TestResult::Fail("NH NEON accepted a short key");
+    }
+    TestResult::Pass
+}
+narf_kernel_test::kernel_test_in!("crypto/arm64", arm64_nh_neon_matches_portable);
+
+fn arm64_xchacha_adiantum_neon_match_portable() -> TestResult {
+    use crate::adiantum::{crypt_with, Ops, PORTABLE};
+    let neon = Ops {
+        stream: super::chacha_neon::xor_stream,
+        nh: |k, m| super::nh_neon::nh(k, m).unwrap_or([0; 4]),
+        block: |k, b, e| {
+            if !super::aes256_block(k, b, e) {
+                crate::adiantum::block_portable(k, b, e);
+            }
+        },
+    };
+    let mut rng = Rng(0xad1a_0001);
+    for (i, &len) in LENS.iter().enumerate() {
+        let key: [u8; 32] = core::array::from_fn(|_| rng.next() as u8);
+        let mut iv: [u8; 32] = core::array::from_fn(|_| rng.next() as u8);
+        if i % 4 == 0 {
+            // Stream position near the 32-bit counter wrap.
+            iv[24..28].copy_from_slice(&(u32::MAX - 1).to_le_bytes());
+        }
+        let data = rng.bytes(len);
+        for rounds in [12, 20] {
+            let mut a = data.clone();
+            let mut b = data.clone();
+            crate::xchacha::xchacha_with(&key, &iv, rounds, &mut a, super::chacha_neon::xor_stream);
+            crate::xchacha::xchacha_with(
+                &key,
+                &iv,
+                rounds,
+                &mut b,
+                crate::xchacha::stream_xor_portable,
+            );
+            if a != b {
+                return TestResult::Fail("XChaCha NEON differs from portable");
+            }
+            let mut c = data.clone();
+            crate::xchacha::xchacha_xor(&key, &iv, rounds, &mut c);
+            if c != b {
+                return TestResult::Fail("xchacha_xor (dispatched) differs");
+            }
+            if len < 16 {
+                continue;
+            }
+            for encrypt in [true, false] {
+                let mut a = data.clone();
+                let mut b = data.clone();
+                let ra = crypt_with(&key, &iv, &mut a, rounds, encrypt, &neon);
+                let rb = crypt_with(&key, &iv, &mut b, rounds, encrypt, &PORTABLE);
+                if ra != rb || a != b {
+                    return TestResult::Fail("Adiantum NEON differs from portable");
+                }
+            }
+            let mut d = data.clone();
+            if crate::adiantum::encrypt(&key, &iv, rounds, &mut d).is_err()
+                || crate::adiantum::decrypt(&key, &iv, rounds, &mut d).is_err()
+                || d != data
+            {
+                return TestResult::Fail("Adiantum (dispatched) does not round-trip");
+            }
+        }
+    }
+    TestResult::Pass
+}
+narf_kernel_test::kernel_test_in!("crypto/arm64", arm64_xchacha_adiantum_neon_match_portable);

@@ -18,6 +18,7 @@
 //! - [`sha_ce`]: SHA-1, SHA-256, SHA-512 and Keccak-f\[1600\].
 //! - [`chacha_neon`], [`poly1305_neon`]: ChaCha20/12 and Poly1305 on
 //!   NEON.
+//! - [`nh_neon`]: Adiantum's NH hash on NEON.
 //!
 //! No FP section is needed (see [`super`]). Every asm block declares the
 //! vector registers it writes; most go through `neon_asm!`, which
@@ -55,6 +56,7 @@ pub(crate) mod chacha_neon;
 pub(crate) mod ghash_ce;
 pub(crate) mod modes;
 pub(crate) mod neonbs;
+pub(crate) mod nh_neon;
 pub(crate) mod poly1305_neon;
 pub(crate) mod sha_ce;
 
@@ -435,3 +437,36 @@ pub(crate) fn poly1305_blocks(h: &mut [u32; 5], r: &[u32; 5], data: &[u8]) -> us
     poly1305_neon::blocks(h, r, data)
 }
 
+/// ChaCha keystream XOR on NEON (`crate::xchacha::stream_xor`); `false`
+/// for short inputs, which the portable code takes.
+pub(crate) fn chacha_stream(st: &mut [u32; 16], rounds: u32, data: &mut [u8]) -> bool {
+    if data.len() < 128 || !cpu::lib_has(cpu::NEON) {
+        return false;
+    }
+    chacha_neon::xor_stream(st, rounds, data);
+    true
+}
+
+/// NH on NEON (`crate::adiantum`).
+pub(crate) fn nh(key: &[u32], msg: &[u8]) -> Option<[u64; 4]> {
+    if !cpu::lib_has(cpu::NEON) {
+        return None;
+    }
+    nh_neon::nh(key, msg)
+}
+
+/// One AES-256 block on the Crypto Extensions (`crate::adiantum`).
+pub(crate) fn aes256_block(key: &[u8; 32], b: &mut [u8; 16], encrypt: bool) -> bool {
+    if !cpu::lib_has(cpu::AES) {
+        return false;
+    }
+    let Some(c) = aes_ce::AesCe::new(key, !encrypt) else {
+        return false;
+    };
+    if encrypt {
+        c.encrypt_block(b);
+    } else {
+        modes::BlockCipher::decrypt_blocks(&c, &mut b[..]);
+    }
+    true
+}

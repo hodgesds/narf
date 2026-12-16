@@ -44,6 +44,7 @@ pub mod tpm;
 // directly from its public specification (FIPS / RFC / paper) with the
 // authoritative reference linked in-module. See `crypto/specification/
 // spec.md` §9.2.1 for the licensing posture and reference table.
+pub mod adiantum;
 pub mod aead;
 pub mod aes_ccm;
 pub mod aes_ctr;
@@ -88,6 +89,7 @@ pub mod sha256;
 pub mod sha3;
 pub mod sha512;
 pub mod simd;
+pub mod xchacha;
 
 #[cfg(feature = "kernel")]
 mod e2e_tests;
