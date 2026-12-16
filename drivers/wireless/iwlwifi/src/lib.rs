@@ -63,7 +63,7 @@ narf_driver! {
         author: "narf",
         description: "Intel iwlwifi PCIe Wi-Fi (AX200/AX201/AX210/AX211/BE200)",
         target_domain: "net",
-        required_caps: "BusDevice:Write,NetIface:Write,DmaBuffer:Write,Firmware:Read",
+        required_caps: "BusDevice:Write,NetIface:Write,DmaBuffer:Write,Firmware:Read,Rng:Read",
     },
     register: do_register,
 }

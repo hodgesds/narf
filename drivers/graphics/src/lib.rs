@@ -38,6 +38,7 @@ narf_driver! {
         author: "narf",
         description: "Bochs/QEMU display controller",
         target_domain: "graphics",
+        required_caps: "BusDevice:Write",
     },
     register: do_register => i32,
 }

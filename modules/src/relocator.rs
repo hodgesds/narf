@@ -19,8 +19,8 @@
 //! list that CapKind in its manifest.
 
 use crate::elf::reloc::{
-    R_AARCH64_CALL26, R_AARCH64_JUMP26, R_X86_64_GOTPCREL, R_X86_64_GOTPCRELX,
-    R_X86_64_REX_GOTPCRELX,
+    R_AARCH64_CALL26, R_AARCH64_JUMP26, R_X86_64_GOTPCREL, R_X86_64_GOTPCRELX, R_X86_64_PC32,
+    R_X86_64_PLT32, R_X86_64_REX_GOTPCRELX,
 };
 use crate::elf::{
     apply_aarch64, apply_x86_64, parse_rela, parse_section, section_name, Elf64Header, RelocError,
@@ -105,6 +105,14 @@ pub enum RelocatorError {
     /// either the arena the layout pass sized is full, or the target is
     /// beyond ADRP's reach. Both mean the module cannot be relocated.
     PltExhausted(alloc::string::String),
+    /// The relocation addend would move the resolved address off the
+    /// symbol it was gated on (#4018 item 3): `S + A` with an
+    /// author-chosen `A` reached `export + offset` — adjacent kernel
+    /// code/data — skipping the cap/CRC gate that authorised `S` itself.
+    /// Imported symbols accept only the canonical addend for the reloc
+    /// type (`-4` for the x86_64 PC32/GOTPCREL family, `0` otherwise);
+    /// local symbols must land inside their own section.
+    BadAddend(alloc::string::String),
     /// An x86_64 `GOTPCREL`-family relocation had no GOT slot: the arena the
     /// layout pass sized is missing or full. Patching the displacement at the
     /// symbol instead would make the instruction load a pointer from the
@@ -197,6 +205,45 @@ pub fn apply_one_rela_section(
             Some(s) => s,
             None => return Err(RelocatorError::SymbolNotFound(alloc::string::String::new())),
         };
+
+        // Addend gate (#4018 item 3), before resolution: the addend is
+        // part of the address the module ends up holding, so it is part
+        // of what the cap/CRC gate authorises.
+        if sym.is_undefined() {
+            if !imported_addend_ok(hdr.e_machine, r.ty(), r.r_addend) {
+                return Err(RelocatorError::BadAddend(symbols.name(&sym).into()));
+            }
+        } else if let Some(p) = placements
+            .iter()
+            .find(|p| p.section_idx == sym.st_shndx as usize)
+        {
+            // Local: `st_value + A` must stay inside the symbol's section
+            // (the one-past-the-end address is allowed, as for a C array
+            // end pointer). A defined symbol in no placed section is the
+            // SHN_ABS case, rejected separately (#4019).
+            // The x86_64 PC-relative forms carry the canonical `-4`
+            // field-size adjustment, so a reference to a symbol at
+            // section offset 0 legitimately sums to -4.
+            let floor = if hdr.e_machine == EM_X86_64
+                && matches!(
+                    r.ty(),
+                    R_X86_64_PC32
+                        | R_X86_64_PLT32
+                        | R_X86_64_GOTPCREL
+                        | R_X86_64_GOTPCRELX
+                        | R_X86_64_REX_GOTPCRELX
+                ) {
+                -4
+            } else {
+                0
+            };
+            let target = (sym.st_value as i64).checked_add(r.r_addend);
+            if sym.st_value > p.size as u64
+                || !matches!(target, Some(t) if t >= floor && t <= p.size as i64)
+            {
+                return Err(RelocatorError::BadAddend(symbols.name(&sym).into()));
+            }
+        }
 
         let sym_value = if sym.is_undefined() {
             let name = symbols.name(&sym);
@@ -405,5 +452,27 @@ fn current_runtime_arch_name() -> &'static str {
     #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
     {
         "unknown"
+    }
+}
+
+/// Canonical addend for a relocation against an *imported* symbol.
+/// Every KABI export is a function entry point; there is no legitimate
+/// `export + offset` reference for a separately compiled module to make,
+/// so the only addends a real toolchain emits are the displacement
+/// adjustments baked into the x86_64 PC-relative forms (`-4`, the size
+/// of the field being patched) and `0` everywhere else (aarch64 branch,
+/// ADRP/ADD pair, MOVW group, absolute forms).
+fn imported_addend_ok(e_machine: u16, ty: u32, addend: i64) -> bool {
+    match e_machine {
+        EM_X86_64 => match ty {
+            R_X86_64_PC32
+            | R_X86_64_PLT32
+            | R_X86_64_GOTPCREL
+            | R_X86_64_GOTPCRELX
+            | R_X86_64_REX_GOTPCRELX => addend == -4,
+            _ => addend == 0,
+        },
+        EM_AARCH64 => addend == 0,
+        _ => false,
     }
 }

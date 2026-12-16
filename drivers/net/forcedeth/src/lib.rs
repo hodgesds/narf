@@ -46,7 +46,7 @@ narf_driver! {
         author: "narf",
         description: "Nvidia nForce MAC NIC",
         target_domain: "net",
-        required_caps: "BusDevice:Write,NetIface:Write,DmaBuffer:Write",
+        required_caps: "BusDevice:Write,NetIface:Write,DmaBuffer:Write,Rng:Read",
     },
     register: do_register => i32,
     exit: module_probe::exit,
