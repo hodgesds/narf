@@ -126,13 +126,16 @@ pub fn register() {
     }
 }
 
-/// Unregister every LED this driver registered (module exit). The core
-/// drives each to 0 first, while the line is still claimed.
+/// Unregister every LED this driver registered (module exit). Each is
+/// turned off first, as `led_classdev_unregister` does: the module is
+/// already going, so the core can no longer call `set_brightness`
+/// through the gate, and the driver drives its claimed line itself.
 pub fn exit() {
     for (index, registered) in REGISTERED.iter().enumerate() {
         if !registered.swap(false, Ordering::AcqRel) {
             continue;
         }
+        set_brightness(index as u64, 0);
         let mut buf = [0u8; DESC_CAP];
         if let Some(d) = describe(index as u32, &mut buf).and_then(Desc::parse) {
             // SAFETY: the name bytes are live for the call.

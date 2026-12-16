@@ -4416,8 +4416,17 @@ fn e2e_leds_gpio_module() -> TestResult {
     if !driven {
         return TestResult::Fail("leds-gpio did not drive the line from the class");
     }
-    if !unloaded || !gone || !off || !released {
-        return TestResult::Fail("leds-gpio unload left a LED, a lit line or a claim");
+    if !unloaded {
+        return TestResult::Fail("leds-gpio did not unload");
+    }
+    if !gone {
+        return TestResult::Fail("leds-gpio unload left its LEDs registered");
+    }
+    if !off {
+        return TestResult::Fail("leds-gpio unload left a line lit");
+    }
+    if !released {
+        return TestResult::Fail("leds-gpio unload left a claim");
     }
     TestResult::Pass
 }
@@ -4499,8 +4508,17 @@ fn e2e_leds_pwm_module() -> TestResult {
     if !claimed {
         return TestResult::Fail("leds-pwm did not claim its channels");
     }
-    if !unloaded || !gone || !off || !released {
-        return TestResult::Fail("leds-pwm unload left a LED, a lit channel or a claim");
+    if !unloaded {
+        return TestResult::Fail("leds-pwm did not unload");
+    }
+    if !gone {
+        return TestResult::Fail("leds-pwm unload left its LEDs registered");
+    }
+    if !off {
+        return TestResult::Fail("leds-pwm unload left a channel lit");
+    }
+    if !released {
+        return TestResult::Fail("leds-pwm unload left a claim");
     }
     TestResult::Pass
 }
