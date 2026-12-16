@@ -777,11 +777,17 @@ pub fn algorithms() -> Vec<(AlgInfo, Imp)> {
 /// self-test, which should be none.
 pub fn register_all() -> Vec<String> {
     let mut failed = Vec::new();
-    for (info, imp) in algorithms() {
+    for (info, imp) in algorithms().into_iter().chain(kem_algorithms()) {
         let driver = info.driver.clone();
         if let Err(CryptoError::SelfTest) = super::register(info, imp) {
             failed.push(driver);
         }
     }
     failed
+}
+
+/// The KEMs that carry their own registrations and vectors in their
+/// modules: ML-KEM.
+fn kem_algorithms() -> Vec<(AlgInfo, Imp)> {
+    crate::mlkem::api::algorithms()
 }

@@ -575,5 +575,8 @@ pub fn decapsulate(p: &Params, dk: &[u8], c: &[u8]) -> Result<Zeroizing<[u8; 32]
     decaps_internal(p, dk, c)
 }
 
+#[cfg(feature = "kernel")]
+pub(crate) mod api;
+
 #[cfg(test)]
 mod tests;
