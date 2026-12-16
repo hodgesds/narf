@@ -7507,13 +7507,22 @@ pub fn __test_parse_ras2_body(body: &[u8]) -> u32 {
 
 pub const MAX_NHLT_ENDPOINTS: usize = 16;
 
+/// One NHLT endpoint header (Linux `struct nhlt_endpoint`,
+/// `include/sound/intel-nhlt.h`). The specific-config blob after
+/// the 19-byte header (format configs, DMIC geometry) is not
+/// retained yet; DSP selection (#869) reads link/device type and
+/// virtual bus id, topology building will need the blob.
 #[derive(Copy, Clone, Debug, Default)]
 pub struct NhltEndpoint {
     pub link_type: u8,
     pub instance_id: u8,
     pub vendor_id: u16,
     pub device_id: u16,
+    pub revision_id: u16,
+    pub subsystem_id: u32,
+    pub device_type: u8,
     pub direction: u8,
+    pub virtual_bus_id: u8,
 }
 
 struct NhltTables {
@@ -7528,7 +7537,11 @@ impl NhltTables {
             instance_id: 0,
             vendor_id: 0,
             device_id: 0,
+            revision_id: 0,
+            subsystem_id: 0,
+            device_type: 0,
             direction: 0,
+            virtual_bus_id: 0,
         }; MAX_NHLT_ENDPOINTS],
         n_eps: 0,
     };
@@ -7571,7 +7584,11 @@ fn parse_nhlt_body(body: &[u8]) -> u32 {
         let instance_id = entry[5];
         let vendor_id = u16::from_le_bytes([entry[6], entry[7]]);
         let device_id = u16::from_le_bytes([entry[8], entry[9]]);
+        let revision_id = u16::from_le_bytes([entry[10], entry[11]]);
+        let subsystem_id = u32::from_le_bytes([entry[12], entry[13], entry[14], entry[15]]);
+        let device_type = entry[16];
         let direction = entry[17];
+        let virtual_bus_id = entry[18];
         if tables.n_eps < MAX_NHLT_ENDPOINTS {
             let i = tables.n_eps;
             tables.eps[i] = NhltEndpoint {
@@ -7579,7 +7596,11 @@ fn parse_nhlt_body(body: &[u8]) -> u32 {
                 instance_id,
                 vendor_id,
                 device_id,
+                revision_id,
+                subsystem_id,
+                device_type,
                 direction,
+                virtual_bus_id,
             };
             tables.n_eps = i + 1;
             count += 1;
