@@ -169,7 +169,13 @@ All driver code is derived strictly from the references below.
   `mtd_device_parse_register()`. Its DT match is registered when the
   facade is composed (no initcall), so QEMU aarch64 `virt` gets
   `0.flash`: 128 MiB of 256 KiB blocks from two banks of two x16
-  chips. Buffered writes, erase suspend, OTP, XIP, vendor fixup
+  chips. Intel parts read the primary extended query and expose
+  their protection registers as OTP areas, walked as
+  `cfi_intelext_otp_walk()` does: every factory or user group of
+  every protection field on every chip set, read in read-identifier
+  mode, programmed with `0xC0` and locked a whole group at a time
+  (`EXDEV` otherwise); a part without them answers `ENODATA`.
+  Buffered writes, erase suspend, AMD SecSi OTP, XIP, vendor fixup
   tables and the JEDEC and ROM probes are not ported.
 - **SPI NOR flash** (`mtd`): `spi_nor` reads the JEDEC ID (`0x9F`),
   matches the Winbond, Macronix and GigaDevice parts of the vendor
@@ -451,7 +457,8 @@ All driver code is derived strictly from the references below.
   authenticated device-configuration accesses (0x0006/0x0007,
   §6.6.22.4.5/§6.6.22.4.6) — the single-frame protocol is landed;
   these are extensions, not the protocol itself.
-- MTD: OTP areas on CFI NOR and on SPI NAND parts other than the
+- MTD: OTP areas on AMD CFI NOR (SecSi) and SPI NAND, `BLKPG` partition editing
+  CFI NOR and on SPI NAND parts other than the
   MT29F2G01ABAGD (ESMT), `BLKPG` partition editing
   on `/dev/mtdN`,
   SPI NOR and SPI NAND beyond the 1-1-1 protocol, SPI NOR beyond

@@ -190,6 +190,12 @@ pub enum MtdError {
     NoSpace,
     /// The device is busy (`-EBUSY`), e.g. removing an open device.
     Busy,
+    /// The device has no data of the kind asked for (`-ENODATA`), e.g.
+    /// OTP on a CFI part without protection registers.
+    NoData,
+    /// The request crosses a boundary it must not (`-EXDEV`), e.g.
+    /// locking part of a CFI protection register group.
+    CrossDevice,
 }
 
 impl MtdError {
@@ -202,9 +208,11 @@ impl MtdError {
             MtdError::EccFailed => 74,    // EBADMSG
             MtdError::Io => 5,            // EIO
             MtdError::EraseFailed { .. } => 5,
-            MtdError::NoDevice => 19, // ENODEV
-            MtdError::NoSpace => 28,  // ENOSPC
-            MtdError::Busy => 16,     // EBUSY
+            MtdError::NoDevice => 19,    // ENODEV
+            MtdError::NoSpace => 28,     // ENOSPC
+            MtdError::Busy => 16,        // EBUSY
+            MtdError::NoData => 61,      // ENODATA
+            MtdError::CrossDevice => 18, // EXDEV
         }
     }
 }

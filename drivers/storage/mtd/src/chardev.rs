@@ -165,6 +165,8 @@ pub fn fs_error(e: MtdError) -> FsError {
         MtdError::NoDevice => FsError::NoDevice,
         MtdError::NoSpace => FsError::NoSpace,
         MtdError::Busy => FsError::Busy,
+        MtdError::NoData => FsError::NoData,
+        MtdError::CrossDevice => FsError::CrossDevice,
     }
 }
 
