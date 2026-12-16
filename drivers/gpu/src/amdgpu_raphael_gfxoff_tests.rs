@@ -155,3 +155,44 @@ kernel_test_in!(
     "drivers/gpu/raphael-gfxoff",
     raphael_gfxoff_flush_delivers_the_pending_allow
 );
+
+/// Phoenix's `gfx_v11_0_set_powergating_state(GATE)` (GC 11.0.1/11.0.4) with
+/// clients already submitting: late init gates exactly as without clients,
+/// and the allow lands after the delay. Client jobs take no reference (Linux
+/// has none; the doorbell wakes GFX), so a run of them sends PMFW nothing
+/// and leaves GFXOFF allowed. Only a CPU access to GC (`hold`) disallows,
+/// and only the reset/suspend UNGATE turns power gating off.
+fn phoenix_gfxoff_gates_with_clients_running() -> TestResult {
+    let (mut hw, mut g) = (Fake::default(), GfxOff::new(true, true));
+    // Clients registered before the GATE: their jobs reach nothing.
+    let Ok(Some(allow)) = run(g.gate(&mut hw)) else {
+        return TestResult::Fail("late-init GATE with clients scheduled no allow");
+    };
+    if hw.events != ["pg on"]
+        || run(g.delayed(allow, &mut hw)) != Ok(true)
+        || hw.events != ["pg on", "allow"]
+        || !g.status().off
+        || g.status().requests != 0
+    {
+        return TestResult::Fail("GFXOFF not allowed with clients running");
+    }
+    // A GC register access in between disallows for its span only.
+    if run(g.hold(&mut hw)).is_err() || hw.events.last() != Some(&"disallow") {
+        return TestResult::Fail("a GC access did not disallow");
+    }
+    let Ok(Some(again)) = g.release() else {
+        return TestResult::Fail("the access's release scheduled no allow");
+    };
+    if run(g.delayed(again, &mut hw)) != Ok(true) || hw.events.last() != Some(&"allow") {
+        return TestResult::Fail("GFXOFF not allowed again after the access");
+    }
+    hw.events.clear();
+    if run(g.ungate(&mut hw)).is_err() || hw.events != ["disallow", "pg off"] || g.gated() {
+        return TestResult::Fail("UNGATE before reset");
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "drivers/gpu/raphael-gfxoff",
+    phoenix_gfxoff_gates_with_clients_running
+);

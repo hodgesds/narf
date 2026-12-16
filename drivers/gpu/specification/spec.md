@@ -16353,9 +16353,15 @@ No secondary GFX, SDMA or media client queue is published by this owner.
 retirement receipt. Every native lifetime uses a distinct ticket epoch.
 Unregister, faults, cancellation and the 10-second hang watcher wake API
 waiters with errors while unconfirmed hardware resources remain retained.
-Only observed writebacks retire client jobs. The coordinator keeps GFXOFF
-excluded for the whole queue lifetime; Phoenix suspend/resume remains
-unsupported and is refused before hardware changes when clients exist.
+Only observed writebacks retire client jobs. Late init gates GFX with or
+without clients (`gate_graphics_phoenix`, `gfx_v11_0_set_powergating_state`
+GATE: RLC power gating on, `AllowGfxOff` 100 ms later through the
+`amdgpu_gfx_off_ctrl` count). As in Linux a job takes no GFXOFF reference:
+ring and doorbell writes wake GFX, and the client path reads no GC register
+(writeback fences, packet TLB flushes, cached `GB_ADDR_CONFIG` for
+`READ_MMR_REG`, SMUIO timestamps). Reset UNGATEs first. Model-tested only;
+no APU hardware ran it. Phoenix suspend/resume remains unsupported and is
+refused before hardware changes when clients exist.
 
 A generation-bound service polls/drains the selected IH6 rings in bounded batches
 (Phoenix ring0 only)

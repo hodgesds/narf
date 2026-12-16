@@ -2313,24 +2313,23 @@ async fn gate_graphics(graphics: &mut crate::amdgpu_raphael_boot::ColdBoot) {
         let _ = writeln!(narf_console::Writer, "amdgpu: raphael GFX gate {error:?}");
     }
 }
-/// `amdgpu_device_ip_late_init` for Phoenix GFX once clients are served:
+/// `amdgpu_device_ip_late_init` for Phoenix GFX, once clients are served:
 /// `set_cg_state(GATE)` (GC11 clock gating), then `set_pg_state(GATE)`
-/// (power gating on and GFXOFF allowed after its delay). Failure is
-/// reported; graphics stays up with GFX powered.
+/// (power gating on and GFXOFF allowed after its delay;
+/// `gfx_v11_0_set_powergating_state` for GC 11.0.1/11.0.4). Linux gates at
+/// late init whether or not clients exist, and a client job takes no GFXOFF
+/// reference: its ring writes go to memory and the doorbell, and the doorbell
+/// wakes GFX. Nothing on the Phoenix client path reads or writes GC registers
+/// from the CPU (fences and pointers are writeback memory, the TLB flush is a
+/// ring packet, `READ_MMR_REG` answers from the boot topology, and the
+/// timestamp is SMUIO's), so the same holds here.
+/// Failure is reported; graphics stays up with GFX powered.
 async fn gate_graphics_phoenix(graphics: &mut crate::amdgpu_phoenix_boot::PhoenixColdBoot) {
     use core::fmt::Write as _;
     if !graphics.queues_verified() {
         return;
     }
-    let gated = if graphics.has_clients() {
-        // Client frames require powered GC. Keep boot's GFXOFF exclusion
-        // until a per-job power reference and idle owner are implemented;
-        // clock gating needs only a powered GC, so it still applies.
-        graphics.gate_clocks().await
-    } else {
-        graphics.gate_gfx().await
-    };
-    if let Err(error) = gated {
+    if let Err(error) = graphics.gate_gfx().await {
         let _ = writeln!(narf_console::Writer, "amdgpu: phoenix GFX gate {error:?}");
     }
 }
@@ -2386,7 +2385,8 @@ fn serve_clients(graphics: &mut crate::amdgpu_raphael_boot::ColdBoot) {
     );
 }
 /// Publish the native Phoenix submitter after fresh preamble/frame proofs.
-/// S3/s0ix remain unavailable; client queue lifetime retains GFXOFF exclusion.
+/// S3/s0ix remain unavailable. GFX is gated afterwards, clients or not
+/// ([`gate_graphics_phoenix`]).
 async fn serve_clients_phoenix(
     graphics: &mut crate::amdgpu_phoenix_boot::PhoenixColdBoot,
     versions: Option<(crate::amdgpu_info_navi22::Firmware, u32)>,

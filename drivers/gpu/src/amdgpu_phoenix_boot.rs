@@ -35,10 +35,9 @@
 //!
 //! Clock gating is the shared GC11 owner ([`crate::amdgpu_gc11_gating`],
 //! `gfx_v11_0_update_gfx_clock_gating` under `soc21.c`'s GC 11.0.1 flags
-//! and `amdgpu.cg_mask`): `gate_clocks` gates it once graphics serves
-//! clients, `gate_gfx` gates clocks then power (`amdgpu_device_ip_late_init`'s
-//! `set_cg_state` then `set_pg_state`), and `ungate_gfx` undoes them in
-//! reverse. Model-tested only: no Phoenix silicon has run the GC11 owner.
+//! and `amdgpu.cg_mask`): once graphics serves clients, `gate_gfx` gates
+//! clocks then power (`amdgpu_device_ip_late_init`'s `set_cg_state` then
+//! `set_pg_state`), and `ungate_gfx` undoes them in reverse. Model-tested only: no Phoenix silicon has run the GC11 owner.
 //!
 //! Register access in this module follows the owners: Cap-invoked direct
 //! byte-offset MMIO (`Mmio(gpu.regs)` + `access`), never
@@ -1161,8 +1160,9 @@ impl PhoenixColdBoot {
         self.reserve_client_vmids()?;
         let gfx = self.gfx.take().ok_or(Error::Busy)?;
         let compute = self.compute.take().ok_or(Error::Busy)?;
-        // SAFETY: original verified queues; this owner retains the Arc and
-        // leaves boot's GFXOFF exclusion in place through withdrawal/reset.
+        // SAFETY: original verified queues; this owner retains the Arc
+        // through withdrawal/reset. GFXOFF follows `gate_gfx`, not the
+        // clients: the queues only need the doorbell to wake GFX.
         let backend = unsafe {
             crate::amdgpu_phoenix_client::Backend::new(
                 gfx,
@@ -2273,9 +2273,11 @@ impl PhoenixColdBoot {
 
     /// `amdgpu_device_ip_late_init` once graphics serves clients: GC11 clock
     /// gating, RLC power gating on, then GFXOFF allowed [`gfxoff::DELAY_MS`]
-    /// later. A clock-gating failure does not stop power gating (Linux logs
-    /// a failed `set_cg_state` and goes on); it is returned once GATE is
-    /// scheduled. A second GATE does nothing.
+    /// later (`gfx_v11_0_set_powergating_state(GATE)` on GC 11.0.1/11.0.4).
+    /// Clients may already be submitting; their doorbells wake GFX. A
+    /// clock-gating failure does not stop power gating (Linux logs a failed
+    /// `set_cg_state` and goes on); it is returned once GATE is scheduled. A
+    /// second GATE does nothing.
     pub(crate) async fn gate_gfx(&mut self) -> Result<(), Error> {
         if !self.queues_verified() {
             return Err(Error::Busy);
@@ -2286,15 +2288,6 @@ impl PhoenixColdBoot {
         let allow = self.gfxoff.gate(&mut hw).await.map_err(Error::GfxOff)?;
         schedule(allow);
         clocks
-    }
-    /// `amdgpu_device_ip_late_init`'s `set_cg_state(GATE)` alone, for a
-    /// coordinator whose GFX stays powered (clients without a per-job GFXOFF
-    /// reference): GFXOFF stays disallowed, so GC is powered for it.
-    pub(crate) async fn gate_clocks(&mut self) -> Result<(), Error> {
-        if !self.queues_verified() {
-            return Err(Error::Busy);
-        }
-        self.set_clock_gating(true).await
     }
     /// `gfx_v11_0_set_clockgating_state`. GFX must be powered. Repeating
     /// the current state does nothing.
