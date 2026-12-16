@@ -17,7 +17,7 @@
 //   tls_sw_sendmsg / tls_sw_recvmsg / tls_sw_splice_read / tls_sk_poll semantics, tls_process_cmsg, tls_rx_rec_wait, tls_check_pending_rekey.
 // - net/ipv4/tcp_ulp.c (GPL-2.0-only)
 //   Derived work from Linux: https://github.com/torvalds/linux/blob/v7.3-rc4/net/ipv4/tcp_ulp.c
-//   Original authors: Dave Watson
+//   Original authors: Mellanox Technologies, Dave Watson
 //   tcp_set_ulp lookup and attach errnos.
 // The net/tls files above are dual-licensed; this file takes their GPL-2.0
 // option. Related Linux source (v7.3-rc4): net/ipv4/tcp.c (TCP_ULP
