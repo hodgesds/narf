@@ -380,9 +380,8 @@ pub fn request_dpm_level(name: &str, text: &str) -> Result<(), FsError> {
             }
             let mut owner = smu::lock().await;
             let smu = owner.as_mut().ok_or(smu::Error::Busy)?;
-            let (levels, _) = smu.dpm_levels(clock.ppclk()).await?;
-            let pin = crate::amdgpu_pp_dpm::resolve_pin(&levels, index)
-                .map_err(|_| smu::Error::Invalid)?;
+            let table = smu.dpm_levels(clock.ppclk())?;
+            let pin = pin_level(&table, index).map_err(|_| smu::Error::Invalid)?;
             smu.set_soft_range(clock.ppclk(), pin.mhz, pin.mhz).await
         })
         .await;
@@ -398,17 +397,31 @@ pub fn request_dpm_level(name: &str, text: &str) -> Result<(), FsError> {
     Ok(())
 }
 
-/// Linux `pp_dpm_*` show for one clock domain: the level list from
-/// PMFW (`GetDpmFreqByIndex`) plus the running level from the same
-/// read's metrics table. GFXCLK uses the metrics average; UCLK, FCLK
-/// and SOCCLK use their instantaneous `CurrClock` entries.
+/// `smu_v13_0_0_force_clk_levels`' level choice for a `pp_dpm_*` pin: a
+/// discrete table's level `index`, refused past its count; a fine-grained
+/// table has "only 2 levels", so any index past 0 selects level 1.
+fn pin_level(table: &smu::DpmTable, index: u32) -> Result<crate::amdgpu_pp_dpm::Pin, FsError> {
+    let index = if table.fine_grained {
+        index.min(1)
+    } else {
+        index
+    };
+    crate::amdgpu_pp_dpm::resolve_pin(&table.levels, index)
+}
+
+/// Linux `pp_dpm_*` show for one clock domain
+/// (`smu_v13_0_0_emit_clk_levels` through `smu_cmn_print_dpm_clk_levels`):
+/// the boot-built DPM table, GFXCLK's top level capped at GameClockAc,
+/// plus the running clock from the metrics table. GFXCLK uses the metrics
+/// average; UCLK, FCLK and SOCCLK use their instantaneous `CurrClock`
+/// entries.
 pub(crate) async fn pp_dpm(clock: crate::amdgpu_pp_dpm::Clock) -> Result<String, FsError> {
     use crate::amdgpu_pp_dpm::Clock;
     gate(snapshot().as_ref()).map_err(smu_error)?;
-    let levels = {
-        let mut owner = smu::lock().await;
-        let smu = owner.as_mut().ok_or(FsError::Busy)?;
-        smu.dpm_levels(clock.ppclk()).await.map_err(smu_error)?.0
+    let table = {
+        let owner = smu::lock().await;
+        let smu = owner.as_ref().ok_or(FsError::Busy)?;
+        smu.dpm_levels(clock.ppclk()).map_err(smu_error)?
     };
     let m = read_metrics().await.map_err(smu_error)?;
     let current = match clock {
@@ -419,7 +432,11 @@ pub(crate) async fn pp_dpm(clock: crate::amdgpu_pp_dpm::Clock) -> Result<String,
         Clock::Vclk => m.vclk_current_mhz,
         Clock::Dclk => m.dclk_current_mhz,
     };
-    Ok(crate::amdgpu_pp_dpm::format_levels(&levels, Some(current)))
+    Ok(crate::amdgpu_navi22_power::render_pp_dpm(
+        &table.levels,
+        current,
+        table.fine_grained,
+    ))
 }
 
 /// SMU13.0.0's PMFW feature map in bit order: the `FEA_MAP` entries of

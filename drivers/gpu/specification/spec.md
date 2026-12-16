@@ -72,7 +72,17 @@ and refuse the other levels with `EOPNOTSUPP`. Their GFXCLK maximum, which
 `high` pins, is `amdgpu_dpm_level::reported_gfx_max_mhz`: PMFW's maximum
 lowered to the board's `SkuTable.DriverReportedClocks.GameClockAc` when that is
 nonzero and lower, as `smu_v13_0_0_set_default_dpm_table` and
-`smu_v14_0_2_set_default_dpm_table` cap the table's top level.
+`smu_v14_0_2_set_default_dpm_table` cap the table's top level. On Navi31 the
+cap is applied to the DPM table itself: `amdgpu_smu_navi31::Smu::dpm_levels`
+returns the `DpmTable` (levels, `fine_grained`) built once in
+`configure_power` for each clock whose DPM runs, in Linux's order (SOCCLK,
+GFXCLK, UCLK, FCLK, VCLK/DCLK under MM_DPM, DCEFCLK under DPM_DCN), so
+`pp_dpm_sclk` (rendered by `smu_cmn_print_dpm_clk_levels`' rules), pins
+(`smu_v13_0_0_force_clk_levels`: a fine-grained table clamps an index past 0
+to level 1) and `PowerStatus::gfx_{min,max}_mhz` all read one capped table
+with no PMFW message. A clock whose DPM does not run has no table and its
+`pp_dpm_*` read fails (Linux prints its VBIOS boot clock, which NARF does not
+read for SMU 13.0.0).
 
 Discrete amdgpu boots at `power_dpm_force_performance_level` `high` (Navi22
 family, Navi31, Navi48) or `auto` (APUs), unless the boot option

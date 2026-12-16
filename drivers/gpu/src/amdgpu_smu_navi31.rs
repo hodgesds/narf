@@ -75,8 +75,6 @@ const SET_DRIVER_LOW: u32 = 0x0f; // linux: PPSMC_MSG_SetDriverDramAddrLow
 const TRANSFER_TO_DRIVER: u32 = 0x12; // linux: PPSMC_MSG_TransferTableSmu2Dram
 const SET_SOFT_MIN: u32 = 0x19; // linux: PPSMC_MSG_SetSoftMinByFreq
 const SET_SOFT_MAX: u32 = 0x1a; // linux: PPSMC_MSG_SetSoftMaxByFreq
-const MIN_DPM_FREQ: u32 = 0x1d; // linux: PPSMC_MSG_GetMinDpmFreq
-const MAX_DPM_FREQ: u32 = 0x1e; // linux: PPSMC_MSG_GetMaxDpmFreq
 const DPM_FREQ_BY_INDEX: u32 = 0x1f; // linux: PPSMC_MSG_GetDpmFreqByIndex
 const SET_WORKLOAD_MASK: u32 = 0x24; // linux: PPSMC_MSG_SetWorkloadMask
 const SET_PPT_LIMIT: u32 = 0x32; // linux: PPSMC_MSG_SetPptLimit
@@ -111,10 +109,29 @@ const ALLOWED: u64 = FEATURE_FW_DATA_READ
     | FEATURE_DPM_DCN
     | FEATURE_MEM_TEMP_READ
     | PROTECTION;
+/// `FEATURE_MM_DPM_BIT`: VCLK and DCLK DPM (`smu_v13_0_0_feature_mask_map`
+/// maps both SMU_FEATURE_DPM_VCLK_BIT and _DCLK_BIT to it).
+const FEATURE_MM_DPM: u64 = 1 << 21;
 /// PPCLK_e indices, smu13_driver_if_v13_0_0.h.
 pub(crate) const PPCLK_GFXCLK: u32 = 0;
 const PPCLK_SOCCLK: u32 = 1;
 pub(crate) const PPCLK_UCLK: u32 = 2;
+const PPCLK_FCLK: u32 = 3;
+const PPCLK_DCLK_0: u32 = 4;
+const PPCLK_VCLK_0: u32 = 5;
+const PPCLK_DCFCLK: u32 = 11;
+/// `smu_v13_0_0_set_default_dpm_table`'s tables in its order (soc, gfx,
+/// uclk, fclk, vclk, dclk, dcef), each with the DPM feature that makes
+/// Linux enumerate it through `smu_v13_0_set_single_dpm_table`.
+const DPM_TABLES: [(u32, u64); 7] = [
+    (PPCLK_SOCCLK, FEATURE_DPM_SOCCLK),
+    (PPCLK_GFXCLK, FEATURE_DPM_GFXCLK),
+    (PPCLK_UCLK, FEATURE_DPM_UCLK),
+    (PPCLK_FCLK, FEATURE_DPM_FCLK),
+    (PPCLK_VCLK_0, FEATURE_MM_DPM),
+    (PPCLK_DCLK_0, FEATURE_MM_DPM),
+    (PPCLK_DCFCLK, FEATURE_DPM_DCN),
+];
 /// `smu_cmn`: `default_timeout = adev->usec_timeout * 20` polls of
 /// udelay(1), i.e. at least 2 s per message.
 // linux: n/a (NARF bound for smu_cmn's usec_timeout * 20 polls)
@@ -167,13 +184,25 @@ pub struct Versions {
     pub firmware: u32,
     pub interface: u32,
 }
+/// One clock's `struct smu_dpm_table`: its levels in MHz, ascending, and
+/// whether PMFW reports it fine-grained (`SMU_DPM_TABLE_FINE_GRAINED`: only
+/// the first and last levels are real, the clock runs anywhere between).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct DpmTable {
+    pub levels: Vec<u32>,
+    pub fine_grained: bool,
+}
 /// Observed SMU policy and board frequency limits, not a clock override.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct PowerStatus {
     pub allowed: u64,
     pub enabled: u64,
+    /// The GFXCLK DPM table's first level (`SMU_DPM_TABLE_MIN`).
     pub gfx_min_mhz: u16,
+    /// The GFXCLK DPM table's top level (`SMU_DPM_TABLE_MAX`), capped at the
+    /// board's GameClockAc as the table is.
     pub gfx_max_mhz: u16,
+    /// The UCLK DPM table's first and top levels, when UCLK DPM runs.
     pub uclk_mhz: Option<(u16, u16)>,
     /// SCPM enabled (PSP runtime DB): PSP owns the PPTable transfer
     /// and the allowed-feature mask messages are not permitted.
@@ -411,6 +440,10 @@ struct Engine<I: Io> {
     thermal_controller: u8,
     limits: Option<Limits>,
     power: Option<PowerStatus>,
+    /// `smu_13_0_dpm_context.dpm_tables`, built once at boot power
+    /// configuration (`smu_v13_0_0_set_default_dpm_table`) for each clock
+    /// whose DPM runs; every `pp_dpm_*` read and pin uses these.
+    dpm: Vec<(u32, DpmTable)>,
     /// PROTECTION features running when boot power configuration completed.
     protection: u64,
     gfx_level: GfxLevel,
@@ -602,28 +635,38 @@ impl<I: Io> Engine<I> {
                     "amdgpu: navi31 smu features enabled={enabled:#018x} allowed={allowed:#018x}"
                 );
             }
-            let min = self.command(MIN_DPM_FREQ, PPCLK_GFXCLK << 16).await?;
-            let max = self.command(MAX_DPM_FREQ, PPCLK_GFXCLK << 16).await?;
-            if min == 0 || min > max || max > u32::from(u16::MAX) {
-                return Err(Error::Invalid);
-            }
-            // smu_v13_0_0_set_default_dpm_table: the table's top level is
-            // capped at SkuTable.DriverReportedClocks.GameClockAc.
-            let max = crate::amdgpu_dpm_level::reported_gfx_max_mhz(
-                max,
-                u16_at(&self.board, GAME_CLOCK_AC),
-            )
-            .max(min);
-            let uclk = if enabled & FEATURE_DPM_UCLK != 0 {
-                let min = self.command(MIN_DPM_FREQ, PPCLK_UCLK << 16).await?;
-                let max = self.command(MAX_DPM_FREQ, PPCLK_UCLK << 16).await?;
-                if min == 0 || min > max || max > u32::from(u16::MAX) {
-                    return Err(Error::Invalid);
+            // smu_v13_0_0_set_default_dpm_table. A clock whose DPM does not
+            // run gets Linux's one boot-value level there; NARF has no
+            // VBIOS boot clock table for SMU 13.0.0, so it gets no table.
+            let mut tables = Vec::new();
+            tables
+                .try_reserve_exact(DPM_TABLES.len())
+                .map_err(|_| Error::Allocation)?;
+            for (clock, feature) in DPM_TABLES {
+                if enabled & feature == 0 {
+                    continue;
                 }
-                Some((min as u16, max as u16))
-            } else {
-                None
+                let mut table = self.single_dpm_table(clock).await?;
+                if clock == PPCLK_GFXCLK {
+                    // The table's top level is capped at
+                    // SkuTable.DriverReportedClocks.GameClockAc, so every
+                    // reader (pp_dpm_sclk, `high`, pins) sees the cap.
+                    let top = table.levels.last_mut().ok_or(Error::Invalid)?;
+                    *top = crate::amdgpu_dpm_level::reported_gfx_max_mhz(
+                        *top,
+                        u16_at(&self.board, GAME_CLOCK_AC),
+                    );
+                }
+                tables.push((clock, table));
+            }
+            let bounds = |clock: u32| {
+                tables
+                    .iter()
+                    .find(|(c, _)| *c == clock)
+                    .and_then(|(_, t)| Some((*t.levels.first()?, *t.levels.last()?)))
             };
+            let (min, max) = bounds(PPCLK_GFXCLK).ok_or(Error::Invalid)?;
+            let uclk = bounds(PPCLK_UCLK).map(|(min, max)| (min as u16, max as u16));
             // Linux-AUTO soft ranges (smu_v13_0_set_soft_freq_limited_range
             // with automatic=true, as smu_late_init replays them):
             // soft-max 0xffff then soft-min 0, only for clocks whose
@@ -638,14 +681,17 @@ impl<I: Io> Engine<I> {
                     self.command(SET_SOFT_MIN, clk << 16).await?;
                 }
             }
-            Ok(PowerStatus {
-                allowed,
-                enabled,
-                gfx_min_mhz: min as u16,
-                gfx_max_mhz: max as u16,
-                uclk_mhz: uclk,
-                scpm,
-            })
+            Ok((
+                PowerStatus {
+                    allowed,
+                    enabled,
+                    gfx_min_mhz: min as u16,
+                    gfx_max_mhz: max as u16,
+                    uclk_mhz: uclk,
+                    scpm,
+                },
+                tables,
+            ))
         }
         .await;
         self.state = if result.is_ok() {
@@ -653,11 +699,12 @@ impl<I: Io> Engine<I> {
         } else {
             State::Failed
         };
-        if let Ok(power) = result {
+        result.map(|(power, tables)| {
             self.power = Some(power);
+            self.dpm = tables;
             self.protection = telemetry::protection_baseline(power.enabled);
-        }
-        result
+            power
+        })
     }
     /// A late reply completes the old read. Discard its payload before
     /// allowing any caller to zero the DMA buffer or submit another
@@ -781,34 +828,45 @@ impl<I: Io> Engine<I> {
         result
     }
     /// `smu_v13_0_set_single_dpm_table`'s enumeration, via
-    /// GetDpmFreqByIndex: index 0xff returns the level count (bit 31
-    /// set means fine-grained, only min/max are real levels), then
-    /// each index returns that level in MHz. The DPM level table
-    /// behind a `pp_dpm_*` file.
-    async fn dpm_levels(&mut self, clock: u32) -> Result<(Vec<u32>, bool), Error> {
-        self.begin_runtime()?;
-        let result = async {
-            let raw = self.command(DPM_FREQ_BY_INDEX, clock << 16 | 0xff).await?;
-            let fine_grained = raw & 0x8000_0000 != 0;
-            let count = crate::amdgpu_info_stats::last_dpm_index(raw)
-                .map(|last| last + 1)
-                .ok_or(Error::Invalid)?;
-            let mut levels = Vec::with_capacity(count as usize);
-            for index in 0..count {
-                let raw = self.command(DPM_FREQ_BY_INDEX, clock << 16 | index).await?;
-                levels.push(crate::amdgpu_info_stats::dpm_mhz(raw).ok_or(Error::Invalid)?);
-            }
-            Ok((levels, fine_grained))
+    /// GetDpmFreqByIndex: index 0xff returns the level count with bit 31
+    /// set for a fine-grained clock (Linux asks twice, for the count and
+    /// for `smu_v13_0_get_fine_grained_status`; one answer carries both),
+    /// then each index returns that level in MHz.
+    async fn single_dpm_table(&mut self, clock: u32) -> Result<DpmTable, Error> {
+        let raw = self.command(DPM_FREQ_BY_INDEX, clock << 16 | 0xff).await?;
+        let fine_grained = raw & 0x8000_0000 != 0;
+        let count = crate::amdgpu_info_stats::last_dpm_index(raw)
+            .map(|last| last + 1)
+            .ok_or(Error::Invalid)?;
+        let mut levels = Vec::new();
+        levels
+            .try_reserve_exact(count as usize)
+            .map_err(|_| Error::Allocation)?;
+        for index in 0..count {
+            let raw = self.command(DPM_FREQ_BY_INDEX, clock << 16 | index).await?;
+            levels.push(crate::amdgpu_info_stats::dpm_mhz(raw).ok_or(Error::Invalid)?);
         }
-        .await;
-        if result == Err(Error::Invalid) {
-            // A malformed read-only table is unknown metadata. The
-            // acknowledged mailbox remains reusable.
-            self.state = State::PowerReady;
-            result
-        } else {
-            self.end_sensor(result)
+        Ok(DpmTable {
+            levels,
+            fine_grained,
+        })
+    }
+    /// The boot-built DPM table for `clock` (`dpm_context->dpm_tables`), as
+    /// `smu_v13_0_0_emit_clk_levels` and `smu_v13_0_0_force_clk_levels`
+    /// read it: no PMFW message. `Unsupported` for a clock whose DPM does
+    /// not run (Linux shows its VBIOS boot clock, which NARF does not read).
+    fn dpm_levels(&self, clock: u32) -> Result<DpmTable, Error> {
+        if let Some(error) = self.runtime_error {
+            return Err(error);
         }
+        if self.power.is_none() {
+            return Err(Error::Busy);
+        }
+        self.dpm
+            .iter()
+            .find(|(c, _)| *c == clock)
+            .map(|(_, table)| table.clone())
+            .ok_or(Error::Unsupported)
     }
     /// `smu_v13_0_set_soft_freq_limited_range` for one PPCLK domain:
     /// SoftMax then SoftMin, with `SMU_V13_SOFT_FREQ_ROUND` (max + 1,
@@ -1004,6 +1062,7 @@ impl Smu {
                 thermal_controller: 0,
                 limits: None,
                 power: None,
+                dpm: Vec::new(),
                 protection: 0,
                 gfx_level: GfxLevel::Auto,
                 metrics: None,
@@ -1069,10 +1128,11 @@ impl Smu {
     pub async fn set_ppt_limit(&mut self, watts: u32) -> Result<(), Error> {
         self.engine.set_ppt_limit(watts).await
     }
-    /// The DPM level table for `clock`, with whether the clock is
-    /// fine-grained. The table behind a `pp_dpm_*` file.
-    pub(crate) async fn dpm_levels(&mut self, clock: u32) -> Result<(Vec<u32>, bool), Error> {
-        self.engine.dpm_levels(clock).await
+    /// The DPM level table for `clock`, as boot power configuration built
+    /// it (GFXCLK's top level capped at GameClockAc). The table behind a
+    /// `pp_dpm_*` file.
+    pub(crate) fn dpm_levels(&self, clock: u32) -> Result<DpmTable, Error> {
+        self.engine.dpm_levels(clock)
     }
     /// Pin one PPCLK domain's soft min/max; see
     /// [`Engine::set_soft_range`].

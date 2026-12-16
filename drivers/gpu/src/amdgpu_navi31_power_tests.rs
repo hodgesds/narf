@@ -165,3 +165,33 @@ kernel_test_in!(
     "drivers/gpu/navi31-power",
     navi31_pp_features_format_and_validate
 );
+
+/// `smu_v13_0_0_force_clk_levels`: a discrete table pins the level asked
+/// for and refuses one past its count; a fine-grained table clamps any
+/// index past 0 to level 1, the (GameClockAc-capped) top of a two-level
+/// GFXCLK table.
+fn navi31_pp_dpm_pin_follows_force_clk_levels() -> TestResult {
+    let discrete = smu::DpmTable {
+        levels: alloc::vec![500, 1500, 2400],
+        fine_grained: false,
+    };
+    let fine = smu::DpmTable {
+        levels: alloc::vec![500, 2400],
+        fine_grained: true,
+    };
+    let mhz = |table: &smu::DpmTable, index| pin_level(table, index).map(|pin| pin.mhz);
+    if mhz(&discrete, 1) != Ok(1500)
+        || mhz(&discrete, 2) != Ok(2400)
+        || mhz(&discrete, 3).is_ok()
+        || mhz(&fine, 0) != Ok(500)
+        || mhz(&fine, 1) != Ok(2400)
+        || mhz(&fine, 7) != Ok(2400)
+    {
+        return TestResult::Fail("pp_dpm pin differs from smu_v13_0_0_force_clk_levels");
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "drivers/gpu/navi31-power",
+    navi31_pp_dpm_pin_follows_force_clk_levels
+);
