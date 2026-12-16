@@ -903,6 +903,7 @@ pub fn has_vectors(name: &str) -> bool {
         || ak_vectors(name).is_some()
         || rng_vectors(name).is_some()
         || kem_vectors(name).is_some()
+        || super::templates_net::has_vectors(name)
 }
 
 /// Names that have vectors, for documentation and tests.
@@ -1106,6 +1107,9 @@ fn all<T>(vecs: Option<&'static [T]>, ok: impl Fn(&T) -> bool) -> bool {
 /// Run `name`'s vectors against `imp`. True only when at least one
 /// vector applied and every applicable one matched.
 pub fn run(info: &AlgInfo, imp: &Imp) -> bool {
+    if let Some(passed) = super::templates_net::self_test(info, imp) {
+        return passed;
+    }
     match imp {
         Imp::Sig(s) => return all(sig_vectors(&info.name), |t| sig_ok(s.as_ref(), t)),
         Imp::Kpp(k) => return all(kpp_vectors(&info.name), |t| kpp_ok(k.as_ref(), t)),
@@ -1251,6 +1255,9 @@ fn pick_key(rng: &mut Prng, info: &AlgInfo) -> Vec<u8> {
 /// for opening their own output and refusing a corrupted tag); other
 /// kinds rely on their known-answer vectors and return true.
 pub fn fuzz(info: &AlgInfo, imp: &Imp, reference: &Imp, iters: usize) -> bool {
+    if let Some(agreed) = super::templates_net::fuzz(info, imp, reference, iters) {
+        return agreed;
+    }
     let mut rng = Prng(seed_of(&info.driver));
     for _ in 0..iters {
         let key = pick_key(&mut rng, info);
