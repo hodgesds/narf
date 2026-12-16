@@ -6319,6 +6319,13 @@ fn kernel_rustflags(root: &Path, arch: Arch, board: Board) -> Vec<String> {
         "relocation-model=static",
         "-C",
         "link-arg=--emit-relocs",
+        // Compiler frame accounting for the stack-frame budget gate
+        // (dev/frame_budget.rs): LLVM records every function's frame
+        // size in a non-alloc .stack_sizes section. Both arches, so
+        // the gate is not x86_64-only like the prologue scan it
+        // replaced.
+        "-Z",
+        "emit-stack-sizes",
     ]
     .into_iter()
     .map(str::to_string)
@@ -7080,10 +7087,17 @@ fn cargo_build(args: &BuildArgs, root: &Path) -> Result<PathBuf> {
                 }
             }
             // Stack-frame budget on the image the merge gates test: every
-            // function's frame within 8 KiB unless listed, and the list only
-            // shrinks (frame_budget.rs).
-            if matches!(args.arch, Arch::X86_64) && features.contains("kernel-test") {
-                frame_budget::check(&elf, &root.join("build/frame-budget.txt"))?;
+            // function's compiler-reported frame within 8 KiB unless
+            // allowlisted with a reason, and the list only shrinks
+            // (frame_budget.rs). Enforced on x86_64, whose allowlist
+            // census exists; aarch64 reports until its census is taken
+            // and the list extended, then flips to enforce.
+            if features.contains("kernel-test") {
+                frame_budget::check(
+                    &elf,
+                    &root.join("build/frame-budget.txt"),
+                    matches!(args.arch, Arch::X86_64),
+                )?;
             }
         }
     }

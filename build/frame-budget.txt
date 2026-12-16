@@ -1,46 +1,50 @@
-# Kernel functions whose stack frame exceeds the 8 KiB budget
-# (build/cargo-narf/src/frame_budget.rs). <bytes> <function>. This list
-# may only shrink: remove an entry when its function fits. Regenerate
-# (or lower entries): NARF_FRAME_BUDGET_WRITE=1.
-29816 narf_drivers_wireless_iwlwifi::iwlwifi::device::dhcp_composition::Guard::build_native_wide
-29400 narf_drivers_wireless_rtl::rtl8xxxu::receive_runtime::receive_retune::<impl narf_drivers_wireless_rtl::rtl8xxxu::receive_runtime::Receiver<C,B>>::restore_channel::{{closure}}
-28824 narf_drivers_wireless_ath11k::ath11k::core::pci_start::{{closure}}
-28248 narf_drivers_wireless_iwlwifi::iwlwifi::mvm_device::p2p::<impl narf_drivers_wireless_iwlwifi::iwlwifi::mvm_device::Device>::p2p_begin_locked::{{closure}}
-26728 <narf_drivers_wireless_iwlwifi::iwlwifi::device::dhcp_composition::Guard as core::ops::drop::Drop>::drop
-23976 narf_drivers_wireless_rtw::rtw89::efuse_be::read_factory
-23960 narf_drivers_wireless_rtw::rtw89::efuse_be::BeFactory::read
-23224 <narf_drivers_gpu::out_of_line::OutOfLine<F> as core::future::future::Future>::poll
-19880 narf_drivers_wireless_rtw::rtw89::bootstrap::Bootstrap::generation::{{closure}}
-19864 narf_drivers_wireless_ath10k::ath10k::pci::probe
-19560 narf_drivers_wireless_ath10k::ath10k::pci::queue_recovery::{{closure}}
-19384 narf_drivers_wireless_ath10k::ath10k::pci::restart_parked
-19240 narf_fb::amdgpu_boot::bring_up_navi48
-18392 narf_drivers_gpu::amdgpu_navi48_platform::status
-17336 narf_drivers_gpu::amdgpu::claim_navi48
-16632 narf_drivers_gpu::amdgpu_navi48_boot::ColdBoot::after_reset
-16472 narf_userspace::abi_test_support::with_setup
-14112 narf_drivers_wireless_rtw::rtw89::bootstrap::attach_cold
-13896 <narf_drivers_wireless_ath11k::ath11k::future_heap::HeapFuture<F> as core::future::future::Future>::poll
-13848 narf_time::timer::timers_prepare_cpu
-13688 narf_drivers_wireless_ath10k::ath10k::interface::publish_with_mac
-13656 narf_drivers_gpu::amdgpu_dcn401_otg::fetch::surface::plane_update::<impl narf_drivers_gpu::amdgpu_dcn401_otg::fetch::surface::Surfaces>::update_live_planes::{{closure}}::{{closure}}
-11896 narf_drivers_wireless_ath10k::ath10k::interface::ap::<impl narf_drivers_wireless_ath10k::ath10k::interface::Device<T>>::ap_control::{{closure}}
-11144 narf_drivers_wireless_brcm::cyw43439::interface::attach_runtime::{{closure}}
-11016 narf_drivers_gpu::amdgpu_dcn401_otg::dp_phy::training::frontend::video::<impl narf_drivers_gpu::amdgpu_dcn401_otg::Engine<I>>::dp_audio_verify_transport
-10984 <narf_drivers_wireless_rtl::rtl8xxxu::interface::Device<C,B,E> as narf_wireless::WirelessNetIface>::associate::{{closure}}
-10808 narf_drivers_wireless_rtl::rtl8xxxu::service_runtime::Service<C,B,E>::connect::{{closure}}
-10408 narf_drivers_wireless_rtl::rtlwifi::prepare_native::initialize_registered_on_channel::{{closure}}
-10328 narf_drivers_gpu::amdgpu_navi48_boot::ColdBoot::new
-9512 narf_drivers_net_igb::igb::vmdq::VtState::set_vf_vlan_admin
-9160 narf_drivers_gpu::amdgpu_dcn401_dml::pstate::search_config
-8984 narf_drivers_gpu::amdgpu_navi48_boot::media_transport::<impl narf_drivers_gpu::amdgpu_navi48_boot::ColdBoot>::prepare_media_transport
-8904 narf_drivers_wireless_brcm::brcmfmac::native_runtime::provision_using::{{closure}}
-8856 narf_drivers_wireless_ath11k::ath11k::pci::mhi_task::{{closure}}
-8752 narf_drivers_wireless_ath11k::ath11k::iface::register_ahb
-8696 miniz_oxide::deflate::core::HuffmanOxide::optimize_table
-8680 narf_drivers_wireless_iwlwifi::iwlwifi::device::ap::<impl narf_drivers_wireless_iwlwifi::iwlwifi::device::Device>::ap_control::{{closure}}
-8648 <narf_drivers_gpu::amdgpu_navi48_boot::ColdBoot as narf_drivers_gpu::amdgpu_navi48_boot::teardown::Backend>::step::{{closure}}
-8584 narf_drivers_wireless_ath11k::ath11k::iface::register_pci_netdev
-8360 narf_userspace::abi_test_support::with_memfs
-8296 narf_memory::compress::lz4_encode
-8280 narf_drivers_gpu::amdgpu_navi48_boot::media_transport::<impl narf_drivers_gpu::amdgpu_navi48_boot::ColdBoot>::prove_media_transport::{{closure}}::{{closure}}
+# Kernel functions allowed a stack frame over the 8 KiB budget
+# (build/cargo-narf/src/dev/frame_budget.rs, compiler .stack_sizes data).
+# Format: <function> # <reason>. Reasons only, never sizes — sizes are
+# the compiler's to report. This list may only shrink: remove an entry
+# when its function fits (the gate fails until you do). New entries need
+# a reason a reviewer can check; 'it is big' is not one. Census the
+# current over-budget set with NARF_FRAME_BUDGET_REPORT=1 on a
+# kernel-test build.
+narf_drivers_wireless_iwlwifi::iwlwifi::device::dhcp_composition::Guard::build_native_wide # wireless composition/registration cold path with large by-value device state
+narf_drivers_wireless_rtl::rtl8xxxu::receive_runtime::receive_retune::<impl narf_drivers_wireless_rtl::rtl8xxxu::receive_runtime::Receiver<C,B>>::restore_channel::{{closure}} # async closure state machine held by value across awaits; shrink by boxing the future
+narf_drivers_wireless_ath11k::ath11k::core::pci_start::{{closure}} # async closure state machine held by value across awaits; shrink by boxing the future
+narf_drivers_wireless_iwlwifi::iwlwifi::mvm_device::p2p::<impl narf_drivers_wireless_iwlwifi::iwlwifi::mvm_device::Device>::p2p_begin_locked::{{closure}} # async closure state machine held by value across awaits; shrink by boxing the future
+<narf_drivers_wireless_iwlwifi::iwlwifi::device::dhcp_composition::Guard as core::ops::drop::Drop>::drop # wireless composition/registration cold path with large by-value device state
+narf_drivers_wireless_rtw::rtw89::efuse_be::read_factory # driver probe/attach cold path; large bring-up state by value, runs once at bind
+narf_drivers_wireless_rtw::rtw89::efuse_be::BeFactory::read # driver probe/attach cold path; large bring-up state by value, runs once at bind
+<narf_drivers_gpu::out_of_line::OutOfLine<F> as core::future::future::Future>::poll # future poll frame carrying the boxed-future state machine by value; shrink by boxing the inner future
+narf_drivers_wireless_rtw::rtw89::bootstrap::Bootstrap::generation::{{closure}} # async closure state machine held by value across awaits; shrink by boxing the future
+narf_drivers_wireless_ath10k::ath10k::pci::probe # driver probe/attach cold path; large bring-up state by value, runs once at bind
+narf_drivers_wireless_ath10k::ath10k::pci::queue_recovery::{{closure}} # async closure state machine held by value across awaits; shrink by boxing the future
+narf_drivers_wireless_ath10k::ath10k::pci::restart_parked # large by-value state on a cold path; shrink tracked, entry must go when it fits
+narf_fb::amdgpu_boot::bring_up_navi48 # GPU cold-boot/bring-up cold path on the init stack; boxing the boot state is tracked shrink work
+narf_drivers_gpu::amdgpu_navi48_platform::status # GPU cold-boot/bring-up cold path on the init stack; boxing the boot state is tracked shrink work
+narf_drivers_gpu::amdgpu::claim_navi48 # GPU cold-boot/bring-up cold path on the init stack; boxing the boot state is tracked shrink work
+narf_drivers_gpu::amdgpu_navi48_boot::ColdBoot::after_reset # GPU cold-boot/bring-up cold path on the init stack; boxing the boot state is tracked shrink work
+narf_userspace::abi_test_support::with_setup # kernel-test harness setup frame; test-only composition, not shipped behaviour
+narf_drivers_wireless_rtw::rtw89::bootstrap::attach_cold # driver probe/attach cold path; large bring-up state by value, runs once at bind
+<narf_drivers_wireless_ath11k::ath11k::future_heap::HeapFuture<F> as core::future::future::Future>::poll # future poll frame carrying the boxed-future state machine by value; shrink by boxing the inner future
+narf_time::timer::timers_prepare_cpu # per-CPU timer bring-up cold path
+narf_drivers_wireless_ath10k::ath10k::interface::publish_with_mac # wireless composition/registration cold path with large by-value device state
+narf_drivers_gpu::amdgpu_dcn401_otg::fetch::surface::plane_update::<impl narf_drivers_gpu::amdgpu_dcn401_otg::fetch::surface::Surfaces>::update_live_planes::{{closure}}::{{closure}} # async closure state machine held by value across awaits; shrink by boxing the future
+narf_drivers_wireless_ath10k::ath10k::interface::ap::<impl narf_drivers_wireless_ath10k::ath10k::interface::Device<T>>::ap_control::{{closure}} # async closure state machine held by value across awaits; shrink by boxing the future
+narf_drivers_wireless_brcm::cyw43439::interface::attach_runtime::{{closure}} # async closure state machine held by value across awaits; shrink by boxing the future
+narf_drivers_gpu::amdgpu_dcn401_otg::dp_phy::training::frontend::video::<impl narf_drivers_gpu::amdgpu_dcn401_otg::Engine<I>>::dp_audio_verify_transport # display/NIC configuration cold path with large by-value config state
+<narf_drivers_wireless_rtl::rtl8xxxu::interface::Device<C,B,E> as narf_wireless::WirelessNetIface>::associate::{{closure}} # async closure state machine held by value across awaits; shrink by boxing the future
+narf_drivers_wireless_rtl::rtl8xxxu::service_runtime::Service<C,B,E>::connect::{{closure}} # async closure state machine held by value across awaits; shrink by boxing the future
+narf_drivers_wireless_rtl::rtlwifi::prepare_native::initialize_registered_on_channel::{{closure}} # async closure state machine held by value across awaits; shrink by boxing the future
+narf_drivers_gpu::amdgpu_navi48_boot::ColdBoot::new # GPU cold-boot/bring-up cold path on the init stack; boxing the boot state is tracked shrink work
+narf_drivers_net_igb::igb::vmdq::VtState::set_vf_vlan_admin # display/NIC configuration cold path with large by-value config state
+narf_drivers_gpu::amdgpu_dcn401_dml::pstate::search_config # display/NIC configuration cold path with large by-value config state
+narf_drivers_gpu::amdgpu_navi48_boot::media_transport::<impl narf_drivers_gpu::amdgpu_navi48_boot::ColdBoot>::prepare_media_transport # GPU cold-boot/bring-up cold path on the init stack; boxing the boot state is tracked shrink work
+narf_drivers_wireless_brcm::brcmfmac::native_runtime::provision_using::{{closure}} # async closure state machine held by value across awaits; shrink by boxing the future
+narf_drivers_wireless_ath11k::ath11k::pci::mhi_task::{{closure}} # async closure state machine held by value across awaits; shrink by boxing the future
+narf_drivers_wireless_ath11k::ath11k::iface::register_ahb # driver probe/attach cold path; large bring-up state by value, runs once at bind
+miniz_oxide::deflate::core::HuffmanOxide::optimize_table # compression workspace kept on stack by design; bounded, no recursion through it
+narf_drivers_wireless_iwlwifi::iwlwifi::device::ap::<impl narf_drivers_wireless_iwlwifi::iwlwifi::device::Device>::ap_control::{{closure}} # async closure state machine held by value across awaits; shrink by boxing the future
+<narf_drivers_gpu::amdgpu_navi48_boot::ColdBoot as narf_drivers_gpu::amdgpu_navi48_boot::teardown::Backend>::step::{{closure}} # GPU cold-boot/bring-up cold path on the init stack; boxing the boot state is tracked shrink work
+narf_drivers_wireless_ath11k::ath11k::iface::register_pci_netdev # driver probe/attach cold path; large bring-up state by value, runs once at bind
+narf_userspace::abi_test_support::with_memfs # kernel-test harness setup frame; test-only composition, not shipped behaviour
+narf_memory::compress::lz4_encode # compression workspace kept on stack by design; bounded, no recursion through it
+narf_drivers_gpu::amdgpu_navi48_boot::media_transport::<impl narf_drivers_gpu::amdgpu_navi48_boot::ColdBoot>::prove_media_transport::{{closure}}::{{closure}} # GPU cold-boot/bring-up cold path on the init stack; boxing the boot state is tracked shrink work
