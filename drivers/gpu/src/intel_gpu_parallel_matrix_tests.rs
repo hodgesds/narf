@@ -391,6 +391,10 @@ fn smoke_parallel_matrix_untrusted_receipts_final_proof_and_close_require_reset(
         let (id, group) = dispatch(&mut gt, &w, &mut registered, 501, failure == 4);
         let owned = owned_allocations(&w, &group);
         let retained = arena.live_allocations();
+        // Case 4 runs every lane: their breadcrumbs and join complete the
+        // fence (Linux xe_hw_fence_signaled) before the final receipt check
+        // fails retirement. The other cases never complete.
+        let crumb = failure == 4;
         if failure == 4 {
             // Finish disable/deregister and stop just before final TLB ACK;
             // the final receipt check must cover the child too.
@@ -440,7 +444,7 @@ fn smoke_parallel_matrix_untrusted_receipts_final_proof_and_close_require_reset(
                 gt.poll(5_000_001_000),
                 Poll::Ready(Err(GtError::Scheduling(expected)))
             );
-            assert!(context.busy() && fence.result().is_none());
+            assert!(context.busy() && fence.result() == crumb.then_some(Ok(())));
             assert_eq!(context.reset_stats(), (0, 0));
             assert_eq!(arena.live_allocations(), retained);
             assert!(weak.iter().all(|object| object.upgrade().is_some()));
@@ -534,13 +538,16 @@ fn smoke_parallel_matrix_untrusted_receipts_final_proof_and_close_require_reset(
         w.0.borrow_mut().fail_cpu_sync = false;
         hardware_stop(&mut gt, &w, ack);
         assert!(weak.iter().all(|object| object.upgrade().is_none()));
+        // A signalled fence keeps its first result through the full reset.
         assert_eq!(
             fence.result(),
-            Some(Err(if failure == 5 {
-                JobError::Hang
+            Some(if crumb {
+                Ok(())
+            } else if failure == 5 {
+                Err(JobError::Hang)
             } else {
-                JobError::Reset
-            }))
+                Err(JobError::Reset)
+            })
         );
         drop(gt);
         assert_eq!(arena.live_allocations(), 0);

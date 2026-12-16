@@ -403,7 +403,10 @@ fn smoke_parallel_queue_partial_completion_close_and_final_tlb_own_every_lane() 
     }
     let stamp = retired_stamp.expect("deregistered group waits for one final TLB ACK");
     assert_ne!(stamp & 0x80000000, 0);
-    assert!(fence.result().is_none() && !payload.is_signalled() && context.busy());
+    // Every lane's breadcrumb and the join completed the fence and its
+    // syncobj payload (Linux xe_hw_fence_signaled); the context, its DMA and
+    // its BOs stay owned until the final TLB ACK retires the group.
+    assert!(fence.result() == Some(Ok(())) && payload.is_signalled() && context.busy());
     assert_eq!(arena.live_allocations(), retained);
     assert!(weak.iter().all(|o| o.upgrade().is_some()));
     event(&ct_memory(&w), 0x7001, &[stamp]);
@@ -626,6 +629,10 @@ fn smoke_parallel_queue_malformed_lost_ack_and_cache_failure_keep_all_dma_until_
             )
         };
         let retained = arena.live_allocations();
+        // Cases 1, 4 and 8 run every lane: their breadcrumbs and join complete
+        // the fence (Linux xe_hw_fence_signaled) before the disable ACK, head
+        // proof or capture fails retirement. The rest never complete.
+        let crumb = matches!(failure, 1 | 4 | 8);
         match failure {
             0 => w.0.borrow().memory[&group.scratch].borrow_mut()[0] = 4,
             1 => {
@@ -688,7 +695,7 @@ fn smoke_parallel_queue_malformed_lost_ack_and_cache_failure_keep_all_dma_until_
         }
         user.mapping.lock().take();
         drop(file);
-        assert!(context.busy() && fence.result().is_none());
+        assert!(context.busy() && fence.result() == crumb.then_some(Ok(())));
         assert_eq!(context.reset_stats(), (0, 0));
         assert_eq!(arena.live_allocations(), retained);
         assert!(weak.iter().all(|o| o.upgrade().is_some()));
@@ -699,7 +706,11 @@ fn smoke_parallel_queue_malformed_lost_ack_and_cache_failure_keep_all_dma_until_
         assert!(w.0.borrow().memory.contains_key(&group.scratch));
         w.0.borrow_mut().fail_cpu_sync = false;
         hardware_stop(&mut gt, &w, ack);
-        assert_eq!(fence.result(), Some(Err(JobError::Reset)));
+        // A signalled fence keeps its first result through the full reset.
+        assert_eq!(
+            fence.result(),
+            Some(if crumb { Ok(()) } else { Err(JobError::Reset) })
+        );
         assert_eq!(context.reset_stats(), (0, 1));
         assert!(weak.iter().all(|o| o.upgrade().is_none()));
         drop(gt);

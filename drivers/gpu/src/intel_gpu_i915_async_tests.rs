@@ -4,7 +4,8 @@
 
 // Actual registered i915 dispatch -> retained GuC/CT/private-VM owners.
 // Model fences are signalled only for explicitly foreign dependencies. Native
-// completions require the real store/breadcrumb/disable/deregister/TLB owner.
+// fences signal at the real breadcrumb; their retirement additionally requires
+// the real disable/deregister/TLB owner.
 use super::*;
 use crate::intel_gpu_exec::ExecRequest;
 use crate::intel_gpu_gem::{reserve_gpu, reserve_gpu_mixed, GemObject, GemState};
@@ -939,14 +940,19 @@ fn smoke_i915_object_async_cancel_close_and_missing_retirement_keep_owners() -> 
         };
         let mut registered = BTreeMap::new();
         let (_, base) = held(&mut gt, &w, &fence, &mut registered, 501);
+        // The owner observes this job's breadcrumb only when it executed and
+        // its image can still be synchronized for the CPU.
+        let completed = execute && !cpu_failure;
         if execute {
             execute_copy(&w, base);
-            // The GPU store/breadcrumb is insufficient: withhold all firmware
-            // retirement ACKs after the native owner sees this completion.
+            // The breadcrumb completes the fence, as in Linux
+            // (xe_hw_fence_signaled, i915 __i915_request_is_complete), but
+            // every firmware retirement ACK is withheld: the job keeps its
+            // context, residency and BOs until it retires.
             w.0.borrow_mut().fail_cpu_sync = cpu_failure;
             for now in 520..529 {
                 let result = gt.poll(now);
-                assert_eq!(fence.result(), None);
+                assert_eq!(fence.result(), completed.then_some(Ok(())));
                 if cpu_failure {
                     assert!(matches!(result, Poll::Ready(Err(_))));
                     assert_eq!(gt.state(), GtState::Lost);
@@ -958,7 +964,9 @@ fn smoke_i915_object_async_cancel_close_and_missing_retirement_keep_owners() -> 
         assert!(arena.live_allocations() > baseline);
         assert!(context.busy());
         // Queue/context and GEM handles all close, but they do not own the
-        // terminal proof. No arbitrary CPU mmap exclusion is claimed here.
+        // retirement proof. No arbitrary CPU mmap exclusion is claimed here.
+        // A signalled fence leaves the BOs idle for GEM_BUSY (i915_gem_busy.c
+        // __busy_set_if_active skips signalled fences) yet still owned.
         let mut close = [0; 8];
         put32(&mut close, 0, id);
         user.wire.store(64, &close);
@@ -970,14 +978,23 @@ fn smoke_i915_object_async_cancel_close_and_missing_retirement_keep_owners() -> 
             file.gem.close(handle).unwrap();
         }
         drop(file);
-        assert!(weak
-            .iter()
-            .all(|object| object.upgrade().is_some_and(|object| object.busy() != 0)));
-        assert_eq!(fence.result(), None);
+        assert!(weak.iter().all(|object| object
+            .upgrade()
+            .is_some_and(|object| (object.busy() == 0) == completed)));
+        assert_eq!(fence.result(), completed.then_some(Ok(())));
         assert!(context.busy());
         w.0.borrow_mut().fail_cpu_sync = false;
         hardware_stop(&mut gt, &w, ack);
-        assert_eq!(fence.result(), Some(Err(JobError::Reset)));
+        // A full reset loses only the unfinished job; a completed fence keeps
+        // its result.
+        assert_eq!(
+            fence.result(),
+            Some(if completed {
+                Ok(())
+            } else {
+                Err(JobError::Reset)
+            })
+        );
         assert!(!context.busy());
         assert!(weak.iter().all(|object| object.upgrade().is_none()));
         assert!(context.check_epoch(gt.user_epoch().unwrap_or(0)).is_err());

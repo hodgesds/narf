@@ -3374,7 +3374,8 @@ fn smoke_hardware_ppgtt_admission_and_lost_proof() -> TestResult {
             let image = w.0.borrow().memory[base].clone();
             if image.borrow()[0x800 / 4] != 0 {
                 // Corrupt only the saved head after device completion. The
-                // breadcrumb and GuC ACK still cannot authorize retirement.
+                // breadcrumb completes the fence, but neither it nor the
+                // GuC ACK can authorize retirement.
                 image.borrow_mut()[1024 + 5] = 0;
                 break;
             }
@@ -3394,13 +3395,14 @@ fn smoke_hardware_ppgtt_admission_and_lost_proof() -> TestResult {
         }
     }
     assert!(lost);
-    assert!(completion.result().is_none());
+    // The breadcrumb signalled the fence before the head proof failed
+    // (Linux xe_hw_fence_signaled reads only the seqno); the residency stays
+    // owned until the full reset proves the context gone, and the signalled
+    // fence keeps its first result through that reset.
+    assert_eq!(completion.result(), Some(Ok(())));
     assert!(weak.iter().all(|o| o.strong_count() == 1));
     hardware_stop(&mut gt, &w, 0x130044);
-    assert_eq!(
-        completion.result(),
-        Some(Err(crate::intel_gpu_fence::JobError::Reset))
-    );
+    assert_eq!(completion.result(), Some(Ok(())));
     assert!(weak.iter().all(|o| o.upgrade().is_none()));
     drop(gt);
     assert_eq!(arena.live_allocations(), 0);
