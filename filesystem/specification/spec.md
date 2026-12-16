@@ -326,9 +326,11 @@ and the ELF `AT_RANDOM` aux vector. The pool's entropy contract (issue
   x86_64 / RNDR-RNDRRS on aarch64, SP 800-90B health-tested) whenever a
   seed-grade source is present, else — x86_64 only — the protocol adapter
   over RDRAND, recorded as the pool's **Conditioned** seed class, else —
-  when no architectural source exists at all — a registered virtio-rng
-  device draw (VirtIO 1.2 §5.4), recorded as the pool's **VirtioRng**
-  seed class. VirtioRng is host-provided entropy, not architectural
+  when no architectural source exists at all — 256 bits credited by
+  the hardware RNG core's feeder from a device source (virtio-rng,
+  VirtIO 1.2 §5.4; a TPM; the SMCCC TRNG; an SoC RNG block; crypto
+  spec §3.2), recorded as the pool's **HwRng** seed class. HwRng is
+  device-provided entropy, not architectural
   entropy: it is explicitly labelled wherever the class is observable
   and is never permitted to seed key generation. No other source
   exists: there is no cycle-counter or timer fallback, and a
@@ -345,7 +347,7 @@ and the ELF `AT_RANDOM` aux vector. The pool's entropy contract (issue
   cryptographic interface.
 - The seed class is observable, never silent: `csprng::seed_class()`,
   the boot console line, and the kernel log announce a Conditioned or
-  VirtioRng seed or an unseeded pool; `RNDGETENTCNT` and
+  HwRng seed or an unseeded pool; `RNDGETENTCNT` and
   `/proc/sys/kernel/random/entropy_avail` report `entropy_avail_bits()`
   (4096 seeded, 0 unseeded) rather than constants. The read-only
   `/proc/sys/kernel/random/poolsize` reports that capacity in bits

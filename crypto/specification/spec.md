@@ -220,6 +220,33 @@ pub fn rng_reseed(r: &mut Rng, cap: &Cap<Rng, Reseed>);
   irrevocably sealed (memory zeroed, function pointer redirected to
   a trap stub). The root key is then accessible only via the normal
   cap path. This closes the ambient-key gap during early boot.
+- **Hardware RNG core** (`narf_crypto::hwrng`, Linux
+  `drivers/char/hw_random/core.c`). Device sources (virtio-rng, TPM,
+  SMCCC TRNG, SoC RNG blocks, CCP, module-provided `narf_hwrng_*`
+  sources) register with a quality (entropy bits per 1024 output bits;
+  0 means the default, 1024):
+
+  ```rust
+  pub trait HwRng: Send + Sync { /* read(buf, wait), init, cleanup */ }
+  pub fn register(name: &str, quality: u16, rng: Arc<dyn HwRng>) -> Result<(), HwRngError>;
+  pub fn unregister(name: &str) -> bool;
+  pub fn read(buf: &mut [u8], wait: bool) -> Result<usize, HwRngError>; // /dev/hwrng
+  pub fn store_current(name: &str) -> Result<(), HwRngError>;            // rng_current
+  pub fn store_quality(quality: u16) -> Result<(), HwRngError>;          // rng_quality
+  pub fn set_entropy_sink(sink: EntropySink);
+  ```
+
+  The best-quality source is current unless the user chose one. A
+  feeder task moves the current source's output into the kernel pool
+  with `bytes × quality / 1024` bits of credit (Linux `hwrng_fillfn`),
+  on a reseed interval that lengthens with uptime. The pool records a
+  pool seeded this way as the `HwRng` seed class (`filesystem/` spec),
+  never as architectural entropy.
+- **Crypto API RNGs.** `stdrng` resolves to the SP 800-90A DRBGs
+  (`api::drbg`: Linux's 18 `drbg_{pr,nopr}_{ctr_aes*,sha*,hmac_sha*}`
+  drivers and priorities, CAVP-tested); `jitterentropy_rng`
+  (`api::jent`, SP 800-90B jitter collector with its power-up, RCT
+  and APT tests) is the DRBG's seed source where Linux uses it.
 
 ### 3.3 Keys as capabilities
 
@@ -380,6 +407,51 @@ handles supply fresh kernel entropy for ordinary callers.
   ABI version 1: hash, skcipher and AEAD kinds; synchronous callback).
   The self-test of a module algorithm runs from a kernel task after
   the module is Live.
+- A lookup by name resolves in this order: a registered algorithm or
+  driver name; an `hmac(...)` instance; a generic implementation
+  registered on demand (`generic::on_demand`, the analogue of Linux's
+  `crypto_larval_lookup` module load: SLH-DSA, whose self-tests are
+  slow, registers on the first lookup of its name rather than at
+  boot); a template instance (`templates_net`, the asymmetric
+  templates below). Otherwise `NotFound`.
+- Asymmetric algorithms follow Linux 7.3's names and encodings
+  (`api::asym`): `rsa` (DER `RSAPublicKey` / `RSAPrivateKey`, 512 to
+  4096-bit moduli, CRT with a fault check, constant-time Montgomery
+  exponentiation and blinding); `pkcs1pad(rsa)` (encrypt / decrypt);
+  `pkcs1(rsa,<hash>)` signatures; `ecdsa-nist-p256` / `-p384` / `-p521`
+  over raw `r ‖ s`, with any digest length (FIPS 186-5 `bits2int`);
+  `ecdh-nist-p256` / `-p384`; and the encoding templates
+  `x962(ecdsa-nist-p*)` (DER `Ecdsa-Sig-Value`, decoded strictly) and
+  `p1363(ecdsa-nist-p*)`. A template instance takes its inner
+  algorithm's priority, is named `tmpl(<inner driver>)`, and goes away
+  with its inner algorithm. ECDSA signing is behind the `ecdsa-sign`
+  feature (RFC 6979 nonces).
+- Disk encryption submits a run of data units in one request:
+
+  ```rust
+  impl SkcipherTfm {
+      pub fn crypt_units_sync(&self, encrypt: bool, data: &mut [u8], unit: usize,
+                              ivs: &[u8]) -> Result<(), CryptoError>;
+  }
+  ```
+
+  Unit `i` is `data[i * unit..]` under the IV at `ivs[i * iv_size..]`.
+  Implementations with a multi-unit path (`SkcipherImpl::crypt_units`:
+  the generic modes and XTS, the AES-NI / VAES ECB, CBC and XTS
+  drivers) process the run in one call; others get one request per
+  unit. Registration checks that the multi-unit path matches single
+  requests.
+- The user-space interfaces (`AF_ALG`, `NETLINK_CRYPTO`; `userspace/`
+  and `net/` specs) reach the registry through `api::user`:
+  `registered()` (with live user counts, which `/proc/crypto`'s
+  `refcnt` reports), `instantiate(name, kind)` for template instances,
+  `set_priority`, `unregister_unused`, and `alloc_*_user` handles that
+  can be duplicated (`accept(2)` on a hash socket clones its state).
+- Host builds of the crate (its unit tests, and other crates' host
+  tests that link it with `kernel`) enter no kernel boundary in
+  `simd::section`: the kernel path is compiled for `target_os = "none"`
+  only. In host unit tests `force_portable_for_test` is per thread,
+  so tests running in parallel do not switch each other's back ends.
 - `/proc/crypto` is `list()`.
 - The parity ledger against Linux's hardware crypto is
   `crypto/research/linux-hw-crypto-gaps.tsv`.
@@ -752,6 +824,30 @@ impl KeyAlg for Hybrid<X25519, MlKem768>  { const PQ_SECURE: bool = true; ... }
 
 The `PQ_SECURE` flag lets policy code reject PQ-insecure caps
 in security-sensitive contexts at compile time.
+
+The `KeyAlg` ids are grouped by family: `0x01..=0x07` classical
+(Ed25519, AES-GCM-256, ChaCha20-Poly1305, HKDF, AES-XTS), `0x10..=0x15`
+KEMs (ML-KEM-512/768/1024, X25519, X25519MLKEM768, X-Wing),
+`0x20..=0x25` ML-DSA-44/65/87 verify and sign, `0x30..` the SLH-DSA
+parameter sets, and `0x40` the SecureRing session key (§3.6).
+
+`narf_crypto::pq` is the typed façade over these schemes:
+
+```rust
+pub trait Kem: KeyAlgorithm { /* sizes */ }
+pub trait PqSecure: Kem {}
+pub type Hybrid<C, P> = <(C, P) as HybridOf>::Scheme;   // Hybrid<X25519, MlKem768>
+pub fn kem_keypair<A: Kem>(..); pub fn kem_encapsulate<A: Kem>(..); pub fn kem_decapsulate<A: Kem>(..);
+pub fn mldsa_generate<P: MlDsaParams>(..); pub fn mldsa_sign<P: MlDsaParams>(..);
+pub fn mldsa_sign_deterministic<P: MlDsaParams>(..); pub fn mldsa_verify<P: MlDsaParams>(..);
+pub fn slhdsa_sign<A: SlhDsaSet>(..); pub fn slhdsa_verify<A: SlhDsaSet>(..);
+pub enum HybridMode { .. }  pub enum PqAlg { .. }
+pub const fn fips_mode() -> bool;               // false: no FIPS build yet
+pub const fn fips_allowed(alg: PqAlg) -> bool;  // X-Wing is not FIPS-approved; X25519MLKEM768 is
+```
+
+Signing and decapsulation take `Cap<Key<..>, Invoke>`; verification
+and encapsulation take public keys.
 
 **Implementation status:** no external PQ crates are vendored.
 ML-KEM (FIPS 203), ML-DSA (FIPS 204), SLH-DSA (FIPS 205) and both
