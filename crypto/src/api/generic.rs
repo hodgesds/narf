@@ -63,7 +63,7 @@ struct Sha3<const N: usize>;
 impl<const N: usize> HashImpl for Sha3<N> {
     fn digest(&self, _key: &[u8], data: Vec<u8>) -> CryptoFuture {
         let mut out = vec![0u8; N];
-        let mut k = crate::sha3::Keccak::new(200 - 2 * N, 0x06);
+        let mut k = crate::sha3::Keccak::new_portable(200 - 2 * N, 0x06);
         k.absorb(&data);
         k.squeeze(&mut out);
         ready(Ok(out))
