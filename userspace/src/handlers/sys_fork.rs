@@ -81,6 +81,13 @@ pub(super) fn trace_fork_affinity(parent: u64, allowed: narf_scheduler::CpuSet, 
     }
 }
 
+/// The parent's user FP/SIMD image from its trap frame, where the frame
+/// holds one (AArch64), for the fork/clone child to start with.
+pub(crate) fn parent_user_fp(ctx: &dyn TrapContext) -> Option<crate::syscall::UserFpBytes> {
+    let mut fp: crate::syscall::UserFpBytes = [0; 528];
+    ctx.user_fp_state(&mut fp).then_some(fp)
+}
+
 pub(crate) fn sys_fork(ctx: &mut dyn TrapContext) {
     do_fork(ctx, false);
 }
@@ -361,6 +368,7 @@ fn do_fork(ctx: &mut dyn TrapContext, vfork: bool) {
         Some(state) => crate::user_task::prepare_user_process_resume(
             proc,
             state,
+            parent_user_fp(ctx),
             child_spec,
         ),
         // Fallback if save_user_state didn't fire (test contexts
