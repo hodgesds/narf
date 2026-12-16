@@ -258,6 +258,14 @@ impl Coordinator {
         };
         result.map_err(|_| GtError::State)?;
         probes.owned.result.verify().map_err(|_| GtError::State)?;
+        // The fence signals at the probe's breadcrumb, while disable,
+        // deregistration and the retire invalidation are still owed. Each
+        // probe must retire before the next engine's probe and before
+        // readiness. The scheduler's per-context deadlines bound the wait,
+        // and a retirement failure surfaces from the GT poll.
+        if !gt.contexts_retired() {
+            return Ok(false);
+        }
         let next = super::next_probe_engine(probes.identity.1, probes.engine)
             .map_err(|_| GtError::State)?;
         if let Some(engine) = next {

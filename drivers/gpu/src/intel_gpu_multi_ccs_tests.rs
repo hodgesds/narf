@@ -346,7 +346,10 @@ fn smoke_multi_ccs_timeout_bans_only_physical_ccs3_after_terminal_retirement() -
         service_contexts(&w, &mut registered, false);
     }
     execute_compute(&w, registered[&u32::from(good_id)]);
-    finish_policy(&mut gt, &w, &good, &mut registered, 531, 3);
+    // `bad` stays registered: wait for the innocent job's own retirement.
+    finish_policy_until(&mut gt, &w, &good, &mut registered, 531, 3, |_| {
+        !innocent.busy()
+    });
     assert_eq!(good_result.verify(), Ok(()));
     let base = registered[&u32::from(bad_id)];
     model_runtime(&w, Engine::Ccs3, base, 0, 15_000_000, true);
