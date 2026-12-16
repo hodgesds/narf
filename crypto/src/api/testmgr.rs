@@ -289,7 +289,7 @@ fn sig_vectors(name: &str) -> Option<&'static [SigVector]> {
 }
 
 fn kpp_vectors(name: &str) -> Option<&'static [KppVector]> {
-    super::generic::kpp_kat(name)
+    super::generic::kpp_kat(name).or_else(|| crate::x25519::api::kpp_kat(name))
 }
 
 fn ak_vectors(name: &str) -> Option<&'static [AkVector]> {
