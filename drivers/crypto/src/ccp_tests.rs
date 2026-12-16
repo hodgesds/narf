@@ -306,22 +306,39 @@ fn smoke_ccp_crypto_api_registration() -> TestResult {
     let result = (|| {
         kt_assert!(failed.is_empty(), "a CCP algorithm failed its self-test");
         kt_assert_eq!(ok.len(), 8);
-        for rec in capi::list() {
+        // The offload outranks the generic driver; a CPU driver (AES-NI,
+        // SHA-NI, ...) may outrank the offload, as Linux's 400 > 300 does,
+        // so check selection takes the highest priority rather than that
+        // the CCP wins.
+        let all = capi::list();
+        for rec in &all {
             if rec.info.driver.ends_with("-ccp-model") {
                 kt_assert_eq!(rec.state, capi::TestState::Passed);
                 kt_assert!(rec.info.offload);
-                kt_assert!(rec.selected, "offload should outrank generic");
+                kt_assert!(
+                    rec.info.priority > capi::PRIORITY_GENERIC,
+                    "offload should outrank generic"
+                );
+                let best = all
+                    .iter()
+                    .filter(|r| r.info.name == rec.info.name && r.selected)
+                    .map(|r| r.info.priority)
+                    .max();
+                kt_assert!(
+                    best.is_some_and(|p| p >= rec.info.priority),
+                    "selection must take the highest priority"
+                );
             }
         }
-        let Ok(mut cbc) = capi::alloc_skcipher("cbc(aes)") else {
-            return TestResult::Fail("cbc(aes) lookup failed");
+        let Ok(mut cbc) = capi::alloc_skcipher_driver("cbc-aes-ccp-model") else {
+            return TestResult::Fail("cbc-aes-ccp-model lookup failed");
         };
         kt_assert_eq!(cbc.info().driver.as_str(), "cbc-aes-ccp-model");
         kt_assert!(cbc.setkey(&[1; 32]).is_ok());
         let ct = cbc.encrypt_sync(&[2; 16], &[3; 48]);
         kt_assert!(ct.is_ok());
-        let Ok(h) = capi::alloc_hash("sha512") else {
-            return TestResult::Fail("sha512 lookup failed");
+        let Ok(h) = capi::alloc_hash_driver("sha512-ccp-model") else {
+            return TestResult::Fail("sha512-ccp-model lookup failed");
         };
         kt_assert_eq!(h.info().driver.as_str(), "sha512-ccp-model");
         // HMAC over the offloaded hash through the template

@@ -4,17 +4,25 @@
 // Copyright (c) 2002 Jean-Francois Dive <jef@linuxbe.org>
 // Copyright (c) 2007 Nokia Siemens Networks
 // Copyright (c) 2008 Herbert Xu <herbert@gondor.apana.org.au>
-// Copyright (c) 2010 Intel Corporation
 // Copyright (c) 2019 Google LLC
+// Copyright (c) 2010, Intel Corporation.
 // Related Linux source (v7.4-rc5): crypto/testmgr.c, crypto/testmgr.h.
 //   https://github.com/torvalds/linux/blob/v7.4-rc5/crypto/testmgr.c
-// Linux sources for portions of this file (vectors copied from it, among
-// them ECB_DES3_EDE and CBC_DES3_EDE):
+// Linux sources for portions of this file:
 // - crypto/testmgr.h (GPL-2.0-or-later)
 //   Derived work from Linux: https://github.com/torvalds/linux/blob/v7.3-rc4/crypto/testmgr.h
-//   Original authors: James Morris, Jean-Francois Dive, Herbert Xu, Aidan O'Mahony (Intel Corporation), Nokia Siemens Networks, Google LLC
-// Linux kernel credits: see LICENSES.md.
+//   Original authors: James Morris, Jean-Francois Dive, Herbert Xu,
+//   Aidan O'Mahony, Adrian Hoban, Gabriele Paoloni, Tadeusz Struk
+//   (RFC 4106 AES-GCM vectors, Intel Corporation), and the contributors
+//   of the RFC 4309 / 4543 ESP and the XCTR / HCTR2 vectors (Google LLC,
+//   from the HCTR2 reference implementation).
+//   Used here: the rfc4106(gcm(aes)), rfc4309(ccm(aes)),
+//   rfc4543(gcm(aes)), xctr(aes) and hctr2(aes) vectors as testmgr.h
+//   carries them, and the ecb(des3_ede) and cbc(des3_ede) vectors
+//   (des3_ede_tv_template, des3_ede_cbc_tv_template; OpenSSL-derived,
+//   as testmgr.h notes).
 // Modified for NARF. Attribution updated 2026-12-15.
+// Linux kernel credits: see LICENSES.md.
 
 //! Known-answer self-tests run on every registration (Linux
 //! `alg_test`). An algorithm name with no vectors here cannot be
@@ -817,11 +825,11 @@ pub(crate) struct KemVector {
 }
 
 fn sig_vectors(name: &str) -> Option<&'static [SigVector]> {
-    super::generic::sig_kat(name)
+    super::generic::sig_kat(name).or_else(|| crate::slhdsa::api::sig_kat(name))
 }
 
 fn kpp_vectors(name: &str) -> Option<&'static [KppVector]> {
-    super::generic::kpp_kat(name)
+    super::generic::kpp_kat(name).or_else(|| crate::x25519::api::kpp_kat(name))
 }
 
 fn ak_vectors(name: &str) -> Option<&'static [AkVector]> {
@@ -835,8 +843,7 @@ fn rng_vectors(name: &str) -> Option<&'static [RngVector]> {
 }
 
 fn kem_vectors(name: &str) -> Option<&'static [KemVector]> {
-    let _ = name;
-    None
+    crate::mlkem::api::kem_kat(name).or_else(|| crate::hybrid::api::kem_kat(name))
 }
 
 fn vectors(name: &str) -> Option<&'static [Vector]> {
