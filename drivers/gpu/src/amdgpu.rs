@@ -3776,19 +3776,39 @@ pub(crate) fn pci_authority() -> Option<Cap<BusDeviceCap, Write>> {
     *PCI_AUTHORITY.lock()
 }
 
-/// Linux `amdgpu_device_should_use_aspm` at its default `amdgpu.aspm=-1`:
-/// never on an APU or a host `amdgpu_device_aspm_support_quirk` names,
-/// otherwise whether ASPM runs on the GPU's own link (`pcie_aspm_enabled`).
-pub(crate) fn should_use_aspm(apu: bool) -> bool {
-    if apu || aspm_support_quirk() {
-        return false;
+/// Linux `amdgpu.aspm` (`amdgpu_aspm`, int, default -1): -1 decides from
+/// the platform, 0 disables, 1 enables, and any other value disables.
+pub(crate) fn parse_aspm(value: Option<&str>) -> i32 {
+    value
+        .and_then(|v| v.trim().parse::<i32>().ok())
+        .unwrap_or(-1)
+}
+
+/// `amdgpu_device_should_use_aspm`'s decision: `amdgpu.aspm` first (1 on,
+/// -1 continue, anything else off), then never on an APU or a quirked host,
+/// otherwise `link` (`pcie_aspm_enabled`, read only when needed).
+pub(crate) fn use_aspm(aspm: i32, apu: bool, quirk: bool, link: impl FnOnce() -> bool) -> bool {
+    match aspm {
+        -1 => !apu && !quirk && link(),
+        1 => true,
+        _ => false,
     }
-    let (Some(device), Some(cap)) = (pci_device(), pci_authority()) else {
-        return false;
-    };
-    narf_bus::pci::device_power::DevicePower::new(cap, device)
-        .aspm_enabled()
-        .unwrap_or(false)
+}
+
+/// Linux `amdgpu_device_should_use_aspm`: `amdgpu.aspm`, then never on an
+/// APU or a host `amdgpu_device_aspm_support_quirk` names, otherwise whether
+/// ASPM runs on the GPU's own link (`pcie_aspm_enabled`). It decides
+/// `nv_program_aspm` and the DS_LCLK bit of the SMU init mask.
+pub(crate) fn should_use_aspm(apu: bool) -> bool {
+    let aspm = parse_aspm(narf_boot::args().value("amdgpu.aspm"));
+    use_aspm(aspm, apu, aspm == -1 && aspm_support_quirk(), || {
+        let (Some(device), Some(cap)) = (pci_device(), pci_authority()) else {
+            return false;
+        };
+        narf_bus::pci::device_power::DevicePower::new(cap, device)
+            .aspm_enabled()
+            .unwrap_or(false)
+    })
 }
 
 /// `amdgpu_device_aspm_support_quirk` for a discrete GPU: ASPM caused hangs

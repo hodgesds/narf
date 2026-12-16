@@ -737,6 +737,8 @@ pub(crate) mod amdgpu_dm_i2c;
 #[cfg(feature = "amdgpu")]
 pub mod amdgpu_dp_bridge;
 #[cfg(feature = "amdgpu")]
+pub(crate) mod amdgpu_nbio_v2_3;
+#[cfg(feature = "amdgpu")]
 pub mod amdgpu_nbio_v7_2;
 #[cfg(feature = "amdgpu")]
 pub mod amdgpu_phoenix_boot;
