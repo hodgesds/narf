@@ -4932,6 +4932,10 @@ impl SocketFile {
     ) -> Option<u32> {
         let want_in = interest & narf_filesystem::POLL_IN != 0;
         let want_out = interest & narf_filesystem::POLL_OUT != 0;
+        // An interest naming neither direction can still be a real wait on a
+        // connected stream: EPOLLRDHUP alone, or the EPOLLERR/EPOLLHUP epoll
+        // always adds. Those states arm their cells below; everything else
+        // has nothing durable to wait for and keeps the rescan path.
         if !want_in
             && !want_out
             && !matches!(
@@ -4939,6 +4943,8 @@ impl SocketFile {
                 SocketState::UnixConnected { .. }
                     | SocketState::InetConnected { .. }
                     | SocketState::Inet6Connected { .. }
+                    | SocketState::InetWired { .. }
+                    | SocketState::Inet6Wired { .. }
             )
         {
             return None;
@@ -5037,21 +5043,18 @@ impl SocketFile {
             // readiness rather than parking on a dead ring.
             Arm::Connected(rx, tx) => {
                 use narf_filesystem::{POLL_ERR, POLL_HUP, POLL_IN, POLL_OUT, POLL_RDNORM};
-                let (rx_mask, tx_mask) = if self.domain == AF_UNIX {
-                    // Each cell is shared with the opposite endpoint. EOF is
-                    // meaningful only on our rx, and a reset only on our tx.
-                    (
-                        POLL_HUP | (interest & (POLL_IN | POLL_RDNORM | crate::epoll::EPOLLRDHUP)),
-                        POLL_ERR | (interest & POLL_OUT),
-                    )
-                } else if !want_in && !want_out {
-                    (POLL_HUP, 0)
-                } else {
-                    (
-                        if want_in { POLL_IN | POLL_HUP } else { 0 },
-                        POLL_ERR | POLL_HUP | (interest & POLL_OUT),
-                    )
-                };
+                // Each cell is shared with the opposite endpoint, for AF_UNIX
+                // and loopback INET alike. EOF/RDHUP is meaningful only on
+                // our rx, and a reset only on our tx; HUP is published on
+                // both rings once both directions are closed, so arming it
+                // on rx alone cannot miss it. The old INET masks dropped
+                // EPOLLRDHUP entirely, so an epoll watching a loopback TCP
+                // socket for RDHUP (a WebSocket peer's close) never woke
+                // from the cell and only a rescan could find it.
+                let (rx_mask, tx_mask) = (
+                    POLL_HUP | (interest & (POLL_IN | POLL_RDNORM | crate::epoll::EPOLLRDHUP)),
+                    POLL_ERR | (interest & POLL_OUT),
+                );
                 let mut ready = 0;
                 if rx_mask != 0 {
                     ready |= arm_one(rx.readiness(), rx_mask);
@@ -5074,15 +5077,35 @@ impl SocketFile {
             // drive POLL_IN; ACKs that free send-buffer space drive POLL_OUT.
             Arm::Wired(tcb_id) => {
                 let cell = crate::handlers::tcb_cell(tcb_id);
-                let directions = narf_filesystem::POLL_IN | narf_filesystem::POLL_OUT;
+                // RDHUP/ERR/HUP ride the same cell as IN/OUT: an interest in
+                // RDHUP alone (or epoll's always-on ERR/HUP) must arm and
+                // wake from the cell, not fall back to rescanning.
+                let directions = narf_filesystem::POLL_IN
+                    | narf_filesystem::POLL_OUT
+                    | narf_filesystem::POLL_ERR
+                    | narf_filesystem::POLL_HUP
+                    | crate::epoll::EPOLLRDHUP;
                 let interested = interest & directions;
                 let armed = arm_one(&cell, interested);
-                let live = (if narf_net::tcp_stack::readable(tcb_id) {
+                let poll = narf_net::tcp_stack::poll_state(tcb_id);
+                let live = (if poll.readable {
                     narf_filesystem::POLL_IN
                 } else {
                     0
-                }) | (if narf_net::tcp_stack::writable(tcb_id) {
+                }) | (if poll.writable {
                     narf_filesystem::POLL_OUT
+                } else {
+                    0
+                }) | (if poll.err || self.has_inet_err() {
+                    narf_filesystem::POLL_ERR
+                } else {
+                    0
+                }) | (if poll.hup {
+                    narf_filesystem::POLL_HUP
+                } else {
+                    0
+                }) | (if poll.rdhup {
+                    crate::epoll::EPOLLRDHUP
                 } else {
                     0
                 });
@@ -5301,17 +5324,22 @@ impl SocketFile {
                 let rx_closed = rx.is_closed();
                 if rx.has_data() || rx_closed {
                     bits |= narf_filesystem::POLL_IN;
-                    if self.domain == AF_UNIX {
+                    if self.domain == AF_UNIX || self.kind == SOCK_STREAM {
                         bits |= narf_filesystem::POLL_RDNORM;
                     }
                 }
                 if tx.has_space() || tx.is_closed() {
                     bits |= narf_filesystem::POLL_OUT;
                 }
-                if self.domain == AF_UNIX && rx_closed {
+                // `unix_poll` and `tcp_poll` agree here: a shut receive side
+                // is RDHUP, and HUP waits for both directions. Loopback
+                // INET used to report HUP (and no RDHUP) on a peer
+                // `shutdown(SHUT_WR)`, so a WebSocket server saw a hangup
+                // instead of a half-close it could still answer on.
+                if rx_closed {
                     bits |= crate::epoll::EPOLLRDHUP;
                 }
-                if rx_closed && (self.domain != AF_UNIX || tx.is_closed()) {
+                if rx_closed && tx.is_closed() {
                     bits |= narf_filesystem::POLL_HUP;
                 }
                 // `unix_poll`: a pending `sk_err` (peer closed with
@@ -5354,23 +5382,29 @@ impl SocketFile {
             SocketState::InetWired { tcb_id, .. } | SocketState::Inet6Wired { tcb_id, .. } => {
                 // Kernel-TCP-over-NIC: POLL_OUT follows actual send-buffer
                 // capacity, and POLL_IN follows buffered RX data or closure.
+                let poll = narf_net::tcp_stack::poll_state(*tcb_id);
                 let mut bits = 0;
-                if narf_net::tcp_stack::readable(*tcb_id) {
+                if poll.readable {
                     bits |= narf_filesystem::POLL_IN;
                 }
-                if narf_net::tcp_stack::writable(*tcb_id) {
+                if poll.writable {
                     bits |= narf_filesystem::POLL_OUT;
                 }
                 // `tcp_poll`: EPOLLERR while an error is pending, EPOLLHUP
                 // once TCP_CLOSE — how a failed non-blocking connect(2)
                 // reports (with IN|OUT, as `tcp_done` shut both ways).
-                let (err, hup) = narf_net::tcp_stack::poll_err_hup(*tcb_id);
+                // EPOLLRDHUP is the receive shutdown alone: a peer FIN
+                // (CLOSE-WAIT) reports it without HUP, so the app can still
+                // send its close reply before tearing down.
                 // A non-empty error queue is EPOLLERR too.
-                if err || self.has_inet_err() {
+                if poll.err || self.has_inet_err() {
                     bits |= narf_filesystem::POLL_ERR;
                 }
-                if hup {
+                if poll.hup {
                     bits |= narf_filesystem::POLL_HUP;
+                }
+                if poll.rdhup {
+                    bits |= crate::epoll::EPOLLRDHUP;
                 }
                 // Reconcile the durable cell against this level so a socket the
                 // app just drained stops reporting readable in the cell (else a
@@ -5378,7 +5412,11 @@ impl SocketFile {
                 // RX wake set the rising edge. Only touch an existing cell — do
                 // not create one here (poll may run on a never-armed fd).
                 if let Some(cell) = crate::handlers::tcb_cell_lookup(*tcb_id) {
-                    let directions = narf_filesystem::POLL_IN | narf_filesystem::POLL_OUT;
+                    let directions = narf_filesystem::POLL_IN
+                        | narf_filesystem::POLL_OUT
+                        | narf_filesystem::POLL_ERR
+                        | narf_filesystem::POLL_HUP
+                        | crate::epoll::EPOLLRDHUP;
                     cell.set(bits & directions, directions & !bits);
                 }
                 bits
@@ -10960,13 +10998,13 @@ impl SocketFile {
                 let mut state = self.state.lock();
                 match &mut *state {
                     SocketState::InetConnected { tx, rx, .. } => {
-                        if how == SHUT_WR || how == SHUT_RDWR {
-                            tx.close();
-                        }
-                        if how == SHUT_RD || how == SHUT_RDWR {
-                            rx.close();
-                        }
+                        let (rx, tx) = (rx.clone(), tx.clone());
                         drop(state);
+                        // Half-close, as `tcp_shutdown`: only the named
+                        // direction closes, so the peer sees RDHUP and can
+                        // still send. `close()` on the ring also latched
+                        // HUP, reporting a hangup for a mere SHUT_WR.
+                        RingBuf::shutdown_unix(&rx, &tx, how);
                         narf_net::readiness::notify(0);
                         SocketOpResult::Ok(0)
                     }
@@ -12224,13 +12262,12 @@ impl SocketFile {
                 let mut state = self.state.lock();
                 match &mut *state {
                     SocketState::Inet6Connected { tx, rx, .. } => {
-                        if how == SHUT_WR || how == SHUT_RDWR {
-                            tx.close();
-                        }
-                        if how == SHUT_RD || how == SHUT_RDWR {
-                            rx.close();
-                        }
+                        let (rx, tx) = (rx.clone(), tx.clone());
                         drop(state);
+                        // Half-close only the named direction (see the
+                        // AF_INET arm): RDHUP for the peer, no HUP until
+                        // both directions are closed.
+                        RingBuf::shutdown_unix(&rx, &tx, how);
                         narf_net::readiness::notify(0);
                         SocketOpResult::Ok(0)
                     }
@@ -13706,9 +13743,10 @@ impl RingBuf {
         self.shutdown.load(Ordering::Acquire) & Self::DIRECTION_CLOSED != 0
     }
 
-    /// Linux net/unix/af_unix.c: unix_shutdown and unix_poll. The two
-    /// directions are shared in reverse order at the peer. Only the second
-    /// half-close publishes HUP, including when both peers close concurrently.
+    /// Linux net/unix/af_unix.c: unix_shutdown and unix_poll, and the
+    /// loopback INET pair's `tcp_shutdown`. The two directions are shared
+    /// in reverse order at the peer. Only the second half-close publishes
+    /// HUP, including when both peers close concurrently.
     fn shutdown_unix(rx: &Self, tx: &Self, how: u32) {
         if how == SHUT_RDWR {
             // Both directional closures must be visible before the first
@@ -15091,6 +15129,56 @@ fn smoke_unix_stream_write_selects_one_exclusive_reader() -> TestResult {
 kernel_test_in!(
     "userspace/socket",
     smoke_unix_stream_write_selects_one_exclusive_reader
+);
+
+/// A loopback TCP peer's `shutdown(SHUT_WR)` is a half-close: `tcp_poll`
+/// reports EPOLLIN|EPOLLRDHUP (and EPOLLOUT, since this end can still
+/// send its WebSocket close reply), not EPOLLHUP. An epoll armed for
+/// RDHUP alone must wake from the readiness cell. HUP arrives only once
+/// the second direction closes too.
+fn smoke_inet_stream_half_close_reports_rdhup_not_hup() -> TestResult {
+    use core::sync::atomic::{AtomicU32, Ordering};
+    use narf_filesystem::{POLL_ERR, POLL_HUP, POLL_IN, POLL_OUT, POLL_RDNORM};
+
+    let rx = Arc::new(RingBuf::new());
+    let tx = Arc::new(RingBuf::new());
+    let server = SocketFile::new(AF_INET, SOCK_STREAM);
+    *server.state.lock() = SocketState::InetConnected {
+        tx: tx.clone(),
+        rx: rx.clone(),
+        peer_addr: 0x7f00_0001,
+        peer_port: 40000,
+        local_addr: 0x7f00_0001,
+        local_port: 8080,
+    };
+    let wakes = Arc::new(AtomicU32::new(0));
+    let interest = crate::epoll::EPOLLRDHUP | POLL_ERR | POLL_HUP;
+    if server.arm_readiness_persistent(7, interest, &counting_waker(&wakes)) != Some(0) {
+        return TestResult::Fail("RDHUP-only arm on a live loopback stream was not pending");
+    }
+    // The peer's shutdown(SHUT_WR): its rx is our tx, its tx is our rx.
+    RingBuf::shutdown_unix(&tx, &rx, SHUT_WR);
+    if wakes.load(Ordering::Relaxed) == 0 {
+        return TestResult::Fail("peer half-close did not wake an RDHUP-only waiter");
+    }
+    let bits = server.poll_readiness();
+    if bits != POLL_IN | POLL_RDNORM | POLL_OUT | crate::epoll::EPOLLRDHUP {
+        return TestResult::Fail("half-close must report IN|RDNORM|OUT|RDHUP, without HUP/ERR");
+    }
+    if server.do_send(b"close", 0, None) != Ok(5) {
+        return TestResult::Fail("a half-closed peer must still accept our close reply");
+    }
+    // Our own shutdown(SHUT_WR) closes the second direction: now HUP.
+    RingBuf::shutdown_unix(&rx, &tx, SHUT_WR);
+    if server.poll_readiness() & POLL_HUP == 0 {
+        return TestResult::Fail("closing both directions did not report HUP");
+    }
+    server.disarm_readiness(7);
+    TestResult::Pass
+}
+kernel_test_in!(
+    "userspace/socket",
+    smoke_inet_stream_half_close_reports_rdhup_not_hup
 );
 
 /// A blocked stream reader waits with its own entry on the ring. The write

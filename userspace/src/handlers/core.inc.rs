@@ -327,12 +327,12 @@ pub fn clear_tcb_owner(tcb_id: u32) {
     let mut g = TCB_CELL[tcb_owner_shard(tcb_id)].lock();
     if let Some(m) = g.as_mut() {
         if let Some(cell) = m.remove(&tcb_id) {
-            cell.set(
-                narf_filesystem::POLL_IN | narf_filesystem::POLL_HUP,
-                0,
-            );
+            let closed = narf_filesystem::POLL_IN
+                | narf_filesystem::POLL_HUP
+                | crate::epoll::EPOLLRDHUP;
+            cell.set(closed, 0);
             // Linux wait-queue: fire the close/EOF edge unconditionally.
-            cell.notify(narf_filesystem::POLL_IN | narf_filesystem::POLL_HUP);
+            cell.notify(closed);
         }
     }
 }
@@ -490,24 +490,49 @@ pub fn wake_io_waiters(key: u64) {
         // full makes a blocking write re-execute in a tight loop and prevents
         // pthread cancellation from reaching userspace.
         if let Some(cell) = tcb_cell_lookup(key as u32) {
-            let readable = narf_net::tcp_stack::readable(key as u32)
+            let poll = narf_net::tcp_stack::poll_state(key as u32);
+            let readable = poll.readable
                 || narf_net::tcp_stack::listen_has_pending(key as u32);
-            let writable = narf_net::tcp_stack::writable(key as u32);
+            // A FIN/RST must also publish RDHUP/ERR/HUP on the cell: an
+            // epoll armed for EPOLLRDHUP alone (or relying on the always-on
+            // ERR/HUP) otherwise never takes this wake and finds the
+            // half-close only on a rescan.
             let live = (if readable {
                 narf_filesystem::POLL_IN
             } else {
                 0
-            }) | (if writable {
+            }) | (if poll.writable {
                 narf_filesystem::POLL_OUT
             } else {
                 0
+            }) | (if poll.err {
+                narf_filesystem::POLL_ERR
+            } else {
+                0
+            }) | (if poll.hup {
+                narf_filesystem::POLL_HUP
+            } else {
+                0
+            }) | (if poll.rdhup {
+                crate::epoll::EPOLLRDHUP
+            } else {
+                0
             });
-            let directions = narf_filesystem::POLL_IN | narf_filesystem::POLL_OUT;
+            let directions = narf_filesystem::POLL_IN
+                | narf_filesystem::POLL_OUT
+                | narf_filesystem::POLL_ERR
+                | narf_filesystem::POLL_HUP
+                | crate::epoll::EPOLLRDHUP;
             cell.set(live, directions & !live);
             // Linux wait-queue: fire on every RX event, even more data at the
             // same readable level (the token used to cover this edge).
-            if readable {
-                cell.notify(narf_filesystem::POLL_IN);
+            let event = live
+                & (narf_filesystem::POLL_IN
+                    | narf_filesystem::POLL_ERR
+                    | narf_filesystem::POLL_HUP
+                    | crate::epoll::EPOLLRDHUP);
+            if event != 0 {
+                cell.notify(event);
             }
         }
         if let Some(owner) = tcb_owner(key as u32) {

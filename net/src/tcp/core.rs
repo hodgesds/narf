@@ -2468,6 +2468,65 @@ pub fn poll_err_hup(id: u32) -> (bool, bool) {
     }
 }
 
+/// `tcp_poll`'s EPOLLRDHUP input: the receive side is shut down
+/// (`RCV_SHUTDOWN`), whether by the peer's FIN, a local `shutdown(SHUT_RD)`,
+/// or teardown (`tcp_done` shuts both ways). This is distinct from
+/// EPOLLHUP, which is TCP_CLOSE only: a peer that half-closed with
+/// `shutdown(SHUT_WR)` leaves this end in CLOSE-WAIT, still able to send
+/// (a WebSocket close reply, say), and must report RDHUP without HUP or
+/// event loops tear the connection down before flushing that reply.
+/// A reaped connection was shut down by `tcp_done`, so it reports RDHUP
+/// alongside the HUP from [`poll_err_hup`].
+pub fn poll_rdhup(id: u32) -> bool {
+    poll_state(id).rdhup
+}
+
+/// Every `tcp_poll` input for one connection, sampled under one TCB lock.
+/// The readiness wake path runs per RX event; sampling readable, writable,
+/// error, hangup and RDHUP through separate lookups multiplied that cost.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct PollState {
+    pub readable: bool,
+    pub writable: bool,
+    pub err: bool,
+    pub hup: bool,
+    pub rdhup: bool,
+}
+
+/// See [`PollState`]. A reaped connection is readable and writable (the
+/// retry reports EOF/EPIPE), hung up, and RDHUP, with the tombstone's
+/// error if one is still pending.
+pub fn poll_state(id: u32) -> PollState {
+    match lookup_tcb(id) {
+        Some(arc) => {
+            let t = arc.lock();
+            PollState {
+                readable: t.user_can_read(),
+                writable: t.user_can_write(),
+                err: t.sk_err != 0,
+                hup: t.state == TcpState::Closed,
+                rdhup: t.fin_received
+                    || t.rcv_shutdown
+                    || matches!(
+                        t.state,
+                        TcpState::CloseWait | TcpState::Closed | TcpState::TimeWait
+                    ),
+            }
+        }
+        None => PollState {
+            readable: true,
+            writable: true,
+            err: TOMBSTONES
+                .lock()
+                .as_ref()
+                .and_then(|m| m.get(&id))
+                .is_some_and(|t| t.err != 0),
+            hup: true,
+            rdhup: true,
+        },
+    }
+}
+
 pub fn connect6_errno_with_options_in(
     net_ns_id: u64,
     remote_addr: [u8; 16],
