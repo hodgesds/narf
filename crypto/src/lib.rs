@@ -79,6 +79,7 @@ pub mod hdcp;
 pub mod hkdf;
 pub mod md5;
 pub mod michael_mic;
+pub mod mlkem;
 pub mod p256;
 pub mod pbkdf2;
 pub mod pbkdf2_sha1;
@@ -89,6 +90,7 @@ pub mod sha256;
 pub mod sha3;
 pub mod sha512;
 pub mod simd;
+pub mod x25519;
 
 #[cfg(feature = "kernel")]
 mod e2e_tests;
