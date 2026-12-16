@@ -2026,6 +2026,22 @@ impl<M: MmioWindow, A: BootAllocator> GuCGt<M, A> {
             .map_err(GtError::Scheduling)
     }
 
+    /// SchedulingReady and every submitted scheduler context retired
+    /// (disabled, deregistered, retire-invalidated and reclaimed). A
+    /// completion fence signals at its breadcrumb, before its context
+    /// retires (Linux xe_hw_fence / i915 HWSP breadcrumb), so callers that
+    /// need retirement wait for this rather than for the fence. Unlike
+    /// [`Self::idle`], it ignores OA, EU-stall, log and MERT owners and
+    /// holds before the default contexts are recorded.
+    pub fn contexts_retired(&self) -> bool {
+        self.state == GtState::SchedulingReady
+            && self
+                .parts
+                .scheduler
+                .as_ref()
+                .is_some_and(GuCScheduler::retired)
+    }
+
     /// SchedulingReady with no registered, running or retiring context.
     pub fn idle(&self) -> bool {
         self.state == GtState::SchedulingReady
