@@ -2,10 +2,12 @@
 # `sound/drivers/dummy.c`), and the reference consumer of the PCM+mixer
 # KABI (`narf_snd_card_register`, modules/src/kabi_sound.rs, #3963).
 #
-#   * `builtin` (default): compiles the op body only; registration is a
-#     no-op because the built-in dummy already lives in `narf-drivers-sound`
-#     behind the `snd_dummy.enable=1` command-line opt-in. This crate is
-#     not linked into the kernel image by any facade.
+#   * `builtin` (default): registration is a no-op because the built-in
+#     dummy already lives in `narf-drivers-sound` behind the
+#     `snd_dummy.enable=1` command-line opt-in, and this crate is not
+#     linked into the kernel image by any facade. The op body is
+#     cfg-gated to the module build and the host tests, its only
+#     consumers.
 #   * `module`: `cargo narf build build-module --package
 #     narf-drivers-audio-snd-dummy --no-default-features --features module`.
 #     Loading the `.ko` is the opt-in (Linux's `enable` module parameter

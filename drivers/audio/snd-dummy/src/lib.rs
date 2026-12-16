@@ -37,7 +37,13 @@
 
 extern crate alloc;
 
+// The op body below is consumed only by the module build (the `.ko`
+// registration path) and the host tests; the built-in form registers
+// nothing (see `do_register`), so the body is cfg-gated to those two
+// configs rather than compiled dead under `builtin`.
+#[cfg(any(feature = "module", test))]
 use alloc::string::String;
+#[cfg(any(feature = "module", test))]
 use alloc::vec::Vec;
 
 use narf_driver_macros::narf_driver;
@@ -151,18 +157,26 @@ mod abi {
 #[path = "../../../../modules/src/kabi_sound_abi.rs"]
 mod snd_abi;
 
+#[cfg(any(feature = "module", test))]
 use snd_abi::{CSndCaps, CSndParams, CSndReadReq, CSndStream};
 
+#[cfg(any(feature = "module", test))]
 const EBADF: i32 = -9;
+#[cfg(any(feature = "module", test))]
 const EBUSY: i32 = -16;
+#[cfg(any(feature = "module", test))]
 const ENODEV: i32 = -19;
+#[cfg(any(feature = "module", test))]
 const EINVAL: i32 = -22;
 
 /// Linux `MAX_BUFFER_SIZE`.
+#[cfg(any(feature = "module", test))]
 const MAX_BUFFER_BYTES: u32 = 64 * 1024;
 /// Linux `MIN_PERIOD_SIZE`, in bytes.
+#[cfg(any(feature = "module", test))]
 const MIN_PERIOD_BYTES: u32 = 64;
 /// Linux `USE_PERIODS_MAX`.
+#[cfg(any(feature = "module", test))]
 const MAX_PERIODS: u32 = 1024;
 
 /// One direction's caps, identical to the built-in dummy's: S16_LE
@@ -170,6 +184,7 @@ const MAX_PERIODS: u32 = 1024;
 /// bits 0/1). The period floor is `MIN_PERIOD_SIZE` in bytes at the
 /// smallest frame (mono S16), as built-in; configure enforces the byte
 /// form per channel count.
+#[cfg(any(feature = "module", test))]
 fn caps() -> CSndCaps {
     CSndCaps {
         format_mask: 1 << snd_abi::SND_FORMAT_S16LE,
@@ -187,6 +202,7 @@ fn caps() -> CSndCaps {
     }
 }
 
+#[cfg(any(feature = "module", test))]
 fn default_params() -> CSndParams {
     CSndParams {
         format: snd_abi::SND_FORMAT_S16LE,
@@ -199,7 +215,7 @@ fn default_params() -> CSndParams {
 
 /// The card's static half (Linux `snd_card_new(driver="Dummy", …)` plus
 /// one PCM with playback and capture, as the built-in registers).
-#[cfg_attr(feature = "builtin", allow(dead_code))] // module build + tests
+#[cfg(any(feature = "module", test))]
 fn card_info() -> snd_abi::SndCardInfo {
     snd_abi::SndCardInfo {
         driver: String::from("Dummy"),
@@ -221,6 +237,7 @@ fn card_info() -> snd_abi::SndCardInfo {
 
 /// One open substream: a timer, not a DMA engine (the built-in
 /// `DummyStream`, over plain codes).
+#[cfg(any(feature = "module", test))]
 #[derive(Clone, Copy, Debug)]
 struct Stream {
     /// The generation-stamped id minted at open; ops must name it.
@@ -232,6 +249,7 @@ struct Stream {
     base_frames: u64,
 }
 
+#[cfg(any(feature = "module", test))]
 impl Stream {
     fn pointer_at(&self, now_ns: u64) -> u64 {
         let Some(params) = self.params else {
@@ -285,6 +303,7 @@ impl Stream {
 }
 
 /// The card body: one claimable substream per direction.
+#[cfg(any(feature = "module", test))]
 #[derive(Debug)]
 struct Dummy {
     slots: [Option<Stream>; 2],
@@ -293,6 +312,7 @@ struct Dummy {
     next_id: u32,
 }
 
+#[cfg(any(feature = "module", test))]
 impl Dummy {
     const fn new() -> Self {
         Self {
@@ -467,15 +487,15 @@ narf_driver! {
 
 /// Built-in: nothing to register — the built-in dummy lives in
 /// `narf-drivers-sound` behind its command-line opt-in, and this crate
-/// is not linked by any facade. The body above still compiles (and its
-/// tests run) so the `.ko` logic is host-checked.
+/// is not linked by any facade. The op body above is cfg-gated to the
+/// module build and the host tests, so the `.ko` logic stays
+/// host-checked without compiling dead under `builtin`. There is no
+/// built-in `do_exit`: the macro references the `exit:` hook only in
+/// its module glue.
 #[cfg(feature = "builtin")]
 fn do_register() -> i32 {
     0
 }
-
-#[cfg(feature = "builtin")]
-fn do_exit() {}
 
 /// The loadable-module registration path.
 #[cfg(feature = "module")]
