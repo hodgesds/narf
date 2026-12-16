@@ -5416,6 +5416,8 @@ const COMPRESSED_DRIVER_MODULE_FIXTURES: &[(&str, &str, &str)] = &[
         "ledtrig_narf",
         "ledtrig-narf",
     ),
+    ("narf-drivers-leds-gpio", "leds_gpio", "leds-gpio"),
+    ("narf-drivers-leds-pwm", "leds_pwm", "leds-pwm"),
 ];
 
 /// Every dual-build driver package whose `.ko` the kernel-test image stages
@@ -5467,6 +5469,8 @@ const DRIVER_MODULE_FIXTURE_TESTS: &[(&str, &[&str])] = &[
     ("narf-drivers-leds-pattern", &["modules/e2e/leds"]),
     ("narf-drivers-leds-transient", &["modules/e2e/leds"]),
     ("narf-drivers-leds-narf-patterns", &["modules/e2e/leds"]),
+    ("narf-drivers-leds-gpio", &["modules/e2e/leds"]),
+    ("narf-drivers-leds-pwm", &["modules/e2e/leds"]),
 ];
 
 /// The kernel-test subtree every driver `.ko` fixture smoke lives under.
@@ -6197,13 +6201,14 @@ mod narf_versions_tests {
         // narf_usb4_native_control, narf_usb_netif_set_ipv4) and the
         // narf_gpu_* register/scanout exports, then
         // narf_pci_vmd_child_bus_*, narf_acpi_fixed_event_* and
-        // narf_fs_blk_geometry in the table.
+        // narf_fs_blk_geometry, then the narf_led_fw_* firmware-LED
+        // exports in the table.
         // The hash folds the whole `kernel_abi!` table, so any export
         // add/remove/signature change moves it — update this in the same
         // PR as the KABI change.
         assert_eq!(
             kernel_abi_hash_from_source(&workspace_root()).unwrap(),
-            0x6f31_0b5c
+            0x0a6b_3b3f
         );
     }
 

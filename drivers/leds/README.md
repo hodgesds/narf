@@ -45,6 +45,18 @@ as a `.ko`: `audio_micmute/` (`audio-micmute`), `pattern/` (Linux's
 builds register nothing and exist only to carry the pattern maths and
 its smokes into the kernel-test image.
 
+GPIO and PWM LEDs that the board describes are driven by loadable
+drivers too, as Linux's `leds-gpio` and `leds-pwm` are. The kernel keeps
+the board description and the hardware: the `gpio-leds` and `pwm-leds`
+Devicetree drivers in `fw_leds` decode each child node (name from
+`label` or `color:function`, `linux,default-trigger`, `default-state`,
+the `gpios` / `pwms` specifier with its polarity, `max-brightness`,
+`active-low`) into a table, and register nothing. The modules
+`gpio_leds/` (`leds-gpio`) and `pwm_leds/` (`leds-pwm`) list that table,
+claim each LED, register it with the class and drive the line or
+channel they claimed through `narf_led_fw_drive`; unload turns the LEDs
+off and frees the claims.
+
 The crate is the home of the LED device contract itself, which is why the
 backlight subsystem imports it rather than defining its own: the keyboard
 backlight is registered here as a PWM LED. LEDs come up as `Stage::Device`

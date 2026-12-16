@@ -8,7 +8,8 @@
 //! `narf_aml_evaluate_method`, `narf_acpi_find_devices_by_hid`,
 //! `narf_acpi_register_notify_handler`, `narf_led_register`,
 //! `narf_led_register_trigger`, `narf_led_register_trigger_attrs`,
-//! `narf_led_trigger_param`, and `narf_led_audio_mic_muted` exports
+//! `narf_led_trigger_param`, `narf_led_audio_mic_muted` and
+//! `narf_led_fw_{count,describe,claim,release,drive}` exports
 //! (see `kabi.rs` — the exports themselves are thin validation +
 //! delegation; the registries and the module-text shims live here).
 //!
@@ -1116,6 +1117,79 @@ pub fn unregister_module_leds(owner: u64) {
     };
     for name in names {
         narf_drivers_leds::unregister_led(&name);
+    }
+    // After the LEDs went dark: free the firmware lines they drove.
+    narf_drivers_leds::fw_leds::release_owner(owner);
+}
+
+// ── Firmware LEDs (leds-gpio / leds-pwm) ───────────────────────────
+
+/// `narf_led_fw_*`'s kinds, checked before reaching the table.
+fn fw_kind_ok(kind: u32) -> bool {
+    kind == narf_drivers_leds::fw_leds::KIND_GPIO || kind == narf_drivers_leds::fw_leds::KIND_PWM
+}
+
+/// `narf_led_fw_count`.
+pub fn fw_led_count(kind: u32) -> i32 {
+    if !fw_kind_ok(kind) {
+        return -22;
+    }
+    narf_drivers_leds::fw_leds::count(kind).min(i32::MAX as usize) as i32
+}
+
+/// `narf_led_fw_describe`: the descriptor text.
+pub fn fw_led_describe(kind: u32, index: u32) -> Result<String, i32> {
+    if !fw_kind_ok(kind) {
+        return Err(-22);
+    }
+    narf_drivers_leds::fw_leds::get(kind, index)
+        .map(|led| led.describe())
+        .ok_or(-2)
+}
+
+/// `narf_led_fw_claim` for the calling module.
+pub fn fw_led_claim(kind: u32, index: u32) -> i32 {
+    use narf_drivers_leds::fw_leds::ClaimError;
+    if !fw_kind_ok(kind) {
+        return -22;
+    }
+    let owner = calling_owner();
+    if owner == crate::symbols::KERNEL_MODULE_ID.0 {
+        // An owner-0 claim is never swept on unload.
+        return -13; // -EACCES
+    }
+    match narf_drivers_leds::fw_leds::claim(kind, index, owner) {
+        Ok(()) => 0,
+        Err(ClaimError::NoEntry) => -2,
+        Err(ClaimError::Busy) => -16,
+        Err(ClaimError::Defer) => -517, // -EPROBE_DEFER
+        Err(ClaimError::Invalid) => -22,
+    }
+}
+
+/// `narf_led_fw_release` for the calling module.
+pub fn fw_led_release(kind: u32, index: u32) -> i32 {
+    if !fw_kind_ok(kind) {
+        return -22;
+    }
+    if narf_drivers_leds::fw_leds::release(kind, index, calling_owner()) {
+        0
+    } else {
+        -2
+    }
+}
+
+/// `narf_led_fw_drive` for the calling module.
+pub fn fw_led_drive(kind: u32, index: u32, value: u64) -> i32 {
+    use narf_drivers_leds::fw_leds::DriveError;
+    if !fw_kind_ok(kind) {
+        return -22;
+    }
+    match narf_drivers_leds::fw_leds::drive(kind, index, calling_owner(), value) {
+        Ok(()) => 0,
+        Err(DriveError::NoEntry) => -2,
+        Err(DriveError::NotClaimed) => -1,
+        Err(DriveError::Hardware) => -5,
     }
 }
 

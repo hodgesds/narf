@@ -4238,6 +4238,92 @@ kernel_abi! {
         u8::from(narf_drivers_leds::triggers::audio_mic_muted())
     }
 
+    // ── Firmware LEDs (leds-gpio / leds-pwm) ─────────────────────────
+    //
+    // The kernel decodes `gpio-leds` / `pwm-leds` Devicetree nodes into
+    // a table (`narf_drivers_leds::fw_leds`); a loadable leds-gpio /
+    // leds-pwm lists it, claims an entry, registers the LED through
+    // `narf_led_register`, and drives only the line or channel it
+    // claimed. `kind` is `0` for a GPIO LED, `1` for a PWM LED.
+
+    /// Number of firmware LEDs of `kind`, or `-EINVAL` for an unknown
+    /// kind.
+    ///
+    /// # Safety
+    /// No pointers are taken. The call is unsafe because it is part
+    /// of the module ABI surface (see the header).
+    requires (narf_capabilities::CapKind::PlatformDriver, CAP_READ);
+    fn narf_led_fw_count(kind: u32) -> i32 {
+        crate::kabi_platform::fw_led_count(kind)
+    }
+
+    /// Copy firmware LED `index` of `kind` as `key=value` lines
+    /// (`name`, `default-state`, optional `trigger`, `active-low`,
+    /// `max-brightness`, and `period-ns` for a PWM LED) into `out`, its
+    /// length into `out_len`. Returns `0`, `-EINVAL` for an unknown kind
+    /// or null `out_len`, `-ENOENT` for no such entry, `-ENOBUFS`
+    /// (length still written) when `cap` is too small.
+    ///
+    /// # Safety
+    /// `out` names `cap` writable bytes; `out_len` a writable `usize`.
+    requires (narf_capabilities::CapKind::PlatformDriver, CAP_READ);
+    fn narf_led_fw_describe(kind: u32, index: u32, out: *mut u8, cap: usize, out_len: *mut usize) -> i32 {
+        if out_len.is_null() || (out.is_null() && cap != 0) {
+            return -22;
+        }
+        let text = match crate::kabi_platform::fw_led_describe(kind, index) {
+            Ok(t) => t,
+            Err(e) => return e,
+        };
+        // SAFETY: non-null (checked); the module promises it is writable.
+        unsafe { out_len.write(text.len()) };
+        if text.len() > cap {
+            return -105;
+        }
+        // SAFETY: `out` names `cap >= text.len()` writable bytes.
+        unsafe { core::ptr::copy_nonoverlapping(text.as_ptr(), out, text.len()) };
+        0
+    }
+
+    /// Claim firmware LED `index` of `kind` for the calling module.
+    /// Returns `0` (also when the caller already holds it), `-EINVAL`
+    /// for an unknown kind or a line/channel its controller lacks,
+    /// `-ENOENT` for no such entry, `-EBUSY` when another module holds
+    /// it, `-EPROBE_DEFER` when its controller is not registered yet.
+    /// Module unload releases every claim.
+    ///
+    /// # Safety
+    /// No pointers are taken.
+    requires (narf_capabilities::CapKind::PlatformDriver, CAP_WRITE);
+    fn narf_led_fw_claim(kind: u32, index: u32) -> i32 {
+        crate::kabi_platform::fw_led_claim(kind, index)
+    }
+
+    /// Release a claim the calling module holds. Returns `0` or
+    /// `-ENOENT` when it holds no such claim.
+    ///
+    /// # Safety
+    /// No pointers are taken.
+    requires (narf_capabilities::CapKind::PlatformDriver, CAP_WRITE);
+    fn narf_led_fw_release(kind: u32, index: u32) -> i32 {
+        crate::kabi_platform::fw_led_release(kind, index)
+    }
+
+    /// Drive a firmware LED the calling module holds: for a GPIO LED
+    /// `value != 0` raises the line and `0` lowers it (the raw level);
+    /// for a PWM LED `value` is the duty cycle in ns, capped at the
+    /// described period, with the channel left enabled. Returns `0`,
+    /// `-EINVAL` for an unknown kind, `-ENOENT` for no such entry,
+    /// `-EPERM` when the caller does not hold it, `-EIO` when the
+    /// controller refused or went away.
+    ///
+    /// # Safety
+    /// No pointers are taken.
+    requires (narf_capabilities::CapKind::PlatformDriver, CAP_WRITE);
+    fn narf_led_fw_drive(kind: u32, index: u32, value: u64) -> i32 {
+        crate::kabi_platform::fw_led_drive(kind, index, value)
+    }
+
     /// Subscribe to the fixed-hardware power/sleep button events
     /// (Linux `acpi_install_fixed_event_handler` for
     /// `ACPI_EVENT_POWER_BUTTON` / `ACPI_EVENT_SLEEP_BUTTON`,
