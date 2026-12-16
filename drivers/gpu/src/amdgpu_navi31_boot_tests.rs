@@ -42,12 +42,15 @@ fn report() -> Report {
             ring: [true, true],
             ib_fence: [1, 1],
         }),
+        gfx_clock_gating: Some(gc11::State::Gated),
     }
 }
 struct FakeBoot {
     log: Vec<Stage>,
     fail: Option<Stage>,
     stall: Option<Stage>,
+    /// Late-init runs, each recorded with the stages logged before it.
+    late_init: Vec<usize>,
 }
 impl Backend for FakeBoot {
     async fn step(&mut self, stage: Stage) -> Result<(), Error> {
@@ -61,6 +64,9 @@ impl Backend for FakeBoot {
             Ok(())
         }
     }
+    async fn late_init(&mut self) {
+        self.late_init.push(self.log.len());
+    }
     fn report(&self) -> Result<Report, Error> {
         Ok(report())
     }
@@ -71,6 +77,7 @@ fn sequence(fail: Option<Stage>, stall: Option<Stage>) -> Sequence<FakeBoot> {
             log: Vec::new(),
             fail,
             stall,
+            late_init: Vec::new(),
         },
         state: State::Prepared,
     }
@@ -80,11 +87,16 @@ fn navi31_boot_order_failure_and_cancellation() -> TestResult {
     if run(s.run()) != Ok(report()) || s.backend.log != STAGES || s.state != State::MemoryReady {
         return TestResult::Fail("Navi31 firmware boot order/report");
     }
+    // amdgpu_device_ip_late_init (clock gating) once, after every stage.
+    if s.backend.late_init != [STAGES.len()] {
+        return TestResult::Fail("Navi31 late init not run once after every stage");
+    }
     for stage in STAGES {
         let mut s = sequence(Some(stage), None);
         if run(s.run()) != Err(Error::Invalid)
             || s.state != State::Failed(stage, Error::Invalid)
             || s.backend.log.last() != Some(&stage)
+            || !s.backend.late_init.is_empty()
         {
             return TestResult::Fail("Navi31 boot did not fail closed at the failing stage");
         }
@@ -99,7 +111,10 @@ fn navi31_boot_order_failure_and_cancellation() -> TestResult {
                 return TestResult::Fail("stalled Navi31 boot completed");
             }
         }
-        if s.state != State::Running(stage) || run(s.run()) != Err(Error::Busy) {
+        if s.state != State::Running(stage)
+            || run(s.run()) != Err(Error::Busy)
+            || !s.backend.late_init.is_empty()
+        {
             return TestResult::Fail("cancelled Navi31 boot replayed");
         }
     }

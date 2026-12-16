@@ -5287,6 +5287,13 @@ wiring; #2459 RDNA3 identity + owner skeleton), which also supplies the
 board limits (`Limits::from_board` from the VBIOS powerplay table — no
 `amdgpu_power_navi31` preparation exists yet) and the metrics reads.
 
+**GC11 late init.** After every stage, `ColdBoot::run` runs
+`amdgpu_device_ip_late_init`'s `set_cg_state(GATE)`: the shared GC11
+clock-gating owner under GC 11.0.0's flags and `amdgpu.cg_mask`. A failure is
+logged and not fatal; `Report::gfx_clock_gating` carries the owner's state.
+GC 11.0.0 has no GFX power-gating half (`set_pg_state` only toggles GFXOFF).
+Until Submitter, Vcn and Dcn execute, late init is not reached on hardware.
+
 ### GC11 clock gating (Navi31, Phoenix, Strix Point)
 
 `amdgpu_gc11_gating::Gating` is `gfx_v11_0_update_gfx_clock_gating` for
