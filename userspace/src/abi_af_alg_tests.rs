@@ -1205,10 +1205,18 @@ fn smoke_af_alg_rng() -> TestResult {
         if send(op, b"addtl", 0) != EOPNOTSUPP {
             return Err("send on a plain rng socket was not EOPNOTSUPP");
         }
+        // An rng operation socket is always keyed (`rng_accept_parent`
+        // never answers -ENOKEY), so while it is open the parent's
+        // options are frozen (`alg_setsockopt`: refcnt != nokey_refcnt).
+        if setopt(fd, ALG_SET_KEY, b"af_alg seed") != EBUSY {
+            return Err("rng ALG_SET_KEY with an operation socket open was not EBUSY");
+        }
+        close(op);
         // ALG_SET_KEY reseeds (as personalization over fresh entropy).
         if setopt(fd, ALG_SET_KEY, b"af_alg seed") != 0 {
             return Err("rng ALG_SET_KEY failed");
         }
+        let op = accept(fd)?;
         if recv_vec(op, 32).map(|v| v.len()) != Ok(32) {
             return Err("rng read after reseed failed");
         }
