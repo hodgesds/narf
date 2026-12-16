@@ -1705,15 +1705,10 @@ fn parse_hrr(body: &[u8]) -> Result<(u16, Option<Vec<u8>>), TlsError> {
                 saw_versions = true;
             }
             EXT_KEY_SHARE => {
-                if data.len() != 4 {
-                    return Err(TlsError::DecodeError);
-                }
-                let g = u16::from_be_bytes([data[0], data[1]]);
-                let len = u16::from_be_bytes([data[2], data[3]]);
-                if len != 0 {
-                    return Err(TlsError::DecodeError);
-                }
-                group = Some(g);
+                // KeyShareHelloRetryRequest (RFC 8446 §4.2.8) is the
+                // bare selected_group: two bytes, no share length.
+                let g: [u8; 2] = data.try_into().map_err(|_| TlsError::DecodeError)?;
+                group = Some(u16::from_be_bytes(g));
             }
             EXT_COOKIE => {
                 if data.len() < 2 {
