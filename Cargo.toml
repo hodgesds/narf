@@ -203,6 +203,8 @@ members = [
     "drivers/usb/ftdi",
     "drivers/usb/pl2303",
     "drivers/usb/storage",
+    "drivers/usb/cdc-ncm",
+    "drivers/usb/rndis",
     "drivers/sdio",
     "drivers/sound",
     "drivers/tpm",

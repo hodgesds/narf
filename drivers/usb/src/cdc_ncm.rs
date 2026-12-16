@@ -66,39 +66,17 @@ use core::convert::TryInto;
 
 use super::cdc::{check_class_specific, CdcError, FunctionalSubtype};
 
-// ── Class-specific request codes (NCM 1.0 §6.2) ──────────────────
-
-pub const REQ_GET_NTB_PARAMETERS: u8 = 0x80;
-pub const REQ_GET_NET_ADDRESS: u8 = 0x81;
-pub const REQ_SET_NET_ADDRESS: u8 = 0x82;
-pub const REQ_GET_NTB_FORMAT: u8 = 0x83;
-pub const REQ_SET_NTB_FORMAT: u8 = 0x84;
-pub const REQ_GET_NTB_INPUT_SIZE: u8 = 0x85;
-pub const REQ_SET_NTB_INPUT_SIZE: u8 = 0x86;
-pub const REQ_GET_MAX_DATAGRAM_SIZE: u8 = 0x87;
-pub const REQ_SET_MAX_DATAGRAM_SIZE: u8 = 0x88;
-pub const REQ_GET_CRC_MODE: u8 = 0x89;
-pub const REQ_SET_CRC_MODE: u8 = 0x8A;
-
-// ── SET_ETHERNET_PACKET_FILTER request code (CDC 1.2 §6.2.4) ──────
-/// Request code for `SET_ETHERNET_PACKET_FILTER` (class request,
-/// wIndex=interface, wValue=filter bitmap). NCM 1.0 §6.2.
-pub const REQ_SET_PACKET_FILTER: u8 = 0x43;
-
-// ── NTB signatures (NCM 1.0 §3.2.1) ──────────────────────────────
-
-/// `NTH16` signature — "NCMH" little-endian.
-pub const NTH16_SIGNATURE: u32 = 0x484D_434E;
-/// `NTH32` signature — "ncmh" little-endian.
-pub const NTH32_SIGNATURE: u32 = 0x686D_636E;
-/// `NDP16` signature — "NCM0" (no CRC) or "NCM1" (CRC).
-pub const NDP16_SIGNATURE_NO_CRC: u32 = 0x304D_434E;
-pub const NDP16_SIGNATURE_CRC: u32 = 0x314D_434E;
-/// `NDP32` signature — "ncm0" (no CRC) or "ncm1" (CRC).
-/// Lowercase, unlike NDP16's uppercase signatures (NCM 1.0
-/// §3.3).
-pub const NDP32_SIGNATURE_NO_CRC: u32 = 0x306D_636E;
-pub const NDP32_SIGNATURE_CRC: u32 = 0x316D_636E;
+// Request codes, packet-filter code and NTB signatures live in the
+// shared codec crate (`narf-drivers-usb-cdc-ncm`), compiled into
+// both the built-in driver and `cdc_ncm.ko`, so the two builds
+// program identical values.
+pub use narf_drivers_usb_cdc_ncm::codec::{
+    NDP16_SIGNATURE_CRC, NDP16_SIGNATURE_NO_CRC, NDP32_SIGNATURE_CRC, NDP32_SIGNATURE_NO_CRC,
+    NTH16_SIGNATURE, NTH32_SIGNATURE, REQ_GET_CRC_MODE, REQ_GET_MAX_DATAGRAM_SIZE,
+    REQ_GET_NET_ADDRESS, REQ_GET_NTB_FORMAT, REQ_GET_NTB_INPUT_SIZE, REQ_GET_NTB_PARAMETERS,
+    REQ_SET_CRC_MODE, REQ_SET_MAX_DATAGRAM_SIZE, REQ_SET_NET_ADDRESS, REQ_SET_NTB_FORMAT,
+    REQ_SET_NTB_INPUT_SIZE, REQ_SET_PACKET_FILTER,
+};
 
 // ── GET_NTB_PARAMETERS response (NCM 1.0 §6.2.1) ─────────────────
 
@@ -2212,47 +2190,15 @@ pub fn find_ncm_data_alt_setting(cfg: &[u8]) -> Option<(u8, u8)> {
 }
 
 /// A station address is usable when it is neither unprogrammed
-/// (all-zero / all-ones) nor a multicast address.
+/// (all-zero / all-ones) nor a multicast address. Shared codec rule.
 pub fn is_valid_station_address(mac: &[u8; 6]) -> bool {
-    !mac.iter().all(|&b| b == 0) && !mac.iter().all(|&b| b == 0xFF) && mac[0] & 1 == 0
+    narf_drivers_usb_cdc_ncm::codec::is_valid_station_address(mac)
 }
 
-/// Decode an iMACAddress string descriptor (USB string format:
-/// bLength, bDescriptorType 0x03, then UTF-16LE hex digits —
-/// "001A2B3C4D5E") into a station address.
+/// Decode an iMACAddress string descriptor into a station address.
+/// Shared codec implementation (`cdc_ncm.ko` uses the same bytes).
 pub fn parse_mac_string_descriptor(desc: &[u8]) -> Option<[u8; 6]> {
-    if desc.len() < 2 || desc[1] != 0x03 {
-        return None;
-    }
-    let total = (desc[0] as usize).min(desc.len());
-    let body = &desc[2..total];
-    if body.len() < 24 || body.len() % 2 != 0 {
-        return None;
-    }
-    let mut mac = [0u8; 6];
-    for nib in 0..12usize {
-        let lo = body[nib * 2];
-        let hi = body[nib * 2 + 1];
-        if hi != 0 {
-            return None;
-        }
-        let v = match lo {
-            b'0'..=b'9' => lo - b'0',
-            b'a'..=b'f' => lo - b'a' + 10,
-            b'A'..=b'F' => lo - b'A' + 10,
-            _ => return None,
-        };
-        if nib % 2 == 0 {
-            mac[nib / 2] = v << 4;
-        } else {
-            mac[nib / 2] |= v;
-        }
-    }
-    if is_valid_station_address(&mac) {
-        Some(mac)
-    } else {
-        None
-    }
+    narf_drivers_usb_cdc_ncm::codec::parse_mac_string_descriptor(desc)
 }
 
 /// Fetch the iMACAddress string descriptor (`index`) from the

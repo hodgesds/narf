@@ -942,6 +942,21 @@ also consult upstream Linux GPL sources.
   notification decode) is shared by both builds; termios/modem
   actuation for a module-owned node runs kernel-side through the
   ttyACM bridge transport seam, the byte datapath is the module's.
+- Features `ncm-module-only` / `rndis-module-only`: the attach cascade
+  skips CDC-NCM (02/0D) / RNDIS (all four triples) functions and their
+  class-registry entries are not registered, so they reach loadable
+  `cdc_ncm` / `rndis_host` modules (`narf-drivers-usb-cdc-ncm`,
+  `narf-drivers-usb-rndis`). Their wire codecs (descriptor walk with the
+  built-in acceptance rules, NTB-16 build/parse, RNDIS message
+  encode/decode, PACKET_MSG) live in those crates; the facade takes its
+  request/message constants and station-address helpers from them, so
+  both builds program identical values. Module datapaths are slice-1:
+  NCM is NTB-16/no-CRC/single-datagram TX (built-in negotiates
+  NTB-32/CRC/batching); RNDIS is one PACKET_MSG per TX with a 5 s
+  keepalive poller and no reset recovery (built-in batches TX and
+  recovers via RESET). Both allocate only in probe, stamp completion
+  cookies with a monotonic generation bumped on unload, and publish via
+  `narf_usb_netif_register_with_context`.
 - Disconnect lifecycle: the supervisor polls connection state each cycle.
   A claimed root port (or bound hub downstream port) that leaves the
   connected set is detached via `attach::detach_slot`: class bindings are

@@ -1975,8 +1975,12 @@ async fn class_cascade(
         // (0xE0/0x01/0x01) and the other later attempts are
         // equally safe: the wireless triple's protocol byte
         // (0x03) separates it from Bluetooth (0x01).
-        if let Ok(_idx) =
-            crate::rndis::try_bind_rndis_already_addressed(xhci_dev, slot_id, &cfg_blob).await
+        // `rndis-module-only` hands RNDIS functions to `rndis_host.ko`:
+        // they fall through to the class registry's module matches.
+        if !cfg!(feature = "rndis-module-only")
+            && crate::rndis::try_bind_rndis_already_addressed(xhci_dev, slot_id, &cfg_blob)
+                .await
+                .is_ok()
         {
             return AttachOutcome::NetworkClass;
         }
@@ -2075,13 +2079,16 @@ async fn class_cascade(
         // The hub context rides in the same shape the registry
         // probes receive (MSC precedent): parent hub slot +
         // downstream port, None on a root port.
-        if let Ok(_idx) = crate::cdc_ncm::try_bind_ncm_already_addressed(
-            xhci_dev,
-            slot_id,
-            &cfg_blob,
-            parent_hub_slot.map(|slot| (slot, port)),
-        )
-        .await
+        // `ncm-module-only` hands NCM functions to `cdc_ncm.ko`.
+        if !cfg!(feature = "ncm-module-only")
+            && crate::cdc_ncm::try_bind_ncm_already_addressed(
+                xhci_dev,
+                slot_id,
+                &cfg_blob,
+                parent_hub_slot.map(|slot| (slot, port)),
+            )
+            .await
+            .is_ok()
         {
             return AttachOutcome::NetworkClass;
         }

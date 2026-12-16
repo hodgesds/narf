@@ -210,6 +210,7 @@ pub fn register_initcalls() {
         InitResult::Ok
     });
     narf_init::register(Stage::Subsys, "usb-cdc-ncm", || {
+        #[cfg(not(feature = "ncm-module-only"))]
         cdc_ncm::register_initcalls();
         InitResult::Ok
     });
@@ -220,6 +221,7 @@ pub fn register_initcalls() {
         InitResult::Ok
     });
     narf_init::register(Stage::Subsys, "usb-rndis", || {
+        #[cfg(not(feature = "rndis-module-only"))]
         rndis::register_initcalls();
         InitResult::Ok
     });

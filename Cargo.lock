@@ -2902,11 +2902,13 @@ dependencies = [
  "narf-drivers-usb-ax88179",
  "narf-drivers-usb-cdc-acm",
  "narf-drivers-usb-cdc-ecm",
+ "narf-drivers-usb-cdc-ncm",
  "narf-drivers-usb-ch341",
  "narf-drivers-usb-cp210x",
  "narf-drivers-usb-ftdi",
  "narf-drivers-usb-pl2303",
  "narf-drivers-usb-r8152",
+ "narf-drivers-usb-rndis",
  "narf-drivers-usb-storage",
  "narf-drivers-video",
  "narf-filesystem",
@@ -2949,6 +2951,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "narf-drivers-usb-cdc-ncm"
+version = "7.0.0"
+dependencies = [
+ "narf-driver-macros",
+]
+
+[[package]]
 name = "narf-drivers-usb-ch341"
 version = "7.0.0"
 dependencies = [
@@ -2978,6 +2987,13 @@ dependencies = [
 
 [[package]]
 name = "narf-drivers-usb-r8152"
+version = "7.0.0"
+dependencies = [
+ "narf-driver-macros",
+]
+
+[[package]]
+name = "narf-drivers-usb-rndis"
 version = "7.0.0"
 dependencies = [
  "narf-driver-macros",
