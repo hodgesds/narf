@@ -7180,6 +7180,19 @@ fn smoke_amdgpu_navi31_mp0_mp1_bases() -> TestResult {
     if gpu.mp1_mailbox_base() != Some(0x0001_3000) {
         return TestResult::Fail("Phoenix mailbox must stay MP1 window 1");
     }
+    // MP1 13.0.11 (and Strix's 14.0.0) take the generic msg ctl on
+    // window 0; only 13.0.4 uses smu_v13_0_4_init_msg_ctl's window 1.
+    for v in [(13, 0, 11), (14, 0, 0)] {
+        if let Some(mp1) = gpu.ip_blocks.iter_mut().find(|b| b.hw_id == HW_ID_MP1) {
+            (mp1.major, mp1.minor, mp1.revision) = v;
+        }
+        if gpu.mp1_mailbox_base() != Some(0x0001_2000) {
+            return TestResult::Fail("MP1 13.0.11/14.0.0 mailbox must be window 0");
+        }
+    }
+    if let Some(mp1) = gpu.ip_blocks.iter_mut().find(|b| b.hw_id == HW_ID_MP1) {
+        (mp1.major, mp1.minor, mp1.revision) = (13, 0, 0);
+    }
     if gpu.expected_smu_driver_if_version() != Some(0x07) {
         return TestResult::Fail("Phoenix driver-IF version must stay 0x07");
     }
