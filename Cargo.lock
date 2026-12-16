@@ -1578,6 +1578,7 @@ dependencies = [
  "narf-arch",
  "narf-block",
  "narf-capabilities",
+ "narf-driver-macros",
  "narf-driver-runtime",
  "narf-drivers",
  "narf-filesystem",

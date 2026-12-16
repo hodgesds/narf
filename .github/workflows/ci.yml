@@ -365,7 +365,7 @@ jobs:
               --package "$pkg" --no-default-features --features module
           done
 
-      # The twenty-four dual-build crates with real `.ko` datapaths
+      # The dual-build crates with real `.ko` datapaths
       # outside wifi (issue #2860, #3944 lane 7): aqc1xx + atheros + e1000 +
       # forcedeth + i40e + igb + igc + ixgbe + realtek + rtl8139 + tg3 +
       # vmxnet3 (net), CP210x + FTDI + CH341 + PL2303 + USB mass storage
@@ -434,6 +434,7 @@ jobs:
             narf-drivers-virtio-blk \
             narf-drivers-platform-system76-kbd \
             narf-drivers-platform-acpi-input \
+            narf-drivers-fs-minix \
             narf-drivers-storage-vmd; do
             echo "=== build-module $pkg (${{ matrix.arch }}) ==="
             cargo narf build build-module --arch=${{ matrix.arch }} \

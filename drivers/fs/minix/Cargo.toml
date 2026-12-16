@@ -1,3 +1,18 @@
+# minix — MINIX filesystem driver, dual-build (issue #2952).
+#
+#   * `builtin` (default): an rlib the kernel links; `register_fstypes()`
+#     installs the full read/write constructor in the VFS catalog.
+#   * `module-only` (with `builtin`): the built-in constructor is NOT
+#     registered, so a loaded `minix.ko` can claim the `minix` name
+#     (module registration never replaces a built-in type, `-EBUSY`).
+#   * `module`: built to a relocatable `.ko` via
+#     `cargo narf build build-module --package narf-drivers-fs-minix \
+#        --no-default-features --features module`. The kernel crates drop
+#     from the graph; the driver registers through the `narf_fs_*`
+#     KSYMTAB exports (G13 phase 1: mount/statfs/sync/unmount over the
+#     block consumer handles, empty root until the phase-2 file-ops
+#     table). Only the pure superblock decoder is shared with builtin.
+
 [package]
 name         = "narf-drivers-fs-minix"
 description  = "Clean room MINIX (V1/V2/V3) filesystem driver. Read-only first cut."
@@ -10,20 +25,50 @@ repository.workspace   = true
 [lib]
 name = "narf_drivers_fs_minix"
 path = "src/lib.rs"
+# rlib for the built-in kernel link. The `.ko` build overrides this to
+# `staticlib` via `cargo narf build build-module`.
+
+[features]
+default = ["builtin"]
+builtin = [
+    "dep:narf-scheduler",
+    "dep:narf-lib",
+    "dep:narf-arch",
+    "dep:narf-drivers",
+    "dep:narf-driver-runtime",
+    "dep:narf-capabilities",
+    "dep:narf-memory",
+    "dep:narf-block",
+    "dep:narf-filesystem",
+    "dep:narf-io",
+    "dep:narf-time",
+    "dep:narf-kernel-test",
+]
+# Module: NO kernel crates. The only undefined symbols in the `.ko` are
+# the C-ABI KSYMTAB exports; `cargo narf build build-module`'s `nm -u`
+# gate enforces that.
+module = []
+# Built-in code present but unregistered: the `.ko` owns the name.
+module-only = []
 
 [dependencies]
-narf-scheduler = { path = "../../../scheduler" }
-narf-lib          = { path = "../../../lib" }
-narf-arch         = { path = "../../../arch" }
-narf-drivers      = { path = "../../" }
-narf-driver-runtime = { path = "../../runtime" }
-narf-capabilities = { path = "../../../capabilities" }
-narf-memory       = { path = "../../../memory" }
-narf-block        = { path = "../../../block" }
-narf-filesystem   = { path = "../../../filesystem" }
-narf-io           = { path = "../../../io" }
-narf-time         = { path = "../../../time" }
-narf-kernel-test  = { path = "../../../verification/kernel-test" }
+# Always present: a decl-macro crate with no object code of its own, so
+# it is safe to link into the `.ko`.
+narf-driver-macros = { path = "../../../driver-macros" }
+
+# Real kernel crates — present for `builtin`, absent for `module`.
+narf-scheduler = { path = "../../../scheduler", optional = true }
+narf-lib          = { path = "../../../lib", optional = true }
+narf-arch         = { path = "../../../arch", optional = true }
+narf-drivers      = { path = "../../", optional = true }
+narf-driver-runtime = { path = "../../runtime", optional = true }
+narf-capabilities = { path = "../../../capabilities", optional = true }
+narf-memory       = { path = "../../../memory", optional = true }
+narf-block        = { path = "../../../block", optional = true }
+narf-filesystem   = { path = "../../../filesystem", optional = true }
+narf-io           = { path = "../../../io", optional = true }
+narf-time         = { path = "../../../time", optional = true }
+narf-kernel-test  = { path = "../../../verification/kernel-test", optional = true }
 
 [lints]
 workspace = true
