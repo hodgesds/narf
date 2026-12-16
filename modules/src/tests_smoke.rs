@@ -2005,8 +2005,15 @@ fn smoke_load_records_dependency_on_provider() -> TestResult {
     crate::domain::install_standard_domains();
     let abi = crate::symbols::kernel_abi();
 
-    // Stand in for a symbol another module exported during its init.
-    let provider = crate::symbols::alloc_module_id();
+    // Stand in for a symbol another module exported during its init. The
+    // relocator pins the provider when it resolves the symbol, and a pin
+    // needs a live module in the registry, so register one.
+    let provider_module = arc_test_module("provider", abi);
+    *provider_module.state.lock() = ModuleState::Live;
+    let provider = provider_module.id;
+    if !crate::registry::insert_unique(provider_module.clone()) {
+        return TestResult::Fail("could not register the providing module");
+    }
     crate::symbols::register_export_owned_by(
         provider,
         crate::symbols::KernelExport {
@@ -2034,13 +2041,19 @@ fn smoke_load_records_dependency_on_provider() -> TestResult {
             // SAFETY: the module never entered the registry and its init
             // never ran, so nothing references its image.
             unsafe { crate::loader::release_image(&m) };
+            // Drop the pin the load took on the provider.
+            provider_module.refcount.put();
+            crate::registry::__reset_for_test();
             if recorded {
                 TestResult::Pass
             } else {
                 TestResult::Fail("load did not record a dependency on the providing module")
             }
         }
-        Err(_) => TestResult::Fail("load_image rejected a reference to a module-owned export"),
+        Err(_) => {
+            crate::registry::__reset_for_test();
+            TestResult::Fail("load_image rejected a reference to a module-owned export")
+        }
     }
 }
 kernel_test_in!("modules/deps", smoke_load_records_dependency_on_provider);
