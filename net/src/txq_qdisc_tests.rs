@@ -1278,8 +1278,14 @@ fn tc_class_fq_pacing_replace_and_edt_datapath() -> TestResult {
         .map(|(_, tag)| *tag)
         .collect();
     // Bounded retry if the watchdog landed on another CPU's base.
+    // The soft watchdog expires at EDT + timer slack, after the
+    // one-shot softirq run above, and run_all_bases only raises the
+    // softirq: drive the softirq in the retry too, where the
+    // executor would, or the callback never runs while this test
+    // spins.
     while posted.len() < 2 && narf_scheduler::narf_time::monotonic_ns() < deadline {
         let _ = narf_scheduler::narf_time::hrtimer::hrtimer_run_all_bases();
+        let _ = narf_scheduler::narf_time::hrtimer::hrtimer_run_softirq();
         super::__net_tx_action_for_test();
         posted = nic
             .posted
