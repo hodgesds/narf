@@ -312,35 +312,10 @@ fn navi22_after_bring_up(
     // native modeset so display-dependent features see its admission;
     // each feature still passes its own gate. `amdgpu.rdna2_pg=none`
     // programs none.
-    //
-    // Runtime PM (`amdgpu.runpm`, GFXOFF autosuspend) arms GFXOFF
-    // through this same application: the first application is the only
-    // one that can start the GFXOFF controller, so the mode is decided
-    // here and the opt-in augmented with it.
-    let runpm = narf_drivers_gpu::amdgpu_navi22_runtime_pm::parse_runpm(
-        narf_boot::args().value("amdgpu.runpm"),
-    );
-    let gfxoff = block_on_boxed(platform::gfxoff_available);
-    let runtime_mode = narf_drivers_gpu::amdgpu_navi22_runtime_pm::detect_mode(
-        runpm,
-        gfxoff,
-        narf_drivers_gpu::amdgpu_navi22_runtime_pm::Platform::current(),
-    );
     if let Some(value) = options.power_saving {
-        if runtime_mode == narf_drivers_gpu::amdgpu_navi22_runtime_pm::Mode::GfxOff {
-            let optin = narf_drivers_gpu::amdgpu_navi22_power_policy::OptIn::parse(Some(value))
-                .with(
-                    narf_drivers_gpu::amdgpu_navi22_power_policy::Feature::GfxOff,
-                    true,
-                );
-            // SAFETY: after a successful firmware run; the TDR sampler takes
-            // GFXOFF references and no other GC MMIO client runs yet.
-            let _ = block_on_boxed(|| unsafe { platform::power_saving_optin(optin) });
-        } else {
-            // SAFETY: after a successful firmware run; the TDR sampler takes
-            // GFXOFF references and no other GC MMIO client runs yet.
-            let _ = block_on_boxed(|| unsafe { platform::power_saving(value) });
-        }
+        // SAFETY: after a successful firmware run; the TDR sampler takes
+        // GFXOFF references and no other GC MMIO client runs yet.
+        let _ = block_on_boxed(|| unsafe { platform::power_saving(value) });
     }
     // Automatic GPU recovery after a hang (Linux `amdgpu.gpu_recovery`).
     // Kernel CPU writers of the boot framebuffer go behind the console
@@ -359,10 +334,13 @@ fn navi22_after_bring_up(
     // resume rebuilds the owner, as recovery does).
     // SAFETY: same console hook and user-mapping policy as recovery.
     unsafe { platform::register_system_pm() };
-    // Runtime PM (`amdgpu.runpm`, GFXOFF autosuspend). A kernel
+    // Runtime PM (`amdgpu.runpm`, BACO autosuspend). A kernel
     // console drawing into this GPU's VRAM, the boot framebuffer or
     // the native scanout, keeps it active, as fbcon's lit display
     // keeps Linux's dGPU awake.
+    let runpm = narf_drivers_gpu::amdgpu_navi22_runtime_pm::parse_runpm(
+        narf_boot::args().value("amdgpu.runpm"),
+    );
     let console_on_gpu = !console_off_gpu
         || options.native_display
         || platform::native_display_running()

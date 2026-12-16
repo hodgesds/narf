@@ -12090,6 +12090,71 @@ do; the VCN owner sends PowerUpVcn/PowerUpJpeg at start and PowerDownVcn at
 its idle gate. `amdgpu.rdna2_vcn_smu_pg=0` leaves it off. This does not install OS
 thermal interrupts or override board frequencies, voltages or fan curves.
 
+Runtime PM through BACO (`amdgpu_navi22_runtime_pm`, `amdgpu_smu_navi22`):
+
+```rust
+pub const BACO_SUPPORT: u8;                                 // amdgpu_dpm.h
+pub enum BacoState { Exit, Enter }                          // smu_baco->state
+impl Smu {
+    pub async fn bamaco_support(&mut self) -> u8;           // smu_v11_0_get_bamaco_support
+    pub fn baco_state(&self) -> BacoState;
+    pub unsafe async fn suspend_for_baco(&mut self) -> Result<(), Error>;   // smu_smc_hw_cleanup
+    pub unsafe async fn baco_enter(&mut self, armd3: bool) -> Result<(), Error>;
+    pub unsafe async fn baco_exit(&mut self, armd3: bool) -> Result<(), Error>;
+}
+// amdgpu_navi22_runtime_pm
+pub enum Mode { None, Baco }
+pub enum Audio { Absent, Unbound, Bound { d3: bool } }
+pub fn detect_mode(runpm: i32, support: u8, platform: Platform) -> Mode;
+pub fn describe(runpm: i32, mode: Mode, platform: Platform) -> &'static str;
+pub fn armd3(audio: Audio) -> bool;                         // smu_cmn_is_audio_func_enabled
+pub unsafe async fn register(runpm: i32, console_on_gpu: bool) -> Option<Mode>;
+// amdgpu_navi22_platform
+pub async fn bamaco_support() -> u8;
+pub unsafe async fn runtime_suspend(armd3: bool) -> Result<(), boot::Error>;
+pub unsafe async fn runtime_resume() -> Result<(), boot::Error>;
+```
+
+`platform_support` is `sienna_cichlid_check_bxco_support`, evaluated at the
+power-table upload: the board's `SMU_11_0_7_PP_PLATFORM_CAP_BACO`, the
+RCC_BIF_STRAP0 PX_CAPABLE strap, and not one of Linux's excluded
+(device, revision) pairs (73A1/00, 73BF/CF, 7422/00, 73A3/00, 73E3/00).
+`bamaco_support` is then 0 without it, `BACO_SUPPORT` in BACO, 0 when
+FEATURE_BACO ran after hw_init but no longer runs, else `BACO_SUPPORT`;
+sienna_cichlid has no MACO. `detect_mode` is
+`amdgpu_device_detect_runtime_pm_mode` without PX or BOCO (NARF evaluates no
+AML): `runpm` 2 falls back to BACO, 1 forces it, -1/-2 pick it unless
+unsupported or passed through, 0 and anything else disable; externally
+attached functions are refused. `register` logs `describe` with the support
+byte and registers the PCI function only for BACO, with the 5000 ms
+autosuspend, the ioctl/open references, one reference per lit CRTC and the
+console's permanent reference, so a card with a lit display or a kernel
+console in its VRAM never enters BACO.
+
+`runtime_suspend` follows `amdgpu_pmops_runtime_suspend`: the runtime-idle
+display checks, a refusal (Busy, warned once; NARF, as on Navi48: PMFW
+would wait for that function's D3 forever) while a bound HDMI audio
+function is still in D0, then the ring drain, `amdgpu_device_evict_resources`
+(client VRAM to system memory, placement held, heap withdrawn), the S3
+quiesce without the console pause (services withdrawn, display stopped, IH
+disabled, GFXOFF forgotten), `smu_smc_hw_cleanup` (thermal alert masked;
+on MP1 11.0.11 every feature but BACO disabled, or DisableAllSmuFeatures
+without BACO; sienna_cichlid leaves this to PMFW), and
+`sienna_cichlid_baco_enter`: ArmD3(BACO_SEQ_BACO) when
+`smu_cmn_is_audio_func_enabled` (audio function absent or its driver
+bound), else EnterBaco(0) and 10 ms. A refused entry is logged and ignored,
+as Linux ignores `amdgpu_device_baco_enter`; an SMU cleanup failure rebuilds
+the card and is a hard error. The PCI layer then saves config state and
+enters D3hot. `runtime_resume`, after D0 and the config restore,
+runs `sienna_cichlid_baco_exit` (10 ms then ArmD3(BACO_SEQ_ULPS), or ExitBaco,
+BIOS_SCRATCH_6/7 cleared and `smu_v11_0_poll_baco_exit`'s 100 x 1 ms wait on
+THM_BACO_CNTL bit 8; errors logged and ignored, as Linux does), then rebuilds
+the owner through `into_recovery` (mode1, post, full bring-up, requested
+power saving re-applied, GFXOFF controller restarted) and puts the evicted
+buffers' domains back. Divergence: Linux resumes the IP blocks after
+`amdgpu_device_need_post`'s ASIC_Init; NARF rebuilds as recovery does. S3
+does not evict client VRAM.
+
 ### Shared discrete RDNA2 PSP ring, TMR and firmware upload
 
 `unsafe amdgpu_psp_ring::Psp::new_rdna2(gpu, pci_cap, pool)` resolves the

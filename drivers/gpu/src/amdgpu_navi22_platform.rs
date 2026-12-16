@@ -623,29 +623,20 @@ pub async unsafe fn recover() -> Result<boot::Report, crate::amdgpu_navi22_recov
 
 // ── Suspend / resume (#1760) ────────────────────────────────────────────
 //
-// Runtime suspend keeps the retained owner: the rings drain, the services
-// withdraw and the display stops, the GFXOFF controller (armed by the boot
-// power-saving application) powers GC down, and the PCI layer moves the
-// function to D3hot. Resume re-enables GC for the resume work, restarts
-// the services and relights the display. IH is never disabled on this
-// path — `Ih::disable` leaves the ring quarantined with no re-arm — so
-// there is no owner rebuild to pay for.
+// Both go through the recovery shape: the services withdraw, IH is
+// disabled, and resume rebuilds the owner with `into_recovery`, as
+// recovery does. That rebuild needs a recoverable owner; a trained GDDR6
+// owner is one once its trainer finished, because `into_recovery` retains
+// the trainer and replays its cache (`PSP_MEM_TRAIN_RESUME`) before SOS
+// loads. An owner whose trainer never finished, failed, or was cancelled
+// mid-replay refuses rather than suspending into a lost device.
 //
-// System (S3) suspend goes through the recovery shape instead: the
-// console pauses and IH is disabled, and resume rebuilds the owner with
-// `into_recovery`, as recovery does. That rebuild needs a recoverable
-// owner; a trained GDDR6 owner is one once its trainer finished, because
-// `into_recovery` retains the trainer and replays its cache
-// (`PSP_MEM_TRAIN_RESUME`) before SOS loads, so S3 no longer refuses on
-// trained hardware. An owner whose trainer never finished, failed, or was
-// cancelled mid-replay still refuses rather than suspending into a lost
-// device. Runtime suspend has no such gate: the retained owner is all it
-// needs.
-//
-// D3hot may reset engine registers (IH ring pointers, queue doorbells)
-// that only a fresh owner re-initializes; if the hardware run shows lost
-// interrupts or stalled rings after a runtime resume, the resume must
-// rebuild the owner — which needs GDDR6 retention first.
+// Runtime suspend is Linux's BACO: client VRAM is evicted first
+// (`amdgpu_device_evict_resources`), the SMU cleans up
+// (`smu_smc_hw_cleanup`) and PMFW powers the chip off
+// (`sienna_cichlid_baco_enter`) before the PCI layer moves the function to
+// D3hot; the console keeps running. Resume exits BACO, then rebuilds. S3
+// pauses the console and does not evict.
 
 /// How long suspend waits for submitted jobs (the GFX job timeout).
 const RING_DRAIN_MS: u64 = 10_000;
@@ -679,8 +670,18 @@ struct Suspended {
     /// IH endpoints collected at quiesce; closed with DeviceLost if the
     /// resume fails (the ring is quarantined on success, as in recovery).
     interrupts: alloc::vec::Vec<crate::amdgpu_ih_navi22::Handle>,
-    /// Runtime (GFXOFF + D3hot, retained owner) vs system (S3, rebuilt owner).
-    runtime: bool,
+    /// Runtime suspend through BACO (and how it entered) vs system (S3).
+    baco: Option<Baco>,
+    /// The allowed domains runtime suspend's eviction widened, put back
+    /// at resume (`crate::amdgpu_gem::restore_domains`).
+    domains: alloc::vec::Vec<(alloc::sync::Arc<crate::amdgpu_gem::GemObject>, u64)>,
+}
+/// How runtime suspend entered BACO (`sienna_cichlid_baco_enter`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Baco {
+    /// The audio function is enabled (or absent): ArmD3, and PMFW enters
+    /// BACO when the PCI layer moves the functions to D3.
+    armd3: bool,
 }
 static SUSPENDED: narf_lib::sync::IrqSafeSpinLock<Option<Suspended>> =
     narf_lib::sync::IrqSafeSpinLock::new(None);
@@ -693,24 +694,14 @@ pub(crate) async fn pci_function() -> Option<(
     OWNER.lock().await.as_ref()?.pci_function()
 }
 
-/// Whether PMFW's running feature mask carries `FEATURE_GFXOFF`: the
-/// chip/PMFW can gate GC, as `EnableAllSmuFeatures` enables it at SMU
-/// init. The capability signal for `amdgpu_navi22_runtime_pm::detect_mode`.
-pub async fn gfxoff_available() -> bool {
-    running_features()
-        .await
-        .is_ok_and(|mask| mask & crate::amdgpu_navi22_power_policy::SMU_GFXOFF != 0)
-}
-
-/// Whether the boot power-saving application admitted GFXOFF: the SMU bit
-/// is enabled and the GFXOFF controller runs. Checked by
-/// `amdgpu_navi22_runtime_pm::register` before it registers the PCI device.
-pub async fn gfxoff_armed() -> bool {
-    let mut owner = OWNER.lock().await;
-    owner
-        .as_mut()
-        .and_then(|boot| boot.power_saving())
-        .is_some_and(|applied| applied.plan.policy.gfxoff())
+/// `amdgpu_device_supports_baco` for the running owner, through the SMU
+/// lock alone (`smu_v11_0_get_bamaco_support`); 0 without an SMU.
+pub async fn bamaco_support() -> u8 {
+    let mut slot = crate::amdgpu_smu_navi22::lock().await;
+    match slot.as_mut() {
+        Some(smu) => smu.bamaco_support().await,
+        None => 0,
+    }
 }
 
 /// Whether the native display stack is up (so the runtime-PM `CONNECTED`
@@ -732,16 +723,17 @@ pub(crate) async fn scan_connected() -> Option<bool> {
 }
 
 /// The S3 and runtime suspend shared by [`prepare_suspend`] and
-/// [`runtime_suspend`]; `runtime` selects the retained-owner form.
-/// Cancellation rolls the card back through [`resume_gated`], as
+/// [`runtime_suspend`]; `baco` selects the runtime form. Cancellation
+/// rolls the card back through [`resume_gated`], as
 /// `amdgpu_navi48_platform::suspend_device` does.
 ///
 /// # Safety
 /// As [`prepare_suspend`].
 async unsafe fn suspend_device(
-    runtime: bool,
+    baco: Option<Baco>,
     reference: Option<SystemPmReference>,
 ) -> Result<(), boot::Error> {
+    let runtime = baco.is_some();
     let cancelled = alloc::sync::Arc::new(AtomicBool::new(false));
     let observe = cancelled.clone();
     let operation = async move {
@@ -751,7 +743,7 @@ async unsafe fn suspend_device(
         }
         // SAFETY: the caller transfers its exclusions to the retained
         // operation; cancellation requests rollback without cancelling MMIO.
-        let result = unsafe { suspend_gated(runtime) }.await;
+        let result = unsafe { suspend_gated(baco) }.await;
         if result.is_ok() {
             if observe.load(Ordering::Acquire) {
                 // Resume now owns the parked device. Do not let this guard's
@@ -779,27 +771,63 @@ async unsafe fn suspend_device(
 ///
 /// # Safety
 /// As [`prepare_suspend`].
-async unsafe fn suspend_gated(runtime: bool) -> Result<(), boot::Error> {
+async unsafe fn suspend_gated(baco: Option<Baco>) -> Result<(), boot::Error> {
     if SUSPENDED.lock().is_some() {
         return Err(boot::Error::Busy);
     }
-    if !runtime {
-        // Refuse before touching hardware state: an owner whose trainer
-        // never finished, failed, or was cancelled mid-replay cannot be
-        // rebuilt (see `ColdBoot::recoverable`), so an S3 resume could not
-        // restore it.
+    // Refuse before touching hardware state: an owner whose trainer never
+    // finished, failed, or was cancelled mid-replay cannot be rebuilt (see
+    // `ColdBoot::recoverable`), so neither resume could restore it.
+    {
         let owner = OWNER.lock().await;
         if owner.as_ref().is_none_or(|boot| !boot.recoverable()) {
             return Err(boot::Error::Busy);
         }
     }
+    // Runtime PM evicts: hold the card's placement (before OWNER, as its
+    // clients take them) so no buffer lands in VRAM meanwhile.
+    let placement = match baco {
+        Some(_) => {
+            let card = crate::amdgpu_navi22_cs::drm_card().ok_or(boot::Error::Invalid)?;
+            Some(
+                crate::amdgpu_gem::lock_placement_live(card)
+                    .await
+                    .map_err(|_| boot::Error::Invalid)?,
+            )
+        }
+        None => None,
+    };
     // New submissions must stop before the drain means anything; the drain
     // samples fences, so a job submitted after it would be cancelled by
     // the unregister instead of awaited. The window is one poll period.
     if !rings_idle(RING_DRAIN_MS).await {
         return Err(boot::Error::Busy);
     }
-    if !runtime {
+    // amdgpu_device_evict_resources: every unpinned client buffer moves to
+    // system memory while the transfer engine still runs (the unregister
+    // below withdraws it). A refusal puts the heap back and stays running.
+    let domains = match &placement {
+        Some(placement) => {
+            match crate::amdgpu_platform::evict_for_hibernation(
+                placement,
+                crate::amdgpu_navi22_cs::client_heap(),
+            )
+            .await
+            {
+                Ok(domains) => domains,
+                Err(error) => {
+                    use core::fmt::Write as _;
+                    let _ = writeln!(
+                        narf_console::Writer,
+                        "amdgpu: navi22 runtime suspend refused: VRAM eviction {error:?}"
+                    );
+                    return Err(boot::Error::Busy);
+                }
+            }
+        }
+        None => alloc::vec::Vec::new(),
+    };
+    if baco.is_none() {
         console(true);
     }
     crate::amdgpu_navi22_cs::unregister();
@@ -808,7 +836,7 @@ async unsafe fn suspend_gated(runtime: bool) -> Result<(), boot::Error> {
     crate::amdgpu_navi22_tdr::stop();
     crate::amdgpu_navi22_thermal::stop();
     crate::amdgpu_navi22_power::stop(None);
-    let interrupts = {
+    let quiesced = async {
         let mut owner = OWNER.lock().await;
         let boot = owner.as_mut().ok_or(boot::Error::Invalid)?;
         withdraw_for_reset(boot).await;
@@ -816,39 +844,101 @@ async unsafe fn suspend_gated(runtime: bool) -> Result<(), boot::Error> {
         if let Some(ih) = boot.interrupts() {
             interrupts.push(ih);
         }
-        if !runtime {
-            // SAFETY: the caller accepted the whole-device contract; S3
-            // discards PMFW's GFXOFF state, as a reset does.
-            unsafe { boot.quiesce_for_reset() }.await?;
+        // SAFETY: the caller accepted the whole-device contract; S3 and
+        // BACO discard PMFW's GFXOFF state, as a reset does.
+        unsafe { boot.quiesce_for_reset() }.await?;
+        Ok(interrupts)
+    }
+    .await;
+    let interrupts = match quiesced {
+        Ok(interrupts) => interrupts,
+        Err(error) => {
+            crate::amdgpu_gem::restore_domains(domains);
+            return Err(error);
         }
-        interrupts
     };
     // Jobs submitted between the drain sample and the unregister above are
     // cancelled rather than hung: the submitter is gone and nothing will
     // signal their fences.
     crate::amdgpu_fence_navi22::abandon_all();
-    *SUSPENDED.lock() = Some(Suspended {
+    let mut suspended = Suspended {
         interrupts,
-        runtime,
-    });
+        baco,
+        domains,
+    };
+    if let Some(baco) = baco {
+        // SAFETY: every engine, display and IH user is quiesced and client
+        // VRAM is evicted; the caller's contract excludes the rest.
+        if let Err(error) = unsafe { enter_baco(baco) }.await {
+            // smu_suspend failed: amdgpu_device_suspend fails the runtime
+            // suspend. Bring the card back as a resume would, with
+            // placement open again for its client registration.
+            drop(placement);
+            // SAFETY: quiesced above; RECOVERY is held by the caller.
+            let restarted = unsafe { resume_rebuilt(&mut suspended) }.await;
+            if restarted.is_err() {
+                lose_suspended(&mut suspended);
+            } else {
+                crate::amdgpu_rdna2_power_controls::publish().await;
+            }
+            crate::amdgpu_gem::restore_domains(core::mem::take(&mut suspended.domains));
+            use core::fmt::Write as _;
+            let _ = writeln!(
+                narf_console::Writer,
+                "amdgpu: navi22 runtime suspend: SMU cleanup {error:?}; device restart {:?}",
+                restarted.as_ref().map(|_| ())
+            );
+            return Err(boot::Error::Smu(error));
+        }
+    }
+    *SUSPENDED.lock() = Some(suspended);
     Ok(())
 }
 
-/// Linux `amdgpu_pmops_runtime_suspend` for GFXOFF after the runtime-PM
+/// `smu_suspend` (`smu_smc_hw_cleanup`), then `amdgpu_device_baco_enter`.
+/// A refused BACO entry is reported and ignored, as
+/// `amdgpu_pmops_runtime_suspend` ignores it: resume rebuilds the card
+/// either way.
+///
+/// # Safety
+/// Every engine, display, IH and CPU user of this GPU is quiesced and
+/// client VRAM is evicted.
+async unsafe fn enter_baco(baco: Baco) -> Result<(), crate::amdgpu_smu_navi22::Error> {
+    let mut slot = crate::amdgpu_smu_navi22::lock().await;
+    let smu = slot
+        .as_mut()
+        .ok_or(crate::amdgpu_smu_navi22::Error::Invalid)?;
+    // SAFETY: forwarded contract; BACO entry follows.
+    unsafe { smu.suspend_for_baco() }.await?;
+    // SAFETY: forwarded contract.
+    if let Err(error) = unsafe { smu.baco_enter(baco.armd3) }.await {
+        use core::fmt::Write as _;
+        let _ = writeln!(
+            narf_console::Writer,
+            "amdgpu: navi22 BACO entry {error:?} (armd3 {})",
+            baco.armd3
+        );
+    }
+    Ok(())
+}
+
+/// Linux `amdgpu_pmops_runtime_suspend` for BACO after the runtime-PM
 /// checks: drain the rings (amdgpu_fence_wait_empty, bounded here), then
-/// quiesce the services and withdraw the display without pausing the
-/// console, and park. The GFXOFF controller — armed by the boot
-/// power-saving application — powers GC down once its references drain;
-/// the PCI layer then saves config state and moves the function to D3hot.
-/// A drain timeout is `Busy` with the device running. After success only
-/// [`runtime_resume`] may touch the card.
+/// amdgpu_device_prepare + amdgpu_device_suspend(notify_clients = false):
+/// evict client VRAM, quiesce the services and withdraw the display
+/// without pausing the console, disable IH, `smu_smc_hw_cleanup`; then
+/// `amdgpu_device_baco_enter` (`armd3`: through ArmD3, for an enabled
+/// audio function). The PCI layer then saves config state and moves the
+/// function to D3hot. A drain timeout or refused eviction is `Busy` with
+/// the device running; an SMU cleanup failure rebuilds the card and is a
+/// hard error. After success only [`runtime_resume`] may touch the card.
 ///
 /// # Safety
 /// As [`prepare_suspend`]. The caller (runtime PM) proved no display is lit
 /// and holds no console writer on this GPU's VRAM.
-pub async unsafe fn runtime_suspend() -> Result<(), boot::Error> {
+pub async unsafe fn runtime_suspend(armd3: bool) -> Result<(), boot::Error> {
     // SAFETY: forwarded contract.
-    unsafe { suspend_device(true, None) }.await
+    unsafe { suspend_device(Some(Baco { armd3 }), None) }.await
 }
 
 /// S3 through the async system-PM phase: drain, quiesce and park (see
@@ -866,12 +956,11 @@ pub async unsafe fn runtime_suspend() -> Result<(), boot::Error> {
 /// completes; a failed resume retains the device's quarantine.
 pub async unsafe fn prepare_suspend() -> Result<(), boot::Error> {
     // SAFETY: forwarded contract.
-    unsafe { suspend_device(false, None) }.await
+    unsafe { suspend_device(None, None) }.await
 }
 
-/// Rebuild or restart the parked owner. Runtime resume keeps the retained
-/// owner (IH was never disabled); system resume rebuilds it, as recovery
-/// does. A failure is terminal, as a failed recovery.
+/// Rebuild the parked owner, as recovery does. A failure is terminal, as a
+/// failed recovery.
 ///
 /// # Safety
 /// As [`prepare_suspend`]; the parked suspend came from [`suspend_device`].
@@ -880,9 +969,11 @@ pub async unsafe fn resume_from_suspend() -> Result<(), boot::Error> {
     unsafe { resume_device(false) }.await
 }
 
-/// Linux `amdgpu_pmops_runtime_resume` for GFXOFF, after the PCI layer
-/// restored D0 and the config header: restart the services and relight
-/// the display on the retained owner.
+/// Linux `amdgpu_pmops_runtime_resume` for BACO, after the PCI layer
+/// restored D0 and the config header: `amdgpu_device_baco_exit` (ExitBaco,
+/// the BIOS scratch clear and the exit poll, or ArmD3(ULPS) after 10 ms),
+/// then `amdgpu_device_resume` as the recovery rebuild, after which the
+/// evicted buffers may return to VRAM.
 ///
 /// # Safety
 /// As [`resume_from_suspend`]; the parked suspend came from
@@ -913,23 +1004,20 @@ async unsafe fn resume_device(runtime: bool) -> Result<(), boot::Error> {
 async unsafe fn resume_gated(runtime: bool) -> Result<(), boot::Error> {
     let mut suspended = {
         let mut parked = SUSPENDED.lock();
-        if parked.as_ref().is_none_or(|s| s.runtime != runtime) {
+        if parked.as_ref().is_none_or(|s| s.baco.is_some() != runtime) {
             return Err(boot::Error::Busy);
         }
         parked.take().unwrap()
     };
-    // SAFETY: parked by `suspend_device` with the matching flavor.
-    let result = if runtime {
-        // SAFETY: the parked state was written by `runtime_suspend`
-        // (matching flavor checked above); the retained operation holds
-        // RECOVERY for the whole resume.
-        unsafe { resume_retained() }.await
-    } else {
-        // SAFETY: the parked state was written by `prepare_suspend`
-        // (matching flavor checked above); the retained operation holds
-        // RECOVERY for the whole resume.
-        unsafe { resume_rebuilt(&mut suspended) }.await
-    };
+    if let Some(baco) = suspended.baco {
+        // SAFETY: parked by `runtime_suspend`; the PCI layer restored D0.
+        unsafe { exit_baco(baco) }.await;
+    }
+    // SAFETY: the parked state was written by `suspend_device` with the
+    // matching flavor (checked above); the retained operation holds
+    // RECOVERY for the whole resume.
+    let result = unsafe { resume_rebuilt(&mut suspended) }.await;
+    crate::amdgpu_gem::restore_domains(core::mem::take(&mut suspended.domains));
     use core::fmt::Write as _;
     let _ = writeln!(
         narf_console::Writer,
@@ -939,37 +1027,49 @@ async unsafe fn resume_gated(runtime: bool) -> Result<(), boot::Error> {
     );
     if result.is_err() {
         lose_suspended(&mut suspended);
-    } else if !runtime {
+        return result;
+    }
+    // The fresh SMU runs at `auto` with the boot workload: publish the
+    // power controls again (the applied level and profile), as recovery
+    // does.
+    crate::amdgpu_rdna2_power_controls::publish().await;
+    if !runtime {
         // A lost device keeps the console quarantined, as a failed recovery does.
         console(false);
     }
     result
 }
 
-/// Restart the retained owner: GC stays powered for the resume work, then
-/// gates again when idle; the reference is inert while GFXOFF is off.
+/// `amdgpu_device_baco_exit`. Its result is reported and ignored, as
+/// `amdgpu_pmops_runtime_resume` ignores it: the rebuild that follows
+/// decides whether the card came back.
 ///
 /// # Safety
-/// Parked by [`runtime_suspend`].
-async unsafe fn resume_retained() -> Result<(), boot::Error> {
-    // Must not be awaited while holding the platform owner lock.
-    let _gc = crate::amdgpu_navi22_gfxoff::Reference::acquire().await.ok();
-    let mut owner = OWNER.lock().await;
-    let boot = owner.as_mut().ok_or(boot::Error::Invalid)?;
-    start_services(boot).await;
-    relight_after_recovery();
-    // The boot power-saving application was never removed (suspend does
-    // not undo it), so nothing is re-applied here: a remove would stop
-    // the GFXOFF controller for the rest of the boot.
-    Ok(())
+/// Parked by [`runtime_suspend`], with the PCI function back in D0.
+async unsafe fn exit_baco(baco: Baco) {
+    let mut slot = crate::amdgpu_smu_navi22::lock().await;
+    let result = match slot.as_mut() {
+        // SAFETY: forwarded contract.
+        Some(smu) => unsafe { smu.baco_exit(baco.armd3) }.await,
+        None => Err(crate::amdgpu_smu_navi22::Error::Invalid),
+    };
+    if let Err(error) = result {
+        use core::fmt::Write as _;
+        let _ = writeln!(
+            narf_console::Writer,
+            "amdgpu: navi22 BACO exit {error:?} (armd3 {})",
+            baco.armd3
+        );
+    }
 }
 
 /// Rebuild the owner, as recovery does: mode1 reset, fresh owner, full
-/// bring-up, then services and the display. VRAM contents are lost, as in
-/// recovery (user mappings are not revoked).
+/// bring-up, then services, the display and the requested power saving.
+/// VRAM contents are lost, as in recovery (user mappings are not revoked);
+/// runtime suspend evicted client buffers first.
 ///
 /// # Safety
-/// Parked by [`prepare_suspend`].
+/// Quiesced by [`suspend_gated`]; RECOVERY is held.
 async unsafe fn resume_rebuilt(suspended: &mut Suspended) -> Result<(), boot::Error> {
     let device = amdgpu::pci_device().ok_or(boot::Error::Busy)?;
     let mut owner = OWNER.lock().await;
@@ -991,7 +1091,7 @@ async unsafe fn resume_rebuilt(suspended: &mut Suspended) -> Result<(), boot::Er
     start_services(boot).await;
     relight_after_recovery();
     drop(owner);
-    // Best effort, as in `resume_retained`.
+    // Best effort: the card runs without it.
     // SAFETY: `boot.run()` succeeded above, so the boot published these
     // controls; `start_services` started the GC MMIO clients (CS/TDR),
     // which take a GFXOFF reference; the OWNER lock was dropped just
@@ -1048,7 +1148,7 @@ impl narf_power::system_pm::AsyncSystemPm for SystemPm {
             let reference = SystemPmReference { held: true };
             crate::amdgpu_navi22_runtime_pm::system_prepare().await;
             // SAFETY: register_system_pm's caller accepted the contract.
-            unsafe { suspend_device(false, Some(reference)) }
+            unsafe { suspend_device(None, Some(reference)) }
                 .await
                 .map_err(|_| narf_power::device_pm::DeviceSuspendError::Busy)
         })
@@ -3997,24 +4097,6 @@ pub async unsafe fn power_saving(
     unsafe { apply_optin(optin) }.await
 }
 
-/// Apply the power-saving opt-in (see [`power_saving`]) without parsing
-/// a `amdgpu.rdna2_pg=` value: the fb handoff's single application, which
-/// the runtime-PM mode decision augments with GFXOFF before the first
-/// application (a stopped GFXOFF controller never restarts, so the
-/// arming cannot be a later re-application).
-///
-/// # Safety
-/// As [`power_saving`].
-pub async unsafe fn power_saving_optin(
-    optin: crate::amdgpu_navi22_power_policy::OptIn,
-) -> Result<crate::amdgpu_navi22_power_saving::Applied, boot::Error> {
-    if optin.is_empty() {
-        return Err(boot::Error::Invalid);
-    }
-    // SAFETY: forwarded caller contract.
-    unsafe { apply_optin(optin) }.await
-}
-
 /// The opt-in last requested at boot or through `pp_features`.
 static REQUESTED: narf_lib::sync::IrqSafeSpinLock<crate::amdgpu_navi22_power_policy::OptIn> =
     narf_lib::sync::IrqSafeSpinLock::new(crate::amdgpu_navi22_power_policy::OptIn::NONE);
@@ -4641,18 +4723,19 @@ mod tests {
         if let Some(reason) = s3_fixture_skip_reason() {
             return TestResult::Skip(reason);
         }
-        // A runtime (GFXOFF) park: the S3 resume must refuse it without
+        // A runtime (BACO) park: the S3 resume must refuse it without
         // taking it, so the runtime resume still owns the parked device.
         // The fabricated park holds no interrupts and no owner.
         *SUSPENDED.lock() = Some(Suspended {
             interrupts: alloc::vec::Vec::new(),
-            runtime: true,
+            baco: Some(Baco { armd3: false }),
+            domains: alloc::vec::Vec::new(),
         });
         // SAFETY: the resume must refuse on the flavor check before any
         // teardown/I/O.
         let hook = SystemPm;
         let result = narf_scheduler::block_on_spin(hook.resume_from_suspend());
-        let parked = SUSPENDED.lock().as_ref().is_some_and(|s| s.runtime);
+        let parked = SUSPENDED.lock().as_ref().is_some_and(|s| s.baco.is_some());
         *SUSPENDED.lock() = None;
         if result != Err(DeviceSuspendError::DriverError) {
             return TestResult::Fail("S3 resume accepted a runtime park");
@@ -4677,13 +4760,14 @@ mod tests {
         // the owner check, so a second suspend cannot disturb the park.
         *SUSPENDED.lock() = Some(Suspended {
             interrupts: alloc::vec::Vec::new(),
-            runtime: false,
+            baco: None,
+            domains: alloc::vec::Vec::new(),
         });
         // SAFETY: the prepare must refuse on the already-parked check
         // before any teardown/I/O.
         let hook = SystemPm;
         let result = narf_scheduler::block_on_spin(hook.prepare_suspend());
-        let parked = SUSPENDED.lock().as_ref().is_some_and(|s| !s.runtime);
+        let parked = SUSPENDED.lock().as_ref().is_some_and(|s| s.baco.is_none());
         *SUSPENDED.lock() = None;
         if result != Err(DeviceSuspendError::Busy) {
             return TestResult::Fail("S3 prepare accepted a second suspend while parked");
