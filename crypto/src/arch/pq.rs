@@ -274,28 +274,38 @@ pub(crate) fn install_mldsa() -> Option<bool> {
     use crate::mldsa::poly as p;
     const Q: i32 = 8_380_417;
     let mut seed = 0x6d6c_6473_6100_0001u64;
-    let poly = |seed: &mut u64| -> [i32; 256] {
-        core::array::from_fn(|_| (splitmix(seed) % (2 * Q as u64 - 1)) as i32 - (Q - 1))
+    let poly = |seed: &mut u64, out: &mut [i32; 256]| {
+        for x in out.iter_mut() {
+            *x = (splitmix(seed) % (2 * Q as u64 - 1)) as i32 - (Q - 1);
+        }
+    };
+    // The eight 1 KiB polynomials live on the heap: on the stack they put
+    // this frame over the kernel's 8 KiB frame budget.
+    let mut work = alloc::vec![[0i32; 256]; 8];
+    let [a, b, n, i, m, wn, wi, wm] = &mut work[..] else {
+        return None;
     };
     let mut ok = true;
     for t in 0..6 {
-        let a = match t {
-            0 => [Q - 1; 256],
-            1 => [1 - Q; 256],
-            _ => poly(&mut seed),
-        };
-        let b = poly(&mut seed);
-        let (mut n, mut i, mut m) = (a, a, [0i32; 256]);
+        match t {
+            0 => a.fill(Q - 1),
+            1 => a.fill(1 - Q),
+            _ => poly(&mut seed, a),
+        }
+        poly(&mut seed, b);
+        (*n, *i) = (*a, *a);
+        m.fill(0);
         // SAFETY: as in `dsa_ops::ntt`.
         vector(|| unsafe {
-            dsa::ntt(&mut n);
-            dsa::invntt_tomont(&mut i);
-            dsa::pointwise_montgomery(&mut m, &a, &b);
+            dsa::ntt(n);
+            dsa::invntt_tomont(i);
+            dsa::pointwise_montgomery(m, a, b);
         })?;
-        let (mut wn, mut wi, mut wm) = (a, a, [0i32; 256]);
-        p::ntt_portable(&mut wn);
-        p::invntt_tomont_portable(&mut wi);
-        p::pointwise_montgomery_portable(&mut wm, &a, &b);
+        (*wn, *wi) = (*a, *a);
+        wm.fill(0);
+        p::ntt_portable(wn);
+        p::invntt_tomont_portable(wi);
+        p::pointwise_montgomery_portable(wm, a, b);
         ok &= n == wn && i == wi && m == wm;
     }
     p::set_accel(if ok { Some(&dsa_ops::OPS) } else { None });

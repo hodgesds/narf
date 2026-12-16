@@ -219,6 +219,7 @@ impl Keccak {
     /// [`set_accel`] installed: what the crypto API's generic SHA-3
     /// drivers use, so an accelerated permutation is checked against
     /// independent code.
+    #[cfg(feature = "kernel")]
     pub(crate) fn new_portable(rate: usize, ds: u8) -> Self {
         let mut k = Self::new(rate, ds);
         k.portable = true;
