@@ -4118,8 +4118,10 @@ fn load_ledtrig_fixture(stem: &str) -> Result<alloc::sync::Arc<crate::Module>, T
             "LED trigger module has no ABI placeholder",
         ));
     };
-    sys_init_module_with_params(&image, "")
-        .map_err(|_| TestResult::Fail("LED trigger module failed to load or run init"))
+    sys_init_module_with_params(&image, "").map_err(|e| {
+        narf_console::klog!("  {stem}: load failed: {e:?}");
+        TestResult::Fail("LED trigger module failed to load or run init")
+    })
 }
 
 /// Register a 0..=255 test LED and install trigger `trigger` on it.
