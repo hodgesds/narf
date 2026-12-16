@@ -255,6 +255,33 @@ enum Phase {
     RestoreEarly,
 }
 
+impl Phase {
+    /// The callback's Linux name, for `pm_print_times` /
+    /// `pm_debug_messages` lines.
+    fn label(self) -> &'static str {
+        match self {
+            Phase::Suspend => "suspend",
+            Phase::Resume => "resume",
+            Phase::Freeze => "freeze",
+            Phase::Thaw => "thaw",
+            Phase::Poweroff => "poweroff",
+            Phase::Restore => "restore",
+            Phase::SuspendLate => "suspend_late",
+            Phase::SuspendNoirq => "suspend_noirq",
+            Phase::ResumeNoirq => "resume_noirq",
+            Phase::ResumeEarly => "resume_early",
+            Phase::FreezeLate => "freeze_late",
+            Phase::FreezeNoirq => "freeze_noirq",
+            Phase::ThawNoirq => "thaw_noirq",
+            Phase::ThawEarly => "thaw_early",
+            Phase::PoweroffLate => "poweroff_late",
+            Phase::PoweroffNoirq => "poweroff_noirq",
+            Phase::RestoreNoirq => "restore_noirq",
+            Phase::RestoreEarly => "restore_early",
+        }
+    }
+}
+
 /// The three phases of one transition (`pm_message_t`): the suspend side
 /// (normal, late, noirq) and the resume side (noirq, early, normal).
 #[derive(Clone, Copy, Debug)]
@@ -330,7 +357,23 @@ pub struct DevicePmEntry {
     topo: Topology,
 }
 impl DevicePmEntry {
+    /// One callback, timed when `pm_print_times` is on
+    /// (`dpm_show_time`) and announced when `pm_debug_messages` is.
     fn run(&self, phase: Phase) -> Result<(), DeviceSuspendError> {
+        if crate::pm_debug::debug_messages() {
+            narf_console::write_str(&alloc::format!("PM: {} {} ...\n", phase.label(), self.name));
+        }
+        let start = narf_time::wall::monotonic_ns();
+        let result = self.run_inner(phase);
+        crate::pm_debug::show_device_time(
+            &self.name,
+            phase.label(),
+            narf_time::wall::monotonic_ns().saturating_sub(start),
+        );
+        result
+    }
+
+    fn run_inner(&self, phase: Phase) -> Result<(), DeviceSuspendError> {
         if let Some(ops) = self.ops.as_ref() {
             return match phase {
                 Phase::Suspend => ops.suspend(),
