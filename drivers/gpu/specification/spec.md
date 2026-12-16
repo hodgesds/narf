@@ -16188,11 +16188,21 @@ MMHUB receipt without clearing its backing pages or reprogramming MMHUB.
 Failure or cancellation spends a phase; retry requires the existing verified
 all-engine reset contract and fresh owners, retaining published allocations.
 
-Phoenix SMU uses MP1 window1 C2PMSG66 as **message**, C2PMSG82 as
-**argument/result**, and C2PMSG90 as response. Version discovery reads the
+Phoenix SMU uses MP1 C2PMSG66 as **message**, C2PMSG82 as
+**argument/result**, and C2PMSG90 as response: window 1 on MP1 13.0.4
+(`smu_v13_0_4_init_msg_ctl`), window 0 on 13.0.11 (the generic
+`smu_v13_0_init_msg_ctl`). Version discovery reads the
 driver interface before PMFW, logs an interface mismatch as Linux does,
 and issues no sentinel-echo probe. Cold boot sends EnableGfxImu(0x16,1)
 before media power-up and display/GC startup; reset skips IMU enable.
+Media power-up is `Smu::dpm_set_vcn_enable`/`dpm_set_jpeg_enable`, Linux's
+`smu_dpm_set_vcn_enable`/`smu_dpm_set_jpeg_enable` over
+`amdgpu_vcn_apu_power::PowerGate` (`smu_power_gate`: blocks start gated,
+a message is sent only on a state change and the state follows only an
+accepted message).
+`Smu::set_driver_table`/`driver_table`/`transfer_metrics` carry the APU
+telemetry owner's table messages through this owner (also on Raphael's
+and Strix Point's SMU owners).
 Control exchanges use a cooperative two-second deadline. PSP control waits
 require `(CTRL & 0x8000ffff) == 0x80000000`, including readiness, CREATE and
 DESTROY acknowledgements. Completed bare-metal firmware replies use Linux's

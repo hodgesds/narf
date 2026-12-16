@@ -64,6 +64,7 @@ fn engine(replies: &[Option<(u32, u32)>]) -> Engine<Fake> {
         first: true,
         hung: false,
         versions: None,
+        driver_table: None,
     }
 }
 fn run<T>(future: impl Future<Output = T>) -> T {
@@ -313,4 +314,41 @@ fn smu_raphael_resolves_only_the_audited_layout() -> TestResult {
 kernel_test_in!(
     "drivers/gpu/smu-raphael",
     smu_raphael_resolves_only_the_audited_layout
+);
+
+/// The APU telemetry owner's messages on 13.0.5 (`smu_v13_0_5_ppsmc.h`):
+/// `SetDriverDramAddrHigh` 11 and `Low` 12 with the halves, then
+/// `TransferTableSmu2Dram` 13 with `TABLE_SMU_METRICS` 7; nothing before
+/// `start`, and the address is held only after both halves were accepted.
+fn smu_raphael_driver_table_and_metrics_transfer() -> TestResult {
+    let addr = 0x0000_0012_3456_7000u64;
+    let mut e = engine(&[
+        Some((RESP_OK, DRIVER_IF_VERSION)),
+        Some((RESP_OK, 0x0040_5000)),
+        Some((RESP_OK, 0)),
+        Some((RESP_OK, 0)),
+        Some((RESP_OK, 0)),
+    ]);
+    if run(e.set_driver_table(addr)) != Err(Error::NotStarted) || run(e.start()).is_err() {
+        return TestResult::Fail("start ordering");
+    }
+    let base = e.io.log.len();
+    if run(e.set_driver_table(addr)).is_err()
+        || e.driver_table != Some(addr)
+        || run(e.transfer_metrics()).is_err()
+    {
+        return TestResult::Fail("driver table / transfer refused");
+    }
+    let sent: Vec<(u32, u32)> = e.io.log[base..]
+        .chunks(3)
+        .map(|w| (w[2].1, w[1].1))
+        .collect();
+    if sent != [(11, 0x12), (12, 0x3456_7000), (13, 7)] {
+        return TestResult::Fail("13.0.5 table message ids or arguments");
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "drivers/gpu/smu-raphael",
+    smu_raphael_driver_table_and_metrics_transfer
 );

@@ -75,6 +75,7 @@ fn engine(replies: &[Option<(u32, u32)>]) -> Engine<Fake> {
         mp1_base: MP1_BASE,
         hung: false,
         versions: None,
+        driver_table: None,
     }
 }
 fn run<T>(future: impl Future<Output = T>) -> T {

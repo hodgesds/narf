@@ -42,6 +42,9 @@ const MSG_ALLOW_GFXOFF: u32 = 22; // linux: PPSMC_MSG_AllowGfxOff
 const MSG_DISALLOW_GFXOFF: u32 = 23; // linux: PPSMC_MSG_DisallowGfxOff
 const MSG_GET_DRIVER_IF_VERSION: u32 = 25; // linux: PPSMC_MSG_GetDriverIfVersion
 const MSG_GFX_DEVICE_DRIVER_RESET: u32 = 10; // linux: PPSMC_MSG_GfxDeviceDriverReset
+const MSG_SET_DRIVER_DRAM_ADDR_HIGH: u32 = 11; // linux: PPSMC_MSG_SetDriverDramAddrHigh
+const MSG_SET_DRIVER_DRAM_ADDR_LOW: u32 = 12; // linux: PPSMC_MSG_SetDriverDramAddrLow
+const MSG_TRANSFER_TABLE_SMU2DRAM: u32 = 13; // linux: PPSMC_MSG_TransferTableSmu2Dram
 const MODE2_RESET: u32 = 2; // linux: MODE2_RESET
 
 const RESP_NONE: u32 = 0; // linux: SMU_RESP_NONE
@@ -134,6 +137,8 @@ struct Engine<I: Io> {
     first: bool,
     hung: bool,
     versions: Option<Versions>,
+    /// The metrics buffer address PMFW holds (`smu_set_driver_table_location`).
+    driver_table: Option<u64>,
 }
 impl<I: Io> Engine<I> {
     fn access<T>(&mut self, f: impl FnOnce(&mut I) -> T) -> Result<T, Error> {
@@ -233,6 +238,24 @@ impl<I: Io> Engine<I> {
         }
         self.send(message, argument).await.map(|_| ())
     }
+    /// `smu_v13_0_set_driver_table_location`: the metrics buffer's DRAM address, high half then
+    /// low. Held for this PMFW lifetime once both halves were accepted.
+    async fn set_driver_table(&mut self, addr: u64) -> Result<(), Error> {
+        self.driver_table = None;
+        self.started_with(MSG_SET_DRIVER_DRAM_ADDR_HIGH, (addr >> 32) as u32)
+            .await?;
+        self.started_with(MSG_SET_DRIVER_DRAM_ADDR_LOW, addr as u32)
+            .await?;
+        self.driver_table = Some(addr);
+        Ok(())
+    }
+    async fn transfer_metrics(&mut self) -> Result<(), Error> {
+        self.started_with(
+            MSG_TRANSFER_TABLE_SMU2DRAM,
+            crate::amdgpu_smu_apu_telemetry::APU_METRICS_TABLE,
+        )
+        .await
+    }
 }
 
 /// Raphael's SMU graphics mailbox. Holding it grants the C2PMSG_2/33/34
@@ -256,6 +279,7 @@ impl Smu {
             first: true,
             hung: false,
             versions: None,
+            driver_table: None,
         }))
     }
     /// Prove PMFW runs and read its versions. Until this succeeds no other
@@ -292,6 +316,21 @@ impl Smu {
             MSG_POWER_DOWN_JPEG
         };
         self.0.started(message).await
+    }
+    /// `smu_v13_0_set_driver_table_location`: the metrics buffer's DRAM
+    /// address, high half then low. Held for this PMFW lifetime once both
+    /// halves were accepted.
+    pub async fn set_driver_table(&mut self, addr: u64) -> Result<(), Error> {
+        self.0.set_driver_table(addr).await
+    }
+    /// The driver-table address this PMFW lifetime holds.
+    pub fn driver_table(&self) -> Option<u64> {
+        self.0.driver_table
+    }
+    /// `smu_cmn_update_table(SMU_TABLE_SMU_METRICS)`, PMFW to DRAM:
+    /// `TransferTableSmu2Dram(TABLE_SMU_METRICS)`.
+    pub async fn transfer_metrics(&mut self) -> Result<(), Error> {
+        self.0.transfer_metrics().await
     }
     /// `smu_v13_0_5_mode2_reset`: GfxDeviceDriverReset(MODE2_RESET). PMFW
     /// resets the graphics, SDMA and multimedia engines; nothing they ran

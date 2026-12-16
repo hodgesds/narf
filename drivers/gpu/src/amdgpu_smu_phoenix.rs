@@ -15,6 +15,7 @@ use crate::{
     amdgpu_psp_ring::bank,
     amdgpu_smu::{SmuError, SmuMmio},
     amdgpu_smu_v13 as v13,
+    amdgpu_vcn_apu_power::PowerGate,
 };
 use narf_bus::{BusDeviceCap, MmioRegion};
 use narf_capabilities::{Cap, CapError, CapOp, Write};
@@ -98,6 +99,10 @@ struct Engine<I: SmuMmio> {
     mp1_base: u32,
     hung: bool,
     versions: Option<Versions>,
+    /// The metrics buffer address PMFW holds (`smu_set_driver_table_location`).
+    driver_table: Option<u64>,
+    /// `smu_power_gate`.
+    gate: PowerGate,
 }
 impl<I: SmuMmio> Engine<I> {
     fn access<T>(&mut self, f: impl FnOnce(&mut I) -> T) -> Result<T, Error> {
@@ -186,6 +191,51 @@ impl<I: SmuMmio> Engine<I> {
         }
         self.send_void(message, argument).await
     }
+    /// `smu_v13_0_set_driver_table_location`: the metrics buffer's DRAM address, high half then
+    /// low. Held for this PMFW lifetime once both halves were accepted.
+    async fn set_driver_table(&mut self, addr: u64) -> Result<(), Error> {
+        self.driver_table = None;
+        self.started_with(v13::V13_MSG_SET_DRAM_ADDR_HI, (addr >> 32) as u32)
+            .await?;
+        self.started_with(v13::V13_MSG_SET_DRAM_ADDR_LO, addr as u32)
+            .await?;
+        self.driver_table = Some(addr);
+        Ok(())
+    }
+    async fn transfer_metrics(&mut self) -> Result<(), Error> {
+        self.started_with(
+            v13::V13_MSG_XFER_SMU2DRAM,
+            crate::amdgpu_smu_apu_telemetry::APU_METRICS_TABLE,
+        )
+        .await
+    }
+    async fn dpm_set_vcn_enable(&mut self, enable: bool) -> Result<(), Error> {
+        if !self.gate.vcn_sends(0, enable) {
+            return Ok(());
+        }
+        let message = if enable {
+            v13::V13_MSG_POWER_UP_VCN
+        } else {
+            v13::V13_MSG_POWER_DOWN_VCN
+        };
+        // smu_v13_0_set_vcn_enable: argument `inst << 16`, instance 0.
+        self.started_with(message, 0).await?;
+        self.gate.vcn_done(0, enable);
+        Ok(())
+    }
+    async fn dpm_set_jpeg_enable(&mut self, enable: bool) -> Result<(), Error> {
+        if !self.gate.jpeg_sends(enable) {
+            return Ok(());
+        }
+        let message = if enable {
+            v13::V13_MSG_POWER_UP_JPEG
+        } else {
+            v13::V13_MSG_POWER_DOWN_JPEG
+        };
+        self.started_with(message, 0).await?;
+        self.gate.jpeg_done(enable);
+        Ok(())
+    }
 }
 
 /// Phoenix's SMU graphics mailbox. Holding it grants the C2PMSG_66/82/90
@@ -195,8 +245,8 @@ pub struct Smu(Engine<Mmio>);
 impl Smu {
     /// # Safety
     /// Caller exclusively owns the SMU graphics mailbox (`MP1_C2PMSG_66/82/90`,
-    /// window 1) for this object's lifetime and holds matching PCI authority
-    /// and a permanent register mapping.
+    /// window 1 on 13.0.4, window 0 on 13.0.11) for this object's lifetime
+    /// and holds matching PCI authority and a permanent register mapping.
     pub unsafe fn new(gpu: &AmdGpu, authority: Cap<BusDeviceCap, Write>) -> Result<Self, Error> {
         let mp1_base = resolve(gpu)?;
         Ok(Self(Engine {
@@ -205,6 +255,10 @@ impl Smu {
             mp1_base,
             hung: false,
             versions: None,
+            driver_table: None,
+            // Phoenix's VCN/JPEG 4.0.2 have no engine owner: `is_vcn_enabled`
+            // is false, so `smu_hw_init` powers neither up.
+            gate: PowerGate::new(false),
         }))
     }
     /// Prove PMFW runs and read its versions. Until this succeeds no other
@@ -247,6 +301,36 @@ impl Smu {
         };
         self.0.started(message).await
     }
+    /// `smu_v13_0_set_driver_table_location`: the metrics buffer's DRAM
+    /// address, high half then low. Held for this PMFW lifetime once both
+    /// halves were accepted.
+    pub async fn set_driver_table(&mut self, addr: u64) -> Result<(), Error> {
+        self.0.set_driver_table(addr).await
+    }
+    /// The driver-table address this PMFW lifetime holds.
+    pub fn driver_table(&self) -> Option<u64> {
+        self.0.driver_table
+    }
+    /// `smu_cmn_update_table(SMU_TABLE_SMU_METRICS)`, PMFW to DRAM:
+    /// `TransferTableSmu2Dram(TABLE_SMU_METRICS)`.
+    pub async fn transfer_metrics(&mut self) -> Result<(), Error> {
+        self.0.transfer_metrics().await
+    }
+    /// `smu_dpm_set_vcn_enable` for VCN instance 0
+    /// (`smu_v13_0_set_vcn_enable`, argument `inst << 16`): sent only when it
+    /// changes the PMFW state, and never for a block without an engine owner
+    /// (`is_vcn_enabled`).
+    pub async fn dpm_set_vcn_enable(&mut self, enable: bool) -> Result<(), Error> {
+        self.0.dpm_set_vcn_enable(enable).await
+    }
+    /// `smu_dpm_set_jpeg_enable` (`smu_v13_0_set_jpeg_enable`).
+    pub async fn dpm_set_jpeg_enable(&mut self, enable: bool) -> Result<(), Error> {
+        self.0.dpm_set_jpeg_enable(enable).await
+    }
+    /// `smu_power_gate` of this PMFW lifetime.
+    pub fn power_gate(&self) -> PowerGate {
+        self.0.gate
+    }
     /// `smu_v13_0_4_mode2_reset`: GfxDeviceDriverReset(MODE2_RESET). PMFW
     /// resets the graphics, SDMA and multimedia engines; nothing they ran
     /// survives.
@@ -261,10 +345,13 @@ impl Smu {
     }
 }
 
-/// The MP1 window-1 base, after proving the GPU is Phoenix (not Strix, which
+/// The MP1 mailbox base, after proving the GPU is Phoenix (not Strix, which
 /// shares `Family::Phoenix` but is RDNA3.5 with its own SMU) with MP1
 /// 13.0.4 or 13.0.11 — the two MP1 versions Linux's `soc21.c` covers with
 /// the 13.0.4 driver. `last` is `C2PMSG_90`, the highest mailbox dword.
+/// `smu_v13_0_4_set_ppt_funcs` uses `smu_v13_0_4_init_msg_ctl` (MP1
+/// window 1, `mp_13_0_4_offset.h`) on 13.0.4 only; 13.0.11 takes the
+/// generic `smu_v13_0_init_msg_ctl`, whose C2PMSG_66/82/90 are in window 0.
 fn resolve(gpu: &AmdGpu) -> Result<u32, Error> {
     if !matches!(
         (gpu.chip.vid, gpu.chip.did),
@@ -274,14 +361,9 @@ fn resolve(gpu: &AmdGpu) -> Result<u32, Error> {
     ) {
         return Err(Error::Unsupported);
     }
-    let base = bank(
-        gpu,
-        discovery::HW_ID_MP1,
-        &[(13, 0, 4), (13, 0, 11)],
-        1,
-        0x29a,
-    )
-    .map_err(|_| Error::Unsupported)?;
+    let base = bank(gpu, discovery::HW_ID_MP1, &[(13, 0, 4)], 1, 0x29a)
+        .or_else(|_| bank(gpu, discovery::HW_ID_MP1, &[(13, 0, 11)], 0, 0x29a))
+        .map_err(|_| Error::Unsupported)?;
     u32::try_from(base).map_err(|_| Error::Unsupported)
 }
 

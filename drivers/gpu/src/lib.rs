@@ -829,6 +829,8 @@ mod amdgpu_media_reservation;
 #[cfg(feature = "amdgpu")]
 pub mod amdgpu_rdna2_video_caps;
 #[cfg(feature = "amdgpu")]
+pub mod amdgpu_vcn_apu_power;
+#[cfg(feature = "amdgpu")]
 pub mod amdgpu_vcn_navi31;
 #[cfg(feature = "amdgpu")]
 pub mod amdgpu_vcn_navi48;
