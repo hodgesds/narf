@@ -319,7 +319,7 @@ pub fn register_initcalls() {
     // registration is dynamic (#956), so the stage only orders boot
     // logging; an LED registered before the class exists is picked
     // up by the class's re-reconcile, and vice versa.
-    #[cfg(target_arch = "x86_64")]
+    #[cfg(all(target_arch = "x86_64", not(feature = "thinkpad-led-module-only")))]
     narf_init::register(Stage::Device, "thinkpad-led", || {
         narf_drivers_platform_thinkpad_led::builtin::register();
         InitResult::Ok

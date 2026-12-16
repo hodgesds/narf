@@ -321,6 +321,69 @@ kernel_abi! {
         unsafe { narf_bus::register_module_pci_driver(owner, name, vendor, device, probe) }
     }
 
+    /// Publish the child bus behind an Intel VMD bridge this
+    /// module probed (#3955): enumerate the functions behind the
+    /// bridge, register the MEMBAR resource domain and MSI remap
+    /// domain, and append the children to the device registry so
+    /// their drivers bind (Linux `vmd_probe`'s child-bus
+    /// creation, drivers/pci/controller/vmd.c). Kernel-side
+    /// sequence mirrors the built-in VMD driver; authority is
+    /// the caller's live probe grant for `dev_token`, and only
+    /// the eight Linux `vmd_ids[]` bridges are accepted. On
+    /// success writes the minted generation, the synthetic
+    /// segment and the child count through the out pointers.
+    /// Returns `0`, `-EINVAL` for a null out pointer, `-ENODEV`
+    /// when `dev_token` is not this module's live grant or not a
+    /// VMD bridge, `-EBUSY` when this token already published,
+    /// `-EIO` when bring-up fails (partial steps rolled back).
+    /// Children appended during a `probe_all` walk are attempted
+    /// by that same walk.
+    ///
+    /// # Safety
+    /// Every out pointer must name writable storage of its type
+    /// for the call.
+    requires narf_capabilities::CapKind::BusDevice;
+    fn narf_pci_vmd_child_bus_publish(
+        dev_token: u64,
+        generation_out: *mut u64,
+        segment_out: *mut u32,
+        children_out: *mut u32,
+    ) -> i32 {
+        if generation_out.is_null() || segment_out.is_null() || children_out.is_null() {
+            return -22; // -EINVAL
+        }
+        let owner = crate::symbols::current_execution_id().0;
+        match narf_bus::module_vmd_child_bus_publish(owner, dev_token) {
+            Ok((generation, segment, children)) => {
+                // SAFETY: out pointers validated non-null above.
+                unsafe {
+                    *generation_out = generation;
+                    *segment_out = u32::from(segment);
+                    *children_out = children;
+                }
+                0
+            }
+            Err(errno) => errno,
+        }
+    }
+
+    /// Unpublish the VMD child bus `generation` minted by
+    /// [`narf_pci_vmd_child_bus_publish`]: domains unregistered,
+    /// unbound children removed from the registry. Returns `0`,
+    /// `-ENODEV` for an unknown/stale/cross-owner generation,
+    /// `-EBUSY` while any child is bound. The loader backstop
+    /// drops an unbound bus on unload; a bus with bound children
+    /// stays registered kernel-side rather than stranding them.
+    ///
+    /// # Safety
+    /// No pointers are taken. The call is unsafe because it is
+    /// part of the module ABI surface (see the header).
+    requires narf_capabilities::CapKind::BusDevice;
+    fn narf_pci_vmd_child_bus_unpublish(generation: u64) -> i32 {
+        let owner = crate::symbols::current_execution_id().0;
+        narf_bus::module_vmd_child_bus_unpublish(owner, generation)
+    }
+
     /// Register a loadable PCI driver for one exact class, subclass and
     /// programming interface. The probe receives the same owner-scoped
     /// device context as a vendor/device match.
@@ -1101,6 +1164,72 @@ kernel_abi! {
             return -22;
         }
         crate::kabi_accel::register(crate::symbols::current_execution_id().0, dev, compute_units, callback)
+    }
+
+    /// Bind a display-class PCI function as a GPU-class module device
+    /// (#1027). `caps` declares the surfaces the driver services
+    /// (`kabi_gpu_abi::caps`); the stamped bind generation is written to
+    /// `out_generation` and must be presented to every later GPU export
+    /// and checked on every callback upcall. Registration records bind
+    /// identity only — it is not a modeset, and the probe must not claim
+    /// the display until scanout publish succeeds.
+    ///
+    /// # Safety
+    /// `out_generation` must name writable storage. Callback is valid
+    /// module text with signature
+    /// `extern "C" fn(u64, u64, u32, u64) -> i32` (token, generation, op,
+    /// arg), mapped until the bind retires.
+    requires narf_capabilities::CapKind::BusDevice;
+    fn narf_gpu_register(dev: u64, version: u32, caps: u32, callback: usize, out_generation: *mut u64) -> i32 {
+        if version != crate::kabi_gpu_abi::VERSION || callback == 0 || out_generation.is_null() {
+            return -22;
+        }
+        match crate::kabi_gpu::register(crate::symbols::current_execution_id().0, dev, caps, callback) {
+            Ok(generation) => {
+                // SAFETY: non-null; the module promises writable storage.
+                unsafe { out_generation.write(generation) };
+                0
+            }
+            Err(errno) => errno,
+        }
+    }
+
+    /// Withdraw a GPU bind. A stale `generation` is `-ESTALE` and leaves
+    /// the current bind untouched.
+    ///
+    /// # Safety
+    /// The token/generation pair must be the caller's own bind.
+    requires narf_capabilities::CapKind::BusDevice;
+    fn narf_gpu_unregister(dev: u64, generation: u64) -> i32 {
+        crate::kabi_gpu::unregister(crate::symbols::current_execution_id().0, dev, generation)
+    }
+
+    /// Publish a scanout framebuffer geometry for console/modeset
+    /// handoff (ownership follows framebuffer registration; the boot fb
+    /// is the fallback). `format` is a DRM fourcc (`kabi_gpu_abi::fourcc`).
+    /// With no display host installed this is `-ENODEV` and nothing is
+    /// recorded — never a fake takeover.
+    ///
+    /// # Safety
+    /// The framebuffer memory behind the geometry stays module-owned and
+    /// must remain valid until unpublish/retire.
+    requires narf_capabilities::CapKind::BusDevice;
+    fn narf_gpu_scanout_publish(dev: u64, generation: u64, width: u32, height: u32, stride: u32, format: u32) -> i32 {
+        crate::kabi_gpu::scanout_publish(
+            crate::symbols::current_execution_id().0,
+            dev,
+            generation,
+            crate::kabi_gpu_abi::ScanoutDesc { width, height, stride, format },
+        )
+    }
+
+    /// Withdraw a published scanout; the console falls back to the boot fb.
+    ///
+    /// # Safety
+    /// The token/generation pair must be the caller's own bind.
+    requires narf_capabilities::CapKind::BusDevice;
+    fn narf_gpu_scanout_unpublish(dev: u64, generation: u64) -> i32 {
+        crate::kabi_gpu::scanout_unpublish(crate::symbols::current_execution_id().0, dev, generation)
     }
 
     /// Allocate a coherent DMA buffer the module's CPU code may dereference:
@@ -4038,6 +4167,71 @@ kernel_abi! {
         u8::from(narf_drivers_leds::triggers::audio_mic_muted())
     }
 
+    /// Subscribe to the fixed-hardware power/sleep button events
+    /// (Linux `acpi_install_fixed_event_handler` for
+    /// `ACPI_EVENT_POWER_BUTTON` / `ACPI_EVENT_SLEEP_BUTTON`,
+    /// ACPI 6.5 §4.8.3.1 PWRBTN_STS/SLPBTN_STS). `mask` is
+    /// `1 << event` bits; only the two button events are
+    /// subscribable — timer/global/RTC have kernel owners and are
+    /// `-EINVAL`, never silently widened. `handler` is
+    /// `extern "C" fn(cookie: u64, event: u32)`, called through
+    /// the module call gate from the SCI drain task (never IRQ)
+    /// for each drained button bit. On success the minted
+    /// generation is written through `generation_out`; the
+    /// (owner, generation) pair is the subscription identity and
+    /// generations are never reused across loads. Returns `0`,
+    /// `-EINVAL` for an empty/out-of-scope mask, a null handler
+    /// or a null `generation_out`, `-ENOSPC` when the registry
+    /// is full. The loader backstop drops the subscription on
+    /// unload, so a press after unload cannot call into the
+    /// module.
+    ///
+    /// # Safety
+    /// `handler` must stay mapped while subscribed — unload
+    /// removes it before unmapping the text. `generation_out`
+    /// must name writable storage for the call.
+    requires narf_capabilities::CapKind::PlatformDriver;
+    fn narf_acpi_fixed_event_subscribe(
+        mask: u32,
+        handler: usize,
+        cookie: u64,
+        generation_out: *mut u64,
+    ) -> i32 {
+        if generation_out.is_null() {
+            return -22;
+        }
+        let owner = crate::kabi_platform::calling_owner();
+        // SAFETY: `generation_out` is validated inside the helper
+        // (null → -EINVAL) before any dereference; the contract
+        // above is the caller's.
+        unsafe {
+            crate::kabi_platform::subscribe_module_fixed_events(
+                owner,
+                mask,
+                handler,
+                cookie,
+                generation_out,
+            )
+        }
+    }
+
+    /// Drop the fixed-event subscription `generation` minted by
+    /// [`narf_acpi_fixed_event_subscribe`]. Returns `0`, or
+    /// `-ENODEV` when this module holds no such generation
+    /// (already dropped, another module's, or a previous load's
+    /// stale generation).
+    ///
+    /// # Safety
+    /// No pointers are taken. The call is unsafe because it is
+    /// part of the module ABI surface (see the header): it
+    /// mutates module-owned registration state on the caller's
+    /// behalf.
+    requires narf_capabilities::CapKind::PlatformDriver;
+    fn narf_acpi_fixed_event_unsubscribe(generation: u64) -> i32 {
+        let owner = crate::kabi_platform::calling_owner();
+        crate::kabi_platform::unsubscribe_module_fixed_events(owner, generation)
+    }
+
     // ── CPUFreq driver family (tracker #2932, phase 1) ─────────────
     //
     // cpufreq-driver registration + the MSR/CPUID accessors a driver
@@ -5203,6 +5397,37 @@ fn smoke_kabi_irq_exports_require_cap() -> TestResult {
     TestResult::Pass
 }
 kernel_test_in!("modules/kabi", smoke_kabi_irq_exports_require_cap);
+
+/// GPU-class exports (#1027) are BusDevice-cap-gated at link time like
+/// the accel family: a module that does not declare the cap never
+/// receives the bind/scanout function addresses.
+fn smoke_kabi_gpu_exports_require_cap() -> TestResult {
+    register_all();
+    let denied = crate::manifest::Manifest::default();
+    let mut allowed = crate::manifest::Manifest::default();
+    allowed.required_caps.push(crate::manifest::RequiredCap {
+        kind: narf_capabilities::CapKind::BusDevice,
+        right: <narf_capabilities::Write as narf_capabilities::Rights>::BITS,
+    });
+    for name in [
+        "narf_gpu_register",
+        "narf_gpu_unregister",
+        "narf_gpu_scanout_publish",
+        "narf_gpu_scanout_unpublish",
+    ] {
+        match crate::symbols::resolve(name, None, &denied) {
+            Err(crate::symbols::ResolveError::CapMissing(
+                narf_capabilities::CapKind::BusDevice,
+            )) => {}
+            _ => return TestResult::Fail("GPU export resolved without BusDevice cap declaration"),
+        }
+        if crate::symbols::resolve(name, None, &allowed).is_err() {
+            return TestResult::Fail("GPU export stayed hidden with BusDevice cap declaration");
+        }
+    }
+    TestResult::Pass
+}
+kernel_test_in!("modules/kabi", smoke_kabi_gpu_exports_require_cap);
 
 fn smoke_kabi_netif_exports_require_cap() -> TestResult {
     register_all();

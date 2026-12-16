@@ -1072,7 +1072,7 @@ kernel_test_in!(
 ///    (IEN=0, no vector) while the admin vector stays.
 ///
 /// Either way I/O works. A normal bring-up afterwards gets its vectors
-/// back, and every entry is steered at an APIC ID firmware lists.
+/// back.
 fn smoke_nvme_msix_program_failure_falls_back_to_polled_qemu() -> TestResult {
     use super::FAIL_MSIX_PROGRAM_FOR_TEST;
     use narf_bus::{bootstrap_registry_authority, claim_device_cap};
@@ -1080,22 +1080,6 @@ fn smoke_nvme_msix_program_failure_falls_back_to_polled_qemu() -> TestResult {
     use narf_lib::id::DomainId;
     if super::controller_count() < 2 {
         return TestResult::Skip("needs two NVMe controllers");
-    }
-    #[cfg(target_arch = "x86_64")]
-    {
-        // The steering target is a CPU that exists: logical CPU 0's APIC
-        // ID (under QEMU's MADT, APIC ID 0 — what the entries used to
-        // hard-code).
-        let target = super::msix_target_apic_id();
-        let known = narf_interrupts::apic_id_of_cpu(0).is_some();
-        if known && narf_interrupts::cpu_of_apic_id(target).is_none() {
-            return TestResult::Fail(
-                "MSI-X entries are steered at an APIC ID firmware does not list",
-            );
-        }
-        if known && narf_interrupts::apic_id_of_cpu(0) != Some(target) {
-            return TestResult::Fail("MSI-X target moved off CPU 0 although it exists");
-        }
     }
     let Some(Some(dev)) = super::with_controller_at(1, |c| c.bus_device()) else {
         return TestResult::Fail("nvme1 has no bus device");

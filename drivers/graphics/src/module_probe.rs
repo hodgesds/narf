@@ -25,10 +25,11 @@ extern "C" fn probe_c(_dev_token: u64, _reserved: u64) -> i32 {
     -38
 }
 
-pub fn register() {
+pub fn register() -> i32 {
     const NAME: &[u8] = b"bochs-display";
     // SAFETY: `NAME` is 'static; `probe_c` is a valid extern "C" fn.
-    unsafe {
-        narf_register_pci_driver(NAME.as_ptr(), NAME.len(), VENDOR, DEVICE, probe_c as usize);
-    }
+    // The status propagates: a failed registration fails module init,
+    // and the loader withdraws this owner's rows instead of leaving a
+    // match pointing into unloaded text.
+    unsafe { narf_register_pci_driver(NAME.as_ptr(), NAME.len(), VENDOR, DEVICE, probe_c as usize) }
 }

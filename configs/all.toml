@@ -33,3 +33,7 @@ sdhci = "y"
 smartpqi = "y"
 vmd = "y"
 nvme = "y"
+
+[drivers.platform]
+system76_kbd = "y"
+thinkpad_led = "y"

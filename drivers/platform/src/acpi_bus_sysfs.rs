@@ -79,10 +79,24 @@ pub fn init() -> narf_init::InitResult {
     if devices.is_empty() {
         return narf_init::InitResult::NotPresent;
     }
+    publish_pci_root_nodes(&devices);
     publish_acpi_devices(devices.iter().map(sysfs_device).collect());
     set_acpi_power_state_hook(power_state);
     install_pci_function_hook(bind_pci_function);
     narf_init::InitResult::Ok
+}
+
+/// `pci_acpi_scan_root`'s node for every present PCI root: `acpi_get_node`
+/// (its `_PXM`, or its nearest ancestor's, through SRAT), `NUMA_NO_NODE`
+/// when the proximity domain names no node (`!node_online(node)`).
+fn publish_pci_root_nodes(devices: &[AcpiDevice]) {
+    for dev in devices.iter().filter(|d| d.present()) {
+        let Some((segment, bus)) = dev.pci_root else {
+            continue;
+        };
+        let node = dev.pxm.and_then(narf_acpi::node_for_pxm);
+        narf_bus::numa::set_pci_root_node(segment, bus, node);
+    }
 }
 
 /// `pci_is_bridge`: a type-1 header.

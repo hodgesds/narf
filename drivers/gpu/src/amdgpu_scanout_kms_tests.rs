@@ -522,7 +522,7 @@ fn kms_prepare_failure_preserves_state_events_and_unrelated_bos() -> TestResult 
     ));
     if result != Some(Err(FsError::OutOfMemory))
         || f.mode.lock().crtcs[0].primary_fb != Some(fa)
-        || events.lock().next_event_deadline_ns(u64::MAX).is_some()
+        || !events.lock().is_empty()
         || target.pinned()
         || !target.system()
         || !unrelated.system()
@@ -919,7 +919,7 @@ fn kms_prepare_invalid_requests_do_not_migrate_or_reclaim() -> TestResult {
         if idle.system()
             || !target.system()
             || f.mode.lock().crtcs[0].primary_fb != Some(fa)
-            || events.lock().next_event_deadline_ns(u64::MAX).is_some()
+            || !events.lock().is_empty()
         {
             return TestResult::Fail("invalid legacy request moved a BO or changed KMS state");
         }

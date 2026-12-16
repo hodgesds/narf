@@ -1162,13 +1162,13 @@ impl Rtl8127Nic {
         for _ in 0..count {
             vectors.push(narf_interrupts::vector::alloc().map_err(|_| NicError::MsixSetup)?);
         }
-        // SAFETY: x2APIC is online by Stage-4 boot.
-        let target_apic = unsafe { narf_interrupts::current_cpu_target_id() };
+        // `pci_alloc_irq_vectors` with no affinity (`rtl_alloc_irq`,
+        // r8169_main.c): the interrupt core places every vector.
         for (i, v) in vectors.iter().enumerate() {
             // SAFETY: caller-authority; entry i < count ≤ table
             // size, allocated above; the table is not enabled
             // yet, so a failure here leaves it inert.
-            unsafe { table.program_vector(i as u16, target_apic, *v) }
+            unsafe { table.activate_vector(i as u16, *v, None) }
                 .map_err(|_| NicError::MsixSetup)?;
         }
         // SAFETY: same.
@@ -2653,16 +2653,17 @@ impl narf_net::Interface for Rtl8127NicIface {
         self.nic.rss_config.clone()
     }
     fn queue_affinity(&self, q: u16) -> narf_net::rss::QueueAffinity {
-        // Intended pump placement: queue q on core q, on its
-        // MSI-X vector when one was programmed for it. Spawns
-        // are currently unpinned and the pumps are polled, so
-        // this is advisory until IRQ-driven pumps land. The
-        // default (boot CPU, no vector) covers the single-queue
-        // case and the no-controller-yet case.
-        narf_net::rss::QueueAffinity {
-            core: q as u32,
-            irq: self.nic.irq_vectors.get(q as usize).copied(),
-        }
+        // Intended pump placement: queue q on the CPU its MSI-X
+        // vector is delivered to when one was activated for it,
+        // else on core q. Spawns are currently unpinned and the
+        // pumps are polled, so this is advisory until IRQ-driven
+        // pumps land. The default (boot CPU, no vector) covers the
+        // single-queue case and the no-controller-yet case.
+        let irq = self.nic.irq_vectors.get(q as usize).copied();
+        let core = irq
+            .and_then(narf_interrupts::affinity::irq_effective_cpu)
+            .map_or(q as u32, |cpu| cpu as u32);
+        narf_net::rss::QueueAffinity { core, irq }
     }
     fn offloads(&self) -> narf_net::OffloadCapabilities {
         // The TSO byte cap is the TX slot buffer: a TSO packet is

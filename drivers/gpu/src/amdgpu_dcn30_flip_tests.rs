@@ -134,6 +134,87 @@ kernel_test_in!(
     dcn30_flip_programs_vsync_flip_with_low_address_last
 );
 
+/// An async commit's flip (amdgpu_dm's flip_immediate):
+/// hubp3_program_surface_flip_and_addr's immediate SURFACE_FLIP_TYPE with
+/// the fast update's SURFACE_GSL_ENABLE, VMID left alone, the low address
+/// still last; the next VSYNC flip puts both back. A VSYNC flip on a HUBP
+/// with GSL already off never writes FLIP_CONTROL2.
+fn dcn30_flip_immediate_programs_flip_type_and_gsl() -> TestResult {
+    let mut e = engine(1);
+    let base = HUBP_STRIDE;
+    e.io.values[(base + VMID_SETTINGS_0) as usize] = 0x5;
+    if e.program_flip(0x0001_0000_0000).is_err()
+        || e.io.writes.iter().any(|&(r, _)| r == base + FLIP_CONTROL2)
+    {
+        return TestResult::Fail("VSYNC flip touched FLIP_CONTROL2");
+    }
+    e.io.values[(base + VMID_SETTINGS_0) as usize] = 0x5;
+    e.io.writes.clear();
+    // `Flip::program_immediate`'s engine call.
+    if e.program_flip_as(0x0001_2345_6700, true).is_err() {
+        return TestResult::Fail("immediate flip refused");
+    }
+    let writes = &e.io.writes;
+    let at = |reg: u64| writes.iter().position(|&(r, _)| r == reg);
+    let (Some(gsl), Some(kind), Some(low)) = (
+        at(base + FLIP_CONTROL2),
+        at(base + FLIP_CONTROL),
+        at(base + PRIMARY_SURFACE_ADDRESS),
+    ) else {
+        return TestResult::Fail("immediate flip registers not written");
+    };
+    if !(gsl < kind && kind < low) || low != writes.len() - 1 {
+        return TestResult::Fail("immediate flip out of order");
+    }
+    if at(base + VMID_SETTINGS_0).is_some() {
+        return TestResult::Fail("immediate flip programmed VMID");
+    }
+    let v = &e.io.values;
+    if v[(base + FLIP_CONTROL) as usize] & FLIP_TYPE == 0
+        || v[(base + FLIP_CONTROL2) as usize] & SURFACE_GSL_ENABLE == 0
+        || v[(base + VMID_SETTINGS_0) as usize] != 0x5
+        || v[(base + PRIMARY_SURFACE_ADDRESS) as usize] != 0x2345_6700
+    {
+        return TestResult::Fail("immediate flip fields");
+    }
+    // Latched the same way as a VSYNC flip.
+    e.io.values[(base + FLIP_CONTROL) as usize] &= !FLIP_PENDING;
+    e.io.values[(base + EARLIEST_INUSE) as usize] = 0x2345_6700;
+    e.io.values[(base + EARLIEST_INUSE_HIGH) as usize] = 0x1;
+    if e.pending() != Ok(false) {
+        return TestResult::Fail("latched immediate flip still pending");
+    }
+    if e.program_flip(0x0001_0000_0000).is_err() {
+        return TestResult::Fail("VSYNC flip after an immediate one");
+    }
+    let v = &e.io.values;
+    if v[(base + FLIP_CONTROL) as usize] & FLIP_TYPE != 0
+        || v[(base + FLIP_CONTROL2) as usize] & SURFACE_GSL_ENABLE != 0
+        || v[(base + VMID_SETTINGS_0) as usize] != 0
+    {
+        return TestResult::Fail("VSYNC flip kept immediate state");
+    }
+    // An ODM pair's slices flip immediately together under the OTG lock.
+    let mut odm = engine(0);
+    odm.odm = Some(5);
+    if odm.program_flip_as(0x0081_821a_4000, true).is_err() {
+        return TestResult::Fail("ODM immediate flip refused");
+    }
+    for pipe in [0, 5] {
+        let base = pipe * HUBP_STRIDE;
+        if odm.io.values[(base + FLIP_CONTROL) as usize] & FLIP_TYPE == 0
+            || odm.io.values[(base + FLIP_CONTROL2) as usize] & SURFACE_GSL_ENABLE == 0
+        {
+            return TestResult::Fail("ODM slice not immediate");
+        }
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "drivers/gpu/amdgpu/navi22",
+    dcn30_flip_immediate_programs_flip_type_and_gsl
+);
+
 fn dcn30_flip_completes_only_when_earliest_inuse_names_new_surface() -> TestResult {
     let mut e = engine(0);
     e.io.values[EARLIEST_INUSE as usize] = 0x1000;

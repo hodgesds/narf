@@ -281,10 +281,10 @@ pub struct IoQueue {
     /// [`SLOW_PICKUP_NS`] after the handler ran, and the slowest pickup.
     slow_pickups: AtomicU64,
     pickup_max_ns: AtomicU64,
-    /// Where the queue's interrupt is routed: MSI-X table entry and the
-    /// APIC ID the entry targets (`u32::MAX` = not an MSI-X queue).
+    /// The MSI-X table entry the queue's interrupt comes from (`u32::MAX`
+    /// = not an MSI-X queue). The CPU it is delivered to is the interrupt
+    /// core's choice, read live ([`Self::stats`]).
     msix_entry: AtomicU32,
-    target_apic: AtomicU32,
     /// Completions whose command id matched no in-flight command.
     strays: AtomicU64,
     /// ISR registration: the leaked `Arc` the cookie points at.
@@ -299,9 +299,12 @@ pub struct QueueStats {
     pub qid: u16,
     pub depth: u16,
     pub vector: Option<u8>,
-    /// MSI-X table entry and target APIC ID (`None` on a polled queue).
+    /// MSI-X table entry (`None` on a polled queue).
     pub msix_entry: Option<u16>,
-    pub target_apic: Option<u32>,
+    /// The logical CPU the vector is delivered to now
+    /// (`irq_data_get_effective_affinity_mask`; `None` on a polled queue
+    /// or a managed vector shut down with its CPUs).
+    pub cpu: Option<usize>,
     pub posted: u64,
     pub in_flight: usize,
     pub isr_runs: u64,
@@ -395,7 +398,6 @@ impl IoQueue {
             slow_pickups: AtomicU64::new(0),
             pickup_max_ns: AtomicU64::new(0),
             msix_entry: AtomicU32::new(u32::MAX),
-            target_apic: AtomicU32::new(u32::MAX),
             strays: AtomicU64::new(0),
             isr_cookie: AtomicU64::new(0),
             timer: Box::new(QueueTimer {
@@ -424,24 +426,23 @@ impl IoQueue {
         narf_interrupts::install_handler_named(v, ISR_NAME, cookie, isr);
     }
 
-    /// Record where this queue's interrupt is routed (MSI-X table entry
-    /// `entry`, targeting APIC ID `apic`), for the boot log and the
-    /// `/proc` counters.
-    pub fn set_irq_route(&self, entry: u16, apic: u32) {
+    /// Record the MSI-X table entry `entry` this queue's interrupt comes
+    /// from, for the boot log and the `/proc` counters.
+    pub fn set_irq_route(&self, entry: u16) {
         self.msix_entry.store(entry as u32, Ordering::Relaxed);
-        self.target_apic.store(apic, Ordering::Relaxed);
     }
 
     /// The queue's completion-path counters.
     pub fn stats(&self) -> QueueStats {
         let entry = self.msix_entry.load(Ordering::Relaxed);
-        let apic = self.target_apic.load(Ordering::Relaxed);
         QueueStats {
             qid: self.qid,
             depth: self.depth,
             vector: self.vector,
             msix_entry: (entry != u32::MAX).then_some(entry as u16),
-            target_apic: (apic != u32::MAX).then_some(apic),
+            cpu: self
+                .vector
+                .and_then(narf_interrupts::affinity::irq_effective_cpu),
             posted: self.posted.load(Ordering::Relaxed),
             in_flight: self.in_flight(),
             isr_runs: self.isr_runs.load(Ordering::Relaxed),

@@ -208,6 +208,10 @@ pub struct AcpiDevice {
     /// bus-number range first; NARF uses `_BBN`, as its PCI ACPI companion
     /// matching does.
     pub pci_root: Option<(u16, u8)>,
+    /// `acpi_get_pxm(handle)` of a PCI root: the `_PXM` of the root or of
+    /// its nearest ancestor that has one (`pci_acpi_scan_root` →
+    /// `acpi_get_node`).
+    pub pxm: Option<u32>,
 }
 
 impl AcpiDevice {
@@ -234,6 +238,7 @@ impl AcpiDevice {
             power_resources: Default::default(),
             wakeup_resources: None,
             pci_root: None,
+            pxm: None,
         }
     }
 
@@ -863,8 +868,24 @@ impl<'a> Scanner<'a> {
                     bbn.value().copied().unwrap_or(0) as u8,
                 )),
             };
+            dev.pxm = self.get_pxm(handle);
         }
         self.add(dev)
+    }
+
+    /// `acpi_get_pxm(handle)`: the `_PXM` of `handle` or of its nearest
+    /// ancestor that has one, up to the root.
+    fn get_pxm(&self, handle: &str) -> Option<u32> {
+        let mut path = handle;
+        loop {
+            if let Evaluated::Value(pxm) = self.ns.integer(path, "_PXM") {
+                return u32::try_from(pxm).ok();
+            }
+            if path == ROOT {
+                return None;
+            }
+            path = parent_of(path);
+        }
     }
 
     /// `acpi_bus_check_add`: whether the walk descends below `entry`.

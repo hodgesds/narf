@@ -178,9 +178,9 @@ jobs:
           components: rust-src llvm-tools-preview
       # ── Ship the .ko set in the EFI initramfs (issue #3126; Refs #1045) ──
       # The x86_64 release image uses `configs/release.toml`.
-      # The preset and composition select 13 modules. Module-only features
+      # The preset and composition select 14 modules. Module-only features
       # give the loaded Realtek, ixgbe (82599/X540), Intel Wi-Fi and Intel
-      # PCIe Bluetooth drivers ownership of their device matches. The twelve
+      # PCIe Bluetooth drivers ownership of their device matches. The eleven
       # explicit module crates also have standalone package builds. The image
       # ABI-stamps all 25 initramfs copies and adds them to modules_load=.
       # CH341, CP210x and PL2303 ship as standalone opt-in modules for both
@@ -202,7 +202,6 @@ jobs:
             drivers/wireless/rtl \
             drivers/usb/ftdi \
             drivers/usb/storage \
-            drivers/platform/thinkpad_led \
             drivers/leds/audio_micmute; do
             module_args+=(--module-crate "$crate")
           done
@@ -218,13 +217,13 @@ jobs:
             target/narf-x86_64.efi
             target/narf-x86_64.efi.sha256
       # ── Loadable .ko modules (issue #3126; Refs #1045) ──────────
-      # The 13 config/composition modules come from the efi-image build
+      # The 14 config/composition modules come from the efi-image build
       # above so packages receive the ABI-stamped copies.
-      # This step builds the twelve explicit EFI modules and three
+      # This step builds the eleven explicit EFI modules and three
       # package-only USB serial modules. It uses the same standalone
       # build-module invocation as CI.
       # The union step copies the 13 EFI-built modules alongside
-      # these fifteen standalone builds for `release-modules-x86_64`.
+      # these fourteen standalone builds for `release-modules-x86_64`.
       - name: Build .ko modules (x86_64)
         run: |
           set -euo pipefail
@@ -242,7 +241,6 @@ jobs:
             narf-drivers-usb-ftdi \
             narf-drivers-usb-pl2303 \
             narf-drivers-usb-storage \
-            narf-drivers-platform-thinkpad-led \
             narf-drivers-leds-audio-micmute; do
             echo "=== build-module $pkg (x86_64) ==="
             cargo narf build build-module --arch=x86_64 \
@@ -251,12 +249,12 @@ jobs:
           mkdir -p target/modules-x86_64
           cp target/x86_64-unknown-none/release/*.ko target/modules-x86_64/
       # ── Union the config-driven .ko files into the release set ──
-      # The ten preset modules and three composition modules
+      # The eleven preset modules and three composition modules
       # are ABI-stamped by the efi-image invocation above. The
       # composition key is a content hash (`composition_key` in
       # build/cargo-narf/src/dev/composition.rs: blake3 over the plan,
       # first 16 hex chars), so glob for it — never hardcode it. The
-      # composition dir holds all 25 EFI modules. Copy the 13 preset
+      # composition dir holds all 25 EFI modules. Copy the 14 preset
       # and composition stems, then check the union against the 28
       # expected files.
       - name: Union config-driven .ko files (x86_64)
@@ -394,6 +392,7 @@ jobs:
             narf-drivers-usb-pl2303 \
             narf-drivers-usb-storage \
             narf-drivers-platform-thinkpad-led \
+            narf-drivers-platform-system76-kbd \
             narf-drivers-leds-audio-micmute; do
             echo "=== build-module $pkg (aarch64) ==="
             cargo narf build build-module --arch=aarch64 \

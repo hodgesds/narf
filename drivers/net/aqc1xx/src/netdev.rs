@@ -37,7 +37,9 @@ use narf_net::txq::{TxQueue, TxQueueGeometry, TxRefusal};
 use narf_net::{Frame, TxMeta, RX_RING_N, TX_RING_N};
 
 // The kernel services, through the OS facade (`crate::os`).
-use crate::os::{narf_driver_runtime, narf_io, narf_ipc, narf_lib, narf_net, narf_scheduler};
+use crate::os::{
+    narf_driver_runtime, narf_interrupts, narf_io, narf_ipc, narf_lib, narf_net, narf_scheduler,
+};
 
 use crate::hw::{
     netif_f, AqResult, AqStats, NicError, AQ_CFG_RX_FRAME_MAX, AQ_CFG_SKB_FRAGS_MAX,
@@ -1570,21 +1572,23 @@ impl AqNetIf {
         Some(narf_net::rss::RssConfig { key, indirection })
     }
 
-    /// Queue `q`'s vector: its CPU (`aq_ring_param.cpu`) and, with
-    /// interrupts, its MSI-X / MSI vector.
+    /// Queue `q`'s vector: with interrupts, its MSI-X / MSI vector and
+    /// the CPU the interrupt core delivers it to; polled, its CPU
+    /// (`aq_ring_param.cpu`).
     fn affinity(&self, q: u16) -> narf_net::rss::QueueAffinity {
         let g = self.nic.lock();
         let aq_vecs = g.aq_vecs().max(1);
         let v = u32::from(q) % aq_vecs;
-        let core = g
-            .aq_vec
-            .get(v as usize)
-            .map_or(0, |vec| vec.aq_ring_param.cpu);
         let irq = if g.hw.cfg.is_polling {
             None
         } else {
             self.nic.pdev.as_ref().and_then(|p| p.pci_irq_vector(v))
         };
+        let core = irq
+            .and_then(narf_interrupts::affinity::irq_effective_cpu)
+            .map(|cpu| cpu as u32)
+            .or_else(|| g.aq_vec.get(v as usize).map(|vec| vec.aq_ring_param.cpu))
+            .unwrap_or(0);
         narf_net::rss::QueueAffinity { core, irq }
     }
 

@@ -349,26 +349,53 @@ pub(super) fn spawn_pumps(
     // The external ABI remains one SPSC endpoint. Queue workers serialize just
     // try_send; packet copying, completion reclaim and IRQ handling stay per-queue.
     let delivery = Arc::new(IrqSafeSpinLock::new(rx));
+    // The vectors are the PF's for its lifetime (recovery resets the same
+    // `Interrupts`).
+    let (admin, queue_vectors) = match device.lease() {
+        Some((hw, _)) => (
+            Some(hw.irq().admin_vector()),
+            (0..device.queues)
+                .map(|q| hw.irq().queue_vector(q))
+                .collect(),
+        ),
+        None => (None, alloc::vec::Vec::new()),
+    };
     for queue in 0..device.queues {
         let d = device.clone();
         let rx = delivery.clone();
-        let mut spec = narf_scheduler::TaskSpec::kernel_any();
-        spec.affinity.preferred = Some(narf_scheduler::CpuId(rss::queue_cpu(queue)));
-        narf_scheduler::spawn_with_spec(
-            async move {
-                queue_pump(d, queue, rx).await;
-            },
-            spec,
-        );
+        let pump = async move {
+            queue_pump(d, queue, rx).await;
+        };
+        // NAPI polls on the CPU that took the queue's interrupt
+        // (`i40e_msix_clean_rings` → `napi_schedule_irqoff`), following it
+        // when it moves (`i40e_irq_affinity_notify`).
+        match queue_vectors.get(queue) {
+            Some(&vector) => {
+                narf_interrupts::irq_thread::spawn_irq_thread(vector, pump);
+            }
+            None => {
+                narf_scheduler::spawn_with_spec(pump, narf_scheduler::TaskSpec::kernel_any());
+            }
+        }
     }
     let d = device.clone();
     narf_scheduler::spawn(async move {
         tx_pump(d, tx).await;
     });
     let d = device.clone();
-    narf_scheduler::spawn(async move {
+    let pump = async move {
         admin_pump(d).await;
-    });
+    };
+    // `i40e_intr` queues the service task on the per-CPU `i40e_wq`, so the
+    // admin queue is cleaned on the CPU the misc vector is delivered to.
+    match admin {
+        Some(vector) => {
+            narf_interrupts::irq_thread::spawn_irq_thread(vector, pump);
+        }
+        None => {
+            narf_scheduler::spawn(pump);
+        }
+    }
     narf_scheduler::spawn(async move {
         recovery_pump(device).await;
     });

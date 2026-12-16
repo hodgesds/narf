@@ -1040,21 +1040,21 @@ impl Navi31Submitter {
     }
     /// Linux `amdgpu_gfx_profile_ring_begin_use` on the GFX ring: the
     /// first submission of a busy period sends
-    /// `SetWorkloadMask(FULLSCREEN_3D_MASK)` and spawns the idle watch;
+    /// `SetWorkloadMask(GFX_ACTIVE_MASK)` and spawns the idle watch;
     /// later submissions only bump the generation. A failed send rolls
     /// the period back so the next submission retries; the submission
     /// itself is never failed by a hint. Runs before queueing, holding
     /// no lock, so the mailbox transaction can never stall the submit
     /// path's owners. Navi31 only (see the `workload` field).
     async fn begin_gfx_workload(&self) {
-        use crate::amdgpu_workload_profile::{BeginUse, FULLSCREEN_3D_MASK};
+        use crate::amdgpu_workload_profile::{BeginUse, GFX_ACTIVE_MASK};
         if self.die != Gfx11Die::Navi31 {
             return;
         }
         if self.workload.lock().begin_use(narf_time::monotonic_ns()) != BeginUse::SendAndWatch {
             return;
         }
-        match send_workload_mask(FULLSCREEN_3D_MASK).await {
+        match send_workload_mask(GFX_ACTIVE_MASK).await {
             Ok(()) => {
                 narf_scheduler::spawn(workload_idle_watch(self.epoch));
             }
@@ -1583,7 +1583,7 @@ async fn send_workload_mask(mask: u32) -> Result<(), crate::amdgpu_smu_navi31::E
 /// held across an await, so the watch future stays `'static`.
 async fn workload_idle_watch(epoch: u64) {
     use crate::amdgpu_workload_profile::{
-        ClearOutcome, ClearStep, CLEAR_MASK, FULLSCREEN_3D_MASK, IDLE_TIMEOUT_NS,
+        ClearOutcome, ClearStep, GFX_ACTIVE_MASK, GFX_IDLE_MASK, IDLE_TIMEOUT_NS,
     };
     let mut delay_ns = IDLE_TIMEOUT_NS;
     loop {
@@ -1606,7 +1606,7 @@ async fn workload_idle_watch(epoch: u64) {
             ClearStep::Send(generation) => generation,
         };
         drop(submitter);
-        match send_workload_mask(CLEAR_MASK).await {
+        match send_workload_mask(GFX_IDLE_MASK).await {
             Ok(()) => {
                 let Some(submitter) = current().filter(|s| s.epoch == epoch) else {
                     return;
@@ -1618,7 +1618,7 @@ async fn workload_idle_watch(epoch: u64) {
                         drop(submitter);
                         // A submission raced the clear: re-set the mask,
                         // then keep watching for the next idle second.
-                        if send_workload_mask(FULLSCREEN_3D_MASK).await.is_err() {
+                        if send_workload_mask(GFX_ACTIVE_MASK).await.is_err() {
                             // PMFW kept the clear but never got the mask
                             // back; roll the period back so the next
                             // submission re-sends it, and stop watching.

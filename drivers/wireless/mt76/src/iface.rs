@@ -1871,13 +1871,23 @@ pub(crate) fn register_scan_iface_profile(
     narf_wireless::registry::register(iface.clone());
     narf_net::iface::install_rx_drain(drain_network);
     let worker = iface.clone();
-    narf_scheduler::spawn(async move {
+    let service = async move {
         // Removal withdraws ACTIVE; a removed generation's worker never
         // touches a reprobed radio.
         while is_active(&worker) {
             worker.service_pass().await;
         }
-    });
+    };
+    // The worker is `mt792x_irq_tasklet`, which runs on the CPU that took
+    // the interrupt: it follows the bound vector's placement.
+    match crate::mt7921::irq::LINE.vector() {
+        Some(vector) => {
+            narf_interrupts::irq_thread::spawn_irq_thread(vector, service);
+        }
+        None => {
+            narf_scheduler::spawn(service);
+        }
+    }
     let (spec, deferral) = data_task_specs();
     let handoff = Arc::new(narf_net::napi::SoftirqHandoff::new());
     let deferral_task = deferral.is_some();
@@ -1902,8 +1912,8 @@ pub(crate) fn register_scan_iface_profile(
 
 /// The station data queue's poll (Linux `napi[MT_RXQ_MAIN]`, with the TX it
 /// frees room for): one bounded `softirq_run` per line raise ahead of the
-/// boot CPU's tasks, and work left after the softirq bound to the deferral
-/// task. The service worker keeps the tasklet's acknowledge and the MCU,
+/// tasks of the CPU the vector reaches ([`data_task_specs`]), and work left
+/// after the softirq bound to the deferral task. The service worker keeps the tasklet's acknowledge and the MCU,
 /// key and control work, so control never waits behind data receive in one
 /// pass; the owner is held only for one packet step at a time.
 async fn data_pump(
@@ -1964,10 +1974,19 @@ async fn data_deferral(iface: Arc<Mt76Iface>, handoff: Arc<narf_net::napi::Softi
 static ACTIVE: IrqSafeSpinLock<Option<Arc<Mt76Iface>>> = IrqSafeSpinLock::new(None);
 
 /// The task specs of the station data-queue poll (Linux `napi[MT_RXQ_MAIN]`)
-/// and of its deferral task. The function's one MSI vector is delivered to
-/// the boot CPU.
+/// and of its deferral task, on the CPU the function's MSI vector is
+/// delivered to (the tasklet's `napi_schedule` runs there; the interrupt
+/// core placed it). A polled owner keeps the boot CPU.
 pub(crate) fn data_task_specs() -> (narf_scheduler::TaskSpec, Option<narf_scheduler::TaskSpec>) {
-    let cpu = narf_scheduler::affinity::CpuId::BOOT.0;
+    let cpu = crate::mt7921::irq::LINE
+        .vector()
+        .and_then(narf_interrupts::affinity::irq_effective_cpu)
+        .map_or(narf_scheduler::affinity::CpuId::BOOT.0, |cpu| cpu as u32);
+    data_task_specs_on(cpu)
+}
+
+/// [`data_task_specs`] on `cpu`.
+fn data_task_specs_on(cpu: u32) -> (narf_scheduler::TaskSpec, Option<narf_scheduler::TaskSpec>) {
     let pump = narf_net::napi::rx_pump_spec(cpu);
     (pump, narf_net::napi::rx_deferral_spec(cpu))
 }
@@ -2224,19 +2243,30 @@ mod tests {
     /// The station data queue has its own poll on the softirq model
     /// (`narf_net::napi`), as Linux polls `napi[MT_RXQ_MAIN]` apart from the
     /// MCU queue and the tasklet: an Interactive-class pump with a
-    /// Default-class deferral task, both on the boot CPU the MSI reaches.
+    /// Default-class deferral task, both on the CPU the MSI reaches (the
+    /// boot CPU without a bound vector).
     fn mt76_data_queue_polls_like_napi_in_softirq() -> TestResult {
         use narf_scheduler::affinity::{Affinity, CpuId};
         use narf_scheduler::SchedClass;
-        let (pump, deferral) = data_task_specs();
-        if pump.class != SchedClass::Interactive || pump.affinity != Affinity::pinned(CpuId::BOOT) {
-            return TestResult::Fail("the data-queue poll does not run ahead of boot CPU tasks");
-        }
-        let Some(deferral) = deferral else {
-            return TestResult::Fail("the data-queue poll has no deferral task");
-        };
-        if deferral.class != SchedClass::Default || deferral.affinity != pump.affinity {
-            return TestResult::Fail("the deferral task is not Default class on the boot CPU");
+        let expected = crate::mt7921::irq::LINE
+            .vector()
+            .and_then(narf_interrupts::affinity::irq_effective_cpu)
+            .map_or(CpuId::BOOT, |cpu| CpuId(cpu as u32));
+        for (cpu, (pump, deferral)) in [
+            (expected, data_task_specs()),
+            (CpuId(1), data_task_specs_on(1)),
+        ] {
+            if pump.class != SchedClass::Interactive || pump.affinity != Affinity::pinned(cpu) {
+                return TestResult::Fail(
+                    "the data-queue poll does not run ahead of the IRQ CPU's tasks",
+                );
+            }
+            let Some(deferral) = deferral else {
+                return TestResult::Fail("the data-queue poll has no deferral task");
+            };
+            if deferral.class != SchedClass::Default || deferral.affinity != pump.affinity {
+                return TestResult::Fail("the deferral task is not Default class on the IRQ CPU");
+            }
         }
         TestResult::Pass
     }

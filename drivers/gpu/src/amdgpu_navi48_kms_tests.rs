@@ -723,6 +723,12 @@ fn navi48_kms_publishes_vrr_properties() -> TestResult {
     if capable(&card, 0) != Some(true) || capable(&card, 1) != Some(false) {
         return TestResult::Fail("vrr_capable values");
     }
+    // amdgpu_dm_mode_config_init's mode_config.async_page_flip, which
+    // GET_CAP reports (DRM_CAP_ASYNC_PAGE_FLIP and, being atomic, the
+    // atomic one).
+    if !card.async_page_flip || !card.native_atomic {
+        return TestResult::Fail("published card without async page flips");
+    }
     let ids: alloc::vec::Vec<(u32, bool)> = (0..4).map(|k| (crtc_id(k), false)).collect();
     if card.vrr_enabled != ids {
         return TestResult::Fail("VRR_ENABLED on every CRTC");

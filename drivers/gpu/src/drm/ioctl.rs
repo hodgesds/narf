@@ -545,8 +545,11 @@ pub fn cap_value(capability: u64) -> Option<u64> {
         drm_cap::SYNCOBJ_TIMELINE => 0,
         drm_cap::TIMESTAMP_MONOTONIC => 1,
         drm_cap::ADDFB2_MODIFIERS => 0, // no format modifiers yet
-        // LINUX-GAP: async (immediate) flips and page-flip targets are not
-        // implemented; reported 0 until they are.
+        // mode_config.async_page_flip: per card. The native amdgpu cards
+        // that program immediate flips answer 1
+        // (`drm_ioctl_bridge::amdgpu_get_cap_for`); every other card has no
+        // async flips. LINUX-GAP: page-flip targets
+        // (DRM_MODE_PAGE_FLIP_TARGET_*) are not implemented.
         drm_cap::ASYNC_PAGE_FLIP | drm_cap::ATOMIC_ASYNC_PAGE_FLIP | drm_cap::PAGE_FLIP_TARGET => 0,
         // LINUX-GAP: amdgpu DCN reports its 256x256 cursor once a native
         // cursor plane is exposed.

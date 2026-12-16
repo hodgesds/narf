@@ -377,6 +377,25 @@ jobs:
       # `build-module` is crate-agnostic (it reads the allowed set from
       # `modules/src/kabi.rs` at build time), so no xtask change is needed
       # to cover them.
+      # The GPU/display dual-build crates (#1027): amdgpu and intel
+      # registration wrappers over the facade identity tables, nvidia,
+      # and bochs-display. Registration-only today (the GPU datapath
+      # ABI does not exist yet), but building the .ko here is the
+      # E0433 guard: a builtin-only reference leaking into the module
+      # configuration fails this job instead of shipping silently.
+      - name: Build GPU/display crates as .ko
+        run: |
+          set -euo pipefail
+          for pkg in \
+            narf-drivers-gpu-amdgpu \
+            narf-drivers-gpu-intel \
+            narf-drivers-nvidia \
+            narf-graphics-driver; do
+            echo "=== build-module $pkg (${{ matrix.arch }}) ==="
+            cargo narf build build-module --arch=${{ matrix.arch }} \
+              --package "$pkg" --no-default-features --features module
+          done
+
       - name: Build net/usb/video/storage crates as .ko
         run: |
           set -euo pipefail
@@ -394,11 +413,13 @@ jobs:
             narf-drivers-net-rtl8139 \
             narf-drivers-net-tg3 \
             narf-drivers-net-vmxnet3 \
+            narf-drivers-usb-cdc-ecm \
             narf-drivers-usb-cp210x \
             narf-drivers-usb-ftdi \
             narf-drivers-usb-ch341 \
             narf-drivers-usb-pl2303 \
             narf-drivers-usb-storage \
+            narf-drivers-fs-ext4 \
             narf-drivers-video-uvcvideo \
             narf-drivers-wwan-cdc-mbim \
             narf-drivers-thunderbolt \
@@ -406,7 +427,8 @@ jobs:
             narf-drivers-virtio-blk \
             narf-drivers-platform-system76-kbd \
             narf-drivers-platform-acpi-input \
-            narf-drivers-fs-minix; do
+            narf-drivers-fs-minix \
+            narf-drivers-storage-vmd; do
             echo "=== build-module $pkg (${{ matrix.arch }}) ==="
             cargo narf build build-module --arch=${{ matrix.arch }} \
               --package "$pkg" --no-default-features --features module
@@ -749,7 +771,6 @@ jobs:
             drivers/wireless/rtl \
             drivers/usb/ftdi \
             drivers/usb/storage \
-            drivers/platform/thinkpad_led \
             drivers/leds/audio_micmute; do
             module_args+=(--module-crate "$crate")
           done

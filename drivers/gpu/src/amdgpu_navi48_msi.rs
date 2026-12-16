@@ -4,6 +4,10 @@
 
 //! One retained, checked PCI MSI route for native Navi48 IH7. The PCI MSI
 //! layout follows bus::msi; NBIO controls follow nbio_v7_7/nbif_v6_3_1.c.
+//! As Linux amdgpu_irq_init (pci_alloc_irq_vectors(1, 1), request_irq with
+//! no affinity), the interrupt core places the vector and
+//! `narf_bus::msi::activate_msi` writes its message; this owner then
+//! re-writes that message with readback and enables it.
 use crate::{amdgpu::AmdGpu, amdgpu_discovery as ip, amdgpu_ih7 as ih, amdgpu_psp_ring::bank};
 use core::sync::atomic::{compiler_fence, Ordering};
 use narf_bus::{BusDevice, BusDeviceCap, BusKind, MmioRegion};
@@ -161,8 +165,9 @@ struct Message {
     address: u64,
     data: u16,
 }
-/// x86 LAPIC-directed message: fixed delivery, physical destination.
-#[cfg_attr(target_arch = "aarch64", allow(dead_code))]
+/// x86 LAPIC-directed message: fixed delivery, physical destination. A test
+/// input for [`program`]; the route's message is the bus MSI layer's.
+#[cfg(feature = "kernel-test")]
 fn x86_message(vector: u8, apic: u32) -> Result<Message, Error> {
     if !(48..240).contains(&vector) || apic > 255 {
         return Err(Error::Unsupported);
@@ -173,8 +178,9 @@ fn x86_message(vector: u8, apic: u32) -> Result<Message, Error> {
     })
 }
 /// GICv3 ITS message: the function writes its EventID to GITS_TRANSLATER
-/// (Linux its_pci_msi_prepare / its_irq_compose_msi_msg).
-#[cfg_attr(not(target_arch = "aarch64"), allow(dead_code))]
+/// (Linux its_pci_msi_prepare / its_irq_compose_msi_msg). A test input for
+/// [`program`]; the route's message is the bus MSI layer's.
+#[cfg(feature = "kernel-test")]
 fn its_message(doorbell: u64, event: u32) -> Result<Message, Error> {
     if doorbell == 0 || doorbell & 3 != 0 {
         return Err(Error::Unsupported);
@@ -222,84 +228,17 @@ fn program(io: &mut impl Io, l: Layout, msg: Message) -> Result<(), Error> {
     }
     write16(io, l.msi + 2, control | 1)
 }
-/// Where this function's MSIs go: the x2APIC ID on x86_64, the ITS
-/// DeviceID of this function on aarch64 (RID mapped through IORT / DT
-/// msi-map). Side-effect free, so a refusal leaves the route Prepared.
-fn target(rid: (u16, u16)) -> Result<u32, Error> {
-    #[cfg(target_arch = "x86_64")]
-    {
-        let _ = rid;
-        // SAFETY: native route enable requires initialized CPU interrupt control.
-        let id = unsafe { narf_interrupts::x86_64::apic::apic_id() };
-        if narf_interrupts::msi_target_reachable(id) {
-            Ok(id)
-        } else {
-            Err(Error::Unsupported)
-        }
-    }
-    #[cfg(target_arch = "aarch64")]
-    {
-        use narf_interrupts::aarch64::its;
-        if its::status().is_none() {
-            return Err(Error::Unsupported);
-        }
-        its::pci_device_id(rid.0, rid.1).ok_or(Error::Unsupported)
-    }
-    #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
-    {
-        let _ = rid;
-        Err(Error::Unsupported)
-    }
-}
-/// Bind `vector` for `target` and build the message to program.
-///
-/// x86_64 with interrupt remapping: the function's MSI remapping entry
-/// (`narf_bus::msi::IR_MSI_SLOT`), delivering `vector` to `target`.
-///
-/// aarch64: a one-vector ITT for the DeviceID (MAPD), EventID 0 → the
-/// vector's LPI (MAPTI + INV + SYNC). Like the handler, the mapping is
-/// retained with the vector after failure or disable.
-///
-/// # Safety
-/// `target` came from [`target`] for this exclusively owned function.
-unsafe fn bind(vector: u8, target: u32, rid: (u16, u16)) -> Result<Message, Error> {
-    #[cfg(target_arch = "aarch64")]
-    {
-        use narf_interrupts::aarch64::its;
-        let _ = rid;
-        // SAFETY: caller contract: this DeviceID is our function's.
-        unsafe { its::create_device(target, 1) }.map_err(|_| Error::Unsupported)?;
-        // SAFETY: same device; LPI of a vector we own.
-        unsafe { its::map_event(target, 0, its::lpi_for_vector(vector), 0) }
-            .map_err(|_| Error::Unsupported)?;
-        its_message(its::doorbell_pa(), 0)
-    }
-    #[cfg(target_arch = "x86_64")]
-    {
-        use narf_interrupts::x86_64::remap;
-        if !remap::enabled() {
-            return x86_message(vector, target);
-        }
-        if !(48..240).contains(&vector) {
-            return Err(Error::Unsupported);
-        }
-        let source = remap::IrSource::Pci {
-            segment: rid.0,
-            rid: rid.1,
-            exact: true,
-        };
-        let (address, data) =
-            remap::compose_msi(source, narf_bus::msi::IR_MSI_SLOT, 1, target, vector)
-                .map_err(|_| Error::Unsupported)?;
-        Ok(Message {
-            address,
-            data: data as u16,
-        })
-    }
-    #[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
-    {
-        let _ = rid;
-        x86_message(vector, target)
+/// The message `narf_bus::msi::activate_msi` wrote for the vector's CPU.
+fn written(io: &mut impl Io, l: Layout) -> Message {
+    let low = u64::from(io.cfg32(l.msi + 4));
+    let high = if l.address64 {
+        u64::from(io.cfg32(l.msi + 8))
+    } else {
+        0
+    };
+    Message {
+        address: high << 32 | low,
+        data: io.cfg16(l.msi + if l.address64 { 12 } else { 8 }),
     }
 }
 #[derive(Debug)]
@@ -309,8 +248,8 @@ pub struct Route {
     layout: Layout,
     state: State,
     vector: Option<u8>,
-    /// PCI (segment, requester ID), for the ITS DeviceID.
-    rid: (u16, u16),
+    /// The bound function, for the bus MSI layer.
+    pci: BusDevice,
 }
 impl Route {
     /// # Safety
@@ -328,13 +267,9 @@ impl Route {
         {
             return Err(Error::Unsupported);
         }
-        let BusKind::Pcie { cfg_phys, addr } = pci.kind else {
+        let BusKind::Pcie { cfg_phys, .. } = pci.kind else {
             return Err(Error::Unsupported);
         };
-        let rid = (
-            addr.segment,
-            u16::from(addr.bus) << 8 | u16::from(addr.device) << 3 | u16::from(addr.function),
-        );
         let config = narf_bus::ecam::va_for(cfg_phys).ok_or(Error::Unsupported)?;
         let ip = ip::find_ip(&gpu.ip_blocks, ip::HW_ID_NBIF, 0).ok_or(Error::Unsupported)?;
         let (index, reg) = if ip.major == 6 {
@@ -383,7 +318,7 @@ impl Route {
             layout,
             state: State::Prepared,
             vector: None,
-            rid,
+            pci: *pci,
         })
     }
     pub fn state(&self) -> State {
@@ -402,7 +337,18 @@ impl Route {
             return Err(Error::Busy);
         }
         {
-            let target = target(self.rid)?;
+            // Discovery and the checks are side-effect free, so a refusal
+            // leaves the route Prepared.
+            let mut cfg =
+                narf_bus::msi::enable_msi(&self.authority, &self.pci, 1).map_err(|e| match e {
+                    narf_bus::msi::MsiError::AuthorityRevoked => Error::Revoked,
+                    _ => Error::Unsupported,
+                })?;
+            let io = &mut self.io;
+            let l = self.layout;
+            self.authority
+                .invoke(Op(|| check(io, l)))
+                .map_err(|_| Error::Revoked)??;
             let vector = narf_interrupts::vector::alloc().map_err(|_| Error::Exhausted)?;
             // 0xf0 is also the architecture's fixed TLB-shootdown vector.
             // Never attach a device there even if the generic pool offers it.
@@ -416,13 +362,19 @@ impl Route {
                 narf_interrupts::IrqStatus::Handled
             });
             let io = &mut self.io;
-            let l = self.layout;
             let authority = &self.authority;
-            // SAFETY: `target` names this exclusively owned function.
-            let result = unsafe { bind(vector, target, self.rid) }
-                .and_then(|msg| {
+            // SAFETY: this exclusively owned function's MSI is disabled
+            // (`check`); the interrupt core chooses the vector's CPU and the
+            // bus MSI layer writes the message for it (after mapping the ITS
+            // event on aarch64).
+            let result = unsafe { narf_bus::msi::activate_msi(&mut cfg, vector, None) }
+                .map_err(|_| Error::Unsupported)
+                .and_then(|_| {
                     authority
-                        .invoke(Op(|| program(io, l, msg)))
+                        .invoke(Op(|| {
+                            let msg = written(io, l);
+                            program(io, l, msg)
+                        }))
                         .map_err(|_| Error::Revoked)
                 })
                 .and_then(|r| r)

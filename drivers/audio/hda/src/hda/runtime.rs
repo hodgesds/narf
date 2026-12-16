@@ -1,6 +1,10 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 // SPDX-FileCopyrightText: NARF contributors
 // Linux kernel credits: see LICENSES.md.
+//
+// The jack service runs where the controller's interrupt lands, as Linux
+// sound/hda/core/bus.c (snd_hdac_bus_queue_event) queues `unsol_work` from
+// it, at ~/git/linux ecd997b0189a.
 
 //! Linux behavioral reference: sound/hda/core/device.c::snd_hdac_device_init
 //! and setup_fg_nodes at b90c984d615e8ce2af96f5b1411a962d83fed2ad
@@ -2857,7 +2861,19 @@ fn register_controller(device: &BusDevice, dev: IntelHda) -> Result<(), narf_bus
             dev.service();
         }
     });
-    narf_scheduler::spawn(jack_service(Arc::downgrade(&dev)));
+    // The jack service is the bottom half of the controller's interrupt
+    // (`azx_interrupt` queues `bus->unsol_work` with `schedule_work`, which
+    // runs on the interrupted CPU), so it follows the vector; it reaches
+    // the controller only through its locks and atomics.
+    let jacks = jack_service(Arc::downgrade(&dev));
+    match dev.irq_vector {
+        Some(vector) => {
+            narf_interrupts::irq_thread::spawn_irq_thread(vector, jacks);
+        }
+        None => {
+            narf_scheduler::spawn(jacks);
+        }
+    }
     // Runtime PM: park the controller `power_save` after the last PCM closed.
     narf_scheduler::spawn(autosuspend_service(Arc::downgrade(&dev)));
     narf_drivers::record_bound(narf_drivers::BoundDriver {

@@ -316,6 +316,60 @@ kernel_test_in!(
     navi22_boot_power_policy_preserves_display_and_protection
 );
 
+/// The cold-boot allowed mask against `sienna_cichlid_init_allowed_features`
+/// for Linux's defaults on this ASIC (`amdgpu_pp_feature_mask` 0xfff7bfff,
+/// Navi22's `pg_flags` VCN/JPEG/ATHUB/MMHUB, ASPM on, no GPIO AC/DC): NARF
+/// allows nothing Linux does not, GPO comes with GFXCLK, and the difference
+/// is exactly the features held back for a stated reason.
+fn navi22_boot_allowed_mask_follows_sienna_cichlid_init_allowed_features() -> TestResult {
+    const fn bits(list: &[u32]) -> u64 {
+        let mut mask = 0;
+        let mut i = 0;
+        while i < list.len() {
+            mask |= 1 << list[i];
+            i += 1;
+        }
+        mask
+    }
+    // Unconditional: PREFETCHER, FCLK, MP0CLK, DS_SOCCLK/DCEFCLK/FCLK/UCLK,
+    // FW_DSTATE, DF_CSTATE, RSMU_SMN_CG, GFX_SS, VR0HOT, PPT, TDC, BACO,
+    // APCC_DFLL, FW_CTF, FAN_CONTROL, THERMAL, OUT_OF_BAND_MONITOR.
+    let unconditional = bits(&[
+        0, 4, 6, 13, 16, 14, 17, 19, 45, 44, 37, 29, 24, 25, 21, 42, 31, 32, 33, 38,
+    ]);
+    // GFXCLK+GPO, UCLK+VDDCI+MVDD, LINK, DCEFCLK, SOCCLK, ULV, DS_GFXCLK,
+    // GFXOFF, ATHUB_PG, MMHUB_PG, MM_DPM_PG, DS_LCLK.
+    let defaults = bits(&[1, 2, 3, 10, 11, 7, 8, 5, 18, 12, 20, 41, 40, 22, 15]);
+    let linux = unconditional | defaults;
+    let narf = BootPolicy::from_features(u64::MAX)
+        .unwrap()
+        .cold_boot_allowed();
+    // LINK DPM, deep sleep, ULV, FW_DSTATE, GFXOFF, BACO, MMHUB/ATHUB PG.
+    let held_back = bits(&[7, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 40, 41]);
+    if narf & !linux != 0 || linux & !narf != held_back {
+        return TestResult::Fail("allowed mask differs from Linux beyond the held-back set");
+    }
+    // GPO only with GFX DPM; MP0CLK only on boards that run it.
+    if BootPolicy::from_features(u64::MAX & !(1 << 6))
+        .unwrap()
+        .allowed()
+        & (1 << 6)
+        != 0
+        || BootPolicy::from_features(u64::MAX & !(1 << 2))
+            .unwrap()
+            .allowed()
+            & (1 << 2)
+            != 0
+    {
+        return TestResult::Fail("feature absent from the board allowed");
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "drivers/gpu/power-navi22",
+    navi22_boot_allowed_mask_follows_sienna_cichlid_init_allowed_features
+);
+
 fn navi22_display_dpm_respects_board_features_and_excludes_sleep() -> TestResult {
     let p = BootPolicy::from_features(u64::MAX).unwrap();
     let allowed = p.display_allowed().unwrap();

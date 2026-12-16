@@ -200,17 +200,15 @@ fn result(r: Result<(), &'static str>) -> TestResult {
     r.map_or_else(TestResult::Fail, |()| TestResult::Pass)
 }
 
-/// Plain MSI follows `irq_set_affinity`: a single-message function's
-/// address names the new CPU, or, under remapping, its entry does (Linux
-/// `msi_set_affinity`, `intel_ir_set_affinity` / `amd_ir_set_affinity`).
+/// Plain MSI starts on the CPU the interrupt core chose and follows
+/// `irq_set_affinity`: a single-message function's address names the new
+/// CPU, or, under remapping, its entry does (Linux `msi_set_affinity`,
+/// `intel_ir_set_affinity` / `amd_ir_set_affinity`).
 fn edu_msi_follows_affinity() -> TestResult {
-    let cpus: alloc::vec::Vec<usize> = (0..narf_lib::smp::cpu_id_bound())
-        .filter(|&c| narf_lib::smp::is_online(c as u32) && narf_interrupts::msi_reaches_cpu(c))
-        .collect();
-    let here = narf_lib::percpu::current_cpu();
-    let Some(&there) = cpus.iter().find(|&&c| c != here) else {
+    let online = narf_interrupts::affinity::irq_online_mask();
+    if online.count() < 2 {
         return TestResult::Skip("one CPU takes device interrupts");
-    };
+    }
     let edu = match Edu::find() {
         Ok(e) => e,
         Err(r) => return r,
@@ -222,17 +220,22 @@ fn edu_msi_follows_affinity() -> TestResult {
         Ok(v) => v,
         Err(r) => return r,
     };
-    let Some(apic) = narf_interrupts::apic_id_of_cpu(here) else {
-        return TestResult::Fail("no APIC ID for this CPU");
-    };
     // SAFETY: the test owns edu's configuration space.
-    if unsafe { narf_bus::msi::program_msi(&mut cfg, apic, vector.0) }.is_err()
+    if unsafe { narf_bus::msi::activate_msi(&mut cfg, vector.0, None) }.is_err()
         // SAFETY: as above.
         || unsafe { narf_bus::msi::enable(&cfg) }.is_err()
     {
         return TestResult::Fail("edu's MSI would not program");
     }
     let run = || -> Result<(), &'static str> {
+        // Where `irq_startup` placed it.
+        let here = narf_interrupts::affinity::irq_effective_cpu(vector.0)
+            .filter(|&c| online.contains(c))
+            .ok_or("the MSI was placed on no CPU that takes device interrupts")?;
+        let there = online
+            .iter()
+            .find(|&c| c != here)
+            .ok_or("no second CPU takes device interrupts")?;
         for (round, cpu) in [here, there, here].into_iter().enumerate() {
             if round > 0 {
                 narf_interrupts::affinity::irq_set_affinity(vector.0, &CpuMask::single(cpu))
@@ -310,17 +313,24 @@ fn ioapic_level_line_delivers_after_each_eoi() -> TestResult {
     HPET_SHARED.store(false, Ordering::Release);
     HPET_GSI.store(gsi, Ordering::Release);
     HPET_N.store(u32::from(n), Ordering::Release);
-    // SAFETY: the handler is installed; the line stays masked until the
-    // route reads back.
-    let routed = unsafe {
-        let target = narf_interrupts::current_cpu_target_id();
-        route_gsi_to_vector(
-            gsi,
-            vector.0,
-            target,
-            POLARITY_HIGH | TRIGGER_LEVEL | MASKED,
-        )
-    };
+    // `request_irq` → `irq_startup`: the interrupt core chooses the CPU
+    // and the route is written for it. The handler is installed; the line
+    // stays masked until the route reads back.
+    let routed = narf_interrupts::affinity::irq_domain_alloc_desc(vector.0, None, None).is_ok()
+        && narf_interrupts::affinity::irq_startup(vector.0, &mut |cpu, _masked| {
+            let apic = narf_interrupts::apic_id_of_cpu(cpu)
+                .ok_or(narf_interrupts::affinity::AffinityError::Chip)?;
+            // SAFETY: kernel tests run after MADT/IOAPIC initialization;
+            // the GSI is one boot left masked and the test owns it.
+            if unsafe {
+                route_gsi_to_vector(gsi, vector.0, apic, POLARITY_HIGH | TRIGGER_LEVEL | MASKED)
+            } {
+                Ok(None)
+            } else {
+                Err(narf_interrupts::affinity::AffinityError::Chip)
+            }
+        })
+        .is_ok();
     let run = || -> Result<(), TestResult> {
         if !routed {
             return Err(TestResult::Fail("the HPET's GSI would not route"));
@@ -408,9 +418,7 @@ fn vtd_fault_event_interrupt_fires() -> TestResult {
         Err(r) => return r,
     };
     // SAFETY: the test owns edu's configuration space.
-    let apic = unsafe { narf_interrupts::current_cpu_target_id() };
-    // SAFETY: as above.
-    if unsafe { narf_bus::msi::program_msi(&mut cfg, apic, vector.0) }.is_err() {
+    if unsafe { narf_bus::msi::activate_msi(&mut cfg, vector.0, None) }.is_err() {
         return TestResult::Fail("edu's MSI would not program");
     }
     // The entry goes; the device's message still names it.

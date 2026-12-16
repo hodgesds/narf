@@ -23,6 +23,16 @@
 //! comes from them. Per-file headers identify the specific kernel
 //! function consulted.
 //!
+//! Dual-build (#2952): `builtin` is the contract layer above;
+//! `module` is `ext4.ko` — the pure [`codec`] on-disk decoders
+//! plus a phase-2a fs C-ABI consumer (`narf_fs_register2`:
+//! mount/statfs and real lookup/readdir/read, read-only by
+//! construction, writes refuse `-EROFS`). It is the labelled
+//! read-only intermediate of the #3980 sequence (ext4 ro →
+//! ext4 rw → btrfs ro → btrfs rw/multi → root-on-module last);
+//! root ext4 stays built-in and module types are never root
+//! candidates.
+//!
 //! References:
 //! - Linux `fs/ext4/extents.c` — `ext4_ext_find_extent`,
 //!   `ext4_ext_insert_extent`, `ext4_ext_split` (extent tree
@@ -37,22 +47,39 @@
 //!   `EXT4_EXTENTS_FL`.
 
 #![no_std]
+#![forbid(unsafe_op_in_unsafe_fn)]
 
+#[cfg(feature = "builtin")]
 extern crate alloc;
 
+use narf_driver_macros::narf_driver;
+
+/// Pure superblock codec, both builds (see module docs).
+pub mod codec;
+
+#[cfg(feature = "builtin")]
 pub mod dir;
+#[cfg(feature = "builtin")]
 pub mod extent;
+#[cfg(feature = "builtin")]
 pub mod htree;
+#[cfg(feature = "builtin")]
 pub mod inode;
+#[cfg(feature = "builtin")]
 pub mod journal;
+#[cfg(feature = "builtin")]
 pub mod superblock;
 
+#[cfg(feature = "kernel-test")]
 mod tests;
+
+#[cfg(feature = "module")]
+mod module_probe;
 
 /// ext4 magic — same value as ext2/3 (the entire family shares the
 /// `s_magic` field). The flavour is determined by feature flags.
 /// Linux `include/uapi/linux/ext4_fs.h::EXT4_SUPER_MAGIC`.
-pub const EXT4_SUPER_MAGIC: u16 = 0xEF53;
+pub const EXT4_SUPER_MAGIC: u16 = codec::EXT4_SUPER_MAGIC;
 
 /// The reserved root inode number. Inode 1 is bad-blocks, inode 2 is
 /// the root directory, inode 8 is the journal file by convention.
@@ -64,6 +91,36 @@ pub const EXT4_ROOT_INO: u32 = 2;
 /// 8 is the e2fsprogs default. Linux
 /// `include/uapi/linux/ext4_fs.h::EXT4_JOURNAL_INO`.
 pub const EXT4_JOURNAL_INO: u32 = 8;
+
+narf_driver! {
+    name: "ext4",
+    module: {
+        version: "0.1.0",
+        license: "GPL-2.0-or-later",
+        author: "narf",
+        description: "ext4 filesystem (read-only module, node ops)",
+        target_domain: "scratch",
+        required_caps: "FilesystemDriver:Write",
+    },
+    register: do_register => i32,
+    exit: module_probe::exit,
+}
+
+/// Built-in registration is the initcall marker below; the mount
+/// path itself is the ext2 sibling's factory.
+#[cfg(feature = "builtin")]
+fn do_register() -> i32 {
+    0
+}
+
+/// Module: register the read-only `ext4` type over the
+/// phase-2a fs C-ABI (`narf_fs_register2`). The registration
+/// rc is the load verdict: `-EBUSY` against a kernel whose
+/// built-in ext family owns the name.
+#[cfg(feature = "module")]
+fn do_register() -> i32 {
+    module_probe::register()
+}
 
 /// Stage::Late initcall registration.
 ///
@@ -79,14 +136,23 @@ pub const EXT4_JOURNAL_INO: u32 = 8;
 /// the boot log + any future direct ext4-only mount path. The
 /// validator runs against any FsType::Ext volume that the auto-mount
 /// path resolved to ext4 flavour.
+///
+/// With `module-only` the marker is not registered: the built-in
+/// contract layer stays compiled (other built-in code may use it),
+/// but nothing here claims the `ext4` name — that additionally
+/// needs `narf-drivers-fs-ext2/ext4-module-only`.
+#[cfg(feature = "builtin")]
 pub fn register_initcalls() {
-    use narf_init::{InitResult, Stage};
-    narf_init::register(Stage::Subsys, "ext4-fs-features", || {
-        // Pure-logic marker: ext4 contract module loaded. Real
-        // mount path lives in ext2's Ext2Volume::mount which
-        // dispatches on superblock flavour.
-        InitResult::Ok
-    });
+    #[cfg(not(feature = "module-only"))]
+    {
+        use narf_init::{InitResult, Stage};
+        narf_init::register(Stage::Subsys, "ext4-fs-features", || {
+            // Pure-logic marker: ext4 contract module loaded. Real
+            // mount path lives in ext2's Ext2Volume::mount which
+            // dispatches on superblock flavour.
+            InitResult::Ok
+        });
+    }
 }
 
 /// Public alias so `register_initcalls()` callers can find the

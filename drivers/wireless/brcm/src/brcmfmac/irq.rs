@@ -161,10 +161,12 @@ impl super::pcie::PcieBackplane {
         let Ok(vector) = narf_interrupts::vector::alloc() else {
             return false;
         };
+        // `pci_enable_msi` + `request_threaded_irq` with no affinity
+        // request: the interrupt core places the vector.
         // SAFETY: this retained owner is the sole user of the function's
         // configuration space; MSI Enable stays clear until the handler exists.
         let programmed = super::pcie::invoke_registers(&cap, || unsafe {
-            narf_bus::msi::program_msi(&mut config, 0, vector)
+            narf_bus::msi::activate_msi(&mut config, vector, None)
         });
         if !matches!(programmed, Ok(Ok(_))) {
             let _ = narf_interrupts::vector::free(vector);

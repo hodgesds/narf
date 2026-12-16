@@ -2726,9 +2726,14 @@ impl E1000 {
     }
 
     /// Walk the controller's MSI-X capability, allocate an IDT
-    /// vector + table slot, program slot 0 to deliver to BSP, and
-    /// flip the global MSI-X enable. Returns `(table, vector)` on
-    /// success. Failure propagates to `try_install_intx`.
+    /// vector + table slot, activate slot 0, and flip the global
+    /// MSI-X enable. Returns `(table, vector)` on success. Failure
+    /// propagates to `try_install_intx`.
+    ///
+    /// Linux e1000e (`e1000e_set_interrupt_capability`:
+    /// `pci_enable_msix_range`; `e1000_request_msix`: `request_irq`)
+    /// sets no affinity: the interrupt core places the vector (on
+    /// aarch64 through the GIC ITS, EventID = `v`).
     fn try_enable_msix(
         cap: &Cap<BusDeviceCap, Write>,
         device: &BusDevice,
@@ -2736,13 +2741,10 @@ impl E1000 {
         let mut msix = enable_msix(cap, device).map_err(|_| E1000Error::NoMemory)?;
         let v = narf_interrupts::vector::alloc().map_err(|_| E1000Error::NoMemory)?;
         let _ = msix.alloc_vector().ok_or(E1000Error::NoMemory)?;
-        // Deliver to APIC id 0 (BSP). On aarch64 this routes through
-        // the GIC ITS doorbell with EventID=v.
         // SAFETY: caller holds the BusDeviceCap; we own the MSI-X
         // table (no other writer); we issue this write before the
         // global enable so the device can't fire stale data.
-        // SAFETY: Valid MMIO bounds or trusted driver environment
-        let _ = unsafe { msix.program_vector(0, 0, v) }.map_err(|_| E1000Error::NoMemory)?;
+        let _ = unsafe { msix.activate_vector(0, v, None) }.map_err(|_| E1000Error::NoMemory)?;
         // SAFETY: cfg-space write to a known cap-list offset.
         unsafe { msix.enable() }.map_err(|_| E1000Error::NoMemory)?;
         Ok((msix, v))
@@ -4471,17 +4473,24 @@ pub fn probe(device: BusDevice, cap: Cap<BusDeviceCap, Write>) -> Result<(), nar
     Ok(())
 }
 
-/// The task specs of the receive pump and of its deferral task. The
-/// device's one vector is delivered to the boot CPU (MSI-X entry 0 targets
-/// APIC 0; INTx reaches the BSP).
-pub(crate) fn rx_task_specs() -> (narf_scheduler::TaskSpec, Option<narf_scheduler::TaskSpec>) {
-    let cpu = narf_scheduler::affinity::CpuId::BOOT.0;
+/// The task specs of the receive pump and of its deferral task on `cpu`,
+/// the CPU the device's one vector is delivered to.
+pub(crate) fn rx_task_specs(
+    cpu: u32,
+) -> (narf_scheduler::TaskSpec, Option<narf_scheduler::TaskSpec>) {
     let pump = narf_net::napi::rx_pump_spec(cpu);
     (pump, narf_net::napi::rx_deferral_spec(cpu))
 }
 
 fn spawn_pumps(device: Arc<E1000>, tx_cons: Consumer<Frame, TX_RING_N>) {
-    let (spec, deferral) = rx_task_specs();
+    // NAPI polls on the CPU the vector is delivered to (the interrupt
+    // core placed it); a vector the core does not place, or none
+    // (polled), keeps the boot CPU.
+    let cpu = device
+        .irq_vector
+        .and_then(narf_interrupts::affinity::irq_effective_cpu)
+        .map_or(narf_scheduler::affinity::CpuId::BOOT.0, |c| c as u32);
+    let (spec, deferral) = rx_task_specs(cpu);
     let handoff = Arc::new(narf_net::napi::SoftirqHandoff::new());
     let deferral_task = deferral.is_some();
     if let Some(deferral) = deferral {
@@ -7220,11 +7229,11 @@ mod tests {
 
     /// The receive pump is the softirq model's (`narf_net::napi`): an
     /// Interactive-class pump with a Default-class deferral task, both on
-    /// the boot CPU the device's vector is delivered to.
+    /// the CPU the device's vector is delivered to (here the boot CPU).
     fn smoke_e1000_softirq_pump_runs_like_napi() -> TestResult {
         use narf_scheduler::affinity::{Affinity, CpuId};
         use narf_scheduler::SchedClass;
-        let (pump, deferral) = super::rx_task_specs();
+        let (pump, deferral) = super::rx_task_specs(CpuId::BOOT.0);
         if pump.class != SchedClass::Interactive || pump.affinity != Affinity::pinned(CpuId::BOOT) {
             return TestResult::Fail("the receive pump does not run ahead of the boot CPU's tasks");
         }

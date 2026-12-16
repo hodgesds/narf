@@ -2451,6 +2451,147 @@ fn e2e_intel_gpu_module_registration() -> TestResult {
 }
 kernel_test_in!("modules/e2e/intel-gpu", e2e_intel_gpu_module_registration);
 
+/// The PCI identity table `amdgpu.ko` registers from. The module crate
+/// includes this same file, so the expected row count follows the table.
+#[path = "../../drivers/gpu/src/amdgpu_pci_ids.rs"]
+#[allow(dead_code, unused_imports)]
+mod amdgpu_pci_ids;
+
+fn e2e_amdgpu_module_registration() -> TestResult {
+    use narf_bus::driver_match::{
+        __module_device_context_count_for_test, __module_thunk_for_test, count, registered,
+    };
+    use narf_bus::{BusAddr, BusDevice, BusDeviceCap, BusKind, DeviceId, PcieAddr, ProbeError};
+    use narf_capabilities::{Cap, Write};
+
+    let Some(initramfs) = narf_initramfs::staged() else {
+        return TestResult::Skip("kernel booted without a test initramfs");
+    };
+    let Some((_, staged)) = initramfs
+        .iter_files()
+        .find(|(name, _)| *name == "lib/modules/test-fixtures/amdgpu.ko.lz4")
+    else {
+        return TestResult::Fail("AMD GPU module fixture absent from staged initramfs");
+    };
+    fresh_state(0);
+    let abi = crate::symbols::compute_abi_hash();
+    crate::symbols::set_kernel_abi(abi);
+    let Some(image) = stamp_fixture_abi(staged, abi) else {
+        return TestResult::Fail("AMD GPU module has no ABI placeholder");
+    };
+    let before = count();
+    // Exercise a late registration conflict on the table's last row
+    // (Navi24 0x743f). Failed init must withdraw its earlier rows,
+    // leave the other owner in place, and permit a clean retry.
+    const OWNER: u64 = u64::MAX - 2;
+    extern "C" fn decline(_: u64, _: u64) -> i32 {
+        -19
+    }
+    // SAFETY: the static C callback remains valid until the test removes it.
+    if unsafe {
+        narf_bus::register_module_pci_driver(
+            OWNER,
+            "amdgpu-fixture",
+            0x1002,
+            0x743f,
+            decline as usize,
+        )
+    } != 0
+    {
+        return TestResult::Fail("could not install conflicting Navi24 PCI match");
+    }
+    let conflict = sys_init_module(&image);
+    let rolled_back = matches!(
+        conflict,
+        Err(ModuleSyscallError::InitFailed(
+            crate::lifecycle::LifecycleError::InitFailed(-16)
+        ))
+    ) && count() == before + 1
+        && __module_thunk_for_test(0x1002, 0x743f).is_some();
+    narf_bus::unregister_module_pci_drivers(OWNER);
+    if !rolled_back {
+        let _ = sys_delete_module("amdgpu");
+        return TestResult::Fail("failed AMD module init did not roll back on EBUSY");
+    }
+
+    let Ok(module) = sys_init_module(&image) else {
+        return TestResult::Fail("could not load the AMD GPU module after resolving the conflict");
+    };
+    // One representative per family: HawkPoint APU, Strix, Raphael,
+    // Navi31, Navi33, Navi48, Navi22, Navi24.
+    let representatives = [
+        0x1900, 0x150e, 0x164e, 0x744c, 0x7480, 0x7550, 0x73df, 0x743f,
+    ];
+    let identity_ok =
+        module.name() == "amdgpu" && module.domain == narf_lib::id::DomainId::DRIVER_2;
+    let expected_rows = amdgpu_pci_ids::pci_matches().count();
+    let installed_rows = count().saturating_sub(before);
+    let ids_ok = representatives
+        .iter()
+        .all(|&id| __module_thunk_for_test(0x1002, id).is_some())
+        // Navi31 USB function, Lucienne (class-match only built-in),
+        // and an unlisted id must not be claimed.
+        && [0x7446, 0x164c, 0xffff]
+            .iter()
+            .all(|&id| __module_thunk_for_test(0x1002, id).is_none());
+    // Exercise the real module callback via the bus trampoline. A
+    // declined HawkPoint probe must let arbitration continue with a
+    // fresh cap and leave no device context behind.
+    let addr = PcieAddr::new(0x7f35, 0, 2, 0);
+    let device = BusDevice {
+        addr: BusAddr::Pcie(addr),
+        id: DeviceId {
+            vendor: 0x1002,
+            device: 0x1900,
+            class: 0x030000,
+            subsystem_vendor: 0,
+            subsystem_id: 0,
+        },
+        kind: BusKind::Pcie {
+            addr,
+            // The registration probe declines from its device token alone.
+            cfg_phys: narf_memory::PhysAddr::new(0),
+        },
+    };
+    let declined = registered()
+        .iter()
+        .find(|m| m.name == "amdgpu-module" && m.kind.matches(&device))
+        .is_some_and(|m| {
+            let cap = Cap::<BusDeviceCap, Write>::bootstrap();
+            matches!((m.probe)(device, cap), Err(ProbeError::NotForThisDriver))
+                && cap.check_live().is_err()
+                && __module_device_context_count_for_test(module.id.0) == 0
+        });
+    drop(module);
+    if sys_delete_module("amdgpu").is_err() {
+        return TestResult::Fail("could not unload the AMD GPU module");
+    }
+    if !identity_ok {
+        return TestResult::Fail("AMD module name or graphics domain mismatch");
+    }
+    if installed_rows != expected_rows {
+        narf_console::write_str(&format!(
+            "amdgpu: module installed {installed_rows} PCI matches, table has {expected_rows}\n"
+        ));
+        return TestResult::Fail("AMD module did not register every table row");
+    }
+    if !ids_ok {
+        return TestResult::Fail("AMD module PCI match set differs from the table");
+    }
+    if !declined {
+        return TestResult::Fail("AMD module probe did not decline and release its context");
+    }
+    if count() != before
+        || representatives
+            .iter()
+            .any(|&id| __module_thunk_for_test(0x1002, id).is_some())
+    {
+        return TestResult::Fail("AMD module unload left a PCI match");
+    }
+    TestResult::Pass
+}
+kernel_test_in!("modules/e2e/amdgpu", e2e_amdgpu_module_registration);
+
 /// The real ath11k `.ko` (`narf-drivers-wireless-ath11k --features module`:
 /// the whole WCN6855 station driver — MHI, QMI, CE, WMI, DP, MAC and its
 /// supplicant — over `narf-module-rt` and the KABI). The compiler's

@@ -1271,3 +1271,58 @@ system sleep, and 3 to withdraw it. Device retire and module unload also
 withdraw pending and ready transports. A withdrawn transport refuses
 callbacks and loses its HCI index, connections, and pump. Module execution
 references and the PCI context's capability still gate each callback.
+
+## GPU-class datapath (#1027)
+
+Status: **substrate implemented; no GPU driver consumes it yet.** First
+customer (intel vs amdgpu) is Daniel's call — the ABI is deliberately
+both-consumable and neither driver's probe changes in this slice.
+
+What already crossed the boundary before this section: PCI registration
+(exact-ID and exact-class), BAR map/MMIO, MSI/MSI-X/INTx, generic DMA,
+firmware fetch, PCI PM. What was missing was everything GPU-*class*:
+bind identity, modeset/scanout publish, console handoff, submission,
+and clean unload. Of those, this slice implements bind identity +
+scanout publish/unpublish + quiesce; submission stays reserved
+(`caps::SUBMIT` declares intent, grants nothing) until its record
+format is designed with the first customer.
+
+Shape, following the accel/HCI precedents rather than inventing a new
+one: flat scalar exports (`narf_gpu_register/unregister`,
+`narf_gpu_scanout_publish/unpublish`, BusDevice-cap-gated), a single
+op-dispatch callback (`extern "C" fn(token, generation, op, arg)`),
+versioned constants in `kabi_gpu_abi`, and a host-services seam
+(`kabi_gpu::install_host`) so the loader never depends on the GPU
+facade. The DRM/display core installs the host; until it does, scanout
+publish returns `-ENODEV` and records nothing. Registration is bind
+identity, never a modeset: a probe must not claim the display (return
+0) until publish succeeds, which is why the registration-only intel/
+amdgpu `.ko`s keep declining probe today.
+
+Lifetime is generation identity, not a liveness boolean. Register
+stamps a monotonic, never-reused generation; every export and upcall
+presents/checks it; remove, context loss and the unload sweep retire
+the binding and withdraw any published scanout through the host before
+module text unmaps. A stale generation is `-ESTALE` and cannot act on
+a later rebind of the same owner/token. Only display-class functions
+(PCI base class `0x03`, Linux `PCI_BASE_CLASS_DISPLAY`) may bind; the
+card's HDMI-audio function (`0x040300`) is refused.
+
+Console ownership follows the #1027 design comment (Linux
+`register_framebuffer`/`fbcon` rule, pinned v7.4-rc5): the console
+belongs to the currently registered framebuffer, the boot fb registers
+first and stays as fallback, publish takes the console over,
+unpublish/retire falls back, and the console holds no reference
+pinning the module. Scanout geometry is validated kernel-side (DRM
+fourcc `XR24`/`AR24` only in v1, stride covers the row, bounded
+dimensions); framebuffer memory stays module-owned via the generic DMA
+exports.
+
+Remainder, in order: (1) DRM core installs `HostServices` and wires
+publish to the real console/fb registry; (2) first customer converts
+its probe (intel feature split is the seam, or amdgpu's wrapper from
+#3975) and proves load → publish → unload in a fixture; (3) submission
+record + fence/syncobj surface; (4) `[drivers.gpu]` `"m"` config row —
+only after (2), never ahead of a real datapath. Calls owed (Daniel):
+first customer; console-handoff rule confirmation; whether submission
+v1 is copy-mode records (accel-style) or ring publish (netif-style).

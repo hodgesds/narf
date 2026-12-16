@@ -575,6 +575,20 @@ fn notify(event: PlatformEvent) {
         PlatformEvent::UnclaimedGpe(_) => narf_power::s2idle::WakeSource::Other,
     };
     narf_power::s2idle::note_wake_event(source);
+    // Fixed-event subscribers (the KABI button leaf): forward the
+    // drained PWRBTN/SLPBTN bit to the acpi/events registry, the
+    // same funnel the builtin subscribers below observe. Task
+    // context (SCI drain), so module handlers run through their
+    // call gate, never from IRQ.
+    match event {
+        PlatformEvent::PowerButton => {
+            narf_acpi::events::dispatch_fixed_event(narf_acpi::events::ACPI_EVENT_POWER_BUTTON)
+        }
+        PlatformEvent::SleepButton => {
+            narf_acpi::events::dispatch_fixed_event(narf_acpi::events::ACPI_EVENT_SLEEP_BUTTON)
+        }
+        _ => {}
+    }
     let subs = SUBSCRIBERS.lock();
     for s in subs.iter() {
         s(event);

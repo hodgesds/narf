@@ -1,6 +1,9 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 // SPDX-FileCopyrightText: NARF contributors
 // Linux kernel credits: see LICENSES.md.
+//
+// Interrupt setup follows Linux sound/hda/controllers/intel.c
+// (azx_acquire_irq), at ~/git/linux ecd997b0189a.
 
 //! Owned interrupt routing for native audio controllers. Firmware routing is
 //! optional; the bounded service timer also handles devices without an IRQ route.
@@ -10,6 +13,8 @@ use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use narf_bus::BusKind;
 use narf_bus::{BusDevice, BusDeviceCap, MmioRegion, MsixTable};
 use narf_capabilities::{Cap, Write};
+#[cfg(target_arch = "x86_64")]
+use narf_interrupts::shared_intx::{self, SharedLine, Trigger};
 use narf_interrupts::{dispatch, vector};
 
 #[derive(Debug, Copy, Clone)]
@@ -108,8 +113,9 @@ pub struct Route {
     state: Arc<State>,
     msix: Option<MsixTable>,
     msi: Option<(narf_memory::PhysAddr, u64)>,
+    /// The shared INTx line the handler was requested on.
     #[cfg(target_arch = "x86_64")]
-    gsi: Option<u32>,
+    line: Option<SharedLine>,
 }
 impl core::fmt::Debug for Route {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
@@ -152,16 +158,11 @@ impl Route {
             msix: None,
             msi: None,
             #[cfg(target_arch = "x86_64")]
-            gsi: None,
+            line: None,
         };
-        #[cfg(target_arch = "x86_64")]
-        // SAFETY: Interrupt controller initialization precedes PCI probing.
-        let target = unsafe { narf_interrupts::current_cpu_target_id() };
-        #[cfg(target_arch = "aarch64")]
-        let target = 0;
-        if !narf_interrupts::msi_target_reachable(target) {
-            return None;
-        }
+        // Linux `azx_acquire_irq`: `pci_alloc_irq_vectors(.., PCI_IRQ_MSI)`
+        // and `request_irq` with no affinity, so the interrupt core places
+        // the vector.
         if allow_msi && matches!(route.state.kind, Kind::Hda) {
             if let Ok(mut table) = narf_bus::enable_msix(cap, device) {
                 // SAFETY: exclusively claimed capability, handler installed.
@@ -170,7 +171,7 @@ impl Route {
                 }
                 if table.alloc_vector().is_some()
                     // SAFETY: Route owns the claimed device configuration and installs its handler before enabling IRQs.
-                    && unsafe { table.program_vector(0, target, v) }.is_ok()
+                    && unsafe { table.activate_vector(0, v, None) }.is_ok()
                 {
                     route.msix = Some(table);
                     // SAFETY: Route owns the claimed device configuration and installs its handler before enabling IRQs.
@@ -194,8 +195,8 @@ impl Route {
                     .ok()
                     .flatten()?;
                 route.msi = Some((cfg_phys, offset));
-                // SAFETY: owned config space, live handler and valid target.
-                if unsafe { narf_bus::msi::program_msi(&mut msi, target, v) }.is_ok()
+                // SAFETY: owned config space and live handler.
+                if unsafe { narf_bus::msi::activate_msi(&mut msi, v, None) }.is_ok()
                     // SAFETY: Route owns the claimed device configuration and installs its handler before enabling IRQs.
                     && unsafe { narf_bus::msi::enable(&msi) }.is_ok()
                 {
@@ -226,43 +227,48 @@ impl Route {
                 return None;
             }
             let gsi = irq.entry.source_index;
-            // PCI INTx lines may already be shared with USB or another audio
-            // function. Join the live vector without changing its destination.
-            // SAFETY: MADT/IOAPIC initialization precedes this claimed device's IRQ setup.
-            let (existing, _, flags) = unsafe { narf_acpi::ioapic::gsi_route(gsi) }?;
-            if flags & narf_acpi::ioapic::MASKED == 0 {
-                if flags & (0x700 | 0x800) != 0
-                    || flags & (narf_acpi::ioapic::POLARITY_LOW | narf_acpi::ioapic::TRIGGER_LEVEL)
-                        != (narf_acpi::ioapic::POLARITY_LOW | narf_acpi::ioapic::TRIGGER_LEVEL)
-                    || existing < 32
-                    || dispatch::installed_handler_names(existing).is_empty()
-                {
-                    return None;
+            let cookie = Arc::as_ptr(&route.state) as u64;
+            // INTx arrives on its line's vector, not the fresh one.
+            dispatch::remove_handler(v, "native-audio", cookie);
+            dispatch::synchronize_irq(v);
+            let _ = vector::free(v);
+            route.owns_vector = false;
+            // `request_irq(pci->irq, .., IRQF_SHARED, ..)` (azx_acquire_irq,
+            // and the ACP drivers alike): the line's descriptor, joined when
+            // another function holds it, else routed to the CPU the
+            // interrupt core chooses. PCI INTx is level, active low.
+            let trigger = Trigger {
+                level: true,
+                active_low: true,
+            };
+            // SAFETY: MADT/IOAPIC initialization precedes this claimed
+            // device's IRQ setup; `gsi` is its pin's `_PRT` route.
+            match unsafe { SharedLine::get_gsi(gsi, trigger) } {
+                Ok(line) => {
+                    route.vector = line.vector();
+                    line.request_irq("native-audio", cookie, handler).ok()?;
+                    route.line = Some(line);
                 }
-                dispatch::remove_handler(v, "native-audio", Arc::as_ptr(&route.state) as u64);
-                dispatch::synchronize_irq(v);
-                let _ = vector::free(v);
-                route.vector = existing;
-                route.owns_vector = false;
-                dispatch::install_handler_named(
-                    existing,
-                    "native-audio",
-                    Arc::as_ptr(&route.state) as u64,
-                    handler,
-                );
-            } else {
-                // SAFETY: masked route; fresh vector and handler are installed.
-                if !unsafe {
-                    narf_acpi::ioapic::route_gsi_to_vector(
-                        gsi,
-                        v,
-                        target,
-                        narf_acpi::ioapic::POLARITY_LOW | narf_acpi::ioapic::TRIGGER_LEVEL,
-                    )
-                } {
-                    return None;
+                Err(shared_intx::Error::Busy) => {
+                    // A live route programmed outside the shared-line
+                    // registry (another driver's INTx): join its vector
+                    // without changing its destination.
+                    // SAFETY: as above.
+                    let (existing, _, flags) = unsafe { narf_acpi::ioapic::gsi_route(gsi) }?;
+                    let level_low =
+                        narf_acpi::ioapic::POLARITY_LOW | narf_acpi::ioapic::TRIGGER_LEVEL;
+                    if flags & narf_acpi::ioapic::MASKED != 0
+                        || flags & (0x700 | 0x800) != 0
+                        || flags & level_low != level_low
+                        || existing < 32
+                        || dispatch::installed_handler_names(existing).is_empty()
+                    {
+                        return None;
+                    }
+                    route.vector = existing;
+                    dispatch::install_handler_named(existing, "native-audio", cookie, handler);
                 }
-                route.gsi = Some(gsi);
+                Err(_) => return None,
             }
             narf_bus::pci::clear_command(cap, device, narf_bus::pci::cmd::INTX_DISABLE).ok()?;
             Some(route)
@@ -289,27 +295,23 @@ impl Drop for Route {
                 }
             }
         }
-        // A shared INTx GSI is left routed; device sources are disabled by owner.
-        dispatch::remove_handler(self.vector, "native-audio", Arc::as_ptr(&self.state) as u64);
+        let cookie = Arc::as_ptr(&self.state) as u64;
+        #[cfg(target_arch = "x86_64")]
+        if let Some(line) = self.line.take() {
+            // `free_irq`: the last action masks the line, and the last
+            // reference to it frees its vector.
+            let _ = line.free_irq("native-audio", cookie);
+            return;
+        }
+        // A joined INTx vector is left routed; device sources are disabled by owner.
+        dispatch::remove_handler(self.vector, "native-audio", cookie);
         dispatch::synchronize_irq(self.vector);
         if self.owns_vector {
-            // If another driver joined our INTx line, retain its route/vector.
-            // It is safer to keep this boot-lifetime allocation than to recycle
-            // a vector still reachable from the shared physical interrupt.
+            // If another driver joined our vector, retain it. It is safer to
+            // keep this boot-lifetime allocation than to recycle a vector
+            // still reachable from a shared physical interrupt.
             if !dispatch::installed_handler_names(self.vector).is_empty() {
                 return;
-            }
-            #[cfg(target_arch = "x86_64")]
-            if let Some(gsi) = self.gsi {
-                // SAFETY: Device sources are masked; this route owns its configuration/handler.
-                unsafe {
-                    narf_acpi::ioapic::route_gsi_to_vector(
-                        gsi,
-                        self.vector,
-                        0,
-                        narf_acpi::ioapic::MASKED,
-                    );
-                }
             }
             let _ = vector::free(self.vector);
         }

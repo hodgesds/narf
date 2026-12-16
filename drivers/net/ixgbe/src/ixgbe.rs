@@ -1091,19 +1091,17 @@ struct LinkIrq {
     saved: Option<narf_bus::msix::MsixSavedState>,
 }
 
-/// Enable MSI-X with entry 0 delivering to the probing CPU (Linux
-/// gives the "other" cause the last vector after the queue vectors;
-/// the queues here are polled, so it is the only one).
+/// Enable MSI-X with entry 0 as the "other" cause vector (Linux
+/// gives it the last vector after the queue vectors; the queues here
+/// are polled, so it is the only one). `ixgbe_request_msix_irqs`
+/// requests it with no affinity hint: the interrupt core places it.
 fn enable_link_irq(cap: &Cap<BusDeviceCap, Write>, device: &BusDevice) -> Option<LinkIrq> {
     let mut table = enable_msix(cap, device).ok()?;
     let entry = table.alloc_vector()?;
     let vector = narf_interrupts::vector::alloc().ok()?;
-    // SAFETY: interrupt delivery is set up by Stage-4 boot; reading
-    // the current CPU's target id has no side effect.
-    let target = unsafe { narf_interrupts::current_cpu_target_id() };
     // SAFETY: probe owns the function's MSI-X table and config space;
     // `entry` came from `alloc_vector` on this table.
-    let armed = unsafe { table.program_vector(entry.vector, target, vector) }.is_ok()
+    let armed = unsafe { table.activate_vector(entry.vector, vector, None) }.is_ok()
         && unsafe { table.enable() }.is_ok();
     if !armed {
         let _ = narf_interrupts::vector::free(vector);

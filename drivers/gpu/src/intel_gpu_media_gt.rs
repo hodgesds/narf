@@ -1578,14 +1578,20 @@ impl<M: MmioWindow + Clone, A: crate::intel_gpu_guc_boot::BootAllocator + Clone>
                         Some(Err(_)) => return Err(MediaGucError::Probe),
                     }
                 }
-                // Every fence signals only after deregistration and the final
-                // TLB acknowledgement: each job fully retired. Its private
-                // store must also have landed through its own PPGTT.
+                // A fence signals at its breadcrumb (Linux xe/i915), while
+                // disable, deregistration and the retire invalidation are
+                // still owed: wait for every probe context to retire rather
+                // than failing the start. The scheduler's per-context
+                // deadlines bound the wait, and a retirement failure
+                // surfaces from the GT poll above. Only then must each
+                // private store have landed through its own PPGTT.
+                if !self.gt.idle() {
+                    return Ok(false);
+                }
                 if self
                     .probes
                     .iter()
                     .any(|probe| probe.result.verify().is_err())
-                    || !self.gt.idle()
                 {
                     return Err(MediaGucError::Probe);
                 }

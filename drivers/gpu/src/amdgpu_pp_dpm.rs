@@ -24,12 +24,14 @@
 //! `amdgpu_set_pp_dpm_*` parses it, and pins that domain's soft
 //! min/max to the level's frequency (Linux `smu_force_clk_levels`).
 //!
-//! Deliberate divergence from Linux: NARF applies a `pp_dpm_*` pin
-//! directly, without requiring `power_dpm_force_performance_level` to
-//! be `manual` first — `manual` is still refused by the force-level
-//! controls on every ASIC, and a later force-level write restores the
-//! AUTO bounds (0 / 0xffff) for GFXCLK, dropping any sclk pin. The pin
-//! is per-domain and last-writer-wins against the force-level bounds.
+//! On Navi22 a pin needs `power_dpm_force_performance_level` `manual`
+//! first, as in Linux (`smu_force_smuclk_levels`); a later force-level
+//! write restores that level's bounds, dropping the pin. Deliberate
+//! divergence from Linux on Navi31 and Navi48, whose force-level controls
+//! do not implement `manual`: a pin applies directly, and a later
+//! force-level write restores the AUTO bounds (0 / 0xffff) for GFXCLK,
+//! dropping any sclk pin. The pin is per-domain and last-writer-wins
+//! against the force-level bounds.
 //! A pin below a display-admitted floor is the writer's responsibility,
 //! as on Linux; nothing here re-runs display admission.
 //!

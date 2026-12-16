@@ -516,16 +516,183 @@ impl CrtcColor {
     }
 }
 
+/// The readiness `drm_poll` reports for a readable event.
+pub(crate) const EVENT_READY: u32 = narf_filesystem::POLL_IN | narf_filesystem::POLL_RDNORM;
+
+/// No hardware flip watched on a display (see [`DrmEventWait::flip`]).
+const NO_TICKET: u64 = u64::MAX;
+
+/// A DRM file's `event_wait` (Linux `struct drm_file::event_wait`, which
+/// `drm_poll` waits on) and what wakes it.
+///
+/// Linux moves an event onto `event_list` when the event is sent and wakes
+/// `event_wait` there (`drm_send_event_helper`, drivers/gpu/drm/drm_file.c).
+/// NARF queues an event when it is reserved and makes it readable once what it
+/// waits for has happened, so each of those transitions wakes this queue:
+///
+/// - a hardware flip of the display the front event waits for:
+///   [`FlipLog::complete`] wakes every file whose front event waits for a
+///   ticket the flip completed, as amdgpu_dm's pageflip interrupt sends the
+///   event (`dm_pflip_high_irq` → `drm_crtc_send_vblank_event`);
+/// - a simulated vblank, or the vblank count a WAIT_VBLANK / QUEUE_SEQUENCE
+///   event waits for: an hrtimer at that instant. That is how vkms drives its
+///   vblanks (`vkms_vblank_simulate` → `drm_crtc_handle_vblank` →
+///   `send_vblank_event`); NARF's vblank clocks are extrapolated from the
+///   timing generator rather than raised by a vblank interrupt;
+/// - an event queued already readable: woken as it is queued.
+///
+/// Only the front event is watched: `read` delivers events in queue order.
+#[repr(C)]
+pub(crate) struct DrmEventWait {
+    /// First field: [`event_timer_fired`] recovers the owner from it.
+    timer: narf_time::hrtimer::HrTimer,
+    wait: narf_lib::readiness::WaitQueue,
+    /// Per display, the flip ticket the front event waits for ([`NO_TICKET`]
+    /// when none). Written under the event queue's lock; read by
+    /// [`FlipLog::complete`] under that display's log lock.
+    flip: [AtomicU64; FLIP_DISPLAYS],
+}
+
+impl core::fmt::Debug for DrmEventWait {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("DrmEventWait")
+            .field("waiters", &self.wait.waiter_count())
+            .field("timer", &self.timer)
+            .finish()
+    }
+}
+
+/// The hrtimer of a [`DrmEventWait`] expired: the front event's simulated
+/// vblank (or predicted vblank count) is due. Runs in hard-IRQ context and
+/// only wakes the queue; the woken poller evaluates the event again.
+fn event_timer_fired(timer: &narf_time::hrtimer::HrTimer) -> narf_time::hrtimer::HrtimerRestart {
+    // SAFETY: only `DrmEventWait` uses this callback, and `timer` is the first
+    // field of that `repr(C)` struct, which `Drop` keeps alive until the
+    // timer is cancelled and its callback has returned.
+    let wait = unsafe { &*(timer as *const narf_time::hrtimer::HrTimer).cast::<DrmEventWait>() };
+    wait.wake();
+    narf_time::hrtimer::HrtimerRestart::NoRestart
+}
+
+impl DrmEventWait {
+    /// An idle `event_wait`. Flip completions reach it once it is
+    /// [registered](DrmEventWait::register).
+    pub(crate) fn new() -> Arc<Self> {
+        use narf_time::hrtimer::{ClockId, HrTimer, HrtimerMode};
+        Arc::new(Self {
+            timer: HrTimer::new(event_timer_fired, ClockId::Monotonic, HrtimerMode::ABS_HARD),
+            wait: narf_lib::readiness::WaitQueue::new(),
+            flip: [const { AtomicU64::new(NO_TICKET) }; FLIP_DISPLAYS],
+        })
+    }
+
+    /// Let the flip logs wake this queue until the registration drops (at the
+    /// file's release, in task context).
+    pub(crate) fn register(self: &Arc<Self>) -> DrmEventWaitRegistration {
+        EVENT_WAITS.lock().push(self.clone());
+        DrmEventWaitRegistration(self.clone())
+    }
+
+    /// The wait queue `poll`, `epoll` and a blocking `read` wait on.
+    pub(crate) fn queue(&self) -> &narf_lib::readiness::WaitQueue {
+        &self.wait
+    }
+
+    /// `wake_up_interruptible_poll(&file->event_wait, EPOLLIN | EPOLLRDNORM)`.
+    fn wake(&self) {
+        self.wait.wake(EVENT_READY);
+    }
+
+    /// Watch `(display, ticket)` for the front event, or no flip at all.
+    fn watch_flip(&self, front: Option<(u8, u64)>) {
+        let front = front.map(|(display, ticket)| (flip_slot(display), ticket));
+        for (slot, watched) in self.flip.iter().enumerate() {
+            let ticket = match front {
+                Some((display, ticket)) if display == slot => ticket,
+                _ => NO_TICKET,
+            };
+            watched.store(ticket, Ordering::SeqCst);
+        }
+    }
+
+    /// Wake at CLOCK_MONOTONIC `at` (at once if it has passed).
+    fn wake_at(&self, at: u64) {
+        use narf_time::hrtimer::{hrtimer_start_range_ns, HrtimerMode};
+        // SAFETY: the wait is Arc-allocated, never moves, and `Drop` cancels
+        // the timer and waits out its callback before the memory is freed.
+        unsafe { hrtimer_start_range_ns(&self.timer, at, 0, HrtimerMode::ABS) };
+    }
+
+    /// Stop the timer of an event that went away. A callback already running
+    /// wakes the queue once more, which a poller takes as a spurious wake.
+    fn cancel_timer(&self) {
+        let _ = narf_time::hrtimer::hrtimer_try_to_cancel(&self.timer);
+    }
+}
+
+impl Drop for DrmEventWait {
+    fn drop(&mut self) {
+        narf_time::hrtimer::hrtimer_cancel(&self.timer);
+    }
+}
+
+/// A [`DrmEventWait`] on [`EVENT_WAITS`]; dropping it takes it off.
+#[derive(Debug)]
+pub(crate) struct DrmEventWaitRegistration(Arc<DrmEventWait>);
+
+impl Drop for DrmEventWaitRegistration {
+    fn drop(&mut self) {
+        let removed = {
+            let mut waits = EVENT_WAITS.lock();
+            waits
+                .iter()
+                .position(|w| Arc::ptr_eq(w, &self.0))
+                .map(|index| waits.swap_remove(index))
+        };
+        // Released outside the IRQ-safe list lock.
+        drop(removed);
+    }
+}
+
+/// Every open DRM file's `event_wait`, for the flip logs to wake. Linux
+/// reaches the file through the pending event (`e->file_priv`); a NARF flip
+/// log knows only its tickets, so it asks each file which ticket its front
+/// event waits for. Entries are added and removed in task context only, so a
+/// completion never drops one.
+static EVENT_WAITS: narf_lib::sync::IrqSafeSpinLock<Vec<Arc<DrmEventWait>>> =
+    narf_lib::sync::IrqSafeSpinLock::new(Vec::new());
+
+/// Wake every file whose front event waits for a flip of `display` with a
+/// ticket up to `upto`. [`FlipLog::complete`] calls it under that display's
+/// log lock, as Linux sends flip events under `dev->event_lock`: a file that
+/// starts watching a ticket afterwards finds it completed when it looks again
+/// under the same lock ([`DrmEventQueue::arm_front`]).
+fn wake_flip_waiters(display: u8, upto: u64) {
+    let slot = flip_slot(display);
+    for wait in EVENT_WAITS.lock().iter() {
+        if wait.flip[slot].load(Ordering::SeqCst) <= upto {
+            wait.wake();
+        }
+    }
+}
+
 /// Flip-complete events owned by one open DRM primary-node file.
 ///
 /// Linux keeps `pending_event_list` and `event_list` on `struct drm_file`, not
 /// on `struct drm_device`. Keeping the queue per open is load-bearing: the
 /// event's `user_data` is an opaque pointer in the submitting process, so a
 /// later compositor must never consume an event left by the greeter.
+///
+/// Every change of the front event re-arms the owning file's
+/// [`DrmEventWait`] for it ([`DrmEventQueue::arm_front`]), so whatever queues
+/// or consumes an event also arranges the wake that makes the next one
+/// readable.
 #[derive(Debug)]
 pub(crate) struct DrmEventQueue {
     events: VecDeque<QueuedEvent>,
     event_space: usize,
+    /// The owning file's `event_wait`; `None` for a queue no file polls.
+    wait: Option<Arc<DrmEventWait>>,
     #[cfg(feature = "intel")]
     closed: bool,
 }
@@ -544,8 +711,8 @@ struct QueuedEvent {
 enum Wait {
     /// Only `deliver_at_ns` (a simulated vblank).
     Time,
-    /// A hardware flip of a display: (display, ticket, refresh period in ns).
-    Flip(u8, u64, u64),
+    /// A hardware flip of a display: (display, ticket).
+    Flip(u8, u64),
     /// A hardware vblank count on a CRTC (WAIT_VBLANK with an event, or
     /// CRTC_QUEUE_SEQUENCE when `sequence` is set).
     Vblank {
@@ -577,7 +744,9 @@ pub fn vblank_passed(seq: u64, target: u64) -> bool {
     seq.wrapping_sub(target) <= 1 << 23
 }
 
-/// Look again this soon while a vblank count is about to be reached.
+/// Look again this soon while a vblank count predicted reached is not: the
+/// clock was read again in between, or a variable-refresh clock that is not
+/// extrapolated. The vblank clocks raise no interrupt to wait for instead.
 const VBLANK_RECHECK_NS: u64 = 250_000;
 
 impl QueuedEvent {
@@ -587,7 +756,7 @@ impl QueuedEvent {
         let mut bytes = self.bytes;
         match self.wait {
             Wait::Time => return (self.deliver_at_ns <= now).then_some(bytes),
-            Wait::Flip(display, ticket, _) => {
+            Wait::Flip(display, ticket) => {
                 let stamp = flips(display).lock().stamp(ticket)?;
                 patch_vblank_event(&mut bytes, stamp.ns, stamp.sequence);
             }
@@ -620,13 +789,13 @@ impl QueuedEvent {
         Some(bytes)
     }
 
-    /// When a poller should look at this event again.
-    fn deadline(&self, now: u64) -> u64 {
-        match self.wait {
+    /// When a timer must wake a poller for this event: its simulated vblank,
+    /// or when the vblank count it waits for is predicted to begin. `None`
+    /// for a hardware flip, whose completion wakes the poller itself.
+    fn deadline(&self, now: u64) -> Option<u64> {
+        Some(match self.wait {
             Wait::Time => self.deliver_at_ns,
-            Wait::Flip(display, ticket, period_ns) => {
-                flips(display).lock().recheck_at(ticket, now, period_ns)
-            }
+            Wait::Flip(..) => return None,
             Wait::Vblank {
                 source,
                 crtc_id,
@@ -641,7 +810,7 @@ impl QueuedEvent {
                 }
                 _ => now,
             },
-        }
+        })
     }
 }
 
@@ -656,12 +825,22 @@ impl DrmEventQueue {
     const EVENT_SPACE_BYTES: usize = 4096;
     pub(crate) const FLIP_EVENT_BYTES: usize = 32;
 
+    /// A queue no file polls.
     pub(crate) fn new() -> Self {
         Self {
             events: VecDeque::new(),
             event_space: Self::EVENT_SPACE_BYTES,
+            wait: None,
             #[cfg(feature = "intel")]
             closed: false,
+        }
+    }
+
+    /// A file's queue, whose events wake `wait` as they become readable.
+    pub(crate) fn with_wait(wait: Arc<DrmEventWait>) -> Self {
+        Self {
+            wait: Some(wait),
+            ..Self::new()
         }
     }
 
@@ -680,8 +859,79 @@ impl DrmEventQueue {
             return Err(DrmEventQueueFull);
         }
         self.event_space -= event.bytes.len();
-        self.events.push_back(event);
+        self.push_charged(event);
         Ok(())
+    }
+
+    /// Queue an event whose space is already charged, and arrange the wake
+    /// that makes it readable if it is the new front.
+    fn push_charged(&mut self, event: QueuedEvent) {
+        self.events.push_back(event);
+        if self.events.len() == 1 {
+            self.arm_front(narf_time::wall::monotonic_ns());
+        }
+    }
+
+    /// Point the file's `event_wait` at the front event: wake it now if the
+    /// event is readable, else arrange the wake that makes it so — the flip
+    /// log of its hardware flip, or a timer at its (predicted) vblank.
+    ///
+    /// Runs under the queue lock on every change of the front event and on
+    /// every poll that finds it not yet readable (a vblank count predicted
+    /// from a clock read since may have moved). The flip watch is published
+    /// before the log is looked at again under its own lock, so a completion
+    /// either sees the watch or is seen here.
+    fn arm_front(&self, now: u64) {
+        let Some(wait) = self.wait.as_deref() else {
+            return;
+        };
+        let Some(front) = self.events.front() else {
+            wait.watch_flip(None);
+            wait.cancel_timer();
+            return;
+        };
+        if front.due(now).is_some() {
+            wait.watch_flip(None);
+            wait.cancel_timer();
+            wait.wake();
+            return;
+        }
+        match front.wait {
+            Wait::Flip(display, ticket) => {
+                wait.watch_flip(Some((display, ticket)));
+                if flips(display).lock().stamp(ticket).is_some() {
+                    wait.wake();
+                }
+                // Not a readiness source: a flip that never completes is
+                // reported (`note_flip_stalls`) when this wakes the poller.
+                wait.wake_at(now.saturating_add(FLIP_STALL_NS));
+            }
+            Wait::Time | Wait::Vblank { .. } => {
+                wait.watch_flip(None);
+                if let Some(at) = front.deadline(now) {
+                    wait.wake_at(at);
+                }
+            }
+        }
+    }
+
+    /// `drm_poll`'s mask at `now`, and whether the front event waits for a
+    /// hardware flip still to come (the caller reports an overdue one, with
+    /// [`note_flip_stalls`], outside this lock). A vblank-count event not yet
+    /// readable has its timer re-armed from the clock as read now.
+    pub(crate) fn poll(&self, now: u64) -> (u32, bool) {
+        let Some(front) = self.events.front() else {
+            return (0, false);
+        };
+        if front.due(now).is_some() {
+            return (EVENT_READY, false);
+        }
+        match front.wait {
+            Wait::Flip(..) => return (0, true),
+            Wait::Vblank { .. } => self.arm_front(now),
+            Wait::Time => {}
+        }
+        (0, false)
     }
 
     pub(crate) fn ensure_flip_event_space(
@@ -708,20 +958,17 @@ impl DrmEventQueue {
         self.events.back().map(|e| e.deliver_at_ns)
     }
 
-    /// When the earliest queued event should next be looked at: its
-    /// simulated-vblank time, or for a hardware flip still in progress the
-    /// next expected flip (see [`FlipLog::recheck_at`]).
-    ///
-    /// Keep returning an already-due deadline until the event is consumed.
-    /// A poller's readiness scan can race the deadline becoming due; returning
-    /// `None` after that race would let the caller park forever even though the
-    /// fd is now readable and no later edge will wake it.
+    /// When the front event's timer wakes its pollers: its simulated vblank
+    /// or predicted vblank count. `None` with nothing queued, or for a
+    /// hardware flip, which wakes them as it completes.
+    #[cfg(any(test, feature = "kernel-test", target_arch = "x86_64"))]
     pub(crate) fn next_event_deadline_ns(&self, now: u64) -> Option<u64> {
-        self.events.front().map(|e| e.deadline(now))
+        self.events.front().and_then(|e| e.deadline(now))
     }
 
     /// Whether the front event is due: its simulated vblank has arrived, or
-    /// its hardware flip has completed.
+    /// its hardware flip has completed. (Files poll with [`Self::poll`].)
+    #[cfg(any(test, feature = "kernel-test", target_arch = "x86_64"))]
     pub(crate) fn has_deliverable_event(&self, now: u64) -> bool {
         self.events.front().is_some_and(|e| e.due(now).is_some())
     }
@@ -732,6 +979,7 @@ impl DrmEventQueue {
         let bytes = self.events.front()?.due(now)?;
         self.events.pop_front();
         self.event_space += bytes.len();
+        self.arm_front(now);
         Some(bytes)
     }
 
@@ -747,6 +995,7 @@ impl DrmEventQueue {
         }
         self.events.pop_front();
         self.event_space += bytes.len();
+        self.arm_front(now);
         buf[..bytes.len()].copy_from_slice(&bytes);
         Some(bytes.len())
     }
@@ -815,7 +1064,7 @@ impl FlipEventReservation {
             self.pending = false;
             return;
         }
-        queue.events.push_back(QueuedEvent {
+        queue.push_charged(QueuedEvent {
             deliver_at_ns: stamp.ns,
             wait: Wait::Time,
             bytes,
@@ -843,10 +1092,6 @@ pub struct FlipStamp {
 }
 
 const FLIP_HISTORY: usize = 16;
-/// Look again this soon while a flip may be landing.
-const FLIP_RECHECK_NS: u64 = 250_000;
-/// A flip is expected to land within this long after its vblank.
-const FLIP_LANDING_NS: u64 = 2_000_000;
 
 /// Flip-complete events of a display that flips in hardware wait for the
 /// flip itself, as Linux sends them from the pageflip interrupt, rather than
@@ -856,6 +1101,9 @@ const FLIP_LANDING_NS: u64 = 2_000_000;
 /// free again too.
 #[derive(Debug)]
 pub struct FlipLog {
+    /// The display whose files' `event_wait`s a completion wakes; `None` for
+    /// a log no file's events wait on.
+    display: Option<u8>,
     reserved: u64,
     completed: u64,
     /// Recent completions as (highest ticket covered, stamp), oldest first.
@@ -879,8 +1127,10 @@ impl Default for FlipLog {
 }
 
 impl FlipLog {
+    /// A log no file's events wait on.
     pub const fn new() -> Self {
         Self {
+            display: None,
             reserved: 0,
             completed: 0,
             recent: [(0, FlipStamp { ns: 0, sequence: 0 }); FLIP_HISTORY],
@@ -889,6 +1139,14 @@ impl FlipLog {
             stall_reported: 0,
             stall_recovered: None,
         }
+    }
+
+    /// The log of display `display`, whose completions wake the DRM files
+    /// waiting on them.
+    const fn for_display(display: u8) -> Self {
+        let mut log = Self::new();
+        log.display = Some(display);
+        log
     }
 
     /// The ticket of the next submitted frame.
@@ -949,6 +1207,11 @@ impl FlipLog {
         }
         self.recent[self.len] = (upto, stamp);
         self.len += 1;
+        // drm_crtc_send_vblank_event: the flip-complete events of every
+        // ticket up to `upto` are readable now.
+        if let Some(display) = self.display {
+            wake_flip_waiters(display, upto);
+        }
     }
 
     /// Complete every reserved ticket at `ns` in the last known vblank: no
@@ -975,38 +1238,28 @@ impl FlipLog {
     pub fn last(&self) -> Option<FlipStamp> {
         self.len.checked_sub(1).map(|i| self.recent[i].1)
     }
-
-    /// When a poller waiting on `ticket` should look again: at once when it
-    /// has completed; shortly while a flip may be landing (just after a
-    /// vblank, phase-locked to the last completed flip); otherwise just after
-    /// the next vblank. Without a completed flip to lock to, shortly.
-    pub fn recheck_at(&self, ticket: u64, now: u64, period_ns: u64) -> u64 {
-        if let Some(stamp) = self.stamp(ticket) {
-            return stamp.ns.min(now);
-        }
-        let Some(last) = self.last().filter(|_| period_ns > 0) else {
-            return now + FLIP_RECHECK_NS;
-        };
-        let since = now.saturating_sub(last.ns) % period_ns;
-        if since < FLIP_LANDING_NS {
-            now + FLIP_RECHECK_NS
-        } else {
-            now + (period_ns - since) + FLIP_RECHECK_NS
-        }
-    }
 }
 
+/// Displays with a flip log.
+const FLIP_DISPLAYS: usize = 4;
+
 /// Hardware flips of the native displays, one log per display (pipe).
-pub static FLIPS: [narf_lib::sync::IrqSafeSpinLock<FlipLog>; 4] = [
-    narf_lib::sync::IrqSafeSpinLock::new(FlipLog::new()),
-    narf_lib::sync::IrqSafeSpinLock::new(FlipLog::new()),
-    narf_lib::sync::IrqSafeSpinLock::new(FlipLog::new()),
-    narf_lib::sync::IrqSafeSpinLock::new(FlipLog::new()),
+pub static FLIPS: [narf_lib::sync::IrqSafeSpinLock<FlipLog>; FLIP_DISPLAYS] = [
+    narf_lib::sync::IrqSafeSpinLock::new(FlipLog::for_display(0)),
+    narf_lib::sync::IrqSafeSpinLock::new(FlipLog::for_display(1)),
+    narf_lib::sync::IrqSafeSpinLock::new(FlipLog::for_display(2)),
+    narf_lib::sync::IrqSafeSpinLock::new(FlipLog::for_display(3)),
 ];
+
+/// The index of display `display`'s flip log (the last one for an
+/// out-of-range index).
+fn flip_slot(display: u8) -> usize {
+    usize::from(display).min(FLIP_DISPLAYS - 1)
+}
 
 /// Display `display`'s flip log (the last one for an out-of-range index).
 pub fn flips(display: u8) -> &'static narf_lib::sync::IrqSafeSpinLock<FlipLog> {
-    &FLIPS[usize::from(display).min(FLIPS.len() - 1)]
+    &FLIPS[flip_slot(display)]
 }
 
 /// How long after its commit a flip-complete event is overdue. A flip
@@ -1268,6 +1521,12 @@ pub struct Card {
     /// A native display backend that implements DRIVER_ATOMIC through the
     /// bridge's native atomic path (the Navi48 card sets it on publish).
     pub native_atomic: bool,
+    /// `drm_mode_config::async_page_flip`: the card takes
+    /// DRM_MODE_PAGE_FLIP_ASYNC on PAGE_FLIP and ATOMIC (amdgpu_dm sets it
+    /// in amdgpu_dm_mode_config_init; the Navi22 and Navi48 cards set it on
+    /// publish). GET_CAP reports it as DRM_CAP_ASYNC_PAGE_FLIP and, with
+    /// `native_atomic`, DRM_CAP_ATOMIC_ASYNC_PAGE_FLIP.
+    pub async_page_flip: bool,
     /// The CRTCs (by id) carrying the "VRR_ENABLED" property, with the value
     /// DRM last committed. Empty on cards that do not expose it.
     pub vrr_enabled: Vec<(u32, bool)>,
@@ -1532,6 +1791,7 @@ impl Card {
             intel_x_tiled: false,
             #[cfg(feature = "intel")]
             intel_tile4: false,
+            #[cfg(feature = "intel")]
             intel_ccs: None,
             #[cfg(feature = "intel")]
             intel_xr30: false,
@@ -1565,6 +1825,7 @@ impl Card {
             vblank_source: None,
             plane_formats: None,
             native_atomic: false,
+            async_page_flip: false,
             vrr_enabled: Vec::new(),
             crtc_color: Vec::new(),
             native_planes: Vec::new(),
@@ -1944,7 +2205,6 @@ impl Card {
     ) -> Result<(), DrmEventQueueFull> {
         const DRM_EVENT_FLIP_COMPLETE: u32 = 2;
         const EVENT_LEN: usize = DrmEventQueue::FLIP_EVENT_BYTES;
-        let period_ns = 1_000_000_000u64 / u64::from(self.crtc_refresh_hz(crtc_id));
         let mut e = [0u8; EVENT_LEN];
         e[0..4].copy_from_slice(&DRM_EVENT_FLIP_COMPLETE.to_le_bytes());
         e[4..8].copy_from_slice(&(EVENT_LEN as u32).to_le_bytes());
@@ -1952,7 +2212,7 @@ impl Card {
         e[28..32].copy_from_slice(&crtc_id.to_le_bytes());
         events.push(QueuedEvent {
             deliver_at_ns: 0,
-            wait: Wait::Flip(display, ticket, period_ns),
+            wait: Wait::Flip(display, ticket),
             bytes: e,
         })
     }
@@ -2009,6 +2269,41 @@ impl Card {
             },
             bytes: e,
         })
+    }
+
+    /// Queue the flip-complete event of an atomic commit that changed only
+    /// `crtc_id`'s cursor plane, on a card whose CRTC has a hardware vblank
+    /// clock: amdgpu_dm_commit_planes hands a cursor-only commit's event to
+    /// the CRTC (`acrtc->event`) and amdgpu_dm_crtc_handle_vblank sends it
+    /// at the next vblank with that vblank's time and count. Ok(false)
+    /// (nothing queued) when the CRTC has no running vblank clock; the
+    /// caller then completes the event as before.
+    pub(crate) fn queue_cursor_flip_event(
+        &self,
+        events: &mut DrmEventQueue,
+        user_data: u64,
+        crtc_id: u32,
+    ) -> Result<bool, DrmEventQueueFull> {
+        const DRM_EVENT_FLIP_COMPLETE: u32 = 2;
+        let (Some(source), Ok(now)) = (self.vblank_source, self.vblank_time(crtc_id)) else {
+            return Ok(false);
+        };
+        let mut e = [0u8; DrmEventQueue::FLIP_EVENT_BYTES];
+        e[0..4].copy_from_slice(&DRM_EVENT_FLIP_COMPLETE.to_le_bytes());
+        e[4..8].copy_from_slice(&(DrmEventQueue::FLIP_EVENT_BYTES as u32).to_le_bytes());
+        e[8..16].copy_from_slice(&user_data.to_le_bytes());
+        e[28..32].copy_from_slice(&crtc_id.to_le_bytes());
+        events.push(QueuedEvent {
+            deliver_at_ns: 0,
+            wait: Wait::Vblank {
+                source,
+                crtc_id,
+                target: now.count.wrapping_add(1),
+                sequence: false,
+            },
+            bytes: e,
+        })?;
+        Ok(true)
     }
 
     // ── Connector / CRTC getters ──────────────────────────────────────
@@ -3851,5 +4146,270 @@ pub mod tests {
     kernel_test_in!(
         "drivers/gpu/drm/card",
         smoke_intel_framebuffer_row_copy_spans_pages
+    );
+
+    #[derive(Default)]
+    struct WakeCount(core::sync::atomic::AtomicUsize);
+
+    impl alloc::task::Wake for WakeCount {
+        fn wake(self: Arc<Self>) {
+            self.0.fetch_add(1, Ordering::SeqCst);
+        }
+        fn wake_by_ref(self: &Arc<Self>) {
+            self.0.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+
+    fn counting_waker() -> (Arc<WakeCount>, core::task::Waker) {
+        let count = Arc::new(WakeCount::default());
+        (count.clone(), core::task::Waker::from(count))
+    }
+
+    /// Run due timers until `done`, as executor rounds do while a task
+    /// parks; give up after `ns`.
+    fn run_timers_until(mut done: impl FnMut() -> bool, ns: u64) -> bool {
+        let deadline = narf_time::Deadline::after_ns(ns);
+        loop {
+            if done() {
+                return true;
+            }
+            if deadline.expired() {
+                return done();
+            }
+            let _ = narf_time::hrtimer::hrtimer_run_softirq();
+            core::hint::spin_loop();
+        }
+    }
+
+    const POLLER: u64 = 0xE7E7_0001;
+
+    /// A simulated vblank's flip event (vkms: `vkms_vblank_simulate`, an
+    /// hrtimer) wakes its poller when the vblank comes, and not before.
+    fn event_wait_wakes_a_poller_at_the_simulated_vblank() -> TestResult {
+        let wait = DrmEventWait::new();
+        let mut queue = DrmEventQueue::with_wait(wait.clone());
+        let at = narf_time::wall::monotonic_ns() + 2_000_000;
+        let queued = queue.push(QueuedEvent {
+            deliver_at_ns: at,
+            wait: Wait::Time,
+            bytes: [0; 32],
+        });
+        if queued.is_err() {
+            return TestResult::Fail("simulated-vblank event not queued");
+        }
+        let (count, waker) = counting_waker();
+        let level = || queue.poll(narf_time::wall::monotonic_ns()).0;
+        if wait
+            .queue()
+            .arm(POLLER, EVENT_READY, &waker, level)
+            .is_ready()
+        {
+            wait.queue().disarm(POLLER);
+            return TestResult::Fail("event readable before its vblank");
+        }
+        let woke = run_timers_until(|| count.0.load(Ordering::SeqCst) != 0, 1_000_000_000);
+        let now = narf_time::wall::monotonic_ns();
+        wait.queue().disarm(POLLER);
+        if !woke {
+            return TestResult::Fail("no wake at the simulated vblank");
+        }
+        if now < at || queue.poll(now).0 != EVENT_READY {
+            return TestResult::Fail("woken before the event was readable");
+        }
+        TestResult::Pass
+    }
+    kernel_test_in!(
+        "drivers/gpu/drm/event_wait",
+        event_wait_wakes_a_poller_at_the_simulated_vblank
+    );
+
+    /// Start of the fixture CRTC's timing, and its frame time.
+    static VBLANK_BASE_NS: AtomicU64 = AtomicU64::new(0);
+    const VBLANK_PERIOD_NS: u64 = 1_000_000;
+
+    /// A driver vblank clock extrapolated from the timing generator, as
+    /// amdgpu's is: the count at any instant follows from the frame time.
+    fn extrapolated_vblank(_crtc: u32) -> Option<VblankTime> {
+        let base = VBLANK_BASE_NS.load(Ordering::Acquire);
+        let count = narf_time::wall::monotonic_ns().saturating_sub(base) / VBLANK_PERIOD_NS;
+        let start_ns = base + count * VBLANK_PERIOD_NS;
+        Some(VblankTime {
+            count,
+            start_ns,
+            ns: start_ns + VBLANK_PERIOD_NS / 10,
+            period_ns: VBLANK_PERIOD_NS,
+        })
+    }
+
+    /// A WAIT_VBLANK / QUEUE_SEQUENCE event wakes its poller when the
+    /// vblank count it waits for begins (`drm_handle_vblank` →
+    /// `drm_handle_vblank_events`), with the event readable at that wake.
+    fn event_wait_wakes_a_poller_at_the_vblank_count() -> TestResult {
+        VBLANK_BASE_NS.store(narf_time::wall::monotonic_ns(), Ordering::Release);
+        let Some(clock) = extrapolated_vblank(0) else {
+            return TestResult::Fail("fixture vblank clock stopped");
+        };
+        let wait = DrmEventWait::new();
+        let mut queue = DrmEventQueue::with_wait(wait.clone());
+        let queued = queue.push(QueuedEvent {
+            deliver_at_ns: 0,
+            wait: Wait::Vblank {
+                source: extrapolated_vblank,
+                crtc_id: 7,
+                target: clock.count + 3,
+                sequence: false,
+            },
+            bytes: [0; 32],
+        });
+        if queued.is_err() {
+            return TestResult::Fail("vblank event not queued");
+        }
+        let (count, waker) = counting_waker();
+        let level = || queue.poll(narf_time::wall::monotonic_ns()).0;
+        if wait
+            .queue()
+            .arm(POLLER, EVENT_READY, &waker, level)
+            .is_ready()
+        {
+            wait.queue().disarm(POLLER);
+            return TestResult::Fail("event readable before its vblank count");
+        }
+        let woke = run_timers_until(|| count.0.load(Ordering::SeqCst) != 0, 1_000_000_000);
+        let now = narf_time::wall::monotonic_ns();
+        wait.queue().disarm(POLLER);
+        if !woke {
+            return TestResult::Fail("no wake at the vblank count");
+        }
+        if queue.poll(now).0 != EVENT_READY {
+            return TestResult::Fail("woken before the vblank count began");
+        }
+        TestResult::Pass
+    }
+    kernel_test_in!(
+        "drivers/gpu/drm/event_wait",
+        event_wait_wakes_a_poller_at_the_vblank_count
+    );
+
+    /// Only the flip the front event waits for wakes the file, and reading
+    /// that event points the wait at the next one.
+    fn event_wait_follows_the_front_flip_event() -> TestResult {
+        let wait = DrmEventWait::new();
+        let _registration = wait.register();
+        let mut queue = DrmEventQueue::with_wait(wait.clone());
+        let mut card = Card::new("test", "test", (1, 0, 0));
+        // Display 2's log: nothing else in the test image presents there.
+        let (first, second) = {
+            let mut log = flips(2).lock();
+            (log.reserve(), log.reserve())
+        };
+        if card
+            .queue_hw_flip_event(&mut queue, 1, 9, 2, first)
+            .is_err()
+            || card
+                .queue_hw_flip_event(&mut queue, 2, 9, 2, second)
+                .is_err()
+        {
+            return TestResult::Fail("flip events not queued");
+        }
+        let (count, waker) = counting_waker();
+        let wakes = || count.0.load(Ordering::SeqCst);
+        let _ = wait
+            .queue()
+            .arm_persistent(POLLER, EVENT_READY, &waker, || 0);
+        let result = (|| {
+            let other = flips(1).lock().reserve();
+            complete_flip_ticket(1, Some(other));
+            if wakes() != 0 {
+                return TestResult::Fail("another display's flip woke the file");
+            }
+            complete_flip_ticket(2, Some(first));
+            if wakes() != 1 {
+                return TestResult::Fail("the front event's flip did not wake the file once");
+            }
+            let mut buf = [0u8; 32];
+            if queue.read_deliverable_event(narf_time::wall::monotonic_ns(), &mut buf) != Some(32)
+                || queue.poll(narf_time::wall::monotonic_ns()).0 != 0
+                || wakes() != 1
+            {
+                return TestResult::Fail(
+                    "reading the first event did not leave the second pending",
+                );
+            }
+            complete_flip_ticket(2, Some(second));
+            if wakes() != 2 {
+                return TestResult::Fail("the next front event's flip did not wake the file");
+            }
+            TestResult::Pass
+        })();
+        wait.queue().disarm(POLLER);
+        result
+    }
+    kernel_test_in!(
+        "drivers/gpu/drm/event_wait",
+        event_wait_follows_the_front_flip_event
+    );
+
+    /// A closed file's wait leaves the flip logs' wake list, and its
+    /// registration releases the reference the list held.
+    fn event_wait_leaves_the_flip_wake_list_on_close() -> TestResult {
+        let wait = DrmEventWait::new();
+        let registration = wait.register();
+        let listed = EVENT_WAITS.lock().iter().any(|w| Arc::ptr_eq(w, &wait));
+        drop(registration);
+        let gone = !EVENT_WAITS.lock().iter().any(|w| Arc::ptr_eq(w, &wait));
+        if !listed || !gone || Arc::strong_count(&wait) != 1 {
+            return TestResult::Fail("event wait not added to and removed from the wake list");
+        }
+        TestResult::Pass
+    }
+    kernel_test_in!(
+        "drivers/gpu/drm/event_wait",
+        event_wait_leaves_the_flip_wake_list_on_close
+    );
+
+    /// An Intel flip latched by the display worker publishes its event
+    /// readable, and the publication wakes the file's poller.
+    #[cfg(feature = "intel")]
+    fn intel_flip_reservation_completion_wakes_the_poller() -> TestResult {
+        let wait = DrmEventWait::new();
+        let queue = Arc::new(narf_lib::sync::IrqSafeSpinLock::new(
+            DrmEventQueue::with_wait(wait.clone()),
+        ));
+        let Ok(reservation) = FlipEventReservation::reserve(&queue) else {
+            return TestResult::Fail("flip event space not reserved");
+        };
+        let (count, waker) = counting_waker();
+        let level = || queue.lock().poll(narf_time::wall::monotonic_ns()).0;
+        if wait
+            .queue()
+            .arm(POLLER, EVENT_READY, &waker, level)
+            .is_ready()
+        {
+            wait.queue().disarm(POLLER);
+            return TestResult::Fail("reserved event readable before its latch");
+        }
+        let now = narf_time::wall::monotonic_ns();
+        reservation.complete(
+            0x1A7C,
+            9,
+            FlipStamp {
+                ns: now,
+                sequence: 3,
+            },
+        );
+        let woke = count.0.load(Ordering::SeqCst) != 0;
+        wait.queue().disarm(POLLER);
+        if !woke {
+            return TestResult::Fail("latched flip's event did not wake the poller");
+        }
+        if queue.lock().poll(now).0 != EVENT_READY {
+            return TestResult::Fail("latched flip's event not readable");
+        }
+        TestResult::Pass
+    }
+    #[cfg(feature = "intel")]
+    kernel_test_in!(
+        "drivers/gpu/drm/event_wait",
+        intel_flip_reservation_completion_wakes_the_poller
     );
 }

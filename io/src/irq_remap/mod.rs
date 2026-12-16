@@ -1,7 +1,10 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 // Copyright (C) 2026 Daniel Hodges
 // Related Linux source (v7.4-rc5): drivers/iommu/irq_remapping.c
-//   (irq_remapping_prepare / irq_remapping_enable, `intremap=`).
+//   (irq_remapping_prepare / irq_remapping_enable, `intremap=`),
+//   drivers/iommu/intel/dmar.c (dmar_set_interrupt,
+//   enable_drhd_fault_handling), arch/x86/kernel/apic/msi.c
+//   (dmar_alloc_hwirq, dmar_msi_controller).
 //   https://github.com/torvalds/linux/blob/v7.4-rc5/drivers/iommu/irq_remapping.c
 
 //! Interrupt remapping bring-up: which IOMMU backend turns remapping on,
@@ -112,9 +115,18 @@ pub fn provoked_faults() -> u64 {
 /// `dmar%d`).
 pub const VTD_FAULT_IRQ_NAME: &str = "dmar";
 
-/// Route the units' fault events to a vector of their own on this CPU
-/// (Linux `dmar_set_interrupt`, from `enable_drhd_fault_handling`).
+/// Route the units' fault events to a vector of their own (Linux
+/// `dmar_set_interrupt`, from `enable_drhd_fault_handling`), on the CPU
+/// the interrupt core chooses: `dmar_alloc_hwirq` allocates an unmanaged
+/// interrupt with the default affinity and the vector domain places it at
+/// `request_irq`; `msi_domain_set_affinity` moves it later. Recorded
+/// faults are cleared once it is live.
+///
+/// LINUX-GAP: Linux allocates on the unit's NUMA node (`iommu->node`, from
+/// the DMAR RHSA); the units carry none here, so the descriptor has no
+/// node.
 fn vtd_fault_interrupt(chip: &'static vtd::VtdIr) {
+    use narf_interrupts::affinity::{self, AffinityError, Retarget};
     let Ok(vector) = narf_interrupts::vector::alloc() else {
         let _ = writeln!(
             narf_console::Writer,
@@ -123,11 +135,34 @@ fn vtd_fault_interrupt(chip: &'static vtd::VtdIr) {
         return;
     };
     narf_interrupts::dispatch::install_handler_named(vector, VTD_FAULT_IRQ_NAME, 0, vtd_fault_isr);
-    // SAFETY: the local APIC is up (remapping comes up after it).
-    let dest = unsafe { narf_interrupts::current_cpu_target_id() };
-    if !chip.set_fault_interrupt(vector, dest) {
+    let started = affinity::irq_domain_alloc_desc(vector, None, None).is_ok()
+        && affinity::irq_startup(vector, &mut |cpu, _masked| {
+            let dest = narf_interrupts::apic_id_of_cpu(cpu).ok_or(AffinityError::Chip)?;
+            if !chip.program_fault_interrupt(vector, dest) {
+                return Err(AffinityError::Chip);
+            }
+            Ok(Some(Retarget {
+                kind: "DMAR-MSI",
+                retarget: vtd_fault_retarget,
+                cookie: 0,
+            }))
+        })
+        .is_ok();
+    if !started {
         narf_interrupts::dispatch::remove_handler(vector, VTD_FAULT_IRQ_NAME, 0);
         let _ = narf_interrupts::vector::free(vector);
+        return;
+    }
+    // Clear any previous faults (`enable_drhd_fault_handling`).
+    chip.handle_fault_interrupt();
+}
+
+/// [`Retarget`](narf_interrupts::affinity::Retarget) of the VT-d
+/// fault-event interrupt: move every unit's to logical CPU `cpu`.
+fn vtd_fault_retarget(_cookie: u64, _vector: u8, cpu: usize) -> bool {
+    match (vtd_chip(), narf_interrupts::apic_id_of_cpu(cpu)) {
+        (Some(chip), Some(dest)) => chip.retarget_fault_interrupt(dest),
+        _ => false,
     }
 }
 

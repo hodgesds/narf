@@ -127,6 +127,9 @@ pub mod txq {
     pub struct TxSkbInfo {
         pub priority: u32,
         pub rx_queue: Option<u16>,
+        /// `skb->tstamp` as Earliest Departure Time (monotonic ns); 0 = no
+        /// pacing delay. Mirrors `narf_net::txq::TxSkbInfo::edt_ns`.
+        pub edt_ns: u64,
     }
 
     /// `struct netdev_queue`: a kernel `narf_net::txq::TxQueue` by handle.

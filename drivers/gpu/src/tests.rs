@@ -247,6 +247,34 @@ fn smoke_amdgpu_pci_matches_registered() -> TestResult {
             return TestResult::Fail("missing RDNA4 PCI match");
         }
     }
+    // The shared identity table the loadable registration walks
+    // (`amdgpu_pci_ids::pci_matches`) is exactly the exact-match set
+    // registered above: no duplicates, no Navi31 USB function, and
+    // its RDNA4 list pinned to `KNOWN_DEVICES`.
+    {
+        use crate::amdgpu::pci_ids;
+        let matches: alloc::vec::Vec<u16> = pci_ids::pci_matches().collect();
+        if matches.len() != 70 {
+            return TestResult::Fail("amdgpu pci_matches count drifted");
+        }
+        for (index, did) in matches.iter().enumerate() {
+            if *did == amdgpu::NAVI31_USB || matches[index + 1..].contains(did) {
+                return TestResult::Fail("amdgpu pci_matches duplicate or USB function");
+            }
+            if !regs.iter().any(|m| {
+                matches!(m.kind, MatchKind::VendorDevice { vendor: 0x1002, device } if device == *did)
+            }) {
+                return TestResult::Fail("pci_matches row not registered built-in");
+            }
+        }
+        if pci_ids::RDNA4_KNOWN_DIDS.len() != crate::amdgpu_rdna4::KNOWN_DEVICES.len()
+            || crate::amdgpu_rdna4::KNOWN_DEVICES
+                .iter()
+                .any(|known| !pci_ids::RDNA4_KNOWN_DIDS.contains(&known.did))
+        {
+            return TestResult::Fail("RDNA4_KNOWN_DIDS drifted from KNOWN_DEVICES");
+        }
+    }
     let class_match = regs.iter().any(|m| {
         matches!(
             m.kind,
@@ -7500,9 +7528,9 @@ kernel_test_in!("drivers/gpu/drm", smoke_drm_flip_event_format);
 /// compositor that PAGE_FLIPs, waits for completion, then repaints must be
 /// throttled to the mode's refresh rate. Back-to-back flips on one crtc queue
 /// completion events one refresh interval apart, so the SECOND flip's event is
-/// NOT immediately deliverable — `poll_deadline` reports the future vblank and
-/// the DRM-fd poll parks until then instead of spinning. The first flip after
-/// idle stays immediate (no added latency).
+/// NOT immediately deliverable — the file's `event_wait` timer is set for the
+/// future vblank and the DRM-fd poll parks until then instead of spinning. The
+/// first flip after idle stays immediate (no added latency).
 fn smoke_drm_flip_event_vblank_paced() -> TestResult {
     use crate::drm::card::DrmEventQueue;
     let mut card = make_test_card_for_ioctl();
@@ -7538,13 +7566,9 @@ fn smoke_drm_flip_event_vblank_paced() -> TestResult {
     if !events.has_deliverable_event(first_at) {
         return TestResult::Fail("first flip not deliverable at its own vblank");
     }
-    // The expired deadline remains visible until read. This closes poll's
-    // scan-to-park race: if the event becomes due just after a scan reported
-    // no readiness, the subsequent deadline lookup must force an immediate
-    // retry instead of returning None and permitting an infinite park.
     match events.next_event_deadline_ns(first_at) {
         Some(d) if d == first_at => {}
-        _ => return TestResult::Fail("due flip stopped publishing its deadline before read"),
+        _ => return TestResult::Fail("due flip lost its vblank time before read"),
     }
     if events.pop_deliverable_event(first_at).is_none() {
         return TestResult::Fail("first flip did not pop at its vblank");
@@ -7552,10 +7576,10 @@ fn smoke_drm_flip_event_vblank_paced() -> TestResult {
     if events.has_deliverable_event(first_at) {
         return TestResult::Fail("second flip deliverable too early — pacing broken");
     }
-    // ...and poll_deadline points a parked poll at the second flip's vblank.
+    // ...and the event timer wakes a parked poll at the second flip's vblank.
     match events.next_event_deadline_ns(first_at) {
         Some(d) if d == second_at && d > first_at => {}
-        _ => return TestResult::Fail("poll_deadline is not the paced second-flip vblank"),
+        _ => return TestResult::Fail("event timer is not the paced second-flip vblank"),
     }
     TestResult::Pass
 }
@@ -7657,50 +7681,6 @@ fn smoke_drm_flip_log_completes_in_order() -> TestResult {
 }
 kernel_test_in!("drivers/gpu/drm", smoke_drm_flip_log_completes_in_order);
 
-/// A poller waiting for a hardware flip looks again just after the next
-/// vblank (phase-locked to the last flip), or shortly while one may be
-/// landing; a completed flip is due at once.
-fn smoke_drm_flip_log_recheck_tracks_vblank() -> TestResult {
-    use crate::drm::card::{FlipLog, FlipStamp};
-    const PERIOD: u64 = 16_666_666;
-    let mut log = FlipLog::new();
-    let t = log.reserve();
-    if log.recheck_at(t, 5_000_000, PERIOD) != 5_250_000 {
-        return TestResult::Fail("no flip to lock to: recheck shortly");
-    }
-    let last = log.reserve();
-    log.complete(
-        last,
-        FlipStamp {
-            ns: 100_000_000,
-            sequence: 1,
-        },
-    );
-    let t = log.reserve();
-    // 1 ms after a vblank: the flip may be landing.
-    if log.recheck_at(t, 100_000_000 + PERIOD + 1_000_000, PERIOD)
-        != 100_000_000 + PERIOD + 1_250_000
-    {
-        return TestResult::Fail("landing window not rechecked shortly");
-    }
-    // 6 ms after a vblank: sleep to just after the next one.
-    if log.recheck_at(t, 100_000_000 + 6_000_000, PERIOD) != 100_000_000 + PERIOD + 250_000 {
-        return TestResult::Fail("not parked until the next vblank");
-    }
-    log.complete(
-        t,
-        FlipStamp {
-            ns: 140_000_000,
-            sequence: 3,
-        },
-    );
-    if log.recheck_at(t, 150_000_000, PERIOD) != 140_000_000 {
-        return TestResult::Fail("completed flip not due at once");
-    }
-    TestResult::Pass
-}
-kernel_test_in!("drivers/gpu/drm", smoke_drm_flip_log_recheck_tracks_vblank);
-
 /// The flip-complete event of a hardware flip stays unreadable however late
 /// it is until its flip completes, then carries that flip's CLOCK_MONOTONIC
 /// time and vblank count, as amdgpu_dm's pageflip handler sends it.
@@ -7726,9 +7706,12 @@ fn smoke_drm_hw_flip_event_waits_for_flip() -> TestResult {
     {
         return TestResult::Fail("event readable before its flip");
     }
-    let now = narf_time::wall::monotonic_ns();
-    if events.next_event_deadline_ns(now).is_none_or(|d| d <= now) {
-        return TestResult::Fail("pending flip gave a poller no future deadline");
+    // No timer stands in for the flip: its completion wakes the poller.
+    if events
+        .next_event_deadline_ns(narf_time::wall::monotonic_ns())
+        .is_some()
+    {
+        return TestResult::Fail("pending hardware flip armed a recheck deadline");
     }
     flips(3).lock().complete(
         ticket,
@@ -7756,6 +7739,96 @@ fn smoke_drm_hw_flip_event_waits_for_flip() -> TestResult {
     TestResult::Pass
 }
 kernel_test_in!("drivers/gpu/drm", smoke_drm_hw_flip_event_waits_for_flip);
+
+static CURSOR_VBLANK: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+fn cursor_vblank(crtc_id: u32) -> Option<crate::drm::card::VblankTime> {
+    let count = CURSOR_VBLANK.load(core::sync::atomic::Ordering::SeqCst);
+    (crtc_id == 1).then_some(crate::drm::card::VblankTime {
+        count,
+        start_ns: count * 1_000_000,
+        ns: count * 1_000_000 + 100_000,
+        period_ns: 1_000_000,
+    })
+}
+
+/// A cursor-only commit's event (amdgpu_dm_commit_planes hands it to the
+/// CRTC; amdgpu_dm_crtc_handle_vblank sends it): due at the next hardware
+/// vblank with that vblank's time and count, never at once; it neither
+/// completes nor overtakes a primary flip still pending on the CRTC, so a
+/// compositor cannot present its next frame before that flip lands.
+/// Without a vblank clock nothing is queued (the caller's old path).
+fn smoke_drm_cursor_only_event_waits_for_next_vblank() -> TestResult {
+    use crate::drm::card::{flips, DrmEventQueue, FlipStamp};
+    use core::sync::atomic::Ordering::SeqCst;
+    let mut card = make_test_card_for_ioctl();
+    if card
+        .queue_cursor_flip_event(&mut DrmEventQueue::new(), 1, 1)
+        .ok()
+        != Some(false)
+    {
+        return TestResult::Fail("cursor event queued without a vblank clock");
+    }
+    card.vblank_source = Some(cursor_vblank);
+    CURSOR_VBLANK.store(100, SeqCst);
+    let mut events = DrmEventQueue::new();
+    if card.queue_cursor_flip_event(&mut events, 7, 1).ok() != Some(true) {
+        return TestResult::Fail("cursor event not queued");
+    }
+    if events.has_deliverable_event(u64::MAX) {
+        return TestResult::Fail("cursor event due in the current vblank");
+    }
+    CURSOR_VBLANK.store(101, SeqCst);
+    let mut buf = [0u8; 32];
+    if events.read_deliverable_event(0, &mut buf) != Some(32) {
+        return TestResult::Fail("cursor event not due at the next vblank");
+    }
+    let rd32 = |b: &[u8; 32], o: usize| u32::from_le_bytes(b[o..o + 4].try_into().unwrap());
+    // Vblank 101's time: 101.1 ms.
+    if rd32(&buf, 0) != 2
+        || rd32(&buf, 16) != 0
+        || rd32(&buf, 20) != 101_100
+        || rd32(&buf, 24) != 101
+        || buf[8] != 7
+    {
+        return TestResult::Fail("cursor event not stamped with its vblank");
+    }
+    // Behind a pending primary flip.
+    let ticket = flips(3).lock().reserve();
+    let mut events = DrmEventQueue::new();
+    if card
+        .queue_hw_flip_event(&mut events, 1, 1, 3, ticket)
+        .is_err()
+        || card.queue_cursor_flip_event(&mut events, 2, 1).ok() != Some(true)
+    {
+        return TestResult::Fail("events not queued");
+    }
+    CURSOR_VBLANK.store(105, SeqCst);
+    if events.has_deliverable_event(u64::MAX) || flips(3).lock().stamp(ticket).is_some() {
+        return TestResult::Fail("cursor event completed or overtook the pending flip");
+    }
+    flips(3).lock().complete(
+        ticket,
+        FlipStamp {
+            ns: 103_100_000,
+            sequence: 103,
+        },
+    );
+    let mut first = [0u8; 32];
+    let mut second = [0u8; 32];
+    if events.read_deliverable_event(0, &mut first) != Some(32)
+        || events.read_deliverable_event(0, &mut second) != Some(32)
+        || first[8] != 1
+        || second[8] != 2
+        || rd32(&second, 24) != 105
+    {
+        return TestResult::Fail("flip then cursor event out of order");
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "drivers/gpu/drm",
+    smoke_drm_cursor_only_event_waits_for_next_vblank
+);
 
 /// The flip event as a COMPOSITOR sees it: through `poll`/`read` on the
 /// card node, not by reaching into `Card::events`.
