@@ -2809,6 +2809,43 @@ ring empty; the pump's next run completes it.
 
 The igc, igb and e1000 receive pumps use this model.
 
+### 3.8 Kernel TLS record layer (`ktls`)
+
+`narf_net::ktls` is the socket-free half of Linux's `net/tls` software
+path (v7.3): uapi constants (`SOL_TLS`, `TLS_TX` … `TLS_TX_MAX_PAYLOAD_LEN`,
+`TLS_SET/GET_RECORD_TYPE`, versions, `TLS_CIPHER_*` 51–58) and
+`cipher_desc(cipher)` (Linux's `tls_cipher_desc`: iv / key / salt / tag /
+rec_seq sizes, crypto-info length, crypto API name).
+
+- `validate_conf(optval, this, alt) -> Result<(&CipherDesc, update), ConfError>`:
+  the checks `do_tls_setsockopt_conf` runs before any crypto, in Linux's
+  order (short → `EINVAL`; a configured TLS 1.2 direction → `EBUSY`; a
+  rekey must keep version and cipher; `validate_crypto_info`; length must
+  equal the cipher's struct). `ConfError::rekey` marks the
+  `Tls{Tx,Rx}RekeyError` cases.
+- `RecordCipher::new(desc, optval)` allocates and keys the AEAD with
+  `narf_crypto::api::alloc_aead(desc.alg)` (`gcm(aes)`, `ccm(aes)` with
+  Linux's 16-byte IV, `rfc7539(chacha20,poly1305)`; SM4 / ARIA resolve
+  only if registered, else `ENOENT`). `seal(type, data) -> Sealed { wire,
+  seq_wrapped }` frames one record (TLS 1.2 AES: nonce = salt + the 8-byte
+  crypto_info IV, sent as the explicit nonce and incremented per record,
+  13-byte AAD; TLS 1.3 and ChaCha20: nonce = IV XOR sequence;
+  TLS 1.3: outer type 23, inner type byte, 5-byte AAD). `open(record) ->
+  Opened { content_type, data, padded }` reverses it (`EBADMSG` on
+  authentication failure or an all-zero TLS 1.3 plaintext).
+  `crypto_info()` is the `getsockopt` read-back with the live IV and
+  sequence. Keys, IVs and plaintext are `Zeroizing`.
+- `parse_header(prot, buf) -> Result<Option<len>, errno>` is
+  `tls_rx_msg_size`: waits for `prepend_size` bytes; `EMSGSIZE` past
+  2^14 + overhead, `EBADMSG` below tag (+ explicit nonce), `EINVAL` for a
+  version other than `03 03`.
+- `stats`: the per-namespace `LINUX_MIB_TLS*` counters and
+  `render(ns)` for `/proc/net/tls_stat` (`%-32s\t%lu` in `tls_mib_list`
+  order).
+
+The socket glue (TCP_ULP, `SOL_TLS`, send/receive/poll/splice) is the
+userspace crate's (`userspace/specification/spec.md` §3.8).
+
 ## 4. Invariants & safety properties
 
 - A frame buffer is owned by exactly one holder at a time — either
