@@ -3844,9 +3844,14 @@ the entries below are a dated log.
   quarantines VRAM).
 - Runtime controls: `power_dpm_force_performance_level` (every Linux level
   but `perf_determinism`; `low`/`high` pin GFXCLK, UCLK and SOCCLK, as
-  `smu_v11_0_set_performance_level`) and `pp_features` (Linux's PMFW table;
-  policy-owned bits only),
-  on `card<N>/` and `card<N>/device/`.
+  `smu_v11_0_set_performance_level`), `pp_dpm_*` level masks under `manual`
+  (`amdgpu_read_mask`, `sienna_cichlid_force_clk_levels`) and `pp_features`
+  (Linux's PMFW table; policy-owned bits only),
+  on `card<N>/` and `card<N>/device/`. NARF-only boot options set the level
+  (`amdgpu.performance_level=`, default `high`) and per-clock ranges
+  (`amdgpu.pp_dpm_{sclk,mclk,socclk,fclk}=`, which switch to `manual` when
+  they differ from the level); the RX 7000/9000 owners take the same
+  levels but the profiling ones, `manual` and the masks.
 - Hardware evidence: RX 6750 XT VFIO firmware/queue startup, HDMI to the
   CachyOS login screen, damage copies and JPEG ring proof. Bare-metal boot,
   Mesa rendering/video and reset/power acceptance remain pending.

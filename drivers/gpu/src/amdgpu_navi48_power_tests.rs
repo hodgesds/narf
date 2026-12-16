@@ -529,62 +529,6 @@ kernel_test_in!(
     navi48_performance_controls_parse_and_read_native_levels
 );
 
-/// Queued control writes apply one at a time, in the order they were
-/// accepted, none folded into a later one: `auto` then `manual` must leave
-/// what Linux leaves (`auto`'s bounds, kept by `manual`), not `manual` over
-/// the bounds before `auto`. A rejected or cancelled write publishes
-/// nothing and releases the queue.
-fn navi48_performance_writes_apply_in_order_and_cancel_without_applying() -> TestResult {
-    use core::{
-        cell::RefCell,
-        future::{pending, Future},
-        task::{Context, Poll, Waker},
-    };
-    let serial = Mutex::new(());
-    let applied = RefCell::new(Vec::new());
-    let mut cx = Context::from_waker(Waker::noop());
-    let held = serial.try_lock().unwrap();
-    let mut first = alloc::boxed::Box::pin(run_level_request(&serial, async {
-        applied.borrow_mut().push(ForcedLevel::Auto);
-        Ok::<(), smu::Error>(())
-    }));
-    let mut second = alloc::boxed::Box::pin(run_level_request(&serial, async {
-        applied.borrow_mut().push(ForcedLevel::Manual);
-        Ok::<(), smu::Error>(())
-    }));
-    assert!(first.as_mut().poll(&mut cx).is_pending());
-    assert!(second.as_mut().poll(&mut cx).is_pending());
-    assert!(applied.borrow().is_empty());
-    drop(held);
-    assert_eq!(first.as_mut().poll(&mut cx), Poll::Ready(Ok(())));
-    assert_eq!(second.as_mut().poll(&mut cx), Poll::Ready(Ok(())));
-    assert_eq!(*applied.borrow(), [ForcedLevel::Auto, ForcedLevel::Manual]);
-    // A rejected request never reaches the publication path.
-    let mut rejected = alloc::boxed::Box::pin(run_level_request(&serial, async {
-        Err::<(), _>(smu::Error::Rejected(0xfc))?;
-        applied.borrow_mut().push(ForcedLevel::Low);
-        Ok(())
-    }));
-    assert_eq!(
-        rejected.as_mut().poll(&mut cx),
-        Poll::Ready(Err(smu::Error::Rejected(0xfc)))
-    );
-    let mut cancelled = alloc::boxed::Box::pin(run_level_request(&serial, async {
-        pending::<()>().await;
-        applied.borrow_mut().push(ForcedLevel::Low);
-        Ok::<(), smu::Error>(())
-    }));
-    assert!(cancelled.as_mut().poll(&mut cx).is_pending());
-    drop(cancelled);
-    assert!(serial.try_lock().is_some());
-    assert_eq!(*applied.borrow(), [ForcedLevel::Auto, ForcedLevel::Manual]);
-    TestResult::Pass
-}
-kernel_test_in!(
-    "drivers/gpu/navi48-power",
-    navi48_performance_writes_apply_in_order_and_cancel_without_applying
-);
-
 /// A `pp_dpm_*` store needs `manual` (Linux `smu_force_smuclk_levels`):
 /// the level the queued level writes leave counts, so `manual` then a pin
 /// is accepted before the `manual` task ran; once every level write has

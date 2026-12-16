@@ -160,3 +160,27 @@ kernel_test_in!(
     "drivers/gpu/navi22-power",
     rdna2_power_controls_level_reads_back_applied_level
 );
+
+/// The boot knobs on Navi22 treat a clock whose DPM feature does not run
+/// as one neither a level nor a write moves (`smu_cmn_clk_dpm_is_enabled`):
+/// sienna_cichlid DPM_GFXCLK 1, DPM_UCLK 3, DPM_FCLK 4, DPM_SOCCLK 5, and
+/// no SMU11 VCLK/DCLK write at all.
+fn rdna2_boot_knobs_follow_running_dpm_features() -> TestResult {
+    use crate::amdgpu_pp_dpm::Clock;
+    let running = (1 << 1) | (1 << 3) | (1 << 5);
+    if !dpm_runs(running, Clock::Sclk)
+        || !dpm_runs(running, Clock::Mclk)
+        || !dpm_runs(running, Clock::Socclk)
+        || dpm_runs(running, Clock::Fclk)
+        || !dpm_runs(1 << 4, Clock::Fclk)
+        || dpm_runs(u64::MAX, Clock::Vclk)
+        || dpm_runs(u64::MAX, Clock::Dclk)
+    {
+        return TestResult::Fail("DPM feature bit per clock");
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "drivers/gpu/navi22-power",
+    rdna2_boot_knobs_follow_running_dpm_features
+);

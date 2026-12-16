@@ -289,3 +289,313 @@ kernel_test_in!(
     "drivers/gpu/dpm-level",
     dpm_level_pending_level_mirrors_queued_writes
 );
+
+/// Queued control writes apply one at a time, in the order the stores
+/// accepted them, whichever spawned task the executor polls first: each
+/// task applies the oldest write, so `auto` then `manual` leaves what
+/// Linux leaves (`auto`'s bounds kept by `manual`), never the reverse. A
+/// task waiting for the mutex and then dropped leaves its write queued for
+/// the next task.
+fn dpm_level_control_queue_applies_in_acceptance_order() -> TestResult {
+    use alloc::boxed::Box;
+    use core::{
+        cell::RefCell,
+        future::Future,
+        task::{Context, Poll, Waker},
+    };
+    use narf_lib::mutex::Mutex;
+    use ForcedLevel::*;
+    let queue: ControlQueue<ForcedLevel> = ControlQueue::new();
+    let serial = Mutex::new(());
+    let applied = RefCell::new(Vec::new());
+    let record = |level: ForcedLevel| {
+        applied.borrow_mut().push(level);
+        core::future::ready(())
+    };
+    let mut cx = Context::from_waker(Waker::noop());
+    queue.push(Auto);
+    let mut first = Box::pin(queue.run_next(&serial, record));
+    queue.push(Manual);
+    let mut second = Box::pin(queue.run_next(&serial, record));
+    // The second write's task runs first: it applies the first write.
+    if second.as_mut().poll(&mut cx) != Poll::Ready(())
+        || first.as_mut().poll(&mut cx) != Poll::Ready(())
+        || *applied.borrow() != [Auto, Manual]
+    {
+        return TestResult::Fail("writes applied out of acceptance order");
+    }
+    // A task dropped while it waits leaves its write for the next task.
+    let held = serial.try_lock();
+    queue.push(High);
+    let mut dropped = Box::pin(queue.run_next(&serial, record));
+    if dropped.as_mut().poll(&mut cx).is_ready() {
+        return TestResult::Fail("ran while the mutex was held");
+    }
+    drop(dropped);
+    drop(held);
+    let mut next = Box::pin(queue.run_next(&serial, record));
+    if next.as_mut().poll(&mut cx) != Poll::Ready(()) || *applied.borrow() != [Auto, Manual, High]
+    {
+        return TestResult::Fail("a dropped task lost its write");
+    }
+    // Nothing queued: a task applies nothing.
+    let mut idle = Box::pin(queue.run_next(&serial, record));
+    if idle.as_mut().poll(&mut cx) != Poll::Ready(()) || applied.borrow().len() != 3 {
+        return TestResult::Fail("an empty queue applied a write");
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "drivers/gpu/dpm-level",
+    dpm_level_control_queue_applies_in_acceptance_order
+);
+
+/// `amdgpu.pp_dpm_*=` values: `auto`, `min`/`low`, `max`/`high`, one index
+/// or a comma list (indices 0..=31); anything else names no value. On a
+/// table of `count` levels `auto` writes every level, `min` the first,
+/// `max` the top one, a list its own mask.
+fn dpm_level_boot_knob_values_parse() -> TestResult {
+    let cases = [
+        ("auto", Some(Knob::All)),
+        ("min", Some(Knob::Min)),
+        ("low", Some(Knob::Min)),
+        ("max", Some(Knob::Max)),
+        ("high", Some(Knob::Max)),
+        ("0", Some(Knob::Levels(1))),
+        ("3", Some(Knob::Levels(1 << 3))),
+        ("1,3", Some(Knob::Levels(0b1010))),
+        ("3,1,3", Some(Knob::Levels(0b1010))),
+        ("31", Some(Knob::Levels(1 << 31))),
+        ("32", None),
+        ("", None),
+        ("1,", None),
+        (",1", None),
+        ("1,,2", None),
+        ("1 2", None),
+        ("-1", None),
+        ("+1", None),
+        ("0x3", None),
+        ("AUTO", None),
+        ("manual", None),
+    ];
+    if cases.iter().any(|&(text, want)| Knob::parse(text) != want) {
+        return TestResult::Fail("knob spellings");
+    }
+    if Knob::All.mask(3) != Some(0b111)
+        || Knob::All.mask(1) != Some(1)
+        || Knob::Min.mask(3) != Some(1)
+        || Knob::Max.mask(3) != Some(0b100)
+        || Knob::Max.mask(16) != Some(1 << 15)
+        || Knob::Levels(0b110).mask(2) != Some(0b110)
+        || Knob::All.mask(0).is_some()
+        || Knob::All.mask(40) != Some(u32::MAX)
+    {
+        return TestResult::Fail("knob masks");
+    }
+    TestResult::Pass
+}
+kernel_test_in!("drivers/gpu/dpm-level", dpm_level_boot_knob_values_parse);
+
+/// The four options are read with the other amdgpu options (first
+/// occurrence wins, a bare key is an empty, unknown value) and returned in
+/// write order sclk, mclk, socclk, fclk whatever the command-line order.
+fn dpm_level_boot_knobs_read_the_command_line() -> TestResult {
+    let knobs = boot_knobs(
+        "quiet amdgpu.pp_dpm_fclk=max amdgpu.pp_dpm_mclk=auto amdgpu.pp_dpm_mclk=min \
+         amdgpu.performance_level=high amdgpu.pp_dpm_sclk=0,2 amdgpu.pp_dpm_socclk",
+    );
+    let want = [
+        (Clock::Sclk, "0,2", Some(Knob::Levels(0b101))),
+        (Clock::Mclk, "auto", Some(Knob::All)),
+        (Clock::Socclk, "", None),
+        (Clock::Fclk, "max", Some(Knob::Max)),
+    ];
+    let options = [
+        "amdgpu.pp_dpm_sclk",
+        "amdgpu.pp_dpm_mclk",
+        "amdgpu.pp_dpm_socclk",
+        "amdgpu.pp_dpm_fclk",
+    ];
+    if knobs.len() != want.len()
+        || knobs
+            .iter()
+            .zip(want.into_iter().zip(options))
+            .any(|(k, ((clock, text, knob), option))| {
+                k.clock != clock || k.text != text || k.knob != knob || k.option != option
+            })
+    {
+        return TestResult::Fail("boot knob options");
+    }
+    if !boot_knobs("amdgpu.performance_level=low xamdgpu.pp_dpm_sclk=1").is_empty() {
+        return TestResult::Fail("a prefixed key is not a knob");
+    }
+    // The APUs name every given knob on one line.
+    let line = unsupported_knobs_line("APU", &knobs[..2]);
+    if line.as_deref()
+        != Some(
+            "amdgpu: APU: amdgpu.pp_dpm_sclk=0,2 amdgpu.pp_dpm_mclk=auto ignored: \
+             this device takes no pp_dpm_* writes",
+        )
+        || unsupported_knobs_line("APU", &[]).is_some()
+    {
+        return TestResult::Fail("APU knob line");
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "drivers/gpu/dpm-level",
+    dpm_level_boot_knobs_read_the_command_line
+);
+
+fn write(knob: usize, mask: u32) -> KnobStep {
+    KnobStep::Write { knob, mask }
+}
+
+fn knob(clock: Clock, text: &'static str) -> BootKnob<'static> {
+    let option = KNOB_OPTIONS
+        .iter()
+        .find(|(c, _)| *c == clock)
+        .map_or("", |&(_, option)| option);
+    BootKnob {
+        clock,
+        option,
+        text,
+        knob: Knob::parse(text),
+    }
+}
+
+/// Knobs that name what the boot level already sets change nothing and
+/// the level stays; Navi22's `high` leaves FCLK at its whole range, SMU
+/// 13/14's pins it; a fine-grained clock compares after the two-level
+/// clamp; under `manual` (a fresh owner's automatic bounds) only `auto`
+/// matches.
+fn dpm_level_boot_knobs_matching_the_level_change_nothing() -> TestResult {
+    use ForcedLevel::*;
+    let smu11 = SMU11_LEVEL_CLOCKS;
+    let smu13 = SMU13_14_LEVEL_CLOCKS;
+    let four = Some((4, false));
+    let fine = Some((2, true));
+    let none = KnobPlan::default();
+    let cases: [(ForcedLevel, &[Clock], &[BootKnob<'static>], &[Option<(usize, bool)>]); 8] = [
+        (
+            High,
+            smu13,
+            &[knob(Clock::Sclk, "max"), knob(Clock::Fclk, "high")],
+            &[four, four],
+        ),
+        // Index 3 is the top of a four-level table.
+        (High, smu13, &[knob(Clock::Mclk, "3")], &[four]),
+        (Low, smu13, &[knob(Clock::Socclk, "0")], &[four]),
+        (Auto, smu13, &[knob(Clock::Mclk, "auto")], &[four]),
+        (Auto, smu13, &[knob(Clock::Mclk, "0,3")], &[four]),
+        // Navi22's levels do not move FCLK.
+        (High, smu11, &[knob(Clock::Fclk, "auto")], &[four]),
+        // Fine-grained: level 5 clamps to level 1, the top.
+        (High, smu11, &[knob(Clock::Sclk, "5")], &[fine]),
+        (Manual, smu13, &[knob(Clock::Sclk, "auto")], &[four]),
+    ];
+    for (level, moved, knobs, tables) in cases {
+        if plan_knobs(level, moved, knobs, tables) != none {
+            return TestResult::Fail("a matching knob changed the device");
+        }
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "drivers/gpu/dpm-level",
+    dpm_level_boot_knobs_matching_the_level_change_nothing
+);
+
+/// Any knob that differs from the level sends the device to `manual`
+/// first, then writes every accepted knob in order: `high` with
+/// `amdgpu.pp_dpm_mclk=auto` keeps the other clocks pinned by `high` and
+/// gives memory its whole range. Already `manual`, no level write; a
+/// profiling level never matches.
+fn dpm_level_boot_knobs_that_differ_go_manual_then_write() -> TestResult {
+    use ForcedLevel::*;
+    let smu11 = SMU11_LEVEL_CLOCKS;
+    let smu13 = SMU13_14_LEVEL_CLOCKS;
+    let four = Some((4, false));
+    let plan = plan_knobs(High, smu13, &[knob(Clock::Mclk, "auto")], &[four]);
+    if plan.steps != [KnobStep::Manual, write(0, 0b1111)] || !plan.ignored.is_empty() {
+        return TestResult::Fail("high + mclk=auto");
+    }
+    // One differing knob writes the matching ones too, in input order.
+    let knobs = [
+        knob(Clock::Sclk, "max"),
+        knob(Clock::Mclk, "1,2"),
+        knob(Clock::Socclk, "max"),
+    ];
+    let plan = plan_knobs(High, smu11, &knobs, &[four, four, four]);
+    if plan.steps
+        != [
+            KnobStep::Manual,
+            write(0, 0b1000),
+            write(1, 0b110),
+            write(2, 0b1000),
+        ]
+    {
+        return TestResult::Fail("manual first, then every knob in order");
+    }
+    // Navi22 `high` + fclk=max: FCLK is not a level clock there.
+    let plan = plan_knobs(High, smu11, &[knob(Clock::Fclk, "max")], &[four]);
+    if plan.steps != [KnobStep::Manual, write(0, 0b1000)] {
+        return TestResult::Fail("Navi22 FCLK under high");
+    }
+    // SMU 13/14 `high` + fclk=auto: FCLK is pinned there.
+    let plan = plan_knobs(High, smu13, &[knob(Clock::Fclk, "auto")], &[four]);
+    if plan.steps != [KnobStep::Manual, write(0, 0b1111)] {
+        return TestResult::Fail("SMU 13/14 FCLK under high");
+    }
+    // Already manual: the writes only.
+    let plan = plan_knobs(Manual, smu13, &[knob(Clock::Sclk, "min")], &[four]);
+    if plan.steps != [write(0, 1)] {
+        return TestResult::Fail("manual boot level");
+    }
+    // A profiling level (Navi22) never matches.
+    let plan = plan_knobs(ProfilePeak, smu11, &[knob(Clock::Sclk, "max")], &[four]);
+    if plan.steps != [KnobStep::Manual, write(0, 0b1000)] {
+        return TestResult::Fail("profiling level");
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "drivers/gpu/dpm-level",
+    dpm_level_boot_knobs_that_differ_go_manual_then_write
+);
+
+/// An unknown value, a clock without a table and a level past the table
+/// are each ignored with their reason; the other knobs still decide and
+/// apply.
+fn dpm_level_boot_knobs_ignore_bad_ones_and_keep_the_rest() -> TestResult {
+    use ForcedLevel::*;
+    let smu13 = SMU13_14_LEVEL_CLOCKS;
+    let four = Some((4, false));
+    let knobs = [
+        knob(Clock::Sclk, "fast"),
+        knob(Clock::Mclk, "7"),
+        knob(Clock::Socclk, "min"),
+        knob(Clock::Fclk, "max"),
+    ];
+    let plan = plan_knobs(High, smu13, &knobs, &[four, four, four, None]);
+    if plan.ignored
+        != [
+            (0, KnobRefusal::Unknown),
+            (1, KnobRefusal::OutOfRange),
+            (3, KnobRefusal::NoTable),
+        ]
+        || plan.steps != [KnobStep::Manual, write(2, 1)]
+    {
+        return TestResult::Fail("bad knobs not ignored one by one");
+    }
+    // Only bad knobs: nothing changes.
+    let plan = plan_knobs(High, smu13, &knobs[..2], &[four, four]);
+    if !plan.steps.is_empty() || plan.ignored.len() != 2 {
+        return TestResult::Fail("bad knobs alone changed the device");
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "drivers/gpu/dpm-level",
+    dpm_level_boot_knobs_ignore_bad_ones_and_keep_the_rest
+);

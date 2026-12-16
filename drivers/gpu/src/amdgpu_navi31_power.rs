@@ -291,13 +291,34 @@ async fn show_live(name: &str) -> Result<String, FsError> {
 }
 
 /// Serializes queued level and `pp_dpm_*` writes without holding an
-/// IRQ-safe lock. `narf_lib`'s mutex hands over in arrival order, so the
-/// writes apply in the order they were accepted, as Linux applies them.
+/// IRQ-safe lock.
 static LEVEL_CONTROL: Mutex<()> = Mutex::new(());
+/// The accepted level and `pp_dpm_*` writes, applied in acceptance order.
+static CONTROLS: crate::amdgpu_dpm_level::ControlQueue<Request> =
+    crate::amdgpu_dpm_level::ControlQueue::new();
 /// The level the queued level writes leave, for a `pp_dpm_*` store's
 /// `manual` check.
 static PENDING_LEVEL: crate::amdgpu_dpm_level::PendingLevel =
     crate::amdgpu_dpm_level::PendingLevel::new();
+
+/// One accepted control write, fenced to the owner generation that
+/// accepted it.
+enum Request {
+    Level {
+        level: ForcedLevel,
+        generation: u64,
+        _ticket: crate::amdgpu_dpm_level::LevelTicket,
+    },
+    Dpm {
+        clock: crate::amdgpu_pp_dpm::Clock,
+        mask: u32,
+        generation: u64,
+    },
+    BootKnobs {
+        knobs: Vec<crate::amdgpu_dpm_level::BootKnob<'static>>,
+        generation: u64,
+    },
+}
 
 /// Linux performance-level spellings this owner implements
 /// (`amdgpu_dpm_level::soft_limit_level`); the other Linux levels are
@@ -315,17 +336,78 @@ pub fn level() -> &'static str {
 fn controls_live(snapshot: Option<Snapshot>) -> bool {
     snapshot.is_some_and(|s| s.error.is_none() && s.limits.is_some())
 }
-/// One queued write, after every write accepted before it.
-async fn run_level_request<E>(
-    serial: &Mutex<()>,
-    apply: impl core::future::Future<Output = Result<(), E>>,
-) -> Result<(), E> {
-    let _serial = serial.lock().await;
-    apply.await
+/// Accept a write and spawn the task that applies the oldest one.
+fn submit(request: Request) {
+    CONTROLS.push(request);
+    narf_scheduler::spawn(CONTROLS.run_next(&LEVEL_CONTROL, apply));
+}
+/// Apply one accepted write; caller holds [`LEVEL_CONTROL`].
+async fn apply(request: Request) {
+    use core::fmt::Write as _;
+    match request {
+        Request::Level {
+            level, generation, ..
+        } => {
+            if let Err(error) = apply_level(level, generation).await {
+                let _ = writeln!(
+                    narf_console::Writer,
+                    "amdgpu: rdna3 performance level {} failed: {error:?}",
+                    level.name()
+                );
+            }
+        }
+        Request::Dpm {
+            clock,
+            mask,
+            generation,
+        } => {
+            if let Err(error) = apply_dpm(clock, mask, generation).await {
+                let _ = writeln!(
+                    narf_console::Writer,
+                    "amdgpu: rdna3 {} levels {mask:#x} failed: {error:?}",
+                    clock.name()
+                );
+            }
+        }
+        Request::BootKnobs { knobs, generation } => apply_boot_knobs(&knobs, generation).await,
+    }
+}
+/// The level write: `smu_v13_0_set_performance_level` through the SMU
+/// owner, published only once PMFW accepted every clock's bounds.
+async fn apply_level(level: ForcedLevel, generation: u64) -> Result<(), smu::Error> {
+    if GENERATION.load(Ordering::Acquire) != generation {
+        return Err(smu::Error::Busy);
+    }
+    let mut owner = smu::lock().await;
+    let smu = owner.as_mut().ok_or(smu::Error::Busy)?;
+    smu.set_performance_level(level).await?;
+    if let Some(snapshot) = SNAPSHOT.lock().as_mut() {
+        snapshot.level = level;
+    }
+    Ok(())
+}
+/// The `pp_dpm_*` write: `smu_force_smuclk_levels`' `manual` check, then
+/// `smu_v13_0_0_force_clk_levels` over the boot-built table.
+async fn apply_dpm(
+    clock: crate::amdgpu_pp_dpm::Clock,
+    mask: u32,
+    generation: u64,
+) -> Result<(), smu::Error> {
+    if GENERATION.load(Ordering::Acquire) != generation {
+        return Err(smu::Error::Busy);
+    }
+    let mut owner = smu::lock().await;
+    let smu = owner.as_mut().ok_or(smu::Error::Busy)?;
+    if smu.performance_level() != ForcedLevel::Manual {
+        return Err(smu::Error::Invalid);
+    }
+    let table = smu.dpm_levels(clock.ppclk())?;
+    let range = mask_range(&table, mask).map_err(|_| smu::Error::Invalid)?;
+    smu.set_soft_range(clock.ppclk(), range.min_mhz, range.max_mhz).await
 }
 /// Validate synchronously, then apply on the executor after every write
-/// accepted before it, in order: no write is folded into a later one
-/// (see `amdgpu_dpm_level`, `manual` keeps what it finds). An
+/// accepted before it, in order ([`crate::amdgpu_dpm_level::ControlQueue`]):
+/// no write is folded into a later one (`manual` keeps what it finds). An
 /// owner-generation change refuses old queued requests before any clock
 /// write. Readback changes only after PMFW accepted every clock's bounds.
 pub fn request_level(text: &str) -> Result<(), FsError> {
@@ -337,29 +419,10 @@ fn queue_level(level: ForcedLevel) -> Result<(), FsError> {
         return Err(FsError::NoDevice);
     }
     let ticket = PENDING_LEVEL.push(applied_level(), level)?;
-    narf_scheduler::spawn(async move {
-        let _ticket = ticket;
-        let result = run_level_request(&LEVEL_CONTROL, async {
-            if GENERATION.load(Ordering::Acquire) != generation {
-                return Err(smu::Error::Busy);
-            }
-            let mut owner = smu::lock().await;
-            let smu = owner.as_mut().ok_or(smu::Error::Busy)?;
-            smu.set_performance_level(level).await?;
-            if let Some(snapshot) = SNAPSHOT.lock().as_mut() {
-                snapshot.level = level;
-            }
-            Ok(())
-        })
-        .await;
-        if let Err(error) = result {
-            use core::fmt::Write as _;
-            let _ = writeln!(
-                narf_console::Writer,
-                "amdgpu: rdna3 performance level {} failed: {error:?}",
-                level.name()
-            );
-        }
+    submit(Request::Level {
+        level,
+        generation,
+        _ticket: ticket,
     });
     Ok(())
 }
@@ -389,31 +452,54 @@ pub fn request_dpm_level(name: &str, text: &str) -> Result<(), FsError> {
     if PENDING_LEVEL.level(applied_level()) != ForcedLevel::Manual {
         return Err(FsError::InvalidData);
     }
-    narf_scheduler::spawn(async move {
-        let result = run_level_request(&LEVEL_CONTROL, async {
-            if GENERATION.load(Ordering::Acquire) != generation {
-                return Err(smu::Error::Busy);
-            }
-            let mut owner = smu::lock().await;
-            let smu = owner.as_mut().ok_or(smu::Error::Busy)?;
-            if smu.performance_level() != ForcedLevel::Manual {
-                return Err(smu::Error::Invalid);
-            }
-            let table = smu.dpm_levels(clock.ppclk())?;
-            let range = mask_range(&table, mask).map_err(|_| smu::Error::Invalid)?;
-            smu.set_soft_range(clock.ppclk(), range.min_mhz, range.max_mhz).await
-        })
-        .await;
-        if let Err(error) = result {
-            use core::fmt::Write as _;
-            let _ = writeln!(
-                narf_console::Writer,
-                "amdgpu: rdna3 {} levels {mask:#x} failed: {error:?}",
-                clock.name()
-            );
-        }
+    submit(Request::Dpm {
+        clock,
+        mask,
+        generation,
     });
     Ok(())
+}
+
+/// The `amdgpu.pp_dpm_*` boot knobs, queued right after the boot level
+/// (see `amdgpu_dpm_level`): decided against the level the boot left and
+/// the boot-built tables (`plan_knobs`), then applied through the level
+/// and `pp_dpm_*` write paths. A refused or failed knob is one console
+/// line naming its option.
+async fn apply_boot_knobs(knobs: &[crate::amdgpu_dpm_level::BootKnob<'static>], generation: u64) {
+    use crate::amdgpu_dpm_level::{plan_knobs, warn_knob, KnobRefusal, KnobStep};
+    let tables: Vec<Option<(usize, bool)>> = {
+        let owner = smu::lock().await;
+        knobs
+            .iter()
+            .map(|knob| {
+                let table = owner.as_ref()?.dpm_levels(knob.clock.ppclk()).ok()?;
+                Some((table.levels.len(), table.fine_grained))
+            })
+            .collect()
+    };
+    let plan = plan_knobs(
+        applied_level(),
+        crate::amdgpu_dpm_level::SMU13_14_LEVEL_CLOCKS,
+        knobs,
+        &tables,
+    );
+    for (index, refusal) in plan.ignored {
+        warn_knob("navi31", &knobs[index], refusal);
+    }
+    let mut manual = true;
+    for step in plan.steps {
+        match step {
+            KnobStep::Manual => {
+                manual = apply_level(ForcedLevel::Manual, generation).await.is_ok();
+            }
+            KnobStep::Write { knob, mask } => {
+                let clock = knobs[knob].clock;
+                if !manual || apply_dpm(clock, mask, generation).await.is_err() {
+                    warn_knob("navi31", &knobs[knob], KnobRefusal::Failed);
+                }
+            }
+        }
+    }
 }
 
 /// `smu_v13_0_0_force_clk_levels`' soft range for a `pp_dpm_*` mask over
@@ -691,6 +777,14 @@ pub(crate) fn start(seed: Seed) {
     let level = crate::amdgpu_dpm_level::boot_soft_limit_level_from_args("navi31");
     if level != ForcedLevel::Auto {
         let _ = queue_level(level);
+    }
+    // `amdgpu.pp_dpm_*=`, after the boot level.
+    let knobs = crate::amdgpu_dpm_level::boot_knobs_from_args("navi31");
+    if !knobs.is_empty() {
+        submit(Request::BootKnobs {
+            knobs,
+            generation: GENERATION.load(Ordering::Acquire),
+        });
     }
 }
 

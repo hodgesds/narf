@@ -221,32 +221,36 @@ pub struct SoftRange {
     pub max_mhz: u32,
 }
 
-/// Resolve a mask as `smu_v13_0_0_force_clk_levels`
-/// (drivers/gpu/drm/amd/pm/swsmu/smu13/smu_v13_0_0_ppt.c:1941),
-/// `smu_v14_0_2_force_clk_levels` (smu14/smu_v14_0_2_ppt.c:1305) and
-/// `sienna_cichlid_force_clk_levels` (smu11/sienna_cichlid_ppt.c:1402) do:
-/// [`mask_levels`], then on a fine-grained clock, whose table has "only 2
-/// levels", each clamped to level 1; the range is those levels'
-/// frequencies. A level past the table is `EINVAL`, as SMU13/14 refuse it;
-/// sienna_cichlid sends the index to PMFW unchecked, which NARF does not
-/// (no frequency PMFW never listed is sent).
-pub fn resolve_mask(levels: &[u32], mask: u32, fine_grained: bool) -> Result<SoftRange, FsError> {
+/// The levels `*_force_clk_levels` selects for `mask` on a table of `count`
+/// levels: [`mask_levels`], then on a fine-grained clock, whose table has
+/// "only 2 levels", each clamped to level 1. A level past the table is
+/// `EINVAL`, as SMU13/14 refuse it.
+pub fn resolve_levels(count: usize, mask: u32, fine_grained: bool) -> Result<(u32, u32), FsError> {
     let (mut min_level, mut max_level) = mask_levels(mask);
     if fine_grained {
         min_level = min_level.min(1);
         max_level = max_level.min(1);
     }
-    let mhz = |level: u32| {
-        levels
-            .get(level as usize)
-            .copied()
-            .ok_or(FsError::InvalidData)
-    };
+    if max_level as usize >= count {
+        return Err(FsError::InvalidData);
+    }
+    Ok((min_level, max_level))
+}
+
+/// Resolve a mask as `smu_v13_0_0_force_clk_levels`
+/// (drivers/gpu/drm/amd/pm/swsmu/smu13/smu_v13_0_0_ppt.c:1941),
+/// `smu_v14_0_2_force_clk_levels` (smu14/smu_v14_0_2_ppt.c:1305) and
+/// `sienna_cichlid_force_clk_levels` (smu11/sienna_cichlid_ppt.c:1402) do:
+/// [`resolve_levels`], and the range is those levels' frequencies.
+/// sienna_cichlid sends a level past the table to PMFW unchecked, which
+/// NARF does not (no frequency PMFW never listed is sent).
+pub fn resolve_mask(levels: &[u32], mask: u32, fine_grained: bool) -> Result<SoftRange, FsError> {
+    let (min_level, max_level) = resolve_levels(levels.len(), mask, fine_grained)?;
     Ok(SoftRange {
         min_level,
         max_level,
-        min_mhz: mhz(min_level)?,
-        max_mhz: mhz(max_level)?,
+        min_mhz: levels[min_level as usize],
+        max_mhz: levels[max_level as usize],
     })
 }
 

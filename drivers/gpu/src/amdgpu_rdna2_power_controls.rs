@@ -10,19 +10,22 @@
 //! platform owner's async lock. A store therefore validates its input, then
 //! queues the change to a task; all changes are serialized by [`CONTROL`].
 //! Level and `pp_dpm_*` writes apply one at a time in the order they were
-//! accepted, as Linux applies them (a level depends on the one before it:
-//! `manual` keeps what it finds, `profile_exit` returns to the saved
-//! level); for a profile or `pp_features` write a newer write of the same
-//! attribute supersedes an older one that has not started (latest wins, as
-//! consecutive Linux writes would end). Reads report the last applied
-//! state.
+//! accepted (`amdgpu_dpm_level::ControlQueue`), as Linux applies them (a
+//! level depends on the one before it: `manual` keeps what it finds,
+//! `profile_exit` returns to the saved level); for a profile or
+//! `pp_features` write a newer write of the same attribute supersedes an
+//! older one that has not started (latest wins, as consecutive Linux
+//! writes would end). Reads report the last applied state.
 //!
 //! Every Linux performance level is implemented (`amdgpu_dpm_level`,
 //! `Smu::force_performance_level`); the device boots at `high` or at
 //! `amdgpu.performance_level=` (see `amdgpu_dpm_level` for that NARF-only
 //! default), applied by [`publish`] through the same path as a write, and a
 //! recovery re-applies the level and workload profile the user last set,
-//! as Linux's `smu_restore_user_profile` does across a reset.
+//! as Linux's `smu_restore_user_profile` does across a reset. The first
+//! publish then applies the NARF-only `amdgpu.pp_dpm_{sclk,mclk,socclk,fclk}=`
+//! boot knobs (`manual` first when they differ from the level; see
+//! `amdgpu_dpm_level`); a recovery does not re-apply `pp_dpm_*` ranges.
 //!
 //! `low` and `high` pin GFXCLK, UCLK and SOCCLK at their DPM tables'
 //! minimum or maximum, as `smu_v11_0_set_performance_level` does; the
@@ -194,8 +197,9 @@ pub fn features() -> String {
 /// again after a recovery: sample the running mask once so reads need no
 /// SMU round trip, send the boot workload profile
 /// (`AMD_PP_TASK_COMPLETE_INIT`), then apply the level through the write
-/// path — the boot level (`amdgpu.performance_level=`, default `high`) the
-/// first time, the user's last level and profile after a recovery.
+/// path — the boot level (`amdgpu.performance_level=`, default `high`) and
+/// then the `amdgpu.pp_dpm_*=` boot knobs the first time, the user's last
+/// level and profile after a recovery (not its `pp_dpm_*` ranges).
 pub async fn publish() {
     let _serial = CONTROL.lock().await;
     // A recovery's fresh GFXOFF controller owns no earlier reference.
@@ -215,15 +219,19 @@ pub async fn publish() {
     if profile != PowerProfile::BootupDefault {
         apply_profile(profile, &[]).await;
     }
-    let level = if BOOTED.swap(true, Ordering::AcqRel) {
-        applied_level()
-    } else {
+    let first = !BOOTED.swap(true, Ordering::AcqRel);
+    let level = if first {
         crate::amdgpu_dpm_level::boot_level_from_args(GpuClass::Discrete, "rdna2")
+    } else {
+        applied_level()
     };
     // A fresh SMU owner runs at `auto`, with nothing saved.
     LEVEL.store(ForcedLevel::Auto.code(), Ordering::Release);
     PENDING_LEVEL.reset_saved();
     apply_level(level).await;
+    if first {
+        apply_boot_knobs().await;
+    }
     refresh_profiles().await;
     READY.store(true, Ordering::Release);
 }
@@ -351,23 +359,58 @@ pub fn ready() -> bool {
     READY.load(Ordering::Acquire)
 }
 
+/// The accepted level and `pp_dpm_*` writes, applied in acceptance order
+/// under [`CONTROL`].
+static CONTROLS: crate::amdgpu_dpm_level::ControlQueue<Request> =
+    crate::amdgpu_dpm_level::ControlQueue::new();
+
+/// One accepted level or `pp_dpm_*` write.
+enum Request {
+    Level {
+        level: ForcedLevel,
+        _ticket: crate::amdgpu_dpm_level::LevelTicket,
+    },
+    Dpm {
+        clock: crate::amdgpu_pp_dpm::Clock,
+        mask: u32,
+    },
+}
+
+/// Accept a write and spawn the task that applies the oldest one.
+fn submit(request: Request) {
+    CONTROLS.push(request);
+    narf_scheduler::spawn(CONTROLS.run_next(&CONTROL, apply_request));
+}
+
+/// Apply one accepted write; caller holds [`CONTROL`].
+async fn apply_request(request: Request) {
+    if !ready() {
+        return;
+    }
+    match request {
+        Request::Level { level, .. } => apply_level(level).await,
+        Request::Dpm { clock, mask } => {
+            if let Err(failure) = apply_dpm(clock, mask).await {
+                failure.report(clock, mask);
+            }
+        }
+    }
+}
+
 /// Queue a performance level change, applied after every level and
-/// `pp_dpm_*` write accepted before it. `profile_exit` outside a profiling
-/// level (the one the queued writes leave) fails the write itself, as
-/// `amdgpu_dpm_force_performance_level` does.
+/// `pp_dpm_*` write accepted before it
+/// ([`crate::amdgpu_dpm_level::ControlQueue`]). `profile_exit` outside a
+/// profiling level (the one the queued writes leave) fails the write
+/// itself, as `amdgpu_dpm_force_performance_level` does.
 pub fn request_level(text: &str) -> Result<(), FsError> {
     let level = parse_level(text)?;
     if !ready() {
         return Err(FsError::NoDevice);
     }
     let ticket = PENDING_LEVEL.push(applied_level(), level)?;
-    narf_scheduler::spawn(async move {
-        let _ticket = ticket;
-        let _serial = CONTROL.lock().await;
-        if !ready() {
-            return;
-        }
-        apply_level(level).await;
+    submit(Request::Level {
+        level,
+        _ticket: ticket,
     });
     Ok(())
 }
@@ -403,63 +446,131 @@ pub fn request_dpm_level(name: &str, text: &str) -> Result<(), FsError> {
     if !ready() {
         return Err(FsError::NoDevice);
     }
-    narf_scheduler::spawn(async move {
-        let _serial = CONTROL.lock().await;
-        if !ready() {
-            return;
-        }
-        // CONTROL orders this after every earlier level write.
-        if applied_level() != ForcedLevel::Manual {
-            let _ = writeln!(
+    submit(Request::Dpm { clock, mask });
+    Ok(())
+}
+
+/// Why a `pp_dpm_*` write did not apply.
+enum DpmFailure {
+    NotManual(ForcedLevel),
+    Unreadable(crate::amdgpu_smu_navi22::Error),
+    Invalid(FsError),
+    Rejected(crate::amdgpu_pp_dpm::SoftRange, crate::amdgpu_navi22_boot::Error),
+}
+
+impl DpmFailure {
+    /// The sysfs write's console line.
+    fn report(&self, clock: crate::amdgpu_pp_dpm::Clock, mask: u32) {
+        let name = clock.name();
+        let _ = match self {
+            Self::NotManual(level) => writeln!(
                 narf_console::Writer,
-                "amdgpu: rdna2 {} pin refused: level is {}, not manual",
-                clock.name(),
-                applied_level().name()
-            );
-            return;
-        }
-        let levels = match crate::amdgpu_navi22_platform::dpm_levels(clock.ppclk()).await {
-            Ok(levels) => levels,
-            Err(error) => {
-                let _ = writeln!(
-                    narf_console::Writer,
-                    "amdgpu: rdna2 {} levels unreadable: {error:?}",
-                    clock.name()
-                );
-                return;
-            }
-        };
-        let fine_grained = crate::amdgpu_navi22_power::snapshot()
-            .and_then(|s| s.limits)
-            .is_some_and(|l| l.fine_grained(clock.ppclk()));
-        let range = match crate::amdgpu_pp_dpm::resolve_mask(&levels, mask, fine_grained) {
-            Ok(range) => range,
-            Err(error) => {
-                let _ = writeln!(
-                    narf_console::Writer,
-                    "amdgpu: rdna2 {} levels {mask:#x} invalid: {error:?}",
-                    clock.name()
-                );
-                return;
-            }
-        };
-        if let Err(error) = crate::amdgpu_navi22_platform::set_soft_range(
-            clock.ppclk(),
-            range.min_mhz,
-            range.max_mhz,
-        )
-        .await
-        {
-            let _ = writeln!(
+                "amdgpu: rdna2 {name} write refused: level is {}, not manual",
+                level.name()
+            ),
+            Self::Unreadable(error) => writeln!(
                 narf_console::Writer,
-                "amdgpu: rdna2 {} range {}-{} MHz failed: {error:?}",
-                clock.name(),
+                "amdgpu: rdna2 {name} levels unreadable: {error:?}"
+            ),
+            Self::Invalid(error) => writeln!(
+                narf_console::Writer,
+                "amdgpu: rdna2 {name} levels {mask:#x} invalid: {error:?}"
+            ),
+            Self::Rejected(range, error) => writeln!(
+                narf_console::Writer,
+                "amdgpu: rdna2 {name} range {}-{} MHz failed: {error:?}",
                 range.min_mhz,
                 range.max_mhz
-            );
+            ),
+        };
+    }
+}
+
+/// Whether `clock`'s DPM feature runs in the sampled `pp_features` mask
+/// (sienna_cichlid DPM_GFXCLK 1, DPM_UCLK 3, DPM_FCLK 4, DPM_SOCCLK 5);
+/// VCLK/DCLK take no SMU11 write here (see [`request_dpm_level`]).
+fn dpm_runs(running: u64, clock: crate::amdgpu_pp_dpm::Clock) -> bool {
+    use crate::amdgpu_pp_dpm::Clock;
+    let bit = match clock {
+        Clock::Sclk => 1,   // linux: FEATURE_DPM_GFXCLK_BIT
+        Clock::Mclk => 3,   // linux: FEATURE_DPM_UCLK_BIT
+        Clock::Fclk => 4,   // linux: FEATURE_DPM_FCLK_BIT
+        Clock::Socclk => 5, // linux: FEATURE_DPM_SOCCLK_BIT
+        Clock::Vclk | Clock::Dclk => return false,
+    };
+    running & (1 << bit) != 0
+}
+
+/// One clock's `(level count, fine-grained)` for a mask write: the live
+/// `GetDpmFreqByIndex` walk and the board's `DpmDescriptor`.
+async fn dpm_table(
+    clock: crate::amdgpu_pp_dpm::Clock,
+) -> Result<(alloc::vec::Vec<u32>, bool), crate::amdgpu_smu_navi22::Error> {
+    let levels = crate::amdgpu_navi22_platform::dpm_levels(clock.ppclk()).await?;
+    let fine_grained = crate::amdgpu_navi22_power::snapshot()
+        .and_then(|s| s.limits)
+        .is_some_and(|l| l.fine_grained(clock.ppclk()));
+    Ok((levels, fine_grained))
+}
+
+/// The `pp_dpm_*` write: `smu_force_smuclk_levels`' `manual` check, then
+/// `sienna_cichlid_force_clk_levels` over the live table. Caller holds
+/// [`CONTROL`], which orders it after every earlier level write.
+async fn apply_dpm(clock: crate::amdgpu_pp_dpm::Clock, mask: u32) -> Result<(), DpmFailure> {
+    if applied_level() != ForcedLevel::Manual {
+        return Err(DpmFailure::NotManual(applied_level()));
+    }
+    let (levels, fine_grained) = dpm_table(clock).await.map_err(DpmFailure::Unreadable)?;
+    let range = crate::amdgpu_pp_dpm::resolve_mask(&levels, mask, fine_grained)
+        .map_err(DpmFailure::Invalid)?;
+    crate::amdgpu_navi22_platform::set_soft_range(clock.ppclk(), range.min_mhz, range.max_mhz)
+        .await
+        .map_err(|error| DpmFailure::Rejected(range, error))
+}
+
+/// The `amdgpu.pp_dpm_*` boot knobs, right after the boot level (see
+/// `amdgpu_dpm_level`): decided against the level the boot left and the
+/// live tables (`plan_knobs`), then applied through the level and
+/// `pp_dpm_*` write paths. A refused or failed knob is one console line
+/// naming its option. Caller holds [`CONTROL`].
+async fn apply_boot_knobs() {
+    use crate::amdgpu_dpm_level::{plan_knobs, warn_knob, KnobRefusal, KnobStep};
+    let knobs = crate::amdgpu_dpm_level::boot_knobs_from_args("rdna2");
+    if knobs.is_empty() {
+        return;
+    }
+    // A clock whose DPM does not run is neither moved by a level nor
+    // pinned (`smu_cmn_clk_dpm_is_enabled` in
+    // `smu_v11_0_set_soft_freq_limited_range`).
+    let running = RUNNING.load(Ordering::Acquire);
+    let moved: alloc::vec::Vec<_> = crate::amdgpu_dpm_level::SMU11_LEVEL_CLOCKS
+        .iter()
+        .copied()
+        .filter(|&clock| dpm_runs(running, clock))
+        .collect();
+    let mut tables = alloc::vec::Vec::with_capacity(knobs.len());
+    for knob in &knobs {
+        let table = if dpm_runs(running, knob.clock) {
+            dpm_table(knob.clock).await.ok()
+        } else {
+            None
+        };
+        tables.push(table.map(|(levels, fine)| (levels.len(), fine)));
+    }
+    let plan = plan_knobs(applied_level(), &moved, &knobs, &tables);
+    for (index, refusal) in plan.ignored {
+        warn_knob("rdna2", &knobs[index], refusal);
+    }
+    for step in plan.steps {
+        match step {
+            KnobStep::Manual => apply_level(ForcedLevel::Manual).await,
+            KnobStep::Write { knob, mask } => {
+                if apply_dpm(knobs[knob].clock, mask).await.is_err() {
+                    warn_knob("rdna2", &knobs[knob], KnobRefusal::Failed);
+                }
+            }
         }
-    });
-    Ok(())
+    }
 }
 
 /// Queue a `pp_features` change. Validation against the running mask runs

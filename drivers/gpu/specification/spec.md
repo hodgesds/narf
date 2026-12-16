@@ -76,8 +76,10 @@ profiling levels and `perf_determinism` with `EOPNOTSUPP`. `manual` sends
 nothing: every clock keeps the bounds the previous level left, and it admits
 `pp_dpm_*` writes, which every discrete owner refuses with `EINVAL` under any
 other level (`smu_force_smuclk_levels`). Level and `pp_dpm_*` writes apply on a
-task, one at a time in the order they were accepted (FIFO `narf_lib` mutex), so
-none is folded into a later one; a store checks the level the queued writes
+task, one at a time in the order they were accepted
+(`amdgpu_dpm_level::ControlQueue`: a store pushes its write and spawns a task
+that applies the oldest one under the owner's mutex, so the executor's poll
+order cannot reorder them), and none is folded into a later one; a store checks the level the queued writes
 leave (`amdgpu_dpm_level::PendingLevel`, which mirrors `dpm_level` and
 `saved_dpm_level` through `transition`) and the task checks the applied level
 again before a pin. Every level moves the clocks Linux's `*_set_performance_level`
@@ -121,6 +123,30 @@ SMU are up, through the sysfs write path, so the file reads it back;
 `auto` returns to PMFW's ramp. Navi31 and Navi48 warn and keep the default
 for a boot level other than `auto|low|high|manual`, and Navi48 re-applies the
 user's level after a reset (not its `pp_dpm_*` pins).
+
+The boot options `amdgpu.pp_dpm_sclk=`, `amdgpu.pp_dpm_mclk=`,
+`amdgpu.pp_dpm_socclk=` and `amdgpu.pp_dpm_fclk=` (NARF-only, the same
+deliberate divergence; `BootOptions::pp_dpm_*`,
+`amdgpu_dpm_level::{Knob, boot_knobs, plan_knobs}`) set one clock's DPM range
+once per boot, right after the boot level: `auto` (every level), `min`/`low`
+(the first), `max`/`high` (the top) or level indices `N` / `N,M,...` (lowest
+to highest named, as a `pp_dpm_*` mask). Each knob is compared, on the clock's
+live table, with what the effective level sets for it (`auto` and a boot
+`manual` every level; `low`/`high` the first/top level of a clock their
+`*_set_performance_level` moves and every level of one it does not, so FCLK on
+Navi22; a profiling level never matches). If every knob matches nothing
+changes and the level stays. Otherwise the device goes to `manual` through the
+level write path, which keeps every other clock's bounds, and then each knob
+is written through the `pp_dpm_*` path in the order sclk, mclk, socclk, fclk:
+`amdgpu.performance_level=high amdgpu.pp_dpm_mclk=auto` leaves GFXCLK and
+SOCCLK (and on Navi31/Navi48 VCLK, DCLK and FCLK) at their top level, UCLK at
+its whole range and the level reading `manual`. An unknown value, a level past
+the table or a clock the device cannot pin (no table; on Navi22 a clock whose
+DPM feature does not run) is one console line naming the option, and only
+that knob is ignored. Navi22 applies them inside its first `publish`; Navi31
+and Navi48 queue them on the control queue right after the boot level. The
+APUs, whose perf-level owner takes no `pp_dpm_*` writes, print one line naming
+every given knob and ignore them.
 
 The shared AMD client GPU VM uses leaf PTE fragments for contiguous VRAM
 runs aligned in both the virtual and device address spaces. A fragment fits
@@ -6007,7 +6033,9 @@ in the sensor read's lock order (graphics owner, then `TELEMETRY`), the
 level reads back from an atomic without the mailbox, and the files follow
 the discovered MP1 (`MetricsLayout::for_mp1`; none without an APU
 controller). `pp_dpm_*` writes stay `Unsupported`: Linux takes them only
-under `manual`, through `*_force_clk_levels`, which is not implemented. A
+under `manual`, through `*_force_clk_levels`, which is not implemented; the
+`amdgpu.pp_dpm_*=` boot knobs are reported once (one line naming them) and
+ignored. A
 non-`auto` `amdgpu.performance_level=` is applied once per boot: at attach
 on the register route, and by `apply_boot_level` from the Raphael, Phoenix
 and Strix GFX gate (graphics owner held) on a coordinator; Linux, booting
@@ -6280,9 +6308,9 @@ RX 9000 `auto|low|high|manual` through `amdgpu_navi48_power::request_level` and
 `amdgpu_navi48_platform::set_performance_level`; listed Navi48/Navi44 cards and the
 exact discovery-supported OEM controller use the same owner. The parser
 rejects the Linux profiling levels and `perf_determinism` with EOPNOTSUPP and
-malformed values with EINVAL. Synchronous stores validate and enqueue; a
-normal (FIFO) async mutex applies level and `pp_dpm_*` writes one at a time in
-the order they were accepted, none folded into a later one. Queued writes recheck their owner generation under OWNER after runtime-PM
+malformed values with EINVAL. Synchronous stores validate and enqueue on the
+`ControlQueue`, which applies level and `pp_dpm_*` writes one at a time in the
+order they were accepted, none folded into a later one. Queued writes recheck their owner generation under OWNER after runtime-PM
 access and before any SMU write, so reset/suspend successors reject stale
 requests. Reads report the last successfully applied level (initially `auto`),
 updated synchronously under OWNER only after every clock's bounds succeed;
@@ -13244,12 +13272,14 @@ power_profiles, set_power_profile, pp_features, set_pp_features}` (defaults:
 saving; recovery, after success) samples the PMFW running mask, sends the
 boot workload profile (`Smu::complete_init`, `AMD_PP_TASK_COMPLETE_INIT`),
 applies the boot level (first publish: `amdgpu.performance_level=`, default
-`high`) or, after a recovery, the user's last level and profile, reads the
+`high`, then the `amdgpu.pp_dpm_*=` boot knobs) or, after a recovery, the
+user's last level and profile (not its `pp_dpm_*` ranges), reads the
 activity-monitor tables and marks the controls ready; `withdraw()` clears
 that. Writes validate synchronously (`EINVAL` malformed, `ENODEV` before
 publication, `EOPNOTSUPP` unsupported, `EPERM` forbidden bits) and queue the
 change to a task; `CONTROL` serializes changes. Level and `pp_dpm_*` writes
-apply in the order they were accepted (each level depends on the one before:
+apply in the order they were accepted (`amdgpu_dpm_level::ControlQueue`; each
+level depends on the one before:
 `manual` keeps what it finds, `profile_exit` returns to the saved level, so
 `profile_exit` is checked against the level the queued writes leave,
 `amdgpu_dpm_level::PendingLevel`); a newer `pp_power_profile_mode` or
