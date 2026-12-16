@@ -1947,6 +1947,89 @@ fn e2e_unload_runs_exit_once() -> TestResult {
 }
 kernel_test_in!("modules/e2e", e2e_unload_runs_exit_once);
 
+/// Generation fencing at the call gate: a callback captured under one
+/// load's owner id must never be admitted again once that load starts
+/// unloading, and must not alias the successor load of the same name.
+///
+/// The owner id is the generation: `alloc_module_id` never reuses one
+/// within a boot, and `call_in_module_context` admits only a Live
+/// module found by that exact id (pinning it under the state lock).
+/// Per-registry generations (GPU bind, sound card, input sink, ACPI
+/// fixed-event) layer on top of this; this pins the substrate they
+/// all rely on, with the callback body itself as the witness — a
+/// refusal that still ran the body would be a use-after-unmap.
+fn e2e_stale_owner_callback_fenced_after_reload() -> TestResult {
+    const NAME: &str = "e2e_stale_owner_fence";
+    static CALLBACK_RUNS: AtomicU32 = AtomicU32::new(0);
+    CALLBACK_RUNS.store(0, Ordering::Release);
+    let callback = || {
+        CALLBACK_RUNS.fetch_add(1, Ordering::AcqRel);
+        0
+    };
+
+    let abi = fresh_abi();
+    fresh_state(abi);
+    EXIT_COUNT.store(0, Ordering::Release);
+    let elf = counting_elf(NAME, abi, smoke_init);
+    let Ok(module) = sys_init_module(&elf) else {
+        return TestResult::Fail("fence module failed to load");
+    };
+    let old_id = module.id.0;
+
+    // Live: the gate admits the callback exactly once.
+    let admitted = crate::call_in_module_context(old_id, callback) == 0
+        && CALLBACK_RUNS.load(Ordering::Acquire) == 1;
+
+    // Going (unload owns the module): refused, body not run. This is
+    // the window between `invoke_exit`'s Live -> Going step and the
+    // image unmap, where a queued poller/IRQ callback must be fenced.
+    *module.state.lock() = crate::lifecycle::ModuleState::Going;
+    let going_refused = crate::call_in_module_context(old_id, callback) == -19
+        && CALLBACK_RUNS.load(Ordering::Acquire) == 1;
+    *module.state.lock() = crate::lifecycle::ModuleState::Live;
+    drop(module);
+
+    // Unloaded: the stale owner id resolves to nothing.
+    let unloaded = sys_delete_module(NAME).is_ok();
+    let stale_refused = crate::call_in_module_context(old_id, callback) == -19
+        && CALLBACK_RUNS.load(Ordering::Acquire) == 1;
+
+    // Reloaded under the same name: a fresh generation, and the stale
+    // one still cannot enter — it must not alias the successor.
+    let Ok(module) = sys_init_module(&elf) else {
+        return TestResult::Fail("fence module failed to reload");
+    };
+    let new_id = module.id.0;
+    let stale_after_reload = new_id != old_id
+        && crate::call_in_module_context(old_id, callback) == -19
+        && CALLBACK_RUNS.load(Ordering::Acquire) == 1;
+    let new_admitted = crate::call_in_module_context(new_id, callback) == 0
+        && CALLBACK_RUNS.load(Ordering::Acquire) == 2;
+    drop(module);
+    let cleaned = sys_delete_module(NAME).is_ok() && EXIT_COUNT.load(Ordering::Acquire) == 2;
+
+    if !admitted {
+        return TestResult::Fail("gate did not admit a Live module's callback");
+    }
+    if !going_refused {
+        return TestResult::Fail("gate admitted a callback while the module was Going");
+    }
+    if !unloaded || !stale_refused {
+        return TestResult::Fail("gate admitted a stale owner after unload");
+    }
+    if !stale_after_reload {
+        return TestResult::Fail("stale owner aliased the reloaded module");
+    }
+    if !new_admitted {
+        return TestResult::Fail("gate did not admit the reloaded module's callback");
+    }
+    if !cleaned {
+        return TestResult::Fail("fence module did not unload cleanly twice");
+    }
+    TestResult::Pass
+}
+kernel_test_in!("modules/e2e", e2e_stale_owner_callback_fenced_after_reload);
+
 /// A real driving module survives a refused unload, then unloads, reloads
 /// and drives its device again: e1000.ko against QEMU's 82540EM.
 fn e2e_driver_module_unload_and_reload() -> TestResult {

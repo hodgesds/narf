@@ -485,6 +485,45 @@ kernel_test_in!(
     smoke_domain_heap_domains_are_separated
 );
 
+/// Out-of-window addresses are denied an owner, at both edges.
+///
+/// `owner`/`owns` are the classification `free` trusts to decide which
+/// pool a pointer belongs to, and the arithmetic the hardware
+/// mechanisms (PKS key, MTE tag) are indexed by. The fault smokes
+/// below prove enforcement where a backend exists and skip where it
+/// does not; this half is pure window arithmetic, so it runs
+/// everywhere — including the no-backend machines where the fault
+/// tests can say nothing. An off-by-one at either region edge, or a
+/// stride error attributing the neighbouring domain's window to this
+/// one, fails here instead of silently widening a domain.
+fn smoke_domain_heap_out_of_window_denied() -> TestResult {
+    let d = DomainId::SCRATCH;
+    let base = window_base(d.raw());
+    let region_end = HEAP_BASE + (NUM_DOMAINS as u64) * DOMAIN_STRIDE;
+
+    // Inside: first and last byte of the domain's own window.
+    if !owns(base as *const u8) || owner(base as *const u8) != Some(d) {
+        return TestResult::Fail("window base not owned by its domain");
+    }
+    let last = (base + DOMAIN_STRIDE - 1) as *const u8;
+    if owner(last) != Some(d) {
+        return TestResult::Fail("window last byte not owned by its domain");
+    }
+    // The next window over is not this domain's, whether it belongs
+    // to a neighbour or falls off the end of the region.
+    if owner((base + DOMAIN_STRIDE) as *const u8) == Some(d) {
+        return TestResult::Fail("neighbouring window attributed to this domain");
+    }
+    // Outside the region entirely: denied, both edges and null.
+    for addr in [HEAP_BASE - 1, region_end, 0] {
+        if owns(addr as *const u8) || owner(addr as *const u8).is_some() {
+            return TestResult::Fail("out-of-window address was given an owner");
+        }
+    }
+    TestResult::Pass
+}
+kernel_test_in!("memory/domain_heap", smoke_domain_heap_out_of_window_denied);
+
 /// Freed blocks are reused, so a module allocating in a loop does not exhaust
 /// its window.
 ///
