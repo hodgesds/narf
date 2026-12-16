@@ -3123,6 +3123,8 @@ dependencies = [
  "narf-block",
  "narf-bus",
  "narf-capabilities",
+ "narf-console",
+ "narf-crypto",
  "narf-drivers",
  "narf-drivers-i2c",
  "narf-drivers-leds",
@@ -3142,6 +3144,7 @@ dependencies = [
  "narf-net",
  "narf-scheduler",
  "narf-time",
+ "zeroize",
 ]
 
 [[package]]
