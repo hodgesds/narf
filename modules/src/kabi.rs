@@ -3906,13 +3906,18 @@ kernel_abi! {
             return -22;
         }
         let owner = crate::kabi_platform::calling_owner();
-        crate::kabi_platform::subscribe_module_fixed_events(
-            owner,
-            mask,
-            handler,
-            cookie,
-            generation_out,
-        )
+        // SAFETY: `generation_out` is validated inside the helper
+        // (null → -EINVAL) before any dereference; the contract
+        // above is the caller's.
+        unsafe {
+            crate::kabi_platform::subscribe_module_fixed_events(
+                owner,
+                mask,
+                handler,
+                cookie,
+                generation_out,
+            )
+        }
     }
 
     /// Drop the fixed-event subscription `generation` minted by

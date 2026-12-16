@@ -811,17 +811,23 @@ fn kabi_fixed_event_shim(generation: u64, event: u8) {
 /// Subscribe `owner`'s `handler(cookie, event)` to the button fixed
 /// events in `mask` (bits `1 << ACPI_EVENT_*`; power/sleep only).
 /// On success writes the minted generation through
-/// `generation_out` (validated non-null by the export). `-EINVAL`
-/// for an empty/out-of-scope mask or a null handler, `-ENOSPC`
-/// when the acpi registry is full.
-pub fn subscribe_module_fixed_events(
+/// `generation_out`. `-EINVAL` for an empty/out-of-scope mask, a
+/// null handler, or a null `generation_out`, `-ENOSPC` when the
+/// acpi registry is full.
+///
+/// # Safety
+/// `generation_out` is non-null and names writable, aligned `u64`
+/// storage for the call. `handler` must stay mapped while
+/// subscribed — the loader backstop removes the subscription
+/// before unmapping the module's text.
+pub unsafe fn subscribe_module_fixed_events(
     owner: u64,
     mask: u32,
     handler: usize,
     cookie: u64,
     generation_out: *mut u64,
 ) -> i32 {
-    if handler == 0 || mask > u32::from(u8::MAX) {
+    if handler == 0 || generation_out.is_null() || mask > u32::from(u8::MAX) {
         return -22; // -EINVAL
     }
     let mask = mask as u8;
@@ -842,8 +848,9 @@ pub fn subscribe_module_fixed_events(
         handler,
         cookie,
     });
-    // SAFETY: the export validated `generation_out` non-null and
-    // writable for the call.
+    // SAFETY: `generation_out` is non-null (checked above) and
+    // names writable, aligned storage for the call (caller
+    // contract).
     unsafe { *generation_out = generation };
     0
 }
@@ -1602,12 +1609,15 @@ fn smoke_kabi_platform_fixed_event_rules() -> TestResult {
         (1 << narf_acpi::events::ACPI_EVENT_RTC, handler as usize),
         (1 << narf_acpi::events::ACPI_EVENT_POWER_BUTTON, 0),
     ] {
-        if subscribe_module_fixed_events(owner, mask, h, 7, &mut generation) != -22 {
+        // SAFETY: `&mut generation` names writable, aligned storage.
+        if unsafe { subscribe_module_fixed_events(owner, mask, h, 7, &mut generation) } != -22 {
             return TestResult::Fail("bad fixed-event subscribe must be -EINVAL");
         }
     }
     let mask = u32::from(narf_acpi::events::ACPI_FIXED_EVENT_SUBSCRIBABLE);
-    if subscribe_module_fixed_events(owner, mask, handler as usize, 7, &mut generation) != 0
+    // SAFETY: `&mut generation` names writable, aligned storage.
+    if unsafe { subscribe_module_fixed_events(owner, mask, handler as usize, 7, &mut generation) }
+        != 0
         || generation == 0
     {
         return TestResult::Fail("button subscription must succeed and mint a generation");
@@ -1630,7 +1640,8 @@ fn smoke_kabi_platform_fixed_event_rules() -> TestResult {
     }
     // Reload mints a fresh generation; the backstop drops it.
     let mut second = 0u64;
-    if subscribe_module_fixed_events(owner, mask, handler as usize, 7, &mut second) != 0
+    // SAFETY: `&mut second` names writable, aligned storage.
+    if unsafe { subscribe_module_fixed_events(owner, mask, handler as usize, 7, &mut second) } != 0
         || second == generation
     {
         return TestResult::Fail("reload must mint a fresh generation");
