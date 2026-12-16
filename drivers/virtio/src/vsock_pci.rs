@@ -17,7 +17,7 @@ use alloc::vec::Vec;
 
 use narf_bus::{BusDevice, BusDeviceCap};
 use narf_capabilities::{Cap, Write};
-use narf_io::{alloc_coherent, DmaBuffer};
+use narf_io::{DmaBuffer, DmaDevice};
 use narf_lib::id::DomainId;
 use narf_lib::sync::IrqSafeSpinLock;
 
@@ -208,6 +208,7 @@ impl VsockHdr {
 /// bring-up time so the device can deliver packets without first
 /// waiting on the driver.
 pub struct VirtioVsockPci {
+    dma: DmaDevice,
     pub config: VsockDeviceConfig,
     common: VirtioRegion,
     notify: VirtioRegion,
@@ -254,6 +255,7 @@ impl VirtioVsockPci {
         device: &BusDevice,
         _cap: &Cap<BusDeviceCap, Write>,
     ) -> Result<Self, VirtioPciError> {
+        let dma = crate::pci::configure_dma(device)?;
         // SAFETY: bounded cap-list walk.
         let caps: VirtioCaps = unsafe { discover(device) }?;
         let device_cap = caps.device_cfg.ok_or(VirtioPciError::NoCommonCfg)?;
@@ -320,11 +322,11 @@ impl VirtioVsockPci {
 
         // Queues 0/1/2 = rx/tx/event.
         // SAFETY: identity-mapped MMIO.
-        let (rx_buf, rx_q, rx_notify_off) = unsafe { setup_queue(&common, 0) }?;
+        let (rx_buf, rx_q, rx_notify_off) = unsafe { setup_queue(&dma, &common, 0) }?;
         // SAFETY: same.
-        let (tx_buf, tx_q, tx_notify_off) = unsafe { setup_queue(&common, 1) }?;
+        let (tx_buf, tx_q, tx_notify_off) = unsafe { setup_queue(&dma, &common, 1) }?;
         // SAFETY: same.
-        let (ev_buf, ev_q, _) = unsafe { setup_queue(&common, 2) }?;
+        let (ev_buf, ev_q, _) = unsafe { setup_queue(&dma, &common, 2) }?;
 
         // SAFETY: identity-mapped MMIO.
         unsafe {
@@ -338,8 +340,8 @@ impl VirtioVsockPci {
         }
 
         // RX pool: pre-post RX_PREPOST × RX_BUF_LEN bytes.
-        let rx_pool =
-            alloc_coherent(4096, DomainId::DRIVER_0).map_err(|_| VirtioPciError::BarMapFailed)?;
+        let rx_pool = narf_io::dma_alloc_coherent(&dma, 4096, DomainId::DRIVER_0)
+            .map_err(|_| VirtioPciError::BarMapFailed)?;
         let rx_pool_phys = rx_pool.dma_addr().raw();
         // SAFETY: page-sized DMA buffer.
         unsafe {
@@ -381,6 +383,7 @@ impl VirtioVsockPci {
         }
 
         Ok(Self {
+            dma,
             config,
             common,
             notify,
@@ -428,8 +431,8 @@ impl VirtioVsockPci {
         }
         hdr.len = payload.len() as u32;
         // Stage the packet in a fresh DMA page.
-        let buf =
-            alloc_coherent(8192, DomainId::DRIVER_0).map_err(|_| VirtioPciError::BarMapFailed)?;
+        let buf = narf_io::dma_alloc_coherent(&self.dma, 8192, DomainId::DRIVER_0)
+            .map_err(|_| VirtioPciError::BarMapFailed)?;
         let phys = buf.dma_addr().raw();
         let hdr_bytes = hdr.encode();
         // SAFETY: page-sized DMA buffer.
@@ -587,6 +590,7 @@ impl VirtioVsockPci {
 }
 
 unsafe fn setup_queue(
+    dma: &DmaDevice,
     common: &VirtioRegion,
     idx: u16,
 ) -> Result<(DmaBuffer, Virtqueue, u16), VirtioPciError> {
@@ -600,7 +604,8 @@ unsafe fn setup_queue(
     }
     let qsize = qsize_max.min(64).next_power_of_two() / 2;
     let qsize = if qsize == 0 { 4 } else { qsize.min(qsize_max) };
-    let buf = alloc_coherent(4096, DomainId::DRIVER_0).map_err(|_| VirtioPciError::BarMapFailed)?;
+    let buf = narf_io::dma_alloc_coherent(dma, 4096, DomainId::DRIVER_0)
+        .map_err(|_| VirtioPciError::BarMapFailed)?;
     let layout =
         VirtqueueLayout::new(qsize, buf.dma_addr().raw()).ok_or(VirtioPciError::QueueTooSmall)?;
     // SAFETY: identity-mapped MMIO.

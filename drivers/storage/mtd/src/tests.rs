@@ -1043,7 +1043,8 @@ fn smoke_mtd_chardev_ioctls_follow_mtdchar() -> TestResult {
     user.put(arg + 4, &5000u32.to_ne_bytes());
     kt_assert_eq!(f.ioctl(MEMREADOOB, arg, &user), Err(FsError::InvalidData));
 
-    // MTDFILEMODE: raw needs OOB; OTP has no driver; junk is EINVAL.
+    // MTDFILEMODE: raw needs OOB; this device has no OTP; junk is
+    // EINVAL.
     kt_assert_eq!(f.ioctl(MTDFILEMODE, MTD_FILE_MODE_RAW as u64, &user), Ok(0));
     kt_assert_eq!(f.mode(), MTD_FILE_MODE_RAW);
     kt_assert_eq!(f.ioctl(MTDFILEMODE, 9, &user), Err(FsError::InvalidData));
@@ -1052,10 +1053,17 @@ fn smoke_mtd_chardev_ioctls_follow_mtdchar() -> TestResult {
         f.ioctl(MTDFILEMODE, MTD_FILE_MODE_OTP_USER as u64, &user),
         Err(FsError::OperationNotSupported)
     );
+    user.put(arg, &chardev::MTD_OTP_USER.to_ne_bytes());
     kt_assert_eq!(
         f.ioctl(OTPSELECT, arg, &user),
         Err(FsError::OperationNotSupported)
     );
+    kt_assert_eq!(
+        f.ioctl(OTPGETREGIONCOUNT, arg, &user),
+        Err(FsError::InvalidData)
+    );
+    user.put(arg, &chardev::MTD_OTP_OFF.to_ne_bytes());
+    kt_assert_eq!(f.ioctl(OTPSELECT, arg, &user), Ok(0));
     kt_assert_eq!(f.ioctl(BLKRRPART, 0, &user), Ok(0));
     kt_assert_eq!(f.ioctl(BLKPG, 0, &user), Err(FsError::Unsupported));
     TestResult::Pass

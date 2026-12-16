@@ -2,13 +2,17 @@
 // SPDX-FileCopyrightText: NARF contributors
 // Linux kernel credits: see LICENSES.md.
 
-//! Byte-oriented boot image validation and handoff construction.
+//! Byte-oriented boot image validation and handoff construction:
+//! ELF load-plan validation, Multiboot2 information blocks, and the
+//! bzImage setup header + kexec image emission ([`bzimage`]).
 //!
 //! This crate has no kernel or firmware dependencies. Addresses remain integers;
 //! parsing a valid image does not authorize dereferencing its load addresses.
 
 #![no_std]
 #![forbid(unsafe_code)]
+
+pub mod bzimage;
 
 pub const PAGE_SIZE: u64 = 4096;
 pub const MULTIBOOT2_MAGIC: u32 = 0x36d7_6289;
@@ -31,6 +35,10 @@ pub enum Error {
     InvalidCommandLine,
     InvalidModule,
     InvalidBundle,
+    /// Setup-header magic (`HdrS` / `0xAA55`) absent or wrong.
+    BadMagic,
+    /// bzImage header or layout the kernel cannot honestly claim.
+    InvalidBzImage,
 }
 
 /// The `.narf` PE section is a versioned, inspectable container. The outer PE

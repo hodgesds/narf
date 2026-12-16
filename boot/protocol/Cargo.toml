@@ -1,6 +1,6 @@
 [package]
 name = "narf-boot-protocol"
-description = "Allocation-free ELF validation and Multiboot2 handoff construction."
+description = "Allocation-free ELF validation, Multiboot2 handoff construction, and bzImage kexec image emission."
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
