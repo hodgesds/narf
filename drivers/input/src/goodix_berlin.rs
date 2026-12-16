@@ -1124,11 +1124,17 @@ impl<B: BerlinBus, P: BerlinPower> BerlinCore<B, P> {
         self.bus
             .raw_read(self.ic_data.ic_info_addr, &mut buf)
             .await?;
-        if u16::from_le_bytes([buf[0], buf[1]]) as usize != length {
-            return Err(BerlinError::InvalidIcInfo);
-        }
+        // Dummy data first: a missing device reads back all 0x00 or
+        // all 0xff, whose length prefix cannot agree with the length
+        // just read, so checking the prefix first would misclassify
+        // it as a malformed block instead of an absent device (Linux
+        // `goodix_berlin_get_ic_info` checks dummy data before the
+        // checksum, and has no prefix-agreement check to pre-empt it).
         if is_dummy_data(&buf) {
             return Err(BerlinError::DummyData);
+        }
+        if u16::from_le_bytes([buf[0], buf[1]]) as usize != length {
+            return Err(BerlinError::InvalidIcInfo);
         }
         if !checksum_valid(&buf) {
             return Err(BerlinError::BadChecksum);
@@ -1746,13 +1752,11 @@ pub mod tests {
         if checksum_valid(&[1, 2, 3, 7, 0]) {
             return TestResult::Fail("corrupt checksum accepted");
         }
-        // 16-bit truncation: sum 0x10006 truncates to 6.
-        let mut buf = alloc::vec![0u8; 258];
-        buf[0] = 0xff;
-        buf[1] = 0xff;
-        buf[2] = 0x08;
-        buf[256] = 6;
-        buf[257] = 0;
+        // 16-bit truncation: 257 * 0xff + 7 = 0x10006 truncates to 6.
+        let mut buf = alloc::vec![0xffu8; 260];
+        buf[257] = 7;
+        buf[258] = 6;
+        buf[259] = 0;
         if !checksum_valid(&buf) {
             return TestResult::Fail("truncated-u16 checksum rejected");
         }
