@@ -3947,6 +3947,90 @@ kernel_abi! {
         crate::kabi_platform::unregister_module_led(owner, name, true)
     }
 
+    /// Register a multicolor LED (Linux
+    /// `led_classdev_multicolor_register_ext`). The LED is published
+    /// at `/sys/class/leds/<name>/` with `multi_index` and
+    /// `multi_intensity` beside the usual attributes; the core keeps
+    /// brightness, intensities and trigger, and drives the hardware
+    /// by computing each channel's level (`brightness * intensity /
+    /// max_brightness`) and calling `set_channels`. `colors` points
+    /// at `num_colors` `u32` `LED_COLOR_ID_*` values, one per
+    /// channel (`1` red, `2` green, `3` blue, …). `set_channels` is
+    /// `extern "C" fn(cookie: u64, levels: *const u32, n: usize)`:
+    /// `levels` holds `n` channel levels, each in
+    /// `[0, max_brightness]`, in `colors` order, readable for the
+    /// call only. `default_trigger` is as for `narf_led_register`.
+    /// Remove it with `narf_led_unregister`. Returns `0`, `-EINVAL`
+    /// for a null/empty/non-UTF-8 name, a null `colors` or
+    /// `set_channels`, no channels or more than eight, an unknown
+    /// color or a `multicolor` / `rgb` channel, `max_brightness ==
+    /// 0`, or a bad default-trigger name, `-EBUSY` when another
+    /// module owns this LED name or when called from inside a
+    /// LED/trigger module callback.
+    ///
+    /// # Safety
+    /// `name` must name `name_len` readable bytes; `colors` must name
+    /// `num_colors` readable `u32`s; `default_trigger` must name
+    /// `default_trigger_len` readable bytes when non-null; the
+    /// callback must stay mapped while registered — unload removes it
+    /// before unmapping the text.
+    #[allow(clippy::too_many_arguments)]
+    requires (narf_capabilities::CapKind::PlatformDriver, CAP_WRITE);
+    fn narf_led_register_multicolor(
+        name: *const u8,
+        name_len: usize,
+        colors: *const u32,
+        num_colors: usize,
+        max_brightness: u32,
+        set_channels: usize,
+        cookie: u64,
+        default_trigger: *const u8,
+        default_trigger_len: usize,
+    ) -> i32 {
+        if name.is_null()
+            || name_len == 0
+            || colors.is_null()
+            || num_colors == 0
+            || num_colors > narf_drivers_leds::multicolor::MAX_CHANNELS
+            || max_brightness == 0
+            || set_channels == 0
+        {
+            return -22;
+        }
+        if crate::kabi_platform::in_led_callback() {
+            return -16; // -EBUSY: no re-entrant registration.
+        }
+        // SAFETY: the module promises the name bytes are readable.
+        let name_bytes = unsafe { core::slice::from_raw_parts(name, name_len) };
+        let Ok(name) = core::str::from_utf8(name_bytes) else {
+            return -22;
+        };
+        // SAFETY: non-null (checked), bounded by MAX_CHANNELS, and
+        // promised readable.
+        let colors = unsafe { core::slice::from_raw_parts(colors, num_colors) };
+        let trigger = if default_trigger.is_null() || default_trigger_len == 0 {
+            None
+        } else {
+            // SAFETY: non-null (checked) and promised readable.
+            let trigger_bytes =
+                unsafe { core::slice::from_raw_parts(default_trigger, default_trigger_len) };
+            let Ok(trigger) = core::str::from_utf8(trigger_bytes) else {
+                return -22;
+            };
+            Some(trigger)
+        };
+        let owner = crate::kabi_platform::calling_owner();
+        crate::kabi_platform::register_module_multicolor_led(
+            owner,
+            name,
+            colors,
+            max_brightness,
+            set_channels,
+            cookie,
+            trigger,
+        )
+    }
+
     /// Register an input-report sink for this module (Linux
     /// `input_register_device`, narrowed to the key/switch report
     /// surface a platform leaf needs). `name` is the sink's
