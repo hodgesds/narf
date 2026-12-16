@@ -431,6 +431,9 @@ jobs:
             narf-drivers-wwan-cdc-mbim \
             narf-drivers-thunderbolt \
             narf-drivers-nvme \
+            narf-drivers-storage-ahci \
+            narf-drivers-storage-rtsx \
+            narf-drivers-storage-sdhci \
             narf-drivers-virtio-blk \
             narf-drivers-platform-system76-kbd \
             narf-drivers-platform-acpi-input \
