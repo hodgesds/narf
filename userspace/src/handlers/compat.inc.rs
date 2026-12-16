@@ -15726,7 +15726,8 @@ fn signal_delivery_with(
     // stop to take part in. Avoid locking the task's sharded B-tree until a
     // writer has published a non-empty pending bitmap.
     if SIGNAL_PENDING_TASKS.load(Ordering::Acquire) == 0
-        && crate::jobctl::flags(task) & crate::jobctl::PENDING_MASK == 0
+        && crate::jobctl::flags(task) & (crate::jobctl::PENDING_MASK | crate::jobctl::TRAP_FREEZE)
+            == 0
         && !crate::jobctl::notify_pending(task)
     {
         return false;
@@ -15810,6 +15811,19 @@ fn signal_delivery_loop(
                         continue;
                     }
                     crate::ptrace::TrapEnd::Stays => return true,
+                }
+            }
+            if crate::jobctl::freezer_trap(crate::jobctl::flags(task)) {
+                // `do_freezer_trap`: the thread's cgroup is frozen. It sleeps
+                // with its signals pending until a thaw, SIGKILL, or a stop
+                // or trap to take first, then looks again.
+                match freeze_current(ctx, task) {
+                    StopTaken::Stopped => {
+                        acted = true;
+                        continue;
+                    }
+                    StopTaken::Stays => return true,
+                    StopTaken::Not => {}
                 }
             }
         }
@@ -15945,6 +15959,21 @@ fn stop_current(ctx: &mut dyn TrapContext, task: u64, signum: u32) -> StopTaken 
                 StopTaken::Stays
             }
         }
+    }
+}
+
+/// `do_freezer_trap` for the running thread: it sleeps in the cgroup freezer
+/// until [`crate::jobctl::CGROUP_FROZEN`] is cleared. Unlike a stop, nobody is
+/// told: the parent gets no SIGCHLD, and SIGCONT does not end it.
+fn freeze_current(ctx: &mut dyn TrapContext, task: u64) -> StopTaken {
+    if !crate::jobctl::enter_freezer(task) {
+        return StopTaken::Not;
+    }
+    if crate::user_task::stop_sleep(ctx, crate::jobctl::CGROUP_FROZEN) {
+        crate::jobctl::leave_freezer(task);
+        StopTaken::Stopped
+    } else {
+        StopTaken::Stays
     }
 }
 
