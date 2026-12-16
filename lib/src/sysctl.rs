@@ -45,6 +45,8 @@ pub mod core {
     pub const DEFAULT_QDISC_PFIFO: u32 = 1;
     pub const DEFAULT_QDISC_FQ_CODEL: u32 = 4;
     pub const DEFAULT_QDISC_FQ: u32 = 5;
+    pub const DEFAULT_QDISC_PFIFO_HEAD_DROP: u32 = 6;
+    pub const DEFAULT_QDISC_BFIFO: u32 = 7;
 
     /// The registered name of the stored default qdisc.
     pub fn default_qdisc_name() -> &'static str {
@@ -52,6 +54,8 @@ pub mod core {
             DEFAULT_QDISC_PFIFO => "pfifo",
             DEFAULT_QDISC_FQ_CODEL => "fq_codel",
             DEFAULT_QDISC_FQ => "fq",
+            DEFAULT_QDISC_PFIFO_HEAD_DROP => "pfifo_head_drop",
+            DEFAULT_QDISC_BFIFO => "bfifo",
             _ => "pfifo_fast",
         }
     }
@@ -66,6 +70,8 @@ pub mod core {
             "pfifo" => DEFAULT_QDISC_PFIFO,
             "fq_codel" => DEFAULT_QDISC_FQ_CODEL,
             "fq" => DEFAULT_QDISC_FQ,
+            "pfifo_head_drop" => DEFAULT_QDISC_PFIFO_HEAD_DROP,
+            "bfifo" => DEFAULT_QDISC_BFIFO,
             _ => return false,
         };
         DEFAULT_QDISC.store(code, Ordering::Relaxed);

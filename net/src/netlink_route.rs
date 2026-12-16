@@ -2091,7 +2091,8 @@ fn apply_qdisc_mutation(
         return apply_mqprio(msg_type, request, handle, parent, target);
     }
     // The software qdiscs of a device with a transmit-queue contract
-    // (`mq`, `pfifo_fast`, `pfifo`, `noqueue`, `fq_codel`); a kind-less
+    // (`mq`, `pfifo_fast`, `pfifo`, `pfifo_head_drop`, `bfifo`,
+    // `noqueue`, `fq_codel`, `fq`); a kind-less
     // delete names
     // one when no offload schedule is installed.
     if let Some(dev) = crate::iface::lookup_in(authority.net_ns_id, target) {
