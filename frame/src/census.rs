@@ -691,6 +691,7 @@ const BASELINE_X86_64: [&[&str]; 8] = [
         "platform-thermal-pm",
         "acpi-lid",
         "acpi-buttons",
+        #[cfg(not(feature = "acpi-input-module-only"))]
         "acpi-input",
         "acpi-ec-hotkeys",
         "intel-hid",

@@ -134,6 +134,12 @@ bcm2835-aux-clk-no-builtin = ["narf-drivers-platform/bcm2835-aux-clk-module-only
 bcm2835-pwm-no-builtin = ["narf-drivers-platform/bcm2835-pwm-module-only"]
 bcm2835-i2s-no-builtin = ["narf-drivers-platform/bcm2835-i2s-module-only"]
 bcm2835-aux-uart-no-builtin = ["narf-drivers-serial/bcm2835-aux-uart-module-only"]
+# `[drivers.platform] acpi_input`/`samsung_hotkey`/`thinkpad_hkey`
+# = "m"/"n": suppress the built-in input-leaf registration so the
+# .ko owns the notifies (see drivers/platform/Cargo.toml).
+acpi-input-module-only = ["narf-drivers-platform/acpi-input-module-only"]
+samsung-hotkey-module-only = ["narf-drivers-platform/samsung-hotkey-module-only"]
+thinkpad-hkey-module-only = ["narf-drivers-platform/thinkpad-hkey-module-only"]
 # Bluetooth controller selection ([drivers.bluetooth] in configs/*.toml):
 # "n"/"m" suppress the linked built-in's registration via each crate's
 # module-only feature, so a loaded btintel_pcie.ko / btusb.ko (or no

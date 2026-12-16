@@ -437,7 +437,7 @@ pub fn register_initcalls() {
     // KEY_POWER / KEY_SLEEP into the input core, additive to the
     // acpi-lid / acpi-buttons power-service wiring above. Lazy: a
     // machine with none of PNP0C0D/C/E subscribes to nothing.
-    #[cfg(target_arch = "x86_64")]
+    #[cfg(all(target_arch = "x86_64", not(feature = "acpi-input-module-only")))]
     narf_init::register(Stage::Subsys, "acpi-input", || {
         narf_drivers_platform_acpi_input::builtin::register();
         InitResult::Ok
