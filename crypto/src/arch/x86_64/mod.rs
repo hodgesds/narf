@@ -6,6 +6,20 @@
 //! x86_64 back ends: AES-NI, VAES, PCLMULQDQ / VPCLMULQDQ, SHA-NI,
 //! AVX2, AVX-512. See [`super`] for the section and registration rules.
 
+// SHA, BLAKE2s, ChaCha20, Poly1305, NH and CRC paths (lane x86hash). Every
+// module here enters SIMD sections, which exist in the kernel and in host
+// unit tests only (`crate::simd::available`).
+#[cfg(any(test, feature = "kernel"))]
+pub(crate) mod hashes;
+#[cfg(any(test, feature = "kernel"))]
+pub(crate) mod sha1;
+#[cfg(any(test, feature = "kernel"))]
+pub(crate) mod sha256;
+#[cfg(any(test, feature = "kernel"))]
+pub(crate) mod sha512;
+#[cfg(feature = "kernel")]
+mod x86_tests;
+
 #[cfg(feature = "kernel")]
 use alloc::string::String;
 #[cfg(feature = "kernel")]
@@ -14,5 +28,13 @@ use alloc::vec::Vec;
 /// Register the x86 implementations this CPU supports.
 #[cfg(feature = "kernel")]
 pub(crate) fn register_all() -> Vec<String> {
-    Vec::new()
+    let mut failed = Vec::new();
+    register_hashes(&mut failed);
+    failed
+}
+
+/// The SHA, BLAKE2s, ChaCha20, Poly1305, NH and CRC drivers.
+#[cfg(feature = "kernel")]
+fn register_hashes(failed: &mut Vec<String>) {
+    hashes::register_hashes(failed);
 }

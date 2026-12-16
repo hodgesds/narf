@@ -116,6 +116,64 @@ impl Md for Sha1Md {
             o.copy_from_slice(&w.to_be_bytes());
         }
     }
+
+    fn iterate(
+        istate: &[u32; 5],
+        ostate: &[u32; 5],
+        inner: &mut [u8],
+        outer: &mut [u8],
+        t: &mut [u8],
+        count: u32,
+    ) {
+        #[cfg(all(target_arch = "x86_64", any(test, feature = "kernel")))]
+        {
+            if crate::simd::caps().sha256 {
+                iterate_sha1_ni(istate, ostate, inner, outer, t, count);
+                return;
+            }
+        }
+        iterate_portable::<Self>(istate, ostate, inner, outer, t, count);
+    }
+}
+
+/// [`Md::iterate`] for HMAC-SHA-1 on SHA-NI (`SHA1RNDS4`), [`NI_CHUNK`]
+/// iterations per section: WPA2's 4096-iteration PMK derivation.
+#[cfg(all(target_arch = "x86_64", any(test, feature = "kernel")))]
+fn iterate_sha1_ni(
+    istate: &[u32; 5],
+    ostate: &[u32; 5],
+    inner: &mut [u8],
+    outer: &mut [u8],
+    t: &mut [u8],
+    mut count: u32,
+) {
+    use crate::arch::x86_64::sha1::compress_ni;
+    let mut iblock = Zeroizing::new([[0u8; 64]; 1]);
+    let mut oblock = Zeroizing::new([[0u8; 64]; 1]);
+    iblock[0].copy_from_slice(inner);
+    oblock[0].copy_from_slice(outer);
+    let mut st = Zeroizing::new(*istate);
+    while count > 0 {
+        let n = count.min(NI_CHUNK);
+        crate::simd::section(|| {
+            for _ in 0..n {
+                *st = *istate;
+                // SAFETY: inside a section, and caps() reported SHA-NI.
+                unsafe { compress_ni(&mut st, &iblock[..]) };
+                Sha1Md::store(&st, &mut oblock[0][..20]);
+                *st = *ostate;
+                // SAFETY: as above.
+                unsafe { compress_ni(&mut st, &oblock[..]) };
+                Sha1Md::store(&st, &mut iblock[0][..20]);
+                for (t, u) in t.iter_mut().zip(&iblock[0][..20]) {
+                    *t ^= u;
+                }
+            }
+        });
+        count -= n;
+    }
+    inner.copy_from_slice(&iblock[0]);
+    outer.copy_from_slice(&oblock[0]);
 }
 
 impl Md for Sha256Md {
@@ -221,6 +279,89 @@ impl Md for Sha512Md {
             o.copy_from_slice(&w.to_be_bytes());
         }
     }
+
+    fn iterate(
+        istate: &[u64; 8],
+        ostate: &[u64; 8],
+        inner: &mut [u8],
+        outer: &mut [u8],
+        t: &mut [u8],
+        count: u32,
+    ) {
+        #[cfg(all(target_arch = "x86_64", any(test, feature = "kernel")))]
+        {
+            let c = crate::simd::caps();
+            if c.avx || c.ssse3 {
+                iterate_sha512_simd(istate, ostate, inner, outer, t, count);
+                return;
+            }
+        }
+        iterate_portable::<Self>(istate, ostate, inner, outer, t, count);
+    }
+}
+
+/// [`Md::iterate`] for HMAC-SHA-512 with the message schedule on AVX or
+/// SSSE3 (`crate::arch::x86_64::sha512::compress_one`), [`NI_CHUNK`] / 2
+/// iterations per section. A refused wide section runs that chunk in
+/// portable code.
+#[cfg(all(target_arch = "x86_64", any(test, feature = "kernel")))]
+fn iterate_sha512_simd(
+    istate: &[u64; 8],
+    ostate: &[u64; 8],
+    inner: &mut [u8],
+    outer: &mut [u8],
+    t: &mut [u8],
+    mut count: u32,
+) {
+    use crate::arch::x86_64::hashes::Isa;
+    use crate::arch::x86_64::sha512::compress_one;
+    let isa = if crate::simd::caps().avx {
+        Isa::Avx
+    } else {
+        Isa::Ssse3
+    };
+    let mut iblock = Zeroizing::new([0u8; 128]);
+    let mut oblock = Zeroizing::new([0u8; 128]);
+    iblock.copy_from_slice(inner);
+    oblock.copy_from_slice(outer);
+    let mut st = Zeroizing::new(*istate);
+    let mut run = |n: u32, simd: bool| {
+        for _ in 0..n {
+            *st = *istate;
+            if simd {
+                // SAFETY: the caller entered the section `isa` needs, and
+                // caps() reported it.
+                unsafe { compress_one(isa, &mut st, &iblock) };
+            } else {
+                Sha512::compress_block(&mut st, &iblock);
+            }
+            Sha512Md::store(&st, &mut oblock[..64]);
+            *st = *ostate;
+            if simd {
+                // SAFETY: as above.
+                unsafe { compress_one(isa, &mut st, &oblock) };
+            } else {
+                Sha512::compress_block(&mut st, &oblock);
+            }
+            Sha512Md::store(&st, &mut iblock[..64]);
+            for (t, u) in t.iter_mut().zip(&iblock[..64]) {
+                *t ^= u;
+            }
+        }
+    };
+    while count > 0 {
+        let n = count.min(NI_CHUNK / 2);
+        if isa == Isa::Avx {
+            if crate::simd::section_wide(false, || run(n, true)).is_none() {
+                run(n, false);
+            }
+        } else {
+            crate::simd::section(|| run(n, true));
+        }
+        count -= n;
+    }
+    inner.copy_from_slice(&iblock[..]);
+    outer.copy_from_slice(&oblock[..]);
 }
 
 /// `H(state || parts...)` where `state` already absorbed `absorbed` bytes:
@@ -528,6 +669,57 @@ mod tests {
             iterate_sha256_ni(&istate, &ostate, &mut i2, &mut o2, &mut t2, count);
             assert_eq!(t1, t2, "count={count}");
             assert_eq!(inner, i2, "count={count}");
+        }
+    }
+
+    /// The SHA-1 SHA-NI iteration and the SHA-512 vector-schedule
+    /// iteration agree with the portable one from the same state.
+    #[test]
+    fn pbkdf2_sha1_and_sha512_simd_match_portable() {
+        let caps = crate::simd::caps();
+        for count in [1u32, 2, NI_CHUNK / 2 + 1, NI_CHUNK + 1, 3 * NI_CHUNK + 7] {
+            if caps.sha256 {
+                let istate = [1u32, 2, 3, 4, 5];
+                let ostate = [0xdead_beefu32, 9, 8, 7, 6];
+                let mut inner = [0u8; 64];
+                let mut outer = [0u8; 64];
+                inner[..20].copy_from_slice(&[0x5a; 20]);
+                inner[20] = 0x80;
+                outer[20] = 0x80;
+                inner[62] = 0x02;
+                outer[62] = 0x02;
+                inner[63] = 0xa0;
+                outer[63] = 0xa0;
+                let (mut i2, mut o2) = (inner, outer);
+                let mut t1 = [0x11u8; 20];
+                let mut t2 = t1;
+                iterate_portable::<Sha1Md>(
+                    &istate, &ostate, &mut inner, &mut outer, &mut t1, count,
+                );
+                iterate_sha1_ni(&istate, &ostate, &mut i2, &mut o2, &mut t2, count);
+                assert_eq!(t1, t2, "sha1 count={count}");
+                assert_eq!(inner, i2, "sha1 count={count}");
+            }
+            if caps.ssse3 || caps.avx {
+                let istate = [1u64, 2, 3, 4, 5, 6, 7, 8];
+                let ostate = [0xdead_beef_0bad_f00du64, 9, 8, 7, 6, 5, 4, 3];
+                let mut inner = [0u8; 128];
+                let mut outer = [0u8; 128];
+                inner[..64].copy_from_slice(&[0x5a; 64]);
+                inner[64] = 0x80;
+                outer[64] = 0x80;
+                inner[126] = 0x06;
+                outer[126] = 0x06;
+                let (mut i2, mut o2) = (inner, outer);
+                let mut t1 = [0x11u8; 64];
+                let mut t2 = t1;
+                iterate_portable::<Sha512Md>(
+                    &istate, &ostate, &mut inner, &mut outer, &mut t1, count,
+                );
+                iterate_sha512_simd(&istate, &ostate, &mut i2, &mut o2, &mut t2, count);
+                assert_eq!(t1, t2, "sha512 count={count}");
+                assert_eq!(inner, i2, "sha512 count={count}");
+            }
         }
     }
 
