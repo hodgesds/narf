@@ -80,3 +80,16 @@ ct200 = bytes((i * 13) & 0xff for i in range(200))
 n = nokey_name(0, 0, ct200)
 print("nokey200", n, len(n))
 print("sip_paper", hex(siphash24(bytes(range(16)), bytes(range(15)))))
+
+# ── ext4 volume test (drivers/fs/ext2/src/tests/fscrypt.rs) ─────────────
+# v2 policy AES-256-XTS / AES-256-CTS, flags PAD_16, 1 KiB blocks; the
+# directory's nonce DNONCE, the file's FNONCE; the file holds one block of
+# PT[:1024] at logical block 0.
+DNONCE = bytes(0xb0 + i for i in range(16))
+FNONCE = NONCE
+name_ct = cts_enc(hkdf_sha512(MK, 2, DNONCE, 32), iv16(0), pad_name(b"hello.txt", 16))
+print("ext4_name_ct", name_ct.hex())
+print("ext4_nokey_name", nokey_name(0, 0, name_ct))
+data_ct = xts_enc(hkdf_sha512(MK, 2, FNONCE, 64), iv16(0), PT[:1024])
+print("ext4_data_ct_head", data_ct[:32].hex())
+print("ext4_data_ct_sha256", sha(data_ct))
