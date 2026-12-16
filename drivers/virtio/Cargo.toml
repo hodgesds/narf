@@ -19,6 +19,7 @@ narf-drivers      = { path = "../" }
 narf-drivers-sound = { path = "../sound" }
 narf-drivers-leds  = { path = "../leds" }
 narf-capabilities = { path = "../../capabilities" }
+narf-crypto       = { path = "../../crypto" }
 narf-interrupts   = { path = "../../interrupts" }
 narf-scheduler    = { path = "../../scheduler" }
 narf-time         = { path = "../../time" }
