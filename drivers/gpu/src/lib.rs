@@ -488,6 +488,9 @@ pub mod amdgpu_rdna2_gating;
 /// Compatibility alias for the original Navi22 API.
 #[cfg(feature = "amdgpu")]
 pub use amdgpu_rdna2_gating as amdgpu_navi22_gating;
+/// GC11 (`gfx_v11_0`) clock gating for Navi31, Phoenix and Strix Point.
+#[cfg(feature = "amdgpu")]
+pub mod amdgpu_gc11_gating;
 #[path = "amdgpu_navi22_gfxoff.rs"]
 #[cfg(feature = "amdgpu")]
 pub mod amdgpu_rdna2_gfxoff;

@@ -5287,6 +5287,32 @@ wiring; #2459 RDNA3 identity + owner skeleton), which also supplies the
 board limits (`Limits::from_board` from the VBIOS powerplay table — no
 `amdgpu_power_navi31` preparation exists yet) and the metrics reads.
 
+### GC11 clock gating (Navi31, Phoenix, Strix Point)
+
+`amdgpu_gc11_gating::Gating` is `gfx_v11_0_update_gfx_clock_gating` for
+every GC11 version NARF drives, one module for all three: `Asic::of_gc`
+selects `soc21_common_early_init`'s arm from discovery's GC version (11.0.0
+Navi31, 11.0.1 Phoenix, 11.5.0 Strix Point; others are `Unsupported`), whose
+`cg_flags` (`NAVI31_CG`, `PHOENIX_CG`, `STRIX_CG`; `*_PG` alongside) are
+masked by `amdgpu.cg_mask`. `Gating::new(gpu, authority, cg_mask)` resolves
+both GC segments (`gc_11_0_0_offset.h` offsets, identical in
+`gc_11_5_0_offset.h`) and the SDMA instance count (discovery's SDMA0-3
+blocks) with no register access; `set_clockgating(gate)` (`unsafe`: GC
+powered, RLC running, sole RLC programmer) runs, inside one RLC safe-mode
+bracket (requested only with CGCG, MGCG or 3D CGCG), coarse grain (CGCG/CGLS
+and 3D overrides, the FSMs at idle threshold 0x36 and CGLS delay 0xf, the
+idle poll count 0x00900100, CP_INT_CNTL's busy/idle interrupts, each SDMA
+instance's CGCG_INT_ENABLE), medium grain, repeater FGCG, SRAM FGCG, the
+perfmon clock and ring 0's GUI idle interrupt, in Linux's order and values for
+GATE and UNGATE. Read-modify-writes write only on a change except where
+Linux writes unconditionally. An all-ones RLC_CGTT_MGCG_OVERRIDE is data when
+RLC_CNTL shows the RLC running; any other all-ones read is `DeviceGone`. A
+halted RLC (`RlcHalted`) or an unacknowledged safe-mode request (`Timeout`,
+request withdrawn) is refused, not programmed through. A failed or cancelled
+transition leaves the owner `Failed`. GFX power gating (`gfx_v11_cntl_pg`) stays with the coordinators'
+`GcPower`. No GC11 hardware has run it: it is model-tested only
+(`drivers/gpu/gc11-gating`).
+
 ### RDNA4 family: Navi48 and Navi44 (RX 9000)
 
 Every "Navi 48" section below applies to both RDNA4 dies. The `navi48`
