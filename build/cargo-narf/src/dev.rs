@@ -2750,6 +2750,8 @@ impl Arch {
                         "virtio-sound-pci,audiodev=snd0,disable-legacy=on,disable-modern=off"
                             .into(),
                     ]);
+                    // Last, so the devices above keep their slots.
+                    args.extend(virtio_crypto_qemu_args(Arch::X86_64.qemu_bin()));
                 }
 
                 // Optional kernel cmdline (multiboot2 `-append`). Used to
@@ -2960,6 +2962,8 @@ impl Arch {
                         "virtio-sound-pci,audiodev=snd0,disable-legacy=on,disable-modern=off"
                             .into(),
                     ]);
+                    // Last, so the devices above keep their slots.
+                    args.extend(virtio_crypto_qemu_args(Arch::Aarch64.qemu_bin()));
                 }
 
                 // The kernel command line reaches aarch64 through the DEVICE
@@ -3699,6 +3703,76 @@ fn idle_bridge_fixture_qemu_args(qemu: &str) -> Vec<String> {
         "-device".into(),
         "edu,bus=narf_idle_rp".into(),
     ]
+}
+
+/// Kernel-test fixture: a virtio-crypto device on QEMU's builtin
+/// cryptodev backend, for the `drivers/virtio/crypto` smokes (probe,
+/// sessions, the registered algorithms' self-tests and fuzzing against
+/// the generic code). The builtin backend implements the CIPHER service
+/// (AES-CBC advertised) and, when QEMU links a crypto library with raw
+/// RSA, AKCIPHER. Added to kernel-test runs and to any run with
+/// `XTASK_QEMU_VIRTIO_CRYPTO=1`; `XTASK_QEMU_NO_VIRTIO_CRYPTO=1` drops it
+/// (the smokes then skip). Omitted on QEMU builds without the model.
+fn virtio_crypto_qemu_args(qemu: &str) -> Vec<String> {
+    virtio_crypto_qemu_args_from(
+        KERNEL_TEST_DISK.load(std::sync::atomic::Ordering::Relaxed),
+        std::env::var_os("XTASK_QEMU_VIRTIO_CRYPTO").is_some_and(|v| v == "1"),
+        std::env::var_os("XTASK_QEMU_NO_VIRTIO_CRYPTO").is_some(),
+        || qemu_supports_device(qemu, "\"virtio-crypto-pci\""),
+    )
+}
+
+fn virtio_crypto_qemu_args_from(
+    kernel_test: bool,
+    opt_in: bool,
+    opt_out: bool,
+    supported: impl FnOnce() -> bool,
+) -> Vec<String> {
+    if opt_out || !(kernel_test || opt_in) || !supported() {
+        return Vec::new();
+    }
+    vec![
+        "-object".into(),
+        "cryptodev-backend-builtin,id=cryptodev0".into(),
+        "-device".into(),
+        "virtio-crypto-pci,cryptodev=cryptodev0,disable-legacy=on,disable-modern=off".into(),
+    ]
+}
+
+#[cfg(test)]
+mod virtio_crypto_fixture_tests {
+    use super::virtio_crypto_qemu_args_from;
+
+    #[test]
+    fn kernel_tests_get_the_device() {
+        let a = virtio_crypto_qemu_args_from(true, false, false, || true);
+        assert_eq!(
+            a,
+            [
+                "-object",
+                "cryptodev-backend-builtin,id=cryptodev0",
+                "-device",
+                "virtio-crypto-pci,cryptodev=cryptodev0,disable-legacy=on,disable-modern=off",
+            ]
+        );
+    }
+
+    #[test]
+    fn other_runs_only_on_request() {
+        assert!(virtio_crypto_qemu_args_from(false, false, false, || true).is_empty());
+        assert_eq!(
+            virtio_crypto_qemu_args_from(false, true, false, || true).len(),
+            4
+        );
+    }
+
+    #[test]
+    fn opt_out_and_missing_model_drop_it() {
+        assert!(virtio_crypto_qemu_args_from(true, true, true, || true).is_empty());
+        assert!(virtio_crypto_qemu_args_from(true, false, false, || false).is_empty());
+        // The QEMU probe is not run when the device is not wanted.
+        assert!(virtio_crypto_qemu_args_from(false, false, false, || panic!()).is_empty());
+    }
 }
 
 fn second_nvme_qemu_args() -> Vec<String> {

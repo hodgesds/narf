@@ -36,6 +36,9 @@ narf-kernel-test  = { path = "../../verification/kernel-test" }
 narf-drivers-virtio-blk = { path = "blk" }
 narf-drivers-i2c = { path = "../i2c" }
 async-trait       = "0.1"
+narf-console      = { path = "../../console" }
+narf-crypto       = { path = "../../crypto" }
+zeroize           = { version = "1", default-features = false, features = ["alloc"] }
 
 [features]
 # Leave virtio-blk PCI functions to the loadable `virtio_blk` module
