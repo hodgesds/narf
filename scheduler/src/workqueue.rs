@@ -150,6 +150,12 @@ pub struct WorkStruct {
     next: UnsafeCell<*mut WorkStruct>,
     prev: UnsafeCell<*mut WorkStruct>,
     func: WorkFn,
+    /// Domain the work runs in (#4011 S4). `FRAME` (the default) is
+    /// unscoped built-in work; a subsystem that has audited its
+    /// dispatch path declares its driver domain via
+    /// [`WorkStruct::new_in_domain`] and the pool enters it around
+    /// the work function (per poll for async work).
+    domain: narf_lib::id::DomainId,
     flags: AtomicU32,
     /// Pool whose list holds it, or the one it will run on.
     pool: AtomicPtr<Pool>,
@@ -169,23 +175,40 @@ impl core::fmt::Debug for WorkStruct {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         f.debug_struct("WorkStruct")
             .field("func", &self.func)
+            .field("domain", &self.domain)
             .field("flags", &self.flags.load(Ordering::Relaxed))
             .finish_non_exhaustive()
     }
 }
 
 impl WorkStruct {
-    /// `INIT_WORK`.
+    /// `INIT_WORK`. Runs unscoped in FRAME.
     pub const fn new(func: WorkFn) -> Self {
+        Self::new_in_domain(func, narf_lib::id::DomainId::FRAME)
+    }
+
+    /// `INIT_WORK` for built-in work audited to run inside `domain`
+    /// (#4011 S4; census in `docs/BUILTIN_DOMAIN_SCOPING.md`). The
+    /// work function must not touch another domain's tagged heap,
+    /// private slot or confined window, and must not sleep inside a
+    /// synchronous work while the scope pins preemption — async work
+    /// is entered per poll, so sleeping between polls is fine.
+    pub const fn new_in_domain(func: WorkFn, domain: narf_lib::id::DomainId) -> Self {
         Self {
             next: UnsafeCell::new(ptr::null_mut()),
             prev: UnsafeCell::new(ptr::null_mut()),
             func,
+            domain,
             flags: AtomicU32::new(0),
             pool: AtomicPtr::new(ptr::null_mut()),
             wq: AtomicPtr::new(ptr::null_mut()),
             queued_seq: AtomicU64::new(0),
         }
+    }
+
+    /// Domain this work runs in; `FRAME` is unscoped.
+    pub fn domain(&self) -> narf_lib::id::DomainId {
+        self.domain
     }
 
     /// `work_pending`.
@@ -841,8 +864,18 @@ impl DelayedWork {
     /// `INIT_DELAYED_WORK` (`deferrable`: `INIT_DEFERRABLE_WORK`, whose
     /// timer never wakes an idle CPU).
     pub const fn new(func: WorkFn, deferrable: bool) -> Self {
+        Self::new_in_domain(func, deferrable, narf_lib::id::DomainId::FRAME)
+    }
+
+    /// `INIT_DELAYED_WORK` for work audited to run inside `domain`;
+    /// see [`WorkStruct::new_in_domain`].
+    pub const fn new_in_domain(
+        func: WorkFn,
+        deferrable: bool,
+        domain: narf_lib::id::DomainId,
+    ) -> Self {
         Self {
-            work: WorkStruct::new(func),
+            work: WorkStruct::new_in_domain(func, domain),
             timer: TimerList::new(
                 delayed_work_timer_fn,
                 if deferrable {
@@ -1283,6 +1316,10 @@ struct Tracked {
     fut: WorkFuture,
     pool: &'static Pool,
     asleep: bool,
+    /// Domain entered around each poll (#4011 S4). Per poll, never
+    /// across the await: the scope pins preemption and holds per-CPU
+    /// hardware rights, neither of which may span a suspension.
+    domain: narf_lib::id::DomainId,
 }
 
 impl Future for Tracked {
@@ -1293,7 +1330,11 @@ impl Future for Tracked {
             pool.inner.lock().nr_running += 1;
             self.asleep = false;
         }
-        match self.fut.as_mut().poll(cx) {
+        let outcome = {
+            let _scope = crate::domain_scope::BuiltinDomainScope::enter(self.domain);
+            self.fut.as_mut().poll(cx)
+        };
+        match outcome {
             Poll::Ready(()) => Poll::Ready(()),
             Poll::Pending => {
                 self.asleep = true;
@@ -1397,14 +1438,27 @@ async fn process_one(pool: &'static Pool, w: &'static WorkStruct) {
     // itself, and may free itself — nothing below reads `w`.
     w.flags.fetch_and(!PENDING, Ordering::AcqRel);
     let func = w.func;
+    let domain = w.domain;
     let r = WorkRef(addr as *const WorkStruct);
     match func {
-        WorkFn::Sync(f) => f(r),
+        WorkFn::Sync(f) => {
+            // Built-in domain scoping (#4011 S4): FRAME is a no-op
+            // scope, so undeclared work runs exactly as before.
+            let _scope = crate::domain_scope::BuiltinDomainScope::enter(domain);
+            f(r);
+        }
         WorkFn::Async(f) => {
+            // The future is constructed inside the domain too: its
+            // first poll may not be the first thing it does.
+            let fut = {
+                let _scope = crate::domain_scope::BuiltinDomainScope::enter(domain);
+                f(r)
+            };
             Tracked {
-                fut: f(r),
+                fut,
                 pool,
                 asleep: false,
+                domain,
             }
             .await
         }

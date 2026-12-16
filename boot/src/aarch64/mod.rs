@@ -45,7 +45,7 @@ pub const RAM_FLOOR: u64 = 0x4000_0000;
 /// low-loaded board `hi_L1[3]`): `phys | KERNEL_PHYS_OFFSET`.
 const DEVICE_WINDOW_VIRT: u64 = 0xFFFF_FF80_0000_0000;
 
-/// Physical base of the boot console's PL011. Starts at QEMU virt's and is
+/// Physical base of the boot console UART. Starts at QEMU virt's and is
 /// replaced by [`select_console`]; [`uart_putc`] and [`parse_raw`] read it.
 static CONSOLE_PHYS: core::sync::atomic::AtomicU64 =
     core::sync::atomic::AtomicU64::new(PL011_QEMU_VIRT);
@@ -54,6 +54,11 @@ static CONSOLE_PHYS: core::sync::atomic::AtomicU64 =
 /// rate. Starts at QEMU virt's, matching [`CONSOLE_PHYS`]'s start.
 static CONSOLE_CLOCK_HZ: core::sync::atomic::AtomicU32 =
     core::sync::atomic::AtomicU32::new(24_000_000);
+
+/// Whether the boot console is the BCM2835 mini-UART rather than a
+/// PL011 ([`select_console`] records it; [`uart_putc`] reads it so
+/// boot warnings use the right register model).
+static CONSOLE_IS_AUX: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
 
 /// Whether the boot page tables map `base` as Device memory. QEMU virt's
 /// layout maps the first GiB Device; a board the loader put below 1 GiB
@@ -67,19 +72,29 @@ pub fn boot_device_window(base: u64, low_board: bool) -> bool {
     }
 }
 
-/// Pick the boot console from the devicetree: the PL011 `/chosen`
-/// `stdout-path` names, or failing that the first enabled one
-/// ([`narf_firmware_fdt::console::stdout_pl011_node`]), as long as the boot
-/// page tables map it Device ([`boot_device_window`]). Otherwise QEMU
-/// virt's [`PL011_QEMU_VIRT`], which is what NARF always used. Records
-/// the choice for [`parse_raw`] and returns its base and UARTCLK — the
-/// clock only when the tree states a rate (QEMU virt's 24 MHz on the
-/// fallback base; `None` on the Pi 4, whose tree states none).
+/// Pick the boot console from the devicetree: the UART `/chosen`
+/// `stdout-path` names — a PL011, or the BCM2835 mini-UART on a Pi
+/// whose firmware routes the console there — or failing that the
+/// first enabled PL011
+/// ([`narf_firmware_fdt::console::stdout_console_node`]), as long as
+/// the boot page tables map it Device ([`boot_device_window`]).
+/// Otherwise QEMU virt's [`PL011_QEMU_VIRT`], which is what NARF
+/// always used. Records the choice for [`parse_raw`] and returns
+/// its base, family and UARTCLK — the clock only when the tree
+/// states a rate (QEMU virt's 24 MHz on the fallback base; `None`
+/// on the Pi 4, whose tree states none for either family).
 ///
 /// # Safety
 /// As [`locate_dtb`]: called on the boot CPU before the boot identity map is
 /// dropped, with the devicetree the loader passed still in place.
-pub unsafe fn select_console(raw: &RawBootInfo, low_board: bool) -> (PhysAddr, Option<u32>) {
+pub unsafe fn select_console(
+    raw: &RawBootInfo,
+    low_board: bool,
+) -> (
+    PhysAddr,
+    Option<u32>,
+    narf_firmware_fdt::console::ConsoleKind,
+) {
     const MAX_DTB_SIZE: usize = 4 * 1024 * 1024;
     // SAFETY: caller contract.
     let blob = unsafe { locate_dtb(raw) }
@@ -87,15 +102,23 @@ pub unsafe fn select_console(raw: &RawBootInfo, low_board: bool) -> (PhysAddr, O
         // parser checks the magic and caps the size.
         .and_then(|p| unsafe { narf_firmware_fdt::discover(p.raw() as usize, MAX_DTB_SIZE) });
     let node = blob
-        .and_then(narf_firmware_fdt::console::stdout_pl011_node)
+        .and_then(narf_firmware_fdt::console::stdout_console_node)
         .filter(|node| boot_device_window(node.base, low_board));
-    let (base, clock_hz) = match node {
-        Some(node) => (node.base, node.clock_hz),
-        None => (PL011_QEMU_VIRT, Some(24_000_000)),
+    let (base, clock_hz, kind) = match node {
+        Some(node) => (node.base, node.clock_hz, node.kind),
+        None => (
+            PL011_QEMU_VIRT,
+            Some(24_000_000),
+            narf_firmware_fdt::console::ConsoleKind::Pl011,
+        ),
     };
     CONSOLE_PHYS.store(base, core::sync::atomic::Ordering::Relaxed);
     CONSOLE_CLOCK_HZ.store(clock_hz.unwrap_or(0), core::sync::atomic::Ordering::Relaxed);
-    (PhysAddr::new(base), clock_hz)
+    CONSOLE_IS_AUX.store(
+        kind == narf_firmware_fdt::console::ConsoleKind::Bcm2835Aux,
+        core::sync::atomic::Ordering::Relaxed,
+    );
+    (PhysAddr::new(base), clock_hz, kind)
 }
 
 fn console_phys() -> u64 {
@@ -281,7 +304,11 @@ impl<const N: usize> core::fmt::Write for LineBuf<N> {
 /// PL011 flag-register bit: transmit FIFO full.
 const PL011_FR_TXFF: u32 = 1 << 5;
 
-/// Write one byte to the PL011, polling the FIFO-full flag first.
+/// Mini-UART LSR bit: transmit FIFO empty (the 16550 THRE shape).
+const AUX_LSR_TX_EMPTY: u32 = 1 << 5;
+
+/// Write one byte to the boot console UART, polling its TX flag
+/// first (PL011 FR.TXFF, mini-UART LSR TX-empty).
 ///
 /// The poll is generously bounded: a draining FIFO clears in a
 /// handful of iterations, and the bound exists only so a platform
@@ -303,16 +330,27 @@ fn uart_putc(byte: u8) {
     // valid at store time on the boot path and in every later
     // context that can call `store_cmdline`.
     let uart = PhysAddr::new(console_phys());
-    let fr = uart.kernel_ptr::<u32>().wrapping_byte_add(0x18);
+    let is_aux = CONSOLE_IS_AUX.load(core::sync::atomic::Ordering::Relaxed);
+    // Status register: PL011 FR at +0x18, mini-UART LSR at +0x14.
+    // Data register is +0x00 on both.
+    let status = uart
+        .kernel_ptr::<u32>()
+        .wrapping_byte_add(if is_aux { 0x14 } else { 0x18 });
     let dr = uart.kernel_mut_ptr::<u32>().wrapping_byte_add(0x00);
     for _ in 0..100_000 {
-        // SAFETY: direct-mapped Device window (see above); FR is a
-        // read-only status register.
-        if unsafe { fr.read_volatile() } & PL011_FR_TXFF == 0 {
+        // SAFETY: direct-mapped Device window (see above); the
+        // status register is read-only.
+        let word = unsafe { status.read_volatile() };
+        let ready = if is_aux {
+            word & AUX_LSR_TX_EMPTY != 0
+        } else {
+            word & PL011_FR_TXFF == 0
+        };
+        if ready {
             break;
         }
     }
-    // SAFETY: same mapping contract; DR is the transmit register.
+    // SAFETY: same mapping contract; DR/IO is the transmit register.
     unsafe { dr.write_volatile(u32::from(byte)) };
 }
 
