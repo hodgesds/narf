@@ -5756,9 +5756,10 @@ Navi22 table layout, reference-board replacement or overdrive is used.
 
 After graphics/RLC boot, `configure_power().await` runs DC BTC, installs a
 board-supported mask for GFX DPM, autonomous thermal/fan/electrical
-protection and BACO (FEATURE_BACO_BIT 19, which runtime PM needs and Linux
-always allows), enables it and verifies the running mask and GFX frequency
-range.
+protection, BACO (FEATURE_BACO_BIT 19, which runtime PM needs and Linux
+always allows) and PMFW's own idle states FW_DSTATE (17) and ATHUB_MMHUB_PG
+(47), which `smu_v14_0_2_init_allowed_features` allows at SMU hw_init, enables
+it and verifies the running mask and GFX frequency range.
 Boot display/memory/link clocks and automatic gating remain excluded until
 native DCN owns their constraints. The owner publishes `PowerStatus` only
 after the whole sequence succeeds. Each operation is single-attempt; timeout,

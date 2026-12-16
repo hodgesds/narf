@@ -35,8 +35,12 @@ const DISPLAY: u64 = (1 << 3) | (1 << 4) | (1 << 5) | (1 << 7);
 // SMU throttlers, fan/thermal shutdown and electrical protections stay enabled.
 // FEATURE_BACO_BIT (19): runtime PM's BACO/BAMACO needs PMFW's BACO feature
 // running (smu_v14_0_get_bamaco_support); Linux allows every feature.
+// FW_DSTATE (17) and ATHUB_MMHUB_PG (47) are PMFW's own idle power states
+// with no driver-side sequence: smu_v14_0_2_init_allowed_features allows
+// them at SMU hw_init, before any display or engine owner exists.
 const ALLOWED: u64 = REQUIRED
     | (1 << 0)
+    | FEATURE_FW_DSTATE
     | FEATURE_BACO
     | (1 << 25)
     | (1 << 26)
@@ -46,6 +50,7 @@ const ALLOWED: u64 = REQUIRED
     | (1 << 38)
     | (1 << 41)
     | (1 << 46)
+    | FEATURE_ATHUB_MMHUB_PG
     | (1 << 48)
     | (1 << 49)
     | (1 << 50)
@@ -86,6 +91,8 @@ const MSG_EXIT_BACO: u32 = 0x16;
 const MSG_ARM_D3: u32 = 0x17;
 // smu14_driver_if_v14_0.h FEATURE_BACO_BIT.
 const FEATURE_BACO: u64 = 1 << 19;
+const FEATURE_FW_DSTATE: u64 = 1 << 17;
+const FEATURE_ATHUB_MMHUB_PG: u64 = 1 << 47;
 // offsetof(struct smu_14_0_2_powerplay_table, platform_caps) and
 // SMU_14_0_2_PP_PLATFORM_CAP_BACO / _MACO (smu_v14_0_2_pptable.h).
 const PLATFORM_CAPS: usize = 32;

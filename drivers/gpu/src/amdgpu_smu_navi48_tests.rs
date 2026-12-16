@@ -558,6 +558,40 @@ kernel_test_in!(
     "drivers/gpu/smu14",
     smu14_board_roundtrip_and_protection_policy
 );
+
+/// smu_v14_0_2_init_allowed_features allows every feature at SMU hw_init, so
+/// PMFW's FW_DSTATE (17) and ATHUB_MMHUB_PG (47) idle states run from cold
+/// boot whenever the board's FeaturesToRun has them, and never otherwise.
+fn smu14_boot_runs_pmfw_idle_power_states_the_board_supports() -> TestResult {
+    let bits: u64 = (1 << 17) | (1 << 47);
+    for supported in [true, false] {
+        let (_pool, mut e) = fixture();
+        if !supported {
+            let at = DRIVER_BYTES + 4;
+            let features = u64::from(u32::from_le_bytes(
+                e.io.board[at..at + 4].try_into().unwrap(),
+            )) | u64::from(u32::from_le_bytes(
+                e.io.board[at + 4..at + 8].try_into().unwrap(),
+            )) << 32;
+            let features = features & !bits;
+            e.io.board[at..at + 4].copy_from_slice(&(features as u32).to_le_bytes());
+            e.io.board[at + 4..at + 8].copy_from_slice(&((features >> 32) as u32).to_le_bytes());
+        }
+        run(e.verify()).unwrap();
+        run(e.read_board()).unwrap();
+        run(e.upload_board()).unwrap();
+        let p = run(e.configure_power()).unwrap();
+        let want = if supported { bits } else { 0 };
+        if p.allowed & bits != want || p.enabled & bits != want {
+            return TestResult::Fail("PMFW idle power states do not follow the board");
+        }
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "drivers/gpu/smu14",
+    smu14_boot_runs_pmfw_idle_power_states_the_board_supports
+);
 fn smu14_rejects_malformed_board_and_tolerates_foreign_interface() -> TestResult {
     let valid = board();
     for end in 0..valid.len() {
