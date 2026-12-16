@@ -1803,6 +1803,8 @@ mod tests {
             .into_iter()
             .filter(|f| !removed.contains(&f.as_str()))
             .collect();
+        // thinkpad_led = "m" suppresses its built-in initcall; the
+        // translator appends the suppression feature last.
         expected.push("thinkpad-led-module-only".to_string());
         expected.push("btintel-pcie-no-builtin".to_string());
         assert_eq!(resolved.features, expected);
