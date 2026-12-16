@@ -1131,6 +1131,41 @@ fn device() -> Result<Arc<CryptoDevice>, TestResult> {
     })
 }
 
+/// Whether the device's backend computes AES-CBC. QEMU's builtin
+/// backend always advertises it, but built without a crypto library it
+/// answers every AES session create with `ERR`, and the driver then
+/// registers nothing; the smokes below check what such a device still
+/// does (sessions refused, `NOTSUPP`, `INVSESS` round trips on the data
+/// queue, teardown, re-probe) and skip only the crypto they cannot see.
+fn aes_works(dev: &CryptoDevice) -> bool {
+    dev.reg.driver_for("cbc(aes)").is_some()
+}
+
+/// A session id no device issued: a data request naming it is answered
+/// `INVSESS` whatever the backend computes, a full data-queue round trip.
+const NO_SESSION: u64 = 0x7fff_0000_0000_0001;
+
+/// `n` concurrent `INVSESS` round trips on `eng`'s data queues.
+fn invsess_futs(eng: &Arc<Engine>, n: usize, len: usize) -> Vec<BoxFut<Result<(), EngError>>> {
+    (0..n)
+        .map(|i| {
+            let eng = Arc::clone(eng);
+            let fut: BoxFut<Result<(), EngError>> = Box::pin(async move {
+                let src = pattern(len, i as u8);
+                let iv = [0u8; 16];
+                eng.run_session(NO_SESSION, &cbc_op(&iv, &src))
+                    .await
+                    .map(|_| ())
+            });
+            fut
+        })
+        .collect()
+}
+
+fn is_invsess(r: &Result<(), EngError>) -> bool {
+    matches!(r, Err(EngError::Status(Status::InvSess)))
+}
+
 fn smoke_vcrypto_pci_probe_config() -> TestResult {
     let dev = match device() {
         Ok(d) => d,
@@ -1144,15 +1179,24 @@ fn smoke_vcrypto_pci_probe_config() -> TestResult {
     kt_assert_eq!(dev.engine.cfg, c);
     kt_assert!(dev.pci.features & (1 << crate::VIRTIO_F_VERSION_1) != 0);
     kt_assert_eq!(dev.engine.fmt, dev.pci.format());
-    // Whatever QEMU's backend is, it offers AES-CBC sessions, and the
-    // driver registered them.
+    // QEMU's backend advertises AES-CBC sessions; the driver registered
+    // them, or reported the device's refusal of its probe.
     kt_assert!(c.has(Service::Cipher, cipher::AES_CBC));
-    kt_assert_eq!(dev.reg.driver_for("cbc(aes)"), Some("cbc-aes-virtio"));
+    if aes_works(&dev) {
+        kt_assert_eq!(dev.reg.driver_for("cbc(aes)"), Some("cbc-aes-virtio"));
+    } else {
+        kt_assert!(dev.reg.refused.contains(&"cbc(aes)"));
+    }
     kt_assert!(dev
         .reg
         .registered
         .iter()
         .all(|(_, d)| d.ends_with(&dev.reg.suffix)));
+    kt_assert!(dev
+        .reg
+        .failed
+        .iter()
+        .all(|(_, e)| *e != CryptoError::SelfTest));
     kt_assert_eq!(dev.pci.in_flight(), 0);
     TestResult::Pass
 }
@@ -1167,8 +1211,28 @@ fn smoke_vcrypto_pci_session_lifecycle() -> TestResult {
     let key = [0x5au8; 16];
     let iv = [0xa5u8; 16];
     let src = pattern(64, 7);
-    let Some(Ok(id)) = wait(eng.create_session(&cbc_enc(), &key)) else {
-        return TestResult::Fail("session create failed");
+    // Ids the device never issued: destroy refused, data INVSESS.
+    let r = wait(eng.destroy_session(Service::Cipher, NO_SESSION));
+    kt_assert!(matches!(r, Some(Err(EngError::Session(_)))));
+    let r = wait(eng.run_session(NO_SESSION, &cbc_op(&iv, &src)));
+    kt_assert!(matches!(r, Some(Err(EngError::Status(Status::InvSess)))));
+    let created = wait(eng.create_session(&cbc_enc(), &key));
+    let id = match created {
+        Some(Ok(id)) => id,
+        // A backend without AES refuses the session; the device's
+        // answer is the status, and nothing more can be created.
+        Some(Err(EngError::Session(Status::Err))) if !aes_works(&dev) => {
+            kt_assert_eq!(dev.pci.in_flight(), 0);
+            return TestResult::Skip(
+                "the device's backend refuses AES sessions (QEMU without a crypto library); \
+                 unknown-session paths passed",
+            );
+        }
+        other => {
+            return TestResult::Fail(fail_msg(alloc::format!(
+                "cbc(aes) session create: {other:?}"
+            )))
+        }
     };
     let got = wait(eng.run_session(id, &cbc_op(&iv, &src)));
     kt_assert!(
@@ -1225,17 +1289,34 @@ fn smoke_vcrypto_pci_registered_algs_kat_fuzz() -> TestResult {
         Ok(d) => d,
         Err(r) => return r,
     };
-    kt_assert!(!dev.reg.registered.is_empty());
+    if dev.reg.registered.is_empty() {
+        // Every probe refused (QEMU's backend without a crypto
+        // library): nothing to test, and nothing may have half-registered.
+        kt_assert!(!aes_works(&dev) && dev.reg.refused.contains(&"cbc(aes)"));
+        kt_assert!(dev.reg.failed.is_empty());
+        return TestResult::Skip(
+            "the device's backend refused every probe request (QEMU without a crypto library)",
+        );
+    }
     let records = api::list();
-    for (_, driver) in &dev.reg.registered {
+    for (name, driver) in &dev.reg.registered {
         // Registration ran the known-answer vectors; a pass is what
         // made it selectable.
         let Some(rec) = records.iter().find(|r| &r.info.driver == driver) else {
-            return TestResult::Fail("a registered driver is not in the registry");
+            return TestResult::Fail(fail_msg(alloc::format!("{driver} is not in the registry")));
         };
         kt_assert_eq!(rec.state, TestState::Passed);
         kt_assert!(rec.info.offload && rec.info.priority == super::PRIORITY_VIRTIO);
-        kt_assert_eq!(api::fuzz_driver(driver, 500), Ok(true));
+        match api::fuzz_driver(driver, 500) {
+            Ok(true) => {}
+            // No generic `hmac(...)` entry to compare with.
+            Err(CryptoError::NotFound) if name.starts_with("hmac(") => {}
+            r => {
+                return TestResult::Fail(fail_msg(alloc::format!(
+                    "{name} ({driver}) disagreed with the generic code: {r:?}"
+                )))
+            }
+        }
     }
     // A self-test failure would be listed as failed with SelfTest.
     kt_assert!(dev
@@ -1251,6 +1332,24 @@ kernel_test_in!(
     smoke_vcrypto_pci_registered_algs_kat_fuzz
 );
 
+/// Run `futs` with interrupts on when the device completes through
+/// MSI-X (restored after), else polled.
+fn drive_with_irqs<T>(dev: &CryptoDevice, futs: Vec<BoxFut<T>>, ms: u64) -> Option<Vec<T>> {
+    let irq = dev.pci.msix_mode != 0;
+    let was_on = narf_arch::interrupts_enabled();
+    if irq && !was_on {
+        // SAFETY: interrupt controllers are up; the device's vectors are
+        // installed. Restored below.
+        unsafe { narf_arch::enable_interrupts() };
+    }
+    let res = drive_all(futs, ms, || {});
+    if irq && !was_on {
+        // SAFETY: counterpart to the enable above.
+        unsafe { narf_arch::disable_interrupts() };
+    }
+    res
+}
+
 fn smoke_vcrypto_pci_concurrent_requests() -> TestResult {
     // More than one data queue's worth (64 requests at two descriptors
     // each), so some wait for space.
@@ -1259,6 +1358,16 @@ fn smoke_vcrypto_pci_concurrent_requests() -> TestResult {
         Ok(d) => d,
         Err(r) => return r,
     };
+    // Round trips every backend answers.
+    let Some(res) = drive_with_irqs(&dev, invsess_futs(&dev.engine, N, 256), 20_000) else {
+        return TestResult::Fail("concurrent INVSESS requests did not complete in 20 s");
+    };
+    kt_assert!(res.iter().all(is_invsess));
+    kt_assert_eq!(dev.pci.in_flight(), 0);
+    if !aes_works(&dev) {
+        return TestResult::Pass;
+    }
+    // And real ones, checked against the generic code.
     let Some(driver) = dev.reg.driver_for("cbc(aes)").map(String::from) else {
         return TestResult::Fail("cbc(aes) not registered");
     };
@@ -1270,13 +1379,6 @@ fn smoke_vcrypto_pci_concurrent_requests() -> TestResult {
     kt_assert!(tfm.setkey(&key).is_ok());
     // Warm the session.
     kt_assert!(tfm.encrypt_sync(&iv, &pattern(16, 0)).is_ok());
-    let irq = dev.pci.msix_mode != 0;
-    let was_on = narf_arch::interrupts_enabled();
-    if irq && !was_on {
-        // SAFETY: interrupt controllers are up; the device's vectors are
-        // installed. Restored below.
-        unsafe { narf_arch::enable_interrupts() };
-    }
     let mut futs: Vec<BoxFut<Result<Vec<u8>, CryptoError>>> = Vec::new();
     for i in 0..N {
         let src = pattern(16 * (1 + i % 8), i as u8);
@@ -1290,12 +1392,7 @@ fn smoke_vcrypto_pci_concurrent_requests() -> TestResult {
             Dir::Decrypt => tfm.decrypt(&iv, src),
         });
     }
-    let res = drive_all(futs, 20_000, || {});
-    if irq && !was_on {
-        // SAFETY: counterpart to the enable above.
-        unsafe { narf_arch::disable_interrupts() };
-    }
-    let Some(res) = res else {
+    let Some(res) = drive_with_irqs(&dev, futs, 20_000) else {
         return TestResult::Fail("concurrent requests did not complete in 20 s");
     };
     let g = super::algs::generic_info("cbc(aes)", Kind::Skcipher);
@@ -1329,19 +1426,6 @@ fn smoke_vcrypto_pci_error_paths() -> TestResult {
     // An AES key length the device refuses at session creation.
     let bad = wait(eng.create_session(&cbc_enc(), &[1u8; 17]));
     kt_assert!(matches!(bad, Some(Err(e)) if e.to_crypto(false) == CryptoError::BadKey));
-    // A request the device refuses: CBC over a partial block (the
-    // registered driver refuses it before the device sees it).
-    let key = [2u8; 16];
-    let iv = [0u8; 16];
-    let partial = pattern(15, 1);
-    let r = wait(eng.run(&cbc_enc(), &key, &cbc_op(&iv, &partial)));
-    kt_assert!(matches!(r, Some(Err(EngError::Status(Status::Err)))));
-    let Ok(mut t) = api::alloc_skcipher_driver("cbc-aes-virtio") else {
-        return TestResult::Fail("cbc-aes-virtio not registered");
-    };
-    kt_assert!(t.setkey(&key).is_ok());
-    kt_assert_eq!(t.encrypt_sync(&iv, &partial), Err(CryptoError::BadLength));
-    kt_assert_eq!(t.setkey(&[0u8; 17]), Err(CryptoError::BadKey));
     // A service the device does not implement.
     if !dev.reg.registered.iter().any(|(n, _)| n == "sha1") {
         let h = SessionPara::Hash {
@@ -1349,12 +1433,37 @@ fn smoke_vcrypto_pci_error_paths() -> TestResult {
             result_len: 20,
         };
         let r = wait(eng.create_session(&h, &[]));
-        kt_assert!(matches!(r, Some(Err(EngError::Session(_)))));
+        kt_assert!(matches!(r, Some(Err(EngError::Session(Status::NotSupp)))));
+        kt_assert!(matches!(r, Some(Err(e)) if e.to_crypto(false) == CryptoError::NotFound));
     }
-    // The device still works.
+    // A session the device does not know.
     let src = pattern(32, 9);
-    let ok = wait(eng.run(&cbc_enc(), &key, &cbc_op(&iv, &src)));
-    kt_assert!(matches!(&ok, Some(Ok((c, _))) if Some(c.to_vec()) == generic_cbc(&key, &iv, &src)));
+    let iv = [0u8; 16];
+    let r = wait(eng.run_session(NO_SESSION, &cbc_op(&iv, &src)));
+    kt_assert!(matches!(r, Some(Err(EngError::Status(Status::InvSess)))));
+    if aes_works(&dev) {
+        // A request the device refuses: CBC over a partial block (the
+        // registered driver refuses it before the device sees it).
+        let key = [2u8; 16];
+        let partial = pattern(15, 1);
+        let r = wait(eng.run(&cbc_enc(), &key, &cbc_op(&iv, &partial)));
+        kt_assert!(matches!(r, Some(Err(EngError::Status(Status::Err)))));
+        let Ok(mut t) = api::alloc_skcipher_driver("cbc-aes-virtio") else {
+            return TestResult::Fail("cbc-aes-virtio not registered");
+        };
+        kt_assert!(t.setkey(&key).is_ok());
+        kt_assert_eq!(t.encrypt_sync(&iv, &partial), Err(CryptoError::BadLength));
+        kt_assert_eq!(t.setkey(&[0u8; 17]), Err(CryptoError::BadKey));
+        // The device still works.
+        let ok = wait(eng.run(&cbc_enc(), &key, &cbc_op(&iv, &src)));
+        kt_assert!(
+            matches!(&ok, Some(Ok((c, _))) if Some(c.to_vec()) == generic_cbc(&key, &iv, &src))
+        );
+    } else {
+        // The refusal maps as a key the device rejected.
+        let r = wait(eng.create_session(&cbc_enc(), &[2u8; 16]));
+        kt_assert!(matches!(r, Some(Err(e)) if e.to_crypto(false) == CryptoError::BadKey));
+    }
     kt_assert_eq!(dev.pci.in_flight(), 0);
     TestResult::Pass
 }
@@ -1367,60 +1476,96 @@ fn smoke_vcrypto_pci_teardown_in_flight() -> TestResult {
         Err(r) => return r,
     };
     let index = dev.index;
+    let aes = aes_works(&dev);
+    let before: Vec<String> = dev.reg.registered.iter().map(|(n, _)| n.clone()).collect();
     let key = [0x44u8; 16];
     let iv = [0u8; 16];
     let eng = Arc::clone(&dev.engine);
-    kt_assert!(matches!(
-        wait(eng.run(&cbc_enc(), &key, &cbc_op(&iv, &pattern(16, 0)))),
-        Some(Ok(_))
-    ));
-    let mut futs: Vec<BoxFut<Result<(), EngError>>> = Vec::new();
-    for i in 0..N {
-        let eng = Arc::clone(&eng);
-        futs.push(Box::pin(async move {
-            let src = pattern(4096, i as u8);
-            eng.run(&cbc_enc(), &key, &cbc_op(&iv, &src))
-                .await
-                .map(|_| ())
-        }));
-    }
-    // Post them all, abandon a few, tear the device down.
+    let mut futs = if aes {
+        kt_assert!(matches!(
+            wait(eng.run(&cbc_enc(), &key, &cbc_op(&iv, &pattern(16, 0)))),
+            Some(Ok(_))
+        ));
+        let mut futs: Vec<BoxFut<Result<(), EngError>>> = Vec::new();
+        for i in 0..N {
+            let eng = Arc::clone(&eng);
+            futs.push(Box::pin(async move {
+                let src = pattern(4096, i as u8);
+                eng.run(&cbc_enc(), &key, &cbc_op(&iv, &src))
+                    .await
+                    .map(|_| ())
+            }));
+        }
+        futs
+    } else {
+        invsess_futs(&eng, N, 4096)
+    };
+    // Post them all, abandon a few, tear the device down. QEMU may
+    // answer a request inside the notify write, so some resolve on
+    // their first poll; those are kept, never polled again.
     let mut cx = Context::from_waker(Waker::noop());
-    for f in futs.iter_mut() {
-        let _ = f.as_mut().poll(&mut cx);
-    }
-    futs.truncate(N - 4);
+    let mut res = Vec::new();
+    futs.retain_mut(|f| match f.as_mut().poll(&mut cx) {
+        Poll::Ready(r) => {
+            res.push(r);
+            false
+        }
+        Poll::Pending => true,
+    });
+    let keep = futs.len().saturating_sub(4);
+    futs.truncate(keep);
     let Some((bus, cap)) = remove(index) else {
         return TestResult::Fail("remove found no device");
     };
-    let Some(res) = drive_all(futs, 5_000, || {}) else {
+    let Some(rest) = drive_all(futs, 5_000, || {}) else {
         return TestResult::Fail("requests in flight at teardown never resolved");
     };
+    res.extend(rest);
     kt_assert!(res.iter().all(|r| matches!(
         r,
-        Ok(()) | Err(EngError::Xport(XportError::Dead | XportError::NotReady))
+        Ok(())
+            | Err(EngError::Status(Status::InvSess))
+            | Err(EngError::Xport(XportError::Dead | XportError::NotReady))
     )));
     kt_assert!(dev.pci.is_dead());
     kt_assert_eq!(dev.pci.in_flight(), 0);
     kt_assert!(api::alloc_skcipher_driver("cbc-aes-virtio").is_err());
     kt_assert!(devices().iter().all(|d| d.index != index));
+    // Nothing is posted to a dead device.
+    let r = wait(eng.run_session(NO_SESSION, &cbc_op(&iv, &pattern(16, 1))));
+    kt_assert!(matches!(r, Some(Err(EngError::Xport(_)))));
     drop(eng);
     drop(dev);
 
-    // Probe it again: it comes back under the same name and works.
+    // Probe it again: it comes back under the same name, registers the
+    // same algorithms, and answers.
     let dev = match attach(bus, cap) {
         Ok(d) => d,
-        Err(_) => return TestResult::Fail("re-probe after teardown failed"),
+        Err(e) => {
+            return TestResult::Fail(fail_msg(alloc::format!(
+                "re-probe after teardown failed: {e:?}"
+            )))
+        }
     };
     super::log_device(&dev);
     kt_assert_eq!(dev.index, index);
-    kt_assert_eq!(dev.reg.driver_for("cbc(aes)"), Some("cbc-aes-virtio"));
-    let Ok(mut t) = api::alloc_skcipher_driver("cbc-aes-virtio") else {
-        return TestResult::Fail("cbc-aes-virtio missing after re-probe");
-    };
-    kt_assert!(t.setkey(&key).is_ok());
-    let src = pattern(64, 3);
-    kt_assert_eq!(t.encrypt_sync(&iv, &src).ok(), generic_cbc(&key, &iv, &src));
+    let after: Vec<String> = dev.reg.registered.iter().map(|(n, _)| n.clone()).collect();
+    kt_assert_eq!(after, before);
+    let r = wait(
+        dev.engine
+            .run_session(NO_SESSION, &cbc_op(&iv, &pattern(16, 2))),
+    );
+    kt_assert!(matches!(r, Some(Err(EngError::Status(Status::InvSess)))));
+    if aes {
+        kt_assert_eq!(dev.reg.driver_for("cbc(aes)"), Some("cbc-aes-virtio"));
+        let Ok(mut t) = api::alloc_skcipher_driver("cbc-aes-virtio") else {
+            return TestResult::Fail("cbc-aes-virtio missing after re-probe");
+        };
+        kt_assert!(t.setkey(&key).is_ok());
+        let src = pattern(64, 3);
+        kt_assert_eq!(t.encrypt_sync(&iv, &src).ok(), generic_cbc(&key, &iv, &src));
+    }
+    kt_assert_eq!(dev.pci.in_flight(), 0);
     TestResult::Pass
 }
 kernel_test_in!(

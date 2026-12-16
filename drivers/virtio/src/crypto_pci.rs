@@ -152,13 +152,17 @@ pub fn log_device(dev: &CryptoDevice) {
     let mut w = narf_console::Writer;
     let _ = writeln!(
         w,
-        "virtio-crypto{}: {:?} rev1={} dataqueues={} msix={} services=[{}] \
+        "virtio-crypto{}: {:?} rev1={} dataqueues={} irq={} services=[{}] \
          cipher={:#x} hash={:#x} mac={:#x} aead={:#x} akcipher={:#x}",
         dev.index,
         dev.pci.bus_device().addr,
         dev.pci.format().rev1,
         c.max_dataqueues,
-        dev.pci.msix_mode,
+        match dev.pci.msix_mode {
+            0 => "polled",
+            1 => "msix-shared",
+            _ => "msix-per-queue",
+        },
         device::services_str(c),
         c.cipher_algos,
         c.hash_algos,
