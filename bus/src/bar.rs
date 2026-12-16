@@ -375,14 +375,22 @@ unsafe fn map_decoded_bar(bar: Bar, attrs: MmioAttrs) -> Result<MmioRegion, BarE
         return Err(BarError::Unimplemented);
     }
     let virt = {
-        use narf_memory::ioremap::ioremap;
-        // A BAR base is naturally aligned to its size (>= 16 bytes) but not
-        // necessarily to a page. `ioremap` maps the containing pages and
-        // `va()` gives back this BAR's first byte.
+        // Capability-scoped mapping (#4016): claim the BAR window
+        // first, which refuses a BAR decoding over System RAM — a
+        // firmware/device-derived address must not become a writable
+        // RAM alias. A BAR base is naturally aligned to its size
+        // (>= 16 bytes) but not necessarily to a page; the mapping
+        // rounds out to whole pages and `va()` gives the first byte.
         // SAFETY: `device` ownership is the caller's contract (see fn
-        // safety); ioremap installs the VA→phys PTEs with the right memtype
-        // and rounds the window out to whole pages.
-        match unsafe { ioremap(phys, bar.size, attrs) } {
+        // safety).
+        let window = match unsafe { narf_memory::ioremap_cap::claim_device_window(phys, bar.size) }
+        {
+            Ok(w) => w,
+            Err(_) => return Err(BarError::MappingFailed),
+        };
+        // SAFETY: the claim above verified the window is device MMIO;
+        // ownership is the caller's contract.
+        match unsafe { narf_memory::ioremap::ioremap_window(&window, attrs) } {
             Ok(m) => m.va(),
             Err(_) => return Err(BarError::MappingFailed),
         }
@@ -415,6 +423,64 @@ pub struct MmioRegion {
 }
 
 impl MmioRegion {
+    /// Whether `[offset, offset + width)` lies inside the region.
+    #[inline]
+    pub fn contains(&self, offset: u64, width: u64) -> bool {
+        offset.checked_add(width).is_some_and(|end| end <= self.len)
+    }
+
+    /// A bounds-checked sub-region (e.g. one function's window inside
+    /// a BAR), or `None` if it escapes this region. The sub-region's
+    /// accessors enforce the narrower bound.
+    pub fn subregion(&self, offset: u64, len: u64) -> Option<MmioRegion> {
+        if len == 0 || !self.contains(offset, len) {
+            return None;
+        }
+        Some(MmioRegion {
+            phys: PhysAddr::new(self.phys.raw() + offset),
+            virt: self.virt + offset,
+            len,
+            kind: self.kind,
+        })
+    }
+
+    /// Checked 32-bit read: `None` outside the region instead of
+    /// touching a neighbouring device window.
+    ///
+    /// # Safety
+    /// The device must tolerate a register read at `offset`.
+    #[inline]
+    pub unsafe fn try_read32(&self, offset: u64) -> Option<u32> {
+        if !self.contains(offset, 4) {
+            return None;
+        }
+        // SAFETY: bounds checked above; device tolerance is the caller's.
+        Some(unsafe { self.read32(offset) })
+    }
+
+    /// Checked 32-bit write: `false` (and no access) outside the region.
+    ///
+    /// # Safety
+    /// The caller owns the device exclusively.
+    #[inline]
+    pub unsafe fn try_write32(&self, offset: u64, value: u32) -> bool {
+        if !self.contains(offset, 4) {
+            return false;
+        }
+        // SAFETY: bounds checked above; ownership is the caller's.
+        unsafe { self.write32(offset, value) };
+        true
+    }
+
+    #[inline]
+    fn check(&self, offset: u64, width: u64) {
+        assert!(
+            self.contains(offset, width),
+            "MmioRegion access at {offset:#x}+{width} escapes region len {:#x}",
+            self.len
+        );
+    }
+
     /// Read an 8-bit MMIO byte at `offset`.
     ///
     /// # Safety
@@ -422,6 +488,7 @@ impl MmioRegion {
     /// tolerate the read at this offset.
     #[inline]
     pub unsafe fn read8(&self, offset: u64) -> u8 {
+        self.check(offset, 1);
         // SAFETY: caller-asserted in-range; arch::mmio supplies the
         // volatile + arch-correct barrier.
         // SAFETY: Valid memory or trusted environment
@@ -434,6 +501,7 @@ impl MmioRegion {
     /// `offset + 1 <= self.len`; caller owns the device exclusively.
     #[inline]
     pub unsafe fn write8(&self, offset: u64, value: u8) {
+        self.check(offset, 1);
         // SAFETY: caller-asserted in-range.
         unsafe {
             narf_arch::mmio::write8(self.virt + offset, value);
@@ -447,6 +515,7 @@ impl MmioRegion {
     /// device behind the BAR must tolerate the read at this offset.
     #[inline]
     pub unsafe fn read16(&self, offset: u64) -> u16 {
+        self.check(offset, 2);
         // SAFETY: caller-asserted in-range, naturally-aligned;
         // arch::mmio supplies the volatile + arch-correct barrier.
         // SAFETY: Valid memory or trusted environment
@@ -460,6 +529,7 @@ impl MmioRegion {
     /// the device exclusively.
     #[inline]
     pub unsafe fn write16(&self, offset: u64, value: u16) {
+        self.check(offset, 2);
         // SAFETY: caller-asserted in-range, naturally-aligned.
         unsafe {
             narf_arch::mmio::write16(self.virt + offset, value);
@@ -474,6 +544,7 @@ impl MmioRegion {
     /// the caller doesn't want).
     #[inline]
     pub unsafe fn read32(&self, offset: u64) -> u32 {
+        self.check(offset, 4);
         // SAFETY: caller-asserted in-range, naturally-aligned.
         unsafe { narf_arch::mmio::read32(self.virt + offset) }
     }
@@ -484,6 +555,7 @@ impl MmioRegion {
     /// `offset + 4 <= self.len`; caller owns the device exclusively.
     #[inline]
     pub unsafe fn write32(&self, offset: u64, value: u32) {
+        self.check(offset, 4);
         // SAFETY: caller-asserted in-range, naturally-aligned.
         unsafe {
             narf_arch::mmio::write32(self.virt + offset, value);
@@ -498,6 +570,7 @@ impl MmioRegion {
     /// tolerate a register read here.
     #[inline]
     pub unsafe fn read64(&self, offset: u64) -> u64 {
+        self.check(offset, 8);
         // SAFETY: caller-asserted in-range, naturally-aligned.
         unsafe { narf_arch::mmio::read64(self.virt + offset) }
     }
@@ -511,6 +584,7 @@ impl MmioRegion {
     /// device exclusively.
     #[inline]
     pub unsafe fn write64(&self, offset: u64, value: u64) {
+        self.check(offset, 8);
         // SAFETY: caller-asserted in-range, naturally-aligned.
         unsafe {
             narf_arch::mmio::write64(self.virt + offset, value);

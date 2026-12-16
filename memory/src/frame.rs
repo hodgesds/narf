@@ -8993,7 +8993,6 @@ pub fn is_system_ram(phys: PhysAddr) -> bool {
 /// Whether any known System RAM intersects `[start, start + len)`.
 /// Large ioremap leaves use this conservative range test so a 2 MiB leaf
 /// never changes the cache type of even one RAM page within the leaf.
-#[cfg(target_arch = "x86_64")]
 pub(crate) fn system_ram_intersects(start: u64, len: u64) -> bool {
     let Some(end) = start.checked_add(len) else {
         return true;
