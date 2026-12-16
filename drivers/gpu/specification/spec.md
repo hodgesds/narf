@@ -6022,7 +6022,10 @@ GPU-busy% and the `pp_dpm_*` files are the shared diagnostics surface
 `gpu_busy_percent` is read live on every open from the current metrics
 table — `AverageGfxActivity` on Navi22/Navi48 and the APU metrics tables
 — falling back to a snapshot no older than 5 s, never a fabricated zero;
-Navi31 has no runtime SMU owner and reads empty. The PCI device node
+Navi31 has no runtime SMU owner and reads empty. `gpu_busy_percent` and
+`mem_busy_percent` are attributes of the PCI device node, as Linux's
+amdgpu_pm device attributes are (`/sys/class/drm/card<N>/device/...`); the
+DRM minor directory carries neither. The PCI device node
 carries `pp_dpm_sclk`, `pp_dpm_mclk`, `pp_dpm_fclk` and `pp_dpm_socclk`
 on Navi22 and Navi48 only (the APU has no DPM-table source, Navi31 has
 no SMU owner). A read walks the live DPM table with

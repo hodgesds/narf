@@ -536,10 +536,13 @@ fn populate_card_node(
     // registration time is a boot-time zero (or no measurement at all),
     // and freezing it would report a dead GPU under load. A card that
     // can never measure it gets no file; a live read with no measurement
-    // yet reads empty, never a fake zero.
+    // yet reads empty, never a fake zero. Like every amdgpu_pm device
+    // attribute it sits on the PCI device (`adev->dev`), where tools read
+    // `/sys/class/drm/card<N>/device/gpu_busy_percent`; the DRM minor has
+    // none.
     if card.gpu_busy_available() {
         let show = card.clone();
-        kobject_add_attr(&kobj, "gpu_busy_percent", move || {
+        kobject_add_attr(&dev_kobj, "gpu_busy_percent", move || {
             show.gpu_busy_percent()
                 .map(|pct| format!("{pct}\n"))
                 .unwrap_or_default()
@@ -550,7 +553,7 @@ fn populate_card_node(
     // every open; no measurement yet reads empty, never a fake zero.
     if card.mem_busy_available() {
         let show = card.clone();
-        kobject_add_attr(&kobj, "mem_busy_percent", move || {
+        kobject_add_attr(&dev_kobj, "mem_busy_percent", move || {
             show.mem_busy_percent()
                 .map(|pct| format!("{pct}\n"))
                 .unwrap_or_default()
@@ -1306,8 +1309,9 @@ pub mod tests {
         }
     }
 
-    /// `gpu_busy_percent` is read live on every open and the `pp_dpm_*`
-    /// files live on the PCI device node only, as on Linux.
+    /// `gpu_busy_percent`/`mem_busy_percent` are read live on every open,
+    /// and they and the `pp_dpm_*` files live on the PCI device node only,
+    /// as on Linux (`amdgpu_pm.c` device attributes on `adev->dev`).
     fn smoke_drm_diagnostics_are_live_on_the_device_node() -> TestResult {
         narf_filesystem::sysfs::__reset_for_test();
         let card: Arc<dyn crate::drm_registry::DrmCard> = Arc::new(DiagFixture {
@@ -1326,18 +1330,24 @@ pub mod tests {
         let Some(minor) = pci.get_child("drm").and_then(|drm| drm.get_child("card1")) else {
             return TestResult::Fail("card1 node missing");
         };
+        // Linux has no busy files on the DRM minor.
+        if minor.attr_show("gpu_busy_percent").is_some()
+            || minor.attr_show("mem_busy_percent").is_some()
+        {
+            return TestResult::Fail("busy percent on the card node, not the device");
+        }
         // Two reads advance: the attribute calls the card on every open
         // instead of freezing the registration-time sample.
-        if minor.attr_show("gpu_busy_percent") != Some(String::from("42\n"))
-            || minor.attr_show("gpu_busy_percent") != Some(String::from("43\n"))
+        if pci.attr_show("gpu_busy_percent") != Some(String::from("42\n"))
+            || pci.attr_show("gpu_busy_percent") != Some(String::from("43\n"))
         {
             return TestResult::Fail("gpu_busy_percent is not read live");
         }
         // mem_busy_percent is published beside it and read live too
         // (the fixture derives it from the same advancing counter).
-        if minor.attr_show("mem_busy_percent") != Some(String::from("43\n"))
-            || minor.attr_show("gpu_busy_percent") != Some(String::from("44\n"))
-            || minor.attr_show("mem_busy_percent") != Some(String::from("44\n"))
+        if pci.attr_show("mem_busy_percent") != Some(String::from("43\n"))
+            || pci.attr_show("gpu_busy_percent") != Some(String::from("44\n"))
+            || pci.attr_show("mem_busy_percent") != Some(String::from("44\n"))
         {
             return TestResult::Fail("mem_busy_percent is not read live");
         }
