@@ -93,7 +93,8 @@ All driver code is derived strictly from the references below.
   `ubi/upd.c`, `ubi/kapi.c`, `ubi/misc.c`, `ubi/build.c`,
   `ubi/cdev.c`, `ubi/ubi.h`, `ubi/ubi-media.h`,
   `include/linux/mtd/ubi.h` and `include/uapi/mtd/ubi-user.h`
-  (per-file credit headers), with the
+  (per-file credit headers), with the provider side of
+  `drivers/nvmem/core.c` (GPL-2.0, in `nvmem.rs`), the
   op encoding of `drivers/spi/spi-mem.c` and
   `include/linux/spi/spi-mem.h`. The
   "no GPL source" note above covers the other drivers only.
@@ -140,6 +141,16 @@ All driver code is derived strictly from the references below.
   The legacy layout ioctls are `EOPNOTSUPP` (no driver has them),
   `BLKPG` is not offered, and `MTDFILEMODE` and `OTPSELECT` do not
   rewind the descriptor.
+- **MTD NVMEM providers** (`mtd`): every registered MTD device is a
+  read-only, root-only NVMEM device of its own name under its class
+  device (`mtd_nvmem_add()`), and a flash with OTP areas also gets
+  `user-otpN` and `factory-otpN` devices on its physical parent,
+  sized by the sum of the regions (`mtd_otp_nvmem_add()`, with
+  `-ENODATA` meaning none). Each has `nvmem` (0400, `-ERANGE` past
+  the end), `type` and the `/sys/bus/nvmem/devices/` link; in-kernel
+  readers use `nvmem_device_read()` and `nvmem_device_cell_read()`
+  semantics. No Devicetree consumer, legacy fixed cell or
+  `nvmem-layout` reaches them yet.
 - **mtdblock** (`mtd`): `mtdblockN` in the block registry for every
   MTD device but absent ones and UBI volumes, with 512-byte sectors,
   read-only without `MTD_WRITEABLE`, and `mtdblock.c`'s one-erase-
@@ -463,4 +474,5 @@ All driver code is derived strictly from the references below.
   SLC-on-MLC emulation, UBI fastmap, character devices and
   `ubiblock`, UBIFS writes, other partition parsers (RedBoot, AFS, TRX,
   ...)
-  and the NVMEM provider. Each comes as its own change.
+  and Devicetree NVMEM cells on MTD providers. Each comes as its own
+  change.

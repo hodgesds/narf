@@ -66,6 +66,7 @@ pub mod concat;
 pub mod mtdblock;
 pub mod mtdram;
 pub mod nand_hamming;
+pub mod nvmem;
 pub mod ofpart;
 pub mod partitions;
 pub mod physmap;
@@ -196,6 +197,9 @@ pub enum MtdError {
     /// The request crosses a boundary it must not (`-EXDEV`), e.g.
     /// locking part of a CFI protection register group.
     CrossDevice,
+    /// An NVMEM access past the end of the device (`-ERANGE`,
+    /// `nvmem_access_locked()`).
+    OutOfRange,
 }
 
 impl MtdError {
@@ -213,6 +217,7 @@ impl MtdError {
             MtdError::Busy => 16,        // EBUSY
             MtdError::NoData => 61,      // ENODATA
             MtdError::CrossDevice => 18, // EXDEV
+            MtdError::OutOfRange => 34,  // ERANGE
         }
     }
 }
