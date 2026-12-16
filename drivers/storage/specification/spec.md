@@ -76,7 +76,7 @@ All driver code is derived strictly from the references below.
   `devices/mtdram.c`, `chips/cfi_probe.c`, `chips/gen_probe.c`,
   `chips/cfi_util.c`, `chips/cfi_cmdset_0001.c`,
   `chips/cfi_cmdset_0002.c`, `maps/physmap-core.c`,
-  `spi-nor/core.c`, `spi-nor/core.h`, `spi-nor/sfdp.c`,
+  `spi-nor/core.c`, `spi-nor/core.h`, `spi-nor/otp.c`, `spi-nor/sfdp.c`,
   `spi-nor/sfdp.h`, `spi-nor/gigadevice.c`, `spi-nor/macronix.c`,
   `spi-nor/winbond.c`, `include/linux/mtd/spi-nor.h`,
   `nand/raw/nand_base.c`, `nand/raw/nand_ids.c`,
@@ -126,16 +126,20 @@ All driver code is derived strictly from the references below.
   the data, `fixed_size_llseek()`, and the `mtd-abi.h` ioctls
   (`MEMGETINFO`, `MEMERASE(64)`, `MEM{READ,WRITE}OOB(64)`,
   `MEMREAD`, `MEMWRITE`, `MEMLOCK`/`MEMUNLOCK`/`MEMISLOCKED`, erase
-  regions, bad blocks, `ECCGETSTATS`, `MTDFILEMODE` normal/raw,
-  `BLKRRPART`; flash-changing ones need a writable descriptor);
+  regions, bad blocks, `ECCGETSTATS`, `MTDFILEMODE`, `BLKRRPART`,
+  and the OTP requests `OTPSELECT`, `OTPGETREGIONCOUNT`,
+  `OTPGETREGIONINFO`, `OTPLOCK` and `OTPERASE`, after which `read`
+  and `write` reach the factory or user OTP area through the
+  `mtd_*_prot_*` wrappers; flash-changing ones need a writable
+  descriptor);
   `/proc/mtd` (`mtd_proc_show()`); and `/sys/class/mtd/mtdN` with
   the `mtd_attrs` group (writable `bitflip_threshold`), partition
   `offset`, `dev`/`uevent` (`DEVTYPE=mtd`) and the `mtdNro` twin,
   placed under `mtd->dev.parent` like `get_device_parent()`. Set up
   on the first registration, so the crate still has no initcalls.
-  OTP and the legacy layout ioctls are `EOPNOTSUPP` (no driver has
-  them), `BLKPG` is not offered, and `MTDFILEMODE` does not rewind
-  the descriptor.
+  The legacy layout ioctls are `EOPNOTSUPP` (no driver has them),
+  `BLKPG` is not offered, and `MTDFILEMODE` and `OTPSELECT` do not
+  rewind the descriptor.
 - **mtdblock** (`mtd`): `mtdblockN` in the block registry for every
   MTD device but absent ones and UBI volumes, with 512-byte sectors,
   read-only without `MTD_WRITEABLE`, and `mtdblock.c`'s one-erase-
@@ -189,9 +193,15 @@ All driver code is derived strictly from the references below.
   flash automatically: a controller driver calls
   `spi_nor::new_device()` and registers the result. Erases must be
   aligned to the erase size at both ends (Linux checks only the
-  length). The sector map table and non-uniform erase, block
-  protection, OTP, quad/octal/DTR modes, vendor fixups, soft reset
-  and suspend are not ported.
+  length). Parts that describe security registers (the Winbond
+  `w25q32dw`, `w25q32jwm`, `w25q512nwq` and `w25q512nwm`) get the
+  `otp.c` user OTP area: three 256-byte registers seen back to back,
+  read with `RSECR`, programmed with `PSECR` (refused when a
+  register in the range is locked), erased whole with `ESECR`, and
+  locked for good through the SR2 lock bits with a read-back check.
+  The sector map table and non-uniform erase, block protection,
+  quad/octal/DTR modes, vendor fixups, soft reset and suspend are not
+  ported.
 - **Raw NAND flash** (`mtd`): `rawnand` drives a parallel NAND chip
   through a controller's `exec_op()` (`NandController` running
   command, address, data and wait-ready instructions).
@@ -433,7 +443,8 @@ All driver code is derived strictly from the references below.
   authenticated device-configuration accesses (0x0006/0x0007,
   §6.6.22.4.5/§6.6.22.4.6) — the single-frame protocol is landed;
   these are extensions, not the protocol itself.
-- MTD: OTP areas and `BLKPG` partition editing on `/dev/mtdN`,
+- MTD: OTP areas on CFI NOR and SPI NAND, `BLKPG` partition editing
+  on `/dev/mtdN`,
   SPI NOR and SPI NAND beyond the 1-1-1 protocol, SPI NOR beyond
   uniform erase, raw NAND beyond 8-bit large-page single-target chips
   with Hamming or no ECC, software BCH ECC, the on-flash BBT,
