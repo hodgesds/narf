@@ -1072,7 +1072,9 @@ struct ModuleDriver {
     builtin_names: &'static [&'static str],
 }
 
-/// The twenty valid `"m"` keys (net, storage, platform, serial)
+/// Twenty census rows for valid `"m"` keys (net, storage,
+/// platform, serial; accel, the lane-H platform keys and the
+/// storage `ahci`/`rtsx`/`sdhci` keys have no row yet)
 /// (translator authority:
 /// `configs::MODULE_CRATES` in `build/cargo-narf/src/dev/configs.rs`),
 /// as the census observes them. Stems grounded in
@@ -1083,8 +1085,10 @@ struct ModuleDriver {
 /// `nvme`, `genet`, `bcm2835-aux-clk`, `bcm2835-pwm`,
 /// `bcm2835-i2s`, `bcm2835-aux-uart`);
 /// built-in names grounded in the facade register sites and the
-/// `*_GROUP_NAMES` tables above. A key gains a row here exactly
-/// when it gains a row in `MODULE_CRATES` — never ahead of it.
+/// `*_GROUP_NAMES` tables above. A key gains a row here when
+/// it gains a row in `MODULE_CRATES` — never ahead of it; the
+/// accel, lane-H platform and storage `ahci`/`rtsx`/`sdhci`
+/// rows are the known lag (20 rows of 26 valid `"m"` keys).
 const MODULE_DRIVERS: &[ModuleDriver] = &[
     ModuleDriver {
         group: "net",
