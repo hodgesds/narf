@@ -153,7 +153,11 @@ SPDX-FileComment = "Redis 7.2.5 with bundled libraries. See REGEN_redis.sh and L
 # Subsets of the NIST ACVP-Server gen-val vectors, re-encoded for the host
 # tests; the selection and modification notice is in each file's header.
 [[annotations]]
-path = ["crypto/src/mlkem/testdata/*.txt", "crypto/src/slhdsa/testdata/*.txt"]
+path = [
+    "crypto/src/mldsa/testdata/*.txt",
+    "crypto/src/mlkem/testdata/*.txt",
+    "crypto/src/slhdsa/testdata/*.txt",
+]
 SPDX-FileCopyrightText = "National Institute of Standards and Technology"
 SPDX-License-Identifier = "NIST-Software"
 SPDX-FileComment = "From https://github.com/usnistgov/ACVP-Server gen-val/json-files, modified 2026-12-15."

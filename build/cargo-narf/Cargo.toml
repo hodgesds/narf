@@ -41,6 +41,9 @@ sha2 = { version = "0.10", default-features = false }
 aes = "0.8"
 xts-mode = { version = "0.5", default-features = false }
 ed25519-dalek = { version = "2", default-features = false }
+# ML-DSA-65 module signatures are checked with the kernel's own verifier
+# (the bare algorithm set, no kernel crates) before a trailer is attached.
+narf-crypto = { path = "../../crypto", default-features = false }
 # Deterministic host-side HTTP/3 fixture for the live CachyOS smoke.  The
 # guest uses its stock curl through SLIRP; this is not linked into NARF.
 quinn = { version = "0.11", default-features = false, features = ["runtime-tokio", "rustls-ring"] }

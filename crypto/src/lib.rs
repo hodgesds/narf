@@ -79,6 +79,7 @@ pub mod hkdf;
 pub mod hybrid;
 pub mod md5;
 pub mod michael_mic;
+pub mod mldsa;
 pub mod mlkem;
 pub mod p256;
 pub mod pbkdf2;
@@ -144,6 +145,13 @@ pub enum KeyAlg {
     X25519 = 0x13,
     X25519MlKem768 = 0x14,
     XWing = 0x15,
+    // ML-DSA (`pq`), verification and signing key per set: 0x20..0x2f.
+    MlDsa44Verify = 0x20,
+    MlDsa44Sign = 0x21,
+    MlDsa65Verify = 0x22,
+    MlDsa65Sign = 0x23,
+    MlDsa87Verify = 0x24,
+    MlDsa87Sign = 0x25,
     // SLH-DSA (`pq`), FIPS 205 Table 2 order: 0x30..0x3b.
     SlhDsaSha2_128s = 0x30,
     SlhDsaShake128s = 0x31,
@@ -164,6 +172,10 @@ pub enum KeyAlg {
 /// trait objects.
 pub trait KeyAlgorithm: 'static {
     const ALG: KeyAlg;
+    /// Whether the algorithm resists a quantum adversary (spec §9.4):
+    /// true for the ML-DSA key markers in the `pq` module, so policy
+    /// code can demand a post-quantum key at compile time.
+    const PQ_SECURE: bool = false;
 }
 
 /// Type-level marker: Ed25519 public-key verification.

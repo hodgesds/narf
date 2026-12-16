@@ -467,10 +467,14 @@ only briefly between layout completion and `invoke_init`.
 
 There are three trust tiers:
 
-  1. **Signature-verified.** Production boot installs the Ed25519 verifier.
-     A fixed trailer carries an Ed25519 signature over `BLAKE3(payload)` and
-     the SHA-256 fingerprint of a public key provisioned at build time through
-     `NARF_MODULE_TRUSTED_KEYS`. Payload is either the raw ABI-stamped ELF or
+  1. **Signature-verified.** Production boot installs the signature
+     verifier. A trailer carries an Ed25519 signature over `BLAKE3(payload)`,
+     a pure ML-DSA-65 signature over the payload (context `narf-module-v2`),
+     or both, each with the SHA-256 fingerprint of a public key provisioned
+     at build time through `NARF_MODULE_TRUSTED_KEYS` /
+     `NARF_MODULE_TRUSTED_MLDSA_KEYS`; every signature present must verify,
+     and `NARF_MODULE_SIGNATURE_POLICY` (any / pq / dual) decides which
+     kinds are required. Payload is either the raw ABI-stamped ELF or
      the complete `NRFCMOD` header + compressed LZ4 bytes. Compressed input is
      authenticated before its lengths are trusted or the decoder runs.
      Missing, unknown, malformed, and invalid signatures fail closed. Unsigned
