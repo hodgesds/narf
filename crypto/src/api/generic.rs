@@ -1546,13 +1546,32 @@ pub fn algorithms() -> Vec<(AlgInfo, Imp)> {
 /// self-test, which should be none.
 pub fn register_all() -> Vec<String> {
     let mut failed = Vec::new();
-    for (info, imp) in algorithms() {
+    for (info, imp) in algorithms().into_iter().chain(kem_algorithms()) {
         let driver = info.driver.clone();
         if let Err(CryptoError::SelfTest) = super::register(info, imp) {
             failed.push(driver);
         }
     }
     failed
+}
+
+/// Generic implementations registered on the first lookup of their
+/// name or driver name rather than at boot (SLH-DSA, whose self-tests
+/// are slow): the analogue of a module `crypto_larval_lookup` loads.
+pub(super) fn on_demand(name: &str, kind: Kind) -> Option<(AlgInfo, Imp)> {
+    match kind {
+        Kind::Sig => crate::slhdsa::api::on_demand(name),
+        _ => None,
+    }
+}
+
+/// The KEMs and key agreements that carry their own registrations and
+/// vectors in their modules: ML-KEM, X25519 and the hybrids.
+fn kem_algorithms() -> Vec<(AlgInfo, Imp)> {
+    let mut v = crate::mlkem::api::algorithms();
+    v.extend(crate::x25519::api::algorithms());
+    v.extend(crate::hybrid::api::algorithms());
+    v
 }
 
 #[cfg(test)]
@@ -1562,7 +1581,7 @@ mod host_tests {
     /// Every generic implementation passes its known-answer vectors.
     #[test]
     fn generic_set_passes_vectors() {
-        for (info, imp) in super::algorithms() {
+        for (info, imp) in super::algorithms().into_iter().chain(super::kem_algorithms()) {
             assert!(
                 super::super::testmgr::run(&info, &imp),
                 "{} failed its vectors",
