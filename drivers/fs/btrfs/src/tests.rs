@@ -3274,10 +3274,12 @@ fn smoke_btrfs_alternate_checksum_mounts() -> TestResult {
         ) {
             return TestResult::Fail("alternate-checksum write_log failed");
         }
-        // Commits are batched: a write is durable only once synced, exactly as
-        // a real unmount would flush. Without this the check below would be
-        // asserting that UNSYNCED data survives, which nothing promises.
-        let _ = poll_once(vol2.sync_to_disk());
+        // Deliberately NOT synced, as in smoke_btrfs_tree_log_replay:
+        // write_log already wrote the log and the superblock pointing
+        // at it, and a commit here would publish vol2's in-memory
+        // superblock (log_root still 0) over that pointer, leaving
+        // replay nothing to do. The log exists to replay work that
+        // never reached a committed superblock.
         let vol3 = match poll_once(BtrfsVolume::mount(device, DomainId::DRIVER_0)) {
             Some(Ok(v)) => v,
             _ => return TestResult::Fail("alternate-checksum log replay failed"),
