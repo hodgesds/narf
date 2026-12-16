@@ -2,14 +2,14 @@
 // SPDX-FileCopyrightText: NARF contributors
 // Linux kernel credits: see LICENSES.md.
 
-//! narf-crypto — primitives, cap-gated keys, and the SecureRing skeleton.
+//! narf-crypto — primitives, cap-gated keys, and SecureRing.
 //!
 //! Spec: `crypto/specification/spec.md`. Stage-3 surface lands the
 //! cap-gated wrappers around RustCrypto primitives (Ed25519 verify,
 //! ChaCha20-Poly1305 AEAD, HKDF-SHA-256), the un-gated BLAKE3 content
-//! hash, and hardware-seeded `try_` entropy adapters. The full SecureRing impl
-//! is deferred to Stage 4 — see the `secure_ring` module for the
-//! handshake / replay-window deferrals.
+//! hash, and hardware-seeded `try_` entropy adapters. [`secure_ring`]
+//! is the authenticated Narf-Ring channel (spec §3.6): hybrid
+//! post-quantum handshake, per-direction AEAD keys, replay window.
 //!
 //! Non-goals for Stage 3:
 //!
@@ -23,7 +23,6 @@
 //!   producing typed `Cap<Key, _>`). Stage 3 covers verify + seal/open
 //!   plus KDF expand on caps the caller already holds; Stage 4 wires
 //!   the key-store and cap mint path.
-//! - X25519 handshake + replay-window for SecureRing (spec §3.6).
 //! - SP 800-90B health tests on the entropy source (spec §3.2).
 //!   <https://csrc.nist.gov/publications/sp800>
 //! - FIPS-mode decision (spec §9).
@@ -164,6 +163,9 @@ pub enum KeyAlg {
     SlhDsaShake256s = 0x39,
     SlhDsaSha2_256f = 0x3a,
     SlhDsaShake256f = 0x3b,
+    // Channel keys: 0x40..0x4f.
+    /// SecureRing endpoint key material (`secure_ring::SecureRingKey`).
+    SecureRing = 0x40,
 }
 
 /// Marker trait every algorithm tag implements; the constant lets the
@@ -611,41 +613,9 @@ pub fn blake3_hash(data: &[u8]) -> [u8; 32] {
 // key material. The full system pool and per-task handle lifecycle
 // remain separate work.
 
-// ── SecureRing skeleton ──────────────────────────────────────────────
+// ── SecureRing ───────────────────────────────────────────────────────
 
-/// SecureRing — AEAD-on-each-slot wrapper over a Narf-Ring producer /
-/// consumer pair (spec §3.6).
-///
-/// **Stage 3 status: skeleton only.** The full impl needs:
-///
-/// 1. An X25519 (or co-trusted-peers shortcut) handshake to establish
-///    per-direction AEAD keys. This requires `Cap<Key<X25519>, _>` and
-///    a key-exchange surface that does not yet exist in `crypto/`.
-/// 2. A replay-detection sliding window on the receive side (spec §3.6),
-///    keyed off the per-message epoch counter + direction bit.
-/// 3. Two-mode payload handling: small payloads inline AEAD over the
-///    slot, large payloads hand off a `Cap<DmaBuffer, _>` + `Tag`.
-///    Today's `narf-ipc` ring is fixed-`T`; we will need either a
-///    `Ring<SecureFrame>` enum or a second ring for the cap+tag path.
-///
-/// The type alias here lets downstream Stage-4 consumers name the
-/// wrapper; the body is intentionally `()` until the dependencies land.
-pub mod secure_ring {
-    /// Placeholder marker type. Once the handshake + replay window are
-    /// implemented, this becomes `pub struct SecureRing<T, const N: usize> { ... }`.
-    /// The marker exists so docs and downstream module paths can stabilise.
-    #[derive(Debug, Default)]
-    pub struct SecureRing<T> {
-        _t: core::marker::PhantomData<fn() -> T>,
-    }
-
-    impl<T> SecureRing<T> {
-        /// Stub constructor. Stage 4 replaces the body with the full
-        /// handshake + AEAD-key-derivation path.
-        pub const fn new() -> Self {
-            Self {
-                _t: core::marker::PhantomData,
-            }
-        }
-    }
-}
+/// SecureRing — authenticated, encrypted channel over a Narf-Ring pair
+/// (spec §3.6).
+#[cfg(feature = "kernel")]
+pub mod secure_ring;
