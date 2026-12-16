@@ -3604,6 +3604,9 @@ impl<B: BlockDevice + 'static> Ext2Volume<B> {
         // it is used (issue #2551): a corrupt tree must not map a read, or
         // a write through the mapping, onto a block it doesn't own.
         let mut walk = ExtentWalk::new(self.extent_limits(inode.ino));
+        // The block holding the node being checked (0: the inode root),
+        // for the error record below.
+        let mut node_block = 0u64;
         loop {
             match walk.step(&node_buf, logical32) {
                 LookupOutcome::Mapped {
@@ -3619,7 +3622,24 @@ impl<B: BlockDevice + 'static> Ext2Volume<B> {
                     return Ok(physical);
                 }
                 LookupOutcome::Hole => return Ok(0),
-                LookupOutcome::Corrupt => return Err(FsError::Corrupted),
+                LookupOutcome::Corrupt => {
+                    // `__ext4_ext_check` records the damage
+                    // (`ext4_error_inode_err`), as the checksum
+                    // failure below and the write path's
+                    // `extent_path` already do; returning Corrupted
+                    // silently left s_error_count at 0 for a
+                    // structurally damaged tree.
+                    if inode.ino != 0 {
+                        self.fs_error(sb_state::ErrorSite {
+                            func: "__ext4_ext_check",
+                            ino: inode.ino,
+                            block: node_block,
+                            errno: narf_lib::errno::EUCLEAN,
+                        })
+                        .await;
+                    }
+                    return Err(FsError::Corrupted);
+                }
                 LookupOutcome::DeeperLookupRequired { child_block, .. } => {
                     depth_budget = depth_budget
                         .checked_sub(1)
@@ -3648,6 +3668,7 @@ impl<B: BlockDevice + 'static> Ext2Volume<B> {
                         .await;
                         return Err(FsError::BadChecksum);
                     }
+                    node_block = child_block;
                     node_buf = child;
                 }
             }
