@@ -625,6 +625,8 @@ pub mod amdgpu_offsets;
 #[cfg(feature = "amdgpu")]
 pub mod amdgpu_pageflip;
 #[cfg(feature = "amdgpu")]
+pub(crate) mod amdgpu_pcie_info;
+#[cfg(feature = "amdgpu")]
 pub mod amdgpu_pcie_recovery;
 #[cfg(feature = "amdgpu")]
 pub mod amdgpu_phoenix_handoff;

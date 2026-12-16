@@ -289,6 +289,7 @@ impl Io for Fake {
                         | SET_WORKLOAD_MASK
                         | DISALLOW_GPO
                         | SET_GPO_FEATURE_PMASK
+                        | OVERRIDE_PCIE_PARAMETERS
                 ) {
                     assert_eq!(self.argument, 0);
                 }
@@ -337,6 +338,7 @@ impl Io for Fake {
                         SET_SOFT_MIN_BY_FREQ | SET_SOFT_MAX_BY_FREQ => 0,
                         SET_WORKLOAD_MASK | DISALLOW_GPO | SET_GPO_FEATURE_PMASK => 0,
                         GET_PPT_LIMIT => self.ppt_limit,
+                        OVERRIDE_PCIE_PARAMETERS => 0,
                         _ => panic!("unexpected SMU command"),
                     };
                 }
@@ -409,6 +411,7 @@ fn engine() -> Engine<Fake> {
         dpm_level: ForcedLevel::Auto,
         saved_level: ForcedLevel::Auto,
         umd_features: 0,
+        pcie_overrides: [None; 2],
     }
 }
 fn run<T>(future: impl Future<Output = T>) -> T {
@@ -964,8 +967,7 @@ kernel_test_in!(
 
 /// Cold boot enables UCLK DPM and programs Linux-AUTO soft ranges, so
 /// `memory_range` reports the live UCLK range before any modeset; the
-/// display transition still runs afterwards and re-sends the same mask,
-/// keeping its later authority over clock floors.
+/// display transition only verifies that the display DPM bits run.
 fn smu_navi22_cold_boot_enables_uclk_dpm_and_auto_ranges() -> TestResult {
     use crate::amdgpu_navi22_power_policy::{SMU_DPM_SOCCLK, SMU_DPM_UCLK};
     let (mut engine, _pool) = uploaded_engine();
@@ -983,15 +985,9 @@ fn smu_navi22_cold_boot_enables_uclk_dpm_and_auto_ranges() -> TestResult {
     engine.io.running = allowed;
     engine.io.writes.clear();
     run(engine.enable_display_power()).unwrap();
-    if commands(&engine.io.writes)
-        != [
-            (5, (allowed >> 32) as u32),
-            (4, allowed as u32),
-            (6, 0),
-            (12, 0),
-            (13, 0),
-        ]
-        || engine.state != State::DisplayPowerReady
+    // The hw_init mask enabled the display DPM bits: DC sends no mask and
+    // re-enables nothing, it only finds them running.
+    if commands(&engine.io.writes) != [(12, 0), (13, 0)] || engine.state != State::DisplayPowerReady
     {
         return TestResult::Fail("display transition after cold-boot DPM");
     }
@@ -1000,6 +996,137 @@ fn smu_navi22_cold_boot_enables_uclk_dpm_and_auto_ranges() -> TestResult {
 kernel_test_in!(
     "drivers/gpu/smu-navi22",
     smu_navi22_cold_boot_enables_uclk_dpm_and_auto_ranges
+);
+
+/// `smu_smc_hw_setup` on the RX 6750 XT: `sienna_cichlid_init_allowed_features`
+/// with every opt-in group (deep sleep, hub power gating, GFXOFF), link DPM
+/// and no GPIO-signalled DC, masked by the board's `FeaturesToRun`, is
+/// Linux's mask. `OverridePcieParameters` goes between the allowed mask and
+/// `EnableAllSmuFeatures`. FEATURE_GFXOFF runs disallowed: nothing is sent
+/// for it at init, and the controller's messages need no late enable.
+fn smu_navi22_hw_init_follows_sienna_cichlid_init_allowed_features() -> TestResult {
+    use crate::amdgpu_navi22_power_policy::{
+        SMU_BACO, SMU_DEEP_SLEEP, SMU_DPM_UCLK, SMU_GFXOFF, SMU_HUB_PG,
+    };
+    use crate::amdgpu_pcie_info::Caps;
+    use crate::amdgpu_power_navi22::{BootPolicy, Init};
+    // The live board's FeaturesToRun.
+    const FEATURES_TO_RUN: u64 = 0x0010_376b_a37f_fdff;
+    let (mut e, _pool) = uploaded_engine();
+    let all = Init {
+        link_dpm: true,
+        power_saving: SMU_GFXOFF | SMU_HUB_PG | SMU_DEEP_SLEEP,
+        acdc: false,
+    };
+    e.power_policy = Some(
+        BootPolicy::from_features(FEATURES_TO_RUN)
+            .unwrap()
+            .with_init(all),
+    );
+    // A Gen3 host under a Gen4 board table: link level 1 is overridden.
+    e.pcie_overrides = pcie_overrides(
+        [1, 3],
+        [6, 6],
+        Caps {
+            gen: 2,
+            width: 6,
+            dpm: true,
+        },
+    );
+    let allowed = e.power_policy.unwrap().cold_boot_allowed();
+    // Linux: bits 0-8, 10-22, 24, 25, 29, 31, 32, 33, 37, 38, 40-42, 44, 45.
+    if allowed != 0x0000_3763_a37f_fdff {
+        return TestResult::Fail("hw_init mask differs from Linux's");
+    }
+    e.io.running = allowed;
+    let status = run(e.configure_power()).unwrap();
+    let sent = commands(&e.io.writes);
+    if sent.len() < 6
+        || sent[..6]
+            != [
+                (RUN_DC_BTC, 0),
+                (ALLOWED_HIGH, 0x3763),
+                (ALLOWED_LOW, 0xa37f_fdff),
+                (OVERRIDE_PCIE_PARAMETERS, 1 << 16 | 2 << 8 | 6),
+                (ENABLE_FEATURES, 0),
+                (RUNNING_LOW, 0),
+            ]
+        || status.enabled != allowed
+        || sent
+            .iter()
+            .any(|c| matches!(c.0, ALLOW_GFXOFF | DISALLOW_GFXOFF))
+    {
+        return TestResult::Fail("smu_smc_hw_setup order");
+    }
+    e.io.writes.clear();
+    if run(e.gfx_off_control(true)).is_err() || commands(&e.io.writes) != [(ALLOW_GFXOFF, 0)] {
+        return TestResult::Fail("GFXOFF control after hw_init");
+    }
+    // BACO always; link DPM only with PP_PCIE_DPM; ACDC only with GPIO DC;
+    // power-saving bits outside the init groups are ignored.
+    let board = BootPolicy::from_features(u64::MAX).unwrap();
+    let bare = board.with_init(Init::default()).allowed();
+    let link_acdc = (1 << 7) | (1 << 28);
+    if bare & SMU_BACO == 0
+        || bare & (link_acdc | SMU_GFXOFF | SMU_DEEP_SLEEP | SMU_HUB_PG) != 0
+        || board
+            .with_init(Init {
+                link_dpm: true,
+                acdc: true,
+                ..Init::default()
+            })
+            .allowed()
+            & link_acdc
+            != link_acdc
+        || board
+            .with_init(Init {
+                power_saving: SMU_DPM_UCLK,
+                ..Init::default()
+            })
+            .allowed()
+            != bare
+    {
+        return TestResult::Fail("init conditions");
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "drivers/gpu/smu-navi22",
+    smu_navi22_hw_init_follows_sienna_cichlid_init_allowed_features
+);
+
+/// `sienna_cichlid_update_pcie_parameters`: which link levels PMFW is told
+/// about, and with what.
+fn smu_navi22_pcie_overrides_follow_update_pcie_parameters() -> TestResult {
+    use crate::amdgpu_pcie_info::Caps;
+    let caps = |gen, width, dpm| Caps { gen, width, dpm };
+    // The table within the platform's caps: link DPM runs it unchanged.
+    if pcie_overrides([1, 3], [6, 6], caps(3, 6, true)) != [None, None] {
+        return TestResult::Fail("table within caps");
+    }
+    // A narrower platform: both levels clamped to it.
+    if pcie_overrides([1, 3], [5, 6], caps(1, 4, true))
+        != [Some(1 << 8 | 4), Some(1 << 16 | 1 << 8 | 4)]
+    {
+        return TestResult::Fail("narrow platform");
+    }
+    // No link DPM (PP_PCIE_DPM cleared): both levels at the platform maximum.
+    if pcie_overrides([1, 3], [5, 6], caps(3, 6, false))
+        != [Some(3 << 8 | 6), Some(1 << 16 | 3 << 8 | 6)]
+    {
+        return TestResult::Fail("link DPM off");
+    }
+    // The minimum lane count is at least x1.
+    if pcie_overrides([4, 4], [0, 6], caps(3, 6, true))
+        != [Some(3 << 8 | 1), Some(1 << 16 | 3 << 8 | 6)]
+    {
+        return TestResult::Fail("x1 floor");
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "drivers/gpu/smu-navi22",
+    smu_navi22_pcie_overrides_follow_update_pcie_parameters
 );
 
 fn smu_navi22_power_setup_faults_never_replay_or_release() -> TestResult {
@@ -1095,16 +1222,7 @@ fn smu_navi22_display_policy_requires_retained_protected_power() -> TestResult {
             .chunks_exact(3)
             .map(|w| (w[2].1, w[1].1))
             .collect();
-    if commands
-        != [
-            (5, (allowed >> 32) as u32),
-            (4, allowed as u32),
-            (6, 0),
-            (12, 0),
-            (13, 0),
-        ]
-        || e.state != State::DisplayPowerReady
-    {
+    if commands != [(12, 0), (13, 0)] || e.state != State::DisplayPowerReady {
         return TestResult::Fail("display power transition protocol");
     }
     let n = e.io.writes.len();
@@ -1127,11 +1245,11 @@ fn smu_navi22_display_policy_failure_and_cancellation_are_terminal() -> TestResu
         run(e.configure_power()).unwrap();
         e.io.running = e.power_policy.unwrap().display_allowed().unwrap();
         match fault {
-            0 => e.io.reject = Some((ENABLE_FEATURES, 0xfd)),
+            0 => e.io.reject = Some((RUNNING_LOW, 0xfd)),
             1 => e.io.running &= !(1 << 8),
             2 => e.io.running |= 1 << 17,
-            3 => e.io.revoke_on = Some((ALLOWED_LOW, e.authority)),
-            _ => e.io.stall = Some(ENABLE_FEATURES),
+            3 => e.io.revoke_on = Some((RUNNING_LOW, e.authority)),
+            _ => e.io.stall = Some(RUNNING_HIGH),
         }
         if fault == 4 {
             let mut f = core::pin::pin!(e.enable_display_power());
@@ -2143,7 +2261,8 @@ kernel_test_in!(
 
 /// Opt-in gating bits: `smu_cmn_feature_update_enable_state` (Low then
 /// High) after the allowed mask, running set read back; GFXOFF messages only
-/// after FEATURE_GFXOFF; nothing outside GATING_FEATURES.
+/// once FEATURE_GFXOFF is allowed (here: no hw_init opt-in, so after the
+/// late enable); nothing outside GATING_FEATURES.
 fn smu_navi22_gating_features_follow_smu_cmn() -> TestResult {
     use crate::amdgpu_navi22_power_policy::{SMU_DEEP_SLEEP, SMU_GFXOFF, SMU_HUB_PG};
     let (mut e, _pool) = powered_engine(0x413f00);

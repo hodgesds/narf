@@ -32,14 +32,15 @@ const BOARD_END: usize = 1636;
 const GFX_CLOCKS: usize = 524; // FreqTableGfx[16]
 const BOARD_RESERVED: usize = 1592; // linux: offsetof(PPTable_t, BoardReserved)
 
-// smu11_driver_if_sienna_cichlid.h. Retain posted display/memory/link clocks
-// until DCN owns their constraints. No deep sleep, BACO, hub gating or GFXOFF.
+// smu11_driver_if_sienna_cichlid.h. The board-independent part of
+// `sienna_cichlid_init_allowed_features`; `BootPolicy::with_init` adds BACO,
+// link DPM, ACDC and the opted-in deep sleep, hub power gating and GFXOFF.
 // RSMU_SMN_CG (44) and DF_CSTATE (45) are in every
 // sienna_cichlid_init_allowed_features mask; with PMFW-centralized C-state
 // management (MP0 11.0.11) PMFW owns the DF C-states. DPM_GFX_GPO (2) comes
 // with DPM_GFXCLK as in Linux (PP_SCLK_DPM_MASK), and DPM_MP0CLK (6) is
-// unconditional there. FW_DSTATE (19), also unconditional in Linux, stays
-// out with the other idle power-down states (deep sleep, ULV, GFXOFF, BACO).
+// unconditional there. FW_DSTATE (19), also unconditional in Linux, comes
+// with the deep-sleep opt-in (`ds`), as `amdgpu.rdna2_pg` groups it.
 // linux: (1ULL << FEATURE_DPM_PREFETCHER_BIT) | (1ULL << FEATURE_DPM_GFXCLK_BIT) | (1ULL << FEATURE_DPM_GFX_GPO_BIT) | (1ULL << FEATURE_DPM_MP0CLK_BIT) | (1ULL << FEATURE_PPT_BIT) | (1ULL << FEATURE_TDC_BIT) | (1ULL << FEATURE_VR0HOT_BIT) | (1ULL << FEATURE_FW_CTF_BIT) | (1ULL << FEATURE_FAN_CONTROL_BIT) | (1ULL << FEATURE_THERMAL_BIT) | (1ULL << FEATURE_GFX_SS_BIT) | (1ULL << FEATURE_OUT_OF_BAND_MONITOR_BIT) | (1ULL << FEATURE_APCC_DFLL_BIT) | (1ULL << FEATURE_RSMU_SMN_CG_BIT) | (1ULL << FEATURE_DF_CSTATE_BIT)
 const BOOT_ALLOWED: u64 = (1 << 0)
     | (1 << 1)
@@ -87,6 +88,33 @@ const DISPLAY_ALLOWED: u64 = DISPLAY_REQUIRED | (1 << 10) | (1 << 11);
 
 // linux-lit: 22=FEATURE_MM_DPM_PG_BIT
 const MM_DPM_PG: u64 = 1 << 22;
+// linux-lit: 7=FEATURE_DPM_LINK_BIT
+const DPM_LINK: u64 = 1 << 7;
+// linux-lit: 21=FEATURE_BACO_BIT
+const BACO: u64 = 1 << 21;
+// linux-lit: 28=FEATURE_ACDC_BIT
+const ACDC: u64 = 1 << 28;
+/// The opt-in features `sienna_cichlid_init_allowed_features` enables at
+/// SMU hw_init: deep sleep (DS_*, GFX ULV, FW_DSTATE), GFXOFF and
+/// MMHUB/ATHUB power gating.
+const INIT_POWER_SAVING: u64 = crate::amdgpu_navi22_power_policy::SMU_DEEP_SLEEP
+    | crate::amdgpu_navi22_power_policy::SMU_GFXOFF
+    | crate::amdgpu_navi22_power_policy::SMU_HUB_PG;
+
+/// What `sienna_cichlid_init_allowed_features` reads besides the board
+/// table and NARF's fixed boot mask.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct Init {
+    /// `pp_feature & PP_PCIE_DPM_MASK`: FEATURE_DPM_LINK.
+    pub link_dpm: bool,
+    /// The SMU bits of the opted-in deep sleep, GFXOFF and hub power gating
+    /// (`PP_SCLK_DEEP_SLEEP_MASK`, `PP_ULV_MASK`, `PP_GFXOFF_MASK`,
+    /// `AMD_PG_SUPPORT_MMHUB/ATHUB`); DS_LCLK only with ASPM
+    /// (`amdgpu_device_should_use_aspm`). Other bits are ignored.
+    pub power_saving: u64,
+    /// `smu->dc_controlled_by_gpio`: FEATURE_ACDC.
+    pub acdc: bool,
+}
 /// `amdgpu.rdna2_vcn_smu_pg` (on by default): allow the board's MM_DPM_PG,
 /// so PMFW owns the VCN/JPEG power islands, the media start sends
 /// PowerUpVcn and PowerUpJpeg and the idle gate PowerDownVcn, as Linux's
@@ -125,6 +153,24 @@ impl BootPolicy {
             board_features: features,
         })
     }
+    /// Linux's SMU hw_init mask: FEATURE_BACO always, link DPM, ACDC and
+    /// the opted-in power-saving bits as `init` says, each only where the
+    /// board's `FeaturesToRun` runs it. `EnableAllSmuFeatures` enables them
+    /// before DC exists; GFXOFF stays disallowed until the GFXOFF
+    /// controller sends `AllowGfxOff` (`gfx_off_req_count` starts at 1).
+    pub(crate) fn with_init(self, init: Init) -> Self {
+        let mut extra = BACO | (init.power_saving & INIT_POWER_SAVING);
+        if init.link_dpm {
+            extra |= DPM_LINK;
+        }
+        if init.acdc {
+            extra |= ACDC;
+        }
+        Self {
+            allowed: self.allowed | (self.board_features & extra),
+            ..self
+        }
+    }
     pub(crate) fn validate_enabled(self, enabled: u64) -> bool {
         enabled & BOOT_REQUIRED == BOOT_REQUIRED && enabled & !self.allowed & BOOT_HAZARDS == 0
     }
@@ -133,7 +179,7 @@ impl BootPolicy {
     /// boot mask plus the board-supported display DPM bits (UCLK/FCLK/
     /// SOCCLK/DCEFCLK + memory rail scaling) that Linux enables at init, so
     /// UCLK DPM is live from cold boot instead of waiting for the first
-    /// modeset. The display transition re-sends this same mask
+    /// modeset. The display transition only verifies the display bits run
     /// (`display_allowed`) and keeps its later authority over floors.
     pub(crate) fn cold_boot_allowed(self) -> u64 {
         self.allowed | (self.board_features & DISPLAY_ALLOWED)
@@ -261,6 +307,19 @@ impl Prepared {
     pub fn boot_policy(&self) -> Result<BootPolicy, Error> {
         boot_policy(&self.bytes)
     }
+    /// The table's two link levels: `PcieGenSpeed` (0..3 = Gen1..Gen4) and
+    /// `PcieLaneCount` (1..7 = x1..x32), as
+    /// `sienna_cichlid_update_pcie_parameters` reads them.
+    pub(crate) fn pcie_levels(&self) -> ([u8; 2], [u8; 2]) {
+        pcie_levels(&self.bytes)
+    }
+}
+// linux-lit: 980=offsetof(PPTable_t, PcieGenSpeed); 982=offsetof(PPTable_t, PcieLaneCount)
+const PCIE_GEN_SPEED: usize = 980;
+const PCIE_LANE_COUNT: usize = 982;
+fn pcie_levels(bytes: &[u8]) -> ([u8; 2], [u8; 2]) {
+    let pair = |at: usize| [bytes[at], bytes[at + 1]];
+    (pair(PCIE_GEN_SPEED), pair(PCIE_LANE_COUNT))
 }
 fn boot_policy(bytes: &[u8]) -> Result<BootPolicy, Error> {
     // linux-lit: 4=offsetof(PPTable_t, FeaturesToRun); 12=offsetof(PPTable_t, FeaturesToRun) + 8

@@ -12043,9 +12043,24 @@ hardware. The immutable `BootPolicy` intersects board features with the driver
 allowlist; it cannot enable a feature absent from the board table.
 
 `unsafe Smu::configure_power().await` requires the uploaded board table and
-confirmed RLC autoload, exclusive ownership and idle queues. It sends `RunDcBtc`,
-sets the high/low allowed feature words, enables SMU features, verifies both
-running feature words, and reads the board's minimum/maximum GFX DPM frequencies.
+confirmed RLC autoload, exclusive ownership and idle queues. It follows
+`smu_smc_hw_setup`: `RunDcBtc`, the high/low allowed feature words (skipped
+under SCPM), `OverridePcieParameters` (0x20) for each link level
+`sienna_cichlid_update_pcie_parameters` overrides
+(`amdgpu_smu_navi22::pcie_overrides(gen, lane, caps) -> [Option<u32>; 2]`,
+`level << 16 | gen << 8 | lane`, from the table's `PcieGenSpeed` /
+`PcieLaneCount` at PPTable bytes 980/982, `Prepared::pcie_levels`), then
+`EnableAllSmuFeatures`; it verifies both running feature words and reads the
+board's minimum/maximum GFX DPM frequencies.
+`amdgpu_pcie_info` is the platform half of `amdgpu_device_get_pcie_info`:
+`Caps { gen, width, dpm }` from the CAIL platform masks
+(`platform_gen_mask`, `platform_mlw_mask`, `smu_gen`, `smu_width`) of the
+partner link (`switching_partner`: the first upstream bridge that is not the
+GPU's own ATI switch, by `pci_link::speed_cap`/`width_cap`, with dynamic
+switching; else `pci_link::bandwidth_available`), the root-bus defaults
+`DEFAULT_GEN_MASK`/`DEFAULT_MLW_MASK`, and `dpm` =
+`dynamic_switching_supported(removable, intel_host)` (`PP_PCIE_DPM_MASK`).
+`amdgpu.pcie_gen_cap`/`pcie_lane_cap` are not implemented.
 Missing required protection, unexpected enabled features or invalid frequency
 limits fail closed. `PowerStatus` reports allowed/enabled masks and the observed
 MHz range. State is `ConfiguringPower` until `PowerReady` or `Failed`; dropping
@@ -12054,9 +12069,20 @@ hardware or releases its transfer buffer.
 
 The boot allowlist includes GFX DPM/prefetch, PPT/TDC, VR0HOT, firmware critical
 temperature, fan/thermal control, GFX spread spectrum, out-of-band monitoring
-and APCC DFLL when present in the board table. UCLK/FCLK/SOC/display/PCIe DPM,
-memory-voltage scaling, deep sleep, GFXOFF, BACO and hub gating remain
-disabled until their owners supply constraints. Multimedia DPM/power gating
+and APCC DFLL when present in the board table; `cold_boot_allowed` adds the
+display DPM bits (UCLK/FCLK/SOCCLK/DCEFCLK, memory-voltage scaling).
+`BootPolicy::with_init(Init { link_dpm, power_saving, acdc })` completes
+`sienna_cichlid_init_allowed_features`: FEATURE_BACO always, DPM_LINK with
+`Caps::dpm`, ACDC with GPIO-signalled DC (`Limits::dc_by_gpio`), and the
+deep-sleep (DS_*, GFX_ULV, FW_DSTATE), MMHUB/ATHUB power-gating and GFXOFF
+bits of the boot's `amdgpu.rdna2_pg` opt-in (or `DEFAULT_POWER_SAVING`),
+DS_LCLK only with `amdgpu::should_use_aspm`; each only where the board's
+`FeaturesToRun` runs it. `Smu::upload_power_table` applies it, so
+`EnableAllSmuFeatures` enables them at SMU hw_init, before DC, as Linux does.
+GFXOFF then runs disallowed until the GFXOFF controller's first
+`AllowGfxOff`; nothing is sent for it at init. The display transition
+(`enable_display_power`) sends no feature mask: it verifies the running
+words only. Multimedia DPM/power gating
 (MM_DPM_PG) is allowed when the board has it, as Linux's Navi22 `pg_flags`
 (`AMD_PG_SUPPORT_VCN`/`_JPEG`) make `sienna_cichlid_get_allowed_feature_mask`
 do; the VCN owner sends PowerUpVcn/PowerUpJpeg at start and PowerDownVcn at
@@ -12840,11 +12866,12 @@ common→gmc→ih→gfx→sdma, reverse to ungate, GC under RLC safe mode),
 `Smu::update_gating_features(mask, enable)` (only `GATING_FEATURES`,
 smu_cmn_feature_update_enable_state with running-set and protection checks;
 an enable asks only for the bits the board's `FeaturesToRun` lists, `Applied::
-smu_bits` records what runs), the initial `DisallowGfxOff`, and the UCLK hard
-minimum at the admitted floor (`ClockManager::hard_min`, UCLK only: DC sets no
-FCLK floor). It then starts the GFXOFF controller. Linux enables the PMFW bits
-at SMU hw_init; here they follow the first native modeset, the transition
-Linux makes when a UMD pstate exits.
+smu_bits` records what runs), and the UCLK hard minimum at the admitted floor
+(`ClockManager::hard_min`, UCLK only: DC sets no FCLK floor). It then starts
+the GFXOFF controller. The PMFW bits normally already run from SMU hw_init
+(`BootPolicy::with_init`); the apply enables only those still off (after a
+`pp_features` removal), sending `DisallowGfxOff` only when it enabled
+FEATURE_GFXOFF itself.
 Status/control reads that return all ones fail with `DeviceGone`, and only
 such a read logs its discovery block, BAR5 byte address and the number of
 register writes by that gating owner. RLC_CGTT_MGCG_OVERRIDE alone is a

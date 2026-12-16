@@ -61,7 +61,8 @@ const TRANSFER_TO_DRIVER: u32 = 0x12; // linux: PPSMC_MSG_TransferTableSmu2Dram
 const GET_PPT_LIMIT: u32 = 0x33; // linux: PPSMC_MSG_GetPptLimit
 const SET_PPT_LIMIT: u32 = 0x32; // linux: PPSMC_MSG_SetPptLimit
 const REENABLE_ACDC_INTERRUPT: u32 = 0x34; // linux: PPSMC_MSG_ReenableAcDcInterrupt
-                                           // smu_v11_0_7_ppsmc.h runtime feature and GFXOFF messages.
+const OVERRIDE_PCIE_PARAMETERS: u32 = 0x20; // linux: PPSMC_MSG_OverridePcieParameters
+                                            // smu_v11_0_7_ppsmc.h runtime feature and GFXOFF messages.
 const ENABLE_FEATURES_LOW: u32 = 0x8; // linux: PPSMC_MSG_EnableSmuFeaturesLow
 const ENABLE_FEATURES_HIGH: u32 = 0x9; // linux: PPSMC_MSG_EnableSmuFeaturesHigh
 const DISABLE_FEATURES_LOW: u32 = 0xa; // linux: PPSMC_MSG_DisableSmuFeaturesLow
@@ -588,6 +589,45 @@ fn power_policy(
         .map_err(|_| Error::Invalid)?
         .map_or(0, u32::from_le_bytes))
 }
+/// `sienna_cichlid_update_pcie_parameters` for the board table's two link
+/// levels (`PcieGenSpeed`, `PcieLaneCount`) and the platform's caps: the
+/// `OverridePcieParameters` argument (`level << 16 | gen << 8 | lane`) for
+/// each level PMFW must be told about. Without link DPM both levels run at
+/// the platform maximum; with it, only a level above the platform's caps
+/// is overridden.
+pub(crate) fn pcie_overrides(
+    gen: [u8; 2],
+    lane: [u8; 2],
+    caps: crate::amdgpu_pcie_info::Caps,
+) -> [Option<u32>; 2] {
+    let max_gen = caps.gen.min(gen[1]);
+    let min_gen = gen[0].min(max_gen);
+    let max_lane = caps.width.min(lane[1]);
+    let min_lane = lane[0].max(1).min(max_lane);
+    let table = if caps.dpm {
+        [(min_gen, min_lane), (max_gen, max_lane)]
+    } else {
+        [(max_gen, max_lane); 2]
+    };
+    core::array::from_fn(|level| {
+        (!caps.dpm || gen[level] > caps.gen || lane[level] > caps.width).then(|| {
+            (level as u32) << 16 | u32::from(table[level].0) << 8 | u32::from(table[level].1)
+        })
+    })
+}
+/// The opted-in power saving `sienna_cichlid_init_allowed_features` puts in
+/// the SMU hw_init mask: `amdgpu.rdna2_pg=` (or the default list), DS_LCLK
+/// only with `amdgpu_device_should_use_aspm`.
+fn init_power_saving() -> u64 {
+    use crate::amdgpu_navi22_power_policy::{OptIn, SMU_DS_LCLK};
+    let options = crate::amdgpu_rdna2::options::BootOptions::parse(narf_boot::args().raw());
+    let lclk = if crate::amdgpu::should_use_aspm(false) {
+        0
+    } else {
+        SMU_DS_LCLK
+    };
+    OptIn::parse(options.power_saving).smu_bits() & !lclk
+}
 #[derive(Debug)]
 struct Engine<I: Io> {
     profile: &'static crate::amdgpu_rdna2::Profile,
@@ -626,6 +666,9 @@ struct Engine<I: Io> {
     /// GFX ULV / deep-sleep bits the UMD stable pstate switched off, to
     /// switch back on when it ends.
     umd_features: u64,
+    /// `OverridePcieParameters` arguments `smu_smc_hw_setup` sends before
+    /// `EnableAllSmuFeatures` ([`pcie_overrides`]).
+    pcie_overrides: [Option<u32>; 2],
 }
 /// `sienna_cichlid_set_power_profile_mode`'s CUSTOM argument check: no
 /// parameters, or ten whose first is a clock index below three (NARF also
@@ -842,9 +885,10 @@ impl<I: Io> Engine<I> {
             // Linux's init mask (`smu_smc_hw_setup`): the boot mask plus the
             // board-supported display DPM bits, so UCLK/FCLK/SOCCLK/DCEFCLK
             // DPM is live from cold boot instead of waiting for the first
-            // modeset (`sienna_cichlid_get_allowed_feature_mask`). The
-            // display transition re-sends this same mask and keeps its later
-            // authority over clock floors.
+            // modeset (`sienna_cichlid_get_allowed_feature_mask`), with
+            // BACO, link DPM, ACDC and the opted-in deep sleep, hub power
+            // gating and GFXOFF (`BootPolicy::with_init`). The display
+            // owner keeps its later authority over clock floors.
             let allowed = policy.cold_boot_allowed();
             self.command(RUN_DC_BTC, 0).await?;
             // smu_feature_set_allowed_mask is skipped under SCPM ("not
@@ -852,6 +896,11 @@ impl<I: Io> Engine<I> {
             if !self.scpm {
                 self.command(ALLOWED_HIGH, (allowed >> 32) as u32).await?;
                 self.command(ALLOWED_LOW, allowed as u32).await?;
+            }
+            // smu_update_pcie_parameters, before the features are enabled;
+            // the first failure fails hw_init.
+            for argument in self.pcie_overrides.into_iter().flatten() {
+                self.command(OVERRIDE_PCIE_PARAMETERS, argument).await?;
             }
             self.command(ENABLE_FEATURES, 0).await?;
             let low = self.command(RUNNING_LOW, 0).await?;
@@ -1797,10 +1846,12 @@ impl<I: Io> Engine<I> {
         self.end_runtime(resume, &result);
         result
     }
-    /// `smu_v11_0_gfx_off_control`: AllowGfxOff / DisallowGfxOff, only once
-    /// the opt-in enabled FEATURE_GFXOFF through `update_features`.
+    /// `smu_v11_0_gfx_off_control`: AllowGfxOff / DisallowGfxOff, only when
+    /// FEATURE_GFXOFF is allowed (`PP_GFXOFF_MASK`): in the hw_init mask,
+    /// or enabled later through `update_features`.
     async fn gfx_off_control(&mut self, allow: bool) -> Result<(), Error> {
-        if self.gating_allowed & crate::amdgpu_navi22_power_policy::SMU_GFXOFF == 0 {
+        let allowed = self.power_policy.map_or(0, |p| p.allowed()) | self.gating_allowed;
+        if allowed & crate::amdgpu_navi22_power_policy::SMU_GFXOFF == 0 {
             return Err(Error::Invalid);
         }
         let resume = self.begin_runtime().await?;
@@ -1863,11 +1914,9 @@ impl<I: Io> Engine<I> {
         let allowed = policy.display_allowed().map_err(|_| Error::Unsupported)?;
         self.state = State::EnablingDisplayPower;
         let result = async {
-            if !self.scpm {
-                self.command(ALLOWED_HIGH, (allowed >> 32) as u32).await?;
-                self.command(ALLOWED_LOW, allowed as u32).await?;
-            }
-            self.command(ENABLE_FEATURES, 0).await?;
+            // The hw_init mask already holds every display DPM bit and
+            // `EnableAllSmuFeatures` enabled them before DC existed, as in
+            // Linux: DC sends no feature mask. Verify they still run.
             let low = self.command(RUNNING_LOW, 0).await?;
             let high = self.command(RUNNING_HIGH, 0).await?;
             let enabled = u64::from(low) | u64::from(high) << 32;
@@ -2085,6 +2134,7 @@ impl Smu {
                 dpm_level: ForcedLevel::Auto,
                 saved_level: ForcedLevel::Auto,
                 umd_features: 0,
+                pcie_overrides: [None; 2],
             },
         })
     }
@@ -2113,14 +2163,25 @@ impl Smu {
         let policy = table.boot_policy().map_err(|_| Error::Unsupported)?;
         let info = table.info();
         self.engine.upload(table.bytes(), pool).await?;
-        self.engine.power_policy = Some(policy);
-        self.engine.limits = Limits::from_table(
+        let limits = Limits::from_table(
             table.bytes(),
             info.software_shutdown_celsius,
             info.thermal_controller,
             info.platform_caps,
             info.od_power_min_percent,
         );
+        // amdgpu_device_get_pcie_info and the pp_feature mask, as
+        // `sienna_cichlid_init_allowed_features` and
+        // `sienna_cichlid_update_pcie_parameters` read them.
+        let pcie = crate::amdgpu_pcie_info::current();
+        let (gen, lane) = table.pcie_levels();
+        self.engine.power_policy = Some(policy.with_init(crate::amdgpu_power_navi22::Init {
+            link_dpm: pcie.dpm,
+            power_saving: init_power_saving(),
+            acdc: limits.is_some_and(|l| l.dc_by_gpio),
+        }));
+        self.engine.pcie_overrides = pcie_overrides(gen, lane, pcie);
+        self.engine.limits = limits;
         Ok(())
     }
     /// Run board calibration and enable the uploaded table's boot policy
@@ -2267,6 +2328,12 @@ impl Smu {
     /// Opt-in bits enabled at runtime through `update_gating_features`.
     pub fn gating_features(&self) -> u64 {
         self.engine.gating_allowed
+    }
+    /// The board table's `FeaturesToRun` (0 before the table upload).
+    pub fn board_features(&self) -> u64 {
+        self.engine
+            .power_policy
+            .map_or(0, |policy| policy.board_features())
     }
     /// The SMU-to-driver acknowledge register handle.
     pub fn interrupt_ack(&self) -> InterruptAck {

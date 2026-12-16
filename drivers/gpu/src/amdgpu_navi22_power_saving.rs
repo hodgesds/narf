@@ -13,18 +13,20 @@
 //! 1. `wm`: the PMFW watermark range table (`dcn3_notify_wm_ranges`).
 //! 2. Clock gating over the admitted blocks (`amdgpu_navi22_gating`).
 //! 3. PMFW feature bits: MMHUB/ATHUB PG, DS_*, GFX ULV, FW_DSTATE and
-//!    FEATURE_GFXOFF, then the initial `DisallowGfxOff` (Linux's
-//!    `gfx_off_req_count = 1`). Linux enables the PMFW bits at SMU hw_init,
-//!    before DC; here they follow the display's first modeset, a transition
-//!    Linux makes too when a UMD pstate exits (`smu_v11_0_deep_sleep_control`,
-//!    `smu_v11_0_gfx_ulv_control`).
+//!    FEATURE_GFXOFF. As in Linux, SMU hw_init already enabled the boot
+//!    opt-in's bits before DC (`BootPolicy::with_init`), with GFXOFF
+//!    disallowed (`gfx_off_req_count = 1`); this enables only the bits still
+//!    off (after a `pp_features` removal), a transition Linux makes too when
+//!    a UMD pstate exits (`smu_v11_0_deep_sleep_control`,
+//!    `smu_v11_0_gfx_ulv_control`), and sends `DisallowGfxOff` only when it
+//!    enabled FEATURE_GFXOFF itself.
 //! 4. The UCLK hard minimum lowered to what the display admission validated
 //!    (`dcn3_update_clocks`; DC sets no FCLK floor).
 //! 5. After the owner lock is released, the platform starts the GFXOFF
 //!    controller, which gates GFX (`amdgpu_gfx_off_ctrl(true)`).
 //!
-//! [`remove`] undoes it in reverse. A default boot never reaches this file:
-//! the boot argument is absent, so [`OptIn::NONE`] plans nothing.
+//! [`remove`] undoes it in reverse. `amdgpu.rdna2_pg=none` plans nothing:
+//! [`OptIn::NONE`].
 use crate::amdgpu_navi22_gating::{self as gating, Blocks, Gating};
 use crate::amdgpu_navi22_power_policy::{
     self as policy, DisplayAdmission, DriverReadiness, Feature, OptIn, Policy, Refusal, FEATURES,
@@ -254,23 +256,32 @@ pub(crate) async unsafe fn apply(
     }
     let bits = plan.smu_enable();
     if bits != 0 {
-        // SAFETY: the policy admitted every feature these bits belong to.
-        let running = match unsafe { parts.smu.update_gating_features(bits, true) }.await {
-            Ok(running) => running,
-            Err(e) => {
-                // EnableSmuFeaturesLow may have succeeded before High
-                // failed: retain the bits the SMU owner reports as possibly
-                // running so `remove` disables them.
-                applied.smu_bits = parts.smu.gating_features() & bits;
-                r.applied = applied;
-                return Err(Error::Smu(e));
+        // SMU hw_init enabled the boot opt-in's bits; enable only the ones
+        // the board runs that are still off.
+        let before = parts.smu.running_features().await.map_err(Error::Smu)?;
+        let missing = bits & parts.smu.board_features() & !before;
+        let running = if missing == 0 {
+            before
+        } else {
+            // SAFETY: the policy admitted every feature these bits belong to.
+            match unsafe { parts.smu.update_gating_features(missing, true) }.await {
+                Ok(running) => running,
+                Err(e) => {
+                    // EnableSmuFeaturesLow may have succeeded before High
+                    // failed: retain the bits the SMU owner reports as
+                    // possibly running so `remove` disables them.
+                    applied.smu_bits = (before & bits) | (parts.smu.gating_features() & missing);
+                    r.applied = applied;
+                    return Err(Error::Smu(e));
+                }
             }
         };
         // Bits the board's table does not run were not requested.
         applied.smu_bits = running & bits;
         r.applied = applied;
-        if applied.smu_bits & policy::SMU_GFXOFF != 0 {
-            // Linux's initial state: requests = 1, GFX powered.
+        if missing & applied.smu_bits & policy::SMU_GFXOFF != 0 {
+            // A freshly enabled FEATURE_GFXOFF starts in Linux's initial
+            // state: requests = 1, GFX powered.
             parts.smu.gfx_off_control(false).await.map_err(Error::Smu)?;
         }
     }
