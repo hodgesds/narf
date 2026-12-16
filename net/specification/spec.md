@@ -1857,6 +1857,14 @@ neighbour table (`tcp_stack::neigh_output_on`). An unknown device is
 `ENODEV`. `listen_on_in(ns, addr, port, backlog, oif)` publishes an IPv4
 listener with a device binding. Passive opens inherit that binding, and
 accept-queue selection stays within listeners with the same binding.
+Passive-open children are bounded and owned until accepted: a listener
+holds at most `net.ipv4.tcp_max_syn_backlog` SYN-RECEIVED children
+(further SYNs are dropped for the peer to retransmit; no SYN cookies),
+an established child that finds the accept queue full — including via
+`TCP_DEFER_ACCEPT` — is reset and reaped, dead accept-queue ids are
+pruned by `accept`/`listen_has_pending`, and removing a listener
+(close, shutdown, disconnect) resets and reaps every not-yet-accepted
+child while accepted connections are untouched.
 Both active and passive opens retain the interface and next hop from the
 same route. ARP lookup, queued SYN or SYN-ACK transmission, and neighbour
 retry all use that interface, including for sockets without a binding.

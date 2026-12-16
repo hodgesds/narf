@@ -3828,8 +3828,9 @@ impl SocketFile {
                     ..
                 } => {
                     // Tear down the kernel-stack listener TCB (if any);
-                    // accepted child TCBs are owned by their own InetWired
-                    // sockets and torn down separately.
+                    // `remove_tcb` resets and reaps its not-yet-accepted
+                    // children, while accepted child TCBs are owned by
+                    // their own InetWired sockets and torn down separately.
                     if let Some(id) = listen_id {
                         narf_net::tcp_stack::remove_tcb(*id);
                         crate::handlers::clear_tcb_owner(*id);
@@ -15908,6 +15909,8 @@ fn smoke_wired_tcp_accept_reports_tcb_names() -> TestResult {
         return TestResult::Fail("setup: kernel-stack listen failed");
     };
     let child_id = __install_test_tcb(LOCAL, 31_126, REMOTE, 51_234, TcpState::Established);
+    // A real passive-open child carries its owning listener until accept.
+    let _ = __with_tcb_mut(child_id, |t| t.parent_listener = Some(listen_id));
     let _ = __with_tcb_mut(listen_id, |t| t.accept_queue.push_back(child_id));
     let listener = SocketFile::new(AF_INET, SOCK_STREAM);
     *listener.state.lock() = SocketState::InetListener {
