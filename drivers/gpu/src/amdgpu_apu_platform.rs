@@ -7,14 +7,19 @@
 //! This module attaches the APU SMU telemetry owner
 //! (`amdgpu_smu_apu_telemetry`) and is where its sensors are read:
 //!
-//!   1. resolve the discovered MP1 IP and its register mailbox;
-//!   2. on Renoir or Phoenix, ask that IP for its driver-interface version
-//!      and require its matching metrics ABI. Other MP1 generations use
-//!      different message or table definitions and keep their own owner;
-//!   3. allocate the owner with its own DMA-coherent buffer
-//!      (`with_coherent_buffer`), publish the buffer's address once
-//!      (`publish_dram_addr`), retain owner and mailbox in [`TELEMETRY`] and
-//!      publish the hwmon node.
+//!   1. resolve the discovered MP1 IP and its `SmuMetrics_t` layout
+//!      (`MetricsLayout::for_mp1`: Renoir, Rembrandt, Raphael, Phoenix,
+//!      Strix Point);
+//!   2. where a native graphics coordinator owns the PMFW mailbox
+//!      (Raphael, Strix Point, native Phoenix), route every table message
+//!      through it (`amdgpu_smu_apu_telemetry::Coordinator`): the buffer
+//!      is published by the first read and again for a rebuilt
+//!      coordinator;
+//!   3. otherwise (Renoir, Rembrandt, Phoenix without native graphics) ask
+//!      the register mailbox for its driver-interface version, require the
+//!      matching metrics ABI, publish the buffer's address once
+//!      (`publish_dram_addr`) and retain owner and mailbox in [`TELEMETRY`];
+//!   4. publish the hwmon node.
 //!
 //! # Sensors on demand
 //!
@@ -32,8 +37,7 @@
 //! junction and memory attributes are hidden for APUs there too. The
 //! same node is published under the DRM device directory
 //! (`.../device/hwmon/hwmon<N>`), the Linux path, with the same
-//! attributes; Phoenix registers no DRM card, so it has the class node
-//! only.
+//! attributes, wherever a DRM card is registered.
 //! TODO(narf): `power1_input` — Renoir's `METRICS_CURR_SOCKETPOWER`
 //! scaling depends on the PMFW version (`renoir_get_smu_metrics_data`),
 //! which this owner does not read yet.
@@ -94,8 +98,10 @@ use narf_filesystem::FsError;
 use narf_lib::mutex::Mutex;
 
 use crate::amdgpu::SmuRegsOwned;
-use crate::amdgpu_smu::{detect_version, SmuMmio};
-use crate::amdgpu_smu_apu_telemetry::{ApuError, ApuMetrics, ApuTelemetryOwner, MetricsBuffer};
+use crate::amdgpu_smu::{detect_version, SmuMmio, SmuVersion};
+use crate::amdgpu_smu_apu_telemetry::{
+    layouts, ApuError, ApuMetrics, ApuTelemetryOwner, MetricsBuffer, MetricsLayout,
+};
 
 /// Attach attempted (succeeded or refused): `start()` runs once, and
 /// the flag makes a second call a no-op even if the first attempt
@@ -108,9 +114,38 @@ static ATTACHED: AtomicBool = AtomicBool::new(false);
 /// `smu->message_lock` the same way), never with interrupts masked.
 struct Retained {
     owner: &'static mut ApuTelemetryOwner<DmaBuffer>,
-    mailbox: SmuRegsOwned,
+    route: Route,
 }
 static TELEMETRY: Mutex<Option<Retained>> = Mutex::new(None);
+
+/// How the owner's table messages reach PMFW.
+enum Route {
+    /// The generic C2PMSG_66/82/90 register mailbox, which nothing else on
+    /// this device drives (Renoir, Rembrandt, Phoenix without native
+    /// graphics).
+    Registers(SmuRegsOwned),
+    /// The native graphics coordinator's mailbox (Raphael, Strix Point,
+    /// native Phoenix): that coordinator owns it exclusively, so every
+    /// message goes through it, as Linux sends everything through one
+    /// `smu_context` under `message_lock`.
+    Coordinator,
+}
+
+/// Which route [`TELEMETRY`] holds, readable before taking any lock: a
+/// coordinator read takes the graphics owner first, then [`TELEMETRY`].
+static COORDINATED: AtomicBool = AtomicBool::new(false);
+
+/// Where the telemetry owner's messages go for a discovered MP1: the native
+/// coordinator when one owns the mailbox, the register mailbox otherwise.
+/// Rembrandt's coordinator (`amdgpu_rembrandt_boot`) is not wired into the
+/// platform, so its mailbox stays free for the register route.
+pub(crate) fn coordinated(layout: MetricsLayout, native_phoenix: bool) -> bool {
+    match layout {
+        MetricsLayout::V13_0_5 | MetricsLayout::V14_0_0 => true,
+        MetricsLayout::V13_0_4 => native_phoenix,
+        MetricsLayout::V12 | MetricsLayout::YellowCarp => false,
+    }
+}
 
 /// The class node's index and the PCI device directory, for the
 /// device-directory node of the same device.
@@ -144,13 +179,26 @@ fn publish_device(dev_kobj: &alloc::sync::Arc<narf_filesystem::sysfs::Kobject>, 
 /// One metrics read for a sensor reader, on demand, through the owner's
 /// 1 ms cache. `NotPublished` when no owner is attached.
 pub(crate) async fn read_metrics() -> Result<ApuMetrics, ApuError> {
-    let mut owner = TELEMETRY.lock().await;
-    let retained = owner.as_mut().ok_or(ApuError::NotPublished)?;
-    crate::amdgpu_smu_apu_telemetry::read(
-        retained.owner,
-        &mut retained.mailbox,
-        narf_time::monotonic_ns(),
-    )
+    if COORDINATED.load(Ordering::Acquire) {
+        // The graphics owner first, then the retained owner; nothing takes
+        // them in the other order.
+        let mut graphics = crate::amdgpu_platform::graphics_owner().await;
+        let mut slot = TELEMETRY.lock().await;
+        let retained = slot.as_mut().ok_or(ApuError::NotPublished)?;
+        let mut mailbox = graphics.apu_table_mailbox();
+        return crate::amdgpu_smu_apu_telemetry::read_with(
+            retained.owner,
+            mailbox.as_mut(),
+            narf_time::monotonic_ns(),
+        )
+        .await;
+    }
+    let mut slot = TELEMETRY.lock().await;
+    let retained = slot.as_mut().ok_or(ApuError::NotPublished)?;
+    let Route::Registers(mailbox) = &mut retained.route else {
+        return Err(ApuError::Unavailable);
+    };
+    crate::amdgpu_smu_apu_telemetry::read(retained.owner, mailbox, narf_time::monotonic_ns())
 }
 
 /// Where a hwmon read gets its metrics: the retained owner in production.
@@ -230,26 +278,13 @@ pub(crate) fn publish<B: MetricsBuffer, M: SmuMmio>(
 }
 
 /// Attach the APU SMU telemetry owner: allocate it, publish its
-/// buffer, retain it `'static` for sensor readers and publish hwmon.
-/// Nothing is spawned. A refusal at any step logs and returns; the
-/// display bring-up in `amdgpu_platform::start` proceeds without
-/// telemetry.
+/// buffer (register route) or leave the publication to the first read
+/// through the coordinator (coordinator route), retain it `'static` for
+/// sensor readers and publish hwmon. Nothing is spawned. A refusal at any
+/// step logs and returns; the display bring-up in `amdgpu_platform::start`
+/// proceeds without telemetry.
 pub(crate) fn attach() {
     use core::fmt::Write as _;
-    if crate::amdgpu::with_controller(|gpu| {
-        crate::amdgpu_phoenix_handoff::owns_graphics_mailbox(
-            gpu.chip.vid,
-            gpu.chip.did,
-            narf_boot::args().raw(),
-        )
-    }) == Some(true)
-    {
-        let _ = writeln!(
-            narf_console::Writer,
-            "amdgpu: native Phoenix graphics owns the SMU mailbox; telemetry not attached"
-        );
-        return;
-    }
     if ATTACHED.swap(true, Ordering::AcqRel) {
         let _ = writeln!(
             narf_console::Writer,
@@ -264,31 +299,54 @@ pub(crate) fn attach() {
         use crate::amdgpu_discovery::{find_ip, HW_ID_MP1};
         let mp1 = find_ip(&gpu.ip_blocks, HW_ID_MP1, 0)?;
         let version = (mp1.major, mp1.minor, mp1.revision);
-        Some((gpu.regs, gpu.mp1_mailbox_base()?, version))
+        let native_phoenix = crate::amdgpu_phoenix_handoff::owns_graphics_mailbox(
+            gpu.chip.vid,
+            gpu.chip.did,
+            narf_boot::args().raw(),
+        );
+        Some((gpu.regs, gpu.mp1_mailbox_base(), version, native_phoenix))
     })
     .flatten();
-    let Some((regs, mp1_base, mp1_ip)) = resolved else {
+    let Some((regs, mp1_base, mp1_ip, native_phoenix)) = resolved else {
         let _ = writeln!(
             narf_console::Writer,
-            "amdgpu: APU telemetry not attached: no APU controller or MP1 mailbox window"
+            "amdgpu: APU telemetry not attached: no APU controller"
+        );
+        return;
+    };
+    let Some(layout) = MetricsLayout::for_mp1(mp1_ip) else {
+        let _ = writeln!(
+            narf_console::Writer,
+            "amdgpu: no APU telemetry ABI for MP1 {}.{}.{}",
+            mp1_ip.0,
+            mp1_ip.1,
+            mp1_ip.2
+        );
+        return;
+    };
+    if coordinated(layout, native_phoenix) {
+        attach_coordinated(layout);
+        return;
+    }
+    let Some(mp1_base) = mp1_base else {
+        let _ = writeln!(
+            narf_console::Writer,
+            "amdgpu: APU telemetry not attached: no MP1 mailbox window"
         );
         return;
     };
     let mut mailbox = SmuRegsOwned::new(regs);
-    let version = match detect_version(&mut mailbox, mp1_base, mp1_ip) {
-        Some(version) => version,
-        None => {
-            let _ = writeln!(
-                narf_console::Writer,
-                "amdgpu: no Renoir/Phoenix telemetry ABI for MP1 {}.{}.{}",
-                mp1_ip.0,
-                mp1_ip.1,
-                mp1_ip.2
-            );
-            return;
-        }
+    let Some(version) = detect(&mut mailbox, mp1_base, mp1_ip, layout) else {
+        let _ = writeln!(
+            narf_console::Writer,
+            "amdgpu: no {layout:?} telemetry ABI for MP1 {}.{}.{}",
+            mp1_ip.0,
+            mp1_ip.1,
+            mp1_ip.2
+        );
+        return;
     };
-    let owner = match ApuTelemetryOwner::with_coherent_buffer(version, mp1_base) {
+    let owner = match ApuTelemetryOwner::coherent_with_layout(version, layout, mp1_base) {
         Ok(owner) => owner,
         Err(error) => {
             let _ = writeln!(
@@ -301,7 +359,7 @@ pub(crate) fn attach() {
     // Firmware may retain this address as soon as either table transfer is
     // attempted, including a timeout. Keep the buffer even if setup fails.
     let owner = Box::leak(Box::new(owner));
-    if owner.version() == Some(crate::amdgpu_smu::SmuVersion::V12) {
+    if owner.version() == Some(SmuVersion::V12) {
         if let Err(error) = owner.capture_display_levels(&mut mailbox) {
             let _ = writeln!(
                 narf_console::Writer,
@@ -319,20 +377,83 @@ pub(crate) fn attach() {
     // Retain both for the device lifetime: the SMU keeps DMAing into
     // the published buffer. The leak is deliberate — see the module
     // docs. `ATTACHED` admits one attach, so the slot is free.
-    let Some(mut slot) = TELEMETRY.try_lock() else {
+    if !retain(owner, Route::Registers(mailbox)) {
         return;
+    }
+    let _ = writeln!(
+        narf_console::Writer,
+        "amdgpu: APU telemetry attached ({layout:?}, sensors on demand)"
+    );
+}
+
+/// The PMFW interface check of the register route: Renoir and Phoenix
+/// through `detect_version`; Rembrandt's yellow-carp PMFW answers
+/// `GetDriverIfVersion` (0x03, as on 13.0.4) with
+/// `SMU13_YELLOW_CARP_DRIVER_IF_VERSION` and takes the 13.0.4 table ids.
+fn detect<M: SmuMmio>(
+    mailbox: &mut M,
+    mp1_base: u32,
+    mp1_ip: (u8, u8, u8),
+    layout: MetricsLayout,
+) -> Option<SmuVersion> {
+    match layout {
+        MetricsLayout::YellowCarp => {
+            let driver_if = crate::amdgpu_smu::send_message_get(
+                mailbox,
+                mp1_base,
+                crate::amdgpu_smu_v13::V13_MSG_GET_DRIVER_IF,
+                0,
+            )
+            .ok()?;
+            (driver_if == layouts::YELLOW_CARP_DRIVER_IF_VERSION).then_some(SmuVersion::V13)
+        }
+        _ => detect_version(mailbox, mp1_base, mp1_ip),
+    }
+}
+
+/// Attach an owner whose messages go through the native coordinator. Its
+/// buffer is published to PMFW by the first read (and again for a rebuilt
+/// coordinator), the same address `smu_hw_init` hands PMFW once per lifetime.
+fn attach_coordinated(layout: MetricsLayout) {
+    use core::fmt::Write as _;
+    let owner = match ApuTelemetryOwner::coherent_for_coordinator(layout) {
+        Ok(owner) => owner,
+        Err(error) => {
+            let _ = writeln!(
+                narf_console::Writer,
+                "amdgpu: APU telemetry not attached: DMA buffer allocation failed ({error:?})"
+            );
+            return;
+        }
     };
-    *slot = Some(Retained { owner, mailbox });
+    // Published to PMFW by a later read and never unpublished: retained.
+    let owner = Box::leak(Box::new(owner));
+    // Set before the hwmon node exists, so no reader takes the register
+    // route for this owner.
+    COORDINATED.store(true, Ordering::Release);
+    if !retain(owner, Route::Coordinator) {
+        return;
+    }
+    let _ = writeln!(
+        narf_console::Writer,
+        "amdgpu: APU telemetry attached ({layout:?} through the graphics coordinator)"
+    );
+}
+
+/// Retain the owner and publish the hwmon nodes. `false` if the slot was
+/// unexpectedly taken.
+fn retain(owner: &'static mut ApuTelemetryOwner<DmaBuffer>, route: Route) -> bool {
+    let Some(mut slot) = TELEMETRY.try_lock() else {
+        return false;
+    };
+    *slot = Some(Retained { owner, route });
     drop(slot);
     if let Some(index) = crate::amdgpu_hwmon::publish(attributes(), |name| {
         narf_filesystem::wait_sync(show(&mut Owner, name))
     }) {
         DEVICE_NODE.class_node(index, publish_device);
     }
-    let _ = writeln!(
-        narf_console::Writer,
-        "amdgpu: APU telemetry attached (SMU {version:?}, sensors on demand)"
-    );
+    true
 }
 
 #[cfg(feature = "kernel-test")]

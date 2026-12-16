@@ -5911,9 +5911,10 @@ fabric constraints remain with the display owner. Runtime commands run from
 PMFW rejection restores the previous state as in Linux, while timeout,
 revocation, device loss or cancellation leave the owner unusable.
 
-APU machines (Renoir SMU 12.0, Phoenix SMU 13.0.4) have their own
-telemetry owner, `amdgpu_smu_apu_telemetry::ApuTelemetryOwner`, because
-the discrete owners' VRAM transfer buffer does not exist there: the
+APU machines (Renoir SMU 12.0, Rembrandt 13.0.1/3, Raphael 13.0.5,
+Phoenix 13.0.4/13.0.11, Strix Point 14.0.0) have their own telemetry
+owner, `amdgpu_smu_apu_telemetry::ApuTelemetryOwner`, because the
+discrete owners' VRAM transfer buffer does not exist there: the
 owner holds a DMA-coherent page-sized buffer and publishes its device
 address with `SetDriverDramAddrHigh` then `SetDriverDramAddrLow`
 (Linux `smu_v13_0_set_driver_table_location`). Nothing polls it: when a
@@ -5958,6 +5959,36 @@ unverified), and the Linux APU set has no power caps, so `power1_cap`
 is not applicable rather than blocked. The owner does not itself register the
 `gpu_temp_mc` provider: `amdgpu_smu_temp::gpu_temp_mc` consults its
 snapshot after the discrete owners'.
+
+The owner decodes a `MetricsLayout` chosen from the discovered MP1 IP
+(`MetricsLayout::for_mp1`, the `*_set_ppt_funcs` split): `V12` (Renoir),
+`V13_0_4` (Phoenix/HawkPoint, 13.0.4 and 13.0.11), `YellowCarp`
+(Rembrandt, 13.0.1/13.0.3, `smu13_driver_if_yellow_carp.h`, 116 bytes —
+the 13.0.4 table cut before its `Average*` fields, so it is not decoded
+as 13.0.4), `V13_0_5` (Raphael, 36 bytes) and `V14_0_0` (Strix Point,
+272 bytes; `GfxActivity` is centi-percent up to PMFW 0x5d4600 and whole
+percent after, DCLK and both voltages read 0 as in
+`smu_v14_0_0_get_smu_metrics_data`). The three new layouts decode to
+`ApuMetrics::Table(MetricsLayout, ApuTable)`; offsets come from
+`offsetof` on the Linux headers and are pinned by tests. Two routes
+carry the messages. The register route (`Route::Registers`, the generic
+C2PMSG_66/82/90 mailbox) serves Renoir, Rembrandt (`GetDriverIfVersion`
+must answer `SMU13_YELLOW_CARP_DRIVER_IF_VERSION` = 4; the table ids are
+13.0.4's) and Phoenix without native graphics. Where a native coordinator
+owns the PMFW mailbox — Raphael, Strix Point, native Phoenix — the owner
+is attached with `ApuTelemetryOwner::for_coordinator` and every read
+locks the graphics owner, then `TELEMETRY`, and sends through that
+coordinator's SMU (`Graphics::apu_table_mailbox` →
+`amdgpu_smu_apu_telemetry::Coordinator`, implementing
+`amdgpu_smu_apu_telemetry::TableMailbox`): `SetDriverDramAddrHigh/Low`
+once per PMFW lifetime (`Smu::driver_table`, so a rebuilt coordinator is
+published again), then `TransferTableSmu2Dram(7)`. No coordinator, or one
+not started, reads as `ApuError::Unavailable` (not terminal). Rembrandt's
+coordinator is not wired into the platform, so its mailbox stays free for
+the register route. `mp1_mailbox_base` uses MP1 window 0 for 13.0.11 and
+14.0.0 as Linux's generic `smu_v13_0_init_msg_ctl` and
+`smu_v14_0_0_init_msg_ctl` do; only 13.0.4 is on window 1. Model-tested
+only: no APU hardware ran any of these routes.
 
 Deep sleep has no separate admission: hw_init starts every DS bit the board
 selects. `smu_v14_0_deep_sleep_control` remains as the workload profile's

@@ -246,3 +246,66 @@ kernel_test_in!(
     "drivers/gpu/amdgpu/apu_platform",
     apu_dispatch_has_hwmon_but_no_pp_dpm_controls
 );
+
+/// Where table messages go: the native coordinator owns the mailbox on
+/// Raphael (13.0.5), Strix Point (14.0.0) and native Phoenix, so telemetry
+/// never drives it from the side; Renoir, Rembrandt and Phoenix without
+/// native graphics use the register mailbox.
+fn apu_telemetry_route_follows_the_mailbox_owner() -> TestResult {
+    use super::MetricsLayout as L;
+    for (layout, native, expected) in [
+        (L::V12, false, false),
+        (L::YellowCarp, false, false),
+        (L::V13_0_4, false, false),
+        (L::V13_0_4, true, true),
+        (L::V13_0_5, false, true),
+        (L::V14_0_0, false, true),
+    ] {
+        if super::coordinated(layout, native) != expected {
+            return TestResult::Fail("telemetry route");
+        }
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "drivers/gpu/amdgpu/apu_platform",
+    apu_telemetry_route_follows_the_mailbox_owner
+);
+
+/// Rembrandt's register route: `GetDriverIfVersion` (0x03) must answer
+/// `SMU13_YELLOW_CARP_DRIVER_IF_VERSION` (4); the 13.0.4 table ids carry the
+/// messages. Phoenix's 0x07 on a yellow-carp MP1 is refused.
+fn apu_detect_rembrandt_yellow_carp() -> TestResult {
+    let mut smu = MockSmu::new();
+    stage_driver_if(&mut smu, MP1_BASE, 4);
+    if super::detect(
+        &mut smu,
+        MP1_BASE,
+        (13, 0, 1),
+        super::MetricsLayout::YellowCarp,
+    ) != Some(SmuVersion::V13)
+    {
+        return TestResult::Fail("yellow carp driver-IF 4 refused");
+    }
+    let msg = MP1_BASE + MP1_C2PMSG_MSG_REL;
+    if smu.writes.last() != Some(&(msg, 0x03)) {
+        return TestResult::Fail("detect must send GetDriverIfVersion (0x03)");
+    }
+    let mut smu = MockSmu::new();
+    stage_driver_if(&mut smu, MP1_BASE, 0x07);
+    if super::detect(
+        &mut smu,
+        MP1_BASE,
+        (13, 0, 3),
+        super::MetricsLayout::YellowCarp,
+    )
+    .is_some()
+    {
+        return TestResult::Fail("a 13.0.4 interface accepted for yellow carp");
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "drivers/gpu/amdgpu/apu_platform",
+    apu_detect_rembrandt_yellow_carp
+);
