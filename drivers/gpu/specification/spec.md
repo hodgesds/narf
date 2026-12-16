@@ -5297,6 +5297,20 @@ wiring; #2459 RDNA3 identity + owner skeleton), which also supplies the
 board limits (`Limits::from_board` from the VBIOS powerplay table — no
 `amdgpu_power_navi31` preparation exists yet) and the metrics reads.
 
+**SMU 13.0.0 boot allowed mask.** `amdgpu_smu_navi31` sends Linux's
+`init_allowed_features` mask (`Variant::linux_allowed`: every bit on 13.0.0
+and 13.0.10, GFXOFF only from PMFW 0x004e3a00; 13.0.7's explicit list on
+Navi33; ATHUB_MMHUB_PG only when the die's soc21 `pg_flags` under
+`amdgpu.pg_mask` have ATHUB and MMHUB, which Navi32's do not) less
+`WITHHELD`, on the board's FeaturesToRun. `WITHHELD` is the bits whose Linux
+cooperation does not exist in NARF: DS_FCLK, DS_DCFCLK, DS_UCLK and DF_CSTATE
+(DCN 3.2's `dcn32_notify_wm_ranges`, hubbub32 watermark sets A-D from
+`dcn32_calculate_wm_and_dlg`, and `dcn32_update_clocks`' deep-sleep DCFCLK;
+the GOP's pipes keep scanning out on the GOP's watermarks), DPM_LINK and
+DS_LCLK (`smu_v13_0_update_pcie_parameters`), MM_DPM and DS_VCN (no VCN
+owner), and GFXOFF (no Allow/DisallowGfxOff reference count). Under SCPM the
+mask messages are skipped, as before.
+
 **GC11 late init.** After every stage, `ColdBoot::run` runs
 `amdgpu_device_ip_late_init`'s `set_cg_state(GATE)`: the shared GC11
 clock-gating owner under GC 11.0.0's flags and `amdgpu.cg_mask`. A failure is

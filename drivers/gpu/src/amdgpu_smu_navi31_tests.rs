@@ -99,6 +99,32 @@ impl Pmfw {
         self.regs[reg as usize] = value;
     }
 }
+/// The fake board's FeaturesToRun (smu13_driver_if_v13_0_0.h bits).
+const BOARD_FEATURES: u64 = (1 << 0) // FW_DATA_READ
+    | (1 << 1)                       // DPM_GFXCLK
+    | (1 << 3)                       // DPM_UCLK
+    | (1 << 4)                       // DPM_FCLK
+    | (1 << 5)                       // DPM_SOCCLK
+    | (1 << 7)                       // DPM_LINK
+    | (1 << 8)                       // DPM_DCN
+    | (1 << 11)                      // DS_GFXCLK
+    | (1 << 13)                      // DS_FCLK
+    | (1 << 15)                      // DS_DCFCLK
+    | (1 << 16)                      // DS_UCLK
+    | (1 << 17)                      // GFX_ULV
+    | (1 << 18)                      // FW_DSTATE
+    | (1 << 19)                      // GFXOFF
+    | (1 << 20)                      // BACO
+    | (1 << 21)                      // MM_DPM
+    | (1 << 24)                      // THROTTLERS
+    | (1 << 26)                      // GTHR
+    | (1 << 27)                      // ACDC
+    | (1 << 28)                      // VR0HOT
+    | (1 << 29)                      // FW_CTF
+    | (1 << 30)                      // FAN_CONTROL
+    | (1u64 << 41)                   // DF_CSTATE
+    | (1u64 << 47)                   // MEM_TEMP_READ
+    | (1u64 << 48); // ATHUB_MMHUB_PG
 /// Combo PPTable at the packed Linux offsets
 /// (smu_v13_0_0_pptable.h + smu13_driver_if_v13_0_0.h).
 fn board_table() -> Vec<u8> {
@@ -117,28 +143,12 @@ fn board_table() -> Vec<u8> {
     // min[64] u32; entry 4 is 211 + 44 + 256 + 16 = 527. -10 percent below the limit (unsigned on 13.0.0).
     b[527..531].copy_from_slice(&10u32.to_le_bytes());
     // SkuTable.Version at 832, FeaturesToRun[2] at 836/840: every
-    // feature the board supports, including ones boot must not
-    // allow (DS_GFXCLK 11, GFXOFF 19, BACO 20, DF_CSTATE 32).
+    // feature the board supports, including the ones boot withholds
+    // (DPM_LINK 7, DS_FCLK 13, DS_DCFCLK 15, DS_UCLK 16, GFXOFF 19,
+    // MM_DPM 21, DF_CSTATE 41).
     b[832..836].copy_from_slice(&1u32.to_le_bytes());
-    let features: u64 = (1 << 0)    // FW_DATA_READ
-        | (1 << 1)                   // DPM_GFXCLK
-        | (1 << 3)                   // DPM_UCLK
-        | (1 << 4)                   // DPM_FCLK
-        | (1 << 5)                   // DPM_SOCCLK
-        | (1 << 8)                   // DPM_DCN
-        | (1 << 11)                  // DS_GFXCLK
-        | (1 << 19)                  // GFXOFF
-        | (1 << 20)                  // BACO
-        | (1u64 << 32)               // DF_CSTATE
-        | (1 << 24)                  // THROTTLERS
-        | (1 << 26)                  // GTHR
-        | (1 << 27)                  // ACDC
-        | (1 << 28)                  // VR0HOT
-        | (1 << 29)                  // FW_CTF
-        | (1 << 30)                  // FAN_CONTROL
-        | (1u64 << 47); // MEM_TEMP_READ
-    b[836..840].copy_from_slice(&(features as u32).to_le_bytes());
-    b[840..844].copy_from_slice(&((features >> 32) as u32).to_le_bytes());
+    b[836..840].copy_from_slice(&(BOARD_FEATURES as u32).to_le_bytes());
+    b[840..844].copy_from_slice(&((BOARD_FEATURES >> 32) as u32).to_le_bytes());
     // SocketPowerLimitAc[PPT0] at 848: 304 W.
     b[848..850].copy_from_slice(&304u16.to_le_bytes());
     // TempLimit[NUM_TEMP] at 882: edge/hotspot/mem 100/110/108.
@@ -334,6 +344,7 @@ fn engine(variant: Variant) -> Engine<Pmfw> {
         thermal_controller: 0,
         limits: None,
         power: None,
+        pg_flags: variant.soc21_pg_flags(),
         dpm: Vec::new(),
         protection: 0,
         gfx_level: GfxLevel::Auto,
@@ -370,19 +381,26 @@ async fn navi31_smu_boot_sequence_async() -> TestResult {
     // smu_v13_0_0_set_default_dpm_table (soc, gfx, uclk, fclk, dcef: MM_DPM
     // does not run), AUTO soft ranges for GFX/SOC/UCLK (soft-max 0xffff,
     // min 0).
+    // Linux's every bit, less the withheld ones, on the board's
+    // FeaturesToRun.
     let allowed: u64 = (1 << 0)
         | (1 << 1)
         | (1 << 3)
         | (1 << 4)
         | (1 << 5)
         | (1 << 8)
+        | (1 << 11)
+        | (1 << 17)
+        | (1 << 18)
+        | (1 << 20)
         | (1 << 24)
         | (1 << 26)
         | (1 << 27)
         | (1 << 28)
         | (1 << 29)
         | (1 << 30)
-        | (1u64 << 47);
+        | (1u64 << 47)
+        | (1u64 << 48);
     let mut expected: Vec<(u32, u32)> = alloc::vec![
         (0x03, 0),
         (0x02, 0),
@@ -410,7 +428,10 @@ async fn navi31_smu_boot_sequence_async() -> TestResult {
         (0x19, 2 << 16),
     ]);
     check!(e.io.commands == expected, "boot command stream");
-    check!(power.allowed == allowed, "restricted allowed mask");
+    check!(
+        power.allowed == allowed,
+        "Linux allowed mask less the withheld bits"
+    );
     check!(power.enabled == allowed, "enabled mask");
     check!(
         power.gfx_min_mhz == 500 && power.gfx_max_mhz == 2500,
@@ -781,6 +802,70 @@ async fn navi31_smu_scpm_skips_allowed_mask_async() -> TestResult {
     check!(
         !e.io.commands.iter().any(|(m, _)| *m == 0x04 || *m == 0x05),
         "allowed mask skipped"
+    );
+    TestResult::Pass
+}
+
+fn navi31_smu_allowed_mask_follows_linux() -> TestResult {
+    run(navi31_smu_allowed_mask_follows_linux_async())
+}
+kernel_test_in!(
+    "drivers/gpu/navi31-smu",
+    navi31_smu_allowed_mask_follows_linux
+);
+/// `init_allowed_features` per variant, and the boot mask NARF sends: Linux's
+/// mask on the board's FeaturesToRun, less exactly the withheld bits.
+async fn navi31_smu_allowed_mask_follows_linux_async() -> TestResult {
+    use crate::amdgpu_gc11_gating::{pg, NAVI31_PG};
+    let (old, new) = (GFXOFF_MIN_PMFW - 1, GFXOFF_MIN_PMFW);
+    // 13.0.0: every bit; GFXOFF from PMFW 0x004e3a00; hub PG with both flags.
+    check!(
+        Variant::Navi31.linux_allowed(new, NAVI31_PG) == u64::MAX,
+        "13.0.0 allows every bit"
+    );
+    check!(
+        Variant::Navi31.linux_allowed(old, NAVI31_PG) == !FEATURE_GFXOFF,
+        "13.0.0 GFXOFF PMFW floor"
+    );
+    check!(
+        Variant::Navi31.linux_allowed(new, NAVI31_PG & !pg::MMHUB) == !FEATURE_ATHUB_MMHUB_PG,
+        "hub PG needs ATHUB and MMHUB"
+    );
+    // Navi32 (GC 11.0.3) has no hub PG flags; Navi33 has 13.0.7's list.
+    check!(
+        Variant::Navi32.linux_allowed(new, Variant::Navi32.soc21_pg_flags())
+            == !FEATURE_ATHUB_MMHUB_PG,
+        "navi32 hub PG"
+    );
+    check!(
+        Variant::Navi33.linux_allowed(old, Variant::Navi33.soc21_pg_flags())
+            == LINUX_13_0_7 | FEATURE_ATHUB_MMHUB_PG,
+        "13.0.7 list"
+    );
+    // Boot sends the board's bits Linux allows, less the withheld ones.
+    let mut e = engine(Variant::Navi31);
+    let Ok(power) = boot(&mut e).await else {
+        return TestResult::Fail("boot");
+    };
+    let linux = Variant::Navi31.linux_allowed(0x0048_0001, NAVI31_PG);
+    check!(
+        power.allowed == BOARD_FEATURES & linux & !WITHHELD,
+        "boot mask is Linux's less the withheld bits"
+    );
+    check!(
+        power.allowed & WITHHELD == 0 && BOARD_FEATURES & WITHHELD != 0,
+        "withheld bits on the board are not sent"
+    );
+    // amdgpu.pg_mask without ATHUB clears ATHUB_MMHUB_PG, as Linux's
+    // masked pg_flags do.
+    let mut e = engine(Variant::Navi31);
+    e.pg_flags = NAVI31_PG & !pg::ATHUB;
+    let Ok(power) = boot(&mut e).await else {
+        return TestResult::Fail("boot without ATHUB PG");
+    };
+    check!(
+        power.allowed & FEATURE_ATHUB_MMHUB_PG == 0,
+        "pg_mask hub PG"
     );
     TestResult::Pass
 }

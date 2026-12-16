@@ -28,10 +28,12 @@
 //! Navi32/33 are fixture-validated through the same engine and
 //! activate when their boot path lands.
 //!
-//! Boot policy is the restricted mask the other discrete owners use:
-//! GFX/UCLK/FCLK/SOCCLK/DCN DPM plus the autonomous protections the
-//! board supports. Deep sleep, GFXOFF, BACO, DF C-state and hub power
-//! gating stay off until their owners exist. The combo PPTable is
+//! Boot policy is Linux's allowed mask (`smu_v13_0_0_init_allowed_features`
+//! every bit; `smu_v13_0_7_init_allowed_features`' list on Navi33) minus
+//! [`WITHHELD`]: the bits Linux pairs with driver cooperation NARF does not
+//! have yet (DCN 3.2 watermarks and deep-sleep DCFCLK, PCIe link parameters,
+//! a VCN owner, a GFXOFF reference count). PMFW keeps the intersection with
+//! the board's FeaturesToRun. The combo PPTable is
 //! read from PMFW (Linux `smu_v13_0_0_get_pptable_from_pmfw`) and
 //! validated, but not re-uploaded: Linux's re-upload carries the
 //! VBIOS `smc_dpm_info` BoardTable appended over PMFW's copy, and
@@ -40,7 +42,7 @@
 //! PPTable transfer and the allowed-mask messages are skipped, as in
 //! Linux `smu_smc_hw_setup`.
 use crate::amdgpu_smu_navi31_telemetry::{
-    self as telemetry, COMBO_BYTES, COMBO_TABLE, METRICS_BYTES, METRICS_TABLE, PROTECTION,
+    self as telemetry, COMBO_BYTES, COMBO_TABLE, METRICS_BYTES, METRICS_TABLE,
 };
 pub use crate::amdgpu_smu_navi31_telemetry::{Limits, Metrics};
 use crate::{
@@ -88,27 +90,109 @@ pub const DRIVER_INTERFACE: u32 = telemetry::DRIVER_IF_VERSION;
 /// Feature bits, smu13_driver_if_v13_0_0.h `FEATURE_*_BIT`.
 const FEATURE_FW_DATA_READ: u64 = 1 << 0;
 const FEATURE_DPM_GFXCLK: u64 = 1 << 1;
+const FEATURE_DPM_GFX_POWER_OPTIMIZER: u64 = 1 << 2;
 const FEATURE_DPM_UCLK: u64 = 1 << 3;
 const FEATURE_DPM_FCLK: u64 = 1 << 4;
 const FEATURE_DPM_SOCCLK: u64 = 1 << 5;
+const FEATURE_DPM_MP0CLK: u64 = 1 << 6;
+const FEATURE_DPM_LINK: u64 = 1 << 7;
 const FEATURE_DPM_DCN: u64 = 1 << 8;
+const FEATURE_VMEMP_SCALING: u64 = 1 << 9;
+const FEATURE_VDDIO_MEM_SCALING: u64 = 1 << 10;
+const FEATURE_DS_GFXCLK: u64 = 1 << 11;
+const FEATURE_DS_SOCCLK: u64 = 1 << 12;
+const FEATURE_DS_FCLK: u64 = 1 << 13;
+const FEATURE_DS_LCLK: u64 = 1 << 14;
+const FEATURE_DS_DCFCLK: u64 = 1 << 15;
+const FEATURE_DS_UCLK: u64 = 1 << 16;
+const FEATURE_GFX_ULV: u64 = 1 << 17;
+const FEATURE_FW_DSTATE: u64 = 1 << 18;
+const FEATURE_GFXOFF: u64 = 1 << 19;
+const FEATURE_BACO: u64 = 1 << 20;
+const FEATURE_SOC_MPCLK_DS: u64 = 1 << 22;
+const FEATURE_BACO_MPCLK_DS: u64 = 1 << 23;
+const FEATURE_THROTTLERS: u64 = 1 << 24;
+const FEATURE_VR0HOT: u64 = 1 << 28;
+const FEATURE_FW_CTF: u64 = 1 << 29;
+const FEATURE_FAN_CONTROL: u64 = 1 << 30;
+const FEATURE_GFXCLK_SPREAD_SPECTRUM: u64 = 1 << 34;
+const FEATURE_GFX_IMU: u64 = 1 << 37;
+const FEATURE_GFX_PCC_DFLL: u64 = 1 << 39;
+const FEATURE_SOC_CG: u64 = 1 << 40;
+const FEATURE_DF_CSTATE: u64 = 1 << 41;
+const FEATURE_DS_VCN: u64 = 1 << 45;
 const FEATURE_MEM_TEMP_READ: u64 = 1 << 47;
+const FEATURE_ATHUB_MMHUB_PG: u64 = 1 << 48;
 /// Features boot must end with running: GFX DPM and the throttlers
 /// (PPT maps to FEATURE_THROTTLERS, `smu_v13_0_0_feature_mask_map`).
-const REQUIRED: u64 = FEATURE_DPM_GFXCLK | (1 << 24);
-/// The restricted boot allowed mask, intersected with the board's
-/// FeaturesToRun: clock DPM the pp_dpm/hwmon surface reads, plus the
-/// autonomous protections. Everything else Linux allows (deep sleep,
-/// GFXOFF, BACO, DF C-state, hub PG, link/MP0 DPM) waits for its
-/// owner, as on Navi22/Navi48.
-const ALLOWED: u64 = FEATURE_FW_DATA_READ
+const REQUIRED: u64 = FEATURE_DPM_GFXCLK | FEATURE_THROTTLERS;
+/// `smu_v13_0_0_init_allowed_features` and
+/// `smu_v13_0_7_init_allowed_features` refuse GFXOFF on older PMFW
+/// (`smc_fw_version < 0x004e3a00`; 13.0.7 has no such check).
+// linux-lit: 0x004e3a00=smu_v13_0_0_init_allowed_features GFXOFF PMFW floor
+const GFXOFF_MIN_PMFW: u32 = 0x004e_3a00;
+/// The bits Linux allows at SMU hw_init that NARF withholds until the
+/// cooperation Linux pairs them with exists:
+/// - DS_FCLK, DS_DCFCLK, DS_UCLK and DF_CSTATE: fabric, DCFCLK and memory
+///   deep sleep under scanout. Linux's DC sends the watermark range table
+///   (`dcn32_notify_wm_ranges`), programs the hubbub watermark sets A-D for
+///   the active mode (`hubbub32_program_watermarks` from
+///   `dcn32_calculate_wm_and_dlg`) and floors the deep-sleep DCFCLK
+///   (`dcn32_update_clocks`). NARF has no DCN 3.2 owner: the GOP's pipes
+///   keep scanning out on the GOP's watermarks, and no range table maps
+///   them to clock states.
+/// - DPM_LINK and DS_LCLK: Linux bounds the PPTable's link levels by the
+///   platform's first (`smu_v13_0_update_pcie_parameters`,
+///   OverridePcieParameters); NARF has no SMU 13.0.0 implementation.
+/// - MM_DPM and DS_VCN: the VCN/JPEG clocks, whose owner (the Vcn stage)
+///   fails closed.
+/// - GFXOFF: Linux pairs it with the AllowGfxOff/DisallowGfxOff reference
+///   count (`amdgpu_gfx_off_ctrl`); GC 11.0.0 has none in NARF, and the GC11
+///   clock-gating owner needs GC powered.
+const WITHHELD: u64 = FEATURE_DS_FCLK
+    | FEATURE_DS_DCFCLK
+    | FEATURE_DS_UCLK
+    | FEATURE_DF_CSTATE
+    | FEATURE_DPM_LINK
+    | FEATURE_DS_LCLK
+    | FEATURE_MM_DPM
+    | FEATURE_DS_VCN
+    | FEATURE_GFXOFF;
+/// `smu_v13_0_7_init_allowed_features` (Navi33) under Linux's default
+/// `amdgpu_pp_feature_mask`: an explicit list, unlike 13.0.0's every bit.
+const LINUX_13_0_7: u64 = FEATURE_FW_DATA_READ
     | FEATURE_DPM_GFXCLK
+    | FEATURE_GFX_IMU
+    | FEATURE_DPM_GFX_POWER_OPTIMIZER
+    | FEATURE_GFXOFF
     | FEATURE_DPM_UCLK
     | FEATURE_DPM_FCLK
+    | FEATURE_VMEMP_SCALING
+    | FEATURE_VDDIO_MEM_SCALING
     | FEATURE_DPM_SOCCLK
-    | FEATURE_DPM_DCN
+    | FEATURE_DPM_LINK
+    | FEATURE_DS_GFXCLK
+    | FEATURE_GFX_ULV
+    | FEATURE_DS_LCLK
+    | FEATURE_DPM_MP0CLK
+    | FEATURE_MM_DPM
+    | FEATURE_DS_VCN
+    | FEATURE_DS_FCLK
+    | FEATURE_DF_CSTATE
+    | FEATURE_THROTTLERS
+    | FEATURE_VR0HOT
+    | FEATURE_FW_CTF
+    | FEATURE_FAN_CONTROL
+    | FEATURE_DS_SOCCLK
+    | FEATURE_GFXCLK_SPREAD_SPECTRUM
     | FEATURE_MEM_TEMP_READ
-    | PROTECTION;
+    | FEATURE_FW_DSTATE
+    | FEATURE_SOC_MPCLK_DS
+    | FEATURE_BACO_MPCLK_DS
+    | FEATURE_GFX_PCC_DFLL
+    | FEATURE_SOC_CG
+    | FEATURE_BACO
+    | FEATURE_DPM_DCN;
 /// `FEATURE_MM_DPM_BIT`: VCLK and DCLK DPM (`smu_v13_0_0_feature_mask_map`
 /// maps both SMU_FEATURE_DPM_VCLK_BIT and _DCLK_BIT to it).
 const FEATURE_MM_DPM: u64 = 1 << 21;
@@ -240,6 +324,40 @@ impl Variant {
             Self::Navi31 | Self::Navi32 => telemetry::DRIVER_IF_VERSION,
             Self::Navi33 => telemetry::DRIVER_IF_VERSION_13_0_7,
         }
+    }
+    /// `soc21_common_early_init`'s `pg_flags` for this die's GC version
+    /// (Navi31 11.0.0, Navi32 11.0.3, Navi33 11.0.2), before `amdgpu.pg_mask`.
+    pub const fn soc21_pg_flags(self) -> u32 {
+        use crate::amdgpu_gc11_gating::pg;
+        match self {
+            Self::Navi31 => crate::amdgpu_gc11_gating::NAVI31_PG,
+            Self::Navi32 => pg::VCN | pg::VCN_DPG | pg::JPEG,
+            Self::Navi33 => pg::VCN | pg::VCN_DPG | pg::JPEG | pg::ATHUB | pg::MMHUB,
+        }
+    }
+    /// The allowed mask Linux's `init_allowed_features` builds under the
+    /// default `amdgpu_pp_feature_mask`: every bit on 13.0.0/13.0.10, the
+    /// 13.0.7 list on Navi33; GFXOFF only from PMFW 0x004e3a00 on 13.0.0;
+    /// ATHUB_MMHUB_PG only with both hub PG flags in `pg_flags`.
+    pub const fn linux_allowed(self, firmware: u32, pg_flags: u32) -> u64 {
+        use crate::amdgpu_gc11_gating::pg;
+        let mut mask = match self {
+            Self::Navi31 | Self::Navi32 => {
+                if firmware < GFXOFF_MIN_PMFW {
+                    !FEATURE_GFXOFF
+                } else {
+                    u64::MAX
+                }
+            }
+            Self::Navi33 => LINUX_13_0_7,
+        };
+        let hubs = pg::ATHUB | pg::MMHUB;
+        if pg_flags & hubs == hubs {
+            mask |= FEATURE_ATHUB_MMHUB_PG;
+        } else {
+            mask &= !FEATURE_ATHUB_MMHUB_PG;
+        }
+        mask
     }
 }
 struct Op<F>(F);
@@ -418,7 +536,7 @@ fn board_info(combo: &[u8]) -> Result<(u64, u32, u8), Error> {
     let features = u64::from(u32_at(combo, 836)) | (u64::from(u32_at(combo, 840)) << 32);
     if features & REQUIRED != REQUIRED {
         return Err(Error::Features {
-            allowed: ALLOWED,
+            allowed: !WITHHELD,
             enabled: features,
         });
     }
@@ -440,6 +558,8 @@ struct Engine<I: Io> {
     thermal_controller: u8,
     limits: Option<Limits>,
     power: Option<PowerStatus>,
+    /// `adev->pg_flags`: this die's soc21 flags under `amdgpu.pg_mask`.
+    pg_flags: u32,
     /// `smu_13_0_dpm_context.dpm_tables`, built once at boot power
     /// configuration (`smu_v13_0_0_set_default_dpm_table`) for each clock
     /// whose DPM runs; every `pp_dpm_*` read and pin uses these.
@@ -614,7 +734,9 @@ impl<I: Io> Engine<I> {
         self.state = State::ConfiguringPower;
         let result = async {
             let scpm = self.access(|io| io.check_scpm())??;
-            let allowed = self.features & ALLOWED;
+            let firmware = self.versions.ok_or(Error::Invalid)?.firmware;
+            let allowed =
+                self.features & self.variant.linux_allowed(firmware, self.pg_flags) & !WITHHELD;
             self.command(RUN_DC_BTC, 0).await?;
             // With SCPM the allowed-mask messages are "not needed and
             // permitted" (smu_smc_hw_setup); the enabled set is still
@@ -1062,6 +1184,9 @@ impl Smu {
                 thermal_controller: 0,
                 limits: None,
                 power: None,
+                pg_flags: variant.soc21_pg_flags()
+                    & crate::amdgpu_rdna2::options::BootOptions::parse(narf_boot::args().raw())
+                        .pg_mask,
                 dpm: Vec::new(),
                 protection: 0,
                 gfx_level: GfxLevel::Auto,
