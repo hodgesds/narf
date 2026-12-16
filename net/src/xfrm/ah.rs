@@ -1,12 +1,14 @@
 // SPDX-License-Identifier: GPL-2.0-only
 // SPDX-FileCopyrightText: NARF contributors
+// Copyright (C) 2002 USAGI/WIDE Project
 // Linux sources for portions of this file:
 // - net/ipv4/ah4.c (GPL-2.0-only)
 //   Derived work from Linux: https://github.com/torvalds/linux/blob/v7.3-rc4/net/ipv4/ah4.c
 //   Original authors: none named in the Linux source file header at v7.3-rc4 — see history: https://github.com/torvalds/linux/commits/v7.3-rc4/net/ipv4/ah4.c
 // - net/ipv6/ah6.c (GPL-2.0-or-later)
 //   Derived work from Linux: https://github.com/torvalds/linux/blob/v7.3-rc4/net/ipv6/ah6.c
-//   Original authors: USAGI/WIDE Project, Kunihiro Ishiguro
+//   Original authors: USAGI/WIDE Project (Mitsuru KANDA, Kazunori
+//   MIYAZAWA), Kunihiro Ishiguro
 // Modified for NARF. Attribution updated 2026-12-15.
 // License texts are in the repository LICENSES directory.
 
