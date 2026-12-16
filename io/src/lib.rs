@@ -774,7 +774,25 @@ fn cache_invalidate(start: usize, end: usize) {
     }
 }
 
+/// The unscoped coherent allocators below hand the device a physical
+/// address: they take no device, so there is no IOMMU domain to map
+/// into. In [`iommu::IommuMode::PerDomain`] that address is not a
+/// translation the device may use — for an attached device it faults,
+/// and for a device nobody attached (whose DTE/context entry still
+/// passes through) it silently keeps untranslated access to all of
+/// RAM. Refuse, exactly as [`alloc_coherent_for`] refuses a device
+/// without a domain; drivers route through a [`DmaDevice`] from
+/// `bus::dma::configure` instead. Identity/disabled modes are
+/// unchanged: there the physical address is the DMA address.
+fn refuse_unscoped_dma() -> Result<(), IoError> {
+    if iommu::mode() == iommu::IommuMode::PerDomain {
+        return Err(IoError::NotMapped);
+    }
+    Ok(())
+}
+
 pub fn alloc_coherent(len: usize, domain: DomainId) -> Result<DmaBuffer, IoError> {
+    refuse_unscoped_dma()?;
     alloc_with(len, domain, Coherency::Coherent, None, true)
 }
 
@@ -784,13 +802,16 @@ pub fn alloc_coherent(len: usize, domain: DomainId) -> Result<DmaBuffer, IoError
 /// A mask no free RAM satisfies is `Err(NoMemory)`, never a buffer above
 /// the mask. `dma_mask = u64::MAX` is exactly [`alloc_coherent`].
 ///
-/// NARF hands devices physical addresses (no IOMMU remap on this path),
-/// so the bus address is the physical address.
+/// This path hands devices physical addresses (no IOMMU remap), so
+/// the bus address is the physical address — and in
+/// [`iommu::IommuMode::PerDomain`] it refuses (`NotMapped`, see
+/// `refuse_unscoped_dma`); use [`alloc_coherent_for`] there.
 pub fn alloc_coherent_masked(
     len: usize,
     domain: DomainId,
     dma_mask: u64,
 ) -> Result<DmaBuffer, IoError> {
+    refuse_unscoped_dma()?;
     let mask = if dma_mask == u64::MAX {
         None
     } else {
@@ -822,6 +843,7 @@ pub fn alloc_coherent_masked_unzeroed(
     domain: DomainId,
     dma_mask: u64,
 ) -> Result<DmaBuffer, IoError> {
+    refuse_unscoped_dma()?;
     let mask = if dma_mask == u64::MAX {
         None
     } else {
