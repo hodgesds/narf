@@ -123,6 +123,14 @@ drop. Tests: `crypto/md5` (RFC 1321 A.5 suite, RFC 2202 cases 1-3 and 6),
 `crypto/rc4` (RFC 6229 40-bit key at offsets 0/16/240/256, the ARC4
 examples).
 
+`blake2::{blake2s, blake2b, Blake2s, Blake2b}` are BLAKE2s and BLAKE2b
+(RFC 7693) in the shape of Linux's `lib/crypto` BLAKE2 API: keyed (up to 32
+/ 64 bytes) or unkeyed, any digest length from 1 to 32 / 64 bytes, one-shot
+or streaming; keys and state are wiped on drop. The crypto API names are
+Linux's `blake2b-{160,256,384,512}` and, for BLAKE2s, `blake2s-{128,160,224,256}`.
+Tests: RFC 7693 Appendix A/B and the Appendix E self-test, keyed reference
+KATs.
+
 Post-quantum: algorithm choice left as an open question (§8).
 
 ### 3.2 RNG / DRBG
@@ -305,6 +313,10 @@ handles supply fresh kernel entropy for ordinary callers.
   complete from its interrupt; `*_sync` helpers poll to completion.
 - `hmac(<hash>)` is instantiated over the best registered hash on
   first lookup, then self-tested like any other registration.
+- A hash whose `AlgInfo::key_sizes` contains 0 takes an optional key
+  (Linux `CRYPTO_ALG_OPTIONAL_KEY`: `blake2b-*`, `blake2s-*`, `crc32`,
+  `crc32c`): without
+  `setkey` it digests unkeyed instead of failing with `NoKey`.
 - An implementation registered above the generic priority must also
   agree with the generic implementation of its algorithm on pseudorandom
   keys, IVs, AAD and lengths (`testmgr::fuzz`, Linux's
@@ -312,7 +324,15 @@ handles supply fresh kernel entropy for ordinary callers.
   on the block strides the SIMD loops branch on.
 - CPU implementations live in `crypto/src/arch/{x86_64,aarch64}` and are
   registered after the generic set, under Linux's driver names
-  (`gcm-aes-aesni`, `sha256-ce`, …). The plain library functions
+  (`gcm-aes-aesni`, `sha256-ce`, …). Where Linux v7.3 dispatches inside
+  `lib/crypto` behind one `*-lib` driver, x86 registers each
+  instruction-set variant under the name Linux used before
+  (`sha256-ni`, `sha512-avx2`, `blake2s-256-ssse3`, `chacha20-avx2`,
+  `crc32c-intel`, `crc32-pclmul`, `nhpoly1305-avx2`, `curve25519-x86`),
+  ranked within the CPU band, so each is tested and reachable by driver
+  name. The `*-generic` drivers call only portable code (never a
+  library function with a CPU fast path), so the fuzz compares two
+  independent implementations. The plain library functions
   (`gcm`, `aes_ctr`, `sha256`, …) dispatch to the same code, as Linux's
   `lib/crypto` arch dispatch does.
 - x86 vector code runs only inside `simd::section` (legacy SSE) or
