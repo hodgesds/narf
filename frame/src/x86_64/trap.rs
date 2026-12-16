@@ -2660,7 +2660,7 @@ fn dispatch_trap(frame: &mut TrapFrame) {
             core::arch::asm!("mov {v}, cr2", v = out(reg) cr2,
                 options(nostack, preserves_flags));
         }
-        let owner = u64::from(narf_scheduler::current_task_id().raw());
+        let owner = narf_scheduler::current_task_id().raw();
         if let Some((rip, rsp)) = narf_arch::x86_64::domain_fault::recover(
             owner,
             narf_arch::current_domain_byte(),

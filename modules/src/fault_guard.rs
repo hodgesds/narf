@@ -32,6 +32,7 @@ pub struct ContainedFault {
 }
 
 /// Image range `[lo, hi)` for `module`, or `(0, 0)` once released.
+#[cfg(target_arch = "x86_64")]
 fn image_range(module: &Module) -> (u64, u64) {
     match module.image.lock().as_ref() {
         Some(image) => (image.base, image.base + (image.pages as u64) * 4096),
