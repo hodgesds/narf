@@ -140,6 +140,21 @@ pub struct console::Pl011Node { pub base: u64, pub size: u64, pub clock_hz: Opti
 pub fn console::stdout_pl011_node(blob: &[u8]) -> Option<console::Pl011Node>;
 pub fn console::stdout_pl011(blob: &[u8]) -> Option<u64>;
 
+/// Which UART family the boot console resolved to.
+pub enum console::ConsoleKind { Pl011, Bcm2835Aux }
+pub struct console::ConsoleNode {
+    pub kind: console::ConsoleKind, pub base: u64,
+    pub size: u64, pub clock_hz: Option<u32>,
+}
+
+/// The boot console UART: the one `chosen.stdout-path` names when
+/// that is an enabled PL011 or BCM2835 mini-UART
+/// (`brcm,bcm2835-aux-uart`, `reg` window at least the binding's
+/// 0x40), else the first enabled PL011. An unnamed mini-UART is
+/// never picked, and its `clock_hz` is always `None` (aux clock
+/// rate unstated by the tree; firmware baud is preserved).
+pub fn console::stdout_console_node(blob: &[u8]) -> Option<console::ConsoleNode>;
+
 /// Every enabled `arm,pl011` in tree order, deduplicated by base,
 /// written into `out`; returns how many were written.
 pub fn console::pl011_nodes(blob: &[u8], out: &mut [console::Pl011Node]) -> usize;

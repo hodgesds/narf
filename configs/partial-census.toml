@@ -59,3 +59,6 @@ iwlwifi = "y"
 mt76 = "y"
 rtl = "y"
 rtw = "y"
+[drivers.bluetooth]
+btintel_pcie = "y"
+btusb = "y"
