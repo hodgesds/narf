@@ -141,16 +141,14 @@ use narf_input_driver::{
     hid_elan::{
         self as elan, ElanBus, ElanDeviceParams, ElanFinger, ElanHidIo, ElanQuirks, ElanReport,
     },
-    hid_rmi::{
-        self as rmi, clickpad_btn_left, AttnReport, DeviceQuirks, HidIo, HidRmiTransport,
-        PhysButtonMap,
-    },
+    hid_rmi::{self as rmi, AttnReport, DeviceQuirks, HidIo, HidRmiTransport, PhysButtonMap},
     rmi4_core::{
-        decode_f11_sensor, decode_f12_data1, decode_f12_sensor, decode_f30_buttons, find_function,
-        flip_y_axis, read_f01_product_info, scan_pdt, F01ProductInfo, F11SensorInfo, F12SensorInfo,
-        F30Query, Rmi4Transport, TransportError, F01_DEVICE_CONTROL, F11_2D_TOUCHPAD,
-        F12_2D_TOUCHPAD_NEXT, F12_OBJECT_SIZE, F30_GPIO_LED, RMI4_FALLBACK_F11_MAX,
-        RMI4_FALLBACK_F12_MAX, RMI4_FALLBACK_MAX_COUNT,
+        decode_f11_sensor, decode_f12_data1, decode_f12_sensor, decode_f30_buttons,
+        f30_build_key_map, f30_control_offsets, find_function, flip_y_axis, read_f01_product_info,
+        scan_pdt, F01ProductInfo, F11SensorInfo, F12SensorInfo, F30ButtonMap, F30Query,
+        Rmi4Transport, TransportError, F01_DEVICE_CONTROL, F11_2D_TOUCHPAD, F12_2D_TOUCHPAD_NEXT,
+        F12_OBJECT_SIZE, F30_GPIO_LED, RMI4_FALLBACK_F11_MAX, RMI4_FALLBACK_F12_MAX,
+        RMI4_FALLBACK_MAX_COUNT,
     },
 };
 use narf_lib::sync::IrqSafeSpinLock;
@@ -786,6 +784,16 @@ pub struct RmiProbe {
     /// `rmi_driver.c:1221`).
     pub pdt_properties: u8,
     pub f30_gpio_count: u8,
+    /// Per-GPIO F$30 key map (Linux `rmi_f30_map_gpios`,
+    /// tracker #3723): valid button lines in BTN_LEFT /
+    /// BTN_RIGHT / BTN_MIDDLE / … order. Empty when F$30 is
+    /// absent/disabled or the ctrl2/ctrl3 read failed — the
+    /// pump then emits no F$30 buttons rather than guessing
+    /// from the raw bitmap (the old bit-0 `clickpad_btn_left`
+    /// collapse, wrong for multi-button parts and for parts
+    /// whose bit 0 is not a button). Mirrors
+    /// `rmi4_core::Rmi4DeviceProbe::f30_buttons`.
+    pub f30_buttons: F30ButtonMap,
     /// Linux `gpio_data.disable` (issue #2781): set for a
     /// `HAS_PHYS_BUTTONS` device (`hid-rmi.c:760`). F$30 is then
     /// not probed (`f30_gpio_count` 0) and its data register is
@@ -858,11 +866,24 @@ impl RmiProbe {
         } else {
             0
         };
+        let mut f30_buttons = F30ButtonMap::default();
         if let Some(f30e) = f30.as_ref().filter(|_| !f30_gpio_disabled) {
             let mut qbuf = [0u8; 2];
             if transport.read_block(f30e.query_addr(), &mut qbuf).is_ok() {
                 if let Ok(q) = F30Query::decode(&qbuf) {
                     f30_gpio_count = q.gpio_led_count;
+                    if q.has_gpio() && q.register_count() > 0 {
+                        let (off2, off3) = f30_control_offsets(&q);
+                        let reg_count = q.register_count();
+                        let mut ctrl2 = alloc::vec![0u8; reg_count];
+                        let mut ctrl3 = alloc::vec![0u8; reg_count];
+                        let ctrl_base = f30e.control_base as u16;
+                        if transport.read_block(ctrl_base + off2, &mut ctrl2).is_ok()
+                            && transport.read_block(ctrl_base + off3, &mut ctrl3).is_ok()
+                        {
+                            f30_buttons = f30_build_key_map(&q, &ctrl2, &ctrl3);
+                        }
+                    }
                 }
             }
         }
@@ -903,6 +924,7 @@ impl RmiProbe {
             bootloader_mode: scan.bootloader_mode,
             pdt_properties: scan.pdt_properties,
             f30_gpio_count,
+            f30_buttons,
             f30_gpio_disabled,
             f12_sensor,
             f11_sensor,
@@ -964,11 +986,12 @@ impl RmiProbe {
 }
 
 /// Read the F$30 button bitmap when its interrupt source fired.
-/// Returns `Some(btn_left)` on a clean read, `None` when F$30 is
-/// absent, silent, or the register read fails (the caller keeps
-/// the previous button state). One bit per GPIO, active-low —
-/// `decode_f30_buttons` inverts to "true = pressed" and the
-/// clickpad collapses bit 0 into BTN_LEFT. Always `None` when
+/// Returns `Some((left, right, middle))` on a clean read, `None`
+/// when F$30 is absent, silent, or the register read fails (the
+/// caller keeps the previous button state). One bit per GPIO,
+/// active-low — `decode_f30_buttons` inverts to "true = pressed"
+/// and the probe's key map routes each valid line to its button
+/// (Linux `rmi_f30_attention`; tracker #3723). Always `None` when
 /// F$30 is disabled (`HAS_PHYS_BUTTONS`, issue #2781): the
 /// buttons then come from the HID layer, and reading F$30 here
 /// would add a second BTN_LEFT source.
@@ -976,7 +999,7 @@ fn read_rmi_buttons(
     transport: &mut dyn Rmi4Transport,
     probe: &RmiProbe,
     sources: u8,
-) -> Option<bool> {
+) -> Option<(bool, bool, bool)> {
     if probe.f30_gpio_disabled {
         return None;
     }
@@ -990,7 +1013,7 @@ fn read_rmi_buttons(
         return None;
     }
     match decode_f30_buttons(&buf, probe.f30_gpio_count) {
-        Ok(bitmap) => Some(clickpad_btn_left(bitmap)),
+        Ok(bitmap) => Some(probe.f30_buttons.buttons(bitmap)),
         Err(_) => None,
     }
 }
@@ -1113,9 +1136,23 @@ impl PumpState {
         y_range: (i32, i32),
         node: &DeviceNode,
     ) -> usize {
-        // Left-only sources (Elan, the F$30 clickpad collapse)
-        // leave right / middle as they were.
+        // Left-only sources (Elan) leave right / middle as
+        // they were.
         let buttons = btn_left.map(|left| (left, self.last_buttons.1, self.last_buttons.2));
+        self.emit_frame(contacts, buttons, x_range, y_range, node)
+    }
+
+    /// Emit one contact frame with a full (left, right, middle)
+    /// button state — the F$30 key-map path (tracker #3723).
+    /// `None` holds the previous button state.
+    pub fn emit_contacts_buttons(
+        &mut self,
+        contacts: &[PumpContact],
+        buttons: Option<(bool, bool, bool)>,
+        x_range: (i32, i32),
+        y_range: (i32, i32),
+        node: &DeviceNode,
+    ) -> usize {
         self.emit_frame(contacts, buttons, x_range, y_range, node)
     }
 
@@ -1347,7 +1384,7 @@ fn pump_rmi_report(
     binding
         .pump
         .lock()
-        .emit_contacts(&contacts, btn, ranges, ranges, &binding.evdev_node)
+        .emit_contacts_buttons(&contacts, btn, ranges, ranges, &binding.evdev_node)
 }
 
 // ── Elan USB pump ────────────────────────────────────────────────────
@@ -1678,10 +1715,14 @@ fn add_touchpad_tools(caps: &mut DeviceCaps, max_slots: usize) {
 
 /// Caps for an RMI4 touchpad: slot-protocol-B axes over the full
 /// sensor range, `ABS_MT_TOOL_TYPE` (`MT_TOOL_FINGER` per active
-/// slot), finger-count `BTN_TOOL_*` keys, clickpad button,
-/// `INPUT_PROP_POINTER | INPUT_PROP_BUTTONPAD` (the same property
-/// bits the I2C-HID PTP caps carry — libinput classifies BUTTONPAD
-/// devices as touchpads). `slots` is the probe's advertised object
+/// slot), finger-count `BTN_TOOL_*` keys, and the F$30 buttons
+/// the probe's key map mapped (`f30_buttons`, tracker #3723):
+/// BTN_LEFT / BTN_RIGHT / BTN_MIDDLE for the first three mapped
+/// lines and `INPUT_PROP_BUTTONPAD` exactly when one button was
+/// mapped (Linux `rmi_f30_map_gpios`, `rmi_f30.c:266-267` — the
+/// same rule `i2c_hid_touch::build_rmi_caps` applies; buttons
+/// past the third are mapped but not advertised until the pump
+/// emits them). `slots` is the probe's advertised object
 /// count ([`RmiProbe::sensor_slots`], issue #2787) — the caps must
 /// offer one slot per object the pump can track. `phys` covers a
 /// device that may carry HID-layer physical
@@ -1691,7 +1732,11 @@ fn add_touchpad_tools(caps: &mut DeviceCaps, max_slots: usize) {
 /// F$30 is disabled, and BUTTONPAD comes only from F$30 in Linux
 /// (`rmi_f30_map_gpios`), while the HID buttons are mapped by
 /// hid-input (`hid-rmi.c` `rmi_input_mapping`).
-fn rmi_caps_with(slots: usize, phys: Option<&PhysButtonMap>) -> DeviceCaps {
+fn rmi_caps_with(
+    slots: usize,
+    phys: Option<&PhysButtonMap>,
+    f30_buttons: &F30ButtonMap,
+) -> DeviceCaps {
     let mut caps = DeviceCaps::new();
     add_mt_axes(&mut caps, slots, axis(0, 0xFFFF), axis(0, 0xFFFF));
     add_touchpad_tools(&mut caps, slots);
@@ -1717,8 +1762,19 @@ fn rmi_caps_with(slots: usize, phys: Option<&PhysButtonMap>) -> DeviceCaps {
             }
         }
         None => {
-            caps.add_key(evkey::BTN_LEFT);
-            caps.add_prop(prop::BUTTONPAD);
+            let n_buttons = f30_buttons.button_count();
+            if n_buttons >= 1 {
+                caps.add_key(evkey::BTN_LEFT);
+            }
+            if n_buttons >= 2 {
+                caps.add_key(evkey::BTN_RIGHT);
+            }
+            if n_buttons >= 3 {
+                caps.add_key(evkey::BTN_MIDDLE);
+            }
+            if n_buttons == 1 {
+                caps.add_prop(prop::BUTTONPAD);
+            }
         }
     }
     caps
@@ -2050,7 +2106,11 @@ async fn probe_and_register(
             // disabled; the buttons are the descriptor's Mouse /
             // Pointer usages, reported on the same node.
             let phys_buttons = PhysButtonMap::for_quirks(quirks, parsed);
-            let mut caps = rmi_caps_with(probe.sensor_slots(), phys_buttons.as_ref());
+            let mut caps = rmi_caps_with(
+                probe.sensor_slots(),
+                phys_buttons.as_ref(),
+                &probe.f30_buttons,
+            );
             if let Some(id) = resolve_usb_identity(
                 xhci_dev,
                 slot_id,
@@ -2617,7 +2677,7 @@ pub(crate) mod tests {
         // Caps and pump sized to the advertised object count
         // (issue #2787), mirroring the production bind path.
         let pump_slots = probe.sensor_slots();
-        let caps = rmi_caps_with(pump_slots, phys_buttons.as_ref());
+        let caps = rmi_caps_with(pump_slots, phys_buttons.as_ref(), &probe.f30_buttons);
         let (evdev_id, evdev_node) = ROUTER.register_device(caps);
         Arc::new(RmiElanBinding {
             slot_id: 7,
@@ -4495,7 +4555,11 @@ pub(crate) mod tests {
         // A 2-slot RMI device declares FINGER + DOUBLETAP only
         // (Linux gates TRIPLETAP/QUADTAP/QUINTTAP on the slot
         // count); a 5-slot device declares all five.
-        let two = rmi_caps_with(2, None);
+        let clickpad = F30ButtonMap {
+            map: [evkey::BTN_LEFT, 0, 0, 0, 0, 0],
+            count: 1,
+        };
+        let two = rmi_caps_with(2, None, &clickpad);
         if !two.has(EventType::Key, btn::BTN_TOOL_FINGER)
             || !two.has(EventType::Key, btn::BTN_TOOL_DOUBLETAP)
             || two.has(EventType::Key, btn::BTN_TOOL_TRIPLETAP)
@@ -4505,7 +4569,7 @@ pub(crate) mod tests {
         if two.abs_info(abs::ABS_MT_TOOL_TYPE).map(|a| a.max) != Some(mt::MT_TOOL_MAX) {
             return TestResult::Fail("rmi caps must declare ABS_MT_TOOL_TYPE 0..=MT_TOOL_MAX");
         }
-        let five = rmi_caps_with(5, None);
+        let five = rmi_caps_with(5, None, &clickpad);
         for code in [
             btn::BTN_TOOL_TRIPLETAP,
             btn::BTN_TOOL_QUADTAP,
@@ -4520,6 +4584,50 @@ pub(crate) mod tests {
     kernel_test_in!(
         "drivers/usb/hid/rmi-elan",
         smoke_elan_rmi_caps_declare_tool_type_and_finger_count_keys
+    );
+
+    /// Tracker #3723: USB RMI caps follow the F$30 key map —
+    /// no mapped button advertises nothing (no invented
+    /// clickpad), one button is a BUTTONPAD clickpad, two /
+    /// three buttons advertise BTN_RIGHT / BTN_MIDDLE with no
+    /// BUTTONPAD (Linux `rmi_f30_map_gpios`).
+    fn smoke_usb_rmi_caps_follow_f30_key_map() -> TestResult {
+        use narf_input::evdev::EventType;
+        let map = |codes: &[u16]| {
+            let mut m = F30ButtonMap::default();
+            for (i, c) in codes.iter().enumerate() {
+                m.map[i] = *c;
+            }
+            m.count = codes.len() as u8;
+            m
+        };
+        let none = rmi_caps_with(5, None, &map(&[]));
+        if none.has(EventType::Key, evkey::BTN_LEFT) || none.has_prop(prop::BUTTONPAD) {
+            return TestResult::Fail("no F$30 button must advertise no button/BUTTONPAD");
+        }
+        let one = rmi_caps_with(5, None, &map(&[evkey::BTN_LEFT]));
+        if !one.has(EventType::Key, evkey::BTN_LEFT)
+            || one.has(EventType::Key, evkey::BTN_RIGHT)
+            || !one.has_prop(prop::BUTTONPAD)
+        {
+            return TestResult::Fail("one F$30 button must be BTN_LEFT + BUTTONPAD only");
+        }
+        let three = rmi_caps_with(
+            5,
+            None,
+            &map(&[evkey::BTN_LEFT, evkey::BTN_RIGHT, evkey::BTN_MIDDLE]),
+        );
+        if !three.has(EventType::Key, evkey::BTN_RIGHT)
+            || !three.has(EventType::Key, evkey::BTN_MIDDLE)
+            || three.has_prop(prop::BUTTONPAD)
+        {
+            return TestResult::Fail("three F$30 buttons must advertise L/R/M, no BUTTONPAD");
+        }
+        TestResult::Pass
+    }
+    kernel_test_in!(
+        "drivers/usb/hid/rmi-elan",
+        smoke_usb_rmi_caps_follow_f30_key_map
     );
 
     /// Issue #2849: the USB pump issues monotonic tracking ids
