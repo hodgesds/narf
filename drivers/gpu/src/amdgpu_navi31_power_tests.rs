@@ -55,7 +55,7 @@ fn navi31_power_hwmon_reads_limits_and_samples() -> TestResult {
         metrics: None,
         limits: Some(limits()),
         ppt_limit_w: Some(300),
-        gfx_level: crate::amdgpu_smu_navi31::GfxLevel::Auto,
+        level: crate::amdgpu_dpm_level::ForcedLevel::Auto,
         error: None,
     };
     let m = Some(metrics(51_000, 63_000));

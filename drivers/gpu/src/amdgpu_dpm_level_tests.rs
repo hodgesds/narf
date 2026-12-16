@@ -157,16 +157,16 @@ fn dpm_level_boot_option_and_per_class_default() -> TestResult {
     {
         return TestResult::Fail("prefixed or bare key");
     }
-    // GFXCLK-only owners: auto/low/high map, the rest is EOPNOTSUPP.
+    // The SMU 13/14 owners: auto/low/high, the rest is EOPNOTSUPP.
     if LEVELS.into_iter().any(|l| {
-        gfx_level(l).map(from_gfx_level)
+        soft_limit_level(l)
             != if matches!(l, Auto | Low | High) {
                 Ok(l)
             } else {
                 Err(FsError::Unsupported)
             }
     }) {
-        return TestResult::Fail("GFXCLK-only mapping");
+        return TestResult::Fail("SMU 13/14 level set");
     }
     TestResult::Pass
 }
@@ -190,4 +190,35 @@ fn dpm_level_gfx_max_is_capped_at_game_clock() -> TestResult {
 kernel_test_in!(
     "drivers/gpu/dpm-level",
     dpm_level_gfx_max_is_capped_at_game_clock
+);
+
+/// `smu_v13_0_set_performance_level`/`smu_v14_0_set_performance_level`'s
+/// bounds for one clock, as sent: `auto` the automatic 0xffff/0 whatever
+/// the table, `low`/`high` the table's first/top level with the `+1`
+/// SoftMax rounding, nothing for a pinned level without a table or a level
+/// that moves no clock.
+fn dpm_level_soft_limit_range_follows_smu13_and_smu14() -> TestResult {
+    use ForcedLevel::*;
+    let table = Some((500, 2500));
+    let cases = [
+        (Auto, table, Some((0xffff, 0))),
+        (Auto, None, Some((0xffff, 0))),
+        (Low, table, Some((501, 500))),
+        (High, table, Some((2501, 2500))),
+        (High, Some((500, 0xffff)), Some((0xffff, 0xffff))),
+        (Low, None, None),
+        (High, None, None),
+        (Manual, table, None),
+        (ProfilePeak, table, None),
+    ];
+    for (level, bounds, sent) in cases {
+        if soft_limit_range(level, bounds) != sent {
+            return TestResult::Fail("soft limit range");
+        }
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "drivers/gpu/dpm-level",
+    dpm_level_soft_limit_range_follows_smu13_and_smu14
 );

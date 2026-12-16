@@ -9,11 +9,17 @@
 // - drivers/gpu/drm/amd/pm/swsmu/amdgpu_smu.c (MIT): smu_enable_umd_pstate,
 //   smu_switch_power_profile, smu_adjust_power_state_dynamic
 // - drivers/gpu/drm/amd/include/amd_shared.h (MIT): enum amd_dpm_forced_level
+// - drivers/gpu/drm/amd/pm/swsmu/smu13/smu_v13_0.c,
+//   drivers/gpu/drm/amd/pm/swsmu/smu14/smu_v14_0.c (MIT):
+//   smu_v13_0_set_performance_level, smu_v14_0_set_performance_level,
+//   smu_v13_0_set_soft_freq_limited_range, smu_v14_0_set_soft_freq_limited_range
 //   Derived work from Linux v7.1-rc5 (https://github.com/torvalds/linux/tree/v7.1-rc5).
 //   Original authors: Advanced Micro Devices, Inc
 // Modified for NARF 2026-12-14: one shared level type and transition rule
 // for the discrete RDNA owners, plus the NARF-only `amdgpu.performance_level=`
-// boot option. License texts are in the repository LICENSES directory.
+// boot option. Modified for NARF 2026-12-16: every level moves the clocks
+// Linux's *_set_performance_level moves on all three discrete generations.
+// License texts are in the repository LICENSES directory.
 
 //! Linux `enum amd_dpm_forced_level` and its transition rules, shared by the
 //! discrete RDNA power owners (RDNA2 `amdgpu_rdna2_power_controls`, Navi31
@@ -43,14 +49,39 @@
 //! same path a sysfs write takes (so a read of
 //! `power_dpm_force_performance_level` reports it), and that file stays the
 //! runtime control (`auto` returns to PMFW's own ramp). An unknown value
-//! logs one console warning and keeps the default. `high` pins GFXCLK at its
-//! maximum (soft min = max) and leaves memory and SoC clocks automatic.
+//! logs one console warning and keeps the default. Decided by the project
+//! owner on 2026-12-14; a comparison with Linux must therefore set `auto`
+//! explicitly on NARF.
+//!
+//! ## What each level moves (Linux parity)
+//!
+//! A level moves the clocks Linux's `*_set_performance_level` moves, each
+//! only while its DPM feature runs (`smu_cmn_clk_dpm_is_enabled`), through
+//! SoftMax then SoftMin: `high` pins every one at its DPM table's top level
+//! (`SMU_DPM_TABLE_MAX`, soft min = soft max) and `low` at its first
+//! (`SMU_DPM_TABLE_MIN`); `auto` gives each back PMFW's whole range (the
+//! automatic 0xffff/0 bounds).
+//!
+//! * Navi22 family: GFXCLK, UCLK and SOCCLK
+//!   (`smu_v11_0_set_performance_level`,
+//!   drivers/gpu/drm/amd/pm/swsmu/smu11/smu_v11_0.c:1781).
+//! * Navi31 family: GFXCLK, UCLK, SOCCLK, VCLK, DCLK and FCLK
+//!   (`smu_v13_0_set_performance_level`, smu13/smu_v13_0.c:1540), from the
+//!   DPM tables built at boot.
+//! * Navi48 family: the same six (`smu_v14_0_set_performance_level`,
+//!   smu14/smu_v14_0.c:1183), from the `GetDpmFreqByIndex` walk the
+//!   `pp_dpm_*` files read.
+//!
+//! GFXCLK's top level on Navi31 and Navi48 is [`reported_gfx_max_mhz`], the
+//! table's GameClockAc cap. A soft range never lowers a display floor: the
+//! display owners' DAL hard minimums go through the separate DALSMC mailbox
+//! and PMFW keeps every clock at or above its hard minimum whatever the soft
+//! maximum, so `low` on memory stops at the scanout floor, as on Linux.
+//!
 //! The GFX workload hint (FULLSCREEN_3D) keeps running under every level but
 //! `manual` and `perf_determinism`, as in Linux. Navi31 and Navi48 implement
 //! `auto`, `low` and `high` only; another level there warns and keeps the
-//! default. Decided by the project owner on 2026-12-14; a comparison with
-//! Linux must therefore set `auto` explicitly on NARF.
-pub use crate::amdgpu_smu_navi48::GfxLevel;
+//! default.
 use narf_filesystem::FsError;
 
 #[path = "amdgpu_dpm_level_apu.rs"]
@@ -253,33 +284,41 @@ pub fn boot_level_from_args(class: GpuClass, owner: &str) -> ForcedLevel {
     boot.level
 }
 
-/// The GFXCLK-only owners (Navi31, Navi48) implement `auto`, `low` and
+/// The levels the Navi31 and Navi48 owners implement: `auto`, `low` and
 /// `high`; every other level is `EOPNOTSUPP` there.
-pub fn gfx_level(level: ForcedLevel) -> Result<GfxLevel, FsError> {
+pub fn soft_limit_level(level: ForcedLevel) -> Result<ForcedLevel, FsError> {
     match level {
-        ForcedLevel::Auto => Ok(GfxLevel::Auto),
-        ForcedLevel::Low => Ok(GfxLevel::Low),
-        ForcedLevel::High => Ok(GfxLevel::High),
+        ForcedLevel::Auto | ForcedLevel::Low | ForcedLevel::High => Ok(level),
         _ => Err(FsError::Unsupported),
     }
 }
 
-/// [`ForcedLevel`] of a GFXCLK-only level.
-pub const fn from_gfx_level(level: GfxLevel) -> ForcedLevel {
+/// One clock's `(soft max, soft min)` under `level` on the SMU 13/14 owners,
+/// as `smu_v13_0_set_performance_level` (smu13/smu_v13_0.c:1540) and
+/// `smu_v14_0_set_performance_level` (smu14/smu_v14_0.c:1183) hand it to
+/// `smu_v1x_0_set_soft_freq_limited_range` (smu_v13_0.c:1495,
+/// smu_v14_0.c:1099): `auto` is PMFW's automatic 0xffff/0; `low` and `high`
+/// pin the DPM table's first or top level (`bounds`, `SMU_DPM_TABLE_MIN`/
+/// `MAX`), with `SMU_V13_SOFT_FREQ_ROUND`/`SMU_V14_SOFT_FREQ_ROUND` (+1) on
+/// the maximum. `None` when there is nothing to send: a level that moves no
+/// clock, or a pinned level with no table for the clock.
+pub fn soft_limit_range(level: ForcedLevel, bounds: Option<(u32, u32)>) -> Option<(u32, u32)> {
+    let round = |mhz: u32| mhz.saturating_add(1).min(0xffff);
     match level {
-        GfxLevel::Auto => ForcedLevel::Auto,
-        GfxLevel::Low => ForcedLevel::Low,
-        GfxLevel::High => ForcedLevel::High,
+        ForcedLevel::Auto => Some((0xffff, 0)),
+        ForcedLevel::Low => bounds.map(|(min, _)| (round(min), min)),
+        ForcedLevel::High => bounds.map(|(_, max)| (round(max), max)),
+        _ => None,
     }
 }
 
-/// The boot level a GFXCLK-only owner applies: [`boot_level_from_args`],
-/// with a level it does not implement warned about and replaced by the
-/// default.
-pub fn boot_gfx_level_from_args(owner: &str) -> GfxLevel {
+/// The boot level the Navi31 and Navi48 owners apply:
+/// [`boot_level_from_args`], with a level they do not implement warned
+/// about and replaced by the default.
+pub fn boot_soft_limit_level_from_args(owner: &str) -> ForcedLevel {
     let class = GpuClass::Discrete;
     let level = boot_level_from_args(class, owner);
-    gfx_level(level).unwrap_or_else(|_| {
+    soft_limit_level(level).unwrap_or_else(|_| {
         use core::fmt::Write as _;
         let default = default_level(class);
         let _ = writeln!(
@@ -288,7 +327,7 @@ pub fn boot_gfx_level_from_args(owner: &str) -> GfxLevel {
             level.name(),
             default.name()
         );
-        gfx_level(default).unwrap_or(GfxLevel::Auto)
+        default
     })
 }
 

@@ -162,6 +162,21 @@ impl Io for Fake {
             0x1e => 3100,
             0x1f if p & 0xffff == 0xff => self.dpm_count,
             0x1f if p >> 16 == 2 => 1258,
+            // SOCCLK, FCLK, DCLK_0 and VCLK_0: a distinct first level and
+            // the same top level at every later index.
+            0x1f if matches!(p >> 16, 1 | 3 | 4 | 5) => {
+                let (first, top) = match p >> 16 {
+                    1 => (400, 1200),
+                    3 => (600, 2000),
+                    4 => (300, 1100),
+                    _ => (350, 1300),
+                };
+                if p & 0xffff == 0 {
+                    first
+                } else {
+                    top
+                }
+            }
             0x1f => 3100,
             0x4d | 0x36 | 0x24 | 0x19 | 0x1a | 0x20 | 0x28..=0x2d | 0x32 | 0x3b | 0x15..=0x17 => 0,
             6 => {
@@ -260,7 +275,7 @@ fn fixture() -> (Pool, Engine<Fake>) {
             power: None,
             limits: None,
             protection: 0,
-            gfx_level: GfxLevel::Auto,
+            level: ForcedLevel::Auto,
             profile: PowerProfile::BootupDefault,
             coefficients: None,
             custom_coefficients: None,
@@ -386,8 +401,15 @@ fn smu14_high_pins_the_game_clock_capped_gfx_max() -> TestResult {
         return TestResult::Fail("GFX max not capped at GameClockAc");
     }
     e.io.commands.clear();
-    run(e.set_gfx_level(GfxLevel::High)).unwrap();
-    if e.io.commands != [(0x1a, 2801), (0x19, 2800)] {
+    run(e.set_performance_level(ForcedLevel::High)).unwrap();
+    let gfx: Vec<_> = e
+        .io
+        .commands
+        .iter()
+        .copied()
+        .filter(|&(msg, arg)| matches!(msg, 0x19 | 0x1a) && arg >> 16 == 0)
+        .collect();
+    if gfx != [(0x1a, 2801), (0x19, 2800)] {
         return TestResult::Fail("high pins above the reported maximum");
     }
     TestResult::Pass
@@ -517,7 +539,7 @@ kernel_test_in!(
 );
 
 /// A `pp_dpm_*` pin is SoftMax then SoftMin on that domain, with
-/// SMU14's `+1` rounding on the maximum that `set_gfx_level` applies;
+/// SMU14's `+1` rounding on the maximum that `set_performance_level` applies;
 /// an empty or inverted range is refused before any message is sent.
 fn rdna4_set_soft_range_pins_one_domain_max_before_min() -> TestResult {
     let (_pool, mut e) = pstate_engine();
@@ -1644,7 +1666,10 @@ fn smu14_sensor_rejection_is_recoverable_but_timeout_is_terminal() -> TestResult
     let n = e.io.commands.len();
     assert_eq!(run(e.read_metrics()), Err(Error::Busy));
     assert_eq!(run(e.read_ppt_limit()), Err(Error::Busy));
-    assert_eq!(run(e.set_gfx_level(GfxLevel::High)), Err(Error::Busy));
+    assert_eq!(
+        run(e.set_performance_level(ForcedLevel::High)),
+        Err(Error::Busy)
+    );
     assert_eq!(e.io.commands.len(), n);
     drop(e);
     if pool.available() != (1 << 20) - TRANSFER_BYTES as u64 {
@@ -1672,32 +1697,125 @@ kernel_test_in!(
     smu14_sensor_rejection_is_recoverable_but_timeout_is_terminal
 );
 
-fn smu14_gfx_levels_use_soft_limits_only() -> TestResult {
+/// `GetDpmFreqByIndex` count, then each level, of one clock's table.
+fn walk(clock: u32) -> [(u32, u32); 3] {
+    [
+        (0x1f, clock << 16 | 0xff),
+        (0x1f, clock << 16),
+        (0x1f, clock << 16 | 1),
+    ]
+}
+/// `SetSoftMaxByFreq` then `SetSoftMinByFreq` on one clock.
+fn soft(clock: u32, max: u32, min: u32) -> [(u32, u32); 2] {
+    [(0x1a, clock << 16 | max), (0x19, clock << 16 | min)]
+}
+/// `smu_v14_0_set_performance_level`: after one running-mask read, every
+/// clock whose DPM runs moves, in Linux's order GFXCLK, UCLK, SOCCLK,
+/// (VCLK, DCLK under MM_DPM), FCLK, SoftMax (+1) then SoftMin. `low` and
+/// `high` walk each clock's DPM table, as a `pp_dpm_*` read does, for its
+/// first or top level; `auto` sends PMFW's automatic bounds with no table
+/// read. An unchanged level sends nothing; a level the owner does not
+/// implement is refused before the mailbox.
+fn smu14_levels_move_every_running_clock() -> TestResult {
     let (_, mut e) = powered();
-    for (level, max, min) in [
-        (GfxLevel::Low, 501, 500),
-        (GfxLevel::High, 3101, 3100),
-        (GfxLevel::Auto, 0xffff, 0),
+    let sequence = |pins: &[(u32, u32, u32)], walked: bool| {
+        let mut want = vec![(0xc, 0), (0xd, 0)];
+        for &(clock, max, min) in pins {
+            if walked {
+                want.extend(walk(clock));
+            }
+            want.extend(soft(clock, max, min));
+        }
+        want
+    };
+    for (level, pins, walked) in [
+        (
+            ForcedLevel::Low,
+            [(0, 3101, 3100), (2, 1259, 1258), (1, 401, 400), (3, 601, 600)],
+            true,
+        ),
+        (
+            ForcedLevel::High,
+            [(0, 3101, 3100), (2, 1259, 1258), (1, 1201, 1200), (3, 2001, 2000)],
+            true,
+        ),
+        (
+            ForcedLevel::Auto,
+            [(0, 0xffff, 0), (2, 0xffff, 0), (1, 0xffff, 0), (3, 0xffff, 0)],
+            false,
+        ),
     ] {
         e.io.commands.clear();
-        run(e.set_gfx_level(level)).unwrap();
-        assert_eq!(e.io.commands, [(0x1a, max), (0x19, min)]);
-        assert_eq!((e.gfx_level, e.state), (level, State::PowerReady));
+        run(e.set_performance_level(level)).unwrap();
+        assert_eq!(e.io.commands, sequence(&pins, walked));
+        assert_eq!((e.level, e.state), (level, State::PowerReady));
     }
+    e.io.commands.clear();
+    run(e.set_performance_level(ForcedLevel::Auto)).unwrap();
+    assert!(e.io.commands.is_empty());
+    for level in [ForcedLevel::ProfilePeak, ForcedLevel::PerfDeterminism] {
+        assert_eq!(run(e.set_performance_level(level)), Err(Error::Unsupported));
+    }
+    assert!(e.io.commands.is_empty());
+    // A rejected bound stops the walk; the level and the owner stay.
     e.io.reject = Some(0x19);
     assert_eq!(
-        run(e.set_gfx_level(GfxLevel::High)),
+        run(e.set_performance_level(ForcedLevel::High)),
         Err(Error::Rejected(0xfd))
     );
-    assert_eq!((e.gfx_level, e.state), (GfxLevel::Auto, State::PowerReady));
+    assert_eq!((e.level, e.state), (ForcedLevel::Auto, State::PowerReady));
     let (_, mut e) = displayed();
-    run(e.set_gfx_level(GfxLevel::Low)).unwrap();
+    run(e.set_performance_level(ForcedLevel::Low)).unwrap();
     assert_eq!(e.state, State::DisplayPowerReady);
     TestResult::Pass
 }
 kernel_test_in!(
     "drivers/gpu/smu-navi48",
-    smu14_gfx_levels_use_soft_limits_only
+    smu14_levels_move_every_running_clock
+);
+
+/// A clock whose DPM does not run is skipped (`smu_cmn_clk_dpm_is_enabled`
+/// in `smu_v14_0_set_soft_freq_limited_range`); once the media owner has
+/// MM_DPM running, VCLK and DCLK move after SOCCLK and before FCLK. A
+/// malformed table fails the level with the owner reusable and the level
+/// unchanged.
+fn smu14_levels_skip_stopped_clocks() -> TestResult {
+    let (_, mut e) = powered();
+    e.io.enabled &= !(FEATURE_DPM_UCLK | FEATURE_DPM_FCLK);
+    run(e.set_performance_level(ForcedLevel::High)).unwrap();
+    let mut want = vec![(0xc, 0), (0xd, 0)];
+    want.extend(walk(0));
+    want.extend(soft(0, 3101, 3100));
+    want.extend(walk(1));
+    want.extend(soft(1, 1201, 1200));
+    assert_eq!(e.io.commands, want);
+    e.io.enabled |= FEATURE_DPM_UCLK | FEATURE_DPM_FCLK | FEATURE_MM_DPM;
+    e.io.commands.clear();
+    run(e.set_performance_level(ForcedLevel::Low)).unwrap();
+    let mut want = vec![(0xc, 0), (0xd, 0)];
+    for (clock, max, min) in [
+        (0, 3101, 3100),
+        (2, 1259, 1258),
+        (1, 401, 400),
+        (5, 351, 350),
+        (4, 301, 300),
+        (3, 601, 600),
+    ] {
+        want.extend(walk(clock));
+        want.extend(soft(clock, max, min));
+    }
+    assert_eq!(e.io.commands, want);
+    e.io.dpm_count = 0;
+    assert_eq!(
+        run(e.set_performance_level(ForcedLevel::High)),
+        Err(Error::Invalid)
+    );
+    assert_eq!((e.level, e.state), (ForcedLevel::Low, State::PowerReady));
+    TestResult::Pass
+}
+kernel_test_in!(
+    "drivers/gpu/smu-navi48",
+    smu14_levels_skip_stopped_clocks
 );
 
 fn smu14_ppt_limit_is_one_set_ppt_limit_with_ppt_running() -> TestResult {
@@ -1956,7 +2074,7 @@ fn smu14_baco_messages_follow_smu_v14_0_2() -> TestResult {
             return TestResult::Fail("BACO entry");
         }
         // Telemetry/DPM are refused while the chip is off.
-        if run(e.set_gfx_level(GfxLevel::High)) != Err(Error::Busy) {
+        if run(e.set_performance_level(ForcedLevel::High)) != Err(Error::Busy) {
             return TestResult::Fail("runtime command accepted in BACO");
         }
         if run(e.baco_exit(armd3)) != Ok(clear)

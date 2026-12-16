@@ -20,6 +20,7 @@
 //! checked against `power1_cap_{min,max}`) and reads
 //! `smu->current_power_limit`, not PMFW. Factory workload controls below
 //! change only the selected heuristics and the workload's deep sleep.
+use crate::amdgpu_dpm_level::ForcedLevel;
 use crate::amdgpu_smu_navi48 as smu;
 use crate::amdgpu_smu_navi48_telemetry::{Limits, Metrics, CRIT_HYST_MILLI};
 use alloc::{string::String, vec::Vec};
@@ -148,7 +149,8 @@ pub struct Snapshot {
     /// `smu->current_power_limit`: PMFW's limit when the owner started
     /// (`smu_late_init`), then the last accepted `power1_cap` write.
     pub ppt_limit_w: Option<u32>,
-    pub gfx_level: smu::GfxLevel,
+    /// The last `power_dpm_force_performance_level` PMFW accepted.
+    pub level: ForcedLevel,
     pub profile: smu::PowerProfile,
     pub coefficients: Option<smu::ProfileCoefficients>,
     /// Why reads and controls are refused without touching the hardware:
@@ -173,7 +175,7 @@ impl Snapshot {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct Seed {
     pub limits: Option<Limits>,
-    pub gfx_level: smu::GfxLevel,
+    pub level: ForcedLevel,
     pub profile: smu::PowerProfile,
     pub coefficients: Option<smu::ProfileCoefficients>,
     pub ppt_limit_w: Option<u32>,
@@ -184,7 +186,7 @@ impl Seed {
             metrics: None,
             limits: self.limits,
             ppt_limit_w: self.ppt_limit_w,
-            gfx_level: self.gfx_level,
+            level: self.level,
             profile: self.profile,
             coefficients: self.coefficients,
             error: None,
@@ -224,19 +226,16 @@ pub(crate) fn applied_power_cap(watts: u32) {
 static LEVEL_CONTROL: Mutex<()> = Mutex::new(());
 static LEVEL_REQUEST: AtomicU64 = AtomicU64::new(0);
 
-/// Linux performance-level spellings with a native GFXCLK implementation
-/// (`auto`, `low`, `high`); the other Linux levels are `EOPNOTSUPP` here.
-pub fn parse_level(text: &str) -> Result<smu::GfxLevel, FsError> {
-    crate::amdgpu_dpm_level::gfx_level(crate::amdgpu_dpm_level::ForcedLevel::parse(text)?)
+/// Linux performance-level spellings this owner implements
+/// (`amdgpu_dpm_level::soft_limit_level`); the other Linux levels are
+/// `EOPNOTSUPP` here.
+pub fn parse_level(text: &str) -> Result<ForcedLevel, FsError> {
+    crate::amdgpu_dpm_level::soft_limit_level(ForcedLevel::parse(text)?)
 }
 fn level_name(snapshot: Option<Snapshot>) -> &'static str {
-    match snapshot.map(|s| s.gfx_level) {
-        Some(smu::GfxLevel::Low) => "low",
-        Some(smu::GfxLevel::High) => "high",
-        _ => "auto",
-    }
+    snapshot.map_or(ForcedLevel::Auto, |s| s.level).name()
 }
-/// Last successfully applied GFXCLK level; no mailbox exchange on a read.
+/// Last successfully applied level; no mailbox exchange on a read.
 pub fn level() -> &'static str {
     level_name(snapshot())
 }
@@ -247,10 +246,11 @@ fn controls_live(snapshot: Option<Snapshot>) -> bool {
 pub(crate) fn level_owner_current(generation: u64) -> bool {
     GENERATION.load(Ordering::Acquire) == generation && controls_live(snapshot())
 }
-/// Publish only after PMFW accepted both bounds, while OWNER is retained.
-pub(crate) fn applied_level(level: smu::GfxLevel) {
+/// Publish only after PMFW accepted every clock's bounds, while OWNER is
+/// retained.
+pub(crate) fn applied_level(level: ForcedLevel) {
     if let Some(snapshot) = SNAPSHOT.lock().as_mut() {
-        snapshot.gfx_level = level;
+        snapshot.level = level;
     }
 }
 async fn run_level_request<E>(
@@ -268,11 +268,11 @@ async fn run_level_request<E>(
 /// Validate synchronously, then serialize with other writes on the executor.
 /// A later pending write supersedes an earlier one; reset/PM owner changes
 /// refuse old queued requests before any clock write. Readback changes only
-/// after the retained SMU owner accepted the new GFXCLK bounds.
+/// after the retained SMU owner accepted every clock's new bounds.
 pub fn request_level(text: &str) -> Result<(), FsError> {
     queue_level(parse_level(text)?)
 }
-fn queue_level(level: smu::GfxLevel) -> Result<(), FsError> {
+fn queue_level(level: ForcedLevel) -> Result<(), FsError> {
     let generation = GENERATION.load(Ordering::Acquire);
     if !controls_live(snapshot()) {
         return Err(FsError::NoDevice);
@@ -283,14 +283,15 @@ fn queue_level(level: smu::GfxLevel) -> Result<(), FsError> {
             &LEVEL_CONTROL,
             &LEVEL_REQUEST,
             request,
-            crate::amdgpu_navi48_platform::set_gfx_level_current(level, generation),
+            crate::amdgpu_navi48_platform::set_performance_level_current(level, generation),
         )
         .await;
         if let Some(Err(error)) = result {
             use core::fmt::Write as _;
             let _ = writeln!(
                 narf_console::Writer,
-                "amdgpu: rdna4 performance level {level:?} failed: {error:?}"
+                "amdgpu: rdna4 performance level {} failed: {error:?}",
+                level.name()
             );
         }
     });
@@ -568,8 +569,8 @@ pub(crate) fn start(seed: Seed) {
     publish(seed.limits);
     // `amdgpu.performance_level=` (default `high` on this dGPU), through
     // the sysfs write path so a read reports it once PMFW accepted it.
-    let level = crate::amdgpu_dpm_level::boot_gfx_level_from_args("navi48");
-    if level != smu::GfxLevel::Auto {
+    let level = crate::amdgpu_dpm_level::boot_soft_limit_level_from_args("navi48");
+    if level != ForcedLevel::Auto {
         let _ = queue_level(level);
     }
 }
@@ -591,8 +592,8 @@ pub(crate) fn restart(seed: Seed) {
     // The fresh owner runs at `auto`; re-apply the level the user had, as
     // Linux's `smu_restore_user_profile` does after a reset.
     let previous = SNAPSHOT.lock().replace(seed.snapshot());
-    let level = previous.map_or(smu::GfxLevel::Auto, |s| s.gfx_level);
-    if level != smu::GfxLevel::Auto {
+    let level = previous.map_or(ForcedLevel::Auto, |s| s.level);
+    if level != ForcedLevel::Auto {
         let _ = queue_level(level);
     }
 }

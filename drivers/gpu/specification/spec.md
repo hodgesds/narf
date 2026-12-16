@@ -68,7 +68,22 @@ Navi31, without a `pp_power_profile_mode` surface, sends the same two masks
 `amdgpu_dpm_level::ForcedLevel` and `transition` are Linux's
 `enum amd_dpm_forced_level` and `amdgpu_dpm_force_performance_level`'s rules,
 shared by the discrete owners; Navi31 and Navi48 implement `auto|low|high`
-and refuse the other levels with `EOPNOTSUPP`. Their GFXCLK maximum, which
+(`amdgpu_dpm_level::soft_limit_level`) and refuse the other levels with
+`EOPNOTSUPP`. Every level moves the clocks Linux's `*_set_performance_level`
+moves, each only while its DPM feature runs, SoftMax then SoftMin: `high`
+pins each at its DPM table's top level, `low` at its first, `auto` restores
+PMFW's automatic 0xffff/0 range. Navi22 moves GFXCLK, UCLK and SOCCLK
+(`Smu::force_performance_level`, `smu_v11_0_set_performance_level`); Navi31
+and Navi48 move GFXCLK, UCLK, SOCCLK, VCLK, DCLK and FCLK
+(`Smu::set_performance_level(ForcedLevel)`, `smu_v13_0_set_performance_level`
+/ `smu_v14_0_set_performance_level`, bounds from
+`amdgpu_dpm_level::soft_limit_range`) after one running-mask read, Navi31 from
+its boot DPM tables, Navi48 from the `GetDpmFreqByIndex` walk its `pp_dpm_*`
+reads take; an unchanged level sends nothing. Soft limits never lower the
+display owners' DAL hard minimums (separate DALSMC mailbox), which PMFW keeps
+above any soft maximum. On Navi31 MM_DPM is withheld, so VCLK/DCLK do not
+move; on Navi48 they move once the media owner has MM_DPM running. Their
+GFXCLK maximum, which
 `high` pins, is `amdgpu_dpm_level::reported_gfx_max_mhz`: PMFW's maximum
 lowered to the board's `SkuTable.DriverReportedClocks.GameClockAc` when that is
 nonzero and lower, as `smu_v13_0_0_set_default_dpm_table` and
@@ -5914,11 +5929,11 @@ failed, busy or powered-down owner returns its error instead of an older
 table. `read_ppt_limit().await` is `GetPptLimit` for the AC source with the PPT
 feature running (`smu_v14_0_get_current_power_limit`); the platform asks once
 per owner, as `smu_late_init` fills `smu->current_power_limit`.
-`set_gfx_level(Auto|Low|High)` issues only
-GFXCLK `SetSoftMaxByFreq` then `SetSoftMinByFreq`, as Linux
-`smu_v14_0_set_performance_level` does for GFXCLK (automatic `0xffff`/0
-bounds, `SMU_V14_SOFT_FREQ_ROUND` on manual maxima); display, memory and
-fabric constraints remain with the display owner. Runtime commands run from
+`set_performance_level(ForcedLevel)` is Linux
+`smu_v14_0_set_performance_level`: `SetSoftMaxByFreq` then
+`SetSoftMinByFreq` on GFXCLK, UCLK, SOCCLK, VCLK, DCLK and FCLK while each
+one's DPM runs (automatic `0xffff`/0 bounds, `SMU_V14_SOFT_FREQ_ROUND` on
+pinned maxima); the display owner's hard minimums stay in force. Runtime commands run from
 `PowerReady`/`DisplayPowerReady` through a transient `Runtime` state: a clean
 PMFW rejection restores the previous state as in Linux, while timeout,
 revocation, device loss or cancellation leave the owner unusable.
@@ -6097,7 +6112,7 @@ recovery withdraws that before static re-proof).
 `PowerProfile` exposes the seven factory presets in SMU14's workload map:
 BOOTUP_DEFAULT (0), 3D_FULL_SCREEN (1), POWER_SAVING (2), VIDEO (3), VR (4),
 COMPUTE (5) and WINDOW_3D (7). `Smu::set_power_profile` preserves board limits,
-GFXCLK soft bounds, display constraints and all protections. It checks fresh
+performance-level soft bounds, display constraints and all protections. It checks fresh
 running/protection masks, adjusts only the deep-sleep walk's bits, then
 sends SetWorkloadMask (0x24) with the corresponding single-bit factory mask.
 COMPUTE disables DS_GFXCLK/UCLK/FCLK/SOCCLK/LCLK and an allowed DS_VCN;
@@ -6251,7 +6266,7 @@ task. Only the first trip per hot episode notifies; a reading below the limit en
 diagnostics carry the latest snapshot: the last reading and when it was
 read, the count of reads, and the stop cause. The DRM card's `power_dpm_force_performance_level` accepts native
 RX 9000 `auto|low|high` through `amdgpu_navi48_power::request_level` and
-`amdgpu_navi48_platform::set_gfx_level`; listed Navi48/Navi44 cards and the
+`amdgpu_navi48_platform::set_performance_level`; listed Navi48/Navi44 cards and the
 exact discovery-supported OEM controller use the same owner. The parser
 rejects unsupported Linux manual/profile levels with EOPNOTSUPP and malformed
 values with EINVAL. Synchronous stores validate and enqueue; a normal async
@@ -6259,9 +6274,9 @@ mutex serializes changes, and a newer pending write supersedes an older one.
 Queued writes recheck their owner generation under OWNER after runtime-PM
 access and before any SMU write, so reset/suspend successors reject stale
 requests. Reads report the last successfully applied level (initially `auto`),
-updated synchronously under OWNER only after both GFXCLK bounds succeed;
-rejected or cancelled changes never publish the requested level. Display,
-memory and fabric floors remain with their existing admission owners.
+updated synchronously under OWNER only after every clock's bounds succeed;
+rejected or cancelled changes never publish the requested level. Display
+floors remain the display owner's hard minimums.
 The card and PCI-device sysfs `pp_power_profile_mode` use
 `DrmCard::{power_profiles, set_power_profile}` (defaults None/Unsupported),
 backed on both RDNA4 dies by `amdgpu_navi48_power::{profiles, request_profile}`.
@@ -13226,9 +13241,10 @@ attribute supersedes one not yet started. Reads report the applied state.
   (`DisallowGpo(1)` (0x56; `SetGpoFeaturePMask` before PMFW 0x3a2500) while
   DPM_GFX_GPO runs, then the running GFX_ULV and DS_* bits off) and holds a
   GFXOFF reference; leaving reverses it; a refused clock rolls the entry
-  back. Divergences: `low`/`high` pin GFXCLK only (UCLK/SOCCLK automatic above
-  the display's DAL hard minimums), and GFX CG ungate, RLC safe mode, perfmon
-  MGCG and ASPM of `nv_update_umd_stable_pstate` are not applied yet.
+  back. `low`/`high` pin GFXCLK, UCLK and SOCCLK at their table minimum or
+  maximum (the display's DAL hard minimums still bound them). Divergence:
+  GFX CG ungate, RLC safe mode, perfmon MGCG and ASPM of
+  `nv_update_umd_stable_pstate` are not applied yet.
 - `pp_power_profile_mode`: show is `sienna_cichlid_get_power_profile_mode`'s
   text over PMFW's TABLE_ACTIVITY_MONITOR_COEFF (7) for workload bits 0..=6
   (`amdgpu_navi22_power_profile::format`), re-read at publish and after each

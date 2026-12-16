@@ -1757,7 +1757,7 @@ impl ColdBoot {
         smu.power_status()?;
         Some(crate::amdgpu_navi48_power::Seed {
             limits: smu.limits(),
-            gfx_level: smu.gfx_level(),
+            level: smu.performance_level(),
             profile: smu.power_profile(),
             coefficients: smu.profile_coefficients(),
             ppt_limit_w: smu.read_ppt_limit().await.ok(),
@@ -1797,11 +1797,14 @@ impl ColdBoot {
             .await
             .map_err(Error::Smu)
     }
-    pub async fn set_gfx_level(&mut self, level: smu::GfxLevel) -> Result<(), Error> {
+    pub async fn set_performance_level(
+        &mut self,
+        level: crate::amdgpu_dpm_level::ForcedLevel,
+    ) -> Result<(), Error> {
         let mut slot = self.smu_slot().await?;
         slot.as_mut()
             .ok_or(Error::Invalid)?
-            .set_gfx_level(level)
+            .set_performance_level(level)
             .await
             .map_err(Error::Smu)
     }

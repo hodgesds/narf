@@ -216,6 +216,23 @@ const DPM_TABLES: [(u32, u64); 7] = [
     (PPCLK_DCLK_0, FEATURE_MM_DPM),
     (PPCLK_DCFCLK, FEATURE_DPM_DCN),
 ];
+/// The clocks `smu_v13_0_set_performance_level`
+/// (drivers/gpu/drm/amd/pm/swsmu/smu13/smu_v13_0.c:1540) moves, in its
+/// order (GFXCLK, UCLK, SOCCLK, VCLK, DCLK, FCLK), each with the DPM
+/// feature `smu_cmn_clk_dpm_is_enabled` checks for it
+/// (`smu_v13_0_0_feature_mask_map` maps VCLK and DCLK to MM_DPM). Linux
+/// also moves VCN instance 1's VCLK1/DCLK1 with the same bounds; NARF
+/// withholds MM_DPM on this owner (see [`WITHHELD`]), so neither instance's
+/// media clocks run DPM and the per-instance walk waits for the VCN owner
+/// that admits MM_DPM.
+const LEVEL_CLOCKS: [(u32, u64); 6] = [
+    (PPCLK_GFXCLK, FEATURE_DPM_GFXCLK),
+    (PPCLK_UCLK, FEATURE_DPM_UCLK),
+    (PPCLK_SOCCLK, FEATURE_DPM_SOCCLK),
+    (PPCLK_VCLK_0, FEATURE_MM_DPM),
+    (PPCLK_DCLK_0, FEATURE_MM_DPM),
+    (PPCLK_FCLK, FEATURE_DPM_FCLK),
+];
 /// `smu_cmn`: `default_timeout = adev->usec_timeout * 20` polls of
 /// udelay(1), i.e. at least 2 s per message.
 // linux: n/a (NARF bound for smu_cmn's usec_timeout * 20 polls)
@@ -260,9 +277,7 @@ pub enum State {
     AwaitingTelemetry,
     Failed,
 }
-/// GFXCLK soft limits, Linux `smu_v13_0_set_performance_level`
-/// restricted to the graphics clock, shared with the other owners.
-pub use crate::amdgpu_smu_navi48::GfxLevel;
+use crate::amdgpu_dpm_level::ForcedLevel;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Versions {
     pub firmware: u32,
@@ -566,7 +581,8 @@ struct Engine<I: Io> {
     dpm: Vec<(u32, DpmTable)>,
     /// PROTECTION features running when boot power configuration completed.
     protection: u64,
-    gfx_level: GfxLevel,
+    /// `smu_dpm_context.dpm_level`: the last level applied.
+    level: ForcedLevel,
     /// `smu_table->metrics_table` and `metrics_time`: the last
     /// TABLE_SMU_METRICS transfer and when it completed.
     metrics: Option<(u64, [u8; METRICS_BYTES])>,
@@ -1019,28 +1035,52 @@ impl<I: Io> Engine<I> {
         self.end_runtime(&result);
         result
     }
-    /// `power_dpm_force_performance_level` for GFXCLK, through the
-    /// same soft-range path. Memory and SoC clocks stay with their
-    /// boot ranges, so no display admission reruns.
-    async fn set_gfx_level(&mut self, level: GfxLevel) -> Result<(), Error> {
-        let power = self.power.ok_or(Error::Invalid)?;
-        let (min, max) = (u32::from(power.gfx_min_mhz), u32::from(power.gfx_max_mhz));
+    /// `power_dpm_force_performance_level`: `smu_v13_0_set_performance_level`
+    /// (drivers/gpu/drm/amd/pm/swsmu/smu13/smu_v13_0.c:1540) for `auto`,
+    /// `low` and `high`, over `smu_v13_0_set_soft_freq_limited_range`
+    /// (smu_v13_0.c:1495). For each of [`LEVEL_CLOCKS`] whose DPM runs (one
+    /// running-mask read stands for Linux's per-clock
+    /// `smu_cmn_clk_dpm_is_enabled`), SoftMax then SoftMin from
+    /// [`crate::amdgpu_dpm_level::soft_limit_range`]: `high` the boot table's
+    /// top level (GFXCLK's capped at GameClockAc), `low` its first, `auto`
+    /// PMFW's automatic bounds. An unchanged level sends nothing
+    /// (`amdgpu_dpm_force_performance_level`, amdgpu_dpm.c:1103). The first
+    /// refused message stops the walk and the recorded level stays, as Linux
+    /// returns before updating `dpm_level`; the clocks already moved keep
+    /// their new range there too.
+    async fn set_performance_level(&mut self, level: ForcedLevel) -> Result<(), Error> {
+        crate::amdgpu_dpm_level::soft_limit_level(level).map_err(|_| Error::Unsupported)?;
+        if self.power.is_none() {
+            return Err(Error::Invalid);
+        }
+        if level == self.level {
+            return Ok(());
+        }
         self.begin_runtime()?;
         let result = async {
-            let (soft_max, soft_min) = match level {
-                GfxLevel::Auto => (0xffff, 0),
-                GfxLevel::Low => ((min + 1).min(0xffff), min),
-                GfxLevel::High => ((max + 1).min(0xffff), max),
-            };
-            self.command(SET_SOFT_MAX, PPCLK_GFXCLK << 16 | soft_max)
-                .await?;
-            self.command(SET_SOFT_MIN, PPCLK_GFXCLK << 16 | soft_min)
-                .await?;
+            let running = self.running().await?;
+            for (clock, feature) in LEVEL_CLOCKS {
+                if running & feature == 0 {
+                    continue;
+                }
+                let bounds = self
+                    .dpm
+                    .iter()
+                    .find(|(c, _)| *c == clock)
+                    .and_then(|(_, t)| Some((*t.levels.first()?, *t.levels.last()?)));
+                let Some((soft_max, soft_min)) =
+                    crate::amdgpu_dpm_level::soft_limit_range(level, bounds)
+                else {
+                    continue;
+                };
+                self.command(SET_SOFT_MAX, clock << 16 | soft_max).await?;
+                self.command(SET_SOFT_MIN, clock << 16 | soft_min).await?;
+            }
             Ok(())
         }
         .await;
         if result.is_ok() {
-            self.gfx_level = level;
+            self.level = level;
         }
         self.end_runtime(&result);
         result
@@ -1189,7 +1229,7 @@ impl Smu {
                         .pg_mask,
                 dpm: Vec::new(),
                 protection: 0,
-                gfx_level: GfxLevel::Auto,
+                level: ForcedLevel::Auto,
                 metrics: None,
             },
         })
@@ -1209,8 +1249,9 @@ impl Smu {
     pub fn limits(&self) -> Option<Limits> {
         self.engine.limits
     }
-    pub fn gfx_level(&self) -> GfxLevel {
-        self.engine.gfx_level
+    /// The level last applied (`smu_dpm_context.dpm_level`).
+    pub fn performance_level(&self) -> ForcedLevel {
+        self.engine.level
     }
     /// Board platform caps and thermal controller type from the
     /// combo table (`smu_v13_0_0_check_powerplay_table`): BACO/MACO
@@ -1269,11 +1310,11 @@ impl Smu {
     ) -> Result<(), Error> {
         self.engine.set_soft_range(clock, min_mhz, max_mhz).await
     }
-    /// Apply GFXCLK soft limits. Display clocks, UCLK/FCLK pinning
-    /// and every protection are untouched; a clean rejection leaves
-    /// the owner usable.
-    pub async fn set_gfx_level(&mut self, level: GfxLevel) -> Result<(), Error> {
-        self.engine.set_gfx_level(level).await
+    /// Apply a `power_dpm_force_performance_level` level; see
+    /// [`Engine::set_performance_level`]. Display hard minimums and every
+    /// protection are untouched; a clean rejection leaves the owner usable.
+    pub async fn set_performance_level(&mut self, level: ForcedLevel) -> Result<(), Error> {
+        self.engine.set_performance_level(level).await
     }
     /// FULLSCREEN_3D workload hint (SetWorkloadMask, 0x24 on
     /// SMU13): `amdgpu_workload_profile::GFX_ACTIVE_MASK` on first

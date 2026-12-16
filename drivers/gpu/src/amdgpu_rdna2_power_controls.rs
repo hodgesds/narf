@@ -20,9 +20,11 @@
 //! recovery re-applies the level and workload profile the user last set,
 //! as Linux's `smu_restore_user_profile` does across a reset.
 //!
+//! `low` and `high` pin GFXCLK, UCLK and SOCCLK at their DPM tables'
+//! minimum or maximum, as `smu_v11_0_set_performance_level` does; the
+//! display's DAL hard minimums still bound every clock from below.
+//!
 //! Deliberate divergences from Linux, keeping display admission intact:
-//! * `low` and `high` move GFXCLK only and leave memory and SoC clocks
-//!   automatic above the display's hard minimums (Linux pins all three).
 //! * `pp_features` may change only bits a power-policy feature owns (GFXOFF,
 //!   hub power gating, memory/fabric DPM, deep sleep), each all-or-none
 //!   (deep sleep with or without DS_LCLK, which follows ASPM); enabling still

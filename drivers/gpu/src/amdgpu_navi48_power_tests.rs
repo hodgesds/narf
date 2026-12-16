@@ -87,7 +87,7 @@ fn metrics(hotspot_c: i32, throttlers: u32) -> Metrics {
 fn seed(limits: Option<Limits>, ppt_limit_w: Option<u32>) -> Seed {
     Seed {
         limits,
-        gfx_level: smu::GfxLevel::Auto,
+        level: ForcedLevel::Auto,
         profile: smu::PowerProfile::BootupDefault,
         coefficients: None,
         ppt_limit_w,
@@ -451,9 +451,9 @@ kernel_test_in!(
 
 fn navi48_performance_controls_parse_and_read_native_levels() -> TestResult {
     for (text, wanted) in [
-        ("auto\n", Ok(smu::GfxLevel::Auto)),
-        (" low ", Ok(smu::GfxLevel::Low)),
-        ("high", Ok(smu::GfxLevel::High)),
+        ("auto\n", Ok(ForcedLevel::Auto)),
+        (" low ", Ok(ForcedLevel::Low)),
+        ("high", Ok(ForcedLevel::High)),
         ("manual", Err(FsError::Unsupported)),
         ("profile_standard", Err(FsError::Unsupported)),
         ("profile_min_sclk", Err(FsError::Unsupported)),
@@ -470,11 +470,11 @@ fn navi48_performance_controls_parse_and_read_native_levels() -> TestResult {
     let mut applied = state(Some(limits(true)), Some(304));
     assert_eq!(level_name(None), "auto");
     for (level, name) in [
-        (smu::GfxLevel::Auto, "auto"),
-        (smu::GfxLevel::Low, "low"),
-        (smu::GfxLevel::High, "high"),
+        (ForcedLevel::Auto, "auto"),
+        (ForcedLevel::Low, "low"),
+        (ForcedLevel::High, "high"),
     ] {
-        applied.gfx_level = level;
+        applied.level = level;
         assert_eq!(level_name(Some(applied)), name);
     }
     assert!(controls_live(Some(applied)));
@@ -536,49 +536,49 @@ fn navi48_performance_pending_writes_coalesce_and_cancel_without_applying() -> T
     };
     let serial = Mutex::new(());
     let latest = AtomicU64::new(2);
-    let applied = Cell::new(smu::GfxLevel::Auto);
+    let applied = Cell::new(ForcedLevel::Auto);
     let mut cx = Context::from_waker(Waker::noop());
     let held = serial.try_lock().unwrap();
     let mut old = alloc::boxed::Box::pin(run_level_request(&serial, &latest, 1, async {
-        applied.set(smu::GfxLevel::Low);
+        applied.set(ForcedLevel::Low);
         Ok::<(), smu::Error>(())
     }));
     let mut new = alloc::boxed::Box::pin(run_level_request(&serial, &latest, 2, async {
-        applied.set(smu::GfxLevel::High);
+        applied.set(ForcedLevel::High);
         Ok::<(), smu::Error>(())
     }));
     assert!(old.as_mut().poll(&mut cx).is_pending());
     assert!(new.as_mut().poll(&mut cx).is_pending());
-    assert_eq!(applied.get(), smu::GfxLevel::Auto);
+    assert_eq!(applied.get(), ForcedLevel::Auto);
     drop(held);
     assert_eq!(old.as_mut().poll(&mut cx), core::task::Poll::Ready(None));
     assert_eq!(
         new.as_mut().poll(&mut cx),
         core::task::Poll::Ready(Some(Ok(())))
     );
-    assert_eq!(applied.get(), smu::GfxLevel::High);
+    assert_eq!(applied.get(), ForcedLevel::High);
     // A rejected request never reaches the publication path.
     latest.store(3, Ordering::Release);
     let mut rejected = alloc::boxed::Box::pin(run_level_request(&serial, &latest, 3, async {
         Err::<(), _>(smu::Error::Rejected(0xfc))?;
-        applied.set(smu::GfxLevel::Low);
+        applied.set(ForcedLevel::Low);
         Ok(())
     }));
     assert_eq!(
         rejected.as_mut().poll(&mut cx),
         core::task::Poll::Ready(Some(Err(smu::Error::Rejected(0xfc))))
     );
-    assert_eq!(applied.get(), smu::GfxLevel::High);
+    assert_eq!(applied.get(), ForcedLevel::High);
     latest.store(4, Ordering::Release);
     let mut cancelled = alloc::boxed::Box::pin(run_level_request(&serial, &latest, 4, async {
         pending::<()>().await;
-        applied.set(smu::GfxLevel::Low);
+        applied.set(ForcedLevel::Low);
         Ok::<(), smu::Error>(())
     }));
     assert!(cancelled.as_mut().poll(&mut cx).is_pending());
     drop(cancelled);
     assert!(serial.try_lock().is_some());
-    assert_eq!(applied.get(), smu::GfxLevel::High);
+    assert_eq!(applied.get(), ForcedLevel::High);
     TestResult::Pass
 }
 kernel_test_in!(

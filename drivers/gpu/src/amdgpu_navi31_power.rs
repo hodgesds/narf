@@ -20,6 +20,7 @@
 //! gains measurements and the writable cap. `thermal_alert`/`hw_ctf_alert`
 //! are the interrupt side, confirmed against the IRQ alone because the
 //! thermal owner that would confirm them has not landed.
+use crate::amdgpu_dpm_level::ForcedLevel;
 use crate::amdgpu_smu_navi31 as smu;
 use crate::amdgpu_smu_navi31_telemetry::{Limits, Metrics, CRIT_HYST_MILLI};
 use alloc::{string::String, vec::Vec};
@@ -139,7 +140,8 @@ pub struct Snapshot {
     /// `smu->current_power_limit`: PMFW's limit when the owner started
     /// (`smu_late_init`), then the last accepted `power1_cap` write.
     pub ppt_limit_w: Option<u32>,
-    pub gfx_level: smu::GfxLevel,
+    /// The last `power_dpm_force_performance_level` PMFW accepted.
+    pub level: ForcedLevel,
     /// Set when the owner was stopped for a reset.
     pub error: Option<RefreshError>,
 }
@@ -292,18 +294,15 @@ async fn show_live(name: &str) -> Result<String, FsError> {
 static LEVEL_CONTROL: Mutex<()> = Mutex::new(());
 static LEVEL_REQUEST: AtomicU64 = AtomicU64::new(0);
 
-/// Linux performance-level spellings with a native GFXCLK implementation
-/// (`auto`, `low`, `high`); the other Linux levels are `EOPNOTSUPP` here.
-pub fn parse_level(text: &str) -> Result<smu::GfxLevel, FsError> {
-    crate::amdgpu_dpm_level::gfx_level(crate::amdgpu_dpm_level::ForcedLevel::parse(text)?)
+/// Linux performance-level spellings this owner implements
+/// (`amdgpu_dpm_level::soft_limit_level`); the other Linux levels are
+/// `EOPNOTSUPP` here.
+pub fn parse_level(text: &str) -> Result<ForcedLevel, FsError> {
+    crate::amdgpu_dpm_level::soft_limit_level(ForcedLevel::parse(text)?)
 }
-/// Last successfully applied GFXCLK level; no mailbox exchange on a read.
+/// Last successfully applied level; no mailbox exchange on a read.
 pub fn level() -> &'static str {
-    match snapshot().map(|s| s.gfx_level) {
-        Some(smu::GfxLevel::Low) => "low",
-        Some(smu::GfxLevel::High) => "high",
-        _ => "auto",
-    }
+    snapshot().map_or(ForcedLevel::Auto, |s| s.level).name()
 }
 fn controls_live(snapshot: Option<Snapshot>) -> bool {
     snapshot.is_some_and(|s| s.error.is_none() && s.limits.is_some())
@@ -327,7 +326,7 @@ async fn run_level_request<E>(
 pub fn request_level(text: &str) -> Result<(), FsError> {
     queue_level(parse_level(text)?)
 }
-fn queue_level(level: smu::GfxLevel) -> Result<(), FsError> {
+fn queue_level(level: ForcedLevel) -> Result<(), FsError> {
     let generation = GENERATION.load(Ordering::Acquire);
     if !controls_live(snapshot()) {
         return Err(FsError::NoDevice);
@@ -340,9 +339,9 @@ fn queue_level(level: smu::GfxLevel) -> Result<(), FsError> {
             }
             let mut owner = smu::lock().await;
             let smu = owner.as_mut().ok_or(smu::Error::Busy)?;
-            smu.set_gfx_level(level).await?;
+            smu.set_performance_level(level).await?;
             if let Some(snapshot) = SNAPSHOT.lock().as_mut() {
-                snapshot.gfx_level = level;
+                snapshot.level = level;
             }
             Ok(())
         })
@@ -351,7 +350,8 @@ fn queue_level(level: smu::GfxLevel) -> Result<(), FsError> {
             use core::fmt::Write as _;
             let _ = writeln!(
                 narf_console::Writer,
-                "amdgpu: rdna3 performance level {level:?} failed: {error:?}"
+                "amdgpu: rdna3 performance level {} failed: {error:?}",
+                level.name()
             );
         }
     });
@@ -660,7 +660,7 @@ pub(crate) fn start(seed: Seed) {
             metrics: None,
             limits: Some(seed.limits),
             ppt_limit_w: Some(seed.ppt_limit_w),
-            gfx_level: smu::GfxLevel::Auto,
+            level: ForcedLevel::Auto,
             error: None,
         });
         fresh
@@ -670,8 +670,8 @@ pub(crate) fn start(seed: Seed) {
     }
     // `amdgpu.performance_level=` (default `high` on this dGPU), through
     // the sysfs write path so a read reports it once PMFW accepted it.
-    let level = crate::amdgpu_dpm_level::boot_gfx_level_from_args("navi31");
-    if level != smu::GfxLevel::Auto {
+    let level = crate::amdgpu_dpm_level::boot_soft_limit_level_from_args("navi31");
+    if level != ForcedLevel::Auto {
         let _ = queue_level(level);
     }
 }
@@ -690,7 +690,7 @@ pub fn seed(limits: Option<Limits>) {
             metrics: None,
             limits,
             ppt_limit_w: None,
-            gfx_level: smu::GfxLevel::Auto,
+            level: ForcedLevel::Auto,
             error: None,
         });
     }
