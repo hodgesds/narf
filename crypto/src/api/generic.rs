@@ -1219,11 +1219,22 @@ fn p256_scalar(sk: &[u8]) -> Result<crate::p256::scalar::Scalar, CryptoError> {
         .ok_or(CryptoError::BadKey)
 }
 
-/// ECDSA over P-256 on a 32-byte digest (Linux `ecdsa-nist-p256`).
-/// Private key: the 32-byte big-endian scalar. Public key: the 65-byte
-/// uncompressed SEC1 point. Signature: `r ‖ s`, 32 bytes each (IEEE
-/// P1363). Signing is RFC 6979 deterministic and needs the crate's
-/// `ecdsa-sign` feature.
+/// The 32-byte digest input of P-256 ECDSA for a digest of any length
+/// (FIPS 186-5 `bits2int`, as Linux `ecdsa_verify` takes it): the
+/// leftmost 32 bytes of a longer one, a shorter one as an integer.
+pub(super) fn p256_digest(msg: &[u8]) -> [u8; 32] {
+    let mut d = [0u8; 32];
+    let take = msg.len().min(32);
+    d[32 - take..].copy_from_slice(&msg[..take]);
+    d
+}
+
+/// ECDSA over P-256 (Linux `ecdsa-nist-p256`) on a digest of any
+/// length ([`p256_digest`]). Private key: the 32-byte big-endian
+/// scalar. Public key: the 65-byte uncompressed SEC1 point. Signature:
+/// `r ‖ s`, 32 bytes each (IEEE P1363). Signing is RFC 6979
+/// deterministic (its nonce derivation keyed with HMAC-SHA-256 whatever
+/// the digest) and needs the crate's `ecdsa-sign` feature.
 struct EcdsaP256;
 
 impl SigImpl for EcdsaP256 {
@@ -1240,18 +1251,15 @@ impl SigImpl for EcdsaP256 {
     }
 
     fn sign(&self, sk: &[u8], msg: Vec<u8>, ctx: &[u8], _rnd: &[u8]) -> CryptoFuture {
-        if !ctx.is_empty() || msg.len() != 32 {
+        if !ctx.is_empty() {
             return ready(Err(CryptoError::BadLength));
         }
         #[cfg(feature = "ecdsa-sign")]
         {
-            let (Ok(d), Ok(digest)) = (
-                <[u8; 32]>::try_from(sk),
-                <[u8; 32]>::try_from(msg.as_slice()),
-            ) else {
+            let Ok(d) = <[u8; 32]>::try_from(sk) else {
                 return ready(Err(CryptoError::BadKey));
             };
-            match crate::p256::ecdsa::sign_p256(&d, &digest) {
+            match crate::p256::ecdsa::sign_p256(&d, &p256_digest(&msg)) {
                 Some((r, s)) => {
                     let mut out = r.to_vec();
                     out.extend_from_slice(&s);
@@ -1262,7 +1270,7 @@ impl SigImpl for EcdsaP256 {
         }
         #[cfg(not(feature = "ecdsa-sign"))]
         {
-            let _ = sk;
+            let _ = (sk, msg);
             ready(Err(CryptoError::NotFound))
         }
     }
@@ -1271,9 +1279,10 @@ impl SigImpl for EcdsaP256 {
         if !ctx.is_empty() {
             return ready(Err(CryptoError::BadLength));
         }
-        let (Ok(digest), true) = (<[u8; 32]>::try_from(msg.as_slice()), sig.len() == 64) else {
+        if sig.len() != 64 {
             return ready(Err(CryptoError::Auth));
-        };
+        }
+        let digest = p256_digest(&msg);
         let mut r = [0u8; 32];
         let mut s = [0u8; 32];
         r.copy_from_slice(&sig[..32]);
@@ -1731,6 +1740,7 @@ pub fn register_all() -> Vec<String> {
         .into_iter()
         .chain(kem_algorithms())
         .chain(crate::mldsa::api::algorithms())
+        .chain(super::asym::algorithms())
     {
         let driver = info.driver.clone();
         if let Err(CryptoError::SelfTest) = super::register(info, imp) {

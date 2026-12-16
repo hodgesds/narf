@@ -792,12 +792,15 @@ pub(crate) struct KppVector {
 }
 
 /// Raw public-key encryption vector: `encrypt(pk, msg) == ct` and
-/// `decrypt(sk, ct) == msg`.
+/// `decrypt(sk, ct) == msg`. With `randomized` (PKCS #1 v1.5 padding)
+/// encryption cannot reproduce `ct`; its output must instead be
+/// `ct`-sized and decrypt to `msg`.
 pub(crate) struct AkVector {
     pub pk: &'static str,
     pub sk: &'static str,
     pub msg: &'static str,
     pub ct: &'static str,
+    pub randomized: bool,
 }
 
 /// DRBG vector in the CAVS shape (Linux `struct drbg_testvec`):
@@ -831,16 +834,19 @@ pub(crate) struct KemVector {
 }
 
 fn sig_vectors(name: &str) -> Option<&'static [SigVector]> {
-    super::generic::sig_kat(name).or_else(|| crate::slhdsa::api::sig_kat(name))
+    super::generic::sig_kat(name)
+        .or_else(|| crate::slhdsa::api::sig_kat(name))
+        .or_else(|| super::asym_kat::sig_kat(name))
 }
 
 fn kpp_vectors(name: &str) -> Option<&'static [KppVector]> {
-    super::generic::kpp_kat(name).or_else(|| crate::x25519::api::kpp_kat(name))
+    super::generic::kpp_kat(name)
+        .or_else(|| crate::x25519::api::kpp_kat(name))
+        .or_else(|| super::asym_kat::kpp_kat(name))
 }
 
 fn ak_vectors(name: &str) -> Option<&'static [AkVector]> {
-    let _ = name;
-    None
+    super::asym_kat::ak_kat(name)
 }
 
 fn rng_vectors(name: &str) -> Option<&'static [RngVector]> {
@@ -1278,9 +1284,13 @@ fn kpp_ok(k: &dyn super::KppImpl, t: &KppVector) -> bool {
 }
 
 fn ak_ok(a: &dyn super::AkcipherImpl, t: &AkVector) -> bool {
-    let (msg, ct) = (unhex(t.msg), unhex(t.ct));
-    run_sync(a.encrypt(&unhex(t.pk), msg.clone())).is_ok_and(|c| c == ct)
-        && run_sync(a.decrypt(&unhex(t.sk), ct)).is_ok_and(|m| m == msg)
+    let (pk, sk, msg, ct) = (unhex(t.pk), unhex(t.sk), unhex(t.msg), unhex(t.ct));
+    let enc_ok = match run_sync(a.encrypt(&pk, msg.clone())) {
+        Ok(c) if !t.randomized => c == ct,
+        Ok(c) => c.len() == ct.len() && run_sync(a.decrypt(&sk, c)).is_ok_and(|m| m == msg),
+        Err(_) => false,
+    };
+    enc_ok && run_sync(a.decrypt(&sk, ct)).is_ok_and(|m| m == msg)
 }
 
 fn rng_ok(r: &dyn super::RngImpl, t: &RngVector) -> bool {
@@ -1485,14 +1495,16 @@ fn pick_key(rng: &mut Prng, info: &AlgInfo) -> Vec<u8> {
 /// Cross-check `imp` against `reference` (the generic implementation
 /// of the same algorithm) on `iters` pseudorandom requests. Hashes,
 /// skciphers and AEADs are compared output for output (AEADs also
-/// for opening their own output and refusing a corrupted tag); other
-/// kinds rely on their known-answer vectors and return true.
+/// for opening their own output and refusing a corrupted tag), a
+/// deterministic akcipher (raw RSA) on [`AKCIPHER_FUZZ_ITERS`] random
+/// values under its vector key in both directions; other kinds rely on
+/// their known-answer vectors and return true.
 pub fn fuzz(info: &AlgInfo, imp: &Imp, reference: &Imp, iters: usize) -> bool {
     if let Some(agreed) = super::templates_net::fuzz(info, imp, reference, iters) {
         return agreed;
     }
     let mut rng = Prng(seed_of(&info.driver));
-    for _ in 0..iters {
+    for done in 0..iters {
         let key = pick_key(&mut rng, info);
         let ok = match (imp, reference) {
             (Imp::Hash(a), Imp::Hash(b)) => {
@@ -1571,6 +1583,27 @@ pub fn fuzz(info: &AlgInfo, imp: &Imp, reference: &Imp, iters: usize) -> bool {
                     _ => false,
                 }
             }
+            (Imp::Akcipher(a), Imp::Akcipher(b)) => {
+                let Some(t) = ak_vectors(&info.name).and_then(|v| v.iter().find(|t| !t.randomized))
+                else {
+                    return true;
+                };
+                if done >= AKCIPHER_FUZZ_ITERS {
+                    return true;
+                }
+                let (pk, sk) = (unhex(t.pk), unhex(t.sk));
+                // A leading zero byte keeps x below n; a set bit in the
+                // next keeps it above 1.
+                let mut x = rng.bytes(unhex(t.ct).len());
+                x[0] = 0;
+                x[1] |= 1;
+                let e = run_sync(a.encrypt(&pk, x.clone()));
+                let d = run_sync(a.decrypt(&sk, x.clone()));
+                e.is_ok()
+                    && d.is_ok()
+                    && e == run_sync(b.encrypt(&pk, x.clone()))
+                    && d == run_sync(b.decrypt(&sk, x))
+            }
             _ => return true,
         };
         if !ok {
@@ -1579,3 +1612,7 @@ pub fn fuzz(info: &AlgInfo, imp: &Imp, reference: &Imp, iters: usize) -> bool {
     }
     true
 }
+
+/// Akcipher iterations of [`fuzz`]: each is a private operation on
+/// both implementations, far dearer than a hash.
+pub const AKCIPHER_FUZZ_ITERS: usize = 4;
