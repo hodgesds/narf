@@ -308,8 +308,14 @@ kernel_test_in!(
 fn perdomain_block_device_dma_blocks_then_restores() -> TestResult {
     with_model(&MODEL, || {
         let bdf = Bdf::new(0x7a, 0, 0);
-        if iommu::block_device_dma(bdf) != Err(IoError::NotMapped) {
-            return Err("a device without a default domain reported blocked");
+        // Never attached: blocked by construction in PerDomain.
+        if iommu::block_device_dma(bdf) != Ok(iommu::DmaBlock::Blocked)
+            || !iommu::device_dma_blocked(bdf)
+        {
+            return Err("a never-attached device not reported blocked");
+        }
+        if !MODEL.events().contains(&ModelEvent::BlockUnattached) {
+            return Err("enable_per_domain did not block unattached devices");
         }
         let domain = iommu::default_domain(bdf).map_err(|_| "default domain")?;
         let dev = DmaDevice::coherent().with_iommu_domain(domain.clone());
@@ -376,4 +382,23 @@ fn identity_block_device_dma_is_untranslated() -> TestResult {
 kernel_test_in!(
     "io/iommu/perdomain",
     identity_block_device_dma_is_untranslated
+);
+
+fn perdomain_entry_refused_when_blocking_fails() -> TestResult {
+    iommu::__reset_for_test();
+    MODEL.clear();
+    MODEL.set_fail_block(true);
+    let refused = iommu::enable_per_domain(&MODEL);
+    MODEL.set_fail_block(false);
+    let mode = iommu::mode();
+    iommu::__reset_for_test();
+    MODEL.clear();
+    if refused != Err(IoError::Timeout) || mode != iommu::IommuMode::Disabled {
+        return TestResult::Fail("per-domain entered although blocking failed");
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "io/iommu/perdomain",
+    perdomain_entry_refused_when_blocking_fails
 );

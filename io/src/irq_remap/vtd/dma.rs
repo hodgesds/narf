@@ -13,7 +13,7 @@ use core::sync::atomic::{fence, Ordering};
 
 use narf_acpi::{DmarScope, DMAR_SCOPE_BRIDGE, DMAR_SCOPE_ENDPOINT};
 use narf_arch::x86_64::vtd::{
-    ContextEntry, QiDesc, RootEntry, CTX_AW_48BIT, CTX_AW_MASK, QI_GRAN_DOMAIN, QI_GRAN_GLOBAL,
+    ContextEntry, QiDesc, RootEntry, CTX_AW_48BIT, QI_GRAN_DOMAIN, QI_GRAN_GLOBAL,
 };
 
 use crate::{
@@ -35,7 +35,6 @@ const CAP_CACHING: u64 = 1 << 7;
 const CAP_DRAIN_READ: u64 = 1 << 55;
 const CAP_DRAIN_WRITE: u64 = 1 << 54;
 const ECAP_COHERENT: u64 = 1;
-const ECAP_PASSTHROUGH: u64 = 1 << 6;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum EnableError {
@@ -48,26 +47,26 @@ pub enum EnableError {
 
 pub(super) struct Root {
     top: Pages,
-    identity: Pages,
+    /// Template context table copied for a bus on first attach: every
+    /// entry absent (present bit clear), so an unattached requester
+    /// faults instead of passing through to all of RAM (Linux's
+    /// blocking domain). This backend is only enabled for per-domain
+    /// mode, so there is no identity/passthrough default to preserve.
+    blocked: Pages,
     contexts: Vec<(u8, Pages)>,
     failed: bool,
 }
 
 impl Root {
-    fn new(identity_domain: u16, unit_cap: u64) -> Result<Self, IoError> {
+    fn new() -> Result<Self, IoError> {
         let top = Pages::new(0)?;
-        let identity = Pages::new(0)?;
-        let mut context = ContextEntry::passthrough(identity_domain);
-        // Passthrough uses the unit's largest supported address width.
-        // The caller has already checked that SAGAW includes four levels.
-        let largest_aw = ((unit_cap >> 8) & 0x1f).ilog2();
-        context.hi = (context.hi & !CTX_AW_MASK) | u64::from(largest_aw);
-        let bus_entry = RootEntry::present(identity.phys);
-        initialize_page(&identity, context.lo, context.hi);
+        let blocked = Pages::new(0)?;
+        let bus_entry = RootEntry::present(blocked.phys);
+        initialize_page(&blocked, 0, 0);
         initialize_page(&top, bus_entry.lo, bus_entry.hi);
         Ok(Self {
             top,
-            identity,
+            blocked,
             contexts: Vec::new(),
             failed: false,
         })
@@ -81,7 +80,7 @@ impl Root {
             .try_reserve(1)
             .map_err(|_| IoError::NoMemory)?;
         let context = Pages::new(0)?;
-        let src = narf_memory::PhysAddr::new(self.identity.phys).kernel_ptr::<u8>();
+        let src = narf_memory::PhysAddr::new(self.blocked.phys).kernel_ptr::<u8>();
         let dst = narf_memory::PhysAddr::new(context.phys).kernel_mut_ptr::<u8>();
         // SAFETY: the immutable default and new bus context are distinct
         // owned pages. All requester entries are preserved until changed
@@ -187,8 +186,8 @@ impl Unit {
         store_entry(page, index, 0, 0);
         let result = (|| {
             if entry.is_present() {
-                // Before replacing a default passthrough context, drain
-                // DMA and forget its cached domain as well as the new one.
+                // Before replacing a default blocking context, drain
+                // DMA and forget any cached entry as well as the new one.
                 self.invalidate_contexts(None)?;
                 store_entry(page, index, entry.lo, entry.hi);
             }
@@ -316,6 +315,14 @@ impl IommuHw for VtdDma<'_> {
             .program_context(bdf, ContextEntry::default(), domain)
     }
 
+    fn block_unattached(&self) -> Result<(), IoError> {
+        // Blocked by construction: `enable` installs root tables whose
+        // default context entries are absent before translation is
+        // switched on, and `detach` clears the entry again. There is
+        // no passthrough entry to revoke here.
+        Ok(())
+    }
+
     fn flush_iotlb(&self, domain: u16, _iova: u64, _len: u64) -> Result<(), IoError> {
         for unit in &self.chip.units {
             unit.flush_domain(domain)?;
@@ -385,23 +392,20 @@ pub(crate) fn enable() -> Result<&'static dyn IommuHw, EnableError> {
     for unit in &chip.units {
         let bits = ((unit.cap >> 16) & 0x3f) as u8 + 1;
         let nd = unit.cap & 7;
-        if unit.cap & CAP_48_BIT == 0
-            || unit.regs.read64(DMAR_ECAP_REG) & ECAP_PASSTHROUGH == 0
-            || bits < 32
-            || nd > 6
-        {
+        // No ECAP.PT requirement: unattached devices get absent
+        // (blocking) contexts, never passthrough ones.
+        if unit.cap & CAP_48_BIT == 0 || bits < 32 || nd > 6 {
             return Err(EnableError::UnsupportedUnit);
         }
         iova_bits = iova_bits.min(bits);
         domain_limit = domain_limit.min(1 << (4 + 2 * nd));
     }
-    // Reserve the highest supported ID for the startup passthrough context.
-    // Domain zero stays reserved for VT-d caching mode.
-    domain_limit -= 1;
+    // Domain zero stays reserved for VT-d caching mode; no ID is
+    // reserved for a passthrough context any more.
     let roots = chip
         .units
         .iter()
-        .map(|unit| Root::new(domain_limit as u16, unit.cap))
+        .map(|_| Root::new())
         .collect::<Result<Vec<_>, _>>()
         .map_err(|_| EnableError::NoMemory)?;
     // Publish ownership before loading any root pointer. Even on failure,
