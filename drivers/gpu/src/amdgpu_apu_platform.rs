@@ -21,6 +21,15 @@
 //!      (`publish_dram_addr`) and retain owner and mailbox in [`TELEMETRY`];
 //!   4. publish the hwmon node.
 //!
+//! The same retained owner carries the APU perf level
+//! (`amdgpu_dpm_level::apu::ApuDpm`): `power_dpm_force_performance_level`
+//! ([`performance_level`], [`request_level`]) and the `pp_dpm_*` files
+//! ([`pp_dpm_names`], [`pp_dpm`]) send their messages through the route
+//! that owns the mailbox, under the same locks as a sensor read. The level
+//! starts at `auto`, as in Linux; a non-`auto` `amdgpu.performance_level=`
+//! is applied once the PMFW answers (at attach on the register route, by
+//! [`apply_boot_level`] from the graphics bring-up on a coordinator).
+//!
 //! # Sensors on demand
 //!
 //! No task refreshes telemetry. As in Linux, a hwmon read asks for what
@@ -91,16 +100,21 @@
 //! no APU test hardware is known on Daniel's side.
 
 use alloc::{boxed::Box, string::String, vec::Vec};
-use core::sync::atomic::{AtomicBool, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 
 use narf_driver_runtime::DmaBuffer;
 use narf_filesystem::FsError;
 use narf_lib::mutex::Mutex;
 
 use crate::amdgpu::SmuRegsOwned;
+use crate::amdgpu_dpm_level::apu::{ApuDpm, DpmSmu};
+use crate::amdgpu_dpm_level::apu_tables::{Clocks, DpmClocks, DpmMsg, Generation};
+use crate::amdgpu_dpm_level::{ForcedLevel, GpuClass};
+use crate::amdgpu_pp_dpm::Clock;
 use crate::amdgpu_smu::{detect_version, SmuMmio, SmuVersion};
 use crate::amdgpu_smu_apu_telemetry::{
-    layouts, ApuError, ApuMetrics, ApuTelemetryOwner, MetricsBuffer, MetricsLayout,
+    layouts, ApuError, ApuMetrics, ApuTelemetryOwner, Coordinator, MetricsBuffer, MetricsLayout,
+    TableMailbox,
 };
 
 /// Attach attempted (succeeded or refused): `start()` runs once, and
@@ -115,8 +129,19 @@ static ATTACHED: AtomicBool = AtomicBool::new(false);
 struct Retained {
     owner: &'static mut ApuTelemetryOwner<DmaBuffer>,
     route: Route,
+    /// The perf-level state (`smu_dpm_context`), changed only through the
+    /// same mailbox, under the same lock.
+    dpm: ApuDpm,
 }
 static TELEMETRY: Mutex<Option<Retained>> = Mutex::new(None);
+
+/// The last accepted `power_dpm_force_performance_level`, readable without
+/// the mailbox (`ForcedLevel::code`).
+static LEVEL: AtomicU8 = AtomicU8::new(ForcedLevel::Auto.code());
+
+/// `amdgpu.performance_level=` was considered: once per boot, on the first
+/// PMFW lifetime.
+static BOOT_LEVEL: AtomicBool = AtomicBool::new(false);
 
 /// How the owner's table messages reach PMFW.
 enum Route {
@@ -199,6 +224,202 @@ pub(crate) async fn read_metrics() -> Result<ApuMetrics, ApuError> {
         return Err(ApuError::Unavailable);
     };
     crate::amdgpu_smu_apu_telemetry::read(retained.owner, mailbox, narf_time::monotonic_ns())
+}
+
+/// A perf-level failure as the sysfs file returns it: no attached owner or
+/// no live coordinator is `NoDevice`, anything else `InvalidData`.
+fn dpm_error(error: ApuError) -> FsError {
+    match error {
+        ApuError::NotPublished | ApuError::Unavailable => FsError::NoDevice,
+        _ => FsError::InvalidData,
+    }
+}
+
+/// The perf-level owner's PMFW over the register mailbox (Renoir,
+/// Rembrandt, Phoenix without native graphics).
+struct RegisterSmu<'a, B: MetricsBuffer, M: SmuMmio> {
+    owner: &'a mut ApuTelemetryOwner<B>,
+    mailbox: &'a mut M,
+}
+
+impl<B: MetricsBuffer, M: SmuMmio> DpmSmu for RegisterSmu<'_, B, M> {
+    async fn send(&mut self, msg: DpmMsg, arg: u32) -> Result<u32, FsError> {
+        let generation = Generation::for_layout(self.owner.layout());
+        let id = generation.message(msg).ok_or(FsError::Unsupported)?;
+        let mp1_base = self.owner.mp1_base();
+        crate::amdgpu_smu::send_message_get(&mut *self.mailbox, mp1_base, id, arg)
+            .map_err(|_| FsError::InvalidData)
+    }
+    async fn dpm_clocks(&mut self) -> Result<DpmClocks, FsError> {
+        self.owner.dpm_clocks(&mut *self.mailbox).map_err(dpm_error)
+    }
+    async fn clocks(&mut self) -> Result<Clocks, FsError> {
+        let now = narf_time::monotonic_ns();
+        crate::amdgpu_smu_apu_telemetry::read(&mut *self.owner, &mut *self.mailbox, now)
+            .map_err(dpm_error)?;
+        self.owner.clocks().ok_or(FsError::InvalidData)
+    }
+}
+
+/// The perf-level owner's PMFW through the native coordinator (Raphael,
+/// Strix Point, native Phoenix); `None` when no coordinator holds the
+/// mailbox now.
+struct CoordinatorSmu<'a, B: MetricsBuffer, C: TableMailbox> {
+    owner: &'a mut ApuTelemetryOwner<B>,
+    mailbox: Option<&'a mut C>,
+}
+
+impl<B: MetricsBuffer, C: TableMailbox> DpmSmu for CoordinatorSmu<'_, B, C> {
+    async fn send(&mut self, msg: DpmMsg, arg: u32) -> Result<u32, FsError> {
+        let mailbox = self.mailbox.as_deref_mut().ok_or(FsError::NoDevice)?;
+        mailbox.dpm(msg, arg).await.map_err(dpm_error)
+    }
+    async fn dpm_clocks(&mut self) -> Result<DpmClocks, FsError> {
+        let mailbox = self.mailbox.as_deref_mut().ok_or(FsError::NoDevice)?;
+        self.owner.dpm_clocks_with(mailbox).await.map_err(dpm_error)
+    }
+    async fn clocks(&mut self) -> Result<Clocks, FsError> {
+        let now = narf_time::monotonic_ns();
+        let mailbox = self.mailbox.as_deref_mut();
+        crate::amdgpu_smu_apu_telemetry::read_with(&mut *self.owner, mailbox, now)
+            .await
+            .map_err(dpm_error)?;
+        self.owner.clocks().ok_or(FsError::InvalidData)
+    }
+}
+
+/// One perf-level operation on the retained owner.
+#[derive(Clone, Copy)]
+enum Op {
+    /// `power_dpm_force_performance_level` store.
+    Level(ForcedLevel),
+    /// A `pp_dpm_*` show.
+    Show(Clock),
+}
+
+async fn on(dpm: &mut ApuDpm, smu: &mut impl DpmSmu, op: Op) -> Result<String, FsError> {
+    match op {
+        Op::Level(level) => {
+            let result = dpm.set_level(smu, level).await;
+            LEVEL.store(dpm.level().code(), Ordering::Release);
+            result.map(|()| String::new())
+        }
+        Op::Show(clock) => dpm.pp_dpm(smu, clock).await,
+    }
+}
+
+/// Run `op` through whichever route owns the mailbox, taking the locks in
+/// [`read_metrics`]' order.
+async fn operate(op: Op) -> Result<String, FsError> {
+    if COORDINATED.load(Ordering::Acquire) {
+        let mut graphics = crate::amdgpu_platform::graphics_owner().await;
+        let mut slot = TELEMETRY.lock().await;
+        let Retained { owner, dpm, .. } = slot.as_mut().ok_or(FsError::NoDevice)?;
+        let mut mailbox = graphics.apu_table_mailbox();
+        let mut smu = CoordinatorSmu {
+            owner: &mut **owner,
+            mailbox: mailbox.as_mut(),
+        };
+        return on(dpm, &mut smu, op).await;
+    }
+    let mut slot = TELEMETRY.lock().await;
+    let Retained { owner, route, dpm } = slot.as_mut().ok_or(FsError::NoDevice)?;
+    let Route::Registers(mailbox) = route else {
+        return Err(FsError::NoDevice);
+    };
+    let mut smu = RegisterSmu {
+        owner: &mut **owner,
+        mailbox,
+    };
+    on(dpm, &mut smu, op).await
+}
+
+/// `power_dpm_force_performance_level` show: the last accepted level.
+pub(crate) fn performance_level() -> &'static str {
+    ForcedLevel::from_code(LEVEL.load(Ordering::Acquire))
+        .unwrap_or(ForcedLevel::Auto)
+        .name()
+}
+
+/// `power_dpm_force_performance_level` store: an unknown spelling is
+/// `InvalidData` before any message.
+pub(crate) fn request_level(text: &str) -> Result<(), FsError> {
+    let level = ForcedLevel::parse(text)?;
+    narf_filesystem::wait_sync(operate(Op::Level(level))).map(|_| ())
+}
+
+/// One `pp_dpm_*` show.
+pub(crate) fn pp_dpm(clock: Clock) -> Result<String, FsError> {
+    narf_filesystem::wait_sync(operate(Op::Show(clock)))
+}
+
+/// The `pp_dpm_*` files of the discovered APU; none without one.
+pub(crate) fn pp_dpm_names() -> &'static [&'static str] {
+    let mp1 = crate::amdgpu::with_controller(|gpu| {
+        if !gpu.is_apu() {
+            return None;
+        }
+        use crate::amdgpu_discovery::{find_ip, HW_ID_MP1};
+        let mp1 = find_ip(&gpu.ip_blocks, HW_ID_MP1, 0)?;
+        Some((mp1.major, mp1.minor, mp1.revision))
+    })
+    .flatten();
+    names_for_mp1(mp1)
+}
+
+/// The `pp_dpm_*` files for a discovered MP1 IP version.
+fn names_for_mp1(mp1: Option<(u8, u8, u8)>) -> &'static [&'static str] {
+    match mp1.and_then(MetricsLayout::for_mp1) {
+        Some(layout) => crate::amdgpu_dpm_level::apu::pp_dpm_names(Generation::for_layout(layout)),
+        None => &[],
+    }
+}
+
+/// The boot option's level when it is not Linux's `auto`; considered once.
+fn boot_level() -> Option<ForcedLevel> {
+    if BOOT_LEVEL.swap(true, Ordering::AcqRel) {
+        return None;
+    }
+    let level = crate::amdgpu_dpm_level::boot_level_from_args(GpuClass::Apu, "APU");
+    (level != ForcedLevel::Auto).then_some(level)
+}
+
+fn report_boot_level(level: ForcedLevel, result: Result<String, FsError>) {
+    use core::fmt::Write as _;
+    if let Err(error) = result {
+        let _ = writeln!(
+            narf_console::Writer,
+            "amdgpu: APU performance level {} refused ({error:?}); keeping {}",
+            level.name(),
+            performance_level()
+        );
+    }
+}
+
+/// `amdgpu.performance_level=` on the native coordinator's first PMFW
+/// lifetime, called by the graphics bring-up with the graphics owner held
+/// once the coordinator answers. Linux boots at `auto` and sends nothing
+/// for it (`smu_adjust_power_state_dynamic` sees no change); neither does
+/// this. A register-route APU applies it at attach instead.
+pub(crate) async fn apply_boot_level(mut mailbox: Coordinator<'_>) {
+    if !COORDINATED.load(Ordering::Acquire) {
+        return;
+    }
+    let Some(level) = boot_level() else {
+        return;
+    };
+    let mut slot = TELEMETRY.lock().await;
+    let result = match slot.as_mut() {
+        Some(Retained { owner, dpm, .. }) => {
+            let mut smu = CoordinatorSmu {
+                owner: &mut **owner,
+                mailbox: Some(&mut mailbox),
+            };
+            on(dpm, &mut smu, Op::Level(level)).await
+        }
+        None => Err(FsError::NoDevice),
+    };
+    report_boot_level(level, result);
 }
 
 /// Where a hwmon read gets its metrics: the retained owner in production.
@@ -384,6 +605,11 @@ pub(crate) fn attach() {
         narf_console::Writer,
         "amdgpu: APU telemetry attached ({layout:?}, sensors on demand)"
     );
+    // The BIOS-resident PMFW answers now: the boot level goes the sysfs
+    // write's way.
+    if let Some(level) = boot_level() {
+        report_boot_level(level, narf_filesystem::wait_sync(operate(Op::Level(level))));
+    }
 }
 
 /// The PMFW interface check of the register route: Renoir and Phoenix
@@ -446,7 +672,8 @@ fn retain(owner: &'static mut ApuTelemetryOwner<DmaBuffer>, route: Route) -> boo
     let Some(mut slot) = TELEMETRY.try_lock() else {
         return false;
     };
-    *slot = Some(Retained { owner, route });
+    let dpm = ApuDpm::new(Generation::for_layout(owner.layout()));
+    *slot = Some(Retained { owner, route, dpm });
     drop(slot);
     if let Some(index) = crate::amdgpu_hwmon::publish(attributes(), |name| {
         narf_filesystem::wait_sync(show(&mut Owner, name))

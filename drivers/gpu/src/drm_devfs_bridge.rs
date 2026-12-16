@@ -2499,11 +2499,9 @@ impl AmdgpuCard {
                     && crate::amdgpu::is_navi31()))
     }
     /// A Renoir/Rembrandt/Raphael/Phoenix/Strix APU, served by the APU
-    /// telemetry owner. RDNA2 APUs match the APU profile list;
-    /// Renoir/Phoenix/Strix match the family fallback. An APU card with
-    /// an attached telemetry owner: Phoenix registers no DRM card, and
-    /// Strix attaches no telemetry, so neither reaches here with a class
-    /// node to mirror.
+    /// telemetry and perf-level owner (`amdgpu_apu_platform`). RDNA2 APUs
+    /// match the APU profile list; Renoir/Phoenix/Strix match the family
+    /// fallback. Phoenix registers no DRM card, so it never reaches here.
     fn apu(&self) -> bool {
         crate::amdgpu::is_apu_pci_id(self.vid, self.did)
             || crate::amdgpu::family_for_pci_id(self.vid, self.did).is_some_and(|f| f.is_apu())
@@ -2676,6 +2674,8 @@ impl crate::drm_registry::DrmCard for AmdgpuCard {
             crate::amdgpu_rdna2_power_controls::level()
         } else if self.rdna3() {
             crate::amdgpu_navi31_power::level()
+        } else if self.apu() {
+            crate::amdgpu_apu_platform::performance_level()
         } else {
             "auto"
         }
@@ -2687,6 +2687,8 @@ impl crate::drm_registry::DrmCard for AmdgpuCard {
             crate::amdgpu_rdna2_power_controls::request_level(level)
         } else if self.rdna3() {
             crate::amdgpu_navi31_power::request_level(level)
+        } else if self.apu() {
+            crate::amdgpu_apu_platform::request_level(level)
         } else {
             Err(FsError::Unsupported)
         }
@@ -2743,6 +2745,9 @@ impl crate::drm_registry::DrmCard for AmdgpuCard {
             ]
         } else if self.rdna2() {
             &["pp_dpm_sclk", "pp_dpm_mclk", "pp_dpm_fclk", "pp_dpm_socclk"]
+        } else if self.apu() {
+            // The APU perf-level owner's files for the discovered MP1.
+            crate::amdgpu_apu_platform::pp_dpm_names()
         } else {
             &[]
         }
@@ -2756,6 +2761,8 @@ impl crate::drm_registry::DrmCard for AmdgpuCard {
             narf_filesystem::wait_sync(crate::amdgpu_navi22_power::pp_dpm(clock))
         } else if self.rdna3() {
             narf_filesystem::wait_sync(crate::amdgpu_navi31_power::pp_dpm(clock))
+        } else if self.apu() {
+            crate::amdgpu_apu_platform::pp_dpm(clock)
         } else {
             Err(FsError::Unsupported)
         }
@@ -2814,11 +2821,11 @@ impl crate::drm_registry::DrmCard for AmdgpuCard {
             crate::amdgpu_navi31_power::publish_device_hwmon(dev_kobj);
         } else if self.apu() {
             // The Linux APU set (temp1/in0/in1/freq1), mirroring the
-            // class node. No power caps and no pp_dpm_* on an APU.
+            // class node. No power caps on an APU.
             crate::amdgpu_apu_platform::publish_device_hwmon(dev_kobj);
         }
-        // Strix attaches no telemetry and Vega/Navi1 have no SMU owner
-        // at all, so neither has a class node to mirror under the device.
+        // Vega/Navi1 have no SMU owner at all, so no class node to mirror
+        // under the device.
     }
 }
 

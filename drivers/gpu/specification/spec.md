@@ -5951,12 +5951,22 @@ on the PMFW version. The same node is published under the DRM device
 directory (`.../device/hwmon/hwmon<N>`), the Linux path, with the same
 attributes, for every APU that registers a DRM card (Renoir/Cezanne/
 Rembrandt/Raphael); Phoenix registers no DRM card, so it has the class
-node only. There are no `pp_dpm_*` files on an APU yet: no DPM-level
-enumeration exists for the V12/V13 SMU (the `GetDpmFreqByIndex` message
-exists, but the count semantics, the Phoenix PPCLK ids — Phoenix
-renumbers some — and a memory-clock current for the `mclk` mark are all
-unverified), and the Linux APU set has no power caps, so `power1_cap`
-is not applicable rather than blocked. The owner does not itself register the
+node only. The card's `power_dpm_force_performance_level` and the device
+node's `pp_dpm_*` files are the APU perf-level owner
+(`amdgpu_apu_platform::{performance_level, request_level, pp_dpm,
+pp_dpm_names}`): its `ApuDpm` is retained with the telemetry owner in
+`TELEMETRY`, every operation goes through the route that owns the mailbox
+in the sensor read's lock order (graphics owner, then `TELEMETRY`), the
+level reads back from an atomic without the mailbox, and the files follow
+the discovered MP1 (`MetricsLayout::for_mp1`; none without an APU
+controller). `pp_dpm_*` writes stay `Unsupported`: Linux takes them only
+under `manual`, through `*_force_clk_levels`, which is not implemented. A
+non-`auto` `amdgpu.performance_level=` is applied once per boot: at attach
+on the register route, and by `apply_boot_level` from the Raphael, Phoenix
+and Strix GFX gate (graphics owner held) on a coordinator; Linux, booting
+at `auto`, sends nothing then. Phoenix and Strix register no DRM card, so
+their owner has no sysfs file yet. The Linux APU set has no power caps, so
+`power1_cap` is not applicable rather than blocked. The owner does not itself register the
 `gpu_temp_mc` provider: `amdgpu_smu_temp::gpu_temp_mc` consults its
 snapshot after the discrete owners'.
 
