@@ -108,9 +108,19 @@ SECTIONS
 
     .boot : ALIGN(4K) {
         __boot_start = .;
+        /* bzImage 64-bit entry at image offset 0x200 (#4008): the
+         * Linux boot protocol enters the protected-mode payload at
+         * code32_start + 0x200, so the kexec shim sits exactly there
+         * and the first 512 bytes of the image are padding no entry
+         * protocol executes. The ASSERT at the end of this file
+         * pins the offset so a layout change cannot silently move
+         * the entry. */
+        . += 0x200;
+        __bzimage_entry = .;
+        KEEP(*(.boot.bzimage))
         /* Multiboot2 header must live in the first 32 KiB of the
-         * file; placing it at the head of the first PT_LOAD section
-         * keeps it well inside that window. */
+         * file; it follows the ~140-byte shim in the first PT_LOAD
+         * section, still well inside that window. */
         KEEP(*(.multiboot2_header))
         KEEP(*(.boot .boot.*))
         __boot_end = .;
@@ -379,6 +389,8 @@ KASLR_SLIDE_MASK = KASLR_ENABLE * (
     + (KASLR_SLIDE_SLACK >= 0x00600000) * 0x00400000
     + (KASLR_SLIDE_SLACK >= 0x00200000) * 0x00200000);
 
+ASSERT(__bzimage_entry - __kernel_start == 0x200,
+       "bzImage entry shim must sit at image offset 0x200")
 ASSERT(__boot_end <= __text_start - KERNEL_VIRT_BASE,
        "linker: .boot section must come before .text — see build/ §4")
 

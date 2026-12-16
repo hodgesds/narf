@@ -2,8 +2,9 @@
 // SPDX-FileCopyrightText: NARF contributors
 // Linux kernel credits: see LICENSES.md.
 
-//! x86_64 boot-protocol handoffs (PVH + multiboot2).
+//! x86_64 boot-protocol handoffs (PVH + multiboot2 + bzImage/kexec).
 
+pub mod bzimage;
 pub mod multiboot2;
 pub mod pvh;
 
@@ -68,6 +69,31 @@ static mut KERNEL_MAP_TPM_FINAL: [MemRegion; MAX_MEM_REGIONS + 10] = [MemRegion 
     len: 0,
     kind: MemRegionKind::Reserved,
 }; MAX_MEM_REGIONS + 10];
+
+/// The bzImage map after the loaded kernel image is carved out of
+/// usable RAM (see `parse_raw_bzimage`). Each of the three bzImage
+/// carves (kernel, initrd, zero page) adds at most two regions, the
+/// same accounting as the firmware carves above.
+static mut BZIMAGE_MAP_KERNEL: [MemRegion; MAX_MEM_REGIONS + 2] = [MemRegion {
+    start: PhysAddr::new(0),
+    len: 0,
+    kind: MemRegionKind::Reserved,
+}; MAX_MEM_REGIONS + 2];
+/// The bzImage map after the initrd is carved out of
+/// [`BZIMAGE_MAP_KERNEL`]'s.
+static mut BZIMAGE_MAP_INITRD: [MemRegion; MAX_MEM_REGIONS + 4] = [MemRegion {
+    start: PhysAddr::new(0),
+    len: 0,
+    kind: MemRegionKind::Reserved,
+}; MAX_MEM_REGIONS + 4];
+/// The bzImage map after the zero page itself is carved out of
+/// [`BZIMAGE_MAP_INITRD`]'s. This is the map handed to `frame/` on
+/// the kexec path.
+static mut BZIMAGE_MAP_ZEROPAGE: [MemRegion; MAX_MEM_REGIONS + 6] = [MemRegion {
+    start: PhysAddr::new(0),
+    len: 0,
+    kind: MemRegionKind::Reserved,
+}; MAX_MEM_REGIONS + 6];
 
 /// One entry of the bootloader's memory map with its raw E820 type
 /// (1 RAM, 2 reserved, 3 ACPI, 4 NVS, 5 unusable, 7 pmem, 12 legacy pram,
@@ -156,11 +182,17 @@ unsafe fn store_cmdline(src: &[u8]) {
 /// Caller must supply the exact `RawBootInfo` the bootloader left in the
 /// entry registers; reading from a random pointer is undefined.
 pub unsafe fn parse_raw(raw: &RawBootInfo) -> Result<BootInfo, BootError> {
-    // Two protocols share `_start` (see frame/src/x86_64/boot.S):
+    // Three protocols share `_start` (see frame/src/x86_64/boot.S):
     //   - Multiboot2: EAX = 0x36d76289, EBX = phys(mbi).
     //   - PVH:        EAX = undefined,  EBX = phys(hvm_start_info).
+    //   - bzImage:    EAX = bzimage::BOOT_MAGIC, EBX = phys(boot_params),
+    //     set by the 64-bit entry shim on the kexec path.
     // Discriminate first on the magic; fall back to the payload-magic
     // probe so PVH (which doesn't set a documented EAX) still works.
+    if raw.magic == bzimage::BOOT_MAGIC {
+        // SAFETY: same contract as parse_raw itself.
+        return unsafe { parse_raw_bzimage(raw) };
+    }
     let info_ptr = raw.payload.raw() as usize;
     let proto = if raw.magic == multiboot2::BOOT_MAGIC {
         Protocol::Multiboot2
@@ -455,6 +487,160 @@ fn reserve_tpm_eventlog(regions: &'static [MemRegion]) -> &'static [MemRegion] {
             regions
         }
     }
+}
+
+/// The bzImage (kexec) handoff: `raw.payload` is the physical
+/// address of the zero page (`struct boot_params`) purgatory handed
+/// the entry shim in `%rsi`.
+///
+/// Unlike the firmware paths there is no EFI handoff here: the
+/// firmware record stays `EMPTY`, so EFI runtime services and the
+/// ESRT/BGRT/memattr/TPM reservations are simply absent on this path
+/// (the `SETUP_EFI` setup-data chain is a later slice; until then
+/// efivars on a kexec boot refuse honestly rather than reaching for
+/// runtime services nobody preserved). ACPI comes from
+/// `acpi_rsdp_addr`, with the EBDA scan as fallback, as on PVH.
+///
+/// # Safety
+/// Same contract as [`parse_raw`]: `raw` is the exact handoff the
+/// entry shim stashed, and the zero page, cmdline and initrd it
+/// names are readable physical memory.
+unsafe fn parse_raw_bzimage(raw: &RawBootInfo) -> Result<BootInfo, BootError> {
+    let page_phys = raw.payload.raw();
+    // The stub's identity map covers [0, mapped_window_end); the zero
+    // page and the cmdline are read through it before `init_mmu`, so
+    // both must live inside it. kexec places them low; anything else
+    // is a handoff we cannot read, not one to guess at.
+    let window_end = narf_memory::mapped_window_end();
+    let page_end = page_phys
+        .checked_add(bzimage::ZERO_PAGE_SIZE as u64)
+        .ok_or(BootError::AddressOverflow)?;
+    if page_phys == 0 || page_end > window_end {
+        return Err(BootError::MalformedBootInfo);
+    }
+    // SAFETY: the shim contract guarantees a readable zero page at
+    // `page_phys`, inside the identity window checked above.
+    let page = unsafe {
+        core::slice::from_raw_parts(raw.payload.kernel_ptr::<u8>(), bzimage::ZERO_PAGE_SIZE)
+    };
+
+    // SAFETY: single-threaded boot; MEMORY_MAP is written only here,
+    // before the returned slice is handed out.
+    let (out, out_types) = unsafe {
+        (
+            &mut *core::ptr::addr_of_mut!(MEMORY_MAP),
+            &mut *core::ptr::addr_of_mut!(MEMORY_MAP_TYPES),
+        )
+    };
+    let (count, parsed) = bzimage::parse_zero_page(page, out, out_types)?;
+    // SAFETY: as above.
+    unsafe {
+        core::ptr::addr_of_mut!(MEMORY_MAP_LEN).write(count);
+    }
+    let regions: &'static [MemRegion] = &out[..count];
+    validate_memory_map(regions)?;
+
+    // Carve the ranges the allocator must never donate: the loaded
+    // kernel image, the initrd, and the zero page itself. Each carve
+    // splits usable RAM only; a range the e820 already reserves is a
+    // no-op. Failing closed on capacity: donating the initrd to the
+    // allocator would corrupt the rootfs, so a map that cannot hold
+    // the carves fails the boot instead.
+    // SAFETY: single-threaded boot; the BZIMAGE_MAP_* buffers are
+    // written only here, before the returned slice is handed out.
+    let (buf_kernel, buf_initrd, buf_zeropage) = unsafe {
+        (
+            &mut *core::ptr::addr_of_mut!(BZIMAGE_MAP_KERNEL),
+            &mut *core::ptr::addr_of_mut!(BZIMAGE_MAP_INITRD),
+            &mut *core::ptr::addr_of_mut!(BZIMAGE_MAP_ZEROPAGE),
+        )
+    };
+    let regions = carve_range(regions, parsed.kernel_range, buf_kernel)?;
+    let regions = carve_range(
+        regions,
+        parsed.initramfs.map(|(start, size)| (start, start + size)),
+        buf_initrd,
+    )?;
+    let regions = carve_range(regions, Some((page_phys, page_end)), buf_zeropage)?;
+    validate_memory_map(regions)?;
+
+    if parsed.cmdline_ptr != 0 {
+        if parsed.cmdline_ptr >= window_end {
+            return Err(BootError::MalformedBootInfo);
+        }
+        // SAFETY: loader contract: a NUL-terminated cmdline at
+        // `cmdline_ptr`, inside the identity window; the scan is
+        // bounded at the kernel's buffer either way.
+        let bytes = unsafe { read_cstr_bounded(parsed.cmdline_ptr as usize, CMDLINE_CAP) };
+        // SAFETY: single-threaded boot, before any other thread runs.
+        unsafe { store_cmdline(bytes) };
+    }
+    // `append=` is transport only: record how many Linux parameters
+    // the namespace classification ignored, so the drop is countable
+    // rather than silent. The raw string is stored verbatim above,
+    // so `/proc/cmdline` still echoes it for userspace.
+    bzimage::record_cmdline_classification(cmdline());
+
+    // No EFI handoff on this path (see the fn docs).
+    // SAFETY: single-threaded boot, before any reader runs.
+    unsafe { crate::firmware::store(crate::firmware::FirmwareHandoff::EMPTY) };
+
+    Ok(BootInfo {
+        memory_map: regions,
+        cmdline: cmdline(),
+        uart_phys: PhysAddr::new(UART_DEFAULT_PORT as u64),
+        uart_virt: VirtAddr::new(UART_DEFAULT_PORT as u64), // pre-MMU identity
+        uart_clock_hz: None,
+        dtb_phys: None,
+        acpi_rsdp_phys: parsed.rsdp.map(PhysAddr::new),
+        initramfs: parsed.initramfs.map(|(start, size)| MemRegion {
+            start: PhysAddr::new(start),
+            len: size,
+            kind: MemRegionKind::Reserved,
+        }),
+        framebuffer: parsed.framebuffer,
+    })
+}
+
+/// `regions` with `[lo, hi)` page-rounded and carved out of usable
+/// RAM into `out`, or `regions` itself when there is no range. The
+/// bzImage carves fail closed (see `parse_raw_bzimage`), unlike the
+/// optional firmware reservations.
+fn carve_range(
+    regions: &'static [MemRegion],
+    range: Option<(u64, u64)>,
+    out: &'static mut [MemRegion],
+) -> Result<&'static [MemRegion], BootError> {
+    let Some((lo, hi)) = range else {
+        return Ok(regions);
+    };
+    let lo = lo & !0xfff;
+    let hi = hi.checked_add(0xfff).ok_or(BootError::AddressOverflow)? & !0xfff;
+    if hi <= lo {
+        return Ok(regions);
+    }
+    let n = crate::esrt::carve(regions, lo, hi, out)?;
+    let out: &'static [MemRegion] = out;
+    Ok(&out[..n])
+}
+
+/// Read a NUL-terminated string from physical memory, bounded at
+/// `max` bytes. The bzImage twin of the PVH reader.
+///
+/// # Safety
+/// `phys + max` must be readable through the identity map.
+unsafe fn read_cstr_bounded<'a>(phys: usize, max: usize) -> &'a [u8] {
+    let mut len = 0;
+    while len < max {
+        // SAFETY: caller-asserted readability.
+        let b = unsafe { ((phys + len) as *const u8).read_volatile() };
+        if b == 0 {
+            break;
+        }
+        len += 1;
+    }
+    // SAFETY: same readability contract; len <= max.
+    unsafe { core::slice::from_raw_parts(phys as *const u8, len) }
 }
 
 #[derive(Copy, Clone, PartialEq, Eq)]
