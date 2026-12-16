@@ -1294,6 +1294,43 @@ fn e2e_missing_versions_section_rejects_load() -> TestResult {
 }
 kernel_test_in!("modules/e2e", e2e_missing_versions_section_rejects_load);
 
+fn e2e_abs_symbol_relocation_rejects_load() -> TestResult {
+    let abi = fresh_abi();
+    fresh_state(abi);
+    // One absolute relocation against symbol 1, the `SHN_ABS`
+    // `narf_module_init` whose `st_value` is a kernel-resident address.
+    // A defined symbol with no placed section must not resolve to its
+    // raw `st_value`: that would let an image name any kernel address
+    // without going through KSYMTAB, its CRC check, or its cap gate.
+    // (The ABS lifecycle symbols themselves remain honoured for these
+    // fixtures; only relocating against one is refused.)
+    let elf = build_smoke_elf(&SmokeElfSpec {
+        modinfo: build_modinfo("e2e_abs_reloc", abi, None),
+        init_addr: smoke_init as usize as u64,
+        exit_addr: smoke_exit as usize as u64,
+        text: alloc::vec![0u8; 8],
+        relas: alloc::vec![(0, 1, ABS64_RELOC, 0)],
+        ..Default::default()
+    });
+    match sys_init_module(&elf) {
+        Err(ModuleSyscallError::Load(crate::loader::LoadError::Relocator(
+            crate::relocator::RelocatorError::SymbolNotFound(symbol),
+        ))) if symbol == "narf_module_init" => {}
+        Err(_) => {
+            return TestResult::Fail("ABS-symbol relocation failed with the wrong error");
+        }
+        Ok(_) => return TestResult::Fail("ABS-symbol relocation loaded"),
+    }
+    if INIT_RAN.load(Ordering::Acquire) {
+        return TestResult::Fail("ABS-symbol relocation ran init before refusal");
+    }
+    if crate::registry::contains("e2e_abs_reloc") {
+        return TestResult::Fail("ABS-symbol relocation module was registered");
+    }
+    TestResult::Pass
+}
+kernel_test_in!("modules/e2e", e2e_abs_symbol_relocation_rejects_load);
+
 // ── Smoke 8: rustc-built `.ko` load → execute → unload ─────────────────
 
 fn e2e_real_rust_module_loads_raw_and_compressed() -> TestResult {
