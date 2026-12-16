@@ -2856,6 +2856,13 @@ pub unsafe extern "C" fn _start_rust(raw: RawBootInfo) -> ! {
                                 );
                             }
                         }
+                        // PCCT: PCC subspaces for the PCC OpRegion handler
+                        // (Linux `acpi_pcc_probe`). Most machines have none.
+                        // SAFETY: same.
+                        if let Ok(n) = unsafe { narf_acpi::parse_pcct(p) } {
+                            let _ =
+                                writeln!(console::Writer, "  acpi: PCCT parsed, {} subspaces", n);
+                        }
                         // SAFETY: same.
                         match unsafe { narf_acpi::parse_hmat(p) } {
                             Ok(n) => {

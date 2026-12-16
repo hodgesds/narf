@@ -2387,6 +2387,17 @@ fn store_named_object(path: &str, value: Value) -> Result<(), AmlError> {
         NodeKind::Field if crate::oregion::is_serial_field(path) => {
             write_serial_field(path, value).map(|_| ())
         }
+        NodeKind::Field if crate::oregion::is_pcc_field(path) => {
+            let bytes = match value.resolve()?.snapshot()? {
+                PublicValue::Integer(v) => v.to_le_bytes().to_vec(),
+                PublicValue::Buffer(b) => b,
+                PublicValue::String(s) => s.into_bytes(),
+                _ => return Err(AmlError::TypeMismatch),
+            };
+            crate::oregion::write_pcc_field(path, &bytes)
+                .ok_or(AmlError::TypeMismatch)?
+                .map_err(AmlError::from)
+        }
         NodeKind::Field => {
             crate::oregion::write_field(path, value.resolve()?.as_integer()).map_err(AmlError::from)
         }
