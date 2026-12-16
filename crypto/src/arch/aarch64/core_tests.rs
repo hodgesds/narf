@@ -1434,6 +1434,7 @@ fn arm64_xchacha_adiantum_neon_match_portable() -> TestResult {
                 crate::adiantum::block_portable(k, b, e);
             }
         },
+        poly: crate::poly1305::Poly1305::new,
     };
     let mut rng = Rng(0xad1a_0001);
     for (i, &len) in LENS.iter().enumerate() {

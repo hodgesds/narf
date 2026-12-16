@@ -186,6 +186,10 @@ pub struct Poly1305 {
     /// set (`crate::arch::x86_64::poly1305`).
     #[cfg(all(target_arch = "x86_64", any(test, feature = "kernel")))]
     fast: Option<crate::arch::x86_64::poly1305::Poly64>,
+    /// Whether `update` may take the aarch64 NEON block loop
+    /// (`crate::arch::aarch64::poly1305_blocks`); off for the portable twin.
+    #[cfg(target_arch = "aarch64")]
+    neon: bool,
 }
 
 /// SEC-C2 (#1551): `r` and `s` ARE the one-time key halves and
@@ -212,6 +216,8 @@ impl Poly1305 {
         // Dropping the radix-2^64 state wipes it.
         #[cfg(all(target_arch = "x86_64", any(test, feature = "kernel")))]
         let p = Self { fast: None, ..p };
+        #[cfg(target_arch = "aarch64")]
+        let p = Self { neon: false, ..p };
         p
     }
 
@@ -245,6 +251,8 @@ impl Poly1305 {
             #[cfg(all(target_arch = "x86_64", any(test, feature = "kernel")))]
             fast: crate::arch::x86_64::poly1305::lib_enabled()
                 .then(|| crate::arch::x86_64::poly1305::Poly64::new(key)),
+            #[cfg(target_arch = "aarch64")]
+            neon: true,
         }
     }
 
@@ -269,7 +277,7 @@ impl Poly1305 {
         }
         let mut pos = 0;
         #[cfg(target_arch = "aarch64")]
-        if self.buffer_len == 0 {
+        if self.neon && self.buffer_len == 0 {
             pos = crate::arch::aarch64::poly1305_blocks(&mut self.h.0, &self.r.0, data);
         }
         while pos < data.len() {

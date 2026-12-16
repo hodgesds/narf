@@ -1123,10 +1123,11 @@ impl SkcipherImpl for Chacha {
 
 // ── CRC ────────────────────────────────────────────────────────────
 
-/// `crc32c` / `crc32` (Linux `crypto/crc32c.c`, `crypto/crc32.c`): a
-/// 4-byte little-endian key is the seed (`crc32c` defaults to `~0` and
-/// inverts the result, `crc32` defaults to 0 and is raw); the digest is
-/// little-endian. `update` is the raw running CRC.
+/// `crc32c` / `crc32` (Linux `crypto/crc32c.c`, `crypto/crc32.c`): an
+/// optional 4-byte little-endian key is the seed (`crc32c` defaults to
+/// `~0` and inverts the result, `crc32` defaults to 0 and is raw); the
+/// digest is little-endian. `update` is the raw running CRC; the
+/// generics pass a table implementation, never a dispatching one.
 pub(crate) struct Crc {
     pub(crate) castagnoli: bool,
     pub(crate) update: fn(u32, &[u8]) -> u32,
@@ -1763,14 +1764,14 @@ pub fn algorithms() -> Vec<(AlgInfo, Imp)> {
             })),
         ),
         (
-            info("crc32c", "crc32c-generic", Kind::Hash, 1, 4, 0, &[4]),
+            info("crc32c", "crc32c-generic", Kind::Hash, 1, 4, 0, &[0, 4]),
             Imp::Hash(Arc::new(Crc {
                 castagnoli: true,
                 update: narf_lib::crc32c::crc32c_portable,
             })),
         ),
         (
-            info("crc32", "crc32-generic", Kind::Hash, 1, 4, 0, &[4]),
+            info("crc32", "crc32-generic", Kind::Hash, 1, 4, 0, &[0, 4]),
             Imp::Hash(Arc::new(Crc {
                 castagnoli: false,
                 update: narf_lib::crc32::crc32_le_portable,

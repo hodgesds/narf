@@ -135,9 +135,10 @@ pub(crate) mod cpu {
     }
 
     /// Whether the library dispatch may use all of `bits`: [`has`]
-    /// minus the features a test hid with [`with_masked`].
+    /// minus the features a test hid with [`with_masked`], and nothing
+    /// while `crate::simd::force_portable_for_test` is in effect.
     pub(crate) fn lib_has(bits: u32) -> bool {
-        all() & !MASK.load(Ordering::Relaxed) & bits == bits
+        !crate::simd::portable_forced() && all() & !MASK.load(Ordering::Relaxed) & bits == bits
     }
 
     /// Run `f` with the library dispatch blind to `hide` (to drive the

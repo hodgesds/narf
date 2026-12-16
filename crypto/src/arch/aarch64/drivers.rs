@@ -612,12 +612,14 @@ const ADIANTUM_CE: crate::adiantum::Ops = crate::adiantum::Ops {
     stream: neon_stream,
     nh: neon_nh,
     block: ce_block,
+    poly: crate::poly1305::Poly1305::new,
 };
 
 const ADIANTUM_NEON: crate::adiantum::Ops = crate::adiantum::Ops {
     stream: neon_stream,
     nh: neon_nh,
     block: crate::adiantum::block_portable,
+    poly: crate::poly1305::Poly1305::new,
 };
 
 enum ChaKind {
@@ -975,7 +977,7 @@ pub(crate) fn algorithms() -> Vec<(AlgInfo, Imp)> {
             ("crc32", "crc32-arm64", false, narf_lib::crc32::crc32_le),
         ] {
             v.push((
-                info(name, driver, PRIORITY_CPU, Kind::Hash, 1, 4, 0, &[4]),
+                info(name, driver, PRIORITY_CPU, Kind::Hash, 1, 4, 0, &[0, 4]),
                 Imp::Hash(Arc::new(crate::api::generic::Crc { castagnoli, update })),
             ));
         }

@@ -46,6 +46,7 @@
 
 use zeroize::{Zeroize, Zeroizing};
 
+use crate::poly1305::Poly1305;
 use crate::xchacha;
 
 /// Key bytes (the XChaCha key).
@@ -70,11 +71,15 @@ pub(crate) type Nh = fn(&[u32], &[u8]) -> [u64; 4];
 /// AES-256 of one block under `key`, encrypting or decrypting.
 pub(crate) type Block = fn(&[u8; 32], &mut [u8; 16], bool);
 
+/// A Poly1305 instance for a 32-byte key (`r ‖ s`).
+pub(crate) type Poly = fn(&[u8; 32]) -> Poly1305;
+
 /// The primitives an Adiantum instance runs on.
 pub(crate) struct Ops {
     pub(crate) stream: xchacha::Stream,
     pub(crate) nh: Nh,
     pub(crate) block: Block,
+    pub(crate) poly: Poly,
 }
 
 /// Errors.
@@ -137,12 +142,14 @@ pub(crate) const PORTABLE: Ops = Ops {
     stream: xchacha::stream_xor_portable,
     nh: nh_portable,
     block: block_portable,
+    poly: Poly1305::new_portable,
 };
 
 const DISPATCH: Ops = Ops {
     stream: xchacha::stream_xor,
     nh: nh_dispatch,
     block: block_dispatch,
+    poly: Poly1305::new,
 };
 
 /// Derived subkeys.
@@ -175,8 +182,8 @@ fn derive(key: &[u8; KEY_LEN], rounds: u32, ops: &Ops) -> Keys {
 }
 
 /// `Poly1305_{K_T}(LE64(8·bulk) ‖ 0^64 ‖ T)`.
-fn header_hash(k: &Keys, bulk: usize, tweak: &[u8; TWEAK_LEN]) -> u128 {
-    let mut p = crate::poly1305::Poly1305::new(&k.kt);
+fn header_hash(k: &Keys, bulk: usize, tweak: &[u8; TWEAK_LEN], ops: &Ops) -> u128 {
+    let mut p = (ops.poly)(&k.kt);
     let mut hdr = [0u8; 16];
     hdr[..8].copy_from_slice(&(8 * bulk as u64).to_le_bytes());
     p.update(&hdr);
@@ -186,7 +193,14 @@ fn header_hash(k: &Keys, bulk: usize, tweak: &[u8; TWEAK_LEN]) -> u128 {
 
 /// `Poly1305_{K_L}(NH(pad_128(bulk)))`.
 fn message_hash(k: &Keys, bulk: &[u8], ops: &Ops) -> u128 {
-    let mut p = crate::poly1305::Poly1305::new(&k.kl);
+    u128::from_le_bytes(nh_poly(&k.kl, &k.nh[..], bulk, ops))
+}
+
+/// Poly1305 under `poly_key` (`r ‖ 0`) over the NH hash of each
+/// 1024-byte chunk of `bulk`, its last unit zero-padded: Adiantum's
+/// message hash.
+fn nh_poly(poly_key: &[u8; 32], nh_key: &[u32], bulk: &[u8], ops: &Ops) -> [u8; 16] {
+    let mut p = (ops.poly)(poly_key);
     let whole = bulk.len() & !(NH_UNIT - 1);
     let mut emit = |h: [u64; 4]| {
         let mut b = [0u8; 32];
@@ -198,7 +212,7 @@ fn message_hash(k: &Keys, bulk: &[u8], ops: &Ops) -> u128 {
     };
     let mut chunks = bulk[..whole].chunks_exact(NH_CHUNK);
     for c in &mut chunks {
-        emit((ops.nh)(&k.nh[..], c));
+        emit((ops.nh)(nh_key, c));
     }
     let rest = chunks.remainder();
     let tail = &bulk[whole..];
@@ -208,9 +222,9 @@ fn message_hash(k: &Keys, bulk: &[u8], ops: &Ops) -> u128 {
         last[..rest.len()].copy_from_slice(rest);
         last[rest.len()..rest.len() + tail.len()].copy_from_slice(tail);
         let n = rest.len() + if tail.is_empty() { 0 } else { NH_UNIT };
-        emit((ops.nh)(&k.nh[..], &last[..n]));
+        emit((ops.nh)(nh_key, &last[..n]));
     }
-    u128::from_le_bytes(p.finalize())
+    p.finalize()
 }
 
 /// Adiantum over `ops` with `rounds`-round XChaCha.
@@ -227,7 +241,7 @@ pub(crate) fn crypt_with(
     }
     let k = derive(key, rounds, ops);
     let bulk = data.len() - 16;
-    let hh = header_hash(&k, bulk, tweak);
+    let hh = header_hash(&k, bulk, tweak, ops);
     let (left, right) = data.split_at_mut(bulk);
     let r = u128::from_le_bytes(<[u8; 16]>::try_from(&*right).unwrap_or([0; 16]));
     let mut m = Zeroizing::new(
