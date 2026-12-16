@@ -454,7 +454,7 @@ fn navi48_performance_controls_parse_and_read_native_levels() -> TestResult {
         ("auto\n", Ok(ForcedLevel::Auto)),
         (" low ", Ok(ForcedLevel::Low)),
         ("high", Ok(ForcedLevel::High)),
-        ("manual", Err(FsError::Unsupported)),
+        ("manual\n", Ok(ForcedLevel::Manual)),
         ("profile_standard", Err(FsError::Unsupported)),
         ("profile_min_sclk", Err(FsError::Unsupported)),
         ("profile_min_mclk", Err(FsError::Unsupported)),
@@ -472,6 +472,7 @@ fn navi48_performance_controls_parse_and_read_native_levels() -> TestResult {
     for (level, name) in [
         (ForcedLevel::Auto, "auto"),
         (ForcedLevel::Low, "low"),
+        (ForcedLevel::Manual, "manual"),
         (ForcedLevel::High, "high"),
     ] {
         applied.level = level;
@@ -504,7 +505,7 @@ fn navi48_performance_controls_parse_and_read_native_levels() -> TestResult {
             Err(FsError::InvalidData)
         );
         assert_eq!(
-            card.set_performance_level("manual"),
+            card.set_performance_level("profile_peak"),
             Err(FsError::Unsupported)
         );
     }
@@ -528,62 +529,105 @@ kernel_test_in!(
     navi48_performance_controls_parse_and_read_native_levels
 );
 
-fn navi48_performance_pending_writes_coalesce_and_cancel_without_applying() -> TestResult {
+/// Queued control writes apply one at a time, in the order they were
+/// accepted, none folded into a later one: `auto` then `manual` must leave
+/// what Linux leaves (`auto`'s bounds, kept by `manual`), not `manual` over
+/// the bounds before `auto`. A rejected or cancelled write publishes
+/// nothing and releases the queue.
+fn navi48_performance_writes_apply_in_order_and_cancel_without_applying() -> TestResult {
     use core::{
-        cell::Cell,
+        cell::RefCell,
         future::{pending, Future},
-        task::{Context, Waker},
+        task::{Context, Poll, Waker},
     };
     let serial = Mutex::new(());
-    let latest = AtomicU64::new(2);
-    let applied = Cell::new(ForcedLevel::Auto);
+    let applied = RefCell::new(Vec::new());
     let mut cx = Context::from_waker(Waker::noop());
     let held = serial.try_lock().unwrap();
-    let mut old = alloc::boxed::Box::pin(run_level_request(&serial, &latest, 1, async {
-        applied.set(ForcedLevel::Low);
+    let mut first = alloc::boxed::Box::pin(run_level_request(&serial, async {
+        applied.borrow_mut().push(ForcedLevel::Auto);
         Ok::<(), smu::Error>(())
     }));
-    let mut new = alloc::boxed::Box::pin(run_level_request(&serial, &latest, 2, async {
-        applied.set(ForcedLevel::High);
+    let mut second = alloc::boxed::Box::pin(run_level_request(&serial, async {
+        applied.borrow_mut().push(ForcedLevel::Manual);
         Ok::<(), smu::Error>(())
     }));
-    assert!(old.as_mut().poll(&mut cx).is_pending());
-    assert!(new.as_mut().poll(&mut cx).is_pending());
-    assert_eq!(applied.get(), ForcedLevel::Auto);
+    assert!(first.as_mut().poll(&mut cx).is_pending());
+    assert!(second.as_mut().poll(&mut cx).is_pending());
+    assert!(applied.borrow().is_empty());
     drop(held);
-    assert_eq!(old.as_mut().poll(&mut cx), core::task::Poll::Ready(None));
-    assert_eq!(
-        new.as_mut().poll(&mut cx),
-        core::task::Poll::Ready(Some(Ok(())))
-    );
-    assert_eq!(applied.get(), ForcedLevel::High);
+    assert_eq!(first.as_mut().poll(&mut cx), Poll::Ready(Ok(())));
+    assert_eq!(second.as_mut().poll(&mut cx), Poll::Ready(Ok(())));
+    assert_eq!(*applied.borrow(), [ForcedLevel::Auto, ForcedLevel::Manual]);
     // A rejected request never reaches the publication path.
-    latest.store(3, Ordering::Release);
-    let mut rejected = alloc::boxed::Box::pin(run_level_request(&serial, &latest, 3, async {
+    let mut rejected = alloc::boxed::Box::pin(run_level_request(&serial, async {
         Err::<(), _>(smu::Error::Rejected(0xfc))?;
-        applied.set(ForcedLevel::Low);
+        applied.borrow_mut().push(ForcedLevel::Low);
         Ok(())
     }));
     assert_eq!(
         rejected.as_mut().poll(&mut cx),
-        core::task::Poll::Ready(Some(Err(smu::Error::Rejected(0xfc))))
+        Poll::Ready(Err(smu::Error::Rejected(0xfc)))
     );
-    assert_eq!(applied.get(), ForcedLevel::High);
-    latest.store(4, Ordering::Release);
-    let mut cancelled = alloc::boxed::Box::pin(run_level_request(&serial, &latest, 4, async {
+    let mut cancelled = alloc::boxed::Box::pin(run_level_request(&serial, async {
         pending::<()>().await;
-        applied.set(ForcedLevel::Low);
+        applied.borrow_mut().push(ForcedLevel::Low);
         Ok::<(), smu::Error>(())
     }));
     assert!(cancelled.as_mut().poll(&mut cx).is_pending());
     drop(cancelled);
     assert!(serial.try_lock().is_some());
-    assert_eq!(applied.get(), ForcedLevel::High);
+    assert_eq!(*applied.borrow(), [ForcedLevel::Auto, ForcedLevel::Manual]);
     TestResult::Pass
 }
 kernel_test_in!(
     "drivers/gpu/navi48-power",
-    navi48_performance_pending_writes_coalesce_and_cancel_without_applying
+    navi48_performance_writes_apply_in_order_and_cancel_without_applying
+);
+
+/// A `pp_dpm_*` store needs `manual` (Linux `smu_force_smuclk_levels`):
+/// the level the queued level writes leave counts, so `manual` then a pin
+/// is accepted before the `manual` task ran; once every level write has
+/// finished, the applied level answers again.
+fn navi48_pp_dpm_pin_needs_the_level_queued_writes_leave() -> TestResult {
+    static QUEUE: crate::amdgpu_dpm_level::PendingLevel =
+        crate::amdgpu_dpm_level::PendingLevel::new();
+    assert_eq!(QUEUE.level(ForcedLevel::High), ForcedLevel::High);
+    let Ok(manual) = QUEUE.push(ForcedLevel::High, ForcedLevel::Manual) else {
+        return TestResult::Fail("manual refused");
+    };
+    assert_eq!(QUEUE.level(ForcedLevel::High), ForcedLevel::Manual);
+    let Ok(auto) = QUEUE.push(ForcedLevel::High, ForcedLevel::Auto) else {
+        return TestResult::Fail("auto refused");
+    };
+    // The older write finishing does not end the newer one.
+    drop(manual);
+    assert_eq!(QUEUE.level(ForcedLevel::Manual), ForcedLevel::Auto);
+    drop(auto);
+    assert_eq!(QUEUE.level(ForcedLevel::Auto), ForcedLevel::Auto);
+    // Without a published owner a pin is ENODEV before the level check,
+    // and malformed text is EINVAL before either.
+    with_published(|| {
+        assert_eq!(
+            request_dpm_level("pp_dpm_sclk", "x"),
+            Err(FsError::InvalidData)
+        );
+        assert_eq!(
+            request_dpm_level("pp_dpm_sclk", "1"),
+            Err(FsError::NoDevice)
+        );
+        // A live owner at `auto` refuses the pin with EINVAL.
+        *SNAPSHOT.lock() = Some(state(Some(limits(true)), Some(304)));
+        assert_eq!(
+            request_dpm_level("pp_dpm_sclk", "1"),
+            Err(FsError::InvalidData)
+        );
+    });
+    TestResult::Pass
+}
+kernel_test_in!(
+    "drivers/gpu/navi48-power",
+    navi48_pp_dpm_pin_needs_the_level_queued_writes_leave
 );
 
 /// What the IH drain does with a high-threshold thermal event: the

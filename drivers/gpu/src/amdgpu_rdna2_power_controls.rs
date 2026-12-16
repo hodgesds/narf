@@ -8,10 +8,14 @@
 //!
 //! sysfs stores are synchronous, while every SMU change runs under the
 //! platform owner's async lock. A store therefore validates its input, then
-//! queues the change to a task; all changes are serialized by [`CONTROL`],
-//! and a newer write of the same attribute supersedes an older one that has
-//! not started (latest wins, as consecutive Linux writes would end). Reads
-//! report the last applied state.
+//! queues the change to a task; all changes are serialized by [`CONTROL`].
+//! Level and `pp_dpm_*` writes apply one at a time in the order they were
+//! accepted, as Linux applies them (a level depends on the one before it:
+//! `manual` keeps what it finds, `profile_exit` returns to the saved
+//! level); for a profile or `pp_features` write a newer write of the same
+//! attribute supersedes an older one that has not started (latest wins, as
+//! consecutive Linux writes would end). Reads report the last applied
+//! state.
 //!
 //! Every Linux performance level is implemented (`amdgpu_dpm_level`,
 //! `Smu::force_performance_level`); the device boots at `high` or at
@@ -51,7 +55,10 @@ static READY: AtomicBool = AtomicBool::new(false);
 static LEVEL: AtomicU8 = AtomicU8::new(ForcedLevel::Auto.code());
 /// Set once the first publish applied the boot level.
 static BOOTED: AtomicBool = AtomicBool::new(false);
-static LEVEL_GENERATION: AtomicU64 = AtomicU64::new(0);
+/// The level the queued level writes leave, for a `pp_dpm_*` store's
+/// `manual` check and a `profile_exit` store's profile check.
+static PENDING_LEVEL: crate::amdgpu_dpm_level::PendingLevel =
+    crate::amdgpu_dpm_level::PendingLevel::new();
 /// The user's `pp_power_profile_mode` profile, for a recovery to restore.
 static USER_PROFILE: AtomicU8 = AtomicU8::new(PowerProfile::BootupDefault as u8);
 /// The `pp_power_profile_mode` text: PMFW's tables change only through
@@ -213,8 +220,9 @@ pub async fn publish() {
     } else {
         crate::amdgpu_dpm_level::boot_level_from_args(GpuClass::Discrete, "rdna2")
     };
-    // A fresh SMU owner runs at `auto`.
+    // A fresh SMU owner runs at `auto`, with nothing saved.
     LEVEL.store(ForcedLevel::Auto.code(), Ordering::Release);
+    PENDING_LEVEL.reset_saved();
     apply_level(level).await;
     refresh_profiles().await;
     READY.store(true, Ordering::Release);
@@ -343,21 +351,20 @@ pub fn ready() -> bool {
     READY.load(Ordering::Acquire)
 }
 
-/// Queue a performance level change. `profile_exit` outside a profiling
-/// level fails the write itself, as `amdgpu_dpm_force_performance_level`
-/// does.
+/// Queue a performance level change, applied after every level and
+/// `pp_dpm_*` write accepted before it. `profile_exit` outside a profiling
+/// level (the one the queued writes leave) fails the write itself, as
+/// `amdgpu_dpm_force_performance_level` does.
 pub fn request_level(text: &str) -> Result<(), FsError> {
     let level = parse_level(text)?;
     if !ready() {
         return Err(FsError::NoDevice);
     }
-    if level == ForcedLevel::ProfileExit && !applied_level().is_profile() {
-        return Err(FsError::InvalidData);
-    }
-    let generation = LEVEL_GENERATION.fetch_add(1, Ordering::AcqRel) + 1;
+    let ticket = PENDING_LEVEL.push(applied_level(), level)?;
     narf_scheduler::spawn(async move {
+        let _ticket = ticket;
         let _serial = CONTROL.lock().await;
-        if LEVEL_GENERATION.load(Ordering::Acquire) != generation || !ready() {
+        if !ready() {
             return;
         }
         apply_level(level).await;
@@ -365,17 +372,19 @@ pub fn request_level(text: &str) -> Result<(), FsError> {
     Ok(())
 }
 
-/// Queue a `pp_dpm_*` level pin. As in Linux (`smu_force_smuclk_levels`)
-/// a pin needs the `manual` level. The clock name and index are validated
-/// now, so a malformed write fails the write itself; the index is
-/// resolved against the live level list on the executor, and the pin —
-/// that domain's soft min/max at the level's frequency — applies
-/// serialized with the other controls. A later force-level write
-/// restores that level's bounds and drops the pin; see `amdgpu_pp_dpm`.
+/// Queue a `pp_dpm_*` level pin. As in Linux (`smu_force_smuclk_levels`,
+/// drivers/gpu/drm/amd/pm/swsmu/amdgpu_smu.c:2608) a pin needs the
+/// `manual` level: `EINVAL` unless the queued level writes leave `manual`,
+/// and refused again on the executor if the applied level is not `manual`
+/// then (a queued `manual` PMFW rejected). The clock name and index are
+/// validated now, so a malformed write fails the write itself; the index
+/// is resolved against the live level list on the executor, and the pin —
+/// that domain's soft min/max at the level's frequency — applies after
+/// every earlier control write. It holds until the next level write.
 pub fn request_dpm_level(name: &str, text: &str) -> Result<(), FsError> {
     use crate::amdgpu_pp_dpm::Clock;
     let clock = Clock::parse(name).ok_or(FsError::InvalidData)?;
-    if ready() && applied_level() != ForcedLevel::Manual {
+    if ready() && PENDING_LEVEL.level(applied_level()) != ForcedLevel::Manual {
         return Err(FsError::InvalidData);
     }
     // SMU11 VCLK/DCLK PPCLK indices are unverified; refuse the pin
@@ -390,6 +399,16 @@ pub fn request_dpm_level(name: &str, text: &str) -> Result<(), FsError> {
     narf_scheduler::spawn(async move {
         let _serial = CONTROL.lock().await;
         if !ready() {
+            return;
+        }
+        // CONTROL orders this after every earlier level write.
+        if applied_level() != ForcedLevel::Manual {
+            let _ = writeln!(
+                narf_console::Writer,
+                "amdgpu: rdna2 {} pin refused: level is {}, not manual",
+                clock.name(),
+                applied_level().name()
+            );
             return;
         }
         let levels = match crate::amdgpu_navi22_platform::dpm_levels(clock.ppclk()).await {

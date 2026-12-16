@@ -868,6 +868,45 @@ async fn navi31_smu_workload_mask_async() -> TestResult {
     TestResult::Pass
 }
 
+/// `manual` (`smu_v13_0_set_performance_level` returns at once for it)
+/// sends nothing and keeps every clock's bounds; under it the GFX workload
+/// hint is ignored (`smu_switch_power_profile` skips MANUAL); leaving it
+/// moves every running clock again and the hint flows again.
+fn navi31_smu_manual_sends_nothing_and_freezes_workload() -> TestResult {
+    run(navi31_smu_manual_sends_nothing_and_freezes_workload_async())
+}
+kernel_test_in!(
+    "drivers/gpu/navi31-smu",
+    navi31_smu_manual_sends_nothing_and_freezes_workload
+);
+async fn navi31_smu_manual_sends_nothing_and_freezes_workload_async() -> TestResult {
+    let mut e = engine(Variant::Navi31);
+    check!(boot(&mut e).await.is_ok(), "boot");
+    check!(e.set_performance_level(ForcedLevel::High).await.is_ok(), "high");
+    e.io.commands.clear();
+    check!(e.set_performance_level(ForcedLevel::Manual).await.is_ok(), "manual");
+    check!(e.io.commands.is_empty(), "manual sends nothing");
+    check!(
+        e.level == ForcedLevel::Manual && e.state == State::PowerReady,
+        "manual recorded"
+    );
+    check!(e.set_workload_mask(0x3).await.is_ok(), "frozen hint");
+    check!(e.io.commands.is_empty(), "hint ignored under manual");
+    // A pin under manual is one soft range; the level is untouched.
+    check!(e.set_soft_range(2, 1000, 1000).await.is_ok(), "pin");
+    check!(e.level == ForcedLevel::Manual, "pin is not a level");
+    e.io.commands.clear();
+    check!(e.set_performance_level(ForcedLevel::Auto).await.is_ok(), "auto");
+    check!(
+        e.io.commands.len() == 2 + 2 * 4,
+        "leaving manual moves every running clock"
+    );
+    e.io.commands.clear();
+    check!(e.set_workload_mask(0x3).await.is_ok(), "hint");
+    check!(e.io.commands == [(0x24, 0x3)], "hint flows outside manual");
+    TestResult::Pass
+}
+
 fn navi31_smu_metrics_timeout_late_ack() -> TestResult {
     run(navi31_smu_metrics_timeout_late_ack_async())
 }

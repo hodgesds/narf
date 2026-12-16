@@ -290,9 +290,14 @@ async fn show_live(name: &str) -> Result<String, FsError> {
     Ok(show(snapshot().as_ref(), metrics, name))
 }
 
-/// Serializes queued sysfs changes without holding an IRQ-safe lock.
+/// Serializes queued level and `pp_dpm_*` writes without holding an
+/// IRQ-safe lock. `narf_lib`'s mutex hands over in arrival order, so the
+/// writes apply in the order they were accepted, as Linux applies them.
 static LEVEL_CONTROL: Mutex<()> = Mutex::new(());
-static LEVEL_REQUEST: AtomicU64 = AtomicU64::new(0);
+/// The level the queued level writes leave, for a `pp_dpm_*` store's
+/// `manual` check.
+static PENDING_LEVEL: crate::amdgpu_dpm_level::PendingLevel =
+    crate::amdgpu_dpm_level::PendingLevel::new();
 
 /// Linux performance-level spellings this owner implements
 /// (`amdgpu_dpm_level::soft_limit_level`); the other Linux levels are
@@ -300,29 +305,29 @@ static LEVEL_REQUEST: AtomicU64 = AtomicU64::new(0);
 pub fn parse_level(text: &str) -> Result<ForcedLevel, FsError> {
     crate::amdgpu_dpm_level::soft_limit_level(ForcedLevel::parse(text)?)
 }
+fn applied_level() -> ForcedLevel {
+    snapshot().map_or(ForcedLevel::Auto, |s| s.level)
+}
 /// Last successfully applied level; no mailbox exchange on a read.
 pub fn level() -> &'static str {
-    snapshot().map_or(ForcedLevel::Auto, |s| s.level).name()
+    applied_level().name()
 }
 fn controls_live(snapshot: Option<Snapshot>) -> bool {
     snapshot.is_some_and(|s| s.error.is_none() && s.limits.is_some())
 }
+/// One queued write, after every write accepted before it.
 async fn run_level_request<E>(
     serial: &Mutex<()>,
-    latest: &AtomicU64,
-    request: u64,
     apply: impl core::future::Future<Output = Result<(), E>>,
-) -> Option<Result<(), E>> {
+) -> Result<(), E> {
     let _serial = serial.lock().await;
-    if latest.load(Ordering::Acquire) != request {
-        return None;
-    }
-    Some(apply.await)
+    apply.await
 }
-/// Validate synchronously, then serialize with other writes on the
-/// executor. A later pending write supersedes an earlier one; an
-/// owner-generation change refuses old queued requests before any
-/// clock write. Readback changes only after PMFW accepted the bounds.
+/// Validate synchronously, then apply on the executor after every write
+/// accepted before it, in order: no write is folded into a later one
+/// (see `amdgpu_dpm_level`, `manual` keeps what it finds). An
+/// owner-generation change refuses old queued requests before any clock
+/// write. Readback changes only after PMFW accepted every clock's bounds.
 pub fn request_level(text: &str) -> Result<(), FsError> {
     queue_level(parse_level(text)?)
 }
@@ -331,9 +336,10 @@ fn queue_level(level: ForcedLevel) -> Result<(), FsError> {
     if !controls_live(snapshot()) {
         return Err(FsError::NoDevice);
     }
-    let request = LEVEL_REQUEST.fetch_add(1, Ordering::AcqRel).wrapping_add(1);
+    let ticket = PENDING_LEVEL.push(applied_level(), level)?;
     narf_scheduler::spawn(async move {
-        let result = run_level_request(&LEVEL_CONTROL, &LEVEL_REQUEST, request, async {
+        let _ticket = ticket;
+        let result = run_level_request(&LEVEL_CONTROL, async {
             if GENERATION.load(Ordering::Acquire) != generation {
                 return Err(smu::Error::Busy);
             }
@@ -346,7 +352,7 @@ fn queue_level(level: ForcedLevel) -> Result<(), FsError> {
             Ok(())
         })
         .await;
-        if let Some(Err(error)) = result {
+        if let Err(error) = result {
             use core::fmt::Write as _;
             let _ = writeln!(
                 narf_console::Writer,
@@ -358,12 +364,16 @@ fn queue_level(level: ForcedLevel) -> Result<(), FsError> {
     Ok(())
 }
 
-/// Queue a `pp_dpm_*` level pin. The clock name and index are
-/// validated now, so a malformed write fails the write itself; the
-/// index is resolved against the live level list on the executor,
-/// and the pin — that domain's soft min/max at the level's
-/// frequency — applies serialized with the other controls and fenced
-/// to the owner that admitted it.
+/// Queue a `pp_dpm_*` level pin. As in Linux (`smu_force_smuclk_levels`,
+/// drivers/gpu/drm/amd/pm/swsmu/amdgpu_smu.c:2608) a pin needs the
+/// `manual` level: `EINVAL` unless the queued level writes leave
+/// `manual`, and refused again on the executor if the level PMFW runs at
+/// then is not `manual` (a queued `manual` it rejected). The clock name
+/// and index are validated now, so a malformed write fails the write
+/// itself; the index is resolved against the live level list on the
+/// executor, and the pin — that domain's soft min/max at the level's
+/// frequency — applies after every earlier control write, fenced to the
+/// owner that admitted it. It holds until the next level write.
 pub fn request_dpm_level(name: &str, text: &str) -> Result<(), FsError> {
     use crate::amdgpu_pp_dpm::Clock;
     let clock = Clock::parse(name).ok_or(FsError::InvalidData)?;
@@ -372,20 +382,25 @@ pub fn request_dpm_level(name: &str, text: &str) -> Result<(), FsError> {
     if !controls_live(snapshot()) {
         return Err(FsError::NoDevice);
     }
-    let request = LEVEL_REQUEST.fetch_add(1, Ordering::AcqRel).wrapping_add(1);
+    if PENDING_LEVEL.level(applied_level()) != ForcedLevel::Manual {
+        return Err(FsError::InvalidData);
+    }
     narf_scheduler::spawn(async move {
-        let result = run_level_request(&LEVEL_CONTROL, &LEVEL_REQUEST, request, async {
+        let result = run_level_request(&LEVEL_CONTROL, async {
             if GENERATION.load(Ordering::Acquire) != generation {
                 return Err(smu::Error::Busy);
             }
             let mut owner = smu::lock().await;
             let smu = owner.as_mut().ok_or(smu::Error::Busy)?;
+            if smu.performance_level() != ForcedLevel::Manual {
+                return Err(smu::Error::Invalid);
+            }
             let table = smu.dpm_levels(clock.ppclk())?;
             let pin = pin_level(&table, index).map_err(|_| smu::Error::Invalid)?;
             smu.set_soft_range(clock.ppclk(), pin.mhz, pin.mhz).await
         })
         .await;
-        if let Some(Err(error)) = result {
+        if let Err(error) = result {
             use core::fmt::Write as _;
             let _ = writeln!(
                 narf_console::Writer,

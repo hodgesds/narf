@@ -1037,7 +1037,7 @@ impl<I: Io> Engine<I> {
     }
     /// `power_dpm_force_performance_level`: `smu_v13_0_set_performance_level`
     /// (drivers/gpu/drm/amd/pm/swsmu/smu13/smu_v13_0.c:1540) for `auto`,
-    /// `low` and `high`, over `smu_v13_0_set_soft_freq_limited_range`
+    /// `low`, `high` and `manual`, over `smu_v13_0_set_soft_freq_limited_range`
     /// (smu_v13_0.c:1495). For each of [`LEVEL_CLOCKS`] whose DPM runs (one
     /// running-mask read stands for Linux's per-clock
     /// `smu_cmn_clk_dpm_is_enabled`), SoftMax then SoftMin from
@@ -1047,7 +1047,9 @@ impl<I: Io> Engine<I> {
     /// (`amdgpu_dpm_force_performance_level`, amdgpu_dpm.c:1103). The first
     /// refused message stops the walk and the recorded level stays, as Linux
     /// returns before updating `dpm_level`; the clocks already moved keep
-    /// their new range there too.
+    /// their new range there too. `manual` sends nothing and every clock
+    /// keeps the bounds it has; it only freezes the workload hint
+    /// ([`Self::set_workload_mask`]) and admits `pp_dpm_*` pins.
     async fn set_performance_level(&mut self, level: ForcedLevel) -> Result<(), Error> {
         crate::amdgpu_dpm_level::soft_limit_level(level).map_err(|_| Error::Unsupported)?;
         if self.power.is_none() {
@@ -1058,6 +1060,9 @@ impl<I: Io> Engine<I> {
         }
         self.begin_runtime()?;
         let result = async {
+            if level == ForcedLevel::Manual {
+                return Ok(());
+            }
             let running = self.running().await?;
             for (clock, feature) in LEVEL_CLOCKS {
                 if running & feature == 0 {
@@ -1090,8 +1095,14 @@ impl<I: Io> Engine<I> {
     /// (`amdgpu_gfx_profile_ring_begin_use`) and clears after a
     /// second idle. A clean PMFW rejection leaves the owner reusable;
     /// a timeout is terminal. The GFX11 submitter calls it on first
-    /// GFX use and from its idle watch.
+    /// GFX use and from its idle watch. Under `manual` the hint is ignored
+    /// and nothing is sent, as `smu_switch_power_profile`
+    /// (drivers/gpu/drm/amd/pm/swsmu/amdgpu_smu.c:2489) neither counts nor
+    /// bumps the profile under `MANUAL`/`PERF_DETERMINISM`.
     async fn set_workload_mask(&mut self, mask: u32) -> Result<(), Error> {
+        if crate::amdgpu_dpm_level::freezes_workload(self.level) {
+            return Ok(());
+        }
         self.begin_runtime()?;
         let result = self.command(SET_WORKLOAD_MASK, mask).await.map(|_| ());
         self.end_runtime(&result);

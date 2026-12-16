@@ -222,9 +222,14 @@ pub(crate) fn applied_power_cap(watts: u32) {
     }
 }
 
-/// Serializes queued sysfs changes without holding an IRQ-safe lock.
+/// Serializes queued level and `pp_dpm_*` writes without holding an
+/// IRQ-safe lock. `narf_lib`'s mutex hands over in arrival order, so the
+/// writes apply in the order they were accepted, as Linux applies them.
 static LEVEL_CONTROL: Mutex<()> = Mutex::new(());
-static LEVEL_REQUEST: AtomicU64 = AtomicU64::new(0);
+/// The level the queued level writes leave, for a `pp_dpm_*` store's
+/// `manual` check.
+static PENDING_LEVEL: crate::amdgpu_dpm_level::PendingLevel =
+    crate::amdgpu_dpm_level::PendingLevel::new();
 
 /// Linux performance-level spellings this owner implements
 /// (`amdgpu_dpm_level::soft_limit_level`); the other Linux levels are
@@ -232,8 +237,11 @@ static LEVEL_REQUEST: AtomicU64 = AtomicU64::new(0);
 pub fn parse_level(text: &str) -> Result<ForcedLevel, FsError> {
     crate::amdgpu_dpm_level::soft_limit_level(ForcedLevel::parse(text)?)
 }
+fn applied_level(snapshot: Option<Snapshot>) -> ForcedLevel {
+    snapshot.map_or(ForcedLevel::Auto, |s| s.level)
+}
 fn level_name(snapshot: Option<Snapshot>) -> &'static str {
-    snapshot.map_or(ForcedLevel::Auto, |s| s.level).name()
+    applied_level(snapshot).name()
 }
 /// Last successfully applied level; no mailbox exchange on a read.
 pub fn level() -> &'static str {
@@ -248,27 +256,25 @@ pub(crate) fn level_owner_current(generation: u64) -> bool {
 }
 /// Publish only after PMFW accepted every clock's bounds, while OWNER is
 /// retained.
-pub(crate) fn applied_level(level: ForcedLevel) {
+pub(crate) fn publish_level(level: ForcedLevel) {
     if let Some(snapshot) = SNAPSHOT.lock().as_mut() {
         snapshot.level = level;
     }
 }
+/// One queued write, after every write accepted before it.
 async fn run_level_request<E>(
     serial: &Mutex<()>,
-    latest: &AtomicU64,
-    request: u64,
     apply: impl core::future::Future<Output = Result<(), E>>,
-) -> Option<Result<(), E>> {
+) -> Result<(), E> {
     let _serial = serial.lock().await;
-    if latest.load(Ordering::Acquire) != request {
-        return None;
-    }
-    Some(apply.await)
+    apply.await
 }
-/// Validate synchronously, then serialize with other writes on the executor.
-/// A later pending write supersedes an earlier one; reset/PM owner changes
-/// refuse old queued requests before any clock write. Readback changes only
-/// after the retained SMU owner accepted every clock's new bounds.
+/// Validate synchronously, then apply on the executor after every write
+/// accepted before it, in order: no write is folded into a later one (see
+/// `amdgpu_dpm_level`, `manual` keeps what it finds). Reset/PM owner
+/// changes refuse old queued requests before any clock write. Readback
+/// changes only after the retained SMU owner accepted every clock's new
+/// bounds.
 pub fn request_level(text: &str) -> Result<(), FsError> {
     queue_level(parse_level(text)?)
 }
@@ -277,16 +283,15 @@ fn queue_level(level: ForcedLevel) -> Result<(), FsError> {
     if !controls_live(snapshot()) {
         return Err(FsError::NoDevice);
     }
-    let request = LEVEL_REQUEST.fetch_add(1, Ordering::AcqRel).wrapping_add(1);
+    let ticket = PENDING_LEVEL.push(applied_level(snapshot()), level)?;
     narf_scheduler::spawn(async move {
+        let _ticket = ticket;
         let result = run_level_request(
             &LEVEL_CONTROL,
-            &LEVEL_REQUEST,
-            request,
             crate::amdgpu_navi48_platform::set_performance_level_current(level, generation),
         )
         .await;
-        if let Some(Err(error)) = result {
+        if let Err(error) = result {
             use core::fmt::Write as _;
             let _ = writeln!(
                 narf_console::Writer,
@@ -298,13 +303,16 @@ fn queue_level(level: ForcedLevel) -> Result<(), FsError> {
     Ok(())
 }
 
-/// Queue a `pp_dpm_*` level pin. The clock name and index are validated
-/// now, so a malformed write fails the write itself; the index is
-/// resolved against the live level list on the executor, and the pin —
-/// that domain's soft min/max at the level's frequency — applies
-/// serialized with the other controls and fenced to the owner that
-/// admitted it. A later force-level write restores the AUTO bounds and
-/// drops the pin; see `amdgpu_pp_dpm`.
+/// Queue a `pp_dpm_*` level pin. As in Linux (`smu_force_smuclk_levels`,
+/// drivers/gpu/drm/amd/pm/swsmu/amdgpu_smu.c:2608) a pin needs the
+/// `manual` level: `EINVAL` unless the queued level writes leave
+/// `manual`, and refused again on the executor if the applied level is not
+/// `manual` then (a queued `manual` PMFW rejected). The clock name and
+/// index are validated now, so a malformed write fails the write itself;
+/// the index is resolved against the live level list on the executor, and
+/// the pin — that domain's soft min/max at the level's frequency — applies
+/// after every earlier control write, fenced to the owner that admitted
+/// it. It holds until the next level write.
 pub fn request_dpm_level(name: &str, text: &str) -> Result<(), FsError> {
     use crate::amdgpu_pp_dpm::Clock;
     let clock = Clock::parse(name).ok_or(FsError::InvalidData)?;
@@ -313,9 +321,16 @@ pub fn request_dpm_level(name: &str, text: &str) -> Result<(), FsError> {
     if !controls_live(snapshot()) {
         return Err(FsError::NoDevice);
     }
-    let request = LEVEL_REQUEST.fetch_add(1, Ordering::AcqRel).wrapping_add(1);
+    if PENDING_LEVEL.level(applied_level(snapshot())) != ForcedLevel::Manual {
+        return Err(FsError::InvalidData);
+    }
     narf_scheduler::spawn(async move {
-        let result = run_level_request(&LEVEL_CONTROL, &LEVEL_REQUEST, request, async {
+        let result = run_level_request(&LEVEL_CONTROL, async {
+            // LEVEL_CONTROL orders this after every earlier level write,
+            // so the published level is the one PMFW runs at.
+            if applied_level(snapshot()) != ForcedLevel::Manual {
+                return Err(crate::amdgpu_navi48_boot::Error::Invalid);
+            }
             let levels = crate::amdgpu_navi48_platform::dpm_levels(clock.ppclk())
                 .await
                 .map_err(crate::amdgpu_navi48_boot::Error::Smu)?;
@@ -330,7 +345,7 @@ pub fn request_dpm_level(name: &str, text: &str) -> Result<(), FsError> {
             .await
         })
         .await;
-        if let Some(Err(error)) = result {
+        if let Err(error) = result {
             use core::fmt::Write as _;
             let _ = writeln!(
                 narf_console::Writer,

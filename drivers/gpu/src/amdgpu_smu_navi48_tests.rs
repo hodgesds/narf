@@ -1818,6 +1818,34 @@ kernel_test_in!(
     smu14_levels_skip_stopped_clocks
 );
 
+/// `manual` (`smu_v14_0_set_performance_level` returns at once for it)
+/// sends nothing and keeps the bounds the previous level left; a pin under
+/// it is one soft range and leaves the level; leaving it moves every
+/// running clock again.
+fn smu14_manual_sends_nothing_and_keeps_bounds() -> TestResult {
+    let (_, mut e) = powered();
+    run(e.set_performance_level(ForcedLevel::High)).unwrap();
+    e.io.commands.clear();
+    run(e.set_performance_level(ForcedLevel::Manual)).unwrap();
+    assert!(e.io.commands.is_empty());
+    assert_eq!((e.level, e.state), (ForcedLevel::Manual, State::PowerReady));
+    run(e.set_soft_range(2, 1258, 1258)).unwrap();
+    assert_eq!(e.io.commands, soft(2, 1259, 1258));
+    assert_eq!(e.level, ForcedLevel::Manual);
+    e.io.commands.clear();
+    run(e.set_performance_level(ForcedLevel::Auto)).unwrap();
+    let mut want = vec![(0xc, 0), (0xd, 0)];
+    for clock in [0, 2, 1, 3] {
+        want.extend(soft(clock, 0xffff, 0));
+    }
+    assert_eq!(e.io.commands, want);
+    TestResult::Pass
+}
+kernel_test_in!(
+    "drivers/gpu/smu-navi48",
+    smu14_manual_sends_nothing_and_keeps_bounds
+);
+
 fn smu14_ppt_limit_is_one_set_ppt_limit_with_ppt_running() -> TestResult {
     let (_, mut e) = powered();
     assert_ne!(e.power.unwrap().enabled & 1 << 23, 0);

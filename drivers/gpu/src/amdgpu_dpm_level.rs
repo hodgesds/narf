@@ -80,9 +80,24 @@
 //!
 //! The GFX workload hint (FULLSCREEN_3D) keeps running under every level but
 //! `manual` and `perf_determinism`, as in Linux. Navi31 and Navi48 implement
-//! `auto`, `low` and `high` only; another level there warns and keeps the
-//! default.
+//! `auto`, `low`, `high` and `manual`; a profiling level there is
+//! `EOPNOTSUPP`, and as a boot level warns and keeps the default.
+//!
+//! ## `manual` and `pp_dpm_*` writes
+//!
+//! `manual` sends nothing: every clock keeps the bounds the previous level
+//! left (`*_set_performance_level` returns at once for
+//! `AMD_DPM_FORCED_LEVEL_MANUAL`), and the GFX workload hint is frozen. A
+//! `pp_dpm_*` write is refused with `EINVAL` unless the level is `manual`
+//! (`smu_force_smuclk_levels`, drivers/gpu/drm/amd/pm/swsmu/amdgpu_smu.c:2608)
+//! on every generation. Linux applies a level write before `write()`
+//! returns; NARF queues it to a task, so a store checks the level its queued
+//! writes leave ([`PendingLevel`]) and the task checks the applied level
+//! again before it pins. Queued writes apply in order, one at a time: once
+//! `manual` keeps whatever bounds it finds, folding `auto` then `manual`
+//! into `manual` alone would leave a different device than Linux leaves.
 use narf_filesystem::FsError;
+use narf_lib::sync::IrqSafeSpinLock;
 
 #[path = "amdgpu_dpm_level_apu.rs"]
 pub mod apu;
@@ -284,12 +299,108 @@ pub fn boot_level_from_args(class: GpuClass, owner: &str) -> ForcedLevel {
     boot.level
 }
 
-/// The levels the Navi31 and Navi48 owners implement: `auto`, `low` and
-/// `high`; every other level is `EOPNOTSUPP` there.
+/// The levels the Navi31 and Navi48 owners implement: `auto`, `low`, `high`
+/// and `manual`; every other level is `EOPNOTSUPP` there.
 pub fn soft_limit_level(level: ForcedLevel) -> Result<ForcedLevel, FsError> {
     match level {
-        ForcedLevel::Auto | ForcedLevel::Low | ForcedLevel::High => Ok(level),
+        ForcedLevel::Auto | ForcedLevel::Low | ForcedLevel::High | ForcedLevel::Manual => Ok(level),
         _ => Err(FsError::Unsupported),
+    }
+}
+
+/// The level a device's queued `power_dpm_force_performance_level` writes
+/// leave it at. Linux applies a level write before `write()` returns, so a
+/// `pp_dpm_*` store right after `manual` sees `manual`
+/// (`smu_force_smuclk_levels`) and a `profile_exit` is checked against the
+/// level the writes before it set; NARF applies level writes on a task, so
+/// its stores ask this instead of the applied level. It mirrors
+/// `smu_dpm_context`'s `dpm_level` and `saved_dpm_level` for the queued
+/// writes through [`transition`]; the owner's task checks the applied level
+/// again, so a queued write PMFW refuses cannot admit a later pin.
+pub struct PendingLevel {
+    state: IrqSafeSpinLock<Queue>,
+}
+
+struct Queue {
+    /// The last ticket handed out.
+    ticket: u64,
+    /// The newest unfinished write's resolved level.
+    pending: Option<ForcedLevel>,
+    /// `saved_dpm_level` as the queued writes leave it.
+    saved: ForcedLevel,
+}
+
+impl PendingLevel {
+    pub const fn new() -> Self {
+        Self {
+            state: IrqSafeSpinLock::new(Queue {
+                ticket: 0,
+                pending: None,
+                saved: ForcedLevel::Auto,
+            }),
+        }
+    }
+    /// Accept a level write over `applied` and the writes queued before it:
+    /// `InvalidData` for `profile_exit` outside a profiling level, as
+    /// `amdgpu_dpm_force_performance_level`; otherwise, until the returned
+    /// ticket is dropped, the queue ends at the write's level
+    /// (`profile_exit` resolved to the saved level).
+    pub fn push(
+        &'static self,
+        applied: ForcedLevel,
+        requested: ForcedLevel,
+    ) -> Result<LevelTicket, FsError> {
+        let mut queue = self.state.lock();
+        let current = queue.pending.unwrap_or(applied);
+        let target = match transition(current, queue.saved, requested)? {
+            Some(step) => {
+                queue.saved = step.saved;
+                step.target
+            }
+            None => current,
+        };
+        queue.ticket = queue.ticket.wrapping_add(1);
+        queue.pending = Some(target);
+        Ok(LevelTicket {
+            queue: self,
+            ticket: queue.ticket,
+        })
+    }
+    /// The level once every queued write has run: the newest unfinished
+    /// write's level, else `applied`.
+    pub fn level(&self, applied: ForcedLevel) -> ForcedLevel {
+        self.state.lock().pending.unwrap_or(applied)
+    }
+    /// A fresh SMU owner (boot or recovery) runs at `auto` with nothing
+    /// saved.
+    pub fn reset_saved(&self) {
+        self.state.lock().saved = ForcedLevel::Auto;
+    }
+    fn finish(&self, ticket: u64) {
+        let mut queue = self.state.lock();
+        if queue.ticket == ticket {
+            queue.pending = None;
+        }
+    }
+}
+
+impl Default for PendingLevel {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+/// One queued level write, held by its task. Dropped when the write was
+/// applied, refused, or its task went away: once no newer write is
+/// queued, the applied level answers [`PendingLevel::level`] again.
+pub struct LevelTicket {
+    queue: &'static PendingLevel,
+    ticket: u64,
+}
+
+impl Drop for LevelTicket {
+    fn drop(&mut self) {
+        self.queue.finish(self.ticket);
     }
 }
 

@@ -195,3 +195,38 @@ kernel_test_in!(
     "drivers/gpu/navi31-power",
     navi31_pp_dpm_pin_follows_force_clk_levels
 );
+
+/// `manual` is one of this owner's levels, as `smu_v13_0_set_performance_level`
+/// takes it; the profiling levels and `perf_determinism` are `EOPNOTSUPP`,
+/// malformed text `EINVAL`. A pin without a live owner is `ENODEV`, after
+/// malformed text.
+fn navi31_performance_levels_include_manual() -> TestResult {
+    for (text, want) in [
+        ("auto", Ok(ForcedLevel::Auto)),
+        ("low\n", Ok(ForcedLevel::Low)),
+        ("high", Ok(ForcedLevel::High)),
+        (" manual ", Ok(ForcedLevel::Manual)),
+        ("profile_peak", Err(FsError::Unsupported)),
+        ("profile_exit", Err(FsError::Unsupported)),
+        ("perf_determinism", Err(FsError::Unsupported)),
+        ("turbo", Err(FsError::InvalidData)),
+    ] {
+        if parse_level(text) != want {
+            return TestResult::Fail("navi31 level spellings");
+        }
+    }
+    if request_dpm_level("pp_dpm_sclk", "x") != Err(FsError::InvalidData)
+        || request_dpm_level("pp_dpm_bogus", "1") != Err(FsError::InvalidData)
+    {
+        return TestResult::Fail("malformed pin accepted");
+    }
+    let live = controls_live(snapshot());
+    if !live && request_dpm_level("pp_dpm_sclk", "1") != Err(FsError::NoDevice) {
+        return TestResult::Fail("pin without an owner");
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "drivers/gpu/navi31-power",
+    navi31_performance_levels_include_manual
+);

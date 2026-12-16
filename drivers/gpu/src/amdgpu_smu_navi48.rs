@@ -1034,7 +1034,7 @@ impl<I: Io> Engine<I> {
     }
     /// `power_dpm_force_performance_level`: `smu_v14_0_set_performance_level`
     /// (drivers/gpu/drm/amd/pm/swsmu/smu14/smu_v14_0.c:1183) for `auto`,
-    /// `low` and `high`, over `smu_v14_0_set_soft_freq_limited_range`
+    /// `low`, `high` and `manual`, over `smu_v14_0_set_soft_freq_limited_range`
     /// (smu_v14_0.c:1099). For each of [`LEVEL_CLOCKS`] whose DPM runs (one
     /// running-mask read stands for Linux's per-clock
     /// `smu_cmn_clk_dpm_is_enabled`), SoftMax then SoftMin from
@@ -1049,7 +1049,9 @@ impl<I: Io> Engine<I> {
     /// unknown metadata: the acknowledged mailbox stays reusable, as for
     /// [`Self::dpm_levels`]. Media DPM (MM_DPM) starts only once the media
     /// owner proves its DPG transition, so VCLK and DCLK follow a level
-    /// applied while it runs.
+    /// applied while it runs. `manual` sends nothing and every clock keeps
+    /// the bounds it has; it admits `pp_dpm_*` pins. SMU14.0.2 has no
+    /// automatic GFX workload hint to freeze.
     async fn set_performance_level(&mut self, level: ForcedLevel) -> Result<(), Error> {
         crate::amdgpu_dpm_level::soft_limit_level(level).map_err(|_| Error::Unsupported)?;
         if self.power.is_none() {
@@ -1060,6 +1062,9 @@ impl<I: Io> Engine<I> {
         }
         let resume = self.begin_runtime()?;
         let result = async {
+            if level == ForcedLevel::Manual {
+                return Ok(());
+            }
             let running = self.running().await?;
             for (clock, feature) in LEVEL_CLOCKS {
                 if running & feature == 0 {

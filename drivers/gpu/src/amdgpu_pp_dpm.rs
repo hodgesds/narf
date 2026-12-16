@@ -24,27 +24,26 @@
 //! `amdgpu_set_pp_dpm_*` parses it, and pins that domain's soft
 //! min/max to the level's frequency (Linux `smu_force_clk_levels`).
 //!
-//! On Navi22 a pin needs `power_dpm_force_performance_level` `manual`
-//! first, as in Linux (`smu_force_smuclk_levels`); a later force-level
-//! write restores that level's bounds, dropping the pin. Deliberate
-//! divergence from Linux on Navi31 and Navi48, whose force-level controls
-//! do not implement `manual`: a pin applies directly, and a later
-//! force-level write restores the AUTO bounds (0 / 0xffff) for GFXCLK,
-//! dropping any sclk pin. The pin is per-domain and last-writer-wins
-//! against the force-level bounds.
+//! A pin needs `power_dpm_force_performance_level` `manual` first on every
+//! generation, as in Linux (`smu_force_smuclk_levels`,
+//! drivers/gpu/drm/amd/pm/swsmu/amdgpu_smu.c:2608): otherwise the write is
+//! `EINVAL`. `manual` itself keeps the bounds the previous level left, and
+//! the next level write replaces every bound it moves, dropping the pin.
 //! A pin below a display-admitted floor is the writer's responsibility,
 //! as on Linux; nothing here re-runs display admission.
 //!
 //! ASIC coverage: Navi22 (SMU11), Navi31 (SMU13, installed by its
 //! ColdBoot SMU stage) and Navi48 (SMU14) have a live SMU owner to
-//! walk. `pp_dpm_vclk`/`pp_dpm_dclk` publish only on Navi31/Navi48:
+//! walk. `pp_dpm_vclk`/`pp_dpm_dclk` publish on Navi31/Navi48 (and the
+//! APUs after Renoir):
 //! Linux `smu13_driver_if.h` (dcn32) and `dcn401_smu14_driver_if.h`
 //! both number `PPCLK_DCLK_0 = 4`, `PPCLK_VCLK_0 = 5`, while the
 //! SMU11 indices are unverified in tree, so Navi22 neither publishes
 //! nor pins them rather than send a guessed PPCLK to PMFW.
 //! Navi32/33 publish the files but answer -EBUSY until their
-//! boot path installs an owner, and the APU has no DPM-table source
-//! wired, so it publishes no `pp_dpm_*` files — no fabricated levels.
+//! boot path installs an owner. The APUs read their files through the
+//! APU perf-level owner (`amdgpu_dpm_level::apu`), whose files take no
+//! writes yet (`EOPNOTSUPP`).
 use alloc::{string::String, vec::Vec};
 use core::fmt::Write;
 use narf_filesystem::FsError;

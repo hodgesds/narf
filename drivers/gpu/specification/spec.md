@@ -63,13 +63,24 @@ DEFAULT|3D (0x3) while GFX is busy and the user profile (DEFAULT, 0x1) when
 idle, never empty, and is sent only on a change. Under `manual` the hint is
 ignored. On RDNA2 `Smu::switch_power_profile(PowerProfile, bool)` carries it;
 Navi31, without a `pp_power_profile_mode` surface, sends the same two masks
-(`GFX_ACTIVE_MASK`, `GFX_IDLE_MASK`) directly.
+(`GFX_ACTIVE_MASK`, `GFX_IDLE_MASK`) directly, and its
+`Smu::set_workload_mask` sends nothing under `manual`
+(`amdgpu_dpm_level::freezes_workload`, as `smu_switch_power_profile` skips
+`MANUAL`).
 
 `amdgpu_dpm_level::ForcedLevel` and `transition` are Linux's
 `enum amd_dpm_forced_level` and `amdgpu_dpm_force_performance_level`'s rules,
-shared by the discrete owners; Navi31 and Navi48 implement `auto|low|high`
-(`amdgpu_dpm_level::soft_limit_level`) and refuse the other levels with
-`EOPNOTSUPP`. Every level moves the clocks Linux's `*_set_performance_level`
+shared by the discrete owners; Navi31 and Navi48 implement
+`auto|low|high|manual` (`amdgpu_dpm_level::soft_limit_level`) and refuse the
+profiling levels and `perf_determinism` with `EOPNOTSUPP`. `manual` sends
+nothing: every clock keeps the bounds the previous level left, and it admits
+`pp_dpm_*` writes, which every discrete owner refuses with `EINVAL` under any
+other level (`smu_force_smuclk_levels`). Level and `pp_dpm_*` writes apply on a
+task, one at a time in the order they were accepted (FIFO `narf_lib` mutex), so
+none is folded into a later one; a store checks the level the queued writes
+leave (`amdgpu_dpm_level::PendingLevel`, which mirrors `dpm_level` and
+`saved_dpm_level` through `transition`) and the task checks the applied level
+again before a pin. Every level moves the clocks Linux's `*_set_performance_level`
 moves, each only while its DPM feature runs, SoftMax then SoftMin: `high`
 pins each at its DPM table's top level, `low` at its first, `auto` restores
 PMFW's automatic 0xffff/0 range. Navi22 moves GFXCLK, UCLK and SOCCLK
@@ -108,8 +119,8 @@ deliberate divergence from Linux, which always boots at `auto`; comparisons
 with Linux must set `auto` explicitly. The level is applied once DPM and the
 SMU are up, through the sysfs write path, so the file reads it back;
 `auto` returns to PMFW's ramp. Navi31 and Navi48 warn and keep the default
-for a boot level other than `auto|low|high`, and Navi48 re-applies the
-user's level after a reset.
+for a boot level other than `auto|low|high|manual`, and Navi48 re-applies the
+user's level after a reset (not its `pp_dpm_*` pins).
 
 The shared AMD client GPU VM uses leaf PTE fragments for contiguous VRAM
 runs aligned in both the virtual and device address spaces. A fragment fits
@@ -6265,13 +6276,13 @@ between the reading and the notification is never notified by the stale
 task. Only the first trip per hot episode notifies; a reading below the limit ends that episode. Platform
 diagnostics carry the latest snapshot: the last reading and when it was
 read, the count of reads, and the stop cause. The DRM card's `power_dpm_force_performance_level` accepts native
-RX 9000 `auto|low|high` through `amdgpu_navi48_power::request_level` and
+RX 9000 `auto|low|high|manual` through `amdgpu_navi48_power::request_level` and
 `amdgpu_navi48_platform::set_performance_level`; listed Navi48/Navi44 cards and the
 exact discovery-supported OEM controller use the same owner. The parser
-rejects unsupported Linux manual/profile levels with EOPNOTSUPP and malformed
-values with EINVAL. Synchronous stores validate and enqueue; a normal async
-mutex serializes changes, and a newer pending write supersedes an older one.
-Queued writes recheck their owner generation under OWNER after runtime-PM
+rejects the Linux profiling levels and `perf_determinism` with EOPNOTSUPP and
+malformed values with EINVAL. Synchronous stores validate and enqueue; a
+normal (FIFO) async mutex applies level and `pp_dpm_*` writes one at a time in
+the order they were accepted, none folded into a later one. Queued writes recheck their owner generation under OWNER after runtime-PM
 access and before any SMU write, so reset/suspend successors reject stale
 requests. Reads report the last successfully applied level (initially `auto`),
 updated synchronously under OWNER only after every clock's bounds succeed;
@@ -6293,16 +6304,16 @@ Navi31 has no runtime SMU owner and reads empty. `gpu_busy_percent` and
 amdgpu_pm device attributes are (`/sys/class/drm/card<N>/device/...`); the
 DRM minor directory carries neither. The PCI device node
 carries `pp_dpm_sclk`, `pp_dpm_mclk`, `pp_dpm_fclk` and `pp_dpm_socclk`
-on Navi22 and Navi48 only (the APU has no DPM-table source, Navi31 has
-no SMU owner). A read walks the live DPM table with
+on Navi22, Navi31 and Navi48 (plus `pp_dpm_vclk`/`pp_dpm_dclk` on Navi31
+and Navi48), and the APU perf-level owner's files on the APUs. A read walks the live DPM table with
 `GetDpmFreqByIndex` (count first, then every level) and marks the level
 matching the current frequency — instantaneous `CurrClock` on Navi22,
 the metrics average for GFXCLK on Navi48 — with `*`, in Linux's
 `"%d: %uMhz %s\n"` format. A write pins that domain's soft min/max to
-the level's frequency (Linux `smu_force_clk_levels`), without requiring
-`manual` first — `manual` stays refused with EOPNOTSUPP — and a later
-force-level write restores AUTO bounds and drops the pin; last writer
-wins per domain. The hwmon node is linked from the DRM device node as
+the level's frequency (Linux `smu_force_clk_levels`) and needs `manual`
+first on every discrete owner (`EINVAL` otherwise, as
+`smu_force_smuclk_levels`); the next level write replaces the bounds it
+moves and drops the pin. APU `pp_dpm_*` writes are `EOPNOTSUPP`. The hwmon node is linked from the DRM device node as
 `device/hwmon` with a `hwmon<N>` symlink to
 `../../../../class/hwmon/hwmon<N>`, as on Linux: `amdgpu_hwmon::publish`
 returns the node name, the platform links it when the PCI device node
@@ -13226,8 +13237,13 @@ applies the boot level (first publish: `amdgpu.performance_level=`, default
 activity-monitor tables and marks the controls ready; `withdraw()` clears
 that. Writes validate synchronously (`EINVAL` malformed, `ENODEV` before
 publication, `EOPNOTSUPP` unsupported, `EPERM` forbidden bits) and queue the
-change to a task; `CONTROL` serializes changes and a newer write of the same
-attribute supersedes one not yet started. Reads report the applied state.
+change to a task; `CONTROL` serializes changes. Level and `pp_dpm_*` writes
+apply in the order they were accepted (each level depends on the one before:
+`manual` keeps what it finds, `profile_exit` returns to the saved level, so
+`profile_exit` is checked against the level the queued writes leave,
+`amdgpu_dpm_level::PendingLevel`); a newer `pp_power_profile_mode` or
+`pp_features` write supersedes one of the same attribute not yet started.
+Reads report the applied state.
 - `power_dpm_force_performance_level`: every Linux level but
   `perf_determinism` (`EINVAL`, as sienna_cichlid), through
   `Smu::force_performance_level(ForcedLevel)` = `smu_v11_0_set_performance_level`
@@ -13255,7 +13271,9 @@ attribute supersedes one not yet started. Reads report the applied state.
   re-sends; read-modify-write of the CUSTOM table, then SetWorkloadMask).
   WINDOW_3D/CAPPED/UNCAPPED (unmapped on Sienna Cichlid) and negative clock
   indices are refused; a failed write restores the previous user profile.
-- `pp_dpm_*` pins need `manual` (Linux `smu_force_smuclk_levels`).
+- `pp_dpm_*` pins need `manual` (Linux `smu_force_smuclk_levels`): `EINVAL`
+  unless the queued level writes leave `manual`, and refused with a console
+  line if the applied level is not `manual` when the pin runs.
 - `pp_features`: show is `smu_cmn_get_pp_feature_mask`'s text over
   sienna_cichlid's 43 mapped feature bits. A write is a hex mask; bits outside
   `power_policy::policy_smu_bits()` must equal the running mask, each policy

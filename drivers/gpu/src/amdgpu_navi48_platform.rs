@@ -2605,7 +2605,7 @@ async fn apply_performance_level(
         .ok_or(boot::Error::Invalid)?
         .set_performance_level(level)
         .await?;
-    crate::amdgpu_navi48_power::applied_level(level);
+    crate::amdgpu_navi48_power::publish_level(level);
     Ok(())
 }
 

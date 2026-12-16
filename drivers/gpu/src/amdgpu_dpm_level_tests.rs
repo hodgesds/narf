@@ -157,10 +157,10 @@ fn dpm_level_boot_option_and_per_class_default() -> TestResult {
     {
         return TestResult::Fail("prefixed or bare key");
     }
-    // The SMU 13/14 owners: auto/low/high, the rest is EOPNOTSUPP.
+    // The SMU 13/14 owners: auto/low/high/manual, the rest is EOPNOTSUPP.
     if LEVELS.into_iter().any(|l| {
         soft_limit_level(l)
-            != if matches!(l, Auto | Low | High) {
+            != if matches!(l, Auto | Low | High | Manual) {
                 Ok(l)
             } else {
                 Err(FsError::Unsupported)
@@ -221,4 +221,71 @@ fn dpm_level_soft_limit_range_follows_smu13_and_smu14() -> TestResult {
 kernel_test_in!(
     "drivers/gpu/dpm-level",
     dpm_level_soft_limit_range_follows_smu13_and_smu14
+);
+
+/// The queued-level mirror: a `pp_dpm_*` store after `manual` sees
+/// `manual` before the level task ran, `profile_exit` is checked against
+/// the level the queued writes leave and resolves to the level saved on
+/// entering profiling (`smu_enable_umd_pstate`), and once every write has
+/// finished the applied level answers again, even when an older write's
+/// task ends last.
+fn dpm_level_pending_level_mirrors_queued_writes() -> TestResult {
+    use ForcedLevel::*;
+    static QUEUE: PendingLevel = PendingLevel::new();
+    if QUEUE.level(High) != High {
+        return TestResult::Fail("empty queue answers the applied level");
+    }
+    // profile_exit with nothing queued outside a profile: EINVAL.
+    if QUEUE.push(High, ProfileExit).err() != Some(FsError::InvalidData) {
+        return TestResult::Fail("profile_exit outside a profile accepted");
+    }
+    let Ok(manual) = QUEUE.push(High, Manual) else {
+        return TestResult::Fail("manual refused");
+    };
+    if QUEUE.level(High) != Manual {
+        return TestResult::Fail("manual not visible before it ran");
+    }
+    // manual -> profile_peak saves manual; profile_exit returns to it.
+    let Ok(peak) = QUEUE.push(High, ProfilePeak) else {
+        return TestResult::Fail("profile_peak refused");
+    };
+    let Ok(exit) = QUEUE.push(High, ProfileExit) else {
+        return TestResult::Fail("profile_exit inside a queued profile refused");
+    };
+    if QUEUE.level(High) != Manual {
+        return TestResult::Fail("profile_exit did not resolve to the saved level");
+    }
+    // Older tasks finishing leave the newest write's level.
+    drop(manual);
+    drop(peak);
+    if QUEUE.level(Auto) != Manual {
+        return TestResult::Fail("an older write ended the queue");
+    }
+    drop(exit);
+    if QUEUE.level(Low) != Low {
+        return TestResult::Fail("finished queue did not answer the applied level");
+    }
+    // An unchanged level is accepted and changes nothing.
+    match QUEUE.push(Low, Low) {
+        Ok(same) if QUEUE.level(Low) == Low => drop(same),
+        _ => return TestResult::Fail("unchanged level"),
+    }
+    // A fresh owner has nothing saved: profile_peak from auto saves auto.
+    QUEUE.reset_saved();
+    let Ok(peak) = QUEUE.push(Auto, ProfilePeak) else {
+        return TestResult::Fail("profile_peak refused");
+    };
+    drop(peak);
+    let Ok(exit) = QUEUE.push(ProfilePeak, ProfileExit) else {
+        return TestResult::Fail("profile_exit from an applied profile refused");
+    };
+    if QUEUE.level(ProfilePeak) != Auto {
+        return TestResult::Fail("saved level after reset");
+    }
+    drop(exit);
+    TestResult::Pass
+}
+kernel_test_in!(
+    "drivers/gpu/dpm-level",
+    dpm_level_pending_level_mirrors_queued_writes
 );
