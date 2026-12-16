@@ -43,15 +43,16 @@ narf_driver! {
         description: "Chelsio T4/T5/T6 NIC",
         target_domain: "net",
     },
-    register: do_register,
+    register: do_register => i32,
 }
 
 #[cfg(feature = "builtin")]
-fn do_register() {
+fn do_register() -> i32 {
     cxgb4::register_pci_driver();
+    0
 }
 
 #[cfg(feature = "module")]
-fn do_register() {
-    module_probe::register();
+fn do_register() -> i32 {
+    module_probe::register()
 }

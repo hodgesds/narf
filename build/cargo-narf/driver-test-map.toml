@@ -23,8 +23,8 @@
 #   mirror directories; they need a filename-prefix map or a crate split.
 # - `drivers/net/src`, `drivers/wireless/src`: shared family crates,
 #   except their per-driver subdirs mapped below.
-# - Vendor dirs with no registered tests (`bnxt`, `cxgb4`, `enic`,
-#   `rtl8139`, `ath-core`, `rtl-usb`): nothing to select; a change there
+# - Vendor dirs with no registered tests (`rtl8139`, `ath-core`,
+#   `rtl-usb`): nothing to select; a change there
 #   runs the closure set, as today.
 #
 # To extend: add a `[[leaf]]` entry with the tags from a
@@ -32,6 +32,18 @@
 # message if a tag is mistyped).
 
 # Wired Ethernet vendors (each a nested crate under drivers/net/).
+[[leaf]]
+path = "drivers/net/bnxt"
+tags = ["drivers/net/bnxt"]
+
+[[leaf]]
+path = "drivers/net/cxgb4"
+tags = ["drivers/net/cxgb4"]
+
+[[leaf]]
+path = "drivers/net/enic"
+tags = ["drivers/net/enic"]
+
 [[leaf]]
 path = "drivers/net/igb"
 tags = ["drivers/net/igb"]

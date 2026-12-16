@@ -14,6 +14,8 @@
 //!
 //! References: `linux/drivers/net/ethernet/cisco/enic/`
 
+extern crate alloc;
+
 use narf_bus::{BusDevice, BusDeviceCap, ProbeError};
 use narf_capabilities::{Cap, Write};
 
@@ -41,4 +43,125 @@ pub fn register_pci_driver() {
         },
         probe,
     });
+}
+
+mod tests {
+    use narf_kernel_test::{kernel_test_in, TestResult};
+
+    use super::{register_pci_driver, ENIC_PCI_DEVICE_VIC, ENIC_PCI_VENDOR};
+
+    fn smoke_enic_registers_refusal_match() -> TestResult {
+        use narf_bus::driver_match::__reset_for_test;
+        use narf_bus::{registered_pci_drivers, MatchKind};
+        __reset_for_test();
+        register_pci_driver();
+        let registered = registered_pci_drivers();
+        let matched = registered.iter().any(|m| {
+            m.name == "enic"
+                && matches!(
+                    m.kind,
+                    MatchKind::VendorDevice { vendor, device }
+                        if vendor == ENIC_PCI_VENDOR && device == ENIC_PCI_DEVICE_VIC
+                )
+        });
+        if !matched {
+            return TestResult::Fail("enic did not register its refusal match");
+        }
+        TestResult::Pass
+    }
+    kernel_test_in!("drivers/net/enic", smoke_enic_registers_refusal_match);
+
+    /// Synthetic device; the config address is never dereferenced —
+    /// both probes in the fall-through smoke are pure and allocate
+    /// nothing (refusal-only, no datapath in either build).
+    fn fake_device() -> narf_bus::BusDevice {
+        use narf_bus::{BusAddr, BusDevice, BusKind, DeviceId, PcieAddr};
+        let addr = PcieAddr::new(0, 0x7e, 0, 0);
+        BusDevice {
+            addr: BusAddr::Pcie(addr),
+            id: DeviceId {
+                vendor: ENIC_PCI_VENDOR,
+                device: ENIC_PCI_DEVICE_VIC,
+                class: 0x020000,
+                subsystem_vendor: 0,
+                subsystem_id: 0,
+            },
+            kind: BusKind::Pcie {
+                addr,
+                cfg_phys: narf_memory::PhysAddr::new(0),
+            },
+        }
+    }
+
+    static FALLBACK_ATTEMPTED: core::sync::atomic::AtomicBool =
+        core::sync::atomic::AtomicBool::new(false);
+
+    fn fallback_probe(
+        _device: narf_bus::BusDevice,
+        _cap: narf_capabilities::Cap<narf_bus::BusDeviceCap, narf_capabilities::Write>,
+    ) -> Result<(), narf_bus::ProbeError> {
+        FALLBACK_ATTEMPTED.store(true, core::sync::atomic::Ordering::SeqCst);
+        Ok(())
+    }
+
+    struct RegistryRestore(alloc::vec::Vec<narf_bus::BusDevice>);
+
+    impl Drop for RegistryRestore {
+        fn drop(&mut self) {
+            narf_bus::registry::install(core::mem::take(&mut self.0));
+        }
+    }
+
+    fn smoke_enic_probe_refuses_and_falls_through() -> TestResult {
+        use core::sync::atomic::Ordering;
+        use narf_bus::driver_match::__reset_for_test;
+        use narf_bus::{bootstrap_registry_authority, bound_pci_devices, probe_all_pci};
+
+        let _restore = RegistryRestore(narf_bus::snapshot());
+        __reset_for_test();
+        register_pci_driver();
+        narf_bus::registry::install(alloc::vec![fake_device()]);
+        let authority = bootstrap_registry_authority();
+
+        // Phase A: only the refusal is registered — the device must
+        // stay unbound (never presented as a working NIC).
+        let bound = match probe_all_pci(&authority) {
+            Ok(n) => n,
+            Err(_) => return TestResult::Fail("probe_all lost the bootstrap authority"),
+        };
+        if bound != 0 || bound_pci_devices() != 0 {
+            return TestResult::Fail("enic bound a device it must refuse");
+        }
+
+        // Phase B: a second claimant at the same specificity,
+        // registered after enic — the refused device must fall
+        // through to it. Any error other than `NotForThisDriver`
+        // would end the walk and this bind would never happen.
+        FALLBACK_ATTEMPTED.store(false, Ordering::SeqCst);
+        narf_bus::register_pci_driver(narf_bus::PciMatch {
+            name: "enic-fallback-test",
+            kind: narf_bus::MatchKind::VendorDevice {
+                vendor: ENIC_PCI_VENDOR,
+                device: ENIC_PCI_DEVICE_VIC,
+            },
+            probe: fallback_probe,
+        });
+        let bound = match probe_all_pci(&authority) {
+            Ok(n) => n,
+            Err(_) => {
+                return TestResult::Fail("probe_all lost the bootstrap authority (fall-through)");
+            }
+        };
+        if bound != 1 {
+            return TestResult::Fail("refused device did not fall through to the next claimant");
+        }
+        if !FALLBACK_ATTEMPTED.load(Ordering::SeqCst) {
+            return TestResult::Fail("fallback claimant was never attempted after enic declined");
+        }
+        TestResult::Pass
+    }
+    kernel_test_in!(
+        "drivers/net/enic",
+        smoke_enic_probe_refuses_and_falls_through
+    );
 }

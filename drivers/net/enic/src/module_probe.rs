@@ -28,10 +28,14 @@ extern "C" fn probe_c(_dev_token: u64, _reserved: u64) -> i32 {
     -38
 }
 
-pub fn register() {
+pub fn register() -> i32 {
     const NAME: &[u8] = b"enic-vic";
     // SAFETY: `NAME` is 'static; `probe_c` is a valid extern "C" fn.
-    unsafe {
-        narf_register_pci_driver(NAME.as_ptr(), NAME.len(), VENDOR, DEVICE, probe_c as usize);
-    }
+    // Propagate the registration verdict: a failed registration must
+    // fail module load, not leave a silently unregistered .ko. No
+    // allocation happens here or in `probe_c` (refusal-only), so
+    // there is no bound state for unload to retire; unload calls
+    // `unregister_module_pci_drivers(module_id)`, withdrawing this
+    // match by owner identity before module text is unmapped.
+    unsafe { narf_register_pci_driver(NAME.as_ptr(), NAME.len(), VENDOR, DEVICE, probe_c as usize) }
 }
