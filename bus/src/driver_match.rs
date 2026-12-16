@@ -38,6 +38,12 @@ pub use module_tx::{
 mod module_power;
 pub use module_power::{module_pci_power, module_power_device};
 
+#[path = "module_vmd.rs"]
+mod module_vmd;
+pub use module_vmd::{
+    module_vmd_child_bus_publish, module_vmd_child_bus_unpublish, unregister_module_vmd_child_buses,
+};
+
 #[path = "module_poll.rs"]
 mod module_poll;
 pub use module_poll::{

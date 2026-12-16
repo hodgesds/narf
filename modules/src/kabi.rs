@@ -321,6 +321,69 @@ kernel_abi! {
         unsafe { narf_bus::register_module_pci_driver(owner, name, vendor, device, probe) }
     }
 
+    /// Publish the child bus behind an Intel VMD bridge this
+    /// module probed (#3955): enumerate the functions behind the
+    /// bridge, register the MEMBAR resource domain and MSI remap
+    /// domain, and append the children to the device registry so
+    /// their drivers bind (Linux `vmd_probe`'s child-bus
+    /// creation, drivers/pci/controller/vmd.c). Kernel-side
+    /// sequence mirrors the built-in VMD driver; authority is
+    /// the caller's live probe grant for `dev_token`, and only
+    /// the eight Linux `vmd_ids[]` bridges are accepted. On
+    /// success writes the minted generation, the synthetic
+    /// segment and the child count through the out pointers.
+    /// Returns `0`, `-EINVAL` for a null out pointer, `-ENODEV`
+    /// when `dev_token` is not this module's live grant or not a
+    /// VMD bridge, `-EBUSY` when this token already published,
+    /// `-EIO` when bring-up fails (partial steps rolled back).
+    /// Children appended during a `probe_all` walk are attempted
+    /// by that same walk.
+    ///
+    /// # Safety
+    /// Every out pointer must name writable storage of its type
+    /// for the call.
+    requires narf_capabilities::CapKind::BusDevice;
+    fn narf_pci_vmd_child_bus_publish(
+        dev_token: u64,
+        generation_out: *mut u64,
+        segment_out: *mut u32,
+        children_out: *mut u32,
+    ) -> i32 {
+        if generation_out.is_null() || segment_out.is_null() || children_out.is_null() {
+            return -22; // -EINVAL
+        }
+        let owner = crate::symbols::current_execution_id().0;
+        match narf_bus::module_vmd_child_bus_publish(owner, dev_token) {
+            Ok((generation, segment, children)) => {
+                // SAFETY: out pointers validated non-null above.
+                unsafe {
+                    *generation_out = generation;
+                    *segment_out = u32::from(segment);
+                    *children_out = children;
+                }
+                0
+            }
+            Err(errno) => errno,
+        }
+    }
+
+    /// Unpublish the VMD child bus `generation` minted by
+    /// [`narf_pci_vmd_child_bus_publish`]: domains unregistered,
+    /// unbound children removed from the registry. Returns `0`,
+    /// `-ENODEV` for an unknown/stale/cross-owner generation,
+    /// `-EBUSY` while any child is bound. The loader backstop
+    /// drops an unbound bus on unload; a bus with bound children
+    /// stays registered kernel-side rather than stranding them.
+    ///
+    /// # Safety
+    /// No pointers are taken. The call is unsafe because it is
+    /// part of the module ABI surface (see the header).
+    requires narf_capabilities::CapKind::BusDevice;
+    fn narf_pci_vmd_child_bus_unpublish(generation: u64) -> i32 {
+        let owner = crate::symbols::current_execution_id().0;
+        narf_bus::module_vmd_child_bus_unpublish(owner, generation)
+    }
+
     /// Register a loadable PCI driver for one exact class, subclass and
     /// programming interface. The probe receives the same owner-scoped
     /// device context as a vendor/device match.

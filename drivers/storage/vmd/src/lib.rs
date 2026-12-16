@@ -3,6 +3,9 @@
 // Linux kernel credits: see LICENSES.md.
 
 //! Intel Volume Management Device — dual-build (built-in or loadable `.ko`). See narf-drivers-net-e1000.
+//! The module build publishes the child bus through the child-bus
+//! KABI (`narf_pci_vmd_child_bus_publish`, #3955); no `"m"` config
+//! row until autoload-before-root is proven for boot disks.
 #![no_std]
 #![forbid(unsafe_op_in_unsafe_fn)]
 #![deny(missing_debug_implementations)]
@@ -23,8 +26,10 @@ narf_driver! {
         author: "narf",
         description: "Intel Volume Management Device",
         target_domain: "block",
+        required_caps: "BusDevice:Write",
     },
     register: do_register,
+    exit: module_probe::exit,
 }
 #[cfg(feature = "builtin")]
 fn do_register() {
