@@ -46,12 +46,18 @@ VM: `CREATE_VCPU` (id < 128, duplicates `EEXIST`),
 replace, size-0 delete, readonly/dirty-log flags, guest-memfd
 refused, pin validation injected — frame/TCB ranges always
 refused; default validator is honest `ENOSYS` until the memory
-manager pin path is wired), `IRQ_LINE`, `SET_GSI_ROUTING`
-(irqchip + MSI entries; duplicate GSI refused — a deliberate
-deviation from Linux last-wins, revisit if a VMM depends on
-it), `IRQFD` / `IOEVENTFD` (assign/deassign tables and match
-rules), `SIGNAL_MSI` (queued; destination decoding needs the
-LAPIC model), `GET_CLOCK` / `SET_CLOCK`, `GET/SET_TSC_KHZ`
+manager pin path is wired), `IRQ_LINE` (MSI-routed GSIs
+only; unrouted/irqchip GSIs `ENXIO`), `SET_GSI_ROUTING`
+(MSI entries only — irqchip-pin entries `ENXIO`, no
+in-kernel irqchip exists; duplicate GSI refused — a
+deliberate deviation from Linux last-wins, revisit if a
+VMM depends on it), `IRQFD` / `IOEVENTFD` (assign refused
+`ENOSYS` until eventfd wiring; tables and match rules
+modelled), `SIGNAL_MSI` (destination + delivery mode
+decoded; fixed/NMI to the addressed vCPU, broadcast
+`0xff` to all; logical/lowest-priority/SMI/INIT/SIPI/
+ExtINT `ENOSYS`, unknown destination `ENXIO`),
+`GET_CLOCK` / `SET_CLOCK`, `GET/SET_TSC_KHZ`
 (stored; applied scaling needs a backend), VM-fd
 `CHECK_EXTENSION`.
 
@@ -73,7 +79,13 @@ stay coherent and SET_FPU preserves extended state;
 `kvm_xcrs` 392 B, `nr_xcrs` > 16 or nonzero flags →
 `EINVAL`; `kvm_debugregs` 128 B, nonzero flags or
 DR6/DR7 past 32 bits → `EINVAL`; XSAVE header reserved
-bytes nonzero → `EINVAL`. Reset images: FCW 0x037f /
+bytes nonzero → `EINVAL`. Reset images: a fresh vCPU
+reports the architectural reset state through
+`GET_REGS`/`GET_SREGS` (RIP 0xfff0, RFLAGS 0x2, CS
+F000/FFFF0000, real-mode data/TR/LDT segments, GDTR/IDTR
+limit 0xffff, CR0 0x60000010, `apic_base` 0xfee00000 +
+enable + BSP bit on vCPU 0; reset EDX signature not
+modelled), plus FCW 0x037f /
 MXCSR 0x1f80, XCR0 = 1, DR6 0xffff0ff0 / DR7 0x400. The
 XSAVE2 `extra[]` tail is not stored or transferred.
 The SVM backend applies XSAVE/XCRS on entry (stored image
@@ -138,8 +150,14 @@ bridge owns actual sleeping; `run_once` never sleeps.
 Userspace irqchip: VMM emulates LAPIC/IOAPIC/PIC, injects via
 `KVM_INTERRUPT`; irqfd binds eventfd→GSI, ioeventfd binds
 eventfd→PIO/MMIO address with optional datamatch (virtio
-notify); GSI routing resolves MSI routes to queued messages
-and records irqchip-route level state. Eventfd subsystem
+notify); GSI routing and `SIGNAL_MSI` decode the MSI
+address/data words and queue fixed/NMI delivery only on
+the addressed vCPU (vCPU id = APIC ID) — undeliverable
+routes/modes/destinations are refused (`ENXIO`/`ENOSYS`),
+never recorded under a success return, and there is no
+in-kernel LAPIC state to read (`GET/SET_LAPIC`,
+`GET/SET_IRQCHIP`, `GET/SET_PIT{,2}`, `REINJECT_CONTROL`
+→ `ENXIO`; `CREATE_PIT{,2}` → `ENOSYS`). Eventfd subsystem
 wiring (poll/wait queues) is the follow-up that calls
 `signal_irqfd` / `match_ioeventfd`.
 
@@ -171,7 +189,9 @@ These flip only when guest-visible delivery works end to end.
 
 ## Stubbed honest
 
-`CREATE_IRQCHIP` → `ENOSYS` (P3b in-kernel irqchip).
+`CREATE_IRQCHIP` / `CREATE_PIT{,2}` → `ENOSYS` (P3b
+in-kernel irqchip). In-kernel irqchip/PIT/LAPIC state
+ioctls → `ENXIO`. IRQFD/IOEVENTFD assign → `ENOSYS`.
 `RUN` with no backend → `ENOSYS` + `FAIL_ENTRY`.
 Memslot pinning with the default validator → `ENOSYS`.
 MP states other than RUNNABLE/HALTED → `EINVAL`.

@@ -887,17 +887,29 @@ pub unsafe fn invoke_init(module: &Module) -> Result<(), crate::lifecycle::Lifec
     // single non-null code pointer).
     // SAFETY: Valid memory or trusted environment
     let init: ModuleInitFn = unsafe { core::mem::transmute(module.init_addr) };
+    // Fault-contained entry (#4011 S2): an enforcement fault inside
+    // the image abandons init's frames and reports `Faulted`; the
+    // load unwind in `sys_init_module_with_params` then retires the
+    // registrations init made before faulting, exactly as for an
+    // init that returned an error. No callback was ever admitted
+    // (the gate requires Live), so that unwind stays sound.
     // SAFETY: `init` points at the module's relocated init routine (see
     // above). It is the module's documented entry point and is sound to call
     // here because we are running in the kernel context with the
     // init-attribution context armed and the module in state `Loading`.
-    // SAFETY: Valid memory or trusted environment
-    let rc = unsafe { init() };
+    let outcome = crate::fault_guard::run_module_code(module, || unsafe { init() });
     // Restore unconditionally — even on failure the next init call
     // must start clean. Same for the domain scope: leaving PKRS narrowed
     // would deny the rest of the kernel access to every other domain.
     crate::domain::exit(domain_scope);
     crate::symbols::set_init_context(crate::symbols::KERNEL_MODULE_ID);
+    let rc = match outcome {
+        Ok(rc) => rc,
+        Err(fault) => {
+            crate::fault_guard::quarantine(module);
+            return Err(crate::lifecycle::LifecycleError::Faulted { addr: fault.addr });
+        }
+    };
     if rc != 0 {
         return Err(crate::lifecycle::LifecycleError::InitFailed(rc));
     }
@@ -954,13 +966,22 @@ pub unsafe fn invoke_exit(module: &Module) -> Result<(), crate::lifecycle::Lifec
         // Same domain scope as init: the exit handler is module code and
         // runs under the module's own rights.
         let domain_scope = crate::domain::enter(module.domain);
+        // Fault-contained entry (#4011 S2), as in `invoke_init`. On a
+        // contained fault the module is quarantined from `Going`:
+        // `sys_delete_module` aborts on the error, so the image,
+        // exports and registrations are leaked rather than swept
+        // against abandoned exit frames.
         // SAFETY: `exit` points at the module's relocated cleanup routine
         // (see above). The module is Live/Going with refcount zero, so no
         // other code holds references into it; calling its documented exit
         // entry point here is sound.
-        unsafe { exit() };
+        let outcome = crate::fault_guard::run_module_code(module, || unsafe { exit() });
         crate::domain::exit(domain_scope);
         crate::symbols::swap_execution_context(previous_owner);
+        if let Err(fault) = outcome {
+            *module.state.lock() = ModuleState::Quarantined;
+            return Err(crate::lifecycle::LifecycleError::Faulted { addr: fault.addr });
+        }
     }
     *module.state.lock() = ModuleState::Dead;
     Ok(())
