@@ -133,20 +133,28 @@ serve as general-purpose module filesystems, the node table needs:
 
 ## 5. Sequencing
 
-1. Phase 2a node table (this slice).
-2. Minix consumer rebased onto `narf_fs_register2` (after #3977
-   lands; its geometry export and `module-only` shape carry over),
-   then the end-to-end minix.ko fixture. One working filesystem
-   `.ko` before any second consumer.
+Daniel confirmed this sequence as the plan 2026-12-15, with the
+ext4 read-only consumer pulled forward as the fs-lane priority:
+ext4 ro → ext4 rw → btrfs ro → btrfs rw/multi →
+root-on-module last.
+
+1. Phase 2a node table — landed (#3980).
+2. ext4 read-only consumer over `narf_fs_register2` (non-root
+   mount only; slice 1 phase-1 dual-build landed #3996, node
+   ops are the follow-on slice). Minix consumer rebased onto
+   `narf_fs_register2` after #3977 lands (its geometry export
+   and `module-only` shape carry over), then the end-to-end
+   fs `.ko` fixture (#3978 item 2), shared by both.
 3. Phase 2b write/mutation + getattr + stable readdir cookies,
    proven on minix or squashfs-scale code first.
 4. Read-only consumers in size order: squashfs, iso9660, then
    fat/exfat/udf. 9p/jffs2 wait on their transport/MTD consumer
    surfaces.
 5. `[drivers.fs]` config table + `MODULE_CRATES` rows, only for
-   types whose `.ko` serves paths.
-6. ext2/ext4 read-only module (non-root mount only), then ext4
-   read-write with journal replay fixtures.
+   types whose `.ko` serves paths. Shared-file lane: sequence
+   after #3977 so registry/config/CI edits land one at a time.
+6. ext4 read-write (phase 2b surface first, step 3) with
+   journal replay fixtures.
 7. btrfs read-only single-device module, then read-write, then
    multi-device/RAID profiles. btrfs after ext4: it is ~2× the
    ext2 substrate, carries external crypto/compression deps, and
@@ -159,10 +167,9 @@ serve as general-purpose module filesystems, the node table needs:
 
 ## 6. Calls owed
 
-1. Read-only ext4/btrfs `.ko` as a labelled intermediate step, or
-   hold both until phase 2b makes them read-write? Lean: ship
-   read-only ext4 first — it proves leaf decoupling and the fixture
-   story at half the risk.
+1. ~~Read-only ext4/btrfs `.ko` as a labelled intermediate, or
+   hold until phase 2b?~~ Decided 2026-12-15: read-only ext4
+   first, labelled; btrfs read-only after ext4 read-write.
 2. Sync callbacks on the caller's stack for journal/transaction
    commit, or a completion-based node table before read-write?
    Lean: settle in the phase-2b design, before ext4 read-write.
