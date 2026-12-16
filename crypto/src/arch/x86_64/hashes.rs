@@ -6,7 +6,7 @@
 // arch/x86/crypto/sha*_ssse3_glue.c before the v6.16 move to lib/crypto.
 // Linux kernel credits: see LICENSES.md.
 
-//! Crypto API drivers for the x86 SHA paths.
+//! Crypto API drivers for the x86 SHA and BLAKE2s paths.
 //!
 //! Linux v7.3 registers one `sha*-lib` driver per name and dispatches
 //! inside the library; NARF registers each instruction-set variant under
@@ -163,6 +163,32 @@ mod drivers {
         }
     }
 
+    /// BLAKE2s with an `out`-byte digest on one x86 path.
+    pub(super) struct Blake2s {
+        pub(super) isa: super::super::blake2s::B2sIsa,
+        pub(super) out: usize,
+    }
+
+    impl HashImpl for Blake2s {
+        fn digest(&self, key: &[u8], data: Vec<u8>) -> CryptoFuture {
+            if key.len() > crate::blake2::BLAKE2S_OUT_MAX {
+                return ready(Err(CryptoError::BadKey));
+            }
+            let isa = self.isa;
+            let mut ok = true;
+            let mut out = alloc::vec![0u8; self.out];
+            crate::blake2::api::blake2s_with(&mut out, &data, key, |h, t, f0, b, inc| {
+                if !super::super::blake2s::compress(isa, h, t, f0, b, inc) {
+                    ok = false;
+                }
+            });
+            if !ok {
+                return ready(Err(CryptoError::Hardware));
+            }
+            ready(Ok(out))
+        }
+    }
+
     /// SHA-384 (`out == 48`) or SHA-512.
     pub(super) struct Sha512 {
         pub(super) isa: Isa,
@@ -235,6 +261,38 @@ pub(crate) fn register_hashes(failed: &mut Vec<String>) {
                 let imp: Arc<dyn HashImpl> = Arc::new(drivers::Sha512 { isa, out });
                 register_cpu(hash_info(name, isa, 128, out), Imp::Hash(imp), failed);
             }
+        }
+    }
+    register_blake2s(failed);
+}
+
+/// `blake2s-{128,160,224,256}-{ssse3,avx512}` (Linux's library paths in
+/// `lib/crypto/x86/blake2s.h`; v5.x registered them as `blake2s-*-x86`).
+#[cfg(feature = "kernel")]
+fn register_blake2s(failed: &mut Vec<String>) {
+    use super::blake2s::{supported, B2sIsa};
+    use crate::api::{AlgInfo, HashImpl, Imp, Kind};
+    use crate::arch::register_cpu;
+
+    for (isa, suffix, rank) in [(B2sIsa::Ssse3, "ssse3", 0), (B2sIsa::Avx512, "avx512", 30)] {
+        if !supported(isa) || (isa == B2sIsa::Avx512 && !super::blake2s::avx512_verified()) {
+            continue;
+        }
+        for out in [16usize, 20, 28, 32] {
+            let name = alloc::format!("blake2s-{}", out * 8);
+            let info = AlgInfo {
+                driver: alloc::format!("{name}-{suffix}"),
+                name,
+                priority: crate::api::PRIORITY_CPU + rank,
+                kind: Kind::Hash,
+                block_size: 64,
+                out_size: out,
+                iv_size: 0,
+                key_sizes: (0..=32).collect(),
+                offload: false,
+            };
+            let imp: Arc<dyn HashImpl> = Arc::new(drivers::Blake2s { isa, out });
+            register_cpu(info, Imp::Hash(imp), failed);
         }
     }
 }

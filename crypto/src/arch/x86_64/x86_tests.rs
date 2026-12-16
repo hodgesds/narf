@@ -175,3 +175,99 @@ fn smoke_x86_pbkdf2_sha1_sha512() -> TestResult {
     TestResult::Pass
 }
 kernel_test_in!("crypto/x86", smoke_x86_pbkdf2_sha1_sha512);
+
+/// `driver` agrees with `generic` on every length in [`LENS`], keyed
+/// with `key` if given (no fuzzing).
+fn compare_lengths(driver: &str, generic: &str, key: &[u8]) -> Result<(), String> {
+    let mut d = alloc_hash_driver(driver).map_err(|e| format!("{driver}: {e:?}"))?;
+    let mut g = alloc_hash_driver(generic).map_err(|e| format!("{generic}: {e:?}"))?;
+    d.setkey(key)
+        .map_err(|e| format!("{driver} setkey: {e:?}"))?;
+    g.setkey(key)
+        .map_err(|e| format!("{generic} setkey: {e:?}"))?;
+    for &n in LENS {
+        let m = pattern(n, n as u8 ^ 0x77);
+        let (a, b) = (d.digest_sync(&m), g.digest_sync(&m));
+        if a.is_err() || a != b {
+            return Err(format!(
+                "{driver} keyed({}) differs from {generic} at {n} bytes",
+                key.len()
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn smoke_x86_blake2s_drivers() -> TestResult {
+    let c = caps();
+    if !c.ssse3 {
+        return TestResult::Skip("no SSSE3");
+    }
+    let avx512 = c.avx512 && super::blake2s::avx512_verified();
+    for (sfx, has) in [("ssse3", c.ssse3), ("avx512", avx512)] {
+        for bits in [128, 160, 224, 256] {
+            let name = format!("blake2s-{bits}");
+            let driver = format!("{name}-{sfx}");
+            if registered(&driver) != has {
+                return fail(format!("{driver}: registered != {has}"));
+            }
+            if !has {
+                continue;
+            }
+            let generic = format!("{name}-generic");
+            for key in [&[][..], &[0xA5][..], &[0x3C; 32][..]] {
+                if let Err(e) = compare_lengths(&driver, &generic, key) {
+                    return fail(e);
+                }
+            }
+            if let Err(e) = check_against_generic(&driver, &generic, None) {
+                return fail(e);
+            }
+        }
+    }
+    let best = alloc_hash("blake2s-256").map(|h| h.info().driver.clone());
+    let want = if avx512 {
+        "blake2s-256-avx512"
+    } else {
+        "blake2s-256-ssse3"
+    };
+    kt_assert_eq!(best.as_deref(), Ok(want));
+    TestResult::Pass
+}
+kernel_test_in!("crypto/x86", smoke_x86_blake2s_drivers);
+
+/// The BLAKE2s library (one-shot and streamed) gives the same digests
+/// with the x86 compression on and forced off.
+fn smoke_x86_blake2s_library_matches_portable() -> TestResult {
+    if !caps().ssse3 {
+        return TestResult::Skip("no SSSE3");
+    }
+    fn both(m: &[u8], key: &[u8]) -> ([u8; 32], [u8; 32]) {
+        let mut one = [0u8; 32];
+        crate::blake2::blake2s(&mut one, m, key);
+        let mut s = crate::blake2::Blake2s::new_keyed(32, key);
+        for piece in m.chunks(100) {
+            s.update(piece);
+        }
+        let mut streamed = [0u8; 32];
+        s.finalize_into(&mut streamed);
+        (one, streamed)
+    }
+    for &n in LENS {
+        let m = pattern(n, 9);
+        for key in [&[][..], &[7u8; 32][..]] {
+            let fast = both(&m, key);
+            force_portable_for_test(true);
+            let slow = both(&m, key);
+            force_portable_for_test(false);
+            if fast != slow || fast.0 != fast.1 {
+                return fail(format!(
+                    "BLAKE2s library differs at {n} bytes, key {}",
+                    key.len()
+                ));
+            }
+        }
+    }
+    TestResult::Pass
+}
+kernel_test_in!("crypto/x86", smoke_x86_blake2s_library_matches_portable);

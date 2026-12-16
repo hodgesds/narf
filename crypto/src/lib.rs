@@ -53,6 +53,7 @@ pub mod aes_siv;
 mod aes_xts_ni;
 pub mod bip;
 pub mod bip_cmac;
+pub mod blake2;
 pub mod chacha20;
 pub mod cmac_aes128;
 pub mod cmac_aes256;

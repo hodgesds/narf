@@ -616,7 +616,7 @@ fn info(
 pub fn algorithms() -> Vec<(AlgInfo, Imp)> {
     use core::marker::PhantomData;
     let aes_keys: &[usize] = &[16, 24, 32];
-    vec![
+    let mut v = vec![
         (
             info("md5", "md5-generic", Kind::Hash, 64, 16, 0, &[]),
             Imp::Hash(Arc::new(Md5)),
@@ -769,7 +769,10 @@ pub fn algorithms() -> Vec<(AlgInfo, Imp)> {
             ),
             Imp::Aead(Arc::new(ChaChaPoly)),
         ),
-    ]
+    ];
+    // BLAKE2b / BLAKE2s (`crate::blake2`).
+    v.extend(crate::blake2::api::algorithms());
+    v
 }
 
 /// Register the generic set (idempotent: already-registered driver
