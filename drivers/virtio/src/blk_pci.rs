@@ -17,7 +17,7 @@ use core::sync::atomic::{compiler_fence, AtomicU64, Ordering};
 use narf_bus::{BusDevice, BusDeviceCap};
 use narf_capabilities::{Cap, Write};
 use narf_interrupts::group_cpus::IrqAffinity;
-use narf_io::{alloc_coherent, DmaBuffer};
+use narf_io::{DmaBuffer, DmaDevice};
 use narf_lib::id::DomainId;
 use narf_lib::sync::IrqSafeSpinLock;
 
@@ -160,6 +160,7 @@ pub fn stalled_queue_snapshot() -> Option<(u64, u16, u16, u16, u16, u16, u8)> {
 /// register-region maps + DMA buffers for the queue + per-request
 /// header/status pool.
 pub struct VirtioBlkPci {
+    dma: DmaDevice,
     common: VirtioRegion,
     /// Mandatory block configuration; capacity is always in 512-byte sectors.
     device_cfg: VirtioRegion,
@@ -207,6 +208,7 @@ impl VirtioBlkPci {
         device: &BusDevice,
         _cap: &Cap<BusDeviceCap, Write>,
     ) -> Result<Self, VirtioPciError> {
+        let dma = crate::pci::configure_dma(device)?;
         // 1. Walk the cap list.
         // SAFETY: bounded walk against identity-mapped cfg.
         let caps: VirtioCaps = unsafe { discover(device) }?;
@@ -307,8 +309,8 @@ impl VirtioBlkPci {
         let qsize = if qsize == 0 { 4 } else { qsize.min(qsize_max) };
 
         // Allocate the queue backing page.
-        let q_buf =
-            alloc_coherent(4096, DomainId::DRIVER_0).map_err(|_| VirtioPciError::BarMapFailed)?;
+        let q_buf = narf_io::dma_alloc_coherent(&dma, 4096, DomainId::DRIVER_0)
+            .map_err(|_| VirtioPciError::BarMapFailed)?;
         let q_phys = q_buf.dma_addr().raw();
         let layout = VirtqueueLayout::new(qsize, q_phys).ok_or(VirtioPciError::QueueTooSmall)?;
 
@@ -342,7 +344,8 @@ impl VirtioBlkPci {
         // 8. Per-request header/status slots: one per chain the queue can
         //    hold (three descriptors each), 64 bytes per slot.
         let slots = (qsize / 3).max(1) as usize;
-        let pool = alloc_coherent(
+        let pool = narf_io::dma_alloc_coherent(
+            &dma,
             (slots * crate::blk_mq::SLOT_BYTES).max(4096),
             DomainId::DRIVER_0,
         )
@@ -356,6 +359,7 @@ impl VirtioBlkPci {
         let mq = crate::blk_mq::BlkQueue::new(queue, qsize, notify, notify_off, pool);
 
         Ok(Self {
+            dma,
             common,
             device_cfg,
             mq,
@@ -465,7 +469,7 @@ impl VirtioBlkPci {
         if data.is_empty() || data.len() % 512 != 0 || data.len() > MAX_IO_SECTORS as usize * 512 {
             return Err(VirtioPciError::QueueTooSmall);
         }
-        let payload = alloc_coherent(data.len(), DomainId::DRIVER_0)
+        let payload = narf_io::dma_alloc_coherent(&self.dma, data.len(), DomainId::DRIVER_0)
             .map_err(|_| VirtioPciError::BarMapFailed)?;
         // SAFETY: the fresh DMA allocation covers data.len() bytes, cannot
         // overlap the caller's live slice, and stays pinned by the request
@@ -526,8 +530,8 @@ impl VirtioBlkPci {
         if out.len() < bytes {
             return Err(VirtioPciError::QueueTooSmall);
         }
-        let payload =
-            alloc_coherent(bytes, DomainId::DRIVER_0).map_err(|_| VirtioPciError::BarMapFailed)?;
+        let payload = narf_io::dma_alloc_coherent(&self.dma, bytes, DomainId::DRIVER_0)
+            .map_err(|_| VirtioPciError::BarMapFailed)?;
         let payload = alloc::sync::Arc::new(payload);
         let status = crate::blk_mq::submit_sync(
             &self.mq,
@@ -564,12 +568,13 @@ impl VirtioBlkPci {
 /// Async, IRQ-driven 512-byte read from `sector`: one queued request on
 /// the singleton controller, awaited beside every other request in flight.
 pub async fn read_sector_irq_async(sector: u64) -> Result<[u8; 512], VirtioPciError> {
-    let mq = {
+    let (mq, dma) = {
         let (_gate, c) = probed_device().ok_or(VirtioPciError::NoQueues)?;
-        alloc::sync::Arc::clone(c.mq())
+        (alloc::sync::Arc::clone(c.mq()), c.dma.clone())
     };
     let payload = alloc::sync::Arc::new(
-        alloc_coherent(512, DomainId::DRIVER_0).map_err(|_| VirtioPciError::BarMapFailed)?,
+        narf_io::dma_alloc_coherent(&dma, 512, DomainId::DRIVER_0)
+            .map_err(|_| VirtioPciError::BarMapFailed)?,
     );
     let status = crate::blk_mq::submit_async(
         mq,
@@ -592,12 +597,12 @@ pub async fn read_sector_irq_async(sector: u64) -> Result<[u8; 512], VirtioPciEr
 /// Async, IRQ-driven 512-byte write to `sector`. Mirrors
 /// [`read_sector_irq_async`].
 pub async fn write_sector_irq_async(sector: u64, data: [u8; 512]) -> Result<(), VirtioPciError> {
-    let mq = {
+    let (mq, dma) = {
         let (_gate, c) = probed_device().ok_or(VirtioPciError::NoQueues)?;
-        alloc::sync::Arc::clone(c.mq())
+        (alloc::sync::Arc::clone(c.mq()), c.dma.clone())
     };
-    let payload =
-        alloc_coherent(512, DomainId::DRIVER_0).map_err(|_| VirtioPciError::BarMapFailed)?;
+    let payload = narf_io::dma_alloc_coherent(&dma, 512, DomainId::DRIVER_0)
+        .map_err(|_| VirtioPciError::BarMapFailed)?;
     // SAFETY: fresh 512-byte coherent buffer, pinned by the request.
     unsafe {
         core::ptr::copy_nonoverlapping(data.as_ptr(), payload.cpu_mut_ptr::<u8>(), 512);

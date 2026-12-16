@@ -3,7 +3,9 @@
 ## 1. Purpose & scope
 
 Owns safe parsing of the x86_64 kernel ELF's load plan, bounded memory-map
-normalization, and construction of standard Multiboot2 information bytes.
+normalization, construction of standard Multiboot2 information bytes, and
+the bzImage setup-header layout shared by the kernel `boot_params` parser
+and the host kexec image emitter.
 Does not allocate physical memory, dereference addresses, or change CPU state.
 
 ## 2. Assumptions
@@ -44,6 +46,22 @@ Command lines must fit the kernel's 2048-byte capacity, including NUL. Module
 addresses must be page-aligned and representable in the protocol's u32 fields.
 EFI descriptor extension bytes are retained with their advertised stride.
 
+`bzimage::read_setup_header` / `write_setup_header` are the single
+setup-header reader/writer (protocol 2.12, header at file/zero-page offset
+`0x1f1`): `HdrS`/`0xAA55` magic, `XLF_KERNEL_64` required, and the writer
+stamps only honest fixed fields (`relocatable_kernel = 0`,
+`pref_address = code32_start`, `xloadflags = XLF_KERNEL_64`,
+`loadflags = LOADED_HIGH`, loader-filled initrd/cmdline fields zero).
+`bzimage::emit_bzimage(elf, out)` flattens a validated ELF behind a
+2560-byte setup area — segment bytes at their physical offsets, gaps and
+the `.bss` tail zero-filled, `syssize` covering the whole payload,
+`init_size` the page-rounded load span — and round-trips the result
+through `bzimage::verify_bzimage`, which re-reads the header with the
+kernel's reader and checks the honesty fields, exact file sizing, zero
+setup area outside the header, and a non-padding entry shim at payload
+offset `0x200`. An ELF off the 2 MiB placement grid, or with its entry at
+or below the shim slot, is refused rather than misdescribed.
+
 ## 4. Invariants
 
 No unsafe code or heap allocation. Parsing never authorizes memory access.
@@ -61,7 +79,8 @@ the ELF validator in this crate deliberately rejects aarch64 images.
 
 ## 6. Dependencies
 
-Only Rust `core`. Used by `build/cargo-narf` and `build/uefi-loader`. Host tests use
+Only Rust `core`. Used by `boot` (bzImage header reader), `build/cargo-narf`
+and `build/uefi-loader`. Host tests use
 `std` solely for fixture construction.
 
 ## 7. Stage assignment

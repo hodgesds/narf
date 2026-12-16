@@ -55,6 +55,25 @@ kernel IPC. CI checks both native-ring feature configurations.
   device with a disposable snapshot, never a host block device.
   See `docs/NATIVE_UEFI.md`.
 
+- `cargo narf build bzimage [--arch=x86_64] [--prebuilt ELF]
+  [--output BZIMAGE] [--initrd CPIO] [--append STRING] | [--verify
+  BZIMAGE]` emits a kexec-loadable bzImage (issue #4008 slice 1b):
+  a 2560-byte setup area carrying the protocol 2.12 setup header at
+  `0x1f1`, then the kernel ELF's `PT_LOAD` span flattened at its
+  physical load addresses with gaps and the `.bss` zero tail
+  included (kexec copies exactly `syssize` paragraphs and the stub
+  does not clear `.bss`). The header is honest about placement:
+  `relocatable_kernel = 0`, `pref_address = code32_start` = the
+  256 MiB link base, `xloadflags = XLF_KERNEL_64` only,
+  `cmdline_size = 2048`, `initrd_addr_max = 0x7fffffff`. Initrd and
+  cmdline are loader-supplied at `kexec -l` time, never embedded;
+  `--initrd`/`--append` validate what the printed recipe passes
+  (uncompressed CPIO newc; cmdline fits the kernel buffer) and a
+  distro `init=` selects the distro-PID1 kernel build as in
+  `efi-image`. Emission verifies `bzimage_entry64` at payload
+  offset `0x200` in the ELF and round-trips the written file
+  through the kernel's setup-header reader; `--verify` re-checks an
+  existing file. See `docs/KEXEC.md`.
 - Commands with common kernel build arguments accept
   `--composition FILE`, repeatable `--builtin-crate MANIFEST`, and repeatable
   `--module-crate MANIFEST`. The versioned composition selects Cargo packages
