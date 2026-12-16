@@ -487,6 +487,97 @@ fn smoke_acpi_pcct_synthetic_decode() -> TestResult {
 }
 kernel_test_in!("acpi/pcct", smoke_acpi_pcct_synthetic_decode);
 
+/// Subspace IDs follow table position, and an extended (type 3) entry
+/// decodes every register the PCC OpRegion driver uses.
+fn smoke_acpi_pcct_extended_subspace_decode() -> TestResult {
+    use alloc::vec::Vec;
+    fn gas(buf: &mut Vec<u8>, space: u8, width: u8, addr: u64) {
+        buf.extend_from_slice(&[space, width, 0, 3]);
+        buf.extend_from_slice(&addr.to_le_bytes());
+    }
+    let mut buf: Vec<u8> = Vec::new();
+    buf.extend_from_slice(b"PCCT");
+    buf.extend_from_slice(&[0u8; 32]);
+    buf.extend_from_slice(&[0u8; 12]);
+    // Subspace 0: a generic entry with only a base and length.
+    let start = buf.len();
+    buf.extend_from_slice(&[0, 62]);
+    buf.extend_from_slice(&[0u8; 6]);
+    buf.extend_from_slice(&0x1000u64.to_le_bytes());
+    buf.extend_from_slice(&0x100u64.to_le_bytes());
+    buf.resize(start + 62, 0);
+    // Subspace 1: initiator (type 3), laid out as Linux
+    // `struct acpi_pcct_ext_pcc_master`.
+    let start = buf.len();
+    buf.extend_from_slice(&[3, 164]);
+    buf.extend_from_slice(&41u32.to_le_bytes()); // platform interrupt
+    buf.extend_from_slice(&[0, 0]); // flags, reserved
+    buf.extend_from_slice(&0xFE00_0000u64.to_le_bytes()); // base
+    buf.extend_from_slice(&0x200u32.to_le_bytes()); // length
+    gas(&mut buf, 0, 32, 0xFE10_0000); // doorbell
+    buf.extend_from_slice(&0xFFFF_0000u64.to_le_bytes());
+    buf.extend_from_slice(&1u64.to_le_bytes());
+    buf.extend_from_slice(&20u32.to_le_bytes()); // latency
+    buf.extend_from_slice(&0u32.to_le_bytes()); // max access rate
+    buf.extend_from_slice(&7u32.to_le_bytes()); // min turnaround
+    gas(&mut buf, 0, 32, 0xFE10_0010); // platform ack
+    buf.extend_from_slice(&0u64.to_le_bytes());
+    buf.extend_from_slice(&2u64.to_le_bytes());
+    buf.extend_from_slice(&0u64.to_le_bytes()); // reserved
+    gas(&mut buf, 0, 32, 0xFE10_0020); // command complete check
+    buf.extend_from_slice(&1u64.to_le_bytes());
+    gas(&mut buf, 0, 32, 0xFE10_0030); // command complete update
+    buf.extend_from_slice(&(!1u64).to_le_bytes());
+    buf.extend_from_slice(&0u64.to_le_bytes());
+    gas(&mut buf, 0, 32, 0xFE10_0040); // error status
+    buf.extend_from_slice(&4u64.to_le_bytes());
+    if buf.len() - start != 164 {
+        return TestResult::Fail("fixture entry is not 164 bytes");
+    }
+
+    crate::__test_parse_pcct_body(&buf);
+    let generic = crate::pcc_subspace(0);
+    let ext = crate::pcc_subspace(1);
+    let missing = crate::pcc_subspace(2);
+    crate::__test_parse_pcct_body(&[]);
+    let Some(generic) = generic else {
+        return TestResult::Fail("subspace 0 missing");
+    };
+    let Some(s) = ext else {
+        return TestResult::Fail("subspace 1 missing");
+    };
+    if generic.kind != 0 || generic.shmem_base != 0x1000 || generic.cmd_complete.gas.is_present() {
+        return TestResult::Fail("generic subspace decode mismatch");
+    }
+    if missing.is_some() {
+        return TestResult::Fail("subspace 2 should not exist");
+    }
+    let ok = s.kind == 3
+        && s.platform_interrupt == 41
+        && s.shmem_base == 0xFE00_0000
+        && s.shmem_length == 0x200
+        && s.doorbell.gas.address == 0xFE10_0000
+        && s.doorbell.gas.bit_width == 32
+        && s.doorbell.preserve == 0xFFFF_0000
+        && s.doorbell.set == 1
+        && s.latency_us == 20
+        && s.min_turnaround_us == 7
+        && s.platform_ack.gas.address == 0xFE10_0010
+        && s.platform_ack.set == 2
+        && s.cmd_complete.gas.address == 0xFE10_0020
+        && s.cmd_complete.status == 1
+        && s.cmd_update.gas.address == 0xFE10_0030
+        && s.cmd_update.preserve == !1
+        && s.error_status.gas.address == 0xFE10_0040
+        && s.error_status.status == 4
+        && s.error_status.preserve == !4;
+    if !ok {
+        return TestResult::Fail("extended subspace decode mismatch");
+    }
+    TestResult::Pass
+}
+kernel_test_in!("acpi/pcct", smoke_acpi_pcct_extended_subspace_decode);
+
 fn smoke_acpi_slit_synthetic_decode() -> TestResult {
     use alloc::vec::Vec;
     let mut buf: Vec<u8> = Vec::new();
