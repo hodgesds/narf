@@ -53,6 +53,7 @@ use alloc::vec::Vec;
 pub mod addr;
 pub mod allowedips;
 pub mod cookie;
+pub mod device;
 #[cfg(any(test, feature = "kernel-test"))]
 mod kat_tests;
 #[cfg(any(test, feature = "kernel-test"))]
