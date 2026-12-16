@@ -427,6 +427,8 @@ pub async unsafe fn run() -> Result<boot::Report, boot::Error> {
     let mut owner = OWNER.lock().await;
     let boot = owner.as_mut().ok_or(boot::Error::Invalid)?;
     let mut report = boot.run().await?;
+    // amdgpu_device_ip_late_init's clock gating, after GC hw_init.
+    boot.set_gfx_clock_gating(true).await;
     // SAFETY: final boot handoff has CPU IRQ/executor initialization and keeps
     // all device reset/PM access excluded. The service owns IH independently.
     unsafe { boot.start_interrupt_service() }.await?;
@@ -1232,10 +1234,10 @@ async unsafe fn quiesce(
         .await
         .map_err(boot::Error::Interrupts)?;
     // amdgpu_device_ip_suspend_phase1, which every reset and suspend runs:
-    // DF C-states disallowed before the device goes down. Like Linux, the
-    // successful path never sends ALLOW; the reset/resume re-runs PMFW's
-    // hw_init.
+    // GC clock gating released, then DF C-states disallowed, before the
+    // device goes down. The fresh owner gates GC again at its late init.
     if let Some(boot) = retained.boot.as_mut() {
+        boot.set_gfx_clock_gating(false).await;
         boot.disallow_df_cstate().await;
     }
     Ok(Quiesced {
@@ -1305,6 +1307,8 @@ async unsafe fn restart(
     let boot = retained.boot.as_mut().unwrap();
     let report = boot.run().await?;
     crate::amdgpu_navi48_dispatch::TABLE.lock().restart();
+    // The resumed/reset owner's late init gates GC again.
+    boot.set_gfx_clock_gating(true).await;
     // SAFETY: new retained IH/queues on the same exclusively owned GPU.
     unsafe { boot.start_interrupt_service() }.await?;
     // SAFETY: OWNER retains the new queues/GMC and the independent IH service.

@@ -6031,6 +6031,29 @@ Like Linux, which re-allows them only in that function's failure unwind,
 NARF sends no ALLOW afterwards. FEATURE_DF_CSTATE itself runs from hw_init.
 Model-tested only.
 
+`amdgpu_gfx12_gating` is GC 12's graphics clock gating,
+`gfx_v12_0_update_gfx_clock_gating` with `soc24_common_early_init`'s
+cg_flags (`NAVI48_CG`, equal to `NAVI44_CG`; `cg_flags(chip)`): RLC safe
+mode (`gfx_v12_0_set_safe_mode`, polled for `usec_timeout`), coarse grain
+(RLC_CGCG_CGLS_CTRL and _3D, CP_RB_WPTR_POLL_CNTL idle poll, the SDMA RLC
+CGCG interrupt enables), medium grain, repeater and SRAM fine grain, the
+perfmon clock and CP_INT_CNTL_RING0's GUI-idle interrupt enables, then
+safe-mode exit, in Linux's order both ways. `unsafe Gating::new(gpu,
+authority)` resolves the die, both GC banks and the SDMA count without I/O;
+`update_gfx_clock_gating(enable).await` runs the sequence (where Linux logs
+a safe-mode timeout and goes on, NARF withdraws the request and returns
+`Error::Timeout`; any failure or cancellation leaves the owner refusing
+reuse); `clockgating_state()` is `gfx_v12_0_get_clockgating_state`. ATHUB,
+MC and HDP gating, whose flags soc24 also sets, have no RDNA4 owner yet.
+`ColdBoot::set_gfx_clock_gating(gate).await` gates after GC hw_init on cold
+boot and on every reset/resume (`amdgpu_device_ip_late_init`), before
+`start_interrupt_service`, so the fault service records the GUI-idle enables
+as part of the CP_INT_CNTL_RING0 value it owns; `quiesce` ungates after
+`stop_for_reset` and before DF C-states are disallowed
+(`amdgpu_device_ip_suspend_phase1`). The outcome, with the active
+`AMD_CG_SUPPORT_*` flags, is logged; a failure does not stop the transition.
+Model-tested only.
+
 After a successful retained boot, `amdgpu_navi48_platform::run` starts
 `amdgpu_navi48_power` with `ColdBoot::power_seed()` (board limits, the
 applied level and profile, and PMFW's PPT limit read once). Through the shared
