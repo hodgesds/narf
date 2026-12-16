@@ -704,9 +704,13 @@ buffer is shared. Registration is generation-stamped:
 `narf_snd_control_changed(dev, card, generation, index, kind)` name
 the registration they mean, a stale generation is `-ENOENT`, and open
 stream leases refuse after unregister or device-context retirement
-instead of reaching a successor card. This is the platform the
-HDA/ACP `.ko` builds port onto; until a body answers the ops its
-probe stays `-ENOSYS` rather than publishing a dead card.
+instead of reaching a successor card. `dev` is the probed device
+token, or 0 for a virtual card with no bus function (Linux's platform
+device): `drivers/audio/snd-dummy` is the reference consumer, loading
+it is the opt-in, and the unload sweep retires its card if exit does
+not. This is the platform the HDA/ACP `.ko` builds port onto; until a
+body answers the ops its probe stays `-ENOSYS` rather than publishing
+a dead card.
 
 MACsec keeps the kernel's SecY objects in the kernel. A context carries
 the SecY as a view (its SAs' next PN and `active` as they were), its live

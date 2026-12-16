@@ -709,12 +709,21 @@ pub(crate) fn card_register(
         }
         controls.push(id);
     }
-    if !narf_bus::driver_match::module_device_live(owner, dev) {
+    // `dev == 0` is a virtual card with no bus function (Linux's
+    // platform device: snd-dummy), owned by the module execution
+    // context itself. It needs no device context, and the owner's
+    // unload sweep (`retire_owner`) is its retirement; a nonzero dev
+    // must be a live context the caller probed.
+    if dev != 0 && !narf_bus::driver_match::module_device_live(owner, dev) {
         return Err(ENODEV);
     }
     let generation = NEXT_GENERATION.fetch_add(1, Ordering::AcqRel);
     let card = Arc::new(ModuleCard {
-        ch: OpChannel::new(owner, dev, callback, cookie),
+        ch: if dev == 0 {
+            OpChannel::new_virtual(owner, callback, cookie)
+        } else {
+            OpChannel::new(owner, dev, callback, cookie)
+        },
         generation,
         retired: AtomicBool::new(false),
         playback_caps,
@@ -832,6 +841,28 @@ pub(crate) fn control_changed(
 /// A retired device context: its cards leave the facade registry.
 pub(crate) fn retire_token(owner: u64, token: u64) {
     release(take(owner, token, None));
+}
+
+/// The owner is unloading (or its init failed): every card it still
+/// holds leaves the facade registry, virtual (`dev == 0`) cards
+/// included — they have no device context whose retirement would
+/// withdraw them, so this sweep is their only backstop before the
+/// module text unmaps.
+pub(crate) fn retire_owner(owner: u64) {
+    let regs = {
+        let mut g = CARDS.lock();
+        let mut out = Vec::new();
+        let mut i = 0;
+        while i < g.len() {
+            if g[i].owner == owner {
+                out.push(g.swap_remove(i));
+            } else {
+                i += 1;
+            }
+        }
+        out
+    };
+    release(regs);
 }
 
 // ── In-kernel smokes ────────────────────────────────────────────────
@@ -1054,7 +1085,39 @@ fn smoke_kabi_sound_card_through_channel() -> TestResult {
             .iter()
             .any(|(op, _)| *op == snd_abi::SND_OP_WRITE),
     ];
+    // A virtual card (`dev == 0`, snd-dummy's platform device) needs
+    // no device context, answers ops, refuses a stale generation, and
+    // the owner's unload sweep withdraws it.
+    let virtual_ok = match card_register(OWNER, 0, &encoded, abi::CTL_ABI_VERSION, card_ops, 7) {
+        Ok((vcard, vgeneration)) => {
+            let answers = narf_drivers_sound::open_playback(vcard, 0).is_ok_and(|mut s| {
+                s.hw_params(HwParams {
+                    format: SampleFormat::S16LE,
+                    rate: SampleRate::R48000,
+                    channels: ChannelCount::Stereo,
+                    period_size: 1024,
+                    periods: 4,
+                })
+                .is_ok()
+                    && s.prepare().is_ok()
+                    && s.start().is_ok()
+                    && s.write(&[0u8; 4096]) == Ok(4096)
+            });
+            let stale = card_unregister(OWNER, 0, vcard, vgeneration + 1) == ENOENT;
+            retire_owner(OWNER);
+            answers
+                && stale
+                && narf_drivers_sound::list_cards()
+                    .iter()
+                    .all(|c| c.index != vcard)
+                && card_unregister(OWNER, 0, vcard, vgeneration) == ENOENT
+        }
+        Err(_) => false,
+    };
     narf_bus::driver_match::__remove_module_device_for_test(TOKEN);
+    if !virtual_ok {
+        return TestResult::Fail("virtual module sound card did not cross the KABI");
+    }
     if let Some(i) = checks.iter().position(|ok| !ok) {
         narf_console::write_str(&alloc::format!("kabi-sound: check {i} failed\n"));
         return TestResult::Fail("module sound card did not cross the KABI");

@@ -145,6 +145,7 @@ members = [
     "drivers/audio/core",
     "drivers/audio/hda",
     "drivers/audio/acp",
+    "drivers/audio/snd-dummy",
     "bluetooth",
     "drivers/bluetooth/btintel-pcie",
     "drivers/bluetooth/btusb",
