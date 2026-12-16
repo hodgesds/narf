@@ -39,6 +39,19 @@
 //!   registered under that name instantiates it over the best
 //!   registered hash, self-tests it and registers it (Linux
 //!   `crypto_lookup_template`).
+//! - Besides hashes, skciphers and AEADs the registry carries the
+//!   asymmetric and generator types: signatures ([`Kind::Sig`],
+//!   Linux `crypto_sig`), key agreement ([`Kind::Kpp`], `crypto_kpp`),
+//!   raw public-key encryption ([`Kind::Akcipher`], `crypto_akcipher`),
+//!   deterministic random bit generators ([`Kind::Rng`], `crypto_rng`)
+//!   and key encapsulation ([`Kind::Kem`], a NARF type for ML-KEM and
+//!   its hybrids; Linux has no KEM type).
+//! - An implementation registered above [`PRIORITY_GENERIC`] is also
+//!   cross-checked against the generic implementation of the same
+//!   name on pseudorandom keys, IVs and lengths
+//!   ([`testmgr::fuzz`], Linux `CONFIG_CRYPTO_SELFTESTS_FULL`), so a
+//!   CPU or engine path that is right only for the vectors' lengths
+//!   is refused.
 //! - [`list`] is `/proc/crypto`; [`hwaccel_status`] is spec
 //!   §3.5's report of what is accelerated.
 
@@ -88,6 +101,9 @@ pub enum CryptoError {
     Hardware,
     /// The handle needs a key and has none.
     NoKey,
+    /// The request needs fresh randomness and no entropy source is
+    /// available (a module build, or the sources failed).
+    Entropy,
 }
 
 /// Algorithm type (Linux `CRYPTO_ALG_TYPE_*`).
@@ -99,6 +115,33 @@ pub enum Kind {
     Skcipher,
     /// Authenticated encryption (`aead`).
     Aead,
+    /// Digital signature (`sig`).
+    Sig,
+    /// Key-agreement protocol primitive (`kpp`).
+    Kpp,
+    /// Raw public-key encryption (`akcipher`; RSA).
+    Akcipher,
+    /// Deterministic random bit generator (`rng`).
+    Rng,
+    /// Key encapsulation mechanism (NARF; ML-KEM and hybrids).
+    Kem,
+}
+
+impl Kind {
+    /// The `type` line `/proc/crypto` prints (Linux type names; `kem`
+    /// is NARF's own).
+    pub const fn proc_name(self) -> &'static str {
+        match self {
+            Kind::Hash => "ahash",
+            Kind::Skcipher => "skcipher",
+            Kind::Aead => "aead",
+            Kind::Sig => "sig",
+            Kind::Kpp => "kpp",
+            Kind::Akcipher => "akcipher",
+            Kind::Rng => "rng",
+            Kind::Kem => "kem",
+        }
+    }
 }
 
 /// Cipher direction.
@@ -150,12 +193,16 @@ pub struct AlgInfo {
     pub kind: Kind,
     /// Block size in bytes (1 for stream modes).
     pub block_size: usize,
-    /// Digest size (hash) or maximum tag size (AEAD); 0 for
+    /// Digest size (hash), maximum tag size (AEAD), maximum
+    /// signature size (sig), shared-secret size (kpp, kem), modulus
+    /// size or 0 when key-dependent (akcipher), seed size (rng); 0 for
     /// skciphers.
     pub out_size: usize,
     /// IV / nonce size; 0 for hashes.
     pub iv_size: usize,
-    /// Accepted key lengths. Empty for an unkeyed hash.
+    /// Accepted key lengths. Empty for an unkeyed hash, and for the
+    /// asymmetric kinds, whose implementations validate their own key
+    /// encodings.
     pub key_sizes: Vec<usize>,
     /// Runs on an offload engine (`CRYPTO_ALG_ASYNC`).
     pub offload: bool,
@@ -195,7 +242,113 @@ pub trait AeadImpl: Send + Sync {
     fn tag_ok(&self, tag_len: usize) -> bool;
 }
 
-/// An implementation of one of the three kinds.
+/// Signature implementation (`sig_alg`). Keys are byte strings in the
+/// algorithm's documented encoding: for `ecdsa-nist-p256` the 32-byte
+/// scalar and the 65-byte uncompressed SEC1 point, for `ed25519` the
+/// RFC 8032 32-byte seed and public key, for ML-DSA the FIPS 204
+/// 32-byte seed ξ and the encoded public key.
+pub trait SigImpl: Send + Sync {
+    /// The public key of private key `sk`.
+    fn public_key(&self, sk: &[u8]) -> CryptoFuture;
+
+    /// Sign `msg` (for ECDSA the message digest, as Linux's `sig`
+    /// API takes it) under `sk` with context string `ctx` (FIPS 204 /
+    /// 205; schemes without contexts refuse a non-empty one with
+    /// [`CryptoError::BadLength`]). `rnd` is the per-signature
+    /// randomness the scheme draws ([`SigImpl::rnd_len`] bytes);
+    /// empty selects the deterministic variant where there is one.
+    fn sign(&self, sk: &[u8], msg: Vec<u8>, ctx: &[u8], rnd: &[u8]) -> CryptoFuture;
+
+    /// Verify `sig` over `msg` under `pk`: resolves to an empty vector
+    /// when it verifies and [`CryptoError::Auth`] when it does not.
+    fn verify(&self, pk: &[u8], msg: Vec<u8>, ctx: &[u8], sig: Vec<u8>) -> CryptoFuture;
+
+    /// Bytes of randomness a hedged signature takes (0: the scheme is
+    /// deterministic only).
+    fn rnd_len(&self) -> usize;
+
+    /// Whether [`SigImpl::sign`] is implemented (a verify-only engine or
+    /// build returns false and its `sign` fails with
+    /// [`CryptoError::NotFound`]).
+    fn can_sign(&self) -> bool {
+        true
+    }
+}
+
+/// Key-agreement implementation (`kpp_alg`): ECDH, X25519.
+pub trait KppImpl: Send + Sync {
+    /// The public value for `secret` (`crypto_kpp_generate_public_key`).
+    fn public_key(&self, secret: &[u8]) -> CryptoFuture;
+
+    /// The shared secret of `secret` and the peer's public value
+    /// (`crypto_kpp_compute_shared_secret`). An invalid peer value
+    /// (off the curve, a low-order point giving an all-zero X25519
+    /// result) is [`CryptoError::BadKey`].
+    fn shared_secret(&self, secret: &[u8], peer: Vec<u8>) -> CryptoFuture;
+}
+
+/// Raw public-key encryption (`akcipher_alg`): textbook RSA, as
+/// Linux's `rsa` (`crypto/rsa.c`), with keys as DER `RSAPublicKey` /
+/// `RSAPrivateKey` (`crypto/rsa_helper.c`). Padding schemes are
+/// templates over it.
+pub trait AkcipherImpl: Send + Sync {
+    /// `m^e mod n` under public key `pk`.
+    fn encrypt(&self, pk: &[u8], data: Vec<u8>) -> CryptoFuture;
+    /// `c^d mod n` under private key `sk`.
+    fn decrypt(&self, sk: &[u8], data: Vec<u8>) -> CryptoFuture;
+}
+
+/// Running DRBG state (`struct crypto_rng` instance data).
+pub trait RngState: Send {
+    /// Reseed with fresh `entropy` and optional additional input.
+    fn reseed(&mut self, entropy: &[u8], addtl: &[u8]) -> Result<(), CryptoError>;
+    /// Fill `out`, mixing in `addtl` (SP 800-90A `Generate`).
+    fn generate(&mut self, addtl: &[u8], out: &mut [u8]) -> Result<(), CryptoError>;
+}
+
+/// DRBG implementation (`rng_alg`).
+pub trait RngImpl: Send + Sync {
+    /// Instantiate from `seed` (entropy input ‖ nonce) and a
+    /// personalization string.
+    fn instantiate(&self, seed: &[u8], pers: &[u8]) -> Result<Box<dyn RngState>, CryptoError>;
+}
+
+/// Byte lengths of a KEM's objects.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub struct KemSizes {
+    /// Key-generation seed (ML-KEM: `d ‖ z`, 64).
+    pub seed: usize,
+    /// Encapsulation (public) key.
+    pub ek: usize,
+    /// Decapsulation (private) key.
+    pub dk: usize,
+    /// Encapsulation randomness (ML-KEM: `m`, 32).
+    pub m: usize,
+    /// Ciphertext.
+    pub ct: usize,
+    /// Shared secret.
+    pub ss: usize,
+}
+
+/// Key-encapsulation implementation. Deterministic in its inputs
+/// (FIPS 203's `_internal` functions): the handle supplies the
+/// randomness, so self-tests can pin outputs.
+pub trait KemImpl: Send + Sync {
+    /// Object sizes.
+    fn sizes(&self) -> KemSizes;
+    /// Key pair from `seed`: resolves to `ek ‖ dk`.
+    fn keygen(&self, seed: &[u8]) -> CryptoFuture;
+    /// Encapsulate to `ek` with randomness `m`: resolves to `ct ‖ ss`.
+    /// An `ek` that fails the FIPS 203 input check is
+    /// [`CryptoError::BadKey`].
+    fn encaps(&self, ek: &[u8], m: &[u8]) -> CryptoFuture;
+    /// Decapsulate `ct` with `dk`: resolves to the shared secret. A
+    /// well-sized but invalid `ct` yields the implicit-rejection
+    /// secret, not an error.
+    fn decaps(&self, dk: &[u8], ct: Vec<u8>) -> CryptoFuture;
+}
+
+/// An implementation of one of the kinds.
 #[derive(Clone)]
 pub enum Imp {
     /// Hash / MAC.
@@ -204,6 +357,16 @@ pub enum Imp {
     Skcipher(Arc<dyn SkcipherImpl>),
     /// AEAD.
     Aead(Arc<dyn AeadImpl>),
+    /// Signature.
+    Sig(Arc<dyn SigImpl>),
+    /// Key agreement.
+    Kpp(Arc<dyn KppImpl>),
+    /// Raw public-key encryption.
+    Akcipher(Arc<dyn AkcipherImpl>),
+    /// DRBG.
+    Rng(Arc<dyn RngImpl>),
+    /// KEM.
+    Kem(Arc<dyn KemImpl>),
 }
 
 impl core::fmt::Debug for Imp {
@@ -212,6 +375,11 @@ impl core::fmt::Debug for Imp {
             Imp::Hash(_) => "Imp::Hash",
             Imp::Skcipher(_) => "Imp::Skcipher",
             Imp::Aead(_) => "Imp::Aead",
+            Imp::Sig(_) => "Imp::Sig",
+            Imp::Kpp(_) => "Imp::Kpp",
+            Imp::Akcipher(_) => "Imp::Akcipher",
+            Imp::Rng(_) => "Imp::Rng",
+            Imp::Kem(_) => "Imp::Kem",
         })
     }
 }
@@ -222,6 +390,11 @@ impl Imp {
             Imp::Hash(_) => Kind::Hash,
             Imp::Skcipher(_) => Kind::Skcipher,
             Imp::Aead(_) => Kind::Aead,
+            Imp::Sig(_) => Kind::Sig,
+            Imp::Kpp(_) => Kind::Kpp,
+            Imp::Akcipher(_) => Kind::Akcipher,
+            Imp::Rng(_) => Kind::Rng,
+            Imp::Kem(_) => Kind::Kem,
         }
     }
 }
@@ -244,15 +417,43 @@ struct Entry {
 
 static ALGS: IrqSafeSpinLock<Vec<Arc<Entry>>> = IrqSafeSpinLock::new(Vec::new());
 static GENERIC: Once = Once::new();
+static CPU: Once = Once::new();
 
-/// Register (and self-test) the generic software set the first
-/// time anything looks an algorithm up, so every name with vectors
-/// always has a tested fallback (Linux registers these from
-/// `subsys_initcall`).
-fn ensure_generic() {
+/// Register (and self-test) the generic software set.
+fn ensure_generic_only() {
     GENERIC.call_once(|| {
         let _ = generic::register_all();
     });
+}
+
+/// Register (and self-test) the generic software set and then the
+/// CPU-instruction implementations this machine supports
+/// ([`crate::arch::register_all`]), the first time anything looks an
+/// algorithm up, so every name with vectors always has a tested
+/// fallback and the fastest tested path is what lookups return (Linux
+/// registers these from `subsys_initcall` and `module_init`).
+///
+/// Two gates, not one: a CPU registration cross-checks against the
+/// generic set ([`register`] calls [`ensure_generic_only`]), which
+/// must not re-enter the gate that is running the CPU registrations.
+fn ensure_generic() {
+    ensure_generic_only();
+    CPU.call_once(|| {
+        let _ = crate::arch::register_all();
+    });
+}
+
+/// The tested generic implementation of `name`, if any.
+fn generic_of(name: &str, kind: Kind) -> Option<Arc<Entry>> {
+    ALGS.lock()
+        .iter()
+        .find(|e| {
+            e.info.name == name
+                && e.info.kind == kind
+                && e.info.priority == PRIORITY_GENERIC
+                && e.state == TestState::Passed
+        })
+        .cloned()
 }
 
 /// Register an implementation (`crypto_register_alg`): refuses a
@@ -267,7 +468,14 @@ pub fn register(info: AlgInfo, imp: Imp) -> Result<(), CryptoError> {
     if ALGS.lock().iter().any(|e| e.info.driver == info.driver) {
         return Err(CryptoError::Duplicate);
     }
-    let state = if testmgr::run(&info, &imp) {
+    let mut passed = testmgr::run(&info, &imp);
+    if passed && info.priority > PRIORITY_GENERIC {
+        ensure_generic_only();
+        if let Some(reference) = generic_of(&info.name, info.kind) {
+            passed = testmgr::fuzz(&info, &imp, &reference.imp, testmgr::REGISTER_FUZZ_ITERS);
+        }
+    }
+    let state = if passed {
         TestState::Passed
     } else {
         TestState::Failed
@@ -628,6 +836,471 @@ pub fn alloc_aead_driver(driver: &str) -> Result<AeadTfm, CryptoError> {
     by_driver(driver, Kind::Aead)
         .map(aead_tfm)
         .ok_or(CryptoError::NotFound)
+}
+
+/// `len` fresh random bytes from the kernel entropy pool.
+fn fresh(len: usize) -> Result<Zeroizing<Vec<u8>>, CryptoError> {
+    let mut v = Zeroizing::new(alloc::vec![0u8; len]);
+    if len > 0 {
+        crate::try_fill_random_bytes(&mut v).map_err(|_| CryptoError::Entropy)?;
+    }
+    Ok(v)
+}
+
+/// A signature handle (`struct crypto_sig`).
+pub struct SigTfm {
+    entry: Arc<Entry>,
+    pk: Option<Vec<u8>>,
+    sk: Option<Zeroizing<Vec<u8>>>,
+}
+
+impl core::fmt::Debug for SigTfm {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("SigTfm")
+            .field("driver", &self.entry.info.driver)
+            .field("public", &self.pk.is_some())
+            .field("private", &self.sk.is_some())
+            .finish()
+    }
+}
+
+impl SigTfm {
+    /// The selected implementation.
+    pub fn info(&self) -> &AlgInfo {
+        &self.entry.info
+    }
+
+    fn imp(&self) -> Result<&Arc<dyn SigImpl>, CryptoError> {
+        match &self.entry.imp {
+            Imp::Sig(s) => Ok(s),
+            _ => Err(CryptoError::NotFound),
+        }
+    }
+
+    /// `crypto_sig_set_pubkey`: verify-only from now on unless a
+    /// private key is set too.
+    pub fn set_pub_key(&mut self, pk: &[u8]) {
+        self.pk = Some(pk.to_vec());
+    }
+
+    /// `crypto_sig_set_privkey`: also derives and sets the public key.
+    pub fn set_priv_key(&mut self, sk: &[u8]) -> Result<(), CryptoError> {
+        let pk = run_sync(self.imp()?.public_key(sk))?;
+        self.sk = Some(Zeroizing::new(sk.to_vec()));
+        self.pk = Some(pk);
+        Ok(())
+    }
+
+    /// The current public key.
+    pub fn public_key(&self) -> Option<&[u8]> {
+        self.pk.as_deref()
+    }
+
+    /// Sign with explicit context and randomness (empty `rnd`: the
+    /// deterministic variant).
+    pub fn sign_with(&self, msg: Vec<u8>, ctx: &[u8], rnd: &[u8]) -> CryptoFuture {
+        let Some(sk) = &self.sk else {
+            return ready(Err(CryptoError::NoKey));
+        };
+        match self.imp() {
+            Ok(s) => s.sign(sk, msg, ctx, rnd),
+            Err(e) => ready(Err(e)),
+        }
+    }
+
+    /// Sign `msg` (empty context), hedged with fresh randomness where
+    /// the scheme takes it (`crypto_sig_sign`).
+    pub fn sign(&self, msg: Vec<u8>) -> CryptoFuture {
+        let n = match self.imp() {
+            Ok(s) => s.rnd_len(),
+            Err(e) => return ready(Err(e)),
+        };
+        match fresh(n) {
+            Ok(rnd) => self.sign_with(msg, &[], &rnd),
+            Err(e) => ready(Err(e)),
+        }
+    }
+
+    /// Verify with an explicit context.
+    pub fn verify_ctx(&self, msg: Vec<u8>, ctx: &[u8], sig: Vec<u8>) -> CryptoFuture {
+        let Some(pk) = &self.pk else {
+            return ready(Err(CryptoError::NoKey));
+        };
+        match self.imp() {
+            Ok(s) => s.verify(pk, msg, ctx, sig),
+            Err(e) => ready(Err(e)),
+        }
+    }
+
+    /// `crypto_sig_verify`: `Ok` when `sig` verifies over `msg`.
+    pub fn verify(&self, msg: Vec<u8>, sig: Vec<u8>) -> CryptoFuture {
+        self.verify_ctx(msg, &[], sig)
+    }
+
+    /// [`SigTfm::sign`], polled to completion.
+    pub fn sign_sync(&self, msg: &[u8]) -> Result<Vec<u8>, CryptoError> {
+        run_sync(self.sign(msg.to_vec()))
+    }
+
+    /// [`SigTfm::verify`], polled to completion.
+    pub fn verify_sync(&self, msg: &[u8], sig: &[u8]) -> Result<(), CryptoError> {
+        run_sync(self.verify(msg.to_vec(), sig.to_vec())).map(|_| ())
+    }
+}
+
+/// A key-agreement handle (`struct crypto_kpp`).
+pub struct KppTfm {
+    entry: Arc<Entry>,
+    secret: Option<Zeroizing<Vec<u8>>>,
+}
+
+impl core::fmt::Debug for KppTfm {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("KppTfm")
+            .field("driver", &self.entry.info.driver)
+            .field("keyed", &self.secret.is_some())
+            .finish()
+    }
+}
+
+impl KppTfm {
+    /// The selected implementation.
+    pub fn info(&self) -> &AlgInfo {
+        &self.entry.info
+    }
+
+    /// `crypto_kpp_set_secret`.
+    pub fn set_secret(&mut self, secret: &[u8]) {
+        self.secret = Some(Zeroizing::new(secret.to_vec()));
+    }
+
+    /// `crypto_kpp_generate_public_key`.
+    pub fn public_key(&self) -> CryptoFuture {
+        let Some(secret) = &self.secret else {
+            return ready(Err(CryptoError::NoKey));
+        };
+        match &self.entry.imp {
+            Imp::Kpp(k) => k.public_key(secret),
+            _ => ready(Err(CryptoError::NotFound)),
+        }
+    }
+
+    /// `crypto_kpp_compute_shared_secret`.
+    pub fn shared_secret(&self, peer: Vec<u8>) -> CryptoFuture {
+        let Some(secret) = &self.secret else {
+            return ready(Err(CryptoError::NoKey));
+        };
+        match &self.entry.imp {
+            Imp::Kpp(k) => k.shared_secret(secret, peer),
+            _ => ready(Err(CryptoError::NotFound)),
+        }
+    }
+}
+
+/// A raw public-key encryption handle (`struct crypto_akcipher`).
+pub struct AkcipherTfm {
+    entry: Arc<Entry>,
+    pk: Option<Vec<u8>>,
+    sk: Option<Zeroizing<Vec<u8>>>,
+}
+
+impl core::fmt::Debug for AkcipherTfm {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("AkcipherTfm")
+            .field("driver", &self.entry.info.driver)
+            .field("public", &self.pk.is_some())
+            .field("private", &self.sk.is_some())
+            .finish()
+    }
+}
+
+impl AkcipherTfm {
+    /// The selected implementation.
+    pub fn info(&self) -> &AlgInfo {
+        &self.entry.info
+    }
+
+    /// `crypto_akcipher_set_pub_key`.
+    pub fn set_pub_key(&mut self, pk: &[u8]) {
+        self.pk = Some(pk.to_vec());
+    }
+
+    /// `crypto_akcipher_set_priv_key`.
+    pub fn set_priv_key(&mut self, sk: &[u8]) {
+        self.sk = Some(Zeroizing::new(sk.to_vec()));
+    }
+
+    /// `crypto_akcipher_encrypt`.
+    pub fn encrypt(&self, data: Vec<u8>) -> CryptoFuture {
+        let Some(pk) = &self.pk else {
+            return ready(Err(CryptoError::NoKey));
+        };
+        match &self.entry.imp {
+            Imp::Akcipher(a) => a.encrypt(pk, data),
+            _ => ready(Err(CryptoError::NotFound)),
+        }
+    }
+
+    /// `crypto_akcipher_decrypt`.
+    pub fn decrypt(&self, data: Vec<u8>) -> CryptoFuture {
+        let Some(sk) = &self.sk else {
+            return ready(Err(CryptoError::NoKey));
+        };
+        match &self.entry.imp {
+            Imp::Akcipher(a) => a.decrypt(sk, data),
+            _ => ready(Err(CryptoError::NotFound)),
+        }
+    }
+}
+
+/// A DRBG handle (`struct crypto_rng`).
+pub struct RngTfm {
+    entry: Arc<Entry>,
+    state: Option<Box<dyn RngState>>,
+}
+
+impl core::fmt::Debug for RngTfm {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("RngTfm")
+            .field("driver", &self.entry.info.driver)
+            .field("seeded", &self.state.is_some())
+            .finish()
+    }
+}
+
+impl RngTfm {
+    /// The selected implementation.
+    pub fn info(&self) -> &AlgInfo {
+        &self.entry.info
+    }
+
+    /// `crypto_rng_reset`: instantiate from `seed` (entropy ‖ nonce),
+    /// or from fresh kernel entropy when `seed` is empty.
+    pub fn reset(&mut self, seed: &[u8], pers: &[u8]) -> Result<(), CryptoError> {
+        let Imp::Rng(r) = &self.entry.imp else {
+            return Err(CryptoError::NotFound);
+        };
+        let fresh_seed;
+        let seed = if seed.is_empty() {
+            fresh_seed = fresh(self.entry.info.out_size.max(32))?;
+            &fresh_seed[..]
+        } else {
+            seed
+        };
+        self.state = Some(r.instantiate(seed, pers)?);
+        Ok(())
+    }
+
+    /// Reseed a running instance.
+    pub fn reseed(&mut self, entropy: &[u8], addtl: &[u8]) -> Result<(), CryptoError> {
+        match &mut self.state {
+            Some(st) => st.reseed(entropy, addtl),
+            None => Err(CryptoError::NoKey),
+        }
+    }
+
+    /// `crypto_rng_generate`: seeds itself from kernel entropy on
+    /// first use.
+    pub fn generate(&mut self, addtl: &[u8], out: &mut [u8]) -> Result<(), CryptoError> {
+        if self.state.is_none() {
+            self.reset(&[], &[])?;
+        }
+        match &mut self.state {
+            Some(st) => st.generate(addtl, out),
+            None => Err(CryptoError::NoKey),
+        }
+    }
+}
+
+/// A KEM handle.
+pub struct KemTfm {
+    entry: Arc<Entry>,
+    dk: Option<Zeroizing<Vec<u8>>>,
+}
+
+impl core::fmt::Debug for KemTfm {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("KemTfm")
+            .field("driver", &self.entry.info.driver)
+            .field("keyed", &self.dk.is_some())
+            .finish()
+    }
+}
+
+impl KemTfm {
+    /// The selected implementation.
+    pub fn info(&self) -> &AlgInfo {
+        &self.entry.info
+    }
+
+    fn imp(&self) -> Result<&Arc<dyn KemImpl>, CryptoError> {
+        match &self.entry.imp {
+            Imp::Kem(k) => Ok(k),
+            _ => Err(CryptoError::NotFound),
+        }
+    }
+
+    /// Object sizes.
+    pub fn sizes(&self) -> Result<KemSizes, CryptoError> {
+        Ok(self.imp()?.sizes())
+    }
+
+    /// Generate a key pair from `seed`, keep the decapsulation key and
+    /// return the encapsulation key.
+    pub fn keygen_from_seed(&mut self, seed: &[u8]) -> Result<Vec<u8>, CryptoError> {
+        let k = self.imp()?.clone();
+        let sz = k.sizes();
+        if seed.len() != sz.seed {
+            return Err(CryptoError::BadKey);
+        }
+        let both = Zeroizing::new(run_sync(k.keygen(seed))?);
+        if both.len() != sz.ek + sz.dk {
+            return Err(CryptoError::Hardware);
+        }
+        self.dk = Some(Zeroizing::new(both[sz.ek..].to_vec()));
+        Ok(both[..sz.ek].to_vec())
+    }
+
+    /// Generate a key pair from fresh entropy; returns the
+    /// encapsulation key.
+    pub fn keygen(&mut self) -> Result<Vec<u8>, CryptoError> {
+        let seed = fresh(self.imp()?.sizes().seed)?;
+        self.keygen_from_seed(&seed)
+    }
+
+    /// Use `dk` as the decapsulation key.
+    pub fn set_decaps_key(&mut self, dk: &[u8]) -> Result<(), CryptoError> {
+        if dk.len() != self.imp()?.sizes().dk {
+            return Err(CryptoError::BadKey);
+        }
+        self.dk = Some(Zeroizing::new(dk.to_vec()));
+        Ok(())
+    }
+
+    /// Encapsulate to `ek` with explicit randomness: `(ct, ss)`.
+    pub fn encaps_with(
+        &self,
+        ek: &[u8],
+        m: &[u8],
+    ) -> Result<(Vec<u8>, Zeroizing<Vec<u8>>), CryptoError> {
+        let k = self.imp()?;
+        let sz = k.sizes();
+        if m.len() != sz.m {
+            return Err(CryptoError::BadLength);
+        }
+        let mut both = run_sync(k.encaps(ek, m))?;
+        if both.len() != sz.ct + sz.ss {
+            zeroize::Zeroize::zeroize(&mut both);
+            return Err(CryptoError::Hardware);
+        }
+        let ss = Zeroizing::new(both[sz.ct..].to_vec());
+        zeroize::Zeroize::zeroize(&mut both[sz.ct..]);
+        both.truncate(sz.ct);
+        Ok((both, ss))
+    }
+
+    /// Encapsulate to `ek` with fresh randomness: `(ct, ss)`.
+    pub fn encaps(&self, ek: &[u8]) -> Result<(Vec<u8>, Zeroizing<Vec<u8>>), CryptoError> {
+        let m = fresh(self.imp()?.sizes().m)?;
+        self.encaps_with(ek, &m)
+    }
+
+    /// Decapsulate `ct` with the handle's decapsulation key.
+    pub fn decaps(&self, ct: &[u8]) -> Result<Zeroizing<Vec<u8>>, CryptoError> {
+        let Some(dk) = &self.dk else {
+            return Err(CryptoError::NoKey);
+        };
+        let k = self.imp()?;
+        if ct.len() != k.sizes().ct {
+            return Err(CryptoError::BadLength);
+        }
+        run_sync(k.decaps(dk, ct.to_vec())).map(Zeroizing::new)
+    }
+}
+
+macro_rules! alloc_pair {
+    ($(#[$doc:meta])* $by_name:ident, $(#[$doc2:meta])* $by_driver:ident, $kind:expr, $mk:expr, $tfm:ty) => {
+        $(#[$doc])*
+        pub fn $by_name(name: &str) -> Result<$tfm, CryptoError> {
+            lookup(name, $kind).map($mk)
+        }
+
+        $(#[$doc2])*
+        pub fn $by_driver(driver: &str) -> Result<$tfm, CryptoError> {
+            by_driver(driver, $kind).map($mk).ok_or(CryptoError::NotFound)
+        }
+    };
+}
+
+alloc_pair!(
+    /// Best tested signature scheme named `name` (`crypto_alloc_sig`).
+    alloc_sig,
+    /// The signature implementation registered as `driver`.
+    alloc_sig_driver,
+    Kind::Sig,
+    |entry| SigTfm { entry, pk: None, sk: None },
+    SigTfm
+);
+alloc_pair!(
+    /// Best tested key-agreement primitive named `name`
+    /// (`crypto_alloc_kpp`).
+    alloc_kpp,
+    /// The key-agreement implementation registered as `driver`.
+    alloc_kpp_driver,
+    Kind::Kpp,
+    |entry| KppTfm { entry, secret: None },
+    KppTfm
+);
+alloc_pair!(
+    /// Best tested raw public-key cipher named `name`
+    /// (`crypto_alloc_akcipher`).
+    alloc_akcipher,
+    /// The akcipher implementation registered as `driver`.
+    alloc_akcipher_driver,
+    Kind::Akcipher,
+    |entry| AkcipherTfm { entry, pk: None, sk: None },
+    AkcipherTfm
+);
+alloc_pair!(
+    /// Best tested DRBG named `name` (`crypto_alloc_rng`; `"stdrng"`
+    /// names the default DRBG).
+    alloc_rng,
+    /// The DRBG implementation registered as `driver`.
+    alloc_rng_driver,
+    Kind::Rng,
+    |entry| RngTfm { entry, state: None },
+    RngTfm
+);
+alloc_pair!(
+    /// Best tested KEM named `name`.
+    alloc_kem,
+    /// The KEM implementation registered as `driver`.
+    alloc_kem_driver,
+    Kind::Kem,
+    |entry| KemTfm { entry, dk: None },
+    KemTfm
+);
+
+/// Cross-check the implementation registered as `driver` against the
+/// generic implementation of its algorithm on `iters` pseudorandom
+/// requests ([`testmgr::fuzz`]). `Ok(true)` when every request agreed;
+/// [`CryptoError::NotFound`] when the driver or a generic counterpart
+/// is missing.
+pub fn fuzz_driver(driver: &str, iters: usize) -> Result<bool, CryptoError> {
+    ensure_generic();
+    let entry = ALGS
+        .lock()
+        .iter()
+        .find(|e| e.info.driver == driver)
+        .cloned()
+        .ok_or(CryptoError::NotFound)?;
+    let reference = generic_of(&entry.info.name, entry.info.kind).ok_or(CryptoError::NotFound)?;
+    Ok(testmgr::fuzz(
+        &entry.info,
+        &entry.imp,
+        &reference.imp,
+        iters,
+    ))
 }
 
 /// One `/proc/crypto` record.

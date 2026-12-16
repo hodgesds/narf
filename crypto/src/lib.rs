@@ -35,6 +35,7 @@
 pub mod accel;
 #[cfg(feature = "kernel")]
 pub mod api;
+pub(crate) mod arch;
 #[cfg(feature = "kernel")]
 pub mod pq;
 pub mod tpm;
@@ -84,6 +85,7 @@ pub mod poly1305;
 pub mod rc4;
 pub mod rsaes_oaep;
 pub mod sha256;
+pub mod sha3;
 pub mod sha512;
 pub mod simd;
 

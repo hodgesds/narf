@@ -36,14 +36,18 @@
 //!    round, GHASH product. Each wrapper tightly mirrors one
 //!    instruction so it stays inspectable and benchmarkable.
 //!
-//! Full key-schedule expansion / mode (CBC, CTR, GCM) and
-//! digest pipelines (SHA-256 block compress) live in `crypto::aes`
-//! and `crypto::sha2` respectively (not yet committed) — those will
-//! dispatch through `Features::probe()`.
+//! The full accelerated modes and digests (AES-NI / VAES / ARMv8 CE
+//! modes, GHASH, SHA-NI / SHA CE, …) live in `crate::arch`, which
+//! registers them with the crypto API; `Features` is what
+//! `api::hwaccel_status` reports.
 
 extern crate alloc;
 
 /// Hardware-accelerated crypto features detected at boot.
+///
+/// The x86 vector features (`avx2`, `vaes`, `vpclmulqdq`, `avx512`,
+/// `sha512`) are reported only when the OS has also enabled their
+/// register state in `XCR0`.
 #[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
 pub struct Features {
     /// AES-NI on x86 (CPUID.01:ECX bit 25) or FEAT_AES on aarch64
@@ -52,8 +56,8 @@ pub struct Features {
     /// SHA-NI on x86 (CPUID.07.0:EBX bit 29) or FEAT_SHA256 on
     /// aarch64 (`ID_AA64ISAR0_EL1`[15:12] >= 1).
     pub sha2: bool,
-    /// FEAT_SHA1 on aarch64 (`ID_AA64ISAR0_EL1`[11:8] >= 1). Always
-    /// `false` on x86 — Intel never shipped a SHA-1 acceleration.
+    /// FEAT_SHA1 on aarch64 (`ID_AA64ISAR0_EL1`[11:8] >= 1). On x86
+    /// SHA-NI covers SHA-1 too, so this mirrors `sha2` there.
     pub sha1: bool,
     /// PCLMULQDQ on x86 (CPUID.01:ECX bit 1) or FEAT_PMULL on
     /// aarch64 (`ID_AA64ISAR0_EL1`[7:4] >= 2). Used by GHASH.
@@ -61,6 +65,33 @@ pub struct Features {
     /// CRC32C on x86 (SSE 4.2, CPUID.01:ECX bit 20) or FEAT_CRC32
     /// on aarch64 (`ID_AA64ISAR0_EL1`[19:16] >= 1).
     pub crc32: bool,
+    /// SHA-512 instructions: FEAT_SHA512 on aarch64
+    /// (`ID_AA64ISAR0_EL1`[15:12] >= 2), the SHA512 extension on x86
+    /// (CPUID.(7,1):EAX bit 0).
+    pub sha512: bool,
+    /// FEAT_SHA3 on aarch64 (`ID_AA64ISAR0_EL1`[35:32] >= 1: `EOR3`,
+    /// `RAX1`, `XAR`, `BCAX`). No x86 equivalent.
+    pub sha3: bool,
+    /// FEAT_SM3 / FEAT_SM4 on aarch64 (`ID_AA64ISAR0_EL1`[39:36],
+    /// [43:40]); the SM3/SM4 extensions on x86 (CPUID.(7,1):EAX bits
+    /// 1, 2). Reported only; NARF does not implement SM3/SM4.
+    pub sm3_sm4: bool,
+    /// Architectural RNG: `RDSEED` (CPUID.(7,0):EBX bit 18) on x86,
+    /// FEAT_RNG (`ID_AA64ISAR0_EL1`[63:60] >= 1) on aarch64.
+    pub rng: bool,
+    /// x86 AVX2 (CPUID.(7,0):EBX bit 5) with YMM state enabled.
+    pub avx2: bool,
+    /// x86 VAES (CPUID.(7,0):ECX bit 9) with AVX2 usable.
+    pub vaes: bool,
+    /// x86 VPCLMULQDQ (CPUID.(7,0):ECX bit 10) with AVX2 usable.
+    pub vpclmulqdq: bool,
+    /// x86 AVX-512 F + VL + BW with the AVX-512 state enabled.
+    pub avx512: bool,
+    /// x86 GFNI (CPUID.(7,0):ECX bit 8).
+    pub gfni: bool,
+    /// x86 ADX + BMI2 (CPUID.(7,0):EBX bits 19, 8), used by the
+    /// Curve25519 field multiply.
+    pub adx_bmi2: bool,
 }
 
 impl Features {
@@ -71,18 +102,50 @@ impl Features {
     /// which is the only place this crate runs).
     #[cfg(target_arch = "x86_64")]
     pub fn probe() -> Self {
-        // CPUID leaf 1: ECX bit 25 (AES-NI), bit 1 (PCLMULQDQ),
-        // bit 20 (SSE4.2 CRC32).
         let mut f = Self::default();
         // SAFETY: CPUID is unprivileged; the assembly is read-only.
-        let (_, _, ecx_1, _) = unsafe { cpuid(1, 0) };
-        f.aes = ecx_1 & (1 << 25) != 0;
-        f.pmull = ecx_1 & (1 << 1) != 0;
-        f.crc32 = ecx_1 & (1 << 20) != 0;
-        // CPUID leaf 7 sub-leaf 0: EBX bit 29 (SHA-NI).
+        let (max, _, _, _) = unsafe { cpuid(0, 0) };
         // SAFETY: same.
-        let (_, ebx_7, _, _) = unsafe { cpuid(7, 0) };
-        f.sha2 = ebx_7 & (1 << 29) != 0;
+        let (_, _, ecx_1, _) = unsafe { cpuid(1, 0) };
+        let (sub_max, ebx_7, ecx_7, eax_7_1) = if max >= 7 {
+            // SAFETY: leaf 7 exists (checked against the maximum leaf).
+            let (a, b, c, _) = unsafe { cpuid(7, 0) };
+            let e = if a >= 1 {
+                // SAFETY: sub-leaf 1 exists (checked against EAX of 7.0).
+                unsafe { cpuid(7, 1) }.0
+            } else {
+                0
+            };
+            (a, b, c, e)
+        } else {
+            (0, 0, 0, 0)
+        };
+        let _ = sub_max;
+        let bit = |r: u32, i: u32| r & (1 << i) != 0;
+        // OSXSAVE (CPUID.01:ECX bit 27) makes XGETBV legal.
+        let xcr0 = if bit(ecx_1, 27) {
+            // SAFETY: OSXSAVE is set, so XGETBV(0) is defined at any
+            // privilege level.
+            unsafe { xgetbv0() }
+        } else {
+            0
+        };
+        let os_avx = bit(ecx_1, 28) && xcr0 & 0b110 == 0b110;
+        let os_avx512 = os_avx && xcr0 & 0xE0 == 0xE0;
+        f.aes = bit(ecx_1, 25);
+        f.pmull = bit(ecx_1, 1);
+        f.crc32 = bit(ecx_1, 20);
+        f.sha2 = bit(ebx_7, 29);
+        f.sha1 = f.sha2;
+        f.avx2 = os_avx && bit(ebx_7, 5);
+        f.vaes = f.avx2 && bit(ecx_7, 9);
+        f.vpclmulqdq = f.avx2 && bit(ecx_7, 10);
+        f.avx512 = f.avx2 && os_avx512 && bit(ebx_7, 16) && bit(ebx_7, 30) && bit(ebx_7, 31);
+        f.gfni = bit(ecx_7, 8);
+        f.adx_bmi2 = bit(ebx_7, 19) && bit(ebx_7, 8);
+        f.sha512 = f.avx2 && bit(eax_7_1, 0);
+        f.sm3_sm4 = bit(eax_7_1, 1) || bit(eax_7_1, 2);
+        f.rng = bit(ebx_7, 18);
         f
     }
 
@@ -90,14 +153,19 @@ impl Features {
     pub fn probe() -> Self {
         // SAFETY: ID_AA64ISAR0_EL1 is readable from EL1 (ARM ARM
         // §D17.2.71). Architectural register, no side effects.
-        // SAFETY: Valid memory or trusted environment
         let isar0 = unsafe { read_id_aa64isar0_el1() };
+        let field = |lo: u32| (isar0 >> lo) & 0xF;
         Self {
-            aes: ((isar0 >> 4) & 0xF) >= 1,
-            pmull: ((isar0 >> 4) & 0xF) >= 2,
-            sha1: ((isar0 >> 8) & 0xF) >= 1,
-            sha2: ((isar0 >> 12) & 0xF) >= 1,
-            crc32: ((isar0 >> 16) & 0xF) >= 1,
+            aes: field(4) >= 1,
+            pmull: field(4) >= 2,
+            sha1: field(8) >= 1,
+            sha2: field(12) >= 1,
+            sha512: field(12) >= 2,
+            crc32: field(16) >= 1,
+            sha3: field(32) >= 1,
+            sm3_sm4: field(36) >= 1 && field(40) >= 1,
+            rng: field(60) >= 1,
+            ..Self::default()
         }
     }
 
@@ -105,6 +173,26 @@ impl Features {
     pub fn probe() -> Self {
         Self::default()
     }
+}
+
+/// `XGETBV` with `ECX = 0`.
+///
+/// # Safety
+/// `CR4.OSXSAVE` must be set (CPUID.01:ECX bit 27).
+#[cfg(target_arch = "x86_64")]
+unsafe fn xgetbv0() -> u64 {
+    let (lo, hi): (u32, u32);
+    // SAFETY: the caller checked OSXSAVE; XGETBV(0) has no side effects.
+    unsafe {
+        core::arch::asm!(
+            "xgetbv",
+            in("ecx") 0u32,
+            out("eax") lo,
+            out("edx") hi,
+            options(nomem, nostack, preserves_flags),
+        );
+    }
+    (u64::from(hi) << 32) | u64::from(lo)
 }
 
 #[cfg(target_arch = "x86_64")]

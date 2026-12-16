@@ -1443,56 +1443,51 @@ fn gen_fb() -> Vec<u8> {
 //   digestsize: 32
 
 fn gen_crypto() -> Vec<u8> {
+    use narf_crypto::api::{self, Kind, TestState};
     let mut s = String::new();
-
-    // Known NARF crypto algorithms from narf-crypto.
-    // These match the implementations in crypto/src/*.rs.
-    let algorithms: &[(&str, &str, u32, &str, &str)] = &[
-        // (name, type, priority, blocksize, extra)
-        ("sha256", "shash", 100, "64", "digestsize: 32"),
-        ("sha512", "shash", 100, "128", "digestsize: 64"),
-        ("sha1", "shash", 100, "64", "digestsize: 20"),
-        (
-            "chacha20-poly1305",
-            "aead",
-            100,
-            "64",
-            "ivsize: 12\nauthsize: 16\nmaxauthsize: 16",
-        ),
-        (
-            "aes-xts",
-            "skcipher",
-            100,
-            "16",
-            "min keysize: 64\nmax keysize: 64\nivsize: 16\nchunksize: 16\nwalksize: 16",
-        ),
-        ("ed25519", "akcipher", 100, "0", ""),
-        ("curve25519", "kpp", 100, "0", ""),
-        ("hmac-sha1", "shash", 100, "64", "digestsize: 20"),
-        ("cmac-aes128", "shash", 100, "16", "digestsize: 16"),
-        (
-            "aes-gcm",
-            "aead",
-            100,
-            "16",
-            "ivsize: 12\nauthsize: 16\nmaxauthsize: 16",
-        ),
-    ];
-
-    for (name, alg_type, prio, blocksize, extra) in algorithms {
-        let _ = writeln!(s, "name         : {}", name);
-        let _ = writeln!(s, "driver       : {}-narf", name);
+    for r in api::list() {
+        let i = &r.info;
+        let _ = writeln!(s, "name         : {}", i.name);
+        let _ = writeln!(s, "driver       : {}", i.driver);
         let _ = writeln!(s, "module       : kernel");
-        let _ = writeln!(s, "priority     : {}", prio);
+        let _ = writeln!(s, "priority     : {}", i.priority);
         let _ = writeln!(s, "refcnt       : 1");
-        let _ = writeln!(s, "selftest     : passed");
-        let _ = writeln!(s, "internal     : no");
-        let _ = writeln!(s, "type         : {}", alg_type);
-        let _ = writeln!(s, "blocksize    : {}", blocksize);
-        if !extra.is_empty() {
-            for line in extra.lines() {
-                let _ = writeln!(s, "{}", line);
+        let _ = writeln!(
+            s,
+            "selftest     : {}",
+            match r.state {
+                TestState::Passed => "passed",
+                TestState::Failed => "unknown",
             }
+        );
+        let _ = writeln!(s, "internal     : no");
+        let _ = writeln!(s, "async        : {}", if i.offload { "yes" } else { "no" });
+        let _ = writeln!(s, "type         : {}", i.kind.proc_name());
+        let min_key = i.key_sizes.iter().min().copied().unwrap_or(0);
+        let max_key = i.key_sizes.iter().max().copied().unwrap_or(0);
+        match i.kind {
+            Kind::Hash => {
+                let _ = writeln!(s, "blocksize    : {}", i.block_size);
+                let _ = writeln!(s, "digestsize   : {}", i.out_size);
+            }
+            Kind::Skcipher => {
+                let _ = writeln!(s, "blocksize    : {}", i.block_size);
+                let _ = writeln!(s, "min keysize  : {}", min_key);
+                let _ = writeln!(s, "max keysize  : {}", max_key);
+                let _ = writeln!(s, "ivsize       : {}", i.iv_size);
+                let _ = writeln!(s, "chunksize    : {}", i.block_size);
+                let _ = writeln!(s, "walksize     : {}", i.block_size);
+            }
+            Kind::Aead => {
+                let _ = writeln!(s, "blocksize    : {}", i.block_size);
+                let _ = writeln!(s, "ivsize       : {}", i.iv_size);
+                let _ = writeln!(s, "maxauthsize  : {}", i.out_size);
+                let _ = writeln!(s, "geniv        : <none>");
+            }
+            Kind::Rng => {
+                let _ = writeln!(s, "seedsize     : {}", i.out_size);
+            }
+            Kind::Sig | Kind::Kpp | Kind::Akcipher | Kind::Kem => {}
         }
         let _ = writeln!(s);
     }
