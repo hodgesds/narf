@@ -16,12 +16,17 @@
 //! liveness flag.
 //!
 //! The DRM/display core installs [`HostServices`] (the `kabi_hci` seam:
-//! the loader must not depend on the GPU facade). Until a host is
-//! installed, binding records identity only and scanout publish fails
-//! `-ENODEV` without recording anything — registration is never a fake
-//! modeset, and a probe must not claim the display until publish
-//! succeeds. BAR/MMIO/IRQ/MSI/DMA/firmware already cross the boundary
-//! through the generic exports; this registry adds the class surfaces
+//! the loader must not depend on the GPU facade) from
+//! `narf_drivers_gpu::drm_module_host`, at composition time and
+//! vendor-feature independent. With no host installed (a kernel built
+//! without the GPU facade), binding records identity only and scanout
+//! publish fails `-ENODEV` without recording anything — registration
+//! is never a fake modeset, and a probe must not claim the display
+//! until publish succeeds. Publish records the scanout geometry in
+//! the DRM core; it is not console takeover, which additionally needs
+//! a framebuffer memory handle in the descriptor (first-customer
+//! slice — see `drm_module_host`). BAR/MMIO/IRQ/MSI/DMA/firmware
+//! already cross the boundary through the generic exports; this registry adds the class surfaces
 //! that were missing: bind identity, scanout/console handoff, quiesce.
 
 use alloc::vec::Vec;
@@ -110,9 +115,11 @@ impl ModuleGpuIo {
 }
 
 /// Services the in-tree DRM/display core installs. `bind` receives the
-/// generation-stamped handle; `scanout_publish` is the console-handoff
-/// point (ownership follows framebuffer registration, boot fb is the
-/// fallback); `retire_*` withdraw whatever the host published, before
+/// generation-stamped handle; `scanout_publish` records the published
+/// geometry in the DRM core (the registration half of the
+/// framebuffer-ownership rule — console takeover follows once the
+/// descriptor names framebuffer memory, boot fb is the fallback until
+/// then); `retire_*` withdraw whatever the host published, before
 /// the module's text is unmapped. The console holds no reference pinning
 /// the module — unpublish/retire is what makes unload safe.
 #[derive(Clone, Copy, Debug)]
@@ -220,10 +227,13 @@ fn check_generation(owner: u64, token: u64, generation: u64) -> Result<u32, i32>
     Ok(binding.caps)
 }
 
-/// Publish a scanout framebuffer for console/modeset handoff. Requires
-/// the `SCANOUT` cap, the current generation, valid geometry, and an
-/// installed display host; with no host this is `-ENODEV` and nothing is
-/// recorded, so the console stays on the boot framebuffer.
+/// Publish scanout geometry to the DRM core. Requires the `SCANOUT`
+/// cap, the current generation, valid geometry, and an installed
+/// display host; with no host this is `-ENODEV` and nothing is
+/// recorded. The console stays on the boot framebuffer until the
+/// descriptor carries a framebuffer memory handle (see the module
+/// docs) — publish success means the DRM core recorded the geometry,
+/// never that the console moved.
 pub(crate) fn scanout_publish(owner: u64, token: u64, generation: u64, desc: ScanoutDesc) -> i32 {
     let declared = match check_generation(owner, token, generation) {
         Ok(declared) => declared,
