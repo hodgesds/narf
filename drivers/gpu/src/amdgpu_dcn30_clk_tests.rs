@@ -129,6 +129,13 @@ fn engine() -> Engine<Fake> {
         levels: None,
         applied: None,
         phy_floor_mhz: 0,
+        clks: DcClocks {
+            p_state_change_support: true,
+            ..DcClocks::default()
+        },
+        prev_p_state: true,
+        requested: None,
+        memory_dpm: false,
         io: Fake {
             response: 1,
             arg: 0,
@@ -146,6 +153,16 @@ fn engine() -> Engine<Fake> {
             display_only: false,
             revoke: None,
         },
+    }
+}
+/// A context's DC clocks: DCEFCLK 300.001 MHz, deep sleep 40.837 MHz, UCLK
+/// DPM0 (the fake board's 100 MHz) with p-state support.
+fn dc() -> DcClocks {
+    DcClocks {
+        dcfclk_khz: 300_001,
+        dcfclk_deep_sleep_khz: 40_837,
+        dramclk_khz: 100_000,
+        p_state_change_support: true,
     }
 }
 fn run<T>(future: impl Future<Output = T>) -> T {
@@ -193,7 +210,7 @@ kernel_test_in!(
 );
 fn navi22_dentist_plan_rounds_up_without_exceeding_board() -> TestResult {
     let l = run(engine().start(core::future::ready(Ok(())))).unwrap();
-    let p = l.plan(148_500, 148_500, 300_001).unwrap();
+    let p = l.plan(148_500, 148_500).unwrap();
     if p.display_did != 0x51
         || p.display_khz != 148_979
         || p.pixel_khz != 148_979
@@ -216,7 +233,7 @@ fn navi22_dentist_plan_rounds_up_without_exceeding_board() -> TestResult {
         }
     }
     for khz in [0, 1_150_000, u32::MAX] {
-        if l.plan(khz, 100_000, 100_000).is_ok() {
+        if l.plan(khz, 100_000).is_ok() {
             return TestResult::Fail("unrepresentable/overclock admitted");
         }
     }
@@ -237,15 +254,15 @@ kernel_test_in!(
 fn navi22_dal_pins_memory_before_programming_global_dividers() -> TestResult {
     let mut e = engine();
     let l = run(e.start(core::future::ready(Ok(())))).unwrap();
-    let p = l.plan(148_500, 148_500, 300_001).unwrap();
+    let p = l.plan(148_500, 148_500).unwrap();
     e.io.commands.clear();
     let mut sink = Sink::new();
-    run(e.prepare(p, &mut sink)).unwrap();
+    run(e.prepare(p, dc(), &mut sink)).unwrap();
     if e.io.commands
         != [
             (14, 1),
             (9, 0x8012d),
-            (13, 301),
+            (13, 41),
             (9, 0x204b0),
             (9, 0xa0095),
             (9, 0x90095),
@@ -258,13 +275,13 @@ fn navi22_dal_pins_memory_before_programming_global_dividers() -> TestResult {
     }
     e.io.idle = false;
     let n = e.io.commands.len();
-    if run(e.prepare(p, &mut sink)) != Err(Error::Busy) || e.io.commands.len() != n {
+    if run(e.prepare(p, dc(), &mut sink)) != Err(Error::Busy) || e.io.commands.len() != n {
         return TestResult::Fail("live stream clock changed");
     }
     e.io.idle = true;
     let mut wrong = p;
     wrong.pixel_khz += 1;
-    if run(e.prepare(wrong, &mut sink)) != Err(Error::Invalid) || e.io.commands.len() != n {
+    if run(e.prepare(wrong, dc(), &mut sink)) != Err(Error::Invalid) || e.io.commands.len() != n {
         return TestResult::Fail("forged plan admitted");
     }
     TestResult::Pass
@@ -273,27 +290,194 @@ kernel_test_in!(
     "drivers/gpu/dcn30-clk",
     navi22_dal_pins_memory_before_programming_global_dividers
 );
+/// With the memory DPM grant a modeset's `dcn3_update_clocks` passes set
+/// UCLK's hard minimum to the context's `dramclk` instead of pinning it.
+fn navi22_dal_granted_modeset_floors_uclk_at_dramclk() -> TestResult {
+    let mut e = engine();
+    let l = run(e.start(core::future::ready(Ok(())))).unwrap();
+    let p = l.plan(148_500, 148_500).unwrap();
+    e.memory_dpm = true;
+    e.io.commands.clear();
+    run(e.prepare(p, dc(), &mut Sink::new())).unwrap();
+    if e.io.commands
+        != [
+            (14, 1),
+            (9, 0x8012d),
+            (13, 41),
+            (9, 0x20064),
+            (9, 0xa0095),
+            (9, 0x90095),
+        ]
+        || e.clks != dc()
+        || e.uclk_floor_mhz() != Ok(100)
+    {
+        return TestResult::Fail("granted modeset UCLK floor");
+    }
+    // A context without p-state support pins UCLK even with the grant.
+    let mut e = engine();
+    run(e.start(core::future::ready(Ok(())))).unwrap();
+    e.memory_dpm = true;
+    e.io.commands.clear();
+    let pinned = DcClocks {
+        p_state_change_support: false,
+        ..dc()
+    };
+    run(e.prepare(p, pinned, &mut Sink::new())).unwrap();
+    if e.io.commands[3] != (9, 0x204b0)
+        || e.io.commands.contains(&(9, 0x20064))
+        || e.uclk_floor_mhz() != Ok(1200)
+    {
+        return TestResult::Fail("p-state unsupported context released UCLK");
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "drivers/gpu/dcn30-clk",
+    navi22_dal_granted_modeset_floors_uclk_at_dramclk
+);
+
+/// `dcn3_update_clocks` across plane updates: raises before the update
+/// (`safe_to_lower` false), lowers after it latched (true); losing p-state
+/// support pins UCLK before, regaining it releases UCLK only after, to the
+/// cached `dramclk` even when that did not change.
+fn navi22_dal_update_clocks_orders_raises_lowers_and_pstate() -> TestResult {
+    let mut e = engine();
+    let l = run(e.start(core::future::ready(Ok(())))).unwrap();
+    if run(e.update_clocks(dc(), 1, false)) != Err(Error::Busy) {
+        return TestResult::Fail("runtime update before a modeset");
+    }
+    e.memory_dpm = true;
+    run(e.prepare(l.plan(148_500, 148_500).unwrap(), dc(), &mut Sink::new())).unwrap();
+    let step = |e: &mut Engine<Fake>, new: DcClocks, safe: bool| {
+        e.io.commands.clear();
+        run(e.update_clocks(new, 1, safe)).map(|()| core::mem::take(&mut e.io.commands))
+    };
+    // DCEFCLK and UCLK up at once, deep sleep down only once safe.
+    let more = DcClocks {
+        dcfclk_khz: 500_000,
+        dcfclk_deep_sleep_khz: 30_000,
+        dramclk_khz: 456_000,
+        p_state_change_support: true,
+    };
+    if step(&mut e, more, false) != Ok(alloc::vec![(14, 1), (9, 0x801f4), (9, 0x201c8)])
+        || step(&mut e, more, true) != Ok(alloc::vec![(13, 30)])
+    {
+        return TestResult::Fail("raise before, lower after");
+    }
+    // Losing p-state support pins UCLK before the update; the lower pass
+    // has nothing left to do.
+    let lost = DcClocks {
+        p_state_change_support: false,
+        ..more
+    };
+    if step(&mut e, lost, false) != Ok(alloc::vec![(14, 1), (9, 0x204b0)])
+        || step(&mut e, lost, true) != Ok(alloc::vec![])
+        || e.uclk_floor_mhz() != Ok(1200)
+    {
+        return TestResult::Fail("p-state loss");
+    }
+    // Regaining it waits for the update to latch, then sends the unchanged
+    // cached dramclk (`!prev_p_state_change_support`).
+    if step(&mut e, more, false) != Ok(alloc::vec![(14, 1)])
+        || step(&mut e, more, true) != Ok(alloc::vec![(9, 0x201c8)])
+    {
+        return TestResult::Fail("p-state regained");
+    }
+    // A lower dramclk follows only once safe.
+    let less = DcClocks {
+        dramclk_khz: 100_000,
+        ..more
+    };
+    if step(&mut e, less, false) != Ok(alloc::vec![(14, 1)])
+        || e.uclk_floor_mhz() != Ok(456)
+        || step(&mut e, less, true) != Ok(alloc::vec![(9, 0x20064)])
+        || e.uclk_floor_mhz() != Ok(100)
+    {
+        return TestResult::Fail("UCLK lowered before the update latched");
+    }
+    if run(e.update_clocks(less, 7, false)) != Err(Error::Invalid) {
+        return TestResult::Fail("seven streams");
+    }
+    // A refused floor fails the owner.
+    e.io.refuse = Some(HARD_MIN);
+    if step(&mut e, more, false) != Err(Error::Rejected(0xfd)) || e.state != State::Failed {
+        return TestResult::Fail("refused update floor reused");
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "drivers/gpu/dcn30-clk",
+    navi22_dal_update_clocks_orders_raises_lowers_and_pstate
+);
+
+/// The memory DPM grant re-applies the running context: withdrawing it pins
+/// UCLK before anything else, granting it releases UCLK to `dramclk` the
+/// way a latched update regaining p-state support does. Without it, updates
+/// never send a UCLK floor below the top level.
+fn navi22_dal_memory_dpm_grant_pins_and_releases_uclk() -> TestResult {
+    let mut e = engine();
+    let l = run(e.start(core::future::ready(Ok(())))).unwrap();
+    if run(e.memory_dpm(true)) != Err(Error::Busy) {
+        return TestResult::Fail("grant before a modeset");
+    }
+    run(e.prepare(l.plan(148_500, 148_500).unwrap(), dc(), &mut Sink::new())).unwrap();
+    let more = DcClocks {
+        dcfclk_khz: 500_000,
+        dramclk_khz: 456_000,
+        ..dc()
+    };
+    for safe in [false, true] {
+        run(e.update_clocks(more, 1, safe)).unwrap();
+    }
+    let memory = |e: &Engine<Fake>| {
+        e.io.commands
+            .iter()
+            .filter(|&&(m, a)| m == HARD_MIN && a >> 16 == Clock::Memory as u32)
+            .map(|&(_, a)| a & 0xffff)
+            .collect::<Vec<_>>()
+    };
+    if memory(&e) != [1200] || e.uclk_floor_mhz() != Ok(1200) {
+        return TestResult::Fail("ungranted context released UCLK");
+    }
+    e.io.commands.clear();
+    if run(e.memory_dpm(true)) != Ok(456) || e.io.commands != [(9, 0x201c8)] {
+        return TestResult::Fail("grant");
+    }
+    e.io.commands.clear();
+    if run(e.memory_dpm(false)) != Ok(1200)
+        || e.io.commands != [(14, 1), (9, 0x204b0)]
+        || e.memory_dpm
+    {
+        return TestResult::Fail("withdrawal");
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "drivers/gpu/dcn30-clk",
+    navi22_dal_memory_dpm_grant_pins_and_releases_uclk
+);
 fn navi22_dal_uses_display_floors_and_tolerates_optional_refusals() -> TestResult {
     let mut e = engine();
     let levels = run(e.start(core::future::ready(Ok(())))).unwrap();
-    let plan = levels.plan(148_500, 148_500, 300_001).unwrap();
+    let plan = levels.plan(148_500, 148_500).unwrap();
     e.io.commands.clear();
     e.io.display_only = true;
     let mut sink = Sink::new();
-    if run(e.prepare(plan, &mut sink)).is_err()
+    if run(e.prepare(plan, dc(), &mut sink)).is_err()
         || e.state != State::Configured
         || e.applied != Some(plan)
         || sink.programmed != Some((0x51, 0x51))
     {
         return TestResult::Fail("optional DAL refusal prevented native clocks");
     }
-    // Linux dcn3_update_clocks: DCFCLK, deep-sleep hint, pinned UCLK,
-    // DPPCLK and DISPCLK; no separate SOC/FCLK floor or DF C-state message.
+    // Linux dcn3_update_clocks: DCFCLK, deep-sleep DCFCLK, UCLK pinned (no
+    // memory DPM grant), DPPCLK and DISPCLK; no separate SOC/FCLK floor or
+    // DF C-state message.
     if e.io.commands
         != [
             (14, 1),
             (9, 0x8012d),
-            (13, 301),
+            (13, 41),
             (9, 0x204b0),
             (9, 0xa0095),
             (9, 0x90095),
@@ -311,10 +495,10 @@ fn navi22_dal_checks_each_required_floor_and_bounds_before_writing() -> TestResu
     for clock in [Clock::Dcf, Clock::Memory, Clock::Pixel, Clock::Display] {
         let mut e = engine();
         let l = run(e.start(core::future::ready(Ok(())))).unwrap();
-        let p = l.plan(148_500, 148_500, 300_000).unwrap();
+        let p = l.plan(148_500, 148_500).unwrap();
         e.io.refuse_clock = Some(clock);
         let mut sink = Sink::new();
-        if run(e.prepare(p, &mut sink)) != Err(Error::Rejected(0xfd))
+        if run(e.prepare(p, dc(), &mut sink)) != Err(Error::Rejected(0xfd))
             || sink.programmed.is_some()
             || e.state != State::Failed
             || e.applied.is_some()
@@ -377,19 +561,19 @@ fn navi22_dal_joint_preparation_reports_stream_count() -> TestResult {
     for count in 1..=6 {
         let mut e = engine();
         let l = run(e.start(core::future::ready(Ok(())))).unwrap();
-        let p = l.plan(148_500, 148_500, 300_000).unwrap();
+        let p = l.plan(148_500, 148_500).unwrap();
         e.io.commands.clear();
-        run(e.prepare_displays(p, &mut Sink::new(), count)).unwrap();
+        run(e.prepare_displays(p, dc(), &mut Sink::new(), count)).unwrap();
         if e.io.commands.first() != Some(&(14, u32::from(count))) {
             return TestResult::Fail("wrong active-stream count sent to DAL");
         }
     }
     let mut e = engine();
     let l = run(e.start(core::future::ready(Ok(())))).unwrap();
-    let p = l.plan(148_500, 148_500, 300_000).unwrap();
+    let p = l.plan(148_500, 148_500).unwrap();
     let n = e.io.reads;
     for invalid in [0, 7, u8::MAX] {
-        if run(e.prepare_displays(p, &mut Sink::new(), invalid)) != Err(Error::Invalid)
+        if run(e.prepare_displays(p, dc(), &mut Sink::new(), invalid)) != Err(Error::Invalid)
             || e.io.reads != n
         {
             return TestResult::Fail("invalid stream count touched hardware");
@@ -481,7 +665,7 @@ fn navi22_dal_bad_tables_rejection_and_revocation_fail_closed() -> TestResult {
     let mut e = engine();
     e.io.count = 0;
     let levels = run(e.start(core::future::ready(Ok(())))).unwrap();
-    if levels.plan(148_500, 148_500, 300_000).is_ok() {
+    if levels.plan(148_500, 148_500).is_ok() {
         return TestResult::Fail("clock plan accepted an empty DPM table");
     }
     for bad in 0..3 {
@@ -502,7 +686,7 @@ fn navi22_dal_bad_tables_rejection_and_revocation_fail_closed() -> TestResult {
     for bad in 0..4 {
         let mut e = engine();
         let l = run(e.start(core::future::ready(Ok(())))).unwrap();
-        let p = l.plan(148_500, 148_500, 300_000).unwrap();
+        let p = l.plan(148_500, 148_500).unwrap();
         let mut sink = Sink::new();
         match bad {
             0 => e.io.underclock = true,
@@ -512,7 +696,7 @@ fn navi22_dal_bad_tables_rejection_and_revocation_fail_closed() -> TestResult {
             }
             _ => sink.error = Some(Error::Timeout),
         }
-        if run(e.prepare(p, &mut sink)).is_ok() || e.applied.is_some() {
+        if run(e.prepare(p, dc(), &mut sink)).is_ok() || e.applied.is_some() {
             return TestResult::Fail("failed clock preparation published");
         }
         if bad < 3 && sink.programmed.is_some() {
@@ -543,18 +727,18 @@ fn navi22_dal_cancelled_mailbox_and_divider_remain_owned() -> TestResult {
     }
     let mut e = engine();
     let l = run(e.start(core::future::ready(Ok(())))).unwrap();
-    let p = l.plan(148_500, 148_500, 300_000).unwrap();
+    let p = l.plan(148_500, 148_500).unwrap();
     let mut sink = Sink::new();
     sink.stall = true;
     {
-        let mut f = core::pin::pin!(e.prepare(p, &mut sink));
+        let mut f = core::pin::pin!(e.prepare(p, dc(), &mut sink));
         if f.as_mut().poll(&mut Context::from_waker(Waker::noop())) != Poll::Pending {
             return TestResult::Fail("divider did not pend");
         }
     }
     let n = e.io.reads;
     if e.state != State::InFlight
-        || run(e.prepare(p, &mut sink)) != Err(Error::Busy)
+        || run(e.prepare(p, dc(), &mut sink)) != Err(Error::Busy)
         || e.io.reads != n
         || e.applied.is_some()
     {

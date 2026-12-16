@@ -537,7 +537,7 @@ fn hdmi_stream_with(
     )
 }
 /// [`select`] with the whole stream, or exactly `want` when DRM asked for a
-/// timing the same checks admit.
+/// timing the same checks admit, on the one state `soc`.
 #[cfg(feature = "kernel-test")]
 pub(crate) fn select_hdmi(
     sink: &Sink,
@@ -548,34 +548,36 @@ pub(crate) fn select_hdmi(
 ) -> Result<(Timing, hdmi::Stream, dml30::Plan), Error> {
     select_hdmi_with(
         sink,
-        soc,
+        &dml30::States::single(*soc),
         vco_khz,
         want,
         limits,
         hdmi::OutputSettings::default(),
     )
 }
+/// The HDMI timing and its plan at the lowest of `states` that carries it.
 pub(crate) fn select_hdmi_with(
     sink: &Sink,
-    soc: &dml30::Soc,
+    states: &dml30::States,
     vco_khz: u32,
     want: Option<Timing>,
     limits: hdmi::Limits,
     settings: hdmi::OutputSettings,
 ) -> Result<(Timing, hdmi::Stream, dml30::Plan), Error> {
+    let soc = states.top();
     if let Some(want) = want {
         if !crate::amdgpu_navi48_boot::edid_timings(&sink.edid).contains(&want) {
             return Err(Error::NoMode);
         }
-        let stream = hdmi_stream_with(sink, &want, soc, limits, settings).ok_or(Error::NoMode)?;
-        let (plan, _) = hdmi_plan(&want, &stream, soc, vco_khz)?;
+        let stream = hdmi_stream_with(sink, &want, &soc, limits, settings).ok_or(Error::NoMode)?;
+        let (plan, _) = hdmi_plan(&want, &stream, states, vco_khz)?;
         return Ok((want, stream, plan));
     }
     for timing in crate::amdgpu_navi48_boot::edid_timings(&sink.edid) {
-        let Some(stream) = hdmi_stream_with(sink, &timing, soc, limits, settings) else {
+        let Some(stream) = hdmi_stream_with(sink, &timing, &soc, limits, settings) else {
             continue;
         };
-        let Ok((plan, _)) = hdmi_plan(&timing, &stream, soc, vco_khz) else {
+        let Ok((plan, _)) = hdmi_plan(&timing, &stream, states, vco_khz) else {
             continue;
         };
         return Ok((timing, stream, plan));
@@ -583,17 +585,19 @@ pub(crate) fn select_hdmi_with(
     Err(Error::NoMode)
 }
 /// HDMI admission on the pipes DML30 mode support chooses (ODM 2:1 where
-/// one pipe's DISPCLK would exceed the ceiling). A split of a non-RGB stream
-/// is refused: the ODM slice's encoding-specific left-edge handling is not
-/// implemented.
+/// one pipe's DISPCLK would exceed the ceiling), at the lowest of `states`
+/// that supports it (`dcn30_internal_validate_bw`). A split of a non-RGB
+/// stream is refused: the ODM slice's encoding-specific left-edge handling
+/// is not implemented.
 pub(crate) fn hdmi_plan(
     timing: &Timing,
     stream: &hdmi::Stream,
-    soc: &dml30::Soc,
+    states: &dml30::States,
     vco_khz: u32,
 ) -> Result<(dml30::Plan, dml30::PlanePlan), Error> {
-    let (plan, plane) =
-        dml30::plan_odm(&config(timing, vco_khz), soc, dml30::Odm::None).map_err(Error::Mode)?;
+    let (_, plan, plane) =
+        dml30::plan_odm_lowest(&config(timing, vco_khz), states, dml30::Odm::None)
+            .map_err(Error::Mode)?;
     if plane.odm != dml30::Odm::None && !stream.format.encoding.is_rgb() {
         return Err(Error::Mode(dml::Error::Unsupported));
     }
@@ -716,7 +720,7 @@ pub(crate) fn dp_format(
 /// mode math accept.
 pub(crate) fn select_dp_on(
     sink: &Sink,
-    soc: &dml30::Soc,
+    states: &dml30::States,
     vco_khz: u32,
     want: Option<Timing>,
     verified: Option<DpLink>,
@@ -724,13 +728,15 @@ pub(crate) fn select_dp_on(
     if sink.dpcd.is_none() {
         return Err(Error::NoSink);
     }
-    let offered = offered_on(sink, soc, vco_khz, verified);
+    let offered = offered_on(sink, &states.top(), vco_khz, verified);
     let timing = match want {
         Some(want) if offered.contains(&want) => want,
         Some(_) => return Err(Error::NoMode),
         None => *offered.first().ok_or(Error::NoMode)?,
     };
-    let plan = dml30::plan(&config(&timing, vco_khz), soc).map_err(Error::Mode)?;
+    let (_, plan) =
+        dml30::plan_stream_lowest(&dml30::Stream::tmds(config(&timing, vco_khz)), states)
+            .map_err(Error::Mode)?;
     Ok((timing, plan))
 }
 /// `dcn3_program_pix_clk`'s DP DTO phase and modulo for `pixel_khz`.
@@ -757,7 +763,10 @@ pub(crate) fn dp_dto_ratio(pixel_khz: u32, reference_khz: u32) -> (u32, u32) {
 /// scanned out, and every EDID timing the same checks admit (EDID order).
 #[derive(Clone, Debug)]
 pub struct Admitted {
+    /// The top bounding-box state, which mode-only validation checks.
     pub soc: dml30::Soc,
+    /// The bounding box the plan's voltage level was searched in.
+    pub states: dml30::States,
     pub refclk_khz: u32,
     /// The DENTIST VCO the plan's DFS steps assume.
     pub vco_khz: u32,
@@ -766,7 +775,9 @@ pub struct Admitted {
 }
 
 /// Every distinct EDID timing the HDMI selector or DP admission can choose,
-/// bounded by board mode math and (for DP) the observed verified link.
+/// bounded by board mode math at the top state `soc` (mode-only validation,
+/// [`dml30::validate_mode`]) on one pipe and (for DP) the observed verified
+/// link.
 pub(crate) fn offered_on(
     sink: &Sink,
     soc: &dml30::Soc,
@@ -784,7 +795,8 @@ pub(crate) fn offered_on(
         if !fits || timing.pixel_clock_khz < 25_000 || out.contains(&timing) {
             continue;
         }
-        if dml30::plan(&config(&timing, vco_khz), soc).is_ok() && out.try_reserve(1).is_ok() {
+        let one_pipe = dml30::validate_mode(&config(&timing, vco_khz), soc) == Ok(dml30::Odm::None);
+        if one_pipe && out.try_reserve(1).is_ok() {
             out.push(timing);
         }
     }
@@ -975,7 +987,7 @@ pub struct PipelineInner {
     /// the primary's in the tree, on the primary's OTG.
     overlay: Option<OverlayPipe>,
     overlay_update: Option<crate::amdgpu_navi22_plane::Update>,
-    live_watermarks: Option<dml30::WatermarkSet>,
+    live_watermarks: Option<dml30::WatermarkSets>,
     live_sync: Option<GlobalSync>,
 }
 impl core::fmt::Debug for Pipeline {
@@ -1551,10 +1563,12 @@ impl PipelineInner {
             .hubbub
             .dchub_refclk_khz(board.crystal_khz)
             .map_err(Error::Hubbub)?;
-        let soc =
+        let states =
             dml30::Soc::from_board(&levels, board.channels, board.channel_width_bytes, refclk)
                 .and_then(|soc| soc.for_gpu(&self.gpu))
+                .and_then(|soc| dml30::States::for_board(soc, &levels))
                 .map_err(Error::Mode)?;
+        let soc = states.top();
         // Detection's link half for DP (retrieve_link_cap, then the
         // destructive verify_link_capability): modes are what it verified.
         let verified = match signal {
@@ -1566,7 +1580,7 @@ impl PipelineInner {
                 let limits = self.hdmi_limits(tables);
                 let (t, stream, _) = select_hdmi_with(
                     sink,
-                    &soc,
+                    &states,
                     levels.vco_khz,
                     self.want,
                     limits,
@@ -1574,16 +1588,18 @@ impl PipelineInner {
                 )?;
                 self.hdmi = Some(stream);
                 // The same admission again, retaining an ODM split's slices.
-                let plan = self.plan_single_odm(&t, &stream, &soc, levels.vco_khz)?;
+                let plan = self.plan_single_odm(&t, &stream, &states, levels.vco_khz)?;
                 (t, stream.avi, plan)
             }
             Signal::DisplayPort => {
-                let (timing, plan) = select_dp_on(sink, &soc, levels.vco_khz, self.want, verified)?;
+                let (timing, plan) =
+                    select_dp_on(sink, &states, levels.vco_khz, self.want, verified)?;
                 (timing, None, plan)
             }
         };
         self.admitted = Some(Admitted {
             soc,
+            states,
             refclk_khz: refclk,
             vco_khz: levels.vco_khz,
             plan,
@@ -1628,13 +1644,12 @@ impl PipelineInner {
             ATOM_S6_ACC_MODE,
         )?;
         let clocks = levels
-            .plan(
-                plan.clocks.dispclk_khz,
-                plan.clocks.dppclk_khz,
-                plan.clocks.dcfclk_khz,
-            )
+            .plan(plan.clocks.dispclk_khz, plan.clocks.dppclk_khz)
             .map_err(Error::Block)?;
-        self.clocks.prepare(clocks).await.map_err(Error::Block)?;
+        self.clocks
+            .prepare(clocks, plan.dc_clocks())
+            .await
+            .map_err(Error::Block)?;
         self.at(Step::Watermarks);
         // SAFETY: no HUBP fetches yet.
         unsafe { self.hubbub.program(&plan.hubbub, refclk) }.map_err(Error::Hubbub)?;
@@ -1750,12 +1765,12 @@ impl PipelineInner {
         &mut self,
         timing: &Timing,
         stream: &hdmi::Stream,
-        soc: &dml30::Soc,
+        states: &dml30::States,
         vco_khz: u32,
     ) -> Result<dml30::Plan, Error> {
         self.slice = None;
         self.odm = None;
-        let (plan, plane) = hdmi_plan(timing, stream, soc, vco_khz)?;
+        let (plan, plane) = hdmi_plan(timing, stream, states, vco_khz)?;
         if plane.odm == dml30::Odm::None {
             return Ok(plan);
         }
@@ -2848,7 +2863,7 @@ impl PipelineInner {
         Some(crate::amdgpu_navi22_plane::Basis {
             timing: output.timing,
             vco_khz: admitted.vco_khz,
-            soc: admitted.soc,
+            states: admitted.states,
             lit: admitted.plan,
             odm: self.odm.is_some() || self.slice.is_some(),
         })
@@ -2895,25 +2910,21 @@ impl PipelineInner {
             .map(|u| u.plan)
             .or_else(|| self.admitted.as_ref().map(|a| a.plan))
     }
-    /// `prepare_bandwidth` for an update: `dcn3_update_clocks` pins UCLK at
-    /// its top level when the new plan loses DRAM clock change support
-    /// (DISPCLK/DPPCLK stay: [`crate::amdgpu_navi22_plane::plan`] admits no
-    /// update that needs more), then the HUBBUB watermarks it raises
-    /// (`hubbub3_program_watermarks(safe_to_lower = false)`).
+    /// `prepare_bandwidth` for an update: `dcn3_update_clocks(safe_to_lower =
+    /// false)` raises DCEFCLK, deep sleep and the UCLK floor the new plan
+    /// needs and pins UCLK at its top level when it loses DRAM clock change
+    /// support (DISPCLK/DPPCLK stay: [`crate::amdgpu_navi22_plane::plan`]
+    /// admits no update that needs more), then the HUBBUB watermarks it
+    /// raises (`hubbub3_program_watermarks(safe_to_lower = false)`).
     pub async fn prepare_plane(
         &mut self,
         u: &crate::amdgpu_navi22_plane::Update,
     ) -> Result<(), Error> {
-        use crate::amdgpu_dml30::DramClockChange::Unsupported;
-        let now = self.plane_plan().ok_or(Error::Invalid)?;
-        if u.plan.dram_clock_change == Unsupported && now.dram_clock_change != Unsupported {
-            let levels = self.clocks.levels().ok_or(Error::Invalid)?;
-            let top = levels.range(Clock::Memory).max_khz();
-            self.clocks
-                .hard_min(Clock::Memory, top)
-                .await
-                .map_err(Error::Block)?;
-        }
+        self.plane_plan().ok_or(Error::Invalid)?;
+        self.clocks
+            .update_clocks(u.plan.dc_clocks(), 1, false)
+            .await
+            .map_err(Error::Block)?;
         let refclk = self.admitted.as_ref().ok_or(Error::Invalid)?.refclk_khz;
         let current = self.live_watermarks.as_mut().ok_or(Error::Invalid)?;
         self.hubbub
@@ -2973,17 +2984,21 @@ impl PipelineInner {
         Ok(())
     }
     /// `optimize_bandwidth` once the update latched: the watermarks lowered
-    /// to its plan (`safe_to_lower`).
-    pub fn optimize_plane(&mut self) -> Result<(), Error> {
+    /// to its plan (`hubbub3_program_watermarks(safe_to_lower = true)`), then
+    /// `dcn3_update_clocks(safe_to_lower = true)` lowers DCEFCLK, deep sleep
+    /// and the UCLK floor, and releases UCLK when the plan gained DRAM
+    /// clock change support.
+    pub async fn optimize_plane(&mut self) -> Result<(), Error> {
         let refclk = self.admitted.as_ref().ok_or(Error::Invalid)?.refclk_khz;
-        let set = match self.plane {
-            Some(u) => u.plan.hubbub,
-            None => self.admitted.as_ref().ok_or(Error::Invalid)?.plan.hubbub,
-        };
+        let plan = self.plane_plan().ok_or(Error::Invalid)?;
         let current = self.live_watermarks.as_mut().ok_or(Error::Invalid)?;
         self.hubbub
-            .program_live(&set, current, refclk, true)
+            .program_live(&plan.hubbub, current, refclk, true)
             .map_err(Error::Hubbub)?;
+        self.clocks
+            .update_clocks(plan.dc_clocks(), 1, true)
+            .await
+            .map_err(Error::Block)?;
         Ok(())
     }
     /// Lease a slave pipe for an overlay on this running stream

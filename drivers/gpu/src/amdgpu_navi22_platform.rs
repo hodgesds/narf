@@ -3607,11 +3607,11 @@ async fn flip_unlocked(
             LatchStep::Latched => {
                 // optimize_bandwidth: what the update lowered follows now.
                 if optimize {
-                    if let Err(e) = boot.optimize_display_plane() {
+                    if let Err(e) = boot.optimize_display_plane().await {
                         use core::fmt::Write;
                         let _ = writeln!(
                             narf_console::Writer,
-                            "amdgpu: navi22 plane watermarks not lowered: {e:?}"
+                            "amdgpu: navi22 plane bandwidth not lowered: {e:?}"
                         );
                     }
                 }

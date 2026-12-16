@@ -851,23 +851,29 @@ pub fn restore_displays() {
 /// `amdgpu_navi22_power_policy`. DML30 answers DRAM clock change support;
 /// `watermarks` is the HUBBUB half (sets A-D programmed from the plan:
 /// `hubbub3_program_watermarks`), which the power-saving path ANDs with its
-/// PMFW `TABLE_WATERMARKS` upload. The UCLK floor is the state the plan was
-/// computed at: the board's top state for one stream, the lowest supporting
-/// UCLK state for a multi-stream context (`dml30::plan_joint_lowest`). As in
-/// `dcn3_update_clocks`, nothing here bounds FCLK, deep sleep or hub power
-/// gating.
+/// PMFW `TABLE_WATERMARKS` upload. The UCLK floor is what
+/// `dcn3_update_clocks` sets for the plan: its state's `dramclk` (the lowest
+/// state `dcn30_internal_validate_bw` accepts, `dml30::plan_joint_lowest`)
+/// while it supports the DRAM clock change, the top UCLK level while it
+/// does not. As in `dcn3_update_clocks`, nothing here bounds FCLK, deep
+/// sleep or hub power gating.
 pub fn display_admission(
     admitted: &crate::amdgpu_navi22_modeset::Admitted,
     streams: u8,
 ) -> DisplayAdmission {
     use crate::amdgpu_dml30::DramClockChange;
+    let supported = admitted.plan.dram_clock_change != DramClockChange::Unsupported;
+    let khz = if supported {
+        admitted.plan.dramclk_khz
+    } else {
+        admitted.states.max_memclk_khz()
+    };
     DisplayAdmission {
         active_streams: streams,
-        dram_clock_change: streams != 0
-            && admitted.plan.dram_clock_change != DramClockChange::Unsupported,
+        dram_clock_change: streams != 0 && supported,
         watermarks: streams != 0,
-        // linux: n/a (memclk_mhz * 16, dcn30_resource.c dcn30_update_bw_bounding_box)
-        min_uclk_mhz: u16::try_from(admitted.soc.dram_speed_mts / 16).unwrap_or(u16::MAX),
+        // khz_to_mhz_ceil, as dcn3_update_clocks sends it.
+        min_uclk_mhz: u16::try_from(khz.div_ceil(1000)).unwrap_or(u16::MAX),
     }
 }
 

@@ -8,8 +8,10 @@
 //! written, in DC's order: `resource_build_scaling_params`
 //! ([`crate::amdgpu_dcn30_scl::build`]) for the lit pipe, then
 //! `dcn30_validate_bandwidth`'s DML30 run with that pipe's viewport, ratios,
-//! taps and recout ([`crate::amdgpu_dml30::plan_stream`]) on the lit
-//! stream's timing and bounding-box state.
+//! taps and recout on the lit stream's timing, at the lowest bounding-box
+//! state that supports it ([`crate::amdgpu_dml30::plan_stream_lowest`]): an
+//! update that needs less memory bandwidth than the lit one may run at a
+//! lower UCLK, one that needs more raises it.
 //!
 //! The lit configuration is itself a request (the owned surface, full
 //! screen, unscaled), so returning to it is the same update. [`plan_two`]
@@ -61,8 +63,9 @@ pub struct Update {
 /// the primary's and the overlay's placements, each with its own scaler and
 /// DML30 plan, planned jointly (`dcn30_validate_bandwidth` runs DML30 on
 /// the whole context: one DISPCLK and DPPCLK step, the summed read
-/// bandwidth, one watermark set, each pipe's DLG/TTU registers). The two
-/// plans share the joint clocks, watermarks and DRAM-clock-change support;
+/// bandwidth, one group of watermark sets A–D, each pipe's DLG/TTU
+/// registers). The two plans share the joint clocks, watermarks and
+/// DRAM-clock-change support;
 /// `overlay_dppclk_khz` is the slave pipe's DPP DTO
 /// (`dml30::PlanePlan::dppclk_khz`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -97,13 +100,12 @@ pub enum Refusal {
 }
 
 /// The lit stream a placement is planned on: its timing, DENTIST VCO,
-/// bounding-box state and own plan, and whether it is split across ODM
-/// pipes.
+/// bounding box and own plan, and whether it is split across ODM pipes.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Basis {
     pub timing: Timing,
     pub vco_khz: u32,
-    pub soc: dml30::Soc,
+    pub states: dml30::States,
     pub lit: dml30::Plan,
     pub odm: bool,
 }
@@ -113,7 +115,7 @@ impl Basis {
         if self.odm {
             return Err(Refusal::Odm);
         }
-        plan(&self.timing, self.vco_khz, &self.soc, &self.lit, request)
+        plan(&self.timing, self.vco_khz, &self.states, &self.lit, request)
     }
     /// [`plan_two`] on this stream: a primary and a slave overlay placed
     /// together. An ODM stream refuses every placement. Planning is pure:
@@ -130,7 +132,7 @@ impl Basis {
         plan_two(
             &self.timing,
             self.vco_khz,
-            &self.soc,
+            &self.states,
             &self.lit,
             primary,
             overlay,
@@ -226,23 +228,24 @@ fn plan_of(joint: &dml30::JointPlan, index: usize) -> Result<dml30::Plan, Refusa
         registers: pipe.registers,
         hubbub: joint.hubbub,
         dram_clock_change: joint.dram_clock_change,
+        dramclk_khz: joint.dramclk_khz,
         urgent_bandwidth_thousandths: joint.urgent_bandwidth_thousandths,
         cursor: pipe.cursor,
     })
 }
 
 /// The scaler data and DML30 plan for `request` on the lit single-pipe
-/// stream of `timing`, whose own plan is `lit` on bounding-box state
-/// `soc`. Nothing is programmed.
+/// stream of `timing`, whose own plan is `lit`, at the lowest of `states`
+/// that supports it. Nothing is programmed.
 pub fn plan(
     timing: &Timing,
     vco_khz: u32,
-    soc: &dml30::Soc,
+    states: &dml30::States,
     lit: &dml30::Plan,
     request: &Request,
 ) -> Result<Update, Refusal> {
     let (scaler, stream) = stream_for(timing, vco_khz, request, 1)?;
-    let plan = dml30::plan_stream(&stream, soc).map_err(Refusal::Mode)?;
+    let (_, plan) = dml30::plan_stream_lowest(&stream, states).map_err(Refusal::Mode)?;
     if plan.clocks.dppclk_khz > lit.clocks.dppclk_khz
         || plan.clocks.dispclk_khz > lit.clocks.dispclk_khz
     {
@@ -263,14 +266,15 @@ pub fn plan(
 pub fn plan_two(
     timing: &Timing,
     vco_khz: u32,
-    soc: &dml30::Soc,
+    states: &dml30::States,
     lit: &dml30::Plan,
     primary: &Request,
     overlay: &Request,
 ) -> Result<TwoPlaneUpdate, Refusal> {
     let (primary_scaler, primary_stream) = stream_for(timing, vco_khz, primary, 1)?;
     let (overlay_scaler, overlay_stream) = stream_for(timing, vco_khz, overlay, 0)?;
-    let joint = dml30::plan_joint(&[primary_stream, overlay_stream], soc).map_err(Refusal::Mode)?;
+    let (_, joint) = dml30::plan_joint_lowest(&[primary_stream, overlay_stream], states)
+        .map_err(Refusal::Mode)?;
     if joint.planes.iter().any(|p| p.odm != dml30::Odm::None) {
         // The lit stream fits on one pipe, so the same timing cannot need
         // ODM — but a joint plan that split a plane would only program its

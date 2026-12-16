@@ -13555,13 +13555,31 @@ cancellation and reject replay after incomplete or failed transitions.
 query establishes the SMU's presence; header/interface mismatches are recorded
 and rejected level queries produce empty ranges, as in `dcn3_init_clocks`.
 An unusable range is refused by the subsequent clock plan.
-`Levels::plan` rounds DISP/DPP requests to DENTIST frequencies within board
-limits; `ceiling` supplies their highest representable rates. `prepare(plan)`
-requires every stream idle and follows `dcn3_update_clocks`: display-count
-notification, DCF floor, deep-sleep hint, UCLK pinned at its upper board state,
-then PIX/DISP floors and DISP/DPP divider completion. DCN30's bounding box uses
-DCFCLK as its fabric clock; separate SOC/FCLK floors and the unused DF C-state
-message are not sent. Refused display-count/deep-sleep notifications are logged
+`Levels::plan(display_khz, pixel_khz)` rounds DISP/DPP requests to DENTIST
+frequencies within board limits; `ceiling` supplies their highest
+representable rates. `prepare(plan, DcClocks { dcfclk_khz,
+dcfclk_deep_sleep_khz, dramclk_khz, p_state_change_support })` (the context
+clocks `dcn20_calculate_dlg_params` fills from the DML30 plan:
+`dml30::Plan::dc_clocks`) requires every stream idle and runs
+`dcn3_update_clocks` twice, `safe_to_lower` false then true (nothing fetches
+between), then PIX/DISP floors and DISP/DPP divider completion. Each pass:
+the display count (sent when `(count == 0) == safe_to_lower`), the DCEFCLK
+hard minimum and `SetMinDeepSleepDcefclk` (ceil MHz), each raised at once and
+lowered only when safe (`should_set_clock`); then p-state support
+(`should_update_pstate_support`: lost before an update, regained only after;
+losing it pins UCLK at the top DAL level) and the UCLK hard minimum at the
+context's `dramclk` while p-state switching is supported (re-sent when
+support returns). `clks` caches what was sent from `dcn3_init_clocks`'
+zeroed state with p-state support set. The context's p-state support reaches
+PMFW only under the memory DPM grant (`memory_dpm(granted) -> Result<u32
+MHz>`: re-applies the running context, withdrawing as `safe_to_lower` false,
+granting as true, and returns the UCLK floor in force; `grant_memory_dpm`
+carries a grant into a new owner before its modeset); without it UCLK stays at
+the top level, as before memory DPM was opted into. `update_clocks(clocks,
+streams, safe_to_lower)` is the runtime pass for a plane update
+(`prepare_bandwidth` / `optimize_bandwidth`); DISPCLK and DPPCLK stay
+modeset-only. DCN30's bounding box uses DCFCLK as its fabric clock; separate
+SOC/FCLK floors and the unused DF C-state message are not sent. Refused display-count/deep-sleep notifications are logged
 without aborting the modeset, as with Linux's void notification wrappers;
 transport errors and rejected, inadequate or out-of-range required floors
 still fail before DENTIST programming. Rejection diagnostics retain the
@@ -13735,7 +13753,7 @@ DISPCLK and one DPPCLK DFS step (each plane its 1/255 DPPCLK share), the summed
 read bandwidth, deep-sleep DCFCLK over all planes, extra latency per active
 DPP, one VStartup search (each plane capped at its own MaxVStartupLines), the
 multi-plane DRAM clock change margin (SynchronizedVBlank false: no OTG sync)
-and stutter critical plane, one watermark set, DSC delay (`dscceComputeDelay`)
+and stutter critical plane, the watermark sets, DSC delay (`dscceComputeDelay`)
 and ODM after-scaler allowance — and `display_rq_dlg_calc_30.c` per pipe (an
 ODM slice's viewport, swath and blank end). `Stream { config, dsc:
 Option<Dsc { slices, bits_per_pixel_x16 }>, phy_khz, odm, scale:
@@ -13754,21 +13772,40 @@ and cursor bandwidth times VRatio, deep-sleep DCFCLK, the scaler's DPP delay
 (`scl_enable`), `CalculatePrefetchSourceLines`, the urgent burst factors,
 the p-state margin's line-buffer and DET hiding, and the DLG/TTU's
 `hscale_pixel_rate`, recout-paced delivery, PTE row per destination line and
-cursor pacing. A recout outside the active area is `Invalid`; `JointPlan { prefetch_mode, clocks, watermarks, hubbub,
-dram_clock_change, urgent_bandwidth_thousandths, planes: Vec<PlanePlan { odm,
-geometry, prefetch, dppclk_khz, dsc_delay, pipes: [Option<PipePlan {
-viewport_x, viewport_width, registers, cursor }>; 2] }> }`. The prefetch-mode
-policy is `dcn30_internal_validate_bw`'s: mode 0, then mode 1 when mode 0 fails
-or leaves the DRAM clock change unsupported; never mode 2. Without p-state
-support the set A p-state watermark is 0 (`dcn30_fpu_calculate_wm_and_dlg`).
-A top DCFCLK below `dcn3_0_soc.min_dcfclk` (500 MHz) is refused.
+cursor pacing. A recout outside the active area is `Invalid`; `JointPlan { prefetch_mode, clocks, watermarks, hubbub:
+WatermarkSets { a, b, c, d }, dram_clock_change, dramclk_khz,
+urgent_bandwidth_thousandths, planes: Vec<PlanePlan { odm, geometry, prefetch,
+dppclk_khz, dsc_delay, pipes: [Option<PipePlan { viewport_x, viewport_width,
+registers, cursor }>; 2] }> }`; `dc_clocks()` gives the clock owner's
+`DcClocks`. `plan_joint` plans at the one state `soc`;
+`plan_joint_lowest(&[Stream], &States) -> Result<(usize, JointPlan), Error>`
+is `dcn30_internal_validate_bw` with `DC_VALIDATE_MODE_AND_PROGRAMMING`
+(`dml_get_voltage_level`): the lowest state prefetch mode 0 supports, kept
+when it also supports the DRAM clock change, else the lowest state prefetch
+mode 1 supports; never mode 2 (MPC combine is off, so
+`dcn20_validate_apply_pipe_split_flags` changes nothing). Mode support runs at
+the state's DCFCLK; the plan (`dcn30_fpu_calculate_wm_and_dlg`) at that
+DCFCLK raised to `min_dcfclk` (500 MHz), which is also its `clocks.dcfclk_khz`,
+with the state's return bandwidth, fabric and DRAM clocks. Set B uses set A's
+latencies (WM_B is not valid on DCN30); set C the dummy p-state latency of
+`dummy_pstate_table` {1600: 38, 8000: 9, 10000: 8, 16000: 5 µs} for the
+state's DRAM speed plus 160 MT/s (the top UCLK's without p-state support;
+firmware-based vblank stretch is not implemented); set A the 404 µs latency,
+or without p-state support set C's values with no p-state watermark; D is A.
+The plan's DLG/TTU follow set A's calculation, or C's without p-state
+support. `dramclk_khz` is the state's `DRAMSpeed * 1000 / 16`. A board top
+DCFCLK below `min_dcfclk` is refused.
 `plan(&Config, &Soc) -> Result<Plan, Error>` is the one-stream, one-pipe form
 (`Plan { prefetch_mode, geometry, clocks, watermarks, prefetch, registers:
-amdgpu_dml_regs::Registers, hubbub: WatermarkSet, dram_clock_change,
-urgent_bandwidth_thousandths, cursor }`; a stream needing ODM is
-`Unsupported` there). `plan_odm(&Config, &Soc, Odm) -> Result<(Plan,
-PlanePlan), Error>` is the one-stream form on at least `Odm`'s pipes: the
-first pipe's `Plan` and the plane with every slice. `dcn3_0_ip` / `dcn3_0_soc` constants (184 KiB DET per
+amdgpu_dml_regs::Registers, hubbub: WatermarkSets, dram_clock_change,
+dramclk_khz, urgent_bandwidth_thousandths, cursor }`, `dc_clocks()`; a stream
+needing ODM is `Unsupported` there); `plan_stream_lowest(&Stream, &States) ->
+Result<(usize, Plan), Error>` its state search. `plan_odm_lowest(&Config,
+&States, Odm) -> Result<(usize, Plan, PlanePlan), Error>` is the one-stream
+form on at least `Odm`'s pipes: the first pipe's `Plan` and the plane with
+every slice. `validate_mode(&Config, &Soc) -> Result<Odm, Error>` is
+mode-only validation (`dm_validate_stream_and_context`: the top state,
+`validate_max_state`, prefetch mode 1) and answers the ODM it needs. `dcn3_0_ip` / `dcn3_0_soc` constants (184 KiB DET per
 pipe, 84 PTE requests, 191-cycle ping, 404 us p-state, 15.5/20 us self refresh,
 fabric-adjusted urgent latency) in `amdgpu_dml::Fx` fixed point. Register
 fields are Linux's `(unsigned int)` truncations and are refused (not wrapped)
@@ -13803,12 +13840,17 @@ It defaults `Soc::dcn_revision` to 0. `Soc::for_gpu(gpu)` selects revision
 0/2/3 from an exact discrete RDNA2 profile before admission; other values
 are rejected. This selects resource limits and the corresponding latency
 and DPTE parameters for DCN 3.0, 3.0.2 or 3.0.3.
-`Soc::states(memory_mhz) -> Vec<Soc>` lists one state per lower UCLK level
-ascending, then the top one (deviation: every state keeps the top DCFCLK,
-where Linux pairs each UCLK with `dcn_bw_get_optimal_dcfclk_fclk_for_uclk`'s);
-`plan_joint_lowest(&[Stream], &[Soc]) -> Result<(usize, JointPlan), Error>`
-is `dcn30_internal_validate_bw`'s voltage-level search: the lowest supporting
-state and its plan.
+`States::bounding_box(board, dcfclk_mhz, memclk_mhz)` is
+`dcn30_update_bw_bounding_box` over the DAL DPM table: the DCFCLK STA targets
+{694, 875, 1000, 1200} (the top DCFCLK appended above them, or capping the
+first target above it and dropping the rest), each paired with the first
+UCLK whose optimal DCFCLK (`dcn30_fpu_get_optimal_dcfclk_fclk_for_uclk`: 40%
+of its DRAM bandwidth over 60% of the 64-byte return bus, at least DPM0's
+DCFCLK) exceeds it, merged with each UCLK at its optimal DCFCLK while that
+fits the top DCFCLK; each state's fabric clock is its DCFCLK, DISP/DPP/PHY
+the board's. `States::for_board(soc, levels)` builds it for DCN 3.0 and keeps
+the one top state for 3.0.2/3.0.3 (their VBIOS bounding box is not
+modelled); `single`, `state(i)`, `top()`, `len()`, `max_memclk_khz()`.
 `amdgpu_dcn_inventory::vram_channels(vbios)` reads `vram_info` v2.5 module 0
 (`channel_num`, `(1 << channel_width) / 8` bytes) as `get_vram_info_v25` does;
 other revisions are refused.
@@ -13816,13 +13858,14 @@ other revisions are refused.
 `unsafe amdgpu_dcn30_hubbub::Hubbub::new(gpu, pci_cap)` owns the DCN3.0
 arbiter. `dchub_refclk_khz(dccg_ref)` mirrors `hubbub2_get_dchub_ref_freq`
 but refuses a disabled global timer or a reference outside 40–60 MHz.
-`program_live(&WatermarkSet, &mut current, refclk, safe_to_lower)` is the
-live `hubbub3_program_watermarks` around a plane update: each watermark is
-written only when lowering is safe or it rises, `current` follows what was
-written, and it returns whether a lower value is pending.
-`unsafe program(&WatermarkSet, refclk)` (no HUBP fetching) writes sets A–D
-identically (data/VM-row urgency, trip to memory, SR enter/exit, DRAM clock
-change, FRAC_URG_BW nom/flip), `ARB_SAT_LEVEL = 60 * refclk_mhz`,
+`program_live(&WatermarkSets, &mut current, refclk, safe_to_lower)` is the
+live `hubbub3_program_watermarks` around a plane update: each set's each
+watermark is written only when lowering is safe or it rises, `current`
+follows what was written, and it returns whether a lower value is pending.
+`unsafe program(&WatermarkSets, refclk)` (no HUBP fetching) writes sets A–D
+each with its own values (data/VM-row urgency, trip to memory, SR
+enter/exit, DRAM clock change, FRAC_URG_BW nom/flip; PMFW picks the set by
+its `TABLE_WATERMARKS` ranges, C for a dummy p-state), `ARB_SAT_LEVEL = 60 * refclk_mhz`,
 `MIN_REQ_OUTSTAND = 0x1ff`, forces self refresh off, and reads every write
 back; values wider than their DCN3.0 field are refused rather than masked.
 
@@ -13835,12 +13878,14 @@ identical synchronizable HDMI timing (`resource_find_used_clk_src_for_sharing`,
 `resource_are_streams_timing_synchronizable`; refcounted, freed by its last
 sharer) or the DP DTO, the ODM secondary pipe from the top of the pool
 (`dcn30_find_split_pipe`) and DSC n for pipe n; `release_stream(&Lease)`.
-`admit(requests, extras, states, vco) -> (Vec<StreamPlan>, JointPlan, Soc)`
+`admit(requests, extras, &States, vco) -> (Vec<StreamPlan>, JointPlan, usize)`
 chooses each `Request { link, connector, sink, want, mst }` stream (HDMI by
 `select_hdmi`, DP SST within its verified link by `dp_link::decide_link_settings`
 / `bandwidth_kbps`, with DSC (`amdgpu_dcn30_dsc::select`) when the
 uncompressed stream does not fit and the sink has DSC and FEC, MST slots
-within one link) and plans them jointly at the lowest supporting state.
+within one link) and plans them jointly at the lowest supporting state
+(`plan_joint_lowest`, whose index it returns); the group's clock owner gets
+no memory DPM grant (UCLK stays at the top level).
 `unsafe Group::new(gpu, cap, &[Request])`, `unsafe enable(power, pool,
 tables, board, links, aux: impl Links, draw(k, y, row)) -> Vec<Output>` and
 `disable(tables, aux)` light the context as `dc_commit_state`:
@@ -14095,9 +14140,11 @@ releases it.
 
 Pipeline hooks: `request(Option<Timing>)` makes `enable` light exactly that
 timing (`select_wanted`: it must be in `offered`, else `NoMode` before any
-write); `admitted()` is the retained `Admitted { soc, refclk_khz, plan,
-offered }` (`offered(sink, soc, vco)`: every distinct EDID timing inside the
-TMDS ceiling that DML30 admits); `scanout_address()`/`scanout_mapping()`;
+write); `admitted()` is the retained `Admitted { soc, states, refclk_khz,
+vco_khz, plan, offered }` (`soc` the top state; `plan` at the lowest state
+of `states` that supports it; `offered(sink, soc, vco)`: every distinct EDID
+timing inside the TMDS ceiling that `dml30::validate_mode` admits on one
+pipe); `scanout_address()`/`scanout_mapping()`;
 `unsafe release_scanout()` returns the activation surface after a successful
 `disable`.
 
@@ -14167,10 +14214,11 @@ it. A frame whose placement (`amdgpu_navi22_plane::Request { pitch, width,
 height, src, dst }`: `frame_copy::direct_request`, or for a copy
 `frame_copy::copied_request`, its SRC unscaled at the owned back surface's
 origin) differs from what the pipe shows (`ColdBoot::display_plane_request`)
-is a DC full update: `amdgpu_navi22_plane::plan(timing, vco, soc, lit,
+is a DC full update: `amdgpu_navi22_plane::plan(timing, vco, states, lit,
 &request) -> Result<Update { request, scaler, plan }, Refusal>` (also
-`Basis::plan`) runs `amdgpu_dcn30_scl::build` and `dml30::plan_stream` on
-the lit stream; `Refusal::{Invalid, Geometry, Mode, Clock, Odm}`
+`Basis { timing, vco_khz, states, lit, odm }::plan`) runs
+`amdgpu_dcn30_scl::build` and `dml30::plan_stream_lowest` on the lit stream
+(the update's own voltage level); `Refusal::{Invalid, Geometry, Mode, Clock, Odm}`
 (LINUX-GAP: an update needing more DPPCLK/DISPCLK than the lit stream, or a
 stream on two ODM pipes, is refused where DC would raise the clocks or
 place a viewport per slice). The lit owned surface is itself the
@@ -14178,15 +14226,16 @@ full-screen request (`Request::full_screen`), whose plan is the modeset's.
 `ColdBoot::arm_display_plane(kind, external, &update)` →
 `Scanout::arm_plane(kind, external, &mut Pipeline, &update)` is
 `commit_planes_for_stream`: the HDP flush, `Pipeline::prepare_plane`
-(`prepare_bandwidth`: `Hubbub::program_live(.., safe_to_lower = false)`),
+(`prepare_bandwidth`: `ClockManager::update_clocks(.., safe_to_lower =
+false)`, then `Hubbub::program_live(.., safe_to_lower = false)`),
 then under `Flip::pipe_control_lock` `Pipeline::program_plane`
 (`dcn20_program_pipe`: `Otg::update_global_sync` when the plan moved
 VSTARTUP/VUPDATE/VREADY, `Hubp::setup`, the cursor TTU,
 `Dpp::set_scaler`, `Mpc::set_bg_color(black)`, `Hubp::set_viewport`,
 `Hubp::set_pitch`) and `Flip::program_locked(address)`, the lock always
 released (a failure inside it fails the owner). Once the flip latches the
-presenter calls `ColdBoot::optimize_display_plane` (`optimize_bandwidth`:
-the lowered watermarks). A frame the lit pipe cannot fetch in place
+presenter awaits `ColdBoot::optimize_display_plane` (`optimize_bandwidth`:
+the lowered watermarks, then `update_clocks(.., safe_to_lower = true)`). A frame the lit pipe cannot fetch in place
 (`Direct::Refused`) takes the copy path; a placement refused there too is
 dropped with its event completed (logged once per refusal). Lastclose
 (`return_display_to_owned`, also when only a placed copy is shown:
@@ -14260,7 +14309,9 @@ attempt waits for the next request, `attempted_group`).
 apply to any CRTC. `display_admission(admitted, streams)` (`DisplayAdmission`:
 DML30 DRAM clock change; `watermarks` the HUBBUB half — sets A-D programmed
 from the plan — which power saving ANDs with its PMFW table upload;
-`min_uclk_mhz` the plan's UCLK state). `amdgpu_native_kms`
+`min_uclk_mhz` the UCLK hard minimum `dcn3_update_clocks` sets for the plan:
+ceil MHz of its `dramclk_khz` with DRAM clock change support, the top DAL
+level without). `amdgpu_native_kms`
 dispatches the DRM bridges to Navi22 once it published, else Navi48.
 `amdgpu_navi22_platform::{modeset_displays(draw), spawn_display_monitor(),
 flip_display(), set_display_cursor(), set_hw_cursor(), present_frame(),
