@@ -6175,10 +6175,10 @@ impl SysKobjDir {
     /// for a child the marker that stats as a directory.
     fn node_file(&self, node: &SysNode) -> Arc<dyn FileOps> {
         match node {
-            SysNode::Attr(name, _) => Arc::new(SysAttrFile::new(self.kobj.clone(), *name)),
+            SysNode::Attr(name, _) => Arc::new(SysAttrFile::new(self.kobj.clone(), name)),
             SysNode::BinAttr(name, _) => Arc::new(SysBinAttrFile {
                 kobj: self.kobj.clone(),
-                attr_name: *name,
+                attr_name: name,
             }),
             // Symlinks (subsystem/device/driver, …): readlink reads the target.
             SysNode::Link(link) => Arc::new(SysSymlinkFile {
