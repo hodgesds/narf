@@ -5540,7 +5540,10 @@ impl SocketFile {
                 // no POLLIN dbus never entered its read/disconnect path and
                 // looped forever, wedging the whole session bus (Plasma stall).
                 let rx_closed = rx.is_closed();
-                if rx.has_data() || rx_closed {
+                // `tcp_poll` / `unix_poll`: readable once the buffered
+                // bytes reach SO_RCVLOWAT; a shut receive side (EOF) is
+                // readable at any count so the reader sees the close.
+                if rx.len() >= self.rcvlowat() || rx_closed {
                     bits |= narf_filesystem::POLL_IN;
                     if self.domain == AF_UNIX || self.kind == SOCK_STREAM {
                         bits |= narf_filesystem::POLL_RDNORM;
@@ -5603,7 +5606,12 @@ impl SocketFile {
                 // capacity, and POLL_IN follows buffered RX data or closure.
                 let poll = narf_net::tcp_stack::poll_state(*tcb_id);
                 let mut bits = 0;
-                if poll.readable {
+                // `tcp_poll`: EPOLLIN once `rcv_nxt - copied_seq` reaches
+                // SO_RCVLOWAT, or at once on receive shutdown / close /
+                // error (the reader must observe EOF and the error).
+                if poll.readable
+                    && (poll.rcv_bytes >= self.rcvlowat() || poll.rdhup || poll.hup || poll.err)
+                {
                     bits |= narf_filesystem::POLL_IN | narf_filesystem::POLL_RDNORM;
                 }
                 if poll.writable {
@@ -5913,6 +5921,10 @@ impl SocketFile {
             SocketState::UnixConnected { rx, .. }
             | SocketState::InetConnected { rx, .. }
             | SocketState::Inet6Connected { rx, .. } => rx.len(),
+            // Kernel-TCP-over-NIC: the TCB's in-order buffered bytes.
+            SocketState::InetWired { tcb_id, .. } | SocketState::Inet6Wired { tcb_id, .. } => {
+                narf_net::tcp_stack::poll_state(*tcb_id).rcv_bytes
+            }
             SocketState::NetlinkRoute { replies }
             | SocketState::NetlinkGeneric { replies }
             | SocketState::NetlinkSockDiag { replies }
@@ -5939,6 +5951,30 @@ impl SocketFile {
             }
             _ => 0,
         }
+    }
+
+    /// Whether a blocking stream receive of `buf_len` bytes must keep
+    /// waiting for `SO_RCVLOWAT`: some bytes are buffered but fewer than
+    /// `min(sk_rcvlowat, buf_len)` (Linux `sock_rcvlowat(sk, waitall,
+    /// len)` is the `tcp_recvmsg` target), and the stream is not at EOF
+    /// or in error, either of which ends the wait at any count. An empty
+    /// queue is the ordinary WouldBlock wait, not this one; datagram
+    /// sockets never wait for the mark (`datagram_poll`).
+    pub(crate) fn stream_rcv_below_lowat(&self, buf_len: usize) -> bool {
+        if self.kind != SOCK_STREAM {
+            return false;
+        }
+        let target = self.rcvlowat().min(buf_len);
+        if target <= 1 {
+            return false;
+        }
+        let queued = self.inq_bytes();
+        if queued == 0 || queued >= target {
+            return false;
+        }
+        let bits = self.poll_readiness();
+        bits & (narf_filesystem::POLL_HUP | crate::epoll::EPOLLRDHUP | narf_filesystem::POLL_ERR)
+            == 0
     }
 
     /// Per-op dispatcher. The SocketOp enum carries the operation
@@ -15918,6 +15954,60 @@ kernel_test_in!(
     "userspace/socket",
     smoke_stream_wrnorm_only_interest_is_ready
 );
+
+/// #4093: `SO_RCVLOWAT` gates stream readiness (`tcp_poll`): below the
+/// mark there is no POLL_IN and a blocking receive keeps waiting; at the
+/// mark POLL_IN reports; EOF is readable at any count. A receive buffer
+/// smaller than the mark lowers the target to the buffer length
+/// (`sock_rcvlowat`).
+fn smoke_rcvlowat_gates_stream_readiness() -> TestResult {
+    let (sock, peer) = SocketFile::unix_stream_pair();
+    sock.options.lock().ext.rcvlowat = 4;
+    if peer.do_send(b"ab", 0, None) != Ok(2) {
+        return TestResult::Fail("setup: peer send failed");
+    }
+    if sock.poll_readiness() & narf_filesystem::POLL_IN != 0 {
+        return TestResult::Fail("POLL_IN below SO_RCVLOWAT");
+    }
+    if !sock.stream_rcv_below_lowat(16) {
+        return TestResult::Fail("blocking recv would not wait below SO_RCVLOWAT");
+    }
+    if sock.stream_rcv_below_lowat(2) {
+        return TestResult::Fail("low-water target not capped by receive length");
+    }
+    if peer.do_send(b"cd", 0, None) != Ok(2) {
+        return TestResult::Fail("setup: second peer send failed");
+    }
+    if sock.poll_readiness() & narf_filesystem::POLL_IN == 0 {
+        return TestResult::Fail("no POLL_IN at SO_RCVLOWAT");
+    }
+    if sock.stream_rcv_below_lowat(16) {
+        return TestResult::Fail("blocking recv still waits at SO_RCVLOWAT");
+    }
+    // Drain, refill below the mark, then EOF: readable despite the mark.
+    let mut buf = [0u8; 4];
+    if !matches!(
+        sock.dispatch_op(SocketOp::Recv {
+            buf: &mut buf,
+            flags: 0,
+        }),
+        SocketOpResult::Received { n: 4, .. }
+    ) {
+        return TestResult::Fail("setup: drain recv failed");
+    }
+    if peer.do_send(b"e", 0, None) != Ok(1) {
+        return TestResult::Fail("setup: third peer send failed");
+    }
+    let _ = peer.dispatch_op(SocketOp::Shutdown { how: SHUT_WR });
+    if sock.poll_readiness() & narf_filesystem::POLL_IN == 0 {
+        return TestResult::Fail("EOF below SO_RCVLOWAT not readable");
+    }
+    if sock.stream_rcv_below_lowat(16) {
+        return TestResult::Fail("blocking recv waits past EOF below SO_RCVLOWAT");
+    }
+    TestResult::Pass
+}
+kernel_test_in!("userspace/socket", smoke_rcvlowat_gates_stream_readiness);
 
 /// An unconnected or stopped stream socket is in TCP_CLOSE, which
 /// `tcp_poll`/`unix_poll` report as HUP|OUT — never never-ready, or an

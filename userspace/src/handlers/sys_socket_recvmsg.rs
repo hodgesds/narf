@@ -99,6 +99,19 @@ pub(crate) fn sys_socket_recvmsg(ctx: &mut dyn TrapContext) {
     let mut resumed = resumed;
     let mut waited = false;
     let result = loop {
+        // SO_RCVLOWAT, as in `recv`: wait for the mark on a blocking
+        // stream receive that already has some bytes buffered.
+        if !nonblock && sock.stream_rcv_below_lowat(total_cap) {
+            match handler_sys_socket_recv::lowat_wait(ctx, &sock, wake_interest, resumed) {
+                handler_sys_socket_recv::LowatWait::Again(deadline) => {
+                    resumed = deadline;
+                    waited = true;
+                    continue;
+                }
+                handler_sys_socket_recv::LowatWait::Proceed => {}
+                handler_sys_socket_recv::LowatWait::Done => return,
+            }
+        }
         // kTLS needs the control-buffer room before it reads a record.
         sock.ktls_recv_control(field(32), field(40));
         let result = sock.dispatch_op(crate::socket::SocketOp::Recv {

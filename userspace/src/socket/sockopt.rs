@@ -778,6 +778,12 @@ impl SocketFile {
         self.options.lock().ext.rcvtimeo
     }
 
+    /// `sk_rcvlowat`: the receive low-water mark `SO_RCVLOWAT` set
+    /// (Linux `sock_rcvlowat` without MSG_WAITALL). Always >= 1.
+    pub fn rcvlowat(&self) -> usize {
+        self.options.lock().ext.rcvlowat.max(1) as usize
+    }
+
     /// The current `SO_SNDTIMEO` in jiffies (`None` = forever).
     pub fn sndtimeo(&self) -> Option<u64> {
         self.options.lock().ext.sndtimeo

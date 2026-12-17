@@ -2717,6 +2717,10 @@ pub fn poll_rdhup(id: u32) -> bool {
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct PollState {
     pub readable: bool,
+    /// In-order bytes buffered for the reader (`rcv_nxt - copied_seq`):
+    /// `tcp_poll` compares it against `SO_RCVLOWAT`, and `SIOCINQ`
+    /// reports it.
+    pub rcv_bytes: usize,
     pub writable: bool,
     pub err: bool,
     pub hup: bool,
@@ -2743,6 +2747,7 @@ fn poll_state_tcp(id: u32) -> PollState {
             let t = arc.lock();
             PollState {
                 readable: t.user_can_read(),
+                rcv_bytes: t.recv_buf.in_order_len(),
                 writable: t.user_can_write(),
                 err: t.sk_err != 0,
                 hup: t.state == TcpState::Closed,
@@ -2756,6 +2761,7 @@ fn poll_state_tcp(id: u32) -> PollState {
         }
         None => PollState {
             readable: true,
+            rcv_bytes: 0,
             writable: true,
             err: TOMBSTONES
                 .lock()
