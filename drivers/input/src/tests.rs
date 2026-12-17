@@ -4931,7 +4931,7 @@ mod i2c_hid_bind_smokes {
         __reset_global_ring_for_test();
         let mut lx: Option<i32> = None;
         let mut ly: Option<i32> = None;
-        let mut lb = false;
+        let mut lb = 0u8;
 
         // First touch: no last position → dx/dy=0, suppressed.
         push_ptp_pointer(&one_contact(100, 200, true), &mut lx, &mut ly, &mut lb);
@@ -4964,7 +4964,7 @@ mod i2c_hid_bind_smokes {
         __reset_global_ring_for_test();
         let mut lx: Option<i32> = None;
         let mut ly: Option<i32> = None;
-        let mut lb = false;
+        let mut lb = 0u8;
 
         let mut r = one_contact(50, 50, true);
         // First sample primes the deltas; suppressed (no motion).
@@ -4999,7 +4999,7 @@ mod i2c_hid_bind_smokes {
         __reset_global_ring_for_test();
         let mut lx: Option<i32> = None;
         let mut ly: Option<i32> = None;
-        let mut lb = false;
+        let mut lb = 0u8;
 
         push_ptp_pointer(&one_contact(10, 20, true), &mut lx, &mut ly, &mut lb);
         push_ptp_pointer(&one_contact(15, 25, true), &mut lx, &mut ly, &mut lb);
