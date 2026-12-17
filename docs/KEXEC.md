@@ -87,10 +87,26 @@ including the terminating NUL).
 - **x86_64 only.** aarch64 kexec (Image header + DTB) is a later
   slice; aarch64 already has a DTB handoff.
 
+## AP bringup after kexec
+
+Linux parks the APs and purgatory runs on one CPU, which need not
+be MADT entry 0 or the lowest APIC ID. Logical CPU ids are
+assigned from the running boot CPU, not from firmware order: the
+MADT map (`acpi::logical_apic_order`) puts the boot CPU's APIC ID
+at logical 0 and every other enabled processor — MADT entry 0
+included — at dense logical ids in ascending APIC-ID order, so
+`start_aps` brings the firmware boot CPU up as an ordinary AP
+instead of leaving it offline (#4158 slice 1, pinned by the
+`acpi/madt` smoke). Duplicate APIC IDs in the MADT collapse to
+one logical CPU. What is *not* yet verified is the end-to-end
+result: that is the guest-kexec harness run (slice 6) at
+`--cpus 4`, then real hardware.
+
 ## Remainder (#4008)
 
-AP bringup verification, device-state tolerance after Linux
-quiesce (GPU/wifi/NVMe reset-first, IOMMU state), Secure Boot
-signing, QEMU guest-kexec then real-hardware validation, and the
-curl installer script. Reverse kexec (NARF → Linux) and kdump are
-separate issues when those land.
+Device-state tolerance after Linux quiesce (GPU/wifi/NVMe
+reset-first, IOMMU state; #4158 slice 2), Secure Boot signing
+(slice 5), QEMU guest-kexec then real-hardware validation
+(slice 6), and the curl installer script (slice 7). Reverse
+kexec (NARF → Linux) and kdump are separate issues when those
+land.
