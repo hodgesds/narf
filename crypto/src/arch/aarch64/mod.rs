@@ -11,6 +11,8 @@
 //! - [`aes_ce`]: AES rounds on `AESE`/`AESD`, whole-block ECB, CBC, CTR,
 //!   XCTR, XTS and CBC-MAC loops.
 //! - [`ghash_ce`]: GHASH and POLYVAL on `PMULL`.
+//! - [`ghash_neon`]: the GF(2¹²⁸) multiply on the 8-bit `PMULL` of
+//!   baseline AdvSIMD, for GHASH and POLYVAL on cores without FEAT_PMULL.
 //! - [`neonbs`]: bit-sliced AES on plain NEON (Käsper–Schwabe) for
 //!   cores without FEAT_AES (Cortex-A72 in the Raspberry Pi 4).
 //! - [`aes_neon`]: AES on plain NEON with the S-box in vector registers
@@ -66,6 +68,7 @@ pub(crate) mod aes_ce;
 pub(crate) mod aes_neon;
 pub(crate) mod chacha_neon;
 pub(crate) mod ghash_ce;
+pub(crate) mod ghash_neon;
 pub(crate) mod modes;
 pub(crate) mod neonbs;
 pub(crate) mod nh_neon;
@@ -344,23 +347,34 @@ pub(crate) fn aes_ccm13_open(
     modes::ccm_open(&e, &ccm13_iv(nonce), aad, body, tag).ok()
 }
 
-/// An AES-GCM key for `crate::gcm`: the Crypto Extensions with `PMULL`.
-pub(crate) struct GcmCe(modes::Gcm<aes_ce::AesCe>);
+/// An AES-GCM key for `crate::gcm`: AES on the Crypto Extensions, else
+/// bit-sliced NEON ([`Engine::new`]); GHASH on `PMULL`, else on the
+/// 8-bit multiplier ([`ghash_ce::Gf::lib`]). Linux 7.3 on a core without
+/// the extensions likewise runs `gcm_base(ctr-aes-neonbs,ghash-lib)`
+/// with the library GHASH on `pmull_ghash_update_p8`.
+pub(crate) struct GcmKey(modes::Gcm<Engine>);
 
-impl core::fmt::Debug for GcmCe {
+impl core::fmt::Debug for GcmKey {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
-        f.debug_struct("GcmCe").finish_non_exhaustive()
+        f.debug_struct("GcmKey").finish_non_exhaustive()
     }
 }
 
-impl GcmCe {
-    /// `None` without FEAT_AES + FEAT_PMULL or for a key `crate::gcm`
-    /// does not take.
+impl GcmKey {
+    /// `None` with the NEON paths hidden (`simd::force_portable`) or for
+    /// a key `crate::gcm` does not take.
     pub(crate) fn new(key: &[u8]) -> Option<Self> {
-        if !cpu::lib_has(cpu::AES | cpu::PMULL) || !matches!(key.len(), 16 | 32) {
+        if !matches!(key.len(), 16 | 32) {
             return None;
         }
-        Some(Self(modes::Gcm::new(aes_ce::AesCe::new(key, false)?)))
+        let gf = ghash_ce::Gf::lib()?;
+        Some(Self(modes::Gcm::with_gf(Engine::new(key, false)?, gf)))
+    }
+
+    /// The multiplier GHASH runs on (tests).
+    #[cfg(feature = "kernel")]
+    pub(crate) fn gf(&self) -> ghash_ce::Gf {
+        self.0.gf()
     }
 
     /// SP 800-38D length bounds, as `crate::gcm` applies them.

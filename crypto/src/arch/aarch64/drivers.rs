@@ -5,7 +5,8 @@
 // arch/arm64/crypto/aes-neonbs-glue.c, arch/arm64/crypto/ghash-ce-glue.c,
 // arch/arm64/crypto/aes-ce-ccm-glue.c, crypto/chacha.c, crypto/adiantum.c,
 // crypto/rfc4106 (crypto/gcm.c), crypto/ccm.c, crypto/crc32c.c,
-// crypto/crc32.c (driver names, priorities, key and IV layouts).
+// crypto/crc32.c, lib/crypto/arm64/gf128hash.h (driver names,
+// priorities, key and IV layouts).
 // Linux kernel credits: see LICENSES.md.
 
 //! The aarch64 crypto-API drivers.
@@ -17,6 +18,10 @@
 //! `gcm-aes-ce`, `ccm-aes-ce`, `sha*-ce`, `*chacha*-neon`. Algorithms
 //! Linux 7.3 builds as templates over these (`rfc4543`, `rfc4309`,
 //! `hctr2`, `adiantum`) carry the template's driver name over ours.
+//! Without FEAT_PMULL that includes GCM: `gcm_base(ctr-aes-neonbs,
+//! ghash-lib)` and its `rfc4106` / `rfc4543` wrappers, with GHASH on
+//! the 8-bit multiplier, which is also the `ghash-neon` hash (the name
+//! Linux gave it until 7.0).
 //!
 //! Every driver runs its engine directly (not through the library
 //! dispatch), so the fuzz against the generic set compares this code
@@ -41,6 +46,7 @@ use crate::api::{
 };
 use crate::arch::register_cpu;
 
+use super::ghash_ce::Gf;
 use super::modes::{self, BlockCipher, ModeError};
 use super::{chacha_neon, cpu, ghash_ce, nh_neon, sha_ce, Engine};
 
@@ -249,10 +255,11 @@ impl HashImpl for AesMac {
     }
 }
 
-/// `ghash` / `polyval` (Linux `ghash-ce`, `polyval-ce`): the key is `H`,
-/// a partial last block is zero-padded, no length block.
+/// `ghash` / `polyval` (Linux `ghash-ce`, `polyval-ce`, `ghash-neon`):
+/// the key is `H`, a partial last block is zero-padded, no length block.
 struct Universal {
     polyval: bool,
+    gf: Gf,
 }
 
 impl HashImpl for Universal {
@@ -260,11 +267,10 @@ impl HashImpl for Universal {
         let r = (|| {
             let h = iv16(key).map_err(|_| CryptoError::BadKey)?;
             let k = if self.polyval {
-                ghash_ce::Key::polyval(&h)
+                ghash_ce::Key::polyval_on(&h, self.gf)
             } else {
-                ghash_ce::Key::ghash(&h)
-            }
-            .ok_or(CryptoError::BadKey)?;
+                ghash_ce::Key::ghash_on(&h, self.gf)
+            };
             let mut g = ghash_ce::Hasher::new(&k);
             g.update(&data);
             Ok(g.finish().to_vec())
@@ -442,11 +448,16 @@ enum AeadMode {
     Rfc4309,
 }
 
-struct AesAead(AeadMode);
+struct AesAead {
+    mode: AeadMode,
+    eng: Eng,
+    /// GHASH's multiplier (the GCM modes).
+    gf: Gf,
+}
 
 impl AeadImpl for AesAead {
     fn tag_ok(&self, t: usize) -> bool {
-        match self.0 {
+        match self.mode {
             AeadMode::Gcm => matches!(t, 4 | 8 | 12..=16),
             AeadMode::Rfc4106 | AeadMode::Rfc4309 => matches!(t, 8 | 12 | 16),
             AeadMode::Rfc4543 => t == 16,
@@ -463,7 +474,7 @@ impl AeadImpl for AesAead {
         tag_len: usize,
         dir: Dir,
     ) -> CryptoFuture {
-        ready(aead_crypt(self.0, key, nonce, &aad, data, tag_len, dir))
+        ready(aead_crypt(self, key, nonce, &aad, data, tag_len, dir))
     }
 }
 
@@ -478,6 +489,7 @@ fn split_tag(mut data: Vec<u8>, tag_len: usize) -> Result<(Vec<u8>, Vec<u8>), Cr
 }
 
 fn gcm_crypt(
+    a: &AesAead,
     key: &[u8],
     n: &[u8; 12],
     aad: &[u8],
@@ -485,7 +497,7 @@ fn gcm_crypt(
     tag_len: usize,
     dir: Dir,
 ) -> Result<Vec<u8>, CryptoError> {
-    let g = modes::Gcm::new(Eng::Ce.make(key, false)?);
+    let g = modes::Gcm::with_gf(a.eng.make(key, false)?, a.gf);
     match dir {
         Dir::Encrypt => {
             let t = g.seal(n, aad, &mut data);
@@ -504,6 +516,7 @@ fn gcm_crypt(
 }
 
 fn ccm_crypt(
+    a: &AesAead,
     key: &[u8],
     iv: &[u8; 16],
     aad: &[u8],
@@ -511,7 +524,7 @@ fn ccm_crypt(
     tag_len: usize,
     dir: Dir,
 ) -> Result<Vec<u8>, CryptoError> {
-    let c = Eng::Ce.make(key, false)?;
+    let c = a.eng.make(key, false)?;
     match dir {
         Dir::Encrypt => {
             let t = modes::ccm_seal(&c, iv, aad, &mut data, tag_len).map_err(mode_err)?;
@@ -530,7 +543,7 @@ fn ccm_crypt(
 }
 
 fn aead_crypt(
-    mode: AeadMode,
+    a: &AesAead,
     key: &[u8],
     nonce: &[u8],
     aad: &[u8],
@@ -538,10 +551,10 @@ fn aead_crypt(
     tag_len: usize,
     dir: Dir,
 ) -> Result<Vec<u8>, CryptoError> {
-    match mode {
+    match a.mode {
         AeadMode::Gcm => {
             let n: &[u8; 12] = nonce.try_into().map_err(|_| CryptoError::BadIv)?;
-            gcm_crypt(key, n, aad, data, tag_len, dir)
+            gcm_crypt(a, key, n, aad, data, tag_len, dir)
         }
         AeadMode::Rfc4106 | AeadMode::Rfc4543 => {
             let (k, salt) = key.split_at(key.len().checked_sub(4).ok_or(CryptoError::BadKey)?);
@@ -551,13 +564,13 @@ fn aead_crypt(
             let mut n = Zeroizing::new([0u8; 12]);
             n[..4].copy_from_slice(salt);
             n[4..].copy_from_slice(nonce);
-            if let AeadMode::Rfc4106 = mode {
-                return gcm_crypt(k, &n, aad, data, tag_len, dir);
+            if let AeadMode::Rfc4106 = a.mode {
+                return gcm_crypt(a, k, &n, aad, data, tag_len, dir);
             }
             // RFC 4543: AAD ‖ IV ‖ data is authenticated (the IV as
             // Linux's ESP layout places it) and the data passes through
             // unencrypted.
-            let g = modes::Gcm::new(Eng::Ce.make(k, false)?);
+            let g = modes::Gcm::with_gf(a.eng.make(k, false)?, a.gf);
             match dir {
                 Dir::Encrypt => {
                     let mut a = Zeroizing::new(Vec::with_capacity(aad.len() + 8 + data.len()));
@@ -585,7 +598,7 @@ fn aead_crypt(
         }
         AeadMode::Ccm => {
             let iv = iv16(nonce)?;
-            ccm_crypt(key, &iv, aad, data, tag_len, dir)
+            ccm_crypt(a, key, &iv, aad, data, tag_len, dir)
         }
         AeadMode::Rfc4309 => {
             let (k, salt) = key.split_at(key.len().checked_sub(3).ok_or(CryptoError::BadKey)?);
@@ -597,7 +610,7 @@ fn aead_crypt(
             iv[0] = 3;
             iv[1..4].copy_from_slice(salt);
             iv[4..12].copy_from_slice(nonce);
-            ccm_crypt(k, &iv, aad, data, tag_len, dir)
+            ccm_crypt(a, k, &iv, aad, data, tag_len, dir)
         }
     }
 }
@@ -798,7 +811,11 @@ pub(crate) fn algorithms_for(caps: u32) -> Vec<(AlgInfo, Imp)> {
         ] {
             v.push((
                 info(name, driver, p, Kind::Aead, 1, 16, iv, keys),
-                Imp::Aead(Arc::new(AesAead(mode))),
+                Imp::Aead(Arc::new(AesAead {
+                    mode,
+                    eng: Eng::Ce,
+                    gf: Gf::Pmull,
+                })),
             ));
         }
     }
@@ -833,7 +850,11 @@ pub(crate) fn algorithms_for(caps: u32) -> Vec<(AlgInfo, Imp)> {
         ] {
             v.push((
                 info(name, driver, p, Kind::Aead, 1, 16, iv, keys),
-                Imp::Aead(Arc::new(AesAead(mode))),
+                Imp::Aead(Arc::new(AesAead {
+                    mode,
+                    eng: Eng::Ce,
+                    gf: Gf::Pmull,
+                })),
             ));
         }
     }
@@ -844,7 +865,64 @@ pub(crate) fn algorithms_for(caps: u32) -> Vec<(AlgInfo, Imp)> {
         ] {
             v.push((
                 info(name, driver, PRIORITY_CPU, Kind::Hash, 16, 16, 0, &[16]),
-                Imp::Hash(Arc::new(Universal { polyval })),
+                Imp::Hash(Arc::new(Universal {
+                    polyval,
+                    gf: Gf::Pmull,
+                })),
+            ));
+        }
+    } else {
+        // GHASH on the 8-bit multiplier: Linux's `ghash-neon` (6.x, 150
+        // against `ghash-ce`'s 200, registered only without PMULL).
+        v.push((
+            info(
+                "ghash",
+                "ghash-neon",
+                PRIORITY_NEONBS,
+                Kind::Hash,
+                16,
+                16,
+                0,
+                &[16],
+            ),
+            Imp::Hash(Arc::new(Universal {
+                polyval: false,
+                gf: Gf::P8,
+            })),
+        ));
+    }
+    if !pmull {
+        // No `gcm-aes-ce`: Linux 7.3 instantiates the `gcm` template over
+        // the best `ctr(aes)` and the library GHASH (`ghash-lib`, the
+        // 8-bit multiplier on arm64), named after and as high as the CTR
+        // driver; `rfc4106` and `rfc4543` wrap it the same way.
+        let (ctr, eng, p) = if aes {
+            ("ctr-aes-ce", Eng::Ce, PRIORITY_CPU)
+        } else {
+            ("ctr-aes-neonbs", Eng::Bs, PRIORITY_NEONBS)
+        };
+        let gf = if has(cpu::PMULL) { Gf::Pmull } else { Gf::P8 };
+        let base = alloc::format!("gcm_base({ctr},ghash-lib)");
+        for (name, driver, mode, iv, keys) in [
+            ("gcm(aes)", base.clone(), AeadMode::Gcm, 12, AES_KEYS),
+            (
+                "rfc4106(gcm(aes))",
+                alloc::format!("rfc4106({base})"),
+                AeadMode::Rfc4106,
+                8,
+                &[20usize, 28, 36][..],
+            ),
+            (
+                "rfc4543(gcm(aes))",
+                alloc::format!("rfc4543({base})"),
+                AeadMode::Rfc4543,
+                8,
+                &[20usize, 28, 36][..],
+            ),
+        ] {
+            v.push((
+                info(name, &driver, p, Kind::Aead, 1, 16, iv, keys),
+                Imp::Aead(Arc::new(AesAead { mode, eng, gf })),
             ));
         }
     }

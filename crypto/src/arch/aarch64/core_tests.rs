@@ -606,6 +606,173 @@ fn arm64_gcm_ce_matches_aes_gcm() -> TestResult {
 }
 narf_kernel_test::kernel_test_in!("crypto/arm64", arm64_gcm_ce_matches_aes_gcm);
 
+/// GHASH and POLYVAL on the 8-bit multiplier (`ghash_neon`, the path of
+/// cores without FEAT_PMULL; it needs only NEON, so it runs here):
+/// against the RustCrypto crates (split and resumed mid-stream), the GCM
+/// specification's GHASH example and RFC 8452's POLYVAL example, and
+/// GCM over each AES engine with it.
+fn arm64_ghash_neon_matches_reference() -> TestResult {
+    use ghash::universal_hash::{KeyInit, UniversalHash};
+    use ghash_ce::Gf;
+    let mut rng = Rng(0x6ae5_0002);
+    for round in 0..60 {
+        let h = a16(&rng.bytes(16));
+        let len = LENS.get(round).copied().unwrap_or_else(|| rng.below(700));
+        let data = rng.bytes(len);
+        let split = rng.below(len + 1);
+        let gk = ghash_ce::Key::ghash_on(&h, Gf::P8);
+        let pk = ghash_ce::Key::polyval_on(&h, Gf::P8);
+        if gk.gf() != Gf::P8 || pk.gf() != Gf::P8 {
+            return TestResult::Fail("key is not on the 8-bit multiplier");
+        }
+
+        let mut g = ghash::GHash::new(ghash::Key::from_slice(&h));
+        g.update_padded(&data);
+        let want: [u8; 16] = g.finalize().into();
+        let mut s = ghash_ce::Hasher::new(&gk);
+        s.update(&data[..split]);
+        s.update(&data[split..]);
+        if s.finish() != want {
+            return TestResult::Fail("GHASH (8-bit PMULL) differs from the ghash crate");
+        }
+        // Export a block-aligned prefix and resume from it.
+        let aligned = split & !15;
+        let mut s = ghash_ce::Hasher::new(&gk);
+        s.update(&data[..aligned]);
+        let mid = s.finish();
+        let mut s = ghash_ce::Hasher::resume(&gk, &mid);
+        s.update(&data[aligned..]);
+        if s.finish() != want {
+            return TestResult::Fail("resumed GHASH (8-bit PMULL) differs");
+        }
+
+        let mut p = polyval::Polyval::new(polyval::Key::from_slice(&h));
+        p.update_padded(&data);
+        let want: [u8; 16] = p.finalize().into();
+        let mut s = ghash_ce::Hasher::new(&pk);
+        s.update(&data[..split]);
+        s.update(&data[split..]);
+        if s.finish() != want {
+            return TestResult::Fail("POLYVAL (8-bit PMULL) differs from the polyval crate");
+        }
+    }
+    // McGrew and Viega, "The Galois/Counter Mode of Operation (GCM)",
+    // Test Case 2: GHASH(H, {}, C) over C and the length block.
+    let gk = ghash_ce::Key::ghash_on(&a16(&unhex("66e94bd4ef8a2c3b884cfa59ca342b2e")), Gf::P8);
+    let mut s = ghash_ce::Hasher::new(&gk);
+    s.update(&unhex(
+        "0388dace60b6a392f328c2b971b2fe7800000000000000000000000000000080",
+    ));
+    if s.finish()[..] != unhex("f38cbb1ad69223dcc3457ae5b6b0f885")[..] {
+        return TestResult::Fail("GHASH (8-bit PMULL) differs from the GCM specification");
+    }
+    // RFC 8452 Appendix A POLYVAL example.
+    let pk = ghash_ce::Key::polyval_on(&a16(&unhex("25629347589242761d31f826ba4b757b")), Gf::P8);
+    let mut s = ghash_ce::Hasher::new(&pk);
+    s.update(&unhex(
+        "4f4f95668c83dfb6401762bb2d01a262d1a24ddd2721d006bbe45f20d3c9f362",
+    ));
+    if s.finish()[..] != unhex("f7a3b47b846119fae5b7866cf5e5b77e")[..] {
+        return TestResult::Fail("POLYVAL (8-bit PMULL) differs from RFC 8452");
+    }
+    for klen in [16, 32] {
+        let key = rng.bytes(klen);
+        let (Some(n), Some(bs)) = (
+            super::aes_neon::AesNeon::new(&key),
+            super::neonbs::Bs::new(&key),
+        ) else {
+            return TestResult::Fail("key setup");
+        };
+        let g = modes::Gcm::with_gf(n, Gf::P8);
+        if g.gf() != Gf::P8 {
+            return TestResult::Fail("GCM is not on the 8-bit multiplier");
+        }
+        if let Err(what) = check_gcm(&g, &key, &mut rng) {
+            return TestResult::Fail(what);
+        }
+        if let Err(what) = check_gcm(&modes::Gcm::with_gf(bs, Gf::P8), &key, &mut rng) {
+            return TestResult::Fail(what);
+        }
+        if cpu::has(cpu::AES) {
+            let Some(c) = AesCe::new(&key, false) else {
+                return TestResult::Fail("key setup");
+            };
+            if let Err(what) = check_gcm(&modes::Gcm::with_gf(c, Gf::P8), &key, &mut rng) {
+                return TestResult::Fail(what);
+            }
+        }
+    }
+    TestResult::Pass
+}
+narf_kernel_test::kernel_test_in!("crypto/arm64", arm64_ghash_neon_matches_reference);
+
+/// The library GCM (`crate::gcm`) with the Crypto Extensions hidden runs
+/// bit-sliced AES with GHASH on the 8-bit multiplier and agrees with the
+/// portable `aes-gcm` path: one-shot seal and open, truncated tags
+/// through `gcm::Key`, a corrupted tag refused with the body untouched.
+fn arm64_gcm_library_without_crypto_extensions() -> TestResult {
+    use ghash_ce::Gf;
+    const NO_CE: u32 = cpu::AES | cpu::PMULL;
+    let mut rng = Rng(0x6c3e_0002);
+    for klen in [16, 32] {
+        let key = rng.bytes(klen);
+        let gf = cpu::with_masked(NO_CE, || super::GcmKey::new(&key).map(|k| k.gf()));
+        if gf != Some(Gf::P8) {
+            return TestResult::Fail("library GCM without PMULL is not on the 8-bit multiplier");
+        }
+        if cpu::with_masked(u32::MAX, || super::GcmKey::new(&key).is_some()) {
+            return TestResult::Fail("library GCM took NEON with every path hidden");
+        }
+        for (i, &len) in LENS.iter().enumerate() {
+            let nonce: [u8; 12] = core::array::from_fn(|_| rng.next() as u8);
+            let alen = rng.below(70);
+            let aad = rng.bytes(alen);
+            let data = rng.bytes(len);
+            let tag_len = [16usize, 12, 8, 4][i % 4];
+            let run = |mask: u32| {
+                cpu::with_masked(mask, || {
+                    let mut out: Vec<Vec<u8>> = Vec::new();
+                    let mut d = data.clone();
+                    let Ok(tag) = crate::gcm::seal(&key, &nonce, &aad, &mut d) else {
+                        return None;
+                    };
+                    let mut o = d.clone();
+                    let opened = crate::gcm::open(&key, &nonce, &aad, &mut o, &tag).is_ok();
+                    let mut bad = tag;
+                    bad[i % 16] ^= 0x10;
+                    let mut b = d.clone();
+                    let refused = crate::gcm::open(&key, &nonce, &aad, &mut b, &bad).is_err();
+                    out.push(d.clone());
+                    out.push(tag.to_vec());
+                    out.push(o);
+                    out.push(alloc::vec![u8::from(opened), u8::from(refused && b == d)]);
+                    let k = crate::gcm::Key::new(&key, tag_len).ok()?;
+                    let mut d2 = data.clone();
+                    let mut t2 = alloc::vec![0u8; tag_len];
+                    k.seal(&nonce, &aad, &mut d2, &mut t2).ok()?;
+                    let mut o2 = d2.clone();
+                    let ok2 = k.open(&nonce, &aad, &mut o2, &t2).is_ok() && o2 == data;
+                    out.push(d2);
+                    out.push(t2);
+                    out.push(alloc::vec![u8::from(ok2)]);
+                    Some(out)
+                })
+            };
+            let (Some(neon), Some(portable)) = (run(NO_CE), run(u32::MAX)) else {
+                return TestResult::Fail("library GCM refused a valid request");
+            };
+            if neon != portable {
+                return TestResult::Fail("library GCM without PMULL differs from portable");
+            }
+            if neon[3] != [1, 1] || neon[6] != [1] {
+                return TestResult::Fail("library GCM without PMULL failed to open or refuse");
+            }
+        }
+    }
+    TestResult::Pass
+}
+narf_kernel_test::kernel_test_in!("crypto/arm64", arm64_gcm_library_without_crypto_extensions);
+
 // ── Mode known answers ─────────────────────────────────────────────
 
 /// Linux `aes_hctr2_tv_template` entries 1, 2, 4 and 9 (generated with the

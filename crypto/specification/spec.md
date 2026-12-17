@@ -292,7 +292,7 @@ pub fn hwaccel_status() -> HwAccelReport;     // what we're actually using
 
 | Feature                    | x86_64 path                                  | aarch64 path                                   |
 | -------------------------- | -------------------------------------------- | ---------------------------------------------- |
-| AES modes + AEAD           | AES-NI + PCLMULQDQ; VAES + VPCLMULQDQ (AVX2, AVX-512) | ARMv8 AES + PMULL; without CE, bit-sliced NEON (parallel modes) and `TBL` S-box NEON (serial modes, MACs, single blocks) |
+| AES modes + AEAD           | AES-NI + PCLMULQDQ; VAES + VPCLMULQDQ (AVX2, AVX-512) | ARMv8 AES + PMULL; without CE, bit-sliced NEON (parallel modes) and `TBL` S-box NEON (serial modes, MACs, single blocks), GHASH on the 8-bit `PMULL` |
 | SHA-1 / SHA-2              | SHA-NI; AVX2 / SSSE3 fallbacks               | ARMv8 SHA-1 / SHA-2 / SHA-512 extensions      |
 | SHA-3 / SHAKE              | portable; four-way AVX2 / AVX-512VL Keccak for `sha3x4` | ARMv8.2 SHA-3 extension (`EOR3`, `RAX1`, …); two-way NEON or SHA-3 Keccak for `sha3x4` |
 | ML-KEM / ML-DSA transforms | AVX2 NTT, inverse NTT, products              | NEON NTT, inverse NTT, products                |
@@ -374,7 +374,9 @@ handles supply fresh kernel entropy for ordinary callers.
   (`sha256-ni`, `sha512-avx2`, `blake2s-256-ssse3`, `chacha20-avx2`,
   `crc32c-intel`, `crc32-pclmul`, `nhpoly1305-avx2`, `curve25519-x86`),
   ranked within the CPU band, so each is tested and reachable by driver
-  name. The `*-generic` drivers call only portable code (never a
+  name. aarch64 does the same for its NEON fallbacks (`ghash-neon`,
+  `*-aes-neon`), and names GCM without FEAT_PMULL as Linux v7.3's
+  template instance (`gcm_base(ctr-aes-neonbs,ghash-lib)`). The `*-generic` drivers call only portable code (never a
   library function with a CPU fast path), so the fuzz compares two
   independent implementations. The plain library functions
   (`gcm`, `aes_ctr`, `sha256`, …) dispatch to the same code, as Linux's
@@ -645,9 +647,11 @@ pub fn quote(nonce: &[u8], cap: &Cap<Tpm, Quote>) -> AttestationQuote;
 
 ### aarch64
 - Entropy: `RNDR` / `RNDRRS` (ARMv8.5+); jitter DRBG fallback.
-- AES: ARMv8 AES (`AESE`, `AESD`, `AESMC`, `AESIMC`).
+- AES: ARMv8 AES (`AESE`, `AESD`, `AESMC`, `AESIMC`); without it,
+  bit-sliced NEON and `TBL`/`TBX` S-box NEON.
 - SHA: ARMv8 SHA-2 extension.
-- GHASH: `PMULL`.
+- GHASH: `PMULL`; without FEAT_PMULL, the 8-bit `PMULL` of baseline
+  AdvSIMD.
 
 All HW-accel paths are probed at init via `arch/` feature-detect.
 
