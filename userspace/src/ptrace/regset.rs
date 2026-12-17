@@ -159,19 +159,11 @@ mod x86 {
         )
     }
 
-    /// `mxcsr_feature_mask`: the MXCSR bits the CPU has, which an FXSAVE or
-    /// XSAVE of the image recorded (`0xffbf` if none did yet).
-    fn mxcsr_mask(area: &[u8]) -> u32 {
-        match get_u32(area, 28) {
-            0 => 0xffbf,
-            mask => mask,
-        }
-    }
-
     /// `__copy_xstate_to_uabi_buf`: what a debugger sees of the image `area`,
     /// with the components a mode takes and the init state of those not in
-    /// use. PKRU is the thread's (`pkru`), which the image may not hold.
-    pub(crate) fn uabi(area: &[u8], mode: Mode, pkru: u32) -> Vec<u8> {
+    /// use. PKRU is the thread's (`pkru`, in use or not as `pkru_in_use`
+    /// says), which the image may not hold.
+    pub(crate) fn uabi(area: &[u8], mode: Mode, pkru: u32, pkru_in_use: bool) -> Vec<u8> {
         let user = xsave::task_xfeatures();
         let size = match mode {
             Mode::Xsave => xstate_size(),
@@ -190,17 +182,19 @@ mod x86 {
                 Mode::Xsave => user,
             };
         if mode == Mode::Xsave && user & PKRU != 0 {
-            // PKRU is in use (XINUSE) unless it is 0.
-            xfeatures = if pkru != 0 {
+            // `XSTATE_BV` as the thread's next XSAVE would have it.
+            xfeatures = if pkru_in_use {
                 xfeatures | PKRU
             } else {
                 xfeatures & !PKRU
             };
         }
-        // The init state: FCW 0x37f, MXCSR 0x1f80, the rest 0.
+        // The init state (`init_fpstate`, an FXSAVE of the reset FPU): FCW
+        // 0x37f, MXCSR 0x1f80 and the CPU's MXCSR_MASK, the rest 0. MXCSR and
+        // its mask come from the image only with SSE or YMM in use.
         out[0..2].copy_from_slice(&0x037fu16.to_ne_bytes());
         out[24..28].copy_from_slice(&0x1f80u32.to_ne_bytes());
-        out[28..32].copy_from_slice(&mxcsr_mask(area).to_ne_bytes());
+        out[28..32].copy_from_slice(&xsave::mxcsr_feature_mask().to_ne_bytes());
         if xfeatures & FP != 0 {
             out[0..24].copy_from_slice(&area[0..24]);
             out[32..160].copy_from_slice(&area[32..160]);
@@ -341,17 +335,17 @@ mod x86 {
                     .collect()
             }
             (false, NT_PRFPREG_NOTE) | (true, NT_PRXFPREG) => {
-                uabi(&image(pid), Mode::Fx, segs.pkru)
+                uabi(&image(pid), Mode::Fx, segs.pkru, segs.pkru_in_use)
             }
             (true, NT_PRFPREG_NOTE) => {
-                let fx = uabi(&image(pid), Mode::Fp, segs.pkru);
+                let fx = uabi(&image(pid), Mode::Fp, segs.pkru, segs.pkru_in_use);
                 i387_of(&fx, regs.cs, segs.ds).to_vec()
             }
             (_, NT_X86_XSTATE) => {
                 if xsave::task_xfeatures() == 0 {
                     return Err(ENODEV);
                 }
-                uabi(&image(pid), Mode::Xsave, segs.pkru)
+                uabi(&image(pid), Mode::Xsave, segs.pkru, segs.pkru_in_use)
             }
             (true, NT_386_TLS) => segs
                 .tls
@@ -375,7 +369,7 @@ mod x86 {
             return Err(EINVAL);
         }
         crate::user_task::with_task_fpu(pid_to_tid(pid), |area| {
-            if get_u32(new, 24) & !mxcsr_mask(area) != 0 {
+            if get_u32(new, 24) & !xsave::mxcsr_feature_mask() != 0 {
                 return Err(EINVAL);
             }
             area[..FXSAVE_BYTES].copy_from_slice(new);
@@ -401,7 +395,7 @@ mod x86 {
         let mut pkru = None;
         crate::user_task::with_task_fpu(pid_to_tid(pid), |area| {
             if xfeatures & (FP | SSE | YMM) != 0 {
-                if get_u32(buf, 24) & !mxcsr_mask(area) != 0 {
+                if get_u32(buf, 24) & !xsave::mxcsr_feature_mask() != 0 {
                     return Err(EINVAL);
                 }
                 if xfeatures & FP == 0 {
@@ -425,8 +419,11 @@ mod x86 {
         })
         .unwrap_or(Err(ESRCH))?;
         if user & PKRU != 0 {
+            // `copy_uabi_to_xstate`: the header's PKRU bit is the image's,
+            // and a PKRU it leaves out is 0.
             with_row(pid, |row| {
                 row.segs.pkru = pkru.unwrap_or(0);
+                row.segs.pkru_in_use = pkru.is_some();
                 row.segs.written = true;
             });
         }
@@ -551,7 +548,7 @@ mod x86 {
         let Some(segs) = with_row(pid, |row| row.segs) else {
             return errno_ret(ESRCH);
         };
-        let fx = uabi(&image(pid), Mode::Fx, segs.pkru);
+        let fx = uabi(&image(pid), Mode::Fx, segs.pkru, segs.pkru_in_use);
         // SAFETY: the tracer's user pointer, range-checked by the copy.
         match unsafe { copy_to_user(data, &fx) } {
             Ok(_) => ok(0),

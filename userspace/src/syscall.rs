@@ -5301,6 +5301,37 @@ struct ArgsOnlyCtx {
     user_state: *mut u8,
 }
 
+/// The return to user mode of a `syscall`-instruction call that returns
+/// `ret` through the kernel-stack `UserState` snapshot at `user_state`: the
+/// scheduler's last word and the rseq work
+/// ([`crate::rseq::exit_to_user_mode`]), on that snapshot. Returns what the
+/// exit asm must load into rax; interrupts are masked.
+///
+/// # Safety
+/// As [`crate::rseq::exit_to_user_mode`]; `user_state` is the live
+/// snapshot of the current call.
+#[cfg(target_arch = "x86_64")]
+pub unsafe fn syscall_exit_to_user_mode(user_state: *mut u8, ret: SyscallReturn) -> SyscallReturn {
+    // SAFETY: caller contract.
+    let state = unsafe { &*(user_state as *const narf_scheduler::UserState) };
+    let args = SyscallArgs {
+        arg0: state.rdi,
+        arg1: state.rsi,
+        arg2: state.rdx,
+        arg3: state.r10,
+        arg4: state.r8,
+        arg5: state.r9,
+    };
+    let mut ctx = ArgsOnlyCtx {
+        args,
+        ret,
+        user_state,
+    };
+    // SAFETY: caller contract.
+    unsafe { crate::rseq::exit_to_user_mode(&mut ctx) };
+    ctx.ret
+}
+
 // `ArgsOnlyCtx`'s register accessors index the kernel-stack
 // `UserState` snapshot by u64 slot: rax@14, rip@15, rsp@17. The
 // syscall-instruction exit asm in `frame/src/x86_64/syscall.rs`
@@ -5635,6 +5666,8 @@ mod sigframe {
         } else {
             (state.rip, state.rax)
         };
+        // `setup_rt_frame` → `rseq_signal_deliver`.
+        let saved_rip = crate::rseq::signal_frame_ip(saved_rip);
 
         let stack_top = if want_altstack {
             params.altstack_sp.wrapping_add(params.altstack_size)

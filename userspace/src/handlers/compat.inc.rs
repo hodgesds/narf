@@ -4006,6 +4006,11 @@ fn do_execve_resolved(
         Ok((buf, ops, file_size as u64, ep, mount))
     };
 
+    // `bprm_execve` begins (the file is open, argv and envp are copied):
+    // an exec that fails from here returns with its rseq ids forced to be
+    // written again (`rseq_force_update`); one that succeeds unregisters.
+    crate::rseq::exec_begin();
+
     // Step 3: read the image. A leading `#!` is an interpreter directive
     // (Linux fs/binfmt_script.c): re-target exec at the named interpreter
     // with the script path spliced into argv as
@@ -4320,6 +4325,8 @@ pub(crate) fn exec_commit(
     } = image.unbox();
     // `begin_new_exec`: syscall user dispatch does not outlive the program.
     crate::sud::release_task(task);
+    // `rseq_execve`: nor does a restartable-sequence registration.
+    crate::rseq::exec_commit(task);
     // `flush_thread` → `flush_ptrace_hw_breakpoint`: nor do its hardware
     // breakpoints.
     #[cfg(target_arch = "x86_64")]
@@ -5421,11 +5428,23 @@ pub(crate) fn validate_user_range(ptr: u64, len: usize) -> Result<(), u64> {
     if len > MAX_USER_COPY {
         return Err(EINVAL as u64);
     }
+    if access_ok(ptr, len as u64) {
+        Ok(())
+    } else {
+        Err(EFAULT as u64)
+    }
+}
+
+/// `access_ok(ptr, len)`: the range lies in the user half, whatever its
+/// length (`__access_ok`). [`validate_user_range`] adds the bound on one
+/// copy's length.
+#[inline]
+pub(crate) fn access_ok(ptr: u64, len: u64) -> bool {
     // Reject integer overflow of the range end. Null passes here, as in
     // Linux — the fault-guarded copy reports EFAULT for a nonzero null
     // range and succeeds for a zero-length one.
-    let Some(end) = ptr.checked_add(len as u64) else {
-        return Err(EFAULT as u64);
+    let Some(end) = ptr.checked_add(len) else {
+        return false;
     };
     #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
     {
@@ -5442,13 +5461,13 @@ pub(crate) fn validate_user_range(ptr: u64, len: usize) -> Result<(), u64> {
                     && canonical(last)
                     && (ptr >> 63) == (last >> 63)
                 {
-                    return Ok(());
+                    return true;
                 }
             }
-            return Err(EFAULT as u64);
+            return false;
         }
     }
-    Ok(())
+    true
 }
 
 /// Copy `len` bytes from userspace address `src_uptr` into the
@@ -16121,7 +16140,9 @@ fn deliver_to_handler(
         }
     }
     let interrupted_rsp = ctx.user_rsp();
-    if !ctx.deliver_signal(&params) {
+    let delivered = ctx.deliver_signal(&params);
+    let rseq_failed = crate::rseq::take_signal_failure();
+    if !delivered {
         // Linux signal_setup_done -> force_sigsegv: this instance is already
         // consumed. Retrying a peeked payload is not safe against another
         // consumer, and an unwritable frame must not silently lose a signal.
@@ -16169,6 +16190,11 @@ fn deliver_to_handler(
         params.altstack_sp != 0,
     );
     finish_signal_delivery(task, signum, action.flags);
+    // `rseq_signal_deliver` found the interrupted critical section invalid:
+    // its `force_sigsegv(sig)` is taken on top of the frame just built.
+    if rseq_failed {
+        return force_signal_frame_fault(ctx, signum);
+    }
     true
 }
 
@@ -16208,7 +16234,7 @@ fn finish_signal_delivery(task: u64, signum: u32, flags: u32) {
 /// Linux force_sigsegv: a failed SIGSEGV frame is fatal; an ignored or
 /// blocked SIGSEGV also becomes default/unblocked so bad stacks cannot evade
 /// termination. A usable SIGSEGV handler may recover using its altstack.
-fn force_signal_frame_fault(ctx: &mut dyn TrapContext, failed_signal: u32) -> bool {
+pub(crate) fn force_signal_frame_fault(ctx: &mut dyn TrapContext, failed_signal: u32) -> bool {
     let task = current_task_id();
     let mask = signal_mask_of(task);
     let blocked = mask & sig_bit(SIGSEGV) != 0;
@@ -16822,6 +16848,7 @@ pub fn default_sync_signal_delivery(
     params.set_siginfo_bytes(&traced);
     let interrupted_rsp = ctx.user_rsp();
     let delivered = ctx.deliver_signal(&params);
+    let rseq_failed = crate::rseq::take_signal_failure();
     if delivered {
         // Push this (sync-fault) frame's sigreturn record. A stack push, not a
         // single-slot write, so a SIGSEGV handler delivered ON TOP of an async
@@ -16835,6 +16862,10 @@ pub fn default_sync_signal_delivery(
             params.altstack_sp != 0,
         );
         finish_signal_delivery(task, signum, action.flags);
+        // As in `deliver_to_handler`.
+        if rseq_failed {
+            return force_signal_frame_fault(ctx, signum);
+        }
         return true;
     }
     // The handler's signal frame couldn't be placed — `deliver_signal` only
@@ -17131,7 +17162,9 @@ pub(crate) fn force_sigsys_seccomp(
     params.restartable_syscall = false;
     params.set_siginfo_bytes(&traced);
     let interrupted_rsp = ctx.user_rsp();
-    if !ctx.deliver_signal(&params) {
+    let delivered = ctx.deliver_signal(&params);
+    let rseq_failed = crate::rseq::take_signal_failure();
+    if !delivered {
         // The frame could not be placed (overflowed stack): `force_sigsegv`'s
         // shape, the task dies rather than running on without its handler.
         terminate_current_task(ctx, task, SIGSYS, true);
@@ -17145,6 +17178,10 @@ pub(crate) fn force_sigsys_seccomp(
         params.altstack_sp != 0,
     );
     finish_signal_delivery(task, SIGSYS, action.flags);
+    // As in `deliver_to_handler`.
+    if rseq_failed {
+        force_signal_frame_fault(ctx, SIGSYS);
+    }
 }
 
 // ── Sigaction — record a per-task handler vaddr ────────────────────

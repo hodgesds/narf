@@ -127,6 +127,9 @@ pub struct Task {
     /// This thread's utime/stime (`task_struct::{utime, stime}`), maintained
     /// by the scheduler's exact CPU-time accounting; lock-free to read.
     pub(crate) cputime: Arc<narf_scheduler::TaskCputime>,
+    /// Its restartable-sequence registration (`task_struct::rseq`; the
+    /// event word is in `cputime`).
+    pub(crate) rseq: crate::rseq::Registration,
     /// Last committed resctrl assignment, inherited by new children.
     #[cfg(target_arch = "x86_64")]
     pub(crate) resctrl_inherit: AtomicU64,
@@ -302,6 +305,7 @@ impl Task {
             jobctl: AtomicU32::new(0),
             exit_code: AtomicI32::new(0),
             cputime,
+            rseq: crate::rseq::Registration::new(),
             #[cfg(target_arch = "x86_64")]
             resctrl_inherit: AtomicU64::new(0),
             process_cputime,

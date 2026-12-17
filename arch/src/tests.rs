@@ -4767,6 +4767,37 @@ fn smoke_pku_signal_handler_keys() -> TestResult {
 #[cfg(target_arch = "x86_64")]
 kernel_test_in!("arch/pku", smoke_pku_signal_handler_keys);
 
+/// PKRU's in-use bit (`XINUSE[9]`, which an `XSAVE` stores in `XSTATE_BV`
+/// and ptrace's `NT_X86_XSTATE` shows): a PKRU that is not 0, its initial
+/// configuration, is in use.
+#[cfg(target_arch = "x86_64")]
+fn smoke_pku_in_use_bit() -> TestResult {
+    use crate::x86_64::{pku, xsave};
+    if !pku::enabled() {
+        return TestResult::Skip("PKU is not enabled on this CPU");
+    }
+    // SAFETY: CR4.PKE was checked above, here and below; the test restores
+    // the PKRU it found, and key 0 stays open throughout.
+    let before = unsafe { pku::read() };
+    let mut seen = [false; 2];
+    for (i, value) in [pku::INIT, pku::with_rights(0, 1, pku::DISABLE_WRITE)]
+        .into_iter()
+        .enumerate()
+    {
+        // SAFETY: as above.
+        unsafe { pku::write(value) };
+        seen[i] = xsave::pkru_in_use(value);
+    }
+    // SAFETY: as above.
+    unsafe { pku::write(before) };
+    if seen != [true, true] {
+        return TestResult::Fail("a PKRU other than 0 is not in use");
+    }
+    TestResult::Pass
+}
+#[cfg(target_arch = "x86_64")]
+kernel_test_in!("arch/pku", smoke_pku_in_use_bit);
+
 /// `cpuid()` must return CPUID's real EBX.
 ///
 /// EBX cannot be an inline-asm operand on x86_64 ("rbx is used internally by

@@ -781,6 +781,8 @@ struct RegFrame {
     ret: Option<SyscallReturn>,
     /// The thread runs an i386 program.
     ia32: bool,
+    /// The call is an `int 0x80` (`in_ia32_syscall`).
+    int80: bool,
     /// The FP/SIMD state the frame holds, if any (arm64's trap frame does).
     fp: alloc::vec::Vec<u8>,
 }
@@ -873,6 +875,9 @@ impl TrapContext for RegFrame {
     }
     fn in_compat_mode(&self) -> bool {
         self.ia32
+    }
+    fn in_ia32_syscall(&self) -> bool {
+        self.int80
     }
     fn user_fp_state(&self, out: &mut crate::syscall::UserFpBytes) -> bool {
         if self.fp.len() != out.len() {
@@ -1286,6 +1291,7 @@ fn smoke_abi_ptrace_int80_has_syscall_stops() -> TestResult {
         resume(PTRACE_SYSCALL)?;
         let mut frame = RegFrame::syscall(NR, 0);
         frame.ia32 = true;
+        frame.int80 = true;
         set_task(SIB_TASK);
         crate::compat32::dispatch(NR as u32, &mut frame);
         set_task(FAKE_TASK);
@@ -1300,6 +1306,35 @@ fn smoke_abi_ptrace_int80_has_syscall_stops() -> TestResult {
 }
 #[cfg(target_arch = "x86_64")]
 kernel_test_in!("syscall_abi", smoke_abi_ptrace_int80_has_syscall_stops);
+
+/// A 64-bit thread's `int 0x80` is an i386 call to its tracer too (Linux
+/// `do_int80_syscall_32` sets TS_COMPAT whatever the mode): its stops say
+/// `AUDIT_ARCH_I386`, with the i386 arguments. Checked against a Linux host.
+#[cfg(target_arch = "x86_64")]
+fn smoke_abi_ptrace_int80_of_a_64bit_thread_is_i386() -> TestResult {
+    const NR: u64 = 20; // i386 getpid
+    with_tracee(|| {
+        trap_seized(PTRACE_O_TRACESYSGOOD)?;
+        resume(PTRACE_SYSCALL)?;
+        let mut frame = RegFrame::syscall(NR, 0);
+        frame.int80 = true;
+        set_task(SIB_TASK);
+        crate::compat32::dispatch(NR as u32, &mut frame);
+        set_task(FAKE_TASK);
+        let ret = frame.ret.map(|r| r.value);
+        if !crate::ptrace::is_task_ptrace_stopped(SIB_TASK)
+            || syscall_info()? != (SYSCALL_INFO_EXIT, 0x4000_0003, ret.unwrap_or(u64::MAX))
+        {
+            return Err("a 64-bit thread's int 0x80 did not stop at its exit as i386");
+        }
+        Ok(())
+    })
+}
+#[cfg(target_arch = "x86_64")]
+kernel_test_in!(
+    "syscall_abi",
+    smoke_abi_ptrace_int80_of_a_64bit_thread_is_i386
+);
 
 /// The syscall-exit stop of a call that waits to run again shows the restart
 /// errno and the instruction pointer past the call, on both arches (Linux
@@ -1578,25 +1613,37 @@ kernel_test_in!("syscall_abi", smoke_abi_ptrace_step_over_a_syscall_traps);
 /// PTRACE_SECCOMP_GET_FILTER returns a filter's program as the thread gave it,
 /// counted from the oldest (`ENOENT` past the newest), and its length;
 /// PTRACE_SECCOMP_GET_METADATA its flags, in no fewer than 8 bytes
-/// (`EINVAL`). PTRACE_GET_RSEQ_CONFIGURATION is EIO, as on a kernel without
-/// rseq.
+/// (`EINVAL`). PTRACE_GET_RSEQ_CONFIGURATION gives the thread's rseq
+/// registration, in as many bytes as asked of its 24, and returns 24 (as a
+/// Linux host does).
 fn smoke_abi_ptrace_seccomp_filters_and_rseq() -> TestResult {
     use crate::ptrace::{
         PTRACE_GET_RSEQ_CONFIGURATION, PTRACE_SECCOMP_GET_FILTER, PTRACE_SECCOMP_GET_METADATA,
     };
+    const RSEQ_SIG: u64 = 0x5305_3053;
     // ld [0] (nr); ret ALLOW
     let prog: [u64; 2] = [
         0x20,
         0x06 | (u64::from(crate::seccomp::SECCOMP_RET_ALLOW) << 32),
     ];
+    // A legacy `struct rseq`, 32-byte aligned.
+    #[repr(C, align(32))]
+    struct Area([u8; 32]);
+    let area = core::cell::UnsafeCell::new(Area([0; 32]));
+    let area = &area;
+    let area_ptr = || area.get() as u64;
     let result = with_tracee(|| {
         set_task(SIB_TASK);
         let fprog: [u64; 2] = [2, prog.as_ptr() as u64];
         // seccomp(SECCOMP_SET_MODE_FILTER), as a thread with CAP_SYS_ADMIN.
         let attached = call(Syscall::Seccomp.raw(), a2(1, 0, fprog.as_ptr() as u64));
+        let registered = call(Syscall::Rseq.raw(), a3(area_ptr(), 32, 0, RSEQ_SIG));
         set_task(FAKE_TASK);
         if attached != Some(0) {
             return Err("the thread could not attach a filter");
+        }
+        if registered != Some(0) {
+            return Err("the thread could not register rseq");
         }
         trap_seized(0)?;
         let mut got = [0u64; 2];
@@ -1634,19 +1681,39 @@ fn smoke_abi_ptrace_seccomp_filters_and_rseq() -> TestResult {
         {
             return Err("PTRACE_SECCOMP_GET_METADATA did not give the filter's flags");
         }
-        let mut conf = [0u8; 24];
+        let mut conf = [0xFFu8; 32];
         if ptrace(
             PTRACE_GET_RSEQ_CONFIGURATION,
             SIB_TID,
-            24,
+            32,
             conf.as_mut_ptr() as u64,
-        ) != Some(EIO)
+        ) != Some(24)
         {
-            return Err("PTRACE_GET_RSEQ_CONFIGURATION is not EIO without rseq");
+            return Err("PTRACE_GET_RSEQ_CONFIGURATION does not return its size");
+        }
+        let mut want = [0u8; 24];
+        want[..8].copy_from_slice(&area_ptr().to_ne_bytes());
+        want[8..12].copy_from_slice(&32u32.to_ne_bytes());
+        want[12..16].copy_from_slice(&(RSEQ_SIG as u32).to_ne_bytes());
+        if conf[..24] != want || conf[24..].iter().any(|&b| b != 0xFF) {
+            return Err("PTRACE_GET_RSEQ_CONFIGURATION gives pointer, size, signature, 0, 0");
+        }
+        let mut short = [0xFFu8; 24];
+        if ptrace(
+            PTRACE_GET_RSEQ_CONFIGURATION,
+            SIB_TID,
+            4,
+            short.as_mut_ptr() as u64,
+        ) != Some(24)
+            || short[..4] != want[..4]
+            || short[4..].iter().any(|&b| b != 0xFF)
+        {
+            return Err("a shorter PTRACE_GET_RSEQ_CONFIGURATION copies only what fits");
         }
         Ok(())
     });
     crate::seccomp::release_task(SIB_TASK);
+    crate::rseq::__test_reset(SIB_TASK);
     result
 }
 kernel_test_in!("syscall_abi", smoke_abi_ptrace_seccomp_filters_and_rseq);
@@ -1789,6 +1856,12 @@ fn smoke_abi_ptrace_fp_regsets() -> TestResult {
             {
                 return Err("PTRACE_GETFPREGS did not give the initial FCW and MXCSR");
             }
+            // MXCSR_MASK is the CPU's (FXSAVE's), which always has the
+            // exception masks and rounding control.
+            let feature = xsave::mxcsr_feature_mask();
+            if fx[28..32] != feature.to_ne_bytes() || feature & 0x7f80 != 0x7f80 {
+                return Err("PTRACE_GETFPREGS did not give the CPU's MXCSR_MASK");
+            }
             fx[0..2].copy_from_slice(&0x027fu16.to_ne_bytes());
             fx[160..176].copy_from_slice(&[0xab; 16]);
             if ptrace(PTRACE_SETFPREGS, SIB_TID, 0, fx.as_ptr() as u64) != Some(0) {
@@ -1853,6 +1926,49 @@ fn smoke_abi_ptrace_fp_regsets() -> TestResult {
                 || fx[160..176] != [0xcd; 16]
             {
                 return Err("NT_X86_XSTATE did not write the image");
+            }
+            // A component not in use reads as its init state
+            // (`init_fpstate`), whatever the image holds: MXCSR 0x1f80 and the
+            // CPU's MXCSR_MASK once neither SSE nor YMM is in use.
+            fx[28..32].copy_from_slice(&0x1234u32.to_ne_bytes());
+            let mut init = w.clone();
+            init[512..520].copy_from_slice(&0u64.to_ne_bytes());
+            if ptrace(PTRACE_SETFPREGS, SIB_TID, 0, fx.as_ptr() as u64) != Some(0)
+                || setregset(NT_X86_XSTATE, &init).0 != Some(0)
+                || ptrace(PTRACE_GETFPREGS, SIB_TID, 0, fx.as_mut_ptr() as u64) != Some(0)
+                || fx[0..2] != [0x7f, 0x03]
+                || fx[24..28] != 0x1f80u32.to_ne_bytes()
+                || fx[28..32] != feature.to_ne_bytes()
+                || fx[160..176] != [0; 16]
+            {
+                return Err("components not in use do not read as init_fpstate");
+            }
+            // XSTATE_BV[9], PKRU's in-use bit, is what the tracer wrote
+            // (`copy_uabi_to_xstate`), not whether its PKRU is 0: set with a
+            // PKRU of 0 it stays set.
+            const PKRU: u64 = xsave::XSAVE_PKRU;
+            if mask & PKRU != 0 {
+                let (off, _) = xsave::component_layout(9);
+                for in_use in [true, false] {
+                    let bv = if in_use {
+                        xfeatures | PKRU
+                    } else {
+                        xfeatures & !PKRU
+                    };
+                    w[512..520].copy_from_slice(&bv.to_ne_bytes());
+                    w[off..off + 4].copy_from_slice(&[0; 4]);
+                    let mut r = alloc::vec![0u8; 4096];
+                    if setregset(NT_X86_XSTATE, &w).0 != Some(0)
+                        || getregset(NT_X86_XSTATE, &mut r).0 != Some(0)
+                    {
+                        return Err("NT_X86_XSTATE with PKRU in its header failed");
+                    }
+                    word.copy_from_slice(&r[512..520]);
+                    if (u64::from_ne_bytes(word) & PKRU != 0) != in_use || r[off..off + 4] != [0; 4]
+                    {
+                        return Err("XSTATE_BV[9] is not what the tracer wrote");
+                    }
+                }
             }
             Ok(())
         })

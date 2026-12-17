@@ -1356,19 +1356,23 @@ const MB_REGISTER_GLOBAL_EXPEDITED: u64 = 1 << 2;
 const MB_PRIVATE_EXPEDITED: u64 = 1 << 3;
 const MB_REGISTER_PRIVATE_EXPEDITED: u64 = 1 << 4;
 const MB_PRIVATE_EXPEDITED_SYNC_CORE: u64 = 1 << 5;
+const MB_REGISTER_PRIVATE_EXPEDITED_SYNC_CORE: u64 = 1 << 6;
 const MB_PRIVATE_EXPEDITED_RSEQ: u64 = 1 << 7;
+const MB_REGISTER_PRIVATE_EXPEDITED_RSEQ: u64 = 1 << 8;
 const MB_GET_REGISTRATIONS: u64 = 1 << 9;
 const MB_FLAG_CPU: u64 = 1 << 0;
 
 /// The mask this configuration must report: every command except QUERY,
-/// minus the SYNC_CORE and RSEQ pairs (no `sync_core_before_usermode`, and
-/// `rseq(2)` is -ENOSYS). Matches Linux's `MEMBARRIER_CMD_BITMASK` with
-/// both CONFIGs off.
+/// minus the SYNC_CORE pair (no `sync_core_before_usermode`). Matches
+/// Linux's `MEMBARRIER_CMD_BITMASK` with
+/// `CONFIG_ARCH_HAS_MEMBARRIER_SYNC_CORE` off and `CONFIG_RSEQ` on.
 const MB_SUPPORTED: u64 = MB_GLOBAL
     | MB_GLOBAL_EXPEDITED
     | MB_REGISTER_GLOBAL_EXPEDITED
     | MB_PRIVATE_EXPEDITED
     | MB_REGISTER_PRIVATE_EXPEDITED
+    | MB_PRIVATE_EXPEDITED_RSEQ
+    | MB_REGISTER_PRIVATE_EXPEDITED_RSEQ
     | MB_GET_REGISTRATIONS;
 
 fn membarrier(cmd: u64, flags: u64) -> Option<i64> {
@@ -1389,14 +1393,19 @@ fn smoke_abi_sched_membarrier_query_pos() -> TestResult {
             Some(v) if v == expect => {}
             _ => return Err("membarrier QUERY reported the wrong supported mask"),
         }
-        // The two unsupported pairs must be absent from the mask AND
-        // rejected when issued — Linux's CONFIG-off shape. A mask that
-        // advertised them would send a JIT down a path that never
-        // serializes.
-        if expect as u64 & (MB_PRIVATE_EXPEDITED_SYNC_CORE | MB_PRIVATE_EXPEDITED_RSEQ) != 0 {
-            return Err("QUERY advertised SYNC_CORE/RSEQ, which are not implemented");
+        // The unsupported pair must be absent from the mask AND rejected
+        // when issued — Linux's CONFIG-off shape. A mask that advertised
+        // it would send a JIT down a path that never serializes.
+        if expect as u64
+            & (MB_PRIVATE_EXPEDITED_SYNC_CORE | MB_REGISTER_PRIVATE_EXPEDITED_SYNC_CORE)
+            != 0
+        {
+            return Err("QUERY advertised SYNC_CORE, which is not implemented");
         }
-        for cmd in [MB_PRIVATE_EXPEDITED_SYNC_CORE, MB_PRIVATE_EXPEDITED_RSEQ] {
+        for cmd in [
+            MB_PRIVATE_EXPEDITED_SYNC_CORE,
+            MB_REGISTER_PRIVATE_EXPEDITED_SYNC_CORE,
+        ] {
             match membarrier(cmd, 0) {
                 Some(v) if v == EINVAL => {}
                 _ => return Err("an unadvertised membarrier command must be -EINVAL"),
@@ -1463,6 +1472,58 @@ fn smoke_abi_sched_membarrier_rejects_flags() -> TestResult {
     })
 }
 kernel_test_in!("syscall_abi", smoke_abi_sched_membarrier_rejects_flags);
+
+/// `MEMBARRIER_CMD_PRIVATE_EXPEDITED_RSEQ` and its registration, as Linux
+/// v7.1 answers them (checked against a Linux host): unregistered is
+/// EPERM; the registration also reports REGISTER_PRIVATE_EXPEDITED, which
+/// stays unregistered for its own command; `MEMBARRIER_CMD_FLAG_CPU` is the
+/// only flag, and a CPU id that names no online CPU is a success.
+fn smoke_abi_sched_membarrier_rseq() -> TestResult {
+    with_setup(|| {
+        if !narf_lib::smp::remote_barrier_available() {
+            return Ok(());
+        }
+        install_test_address_space()?;
+        let mb = |cmd: u64, flags: u64, cpu: u64| {
+            call(Syscall::Membarrier.raw(), a3(cmd, flags, cpu, 0))
+        };
+        if mb(MB_PRIVATE_EXPEDITED_RSEQ, 0, 0) != Some(EPERM) {
+            return Err("PRIVATE_EXPEDITED_RSEQ without registration must be -EPERM");
+        }
+        if mb(MB_REGISTER_PRIVATE_EXPEDITED_RSEQ, 0, 0) != Some(0) {
+            return Err("REGISTER_PRIVATE_EXPEDITED_RSEQ should succeed");
+        }
+        let both = (MB_REGISTER_PRIVATE_EXPEDITED | MB_REGISTER_PRIVATE_EXPEDITED_RSEQ) as i64;
+        if mb(MB_GET_REGISTRATIONS, 0, 0) != Some(both) {
+            return Err("the rseq registration also reports REGISTER_PRIVATE_EXPEDITED");
+        }
+        if mb(MB_PRIVATE_EXPEDITED, 0, 0) != Some(EPERM) {
+            return Err("the rseq registration does not register PRIVATE_EXPEDITED");
+        }
+        if mb(MB_PRIVATE_EXPEDITED_RSEQ, 0, 0) != Some(0) {
+            return Err("PRIVATE_EXPEDITED_RSEQ after registration should succeed");
+        }
+        for cpu in [0, 100_000, u64::from(u32::MAX)] {
+            if mb(MB_PRIVATE_EXPEDITED_RSEQ, MB_FLAG_CPU, cpu) != Some(0) {
+                return Err("PRIVATE_EXPEDITED_RSEQ on one CPU, or none, should succeed");
+            }
+        }
+        if mb(MB_PRIVATE_EXPEDITED_RSEQ, 2, 0) != Some(EINVAL)
+            || mb(MB_PRIVATE_EXPEDITED_RSEQ, MB_FLAG_CPU | 2, 0) != Some(EINVAL)
+        {
+            return Err("flags other than MEMBARRIER_CMD_FLAG_CPU must be -EINVAL");
+        }
+        if let Some(space) = crate::handlers::current_address_space() {
+            // A second thread: the IPIs are sent.
+            space.mark_vm_shared();
+            if mb(MB_PRIVATE_EXPEDITED_RSEQ, 0, 0) != Some(0) {
+                return Err("PRIVATE_EXPEDITED_RSEQ with threads should succeed");
+            }
+        }
+        Ok(())
+    })
+}
+kernel_test_in!("syscall_abi", smoke_abi_sched_membarrier_rseq);
 
 fn smoke_abi_sched_membarrier_registration_gates_expedited() -> TestResult {
     with_setup(|| {
@@ -1635,21 +1696,6 @@ fn smoke_abi_sched_get_robust_list_bad_head_neg() -> TestResult {
     })
 }
 kernel_test_in!("syscall_abi", smoke_abi_sched_get_robust_list_bad_head_neg);
-
-// ── rseq(rseq*, len, flags, sig) ────────────────────────────────────
-// NARF does not implement restartable-sequence registration or migration
-// aborts. Report ENOSYS so libc uses its non-rseq fallback instead of trusting
-// an ABI area the kernel never maintains.
-
-fn smoke_abi_sched_rseq_unimplemented() -> TestResult {
-    with_setup(
-        || match call(Syscall::Rseq.raw(), a3(0xBEEF_0000, 32, 0, 0x53053053)) {
-            Some(ENOSYS) => Ok(()),
-            _ => Err("unimplemented rseq must return -ENOSYS"),
-        },
-    )
-}
-kernel_test_in!("syscall_abi", smoke_abi_sched_rseq_unimplemented);
 
 // ── sched_yield() ───────────────────────────────────────────────────
 // Returns ok(0) whether or not another runnable task exists; no error path (no

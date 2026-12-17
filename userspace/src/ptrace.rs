@@ -486,8 +486,16 @@ pub(crate) struct Segs {
     pub(crate) tls: [u64; 3],
     /// PKRU, which the FP/SIMD image does not hold for certain.
     pub(crate) pkru: u32,
+    /// Whether PKRU is in use: the `XSTATE_BV` bit an `XSAVE` of the thread
+    /// would store (`XINUSE[9]` at the trap), or what a tracer's
+    /// `NT_X86_XSTATE` header said (`copy_uabi_to_xstate`).
+    pub(crate) pkru_in_use: bool,
     /// The thread runs in compatibility mode: `cs` is `__USER32_CS`.
     pub(crate) compat: bool,
+    /// The trap is inside an i386 system call, an `int 0x80` from either
+    /// mode: Linux `TS_COMPAT`, which `syscall_get_arch` and
+    /// `syscall_{get,set}_arguments` read.
+    pub(crate) ia32: bool,
     /// A tracer changed them.
     pub(crate) written: bool,
 }
@@ -506,6 +514,8 @@ impl Segs {
         Segs {
             tls,
             pkru,
+            pkru_in_use: narf_arch::x86_64::pku::enabled()
+                && narf_arch::x86_64::xsave::pkru_in_use(pkru),
             // SAFETY: CPL0, in the thread's own system call or trap; the user
             // bases are its own.
             fs_base: unsafe { narf_arch::x86_64::user_mode::user_fs_base() },
@@ -516,6 +526,7 @@ impl Segs {
             fs: sel.fs,
             gs: sel.gs,
             compat: ctx.in_compat_mode(),
+            ia32: ctx.in_ia32_syscall(),
             written: false,
         }
     }
@@ -2241,6 +2252,25 @@ fn check_ptrace_options(caller: u64, data: u64) -> Result<(), i64> {
     Ok(())
 }
 
+/// `ptrace_get_rseq_configuration`: the tracee's rseq registration as
+/// `struct ptrace_rseq_configuration` (`rseq_abi_pointer`, `rseq_abi_size`,
+/// `signature`, `flags` 0, padding), of which `min(addr, 24)` bytes are
+/// copied; the return is the structure's size whatever was copied.
+fn ptrace_get_rseq_configuration(task: u64, addr: u64, data: u64) -> SyscallReturn {
+    const SIZE: usize = 24;
+    let (ptr, len, sig) = crate::task::task_get(task).map_or((0, 0, 0), |t| t.rseq.config());
+    let mut conf = [0u8; SIZE];
+    conf[0..8].copy_from_slice(&ptr.to_ne_bytes());
+    conf[8..12].copy_from_slice(&len.to_ne_bytes());
+    conf[12..16].copy_from_slice(&sig.to_ne_bytes());
+    let n = core::cmp::min(addr, SIZE as u64) as usize;
+    // SAFETY: data is the tracer's user pointer, range-checked by the copy.
+    match unsafe { copy_to_user(data, &conf[..n]) } {
+        Ok(_) => ok(SIZE as u64),
+        Err(_) => errno_ret(EFAULT),
+    }
+}
+
 /// `ptrace_attach`, for PTRACE_ATTACH and PTRACE_SEIZE.
 fn ptrace_attach(caller: u64, task: u64, request: u64, addr: u64, flags: u64) -> SyscallReturn {
     let seize = request == PTRACE_SEIZE;
@@ -2564,9 +2594,7 @@ fn ptrace_request(
         PTRACE_SET_SYSCALL_INFO => ptrace_set_syscall_info(pid, addr, data),
         PTRACE_SECCOMP_GET_FILTER => crate::seccomp::get_filter(caller, task, addr, data),
         PTRACE_SECCOMP_GET_METADATA => crate::seccomp::get_metadata(caller, task, addr, data),
-        // NARF has no rseq (`rseq(2)` is ENOSYS, as with CONFIG_RSEQ=n), and
-        // such a kernel has no PTRACE_GET_RSEQ_CONFIGURATION either: EIO.
-        PTRACE_GET_RSEQ_CONFIGURATION => errno_ret(EIO),
+        PTRACE_GET_RSEQ_CONFIGURATION => ptrace_get_rseq_configuration(task, addr, data),
         PTRACE_SET_SYSCALL_USER_DISPATCH_CONFIG => {
             // `struct ptrace_sud_config` is all of `addr` bytes (`EINVAL`).
             if addr != crate::sud::SUD_CONFIG_SIZE || cfg!(not(target_arch = "x86_64")) {
@@ -2736,12 +2764,13 @@ fn ptrace_get_syscall_info(pid: u64, user_size: u64, data: u64) -> SyscallReturn
     // `instruction_pointer`, `user_stack_pointer`, the return value, and
     // `syscall_get_arguments` (arm64 has the first in `orig_x0`, which is `x0`
     // until the call returns).
-    // An i386 thread's calls are `int 0x80`'s, with the arguments in ebx,
-    // ecx, edx, esi, edi and ebp (`syscall_get_arguments` under TS_COMPAT).
+    // An `int 0x80` call, a 64-bit thread's as much as an i386 thread's, is
+    // an i386 call, with the arguments in ebx, ecx, edx, esi, edi and ebp
+    // (`syscall_get_arch` and `syscall_get_arguments` under TS_COMPAT).
     #[cfg(target_arch = "x86_64")]
-    let compat = with_row(pid, |row| row.segs.compat).unwrap_or(false);
+    let ia32 = with_row(pid, |row| row.segs.ia32).unwrap_or(false);
     #[cfg(target_arch = "x86_64")]
-    let (arch, ip, sp, ret, args) = if compat {
+    let (arch, ip, sp, ret, args) = if ia32 {
         (
             AUDIT_ARCH_I386,
             regs.rip,
@@ -2874,8 +2903,9 @@ fn ptrace_set_syscall_info(pid: u64, user_size: u64, data: u64) -> SyscallReturn
             {
                 regs.orig_rax = nr;
                 if nr != u64::MAX {
-                    let compat = with_row(pid, |row| row.segs.compat).unwrap_or(false);
-                    let slots = if compat {
+                    // `syscall_set_arguments` under TS_COMPAT.
+                    let ia32 = with_row(pid, |row| row.segs.ia32).unwrap_or(false);
+                    let slots = if ia32 {
                         [
                             &mut regs.rbx,
                             &mut regs.rcx,

@@ -159,6 +159,12 @@ pub struct TaskCputime {
     avx512_cycles: AtomicU64,
     /// Its pressure-stall state (`psi_flags`).
     pub(crate) psi: crate::psi::PsiTask,
+    /// Restartable-sequence events (Linux `task_struct::rseq.event`), set
+    /// where the task is switched in and tested on its way to user mode.
+    pub(crate) rseq: crate::rseq::Events,
+    /// Its concurrency id in its address space (`task_struct::mm_cid`),
+    /// handed over where it is switched in and out.
+    pub(crate) mm_cid: crate::mm_cid::TaskCid,
 }
 
 const _: () = assert!(core::mem::align_of::<TaskCputime>() > WORD_FLAGS);
@@ -210,6 +216,8 @@ impl TaskCputime {
             #[cfg(target_arch = "x86_64")]
             avx512_cycles: AtomicU64::new(0),
             psi: crate::psi::PsiTask::new(),
+            rseq: crate::rseq::Events::new(),
+            mm_cid: crate::mm_cid::TaskCid::new(),
         }
     }
 
@@ -376,6 +384,31 @@ impl TaskCputime {
     /// the `nice` column (`account_user_time`) from its next user entry.
     pub fn set_nice(&self, nice: i8) {
         self.nice.store(nice > 0, Ordering::Relaxed);
+    }
+
+    /// The CPU whose cell last made this task current, `u32::MAX` before
+    /// its first run (`task_cpu`).
+    #[inline]
+    pub(crate) fn cpu_load(&self) -> u32 {
+        self.cpu.load(Ordering::Acquire)
+    }
+
+    /// Record `cpu` as the task's CPU, returning the one it had.
+    #[inline]
+    pub(crate) fn cpu_swap(&self, cpu: u32) -> u32 {
+        self.cpu.swap(cpu, Ordering::AcqRel)
+    }
+
+    /// Its restartable-sequence event word (see [`crate::rseq`]).
+    #[inline]
+    pub fn rseq_events(&self) -> u8 {
+        self.rseq.load()
+    }
+
+    /// `task_mm_cid`: its concurrency id (see [`crate::mm_cid`]).
+    #[inline]
+    pub fn mm_cid(&self) -> u32 {
+        crate::rseq::mm_cid_of(self)
     }
 
     /// Set or clear the task's Speculative Store Bypass Disable request
@@ -725,18 +758,41 @@ unsafe fn transition(next: impl FnOnce(ContextWord) -> ContextWord) -> ContextWo
         new |= WORD_NICE;
     }
     if new != old {
-        cell.cur.store(new, Ordering::Relaxed);
+        let prev = task_of(old);
+        // The concurrency ids of the tasks leaving and arriving change hands
+        // together with the CPU's current task (Linux `mm_cid_switch_to`),
+        // and the arriving task's CPU is recorded with them.
+        let (moved, cid_changed) = if task != prev {
+            // SAFETY: caller contract — interrupts masked on `cpu`; `prev`
+            // was installed until now and `task` is live while installed.
+            let arrival = unsafe {
+                crate::mm_cid::switch_to(cpu, prev, task, || cell.cur.store(new, Ordering::Relaxed))
+            };
+            (
+                !task.is_null() && arrival.from != cpu as u32,
+                arrival.cid_changed,
+            )
+        } else {
+            cell.cur.store(new, Ordering::Relaxed);
+            (false, false)
+        };
         #[cfg(target_arch = "x86_64")]
-        if task != task_of(old) && crate::cache_allocation::active() {
+        if task != prev && crate::cache_allocation::active() {
             // SAFETY: transition pins the new identity on this CPU.
             let token =
                 unsafe { task.as_ref() }.map_or(0, |t| t.cache_allocation.load(Ordering::Acquire));
             crate::cache_allocation::switch(cpu, token);
         }
-        if !task.is_null() && task != task_of(old) {
-            // SAFETY: caller contract — `task` is live while installed.
-            unsafe { (*task).cpu.store(cpu as u32, Ordering::Release) };
+        if !task.is_null() && task != prev {
             let switched = task as usize != cell.last_switched.load(Ordering::Relaxed);
+            // `rseq_sched_switch_event(next)`, after the migration and the
+            // concurrency id above have marked the ids changed. A task that
+            // comes back to this CPU with nothing run in between was not
+            // switched, as `__schedule` picking `prev` again is not, unless
+            // it was handed another CID meanwhile: Linux changes a CID only
+            // in a context switch, which always raises the event.
+            // SAFETY: caller contract — `task` is live while installed.
+            unsafe { (*task).rseq.switch_in(switched || moved || cid_changed, moved) };
             // SAFETY: caller contract — `task` is live while installed.
             unsafe { (*task).note_arrive(switched, now, cpu, excluded_cycles(cell)) };
             // Speculative Store Bypass follows the task (Linux
@@ -833,6 +889,22 @@ pub(crate) fn with_current_task(f: impl FnOnce(&TaskCputime)) {
             f(task);
         }
     });
+}
+
+/// The task current on this CPU (null for none). The caller keeps the
+/// answer meaningful: with interrupts masked, or for a task that is itself.
+#[inline]
+pub(crate) fn current_task() -> *const TaskCputime {
+    masked(|| task_of(CELLS[this_cpu()].cur.load(Ordering::Relaxed)))
+}
+
+/// The task current on `cpu` (null for none). Only a pointer to compare:
+/// it may be switched out and freed at any time unless the caller pins it.
+#[inline]
+pub(crate) fn cpu_current_task(cpu: usize) -> *const TaskCputime {
+    CELLS.get(cpu).map_or(core::ptr::null(), |cell| {
+        task_of(cell.cur.load(Ordering::Relaxed))
+    })
 }
 
 #[inline]

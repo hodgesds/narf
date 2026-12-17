@@ -172,12 +172,26 @@ accounting before an RT event can request an own-stack user switch; kernel-mode
 user continuations carry a sticky request to completed syscall exit.
 
 Ordinary own-stack user returns (syscall, interrupt, and recoverable exception) call
-`narf_scheduler::stackful::finish_user_return` after releasing handler locks and
-hard-IRQ guards. It may enable interrupts on the task stack to activate queued
-wakes and perform policy-approved rescheduling, then returns with interrupts
-masked. Register/domain restoration keeps that mask until the atomic user
-return instruction. A notification received late in kernel mode therefore
-cannot be consumed by an IPI after the final wake check but before user entry.
+`narf_userspace::rseq::exit_to_user_mode` (the `syscall` instruction's return:
+`narf_userspace::syscall_exit_to_user_mode` on its `UserState`, before
+`sysret_safe_rip`) after releasing handler locks and hard-IRQ guards, with a
+`TrapContext` over the frame the return restores. It runs
+`narf_scheduler::stackful::finish_user_return` and the rseq work (`userspace/`
+§3) in a loop until neither has any. That may enable interrupts on the task
+stack to activate queued wakes, perform policy-approved rescheduling, or write
+the task's rseq area and move its resume address to an rseq abort handler; it
+returns with interrupts masked. Register/domain restoration keeps that mask
+until the atomic user return instruction. A notification received late in
+kernel mode therefore cannot be consumed by an IPI after the final wake check
+but before user entry.
+
+An interrupt or exception taken from user mode whose return does that work
+(x86_64: `scheduler_user_return_allowed` and not the `int 0x80` gate;
+aarch64: any IRQ from EL0 and any synchronous exception from EL0 but SVC)
+calls `narf_scheduler::rseq::note_user_irq` on entry, with interrupts still
+masked (Linux `rseq_note_user_irq_entry`). Every signal frame builder passes
+the address the frame saves, after the restart fixup, through
+`narf_userspace::rseq::signal_frame_ip`.
 
 Boot installs the procfs network snapshot adapters. Each adapter queries the
 network stack using the namespace ID supplied by the open procfs file,
@@ -496,7 +510,7 @@ pub unsafe fn reload_selector_users(modified: u16, &[u64; 3]);
   `narf_cputime_user_exit` before its dispatcher and
   `narf_cputime_sync_el0_return` (masks IRQs; acts only for an EL0 SPSR)
   after it; `rust_aarch64_irq` does the same around an IRQ taken from EL0,
-  the exit after `finish_user_return`.
+  the exit after `exit_to_user_mode`.
 - Each AP receives one contiguous 64 KiB kernel stack before `CPU_ON`. The AP
   entry trampoline uses its physical top with the MMU off, then rebases the
   empty stack to the high direct map before entering Rust. Before entering its
