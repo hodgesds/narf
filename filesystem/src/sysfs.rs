@@ -5978,12 +5978,9 @@ impl DirOps for SysRoot {
         let names = root.child_names();
         let entries: Vec<DirEntry> = names
             .into_iter()
-            .map(|n| {
-                let leaked: &'static str = Box::leak(n.into_boxed_str());
-                DirEntry {
-                    name: leaked.into(),
-                    file_type: FileType::Dir,
-                }
+            .map(|n| DirEntry {
+                name: n.into(),
+                file_type: FileType::Dir,
             })
             .collect();
         Box::new(entries.into_iter())
@@ -6072,9 +6069,8 @@ impl DirOps for SysKobjDir {
         let symlink_names = self.kobj.symlink_names();
         let mut entries: Vec<DirEntry> = Vec::new();
         for n in child_names {
-            let leaked: &'static str = Box::leak(n.into_boxed_str());
             entries.push(DirEntry {
-                name: leaked.into(),
+                name: n.into(),
                 file_type: FileType::Dir,
             });
         }
@@ -6085,9 +6081,8 @@ impl DirOps for SysKobjDir {
             });
         }
         for n in symlink_names {
-            let leaked: &'static str = Box::leak(n.into_boxed_str());
             entries.push(DirEntry {
-                name: leaked.into(),
+                name: n.into(),
                 file_type: FileType::Symlink,
             });
         }

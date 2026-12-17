@@ -3609,3 +3609,28 @@ fn smoke_sysfs_rtc_device() -> TestResult {
     }
 }
 kernel_test_in!("filesystem/sysfs", smoke_sysfs_rtc_device);
+
+/// `DirOps::iter` on a kobject directory names its children and links
+/// with owned strings: each entry frees its name when dropped, so listing
+/// a directory any number of times leaks nothing. It used to leak every
+/// child and link name on every call.
+fn smoke_sysfs_iter_names_are_owned() -> TestResult {
+    use alloc::borrow::Cow;
+    use crate::DirOps;
+    let node = Kobject::new_root("iter-owned");
+    let _child = Kobject::new_child(node.clone(), "child");
+    node.add_symlink("link", "../target");
+    let dir = crate::sysfs::SysKobjDir { kobj: node };
+    let entries: Vec<_> = dir.iter().collect();
+    let owned = |name: &str| {
+        entries
+            .iter()
+            .any(|e| e.name == name && matches!(e.name, Cow::Owned(_)))
+    };
+    if owned("child") && owned("link") {
+        TestResult::Pass
+    } else {
+        TestResult::Fail("iter() did not name the child and link with owned strings")
+    }
+}
+kernel_test_in!("filesystem/sysfs/index", smoke_sysfs_iter_names_are_owned);
