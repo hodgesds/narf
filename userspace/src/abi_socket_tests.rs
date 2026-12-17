@@ -3407,6 +3407,117 @@ kernel_test_in!(
     smoke_abi_socket_abstract_dgram_roundtrip
 );
 
+/// #4095 items 2+3: `unix_may_send` — a datagram socket connected to
+/// a peer refuses third-party sendto/connect with -EPERM — and
+/// datagram shutdown: SHUT_RD purges + EOF recv, SHUT_WR send -EPIPE.
+fn smoke_abi_socket_unix_dgram_may_send_and_shutdown() -> TestResult {
+    const EPERM_ERR: i64 = -1;
+    const EPIPE_ERR: i64 = -32;
+    with_setup(|| {
+        let a = open_unix(SOCK_DGRAM)?;
+        let b = open_unix(SOCK_DGRAM)?;
+        let (addr_a, alen_a) = abstract_sockaddr(b"narf-dgram-may-a");
+        let (addr_b, alen_b) = abstract_sockaddr(b"narf-dgram-may-b");
+        for (fd, addr, alen) in [(a, &addr_a, alen_a), (b, &addr_b, alen_b)] {
+            if call(
+                Syscall::SocketBind.raw(),
+                a2(fd, addr.as_ptr() as u64, alen),
+            )
+            .ok_or("bind status")?
+                != 0
+            {
+                return Err("bind abstract dgram failed");
+            }
+        }
+        // Mutually connect A<->B.
+        for (fd, addr, alen) in [(a, &addr_b, alen_b), (b, &addr_a, alen_a)] {
+            if call(
+                Syscall::SocketConnect.raw(),
+                a2(fd, addr.as_ptr() as u64, alen),
+            )
+            .ok_or("connect status")?
+                != 0
+            {
+                return Err("mutual dgram connect failed");
+            }
+        }
+        // Third party C: sendto and connect to A are both -EPERM.
+        let c = open_unix(SOCK_DGRAM)?;
+        let payload = b"hi";
+        let send_args = SyscallArgs {
+            arg0: c,
+            arg1: payload.as_ptr() as u64,
+            arg2: payload.len() as u64,
+            arg3: 0,
+            arg4: addr_a.as_ptr() as u64,
+            arg5: alen_a,
+        };
+        if call(Syscall::SocketSend.raw(), send_args).ok_or("send status")? != EPERM_ERR {
+            return Err("third-party sendto to connected dgram socket was not EPERM");
+        }
+        if call(
+            Syscall::SocketConnect.raw(),
+            a2(c, addr_a.as_ptr() as u64, alen_a),
+        )
+        .ok_or("connect status")?
+            != EPERM_ERR
+        {
+            return Err("third-party connect to connected dgram socket was not EPERM");
+        }
+        // The connected peer still sends; A receives it.
+        if call(
+            Syscall::SocketSend.raw(),
+            a3(b, payload.as_ptr() as u64, 2, 0),
+        )
+        .ok_or("peer send status")?
+            != 2
+        {
+            return Err("connected peer send failed");
+        }
+        let mut rbuf = [0u8; 8];
+        if call(
+            Syscall::SocketRecv.raw(),
+            a3(a, rbuf.as_mut_ptr() as u64, rbuf.len() as u64, 0),
+        )
+        .ok_or("recv status")?
+            != 2
+        {
+            return Err("peer datagram not received");
+        }
+        // shutdown(SHUT_RD) on A: recv reports EOF (0), not EAGAIN.
+        if call(Syscall::SocketShutdown.raw(), a1(a, 0)).ok_or("shutdown status")? != 0 {
+            return Err("dgram shutdown(SHUT_RD) failed");
+        }
+        if call(
+            Syscall::SocketRecv.raw(),
+            a3(a, rbuf.as_mut_ptr() as u64, rbuf.len() as u64, 0),
+        )
+        .ok_or("recv status")?
+            != 0
+        {
+            return Err("recv after dgram SHUT_RD was not EOF");
+        }
+        // shutdown(SHUT_WR) on B: send is -EPIPE.
+        if call(Syscall::SocketShutdown.raw(), a1(b, 1)).ok_or("shutdown status")? != 0 {
+            return Err("dgram shutdown(SHUT_WR) failed");
+        }
+        if call(
+            Syscall::SocketSend.raw(),
+            a3(b, payload.as_ptr() as u64, 2, 0),
+        )
+        .ok_or("send status")?
+            != EPIPE_ERR
+        {
+            return Err("send after dgram SHUT_WR was not EPIPE");
+        }
+        Ok(())
+    })
+}
+kernel_test_in!(
+    "syscall_abi/socket",
+    smoke_abi_socket_unix_dgram_may_send_and_shutdown
+);
+
 /// A bound AF_UNIX datagram socket (the shape of systemd's
 /// `$NOTIFY_SOCKET`) must retain an EPOLLET edge across a drain/refill even
 /// when no epoll scan observes its inbox empty. Connected socketpairs use
