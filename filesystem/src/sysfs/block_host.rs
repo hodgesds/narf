@@ -438,18 +438,13 @@ fn materialize_nvme(c: &NvmeController) {
         ("rescan_controller", c.rescan_controller),
     ] {
         let instance = c.instance;
-        kobject_add_writable_attr(
-            &node,
-            attr,
-            alloc::string::String::new,
-            move |_buf| {
-                if store(instance) {
-                    Ok(())
-                } else {
-                    Err(crate::FsError::Io(narf_block::BlockError::IOError))
-                }
-            },
-        );
+        kobject_add_writable_attr(&node, attr, alloc::string::String::new, move |_buf| {
+            if store(instance) {
+                Ok(())
+            } else {
+                Err(crate::FsError::Io(narf_block::BlockError::IOError))
+            }
+        });
         node.modes.lock().insert(attr, 0o200);
     }
     let root = get_root();
