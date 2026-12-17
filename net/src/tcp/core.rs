@@ -984,7 +984,28 @@ impl Tcb {
                 .tx_wait_since_cycles
                 .saturating_add(narf_scheduler::narf_time::ns_to_cycles(TX_WAIT_PROBE_NS)));
         }
-        if self.keepalive_enabled && self.state == TcpState::Established {
+        // `TCP_USER_TIMEOUT` (`icsk_user_timeout`): unacked data may
+        // not outlive the timeout without ACK progress. The clock
+        // starts at the later of the last ACK progress
+        // (`icsk_ack.lrcvtime`) and the oldest unacked segment's
+        // first transmission, so data queued after a long idle gets
+        // its full timeout. `tick_user_timeout` acts on this.
+        if self.user_timeout_ns != 0 {
+            if let Some(oldest) = self.retx_queue.front() {
+                let base = self.last_progress_cycles.max(oldest.sent_at_cycles);
+                at(base
+                    .saturating_add(narf_scheduler::narf_time::ns_to_cycles(
+                        self.user_timeout_ns,
+                    ))
+                    .max(1));
+            }
+        }
+        // Linux `tcp_keepalive_timer` probes ESTABLISHED and
+        // CLOSE-WAIT alike: a half-closed connection whose peer then
+        // dies is still detected.
+        if self.keepalive_enabled
+            && matches!(self.state, TcpState::Established | TcpState::CloseWait)
+        {
             let idle = narf_scheduler::narf_time::ns_to_cycles(self.keepalive_idle_ns);
             let intvl = narf_scheduler::narf_time::ns_to_cycles(self.keepalive_intvl_ns);
             at(self
@@ -3369,6 +3390,7 @@ pub fn setsockopt_int(id: u32, opt: i32, val: i32) -> Result<(), ()> {
         }
         TCP_USER_TIMEOUT => {
             t.user_timeout_ns = (val as u64).saturating_mul(1_000_000);
+            t.tcp_timer_reduce();
         }
         TCP_QUICKACK => {
             if val != 0 {
@@ -4483,6 +4505,8 @@ pub fn tick_retransmit(arc: &Arc<IrqSafeSpinLock<Tcb>>) {
     // A connection still waiting on its device after the probe interval
     // tries again by itself.
     tick_tx_wait(arc);
+    // TCP_USER_TIMEOUT bound on unacked data.
+    tick_user_timeout(arc);
     // Also pump delayed ACKs that timed out.
     tick_delayed_ack(arc);
     // Persist timer for zero-window probing.
@@ -4722,6 +4746,33 @@ fn send_persist_probe(arc: &Arc<IrqSafeSpinLock<Tcb>>) {
     emit_tcb_frame(arc, &iface, frame, offload_meta(&iface, None, false));
 }
 
+/// `TCP_USER_TIMEOUT` enforcement (Linux `tcp_retransmit_timer`:
+/// when the time since the last ACK progress exceeds
+/// `icsk_user_timeout` while data is unacked, `tcp_write_err`
+/// aborts the connection instead of waiting out the retransmit
+/// give-up). The clock base matches `next_timer_cycles`: the later
+/// of last ACK progress and the oldest unacked segment's first
+/// transmission.
+fn tick_user_timeout(arc: &Arc<IrqSafeSpinLock<Tcb>>) {
+    let err = {
+        let t = arc.lock();
+        if t.user_timeout_ns == 0 {
+            return;
+        }
+        let Some(oldest) = t.retx_queue.front() else {
+            return;
+        };
+        let base = t.last_progress_cycles.max(oldest.sent_at_cycles);
+        let deadline =
+            base.saturating_add(narf_scheduler::narf_time::ns_to_cycles(t.user_timeout_ns));
+        if narf_scheduler::narf_time::now_cycles() < deadline {
+            return;
+        }
+        write_err(&t)
+    };
+    abort_tcb(arc, err, DropCause::RetransmitGiveUp);
+}
+
 fn tick_keepalive(arc: &Arc<IrqSafeSpinLock<Tcb>>) {
     let (enabled, idle, intvl, cnt, probes, last_prog, state) = {
         let t = arc.lock();
@@ -4735,7 +4786,8 @@ fn tick_keepalive(arc: &Arc<IrqSafeSpinLock<Tcb>>) {
             t.state,
         )
     };
-    if !enabled || state != TcpState::Established {
+    // Linux `tcp_keepalive_timer` also probes CLOSE-WAIT.
+    if !enabled || !matches!(state, TcpState::Established | TcpState::CloseWait) {
         return;
     }
     let now = narf_scheduler::narf_time::now_cycles();

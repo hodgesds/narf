@@ -1211,6 +1211,88 @@ fn smoke_keepalive_after_two_hour_idle() -> TestResult {
 }
 kernel_test_in!("net/tcp/timer", smoke_keepalive_after_two_hour_idle);
 
+// Smoke 17b — Keepalive also probes CLOSE-WAIT (#4083 item 3): Linux
+// `tcp_keepalive_timer` does not stop at the peer's FIN.
+fn smoke_keepalive_close_wait() -> TestResult {
+    const IFACE: &str = "tcp-timer-s17b";
+    const LOCAL_IP: [u8; 4] = [10, 0, 56, 2];
+    const GW: [u8; 4] = [10, 0, 56, 2];
+    timer_full_reset(IFACE, LOCAL_IP, GW);
+    let (listen_id, child_id, _) =
+        match establish_server_side(LOCAL_IP, 56_002, 56_101, 0x1601_0000) {
+            Ok(t) => t,
+            Err(e) => return TestResult::Fail(e),
+        };
+    let now_cyc = narf_scheduler::narf_time::now_cycles();
+    let idle_cycles = narf_scheduler::narf_time::ns_to_cycles(KEEPALIVE_IDLE_NS);
+    __with_tcb_mut(child_id, |t| {
+        t.state = TcpState::CloseWait;
+        t.keepalive_enabled = true;
+        t.keepalive_idle_ns = KEEPALIVE_IDLE_NS;
+        t.keepalive_intvl_ns = 75_000_000_000;
+        t.keepalive_cnt = 9;
+        t.keepalive_probes_sent = 0;
+        t.last_progress_cycles = now_cyc.wrapping_sub(idle_cycles.saturating_add(1));
+    });
+    let _ = timer_drain_captured();
+    if let Some(arc) = lookup_tcb(child_id) {
+        tick_retransmit(&arc);
+    }
+    if timer_drain_captured().is_empty() {
+        return TestResult::Fail("no keepalive probe in CLOSE-WAIT");
+    }
+    if __with_tcb(child_id, |t| t.keepalive_probes_sent).unwrap_or(0) == 0 {
+        return TestResult::Fail("keepalive_probes_sent not incremented in CLOSE-WAIT");
+    }
+    let _ = close(child_id);
+    let _ = close(listen_id);
+    TestResult::Pass
+}
+kernel_test_in!("net/tcp/timer", smoke_keepalive_close_wait);
+
+// Smoke 17c — TCP_USER_TIMEOUT aborts unacked data (#4083 item 1):
+// stored-only before; now the retransmit timer bounds it.
+fn smoke_tcp_user_timeout_aborts_unacked() -> TestResult {
+    const IFACE: &str = "tcp-timer-s17c";
+    const LOCAL_IP: [u8; 4] = [10, 0, 56, 3];
+    const GW: [u8; 4] = [10, 0, 56, 3];
+    timer_full_reset(IFACE, LOCAL_IP, GW);
+    let (listen_id, child_id, _) =
+        match establish_server_side(LOCAL_IP, 56_003, 56_102, 0x1602_0000) {
+            Ok(t) => t,
+            Err(e) => return TestResult::Fail(e),
+        };
+    if send(child_id, &[0xABu8; 10]).is_err() {
+        return TestResult::Fail("send failed");
+    }
+    if __with_tcb(child_id, |t| t.retx_queue.is_empty()).unwrap_or(true) {
+        return TestResult::Fail("no unacked segment queued");
+    }
+    // 1 s user timeout; last ACK progress and the oldest unacked
+    // segment are both 2 s old, so the next tick must abort rather
+    // than retransmit.
+    let now_cyc = narf_scheduler::narf_time::now_cycles();
+    let two_sec = narf_scheduler::narf_time::ns_to_cycles(2_000_000_000);
+    __with_tcb_mut(child_id, |t| {
+        t.user_timeout_ns = 1_000_000_000;
+        t.last_progress_cycles = now_cyc.wrapping_sub(two_sec);
+        if let Some(seg) = t.retx_queue.front_mut() {
+            seg.sent_at_cycles = now_cyc.wrapping_sub(two_sec);
+        }
+        // Keep the RTO itself from firing first in this tick.
+        t.retx_deadline_cycles = now_cyc.saturating_add(two_sec);
+    });
+    if let Some(arc) = lookup_tcb(child_id) {
+        tick_retransmit(&arc);
+    }
+    if lookup_tcb(child_id).is_some() {
+        return TestResult::Fail("TCP_USER_TIMEOUT did not abort the connection");
+    }
+    let _ = close(listen_id);
+    TestResult::Pass
+}
+kernel_test_in!("net/tcp/timer", smoke_tcp_user_timeout_aborts_unacked);
+
 // ═══════════════════════════════════════════════════════════════════════════
 // Smoke 18 — TIME-WAIT 2*MSL expiry removes TCB
 // ═══════════════════════════════════════════════════════════════════════════
