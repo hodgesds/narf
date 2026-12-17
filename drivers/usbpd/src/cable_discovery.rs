@@ -274,6 +274,25 @@ impl CableDiscoveryPort {
         self.port.source().set_cable_epr_capability(known, capable);
     }
 
+    /// Report the proven cable current capability (#3719) to
+    /// both engines: the near plug's VBus-current field on
+    /// `Done` (5 A only when the VDO says so), the 3 A default
+    /// on every other terminal outcome and on detach.
+    fn report_current(&self, identity: Option<&CableIdentity>) {
+        use narf_usbpd::sop_prime::VBUS_CURRENT_5A;
+        let cap = match identity {
+            Some(id)
+                if id.near.passive.map(|v| v.vbus_current) == Some(VBUS_CURRENT_5A)
+                    || id.near.active.map(|v| v.vbus_current) == Some(VBUS_CURRENT_5A) =>
+            {
+                narf_usbpd::tcpm::CABLE_CURRENT_5A_MA
+            }
+            _ => narf_usbpd::tcpm::CABLE_CURRENT_DEFAULT_MA,
+        };
+        self.port.sink().set_cable_current_cap_ma(cap);
+        self.port.source().set_cable_current_cap_ma(cap);
+    }
+
     /// The near plug's EPR capability from a decoded identity.
     fn near_epr_capable(identity: &CableIdentity) -> bool {
         identity
@@ -378,6 +397,7 @@ impl CableDiscoveryPort {
                 // Detach clears the EPR hook back to unknown;
                 // the next attach re-discovers.
                 self.report_epr(false, false);
+                self.report_current(None);
             }
             return Ok(CableStep::NotReady);
         }
@@ -399,6 +419,7 @@ impl CableDiscoveryPort {
                         // on this port, so the pending entry
                         // resolves Failed rather than hanging.
                         self.report_epr(true, false);
+                        self.report_current(None);
                         Ok(CableStep::Unsupported)
                     }
                     Err(e) => Err(e),
@@ -416,6 +437,7 @@ impl CableDiscoveryPort {
                         // be EPR-capable, so the pending entry
                         // resolves Failed.
                         self.report_epr(true, false);
+                        self.report_current(None);
                         Ok(CableStep::NotPresent)
                     }
                     AwaitOutcome::Nak => {
@@ -424,12 +446,14 @@ impl CableDiscoveryPort {
                         // proven capability, so an unproven cable
                         // resolves Failed, not pending.
                         self.report_epr(true, false);
+                        self.report_current(None);
                         Ok(CableStep::Failed)
                     }
                     AwaitOutcome::Ack(objs, rev) => {
                         let Some(near) = Self::decode_plug(&objs, rev) else {
                             *state = CableState::Failed;
                             self.report_epr(true, false);
+                            self.report_current(None);
                             return Ok(CableStep::Failed);
                         };
                         // Chain into SOP'' only for an active near
@@ -444,6 +468,7 @@ impl CableDiscoveryPort {
                             *self.identity.lock() = Some(identity);
                             *state = CableState::Done;
                             self.report_epr(true, Self::near_epr_capable(&identity));
+                            self.report_current(Some(&identity));
                             return Ok(CableStep::Done(identity));
                         }
                         match self.transmit_discover(SopTarget::SopDoublePrime) {
@@ -464,6 +489,7 @@ impl CableDiscoveryPort {
                                 *self.identity.lock() = Some(identity);
                                 *state = CableState::Done;
                                 self.report_epr(true, Self::near_epr_capable(&identity));
+                                self.report_current(Some(&identity));
                                 Ok(CableStep::Done(identity))
                             }
                             Err(e) => Err(e),
@@ -487,27 +513,32 @@ impl CableDiscoveryPort {
                         let Some(identity) = *self.identity.lock() else {
                             *state = CableState::Failed;
                             self.report_epr(true, false);
+                            self.report_current(None);
                             return Ok(CableStep::Failed);
                         };
                         *state = CableState::Done;
                         self.report_epr(true, Self::near_epr_capable(&identity));
+                        self.report_current(Some(&identity));
                         Ok(CableStep::Done(identity))
                     }
                     AwaitOutcome::Ack(objs, rev) => {
                         let Some(far) = Self::decode_plug(&objs, rev) else {
                             *state = CableState::Failed;
                             self.report_epr(true, false);
+                            self.report_current(None);
                             return Ok(CableStep::Failed);
                         };
                         let Some(mut identity) = *self.identity.lock() else {
                             *state = CableState::Failed;
                             self.report_epr(true, false);
+                            self.report_current(None);
                             return Ok(CableStep::Failed);
                         };
                         identity.far = Some(far);
                         *self.identity.lock() = Some(identity);
                         *state = CableState::Done;
                         self.report_epr(true, Self::near_epr_capable(&identity));
+                        self.report_current(Some(&identity));
                         Ok(CableStep::Done(identity))
                     }
                 }
