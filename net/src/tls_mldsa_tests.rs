@@ -29,6 +29,11 @@
 //!   must finish the handshake for each parameter set and for the
 //!   OpenSSL chain, and refuse a tampered or truncated CertificateVerify
 //!   and a scheme that does not match the key.
+//! - RFC 8446 §4.4.3 on the same server: a CertificateVerify under a
+//!   scheme the client did not offer, or under `rsa_pkcs1_*` (RSA
+//!   CertificateVerify is PSS only), is refused before any signature
+//!   check; an RSA leaf from `tls_sig_api_tests.rs` stands in, with a
+//!   junk signature whose PSS check fails as the control.
 //!
 //! The fixture clock is 2027-01-01; every certificate is valid
 //! 2026-12-16 to 2041-12-16. References: FIPS 204, RFC 9881,
@@ -41,7 +46,10 @@ use narf_crypto::api::{alloc_sig, run_sync, SigTfm};
 use narf_crypto::mldsa::ParamSet;
 use narf_kernel_test::{kernel_test_in, kt_assert, kt_assert_eq, TestResult};
 
-use crate::tls::{GROUP_X25519, SIG_MLDSA44, SIG_MLDSA65, SIG_MLDSA87};
+use crate::tls::{
+    GROUP_X25519, SIG_ECDSA_SECP256R1_SHA256, SIG_MLDSA44, SIG_MLDSA65, SIG_MLDSA87,
+    SIG_RSA_PKCS1_SHA256, SIG_RSA_PSS_RSAE_SHA256,
+};
 use crate::tls_client::{
     aead_seal, derive_handshake_secrets, hkdf_expand_label, Cipher, ClientConfig, TlsClient,
     TlsError, Transport,
@@ -59,6 +67,9 @@ const HOST: &str = "narf.test";
 static ROOT87: &[u8] = include_bytes!("tls_fixtures/mldsa87_root.der");
 static INT65: &[u8] = include_bytes!("tls_fixtures/mldsa65_int.der");
 static LEAF44: &[u8] = include_bytes!("tls_fixtures/mldsa44_leaf.der");
+/// RSA-3072 root and RSA-2048 `example.com` leaf (`api_certs.sh`).
+static RSA_ROOT: &[u8] = include_bytes!("tls_fixtures/rsa3072_pss_root.der");
+static RSA_LEAF: &[u8] = include_bytes!("tls_fixtures/rsa_leaf_sha384.der");
 
 /// `mldsa_certs.sh`'s seeds: 32 bytes `first, first + 1, …`.
 fn seed(first: u8) -> [u8; 32] {
@@ -444,6 +455,8 @@ enum Cv {
     Good,
     FlipBit,
     Truncate,
+    /// This many 0x5a octets instead of a signature.
+    Junk(usize),
 }
 
 /// A TLS 1.3 server over one connection, built from the client's own
@@ -451,7 +464,8 @@ enum Cv {
 /// and queues its whole flight for the client to read.
 struct Server {
     chain: Vec<&'static [u8]>,
-    signer: Key,
+    /// The leaf's ML-DSA signing key; `None` with [`Cv::Junk`].
+    signer: Option<Key>,
     scheme: u16,
     cv: Cv,
     /// Refuse (as a transport failure) a ClientHello that does not
@@ -516,7 +530,7 @@ fn hello_fields(msg: &[u8]) -> Option<([u8; 32], Vec<u16>)> {
 }
 
 impl Server {
-    fn new(chain: Vec<&'static [u8]>, signer: Key, scheme: u16) -> Self {
+    fn new(chain: Vec<&'static [u8]>, signer: Option<Key>, scheme: u16) -> Self {
         Self {
             chain,
             signer,
@@ -575,9 +589,13 @@ impl Server {
         let mut content = vec![0x20u8; 64];
         content.extend_from_slice(b"TLS 1.3, server CertificateVerify\0");
         content.extend_from_slice(&h.digest(&transcript).ok()?);
-        let mut sig = sign(&self.signer, &content)?;
+        let mut sig = match (self.cv, &self.signer) {
+            (Cv::Junk(n), _) => vec![0x5a; n],
+            (_, Some(k)) => sign(k, &content)?,
+            (_, None) => return None,
+        };
         match self.cv {
-            Cv::Good => {}
+            Cv::Good | Cv::Junk(_) => {}
             Cv::FlipBit => sig[100] ^= 0x01,
             Cv::Truncate => {
                 sig.pop();
@@ -636,11 +654,19 @@ impl Transport for Server {
     }
 }
 
-/// The client's configuration: default signature schemes (which offer
-/// ML-DSA), an X25519-only key share, fixed randomness.
-fn client_config<'a>(store: &'a RootStore<'a>) -> ClientConfig<'a> {
+/// The client's configuration for `host`: default signature schemes
+/// (which offer ML-DSA) unless `sig_algs` names others, an X25519-only
+/// key share, fixed randomness.
+fn client_config<'a>(
+    store: &'a RootStore<'a>,
+    host: &'a str,
+    sig_algs: Option<&'a [u16]>,
+) -> ClientConfig<'a> {
     let mut config = ClientConfig::new(store, NOW);
-    config.server_name = Some(HOST);
+    config.server_name = Some(host);
+    if let Some(algs) = sig_algs {
+        config.offered_sig_algs = algs;
+    }
     config.client_random = Some([0x31; 32]);
     config.ephemeral_private = Some([0x42; 32]);
     config.offered_groups = &[GROUP_X25519];
@@ -649,7 +675,11 @@ fn client_config<'a>(store: &'a RootStore<'a>) -> ClientConfig<'a> {
 }
 
 fn handshake(store: &RootStore<'_>, server: Server) -> Result<(), TlsError> {
-    let client = TlsClient::connect(server, client_config(store))?;
+    handshake_with(client_config(store, HOST, None), server)
+}
+
+fn handshake_with(config: ClientConfig<'_>, server: Server) -> Result<(), TlsError> {
+    let client = TlsClient::connect(server, config)?;
     // The handshake completed on the suite the server picked.
     if client.negotiated_cipher() != Some(Cipher::Aes128Gcm) {
         return Err(TlsError::Internal);
@@ -670,7 +700,7 @@ fn tls_mldsa_handshake_each_set() -> TestResult {
         };
         let der = leak(der);
         let store = pinned(der);
-        if let Err(e) = handshake(&store, Server::new(vec![der], signer, scheme)) {
+        if let Err(e) = handshake(&store, Server::new(vec![der], Some(signer), scheme)) {
             narf_console::klog!("tls mldsa {}: handshake {:?}", set.name(), e);
             return TestResult::Fail("ML-DSA handshake");
         }
@@ -687,7 +717,7 @@ fn tls_mldsa_handshake_openssl_chain() -> TestResult {
         return TestResult::Fail("mldsa44 from the leaf's seed");
     };
     let store = pinned(ROOT87);
-    let server = Server::new(vec![LEAF44, INT65], signer, SIG_MLDSA44);
+    let server = Server::new(vec![LEAF44, INT65], Some(signer), SIG_MLDSA44);
     match handshake(&store, server) {
         Ok(()) => TestResult::Pass,
         Err(e) => {
@@ -723,7 +753,7 @@ fn tls_mldsa_handshake_negatives() -> TestResult {
         let Some(signer) = key(ParamSet::MlDsa44, 0x50) else {
             return TestResult::Fail("ML-DSA-44 key from seed");
         };
-        let mut server = Server::new(vec![der], signer, scheme);
+        let mut server = Server::new(vec![der], Some(signer), scheme);
         server.cv = cv;
         let got = handshake(&store, server).err();
         if got != Some(want) {
@@ -734,3 +764,57 @@ fn tls_mldsa_handshake_negatives() -> TestResult {
     TestResult::Pass
 }
 kernel_test_in!("net/tls", tls_mldsa_handshake_negatives);
+
+/// RFC 8446 §4.4.3: the client refuses a valid ML-DSA CertificateVerify
+/// under a scheme it did not offer, and an RSA CertificateVerify under
+/// `rsa_pkcs1_sha256` (offered, for certificates) without checking the
+/// signature — the same junk under `rsa_pss_rsae_sha256` reaches the
+/// PSS check and fails there.
+fn tls_cv_scheme_rules() -> TestResult {
+    let Some(k) = key(ParamSet::MlDsa44, 0x60) else {
+        return TestResult::Fail("ML-DSA-44 key from seed");
+    };
+    let Some(der) = self_signed(&k, Edits::default()) else {
+        return TestResult::Fail("sign the certificate");
+    };
+    let der = leak(der);
+    let store = pinned(der);
+    const NO_MLDSA: &[u16] = &[SIG_RSA_PSS_RSAE_SHA256, SIG_ECDSA_SECP256R1_SHA256];
+    // The control: the same server completes when ML-DSA is offered.
+    let (Some(signer), Some(signer2)) =
+        (key(ParamSet::MlDsa44, 0x60), key(ParamSet::MlDsa44, 0x60))
+    else {
+        return TestResult::Fail("ML-DSA-44 key from seed");
+    };
+    kt_assert_eq!(
+        handshake(&store, Server::new(vec![der], Some(signer), SIG_MLDSA44)),
+        Ok(())
+    );
+    let mut server = Server::new(vec![der], Some(signer2), SIG_MLDSA44);
+    server.require_offer = false;
+    kt_assert_eq!(
+        handshake_with(client_config(&store, HOST, Some(NO_MLDSA)), server),
+        Err(TlsError::DecodeError)
+    );
+
+    // An RSA-2048 leaf: 256-octet junk signatures.
+    let rsa_store = pinned(RSA_ROOT);
+    let cases = [
+        (
+            SIG_RSA_PSS_RSAE_SHA256,
+            TlsError::CertError(X509Error::InvalidSignature),
+        ),
+        (SIG_RSA_PKCS1_SHA256, TlsError::DecodeError),
+    ];
+    for (scheme, want) in cases {
+        let mut server = Server::new(vec![RSA_LEAF], None, scheme);
+        server.cv = Cv::Junk(256);
+        let got = handshake_with(client_config(&rsa_store, "example.com", None), server).err();
+        if got != Some(want) {
+            narf_console::klog!("tls cv scheme {:04x}: got {:?}", scheme, got);
+            return TestResult::Fail("CertificateVerify scheme rule");
+        }
+    }
+    TestResult::Pass
+}
+kernel_test_in!("net/tls", tls_cv_scheme_rules);

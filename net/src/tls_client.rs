@@ -38,7 +38,10 @@
 //! `rsa_pss_rsae_sha256` / `_sha384` / `_sha512`, `ed25519` and
 //! `rsa_pkcs1_sha384` / `_sha512` (every row of
 //! [`crate::tls_crypto::TLS_SCHEMES`]); a scheme whose API algorithm
-//! is missing fails closed when it is used.
+//! is missing fails closed when it is used. The `rsa_pkcs1_*` schemes
+//! are offered for certificate signatures only: as RFC 8446 §4.4.3
+//! requires, a CertificateVerify must use a scheme the client offered,
+//! and an RSA one must be RSASSA-PSS.
 //!
 //! The root store starts empty: there are no baked-in public roots.
 //! Callers provision roots with [`RootStore::add_root_der`] (for
@@ -1195,7 +1198,13 @@ impl<'a, T: Transport> TlsClient<'a, T> {
                     if !saw_certificate {
                         return Err(TlsError::UnexpectedMessage);
                     }
-                    verify_certificate_verify(cipher.hash(), leaf, &body, &self.transcript)?;
+                    verify_certificate_verify(
+                        cipher.hash(),
+                        leaf,
+                        &body,
+                        &self.transcript,
+                        self.config.offered_sig_algs,
+                    )?;
                     self.transcript
                         .extend_from_slice(&handshake_message_bytes(msg_type, &body));
                     saw_cert_verify = true;
@@ -1928,14 +1937,17 @@ fn parse_certificate_message(body: &[u8]) -> Result<(Vec<Certificate<'_>>, LeafK
 /// leaf key and the transcript hash (which excludes this message).
 /// The signature is over `0x20×64 || "TLS 1.3, server
 /// CertificateVerify" || 0x00 || Hash(transcript)`, `Hash` the suite's.
-/// The scheme must be one of [`crate::tls_crypto::TLS_SCHEMES`] for the
-/// leaf's key type; anything else is a protocol violation. A scheme whose
+/// The scheme must be one the client offered (`offered`), one of
+/// [`crate::tls_crypto::TLS_SCHEMES`] for the leaf's key type, and not
+/// `rsa_pkcs1_*` (RSA CertificateVerify is RSASSA-PSS only, RFC 8446
+/// §4.4.3); anything else is a protocol violation. A scheme whose
 /// algorithm has no registered implementation fails closed.
 fn verify_certificate_verify(
     hash: SuiteHash,
     leaf: &LeafKey,
     body: &[u8],
     transcript: &[u8],
+    offered: &[u16],
 ) -> Result<(), TlsError> {
     if body.len() < 4 {
         return Err(TlsError::DecodeError);
@@ -1946,8 +1958,14 @@ fn verify_certificate_verify(
         return Err(TlsError::DecodeError);
     }
     let sig = &body[4..];
+    if !offered.contains(&scheme) {
+        return Err(TlsError::DecodeError);
+    }
     let key = leaf.key();
     let alg = tc::tls_scheme(scheme, &key).ok_or(TlsError::DecodeError)?;
+    if matches!(alg, tc::SigAlgorithm::RsaPkcs1(_)) {
+        return Err(TlsError::DecodeError);
+    }
     let mut content = Vec::with_capacity(64 + 33 + 1 + hash.digest_len());
     content.extend_from_slice(&[0x20u8; 64]);
     content.extend_from_slice(b"TLS 1.3, server CertificateVerify");

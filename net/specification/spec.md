@@ -3524,7 +3524,9 @@ its Ethernet driver brings up a link. References (public-only):
   answer that group. Signature schemes offered: mldsa44, mldsa65,
   mldsa87, rsa_pkcs1_sha256, ecdsa_secp256r1_sha256, ecdsa_secp384r1_sha384,
   ecdsa_secp521r1_sha512, rsa_pss_rsae_sha256/384/512, ed25519,
-  rsa_pkcs1_sha384/512. X.509 (`tls_x509`): `Spki::Rsa { n, e, der }`,
+  rsa_pkcs1_sha384/512. A CertificateVerify under a scheme not in
+  `offered_sig_algs`, or under rsa_pkcs1_* (RFC 8446 §4.4.3: RSA
+  CertificateVerify is PSS only), is `TlsError::DecodeError`. X.509 (`tls_x509`): `Spki::Rsa { n, e, der }`,
   `EcP256` / `EcP384` / `EcP521`, `Ed25519`; `SigAlg::RsaPkcs1(hash)`
   (sha256/384/512WithRSAEncryption), `SigAlg::RsaPss { hash, salt_len
   }` (RFC 4055 parameters read: SHA-256/384/512 with MGF1 over the same
