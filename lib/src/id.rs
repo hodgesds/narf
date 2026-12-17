@@ -89,6 +89,17 @@ impl DomainId {
     /// because the 16-key hardware budget was full.
     pub const BPF: Self = Self::new(14);
     pub const SCRATCH: Self = Self::new(15);
+    /// Frame/TCB confinement key (#4011 S5, docs/FRAME_CONFINEMENT.md).
+    ///
+    /// Deliberately the same key as `SCRATCH`: slice 1 of frame
+    /// confinement reclaims key 15 from the undeclared-module fallback
+    /// behind the `frame_confinement` boot gate, and only once that
+    /// gate is on may TCB pages be tagged with this key. Until then
+    /// the two names alias and nothing may tag a page `FRAME_TCB` --
+    /// a `SCRATCH` module would be allowed into it by `enter_domain`.
+    /// The alias is transitional, not a second allocation: the
+    /// 16-key budget stays full.
+    pub const FRAME_TCB: Self = Self::new(15);
 }
 
 #[cfg(test)]
@@ -107,5 +118,9 @@ mod tests {
         // security-model/ §4.1 — fully spelled out as an integration guard.
         assert_eq!(DomainId::FRAME.raw(), 0);
         assert_eq!(DomainId::SCRATCH.raw(), 15);
+        // #4011 S5 slice 1: FRAME_TCB reclaims SCRATCH's key; the
+        // alias is the transition state, gated in modules::domain.
+        assert_eq!(DomainId::FRAME_TCB.raw(), 15);
+        assert_eq!(DomainId::FRAME_TCB, DomainId::SCRATCH);
     }
 }

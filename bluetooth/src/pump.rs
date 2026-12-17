@@ -2390,6 +2390,13 @@ impl PumpCore {
     /// setup follows on Connection Complete. `Connected` only when
     /// a link to this peer already exists and is unclaimed.
     pub fn sco_connect(&mut self, peer: [u8; 6], voice_setting: u16) -> BtScoConnectResult {
+        // Transparent air coding is mSBC wideband speech: lawful
+        // only when userspace enabled it (mgmt SET_WIDEBAND_SPEECH
+        // 0x0047). Refuse with HCI Unsupported Feature (0x1A)
+        // rather than silently downgrading to CVSD.
+        if voice_setting & 0x0003 == 0x0003 && !crate::mgmt::wideband_speech(self.index as u16) {
+            return BtScoConnectResult::Refused(0x1A);
+        }
         if let Some(failed) = self.take_pending_sco_failure(peer) {
             return failed;
         }
@@ -4920,6 +4927,26 @@ impl PumpCore {
             }
         }
         if status == 0 {
+            // BLOCK_DEVICE enforcement: a blocked peer's link is
+            // dropped at completion, never recorded — inbound
+            // (peripheral-role) and paged alike, as Linux refuses
+            // connections from the hdev blocked list.
+            let mut mgmt_peer = [0u8; 7];
+            mgmt_peer[0] = peer_address_type + 1;
+            mgmt_peer[1..7].copy_from_slice(peer_address);
+            if crate::mgmt::is_blocked(self.index as u16, &mgmt_peer) {
+                let _ = self.send_command(
+                    op::HCI_DISCONNECT,
+                    &gap::build_disconnect(handle, gap::DISCONNECT_REASON_REMOTE_USER),
+                );
+                if central_completed && !auto_completed {
+                    self.fail_outbound_acl_pending(true);
+                }
+                if auto_completed {
+                    self.autoconnect_issue_deferred();
+                }
+                return;
+            }
             if !central_completed {
                 // A peripheral-role link reusing a handle is never
                 // a central link.
@@ -5251,6 +5278,27 @@ impl PumpCore {
                         let mut peer = [0u8; 7];
                         peer[0] = 0; // BR/EDR addresses are public.
                         peer[1..7].copy_from_slice(&cc.bd_addr);
+                        // BLOCK_DEVICE enforcement (see the LE
+                        // completion path): drop, never record.
+                        if crate::mgmt::is_blocked(self.index as u16, &peer) {
+                            let _ = self.send_command(
+                                op::HCI_DISCONNECT,
+                                &gap::build_disconnect(
+                                    cc.handle,
+                                    gap::DISCONNECT_REASON_REMOTE_USER,
+                                ),
+                            );
+                            if classic_completed {
+                                self.fail_outbound_acl_pending(false);
+                            }
+                            self.classic_pairing_connection_complete(
+                                cc.status,
+                                cc.handle,
+                                cc.bd_addr,
+                                cc.link_type,
+                            );
+                            return;
+                        }
                         self.release_handle_claims(cc.handle);
                         self.connections.retain(|c| c.handle != cc.handle);
                         self.connections

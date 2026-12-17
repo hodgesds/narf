@@ -95,7 +95,7 @@ use alloc::vec::Vec;
 use narf_bus::{BusDevice, BusDeviceCap};
 use narf_capabilities::{Cap, Write};
 use narf_io::pool::DmaPool;
-use narf_io::{alloc_coherent, DmaBuffer};
+use narf_io::{DmaBuffer, DmaDevice};
 use narf_lib::cpumask::CpuMask;
 use narf_lib::id::DomainId;
 use narf_lib::sync::IrqSafeSpinLock;
@@ -537,6 +537,7 @@ const TX_POOL_CAP: usize = 32;
 const RX_POOL_CAP: usize = 256;
 
 pub struct VirtioNetPci {
+    dma: DmaDevice,
     common: VirtioRegion,
     notify: VirtioRegion,
     /// Device-specific config region. `None` when the device didn't
@@ -1421,6 +1422,7 @@ impl VirtioNetPci {
         device: &BusDevice,
         _cap: &Cap<BusDeviceCap, Write>,
     ) -> Result<Self, VirtioPciError> {
+        let dma = crate::pci::configure_dma(device)?;
         let cfg_phys = match device.kind {
             narf_bus::BusKind::Pcie { cfg_phys, .. } => cfg_phys.raw(),
             _ => 0,
@@ -1589,7 +1591,7 @@ impl VirtioNetPci {
             // headroom, and bounded by what the device actually supports.
             let qsize = qmax.min(256).next_power_of_two() / 2;
             let qsize = if qsize == 0 { 4 } else { qsize.min(qmax) };
-            let buf = alloc_coherent(4096, DomainId::DRIVER_0)
+            let buf = narf_io::dma_alloc_coherent(&dma, 4096, DomainId::DRIVER_0)
                 .map_err(|_| VirtioPciError::BarMapFailed)?;
             let phys = buf.dma_addr().raw();
             let layout = VirtqueueLayout::new(qsize, phys).ok_or(VirtioPciError::QueueTooSmall)?;
@@ -1727,7 +1729,7 @@ impl VirtioNetPci {
             let mut rx_buffers: Vec<Option<DmaBuffer>> = (0..rx_qsize).map(|_| None).collect();
             let posted = RX_POOL_LEN.min(rx_qsize as usize);
             for _ in 0..posted {
-                let buf = alloc_coherent(4096, DomainId::DRIVER_0)
+                let buf = narf_io::dma_alloc_coherent(&dma, 4096, DomainId::DRIVER_0)
                     .map_err(|_| VirtioPciError::BarMapFailed)?;
                 let phys = buf.dma_addr().raw();
                 let descs = [VirtqDesc {
@@ -1757,8 +1759,13 @@ impl VirtioNetPci {
             // One fixed-capacity recycler per hardware queue pair. Preparation
             // and allocation happen before the queues are exposed; RX/TX and
             // completion paths only pop/push their own queue-local pool.
-            let tx_pool = Arc::new(DmaPool::new(TX_BUF_LEN, DomainId::DRIVER_0, TX_POOL_CAP));
-            let rx_pool = DmaPool::new(4096, DomainId::DRIVER_0, RX_POOL_CAP);
+            let tx_pool = Arc::new(DmaPool::new_for(
+                dma.clone(),
+                TX_BUF_LEN,
+                DomainId::DRIVER_0,
+                TX_POOL_CAP,
+            ));
+            let rx_pool = DmaPool::new_for(dma.clone(), 4096, DomainId::DRIVER_0, RX_POOL_CAP);
 
             pairs.push(QueuePair {
                 rx_qidx,
@@ -1783,7 +1790,7 @@ impl VirtioNetPci {
         // tuple from the optional size_q call earlier.
         let ctrl = match ctrl_setup {
             Some((c_layout, c_layout_buf, _c_qsize, c_notify_off)) => {
-                let ctrl_buf = alloc_coherent(4096, DomainId::DRIVER_0)
+                let ctrl_buf = narf_io::dma_alloc_coherent(&dma, 4096, DomainId::DRIVER_0)
                     .map_err(|_| VirtioPciError::BarMapFailed)?;
                 // SAFETY: Virtqueue::new zeros the layout regions.
                 let mut q = unsafe { Virtqueue::new(c_layout) };
@@ -1857,6 +1864,7 @@ impl VirtioNetPci {
         let _ = link_up_init;
 
         let mut this = Self {
+            dma,
             common,
             notify,
             device_cfg,
@@ -3468,7 +3476,7 @@ impl VirtioNetPci {
         // than an accident of cancelling errors.)
         let hdr = self.rx_hdr_len;
         let total = hdr + payload_len;
-        let mut merged = match alloc_coherent(total, DomainId::DRIVER_0) {
+        let mut merged = match narf_io::dma_alloc_coherent(&self.dma, total, DomainId::DRIVER_0) {
             Ok(b) => b,
             Err(_) => {
                 // Allocation failure must not strand the segments:
@@ -5412,7 +5420,7 @@ mod tx_tests {
     impl TxFixture {
         fn new() -> Result<Self, &'static str> {
             let registers =
-                alloc_coherent(4096, DomainId::DRIVER_0).map_err(|_| "register page")?;
+                narf_io::alloc_coherent(4096, DomainId::DRIVER_0).map_err(|_| "register page")?;
             let region = || VirtioRegion {
                 region: narf_bus::MmioRegion {
                     phys: registers.phys_addr(),
@@ -5429,8 +5437,10 @@ mod tx_tests {
             let mut pairs = Vec::new();
             let mut layouts = Vec::new();
             for n in 0..2 {
-                let rx = alloc_coherent(4096, DomainId::DRIVER_0).map_err(|_| "RX ring page")?;
-                let tx = alloc_coherent(4096, DomainId::DRIVER_0).map_err(|_| "TX ring page")?;
+                let rx = narf_io::alloc_coherent(4096, DomainId::DRIVER_0)
+                    .map_err(|_| "RX ring page")?;
+                let tx = narf_io::alloc_coherent(4096, DomainId::DRIVER_0)
+                    .map_err(|_| "TX ring page")?;
                 let layout =
                     VirtqueueLayout::new(QSIZE, tx.phys_addr().raw()).ok_or("TX layout")?;
                 // SAFETY: tx owns a coherent page containing this entire layout.
@@ -5463,6 +5473,7 @@ mod tx_tests {
                 layouts.push(layout);
             }
             let dev = VirtioNetPci {
+                dma: DmaDevice::coherent(),
                 common: region(),
                 notify: region(),
                 device_cfg: None,
@@ -6505,7 +6516,8 @@ mod tx_tests {
                 tso6: false,
                 uso: false,
             };
-            let mut buf = alloc_coherent(9018, DomainId::DRIVER_0).map_err(|_| "jumbo buf")?;
+            let mut buf =
+                narf_io::alloc_coherent(9018, DomainId::DRIVER_0).map_err(|_| "jumbo buf")?;
             let frame = &mut buf.as_mut_slice()[..9018];
             // Plain arm validates length only; zero-filled content is fine.
             if tx_header_for_frame(frame, narf_net::TxMeta::plain(), profile, 9018).is_err() {
@@ -6548,7 +6560,7 @@ mod tx_tests {
     impl RxFixture {
         fn new(rx_hdr_len: usize, guest_csum: bool, hdr_flags: u8) -> Result<Self, &'static str> {
             let registers =
-                alloc_coherent(4096, DomainId::DRIVER_0).map_err(|_| "register page")?;
+                narf_io::alloc_coherent(4096, DomainId::DRIVER_0).map_err(|_| "register page")?;
             let region = || VirtioRegion {
                 region: narf_bus::MmioRegion {
                     phys: registers.phys_addr(),
@@ -6562,8 +6574,10 @@ mod tx_tests {
                 offset: 0,
                 length: 4096,
             };
-            let rx_page = alloc_coherent(4096, DomainId::DRIVER_0).map_err(|_| "RX ring page")?;
-            let tx_page = alloc_coherent(4096, DomainId::DRIVER_0).map_err(|_| "TX ring page")?;
+            let rx_page =
+                narf_io::alloc_coherent(4096, DomainId::DRIVER_0).map_err(|_| "RX ring page")?;
+            let tx_page =
+                narf_io::alloc_coherent(4096, DomainId::DRIVER_0).map_err(|_| "TX ring page")?;
             let layout =
                 VirtqueueLayout::new(QSIZE, rx_page.phys_addr().raw()).ok_or("RX layout")?;
             // SAFETY: rx_page owns a coherent page containing this entire layout.
@@ -6637,6 +6651,7 @@ mod tx_tests {
             };
             let pairs = alloc::vec![pair];
             let dev = VirtioNetPci {
+                dma: DmaDevice::coherent(),
                 common: region(),
                 notify: region(),
                 device_cfg: None,
@@ -6860,12 +6875,13 @@ mod tx_tests {
             if !pool.prepare() {
                 return Err("rx pool prepare");
             }
-            let small = alloc_coherent(4096, DomainId::DRIVER_0).map_err(|_| "pool buf")?;
+            let small =
+                narf_io::alloc_coherent(4096, DomainId::DRIVER_0).map_err(|_| "pool buf")?;
             fixture.dev.rx_buf_release_on(0, small);
             if pool.available() != 1 {
                 return Err("4 KiB buffer not retained");
             }
-            let big = alloc_coherent(9030, DomainId::DRIVER_0).map_err(|_| "jumbo buf")?;
+            let big = narf_io::alloc_coherent(9030, DomainId::DRIVER_0).map_err(|_| "jumbo buf")?;
             fixture.dev.rx_buf_release_on(0, big);
             if pool.available() != 1 {
                 return Err("oversized reassembled buffer pooled");
@@ -7358,7 +7374,7 @@ mod tx_tests {
     fn smoke_virtio_net_config_change_republishes_link() -> TestResult {
         let run = || -> Result<(), &'static str> {
             let mut fx = TxFixture::new()?;
-            let page = alloc_coherent(4096, DomainId::DRIVER_0).map_err(|_| "cfg page")?;
+            let page = narf_io::alloc_coherent(4096, DomainId::DRIVER_0).map_err(|_| "cfg page")?;
             let region = VirtioRegion {
                 region: narf_bus::MmioRegion {
                     phys: page.phys_addr(),
@@ -7475,7 +7491,7 @@ mod tx_tests {
     fn smoke_virtio_net_announce_gating() -> TestResult {
         let run = || -> Result<(), &'static str> {
             let mut fx = TxFixture::new()?;
-            let page = alloc_coherent(4096, DomainId::DRIVER_0).map_err(|_| "cfg page")?;
+            let page = narf_io::alloc_coherent(4096, DomainId::DRIVER_0).map_err(|_| "cfg page")?;
             let region = VirtioRegion {
                 region: narf_bus::MmioRegion {
                     phys: page.phys_addr(),
@@ -7561,7 +7577,7 @@ mod tx_tests {
     fn smoke_virtio_net_announce_handle_config_change() -> TestResult {
         let run = || -> Result<(), &'static str> {
             let mut fx = TxFixture::new()?;
-            let page = alloc_coherent(4096, DomainId::DRIVER_0).map_err(|_| "cfg page")?;
+            let page = narf_io::alloc_coherent(4096, DomainId::DRIVER_0).map_err(|_| "cfg page")?;
             let region = VirtioRegion {
                 region: narf_bus::MmioRegion {
                     phys: page.phys_addr(),
@@ -7652,7 +7668,7 @@ mod tx_tests {
             use narf_net::pkt_ipv6::{NA_FLAG_OVERRIDE, NA_FLAG_SOLICITED};
 
             let mut fx = TxFixture::new()?;
-            let page = alloc_coherent(4096, DomainId::DRIVER_0).map_err(|_| "cfg page")?;
+            let page = narf_io::alloc_coherent(4096, DomainId::DRIVER_0).map_err(|_| "cfg page")?;
             let region = VirtioRegion {
                 region: narf_bus::MmioRegion {
                     phys: page.phys_addr(),

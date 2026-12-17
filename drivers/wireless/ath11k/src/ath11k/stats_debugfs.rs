@@ -89,6 +89,7 @@ pub fn render_dp_stats(s: &DpStats) -> String {
         rx_dup,
         rx_delivered,
         rx_buf_alloc_fail,
+        rx_refill_retries,
         rx_err_frags_dropped,
         rx_defrag_reinjected,
         rx_defrag_dropped,

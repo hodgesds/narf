@@ -393,6 +393,27 @@ pub struct Tcb {
     pub accept_queue: VecDeque<u32>,
     /// Max accept-queue depth.
     pub backlog: usize,
+    /// When this TCB is in LISTEN state: SYN-RECEIVED children charged
+    /// against `net.ipv4.tcp_max_syn_backlog`. Incremented when a SYN
+    /// is admitted, decremented exactly once per child when it leaves
+    /// SYN-RECEIVED or is removed (see `in_syn_queue`).
+    pub syn_queue_len: usize,
+    /// Listener teardown has begun (`remove_tcb` claimed it): no new
+    /// SYN may claim a queue slot and no child may join the accept
+    /// queue, so the child purge cannot be outrun by a routed SYN.
+    pub listen_stopped: bool,
+    /// On a passive-open child: the listener that owns it until
+    /// `accept` hands it to a socket — SYN-RECEIVED, deferred-accept,
+    /// and accept-queued children all carry it, so listener teardown
+    /// can reset and reap every not-yet-accepted child and a dead
+    /// child's id can be pruned from the queue it sat in. `None` for
+    /// listeners, active opens, and accepted children.
+    pub parent_listener: Option<u32>,
+    /// This child is currently charged to its parent listener's
+    /// `syn_queue_len`. Taken (cleared) by whichever path first moves
+    /// it out of SYN-RECEIVED or removes it, so the charge is released
+    /// exactly once.
+    pub in_syn_queue: bool,
 
     // ── Drop cause + waker bookkeeping ──
     pub drop_cause: Option<DropCause>,
@@ -1115,6 +1136,10 @@ impl Tcb {
             fin_received: false,
             accept_queue: VecDeque::new(),
             backlog: 0,
+            syn_queue_len: 0,
+            listen_stopped: false,
+            parent_listener: None,
+            in_syn_queue: false,
             drop_cause: None,
             last_error: 0,
             sk_err: 0,
@@ -1641,18 +1666,162 @@ pub fn endpoints6(id: u32) -> Option<([u8; 16], u16, [u8; 16], u16)> {
     ))
 }
 
+/// Release a child's SYN-queue charge on its parent listener, exactly
+/// once: whoever takes `in_syn_queue` (the SYN-RECEIVED → ESTABLISHED
+/// transition, or `remove_tcb`) decrements the listener's count. Must
+/// not be called with the child's lock held (lock order is
+/// listener → child elsewhere).
+fn release_syn_charge(arc: &Arc<IrqSafeSpinLock<Tcb>>) {
+    let parent = {
+        let mut t = arc.lock();
+        if !core::mem::take(&mut t.in_syn_queue) {
+            return;
+        }
+        t.parent_listener
+    };
+    if let Some(parent) = parent.and_then(lookup_tcb) {
+        let mut l = parent.lock();
+        l.syn_queue_len = l.syn_queue_len.saturating_sub(1);
+    }
+}
+
+/// Admit one SYN-RECEIVED child to `listen_arc`, charging it against
+/// `net.ipv4.tcp_max_syn_backlog` (Linux `tcp_synq_overflow`). Returns
+/// the listener id to stamp as the child's `parent_listener`, or
+/// `None` when the SYN queue is full or the listener is stopping —
+/// the caller drops the SYN silently (no RST, no SYN cookie yet), so
+/// the peer's SYN retransmit retries once a slot frees. The check and
+/// the charge are one critical section, so concurrent SYNs cannot
+/// over-admit.
+fn claim_syn_slot(listen_arc: &Arc<IrqSafeSpinLock<Tcb>>) -> Option<u32> {
+    let mut l = listen_arc.lock();
+    if l.state != TcpState::Listen
+        || l.listen_stopped
+        || l.syn_queue_len >= narf_lib::sysctl::ipv4::tcp_max_syn_backlog()
+    {
+        return None;
+    }
+    l.syn_queue_len += 1;
+    Some(l.id)
+}
+
+/// Reset and reap a not-yet-accepted child (accept-queue overflow,
+/// deferred-accept overflow, listener teardown): Linux
+/// `tcp_abort_on_overflow` / `inet_csk_listen_stop` semantics — the
+/// peer gets an RST instead of a hung connection, and no TCB or
+/// tombstone is left behind for a socket that never existed.
+///
+/// The child is claimed by taking `parent_listener` under its lock, so
+/// a racing `accept` (which clears the same field) or a second purge
+/// cannot also take it. `expected_parent` is the listener that must
+/// still own it; `None` accepts any owning listener (the overflow
+/// path, where `SO_REUSEPORT` steering may have moved ownership).
+fn reset_and_remove_child(arc: &Arc<IrqSafeSpinLock<Tcb>>, expected_parent: Option<u32>) {
+    let (id, seq, ack, state, owner, syn_charge_taken) = {
+        let mut t = arc.lock();
+        match (expected_parent, t.parent_listener) {
+            (Some(want), Some(owner)) if want == owner => {}
+            (None, Some(_)) => {}
+            _ => return,
+        }
+        let owner = t.parent_listener.take();
+        let syn_charge_taken = core::mem::take(&mut t.in_syn_queue);
+        t.defer_accept_listener = None;
+        t.defer_accept_deadline_cycles = 0;
+        (t.id, t.snd_nxt, t.rcv_nxt, t.state, owner, syn_charge_taken)
+    };
+    // `parent_listener` is already taken, so `remove_tcb` cannot find
+    // the listener to release a SYN-queue charge; do it here.
+    if syn_charge_taken {
+        if let Some(parent) = owner.and_then(lookup_tcb) {
+            let mut l = parent.lock();
+            l.syn_queue_len = l.syn_queue_len.saturating_sub(1);
+        }
+    }
+    if !matches!(state, TcpState::Closed | TcpState::TimeWait) {
+        send_rst(arc, seq, ack, true);
+    }
+    {
+        let mut t = arc.lock();
+        t.state = TcpState::Closed;
+        t.drop_cause = Some(DropCause::PeerReset);
+    }
+    remove_tcb(id);
+    // No socket ever owned this child; drop any tombstone so the id
+    // leaves nothing behind.
+    release(id);
+}
+
+/// `inet_csk_listen_stop`'s queue purge: every not-yet-accepted child
+/// of `listen_id` — SYN-RECEIVED, deferred-accept, and accept-queued —
+/// is reset and reaped. Accepted children have `parent_listener`
+/// cleared and are untouched. Called from `remove_tcb` after the
+/// listener leaves the listen index (no new SYN can be routed to it)
+/// and `listen_stopped` is claimed (no in-flight SYN can claim a
+/// queue slot, and a second teardown does not purge twice).
+fn purge_listener_children(listen_id: u32, accept_queue: &[u32]) {
+    let mut children: Vec<Arc<IrqSafeSpinLock<Tcb>>> = Vec::new();
+    for shard in TCB_TABLE.iter() {
+        // Clone the arcs out under the shard lock; lock TCBs only
+        // after dropping it (no shard → TCB nesting).
+        let arcs: Vec<_> = match shard.lock().as_ref() {
+            Some(m) => m.values().cloned().collect(),
+            None => Vec::new(),
+        };
+        for arc in arcs {
+            if arc.lock().parent_listener == Some(listen_id) {
+                children.push(arc);
+            }
+        }
+    }
+    for &child_id in accept_queue {
+        if child_id != listen_id && !children.iter().any(|c| c.lock().id == child_id) {
+            if let Some(arc) = lookup_tcb(child_id) {
+                children.push(arc);
+            }
+        }
+    }
+    for child in &children {
+        reset_and_remove_child(child, Some(listen_id));
+    }
+}
+
 /// Remove a TCB from the table (and its fast-lookup index entry).
+///
+/// Removing a listener also purges its not-yet-accepted children
+/// (RST + reap), so every listener teardown path — close, shutdown,
+/// disconnect, namespace removal — drops them as Linux
+/// `inet_csk_listen_stop` does. Removing a child prunes its id from
+/// its parent listener's accept queue and releases its SYN-queue
+/// charge, so `accept`/`poll` never see a dead id.
 pub fn remove_tcb(id: u32) {
     // Resolve the TCB first so we can drop its index entry by its
     // (immutable) key. Read fields under the per-TCB lock, then DROP
     // that lock before touching the indexes (no nested locking).
+    let mut accept_queue = Vec::new();
+    let mut parent_listener = None;
+    let mut syn_charge_taken = false;
+    let mut purge_children = false;
     if let Some(arc) = lookup_tcb(id) {
         let (ns, ipv6, is_listen, la, la6, lp, ra, ra6, rp) = {
-            let t = arc.lock();
+            let mut t = arc.lock();
+            let was_listen = t.state == TcpState::Listen;
+            if was_listen && !t.listen_stopped {
+                // Claim teardown before the purge: a SYN already
+                // routed to this listener must not claim a slot (and
+                // leak a child) once teardown has scanned for
+                // children, and a racing second `remove_tcb` must
+                // not purge again.
+                t.listen_stopped = true;
+                purge_children = true;
+                accept_queue = t.accept_queue.iter().copied().collect();
+            }
+            parent_listener = t.parent_listener;
+            syn_charge_taken = core::mem::take(&mut t.in_syn_queue);
             (
                 t.net_ns_id,
                 t.is_ipv6,
-                t.state == TcpState::Listen,
+                was_listen,
                 t.local_addr,
                 t.local_addr6,
                 t.local_port,
@@ -1669,6 +1838,20 @@ pub fn remove_tcb(id: u32) {
             conn_index6_remove((ns, ra6, rp, la6, lp));
         } else {
             conn_index_remove(conn_key(ns, ra, rp, la, lp));
+        }
+        if purge_children {
+            purge_listener_children(id, &accept_queue);
+        }
+    }
+    if let Some(parent_id) = parent_listener {
+        if parent_id != id {
+            if let Some(parent) = lookup_tcb(parent_id) {
+                let mut l = parent.lock();
+                l.accept_queue.retain(|&queued| queued != id);
+                if syn_charge_taken {
+                    l.syn_queue_len = l.syn_queue_len.saturating_sub(1);
+                }
+            }
         }
     }
     if let Some(arc) = lookup_tcb(id) {
@@ -2186,29 +2369,61 @@ pub fn listen6_in(
     Ok(install_tcb(tcb).0)
 }
 
+/// Is `child_id` still a live, unaccepted child of `listen_id`?
+/// Dead ids — aborted/removed children, or one a listener purge has
+/// claimed — are pruned by `accept` and `listen_has_pending` instead
+/// of being handed to userspace as a bogus fd or keeping `poll`
+/// readable on a corpse. Caller holds the listener lock (lock order
+/// listener → child).
+fn accept_child_live(listen_id: u32, child_id: u32) -> Option<Arc<IrqSafeSpinLock<Tcb>>> {
+    let child = lookup_tcb(child_id)?;
+    let live = {
+        let t = child.lock();
+        t.parent_listener == Some(listen_id) && t.state != TcpState::Closed
+    };
+    live.then_some(child)
+}
+
 /// Non-blocking accept. Returns Ok(Some(child_id)) when a new
-/// connection is ready, Ok(None) if the queue is empty.
+/// connection is ready, Ok(None) if the queue is empty. Dead queued
+/// ids are skipped (and dropped) in favour of the next live child.
 pub fn accept(listen_id: u32) -> Result<Option<u32>, ()> {
     let arc = lookup_tcb(listen_id).ok_or(())?;
     let mut t = arc.lock();
     if t.state != TcpState::Listen {
         return Err(());
     }
-    Ok(t.accept_queue.pop_front())
+    while let Some(child_id) = t.accept_queue.pop_front() {
+        if let Some(child) = accept_child_live(listen_id, child_id) {
+            // Ownership passes to the accepting socket: listener
+            // teardown must no longer purge this connection.
+            child.lock().parent_listener = None;
+            return Ok(Some(child_id));
+        }
+    }
+    Ok(None)
 }
 
 /// Non-destructive accept-readiness check: true iff the listener has at
 /// least one completed connection waiting in its accept-queue. Used by
 /// `poll`/`epoll` so an event-driven server (e.g. redis) wakes on an
-/// inbound off-box connection without consuming it.
+/// inbound off-box connection without consuming it. Dead ids at the
+/// head of the queue are pruned so readiness never sticks on one.
 pub fn listen_has_pending(listen_id: u32) -> bool {
-    match lookup_tcb(listen_id) {
-        Some(arc) => {
-            let t = arc.lock();
-            t.state == TcpState::Listen && !t.accept_queue.is_empty()
-        }
-        None => false,
+    let Some(arc) = lookup_tcb(listen_id) else {
+        return false;
+    };
+    let mut t = arc.lock();
+    if t.state != TcpState::Listen {
+        return false;
     }
+    while let Some(&child_id) = t.accept_queue.front() {
+        if accept_child_live(listen_id, child_id).is_some() {
+            return true;
+        }
+        t.accept_queue.pop_front();
+    }
+    false
 }
 
 // ── Public API: connect ─────────────────────────────────────────────
@@ -2465,6 +2680,65 @@ pub fn poll_err_hup(id: u32) -> (bool, bool) {
                 .is_some_and(|t| t.err != 0),
             true,
         ),
+    }
+}
+
+/// `tcp_poll`'s EPOLLRDHUP input: the receive side is shut down
+/// (`RCV_SHUTDOWN`), whether by the peer's FIN, a local `shutdown(SHUT_RD)`,
+/// or teardown (`tcp_done` shuts both ways). This is distinct from
+/// EPOLLHUP, which is TCP_CLOSE only: a peer that half-closed with
+/// `shutdown(SHUT_WR)` leaves this end in CLOSE-WAIT, still able to send
+/// (a WebSocket close reply, say), and must report RDHUP without HUP or
+/// event loops tear the connection down before flushing that reply.
+/// A reaped connection was shut down by `tcp_done`, so it reports RDHUP
+/// alongside the HUP from [`poll_err_hup`].
+pub fn poll_rdhup(id: u32) -> bool {
+    poll_state(id).rdhup
+}
+
+/// Every `tcp_poll` input for one connection, sampled under one TCB lock.
+/// The readiness wake path runs per RX event; sampling readable, writable,
+/// error, hangup and RDHUP through separate lookups multiplied that cost.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct PollState {
+    pub readable: bool,
+    pub writable: bool,
+    pub err: bool,
+    pub hup: bool,
+    pub rdhup: bool,
+}
+
+/// See [`PollState`]. A reaped connection is readable and writable (the
+/// retry reports EOF/EPIPE), hung up, and RDHUP, with the tombstone's
+/// error if one is still pending.
+pub fn poll_state(id: u32) -> PollState {
+    match lookup_tcb(id) {
+        Some(arc) => {
+            let t = arc.lock();
+            PollState {
+                readable: t.user_can_read(),
+                writable: t.user_can_write(),
+                err: t.sk_err != 0,
+                hup: t.state == TcpState::Closed,
+                rdhup: t.fin_received
+                    || t.rcv_shutdown
+                    || matches!(
+                        t.state,
+                        TcpState::CloseWait | TcpState::Closed | TcpState::TimeWait
+                    ),
+            }
+        }
+        None => PollState {
+            readable: true,
+            writable: true,
+            err: TOMBSTONES
+                .lock()
+                .as_ref()
+                .and_then(|m| m.get(&id))
+                .is_some_and(|t| t.err != 0),
+            hup: true,
+            rdhup: true,
+        },
     }
 }
 
@@ -5414,6 +5688,13 @@ fn accept_into_listen(
     };
     // Resolution may be pending; queue the SYN-ACK on the route's device.
     let mac = crate::arp_cache::lookup(&dev.name, nexthop).unwrap_or([0; 6]);
+    // Bound half-open children per listener (`tcp_max_syn_backlog`):
+    // past the bound the SYN is dropped, not answered — no full child
+    // TCB is allocated for a SYN flood to pin, and the peer's SYN
+    // retransmit is the retry (no SYN cookies yet).
+    let Some(parent_listener) = claim_syn_slot(listen_arc) else {
+        return;
+    };
     let id = fresh_tcb_id();
     // `tcp_v4_init_seq`: our address and port first.
     let iss = secure_tcp_seq(net_ns_id, dst, src, hdr.dst_port, hdr.src_port);
@@ -5424,6 +5705,8 @@ fn accept_into_listen(
     child.max_pacing_rate = max_pacing_rate;
     child.oif = oif;
     child.egress = Some(dev.into());
+    child.parent_listener = Some(parent_listener);
+    child.in_syn_queue = true;
     child.state = TcpState::SynReceived;
     child.irs = hdr.sequence;
     child.rcv_nxt = hdr.sequence.wrapping_add(1);
@@ -5481,12 +5764,18 @@ fn accept_into_listen6(
     let Some(mac) = crate::ipv6::ndp::neigh_lookup_in(net_ns_id, &iface_name, &neighbor) else {
         return;
     };
+    // Same per-listener SYN-RECEIVED bound as IPv4: drop past it.
+    let Some(parent_listener) = claim_syn_slot(listen_arc) else {
+        return;
+    };
     let id = fresh_tcb_id();
     let iss = secure_tcpv6_seq(net_ns_id, dst, src, hdr.dst_port, hdr.src_port);
     let mut child =
         Tcb::new_active6(id, dst, hdr.dst_port, src, hdr.src_port, mac, iss).with_net_ns(net_ns_id);
     child.priority = priority;
     child.max_pacing_rate = max_pacing_rate;
+    child.parent_listener = Some(parent_listener);
+    child.in_syn_queue = true;
     child.state = TcpState::SynReceived;
     child.irs = hdr.sequence;
     child.rcv_nxt = hdr.sequence.wrapping_add(1);
@@ -5781,6 +6070,9 @@ fn handle_in_syn_received(arc: &Arc<IrqSafeSpinLock<Tcb>>, hdr: &TcpHeader, payl
         t.last_progress_cycles = narf_scheduler::narf_time::now_cycles();
         t.tcp_timer_reduce();
     }
+    // No longer half-open: free the SYN-queue slot for the next SYN.
+    // (A simultaneous open was never charged; this is a no-op there.)
+    release_syn_charge(arc);
     let win = rcv_window(arc);
     let mut advanced = false;
     if !payload.is_empty() {
@@ -5848,6 +6140,7 @@ fn add_to_listener_accept_queue(arc: &Arc<IrqSafeSpinLock<Tcb>>, has_data: bool)
         remote_port,
         oif,
         id,
+        parent_listener,
     ) = {
         let t = arc.lock();
         (
@@ -5861,8 +6154,13 @@ fn add_to_listener_accept_queue(arc: &Arc<IrqSafeSpinLock<Tcb>>, has_data: bool)
             t.remote_port,
             t.oif,
             t.id,
+            t.parent_listener,
         )
     };
+    // Only a passive-open child joins an accept queue. A simultaneous
+    // open completing here is an active connect(2) owned by its
+    // socket; queueing (or overflow-resetting) it would steal it.
+    parent_listener?;
     // EVERY LISTEN TCB on this (addr, port). Normally exactly one, but a
     // `SO_REUSEPORT`/`SO_REUSEADDR` server (e.g. a multithreaded daemon
     // with one listener per worker thread, each its own kernel TCB)
@@ -5876,7 +6174,13 @@ fn add_to_listener_accept_queue(arc: &Arc<IrqSafeSpinLock<Tcb>>, has_data: bool)
         group
     };
     let listen_arc = match group.len() {
-        0 => return None,
+        // The listener is gone (closed mid-handshake, purge already
+        // claimed or about to claim this child): reset and reap it
+        // rather than leaving an established orphan with no owner.
+        0 => {
+            reset_and_remove_child(arc, None);
+            return None;
+        }
         // Single listener: the common, non-REUSEPORT case — no steering.
         1 => group[0].clone(),
         // Multiple listeners (REUSEPORT group): steer this flow to one of
@@ -5892,21 +6196,33 @@ fn add_to_listener_accept_queue(arc: &Arc<IrqSafeSpinLock<Tcb>>, has_data: bool)
         }
     };
     let mut l = listen_arc.lock();
-    if l.defer_accept_secs != 0 && !has_data {
-        let timeout = narf_scheduler::narf_time::ns_to_cycles(
-            (l.defer_accept_secs as u64).saturating_mul(1_000_000_000),
-        );
-        let mut child = arc.lock();
-        child.defer_accept_listener = Some(l.id);
-        child.defer_accept_deadline_cycles =
-            narf_scheduler::narf_time::now_cycles().wrapping_add(timeout);
-        child.tcp_timer_reduce();
-        return None;
+    if l.state == TcpState::Listen && !l.listen_stopped {
+        if l.defer_accept_secs != 0 && !has_data {
+            let timeout = narf_scheduler::narf_time::ns_to_cycles(
+                (l.defer_accept_secs as u64).saturating_mul(1_000_000_000),
+            );
+            let mut child = arc.lock();
+            // Ownership follows REUSEPORT steering to this listener.
+            child.parent_listener = Some(l.id);
+            child.defer_accept_listener = Some(l.id);
+            child.defer_accept_deadline_cycles =
+                narf_scheduler::narf_time::now_cycles().wrapping_add(timeout);
+            child.tcp_timer_reduce();
+            return None;
+        }
+        if l.accept_queue.len() < l.backlog {
+            arc.lock().parent_listener = Some(l.id);
+            l.accept_queue.push_back(id);
+            return Some(l.id);
+        }
     }
-    if l.accept_queue.len() < l.backlog {
-        l.accept_queue.push_back(id);
-    }
-    Some(l.id)
+    // Accept queue full (or the listener is stopping): reset and reap
+    // the child — Linux `tcp_abort_on_overflow` — instead of leaving
+    // an established TCB with no owner and no reaping timer, and do
+    // not notify the listener as if a connection had queued.
+    drop(l);
+    reset_and_remove_child(arc, None);
+    None
 }
 
 fn complete_deferred_accept(arc: &Arc<IrqSafeSpinLock<Tcb>>) {
@@ -5919,13 +6235,24 @@ fn complete_deferred_accept(arc: &Arc<IrqSafeSpinLock<Tcb>>) {
         (listener_id, child.id)
     };
     let Some(listener) = lookup_tcb(listener_id) else {
+        // Listener closed while this child was deferred: reset and
+        // reap it instead of orphaning an established TCB.
+        reset_and_remove_child(arc, Some(listener_id));
         return;
     };
     let mut listener = listener.lock();
-    if listener.state == TcpState::Listen && listener.accept_queue.len() < listener.backlog {
+    if listener.state == TcpState::Listen
+        && !listener.listen_stopped
+        && listener.accept_queue.len() < listener.backlog
+    {
         listener.accept_queue.push_back(child_id);
         drop(listener);
         crate::readiness::notify(listener_id as u64);
+    } else {
+        // Deferred-accept overflow (or stopping listener): same
+        // reset-and-reap as accept-queue overflow, no notification.
+        drop(listener);
+        reset_and_remove_child(arc, Some(listener_id));
     }
 }
 

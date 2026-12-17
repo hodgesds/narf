@@ -35,7 +35,7 @@ use alloc::vec::Vec;
 
 use narf_bus::{BusDevice, BusDeviceCap};
 use narf_capabilities::{Cap, Write};
-use narf_io::{alloc_coherent, DmaBuffer};
+use narf_io::{DmaBuffer, DmaDevice};
 use narf_lib::id::DomainId;
 use narf_lib::sync::IrqSafeSpinLock;
 
@@ -91,6 +91,7 @@ impl VirtioFsPci {
         device: &BusDevice,
         _cap: &Cap<BusDeviceCap, Write>,
     ) -> Result<Self, VirtioPciError> {
+        let dma = crate::pci::configure_dma(device)?;
         // SAFETY: bounded cap-list walk.
         let caps: VirtioCaps = unsafe { discover(device) }?;
         let device_cap = caps.device_cfg.ok_or(VirtioPciError::NoCommonCfg)?;
@@ -163,10 +164,10 @@ impl VirtioFsPci {
         }
 
         // SAFETY: identity-mapped MMIO.
-        let (hi_buf, hiprio, _) = unsafe { setup_queue(&common, HIPRIO_IDX) }?;
+        let (hi_buf, hiprio, _) = unsafe { setup_queue(&dma, &common, HIPRIO_IDX) }?;
         let (req_buf, requestq, request_notify_off) =
             // SAFETY: identity-mapped MMIO.
-            unsafe { setup_queue(&common, REQUEST_IDX_0) }?;
+            unsafe { setup_queue(&dma, &common, REQUEST_IDX_0) }?;
 
         // SAFETY: same.
         unsafe {
@@ -179,8 +180,8 @@ impl VirtioFsPci {
             );
         }
 
-        let pool =
-            alloc_coherent(8192, DomainId::DRIVER_0).map_err(|_| VirtioPciError::BarMapFailed)?;
+        let pool = narf_io::dma_alloc_coherent(&dma, 8192, DomainId::DRIVER_0)
+            .map_err(|_| VirtioPciError::BarMapFailed)?;
         // SAFETY: page-sized DMA.
         unsafe {
             core::ptr::write_bytes(pool.cpu_mut_ptr::<u8>(), 0, 8192);
@@ -481,6 +482,7 @@ impl VirtioFsPci {
 }
 
 unsafe fn setup_queue(
+    dma: &DmaDevice,
     common: &VirtioRegion,
     idx: u16,
 ) -> Result<(DmaBuffer, Virtqueue, u16), VirtioPciError> {
@@ -494,7 +496,8 @@ unsafe fn setup_queue(
     }
     let qsize = qsize_max.min(64).next_power_of_two() / 2;
     let qsize = if qsize == 0 { 4 } else { qsize.min(qsize_max) };
-    let buf = alloc_coherent(4096, DomainId::DRIVER_0).map_err(|_| VirtioPciError::BarMapFailed)?;
+    let buf = narf_io::dma_alloc_coherent(dma, 4096, DomainId::DRIVER_0)
+        .map_err(|_| VirtioPciError::BarMapFailed)?;
     let layout =
         VirtqueueLayout::new(qsize, buf.dma_addr().raw()).ok_or(VirtioPciError::QueueTooSmall)?;
     // SAFETY: identity-mapped MMIO.

@@ -13,8 +13,11 @@
 //! `eax = BOOT_MAGIC`, `ebx = boot_params`, so the slide / relocation /
 //! paging bring-up is the one the PVH and multiboot2 paths already
 //! exercise, and `parse_raw` discriminates on the magic. This module is
-//! the parser behind that magic, plus the setup-header builder the
-//! image post-processor (slice 1b) will stamp into the bzImage file.
+//! the parser behind that magic. The setup-header byte layout itself
+//! lives in `narf_boot_protocol::bzimage`, shared with the slice-1b
+//! image post-processor (`cargo narf build bzimage`) that stamps the
+//! header into the emitted file: one writer, one reader, so the
+//! header the build emits is the header this parser validates.
 //!
 //! The parser core ([`parse_zero_page`]) is a pure function over the
 //! 4096-byte zero page: every read is a bounded, checked offset into
@@ -68,38 +71,21 @@ pub const BOOT_MAGIC: u64 = 0x4e42_5a49;
 /// Size of `struct boot_params`. The zero page is one page by ABI.
 pub const ZERO_PAGE_SIZE: usize = 4096;
 
-/// Offset of `struct setup_header` inside the zero page (and inside
-/// the bzImage file).
-pub const SETUP_HEADER_OFFSET: usize = 0x1f1;
-
-/// End of the setup header at protocol 2.12+ (`kernel_info_offset`
-/// included). The builder writes exactly `[0x1f1, 0x26c)`.
-pub const SETUP_HEADER_END: usize = 0x26c;
-
-/// Oldest boot protocol whose fields this parser relies on
-/// (`xloadflags` arrived in 2.12).
-pub const PROTOCOL_MIN: u16 = 0x020c;
-
-/// Protocol version the builder stamps. 2.12 is the floor above; we
-/// claim no field newer than that.
-pub const PROTOCOL_VERSION: u16 = 0x020c;
-
-/// `xloadflags`: a 64-bit entry exists at `code32_start + 0x200`.
-pub const XLF_KERNEL_64: u16 = 1 << 0;
-
-/// `loadflags`: the protected-mode kernel is loaded high (above
-/// 1 MiB), which `pref_address` = 256 MiB always is.
-pub const LOADED_HIGH: u8 = 1 << 0;
+/// The setup-header layout, builder and reader are shared with the
+/// host image post-processor; see `narf_boot_protocol::bzimage` for
+/// the honesty contract on the fixed fields (`relocatable = 0`,
+/// `xloadflags = XLF_KERNEL_64` only, loader-filled initrd/cmdline).
+pub use narf_boot_protocol::bzimage::{
+    SetupHeader, SetupParams, LOADED_HIGH, PROTOCOL_MIN, PROTOCOL_VERSION, SETUP_HEADER_END,
+    SETUP_HEADER_OFFSET, XLF_KERNEL_64,
+};
 
 /// `e820_table` capacity in the zero page (protocol ABI).
 pub const E820_MAX_ENTRIES: usize = 128;
 
-const HDRS_MAGIC: &[u8; 4] = b"HdrS";
-const BOOT_FLAG: u16 = 0xaa55;
-
 // Zero-page field offsets (Linux `struct boot_params`, boot protocol
-// documentation). Named once here so the parser, the builder and the
-// fixtures cannot drift apart.
+// documentation). The setup-header offsets alias the shared module
+// so the parser, the builder and the fixtures cannot drift apart.
 mod off {
     pub const SCREEN_LFB_WIDTH: usize = 0x12;
     pub const SCREEN_LFB_HEIGHT: usize = 0x14;
@@ -113,27 +99,12 @@ mod off {
     pub const EXT_RAMDISK_SIZE: usize = 0xc4;
     pub const EXT_CMD_LINE_PTR: usize = 0xc8;
     pub const E820_ENTRIES: usize = 0x1e8;
-    pub const HDR_SETUP_SECTS: usize = 0x1f1;
-    pub const HDR_SYSSIZE: usize = 0x1f4;
-    pub const HDR_VID_MODE: usize = 0x1fa;
-    pub const HDR_BOOT_FLAG: usize = 0x1fe;
-    pub const HDR_JUMP: usize = 0x200;
-    pub const HDR_MAGIC: usize = 0x202;
-    pub const HDR_VERSION: usize = 0x206;
-    pub const HDR_TYPE_OF_LOADER: usize = 0x210;
-    pub const HDR_LOADFLAGS: usize = 0x211;
-    pub const HDR_CODE32_START: usize = 0x214;
-    pub const HDR_RAMDISK_IMAGE: usize = 0x218;
-    pub const HDR_RAMDISK_SIZE: usize = 0x21c;
-    pub const HDR_CMD_LINE_PTR: usize = 0x228;
-    pub const HDR_INITRD_ADDR_MAX: usize = 0x22c;
-    pub const HDR_KERNEL_ALIGNMENT: usize = 0x230;
-    pub const HDR_RELOCATABLE: usize = 0x234;
-    pub const HDR_MIN_ALIGNMENT: usize = 0x235;
-    pub const HDR_XLOADFLAGS: usize = 0x236;
-    pub const HDR_CMDLINE_SIZE: usize = 0x238;
-    pub const HDR_PREF_ADDRESS: usize = 0x258;
-    pub const HDR_INIT_SIZE: usize = 0x260;
+    // Only the test fixtures stamp these header fields; the parser
+    // reads them via `SetupHeader`, so the re-export is test-only.
+    #[cfg(any(test, feature = "kernel-test"))]
+    pub use narf_boot_protocol::bzimage::off::{
+        HDR_CMD_LINE_PTR, HDR_RAMDISK_IMAGE, HDR_RAMDISK_SIZE, HDR_VERSION, HDR_XLOADFLAGS,
+    };
     pub const E820_TABLE: usize = 0x2d0;
     pub const E820_ENTRY_SIZE: usize = 20;
 }
@@ -163,185 +134,28 @@ fn rd_u64(page: &[u8], at: usize) -> Result<u64, BootError> {
     Ok(u64::from_le_bytes(buf))
 }
 
-/// The setup-header fields the parser and the builder both care about.
-/// In the zero page this is the loader's copy of the file header, with
-/// `code32_start` / `ramdisk_*` / `cmd_line_ptr` filled in by the
-/// loader; in the file it is what [`write_setup_header`] stamps.
-#[derive(Copy, Clone, Debug, PartialEq, Eq)]
-pub struct SetupHeader {
-    pub setup_sects: u8,
-    pub syssize: u32,
-    pub version: u16,
-    pub loadflags: u8,
-    pub code32_start: u32,
-    pub ramdisk_image: u32,
-    pub ramdisk_size: u32,
-    pub cmd_line_ptr: u32,
-    pub initrd_addr_max: u32,
-    pub kernel_alignment: u32,
-    pub relocatable: bool,
-    pub min_alignment: u8,
-    pub xloadflags: u16,
-    pub cmdline_size: u32,
-    pub pref_address: u64,
-    pub init_size: u32,
+fn map_protocol_error(error: narf_boot_protocol::Error) -> BootError {
+    match error {
+        narf_boot_protocol::Error::BadMagic => BootError::BadMagic,
+        _ => BootError::MalformedBootInfo,
+    }
 }
 
 /// Read and validate the setup header at [`SETUP_HEADER_OFFSET`] in
 /// `page` (a zero page or the head of a bzImage file — the header
-/// sits at the same offset in both).
-///
-/// Validation is the honesty contract of the handoff: `HdrS` magic,
-/// the `0xAA55` boot flag, protocol ≥ 2.12 within major version 2,
-/// and `XLF_KERNEL_64` set (we were entered through the 64-bit entry;
-/// a header that does not claim one is not describing this image).
+/// sits at the same offset in both). The shared reader validates
+/// `HdrS` magic, the `0xAA55` boot flag, protocol >= 2.12 within
+/// major version 2, and `XLF_KERNEL_64`.
 pub fn read_setup_header(page: &[u8]) -> Result<SetupHeader, BootError> {
-    let magic = page
-        .get(off::HDR_MAGIC..off::HDR_MAGIC + 4)
-        .ok_or(BootError::MalformedBootInfo)?;
-    if magic != HDRS_MAGIC {
-        return Err(BootError::BadMagic);
-    }
-    if rd_u16(page, off::HDR_BOOT_FLAG)? != BOOT_FLAG {
-        return Err(BootError::BadMagic);
-    }
-    let version = rd_u16(page, off::HDR_VERSION)?;
-    if !(PROTOCOL_MIN..0x0300).contains(&version) {
-        return Err(BootError::MalformedBootInfo);
-    }
-    let xloadflags = rd_u16(page, off::HDR_XLOADFLAGS)?;
-    if xloadflags & XLF_KERNEL_64 == 0 {
-        return Err(BootError::MalformedBootInfo);
-    }
-    Ok(SetupHeader {
-        setup_sects: rd_u8(page, off::HDR_SETUP_SECTS)?,
-        syssize: rd_u32(page, off::HDR_SYSSIZE)?,
-        version,
-        loadflags: rd_u8(page, off::HDR_LOADFLAGS)?,
-        code32_start: rd_u32(page, off::HDR_CODE32_START)?,
-        ramdisk_image: rd_u32(page, off::HDR_RAMDISK_IMAGE)?,
-        ramdisk_size: rd_u32(page, off::HDR_RAMDISK_SIZE)?,
-        cmd_line_ptr: rd_u32(page, off::HDR_CMD_LINE_PTR)?,
-        initrd_addr_max: rd_u32(page, off::HDR_INITRD_ADDR_MAX)?,
-        kernel_alignment: rd_u32(page, off::HDR_KERNEL_ALIGNMENT)?,
-        relocatable: rd_u8(page, off::HDR_RELOCATABLE)? != 0,
-        min_alignment: rd_u8(page, off::HDR_MIN_ALIGNMENT)?,
-        xloadflags,
-        cmdline_size: rd_u32(page, off::HDR_CMDLINE_SIZE)?,
-        pref_address: rd_u64(page, off::HDR_PREF_ADDRESS)?,
-        init_size: rd_u32(page, off::HDR_INIT_SIZE)?,
-    })
+    narf_boot_protocol::bzimage::read_setup_header(page).map_err(map_protocol_error)
 }
 
-/// Inputs the image post-processor (slice 1b) measures from the linked
-/// kernel ELF and hands to [`write_setup_header`]. Everything the
-/// header claims is derived from these; nothing is invented here.
-#[derive(Copy, Clone, Debug, PartialEq, Eq)]
-pub struct SetupParams {
-    /// Setup area size in 512-byte sectors, minus the boot sector:
-    /// the protected-mode payload starts at `(setup_sects + 1) * 512`
-    /// in the file. Must be nonzero — 0 means "4" to legacy loaders,
-    /// which is exactly the ambiguity an honest header avoids.
-    pub setup_sects: u8,
-    /// Protected-mode payload size in 16-byte paragraphs (`syssize`).
-    pub syssize_paragraphs: u32,
-    /// Where the payload is loaded: the kernel link load base. With
-    /// `relocatable_kernel = 0` (see below) this is also
-    /// `pref_address`.
-    pub code32_start: u32,
-    /// Alignment the image placement must satisfy. NARF's stub
-    /// requires the 2 MiB grid, so this is 2 MiB in practice.
-    pub kernel_alignment: u32,
-    /// Linear memory the kernel needs from `code32_start` while
-    /// initializing: image span including `.bss`, from the ELF.
-    pub init_size: u32,
-    /// Longest cmdline the kernel buffer accepts (2048 today).
-    pub cmdline_size: u32,
-    /// Highest address the initrd may occupy. The initramfs staging
-    /// copy reads it through the direct map, so the 32-bit field's
-    /// ceiling is the honest bound to advertise.
-    pub initrd_addr_max: u32,
-}
-
-/// Stamp a setup header into `image[0x1f1..0x26c]`, where `image` is
-/// the head of the bzImage file (at least [`SETUP_HEADER_END`] bytes;
-/// bytes outside the header are left alone).
-///
-/// Honesty notes, because kexec-tools and `kexec_file_load` act on
-/// these fields:
-///
-/// - `relocatable_kernel = 0`. The 32-bit stub runs the image at its
-///   link address or a 2 MiB multiple above it, never below, so "load
-///   anywhere aligned" would be a lie a loader could act on fatally.
-///   Runtime start is therefore `pref_address` by the protocol's own
-///   algorithm. Teaching the stub negative deltas is a later slice;
-///   only then does this byte become 1.
-/// - `xloadflags = XLF_KERNEL_64` only. No EFI handover, no
-///   above-4 GiB load, no 5-level paging claim: none is implemented
-///   on this path, so none is advertised.
-/// - `loadflags = LOADED_HIGH` only. No `KASLR_FLAG` (loader-side
-///   placement randomization is not accepted; the stub's own slide
-///   still applies), no `CAN_USE_HEAP` (there is no real-mode setup
-///   code to use a heap — BIOS boot of the bzImage is not supported,
-///   the header exists for kexec loaders to parse).
-/// - `min_alignment = 21` (2 MiB, as a power of two): the grid the
-///   stub's delta arithmetic requires.
+/// Stamp a setup header into `image[0x1f1..0x26c]`. Kernel-side
+/// wrapper over the shared builder the image post-processor uses;
+/// the fixtures below round-trip it through [`read_setup_header`]
+/// and [`parse_zero_page`] exactly as a loader's zero page arrives.
 pub fn write_setup_header(image: &mut [u8], params: &SetupParams) -> Result<(), BootError> {
-    if image.len() < SETUP_HEADER_END || params.setup_sects == 0 {
-        return Err(BootError::MalformedBootInfo);
-    }
-    if params.kernel_alignment == 0 || !params.kernel_alignment.is_power_of_two() {
-        return Err(BootError::MalformedBootInfo);
-    }
-    if params.init_size == 0 || params.syssize_paragraphs == 0 {
-        return Err(BootError::MalformedBootInfo);
-    }
-    let mut put = |at: usize, bytes: &[u8]| {
-        image[at..at + bytes.len()].copy_from_slice(bytes);
-    };
-    put(off::HDR_SETUP_SECTS, &[params.setup_sects]);
-    put(off::HDR_SYSSIZE, &params.syssize_paragraphs.to_le_bytes());
-    // vid_mode 0xFFFF = normal VGA; the kexec path never runs setup
-    // code that would act on it, but 0 would claim a mode we did not
-    // pick.
-    put(off::HDR_VID_MODE, &0xffffu16.to_le_bytes());
-    put(off::HDR_BOOT_FLAG, &BOOT_FLAG.to_le_bytes());
-    // jump: EB rel8 over the rest of the header, as Linux's header.S
-    // emits. There is no setup code behind it (see above); the field
-    // exists so header parsers that sanity-check it see a sane value.
-    let jump = u8::try_from(SETUP_HEADER_END - (off::HDR_JUMP + 2))
-        .map_err(|_| BootError::MalformedBootInfo)?;
-    put(off::HDR_JUMP, &[0xeb, jump]);
-    put(off::HDR_MAGIC, HDRS_MAGIC);
-    put(off::HDR_VERSION, &PROTOCOL_VERSION.to_le_bytes());
-    // type_of_loader is the loader's to fill in the zero page; in the
-    // file it stays 0.
-    put(off::HDR_TYPE_OF_LOADER, &[0]);
-    put(off::HDR_LOADFLAGS, &[LOADED_HIGH]);
-    put(off::HDR_CODE32_START, &params.code32_start.to_le_bytes());
-    // ramdisk_image/size and cmd_line_ptr are loader-filled in the
-    // zero page; zero in the file.
-    put(off::HDR_RAMDISK_IMAGE, &0u32.to_le_bytes());
-    put(off::HDR_RAMDISK_SIZE, &0u32.to_le_bytes());
-    put(off::HDR_CMD_LINE_PTR, &0u32.to_le_bytes());
-    put(
-        off::HDR_INITRD_ADDR_MAX,
-        &params.initrd_addr_max.to_le_bytes(),
-    );
-    put(
-        off::HDR_KERNEL_ALIGNMENT,
-        &params.kernel_alignment.to_le_bytes(),
-    );
-    put(off::HDR_RELOCATABLE, &[0]);
-    put(off::HDR_MIN_ALIGNMENT, &[21]);
-    put(off::HDR_XLOADFLAGS, &XLF_KERNEL_64.to_le_bytes());
-    put(off::HDR_CMDLINE_SIZE, &params.cmdline_size.to_le_bytes());
-    put(
-        off::HDR_PREF_ADDRESS,
-        &u64::from(params.code32_start).to_le_bytes(),
-    );
-    put(off::HDR_INIT_SIZE, &params.init_size.to_le_bytes());
-    Ok(())
+    narf_boot_protocol::bzimage::write_setup_header(image, params).map_err(map_protocol_error)
 }
 
 /// Everything `parse_raw` needs from the zero page besides the memory

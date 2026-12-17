@@ -327,12 +327,12 @@ pub fn clear_tcb_owner(tcb_id: u32) {
     let mut g = TCB_CELL[tcb_owner_shard(tcb_id)].lock();
     if let Some(m) = g.as_mut() {
         if let Some(cell) = m.remove(&tcb_id) {
-            cell.set(
-                narf_filesystem::POLL_IN | narf_filesystem::POLL_HUP,
-                0,
-            );
+            let closed = narf_filesystem::POLL_IN
+                | narf_filesystem::POLL_HUP
+                | crate::epoll::EPOLLRDHUP;
+            cell.set(closed, 0);
             // Linux wait-queue: fire the close/EOF edge unconditionally.
-            cell.notify(narf_filesystem::POLL_IN | narf_filesystem::POLL_HUP);
+            cell.notify(closed);
         }
     }
 }
@@ -490,24 +490,49 @@ pub fn wake_io_waiters(key: u64) {
         // full makes a blocking write re-execute in a tight loop and prevents
         // pthread cancellation from reaching userspace.
         if let Some(cell) = tcb_cell_lookup(key as u32) {
-            let readable = narf_net::tcp_stack::readable(key as u32)
+            let poll = narf_net::tcp_stack::poll_state(key as u32);
+            let readable = poll.readable
                 || narf_net::tcp_stack::listen_has_pending(key as u32);
-            let writable = narf_net::tcp_stack::writable(key as u32);
+            // A FIN/RST must also publish RDHUP/ERR/HUP on the cell: an
+            // epoll armed for EPOLLRDHUP alone (or relying on the always-on
+            // ERR/HUP) otherwise never takes this wake and finds the
+            // half-close only on a rescan.
             let live = (if readable {
                 narf_filesystem::POLL_IN
             } else {
                 0
-            }) | (if writable {
+            }) | (if poll.writable {
                 narf_filesystem::POLL_OUT
             } else {
                 0
+            }) | (if poll.err {
+                narf_filesystem::POLL_ERR
+            } else {
+                0
+            }) | (if poll.hup {
+                narf_filesystem::POLL_HUP
+            } else {
+                0
+            }) | (if poll.rdhup {
+                crate::epoll::EPOLLRDHUP
+            } else {
+                0
             });
-            let directions = narf_filesystem::POLL_IN | narf_filesystem::POLL_OUT;
+            let directions = narf_filesystem::POLL_IN
+                | narf_filesystem::POLL_OUT
+                | narf_filesystem::POLL_ERR
+                | narf_filesystem::POLL_HUP
+                | crate::epoll::EPOLLRDHUP;
             cell.set(live, directions & !live);
             // Linux wait-queue: fire on every RX event, even more data at the
             // same readable level (the token used to cover this edge).
-            if readable {
-                cell.notify(narf_filesystem::POLL_IN);
+            let event = live
+                & (narf_filesystem::POLL_IN
+                    | narf_filesystem::POLL_ERR
+                    | narf_filesystem::POLL_HUP
+                    | crate::epoll::EPOLLRDHUP);
+            if event != 0 {
+                cell.notify(event);
             }
         }
         if let Some(owner) = tcb_owner(key as u32) {
@@ -14160,6 +14185,16 @@ fn do_clone3(ctx: &mut dyn TrapContext, ca: CloneArgs, legacy: bool, requested_t
         // process stops with it.
         crate::jobctl::join(parent_pid, child_tid.raw());
     }
+    #[cfg(feature = "cgroup")]
+    if share_thread {
+        cgroup_post_fork(
+            child_tid.raw(),
+            allocated_linux_id,
+            task_to_pid_raw(parent_pid).unwrap_or(parent_pid),
+        );
+    } else {
+        cgroup_post_fork(child_tid.raw(), child_visible_pid, child_visible_pid);
+    }
     #[cfg(feature = "container")]
     if pid_plan.is_closed() {
         raise_group_signal(child_tid.raw(), 9, GroupSigInfo::Kernel);
@@ -15293,14 +15328,28 @@ fn cgroup_kill_hook(pid: u64) {
     }
 }
 
-/// `cgroup.freeze` hook — SIGSTOP (19) to freeze, SIGCONT (18) to thaw.
-/// Real freezing relies on the scheduler honouring the SIGSTOP default
-/// action (Stop); thaw resumes via SIGCONT.
+/// `cgroup.freeze` hook: `cgroup_freeze_task` for ONE thread, named by its
+/// Linux tid (a leader's tid is its pid). The cgroup v2 freezer is not job
+/// control: it sends no SIGSTOP or SIGCONT, the parent hears nothing, and
+/// the other threads of the process stay as they are, since in a threaded
+/// subtree they may sit in other cgroups. cgroupfs calls this for every
+/// thread whose effective frozen state changes.
 #[cfg(feature = "cgroup")]
-fn cgroup_freeze_hook(pid: u64, freeze: bool) {
-    if let Some(task) = pid_to_task_raw(pid) {
-        // Freeze/thaw the whole process: a group stop / group continue.
-        let _ = raise_group_signal(task, if freeze { 19 } else { 18 }, GroupSigInfo::Kernel);
+fn cgroup_freeze_hook(tid: u64, freeze: bool) {
+    // A thread not yet published (clone places it before its tid is mapped)
+    // is caught by `cgroup_post_fork` before it first runs.
+    if let Some(task) = linux_tid_to_task_raw(tid).or_else(|| pid_to_task_raw(tid)) {
+        crate::jobctl::set_cgroup_freeze(task, freeze);
+    }
+}
+
+/// `cgroup_post_fork`'s freezer part: a new thread or process whose cgroup
+/// is frozen starts frozen, before it runs a user instruction. Called after
+/// its ids are published and before it is spawned.
+#[cfg(feature = "cgroup")]
+pub(crate) fn cgroup_post_fork(child_task: u64, child_tid: u64, child_tgid: u64) {
+    if narf_filesystem::cgroupfs::thread_frozen(child_tid, child_tgid) {
+        crate::jobctl::set_cgroup_freeze(child_task, true);
     }
 }
 

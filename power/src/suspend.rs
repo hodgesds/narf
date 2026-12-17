@@ -196,6 +196,14 @@ pub(crate) async fn suspend_frozen(
         set_phase(SuspendPhase::Idle);
         return Err(SuspendError::Aborted);
     }
+    // suspend_prepare: `if (suspend_test(TEST_FREEZER)) goto Finish`
+    // — thaw and report success, nothing else ran.
+    if crate::pm_debug::suspend_test(crate::pm_debug::PmTestLevel::Freezer) {
+        set_phase(SuspendPhase::ThawingUserspace);
+        crate::freezer::thaw_processes();
+        set_phase(SuspendPhase::Idle);
+        return Ok(());
+    }
     let transition = crate::system_pm::prepare_async_system_pm_for(state).await;
     let result = if !transition.succeeded() {
         suspend_stats::prepare_failed(&transition);
@@ -265,9 +273,28 @@ fn suspend_after_claim(cap: &Cap<Power, narf_capabilities::Invoke>) -> Result<()
         PHASE.store(SuspendPhase::Idle as u8, Ordering::Release);
         return Err(SuspendError::Aborted);
     }
+    // suspend_devices_and_enter: `if (suspend_test(TEST_DEVICES))
+    // goto Resume_devices` — devices suspended, wait, resume them,
+    // report success.
+    if crate::pm_debug::suspend_test(crate::pm_debug::PmTestLevel::Devices) {
+        PHASE.store(SuspendPhase::ResumingDrivers as u8, Ordering::Release);
+        let _ = crate::device_pm::resume_all_devices();
+        PHASE.store(SuspendPhase::Idle as u8, Ordering::Release);
+        return Ok(());
+    }
     // Blank the framebuffer + park the console hook so the FB
     // driver can repaint cleanly on resume.
     invoke_fb_suspend();
+    // `if (suspend_test(TEST_PLATFORM)) goto Finish`: the platform
+    // prepare above (ACPI transition begun, framebuffer blanked)
+    // ran; the platform-off step does not.
+    if crate::pm_debug::suspend_test(crate::pm_debug::PmTestLevel::Platform) {
+        PHASE.store(SuspendPhase::ResumingDrivers as u8, Ordering::Release);
+        let _ = crate::device_pm::resume_all_devices();
+        invoke_fb_resume();
+        PHASE.store(SuspendPhase::Idle as u8, Ordering::Release);
+        return Ok(());
+    }
     PHASE.store(SuspendPhase::SyncingCache as u8, Ordering::Release);
     PHASE.store(SuspendPhase::SavingCpuState as u8, Ordering::Release);
     PHASE.store(SuspendPhase::PlatformOff as u8, Ordering::Release);

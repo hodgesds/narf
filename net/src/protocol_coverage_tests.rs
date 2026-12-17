@@ -2050,6 +2050,318 @@ kernel_test_in!(
     smoke_cov_tcp_listener_ignores_non_syn_and_bad_ack
 );
 
+// ── Passive-open queue bounds and child ownership (#4081) ──
+
+fn seg_dst_port(seg: &[u8]) -> u16 {
+    u16::from_be_bytes([seg[2], seg[3]])
+}
+
+/// Inject a SYN; return the SYN+ACK's sequence number, if one was sent.
+fn tcp_syn(listen_port: u16, client_port: u16, client_iss: u32) -> Option<u32> {
+    use crate::pkt_tcp::{FLAG_ACK, FLAG_SYN};
+    tcp_inject(client_port, listen_port, client_iss, 0, FLAG_SYN, &[]);
+    tcp_drain()
+        .into_iter()
+        .find(|s| {
+            seg_dst_port(s) == client_port
+                && seg_flags(s) & (FLAG_SYN | FLAG_ACK) == (FLAG_SYN | FLAG_ACK)
+        })
+        .map(|s| seg_seq(&s))
+}
+
+/// Drive a passive open to ESTABLISHED without accepting it.
+fn tcp_handshake(listen_port: u16, client_port: u16, client_iss: u32) -> Option<u32> {
+    use crate::pkt_tcp::FLAG_ACK;
+    let server_iss = tcp_syn(listen_port, client_port, client_iss)?;
+    tcp_inject(
+        client_port,
+        listen_port,
+        client_iss.wrapping_add(1),
+        server_iss.wrapping_add(1),
+        FLAG_ACK,
+        &[],
+    );
+    Some(server_iss)
+}
+
+fn tcp_rst_sent_to(client_port: u16) -> bool {
+    use crate::pkt_tcp::FLAG_RST;
+    tcp_drain()
+        .iter()
+        .any(|s| seg_dst_port(s) == client_port && seg_flags(s) & FLAG_RST != 0)
+}
+
+fn tcp_tcb_exists(local_port: u16, remote_port: u16) -> bool {
+    crate::tcp::core::snapshot()
+        .iter()
+        .any(|t| t.local_port == local_port && t.remote_port == remote_port)
+}
+
+// SYN-RECEIVED children are bounded per listener by
+// `tcp_max_syn_backlog`: a SYN past the bound is dropped (no SYN+ACK,
+// no child TCB), and completing a handshake frees its slot.
+fn smoke_cov_tcp_syn_backlog_bound() -> TestResult {
+    use crate::pkt_tcp::FLAG_ACK;
+    tcp_setup();
+    narf_lib::sysctl::ipv4::TCP_MAX_SYN_BACKLOG.store(2, Ordering::Relaxed);
+    let listen_id = match crate::tcp::core::listen(TCP_LOCAL, 31010, 4) {
+        Ok(id) => id,
+        Err(_) => return TestResult::Fail("listen failed"),
+    };
+    let a_iss = tcp_syn(31010, 51101, 0x1000_0000);
+    let b_iss = tcp_syn(31010, 51102, 0x1100_0000);
+    // Third half-open child exceeds the bound of two.
+    let c_dropped = tcp_syn(31010, 51103, 0x1200_0000).is_none() && !tcp_tcb_exists(31010, 51103);
+    let charged = crate::tcp::core::__with_tcb(listen_id, |t| t.syn_queue_len);
+    // Completing A's handshake releases its SYN-queue slot...
+    if let Some(siss) = a_iss {
+        tcp_inject(
+            51101,
+            31010,
+            0x1000_0001,
+            siss.wrapping_add(1),
+            FLAG_ACK,
+            &[],
+        );
+        let _ = tcp_drain();
+    }
+    // ...so C's retransmitted SYN is now admitted.
+    let c_admitted = tcp_syn(31010, 51103, 0x1200_0000).is_some();
+    narf_lib::sysctl::ipv4::__reset_for_test();
+    if a_iss.is_none() || b_iss.is_none() {
+        return TestResult::Fail("setup: SYN within the bound got no SYN+ACK");
+    }
+    if !c_dropped {
+        return TestResult::Fail("SYN past tcp_max_syn_backlog was admitted");
+    }
+    if charged != Some(2) {
+        return TestResult::Fail("listener syn_queue_len did not charge both children");
+    }
+    if !c_admitted {
+        return TestResult::Fail("completed handshake did not free a SYN-queue slot");
+    }
+    TestResult::Pass
+}
+kernel_test_in!("net/coverage/tcp_state", smoke_cov_tcp_syn_backlog_bound);
+
+// An established child that finds the accept queue full is reset and
+// reaped, not left ownerless; the queued child still accepts.
+fn smoke_cov_tcp_accept_overflow_resets_child() -> TestResult {
+    tcp_setup();
+    let listen_id = match crate::tcp::core::listen(TCP_LOCAL, 31011, 1) {
+        Ok(id) => id,
+        Err(_) => return TestResult::Fail("listen failed"),
+    };
+    if tcp_handshake(31011, 51111, 0x1300_0000).is_none() {
+        return TestResult::Fail("setup: first handshake failed");
+    }
+    let _ = tcp_drain();
+    if tcp_handshake(31011, 51112, 0x1400_0000).is_none() {
+        return TestResult::Fail("setup: overflow handshake got no SYN+ACK");
+    }
+    if !tcp_rst_sent_to(51112) {
+        return TestResult::Fail("accept-queue overflow child was not reset");
+    }
+    if tcp_tcb_exists(31011, 51112) {
+        return TestResult::Fail("accept-queue overflow child TCB leaked");
+    }
+    let accepted = crate::tcp::core::accept(listen_id);
+    let accepted_port = match accepted {
+        Ok(Some(id)) => crate::tcp::core::__with_tcb(id, |t| t.remote_port),
+        _ => None,
+    };
+    if accepted_port != Some(51111) {
+        return TestResult::Fail("queued child did not accept after overflow");
+    }
+    if crate::tcp::core::accept(listen_id) != Ok(None) {
+        return TestResult::Fail("overflow child was still accept-queued");
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "net/coverage/tcp_state",
+    smoke_cov_tcp_accept_overflow_resets_child
+);
+
+// A queued child that dies (peer RST) is pruned: accept returns the
+// next live child, and poll readiness does not stick on the corpse.
+fn smoke_cov_tcp_dead_accept_id_pruned() -> TestResult {
+    use crate::pkt_tcp::FLAG_RST;
+    tcp_setup();
+    let listen_id = match crate::tcp::core::listen(TCP_LOCAL, 31012, 4) {
+        Ok(id) => id,
+        Err(_) => return TestResult::Fail("listen failed"),
+    };
+    if tcp_handshake(31012, 51121, 0x1500_0000).is_none()
+        || tcp_handshake(31012, 51122, 0x1600_0000).is_none()
+    {
+        return TestResult::Fail("setup: handshake failed");
+    }
+    let _ = tcp_drain();
+    // Peer A resets its queued connection at exactly RCV.NXT.
+    tcp_inject(51121, 31012, 0x1500_0001, 0, FLAG_RST, &[]);
+    let _ = tcp_drain();
+    if !crate::tcp::core::listen_has_pending(listen_id) {
+        return TestResult::Fail("live queued child lost behind dead id");
+    }
+    let accepted_port = match crate::tcp::core::accept(listen_id) {
+        Ok(Some(id)) => crate::tcp::core::__with_tcb(id, |t| t.remote_port),
+        _ => None,
+    };
+    if accepted_port != Some(51122) {
+        return TestResult::Fail("accept returned the dead child instead of the live one");
+    }
+    // Dead-only queue: neither readiness nor accept may report it.
+    if tcp_handshake(31012, 51123, 0x1700_0000).is_none() {
+        return TestResult::Fail("setup: third handshake failed");
+    }
+    let _ = tcp_drain();
+    tcp_inject(51123, 31012, 0x1700_0001, 0, FLAG_RST, &[]);
+    let _ = tcp_drain();
+    if crate::tcp::core::listen_has_pending(listen_id) {
+        return TestResult::Fail("listen_has_pending stuck true on a dead child");
+    }
+    if crate::tcp::core::accept(listen_id) != Ok(None) {
+        return TestResult::Fail("accept returned a dead child id");
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "net/coverage/tcp_state",
+    smoke_cov_tcp_dead_accept_id_pruned
+);
+
+// TCP_DEFER_ACCEPT completion into a full accept queue resets and
+// reaps the deferred child, same as plain overflow.
+fn smoke_cov_tcp_deferred_accept_overflow_resets_child() -> TestResult {
+    use crate::pkt_tcp::FLAG_ACK;
+    tcp_setup();
+    let listen_id = match crate::tcp::core::listen(TCP_LOCAL, 31014, 1) {
+        Ok(id) => id,
+        Err(_) => return TestResult::Fail("listen failed"),
+    };
+    if crate::tcp::core::setsockopt_int(listen_id, crate::tcp::core::TCP_DEFER_ACCEPT, 60).is_err()
+    {
+        return TestResult::Fail("setup: TCP_DEFER_ACCEPT failed");
+    }
+    // A completes ACK-only (deferred), then data queues it (backlog 1).
+    let Some(a_siss) = tcp_handshake(31014, 51141, 0x1800_0000) else {
+        return TestResult::Fail("setup: first handshake failed");
+    };
+    let _ = tcp_drain();
+    if crate::tcp::core::listen_has_pending(listen_id) {
+        return TestResult::Fail("setup: ACK-only child was not deferred");
+    }
+    tcp_inject(
+        51141,
+        31014,
+        0x1800_0001,
+        a_siss.wrapping_add(1),
+        FLAG_ACK,
+        b"hi",
+    );
+    let _ = tcp_drain();
+    if !crate::tcp::core::listen_has_pending(listen_id) {
+        return TestResult::Fail("setup: data did not complete deferred accept");
+    }
+    // B is deferred too; its data completes into the full queue.
+    let Some(b_siss) = tcp_handshake(31014, 51142, 0x1900_0000) else {
+        return TestResult::Fail("setup: second handshake failed");
+    };
+    let _ = tcp_drain();
+    tcp_inject(
+        51142,
+        31014,
+        0x1900_0001,
+        b_siss.wrapping_add(1),
+        FLAG_ACK,
+        b"hi",
+    );
+    if !tcp_rst_sent_to(51142) {
+        return TestResult::Fail("deferred-accept overflow child was not reset");
+    }
+    if tcp_tcb_exists(31014, 51142) {
+        return TestResult::Fail("deferred-accept overflow child TCB leaked");
+    }
+    let accepted_port = match crate::tcp::core::accept(listen_id) {
+        Ok(Some(id)) => crate::tcp::core::__with_tcb(id, |t| t.remote_port),
+        _ => None,
+    };
+    if accepted_port != Some(51141) {
+        return TestResult::Fail("queued deferred child did not accept");
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "net/coverage/tcp_state",
+    smoke_cov_tcp_deferred_accept_overflow_resets_child
+);
+
+// Removing a listener (close/shutdown/disconnect all funnel here)
+// resets and reaps its accept-queued, deferred, and SYN-RECEIVED
+// children; an already-accepted connection is untouched.
+fn smoke_cov_tcp_listener_close_purges_children() -> TestResult {
+    tcp_setup();
+    let listen_id = match crate::tcp::core::listen(TCP_LOCAL, 31013, 4) {
+        Ok(id) => id,
+        Err(_) => return TestResult::Fail("listen failed"),
+    };
+    // F is accepted before the close and must survive it.
+    if tcp_handshake(31013, 51131, 0x1a00_0000).is_none() {
+        return TestResult::Fail("setup: accepted-child handshake failed");
+    }
+    let _ = tcp_drain();
+    let accepted = match crate::tcp::core::accept(listen_id) {
+        Ok(Some(id)) => id,
+        _ => return TestResult::Fail("setup: accept failed"),
+    };
+    // A sits in the accept queue.
+    if tcp_handshake(31013, 51132, 0x1b00_0000).is_none() {
+        return TestResult::Fail("setup: queued-child handshake failed");
+    }
+    let _ = tcp_drain();
+    // D is deferred-accept (ACK-only under TCP_DEFER_ACCEPT).
+    if crate::tcp::core::setsockopt_int(listen_id, crate::tcp::core::TCP_DEFER_ACCEPT, 60).is_err()
+        || tcp_handshake(31013, 51134, 0x1d00_0000).is_none()
+    {
+        return TestResult::Fail("setup: deferred-child handshake failed");
+    }
+    let _ = tcp_drain();
+    // B is still SYN-RECEIVED.
+    if tcp_syn(31013, 51133, 0x1c00_0000).is_none() {
+        return TestResult::Fail("setup: half-open child got no SYN+ACK");
+    }
+
+    crate::tcp::core::remove_tcb(listen_id);
+    let out = tcp_drain();
+    use crate::pkt_tcp::FLAG_RST;
+    let rst_to = |port: u16| {
+        out.iter()
+            .any(|s| seg_dst_port(s) == port && seg_flags(s) & FLAG_RST != 0)
+    };
+    if !rst_to(51132) || !rst_to(51133) || !rst_to(51134) {
+        return TestResult::Fail("listener close did not reset every unaccepted child");
+    }
+    if rst_to(51131) {
+        return TestResult::Fail("listener close reset an accepted connection");
+    }
+    if tcp_tcb_exists(31013, 51132) || tcp_tcb_exists(31013, 51133) || tcp_tcb_exists(31013, 51134)
+    {
+        return TestResult::Fail("listener close leaked an unaccepted child TCB");
+    }
+    if crate::tcp::core::__with_tcb(accepted, |t| t.remote_port) != Some(51131) {
+        return TestResult::Fail("accepted connection did not survive listener close");
+    }
+    if crate::tcp::core::accept(listen_id).is_ok() {
+        return TestResult::Fail("accept succeeded on a removed listener");
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "net/coverage/tcp_state",
+    smoke_cov_tcp_listener_close_purges_children
+);
+
 // Out-of-order data is held and delivered in order once the hole fills,
 // through the full segment path (not just the reassembly buffer).
 fn smoke_cov_tcp_out_of_order_delivered_in_order() -> TestResult {
@@ -2451,6 +2763,13 @@ fn smoke_cov_ws_rejects_truncated_lengths() -> TestResult {
     // Payload shorter than declared.
     if Frame::decode(&[0x81, 5, b'h', b'i']) != Err(WsError::Short) {
         return TestResult::Fail("WebSocket payload shorter than its length accepted");
+    }
+    // A declared length just under 2^63: header + length overflows usize
+    // arithmetic on the way to the payload slice. It is a short frame,
+    // not a panic on a peer-controlled header.
+    let huge = [0x82u8, 127, 0x7f, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff];
+    if Frame::decode(&huge) != Err(WsError::Short) {
+        return TestResult::Fail("WebSocket near-2^63 length was not Short");
     }
     TestResult::Pass
 }

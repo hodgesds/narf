@@ -14,6 +14,11 @@ pub(crate) struct TestRegions {
     deferred: alloc::vec::Vec<super::RegionArgs>,
     connections: alloc::vec::Vec<(alloc::string::String, super::FieldConnectionInfo)>,
     gpio_handler: Option<super::GpioRegionHandler>,
+    attribs: alloc::vec::Vec<(alloc::string::String, super::FieldAccessAttrib)>,
+    smbus_handler: Option<super::SerialRegionHandler>,
+    ipmi_handler: Option<super::SerialRegionHandler>,
+    pcc_handler: Option<super::PccRegionHandler>,
+    pcc_buffers: alloc::vec::Vec<(alloc::string::String, alloc::vec::Vec<u8>)>,
 }
 
 impl TestRegions {
@@ -24,6 +29,11 @@ impl TestRegions {
             deferred: core::mem::take(&mut *super::DEFERRED_REGIONS.lock()),
             connections: core::mem::take(&mut *super::FIELD_CONNECTIONS.lock()),
             gpio_handler: super::GPIO_REGION_HANDLER.lock().take(),
+            attribs: core::mem::take(&mut *super::FIELD_ATTRIBS.lock()),
+            smbus_handler: super::SMBUS_REGION_HANDLER.lock().take(),
+            ipmi_handler: super::IPMI_REGION_HANDLER.lock().take(),
+            pcc_handler: super::PCC_REGION_HANDLER.lock().take(),
+            pcc_buffers: core::mem::take(&mut *super::PCC_BUFFERS.lock()),
         }
     }
 }
@@ -35,5 +45,10 @@ impl Drop for TestRegions {
         core::mem::swap(&mut *super::DEFERRED_REGIONS.lock(), &mut self.deferred);
         core::mem::swap(&mut *super::FIELD_CONNECTIONS.lock(), &mut self.connections);
         *super::GPIO_REGION_HANDLER.lock() = self.gpio_handler;
+        core::mem::swap(&mut *super::FIELD_ATTRIBS.lock(), &mut self.attribs);
+        *super::SMBUS_REGION_HANDLER.lock() = self.smbus_handler;
+        *super::IPMI_REGION_HANDLER.lock() = self.ipmi_handler;
+        *super::PCC_REGION_HANDLER.lock() = self.pcc_handler;
+        core::mem::swap(&mut *super::PCC_BUFFERS.lock(), &mut self.pcc_buffers);
     }
 }

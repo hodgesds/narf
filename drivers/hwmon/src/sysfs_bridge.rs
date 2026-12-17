@@ -13,7 +13,7 @@
 //! - `temp<i>_input`   — temperature in millidegrees C
 //! - `temp<i>_label`   — human label, e.g. `"Tdie\n"` (unless the device
 //!   says the channel has none)
-//! - `temp<i>_{enable,lcrit,min,max,crit}` and
+//! - `temp<i>_{enable,lcrit,min,max,max_hyst,crit}` and
 //!   `temp<i>_{lcrit,min,max,crit}_alarm` — each only when the device
 //!   publishes it ([`HwmonDevice::temp_attr_mode`]), read-only or writable
 //! - `fan<i>_input`    — tachometer reading in RPM
@@ -22,6 +22,10 @@
 //!   device can actually control; paired with `fan<i>`)
 //! - `in<i>_input`     — voltage input in millivolts
 //! - `in<i>_label`     — voltage label
+//! - `curr<i>_input`   — current input in milliamps
+//! - `curr<i>_label`   — current label
+//! - `power<i>_input`  — power input in microwatts
+//! - `power<i>_label`  — power label
 //! - `update_interval` — milliseconds between hardware reads (stub 1000)
 //!
 //! ## Thresholds, alarms and enable
@@ -84,6 +88,8 @@
 //! - temperature labels → `temp1_*`, `temp2_*`, ...
 //! - fan labels         → `fan1_*`, `fan2_*`, ...
 //! - voltage labels     → `in0_*`, `in1_*`, ...
+//! - current labels     → `curr1_*`, `curr2_*`, ...
+//! - power labels       → `power1_*`, `power2_*`, ...
 //!
 //! ## String interning
 //!
@@ -118,6 +124,8 @@ enum LabelKind {
     Temp,
     Fan,
     Voltage,
+    Current,
+    Power,
 }
 
 /// Classify a label by probing the device for each sensor type.
@@ -148,6 +156,12 @@ fn classify_label(dev: &dyn HwmonDevice, label: &str) -> Option<LabelKind> {
     // attribute, so it is deliberately not classified here.
     if label.starts_with("in") {
         return Some(LabelKind::Voltage);
+    }
+    if label.starts_with("curr") {
+        return Some(LabelKind::Current);
+    }
+    if label.starts_with("power") {
+        return Some(LabelKind::Power);
     }
     // Fall back to probing — `None` return from read_* still classifies
     // by whether the device *knows* the label (returns Some or None based
@@ -267,6 +281,8 @@ fn populate_one_device(
     let mut fan_idx: u32 = 1;
     // `hwmon_attr_base(hwmon_in)` is 0.
     let mut in_idx: u32 = 0;
+    let mut curr_idx: u32 = 1;
+    let mut power_idx: u32 = 1;
 
     for label in labels {
         let kind = match classify_label(dev.as_ref(), label) {
@@ -292,6 +308,14 @@ fn populate_one_device(
             LabelKind::Voltage => {
                 add_voltage_attrs(&kobj, dev.clone(), label, in_idx);
                 in_idx += 1;
+            }
+            LabelKind::Current => {
+                add_current_attrs(&kobj, dev.clone(), label, curr_idx);
+                curr_idx += 1;
+            }
+            LabelKind::Power => {
+                add_power_attrs(&kobj, dev.clone(), label, power_idx);
+                power_idx += 1;
             }
         }
     }
@@ -538,6 +562,60 @@ fn add_voltage_attrs(
     // in<n>_label
     {
         let attr_name = intern(format!("in{}_label", n));
+        kobject_add_attr(kobj, attr_name, move || format!("{}\n", label_owned));
+    }
+}
+
+/// Add `curr<n>_input` and `curr<n>_label` to `kobj`.
+///
+/// Linux ref: `hwmon_curr_input` (drivers/hwmon/hwmon.c); the value
+/// is milliamps (`Documentation/hwmon/sysfs-interface.rst`).
+fn add_current_attrs(
+    kobj: &narf_filesystem::sysfs::Kobject,
+    dev: Arc<dyn HwmonDevice + Send + Sync>,
+    label: &str,
+    n: u32,
+) {
+    let label_owned: &'static str = intern(String::from(label));
+    {
+        let attr_name = intern(format!("curr{}_input", n));
+        let dev2 = dev.clone();
+        kobject_add_attr(kobj, attr_name, move || {
+            match dev2.read_current(label_owned) {
+                Some(ma) => format!("{}\n", ma),
+                None => String::new(),
+            }
+        });
+    }
+    {
+        let attr_name = intern(format!("curr{}_label", n));
+        kobject_add_attr(kobj, attr_name, move || format!("{}\n", label_owned));
+    }
+}
+
+/// Add `power<n>_input` and `power<n>_label` to `kobj`.
+///
+/// Linux ref: `hwmon_power_input` (drivers/hwmon/hwmon.c); the value
+/// is microwatts (`Documentation/hwmon/sysfs-interface.rst`).
+fn add_power_attrs(
+    kobj: &narf_filesystem::sysfs::Kobject,
+    dev: Arc<dyn HwmonDevice + Send + Sync>,
+    label: &str,
+    n: u32,
+) {
+    let label_owned: &'static str = intern(String::from(label));
+    {
+        let attr_name = intern(format!("power{}_input", n));
+        let dev2 = dev.clone();
+        kobject_add_attr(kobj, attr_name, move || {
+            match dev2.read_power(label_owned) {
+                Some(uw) => format!("{}\n", uw),
+                None => String::new(),
+            }
+        });
+    }
+    {
+        let attr_name = intern(format!("power{}_label", n));
         kobject_add_attr(kobj, attr_name, move || format!("{}\n", label_owned));
     }
 }

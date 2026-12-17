@@ -2461,7 +2461,9 @@ before Xe2, xe2_bcs on BMG). First execution starts from that engine's primed
 golden image; later executions restore that context's
 own saved state and overwrite ring/control/status/root fields with fresh owned
 values. Capture synchronizes device writes only after exact head/breadcrumb,
-deregistration and final TLB proof. Global saved-image storage is capped at
+deregistration and final TLB proof. The context stays claimed until then, so a
+submission that follows the previous job's fence before its retirement is
+refused WouldBlock; the EXECBUFFER2 and xe EXEC ioctls retry it. Global saved-image storage is capped at
 64 MiB. Allocation/cache/admission failure before publication rolls back the
 context claim. Capture failure retains the entire job until full reset.
 Pending jobs retain the context Arc. A proven reset bans affected contexts;
@@ -2969,7 +2971,14 @@ platform's Xe LRC layout.
 `GuCGt::submit_kernel_probe` and async `intel_gpu_gt_runtime::kernel_probe(card)`
 return a completion fence for a fixed owned command stream that writes its
 request stamp to its own breadcrumb. They accept no user GPU instructions or
-external addresses. A round-robin pool reuses GuC IDs 1..64 only after
+external addresses. A job's completion fence signals `Ok` once every lane's
+breadcrumb (and any GPU join) is observed, as Linux xe (`xe_hw_fence_signaled`)
+and i915 (`__i915_request_is_complete`) do, while disable, deregistration and
+the retire TLB invalidation are still owed; a timed-out, reset or killed job
+signals its error at retirement instead. `GuCGt::contexts_retired()` is true
+when the GT is SchedulingReady and every submitted context has retired; unlike
+`GuCGt::idle` it ignores OA, EU-stall, log and MERT owners and holds before
+priming. Callers that need retirement wait for it, not for the fence. A round-robin pool reuses GuC IDs 1..64 only after
 disable/deregister, exact head/breadcrumb and final TLB acknowledgement; all
 unretired IDs remain leased, including during failed cleanup. Priming retains
 the seed's ID until the different switch context retires and capture succeeds.
@@ -2996,8 +3005,9 @@ PDP0/PTBP receives the full root descriptor, and MI_BATCH_BUFFER_START selects
 PPGTT. The ring brackets execution with preparser/TLB/cache invalidation,
 MTL AuxCCS invalidation and DG2/Xe-LPG's extra depth flush as applicable, and a full
 render-cache drain before the separate GGTT post-sync breadcrumb. Retirement
-checks the submitted tail, not a fixed probe size; all residency is dropped
-before the terminal fence is signalled.
+checks the submitted tail, not a fixed probe size; all residency is dropped at
+retirement, after the breadcrumb has signalled the fence (before the error of a
+hung, reset or killed job).
 
 `GuCGt::submit_ppgtt_probe` and async `kernel_ppgtt_probe(card)` construct a
 fixed store batch with private, unexported read-only code and writable result
@@ -3006,7 +3016,10 @@ ID, completion fence and read-only `PpgttProbeResult`; `verify()` checks the
 entire result and unchanged code pages after successful completion. Physical
 startup requires the original GGTT probe, context priming below, and one
 private PPGTT probe on every advertised physical engine to retire and validate
-before publishing userspace readiness. Failure retains uncertain ownership
+before publishing userspace readiness: the runtime waits for
+`contexts_retired()` after the GGTT probe's fence before priming, and
+qualification waits for it after each PPGTT probe before the next engine's
+probe and before readiness. Failure retains uncertain ownership
 and cannot publish a partial engine set.
 
 `GuCGt::begin_context_defaults(now)` requires an awake SchedulingReady GT with
@@ -3622,9 +3635,9 @@ Before context registration and after deregistration, a heavy GuC GGTT TLB
 invalidation (0x7000, operation 0x80000003) requires its matching 0x7001 cookie.
 Scheduling advances REGISTER_CONTEXT, scheduling policy, enable/ACK, execution,
 disable/ACK and deregister/ACK. CT-full leaves the current phase intact for
-retry. An enable ACK cannot signal completion: retirement also requires the
-GPU breadcrumb, saved ring head, matching deregistration ACK and final TLB
-completion. Cancellation removes only fence waiters. Malformed/stale/foreign
+retry. An enable ACK cannot signal completion: the fence signals at the GPU
+breadcrumb, and retirement additionally requires the saved ring head, matching
+deregistration ACK and final TLB completion. Cancellation removes only fence waiters. Malformed/stale/foreign
 events, timeout or wake loss close admission and retain every uncertain
 context. Stop cancels an in-flight reload, proves GuC reset and firmware DMA
 idle, then completes GRDOM_FULL and rechecks both proofs before releasing
@@ -3754,8 +3767,8 @@ Unrelated display/media/tile causes remain unacknowledged and close IRQ
 delivery. The worker snapshots the dispatch epoch before servicing causes,
 then drains the actual GT/GuC owner and awaits that IRQ or a 10 millisecond
 watchdog. Startup, cleanup and unavailable/failed routing use 500 microsecond
-timer progression. IRQ delivery never completes a fence by itself: breadcrumb,
-saved head, deregistration and final TLB proofs still govern retirement.
+timer progression. IRQ delivery never completes a fence by itself: the breadcrumb signals it,
+and saved head, deregistration and final TLB proofs still govern retirement.
 
 Reset and async suspend mask device causes, disable MSI, remove and synchronize
 the handler, then release its cookie/vector before stopping the powered GT.

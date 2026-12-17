@@ -39,12 +39,16 @@
 //! is the 7 per-driver features of `narf-drivers-storage` PLUS the
 //! special key `nvme`, which maps to the standalone dual-build
 //! crate `drivers/nvme` (not a facade feature), `[drivers.accel]`
-//! is `intel_npu`, and `[drivers.platform]` is the dual-build
-//! platform leaf crates `system76_kbd` / `thinkpad_led` under
-//! `drivers/platform/`. `[drivers.gpu]`
-//! is valid from lane 2 only; usb/fs/etc. have no valid keys yet.
-//! An unknown table or key is a hard error. Values are the exact
-//! lowercase strings `"y"` / `"n"` / `"m"`.
+//! is `intel_npu`, `[drivers.bluetooth]` is the two standalone
+//! dual-build controller crates `btintel_pcie`
+//! (`drivers/bluetooth/btintel-pcie`, x86_64 only) and `btusb`
+//! (`drivers/bluetooth/btusb`); the `narf-bluetooth` host stack
+//! stays built in either way, and `[drivers.platform]` is the
+//! dual-build platform leaf crates `system76_kbd` / `thinkpad_led`
+//! under `drivers/platform/`. `[drivers.gpu]` is valid from lane 2
+//! only; usb/fs/etc. have no valid keys yet. An unknown table or
+//! key is a hard error. Values are the exact lowercase strings
+//! `"y"` / `"n"` / `"m"`.
 //!
 //! `[drivers.wireless]` (#3944 lane 4) does not follow the
 //! net/storage shape: the wireless facade has no per-driver
@@ -214,6 +218,17 @@ pub fn wireless_module_only_feature(key: &str) -> Option<&'static str> {
     })
 }
 
+/// Per-driver keys of `[drivers.bluetooth]`: the two standalone
+/// dual-build controller crates under `drivers/bluetooth/`
+/// (`btintel-pcie`, `btusb`). Neither is a facade feature — frame
+/// links both crates unconditionally and each crate's
+/// `module-only` feature suppresses its built-in registration, so
+/// `"n"`/`"m"` translate to the frame `*-no-builtin` forwarding
+/// features (the `intel_npu` shape), never to a dep removal. The
+/// `narf-bluetooth` host stack is not selectable: it stays built
+/// in for the `.ko` controllers to publish into.
+pub const BLUETOOTH_KEYS: &[&str] = &["btintel_pcie", "btusb"];
+
 /// Key → module-crate census, grounded at the branch tip
 /// (`71a4d518`, rework lane M1): `(group, key, cargo package)`
 /// for every key whose driver crate is dual-build with a REAL
@@ -221,8 +236,8 @@ pub fn wireless_module_only_feature(key: &str) -> Option<&'static str> {
 /// brings the device up (BAR/DMA, rings, netif/block publish)
 /// instead of returning `-ENOSYS`.
 ///
-/// Valid `"m"` keys (29 of 37: 14 net + 4 storage + `intel_npu`
-/// + 2 platform + 8 wireless):
+/// Valid `"m"` keys (31 of 39: 14 net + 4 storage + `intel_npu`
+/// + 2 platform + 8 wireless + 2 bluetooth):
 /// * net `aqc1xx` — full Linux-ported Atlantic driver over the
 ///   module backend (`aq_pci_probe`, rings, 1 ms poller).
 /// * net `atheros` — atl1c (AR813x/AR815x) bring-up over the KABI
@@ -270,6 +285,13 @@ pub fn wireless_module_only_feature(key: &str) -> Option<&'static str> {
 ///   identification + CMD17/CMD24 PIO, publishes `sd<N>`; eMMC
 ///   stays built-in only.
 /// * accel `intel_npu` — loadable Intel NPU driver (x86_64).
+/// * bluetooth `btintel_pcie` — Intel PCIe Bluetooth controller
+///   over the PCI, firmware and Bluetooth HCI device ABI (the
+///   release image already autoloads this `.ko`; x86_64 only).
+/// * bluetooth `btusb` — USB Bluetooth HCI controller over the
+///   `narf_usb_*` exports, publishing to the built-in host stack
+///   with `narf_hci_register` (plain-HCI controllers; vendor
+///   firmware setup stays with the built-in driver).
 /// * platform `system76_kbd` / `thinkpad_led` — the dual-build
 ///   platform leaf crates under `drivers/platform/`; a non-`"y"`
 ///   `thinkpad_led` suppresses its built-in initcall, and
@@ -309,6 +331,12 @@ pub fn wireless_module_only_feature(key: &str) -> Option<&'static str> {
 /// same change — never invent a row ahead of the crate.
 pub const MODULE_CRATES: &[(&str, &str, &str)] = &[
     ("accel", "intel_npu", "narf-accel"),
+    (
+        "bluetooth",
+        "btintel_pcie",
+        "narf-drivers-bluetooth-btintel-pcie",
+    ),
+    ("bluetooth", "btusb", "narf-drivers-bluetooth-btusb"),
     ("net", "aqc1xx", "narf-drivers-net-aqc1xx"),
     ("net", "atheros", "narf-drivers-net-atheros"),
     ("net", "e1000", "narf-drivers-net-e1000"),
@@ -418,6 +446,9 @@ pub struct DriverConfig {
     pub platform: BTreeMap<&'static str, Selection>,
     /// `[drivers.wireless]`, one entry per key in [`WIRELESS_KEYS`].
     pub wireless: BTreeMap<&'static str, Selection>,
+    /// `[drivers.bluetooth]`, one entry per key in
+    /// [`BLUETOOTH_KEYS`].
+    pub bluetooth: BTreeMap<&'static str, Selection>,
 }
 
 impl DriverConfig {
@@ -431,6 +462,10 @@ impl DriverConfig {
             accel: BTreeMap::from([("intel_npu", Selection::Yes)]),
             platform: PLATFORM_KEYS.iter().map(|k| (*k, Selection::Yes)).collect(),
             wireless: WIRELESS_KEYS.iter().map(|k| (*k, Selection::Yes)).collect(),
+            bluetooth: BLUETOOTH_KEYS
+                .iter()
+                .map(|k| (*k, Selection::Yes))
+                .collect(),
         }
     }
 }
@@ -528,6 +563,7 @@ pub fn parse(text: &str, file: &Path) -> Result<DriverConfig> {
                 "accel" => (&["intel_npu"], &mut config.accel),
                 "platform" => (PLATFORM_KEYS, &mut config.platform),
                 "wireless" => (WIRELESS_KEYS, &mut config.wireless),
+                "bluetooth" => (BLUETOOTH_KEYS, &mut config.bluetooth),
                 "gpu" => {
                     bail!(
                         "unknown table in {}: [drivers.gpu] has no selection surface yet — \
@@ -664,6 +700,7 @@ pub fn translate(config: DriverConfig, source: PathBuf) -> Result<ResolvedConfig
         ("accel", &config.accel),
         ("platform", &config.platform),
         ("wireless", &config.wireless),
+        ("bluetooth", &config.bluetooth),
     ] {
         for (key, selection) in keys {
             if *selection != Selection::Module {
@@ -745,6 +782,17 @@ pub fn translate(config: DriverConfig, source: PathBuf) -> Result<ResolvedConfig
             features.push(format!("narf-drivers-wireless/{feature}"));
         }
     }
+    // Bluetooth controllers are linked unconditionally (like
+    // accel): "n"/"m" suppress the built-in registration through
+    // each crate's `module-only` feature, forwarded by frame's
+    // `*-no-builtin` features. "m" additionally stages the `.ko`
+    // via the module set above; the host stack stays built in.
+    if config.bluetooth["btintel_pcie"] != Selection::Yes {
+        features.push("btintel-pcie-no-builtin".to_string());
+    }
+    if config.bluetooth["btusb"] != Selection::Yes {
+        features.push("btusb-no-builtin".to_string());
+    }
     Ok(ResolvedConfig {
         no_default_features: true,
         features,
@@ -822,6 +870,50 @@ mod tests {
     }
 
     #[test]
+    fn bluetooth_config_selects_only_one_driver_form() {
+        // "m": suppression feature + module set entry, per key.
+        // "n": suppression feature only. "y"/unspecified: neither.
+        for (key, feature, package) in [
+            (
+                "btintel_pcie",
+                "btintel-pcie-no-builtin",
+                "narf-drivers-bluetooth-btintel-pcie",
+            ),
+            ("btusb", "btusb-no-builtin", "narf-drivers-bluetooth-btusb"),
+        ] {
+            for (value, module_count) in [("m", 1), ("n", 0)] {
+                let config = resolve_text(&format!("[drivers.bluetooth]\n{key} = \"{value}\"\n"))
+                    .expect("bluetooth selection");
+                assert!(
+                    config.features.iter().any(|f| f == feature),
+                    "{key}={value} suppresses the built-in"
+                );
+                assert_eq!(config.modules.len(), module_count, "{key}={value}");
+                if let Some(module) = config.modules.first() {
+                    assert_eq!(module.group, "bluetooth");
+                    assert_eq!(module.key, key);
+                    assert_eq!(module.package, package);
+                }
+            }
+            let config = resolve_text(&format!("[drivers.bluetooth]\n{key} = \"y\"\n"))
+                .expect("bluetooth y");
+            assert!(!config.features.iter().any(|f| f == feature));
+            assert!(config.modules.is_empty());
+        }
+        // Both "m" at once: stable (alphabetical) module order.
+        let config = resolve_text("[drivers.bluetooth]\nbtusb = \"m\"\nbtintel_pcie = \"m\"\n")
+            .expect("both bluetooth m");
+        assert_eq!(
+            config.modules.iter().map(|m| m.key).collect::<Vec<_>>(),
+            vec!["btintel_pcie", "btusb"]
+        );
+        // Unknown bluetooth key is a hard error naming the table.
+        let err = resolve_text("[drivers.bluetooth]\nhci_uart = \"y\"\n")
+            .expect_err("unknown bluetooth key must fail");
+        assert!(err.to_string().contains("hci_uart"), "{err}");
+    }
+
+    #[test]
     fn mm_kswapd_threads_parses_and_validates() {
         let resolved = resolve_text("[mm]\nkswapd_threads_per_node = 4\n").expect("mm key");
         assert_eq!(resolved.mm_kswapd_threads_per_node, Some(4));
@@ -849,6 +941,48 @@ mod tests {
         assert_eq!(resolved.features, all_features());
         assert!(resolved.modules.is_empty(), "all has no \"m\" keys");
         assert_eq!(resolved.source, root.join("configs/all.toml"));
+    }
+
+    #[test]
+    fn kexec_demo_preset_is_statically_complete() {
+        // The kexec demo ships one bzImage with no module tree to
+        // autoload from (#4008), so its preset must express every
+        // selection key as "y" — including [drivers.accel], which
+        // `all.toml` leaves to the default. Resolved values cannot
+        // prove that (unspecified keys default to "y"), so the raw
+        // text is checked key by key: a new selection surface
+        // fails here until the preset names it.
+        let root = workspace_root();
+        let resolved = resolve("kexec-demo", &root).expect("configs/kexec-demo.toml resolves");
+        assert_eq!(resolved.features, all_features());
+        assert!(resolved.modules.is_empty(), "kexec-demo stages no modules");
+        assert_eq!(resolved.source, root.join("configs/kexec-demo.toml"));
+        let text = std::fs::read_to_string(&resolved.source).expect("read configs/kexec-demo.toml");
+        let groups: [(&str, &[&str]); 5] = [
+            ("net", NET_KEYS),
+            ("storage", STORAGE_KEYS),
+            ("accel", &["intel_npu"]),
+            ("platform", PLATFORM_KEYS),
+            ("wireless", WIRELESS_KEYS),
+        ];
+        let mut expressed = 0;
+        for (group, keys) in groups {
+            assert!(
+                text.contains(&format!("[drivers.{group}]")),
+                "kexec-demo is missing [drivers.{group}]"
+            );
+            for key in keys {
+                assert!(
+                    text.contains(&format!("{key} = \"y\"")),
+                    "kexec-demo must express {key:?} = \"y\" in [drivers.{group}]"
+                );
+                expressed += 1;
+            }
+        }
+        // 18 net + 8 storage + 1 accel + 2 platform + 8 wireless.
+        assert_eq!(expressed, 37);
+        assert!(!text.contains("= \"m\""), "kexec-demo has no \"m\" keys");
+        assert!(!text.contains("= \"n\""), "kexec-demo has no \"n\" keys");
     }
 
     #[test]
@@ -880,9 +1014,11 @@ mod tests {
         let root = workspace_root();
         let resolved = resolve("minimal", &root).expect("configs/minimal.toml resolves");
         assert!(resolved.no_default_features);
-        // Core plus every wireless family's unclaim feature: the
-        // wireless facade is always compiled in, so "n" there is
-        // id-unclaim, not code exclusion (module docs).
+        // Core plus every wireless family's unclaim feature and
+        // both Bluetooth controllers' no-builtin features: the
+        // wireless facade and Bluetooth crates are always compiled
+        // in, so "n" there is id-unclaim / registration
+        // suppression, not code exclusion (module docs).
         let mut expected = vec!["user-task-smp".to_string()];
         let mut wireless: Vec<&str> = WIRELESS_KEYS.to_vec();
         wireless.sort_unstable();
@@ -892,6 +1028,8 @@ mod tests {
                 wireless_module_only_feature(key).expect("wireless key feature")
             )
         }));
+        expected.push("btintel-pcie-no-builtin".to_string());
+        expected.push("btusb-no-builtin".to_string());
         assert_eq!(resolved.features, expected);
         assert!(resolved.modules.is_empty(), "minimal has no \"m\" keys");
         assert_eq!(resolved.source, root.join("configs/minimal.toml"));
@@ -985,6 +1123,11 @@ mod tests {
                 wireless_keys, expected_wireless,
                 "preset {name} is missing wireless keys"
             );
+            assert_eq!(
+                config.bluetooth.keys().copied().collect::<Vec<_>>(),
+                BLUETOOTH_KEYS,
+                "preset {name} is missing bluetooth keys"
+            );
         }
         assert!(available_presets(&root).contains(&"all".to_string()));
         assert!(available_presets(&root).contains(&"minimal".to_string()));
@@ -1076,11 +1219,24 @@ mod tests {
                 }],
                 "key {key:?} must resolve to exactly its own module crate"
             );
-            let builtin = if key == "nvme" {
-                "drivers-nvme".to_string()
-            } else {
-                format!("narf-drivers-{group}/{key}")
+            let builtin = match (group, key) {
+                ("storage", "nvme") => "drivers-nvme".to_string(),
+                ("accel", "intel_npu") => "intel-npu-no-builtin".to_string(),
+                ("bluetooth", "btintel_pcie") => "btintel-pcie-no-builtin".to_string(),
+                ("bluetooth", "btusb") => "btusb-no-builtin".to_string(),
+                _ => format!("narf-drivers-{group}/{key}"),
             };
+            // Accel/bluetooth "m" keys DO emit their no-builtin
+            // suppression feature (that is what keeps the linked
+            // built-in from binding); every other "m" key must
+            // emit no built-in feature at all.
+            if matches!(group, "accel" | "bluetooth") {
+                assert!(
+                    resolved.features.contains(&builtin),
+                    "valid \"m\" key {key:?} must emit suppression feature {builtin:?}"
+                );
+                continue;
+            }
             assert!(
                 !resolved.features.contains(&builtin),
                 "valid \"m\" key {key:?} must not emit built-in feature {builtin:?}"
@@ -1374,6 +1530,43 @@ mod tests {
                 "wireless key {key:?} crate has no module feature"
             );
         }
+        // Bluetooth keys ground in the standalone dual-build
+        // crates: each declares builtin/module/module-only, and
+        // frame forwards the no-builtin suppression features.
+        for (key, dir, package) in [
+            (
+                "btintel_pcie",
+                "btintel-pcie",
+                "narf-drivers-bluetooth-btintel-pcie",
+            ),
+            ("btusb", "btusb", "narf-drivers-bluetooth-btusb"),
+        ] {
+            assert!(BLUETOOTH_KEYS.contains(&key));
+            let manifest =
+                std::fs::read_to_string(root.join(format!("drivers/bluetooth/{dir}/Cargo.toml")))
+                    .expect("read bluetooth driver manifest");
+            assert!(
+                manifest.contains(&format!("name         = \"{package}\"")),
+                "{key} package name grounds the MODULE_CRATES row"
+            );
+            for feature in ["builtin = [", "module = [", "module-only = []"] {
+                assert!(
+                    manifest.contains(feature),
+                    "{key} declares {feature} (dual-build + suppression)"
+                );
+            }
+        }
+        let frame =
+            std::fs::read_to_string(root.join("frame/Cargo.toml")).expect("read frame/Cargo.toml");
+        for feature in [
+            "btintel-pcie-no-builtin = [\"narf-drivers-bluetooth-btintel-pcie/module-only\"]",
+            "btusb-no-builtin = [\"narf-drivers-bluetooth-btusb/module-only\"]",
+        ] {
+            assert!(
+                frame.contains(feature),
+                "frame forwards {feature} for the bluetooth table"
+            );
+        }
     }
 
     #[test]
@@ -1485,6 +1678,8 @@ mod tests {
     fn module_crate_manifest(group: &str, key: &str) -> String {
         match (group, key) {
             ("accel", "intel_npu") => "accel".to_string(),
+            ("bluetooth", "btintel_pcie") => "drivers/bluetooth/btintel-pcie".to_string(),
+            ("bluetooth", "btusb") => "drivers/bluetooth/btusb".to_string(),
             ("net", key) => format!("drivers/net/{key}"),
             ("storage", "nvme") => "drivers/nvme".to_string(),
             ("storage", key) => format!("drivers/storage/{key}"),
@@ -1551,6 +1746,19 @@ mod tests {
         for (key, selection) in &config.wireless {
             assert_eq!(*selection, Selection::Yes, "wireless key {key:?} selection");
         }
+        // btintel_pcie ships as the autoloaded .ko (was a
+        // packaging composition component + raw module-only
+        // feature before the bluetooth table); btusb stays in.
+        assert_eq!(
+            config.bluetooth["btintel_pcie"],
+            Selection::Module,
+            "release btintel_pcie selection"
+        );
+        assert_eq!(
+            config.bluetooth["btusb"],
+            Selection::Yes,
+            "release btusb selection"
+        );
 
         let resolved = resolve("release", &root).expect("configs/release.toml resolves");
         assert_eq!(resolved.source, path);
@@ -1614,6 +1822,11 @@ mod tests {
                     key: "thinkpad_led",
                     package: "narf-drivers-platform-thinkpad-led",
                 },
+                ModuleSelection {
+                    group: "bluetooth",
+                    key: "btintel_pcie",
+                    package: "narf-drivers-bluetooth-btintel-pcie",
+                },
             ]
         );
         let removed = [
@@ -1632,7 +1845,10 @@ mod tests {
             .into_iter()
             .filter(|f| !removed.contains(&f.as_str()))
             .collect();
+        // thinkpad_led = "m" suppresses its built-in initcall; the
+        // translator appends the suppression feature last.
         expected.push("thinkpad-led-module-only".to_string());
+        expected.push("btintel-pcie-no-builtin".to_string());
         assert_eq!(resolved.features, expected);
     }
 
@@ -1654,7 +1870,6 @@ mod tests {
             [concat!(
                 "modules_load=lib/modules/narf_drivers_net_realtek.ko,",
                 "lib/modules/narf_drivers_net_ixgbe.ko,",
-                "lib/modules/narf_drivers_bluetooth_btintel_pcie.ko,",
                 "lib/modules/narf_drivers_net_aqc1xx.ko,",
                 "lib/modules/narf_drivers_net_e1000.ko,",
                 "lib/modules/narf_drivers_net_forcedeth.ko,",
@@ -1665,7 +1880,8 @@ mod tests {
                 "lib/modules/narf_drivers_net_rtl8139.ko,",
                 "lib/modules/narf_drivers_net_vmxnet3.ko,",
                 "lib/modules/narf_drivers_nvme.ko,",
-                "lib/modules/narf_drivers_platform_thinkpad_led.ko"
+                "lib/modules/narf_drivers_platform_thinkpad_led.ko,",
+                "lib/modules/narf_drivers_bluetooth_btintel_pcie.ko"
             )]
         );
     }
@@ -1732,8 +1948,9 @@ mod tests {
             .collect();
 
         // Release config and composition supply 14 modules (the
-        // preset's thinkpad_led = "m" joined the config set). The
-        // explicit list supplies the 11 keyless crates.
+        // preset's thinkpad_led = "m" and btintel_pcie = "m" joined
+        // the config set). The explicit list supplies the 11
+        // keyless crates.
         let efi = release_yml_step(&text, "Build native EFI image (x86_64)");
         assert!(
             efi.contains("--config release"),
@@ -1747,7 +1964,6 @@ mod tests {
             "narf-drivers-net/rtl8125-module-only",
             "narf-drivers-net/rtl8127-module-only",
             "narf-drivers-net/ixgbe-module-only",
-            "narf-drivers-bluetooth-btintel-pcie/module-only",
             "narf-drivers-wireless/iwlwifi-module-only",
         ] {
             assert!(efi.contains(feature), "release efi-image needs {feature}");
@@ -1798,6 +2014,8 @@ mod tests {
 
         // The aarch64 image build takes no module composition. Build
         // its supported config modules alongside the package-only set.
+        // btintel_pcie is x86_64-only (PCIe controller), like the
+        // Intel NPU; btusb ships on both arches.
         let aarch64 = release_yml_step(&text, "Build .ko modules (aarch64)");
         assert!(
             !aarch64.contains("--config"),
@@ -1808,7 +2026,9 @@ mod tests {
         expected_aarch64.extend(
             module_packages
                 .into_iter()
-                .filter(|&package| package != "narf-accel")
+                .filter(|&package| {
+                    package != "narf-accel" && package != "narf-drivers-bluetooth-btintel-pcie"
+                })
                 .map(ToString::to_string),
         );
         assert_eq!(
@@ -1848,7 +2068,7 @@ mod tests {
             stage.contains(r#"dest="assets/$stem-$arch.ko""#),
             "staging step must name assets <stem>-<arch>.ko: {stage}"
         );
-        for check in ["x86_64) want=28", "aarch64) want=34", "-eq 62"] {
+        for check in ["x86_64) want=28", "aarch64) want=35", "-eq 63"] {
             assert!(
                 stage.contains(check),
                 "staging step must check {check}: {stage}"
