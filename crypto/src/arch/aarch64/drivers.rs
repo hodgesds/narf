@@ -5,7 +5,8 @@
 // arch/arm64/crypto/aes-neonbs-glue.c, arch/arm64/crypto/ghash-ce-glue.c,
 // arch/arm64/crypto/aes-ce-ccm-glue.c, crypto/chacha.c, crypto/adiantum.c,
 // crypto/rfc4106 (crypto/gcm.c), crypto/ccm.c, crypto/crc32c.c,
-// crypto/crc32.c, lib/crypto/arm64/gf128hash.h (driver names,
+// crypto/crc32.c, lib/crypto/arm64/gf128hash.h,
+// lib/crypto/arm64/sha256.h, lib/crypto/arm64/sha512.h (driver names,
 // priorities, key and IV layouts).
 // Linux kernel credits: see LICENSES.md.
 
@@ -15,13 +16,16 @@
 //! `*-aes-neonbs` (bit-sliced NEON, for cores without them), `*-aes-neon`
 //! (the register-lookup NEON cipher: the modes and MACs `aes-glue.c`
 //! builds as `aes-neon-blk` beside the bit-sliced set),
-//! `gcm-aes-ce`, `ccm-aes-ce`, `sha*-ce`, `*chacha*-neon`. Algorithms
+//! `gcm-aes-ce`, `ccm-aes-ce`, `sha*-ce`, `*chacha*-neon`, and the SHA-2
+//! code for cores without the extensions under the names Linux gave it
+//! before that code moved into `lib/crypto` (`sha256-arm64-neon`,
+//! `sha256-arm64`, `sha512-arm64` and their truncated twins). Algorithms
 //! Linux 7.3 builds as templates over these (`rfc4543`, `rfc4309`,
 //! `hctr2`, `adiantum`) carry the template's driver name over ours.
 //! Without FEAT_PMULL that includes GCM: `gcm_base(ctr-aes-neonbs,
 //! ghash-lib)` and its `rfc4106` / `rfc4543` wrappers, with GHASH on
 //! the 8-bit multiplier, which is also the `ghash-neon` hash (the name
-//! Linux gave it until 7.0).
+//! earlier Linux gave it, beside `ghash-ce`).
 //!
 //! Every driver runs its engine directly (not through the library
 //! dispatch), so the fuzz against the generic set compares this code
@@ -32,7 +36,9 @@
 //! modes 50 below and the `*-aes-neon` ones 100 below (Linux: 300, 250,
 //! 200), so the Crypto Extensions win where both exist. Like Linux's
 //! `module_init` for those modules, the NEON AES drivers register on
-//! every core.
+//! every core. The SHA-2 fallbacks follow the same mapping (Linux 150
+//! and 125 under the extensions' 200: 50 and 75 below) and also
+//! register on every core.
 
 use alloc::string::String;
 use alloc::sync::Arc;
@@ -48,7 +54,7 @@ use crate::arch::register_cpu;
 
 use super::ghash_ce::Gf;
 use super::modes::{self, BlockCipher, ModeError};
-use super::{chacha_neon, cpu, ghash_ce, nh_neon, sha_ce, Engine};
+use super::{chacha_neon, cpu, ghash_ce, nh_neon, sha2_arm64, sha_ce, Engine};
 
 /// The bit-sliced drivers' priority.
 pub(crate) const PRIORITY_NEONBS: u32 = PRIORITY_CPU - 50;
@@ -290,7 +296,38 @@ enum ShaAlg {
     Sha512,
 }
 
-struct ShaCe(ShaAlg);
+/// Which SHA code a driver runs.
+#[derive(Clone, Copy)]
+enum ShaEng {
+    /// The SHA-1 / SHA-2 / SHA-512 extensions.
+    Ce,
+    /// SHA-256 with the message schedule on NEON.
+    Neon,
+    /// The integer unit alone.
+    Scalar,
+}
+
+impl ShaEng {
+    fn sha256(self, s: &mut [u32; 8], b: &[u8]) {
+        match self {
+            ShaEng::Ce => sha_ce::sha256_blocks(s, b),
+            ShaEng::Neon => sha2_arm64::sha256_blocks_neon(s, b),
+            ShaEng::Scalar => sha2_arm64::sha256_blocks_scalar(s, b),
+        }
+    }
+
+    fn sha512(self, s: &mut [u64; 8], b: &[u8]) {
+        match self {
+            ShaEng::Ce => sha_ce::sha512_blocks(s, b),
+            ShaEng::Neon | ShaEng::Scalar => sha2_arm64::sha512_blocks_scalar(s, b),
+        }
+    }
+}
+
+struct Sha {
+    alg: ShaAlg,
+    eng: ShaEng,
+}
 
 /// Merkle–Damgård finish: whole blocks from `data` go to `blocks`, the
 /// tail with `0x80`, zeros and the bit length (`len_bytes` wide,
@@ -314,9 +351,9 @@ fn md_pad(data: &[u8], block: usize, len_bytes: usize, mut blocks: impl FnMut(&[
     tail.zeroize();
 }
 
-impl HashImpl for ShaCe {
+impl HashImpl for Sha {
     fn digest(&self, _key: &[u8], data: Vec<u8>) -> CryptoFuture {
-        let out = match self.0 {
+        let out = match self.alg {
             ShaAlg::Sha1 => {
                 let mut s = [
                     0x6745_2301,
@@ -329,7 +366,7 @@ impl HashImpl for ShaCe {
                 s.iter().flat_map(|w| w.to_be_bytes()).collect()
             }
             ShaAlg::Sha224 | ShaAlg::Sha256 => {
-                let (mut s, n) = if matches!(self.0, ShaAlg::Sha224) {
+                let (mut s, n) = if matches!(self.alg, ShaAlg::Sha224) {
                     (
                         [
                             0xc105_9ed8,
@@ -358,13 +395,13 @@ impl HashImpl for ShaCe {
                         32,
                     )
                 };
-                md_pad(&data, 64, 8, |b| sha_ce::sha256_blocks(&mut s, b));
+                md_pad(&data, 64, 8, |b| self.eng.sha256(&mut s, b));
                 let mut v: Vec<u8> = s.iter().flat_map(|w| w.to_be_bytes()).collect();
                 v.truncate(n);
                 v
             }
             ShaAlg::Sha384 | ShaAlg::Sha512 => {
-                let (mut s, n) = if matches!(self.0, ShaAlg::Sha384) {
+                let (mut s, n) = if matches!(self.alg, ShaAlg::Sha384) {
                     (
                         [
                             0xcbbb_9d5d_c105_9ed8,
@@ -393,7 +430,7 @@ impl HashImpl for ShaCe {
                         64,
                     )
                 };
-                md_pad(&data, 128, 16, |b| sha_ce::sha512_blocks(&mut s, b));
+                md_pad(&data, 128, 16, |b| self.eng.sha512(&mut s, b));
                 let mut v: Vec<u8> = s.iter().flat_map(|w| w.to_be_bytes()).collect();
                 v.truncate(n);
                 v
@@ -872,8 +909,9 @@ pub(crate) fn algorithms_for(caps: u32) -> Vec<(AlgInfo, Imp)> {
             ));
         }
     } else {
-        // GHASH on the 8-bit multiplier: Linux's `ghash-neon` (6.x, 150
-        // against `ghash-ce`'s 200, registered only without PMULL).
+        // GHASH on the 8-bit multiplier: earlier Linux's `ghash-neon`
+        // shash (150 against the Crypto Extensions' 200), registered
+        // only without PMULL.
         v.push((
             info(
                 "ghash",
@@ -1027,9 +1065,77 @@ pub(crate) fn algorithms_for(caps: u32) -> Vec<(AlgInfo, Imp)> {
         if has(bit) {
             v.push((
                 info(name, driver, PRIORITY_CPU, Kind::Hash, block, out, 0, &[]),
-                Imp::Hash(Arc::new(ShaCe(alg))),
+                Imp::Hash(Arc::new(Sha {
+                    alg,
+                    eng: ShaEng::Ce,
+                })),
             ));
         }
+    }
+    // The SHA-2 code for cores without the extensions, on every core as
+    // Linux registered it before the code moved into `lib/crypto`
+    // (`sha256-glue.c`, `sha512-glue.c`): 125 and 150 against the
+    // extensions' 200.
+    for (alg, name, driver, prio, eng, block, out) in [
+        (
+            ShaAlg::Sha224,
+            "sha224",
+            "sha224-arm64",
+            PRIORITY_CPU - 75,
+            ShaEng::Scalar,
+            64,
+            28,
+        ),
+        (
+            ShaAlg::Sha256,
+            "sha256",
+            "sha256-arm64",
+            PRIORITY_CPU - 75,
+            ShaEng::Scalar,
+            64,
+            32,
+        ),
+        (
+            ShaAlg::Sha224,
+            "sha224",
+            "sha224-arm64-neon",
+            PRIORITY_NEONBS,
+            ShaEng::Neon,
+            64,
+            28,
+        ),
+        (
+            ShaAlg::Sha256,
+            "sha256",
+            "sha256-arm64-neon",
+            PRIORITY_NEONBS,
+            ShaEng::Neon,
+            64,
+            32,
+        ),
+        (
+            ShaAlg::Sha384,
+            "sha384",
+            "sha384-arm64",
+            PRIORITY_NEONBS,
+            ShaEng::Scalar,
+            128,
+            48,
+        ),
+        (
+            ShaAlg::Sha512,
+            "sha512",
+            "sha512-arm64",
+            PRIORITY_NEONBS,
+            ShaEng::Scalar,
+            128,
+            64,
+        ),
+    ] {
+        v.push((
+            info(name, driver, prio, Kind::Hash, block, out, 0, &[]),
+            Imp::Hash(Arc::new(Sha { alg, eng })),
+        ));
     }
     if has(cpu::SHA3) {
         let h = |name: &str, driver: &str, n: usize, imp: Arc<dyn HashImpl>| {

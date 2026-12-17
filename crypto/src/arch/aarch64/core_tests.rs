@@ -1290,6 +1290,121 @@ fn arm64_sha_ce_match_portable() -> TestResult {
 }
 narf_kernel_test::kernel_test_in!("crypto/arm64", arm64_sha_ce_match_portable);
 
+/// The SHA-2 code for cores without the extensions (it needs only NEON
+/// or nothing, so it runs on every core): against the portable
+/// compression from random states, and the FIPS 180-4 examples ("abc"
+/// and the two-block messages) as whole digests.
+fn arm64_sha2_arm64_match_portable() -> TestResult {
+    use super::sha2_arm64::{sha256_blocks_neon, sha256_blocks_scalar, sha512_blocks_scalar};
+    let mut rng = Rng(0x5a40_0002);
+    for nblocks in [0usize, 1, 2, 3, 7, 16] {
+        let data = rng.bytes(64 * nblocks);
+        let a: [u32; 8] = core::array::from_fn(|_| rng.next() as u32);
+        let mut want = a;
+        for blk in data.chunks_exact(64) {
+            crate::sha256::Sha256::compress_portable(&mut want, &a64(blk));
+        }
+        let (mut n, mut s) = (a, a);
+        sha256_blocks_neon(&mut n, &data);
+        sha256_blocks_scalar(&mut s, &data);
+        if n != want {
+            return TestResult::Fail("SHA-256 (NEON schedule) differs from portable");
+        }
+        if s != want {
+            return TestResult::Fail("SHA-256 (scalar) differs from portable");
+        }
+
+        let data = rng.bytes(128 * nblocks);
+        let mut a: [u64; 8] = core::array::from_fn(|_| rng.next());
+        let mut want = a;
+        for blk in data.chunks_exact(128) {
+            let mut x = [0u8; 128];
+            x.copy_from_slice(blk);
+            crate::sha512::Sha512::compress_block(&mut want, &x);
+        }
+        sha512_blocks_scalar(&mut a, &data);
+        if a != want {
+            return TestResult::Fail("SHA-512 (scalar) differs from portable");
+        }
+    }
+    // FIPS 180-4 examples (NIST CSRC "Examples with Intermediate
+    // Values"): SHA-256 and SHA-512 of "abc" and of the 448-bit and
+    // 896-bit two-block messages.
+    let pad = |msg: &[u8], block: usize, len_bytes: usize| {
+        let mut p = msg.to_vec();
+        p.push(0x80);
+        while p.len() % block != block - len_bytes {
+            p.push(0);
+        }
+        let bits = (msg.len() as u128) * 8;
+        p.extend_from_slice(&bits.to_be_bytes()[16 - len_bytes..]);
+        p
+    };
+    const IV256: [u32; 8] = [
+        0x6a09_e667,
+        0xbb67_ae85,
+        0x3c6e_f372,
+        0xa54f_f53a,
+        0x510e_527f,
+        0x9b05_688c,
+        0x1f83_d9ab,
+        0x5be0_cd19,
+    ];
+    const IV512: [u64; 8] = [
+        0x6a09_e667_f3bc_c908,
+        0xbb67_ae85_84ca_a73b,
+        0x3c6e_f372_fe94_f82b,
+        0xa54f_f53a_5f1d_36f1,
+        0x510e_527f_ade6_82d1,
+        0x9b05_688c_2b3e_6c1f,
+        0x1f83_d9ab_fb41_bd6b,
+        0x5be0_cd19_137e_2179,
+    ];
+    for (msg, d256) in [
+        (
+            &b"abc"[..],
+            "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad",
+        ),
+        (
+            &b"abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq"[..],
+            "248d6a61d20638b8e5c026930c3e6039a33ce45964ff2167f6ecedd419db06c1",
+        ),
+    ] {
+        let p = pad(msg, 64, 8);
+        for f in [sha256_blocks_neon, sha256_blocks_scalar] {
+            let mut s = IV256;
+            f(&mut s, &p);
+            let out: Vec<u8> = s.iter().flat_map(|w| w.to_be_bytes()).collect();
+            if out != unhex(d256) {
+                return TestResult::Fail("SHA-256 (no extensions) differs from FIPS 180-4");
+            }
+        }
+    }
+    for (msg, d512) in [
+        (
+            &b"abc"[..],
+            "ddaf35a193617abacc417349ae20413112e6fa4e89a97ea20a9eeee64b55d39a\
+             2192992a274fc1a836ba3c23a3feebbd454d4423643ce80e2a9ac94fa54ca49f",
+        ),
+        (
+            &b"abcdefghbcdefghicdefghijdefghijkefghijklfghijklmghijklmnhijklmno\
+               ijklmnopjklmnopqklmnopqrlmnopqrsmnopqrstnopqrstu"[..],
+            "8e959b75dae313da8cf4f72814fc143f8f7779c6eb9f7fa17299aeadb6889018\
+             501d289e4900f7e4331b99dec4b5433ac7d329eeb6dd26545e96e55b874be909",
+        ),
+    ] {
+        let p = pad(msg, 128, 16);
+        let mut s = IV512;
+        sha512_blocks_scalar(&mut s, &p);
+        let out: Vec<u8> = s.iter().flat_map(|w| w.to_be_bytes()).collect();
+        if out != unhex(d512) {
+            return TestResult::Fail("SHA-512 (scalar) differs from FIPS 180-4");
+        }
+    }
+    TestResult::Pass
+}
+narf_kernel_test::kernel_test_in!("crypto/arm64", arm64_sha2_arm64_match_portable);
+
 fn a64(b: &[u8]) -> [u8; 64] {
     let mut o = [0u8; 64];
     o.copy_from_slice(b);

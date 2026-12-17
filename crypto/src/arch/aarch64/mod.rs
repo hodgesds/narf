@@ -20,6 +20,9 @@
 //! - [`modes`]: CTS, XTS stealing, ESSIV, CMAC, XCBC, CBC-MAC, GCM, CCM
 //!   and HCTR2 over either cipher.
 //! - [`sha_ce`]: SHA-1, SHA-256, SHA-512 and Keccak-f\[1600\].
+//! - [`sha2_arm64`]: SHA-256 with a NEON message schedule, and SHA-256
+//!   and SHA-512 on the integer unit, for cores without the SHA-2
+//!   extensions.
 //! - [`chacha_neon`], [`poly1305_neon`]: ChaCha20/12 and Poly1305 on
 //!   NEON.
 //! - [`nh_neon`]: Adiantum's NH hash on NEON.
@@ -73,6 +76,7 @@ pub(crate) mod modes;
 pub(crate) mod neonbs;
 pub(crate) mod nh_neon;
 pub(crate) mod poly1305_neon;
+pub(crate) mod sha2_arm64;
 pub(crate) mod sha_ce;
 
 #[cfg(feature = "kernel")]
@@ -415,22 +419,32 @@ impl GcmKey {
     }
 }
 
-/// SHA-256 compression of whole 64-byte blocks on FEAT_SHA256; `false`
-/// without it.
+/// SHA-256 compression of whole 64-byte blocks on FEAT_SHA256, else
+/// with the message schedule on NEON (Linux `sha256_blocks`: CE, else
+/// `sha256_block_neon`); `false` with the NEON paths hidden.
 pub(crate) fn sha256_blocks(state: &mut [u32; 8], blocks: &[u8]) -> bool {
-    if !cpu::lib_has(cpu::SHA256) {
+    if cpu::lib_has(cpu::SHA256) {
+        sha_ce::sha256_blocks(state, blocks);
+    } else if cpu::lib_has(cpu::NEON) {
+        sha2_arm64::sha256_blocks_neon(state, blocks);
+    } else {
         return false;
     }
-    sha_ce::sha256_blocks(state, blocks);
     true
 }
 
-/// SHA-512 compression of whole 128-byte blocks on FEAT_SHA512.
+/// SHA-512 compression of whole 128-byte blocks on FEAT_SHA512, else on
+/// the integer unit (Linux `sha512_block_data_order`). That code needs
+/// no NEON, but follows the NEON bit so the test mask and
+/// `simd::force_portable` reach the portable code.
 pub(crate) fn sha512_blocks(state: &mut [u64; 8], blocks: &[u8]) -> bool {
-    if !cpu::lib_has(cpu::SHA512) {
+    if cpu::lib_has(cpu::SHA512) {
+        sha_ce::sha512_blocks(state, blocks);
+    } else if cpu::lib_has(cpu::NEON) {
+        sha2_arm64::sha512_blocks_scalar(state, blocks);
+    } else {
         return false;
     }
-    sha_ce::sha512_blocks(state, blocks);
     true
 }
 

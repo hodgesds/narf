@@ -89,6 +89,12 @@ fuzz_tests! {
     arm64_fuzz_sha256_ce => "sha256-ce",
     arm64_fuzz_sha384_ce => "sha384-ce",
     arm64_fuzz_sha512_ce => "sha512-ce",
+    arm64_fuzz_sha224_arm64 => "sha224-arm64",
+    arm64_fuzz_sha256_arm64 => "sha256-arm64",
+    arm64_fuzz_sha224_arm64_neon => "sha224-arm64-neon",
+    arm64_fuzz_sha256_arm64_neon => "sha256-arm64-neon",
+    arm64_fuzz_sha384_arm64 => "sha384-arm64",
+    arm64_fuzz_sha512_arm64 => "sha512-arm64",
     arm64_fuzz_sha3_224_ce => "sha3-224-ce",
     arm64_fuzz_sha3_256_ce => "sha3-256-ce",
     arm64_fuzz_sha3_384_ce => "sha3-384-ce",
@@ -160,6 +166,12 @@ fn arm64_drivers_without_crypto_extensions() -> TestResult {
         "gcm_base(ctr-aes-neonbs,ghash-lib)",
         "rfc4106(gcm_base(ctr-aes-neonbs,ghash-lib))",
         "rfc4543(gcm_base(ctr-aes-neonbs,ghash-lib))",
+        "sha224-arm64",
+        "sha256-arm64",
+        "sha224-arm64-neon",
+        "sha256-arm64-neon",
+        "sha384-arm64",
+        "sha512-arm64",
     ];
     /// Gated on the absence of FEAT_PMULL (FEAT_AES for the GCM set).
     const NO_PMULL_ONLY: &[&str] = &["ghash-neon", "gcm_base("];
