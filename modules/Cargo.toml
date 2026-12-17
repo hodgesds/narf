@@ -91,6 +91,14 @@ workspace = true
 
 [features]
 default = []
+# Kernel-test harness build (wired from frame's `kernel-test`):
+# honours `SHN_ABS` lifecycle symbols so e2e fixtures can point
+# `narf_module_init`/`exit` at kernel-resident functions.
+# Production builds leave this off and require section-relative
+# lifecycle symbols inside the module image (#4018 item 2) — an
+# ABS value is an arbitrary kernel address the loader would
+# otherwise call verbatim.
+kernel-test = []
 # Native endpoint/AML fixtures for the bounded PCI firmware KABI.
 firmware-test = ["narf-power/wake-test", "narf-bus/kernel-test"]
 # Developer / CI escape hatch for raw, unsigned `.ko` images. Production

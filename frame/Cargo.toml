@@ -423,6 +423,7 @@ kernel-test  = [
     "narf-scheduler/kernel-test",
     "narf-userspace/kernel-test",
     "narf-filesystem/kernel-test",
+    "narf-modules/kernel-test",
     "bpf",
 ]
 # In-kernel BPF smokes (`cargo narf test test --subsystem bpf`).
