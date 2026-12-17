@@ -25,7 +25,8 @@
 //!   pvclock/wall-clock/steal pages into guest memory
 //!   through the pin token on every entry and marks steal
 //!   preempted on exit to the VMM. CPUID claims
-//!   `CLOCKSOURCE|CLOCKSOURCE2|STEAL_TIME`.
+//!   `CLOCKSOURCE|CLOCKSOURCE2|STEAL_TIME|PV_UNHALT|
+//!   PV_SEND_IPI` (hypercalls serviced in `host`, #4171).
 //! - **VMX**: the run loop, VMX chardev bridge and per-CPU
 //!   VMXON live in [`crate::vmx_backend`] and
 //!   [`crate::vmx_cpu`]; this module supplies the shared
@@ -747,9 +748,10 @@ pub fn exit_from_backend(exit: BackendExit, cpu: u32) -> Exit {
             arg0,
             arg1,
             arg2,
+            arg3,
         } => Exit::Hypercall {
             nr,
-            args: [arg0, arg1, arg2, 0, 0, 0],
+            args: [arg0, arg1, arg2, arg3, 0, 0],
             longmode: true,
         },
         BackendExit::SystemEvent { event } => Exit::SystemEvent {
@@ -2806,14 +2808,15 @@ mod tests {
                     nr: 7,
                     arg0: 1,
                     arg1: 2,
-                    arg2: 3
+                    arg2: 3,
+                    arg3: 4
                 },
                 0,
                 None
             ),
             Exit::Hypercall {
                 nr: 7,
-                args: [1, 2, 3, 0, 0, 0],
+                args: [1, 2, 3, 4, 0, 0],
                 longmode: true
             }
         );

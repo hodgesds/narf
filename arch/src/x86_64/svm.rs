@@ -2038,18 +2038,24 @@ pub fn filter_cpuid(leaf: u32, subleaf: u32, host: (u32, u32, u32, u32)) -> (u32
         // virt layer forces into SET_CPUID2: max leaf
         // 0x40000001, "KVMKVMKVM\0\0\0" in EBX/ECX/EDX. The
         // features leaf claims exactly the PV features the
-        // guest path honours end to end (#4155): kvmclock
-        // both generations + steal time, matching
+        // guest path honours end to end (#4155, #4171):
+        // kvmclock both generations + steal time + the
+        // SEND_IPI/KICK_CPU hypercalls, matching
         // `KVM_FEATURES_IMPLEMENTED` in the virt layer.
-        // PV_EOI/UNHALT/TLB_FLUSH/SEND_IPI/POLL_CONTROL stay
-        // clear — no dispatch honours them.
+        // PV_EOI/TLB_FLUSH/POLL_CONTROL stay clear — no
+        // dispatch honours them.
         (0x4000_0000, _) => (
             0x4000_0001,
             u32::from_le_bytes(*b"KVMK"),
             u32::from_le_bytes(*b"VMKV"),
             u32::from_le_bytes(*b"M\0\0\0"),
         ),
-        (0x4000_0001, _) => ((1 << 0) | (1 << 3) | (1 << 5), 0, 0, 0),
+        (0x4000_0001, _) => (
+            (1 << 0) | (1 << 3) | (1 << 5) | (1 << 7) | (1 << 11),
+            0,
+            0,
+            0,
+        ),
         (0x8000_0000, _) => (0x8000_0008, AMD_EBX, AMD_ECX, AMD_EDX),
         (0x8000_0001, _) => {
             // ECX whitelist: LAHF/SAHF, LZCNT, PREFETCHW.
@@ -2179,14 +2185,14 @@ pub enum Exit {
     /// `Faulted`.
     NpfInMemslot(NpfExit),
     /// VMMCALL hypercall; RIP advanced. Number/args follow
-    /// the KVM convention (RAX, RBX, RCX, RDX) but no
-    /// hypercall numbers are assigned yet — the ABI lane
-    /// owns that table.
+    /// the KVM convention (RAX, RBX, RCX, RDX, RSI — arg3
+    /// carries the ICR word of `KVM_HC_SEND_IPI`, #4171).
     Hypercall {
         nr: u64,
         arg0: u64,
         arg1: u64,
         arg2: u64,
+        arg3: u64,
     },
     /// Triple fault. Terminal.
     Shutdown,
@@ -2674,6 +2680,7 @@ pub fn dispatch_exit_full(
                 arg0: vcpu.regs.rbx,
                 arg1: vcpu.regs.rcx,
                 arg2: vcpu.regs.rdx,
+                arg3: vcpu.regs.rsi,
             };
             if advance_rip(vmcb, vcpu, Some(3)) {
                 Dispatch::Exit(exit)
@@ -3238,7 +3245,7 @@ pub mod tests {
         assert_eq!(ebx, u32::from_le_bytes(*b"KVMK"));
         assert_eq!(ecx, u32::from_le_bytes(*b"VMKV"));
         assert_eq!(edx, u32::from_le_bytes(*b"M\0\0\0"));
-        assert_eq!(filter_cpuid(0x4000_0001, 0, host), (0x29, 0, 0, 0));
+        assert_eq!(filter_cpuid(0x4000_0001, 0, host), (0x8a9, 0, 0, 0));
         assert_eq!(filter_cpuid(0x1234_5678, 0, host), (0, 0, 0, 0));
         TestResult::Pass
     }
