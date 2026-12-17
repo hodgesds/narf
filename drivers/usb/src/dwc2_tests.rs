@@ -415,3 +415,66 @@ fn smoke_dwc2_hprt_root_port() -> TestResult {
     TestResult::Pass
 }
 kernel_test_in!("drivers/usb/dwc2", smoke_dwc2_hprt_root_port);
+
+fn smoke_dwc2_pio_fifo() -> TestResult {
+    // RX status decode: ch2, 64 bytes, DATA1, IN data, frame 9.
+    let raw = 2 | (64 << 4) | (2 << 15) | (2 << 17) | (9 << 21);
+    let st = RxStatus::decode(raw);
+    if st.channel != 2
+        || st.byte_count != 64
+        || st.dpid != 2
+        || st.pkt_status != RxPktStatus::InData
+        || st.frame != 9
+        || RxStatus::decode(3 << 17).pkt_status != RxPktStatus::InXferComplete
+        || RxStatus::decode(5 << 17).pkt_status != RxPktStatus::DataToggleError
+        || RxStatus::decode(6 << 17).pkt_status != RxPktStatus::ChannelHalted
+        || RxStatus::decode(1 << 17).pkt_status != RxPktStatus::Reserved(1)
+    {
+        return TestResult::Fail("grxsts decode");
+    }
+    // TX space decode + fit check (words and queue entry).
+    let tx = TxFifoStatus::decode(128 | (4 << 16) | (0x21 << 24));
+    if tx.fifo_words_free != 128
+        || tx.queue_entries_free != 4
+        || tx.queue_top != 0x21
+        || !tx.fits(512)
+        || tx.fits(513)
+        || TxFifoStatus::decode(128).fits(4)
+    {
+        return TestResult::Fail("tx fifo status");
+    }
+    let model = Model::new();
+    model.preset(regs::GRXSTSR, raw);
+    model.preset(regs::GRXSTSP, raw);
+    model.preset(regs::GNPTXSTS, 128 | (4 << 16));
+    model.preset(regs::HPTXSTS, 32 | (2 << 16));
+    model.preset(regs::dfifo(2), 0x4433_2211);
+    let io = Shared(model.clone());
+    if rx_status_peek(&io) != st
+        || rx_status_pop(&io) != st
+        || np_tx_status(&io).fifo_words_free != 128
+        || periodic_tx_status(&io).fifo_words_free != 32
+    {
+        return TestResult::Fail("fifo status reads");
+    }
+    // IN packet drain: little-endian words, tail discarded.
+    let mut buf = [0u8; 6];
+    if read_packet(&io, 2, &mut buf).is_err() || buf != [0x11, 0x22, 0x33, 0x44, 0x11, 0x22] {
+        return TestResult::Fail("read packet");
+    }
+    // OUT packet push: whole words, tail zero-padded, one
+    // window address per channel.
+    if write_packet(&io, 1, &[1, 2, 3, 4, 5]).is_err() {
+        return TestResult::Fail("write packet");
+    }
+    let writes = model.writes();
+    if writes != alloc::vec![(regs::dfifo(1), 0x0403_0201), (regs::dfifo(1), 0x0000_0005),]
+        || regs::dfifo(1) != 0x2000
+        || write_packet(&io, 16, &[0]).is_ok()
+        || read_packet(&io, 16, &mut buf).is_ok()
+    {
+        return TestResult::Fail("write packet words");
+    }
+    TestResult::Pass
+}
+kernel_test_in!("drivers/usb/dwc2", smoke_dwc2_pio_fifo);
