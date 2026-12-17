@@ -96,6 +96,16 @@ pub struct BootOptions<'a> {
     /// [`crate::amdgpu_dpm_level`] for the default, validation and the
     /// divergence.
     pub performance_level: Option<&'a str>,
+    /// `amdgpu.pp_dpm_sclk=`, `amdgpu.pp_dpm_mclk=`, `amdgpu.pp_dpm_socclk=`
+    /// and `amdgpu.pp_dpm_fclk=`: one clock's DPM range set at boot right
+    /// after the boot level, as written (a bare key reads as empty).
+    /// NARF-only, like `performance_level`; see [`crate::amdgpu_dpm_level`]
+    /// (`auto`, `min`, `max` or level indices, and when they switch the
+    /// device to `manual`).
+    pub pp_dpm_sclk: Option<&'a str>,
+    pub pp_dpm_mclk: Option<&'a str>,
+    pub pp_dpm_socclk: Option<&'a str>,
+    pub pp_dpm_fclk: Option<&'a str>,
 }
 /// `amdgpu_pp_feature_mask`'s default (amdgpu_drv.c).
 // linux-lit: 0xfff7bfff=amdgpu_pp_feature_mask default
@@ -193,6 +203,10 @@ impl<'a> BootOptions<'a> {
             },
             phoenix_native_display: switch("amdgpu.phoenix_native_display", None, true),
             performance_level: value("amdgpu.performance_level").map(|v| v.unwrap_or("")),
+            pp_dpm_sclk: value("amdgpu.pp_dpm_sclk").map(|v| v.unwrap_or("")),
+            pp_dpm_mclk: value("amdgpu.pp_dpm_mclk").map(|v| v.unwrap_or("")),
+            pp_dpm_socclk: value("amdgpu.pp_dpm_socclk").map(|v| v.unwrap_or("")),
+            pp_dpm_fclk: value("amdgpu.pp_dpm_fclk").map(|v| v.unwrap_or("")),
         }
     }
 }
@@ -299,5 +313,27 @@ mod tests {
         ] {
             assert_eq!(BootOptions::parse(raw).connector, want);
         }
+    }
+    #[test]
+    fn pp_dpm_boot_knobs_are_read_as_written() {
+        let default = BootOptions::parse("quiet");
+        assert_eq!(
+            (
+                default.pp_dpm_sclk,
+                default.pp_dpm_mclk,
+                default.pp_dpm_socclk,
+                default.pp_dpm_fclk
+            ),
+            (None, None, None, None)
+        );
+        let set = BootOptions::parse(
+            "amdgpu.pp_dpm_sclk=max amdgpu.pp_dpm_mclk=0,2 amdgpu.pp_dpm_mclk=auto \
+             amdgpu.pp_dpm_socclk amdgpu.pp_dpm_fclk=",
+        );
+        // The first occurrence wins; a bare key or empty value reads as "".
+        assert_eq!(set.pp_dpm_sclk, Some("max"));
+        assert_eq!(set.pp_dpm_mclk, Some("0,2"));
+        assert_eq!(set.pp_dpm_socclk, Some(""));
+        assert_eq!(set.pp_dpm_fclk, Some(""));
     }
 }

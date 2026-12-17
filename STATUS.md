@@ -3842,9 +3842,16 @@ the entries below are a dated log.
   path now declares its GC MMIO GFXOFF-safe) and automatic
   recovery (`amdgpu.gpu_recovery=0`; at most 3 per boot, because each one
   quarantines VRAM).
-- Runtime controls: `power_dpm_force_performance_level` (`auto|low|high`,
-  GFXCLK only) and `pp_features` (Linux's PMFW table; policy-owned bits only),
-  on `card<N>/` and `card<N>/device/`.
+- Runtime controls: `power_dpm_force_performance_level` (every Linux level
+  but `perf_determinism`; `low`/`high` pin GFXCLK, UCLK and SOCCLK, as
+  `smu_v11_0_set_performance_level`), `pp_dpm_*` level masks under `manual`
+  (`amdgpu_read_mask`, `sienna_cichlid_force_clk_levels`) and `pp_features`
+  (Linux's PMFW table; policy-owned bits only),
+  on `card<N>/` and `card<N>/device/`. NARF-only boot options set the level
+  (`amdgpu.performance_level=`, default `high`) and per-clock ranges
+  (`amdgpu.pp_dpm_{sclk,mclk,socclk,fclk}=`, which switch to `manual` when
+  they differ from the level); the RX 7000/9000 owners take the same
+  levels but the profiling ones, `manual` and the masks.
 - Hardware evidence: RX 6750 XT VFIO firmware/queue startup, HDMI to the
   CachyOS login screen, damage copies and JPEG ring proof. Bare-metal boot,
   Mesa rendering/video and reset/power acceptance remain pending.
@@ -3855,8 +3862,8 @@ the entries below are a dated log.
   (Linux behaviour).
 
 RX 6000 runtime power controls and recovery: the DRM card exposes writable
-`power_dpm_force_performance_level` (SMU11 SoftMax/SoftMin on GFXCLK, as
-`smu_v11_0_set_soft_freq_limited_range`) and `pp_features`
+`power_dpm_force_performance_level` (SMU11 SoftMax/SoftMin on GFXCLK, UCLK
+and SOCCLK, as `smu_v11_0_set_performance_level`) and `pp_features`
 (`smu_cmn_get_pp_feature_mask` text over sienna_cichlid's 43 mapped bits; a
 written mask may toggle only power-policy features and re-plans the power
 saving through its admission gates; power saving can now be re-applied after

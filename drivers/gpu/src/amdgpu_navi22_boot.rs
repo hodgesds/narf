@@ -2058,10 +2058,37 @@ impl ColdBoot {
     /// Every old owner is dropped without I/O, so its
     /// published VRAM stays quarantined. No device I/O happens here.
     ///
+    /// The PMFW this owner booted and messaged is still running, so the
+    /// reset follows `amdgpu_device_mode1_reset` with its
+    /// `smu->smc_fw_version` (see `Reset::new_recovery`).
+    ///
     /// # Safety
     /// `quiesce_for_reset` completed, `device` is this GPU's PCI function
     /// and recovery's whole-device contract holds. Run the result once.
     pub(crate) unsafe fn into_recovery(self, device: narf_bus::BusDevice) -> Result<Self, Error> {
+        let smu_version = self.sequence.backend.versions.map(|v| v.firmware);
+        // SAFETY: forwarded contract.
+        unsafe { self.rebuild(device, smu_version) }
+    }
+    /// [`Self::into_recovery`] for the rebuild after S3 or BACO runtime
+    /// resume. Linux resets nothing there (it posts and resumes each IP,
+    /// `smu_resume` restarting the mailbox in SMU_FW_INIT); S3 cut PMFW's
+    /// power, so the reset asks PMFW for its version and sends its first
+    /// message without the pre-poll, as reset on init does.
+    ///
+    /// # Safety
+    /// As [`Self::into_recovery`], with the device back in D0.
+    pub(crate) unsafe fn into_resumed(self, device: narf_bus::BusDevice) -> Result<Self, Error> {
+        // SAFETY: forwarded contract.
+        unsafe { self.rebuild(device, None) }
+    }
+    /// # Safety
+    /// As [`Self::into_recovery`].
+    unsafe fn rebuild(
+        self,
+        device: narf_bus::BusDevice,
+        smu_version: Option<u32>,
+    ) -> Result<Self, Error> {
         if !self.recoverable() {
             return Err(Error::Busy);
         }
@@ -2108,8 +2135,15 @@ impl ColdBoot {
         let h = &mut boot.sequence.backend;
         // SAFETY: forwarded recovery contract; construction has no I/O.
         h.reset = Some(
-            unsafe { crate::amdgpu_reset_navi22::Reset::new_recovery(&h.gpu, h.authority, device) }
-                .map_err(Error::Reset)?,
+            unsafe {
+                crate::amdgpu_reset_navi22::Reset::new_recovery(
+                    &h.gpu,
+                    h.authority,
+                    device,
+                    smu_version,
+                )
+            }
+            .map_err(Error::Reset)?,
         );
         boot.prepare_memory_hubs()?;
         boot.prepare_sdma()?;
