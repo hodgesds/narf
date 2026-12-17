@@ -188,8 +188,13 @@ with a vendor TLB flush. The host run loop services the
 skipped, return = delivered count) and `KVM_HC_KICK_CPU`
 (wake halted target) hypercalls in-kernel and re-enters,
 bounded per `KVM_RUN`; unclaimed hypercall numbers still
-exit to the VMM. CPUID leaf `0x40000001` claims exactly
-`CLOCKSOURCE|CLOCKSOURCE2|STEAL_TIME|PV_UNHALT|PV_TLB_FLUSH|PV_SEND_IPI`
+exit to the VMM. `MSR_KVM_POLL_CONTROL` is accepted,
+stored and read back on both vendors (reserved bits
+`#GP`/`EINVAL`); the host never halt-polls (HLT blocks
+immediately), so a guest disabling polling gets exactly
+that behaviour and re-allowing it is an ignorable hint.
+CPUID leaf `0x40000001` claims exactly
+`CLOCKSOURCE|CLOCKSOURCE2|STEAL_TIME|PV_UNHALT|PV_TLB_FLUSH|PV_SEND_IPI|POLL_CONTROL`
 (`KVM_FEATURES_IMPLEMENTED`, mirrored in both arch CPUID
 filters). TSC offset/scaling types
 (`tsc_to_system_mul`/`tsc_shift` maths fixture-checked);

@@ -718,6 +718,14 @@ impl MsrState {
         if !msr_allowed(index) {
             return Err(Errno::Einval);
         }
+        // POLL_CONTROL defines only bit 0 (1 = disable halt
+        // polling); a VMM/migration value with reserved
+        // bits is refused here so it can never sync into a
+        // vendor dispatch that would #GP the guest's own
+        // read-back of it (#4171).
+        if index == MSR_KVM_POLL_CONTROL && data & !1 != 0 {
+            return Err(Errno::Einval);
+        }
         match index {
             MSR_KVM_SYSTEM_TIME | MSR_KVM_SYSTEM_TIME_NEW => {
                 self.pv_pages.system_time_gpa = pv_page_gpa(data);
@@ -1546,7 +1554,7 @@ mod tests {
         // Exactly the guest-honoured PV set (#4155, #4171).
         let feat = lookup_cpuid(&entries, KVM_CPUID_FEATURES, 0).unwrap();
         assert_eq!(feat.0, KVM_FEATURES_IMPLEMENTED);
-        assert_eq!(feat.0, 0xaa9);
+        assert_eq!(feat.0, 0x1aa9);
         // Leaves dispatch does not answer are not claimed.
         assert_eq!(lookup_cpuid(&entries, 0x8000_000a, 0), None);
         assert_eq!(lookup_cpuid(&entries, 2, 0), None);

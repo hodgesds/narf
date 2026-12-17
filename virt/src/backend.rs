@@ -26,8 +26,8 @@
 //!   through the pin token on every entry and marks steal
 //!   preempted on exit to the VMM. CPUID claims
 //!   `CLOCKSOURCE|CLOCKSOURCE2|STEAL_TIME|PV_UNHALT|
-//!   PV_TLB_FLUSH|PV_SEND_IPI` (hypercalls serviced in
-//!   `host`, #4171).
+//!   PV_TLB_FLUSH|PV_SEND_IPI|POLL_CONTROL` (hypercalls
+//!   serviced in `host`, #4171).
 //! - **VMX**: the run loop, VMX chardev bridge and per-CPU
 //!   VMXON live in [`crate::vmx_backend`] and
 //!   [`crate::vmx_cpu`]; this module supplies the shared
@@ -117,8 +117,8 @@ use narf_arch::x86_64::vmx::VmxCaps;
 use narf_arch::x86_64::xsave;
 
 use crate::abi::{
-    get_u32, get_u64, put_u32, put_u64, Errno, KvmResult, MSR_KVM_STEAL_TIME, MSR_KVM_SYSTEM_TIME,
-    MSR_KVM_SYSTEM_TIME_NEW, MSR_KVM_WALL_CLOCK, MSR_KVM_WALL_CLOCK_NEW,
+    get_u32, get_u64, put_u32, put_u64, Errno, KvmResult, MSR_KVM_POLL_CONTROL, MSR_KVM_STEAL_TIME,
+    MSR_KVM_SYSTEM_TIME, MSR_KVM_SYSTEM_TIME_NEW, MSR_KVM_WALL_CLOCK, MSR_KVM_WALL_CLOCK_NEW,
 };
 use crate::clock::{PvclockVcpuTimeInfo, PvclockWallClock, StealTime, TscScaling, VmClock};
 use crate::irq::PendingIrq;
@@ -1385,6 +1385,7 @@ pub(crate) fn pv_msrs_to_svm(vcpu: &Vcpu, pv: &mut svm::PvMsrs) {
             MSR_KVM_WALL_CLOCK_NEW => pv.wall_clock_new = value,
             MSR_KVM_SYSTEM_TIME_NEW => pv.system_time_new = value,
             MSR_KVM_STEAL_TIME => pv.steal_time = value,
+            MSR_KVM_POLL_CONTROL => pv.poll_control = value,
             _ => {}
         }
     }
@@ -1401,6 +1402,7 @@ pub(crate) fn pv_msrs_from_svm(pv: &svm::PvMsrs, vcpu: &mut Vcpu) {
         (MSR_KVM_WALL_CLOCK_NEW, pv.wall_clock_new),
         (MSR_KVM_SYSTEM_TIME_NEW, pv.system_time_new),
         (MSR_KVM_STEAL_TIME, pv.steal_time),
+        (MSR_KVM_POLL_CONTROL, pv.poll_control),
     ] {
         // Only record registrations that exist: writing a
         // zero for a never-registered MSR would make it

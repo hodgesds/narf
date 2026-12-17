@@ -88,8 +88,8 @@ use narf_arch::x86_64::vmx_run::{capture_host_state, GuestRegs, HostState, VmxEr
 
 use crate::abi::{get_u32, get_u64, put_u32, put_u64, Errno, KvmCpuidEntry2, KvmResult};
 use crate::abi::{
-    MSR_KVM_STEAL_TIME, MSR_KVM_SYSTEM_TIME, MSR_KVM_SYSTEM_TIME_NEW, MSR_KVM_WALL_CLOCK,
-    MSR_KVM_WALL_CLOCK_NEW,
+    MSR_KVM_POLL_CONTROL, MSR_KVM_STEAL_TIME, MSR_KVM_SYSTEM_TIME, MSR_KVM_SYSTEM_TIME_NEW,
+    MSR_KVM_WALL_CLOCK, MSR_KVM_WALL_CLOCK_NEW,
 };
 use crate::backend::{
     backend_error_errno, decode_mmio_insn_mode, emulation_error, internal_error,
@@ -388,6 +388,7 @@ fn sync_in(
             MSR_KVM_WALL_CLOCK_NEW => msrs.pv_wall_clock_new = value,
             MSR_KVM_SYSTEM_TIME_NEW => msrs.pv_system_time_new = value,
             MSR_KVM_STEAL_TIME => msrs.pv_steal_time = value,
+            MSR_KVM_POLL_CONTROL => msrs.pv_poll_control = value,
             _ => {}
         }
     }
@@ -424,6 +425,7 @@ fn pv_from_guest(guest: &GuestVcpu, vcpu: &mut Vcpu) {
         (MSR_KVM_WALL_CLOCK_NEW, m.pv_wall_clock_new),
         (MSR_KVM_SYSTEM_TIME_NEW, m.pv_system_time_new),
         (MSR_KVM_STEAL_TIME, m.pv_steal_time),
+        (MSR_KVM_POLL_CONTROL, m.pv_poll_control),
     ] {
         if value != 0 || vcpu.msrs.get(index).unwrap_or(0) != 0 {
             let _ = vcpu.msrs.set(index, value);
@@ -494,6 +496,7 @@ fn sync_out(guest: &GuestVcpu, vmcs: &dyn VmcsAccess, vcpu: &mut Vcpu) -> Synced
         (MSR_KVM_WALL_CLOCK_NEW, m.pv_wall_clock_new),
         (MSR_KVM_SYSTEM_TIME_NEW, m.pv_system_time_new),
         (MSR_KVM_STEAL_TIME, m.pv_steal_time),
+        (MSR_KVM_POLL_CONTROL, m.pv_poll_control),
     ] {
         let _ = vcpu.msrs.set(index, value);
     }
@@ -895,6 +898,7 @@ impl<P: PagePool> VmxRunBackend<P> {
         self.guest.msrs.pv_wall_clock_new = 0;
         self.guest.msrs.pv_system_time_new = 0;
         self.guest.msrs.pv_steal_time = 0;
+        self.guest.msrs.pv_poll_control = 0;
         self.built = false;
         self.pending = PendingCompletion::None;
         self.synced = None;
