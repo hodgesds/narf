@@ -712,6 +712,71 @@ returns the low 32 bits of R0 (0 on a trap); raw-context execution refuses
 such a program. The attach surface (`BPF_PROG_ATTACH(BPF_CGROUP_DEVICE)`)
 and enforcement on device open and mknod live in the userspace crate.
 
+### 3.21 Sockmap, sockhash and the SK_MSG / SK_SKB programs
+
+`MapKind::SockMap` (`BPF_MAP_TYPE_SOCKMAP`, 15) and `MapKind::SockHash`
+(`BPF_MAP_TYPE_SOCKHASH`, 18) hold TCP sockets; `crate::sockmap::SockMap`
+is the storage (`BpfMap::sockmap()`). Shape rules are Linux's: a sockmap
+key is 4 bytes, a sockhash key 1..=512 bytes (`E2BIG` past it), the value
+4 or 8 bytes (the fd width), `max_entries > 0`; only the access map flags
+are taken. What a map holds is the socket's `narf_net::skmsg::Psock`
+(net §3), one per socket however many maps hold it. A syscall update names
+the socket by fd and goes through `SockMap::precheck` and
+`SockMap::update`, which the `bpf(2)` handler calls after it resolved the
+socket; `BpfMapOps::update` itself is `Unsupported`, as raw bytes cannot
+name a socket. Lookup returns the socket's `SO_COOKIE` (`ENOSPC` for a
+4-byte value), delete and `get_next_key` follow `sock_map_*` /
+`sock_hash_*`. A program cannot look up or update a sockmap
+(`lookup_local` / `update_local` are `Unsupported`: NARF has no socket
+pointer type and no `BPF_PROG_TYPE_SOCK_OPS`).
+
+Each map has four program slots (`sockmap::Which`): `BPF_SK_MSG_VERDICT`
+(7), `BPF_SK_SKB_STREAM_PARSER` (4), `BPF_SK_SKB_STREAM_VERDICT` (5) and
+`BPF_SK_SKB_VERDICT` (38). `SockMap::prog_attach` / `prog_detach` /
+`prog_query` and `sockmap::SockmapLink` (a `BPF_LINK_TYPE_SOCKMAP` link,
+14, behind `SockmapLinkFile`) implement `sock_map_prog_update` with
+Linux's errnos: the two receive verdicts exclude each other (`EBUSY`), a
+slot held by a link refuses prog attach and detach (`EBUSY`), a stream
+parser that changes its packet is `EINVAL`, a detach of a program that is
+not the attached one is `ENOENT`. A socket takes the map's programs when
+it is added; programs attached later apply to sockets added after them.
+`BpfMap::uref_get` / `uref_put` count user references (map file
+descriptions, which bpffs pins share, and sockmap links); the last one
+dropping releases a sockmap's programs (`sock_map_release_progs`), which
+breaks the reference cycle of a program that redirects through the map it
+is attached to.
+
+`BPF_PROG_TYPE_SK_MSG` (16) and `BPF_PROG_TYPE_SK_SKB` (14) load atomic
+and fully verified, and may not call the XDP packet or metadata kfuncs
+(`LoadError::SockmapContext`). Their contexts are `sockmap::SK_MSG_CTX`
+(`struct sk_msg_md` byte for byte up to `size`; the scalar fields are
+`PACKED_CTX` `Scalar { bits: 32 }` words, which admit only an aligned
+4-byte load, as `sk_msg_is_valid_access`) and `sockmap::SK_SKB_CTX`
+(NARF's `__sk_buff`: data, data_end, len, family, the IPv4 addresses, the
+ports and the IPv6 addresses, narrow loads admitted). Both contexts are
+read-only; the packet behind `data` is writable within `data_end`. The
+interpreter carries up to `interp::MAX_HOOK_CTX_WORDS` context words
+(`Vm::with_hook_ctx`); the JIT reads the wider context through R1 as any
+other.
+
+Helpers, each callable only from its program type
+(`LoadError::SockmapHelper` otherwise): `bpf_msg_apply_bytes`,
+`bpf_msg_cork_bytes`, `bpf_msg_redirect_map(msg, map, key: u32, flags)`,
+`bpf_msg_redirect_hash(msg, map, key, key_len, flags)`,
+`bpf_msg_pull_data`, `bpf_msg_push_data`, `bpf_msg_pop_data` for SK_MSG;
+`bpf_sk_redirect_map`, `bpf_sk_redirect_hash` and `bpf_skb_pull_data` for
+SK_SKB. A redirect returns `SK_PASS` once recorded and `SK_DROP` for a flag
+other than `BPF_F_INGRESS`, a miss, or a listening socket. The redirect,
+apply and cork helpers record into a per-CPU run slot that the run
+wrapper owns with IRQs masked, so the JIT lowers them; the pull / push /
+pop helpers move the message window and size in the context and the
+message buffer, so they are interpreter intrinsics and the JIT refuses a
+program that calls one. Push writes zeroes (Linux leaves the bytes
+uninitialised) into room reserved behind each message
+(`skmsg::SK_MSG_PUSH_ROOM`, `ENOMEM` past it). `BpfProg` implements
+`narf_net::skmsg::PsockProg`; `BpfProg::run_hook` is the run path, and
+raw-context execution and `BPF_PROG_TEST_RUN` refuse both program types.
+
 ## 4. Invariants
 
 Numbered for cross-reference from PR safety arguments. **This subsystem touches
