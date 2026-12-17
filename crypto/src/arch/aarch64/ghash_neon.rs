@@ -62,9 +62,7 @@ impl Table {
         let mut halves = [[0u8; 8]; 3];
         halves[0].copy_from_slice(&h[..8]);
         halves[1].copy_from_slice(&h[8..]);
-        for i in 0..8 {
-            halves[2][i] = halves[0][i] ^ halves[1][i];
-        }
+        halves[2] = core::array::from_fn(|i| h[i] ^ h[8 + i]);
         for (j, half) in halves.iter().enumerate() {
             for r in 0..5 {
                 for k in 0..8 {
