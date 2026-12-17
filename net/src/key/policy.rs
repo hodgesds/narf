@@ -78,7 +78,7 @@ fn proto_valid(proto: u8) -> bool {
 
 /// `parse_sockaddr_pair`: a tunnel's source and destination `sockaddr`s,
 /// one family.
-fn parse_sockaddr_pair(sa: &[u8]) -> Result<(XAddr, XAddr, u16), i32> {
+pub(super) fn parse_sockaddr_pair(sa: &[u8]) -> Result<(XAddr, XAddr, u16), i32> {
     if sa.len() < 2 {
         return Err(EINVAL);
     }

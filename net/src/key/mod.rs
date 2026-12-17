@@ -7,7 +7,8 @@
 //   (`pfkey_broadcast`, `pfkey_sendmsg` / `pfkey_process` / `pfkey_error`,
 //   `pfkey_recvmsg`, the dump state machine `pfkey_do_dump`, and the key
 //   manager callbacks `pfkey_send_notify`, `pfkey_send_policy_notify`,
-//   `pfkey_send_acquire` and `pfkey_send_new_mapping`)
+//   `pfkey_send_acquire`, `pfkey_send_new_mapping` and
+//   `pfkey_send_migrate`)
 // Modified for NARF. Attribution updated 2026-12-16.
 // License texts are in the repository LICENSES directory.
 
@@ -15,8 +16,10 @@
 //! extensions): the key-management socket `setkey`, racoon and older
 //! IKE daemons use. It drives the same SAD and SPD as `NETLINK_XFRM`
 //! ([`crate::xfrm`]), and is a second key manager: every SA and policy
-//! change, expire, ACQUIRE and NAT-T mapping change reaches PF_KEY
-//! sockets as well as netlink listeners, whichever interface made it.
+//! change, expire, ACQUIRE, NAT-T mapping change and MIGRATE reaches
+//! PF_KEY sockets as well as netlink listeners, whichever interface made
+//! it. PF_KEY knows only main-type policies (`XFRM_POLICY_TYPE_MAIN`):
+//! its requests act on them and sub-policy events are not reported.
 //!
 //! - [`PfkeySock`]: one socket — its receive queue, `SADB_REGISTER`ed
 //!   SA types, promiscuous flag and dump in progress. The socket layer
@@ -30,8 +33,7 @@
 //!
 //! Creating the socket needs `CAP_NET_ADMIN` over its network namespace;
 //! the socket layer checks it (`pfkey_create`). `SADB_X_MIGRATE` is
-//! `-ENOPROTOOPT`, as on a kernel without `CONFIG_NET_KEY_MIGRATE`: the
-//! xfrm core has no MIGRATE.
+//! there, as with `CONFIG_NET_KEY_MIGRATE`.
 
 pub mod algs;
 pub mod msg;
@@ -55,8 +57,8 @@ use self::uapi::*;
 use crate::xfrm::policy::{XfrmPolicy, XfrmTmpl};
 use crate::xfrm::state::XfrmState;
 use crate::xfrm::uapi::{
-    XAddr, XFRM_MSG_DELPOLICY, XFRM_MSG_DELSA, XFRM_MSG_NEWPOLICY, XFRM_MSG_NEWSA,
-    XFRM_MSG_UPDPOLICY, XFRM_MSG_UPDSA, XFRM_POLICY_TYPE_MAIN,
+    Selector, UserKmaddress, UserMigrate, XAddr, XFRM_MSG_DELPOLICY, XFRM_MSG_DELSA,
+    XFRM_MSG_NEWPOLICY, XFRM_MSG_NEWSA, XFRM_MSG_UPDPOLICY, XFRM_MSG_UPDSA, XFRM_POLICY_TYPE_MAIN,
 };
 
 pub use self::policy::compile_policy;
@@ -73,7 +75,6 @@ pub const EINVAL: i32 = 22;
 pub const ENOSYS: i32 = 38;
 pub const ELOOP: i32 = 40;
 pub const EMSGSIZE: i32 = 90;
-pub const ENOPROTOOPT: i32 = 92;
 pub const EOPNOTSUPP: i32 = 95;
 pub const ENOBUFS: i32 = 105;
 
@@ -638,4 +639,23 @@ pub(crate) fn km_new_mapping(net_ns_id: u64, x: &XfrmState, new_addr: &XAddr, ne
         return;
     };
     let _ = broadcast(net_ns_id, &m, BROADCAST_REGISTERED, None);
+}
+
+/// `pfkey_send_migrate`: SADB_X_MIGRATE to every socket for a move of a
+/// main-type policy and its SAs (`km_migrate`).
+pub(crate) fn km_migrate(
+    net_ns_id: u64,
+    sel: &Selector,
+    dir: u8,
+    ptype: u8,
+    m: &[UserMigrate],
+    k: Option<&UserKmaddress>,
+) {
+    if ptype != XFRM_POLICY_TYPE_MAIN || socks_in(net_ns_id).is_empty() {
+        return;
+    }
+    let Ok(msg) = msg::migrate_msg(sel, dir, m, k) else {
+        return;
+    };
+    let _ = broadcast(net_ns_id, &msg, BROADCAST_ALL, None);
 }

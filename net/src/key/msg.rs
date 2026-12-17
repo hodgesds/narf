@@ -6,7 +6,8 @@
 //   Original authors: Maxim Giryaev, David S. Miller, Alexey Kuznetsov, Kunihiro Ishiguro, Kazunori MIYAZAWA / USAGI Project, Derek Atkins
 //   (`pfkey_get_base_msg`, `parse_exthdrs` with `verify_address_len` /
 //   `verify_key_len` / `verify_sec_ctx_len`, `pfkey_sockaddr_fill`,
-//   `__pfkey_xfrm_state2msg` and `pfkey_xfrm_policy2msg`)
+//   `__pfkey_xfrm_state2msg`, `pfkey_xfrm_policy2msg`, and
+//   `pfkey_send_migrate` with `set_sadb_kmaddress` / `set_ipsecrequest`)
 // Modified for NARF. Attribution updated 2026-12-16.
 // License texts are in the repository LICENSES directory.
 
@@ -24,10 +25,10 @@ use crate::xfrm::policy::{XfrmPolicy, XfrmTmpl};
 use crate::xfrm::selector::addr_equal;
 use crate::xfrm::state::{XfrmState, KM_ACQ, KM_VALID};
 use crate::xfrm::uapi::{
-    rd_be16, rd_u16, rd_u32, wr_be16, wr_be32, wr_u16, wr_u32, wr_u64, XAddr, AF_INET, AF_INET6,
-    IPPROTO_AH, IPPROTO_COMP, IPPROTO_ESP, IPSEC_PROTO_ANY, XFRM_INF, XFRM_MODE_BEET,
-    XFRM_MODE_TRANSPORT, XFRM_MODE_TUNNEL, XFRM_POLICY_ALLOW, XFRM_STATE_DECAP_DSCP,
-    XFRM_STATE_NOECN, XFRM_STATE_NOPMTUDISC,
+    rd_be16, rd_u16, rd_u32, wr_be16, wr_be32, wr_u16, wr_u32, wr_u64, Selector, UserKmaddress,
+    UserMigrate, XAddr, AF_INET, AF_INET6, IPPROTO_AH, IPPROTO_COMP, IPPROTO_ESP, IPSEC_PROTO_ANY,
+    XFRM_INF, XFRM_MAX_DEPTH, XFRM_MODE_BEET, XFRM_MODE_TRANSPORT, XFRM_MODE_TUNNEL,
+    XFRM_POLICY_ALLOW, XFRM_STATE_DECAP_DSCP, XFRM_STATE_NOECN, XFRM_STATE_NOPMTUDISC,
 };
 
 /// `struct sadb_msg`.
@@ -730,6 +731,106 @@ pub fn new_mapping_msg(x: &XfrmState, new_addr: &XAddr, new_sport: u16) -> Resul
         SADB_X_NAT_T_NEW_MAPPING,
         SADB_SATYPE_ESP,
         x.km_seq,
+        0,
+    );
+    Ok(v)
+}
+
+/// `pfkey_sockaddr_pair_size`: two sockaddrs of `family`, 8-aligned (0
+/// for an unknown family).
+fn sockaddr_pair_size(family: u16) -> usize {
+    (2 * sockaddr_len(family)).div_ceil(8) * 8
+}
+
+/// `set_ipsecrequest`: a request with its address pair (no ports).
+fn put_ipsecrequest(
+    v: &mut Vec<u8>,
+    proto: u8,
+    mode: u8,
+    reqid: u32,
+    family: u16,
+    src: &XAddr,
+    dst: &XAddr,
+) -> Result<usize, i32> {
+    let pair = sockaddr_pair_size(family);
+    if pair == 0 {
+        return Err(EINVAL);
+    }
+    let size = SADB_X_IPSECREQUEST_LEN + pair;
+    let at = v.len();
+    v.resize(at + size, 0);
+    wr_u16(v, at, size as u16);
+    wr_u16(v, at + 2, u16::from(proto));
+    v[at + 4] = mode;
+    v[at + 5] = if reqid != 0 {
+        IPSEC_LEVEL_UNIQUE
+    } else {
+        IPSEC_LEVEL_REQUIRE
+    };
+    wr_u32(v, at + 8, reqid);
+    let sa = at + SADB_X_IPSECREQUEST_LEN;
+    sockaddr_fill(&mut v[sa..], src, 0, family);
+    sockaddr_fill(&mut v[sa + sockaddr_len(family)..], dst, 0, family);
+    Ok(size)
+}
+
+/// `pfkey_send_migrate`: SADB_X_MIGRATE for a move of the main policy
+/// `sel` / `dir`: the key managers' addresses when given, the selector
+/// (its protocol as is, no ports) and a policy extension with an old
+/// and a new request per moved SA.
+pub fn migrate_msg(
+    sel: &Selector,
+    dir: u8,
+    m: &[UserMigrate],
+    k: Option<&UserKmaddress>,
+) -> Result<Vec<u8>, i32> {
+    if m.is_empty() || m.len() > XFRM_MAX_DEPTH || sockaddr_size(sel.family) == 0 {
+        return Err(EINVAL);
+    }
+    let mut v = begin();
+    if let Some(k) = k {
+        let pair = sockaddr_pair_size(k.family);
+        if pair == 0 {
+            return Err(EINVAL);
+        }
+        let at = ext(&mut v, SADB_X_KMADDRESS_LEN + pair, SADB_X_EXT_KMADDRESS);
+        wr_u32(&mut v, at + 4, k.reserved);
+        let sa = at + SADB_X_KMADDRESS_LEN;
+        sockaddr_fill(&mut v[sa..], &k.local, 0, k.family);
+        sockaddr_fill(
+            &mut v[sa + sockaddr_len(k.family)..],
+            &k.remote,
+            0,
+            k.family,
+        );
+    }
+    for (ty, prefixlen, addr) in [
+        (SADB_EXT_ADDRESS_SRC, sel.prefixlen_s, &sel.saddr),
+        (SADB_EXT_ADDRESS_DST, sel.prefixlen_d, &sel.daddr),
+    ] {
+        put_address(&mut v, ty, sel.proto, Some(prefixlen), addr, 0, sel.family);
+    }
+    let pat = ext(&mut v, SADB_X_POLICY_LEN, SADB_X_EXT_POLICY);
+    wr_u16(&mut v, pat + 4, IPSEC_POLICY_IPSEC);
+    v[pat + 6] = dir.wrapping_add(1);
+    let mut plen = SADB_X_POLICY_LEN;
+    for mp in m {
+        let mode = mode_from_xfrm(mp.mode).ok_or(EINVAL)?;
+        for (family, src, dst) in [
+            (mp.old_family, &mp.old_saddr, &mp.old_daddr),
+            (mp.new_family, &mp.new_saddr, &mp.new_daddr),
+        ] {
+            plen += put_ipsecrequest(&mut v, mp.proto, mode, mp.reqid, family, src, dst)?;
+        }
+    }
+    wr_u16(&mut v, pat, (plen / 8) as u16);
+    finish(&mut v);
+    set_hdr(
+        &mut v,
+        PF_KEY_V2,
+        SADB_X_MIGRATE,
+        proto2satype(m[0].proto),
+        0,
         0,
     );
     Ok(v)

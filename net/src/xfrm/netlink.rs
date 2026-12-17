@@ -1518,9 +1518,10 @@ fn do_migrate(r: &Req) -> Result<(), i32> {
     )
 }
 
-/// `xfrm_send_migrate` (`build_migrate`) to `XFRMNLGRP_MIGRATE`: the
-/// request's selector and direction, the key managers' addresses, the
-/// encapsulation, the policy type and one `XFRMA_MIGRATE` per entry.
+/// `km_migrate`: `xfrm_send_migrate` (`build_migrate`) to
+/// `XFRMNLGRP_MIGRATE` (the request's selector and direction, the key
+/// managers' addresses, the encapsulation, the policy type and one
+/// `XFRMA_MIGRATE` per entry), then `SADB_X_MIGRATE` to PF_KEY sockets.
 pub(crate) fn send_migrate(
     net_ns_id: u64,
     sel: &Selector,
@@ -1555,6 +1556,7 @@ pub(crate) fn send_migrate(
         msg.attr(XFRMA_MIGRATE, &b);
     }
     super::multicast(net_ns_id, XFRMNLGRP_MIGRATE, &msg.finish());
+    crate::key::km_migrate(net_ns_id, sel, dir, ptype, m, k);
 }
 
 /// `xfrm_do_migrate_state`.

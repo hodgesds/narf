@@ -25,11 +25,12 @@ use crate::xfrm::sock::{
 use crate::xfrm::state::{Found, KM_ACQ, KM_ERROR};
 use crate::xfrm::uapi::{
     rd_u16, rd_u32, rd_u64, UserTmpl, UserpolicyInfo, UsersaInfo, XfrmId, AF_INET, AF_INET6,
-    IPPROTO_ESP, IPPROTO_UDP, USERPOLICY_INFO_LEN, USERSA_ID_LEN, USER_TMPL_LEN,
-    XFRMA_ALG_AUTH_TRUNC, XFRMA_ALG_CRYPT, XFRMA_TMPL, XFRMNLGRP_ACQUIRE, XFRMNLGRP_POLICY,
-    XFRMNLGRP_SA, XFRM_MODE_TRANSPORT, XFRM_MODE_TUNNEL, XFRM_MSG_ACQUIRE, XFRM_MSG_DELPOLICY,
-    XFRM_MSG_DELSA, XFRM_MSG_FLUSHPOLICY, XFRM_MSG_FLUSHSA, XFRM_MSG_GETSA, XFRM_MSG_NEWPOLICY,
-    XFRM_MSG_NEWSA, XFRM_POLICY_IN, XFRM_POLICY_MAX, XFRM_POLICY_OUT,
+    IPPROTO_AH, IPPROTO_ESP, IPPROTO_UDP, USERPOLICY_INFO_LEN, USERSA_ID_LEN, USER_TMPL_LEN,
+    XFRMA_ALG_AUTH_TRUNC, XFRMA_ALG_CRYPT, XFRMA_POLICY_TYPE, XFRMA_TMPL, XFRMNLGRP_ACQUIRE,
+    XFRMNLGRP_MIGRATE, XFRMNLGRP_POLICY, XFRMNLGRP_SA, XFRM_MODE_TRANSPORT, XFRM_MODE_TUNNEL,
+    XFRM_MSG_ACQUIRE, XFRM_MSG_DELPOLICY, XFRM_MSG_DELSA, XFRM_MSG_FLUSHPOLICY, XFRM_MSG_FLUSHSA,
+    XFRM_MSG_GETSA, XFRM_MSG_MIGRATE, XFRM_MSG_NEWPOLICY, XFRM_MSG_NEWSA, XFRM_POLICY_IN,
+    XFRM_POLICY_MAX, XFRM_POLICY_OUT, XFRM_POLICY_TYPE_SUB,
 };
 
 const NS_BASE: u64 = 0x1f5e_c100_0000;
@@ -504,8 +505,8 @@ fn smoke_pfkey_handler_errnos() -> TestResult {
             "X_NAT_T_NEW_MAPPING"
         );
         check!(
-            e(pfmsg(SADB_X_MIGRATE, 3, 1, &[]))? == ENOPROTOOPT as u8,
-            "X_MIGRATE"
+            e(pfmsg(SADB_X_MIGRATE, 3, 1, &[]))? == EINVAL as u8,
+            "X_MIGRATE without addresses"
         );
         check!(
             e(pfmsg(SADB_ACQUIRE, 3, 1, &[sa_ext(1, 0, 0)]))? == EOPNOTSUPP as u8,
@@ -1557,6 +1558,246 @@ fn smoke_pfkey_spd_round_trip() -> TestResult {
     })
 }
 kernel_test_in!("net/ipsec", smoke_pfkey_spd_round_trip);
+
+// ── MIGRATE and sub policies ───────────────────────────────────────────
+
+/// A `sockaddr_in` without a port.
+fn sin(a: [u8; 4]) -> [u8; 16] {
+    let mut b = [0u8; 16];
+    b[0..2].copy_from_slice(&AF_INET.to_ne_bytes());
+    b[4..8].copy_from_slice(&a);
+    b
+}
+
+/// SADB_X_MIGRATE moves an SA and the outbound policy's tunnel template
+/// to new endpoints; the move is announced to every PF_KEY socket and to
+/// netlink. Malformed requests fail with Linux's errnos first.
+fn smoke_pfkey_migrate() -> TestResult {
+    in_ns(9, |ns| {
+        let sk = sock(ns);
+        let other = sock(ns);
+        let n = crate::xfrm::net(ns);
+        send(&sk, &esp_sa(SADB_ADD, 1, 0x7100, O1, O2, IPSEC_MODE_TUNNEL)).map_err(|_| "ADD")?;
+        let tunnel = |s: [u8; 4], d: [u8; 4]| {
+            ipsecreq(
+                IPPROTO_ESP,
+                IPSEC_MODE_TUNNEL,
+                IPSEC_LEVEL_REQUIRE,
+                0,
+                Some((s, d)),
+            )
+        };
+        let spd = pfmsg(
+            SADB_X_SPDADD,
+            0,
+            1,
+            &[
+                addr4(SADB_EXT_ADDRESS_SRC, [10, 1, 0, 0], 0, 16, 255),
+                addr4(SADB_EXT_ADDRESS_DST, [10, 2, 0, 0], 0, 16, 255),
+                policy_ext(IPSEC_POLICY_IPSEC, IPSEC_DIR_OUTBOUND, 0, &[tunnel(O1, O2)]),
+            ],
+        );
+        send(&sk, &spd).map_err(|_| "SPDADD")?;
+        drain(&sk);
+        drain(&other);
+        let mut kma = alloc::vec![0u8; 4];
+        kma.extend_from_slice(&sin(A));
+        kma.extend_from_slice(&sin(B));
+        let mig = |dir: u8, dst: [u8; 4], reqs: &[Vec<u8>]| {
+            pfmsg(
+                SADB_X_MIGRATE,
+                SADB_SATYPE_ESP,
+                61,
+                &[
+                    ext(SADB_X_EXT_KMADDRESS, &kma),
+                    addr4(SADB_EXT_ADDRESS_SRC, [10, 1, 0, 0], 0, 16, 255),
+                    addr4(SADB_EXT_ADDRESS_DST, dst, 0, 16, 255),
+                    policy_ext(IPSEC_POLICY_IPSEC, dir, 0, reqs),
+                ],
+            )
+        };
+        let pair = [tunnel(O1, O2), tunnel(A, B)];
+        let net2 = [10, 2, 0, 0];
+        check!(
+            errno_of(&sk, &mig(4, net2, &pair))? == EINVAL as u8,
+            "direction 4"
+        );
+        check!(
+            errno_of(&sk, &mig(0, net2, &pair))? == EINVAL as u8,
+            "direction 0"
+        );
+        check!(
+            errno_of(&sk, &mig(IPSEC_DIR_OUTBOUND, net2, &pair[..1]))? == EINVAL as u8,
+            "a request without its new half"
+        );
+        let ah = ipsecreq(
+            IPPROTO_AH,
+            IPSEC_MODE_TUNNEL,
+            IPSEC_LEVEL_REQUIRE,
+            0,
+            Some((A, B)),
+        );
+        check!(
+            errno_of(&sk, &mig(IPSEC_DIR_OUTBOUND, net2, &[tunnel(O1, O2), ah]))? == EINVAL as u8,
+            "halves with different protocols"
+        );
+        check!(
+            errno_of(&sk, &mig(IPSEC_DIR_OUTBOUND, [10, 3, 0, 0], &pair))? == ENOENT as u8,
+            "no policy for the selector"
+        );
+        drain(&other);
+        // The move.
+        send(&sk, &mig(IPSEC_DIR_OUTBOUND, net2, &pair)).map_err(|_| "MIGRATE")?;
+        let r = drain(&sk);
+        check!(
+            r.len() == 1 && drain(&other).len() == 1,
+            "SADB_X_MIGRATE to every socket, no other reply"
+        );
+        let m = &r[0];
+        check!(
+            m[1] == SADB_X_MIGRATE
+                && m[2] == 0
+                && m[3] == SADB_SATYPE_ESP
+                && rd_u32(m, 8) == 0
+                && rd_u32(m, 12) == 0,
+            "SADB_X_MIGRATE header"
+        );
+        let k = find_ext(m, SADB_X_EXT_KMADDRESS).ok_or("KMADDRESS")?;
+        check!(
+            k.len() == 40 && k[12..16] == A && k[28..32] == B,
+            "key manager addresses"
+        );
+        let src = find_ext(m, SADB_EXT_ADDRESS_SRC).ok_or("SRC")?;
+        check!(
+            src[5] == 16 && src[12..16] == [10, 1, 0, 0],
+            "selector source"
+        );
+        let pe = find_ext(m, SADB_X_EXT_POLICY).ok_or("POLICY")?;
+        check!(
+            pe.len() == 16 + 2 * 48
+                && rd_u16(pe, 4) == IPSEC_POLICY_IPSEC
+                && pe[6] == IPSEC_DIR_OUTBOUND,
+            "policy extension with one request pair"
+        );
+        let (old, new) = (&pe[16..64], &pe[64..112]);
+        check!(
+            old[4] == IPSEC_MODE_TUNNEL
+                && old[5] == IPSEC_LEVEL_REQUIRE
+                && old[20..24] == O1
+                && old[36..40] == O2
+                && new[20..24] == A
+                && new[36..40] == B,
+            "old and new endpoints"
+        );
+        check!(
+            captured(ns, XFRMNLGRP_MIGRATE, XFRM_MSG_MIGRATE),
+            "XFRM_MSG_MIGRATE multicast"
+        );
+        let x = n
+            .state_lookup(&xaddr(&B), 0x7100, IPPROTO_ESP, AF_INET, 0)
+            .ok_or("moved SA")?;
+        check!(x.saddr[..4] == A, "SA from the new source");
+        check!(
+            n.state_lookup(&xaddr(&O2), 0x7100, IPPROTO_ESP, AF_INET, 0)
+                .is_none(),
+            "old SA gone"
+        );
+        let pols = n.policies();
+        check!(
+            pols.iter().any(|(d, p)| *d == XFRM_POLICY_OUT
+                && p.tmpls
+                    .first()
+                    .is_some_and(|t| t.saddr[..4] == A && t.id.daddr[..4] == B)),
+            "template moved"
+        );
+        Ok(())
+    })
+}
+kernel_test_in!("net/ipsec", smoke_pfkey_migrate);
+
+/// PF_KEY sees main-type policies only, as on Linux: sub policies are
+/// neither reported, dumped, found by index nor flushed through it.
+fn smoke_pfkey_sub_policies_hidden() -> TestResult {
+    in_ns(10, |ns| {
+        let sk = sock(ns);
+        let n = crate::xfrm::net(ns);
+        let p = UserpolicyInfo {
+            sel: crate::xfrm::uapi::Selector {
+                family: AF_INET,
+                daddr: xaddr(&[10, 9, 0, 0]),
+                prefixlen_d: 16,
+                ..Default::default()
+            },
+            lft: crate::xfrm::uapi::LifetimeCfg::default(),
+            dir: XFRM_POLICY_OUT,
+            ..Default::default()
+        };
+        let mut pb = alloc::vec![0u8; USERPOLICY_INFO_LEN];
+        p.write(&mut pb);
+        let sub = [XFRM_POLICY_TYPE_SUB, 0, 0, 0, 0, 0];
+        check!(
+            nl(
+                ns,
+                &nlmsg(
+                    XFRM_MSG_NEWPOLICY,
+                    NLM_F_ACK,
+                    &pb,
+                    &[(XFRMA_POLICY_TYPE, &sub)]
+                )
+            )
+            .0 == 0,
+            "netlink sub policy"
+        );
+        check!(drain(&sk).is_empty(), "a sub policy is not reported");
+        let index = n
+            .policies()
+            .iter()
+            .find(|(_, p)| p.ptype == XFRM_POLICY_TYPE_SUB)
+            .map(|(_, p)| p.index())
+            .ok_or("sub policy in the SPD")?;
+        check!(
+            errno_of(
+                &sk,
+                &pfmsg(SADB_X_SPDGET, 0, 1, &[policy_ext(0, 0, index, &[])])
+            )? == ENOENT as u8,
+            "SPDGET does not find a sub policy"
+        );
+        check!(
+            errno_of(&sk, &pfmsg(SADB_X_SPDDUMP, 0, 1, &[]))? == ENOENT as u8,
+            "SPDDUMP lists no sub policy"
+        );
+        // The same selector as a main policy is a different policy.
+        check!(
+            nl(ns, &nlmsg(XFRM_MSG_NEWPOLICY, NLM_F_ACK, &pb, &[])).0 == 0,
+            "netlink main policy"
+        );
+        check!(drain(&sk).len() == 1, "a main policy is reported");
+        send(&sk, &pfmsg(SADB_X_SPDFLUSH, 0, 2, &[])).map_err(|_| "SPDFLUSH")?;
+        drain(&sk);
+        let left = n.policies();
+        check!(
+            left.len() == 1 && left[0].1.ptype == XFRM_POLICY_TYPE_SUB,
+            "SPDFLUSH leaves the sub policy"
+        );
+        check!(
+            nl(
+                ns,
+                &nlmsg(
+                    XFRM_MSG_FLUSHPOLICY,
+                    NLM_F_ACK,
+                    &[],
+                    &[(XFRMA_POLICY_TYPE, &sub)]
+                )
+            )
+            .0 == 0,
+            "netlink sub-policy flush"
+        );
+        check!(n.policies().is_empty(), "sub policies flushed");
+        check!(drain(&sk).is_empty(), "a sub-policy flush is not reported");
+        Ok(())
+    })
+}
+kernel_test_in!("net/ipsec", smoke_pfkey_sub_policies_hidden);
 
 // ── IP_IPSEC_POLICY ────────────────────────────────────────────────────
 

@@ -2343,14 +2343,16 @@ encapsulations).
   leaves the table and zeroes what was queued. Every `SADB_*` and
   `SADB_X_*` type is handled with Linux's extension checks and errnos
   (GETSPI, UPDATE, ADD, DELETE, GET, ACQUIRE, REGISTER, EXPIRE, FLUSH,
-  DUMP, X_PROMISC, X_SPDADD/UPDATE/SETIDX/DELETE/GET/DELETE2/DUMP/FLUSH;
-  `SADB_X_MIGRATE` is `-ENOPROTOOPT` as without
-  `CONFIG_NET_KEY_MIGRATE`), with the `pfkey_broadcast` delivery modes,
-  `ENOBUFS` at the receive buffer and dumps that pause at two thirds of
-  it. PF_KEY is the second key manager: every SA and policy change,
-  flush, expire, ACQUIRE (`km_query`, success if either delivers) and
-  NAT-T mapping change (`km_new_mapping`, only if netlink delivered
-  none) made through either interface reaches both. Algorithms are the
+  DUMP, X_PROMISC, X_SPDADD/UPDATE/SETIDX/DELETE/GET/DELETE2/DUMP/FLUSH,
+  X_MIGRATE as with `CONFIG_NET_KEY_MIGRATE`), with the `pfkey_broadcast`
+  delivery modes, `ENOBUFS` at the receive buffer and dumps that pause
+  at two thirds of it. PF_KEY sees main-type policies only: its SPD
+  messages act on `XFRM_POLICY_TYPE_MAIN`, and sub-policy changes and
+  flushes are not reported to it. PF_KEY is the second key manager:
+  every SA and policy change, flush, expire, ACQUIRE (`km_query`,
+  success if either delivers), NAT-T mapping change (`km_new_mapping`,
+  only if netlink delivered none) and MIGRATE (`km_migrate`) made
+  through either interface reaches both. Algorithms are the
   `aalg_list`/`ealg_list`/`calg_list` PF_KEY ids (`key::algs`), probed
   against `narf_crypto::api` at `SADB_REGISTER`; AEADs are not
   nameable, as on Linux.

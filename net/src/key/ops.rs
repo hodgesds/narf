@@ -8,7 +8,7 @@
 //   `pfkey_msg2xfrm_state`, `pfkey_delete`, `pfkey_get`, `pfkey_acquire`,
 //   `pfkey_register`, `pfkey_flush`, `pfkey_dump`, `pfkey_promisc`,
 //   `pfkey_spdadd`, `pfkey_spddelete`, `pfkey_spdget`, `pfkey_spddump`,
-//   `pfkey_spdflush`, `pfkey_migrate`)
+//   `pfkey_spdflush`, `pfkey_migrate` with `ipsecrequests_to_migrate`)
 // Modified for NARF. Attribution updated 2026-12-16.
 // License texts are in the repository LICENSES directory.
 
@@ -30,10 +30,11 @@ use super::msg::{
     self, mode_to_xfrm, present_and_same_family, proto2satype, proto_to_xfrm, sadb_addr,
     satype2proto, set_hdr, Exts, Hdr,
 };
+use super::policy;
 use super::uapi::*;
 use super::{
     broadcast, DumpItem, PfkeySock, BROADCAST_ALL, BROADCAST_ONE, BROADCAST_REGISTERED, EBUSY,
-    EEXIST, EINVAL, ENOBUFS, ENOENT, ENOPROTOOPT, ENOSYS, EOPNOTSUPP, ESRCH,
+    EEXIST, EINVAL, ENOBUFS, ENOENT, ENOSYS, EOPNOTSUPP, ESRCH,
 };
 use crate::xfrm::algo::AlgSpec;
 use crate::xfrm::netlink;
@@ -41,11 +42,12 @@ use crate::xfrm::policy::XfrmPolicy;
 use crate::xfrm::selector::{addr_equal, prefix_match};
 use crate::xfrm::state::{proto_match, StateConfig, XfrmState, KM_DEAD};
 use crate::xfrm::uapi::{
-    rd_u16, rd_u32, rd_u64, LifetimeCfg, Mark, Selector, UserpolicyInfo, UsersaInfo, XfrmId,
-    AF_INET, AF_INET6, IPPROTO_AH, IPPROTO_COMP, IPPROTO_ESP, UDP_ENCAP_ESPINUDP,
-    XFRM_MSG_DELPOLICY, XFRM_MSG_DELSA, XFRM_MSG_NEWPOLICY, XFRM_MSG_NEWSA, XFRM_MSG_UPDPOLICY,
-    XFRM_MSG_UPDSA, XFRM_POLICY_ALLOW, XFRM_POLICY_BLOCK, XFRM_POLICY_MAX, XFRM_POLICY_TYPE_MAIN,
-    XFRM_STATE_DECAP_DSCP, XFRM_STATE_NOECN, XFRM_STATE_NOPMTUDISC,
+    rd_u16, rd_u32, rd_u64, LifetimeCfg, Mark, Selector, UserKmaddress, UserMigrate,
+    UserpolicyInfo, UsersaInfo, XfrmId, AF_INET, AF_INET6, IPPROTO_AH, IPPROTO_COMP, IPPROTO_ESP,
+    UDP_ENCAP_ESPINUDP, XFRM_MAX_DEPTH, XFRM_MSG_DELPOLICY, XFRM_MSG_DELSA, XFRM_MSG_NEWPOLICY,
+    XFRM_MSG_NEWSA, XFRM_MSG_UPDPOLICY, XFRM_MSG_UPDSA, XFRM_POLICY_ALLOW, XFRM_POLICY_BLOCK,
+    XFRM_POLICY_MAX, XFRM_POLICY_TYPE_MAIN, XFRM_STATE_DECAP_DSCP, XFRM_STATE_NOECN,
+    XFRM_STATE_NOPMTUDISC,
 };
 
 type Handler = fn(&Arc<PfkeySock>, &[u8], &Hdr, &Exts<'_>) -> Result<(), i32>;
@@ -740,8 +742,107 @@ fn spdflush(sk: &Arc<PfkeySock>, _: &[u8], hdr: &Hdr, _: &Exts<'_>) -> Result<()
     Ok(())
 }
 
-/// `pfkey_migrate` without `CONFIG_NET_KEY_MIGRATE`: the xfrm core has no
-/// MIGRATE (`XFRM_MSG_MIGRATE` is `-ENOPROTOOPT` too).
-fn migrate(_: &Arc<PfkeySock>, _: &[u8], _: &Hdr, _: &Exts<'_>) -> Result<(), i32> {
-    Err(ENOPROTOOPT)
+// ── MIGRATE ────────────────────────────────────────────────────────────
+
+/// `ipsecrequests_to_migrate`: one pair of requests at the head of `rq`,
+/// the old endpoints then the new, with the same protocol, mode and
+/// reqid. Returns the move and the bytes the pair took.
+fn ipsecrequests_to_migrate(rq: &[u8]) -> Result<(UserMigrate, usize), i32> {
+    if rq.len() < SADB_X_IPSECREQUEST_LEN {
+        return Err(EINVAL);
+    }
+    let l1 = usize::from(rd_u16(rq, 0));
+    if rq.len() < l1 || l1 < SADB_X_IPSECREQUEST_LEN {
+        return Err(EINVAL);
+    }
+    let (old_saddr, old_daddr, old_family) =
+        policy::parse_sockaddr_pair(&rq[SADB_X_IPSECREQUEST_LEN..l1])?;
+    let rq2 = &rq[l1..];
+    if rq2.len() <= SADB_X_IPSECREQUEST_LEN {
+        return Err(EINVAL);
+    }
+    let l2 = usize::from(rd_u16(rq2, 0));
+    if rq2.len() < l2 || l2 < SADB_X_IPSECREQUEST_LEN {
+        return Err(EINVAL);
+    }
+    let (new_saddr, new_daddr, new_family) =
+        policy::parse_sockaddr_pair(&rq2[SADB_X_IPSECREQUEST_LEN..l2])?;
+    let proto = rd_u16(rq, 2);
+    let reqid = rd_u32(rq, 8);
+    if proto != rd_u16(rq2, 2) || rq[4] != rq2[4] || reqid != rd_u32(rq2, 8) {
+        return Err(EINVAL);
+    }
+    let mode = mode_to_xfrm(rq[4]).ok_or(EINVAL)?;
+    let m = UserMigrate {
+        old_daddr,
+        old_saddr,
+        new_daddr,
+        new_saddr,
+        // `sadb_x_ipsecrequest_proto` is 16 bits; `xfrm_migrate`'s 8.
+        proto: proto as u8,
+        mode,
+        reqid,
+        old_family,
+        new_family,
+    };
+    Ok((m, l1 + l2))
+}
+
+/// `pfkey_migrate` (`CONFIG_NET_KEY_MIGRATE`): move the SAs, and the
+/// templates of the main-type policy the selector and direction name,
+/// from each request pair's old endpoints to its new ones
+/// (`xfrm_migrate`). Nothing is sent back on success: `km_migrate`
+/// announces the move as SADB_X_MIGRATE to every socket.
+fn migrate(sk: &Arc<PfkeySock>, _: &[u8], _: &Hdr, exts: &Exts<'_>) -> Result<(), i32> {
+    let (src, dst) = (
+        exts.get(SADB_EXT_ADDRESS_SRC),
+        exts.get(SADB_EXT_ADDRESS_DST),
+    );
+    let (Some(src), Some(dst), Some(pext)) = (src, dst, exts.get(SADB_X_EXT_POLICY)) else {
+        return Err(EINVAL);
+    };
+    if !present_and_same_family(Some(src), Some(dst)) {
+        return Err(EINVAL);
+    }
+    if pext[6] >= IPSEC_DIR_MAX {
+        return Err(EINVAL);
+    }
+    let k = match exts.get(SADB_X_EXT_KMADDRESS) {
+        Some(kma) => {
+            let (local, remote, family) =
+                policy::parse_sockaddr_pair(&kma[SADB_X_KMADDRESS_LEN..])?;
+            Some(UserKmaddress {
+                local,
+                remote,
+                reserved: rd_u32(kma, 4),
+                family,
+            })
+        }
+        None => None,
+    };
+    // Direction 0 wraps past XFRM_POLICY_MAX, which `xfrm_migrate`
+    // refuses after checking the moves, as Linux does.
+    let dir = pext[6].wrapping_sub(1);
+    let sel = policy_sel(src, dst);
+    let mut rq = &pext[SADB_X_POLICY_LEN..];
+    let mut m = Vec::new();
+    while !rq.is_empty() && m.len() < XFRM_MAX_DEPTH {
+        let (mp, used) = ipsecrequests_to_migrate(rq)?;
+        m.push(mp);
+        rq = &rq[used..];
+    }
+    if m.is_empty() || !rq.is_empty() {
+        return Err(EINVAL);
+    }
+    crate::xfrm::migrate::migrate(
+        &net(sk),
+        &sel,
+        dir,
+        XFRM_POLICY_TYPE_MAIN,
+        &m,
+        k.as_ref(),
+        None,
+        0,
+        false,
+    )
 }
