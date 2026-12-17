@@ -294,16 +294,53 @@ fn transport_split(pkt: &[u8]) -> Option<(usize, u8)> {
     if pkt[0] >> 4 == 4 {
         return Some((usize::from(pkt[0] & 0x0f) * 4, pkt[9]));
     }
-    // ESP and AH follow hop-by-hop and routing headers
-    // (`ip6_find_1stfragopt`); destination options go inside.
+    // `ip6_find_1stfragopt`: ESP and AH follow hop-by-hop and routing
+    // headers and the destination options in front of a routing header;
+    // destination options after one go inside, unless they carry a Home
+    // Address option.
     let mut nh = pkt[6];
     let mut off = 40;
-    while matches!(nh, IPPROTO_HOPOPTS | IPPROTO_ROUTING) {
+    let mut found_rhdr = false;
+    loop {
+        match nh {
+            IPPROTO_HOPOPTS => {}
+            IPPROTO_ROUTING => found_rhdr = true,
+            IPPROTO_DSTOPTS if has_hao(pkt, off) => {}
+            IPPROTO_DSTOPTS if found_rhdr => break,
+            IPPROTO_DSTOPTS => {}
+            _ => break,
+        }
         let l = (usize::from(*pkt.get(off + 1)?) + 1) * 8;
         nh = pkt[off];
         off += l;
     }
     (off <= pkt.len()).then_some((off, nh))
+}
+
+/// `ipv6_find_tlv(skb, off, IPV6_TLV_HAO) >= 0` for the options header at
+/// `off` (a malformed header has none).
+fn has_hao(pkt: &[u8], off: usize) -> bool {
+    let Some(&hl) = pkt.get(off + 1) else {
+        return false;
+    };
+    let Some(opts) = pkt.get(off..off + (usize::from(hl) + 1) * 8) else {
+        return false;
+    };
+    let mut i = 2;
+    while i < opts.len() {
+        if opts[i] == 0xc9 {
+            return true;
+        }
+        let l = match opts[i] {
+            0 => 1,
+            _ => match opts.get(i + 1) {
+                Some(&l) => usize::from(l) + 2,
+                None => return false,
+            },
+        };
+        i += l;
+    }
+    false
 }
 
 /// `INET_ECN_encapsulate`.

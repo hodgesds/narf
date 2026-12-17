@@ -2225,7 +2225,14 @@ encapsulations).
   and `CONFIG_XFRM_MIGRATE`, sub policies are `-EINVAL` and MIGRATE is
   `-ENOPROTOOPT`.
 - **Packets.** ESP (`esp.rs`) and AH (`ah.rs`, mutable fields zeroed)
-  in transport, tunnel and BEET modes for IPv4 and IPv6. ESP runs on
+  in transport, tunnel and BEET modes for IPv4 and IPv6. AH over IPv6
+  covers the extension headers in front of it as Linux `ah6.c` does:
+  hop-by-hop and destination options with mutable data zeroed, routing
+  headers (types 0, 2 and 4 alike) rotated to the final destination's
+  order when Segments Left is not zero (`-EINVAL` past the address
+  count), and on output a Home Address option swapped with the source.
+  Transport-mode ESP/AH go after hop-by-hop, routing and leading
+  destination options headers (`ip6_find_1stfragopt`). ESP runs on
   the crypto API names Linux builds: `seqiv(<aead>)` for
   `rfc4106`/`rfc4309`/`rfc4543`/`rfc7539esp`, and
   `echainiv|seqiv(authenc[esn](<auth>,<enc>))` for cipher + MAC pairs,
