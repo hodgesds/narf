@@ -1,9 +1,11 @@
 //! CRIU image parser — slice 0 of checkpoint/restore translation (#4054).
 //!
 //! Decision (issue #4054 lean 1/2/3): a CRIU-compatible subset, parsed on
-//! the userspace/restorer side, restore-first. This crate only *parses and
-//! classifies*; it restores nothing. Later slices build the single-static-
-//! process restore on top of the structures validated here.
+//! the userspace/restorer side, restore-first. This crate parses,
+//! classifies, plans, and sequences the single-static-process restore
+//! ([`executor`]); the OS seams behind the executor's backend trait
+//! (fork/map/populate/restorer blob) are the next sub-slice, so it
+//! still restores nothing by itself.
 //!
 //! Format grounding: upstream CRIU `criu/include/magic.h`,
 //! `criu/image.c` (`img_check_magic`/`img_write_magic`), and
@@ -33,6 +35,7 @@
 
 extern crate alloc;
 
+pub mod executor;
 pub mod mm_core;
 pub mod pagemap;
 pub mod restore;
