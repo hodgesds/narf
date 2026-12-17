@@ -30,7 +30,7 @@ use narf_drivers_extcon::typec::{
     Accessory, PdIdentity, PlugType, PortType, PwrOpMode, TypecCableDesc, TypecCapability,
     TypecConnector, TypecPartnerDesc, TypecRole,
 };
-use narf_usbpd::tcpc::{CcState, CcStatus};
+use narf_usbpd::tcpc::{CcState, CcStatus, CurrentLimit};
 
 use crate::cable_discovery::{CableIdentity, CableKind};
 use crate::tcpm::{PortState, TcpmPort};
@@ -281,6 +281,17 @@ pub fn tcpm_cc_accessory(cc: CcStatus) -> Accessory {
     }
 }
 
+/// `tcpm_get_pwr_opmode` for a source before a contract: the Rp
+/// this port presents (derived from PDO #1, driven onto the TCPC
+/// at source startup).
+pub fn tcpm_source_rp_opmode(limit: CurrentLimit) -> PwrOpMode {
+    match limit {
+        CurrentLimit::A3_0 => PwrOpMode::Current3A0,
+        CurrentLimit::A1_5 => PwrOpMode::Current1A5,
+        CurrentLimit::Default => PwrOpMode::Usb,
+    }
+}
+
 /// `tcpm_get_pwr_opmode` of the partner's Rp, for a sink before a contract.
 pub fn tcpm_rp_opmode(cc: CcStatus) -> PwrOpMode {
     let rp = if cc_is_rp(cc.cc1) { cc.cc1 } else { cc.cc2 };
@@ -299,8 +310,8 @@ pub fn tcpm_rp_opmode(cc: CcStatus) -> PwrOpMode {
 /// Linux registers the partner at SNK_READY / SRC_READY, which a partner
 /// without PD reaches after the capability wait; NARF's TCPM has no such
 /// state, so the partner is registered at attach.
-/// LINUX-GAP: as a source before a contract the mode stays `default`: the
-/// Rp the TCPC presents is not tracked.
+/// As a source before a contract the mode is the Rp this port
+/// presents (`tcpm_source_rp_opmode`).
 pub fn tcpm_sync_class(conn: &Arc<TypecConnector>, port: &TcpmPort) {
     match port.state() {
         PortState::Unattached | PortState::ErrorRecovery => {
@@ -337,7 +348,7 @@ pub fn tcpm_sync_class(conn: &Arc<TypecConnector>, port: &TcpmPort) {
             } else if sink {
                 cc.map(tcpm_rp_opmode).unwrap_or(PwrOpMode::Usb)
             } else {
-                PwrOpMode::Usb
+                tcpm_source_rp_opmode(port.source().rp_current_limit())
             };
             conn.typec_set_pwr_opmode(opmode);
             let supplying = if sink {

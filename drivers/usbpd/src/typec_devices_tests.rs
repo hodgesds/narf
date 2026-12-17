@@ -369,3 +369,30 @@ fn smoke_sop_prime_identity_layout() -> TestResult {
     TestResult::Pass
 }
 kernel_test_in!("drivers/usbpd/typec-class", smoke_sop_prime_identity_layout);
+
+fn smoke_tcpm_source_rp_opmode() -> TestResult {
+    use narf_usbpd::message::SourcePdo;
+    // Default policy (5 V / 3 A) presents 3.0 A Rp; a 1.5 A PDO #1
+    // presents 1.5 A; below that, USB default — never more than
+    // the policy offers a non-PD sink.
+    let cases = [
+        (3000, CurrentLimit::A3_0, PwrOpMode::Current3A0),
+        (1500, CurrentLimit::A1_5, PwrOpMode::Current1A5),
+        (900, CurrentLimit::Default, PwrOpMode::Usb),
+    ];
+    for (ma, limit, opmode) in cases {
+        let policy = SourcePolicy::from_pdos(alloc::vec![SourcePdo::Fixed {
+            voltage_mv: 5000,
+            max_current_ma: ma,
+            epr_mode_capable: false,
+        }]);
+        if policy.rp_current_limit() != limit || tcpm_source_rp_opmode(limit) != opmode {
+            return TestResult::Fail("source Rp derivation");
+        }
+    }
+    if SourcePolicy::default().rp_current_limit() != CurrentLimit::A3_0 {
+        return TestResult::Fail("default policy Rp");
+    }
+    TestResult::Pass
+}
+kernel_test_in!("drivers/usbpd/typec-class", smoke_tcpm_source_rp_opmode);
