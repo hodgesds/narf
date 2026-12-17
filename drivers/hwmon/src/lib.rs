@@ -40,6 +40,7 @@ pub mod nct6775;
 pub mod notify;
 pub mod power_providers;
 pub mod registry;
+pub mod sht3x;
 pub mod spd5118;
 pub mod sysfs_bridge;
 pub mod thermal_of;
@@ -307,6 +308,10 @@ pub fn register_initcalls() {
     });
     narf_init::register(Stage::Subsys, "hwmon-ina226", || {
         ina226::register_initcalls();
+        InitResult::Ok
+    });
+    narf_init::register(Stage::Subsys, "hwmon-sht3x", || {
+        sht3x::register_initcalls();
         InitResult::Ok
     });
     narf_init::register(Stage::Subsys, "hwmon-bcm-thermal", || {
