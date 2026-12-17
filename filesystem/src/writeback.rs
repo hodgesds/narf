@@ -95,9 +95,10 @@ use core::task::{Context, Poll, Waker};
 
 use narf_lib::mutex::Mutex;
 use narf_lib::percpu::{current_cpu, MAX_CPUS};
+use narf_lib::smp::cpu_id_bound;
 use narf_lib::sync::{IrqSafeSpinLock, OnceLock};
 use narf_scheduler::workqueue::{self, DelayedWork, WorkFn, WorkFuture, WorkRef, Workqueue};
-use narf_time::timer::{jiffies, msecs_to_jiffies, HZ};
+use narf_time::timer::{jiffies, msecs_to_jiffies, round_jiffies_relative, HZ};
 
 use crate::page_cache::{PageCache, PAGE_SIZE};
 use crate::{FsError, FsFuture};
@@ -119,7 +120,9 @@ impl<const N: usize> CpuCells<N> {
 /// touches only the updating CPU's line until its delta reaches
 /// [`PERCPU_BATCH`]; [`Self::read`] is the cheap approximate value
 /// (`percpu_counter_read`) and [`Self::sum`] the exact one
-/// (`percpu_counter_sum`).
+/// (`percpu_counter_sum`). Sums and folds visit the CPU ids that can hold
+/// a delta ([`cpu_id_bound`], Linux's `for_each_possible_cpu` over
+/// `nr_cpu_ids`), not every `MAX_CPUS` slot.
 pub(crate) struct PerCpuCounters<const N: usize> {
     count: [AtomicI64; N],
     cpu: [CpuCells<N>; MAX_CPUS],
@@ -170,9 +173,15 @@ impl<const N: usize> PerCpuCounters<N> {
         self.read(item).max(0) as u64
     }
 
+    /// The CPUs whose cells can hold a delta: an update lands in the
+    /// updating CPU's cell, and every CPU that runs is below the bound.
+    fn possible(&self) -> &[CpuCells<N>] {
+        &self.cpu[..cpu_id_bound().min(MAX_CPUS)]
+    }
+
     pub(crate) fn sum(&self, item: usize) -> i64 {
         let mut total = self.count[item].load(Ordering::Relaxed);
-        for cpu in &self.cpu {
+        for cpu in self.possible() {
             total += cpu.0[item].load(Ordering::Relaxed);
         }
         total
@@ -184,10 +193,14 @@ impl<const N: usize> PerCpuCounters<N> {
 
     /// Move every CPU's pending delta into the shared count. Taken with the
     /// same swap [`Self::add`] folds with, so a concurrent update is counted
-    /// once either way.
-    fn fold(&self) {
-        for cpu in &self.cpu {
+    /// once either way. A cell holding nothing is only read, so a fold does
+    /// not pull idle CPUs' lines away from them (`need_update`).
+    pub(crate) fn fold(&self) {
+        for cpu in self.possible() {
             for (item, cell) in cpu.0.iter().enumerate() {
+                if cell.load(Ordering::Relaxed) == 0 {
+                    continue;
+                }
                 let pending = cell.swap(0, Ordering::Relaxed);
                 if pending != 0 {
                     self.count[item].fetch_add(pending, Ordering::Relaxed);
@@ -215,15 +228,57 @@ pub enum NodeStat {
 
 static NODE_STATS: PerCpuCounters<5> = PerCpuCounters::new();
 
-/// `global_node_page_state`: cheap, off by at most a batch per CPU.
+/// `global_node_page_state`: one load. Off by what the CPUs have not yet
+/// folded: under a batch each, and none of it older than
+/// [`STAT_INTERVAL`], since the periodic fold moves it in. This is what
+/// `/proc/meminfo` and `/proc/vmstat` report, as in Linux.
 pub fn global_node_page_state(item: NodeStat) -> u64 {
     NODE_STATS.read_positive(item as usize)
 }
 
 /// `global_node_page_state` with every CPU's pending delta folded in
-/// (`node_page_state_snapshot`): exact.
+/// (`node_page_state_snapshot`): exact, and a pass over every possible
+/// CPU. Linux takes it only where reclaim decides on it
+/// (`skip_throttle_noprogress`): here `reclaim_wake_flushers`.
 pub fn node_page_state_snapshot(item: NodeStat) -> u64 {
     NODE_STATS.sum_positive(item as usize)
+}
+
+/// `sysctl_stat_interval`: how often the CPUs' pending node-stat deltas
+/// are folded into the global counts. One second, as in Linux.
+pub const STAT_INTERVAL: u64 = HZ;
+
+/// `vmstat_shepherd` and the `vmstat_update` it queues on each CPU with
+/// pending deltas, as one deferrable work: the cells are atomics, so one
+/// worker folds every CPU's with the same swap the CPU itself folds with.
+/// Deferrable, as both of Linux's are, so it never wakes an idle CPU.
+static VMSTAT_WORK: DelayedWork = DelayedWork::new(WorkFn::Sync(vmstat_update), true);
+static VMSTAT_STARTED: AtomicBool = AtomicBool::new(false);
+
+fn vmstat_update(_: WorkRef) {
+    NODE_STATS.fold();
+    queue_vmstat_work();
+}
+
+fn queue_vmstat_work() {
+    // SAFETY: the delayed work is a static.
+    unsafe {
+        workqueue::schedule_delayed_work(&VMSTAT_WORK, round_jiffies_relative(STAT_INTERVAL))
+    };
+}
+
+/// Start the periodic node-stat fold (`start_shepherd_timer`), once
+/// workqueues run. Idempotent.
+pub fn start_vmstat_fold() {
+    if !VMSTAT_STARTED.swap(true, Ordering::AcqRel) {
+        queue_vmstat_work();
+    }
+}
+
+/// Whether the periodic node-stat fold is queued (`delayed_work_pending`).
+#[doc(hidden)]
+pub fn __vmstat_fold_queued() -> bool {
+    VMSTAT_WORK.is_pending()
 }
 
 /// Fold every CPU's pending node-stat delta into the shared counts, so the

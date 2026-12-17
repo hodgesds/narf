@@ -720,9 +720,10 @@ fn gen_narf_slab() -> Vec<u8> {
 // ~80 counters. NARF tracks only a handful today.
 // DEFERRED: add tracking atomics in narf-memory for each counter.
 
-/// `global_node_page_state_pages` for a page-cache counter.
+/// `global_node_page_state_pages` for a page-cache counter: the folded
+/// global count, one load, as `vmstat_start` reads it.
 fn node_stat(item: NodeStat) -> u64 {
-    crate::writeback::node_page_state_snapshot(item)
+    crate::writeback::global_node_page_state(item)
 }
 
 fn gen_vmstat() -> Vec<u8> {

@@ -11456,6 +11456,14 @@ pub fn register_initcalls() {
         narf_scheduler::psi::start();
         InitResult::Ok
     });
+    // The per-CPU node-stat fold (`vmstat_shepherd` / `vmstat_update`,
+    // started by `start_shepherd_timer` in `init_mm_internals`): every
+    // `sysctl_stat_interval` once workqueues run, so /proc/meminfo and
+    // /proc/vmstat read folded global counts.
+    narf_init::register(Stage::Core, "vmstat-fold", || {
+        writeback::start_vmstat_fold();
+        InitResult::Ok
+    });
     // The NTP discipline's per-second step (`second_overflow()`): narf-time
     // sits below narf-init, so its timer is started here too, once the
     // clocks are calibrated. It serves adjtimex(2) and the SNTP client.

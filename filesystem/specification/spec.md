@@ -2953,6 +2953,13 @@ pub const SYNC_FILE_RANGE_WAIT_AFTER: u32 = 4;
 pub async fn balance_dirty_pages_ratelimited(inode: &Arc<WbInode>);
 pub fn global_dirty_limits() -> (u64 /* background */, u64 /* dirty */); // pages
 
+// The page-cache node stats (`enum node_stat_item`): per-CPU deltas folded
+// into one global count per item.
+pub fn global_node_page_state(item: NodeStat) -> u64;   // one load (meminfo, vmstat)
+pub fn node_page_state_snapshot(item: NodeStat) -> u64; // exact: sums the possible CPUs
+pub const STAT_INTERVAL: u64 = HZ;                      // sysctl_stat_interval
+pub fn start_vmstat_fold(); // vmstat_shepherd/vmstat_update; Stage::Core initcall
+
 // page_cache.rs
 impl PageCache {
     pub fn attach_bdi(self: &Arc<Self>, bdi: &Arc<BackingDevInfo>) -> bool;
@@ -3130,6 +3137,22 @@ out, `redirty_tail` when it made no progress, back to `b_dirty` when only
 the inode is dirty). `writeback_inodes_sb` and `sync_inodes_sb` run the same
 pass in the calling task and return when it is done; `sync_inodes_sb` then
 waits for every folio under writeback on the superblock.
+
+**Node stats.** `NR_FILE_PAGES`, `NR_FILE_DIRTY`, `NR_WRITEBACK`,
+`NR_DIRTIED` and `NR_WRITTEN` are per-CPU counters: an update lands in the
+updating CPU's cell and moves to the global count once the cell reaches a
+batch. A deferrable work on `system_wq` (Linux's `vmstat_shepherd` and
+`vmstat_update` in one: the cells are atomics, so one worker folds every
+CPU's) moves every pending delta in each `STAT_INTERVAL`, so
+`global_node_page_state` is one load that lags by at most that.
+`/proc/meminfo` and `/proc/vmstat` read it, as Linux does. Every per-CPU
+sum or fold visits the CPU ids below `narf_lib::smp::cpu_id_bound()`
+(`nr_cpu_ids`), not every `MAX_CPUS` slot. The exact sums stay where Linux
+takes them: `node_page_state_snapshot` in reclaim's flusher wake
+(`skip_throttle_noprogress`) and `percpu_counter_sum` in the writeout
+proportions' period roll (`fprop_new_period`). A flusher pass's bound
+also sums exactly, per device (`wb_stat_sum`), where Linux's
+`get_nr_dirty_pages` reads the global count.
 
 **Throttling.** `balance_dirty_pages_ratelimited` charges the calling task
 for the folios it dirtied and, past its ratelimit, runs Linux
