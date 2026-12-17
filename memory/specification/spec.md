@@ -1888,6 +1888,16 @@ pub fn slab::class_detail(c: usize) -> ClassDetail;
 pub fn slab::large_detail() -> LargeDetail;
 pub const fn slab::magazine_tunables() -> (usize, usize);
 
+/// Slab frames on the size classes' `empty` lists: what `slab::shrink` and the
+/// slab shrinker can return to the buddy as they stand. One load: the central
+/// lists count frames into and out of `empty` under each class's lock (lists a
+/// test builds over private frames are not counted). `/proc/meminfo` reports
+/// it as `SReclaimable` and `KReclaimable`, `/proc/vmstat` as
+/// `nr_slab_reclaimable` (Linux `NR_SLAB_RECLAIMABLE_B`). Magazine scans (the
+/// telemetry above, `in_use`, the shrinker's count) visit the magazines of
+/// CPU ids below `narf_lib::smp::cpu_id_bound()`, not all `MAX_CPUS`.
+pub fn slab::reclaimable_frames() -> usize;
+
 /// `kmem_cache_shrink` for the whole heap: flush this CPU's magazines, request
 /// every other CPU flush its own at its next executor maintenance tick, and
 /// return every empty tracked frame to the buddy. Sleepable, lock-free
