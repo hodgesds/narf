@@ -48,3 +48,16 @@ rtw = "n"
 [drivers.bluetooth]
 btintel_pcie = "n"
 btusb = "n"
+
+[drivers.usb]
+ax88179 = "n"
+cdc_acm = "n"
+cdc_ecm = "n"
+cdc_ncm = "n"
+ch341 = "n"
+cp210x = "n"
+ftdi = "n"
+pl2303 = "n"
+r8152 = "n"
+rndis = "n"
+storage = "n"

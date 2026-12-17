@@ -268,6 +268,40 @@ pub fn wireless_module_only_feature(key: &str) -> Option<&'static str> {
 /// in for the `.ko` controllers to publish into.
 pub const BLUETOOTH_KEYS: &[&str] = &["btintel_pcie", "btusb"];
 
+/// Per-driver keys of `[drivers.usb]`: the dual-build USB leaf
+/// crates under `drivers/usb/` (#4080 remainder item 1). Every
+/// leaf's `.ko` is real and CI build-module covers all eleven;
+/// the facade's `*-module-only` features already suppress each
+/// leaf's built-in claim (attach cascade / class registry), so
+/// `"m"`/`"n"` is id ownership, exactly the wireless shape. The
+/// host/HID/hub core is not selectable: it stays built in for
+/// the `.ko` leaves to bind through.
+pub const USB_KEYS: &[&str] = &[
+    "ax88179", "cdc_acm", "cdc_ecm", "cdc_ncm", "ch341", "cp210x", "ftdi", "pl2303", "r8152",
+    "rndis", "storage",
+];
+
+/// The `narf-drivers-usb` facade feature that leaves a USB leaf's
+/// ids unclaimed built in. Emitted for both `"m"` and `"n"`;
+/// `"y"` emits nothing. Four leaves keep their historical short
+/// feature names (`acm`/`ecm`/`ncm`/`msc`).
+pub fn usb_module_only_feature(key: &str) -> Option<&'static str> {
+    Some(match key {
+        "ax88179" => "ax88179-module-only",
+        "cdc_acm" => "acm-module-only",
+        "cdc_ecm" => "ecm-module-only",
+        "cdc_ncm" => "ncm-module-only",
+        "ch341" => "ch341-module-only",
+        "cp210x" => "cp210x-module-only",
+        "ftdi" => "ftdi-module-only",
+        "pl2303" => "pl2303-module-only",
+        "r8152" => "r8152-module-only",
+        "rndis" => "rndis-module-only",
+        "storage" => "msc-module-only",
+        _ => return None,
+    })
+}
+
 /// Key → module-crate census, grounded at the branch tip
 /// (`71a4d518`, rework lane M1): `(group, key, cargo package)`
 /// for every key whose driver crate is dual-build with a REAL
@@ -275,8 +309,8 @@ pub const BLUETOOTH_KEYS: &[&str] = &["btintel_pcie", "btusb"];
 /// brings the device up (BAR/DMA, rings, netif/block publish)
 /// instead of returning `-ENOSYS`.
 ///
-/// Valid `"m"` keys (39 of 46: 15 net + 4 storage + `intel_npu`
-/// + 8 platform + 1 serial + 8 wireless + 2 bluetooth):
+/// Valid `"m"` keys (50 of 57: 15 net + 4 storage + `intel_npu`
+/// + 8 platform + 1 serial + 8 wireless + 2 bluetooth + 11 usb):
 /// * net `aqc1xx` — full Linux-ported Atlantic driver over the
 ///   module backend (`aq_pci_probe`, rings, 1 ms poller).
 /// * net `atheros` — atl1c (AR813x/AR815x) bring-up over the KABI
@@ -356,6 +390,13 @@ pub const BLUETOOTH_KEYS: &[&str] = &["btintel_pcie", "btusb"];
 ///   and serial `bcm2835_aux_uart` — Pi leaf drivers over the
 ///   DT/clock/PWM/serial KABI (leds pattern; built-ins stay in
 ///   their facades, suppressed under `"m"`/`"n"`).
+/// * usb `ax88179`/`cdc_acm`/`cdc_ecm`/`cdc_ncm`/`ch341`/
+///   `cp210x`/`ftdi`/`pl2303`/`r8152`/`rndis`/`storage` — the
+///   dual-build USB leaves over the `narf_register_usb_driver`
+///   match; each `.ko` carries the leaf's real datapath (netif,
+///   tty, or block publish) and allocates only when probed, and
+///   the facade suppression feature leaves its ids unclaimed
+///   built in under `"m"`/`"n"` (#4080).
 ///
 /// NOT valid `"m"` (7 keys): every other net key (`bnxt`, `cxgb4`,
 /// `enic`) and the RAID-HBA storage keys (`megaraid`, `mpt3sas`,
@@ -454,6 +495,17 @@ pub const MODULE_CRATES: &[(&str, &str, &str)] = &[
     ("wireless", "mt76", "narf-drivers-wireless-mt76"),
     ("wireless", "rtl", "narf-drivers-wireless-rtl"),
     ("wireless", "rtw", "narf-drivers-wireless-rtw"),
+    ("usb", "ax88179", "narf-drivers-usb-ax88179"),
+    ("usb", "cdc_acm", "narf-drivers-usb-cdc-acm"),
+    ("usb", "cdc_ecm", "narf-drivers-usb-cdc-ecm"),
+    ("usb", "cdc_ncm", "narf-drivers-usb-cdc-ncm"),
+    ("usb", "ch341", "narf-drivers-usb-ch341"),
+    ("usb", "cp210x", "narf-drivers-usb-cp210x"),
+    ("usb", "ftdi", "narf-drivers-usb-ftdi"),
+    ("usb", "pl2303", "narf-drivers-usb-pl2303"),
+    ("usb", "r8152", "narf-drivers-usb-r8152"),
+    ("usb", "rndis", "narf-drivers-usb-rndis"),
+    ("usb", "storage", "narf-drivers-usb-storage"),
 ];
 
 /// One `"m"` key's module-crate identity: what the build wiring
@@ -532,6 +584,8 @@ pub struct DriverConfig {
     /// `[drivers.bluetooth]`, one entry per key in
     /// [`BLUETOOTH_KEYS`].
     pub bluetooth: BTreeMap<&'static str, Selection>,
+    /// `[drivers.usb]`, one entry per key in [`USB_KEYS`].
+    pub usb: BTreeMap<&'static str, Selection>,
 }
 
 impl DriverConfig {
@@ -550,6 +604,7 @@ impl DriverConfig {
                 .iter()
                 .map(|k| (*k, Selection::Yes))
                 .collect(),
+            usb: USB_KEYS.iter().map(|k| (*k, Selection::Yes)).collect(),
         }
     }
 }
@@ -649,6 +704,7 @@ pub fn parse(text: &str, file: &Path) -> Result<DriverConfig> {
                 "serial" => (SERIAL_KEYS, &mut config.serial),
                 "wireless" => (WIRELESS_KEYS, &mut config.wireless),
                 "bluetooth" => (BLUETOOTH_KEYS, &mut config.bluetooth),
+                "usb" => (USB_KEYS, &mut config.usb),
                 "gpu" => {
                     bail!(
                         "unknown table in {}: [drivers.gpu] has no selection surface yet — \
@@ -787,6 +843,7 @@ pub fn translate(config: DriverConfig, source: PathBuf) -> Result<ResolvedConfig
         ("serial", &config.serial),
         ("wireless", &config.wireless),
         ("bluetooth", &config.bluetooth),
+        ("usb", &config.usb),
     ] {
         for (key, selection) in keys {
             if *selection != Selection::Module {
@@ -897,6 +954,17 @@ pub fn translate(config: DriverConfig, source: PathBuf) -> Result<ResolvedConfig
     }
     if config.bluetooth["btusb"] != Selection::Yes {
         features.push("btusb-no-builtin".to_string());
+    }
+    // USB leaves: the wireless shape — `"y"` is today's
+    // composition (no feature); `"m"`/`"n"` unclaim the leaf's
+    // ids built in via the facade's `*-module-only` feature,
+    // `"m"` additionally staging the `.ko` via the module set.
+    for (key, selection) in &config.usb {
+        if *selection != Selection::Yes {
+            let feature =
+                usb_module_only_feature(key).expect("every USB_KEYS key has a module-only feature");
+            features.push(format!("narf-drivers-usb/{feature}"));
+        }
     }
     Ok(ResolvedConfig {
         no_default_features: true,
@@ -1063,7 +1131,7 @@ mod tests {
         assert!(resolved.modules.is_empty(), "kexec-demo stages no modules");
         assert_eq!(resolved.source, root.join("configs/kexec-demo.toml"));
         let text = std::fs::read_to_string(&resolved.source).expect("read configs/kexec-demo.toml");
-        let groups: [(&str, &[&str]); 7] = [
+        let groups: [(&str, &[&str]); 8] = [
             ("net", NET_KEYS),
             ("storage", STORAGE_KEYS),
             ("accel", &["intel_npu"]),
@@ -1071,6 +1139,7 @@ mod tests {
             ("serial", SERIAL_KEYS),
             ("wireless", WIRELESS_KEYS),
             ("bluetooth", BLUETOOTH_KEYS),
+            ("usb", USB_KEYS),
         ];
         let mut expressed = 0;
         for (group, keys) in groups {
@@ -1087,8 +1156,8 @@ mod tests {
             }
         }
         // 18 net + 8 storage + 1 accel + 8 platform + 1 serial +
-        // 8 wireless + 2 bluetooth.
-        assert_eq!(expressed, 46);
+        // 8 wireless + 2 bluetooth + 11 usb.
+        assert_eq!(expressed, 57);
         assert!(!text.contains("= \"m\""), "kexec-demo has no \"m\" keys");
         assert!(!text.contains("= \"n\""), "kexec-demo has no \"n\" keys");
     }
@@ -1138,6 +1207,14 @@ mod tests {
         }));
         expected.push("btintel-pcie-no-builtin".to_string());
         expected.push("btusb-no-builtin".to_string());
+        let mut usb: Vec<&str> = USB_KEYS.to_vec();
+        usb.sort_unstable();
+        expected.extend(usb.iter().map(|key| {
+            format!(
+                "narf-drivers-usb/{}",
+                usb_module_only_feature(key).expect("usb key feature")
+            )
+        }));
         assert_eq!(resolved.features, expected);
         assert!(resolved.modules.is_empty(), "minimal has no \"m\" keys");
         assert_eq!(resolved.source, root.join("configs/minimal.toml"));
@@ -1199,6 +1276,48 @@ mod tests {
     }
 
     #[test]
+    fn usb_selection_unclaims_and_stages() {
+        // "m": module set + unclaim feature. "n": unclaim only.
+        // "y" (and unspecified): neither. Every USB key is a valid
+        // "m" (real datapath .ko, CI build-module covered).
+        let resolved = resolve_text("[drivers.usb]\nftdi = \"m\"\nstorage = \"n\"\n")
+            .expect("usb m/n resolves");
+        assert_eq!(
+            resolved.modules,
+            vec![ModuleSelection {
+                group: "usb",
+                key: "ftdi",
+                package: "narf-drivers-usb-ftdi",
+            }]
+        );
+        for feature in [
+            "narf-drivers-usb/ftdi-module-only",
+            "narf-drivers-usb/msc-module-only",
+        ] {
+            assert!(
+                resolved.features.contains(&feature.to_string()),
+                "missing {feature}: {:?}",
+                resolved.features
+            );
+        }
+        assert!(
+            !resolved
+                .features
+                .iter()
+                .any(|f| f.contains("ch341-module-only")),
+            "unspecified usb keys default to \"y\": {:?}",
+            resolved.features
+        );
+        for key in USB_KEYS {
+            let resolved = resolve_text(&format!("[drivers.usb]\n{key} = \"m\"\n"))
+                .expect("usb \"m\" resolves");
+            assert_eq!(resolved.modules.len(), 1, "key {key:?}");
+            assert_eq!(resolved.modules[0].group, "usb");
+            assert_eq!(resolved.modules[0].key, key);
+        }
+    }
+
+    #[test]
     fn presets_are_complete() {
         // Every preset under configs/ must express every known key
         // (§5.2): a lane that adds a selection surface and forgets
@@ -1236,6 +1355,9 @@ mod tests {
                 BLUETOOTH_KEYS,
                 "preset {name} is missing bluetooth keys"
             );
+            let usb_keys: std::collections::BTreeSet<_> = config.usb.keys().copied().collect();
+            let expected_usb: std::collections::BTreeSet<_> = USB_KEYS.iter().copied().collect();
+            assert_eq!(usb_keys, expected_usb, "preset {name} is missing usb keys");
         }
         assert!(available_presets(&root).contains(&"all".to_string()));
         assert!(available_presets(&root).contains(&"minimal".to_string()));
