@@ -1452,6 +1452,106 @@ pub(crate) fn map_fast_file(result: FastFile) -> Option<Result<Arc<dyn FileOps>,
     }
 }
 
+/// The data addresses of the inode objects a positive dentry names, as
+/// [`evict_inode_dentries`] matches them.
+fn target_addresses(dentry: &Dentry) -> [usize; 2] {
+    match &dentry.target {
+        DentryTarget::Positive {
+            file, directory, ..
+        } => [
+            file.as_ref()
+                .map_or(0, |f| Arc::as_ptr(f) as *const () as usize),
+            directory
+                .as_ref()
+                .map_or(0, |d| Arc::as_ptr(d) as *const () as usize),
+        ],
+        DentryTarget::Negative => [0, 0],
+    }
+}
+
+/// Whether `dentry` names one of `targets`, or is a child of one.
+fn pins_target(dentry: &Dentry, targets: &[usize]) -> bool {
+    let hit = |d: &Dentry| {
+        target_addresses(d)
+            .iter()
+            .any(|&a| a != 0 && targets.contains(&a))
+    };
+    hit(dentry) || dentry.parent.as_deref().is_some_and(hit)
+}
+
+/// Unhash every dentry of bucket `bucket_index` that [`pins_target`];
+/// returns how many went.
+fn evict_bucket_targets(bucket_index: usize, targets: &[usize]) -> usize {
+    loop {
+        let guard = narf_rcu::pin();
+        let current = DENTRY_BUCKETS[bucket_index].load(&guard);
+        let Some(bucket) = current.as_ref() else {
+            return 0;
+        };
+        let generation = bucket.generation;
+        let replace = bucket.replace;
+        let next: Vec<Arc<Dentry>> = bucket
+            .entries
+            .iter()
+            .filter(|d| !pins_target(d, targets))
+            .cloned()
+            .collect();
+        let evicted = bucket.entries.len() - next.len();
+        drop(guard);
+        if evicted == 0 {
+            return 0;
+        }
+        // Built outside the writer lock, as `invalidate_bucket` does.
+        let next = RcuOwned::new(DentryBucket {
+            entries: next,
+            replace,
+            generation: generation.wrapping_add(1),
+        });
+        let writer = DENTRY_WRITERS[bucket_index].lock();
+        let guard = narf_rcu::pin();
+        let current = DENTRY_BUCKETS[bucket_index].load(&guard);
+        let Some(bucket) = current.as_ref() else {
+            continue;
+        };
+        if bucket.generation != generation {
+            continue;
+        }
+        for dentry in bucket.entries.iter().filter(|d| pins_target(d, targets)) {
+            dentry.unhash();
+        }
+        DENTRY_BUCKETS[bucket_index].store(next, &guard);
+        drop(guard);
+        drop(writer);
+        return evicted;
+    }
+}
+
+/// Drop the cached dentries that pin some inodes (fscrypt's
+/// `evict_dentries_for_decrypted_inodes`: `d_prune_aliases`, plus
+/// `shrink_dcache_parent` for a directory), so that only real users —
+/// open files, working directories, mappings — still hold them.
+///
+/// `targets` are the data addresses of the inodes' [`FileOps`] /
+/// [`DirOps`] objects (`Arc::as_ptr(&node) as *const () as usize`). Every
+/// cached dentry naming one of them, and every cached child of one, is
+/// unhashed, as cache eviction unhashes a dentry: a holder of the dentry
+/// (a working directory) keeps it and its inode, a later walk publishes a
+/// fresh one. When any went, one RCU grace period is awaited so the
+/// retired bucket snapshots release their references before the caller
+/// counts what is left. Returns how many dentries were dropped.
+pub async fn evict_inode_dentries(targets: &[usize]) -> usize {
+    if targets.is_empty() {
+        return 0;
+    }
+    let evicted: usize = (0..DENTRY_BUCKET_COUNT)
+        .map(|bucket| evict_bucket_targets(bucket, targets))
+        .sum();
+    if evicted != 0 {
+        narf_rcu::sync_async().await;
+    }
+    evicted
+}
+
 mod tests {
     use super::*;
     use alloc::boxed::Box;
@@ -2339,5 +2439,55 @@ mod tests {
     kernel_test_in!(
         "filesystem/dcache",
         smoke_dcache_mountpoint_placeholder_protection
+    );
+
+    /// fscrypt's `evict_dentries_for_decrypted_inodes`: evicting a file's
+    /// dentries unhashes the ones naming it and only those, and once the
+    /// grace period passed nothing in the cache holds the file any more.
+    fn smoke_dcache_evict_inode_dentries_drops_cached_references() -> TestResult {
+        let fs = crate::MemFs::new("dcache-evict-inode");
+        let dir = crate::FsInstance::root(&fs);
+        let root = Dentry::root(Arc::clone(&dir));
+        if poll_once(dir.create("victim")).is_none() || poll_once(dir.create("other")).is_none() {
+            return TestResult::Fail("create failed");
+        }
+        let (Some(victim), Some(other)) = (dir.lookup("victim"), dir.lookup("other")) else {
+            return TestResult::Fail("lookup failed");
+        };
+        let cached = |name: &str, file: &Arc<dyn FileOps>| {
+            lookup_token(&root, name).and_then(|token| {
+                cache_file(&root, name, token, file.clone(), crate::FileType::File)
+            })
+        };
+        let (Some(victim_dentry), Some(_)) = (cached("victim", &victim), cached("other", &other))
+        else {
+            return TestResult::Fail("caching the fixtures failed");
+        };
+        let before = Arc::strong_count(&victim);
+        let target = Arc::as_ptr(&victim) as *const () as usize;
+        drop(victim_dentry);
+        let targets = [target];
+        let mut fut = Box::pin(evict_inode_dentries(&targets));
+        let mut evicted = None;
+        for _ in 0..1_000_000 {
+            if let Some(n) = poll_once(fut.as_mut()) {
+                evicted = Some(n);
+                break;
+            }
+        }
+        if evicted != Some(1) {
+            return TestResult::Fail("not exactly the one dentry naming the file was evicted");
+        }
+        if cached_child(&root, "victim").is_some() || cached_child(&root, "other").is_none() {
+            return TestResult::Fail("eviction hit the wrong dentry");
+        }
+        if Arc::strong_count(&victim) >= before {
+            return TestResult::Fail("the evicted dentry still holds the file");
+        }
+        TestResult::Pass
+    }
+    kernel_test_in!(
+        "filesystem/dcache",
+        smoke_dcache_evict_inode_dentries_drops_cached_references
     );
 }

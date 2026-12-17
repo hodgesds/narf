@@ -226,20 +226,37 @@ impl<B: BlockDevice + 'static> Ext2Volume<B> {
         }
     }
 
-    /// `try_to_lock_encrypted_files`: every cached inode unlocked with
-    /// `mk` writes its dirty pages back, drops its page cache and forgets
-    /// its key. Returns whether one is still busy — never: LINUX-GAP, an
-    /// open file loses access at once instead of keeping the key alive
-    /// as "incompletely removed" (`FILES_BUSY`).
-    pub(crate) async fn fscrypt_lock_files(&self, mk: &Arc<MasterKey>) -> Result<bool, FsError> {
+    /// `try_to_lock_encrypted_files`: write the filesystem back
+    /// (`sync_filesystem`: a dirty inode is pinned by writeback), drop the
+    /// cached dentries that pin the inodes unlocked with `mk`
+    /// (`evict_dentries_for_decrypted_inodes`), then lock every one of them
+    /// nothing else holds: its page cache and key go, and so does the node
+    /// once this walk lets go of it. An inode still in use keeps its key;
+    /// the master key's active references count it (`FILES_BUSY`), and it
+    /// locks when its last holder drops it. A writeback error is returned
+    /// after locking what could be locked.
+    pub(crate) async fn fscrypt_lock_files(&self, mk: &Arc<MasterKey>) -> Result<(), FsError> {
+        let synced = self.sync_filesystem().await;
         let nodes: Vec<_> = self
             .icache
             .lock()
             .values()
             .filter_map(|weak| weak.upgrade())
+            .filter(|node| node.fscrypt_uses(mk))
             .collect();
-        let mut result = Ok(false);
+        let targets: Vec<usize> = nodes
+            .iter()
+            .map(|node| Arc::as_ptr(node) as *const () as usize)
+            .collect();
+        narf_filesystem::evict_inode_dentries(&targets).await;
+        let mut result = synced;
         for node in nodes {
+            // The icache holds nodes weakly: this walk's reference is the
+            // only one left on an inode nothing uses (Linux: `i_count`
+            // dropped to zero, `fscrypt_drop_inode` evicts it).
+            if Arc::strong_count(&node) > 1 {
+                continue;
+            }
             if let Err(error) = node.fscrypt_lock(mk).await {
                 result = Err(error);
             }

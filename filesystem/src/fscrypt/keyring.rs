@@ -29,9 +29,14 @@
 //!
 //! Removing the key wipes the secret and every key derived from it held
 //! here, then asks the filesystem to lock the inodes that were unlocked
-//! with it. Inodes the filesystem reports as still in use keep the key
-//! object in the keyring, secret-less, as "incompletely removed" until a
-//! later removal locks them too.
+//! with it. Every unlocked inode holds an *active reference* on its master
+//! key (Linux `mk_active_refs`, one per `fscrypt_inode_info`); while one
+//! is left after the filesystem evicted what it could, the key object
+//! stays in the keyring, secret-less, as "incompletely removed"
+//! (`FSCRYPT_KEY_REMOVAL_STATUS_FLAG_FILES_BUSY`). The busy inodes keep
+//! their keys and work on; a later removal retries locking them, and the
+//! key leaves the keyring by itself once the last of them goes
+//! (`fscrypt_put_master_key_activeref`).
 //!
 //! All secrets are `Zeroizing`: dropping the last reference wipes them.
 
@@ -146,6 +151,17 @@ struct MkState {
     users: Vec<u32>,
     mode_keys: Vec<ModeKey>,
     ino_hash_key: Option<SipKey>,
+    /// Unlocked inodes using this key (`mk_active_refs` less the one the
+    /// key's presence holds): one per live [`super::InodeKey`].
+    active: usize,
+}
+
+impl MkState {
+    /// Still in the keyring: present, or removed with inodes left
+    /// (`mk_active_refs > 0`).
+    fn live(&self) -> bool {
+        self.secret.is_some() || self.active > 0
+    }
 }
 
 /// One master key (`struct fscrypt_master_key`).
@@ -171,6 +187,37 @@ impl MasterKey {
     /// Whether the secret is present (not removed).
     pub fn present(&self) -> bool {
         self.state.lock().secret.is_some()
+    }
+
+    /// Unlocked inodes still using this key.
+    pub fn active_inodes(&self) -> usize {
+        self.state.lock().active
+    }
+
+    /// Take an active reference for a newly unlocked inode; `false` once
+    /// removal has started (the inode then stays locked). Pairs with
+    /// [`Self::release_active`].
+    pub(crate) fn acquire_active(&self) -> bool {
+        let mut st = self.state.lock();
+        if st.secret.is_none() {
+            return false;
+        }
+        st.active += 1;
+        true
+    }
+
+    /// Drop an inode's active reference (`fscrypt_put_master_key_activeref`).
+    /// The last one of a removed key drops what was derived from it; the
+    /// keyring forgets the key at its next lookup.
+    pub(crate) fn release_active(&self) {
+        let mut st = self.state.lock();
+        st.active = st.active.saturating_sub(1);
+        if st.active == 0 && st.secret.is_none() {
+            st.mode_keys.clear();
+            if let Some(mut k) = st.ino_hash_key.take() {
+                zeroize::Zeroize::zeroize(&mut k);
+            }
+        }
     }
 
     /// The cached per-mode key for `(context, mode, du_bits)`, deriving it
@@ -283,9 +330,18 @@ impl Keyring {
         }
     }
 
-    /// `fscrypt_find_master_key`.
+    /// Forget every removed key whose last inode went
+    /// (`fscrypt_put_master_key_activeref` unlinking it).
+    fn purge(keys: &mut Vec<Arc<MasterKey>>) {
+        keys.retain(|k| k.state.lock().live());
+    }
+
+    /// `fscrypt_find_master_key`: a present key, or one incompletely
+    /// removed.
     pub fn find(&self, spec: &KeySpec) -> Option<Arc<MasterKey>> {
-        self.keys.lock().iter().find(|k| k.spec == *spec).cloned()
+        let mut keys = self.keys.lock();
+        Self::purge(&mut keys);
+        keys.iter().find(|k| k.spec == *spec).cloned()
     }
 
     /// `add_master_key`: install `raw` (16..=64 bytes, checked by the
@@ -306,7 +362,11 @@ impl Keyring {
             hkdf,
         });
         let mut keys = self.keys.lock();
+        Self::purge(&mut keys);
         if let Some(mk) = keys.iter().find(|k| k.spec == spec) {
+            // `add_existing_master_key`: a new claim, and an incompletely
+            // removed key becomes present again; its busy inodes keep
+            // their keys.
             let mut st = mk.state.lock();
             if matches!(spec, KeySpec::Identifier(_)) && !st.users.contains(&uid) {
                 st.users.push(uid);
@@ -344,8 +404,9 @@ impl Keyring {
     /// `all_users`, every claim) and, once no claim is left, wipe the
     /// secret and every key derived from it here. `NoKey` when the key is
     /// not in the keyring, or (not `all_users`) when `uid` has no claim on
-    /// a key others hold. The caller then locks the inodes unlocked with
-    /// the key and reports to [`Self::finish_remove`].
+    /// a key others hold. An incompletely removed key has no claims left:
+    /// any caller may retry its removal. The caller then locks the inodes
+    /// unlocked with the key and reports to [`Self::finish_remove`].
     pub fn begin_remove(
         &self,
         spec: &KeySpec,
@@ -367,29 +428,35 @@ impl Keyring {
                 return Ok(RemoveStep::OtherUsers);
             }
         }
-        // `fscrypt_initiate_key_removal`: the secret and everything derived
-        // from it go now; inodes keep only what they already hold.
+        // `fscrypt_initiate_key_removal`: the secret goes now. Inodes keep
+        // only what they already hold; the shared per-mode keys go with the
+        // last of them (`release_active`), and new inodes find no secret.
         st.secret = None;
-        st.mode_keys.clear();
-        if let Some(mut k) = st.ino_hash_key.take() {
-            zeroize::Zeroize::zeroize(&mut k);
+        if st.active == 0 {
+            st.mode_keys.clear();
+            if let Some(mut k) = st.ino_hash_key.take() {
+                zeroize::Zeroize::zeroize(&mut k);
+            }
         }
         drop(st);
         Ok(RemoveStep::Lock(mk))
     }
 
-    /// The second half: `busy` says whether some inode unlocked with `mk`
-    /// is still in use. If none is, the key leaves the keyring; otherwise
-    /// it stays as "incompletely removed". Returns `removal_status_flags`.
-    pub fn finish_remove(&self, mk: &Arc<MasterKey>, busy: bool) -> u32 {
-        if busy {
+    /// The second half, after the filesystem locked what it could of the
+    /// inodes unlocked with `mk` (`check_for_busy_inodes`): with none left
+    /// the key leaves the keyring; otherwise it stays "incompletely
+    /// removed" and `FILES_BUSY` is returned. Returns
+    /// `removal_status_flags`.
+    pub fn finish_remove(&self, mk: &Arc<MasterKey>) -> u32 {
+        let mut keys = self.keys.lock();
+        let st = mk.state.lock();
+        if st.active > 0 && st.secret.is_none() {
             return removal::FILES_BUSY;
         }
-        let mut keys = self.keys.lock();
-        // A re-add between the halves made it present again: keep it.
-        if !mk.present() {
-            keys.retain(|k| !Arc::ptr_eq(k, mk));
-        }
+        drop(st);
+        // Gone, or a re-add between the halves made it present again (it
+        // then stays).
+        Self::purge(&mut keys);
         0
     }
 
@@ -404,8 +471,14 @@ impl Keyring {
         };
         let st = mk.state.lock();
         if st.secret.is_none() {
+            // Raced with the last inode going: absent.
+            let status = if st.active > 0 {
+                status::INCOMPLETELY_REMOVED
+            } else {
+                status::ABSENT
+            };
             return KeyStatus {
-                status: status::INCOMPLETELY_REMOVED,
+                status,
                 status_flags: 0,
                 user_count: 0,
             };
@@ -434,7 +507,9 @@ impl Keyring {
 
     /// Number of keys present or incompletely removed.
     pub fn len(&self) -> usize {
-        self.keys.lock().len()
+        let mut keys = self.keys.lock();
+        Self::purge(&mut keys);
+        keys.len()
     }
 
     pub fn is_empty(&self) -> bool {

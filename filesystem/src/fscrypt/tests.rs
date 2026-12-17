@@ -761,20 +761,8 @@ pub(super) fn check_keyring_claims() -> Verdict {
         return Verdict::Fail("last claim removes the key");
     };
     ensure!(!mk.present(), "secret wiped");
-    // Inodes still in use: incompletely removed.
-    ensure!(
-        kr.finish_remove(&mk, true) == keyring::removal::FILES_BUSY,
-        "busy"
-    );
-    ensure!(
-        kr.status(&spec, None).status == keyring::status::INCOMPLETELY_REMOVED,
-        "incompletely removed"
-    );
-    // A retry that locks everything finishes the removal.
-    let Ok(RemoveStep::Lock(mk)) = kr.begin_remove(&spec, None, true) else {
-        return Verdict::Fail("retry");
-    };
-    ensure!(kr.finish_remove(&mk, false) == 0, "retry status");
+    // No inode was unlocked with it: the removal completes at once.
+    ensure!(kr.finish_remove(&mk) == 0, "not busy");
     ensure!(
         kr.status(&spec, None).status == keyring::status::ABSENT,
         "absent"
@@ -819,7 +807,10 @@ pub(super) fn check_locked_after_removal() -> Verdict {
         Arc::ptr_eq(&mk, &key.master),
         "inode key names its master key"
     );
-    kr.finish_remove(&mk, false);
+    ensure!(
+        kr.finish_remove(&mk) == keyring::removal::FILES_BUSY,
+        "the unlocked inode keeps the key busy"
+    );
     let ctx = policy.context(NONCE);
     ensure!(
         matches!(
@@ -982,6 +973,9 @@ struct MockInode {
     empty: bool,
     context: IrqSafeSpinLock<Option<Vec<u8>>>,
     locked: IrqSafeSpinLock<u32>,
+    /// Inodes of this filesystem unlocked with some key, and whether each
+    /// is in use (open) or only cached.
+    files: IrqSafeSpinLock<Vec<(Arc<InodeKey>, bool)>>,
 }
 
 impl core::fmt::Debug for MockInode {
@@ -999,6 +993,7 @@ impl MockInode {
             empty,
             context: IrqSafeSpinLock::new(None),
             locked: IrqSafeSpinLock::new(0),
+            files: IrqSafeSpinLock::new(Vec::new()),
         }
     }
 }
@@ -1037,9 +1032,11 @@ impl FscryptInode for MockInode {
         *self.context.lock() = Some(ctx);
         alloc::boxed::Box::pin(async { Ok(()) })
     }
-    fn lock_files<'a>(&'a self, _mk: &'a Arc<MasterKey>) -> FsFuture<'a, bool> {
+    fn lock_files<'a>(&'a self, _mk: &'a Arc<MasterKey>) -> FsFuture<'a, ()> {
         *self.locked.lock() += 1;
-        alloc::boxed::Box::pin(async { Ok(false) })
+        // Evict the inodes nothing holds; the ones in use keep their keys.
+        self.files.lock().retain(|(_, in_use)| *in_use);
+        alloc::boxed::Box::pin(async { Ok(()) })
     }
 }
 
@@ -1143,7 +1140,7 @@ pub(super) fn check_ioctl_keys() -> Verdict {
     user.put(40, &[0xff; 4]);
     ensure!(call(&dir, remove, &user) == Ok(0), "remove");
     ensure!(user.get(40, 4) == [0; 4], "removal_status_flags");
-    ensure!(*dir.locked.lock() == 1, "files locked");
+    ensure!(*dir.locked.lock() == 0, "no inode used the key");
     user.clear();
     user.put(0, &KeySpec::Identifier(id).to_uapi());
     ensure!(
@@ -1165,6 +1162,135 @@ pub(super) fn check_ioctl_keys() -> Verdict {
         spin(ioctl::ioctl(&dir, 0x8008_6601, BASE, &user)) == Some(None),
         "not ours"
     );
+    Verdict::Pass
+}
+
+/// Unlock inode [`INO`] of `dir`'s filesystem with the v2 key `id`.
+fn unlock_file(dir: &MockInode, id: [u8; 16], in_use: bool) -> Result<(), Verdict> {
+    let policy = v2_policy(mode::AES_256_XTS, mode::AES_256_CTS, 0, 0, id);
+    let key = unlock(&dir.keyring, policy, InodeKind::Regular)?;
+    dir.files.lock().push((key, in_use));
+    Ok(())
+}
+
+/// `FSCRYPT_KEY_REMOVAL_STATUS_FLAG_FILES_BUSY` (fscrypt.rst "Removing
+/// keys"): removal with an inode still in use leaves the key incompletely
+/// removed, the busy inode keeps working, new inodes stay locked, any user
+/// may retry, a re-add makes the key present again, and the removal
+/// finishes on a retry or by itself when the last busy inode goes.
+pub(super) fn check_ioctl_files_busy() -> Verdict {
+    let dir = MockInode::new(true, true);
+    let user = MockCx::new(1000, &[]);
+    let other = MockCx::new(2000, &[]);
+    add_arg(&user, KeySpec::Identifier([0; 16]), &mk_v2());
+    ensure!(
+        call(&dir, ioctl::FS_IOC_ADD_ENCRYPTION_KEY, &user) == Ok(0),
+        "add"
+    );
+    let id: [u8; 16] = user.get(8, 16)[..].try_into().unwrap_or([0; 16]);
+    let spec = KeySpec::Identifier(id).to_uapi();
+    if let Err(v) = unlock_file(&dir, id, true).and_then(|()| unlock_file(&dir, id, false)) {
+        return v;
+    }
+    let remove = |cx: &MockCx| {
+        cx.clear();
+        cx.put(0, &spec);
+        let r = call(&dir, ioctl::FS_IOC_REMOVE_ENCRYPTION_KEY, cx);
+        (r, cx.get(40, 4))
+    };
+    let status = |cx: &MockCx| {
+        cx.clear();
+        cx.put(0, &spec);
+        let r = call(&dir, ioctl::FS_IOC_GET_ENCRYPTION_KEY_STATUS, cx);
+        (r, cx.get(64, 12))
+    };
+    let st = |s: u32, f: u32, n: u32| {
+        let mut v = s.to_ne_bytes().to_vec();
+        v.extend_from_slice(&f.to_ne_bytes());
+        v.extend_from_slice(&n.to_ne_bytes());
+        v
+    };
+    let busy = keyring::removal::FILES_BUSY.to_ne_bytes().to_vec();
+    // The claim goes, the cached inode is evicted, the open one stays.
+    ensure!(remove(&user) == (Ok(0), busy.clone()), "FILES_BUSY");
+    ensure!(*dir.locked.lock() == 1, "tried to lock the files");
+    ensure!(dir.files.lock().len() == 1, "the cached inode was evicted");
+    ensure!(
+        status(&user) == (Ok(0), st(keyring::status::INCOMPLETELY_REMOVED, 0, 0)),
+        "INCOMPLETELY_REMOVED"
+    );
+    // The busy inode still encrypts; a new one cannot unlock.
+    let held = dir.files.lock()[0].0.clone();
+    ensure!(
+        spin(held.crypt_block(true, 0, plaintext())).is_some_and(|r| r.is_ok()),
+        "the busy inode lost its key"
+    );
+    let policy = v2_policy(mode::AES_256_XTS, mode::AES_256_CTS, 0, 0, id);
+    ensure!(
+        matches!(
+            InodeKey::setup(
+                &dir.keyring,
+                &policy.context(NONCE),
+                INO + 1,
+                InodeKind::Regular,
+                &ext4_params(),
+                &UUID,
+                false
+            ),
+            Ok(Setup::Locked)
+        ),
+        "a new inode unlocked after removal"
+    );
+    // No claims are left: anyone may retry, and it is still busy.
+    ensure!(
+        remove(&other) == (Ok(0), busy.clone()),
+        "retry by another user"
+    );
+    // Re-adding makes it present again; the busy inode keeps its key.
+    add_arg(&user, KeySpec::Identifier([0; 16]), &mk_v2());
+    ensure!(
+        call(&dir, ioctl::FS_IOC_ADD_ENCRYPTION_KEY, &user) == Ok(0),
+        "re-add"
+    );
+    ensure!(
+        status(&user) == (Ok(0), st(keyring::status::PRESENT, 1, 1)),
+        "PRESENT again"
+    );
+    ensure!(
+        dir.keyring
+            .find(&KeySpec::Identifier(id))
+            .is_some_and(|mk| Arc::ptr_eq(&mk, &held.master) && mk.present()),
+        "the busy inode's key object came back"
+    );
+    ensure!(remove(&user) == (Ok(0), busy.clone()), "busy again");
+    drop(held);
+    // Closing the file: a retry finishes the removal.
+    dir.files.lock()[0].1 = false;
+    ensure!(remove(&user) == (Ok(0), vec![0; 4]), "retry finishes");
+    ensure!(
+        status(&user) == (Ok(0), st(keyring::status::ABSENT, 0, 0)),
+        "ABSENT"
+    );
+    ensure!(
+        remove(&user).0 == Err(FsError::NoKey),
+        "removing a removed key"
+    );
+    // Or the last busy inode going finishes it without a retry.
+    add_arg(&user, KeySpec::Identifier([0; 16]), &mk_v2());
+    ensure!(
+        call(&dir, ioctl::FS_IOC_ADD_ENCRYPTION_KEY, &user) == Ok(0),
+        "add again"
+    );
+    if let Err(v) = unlock_file(&dir, id, true) {
+        return v;
+    }
+    ensure!(remove(&user) == (Ok(0), busy), "busy once more");
+    dir.files.lock().clear();
+    ensure!(
+        status(&user) == (Ok(0), st(keyring::status::ABSENT, 0, 0)),
+        "the last inode going removed the key"
+    );
+    ensure!(dir.keyring.is_empty(), "the keyring forgot it");
     Verdict::Pass
 }
 
@@ -1390,6 +1516,7 @@ mod kernel {
         smoke_fscrypt_locked_after_removal => check_locked_after_removal,
         smoke_fscrypt_ioctl_numbers => check_ioctl_numbers,
         smoke_fscrypt_ioctl_keys => check_ioctl_keys,
+        smoke_fscrypt_ioctl_remove_key_files_busy => check_ioctl_files_busy,
         smoke_fscrypt_ioctl_policies => check_ioctl_policies,
         smoke_fscrypt_dummy_policy => check_dummy_policy,
     );

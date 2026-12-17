@@ -761,6 +761,13 @@ pub fn rename_dentry_same_dir(
     old_name: &str,
     new_name: &str,
 ) -> Option<Arc<Dentry>>; // in-place d_move; None when nothing was cached
+
+pub async fn evict_inode_dentries(targets: &[usize]) -> usize;
+// d_prune_aliases + shrink_dcache_parent for the inodes whose FileOps/DirOps
+// data addresses are `targets`: unhashes every cached dentry naming one and
+// every cached child of one, then awaits one RCU grace period (only when any
+// went) so retired bucket snapshots drop their references. fscrypt key
+// removal (`FscryptInode::lock_files`) uses it.
 ```
 
 - Resolution is **always scoped to `root`**. There is no path escape.
@@ -4297,8 +4304,9 @@ pub mod policy;  // Policy::{V1, V2}, Context (28 / 40 bytes on disk), FsParams,
                  // Policy::supported(&FsParams) (fscrypt_supported_policy)
 pub mod kdf;     // Hkdf (HKDF-SHA512 over the crypto API's hmac(sha512)),
                  // v1_derive (AES-128-ECB KDF), siphash24
-pub mod keyring; // Keyring (per superblock): add / begin_remove / finish_remove /
-                 // status / verify_added / clear; v2 user claims by fsuid
+pub mod keyring; // Keyring (per superblock): add / begin_remove / finish_remove(mk)
+                 // / status / verify_added / clear; v2 user claims by fsuid;
+                 // MasterKey::active_inodes() (mk_active_refs less presence)
 pub mod inode;   // InodeKey::setup(keyring, ctx, ino, kind, fs, uuid, dirhash)
                  //   -> Setup::{Unlocked(Arc<InodeKey>), Locked};
                  // crypt_block (async, per data unit), encrypt_name /
@@ -4309,7 +4317,10 @@ pub mod fname;   // encrypted_len, nokey_name / decode_nokey_name (base64url of
 // directory fds (default Unsupported, which falls back to ioctl_async).
 pub mod ioctl;   // FS_IOC_{SET,GET}_ENCRYPTION_POLICY(_EX), _PWSALT, _NONCE,
                  // {ADD,REMOVE}_ENCRYPTION_KEY(_ALL_USERS), _KEY_STATUS over
-                 // trait FscryptInode; ioctl(inode, cmd, arg, cx) -> Option<Result>
+                 // trait FscryptInode; ioctl(inode, cmd, arg, cx) -> Option<Result>;
+                 // FscryptInode::lock_files(&mk) -> FsFuture<()>
+                 // (try_to_lock_encrypted_files: sync, evict dentries, evict
+                 // unused inodes; busy ones are counted by mk's active refs)
 pub enum DummyPolicy { V1, V2 } // test_dummy_encryption
 ```
 
@@ -4318,10 +4329,15 @@ Ciphers are allocated from the crypto API by Linux name (`xts(aes)`,
 `adiantum(xchacha12,aes)`); a mode whose algorithm is not registered cannot be
 unlocked (`EOPNOTSUPP`). Errors without an `FsError` variant (`ENOTDIR`,
 `ENOTEMPTY` from SET_POLICY) are returned as a raw negative errno in the
-ioctl's `Ok` value. Key removal wipes the secret and every key derived from it
-held by the keyring; the filesystem's `lock_files` drops inode keys and their
-plaintext page cache. LINUX-GAP: no hardware-wrapped keys, no `key_id` from
-process keyrings, no legacy `fscrypt:` session-keyring keys.
+ioctl's `Ok` value. Every unlocked inode's `InodeKey` holds an active reference
+on its master key. Key removal wipes the secret; the filesystem's `lock_files`
+then writes back, drops the dentries pinning the key's inodes and evicts every
+one nothing else uses (its key and plaintext page cache go). Inodes still in
+use keep their keys: the removal reports `FSCRYPT_KEY_REMOVAL_STATUS_FLAG_FILES_BUSY`,
+the key stays `INCOMPLETELY_REMOVED` (no new inode unlocks with it, any user
+may retry, a re-add makes it present again) and leaves the keyring when the
+last such `InodeKey` drops. LINUX-GAP: no hardware-wrapped keys, no `key_id`
+from process keyrings, no legacy `fscrypt:` session-keyring keys.
 
 ext4 (`drivers/fs/ext2`) mounts `INCOMPAT_ENCRYPT`: `EXT4_ENCRYPT_FL` inodes
 with their context in xattr index 9 name `c`, per-block contents encryption
@@ -4332,7 +4348,7 @@ in the page cache's read and write paths, ciphertext directory entries
 no-key name works, and create / link / rename / open of a regular file are
 `ENOKEY`; linking or renaming an inode into a directory of another policy is
 `EXDEV`. LINUX-GAP: no casefolded encrypted directories, no inline-data
-encrypted inodes, no `FILES_BUSY` reporting after key removal. UBIFS
+encrypted inodes. UBIFS
 encryption is pending.
 
 ## 4. Invariants & safety properties

@@ -368,13 +368,15 @@ fn smoke_ext4_fscrypt_disk_format_and_remount() -> TestResult {
         return TestResult::Fail("hello.txt did not decrypt to the plaintext");
     }
     drop(file);
+    drop(enc);
 
-    // Removing the key locks the files it unlocked.
-    let mut arg = key_spec();
-    arg.resize(64, 0);
-    if ioctl(&*root, &cx, REMOVE_KEY, &arg).is_err() || key_status(&*root, &cx) != Some(1) {
+    // Removing the key locks the files it unlocked: none is in use.
+    if remove_key(&*root, &cx) != Ok(0) || key_status(&*root, &cx) != Some(1) {
         return TestResult::Fail("REMOVE_ENCRYPTION_KEY did not make the key ABSENT");
     }
+    let Some(enc) = dir(&volume, &root, "enc") else {
+        return TestResult::Fail("lookup /enc after the removal failed");
+    };
     if !matches!(
         poll_once(enc.lookup_async("hello.txt")),
         Some(Err(FsError::NotFound))
@@ -383,6 +385,95 @@ fn smoke_ext4_fscrypt_disk_format_and_remount() -> TestResult {
     }
     TestResult::Pass
 }
+
+/// `FS_IOC_REMOVE_ENCRYPTION_KEY`; the removal status flags.
+fn remove_key(dir: &dyn DirOps, cx: &Cx) -> Result<u32, FsError> {
+    let mut arg = key_spec();
+    arg.resize(64, 0);
+    ioctl(dir, cx, REMOVE_KEY, &arg)?;
+    Ok(u32::from_le_bytes(
+        cx.get(40, 4).try_into().unwrap_or([0xff; 4]),
+    ))
+}
+
+/// `FSCRYPT_KEY_REMOVAL_STATUS_FLAG_FILES_BUSY` on ext4 (fscrypt.rst
+/// "Removing keys"): an open file and a held directory keep the key
+/// "incompletely removed" and keep working, a new file cannot be created,
+/// and the removal finishes by itself when the last of them is dropped;
+/// a fresh lookup then finds the tree locked.
+fn smoke_ext4_fscrypt_remove_key_files_busy() -> TestResult {
+    const FILES_BUSY: u32 = 1;
+    let device = RamBlockDevice::from_image(512, image());
+    let volume = match mount(device) {
+        Ok(v) => v,
+        Err(e) => return TestResult::Fail(e),
+    };
+    let cx = Cx::new();
+    if let Err(e) = populate(&volume, &cx) {
+        return TestResult::Fail(e);
+    }
+    let root = volume.root();
+    let Some(enc) = dir(&volume, &root, "enc") else {
+        return TestResult::Fail("lookup /enc failed");
+    };
+    let Some(Ok(file)) = poll_once(enc.lookup_async("hello.txt")) else {
+        return TestResult::Fail("lookup of hello.txt failed");
+    };
+    // Dirty it, so locking has writeback to do first.
+    if poll_once(file.write(0, b"busy")).and_then(Result::ok) != Some(4) {
+        return TestResult::Fail("writing hello.txt failed");
+    }
+    if remove_key(&*root, &cx) != Ok(FILES_BUSY) {
+        return TestResult::Fail("removing a key in use did not report FILES_BUSY");
+    }
+    if key_status(&*root, &cx) != Some(3) {
+        return TestResult::Fail("a busy key's status is not INCOMPLETELY_REMOVED");
+    }
+    let mut buf = vec![0u8; 1024];
+    let mut expect = plaintext();
+    expect[..4].copy_from_slice(b"busy");
+    if poll_once(file.read(0, &mut buf)).and_then(Result::ok) != Some(1024) || buf != expect {
+        return TestResult::Fail("the open file lost its key");
+    }
+    if !matches!(poll_once(enc.create("new")), Some(Err(FsError::NoKey))) {
+        return TestResult::Fail("creating under an incompletely removed key was not ENOKEY");
+    }
+    // A retry is still busy.
+    if remove_key(&*root, &cx) != Ok(FILES_BUSY) {
+        return TestResult::Fail("a retry with the files open was not FILES_BUSY");
+    }
+    // The last user going finishes the removal.
+    drop(file);
+    drop(enc);
+    if key_status(&*root, &cx) != Some(1) {
+        return TestResult::Fail("the key was not removed when its last file went");
+    }
+    if remove_key(&*root, &cx) != Err(FsError::NoKey) {
+        return TestResult::Fail("removing the removed key was not ENOKEY");
+    }
+    let Some(enc) = dir(&volume, &root, "enc") else {
+        return TestResult::Fail("lookup /enc after the removal failed");
+    };
+    if !names(&enc).iter().any(|n| n == NOKEY_NAME) {
+        return TestResult::Fail("the directory is not locked after the removal");
+    }
+    // The written data reached the disk under the key: unlocked again it
+    // reads back.
+    if add_key(&*root, &cx).is_err() {
+        return TestResult::Fail("re-adding the key failed");
+    }
+    let Some(Ok(file)) = poll_once(enc.lookup_async("hello.txt")) else {
+        return TestResult::Fail("lookup of hello.txt with the key failed");
+    };
+    if poll_once(file.read(0, &mut buf)).and_then(Result::ok) != Some(1024) || buf != expect {
+        return TestResult::Fail("the busy file's write was lost");
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "filesystem/fscrypt",
+    smoke_ext4_fscrypt_remove_key_files_busy
+);
 kernel_test_in!(
     "filesystem/fscrypt",
     smoke_ext4_fscrypt_disk_format_and_remount

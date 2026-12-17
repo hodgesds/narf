@@ -125,10 +125,16 @@ pub trait FscryptInode: Sync {
     fn pwsalt(&self) -> FsFuture<'_, [u8; 16]> {
         Box::pin(async { Err(FsError::Unsupported) })
     }
-    /// Lock every inode unlocked with `mk` (`try_to_lock_encrypted_files`):
-    /// drop its key and the plaintext it cached. `true` if some inode is
-    /// still in use and kept its key.
-    fn lock_files<'a>(&'a self, mk: &'a Arc<MasterKey>) -> FsFuture<'a, bool>;
+    /// `try_to_lock_encrypted_files`: lock what can be locked of the inodes
+    /// unlocked with `mk` — write the filesystem back, drop the cached
+    /// dentries pinning those inodes ([`crate::evict_inode_dentries`]) and
+    /// evict every one nothing else holds, which drops its key (and its
+    /// [`super::InodeKey`]'s active reference on `mk`) with the plaintext
+    /// it cached. An inode still in use (open, a working directory,
+    /// mapped) keeps its key and works on; the caller counts those through
+    /// `mk`'s active references (`FILES_BUSY`). An error is a writeback
+    /// failure, reported after evicting what could be.
+    fn lock_files<'a>(&'a self, mk: &'a Arc<MasterKey>) -> FsFuture<'a, ()>;
 }
 
 /// `fscrypt_get_policy`: the policy of an encrypted inode.
@@ -318,15 +324,19 @@ async fn remove_key(
     }
     let flags = match inode.keyring().begin_remove(&spec, cx.fsuid(), all_users)? {
         RemoveStep::OtherUsers => keyring::removal::OTHER_USERS,
-        RemoveStep::Lock(mk) => match inode.lock_files(&mk).await {
-            Ok(busy) => inode.keyring().finish_remove(&mk, busy),
-            Err(e) => {
-                // Writeback failed: the key stays, incompletely removed,
-                // for a retry to finish.
-                inode.keyring().finish_remove(&mk, true);
-                return Err(e);
-            }
-        },
+        RemoveStep::Lock(mk) => {
+            // `inodes_remain`: try to lock them; a writeback error is
+            // returned after the key's state is settled, the key staying
+            // incompletely removed while some inode still uses it.
+            let locked = if mk.active_inodes() > 0 {
+                inode.lock_files(&mk).await
+            } else {
+                Ok(())
+            };
+            let flags = inode.keyring().finish_remove(&mk);
+            locked?;
+            flags
+        }
     };
     cx.write(arg + 40, &flags.to_ne_bytes())?;
     Ok(0)

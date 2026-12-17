@@ -77,6 +77,14 @@ pub struct InodeKey {
     pub dirhash_key: Option<SipKey>,
 }
 
+/// `fscrypt_put_encryption_info`: the inode drops its active reference
+/// on the master key, which may finish an incomplete removal.
+impl Drop for InodeKey {
+    fn drop(&mut self) {
+        self.master.release_active();
+    }
+}
+
 impl core::fmt::Debug for InodeKey {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         f.debug_struct("InodeKey")
@@ -195,6 +203,12 @@ impl InodeKey {
                 }
             }
         };
+        // `fscrypt_setup_encryption_info` links the inode into the key's
+        // `mk_decrypted_inodes` under `mk_sem`, refusing a key whose removal
+        // started meanwhile.
+        if !mk.acquire_active() {
+            return Ok(Setup::Locked);
+        }
         Ok(Setup::Unlocked(Arc::new(InodeKey {
             policy,
             nonce: ctx.nonce,

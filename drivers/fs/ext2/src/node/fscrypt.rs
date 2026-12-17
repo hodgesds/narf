@@ -158,10 +158,18 @@ impl<B: BlockDevice + 'static> Ext2Node<B> {
         self.contents_key().await
     }
 
+    /// Whether `mk` unlocked this inode.
+    pub(crate) fn fscrypt_uses(&self, mk: &Arc<MasterKey>) -> bool {
+        self.crypt
+            .lock()
+            .as_ref()
+            .is_some_and(|key| Arc::ptr_eq(&key.master, mk))
+    }
+
     /// Lock this inode if `mk` unlocked it (`evict` of a decrypted inode
-    /// after `FS_IOC_REMOVE_ENCRYPTION_KEY`): its dirty pages are written
-    /// with the key still held, then every cached plaintext page and the
-    /// key itself go.
+    /// after `FS_IOC_REMOVE_ENCRYPTION_KEY`, called only for an inode
+    /// nothing uses): its dirty pages are written with the key still
+    /// held, then every cached plaintext page and the key itself go.
     pub(crate) async fn fscrypt_lock(&self, mk: &Arc<MasterKey>) -> Result<(), FsError> {
         let held = self
             .crypt
@@ -271,6 +279,12 @@ impl<B: BlockDevice + 'static> Ext2Node<B> {
     ) -> Result<(Vec<u8>, Option<Vec<u8>>), FsError> {
         match self.require_key().await? {
             Some(key) => {
+                // `fscrypt_prepare_new_inode`: the new inode's key comes
+                // from the master key, gone from a busy directory whose key
+                // is incompletely removed (`-ENOKEY`).
+                if new_inode_encryptable && !key.master.present() {
+                    return Err(FsError::NoKey);
+                }
                 let len = key
                     .encrypted_name_len(name.len(), NAME_MAX)
                     .ok_or(FsError::NameTooLong)?;
@@ -437,7 +451,7 @@ impl<B: BlockDevice + 'static> FscryptInode for Ext2Node<B> {
         Box::pin(self.volume.encrypt_pw_salt())
     }
 
-    fn lock_files<'a>(&'a self, mk: &'a Arc<MasterKey>) -> FsFuture<'a, bool> {
+    fn lock_files<'a>(&'a self, mk: &'a Arc<MasterKey>) -> FsFuture<'a, ()> {
         Box::pin(self.volume.fscrypt_lock_files(mk))
     }
 }
