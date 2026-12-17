@@ -1069,11 +1069,9 @@ pub fn try_init_default() {
 /// still unregisters: a shut-down-or-gone TPM must not stay
 /// dispatchable.
 ///
-/// The sysfs node (`/sys/class/tpm/tpm0`) has no unregister API
-/// in-tree, so it stays registered past teardown; its attribute
-/// closures hold their own transport `Arc`, and nothing reads
-/// sysfs after the shutdown hooks run. Removing it needs a
-/// filesystem-side class-device unregister first.
+/// The sysfs node (`/sys/class/tpm/tpm0`) and the securityfs
+/// event-log node go with the rest, through
+/// `sysfs_bridge::unregister_sysfs_tpm0`.
 fn tpm_shutdown_hook() {
     let Some(dev) = TPM.lock().take() else {
         return;
@@ -1093,6 +1091,7 @@ fn tpm_shutdown_hook() {
     let _ = narf_tpm::registry::unregister(&dev_dyn);
     narf_drivers_tpm::devfs_bridge::unregister_transport();
     narf_drivers_tpm::devfs_bridge::unregister_dev_nodes();
+    narf_drivers_tpm::sysfs_bridge::unregister_sysfs_tpm0();
 }
 
 // ── Userspace publication (#940) ─────────────────────────────────────

@@ -415,6 +415,10 @@ callback. `populate_all()` snapshots callbacks and invokes them without its
 lock. Providers support explicit refresh after probes and use the existing
 kobject/class registration API. Every sysfs mount shares that live graph;
 mounting a new view never repopulates it or emits device ADD events.
+`sysfs::class_device_unregister(class, name)` removes a class device's
+`/sys/class/<class>/<name>` entry (directory or link placement) at driver
+teardown, returning whether an entry was removed; a second call is a
+no-op, and readers holding the kobject keep it alive.
 For network interfaces registered or updated after boot population,
 `sysfs::sync_net_iface(name, emit)` publishes or reparents `/sys/class/net/<name>`,
 its canonical `/sys/devices/.../net/<name>` kobject, and any wireless
