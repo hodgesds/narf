@@ -1,0 +1,109 @@
+name: kexec-guest
+
+# #4008 slice 6 execution route: boot a Linux guest under QEMU, have
+# the guest `kexec -l`/`-e` into a freshly emitted NARF bzImage
+# (#4056), and require the NARF banner after the guest exec marker
+# (packaging/test-kexec-guest.sh owns the verdict). This is the CI
+# execution the harness was waiting on; local QEMU stays on HOLD, so
+# this workflow is where the first real guest-kexec verdict comes
+# from. Path-scoped on PRs (full guest boot), manual, and weekly so
+# main keeps a current verdict. A green run is banner-level evidence
+# (shim + boot_params + _start handoff + AP bringup at --cpus 4),
+# not a userspace-reached claim.
+
+on:
+  workflow_dispatch: {}
+  schedule:
+    - cron: "17 5 * * 1"
+  pull_request:
+    paths:
+      - ".github/workflows/kexec-guest.yml"
+      - "packaging/test-kexec-guest.sh"
+      - "boot/**"
+      - "build/cargo-narf/src/dev/bzimage_image.rs"
+      - "configs/kexec-demo.toml"
+      - "frame/src/x86_64/smp.rs"
+      - "arch/src/x86_64/smp.rs"
+
+concurrency:
+  group: kexec-guest-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+permissions:
+  contents: read
+
+jobs:
+  guest-kexec:
+    name: Linux guest kexec into NARF bzImage
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v5
+
+      - name: Set up Rust + shared compiler cache
+        uses: ./.github/actions/setup-rust-cache
+        with:
+          components: rust-src llvm-tools-preview
+
+      - name: Install guest prerequisites
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            qemu-system-x86 \
+            cpio \
+            busybox-static \
+            kexec-tools \
+            linux-image-generic
+          # The guest kernel is the runner distro's bzImage
+          # (CONFIG_KEXEC=y, serial console). /boot/vmlinuz-* is
+          # root-only on Ubuntu; copy it out readable.
+          sudo cp "$(ls -t /boot/vmlinuz-*-generic | head -1)" /tmp/linux-bzImage
+          sudo chmod 644 /tmp/linux-bzImage
+          grep -E '^CONFIG_KEXEC=' "/boot/config-$(uname -r)" || true
+          ls -l /tmp/linux-bzImage /bin/busybox /usr/sbin/kexec
+
+      - name: Stage dynamic kexec loader+libs for the guest initramfs
+        run: |
+          # Distro kexec-tools has no static build; mirror its
+          # PT_INTERP loader and shared libs at absolute paths.
+          mkdir -p /tmp/guest-libs
+          for lib in $(ldd /usr/sbin/kexec | awk '/=>/ {print $3} /ld-linux/ {print $1}'); do
+            cp -L --parents "$lib" /tmp/guest-libs
+          done
+          find /tmp/guest-libs -type f | sort
+
+      - name: Harness self-test (synthetic inputs, boots nothing)
+        run: packaging/test-kexec-guest.sh --self-test
+
+      - name: Emit NARF bzImage (kexec-demo static preset)
+        run: |
+          cargo narf build bzimage --arch=x86_64 --debug \
+            --config kexec-demo \
+            --append "console=ttyS0" \
+            --output /tmp/narf-bzImage
+          cargo narf build bzimage --verify /tmp/narf-bzImage
+          ls -l /tmp/narf-bzImage
+
+      - name: Guest kexec into NARF (4 vCPUs, AP bringup exercised)
+        run: |
+          packaging/test-kexec-guest.sh \
+            --bzimage /tmp/narf-bzImage \
+            --linux-kernel /tmp/linux-bzImage \
+            --kexec /usr/sbin/kexec \
+            --busybox /bin/busybox \
+            --guest-libs /tmp/guest-libs \
+            --append "console=ttyS0" \
+            --cpus 4 --memory 2048 --timeout 600 \
+            --log /tmp/kexec-serial.log
+
+      - name: Serial log tail
+        if: always()
+        run: tail -n 200 /tmp/kexec-serial.log || true
+
+      - name: Upload serial log
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: kexec-guest-serial-log
+          path: /tmp/kexec-serial.log
+          if-no-files-found: ignore

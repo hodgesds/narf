@@ -33,8 +33,9 @@
 #
 # Guest prerequisites (see docs/KEXEC_GUEST_TEST.md):
 #   - a Linux x86_64 bzImage with CONFIG_KEXEC=y (and serial console)
-#   - static busybox and static kexec (kexec-tools) binaries for the
-#     guest initramfs; dynamic binaries will not run there
+#   - static busybox for the guest initramfs, and a kexec binary:
+#     static, or dynamic plus --guest-libs staging its loader+libs
+#     (distro kexec-tools ships no static build)
 #   - qemu-system-x86_64 and gzip on the host (cpio optional;
 #     a python3 newc fallback covers its absence)
 
@@ -70,6 +71,10 @@ Options:
                        (default: kexec from PATH; must be static)
   --busybox PATH       static busybox for the guest initramfs
                        (default: busybox from PATH; must be static)
+  --guest-libs DIR     tree of loader/shared libs for a dynamic
+                       --kexec, mirrored at absolute paths into the
+                       guest initramfs (e.g. lib64/ld-linux-*.so.*,
+                       usr/lib/.../liblzma.so.*)
   --append STRING      cmdline transport for NARF
                        (default: "console=ttyS0 init=/usr/lib/systemd/systemd")
   --expect REGEX       serial evidence required AFTER the exec marker
@@ -144,12 +149,18 @@ check_bzimage_header() {
     fi
 }
 
-# build_guest_initramfs OUT BUSYBOX KEXEC BZIMAGE NARF_INITRD APPEND STAGE
+# build_guest_initramfs OUT BUSYBOX KEXEC BZIMAGE NARF_INITRD APPEND STAGE [GUEST_LIBS]
 build_guest_initramfs() {
     local out=$1 busybox=$2 kexec_bin=$3 bzimage=$4 narf_initrd=$5 append=$6 stage=$7
+    local guest_libs=${8:-}
     mkdir -p "$stage/bin" "$stage/proc" "$stage/sys" "$stage/dev"
     cp "$busybox" "$stage/bin/busybox"
     cp "$kexec_bin" "$stage/bin/kexec"
+    if [[ -n $guest_libs ]]; then
+        # Mirror loader+libs at their absolute guest paths so a
+        # dynamic kexec's PT_INTERP resolves inside the initramfs.
+        cp -a "$guest_libs"/. "$stage"/
+    fi
     cp "$bzimage" "$stage/narf-bzimage"
     if [[ -n $narf_initrd ]]; then
         cp "$narf_initrd" "$stage/narf-initrd"
@@ -235,7 +246,7 @@ warn_if_dynamic() {
     local name=$1 path=$2
     if command -v file >/dev/null 2>&1; then
         if file "$path" | grep -q 'dynamically linked'; then
-            echo "test-kexec-guest: WARNING: $name ($path) is dynamically linked; the guest initramfs has no loader, so it will not run there. Pass a static build." >&2
+            echo "test-kexec-guest: WARNING: $name ($path) is dynamically linked; it needs --guest-libs staging its loader+libs, or a static build." >&2
         fi
     fi
 }
@@ -302,9 +313,11 @@ self_test() {
         printf 'dummy' >"$tmp/busybox"
         printf 'dummy' >"$tmp/kexec"
         printf 'dummy' >"$tmp/initrd"
+        mkdir -p "$tmp/guest-libs/lib64"
+        printf 'dummy' >"$tmp/guest-libs/lib64/ld-linux-x86-64.so.2"
         build_guest_initramfs "$tmp/guest.cpio.gz" "$tmp/busybox" "$tmp/kexec" \
             "$tmp/fake-bzimage" "$tmp/initrd" 'console=ttyS0 init=/sbin/init' \
-            "$tmp/stage"
+            "$tmp/stage" "$tmp/guest-libs"
         local listing
         if command -v cpio >/dev/null 2>&1; then
             listing=$(gzip -dc "$tmp/guest.cpio.gz" | cpio -t --quiet)
@@ -314,7 +327,7 @@ self_test() {
             listing=$(gzip -dc "$tmp/guest.cpio.gz" | tr '\0' '\n')
         fi
         local entry
-        for entry in init bin/busybox bin/kexec narf-bzimage narf-initrd append.txt; do
+        for entry in init bin/busybox bin/kexec narf-bzimage narf-initrd append.txt lib64/ld-linux-x86-64.so.2; do
             if grep -qF -- "$entry" <<<"$listing"; then
                 echo "self-test ok: initramfs contains $entry"
             else
@@ -343,7 +356,7 @@ self_test() {
 }
 
 main() {
-    local bzimage='' linux_kernel='' narf_initrd='' kexec_bin='' busybox=''
+    local bzimage='' linux_kernel='' narf_initrd='' kexec_bin='' busybox='' guest_libs=''
     local append='console=ttyS0 init=/usr/lib/systemd/systemd'
     local expect=$DEFAULT_EXPECT timeout_s=180 memory=2048 cpus=2
     local log='' keep_workdir=0 classify=''
@@ -355,6 +368,7 @@ main() {
             --narf-initrd) narf_initrd=$2; shift 2 ;;
             --kexec) kexec_bin=$2; shift 2 ;;
             --busybox) busybox=$2; shift 2 ;;
+            --guest-libs) guest_libs=$2; shift 2 ;;
             --append) append=$2; shift 2 ;;
             --expect) expect=$2; shift 2 ;;
             --timeout) timeout_s=$2; shift 2 ;;
@@ -382,6 +396,8 @@ main() {
     [[ -f $linux_kernel ]] || die_usage "Linux kernel not found: $linux_kernel"
     [[ -z $narf_initrd || -f $narf_initrd ]] ||
         die_usage "NARF initrd not found: $narf_initrd"
+    [[ -z $guest_libs || -d $guest_libs ]] ||
+        die_usage "guest libs dir not found: $guest_libs"
     check_bzimage_header "$bzimage"
     check_bzimage_header "$linux_kernel"
 
@@ -412,7 +428,7 @@ main() {
     : >"$log"
 
     build_guest_initramfs "$workdir/guest.cpio.gz" "$busybox" "$kexec_bin" \
-        "$bzimage" "$narf_initrd" "$append" "$workdir/stage"
+        "$bzimage" "$narf_initrd" "$append" "$workdir/stage" "$guest_libs"
 
     local accel_args=(-cpu qemu64)
     if [[ -w /dev/kvm ]]; then

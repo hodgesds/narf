@@ -128,6 +128,38 @@ pub unsafe fn x2apic_sipi(apic_id: u32, vector: u8) {
     }
 }
 
+/// Pick the running CPU's APIC id from CPUID values: leaf 0xB EDX is
+/// the full x2APIC id when the leaf exists; otherwise leaf 1 EBX[31:24]
+/// is the initial (xAPIC-width) id. Pure so the selection is host-testable.
+pub fn apic_id_from_cpuid(max_leaf: u32, leaf1_ebx: u32, leaf_b_edx: u32) -> u32 {
+    if max_leaf >= 0xB {
+        leaf_b_edx
+    } else {
+        leaf1_ebx >> 24
+    }
+}
+
+/// The APIC id of the CPU executing this call.
+///
+/// Firmware boot makes this the MADT's first CPU by construction.
+/// Kexec does not: purgatory runs on whichever CPU Linux shut down
+/// last, so the boot CPU of the new kernel need not be MADT CPU 0
+/// (#4008 slice 3). AP bringup must exclude *this* id, never an
+/// assumed one — INIT-SIPI to the running BSP resets the boot.
+pub fn current_apic_id() -> u32 {
+    // SAFETY: CPUID is legal at CPL=0 for any leaf.
+    let (max_leaf, _, _, _) = unsafe { crate::x86_64::cpuid::cpuid(0, 0) };
+    // SAFETY: as above; leaf 1 exists on every x86_64 CPU.
+    let (_, leaf1_ebx, _, _) = unsafe { crate::x86_64::cpuid::cpuid(1, 0) };
+    let leaf_b_edx = if max_leaf >= 0xB {
+        // SAFETY: as above; leaf 0xB is within the reported maximum.
+        unsafe { crate::x86_64::cpuid::cpuid(0xB, 0) }.3
+    } else {
+        0
+    };
+    apic_id_from_cpuid(max_leaf, leaf1_ebx, leaf_b_edx)
+}
+
 /// Extract the list of AP APIC ids from an ACPI MADT snapshot.
 /// The BSP's APIC id is excluded.
 pub fn aps_from_madt(t: &acpi::Tables, bsp_apic_id: u32) -> Vec<u32> {
