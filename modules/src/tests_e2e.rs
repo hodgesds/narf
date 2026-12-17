@@ -4100,6 +4100,15 @@ kernel_test_in!("modules/e2e/wired", e2e_module_carrier_ownership);
 /// Load the staged LED trigger module `stem` and return it, or the
 /// reason it could not be loaded.
 fn load_ledtrig_fixture(stem: &str) -> Result<alloc::sync::Arc<crate::Module>, TestResult> {
+    load_led_fixture_seeded(stem, || {})
+}
+
+/// Load the staged LED module `stem` after a fresh LED state that
+/// `seed` fills (a firmware LED table, controllers) before init runs.
+fn load_led_fixture_seeded(
+    stem: &str,
+    seed: impl FnOnce(),
+) -> Result<alloc::sync::Arc<crate::Module>, TestResult> {
     let Some(initramfs) = narf_initramfs::staged() else {
         return Err(TestResult::Skip("kernel booted without a test initramfs"));
     };
@@ -4111,6 +4120,7 @@ fn load_ledtrig_fixture(stem: &str) -> Result<alloc::sync::Arc<crate::Module>, T
     };
     fresh_state(0);
     narf_drivers_leds::__reset_all_for_test();
+    seed();
     let abi = crate::symbols::compute_abi_hash();
     crate::symbols::set_kernel_abi(abi);
     let Some(image) = stamp_fixture_abi(staged, abi) else {
@@ -4290,3 +4300,226 @@ fn e2e_ledtrig_narf_module() -> TestResult {
     TestResult::Pass
 }
 kernel_test_in!("modules/e2e/leds", e2e_ledtrig_narf_module);
+
+/// A firmware LED table entry for the `leds-gpio` / `leds-pwm` e2e
+/// tests.
+fn fw_led(
+    node: &str,
+    name: &str,
+    trigger: &str,
+    state: narf_drivers_leds::fw_leds::FwDefaultState,
+    source: narf_drivers_leds::fw_leds::FwLedSource,
+) -> narf_drivers_leds::fw_leds::FwLed {
+    narf_drivers_leds::fw_leds::FwLed {
+        node: String::from(node),
+        name: String::from(name),
+        default_trigger: String::from(trigger),
+        default_state: state,
+        source,
+    }
+}
+
+/// `leds-gpio.ko`: registers one LED per claimable firmware GPIO LED,
+/// sets each line to its default state with the right polarity, drives
+/// the line from the LED class, skips an LED whose controller is
+/// missing, and on unload turns the LEDs off and frees the lines.
+fn e2e_leds_gpio_module() -> TestResult {
+    use narf_drivers_leds::fw_leds::testing::{gpio_level, register_fake_gpio};
+    use narf_drivers_leds::fw_leds::{owner_of, FwDefaultState, FwLedSource, KIND_GPIO};
+    const CTRL: &str = "/e2e/gpio@0";
+    let gpio = |pin: u16, active_low: bool| FwLedSource::Gpio {
+        controller: String::from(CTRL),
+        pin,
+        active_low,
+    };
+    let module = match load_led_fixture_seeded("leds_gpio", || {
+        register_fake_gpio(CTRL, 16);
+        use narf_drivers_leds::fw_leds::add;
+        add(fw_led(
+            "/leds/a",
+            "e2e:gpio-on",
+            "",
+            FwDefaultState::On,
+            gpio(3, false),
+        ));
+        add(fw_led(
+            "/leds/b",
+            "e2e:gpio-low",
+            "",
+            FwDefaultState::Off,
+            gpio(4, true),
+        ));
+        add(fw_led(
+            "/leds/c",
+            "e2e:gpio-trig",
+            "default-on",
+            FwDefaultState::Keep,
+            gpio(5, false),
+        ));
+        add(fw_led(
+            "/leds/d",
+            "e2e:gpio-missing",
+            "",
+            FwDefaultState::On,
+            FwLedSource::Gpio {
+                controller: String::from("/e2e/absent"),
+                pin: 0,
+                active_low: false,
+            },
+        ));
+    }) {
+        Ok(m) => m,
+        Err(r) => return r,
+    };
+    let pin = |p: u16| gpio_level(CTRL, p) == Some(true);
+    let on = narf_drivers_leds::lookup_led_by_name("e2e:gpio-on");
+    let low = narf_drivers_leds::lookup_led_by_name("e2e:gpio-low");
+    let trig = narf_drivers_leds::lookup_led_by_name("e2e:gpio-trig");
+    let registered = on.is_some()
+        && low.is_some()
+        && trig.is_some()
+        && narf_drivers_leds::lookup_led_by_name("e2e:gpio-missing").is_none();
+    let defaults = registered
+        && on.as_ref().is_some_and(|l| l.max_brightness() == 1 && l.brightness() == 1)
+        && pin(3)
+        // Active-low and off: the line idles high.
+        && pin(4);
+    let trigger = trig
+        .as_ref()
+        .is_some_and(|l| l.current_trigger() == narf_drivers_leds::triggers::Trigger::DefaultOn);
+    let claimed = (0..3).all(|i| owner_of(KIND_GPIO, i).is_some_and(|o| o != 0))
+        && owner_of(KIND_GPIO, 3) == Some(0);
+    // The class drives the line: lighting the active-low LED pulls it low.
+    if let Some(l) = low.as_ref() {
+        l.set_brightness(1);
+    }
+    let driven = !pin(4);
+    drop((on, low, trig));
+    drop(module);
+    let unloaded = sys_delete_module("leds-gpio").is_ok();
+    let gone = narf_drivers_leds::lookup_led_by_name("e2e:gpio-on").is_none();
+    let off = !pin(3);
+    let released = (0..4).all(|i| owner_of(KIND_GPIO, i) == Some(0));
+    narf_drivers_leds::__reset_all_for_test();
+    if !registered {
+        return TestResult::Fail("leds-gpio registered the wrong LEDs");
+    }
+    if !defaults {
+        return TestResult::Fail("leds-gpio default state or polarity is wrong");
+    }
+    if !trigger {
+        return TestResult::Fail("leds-gpio did not pass the default trigger");
+    }
+    if !claimed {
+        return TestResult::Fail("leds-gpio claims are wrong");
+    }
+    if !driven {
+        return TestResult::Fail("leds-gpio did not drive the line from the class");
+    }
+    if !unloaded {
+        return TestResult::Fail("leds-gpio did not unload");
+    }
+    if !gone {
+        return TestResult::Fail("leds-gpio unload left its LEDs registered");
+    }
+    if !off {
+        return TestResult::Fail("leds-gpio unload left a line lit");
+    }
+    if !released {
+        return TestResult::Fail("leds-gpio unload left a claim");
+    }
+    TestResult::Pass
+}
+kernel_test_in!("modules/e2e/leds", e2e_leds_gpio_module);
+
+/// `leds-pwm.ko`: registers each firmware PWM LED with its scale, sets
+/// the default state, maps brightness to duty (inverted when
+/// active-low), and on unload turns the LEDs off and frees the channels.
+fn e2e_leds_pwm_module() -> TestResult {
+    use narf_drivers_leds::fw_leds::testing::{register_fake_pwm, unregister_pwm, FakePwm};
+    use narf_drivers_leds::fw_leds::{owner_of, FwDefaultState, FwLedSource, KIND_PWM};
+    const PHANDLE: u32 = 0xe2e0;
+    let pwm: alloc::sync::Arc<FakePwm> = register_fake_pwm(PHANDLE, 2);
+    let src = |channel: u32, period_ns: u64, active_low: bool, max: u32| FwLedSource::Pwm {
+        phandle: PHANDLE,
+        channel,
+        period_ns,
+        inverted: false,
+        active_low,
+        max_brightness: max,
+    };
+    let module = match load_led_fixture_seeded("leds_pwm", || {
+        use narf_drivers_leds::fw_leds::add;
+        add(fw_led(
+            "/pwmleds/kbd",
+            "e2e:pwm-kbd",
+            "",
+            FwDefaultState::On,
+            src(0, 1_000_000, false, 100),
+        ));
+        add(fw_led(
+            "/pwmleds/st",
+            "e2e:pwm-st",
+            "",
+            FwDefaultState::Off,
+            src(1, 50_000, true, 255),
+        ));
+    }) {
+        Ok(m) => m,
+        Err(r) => {
+            unregister_pwm(PHANDLE);
+            return r;
+        }
+    };
+    let duty = |ch: u32| pwm.channel(ch).map(|(cfg, en)| (cfg.duty_cycle_ns, en));
+    let kbd = narf_drivers_leds::lookup_led_by_name("e2e:pwm-kbd");
+    let st = narf_drivers_leds::lookup_led_by_name("e2e:pwm-st");
+    let registered = kbd
+        .as_ref()
+        .is_some_and(|l| l.max_brightness() == 100 && l.brightness() == 100)
+        && st.as_ref().is_some_and(|l| l.max_brightness() == 255);
+    // On: full period; off and active-low: full period too.
+    let defaults = duty(0) == Some((1_000_000, true)) && duty(1) == Some((50_000, true));
+    if let Some(l) = kbd.as_ref() {
+        l.set_brightness(25);
+    }
+    if let Some(l) = st.as_ref() {
+        l.set_brightness(255);
+    }
+    let scaled = duty(0) == Some((250_000, true)) && duty(1) == Some((0, true));
+    let claimed = (0..2).all(|i| owner_of(KIND_PWM, i).is_some_and(|o| o != 0));
+    drop((kbd, st));
+    drop(module);
+    let unloaded = sys_delete_module("leds-pwm").is_ok();
+    let gone = narf_drivers_leds::lookup_led_by_name("e2e:pwm-kbd").is_none();
+    let off = duty(0).is_some_and(|(d, _)| d == 0);
+    let released = (0..2).all(|i| owner_of(KIND_PWM, i) == Some(0));
+    unregister_pwm(PHANDLE);
+    narf_drivers_leds::__reset_all_for_test();
+    if !registered {
+        return TestResult::Fail("leds-pwm registered the wrong LEDs");
+    }
+    if !defaults {
+        return TestResult::Fail("leds-pwm default state duty is wrong");
+    }
+    if !scaled {
+        return TestResult::Fail("leds-pwm duty does not follow led_pwm_set");
+    }
+    if !claimed {
+        return TestResult::Fail("leds-pwm did not claim its channels");
+    }
+    if !unloaded {
+        return TestResult::Fail("leds-pwm did not unload");
+    }
+    if !gone {
+        return TestResult::Fail("leds-pwm unload left its LEDs registered");
+    }
+    if !off {
+        return TestResult::Fail("leds-pwm unload left a channel lit");
+    }
+    if !released {
+        return TestResult::Fail("leds-pwm unload left a claim");
+    }
+    TestResult::Pass
+}
+kernel_test_in!("modules/e2e/leds", e2e_leds_pwm_module);

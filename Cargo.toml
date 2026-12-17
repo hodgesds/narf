@@ -194,6 +194,8 @@ members = [
     "drivers/leds/pattern",
     "drivers/leds/transient",
     "drivers/leds/narf_patterns",
+    "drivers/leds/gpio_leds",
+    "drivers/leds/pwm_leds",
     "drivers/nfc",
     "drivers/spi",
     "drivers/wwan",

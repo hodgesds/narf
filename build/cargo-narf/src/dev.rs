@@ -5426,6 +5426,8 @@ const COMPRESSED_DRIVER_MODULE_FIXTURES: &[(&str, &str, &str)] = &[
         "ledtrig_narf",
         "ledtrig-narf",
     ),
+    ("narf-drivers-leds-gpio", "leds_gpio", "leds-gpio"),
+    ("narf-drivers-leds-pwm", "leds_pwm", "leds-pwm"),
 ];
 
 /// Every dual-build driver package whose `.ko` the kernel-test image stages
@@ -5477,6 +5479,8 @@ const DRIVER_MODULE_FIXTURE_TESTS: &[(&str, &[&str])] = &[
     ("narf-drivers-leds-pattern", &["modules/e2e/leds"]),
     ("narf-drivers-leds-transient", &["modules/e2e/leds"]),
     ("narf-drivers-leds-narf-patterns", &["modules/e2e/leds"]),
+    ("narf-drivers-leds-gpio", &["modules/e2e/leds"]),
+    ("narf-drivers-leds-pwm", &["modules/e2e/leds"]),
 ];
 
 /// The kernel-test subtree every driver `.ko` fixture smoke lives under.
@@ -6223,14 +6227,15 @@ mod narf_versions_tests {
         // Golden value recomputed for this tree: main's table
         // (incl. the LED trigger-attribute, uvcvideo, fs/input/
         // snd, usb4, usb-netif, GPU, VMD child-bus, ACPI
-        // fixed-event, fs-geometry and LED multicolor exports) plus
-        // this PR's DT/clock/PWM/serial leaf-framework exports. The
-        // hash folds the whole `kernel_abi!` table, so any export
-        // add/remove/signature change moves it — update this in
-        // the same PR as the KABI change.
+        // fixed-event, fs-geometry, LED multicolor and DT/clock/
+        // PWM/serial leaf-framework exports) plus this PR's
+        // narf_led_fw_* firmware-LED exports. The hash folds the
+        // whole `kernel_abi!` table, so any export add/remove/
+        // signature change moves it — update this in the same PR as
+        // the KABI change.
         assert_eq!(
             kernel_abi_hash_from_source(&workspace_root()).unwrap(),
-            0x1022_e1c0
+            0xab5d_11a3
         );
     }
 

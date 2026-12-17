@@ -1799,8 +1799,10 @@ name = "narf-drivers-leds"
 version = "7.0.0"
 dependencies = [
  "async-trait",
+ "narf-bus",
  "narf-drivers-gpio",
  "narf-filesystem",
+ "narf-firmware-fdt",
  "narf-init",
  "narf-kernel-test",
  "narf-lib",
@@ -1818,6 +1820,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "narf-drivers-leds-gpio"
+version = "7.0.0"
+dependencies = [
+ "narf-driver-macros",
+ "narf-kernel-test",
+]
+
+[[package]]
 name = "narf-drivers-leds-narf-patterns"
 version = "7.0.0"
 dependencies = [
@@ -1827,6 +1837,14 @@ dependencies = [
 
 [[package]]
 name = "narf-drivers-leds-pattern"
+version = "7.0.0"
+dependencies = [
+ "narf-driver-macros",
+ "narf-kernel-test",
+]
+
+[[package]]
+name = "narf-drivers-leds-pwm"
 version = "7.0.0"
 dependencies = [
  "narf-driver-macros",
@@ -4397,8 +4415,10 @@ dependencies = [
  "narf-drivers-fingerprint",
  "narf-drivers-gpu",
  "narf-drivers-hwmon",
+ "narf-drivers-leds-gpio",
  "narf-drivers-leds-narf-patterns",
  "narf-drivers-leds-pattern",
+ "narf-drivers-leds-pwm",
  "narf-drivers-leds-transient",
  "narf-drivers-net",
  "narf-drivers-nvme",

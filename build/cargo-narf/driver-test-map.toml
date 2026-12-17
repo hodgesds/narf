@@ -193,3 +193,12 @@ tags = ["drivers/leds/transient"]
 [[leaf]]
 path = "drivers/leds/narf_patterns"
 tags = ["drivers/leds/narf_patterns"]
+
+# Loadable LED drivers over the kernel's firmware LED table.
+[[leaf]]
+path = "drivers/leds/gpio_leds"
+tags = ["drivers/leds/leds-gpio"]
+
+[[leaf]]
+path = "drivers/leds/pwm_leds"
+tags = ["drivers/leds/leds-pwm"]
