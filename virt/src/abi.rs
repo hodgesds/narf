@@ -206,8 +206,8 @@ pub const KVM_CPUID_FLAG_SIGNIFICANT_INDEX: u32 = 1 << 0;
 pub const KVM_CPUID_FLAG_STATEFUL_FUNC: u32 = 1 << 1;
 pub const KVM_CPUID_FLAG_STATE_READ_NEXT: u32 = 1 << 2;
 
-// MP states (linux/kvm.h). Only RUNNABLE/HALTED are modelled in
-// this slice; the rest are named so validation can reject them
+// MP states (linux/kvm.h). RUNNABLE/HALTED/STOPPED are
+// modelled; the rest are named so validation can reject them
 // by value rather than by accident.
 pub const KVM_MP_STATE_RUNNABLE: u32 = 0;
 pub const KVM_MP_STATE_UNINITIALIZED: u32 = 1;

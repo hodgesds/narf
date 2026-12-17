@@ -237,6 +237,15 @@ pub struct VmClock {
     pub host_tsc_valid: bool,
     pub version: u32,
     pub tsc_stable: bool,
+    /// A vCPU was stopped (`KVM_MP_STATE_STOPPED`, suspend)
+    /// and resumed since the last `KVM_SET_CLOCK`. While set,
+    /// pvclock pages carry `PVCLOCK_GUEST_STOPPED` so the
+    /// guest knows wall/system time may have jumped and
+    /// re-syncs instead of trusting the pre-stop epoch. The
+    /// VMM re-anchors with `KVM_SET_CLOCK` on resume (QEMU
+    /// does), which clears it — a fresh epoch needs no
+    /// stopped warning.
+    pub guest_stopped: bool,
 }
 
 impl VmClock {
@@ -260,9 +269,22 @@ impl VmClock {
         // a stale claim behind; the caller re-marks validity
         // when the flag was present.
         self.host_tsc_valid = false;
+        // A SET is a fresh epoch (the resume re-anchor):
+        // the stopped warning has done its job.
+        self.guest_stopped = false;
         // Bump by 2: version stays even in the stored image;
         // the odd intermediate is produced during page writes.
         self.version = self.version.wrapping_add(2);
+    }
+
+    /// Mark that a vCPU resumed from `KVM_MP_STATE_STOPPED`:
+    /// subsequent pvclock production carries
+    /// `PVCLOCK_GUEST_STOPPED` until the next SET_CLOCK.
+    pub fn mark_guest_stopped(&mut self) {
+        self.guest_stopped = true;
+        // Move the version so a guest bracketing the resume
+        // update cannot accept a torn pre/post-stop page.
+        self.bump_version();
     }
 
     /// Record the realtime anchor of the last SET
@@ -355,11 +377,15 @@ impl VmClock {
             system_time: self.clock_at(host_tsc, scaling),
             tsc_to_system_mul: scaling.tsc_to_system_mul,
             tsc_shift: scaling.tsc_shift,
-            flags: if self.tsc_stable {
+            flags: (if self.tsc_stable {
                 PVCLOCK_TSC_STABLE_BIT
             } else {
                 0
-            },
+            }) | (if self.guest_stopped {
+                PVCLOCK_GUEST_STOPPED
+            } else {
+                0
+            }),
             pad: [0; 2],
         }
     }
@@ -584,6 +610,26 @@ mod tests {
         clock.set_clock_at(0, 0, Some(20_000_000));
         assert_eq!(clock.realtime_at_ns(21_000_000), None);
         assert_eq!(clock.host_tsc_at_ns(21_000_000, 3_000_000), None);
+    }
+
+    #[test]
+    fn guest_stopped_flag_rides_pvclock_until_set_clock() {
+        let scaling = TscScaling::from_tsc_khz(3_000_000).unwrap();
+        let mut clock = VmClock::default();
+        clock.set_clock(1_000_000, 3_000_000);
+        clock.tsc_stable = true;
+        let img = clock.page_image(3_000_000, 3_000_000, scaling);
+        assert_eq!(img.flags, PVCLOCK_TSC_STABLE_BIT);
+        // Resume from STOPPED: both bits, version moved.
+        let v = clock.version;
+        clock.mark_guest_stopped();
+        assert_eq!(clock.version, v.wrapping_add(2));
+        let img = clock.page_image(3_000_000, 3_000_000, scaling);
+        assert_eq!(img.flags, PVCLOCK_TSC_STABLE_BIT | PVCLOCK_GUEST_STOPPED);
+        // SET_CLOCK is a fresh epoch: warning clears.
+        clock.set_clock(2_000_000, 6_000_000);
+        let img = clock.page_image(6_000_000, 6_000_000, scaling);
+        assert_eq!(img.flags & PVCLOCK_GUEST_STOPPED, 0);
     }
 
     #[test]

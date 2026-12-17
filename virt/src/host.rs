@@ -497,7 +497,10 @@ impl Vm {
         // Split borrow: KVM_RUN hands the backend the VM's
         // memslot registry alongside the vCPU.
         let Vm {
-            memslots, vcpus, ..
+            memslots,
+            vcpus,
+            clock,
+            ..
         } = self;
         let vcpu = vcpus
             .iter_mut()
@@ -667,6 +670,7 @@ impl Vm {
                 }
                 let state = match vcpu.thread_state {
                     crate::vcpu::VcpuThreadState::BlockedHlt => KVM_MP_STATE_HALTED,
+                    crate::vcpu::VcpuThreadState::Stopped => KVM_MP_STATE_STOPPED,
                     _ => KVM_MP_STATE_RUNNABLE,
                 };
                 put_u32(buf, 0, state);
@@ -679,7 +683,18 @@ impl Vm {
                 }
                 match get_u32(buf, 0) {
                     KVM_MP_STATE_RUNNABLE => {
-                        if vcpu.thread_state == crate::vcpu::VcpuThreadState::BlockedHlt {
+                        if vcpu.thread_state == crate::vcpu::VcpuThreadState::Stopped {
+                            // Resume from suspend: pvclock
+                            // production must warn the guest
+                            // (PVCLOCK_GUEST_STOPPED) until
+                            // the VMM re-anchors the clock.
+                            clock.mark_guest_stopped();
+                        }
+                        if matches!(
+                            vcpu.thread_state,
+                            crate::vcpu::VcpuThreadState::BlockedHlt
+                                | crate::vcpu::VcpuThreadState::Stopped
+                        ) {
                             vcpu.thread_state = crate::vcpu::VcpuThreadState::Runnable;
                         }
                         Ok(0)
@@ -688,8 +703,12 @@ impl Vm {
                         vcpu.thread_state = crate::vcpu::VcpuThreadState::BlockedHlt;
                         Ok(0)
                     }
-                    // INIT/SIPI/STOPPED need the LAPIC/reset
-                    // model; refuse rather than fake the state.
+                    KVM_MP_STATE_STOPPED => {
+                        vcpu.thread_state = crate::vcpu::VcpuThreadState::Stopped;
+                        Ok(0)
+                    }
+                    // INIT/SIPI need the LAPIC/reset model;
+                    // refuse rather than fake the state.
                     _ => Err(Errno::Einval),
                 }
             }
@@ -1918,6 +1937,28 @@ mod tests {
             host.dispatch(fd, KVM_SET_MP_STATE, 0, Some(&mut mp)),
             Err(Errno::Einval)
         );
+        // STOPPED (suspend) round-trips, and resuming marks
+        // the VM clock guest-stopped so pvclock production
+        // carries PVCLOCK_GUEST_STOPPED until SET_CLOCK.
+        assert!(!host.vm_mut(vm).unwrap().clock.guest_stopped);
+        put_u32(&mut mp, 0, KVM_MP_STATE_STOPPED);
+        host.dispatch(fd, KVM_SET_MP_STATE, 0, Some(&mut mp))
+            .unwrap();
+        host.dispatch(fd, KVM_GET_MP_STATE, 0, Some(&mut mp_out))
+            .unwrap();
+        assert_eq!(get_u32(&mp_out, 0), KVM_MP_STATE_STOPPED);
+        put_u32(&mut mp, 0, KVM_MP_STATE_RUNNABLE);
+        host.dispatch(fd, KVM_SET_MP_STATE, 0, Some(&mut mp))
+            .unwrap();
+        host.dispatch(fd, KVM_GET_MP_STATE, 0, Some(&mut mp_out))
+            .unwrap();
+        assert_eq!(get_u32(&mp_out, 0), KVM_MP_STATE_RUNNABLE);
+        assert!(host.vm_mut(vm).unwrap().clock.guest_stopped);
+        // SET_CLOCK re-anchor clears the stopped warning.
+        let mut bare = [0u8; 48];
+        host.dispatch(Fd::Vm(vm), KVM_SET_CLOCK, 0, Some(&mut bare))
+            .unwrap();
+        assert!(!host.vm_mut(vm).unwrap().clock.guest_stopped);
     }
 
     #[test]
