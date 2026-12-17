@@ -324,6 +324,12 @@ pub fn report_quiescent_from_tick();
 - A tick that interrupted kernel code reports nothing. NARF kernel code
   may hold raw RCU references outside any guard, so Linux's
   `preempt_count() == HARDIRQ_OFFSET` case has no equivalent.
+- The same split holds for preemption (`scheduler/` §4). A preemption
+  that switches out a kernel continuation is not a quiescent point, and
+  the executor does not report at that poll return. A preemption from
+  user mode is one, as Linux's context switch is
+  (`rcu_note_context_switch`), and the executor reports and drains as for
+  a yield.
 
 A second, read-only hook exists for the scheduler:
 
