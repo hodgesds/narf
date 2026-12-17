@@ -878,9 +878,16 @@ fn flush_sa(r: &Req) -> Result<(), i32> {
     if r.n.state_flush(proto) == 0 {
         return Ok(());
     }
-    let m = Msg::new(XFRM_MSG_FLUSHSA, 0, r.seq, r.req_pid, &[proto, 0, 0, 0]).finish();
-    super::multicast(r.n.net_ns_id, XFRMNLGRP_SA, &m);
+    notify_flush_sa(r.n.net_ns_id, proto, r.seq, r.req_pid);
     Ok(())
+}
+
+/// `km_state_notify(NULL, FLUSHSA)`: netlink listeners, then PF_KEY
+/// sockets.
+pub(crate) fn notify_flush_sa(net_ns_id: u64, proto: u8, seq: u32, pid: u32) {
+    let m = Msg::new(XFRM_MSG_FLUSHSA, 0, seq, pid, &[proto, 0, 0, 0]).finish();
+    super::multicast(net_ns_id, XFRMNLGRP_SA, &m);
+    crate::key::km_flush_sa(net_ns_id, proto, seq, pid);
 }
 
 /// The `xfrm_aevent_id` + attributes (`build_aevent`).
@@ -1207,9 +1214,16 @@ fn flush_policy(r: &Req) -> Result<(), i32> {
     if r.n.policy_flush(ptype) == 0 {
         return Ok(());
     }
-    let m = Msg::new(XFRM_MSG_FLUSHPOLICY, 0, r.seq, r.req_pid, &[]).finish();
-    super::multicast(r.n.net_ns_id, XFRMNLGRP_POLICY, &m);
+    notify_flush_policy(r.n.net_ns_id, ptype, r.seq, r.req_pid);
     Ok(())
+}
+
+/// `km_policy_notify(NULL, FLUSHPOLICY)`: netlink listeners, then PF_KEY
+/// sockets.
+pub(crate) fn notify_flush_policy(net_ns_id: u64, ptype: u8, seq: u32, pid: u32) {
+    let m = Msg::new(XFRM_MSG_FLUSHPOLICY, 0, seq, pid, &[]).finish();
+    super::multicast(net_ns_id, XFRMNLGRP_POLICY, &m);
+    crate::key::km_flush_policy(net_ns_id, ptype, seq, pid);
 }
 
 /// A policy's attributes after its header (`copy_to_user_tmpl`, mark,
@@ -1277,8 +1291,9 @@ fn dump_policy(n: &NetXfrm, seq: u32, portid: u32, out: &mut Vec<Vec<u8>>) {
 
 // ── kernel events ──────────────────────────────────────────────────────
 
-/// `xfrm_notify_sa`: NEWSA / UPDSA / DELSA to `XFRMNLGRP_SA`.
-fn notify_sa(net_ns_id: u64, x: &XfrmState, event: u16, pid: u32, seq: u32) {
+/// `km_state_notify`: NEWSA / UPDSA / DELSA to `XFRMNLGRP_SA`
+/// (`xfrm_notify_sa`), then to PF_KEY sockets.
+pub(crate) fn notify_sa(net_ns_id: u64, x: &XfrmState, event: u16, pid: u32, seq: u32) {
     let m = if event == XFRM_MSG_DELSA {
         let mut id = [0u8; USERSA_ID_LEN];
         UsersaId {
@@ -1296,10 +1311,11 @@ fn notify_sa(net_ns_id: u64, x: &XfrmState, event: u16, pid: u32, seq: u32) {
         state_msg(x, event, 0, seq, pid)
     };
     super::multicast(net_ns_id, XFRMNLGRP_SA, &m);
+    crate::key::km_notify_sa(net_ns_id, x, event, seq, pid);
 }
 
-/// `xfrm_notify_policy`.
-fn notify_policy(
+/// `km_policy_notify`: `xfrm_notify_policy`, then PF_KEY sockets.
+pub(crate) fn notify_policy(
     net_ns_id: u64,
     pol: &XfrmPolicy,
     dir: u8,
@@ -1324,6 +1340,7 @@ fn notify_policy(
         policy_msg(pol, dir, event, 0, seq, pid)
     };
     super::multicast(net_ns_id, XFRMNLGRP_POLICY, &m);
+    crate::key::km_notify_policy(net_ns_id, pol, dir, event, byid, seq, pid);
 }
 
 /// `xfrm_exp_state_notify` (`build_expire`) to `XFRMNLGRP_EXPIRE`.
@@ -1340,6 +1357,7 @@ fn send_expire(net_ns_id: u64, x: &XfrmState, hard: bool, pid: u32) {
         m.attr(XFRMA_SA_DIR, &[x.dir()]);
     }
     super::multicast(net_ns_id, XFRMNLGRP_EXPIRE, &m.finish());
+    crate::key::km_expire(net_ns_id, x, hard);
 }
 
 /// `km_state_expired` from the lifetime checks.
@@ -1362,8 +1380,9 @@ pub(crate) fn notify_polexpire(net_ns_id: u64, pol: &XfrmPolicy, dir: u8, hard: 
     send_polexpire(net_ns_id, pol, dir, hard, 0);
 }
 
-/// `xfrm_send_acquire` (`build_acquire`) to `XFRMNLGRP_ACQUIRE`:
-/// whether a listener got it.
+/// `km_query`: `xfrm_send_acquire` (`build_acquire`) to
+/// `XFRMNLGRP_ACQUIRE`, then `SADB_ACQUIRE` to registered PF_KEY sockets:
+/// whether a listener of either got it.
 pub(crate) fn send_acquire(net_ns_id: u64, x: &XfrmState, t: &XfrmTmpl, pol: &XfrmPolicy) -> bool {
     let mut b = alloc::vec![0u8; USER_ACQUIRE_LEN];
     XfrmId {
@@ -1384,7 +1403,9 @@ pub(crate) fn send_acquire(net_ns_id: u64, x: &XfrmState, t: &XfrmTmpl, pol: &Xf
     if x.pcpu_num != u32::MAX {
         m.u32(XFRMA_SA_PCPU, x.pcpu_num);
     }
-    super::multicast(net_ns_id, XFRMNLGRP_ACQUIRE, &m.finish())
+    let nl = super::multicast(net_ns_id, XFRMNLGRP_ACQUIRE, &m.finish());
+    let pf = crate::key::km_acquire(net_ns_id, x, t, pol);
+    nl || pf
 }
 
 /// `xfrm_add_acquire`: a key manager injects an ACQUIRE for each of the
@@ -1429,7 +1450,10 @@ fn add_acquire(r: &Req) -> Result<(), i32> {
     Ok(())
 }
 
-/// `xfrm_send_mapping`: a NAT-T peer's address or port changed.
+/// `km_new_mapping`: a NAT-T peer's address or port changed
+/// (`xfrm_send_mapping`; PF_KEY's `SADB_X_NAT_T_NEW_MAPPING` only when no
+/// netlink listener took it, as the first key manager to succeed ends
+/// the walk).
 pub(crate) fn notify_mapping(net_ns_id: u64, x: &XfrmState, new_addr: &XAddr, new_sport: u16) {
     let mut b = [0u8; USER_MAPPING_LEN];
     UsersaId {
@@ -1446,7 +1470,9 @@ pub(crate) fn notify_mapping(net_ns_id: u64, x: &XfrmState, new_addr: &XAddr, ne
     wr_be16(&mut b, 60, encap.sport);
     wr_be16(&mut b, 62, new_sport);
     let m = Msg::new(XFRM_MSG_MAPPING, 0, 0, 0, &b).finish();
-    super::multicast(net_ns_id, XFRMNLGRP_MAPPING, &m);
+    if !super::multicast(net_ns_id, XFRMNLGRP_MAPPING, &m) {
+        crate::key::km_new_mapping(net_ns_id, x, new_addr, new_sport);
+    }
 }
 
 #[cfg(test)]

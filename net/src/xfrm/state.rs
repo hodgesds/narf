@@ -447,6 +447,14 @@ impl XfrmState {
     pub fn kill(&self) {
         self.km.store(KM_DEAD, Ordering::Release);
     }
+    /// A key manager could not negotiate the SA this larval state stands
+    /// for (`SADB_ACQUIRE` with an errno): `XFRM_STATE_ACQ` becomes
+    /// `XFRM_STATE_ERROR` until the state times out.
+    pub(crate) fn acquire_failed(&self) {
+        let _ = self
+            .km
+            .compare_exchange(KM_ACQ, KM_ERROR, Ordering::AcqRel, Ordering::Acquire);
+    }
     pub fn esn(&self) -> bool {
         self.flags & XFRM_STATE_ESN != 0
     }

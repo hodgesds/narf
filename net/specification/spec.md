@@ -2249,16 +2249,43 @@ encapsulations).
   `CONFIG_NET_KEY`. `UDP_ENCAP` takes 0, `UDP_ENCAP_ESPINUDP` and
   `UDP_ENCAP_L2TPINUDP`, and `getsockopt` reports it.
   `/proc/net/xfrm_stat` shows the namespace's `Mib` counters.
-- **Not yet:** PF_KEY v2 (`AF_KEY`), xfrm interfaces (`IFLA_INFO_KIND`
+- **PF_KEY v2.** `net/src/key/` is `net/key/af_key.c` (RFC 2367 with
+  the KAME `SADB_X_*` extensions) over the same SAD and SPD.
+  `key::PfkeySock::create(ns, rcvbuf, sndbuf)` is a socket past
+  `pfkey_create`'s checks (the socket layer enforces `CAP_NET_ADMIN`,
+  `SOCK_RAW` and `PF_KEY_V2`); `sendmsg(data, flags)` takes one
+  message: a bad base header fails the call (`-EINVAL` / `-EMSGSIZE`),
+  any later error is returned as a header-only reply with
+  `sadb_msg_errno`, and the call succeeds. `recv(buf, flags)` returns
+  (copied, length) or `-EAGAIN`; `readiness()` / `poll_mask()` / `inq()`
+  serve poll, `set_bufs` follows `SO_RCVBUF`/`SO_SNDBUF`, `release()`
+  leaves the table and zeroes what was queued. Every `SADB_*` and
+  `SADB_X_*` type is handled with Linux's extension checks and errnos
+  (GETSPI, UPDATE, ADD, DELETE, GET, ACQUIRE, REGISTER, EXPIRE, FLUSH,
+  DUMP, X_PROMISC, X_SPDADD/UPDATE/SETIDX/DELETE/GET/DELETE2/DUMP/FLUSH;
+  `SADB_X_MIGRATE` is `-ENOPROTOOPT` as without
+  `CONFIG_NET_KEY_MIGRATE`), with the `pfkey_broadcast` delivery modes,
+  `ENOBUFS` at the receive buffer and dumps that pause at two thirds of
+  it. PF_KEY is the second key manager: every SA and policy change,
+  flush, expire, ACQUIRE (`km_query`, success if either delivers) and
+  NAT-T mapping change (`km_new_mapping`, only if netlink delivered
+  none) made through either interface reaches both. Algorithms are the
+  `aalg_list`/`ealg_list`/`calg_list` PF_KEY ids (`key::algs`), probed
+  against `narf_crypto::api` at `SADB_REGISTER`; AEADs are not
+  nameable, as on Linux.
+- **Not yet:** xfrm interfaces (`IFLA_INFO_KIND`
   "xfrm"; `if_id` matching itself works), IPComp (SAs are accepted, no
   compression), hardware offload (`XFRMA_OFFLOAD_DEV`), bundle caching,
   TCP MSS reduction for transforms, the `replay_maxage` timer event
   (`XFRM_AE_CE`; the `replay_maxdiff` event `XFRM_AE_CR` is sent), and
   MIGRATE. xfrm interfaces need L3 (`ARPHRD_NONE`, no-ARP) devices,
   which the interface layer does not have yet. NARF has no IPv6
-  forwarding path, so there is no IPv6 FWD policy check.
+  forwarding path, so there is no IPv6 FWD policy check. PF_KEY has no
+  `/proc/net/pfkey`, ignores `SADB_X_EXT_SEC_CTX` past its length
+  check (no LSM), and its ACQUIRE carries the xfrm state's sequence
+  number rather than a separate PF_KEY counter.
 
-Kernel tests: `net/ipsec` (`net/src/xfrm/tests.rs`).
+Kernel tests: `net/ipsec` (`net/src/xfrm/tests.rs`, `net/src/key/tests.rs`).
 
 ### 3.7 In-kernel TCP socket calls and errno (`tcp_stack`)
 
