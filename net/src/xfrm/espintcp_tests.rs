@@ -112,13 +112,22 @@ fn cleanup(sides: &[&Side], tcbs: &[u32]) {
 /// A connection from `a` to `b`:`PORT`: `(a's TCB, b's TCB, a's port)`.
 fn connect(a: &Side, b: &Side) -> Result<(u32, u32, u16), &'static str> {
     let l = crate::tcp::core::listen_in(b.ns, b.addr, PORT, 8).map_err(|_| "listen")?;
-    let ta = crate::tcp::core::connect_start_in(a.ns, b.addr, PORT, Default::default())
-        .map_err(|_| "connect")?;
+    let ta = crate::tcp::core::connect_start_in(a.ns, b.addr, PORT, Default::default());
     pump(a, b);
-    let tb = crate::tcp::core::accept(l).ok().flatten().ok_or("accept")?;
+    let tb = crate::tcp::core::accept(l).ok().flatten();
     let _ = crate::tcp::core::close(l);
-    let (_, aport, _, _) = crate::tcp::core::endpoints(ta).ok_or("endpoints")?;
-    Ok((ta, tb, aport))
+    let ta = ta.map_err(|_| "connect")?;
+    let ports = crate::tcp::core::endpoints(ta).map(|(_, aport, _, _)| aport);
+    match (tb, ports) {
+        (Some(tb), Some(aport)) => Ok((ta, tb, aport)),
+        (tb, _) => {
+            cleanup(&[], &[ta]);
+            if let Some(tb) = tb {
+                cleanup(&[], &[tb]);
+            }
+            Err("accept")
+        }
+    }
 }
 
 /// An AES-GCM ESP SA `src` → `dst` with `TCP_ENCAP_ESPINTCP` ports.
@@ -234,12 +243,6 @@ fn traffic(a: &Side, b: &Side, ta: u32, tb: u32, aport: u16) -> R {
         tcp_sa(b.ns, 0x7001, a.addr, b.addr, aport, PORT) == 0,
         "B's SA"
     );
-    let sock = crate::udp_sock::udp_bind_in(
-        b.ns,
-        crate::udp_sock::SocketAddrV4::new([0; 4], 2000),
-        Default::default(),
-    )
-    .map_err(|_| "bind")?;
     let xa = super::net(a.ns)
         .state_lookup(
             &super::tests::addr(&b.addr),
@@ -249,11 +252,22 @@ fn traffic(a: &Side, b: &Side, ta: u32, tb: u32, aport: u16) -> R {
             0,
         )
         .ok_or("A's SA lookup")?;
-    let out = output_one(&xa, udp4(a.addr, b.addr, b"ESP in TCP")).map_err(|_| "output")?;
-    check!(out.is_empty(), "the packet went to the connection");
+    let sock = crate::udp_sock::udp_bind_in(
+        b.ns,
+        crate::udp_sock::SocketAddrV4::new([0; 4], 2000),
+        Default::default(),
+    )
+    .map_err(|_| "bind")?;
+    let out = output_one(&xa, udp4(a.addr, b.addr, b"ESP in TCP"));
     pump(a, b);
+    if !out.as_ref().is_ok_and(Vec::is_empty) {
+        crate::udp_sock::udp_close(&sock);
+        return Err("the packet did not go to the connection");
+    }
     let mut ubuf = [0u8; 64];
-    let got = crate::udp_sock::udp_recv(&sock, &mut ubuf).map_err(|_| "no datagram")?;
+    let got = crate::udp_sock::udp_recv(&sock, &mut ubuf);
+    crate::udp_sock::udp_close(&sock);
+    let got = got.map_err(|_| "no datagram")?;
     check!(&ubuf[..got.0] == b"ESP in TCP", "decrypted and delivered");
     let xb = super::net(b.ns)
         .state_lookup(
@@ -320,7 +334,7 @@ fn smoke_xfrm_espintcp_traffic() -> TestResult {
     WIRE.lock().clear();
     let r = (|| {
         let a = Side::new(NS_A, 1)?;
-        let b = Side::new(NS_B, 2)?;
+        let b = Side::new(NS_B, 2).inspect_err(|_| cleanup(&[&a], &[]))?;
         crate::arp_cache::insert(&a.lower, b.addr, b.mac);
         crate::arp_cache::insert(&b.lower, a.addr, a.mac);
         let r = connect(&a, &b).and_then(|(ta, tb, aport)| {
