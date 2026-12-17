@@ -392,9 +392,10 @@ fn smoke_x86_chacha_library_matches_portable() -> TestResult {
 }
 kernel_test_in!("crypto/x86", smoke_x86_chacha_library_matches_portable);
 
-/// The PCLMULQDQ / VPCLMULQDQ CRC folds against the table code, and the
-/// CRC drivers (once the generic `crc32` / `crc32c` names exist) against
-/// the generic ones.
+/// The PCLMULQDQ / VPCLMULQDQ (`xmm`, `ymm`, `zmm`) folds of every CRC
+/// (CRC-32, CRC-32C, CRC-T10DIF, both CRC64s) against the table code and
+/// against `narf_lib`'s independent tables, and the CRC drivers (once the
+/// generic `crc32` / `crc32c` names exist) against the generic ones.
 fn smoke_x86_crc_folding() -> TestResult {
     use super::crc::{crc_table, crc_update, supported, verified, CrcIsa, CrcPoly};
     let c = caps();
@@ -402,16 +403,35 @@ fn smoke_x86_crc_folding() -> TestResult {
         return TestResult::Skip("no PCLMULQDQ");
     }
     kt_assert!(verified());
-    for isa in [CrcIsa::Pclmul, CrcIsa::Vpclmul] {
+    let lib = |poly: CrcPoly, seed: u64, m: &[u8]| -> u64 {
+        use narf_lib::{crc32, crc32c, crc64, crc_t10dif};
+        match poly {
+            CrcPoly::Ieee => crc32::crc32_le_portable(seed as u32, m).into(),
+            CrcPoly::Castagnoli => crc32c::crc32c_portable(seed as u32, m).into(),
+            CrcPoly::T10dif => crc_t10dif::crc_t10dif_portable(seed as u16, m).into(),
+            CrcPoly::Crc64Be => crc64::crc64_be_portable(seed, m),
+            CrcPoly::Crc64Nvme => !crc64::crc64_nvme_portable(!seed, m),
+        }
+    };
+    for isa in CrcIsa::ALL {
         if !supported(isa) {
             continue;
         }
-        for poly in [CrcPoly::Ieee, CrcPoly::Castagnoli] {
-            for &n in LENS.iter().chain(&[80, 271, 300, 383, 12345]) {
-                let m = pattern(n, 0x11);
-                for seed in [0u32, !0, 0x0BAD_F00D] {
-                    if crc_update(poly, isa, seed, &m) != Some(crc_table(poly, seed, &m)) {
-                        return fail(format!("{poly:?} {isa:?} differs at {n} bytes"));
+        for poly in CrcPoly::ALL {
+            for &n in LENS
+                .iter()
+                .chain(&[80, 271, 300, 383, 513, 575, 767, 1040, 12345])
+            {
+                for off in [0usize, 3] {
+                    let m = pattern(n + off, 0x11);
+                    let m = &m[off..];
+                    for seed in [0u64, !0, 0x0BAD_F00D_DEAD_BEEF] {
+                        let want = crc_table(poly, seed, m);
+                        if crc_update(poly, isa, seed, m) != Some(want)
+                            || lib(poly, seed, m) != want
+                        {
+                            return fail(format!("{poly:?} {isa:?} differs at {n} bytes"));
+                        }
                     }
                 }
             }
@@ -420,15 +440,25 @@ fn smoke_x86_crc_folding() -> TestResult {
     // CRC-32C through the library (SSE4.2, three streams) agrees too.
     for &n in LENS {
         let m = pattern(n, 0x22);
-        if narf_lib::crc32c::crc32c(!0, &m) != crc_table(CrcPoly::Castagnoli, !0, &m) {
+        if u64::from(narf_lib::crc32c::crc32c(!0, &m))
+            != crc_table(CrcPoly::Castagnoli, 0xffff_ffff, &m)
+        {
             return fail(format!("narf_lib::crc32c differs at {n} bytes"));
         }
     }
     for (name, drivers) in [
-        ("crc32", &["crc32-pclmul", "crc32-vpclmul"][..]),
+        (
+            "crc32",
+            &["crc32-pclmul", "crc32-vpclmul", "crc32-vpclmul-avx512"][..],
+        ),
         (
             "crc32c",
-            &["crc32c-intel", "crc32c-pclmul", "crc32c-vpclmul"][..],
+            &[
+                "crc32c-intel",
+                "crc32c-pclmul",
+                "crc32c-vpclmul",
+                "crc32c-vpclmul-avx512",
+            ][..],
         ),
     ] {
         for driver in drivers {
