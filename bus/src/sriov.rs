@@ -384,7 +384,7 @@ unsafe fn cfg_write32(cfg: PhysAddr, off: u64, value: u32) {
 fn pcie_cfg_phys(device: &BusDevice) -> Result<PhysAddr, SriovError> {
     match device.kind {
         BusKind::Pcie { cfg_phys, .. } => Ok(cfg_phys),
-        BusKind::VirtioMmio { .. } => Err(SriovError::NotPcie),
+        _ => Err(SriovError::NotPcie),
     }
 }
 
@@ -657,7 +657,7 @@ pub fn vf_devices(
 ) -> Result<Vec<VfDevice>, VfEnumerateError> {
     let (pf_addr, pf_cfg) = match pf.kind {
         BusKind::Pcie { addr, cfg_phys } => (addr, cfg_phys),
-        BusKind::VirtioMmio { .. } => return Err(VfEnumerateError::NotPcie),
+        _ => return Err(VfEnumerateError::NotPcie),
     };
     let pf_devfn = (pf_addr.device << 3) | (pf_addr.function & 0x7);
     let mut out = Vec::new();
@@ -1118,7 +1118,7 @@ mod tests {
             }
             let cfg = match vf.device.kind {
                 BusKind::Pcie { cfg_phys, .. } => cfg_phys.raw(),
-                BusKind::VirtioMmio { .. } => {
+                _ => {
                     return TestResult::Fail("VF kind is not PCIe");
                 }
             };

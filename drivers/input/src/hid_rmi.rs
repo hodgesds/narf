@@ -863,12 +863,9 @@ pub fn is_clickpad(has_phys_buttons_quirk: bool, mech_mouse_btns: u8) -> bool {
     !has_phys_buttons_quirk && mech_mouse_btns <= 1
 }
 
-/// On a clickpad, the F$30 button bitmap collapses into a single
-/// BTN_LEFT (bit 0 of bitmap → pressed). Returns the BTN_LEFT
-/// state directly.
-pub fn clickpad_btn_left(f30_bitmap: u32) -> bool {
-    (f30_bitmap & 1) != 0
-}
+// The F$30 bitmap is routed through the probe's key map
+// (`rmi4_core::F30ButtonMap::buttons`) on every transport —
+// there is no bit-0 clickpad collapse (tracker #3723).
 
 // ── Physical buttons through the HID layer (issue #2781) ─────────────
 //

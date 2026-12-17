@@ -41,6 +41,7 @@ pub mod lpss;
 pub mod piix4;
 pub mod registry;
 pub mod smbus;
+pub mod smbus_region;
 pub mod spd;
 pub mod xfer;
 
@@ -263,6 +264,12 @@ pub fn register_initcalls() {
     // not ACPI platform devices; claim them beside i801.
     narf_init::register(Stage::Subsys, "lpss-i2c-pci", || {
         lpss::register_pci_driver();
+        InitResult::Ok
+    });
+    // SMBus OpRegions (ACPI 6.5 §13) route to whichever SMBus adapter
+    // encloses the region, so the handler goes in before the hosts.
+    narf_init::register(Stage::Subsys, "smbus-opregion", || {
+        smbus_region::install();
         InitResult::Ok
     });
     narf_init::register(Stage::Subsys, "i801-smbus", || {

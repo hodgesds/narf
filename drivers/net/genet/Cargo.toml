@@ -1,11 +1,10 @@
-# genet — Broadcom GENET v5 Ethernet (BCM2711 / Raspberry Pi 4), built-in.
-# DT platform device only (brcm,bcm2711-genet-v5); no PCI id table and no
-# loadable-module build yet — the module DT datapath export does not exist
-# (bus/src/module_dt.rs is registration-only), so unlike the PCI families
-# this crate ships the built-in build only.
+# genet — Broadcom GENET v5 Ethernet (BCM2711 / Raspberry Pi 4), dual-build.
+# DT platform device only (brcm,bcm2711-genet-v5); no PCI id table. The
+# module build drives the node through the DT datapath KABI (tracker
+# #3944): reg window as BAR handle 1, DMA/netif/poller exports as PCI.
 [package]
 name         = "narf-drivers-net-genet"
-description  = "Broadcom GENET v5 Ethernet (BCM2711) — built-in DT platform driver."
+description  = "Broadcom GENET v5 Ethernet (BCM2711) — built-in or loadable module."
 version.workspace      = true
 edition.workspace      = true
 rust-version.workspace = true
@@ -18,10 +17,7 @@ path = "src/lib.rs"
 
 [features]
 default = ["builtin"]
-# Gating so the `narf_driver!` macro's `#[cfg(feature = "module")]`
-# doesn't trigger the unexpected_cfgs lint. No module build is
-# wired: nothing enables this and there is no module probe.
-module = []
+module = ["dep:narf-module-rt"]
 builtin = [
     "dep:narf-drivers-net-core", "dep:narf-bus", "dep:narf-console", "dep:narf-interrupts",
     "dep:narf-drivers", "dep:narf-firmware-fdt", "dep:narf-io",
@@ -30,6 +26,7 @@ builtin = [
 ]
 
 [dependencies]
+narf-module-rt = { path = "../../../modules/rt", optional = true }
 narf-driver-macros = { path = "../../../driver-macros" }
 narf-drivers-net-core = { path = "../core", optional = true }
 narf-bus          = { path = "../../../bus", optional = true }

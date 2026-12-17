@@ -13269,7 +13269,7 @@ kernel_test_in!(
 );
 
 fn smoke_hid_rmi_clickpad_quirk_path() -> TestResult {
-    use crate::hid_rmi::{clickpad_btn_left, is_clickpad, DeviceQuirks};
+    use crate::hid_rmi::{is_clickpad, DeviceQuirks};
     // Synaptics ThinkPad-class touchpad: no HAS_PHYS_BUTTONS,
     // 0 mech_mouse_btns → clickpad.
     if !is_clickpad(false, 0) {
@@ -13279,13 +13279,6 @@ fn smoke_hid_rmi_clickpad_quirk_path() -> TestResult {
     let razer_quirks = DeviceQuirks::HAS_PHYS_BUTTONS;
     if is_clickpad(razer_quirks.contains(DeviceQuirks::HAS_PHYS_BUTTONS), 2) {
         return TestResult::Fail("phys-buttons quirk + 2 mech_mouse_btns must NOT be clickpad");
-    }
-    // F$30 bitmap 0b001 → BTN_LEFT pressed on clickpad.
-    if !clickpad_btn_left(0b001) {
-        return TestResult::Fail("clickpad_btn_left should fire on bit 0");
-    }
-    if clickpad_btn_left(0b010) {
-        return TestResult::Fail("clickpad_btn_left must ignore bit 1");
     }
     TestResult::Pass
 }

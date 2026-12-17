@@ -5845,7 +5845,21 @@ fn kernel_abi_hash_from_source(root: &Path) -> Result<u32> {
 /// hash; the two cannot drift.
 fn kernel_symvers_from_source(root: &Path) -> Result<Vec<(String, u32)>> {
     let out = run_kabi_helper(root, "kabi-symvers", KABI_SYMVERS_MAIN)?;
-    parse_symvers_text(&out)
+    let mut symvers = parse_symvers_text(&out)?;
+    // Stack-protector runtime pair; CRCs must match
+    // modules/src/kabi.rs STACK_CHK_*_CRC (crc_for_signature of the
+    // same strings) and the frame's KSYMTAB registration.
+    fn fnv(bytes: &[u8]) -> u32 {
+        let mut h: u32 = 0x811C_9DC5;
+        for b in bytes {
+            h ^= u32::from(*b);
+            h = h.wrapping_mul(0x0100_0193);
+        }
+        h
+    }
+    symvers.push(("__stack_chk_guard".to_string(), fnv(b"__stack_chk_guard")));
+    symvers.push(("__stack_chk_fail".to_string(), fnv(b"__stack_chk_fail()")));
+    Ok(symvers)
 }
 
 /// Parse `name crc` lines (`crc` is hex, as printed by the symvers
@@ -6077,6 +6091,11 @@ fn allowed_kabi_exports(root: &Path) -> Result<Vec<String>> {
     if names.is_empty() {
         bail!("found no kernel-ABI exports in {}", path.display());
     }
+    // Compiler-runtime symbols every stack-protected module
+    // references; registered in KSYMTAB by the frame at boot
+    // (frame/src/canary.rs), not part of the narf_* KABI surface.
+    names.push("__stack_chk_guard".to_string());
+    names.push("__stack_chk_fail".to_string());
     Ok(names)
 }
 
@@ -6205,20 +6224,18 @@ mod narf_versions_tests {
 
     #[test]
     fn kernel_abi_hash_matches_golden() {
-        // Golden value with the LED trigger-attribute exports (#3898), the
-        // uvcvideo exports (#3909), and the ten exports added after them
-        // (narf_fs_register2, the narf_input_* and narf_snd_* sets,
-        // narf_usb4_native_control, narf_usb_netif_set_ipv4) and the
-        // narf_gpu_* register/scanout exports, then
-        // narf_pci_vmd_child_bus_*, narf_acpi_fixed_event_* and
-        // narf_fs_blk_geometry, then narf_led_register_multicolor and
-        // the narf_led_fw_* firmware-LED exports in the table.
-        // The hash folds the whole `kernel_abi!` table, so any export
-        // add/remove/signature change moves it — update this in the same
-        // PR as the KABI change.
+        // Golden value recomputed for this tree: main's table
+        // (incl. the LED trigger-attribute, uvcvideo, fs/input/
+        // snd, usb4, usb-netif, GPU, VMD child-bus, ACPI
+        // fixed-event, fs-geometry, LED multicolor and DT/clock/
+        // PWM/serial leaf-framework exports) plus this PR's
+        // narf_led_fw_* firmware-LED exports. The hash folds the
+        // whole `kernel_abi!` table, so any export add/remove/
+        // signature change moves it — update this in the same PR as
+        // the KABI change.
         assert_eq!(
             kernel_abi_hash_from_source(&workspace_root()).unwrap(),
-            0xc363_e217
+            0xab5d_11a3
         );
     }
 
@@ -6334,6 +6351,13 @@ fn kernel_rustflags(root: &Path, arch: Arch, board: Board) -> Vec<String> {
         "relocation-model=static",
         "-C",
         "link-arg=--emit-relocs",
+        // Stack canaries (frame/src/canary.rs): compiler-emitted
+        // guard check in every non-trivial frame, both arches and
+        // module builds. The lowering references the global
+        // __stack_chk_guard/__stack_chk_fail pair on both kernel
+        // targets; modules resolve them through KSYMTAB.
+        "-Z",
+        "stack-protector=strong",
         // Compiler frame accounting for the stack-frame budget gate
         // (dev/frame_budget.rs): LLVM records every function's frame
         // size in a non-alloc .stack_sizes section. Both arches, so
@@ -6600,6 +6624,8 @@ fn config_module_manifest(selection: &configs::ModuleSelection, root: &Path) -> 
         ("storage", key) => format!("drivers/storage/{key}/Cargo.toml"),
         ("platform", "system76_kbd") => "drivers/platform/system76_kbd/Cargo.toml".to_string(),
         ("platform", "thinkpad_led") => "drivers/platform/thinkpad_led/Cargo.toml".to_string(),
+        ("platform", key) => format!("drivers/platform/{key}/Cargo.toml"),
+        ("serial", key) => format!("drivers/serial/{key}/Cargo.toml"),
         ("wireless", key) => format!("drivers/wireless/{key}/Cargo.toml"),
         (group, key) => bail!(
             "config module {group}/{key} (package {}) has no in-tree manifest mapping — \
@@ -6777,6 +6803,7 @@ mod config_module_tests {
                 manifest.display()
             );
             let expected = root.join(match (group, key) {
+                ("accel", "intel_npu") => "accel/Cargo.toml".to_string(),
                 ("net", key) => format!("drivers/net/{key}/Cargo.toml"),
                 ("storage", "nvme") => "drivers/nvme/Cargo.toml".to_string(),
                 ("storage", key) => format!("drivers/storage/{key}/Cargo.toml"),
@@ -6786,7 +6813,8 @@ mod config_module_tests {
                 ("platform", "thinkpad_led") => {
                     "drivers/platform/thinkpad_led/Cargo.toml".to_string()
                 }
-                ("accel", "intel_npu") => "accel/Cargo.toml".to_string(),
+                ("platform", key) => format!("drivers/platform/{key}/Cargo.toml"),
+                ("serial", key) => format!("drivers/serial/{key}/Cargo.toml"),
                 ("wireless", key) => format!("drivers/wireless/{key}/Cargo.toml"),
                 ("bluetooth", "btintel_pcie") => {
                     "drivers/bluetooth/btintel-pcie/Cargo.toml".to_string()

@@ -1339,6 +1339,35 @@ PCI class binding plus the brcmstb internal MSI controller /
 DT `interrupt-map` INTx route; there is no DT/ACPI node, power
 domain, or regulator for the function itself.
 
+### 3.22 Loadable-driver Devicetree datapath (`bus::module_dt`)
+
+```rust
+pub unsafe fn module_dt::register_module_dt_driver(
+    owner: u64, name: &str, compatible: &str, probe: usize) -> i32;
+pub fn module_dt::unregister_module_dt_drivers(owner: u64);
+```
+
+A module DT match binds like a built-in `DtMatch`, but the probe
+receives a real datapath token, not a registration-only stub: the
+trampoline installs a device context (`install_dt_device_ctx`)
+with the node's first translated `reg` window ioremapped as BAR
+handle 1 and the token equal to the translated `reg` base, so the
+module drives the device through the same `narf_mmio_*` /
+`narf_dma_*` / `narf_netif_*` / `narf_spawn_*_poller` KABI exports
+a PCI module uses. Node properties are read through
+`narf_dt_property` / `narf_dt_phandle_property` (only nodes the
+module's own node references by phandle) / `narf_dt_phandle`; the
+module never receives the blob. A node with no translatable `reg`
+(or a window over 16 MiB) is declined before the module is called.
+Registration re-walks the boot tree for that compatible only, so a
+late-loaded module still binds; bound nodes are never re-probed.
+Unregister removes the match and its DT device contexts (netif,
+poller, DMA state) after the module's exit hook has quiesced the
+hardware. Leaf-framework KABI built on this (clock provider/
+consumer, PWM controller, serial publish) lives in
+`modules/src/kabi_dt.rs`; provider/controller identity is always
+the node's own phandle, never module-supplied.
+
 ## 4. Invariants & safety properties
 
 - The device registry is read-mostly and uses RCU for lookups.

@@ -119,12 +119,21 @@ fn build_overlay(r: &MountRequest<'_>) -> Result<Arc<dyn FsInstance>, FsError> {
                 | "nfs_export=off"
                 | "xino=off"
                 | "uuid=off"
+                // Rootless podman mounts with `userxattr` because
+                // `trusted.*` is not writable in a user namespace. The
+                // one semantic it selects that a layer can already
+                // carry — the opaque mark as `user.overlay.opaque`
+                // instead of `trusted.overlay.opaque` — is recognised
+                // on read either way; NARF creates neither form (its
+                // own whiteouts are `.wh.` markers), so accepting the
+                // flag claims no creation behaviour it does not have.
+                | "userxattr"
         ) {
             // Accepted: the value is the implemented behaviour.
         } else if !kv.is_empty() {
             // Do not silently claim support for overlay features whose
             // persistence/security semantics NARF does not implement
-            // (metacopy=on, redirect_dir=on/follow, index=on, userxattr,
+            // (metacopy=on, redirect_dir=on/follow, index=on,
             // volatile, default_permissions, ...).
             valid_options = false;
             break;

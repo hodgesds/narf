@@ -63,6 +63,7 @@ pub fn register_initcalls() {
         probe::enumerate_acpi_uarts();
         InitResult::Ok
     });
+    #[cfg(not(feature = "bcm2835-aux-uart-module-only"))]
     narf_init::register(Stage::Subsys, "serial-bcm2835-aux-uart", || {
         bcm2835_aux_uart::register_dt_driver();
         InitResult::Ok
