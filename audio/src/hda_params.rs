@@ -10,6 +10,15 @@
 //!   controller, and 0 wakes one that is parked);
 //! - `power_save_controller`: whether the autosuspend may reset the
 //!   controller too, not only suspend its codecs (`azx_runtime_idle`).
+//!
+//! Plus `/sys/module/snd_intel_dspcfg/parameters/dsp_driver`
+//! (`sound/hda/intel-dsp-config.c`, mode `0444`): the Intel DSP
+//! selection override, 0 = auto, 1 = legacy, 2 = SST, 3 = SOF.
+//! Linux sets it on the command line only
+//! (`snd_intel_dspcfg.dsp_driver=1` forces the legacy driver on a
+//! DSP machine); registration here applies that command-line value
+//! before the PCI driver registers, so the first probe's selection
+//! already sees it.
 
 use alloc::format;
 
@@ -28,6 +37,16 @@ pub fn register() {
         || format!("{}\n", hda::power_save()),
         |buf| {
             hda::set_power_save(param_set_int(buf)?);
+            Ok(())
+        },
+    );
+    add_builtin_param_rw(
+        "snd_intel_dspcfg",
+        "dsp_driver",
+        0o444,
+        || format!("{}\n", hda::dsp_driver()),
+        |buf| {
+            hda::set_dsp_driver(param_set_int(buf)?);
             Ok(())
         },
     );
@@ -57,6 +76,12 @@ mod tests {
             return TestResult::Fail("no /sys/module/snd_hda_intel/parameters");
         };
         let (saved, saved_ctl) = (hda::power_save(), hda::power_save_controller());
+        let saved_dsp = hda::dsp_driver();
+        let Some(dsp) = narf_filesystem::sysfs::find_module_kobject("snd_intel_dspcfg")
+            .and_then(|k| k.get_child("parameters"))
+        else {
+            return TestResult::Fail("no /sys/module/snd_intel_dspcfg/parameters");
+        };
         let r = (|| {
             if p.attr_show("power_save") != Some(alloc::format!("{saved}\n"))
                 || p.attr_mode("power_save") != Some(0o644)
@@ -85,8 +110,28 @@ mod tests {
             {
                 return Err("power_save_controller=1 not applied");
             }
+            if dsp.attr_mode("dsp_driver") != Some(0o444)
+                || dsp.attr_show("dsp_driver") != Some(alloc::format!("{saved_dsp}\n"))
+            {
+                return Err("dsp_driver does not show the driver's override");
+            }
+            // The store is the command-line path (sysfs is 0444):
+            // 1 forces legacy, and the value reads back verbatim.
+            if dsp.attr_store("dsp_driver", b"1\n") != Some(Ok(()))
+                || hda::dsp_driver() != 1
+                || dsp.attr_show("dsp_driver").as_deref() != Some("1\n")
+            {
+                return Err("dsp_driver store did not reach the driver");
+            }
+            if dsp
+                .attr_store("dsp_driver", b"sof")
+                .is_some_and(|r| r.is_ok())
+            {
+                return Err("dsp_driver accepted a non-number");
+            }
             Ok(())
         })();
+        hda::set_dsp_driver(saved_dsp);
         hda::set_power_save(saved);
         hda::set_power_save_controller(saved_ctl);
         match r {
