@@ -83,7 +83,7 @@ call gate. Device-context retirement withdraws the adapter and
 blocks DMA before releasing outstanding job buffers.
 
 Crypto offload modules register algorithms and entropy sources
-through the `HwCrypto`-gated exports in `kabi_crypto.rs`
+through the exports in `kabi_crypto.rs` gated on `HwCrypto` with Write
 (`narf_crypto_register_alg`, `narf_crypto_alg_state`,
 `narf_crypto_unregister_alg`, `narf_hwrng_register`,
 `narf_hwrng_unregister`): a plain-data `AlgDesc` or a name and quality,
