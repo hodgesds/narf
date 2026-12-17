@@ -392,6 +392,51 @@ fn smoke_x86_chacha_library_matches_portable() -> TestResult {
 }
 kernel_test_in!("crypto/x86", smoke_x86_chacha_library_matches_portable);
 
+/// Poly1305 on every vector unit this CPU has (AVX two-way, AVX2
+/// four-way, AVX-512 eight-way), forced onto every whole group with no
+/// length threshold, against the portable 26-bit-limb code; and the
+/// AVX-512 self-check the library dispatch relies on.
+fn smoke_x86_poly1305_units() -> TestResult {
+    use super::poly1305::{avx512_verified, supported, tag_with, PolyIsa};
+    let mut any = false;
+    for isa in PolyIsa::ALL {
+        if !supported(isa) {
+            continue;
+        }
+        any = true;
+        for &n in LENS.iter().chain(&[32, 96, 288, 640, 4224, 8272]) {
+            for kseed in [1u8, 0xff] {
+                let key: [u8; 32] = core::array::from_fn(|i| {
+                    if kseed == 0xff {
+                        0xff
+                    } else {
+                        (i as u8).wrapping_mul(13).wrapping_add(kseed)
+                    }
+                });
+                let m = if kseed == 0xff {
+                    alloc::vec![0xff; n]
+                } else {
+                    pattern(n, kseed)
+                };
+                let mut p = crate::poly1305::Poly1305::new_portable(&key);
+                p.update(&m);
+                let want = p.finalize();
+                if tag_with(Some(isa), &key, &m) != Some(want) {
+                    return fail(format!("Poly1305 {isa:?} differs at {n} bytes"));
+                }
+            }
+        }
+    }
+    if !any {
+        return TestResult::Skip("no AVX");
+    }
+    if supported(PolyIsa::Avx512) {
+        kt_assert!(avx512_verified());
+    }
+    TestResult::Pass
+}
+kernel_test_in!("crypto/x86", smoke_x86_poly1305_units);
+
 /// The PCLMULQDQ / VPCLMULQDQ (`xmm`, `ymm`, `zmm`) folds of every CRC
 /// (CRC-32, CRC-32C, CRC-T10DIF, both CRC64s) against the table code and
 /// against `narf_lib`'s independent tables, and the CRC drivers (once the

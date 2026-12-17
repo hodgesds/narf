@@ -100,6 +100,9 @@ pub(crate) struct Caps {
     /// where 512-bit code costs more in clock speed than it gains.
     /// A tuning hint, not a capability: `zmm` code still runs.
     pub prefer_ymm: bool,
+    /// Intel Skylake-X (family 6, model 0x55): Linux keeps Poly1305 off
+    /// its AVX-512 path there (`lib/crypto/x86/poly1305.h`).
+    pub skylake_x: bool,
 }
 
 /// Bit layout of [`CAPS`]: bit `i` is the `i`-th field of [`Caps`]
@@ -162,6 +165,7 @@ pub(crate) fn caps() -> Caps {
             sha512: b(13),
             avx: b(14),
             prefer_ymm: b(15),
+            skylake_x: b(16),
         }
     }
     #[cfg(not(target_arch = "x86_64"))]
@@ -244,9 +248,10 @@ fn probe() -> u32 {
     // Linux `zmm_exclusion_list`: Skylake-X, Ice Lake X / D / client /
     // L / NNPI, Tiger Lake L / client (intel-family.h).
     let prefer_ymm = intel6(&[0x55, 0x6a, 0x6c, 0x7d, 0x7e, 0x9d, 0x8c, 0x8d]);
+    let skylake_x = intel6(&[0x55]);
     [
         aes, sha, pclmul, ssse3, sse41, sse42, avx2, bmi2, adx, vaes, vpclmulqdq, gfni, avx512,
-        sha512, avx, prefer_ymm,
+        sha512, avx, prefer_ymm, skylake_x,
     ]
     .iter()
     .enumerate()

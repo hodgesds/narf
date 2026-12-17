@@ -296,7 +296,7 @@ pub fn hwaccel_status() -> HwAccelReport;     // what we're actually using
 | SHA-1 / SHA-2              | SHA-NI; AVX2 / SSSE3 fallbacks               | ARMv8 SHA-1 / SHA-2 / SHA-512 extensions      |
 | SHA-3 / SHAKE              | portable; four-way AVX2 / AVX-512VL Keccak for `sha3x4` | ARMv8.2 SHA-3 extension (`EOR3`, `RAX1`, …); two-way NEON or SHA-3 Keccak for `sha3x4` |
 | ML-KEM / ML-DSA transforms | AVX2 NTT, inverse NTT, products              | NEON NTT, inverse NTT, products                |
-| ChaCha20 / Poly1305        | SSSE3 / AVX2 / AVX-512                       | NEON                                          |
+| ChaCha20 / Poly1305        | SSSE3 / AVX2 / AVX-512 (ChaCha20); radix-2^64 scalar, AVX / AVX2 / AVX-512F radix-2^26 (Poly1305, runs of 288 bytes and more) | NEON                                          |
 | CRC32C / CRC32 / CRC-T10DIF / CRC64 | SSE4.2 `crc32`; PCLMULQDQ / VPCLMULQDQ (`ymm`, `zmm`) folding | CRC32 instructions; PMULL folding (PMULL-8 for CRC-T10DIF without PMULL-64) |
 | RNG                        | `RDSEED`                                     | `RNDR` / `RNDRRS` (ARMv8.5)                   |
 
