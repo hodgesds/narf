@@ -957,12 +957,14 @@ impl SizeClass {
     /// Sum per-CPU telemetry modulo 2^64, preserving the old global counter's
     /// wraparound semantics without putting a shared RMW on the fast path.
     fn magazine_counts(&self) -> (u64, u64) {
-        self.possible_magazines().iter().fold((0, 0), |(hits, misses), mag| {
-            (
-                hits.wrapping_add(mag.hit_count.load(Ordering::Relaxed)),
-                misses.wrapping_add(mag.miss_count.load(Ordering::Relaxed)),
-            )
-        })
+        self.possible_magazines()
+            .iter()
+            .fold((0, 0), |(hits, misses), mag| {
+                (
+                    hits.wrapping_add(mag.hit_count.load(Ordering::Relaxed)),
+                    misses.wrapping_add(mag.miss_count.load(Ordering::Relaxed)),
+                )
+            })
     }
 }
 

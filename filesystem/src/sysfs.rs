@@ -701,7 +701,8 @@ impl Kobject {
     /// when their backing object is finally reclaimed.
     pub fn remove_child(&self, name: &str) -> bool {
         // The removed child drops here, after the lock is released.
-        self.change_nodes(name, |nodes| nodes.remove_child(name)).is_some()
+        self.change_nodes(name, |nodes| nodes.remove_child(name))
+            .is_some()
     }
 
     /// Add (or replace) a symlink child `name` pointing at `target`.
@@ -719,7 +720,8 @@ impl Kobject {
 
     /// Remove a discovery link when its backing device is unregistered.
     pub fn remove_symlink(&self, name: &str) -> bool {
-        self.change_nodes(name, |nodes| nodes.symlinks.remove(name)).is_some()
+        self.change_nodes(name, |nodes| nodes.symlinks.remove(name))
+            .is_some()
     }
 
     /// Install (or replace) the show callback of text attribute `name`.

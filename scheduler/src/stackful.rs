@@ -7379,7 +7379,9 @@ pub mod tests {
             return TestResult::Fail("ticks from user mode did not end the grace period");
         }
         if !DESTROYED.load(Ordering::Acquire) {
-            return TestResult::Fail("the grace period ended without destroying the retired object");
+            return TestResult::Fail(
+                "the grace period ended without destroying the retired object",
+            );
         }
         TestResult::Pass
     }

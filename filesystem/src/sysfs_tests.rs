@@ -3615,8 +3615,8 @@ kernel_test_in!("filesystem/sysfs", smoke_sysfs_rtc_device);
 /// a directory any number of times leaks nothing. It used to leak every
 /// child and link name on every call.
 fn smoke_sysfs_iter_names_are_owned() -> TestResult {
-    use alloc::borrow::Cow;
     use crate::DirOps;
+    use alloc::borrow::Cow;
     let node = Kobject::new_root("iter-owned");
     let _child = Kobject::new_child(node.clone(), "child");
     node.add_symlink("link", "../target");
@@ -3653,11 +3653,7 @@ fn index_fixture(root: &str) -> Arc<Kobject> {
     let _shared = Kobject::new_child(node.clone(), "shared");
     kobject_add_attr(&node, "shared", || "attr\n".into());
     kobject_add_attr(&node, "value", || "42\n".into());
-    crate::sysfs::kobject_add_bin_attr(
-        &node,
-        "blob",
-        crate::sysfs::bin_blob_read(b"bin".to_vec()),
-    );
+    crate::sysfs::kobject_add_bin_attr(&node, "blob", crate::sysfs::bin_blob_read(b"bin".to_vec()));
     node.add_symlink("link", "../target");
     node
 }
@@ -3672,15 +3668,16 @@ fn check_index_answers(node: &Arc<Kobject>) -> Result<(), &'static str> {
     if node.find_bin_attr_key("blob") != Some("blob") || node.find_bin_attr_key("value").is_some() {
         return Err("find_bin_attr_key does not find exactly the binary attribute");
     }
-    let dup = node.get_child("dup").ok_or("duplicate child name not found")?;
+    let dup = node
+        .get_child("dup")
+        .ok_or("duplicate child name not found")?;
     if dup.attr_show("which").as_deref() != Some("first\n") {
         return Err("a duplicate child name must resolve to the first registered");
     }
     if node.get_child("shared").is_none() || node.attr_show("shared").as_deref() != Some("attr\n") {
         return Err("a name shared by a child and an attribute lost one of them");
     }
-    if node.get_symlink("link").as_deref() != Some("../target")
-        || node.get_child("link").is_some()
+    if node.get_symlink("link").as_deref() != Some("../target") || node.get_child("link").is_some()
     {
         return Err("get_symlink / get_child mixed up the link");
     }
@@ -3756,7 +3753,9 @@ fn smoke_sysfs_index_follows_add_and_remove() -> TestResult {
     let r = (|| {
         dir.lookup("value").ok_or("fixture lookup")?;
         kobject_add_attr(&node, "late", || "late\n".into());
-        let late = dir.lookup("late").ok_or("attribute added after the index was built")?;
+        let late = dir
+            .lookup("late")
+            .ok_or("attribute added after the index was built")?;
         if read_text(&late).as_deref() != Some("late\n") {
             return Err("late attribute reads wrong");
         }
@@ -3823,9 +3822,9 @@ fn smoke_sysfs_index_readdir_in_hash_order() -> TestResult {
     let expected = crate::readdir_by_name_hash(names, 0, usize::MAX);
     let same = |a: &[crate::ReaddirEntry], b: &[crate::ReaddirEntry]| {
         a.len() == b.len()
-            && a.iter().zip(b).all(|(a, b)| {
-                a.name == b.name && a.file_type == b.file_type && a.next == b.next
-            })
+            && a.iter()
+                .zip(b)
+                .all(|(a, b)| a.name == b.name && a.file_type == b.file_type && a.next == b.next)
     };
     if !same(&all, &expected) {
         return TestResult::Fail("readdir order differs from kernfs hash order");

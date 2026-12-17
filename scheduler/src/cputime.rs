@@ -792,7 +792,11 @@ unsafe fn transition(next: impl FnOnce(ContextWord) -> ContextWord) -> ContextWo
             // it was handed another CID meanwhile: Linux changes a CID only
             // in a context switch, which always raises the event.
             // SAFETY: caller contract — `task` is live while installed.
-            unsafe { (*task).rseq.switch_in(switched || moved || cid_changed, moved) };
+            unsafe {
+                (*task)
+                    .rseq
+                    .switch_in(switched || moved || cid_changed, moved)
+            };
             // SAFETY: caller contract — `task` is live while installed.
             unsafe { (*task).note_arrive(switched, now, cpu, excluded_cycles(cell)) };
             // Speculative Store Bypass follows the task (Linux

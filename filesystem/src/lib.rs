@@ -7468,7 +7468,10 @@ impl MountLookupTable {
             })
         };
         if core::ptr::eq(dentry, Arc::as_ptr(&covering.root)) {
-            candidate(mount_path_leaf(&covering.path), Some(covering.path.as_str()))
+            candidate(
+                mount_path_leaf(&covering.path),
+                Some(covering.path.as_str()),
+            )
         } else {
             // A dropped dentry renders nothing, so nothing can match it.
             dentry
@@ -9330,9 +9333,8 @@ impl VfsRegistry {
         q: &'q [Mount],
         find: impl FnOnce(&MountLookupTable) -> Option<usize>,
     ) -> Result<Option<&'q Mount>, ()> {
-        let indexed = self.with_lookup(|table| {
-            find(table).map(|position| (position, table.mounts[position].id))
-        });
+        let indexed = self
+            .with_lookup(|table| find(table).map(|position| (position, table.mounts[position].id)));
         match indexed {
             Some(Some((position, id))) => match q.get(position) {
                 Some(mount) if mount.id == id => Ok(Some(mount)),
