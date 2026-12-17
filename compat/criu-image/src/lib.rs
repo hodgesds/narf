@@ -7,7 +7,8 @@
 //!
 //! Format grounding: upstream CRIU `criu/include/magic.h`,
 //! `criu/image.c` (`img_check_magic`/`img_write_magic`), and
-//! `images/{inventory,pstree,fdinfo,regfile,sk-inet,ext-file}.proto`
+//! `images/{inventory,pstree,fdinfo,regfile,sk-inet,ext-file,mm,vma,
+//! core,core-x86,creds,sa}.proto` and `criu/include/image.h`
 //! (checkpoint-restore/criu @ b4ebcc721708, 2026-12-14). Every magic and
 //! field number below is transcribed from those files; nothing is guessed.
 //!
@@ -32,6 +33,7 @@
 
 extern crate alloc;
 
+pub mod mm_core;
 pub mod restore;
 
 use alloc::string::String;
@@ -220,6 +222,13 @@ pub enum Refusal {
     /// An fd restore must refuse, with the fd and the reason named:
     /// GPU/device fds, io_uring rings, BPF maps, connected TCP.
     UnsupportedFd { fd: u32, what: String },
+    /// A decoded mm/core feature outside the slice-1 subset, named
+    /// (seccomp filter, rseq, AIO ring, CET, non-x86_64 march, …).
+    UnsupportedImage { what: String },
+    /// Semantically invalid mm/core image (overlapping VMAs, RIP/SP
+    /// outside any VMA, creds wider than the caller's, XSAVE state
+    /// wider than the CPU, …). Named, never approximated.
+    InvalidImage { what: String },
 }
 
 impl fmt::Display for Refusal {
@@ -266,6 +275,10 @@ impl fmt::Display for Refusal {
             Self::UnsupportedFd { fd, what } => {
                 write!(f, "fd {fd}: refusing to restore {what}")
             }
+            Self::UnsupportedImage { what } => {
+                write!(f, "refusing to restore {what}")
+            }
+            Self::InvalidImage { what } => write!(f, "invalid image: {what}"),
         }
     }
 }
@@ -333,7 +346,7 @@ pub fn parse_image(bytes: &[u8]) -> Result<Image<'_>> {
     Ok(Image { kind, entries })
 }
 
-fn expect_kind<'a>(bytes: &'a [u8], expected: ImageKind) -> Result<Image<'a>> {
+pub(crate) fn expect_kind<'a>(bytes: &'a [u8], expected: ImageKind) -> Result<Image<'a>> {
     let image = parse_image(bytes)?;
     if image.kind != expected {
         return Err(Refusal::WrongKind {
@@ -346,13 +359,13 @@ fn expect_kind<'a>(bytes: &'a [u8], expected: ImageKind) -> Result<Image<'a>> {
 
 /// Minimal protobuf wire reader: varint / 64-bit / length-delimited /
 /// 32-bit fields. Groups (wire 3/4) and reserved wire types refuse.
-struct Wire<'a> {
+pub(crate) struct Wire<'a> {
     bytes: &'a [u8],
     at: usize,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Value<'a> {
+pub(crate) enum Value<'a> {
     Varint(u64),
     Fixed64(u64),
     Bytes(&'a [u8]),
@@ -360,11 +373,11 @@ enum Value<'a> {
 }
 
 impl<'a> Wire<'a> {
-    fn new(bytes: &'a [u8]) -> Self {
+    pub(crate) fn new(bytes: &'a [u8]) -> Self {
         Self { bytes, at: 0 }
     }
 
-    fn varint(&mut self) -> Result<u64> {
+    pub(crate) fn varint(&mut self) -> Result<u64> {
         let mut value: u64 = 0;
         for i in 0..10 {
             let byte = *self.bytes.get(self.at).ok_or(Refusal::BadWire {
@@ -387,7 +400,7 @@ impl<'a> Wire<'a> {
     }
 
     /// Next `(field_number, value)`, or `None` at a clean entry end.
-    fn next(&mut self) -> Result<Option<(u32, Value<'a>)>> {
+    pub(crate) fn next(&mut self) -> Result<Option<(u32, Value<'a>)>> {
         if self.at >= self.bytes.len() {
             return Ok(None);
         }
@@ -445,7 +458,7 @@ impl<'a> Wire<'a> {
     }
 }
 
-fn as_u32(message: &'static str, field: u32, value: Value<'_>) -> Result<u32> {
+pub(crate) fn as_u32(message: &'static str, field: u32, value: Value<'_>) -> Result<u32> {
     match value {
         Value::Varint(v) => u32::try_from(v).map_err(|_| Refusal::BadWire {
             reason: "uint32 field overflows",
@@ -454,18 +467,18 @@ fn as_u32(message: &'static str, field: u32, value: Value<'_>) -> Result<u32> {
     }
 }
 
-fn as_u64(message: &'static str, field: u32, value: Value<'_>) -> Result<u64> {
+pub(crate) fn as_u64(message: &'static str, field: u32, value: Value<'_>) -> Result<u64> {
     match value {
         Value::Varint(v) => Ok(v),
         _ => Err(Refusal::UnknownField { message, field }),
     }
 }
 
-fn as_bool(message: &'static str, field: u32, value: Value<'_>) -> Result<bool> {
+pub(crate) fn as_bool(message: &'static str, field: u32, value: Value<'_>) -> Result<bool> {
     Ok(as_u64(message, field, value)? != 0)
 }
 
-fn as_str<'a>(message: &'static str, field: u32, value: Value<'a>) -> Result<&'a str> {
+pub(crate) fn as_str<'a>(message: &'static str, field: u32, value: Value<'a>) -> Result<&'a str> {
     match value {
         Value::Bytes(b) => core::str::from_utf8(b).map_err(|_| Refusal::BadWire {
             reason: "string field is not UTF-8",
