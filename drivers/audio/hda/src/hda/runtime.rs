@@ -2667,12 +2667,92 @@ pub(super) const fn is_dsp_only_class(class: u32) -> bool {
     class == 0x040100
 }
 
+/// The `_DSD` device-properties UUID, in ACPI buffer byte order
+/// (same constant as the usbpd fwnode backend).
+const DEVICE_PROPERTIES_UUID: [u8; 16] = [
+    0x14, 0xd8, 0xff, 0xda, 0xba, 0x6e, 0x8c, 0x4d, 0x8a, 0x91, 0xbc, 0x9b, 0xbf, 0x4a, 0xa3, 0x01,
+];
+
+/// One integer `_DSD` device property of `path`, if present
+/// (Linux `fwnode_property_read_u32` over the ACPI fwnode: an
+/// integer, or a package whose first element is one).
+fn dsd_property_u32(path: &str, name: &str) -> Option<u32> {
+    let dsd = narf_aml::eval::evaluate_object(&alloc::format!("{path}._DSD"), &[]).ok()?;
+    let narf_aml::Value::Package(dsd) = dsd else {
+        return None;
+    };
+    for pair in dsd.chunks_exact(2) {
+        let (narf_aml::Value::Buffer(uuid), narf_aml::Value::Package(props)) = (&pair[0], &pair[1])
+        else {
+            continue;
+        };
+        if uuid.as_slice() != DEVICE_PROPERTIES_UUID {
+            continue;
+        }
+        for prop in props {
+            let narf_aml::Value::Package(kv) = prop else {
+                continue;
+            };
+            let [narf_aml::Value::String(key), value] = kv.as_slice() else {
+                continue;
+            };
+            if key != name {
+                continue;
+            }
+            let value = match value {
+                narf_aml::Value::Integer(v) => *v,
+                narf_aml::Value::Package(items) => match items.first() {
+                    Some(narf_aml::Value::Integer(v)) => *v,
+                    _ => return None,
+                },
+                _ => return None,
+            };
+            return u32::try_from(value).ok();
+        }
+    }
+    None
+}
+
+/// SoundWire link mask from the ACPI `SNDW` scan (Linux
+/// `sdw_intel_acpi_scan`, #4130 slice 1 remainder): the `SNDW`
+/// device under `HDAS` (child or grandchild), identified by
+/// its `_ADR` link-type field, and its `mipi-sdw-manager-list`
+/// / `mipi-sdw-master-count` `_DSD` properties. Scanned once
+/// and cached: the namespace does not change after boot, and
+/// probe may run per function. No `SNDW` device, a wrong
+/// `_ADR`, or no usable property all read as no links.
+fn sdw_link_mask() -> u32 {
+    static CACHED: IrqSafeSpinLock<Option<u32>> = IrqSafeSpinLock::new(None);
+    if let Some(mask) = *CACHED.lock() {
+        return mask;
+    }
+    let mut paths: Vec<alloc::string::String> = Vec::new();
+    narf_aml::for_each_device(|node| {
+        if node.path.ends_with(".SNDW") {
+            paths.push(node.path.clone());
+        }
+    });
+    let mut mask = 0;
+    for path in &paths {
+        let adr = narf_aml::eval::evaluate_object(&alloc::format!("{path}._ADR"), &[]);
+        if !matches!(adr, Ok(narf_aml::Value::Integer(v)) if crate::sof::is_sdw_controller_adr(v)) {
+            continue;
+        }
+        mask = crate::sof::sdw_link_mask(
+            dsd_property_u32(path, "mipi-sdw-manager-list"),
+            dsd_property_u32(path, "mipi-sdw-master-count"),
+        );
+        break;
+    }
+    *CACHED.lock() = Some(mask);
+    mask
+}
+
 /// The Intel DSP selection for this function (Linux
 /// `snd_intel_dsp_driver_probe`, [`crate::sof::decide`]) over the
-/// NHLT endpoints parsed at boot. The SoundWire ACPI scan does
-/// not exist yet, so `sdw_link_mask` is 0 — Linux's answer with
-/// SoundWire support compiled out. The `dsp_driver` override is
-/// the `snd_intel_dspcfg.dsp_driver` parameter.
+/// NHLT endpoints parsed at boot and the ACPI `SNDW` scan. The
+/// `dsp_driver` override is the `snd_intel_dspcfg.dsp_driver`
+/// parameter.
 fn dsp_decision(device: &BusDevice) -> crate::sof::Decision {
     let mut eps = [narf_acpi::NhltEndpoint::default(); narf_acpi::MAX_NHLT_ENDPOINTS];
     let n = narf_acpi::copy_nhlt_endpoints(&mut eps);
@@ -2685,11 +2765,12 @@ fn dsp_decision(device: &BusDevice) -> crate::sof::Decision {
             virtual_bus_id: src.virtual_bus_id,
         };
     }
-    let links = if narf_acpi::is_nhlt_known() {
+    let mut links = if narf_acpi::is_nhlt_known() {
         crate::sof::LinkSummary::from_endpoints(&reduced[..n])
     } else {
         crate::sof::LinkSummary::default()
     };
+    links.sdw_link_mask = sdw_link_mask();
     crate::sof::decide(
         device.id.vendor,
         device.id.device,
