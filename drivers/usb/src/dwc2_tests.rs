@@ -238,3 +238,128 @@ fn smoke_dwc2_dt_parse_and_fifo_plan() -> TestResult {
     TestResult::Pass
 }
 kernel_test_in!("drivers/usb/dwc2", smoke_dwc2_dt_parse_and_fifo_plan);
+
+fn smoke_dwc2_host_init_and_channels() -> TestResult {
+    let blob = pi_tree();
+    let node = match find_dt(&blob) {
+        Ok(node) => node,
+        Err(_) => return TestResult::Fail("pi node for host init"),
+    };
+    let core = match decode_core(0x4f54_280a, HWCFG2_PI, HWCFG3_PI) {
+        Ok(core) => core,
+        Err(_) => return TestResult::Fail("core for host init"),
+    };
+    let plan = match fifo_plan(&node, &core) {
+        Ok(Some(plan)) => plan,
+        _ => return TestResult::Fail("plan for host init"),
+    };
+    // Periodic TX is the first stated TX FIFO: 512 words
+    // starting after RX+NP-TX (590).
+    if plan.hptxfsiz != Some(512 | (590 << 16)) {
+        return TestResult::Fail("hptxfsiz encoding");
+    }
+    let model = Model::new();
+    model.preset(regs::GUSBCFG, GUSBCFG_FORCEDEVMODE | (1 << 3));
+    model.preset(regs::GAHBCFG, GAHBCFG_GLBL_INTR_EN);
+    let mut host = match host_init(&Shared(model.clone()), &node, &core, Some(&plan)) {
+        Ok(host) => host,
+        Err(_) => return TestResult::Fail("host init must succeed"),
+    };
+    let writes = model.writes();
+    // Force-host set, force-device cleared, unrelated bits
+    // preserved; FIFO partition programmed; every irq
+    // level masked.
+    if writes[0] != (regs::GUSBCFG, GUSBCFG_FORCEHOSTMODE | (1 << 3))
+        || !writes.contains(&(regs::GRXFSIZ, 558))
+        || !writes.contains(&(regs::GNPTXFSIZ, 32 | (558 << 16)))
+        || !writes.contains(&(regs::HPTXFSIZ, 512 | (590 << 16)))
+        || !writes.contains(&(regs::GAHBCFG, 0))
+        || !writes.contains(&(regs::GINTMSK, 0))
+        || !writes.contains(&(regs::HAINTMSK, 0))
+    {
+        return TestResult::Fail("host init programming");
+    }
+    // All 8 channels halt-requested and masked.
+    for ch in 0..8u8 {
+        if !writes.contains(&(regs::hc(ch, regs::HCCHAR), hcchar::CHDIS | hcchar::CHENA))
+            || !writes.contains(&(regs::hc(ch, regs::HCINTMSK), 0))
+            || !writes.contains(&(regs::hc(ch, regs::HCINT), hcint::ALL))
+        {
+            return TestResult::Fail("channel halt/mask");
+        }
+    }
+    // Refusals write nothing: no FIFO plan, and a
+    // device-only core.
+    let bare = Model::new();
+    if host_init(&Shared(bare.clone()), &node, &core, None) != Err(Dwc2Error::NoFifoPlan)
+        || !bare.writes().is_empty()
+    {
+        return TestResult::Fail("no fifo plan refused untouched");
+    }
+    let dev_only = CoreInfo { op_mode: 4, ..core };
+    if host_init(&Shared(bare.clone()), &node, &dev_only, Some(&plan))
+        != Err(Dwc2Error::NotHostCapable)
+        || !bare.writes().is_empty()
+    {
+        return TestResult::Fail("device-only refused untouched");
+    }
+    // Allocator: first-fit, exhaustion, double-free.
+    let mut pool = ChannelPool::new(2);
+    if pool.alloc() != Some(0) || pool.alloc() != Some(1) || pool.alloc().is_some() {
+        return TestResult::Fail("pool alloc/exhaust");
+    }
+    if !pool.free(0) || pool.free(0) || pool.free(2) || pool.alloc() != Some(0) {
+        return TestResult::Fail("pool free/realloc");
+    }
+    if host.channels.alloc() != Some(0) || host.channels.in_use() != 1 {
+        return TestResult::Fail("host pool sized from hwcfg");
+    }
+    // Channel codec: bulk IN ep2, addr 5, 512 MPS.
+    let cfg = ChannelConfig {
+        dev_addr: 5,
+        ep_num: 2,
+        ep_in: true,
+        ep_type: EpType::Bulk,
+        max_packet: 512,
+        multi_count: 1,
+        low_speed: false,
+        odd_frame: false,
+    };
+    let expect_hcchar = 512 | (2 << 11) | hcchar::EPDIR_IN | (2 << 18) | (1 << 20) | (5 << 22);
+    if cfg.hcchar() != Ok(expect_hcchar) {
+        return TestResult::Fail("hcchar encoding");
+    }
+    let xfer = TransferSize {
+        size: 1024,
+        packets: 2,
+        pid: Pid::Data1,
+    };
+    if xfer.hctsiz() != Ok(1024 | (2 << 19) | (2 << 29)) {
+        return TestResult::Fail("hctsiz encoding");
+    }
+    // Out-of-field parameters refuse, and program_channel
+    // writes HCTSIZ before the enabling HCCHAR.
+    if (ChannelConfig {
+        dev_addr: 128,
+        ..cfg
+    })
+    .hcchar()
+        != Err(Dwc2Error::BadChannel)
+        || (TransferSize { packets: 0, ..xfer }).hctsiz() != Err(Dwc2Error::BadChannel)
+    {
+        return TestResult::Fail("bad channel params refused");
+    }
+    let prog = Model::new();
+    if program_channel(&Shared(prog.clone()), 0, &cfg, &xfer).is_err() {
+        return TestResult::Fail("program channel");
+    }
+    let pw = prog.writes();
+    if pw.len() != 4
+        || pw[2] != (regs::hc(0, regs::HCTSIZ), 1024 | (2 << 19) | (2 << 29))
+        || pw[3] != (regs::hc(0, regs::HCCHAR), expect_hcchar | hcchar::CHENA)
+    {
+        return TestResult::Fail("program channel order");
+    }
+    TestResult::Pass
+}
+kernel_test_in!("drivers/usb/dwc2", smoke_dwc2_host_init_and_channels);
