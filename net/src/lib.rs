@@ -1298,6 +1298,13 @@ pub struct TxMeta {
     /// but must force one before their ring becomes full. `false` is a flush
     /// boundary and preserves the ordinary single-frame latency path.
     pub more: bool,
+    /// IPsec offload (`xfrm_offload`): the frame is an ESP packet whose
+    /// payload is still in the clear, for the device bound to the SA to
+    /// encrypt, or a packet for a packet-offload SA. Only the interface
+    /// that [`crate::xfrm::device::XfrmTxOffload::ifindex`] names gets it
+    /// as is; any other encrypts in software or drops it (see
+    /// [`crate::xfrm::device`]).
+    pub xfrm: Option<crate::xfrm::device::XfrmTxOffload>,
 }
 
 impl TxMeta {
@@ -1308,6 +1315,7 @@ impl TxMeta {
             tso_mss: None,
             vlan_tag: None,
             more: false,
+            xfrm: None,
         }
     }
 
@@ -1318,6 +1326,7 @@ impl TxMeta {
             tso_mss: None,
             vlan_tag: None,
             more: false,
+            xfrm: None,
         }
     }
 
@@ -1328,6 +1337,7 @@ impl TxMeta {
             tso_mss: Some(mss),
             vlan_tag: None,
             more: false,
+            xfrm: None,
         }
     }
 

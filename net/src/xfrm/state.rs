@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-2.0-only
 // SPDX-FileCopyrightText: NARF contributors
+// Copyright (c) 2015 secunet Security Networks AG
 // Linux sources for portions of this file:
 // - net/xfrm/xfrm_state.c (GPL-2.0-only)
 //   Derived work from Linux: https://github.com/torvalds/linux/blob/v7.3-rc4/net/xfrm/xfrm_state.c
@@ -13,7 +14,10 @@
 // - net/ipv4/ah4.c (GPL-2.0-only)
 //   Derived work from Linux: https://github.com/torvalds/linux/blob/v7.3-rc4/net/ipv4/ah4.c
 //   Original authors: none named in the Linux source file header at v7.3-rc4 — see history: https://github.com/torvalds/linux/commits/v7.3-rc4/net/ipv4/ah4.c
-// Modified for NARF. Attribution updated 2026-12-16.
+// - net/xfrm/xfrm_device.c (GPL-2.0-or-later)
+//   Derived work from Linux: https://github.com/torvalds/linux/blob/v7.3-rc4/net/xfrm/xfrm_device.c
+//   Original authors: Steffen Klassert <steffen.klassert@secunet.com>
+// Modified for NARF. Attribution updated 2026-12-17.
 // License texts are in the repository LICENSES directory.
 
 //! The Security Association Database (RFC 4301 §4.4.2, Linux
@@ -179,6 +183,10 @@ pub struct XfrmState {
     dying: AtomicBool,
     pub if_id: AtomicU32,
     pub dynm: IrqSafeSpinLock<StateDyn>,
+    /// `x->xso`: the device the SA is offloaded to (`XFRMA_OFFLOAD_DEV`),
+    /// `None` in software. Set before the SA is published; cleared by
+    /// [`super::device::state_release`].
+    pub xso: IrqSafeSpinLock<Option<super::device::DevOffload>>,
 }
 
 impl core::fmt::Debug for XfrmState {
@@ -369,6 +377,7 @@ impl XfrmState {
                 next_keepalive: now + u64::from(cfg.nat_keepalive_interval),
                 new_mapping: 0,
             }),
+            xso: IrqSafeSpinLock::new(None),
         });
         Ok(x)
     }
@@ -450,7 +459,18 @@ impl XfrmState {
                 next_keepalive: 0,
                 new_mapping: 0,
             }),
+            xso: IrqSafeSpinLock::new(None),
         })
+    }
+
+    /// The SA's device binding (`x->xso`), if offloaded.
+    pub fn offload(&self) -> Option<super::device::DevOffload> {
+        *self.xso.lock()
+    }
+
+    /// `x->xso.type == XFRM_DEV_OFFLOAD_PACKET`.
+    pub fn packet_offload(&self) -> bool {
+        self.offload().is_some_and(|o| o.is_packet())
     }
 
     pub fn dir(&self) -> u8 {
@@ -540,6 +560,10 @@ impl XfrmState {
     /// a state past a hard byte / packet limit (it expires on the next
     /// tick), warn once past a soft one.
     pub fn check_expire(&self) -> Result<(), ()> {
+        // A packet-offload SA's counters are the device's.
+        if self.packet_offload() {
+            super::device::state_update_stats(self);
+        }
         let soft = {
             let mut d = self.dynm.lock();
             if d.curlft.use_time == 0 {
@@ -660,6 +684,12 @@ impl NetXfrm {
     }
 
     /// The SA with `serial`, if still in the SAD.
+    /// The first SA for which `f` holds (the IPsec offload fallback finds
+    /// an SA by its device binding).
+    pub(crate) fn state_find_by(&self, f: impl Fn(&XfrmState) -> bool) -> Option<Arc<XfrmState>> {
+        self.sad.lock().states.iter().find(|x| f(x)).cloned()
+    }
+
     pub fn state_by_serial(&self, serial: u64) -> Option<Arc<XfrmState>> {
         self.sad
             .lock()
@@ -829,11 +859,12 @@ impl NetXfrm {
             );
         }
         sad.states.push(x.clone());
-        let removed = acq.is_some_and(|a| Self::remove_locked(&mut sad, &a));
+        let removed = acq.filter(|a| Self::remove_locked(&mut sad, a));
         drop(sad);
         super::active_add(1);
-        if removed {
+        if let Some(a) = removed {
             super::active_sub(1);
+            super::device::state_release(&a);
         }
         arm_tick();
         Ok(())
@@ -857,6 +888,7 @@ impl NetXfrm {
             sad.states.push(x.clone());
             Self::remove_locked(&mut sad, &x1);
             drop(sad);
+            super::device::state_release(&x1);
             arm_tick();
             return Ok(x.clone());
         }
@@ -894,6 +926,9 @@ impl NetXfrm {
         if x1.dynm.lock().curlft.use_time != 0 {
             let _ = x1.check_expire();
         }
+        // The update's SA is dropped: it leaves its device.
+        x.kill();
+        super::device::state_release(x);
         arm_tick();
         Ok(x1)
     }
@@ -913,6 +948,7 @@ impl NetXfrm {
         let removed = Self::remove_locked(&mut self.sad.lock(), x);
         if removed {
             super::active_sub(1);
+            super::device::state_release(x);
             x.delete_tunnel();
         }
         removed
@@ -934,6 +970,7 @@ impl NetXfrm {
         }
         super::active_sub(gone.len());
         for x in &gone {
+            super::device::state_release(x);
             x.delete_tunnel();
         }
         gone.len()
@@ -1020,10 +1057,21 @@ impl NetXfrm {
         let mut best: Option<Arc<XfrmState>> = None;
         let mut acquire_in_progress = false;
         let mut error = 0;
+        // A packet-offload policy takes only packet-offload SAs on its
+        // device; a software one never takes those.
+        let pol_xdo = pol.offload().filter(|o| o.is_packet());
+        let offload_ok = |x: &XfrmState| match (&pol_xdo, x.offload()) {
+            (Some(p), Some(o)) => o.is_packet() && o.ifindex == p.ifindex,
+            (Some(_), None) => false,
+            (None, o) => !o.is_some_and(|o| o.is_packet()),
+        };
         {
             let sad = self.sad.lock();
             for wildcard in [false, true] {
                 for x in &sad.states {
+                    if !offload_ok(x) {
+                        continue;
+                    }
                     let addr_ok = if wildcard {
                         addr_equal(&x.daddr, daddr, encap_family)
                     } else {
@@ -1123,9 +1171,17 @@ impl NetXfrm {
             XFRM_SA_DIR_OUT,
             acq_expires,
         );
+        if let Some(xdo) = &pol_xdo {
+            if let Err(e) = super::device::state_add_acquire(&x, xdo) {
+                x.kill();
+                return Found::None(e);
+            }
+        }
         let delivered = super::netlink::send_acquire(self.net_ns_id, &x, tmpl, pol);
         if !super::km_delivered(delivered) {
             self.inc(super::Mib::AcquireError);
+            super::device::state_release(&x);
+            x.kill();
             return Found::None(ESRCH);
         }
         self.sad.lock().states.push(x);
@@ -1248,6 +1304,7 @@ pub fn tick() {
 pub fn tick_at(now: u64) {
     for n in super::all_nets() {
         for x in n.states() {
+            super::device::state_update_stats(&x);
             match state_timer(&x, now) {
                 Verdict::Keep => {}
                 Verdict::Soft => {

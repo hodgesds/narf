@@ -863,6 +863,10 @@ RX checksum results; decomposition into DMA parts discards metadata.
 `Interface::offloads() -> OffloadCapabilities` reports the implemented frame-ring
 profile: TCP/UDP TX checksum, RX checksum reporting, maximum TSO frame bytes
 (zero means unsupported), and VLAN insertion. The default advertises none.
+`TxMeta::xfrm` (`Option<xfrm::device::XfrmTxOffload>`, Linux `xfrm_offload`)
+is an IPsec offload request; the stack sets it only towards a device with
+`XfrmDevOps` and checks it on transmit (§3.6c), and the copy-mode transmit
+paths refuse a frame that carries one.
 Producers must negotiate before setting `TxMeta`. Packets contain ordinary wire
 headers; drivers prepare hardware checksum seeds, validate lengths and reject
 unsupported requests rather than transmit partially checksummed packets.
@@ -2382,7 +2386,8 @@ encapsulations).
   `-EOPNOTSUPP`, as on Linux with both built in). `UDP_ENCAP` takes 0,
   `UDP_ENCAP_ESPINUDP` and `UDP_ENCAP_L2TPINUDP`, and `getsockopt`
   reports it. `/proc/net/xfrm_stat` shows the namespace's `Mib`
-  counters.
+  counters (Linux 7.3's 32, through `XfrmInIptfsError` and
+  `XfrmOutNoQueueSpace`).
 - **PF_KEY v2.** `net/src/key/` is `net/key/af_key.c` (RFC 2367 with
   the KAME `SADB_X_*` extensions) over the same SAD and SPD.
   `key::PfkeySock::create(ns, rcvbuf, sndbuf)` is a socket past
@@ -2409,11 +2414,77 @@ encapsulations).
   `aalg_list`/`ealg_list`/`calg_list` PF_KEY ids (`key::algs`), probed
   against `narf_crypto::api` at `SADB_REGISTER`; AEADs are not
   nameable, as on Linux.
-- **Not yet:** hardware offload (`XFRMA_OFFLOAD_DEV`), bundle caching,
+- **Device offload** (`device.rs`, `xfrm_device.c`, `esp4_offload.c`).
+  `NETIF_F_HW_ESP{,_BIT}` (50), `NETIF_F_HW_ESP_TX_CSUM{,_BIT}` (51) and
+  `NETIF_F_GSO_ESP{,_BIT}` (31) are driver feature bits
+  (`iface::set_hw_features`; ethtool's `esp-hw-offload` names them). A
+  driver implements `XfrmDevOps` (`state_add(x, xso) -> Result<handle,
+  errno>`, `state_delete`, `state_free`, `offload_ok`, `has_advance_esn` /
+  `state_advance_esn`, `state_update_stats`, `has_policy_ops` /
+  `policy_add` / `policy_delete` / `policy_free`) and installs it with
+  `set_xfrmdev_ops(name, ops)` before it advertises `NETIF_F_HW_ESP`
+  (`clear_xfrmdev_ops` first deletes what is bound; `xfrmdev_ops(ifindex)`).
+  `XFRMA_OFFLOAD_DEV` (`UserOffload`, `struct xfrm_user_offload`) on
+  NEWSA/UPDSA calls `state_add` after Linux's checks and errnos (unknown
+  flags, `XFRM_OFFLOAD_INBOUND` against `XFRMA_SA_DIR`, inbound with an
+  `if_id`, TFC padding: `-EINVAL`; an unknown ifindex: the route to the
+  peer picks the device; no route or no ops: crypto offload stays in
+  software, packet offload is `-EINVAL`; ESN without `advance_esn` or a
+  protocol other than ESP: `-EINVAL`; the driver's `-EOPNOTSUPP` leaves
+  crypto offload in software, any other errno fails). The binding
+  (`DevOffload`, `XfrmState::offload()`) is echoed in GETSA, dumps and
+  notifications. NEWPOLICY takes `XFRM_OFFLOAD_PACKET` only
+  (`policy_add`; `-EINVAL` otherwise, for an unknown ifindex or without
+  policy ops); packet-offload policies are looked up first and select
+  only packet-offload SAs on their device. A refused, replaced, deleted
+  or flushed SA or policy leaves the device (`state_delete` then
+  `state_free`). Transmit: an SA whose route leaves through its device
+  (`offload_ok`: one SA in the bundle, ESP, not ESP-in-TCP nor IPv6
+  ESP-in-UDP, within `xfrm_state_mtu`, IPv4 without options or IPv6
+  without extension headers, the driver's `offload_ok`) hands the driver
+  the ESP packet with its payload in the clear, the IV set to the 64-bit
+  sequence number and an empty ICV, and `TxMeta::xfrm` (`XfrmTxOffload`,
+  12 bytes: the bound ifindex, the driver's `u32` handle, the ESP offset
+  from the network header, next header and offload type; `seq(frame)`
+  reads `xo->seq` back from the IV). Otherwise the stack encrypts.
+  `validate_xmit(dev, frame, xo)` (`validate_xmit_xfrm`) encrypts a
+  crypto-offload frame in software when it reaches another device or one
+  with `esp-hw-offload` off, and drops a packet-offload frame on another
+  device. Packet offload: the stack routes the clear packet through the
+  SA's device towards its peer; with no way through the device it is
+  `XfrmOutError`. Receive: the driver delivers a frame it processed
+  inside `netif_receive_xfrm(XfrmRxOffload { state, status }, deliver)`
+  (`CRYPTO_DONE` with `CRYPTO_SUCCESS` or the `CRYPTO_*_AUTH_FAILED` /
+  `CRYPTO_INVALID_*` bits). xfrm input checks the SA (dead:
+  `XfrmInStateInvalid`), the status (an authentication failure counts
+  `integrity_failed` and `XfrmInStateProtoError`; an invalid protocol
+  `XfrmInStateProtoError`; anything else `XfrmInBufferError`), the replay
+  window and lifetimes, and strips the ESP framing without the AEAD. A
+  verdict naming an SA of another SPI, address, namespace or receiving
+  device is discarded (the packet is then treated as ciphertext). A
+  packet-offload verdict passes the inbound policy check
+  (`__xfrm_policy_check2`). `NETDEV_DOWN` of a device with
+  `NETIF_F_HW_ESP` and `NETDEV_UNREGISTER` delete its SAs and policies
+  (`xfrm_dev_state_flush` / `xfrm_dev_policy_flush`); `NETDEV_REGISTER` /
+  `NETDEV_FEAT_CHANGE` refuse `NETIF_F_HW_ESP` without ops and
+  `NETIF_F_HW_ESP_TX_CSUM` without `NETIF_F_HW_ESP`. Packet-offload SAs
+  take their lifetime counters from `state_update_stats` (GETSA, dumps,
+  the timer, `/proc/net/xfrm_stat`). An ACQUIRE through a packet-offload
+  policy gives the device the larval state (`XFRM_DEV_OFFLOAD_FLAG_ACQ`)
+  and names the device. MIGRATE and MIGRATE_STATE take
+  `XFRMA_OFFLOAD_DEV` for the new SAs; MIGRATE_STATE otherwise inherits
+  the old SA's binding unless `XFRM_MIGRATE_STATE_CLEAR_OFFLOAD`, and its
+  notification reports the request. Loadable modules cannot install
+  `XfrmDevOps`, so their frames take the software path. LINUX-GAP: the
+  receive verdict travels per CPU around the synchronous delivery, not in
+  the skb, so RPS steering to another CPU loses it (the packet then fails
+  its ICV check); no `NETIF_F_GSO_ESP` segmentation (an offload frame is
+  never segmented or fragmented); packet offload of a tunnel whose outer
+  family differs from the packet's is `XfrmOutError`.
+- **Not yet:** bundle caching,
   TCP MSS reduction for transforms, and the `replay_maxage` timer event
   (`XFRM_AE_CE`; the `replay_maxdiff` event `XFRM_AE_CR` is sent).
-  MIGRATE cannot move an SA onto packet offload (`XFRMA_OFFLOAD_DEV`
-  with `XFRM_OFFLOAD_PACKET` fails the copy). NARF has no IPv6
+  NARF has no IPv6
   forwarding path, so there is no IPv6 FWD policy check. PF_KEY has no
   `/proc/net/pfkey`, ignores `SADB_X_EXT_SEC_CTX` past its length
   check (no LSM), and its ACQUIRE carries the xfrm state's sequence
@@ -2421,7 +2492,8 @@ encapsulations).
 
 Kernel tests: `net/ipsec` (`net/src/xfrm/tests.rs`, `net/src/key/tests.rs`),
 `net/ipsec/ipcomp` (`net/src/xfrm/ipcomp_tests.rs`, vector from
-`vectors_ipcomp.py`), `net/ipsec/espintcp` (`net/src/xfrm/espintcp_tests.rs`).
+`vectors_ipcomp.py`), `net/ipsec/espintcp` (`net/src/xfrm/espintcp_tests.rs`),
+`net/ipsec/offload` (`net/src/xfrm/offload_tests.rs`, a model AES-GCM NIC).
 
 ### 3.7 In-kernel TCP socket calls and errno (`tcp_stack`)
 

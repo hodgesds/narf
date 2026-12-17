@@ -18,7 +18,10 @@
 > The built-in kTLS offload (`src/mlx5/ktls.rs`, §11) is likewise not
 > clean-room: it follows Linux `en_accel/ktls*.c`, `lib/crypto.c` and the
 > `mlx5_ifc.h` layouts (GPL-2.0 OR Linux-OpenIB; the file takes the
-> GPL-2.0 option and carries the upstream notices).
+> GPL-2.0 option and carries the upstream notices). So do the shared DEK
+> commands (`src/mlx5/dek.rs`) and the IPsec offload
+> (`src/mlx5/ipsec.rs`, §12), which follows `en_accel/ipsec*.c` and
+> `lib/aso.c`.
 
 ## 1. Purpose & scope
 
@@ -765,8 +768,10 @@ flow-steering tables Linux creates when RX is enabled
 Each offloaded direction gets one DEK: `CREATE_GENERAL_OBJECT` of type
 `ENCRYPTION_KEY` (0xc), purpose TLS, the key in `key[1]` (128-bit) or
 `key` (256-bit), the device PD (`mlx5_crypto_create_dek_key`; the bulk
-DEK pool is not ported). The command buffer is scrubbed when dropped;
-the key is never logged. TX adds a TIS with `tls_en` (Linux takes it from
+DEK pool is not ported). The DEK commands live in `src/mlx5/dek.rs`
+(`dek::create` / `dek::destroy` with a `DekPurpose`), shared with IPsec
+(§12.2). The command buffer is scrubbed when dropped; the key is never
+logged. TX adds a TIS with `tls_en` (Linux takes it from
 a pre-created pool; NARF creates it per connection), RX a TIR with
 `tls_en`, indirect dispatch over the channel RQT, `INVERTED_XOR8` and
 self-loopback blocked. `tls_dev_del` destroys them; a command status
@@ -819,3 +824,116 @@ retransmissions with both GCM key sizes, and runs RX through a lost
 segment to a confirmed resync. Every test ends with no DEK, TIS or TIR
 left in the model. None of it has run on silicon.
 
+## 12. IPsec offload (built-in, model-tested)
+
+`src/mlx5/ipsec.rs` implements `narf_net::xfrm::device::XfrmDevOps` the
+way Linux `mlx5e` does (`en_accel/ipsec.c`, `ipsec_offload.c`,
+`ipsec_fs.c`, `ipsec_rxtx.c`, `ipsec_stats.c`, `lib/aso.c`): crypto
+offload and transport-mode packet offload of `rfc4106(gcm(aes))` SAs,
+with packet-offload policies. It is **model-tested only**: the built-in
+datapath does not post its WQEs or read CQE metadata yet, and QEMU has
+no ConnectX. The device seam is the `IpsecHw` trait (command exec, a send
+WQE on the TX SQ, an ACCESS_ASO WQE on the ASO SQ, as `KtlsHw` is for
+kTLS).
+
+### 12.1 Capabilities and netdev
+
+`IpsecCaps::parse` reads `cmd_hca_cap.ipsec_offload` (0x46a),
+`log_max_dek`, `general_obj_types` (the IPsec object, type 0x13), the
+Ethernet `swp` / `insert_trailer` bits, the NIC flow-table
+`ipsec_decrypt` / `ipsec_encrypt` / `decap` / ESP-transport reformat
+bits and `ipsec_cap` (full / crypto offload, ESN, AES-GCM-128/256).
+`device_caps` is `mlx5_ipsec_device_caps` without tunnel, ESP-in-UDP,
+priority and RoCE support (`MLX5_IPSEC_CAP_CRYPTO`, `_PACKET_OFFLOAD`,
+`_ESN`); `Mlx5Ipsec::new` refuses a device without them (`EOPNOTSUPP`)
+and allocates the four steering counters. `build_netdev` installs the
+ops and turns on `esp-hw-offload`; `esp-tx-csum-hw-offload` and ESP GSO
+are not ported and stay off. `cleanup` detaches and frees the counters.
+
+### 12.2 SAs
+
+`state_add` is `mlx5e_xfrm_add_state`: an acquire-flow larval state
+takes nothing; otherwise `mlx5e_xfrm_validate_state` (AEAD
+`rfc4106(gcm(aes))` with a 128-bit ICV and a 128- or 256-bit key, no
+auth / crypt / comp, no TFC padding, no encapsulation, selector protocol
+0 / UDP / TCP, transport or tunnel mode; packet offload also needs a
+reqid, transport mode, a 32/64/128/256 inbound replay window, sane soft
+and hard lifetimes, and a hard packet limit under 2^31, one ASO round).
+A 256-bit key also needs the AES-GCM-256 capabilities, which Linux does
+not check. The SA gets an IPsec-purpose DEK (`dek.rs`, §11.2) and an
+IPsec object (salt, 16-byte ICV, ESN enable / MSB / overlap, the DEK;
+packet offload adds the ASO context: valid, INC_SN from the first
+sequence number outbound, replay protection inbound with ESN, the
+`remove_flow_pkt_cnt` countdown and its soft / hard arms, the ESN event
+arm, return register `reg_c_4`). The offload handle is the object id.
+`state_delete` stops inbound metadata naming the SA; `state_free`
+removes its rules, object and DEK. `state_advance_esn` recomputes the
+ESN window and, when the overlap bit moves, queries and modifies the
+object (`mlx5_modify_ipsec_obj`). `state_update_stats` adds the SA's
+ICV-failure counter to `integrity_failed` and, for packet offload, the
+device's packets and bytes (less the L2 and IP headers) to `curlft`.
+`handle_event` is `mlx5e_ipsec_handle_event` for an object-change
+event: it reads the ASO, reports a soft or hard packet lifetime to the
+stack (`check_expire`) and follows an ESN wrap (MSB / overlap, re-arm
+the ESN event through a bitwise ASO update, modify the object).
+
+### 12.3 Steering
+
+Tables are made on first use per direction and destroyed with their
+last user (`rx_get` / `tx_get`). RX: SA table (level 1; per SA: match
+addresses, SPI, ESP, no fragments; set `reg_b` and `reg_c_2` to
+`object id | BIT(31)`, crypto offload also `reg_c_4` = 0xAA; decrypt,
+count, packet offload removes the ESP transport header; miss → TIR), a
+status table (per SA drops for ICV and trailer syndromes, counted; crypto
+pass → TIR; packet pass (`reg_c_4` = ASO OK) → policy table; anything
+else dropped and counted) and a policy table (miss → TIR). TX: policy
+table (packet-offload policies set `reg_c_4` to the template reqid; miss
+→ SA table), SA table (crypto: addresses, SPI, ESP and the WQE's
+`FT_META_IPSEC` in `reg_a`; packet: `reg_c_4` = reqid and an ESP
+transport reformat; encrypt, count) and a status table that counts
+everything. Rules go into autogroups of 64 with the rule's criteria;
+the fixed rules sit at the table's tail. Linux's `setup_fte_addr6`
+matches the source under the destination mask and vice versa; NARF
+uses each address's own mask. `policy_add` is `mlx5e_xfrm_add_policy`
+(main type, at most one template, packet offload only, selector protocol
+0 / UDP / TCP, priority 0, allow or block; block drops and counts).
+
+### 12.4 Datapath
+
+`handle_tx` is `mlx5e_ipsec_handle_tx_skb` + `mlx5e_ipsec_tx_build_eseg`
+for a crypto-offload frame: it removes the trailer and ICV room the stack
+built, fixes the IP length and checksum, and returns the Ethernet
+segment (SWP offsets, `FT_META_IPSEC`, `INSERT_TRAILER` with the IP or
+L4 association) and the trailer, which `xmit` posts as an inline
+segment. The trailer is the stack's: Linux recomputes the padding from
+`skb->len`, which counts the L2 header. Packet-offload frames are sent
+plain. `rx_handle` is `mlx5e_ipsec_offload_handle_rx_skb`: CQE metadata
+with marker `0b10` names an inbound SA (`XfrmRxOffload`, status
+`CRYPTO_SUCCESS`) or counts `ipsec_rx_drop_sadb_miss`. `stats_strings`
+gives the `ethtool -S` names of `mlx5e_ipsec_hw_stats` (from the four
+counters; `ipsec_rx_drop_mismatch_sa_sel` stays 0, the selector check
+rule is not ported) and `mlx5e_ipsec_sw_stats`.
+
+Not ported: UDP encapsulation, tunnel-mode packet offload, policy
+priorities and chains, the RX SA-selector and replay-drop rules,
+eswitch / RoCE / multi-port, ESP TX checksum and GSO, and packet
+lifetimes of 2^31 or more.
+
+### 12.5 Validation
+
+`src/mlx5/ipsec_model.rs` models the firmware and the steering
+pipeline: it parses the DEK, IPsec object, flow table / group / entry,
+modify-header, reformat and counter commands from their `mlx5_ifc.h`
+layouts, refuses malformed ones, rules with values outside their
+group's criteria and the destruction of anything still referenced, and
+walks frames through the tables (count, modify registers, AES-GCM
+decrypt / encrypt with the DEK and salt, add / remove the ESP transport
+header, drop, forward) with the ASO's sequence number and packet
+countdown. Keys and salts live in scrubbed storage and leave with their
+object. `src/mlx5/ipsec_tests.rs` (group `drivers/net/mlx5/ipsec`) pins
+the layouts to Linux offsets, checks every validate refusal, runs crypto
+offload both ways against the software ESP (and a bad ICV into
+`integrity_failed`), packet offload with policies, decapsulation and a
+soft lifetime event, ESN advance for both types, and the netdev hookup.
+Every test ends with nothing left in the model. None of it has run on
+silicon.

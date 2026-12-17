@@ -535,6 +535,9 @@ pub enum VmdqError {
     /// RSS config not built for exactly `QUEUES_PER_POOL` queues,
     /// or its table names a queue outside the pool.
     BadRssQueues,
+    /// An IPsec SA request failed (`IXGBE_VF_IPSEC_ADD` / `_DEL`); the
+    /// positive errno.
+    Ipsec(i32),
 }
 
 // ── Configuration ─────────────────────────────────────────────────
@@ -1186,6 +1189,20 @@ pub fn dispatch_vf_message(
     vf: usize,
     msg: &[u32; MBX_WORDS],
 ) -> Result<DispatchOutcome, VmdqError> {
+    dispatch_vf_message_ipsec(bank, table, None, vf, msg)
+}
+
+/// [`dispatch_vf_message`] with the PF's IPsec engine, when it has one:
+/// `IXGBE_VF_IPSEC_ADD` / `_DEL` reach it (`ixgbe_ipsec_vf_add_sa` /
+/// `_del_sa`), and a VF RESET drops the VF's SAs (`ixgbe_ipsec_vf_clear`
+/// from `ixgbe_vf_reset_event`). Without one, both messages are NACKed.
+pub fn dispatch_vf_message_ipsec(
+    bank: &mut impl RegBank,
+    table: &mut VfTable,
+    ipsec: Option<&mut super::ipsec::VfIpsec<'_>>,
+    vf: usize,
+    msg: &[u32; MBX_WORDS],
+) -> Result<DispatchOutcome, VmdqError> {
     if vf >= MAX_VFS {
         return Err(VmdqError::BadVf);
     }
@@ -1196,6 +1213,9 @@ pub fn dispatch_vf_message(
         return Ok(DispatchOutcome::Ignored);
     }
     if word0 == VF_RESET {
+        if let Some(c) = ipsec {
+            c.tables.vf_clear(bank, c.env, vf as u8);
+        }
         let st = &mut table.vfs[vf];
         match reset_vf(bank, st, vf, pool) {
             Ok(()) => return Ok(DispatchOutcome::Replied),
@@ -1217,6 +1237,20 @@ pub fn dispatch_vf_message(
         VF_SET_MACVLAN => set_vf_macvlan_msg(bank, st, vf, pool, msg),
         VF_API_NEGOTIATE => negotiate_api_msg(st, msg),
         VF_GET_QUEUES => get_vf_queues_msg(st, &mut reply),
+        VF_IPSEC_ADD => match ipsec {
+            Some(c) => c
+                .tables
+                .vf_add_sa(bank, c.env, st.trusted, vf as u8, &mut reply)
+                .map_err(VmdqError::Ipsec),
+            None => Err(VmdqError::BadApi),
+        },
+        VF_IPSEC_DEL => match ipsec {
+            Some(c) => c
+                .tables
+                .vf_del_sa(bank, c.env, st.trusted, vf as u8, &reply)
+                .map_err(VmdqError::Ipsec),
+            None => Err(VmdqError::BadApi),
+        },
         _ => Err(VmdqError::BadApi),
     };
     reply[0] = word0
@@ -1454,6 +1488,17 @@ pub fn mailbox_pump_step(
     table: &mut VfTable,
     num_vfs: usize,
 ) -> MailboxPumpOutcome {
+    mailbox_pump_step_ipsec(bank, table, num_vfs, None)
+}
+
+/// [`mailbox_pump_step`] dispatching through
+/// [`dispatch_vf_message_ipsec`] with the PF's IPsec engine.
+pub fn mailbox_pump_step_ipsec(
+    bank: &mut impl RegBank,
+    table: &mut VfTable,
+    num_vfs: usize,
+    mut ipsec: Option<&mut super::ipsec::VfIpsec<'_>>,
+) -> MailboxPumpOutcome {
     let mut outcome = MailboxPumpOutcome::default();
     let num_vfs = num_vfs.min(MAX_VFS);
     if num_vfs == 0 {
@@ -1477,7 +1522,8 @@ pub fn mailbox_pump_step(
                 bank.write32(mbvficr(vf), req_bit);
                 let mut msg = [0u32; MBX_WORDS];
                 if mailbox_read(bank, vf, &mut msg).is_ok()
-                    && dispatch_vf_message(bank, table, vf, &msg).is_ok()
+                    && dispatch_vf_message_ipsec(bank, table, ipsec.as_deref_mut(), vf, &msg)
+                        .is_ok()
                 {
                     outcome.msgs |= 1u64 << vf;
                 }

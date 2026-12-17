@@ -2852,7 +2852,8 @@ impl NetIfaceSnapshot {
         meta: crate::TxMeta,
         info: TxSkbInfo,
     ) -> Result<(), crate::txq::TxRefusal> {
-        if self.link_layer != LinkLayer::Ethernet {
+        // IPsec-offload frames go through `xmit_lent`'s validation only.
+        if self.link_layer != LinkLayer::Ethernet || meta.xfrm.is_some() {
             return Err(crate::txq::TxRefusal::Dropped);
         }
         // With `fq` grafted, a data segment goes through the qdisc
@@ -2912,7 +2913,8 @@ impl NetIfaceSnapshot {
         charge: Option<crate::txq::TxCharge>,
         info: TxSkbInfo,
     ) -> Result<(), crate::txq::TxRefusal> {
-        if self.link_layer != LinkLayer::Ethernet {
+        // IPsec-offload frames go through `xmit_lent`'s validation only.
+        if self.link_layer != LinkLayer::Ethernet || meta.xfrm.is_some() {
             return Err(crate::txq::TxRefusal::Dropped);
         }
         if let Some(txq) = self.fq_pacing_queue(driver, q) {
@@ -3157,6 +3159,11 @@ impl NetIfaceSnapshot {
         origin: TxOrigin<'_>,
         bypass: bool,
     ) -> Result<(), ()> {
+        if meta.xfrm.is_some() {
+            // `validate_xmit_xfrm` before the frame is handed over.
+            let protocol = crate::raw_sock::tx_protocol(frame.payload());
+            return self.xmit_lent(frame.payload(), meta, info, protocol, origin);
+        }
         if self.link_layer == LinkLayer::Ieee80211Radiotap
             && frame.tx_timing() == crate::TxTiming::default()
         {
@@ -3321,6 +3328,26 @@ impl NetIfaceSnapshot {
         protocol: u16,
         origin: TxOrigin<'_>,
     ) -> Result<(), ()> {
+        // `validate_xmit_xfrm`: an IPsec-offload frame goes to the device
+        // its SA is bound to as it is (taps there see the clear payload,
+        // as on Linux); anywhere else it is encrypted in software or
+        // dropped here, before a tap or the driver sees it.
+        let encrypted;
+        let (frame, meta) = match &meta.xfrm {
+            None => (frame, meta),
+            Some(xo) => match crate::xfrm::device::validate_xmit(self, frame, xo) {
+                crate::xfrm::device::Validated::Hw => (frame, meta),
+                crate::xfrm::device::Validated::Sw(f) => {
+                    encrypted = f;
+                    let meta = crate::TxMeta { xfrm: None, ..meta };
+                    (&encrypted[..], meta)
+                }
+                crate::xfrm::device::Validated::Drop => {
+                    note_tx_dropped(&self.name, 1);
+                    return Err(());
+                }
+            },
+        };
         if self.link_layer == LinkLayer::Ieee80211Radiotap {
             return monitor::xmit(self, frame, protocol, origin.get(), true);
         }

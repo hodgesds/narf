@@ -39,14 +39,132 @@ use super::{
 /// the driver module would trip dead-code on aarch64.
 struct FakeBank {
     regs: alloc::vec::Vec<u32>,
+    /// The IPsec security block's SA tables as the device latched them
+    /// (see [`IpsModel`]).
+    ips: IpsModel,
 }
 
 impl FakeBank {
     fn new() -> Self {
         Self {
             regs: alloc::vec![0u32; 0x30000 / 4],
+            ips: IpsModel::default(),
         }
     }
+
+    fn reg(&self, offset: u64) -> u32 {
+        self.regs.get((offset / 4) as usize).copied().unwrap_or(0)
+    }
+
+    /// The device side of `IPSTXIDX` / `IPSRXIDX`: a write with `WRITE`
+    /// set copies the staged registers into the table row the index
+    /// names, and the bit self-clears.
+    fn ips_latch(&mut self, offset: u64, value: u32) {
+        use super::ipsec::*;
+        if value & RXTXIDX_WRITE == 0 {
+            return;
+        }
+        let idx = ((value >> RXTXIDX_IDX_SHIFT) & 0x3ff) as usize;
+        if offset == REG_IPSTXIDX {
+            let mut row = [0u32; 5];
+            for (i, w) in row[..4].iter_mut().enumerate() {
+                *w = self.reg(REG_IPSTXKEY + 4 * i as u64);
+            }
+            row[4] = self.reg(REG_IPSTXSALT);
+            self.ips.tx.insert(idx, row);
+        } else {
+            match (value >> RXIDX_TBL_SHIFT) & 0x3 {
+                RX_TBL_IP => {
+                    if idx >= MAX_RX_IP {
+                        self.ips.bad_index = true;
+                    }
+                    let row = core::array::from_fn(|i| self.reg(REG_IPSRXIPADDR + 4 * i as u64));
+                    self.ips.rx_ip.insert(idx, row);
+                }
+                RX_TBL_SPI => {
+                    let row = (self.reg(REG_IPSRXSPI), self.reg(REG_IPSRXIPIDX));
+                    self.ips.rx_spi.insert(idx, row);
+                }
+                RX_TBL_KEY => {
+                    let mut row = [0u32; 6];
+                    for (i, w) in row[..4].iter_mut().enumerate() {
+                        *w = self.reg(REG_IPSRXKEY + 4 * i as u64);
+                    }
+                    row[4] = self.reg(REG_IPSRXSALT);
+                    row[5] = self.reg(REG_IPSRXMOD);
+                    self.ips.rx_key.insert(idx, row);
+                }
+                _ => self.ips.bad_index = true,
+            }
+        }
+        if let Some(slot) = self.regs.get_mut((offset / 4) as usize) {
+            *slot &= !RXTXIDX_WRITE;
+        }
+    }
+
+    /// Whether any key or salt is left in the model: a latched row or a
+    /// staging register.
+    fn ips_key_material(&self) -> bool {
+        use super::ipsec::*;
+        let staged = (0..4)
+            .any(|i| self.reg(REG_IPSTXKEY + 4 * i) != 0 || self.reg(REG_IPSRXKEY + 4 * i) != 0)
+            || self.reg(REG_IPSTXSALT) != 0
+            || self.reg(REG_IPSRXSALT) != 0;
+        staged
+            || self.ips.tx.values().any(|r| r.iter().any(|w| *w != 0))
+            || self
+                .ips
+                .rx_key
+                .values()
+                .any(|r| r[..5].iter().any(|w| *w != 0))
+    }
+
+    /// Scrub every key and salt from the model.
+    fn ips_scrub(&mut self) {
+        use super::ipsec::*;
+        for i in 0..4 {
+            self.write_raw(REG_IPSTXKEY + 4 * i, 0);
+            self.write_raw(REG_IPSRXKEY + 4 * i, 0);
+        }
+        self.write_raw(REG_IPSTXSALT, 0);
+        self.write_raw(REG_IPSRXSALT, 0);
+        for r in self.ips.tx.values_mut() {
+            *r = [0; 5];
+        }
+        for r in self.ips.rx_key.values_mut() {
+            *r = [0; 6];
+        }
+        self.ips = IpsModel::default();
+    }
+
+    fn write_raw(&mut self, offset: u64, value: u32) {
+        if let Some(slot) = self.regs.get_mut((offset / 4) as usize) {
+            *slot = value;
+        }
+    }
+}
+
+impl Drop for FakeBank {
+    fn drop(&mut self) {
+        self.ips_scrub();
+    }
+}
+
+/// The 82599 security block's SA tables in the fixture: what each
+/// `IPSTXIDX` / `IPSRXIDX` latch stored, by row (`ixgbe_ipsec.c`'s
+/// `set_tx_sa` / `set_rx_item`).
+#[derive(Default)]
+struct IpsModel {
+    /// TX rows: `IPSTXKEY(0..4)`, `IPSTXSALT`.
+    tx: alloc::collections::BTreeMap<usize, [u32; 5]>,
+    /// RX IP rows: `IPSRXIPADDR(0..4)`.
+    rx_ip: alloc::collections::BTreeMap<usize, [u32; 4]>,
+    /// RX SPI rows: `IPSRXSPI`, `IPSRXIPIDX`.
+    rx_spi: alloc::collections::BTreeMap<usize, (u32, u32)>,
+    /// RX key rows: `IPSRXKEY(0..4)`, `IPSRXSALT`, `IPSRXMOD`.
+    rx_key: alloc::collections::BTreeMap<usize, [u32; 6]>,
+    /// A latch named a row the table does not have.
+    bad_index: bool,
 }
 
 impl super::queues::RegBank for FakeBank {
@@ -63,8 +181,13 @@ impl super::queues::RegBank for FakeBank {
         if let Some(slot) = self.regs.get_mut((offset / 4) as usize) {
             *slot = value;
         }
+        if offset == super::ipsec::REG_IPSTXIDX || offset == super::ipsec::REG_IPSRXIDX {
+            self.ips_latch(offset, value);
+        }
     }
 }
+
+mod ipsec_tests;
 
 // ── Stage 1: PCI match table ───────────────────────────────────────
 
@@ -4342,7 +4465,7 @@ fn smoke_ixgbe_tx_plan() -> TestResult {
     use narf_net::{L4CsumKind, TxMeta};
     // Plain frame: no context, no TSE/VLE, PAYLEN = full length.
     let frame = [0u8; 100];
-    let (ctxt, desc) = match tx_plan(0x1000, frame.len(), &frame, &TxMeta::plain()) {
+    let (ctxt, desc) = match tx_plan(0x1000, frame.len(), &frame, &TxMeta::plain(), None) {
         Ok(x) => x,
         Err(_) => return TestResult::Fail("plain plan rejected"),
     };
@@ -4361,7 +4484,13 @@ fn smoke_ixgbe_tx_plan() -> TestResult {
     tso_frame[14] = 0x45;
     tso_frame[14 + 9] = 6;
     tso_frame[14 + 20 + 12] = 0x50;
-    let (ctxt, desc) = match tx_plan(0x2000, tso_frame.len(), &tso_frame, &TxMeta::with_tso(1460)) {
+    let (ctxt, desc) = match tx_plan(
+        0x2000,
+        tso_frame.len(),
+        &tso_frame,
+        &TxMeta::with_tso(1460),
+        None,
+    ) {
         Ok(x) => x,
         Err(_) => return TestResult::Fail("tso plan rejected"),
     };
@@ -4381,7 +4510,7 @@ fn smoke_ixgbe_tx_plan() -> TestResult {
     // VLAN-only: context + VLE, no TSE.
     let mut m = TxMeta::plain();
     m.vlan_tag = Some(0x00AB);
-    let (ctxt, desc) = match tx_plan(0x3000, frame.len(), &frame, &m) {
+    let (ctxt, desc) = match tx_plan(0x3000, frame.len(), &frame, &m, None) {
         Ok(x) => x,
         Err(_) => return TestResult::Fail("vlan plan rejected"),
     };
@@ -4394,7 +4523,7 @@ fn smoke_ixgbe_tx_plan() -> TestResult {
     // VLAN + TSO: context carries tag, desc carries TSE + VLE.
     let mut mt = TxMeta::with_tso(1460);
     mt.vlan_tag = Some(0x00AB);
-    let (ctxt, desc) = match tx_plan(0x4000, tso_frame.len(), &tso_frame, &mt) {
+    let (ctxt, desc) = match tx_plan(0x4000, tso_frame.len(), &tso_frame, &mt, None) {
         Ok(x) => x,
         Err(_) => return TestResult::Fail("vlan+tso plan rejected"),
     };
@@ -4412,11 +4541,19 @@ fn smoke_ixgbe_tx_plan() -> TestResult {
     // (no context could place the checksum).
     let mut mc = TxMeta::with_csum(L4CsumKind::Tcp);
     mc.vlan_tag = Some(1);
-    if tx_plan(0x5000, frame.len(), &frame, &mc).is_ok() {
+    if tx_plan(0x5000, frame.len(), &frame, &mc, None).is_ok() {
         return TestResult::Fail("csum plan on a non-IP frame accepted");
     }
     // TSO with mss 0: rejected.
-    if tx_plan(0x6000, tso_frame.len(), &tso_frame, &TxMeta::with_tso(0)).is_ok() {
+    if tx_plan(
+        0x6000,
+        tso_frame.len(),
+        &tso_frame,
+        &TxMeta::with_tso(0),
+        None,
+    )
+    .is_ok()
+    {
         return TestResult::Fail("tso mss 0 accepted");
     }
     TestResult::Pass
@@ -4438,7 +4575,13 @@ fn smoke_ixgbe_tx_csum_context() -> TestResult {
     v4[14] = 0x45;
     v4[14 + 9] = 6;
     v4[14 + 20 + 12] = 0x50;
-    let (ctxt, desc) = match tx_plan(0x1000, v4.len(), &v4, &TxMeta::with_csum(L4CsumKind::Tcp)) {
+    let (ctxt, desc) = match tx_plan(
+        0x1000,
+        v4.len(),
+        &v4,
+        &TxMeta::with_csum(L4CsumKind::Tcp),
+        None,
+    ) {
         Ok(x) => x,
         Err(_) => return TestResult::Fail("ipv4/tcp csum plan rejected"),
     };
@@ -4470,7 +4613,7 @@ fn smoke_ixgbe_tx_csum_context() -> TestResult {
     u[14 + 9] = 17;
     let mut mu = TxMeta::with_csum(L4CsumKind::Udp);
     mu.vlan_tag = Some(0x0123);
-    let (ctxt, desc) = match tx_plan(0x2000, u.len(), &u, &mu) {
+    let (ctxt, desc) = match tx_plan(0x2000, u.len(), &u, &mu, None) {
         Ok(x) => x,
         Err(_) => return TestResult::Fail("vlan+udp csum plan rejected"),
     };
@@ -4493,7 +4636,13 @@ fn smoke_ixgbe_tx_csum_context() -> TestResult {
     v6[17] = 0xDD;
     v6[18] = 0x60;
     v6[18 + 6] = 6;
-    let (ctxt, _) = match tx_plan(0x3000, v6.len(), &v6, &TxMeta::with_csum(L4CsumKind::Tcp)) {
+    let (ctxt, _) = match tx_plan(
+        0x3000,
+        v6.len(),
+        &v6,
+        &TxMeta::with_csum(L4CsumKind::Tcp),
+        None,
+    ) {
         Ok(x) => x,
         Err(_) => return TestResult::Fail("tagged ipv6/tcp csum plan rejected"),
     };
@@ -4505,7 +4654,15 @@ fn smoke_ixgbe_tx_csum_context() -> TestResult {
     }
     // Rejections: kind/protocol mismatch, SCTP, IPv4 fragment,
     // IPv6 extension header, truncated L4 header.
-    if tx_plan(0x4000, v4.len(), &v4, &TxMeta::with_csum(L4CsumKind::Udp)).is_ok() {
+    if tx_plan(
+        0x4000,
+        v4.len(),
+        &v4,
+        &TxMeta::with_csum(L4CsumKind::Udp),
+        None,
+    )
+    .is_ok()
+    {
         return TestResult::Fail("udp csum on a tcp frame accepted");
     }
     let mut sctp = v4.clone();
@@ -4515,6 +4672,7 @@ fn smoke_ixgbe_tx_csum_context() -> TestResult {
         sctp.len(),
         &sctp,
         &TxMeta::with_csum(L4CsumKind::Sctp),
+        None,
     )
     .is_ok()
     {
@@ -4527,6 +4685,7 @@ fn smoke_ixgbe_tx_csum_context() -> TestResult {
         frag.len(),
         &frag,
         &TxMeta::with_csum(L4CsumKind::Tcp),
+        None,
     )
     .is_ok()
     {
@@ -4534,10 +4693,26 @@ fn smoke_ixgbe_tx_csum_context() -> TestResult {
     }
     let mut ext = v6.clone();
     ext[18 + 6] = 0;
-    if tx_plan(0x4000, ext.len(), &ext, &TxMeta::with_csum(L4CsumKind::Tcp)).is_ok() {
+    if tx_plan(
+        0x4000,
+        ext.len(),
+        &ext,
+        &TxMeta::with_csum(L4CsumKind::Tcp),
+        None,
+    )
+    .is_ok()
+    {
         return TestResult::Fail("csum past an ipv6 extension header accepted");
     }
-    if tx_plan(0x4000, 50, &v4[..50], &TxMeta::with_csum(L4CsumKind::Tcp)).is_ok() {
+    if tx_plan(
+        0x4000,
+        50,
+        &v4[..50],
+        &TxMeta::with_csum(L4CsumKind::Tcp),
+        None,
+    )
+    .is_ok()
+    {
         return TestResult::Fail("csum on a truncated tcp header accepted");
     }
     TestResult::Pass
@@ -5648,6 +5823,7 @@ impl SriovFixture {
             vlan_filter: IrqSafeSpinLock::new(None),
             vlan_strip: IrqSafeSpinLock::new(0),
             vmdq_cfg: IrqSafeSpinLock::new(None),
+            ipsec: IrqSafeSpinLock::new(None),
             vf_table: IrqSafeSpinLock::new(super::vmdq::VfTable::new()),
             fcoe_queues: IrqSafeSpinLock::new(alloc::vec::Vec::new()),
             fdir_state: IrqSafeSpinLock::new(super::fdir::FdirState::default()),
@@ -6495,6 +6671,7 @@ impl TxTimeoutFixture {
             vlan_filter: IrqSafeSpinLock::new(None),
             vlan_strip: IrqSafeSpinLock::new(0),
             vmdq_cfg: IrqSafeSpinLock::new(None),
+            ipsec: IrqSafeSpinLock::new(None),
             vf_table: IrqSafeSpinLock::new(super::vmdq::VfTable::new()),
             fcoe_queues: IrqSafeSpinLock::new(alloc::vec::Vec::new()),
             fdir_state: IrqSafeSpinLock::new(super::fdir::FdirState::default()),
@@ -7134,6 +7311,7 @@ impl AtrFixture {
             vlan_filter: IrqSafeSpinLock::new(None),
             vlan_strip: IrqSafeSpinLock::new(0),
             vmdq_cfg: IrqSafeSpinLock::new(None),
+            ipsec: IrqSafeSpinLock::new(None),
             vf_table: IrqSafeSpinLock::new(super::vmdq::VfTable::new()),
             fcoe_queues: IrqSafeSpinLock::new(alloc::vec::Vec::new()),
             fdir_state: IrqSafeSpinLock::new(super::fdir::FdirState::default()),

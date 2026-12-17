@@ -2,6 +2,7 @@
 // SPDX-FileCopyrightText: NARF contributors
 // Copyright (C) 2003 David S. Miller (davem@redhat.com)
 // Copyright (C)2003,2004 USAGI/WIDE Project
+// Copyright (c) 2015 secunet Security Networks AG
 // Linux sources for portions of this file:
 // - net/xfrm/xfrm_input.c (GPL-2.0-only)
 //   Derived work from Linux: https://github.com/torvalds/linux/blob/v7.3-rc4/net/xfrm/xfrm_input.c
@@ -25,7 +26,10 @@
 // - net/ipv6/xfrm6_tunnel.c (GPL-2.0-or-later)
 //   Derived work from Linux: https://github.com/torvalds/linux/blob/v7.3-rc4/net/ipv6/xfrm6_tunnel.c
 //   Original authors: Mitsuru KANDA, YOSHIFUJI Hideaki (USAGI/WIDE Project)
-// Modified for NARF. Attribution updated 2026-12-16.
+// - net/xfrm/xfrm_device.c (GPL-2.0-or-later)
+//   Derived work from Linux: https://github.com/torvalds/linux/blob/v7.3-rc4/net/xfrm/xfrm_device.c
+//   Original authors: Steffen Klassert <steffen.klassert@secunet.com>
+// Modified for NARF. Attribution updated 2026-12-17.
 // License texts are in the repository LICENSES directory.
 
 //! IPsec receive: ESP, AH, IPComp (RFC 3173) and its IPIP / IPv6 tunnel
@@ -314,14 +318,38 @@ fn rcv(
         return;
     };
     let daddr = dst_addr(pkt, family);
-    let Some(x) = n.state_lookup(&daddr, spi, sa_proto, family, 0) else {
-        n.inc(Mib::InNoStates);
-        return;
+    // A packet the device already decrypted (`CRYPTO_DONE`): its SA comes
+    // with it (`xfrm_input_state`) and its verdict is checked first.
+    let hw = match (sa_proto, encap) {
+        (IPPROTO_ESP, None) => super::device::rx_take_crypto(n, iface, &daddr, spi, family),
+        (IPPROTO_ESP, Some(e)) if e.ty == UDP_ENCAP_ESPINUDP => {
+            super::device::rx_take_crypto(n, iface, &daddr, spi, family)
+        }
+        _ => None,
     };
-    if x.dir() != 0 && x.dir() != XFRM_SA_DIR_IN {
-        n.inc(Mib::InStateDirError);
-        return;
-    }
+    let x = match &hw {
+        Some(m) => {
+            if let Err(mib) = super::device::rx_status(m) {
+                n.inc(mib);
+                super::dev::rcv_err(n.net_ns_id, m.state.if_id());
+                return;
+            }
+            m.state.clone()
+        }
+        None => {
+            let Some(x) = n.state_lookup(&daddr, spi, sa_proto, family, 0) else {
+                n.inc(Mib::InNoStates);
+                return;
+            };
+            if x.dir() != 0 && x.dir() != XFRM_SA_DIR_IN {
+                n.inc(Mib::InStateDirError);
+                return;
+            }
+            x
+        }
+    };
+    let crypto_done = hw.is_some();
+    drop(hw);
     let checked = (|| {
         if !x.is_valid() {
             return Err(Mib::InStateInvalid);
@@ -336,7 +364,7 @@ fn rcv(
         // Only ESP-in-UDP has a header between IP and ESP.
         let udp = encap.is_some_and(|e| e.ty != TCP_ENCAP_ESPINTCP);
         let tcp = encap.is_some() && !udp && x.mode == XFRM_MODE_TRANSPORT;
-        decap_one(&x, pkt, family, off, proto, udp).map(|(p, c)| (p, c || tcp))
+        decap(&x, pkt, family, off, proto, udp, crypto_done).map(|(p, c)| (p, c || tcp))
     })();
     let (inner, csum_unnecessary) = match checked {
         Ok(r) => r,
@@ -429,6 +457,7 @@ fn rcv_xfrmi(
 /// says what it is), and undo the mode. Returns the inner packet and
 /// whether its transport checksum needs no check (transport mode behind
 /// NAT-T, whose addresses the NAT rewrote).
+#[cfg(any(test, feature = "kernel-test"))]
 pub(crate) fn decap_one(
     x: &XfrmState,
     pkt: &[u8],
@@ -437,7 +466,22 @@ pub(crate) fn decap_one(
     proto: u8,
     encapsulated: bool,
 ) -> Result<(Vec<u8>, bool), Mib> {
+    decap(x, pkt, family, off, proto, encapsulated, false)
+}
+
+/// [`decap_one`]; `crypto_done`: the device already verified and
+/// decrypted the ESP packet.
+fn decap(
+    x: &XfrmState,
+    pkt: &[u8],
+    family: u16,
+    off: usize,
+    proto: u8,
+    encapsulated: bool,
+    crypto_done: bool,
+) -> Result<(Vec<u8>, bool), Mib> {
     let decoded = match x.proto {
+        IPPROTO_ESP if crypto_done => super::esp::input_hw(x, &pkt[off..]),
         IPPROTO_ESP => super::esp::input(x, &pkt[off..]),
         IPPROTO_COMP => super::ipcomp::input(x, &pkt[off..]),
         // `ipip_xfrm_rcv` / `xfrm6_tunnel_input`: the packet's protocol.
@@ -661,7 +705,19 @@ pub(crate) fn policy_check_pkt(n: &NetXfrm, dir: u8, pkt: &[u8], family: u16, if
         n.inc(Mib::InHdrError);
         return false;
     };
-    policy_check_flow(n, dir, &fl, decode_if_id(iface))
+    // `__xfrm_policy_check2`: after a socket's own inbound policy, a
+    // packet the device handled for a packet-offload SA is accepted (or
+    // refused) on the device's word.
+    let if_id = decode_if_id(iface);
+    if super::device::rx_pending()
+        && (dir != XFRM_POLICY_IN
+            || super::sock::sock_policy(n.net_ns_id, dir, &fl, if_id).is_none())
+    {
+        if let Some(ok) = super::device::rx_take_packet(n.net_ns_id, iface) {
+            return ok;
+        }
+    }
+    policy_check_flow(n, dir, &fl, if_id)
 }
 
 /// The interface ID of the inbound check (`xfrm_if_cb->decode_session`):
