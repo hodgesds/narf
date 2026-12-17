@@ -62,13 +62,11 @@ pub struct ContactFields {
     pub pressure: Option<Field>,
     pub in_range: Option<Field>,
     pub confidence: Option<Field>,
-    /// Bounding-box width (HID Usage 0x0D/0x48). Stage-0
-    /// decoder ignores this; presence noted so Stage-1 doesn't
-    /// re-parse. `None` when the descriptor omits it.
+    /// Bounding-box width (HID Usage 0x0D/0x48), Linux
+    /// `ABS_MT_TOUCH_MAJOR`. `None` when omitted.
     pub width: Option<Field>,
-    /// Bounding-box height (HID Usage 0x0D/0x49). Stage-0
-    /// decoder ignores this; presence noted so Stage-1 doesn't
-    /// re-parse. `None` when the descriptor omits it.
+    /// Bounding-box height (HID Usage 0x0D/0x49), Linux
+    /// `ABS_MT_TOUCH_MINOR`. `None` when omitted.
     pub height: Option<Field>,
 }
 
@@ -261,8 +259,8 @@ pub struct DecodedTouchReport {
     pub contact_count: u8,
 }
 
-/// One contact's decoded state. Matches the Stage-0 surface —
-/// stylus / pen / bounding-box fields are not decoded.
+/// One contact's decoded state, bounding box included when
+/// the descriptor carries Width/Height.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub struct DecodedTouchContact {
     pub tip_switch: bool,
@@ -272,6 +270,8 @@ pub struct DecodedTouchContact {
     pub pressure: Option<i32>,
     pub in_range: bool,
     pub confidence: bool,
+    pub width: Option<i32>,
+    pub height: Option<i32>,
 }
 
 /// Decode one Input report. `report` is the wire bytes including
@@ -334,6 +334,14 @@ pub fn decode_input(
             // contacts it's confident about.
             None => true,
         };
+        let width = match &c.width {
+            Some(f) => Some(first_value(f, body)?),
+            None => None,
+        };
+        let height = match &c.height {
+            Some(f) => Some(first_value(f, body)?),
+            None => None,
+        };
         contacts.push(DecodedTouchContact {
             tip_switch: tip,
             contact_id: cid,
@@ -342,6 +350,8 @@ pub fn decode_input(
             pressure,
             in_range,
             confidence,
+            width,
+            height,
         });
     }
 

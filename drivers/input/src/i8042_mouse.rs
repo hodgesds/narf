@@ -3348,6 +3348,7 @@ fn dispatch_synaptics_semi_mt(
             y: slots[0].y,
             pressure: None,
             touch_major: None,
+            touch_minor: None,
             distance: None,
             tool_type: None,
         },
@@ -3359,6 +3360,7 @@ fn dispatch_synaptics_semi_mt(
             y: slots[1].y,
             pressure: None,
             touch_major: None,
+            touch_minor: None,
             distance: None,
             tool_type: None,
         },
@@ -3499,6 +3501,7 @@ fn dispatch_synaptics_image_mt(
         y: 0,
         pressure: None,
         touch_major: None,
+        touch_minor: None,
         distance: None,
         tool_type: None,
     };
@@ -3524,6 +3527,7 @@ fn dispatch_synaptics_image_mt(
                             y: slots[i].y,
                             pressure: Some(pressures[i] as i32),
                             touch_major: None,
+                            touch_minor: None,
                             distance: None,
                             tool_type: None,
                         };
@@ -3555,6 +3559,7 @@ fn dispatch_synaptics_image_mt(
                     y: last_y,
                     pressure: None,
                     touch_major: None,
+                    touch_minor: None,
                     distance: None,
                     tool_type: None,
                 };
@@ -3567,6 +3572,7 @@ fn dispatch_synaptics_image_mt(
                     y: slots[i].y,
                     pressure: Some(pressures[i] as i32),
                     touch_major: None,
+                    touch_minor: None,
                     distance: None,
                     tool_type: None,
                 };
@@ -3603,6 +3609,7 @@ fn dispatch_synaptics_image_mt(
                     y: last_y,
                     pressure: None,
                     touch_major: None,
+                    touch_minor: None,
                     distance: None,
                     tool_type: None,
                 };
@@ -3629,6 +3636,7 @@ fn dispatch_synaptics_image_mt(
                 y: slots[i].y,
                 pressure: Some(pressures[i] as i32),
                 touch_major: None,
+                touch_minor: None,
                 distance: None,
                 tool_type: None,
             };
@@ -4361,6 +4369,7 @@ fn dispatch_elantech_frame(frame: &psmouse::ElantechFrame, info: &psmouse::Elant
         y: 0,
         pressure: None,
         touch_major: None,
+        touch_minor: None,
         distance: None,
         tool_type: None,
     }; 5];
@@ -4385,6 +4394,7 @@ fn dispatch_elantech_frame(frame: &psmouse::ElantechFrame, info: &psmouse::Elant
             } else {
                 None
             },
+            touch_minor: None,
             distance: None,
             tool_type: None,
         };
@@ -5392,6 +5402,7 @@ fn emit_touchpad(alps: &mut AlpsState, f: &AlpsFields, out: &mut AlpsEmit) {
         y: 0,
         pressure: None,
         touch_major: None,
+        touch_minor: None,
         distance: None,
         tool_type: None,
     }; 8];
@@ -5431,6 +5442,7 @@ fn emit_touchpad(alps: &mut AlpsState, f: &AlpsFields, out: &mut AlpsEmit) {
                 y,
                 pressure: Some(f.pressure),
                 touch_major: None,
+                touch_minor: None,
                 distance: None,
                 tool_type: None,
             };
@@ -5459,6 +5471,7 @@ fn emit_touchpad(alps: &mut AlpsState, f: &AlpsFields, out: &mut AlpsEmit) {
                 y: 0,
                 pressure: None,
                 touch_major: None,
+                touch_minor: None,
                 distance: None,
                 tool_type: None,
             };

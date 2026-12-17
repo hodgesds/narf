@@ -85,6 +85,12 @@ pub struct ContactFields {
     pub pressure: Option<Field>,
     pub in_range: Option<Field>,
     pub confidence: Option<Field>,
+    /// Contact bounding-box Width (Digitizer 0x48), Linux
+    /// `ABS_MT_TOUCH_MAJOR`. Optional in the PTP spec.
+    pub width: Option<Field>,
+    /// Contact bounding-box Height (Digitizer 0x49), Linux
+    /// `ABS_MT_TOUCH_MINOR`.
+    pub height: Option<Field>,
 }
 
 /// Result of [`detect`]. Carries the parsed [`Field`]s a runtime
@@ -138,7 +144,7 @@ pub fn detect(d: &ReportDescriptor) -> Option<PtpProfile> {
     })?;
     let input_report_id = tip_switch_field.report_id;
     let mut contacts = Vec::new();
-    let mut current: [Option<Field>; 7] = core::array::from_fn(|_| None);
+    let mut current: [Option<Field>; 9] = core::array::from_fn(|_| None);
     let mut contact_count = None;
     let mut scan_time = None;
     let mut button1 = None;
@@ -155,6 +161,8 @@ pub fn detect(d: &ReportDescriptor) -> Option<PtpProfile> {
             (digitizer::PAGE, digitizer::TIP_PRESSURE),
             (digitizer::PAGE, digitizer::IN_RANGE),
             (digitizer::PAGE, digitizer::CONFIDENCE),
+            (digitizer::PAGE, digitizer::WIDTH),
+            (digitizer::PAGE, digitizer::HEIGHT),
         ]
         .map(|(page, usage)| usage_field(f, page, usage));
         // Sibling Finger collections share a usage path in the parser. A
@@ -245,6 +253,10 @@ pub struct DecodedContact {
     pub pressure: Option<i32>,
     pub in_range: bool,
     pub confidence: bool,
+    /// Bounding-box width when the descriptor carries it.
+    pub width: Option<i32>,
+    /// Bounding-box height when the descriptor carries it.
+    pub height: Option<i32>,
 }
 
 /// Decode one Input report. `report` is the wire bytes including
@@ -293,6 +305,14 @@ pub fn decode_input(p: &PtpProfile, report: &[u8]) -> Result<DecodedReport, Repo
             // assume true.
             None => true,
         };
+        let width = match &c.width {
+            Some(f) => Some(first_value(f, body)?),
+            None => None,
+        };
+        let height = match &c.height {
+            Some(f) => Some(first_value(f, body)?),
+            None => None,
+        };
         contacts.push(DecodedContact {
             tip_switch: tip,
             contact_id: cid,
@@ -301,6 +321,8 @@ pub fn decode_input(p: &PtpProfile, report: &[u8]) -> Result<DecodedReport, Repo
             pressure,
             in_range,
             confidence,
+            width,
+            height,
         });
     }
 
@@ -381,8 +403,8 @@ fn usage_field(f: &Field, page: u16, usage: u16) -> Option<Field> {
     Some(scalar)
 }
 
-fn finish_contact(fields: &mut [Option<Field>; 7]) -> Option<ContactFields> {
-    let [tip_switch, contact_id, x, y, pressure, in_range, confidence] =
+fn finish_contact(fields: &mut [Option<Field>; 9]) -> Option<ContactFields> {
+    let [tip_switch, contact_id, x, y, pressure, in_range, confidence, width, height] =
         core::mem::replace(fields, core::array::from_fn(|_| None));
     Some(ContactFields {
         tip_switch: tip_switch?,
@@ -392,6 +414,8 @@ fn finish_contact(fields: &mut [Option<Field>; 7]) -> Option<ContactFields> {
         pressure,
         in_range,
         confidence,
+        width,
+        height,
     })
 }
 

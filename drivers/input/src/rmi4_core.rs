@@ -2577,6 +2577,10 @@ pub struct Rmi4Contact {
     /// the sensor reports contact widths (F$11/F$12, Linux
     /// `rmi_2d_sensor_abs_process`), `None` when it does not.
     pub touch_major: Option<i32>,
+    /// Touch minor (`ABS_MT_TOUCH_MINOR`): `min(wx, wy)` when
+    /// the sensor reports contact widths, `None` when it does
+    /// not (all current RMI/Elan callers pass `None`).
+    pub touch_minor: Option<i32>,
     /// `ABS_MT_TOOL_TYPE` (`MT_TOOL_FINGER`/`PEN`/`PALM`) when
     /// the sensor classifies the object (F$12); `None` defaults
     /// to finger in the pump (F$11/Elan carry no classification).
@@ -2728,6 +2732,7 @@ impl Rmi4PumpState {
                     y: c.y,
                     pressure: Some(c.pressure),
                     touch_major: c.touch_major,
+                    touch_minor: c.touch_minor,
                     distance: None,
                     tool_type: Some(c.tool_type.unwrap_or(MT_TOOL_FINGER)),
                 });
@@ -2759,6 +2764,7 @@ impl Rmi4PumpState {
                     y: ly,
                     pressure: None,
                     touch_major: None,
+                    touch_minor: None,
                     distance: None,
                     tool_type: None,
                 });

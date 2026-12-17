@@ -1091,6 +1091,7 @@ fn smoke_evdev_mt_frame_two_contacts_and_release() -> TestResult {
         y,
         pressure: None,
         touch_major: None,
+        touch_minor: None,
         distance: None,
         tool_type: None,
     };
@@ -1194,6 +1195,7 @@ fn smoke_evdev_mt_primary_is_oldest_contact() -> TestResult {
         y,
         pressure: None,
         touch_major: None,
+        touch_minor: None,
         distance: None,
         tool_type: None,
     };
@@ -1288,6 +1290,7 @@ fn smoke_evdev_mt_primary_survives_trkid_wrap() -> TestResult {
         y,
         pressure: None,
         touch_major: None,
+        touch_minor: None,
         distance: None,
         tool_type: None,
     };
@@ -1381,6 +1384,7 @@ fn smoke_evdev_mt_frame_tail_overrides() -> TestResult {
         y,
         pressure: None,
         touch_major: None,
+        touch_minor: None,
         distance: None,
         tool_type: None,
     };
@@ -1530,6 +1534,7 @@ fn smoke_evdev_mt_tool_type_reported_when_declared() -> TestResult {
         y,
         pressure: None,
         touch_major: None,
+        touch_minor: None,
         distance: None,
         tool_type,
     };
