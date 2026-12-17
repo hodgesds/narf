@@ -4263,7 +4263,8 @@ setresgid (164/170), setfsuid / setfsgid (138/139), getresuid / getresgid
 AF_INET / AF_INET6 TCP socket, loopback ring or kernel TCB alike.
 
 - `setsockopt(IPPROTO_TCP, TCP_ULP, name)`: `optlen < 1` → `EINVAL`; any
-  name but `tls` → `ENOENT`; an attached ULP → `EEXIST`; a socket that is
+  name but `tls` (or `espintcp`, §3.9) → `ENOENT`; an attached ULP →
+  `EEXIST`; a socket that is
   not ESTABLISHED (fresh, listening, closing) → `ENOTCONN`.
   `getsockopt(TCP_ULP)` returns `min(len, 16)` bytes of the NUL-padded
   name, or length 0 with no ULP. A ULP cannot be detached;
@@ -4301,6 +4302,29 @@ AF_INET / AF_INET6 TCP socket, loopback ring or kernel TCB alike.
   that path's errno; `recv`/`recvmsg`/`send`/`sendmsg` carry them exactly.
 - `/proc/net/tls_stat` renders `narf_net::ktls::stats` for the reader's
   network namespace.
+
+### 3.9 ESP-in-TCP (`TCP_ULP "espintcp"`)
+
+`socket/ulp.rs` keeps a small registry of upper-layer protocols
+(`tcp_ulp_ops`: name, attached, init, dispatch, release) consulted before
+the kTLS hooks; `"espintcp"` is its one entry and `"tls"` can join it.
+
+- `setsockopt(IPPROTO_TCP, TCP_ULP, "espintcp")` on a kernel-TCP
+  connection attaches `narf_net::xfrm::espintcp` (RFC 8229, net spec
+  §3.6c). Any attached ULP, kTLS included, → `EEXIST` (and `"tls"` on an
+  ESP-in-TCP socket → `EEXIST`); not connected or listening →
+  `ENOTCONN` (Linux attaches before `connect` too); an in-process
+  loopback connection → `EOPNOTSUPP`. `getsockopt(TCP_ULP)` reads back
+  `espintcp`. Close detaches.
+- `recv` / `recvmsg` / `read`: one IKE message per call with its
+  non-ESP marker, `MSG_PEEK`, `MSG_TRUNC` (full length), the parser's
+  `EINVAL` once, 0 after the peer's FIN; blocking readers park until a
+  message arrives. `send` / `sendmsg` / `write`: one message per call;
+  flags other than `MSG_DONTWAIT` and any control message →
+  `EOPNOTSUPP`; over 65533 bytes `EMSGSIZE`; while an earlier message is
+  still going out a blocking sender waits, a non-blocking one gets
+  `EAGAIN`. The syscall fast paths that read and write the TCB directly
+  stand aside (`kernel_tcb_stream_id` is `None`).
 
 ## 4. Invariants & safety properties
 

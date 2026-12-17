@@ -285,9 +285,10 @@ impl SocketFile {
     }
 
     /// The kernel-TCP connection id for the syscall fast paths that read and
-    /// write TCP directly, `None` once the TLS ULP owns the data path.
+    /// write TCP directly, `None` once a ULP (TLS, `socket/ulp.rs`) owns the
+    /// data path.
     pub(crate) fn kernel_tcb_stream_id(&self) -> Option<u32> {
-        if self.ktls.on.load(Ordering::Acquire) {
+        if self.ktls.on.load(Ordering::Acquire) || self.ulp_owns_stream() {
             None
         } else {
             self.kernel_tcb_id()
