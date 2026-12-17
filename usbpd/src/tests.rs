@@ -619,6 +619,47 @@ fn smoke_sink_state_machine_5v3a_contract() -> TestResult {
 }
 kernel_test_in!("usbpd/tcpm", smoke_sink_state_machine_5v3a_contract);
 
+fn smoke_sink_cable_current_cap() -> TestResult {
+    use crate::bootstrap_usbpd_authority;
+    // A 5V/5A offer through an unproven cable requests only
+    // 3A; after discovery proves a 5A cable the same offer
+    // requests 5A. Detach (reset) drops back to 3A.
+    for (proven_ma, expect_ma) in [(None, 3000), (Some(5000), 5000), (Some(9999), 5000)] {
+        let tcpc = Arc::new(FakeTcpc::new());
+        let port = Arc::new(SinkPort::new(tcpc.clone()));
+        let cap = bootstrap_usbpd_authority();
+        if let Some(ma) = proven_ma {
+            port.set_cable_current_cap_ma(ma);
+        }
+        tcpc.set_cc(CcState::Rp3A0, CcState::Open);
+        for _ in 0..5 {
+            let _ = port.step(&cap).unwrap();
+        }
+        let pdos = [SourcePdo::Fixed {
+            voltage_mv: 5000,
+            max_current_ma: 5000,
+            epr_mode_capable: false,
+        }];
+        tcpc.enqueue_rx(source_caps_frame(&pdos, 0));
+        let _ = port.step(&cap).unwrap();
+        let _ = port.step(&cap).unwrap();
+        let _ = port.step(&cap).unwrap();
+        let sent = tcpc.sent_frames();
+        let Some((_, objs)) = sent.first().and_then(|f| decode_message(f)) else {
+            return TestResult::Fail("no Request frame");
+        };
+        if FixedRdo::decode(objs[0]).op_current_ma != expect_ma {
+            return TestResult::Fail("cable current cap not enforced on Request");
+        }
+        port.reset();
+        if port.cable_current_cap_ma() != 3000 {
+            return TestResult::Fail("reset did not restore 3A cable cap");
+        }
+    }
+    TestResult::Pass
+}
+kernel_test_in!("usbpd/tcpm", smoke_sink_cable_current_cap);
+
 fn smoke_sink_negotiated_rev_r2_ready_replies() -> TestResult {
     use crate::bootstrap_usbpd_authority;
     use crate::message::RevisionDataObject;

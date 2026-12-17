@@ -201,6 +201,11 @@ pub struct SourcePort {
     /// succeed until discovery reports a capable cable.
     cable_epr_known: AtomicU8,
     cable_epr_capable: AtomicU8,
+    /// Proven cable current capability in mA (#3719), the
+    /// source-side twin of the sink engine's cap: 3000 until
+    /// SOP' discovery proves a 5 A cable. A Request over the
+    /// cap is rejected, never granted.
+    cable_current_cap_ma: core::sync::atomic::AtomicU32,
     /// EPR Mode Capable bit (§6.4.2.7 bit 22) from the sink's most
     /// recent Request RDO. Entry step 2a checks this; it survives
     /// TransitionSupply (which consumes the pending request itself).
@@ -232,6 +237,9 @@ impl SourcePort {
             epr_mode: AtomicU8::new(0),
             cable_epr_known: AtomicU8::new(0),
             cable_epr_capable: AtomicU8::new(0),
+            cable_current_cap_ma: core::sync::atomic::AtomicU32::new(
+                narf_usbpd::tcpm::CABLE_CURRENT_DEFAULT_MA,
+            ),
             last_rdo_epr_capable: AtomicU8::new(0),
             epr_entry: IrqSafeSpinLock::new(SourceEprEntry::new()),
             pending_epr_contract: IrqSafeSpinLock::new(None),
@@ -276,6 +284,10 @@ impl SourcePort {
         self.epr_mode.store(0, Ordering::Release);
         self.cable_epr_known.store(0, Ordering::Release);
         self.cable_epr_capable.store(0, Ordering::Release);
+        self.cable_current_cap_ma.store(
+            narf_usbpd::tcpm::CABLE_CURRENT_DEFAULT_MA,
+            Ordering::Release,
+        );
         self.last_rdo_epr_capable.store(0, Ordering::Release);
         *self.epr_entry.lock() = SourceEprEntry::new();
         self.negotiated_rev
@@ -310,6 +322,22 @@ impl SourcePort {
     /// Driven by `cable_discovery::CableDiscoveryPort::step` on
     /// terminal discovery outcomes (see its `report_epr` mapping
     /// table); detach clears back to unknown.
+    /// Report the SOP' cable-discovery current capability
+    /// (#3719); only the spec values stick, anything else is
+    /// the 3 A default.
+    pub fn set_cable_current_cap_ma(&self, cap_ma: u32) {
+        let cap = if cap_ma >= narf_usbpd::tcpm::CABLE_CURRENT_5A_MA {
+            narf_usbpd::tcpm::CABLE_CURRENT_5A_MA
+        } else {
+            narf_usbpd::tcpm::CABLE_CURRENT_DEFAULT_MA
+        };
+        self.cable_current_cap_ma.store(cap, Ordering::Release);
+    }
+
+    pub fn cable_current_cap_ma(&self) -> u32 {
+        self.cable_current_cap_ma.load(Ordering::Acquire)
+    }
+
     pub fn set_cable_epr_capability(&self, known: bool, capable: bool) {
         self.cable_epr_known.store(known as u8, Ordering::Release);
         self.cable_epr_capable
@@ -563,6 +591,19 @@ impl SourcePort {
                 .store(rdo.epr_mode_capable as u8, Ordering::Release);
             *self.pending_request.lock() = Some(rdo);
             self.policy.lock().evaluate_request(&rdo)
+        };
+        // Cable-current enforcement (#3719): a Request over
+        // the proven cable capability is rejected outright —
+        // granting it would put >3 A through an unproven cable.
+        let requested_ma = if is_pps {
+            ProgrammableRdo::decode(raw).op_current_ma
+        } else {
+            FixedRdo::decode(raw).op_current_ma
+        };
+        let decision = if requested_ma > self.cable_current_cap_ma() {
+            RequestDecision::Reject
+        } else {
+            decision
         };
         let (reply_ctrl, next_state) = match decision {
             RequestDecision::Accept => (CtrlMsg::Accept, SourceState::TransitionSupply),
@@ -903,7 +944,12 @@ impl SourcePort {
                 return Err(SourceError::Protocol);
             }
         };
-        let reply = match policy.evaluate_epr_request(&kind, pdo_copy) {
+        // Cable-current enforcement (#3719) on the EPR path too.
+        let reply = match if triple.2 > self.cable_current_cap_ma() {
+            RequestDecision::Reject
+        } else {
+            policy.evaluate_epr_request(&kind, pdo_copy)
+        } {
             RequestDecision::Accept => {
                 *self.pending_epr_contract.lock() = Some(triple);
                 self.send_control(CtrlMsg::Accept)?;

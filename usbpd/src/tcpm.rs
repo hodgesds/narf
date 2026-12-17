@@ -48,7 +48,7 @@
 
 use alloc::sync::Arc;
 use alloc::vec::Vec;
-use core::sync::atomic::{AtomicU8, Ordering};
+use core::sync::atomic::{AtomicU32, AtomicU8, Ordering};
 
 use narf_capabilities::{Cap, CapError, Grant, NoopOp};
 use narf_lib::sync::IrqSafeSpinLock;
@@ -205,7 +205,19 @@ pub struct SinkPort {
     /// Source_Capabilities header says otherwise. Stored as the
     /// `SpecRev` discriminant (header encoding).
     negotiated_rev: AtomicU8,
+    /// Proven cable current capability in mA (#3719): a cable
+    /// without an e-marker is a 3 A cable (Type-C spec: over
+    /// 3 A requires an e-marked cable), so the default — and
+    /// the value after every detach — is 3000. SOP' discovery
+    /// raises it to 5000 only on a proven 5 A cable VDO.
+    cable_current_cap_ma: AtomicU32,
 }
+
+/// Default cable current capability: 3 A, the most an
+/// unmarked cable may carry.
+pub const CABLE_CURRENT_DEFAULT_MA: u32 = 3000;
+/// Proven e-marked 5 A cable capability.
+pub const CABLE_CURRENT_5A_MA: u32 = 5000;
 
 impl SinkPort {
     pub fn new(tcpc: Arc<dyn Tcpc>) -> Self {
@@ -220,6 +232,7 @@ impl SinkPort {
             is_dfp: AtomicU8::new(0),
             is_vconn_supplier: AtomicU8::new(0),
             negotiated_rev: AtomicU8::new(SpecRev::R3_0 as u8),
+            cable_current_cap_ma: AtomicU32::new(CABLE_CURRENT_DEFAULT_MA),
         }
     }
 
@@ -288,6 +301,22 @@ impl SinkPort {
         self.negotiated_rev.store(rev as u8, Ordering::Release);
     }
 
+    /// Report the SOP' cable-discovery current capability
+    /// (#3719). Only the two spec values are accepted; anything
+    /// else falls back to the 3 A default, never above it.
+    pub fn set_cable_current_cap_ma(&self, cap_ma: u32) {
+        let cap = if cap_ma >= CABLE_CURRENT_5A_MA {
+            CABLE_CURRENT_5A_MA
+        } else {
+            CABLE_CURRENT_DEFAULT_MA
+        };
+        self.cable_current_cap_ma.store(cap, Ordering::Release);
+    }
+
+    pub fn cable_current_cap_ma(&self) -> u32 {
+        self.cable_current_cap_ma.load(Ordering::Acquire)
+    }
+
     /// Return the port to its freshly-constructed state:
     /// `Unattached`, received capabilities and any contract dropped,
     /// message counter reset, data role back to UFP and VConn supply
@@ -304,6 +333,8 @@ impl SinkPort {
         self.is_vconn_supplier.store(0, Ordering::Release);
         self.negotiated_rev
             .store(SpecRev::R3_0 as u8, Ordering::Release);
+        self.cable_current_cap_ma
+            .store(CABLE_CURRENT_DEFAULT_MA, Ordering::Release);
         self.set_state(SinkState::Unattached);
     }
 
@@ -512,7 +543,10 @@ impl SinkPort {
             {
                 pos = Some((i + 1) as u8);
                 chosen_voltage = *voltage_mv;
-                chosen_current = *max_current_ma;
+                // Cable-current enforcement (#3719): never
+                // request more than the cable is proven to
+                // carry, however much the source offers.
+                chosen_current = (*max_current_ma).min(self.cable_current_cap_ma());
                 break;
             }
         }
