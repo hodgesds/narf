@@ -503,7 +503,7 @@ pub async fn try_bind_touchpad_already_addressed(
     {
         apply_identity(&mut caps, &id);
     }
-    let mut caps = i2c_hid_touch::build_ptp_caps(&profile, &caps);
+    let mut caps = i2c_hid_touch::build_ptp_caps(&profile, &caps, mt_features.button_type);
     // Win8 hovers: declare the ABS_MT_DISTANCE axis the evdev MT
     // pump reports per slot (issue #2803).
     i2c_hid_touch::add_mt_distance_axis(&mut caps);
@@ -863,7 +863,11 @@ pub(crate) mod tests {
         let mut base = DeviceCaps::new();
         base.add_rel(rel::REL_X);
         base.add_rel(rel::REL_Y);
-        let caps = i2c_hid_touch::build_ptp_caps(&profile, &base);
+        let caps = i2c_hid_touch::build_ptp_caps(
+            &profile,
+            &base,
+            narf_input_driver::hid_mt_features::ButtonType::Unknown,
+        );
         if !caps.has(EventType::Rel, rel::REL_X) || !caps.has(EventType::Rel, rel::REL_Y) {
             return TestResult::Fail("USB PTP caps must keep REL_X/REL_Y for the cursor feed");
         }

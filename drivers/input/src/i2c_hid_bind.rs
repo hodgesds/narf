@@ -1463,33 +1463,6 @@ async fn pump_task_inner(
         .map(|c| crate::hid_multitouch::lookup_class(c).quirks)
         .unwrap_or(crate::hid_multitouch::MtQuirks::EMPTY);
 
-    // Register evdev nodes for the digitizer collections so userspace
-    // (libinput) enumerates a real touchpad / touchscreen / pen with
-    // this device's identity — previously these collections reached
-    // only the in-kernel global ring and no `/dev/input/event*` node
-    // existed for them at all (issue #764).
-    let ptp_node = ptp.as_ref().map(|profile| {
-        let mut caps =
-            crate::i2c_hid_touch::build_ptp_caps(profile, &identity.caps("Touchpad", &hid_desc));
-        // Hovering classes report `ABS_MT_DISTANCE` per slot
-        // (Linux `mt_touch_input_mapping`).
-        if ptp_quirks.contains(crate::hid_multitouch::MtQuirks::HOVERING) {
-            crate::i2c_hid_touch::add_mt_distance_axis(&mut caps);
-        }
-        bound.register(caps)
-    });
-    let touch_node = touchscreen.as_ref().map(|profile| {
-        let caps = crate::i2c_hid_touch::build_touchscreen_caps(
-            profile,
-            &identity.caps("Touchscreen", &hid_desc),
-        );
-        bound.register(caps)
-    });
-    let pen_node = pen.as_ref().map(|profile| {
-        let caps = crate::i2c_hid_touch::build_pen_caps(profile, &identity.caps("Pen", &hid_desc));
-        bound.register(caps)
-    });
-
     // MT feature get/set at probe (issue #2801): Linux `mt_probe`
     // (hid-multitouch.c:2116) fetches ContactMax / Button Type /
     // the Win8 blob (`mt_feature_mapping`) and then applies the
@@ -1499,7 +1472,9 @@ async fn pump_task_inner(
     // (`mt_allocate_application` sets TOUCHPAD; the probe default
     // is TOUCHSCREEN). The wire values feed `MtDevice::attach`
     // below and the PM snapshot, so suspend/resume re-apply the
-    // same modes instead of only the PTP mode byte.
+    // same modes instead of only the PTP mode byte. The fetch
+    // runs before evdev node registration so the PTP caps can
+    // publish the Button Type props (issue #2804).
     let mt_probe = if ptp.is_some() || touchscreen.is_some() {
         let class = ptp
             .as_ref()
@@ -1521,6 +1496,40 @@ async fn pump_task_inner(
     } else {
         None
     };
+
+    // Register evdev nodes for the digitizer collections so userspace
+    // (libinput) enumerates a real touchpad / touchscreen / pen with
+    // this device's identity — previously these collections reached
+    // only the in-kernel global ring and no `/dev/input/event*` node
+    // existed for them at all (issue #764).
+    let ptp_node = ptp.as_ref().map(|profile| {
+        let button_type = mt_probe
+            .as_ref()
+            .map(|(features, _, _)| features.button_type)
+            .unwrap_or_default();
+        let mut caps = crate::i2c_hid_touch::build_ptp_caps(
+            profile,
+            &identity.caps("Touchpad", &hid_desc),
+            button_type,
+        );
+        // Hovering classes report `ABS_MT_DISTANCE` per slot
+        // (Linux `mt_touch_input_mapping`).
+        if ptp_quirks.contains(crate::hid_multitouch::MtQuirks::HOVERING) {
+            crate::i2c_hid_touch::add_mt_distance_axis(&mut caps);
+        }
+        bound.register(caps)
+    });
+    let touch_node = touchscreen.as_ref().map(|profile| {
+        let caps = crate::i2c_hid_touch::build_touchscreen_caps(
+            profile,
+            &identity.caps("Touchscreen", &hid_desc),
+        );
+        bound.register(caps)
+    });
+    let pen_node = pen.as_ref().map(|profile| {
+        let caps = crate::i2c_hid_touch::build_pen_caps(profile, &identity.caps("Pen", &hid_desc));
+        bound.register(caps)
+    });
 
     // Record the device for system suspend/resume (#770): the PM
     // hooks rebuild a throwaway driver from this snapshot (bus +
