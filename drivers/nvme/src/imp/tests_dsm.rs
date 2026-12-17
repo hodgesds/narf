@@ -101,6 +101,7 @@ fn fake_controller(oncs: u16, nsze: u64, cqe0_status: u16) -> Option<FakeCtrl> {
         vwc: 0,
         oncs,
         aerl: 0,
+        cntrltype: 1,
         subnqn: [0; 256],
     });
     ctrl.primary_nsid = 1;

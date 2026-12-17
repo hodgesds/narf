@@ -49,6 +49,10 @@ pub struct NvmeController {
     pub firmware_rev: [u8; 8],
     /// Identify Controller CNTLID.
     pub cntlid: u16,
+    /// Identify Controller CNTRLTYPE (byte 111): 1 = I/O, 2 =
+    /// discovery, 3 = admin, anything else shows `reserved`
+    /// (Linux `cntrltype_show`).
+    pub cntrltype: u8,
     /// Identify Controller SUBNQN (bytes 768..1024).
     pub subsysnqn: [u8; 256],
     /// Programmed I/O submission-queue depth (`sqsize`).
@@ -382,6 +386,16 @@ fn fixed_str(field: &[u8]) -> String {
     format!("{}\n", String::from_utf8_lossy(&field[..end]))
 }
 
+/// Linux `cntrltype_show` strings for Identify CNTRLTYPE.
+fn cntrltype_str(cntrltype: u8) -> &'static str {
+    match cntrltype {
+        1 => "io",
+        2 => "discovery",
+        3 => "admin",
+        _ => "reserved",
+    }
+}
+
 fn materialize_nvme(c: &NvmeController) {
     let devices = devices_dir();
     let pci = ensure(&devices, &pci_path(c.pci));
@@ -400,6 +414,11 @@ fn materialize_nvme(c: &NvmeController) {
     const_attr(&node, "serial", fixed_str(&c.serial));
     const_attr(&node, "firmware_rev", fixed_str(&c.firmware_rev));
     const_attr(&node, "cntlid", format!("{}\n", c.cntlid));
+    const_attr(
+        &node,
+        "cntrltype",
+        format!("{}\n", cntrltype_str(c.cntrltype)),
+    );
     // Remaining `nvme_dev_attrs` identity attrs (tracker #3752):
     // cnum is the controller instance, subsysnqn the Identify
     // SUBNQN field, sqsize the programmed I/O SQ depth, and
@@ -643,6 +662,7 @@ fn smoke_sysfs_block_host_parents() -> narf_kernel_test::TestResult {
         serial: [b'S'; 20],
         firmware_rev: *b"1.0     ",
         cntlid: 0x41,
+        cntrltype: 1,
         subsysnqn: {
             let mut nqn = [0u8; 256];
             nqn[..22].copy_from_slice(b"nqn.2026-12.org.narf.1");
@@ -743,6 +763,10 @@ fn smoke_sysfs_block_host_parents() -> narf_kernel_test::TestResult {
         if show(&ctrl, "model") != "NARF NVMe fixture                       \n"
             || show(&ctrl, "firmware_rev") != "1.0     \n"
             || show(&ctrl, "cntlid") != "65\n"
+            || show(&ctrl, "cntrltype") != "io\n"
+            || cntrltype_str(2) != "discovery"
+            || cntrltype_str(3) != "admin"
+            || cntrltype_str(0) != "reserved"
             || show(&ctrl, "cnum") != "247\n"
             || show(&ctrl, "subsysnqn") != "nqn.2026-12.org.narf.1\n"
             || show(&ctrl, "sqsize") != "256\n"
