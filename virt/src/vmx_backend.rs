@@ -40,7 +40,7 @@
 //!   page tables ([`decode_mmio_insn_mode`], 64-bit and
 //!   32-bit protected mode) into `KVM_EXIT_MMIO`. VMX has
 //!   no decode assist, so guest memory is read through the
-//!   pinned EPT leaves by an injected [`HostPhysRead`];
+//!   pinned EPT leaves by an injected [`HostPhysAccess`];
 //!   whatever cannot be decoded (16-bit code, string IO,
 //!   locked/complex forms, an unreadable instruction) is
 //!   `KVM_INTERNAL_ERROR_EMULATION`, never a fabricated
@@ -59,9 +59,9 @@
 //! Honest seams: memslot pages come from the registry's
 //! pinned set (real MM pins, as for SVM) and entry is gated
 //! by [`RunGate`] on a usable host XSAVE mask; [`VmxBridge`] gives
-//! backends the reader set by [`VmxBridge::set_phys_reader`]
+//! backends the accessor set by [`VmxBridge::set_phys_access`]
 //! (the devfs adapter installs its direct map), or
-//! [`NoPhysRead`] when none is set, so MMIO decode reports
+//! [`NoPhysAccess`] when none is set, so MMIO decode reports
 //! emulation errors rather than guessing; one vCPU per
 //! SLAT root; TSC scaling refused (`ENOSYS`).
 //!
@@ -87,16 +87,22 @@ use narf_arch::x86_64::vmx_guest::{
 use narf_arch::x86_64::vmx_run::{capture_host_state, GuestRegs, HostState, VmxError};
 
 use crate::abi::{get_u32, get_u64, put_u32, put_u64, Errno, KvmCpuidEntry2, KvmResult};
+use crate::abi::{
+    MSR_KVM_STEAL_TIME, MSR_KVM_SYSTEM_TIME, MSR_KVM_SYSTEM_TIME_NEW, MSR_KVM_WALL_CLOCK,
+    MSR_KVM_WALL_CLOCK_NEW,
+};
 use crate::backend::{
     backend_error_errno, decode_mmio_insn_mode, emulation_error, internal_error,
     mmio_read_writeback, select_vendor, sync_in_xsave, sync_out_xsave, xsave_area_pages,
-    BridgePageSource, BridgePages, BridgeSlatPool, PendingCompletion, VmxSlat, BRIDGE_SLAT_PAGES,
-    KVM_INTERNAL_ERROR_UNEXPECTED_EXIT_REASON, MAX_INTERNAL_EXITS, MSR_CSTAR, MSR_FS_BASE,
-    MSR_GS_BASE, MSR_KERNEL_GS_BASE, MSR_LSTAR, MSR_PAT, MSR_SFMASK, MSR_STAR, MSR_SYSENTER_CS,
-    MSR_SYSENTER_EIP, MSR_SYSENTER_ESP, R_RAX, R_RBP, R_RBX, R_RCX, R_RDI, R_RDX, R_RSI, R_RSP,
-    SREG_CR0, SREG_CR2, SREG_CR3, SREG_CR4, SREG_CR8, SREG_CS, SREG_DS, SREG_EFER, SREG_ES,
-    SREG_FS, SREG_GDT, SREG_GS, SREG_IDT, SREG_LDT, SREG_SS, SREG_TR,
+    BridgePageSource, BridgePages, BridgeSlatPool, HostPhysAccess, PendingCompletion, PvState,
+    VmxSlat, BRIDGE_SLAT_PAGES, KVM_INTERNAL_ERROR_UNEXPECTED_EXIT_REASON, MAX_INTERNAL_EXITS,
+    MSR_CSTAR, MSR_FS_BASE, MSR_GS_BASE, MSR_KERNEL_GS_BASE, MSR_LSTAR, MSR_PAT, MSR_SFMASK,
+    MSR_STAR, MSR_SYSENTER_CS, MSR_SYSENTER_EIP, MSR_SYSENTER_ESP, NO_PHYS_ACCESS, R_RAX, R_RBP,
+    R_RBX, R_RCX, R_RDI, R_RDX, R_RSI, R_RSP, SREG_CR0, SREG_CR2, SREG_CR3, SREG_CR4, SREG_CR8,
+    SREG_CS, SREG_DS, SREG_EFER, SREG_ES, SREG_FS, SREG_GDT, SREG_GS, SREG_IDT, SREG_LDT, SREG_SS,
+    SREG_TR,
 };
+use crate::clock::VmClock;
 use crate::irq::PendingIrq;
 use crate::memslot::MemslotRegistry;
 use crate::residency::RunGate;
@@ -120,30 +126,6 @@ const EXIT_REASON_FAILED_VMENTRY: u64 = 1 << 31;
 
 // ── Guest memory and CPUID for the dispatcher ───────────────
 
-/// Read host-physical memory. VMX has no instruction-bytes
-/// decode assist, so MMIO decode and the PAE PDPTE load
-/// read guest RAM through the pinned EPT leaves; the
-/// kernel adapter supplies its direct map here.
-pub trait HostPhysRead: core::fmt::Debug {
-    /// Copy `buf.len()` bytes at host-physical `pa` (never
-    /// crossing a page, the caller splits). False if the
-    /// address is not readable.
-    fn read_phys(&self, pa: u64, buf: &mut [u8]) -> bool;
-}
-
-/// No reader wired: every guest-memory read fails, so MMIO
-/// decode reports an emulation error and a PAE guest's
-/// `KVM_SET_SREGS` state is refused (`EINVAL`) rather than
-/// entered with invented PDPTEs.
-#[derive(Copy, Clone, Debug, Default)]
-pub struct NoPhysRead;
-
-impl HostPhysRead for NoPhysRead {
-    fn read_phys(&self, _pa: u64, _buf: &mut [u8]) -> bool {
-        false
-    }
-}
-
 /// The dispatcher's view of this VM: the VMM's CPUID table
 /// (`KVM_SET_CPUID2`), the memslot set, and guest memory
 /// through the EPT leaves actually installed.
@@ -152,7 +134,7 @@ pub struct VmxEnv<'a> {
     pub memslots: &'a MemslotRegistry,
     /// GPA → HPA through the installed EPT leaves.
     pub gpa_to_hpa: &'a dyn Fn(u64) -> Option<u64>,
-    pub phys: &'a dyn HostPhysRead,
+    pub phys: &'a dyn HostPhysAccess,
 }
 
 impl core::fmt::Debug for VmxEnv<'_> {
@@ -401,6 +383,11 @@ fn sync_in(
             MSR_SYSENTER_ESP => s.sysenter_esp = value,
             MSR_SYSENTER_EIP => s.sysenter_eip = value,
             MSR_PAT => s.pat = value,
+            MSR_KVM_WALL_CLOCK => msrs.pv_wall_clock = value,
+            MSR_KVM_SYSTEM_TIME => msrs.pv_system_time = value,
+            MSR_KVM_WALL_CLOCK_NEW => msrs.pv_wall_clock_new = value,
+            MSR_KVM_SYSTEM_TIME_NEW => msrs.pv_system_time_new = value,
+            MSR_KVM_STEAL_TIME => msrs.pv_steal_time = value,
             _ => {}
         }
     }
@@ -425,6 +412,23 @@ fn sync_in(
     guest.msrs = msrs;
     write_guest_state(vmcs, &s, guest.fixed(), pdptes);
     Ok(())
+}
+
+/// Guest PV registrations into vCPU state for page
+/// production (SVM `pv_msrs_from_svm` parity).
+fn pv_from_guest(guest: &GuestVcpu, vcpu: &mut Vcpu) {
+    let m = guest.msrs;
+    for (index, value) in [
+        (MSR_KVM_WALL_CLOCK, m.pv_wall_clock),
+        (MSR_KVM_SYSTEM_TIME, m.pv_system_time),
+        (MSR_KVM_WALL_CLOCK_NEW, m.pv_wall_clock_new),
+        (MSR_KVM_SYSTEM_TIME_NEW, m.pv_system_time_new),
+        (MSR_KVM_STEAL_TIME, m.pv_steal_time),
+    ] {
+        if value != 0 || vcpu.msrs.get(index).unwrap_or(0) != 0 {
+            let _ = vcpu.msrs.set(index, value);
+        }
+    }
 }
 
 /// VMCS/software state back into `kvm_regs`/`kvm_sregs`/
@@ -485,6 +489,11 @@ fn sync_out(guest: &GuestVcpu, vmcs: &dyn VmcsAccess, vcpu: &mut Vcpu) -> Synced
         (MSR_SYSENTER_ESP, s.sysenter_esp),
         (MSR_SYSENTER_EIP, s.sysenter_eip),
         (MSR_PAT, s.pat),
+        (MSR_KVM_WALL_CLOCK, m.pv_wall_clock),
+        (MSR_KVM_SYSTEM_TIME, m.pv_system_time),
+        (MSR_KVM_WALL_CLOCK_NEW, m.pv_wall_clock_new),
+        (MSR_KVM_SYSTEM_TIME_NEW, m.pv_system_time_new),
+        (MSR_KVM_STEAL_TIME, m.pv_steal_time),
     ] {
         let _ = vcpu.msrs.set(index, value);
     }
@@ -779,7 +788,7 @@ pub struct VmxRunBackend<P: PagePool> {
     slat: VmxSlat<P>,
     vmcs: *mut u8,
     guest: GuestVcpu,
-    phys: &'static (dyn HostPhysRead + Sync),
+    phys: &'static (dyn HostPhysAccess + Sync),
     /// VMCS region header written and `VMCLEAR`ed once.
     initialized: bool,
     /// Guest state loaded from the VMM at least once since
@@ -787,6 +796,7 @@ pub struct VmxRunBackend<P: PagePool> {
     built: bool,
     pending: PendingCompletion,
     synced: Option<SyncedBases>,
+    pv: PvState,
 }
 
 impl<P: PagePool> core::fmt::Debug for VmxRunBackend<P> {
@@ -830,7 +840,7 @@ impl<P: PagePool> VmxRunBackend<P> {
         vmcs_pa: u64,
         vpid: u16,
         xsave: Option<XsaveAreas>,
-        phys: &'static (dyn HostPhysRead + Sync),
+        phys: &'static (dyn HostPhysAccess + Sync),
     ) -> KvmResult<Self> {
         BackendCaps::from_vmx(caps).map_err(backend_error_errno)?;
         BackendPolicy::DEFAULT
@@ -863,6 +873,7 @@ impl<P: PagePool> VmxRunBackend<P> {
             built: false,
             pending: PendingCompletion::None,
             synced: None,
+            pv: PvState::default(),
         })
     }
 
@@ -879,9 +890,15 @@ impl<P: PagePool> VmxRunBackend<P> {
         }
         self.guest.reset();
         self.guest.guest_xcr0 = 0b11;
+        self.guest.msrs.pv_wall_clock = 0;
+        self.guest.msrs.pv_system_time = 0;
+        self.guest.msrs.pv_wall_clock_new = 0;
+        self.guest.msrs.pv_system_time_new = 0;
+        self.guest.msrs.pv_steal_time = 0;
         self.built = false;
         self.pending = PendingCompletion::None;
         self.synced = None;
+        self.pv.reset_schedule();
     }
 
     /// Arm a guest TLB flush for the next entry (the bridge
@@ -1012,6 +1029,7 @@ impl<P: PagePool> VmxRunBackend<P> {
             built,
             pending,
             synced,
+            pv,
             ..
         } = self;
         let lookup = |gpa: u64| slat.lookup(gpa).map(|(hpa, _)| hpa);
@@ -1041,12 +1059,19 @@ impl<P: PagePool> VmxRunBackend<P> {
             if guest.state != VcpuState::Ready {
                 break;
             }
+            // PV production before every entry (#4155).
+            pv_from_guest(guest, vcpu);
+            if pv.on_entry(vcpu, memslots, *phys) {
+                guest.request_tlb_flush();
+            }
             if let Err(e) = enter(guest, vmcs) {
                 guest.state = VcpuState::Faulted;
                 let reason = match e {
                     VmxError::EntryFailed { instruction_error } => u64::from(instruction_error),
                     _ => u64::MAX,
                 };
+                pv_from_guest(guest, vcpu);
+                pv.on_exit(vcpu, memslots, *phys);
                 *synced = Some(sync_out(guest, vmcs, vcpu));
                 return Ok(Exit::FailEntry {
                     hardware_entry_failure_reason: reason,
@@ -1061,11 +1086,15 @@ impl<P: PagePool> VmxRunBackend<P> {
                 Step::Reenter => continue,
                 Step::Return(out, owed) => {
                     *pending = owed;
+                    pv_from_guest(guest, vcpu);
+                    pv.on_exit(vcpu, memslots, *phys);
                     *synced = Some(sync_out(guest, vmcs, vcpu));
                     return Ok(out);
                 }
             }
         }
+        pv_from_guest(guest, vcpu);
+        pv.on_exit(vcpu, memslots, *phys);
         *synced = Some(sync_out(guest, vmcs, vcpu));
         if guest.state == VcpuState::Halted {
             return Ok(Exit::Hlt);
@@ -1100,6 +1129,10 @@ impl<P: PagePool> VmxRunBackend<P> {
 }
 
 impl<P: PagePool> VcpuBackend for VmxRunBackend<P> {
+    fn set_run_clock(&mut self, clock: VmClock, now_ns: u64, host_tsc_khz: u32) {
+        self.pv.set_run_clock(clock, now_ns, host_tsc_khz);
+    }
+
     fn run(&mut self, vcpu: &mut Vcpu, memslots: &MemslotRegistry) -> KvmResult<Exit> {
         let (eptp, xcr0) = match self.pre_entry(vcpu, memslots) {
             PreEntry::Enter { eptp, xcr0 } => (eptp, xcr0),
@@ -1150,10 +1183,6 @@ impl<P: PagePool> VcpuBackend for VmxRunBackend<P> {
 }
 
 // ── Chardev bridge (VMX) ────────────────────────────────────
-
-/// What [`VmxBridge`] gives a backend for guest-memory
-/// reads when no reader has been set.
-static NO_PHYS_READ: NoPhysRead = NoPhysRead;
 
 /// Boxed once at creation: checkout and checkin move the
 /// backend in and out of its entry on every `KVM_RUN`, and the
@@ -1215,6 +1244,10 @@ impl CheckedOutVmxBackend {
 }
 
 impl VcpuBackend for CheckedOutVmxBackend {
+    fn set_run_clock(&mut self, clock: VmClock, now_ns: u64, host_tsc_khz: u32) {
+        self.backend.set_run_clock(clock, now_ns, host_tsc_khz);
+    }
+
     fn run(&mut self, vcpu: &mut Vcpu, memslots: &MemslotRegistry) -> KvmResult<Exit> {
         self.backend.run(vcpu, memslots)
     }
@@ -1239,7 +1272,7 @@ pub struct VmxBridge<
     enablement: VmxCpuEnablement<O, A>,
     gate: RunGate,
     host_xsave_mask: u64,
-    phys: &'static (dyn HostPhysRead + Sync),
+    phys: &'static (dyn HostPhysAccess + Sync),
 }
 
 impl<S: BridgePageSource> VmxBridge<S> {
@@ -1287,20 +1320,21 @@ impl<S: BridgePageSource, O: VmxCpuOps, A: VmxonAllocator> VmxBridge<S, O, A> {
             enablement: VmxCpuEnablement::new(ops, vmxon_alloc),
             gate,
             host_xsave_mask,
-            phys: &NO_PHYS_READ,
+            phys: &NO_PHYS_ACCESS,
         }
     }
 
-    /// Install the host-physical reader that vCPUs created
-    /// from now on use for MMIO instruction decode and the
-    /// PAE PDPTE load. Until one is set, those reads fail
-    /// ([`NoPhysRead`]).
+    /// Install the host-physical accessor that vCPUs created
+    /// from now on use for MMIO instruction decode, the
+    /// PAE PDPTE load and PV page production. Until one is
+    /// set, those accesses fail
+    /// ([`NoPhysAccess`]).
     ///
     /// # Safety
     /// `phys` must read only memory the kernel may read. It
     /// is handed HPAs of pinned memslot pages from the EPT
     /// leaves, never caller-chosen addresses.
-    pub unsafe fn set_phys_reader(&mut self, phys: &'static (dyn HostPhysRead + Sync)) {
+    pub unsafe fn set_phys_access(&mut self, phys: &'static (dyn HostPhysAccess + Sync)) {
         self.phys = phys;
     }
 

@@ -28,7 +28,7 @@ use crate::abi::{
     MSR_KVM_PV_EOI_EN, MSR_KVM_STEAL_TIME, MSR_KVM_SYSTEM_TIME, MSR_KVM_SYSTEM_TIME_NEW,
     MSR_KVM_WALL_CLOCK, MSR_KVM_WALL_CLOCK_NEW,
 };
-use crate::clock::{StealTime, TscState};
+use crate::clock::{StealTime, TscState, VmClock};
 use crate::irq::PendingIrq;
 use crate::memslot::MemslotRegistry;
 
@@ -1000,6 +1000,15 @@ pub fn filter_cpuid(entries: &mut Vec<KvmCpuidEntry2>) {
 /// vCPU.
 pub trait VcpuBackend {
     fn run(&mut self, vcpu: &mut Vcpu, memslots: &MemslotRegistry) -> KvmResult<Exit>;
+
+    /// Hand the backend the VM clock snapshot for the next
+    /// `KVM_RUN` (#4155): pvclock/wall-clock production on
+    /// entry is anchored on it. `now_ns` is the host
+    /// monotonic instant of dispatch (0 = unsupplied),
+    /// `host_tsc_khz` the platform TSC frequency (0 =
+    /// unknown; the backend falls back to its calibrated
+    /// frequency). Default: ignore (no PV production).
+    fn set_run_clock(&mut self, _clock: VmClock, _now_ns: u64, _host_tsc_khz: u32) {}
 }
 
 /// No backend installed: entry fails honestly.
@@ -1518,10 +1527,10 @@ mod tests {
         let ext1 = lookup_cpuid(&entries, 0x8000_0001, 0).unwrap();
         assert_eq!(ext1.2 & (1 << 2), 0, "SVM hidden");
         assert_ne!(ext1.3 & (1 << 29), 0, "LM kept");
-        // No PV feature is claimed until a guest path honours
-        // it (see KVM_FEATURES_IMPLEMENTED).
+        // Exactly the guest-honoured PV set (#4155).
         let feat = lookup_cpuid(&entries, KVM_CPUID_FEATURES, 0).unwrap();
-        assert_eq!(feat.0, 0);
+        assert_eq!(feat.0, KVM_FEATURES_IMPLEMENTED);
+        assert_eq!(feat.0, 0x29);
         // Leaves dispatch does not answer are not claimed.
         assert_eq!(lookup_cpuid(&entries, 0x8000_000a, 0), None);
         assert_eq!(lookup_cpuid(&entries, 2, 0), None);

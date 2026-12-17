@@ -244,19 +244,19 @@ pub const KVM_FEATURE_PV_TLB_FLUSH: u32 = 1 << 9;
 pub const KVM_FEATURE_PV_SEND_IPI: u32 = 1 << 11;
 pub const KVM_FEATURE_POLL_CONTROL: u32 = 1 << 12;
 
-/// Features a guest may be told about: none yet. The model
-/// layer has kvmclock/steal-time page images and MSR storage,
-/// but no guest path honours them — PV MSR writes from the
-/// guest are not accepted by either vendor dispatch and the
-/// pvclock/steal pages are not produced into guest memory
-/// (tracker #3436 remainder). Advertising CLOCKSOURCE /
-/// CLOCKSOURCE2 / STEAL_TIME would make a Linux guest take
-/// paths that fault, so they stay masked out of any guest
-/// CPUID a VMM tries to install, exactly like
-/// PV_EOI/PV_UNHALT/SEND_IPI/TLB_FLUSH. Flip the bits here
-/// when the guest MSR path and page production land; this
-/// mask is the single place that decides.
-pub const KVM_FEATURES_IMPLEMENTED: u32 = 0;
+/// Features a guest may be told about (#4155): kvmclock
+/// both generations and steal time. Both vendor dispatches
+/// accept and validate the PV MSR registrations, and the
+/// backends produce the pvclock/wall-clock/steal pages
+/// into the registered guest pages on entry (steal
+/// preempted on exit), so a Linux guest taking these paths
+/// finds them honoured. Everything else
+/// (PV_EOI/PV_UNHALT/SEND_IPI/TLB_FLUSH/POLL_CONTROL) stays
+/// masked out of any guest CPUID a VMM tries to install —
+/// no dispatch honours it. This mask is the single place
+/// that decides; the arch CPUID filters mirror it.
+pub const KVM_FEATURES_IMPLEMENTED: u32 =
+    KVM_FEATURE_CLOCKSOURCE | KVM_FEATURE_CLOCKSOURCE2 | KVM_FEATURE_STEAL_TIME;
 
 /// `struct kvm_interrupt` (4 bytes): vector to inject.
 #[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
@@ -603,11 +603,12 @@ mod tests {
             | KVM_FEATURE_PV_SEND_IPI
             | KVM_FEATURE_POLL_CONTROL;
         assert_eq!(KVM_FEATURES_IMPLEMENTED & !named, 0);
-        // No PV feature is guest-honoured yet: clocksource and
-        // steal-time have model-layer images but no guest MSR
-        // path or page production into guest memory, and the
-        // execution-backend features need an in-kernel LAPIC
-        // story. All stay masked until those land (#3436).
-        assert_eq!(KVM_FEATURES_IMPLEMENTED, 0);
+        // Exactly the guest-honoured set (#4155): kvmclock
+        // both generations + steal time. The rest need
+        // dispatch/LAPIC stories that do not exist yet.
+        assert_eq!(
+            KVM_FEATURES_IMPLEMENTED,
+            KVM_FEATURE_CLOCKSOURCE | KVM_FEATURE_CLOCKSOURCE2 | KVM_FEATURE_STEAL_TIME
+        );
     }
 }

@@ -8,6 +8,7 @@
 use super::*;
 use alloc::boxed::Box;
 use alloc::vec;
+use core::sync::atomic::{AtomicU8, Ordering};
 
 use narf_arch::x86_64::slat::{ENTRIES_PER_TABLE, EPT_CACHE_WB};
 use narf_arch::x86_64::vmx_guest::{cr0, cr4, efer, SoftVmcs, AR_UNUSABLE};
@@ -168,25 +169,50 @@ impl PagePool for FixturePool {
     }
 }
 
-/// Host-physical memory backing the RAM slot.
+/// Host-physical memory backing the RAM slot. Atomic
+/// bytes so PV production writes through `&self`.
 #[derive(Debug)]
 struct FixturePhys {
-    mem: Vec<u8>,
+    mem: Vec<AtomicU8>,
 }
 
-impl HostPhysRead for FixturePhys {
+impl FixturePhys {
+    fn new(mem: Vec<u8>) -> Self {
+        Self {
+            mem: mem.into_iter().map(AtomicU8::new).collect(),
+        }
+    }
+    fn byte(&self, off: usize) -> u8 {
+        self.mem[off].load(Ordering::Relaxed)
+    }
+}
+
+impl HostPhysAccess for FixturePhys {
     fn read_phys(&self, pa: u64, buf: &mut [u8]) -> bool {
         let Some(off) = pa.checked_sub(HPA_BASE) else {
             return false;
         };
         let off = off as usize;
-        match self.mem.get(off..off + buf.len()) {
-            Some(src) => {
-                buf.copy_from_slice(src);
-                true
-            }
-            None => false,
+        if off + buf.len() > self.mem.len() {
+            return false;
         }
+        for (i, b) in buf.iter_mut().enumerate() {
+            *b = self.byte(off + i);
+        }
+        true
+    }
+    fn write_phys(&self, pa: u64, buf: &[u8]) -> bool {
+        let Some(off) = pa.checked_sub(HPA_BASE) else {
+            return false;
+        };
+        let off = off as usize;
+        if off + buf.len() > self.mem.len() {
+            return false;
+        }
+        for (i, b) in buf.iter().enumerate() {
+            self.mem[off + i].store(*b, Ordering::Relaxed);
+        }
+        true
     }
 }
 
@@ -194,7 +220,7 @@ impl HostPhysRead for FixturePhys {
 fn phys_with_code(code: &[u8]) -> &'static FixturePhys {
     let mut mem = vec![0u8; RAM_SIZE as usize];
     mem[0x1000..0x1000 + code.len()].copy_from_slice(code);
-    Box::leak(Box::new(FixturePhys { mem }))
+    Box::leak(Box::new(FixturePhys::new(mem)))
 }
 
 fn registry() -> MemslotRegistry {
@@ -219,7 +245,7 @@ fn registry() -> MemslotRegistry {
 
 type FixtureBackend = VmxRunBackend<FixturePool>;
 
-fn backend(phys: &'static (dyn HostPhysRead + Sync)) -> FixtureBackend {
+fn backend(phys: &'static (dyn HostPhysAccess + Sync)) -> FixtureBackend {
     let slat = VmxSlat::new(FixturePool::new(), EPT_CACHE_WB, vec![]).unwrap();
     let page = Box::leak(Box::new([0u64; 512])).as_mut_ptr().cast::<u8>();
     // SAFETY: fixture — the VMCS page is a leaked buffer,
@@ -321,7 +347,7 @@ fn rip(vcpu: &Vcpu) -> u64 {
 #[test]
 fn out_then_hlt_completes_and_advances() {
     let reg = registry();
-    let mut b = backend(&NO_PHYS_READ);
+    let mut b = backend(&NO_PHYS_ACCESS);
     let mut vmcs = SoftVmcs::new();
     let mut vcpu = vcpu_with(&flat32());
     vcpu.regs.words[R_RAX] = 0x41;
@@ -361,7 +387,7 @@ fn out_then_hlt_completes_and_advances() {
 #[test]
 fn fresh_vcpu_enters_at_reset_image() {
     let reg = registry();
-    let mut b = backend(&NO_PHYS_READ);
+    let mut b = backend(&NO_PHYS_ACCESS);
     let mut vmcs = SoftVmcs::new();
     let mut vcpu = Vcpu::new(0);
     let exit = run(&mut b, &mut vmcs, &mut vcpu, &reg, &[exit_of(HLT, 0, 1)]).unwrap();
@@ -379,7 +405,7 @@ fn fresh_vcpu_enters_at_reset_image() {
 #[test]
 fn in_completion_lands_in_ax() {
     let reg = registry();
-    let mut b = backend(&NO_PHYS_READ);
+    let mut b = backend(&NO_PHYS_ACCESS);
     let mut vmcs = SoftVmcs::new();
     let mut vcpu = vcpu_with(&flat32());
     vcpu.regs.words[R_RAX] = 0xffff_0000;
@@ -414,7 +440,7 @@ fn in_completion_lands_in_ax() {
 #[test]
 fn string_io_is_an_emulation_error_and_faults() {
     let reg = registry();
-    let mut b = backend(&NO_PHYS_READ);
+    let mut b = backend(&NO_PHYS_ACCESS);
     let mut vmcs = SoftVmcs::new();
     let mut vcpu = vcpu_with(&flat32());
     // rep outsb.
@@ -505,7 +531,7 @@ fn mmio_read_writes_back_the_destination() {
 #[test]
 fn mmio_without_a_memory_reader_is_an_emulation_error() {
     let reg = registry();
-    let mut b = backend(&NO_PHYS_READ);
+    let mut b = backend(&NO_PHYS_ACCESS);
     let mut vmcs = SoftVmcs::new();
     let mut vcpu = vcpu_with(&flat32());
     let ept = ScriptedExit {
@@ -520,7 +546,7 @@ fn mmio_without_a_memory_reader_is_an_emulation_error() {
 #[test]
 fn hypercall_returns_through_rax() {
     let reg = registry();
-    let mut b = backend(&NO_PHYS_READ);
+    let mut b = backend(&NO_PHYS_ACCESS);
     let mut vmcs = SoftVmcs::new();
     let mut vcpu = vcpu_with(&flat32());
     vcpu.regs.words[R_RAX] = 9;
@@ -548,7 +574,7 @@ fn hypercall_returns_through_rax() {
 #[test]
 fn entry_failure_reports_the_full_exit_reason() {
     let reg = registry();
-    let mut b = backend(&NO_PHYS_READ);
+    let mut b = backend(&NO_PHYS_ACCESS);
     let mut vmcs = SoftVmcs::new();
     let mut vcpu = vcpu_with(&flat32());
     // Basic 33 (invalid guest state) with bit 31 set.
@@ -572,7 +598,7 @@ fn entry_failure_reports_the_full_exit_reason() {
 #[test]
 fn vmlaunch_failure_reports_the_instruction_error() {
     let reg = registry();
-    let mut b = backend(&NO_PHYS_READ);
+    let mut b = backend(&NO_PHYS_ACCESS);
     let mut vmcs = SoftVmcs::new();
     let mut vcpu = vcpu_with(&flat32());
     let exit = b
@@ -595,7 +621,7 @@ fn vmlaunch_failure_reports_the_instruction_error() {
 #[test]
 fn interrupt_injected_when_the_window_opens() {
     let reg = registry();
-    let mut b = backend(&NO_PHYS_READ);
+    let mut b = backend(&NO_PHYS_ACCESS);
     let mut vmcs = SoftVmcs::new();
     let mut vcpu = vcpu_with(&flat32());
     // IF clear: the vector cannot go in at entry.
@@ -629,7 +655,7 @@ fn interrupt_injected_when_the_window_opens() {
 #[test]
 fn sregs_round_trip_and_validation() {
     let reg = registry();
-    let mut b = backend(&NO_PHYS_READ);
+    let mut b = backend(&NO_PHYS_ACCESS);
     let mut vmcs = SoftVmcs::new();
     let mut vcpu = vcpu_with(&flat32());
     let image = vcpu.sregs.image;
@@ -673,7 +699,7 @@ fn pae_pdptes_load_from_guest_memory() {
 
     // No guest-memory reader: the PDPTEs cannot be loaded,
     // so the state is refused rather than entered.
-    let mut b = backend(&NO_PHYS_READ);
+    let mut b = backend(&NO_PHYS_ACCESS);
     let mut vcpu = vcpu_with(&pae32());
     assert_eq!(
         run(&mut b, &mut vmcs, &mut vcpu, &reg, &[]),
@@ -683,7 +709,7 @@ fn pae_pdptes_load_from_guest_memory() {
     // With guest RAM readable, PDPTE 0 lands in the VMCS.
     let mut mem = vec![0u8; RAM_SIZE as usize];
     mem[0x2000..0x2008].copy_from_slice(&0x3001u64.to_le_bytes());
-    let phys: &'static FixturePhys = Box::leak(Box::new(FixturePhys { mem }));
+    let phys: &'static FixturePhys = Box::leak(Box::new(FixturePhys::new(mem)));
     let mut b = backend(phys);
     let mut vmcs = SoftVmcs::new();
     let mut vcpu = vcpu_with(&pae32());
@@ -694,7 +720,7 @@ fn pae_pdptes_load_from_guest_memory() {
 #[test]
 fn msrs_round_trip_and_fs_base_follows_the_newer_writer() {
     let reg = registry();
-    let mut b = backend(&NO_PHYS_READ);
+    let mut b = backend(&NO_PHYS_ACCESS);
     let mut vmcs = SoftVmcs::new();
     let mut vcpu = vcpu_with(&flat32());
     vcpu.msrs.set(MSR_LSTAR, 0xffff_8000_0000_1000).unwrap();
@@ -718,7 +744,7 @@ fn msrs_round_trip_and_fs_base_follows_the_newer_writer() {
 #[test]
 fn tsc_scaling_is_refused() {
     let reg = registry();
-    let mut b = backend(&NO_PHYS_READ);
+    let mut b = backend(&NO_PHYS_ACCESS);
     let mut vmcs = SoftVmcs::new();
     let mut vcpu = vcpu_with(&flat32());
     vcpu.tsc.guest_tsc_khz = 1_000_000;
@@ -759,7 +785,7 @@ fn cpuid_lookup_honours_the_significant_index_flag() {
         cpuid: &table,
         memslots: &reg,
         gpa_to_hpa: &lookup,
-        phys: &NO_PHYS_READ,
+        phys: &NO_PHYS_ACCESS,
     };
     assert_eq!(env.cpuid(7, 1).0, 2);
     assert_eq!(env.cpuid(7, 0).0, 1);

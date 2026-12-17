@@ -66,7 +66,7 @@
 //!   picks (seam 1/5): on AMD `narf_virt::backend::SvmBridge`
 //!   (VMCB pages/ASID from the frame allocator, bitmaps
 //!   deny-all), on Intel `narf_virt::vmx_backend::VmxBridge`
-//!   (VMCS, EPT pages and VPID, plus a direct-map reader for
+//!   (VMCS, EPT pages and VPID, plus a direct-map accessor for
 //!   MMIO decode and PAE PDPTEs); no backend is `ENODEV`,
 //!   rolling the vCPU back. Each bridge owns its per-CPU
 //!   enablement manager (HSAVE or VMXON pages from the frame
@@ -259,17 +259,18 @@ impl narf_virt::backend::BridgePageSource for KernelPageSource {
     }
 }
 
-/// Direct-map reader for the VMX backend's guest-memory
-/// reads (MMIO instruction decode, PAE PDPTE load). VMX has
-/// no decode assist, so the backend reads guest RAM itself;
-/// the HPAs it asks for come from installed EPT leaves, i.e.
-/// pinned memslot pages, never VMM-chosen addresses.
+/// Direct-map accessor for the backends' guest-memory
+/// access: VMX MMIO instruction decode / PAE PDPTE reads,
+/// and PV page production writes on both vendors (#4155).
+/// The HPAs it is asked for come from installed SLAT
+/// leaves / pin tokens, i.e. pinned memslot pages, never
+/// VMM- or guest-chosen addresses.
 #[cfg(all(target_arch = "x86_64", not(test)))]
 #[derive(Debug)]
-struct DirectMapPhysRead;
+struct DirectMapPhysAccess;
 
 #[cfg(all(target_arch = "x86_64", not(test)))]
-impl narf_virt::vmx_backend::HostPhysRead for DirectMapPhysRead {
+impl narf_virt::backend::HostPhysAccess for DirectMapPhysAccess {
     fn read_phys(&self, pa: u64, buf: &mut [u8]) -> bool {
         if (pa & 0xfff) as usize + buf.len() > 4096 {
             return false;
@@ -281,10 +282,23 @@ impl narf_virt::vmx_backend::HostPhysRead for DirectMapPhysRead {
         unsafe { core::ptr::copy_nonoverlapping(src, buf.as_mut_ptr(), buf.len()) };
         true
     }
+
+    fn write_phys(&self, pa: u64, buf: &[u8]) -> bool {
+        if (pa & 0xfff) as usize + buf.len() > 4096 {
+            return false;
+        }
+        let dst = narf_memory::PhysAddr::new(pa).kernel_mut_ptr::<u8>();
+        // SAFETY: as the read half; the page is a pinned,
+        // writable memslot frame (production resolves it
+        // through the pin token with writable_only), so the
+        // write lands in guest RAM the VMM owns.
+        unsafe { core::ptr::copy_nonoverlapping(buf.as_ptr(), dst, buf.len()) };
+        true
+    }
 }
 
 #[cfg(all(target_arch = "x86_64", not(test)))]
-static DIRECT_MAP_PHYS_READ: DirectMapPhysRead = DirectMapPhysRead;
+static DIRECT_MAP_PHYS_ACCESS: DirectMapPhysAccess = DirectMapPhysAccess;
 
 /// A backend checked out for one `KVM_RUN` dispatch. On
 /// arches with no backend the type is an uninhabited-by-
@@ -383,7 +397,14 @@ impl KvmBridge {
                 // disabled across the pair), and page-source
                 // blocks are pinned frame-allocator pages
                 // owned for their whole life.
-                unsafe { narf_virt::backend::SvmBridge::new(KernelPageSource, KernelPageSource) }
+                let mut bridge = unsafe {
+                    narf_virt::backend::SvmBridge::new(KernelPageSource, KernelPageSource)
+                };
+                // SAFETY: the direct-map accessor only ever
+                // receives pinned-memslot HPAs (PV production
+                // resolves through the pin token).
+                unsafe { bridge.set_phys_access(&DIRECT_MAP_PHYS_ACCESS) };
+                bridge
             });
             bridge.create_vcpu(vm, vcpu, Some(&svm_caps), Some(&vmx_caps))
         }
@@ -450,12 +471,12 @@ impl KvmBridge {
             // checkout/checkin are pinned to the named CPU in
             // `dispatch_routed`, page-source blocks are pinned
             // frame-allocator pages owned for their life, and
-            // the direct-map reader only reads pinned memslot
+            // the direct-map accessor only touches pinned memslot
             // pages the EPT leaves name.
             let mut bridge = unsafe { VmxBridge::new(KernelPageSource, KernelPageSource) };
-            // SAFETY: the direct-map reader reads only the
+            // SAFETY: the direct-map accessor only touches the
             // pinned memslot pages that EPT leaves name.
-            unsafe { bridge.set_phys_reader(&DIRECT_MAP_PHYS_READ) };
+            unsafe { bridge.set_phys_access(&DIRECT_MAP_PHYS_ACCESS) };
             bridge
         });
         bridge.create_vcpu(vm, vcpu, None, Some(vmx_caps), &host)
