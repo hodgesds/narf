@@ -1409,7 +1409,10 @@ fn smoke_acpi_nhlt_synthetic_decode() -> TestResult {
     //           vendorId (2) + deviceId (2) + revisionId (2) +
     //           subsystemId (4) + deviceType (1) + direction (1) +
     //           virtualBusId (1) = 19 bytes minimum.
-    buf.extend_from_slice(&19u32.to_le_bytes());
+    // 19-byte header + specific config (size word + 4 caps bytes:
+    // virtual_slot, config_type=mic-array, geometry=vendor, nb_mics)
+    // + formats_count.
+    buf.extend_from_slice(&28u32.to_le_bytes());
     buf.push(2); // link_type = PDM
     buf.push(5); // instance_id
     buf.extend_from_slice(&0x8086u16.to_le_bytes()); // vendor
@@ -1419,6 +1422,9 @@ fn smoke_acpi_nhlt_synthetic_decode() -> TestResult {
     buf.push(1); // device type = DMIC
     buf.push(1); // direction = capture
     buf.push(3); // virtual bus id
+    buf.extend_from_slice(&4u32.to_le_bytes()); // specific_config_size
+    buf.extend_from_slice(&[0, 1, 0x0f, 4]); // caps: vendor geometry, 4 mics
+    buf.push(2); // format_count
 
     let n = crate::__test_parse_nhlt_body(&buf);
     if n != 1 {
@@ -1436,6 +1442,10 @@ fn smoke_acpi_nhlt_synthetic_decode() -> TestResult {
         || eps[0].device_type != 1
         || eps[0].direction != 1
         || eps[0].virtual_bus_id != 3
+        || eps[0].specific_config_size != 4
+        || eps[0].dmic_geometry != 0x0f
+        || eps[0].dmic_nb_mics != 4
+        || eps[0].format_count != 2
     {
         return TestResult::Fail("NHLT endpoint decode mismatch");
     }
