@@ -2039,11 +2039,12 @@ pub fn filter_cpuid(leaf: u32, subleaf: u32, host: (u32, u32, u32, u32)) -> (u32
         // 0x40000001, "KVMKVMKVM\0\0\0" in EBX/ECX/EDX. The
         // features leaf claims exactly the PV features the
         // guest path honours end to end (#4155, #4171):
-        // kvmclock both generations + steal time + the
+        // kvmclock both generations + steal time +
+        // PV_TLB_FLUSH (steal-byte CAS) + the
         // SEND_IPI/KICK_CPU hypercalls, matching
         // `KVM_FEATURES_IMPLEMENTED` in the virt layer.
-        // PV_EOI/TLB_FLUSH/POLL_CONTROL stay clear — no
-        // dispatch honours them.
+        // PV_EOI/POLL_CONTROL stay clear — no dispatch
+        // honours them.
         (0x4000_0000, _) => (
             0x4000_0001,
             u32::from_le_bytes(*b"KVMK"),
@@ -2051,7 +2052,7 @@ pub fn filter_cpuid(leaf: u32, subleaf: u32, host: (u32, u32, u32, u32)) -> (u32
             u32::from_le_bytes(*b"M\0\0\0"),
         ),
         (0x4000_0001, _) => (
-            (1 << 0) | (1 << 3) | (1 << 5) | (1 << 7) | (1 << 11),
+            (1 << 0) | (1 << 3) | (1 << 5) | (1 << 7) | (1 << 9) | (1 << 11),
             0,
             0,
             0,
@@ -3245,7 +3246,7 @@ pub mod tests {
         assert_eq!(ebx, u32::from_le_bytes(*b"KVMK"));
         assert_eq!(ecx, u32::from_le_bytes(*b"VMKV"));
         assert_eq!(edx, u32::from_le_bytes(*b"M\0\0\0"));
-        assert_eq!(filter_cpuid(0x4000_0001, 0, host), (0x8a9, 0, 0, 0));
+        assert_eq!(filter_cpuid(0x4000_0001, 0, host), (0xaa9, 0, 0, 0));
         assert_eq!(filter_cpuid(0x1234_5678, 0, host), (0, 0, 0, 0));
         TestResult::Pass
     }
