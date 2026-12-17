@@ -3,8 +3,9 @@
 //! Decision (issue #4054 lean 1/2/3): a CRIU-compatible subset, parsed on
 //! the userspace/restorer side, restore-first. This crate parses,
 //! classifies, plans, and sequences the single-static-process restore
-//! ([`executor`]); the OS seams behind the executor's backend trait
-//! (fork/map/populate/restorer blob) are the next sub-slice, so it
+//! ([`executor`]) and builds the restorer blob's sigreturn frame
+//! ([`restorer`]); the OS seams behind the executor's backend trait
+//! (fork/map/populate, blob mapping) are the next sub-slice, so it
 //! still restores nothing by itself.
 //!
 //! Format grounding: upstream CRIU `criu/include/magic.h`,
@@ -39,6 +40,7 @@ pub mod executor;
 pub mod mm_core;
 pub mod pagemap;
 pub mod restore;
+pub mod restorer;
 
 use alloc::string::String;
 use alloc::vec::Vec;
