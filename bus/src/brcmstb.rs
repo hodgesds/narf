@@ -1227,7 +1227,7 @@ fn dt_probe(blob: &'static [u8], path: &str) -> Result<(), ProbeError> {
         }
     }
     crate::pci_remove::record_host_window(PhysAddr::new(host.reg), host.domain, 0, DOWNSTREAM_BUS);
-    crate::append_devices(devices);
+    crate::append_devices_parked(devices);
     // Bind the MSI interrupt (index 1; Linux
     // `irq_of_parse_and_map(node, 1)` in `brcm_pcie_enable_msi`)
     // unmasked: INTR2 is programmed and the chained handler acks

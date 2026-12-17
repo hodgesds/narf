@@ -74,9 +74,9 @@
 use core::sync::atomic::{AtomicU32, Ordering};
 
 use narf_bus::{
-    append_devices, enable_msix, map_bar, read_bar, register_pci_driver, register_pci_remove,
-    BarKind, BusDevice, BusDeviceCap, MatchKind, MembarWindow, MmioRegion, PciMatch, ProbeError,
-    VmdDomainInfo,
+    append_devices_parked, enable_msix, map_bar, read_bar, register_pci_driver,
+    register_pci_remove, BarKind, BusDevice, BusDeviceCap, MatchKind, MembarWindow, MmioRegion,
+    PciMatch, ProbeError, VmdDomainInfo,
 };
 use narf_capabilities::{Cap, Write};
 
@@ -357,7 +357,9 @@ impl Vmd {
     /// targeted lookup) can find them.
     pub fn install_children(&self) {
         if !self.children.is_empty() {
-            append_devices(self.children.clone());
+            // Park inherited mastering on fresh children
+            // before probe (#4158 kexec DMA quiesce).
+            append_devices_parked(self.children.clone());
             VMD_CHILDREN_FOUND.fetch_add(self.children.len() as u32, Ordering::AcqRel);
         }
     }

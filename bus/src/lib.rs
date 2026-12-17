@@ -146,8 +146,9 @@ pub use msix::{enable_msix, MsixError, MsixTable, MsixVector};
 pub use pci_cfg::{find_by_name as find_pci_device, pci_name};
 pub use pci_driver_core::PciOpError;
 pub use registry::{
-    append_devices, boot_dtb, bootstrap_registry_authority, claim_device, claim_device_cap,
-    devices, init, snapshot, BusDeviceCap, BusDeviceHandle, BusRegistryCap, ClaimError,
+    append_devices, append_devices_parked, boot_dtb, bootstrap_registry_authority, claim_device,
+    claim_device_cap, devices, init, snapshot, BusDeviceCap, BusDeviceHandle, BusRegistryCap,
+    ClaimError,
 };
 pub use vmd_domain::{
     allocate_domain_mmio as allocate_vmd_mmio, domain_for_device as vmd_domain_for_device,
