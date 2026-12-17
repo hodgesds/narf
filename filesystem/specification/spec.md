@@ -3178,6 +3178,14 @@ watermark plus file pages) and the live knobs:
 `nr_dirty_background_threshold`; `/proc/meminfo` reports `Dirty:` and
 `Writeback:`.
 
+`/proc/meminfo`'s `SReclaimable` (and `KReclaimable`, with no other
+reclaimable kernel memory accounted) and `/proc/vmstat`'s
+`nr_slab_reclaimable` are `narf_memory::slab::reclaimable_frames()`, the
+heap frames whose every object is free, capped at the heap's frames;
+`SUnreclaim` and `nr_slab_unreclaimable` are the rest of `Slab`. A
+meminfo read is loads and short fixed sums: it asks no shrinker to count
+(`procfs::MemBreakdown` carries `slab_reclaimable_kb`, within `slab_kb`).
+
 **Mapped pages (`page_mkwrite` / `folio_mkclean`).** A folio of a hosted
 mapping handed to a `MAP_SHARED` mapping (`FileMapping::mmap_frame(&folio,
 anchor)`, `anchor` = `FileOps::mmap_backing_identity()`) is installed

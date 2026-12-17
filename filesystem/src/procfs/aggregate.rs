@@ -726,6 +726,17 @@ fn node_stat(item: NodeStat) -> u64 {
     crate::writeback::global_node_page_state(item)
 }
 
+/// `NR_SLAB_RECLAIMABLE_B` and `NR_SLAB_UNRECLAIMABLE_B` in base pages,
+/// Linux's ABI unit, not allocation objects. Reclaimable are the heap frames
+/// whose every object is free, which the slab returns to the buddy as they
+/// stand (`/proc/meminfo`'s `SReclaimable`); the rest of the heap is
+/// unreclaimable. Two loads and a short fixed sum.
+fn slab_pages() -> (usize, usize) {
+    let frames = narf_memory::slab::frames_held();
+    let reclaimable = narf_memory::slab::reclaimable_frames().min(frames);
+    (reclaimable, frames - reclaimable)
+}
+
 fn gen_vmstat() -> Vec<u8> {
     let mut s = String::new();
     let fs = narf_memory::frame_stats();
@@ -740,17 +751,9 @@ fn gen_vmstat() -> Vec<u8> {
     let _ = writeln!(s, "nr_zone_write_pending 0");
     let _ = writeln!(s, "nr_mlock 0");
     let _ = writeln!(s, "nr_bounce 0");
-    // NARF does not yet maintain Linux's reclaimable-cache classification.
-    // Conservatively classify every heap-owned frame as unreclaimable, but
-    // preserve Linux's ABI unit: both counters are base pages, not allocation
-    // objects. `large_in_use` counts objects and made one 32 KiB task stack
-    // look identical to one 8 KiB allocation.
-    let _ = writeln!(s, "nr_slab_reclaimable 0");
-    let _ = writeln!(
-        s,
-        "nr_slab_unreclaimable {}",
-        narf_memory::slab::frames_held()
-    );
+    let (slab_reclaimable, slab_unreclaimable) = slab_pages();
+    let _ = writeln!(s, "nr_slab_reclaimable {slab_reclaimable}");
+    let _ = writeln!(s, "nr_slab_unreclaimable {slab_unreclaimable}");
     let _ = writeln!(s, "nr_page_table_pages 0");
     let _ = writeln!(s, "nr_kernel_stack 0");
     let _ = writeln!(s, "nr_anon_pages 0");
@@ -856,6 +859,7 @@ fn gen_zoneinfo() -> Vec<u8> {
         1
     };
 
+    let slab = slab_pages();
     for node in 0..max_nodes {
         let total = narf_memory::node_total(node);
         if total == 0 && node > 0 {
@@ -871,8 +875,10 @@ fn gen_zoneinfo() -> Vec<u8> {
         let _ = writeln!(s, "      nr_inactive_file 0");
         let _ = writeln!(s, "      nr_active_file 0");
         let _ = writeln!(s, "      nr_unevictable 0");
-        let _ = writeln!(s, "      nr_slab_reclaimable 0");
-        let _ = writeln!(s, "      nr_slab_unreclaimable 0");
+        // The heap is counted system-wide: all of it shows on node 0.
+        let (slab_reclaimable, slab_unreclaimable) = if node == 0 { slab } else { (0, 0) };
+        let _ = writeln!(s, "      nr_slab_reclaimable {slab_reclaimable}");
+        let _ = writeln!(s, "      nr_slab_unreclaimable {slab_unreclaimable}");
         let _ = writeln!(s, "      nr_isolated_anon 0");
         let _ = writeln!(s, "      nr_isolated_file 0");
         let _ = writeln!(s, "      workingset_nodes 0");
@@ -1889,7 +1895,8 @@ kernel_test_in!("filesystem/procfs/aggregate", smoke_slabinfo_version_header);
 
 /// Linux's nr_slab_* vmstat fields are base-page counts. Pin NARF's aggregate
 /// to the heap's frame accounting so a large allocation is not reported as one
-/// page merely because it is one allocation object.
+/// page merely because it is one allocation object: reclaimable and
+/// unreclaimable together are the frames the heap holds.
 fn smoke_vmstat_slab_unreclaimable_uses_page_units() -> TestResult {
     // Other tasks, and the rendering itself, take and return slab frames.
     let before = narf_memory::slab::frames_held();
@@ -1898,15 +1905,23 @@ fn smoke_vmstat_slab_unreclaimable_uses_page_units() -> TestResult {
     let Ok(text) = core::str::from_utf8(&bytes) else {
         return TestResult::Fail("vmstat is not valid UTF-8");
     };
-    let reported = text.lines().find_map(|line| {
-        line.strip_prefix("nr_slab_unreclaimable ")
-            .and_then(|value| value.parse::<usize>().ok())
-    });
+    let field = |name: &str| {
+        text.lines().find_map(|line| {
+            line.strip_prefix(name)
+                .and_then(|value| value.parse::<usize>().ok())
+        })
+    };
+    let (Some(reclaimable), Some(unreclaimable)) = (
+        field("nr_slab_reclaimable "),
+        field("nr_slab_unreclaimable "),
+    ) else {
+        return TestResult::Fail("vmstat lacks an nr_slab_* field");
+    };
     let held = before.min(after)..=before.max(after);
-    if reported.is_some_and(|frames| held.contains(&frames)) {
+    if held.contains(&(reclaimable + unreclaimable)) {
         TestResult::Pass
     } else {
-        TestResult::Fail("vmstat nr_slab_unreclaimable is not a base-page count")
+        TestResult::Fail("vmstat nr_slab_* are not base-page counts of the heap")
     }
 }
 kernel_test_in!(

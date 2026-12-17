@@ -3704,6 +3704,10 @@ pub struct MemBreakdown {
     pub anon_kb: u64,
     /// Kernel heap. Kernel stacks are vmapped frames, not heap (`KernelStack`).
     pub slab_kb: u64,
+    /// The part of `slab_kb` the slab can return to the buddy as it stands:
+    /// frames whose every object is free (`SReclaimable`). Within `slab_kb`,
+    /// not a disjoint part.
+    pub slab_reclaimable_kb: u64,
     pub kernel_stack_kb: u64,
     pub stack_cache_kb: u64,
     pub page_tables_kb: u64,
@@ -3711,8 +3715,6 @@ pub struct MemBreakdown {
     /// `reserved_kb`).
     pub hugetlb_kb: u64,
     pub unaccounted_kb: u64,
-    /// Heap and page-cache pages the registered shrinkers can release.
-    pub shrinkable_kb: u64,
     pub user_charged_kb: u64,
 }
 
@@ -3730,12 +3732,16 @@ impl MemBreakdown {
 }
 
 /// Snapshot [`MemBreakdown`]. Lock-free relaxed counters, so the parts can
-/// disagree by in-flight allocations.
+/// disagree by in-flight allocations. Each is a load or a short fixed sum:
+/// no shrinker is asked to count.
 pub fn mem_breakdown() -> MemBreakdown {
     let stats = narf_memory::frame::stats();
     let total_kb = stats.total as u64 * 4;
     let free_kb = stats.free as u64 * 4;
     let heap_kb = narf_memory::slab::frames_held() as u64 * 4;
+    // Read apart from `heap_kb`: a detach between the two loads must not
+    // make the reclaimable part exceed the whole.
+    let slab_reclaimable_kb = (narf_memory::slab::reclaimable_frames() as u64 * 4).min(heap_kb);
     let (stack_live, stack_cached) = narf_scheduler::stackful::kernel_stack_bytes();
     let kernel_stack_kb = stack_live as u64 / 1024;
     let stack_cache_kb = stack_cached as u64 / 1024;
@@ -3748,12 +3754,12 @@ pub fn mem_breakdown() -> MemBreakdown {
         cached_kb,
         anon_kb: user_charged_kb.saturating_sub(cached_kb),
         slab_kb: heap_kb,
+        slab_reclaimable_kb,
         kernel_stack_kb,
         stack_cache_kb,
         page_tables_kb: narf_memory::frame::page_table_frames() as u64 * 4,
         hugetlb_kb: narf_memory::hugetlb::buddy_backed_frames() * 4,
         unaccounted_kb: 0,
-        shrinkable_kb: narf_memory::reclaim::shrinkable_pages() as u64 * 4,
         user_charged_kb,
     };
     // `MemTotal` counts boot-reserved frames (kernel image, firmware and
@@ -3795,9 +3801,13 @@ pub(crate) fn gen_meminfo() -> String {
     let _ = writeln!(s, "Dirty:        {:>10} kB", dirty * 4);
     let _ = writeln!(s, "Writeback:    {:>10} kB", under_writeback * 4);
     let _ = writeln!(s, "AnonPages:    {:>10} kB", m.anon_kb);
+    // `KReclaimable` is `SReclaimable` plus `NR_KERNEL_MISC_RECLAIMABLE`,
+    // which nothing in NARF accounts.
+    let _ = writeln!(s, "KReclaimable: {:>10} kB", m.slab_reclaimable_kb);
     let _ = writeln!(s, "Slab:         {:>10} kB", m.slab_kb);
-    let _ = writeln!(s, "SReclaimable: {:>10} kB", 0);
-    let _ = writeln!(s, "SUnreclaim:   {:>10} kB", m.slab_kb);
+    let _ = writeln!(s, "SReclaimable: {:>10} kB", m.slab_reclaimable_kb);
+    let unreclaimable = m.slab_kb.saturating_sub(m.slab_reclaimable_kb);
+    let _ = writeln!(s, "SUnreclaim:   {:>10} kB", unreclaimable);
     let _ = writeln!(s, "KernelStack:  {:>10} kB", m.kernel_stack_kb);
     let _ = writeln!(s, "PageTables:   {:>10} kB", m.page_tables_kb);
     let _ = writeln!(s, "Reserved:     {:>10} kB", m.reserved_kb);
@@ -3815,8 +3825,6 @@ pub(crate) fn gen_meminfo() -> String {
     let _ = writeln!(s, "NarfStackCache: {:>8} kB", m.stack_cache_kb);
     // User memory charged to memory cgroups (`AnonPages` + charged cache).
     let _ = writeln!(s, "NarfUserCharged: {:>7} kB", m.user_charged_kb);
-    // What the registered shrinkers could release (heap caches + page cache).
-    let _ = writeln!(s, "NarfShrinkable: {:>8} kB", m.shrinkable_kb);
     // Used pages that no counter above claims.
     let _ = writeln!(s, "NarfUnaccounted: {:>7} kB", m.unaccounted_kb);
     s
@@ -5023,9 +5031,12 @@ fn smoke_register_proc_then_read() -> TestResult {
 }
 kernel_test_in!("filesystem/procfs", smoke_register_proc_then_read);
 
-/// Linux exposes all three slab totals in `/proc/meminfo`. Keep the fields
-/// present and internally consistent even though NARF conservatively reports
-/// all heap-owned pages as unreclaimable for now.
+/// Linux exposes the slab totals in `/proc/meminfo`: `Slab` is
+/// `SReclaimable + SUnreclaim`, and `KReclaimable` is `SReclaimable` while
+/// NARF accounts no other reclaimable kernel memory. `SReclaimable` is the
+/// slab's count of fully free frames, which `slab::shrink` returns, and no
+/// shrinker is asked to count on a read (the `NarfShrinkable` line that did
+/// is gone).
 fn smoke_meminfo_has_linux_slab_fields() -> TestResult {
     let text = gen_meminfo();
     let value = |name: &str| {
@@ -5035,14 +5046,21 @@ fn smoke_meminfo_has_linux_slab_fields() -> TestResult {
                 .and_then(|number| number.trim().parse::<usize>().ok())
         })
     };
-    let slab = value("Slab:");
-    let reclaimable = value("SReclaimable:");
-    let unreclaimable = value("SUnreclaim:");
-    if slab.is_some() && reclaimable == Some(0) && slab == unreclaimable {
-        TestResult::Pass
-    } else {
-        TestResult::Fail("meminfo slab fields are missing or inconsistent")
+    let (Some(slab), Some(reclaimable), Some(unreclaimable), Some(kernel)) = (
+        value("Slab:"),
+        value("SReclaimable:"),
+        value("SUnreclaim:"),
+        value("KReclaimable:"),
+    ) else {
+        return TestResult::Fail("meminfo slab fields are missing");
+    };
+    if reclaimable + unreclaimable != slab || kernel != reclaimable {
+        return TestResult::Fail("meminfo slab fields are inconsistent");
     }
+    if text.contains("NarfShrinkable") {
+        return TestResult::Fail("meminfo still asks every shrinker to count");
+    }
+    TestResult::Pass
 }
 kernel_test_in!("filesystem/procfs", smoke_meminfo_has_linux_slab_fields);
 
