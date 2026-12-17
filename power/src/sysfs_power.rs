@@ -515,7 +515,7 @@ fn populate_suspend_stats(power: &Arc<Kobject>) {
 // ── pm_test / pm_print_times / pm_debug_messages ───────────────────
 
 /// `kernel/power/main.c::pm_test_show`: offered levels, current
-/// bracketed. `processors` / `core` are absent until the suspend
+/// bracketed. `processors` is absent until the suspend
 /// core has those phases (see [`crate::pm_debug`]).
 fn pm_test_show() -> String {
     let current = crate::pm_debug::test_level();

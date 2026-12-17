@@ -295,6 +295,27 @@ fn suspend_after_claim(cap: &Cap<Power, narf_capabilities::Invoke>) -> Result<()
         PHASE.store(SuspendPhase::Idle as u8, Ordering::Release);
         return Ok(());
     }
+    // Syscore phase (#4086): after devices + platform prepare,
+    // before platform-off — Linux `syscore_suspend()` in
+    // `suspend_devices_and_enter`. A failing op has already
+    // rolled syscore back; unwind devices and abort.
+    if crate::syscore::syscore_suspend().is_err() {
+        PHASE.store(SuspendPhase::ResumingDrivers as u8, Ordering::Release);
+        let _ = crate::device_pm::resume_all_devices();
+        invoke_fb_resume();
+        PHASE.store(SuspendPhase::Idle as u8, Ordering::Release);
+        return Err(SuspendError::Aborted);
+    }
+    // `if (suspend_test(TEST_CORE)) goto Resume_devices`:
+    // syscore suspended, wait, resume syscore then devices.
+    if crate::pm_debug::suspend_test(crate::pm_debug::PmTestLevel::Core) {
+        crate::syscore::syscore_resume();
+        PHASE.store(SuspendPhase::ResumingDrivers as u8, Ordering::Release);
+        let _ = crate::device_pm::resume_all_devices();
+        invoke_fb_resume();
+        PHASE.store(SuspendPhase::Idle as u8, Ordering::Release);
+        return Ok(());
+    }
     PHASE.store(SuspendPhase::SyncingCache as u8, Ordering::Release);
     PHASE.store(SuspendPhase::SavingCpuState as u8, Ordering::Release);
     PHASE.store(SuspendPhase::PlatformOff as u8, Ordering::Release);
@@ -321,6 +342,7 @@ fn suspend_after_claim(cap: &Cap<Power, narf_capabilities::Invoke>) -> Result<()
         if s3_supported() && armed {
             match enter_s3_prepared(cap) {
                 Ok(()) => {
+                    crate::syscore::syscore_resume();
                     PHASE.store(SuspendPhase::ResumingDrivers as u8, Ordering::Release);
                     let _ = crate::device_pm::resume_all_devices();
                     invoke_fb_resume();
@@ -334,6 +356,7 @@ fn suspend_after_claim(cap: &Cap<Power, narf_capabilities::Invoke>) -> Result<()
                     // to the ping-pong unwind so phase observers see
                     // a clean return-to-Idle.
                     PHASE.store(SuspendPhase::RestoringCpuState as u8, Ordering::Release);
+                    crate::syscore::syscore_resume();
                     PHASE.store(SuspendPhase::ResumingDrivers as u8, Ordering::Release);
                     let _ = crate::device_pm::resume_all_devices();
                     invoke_fb_resume();
@@ -351,6 +374,7 @@ fn suspend_after_claim(cap: &Cap<Power, narf_capabilities::Invoke>) -> Result<()
     // paired suspend/resume drivers observe a clean cycle on
     // hypervisors that don't expose S3.
     PHASE.store(SuspendPhase::RestoringCpuState as u8, Ordering::Release);
+    crate::syscore::syscore_resume();
     PHASE.store(SuspendPhase::ResumingDrivers as u8, Ordering::Release);
     let _resume_report = crate::device_pm::resume_all_devices();
     invoke_fb_resume();
