@@ -31,10 +31,12 @@
 //! whole, and counts one `max` event on the charging cgroup and each of its
 //! ancestors (`hugetlb_event`).
 //!
-//! NARF populates hugetlb mappings at `mmap`, so a page is reserved and
-//! faulted in one step: both counters move together and a refusal of either
-//! fails the `mmap` with `-ENOMEM` (Linux refuses the fault charge with
-//! `SIGBUS` at the first touch). See `narf_memory::hugepage::charge_hugetlb_cgroup`.
+//! Both counters are charged together, page by page: a private mapping
+//! charges each page at its fault, where a refusal is `SIGBUS` as on Linux,
+//! and a shared anonymous one, populated at `mmap`, charges all its pages
+//! there and fails the `mmap` with `-ENOMEM`. Linux charges `.rsvd` for the
+//! whole range at `mmap` instead. See
+//! `narf_memory::hugepage::charge_hugetlb_cgroup`.
 //!
 //! Linux ref: `mm/hugetlb_cgroup.c`,
 //! `Documentation/admin-guide/cgroup-v2.rst` §"HugeTLB".

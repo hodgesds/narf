@@ -2799,16 +2799,139 @@ struct DemandRangeClaim {
 
 static NEXT_COW_TICKET: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(1);
 
-/// An owned hardware huge-page mapping. Each backing entry is installed as
-/// one architecture block/huge leaf; it is never represented as base-page
-/// PTEs.
+/// An owned hardware huge-page mapping, a hugetlb VMA. Each page present is
+/// installed as one architecture block/huge leaf; it is never represented as
+/// base-page PTEs.
 #[derive(Debug, PartialEq, Eq)]
 pub struct HugeRegion {
     pub base: VirtAddr,
     pub len: u64,
     pub perms: RegionPerms,
     pub size: crate::hugepage::HugeSize,
-    pub frames: Vec<crate::hugepage::HugeFrame>,
+    /// The huge page at each index of the mapping: `None` until a fault brings
+    /// it in (`hugetlb_no_page`), and again once `MADV_DONTNEED` has dropped a
+    /// private one.
+    pub frames: Vec<Option<crate::hugepage::HugeFrame>>,
+    /// The indices whose page the reservation taken at `mmap` still owes
+    /// (`hugetlb_reserve_pages`; for a private mapping, those its `resv_map`
+    /// has no entry for). A fault there takes its page out of the reservation;
+    /// closing the VMA gives back what is left (`hugetlb_vm_op_close`). The
+    /// reservation moves with the pages (`mremap`) and is not inherited by a
+    /// fork child.
+    pub reserved: Vec<bool>,
+}
+
+impl HugeRegion {
+    /// A mapping whose every page is present: `frames`, in order, from `base`.
+    pub fn resident(
+        base: VirtAddr,
+        perms: RegionPerms,
+        size: crate::hugepage::HugeSize,
+        frames: Vec<crate::hugepage::HugeFrame>,
+    ) -> Self {
+        let pages = frames.len();
+        Self {
+            base,
+            len: pages as u64 * size.bytes(),
+            perms,
+            size,
+            frames: frames.into_iter().map(Some).collect(),
+            reserved: alloc::vec![false; pages],
+        }
+    }
+
+    /// A mapping of `len` bytes with no page yet. With `reserved`, each page is
+    /// owed by a reservation the caller took for all of them
+    /// ([`crate::hugetlb::reserve_pages`]), which the mapping now holds;
+    /// without (`MAP_NORESERVE`), a fault takes what the pool has free.
+    pub fn unpopulated(
+        base: VirtAddr,
+        len: u64,
+        perms: RegionPerms,
+        size: crate::hugepage::HugeSize,
+        reserved: bool,
+    ) -> Self {
+        let pages = (len / size.bytes()) as usize;
+        Self {
+            base,
+            len,
+            perms,
+            size,
+            frames: alloc::vec![None; pages],
+            reserved: alloc::vec![reserved; pages],
+        }
+    }
+
+    /// Bytes in one page of the mapping.
+    #[inline]
+    pub fn page_size(&self) -> u64 {
+        self.size.bytes()
+    }
+
+    /// The pages present, with their index.
+    pub fn present(&self) -> impl Iterator<Item = (usize, crate::hugepage::HugeFrame)> + '_ {
+        self.frames
+            .iter()
+            .enumerate()
+            .filter_map(|(index, frame)| frame.map(|frame| (index, frame)))
+    }
+
+    /// Base pages the mapping has present.
+    pub fn resident_base_pages(&self) -> u64 {
+        (self.present().count() as u64).saturating_mul(self.size.base_frames())
+    }
+
+    /// The page that covers `va`, if `va` lies in the mapping and the page is
+    /// present.
+    pub fn frame_at(&self, va: u64) -> Option<crate::hugepage::HugeFrame> {
+        let offset = va.checked_sub(self.base.as_u64())?;
+        if offset >= self.len {
+            return None;
+        }
+        self.frames
+            .get((offset / self.page_size()) as usize)
+            .copied()
+            .flatten()
+    }
+
+    /// Cut the pages from index `at` on off into a mapping of their own, with
+    /// their reservation (`__split_vma`). Changes no leaf.
+    pub(crate) fn try_split_off(&mut self, at: usize) -> Result<HugeRegion, AddressSpaceError> {
+        let at = at.min(self.frames.len());
+        let rest = self.frames.len() - at;
+        let mut frames = Vec::new();
+        let mut reserved = Vec::new();
+        frames
+            .try_reserve_exact(rest)
+            .map_err(|_| AddressSpaceError::AllocationFailed)?;
+        reserved
+            .try_reserve_exact(rest)
+            .map_err(|_| AddressSpaceError::AllocationFailed)?;
+        frames.extend(self.frames.drain(at..));
+        reserved.extend(self.reserved.drain(at..));
+        let head = at as u64 * self.page_size();
+        let tail = HugeRegion {
+            base: VirtAddr::new(self.base.as_u64() + head),
+            len: self.len - head,
+            perms: self.perms,
+            size: self.size,
+            frames,
+            reserved,
+        };
+        self.len = head;
+        Ok(tail)
+    }
+
+    /// Give back what the mapping holds once no leaf maps it any more: this
+    /// mapping's reference to every page present, and the reservation it
+    /// still owes (`hugetlb_vm_op_close`).
+    pub fn release(self) {
+        let owed = self.reserved.iter().filter(|&&owed| owed).count();
+        for frame in self.frames.into_iter().flatten() {
+            crate::hugepage::free_hugepage(frame);
+        }
+        crate::hugetlb::unreserve_pages(self.size, owed);
+    }
 }
 
 /// Why [`AddressSpace::pin_user_page`] did not get its page.
@@ -3310,9 +3433,7 @@ fn release_failed_huge_region(
     region: HugeRegion,
     error: AddressSpaceError,
 ) -> Result<(), AddressSpaceError> {
-    for frame in region.frames {
-        crate::hugepage::free_hugepage(frame);
-    }
+    region.release();
     Err(error)
 }
 
@@ -3565,6 +3686,9 @@ pub struct AddressSpace {
     context_tag: crate::asid_alloc::DomainTag,
     regions: IrqSafeSpinLock<RegionTable>,
     huge_regions: IrqSafeSpinLock<Vec<HugeRegion>>,
+    /// Set, before its insertion, when the first hugetlb VMA is mapped, and
+    /// never cleared: until then a fault need not look at `huge_regions`.
+    hugetlb_mapped: core::sync::atomic::AtomicBool,
     /// Per-address-space VMA write transaction. Linux serializes mmap, mlock,
     /// stack growth, and mremap through the mm's mmap write lock. Keeping the
     /// equivalent lock per AS (rather than global) lets unrelated processes
@@ -3902,6 +4026,7 @@ impl AddressSpace {
             context_tag: crate::asid_alloc::DomainTag::RESERVED,
             regions: IrqSafeSpinLock::new(RegionTable::new()),
             huge_regions: IrqSafeSpinLock::new(Vec::new()),
+            hugetlb_mapped: core::sync::atomic::AtomicBool::new(false),
             vma_transaction: IrqSafeSpinLock::new(()),
             deferred_flush: IrqSafeSpinLock::new(DeferredFlush::default()),
             mmap_cursor: core::sync::atomic::AtomicU64::new(floor),
@@ -3960,6 +4085,16 @@ impl AddressSpace {
                 crate::hugepage::HugeSize::M2 => crate::hugepage::HUGEPAGE_2M_BYTES,
                 crate::hugepage::HugeSize::G1 => crate::hugepage::HUGEPAGE_1G_BYTES,
             })
+    }
+
+    /// The `[start, end)` of the hugetlb VMA containing `va`, if any.
+    pub fn hugetlb_vma_at(&self, va: VirtAddr) -> Option<(u64, u64)> {
+        let at = va.as_u64();
+        self.huge_regions
+            .lock()
+            .iter()
+            .find(|r| r.base.as_u64() <= at && at - r.base.as_u64() < r.len)
+            .map(|r| (r.base.as_u64(), r.base.as_u64() + r.len))
     }
 
     #[cfg(any(test, feature = "kernel-test"))]
@@ -5087,6 +5222,7 @@ impl AddressSpace {
             context_tag: crate::asid_alloc::allocate_process_context(),
             regions: IrqSafeSpinLock::new(regions),
             huge_regions: IrqSafeSpinLock::new(Vec::new()),
+            hugetlb_mapped: core::sync::atomic::AtomicBool::new(false),
             vma_transaction: IrqSafeSpinLock::new(()),
             deferred_flush: IrqSafeSpinLock::new(DeferredFlush::default()),
             mmap_cursor: core::sync::atomic::AtomicU64::new(floor),
@@ -5142,6 +5278,7 @@ impl AddressSpace {
             context_tag: crate::asid_alloc::allocate_process_context(),
             regions: IrqSafeSpinLock::new(regions),
             huge_regions: IrqSafeSpinLock::new(Vec::new()),
+            hugetlb_mapped: core::sync::atomic::AtomicBool::new(false),
             vma_transaction: IrqSafeSpinLock::new(()),
             deferred_flush: IrqSafeSpinLock::new(DeferredFlush::default()),
             mmap_cursor: core::sync::atomic::AtomicU64::new(floor),
@@ -6089,6 +6226,7 @@ impl AddressSpace {
             || region.len == 0
             || region.len & (page_size - 1) != 0
             || region.frames.len() as u64 != region.len / page_size
+            || region.reserved.len() != region.frames.len()
         {
             return release_failed_huge_region(region, AddressSpaceError::AlignmentMismatch);
         }
@@ -6130,15 +6268,17 @@ impl AddressSpace {
             // The x86 batch helper has released the page-table lock before
             // rollback, so these ordinary unmap helpers cannot self-deadlock.
             for j in 0..installed {
-                let rollback_va = VirtAddr::new(region.base.as_u64() + j as u64 * page_size);
-                let _ = self.unmap_huge_leaf(rollback_va, region.size);
+                if region.frames[j].is_some() {
+                    let rollback_va = VirtAddr::new(region.base.as_u64() + j as u64 * page_size);
+                    let _ = self.unmap_huge_leaf(rollback_va, region.size);
+                }
             }
-            for frame in region.frames {
-                crate::hugepage::free_hugepage(frame);
-            }
+            region.release();
             return Err(error);
         }
         let (base, len) = (region.base.as_u64(), region.len);
+        self.hugetlb_mapped
+            .store(true, core::sync::atomic::Ordering::Release);
         huge.push(region);
         drop(huge);
         self.bump_mmap_cursor_past(base, len);
@@ -6156,7 +6296,7 @@ impl AddressSpace {
         // One per-root page-table lock covers the complete region rather than
         // disabling IRQs and reacquiring the same shard once per huge leaf.
         let _pt_guard = crate::x86_64::paging::pt_lock_for(self.root).lock();
-        for (i, frame) in region.frames.iter().enumerate() {
+        for (i, frame) in region.present() {
             let va = VirtAddr::new(region.base.as_u64() + i as u64 * page_size);
             if let Err(error) =
                 self.map_huge_leaf_locked(va, frame.phys(), region.size, region.perms)
@@ -6174,7 +6314,7 @@ impl AddressSpace {
         page_size: u64,
     ) -> Result<(), (usize, AddressSpaceError)> {
         let _pt_guard = crate::aarch64::paging::pt_lock_for(self.root).lock();
-        for (i, frame) in region.frames.iter().enumerate() {
+        for (i, frame) in region.present() {
             let va = VirtAddr::new(region.base.as_u64() + i as u64 * page_size);
             if let Err(error) =
                 self.map_huge_leaf_locked(va, frame.phys(), region.size, region.perms)
@@ -6337,6 +6477,281 @@ impl AddressSpace {
         result.map_err(|_| AddressSpaceError::Unmapped)
     }
 
+    /// A fault in a hugetlb VMA (`hugetlb_fault`), or `None` if `v` lies in
+    /// none. A page that is there gets its leaf back (`MADV_DONTNEED` of a
+    /// shared mapping took only the leaf). One that is not is allocated
+    /// (`hugetlb_no_page`): out of the reservation if the mapping still owes
+    /// it, else from what the pool has free, under the policy the fault
+    /// published ([`crate::mempolicy::active`]); charged to the faulting
+    /// task's hugetlb cgroup; then zeroed and mapped. An empty pool or a
+    /// refused charge is `VM_FAULT_SIGBUS` ([`AddressSpaceError::Bus`]). `force`
+    /// (`FOLL_FORCE`) backs a page of a `PROT_NONE` mapping without a leaf, as
+    /// [`Self::demand_page_in`] does. The allocation and the zeroing run with
+    /// no lock held.
+    #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+    fn hugetlb_fault(
+        &self,
+        v: u64,
+        force: bool,
+        fault_task: u64,
+    ) -> Option<Result<(), AddressSpaceError>> {
+        // Most address spaces never map a hugetlb VMA: their faults skip the
+        // table.
+        if !self
+            .hugetlb_mapped
+            .load(core::sync::atomic::Ordering::Acquire)
+        {
+            return None;
+        }
+        let contains = |region: &HugeRegion, va: u64| {
+            region.base.as_u64() <= va && va - region.base.as_u64() < region.len
+        };
+        let (size, leaf_va, owed) = {
+            let mut huge = self.huge_regions.lock();
+            let region = huge.iter_mut().find(|region| contains(region, v))?;
+            let accessible = region.perms.prot_only().0 != 0;
+            if !accessible && !force {
+                return Some(Err(AddressSpaceError::Unmapped));
+            }
+            let page = region.page_size();
+            let index = ((v - region.base.as_u64()) / page) as usize;
+            let leaf_va = VirtAddr::new(region.base.as_u64() + index as u64 * page);
+            if let Some(frame) = region.frames[index] {
+                if accessible
+                    && self
+                        .map_huge_leaf(leaf_va, frame.phys(), region.size, region.perms)
+                        .is_err()
+                {
+                    // The leaf is there: a peer put it back, and this CPU
+                    // still had the old translation.
+                    self.flush_region_broadcast(leaf_va, region.size.base_frames());
+                }
+                Self::note_repair(fault_task);
+                return Some(Ok(()));
+            }
+            // The page takes the reservation with it, if one is owed.
+            let owed = core::mem::replace(&mut region.reserved[index], false);
+            (region.size, leaf_va, owed)
+        };
+        let policy = crate::mempolicy::active();
+        let local = crate::frame::local_node();
+        let frame = if owed {
+            crate::hugepage::alloc_reserved_hugepages_with(size, &[policy], local)
+                .ok()
+                .and_then(|mut frames| frames.pop())
+        } else {
+            crate::hugepage::alloc_hugepage_with(size, policy, local).ok()
+        };
+        // `alloc_hugetlb_folio`'s `hugetlb_cgroup_charge_cgroup`: a refusal
+        // gives the page back, with the reservation it took, and the fault is
+        // `VM_FAULT_SIGBUS` as on an empty pool.
+        let frame = frame.filter(|&frame| {
+            let charged = crate::hugepage::charge_hugetlb_cgroup(&[frame]);
+            if !charged && owed {
+                crate::hugepage::free_hugepage_restoring_reserve(frame);
+            } else if !charged {
+                crate::hugepage::free_hugepage(frame);
+            }
+            charged
+        });
+        if let Some(frame) = frame {
+            // `folio_zero_user`, before any leaf shows the page, and with no
+            // lock held: a gigantic page takes a while.
+            // SAFETY: the page is this fault's alone, reached through the
+            // direct map.
+            unsafe {
+                core::ptr::write_bytes(
+                    PhysAddr::new(frame.phys()).kernel_mut_ptr::<u8>(),
+                    0,
+                    frame.size_bytes() as usize,
+                );
+            }
+        }
+        let mut huge = self.huge_regions.lock();
+        let slot = huge
+            .iter_mut()
+            .find(|region| region.size == size && contains(region, leaf_va.as_u64()))
+            .map(|region| {
+                let index =
+                    ((leaf_va.as_u64() - region.base.as_u64()) / region.page_size()) as usize;
+                (region, index)
+            })
+            .filter(|(region, index)| region.frames[*index].is_none());
+        let Some(frame) = frame else {
+            // The reservation stays the mapping's while the page is still to
+            // come; otherwise it goes back.
+            let kept = owed
+                && slot.is_some_and(|(region, index)| {
+                    !core::mem::replace(&mut region.reserved[index], true)
+                });
+            drop(huge);
+            if owed && !kept {
+                crate::hugetlb::unreserve_pages(size, 1);
+            }
+            return Some(Err(AddressSpaceError::Bus));
+        };
+        let Some((region, index)) = slot else {
+            // A peer faulted it in, or the mapping went, in between. The
+            // reservation this fault took went with the page.
+            drop(huge);
+            crate::hugepage::free_hugepage(frame);
+            return Some(Ok(()));
+        };
+        // A page present owes nothing: one a peer's mapping reserved for this
+        // index in between goes back.
+        let doubly_owed = core::mem::replace(&mut region.reserved[index], false);
+        region.frames[index] = Some(frame);
+        let mapped = if region.perms.prot_only().0 != 0 {
+            self.map_huge_leaf(leaf_va, frame.phys(), size, region.perms)
+        } else {
+            Ok(())
+        };
+        drop(huge);
+        if doubly_owed {
+            crate::hugetlb::unreserve_pages(size, 1);
+        }
+        // A leaf that could not be made: the page stays the mapping's, and the
+        // next fault maps it.
+        if let Err(error) = mapped {
+            return Some(Err(error));
+        }
+        Self::note_fault(fault_task, false);
+        Some(Ok(()))
+    }
+
+    /// Fault in every page of the hugetlb VMAs in `[lo, hi)` that is not there
+    /// yet: `populate_vma_page_range` on a hugetlb VMA, for `mlock` and for
+    /// `MAP_POPULATE` or a locked `mmap`. Best effort: a page the pool cannot
+    /// give stays out, and faults (SIGBUS) when touched.
+    pub fn populate_hugetlb_range(&self, lo: u64, hi: u64) {
+        #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+        {
+            if self.root.raw() == 0 {
+                return;
+            }
+            let mut cursor = lo;
+            while cursor < hi {
+                let next = self
+                    .huge_regions
+                    .lock()
+                    .iter()
+                    .filter(|region| {
+                        region.perms.prot_only().0 != 0
+                            && region.base.as_u64() < hi
+                            && cursor < region.base.as_u64() + region.len
+                    })
+                    .filter_map(|region| {
+                        let page = region.page_size();
+                        let base = region.base.as_u64();
+                        let first = (cursor.max(base) - base) / page;
+                        region
+                            .frames
+                            .iter()
+                            .enumerate()
+                            .skip(first as usize)
+                            .find(|(_, frame)| frame.is_none())
+                            .map(|(index, _)| (base + index as u64 * page, page))
+                            .filter(|&(va, _)| va < hi)
+                    })
+                    .min();
+                let Some((va, page)) = next else {
+                    break;
+                };
+                let _ = self.hugetlb_fault(va, false, 0);
+                cursor = va + page;
+            }
+        }
+        #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
+        let _ = (lo, hi);
+    }
+
+    /// `move_vma` of `[old, old + len)`, all in one hugetlb VMA, to the
+    /// unmapped `[new, new + len)` (`move_hugetlb_page_tables`): `mremap`
+    /// unmapped the target before (`mremap_to`), and its `align_hugetlb` put
+    /// both ranges on huge page boundaries (`AlignmentMismatch` otherwise).
+    /// The VMA is split at the range's ends, and the pages, their leaves and
+    /// the reservation they still owe go along (`fixup_hugetlb_reservations`).
+    /// A leaf that cannot be made at `new` puts everything back where it was.
+    /// `Unmapped`: the range is not all in one hugetlb VMA; `Overlap`:
+    /// something is mapped at the target.
+    ///
+    /// # Safety
+    /// The caller holds [`Self::with_vma_transaction`].
+    #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+    pub unsafe fn move_hugetlb_locked(
+        &self,
+        old: VirtAddr,
+        len: u64,
+        new: VirtAddr,
+    ) -> Result<(), AddressSpaceError> {
+        let (old, _, new, new_end) = Self::relocation_bounds(old, len, new, len)?;
+        let end = old + len;
+        let mut huge = self.huge_regions.lock();
+        let page = huge
+            .iter()
+            .find(|r| r.base.as_u64() <= old && end <= r.base.as_u64() + r.len)
+            .ok_or(AddressSpaceError::Unmapped)?
+            .page_size();
+        if [old, len, new].iter().any(|value| value % page != 0) {
+            return Err(AddressSpaceError::AlignmentMismatch);
+        }
+        // Lock order: huge -> regions -> placements.
+        let occupied = huge
+            .iter()
+            .any(|r| r.base.as_u64() < new_end && new < r.base.as_u64() + r.len)
+            || self.regions.lock().overlapping_any(new, new_end, |_| true)
+            || self
+                .mmap_placements
+                .lock()
+                .iter()
+                .any(|&(placed, placed_end)| placed < new_end && new < placed_end);
+        if occupied {
+            return Err(AddressSpaceError::Overlap);
+        }
+        for at in [old, end] {
+            vma_flags::split_huge_region_at(&mut huge, at)?;
+        }
+        let region = huge
+            .iter_mut()
+            .find(|r| r.base.as_u64() == old && r.len == len)
+            .ok_or(AddressSpaceError::Unmapped)?;
+        // Pins of the pages learn of it before the leaves go.
+        self.notify_invalidate(old, end, crate::mmu_notifier::MmuNotifierEvent::Clear);
+        for (index, _) in region.present() {
+            let _ = self.unmap_huge_leaf(VirtAddr::new(old + index as u64 * page), region.size);
+        }
+        let leaves = region.perms.prot_only().0 != 0;
+        let mut moved = 0;
+        let mut refused = None;
+        for (index, frame) in region.present().filter(|_| leaves) {
+            let va = VirtAddr::new(new + index as u64 * page);
+            match self.map_huge_leaf(va, frame.phys(), region.size, region.perms) {
+                Ok(()) => moved = index + 1,
+                Err(error) => {
+                    refused = Some(error);
+                    break;
+                }
+            }
+        }
+        if let Some(error) = refused {
+            // The old leaves' tables are still there, so putting them back
+            // needs no memory.
+            for (index, frame) in region.present() {
+                if index < moved {
+                    let va = VirtAddr::new(new + index as u64 * page);
+                    let _ = self.unmap_huge_leaf(va, region.size);
+                }
+                let va = VirtAddr::new(old + index as u64 * page);
+                let _ = self.map_huge_leaf(va, frame.phys(), region.size, region.perms);
+            }
+            return Err(error);
+        }
+        region.base = VirtAddr::new(new);
+        drop(huge);
+        self.bump_mmap_cursor_past(new, len);
+        Ok(())
+    }
+
     /// Remove a huge region at exactly `base`, returning all backing to the
     /// boot-reserved hugepage pool. Returns the length it had.
     pub fn unmap_huge_region(&self, base: VirtAddr) -> Result<u64, AddressSpaceError> {
@@ -6361,14 +6776,13 @@ impl AddressSpace {
             crate::hugepage::HugeSize::M2 => crate::hugepage::HUGEPAGE_2M_BYTES,
             crate::hugepage::HugeSize::G1 => crate::hugepage::HUGEPAGE_1G_BYTES,
         };
-        for i in 0..region.frames.len() {
+        for (i, _) in region.present() {
             let va = VirtAddr::new(region.base.as_u64() + i as u64 * page_size);
             let _ = self.unmap_huge_leaf(va, region.size);
         }
-        for frame in region.frames {
-            crate::hugepage::free_hugepage(frame);
-        }
-        Ok(region.len)
+        let len = region.len;
+        region.release();
+        Ok(len)
     }
 
     /// Grow an existing region in place to `new_len` (the `mremap(2)`
@@ -8858,14 +9272,11 @@ impl AddressSpace {
 
         let mut pages = 0usize;
         loop {
-            let next = self.huge_regions.lock().first().map(|region| {
-                let page_bytes = region.frames.first().map_or(0, |frame| frame.size_bytes());
-                let resident = region
-                    .frames
-                    .len()
-                    .saturating_mul((page_bytes >> 12) as usize);
-                (region.base, resident)
-            });
+            let next = self
+                .huge_regions
+                .lock()
+                .first()
+                .map(|region| (region.base, region.resident_base_pages() as usize));
             let Some((base, resident)) = next else {
                 break;
             };
@@ -8995,16 +9406,20 @@ impl AddressSpace {
         };
         record_unmap_path(shared);
 
-        // A hardware huge leaf cannot be split into a differently-sized
-        // mapping without first manufacturing replacement backing. Permit
-        // MAP_FIXED to remove whole huge regions, but reject a partial cut.
+        // `__split_vma` at the range's ends: a hugetlb VMA splits only on a
+        // huge page boundary (`hugetlb_vm_op_split`), so a cut elsewhere is
+        // EINVAL and changes nothing. Its whole pieces go below.
         if huge.iter().any(|region| {
             let rb = region.base.as_u64();
-            let re = rb + region.len;
-            let overlaps = re > lo && rb < hi;
-            overlaps && !(lo <= rb && hi >= re)
+            let inside = |at: u64| rb < at && at < rb + region.len;
+            [lo, hi]
+                .into_iter()
+                .any(|at| inside(at) && (at - rb) % region.page_size() != 0)
         }) {
             return Err(AddressSpaceError::AlignmentMismatch);
+        }
+        for at in [lo, hi] {
+            vma_flags::split_huge_region_at(&mut huge, at)?;
         }
 
         // `munmap(addr, vma_len)` is overwhelmingly the common case (glibc
@@ -9367,13 +9782,11 @@ impl AddressSpace {
                 crate::hugepage::HugeSize::M2 => crate::hugepage::HUGEPAGE_2M_BYTES,
                 crate::hugepage::HugeSize::G1 => crate::hugepage::HUGEPAGE_1G_BYTES,
             };
-            for i in 0..region.frames.len() {
+            for (i, _) in region.present() {
                 let va = VirtAddr::new(region.base.as_u64() + i as u64 * page_size);
                 let _ = self.unmap_huge_leaf(va, region.size);
             }
-            for frame in region.frames {
-                crate::hugepage::free_hugepage(frame);
-            }
+            region.release();
         }
 
         // The ordered VMA index makes a hole query logarithmic. This is
@@ -11035,9 +11448,10 @@ impl AddressSpace {
             if begin >= end {
                 continue;
             }
-            let first = ((begin - lo) >> 12) as usize;
-            let last = ((end - lo) >> 12) as usize;
-            state[first..last].fill(0x81);
+            // `mincore_hugetlb`: a page is resident where its huge page is.
+            for va in (begin..end).step_by(4096) {
+                state[((va - lo) >> 12) as usize] = 0x80 | u8::from(region.frame_at(va).is_some());
+            }
         }
         drop(regular);
         drop(huge);
@@ -11107,13 +11521,9 @@ impl AddressSpace {
                 break;
             };
             let offset = address - region.base.as_u64();
-            let frame_size = region.frames.first().map_or(0, |frame| frame.size_bytes());
-            if frame_size == 0 {
-                break;
-            }
-            let frame = (offset / frame_size) as usize;
+            let frame_size = region.page_size();
             let in_frame = offset % frame_size;
-            let Some(backing) = region.frames.get(frame) else {
+            let Some(backing) = region.frame_at(address) else {
                 break;
             };
             let amount = ((frame_size - in_frame) as usize).min(dst.len() - copied);
@@ -11266,11 +11676,11 @@ impl AddressSpace {
                 };
                 let pages_per_leaf = page_bytes >> 12;
                 let mut node_pages = [0u64; crate::frame::MAX_NUMA_NODES];
-                for frame in &region.frames {
+                for (_, frame) in region.present() {
                     let node = frame.node();
                     node_pages[node] = node_pages[node].saturating_add(pages_per_leaf);
                 }
-                let resident_pages = region.frames.len() as u64 * pages_per_leaf;
+                let resident_pages = region.resident_base_pages();
                 out.push(NumaRegionSnapshot {
                     base: region.base,
                     len: region.len,
@@ -11892,6 +12302,10 @@ impl AddressSpace {
     ) -> Result<(), AddressSpaceError> {
         use crate::x86_64::paging::{map_4kb_demand, MapError};
         let v = vaddr.as_u64() & !0xFFFu64;
+        // A hugetlb VMA has its own fault (`hugetlb_fault`).
+        if let Some(result) = self.hugetlb_fault(v, force, fault_task) {
+            return result;
+        }
         // A fault on a swap entry is `do_swap_page`, before any demand
         // allocation.
         // SAFETY: forwarded.
@@ -12528,6 +12942,10 @@ impl AddressSpace {
     ) -> Result<(), AddressSpaceError> {
         use crate::aarch64::paging::{map_4kb, MapError};
         let v = vaddr.as_u64() & !0xFFFu64;
+        // A hugetlb VMA has its own fault (`hugetlb_fault`).
+        if let Some(result) = self.hugetlb_fault(v, force, fault_task) {
+            return result;
+        }
         // A fault on a swap entry is `do_swap_page`, before any demand
         // allocation.
         // SAFETY: forwarded.
@@ -13387,6 +13805,9 @@ impl AddressSpace {
         if self.root.raw() == 0 {
             return true;
         }
+        // `__mm_populate` faults a hugetlb VMA's pages in too, though `mlock`
+        // leaves it unlocked.
+        self.populate_hugetlb_range(lo, hi);
         let mut va = lo & !0xFFF;
         while va < hi {
             if should_abort() {
@@ -13963,10 +14384,11 @@ impl AddressSpace {
                 let split_hi = hi.min(re);
                 let head = ((split_lo - rb) / page_size) as usize;
                 let middle = ((split_hi - split_lo) / page_size) as usize;
-                let mut iter = region.frames.into_iter();
-                let head_frames: Vec<_> = (&mut iter).take(head).collect();
-                let middle_frames: Vec<_> = (&mut iter).take(middle).collect();
-                let tail_frames: Vec<_> = iter.collect();
+                let mut iter = region.frames.into_iter().zip(region.reserved);
+                let (head_frames, head_reserved): (Vec<_>, Vec<_>) = (&mut iter).take(head).unzip();
+                let (middle_frames, middle_reserved): (Vec<_>, Vec<_>) =
+                    (&mut iter).take(middle).unzip();
+                let (tail_frames, tail_reserved): (Vec<_>, Vec<_>) = iter.unzip();
                 if !head_frames.is_empty() {
                     rebuilt.push(HugeRegion {
                         base: region.base,
@@ -13974,10 +14396,14 @@ impl AddressSpace {
                         perms: region.perms,
                         size: region.size,
                         frames: head_frames,
+                        reserved: head_reserved,
                     });
                 }
                 let perms = new_perms.of(region.perms);
                 for (i, frame) in middle_frames.iter().enumerate() {
+                    let Some(frame) = frame else {
+                        continue;
+                    };
                     let va = VirtAddr::new(split_lo + i as u64 * page_size);
                     let _ = self.unmap_huge_leaf(va, region.size);
                     self.map_huge_leaf(va, frame.phys(), region.size, perms)?;
@@ -13988,6 +14414,7 @@ impl AddressSpace {
                     perms,
                     size: region.size,
                     frames: middle_frames,
+                    reserved: middle_reserved,
                 });
                 if !tail_frames.is_empty() {
                     rebuilt.push(HugeRegion {
@@ -13996,6 +14423,7 @@ impl AddressSpace {
                         perms: region.perms,
                         size: region.size,
                         frames: tail_frames,
+                        reserved: tail_reserved,
                     });
                 }
                 touched = true;
@@ -14099,12 +14527,13 @@ impl AddressSpace {
     /// same page again.
     ///
     /// The range is walked as [`Self::advice_walk`] says: a hole is ENOMEM
-    /// (`Unmapped`) after the mapped parts were done, and a locked, device or
-    /// hugetlb mapping ends the walk with EINVAL (`OutOfRange`).
+    /// (`Unmapped`) after the mapped parts were done, and a locked or device
+    /// mapping ends the walk with EINVAL (`OutOfRange`). A hugetlb mapping in
+    /// the walk is zapped as [`Self::zap_hugetlb`] says.
     /// [`Self::madvise_dontneed_locked`] takes locked mappings too. A misaligned
     /// `base` is `AlignmentMismatch`; `len` rounds up.
     pub fn madvise_dontneed(&self, base: VirtAddr, len: u64) -> Result<(), AddressSpaceError> {
-        self.discard_range(base, len, |perms| {
+        self.dontneed_walk(base, len, |perms| {
             perms.contains(RegionPerms::LOCKED) || is_device_mapping(perms)
         })
     }
@@ -14116,7 +14545,104 @@ impl AddressSpace {
         base: VirtAddr,
         len: u64,
     ) -> Result<(), AddressSpaceError> {
-        self.discard_range(base, len, is_device_mapping)
+        self.dontneed_walk(base, len, is_device_mapping)
+    }
+
+    /// `madvise_walk_vmas` for `MADV_DONTNEED(_LOCKED)` over the base-page and
+    /// hugetlb VMAs of the range in address order: the base-page spans go to
+    /// [`Self::discard_range`], each hugetlb VMA to [`Self::zap_hugetlb`]. A
+    /// hole is ENOMEM once the rest is done; EINVAL stops the walk.
+    fn dontneed_walk(
+        &self,
+        base: VirtAddr,
+        len: u64,
+        refuses: impl Fn(RegionPerms) -> bool,
+    ) -> Result<(), AddressSpaceError> {
+        let (lo, hi) = Self::advice_range(base, len)?;
+        let mut cursor = lo;
+        let mut hole = false;
+        while cursor < hi {
+            let huge_at = self.first_huge_in(cursor, hi);
+            if cursor < huge_at {
+                match self.discard_range(VirtAddr::new(cursor), huge_at - cursor, &refuses) {
+                    Ok(()) => {}
+                    Err(AddressSpaceError::Unmapped) => hole = true,
+                    Err(error) => return Err(error),
+                }
+            }
+            if huge_at >= hi {
+                break;
+            }
+            cursor = self.zap_hugetlb(huge_at, hi)?;
+        }
+        if hole {
+            Err(AddressSpaceError::Unmapped)
+        } else {
+            Ok(())
+        }
+    }
+
+    /// `madvise_dontneed_free` on the hugetlb VMA at `start`, up to `hi`:
+    /// `start` has to be on a huge page boundary (EINVAL,
+    /// `madvise_dontneed_free_valid_vma`), and the end within the VMA rounds
+    /// down to one, so that a caller unaware of the huge pages loses none it
+    /// did not name in full. The pages in between lose their leaves
+    /// (`__unmap_hugepage_range`). A private mapping's go back to the pool, and
+    /// a fault brings in a zeroed one, owed by no reservation any more; a
+    /// shared mapping's stay its own, as hugetlbfs keeps them in its page
+    /// cache, and a fault maps them again. Returns where the VMA ends within
+    /// the range, for the walk to go on from.
+    fn zap_hugetlb(&self, start: u64, hi: u64) -> Result<u64, AddressSpaceError> {
+        let mut released = Vec::new();
+        let end = {
+            let mut huge = self.huge_regions.lock();
+            let Some(region) = huge
+                .iter_mut()
+                .find(|r| r.base.as_u64() <= start && start - r.base.as_u64() < r.len)
+            else {
+                // Unmapped in between: the walk looks again from here.
+                return Ok(start);
+            };
+            let rb = region.base.as_u64();
+            let page = region.page_size();
+            if (start - rb) % page != 0 {
+                return Err(AddressSpaceError::OutOfRange);
+            }
+            let end = rb.saturating_add(region.len).min(hi);
+            let zap_end = rb + (end - rb) / page * page;
+            if start < zap_end {
+                let (first, last) = (
+                    ((start - rb) / page) as usize,
+                    ((zap_end - rb) / page) as usize,
+                );
+                released
+                    .try_reserve_exact(last - first)
+                    .map_err(|_| AddressSpaceError::AllocationFailed)?;
+                // Pins of the pages learn of it before the leaves go.
+                self.notify_invalidate(
+                    start,
+                    zap_end,
+                    crate::mmu_notifier::MmuNotifierEvent::Clear,
+                );
+                let private = !region.perms.contains(RegionPerms::SHARED);
+                for index in first..last {
+                    if region.frames[index].is_none() {
+                        continue;
+                    }
+                    let va = VirtAddr::new(rb + index as u64 * page);
+                    let _ = self.unmap_huge_leaf(va, region.size);
+                    if private {
+                        released.extend(region.frames[index].take());
+                    }
+                }
+            }
+            end
+        };
+        // Every leaf of them is gone from every CPU (`unmap_huge_leaf`).
+        for frame in released {
+            crate::hugepage::free_hugepage(frame);
+        }
+        Ok(end)
     }
 
     fn discard_range(
@@ -14425,9 +14951,8 @@ impl AddressSpace {
 
     /// Start of the first hugetlb VMA in `[lo, hi)` (clamped to `lo`), or
     /// `hi`: hugetlb VMAs live in their own table, and the first one is where
-    /// an otherwise valid [`Self::advice_walk`] stops with EINVAL. Their pages
-    /// are not given back piecemeal (Linux before `hugetlb_zap_begin` refused
-    /// MADV_DONTNEED of them too).
+    /// an otherwise valid [`Self::advice_walk`] stops with EINVAL, and where
+    /// `MADV_DONTNEED` hands over to [`Self::zap_hugetlb`].
     fn first_huge_in(&self, lo: u64, hi: u64) -> u64 {
         self.huge_regions
             .lock()
@@ -15618,14 +16143,11 @@ impl AddressSpace {
             let huge = self.huge_regions.lock();
             for region in huge.iter() {
                 stats.mapped_bytes = stats.mapped_bytes.saturating_add(region.len);
-                let page_bytes = region.frames.first().map_or(0, |frame| frame.size_bytes());
-                stats.resident_pages = stats
-                    .resident_pages
-                    .saturating_add((region.frames.len() as u64).saturating_mul(page_bytes >> 12));
+                let resident = region.resident_base_pages();
+                stats.resident_pages = stats.resident_pages.saturating_add(resident);
                 if RegionAcct::shared_resident_accountable(region.perms) {
-                    stats.shared_resident_pages = stats.shared_resident_pages.saturating_add(
-                        (region.frames.len() as u64).saturating_mul(page_bytes >> 12),
-                    );
+                    stats.shared_resident_pages =
+                        stats.shared_resident_pages.saturating_add(resident);
                 }
                 if RegionAcct::data_stack_accountable(region.perms) {
                     stats.data_stack_bytes = stats.data_stack_bytes.saturating_add(region.len);
@@ -15633,9 +16155,7 @@ impl AddressSpace {
                 if RegionAcct::exec_accountable(region.perms) {
                     stats.exec_bytes = stats.exec_bytes.saturating_add(region.len);
                 }
-                stats.hugetlb_bytes = stats
-                    .hugetlb_bytes
-                    .saturating_add((region.frames.len() as u64).saturating_mul(page_bytes));
+                stats.hugetlb_bytes = stats.hugetlb_bytes.saturating_add(resident << 12);
                 if region.perms.contains(RegionPerms::WRITE)
                     && !region.perms.contains(RegionPerms::EXEC)
                 {
@@ -16279,6 +16799,7 @@ impl AddressSpace {
                 perms: region.perms,
                 size: region.size,
                 frames: region.frames.clone(),
+                reserved: region.reserved.clone(),
             })
             .collect();
         // Build the child's regions directly from the parent's, in one
@@ -16397,9 +16918,12 @@ impl AddressSpace {
             if region.perms.contains(RegionPerms::DONTCOPY) {
                 continue;
             }
+            // The child owns no reservation (`HPAGE_RESV_OWNER` is the
+            // parent's): what it faults in later comes from the free pool.
+            let unreserved = alloc::vec![false; region.frames.len()];
             if region.perms.contains(RegionPerms::SHARED) {
-                for frame in &region.frames {
-                    crate::hugepage::retain_hugepage(*frame);
+                for (_, frame) in region.present() {
+                    crate::hugepage::retain_hugepage(frame);
                 }
                 // SAFETY: the child root is fresh and the region is aligned
                 // and non-overlapping by construction; the frames are now
@@ -16407,23 +16931,26 @@ impl AddressSpace {
                 unsafe {
                     let mut child_perms = region.perms;
                     child_perms.0 &= !(RegionPerms::LOCKED.0 | RegionPerms::LOCK_ONFAULT.0);
-                    if let Err(error) = child.map_huge_region(HugeRegion {
+                    // A failed map gave back the references taken above.
+                    child.map_huge_region(HugeRegion {
                         base: region.base,
                         len: region.len,
                         perms: child_perms,
                         size: region.size,
                         frames: region.frames.clone(),
-                    }) {
-                        for frame in &region.frames {
-                            crate::hugepage::free_hugepage(*frame);
-                        }
-                        return Err(error);
-                    }
+                        reserved: unreserved,
+                    })?;
                 }
                 continue;
             }
             let mut frames = Vec::with_capacity(region.frames.len());
             for source in &region.frames {
+                // A page the parent has not faulted in is not there for the
+                // child either.
+                let Some(source) = source else {
+                    frames.push(None);
+                    continue;
+                };
                 let replacement_result = match source.size() {
                     crate::hugepage::HugeSize::M2 => {
                         crate::hugepage::alloc_hugepage_2m_on(source.node())
@@ -16435,7 +16962,7 @@ impl AddressSpace {
                 let replacement = match replacement_result {
                     Ok(frame) => frame,
                     Err(_) => {
-                        for frame in frames {
+                        for frame in frames.into_iter().flatten() {
                             crate::hugepage::free_hugepage(frame);
                         }
                         return Err(AddressSpaceError::OutOfRange);
@@ -16458,7 +16985,7 @@ impl AddressSpace {
                         source.size_bytes() as usize,
                     );
                 }
-                frames.push(replacement);
+                frames.push(Some(replacement));
             }
             // SAFETY: the child root is fresh and the cloned region is
             // aligned and non-overlapping by construction.
@@ -16471,6 +16998,7 @@ impl AddressSpace {
                     perms: child_perms,
                     size: region.size,
                     frames,
+                    reserved: unreserved,
                 })?;
             }
         }
@@ -17150,14 +17678,7 @@ impl AddressSpace {
                 if v < base || v >= base.saturating_add(region.len) {
                     return None;
                 }
-                let leaf_bytes = match region.size {
-                    crate::hugepage::HugeSize::M2 => crate::hugepage::HUGEPAGE_2M_BYTES,
-                    crate::hugepage::HugeSize::G1 => crate::hugepage::HUGEPAGE_1G_BYTES,
-                };
-                region
-                    .frames
-                    .get(((v - base) / leaf_bytes) as usize)
-                    .map(|frame| frame.node())
+                region.frame_at(v).map(|frame| frame.node())
             })
         }
         .or_else(|| {
@@ -17219,7 +17740,10 @@ impl AddressSpace {
         if perms.contains(RegionPerms::SHARED) {
             return Some(Err(AddressSpaceError::SharedMapping));
         }
-        let old = huge[region_idx].frames[frame_idx];
+        // `move_pages` of a page not faulted in: nothing to move.
+        let Some(old) = huge[region_idx].frames[frame_idx] else {
+            return Some(Err(AddressSpaceError::Unmapped));
+        };
         let old_node = old.node();
         if old_node == target_node {
             return Some(Ok(old_node));
@@ -17267,7 +17791,7 @@ impl AddressSpace {
             leaf_va.as_u64().saturating_add(bytes),
             crate::mmu_notifier::MmuNotifierEvent::Migrate,
         );
-        huge[region_idx].frames[frame_idx] = new;
+        huge[region_idx].frames[frame_idx] = Some(new);
         drop(huge);
 
         crate::hugepage::free_hugepage(old);
@@ -17330,7 +17854,7 @@ impl AddressSpace {
                     crate::hugepage::HugeSize::M2 => crate::hugepage::HUGEPAGE_2M_BYTES,
                     crate::hugepage::HugeSize::G1 => crate::hugepage::HUGEPAGE_1G_BYTES,
                 };
-                for (idx, frame) in region.frames.iter().enumerate() {
+                for (idx, frame) in region.present() {
                     if (old_nodes >> frame.node()) & 1 != 0 {
                         candidates.push((
                             VirtAddr::new(region.base.as_u64() + idx as u64 * page_size),
@@ -17472,7 +17996,9 @@ impl AddressSpace {
                 let first = ((lo - rbase) / page_size) as usize;
                 let last = (hi - rbase).div_ceil(page_size) as usize;
                 for idx in first..last.min(region.frames.len()) {
-                    let frame = region.frames[idx];
+                    let Some(frame) = region.frames[idx] else {
+                        continue;
+                    };
                     if (target_nodes >> frame.node()) & 1 != 0 {
                         continue;
                     }
@@ -17954,13 +18480,10 @@ impl AddressSpace {
             address >= region.base.raw() && address - region.base.raw() < region.len
         })?;
         let offset = address - region.base.raw();
-        let phys = region.frames.first().and_then(|first| {
-            let size = first.size_bytes();
-            region
-                .frames
-                .get((offset / size) as usize)
-                .map(|frame| PhysAddr::new(frame.phys() + ((offset % size) & !4095)))
-        });
+        let size = region.page_size();
+        let phys = region
+            .frame_at(address)
+            .map(|frame| PhysAddr::new(frame.phys() + ((offset % size) & !4095)));
         Some((region.perms, phys.unwrap_or(PhysAddr::new(0))))
     }
 
@@ -18131,13 +18654,8 @@ impl AddressSpace {
             return Err(PinRefusal::Unpinnable);
         }
         let offset = address - region.base.raw();
-        let frame = region.frames.first().and_then(|first| {
-            region
-                .frames
-                .get((offset / first.size_bytes()) as usize)
-                .copied()
-        });
-        let frame = frame.ok_or(PinRefusal::Unpinnable)?;
+        // Not faulted in yet: the caller faults it in and asks again.
+        let frame = region.frame_at(address).ok_or(PinRefusal::Absent)?;
         let size = frame.size_bytes();
         crate::hugepage::retain_hugepage(frame);
         Ok(UserPagePin {
@@ -18363,13 +18881,11 @@ impl Drop for AddressSpace {
                     crate::hugepage::HugeSize::M2 => crate::hugepage::HUGEPAGE_2M_BYTES,
                     crate::hugepage::HugeSize::G1 => crate::hugepage::HUGEPAGE_1G_BYTES,
                 };
-                for i in 0..region.frames.len() {
+                for (i, _) in region.present() {
                     let va = VirtAddr::new(region.base.as_u64() + i as u64 * page_size);
                     let _ = self.unmap_huge_leaf(va, region.size);
                 }
-                for frame in region.frames {
-                    crate::hugepage::free_hugepage(frame);
-                }
+                region.release();
             }
             // Take ownership of the region list to avoid borrowing
             // through &mut self below; the list is about to be

@@ -554,6 +554,14 @@ pub fn alloc_reserved_hugepages_with(
     policies: &[Mempolicy],
     local: usize,
 ) -> Result<Vec<HugeFrame>, HugeAllocError>;
+/// Gives back an uncharged, unmapped page taken against a reservation, and
+/// the reservation with it (`HPageRestoreReserve`): a hugetlb fault whose
+/// cgroup charge was refused.
+pub fn free_hugepage_restoring_reserve(frame: HugeFrame);
+/// Charges pages to the current task's hugetlb cgroup, both counters: a
+/// private mapping's page at its fault (refusal: SIGBUS), a shared mapping's
+/// pages at `mmap` (refusal: ENOMEM).
+pub fn charge_hugetlb_cgroup(frames: &[HugeFrame]) -> bool;
 ```
 
 The pool is Linux's hugetlb `hstate` per size: `nr`/`free`/`resv`/`surplus`
@@ -632,12 +640,34 @@ pub fn reset_counters(mc_idx: u32, now_ns: u64) -> bool;
 pub fn set_dimm_label(mc_idx: u32, dimm_idx: u32, data: &[u8]) -> Result<(), LabelError>;
 pub fn install_change_hook(f: fn(u32, bool)); // sysfs projection
 
+/// A hugetlb VMA. `frames[i]` is `None` until a fault brings the page in
+/// (`hugetlb_no_page`), and again after `MADV_DONTNEED` of a private one;
+/// `reserved[i]` is set while the reservation taken at `mmap` still owes
+/// that page (`resv_map`). A fault takes its page out of the reservation if
+/// one is owed, else from the free pool (SIGBUS if empty); closing the VMA
+/// gives back the rest (`hugetlb_vm_op_close`); the reservation moves with
+/// the pages and a fork child owns none. A shared anonymous mapping takes
+/// all its pages at `mmap`, as one object that fork aliases.
 pub struct HugeRegion {
     pub base: VirtAddr,
     pub len: u64,
     pub perms: RegionPerms,
     pub size: HugeSize,
-    pub frames: Vec<HugeFrame>,
+    pub frames: Vec<Option<HugeFrame>>,
+    pub reserved: Vec<bool>,
+}
+impl HugeRegion {
+    pub fn resident(base: VirtAddr, perms: RegionPerms, size: HugeSize,
+        frames: Vec<HugeFrame>) -> Self;
+    /// No page yet; each owed by the caller's reservation if `reserved`.
+    pub fn unpopulated(base: VirtAddr, len: u64, perms: RegionPerms,
+        size: HugeSize, reserved: bool) -> Self;
+    pub fn page_size(&self) -> u64;
+    pub fn present(&self) -> impl Iterator<Item = (usize, HugeFrame)> + '_;
+    pub fn resident_base_pages(&self) -> u64;
+    pub fn frame_at(&self, va: u64) -> Option<HugeFrame>;
+    /// Give back the pages present and the reservation still owed.
+    pub fn release(self);
 }
 
 /// Ordinary base-page VMA metadata. Backing is indexed by virtual page offset
@@ -1457,6 +1487,24 @@ impl AddressSpace {
     /// the length it had.
     pub fn unmap_huge_region(&self, base: VirtAddr)
         -> Result<u64, AddressSpaceError>;
+    /// Fault in the pages of the hugetlb VMAs in `[lo, hi)` not there yet
+    /// (`MAP_POPULATE`, a locked `mmap`, `mlock`); best effort. Demand
+    /// faults reach a hugetlb VMA through `demand_alloc_page*` too.
+    pub fn populate_hugetlb_range(&self, lo: u64, hi: u64);
+    /// `MADV_DONTNEED(_LOCKED)` takes hugetlb VMAs too: the start in one has
+    /// to be on a huge page boundary (EINVAL), the end in it rounds down to
+    /// one; a private mapping's pages go back to the pool, a shared one's
+    /// keep their data and are mapped again at the next fault. `munmap` and a
+    /// `MAP_FIXED` replacement split a hugetlb VMA on huge page boundaries
+    /// only (EINVAL elsewhere).
+    /// `mremap` move of `[old, old + len)`, inside one hugetlb VMA, to the
+    /// unmapped `[new, new + len)`, both on huge page boundaries: the VMA
+    /// splits at the range's ends, and pages, leaves and the reservation they
+    /// still owe go along. Caller holds the VMA transaction.
+    pub unsafe fn move_hugetlb_locked(&self, old: VirtAddr, len: u64, new: VirtAddr)
+        -> Result<(), AddressSpaceError>;
+    /// The `[start, end)` of the hugetlb VMA containing `va`, if any
+    pub fn hugetlb_vma_at(&self, va: VirtAddr) -> Option<(u64, u64)>;
     /// The page size of the hugetlb VMA containing `va`, if any
     /// (`huge_page_size(hstate_vma(vma))`; mremap's `align_hugetlb`).
     pub fn hugetlb_page_size_at(&self, va: VirtAddr) -> Option<u64>;

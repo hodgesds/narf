@@ -728,11 +728,14 @@ pub(crate) fn alloc_hugepage_on(size: HugeSize, node: usize) -> Result<HugeFrame
 /// or `.rsvd.max` on the chain refused them, in which case nothing is charged
 /// and the caller returns the frames with [`free_hugepage`].
 ///
-/// LINUX-GAP: NARF populates a `MAP_HUGETLB` mapping in its `mmap`, so the
-/// fault charge Linux takes at the first touch (refused with `SIGBUS`) is
-/// taken here with the reservation charge, and a refusal of either fails the
-/// `mmap` with `-ENOMEM`. Both counters are uncharged when the page returns
-/// to the pool.
+/// A private mapping charges each page at its fault, and a refusal is
+/// `SIGBUS` as Linux's; a shared one, whose pages are all taken at `mmap`,
+/// charges them there and fails the `mmap` with `-ENOMEM`.
+///
+/// LINUX-GAP: the reservation counter moves with the page, at the fault or
+/// the shared `mmap`, rather than for the whole range at `mmap`
+/// (`hugetlb_reserve_pages` charges `rsvd` before any fault). Both counters
+/// are uncharged when the page returns to the pool.
 pub fn charge_hugetlb_cgroup(frames: &[HugeFrame]) -> bool {
     #[cfg(feature = "cgroup")]
     {
@@ -750,6 +753,19 @@ pub fn charge_hugetlb_cgroup(frames: &[HugeFrame]) -> bool {
         let _ = frames;
         true
     }
+}
+
+/// Give back a page that [`alloc_reserved_hugepages_with`] took against a
+/// reservation, for a fault that could not use it (`free_huge_folio` of a
+/// folio marked `HPageRestoreReserve`, `restore_reserve_on_error`): it
+/// rejoins the free pool and its reservation is owed again, as before the
+/// allocation. The page must not have been charged, mapped or shared.
+pub fn free_hugepage_restoring_reserve(frame: HugeFrame) {
+    let node = frame.node().min(MAX_NUMA_NODES - 1);
+    let mut pool = POOL.lock();
+    let hs = &mut pool.hs[frame.size.idx()];
+    hs.free[node].push(frame.phys);
+    hs.resv += 1;
 }
 
 /// Return a hugepage to the pool. Caller asserts the frame came

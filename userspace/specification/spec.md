@@ -720,7 +720,10 @@ fallibly prepared and published atomically with every memory outcome,
 including fixed target retirement and a later source-tail shrink on failure.
 A hugetlb VMA follows `align_hugetlb`: both lengths round up to its page
 size, both addresses must be aligned to it, and it is never grown or
-duplicated (EINVAL); hugetlb moves and shrinks, swapped and cross-Region
+duplicated (EINVAL), nor kept with `MREMAP_DONTUNMAP` (`VM_DONTEXPAND`,
+EINVAL). A shorter new length unmaps the tail; `MREMAP_FIXED` unmaps the
+target first and then moves the rest, pages, leaves and the reservation they
+still owe, to it (`move_hugetlb_page_tables`). Swapped and cross-Region
 shared moves still fail explicitly.
 Parameter checks precede VMA lookup as on Linux. Every accepted lookup,
 resource-limit decision, resize, and move shares one address-space transaction,
@@ -2460,20 +2463,31 @@ each already-mapped backing page registered and movable until its final
 address-space alias is unmapped. Alias release occurs only after leaf teardown
 and cross-CPU TLB invalidation; the final release returns the frame to the
 allocator.
-Anonymous private `mmap(MAP_HUGETLB)` supports Linux's default/explicit
+Anonymous `mmap(MAP_HUGETLB)` supports Linux's default/explicit
 2 MiB and explicit 1 GiB encodings when boot-reserved backing is available.
 Mappings use hardware PD/PDPT leaves on x86_64 and L2/L1 block descriptors
 on aarch64; allocation honors the effective task/range mempolicy and
-`cpuset.mems`. A multi-leaf mapping precomputes the per-leaf policy sequence
-and acquires the huge pool once; exhaustion rolls back the complete vector
+`cpuset.mems`. `mmap` reserves every page of the mapping
+(`hugetlb_reserve_pages`, `ENOMEM` if the pool cannot), unless a private
+mapping passes `MAP_NORESERVE`. A private mapping's pages come at its faults
+(`hugetlb_no_page`): out of the reservation while it owes the page, else
+from the free pool, charged to the faulting task's hugetlb cgroup, zeroed,
+and SIGBUS when the pool is empty or the charge is refused; unmapping
+gives back the reservation still owed (`hugetlb_vm_op_close`).
+`MAP_POPULATE` and a locked `mmap` (`MAP_LOCKED`, `mlockall(MCL_FUTURE)`)
+fault the pages in at once, as `mlock` does, though a hugetlb VMA never
+stays locked. A shared anonymous mapping takes all its pages at `mmap`, as
+one object that fork aliases; exhaustion rolls back the complete vector
 before `mmap` returns `ENOMEM`. `move_pages`, `migrate_pages`, and
 `mbind(MPOL_MF_MOVE)`
 migrate complete hardware leaves between per-node pools while preserving
 contents; `mprotect` operates at the selected hugepage granularity, `munmap`
-returns backing to its per-node pool, and `fork` eagerly copies private huge
-mappings on their original nodes. File-backed hugetlbfs and shared huge
-mappings fail explicitly because NARF has no hugetlbfs or shared-huge refcount
-contract.
+returns backing to its per-node pool and cuts a hugetlb VMA on a huge page
+boundary only (EINVAL elsewhere), `MADV_DONTNEED` drops a private mapping's
+huge pages (its start on a huge page boundary, its end rounded down to one),
+and `fork` eagerly copies the pages a private huge mapping has on their
+original nodes; the child owns no reservation. File-backed hugetlbfs
+mappings fail explicitly because NARF has no hugetlbfs.
 Userspace resolves procfs network table opens to the calling thread or named
 outer PID/TID and retains its network namespace for the open file. A named
 task that has exited cannot supply a new table view. The raw socket providers

@@ -255,3 +255,78 @@ kernel_test_in!(
     "filesystem/cgroupfs/hugetlb",
     smoke_cgroup_hugetlb_rsvd_and_parent_limit
 );
+
+/// A private hugetlb mapping charges each page at its fault
+/// (`alloc_hugetlb_folio`'s `hugetlb_cgroup_charge_cgroup`): a refusal is
+/// `SIGBUS` and the mapping still owes the reservation, the next fault within
+/// the limit charges the page to the faulting task's cgroup, and the
+/// address space's exit uncharges it.
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+fn smoke_cgroup_hugetlb_fault_charge() -> TestResult {
+    use narf_memory::{AddressSpace, AddressSpaceError, HugeRegion, RegionPerms, VirtAddr};
+    const BASE: u64 = 0x0000_0070_8000_0000;
+    let pid: u64 = 4_300_000_003;
+    with_hugetlb_child("t_hugetlb_fault", |cg| {
+        if attach_pid(cg, pid).is_err() {
+            return TestResult::Fail("attach pid failed");
+        }
+        if write_attr(cg, "hugetlb.2MB.max", b"0").is_err() {
+            task_exited(pid);
+            return TestResult::Fail("set hugetlb.2MB.max failed");
+        }
+        let result = with_pool_and_pid(pid, || {
+            let resv = hstate_stats(HugeSize::M2).resv;
+            if narf_memory::hugetlb::reserve_pages(HugeSize::M2, 1).is_err() {
+                return TestResult::Fail("reserving a page of the grown pool failed");
+            }
+            // SAFETY: a fresh user address space; its root is live until
+            // dropped.
+            let Ok(a) = (unsafe { AddressSpace::new_for_user() }) else {
+                narf_memory::hugetlb::unreserve_pages(HugeSize::M2, 1);
+                return TestResult::Fail("new_for_user failed");
+            };
+            let perms = RegionPerms::READ | RegionPerms::WRITE;
+            let region =
+                HugeRegion::unpopulated(VirtAddr::new(BASE), PAGE, perms, HugeSize::M2, true);
+            // SAFETY: a fresh root, a huge-aligned range, and the reservation
+            // the region now holds.
+            if unsafe { a.map_huge_region(region) }.is_err() {
+                return TestResult::Fail("the mapping failed");
+            }
+            // SAFETY: the page lies in a region of the live root.
+            let refused = unsafe { a.demand_alloc_page(VirtAddr::new(BASE)) };
+            let owed = hstate_stats(HugeSize::M2).resv;
+            let lifted = write_attr(cg, "hugetlb.2MB.max", b"2M").is_ok();
+            // SAFETY: as above.
+            let faulted = unsafe { a.demand_alloc_page(VirtAddr::new(BASE)) };
+            let current = read_attr(cg, "hugetlb.2MB.current");
+            let resident = a
+                .page_backing(VirtAddr::new(BASE))
+                .is_some_and(|(_, phys)| phys.raw() != 0);
+            drop(a);
+            let after = read_attr(cg, "hugetlb.2MB.current");
+            let end = hstate_stats(HugeSize::M2).resv;
+            if refused != Err(AddressSpaceError::Bus) {
+                return TestResult::Fail("a fault past hugetlb.2MB.max was not SIGBUS");
+            }
+            if owed != resv + 1 {
+                return TestResult::Fail("the refused fault lost the reservation");
+            }
+            let expect = alloc::format!("{PAGE}\n");
+            if !lifted || faulted.is_err() || !resident || current.as_deref() != Some(&expect) {
+                return TestResult::Fail("a fault within max was not charged");
+            }
+            if after.as_deref() != Some("0\n") || end != resv {
+                return TestResult::Fail("the exit kept the charge or the reservation");
+            }
+            TestResult::Pass
+        });
+        task_exited(pid);
+        result
+    })
+}
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+kernel_test_in!(
+    "filesystem/cgroupfs/hugetlb",
+    smoke_cgroup_hugetlb_fault_charge
+);

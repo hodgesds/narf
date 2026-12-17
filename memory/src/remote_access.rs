@@ -336,17 +336,18 @@ impl AddressSpace {
                             // shared with another address space; a shared
                             // one is written only when VM_WRITE (above).
                             let offset = addr - region.base.as_u64();
-                            let Some(size) = region.frames.first().map(|f| f.size_bytes()) else {
-                                return false;
-                            };
-                            let Some(frame) = region.frames.get((offset / size) as usize) else {
-                                return false;
-                            };
-                            op(
-                                region.perms,
-                                direct_map_ptr(frame.phys() + offset % size, access.write),
-                            );
-                            PageStep::Done
+                            let size = region.page_size();
+                            match region.frame_at(addr) {
+                                Some(frame) => {
+                                    op(
+                                        region.perms,
+                                        direct_map_ptr(frame.phys() + offset % size, access.write),
+                                    );
+                                    PageStep::Done
+                                }
+                                // Not faulted in yet (`hugetlb_no_page`).
+                                None => PageStep::FaultIn,
+                            }
                         }
                         None => PageStep::ExpandStack,
                     }

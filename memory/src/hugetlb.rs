@@ -21,10 +21,12 @@
 //! (`frame::reserve_frame_range`) — Linux's `alloc_contig_pages` without
 //! the migration step, so a range with any allocated frame is skipped.
 //!
-//! LINUX-GAP: NARF populates a `MAP_HUGETLB` mapping when it is created (as
-//! `MAP_POPULATE` would), so a reservation is consumed in the same `mmap`;
-//! `resv_hugepages` is non-zero only while such an `mmap` is in flight.
-//! hugetlbfs files are not backed by the pool.
+//! A private `MAP_HUGETLB` mapping holds the reservation its `mmap` took
+//! until its faults consume it, page by page (`hugetlb_no_page`), and gives
+//! back what is still owed when it is unmapped (`hugetlb_vm_op_close`). A
+//! shared anonymous one takes all its pages at `mmap`.
+//!
+//! LINUX-GAP: hugetlbfs files are not backed by the pool.
 
 extern crate alloc as alloc_crate;
 

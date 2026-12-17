@@ -300,13 +300,12 @@ fn smoke_memory_vma_flags_split_hugetlb() -> TestResult {
     // SAFETY: the root is the fresh space's own; VA and frames are 2 MiB
     // aligned, and the region owns the frames from here on.
     if unsafe {
-        a.map_huge_region(HugeRegion {
-            base: VirtAddr::new(BASE),
-            len: 2 * HUGEPAGE_2M_BYTES,
-            perms: RegionPerms::READ | RegionPerms::WRITE,
-            size: HugeSize::M2,
-            frames: alloc::vec![first, second],
-        })
+        a.map_huge_region(HugeRegion::resident(
+            VirtAddr::new(BASE),
+            RegionPerms::READ | RegionPerms::WRITE,
+            HugeSize::M2,
+            alloc::vec![first, second],
+        ))
     }
     .is_err()
     {

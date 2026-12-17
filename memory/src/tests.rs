@@ -4823,13 +4823,12 @@ fn smoke_memory_grow_region_refuses_huge_tail() -> TestResult {
     // SAFETY: owned root; VA and frame are 2 MiB aligned. The synthetic frame
     // is never dereferenced: this case only inspects VMA bookkeeping.
     if unsafe {
-        a.map_huge_region(HugeRegion {
-            base: VirtAddr::new(HUGE_VA),
-            len: HUGEPAGE_2M_BYTES,
-            perms: RegionPerms::READ | RegionPerms::WRITE,
-            size: HugeSize::M2,
-            frames: alloc::vec![frame],
-        })
+        a.map_huge_region(HugeRegion::resident(
+            VirtAddr::new(HUGE_VA),
+            RegionPerms::READ | RegionPerms::WRITE,
+            HugeSize::M2,
+            alloc::vec![frame],
+        ))
     }
     .is_err()
     {
@@ -7077,13 +7076,12 @@ fn smoke_hugepage_1g_reserve_picks_aligned_chunk() -> TestResult {
     const USER_VA: u64 = 0x0000_5000_8000_0000;
     // SAFETY: fresh owned root with aligned VA and frame.
     if unsafe {
-        aspace.map_huge_region(HugeRegion {
-            base: VirtAddr::new(USER_VA),
-            len: HUGEPAGE_1G_BYTES,
-            perms: RegionPerms::READ,
-            size: crate::hugepage::HugeSize::G1,
-            frames: alloc::vec![frame],
-        })
+        aspace.map_huge_region(HugeRegion::resident(
+            VirtAddr::new(USER_VA),
+            RegionPerms::READ,
+            crate::hugepage::HugeSize::G1,
+            alloc::vec![frame],
+        ))
     }
     .is_err()
     {
@@ -7187,13 +7185,12 @@ fn smoke_hugepage_2m_hardware_mapping_roundtrip() -> TestResult {
     }
     // SAFETY: the fresh AS owns a live root; frames and VA are 2M-aligned.
     if unsafe {
-        aspace.map_huge_region(HugeRegion {
-            base: VirtAddr::new(USER_VA),
-            len: 2 * HUGEPAGE_2M_BYTES,
-            perms: RegionPerms::READ | RegionPerms::WRITE,
-            size: crate::hugepage::HugeSize::M2,
-            frames: alloc::vec![first, second],
-        })
+        aspace.map_huge_region(HugeRegion::resident(
+            VirtAddr::new(USER_VA),
+            RegionPerms::READ | RegionPerms::WRITE,
+            crate::hugepage::HugeSize::M2,
+            alloc::vec![first, second],
+        ))
     }
     .is_ok()
     {
@@ -7235,13 +7232,12 @@ fn smoke_hugepage_2m_hardware_mapping_roundtrip() -> TestResult {
     let second_phys = second.phys();
     // SAFETY: the AS owns a live root; frames and VA are 2M-aligned.
     if unsafe {
-        aspace.map_huge_region(HugeRegion {
-            base: VirtAddr::new(USER_VA),
-            len: 2 * HUGEPAGE_2M_BYTES,
-            perms: RegionPerms::READ | RegionPerms::WRITE,
-            size: crate::hugepage::HugeSize::M2,
-            frames: alloc::vec![first, second],
-        })
+        aspace.map_huge_region(HugeRegion::resident(
+            VirtAddr::new(USER_VA),
+            RegionPerms::READ | RegionPerms::WRITE,
+            crate::hugepage::HugeSize::M2,
+            alloc::vec![first, second],
+        ))
     }
     .is_err()
     {
@@ -15596,13 +15592,12 @@ fn smoke_memory_mprotect_mixed_huge_index_oom_is_preflight() -> TestResult {
     // SAFETY: the fresh root, aligned VA, and owned aligned frame satisfy the
     // huge mapping contract.
     if unsafe {
-        address_space.map_huge_region(HugeRegion {
-            base: huge_base,
-            len: HUGEPAGE_2M_BYTES,
-            perms: RegionPerms::READ | RegionPerms::WRITE | RegionPerms::LOCKED,
-            size: HugeSize::M2,
-            frames: alloc::vec![frame],
-        })
+        address_space.map_huge_region(HugeRegion::resident(
+            huge_base,
+            RegionPerms::READ | RegionPerms::WRITE | RegionPerms::LOCKED,
+            HugeSize::M2,
+            alloc::vec![frame],
+        ))
     }
     .is_err()
     {
@@ -15729,13 +15724,12 @@ fn smoke_memory_shared_hugetlb_fork_aliases_frames() -> TestResult {
     let base = VirtAddr::new(USER_VA);
     // SAFETY: fresh root, aligned VA, owned aligned frame.
     if unsafe {
-        parent.map_huge_region(HugeRegion {
+        parent.map_huge_region(HugeRegion::resident(
             base,
-            len: HUGEPAGE_2M_BYTES,
-            perms: RegionPerms::READ | RegionPerms::WRITE | RegionPerms::SHARED,
-            size: HugeSize::M2,
-            frames: alloc::vec![shared_frame],
-        })
+            RegionPerms::READ | RegionPerms::WRITE | RegionPerms::SHARED,
+            HugeSize::M2,
+            alloc::vec![shared_frame],
+        ))
     }
     .is_err()
     {
@@ -15836,13 +15830,12 @@ fn smoke_memory_shared_hugetlb_fork_aliases_frames() -> TestResult {
     };
     // SAFETY: fresh root, aligned VA, owned aligned frame.
     if unsafe {
-        owner.map_huge_region(HugeRegion {
+        owner.map_huge_region(HugeRegion::resident(
             base,
-            len: HUGEPAGE_2M_BYTES,
-            perms: RegionPerms::READ | RegionPerms::WRITE,
-            size: HugeSize::M2,
-            frames: alloc::vec![private_frame],
-        })
+            RegionPerms::READ | RegionPerms::WRITE,
+            HugeSize::M2,
+            alloc::vec![private_frame],
+        ))
     }
     .is_err()
     {
@@ -15926,13 +15919,12 @@ fn smoke_memory_huge_intersects_sees_hugetlb_mappings() -> TestResult {
     // SAFETY: the fresh root, aligned VA, and owned aligned frame satisfy the
     // huge mapping contract.
     if unsafe {
-        address_space.map_huge_region(HugeRegion {
-            base: huge_base,
-            len: HUGEPAGE_2M_BYTES,
-            perms: RegionPerms::READ | RegionPerms::WRITE,
-            size: HugeSize::M2,
-            frames: alloc::vec![frame],
-        })
+        address_space.map_huge_region(HugeRegion::resident(
+            huge_base,
+            RegionPerms::READ | RegionPerms::WRITE,
+            HugeSize::M2,
+            alloc::vec![frame],
+        ))
     }
     .is_err()
     {
@@ -16048,13 +16040,12 @@ fn smoke_memory_range_fully_mapped_spans_regular_and_huge() -> TestResult {
     let huge_base = VirtAddr::new(USER_VA);
     // SAFETY: fresh root, aligned VA, owned aligned frame.
     if unsafe {
-        address_space.map_huge_region(HugeRegion {
-            base: huge_base,
-            len: HUGEPAGE_2M_BYTES,
-            perms: RegionPerms::READ | RegionPerms::WRITE,
-            size: HugeSize::M2,
-            frames: alloc::vec![frame],
-        })
+        address_space.map_huge_region(HugeRegion::resident(
+            huge_base,
+            RegionPerms::READ | RegionPerms::WRITE,
+            HugeSize::M2,
+            alloc::vec![frame],
+        ))
     }
     .is_err()
     {

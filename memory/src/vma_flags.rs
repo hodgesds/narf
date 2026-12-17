@@ -87,23 +87,9 @@ pub(super) fn split_huge_region_at(
     if (addr - base) % page != 0 {
         return Err(AddressSpaceError::OutOfRange);
     }
-    let at = (((addr - base) / page) as usize).min(huge[index].frames.len());
-    let mut frames = Vec::new();
-    frames
-        .try_reserve_exact(huge[index].frames.len() - at)
-        .map_err(|_| AddressSpaceError::AllocationFailed)?;
     huge.try_reserve(1)
         .map_err(|_| AddressSpaceError::AllocationFailed)?;
-    let region = &mut huge[index];
-    frames.extend(region.frames.drain(at..));
-    let tail = HugeRegion {
-        base: VirtAddr::new(addr),
-        len: base + region.len - addr,
-        perms: region.perms,
-        size: region.size,
-        frames,
-    };
-    region.len = addr - base;
+    let tail = huge[index].try_split_off(((addr - base) / page) as usize)?;
     huge.push(tail);
     Ok(())
 }

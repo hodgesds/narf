@@ -876,88 +876,98 @@ pub(crate) fn sys_mmap(ctx: &mut dyn TrapContext) {
         } else {
             perms
         };
-        let task = current_task_id();
-        let stored = resolve_policy(task, base);
-        let allowed = narf_scheduler::task_mems_allowed(task);
-        let mut policy = narf_memory::Mempolicy {
-            mode: stored.mode & !MPOL_MODE_FLAGS,
-            nodemask: mpol_effective_nodemask(stored, allowed),
-            allowed,
-            home_node: stored.home_node,
-            interleave_index: 0,
-        };
+        const MAP_NORESERVE: u32 = 0x4000;
         let count = (len / page_size) as usize;
-        let mut policies = alloc::vec::Vec::with_capacity(count);
-        for _ in 0..(len / page_size) {
-            if matches!(
-                policy.mode,
-                narf_memory::MPOL_INTERLEAVE | narf_memory::MPOL_WEIGHTED_INTERLEAVE
-            ) {
-                policy.interleave_index = task_interleave_index(task, true);
-            }
-            policies.push(policy);
-        }
         // `hugetlb_reserve_pages`: reserve the whole mapping up front, which
-        // may gather surplus pages under nr_overcommit_hugepages, then take
-        // the pages against that reservation.
-        if narf_memory::hugetlb::reserve_pages(size, count).is_err() {
+        // may gather surplus pages under nr_overcommit_hugepages, unless a
+        // private mapping asks for no reservation (`VM_NORESERVE`), whose
+        // faults then take what the pool has free.
+        let shared = perms.contains(narf_memory::RegionPerms::SHARED);
+        let reserve = shared || flags & MAP_NORESERVE == 0;
+        if reserve && narf_memory::hugetlb::reserve_pages(size, count).is_err() {
             ctx.set_return(errno_ret(ENOMEM));
             return;
         }
-        let frames = match narf_memory::hugepage::alloc_reserved_hugepages_with(
-            size,
-            &policies,
-            narf_memory::frame::local_node(),
-        ) {
-            Ok(frames) => frames,
-            Err(_) => {
-                narf_memory::hugetlb::unreserve_pages(size, count);
+        let region = if shared {
+            // One object that fork aliases: its pages are all taken against
+            // the reservation now, so that every mapping of it sees the same
+            // ones.
+            let task = current_task_id();
+            let stored = resolve_policy(task, base);
+            let allowed = narf_scheduler::task_mems_allowed(task);
+            let mut policy = narf_memory::Mempolicy {
+                mode: stored.mode & !MPOL_MODE_FLAGS,
+                nodemask: mpol_effective_nodemask(stored, allowed),
+                allowed,
+                home_node: stored.home_node,
+                interleave_index: 0,
+            };
+            let mut policies = alloc::vec::Vec::with_capacity(count);
+            for _ in 0..count {
+                if matches!(
+                    policy.mode,
+                    narf_memory::MPOL_INTERLEAVE | narf_memory::MPOL_WEIGHTED_INTERLEAVE
+                ) {
+                    policy.interleave_index = task_interleave_index(task, true);
+                }
+                policies.push(policy);
+            }
+            let frames = match narf_memory::hugepage::alloc_reserved_hugepages_with(
+                size,
+                &policies,
+                narf_memory::frame::local_node(),
+            ) {
+                Ok(frames) => frames,
+                Err(_) => {
+                    narf_memory::hugetlb::unreserve_pages(size, count);
+                    ctx.set_return(errno_ret(ENOMEM));
+                    return;
+                }
+            };
+            // `hugetlb_reserve_pages` charges the reservation and the fault
+            // charges the page (`hugetlb_cgroup_charge_cgroup{,_rsvd}`); a
+            // `hugetlb.<size>.max` or `.rsvd.max` refusal fails the mapping,
+            // and the pages it consumed go back to the pool unreserved.
+            if !narf_memory::hugepage::charge_hugetlb_cgroup(&frames) {
+                for frame in frames {
+                    narf_memory::hugepage::free_hugepage(frame);
+                }
                 ctx.set_return(errno_ret(ENOMEM));
                 return;
             }
+            for frame in &frames {
+                // SAFETY: a newly allocated huge frame is exclusively owned and
+                // reached through the kernel's direct mapping.
+                unsafe {
+                    core::ptr::write_bytes(
+                        narf_memory::PhysAddr::new(frame.phys()).kernel_mut_ptr::<u8>(),
+                        0,
+                        frame.size_bytes() as usize,
+                    );
+                }
+            }
+            HugeRegion::resident(VirtAddr::new(base), perms, size, frames)
+        } else {
+            // A private mapping's pages come at its faults
+            // (`hugetlb_no_page`), each out of the reservation it holds.
+            HugeRegion::unpopulated(VirtAddr::new(base), len, perms, size, reserve)
         };
-        // `hugetlb_reserve_pages` charges the reservation and the fault
-        // charges the page (`hugetlb_cgroup_charge_cgroup{,_rsvd}`); a
-        // `hugetlb.<size>.max` or `.rsvd.max` refusal fails the mapping, and
-        // the pages it consumed go back to the pool unreserved.
-        if !narf_memory::hugepage::charge_hugetlb_cgroup(&frames) {
-            for frame in frames {
-                narf_memory::hugepage::free_hugepage(frame);
-            }
-            ctx.set_return(errno_ret(ENOMEM));
-            return;
-        }
-        for frame in &frames {
-            // SAFETY: a newly allocated huge frame is exclusively owned and
-            // reached through the kernel's direct mapping.
-            unsafe {
-                core::ptr::write_bytes(
-                    narf_memory::PhysAddr::new(frame.phys()).kernel_mut_ptr::<u8>(),
-                    0,
-                    frame.size_bytes() as usize,
-                );
-            }
-        }
-        let mut unpublished = Some(frames);
+        let mut unpublished = Some(region);
         let mapped = publish_in_transaction(&as_ref, base, len, &split_check, false, || {
-            let frames = unpublished.take().unwrap_or_default();
+            let Some(region) = unpublished.take() else {
+                return Err(narf_memory::AddressSpaceError::Overlap);
+            };
             crate::mapped_file::publish_current_unowned_mapping(
                 as_ref.identity(),
                 base,
                 len,
                 destructive_fixed,
                 || {
-                    // SAFETY: the VMA transaction is held and the freshly
-                    // allocated aligned huge frames remain owned by this call.
+                    // SAFETY: the VMA transaction is held and the region's
+                    // pages and reservation are this call's.
                     unsafe {
                         as_ref.map_huge_region_locked_limited(
-                            HugeRegion {
-                                base: VirtAddr::new(base),
-                                len,
-                                perms,
-                                size,
-                                frames,
-                            },
+                            region,
                             destructive_fixed,
                             explicit_lock,
                             mlock_authority.limit_bytes,
@@ -968,13 +978,30 @@ pub(crate) fn sys_mmap(ctx: &mut dyn TrapContext) {
                 |()| Ok(()),
             )
         });
-        // Frames a refused split kept from publication go back to the pool,
-        // as a failed publication's do.
-        for frame in unpublished.into_iter().flatten() {
-            narf_memory::hugepage::free_hugepage(frame);
+        // What a refused split kept from publication goes back, as a failed
+        // publication's does.
+        if let Some(region) = unpublished {
+            region.release();
         }
         match mapped {
-            Ok(()) => ctx.set_return(SyscallReturn::ok(base)),
+            Ok(()) => {
+                // `do_mmap`'s populate: `MAP_POPULATE`, or a locked mapping
+                // (`MAP_LOCKED`, `mlockall(MCL_FUTURE)`), though a hugetlb
+                // VMA does not stay locked.
+                if flags & MAP_LOCKED != 0
+                    || as_ref.future_lock_policy() != narf_memory::FutureLockPolicy::None
+                    || (flags & MAP_POPULATE != 0 && flags & MAP_NONBLOCK == 0)
+                {
+                    // Each page under the policy at its address, as a fault
+                    // there would have it (`huge_node`).
+                    for va in (base..base + len).step_by(page_size as usize) {
+                        publish_mempolicy_for_fault(va);
+                        as_ref.populate_hugetlb_range(va, va + page_size);
+                        clear_mempolicy_for_fault();
+                    }
+                }
+                ctx.set_return(SyscallReturn::ok(base));
+            }
             Err(error) => ctx.set_return(errno_ret(publication_errno(error))),
         }
         return;
