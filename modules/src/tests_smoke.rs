@@ -1291,6 +1291,51 @@ fn smoke_kabi_ambient_exports_are_pinned() -> TestResult {
 }
 kernel_test_in!("modules/kabi", smoke_kabi_ambient_exports_are_pinned);
 
+/// #4165 slice 1: `narf_kmalloc` has no shared-heap fallback. Called
+/// in FRAME context (this smoke's context) it returns null and counts
+/// a `frame-context` refusal instead of handing back shared memory;
+/// `narf_kfree` of a pointer the domain heap does not own is refused
+/// by name and freed nowhere. Before this slice both silently used
+/// the ordinary kernel heap.
+fn smoke_kabi_kmalloc_refuses_without_fallback() -> TestResult {
+    use narf_lib::assert::current_domain;
+    use narf_lib::id::DomainId;
+    use narf_memory::domain_heap::{refusal_count, AllocRefusal};
+
+    if current_domain() != DomainId::FRAME {
+        return TestResult::Skip("smoke is not running in FRAME context");
+    }
+    let before = refusal_count(AllocRefusal::FrameContext);
+    // SAFETY: the export's blanket contract; invalid/FRAME requests
+    // return null rather than allocating.
+    let p = unsafe { crate::kabi::narf_kmalloc(64, 8) };
+    if !p.is_null() {
+        return TestResult::Fail("FRAME-context narf_kmalloc returned a pointer");
+    }
+    if refusal_count(AllocRefusal::FrameContext) != before + 1 {
+        return TestResult::Fail("FRAME-context refusal was not counted by name");
+    }
+
+    // A stack address is foreign to the domain heap: refused, counted,
+    // and — the assertion that matters — not forwarded to any
+    // allocator's dealloc, which would corrupt it.
+    let mut foreign = 0u64;
+    let foreign_before = refusal_count(AllocRefusal::ForeignPointer);
+    // SAFETY: deliberately foreign pointer; the export must refuse it
+    // without dereferencing or freeing it.
+    unsafe {
+        crate::kabi::narf_kfree(core::ptr::addr_of_mut!(foreign) as *mut u8, 8, 8);
+    }
+    if refusal_count(AllocRefusal::ForeignPointer) != foreign_before + 1 {
+        return TestResult::Fail("foreign-pointer free was not refused by name");
+    }
+    if foreign != 0 {
+        return TestResult::Fail("foreign-pointer free touched the memory");
+    }
+    TestResult::Pass
+}
+kernel_test_in!("modules/kabi", smoke_kabi_kmalloc_refuses_without_fallback);
+
 fn smoke_domain_placement_resolves_text_domain() -> TestResult {
     crate::domain::__reset_for_test();
     crate::domain::install_standard_domains();
