@@ -56,6 +56,117 @@ fn hugetlb_refusal(
     Ok(())
 }
 
+/// `mremap` of a hugetlb VMA, past [`hugetlb_refusal`] (`check_prep_vma`,
+/// `align_hugetlb`): both lengths round up to its page size, and it never
+/// grows. `MREMAP_DONTUNMAP` is EINVAL, a hugetlb VMA being `VM_DONTEXPAND`.
+/// Without `MREMAP_FIXED` the VMA stays where it is, and a shorter new length
+/// unmaps the tail (`shrink_vma`). With it, `mremap_to` unmaps the target
+/// first, then the tail, and moves what is left there (`move_vma` ->
+/// `move_hugetlb_page_tables`); what is left has to lie in the VMA (EFAULT).
+fn mremap_hugetlb(
+    as_ref: &AddressSpace,
+    (old_addr, old_len, new_len, flags, new_addr): (u64, u64, u64, u64, u64),
+    page_size: u64,
+) -> Result<u64, i64> {
+    if flags & MREMAP_DONTUNMAP != 0 {
+        return Err(EINVAL);
+    }
+    let align = |len: u64| {
+        len.checked_add(page_size - 1)
+            .map(|len| len & !(page_size - 1))
+            .ok_or(EINVAL)
+    };
+    let (old_len, new_len) = (align(old_len)?, align(new_len)?);
+    let fixed = flags & MREMAP_FIXED != 0;
+    if fixed && new_addr < super::handler_sys_mmap::user_fixed_floor(as_ref) {
+        return Err(EPERM);
+    }
+    let id = as_ref.identity();
+    // Only a fixed move can retire a SysV target: its record follows under
+    // the SysV transaction (SysV -> VMA order).
+    let task = current_task_id();
+    let lpid = task_to_pid_raw(task).unwrap_or(task);
+    let as_key = shm_as_key_ref(as_ref);
+    let shm_transaction = fixed.then(|| {
+        shm_register_as_owner(as_key, lpid);
+        shm_mapping_transaction(as_key)
+    });
+    let _shm_guard = shm_transaction.as_ref().map(|transaction| transaction.lock());
+    let destination = if fixed { new_addr } else { old_addr };
+    mremap_transaction(
+        as_ref,
+        (old_addr, old_len, new_len, flags),
+        || {
+            let (_, vma_end) = as_ref
+                .hugetlb_vma_at(VirtAddr::new(old_addr))
+                .ok_or(EFAULT)?;
+            if fixed {
+                if new_len > vma_end - old_addr {
+                    return Err(EFAULT);
+                }
+                // SAFETY: the VMA transaction keeps the target's
+                // classification.
+                let shared = unsafe {
+                    as_ref.fixed_relocation_needs_shared_transaction_locked(
+                        VirtAddr::new(new_addr),
+                        new_len,
+                    )
+                }
+                .map_err(|_| EINVAL)?;
+                let punch = || {
+                    crate::mapped_file::publish_current_fixed_remap(new_addr, new_len, || {
+                        // SAFETY: the VMA transaction, and the shared one if
+                        // `shared`, are held.
+                        unsafe {
+                            as_ref.punch_fixed_locked_for_syscall_with_shared(
+                                VirtAddr::new(new_addr),
+                                new_len,
+                                shared,
+                            )
+                        }
+                        .map_err(|error| narf_memory::FixedRelocationError {
+                            error,
+                            target_punched: false,
+                            source_shrunk: false,
+                        })
+                    })
+                };
+                if shared {
+                    narf_memory::with_address_space_shared_mapping_transaction(id, punch)
+                } else {
+                    punch()
+                }
+                .map_err(|failure| mremap_memory_errno(failure.error))?;
+                shm_record_fixed_punch(as_key, new_addr, new_addr + new_len, lpid);
+            }
+            if new_len < old_len {
+                let tail = old_addr + new_len;
+                crate::mapped_file::publish_current_punch(id, tail, old_len - new_len, || {
+                    // SAFETY: the VMA transaction is held.
+                    unsafe {
+                        as_ref.punch_fixed_locked_for_syscall(VirtAddr::new(tail), old_len - new_len)
+                    }
+                })
+                .map_err(mremap_memory_errno)?;
+            }
+            if !fixed {
+                return Ok(old_addr);
+            }
+            // SAFETY: the VMA transaction is held, and the target is unmapped.
+            unsafe {
+                as_ref.move_hugetlb_locked(
+                    VirtAddr::new(old_addr),
+                    new_len,
+                    VirtAddr::new(new_addr),
+                )
+            }
+            .map_err(mremap_memory_errno)?;
+            Ok(new_addr)
+        },
+        |_| destination,
+    )
+}
+
 fn round_len(requested: u64) -> Result<u64, i64> {
     requested
         .checked_add(0xFFF)
@@ -1035,6 +1146,12 @@ pub(crate) fn sys_mremap(ctx: &mut dyn TrapContext) {
             ctx.set_return(errno_ret(errno));
             return;
         }
+        let request = (args.arg0, old_len, args.arg2, args.arg3, args.arg4);
+        ctx.set_return(match mremap_hugetlb(&as_ref, request, page_size) {
+            Ok(address) => SyscallReturn::ok(address),
+            Err(errno) => errno_ret(errno),
+        });
+        return;
     }
     let task = current_task_id();
     let authority = current_mlock_authority();

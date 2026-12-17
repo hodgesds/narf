@@ -88,6 +88,7 @@ pub mod zpool;
 mod device_revoke_tests;
 mod dma_pin_tests;
 mod guard_tests;
+mod hugetlb_fault_tests;
 mod hugetlb_tests;
 mod ksm_tests;
 mod memtype_tests;

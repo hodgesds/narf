@@ -259,14 +259,13 @@ impl AddressSpace {
             let huge = self.huge_regions.lock();
             for region in huge.iter() {
                 let base = region.base.as_u64();
-                let Some(size) = region.frames.first().map(|frame| frame.size_bytes()) else {
-                    continue;
-                };
+                let size = region.page_size();
                 let end = hi.min(base.saturating_add(region.len));
                 for va in (lo.max(base)..end).step_by(PAGE as usize) {
                     let offset = va - base;
-                    let Some(frame) = region.frames.get((offset / size) as usize) else {
-                        break;
+                    // A page not faulted in is not present.
+                    let Some(frame) = region.frame_at(va) else {
+                        continue;
                     };
                     let mut view = PageView {
                         frame: (frame.phys() + offset % size) / PAGE,
