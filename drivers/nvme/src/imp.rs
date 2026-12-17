@@ -1109,6 +1109,10 @@ pub struct IdentifyController {
     /// based, NVMe Base Spec 2.0c §5.2). Sizes bring-up's AER post
     /// (see [`aer_post_count`]).
     pub aerl: u8,
+    /// Controller Type (byte 111, CNTRLTYPE): 1 = I/O, 2 =
+    /// discovery, 3 = admin, 0 = not reported. Linux publishes it
+    /// as the controller's `cntrltype` sysfs attribute.
+    pub cntrltype: u8,
     /// Subsystem NQN (bytes 768..1024), NUL/space padded ASCII.
     /// Linux publishes it as the controller's `subsysnqn` sysfs
     /// attribute (`nvme_dev_attrs`).
@@ -4643,6 +4647,11 @@ unsafe fn parse_identify(buf: &DmaBuffer) -> IdentifyController {
         // SAFETY: byte 259 of the same page (after OACS 256..258 and
         // ACL 258).
         aerl: unsafe { core::ptr::read_volatile(base.add(259)) },
+        // SAFETY: byte 111 of the same page (after IEEE 73..76,
+        // CMIC 76, MDTS 77, CNTLID 78..80, VER 80..84, RTD3R
+        // 84..88, RTD3E 88..92, OAES 92..96, CTRATT 96..100,
+        // RRLS 100..102, reserved 102..111).
+        cntrltype: unsafe { core::ptr::read_volatile(base.add(111)) },
         subnqn,
     }
 }
@@ -6197,6 +6206,7 @@ fn register_controller(instance: u32, device: narf_bus::BusDevice, cap: Cap<BusD
                     serial: id.sn,
                     firmware_rev: id.fr,
                     cntlid: id.cntlid,
+                    cntrltype: id.cntrltype,
                     subsysnqn: id.subnqn,
                     sqsize,
                     devt: (chardev::NVME_CHAR_MAJOR, instance & 0xff),
