@@ -428,41 +428,62 @@ pub fn async_suspend_quirked(addr: BusAddr) -> bool {
 
 // ── The device a probe binds ─────────────────────────────────────────
 
-/// The probes running, as (CPU, device): each CPU's innermost is its last.
-static PROBING: IrqSafeSpinLock<Vec<(usize, BusAddr)>> = IrqSafeSpinLock::new(Vec::new());
+/// The probes running, as (owner, device): each owner's innermost is its
+/// last. The owner is [`probe_owner`].
+static PROBING: IrqSafeSpinLock<Vec<(u64, BusAddr)>> = IrqSafeSpinLock::new(Vec::new());
 
-/// A probe of one device on one CPU, from [`enter_probe`] to its drop.
+/// Owner ids of probes outside any task carry this bit (task ids count up
+/// from 1 and never reach it).
+const CPU_OWNER: u64 = 1 << 63;
+
+/// Whose probe this is: the task running it, or the CPU for a probe
+/// outside any task (boot). A probe on a kernel thread (the PCIe hot-plug
+/// slot's) may sleep and resume on another CPU while other tasks run on
+/// its CPU: it keeps its device, and they do not see it — Linux hands the
+/// device to `probe` itself.
+fn probe_owner() -> u64 {
+    let task = narf_scheduler::current_task_id().raw();
+    if task != 0 {
+        task
+    } else {
+        CPU_OWNER | narf_lib::percpu::current_cpu() as u64
+    }
+}
+
+/// A probe of one device by one owner, from [`enter_probe`] to its drop.
 #[must_use]
 #[derive(Debug)]
 pub struct ProbeScope {
-    cpu: usize,
+    owner: u64,
 }
 
 impl Drop for ProbeScope {
     fn drop(&mut self) {
         let mut probing = PROBING.lock();
-        if let Some(i) = probing.iter().rposition(|(cpu, _)| *cpu == self.cpu) {
+        if let Some(i) = probing.iter().rposition(|(owner, _)| *owner == self.owner) {
             probing.remove(i);
         }
     }
 }
 
-/// Enter a probe of `addr` on this CPU, until the scope drops. Probes on
-/// other CPUs, and a probe nested inside it, keep their own device.
+/// Enter a probe of `addr` by the running task (or this CPU outside any
+/// task), until the scope drops. Other probes, and a probe nested inside
+/// it, keep their own device.
 pub fn enter_probe(addr: BusAddr) -> ProbeScope {
-    let cpu = narf_lib::percpu::current_cpu();
-    PROBING.lock().push((cpu, addr));
-    ProbeScope { cpu }
+    let owner = probe_owner();
+    PROBING.lock().push((owner, addr));
+    ProbeScope { owner }
 }
 
-/// The device whose probe is running on this CPU, if any.
+/// The device whose probe the running task (or this CPU outside any task)
+/// is in, if any.
 pub fn probing_device() -> Option<BusAddr> {
-    let cpu = narf_lib::percpu::current_cpu();
+    let owner = probe_owner();
     PROBING
         .lock()
         .iter()
         .rev()
-        .find(|(on, _)| *on == cpu)
+        .find(|(by, _)| *by == owner)
         .map(|(_, addr)| *addr)
 }
 
