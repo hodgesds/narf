@@ -689,6 +689,17 @@ pub fn resolve_async_dentry(
 // Symlink expansion is bounded to one page and returns
 // FsError::OutOfMemory when that scratch page cannot be reserved.
 
+pub type OpenTarget = (Arc<dyn FileOps>, Option<Arc<dyn DirOps>>);
+
+pub fn resolve_async_dentry_parent(
+    root: Arc<Dentry>,
+    path: &str,
+) -> FsFuture<'_, OpenTarget>;
+// resolve_async_dentry plus the directory the walk found the file in
+// (Linux dget_parent of the opened dentry: through a symlink, the
+// directory its target names; for a hard link, the one opened through).
+pub fn resolve_async_parent(root: Arc<dyn DirOps>, path: &str) -> FsFuture<'_, OpenTarget>;
+
 pub fn resolve_directory_dentry_async(
     root: Arc<Dentry>,
     path: &str,
@@ -732,6 +743,13 @@ pub trait DirOps {
     fn lookup_dir_async(&self, name: &str) -> FsFuture<'_, Arc<dyn DirOps>>;  // default: try_lookup_dir
     fn lookup(&self, name: &str) -> Option<Arc<dyn FileOps>>;                 // infallible convenience
     fn lookup_dir(&self, name: &str) -> Option<Arc<dyn DirOps>>;              // infallible convenience
+
+    // Linux `fscrypt_file_open`: the check opening `child`, a file the walk
+    // found here, makes against this directory. The open path (openat
+    // without O_PATH, exec, an ELF interpreter) runs it for an existing
+    // file before O_TRUNC truncates; an error fails the open. None
+    // (default, and any unencrypted directory) = no check.
+    fn check_open_child<'a>(&'a self, child: &'a dyn FileOps) -> Option<FsFuture<'a, ()>>;
 }
 
 impl FsError {

@@ -2466,7 +2466,13 @@ fn open_impl_reserved(
     // `lookup_slow`'s ERR_PTR is in `path_openat`. It is not a miss: the
     // directory and O_CREAT fallbacks below must not run on it.
     let mut walk_failure: Option<narf_filesystem::FsError> = None;
-    let ops = if let Some(FastCreateResolution::Existing { node, .. }) = fast_create.as_ref() {
+    // The directory the walk found the file in (Linux `dget_parent` of the
+    // opened dentry), for the open's check against it below.
+    let mut open_parent: Option<Arc<dyn narf_filesystem::DirOps>> = None;
+    let ops = if let Some(FastCreateResolution::Existing { node, parent, .. }) =
+        fast_create.as_ref()
+    {
+        open_parent = Some(Arc::clone(parent));
         Some(Arc::clone(node))
     } else if fast_create.is_some() {
         None
@@ -2478,8 +2484,11 @@ fn open_impl_reserved(
                 // here and is handled by the directory branch below.
                 fs.root_file()
             } else {
-                match poll_blocking(narf_filesystem::resolve_async_dentry(root, rel))? {
-                    Ok(file) => Some(file),
+                match poll_blocking(narf_filesystem::resolve_async_dentry_parent(root, rel))? {
+                    Ok((file, parent)) => {
+                        open_parent = parent;
+                        Some(file)
+                    }
                     Err(error) => {
                         if error.is_walk_failure() {
                             walk_failure = Some(error);
@@ -2500,8 +2509,11 @@ fn open_impl_reserved(
         };
         narf_filesystem::registry()
             .with_mount_root(&mount_owned, |_fs, root| {
-                poll_blocking(narf_filesystem::resolve_async_dentry(root, path))
-                    .and_then(|r| r.ok())
+                let (file, parent) =
+                    poll_blocking(narf_filesystem::resolve_async_dentry_parent(root, path))?
+                        .ok()?;
+                open_parent = parent;
+                Some(file)
             })
             .flatten()
     };
@@ -3055,6 +3067,32 @@ fn open_impl_reserved(
         if let Err(denied) = crate::landlock::landlock_check_open(task, path, want_r, want_w) {
             ctx.set_return(denied);
             return;
+        }
+    }
+
+    // `fscrypt_file_open`, which Linux runs from `->open` (`vfs_open`) before
+    // `handle_truncate`: the directory the walk found an existing file in
+    // may refuse to have it opened through it. An encrypted directory
+    // refuses a regular file that does not carry its policy (EPERM), after
+    // the file's own missing key (ENOKEY). `O_PATH` returned above without
+    // it, as `do_dentry_open` calls no `->open` for `O_PATH`; a file this
+    // open created inherited the directory's policy and needs none.
+    if !created {
+        let check = open_parent
+            .as_ref()
+            .and_then(|parent| parent.check_open_child(ops.as_ref()));
+        if let Some(check) = check {
+            match poll_blocking(check) {
+                Some(Ok(())) => {}
+                Some(Err(error)) => {
+                    ctx.set_return(errno_ret(copy_fs_errno(error)));
+                    return;
+                }
+                None => {
+                    ctx.set_return(errno_ret(EIO));
+                    return;
+                }
+            }
         }
     }
 

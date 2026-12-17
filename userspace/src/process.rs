@@ -1636,10 +1636,20 @@ pub fn resolve_exec_file(
 ) -> Option<(alloc::sync::Arc<dyn narf_filesystem::FileOps>, u64)> {
     use crate::handlers::poll_io_to_completion;
 
-    let file = crate::handlers::current_resolve_absolute(abs_path, |_fs, root, rel| {
-        poll_io_to_completion(narf_filesystem::resolve_async_dentry(root, rel)).and_then(|r| r.ok())
+    let (file, parent) = crate::handlers::current_resolve_absolute(abs_path, |_fs, root, rel| {
+        poll_io_to_completion(narf_filesystem::resolve_async_dentry_parent(root, rel))
+            .and_then(|r| r.ok())
     })
     .flatten()?;
+    // `open_exec` goes through `->open`: the directory the file was found
+    // in checks it (`fscrypt_file_open`, see `DirOps::check_open_child`).
+    // A refusal fails the load as a missing file does.
+    if let Some(check) = parent
+        .as_ref()
+        .and_then(|parent| parent.check_open_child(file.as_ref()))
+    {
+        poll_io_to_completion(check)?.ok()?;
+    }
     let stat = poll_io_to_completion(file.stat_async()).and_then(|r| r.ok())?;
     if stat.size == 0 {
         return None;
