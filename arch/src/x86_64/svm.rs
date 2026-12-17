@@ -3447,7 +3447,8 @@ pub mod tests {
             Dispatch::Reenter
         );
         assert_eq!(vcpu.pv_msrs.poll_control, 1);
-        assert_eq!(vmcb.control.event_inj, 0);
+        let inj = vmcb.control.event_inj;
+        assert_eq!(inj, 0);
         vmcb.control.exit_info_1 = 0; // read back
         vmcb.save.rax = 0;
         assert_eq!(
