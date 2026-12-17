@@ -17,8 +17,9 @@
 //! per record; the key schedule is HKDF over `hmac(sha256)` /
 //! `hmac(sha384)` and the transcript hash `sha256` / `sha384`
 //! ([`crate::tls_crypto`]); signatures go through `alloc_sig`
-//! (`ed25519`, `ecdsa-nist-p256`, `ecdsa-nist-p384`; RSA on the in-tree
-//! verifier until the API has RSA signature names). Whichever
+//! (`ed25519`, `ecdsa-nist-p256` / `-p384` / `-p521`,
+//! `pkcs1(rsa,sha256|sha384|sha512)`; RSASSA-PSS, which Linux has no
+//! algorithm for, on the API's `rsa` akcipher). Whichever
 //! implementation the API selects runs, CPU instructions or an offload
 //! engine (any implementation, as Linux's software TLS path takes),
 //! each request run to completion in place: the client runs in task
@@ -28,10 +29,12 @@
 //! still completes in one round trip, and a HelloRetryRequest may
 //! select either. The hybrid is the crypto API's `x25519-mlkem768` KEM
 //! and is not offered when that is not registered. The signature
-//! schemes offered are `rsa_pkcs1_sha256`,
-//! `ecdsa_secp256r1_sha256`, `ecdsa_secp384r1_sha384` (when an
-//! `ecdsa-nist-p384` implementation is registered),
-//! `rsa_pss_rsae_sha256` and `ed25519`.
+//! schemes offered are `rsa_pkcs1_sha256`, `ecdsa_secp256r1_sha256`,
+//! `ecdsa_secp384r1_sha384`, `ecdsa_secp521r1_sha512`,
+//! `rsa_pss_rsae_sha256` / `_sha384` / `_sha512`, `ed25519` and
+//! `rsa_pkcs1_sha384` / `_sha512` (every row of
+//! [`crate::tls_crypto::TLS_SCHEMES`]); a scheme whose API algorithm
+//! is missing fails closed when it is used.
 //!
 //! The root store starts empty: there are no baked-in public roots.
 //! Callers provision roots with [`RootStore::add_root_der`] (for
@@ -69,6 +72,7 @@ use core::fmt::{Debug, Formatter};
 use narf_crypto::api::{alloc_aead, run_sync, AeadTfm, CryptoError};
 use narf_crypto::try_fill_random_bytes;
 
+use crate::tls::CIPHER_TLS_AES_256_GCM_SHA384;
 use crate::tls::{
     ALERT_BAD_CERTIFICATE, ALERT_BAD_RECORD_MAC, ALERT_CERTIFICATE_EXPIRED, ALERT_CLOSE_NOTIFY,
     ALERT_DECODE_ERROR, ALERT_DECRYPT_ERROR, ALERT_HANDSHAKE_FAILURE, ALERT_ILLEGAL_PARAMETER,
@@ -81,10 +85,11 @@ use crate::tls::{
     EXT_SUPPORTED_VERSIONS, GROUP_X25519, GROUP_X25519_MLKEM768, HRR_RANDOM, HS_CERTIFICATE,
     HS_CERTIFICATE_REQUEST, HS_CERTIFICATE_VERIFY, HS_ENCRYPTED_EXTENSIONS, HS_FINISHED,
     HS_KEY_UPDATE, HS_MESSAGE_HASH, HS_NEW_SESSION_TICKET, HS_SERVER_HELLO, MAX_PLAINTEXT_LEN,
-    SIG_ECDSA_SECP256R1_SHA256, SIG_ED25519, SIG_RSA_PKCS1_SHA256, SIG_RSA_PSS_RSAE_SHA256,
-    TLS_VERSION_TLS_1_0, TLS_VERSION_TLS_1_2, TLS_VERSION_TLS_1_3,
+    SIG_ECDSA_SECP256R1_SHA256, SIG_ECDSA_SECP384R1_SHA384, SIG_ECDSA_SECP521R1_SHA512,
+    SIG_ED25519, SIG_RSA_PKCS1_SHA256, SIG_RSA_PKCS1_SHA384, SIG_RSA_PKCS1_SHA512,
+    SIG_RSA_PSS_RSAE_SHA256, SIG_RSA_PSS_RSAE_SHA384, SIG_RSA_PSS_RSAE_SHA512, TLS_VERSION_TLS_1_0,
+    TLS_VERSION_TLS_1_2, TLS_VERSION_TLS_1_3,
 };
-use crate::tls::{CIPHER_TLS_AES_256_GCM_SHA384, SIG_ECDSA_SECP384R1_SHA384};
 use crate::tls_crypto::{self as tc, Curve, PubKey, Secret, SigError, SuiteHash};
 use crate::tls_x25519::{x25519, x25519_public};
 use crate::tls_x509::{parse_certificate, Certificate, RootStore, Spki, X509Error};
@@ -369,10 +374,8 @@ pub struct ClientConfig<'a> {
     /// completes in one round trip. An offered group with no share can
     /// still be chosen by a HelloRetryRequest.
     pub key_share_groups: &'a [u16],
-    /// Signature schemes offered. Default: every scheme of
-    /// [`crate::tls_crypto::TLS_SCHEMES`] the crypto API can check
-    /// (`ecdsa_secp384r1_sha384` only with an `ecdsa-nist-p384`
-    /// implementation registered).
+    /// Signature schemes offered. Default: [`DEFAULT_SIG_ALGS`], every
+    /// scheme of [`crate::tls_crypto::TLS_SCHEMES`].
     pub offered_sig_algs: &'a [u16],
     /// Offer `psk_key_exchange_modes` (fixture seam only — the RFC
     /// 8448 trace includes it). Production: `false`; this client
@@ -407,22 +410,7 @@ impl<'a> ClientConfig<'a> {
             ],
             offered_groups: &[GROUP_X25519_MLKEM768, GROUP_X25519],
             key_share_groups: &[GROUP_X25519_MLKEM768, GROUP_X25519],
-            offered_sig_algs: if tc::curve_available(Curve::P384) {
-                &[
-                    SIG_RSA_PKCS1_SHA256,
-                    SIG_ECDSA_SECP256R1_SHA256,
-                    SIG_ECDSA_SECP384R1_SHA384,
-                    SIG_RSA_PSS_RSAE_SHA256,
-                    SIG_ED25519,
-                ]
-            } else {
-                &[
-                    SIG_RSA_PKCS1_SHA256,
-                    SIG_ECDSA_SECP256R1_SHA256,
-                    SIG_RSA_PSS_RSAE_SHA256,
-                    SIG_ED25519,
-                ]
-            },
+            offered_sig_algs: DEFAULT_SIG_ALGS,
             offer_psk_modes: false,
             record_size_limit: None,
             offer_renegotiation_info: false,
@@ -430,6 +418,24 @@ impl<'a> ClientConfig<'a> {
         }
     }
 }
+
+/// The signature schemes a default [`ClientConfig`] offers, in
+/// preference order: every row of [`crate::tls_crypto::TLS_SCHEMES`].
+/// The crypto API registers a generic implementation of each, so the
+/// list is not trimmed at run time; a scheme whose implementation is
+/// missing (failed its self-test) fails closed when a server uses it.
+pub const DEFAULT_SIG_ALGS: &[u16] = &[
+    SIG_RSA_PKCS1_SHA256,
+    SIG_ECDSA_SECP256R1_SHA256,
+    SIG_ECDSA_SECP384R1_SHA384,
+    SIG_ECDSA_SECP521R1_SHA512,
+    SIG_RSA_PSS_RSAE_SHA256,
+    SIG_RSA_PSS_RSAE_SHA384,
+    SIG_RSA_PSS_RSAE_SHA512,
+    SIG_ED25519,
+    SIG_RSA_PKCS1_SHA384,
+    SIG_RSA_PKCS1_SHA512,
+];
 
 // ─── Key shares (RFC 8446 §4.2.8; draft-ietf-tls-ecdhe-mlkem-05 §4) ────────
 
@@ -886,15 +892,23 @@ enum Protection {
 /// chain's borrowed data can be dropped before CertificateVerify.
 #[derive(Debug, Clone)]
 enum LeafKey {
-    Rsa { n: Vec<u8>, e: u32 },
-    Ec { curve: Curve, point: Vec<u8> },
-    Ed25519 { point: [u8; 32] },
+    /// DER `RSAPublicKey`.
+    Rsa {
+        der: Vec<u8>,
+    },
+    Ec {
+        curve: Curve,
+        point: Vec<u8>,
+    },
+    Ed25519 {
+        point: [u8; 32],
+    },
 }
 
 impl LeafKey {
     fn key(&self) -> PubKey<'_> {
         match self {
-            LeafKey::Rsa { n, e } => PubKey::Rsa { n, e: *e },
+            LeafKey::Rsa { der } => PubKey::Rsa(der),
             LeafKey::Ec { curve, point } => PubKey::Ec {
                 curve: *curve,
                 point,
@@ -1867,16 +1881,17 @@ fn parse_certificate_message(body: &[u8]) -> Result<(Vec<Certificate<'_>>, LeafK
         return Err(TlsError::DecodeError);
     }
     let leaf = match &chain[0].spki {
-        Spki::Rsa { n, e } => LeafKey::Rsa {
-            n: n.to_vec(),
-            e: *e,
-        },
+        Spki::Rsa { der, .. } => LeafKey::Rsa { der: der.to_vec() },
         Spki::EcP256 { point } => LeafKey::Ec {
             curve: Curve::P256,
             point: point.to_vec(),
         },
         Spki::EcP384 { point } => LeafKey::Ec {
             curve: Curve::P384,
+            point: point.to_vec(),
+        },
+        Spki::EcP521 { point } => LeafKey::Ec {
+            curve: Curve::P521,
             point: point.to_vec(),
         },
         Spki::Ed25519 { point } => {

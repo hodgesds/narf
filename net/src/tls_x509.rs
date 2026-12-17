@@ -1,5 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 // SPDX-FileCopyrightText: NARF contributors
+// Related Linux source (v7.3-rc4): crypto/asymmetric_keys/x509_cert_parser.c,
+// crypto/asymmetric_keys/public_key.c, include/linux/oid_registry.h.
 // Linux kernel credits: see LICENSES.md.
 
 //! X.509 certificate parsing and chain verification (RFC 5280).
@@ -10,37 +12,43 @@
 //!
 //! Supported signature algorithms (a chain needing anything else fails
 //! closed with [`X509Error::UnsupportedAlgorithm`] or a failed
-//! signature check). The ECDSA and Ed25519 checks and every digest go
-//! through the crypto API ([`crate::tls_crypto::verify`]):
-//! - RSA PKCS#1 v1.5 with SHA-256 (RFC 8017 §8.2) — variable-length
-//!   bignum below; the public exponent is small, so square-and-multiply
-//!   with bitwise long-division reduction is fast enough for verification.
-//! - RSASSA-PSS with SHA-256 (RFC 8017 §8.1), salt length taken from
-//!   the algorithm parameters when present, else the digest length.
-//! - ECDSA with SHA-256 or SHA-384 (RFC 5758 §3.2), keys on P-256 or
-//!   P-384 (RFC 5480), via the API's `ecdsa-nist-p256` /
-//!   `ecdsa-nist-p384`. A P-384 key parses always and verifies once an
-//!   implementation of `ecdsa-nist-p384` is registered.
+//! signature check). Every check and every digest goes through the
+//! crypto API ([`crate::tls_crypto::verify`]), so an offload engine
+//! registered for an algorithm is used for it:
+//! - RSA PKCS#1 v1.5 with SHA-256, SHA-384 or SHA-512 (RFC 8017 §8.2,
+//!   RFC 4055 §5), via the API's `pkcs1(rsa,<hash>)`, the names Linux
+//!   `public_key.c` builds for an X.509 RSA signature.
+//! - RSASSA-PSS (RFC 4055 §3.1) with SHA-256, SHA-384 or SHA-512 and
+//!   MGF1 over the same hash, salt length from the parameters: RSAVP1
+//!   on the API's `rsa`, the PSS encoding checked in
+//!   [`crate::tls_crypto`] (Linux has no PSS algorithm). Parameters
+//!   that are absent (the SHA-1 defaults) or name another hash are
+//!   unsupported.
+//! - RSA keys must have a modulus size the API's `rsa` takes (Linux
+//!   `rsa_check_key_length`: 512, 1024, 1536, 2048, 3072 or 4096
+//!   bits); others fail as unsupported, as on Linux.
+//! - ECDSA with SHA-256, SHA-384 or SHA-512 (RFC 5758 §3.2), keys on
+//!   P-256, P-384 or P-521 (RFC 5480), via the API's `ecdsa-nist-p256` /
+//!   `-p384` / `-p521`.
 //! - Ed25519, via the API's `ed25519`.
 //!
-//! Deliberately NOT supported: RSA with SHA-384/512, DSA, MD5/SHA-1. A
-//! server chain using them is rejected, not silently accepted. Self-consistent fixtures cannot mask a wrong constant
-//! here: the chain unit tests verify against openssl-generated certs
-//! (see `net/src/tls_fixtures/`) whose signatures openssl itself
-//! validates.
+//! Deliberately NOT supported: DSA, MD5/SHA-1, SHA-224, SHA-3. A
+//! server chain using them is rejected, not silently accepted.
+//! Self-consistent fixtures cannot mask a wrong constant here: the
+//! chain unit tests verify against openssl-generated certs (see
+//! `net/src/tls_fixtures/`) whose signatures openssl itself validates.
 //!
 //! References (public-only):
 //! - RFC 5280 §4.1 — certificate structure, validity, extensions.
 //! - RFC 5280 §4.2.1.6 / §4.2.1.9 — basicConstraints, subjectAltName.
 //! - RFC 6125 §6.4 — hostname matching (single-label wildcard).
-//! - RFC 8017 §8.1/§8.2 — RSASSA-PSS / PKCS#1 v1.5 verification.
+//! - RFC 4055 §3.1, §5 — RSASSA-PSS parameters, RSA signature OIDs.
+//! - RFC 5480, RFC 5758 §3.2 — EC keys and ECDSA signature OIDs.
 //! - RFC 8446 §4.4.2 — the TLS Certificate message and its chain.
 
 use alloc::vec::Vec;
-use core::cmp::Ordering;
 
-use narf_crypto::rsaes_oaep::mgf1_sha256;
-use narf_crypto::sha256::Sha256;
+use crate::tls_crypto::SigHash;
 
 /// Errors from parsing or chain verification. `InvalidSignature`,
 /// `Expired`, `NotYetValid`, `UnknownIssuer`, `NotCa` and
@@ -109,13 +117,15 @@ pub struct Certificate<'a> {
 /// The subject public key of a certificate.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Spki<'a> {
-    /// RSA: modulus and public exponent. Modulus bytes are big-endian
-    /// with any leading zero stripped.
+    /// RSA: modulus and public exponent, and the DER `RSAPublicKey`
+    /// they were read from (the key the crypto API's `rsa` takes).
     Rsa {
-        /// Modulus, big-endian.
+        /// Modulus, big-endian, any leading zero stripped.
         n: &'a [u8],
         /// Public exponent.
         e: u32,
+        /// The `RSAPublicKey` DER (the subjectPublicKey contents).
+        der: &'a [u8],
     },
     /// ECDSA P-256: the uncompressed point (`0x04 || X || Y`, 65 bytes).
     EcP256 {
@@ -127,6 +137,11 @@ pub enum Spki<'a> {
         /// Uncompressed point.
         point: &'a [u8],
     },
+    /// ECDSA P-521 (secp521r1): the uncompressed point (133 bytes).
+    EcP521 {
+        /// Uncompressed point.
+        point: &'a [u8],
+    },
     /// Ed25519: the 32-byte public key.
     Ed25519 {
         /// Public key.
@@ -134,22 +149,24 @@ pub enum Spki<'a> {
     },
 }
 
-/// Signature algorithms this module verifies (SHA-256 only).
+/// Signature algorithms this module verifies.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SigAlg {
-    /// `sha256WithRSAEncryption` (1.2.840.113549.1.1.11).
-    RsaPkcs1Sha256,
-    /// `rsassaPss` (1.2.840.113549.1.1.10) with SHA-256.
-    RsaPssSha256 {
+    /// `sha256WithRSAEncryption` / `sha384WithRSAEncryption` /
+    /// `sha512WithRSAEncryption` (1.2.840.113549.1.1.11 / .12 / .13).
+    RsaPkcs1(SigHash),
+    /// `RSASSA-PSS` (1.2.840.113549.1.1.10) with SHA-256/384/512, MGF1
+    /// over the same hash.
+    RsaPss {
+        /// The message and MGF1 hash.
+        hash: SigHash,
         /// Salt length from the algorithm parameters.
         salt_len: usize,
     },
-    /// `ecdsa-with-SHA256` (1.2.840.10045.4.3.2), with a key on any
-    /// supported curve.
-    EcdsaP256Sha256,
-    /// `ecdsa-with-SHA384` (1.2.840.10045.4.3.3), with a key on any
-    /// supported curve.
-    EcdsaSha384,
+    /// `ecdsa-with-SHA256` / `-SHA384` / `-SHA512`
+    /// (1.2.840.10045.4.3.2 / .3 / .4), with a key on any supported
+    /// curve.
+    Ecdsa(SigHash),
     /// Ed25519 (1.3.101.112).
     Ed25519,
     /// Anything else — rejected, never verified.
@@ -172,6 +189,7 @@ const TAG_IA5_STRING: u8 = 0x16;
 const TAG_UTCTIME: u8 = 0x17;
 const TAG_GENERALIZED_TIME: u8 = 0x18;
 const TAG_CONTEXT_0: u8 = 0xa0;
+const TAG_CONTEXT_1: u8 = 0xa1;
 const TAG_CONTEXT_2: u8 = 0xa2;
 const TAG_CONTEXT_3: u8 = 0xa3;
 const TAG_DNS_NAME: u8 = 0x82;
@@ -258,63 +276,139 @@ impl<'a> Der<'a> {
 // OID contents (tag and length stripped) for the algorithms and
 // extensions this module recognises.
 const OID_SHA256_WITH_RSA: &[u8] = &[0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x01, 0x0b];
+const OID_SHA384_WITH_RSA: &[u8] = &[0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x01, 0x0c];
+const OID_SHA512_WITH_RSA: &[u8] = &[0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x01, 0x0d];
 const OID_RSASSA_PSS: &[u8] = &[0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x01, 0x0a];
+const OID_MGF1: &[u8] = &[0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x01, 0x08];
+const OID_SHA256: &[u8] = &[0x60, 0x86, 0x48, 0x01, 0x65, 0x03, 0x04, 0x02, 0x01];
+const OID_SHA384: &[u8] = &[0x60, 0x86, 0x48, 0x01, 0x65, 0x03, 0x04, 0x02, 0x02];
+const OID_SHA512: &[u8] = &[0x60, 0x86, 0x48, 0x01, 0x65, 0x03, 0x04, 0x02, 0x03];
 const OID_ECDSA_WITH_SHA256: &[u8] = &[0x2a, 0x86, 0x48, 0xce, 0x3d, 0x04, 0x03, 0x02];
 const OID_ECDSA_WITH_SHA384: &[u8] = &[0x2a, 0x86, 0x48, 0xce, 0x3d, 0x04, 0x03, 0x03];
+const OID_ECDSA_WITH_SHA512: &[u8] = &[0x2a, 0x86, 0x48, 0xce, 0x3d, 0x04, 0x03, 0x04];
 const OID_ED25519: &[u8] = &[0x2b, 0x65, 0x70];
 const OID_RSA_ENCRYPTION: &[u8] = &[0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x01, 0x01];
 const OID_EC_PUBLIC_KEY: &[u8] = &[0x2a, 0x86, 0x48, 0xce, 0x3d, 0x02, 0x01];
 const OID_PRIME256V1: &[u8] = &[0x2a, 0x86, 0x48, 0xce, 0x3d, 0x03, 0x01, 0x07];
 const OID_SECP384R1: &[u8] = &[0x2b, 0x81, 0x04, 0x00, 0x22];
+const OID_SECP521R1: &[u8] = &[0x2b, 0x81, 0x04, 0x00, 0x23];
 const OID_BASIC_CONSTRAINTS: &[u8] = &[0x55, 0x1d, 0x13];
 const OID_SUBJECT_ALT_NAME: &[u8] = &[0x55, 0x1d, 0x11];
 const OID_COMMON_NAME: &[u8] = &[0x55, 0x04, 0x03];
 
-/// Parse an algorithm identifier SEQUENCE into (OID, params content).
-/// Params are returned as the raw content of the second element, or
-/// `None` when absent.
-fn parse_alg_id(content: &[u8]) -> Result<(&[u8], Option<&[u8]>), X509Error> {
+/// The parameters of an AlgorithmIdentifier.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Params<'a> {
+    /// No parameters element.
+    Absent,
+    /// An ASN.1 NULL.
+    Null,
+    /// Any other element: (tag, content).
+    Other(u8, &'a [u8]),
+}
+
+impl Params<'_> {
+    /// Absent or NULL: what a hash or an RSA PKCS#1 OID carries.
+    fn absent_or_null(self) -> bool {
+        matches!(self, Params::Absent | Params::Null)
+    }
+}
+
+/// Parse an AlgorithmIdentifier SEQUENCE's content into (OID,
+/// parameters). Anything after the parameters is malformed.
+fn parse_alg_id(content: &[u8]) -> Result<(&[u8], Params<'_>), X509Error> {
     let mut d = Der::new(content);
     let oid = d.expect(TAG_OID)?;
     let params = if d.at_end() {
-        None
+        Params::Absent
     } else {
-        let (tag, c) = d.read_tlv()?;
-        if tag == TAG_NULL {
-            None
-        } else {
-            Some(c)
+        match d.read_tlv()? {
+            (TAG_NULL, []) => Params::Null,
+            (TAG_NULL, _) => return Err(X509Error::Malformed),
+            (tag, c) => Params::Other(tag, c),
         }
     };
+    if !d.at_end() {
+        return Err(X509Error::Malformed);
+    }
     Ok((oid, params))
 }
 
-/// Extract the salt length from RSASSA-PSS parameters
-/// (RFC 4055 §3.1): `SEQUENCE { [0] hashAlg, [1] mgf, [2] saltLength,
-/// [3] trailerField }`. Absent or unparsable parameters default to the
-/// digest length (32), which is what TLS 1.3 mandates for
-/// CertificateVerify (RFC 8446 §4.4.3) and what openssl emits.
-fn pss_salt_len(params: Option<&[u8]>) -> usize {
-    let Some(p) = params else {
-        return 32;
+/// The hash of a `HashAlgorithm` AlgorithmIdentifier TLV (SHA-256 /
+/// SHA-384 / SHA-512, parameters NULL or absent, RFC 4055 §2.1).
+fn hash_alg(tlv: &[u8]) -> Option<SigHash> {
+    let mut d = Der::new(tlv);
+    let alg = d.expect_sequence().ok()?;
+    if !d.at_end() {
+        return None;
+    }
+    let (oid, params) = parse_alg_id(alg.buf).ok()?;
+    if !params.absent_or_null() {
+        return None;
+    }
+    match oid {
+        OID_SHA256 => Some(SigHash::Sha256),
+        OID_SHA384 => Some(SigHash::Sha384),
+        OID_SHA512 => Some(SigHash::Sha512),
+        _ => None,
+    }
+}
+
+/// One `[n] EXPLICIT INTEGER` of the RSASSA-PSS parameters as u32.
+fn explicit_u32(content: &[u8]) -> Option<u32> {
+    let mut d = Der::new(content);
+    let v = int_to_u32(d.expect(TAG_INTEGER).ok()?)?;
+    d.at_end().then_some(v)
+}
+
+/// The hash and salt length of RSASSA-PSS parameters (RFC 4055 §3.1):
+/// `SEQUENCE { [0] hashAlgorithm, [1] maskGenAlgorithm, [2]
+/// saltLength, [3] trailerField }`, each defaulted when absent. Only
+/// SHA-256/384/512 with MGF1 over the same hash and the trailer 1 are
+/// accepted; the defaults are SHA-1, so absent parameters (which RFC
+/// 4055 forbids for a signature anyway) or a missing hash or mask
+/// generation function are unsupported (`None`).
+fn pss_params(params: Params<'_>) -> Option<(SigHash, usize)> {
+    let Params::Other(TAG_SEQUENCE, params) = params else {
+        return None;
     };
-    let mut d = Der::new(p);
+    let mut d = Der::new(params);
+    let (mut hash, mut mgf_hash, mut salt_len) = (None, None, 20u32);
+    let mut last = 0u8;
     while !d.at_end() {
-        let Ok((tag, content)) = d.read_tlv() else {
-            return 32;
-        };
-        if tag == TAG_CONTEXT_2 {
-            // [2] EXPLICIT INTEGER saltLength.
-            let mut inner = Der::new(content);
-            if let Ok(i) = inner.expect(TAG_INTEGER) {
-                if let Some(v) = int_to_u32(i) {
-                    return v as usize;
+        let (tag, content) = d.read_tlv().ok()?;
+        // Fields are in order, each at most once.
+        if tag <= last {
+            return None;
+        }
+        last = tag;
+        match tag {
+            TAG_CONTEXT_0 => hash = Some(hash_alg(content)?),
+            TAG_CONTEXT_1 => {
+                // MaskGenAlgorithm: SEQUENCE { id-mgf1, HashAlgorithm }.
+                let mut m = Der::new(content);
+                let mut alg = m.expect_sequence().ok()?;
+                if !m.at_end() || alg.expect(TAG_OID).ok()? != OID_MGF1 {
+                    return None;
+                }
+                let start = alg.pos;
+                alg.skip().ok()?;
+                if !alg.at_end() {
+                    return None;
+                }
+                mgf_hash = Some(hash_alg(&alg.buf[start..])?);
+            }
+            TAG_CONTEXT_2 => salt_len = explicit_u32(content)?,
+            TAG_CONTEXT_3 => {
+                if explicit_u32(content)? != 1 {
+                    return None;
                 }
             }
-            return 32;
+            _ => return None,
         }
     }
-    32
+    let hash = hash?;
+    (mgf_hash? == hash).then_some((hash, salt_len as usize))
 }
 
 /// A DER INTEGER's value as u32, or `None` when it does not fit / is
@@ -421,28 +515,29 @@ fn parse_spki(content: &[u8]) -> Result<Spki<'_>, X509Error> {
             let mut seq = kd.expect_sequence()?;
             let n = int_bytes(seq.expect(TAG_INTEGER)?);
             let e = int_to_u32(seq.expect(TAG_INTEGER)?).ok_or(X509Error::Malformed)?;
-            if n.is_empty() || e == 0 {
+            if n.is_empty() || e == 0 || !seq.at_end() || !kd.at_end() {
                 return Err(X509Error::Malformed);
             }
-            Ok(Spki::Rsa { n, e })
+            Ok(Spki::Rsa { n, e, der: key })
         }
         OID_EC_PUBLIC_KEY => {
-            let Some(curve) = params else {
+            let Params::Other(TAG_OID, curve) = params else {
                 return Err(X509Error::UnsupportedAlgorithm);
             };
             let len = match curve {
                 OID_PRIME256V1 => 65,
                 OID_SECP384R1 => 97,
+                OID_SECP521R1 => 133,
                 _ => return Err(X509Error::UnsupportedAlgorithm),
             };
             if key.len() != len || key[0] != 0x04 {
                 return Err(X509Error::Malformed);
             }
-            if len == 65 {
-                Ok(Spki::EcP256 { point: key })
-            } else {
-                Ok(Spki::EcP384 { point: key })
-            }
+            Ok(match len {
+                65 => Spki::EcP256 { point: key },
+                97 => Spki::EcP384 { point: key },
+                _ => Spki::EcP521 { point: key },
+            })
         }
         OID_ED25519 => {
             if key.len() != 32 {
@@ -562,12 +657,16 @@ pub fn parse_certificate(der: &[u8]) -> Result<Certificate<'_>, X509Error> {
     let sig_alg_seq = t.expect_sequence()?;
     let (sig_oid, sig_params) = parse_alg_id(sig_alg_seq.buf)?;
     let signature_alg = match sig_oid {
-        OID_SHA256_WITH_RSA => SigAlg::RsaPkcs1Sha256,
-        OID_RSASSA_PSS => SigAlg::RsaPssSha256 {
-            salt_len: pss_salt_len(sig_params),
+        OID_SHA256_WITH_RSA => SigAlg::RsaPkcs1(SigHash::Sha256),
+        OID_SHA384_WITH_RSA => SigAlg::RsaPkcs1(SigHash::Sha384),
+        OID_SHA512_WITH_RSA => SigAlg::RsaPkcs1(SigHash::Sha512),
+        OID_RSASSA_PSS => match pss_params(sig_params) {
+            Some((hash, salt_len)) => SigAlg::RsaPss { hash, salt_len },
+            None => SigAlg::Unsupported,
         },
-        OID_ECDSA_WITH_SHA256 => SigAlg::EcdsaP256Sha256,
-        OID_ECDSA_WITH_SHA384 => SigAlg::EcdsaSha384,
+        OID_ECDSA_WITH_SHA256 => SigAlg::Ecdsa(SigHash::Sha256),
+        OID_ECDSA_WITH_SHA384 => SigAlg::Ecdsa(SigHash::Sha384),
+        OID_ECDSA_WITH_SHA512 => SigAlg::Ecdsa(SigHash::Sha512),
         OID_ED25519 => SigAlg::Ed25519,
         _ => SigAlg::Unsupported,
     };
@@ -629,270 +728,18 @@ pub fn parse_certificate(der: &[u8]) -> Result<Certificate<'_>, X509Error> {
     })
 }
 
-// ─── RSA bignum (verification only; public exponent is small) ───────────────
-
-/// Big-endian bytes → little-endian u64 limbs, trailing zero limbs
-/// stripped.
-fn be_to_limbs(bytes: &[u8]) -> Vec<u64> {
-    let mut limbs = Vec::with_capacity(bytes.len().div_ceil(8));
-    let mut i = bytes.len();
-    while i > 0 {
-        let take = i.min(8);
-        let start = i - take;
-        let mut limb: u64 = 0;
-        for &b in &bytes[start..i] {
-            limb = (limb << 8) | b as u64;
-        }
-        limbs.push(limb);
-        i = start;
-    }
-    while limbs.len() > 1 && limbs[limbs.len() - 1] == 0 {
-        limbs.pop();
-    }
-    limbs
-}
-
-/// Little-endian limbs → big-endian bytes of exactly `len` bytes.
-fn limbs_to_be(limbs: &[u64], len: usize) -> Vec<u8> {
-    let mut out = alloc::vec![0u8; len];
-    for (i, &limb) in limbs.iter().enumerate() {
-        for j in 0..8 {
-            let idx = i * 8 + j;
-            if idx >= len {
-                break;
-            }
-            out[len - 1 - idx] = (limb >> (8 * j)) as u8;
-        }
-    }
-    out
-}
-
-fn cmp_limbs(a: &[u64], b: &[u64]) -> Ordering {
-    let mut alen = a.len();
-    while alen > 1 && a[alen - 1] == 0 {
-        alen -= 1;
-    }
-    let mut blen = b.len();
-    while blen > 1 && b[blen - 1] == 0 {
-        blen -= 1;
-    }
-    if alen != blen {
-        return alen.cmp(&blen);
-    }
-    for i in (0..alen).rev() {
-        if a[i] != b[i] {
-            return a[i].cmp(&b[i]);
-        }
-    }
-    Ordering::Equal
-}
-
-/// `a - b`, requires `a >= b`. Result has `a.len()` limbs.
-fn sub_limbs(a: &[u64], b: &[u64]) -> Vec<u64> {
-    let mut out = Vec::with_capacity(a.len());
-    let mut borrow: u64 = 0;
-    for i in 0..a.len() {
-        let bi = if i < b.len() { b[i] } else { 0 };
-        let (r1, b1) = a[i].overflowing_sub(bi);
-        let (r2, b2) = r1.overflowing_sub(borrow);
-        borrow = (b1 || b2) as u64;
-        out.push(r2);
-    }
-    out
-}
-
-/// Schoolbook multiplication.
-fn mul_limbs(a: &[u64], b: &[u64]) -> Vec<u64> {
-    let mut out = alloc::vec![0u64; a.len() + b.len()];
-    for (i, &ai) in a.iter().enumerate() {
-        let mut carry: u64 = 0;
-        for (j, &bj) in b.iter().enumerate() {
-            let prod = (ai as u128) * (bj as u128) + (out[i + j] as u128) + (carry as u128);
-            out[i + j] = prod as u64;
-            carry = (prod >> 64) as u64;
-        }
-        let mut k = i + b.len();
-        while carry != 0 {
-            let sum = (out[k] as u128) + (carry as u128);
-            out[k] = sum as u64;
-            carry = (sum >> 64) as u64;
-            k += 1;
-        }
-    }
-    while out.len() > 1 && out[out.len() - 1] == 0 {
-        out.pop();
-    }
-    out
-}
-
-/// `prod mod n` by bitwise long division: shift the remainder left one
-/// bit at a time and subtract `n` whenever the remainder reaches it.
-/// `prod` has at most twice the limbs of `n`.
-fn mod_reduce(prod: &[u64], n: &[u64]) -> Vec<u64> {
-    let mut rem = alloc::vec![0u64; n.len() + 1];
-    let total_bits = prod.len() * 64;
-    for bit in (0..total_bits).rev() {
-        // rem <<= 1
-        let mut carry: u64 = 0;
-        for limb in rem.iter_mut() {
-            let next = *limb >> 63;
-            *limb = (*limb << 1) | carry;
-            carry = next;
-        }
-        // rem |= bit
-        rem[0] |= (prod[bit / 64] >> (bit % 64)) & 1;
-        if cmp_limbs(&rem, n) != Ordering::Less {
-            rem = sub_limbs(&rem, n);
-            // sub_limbs returns a.len() limbs; rem was n.len()+1, and
-            // the subtraction cannot borrow past the top, so the extra
-            // limb stays 0. Pad back to n.len()+1 for the next round.
-            rem.resize(n.len() + 1, 0);
-        }
-    }
-    while rem.len() > 1 && rem[rem.len() - 1] == 0 {
-        rem.pop();
-    }
-    rem
-}
-
-fn mod_mul(a: &[u64], b: &[u64], n: &[u64]) -> Vec<u64> {
-    mod_reduce(&mul_limbs(a, b), n)
-}
-
-/// RSA public operation: `sig^e mod n`, returned as big-endian bytes
-/// of the modulus length. `None` when the signature is `>= n` or the
-/// inputs are empty.
-fn rsa_public_op(n_bytes: &[u8], e: u32, sig: &[u8]) -> Option<Vec<u8>> {
-    if n_bytes.is_empty() || sig.is_empty() || sig.len() > n_bytes.len() {
-        return None;
-    }
-    let n = be_to_limbs(n_bytes);
-    let base = be_to_limbs(sig);
-    if cmp_limbs(&base, &n) != Ordering::Less {
-        return None;
-    }
-    let mut result = alloc::vec![1u64];
-    for bit in (0..32).rev() {
-        result = mod_mul(&result, &result, &n);
-        if (e >> bit) & 1 == 1 {
-            result = mod_mul(&result, &base, &n);
-        }
-    }
-    Some(limbs_to_be(&result, n_bytes.len()))
-}
-
-/// DigestInfo prefix for SHA-256 (RFC 8017 §9.2, note 1):
-/// `DigestInfo ::= SEQUENCE { digestAlgorithm SHA-256, digest OCTET
-/// STRING }` with the digest value stripped.
-const SHA256_DIGESTINFO_PREFIX: [u8; 19] = [
-    0x30, 0x31, 0x30, 0x0d, 0x06, 0x09, 0x60, 0x86, 0x48, 0x01, 0x65, 0x03, 0x04, 0x02, 0x01, 0x05,
-    0x00, 0x04, 0x20,
-];
-
-/// PKCS#1 v1.5 verification (RFC 8017 §8.2.2): `EM = 00 || 01 ||
-/// PS(FF…) || 00 || DigestInfo(SHA-256, digest)`, `PS` at least 8 bytes.
-pub(crate) fn pkcs1_v15_verify_sha256(n: &[u8], e: u32, sig: &[u8], digest: &[u8; 32]) -> bool {
-    let Some(em) = rsa_public_op(n, e, sig) else {
-        return false;
-    };
-    if em.len() < SHA256_DIGESTINFO_PREFIX.len() + 32 + 11 {
-        return false;
-    }
-    if em[0] != 0x00 || em[1] != 0x01 {
-        return false;
-    }
-    let mut i = 2;
-    while i < em.len() && em[i] == 0xff {
-        i += 1;
-    }
-    if i - 2 < 8 || i >= em.len() || em[i] != 0x00 {
-        return false;
-    }
-    i += 1;
-    if em.len() - i != SHA256_DIGESTINFO_PREFIX.len() + 32 {
-        return false;
-    }
-    em[i..i + SHA256_DIGESTINFO_PREFIX.len()] == SHA256_DIGESTINFO_PREFIX
-        && em[i + SHA256_DIGESTINFO_PREFIX.len()..] == *digest
-}
-
-/// RSASSA-PSS verification (RFC 8017 §9.1.2) with SHA-256, MGF1-SHA-256
-/// and the given salt length. `emBits = modBits - 1`.
-pub(crate) fn pss_verify_sha256(
-    n: &[u8],
-    e: u32,
-    sig: &[u8],
-    digest: &[u8; 32],
-    salt_len: usize,
-) -> bool {
-    let Some(em_full) = rsa_public_op(n, e, sig) else {
-        return false;
-    };
-    // Modulus bit length.
-    let mod_bits = (n.len() - 1) * 8 + (8 - n[0].leading_zeros() as usize);
-    let em_bits = mod_bits - 1;
-    let em_len = em_bits.div_ceil(8);
-    let h_len = 32usize;
-    if em_len < h_len + salt_len + 2 || em_full.len() < em_len {
-        return false;
-    }
-    // The encoded message is the last em_len bytes; any leading bytes
-    // of the modulus-length buffer must be zero.
-    let em = &em_full[em_full.len() - em_len..];
-    if em_full[..em_full.len() - em_len].iter().any(|&b| b != 0) {
-        return false;
-    }
-    // The leftmost (8*em_len - em_bits) bits of EM must be zero.
-    let top_bits = 8 * em_len - em_bits;
-    if top_bits > 0 && (em[0] >> (8 - top_bits)) != 0 {
-        return false;
-    }
-    if em[em_len - 1] != 0xbc {
-        return false;
-    }
-    let masked_db = &em[..em_len - h_len - 1];
-    let h = &em[em_len - h_len - 1..em_len - 1];
-    let db_mask = mgf1_sha256(h, em_len - h_len - 1);
-    let mut db = Vec::with_capacity(masked_db.len());
-    for (i, &b) in masked_db.iter().enumerate() {
-        db.push(b ^ db_mask[i]);
-    }
-    // RFC 8017 §9.1.2 step 9: CLEAR the leftmost 8*emLen - emBits
-    // bits of DB. They are maskedDB's zero bits (checked in step 6)
-    // XORed with MGF1 output, so they are arbitrary; rejecting on
-    // them refused about half of all valid signatures.
-    if top_bits > 0 {
-        db[0] &= 0xFF >> top_bits;
-    }
-    // DB = PS(00…) || 0x01 || salt.
-    let db_len = em_len - h_len - 1;
-    if db_len < salt_len + 1 {
-        return false;
-    }
-    let sep = db_len - salt_len - 1;
-    if db[..sep].iter().any(|&b| b != 0) || db[sep] != 0x01 {
-        return false;
-    }
-    let salt = &db[sep + 1..];
-    let mut hasher = Sha256::new();
-    hasher.update(&[0u8; 8]);
-    hasher.update(digest);
-    hasher.update(salt);
-    let h_prime = hasher.finalize();
-    h_prime[..] == h[..]
-}
+// ─── Signatures ─────────────────────────────────────────────────────────────
 
 /// Verify `subject`'s signature with `issuer`'s public key. Returns
 /// `false` for unsupported algorithms, malformed signatures and key
 /// mismatches alike — the caller maps all of these to
 /// `bad_certificate`.
 pub fn verify_cert_signature(issuer: &Certificate, subject: &Certificate) -> bool {
-    use crate::tls_crypto::{verify, SigAlgorithm, SuiteHash};
+    use crate::tls_crypto::{verify, SigAlgorithm};
     let alg = match subject.signature_alg {
-        SigAlg::RsaPkcs1Sha256 => SigAlgorithm::RsaPkcs1Sha256,
-        SigAlg::RsaPssSha256 { salt_len } => SigAlgorithm::RsaPssSha256 { salt_len },
-        SigAlg::EcdsaP256Sha256 => SigAlgorithm::Ecdsa(SuiteHash::Sha256),
-        SigAlg::EcdsaSha384 => SigAlgorithm::Ecdsa(SuiteHash::Sha384),
+        SigAlg::RsaPkcs1(hash) => SigAlgorithm::RsaPkcs1(hash),
+        SigAlg::RsaPss { hash, salt_len } => SigAlgorithm::RsaPss { hash, salt_len },
+        SigAlg::Ecdsa(hash) => SigAlgorithm::Ecdsa(hash),
         SigAlg::Ed25519 => SigAlgorithm::Ed25519,
         SigAlg::Unsupported => return false,
     };
@@ -904,13 +751,17 @@ impl Spki<'_> {
     pub(crate) fn key(&self) -> crate::tls_crypto::PubKey<'_> {
         use crate::tls_crypto::{Curve, PubKey};
         match *self {
-            Spki::Rsa { n, e } => PubKey::Rsa { n, e },
+            Spki::Rsa { der, .. } => PubKey::Rsa(der),
             Spki::EcP256 { point } => PubKey::Ec {
                 curve: Curve::P256,
                 point,
             },
             Spki::EcP384 { point } => PubKey::Ec {
                 curve: Curve::P384,
+                point,
+            },
+            Spki::EcP521 { point } => PubKey::Ec {
+                curve: Curve::P521,
                 point,
             },
             Spki::Ed25519 { point } => PubKey::Ed25519(point),
