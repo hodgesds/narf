@@ -395,6 +395,7 @@ fn smoke_nvme_timed_out_buffer_retained_while_device_live() -> TestResult {
             prp_list: q.prp_page(),
             hold: Some(Arc::clone(&buffer)),
             pages: None,
+            holds: alloc::vec::Vec::new(),
         };
         let id = q.post(tag, sqe, res).ok()?;
         Some(Cmd::new(q, id))

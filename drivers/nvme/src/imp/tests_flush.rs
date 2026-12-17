@@ -744,3 +744,47 @@ fn poll_ready<F: core::future::Future + ?Sized>(
     }
     None
 }
+
+/// Namespace handle: `NVME_IOCTL_ID` returns the nsid, SUBMIT_IO /
+/// IO_CMD numbers pinned to `nvme_ioctl.h`, destructive-opcode
+/// classification, and IO_CMD on a nonexistent instance routes to
+/// the I/O-queue path (NoDevice), not Unsupported.
+fn smoke_nvme_ns_handle_ioctls() -> TestResult {
+    use narf_filesystem::{FileOps, FsError, IoctlContext};
+    struct NullCtx;
+    impl IoctlContext for NullCtx {
+        fn read(&self, _address: u64, destination: &mut [u8]) -> Result<(), FsError> {
+            destination.fill(0);
+            Ok(())
+        }
+        fn write(&self, _address: u64, _source: &[u8]) -> Result<(), FsError> {
+            Ok(())
+        }
+        fn nonblocking(&self) -> bool {
+            false
+        }
+    }
+    if super::chardev::NVME_IOCTL_SUBMIT_IO != 0x4030_4E42
+        || super::chardev::NVME_IOCTL_ID != 0x0000_4E40
+    {
+        return TestResult::Fail("ns ioctl numbers differ from nvme_ioctl.h");
+    }
+    if !super::chardev::io_opcode_destructive(0x01)
+        || !super::chardev::io_opcode_destructive(0x09)
+        || super::chardev::io_opcode_destructive(0x02)
+        || super::chardev::io_opcode_destructive(0x00)
+    {
+        return TestResult::Fail("destructive opcode classification wrong");
+    }
+    let dev = super::chardev::NvmeNsCharDev::new(250, 7);
+    let mut fut = dev.ioctl_user(super::chardev::NVME_IOCTL_ID, 0, &NullCtx);
+    if !matches!(poll_ready(fut.as_mut()), Some(Ok(7))) {
+        return TestResult::Fail("NVME_IOCTL_ID must return the nsid");
+    }
+    let mut fut = dev.ioctl_user(super::chardev::NVME_IOCTL_IO_CMD, 0x1000, &NullCtx);
+    if !matches!(poll_ready(fut.as_mut()), Some(Err(FsError::NoDevice))) {
+        return TestResult::Fail("IO_CMD must route to I/O queue path");
+    }
+    TestResult::Pass
+}
+kernel_test_in!("drivers/nvme/flush", smoke_nvme_ns_handle_ioctls);
