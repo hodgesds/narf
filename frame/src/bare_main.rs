@@ -3850,6 +3850,20 @@ pub unsafe extern "C" fn _start_rust(raw: RawBootInfo) -> ! {
             // ABI hash from the surface. Until this runs KSYMTAB is empty,
             // so a module can be relocated but cannot call anything.
             narf_modules::register_initcalls();
+            // Stack-protector runtime pair for loadable modules:
+            // every .ko is built with -Z stack-protector=strong and
+            // references these symbols; resolve them to the kernel's
+            // guard so modules check against the same canary.
+            narf_modules::symbols::export(
+                "__stack_chk_guard",
+                core::ptr::addr_of!(canary::__stack_chk_guard) as usize,
+                narf_modules::kabi::STACK_CHK_GUARD_CRC,
+            );
+            narf_modules::symbols::export(
+                "__stack_chk_fail",
+                canary::__stack_chk_fail as usize,
+                narf_modules::kabi::STACK_CHK_FAIL_CRC,
+            );
             #[cfg(feature = "external-composition")]
             crate::external_composition::register_initcalls();
 

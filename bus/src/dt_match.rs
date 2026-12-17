@@ -107,6 +107,17 @@ fn best_match(drivers: &[DtMatch], value: &[u8]) -> Option<DtMatch> {
 /// leaves the node unbound (a later walk retries it, like Linux's
 /// deferred probe).
 pub fn probe_blob(blob: &'static [u8]) -> usize {
+    probe_blob_filtered(blob, None)
+}
+
+/// [`probe_blob`] restricted to nodes claiming `compatible`: a
+/// late-registering driver (a loadable module) binds its own nodes
+/// without retrying every other unbound node ahead of its stage.
+pub fn probe_blob_for(blob: &'static [u8], compatible: &str) -> usize {
+    probe_blob_filtered(blob, Some(compatible))
+}
+
+fn probe_blob_filtered(blob: &'static [u8], only: Option<&str>) -> usize {
     let drivers = registered();
     if drivers.is_empty() {
         return 0;
@@ -117,11 +128,19 @@ pub fn probe_blob(blob: &'static [u8]) -> usize {
         if narf_firmware_fdt::node_status(props) != narf_firmware_fdt::Status::Okay {
             return;
         }
-        let Some(m) = props
+        let Some(compat_value) = props
             .into_iter()
             .find(|(n, _)| *n == "compatible")
-            .and_then(|(_, v)| best_match(&drivers, v))
+            .map(|(_, v)| v)
         else {
+            return;
+        };
+        if let Some(only) = only {
+            if !narf_firmware_fdt::compatible_matches(compat_value, only) {
+                return;
+            }
+        }
+        let Some(m) = best_match(&drivers, compat_value) else {
             return;
         };
         let mut p = String::new();
@@ -150,6 +169,15 @@ pub fn probe_blob(blob: &'static [u8]) -> usize {
 /// [`probe_blob`] over the boot Devicetree. `0` without one (x86_64, a
 /// DTB-less boot).
 pub fn probe_all() -> usize {
+    probe_all_filtered(None)
+}
+
+/// [`probe_all`] restricted to nodes claiming `compatible`.
+pub fn probe_all_for(compatible: &str) -> usize {
+    probe_all_filtered(Some(compatible))
+}
+
+fn probe_all_filtered(only: Option<&str>) -> usize {
     const MAX_DTB_SIZE: usize = 2 * 1024 * 1024;
     let Some(phys) = crate::boot_dtb() else {
         return 0;
@@ -158,7 +186,7 @@ pub fn probe_all() -> usize {
     // the kernel direct map; `discover` validates the header and bounds
     // the slice by the blob's own `totalsize` (capped here).
     match unsafe { narf_firmware_fdt::discover(phys.raw() as usize, MAX_DTB_SIZE) } {
-        Some(blob) => probe_blob(blob),
+        Some(blob) => probe_blob_filtered(blob, only),
         None => 0,
     }
 }

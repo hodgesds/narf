@@ -86,6 +86,13 @@ thinkpad-hkey-module-only = []
 # Selected by `[drivers.platform] thinkpad_led = "m"` / `"n"` in
 # build/cargo-narf's config translator; never a default.
 thinkpad-led-module-only = []
+# Config `"m"`/`"n"` suppression for the bcm2835 leaf drivers
+# (tracker #3944, Lane 8): the built-in DT registration is skipped
+# so the loadable leaf crate (or nothing) owns the node. The code
+# still compiles in; only registration is gated.
+bcm2835-aux-clk-module-only = []
+bcm2835-pwm-module-only = []
+bcm2835-i2s-module-only = []
 
 [lints]
 workspace = true

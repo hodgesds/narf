@@ -1058,7 +1058,7 @@ const STORAGE_GROUP_NAMES: &[&str] = &[
 // check) but cannot map an unknown stem to a manifest name, so it
 // excuses one unknown loaded name per unknown `modules_load`
 // entry. The exclusion smoke ignores unknown stems entirely. A
-// `--module-crate` entry for one of the seventeen drivers below in a
+// `--module-crate` entry for one of the twenty-two drivers below in a
 // build where that driver is ALSO built in (no `*-module-only`
 // hatch) trips the exclusion smoke: built-in + `.ko` for the same
 // driver is only sound with the hatch, which suppresses the
@@ -1066,8 +1066,8 @@ const STORAGE_GROUP_NAMES: &[&str] = &[
 
 /// One config `"m"` driver as the census can observe it.
 struct ModuleDriver {
-    /// Config group (`"net"` / `"storage"` / `"bluetooth"`), for the
-    /// group-granular assertion.
+    /// Config group (`"net"` / `"storage"` / `"platform"` /
+    /// `"serial"` / `"bluetooth"`), for the group-granular assertion.
     group: &'static str,
     /// Guest `.ko` stem: the cargo package with `-` → `_`
     /// (`composition::module_guest_path`), e.g.
@@ -1075,7 +1075,8 @@ struct ModuleDriver {
     /// `lib/modules/narf_drivers_net_e1000.ko`.
     stem: &'static str,
     /// `Module::name()`: the crate's `narf_driver! { name: ... }`
-    /// manifest name — equal to the config key for all seventeen.
+    /// manifest name — equal to the config key for the net/storage/
+    /// bluetooth rows; the bcm2835 leaf rows use the hyphenated form.
     module_name: &'static str,
     /// Built-in initcall names the driver registers when linked
     /// (`narf_init::registered_names`), from the facade register
@@ -1086,20 +1087,25 @@ struct ModuleDriver {
     builtin_names: &'static [&'static str],
 }
 
-/// The seventeen net, storage and bluetooth valid `"m"` keys with
-/// census rows (the accel `intel_npu`, platform, and storage
-/// `ahci` / `rtsx` / `sdhci` rows have no census row yet;
-/// translator authority:
+/// Twenty-two census rows for valid `"m"` keys (net, storage,
+/// platform, serial, bluetooth; accel, the lane-H platform keys,
+/// the storage `ahci`/`rtsx`/`sdhci` keys and the wireless keys
+/// have no row yet)
+/// (translator authority:
 /// `configs::MODULE_CRATES` in `build/cargo-narf/src/dev/configs.rs`),
 /// as the census observes them. Stems grounded in
 /// `composition::module_guest_path` (package with `-` → `_` plus
 /// `.ko`); module names grounded in each crate's `narf_driver!`
 /// name (`atheros`, `e1000`, `forcedeth`, `i40e`, `igb`, `igc`,
 /// `ixgbe`, `mlx4`, `mlx5`, `aqc1xx`, `realtek`, `rtl8139`, `tg3`, `vmxnet3`,
-/// `nvme`, `btintel_pcie`, `btusb`);
+/// `nvme`, `genet`, `bcm2835-aux-clk`, `bcm2835-pwm`,
+/// `bcm2835-i2s`, `bcm2835-aux-uart`, `btintel_pcie`, `btusb`);
 /// built-in names grounded in the facade register sites and the
-/// `*_GROUP_NAMES` tables above. A key gains a row here exactly
-/// when it gains a row in `MODULE_CRATES` — never ahead of it.
+/// `*_GROUP_NAMES` tables above. A key gains a row here when
+/// it gains a row in `MODULE_CRATES` — never ahead of it; the
+/// accel, lane-H platform, storage `ahci`/`rtsx`/`sdhci` and
+/// wireless rows are the known lag (22 rows of 36 valid `"m"`
+/// keys).
 const MODULE_DRIVERS: &[ModuleDriver] = &[
     ModuleDriver {
         group: "net",
@@ -1191,10 +1197,46 @@ const MODULE_DRIVERS: &[ModuleDriver] = &[
         builtin_names: &["vmxnet3"],
     },
     ModuleDriver {
+        group: "net",
+        stem: "narf_drivers_net_genet",
+        module_name: "genet",
+        builtin_names: &["genet"],
+    },
+    ModuleDriver {
         group: "storage",
         stem: "narf_drivers_nvme",
         module_name: "nvme",
         builtin_names: &["nvme"],
+    },
+    // bcm2835 leaves (tracker #3944, Lane 8): the platform
+    // leaves register DT matches directly inside the facade's
+    // register_initcalls, with no initcall names of their own, so
+    // the exclusion check is vacuous for them (empty names) —
+    // suppression is by the *-module-only facade features. The
+    // mini-UART does own an initcall name.
+    ModuleDriver {
+        group: "platform",
+        stem: "narf_drivers_platform_bcm2835_aux_clk",
+        module_name: "bcm2835-aux-clk",
+        builtin_names: &[],
+    },
+    ModuleDriver {
+        group: "platform",
+        stem: "narf_drivers_platform_bcm2835_pwm",
+        module_name: "bcm2835-pwm",
+        builtin_names: &[],
+    },
+    ModuleDriver {
+        group: "platform",
+        stem: "narf_drivers_platform_bcm2835_i2s",
+        module_name: "bcm2835-i2s",
+        builtin_names: &[],
+    },
+    ModuleDriver {
+        group: "serial",
+        stem: "narf_drivers_serial_bcm2835_aux_uart",
+        module_name: "bcm2835-aux-uart",
+        builtin_names: &["serial-bcm2835-aux-uart"],
     },
     ModuleDriver {
         group: "bluetooth",

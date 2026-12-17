@@ -29,8 +29,8 @@
 //!   build wiring to build and stage. `"m"` is valid only for keys
 //!   whose driver crate is dual-build with a REAL datapath
 //!   ([`MODULE_CRATES`]); `"m"` on any other key is a hard error
-//!   naming the driver — its module crate is registration-only (or,
-//!   for `genet`, nonexistent) and its probe returns `-ENOSYS`, so no `.ko` could drive the
+//!   naming the driver — its module crate is registration-only and
+//!   its probe returns `-ENOSYS`, so no `.ko` could drive the
 //!   hardware. Never silently `"n"` or `"y"`.
 //!
 //! Key validity is closed per table, grounded in the facades'
@@ -44,11 +44,15 @@
 //! (`drivers/bluetooth/btintel-pcie`, x86_64 only) and `btusb`
 //! (`drivers/bluetooth/btusb`); the `narf-bluetooth` host stack
 //! stays built in either way, and `[drivers.platform]` is the
-//! dual-build platform leaf crates `system76_kbd` / `thinkpad_led`
-//! under `drivers/platform/`. `[drivers.gpu]` is valid from lane 2
-//! only; usb/fs/etc. have no valid keys yet. An unknown table or
-//! key is a hard error. Values are the exact lowercase strings
-//! `"y"` / `"n"` / `"m"`.
+//! dual-build platform leaf crates under `drivers/platform/`.
+//! `[drivers.platform]` / `[drivers.serial]` also carry the
+//! bcm2835 leaf keys (tracker #3944, Lane 8): their facades are
+//! always linked, so `"y"` is the plain built-in registration and
+//! `"n"`/`"m"` emit a frame `*-no-builtin` suppression feature
+//! (the accel `intel-npu-no-builtin` pattern). `[drivers.gpu]`
+//! is valid from lane 2 only; usb/fs/etc. have no valid keys yet.
+//! An unknown table or key is a hard error. Values are the exact
+//! lowercase strings `"y"` / `"n"` / `"m"`.
 //!
 //! `[drivers.wireless]` (#3944 lane 4) does not follow the
 //! net/storage shape: the wireless facade has no per-driver
@@ -190,7 +194,22 @@ pub const STORAGE_KEYS: &[&str] = &[
 /// only `"m"` stages the `.ko` that publishes it. The ACPI
 /// lid/buttons leaf (`acpi_input`, #3947) gets its key when that
 /// crate lands — a key is never invented ahead of the crate.
-pub const PLATFORM_KEYS: &[&str] = &["system76_kbd", "thinkpad_led"];
+/// The bcm2835 DT leaf keys (tracker #3944, Lane 8) follow the
+/// lane-H keys: their built-in registration lives in the
+/// always-linked `narf-drivers-platform` facade and is suppressed
+/// individually under `"m"`/`"n"` (see `translate`).
+pub const PLATFORM_KEYS: &[&str] = &[
+    "system76_kbd",
+    "thinkpad_led",
+    "bcm2835_aux_clk",
+    "bcm2835_i2s",
+    "bcm2835_pwm",
+];
+
+/// Leaf keys of `[drivers.serial]`: the bcm2835 mini-UART, whose
+/// built-in registration lives in `narf-drivers-serial`.
+pub const SERIAL_KEYS: &[&str] = &["bcm2835_aux_uart"];
+
 /// Per-driver keys of `[drivers.wireless]`: the dual-build Wi-Fi
 /// family crates under `drivers/wireless/` whose `.ko` carries a
 /// real datapath for at least the ids its facade `*-module-only`
@@ -236,8 +255,8 @@ pub const BLUETOOTH_KEYS: &[&str] = &["btintel_pcie", "btusb"];
 /// brings the device up (BAR/DMA, rings, netif/block publish)
 /// instead of returning `-ENOSYS`.
 ///
-/// Valid `"m"` keys (31 of 39: 14 net + 4 storage + `intel_npu`
-/// + 2 platform + 8 wireless + 2 bluetooth):
+/// Valid `"m"` keys (36 of 43: 15 net + 4 storage + `intel_npu`
+/// + 5 platform + 1 serial + 8 wireless + 2 bluetooth):
 /// * net `aqc1xx` — full Linux-ported Atlantic driver over the
 ///   module backend (`aq_pci_probe`, rings, 1 ms poller).
 /// * net `atheros` — atl1c (AR813x/AR815x) bring-up over the KABI
@@ -274,6 +293,8 @@ pub const BLUETOOTH_KEYS: &[&str] = &["btintel_pcie", "btusb"];
 ///   `network::publish`).
 /// * net `vmxnet3` — VMware paravirtual NIC bring-up (shared area,
 ///   one TX/RX queue pair, MSI-X or polled, `network::publish`).
+/// * net `genet` — BCM2711 GENET v5 over the DT datapath KABI
+///   (polled; INTRL2 masked, no GIC-SPI binding export yet).
 /// * storage `nvme` — polled NVMe host, publishes namespaces.
 /// * storage `ahci` — polled AHCI host (#3944 lane 3): HBA
 ///   bring-up, per-port COMRESET/IDENTIFY, READ/WRITE DMA EXT,
@@ -306,12 +327,15 @@ pub const BLUETOOTH_KEYS: &[&str] = &["btintel_pcie", "btusb"];
 ///   (`-ENOSYS`) and PCIe stays built in (partial remainder, the
 ///   ixgbe precedent). Promoting this row to a PCIe selection
 ///   requires the PCIe datapath in the `.ko` first (#3944).
+/// * platform `bcm2835_aux_clk` / `bcm2835_pwm` / `bcm2835_i2s`
+///   and serial `bcm2835_aux_uart` — Pi leaf drivers over the
+///   DT/clock/PWM/serial KABI (leds pattern; built-ins stay in
+///   their facades, suppressed under `"m"`/`"n"`).
 ///
-/// NOT valid `"m"` (8 keys): every other net key (`bnxt`, `cxgb4`,
-/// `enic`, `genet`) and the RAID-HBA storage keys (`megaraid`,
-/// `mpt3sas`, `smartpqi`, `vmd` — tracker #3944 remainder).
-/// `genet` has no module build at all
-/// (DT-only, built-in). The rest split two ways, and the split
+/// NOT valid `"m"` (7 keys): every other net key (`bnxt`, `cxgb4`,
+/// `enic`) and the RAID-HBA storage keys (`megaraid`, `mpt3sas`,
+/// `smartpqi`, `vmd` — tracker #3944 remainder). They split two
+/// ways, and the split
 /// decides what conversion means (tracker #3944 lane 2):
 /// * `bnxt`/`cxgb4`/`enic` have NO datapath in either build yet —
 ///   explicit refusal markers whose datapath programmes
@@ -341,6 +365,7 @@ pub const MODULE_CRATES: &[(&str, &str, &str)] = &[
     ("net", "atheros", "narf-drivers-net-atheros"),
     ("net", "e1000", "narf-drivers-net-e1000"),
     ("net", "forcedeth", "narf-drivers-net-forcedeth"),
+    ("net", "genet", "narf-drivers-net-genet"),
     ("net", "i40e", "narf-drivers-net-i40e"),
     ("net", "igb", "narf-drivers-net-igb"),
     ("net", "igc", "narf-drivers-net-igc"),
@@ -364,6 +389,26 @@ pub const MODULE_CRATES: &[(&str, &str, &str)] = &[
         "platform",
         "thinkpad_led",
         "narf-drivers-platform-thinkpad-led",
+    ),
+    (
+        "platform",
+        "bcm2835_aux_clk",
+        "narf-drivers-platform-bcm2835-aux-clk",
+    ),
+    (
+        "platform",
+        "bcm2835_i2s",
+        "narf-drivers-platform-bcm2835-i2s",
+    ),
+    (
+        "platform",
+        "bcm2835_pwm",
+        "narf-drivers-platform-bcm2835-pwm",
+    ),
+    (
+        "serial",
+        "bcm2835_aux_uart",
+        "narf-drivers-serial-bcm2835-aux-uart",
     ),
     ("wireless", "ath9k", "narf-drivers-wireless-ath9k"),
     ("wireless", "ath10k", "narf-drivers-wireless-ath10k"),
@@ -444,6 +489,8 @@ pub struct DriverConfig {
     pub accel: BTreeMap<&'static str, Selection>,
     /// `[drivers.platform]`, one entry per key in [`PLATFORM_KEYS`].
     pub platform: BTreeMap<&'static str, Selection>,
+    /// `[drivers.serial]`, one entry per key in [`SERIAL_KEYS`].
+    pub serial: BTreeMap<&'static str, Selection>,
     /// `[drivers.wireless]`, one entry per key in [`WIRELESS_KEYS`].
     pub wireless: BTreeMap<&'static str, Selection>,
     /// `[drivers.bluetooth]`, one entry per key in
@@ -461,6 +508,7 @@ impl DriverConfig {
             storage: STORAGE_KEYS.iter().map(|k| (*k, Selection::Yes)).collect(),
             accel: BTreeMap::from([("intel_npu", Selection::Yes)]),
             platform: PLATFORM_KEYS.iter().map(|k| (*k, Selection::Yes)).collect(),
+            serial: SERIAL_KEYS.iter().map(|k| (*k, Selection::Yes)).collect(),
             wireless: WIRELESS_KEYS.iter().map(|k| (*k, Selection::Yes)).collect(),
             bluetooth: BLUETOOTH_KEYS
                 .iter()
@@ -562,6 +610,7 @@ pub fn parse(text: &str, file: &Path) -> Result<DriverConfig> {
                 "storage" => (STORAGE_KEYS, &mut config.storage),
                 "accel" => (&["intel_npu"], &mut config.accel),
                 "platform" => (PLATFORM_KEYS, &mut config.platform),
+                "serial" => (SERIAL_KEYS, &mut config.serial),
                 "wireless" => (WIRELESS_KEYS, &mut config.wireless),
                 "bluetooth" => (BLUETOOTH_KEYS, &mut config.bluetooth),
                 "gpu" => {
@@ -699,6 +748,7 @@ pub fn translate(config: DriverConfig, source: PathBuf) -> Result<ResolvedConfig
         ("storage", &config.storage),
         ("accel", &config.accel),
         ("platform", &config.platform),
+        ("serial", &config.serial),
         ("wireless", &config.wireless),
         ("bluetooth", &config.bluetooth),
     ] {
@@ -768,6 +818,20 @@ pub fn translate(config: DriverConfig, source: PathBuf) -> Result<ResolvedConfig
     // needs no suppression: its LED is module-only already.
     if config.platform["thinkpad_led"] != Selection::Yes {
         features.push("thinkpad-led-module-only".to_string());
+    }
+    // bcm2835 leaves: facades are always linked, so non-"y"
+    // suppresses the built-in registration by frame feature.
+    // Only the bcm2835 keys: system76_kbd/thinkpad_led have no
+    // `*-no-builtin` frame feature.
+    for (key, selection) in config
+        .platform
+        .iter()
+        .chain(config.serial.iter())
+        .filter(|(key, _)| key.starts_with("bcm2835_"))
+    {
+        if *selection != Selection::Yes {
+            features.push(format!("{}-no-builtin", key.replace('_', "-")));
+        }
     }
     // Wireless: `"y"` is today's composition (no feature); `"m"`
     // and `"n"` both unclaim the module-carried ids built in via
@@ -1685,6 +1749,8 @@ mod tests {
             ("storage", key) => format!("drivers/storage/{key}"),
             ("platform", "system76_kbd") => "drivers/platform/system76_kbd".to_string(),
             ("platform", "thinkpad_led") => "drivers/platform/thinkpad_led".to_string(),
+            ("platform", key) => format!("drivers/platform/{key}"),
+            ("serial", key) => format!("drivers/serial/{key}"),
             ("wireless", key) => format!("drivers/wireless/{key}"),
             (group, key) => panic!("no manifest mapping for {group}/{key}"),
         }
@@ -2068,7 +2134,7 @@ mod tests {
             stage.contains(r#"dest="assets/$stem-$arch.ko""#),
             "staging step must name assets <stem>-<arch>.ko: {stage}"
         );
-        for check in ["x86_64) want=28", "aarch64) want=35", "-eq 63"] {
+        for check in ["x86_64) want=28", "aarch64) want=40", "-eq 68"] {
             assert!(
                 stage.contains(check),
                 "staging step must check {check}: {stage}"

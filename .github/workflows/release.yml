@@ -187,7 +187,7 @@ jobs:
       # ABI-stamps all 25 initramfs copies and adds them to modules_load=.
       # CH341, CP210x and PL2303 ship as standalone opt-in modules for both
       # architectures.
-      # The aarch64 EFI image carries no initramfs. Its 35 modules ship
+      # The aarch64 EFI image carries no initramfs. Its 40 modules ship
       # through packages and release assets.
       - name: Build native EFI image (x86_64)
         run: |
@@ -360,7 +360,7 @@ jobs:
             target/narf-frame-aarch64.efi-elf
             target/narf-uefi-aarch64/narf.efi
       # The aarch64 release UEFI image uses built-in drivers. This standalone
-      # step builds all 35 package and release modules without an ABI stamp,
+      # step builds all 40 package and release modules without an ABI stamp,
       # including every driver that supports a TOML "m" selection on
       # aarch64 (btintel_pcie and intel_npu are x86_64-only).
       - name: Build .ko modules (aarch64)
@@ -401,6 +401,11 @@ jobs:
             narf-drivers-usb-storage \
             narf-drivers-platform-thinkpad-led \
             narf-drivers-platform-system76-kbd \
+            narf-drivers-net-genet \
+            narf-drivers-platform-bcm2835-aux-clk \
+            narf-drivers-platform-bcm2835-pwm \
+            narf-drivers-platform-bcm2835-i2s \
+            narf-drivers-serial-bcm2835-aux-uart \
             narf-drivers-leds-audio-micmute; do
             echo "=== build-module $pkg (aarch64) ==="
             cargo narf build build-module --arch=aarch64 \
@@ -484,7 +489,7 @@ jobs:
           name: release-native-efi
           path: assets
       # The per-arch `.ko` sets built by the kernel job (issue #3126).
-      # The x86_64 set contains 28 files and the aarch64 set contains 35.
+      # The x86_64 set contains 28 files and the aarch64 set contains 40.
       # Many names are shared, including narf_drivers_nvme.ko. Download each
       # set into its own directory, then stage assets/<stem>-<arch>.ko so the
       # consolidated SHA256SUMS covers both architectures.
@@ -503,7 +508,7 @@ jobs:
           for arch in x86_64 aarch64; do
             case "$arch" in
               x86_64) want=28 ;;
-              aarch64) want=35 ;;
+              aarch64) want=40 ;;
             esac
             files=(release-modules/"$arch"/*.ko)
             [[ ${#files[@]} -eq $want ]] || {
@@ -521,8 +526,8 @@ jobs:
             done
           done
           staged=(assets/*.ko)
-          [[ ${#staged[@]} -eq 63 ]] || {
-            echo "expected 63 staged .ko assets (28 x86_64 + 35 aarch64), found ${#staged[@]}" >&2
+          [[ ${#staged[@]} -eq 68 ]] || {
+            echo "expected 68 staged .ko assets (28 x86_64 + 40 aarch64), found ${#staged[@]}" >&2
             exit 1
           }
       - name: Write consolidated package checksums

@@ -701,10 +701,9 @@ pub fn decode_f30_buttons(data_regs: &[u8], gpio_count: u8) -> Result<u32, Rmi4E
 // button_count honest for INPUT_PROP_BUTTONPAD and capability
 // advertisement instead of pretending a 4-button part has 3.
 // The old
-// bit-0-only collapse (`clickpad_btn_left`) is wrong for every
-// multi-button part and for any part whose bit 0 is not a button
-// at all; it survives only for the USB RMI pump, which has its
-// own probe struct and is out of scope for #2782.
+// bit-0-only collapse was wrong for every multi-button part
+// and for any part whose bit 0 is not a button at all; the
+// USB RMI pump now builds the same key map (tracker #3723).
 
 /// `KEY_RESERVED` (`include/uapi/linux/input-event-codes.h`):
 /// the "no key" entry in a GPIO key map. Linux's
