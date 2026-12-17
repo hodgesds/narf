@@ -45,6 +45,11 @@ set -euo pipefail
 # grep for them, and classify_log() keys its verdicts off them.
 MARKER_READY='NARF-KEXEC-GUEST-READY'
 MARKER_LOAD_OK='NARF-KEXEC-LOAD-OK'
+# Which loader placed the image: the userspace bzImage64
+# loader (kexec_load) or the kernel's (kexec_file_load, -s).
+# Both carry the LOAD-OK prefix classify_log keys on.
+MARKER_LOAD_OK_USERSPACE='NARF-KEXEC-LOAD-OK-USERSPACE'
+MARKER_LOAD_OK_FILE='NARF-KEXEC-LOAD-OK-FILE'
 MARKER_LOAD_FAIL='NARF-KEXEC-LOAD-FAIL'
 MARKER_EXEC='NARF-KEXEC-EXEC'
 MARKER_EXEC_FAIL='NARF-KEXEC-EXEC-FAIL'
@@ -187,24 +192,47 @@ mount -t sysfs sysfs /sys
 mount -t devtmpfs devtmpfs /dev 2>/dev/null || mdev -s
 echo $MARKER_READY
 # Load-failure evidence: kexec-tools' locate_hole reads
-# /proc/iomem, so dump it (and meminfo) before loading; a
-# "Could not find a free area" failure is undiagnosable
-# without the guest's reserved-memory map.
+# the guest memory ranges (/sys/firmware/memmap, falling
+# back to /proc/iomem), so dump both (and meminfo) before
+# loading; a "Could not find a free area" failure is
+# undiagnosable without the guest's reserved-memory map.
+# (#4230's run: 2 GiB RAM, guest kernel at 0x27400000,
+# NARF pref 0x10000000 + init_size 0x133e9000 fits clear,
+# yet the userspace loader failed locate_hole on 0x9000.)
 echo '--- /proc/iomem ---'
 cat /proc/iomem
+echo '--- /sys/firmware/memmap ---'
+for d in /sys/firmware/memmap/*; do
+    [ -d "\$d" ] && echo "\$d \$(cat \$d/start) \$(cat \$d/end) \$(cat \$d/type)"
+done
 echo '--- /proc/meminfo (head) ---'
 head -5 /proc/meminfo
 append=\$(cat /append.txt)
-if [ -f /narf-initrd ]; then
-    /bin/kexec -d -l /narf-bzimage --initrd=/narf-initrd --append="\$append"
+load_image() {
+    if [ -f /narf-initrd ]; then
+        /bin/kexec "\$@" -d -l /narf-bzimage --initrd=/narf-initrd --append="\$append"
+    else
+        /bin/kexec "\$@" -d -l /narf-bzimage --append="\$append"
+    fi
+}
+# Userspace loader first (the documented demo path). If it
+# cannot place the image, retry through kexec_file_load:
+# the kernel bzImage64 loader does its own placement, so
+# the pair of outcomes separates a kexec-tools range-
+# parsing failure from a header/placement failure, and
+# either success still exercises the same entry shim.
+# The marker names which path loaded; LOAD-FAIL only when
+# both fail. (Unsigned image: file_load under lockdown/
+# Secure Boot would refuse by signature, a distinct
+# failure the -d output names; the QEMU guest has neither.)
+if load_image; then
+    echo $MARKER_LOAD_OK_USERSPACE
+elif load_image -s; then
+    echo $MARKER_LOAD_OK_FILE
 else
-    /bin/kexec -d -l /narf-bzimage --append="\$append"
-fi
-if [ \$? -ne 0 ]; then
     echo $MARKER_LOAD_FAIL
     poweroff -f
 fi
-echo $MARKER_LOAD_OK
 sync
 echo $MARKER_EXEC
 /bin/kexec -e
@@ -302,6 +330,12 @@ self_test() {
     printf '%s\nkexec: error\n%s\n' "$MARKER_READY" "$MARKER_LOAD_FAIL" >"$tmp/loadfail.log"
     expect_classify load-fail 11 "$tmp/loadfail.log"
 
+    # File-load fallback success carries the LOAD-OK prefix
+    # and classifies as a pass like the userspace path.
+    printf '%s\n%s\n%s\n[0.0] NARF Stage 1 — %s.\n' \
+        "$MARKER_READY" "$MARKER_LOAD_OK_FILE" "$MARKER_EXEC" "$DEFAULT_EXPECT" >"$tmp/passfile.log"
+    expect_classify pass-via-file-load 0 "$tmp/passfile.log"
+
     printf '%s\n%s\n%s\n%s\n' "$MARKER_READY" "$MARKER_LOAD_OK" \
         "$MARKER_EXEC" "$MARKER_EXEC_FAIL" >"$tmp/execfail.log"
     expect_classify exec-fail 12 "$tmp/execfail.log"
@@ -358,7 +392,8 @@ self_test() {
             fi
         done
         if grep -q "$MARKER_EXEC" "$tmp/stage/init" &&
-            grep -q 'kexec -d -l /narf-bzimage' "$tmp/stage/init"; then
+            grep -q 'load_image -s' "$tmp/stage/init" &&
+            grep -q '/sys/firmware/memmap' "$tmp/stage/init"; then
             echo "self-test ok: guest /init carries load+exec markers"
         else
             echo "self-test FAIL: guest /init missing markers" >&2
