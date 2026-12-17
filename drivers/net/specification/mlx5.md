@@ -14,6 +14,11 @@
 > functions it follows are listed in §10.8; no C was copied. The
 > crate is GPL-2.0-or-later and the Linux credits are in
 > `LICENSES.md`.
+>
+> The built-in kTLS offload (`src/mlx5/ktls.rs`, §11) is likewise not
+> clean-room: it follows Linux `en_accel/ktls*.c`, `lib/crypto.c` and the
+> `mlx5_ifc.h` layouts (GPL-2.0 OR Linux-OpenIB; the file takes the
+> GPL-2.0 option and carries the upstream notices).
 
 ## 1. Purpose & scope
 
@@ -735,3 +740,81 @@ real `.ko`, checks its six match rows and probe rejection, and unloads
 it. QEMU emulates no ConnectX device, so none of this has run on
 silicon: firmware acceptance of the command sequence, BlueFlame
 doorbells, PTYS speeds and steering need hardware qualification.
+
+## 11. kTLS offload (built-in, model-tested)
+
+`src/mlx5/ktls.rs` implements NIC TLS offload for
+`narf_net::ktls::device` the way Linux `mlx5e` does it on ConnectX-6 Dx
+and later. It is **model-tested only**: the built-in datapath does not
+post its WQEs yet, and QEMU has no ConnectX.
+
+### 11.1 Capabilities and netdev
+
+`KtlsCaps::decode` reads `cmd_hca_cap.tls_tx` / `tls_rx` (bits 0x481 /
+0x482), `log_max_dek` (0x5b3, 5 bits), `general_obj_types` (0x400) and
+`tls_cap` (`MLX5_CAP_TLS` = 0x11: TLS 1.2 / 1.3 × AES-GCM-128 / 256).
+`is_ktls_device` is `mlx5e_is_ktls_device` (TX or RX, a DEK space, a TLS
+1.2 GCM cipher); `type_check` admits TLS 1.2 with a supported key size.
+`build_netdev` installs the ops and sets `tls-hw-tx-offload` (on) and
+`tls-hw-rx-offload` (offered, off) like `mlx5e_ktls_build_netdev`. The
+flow-steering tables Linux creates when RX is enabled
+(`mlx5e_accel_fs_tcp_create`) are not ported.
+
+### 11.2 Objects
+
+Each offloaded direction gets one DEK: `CREATE_GENERAL_OBJECT` of type
+`ENCRYPTION_KEY` (0xc), purpose TLS, the key in `key[1]` (128-bit) or
+`key` (256-bit), the device PD (`mlx5_crypto_create_dek_key`; the bulk
+DEK pool is not ported). The command buffer is scrubbed when dropped;
+the key is never logged. TX adds a TIS with `tls_en` (Linux takes it from
+a pre-created pool; NARF creates it per connection), RX a TIR with
+`tls_en`, indirect dispatch over the channel RQT, `INVERTED_XOR8` and
+self-loopback blocked. `tls_dev_del` destroys them; a command status
+maps to an errno as `cmd_status_to_err`.
+
+### 11.3 TX
+
+The first segment posts the static parameters (UMR WQE, opmod
+`TLS_TIS_STATIC_PARAMS`: record number, salt, DEK index), the progress
+parameters (`SET_PSV`, tracker START) and a fence NOP, then every TLS
+segment's send WQE names the TIS. A segment not at the expected
+sequence (`tx_tls_ooo`) asks the core for its record
+(`TlsDevCtx::tx_sync_info`): from before offload → sent as is
+(`tx_tls_skip_no_sync_data`); acknowledged or unknown → dropped
+(`tx_tls_drop_no_sync_data`); otherwise the static parameters are
+reposted unless the record number is unchanged, the progress parameters
+and a fence follow, and the record's earlier bytes are replayed in DUMP
+WQEs of at most `hw_mtu` bytes (`tx_tls_dump_packets` / `_bytes`).
+
+### 11.4 RX
+
+Add posts the TIR's static parameters (`resync_tcp_sn` 0) and progress
+parameters at the first offloaded sequence on the async ICOSQ and sets
+the context's resync type to `TLS_OFFLOAD_SYNC_TYPE_DRIVER_REQ_ASYNC`.
+`handle_rx_cqe` is `mlx5e_ktls_handle_rx_skb`: DECRYPTED marks the bytes
+(`skb->decrypted`), RESYNC starts an async resync request for the
+segment and reads the TIR's progress parameters with `GET_PSV`; a
+tracker TRACKING with auth NO_OFFLOAD ends the request at
+`hw_resync_tcp_sn`, anything else cancels it (`rx_tls_resync_req_skip`).
+When the core confirms the record (`tls_dev_resync`), the static
+parameters are reposted with its sequence and record number
+(`rx_tls_resync_res_ok`). ERROR counts `rx_tls_err`. The model completes
+a WQE at post, so the GET_PSV result is processed right after it; a live
+ICOSQ would call `get_psv_completion` from its completion handler.
+
+### 11.5 Validation
+
+`src/mlx5/ktls_model.rs` models the firmware and datapath: it parses
+the commands and WQEs from their `mlx5_ifc.h` layouts and refuses
+malformed ones, keeps DEKs, TISes and TIRs, encrypts TLS sends through
+a per-TIS record tracker (DUMPs advance it silently), and decrypts RX
+in sequence, searches for a header after a gap, tracks it until the
+static parameters confirm it and resumes at the next record boundary.
+`src/mlx5/ktls_tests.rs` (group `drivers/net/mlx5/ktls`) pins the
+encoders to Linux offsets, adds and deletes contexts (refused DEK / TIS
+/ TIR leave nothing behind; device down, close and unregister delete),
+checks TX wire bytes against the software record layer in order and for
+retransmissions with both GCM key sizes, and runs RX through a lost
+segment to a confirmed resync. Every test ends with no DEK, TIS or TIR
+left in the model. None of it has run on silicon.
+
