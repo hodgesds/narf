@@ -1,8 +1,8 @@
 # All drivers built in — today's build, bit-for-bit.
 # Every key the file expresses is "y"; groups with no selection
-# surface yet (gpu, usb, ...) are always in, so the effective
+# surface yet (gpu, ...) are always in, so the effective
 # selection is exactly a plain `cargo narf build`.
-# Net + storage + wireless + bluetooth tables (design §5.2).
+# Net + storage + wireless + bluetooth + usb tables (design §5.2).
 
 [drivers.net]
 aqc1xx = "y"
@@ -52,3 +52,16 @@ rtw = "y"
 [drivers.bluetooth]
 btintel_pcie = "y"
 btusb = "y"
+
+[drivers.usb]
+ax88179 = "y"
+cdc_acm = "y"
+cdc_ecm = "y"
+cdc_ncm = "y"
+ch341 = "y"
+cp210x = "y"
+ftdi = "y"
+pl2303 = "y"
+r8152 = "y"
+rndis = "y"
+storage = "y"
