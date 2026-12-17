@@ -1235,6 +1235,72 @@ fn smoke_rcu_idle_exit_and_interrupt_entry_nest() -> TestResult {
 }
 kernel_test_in!("rcu", smoke_rcu_idle_exit_and_interrupt_entry_nest);
 
+/// `report_quiescent_from_tick` is Linux's `rcu_qs()` from the scheduler tick
+/// (`rcu_sched_clock_irq(user)`): it records this CPU's quiescent state, the
+/// epoch and the stall detector's stamp, and nothing else. It runs in
+/// interrupt context, so an object it finds retired on this CPU stays queued
+/// for the next ordinary report. A live read guard refuses it, and an idle
+/// CPU stays idle: rejoining the census takes `exit_idle`'s handshake.
+fn smoke_rcu_tick_report_records_only() -> TestResult {
+    let cpu = narf_lib::percpu::current_cpu();
+    let word = || crate::__test_last_quiescent(cpu);
+    // Report, then retire an object so the next epoch opens without this CPU.
+    let fall_behind = || {
+        crate::report_quiescent();
+        let reported = word();
+        {
+            let guard = crate::pin();
+            crate::defer_drop(crate::Owned::new(0u64), &guard);
+        }
+        crate::advance_epoch_if_pending();
+        reported
+    };
+    let result = narf_lib::sync::without_interrupts(|| {
+        let reported = fall_behind();
+        {
+            let _guard = crate::pin();
+            crate::report_quiescent_from_tick();
+        }
+        if word() != reported {
+            return Err("a tick report advanced a CPU holding a read guard");
+        }
+        // A clock reading strictly later than the last report's stamp.
+        let mark = narf_time::monotonic_ns();
+        while narf_time::monotonic_ns() <= mark {
+            core::hint::spin_loop();
+        }
+        let after_mark = narf_time::monotonic_ns();
+        let waiting = crate::qsbr::deferred_len_this_cpu();
+        crate::report_quiescent_from_tick();
+        let recorded = word();
+        if recorded == u64::MAX || recorded <= reported {
+            return Err("a tick report did not adopt the open epoch");
+        }
+        if crate::stalled_cpu_mask(after_mark, 1).contains(cpu) {
+            return Err("a tick report did not stamp the stall detector's clock");
+        }
+        if crate::qsbr::deferred_len_this_cpu() < waiting {
+            return Err("a tick report reclaimed retired objects in interrupt context");
+        }
+        crate::report_idle();
+        crate::report_quiescent_from_tick();
+        if word() != u64::MAX {
+            return Err("a tick report pulled an idle CPU back into the census");
+        }
+        if crate::stalled_cpu_mask(u64::MAX, 1).contains(cpu) {
+            return Err("a tick report stamped an idle CPU");
+        }
+        let _ = crate::exit_idle();
+        Ok(())
+    });
+    crate::report_quiescent();
+    match result {
+        Ok(()) => TestResult::Pass,
+        Err(why) => TestResult::Fail(why),
+    }
+}
+kernel_test_in!("rcu", smoke_rcu_tick_report_records_only);
+
 /// The grace-period mode (`/sys/kernel/rcu_expedited`, `rcu_normal`)
 /// selects the path a wait takes. An expedited wait marks and interrupts
 /// every CPU still behind its epoch (`synchronize_rcu_expedited` →

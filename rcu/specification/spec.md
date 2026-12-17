@@ -120,6 +120,10 @@ Global default per call site is chosen by the consumer; NARF picks:
 - Every kernel task is a Future. The executor calls
   `rcu::report_quiescent()` at every poll boundary — O(1), typically
   one per-CPU atomic store.
+- A scheduler tick that interrupted user mode is also a quiescent state
+  (Linux `rcu_sched_clock_irq(user)` → `rcu_qs()`). The tick hook records
+  it with `rcu::report_quiescent_from_tick()` (§3.7), so a CPU-bound user
+  thread that is never preempted does not hold grace periods open.
 - `pin()` bumps a per-CPU "reader-in-flight" counter; dropping the
   guard bumps it down. **Read path is nearly free.**
 - `sync()` samples the global epoch, then awaits until every CPU has
@@ -155,7 +159,10 @@ Global default per call site is chosen by the consumer; NARF picks:
   re-kicking each `EXPEDITE_REKICK_NS` (1 ms) while any lags. The
   target's handler calls `take_expedite_request()` and, when it returns
   true, `resched_current()`, so quiescence is reported at that CPU's next
-  poll boundary. Quiescence is never reported from interrupt context.
+  poll boundary. The handler itself reports nothing; a CPU it interrupted
+  in user mode reports at its next tick there (§3.7), within one tick
+  period. LINUX-GAP: `rcu_exp_handler` reports at once for a CPU found in
+  user mode.
 - **Grace-period mode** (`rcu::gp_mode`, Linux `rcu_expedited` /
   `rcu_normal`): `sync()`/`sync_until`/`SyncFuture` take the expedited
   path while `rcu_expedited != 0`; `rcu_normal != 0` forces every wait,
@@ -288,6 +295,42 @@ sleep-pump step during a driver busy-wait) is not a quiescent point:
 the interrupted frame may hold driver gates, locks or raw RCU
 pointers.
 
+**Scheduler tick from user mode (Linux `rcu_sched_clock_irq(user)` →
+`rcu_flavor_sched_clock_irq` → `rcu_qs()`).** A CPU running user code
+passes no poll boundary until its thread blocks or is preempted, and a
+thread alone on its CPU is never preempted. The scheduler's tick hook
+reports for it:
+
+```rust
+// Tick hook, interrupt context: only for a tick that interrupted user
+// mode, after the interrupt section (IrqEntry) has ended.
+pub fn report_quiescent_from_tick();
+```
+
+- It records the epoch and the stall detector's timestamp, nothing else:
+  no destructor runs and nothing is handed off. The CPU's expired entries
+  wait for its next `report_quiescent` or `report_idle`. LINUX-GAP:
+  Linux's tick also raises `RCU_SOFTIRQ` when callbacks are ready
+  (`rcu_pending()` → `invoke_rcu_core()`); here a CPU that stays in user
+  mode keeps its own expired entries until its thread blocks or is
+  preempted.
+- It does nothing while a read guard is live on the CPU, or while the CPU
+  is idle: rejoining the census takes `exit_idle` or `IrqEntry`. The
+  scheduler does not call it while a nested round runs on the CPU. No user
+  code runs inside a nested round (the round skips user tasks, and a
+  direct handoff never passes from a kernel task to a user task), so that
+  gate keeps the tick's report in step with the round's own boundaries
+  rather than excluding a case that occurs today.
+- A tick that interrupted kernel code reports nothing. NARF kernel code
+  may hold raw RCU references outside any guard, so Linux's
+  `preempt_count() == HARDIRQ_OFFSET` case has no equivalent.
+- The same split holds for preemption (`scheduler/` §4). A preemption
+  that switches out a kernel continuation is not a quiescent point, and
+  the executor does not report at that poll return. A preemption from
+  user mode is one, as Linux's context switch is
+  (`rcu_note_context_switch`), and the executor reports and drains as for
+  a yield.
+
 A second, read-only hook exists for the scheduler:
 
 ```rust
@@ -395,6 +438,11 @@ the `Drop` impl sees the correct PKS/MTE rights.
   `report_quiescent` / `report_idle`: those only detach and hand off.
   A quiescent report can therefore never re-enter a driver gate or
   lock held by the frame that reported it.
+- `report_quiescent_from_tick` never runs a destructor or hands one off,
+  with or without an offload, and never moves a CPU into or out of the
+  idle state. It is refused while a read guard is live. The scheduler
+  calls it only for a tick that interrupted user mode, outside a nested
+  executor round.
 - A sleepable reader whose cap is revoked has its guard forcibly
   drained at its next `await` boundary (cooperative — the task sees
   a cancellation signal, its Drop runs, reservation releases).
@@ -442,7 +490,8 @@ Largely arch-neutral. Two points of contact:
 called from interrupt handlers. Handlers produce short
 messages (atomic writes, ring-pushes) and a Future processes
 them. This keeps the QSBR model simple — every read is
-in-Future, every quiescent state is a poll boundary.
+in-Future, every quiescent state is a poll boundary (the
+user-mode tick report is the one exception, §8.8).
 
 The `narf-rcu` crate enforces via `#[narf_rcu::no_irq]` lint
 (checked by CI) on functions that take RCU read-guards.
@@ -531,6 +580,11 @@ period's correctness rests on: interrupt and NMI entry rejoin the census
 (`IrqEntry`, §3.7), as Linux lets handlers be RCU readers. The prohibition
 is enforced defensively rather than relied on. Whether to lift it — the
 stall detector and crash dump already run from NMI — is open.
+
+The scheduler tick reports a quiescent state for a CPU it found in user
+mode (`report_quiescent_from_tick`, §3.7). That is the one RCU call made
+from interrupt context. It reads no protected data, runs no destructor,
+and runs after the interrupt section has ended.
 
 ## 9. ABI versioning
 
