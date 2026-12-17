@@ -17,8 +17,9 @@
 //! [`super::multicast`] to the `XFRMNLGRP_*` groups. Every request needs
 //! `CAP_NET_ADMIN` (`-EPERM` otherwise), `GET`s included. Built as with
 //! `CONFIG_XFRM_SUB_POLICY` (`XFRMA_POLICY_TYPE` takes main and sub
-//! policies and is reported on every policy message) and without
-//! `CONFIG_XFRM_MIGRATE`: `XFRM_MSG_MIGRATE` is `-ENOPROTOOPT`.
+//! policies and is reported on every policy message) and
+//! `CONFIG_XFRM_MIGRATE` (`XFRM_MSG_MIGRATE`, `XFRM_MSG_MIGRATE_STATE`;
+//! see [`super::migrate`]).
 
 use alloc::string::String;
 use alloc::sync::Arc;
@@ -131,8 +132,8 @@ fn attr_min(ty: u16) -> usize {
         XFRMA_REPLAY_VAL => REPLAY_STATE_LEN,
         XFRMA_SRCADDR | XFRMA_COADDR => 16,
         XFRMA_POLICY_TYPE => USERPOLICY_TYPE_LEN,
-        XFRMA_MIGRATE => 76,
-        XFRMA_KMADDRESS => 36,
+        XFRMA_MIGRATE => USER_MIGRATE_LEN,
+        XFRMA_KMADDRESS => USER_KMADDRESS_LEN,
         XFRMA_MARK => MARK_LEN,
         XFRMA_REPLAY_ESN_VAL => REPLAY_STATE_ESN_LEN,
         XFRMA_PROTO => 1,
@@ -222,7 +223,7 @@ fn msg_min(ty: u16) -> Option<usize> {
         XFRM_MSG_MAPPING => USER_MAPPING_LEN,
         XFRM_MSG_SETDEFAULT | XFRM_MSG_GETDEFAULT => USERPOLICY_DEFAULT_LEN,
         XFRM_MSG_NEWSADINFO => 0,
-        XFRM_MSG_MIGRATE_STATE => 0,
+        XFRM_MSG_MIGRATE_STATE => USER_MIGRATE_STATE_LEN,
         _ => return None,
     })
 }
@@ -320,6 +321,23 @@ fn rcv_msg(
     {
         return Err(EINVAL);
     }
+    if ty == XFRM_MSG_MIGRATE_STATE
+        && (1..=XFRMA_MAX).any(|t| {
+            attrs.has(t)
+                && !matches!(
+                    t,
+                    XFRMA_MARK
+                        | XFRMA_ENCAP
+                        | XFRMA_OFFLOAD_DEV
+                        | XFRMA_SET_MARK
+                        | XFRMA_SET_MARK_MASK
+                        | XFRMA_MTIMER_THRESH
+                        | XFRMA_NAT_KEEPALIVE_INTERVAL
+                )
+        })
+    {
+        return Err(EINVAL);
+    }
     let r = Req {
         n,
         ty,
@@ -361,7 +379,8 @@ fn rcv_msg(
             out.push(Msg::new(XFRM_MSG_GETDEFAULT, 0, r.seq, r.portid, &p).finish());
             Ok(())
         }
-        XFRM_MSG_MIGRATE | XFRM_MSG_MIGRATE_STATE => Err(ENOPROTOOPT),
+        XFRM_MSG_MIGRATE => do_migrate(&r),
+        XFRM_MSG_MIGRATE_STATE => do_migrate_state(&r),
         _ => Err(EINVAL),
     };
     res.map(|()| true)
@@ -1440,6 +1459,156 @@ fn add_acquire(r: &Req) -> Result<(), i32> {
         );
         send_acquire(r.n.net_ns_id, &x, &t, &pol);
     }
+    Ok(())
+}
+
+// ── migration ──────────────────────────────────────────────────────────
+
+/// Whether `XFRMA_OFFLOAD_DEV` asks for packet offload.
+fn packet_offload(a: &Attrs) -> bool {
+    a.get(XFRMA_OFFLOAD_DEV)
+        .is_some_and(|o| o[4] & XFRM_OFFLOAD_PACKET != 0)
+}
+
+/// `xfrm_do_migrate` + `copy_from_user_migrate`.
+fn do_migrate(r: &Req) -> Result<(), i32> {
+    let pi = UserpolicyId::parse(r.body);
+    let rt = r.attrs.get(XFRMA_MIGRATE).ok_or(EINVAL)?;
+    let k = r.attrs.get(XFRMA_KMADDRESS).map(UserKmaddress::parse);
+    let ptype = policy_type(&r.attrs)?;
+    let num = rt.len() / USER_MIGRATE_LEN;
+    if num == 0 || num > XFRM_MAX_DEPTH {
+        return Err(EINVAL);
+    }
+    let m: Vec<UserMigrate> = rt
+        .chunks_exact(USER_MIGRATE_LEN)
+        .map(UserMigrate::parse)
+        .collect();
+    super::migrate::migrate(
+        &r.n,
+        &pi.sel,
+        pi.dir,
+        ptype,
+        &m,
+        k.as_ref(),
+        r.attrs.get(XFRMA_ENCAP).map(EncapTmpl::parse),
+        r.attrs.u32(XFRMA_IF_ID).unwrap_or(0),
+        packet_offload(&r.attrs),
+    )
+}
+
+/// `xfrm_send_migrate` (`build_migrate`) to `XFRMNLGRP_MIGRATE`: the
+/// request's selector and direction, the key managers' addresses, the
+/// encapsulation, the policy type and one `XFRMA_MIGRATE` per entry.
+pub(crate) fn send_migrate(
+    net_ns_id: u64,
+    sel: &Selector,
+    dir: u8,
+    ptype: u8,
+    m: &[UserMigrate],
+    k: Option<&UserKmaddress>,
+    encap: Option<&EncapTmpl>,
+) {
+    let mut b = alloc::vec![0u8; USERPOLICY_ID_LEN];
+    UserpolicyId {
+        sel: *sel,
+        index: 0,
+        dir,
+    }
+    .write(&mut b);
+    let mut msg = Msg::new(XFRM_MSG_MIGRATE, 0, 0, 0, &b);
+    if let Some(k) = k {
+        let mut b = [0u8; USER_KMADDRESS_LEN];
+        k.write(&mut b);
+        msg.attr(XFRMA_KMADDRESS, &b);
+    }
+    if let Some(e) = encap {
+        let mut b = [0u8; ENCAP_TMPL_LEN];
+        e.write(&mut b);
+        msg.attr(XFRMA_ENCAP, &b);
+    }
+    put_policy_type(&mut msg, ptype);
+    for mp in m {
+        let mut b = [0u8; USER_MIGRATE_LEN];
+        mp.write(&mut b);
+        msg.attr(XFRMA_MIGRATE, &b);
+    }
+    super::multicast(net_ns_id, XFRMNLGRP_MIGRATE, &msg.finish());
+}
+
+/// `xfrm_do_migrate_state`.
+fn do_migrate_state(r: &Req) -> Result<(), i32> {
+    let um = UserMigrateState::parse(r.body);
+    if um.id.spi == 0
+        || um.reserved != 0
+        || um.flags & !XFRM_MIGRATE_STATE_KNOWN_FLAGS != 0
+        || !matches!(um.new_family, AF_INET | AF_INET6)
+    {
+        return Err(EINVAL);
+    }
+    if um.flags & XFRM_MIGRATE_STATE_UPDATE_H2H_SEL == 0 {
+        // `verify_selector_prefixlen`.
+        let s = &um.new_sel;
+        match s.family {
+            0 => {}
+            AF_INET if s.prefixlen_d <= 32 && s.prefixlen_s <= 32 => {}
+            AF_INET6 if s.prefixlen_d <= 128 && s.prefixlen_s <= 128 => {}
+            _ => return Err(EINVAL),
+        }
+    }
+    let raw_mark = |d: &[u8]| Mark {
+        v: rd_u32(d, 0),
+        m: rd_u32(d, 4),
+    };
+    let req = super::migrate::StateMove {
+        um,
+        encap: r.attrs.get(XFRMA_ENCAP).map(EncapTmpl::parse),
+        mtimer_thresh: r.attrs.u32(XFRMA_MTIMER_THRESH),
+        nat_keepalive_interval: r.attrs.u32(XFRMA_NAT_KEEPALIVE_INTERVAL),
+        new_mark: r.attrs.get(XFRMA_MARK).map(raw_mark),
+        smark: r.attrs.u32(XFRMA_SET_MARK).map(|v| Mark {
+            v,
+            m: r.attrs.u32(XFRMA_SET_MARK_MASK).unwrap_or(u32::MAX),
+        }),
+        packet_offload: packet_offload(&r.attrs),
+    };
+    let moved = super::migrate::migrate_state(&r.n, &req)?;
+    // `xfrm_send_migrate_state` (`build_migrate_state`).
+    let xc = &moved.xc;
+    let mut hdr = um;
+    let (sel, smark) = {
+        let d = xc.dynm.lock();
+        (d.sel, d.smark)
+    };
+    hdr.new_sel = sel;
+    let mut b = [0u8; USER_MIGRATE_STATE_LEN];
+    hdr.write(&mut b);
+    let mut m = Msg::new(XFRM_MSG_MIGRATE_STATE, 0, r.seq, r.req_pid, &b);
+    if let Some(e) = moved.encap {
+        let mut b = [0u8; ENCAP_TMPL_LEN];
+        e.write(&mut b);
+        m.attr(XFRMA_ENCAP, &b);
+    }
+    if let Some(o) = r.attrs.get(XFRMA_OFFLOAD_DEV) {
+        m.attr(XFRMA_OFFLOAD_DEV, &o[..USER_OFFLOAD_LEN]);
+    }
+    if let Some(d) = r.attrs.get(XFRMA_MARK) {
+        m.attr(XFRMA_MARK, &d[..MARK_LEN]);
+    }
+    if smark.v | smark.m != 0 {
+        m.u32(XFRMA_SET_MARK, smark.v);
+        m.u32(XFRMA_SET_MARK_MASK, smark.m);
+    }
+    if xc.mapping_maxage != 0 {
+        m.u32(XFRMA_MTIMER_THRESH, xc.mapping_maxage);
+    }
+    if xc.nat_keepalive_interval != 0 {
+        m.u32(XFRMA_NAT_KEEPALIVE_INTERVAL, xc.nat_keepalive_interval);
+    }
+    if xc.dir() != 0 {
+        m.attr(XFRMA_SA_DIR, &[xc.dir()]);
+    }
+    super::multicast(r.n.net_ns_id, XFRMNLGRP_MIGRATE, &m.finish());
     Ok(())
 }
 

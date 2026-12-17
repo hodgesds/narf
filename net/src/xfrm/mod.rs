@@ -20,6 +20,8 @@
 //! - [`policy`]: the SPD — in / out / fwd policies by priority, selectors,
 //!   templates, socket policies, the per-namespace default actions, and
 //!   sub policies checked ahead of the main ones.
+//! - [`migrate`]: `XFRM_MSG_MIGRATE` / `XFRM_MSG_MIGRATE_STATE`, moving
+//!   SAs and templates to new endpoints (MOBIKE).
 //! - [`netlink`]: `NETLINK_XFRM` (`ip xfrm`, strongSwan, libreswan).
 //! - [`esp`] / [`ah`]: RFC 4303 / RFC 4302 for IPv4 and IPv6 over the
 //!   crypto API ([`algo`]).
@@ -38,6 +40,7 @@ pub mod ah;
 pub mod algo;
 pub mod esp;
 pub mod input;
+pub mod migrate;
 pub mod netlink;
 pub mod output;
 pub mod policy;
@@ -49,6 +52,8 @@ pub mod uapi;
 
 #[cfg(any(test, feature = "kernel-test"))]
 mod ah6_tests;
+#[cfg(any(test, feature = "kernel-test"))]
+mod migrate_tests;
 #[cfg(any(test, feature = "kernel-test"))]
 mod subpolicy_tests;
 #[cfg(any(test, feature = "kernel-test"))]

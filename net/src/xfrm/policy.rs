@@ -258,6 +258,35 @@ impl XfrmPolicy {
             && selector_match(&self.sel, fl, family)
     }
 
+    /// This policy with `tmpls` in place of its templates, keeping its
+    /// index, position and lifetimes: `xfrm_policy_migrate` rewrites the
+    /// templates in place, NARF swaps in this copy (see
+    /// [`NetXfrm::policy_replace`]).
+    pub(crate) fn with_tmpls(&self, tmpls: Vec<XfrmTmpl>) -> Arc<Self> {
+        let d = self.dynm.lock();
+        Arc::new(Self {
+            index: AtomicU32::new(self.index()),
+            dir: self.dir,
+            sel: self.sel,
+            family: self.family,
+            priority: self.priority,
+            action: self.action,
+            flags: self.flags,
+            share: self.share,
+            ptype: self.ptype,
+            mark: self.mark,
+            if_id: self.if_id,
+            lft: self.lft,
+            tmpls,
+            pos: AtomicU64::new(self.pos()),
+            dead: AtomicBool::new(false),
+            dynm: IrqSafeSpinLock::new(PolDyn {
+                curlft: d.curlft,
+                soft_warned: d.soft_warned,
+            }),
+        })
+    }
+
     /// Record a use (`curlft.use_time`).
     pub fn touch(&self) {
         let now = super::now_secs();
@@ -462,6 +491,25 @@ impl NetXfrm {
             self.policy_unlink(dir, &found);
         }
         Ok(found)
+    }
+
+    /// Put `new` where `old` is in the SPD and retire `old`; `-ENOENT`
+    /// when `old` is no longer there.
+    pub(crate) fn policy_replace(
+        &self,
+        dir: u8,
+        old: &Arc<XfrmPolicy>,
+        new: &Arc<XfrmPolicy>,
+    ) -> Result<(), i32> {
+        let mut spd = self.spd.lock();
+        let slot = spd.pols[usize::from(dir)]
+            .iter_mut()
+            .find(|p| Arc::ptr_eq(p, old))
+            .ok_or(ENOENT)?;
+        *slot = new.clone();
+        drop(spd);
+        old.kill();
+        Ok(())
     }
 
     /// `xfrm_policy_bysel_ctx`.

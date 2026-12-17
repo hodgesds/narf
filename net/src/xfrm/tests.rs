@@ -474,8 +474,8 @@ fn smoke_xfrm_netlink_policy_round_trip() -> TestResult {
         );
         check!(super::net(ns).policies().is_empty(), "flushed");
         check!(
-            errno(&req(ns, &msg(XFRM_MSG_MIGRATE, NLM_F_ACK, &id, &[]))) == ENOPROTOOPT,
-            "MIGRATE is -ENOPROTOOPT"
+            errno(&req(ns, &msg(XFRM_MSG_MIGRATE, NLM_F_ACK, &id, &[]))) == EINVAL,
+            "MIGRATE without XFRMA_MIGRATE is -EINVAL"
         );
         Ok(())
     })

@@ -2217,16 +2217,15 @@ encapsulations).
   `XFRMA_PROTO`/`XFRMA_ADDRESS_FILTER`), ALLOCSPI, FLUSHSA,
   NEWPOLICY/UPDPOLICY/DELPOLICY/GETPOLICY (+dump), FLUSHPOLICY,
   POLEXPIRE, EXPIRE (user), NEWAE/GETAE, GETSADINFO, GETSPDINFO/
-  NEWSPDINFO, SETDEFAULT/GETDEFAULT, with Linux's minimum sizes,
-  attribute policy and acks. Every message needs `CAP_NET_ADMIN`
-  (`-EPERM`). Kernel events (ACQUIRE, EXPIRE, POLEXPIRE, NEWSA/DELSA,
-  policy changes, NEWAE, MAPPING) go through the sink set by
-  `install_event_sink`. As on a kernel without `CONFIG_XFRM_MIGRATE`,
-  MIGRATE is `-ENOPROTOOPT`.
+  NEWSPDINFO, SETDEFAULT/GETDEFAULT, MIGRATE, MIGRATE_STATE, with
+  Linux's minimum sizes, attribute policy and acks. Every message needs
+  `CAP_NET_ADMIN` (`-EPERM`). Kernel events (ACQUIRE, EXPIRE, POLEXPIRE,
+  NEWSA/DELSA, policy changes, NEWAE, MAPPING, MIGRATE, MIGRATE_STATE)
+  go through the sink set by `install_event_sink`.
 - **Sub policies** (`CONFIG_XFRM_SUB_POLICY`). `XFRMA_POLICY_TYPE`
   (`struct xfrm_userpolicy_type`) takes `XFRM_POLICY_TYPE_MAIN` and
   `_SUB` (others `-EINVAL`) on NEWPOLICY/UPDPOLICY, GETPOLICY/DELPOLICY,
-  POLEXPIRE, FLUSHPOLICY and ACQUIRE, and every policy message
+  POLEXPIRE, FLUSHPOLICY, ACQUIRE and MIGRATE, and every policy message
   and the FLUSHPOLICY event carry it (after the templates).
   `policy_lookup` tries sub policies first (`policy_lookup_bytype` takes
   one type). Output with a sub policy adds the main OUT policy for the
@@ -2236,6 +2235,20 @@ encapsulations).
   / `XfrmOutPolError`, as for a single policy), and for IPv6 the SAs /
   templates are sorted into Linux's processing order
   (`__xfrm6_state_sort_cmp` / `__xfrm6_tmpl_sort_cmp`).
+- **Migration** (`migrate.rs`, `CONFIG_XFRM_MIGRATE`). MIGRATE
+  (`struct xfrm_userpolicy_id` + one to six `XFRMA_MIGRATE`
+  `struct xfrm_user_migrate`, optional `XFRMA_KMADDRESS`,
+  `XFRMA_POLICY_TYPE`, `XFRMA_ENCAP`, `XFRMA_IF_ID`) finds the policy
+  (`-ENOENT`), copies each named SA onto its new addresses with keys,
+  replay state and lifetimes, rewrites the matching tunnel/BEET
+  templates (none matched: `-ENODATA`, nothing changed), deletes the old
+  SAs and multicasts XFRM_MSG_MIGRATE (selector, direction,
+  KMADDRESS, ENCAP, POLICY_TYPE, the entries) to `XFRMNLGRP_MIGRATE`.
+  MIGRATE_STATE (`struct xfrm_user_migrate_state`) moves one SA by its
+  triple with a new reqid, selector (or the `UPDATE_H2H_SEL` host
+  selector), mark, output mark and encapsulation, and reports it the
+  same way. The updated policy is a copy that keeps its index,
+  position and lifetimes.
 - **Packets.** ESP (`esp.rs`) and AH (`ah.rs`, mutable fields zeroed)
   in transport, tunnel and BEET modes for IPv4 and IPv6. AH over IPv6
   covers the extension headers in front of it as Linux `ah6.c` does:
@@ -2271,9 +2284,10 @@ encapsulations).
 - **Not yet:** PF_KEY v2 (`AF_KEY`), xfrm interfaces (`IFLA_INFO_KIND`
   "xfrm"; `if_id` matching itself works), IPComp (SAs are accepted, no
   compression), hardware offload (`XFRMA_OFFLOAD_DEV`), bundle caching,
-  TCP MSS reduction for transforms, the `replay_maxage` timer event
-  (`XFRM_AE_CE`; the `replay_maxdiff` event `XFRM_AE_CR` is sent), and
-  MIGRATE. xfrm interfaces need L3 (`ARPHRD_NONE`, no-ARP) devices,
+  TCP MSS reduction for transforms, and the `replay_maxage` timer event
+  (`XFRM_AE_CE`; the `replay_maxdiff` event `XFRM_AE_CR` is sent).
+  MIGRATE cannot move an SA onto packet offload (`XFRMA_OFFLOAD_DEV`
+  with `XFRM_OFFLOAD_PACKET` fails the copy). xfrm interfaces need L3 (`ARPHRD_NONE`, no-ARP) devices,
   which the interface layer does not have yet. NARF has no IPv6
   forwarding path, so there is no IPv6 FWD policy check.
 
