@@ -18,7 +18,8 @@
 //!   * `usage_bytes`, `footprint_bytes`, `peak_usage_bytes`,
 //!     `live_objects`, `pages`, `empty_pages`, `allocs`, `frees`,
 //!     `cross_domain_frees`, `deferred_queued`, `deferred_drained`,
-//!     `deferred_overflow`, `deferred_pending`, `quota_rejects`,
+//!     `deferred_overflow`, `deferred_leaked_bytes`,
+//!     `deferred_pending`, `quota_rejects`,
 //!     `reclaim_pages`,
 //!     `large_live` (0444) — accounting snapshot.
 //!   * `reclaim` (0200, root write-only) — write `1` to return the
@@ -206,6 +207,11 @@ pub(super) fn populate(mm: &Arc<Kobject>) {
         );
         kobject_add_attr(
             &sub,
+            "deferred_leaked_bytes",
+            stat(domain, |s| format!("{}\n", s.deferred_leaked_bytes)),
+        );
+        kobject_add_attr(
+            &sub,
             "deferred_pending",
             stat(domain, |s| format!("{}\n", s.deferred_pending)),
         );
@@ -256,6 +262,7 @@ fn smoke_sysfs_domain_slab_attrs() -> narf_kernel_test::TestResult {
         "deferred_queued",
         "deferred_drained",
         "deferred_overflow",
+        "deferred_leaked_bytes",
         "deferred_pending",
     ] {
         if !sub.attr_show(name).unwrap_or_default().ends_with('\n') {
