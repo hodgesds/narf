@@ -28,7 +28,8 @@
 //! Lifecycle-symbol trick: each test points `narf_module_init` /
 //! `narf_module_exit` at *kernel-resident* Rust functions via
 //! `SHN_ABS` symbols. The loader's `find_lifecycle_symbols` honours
-//! ABS verbatim (see `loader::resolve_local_address`); this lets us
+//! ABS verbatim under the `kernel-test` feature (see
+//! `loader::resolve_lifecycle_address`, #4018 item 2); this lets us
 //! observe init/exit firing through `AtomicBool` flags without
 //! copying machine code into a heap-allocated `.text` placement
 //! (which would also need the heap to be RWX).

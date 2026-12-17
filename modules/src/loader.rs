@@ -880,12 +880,20 @@ fn collect_kallsyms(symbols: &SymbolTable, placements: &[SectionPlacement]) -> V
 /// Locate `narf_module_init` (required) and `narf_module_exit`
 /// (optional) within the module's local symbols.
 ///
-/// Both `SHN_ABS` symbols (absolute address baked into `st_value` —
-/// commonly used by build-time tooling that knows the function's
-/// final VA) and section-relative symbols are honoured. Linux's
-/// `find_module_sections` does the same in `kernel/module/main.c`
-/// (`main.c:2606`); ABS symbols there land at their `st_value`
-/// unchanged.
+/// Production loads require section-relative symbols inside
+/// the module image. An `SHN_ABS` lifecycle symbol is an
+/// absolute address baked into `st_value` — honouring it
+/// verbatim would call an arbitrary kernel address chosen by
+/// the image author, bypassing the KABI link gate entirely
+/// (#4018 item 2; the relocator already rejects ABS for
+/// relocations, #4019). Linux honours ABS here
+/// (`kernel/module/main.c` `find_module_sections`), but real
+/// `.ko`s are section-relative; the only ABS users are the
+/// e2e fixtures pointing init/exit at kernel-resident
+/// functions, so ABS honouring is gated behind the
+/// `kernel-test` feature and refused otherwise. Any ABS
+/// lifecycle symbol refuses the load, even if a later
+/// section-relative symbol would override it — fail closed.
 fn find_lifecycle_symbols(
     symbols: &SymbolTable,
     placements: &[SectionPlacement],
@@ -902,30 +910,81 @@ fn find_lifecycle_symbols(
         }
         let name = symbols.name(&s);
         if name == "narf_module_init" {
-            init = resolve_local_address(&s, placements);
+            init = Some(resolve_lifecycle_address(&s, placements)?);
         } else if name == "narf_module_exit" {
-            exit = resolve_local_address(&s, placements);
+            exit = Some(resolve_lifecycle_address(&s, placements)?);
         }
     }
     let init = init.ok_or(LoadError::MissingInit)?;
     Ok((init, exit))
 }
 
-/// Resolve a defined symbol to a runtime address. Handles ABS
-/// (st_shndx == SHN_ABS) and section-relative symbols. Returns
-/// `None` if the symbol references a section we didn't lay out.
+/// Resolve one lifecycle symbol to a runtime address inside
+/// the module image. ABS is refused outside `kernel-test`
+/// builds; a section-relative `st_value` must land inside
+/// its placement (an unchecked offset is the same arbitrary
+/// address by another route).
+fn resolve_lifecycle_address(
+    sym: &crate::elf::Elf64Symbol,
+    placements: &[SectionPlacement],
+) -> Result<usize, LoadError> {
+    if sym.st_shndx == crate::elf::symbols::SHN_ABS {
+        #[cfg(feature = "kernel-test")]
+        {
+            // E2E fixtures only: ABS points at a kernel-resident
+            // function so init/exit firing is observable.
+            return Ok(sym.st_value as usize);
+        }
+        #[cfg(not(feature = "kernel-test"))]
+        {
+            return Err(LoadError::BadSection(
+                "SHN_ABS lifecycle symbol refused; section-relative required",
+            ));
+        }
+    }
+    resolve_local_address(sym, placements).ok_or(LoadError::BadSection(
+        "lifecycle symbol outside its placed section",
+    ))
+}
+
+/// Resolve a section-relative defined symbol to a runtime
+/// address, bounds-checked against its placement. `None`
+/// for ABS/reserved indices and out-of-section offsets —
+/// callers that publish or call the address must not see an
+/// author-chosen value.
 fn resolve_local_address(
     sym: &crate::elf::Elf64Symbol,
     placements: &[SectionPlacement],
 ) -> Option<usize> {
-    if sym.st_shndx == crate::elf::symbols::SHN_ABS {
-        // Absolute symbol — the value is the runtime address.
-        return Some(sym.st_value as usize);
-    }
     let p = placements
         .iter()
         .find(|p| p.section_idx == sym.st_shndx as usize)?;
-    Some((p.target_addr.wrapping_add(sym.st_value)) as usize)
+    section_relative_addr(p.target_addr, p.size, sym.st_value)
+}
+
+/// `target + offset` iff `offset` lands inside a section of
+/// `size` bytes at `target`. Pure, host-tested.
+fn section_relative_addr(target: u64, size: usize, offset: u64) -> Option<usize> {
+    if offset >= size as u64 {
+        return None;
+    }
+    target.checked_add(offset).map(|a| a as usize)
+}
+
+#[cfg(test)]
+mod lifecycle_tests {
+    use super::section_relative_addr;
+
+    #[test]
+    fn section_relative_addr_bounds() {
+        assert_eq!(section_relative_addr(0x1000, 0x100, 0), Some(0x1000));
+        assert_eq!(section_relative_addr(0x1000, 0x100, 0xff), Some(0x10ff));
+        // One past the end and far offsets refuse: an unchecked
+        // st_value is an arbitrary kernel address.
+        assert_eq!(section_relative_addr(0x1000, 0x100, 0x100), None);
+        assert_eq!(section_relative_addr(0x1000, 0x100, u64::MAX), None);
+        assert_eq!(section_relative_addr(0x1000, 0, 0), None);
+    }
 }
 
 /// Call the module's init function, transitioning to Live on success.
