@@ -168,9 +168,12 @@ pub fn after_segment(tcb: u32, dif: u32) {
     if !esp.is_empty() {
         deliver(&n, &c, dif, esp);
     }
-    // `espintcp_write_space` → `espintcp_tx_work`.
+    // `espintcp_write_space` → `espintcp_tx_work`; a sender parked on a
+    // pending message (`EAGAIN`) is woken once it is out.
+    let pending = || c.tx.try_lock().is_some_and(|t| !t.is_empty());
+    let was_pending = pending();
     tx_run(&c);
-    if notify {
+    if notify || (was_pending && !pending()) {
         crate::readiness::notify(u64::from(tcb));
     }
 }
