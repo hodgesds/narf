@@ -521,7 +521,7 @@ fn dt_probe(blob: &'static [u8], path: &str) -> Result<(), narf_bus::ProbeError>
         DtError::NotOurs => narf_bus::ProbeError::NotForThisDriver,
         DtError::BadReg => narf_bus::ProbeError::BadDevice,
     })?;
-    if BOUND.lock().iter().any(|(n, _)| n.path == node.path) {
+    if BOUND.lock().iter().any(|(n, _, _)| n.path == node.path) {
         return Ok(());
     }
     // Clock first, before mapping or touching registers:
