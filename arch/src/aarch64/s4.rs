@@ -47,6 +47,9 @@ pub struct S4Context {
     pub mdscr: u64,
     pub contextidr: u64,
     pub daif: u64,
+    /// d8–d15, the callee-saved FP registers: the kernel is hard-float, so
+    /// `s4_save`'s caller may hold values there across the call.
+    pub fprs: [u64; 8],
 }
 
 /// One CPU saves, with interrupts masked; the asm is the only accessor.
@@ -87,6 +90,7 @@ pub static S4_CONTEXT: ContextCell = ContextCell(UnsafeCell::new(S4Context {
     mdscr: 0,
     contextidr: 0,
     daif: 0,
+    fprs: [0; 8],
 }));
 
 const _: () = {
@@ -106,6 +110,7 @@ const _: () = {
     assert!(offset_of!(S4Context, mdscr) == 200);
     assert!(offset_of!(S4Context, contextidr) == 208);
     assert!(offset_of!(S4Context, daif) == 216);
+    assert!(offset_of!(S4Context, fprs) == 224);
 };
 
 /// Save the state the image resumes into. Returns 0 now and 1 in the
@@ -159,6 +164,10 @@ pub unsafe extern "C" fn s4_save() -> u64 {
         "str x10, [x9, #208]",
         "mrs x10, daif",
         "str x10, [x9, #216]",
+        "stp d8, d9, [x9, #224]",
+        "stp d10, d11, [x9, #240]",
+        "stp d12, d13, [x9, #256]",
+        "stp d14, d15, [x9, #272]",
         "mov x0, #0",
         "ret",
         ctx = sym S4_CONTEXT,
@@ -210,6 +219,11 @@ pub unsafe extern "C" fn s4_wake_entry() -> ! {
         "ldr x10, [x9, #208]",
         "msr contextidr_el1, x10",
         "isb",
+        // After CPACR_EL1 (above), so FP/SIMD access is enabled.
+        "ldp d8, d9, [x9, #224]",
+        "ldp d10, d11, [x9, #240]",
+        "ldp d12, d13, [x9, #256]",
+        "ldp d14, d15, [x9, #272]",
         "ldp x19, x20, [x9, #0]",
         "ldp x21, x22, [x9, #16]",
         "ldp x23, x24, [x9, #32]",

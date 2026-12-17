@@ -4508,14 +4508,11 @@ pub(crate) fn exec_commit(
         {
             // Linux arm64 flush_thread clears TLS and FPSIMD during exec.
             // NARF does not stage an AArch64 TLS image here, so the new image
-            // begins with an explicit zero thread pointer and clean Q/FP state.
-            // SAFETY: TPIDR_EL0 is writable at EL1; `reset_fp` is aligned and
-            // FPEN is enabled on every booted CPU.
+            // begins with an explicit zero thread pointer. The clean Q/FP
+            // state is loaded right before the jump into the new image below.
+            // SAFETY: TPIDR_EL0 is writable at EL1.
             unsafe { narf_scheduler::set_user_tls_base(0) };
             narf_scheduler::stackful::set_current_user_tls_base(0);
-            let reset_fp = narf_arch::aarch64::UserFpState::zeroed();
-            // SAFETY: `reset_fp` is live and aligned; FPEN is enabled at EL1.
-            unsafe { narf_arch::aarch64::restore_user_fp_state(reset_fp.as_ptr()) };
         }
         // The new AS is active and referenced by the slot; the pre-exec AS
         // (if Step 5 displaced one) is dead to this task. Release both local
@@ -4546,6 +4543,12 @@ pub(crate) fn exec_commit(
         // the tracer left in them.
         let traced = crate::ptrace::is_traced(task) && report_exec_with_image(ctx, entry, rsp, old_tid);
         let top = narf_scheduler::stackful::current_stackful_stack_top();
+        // `flush_thread`'s clean FPSIMD state for the new image. Loaded last,
+        // right before each jump: kernel code is hard-float, so anything
+        // compiled in between could leave kernel values in the vector
+        // registers the new image starts with.
+        #[cfg(target_arch = "aarch64")]
+        let reset_fp = narf_arch::aarch64::UserFpState::zeroed();
         // This jump skips the syscall return path and its CPU-time hook.
         narf_scheduler::cputime::user_enter();
         if traced {
@@ -4560,9 +4563,14 @@ pub(crate) fn exec_commit(
                         narf_arch::x86_64::user_mode::enter_user_mode_compat_resume_at_top(state, top)
                     };
                 }
-                // SAFETY: new AS active; the state is the new image's, as the
-                // tracer left it; resets the kernel stack to this task's top.
-                unsafe { narf_scheduler::enter_user_mode_resume_at_top(state, top) };
+                // SAFETY: `reset_fp` is live and aligned and FPEN is enabled;
+                // new AS active; the state is the new image's, as the tracer
+                // left it; resets the kernel stack to this task's top.
+                unsafe {
+                    #[cfg(target_arch = "aarch64")]
+                    narf_arch::aarch64::restore_user_fp_state(reset_fp.as_ptr());
+                    narf_scheduler::enter_user_mode_resume_at_top(state, top)
+                };
             }
         }
         #[cfg(target_arch = "x86_64")]
@@ -4574,9 +4582,14 @@ pub(crate) fn exec_commit(
                 narf_arch::x86_64::user_mode::enter_user_mode_compat_at_top(entry, rsp, top)
             };
         }
-        // SAFETY: new AS active; entry/rsp mapped by the loader; resets the EL1
-        // exception stack to this task's top and enters the new image.
-        unsafe { narf_scheduler::enter_user_mode_at_top(entry, rsp, top) };
+        // SAFETY: `reset_fp` (aarch64) is live and aligned and FPEN is
+        // enabled; new AS active; entry/rsp mapped by the loader; resets the
+        // EL1 exception stack to this task's top and enters the new image.
+        unsafe {
+            #[cfg(target_arch = "aarch64")]
+            narf_arch::aarch64::restore_user_fp_state(reset_fp.as_ptr());
+            narf_scheduler::enter_user_mode_at_top(entry, rsp, top)
+        };
     }
 
     // Tell the tracer the exec happened (see the own-stack path above).

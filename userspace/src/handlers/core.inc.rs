@@ -13886,6 +13886,7 @@ fn do_clone3(ctx: &mut dyn TrapContext, ca: CloneArgs, legacy: bool, requested_t
         Some(state) => crate::user_task::prepare_user_process_resume(
             proc,
             state,
+            handler_sys_fork::parent_user_fp(ctx),
             child_spec,
         ),
         None => crate::user_task::prepare_user_process_initial(proc, child_spec),
