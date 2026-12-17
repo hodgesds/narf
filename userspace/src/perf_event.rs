@@ -433,6 +433,9 @@ fn publish_perf_event(registry: &mut Vec<Weak<PerfEventFile>>, file: &Arc<PerfEv
     if file.is_cgroup_event() {
         CGROUP_PERF_EVENTS.fetch_add(1, Ordering::Release);
     }
+    if file.attr.sample_type & PERF_SAMPLE_CGROUP != 0 {
+        SAMPLE_CGROUP_EVENTS.fetch_add(1, Ordering::Release);
+    }
     if file.target_task() != u64::MAX {
         // The task enters the filter before the event can be scheduled for it.
         perf_task_filter_add(file.target_task());
@@ -489,6 +492,9 @@ fn unpublish_perf_event(file: &PerfEventFile) {
     }
     if file.is_cgroup_event() {
         CGROUP_PERF_EVENTS.fetch_sub(1, Ordering::AcqRel);
+    }
+    if file.attr.sample_type & PERF_SAMPLE_CGROUP != 0 {
+        SAMPLE_CGROUP_EVENTS.fetch_sub(1, Ordering::AcqRel);
     }
     if file.target_task() != u64::MAX {
         for &task in &inherited.live {
@@ -548,6 +554,9 @@ const CGROUP_TARGET: u64 = u64::MAX - 1;
 /// While any exists, a context switch of a task no task event tracks still
 /// does the exact registry walk, because the task may be in a counted cgroup.
 static CGROUP_PERF_EVENTS: AtomicUsize = AtomicUsize::new(0);
+/// Registered events asking for `PERF_SAMPLE_CGROUP`. While none exists
+/// the capture path skips the cgroup lookup entirely.
+static SAMPLE_CGROUP_EVENTS: AtomicUsize = AtomicUsize::new(0);
 /// Registered system-wide `cpu-clock` events that exclude user or kernel time
 /// and therefore read [`cpu_user_time_ns`], the only consumer of the
 /// per-switch user-slice accounting.
@@ -1972,6 +1981,9 @@ pub(crate) fn frequency_next_period(
 struct PendingSample {
     state: AtomicU8,
     task: AtomicU64,
+    /// `PERF_SAMPLE_CGROUP` captured with the sample: the sampled task
+    /// may move cgroups or exit before the drain renders the record.
+    cgroup_id: AtomicU64,
     ip: AtomicU64,
     time: AtomicU64,
     /// The sample's time on the clock of an event that does not use the
@@ -2029,6 +2041,8 @@ struct PendingTrace {
     state: AtomicU8,
     type_id: AtomicU64,
     task: AtomicU64,
+    /// As [`PendingSample::cgroup_id`].
+    cgroup_id: AtomicU64,
     ip: AtomicU64,
     time: AtomicU64,
     /// CLOCK_MONOTONIC, while a tracepoint event uses it.
@@ -2195,6 +2209,7 @@ const PERF_SAMPLE_SUPPORTED: u64 = PERF_SAMPLE_IP
     | PERF_SAMPLE_PHYS_ADDR
     | PERF_SAMPLE_DATA_PAGE_SIZE
     | PERF_SAMPLE_CODE_PAGE_SIZE
+    | PERF_SAMPLE_CGROUP
     | PERF_SAMPLE_WEIGHT_STRUCT;
 
 /// [`PerfEventFile::target_task`] of an event whose task is gone while another
@@ -3874,6 +3889,7 @@ impl PerfEventFile {
         user_state: Option<&narf_interrupts::InterruptedUserState>,
         user_stack: &[u8],
         raw: &[u8],
+        cgroup_id: u64,
     ) -> bool {
         let (pid, tid) = perf_task_identity(task);
         let sample_type = self.attr.sample_type;
@@ -4012,6 +4028,11 @@ impl PerfEventFile {
         }
         if sample_type & PERF_SAMPLE_PHYS_ADDR != 0 {
             push_u64(&mut record, 0);
+        }
+        // Linux record order: CGROUP after PHYS_ADDR, before the page
+        // sizes (`perf_output_sample`).
+        if sample_type & PERF_SAMPLE_CGROUP != 0 {
+            push_u64(&mut record, cgroup_id);
         }
         if sample_type & PERF_SAMPLE_DATA_PAGE_SIZE != 0 {
             push_u64(&mut record, 0);
@@ -4697,6 +4718,27 @@ fn cgroup_has_task(_cgroup_id: u64, _task: u64) -> bool {
     false
 }
 
+/// The cgroup id `PERF_SAMPLE_CGROUP` renders for `task`, captured at
+/// sample time (Linux `perf_sample_cgroup`): by drain time the task may
+/// have moved or exited. 0 while no event asks for the field, so the
+/// capture path pays no lookup for it.
+#[cfg(feature = "cgroup")]
+fn sampled_cgroup_id(task: u64) -> u64 {
+    if SAMPLE_CGROUP_EVENTS.load(Ordering::Relaxed) == 0 {
+        return 0;
+    }
+    let pid = crate::handlers::task_to_pid_raw(task);
+    let tid = crate::handlers::task_to_linux_tid_raw(task)
+        .or(pid)
+        .unwrap_or(task);
+    narf_filesystem::cgroupfs::task_cgroup_id(pid, tid)
+}
+
+#[cfg(not(feature = "cgroup"))]
+fn sampled_cgroup_id(_task: u64) -> u64 {
+    0
+}
+
 fn perf_task_identity(task: u64) -> (u32, u32) {
     let pid = crate::handlers::task_to_pid_raw(task).unwrap_or(task);
     let tid = crate::handlers::task_to_linux_tid_raw(task).unwrap_or(pid);
@@ -5080,9 +5122,11 @@ fn capture_trace(type_id: u64, bytes: &[u8]) {
             );
         }
         pending.type_id.store(type_id, Ordering::Relaxed);
+        let task = crate::handlers::current_task_id();
+        pending.task.store(task, Ordering::Relaxed);
         pending
-            .task
-            .store(crate::handlers::current_task_id(), Ordering::Relaxed);
+            .cgroup_id
+            .store(sampled_cgroup_id(task), Ordering::Relaxed);
         pending
             .ip
             .store(narf_interrupts::interrupted_ip(), Ordering::Relaxed);
@@ -5201,9 +5245,11 @@ fn capture_sample(cpu: usize, counters: u32, clock: Option<(u64, u64, usize, Per
         return false;
     };
 
+    let task = crate::handlers::current_task_id();
+    pending.task.store(task, Ordering::Relaxed);
     pending
-        .task
-        .store(crate::handlers::current_task_id(), Ordering::Relaxed);
+        .cgroup_id
+        .store(sampled_cgroup_id(task), Ordering::Relaxed);
     pending
         .ip
         .store(narf_interrupts::interrupted_ip(), Ordering::Relaxed);
@@ -5543,6 +5589,7 @@ fn drain_irq_samples_active(cpus: &CpuMask) {
                 continue;
             }
             let task = pending.task.load(Ordering::Relaxed);
+            let cgroup_id = pending.cgroup_id.load(Ordering::Relaxed);
             let ip = pending.ip.load(Ordering::Relaxed);
             let counter_time = pending.time.load(Ordering::Relaxed);
             let clock_time = pending.clock_time.load(Ordering::Relaxed);
@@ -5594,6 +5641,7 @@ fn drain_irq_samples_active(cpus: &CpuMask) {
                             user_state.as_ref(),
                             user_stack,
                             &[],
+                            cgroup_id,
                         );
                         deliver_sigtrap(event, task);
                         if event.software_clock.is_none() {
@@ -5644,6 +5692,7 @@ fn drain_irq_samples_active(cpus: &CpuMask) {
             }
             let type_id = pending.type_id.load(Ordering::Relaxed);
             let task = pending.task.load(Ordering::Relaxed);
+            let cgroup_id = pending.cgroup_id.load(Ordering::Relaxed);
             let ip = pending.ip.load(Ordering::Relaxed);
             let counter_time = pending.time.load(Ordering::Relaxed);
             let clock_time = pending.clock_time.load(Ordering::Relaxed);
@@ -5707,7 +5756,7 @@ fn drain_irq_samples_active(cpus: &CpuMask) {
                 } else {
                     clock_time
                 };
-                notify |= event.sample_record(ip, task, now, source_cpu, None, &[], raw);
+                notify |= event.sample_record(ip, task, now, source_cpu, None, &[], raw, cgroup_id);
                 notify |= event.overflow();
             }
             pending.state.store(0, Ordering::Release);
@@ -5740,6 +5789,7 @@ pub(crate) fn sample_from_irq_for_test(task: u64, ip: u64) {
                 None,
                 &[],
                 &[],
+                sampled_cgroup_id(task),
             );
             deliver_sigtrap(&event, task);
             if event.overflow() {
@@ -5768,6 +5818,7 @@ pub(crate) fn sample_fd_for_test(fd_num: u32, task: u64, ip: u64) -> bool {
                 None,
                 &[],
                 &[],
+                sampled_cgroup_id(task),
             );
             deliver_sigtrap(event, task);
             if event.overflow() {
@@ -6944,8 +6995,10 @@ pub fn sys_perf_event_open(ctx: &mut dyn TrapContext) {
         ctx.set_return(errno_ret(E2BIG));
         return;
     }
-    // LINUX-GAP: PERF_SAMPLE_CGROUP (the sampled task's cgroup id) is not
-    // rendered yet; refused as Linux without CONFIG_CGROUP_PERF refuses it.
+    // PERF_SAMPLE_CGROUP renders the sampled task's cgroup id captured
+    // at sample time; without cgroups it is refused as Linux without
+    // CONFIG_CGROUP_PERF refuses it.
+    #[cfg(not(feature = "cgroup"))]
     if attr.sample_type & PERF_SAMPLE_CGROUP != 0 {
         ctx.set_return(errno_ret(EINVAL));
         return;
