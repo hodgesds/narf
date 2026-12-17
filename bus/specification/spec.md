@@ -557,9 +557,11 @@ one MSI vector per root/downstream port to `pcie_aer::aer_isr`
 root ports and Slot Control `HPIE|PDC` on hot-plug-capable
 slots. `hotplug_isr` is the hard-IRQ half of Linux's
 `pciehp_isr`/`pciehp_ist` split: it only queues the slot walk on
-`system_wq`, and the walk reads and clears Slot Status and calls
-`dispatch_event`, so listeners, and the driver probes and removes
-the default dispatcher starts, run in process context. PME/DPC
+`system_wq`, and the walk reads and clears Slot Status (again until
+presence-detect reads clear, as `pciehp_isr` re-reads in MSI mode;
+a port reading all ones is ignored) and calls `dispatch_event`, so
+listeners, and the driver probes and removes the default dispatcher
+starts, run in process context. PME/DPC
 port services and INTx fallback remain unwired.
 The VMD LTR final fixup (`device_link::vmd_ltr_quirk_write`,
 Linux `quirk_intel_vmd` LTR half) also runs from

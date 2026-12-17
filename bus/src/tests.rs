@@ -2297,6 +2297,62 @@ fn smoke_hotplug_isr_defers_slot_walk_to_work() -> TestResult {
 }
 kernel_test_in!("bus/hotplug", smoke_hotplug_isr_defers_slot_walk_to_work);
 
+/// The slot walk re-reads Slot Status until presence-detect reads clear,
+/// as `pciehp_isr` does in MSI mode: a change landing between a read and
+/// its clear is taken, not left set, which would keep the port from ever
+/// sending another message. A port that reads all ones ends the walk.
+fn smoke_hotplug_drain_rereads_until_presence_clear() -> TestResult {
+    use crate::hotplug::drain_slot_events;
+    use crate::hotplug::slot_bits::{
+        ATTENTION_BUTTON_PRESSED, COMMAND_COMPLETED, PRESENCE_DETECT_CHANGED,
+    };
+    // Slot Status bit 6, Presence Detect State: read-only, never an event.
+    const PRESENT: u16 = 1 << 6;
+    let script = [
+        PRESENCE_DETECT_CHANGED | PRESENT,
+        PRESENCE_DETECT_CHANGED,
+        COMMAND_COMPLETED,
+        ATTENTION_BUTTON_PRESSED,
+    ];
+    let mut reads = 0;
+    let events = drain_slot_events(|| {
+        let sts = script.get(reads).copied().unwrap_or(0);
+        reads += 1;
+        sts
+    });
+    if reads != 3 {
+        return TestResult::Fail("the drain must re-read until presence-detect reads clear");
+    }
+    if events != PRESENCE_DETECT_CHANGED | PRESENT | COMMAND_COMPLETED {
+        return TestResult::Fail("the drain must return every bit it read");
+    }
+    let mut reads = 0;
+    let events = drain_slot_events(|| {
+        reads += 1;
+        PRESENT
+    });
+    if reads != 1 || events != PRESENT {
+        return TestResult::Fail("a read without presence-detect must end the drain");
+    }
+    // A port that stopped answering reads all ones, presence-detect
+    // included: it must end the drain and count as no event.
+    let script = [PRESENCE_DETECT_CHANGED, u16::MAX, PRESENCE_DETECT_CHANGED];
+    let mut reads = 0;
+    let events = drain_slot_events(|| {
+        let sts = script.get(reads).copied().unwrap_or(0);
+        reads += 1;
+        sts
+    });
+    if reads != 2 || events != PRESENCE_DETECT_CHANGED {
+        return TestResult::Fail("an all-ones read must end the drain and add nothing");
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "bus/hotplug",
+    smoke_hotplug_drain_rereads_until_presence_clear
+);
+
 fn smoke_hotplug_error_variants_distinct() -> TestResult {
     use crate::hotplug::HotplugError;
     // Only one variant today; verify its shape compiles + Eq works

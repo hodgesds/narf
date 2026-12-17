@@ -498,8 +498,9 @@ pub(crate) static HOTPLUG_WORK: WorkStruct = WorkStruct::new(WorkFn::Sync(hotplu
 /// The ports signal by MSI only (`pcie_port` declines INTx), so leaving
 /// Slot Status set until the walk loses nothing: while an event bit is
 /// set the port sends no new message (PCIe r6.0 §6.7.3.4), the walk
-/// reads every bit set by then and clears them, and an event after that
-/// clear sends a new message, which queues the walk again.
+/// reads and clears until presence-detect stays clear
+/// (`drain_slot_events`), and an event after that sends a new
+/// message, which queues the walk again.
 pub fn hotplug_isr() {
     // SAFETY: a static work is never moved or freed.
     let _ = unsafe { workqueue::queue_work(workqueue::system_wq(), &HOTPLUG_WORK) };
@@ -507,6 +508,32 @@ pub fn hotplug_isr() {
 
 fn hotplug_work(_: WorkRef) {
     service_slots();
+}
+
+/// Read and clear a slot's events with `read_and_clear` until
+/// presence-detect reads clear, and return every bit read. In MSI mode a
+/// port sends a new message only once every enabled event bit is clear
+/// (PCIe r6.0 §6.7.3.4), and `pcie_port` enables presence-detect alone:
+/// a change between a read and its clear would leave the bit set and the
+/// slot silent from then on. `pciehp_isr` re-reads Slot Status for the
+/// same reason (`goto read_status`).
+///
+/// A read of all ones is a port that no longer answers (surprise-removed
+/// with the device above it), whose presence-detect bit would read set
+/// forever: it ends the drain and contributes nothing, as `pciehp_isr`
+/// returns `IRQ_NONE` on `PCI_POSSIBLE_ERROR(status)`.
+pub(crate) fn drain_slot_events(mut read_and_clear: impl FnMut() -> u16) -> u16 {
+    let mut events = 0;
+    loop {
+        let sts = read_and_clear();
+        if sts == u16::MAX {
+            return events;
+        }
+        events |= sts;
+        if sts & slot_bits::PRESENCE_DETECT_CHANGED == 0 {
+            return events;
+        }
+    }
 }
 
 /// The slot walk, in process context. Walks every PCIe device, reads
@@ -540,8 +567,10 @@ fn service_slots() {
         if scap & slot_cap::HOT_PLUG_CAPABLE == 0 {
             continue;
         }
-        // SAFETY: same.
-        let sts = unsafe { read_and_clear_slot_status(cfg_phys, pcie_off) };
+        let sts = drain_slot_events(|| {
+            // SAFETY: same.
+            unsafe { read_and_clear_slot_status(cfg_phys, pcie_off) }
+        });
         if sts & slot_bits::PRESENCE_DETECT_CHANGED != 0 {
             HOTPLUG_EVENT_COUNT.fetch_add(1, Ordering::Relaxed);
             // SAFETY: same.
