@@ -50,10 +50,18 @@
 //!   only — no `SPI_CPHA` — and its prepare path selects the
 //!   in/out edges from CPOL alone. Modes 1 and 3 are therefore
 //!   refused rather than silently run as modes 0/2.
-//! - Interrupts: parsed and recorded, not bound; transfers
-//!   poll. The AUX demux (`bcm2835_aux_intc`) now exists
-//!   and the mini-UART binds child 0; binding SPI1/SPI2
-//!   children 1/2 is the next AUX slice.
+//! - Interrupts: SPI1/SPI2 bind AUX demux children 1/2
+//!   (`bcm2835_aux_intc`, as the mini-UART binds child 0)
+//!   when the tree describes them. A bound bus runs
+//!   transfers interrupt-driven in Linux's shape
+//!   (`spi-bcm2835aux.c`): `CNTL1` TXEMPTY|IDLE enables
+//!   armed per transfer, the handler runs the FIFO helper,
+//!   TXEMPTY dropped once everything is queued, both
+//!   dropped at completion. The synchronous `SpiBus`
+//!   caller waits for the handler to finish the owned
+//!   staging buffers; no caller buffer is touched from
+//!   IRQ context. Without a demux in tree the polled
+//!   transfer is unchanged.
 
 extern crate alloc;
 
@@ -92,10 +100,10 @@ const CNTL0_OUT_RISING: u32 = 1 << 8;
 const CNTL0_CPOL: u32 = 1 << 7;
 const CNTL0_MSBF_OUT: u32 = 1 << 6;
 
-// CNTL1 bits.
-#[allow(dead_code)]
+// CNTL1 bits. TXEMPTY/IDLE are the interrupt enables
+// Linux arms per transfer (`bcm2835aux_spi_interrupt`
+// refuses delivery when both are clear).
 const CNTL1_TXEMPTY: u32 = 1 << 7;
-#[allow(dead_code)]
 const CNTL1_IDLE: u32 = 1 << 6;
 const CNTL1_MSBF_IN: u32 = 1 << 1;
 
@@ -278,6 +286,23 @@ struct State {
     speed: u32,
 }
 
+/// One interrupt-driven transfer's owned staging state.
+/// The handler moves FIFO chunks between the hardware and
+/// these buffers; the waiting caller copies `rx` out at
+/// completion. Installed per transfer and cleared before
+/// the next, so a stale delivery after timeout/completion
+/// finds either nothing or the next transfer's state with
+/// its own `CNTL1` enables armed — never a dead buffer.
+#[derive(Debug)]
+struct Xfer {
+    tx: Vec<u8>,
+    rx: Vec<u8>,
+    sent: usize,
+    received: usize,
+    pending: usize,
+    done: bool,
+}
+
 /// The BCM2835 auxiliary SPI master.
 #[derive(Debug)]
 pub struct AuxSpi<R: AuxRegs> {
@@ -289,6 +314,12 @@ pub struct AuxSpi<R: AuxRegs> {
     /// life of the bus; `None` only for fixture construction.
     clock: Option<narf_clk::Clock>,
     state: IrqSafeSpinLock<State>,
+    /// AUX demux child bound (probe sets this once the
+    /// child line is enabled); transfers then run
+    /// interrupt-driven instead of polling.
+    irq_bound: core::sync::atomic::AtomicBool,
+    /// In-flight interrupt-driven transfer, if any.
+    xfer: IrqSafeSpinLock<Option<Xfer>>,
 }
 
 impl<R: AuxRegs> AuxSpi<R> {
@@ -302,6 +333,8 @@ impl<R: AuxRegs> AuxSpi<R> {
                 mode: SpiMode::Mode0,
                 speed: CNTL0_SPEED_MAX,
             }),
+            irq_bound: core::sync::atomic::AtomicBool::new(false),
+            xfer: IrqSafeSpinLock::new(None),
         };
         bus.reset_hw();
         bus
@@ -341,6 +374,128 @@ impl<R: AuxRegs> AuxSpi<R> {
         }
         cntl0
     }
+
+    /// Whether the AUX demux child is bound and enabled.
+    pub fn irq_bound(&self) -> bool {
+        self.irq_bound.load(core::sync::atomic::Ordering::Acquire)
+    }
+
+    /// Install the staging state and arm the hardware for
+    /// an interrupt-driven transfer of `len` bytes. The
+    /// mode/speed snapshot is taken and the state lock
+    /// dropped before waiting: holding an IRQ-masking lock
+    /// across the wait would keep the handler off this CPU.
+    fn begin_irq_transfer(&self, tx: &[u8], len: usize) {
+        let cntl0 = {
+            let state = self.state.lock();
+            self.cntl0_value(&state)
+        };
+        let mut staging = alloc::vec![0u8; len];
+        let copy = core::cmp::min(tx.len(), len);
+        staging[..copy].copy_from_slice(&tx[..copy]);
+        *self.xfer.lock() = Some(Xfer {
+            tx: staging,
+            rx: alloc::vec![0u8; len],
+            sent: 0,
+            received: 0,
+            pending: 0,
+            done: false,
+        });
+        self.regs
+            .write32(REG_CNTL1, CNTL1_MSBF_IN | CNTL1_TXEMPTY | CNTL1_IDLE);
+        self.regs.write32(REG_CNTL0, cntl0);
+        // Initial FIFO fill, as Linux fills before waiting;
+        // the handler takes over from the first delivery.
+        self.irq_helper();
+    }
+
+    /// `bcm2835aux_spi_transfer_helper` + the interrupt
+    /// handler's enable management: drain/fill FIFO chunks
+    /// for the in-flight transfer. `false` when no transfer
+    /// is installed or both `CNTL1` enables are clear
+    /// (Linux's shared-IRQ refusal), so spurious/sibling
+    /// deliveries stay `IRQ_NONE`-honest.
+    fn irq_helper(&self) -> bool {
+        let mut guard = self.xfer.lock();
+        let Some(x) = guard.as_mut() else {
+            return false;
+        };
+        if self.regs.read32(REG_CNTL1) & (CNTL1_TXEMPTY | CNTL1_IDLE) == 0 {
+            return false;
+        }
+        let len = x.tx.len();
+        // Bounded: each pass moves at least one chunk or
+        // stops, and the FIFO holds at most MAX_PENDING.
+        for _ in 0..64 {
+            let mut progressed = false;
+            if x.received < len && self.regs.read32(REG_STAT) & STAT_RX_LVL_MASK != 0 {
+                let count = core::cmp::min(len - x.received, CHUNK);
+                let data = self.regs.read32(REG_IO);
+                for i in 0..count {
+                    let shift = 8 * (count - 1 - i);
+                    x.rx[x.received + i] = (data >> shift) as u8;
+                }
+                x.received += count;
+                x.pending = x.pending.saturating_sub(count);
+                progressed = true;
+            }
+            if x.sent < len
+                && x.pending < MAX_PENDING
+                && self.regs.read32(REG_STAT) & STAT_TX_FULL == 0
+            {
+                let count = core::cmp::min(len - x.sent, CHUNK);
+                let mut data = (count as u32 * 8) << 24;
+                for i in 0..count {
+                    data |= u32::from(x.tx[x.sent + i]) << (8 * (2 - i));
+                }
+                x.sent += count;
+                x.pending += count;
+                let reg = if x.sent < len { REG_TXHOLD } else { REG_IO };
+                self.regs.write32(reg, data);
+                progressed = true;
+            }
+            if !progressed {
+                break;
+            }
+        }
+        if x.received >= len {
+            x.done = true;
+            // Both enables off; the waiter resets the block.
+            self.regs.write32(REG_CNTL1, CNTL1_MSBF_IN);
+        } else if x.sent >= len {
+            // Everything queued: only IDLE remains armed.
+            self.regs.write32(REG_CNTL1, CNTL1_MSBF_IN | CNTL1_IDLE);
+        }
+        true
+    }
+
+    /// Interrupt-driven transfer: stage, arm, wait for the
+    /// handler. Timeout masks the source and clears the
+    /// staging state before returning, so no late delivery
+    /// can touch this transfer afterwards.
+    fn transfer_irq(&self, tx: &[u8], rx: &mut [u8], len: usize) -> Result<(), SpiError> {
+        self.begin_irq_transfer(tx, len);
+        let mut budget = POLL_BUDGET;
+        loop {
+            let done = self.xfer.lock().as_ref().is_some_and(|x| x.done);
+            if done {
+                break;
+            }
+            budget -= 1;
+            if budget == 0 {
+                self.reset_hw();
+                *self.xfer.lock() = None;
+                return Err(SpiError::Timeout);
+            }
+            core::hint::spin_loop();
+        }
+        if let Some(x) = self.xfer.lock().take() {
+            let copy = core::cmp::min(rx.len(), x.rx.len());
+            rx[..copy].copy_from_slice(&x.rx[..copy]);
+        }
+        self.reset_hw();
+        Ok(())
+    }
 }
 
 impl<R: AuxRegs> SpiBus for AuxSpi<R> {
@@ -348,6 +503,9 @@ impl<R: AuxRegs> SpiBus for AuxSpi<R> {
         let len = core::cmp::max(tx.len(), rx.len());
         if len == 0 {
             return Ok(());
+        }
+        if self.irq_bound() {
+            return self.transfer_irq(tx, rx, len);
         }
         let state = self.state.lock();
         self.regs.write32(REG_CNTL1, CNTL1_MSBF_IN);
@@ -504,8 +662,75 @@ fn dt_probe(blob: &'static [u8], path: &str) -> Result<(), narf_bus::ProbeError>
     let regs = unsafe { MmioRegs::new(region.va()) };
     let mut bus = AuxSpi::with_core_clock(String::from(path), regs, core_hz);
     bus.clock = Some(clock);
-    crate::registry::register_unique(Arc::new(bus));
+    let bus = Arc::new(bus);
+    crate::registry::register_unique(bus.clone());
+    // Bind the AUX demux child (SPI1 = 1, SPI2 = 2) when
+    // the tree describes it: request masked, publish the
+    // bus (the handler reaches it through `BOUND`), then
+    // enable the child. `CNTL1` enables stay masked until
+    // a transfer arms them, so enabling the child cannot
+    // deliver into an idle bus. Any refusal leaves the
+    // polled posture.
+    // SAFETY: the GIC/ARMCTRL cascade precedes device
+    // probes; the handler and bound bus live for the
+    // kernel's lifetime once pushed below, and the child
+    // stays software-masked until `enable`.
+    let child = narf_interrupts::of_irq::resolve_aux_by_path(blob, path, 0)
+        .filter(|hwirq| matches!(*hwirq, 1 | 2))
+        .and_then(|hwirq| {
+            unsafe {
+                narf_interrupts::bcm2835_aux_intc::request_child(
+                    blob,
+                    path,
+                    0,
+                    "bcm2835-aux-spi",
+                    u64::from(hwirq),
+                    aux_spi_irq,
+                    true,
+                )
+            }
+            .ok()
+        });
+    let irq_bound = child.is_some();
+    BOUND.lock().push((String::from(path), bus.clone(), child));
+    if irq_bound {
+        bus.irq_bound
+            .store(true, core::sync::atomic::Ordering::Release);
+        if let Some((_, _, Some(line))) = BOUND.lock().last() {
+            line.enable();
+        }
+    }
     Ok(())
+}
+
+/// One bound AUX SPI bus and its demux child line
+/// (`None` when transfers poll).
+type BoundAuxSpi = (
+    String,
+    Arc<AuxSpi<MmioRegs>>,
+    Option<narf_interrupts::bcm2835_aux_intc::ChildLine>,
+);
+
+static BOUND: IrqSafeSpinLock<Vec<BoundAuxSpi>> = IrqSafeSpinLock::new(Vec::new());
+
+/// AUX child 1/2 handler: run the FIFO helper for the
+/// bus the cookie's hwirq names. `None` when no such bus
+/// is bound or the helper refuses (no transfer / enables
+/// clear), keeping demux accounting honest.
+fn aux_spi_irq(cookie: u64) -> narf_interrupts::IrqStatus {
+    let bus = BOUND
+        .lock()
+        .iter()
+        .find(|(_, _, child)| {
+            child
+                .as_ref()
+                .is_some_and(|c| u64::from(c.hwirq()) == cookie)
+        })
+        .map(|(_, bus, _)| bus.clone());
+    match bus {
+        Some(bus) if bus.irq_helper() => narf_interrupts::IrqStatus::Handled,
+        _ => narf_interrupts::IrqStatus::None,
+    }
 }
 
 #[cfg(any(test, feature = "kernel-test"))]
