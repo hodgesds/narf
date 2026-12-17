@@ -1284,6 +1284,25 @@ the Linux sources followed and the validation limits are in
 `src/module_tests.rs`; the `modules/e2e/wired` kernel smoke loads the
 real `.ko`, checks its match rows and probe rejection, and unloads it.
 
+### mlx5 kTLS offload (built-in, model-tested)
+
+`narf_drivers_net_mlx5::mlx5::ktls` is the built-in driver's
+`narf_net::ktls::device::TlsDevOps` (Linux `en_accel/ktls*.c`):
+`KtlsCaps::decode(cmd_hca_cap, tls_cap)` (`tls_tx`, `tls_rx`,
+`log_max_dek`, `general_obj_types`, `MLX5_CAP_TLS` cipher bits;
+`is_ktls_device`, `type_check`), `Mlx5Ktls::new(hw, KtlsRes, caps)` and
+`build_netdev(name)` (ops plus `tls-hw-tx-offload` on and
+`tls-hw-rx-offload` offered off), `handle_rx_cqe(ctx, tls_offload, seq,
+len)` and `get_psv_completion` for the RX completion path, `KtlsStats`
+(`ethtool -S` names), and the command / WQE encoders (`create_dek_in`,
+`create_tis_in`, `create_tir_in`, `static_params_wqe`,
+`progress_params_wqe`, `get_psv_wqe`, `dump_wqe`, `send_wqe`,
+`StaticParams`, `ProgressParams`, `Ctrl`). The device is reached through
+the `KtlsHw` trait (`exec` a command, `post` a WQE on the TX SQ or async
+ICOSQ); the live datapath does not implement it yet, so the offload is
+**model-tested only** (`src/mlx5/ktls_model.rs`, tests in
+`drivers/net/mlx5/ktls`). Details in [`mlx5.md`](./mlx5.md) §11.
+
 ## 4. Invariants & safety properties
 
 - Received frames are placed into buffers the driver domain *owns*; no

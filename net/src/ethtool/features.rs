@@ -63,7 +63,9 @@ pub(super) const NAMES: &[&str] = &[
     "tls-hw-tx-offload",
     "tls-hw-rx-offload",
     "rx-gro-hw",
-    "tls-hw-record",
+    // Bit 56 was NETIF_F_HW_TLS_RECORD; Linux 7.3 retired it
+    // (`__UNUSED_NETIF_F_56`) and ethtool no longer names it.
+    "",
     "rx-gro-list",
     "macsec-hw-offload",
     "rx-udp-gro-forwarding",
@@ -72,7 +74,10 @@ pub(super) const NAMES: &[&str] = &[
     "hsr-fwd-offload",
     "hsr-dup-offload",
 ];
+const IP_CSUM: u64 = 1 << 1;
 const TX: u64 = 1 << 3;
+const TLS_TX: u64 = crate::ktls::device::NETIF_F_HW_TLS_TX;
+const TLS_RX: u64 = crate::ktls::device::NETIF_F_HW_TLS_RX;
 const RX: u64 = 1 << 40;
 const VLAN: u64 = 1 << 7;
 const GRO: u64 = 1 << 14;
@@ -125,11 +130,20 @@ fn resolve(e: &NetIfaceEntry) -> u64 {
 /// The frame contract has a single IPv4/IPv6 TSO capability, and TSO
 /// requires checksum generation. Never claim a partially applied setting.
 fn contract_rules(bits: u64) -> u64 {
-    if bits & TSO != TSO || bits & TX == 0 {
+    let mut bits = if bits & TSO != TSO || bits & TX == 0 {
         bits & !TSO
     } else {
         bits
+    };
+    // `netdev_fix_features`: TLS TX offload needs IP or HW checksum
+    // offload, TLS RX offload needs RX checksum offload.
+    if bits & TLS_TX != 0 && bits & (IP_CSUM | TX) == 0 {
+        bits &= !TLS_TX;
     }
+    if bits & TLS_RX != 0 && bits & RX == 0 {
+        bits &= !TLS_RX;
+    }
+    bits
 }
 fn commit(e: &mut NetIfaceEntry, bits: u64) {
     e.offloads = e.offload_hardware;

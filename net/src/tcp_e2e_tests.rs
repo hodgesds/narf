@@ -2363,3 +2363,114 @@ fn smoke_tcp_e2e_errno_retransmit_timeout() -> TestResult {
     finish(tcp_e2e_errno_retransmit_timeout())
 }
 kernel_test_in!("net/tcp_e2e", smoke_tcp_e2e_errno_retransmit_timeout);
+
+// ── kTLS device offload over a live connection ──────────────────────────────
+//
+// `sk_validate_xmit_skb` + `icsk_clean_acked` on a real connection: the
+// client offloads TLS TX to the model NIC behind the wire's interface and
+// writes plaintext records; the server reads exactly the software record
+// layer's ciphertext. A data segment is lost, so its retransmission takes
+// the device's out-of-order path; halfway the device loses its offload
+// (`tls_device_down`) and the rest leaves through the software fallback.
+// Acknowledgements free every record.
+
+fn tcp_e2e_ktls_device_tx() -> Result<(), &'static str> {
+    use crate::ktls::{
+        cipher_desc, device, device_model::ModelNic, RecordCipher, TLS_CIPHER_AES_GCM_128,
+    };
+    reset();
+    let c = open()?;
+    settle();
+    let model = ModelNic::new();
+    // TLS TX offload needs checksum offload (`netdev_fix_features`); the
+    // driver-feature IP_CSUM bit satisfies it without moving the stack's
+    // own checksum work to the wire.
+    let features = device::NETIF_F_HW_TLS_TX | (1 << 1);
+    iface::set_hw_features(IFACE, features, features);
+    let _ = iface::try_set_link_state(IFACE, true);
+    if !device::set_tlsdev_ops(IFACE, model.clone()) {
+        return Err("tlsdev ops not installed");
+    }
+    let mut info = Vec::new();
+    info.extend_from_slice(&0x0303u16.to_ne_bytes());
+    info.extend_from_slice(&TLS_CIPHER_AES_GCM_128.to_ne_bytes());
+    info.extend_from_slice(&[0x61; 8]);
+    info.extend((0..16).map(|i| 0x33 ^ i as u8));
+    info.extend_from_slice(&[1, 2, 3, 4]);
+    info.extend_from_slice(&40u64.to_be_bytes());
+    let desc = cipher_desc(TLS_CIPHER_AES_GCM_128).ok_or("desc")?;
+    let si = tcp_core::tls_sock_info(c.client).ok_or("tls_sock_info")?;
+    let dev = si.egress.clone().ok_or("no egress device")?;
+    let ctx = device::TlsDevCtx::new(si.net_ns_id, si.flow);
+    ctx.set_tx_offload(&dev, &info, si.write_seq)
+        .map_err(|_| "set_tx_offload refused")?;
+    tcp_core::set_tls_tx(c.client, Some(ctx.clone()));
+    let mut tx = RecordCipher::new(desc, &info).map_err(|_| "cipher")?;
+    let mut sw = RecordCipher::new(desc, &info).map_err(|_| "cipher")?;
+    let mut plain = Vec::new();
+    let mut wire = Vec::new();
+    for i in 0..12u32 {
+        let data = pattern(900 + 650 * i as usize, 0x7100 + i);
+        let (rec, _) = device::tx_push(&ctx, &mut tx, 23, &data).map_err(|_| "tx_push")?;
+        plain.extend_from_slice(&rec);
+        wire.extend_from_slice(&sw.seal(23, &data).map_err(|_| "seal")?.wire);
+    }
+    set_fault(Fault::DropNthData {
+        dir: Dir::ToServer,
+        nth: 1,
+    });
+    let half = plain.len() / 2;
+    let mut got = Vec::new();
+    let mut sent = 0;
+    let mut buf = vec![0u8; 16 * 1024];
+    let mut device_resyncs = 0;
+    let mut downed = false;
+    let done = run_until(BUDGET_BULK, || {
+        if !downed && got.len() >= half {
+            device_resyncs = model.tx_resyncs(&ctx);
+            device::clear_tlsdev_ops(IFACE);
+            downed = true;
+        }
+        if sent < plain.len() {
+            if let Ok(n) = send(c.client, &plain[sent..]) {
+                sent += n;
+            }
+        }
+        while let Ok(n) = recv(c.server, &mut buf) {
+            if n == 0 {
+                break;
+            }
+            got.extend_from_slice(&buf[..n]);
+        }
+        got.len() >= wire.len()
+    });
+    settle();
+    let records_left = ctx.tx_records();
+    tcp_core::set_tls_tx(c.client, None);
+    ctx.cleanup_tx();
+    iface::set_hw_features(IFACE, 0, 0);
+    if !done {
+        return Err("TLS stream stalled");
+    }
+    if got != wire {
+        return Err("server did not read the software record layer's bytes");
+    }
+    if !downed || device_resyncs == 0 {
+        return Err("the lost segment did not take the device's resync path");
+    }
+    if retransmitted_data_segments(&wire_log()) == 0 {
+        return Err("no retransmission happened");
+    }
+    if ctx.netdev().is_some() || model.keyed() != (0, 0) {
+        return Err("device down left the offload bound");
+    }
+    if records_left != 0 {
+        return Err("acknowledged records were not freed");
+    }
+    Ok(())
+}
+
+fn smoke_tcp_e2e_ktls_device_tx() -> TestResult {
+    finish(tcp_e2e_ktls_device_tx())
+}
+kernel_test_in!("net/ktls/device", smoke_tcp_e2e_ktls_device_tx);
