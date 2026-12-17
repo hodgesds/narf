@@ -876,6 +876,11 @@ impl RegionBacking {
     pub fn try_window(&self, first: usize, pages: usize)
         -> Result<Self, BackingAllocError>;
     pub fn try_clone(&self) -> Result<Self, BackingAllocError>;
+    /// Put `other`'s slots (reserved zero ones too) and marks at offset `at`
+    /// on (not below `len()`) and take its logical length: a VMA merge. Costs
+    /// `other`'s allocated slots; all or nothing.
+    pub fn try_append_at(&mut self, at: usize, other: &Self)
+        -> Result<(), BackingAllocError>;
     pub fn truncate(&mut self, len: usize);
     /// Logical iteration includes holes; ownership/PTE walks use indexed/chunks.
     pub fn iter(&self) -> impl Iterator<Item = &PhysAddr> + '_;

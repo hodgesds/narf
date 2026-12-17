@@ -726,6 +726,37 @@ impl RegionBacking {
         }
         other.clear();
     }
+
+    /// Put `other`'s pages at offset `at` on, not below this backing's
+    /// length, with their marks, and take its logical length: the backing of
+    /// a VMA that absorbs the one after it (`vma_merge_existing_range`).
+    /// Reserved zero slots come along too, as fault claims and swap entries
+    /// may be in flight for them. The cost is that of `other`'s allocated
+    /// slots. All or nothing: on failure this backing is as it was.
+    pub fn try_append_at(&mut self, at: usize, other: &Self) -> Result<(), BackingAllocError> {
+        if other.len == 0 {
+            return Ok(());
+        }
+        let end = at.checked_add(other.len).ok_or(BackingAllocError)?;
+        let saved = self.len;
+        debug_assert!(saved <= at);
+        for (start, slots) in other.chunks(0, other.len) {
+            for (i, &p) in slots.iter().enumerate() {
+                let index = at + start + i;
+                if self.reserve_slot(index).is_err() {
+                    self.truncate(saved);
+                    return Err(BackingAllocError);
+                }
+                if let Some(slot) = self.get_mut(index) {
+                    *slot = p;
+                }
+            }
+            self.copy_marks(at + start, other, start, slots.len());
+        }
+        self.len = self.len.max(end);
+        Ok(())
+    }
+
     pub fn for_each_chunk_mut(
         &mut self,
         first: usize,
@@ -941,6 +972,69 @@ mod tests {
         }
         Ok(())
     }
+
+    /// A backing appended at an offset past its own length keeps its pages,
+    /// takes the other's pages, reserved zero slots and marks at their
+    /// shifted offsets, and the other's logical length; an empty one changes
+    /// nothing; a failed append leaves it as it was.
+    fn append_at_offset() -> Result<(), &'static str> {
+        let mut left = RegionBacking::new();
+        left.reserve_slot(3).map_err(|_| "reserve failed")?;
+        left.publish(3, PhysAddr::new(0x3000), PageMarks::YOUNG);
+        let mut right = RegionBacking::new();
+        let pages = [
+            (0, PageMarks::SOFT_DIRTY),
+            (63, PageMarks::DIRTY),
+            (64, PageMarks::NONE),
+        ];
+        for (i, marks) in pages {
+            right.reserve_slot(i).map_err(|_| "reserve failed")?;
+            if i != 64 {
+                right.publish(i, PhysAddr::new((i as u64 + 1) << 20), marks);
+            }
+        }
+        right.resize(100, ZERO);
+        let before = left.try_clone().map_err(|_| "clone failed")?;
+        left.try_append_at(10, &RegionBacking::new())
+            .map_err(|_| "an empty append failed")?;
+        if left != before || left.len() != 4 {
+            return Err("an empty append changed the backing");
+        }
+        left.fail_next_reserve = true;
+        if left.try_append_at(10, &right).is_ok() || left != before || left.len() != 4 {
+            return Err("a failed append changed the backing");
+        }
+        left.try_append_at(10, &right)
+            .map_err(|_| "the append failed")?;
+        if left.len() != 110
+            || left[3] != PhysAddr::new(0x3000)
+            || left.marks(3) != PageMarks::YOUNG
+            || left[10] != PhysAddr::new(1 << 20)
+            || left.marks(10) != PageMarks::SOFT_DIRTY
+            || left[73] != PhysAddr::new(64 << 20)
+            || left.marks(73) != PageMarks::DIRTY
+            || !left
+                .indexed()
+                .any(|(index, phys)| index == 74 && *phys == ZERO)
+        {
+            return Err("the appended pages, slots or marks are not where they belong");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn sparse_backing_append_at() {
+        append_at_offset().unwrap();
+    }
+    #[cfg(feature = "kernel-test")]
+    fn smoke_sparse_backing_append_at() -> narf_kernel_test::TestResult {
+        match append_at_offset() {
+            Ok(()) => narf_kernel_test::TestResult::Pass,
+            Err(e) => narf_kernel_test::TestResult::Fail(e),
+        }
+    }
+    #[cfg(feature = "kernel-test")]
+    narf_kernel_test::kernel_test_in!("memory", smoke_sparse_backing_append_at);
 
     #[test]
     fn sparse_backing_marks() {
