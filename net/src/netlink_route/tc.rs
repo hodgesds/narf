@@ -6,8 +6,9 @@
 //! (`narf_net::txq`) over rtnetlink: `tc_fill_qdisc` / `tc_dump_qdisc` for
 //! `RTM_GETQDISC` dumps, `__tc_modify_qdisc` / `__tc_get_qdisc` for
 //! `RTM_NEWQDISC` / `RTM_DELQDISC` (net/sched/sch_api.c), with the kinds
-//! `mq` (sch_mq.c), `pfifo_fast` and `noqueue` (sch_generic.c), `pfifo`
-//! (sch_fifo.c), `fq_codel` (sch_fq_codel.c) and `fq` (sch_fq.c, EDT
+//! `mq` (sch_mq.c), `pfifo_fast` and `noqueue` (sch_generic.c), `pfifo`,
+//! `pfifo_head_drop` and `bfifo` (sch_fifo.c), `fq_codel`
+//! (sch_fq_codel.c) and `fq` (sch_fq.c, EDT
 //! pacing, `maxrate`/`orphan_mask`/`low_rate_threshold` shaping).
 //! Only implemented options are advertised/accepted: `fq_codel`'s
 //! `ce_threshold` and `fq`'s `refill_delay`, `ce_threshold` and band
@@ -311,7 +312,9 @@ fn qdisc_options(
             opt.extend_from_slice(&crate::txq::PRIO2BAND);
             Some(opt)
         }
-        QdiscKind::Pfifo => Some(limit.to_ne_bytes().to_vec()),
+        QdiscKind::Pfifo | QdiscKind::PfifoHeadDrop | QdiscKind::Bfifo => {
+            Some(limit.to_ne_bytes().to_vec())
+        }
         QdiscKind::FqCodel => fq.as_ref().map(fq_codel_options),
         QdiscKind::Fq => fq_pacing.as_ref().map(fq_options),
         QdiscKind::Noqueue | QdiscKind::Noop => None,
@@ -615,7 +618,14 @@ fn tree(dev: &crate::iface::NetIfaceSnapshot) -> Option<Tree> {
 pub(super) fn software_kind(kind: &[u8]) -> bool {
     matches!(
         kind,
-        b"mq" | b"pfifo_fast" | b"pfifo" | b"noqueue" | b"fq_codel" | b"fq"
+        b"mq"
+            | b"pfifo_fast"
+            | b"pfifo"
+            | b"pfifo_head_drop"
+            | b"bfifo"
+            | b"noqueue"
+            | b"fq_codel"
+            | b"fq"
     )
 }
 
@@ -682,14 +692,26 @@ fn create_and_graft(
             }
             (Some(QdiscKind::PfifoFast), 0, None, None)
         }
-        b"pfifo" => {
-            // `__fifo_init`.
+        b"pfifo" | b"pfifo_head_drop" | b"bfifo" => {
+            // `__fifo_init`: no options means `tx_queue_len` frames, or
+            // `tx_queue_len * psched_mtu(dev)` bytes for `bfifo` (the
+            // snapshot carries no `hard_header_len`; Ethernet's 14
+            // stands in).
+            let kind = match kind {
+                b"pfifo" => QdiscKind::Pfifo,
+                b"pfifo_head_drop" => QdiscKind::PfifoHeadDrop,
+                _ => QdiscKind::Bfifo,
+            };
             let limit = match options {
+                None if kind == QdiscKind::Bfifo => t
+                    .dev
+                    .tx_queue_len
+                    .saturating_mul(t.dev.mtu.saturating_add(14)),
                 None => t.dev.tx_queue_len,
                 Some(opt) if opt.len() < 4 => return Err(EINVAL),
                 Some(opt) => u32::from_ne_bytes(opt[..4].try_into().map_err(|_| EINVAL)?),
             };
-            (Some(QdiscKind::Pfifo), limit, None, None)
+            (Some(kind), limit, None, None)
         }
         b"fq_codel" => {
             // `fq_codel_init`: Linux defaults under the given options.
@@ -753,7 +775,7 @@ fn create_and_graft(
     }
 }
 
-/// `qdisc_change`: `pfifo` (`fifo_init`) and `fq_codel`
+/// `qdisc_change`: the `sch_fifo` kinds (`fifo_init`), `fq` and `fq_codel`
 /// (`fq_codel_change`, every option but `flows`, whose table is
 /// allocated at init) have one; for the others options are "Change
 /// operation not supported by specified qdisc".
@@ -793,7 +815,10 @@ fn change(t: &Tree, q: &Node, options: Option<&[u8]>) -> Result<(), i32> {
         }
         return Ok(());
     }
-    if q.kind != Some(QdiscKind::Pfifo) {
+    if !matches!(
+        q.kind,
+        Some(QdiscKind::Pfifo | QdiscKind::PfifoHeadDrop | QdiscKind::Bfifo)
+    ) {
         return Err(EINVAL);
     }
     if opt.len() < 4 {

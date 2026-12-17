@@ -328,7 +328,9 @@ fn smoke_hardware_irq_notification_requires_actual_retirement() -> TestResult {
             assert_eq!(gt.poll(now), Poll::Ready(Ok(GtState::SchedulingReady)));
             service_contexts(&w, &mut registered, true);
             notify(now * 10);
-            if fence.result().is_some() {
+            // The fence signals at the breadcrumb; the DMA backing is
+            // reclaimed only once the context has retired.
+            if fence.result().is_some() && gt.contexts_retired() {
                 break;
             }
         }
@@ -360,7 +362,9 @@ fn smoke_hardware_id_recycling_beyond_16bit_request_limit() -> TestResult {
         for now in start + 1..start + 40 {
             assert_eq!(gt.poll(now), Poll::Ready(Ok(GtState::SchedulingReady)));
             service_contexts(&w, &mut registered, true);
-            if fence.result().is_some() {
+            // An identity is recycled only after its context retires,
+            // which follows the breadcrumb fence.
+            if fence.result().is_some() && gt.contexts_retired() {
                 break;
             }
         }
@@ -390,7 +394,7 @@ fn smoke_hardware_recycled_id_rejects_stale_cookie_and_breadcrumb() -> TestResul
             for now in start + 1..start + 40 {
                 assert_eq!(gt.poll(now), Poll::Ready(Ok(GtState::SchedulingReady)));
                 service_contexts(&w, &mut registered, true);
-                if fence.result().is_some() {
+                if fence.result().is_some() && gt.contexts_retired() {
                     break;
                 }
             }
@@ -2998,7 +3002,7 @@ fn smoke_hardware_default_context_capture_and_clone() -> TestResult {
                 );
                 assert_ne!(image.borrow()[1033], 0);
             }
-            if probe.completion.result().is_some() {
+            if probe.completion.result().is_some() && gt.contexts_retired() {
                 break;
             }
         }
@@ -3176,7 +3180,9 @@ fn smoke_hardware_ppgtt_store_and_retirement() -> TestResult {
         for now in 27..48 {
             assert_eq!(gt.poll(now), Poll::Ready(Ok(GtState::SchedulingReady)));
             service_contexts(&w, &mut registered, true);
-            if probe.completion.result().is_some() {
+            // Residency and the job's tables drop at retirement, after the
+            // breadcrumb fence.
+            if probe.completion.result().is_some() && gt.contexts_retired() {
                 break;
             }
         }
@@ -3368,7 +3374,8 @@ fn smoke_hardware_ppgtt_admission_and_lost_proof() -> TestResult {
             let image = w.0.borrow().memory[base].clone();
             if image.borrow()[0x800 / 4] != 0 {
                 // Corrupt only the saved head after device completion. The
-                // breadcrumb and GuC ACK still cannot authorize retirement.
+                // breadcrumb completes the fence, but neither it nor the
+                // GuC ACK can authorize retirement.
                 image.borrow_mut()[1024 + 5] = 0;
                 break;
             }
@@ -3388,13 +3395,14 @@ fn smoke_hardware_ppgtt_admission_and_lost_proof() -> TestResult {
         }
     }
     assert!(lost);
-    assert!(completion.result().is_none());
+    // The breadcrumb signalled the fence before the head proof failed
+    // (Linux xe_hw_fence_signaled reads only the seqno); the residency stays
+    // owned until the full reset proves the context gone, and the signalled
+    // fence keeps its first result through that reset.
+    assert_eq!(completion.result(), Some(Ok(())));
     assert!(weak.iter().all(|o| o.strong_count() == 1));
     hardware_stop(&mut gt, &w, 0x130044);
-    assert_eq!(
-        completion.result(),
-        Some(Err(crate::intel_gpu_fence::JobError::Reset))
-    );
+    assert_eq!(completion.result(), Some(Ok(())));
     assert!(weak.iter().all(|o| o.upgrade().is_none()));
     drop(gt);
     assert_eq!(arena.live_allocations(), 0);
@@ -3470,7 +3478,7 @@ fn smoke_hardware_gt_reload_and_context_execution() -> TestResult {
         for now in 27..44 {
             assert_eq!(gt.poll(now), Poll::Ready(Ok(GtState::SchedulingReady)));
             actions.extend(service_contexts(&w, &mut registered, true));
-            if completion.result().is_some() && other.result().is_some() {
+            if completion.result().is_some() && other.result().is_some() && gt.contexts_retired() {
                 break;
             }
         }
@@ -3615,7 +3623,7 @@ fn smoke_hardware_context_pressure_and_identity() -> TestResult {
     for now in 31..60 {
         service_contexts(&w, &mut registered, true);
         assert_eq!(gt.poll(now), Poll::Ready(Ok(GtState::SchedulingReady)));
-        if fences.iter().all(|f| f.result().is_some()) {
+        if fences.iter().all(|f| f.result().is_some()) && gt.contexts_retired() {
             break;
         }
     }

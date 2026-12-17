@@ -1857,6 +1857,14 @@ neighbour table (`tcp_stack::neigh_output_on`). An unknown device is
 `ENODEV`. `listen_on_in(ns, addr, port, backlog, oif)` publishes an IPv4
 listener with a device binding. Passive opens inherit that binding, and
 accept-queue selection stays within listeners with the same binding.
+Passive-open children are bounded and owned until accepted: a listener
+holds at most `net.ipv4.tcp_max_syn_backlog` SYN-RECEIVED children
+(further SYNs are dropped for the peer to retransmit; no SYN cookies),
+an established child that finds the accept queue full — including via
+`TCP_DEFER_ACCEPT` — is reset and reaped, dead accept-queue ids are
+pruned by `accept`/`listen_has_pending`, and removing a listener
+(close, shutdown, disconnect) resets and reaps every not-yet-accepted
+child while accepted connections are untouched.
 Both active and passive opens retain the interface and next hop from the
 same route. ARP lookup, queued SYN or SYN-ACK transmission, and neighbour
 retry all use that interface, including for sockets without a binding.
@@ -2714,6 +2722,56 @@ Without `REORDER_HDR` the tag is part of the link header the stack (and a
 `vlan::dev_hard_header`, run from `NetIfaceSnapshot::xmit_*` for a frame of
 no packet socket): the device's own taps and qdisc see it tagged, with the
 egress map's PCP for `skb->priority`.
+
+### Bonding devices (`bonding`, Linux `drivers/net/bonding`)
+
+`ip link add <name> type bond mode <mode> [miimon <ms>]` creates an
+interface through the `bond` link kind (`bonding::BOND_LINK_OPS`, default
+name `bond%d`, driver info "bonding" 5.4.0, carrier off, no address until
+`IFLA_ADDRESS` or the first slave). `IFLA_INFO_DATA` (`bonding::parse_data`,
+`bond_policy`) holds `IFLA_BOND_MODE`, `IFLA_BOND_MIIMON`,
+`IFLA_BOND_ACTIVE_SLAVE`, `IFLA_BOND_PRIMARY`,
+`IFLA_BOND_XMIT_HASH_POLICY`, `IFLA_BOND_RESEND_IGMP` and
+`IFLA_BOND_MIN_LINKS`; options for machinery that does not exist (ARP
+monitoring, LACP parameters, peer notifiers, up/down delays) are
+-EOPNOTSUPP except at their no-op defaults, and modes `802.3ad` /
+`balance-tlb` / `balance-alb` are -EOPNOTSUPP (no LACP or load/ARP
+balancing yet; an out-of-range mode is -EINVAL). A mode change needs the
+bond down with no slaves (-EBUSY otherwise).
+
+- Enslave / release (`bonding::enslave` / `release_slave`, from
+  `IFLA_MASTER` in `RTM_NEWLINK` / `RTM_SETLINK`; index 0 is `nomaster`,
+  a non-bond master -EOPNOTSUPP): the slave must be Ethernet, down and
+  masterless (-EBUSY up or already mastered, including when another upper
+  device holds its `rx_handler`). It takes the bond's address (the bond
+  takes the first slave's, `NET_ADDR_STOLEN`) and MTU; release restores
+  both. The adjacency is the master link (`netdev_adj`), so `IFLA_MASTER`
+  dumps and the master dump filter see it.
+- Transmit (the device's send hook): usable slaves are up with carrier
+  (carrier never reported counts as present); none usable drops the
+  frame. `balance-rr` round-robins, `active-backup` uses the active
+  slave (the primary when usable), `balance-xor` hashes by
+  `xmit_hash_policy` (layer2 / layer2+3 / layer3+4; encap policies hash
+  as their inner equivalents), `broadcast` sends on every usable slave.
+  Offloads are the slaves' intersection; an offload a chosen slave lost
+  after the stack built the frame is done in software (TSO segmented,
+  L4 checksum completed).
+- Receive: the slave's `rx_handler` (`bond_handle_frame`) delivers on
+  the bond device; a down bond drops, and in active-backup a frame on a
+  non-active slave drops.
+- Carrier is present while usable slaves exceed `min_links`
+  (`bond_set_carrier`); slave up/down/carrier/feature events re-derive
+  carrier, the active slave (`NETDEV_BONDING_FAILOVER` on change) and
+  the offload intersection. `miimon` is stored and reported; failover is
+  driven by carrier events directly (no MII poll timer). MTU, address
+  and promiscuity/allmulti changes on the bond propagate to the slaves.
+  `RTM_DELLINK` releases every slave, then unregisters.
+- `ip -d link show`: `bond_fill_info` (`IFLA_BOND_MODE`, `ACTIVE_SLAVE`,
+  `MIIMON`, `PRIMARY`, `XMIT_HASH_POLICY`, `RESEND_IGMP`, `MIN_LINKS`,
+  and the fixed defaults of the unimplemented options).
+- Not yet: sysfs `bonding/*` and `/sys/class/net/bonding_masters`,
+  `/proc/net/bonding/<dev>`, ARP monitoring, `fail_over_mac`, peer
+  notifiers, 802.3ad/tlb/alb (remainder of #4060).
 
 ### Receive pumps in softirq context (`napi`)
 

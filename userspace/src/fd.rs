@@ -976,6 +976,41 @@ impl FdTable {
         Some(target as u32)
     }
 
+    /// Install a transferred file at one exact slot, atomically replacing
+    /// that slot — `SECCOMP_ADDFD_FLAG_SETFD`, whose man page is explicit
+    /// that an already-open target descriptor "will be replaced". The
+    /// outer `None` refuses the install (the slot is reserved for an
+    /// in-flight fanotify event, or at/above RLIMIT_NOFILE, which Linux
+    /// answers `-EBADF` for a named descriptor); otherwise the file the
+    /// replaced slot held, for [`close_files`] once the table lock is
+    /// dropped, exactly as [`FdTable::duplicate_to`] returns it.
+    pub(crate) fn open_transferred_at(
+        &mut self,
+        newfd: u32,
+        ops: Arc<dyn FileOps>,
+        description: Description,
+        status_flags: u32,
+        flags: u32,
+    ) -> Option<Option<ClosedFile>> {
+        if self.reserved.contains(&newfd) || u64::from(newfd) >= self.nofile_limit {
+            return None;
+        }
+        let entry = FdEntry {
+            ops,
+            offset: description.state.lock().offset,
+            flags,
+            status_flags,
+        };
+        let new = newfd as usize;
+        let replaced = self.slots.get_mut(new).and_then(Option::take);
+        let replaced = replaced.map(|entry| {
+            let description = self.descriptions[new].take();
+            self.closed(entry, description)
+        });
+        self.set_with_description(newfd, entry, description);
+        Some(replaced)
+    }
+
     /// Remove the entry at `fd`, for a system call that fails after it made the
     /// descriptor. A file that was in use goes through [`FdTable::take`] and
     /// [`close_files`]. Returns `true` if it existed.

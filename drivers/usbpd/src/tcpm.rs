@@ -17,6 +17,18 @@
 //! - The async port-driving task that picks sink or source based on
 //!   what the chip reports, and announces contracts on the console.
 //!
+//! The negotiated revision (`negotiated_rev`, Linux tcpm's field
+//! of the same name) is taken from the sink's Request header via
+//! `SpecRev::negotiate` and stamped on every header this engine
+//! sends after that point, instead of always claiming Rev 3.0 to
+//! a Rev 2.0 partner. In `SRC_READY`, Get_Revision is answered
+//! with the Revision data message, Get_Source_Cap re-sends
+//! Source_Capabilities, Alert/Battery_Status are accepted, and
+//! any other control message gets the negotiated-revision
+//! unsupported reply (Not_Supported at Rev 3.0, Reject below —
+//! Linux tcpm's rule); Ping/GoodCRC are ignored. This mirrors
+//! the sink engine's Ready handling in `narf_usbpd::tcpm`.
+//!
 //! Linux's `drivers/usb/typec/tcpm/tcpm.c::tcpm_state_machine` packs
 //! all of this into one giant `switch`; we split source/sink because
 //! the existing sink-only engine already lives upstream in
@@ -43,8 +55,8 @@ use narf_capabilities::{Cap, CapError, Grant, NoopOp};
 use narf_lib::sync::IrqSafeSpinLock;
 use narf_usbpd::message::{
     decode_message, encode_message, AvsRdo, BistDataObject, BistMode, CtrlMsg, DataMsg, DataRole,
-    EprModeAction, EprModeDataObject, FixedRdo, Header, PowerRole, ProgrammableRdo, SourcePdo,
-    SpecRev,
+    EprModeAction, EprModeDataObject, FixedRdo, Header, PowerRole, ProgrammableRdo,
+    RevisionDataObject, SourcePdo, SpecRev,
 };
 use narf_usbpd::tcpc::{CcState, CcStatus, PortRole, Tcpc, TcpcError, VconnPin};
 use narf_usbpd::tcpm::{Contract, SinkPort, SinkState, StepOutcome};
@@ -198,6 +210,11 @@ pub struct SourcePort {
     /// EPR contract triple stashed on EPR_Request Accept, consumed
     /// by TransitionSupply: (object position, voltage mV, current mA).
     pending_epr_contract: IrqSafeSpinLock<Option<(u8, u32, u32)>>,
+    /// Negotiated specification revision (Linux tcpm
+    /// `negotiated_rev`): R3_0 until the partner's Request header
+    /// says otherwise. Stored as the `SpecRev` discriminant
+    /// (header encoding).
+    negotiated_rev: AtomicU8,
 }
 
 impl SourcePort {
@@ -218,6 +235,7 @@ impl SourcePort {
             last_rdo_epr_capable: AtomicU8::new(0),
             epr_entry: IrqSafeSpinLock::new(SourceEprEntry::new()),
             pending_epr_contract: IrqSafeSpinLock::new(None),
+            negotiated_rev: AtomicU8::new(SpecRev::R3_0 as u8),
         }
     }
 
@@ -230,6 +248,16 @@ impl SourcePort {
 
     pub fn contract(&self) -> Option<Contract> {
         *self.contract.lock()
+    }
+
+    /// The negotiated specification revision with the current
+    /// partner (R3_0 before its Request arrives).
+    pub fn negotiated_rev(&self) -> SpecRev {
+        match self.negotiated_rev.load(Ordering::Acquire) {
+            0 => SpecRev::R1_0,
+            1 => SpecRev::R2_0,
+            _ => SpecRev::R3_0,
+        }
     }
 
     /// Return the port to its freshly-constructed state: `Startup`
@@ -250,6 +278,8 @@ impl SourcePort {
         self.cable_epr_capable.store(0, Ordering::Release);
         self.last_rdo_epr_capable.store(0, Ordering::Release);
         *self.epr_entry.lock() = SourceEprEntry::new();
+        self.negotiated_rev
+            .store(SpecRev::R3_0 as u8, Ordering::Release);
         self.set_state(SourceState::Startup);
     }
 
@@ -308,6 +338,16 @@ impl SourcePort {
     pub fn set_vconn_supplier(&self, supplying: bool) {
         self.is_vconn_supplier
             .store(if supplying { 1 } else { 0 }, Ordering::Release);
+    }
+
+    /// Set the negotiated revision directly. Same carry-across-a-
+    /// swap rationale as `set_dfp`: the revision is negotiated
+    /// with the partner, not with the power role, so the source
+    /// engine taking over after a PR_Swap must advertise caps at
+    /// the revision the sink engine already negotiated instead
+    /// of re-claiming R3_0 to a Rev 2.0 partner.
+    pub fn set_negotiated_rev(&self, rev: SpecRev) {
+        self.negotiated_rev.store(rev as u8, Ordering::Release);
     }
 
     fn set_state(&self, s: SourceState) {
@@ -372,6 +412,10 @@ impl SourcePort {
                 self.epr_mode.store(0, Ordering::Release);
                 self.last_rdo_epr_capable.store(0, Ordering::Release);
                 *self.epr_entry.lock() = SourceEprEntry::new();
+                // negotiated_rev deliberately survives Startup:
+                // it is port-level state carried across a PR_Swap
+                // (and known across a Soft_Reset renegotiation);
+                // only detach reset() returns it to R3_0.
                 self.set_state(SourceState::Discovery);
                 Ok(SourceStepOutcome::Advanced(SourceState::Discovery))
             }
@@ -411,6 +455,18 @@ impl SourcePort {
     }
 
     fn step_send_capabilities(&self) -> Result<SourceStepOutcome, SourceError> {
+        self.send_capabilities()?;
+        self.set_state(SourceState::NegotiateCapability);
+        Ok(SourceStepOutcome::Advanced(
+            SourceState::NegotiateCapability,
+        ))
+    }
+
+    /// Emit Source_Capabilities at the negotiated revision. The
+    /// first emission precedes any partner header, so it goes out
+    /// at our own R3_0; a Get_Source_Cap re-send in Ready uses
+    /// the revision negotiated from the partner's Request.
+    fn send_capabilities(&self) -> Result<(), SourceError> {
         let pdos: Vec<SourcePdo> = self.policy.lock().advertised_pdos();
         if pdos.is_empty() {
             // Empty source policy is a configuration bug — fail loud
@@ -422,17 +478,14 @@ impl SourcePort {
             DataMsg::SourceCapabilities,
             self.data_role(),
             PowerRole::Source,
-            SpecRev::R3_0,
+            self.negotiated_rev(),
             self.next_msg_id(),
             pdos.len() as u8,
         );
         let objs: Vec<u32> = pdos.iter().map(|p| p.encode()).collect();
         let frame = encode_message(h, &objs);
         self.tcpc.transmit(&frame)?;
-        self.set_state(SourceState::NegotiateCapability);
-        Ok(SourceStepOutcome::Advanced(
-            SourceState::NegotiateCapability,
-        ))
+        Ok(())
     }
 
     fn step_negotiate(&self) -> Result<SourceStepOutcome, SourceError> {
@@ -455,6 +508,30 @@ impl SourcePort {
             self.set_state(SourceState::HardReset);
             return Err(SourceError::Protocol);
         }
+        self.handle_request(&h, &objs, SourceState::NegotiateCapability)
+    }
+
+    /// Evaluate a sink Request (initial negotiation, or a
+    /// renegotiation Request arriving in `SRC_READY` after
+    /// Get_Source_Cap, §8.3.3.2). Accept moves to
+    /// TransitionSupply; Wait/Reject return to `reject_state` —
+    /// NegotiateCapability initially, Ready on renegotiation so
+    /// the existing explicit contract stays live.
+    fn handle_request(
+        &self,
+        h: &Header,
+        objs: &[u32],
+        reject_state: SourceState,
+    ) -> Result<SourceStepOutcome, SourceError> {
+        // Negotiate the revision from the partner's header
+        // (Linux tcpm `negotiated_rev`): a Rev 2.0 sink gets
+        // Rev 2.0 headers from us, and a Rev 1.0 header is
+        // refused outright, mirroring the sink engine.
+        let Some(rev) = SpecRev::R3_0.negotiate(h.spec_rev) else {
+            self.set_state(SourceState::HardReset);
+            return Err(SourceError::Protocol);
+        };
+        self.negotiated_rev.store(rev as u8, Ordering::Release);
         // Pick the right RDO type by inspecting the targeted PDO.
         // Augmented PDOs use a Programmable RDO (§6.4.2.5); everything
         // else uses a Fixed RDO. Object position is bits 31..28
@@ -489,14 +566,14 @@ impl SourcePort {
         };
         let (reply_ctrl, next_state) = match decision {
             RequestDecision::Accept => (CtrlMsg::Accept, SourceState::TransitionSupply),
-            RequestDecision::Wait => (CtrlMsg::Wait, SourceState::NegotiateCapability),
-            RequestDecision::Reject => (CtrlMsg::Reject, SourceState::NegotiateCapability),
+            RequestDecision::Wait => (CtrlMsg::Wait, reject_state),
+            RequestDecision::Reject => (CtrlMsg::Reject, reject_state),
         };
         let h_reply = Header::control(
             reply_ctrl,
             self.data_role(),
             PowerRole::Source,
-            SpecRev::R3_0,
+            self.negotiated_rev(),
             self.next_msg_id(),
         );
         let frame = encode_message(h_reply, &[]);
@@ -567,7 +644,7 @@ impl SourcePort {
             CtrlMsg::PsRdy,
             self.data_role(),
             PowerRole::Source,
-            SpecRev::R3_0,
+            self.negotiated_rev(),
             self.next_msg_id(),
         );
         let frame = encode_message(h, &[]);
@@ -584,9 +661,11 @@ impl SourcePort {
 
     // ── Ready-state inbound handling ───────────────────────────────
 
-    /// In `SRC_READY` the partner may send PR_Swap (more inbound
-    /// messages are wired in subsequent Stage-2 commits). Drain at
-    /// most one inbound message per step; if there's nothing we idle.
+    /// In `SRC_READY` the partner may send swaps, SoftReset,
+    /// Get_Revision, Get_Source_Cap, Alert/Battery_Status, or
+    /// EPR_Mode/EPR_Request. Drain at most one inbound message
+    /// per step; if there's nothing we idle. Any other control
+    /// message gets the negotiated-revision unsupported reply.
     fn step_ready_or_handle_inbound(&self) -> Result<SourceStepOutcome, SourceError> {
         let buf = match self.tcpc.receive() {
             Ok(b) => b,
@@ -599,8 +678,25 @@ impl SourcePort {
             // BIST is the only other inbound data message we handle
             // in Ready; anything else is a protocol violation.
             match DataMsg::from_u8(h.msg_type) {
+                // Renegotiation Request (§8.3.3.2: SRC_READY ->
+                // SRC_NEGOTIATE_CAPABILITY), e.g. after the sink
+                // asked Get_Source_Cap. Reject/Wait keep the
+                // existing contract and stay in Ready.
+                Some(DataMsg::Request) if !objs.is_empty() => {
+                    return self.handle_request(&h, &objs, SourceState::Ready);
+                }
                 Some(DataMsg::EprMode) => return self.handle_epr_mode(&objs),
                 Some(DataMsg::EprRequest) => return self.handle_epr_request(&objs),
+                // Alert (§6.4.5) and Battery_Status (§6.4.4) are
+                // legal unsolicited sink-to-source reports in
+                // Ready and take no reply. Accept-and-drop for
+                // now: recording them for the Type-C class /
+                // power-supply surface is a remainder (#3719),
+                // but Hard Resetting a compliant sink for
+                // sending one is wrong.
+                Some(DataMsg::Alert) | Some(DataMsg::BatteryStatus) => {
+                    return Ok(SourceStepOutcome::Idle(SourceState::Ready));
+                }
                 Some(DataMsg::Bist) if !objs.is_empty() => {
                     if let Some(bdo) = BistDataObject::decode(objs[0]) {
                         if matches!(bdo.mode, BistMode::CarrierMode2 | BistMode::TestData) {
@@ -627,7 +723,44 @@ impl SourcePort {
                 self.set_state(SourceState::Startup);
                 Ok(SourceStepOutcome::Advanced(SourceState::Startup))
             }
-            _ => Ok(SourceStepOutcome::Idle(SourceState::Ready)),
+            Some(CtrlMsg::GetRevision) => {
+                // §6.3.21: answer with the Revision data message
+                // carrying our RMDO (Rev 3.1 / Version 1.8),
+                // mirroring the sink engine.
+                let h = Header::data(
+                    DataMsg::Revision,
+                    self.data_role(),
+                    PowerRole::Source,
+                    self.negotiated_rev(),
+                    self.next_msg_id(),
+                    1,
+                );
+                let frame = encode_message(h, &[RevisionDataObject::CURRENT.encode()]);
+                self.tcpc.transmit(&frame)?;
+                Ok(SourceStepOutcome::Idle(SourceState::Ready))
+            }
+            Some(CtrlMsg::GetSourceCap) => {
+                // §6.3.7: re-send Source_Capabilities; the
+                // explicit contract is unchanged until the sink
+                // follows with a renegotiation Request in Ready.
+                self.send_capabilities()?;
+                Ok(SourceStepOutcome::Idle(SourceState::Ready))
+            }
+            // Ping is a legacy keep-alive and GoodCRC belongs to
+            // the protocol layer; neither takes a PE reply.
+            Some(CtrlMsg::Ping) | Some(CtrlMsg::GoodCrc) => {
+                Ok(SourceStepOutcome::Idle(SourceState::Ready))
+            }
+            _ => {
+                // Unsupported/unrecognized in Ready (Get_Sink_Cap
+                // — we carry no sink PDO list — Get_Status,
+                // battery, country codes, ...): Linux tcpm
+                // answers Not_Supported at Rev 3.0, Reject below
+                // it — never silence, which leaves the partner's
+                // AMS to time out.
+                self.send_control(self.negotiated_rev().unsupported_reply())?;
+                Ok(SourceStepOutcome::Idle(SourceState::Ready))
+            }
         }
     }
 
@@ -636,7 +769,7 @@ impl SourcePort {
             msg,
             self.data_role(),
             PowerRole::Source,
-            SpecRev::R3_0,
+            self.negotiated_rev(),
             self.next_msg_id(),
         );
         let frame = encode_message(h, &[]);
@@ -649,7 +782,7 @@ impl SourcePort {
             DataMsg::EprMode,
             self.data_role(),
             PowerRole::Source,
-            SpecRev::R3_0,
+            self.negotiated_rev(),
             self.next_msg_id(),
             1,
         );
@@ -1228,6 +1361,7 @@ impl TcpmPort {
                         self.source.set_dfp(self.sink.is_dfp());
                         self.source
                             .set_vconn_supplier(self.sink.is_vconn_supplier());
+                        self.source.set_negotiated_rev(self.sink.negotiated_rev());
                         self.set_state(PortState::AttachedSrc);
                         PortStepOutcome::RoleSwapped(PortState::AttachedSrc)
                     }
@@ -1264,6 +1398,7 @@ impl TcpmPort {
                         self.sink.set_dfp(self.source.is_dfp());
                         self.sink
                             .set_vconn_supplier(self.source.is_vconn_supplier());
+                        self.sink.set_negotiated_rev(self.source.negotiated_rev());
                         self.set_state(PortState::AttachedSnk);
                         PortStepOutcome::RoleSwapped(PortState::AttachedSnk)
                     }
@@ -1408,7 +1543,8 @@ pub(crate) mod tests {
     use narf_kernel_test::{kernel_test_in, TestResult};
     use narf_usbpd::message::{
         AvsRdo, BistDataObject, BistMode, CtrlMsg, DataMsg, DataRole, EprEnterFailedReason,
-        EprModeAction, EprModeDataObject, FixedRdo, Header, PowerRole, ProgrammableRdo, SpecRev,
+        EprModeAction, EprModeDataObject, FixedRdo, Header, PowerRole, ProgrammableRdo,
+        RevisionDataObject, SpecRev,
     };
     use narf_usbpd::tcpc::{CcState, CcStatus, PortRole, Tcpc, TcpcError, VconnPin};
 
@@ -3065,4 +3201,174 @@ pub(crate) mod tests {
         "drivers/usbpd/tcpm-typec-sync",
         smoke_tcpm_state_sync_feeds_typec_connector
     );
+
+    fn smoke_source_negotiated_rev_r2_ready_replies() -> TestResult {
+        // Rev 2.0 sink: its Request header negotiates the source
+        // down (Linux tcpm negotiated_rev), Accept/PS_RDY and
+        // every Ready reply carry R2_0, Get_Revision/Get_Source_Cap
+        // are answered, and an unsupported control message gets
+        // Reject — Not_Supported does not exist below Rev 3.0.
+        let (chip, port) = fresh_source_port();
+        let cap = narf_usbpd::bootstrap_usbpd_authority();
+        for _ in 0..3 {
+            let _ = port.step(&cap).unwrap();
+        }
+        if port.state() != SourceState::NegotiateCapability {
+            return TestResult::Fail("did not reach NegotiateCapability");
+        }
+        let rdo = FixedRdo {
+            object_position: 1,
+            op_current_ma: 1500,
+            max_op_current_ma: 1500,
+            give_back: false,
+            usb_comms: true,
+            no_usb_suspend: true,
+            cap_mismatch: false,
+            epr_mode_capable: false,
+        };
+        let h = Header::data(
+            DataMsg::Request,
+            DataRole::Ufp,
+            PowerRole::Sink,
+            SpecRev::R2_0,
+            0,
+            1,
+        );
+        chip.enqueue_rx(encode_message(h, &[rdo.encode()]));
+        let _ = port.step(&cap).unwrap(); // Accept
+        let _ = port.step(&cap).unwrap(); // PS_RDY -> Ready
+        if port.state() != SourceState::Ready {
+            return TestResult::Fail("did not reach SRC_READY");
+        }
+        if port.negotiated_rev() != SpecRev::R2_0 {
+            return TestResult::Fail("negotiated_rev did not drop to R2_0");
+        }
+        let sent = chip.sent();
+        // sent[0] = caps (R3_0, pre-negotiation), [1] Accept, [2] PS_RDY.
+        for frame in &sent[1..3] {
+            let (h, _) = decode_message(frame).expect("decode");
+            if h.spec_rev != SpecRev::R2_0 {
+                return TestResult::Fail("Accept/PS_RDY not stamped R2_0");
+            }
+        }
+        // Get_Revision -> Revision data message with our RMDO.
+        chip.enqueue_rx(partner_ctrl_frame(CtrlMsg::GetRevision));
+        let _ = port.step(&cap).unwrap();
+        let sent = chip.sent();
+        let (h, objs) = decode_message(sent.last().unwrap()).expect("decode");
+        if DataMsg::from_u8(h.msg_type) != Some(DataMsg::Revision)
+            || h.spec_rev != SpecRev::R2_0
+            || objs.first().copied() != Some(RevisionDataObject::CURRENT.encode())
+        {
+            return TestResult::Fail("Get_Revision not answered with RMDO at R2_0");
+        }
+        // Get_Source_Cap -> Source_Capabilities re-sent at R2_0.
+        chip.enqueue_rx(partner_ctrl_frame(CtrlMsg::GetSourceCap));
+        let _ = port.step(&cap).unwrap();
+        let sent = chip.sent();
+        let (h, objs) = decode_message(sent.last().unwrap()).expect("decode");
+        if DataMsg::from_u8(h.msg_type) != Some(DataMsg::SourceCapabilities)
+            || h.spec_rev != SpecRev::R2_0
+            || objs.is_empty()
+        {
+            return TestResult::Fail("Get_Source_Cap not answered with caps at R2_0");
+        }
+        if port.state() != SourceState::Ready {
+            return TestResult::Fail("Get_Source_Cap left Ready");
+        }
+        // Unsupported in Ready at R2_0 -> Reject, never silence.
+        chip.enqueue_rx(partner_ctrl_frame(CtrlMsg::GetStatus));
+        let _ = port.step(&cap).unwrap();
+        let sent = chip.sent();
+        let (h, _) = decode_message(sent.last().unwrap()).expect("decode");
+        if CtrlMsg::from_u8(h.msg_type) != Some(CtrlMsg::Reject) {
+            return TestResult::Fail("unsupported at R2_0 should Reject");
+        }
+        // Alert is a legal unsolicited report: accepted, no reply,
+        // no Hard Reset. Ping likewise takes no PE reply.
+        let tx_before = chip.sent().len();
+        let h = Header::data(
+            DataMsg::Alert,
+            DataRole::Ufp,
+            PowerRole::Sink,
+            SpecRev::R2_0,
+            1,
+            1,
+        );
+        chip.enqueue_rx(encode_message(h, &[0]));
+        let _ = port.step(&cap).unwrap();
+        chip.enqueue_rx(partner_ctrl_frame(CtrlMsg::Ping));
+        let _ = port.step(&cap).unwrap();
+        if chip.sent().len() != tx_before || port.state() != SourceState::Ready {
+            return TestResult::Fail("Alert/Ping should be accepted silently in Ready");
+        }
+        // Renegotiation Request in Ready (the Get_Source_Cap
+        // follow-up): Accept at R2_0, then PS_RDY locks the new
+        // 1 A contract.
+        let rdo = FixedRdo {
+            op_current_ma: 1000,
+            max_op_current_ma: 1000,
+            ..rdo
+        };
+        let h = Header::data(
+            DataMsg::Request,
+            DataRole::Ufp,
+            PowerRole::Sink,
+            SpecRev::R2_0,
+            2,
+            1,
+        );
+        chip.enqueue_rx(encode_message(h, &[rdo.encode()]));
+        let _ = port.step(&cap).unwrap();
+        if port.state() != SourceState::TransitionSupply {
+            return TestResult::Fail("Ready renegotiation Request not Accepted");
+        }
+        match port.step(&cap).unwrap() {
+            SourceStepOutcome::Ready { contract } if contract.op_current_ma == 1000 => {}
+            _ => return TestResult::Fail("renegotiation did not lock 1 A contract"),
+        }
+        TestResult::Pass
+    }
+    kernel_test_in!(
+        "drivers/usbpd/tcpm",
+        smoke_source_negotiated_rev_r2_ready_replies
+    );
+
+    fn smoke_source_refuses_rev1_request() -> TestResult {
+        // A Rev 1.0 Request header is refused (Hard Reset path),
+        // mirroring the sink engine's Rev 1.0 caps refusal.
+        let (chip, port) = fresh_source_port();
+        let cap = narf_usbpd::bootstrap_usbpd_authority();
+        for _ in 0..3 {
+            let _ = port.step(&cap).unwrap();
+        }
+        let rdo = FixedRdo {
+            object_position: 1,
+            op_current_ma: 1500,
+            max_op_current_ma: 1500,
+            give_back: false,
+            usb_comms: true,
+            no_usb_suspend: true,
+            cap_mismatch: false,
+            epr_mode_capable: false,
+        };
+        let h = Header::data(
+            DataMsg::Request,
+            DataRole::Ufp,
+            PowerRole::Sink,
+            SpecRev::R1_0,
+            0,
+            1,
+        );
+        chip.enqueue_rx(encode_message(h, &[rdo.encode()]));
+        match port.step(&cap) {
+            Err(SourceError::Protocol) => {}
+            _ => return TestResult::Fail("Rev 1.0 Request should error"),
+        }
+        if port.state() != SourceState::HardReset {
+            return TestResult::Fail("Rev 1.0 Request should enter HardReset");
+        }
+        TestResult::Pass
+    }
+    kernel_test_in!("drivers/usbpd/tcpm", smoke_source_refuses_rev1_request);
 }

@@ -97,7 +97,8 @@ fn run_band(
         assert!(updates.is_empty(), "priority update outside a raise");
         seen.extend(full.into_iter().map(|(_, priority)| priority));
         service_contexts(w, &mut registered, true);
-        if fence.result().is_some() {
+        // The fence signals at the breadcrumb; retirement follows it.
+        if fence.result().is_some() && gt.contexts_retired() {
             break;
         }
     }
@@ -360,7 +361,9 @@ fn smoke_i915_priority_raise_reaches_the_registered_job_through_the_next_request
         assert_eq!(gt.poll(now), Poll::Ready(Ok(GtState::SchedulingReady)));
         assert!(priority_policies(&w).1.is_empty());
         service_contexts(&w, &mut registered, false);
-        if first.result().is_some() {
+        // The fence signals at the breadcrumb; the context stays busy until
+        // it retires.
+        if first.result().is_some() && gt.contexts_retired() {
             break;
         }
     }

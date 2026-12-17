@@ -41,6 +41,80 @@ kernel_test_in!(
     smoke_evdev_lifecycle_observer_can_query_router
 );
 
+/// Tracker #3723: the input core tracks current key/switch/
+/// sound/abs/MT-slot state for EVIOCGKEY/GSW/GSND/GABS/
+/// GMTSLOTS — a held key, closed lid, live contact and axis
+/// value must read back, and releases must clear them.
+fn smoke_evdev_device_state_tracks_events() -> TestResult {
+    use crate::evdev::{DeviceCaps, EvdevEvent, EventType, Router};
+    let router = Router::new();
+    let mut caps = DeviceCaps::new();
+    caps.add_key(30); // KEY_A
+    caps.add_sw(crate::sw::SW_LID);
+    caps.add_abs_info(
+        crate::abs::ABS_MT_SLOT,
+        crate::AxisInfo {
+            min: 0,
+            max: 4,
+            fuzz: 0,
+            flat: 0,
+            res: 0,
+        },
+    );
+    if !caps.has(EventType::Sw, crate::sw::SW_LID) {
+        return TestResult::Fail("add_sw must declare EV_SW cap");
+    }
+    let (id, node) = router.register_device(caps);
+    let ev = |type_, code, value| EvdevEvent {
+        time: 0,
+        type_,
+        code,
+        value,
+    };
+    node.dispatch(ev(EventType::Key, 30, 1));
+    node.dispatch(ev(EventType::Key, 30, 2)); // autorepeat: still held
+    node.dispatch(ev(EventType::Sw, crate::sw::SW_LID, 1));
+    node.dispatch(ev(EventType::Abs, crate::abs::ABS_X, 1234));
+    node.dispatch(ev(EventType::Abs, crate::abs::ABS_MT_SLOT, 2));
+    node.dispatch(ev(EventType::Abs, crate::abs::ABS_MT_TRACKING_ID, 77));
+    node.dispatch(ev(EventType::Abs, crate::abs::ABS_MT_POSITION_X, 500));
+    let st = match router.device_state(id) {
+        Some(st) => st,
+        None => return TestResult::Fail("device_state missing"),
+    };
+    if !st.key.get(30) || !st.sw.get(crate::sw::SW_LID) {
+        return TestResult::Fail("held key / closed lid must read back");
+    }
+    if st.abs[crate::abs::ABS_X as usize] != 1234 {
+        return TestResult::Fail("ABS_X value must read back");
+    }
+    match st.mt_slot_values(crate::abs::ABS_MT_TRACKING_ID, 5) {
+        Some(v) if v == [-1, -1, 77, -1, -1] => {}
+        _ => return TestResult::Fail("MT tracking ids per slot wrong"),
+    }
+    match st.mt_slot_values(crate::abs::ABS_MT_POSITION_X, 5) {
+        Some(v) if v[2] == 500 => {}
+        _ => return TestResult::Fail("MT position per slot wrong"),
+    }
+    if st.mt_slot_values(crate::abs::ABS_X, 5).is_some() {
+        return TestResult::Fail("non-MT axis must refuse GMTSLOTS");
+    }
+    node.dispatch(ev(EventType::Key, 30, 0));
+    node.dispatch(ev(EventType::Sw, crate::sw::SW_LID, 0));
+    node.dispatch(ev(EventType::Abs, crate::abs::ABS_MT_TRACKING_ID, -1));
+    let st = node.device_state();
+    if st.key.get(30) || st.sw.get(crate::sw::SW_LID) {
+        return TestResult::Fail("release/open must clear state");
+    }
+    match st.mt_slot_values(crate::abs::ABS_MT_TRACKING_ID, 5) {
+        Some(v) if v.iter().all(|t| *t == -1) => {}
+        _ => return TestResult::Fail("contact release must clear tracking id"),
+    }
+    router.unregister_device(id);
+    TestResult::Pass
+}
+kernel_test_in!("input/evdev", smoke_evdev_device_state_tracks_events);
+
 fn smoke_input_ring_push_pop_round_trip() -> TestResult {
     use crate::{EventRing, InputEvent, KeyCode, KeyEvent, Modifiers};
     let r = EventRing::new(4);

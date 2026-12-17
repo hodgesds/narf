@@ -3424,7 +3424,13 @@ impl NetIfaceSnapshot {
         // `TCQ_F_NOLOCK` (`nolock_qdisc_is_empty`); `pfifo` bypasses on an
         // empty queue when its limit is at least one (`__fifo_init`).
         let can_bypass = match kind {
-            crate::txq::QdiscKind::Pfifo => txq.qdisc_limit() >= 1 && txq.qdisc_len() == 0,
+            crate::txq::QdiscKind::Pfifo | crate::txq::QdiscKind::PfifoHeadDrop => {
+                txq.qdisc_limit() >= 1 && txq.qdisc_len() == 0
+            }
+            // `bfifo` gets no `TCQ_F_CAN_BYPASS` (`__fifo_init` sets it
+            // only for the packet-limited kinds): a bypassed frame would
+            // escape the byte limit.
+            crate::txq::QdiscKind::Bfifo => false,
             // `fq_codel` has no `TCQ_F_CAN_BYPASS`: every frame is
             // classified into a flow and timestamped at enqueue.
             // `fq` likewise: a bypassed frame would escape its EDT.

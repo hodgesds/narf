@@ -93,7 +93,8 @@ fn run_hint(
                 "firmware enqueue alone acknowledged scheduling"
             );
         }
-        if fence.result().is_some() {
+        // The fence signals at the breadcrumb; retirement follows it.
+        if fence.result().is_some() && gt.contexts_retired() {
             break;
         }
     }

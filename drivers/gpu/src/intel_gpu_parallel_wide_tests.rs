@@ -438,6 +438,10 @@ fn smoke_parallel_wide_last_lane_faults_and_cancel_retain_all_dma_until_reset() 
             let owned = owned_allocations(&w, &group);
             let retained = arena.live_allocations();
             let last = group.images[usize::from(width - 1)];
+            // Cases 0 and 1 run every lane: their breadcrumbs and join complete
+            // the fence (Linux xe_hw_fence_signaled) before the head proof or
+            // capture fails retirement. The rest never complete.
+            let crumb = failure < 2;
             match failure {
                 0 => w.0.borrow().memory[&last].borrow_mut()[1024 + 5] = 0,
                 1 => w.0.borrow().memory[&last].borrow_mut()[1025] = 0,
@@ -491,7 +495,9 @@ fn smoke_parallel_wide_last_lane_faults_and_cancel_retain_all_dma_until_reset() 
                 }
             }
             assert!(lost, "width{width} failure{failure} silently accepted");
-            assert!(context.busy() && context.banned() && fence.result().is_none());
+            assert!(
+                context.busy() && context.banned() && fence.result() == crumb.then_some(Ok(()))
+            );
             assert_eq!(context.reset_stats(), (0, 0));
             assert_eq!(arena.live_allocations(), retained);
             assert!(owned
@@ -499,7 +505,11 @@ fn smoke_parallel_wide_last_lane_faults_and_cancel_retain_all_dma_until_reset() 
                 .all(|base| w.0.borrow().memory.contains_key(base)));
             assert!(weak.iter().all(|object| object.upgrade().is_some()));
             hardware_stop(&mut gt, &w, ack);
-            assert_eq!(fence.result(), Some(Err(JobError::Reset)));
+            // A signalled fence keeps its first result through the full reset.
+            assert_eq!(
+                fence.result(),
+                Some(if crumb { Ok(()) } else { Err(JobError::Reset) })
+            );
             assert_eq!(context.reset_stats(), (0, 1));
             assert!(owned
                 .iter()

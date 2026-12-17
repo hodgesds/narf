@@ -41,6 +41,7 @@ pub mod vsock_pci;
 
 mod blk_mq_tests;
 mod e2e_tests;
+mod mmio_tests;
 mod queue_tests;
 mod tests;
 
@@ -370,6 +371,60 @@ impl VirtioMmioDevice {
         }
         compiler_fence(Ordering::SeqCst);
     }
+
+    /// The full 64-bit device-feature bitmap (VirtIO 1.2 §4.2.2):
+    /// `DeviceFeaturesSel` picks the 32-bit word `DeviceFeatures`
+    /// returns, so word 1 — where VERSION_1 (bit 32) and
+    /// ACCESS_PLATFORM (bit 33) live — needs its own select+read.
+    /// Linux `vm_get_features` does exactly this pair of reads.
+    pub fn read_device_features(&self) -> u64 {
+        self.write_u32(Self::REG_DEVICE_FEATURES_SEL, 0);
+        let lo = self.read_u32(Self::REG_DEVICE_FEATURES) as u64;
+        self.write_u32(Self::REG_DEVICE_FEATURES_SEL, 1);
+        let hi = self.read_u32(Self::REG_DEVICE_FEATURES) as u64;
+        lo | (hi << 32)
+    }
+
+    /// Write the full 64-bit driver-feature bitmap, low word first
+    /// (Linux `vm_set_features`).
+    pub fn write_driver_features(&self, features: u64) {
+        self.write_u32(Self::REG_DRIVER_FEATURES_SEL, 0);
+        self.write_u32(Self::REG_DRIVER_FEATURES, features as u32);
+        self.write_u32(Self::REG_DRIVER_FEATURES_SEL, 1);
+        self.write_u32(Self::REG_DRIVER_FEATURES, (features >> 32) as u32);
+    }
+
+    /// Current `Status` register (§4.2.2). After writing 0 the driver
+    /// must read it back until it reads 0 before touching the device
+    /// again (§3.1.1 step 1); `reset` below owns that wait.
+    pub fn status(&self) -> u32 {
+        self.read_u32(Self::REG_STATUS)
+    }
+
+    pub fn set_status(&self, status: u32) {
+        self.write_u32(Self::REG_STATUS, status);
+    }
+
+    /// Reset the device and wait for the reset to complete (status
+    /// reads back 0), bounded by `deadline`. `false` on timeout: the
+    /// device is wedged and must not be driven further. Linux
+    /// `virtio_mmio_reset` writes 0 and polls the same way.
+    pub fn reset(&self, deadline: narf_time::Deadline) -> bool {
+        self.set_status(0);
+        narf_scheduler::responsive_spin_until(|| self.status() == 0, deadline)
+    }
+
+    /// One 32-bit word of device-specific configuration at
+    /// `REG_CONFIG + off` (§4.2.2). Callers bracket multi-word reads
+    /// with `REG_CONFIG_GENERATION` (§2.4) so a config change cannot
+    /// tear the snapshot.
+    pub fn read_config_u32(&self, off: u64) -> u32 {
+        self.read_u32(Self::REG_CONFIG + off)
+    }
+
+    pub fn config_generation(&self) -> u32 {
+        self.read_u32(Self::REG_CONFIG_GENERATION)
+    }
 }
 
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
@@ -394,9 +449,26 @@ pub enum ProbeError {
 
 // Shared with `virtio_blk.ko` (`narf-drivers-virtio-blk`).
 pub use narf_drivers_virtio_blk::defs::{
-    VIRTIO_F_VERSION_1, VIRTIO_STATUS_ACKNOWLEDGE, VIRTIO_STATUS_DRIVER, VIRTIO_STATUS_DRIVER_OK,
-    VIRTIO_STATUS_FAILED, VIRTIO_STATUS_FEATURES_OK,
+    VIRTIO_F_ACCESS_PLATFORM, VIRTIO_F_VERSION_1, VIRTIO_STATUS_ACKNOWLEDGE, VIRTIO_STATUS_DRIVER,
+    VIRTIO_STATUS_DRIVER_OK, VIRTIO_STATUS_FAILED, VIRTIO_STATUS_FEATURES_OK,
 };
+
+/// The driver features to accept from a modern (VirtIO 1.x) device's
+/// `offered` bitmap, or `None` when the device does not offer
+/// `VIRTIO_F_VERSION_1` (a legacy-only device this transport cannot
+/// drive). Feature constants are bit *numbers*: VERSION_1 is bit 32
+/// and ACCESS_PLATFORM bit 33, so both live in the high feature word
+/// reached through the `*_FEATURES_SEL` registers — testing the low
+/// word against the number 32 tests bit 5 instead (for virtio-blk,
+/// `VIRTIO_BLK_F_RO`). Linux `virtio_finalize_features` applies the
+/// same rule: VERSION_1 is mandatory, everything else is
+/// `offered & want`.
+pub fn negotiate_features(offered: u64, want: u64) -> Option<u64> {
+    if offered & (1u64 << VIRTIO_F_VERSION_1) == 0 {
+        return None;
+    }
+    Some(offered & want)
+}
 
 // ── VirtioSkeletonDriver ────────────────────────────────────────────
 

@@ -530,3 +530,111 @@ fn smoke_sysfs_power_suspend_stats_formats() -> TestResult {
     }
 }
 kernel_test_in!("power/sysfs_power", smoke_sysfs_power_suspend_stats_formats);
+
+/// `pm_test` / `pm_print_times` / `pm_debug_messages`
+/// (`kernel/power/main.c`, `CONFIG_PM_DEBUG`): bracketed levels,
+/// EINVAL for unoffered labels (incl. Linux's `processors`/`core`,
+/// which NARF has no phase for), 0/1 switches.
+fn smoke_sysfs_power_pm_debug_knobs() -> TestResult {
+    crate::pm_debug::__reset_for_test();
+    let power = fresh_power();
+    let r = (|| {
+        if power.attr_show("pm_test").as_deref() != Some("[none] freezer devices platform\n") {
+            return Err("pm_test must list offered levels with [none] current");
+        }
+        if power.attr_store("pm_test", b"devices\n") != Some(Ok(()))
+            || power.attr_show("pm_test").as_deref() != Some("none freezer [devices] platform\n")
+            || crate::pm_debug::test_level() != crate::pm_debug::PmTestLevel::Devices
+        {
+            return Err("pm_test=devices must select the devices level");
+        }
+        for bad in [&b"processors"[..], b"core", b"bogus", b"devices ", b""] {
+            if power.attr_store("pm_test", bad) != Some(Err(FsError::InvalidData)) {
+                return Err("an unoffered pm_test level must be EINVAL");
+            }
+        }
+        for file in ["pm_print_times", "pm_debug_messages"] {
+            if power.attr_show(file).as_deref() != Some("0\n")
+                || power.attr_store(file, b"1\n") != Some(Ok(()))
+                || power.attr_show(file).as_deref() != Some("1\n")
+                || power.attr_store(file, b"2") != Some(Err(FsError::InvalidData))
+            {
+                return Err("pm debug switches must be 0/1");
+            }
+        }
+        if !crate::pm_debug::print_times() || !crate::pm_debug::debug_messages() {
+            return Err("the writes must reach the switches");
+        }
+        Ok(())
+    })();
+    crate::pm_debug::__reset_for_test();
+    match r {
+        Ok(()) => TestResult::Pass,
+        Err(e) => TestResult::Fail(e),
+    }
+}
+kernel_test_in!("power/sysfs_power", smoke_sysfs_power_pm_debug_knobs);
+
+/// `pm_test=devices`: suspend suspends devices, waits, resumes them
+/// and reports success instead of `NotImplemented`; `pm_print_times`
+/// times the callbacks. `pm_test=platform` likewise, past the
+/// framebuffer blank.
+fn smoke_pm_test_devices_and_platform_abort() -> TestResult {
+    use core::sync::atomic::{AtomicU32, Ordering};
+    use narf_capabilities::{Cap, Invoke};
+    static SUSPENDS: AtomicU32 = AtomicU32::new(0);
+    static RESUMES: AtomicU32 = AtomicU32::new(0);
+    fn on_suspend() -> Result<(), crate::device_pm::DeviceSuspendError> {
+        SUSPENDS.fetch_add(1, Ordering::SeqCst);
+        Ok(())
+    }
+    fn on_resume() -> Result<(), crate::device_pm::DeviceSuspendError> {
+        RESUMES.fetch_add(1, Ordering::SeqCst);
+        Ok(())
+    }
+    let _registry = crate::device_pm::__test_isolate_registry();
+    crate::suspend::__test_reset();
+    crate::pm_debug::__reset_for_test();
+    crate::pm_debug::__test_set_delay_ms(0);
+    crate::device_pm::register_device_pm("pm-test-dev", on_suspend, on_resume);
+    let cap: Cap<crate::Power, Invoke> = Cap::bootstrap();
+    let r = (|| {
+        crate::pm_debug::set_test_level(crate::pm_debug::PmTestLevel::Devices);
+        crate::pm_debug::set_print_times(true);
+        if crate::suspend::suspend(&cap) != Ok(()) {
+            return Err("pm_test=devices suspend must report success");
+        }
+        if SUSPENDS.load(Ordering::SeqCst) != 1 || RESUMES.load(Ordering::SeqCst) != 1 {
+            return Err("pm_test=devices must suspend then resume devices");
+        }
+        if crate::suspend::current_phase() != crate::suspend::SuspendPhase::Idle {
+            return Err("phase must return to Idle after pm_test");
+        }
+        if crate::pm_debug::__test_times_printed() == 0 {
+            return Err("pm_print_times must time device callbacks");
+        }
+        crate::pm_debug::set_test_level(crate::pm_debug::PmTestLevel::Platform);
+        if crate::suspend::suspend(&cap) != Ok(())
+            || SUSPENDS.load(Ordering::SeqCst) != 2
+            || RESUMES.load(Ordering::SeqCst) != 2
+        {
+            return Err("pm_test=platform must suspend, prepare, resume, succeed");
+        }
+        // Back to none: the unarmed core refuses again.
+        crate::pm_debug::set_test_level(crate::pm_debug::PmTestLevel::None);
+        if crate::suspend::suspend(&cap) != Err(crate::suspend::SuspendError::NotImplemented) {
+            return Err("pm_test=none must restore normal suspend");
+        }
+        Ok(())
+    })();
+    crate::pm_debug::__reset_for_test();
+    crate::suspend::__test_reset();
+    match r {
+        Ok(()) => TestResult::Pass,
+        Err(e) => TestResult::Fail(e),
+    }
+}
+kernel_test_in!(
+    "power/sysfs_power",
+    smoke_pm_test_devices_and_platform_abort
+);

@@ -42,6 +42,7 @@
 //! | `tcp_timestamps`               | ditto                                  |
 //! | `tcp_sack`                     | ditto                                  |
 //! | `net/core/somaxconn`           | `net::tcp::core::listen_in`            |
+//! | `tcp_max_syn_backlog`          | `net::tcp::core` passive open          |
 //! | `net/core/default_qdisc`       | `net::txq` attach-default graft        |
 //!
 //! Accept-and-store — the value is kept and returned, and nothing reads it.
@@ -96,7 +97,7 @@ static BPF_JIT_KALLSYMS: AtomicU32 = AtomicU32::new(0);
 // `net/core/default_qdisc` lives in `narf_lib::sysctl::core`: procfs
 // writes the name, `net/src/txq.rs` grafts it on default queues at
 // activation. Only implemented qdiscs (`pfifo_fast`, `pfifo`,
-// `fq_codel`, `fq`) are accepted; anything else (`cake`, ...) is
+// `pfifo_head_drop`, `bfifo`, `fq_codel`, `fq`) are accepted; anything else (`cake`, ...) is
 // rejected rather than stored-and-ignored, mirroring Linux's
 // `proc_do_default_qdisc` (`net/core/sysctl_net_core.c`), which only
 // accepts a registered qdisc name.
@@ -112,7 +113,9 @@ static TCP_KEEPALIVE_TIME: AtomicU32 = AtomicU32::new(7200);
 static TCP_KEEPALIVE_INTVL: AtomicU32 = AtomicU32::new(75);
 static TCP_KEEPALIVE_PROBES: AtomicU32 = AtomicU32::new(9);
 static TCP_FIN_TIMEOUT: AtomicU32 = AtomicU32::new(60);
-static TCP_MAX_SYN_BACKLOG: AtomicU32 = AtomicU32::new(256);
+// Consulted by the passive open in `narf-net` (per-listener SYN-RECEIVED
+// bound), so it lives in `narf_lib::sysctl` like the knobs above.
+pub use narf_lib::sysctl::ipv4::TCP_MAX_SYN_BACKLOG;
 static TCP_SYNACK_RETRIES: AtomicU32 = AtomicU32::new(5);
 static TCP_SYN_RETRIES: AtomicU32 = AtomicU32::new(6);
 // Consulted by the TCP option layer in `narf-net`, so these live in

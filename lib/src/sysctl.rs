@@ -45,6 +45,8 @@ pub mod core {
     pub const DEFAULT_QDISC_PFIFO: u32 = 1;
     pub const DEFAULT_QDISC_FQ_CODEL: u32 = 4;
     pub const DEFAULT_QDISC_FQ: u32 = 5;
+    pub const DEFAULT_QDISC_PFIFO_HEAD_DROP: u32 = 6;
+    pub const DEFAULT_QDISC_BFIFO: u32 = 7;
 
     /// The registered name of the stored default qdisc.
     pub fn default_qdisc_name() -> &'static str {
@@ -52,6 +54,8 @@ pub mod core {
             DEFAULT_QDISC_PFIFO => "pfifo",
             DEFAULT_QDISC_FQ_CODEL => "fq_codel",
             DEFAULT_QDISC_FQ => "fq",
+            DEFAULT_QDISC_PFIFO_HEAD_DROP => "pfifo_head_drop",
+            DEFAULT_QDISC_BFIFO => "bfifo",
             _ => "pfifo_fast",
         }
     }
@@ -66,6 +70,8 @@ pub mod core {
             "pfifo" => DEFAULT_QDISC_PFIFO,
             "fq_codel" => DEFAULT_QDISC_FQ_CODEL,
             "fq" => DEFAULT_QDISC_FQ,
+            "pfifo_head_drop" => DEFAULT_QDISC_PFIFO_HEAD_DROP,
+            "bfifo" => DEFAULT_QDISC_BFIFO,
             _ => return false,
         };
         DEFAULT_QDISC.store(code, Ordering::Relaxed);
@@ -186,6 +192,22 @@ pub mod ipv4 {
     #[inline]
     pub fn clamp_backlog(backlog: usize) -> usize {
         backlog.min(SOMAXCONN.load(Ordering::Relaxed) as usize)
+    }
+
+    /// `net.ipv4.tcp_max_syn_backlog`: the most SYN-RECEIVED (half-open)
+    /// children one listener may hold at once (Linux
+    /// `tcp_synq_overflow` against `sysctl_tcp_max_syn_backlog`). The
+    /// procfs default already advertised 256; that stays the default
+    /// rather than Linux's memory-derived value. Enforced by
+    /// `net::tcp::core`'s passive open, which drops a SYN past the bound
+    /// (no SYN cookies yet — the peer's SYN retransmit is the retry).
+    pub static TCP_MAX_SYN_BACKLOG: AtomicU32 = AtomicU32::new(256);
+
+    /// The per-listener SYN-RECEIVED bound. Floored at 1 so a written 0
+    /// cannot brick every listener on the host.
+    #[inline]
+    pub fn tcp_max_syn_backlog() -> usize {
+        (TCP_MAX_SYN_BACKLOG.load(Ordering::Relaxed) as usize).max(1)
     }
 
     /// `net.ipv4.tcp_window_scaling`. Linux default 1.
@@ -410,6 +432,7 @@ pub mod ipv4 {
         IP_FORWARD_DEFAULT.store(0, Ordering::Relaxed);
         IP_DEFAULT_TTL.store(64, Ordering::Relaxed);
         SOMAXCONN.store(128, Ordering::Relaxed);
+        TCP_MAX_SYN_BACKLOG.store(256, Ordering::Relaxed);
         TCP_WINDOW_SCALING.store(1, Ordering::Relaxed);
         TCP_TIMESTAMPS.store(1, Ordering::Relaxed);
         TCP_SACK.store(1, Ordering::Relaxed);

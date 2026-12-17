@@ -2807,8 +2807,17 @@ impl Owner {
             (Phase::Probe, GtState::SchedulingReady) => {
                 if let Some(result) = state.probe.as_ref().expect("owned probe").result() {
                     result.map_err(|_| RuntimeError::State)?;
-                    state.probe = Some(gt.begin_context_defaults(now).map_err(RuntimeError::Gt)?);
-                    state.phase = Phase::Defaults;
+                    // The probe's fence signals at its breadcrumb, before
+                    // disable, deregistration and the retire invalidation.
+                    // Priming admits no pending context, so start it only
+                    // once the probe context has retired. The scheduler's
+                    // per-context deadlines bound the wait, and a retirement
+                    // failure surfaces from the GT poll above.
+                    if gt.contexts_retired() {
+                        state.probe =
+                            Some(gt.begin_context_defaults(now).map_err(RuntimeError::Gt)?);
+                        state.phase = Phase::Defaults;
+                    }
                 }
             }
             (Phase::Defaults, GtState::SchedulingReady) => {
