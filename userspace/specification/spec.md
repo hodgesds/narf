@@ -170,7 +170,10 @@ short `recv` with `MSG_TRUNC`, and clone partial state on `accept`. Cipher
 sockets take `ALG_SET_OP` / `ALG_SET_IV` / `ALG_SET_AEAD_ASSOCLEN` control
 messages, queue up to `max(sk_sndbuf & PAGE_MASK, PAGE_SIZE)` (a send past it
 is short; a full queue is `EAGAIN`/blocks), process whole chunks while
-`MSG_MORE` keeps a request open, and carry the IV forward (CBC, CTR). AEAD
+`MSG_MORE` keeps a request open (a `ctr(...)` chunk is its counter block:
+8 bytes for `ctr(des3_ede)`), and carry the IV forward (CBC, CTR, LRW).
+Template names (`cbc(des3_ede)`, `xts(aes)`, `cbc(aes-generic)`) are
+instantiated on `bind` as on any crypto API lookup. AEAD
 input is `AAD ‖ text`, output `AAD ‖ result`; a failed tag is `EBADMSG`. Rng
 sockets return ≤ 128 bytes per `recv`; `ALG_SET_KEY` reseeds. `poll` follows
 `af_alg_poll` for cipher sockets and reports nothing for hash and rng

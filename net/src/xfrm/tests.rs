@@ -749,6 +749,32 @@ fn smoke_xfrm_esp_ah_round_trips() -> TestResult {
                 ],
                 true
             ),
+            // The null halves from the crypto API (`ecb(cipher_null)`,
+            // `digest_null`), RFC 2410 / RFC 4303 §3.2.
+            (
+                IPPROTO_ESP,
+                alloc::vec![
+                    (XFRMA_ALG_CRYPT, alg("cbc(aes)", &k16, None)),
+                    (XFRMA_ALG_AUTH, alg("digest_null", &[], None))
+                ],
+                true
+            ),
+            (
+                IPPROTO_ESP,
+                alloc::vec![
+                    (XFRMA_ALG_CRYPT, alg("rfc3686(ctr(aes))", &k20, None)),
+                    (XFRMA_ALG_AUTH, alg("digest_null", &[], None))
+                ],
+                true
+            ),
+            (
+                IPPROTO_ESP,
+                alloc::vec![
+                    (XFRMA_ALG_CRYPT, alg("ecb(cipher_null)", &[], None)),
+                    (XFRMA_ALG_AUTH, alg("digest_null", &[], None))
+                ],
+                true
+            ),
             (
                 IPPROTO_AH,
                 alloc::vec![(XFRMA_ALG_AUTH, alg("hmac(sha256)", &k32, None))],
@@ -1163,3 +1189,78 @@ fn smoke_xfrm_policy_check() -> TestResult {
     })
 }
 kernel_test_in!("net/ipsec", smoke_xfrm_policy_check);
+
+/// ESP's null halves come from the crypto API (C05a): `ecb(cipher_null)`
+/// is the `ecb` template instantiated over the `cipher_null` cipher and
+/// `digest_null` the registered null hash (Linux `crypto/crypto_null.c`),
+/// neither composed in `algo.rs` any more.
+fn smoke_xfrm_null_algorithms_from_crypto_api() -> TestResult {
+    use super::algo::{AlgSpec, EspCrypto};
+    use narf_crypto::api;
+    fn spec(name: &str, key: &[u8], icv_bits: u32) -> AlgSpec {
+        AlgSpec {
+            name: alloc::string::String::from(name),
+            key: zeroize::Zeroizing::new(key.to_vec()),
+            key_bits: (key.len() * 8) as u32,
+            icv_bits,
+        }
+    }
+    let run = || -> R {
+        let null = EspCrypto::new_split(
+            &spec("ecb(cipher_null)", &[], 0),
+            Some(&spec("digest_null", &[], 0)),
+            false,
+        )
+        .map_err(|_| "ecb(cipher_null) + digest_null")?;
+        check!(
+            (null.iv_len, null.block, null.icv_len) == (0, 4, 0),
+            "null suite sizes"
+        );
+        let p = b"null payload\x01\x02\x02\x04".to_vec();
+        let c = null.seal(0x300, 7, None, &p).map_err(|_| "null seal")?;
+        check!(c == p, "ENCR_NULL leaves the payload as it is");
+        check!(
+            null.open(0x300, 7, None, &c).ok() == Some(p.clone()),
+            "null open"
+        );
+        let names: Vec<(alloc::string::String, alloc::string::String)> = api::list()
+            .into_iter()
+            .map(|r| (r.info.name, r.info.driver))
+            .collect();
+        let has = |n: &str, d: &str| names.iter().any(|(a, b)| a == n && b == d);
+        check!(
+            has("ecb(cipher_null)", "ecb(cipher_null-generic)"),
+            "ecb(cipher_null) is the template instance"
+        );
+        check!(
+            has("digest_null", "digest_null-generic"),
+            "digest_null registered"
+        );
+        // Linux's `null_skcipher_setkey` limits: a key is refused.
+        check!(
+            EspCrypto::new_split(&spec("ecb(cipher_null)", &[1u8; 8], 0), None, false).is_err(),
+            "a key for ecb(cipher_null)"
+        );
+        // AES-CBC without integrity: no ICV, the block's IV.
+        let cbc = EspCrypto::new_split(
+            &spec("cbc(aes)", &[9u8; 16], 0),
+            Some(&spec("digest_null", &[], 0)),
+            true,
+        )
+        .map_err(|_| "cbc(aes) + digest_null")?;
+        check!(
+            (cbc.iv_len, cbc.block, cbc.icv_len) == (16, 16, 0),
+            "cbc + digest_null sizes"
+        );
+        let p = alloc::vec![0x5au8; 32];
+        let c = cbc.seal(0x301, 1, Some(0), &p).map_err(|_| "cbc seal")?;
+        check!(c.len() == 16 + 32 && c[16..] != p[..], "encrypted");
+        check!(cbc.open(0x301, 1, Some(0), &c).ok() == Some(p), "cbc open");
+        Ok(())
+    };
+    match run() {
+        Ok(()) => TestResult::Pass,
+        Err(m) => TestResult::Fail(m),
+    }
+}
+kernel_test_in!("net/ipsec", smoke_xfrm_null_algorithms_from_crypto_api);

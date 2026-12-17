@@ -47,8 +47,8 @@ use alloc::vec::Vec;
 use zeroize::{Zeroize, Zeroizing};
 
 use crate::api::{
-    ready, AeadImpl, AlgInfo, CryptoError, CryptoFuture, Dir, HashImpl, Imp, Kind, SkcipherImpl,
-    PRIORITY_CPU,
+    ready, AeadImpl, AlgInfo, CipherImpl, CipherKey, CryptoError, CryptoFuture, Dir, HashImpl, Imp,
+    Kind, SkcipherImpl, PRIORITY_CPU,
 };
 use crate::arch::register_cpu;
 
@@ -136,6 +136,29 @@ enum SkMode {
 struct AesSk {
     mode: SkMode,
     eng: Eng,
+}
+
+/// `aes-ce`: the Crypto Extensions block function as a single-block
+/// cipher, what the mode templates build on.
+struct CeCipher;
+
+struct CeCipherKey(Engine);
+
+impl CipherImpl for CeCipher {
+    fn expand(&self, key: &[u8]) -> Result<alloc::boxed::Box<dyn CipherKey>, CryptoError> {
+        let e = Engine::ce(key, true).ok_or(CryptoError::BadKey)?;
+        Ok(alloc::boxed::Box::new(CeCipherKey(e)))
+    }
+}
+
+impl CipherKey for CeCipherKey {
+    fn encrypt(&self, blocks: &mut [u8]) {
+        self.0.encrypt_blocks(blocks);
+    }
+
+    fn decrypt(&self, blocks: &mut [u8]) {
+        self.0.decrypt_blocks(blocks);
+    }
 }
 
 impl SkcipherImpl for AesSk {
@@ -756,6 +779,10 @@ pub(crate) fn algorithms_for(caps: u32) -> Vec<(AlgInfo, Imp)> {
     let pmull = has(cpu::AES | cpu::PMULL);
     if aes {
         let p = PRIORITY_CPU;
+        v.push((
+            info("aes", "aes-ce", p, Kind::Cipher, 16, 0, 0, AES_KEYS),
+            Imp::Cipher(Arc::new(CeCipher)),
+        ));
         v.push(sk(
             "ecb(aes)",
             "ecb-aes-ce",

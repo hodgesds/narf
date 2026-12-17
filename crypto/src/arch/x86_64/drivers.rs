@@ -34,7 +34,10 @@ use zeroize::Zeroizing;
 use super::clmul::Hash;
 use super::modes::{self, GcmKey};
 use super::{Isa, Level};
-use crate::api::{ready, AeadImpl, CryptoError, CryptoFuture, Dir, HashImpl, Imp, SkcipherImpl};
+use crate::api::{
+    ready, AeadImpl, CipherImpl, CipherKey, CryptoError, CryptoFuture, Dir, HashImpl, Imp,
+    SkcipherImpl,
+};
 
 /// A 16-byte IV.
 fn iv16(iv: &[u8]) -> Result<[u8; 16], CryptoError> {
@@ -428,6 +431,8 @@ pub(crate) enum Make {
     Ae(Ae),
     /// A keyed hash.
     Mc(Mc),
+    /// The single-block cipher `aes`.
+    Ci,
 }
 
 impl Make {
@@ -436,7 +441,37 @@ impl Make {
             Make::Sk(mode) => Imp::Skcipher(Arc::new(Skcipher { mode, isa })),
             Make::Ae(kind) => Imp::Aead(Arc::new(Aead { kind, isa })),
             Make::Mc(kind) => Imp::Hash(Arc::new(Mac { kind, isa })),
+            Make::Ci => Imp::Cipher(Arc::new(Cipher { isa })),
         }
+    }
+}
+
+/// `aes-aesni`: the AES-NI block function as a single-block cipher, what
+/// the mode templates (`lrw(aes)`'s tweak-free `ecb`, `xts`'s tweak,
+/// `cbc(aes-aesni)` by driver name) build on.
+struct Cipher {
+    isa: Isa,
+}
+
+struct CipherKeyNi {
+    key: alloc::boxed::Box<super::aesni::AesKey>,
+    isa: Isa,
+}
+
+impl CipherImpl for Cipher {
+    fn expand(&self, key: &[u8]) -> Result<alloc::boxed::Box<dyn CipherKey>, CryptoError> {
+        let key = modes::new_key(self.isa, key).ok_or(CryptoError::BadKey)?;
+        Ok(alloc::boxed::Box::new(CipherKeyNi { key, isa: self.isa }))
+    }
+}
+
+impl CipherKey for CipherKeyNi {
+    fn encrypt(&self, blocks: &mut [u8]) {
+        modes::ecb(self.isa, &self.key, blocks, true);
+    }
+
+    fn decrypt(&self, blocks: &mut [u8]) {
+        modes::ecb(self.isa, &self.key, blocks, false);
     }
 }
 
@@ -445,6 +480,7 @@ pub(crate) type Entry = (&'static str, &'static str, u32, Level, Make);
 
 /// Every driver, by level.
 pub(crate) const DRIVERS: &[Entry] = &[
+    ("aes", "aes-aesni", 400, Level::Ni, Make::Ci),
     (
         "ecb(aes)",
         "ecb-aes-aesni",

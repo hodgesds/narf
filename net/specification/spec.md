@@ -2230,8 +2230,12 @@ encapsulations).
   `rfc4106`/`rfc4309`/`rfc4543`/`rfc7539esp`, and
   `echainiv|seqiv(authenc[esn](<auth>,<enc>))` for cipher + MAC pairs,
   allocated with `alloc_aead_sync` (no offload engine: the packet path
-  cannot park a request); only `ecb(cipher_null)` and `digest_null`,
-  which the API does not register, are composed in `algo.rs`. ICV
+  cannot park a request). A suite with a null half (`ecb(cipher_null)`
+  encryption, `digest_null` or no authentication) is put together in
+  `algo.rs` from the API's `ecb(cipher_null)` skcipher (the `ecb`
+  template over the `cipher_null` cipher) or another skcipher and the
+  `digest_null` hash, since `authenc(digest_null,...)` has no
+  known-answer vectors. ICV
   truncation, ESN, TFC padding (tunnel), ESP-in-UDP
   (RFC 3948) with keepalives and `XFRM_MSG_MAPPING`. Hooks: IPv4 local
   delivery (`input::local_deliver4`, after raw sockets), IPv4 forwarding

@@ -22,8 +22,9 @@
 //   rfc4543(gcm(aes)), xctr(aes) and hctr2(aes) vectors as testmgr.h
 //   carries them, and the ecb(des3_ede) and cbc(des3_ede) vectors
 //   (des3_ede_tv_template, des3_ede_cbc_tv_template; OpenSSL-derived,
-//   as testmgr.h notes), and the chacha20, xchacha20, xchacha12,
-//   adiantum, crc32c and crc32 vectors.
+//   as testmgr.h notes), the lrw(aes) vectors (aes_lrw_tv_template, the
+//   IEEE P1619 LRW-32-AES vectors), and the chacha20, xchacha20,
+//   xchacha12, adiantum, crc32c and crc32 vectors.
 // - crypto/testmgr.h at v6.17 (GPL-2.0-or-later): the nhpoly1305 vectors
 //   (nhpoly1305_tv_template, removed in v6.18)
 //   Derived work from Linux: https://github.com/torvalds/linux/blob/v6.17/crypto/testmgr.h
@@ -35,7 +36,7 @@
 // - libsodium test/default/xchacha20.c (ISC): XChaCha20 vectors 0 and 1,
 //   and the inputs of XChaCha12 vectors 0 and 1
 //   Original authors: Frank Denis
-// Modified for NARF. Attribution updated 2026-12-15.
+// Modified for NARF. Attribution updated 2026-12-16.
 // Linux kernel credits: see LICENSES.md.
 
 //! Known-answer self-tests run on every registration (Linux
@@ -51,7 +52,10 @@
 //! implementation's XCTR and HCTR2 vectors and the RFC 4106 / 4309 /
 //! 4543 ESP vectors as Linux's `crypto/testmgr.h` carries them, and
 //! for TDEA the OpenSSL-derived vectors `testmgr.h` carries
-//! (`des3_ede_tv_template`, `des3_ede_cbc_tv_template`). Each was
+//! (`des3_ede_tv_template`, `des3_ede_cbc_tv_template`); FIPS 197
+//! Appendix C, FIPS 81 Appendices B and C (DES ECB and CBC), SP 800-38B
+//! D.4 (TDEA CMAC) and the IEEE P1619 LRW-AES vectors `testmgr.h`
+//! carries; NARF's own DES / TDEA CTR vectors. Each was
 //! rechecked against an independent implementation (OpenSSL 3.5 for
 //! TDEA) when this table was written. Skciphers are checked in both directions, AEADs also
 //! for rejecting a corrupted tag.
@@ -338,6 +342,143 @@ static CBC_DES3_EDE: &[Vector] = &[v(
     "6f54206f614d796e532063656572737454206f6f4d206e612079655372637465",
     "0e2db6973c5633f4671721c76e8ad54974b34905c51cd0ed12565c5396b6007d",
 )];
+
+// ── Single-block ciphers, the null algorithms, and names only a
+// template serves ─────────────────────────────────────────────────
+
+/// FIPS 197 Appendix C.1-C.3 (`aes`, one block per key size).
+static AES: &[Vector] = &[
+    v(
+        SEQ16,
+        "",
+        "00112233445566778899aabbccddeeff",
+        "69c4e0d86a7b0430d8cdb78070b4c55a",
+    ),
+    v(
+        "000102030405060708090a0b0c0d0e0f1011121314151617",
+        "",
+        "00112233445566778899aabbccddeeff",
+        "dda97ca4864cdfe06eaf70a0ec0d7191",
+    ),
+    v(
+        "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f",
+        "",
+        "00112233445566778899aabbccddeeff",
+        "8ea2b7ca516745bfeafc49904b496089",
+    ),
+];
+/// FIPS 81 Appendix B Table B1 (ECB) and Appendix C Table C1 (CBC):
+/// "Now is the time for all " under `0123456789abcdef`.
+const FIPS81_KEY: &str = "0123456789abcdef";
+const FIPS81_MSG: &str = "4e6f77206973207468652074696d6520666f7220616c6c20";
+static DES: &[Vector] = &[v(
+    FIPS81_KEY,
+    "",
+    FIPS81_MSG,
+    "3fa40e8a984d48156a271787ab8883f9893d51ec4b563b53",
+)];
+static CBC_DES: &[Vector] = &[v(
+    FIPS81_KEY,
+    "1234567890abcdef",
+    FIPS81_MSG,
+    "e5c7cdde872bf27c43e934008c389c0f683788499a7c05f6",
+)];
+/// NARF's own CTR vectors for the 8-byte-block ciphers (Linux's `ctr`
+/// template: the whole block is a big-endian counter), computed with
+/// OpenSSL 3.5's DES and TDEA block functions: the FIPS 81 message and
+/// "!!" (a partial last block), from an IV and from one that carries
+/// out of the 64-bit counter.
+const CTR8_MSG: &str = "4e6f77206973207468652074696d6520666f7220616c6c202121";
+const TDEA_KEY: &str = "0123456789abcdef23456789abcdef01456789abcdef0123";
+static CTR_DES: &[Vector] = &[
+    v(
+        FIPS81_KEY,
+        "1234567890abcdef",
+        CTR8_MSG,
+        "f3096249c7f46e51163a8ca0ffc94c27fa2f80f480b86f751e83",
+    ),
+    v(
+        FIPS81_KEY,
+        "fffffffffffffffe",
+        CTR8_MSG,
+        "f2201e6b2ca51527311603229a02bb26b3bb3dd74104512dd1ad",
+    ),
+];
+static CTR_DES3_EDE: &[Vector] = &[
+    v(
+        TDEA_KEY,
+        "1234567890abcdef",
+        CTR8_MSG,
+        "ee7ec75c1a101301e26ace7f785967472f3afe4f43d328c59486",
+    ),
+    v(
+        TDEA_KEY,
+        "fffffffffffffffe",
+        CTR8_MSG,
+        "5f29d4dd7c6acecc95c0c1df4949d70928d501bcf8e7a7407f9f",
+    ),
+];
+/// SP 800-38B Appendix D.4 (three-key TDEA CMAC; the corrected
+/// examples NIST later published, as `testmgr.h` carries them).
+const CMAC_TDEA_KEY: &str = "8aa83bf8cbda10620bc1bf19fbb6cd58bc313d4a371ca8b5";
+static CMAC_DES3_EDE: &[Vector] = &[
+    v(CMAC_TDEA_KEY, "", "", "b7a688e122ffaf95"),
+    v(CMAC_TDEA_KEY, "", "6bc1bee22e409f96", "8e8f293136283797"),
+    v(
+        CMAC_TDEA_KEY,
+        "",
+        "6bc1bee22e409f96e93d7e117393172aae2d8a57",
+        "743ddbe0ce2dc2ed",
+    ),
+    v(
+        CMAC_TDEA_KEY,
+        "",
+        "6bc1bee22e409f96e93d7e117393172aae2d8a571e03ac9c9eb76fac45af8e51",
+        "33e6b1092400eae5",
+    ),
+];
+// Linux crypto/testmgr.h aes_lrw_tv_template (the IEEE P1619 LRW-32-AES
+// vectors 1, 4 and 6, the AES-192 and AES-256 ones, one with the block
+// index past bit 32, and the three-block wrap of the 128-bit index;
+// GPL-2.0-or-later; holders in this file's header).
+const LRW_MSG: &str = "30313233343536373839414243444546";
+static LRW_AES: &[Vector] = &[
+    v(
+        "4562ac25f828176d4c268414b5680185258e2a05e73e9d03ee5a830ccc094c87",
+        "00000000000000000000000000000001",
+        LRW_MSG,
+        "f1b273cd65a3df5fe95d489254634eb8",
+    ),
+    v(
+        "d82a9134b26a565030fe69e2377f9847cdf90b160c648fb6b00d0d1bae85871f",
+        "00000000000000000000000200000000",
+        LRW_MSG,
+        "76322183ed8ff182f9596203690e5e01",
+    ),
+    v(
+        "0f6aeff8d3d2bb152583f73c1f012874cac6bc354d4a655490ae61cf7baebdccade494c54a29ae70",
+        "00000000000000000000000000000001",
+        LRW_MSG,
+        "9c0f152f55a2d8f0d67b8f9e2822bc41",
+    ),
+    v(
+        "f8d476ffd646ee6c2384cb1c77d6195dfef1a9f37bbc8d21a79c21f8cb900289a845348ec8c5b5f126f50e76fefd1b1e",
+        "00000000000000000000000000000001",
+        LRW_MSG,
+        "bd06b8e1db98899ec498e491cf1c702b",
+    ),
+    v(
+        "4562ac25f828176d4c268414b5680185258e2a05e73e9d03ee5a830ccc094c87",
+        "ffffffffffffffffffffffffffffffff",
+        "303132333435363738394142434445463031323334353637383941424344454630313233343536373839414243444546",
+        "479050f6f48d5c7f84c783952da202c0da7fa3c0882a0a50fbc1780339fe1de5f1b273cd65a3df5fe95d489254634eb8",
+    ),
+];
+/// The null algorithms (Linux `crypto/crypto_null.c`): the identity and
+/// the empty digest.
+static CIPHER_NULL: &[Vector] = &[v("", "", "00112233445566778899", "00112233445566778899")];
+static DIGEST_NULL: &[Vector] = &[v("", "", ABC, "")];
+
 static CHACHAPOLY: &[Vector] = &[Vector {
     key: "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f",
     iv: "000102030405060708090a0b",
@@ -1403,6 +1544,16 @@ fn vectors(name: &str) -> Option<&'static [Vector]> {
         "gcm(aes)" => GCM_AES,
         "ecb(des3_ede)" => ECB_DES3_EDE,
         "cbc(des3_ede)" => CBC_DES3_EDE,
+        "aes" => AES,
+        "des" | "ecb(des)" => DES,
+        "des3_ede" => ECB_DES3_EDE,
+        "cbc(des)" => CBC_DES,
+        "ctr(des)" => CTR_DES,
+        "ctr(des3_ede)" => CTR_DES3_EDE,
+        "cmac(des3_ede)" => CMAC_DES3_EDE,
+        "lrw(aes)" => LRW_AES,
+        "cipher_null" | "ecb(cipher_null)" => CIPHER_NULL,
+        "digest_null" => DIGEST_NULL,
         "rfc7539(chacha20,poly1305)" => CHACHAPOLY,
         "sha3-224" => SHA3_224,
         "sha3-256" => SHA3_256,
@@ -1675,6 +1826,11 @@ pub fn names() -> &'static [&'static str] {
         "gcm(aes)",
         "ecb(des3_ede)",
         "cbc(des3_ede)",
+        "aes",
+        "des",
+        "des3_ede",
+        "cipher_null",
+        "digest_null",
         "rfc7539(chacha20,poly1305)",
         "sha3-224",
         "sha3-256",
@@ -1893,7 +2049,7 @@ pub fn run(info: &AlgInfo, imp: &Imp) -> bool {
             return all(vecs, |t| rng_ok(r.as_ref(), t));
         }
         Imp::Kem(k) => return all(kem_vectors(&info.name), |t| kem_ok(k.as_ref(), t)),
-        Imp::Hash(_) | Imp::Skcipher(_) | Imp::Aead(_) => {}
+        Imp::Hash(_) | Imp::Skcipher(_) | Imp::Aead(_) | Imp::Cipher(_) => {}
     }
     let Some(vecs) = vectors(&info.name) else {
         return false;
@@ -1915,6 +2071,7 @@ pub fn run(info: &AlgInfo, imp: &Imp) -> bool {
                 let tag = if t.tag == 0 { info.out_size } else { t.tag };
                 aead_ok(a.as_ref(), tag, &key, &iv, &aad, &input, &output)
             }
+            Imp::Cipher(c) => cipher_ok(c.as_ref(), info, &key, &input, &output),
             _ => false,
         };
         if !ok {
@@ -1923,6 +2080,30 @@ pub fn run(info: &AlgInfo, imp: &Imp) -> bool {
         ran += 1;
     }
     ran > 0
+}
+
+/// A single-block cipher vector: each block of `input` encrypts to the
+/// matching block of `output` and back.
+fn cipher_ok(
+    c: &dyn super::CipherImpl,
+    info: &AlgInfo,
+    key: &[u8],
+    input: &[u8],
+    output: &[u8],
+) -> bool {
+    if input.len() != output.len() || input.len() % info.block_size.max(1) != 0 {
+        return false;
+    }
+    let Ok(k) = c.expand(key) else {
+        return false;
+    };
+    let mut buf = input.to_vec();
+    k.encrypt(&mut buf);
+    if buf != output {
+        return false;
+    }
+    k.decrypt(&mut buf);
+    buf == input
 }
 
 fn aead_ok(
@@ -2113,6 +2294,23 @@ pub fn fuzz(info: &AlgInfo, imp: &Imp, reference: &Imp, iters: usize) -> bool {
                             .is_ok_and(|p| p == data)
                             && run_sync(a.crypt(&key, &nonce, aad, flip(x), tag, Dir::Decrypt))
                                 == Err(CryptoError::Auth)
+                    }
+                    _ => false,
+                }
+            }
+            (Imp::Cipher(a), Imp::Cipher(b)) => {
+                let bs = info.block_size.max(1);
+                let blocks = 1 + rng.below(16);
+                let data = rng.bytes(bs * blocks);
+                match (a.expand(&key), b.expand(&key)) {
+                    (Ok(ka), Ok(kb)) => {
+                        let (mut x, mut y) = (data.clone(), data.clone());
+                        ka.encrypt(&mut x);
+                        kb.encrypt(&mut y);
+                        let enc = x == y;
+                        ka.decrypt(&mut x);
+                        kb.decrypt(&mut y);
+                        enc && x == data && y == data
                     }
                     _ => false,
                 }
