@@ -6616,6 +6616,83 @@ fn smoke_overlay_linux_whiteout_hides_lower() -> TestResult {
 }
 kernel_test_in!("filesystem", smoke_overlay_linux_whiteout_hides_lower);
 
+/// A layer produced by Linux marks an opaque directory with the
+/// `trusted.overlay.opaque=y` xattr (or `user.overlay.opaque=y` from a
+/// rootless `userxattr` mount), not NARF's `.wh..wh..opq` marker. Names
+/// below such a directory must not leak into the merged view — neither
+/// through lookup nor through the merged listing.
+fn smoke_overlay_linux_opaque_xattr_hides_lower() -> TestResult {
+    use crate::{DirOps, FsInstance, MemFs, OverlayFs};
+    use alloc::sync::Arc;
+    use alloc::vec;
+
+    let lower = Arc::new(MemFs::new("ovo-lower"));
+    let upper = Arc::new(MemFs::new("ovo-upper"));
+    for (root, xattr) in [
+        (lower.root(), None),
+        (upper.root(), Some("trusted.overlay.opaque")),
+    ] {
+        let Some(Some(dir)) = poll_once_overlay(root.mkdir("dir")).map(|r| r.ok()) else {
+            return TestResult::Fail("could not plant opaque-test directory");
+        };
+        let name = if xattr.is_some() { "kept" } else { "secret" };
+        if !matches!(poll_once_overlay(dir.create(name)), Some(Ok(_))) {
+            return TestResult::Fail("could not plant opaque-test file");
+        }
+        if let Some(xattr) = xattr {
+            if !matches!(
+                poll_once_overlay(dir.set_xattr(xattr, b"y", 0)),
+                Some(Ok(()))
+            ) {
+                return TestResult::Fail("could not plant opaque xattr");
+            }
+        }
+    }
+    // The userxattr form on a second directory, upper-only.
+    let Some(Some(dir2)) = poll_once_overlay(upper.root().mkdir("dir2")).map(|r| r.ok()) else {
+        return TestResult::Fail("could not plant userxattr directory");
+    };
+    if !matches!(
+        poll_once_overlay(dir2.set_xattr("user.overlay.opaque", b"y", 0)),
+        Some(Ok(()))
+    ) {
+        return TestResult::Fail("could not plant user opaque xattr");
+    }
+    let Some(Some(lower_dir2)) = poll_once_overlay(lower.root().mkdir("dir2")).map(|r| r.ok())
+    else {
+        return TestResult::Fail("could not plant lower dir2");
+    };
+    if !matches!(poll_once_overlay(lower_dir2.create("secret2")), Some(Ok(_))) {
+        return TestResult::Fail("could not plant lower secret2");
+    }
+
+    let ov = OverlayFs::new("ovo", upper.root(), vec![lower.root() as Arc<dyn DirOps>]);
+    let root = ov.root();
+    for (dir_name, kept, secret) in [("dir", Some("kept"), "secret"), ("dir2", None, "secret2")] {
+        let Some(Some(dir)) = poll_once_overlay(root.lookup_dir_async(dir_name)).map(|r| r.ok())
+        else {
+            return TestResult::Fail("merged opaque directory did not resolve");
+        };
+        if poll_once_overlay(dir.lookup_async(secret)).is_some_and(|r| r.is_ok()) {
+            return TestResult::Fail("opaque xattr did not hide the lower name from lookup");
+        }
+        if let Some(kept) = kept {
+            if poll_once_overlay(dir.lookup_async(kept)).is_none_or(|r| r.is_err()) {
+                return TestResult::Fail("upper name in opaque directory went missing");
+            }
+        }
+        let Some(Some(entries)) = poll_once_overlay(dir.enumerate_async(0, 64)).map(|r| r.ok())
+        else {
+            return TestResult::Fail("merged opaque directory did not enumerate");
+        };
+        if entries.iter().any(|(name, _)| name == secret) {
+            return TestResult::Fail("opaque xattr did not hide the lower name from listing");
+        }
+    }
+    TestResult::Pass
+}
+kernel_test_in!("filesystem", smoke_overlay_linux_opaque_xattr_hides_lower);
+
 /// A file created through the overlay lands in the upper layer and is
 /// invisible in the lower layer.
 fn smoke_overlay_create_lands_in_upper() -> TestResult {

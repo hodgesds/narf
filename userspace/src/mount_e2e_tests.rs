@@ -395,7 +395,7 @@ fn smoke_mount_overlay_accepts_linux_off_options() -> TestResult {
         ctx.ret.map(|r| r.value)
     };
     let off = mount_with(
-        b"lowerdir=/overlay-opts-lower,metacopy=off,redirect_dir=nofollow,index=off,nfs_export=off,xino=off,uuid=off\0",
+        b"lowerdir=/overlay-opts-lower,metacopy=off,redirect_dir=nofollow,index=off,nfs_export=off,xino=off,uuid=off,userxattr\0",
     );
     let visible = narf_filesystem::registry()
         .fs_arc_at(TARGET)
