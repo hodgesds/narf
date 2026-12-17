@@ -697,6 +697,43 @@ fn smoke_abi_bpf_gate_is_cap_bpf_not_uid_zero() -> TestResult {
 }
 kernel_test_in!("syscall_abi", smoke_abi_bpf_gate_is_cap_bpf_not_uid_zero);
 
+const CAP_NET_ADMIN: u32 = 12;
+
+/// SK_SKB and SK_MSG programs act on other sockets' data, so Linux's
+/// `bpf_prog_load()` wants CAP_NET_ADMIN for them on top of CAP_BPF
+/// (`is_net_admin_prog_type()`; CAP_SYS_ADMIN covers both). CAP_BPF alone
+/// is EPERM.
+fn smoke_abi_bpf_sockmap_prog_types_need_net_admin() -> TestResult {
+    const BPF_PROG_TYPE_SK_SKB: u32 = 14;
+    const BPF_PROG_TYPE_SK_MSG: u32 = 16;
+    with_setup(|| {
+        let insns = ret_imm(1);
+        let result = (|| {
+            for ty in [BPF_PROG_TYPE_SK_SKB, BPF_PROG_TYPE_SK_MSG] {
+                with_caps_only(1000, &[CAP_BPF]);
+                if load_prog(ty, &insns) != Some(-1 /* EPERM */) {
+                    return Err("CAP_BPF alone loaded a sockmap program");
+                }
+                for caps in [&[CAP_BPF, CAP_NET_ADMIN][..], &[CAP_SYS_ADMIN][..]] {
+                    with_caps_only(1000, caps);
+                    let fd = load_prog(ty, &insns).ok_or("bpf() not Ok")?;
+                    if fd < 0 {
+                        return Err("CAP_BPF + CAP_NET_ADMIN or CAP_SYS_ADMIN was refused");
+                    }
+                    let _ = call(Syscall::Close.raw(), a0(fd as u64));
+                }
+            }
+            Ok(())
+        })();
+        restore_bpf_privilege();
+        result
+    })
+}
+kernel_test_in!(
+    "syscall_abi",
+    smoke_abi_bpf_sockmap_prog_types_need_net_admin
+);
+
 const CAP_SYS_PTRACE: u32 = 19;
 
 fn smoke_abi_bpf_requires_privilege() -> TestResult {

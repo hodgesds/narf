@@ -747,7 +747,9 @@ breaks the reference cycle of a program that redirects through the map it
 is attached to.
 
 `BPF_PROG_TYPE_SK_MSG` (16) and `BPF_PROG_TYPE_SK_SKB` (14) load atomic
-and fully verified, and may not call the XDP packet or metadata kfuncs
+and fully verified, only for a task with CAP_NET_ADMIN or CAP_SYS_ADMIN on
+top of the `bpf(2)` gate (Linux's `is_net_admin_prog_type`; `-EPERM`
+otherwise), and may not call the XDP packet or metadata kfuncs
 (`LoadError::SockmapContext`). Their contexts are `sockmap::SK_MSG_CTX`
 (`struct sk_msg_md` byte for byte up to `size`; the scalar fields are
 `PACKED_CTX` `Scalar { bits: 32 }` words, which admit only an aligned

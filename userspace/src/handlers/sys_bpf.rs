@@ -600,6 +600,19 @@ fn prog_load(attr_uptr: u64, size: usize) -> i64 {
     if insn_cnt == 0 || insn_cnt > narf_bpf::prog::MAX_INSNS {
         return -EINVAL;
     }
+    // Linux's `is_net_admin_prog_type()` gate in `bpf_prog_load()`
+    // (kernel/bpf/syscall.c): a program that runs on other sockets' data
+    // also needs CAP_NET_ADMIN (or CAP_SYS_ADMIN, `bpf_token_capable()`),
+    // on top of the CAP_BPF the syscall gate checked. Applied to the
+    // sockmap types; XDP and CGROUP_DEVICE are on Linux's list too but
+    // predate this check here.
+    if matches!(
+        prog_type,
+        narf_bpf::sockmap::BPF_PROG_TYPE_SK_SKB | narf_bpf::sockmap::BPF_PROG_TYPE_SK_MSG
+    ) && !(capable(CAP_NET_ADMIN) || capable(CAP_SYS_ADMIN))
+    {
+        return -EPERM;
+    }
     let byte_len = insn_cnt * core::mem::size_of::<narf_bpf_isa::Insn>();
     // SAFETY: `copy_from_user_vec` validates the range and the length bound
     // before it allocates, so a bogus `insn_cnt` never reaches the allocator.
