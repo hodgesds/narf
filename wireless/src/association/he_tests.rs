@@ -422,6 +422,72 @@ smoke!(
     offer_and_response
 );
 
+fn broadcast_twt() -> Result<(), &'static str> {
+    // mac80211 ieee80211_twt_bcast_support: both sides' HE MAC
+    // Capabilities octet 2 BCAST_TWT (0x10), no ExtCap condition.
+    let bcast_local = || {
+        LocalHe::new(
+            [MAC0_HTC_HE | MAC0_TWT_REQ, 0, MAC2_BCAST_TWT, 0, 0, 0],
+            phy(),
+            0xfffa,
+            0xfffa,
+        )
+        .unwrap()
+    };
+    let mut cap = ap_cap(false);
+    cap[1 + 2] |= MAC2_BCAST_TWT; // extension ID, then MAC octet 2.
+    let bcast_ap = ap(Some((cap, ap_op(0xfffc, 5))), false, None);
+    let plan = prepare(&bcast_ap, local(bcast_local(), false)).map_err(|_| "bcast TWT AP")?;
+    check!(
+        plan.offered_phy()
+            .and_then(|offer| offer.he())
+            .is_some_and(|he| he.twt_broadcast() && !he.twt_requester()),
+        "both-sided BCAST_TWT not honoured (or ExtCap wrongly required)"
+    );
+    // One-sided support is not broadcast TWT, either way round.
+    let plan = prepare(&he_ap(), local(bcast_local(), false)).map_err(|_| "local-only bcast")?;
+    check!(
+        plan.offered_phy()
+            .and_then(|offer| offer.he())
+            .is_some_and(|he| !he.twt_broadcast()),
+        "local-only BCAST_TWT qualified"
+    );
+    let plan = prepare(&bcast_ap, local(local_he(), false)).map_err(|_| "AP-only bcast")?;
+    check!(
+        plan.offered_phy()
+            .and_then(|offer| offer.he())
+            .is_some_and(|he| !he.twt_broadcast()),
+        "AP-only BCAST_TWT qualified"
+    );
+    // A neighbouring octet-2 bit (BSR, 0x08) is not BCAST_TWT.
+    let mut cap = ap_cap(false);
+    cap[1 + 2] |= 0x08;
+    let bsr_ap = ap(Some((cap, ap_op(0xfffc, 5))), false, None);
+    let plan = prepare(&bsr_ap, local(bcast_local(), false)).map_err(|_| "BSR AP")?;
+    check!(
+        plan.offered_phy()
+            .and_then(|offer| offer.he())
+            .is_some_and(|he| !he.twt_broadcast()),
+        "BSR bit read as BCAST_TWT"
+    );
+    // Narrow-to-offer: a response that gains BCAST_TWT the scan
+    // offer lacked does not enable it; one that keeps it does.
+    let mut plan = ready(&he_ap(), local(bcast_local(), false));
+    check!(
+        plan.association_response(&response(&bcast_ap)) == Ok(Some(7))
+            && !plan.negotiated_phy().unwrap().he().unwrap().twt_broadcast(),
+        "response expanded broadcast TWT"
+    );
+    let mut plan = ready(&bcast_ap, local(bcast_local(), false));
+    check!(
+        plan.association_response(&response(&bcast_ap)) == Ok(Some(7))
+            && plan.negotiated_phy().unwrap().he().unwrap().twt_broadcast(),
+        "negotiated broadcast TWT lost"
+    );
+    Ok(())
+}
+smoke!(smoke_he_broadcast_twt_negotiation, broadcast_twt);
+
 fn selectors_and_fallback() -> Result<(), &'static str> {
     let required = ap(Some((ap_cap(false), ap_op(0xfffc, 5))), false, Some(0xfa));
     check!(
