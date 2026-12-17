@@ -1611,3 +1611,232 @@ fn tier_move_during_fork(
     }
     Ok(())
 }
+
+/// Pages go to the area with the highest priority (`swapon -p`), their leaves
+/// name it, and a fault reads them from it, not from area 0 (`swap_read_folio`
+/// reads the device of the entry). Each area counts what it wrote and read.
+fn smoke_swap_multi_area_priority() -> TestResult {
+    const BASE: u64 = 0x0000_0080_32a0_0000;
+    if let Err(result) = swap_ready() {
+        return result;
+    }
+    let Some(high) = crate::add_swap_area(ZramBackend::new(), 100) else {
+        reset_areas();
+        return TestResult::Fail("add_swap_area failed");
+    };
+    let (space, _) = match filled_space(BASE, &[0x41, 0x42, 0x43]) {
+        Ok(fixture) => fixture,
+        Err(result) => {
+            reset_areas();
+            return result;
+        }
+    };
+    resolve_spaces(&[&space]);
+    let result = multi_area_priority(&space, BASE, high);
+    tiered_cleanup(&space, BASE, result)
+}
+kernel_test_in!("memory/swap", smoke_swap_multi_area_priority);
+
+fn multi_area_priority(space: &AddressSpace, base: u64, high: u8) -> Result<(), &'static str> {
+    const N: u64 = 3;
+    if swap_out(space, base, N as usize) != Ok(N as usize) {
+        return Err("the pages did not go to swap");
+    }
+    if entries(space, base, N)
+        .iter()
+        .any(|entry| !entry.is_some_and(|entry| entry.swap_type == high))
+    {
+        return Err("swap-out did not pick the high-priority area");
+    }
+    let descs = crate::swap_area_descs();
+    let (low, preferred) = (descs[0], descs[high as usize]);
+    if preferred.resident != N
+        || preferred.pages_out != N
+        || low.resident != 0
+        || low.pages_out != 0
+    {
+        return Err("the high-priority area did not take and write every page");
+    }
+    if !fault_all(space, base, N)
+        || (0..N).any(|page| !shows(space, va(base, page), 0x41 + page as u8))
+    {
+        return Err("a page came back wrong (from the wrong area)");
+    }
+    let descs = crate::swap_area_descs();
+    if descs[high as usize].pages_in != N || descs[0].pages_in != 0 {
+        return Err("the faults did not read from the area of their entries");
+    }
+    if resident() != 0 || cached() != 0 {
+        return Err("a slot stayed after the pages came back");
+    }
+    Ok(())
+}
+
+// ── A page that is being written is neither moved nor freed ────────────
+
+/// Runs while the pages are being written.
+fn reap_migrate_remap_during_write() {
+    let Some(race) = race() else {
+        return;
+    };
+    let (space, base) = (&race.space, race.base);
+    if !load(space, va(base, 0)) || mapped(space, va(base, 0)) != Some(race.frames[0]) {
+        hook_fail("a fault during the write did not map the page from the swap cache");
+    }
+    // SAFETY: the fixture frame is live and direct-mapped.
+    let node = unsafe { crate::frame::narf_phys_node(race.frames[0].raw()) };
+    let other = (node + 1) % crate::frame::MAX_NUMA_NODES;
+    // SAFETY: the fixture's live root.
+    if unsafe { space.migrate_page_to_node(va(base, 0), other, false) }
+        != Err(crate::AddressSpaceError::Pinned)
+    {
+        hook_fail("NUMA migration moved a page that is being written");
+    }
+    // A NUMA hint fault's restore rebuilds a leaf from the region's backing;
+    // over a swap entry that would drop the slot.
+    // SAFETY: the fixture's live root.
+    if unsafe { space.remap_page(va(base, 1), crate::PageAccess::Read) }
+        != Err(crate::AddressSpaceError::NotImplemented)
+        || !unmapped(space, va(base, 1))
+    {
+        hook_fail("remap_page put a leaf over a swap entry");
+    }
+    // The reaper takes the mapping of page 0 and the swap entry of page 1;
+    // the swap cache keeps both frames for the write.
+    if !matches!(
+        space.reap_anonymous_owned(),
+        crate::oom::ReapOutcome::Reaped(_)
+    ) {
+        hook_fail("the reaper did not reap during the write");
+    }
+    if !race.frames[..2]
+        .iter()
+        .all(|&frame| crate::swap::in_swap_cache(frame))
+    {
+        hook_fail("the reaper took a page that is being written out of the swap cache");
+    }
+}
+
+/// While a page is being written, migration finds it busy (`migrate_folio`
+/// refuses a folio in writeback), `remap_page` puts no leaf over its swap
+/// entry, and the OOM reaper takes its mapping and its swap entry but not the
+/// frame, which the swap cache holds for the write (`swap_put_entries_direct`
+/// leaves a slot whose folio is locked). The write ends, and gives up the
+/// slots and frames that nothing names any more.
+fn smoke_swap_out_page_being_written_is_not_moved_or_freed() -> TestResult {
+    const BASE: u64 = 0x0000_0080_32c0_0000;
+    if let Err(result) = swap_ready() {
+        return result;
+    }
+    let (space, frames) = match filled_space(BASE, &[0xa1, 0xa2]) {
+        Ok(fixture) => fixture,
+        Err(result) => return result,
+    };
+    crate::install_swap_backend(HookedBackend(ZramBackend::new()));
+    arm(&space, BASE, &frames);
+    *AFTER_WRITE.lock() = Some(reap_migrate_remap_during_write);
+    let swapped = swap_out(&space, BASE, 2);
+    if let Err(result) = disarm() {
+        return result;
+    }
+    if swapped.is_err() {
+        return TestResult::Fail("the reaper or the refusals disturbed the write");
+    }
+    if resident() != 0 || cached() != 0 {
+        return TestResult::Fail("a slot or a page stayed after the write the reaper raced");
+    }
+    if (0..2).any(|page| !unmapped(&space, va(BASE, page))) {
+        return TestResult::Fail("a reaped page still translates");
+    }
+    cleanup(&space, BASE)
+}
+kernel_test_in!(
+    "memory/swap",
+    smoke_swap_out_page_being_written_is_not_moved_or_freed
+);
+
+// ── A store or a pin during the write lands in a mapped page ───────────
+
+/// Runs after the write of the pages, before the swap cache hears of it: a
+/// remote write (ptrace POKEDATA, process_vm_writev) to page 1, and a pin of
+/// page 2 for writing that a device writes through and that is dropped again.
+fn reach_pages_during_write() {
+    let Some(race) = race() else {
+        return;
+    };
+    let poke = [0xe5u8; PAGE as usize];
+    // SAFETY: the fixture's live address space.
+    let wrote = unsafe {
+        race.space.access_remote(
+            va(race.base, 1).as_u64(),
+            RemoteBuf::Write(&poke),
+            RemoteAccess {
+                write: true,
+                force: false,
+                expand_stack: None,
+            },
+        )
+    };
+    if wrote != poke.len() {
+        hook_fail("the remote write to a page that is being written was refused");
+    }
+    let Some(pin) = race
+        .space
+        .pin_user_page(va(race.base, 2), crate::PageAccess::Write)
+    else {
+        hook_fail("pinning a page that is being written was refused");
+        return;
+    };
+    fill(pin.phys(), 0xd7);
+    drop(pin);
+}
+
+/// A store and a pin that reach pages after their contents went to their
+/// slots, before the write is over, map them back from the swap cache
+/// (`do_swap_page`), and the store copies a page that is being written
+/// (`do_wp_page` reuses no folio in writeback): what they wrote is in the
+/// mapping, and the slots that no leaf names go, with the stale copies in them.
+/// The page that nobody reached stays in its slot.
+fn smoke_swap_out_page_reached_during_write_stays_mapped() -> TestResult {
+    const BASE: u64 = 0x0000_0080_32e0_0000;
+    if let Err(result) = swap_ready() {
+        return result;
+    }
+    let (space, frames) = match filled_space(BASE, &[0x91, 0x92, 0x93]) {
+        Ok(fixture) => fixture,
+        Err(result) => return result,
+    };
+    crate::install_swap_backend(HookedBackend(ZramBackend::new()));
+    arm(&space, BASE, &frames);
+    *AFTER_WRITE.lock() = Some(reach_pages_during_write);
+    let swapped = swap_out(&space, BASE, 3);
+    if let Err(result) = disarm() {
+        return result;
+    }
+    if swapped.is_err() {
+        return TestResult::Fail("the store or the pin disturbed the write");
+    }
+    if resident() != 1 || cached() != 0 {
+        return TestResult::Fail("a page reached during its write kept its slot");
+    }
+    if mapped(&space, va(BASE, 1)).is_none() || mapped(&space, va(BASE, 2)).is_none() {
+        return TestResult::Fail("a page reached during its write is not mapped");
+    }
+    if !shows(&space, va(BASE, 1), 0xe5) {
+        return TestResult::Fail("the remote write was lost");
+    }
+    if !shows(&space, va(BASE, 2), 0xd7) {
+        return TestResult::Fail("the device's write through the dropped pin was lost");
+    }
+    if !unmapped(&space, VirtAddr::new(BASE))
+        || !load(&space, VirtAddr::new(BASE))
+        || !shows(&space, VirtAddr::new(BASE), 0x91)
+    {
+        return TestResult::Fail("the page that nobody reached did not come back from swap");
+    }
+    cleanup(&space, BASE)
+}
+kernel_test_in!(
+    "memory/swap",
+    smoke_swap_out_page_reached_during_write_stays_mapped
+);
