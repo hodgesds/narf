@@ -7111,7 +7111,10 @@ fn config_module_manifest(selection: &configs::ModuleSelection, root: &Path) -> 
         ("net", key) => format!("drivers/net/{key}/Cargo.toml"),
         ("storage", "nvme") => "drivers/nvme/Cargo.toml".to_string(),
         ("storage", key) => format!("drivers/storage/{key}/Cargo.toml"),
+        ("platform", "acpi_input") => "drivers/platform/acpi_input/Cargo.toml".to_string(),
+        ("platform", "samsung_hotkey") => "drivers/platform/samsung_hotkey/Cargo.toml".to_string(),
         ("platform", "system76_kbd") => "drivers/platform/system76_kbd/Cargo.toml".to_string(),
+        ("platform", "thinkpad_hkey") => "drivers/platform/thinkpad_hkey/Cargo.toml".to_string(),
         ("platform", "thinkpad_led") => "drivers/platform/thinkpad_led/Cargo.toml".to_string(),
         ("platform", key) => format!("drivers/platform/{key}/Cargo.toml"),
         ("serial", key) => format!("drivers/serial/{key}/Cargo.toml"),
@@ -7298,8 +7301,15 @@ mod config_module_tests {
                 ("net", key) => format!("drivers/net/{key}/Cargo.toml"),
                 ("storage", "nvme") => "drivers/nvme/Cargo.toml".to_string(),
                 ("storage", key) => format!("drivers/storage/{key}/Cargo.toml"),
+                ("platform", "acpi_input") => "drivers/platform/acpi_input/Cargo.toml".to_string(),
+                ("platform", "samsung_hotkey") => {
+                    "drivers/platform/samsung_hotkey/Cargo.toml".to_string()
+                }
                 ("platform", "system76_kbd") => {
                     "drivers/platform/system76_kbd/Cargo.toml".to_string()
+                }
+                ("platform", "thinkpad_hkey") => {
+                    "drivers/platform/thinkpad_hkey/Cargo.toml".to_string()
                 }
                 ("platform", "thinkpad_led") => {
                     "drivers/platform/thinkpad_led/Cargo.toml".to_string()

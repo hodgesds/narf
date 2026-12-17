@@ -58,7 +58,10 @@ nvme = "y"
 intel_npu = "y"
 
 [drivers.platform]
+acpi_input = "y"
+samsung_hotkey = "y"
 system76_kbd = "y"
+thinkpad_hkey = "y"
 thinkpad_led = "y"
 bcm2835_aux_clk = "y"
 bcm2835_i2s = "y"

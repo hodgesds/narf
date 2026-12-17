@@ -44,7 +44,9 @@
 //! (`drivers/bluetooth/btintel-pcie`, x86_64 only) and `btusb`
 //! (`drivers/bluetooth/btusb`); the `narf-bluetooth` host stack
 //! stays built in either way, and `[drivers.platform]` is the
-//! dual-build platform leaf crates under `drivers/platform/`.
+//! dual-build platform leaf crates under `drivers/platform/`
+//! (`acpi_input`, `samsung_hotkey`, `system76_kbd`,
+//! `thinkpad_hkey`, `thinkpad_led`).
 //! `[drivers.platform]` / `[drivers.serial]` also carry the
 //! bcm2835 leaf keys (tracker #3944, Lane 8): their facades are
 //! always linked, so `"y"` is the plain built-in registration and
@@ -191,15 +193,19 @@ pub const STORAGE_KEYS: &[&str] = &[
 /// `system76_kbd`'s LED is module-only by design (its built-in half
 /// is the shared definitions; the facade registers no keyboard
 /// LED), so `"y"` and `"n"` both leave the LED unregistered and
-/// only `"m"` stages the `.ko` that publishes it. The ACPI
-/// lid/buttons leaf (`acpi_input`, #3947) gets its key when that
-/// crate lands — a key is never invented ahead of the crate.
+/// only `"m"` stages the `.ko` that publishes it. The input leaves
+/// (`acpi_input` #3947, `samsung_hotkey`/`thinkpad_hkey` #3998)
+/// joined once their real-datapath `.ko`s and facade suppression
+/// features existed — a key is never invented ahead of the crate.
 /// The bcm2835 DT leaf keys (tracker #3944, Lane 8) follow the
 /// lane-H keys: their built-in registration lives in the
 /// always-linked `narf-drivers-platform` facade and is suppressed
 /// individually under `"m"`/`"n"` (see `translate`).
 pub const PLATFORM_KEYS: &[&str] = &[
+    "acpi_input",
+    "samsung_hotkey",
     "system76_kbd",
+    "thinkpad_hkey",
     "thinkpad_led",
     "bcm2835_aux_clk",
     "bcm2835_i2s",
@@ -209,6 +215,20 @@ pub const PLATFORM_KEYS: &[&str] = &[
 /// Leaf keys of `[drivers.serial]`: the bcm2835 mini-UART, whose
 /// built-in registration lives in `narf-drivers-serial`.
 pub const SERIAL_KEYS: &[&str] = &["bcm2835_aux_uart"];
+
+/// The frame feature that suppresses a platform leaf's built-in
+/// registration, emitted for both `"m"` and `"n"`; `"y"` emits
+/// nothing. `system76_kbd` has none: its LED is module-only by
+/// design, so there is no built-in registration to suppress.
+pub fn platform_module_only_feature(key: &str) -> Option<&'static str> {
+    Some(match key {
+        "acpi_input" => "acpi-input-module-only",
+        "samsung_hotkey" => "samsung-hotkey-module-only",
+        "thinkpad_hkey" => "thinkpad-hkey-module-only",
+        "thinkpad_led" => "thinkpad-led-module-only",
+        _ => return None,
+    })
+}
 
 /// Per-driver keys of `[drivers.wireless]`: the dual-build Wi-Fi
 /// family crates under `drivers/wireless/` whose `.ko` carries a
@@ -255,8 +275,8 @@ pub const BLUETOOTH_KEYS: &[&str] = &["btintel_pcie", "btusb"];
 /// brings the device up (BAR/DMA, rings, netif/block publish)
 /// instead of returning `-ENOSYS`.
 ///
-/// Valid `"m"` keys (36 of 43: 15 net + 4 storage + `intel_npu`
-/// + 5 platform + 1 serial + 8 wireless + 2 bluetooth):
+/// Valid `"m"` keys (39 of 46: 15 net + 4 storage + `intel_npu`
+/// + 8 platform + 1 serial + 8 wireless + 2 bluetooth):
 /// * net `aqc1xx` — full Linux-ported Atlantic driver over the
 ///   module backend (`aq_pci_probe`, rings, 1 ms poller).
 /// * net `atheros` — atl1c (AR813x/AR815x) bring-up over the KABI
@@ -313,11 +333,16 @@ pub const BLUETOOTH_KEYS: &[&str] = &["btintel_pcie", "btusb"];
 ///   `narf_usb_*` exports, publishing to the built-in host stack
 ///   with `narf_hci_register` (plain-HCI controllers; vendor
 ///   firmware setup stays with the built-in driver).
-/// * platform `system76_kbd` / `thinkpad_led` — the dual-build
-///   platform leaf crates under `drivers/platform/`; a non-`"y"`
-///   `thinkpad_led` suppresses its built-in initcall, and
-///   `system76_kbd`'s LED is module-only by design (only `"m"`
-///   stages the `.ko` that publishes it).
+/// * platform `acpi_input` / `samsung_hotkey` / `system76_kbd` /
+///   `thinkpad_hkey` / `thinkpad_led` — the dual-build platform
+///   leaf crates under `drivers/platform/`; a non-`"y"` selection
+///   suppresses the leaf's built-in registration (initcall or
+///   registry subscription) so the `.ko` never double-reports,
+///   and `system76_kbd`'s LED is module-only by design (only
+///   `"m"` stages the `.ko` that publishes it). The ThinkPad
+///   HKEY `.ko` cannot re-assert the mic-mute LED on 0x60C0 (no
+///   cross-module LED-set export yet) — disclosed in that crate;
+///   the KEY_MICMUTE report itself is unaffected.
 /// * wireless `ath9k`/`ath10k`/`ath11k`/`brcm`/`iwlwifi`/`mt76`/
 ///   `rtl` — the same family driver in the `.ko` over the netif
 ///   bridge + `WIFI` host (ath11k WCN6855 PCIe, brcmfmac PCIe;
@@ -380,10 +405,21 @@ pub const MODULE_CRATES: &[(&str, &str, &str)] = &[
     ("storage", "nvme", "narf-drivers-nvme"),
     ("storage", "rtsx", "narf-drivers-storage-rtsx"),
     ("storage", "sdhci", "narf-drivers-storage-sdhci"),
+    ("platform", "acpi_input", "narf-drivers-platform-acpi-input"),
+    (
+        "platform",
+        "samsung_hotkey",
+        "narf-drivers-platform-samsung-hotkey",
+    ),
     (
         "platform",
         "system76_kbd",
         "narf-drivers-platform-system76-kbd",
+    ),
+    (
+        "platform",
+        "thinkpad_hkey",
+        "narf-drivers-platform-thinkpad-hkey",
     ),
     (
         "platform",
@@ -812,12 +848,17 @@ pub fn translate(config: DriverConfig, source: PathBuf) -> Result<ResolvedConfig
         features.push("intel-npu-no-builtin".to_string());
     }
     // Platform leaves: the facade is always built in, so `"y"` emits
-    // nothing and a non-`"y"` thinkpad_led suppresses its built-in
-    // initcall (the .ko then owns the LEDs; loading it over a live
-    // built-in registration would double-register). system76_kbd
-    // needs no suppression: its LED is module-only already.
-    if config.platform["thinkpad_led"] != Selection::Yes {
-        features.push("thinkpad-led-module-only".to_string());
+    // nothing and a non-`"y"` leaf suppresses its built-in
+    // registration (the .ko then owns the device; loading it over a
+    // live built-in registration would double-register/report).
+    // system76_kbd needs no suppression: its LED is module-only
+    // already.
+    for (key, selection) in &config.platform {
+        if *selection != Selection::Yes {
+            if let Some(feature) = platform_module_only_feature(key) {
+                features.push(feature.to_string());
+            }
+        }
     }
     // bcm2835 leaves: facades are always linked, so non-"y"
     // suppresses the built-in registration by frame feature.
@@ -1045,9 +1086,9 @@ mod tests {
                 expressed += 1;
             }
         }
-        // 18 net + 8 storage + 1 accel + 5 platform + 1 serial +
+        // 18 net + 8 storage + 1 accel + 8 platform + 1 serial +
         // 8 wireless + 2 bluetooth.
-        assert_eq!(expressed, 43);
+        assert_eq!(expressed, 46);
         assert!(!text.contains("= \"m\""), "kexec-demo has no \"m\" keys");
         assert!(!text.contains("= \"n\""), "kexec-demo has no \"n\" keys");
     }
@@ -1681,8 +1722,51 @@ mod tests {
         assert!(!resolved
             .features
             .contains(&"thinkpad-led-module-only".to_string()));
+        // The input leaves (#3947/#3998): "m" stages the real .ko
+        // and suppresses the built-in subscription/initcall so each
+        // event reports once; "n" suppresses without staging.
+        for (key, package, feature) in [
+            (
+                "acpi_input",
+                "narf-drivers-platform-acpi-input",
+                "acpi-input-module-only",
+            ),
+            (
+                "samsung_hotkey",
+                "narf-drivers-platform-samsung-hotkey",
+                "samsung-hotkey-module-only",
+            ),
+            (
+                "thinkpad_hkey",
+                "narf-drivers-platform-thinkpad-hkey",
+                "thinkpad-hkey-module-only",
+            ),
+        ] {
+            let resolved = resolve_text(&format!("[drivers.platform]\n{key} = \"m\"\n"))
+                .unwrap_or_else(|e| panic!("{key} \"m\" resolves: {e}"));
+            assert_eq!(
+                resolved.modules,
+                vec![ModuleSelection {
+                    group: "platform",
+                    key,
+                    package,
+                }],
+                "{key} module set"
+            );
+            assert!(
+                resolved.features.contains(&feature.to_string()),
+                "{key} suppression feature"
+            );
+            let resolved = resolve_text(&format!("[drivers.platform]\n{key} = \"n\"\n"))
+                .unwrap_or_else(|e| panic!("{key} \"n\" resolves: {e}"));
+            assert!(resolved.modules.is_empty(), "{key} \"n\" stages nothing");
+            assert!(
+                resolved.features.contains(&feature.to_string()),
+                "{key} \"n\" suppression feature"
+            );
+        }
         // Unknown platform keys are hard errors, like every table.
-        assert!(resolve_text("[drivers.platform]\nacpi_input = \"m\"\n").is_err());
+        assert!(resolve_text("[drivers.platform]\nbogus_leaf = \"m\"\n").is_err());
     }
 
     // ── The release config (`configs/release.toml`, design §5.6.1) ──
@@ -1750,7 +1834,10 @@ mod tests {
             ("net", key) => format!("drivers/net/{key}"),
             ("storage", "nvme") => "drivers/nvme".to_string(),
             ("storage", key) => format!("drivers/storage/{key}"),
+            ("platform", "acpi_input") => "drivers/platform/acpi_input".to_string(),
+            ("platform", "samsung_hotkey") => "drivers/platform/samsung_hotkey".to_string(),
             ("platform", "system76_kbd") => "drivers/platform/system76_kbd".to_string(),
+            ("platform", "thinkpad_hkey") => "drivers/platform/thinkpad_hkey".to_string(),
             ("platform", "thinkpad_led") => "drivers/platform/thinkpad_led".to_string(),
             ("platform", key) => format!("drivers/platform/{key}"),
             ("serial", key) => format!("drivers/serial/{key}"),
